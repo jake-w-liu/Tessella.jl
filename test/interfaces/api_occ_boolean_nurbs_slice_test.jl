@@ -124,6 +124,9 @@ end
 # ellipse's own origin belongs to sections of two curved faces (crossed
 # cylinders). Gmsh 4.15.2: 12/18/18/6.
 @testset "OCC fragment of a cylinder by tilted disks" begin
+  # five ellipse sections: compiled runs only (the file stays under 15 s
+  # interpreted)
+  if Base.JLOptions().compile_enabled==1
     A.initialize()
     try
         A.option("General.Terminal",0)
@@ -140,6 +143,7 @@ end
     finally
         A.finalize()
     end
+  end
 end
 
 # examples/boolean/slicer.geo itself (the STEP part sliced by nine planes),
