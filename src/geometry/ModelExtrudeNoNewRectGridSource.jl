@@ -34,8 +34,8 @@ function _extrude_nonew_rect_grid_sizes(a::Int,b::Int,caller;mode::Symbol=:recta
         a>=2 && b>=2 || _extrude_nonew_rect_grid_source_error(caller,
             "requires at least two actual quadrangles in both directions")
     elseif mode===:b4_strip
-        min(a,b)==1 && max(a,b)>=5 || _extrude_nonew_rect_grid_source_error(caller,
-            "B4-strip mode requires exactly one direction of one actual Quad and the other of at least five")
+        min(a,b)==1 || _extrude_nonew_rect_grid_source_error(caller,
+            "B4-strip mode requires exactly one direction of one actual Quad")
     else
         _extrude_nonew_rect_grid_source_error(caller,"has an unsupported private source category mode")
     end
@@ -56,7 +56,11 @@ end
 
 # A candidate check precedes source grading/allocation. Bounded categories keep
 # their earlier dispatcher priority. The constructor independently rechecks it.
-function _extrude_nonew_rect_grid_shape(m::GeoModel,source::Int,sides::Int,caller;mode::Symbol=:rectangular)
+# `unmerged` admits B4 strips of any length: an unmerged (AutoCoherence=0)
+# RecombLaterals sweep keeps its copied lateral Quads, which only the retained
+# B4 constructor publishes; the shorter merged strips keep their catalogs.
+function _extrude_nonew_rect_grid_shape(m::GeoModel,source::Int,sides::Int,caller;
+        mode::Symbol=:rectangular,unmerged::Bool=false)
     sides==4 && haskey(m.meshing.transfinite_surfaces,source) &&
         _model_surface_recombined(m,source) || return nothing
     loops=m.surfaces[source]
@@ -77,7 +81,7 @@ function _extrude_nonew_rect_grid_shape(m::GeoModel,source::Int,sides::Int,calle
     if mode===:rectangular
         shape[1]>=2 && shape[2]>=2 || return nothing
     elseif mode===:b4_strip
-        min(shape...)==1 && max(shape...)>=5 || return nothing
+        min(shape...)==1 && max(shape...)>=(unmerged ? 1 : 5) || return nothing
     else
         _extrude_nonew_rect_grid_source_error(caller,"has an unsupported private source category mode")
     end
@@ -316,9 +320,9 @@ end
 function _extrude_nonew_rect_grid_source(m::GeoModel,source::Int,source_mesh,spec,caller;
                                        mode::Symbol=:rectangular,_mesh_input=nothing,
                                        bound::Union{Nothing,_ExtrudeNoNewRectGridSource}=nothing)
-    shape=_extrude_nonew_rect_grid_shape(m,source,4,caller;mode=mode)
+    shape=_extrude_nonew_rect_grid_shape(m,source,4,caller;mode=mode,unmerged=true)
     shape!==nothing || _extrude_nonew_rect_grid_source_error(caller,
-        mode===:b4_strip ? "requires four native straight Curve chains defining a one-by-at-least-five actual Quad strip" :
+        mode===:b4_strip ? "requires four native straight Curve chains defining a one-by-n actual Quad strip" :
         "requires four native straight Curve chains with equal opposite effective counts >=3")
     bound===nothing || bound.grid_shape==shape ||
         _extrude_nonew_rect_grid_source_error(caller,"emitted Source changes its certified grid shape")

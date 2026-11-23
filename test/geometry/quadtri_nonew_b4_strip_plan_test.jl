@@ -156,7 +156,9 @@ end
     end
     @test M._extrude_nonew_rect_grid_sizes(2,3,"unchanged default")==
         M._extrude_nonew_rect_grid_sizes(2,3,"explicit default";mode=:rectangular)==(12,6,17,10)
-    for shape in ((1,4),(4,1),(2,3),(0,5),(-1,5))
+    # Unmerged RecombLaterals strips of any length use the B4 constructors.
+    @test M._extrude_nonew_rect_grid_sizes(1,4,"short B4";mode=:b4_strip)==(10,4,13,10)
+    for shape in ((2,3),(0,5),(-1,5))
         @test_throws r"exactly one direction" M._extrude_nonew_rect_grid_sizes(shape...,"wrong B4 shape";mode=:b4_strip)
     end
     @test_throws r"overflows Int" M._extrude_nonew_rect_grid_sizes(1,typemax(Int),"checked source";mode=:b4_strip)

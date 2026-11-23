@@ -37,8 +37,8 @@ end
 function _extrude_nonew_b4_strip_counts(source::_ExtrudeNoNewRectGridSource,
         intervals::Int,caller)
     a,b=source.grid_shape
-    min(a,b)==1 && max(a,b)>=5 ||
-        _extrude_nonew_b4_strip_plan_error(caller,"requires one cell across and at least five along")
+    min(a,b)==1 ||
+        _extrude_nonew_b4_strip_plan_error(caller,"requires one cell across")
     intervals>0 || _extrude_nonew_b4_strip_plan_error(caller,"requires positive intervals")
     counts=try
         cells=Base.checked_mul(a,b)

@@ -118,7 +118,7 @@ function _extrude_nonew_unmerged_b4_incidence(m::GeoModel,t::Int,caller)
         all(curve->haskey(m.curves,abs(curve)),original) || return false
     b4=_extrude_is_nonew(params) && spec!==nothing && spec.type===:translate &&
         haskey(m.surfaces,source) &&
-        (_extrude_nonew_rect_grid_shape(m,source,4,caller;mode=:b4_strip)!==nothing ||
+        (_extrude_nonew_rect_grid_shape(m,source,4,caller;mode=:b4_strip,unmerged=true)!==nothing ||
          _extrude_nonew_rect_grid_shape(m,source,4,caller;mode=:rectangular)!==nothing)
     b4 || return false
     # Unknown entities, repeated members and other incidence defects retain
@@ -789,16 +789,23 @@ function _extrude_nonew_catalog_plan(m::GeoModel,t::Int,caller::AbstractString;
         throw(ArgumentError(
         "$caller: QuadTriNoNewVerts copied or chained sources require the dependency planner"))
     top,laterals=_extrude_nonew_region_boundary(m,t,source,caller;sides,shared)
-    quad_patch=_extrude_nonew_quad_patch_candidate(m,source,sides,caller)
-    quad_strip=!quad_patch && _extrude_nonew_quad_strip_candidate(m,source,sides,caller)
-    three_quad_strip=!quad_patch && !quad_strip &&
+    # An unmerged RecombLaterals strip of any length keeps its copied lateral
+    # Quads through the retained B4 constructor (Gmsh 4.15.2 returns that
+    # unmerged mesh: 44, 50, 56, 62, 68 nodes for 1..5 cells).
+    unmerged_strip=params.recomb_laterals && _extrude_nonew_unmerged_b4_incidence(m,t,caller) ?
+        _extrude_nonew_rect_grid_shape(m,source,sides,caller;mode=:b4_strip,unmerged=true) : nothing
+    quad_patch=unmerged_strip===nothing && _extrude_nonew_quad_patch_candidate(m,source,sides,caller)
+    quad_strip=unmerged_strip===nothing && !quad_patch &&
+        _extrude_nonew_quad_strip_candidate(m,source,sides,caller)
+    three_quad_strip=unmerged_strip===nothing && !quad_patch && !quad_strip &&
         _extrude_nonew_three_quad_strip_candidate(m,source,sides,caller)
-    four_quad_strip=!quad_patch && !quad_strip && !three_quad_strip &&
+    four_quad_strip=unmerged_strip===nothing && !quad_patch && !quad_strip && !three_quad_strip &&
         _extrude_nonew_four_quad_strip_candidate(m,source,sides,caller)
-    grid_shape=quad_patch || quad_strip || three_quad_strip || four_quad_strip ?
-        nothing : _extrude_nonew_rect_grid_shape(m,source,sides,caller)
+    grid_shape=unmerged_strip!==nothing || quad_patch || quad_strip || three_quad_strip ||
+        four_quad_strip ? nothing : _extrude_nonew_rect_grid_shape(m,source,sides,caller)
     rect_grid=grid_shape!==nothing
-    strip_shape=quad_patch || quad_strip || three_quad_strip || four_quad_strip || rect_grid ?
+    strip_shape=unmerged_strip!==nothing ? unmerged_strip :
+        quad_patch || quad_strip || three_quad_strip || four_quad_strip || rect_grid ?
         nothing : _extrude_nonew_rect_grid_shape(m,source,sides,caller;mode=:b4_strip)
     b4_strip=strip_shape!==nothing
     # Without coherence the laterals keep their own copies of the swept
