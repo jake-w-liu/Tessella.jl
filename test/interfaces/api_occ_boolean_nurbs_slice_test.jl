@@ -70,6 +70,11 @@ const SLICER=joinpath(dirname(dirname(@__DIR__)),"reference","gmsh_quadtri",
         @test total≈18387.158943 rtol=1e-8
         z=Float64[occ.get_center_of_mass(3,t)[3] for t in 1:14]
         @test issorted(round.(z;digits=1))
+        # the cut faces are coplanar with their boundary (the section
+        # curves are the planes' own lifts), so the model meshes
+        A.mesh.generate(3)
+        _,tets,_=A.mesh.get_elements(3)
+        @test sum(length,tets)>0
     finally
         A.finalize()
     end
