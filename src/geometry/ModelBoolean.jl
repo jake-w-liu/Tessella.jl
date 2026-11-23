@@ -3365,11 +3365,20 @@ function _brep_edge_face_params(solid,e,face,tol)
     else
         # generic records — level roots on the curve's own knot grid
         lvl=_brep_surface_level(sg)
-        lvl===nothing ||
-            append!(params,_brep_scalar_roots(
-                t->lvl(_brep_curve_eval(curve,t)),
-                _brep_curve_grid(curve,minmax(e.t0,e.t1)...),
-                tol;tangents=false))
+        if lvl!==nothing
+            grid=_brep_curve_grid(curve,minmax(e.t0,e.t1)...)
+            # a curve lying in the surface (component8.step's hexagon edge
+            # in the slicing plane) has only rounding-noise roots, which
+            # split it at a point no other entity has; its contact is the
+            # coincident-section path's
+            inside=true
+            for t in grid
+                p=_brep_curve_eval(curve,t)
+                abs(lvl(p))<=1e3*tol*max(1.0,_b3norm(p)) || (inside=false;break)
+            end
+            inside || append!(params,_brep_scalar_roots(
+                t->lvl(_brep_curve_eval(curve,t)),grid,tol;tangents=false))
+        end
     end
     out=Float64[]
     lo,hi=minmax(e.t0,e.t1)
@@ -4164,6 +4173,17 @@ function _brep_spec_start(spec,src,edges,ctags)
     return merge(spec,(wires=wires,))
 end
 
+# A hole wire's signed curve list in the model's convention: the negated
+# reversal of its traversal (it then winds like the outer wire).
+function _brep_hole_loop(ids::Vector{Int})
+    out=Vector{Int}(undef,length(ids))
+    n=length(ids)
+    for k in 1:n
+        out[k]=-ids[n+1-k]
+    end
+    return out
+end
+
 # Green's theorem contribution of one pcurve arc over [ta,tb] (signed by
 # direction of evaluation): ∫(u·v' − v·u')/2 dt.
 function _brep_pc_arc_area(pc,ta,tb)
@@ -4322,9 +4342,39 @@ function _brep_face_wire_ucenter(solid,face)
     return s/n
 end
 
+# Ray parameters where a ray pierces a tensor patch (untrimmed). The ray is
+# clipped to the box of the patch's control points (positive weights keep
+# the patch inside it) and handed to the edge piercing. Without it a ray
+# met no free-form face at all, and every containment query on a solid of
+# STEP patches counted only its plane faces.
+function _brep_ray_tensor(sg,P,D,tol)
+    s=sg.patch.surface
+    all(>(0.0),s.weights) || return Float64[]
+    smin=(Inf,Inf,Inf);smax=(-Inf,-Inf,-Inf)
+    for c in s.controls
+        smin=min.(smin,c);smax=max.(smax,c)
+    end
+    ext=max(smax[1]-smin[1],smax[2]-smin[2],smax[3]-smin[3],1.0)
+    pad=1e-6*ext
+    t0=0.0;t1=Inf
+    for k in 1:3
+        lo=smin[k]-pad;hi=smax[k]+pad
+        if abs(D[k])<=eps(Float64)
+            (P[k]<lo || P[k]>hi) && return Float64[]
+        else
+            a=(lo-P[k])/D[k];b=(hi-P[k])/D[k]
+            a>b && ((a,b)=(b,a))
+            t0=max(t0,a);t1=min(t1,b)
+        end
+    end
+    (isfinite(t1) && t1>t0) || return Float64[]
+    return _brep_edge_pierce_tensor(sg,(kind=:line,o=P,d=D),t0,t1,tol)
+end
+
 function _brep_ray_face_hits(solid,face,P,D,tol)
     sg=face.sg
-    params=_brep_line_surface(sg,(o=P,d=D))
+    params=sg.occ===:tensor_bspline || sg.occ===:tensor_bezier ?
+        _brep_ray_tensor(sg,P,D,tol) : _brep_line_surface(sg,(o=P,d=D))
     count=0;ambiguous=false
     uper=_brep_uperiod(sg);vper=_brep_vperiod(sg)
     # the hit is wrapped into the face's own cut domain, which starts at
@@ -8527,7 +8577,7 @@ function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
                 end
                 push!(loops,lt);push!(loop_tags,lt)
             end
-            sg=merge(spec.sg,(pcurves=_brep_pc_slots(pcdict),))
+            sg=_brep_piece_sg(spec,pcdict)
             st=_add_occ_surface!(m,spec.sg.occ,loop_tags,sg)
             push!(surfaces,st);stag[fi]=st
             face=m.surface_geometry[st]
@@ -9697,6 +9747,21 @@ end
 # evaluation reads `fwd`.
 _brep_pc_slots(pcdict)=Dict{Int,NamedTuple}(
     c=>(e.fwd===nothing ? (fwd=e.rev,rev=nothing) : e) for (c,e) in pcdict)
+
+# The surface record of a rebuilt face. A piece of a patch that covered its
+# whole knot domain (an untrimmed STEP face) is bounded by a section or an
+# imprint and is a trimmed face now: the measures integrate its wires, not
+# the patch (component8.step cut by a plane kept both halves of a bore face
+# at the whole face's area).
+function _brep_piece_sg(spec,pcdict)
+    sg=merge(spec.sg,(pcurves=_brep_pc_slots(pcdict),))
+    (hasproperty(sg,:patch) && !get(sg,:trimmed,false)) || return sg
+    for w in spec.wires, ar in w
+        ar.key isa Tuple && ar.key[1]===:e && continue
+        return merge(sg,(trimmed=true,))
+    end
+    return sg
+end
 
 # ── result surfaces (any Boolean record) ────────────────────────────────────
 #

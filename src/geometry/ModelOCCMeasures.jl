@@ -1199,8 +1199,25 @@ function _model_occ_green_face_integrals(kernel,id)
             return both
         return adapt(eg,pc,a,m,left,depth+1).+adapt(eg,pc,m,b,right,depth+1)
     end
+    # The straight uv segment from one use's end to the next use's start.
+    # Each edge is taken back onto the patch from its own 3-D curve, and two
+    # edges meeting at a vertex within its tolerance (a STEP edge 2e-3 off
+    # its pcurve, split where a Boolean section meets it) end apart: without
+    # the segment the Green sum leaves that gap's strip out (component8.step
+    # cut by a plane: a face piece 9.2968 where Gmsh 4.15.2 has 9.2666).
+    function gap(p,q)
+        acc=zeros(8)
+        dv=q[2]-p[2]
+        for i in eachindex(g16[1]),si in (-1,1)
+            s=0.5+si*0.5*g16[1][i]
+            acc.+=(g16[2][i]*0.5*dv).*inner(p[1]+s*(q[1]-p[1]),p[2]+s*dv)
+        end
+        return acc
+    end
     total=zeros(8)
+    uvscale=max(1.0,abs(ulo),abs(uhi))
     for wire_id in shape.children
+        first_uv=(NaN,NaN);last_uv=(NaN,NaN)
         for (eid,rev) in kernel.shapes[wire_id].geometry.uses
             etag=get(kernel.shape_tags,eid,nothing)
             etag===nothing && return nothing
@@ -1215,7 +1232,17 @@ function _model_occ_green_face_integrals(kernel,id)
                 a,b=cuts[c],cuts[c+1]
                 total.+=adapt(eg,pc,a,b,panel(eg,pc,a,b),0)
             end
+            ua,va,_=boundary_uv(eg,pc,t0)
+            ub,vb,_=boundary_uv(eg,pc,t1)
+            if isnan(first_uv[1])
+                first_uv=(ua,va)
+            elseif abs(va-last_uv[2])>1e-9*uvscale
+                total.+=gap(last_uv,(ua,va))
+            end
+            last_uv=(ub,vb)
         end
+        isnan(first_uv[1]) || abs(first_uv[2]-last_uv[2])<=1e-9*uvscale ||
+            (total.+=gap(last_uv,first_uv))
     end
     s=total[1]>=0.0 ? 1.0 : -1.0
     total.*=s
