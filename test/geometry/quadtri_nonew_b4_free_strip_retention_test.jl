@@ -19,7 +19,7 @@ end
 
 function source_guards(model,mesh,source,spec,f,caller)
     @test Free.preflight((5,1),caller)==(12,60,0,5)
-    for shape in ((4,1),(2,2),(typemax(Int),1))
+    for shape in ((0,1),(2,2),(typemax(Int),1))
         @test_throws ArgumentError Free.preflight(shape,caller)
     end
     for levels in ([0.,.5],[0.,NaN,1.],[0.,0.,1.],[1.,2.])

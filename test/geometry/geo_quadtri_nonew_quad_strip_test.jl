@@ -123,9 +123,13 @@ end
             src=mesh_model_surface(g.model,f.surface)
             @test nnodes(src)==6
             if laterals
-                before=repr(g.model)
-                @test_throws r"centroid|degenerate|folded|positivity|equal or inconsistent orientation" mesh_model_volume(g.model,Int(g.lists["sweep"][2]))
-                @test repr(g.model)==before
+                # Gmsh 4.15.2 (qs_inplane_off_L1, 20 of 20 runs): 14 nodes,
+                # 4 tetrahedra and 10 pyramids, emitted although some round
+                # flat; the QuadToTri port emits the same cells.
+                volume=mesh_model_volume(g.model,Int(g.lists["sweep"][2]))
+                @test nnodes(volume)==14
+                @test Dict(Int(b.msh)=>size(b.nodes,2) for b in _QSC.blocks(volume)) ==
+                    Dict(4=>4,7=>10)
             else
                 @test _QSC.certify(mesh_model_volume(g.model,Int(g.lists["sweep"][2])),actual,src).total==1
             end

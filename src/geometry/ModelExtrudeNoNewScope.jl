@@ -453,8 +453,13 @@ function _extrude_nonew_complete_plan(m::GeoModel,t::Int,
         _extrude_nonew_retained_b4_certificate(working,t,volume,surfaces,plan.catalog,caller;
             face_capacity)
     else
+        # The QuadToTri port's cells are Gmsh's; Gmsh orients each by its own
+        # Jacobian sign (setVolumePositive) and checks no interior face, so a
+        # sweep whose cells round flat (a 2^50 offset) is emitted as built.
+        general=multi_cell && plan.catalog.top!==nothing
         _extrude_nonew_certify_boundary(volume,surfaces,caller;
-            oriented_internal=two_tri || quad_patch || quad_strip || three_quad_strip || four_quad_strip || dynamic_grid || multi_cell,
+            oriented_internal=two_tri || quad_patch || quad_strip || three_quad_strip ||
+                four_quad_strip || dynamic_grid || (multi_cell && !general),
             face_capacity=face_capacity)
     end
     _working_model || (m.curve_params=working.curve_params)

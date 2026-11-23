@@ -203,7 +203,7 @@ end
 function checked_sizes(source::Source,intervals::Int)
     intervals>0 || fail("positive intervals required")
     a,b=source.grid_shape
-    min(a,b)==1 && max(a,b)>=5 || fail("certified B4 strip required")
+    min(a,b)==1 || fail("certified B4 strip required")
     sizes=try
         m=Base.checked_mul(a,b)
         v=Base.checked_mul(Base.checked_add(a,1),Base.checked_add(b,1))

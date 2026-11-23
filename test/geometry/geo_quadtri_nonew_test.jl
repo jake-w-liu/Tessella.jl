@@ -260,8 +260,8 @@ end
             (1,1,false)=>Set([(0,2,0)]))
         volume_counts(mesh)=Tuple(sum((size(b.nodes,2) for b in mesh.blocks if b.msh==family);init=0)
             for family in (4,6,7))
-        shapes=((1,1,true,(8,9),44,true),(2,1,true,(12,14),50,true),
-            (3,1,true,(16,19),56,true),(4,1,true,(20,24),62,true),
+        shapes=((1,1,true,(8,9),44,false),(2,1,true,(12,14),50,false),
+            (3,1,true,(16,19),56,false),(4,1,true,(20,24),62,false),
             (5,1,true,(24,29),68,false),(2,2,true,(18,18),58,false),
             (1,1,false,(8,8),44,true))
         for (n,m,recombined,merged,unmerged,refused) in shapes,laterals in (false,true)
