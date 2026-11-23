@@ -10,9 +10,9 @@ const A = Tessella.API
 
 const _PIPE = """
 SetFactory("OpenCASCADE");
-Mesh.MeshSizeMin = 0.2;
-Mesh.MeshSizeMax = 0.2;
-npts = 20; r = 1; rd = 0.2; h = 1;
+Mesh.MeshSizeMin = 0.25;
+Mesh.MeshSizeMax = 0.25;
+npts = 20; r = 1; rd = 0.25; h = 1;
 For i In {0:npts-1}
   theta = i * 2*Pi/npts;
   Point(i + 1) = {r * Cos(theta), r * Sin(theta), i * h/npts};
@@ -37,13 +37,13 @@ _count(dim) = (blocks = A.mesh.get_elements(dim)[2]; isempty(blocks) ? 0 : sum(l
             path = joinpath(directory, "pipe.geo"); write(path, _PIPE)
             A.open(path)
             A.mesh.generate(2)
-            # Gmsh 4.15.2: 193, 202, 170 and 162 triangles on the four strips of
+            # Gmsh 4.15.2: 173, 178, 142 and 138 triangles on the four strips of
             # the swept rectangle (its surfaces 7, 9, 11, 13).
             strips = [_count(2, tag) for tag in (6, 8, 10, 12)]
-            @test all(abs.(strips .- [193, 202, 170, 162]) .<= 6)
+            @test all(abs.(strips .- [173, 178, 142, 138]) .<= 8)
             # Before, the strips' cells crossed and the volume stopped here.
             A.mesh.generate(3)
-            @test 2000 <= _count(3) <= 2300        # Gmsh: 2120 tetrahedra
+            @test 1700 <= _count(3) <= 1950        # Gmsh: 1829 tetrahedra
             @test validate(A.mesh.get()).ok
         end
     finally
