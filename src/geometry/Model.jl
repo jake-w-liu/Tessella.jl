@@ -11371,7 +11371,10 @@ function mesh_model_volume(m::GeoModel, tag::Integer;
     protected_faces,protected_edges=_protected_cells!()
     empty!(protected_faces); empty!(protected_edges)
     # The surface product of this pass, for size fields that read the
-    # boundary mesh of the volume being meshed (Extend's SurfacesList).
+    # boundary mesh of the volume being meshed (Extend's SurfacesList). It is
+    # the record of this pass only: the caller's own (none at the top) comes
+    # back when the pass ends, so the session does not keep a surface mesh.
+    outer_input=get(task_local_storage(),:tessella_volume_mesh_input,nothing)
     task_local_storage(:tessella_volume_mesh_input,_mesh_input)
     births=_return_volume_production ?
         _ModelNativeVolumeBirths(_mesh_node_high_water,_mesh_element_high_water) : nothing
@@ -11393,6 +11396,11 @@ function mesh_model_volume(m::GeoModel, tag::Integer;
     finally
         _tet_tables_end!(tables_began)
         empty!(protected_faces); empty!(protected_edges)
+        if outer_input===nothing
+            delete!(task_local_storage(),:tessella_volume_mesh_input)
+        else
+            task_local_storage(:tessella_volume_mesh_input,outer_input)
+        end
     end
 end
 
