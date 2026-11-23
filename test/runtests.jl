@@ -429,6 +429,7 @@ end
         "interfaces/api_occ_step_assembly_test.jl",
         "interfaces/api_occ_sphere_sector_tags_test.jl",
         "interfaces/api_renumber_nodes_physical_test.jl",
+        "interfaces/api_occ_boolean_nurbs_slice_test.jl",
     ), get(ENV, "TESSELLA_TEST_SHARD", ""))
         println("Testing ", path, "...")
         flush(stdout)

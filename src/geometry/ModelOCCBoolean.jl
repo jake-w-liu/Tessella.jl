@@ -374,8 +374,32 @@ function _model_occ_boolean_face_probe_cands(sm::GeoModel,stag::Int,caller)
     end
     _,cw=_model_occ_boolean_wire_normal(sm,loops[1])
     inside(cw) && push!(cands,cw)
+    # chord midpoints across the outer wire reach the middle of the face
+    no=length(outer)
+    for i in 1:no
+        q=outer[mod1(i+div(no,2),no)]
+        mid=((outer[i][1]+q[1])/2,(outer[i][2]+q[2])/2,(outer[i][3]+q[3])/2)
+        inside(mid) && push!(cands,mid)
+    end
     isempty(cands) && throw(ErrorException(
         "$caller: no interior probe on boolean result face"))
+    # farthest from the wires first: a probe a nudge off an edge reads the
+    # neighbouring face's trim on its ray, where a STEP edge lies off its
+    # pcurve (component8.step cut by a plane oriented the cut face into
+    # both pieces)
+    wpts=copy(outer)
+    for lp in loops[2:end]
+        append!(wpts,_model_occ_boolean_wire_pts(sm,lp))
+    end
+    clear=Vector{Float64}(undef,length(cands))
+    for (k,c) in enumerate(cands)
+        d=Inf
+        for p in wpts
+            d=min(d,(c[1]-p[1])^2+(c[2]-p[2])^2+(c[3]-p[3])^2)
+        end
+        clear[k]=d
+    end
+    cands=cands[sortperm(clear;rev=true)]
     return cands,n
 end
 
@@ -975,6 +999,46 @@ end
 # (kept, sheet_out, touched): `kept` carries cell-boundary specs (uses
 # non-empty), `sheet_out` the standalone face pieces (uses empty),
 # `touched` the geometrically-modified operand flags.
+# Whether the spans of a traced section lie on edge `e`: points inside each
+# span project onto the edge's own range within 1e3·tol of the model scale.
+# A trace is no record `_brep_same_curve3d` can compare (component8.step cut
+# by the plane through its hexagon's edges traces those edges).
+function _brep_sec_on_edge(scrv,spans,e,tol)
+    e.curve.kind===:degenerate && return false
+    isempty(spans) && return false
+    elo,ehi=minmax(e.t0,e.t1)
+    etol=tol*max(1.0,abs(elo),abs(ehi))
+    for (lo,hi) in spans, f in (0.25,0.5,0.75)
+        p=_brep_curve_eval(scrv,lo+(hi-lo)*f)
+        tp=_brep_curve_param(e.curve,p,(e.t0+e.t1)/2)
+        tp===nothing && return false
+        (elo-etol<=tp<=ehi+etol) || return false
+        _b3dist(p,_brep_curve_eval(e.curve,tp))<=1e3*tol*max(1.0,_b3norm(p)) ||
+            return false
+    end
+    return true
+end
+
+function _brep_sec_on_face_edge(scrv,spans,S,f,tol)
+    for w in f.wires, (eidx,_,_) in w
+        _brep_sec_on_edge(scrv,spans,S.edges[eidx],tol) && return true
+    end
+    return false
+end
+
+# Sorted spans with touching ends joined into one run.
+function _brep_join_spans(spans,tol)
+    out=Tuple{Float64,Float64}[]
+    for (lo,hi) in sort(collect(spans))
+        if !isempty(out) && lo-out[end][2]<=tol*max(1.0,abs(lo))
+            out[end]=(out[end][1],max(out[end][2],hi))
+        else
+            push!(out,(lo,hi))
+        end
+    end
+    return out
+end
+
 function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                             caller)
     tol=_BREP_TOL
@@ -1017,6 +1081,13 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                 merged=_brep_intersect_spans(spansI,spansJ,s.closed,tol,
                                              caller)
                 isempty(merged) && continue
+                # a traced section running along an operand's own edge is
+                # that edge: the trim cuts it wherever the trace meets the
+                # wire it runs on, so its pieces are one run again
+                (s.curve.kind===:bspline &&
+                 (_brep_sec_on_face_edge(s.curve,merged,reps[i],fI,tol) ||
+                  _brep_sec_on_face_edge(s.curve,merged,reps[j],fJ,tol))) &&
+                    (merged=_brep_join_spans(merged,tol))
                 s.closed && (merged=_brep_relift_spans(
                     merged,reps[i],fI,s.pcA,reps[j],fJ,s.pcB,tol))
                 push!(sections,(curve=s.curve,closed=s.closed,pcA=s.pcA,
@@ -1060,7 +1131,10 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
             efound=0
             for wire in S.faces[k==sec.oi ? sec.fa : sec.fb].wires,
                 (eidx,_,_) in wire
-                if _brep_same_curve3d(sec.curve,S.edges[eidx].curve,tol)
+                if _brep_same_curve3d(sec.curve,S.edges[eidx].curve,tol) ||
+                        (sec.curve.kind===:bspline &&
+                         _brep_sec_on_edge(sec.curve,sec.spans,
+                                           S.edges[eidx],tol))
                     efound=eidx;break
                 end
             end
@@ -1114,7 +1188,14 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
             subs===nothing && throw(ArgumentError(
                 "$caller: a coincident section endpoint does not project " *
                 "onto its operand edge"))
+            # an end projected within tolerance of the edge's own end is
+            # that end (a traced section ends a few 1e-12 past it, which
+            # split the edge there)
+            elo,ehi=minmax(we.t0,we.t1)
+            eptol=tol*max(1.0,abs(elo),abs(ehi))
+            snap_end(x)=abs(x-elo)<=eptol ? elo : abs(x-ehi)<=eptol ? ehi : x
             for (sa,sb,ta,tb) in subs
+                ta=snap_end(ta);tb=snap_end(tb)
                 p1=_brep_curve_eval(sec.curve,sa)
                 p2=_brep_curve_eval(sec.curve,sb)
                 wlo,whi=minmax(ta,tb)
@@ -1643,6 +1724,25 @@ end
 # uv containment against a kept region spec's wires (outer + holes —
 # parity toggles per wire)
 function _occ_spec_in_uv(spec,pu,pv,tol)
+    # The +u ray at pv must miss the wire vertices: through a vertex where a
+    # wire is tangent to the ray (a hole circle's leftmost point, as on
+    # component8.step's end face) the endpoint rule counts one crossing
+    # where there are none or two. Move pv off every vertex by a step far
+    # below any region's size.
+    scale=1.0
+    for w in spec.wires, ar in w, t in (ar.t0,ar.t1)
+        q=_brep_pc_eval(ar.pc,t)
+        scale=max(scale,abs(q[1]),abs(q[2]))
+    end
+    for k in 1:8
+        clash=false
+        for w in spec.wires, ar in w, t in (ar.t0,ar.t1)
+            q=_brep_pc_eval(ar.pc,t)
+            q[1]>pu-1e-9*scale && abs(q[2]-pv)<=1e-9*scale && (clash=true;break)
+        end
+        clash || break
+        pv+=1e-7*scale*k
+    end
     inside=false
     for w in spec.wires
         c=0
@@ -2152,7 +2252,29 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             end
         end
     end
-    sort!(pieces,by=p->(trailing_zeros(p.srcs),p.srcs,p.order))
+    # pieces of one operand in the order its shell splitter meets them
+    # (`_brep_block_rank`, as on the volume route): slicer.geo's slabs that
+    # fall into two disjoint solids list both before the next slab, where
+    # the lowest face index put the second one after every other slab
+    wires0=Vector{Any}(undef,length(kept))
+    for (fi,s) in enumerate(kept)
+        wires0[fi]=s.wires
+    end
+    rks=Dict{Int,Dict{Int,Int}}()
+    prank=Vector{Int}(undef,length(pieces))
+    for (pi,p) in enumerate(pieces)
+        o=trailing_zeros(p.srcs)+1
+        rk=get!(()->_brep_block_rank(kept,wires0,o),rks,o)
+        best=typemax(Int)
+        for cf in p.comps, fi in cf
+            best=min(best,get(rk,fi,typemax(Int)))
+        end
+        prank[pi]=best
+    end
+    perm=sortperm(collect(eachindex(pieces));by=pi->(
+        trailing_zeros(pieces[pi].srcs),pieces[pi].srcs,prank[pi],
+        pieces[pi].order))
+    pieces=pieces[perm]
     vol_image=[Int[] for _ in 1:nops]
     for (pi,p) in enumerate(pieces)
         for i in 1:nops
@@ -2472,7 +2594,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         function emit_spec(spec)
             pcdict=Dict{Int,NamedTuple}()
             loop_tags=Int[]
-            for wire in spec.wires
+            for (wi,wire) in enumerate(spec.wires)
                 ids=Int[]
                 for ar in wire
                     c=haskey(reuse_ctag,ar.key) ? reuse_ctag[ar.key] :
@@ -2498,10 +2620,15 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                                    rev=pcst)
                     end
                 end
+                # a hole is stored as the negated reversal of its traversal,
+                # as for every model face (`_model_occ_dist_materialize!`);
+                # publication reverses it back, so the kernel's hole winds
+                # against the outer wire
+                wi>1 && (ids=_brep_hole_loop(ids))
                 lt=add_curve_loop!(m,ids)
                 push!(loops,lt);push!(loop_tags,lt)
             end
-            sg=merge(spec.sg,(pcurves=_brep_pc_slots(pcdict),))
+            sg=_brep_piece_sg(spec,pcdict)
             st=_add_occ_surface!(m,spec.sg.occ,loop_tags,sg)
             push!(surfaces,st)
             face=m.surface_geometry[st]
