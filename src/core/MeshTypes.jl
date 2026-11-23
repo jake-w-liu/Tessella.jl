@@ -679,13 +679,17 @@ mutable struct _TetTables
     second::_TetFaceTable
     replace_first::Bool
     certified::Vector{Tuple{Int,NTuple{2,UInt64}}}
+    # Working arrays of the face sort (packed keys and the radix sort's
+    # scratch), reused by every table built for this Volume.
+    sort_keys::Vector{UInt64}
+    sort_scratch::Vector{UInt64}
 end
 
 const _TET_TABLES_KEY = :tessella_tet_tables
 
 _TetTables() = _TetTables(_TetFaceTable(-1, (UInt64(0), UInt64(0)), NTuple{3,Int32}[]),
                           _TetFaceTable(-1, (UInt64(0), UInt64(0)), NTuple{3,Int32}[]),
-                          true, Tuple{Int,NTuple{2,UInt64}}[])
+                          true, Tuple{Int,NTuple{2,UInt64}}[], UInt64[], UInt64[])
 
 # Begin keeping tables in this task; `true` when this call began it and must end it.
 function _tet_tables_begin!()

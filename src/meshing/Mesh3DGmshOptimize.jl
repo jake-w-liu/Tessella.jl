@@ -760,11 +760,13 @@ function _gopt_ingest(mesh::Mesh,element_numbers,element_high_water,movable,
 end
 
 function _gopt_finish(state,mesh,active,swaps,relocations;positive=true)
-    kept=Int32[]
+    live=count(index->!state.cells[index].deleted,active)
+    kept=Vector{Int32}(undef,live);position=0
     for index in active
-        state.cells[index].deleted || push!(kept,index)
+        state.cells[index].deleted || (kept[position+=1]=index)
     end
-    output=Matrix{Int32}(undef,4,length(kept));tags=UInt64[];physical=Int32[]
+    output=Matrix{Int32}(undef,4,live)
+    tags=Vector{UInt64}(undef,live);physical=Vector{Int32}(undef,live)
     for (column,index) in enumerate(kept)
         vertices=state.cells[index].vertices
         # The exact sign decides: on a cell of near-zero volume the Float64
@@ -776,8 +778,8 @@ function _gopt_finish(state,mesh,active,swaps,relocations;positive=true)
         for slot in 1:4
             output[slot,column]=vertices[slot]
         end
-        push!(tags,state.cells[index].number)
-        push!(physical,state.cells[index].physical)
+        tags[column]=state.cells[index].number
+        physical[column]=state.cells[index].physical
     end
     product=Mesh(state.coords;segs=mesh.segs,seg_tag=mesh.seg_tag,
         tris=mesh.tris,tri_tag=mesh.tri_tag,tets=output,

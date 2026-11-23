@@ -6678,10 +6678,10 @@ end
 function _sorted_tet_faces(tets::AbstractMatrix{<:Integer})
     tables = tets isa Matrix{Int32} ? _tet_tables() : nothing
     tables === nothing && return _build_sorted_tet_faces(tets)
-    return _tet_tables_faces!(_build_sorted_tet_faces, tables, tets)
+    return _tet_tables_faces!(tets -> _build_sorted_tet_faces(tets, tables), tables, tets)
 end
 
-function _build_sorted_tet_faces(tets::AbstractMatrix{<:Integer})
+function _build_sorted_tet_faces(tets::AbstractMatrix{<:Integer}, tables=nothing)
     nt = size(tets, 2)
     faces = Vector{NTuple{3,Int32}}(undef, 4 * nt)
     lowest = typemax(Int); highest = typemin(Int)
@@ -6694,14 +6694,17 @@ function _build_sorted_tet_faces(tets::AbstractMatrix{<:Integer})
         # of the sorted triples, and UInt64 keys sort by radix: a final volume
         # mesh has its face table built several times, and comparing triples
         # was a third of generate(3) on a box.
-        keys = Vector{UInt64}(undef, 4 * nt)
+        # The packed keys and the sort's scratch are working arrays: while a
+        # Volume is meshed its tables hold them for the next table built.
+        keys, scratch = tables === nothing ? (Vector{UInt64}(undef, 4 * nt), Vector{UInt64}(undef, 4 * nt)) :
+            (resize!(tables.sort_keys, 4 * nt), resize!(tables.sort_scratch, 4 * nt))
         pack(f) = (UInt64(f[1]) << 42) | (UInt64(f[2]) << 21) | UInt64(f[3])
         @inbounds for t in 1:nt
             a = Int32(tets[1, t]); b = Int32(tets[2, t]); c = Int32(tets[3, t]); d = Int32(tets[4, t])
             keys[4t-3] = pack(_sort3t(b, c, d)); keys[4t-2] = pack(_sort3t(a, c, d))
             keys[4t-1] = pack(_sort3t(a, b, d)); keys[4t] = pack(_sort3t(a, b, c))
         end
-        sort!(keys)
+        sort!(keys; scratch)
         @inbounds for i in eachindex(keys)
             key = keys[i]
             faces[i] = (Int32(key >> 42), Int32((key >> 21) & 0x1fffff), Int32(key & 0x1fffff))
