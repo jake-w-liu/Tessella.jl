@@ -2091,7 +2091,7 @@ end
 # operand included where the source had its own: Gmsh 4.15.2 stores two
 # abutting rectangles' fragments as 1,2,3,4 and 5,6,7,-2
 # (`getBoundary(...; combined=false)`).
-function _occ_sheet_spec_canon(spec,rep)
+function _occ_sheet_spec_canon(spec,rep,split::Bool=false)
     spec.sg.occ===:plane || return spec
     src=rep.faces[1].wires[1]
     ns=_occ_newell(_occ_chain_samples(
@@ -2119,12 +2119,20 @@ function _occ_sheet_spec_canon(spec,rep)
                 (ar.key isa Tuple && length(ar.key)>=4 && ar.key[1]===:e) ||
                     continue
                 pos=get(srcpos,ar.key[2],nothing)
+                # OpenCASCADE starts a sheet face it cut at the last piece
+                # of its source wire's last edge and stores it backwards
+                # from there (published with `stored_rev`): Gmsh 4.15.2
+                # numbers a split square's left edge Curve 1 and its corner
+                # (0,1) Point 1. A sheet only joined at its rim keeps its
+                # chain from the first edge.
                 r=if pos!==nothing
-                    (pos[1],pos[2]>0 ? ar.key[3] : -ar.key[4])
+                    split ? (-pos[1],pos[2]>0 ? -ar.key[3] : ar.key[4]) :
+                        (pos[1],pos[2]>0 ? ar.key[3] : -ar.key[4])
                 else
                     # a rim taken over from another operand sits where the
                     # source edge it replaced was
-                    _occ_source_slot(rep,src,ar)
+                    sl=_occ_source_slot(rep,src,ar)
+                    sl===nothing ? nothing : split ? (-sl[1],-sl[2]) : sl
                 end
                 r===nothing && continue
                 (best===nothing || r<best[1]) && (best=(r,k))
@@ -2675,8 +2683,28 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             ctag[i]=c;push!(curves,c)
         end
         stag=zeros(Int,length(kept))
+        # a sheet the operation cut (into pieces, or by a section) is
+        # rebuilt; one only joined at its rim keeps its wire
+        function sheet_split(spec)
+            oi=get(spec,:oi,0)
+            (oi>0 && !isvol[oi]) || return false
+            # its pieces, its own and those an owner's piece stands in for
+            n=0
+            for list in (kept,sheet_out), s in list
+                get(s,:oi,0)==oi && (n+=1)
+                for (j,_) in get(s,:standin,())
+                    j==oi && (n+=1)
+                end
+            end
+            n>1 && return true
+            for w in spec.wires, ar in w
+                ar.key isa Tuple && ar.key[1]===:s && return true
+            end
+            return false
+        end
         sheet_canon(spec)=(oi=get(spec,:oi,0);
-            oi>0 && !isvol[oi] ? _occ_sheet_spec_canon(spec,reps[oi]) : spec)
+            oi>0 && !isvol[oi] ?
+                _occ_sheet_spec_canon(spec,reps[oi],sheet_split(spec)) : spec)
         function emit_spec(spec)
             pcdict=Dict{Int,NamedTuple}()
             loop_tags=Int[]
@@ -2827,7 +2855,8 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             spec=kept[fi]
             stag[fi]=verbatim(fi) ? spec.stag : emit_spec(sheet_canon(spec))
             cr=_occ_face_credits(reps,isvol,spec,tol)
-            push!(faces_out,(stag=stag[fi],credit=cr))
+            push!(faces_out,(stag=stag[fi],credit=cr,
+                             srev=!verbatim(fi) && sheet_split(spec)))
             for i in 1:nops
                 (cr&_brep_bit(i))!=0 || continue
                 push!(face_image[i],stag[fi])
@@ -2864,7 +2893,8 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         for spec in sheet_out
             st=verbatim(spec) ? spec.stag : emit_spec(sheet_canon(spec))
             cr=_occ_face_credits(reps,isvol,spec,tol)
-            push!(faces_out,(stag=st,credit=cr))
+            push!(faces_out,(stag=st,credit=cr,
+                             srev=!verbatim(spec) && sheet_split(spec)))
             for i in 1:nops
                 (cr&_brep_bit(i))!=0 || continue
                 push!(face_image[i],st)
@@ -3133,7 +3163,8 @@ function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,odt,tdt,requested,
         ktag2=Dict{Int,Int}()   # sm stag -> kernel tag for free faces
         for fe in ofaces
             st=fe.stag
-            _model_occ_boolean_face!(pub,st,caller)
+            _model_occ_boolean_face!(pub,st,caller;
+                                     stored_rev=get(fe,:srev,false))
             ktag2[st]=pub.ktags[(2,st)]
         end
         for p in pieces

@@ -91,6 +91,34 @@ end
     end
 end
 
+# A square cut by a disk over its right edge. OpenCASCADE rebuilds the cut
+# square from the last piece of its last edge, stored backwards: Gmsh
+# 4.15.2 numbers the left edge Curve 1 from Point 1 = (0,1,0), and the
+# disk's outer piece starts at the arc ending at the disk's origin.
+@testset "OCC fragment numbering of a cut sheet" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        s=occ.add_rectangle(0,0,0,1,1)
+        d=occ.add_disk(1.0,0.5,0,0.3,0.3)
+        occ.fragment([(2,s)],[(2,d)])
+        occ.synchronize()
+        pts=NTuple{3,Float64}[]
+        for (_,t) in A.model.get_entities(0)
+            v=A.model.get_value(0,t,Float64[])
+            push!(pts,(v[1],v[2],v[3]))
+        end
+        @test all(maximum(abs.(pts[k].-q))<1e-12 for (k,q) in
+                  enumerate(((0.0,1.0,0.0),(0.0,0.0,0.0),(1.0,1.0,0.0))))
+        bnd(t)=[c for (_,c) in A.model.get_boundary([(2,t)],false,true)]
+        @test bnd(1)==[1,6,5,-4,3,2]
+        @test bnd(3)==[8,9,-7]
+    finally
+        A.finalize()
+    end
+end
+
 # examples/boolean/simple5.geo: five tilted disks through a cylinder. A
 # plane's ellipse on the cylinder is cut at the seam only; the vertex at the
 # ellipse's own origin belongs to sections of two curved faces (crossed
