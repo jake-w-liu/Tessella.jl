@@ -10656,33 +10656,56 @@ function _model_oriented_shell_volume(
     faces::Vector{NTuple{3,Int32}},shell::Int,caller::AbstractString)
     isempty(faces) && throw(ArgumentError(
         "$caller: Surface Loop[$shell] has no triangles"))
-    incidence=Dict{NTuple{2,Int32},Vector{Tuple{Int32,Bool}}}()
-    for (cell,(first_node,second_node,third_node)) in pairs(faces)
+    # The incidences of every edge, as (edge, order of incidence) keys sorted
+    # into edge order: the runs are the edges in sorted order and each run
+    # keeps its incidences in face order, as a table of edge lists would.
+    # Each cell has three incidences, so its neighbours fill three slots.
+    count=length(faces)
+    records=Vector{Tuple{UInt64,Int32}}(undef,3count)
+    @inbounds for (cell,(first_node,second_node,third_node)) in pairs(faces)
+        corner=0
         for (start_node,stop_node) in
                 ((first_node,second_node),(second_node,third_node),
                  (third_node,first_node))
-            edge=start_node<stop_node ? (start_node,stop_node) :
-                                        (stop_node,start_node)
-            push!(get!(Vector{Tuple{Int32,Bool}},incidence,edge),
-                  (Int32(cell),start_node<stop_node))
+            low,high=minmax(start_node,stop_node)
+            key=(UInt64(reinterpret(UInt32,low))<<32)|UInt64(reinterpret(UInt32,high))
+            corner+=1
+            records[3(cell-1)+corner]=(key,Int32(3(cell-1)+corner-1))
         end
     end
-    adjacency=[Tuple{Int32,Bool}[] for _ in eachindex(faces)]
-    for edge in sort!(collect(keys(incidence)))
-        entries=incidence[edge]
-        length(entries)==2 || throw(ArgumentError(
-            "$caller: Surface Loop[$shell] triangle edge $edge has " *
-            "incidence $(length(entries)); expected 2"))
-        (first_cell,first_direction),(second_cell,second_direction)=entries
-        same_direction=first_direction==second_direction
-        push!(adjacency[first_cell],(second_cell,same_direction))
-        push!(adjacency[second_cell],(first_cell,same_direction))
+    sort!(records)
+    direction(incidence)=begin
+        cell=incidence÷3+1;face=faces[cell];corner=incidence%3+1
+        start_node=face[corner];stop_node=face[corner%3+1]
+        (Int32(cell),start_node<stop_node)
     end
+    neighbors=Vector{Tuple{Int32,Bool}}(undef,3count)
+    filled=zeros(UInt8,count)
+    position=1
+    @inbounds while position<=length(records)
+        key=records[position][1];stop=position
+        while stop<length(records) && records[stop+1][1]==key
+            stop+=1
+        end
+        if stop-position+1!=2
+            edge=(reinterpret(Int32,UInt32(key>>32)),reinterpret(Int32,UInt32(key&0xffffffff)))
+            throw(ArgumentError(
+                "$caller: Surface Loop[$shell] triangle edge $edge has " *
+                "incidence $(stop-position+1); expected 2"))
+        end
+        first_cell,first_direction=direction(Int(records[position][2]))
+        second_cell,second_direction=direction(Int(records[stop][2]))
+        same_direction=first_direction==second_direction
+        neighbors[3(first_cell-1)+(filled[first_cell]+=0x01)]=(second_cell,same_direction)
+        neighbors[3(second_cell-1)+(filled[second_cell]+=0x01)]=(first_cell,same_direction)
+        position=stop+1
+    end
+    adjacency(cell)=view(neighbors,3(cell-1)+1:3(cell-1)+Int(filled[cell]))
     seen=falses(length(faces));flipped=falses(length(faces))
     seen[1]=true;stack=Int32[1];visited=0
     while !isempty(stack)
         cell=pop!(stack);visited+=1
-        for (neighbor,same_direction) in adjacency[cell]
+        for (neighbor,same_direction) in adjacency(cell)
             required_flip=xor(flipped[cell],same_direction)
             if seen[neighbor]
                 flipped[neighbor]==required_flip || throw(ArgumentError(
