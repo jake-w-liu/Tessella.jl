@@ -10506,7 +10506,14 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
     # evaluators — a curved or geometrically inconsistent surface must reject
     # through the planar-surface contract, not a downstream evaluator error.
     # Transfinite surfaces grade their boundary laws directly instead.
-    if !haskey(m.meshing.transfinite_surfaces,t) && _surface_mesh_algorithm(m,t)!=3
+    # An OpenCASCADE plane carries its own frame: Gmsh never asks whether
+    # its boundary is coplanar (STEP vertices are not to 1e-12), and the
+    # native producer meshes it in that frame.
+    occ_plane=let geometry=get(m.surface_geometry,t,nothing)
+        geometry!==nothing && hasproperty(geometry,:occ) && geometry.occ===:plane
+    end
+    if !haskey(m.meshing.transfinite_surfaces,t) && _surface_mesh_algorithm(m,t)!=3 &&
+       !(occ_plane && (_return_surface_production || _mesh_input!==nothing))
         _model_surface_plane_admission(m,t,caller)
     end
     forced=Dict{Int,Vector{Float64}}()
