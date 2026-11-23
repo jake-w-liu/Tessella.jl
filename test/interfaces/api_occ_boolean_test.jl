@@ -600,7 +600,7 @@ end
     @test occ.get_mass(3,1)≈1.0
     @test occ.get_mass(2,7)≈0.25
     # Gmsh lists every face of the rebuilt solid: 7,8,...,13,7
-    @test_broken out==[(3,1),(2,7),(2,8),(2,9),(2,10),(2,11),(2,12),(2,13),(2,7)]
+    @test out==[(3,1),(2,7),(2,8),(2,9),(2,10),(2,11),(2,12),(2,13),(2,7)]
 end
 
 @testset "occ.fragment — tangent (coincident) sheet credits the shared face" begin

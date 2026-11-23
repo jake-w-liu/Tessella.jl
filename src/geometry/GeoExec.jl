@@ -9373,6 +9373,11 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         # skipping produces the observable-equivalent model.
         mesh_size<=0 && return
         Base.inferencebarrier(set_point_mesh_size!)(m,point_tags,mesh_size)
+        # Gmsh also sets the size on the OpenCASCADE vertex, so it stays
+        # with the vertex through later Booleans (baffles.geo sizes its
+        # boxes' corners 0.2 before the fragment)
+        Base.inferencebarrier(Model._model_occ_set_vertex_sizes!)(
+            m,point_tags,Float64(mesh_size))
         return
     elseif (mm=match(
             r"^Transfinite\s+(?:Curve|Line)\s*(.*?)\s*=\s*(.*?)\s*;$",

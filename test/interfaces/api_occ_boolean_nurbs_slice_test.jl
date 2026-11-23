@@ -11,6 +11,8 @@ const A=Tessella.API
 # the quadratic sweep of squares 2, 3, 2 wide, cut at z = 0.7), 20 points,
 # 12 surfaces, 2 volumes.
 @testset "OCC fragment of a loft by a plane" begin
+  # the traced sections take about 30 s interpreted: compiled runs only
+  if Base.JLOptions().compile_enabled==1
     A.initialize()
     try
         A.option("General.Terminal",0)
@@ -43,6 +45,70 @@ const A=Tessella.API
             push!(areas,occ.get_mass(2,t))
         end
         @test count(a->isapprox(a,8.4681;rtol=1e-9),areas)==1
+    finally
+        A.finalize()
+    end
+  end
+end
+
+# examples/boolean/baffles.geo: two boxes and four rectangles, two of them
+# crossing a box wall. Gmsh 4.15.2 numbers the sheets' pieces 21-25 (each
+# sheet's in its stored-edge order) before the rebuilt boxes' faces 26-36,
+# embeds 17, 22, 24, 20 in Volume 1 and 25 in Volume 2 (not the piece
+# outside, nor the wall-crossing pieces' joined cell), and keeps each cut
+# line inside a box face as an internal edge of that face.
+@testset "OCC fragment of boxes by baffles" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        occ.add_box(0,0,0,1,1,1;tag=1); occ.add_box(1,0,0,1,1,1;tag=2)
+        occ.add_rectangle(0.4,0.7,0.2,0.3,0.3;tag=17)
+        occ.add_rectangle(-0.2,0.3,0.5,0.3,0.3;tag=18)
+        occ.add_rectangle(0.8,-0.2,0.5,0.3,0.3;tag=19)
+        occ.add_rectangle(0.3,0.3,0.5,0.3,0.3;tag=20)
+        out,map=occ.fragment([(3,1),(3,2)],[(2,17),(2,18),(2,19),(2,20)])
+        occ.synchronize()
+        @test out==[(3,1),(3,2),(2,17),(2,21),(2,22),(2,23),(2,24),(2,25),
+                    (2,20),(2,26),(2,27),(2,28),(2,29),(2,30),(2,31),(2,17),
+                    (2,20),(2,32),(2,33),(2,34),(2,35),(2,36)]
+        @test map==[[(3,1)],[(3,2)],[(2,17)],[(2,21),(2,22)],
+                    [(2,23),(2,24),(2,25)],[(2,20)]]
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[34,46,18,2]
+        @test A.mesh.get_embedded(3,1)==[(2,17),(2,22),(2,24),(2,20)]
+        @test A.mesh.get_embedded(3,2)==[(2,25)]
+        c=occ.get_center_of_mass
+        @test all(isapprox.(c(2,22),(0.05,0.45,0.5);atol=1e-12))
+        @test all(isapprox.(c(2,24),(0.9,0.05,0.5);atol=1e-12))
+        # five box faces carry a sheet's cut line (Gmsh: 26, 27, 30, 31, 32)
+        n=0
+        for t in 26:36
+            n+=length(A.mesh.get_embedded(2,t))
+        end
+        @test n==5
+    finally
+        A.finalize()
+    end
+end
+
+# examples/boolean/simple5.geo: five tilted disks through a cylinder. A
+# plane's ellipse on the cylinder is cut at the seam only; the vertex at the
+# ellipse's own origin belongs to sections of two curved faces (crossed
+# cylinders). Gmsh 4.15.2: 12/18/18/6.
+@testset "OCC fragment of a cylinder by tilted disks" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        for i in 1:5
+            occ.add_disk(0,0,0,1,1;tag=i)
+            occ.rotate([(2,i)],0,0,0,1,0,0,π/6)
+            occ.translate([(2,i)],0,0,i/5)
+        end
+        occ.add_cylinder(0,0,-0.5,0,0,2,0.5;tag=1)
+        occ.fragment([(3,1)],[(2,i) for i in 1:5])
+        occ.synchronize()
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[12,18,18,6]
     finally
         A.finalize()
     end
