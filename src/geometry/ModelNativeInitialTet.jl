@@ -639,35 +639,48 @@ function _model_native_volume_input_constraints(m,volume,geometry,authority,call
         product isa MixedMesh && product.entity_data!==nothing || throw(ArgumentError(
             "$caller: actual Surface[$surface] lacks its generated cell product"))
         destination=surface in boundary_set ? outer : embedded
-        folded_faces=_volume_boundary_faces(product)
-        cursor=1
-        for (block,labels) in zip(product.blocks,product.entity_data.external_element_tags)
-            block.msh in (2,3) || isempty(block.nodes) || throw(ArgumentError(
-                "$caller: actual Surface[$surface] requires linear Triangle or Quad cells"))
-            for (column,label) in enumerate(labels)
-                # Use the same Triangle/Quad diagonal policy as the PLC builder.
-                count=block.msh==2 ? 1 : 2
-                for index in cursor:(cursor+count-1)
-                    face=folded_faces[index]
-                    push!(destination,(surface,label,ntuple(i->actual_row(product,face[i]),3)))
-                end
-                cursor+=count
-            end
-        end
+        _model_native_constraint_faces!(destination,surface,product::MixedMesh,actual_row,caller)
     end
     for curve in curves
         product=_model_mesh_product(authority,1,curve;caller,shared=true)
         product===nothing && continue
-        for (block,labels) in zip(product.blocks,product.entity_data.external_element_tags)
-            block.msh==1 || isempty(block.nodes) || throw(ArgumentError(
-                "$caller: actual Curve[$curve] requires linear Line cells"))
-            for (column,label) in enumerate(labels)
-                edge=ntuple(i->actual_row(product,block.nodes[i,column]),2)
-                push!(edges,(curve,label,edge))
-            end
-        end
+        _model_native_constraint_edges!(edges,curve,product::MixedMesh,actual_row,caller)
     end
     return (outer_faces=outer,embedded_faces=embedded,edges=edges)
+end
+
+# The bodies of the two loops above, behind a typed product: the product
+# lookup is not inferred, and each row binding was a dynamic call.
+function _model_native_constraint_faces!(destination,surface,product::MixedMesh,actual_row,caller)
+    folded_faces=_volume_boundary_faces(product)
+    cursor=1
+    for (block,labels) in zip(product.blocks,product.entity_data.external_element_tags)
+        block.msh in (2,3) || isempty(block.nodes) || throw(ArgumentError(
+            "$caller: actual Surface[$surface] requires linear Triangle or Quad cells"))
+        for (column,label) in enumerate(labels)
+            # Use the same Triangle/Quad diagonal policy as the PLC builder.
+            count=block.msh==2 ? 1 : 2
+            for index in cursor:(cursor+count-1)
+                face=folded_faces[index]
+                push!(destination,(surface,label,(actual_row(product,face[1]),
+                    actual_row(product,face[2]),actual_row(product,face[3]))))
+            end
+            cursor+=count
+        end
+    end
+    return destination
+end
+
+function _model_native_constraint_edges!(edges,curve,product::MixedMesh,actual_row,caller)
+    for (block,labels) in zip(product.blocks,product.entity_data.external_element_tags)
+        block.msh==1 || isempty(block.nodes) || throw(ArgumentError(
+            "$caller: actual Curve[$curve] requires linear Line cells"))
+        for (column,label) in enumerate(labels)
+            edge=(actual_row(product,block.nodes[1,column]),actual_row(product,block.nodes[2,column]))
+            push!(edges,(curve,label,edge))
+        end
+    end
+    return edges
 end
 
 # Certify the exact FEM incidences that generation promises to retain. A

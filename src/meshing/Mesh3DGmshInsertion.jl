@@ -774,7 +774,10 @@ function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
         for k in 1:4
             propagated+=weights[k]*sizes[storage===nothing ? _vert(T,owner,k) : storage[owner][k]]
         end
-        target=Float64(background_size(point...))
+        # Asserted: a constructor call on an inferred value may return
+        # anything, and an untyped size made every acceptance test below a
+        # dynamic call.
+        target=Float64(background_size(point...))::Float64
         (isfinite(propagated) && propagated>0 && isfinite(target) && target>0) ||
             throw(ArgumentError("$caller: insertion size must be finite and positive"))
         lc=extend_boundary ? min(propagated,target) : target

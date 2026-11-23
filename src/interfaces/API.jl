@@ -2448,6 +2448,31 @@ end
     return min(current,next)
 end
 
+# The node rows of one part of `_merge_entity_meshes`, behind a typed mesh:
+# the parts are not inferred, and each row was a dynamic call.
+function _merge_entity_part_nodes!(index,coordinates,mesh::Mesh,entities,identities,caller)
+    remap=Vector{Int32}(undef,nnodes(mesh))
+    for node in 1:nnodes(mesh)
+        owner=entities===nothing ? (-1,Int32(0)) : entities[node]
+        point=ntuple(axis->mesh.coords[axis,node]+0.0,3)
+        # A completed producer can bind its own row identities. Distinct
+        # caller vertices on the same entity may share coordinates.
+        identity=identities===nothing ? nothing : identities[node]
+        identity===nothing || identity>0 || throw(ArgumentError(
+            "$caller: produced vertex identity must be positive"))
+        key=identity===nothing ? (owner[1],owner[2],point) :
+            (typemin(Int),Int32(identity),point)
+        remap[node]=get!(index,key) do
+            length(coordinates)<typemax(Int32) || throw(ArgumentError(
+                "$caller: merged mesh exceeds the Int32 node limit"))
+            push!(coordinates,(mesh.coords[1,node],mesh.coords[2,node],
+                               mesh.coords[3,node]))
+            Int32(length(coordinates))
+        end
+    end
+    return remap
+end
+
 # Concatenate disjoint per-entity meshes into one shared-node mesh, unifying
 # nodes whose ownership and coordinates coincide (boundary nodes on entities
 # common to several parts). Columns of `segs`/`tris`/`tets` stay part-ordered so the
@@ -2470,27 +2495,9 @@ function _merge_entity_meshes(parts,caller::AbstractString;
     for (part,(tag,mesh)) in enumerate(parts)
         node_identities===nothing || length(node_identities[part])==nnodes(mesh) ||
             throw(ArgumentError("$caller: produced vertex identities do not align with geometry rows"))
-        remap=Vector{Int32}(undef,nnodes(mesh))
-        for node in 1:nnodes(mesh)
-            owner=node_entities===nothing || node_entities[part]===nothing ?
-                (-1,Int32(0)) : node_entities[part][node]
-            point=ntuple(axis->mesh.coords[axis,node]+0.0,3)
-            # A completed producer can bind its own row identities. Distinct
-            # caller vertices on the same entity may share coordinates.
-            identity=node_identities===nothing ? nothing : node_identities[part][node]
-            identity===nothing || identity>0 || throw(ArgumentError(
-                "$caller: produced vertex identity must be positive"))
-            key=identity===nothing ? (owner[1],owner[2],point) :
-                (typemin(Int),Int32(identity),point)
-            remap[node]=get!(index,key) do
-                length(coordinates)<typemax(Int32) || throw(ArgumentError(
-                    "$caller: merged mesh exceeds the Int32 node limit"))
-                push!(coordinates,(mesh.coords[1,node],mesh.coords[2,node],
-                                   mesh.coords[3,node]))
-                Int32(length(coordinates))
-            end
-        end
-        remaps[part]=remap
+        remaps[part]=_merge_entity_part_nodes!(index,coordinates,mesh::Mesh,
+            node_entities===nothing ? nothing : node_entities[part],
+            node_identities===nothing ? nothing : node_identities[part],caller)
     end
     length(coordinates)<=typemax(Int32) || throw(ArgumentError(
         "$caller: merged mesh exceeds the Int32 node limit"))
