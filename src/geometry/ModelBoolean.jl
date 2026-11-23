@@ -1964,8 +1964,16 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
         append!(pknots,ts_[2:end-1])
         push!(pknots,ts_[end],ts_[end])
         poly=NURBS.NURBSCurve(1,pknots,seeds_pt)
-        ev=_ModelOCCSectionCurve(:bspline,ts,
-                                 (spl2d=(knotsA,pdegA,cpsA),),poly)
+        # against a plane the curve is the plane's lift of its own pcurve:
+        # it lies in the plane exactly (the plane face is meshed only when
+        # its boundary is coplanar) and off the traced face by the fit
+        # tolerance, which that face's projections absorb. slicer.geo's cut
+        # faces stopped with "Point[2] is not coplanar with Surface[4]".
+        ev=sgB.occ===:plane ?
+            _ModelOCCSectionCurve(:bspline,sgB,
+                                  (spl2d=(knotsB,pdegB,cpsB),),poly) :
+            _ModelOCCSectionCurve(:bspline,ts,
+                                  (spl2d=(knotsA,pdegA,cpsA),),poly)
         curve=(kind=:bspline,curve=ev,
                g=(occ=:copied_curve,curve=ev),ctype=:copied_curve)
         push!(out,(curve=curve,closed=closed,
