@@ -2141,7 +2141,15 @@ function _api_support_uniform_tets!(edges::Dict{NTuple{2,Int32},Tuple{Int,Int32}
         at[Int(a)]+=1;other[at[Int(a)]]=Int32(b)
     end
     stamp=zeros(Int32,nodes)
-    sizehint!(edges,total÷4)
+    # Count the distinct edges first: the table is sized once, exactly.
+    distinct=0
+    @inbounds for a in 1:nodes,k in first[a]+1:first[a+1]
+        b=other[k]
+        stamp[b]==a && continue
+        stamp[b]=Int32(a);distinct+=1
+    end
+    fill!(stamp,Int32(0))
+    sizehint!(edges,distinct)
     @inbounds for a in 1:nodes,k in first[a]+1:first[a+1]
         b=other[k]
         stamp[b]==a && continue
