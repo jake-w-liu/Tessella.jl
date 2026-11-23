@@ -10465,6 +10465,12 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
             return _recombine3d_fold_surface_part(m,t,
                 _return_surface_production ? production : mesh)
         end
+        if _return_surface_production && _gmsh_native_occ_admitted(m,t,algorithm)
+            production=_gmsh_native_occ_surface(m,t,options,_mesh_input,
+                _mesh_node_high_water,caller;algorithm,size_field,
+                element_high_water=_mesh_element_high_water)
+            return _recombine3d_fold_surface_part(m,t,production)
+        end
         if _return_surface_production
             # meshGFace consumes the actual lower-dimensional products, so
             # the detached Point/Curve producer supplies the boundary

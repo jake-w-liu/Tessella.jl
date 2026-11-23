@@ -90,6 +90,78 @@ end
 (background::_GmshRuledSurfaceBackground)(u,v)=
     background.background(_surface_metric_lift(background.chart,u,v)...)
 
+_gmsh_chart_background(chart::_GmshRuledChart,m,tag,options,size_field,caller)=
+    _GmshRuledSurfaceBackground(chart,
+        _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller))
+
+# ── OpenCASCADE parametric face without seam or period ─────────────────────
+# `meshGenerator` (not `meshGeneratorPeriodic`) serves an OCC face that is
+# neither periodic nor bounded by a seam: a trimmed B-spline or Bezier patch.
+# Its chart is the OCC surface: `GFace::point`, `firstDer` (D1), and the
+# boundary parameters from the edges' pcurves (`reparamOnFace`).
+struct _GmshOCCChart{G,L,F}
+    geometry::G
+    lift::L
+    form::F
+    tag::Int
+    occ::Bool
+end
+struct _GmshOCCLift{G}
+    geometry::G
+end
+(lift::_GmshOCCLift)(u,v)=_occ_surface_point(lift.geometry,Float64(u),Float64(v))
+struct _GmshOCCFirstForm{G}
+    geometry::G
+end
+function (form::_GmshOCCFirstForm)(u,v)
+    _,du,dv=_occ_surface_d1(form.geometry,Float64(u),Float64(v))
+    return (Mesh2D._gmsh_dot3(du,du),Mesh2D._gmsh_dot3(dv,du),
+            Mesh2D._gmsh_dot3(dv,dv))
+end
+@inline _surface_metric_lift(chart::_GmshOCCChart,u,v)=chart.lift(u,v)
+_native_frame_lift(chart::_GmshOCCChart)=chart.lift
+_native_smoothing_metric(chart::_GmshOCCChart)=chart.form
+struct _GmshOCCChartBackground{B}
+    background::B
+end
+(background::_GmshOCCChartBackground)(u,v)=background.background(u,v)
+_gmsh_chart_background(chart::_GmshOCCChart,m,tag,options,size_field,caller)=
+    _GmshOCCChartBackground(_OCCSurfaceParamBackgroundSize(m,tag,chart.geometry,
+        options,size_field,String(caller)))
+
+function _gmsh_native_occ_admitted(m::GeoModel,tag::Int,algorithm)
+    algorithm in (5,6) || return false
+    geometry=get(m.surface_geometry,tag,nothing)
+    (geometry!==nothing && hasproperty(geometry,:occ) &&
+     geometry.occ in (:tensor_bspline,:tensor_bezier)) || return false
+    (_brep_uperiod(geometry)>0 || _brep_vperiod(geometry)>0) && return false
+    # A natural face (no bounding wire) has no boundary to start from.
+    hasproperty(geometry,:natural_bounds) && return false
+    count(_->true,(c for loop in m.surfaces[tag] for c in m.loops[loop]))>=3 || return false
+    _model_surface_recombined(m,tag) && return false
+    haskey(m.periodic,(2,tag)) && return false
+    any(pair->first(pair)[1]==2 && abs(Int(last(pair).master_entity))==tag,
+        m.periodic) && return false
+    isempty(get(m.embeds,(2,tag),NTuple{2,Int}[])) || return false
+    # A curve met twice is a seam.
+    seen=Set{Int}()
+    for loop in m.surfaces[tag],signed in m.loops[loop]
+        abs(signed) in seen && return false
+        push!(seen,abs(signed))
+    end
+    return true
+end
+
+function _gmsh_native_occ_surface(m::GeoModel,tag::Int,options,input,high_water,
+                                  caller;algorithm=6,size_field=nothing,
+                                  element_high_water=UInt64(0))
+    geometry=m.surface_geometry[tag]
+    chart=_GmshOCCChart(geometry,_GmshOCCLift(geometry),_GmshOCCFirstForm(geometry),
+        tag,true)
+    return _gmsh_native_chart_surface(m,tag,chart,options,input,high_water,caller,
+        algorithm,size_field,element_high_water,nothing,nothing)
+end
+
 # Whether the ruled producer below serves Surface `tag`: a warped built-in
 # patch meshed by Delaunay or Frontal-Delaunay, without the recombination
 # and periodic paths the plane producer has and this one has not been given.
@@ -116,8 +188,17 @@ end
 function _gmsh_native_ruled_surface_run(m::GeoModel,tag::Int,options,input,
                                         high_water,caller,algorithm,size_field,
                                         element_high_water,forced,_periodic_positions)
+    return _gmsh_native_chart_surface(m,tag,_gmsh_ruled_chart(m,tag,caller),options,
+        input,high_water,caller,algorithm,size_field,element_high_water,forced,
+        _periodic_positions)
+end
+
+# The meshGenerator path on a parametric chart: `chart` gives `lift(u,v)`,
+# the first fundamental form `form(u,v)` and the source parameters.
+function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
+                                    high_water,caller,algorithm,size_field,
+                                    element_high_water,forced,_periodic_positions)
     authority,limit=_gmsh_native_surface_lower_input(m,options,input,high_water,caller)
-    chart=_gmsh_ruled_chart(m,tag,caller)
     next_tag=Ref{UInt64}(limit)
     source=_gmsh_native_surface_source(m,tag,authority,chart,caller;
         ctx_lc=options.ctx_lc,forced,next_tag,_periodic_positions)
@@ -130,8 +211,7 @@ function _gmsh_native_ruled_surface_run(m::GeoModel,tag::Int,options,input,
     if length(source.tags)!=3
         embedded_points,_=_model_surface_embedding_tags(m,tag,caller)
         sizes=_gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded_points)
-        background=_GmshRuledSurfaceBackground(chart,
-            _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller))
+        background=_gmsh_chart_background(chart,m,tag,options,size_field,caller)
         background_sizes=copy(sizes)
         model_vertices=Int32[]
         for point in embedded_points
