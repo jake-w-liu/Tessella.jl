@@ -7331,7 +7331,7 @@ function _brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},
         end
     end
     # sections crossing each other on a shared face cut each other there
-    _brep_section_crossings!(sec_cuts,sections,esec_skip,tol)
+    _brep_section_crossings!(sec_cuts,sections,esec_skip,tol;solids=solids)
     # section sub-edges, cut at both faces' seam lifts and contact cuts
     sec_edges=NamedTuple[]
     secs_pf=[[NamedTuple[] for _ in solids[i].faces] for i in 1:N]
@@ -7648,15 +7648,20 @@ end
 # other there: the crossing is a vertex of both, so the face's wire graph
 # splits into regions at it. Without the cut the faces stayed whole and a
 # fuse of two such cylinders returned one of them unchanged.
-function _brep_section_crossings!(sec_cuts,sections,skip,tol)
+function _brep_section_crossings!(sec_cuts,sections,skip,tol;solids=nothing)
     n=length(sections)
-    # a closed ellipse section has a vertex at its own origin (the +X end
-    # of its major axis), as OpenCASCADE's intersection curve: Gmsh 4.15.2
-    # splits the crossed cylinders' ellipses at (r,±r,0)
+    # a closed ellipse section of two curved faces has a vertex at its own
+    # origin (the +X end of its major axis), as OpenCASCADE's intersection
+    # curve: Gmsh 4.15.2 splits the crossed cylinders' ellipses at (r,±r,0).
+    # A plane's ellipse on a cylinder is cut at the cylinder's seam only
+    # (simple5.geo: 12 points).
     for si in 1:n
         skip[si] && continue
         A=sections[si]
         (A.closed && A.curve.kind===:ellipse) || continue
+        solids!==nothing &&
+            (solids[A.oi].faces[A.fa].sg.occ===:plane ||
+             solids[A.oj].faces[A.fb].sg.occ===:plane) && continue
         for (lo,hi) in A.spans, k in -2:3
             t=k*_OCC_TWO_PI
             (lo+tol<t<hi-tol) || continue
@@ -7704,7 +7709,9 @@ function _brep_section_crossings!(sec_cuts,sections,skip,tol)
 end
 
 # The order of a split sheet face's pieces in OpenCASCADE: as its own edges
-# meet them, edge by edge in stored order and each edge's pieces along it;
+# meet them, edge by edge in stored order (the chain's first edge, then the
+# rest backwards: baffles.geo's Surface 19 lists its piece in the first box
+# before the one in the second) and each edge's pieces along it;
 # then the pieces bounded only by other shapes' edges, as those edges meet
 # them: the last operand's edges first, each operand's edges in stored
 # order, the piece inside the operand owning the edge first. Gmsh
@@ -7723,7 +7730,9 @@ function _brep_regions_sheet_order(S,f,regions,arcs,cycles,
     end
     order=Int[]
     add(ri)=(ri in order || push!(order,ri))
-    for wire in f.wires, (eidx,sgn,_) in wire
+    for wire in f.wires, kk in Iterators.flatten((1:min(1,length(wire)),
+                                                 length(wire):-1:2))
+        (eidx,sgn,_)=wire[kk]
         ct=S.ctags[eidx]
         pieces=Tuple{Float64,Int}[]
         for (a,ar) in enumerate(arcs)

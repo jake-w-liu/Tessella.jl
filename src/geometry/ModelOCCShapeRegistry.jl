@@ -281,11 +281,14 @@ function _model_occ_synchronize!(m::GeoModel)
             m.next_tag[3]=max(m.next_tag[3],tag)
             # internal vertices of a Boolean result face (a point contact
             # with another shape) are embedded points of the surface
+            # (and internal edges: a sheet's cut line inside the face)
             for vertex in get(shape.geometry,:internal,())
                 entry=get(kernel.shape_tags,vertex,nothing)
-                (entry===nothing || !haskey(m.points,entry[2])) && continue
+                entry===nothing && continue
+                (entry[1]==0 ? haskey(m.points,entry[2]) :
+                 entry[1]==1 && haskey(m.curves,entry[2])) || continue
                 inner=get!(Vector{NTuple{2,Int}},m.embeds,(2,tag))
-                (0,entry[2]) in inner || push!(inner,(0,entry[2]))
+                (entry[1],entry[2]) in inner || push!(inner,(entry[1],entry[2]))
             end
             imported=true
         end
