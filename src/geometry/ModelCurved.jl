@@ -7,6 +7,15 @@
 # Julia adaptation/changes: Tessella contributors, 2026; notices corrected 2026-11-14.
 # Licenses apply to their respective portions; see LICENSES/README.md.
 
+# OCCT's `ElCLib`/`ElSLib` value and derivative expressions as Gmsh 4.15.2's
+# Windows build evaluates them: MinGW, no FMA contraction, x87 `sin`/`cos`
+# (`_gm87_sincos`; Gmsh's own `cos(pi/2)` is 6.123031769111886e-17). On
+# 1000 random parameters per face, `getValue`/`getDerivative` of an OCC
+# sphere, cylinder, cone and torus agree bit for bit with the unfused x87
+# forms; the fused forms missed a quarter of the cone values. Elsewhere the
+# contraction is kept.
+@inline _occ_fma(a,b,c)=Sys.iswindows() ? a*b+c : fma(a,b,c)
+
 # ── Curved entity kernel ─────────────────────────────────────────────────────
 #
 # Gmsh built-in-kernel curved geometry. Arcs (`:circle`, `:ellipse`) carry an
@@ -532,7 +541,7 @@ end
 # on the renormalized axis, translation c − M·c. Returns (M rows, loc).
 function _occ_trsf_rot(c,axis,ang)
     aV=_occ_dir(axis); A,B,C=aV
-    s,co=_gm_sincos(ang); om=1.0-co
+    s,co=_gm87_sincos(ang); om=1.0-co
     M=((0.0*s+1.0+(-C*C-B*B)*om, -C*s+(A*B)*om,      B*s+(A*C)*om),
        (    C*s+(A*B)*om,      0.0*s+1.0+(-A*A-C*C)*om, -A*s+(B*C)*om),
        (   -B*s+(A*C)*om,          A*s+(B*C)*om,    0.0*s+1.0+(-A*A-B*B)*om))
@@ -616,21 +625,21 @@ function _add_occ_point!(m::GeoModel,p::NTuple{3,Float64})
 end
 
 # `ElCLib2d::LineValue`/`CircleValue` — the 2-D meridian pcurve evals.
-@inline _occ_lin2d_eval(o,d,t) = (fma(t,d[1],o[1]),fma(t,d[2],o[2]))
+@inline _occ_lin2d_eval(o,d,t) = (_occ_fma(t,d[1],o[1]),_occ_fma(t,d[2],o[2]))
 @inline function _occ_circ2d_eval(o,x,r,t)
     # gp_Circ2d XDirection x and derived YDirection (−x.y, x.x).
-    s,c=_gm_sincos(t)
+    s,c=_gm87_sincos(t)
     A1,A2=r*c,r*s
-    return (fma(A1,x[1],-(A2*x[2]))+o[1],fma(A1,x[2],A2*x[1])+o[2])
+    return (_occ_fma(A1,x[1],-(A2*x[2]))+o[1],_occ_fma(A1,x[2],A2*x[1])+o[2])
 end
 
 # `ElCLib2d::EllipseValue` — o + a·cos·x + b·sin·ŷ with gp_Elips2d's
 # XDirection x (major radius a), minor radius b, derived YDirection
 # (−x.y, x.x).
 @inline function _occ_ellips2d_eval(o,x,a,b,t)
-    s,c=_gm_sincos(t)
+    s,c=_gm87_sincos(t)
     A1,A2=a*c,b*s
-    return (fma(A1,x[1],-(A2*x[2]))+o[1],fma(A1,x[2],A2*x[1])+o[2])
+    return (_occ_fma(A1,x[1],-(A2*x[2]))+o[1],_occ_fma(A1,x[2],A2*x[1])+o[2])
 end
 
 # The reference direction OCC assigns to `gp_Ax2(origin, axis)` — the
@@ -648,36 +657,36 @@ function _occ_circle_point(g,t::Float64)
     hasproperty(g,:native_geometry) && return _model_native_occ_circle_point(g.native_geometry,t)
     hasproperty(g,:native_arithmetic) && return _model_native_occ_circle_point(g,t)
     Y=_occ_circle_y(g)
-    s,c=_gm_sincos(t)
+    s,c=_gm87_sincos(t)
     A1,A2=g.r*c,g.r*s
     C,X=g.center,g.X
-    return (fma(A1,X[1],A2*Y[1])+C[1],
-            fma(A1,X[2],A2*Y[2])+C[2],
-            fma(A1,X[3],A2*Y[3])+C[3])
+    return (_occ_fma(A1,X[1],A2*Y[1])+C[1],
+            _occ_fma(A1,X[2],A2*Y[2])+C[2],
+            _occ_fma(A1,X[3],A2*Y[3])+C[3])
 end
 
 function _occ_circle_derivative(g,t::Float64)
     hasproperty(g,:native_geometry) && return _model_native_occ_circle_derivative(g.native_geometry,t)
     hasproperty(g,:native_arithmetic) && return _model_native_occ_circle_derivative(g,t)
     Y=_occ_circle_y(g)
-    s,c=_gm_sincos(t)
+    s,c=_gm87_sincos(t)
     Xc,Yc=g.r*c,g.r*s
     X=g.X
-    return (fma(-Yc,X[1],Xc*Y[1]),
-            fma(-Yc,X[2],Xc*Y[2]),
-            fma(-Yc,X[3],Xc*Y[3]))
+    return (_occ_fma(-Yc,X[1],Xc*Y[1]),
+            _occ_fma(-Yc,X[2],Xc*Y[2]),
+            _occ_fma(-Yc,X[3],Xc*Y[3]))
 end
 
 function _occ_circle_second_derivative(g,t::Float64)
     hasproperty(g,:native_geometry) && return _model_native_occ_circle_second_derivative(g.native_geometry,t)
     hasproperty(g,:native_arithmetic) && return _model_native_occ_circle_second_derivative(g,t)
     Y=_occ_circle_y(g)
-    s,c=_gm_sincos(t)
+    s,c=_gm87_sincos(t)
     Xc,Yc=g.r*c,g.r*s
     X=g.X
-    return (fma(-Xc,X[1],(-Yc)*Y[1]),
-            fma(-Xc,X[2],(-Yc)*Y[2]),
-            fma(-Xc,X[3],(-Yc)*Y[3]))
+    return (_occ_fma(-Xc,X[1],(-Yc)*Y[1]),
+            _occ_fma(-Xc,X[2],(-Yc)*Y[2]),
+            _occ_fma(-Xc,X[3],(-Yc)*Y[3]))
 end
 
 # `ElCLib::EllipseValue`/`EllipseD1`/`EllipseD2` — the two-radius form of the
@@ -686,40 +695,40 @@ end
 # re-derived (`gp_Ax2` frames need not satisfy Y = n×X after transforms).
 function _occ_ellipse_point(g,t::Float64)
     Y=g.Y
-    s,c=_gm_sincos(t)
+    s,c=_gm87_sincos(t)
     A1,A2=g.rx*c,g.ry*s
     C,X=g.center,g.X
-    return (fma(A1,X[1],A2*Y[1])+C[1],
-            fma(A1,X[2],A2*Y[2])+C[2],
-            fma(A1,X[3],A2*Y[3])+C[3])
+    return (_occ_fma(A1,X[1],A2*Y[1])+C[1],
+            _occ_fma(A1,X[2],A2*Y[2])+C[2],
+            _occ_fma(A1,X[3],A2*Y[3])+C[3])
 end
 
 function _occ_ellipse_derivative(g,t::Float64)
     Y=g.Y
-    s,c=_gm_sincos(t)
+    s,c=_gm87_sincos(t)
     # `EllipseD1` — −R1·sin·X + R2·cos·Y.
     Xs,Yd=g.rx*s,g.ry*c
     X=g.X
-    return (fma(-Xs,X[1],Yd*Y[1]),
-            fma(-Xs,X[2],Yd*Y[2]),
-            fma(-Xs,X[3],Yd*Y[3]))
+    return (_occ_fma(-Xs,X[1],Yd*Y[1]),
+            _occ_fma(-Xs,X[2],Yd*Y[2]),
+            _occ_fma(-Xs,X[3],Yd*Y[3]))
 end
 
 function _occ_ellipse_second_derivative(g,t::Float64)
     Y=g.Y
-    s,c=_gm_sincos(t)
+    s,c=_gm87_sincos(t)
     Xc,Yc=g.rx*c,g.ry*s
     X=g.X
-    return (fma(-Xc,X[1],(-Yc)*Y[1]),
-            fma(-Xc,X[2],(-Yc)*Y[2]),
-            fma(-Xc,X[3],(-Yc)*Y[3]))
+    return (_occ_fma(-Xc,X[1],(-Yc)*Y[1]),
+            _occ_fma(-Xc,X[2],(-Yc)*Y[2]),
+            _occ_fma(-Xc,X[3],(-Yc)*Y[3]))
 end
 
 # `ElCLib::LineValue`/`LineD1` — `U·dir + loc` on the stored `gp_Lin`
 # parametrization (not the endpoint chord).
 @inline _occ_line_point(g,t::Float64) =
-    (fma(t,g.dir[1],g.origin[1]), fma(t,g.dir[2],g.origin[2]),
-     fma(t,g.dir[3],g.origin[3]))
+    (_occ_fma(t,g.dir[1],g.origin[1]), _occ_fma(t,g.dir[2],g.origin[2]),
+     _occ_fma(t,g.dir[3],g.origin[3]))
 
 # `ElCLib2d` pcurve eval — the `Geom2d_Line`/`Geom2d_Circle` `D0`/`D1`
 # bodies used by `Adaptor2d_Curve2d` on a stored face pcurve.
@@ -759,12 +768,12 @@ function _occ_pcurve_d0(pc,t::Float64)
         # conic tangent half-angle reparam; v constant.
         inner,u0,us,vv=pc.tan2d
         s,_,_=_occ_conic_reparam(inner,t)
-        return fma(us,s,u0),vv
+        return _occ_fma(us,s,u0),vv
     elseif hasproperty(pc,:tan2dv)
         # Fill v-edge trace: v(t) = v0 + vs·inner(t); u constant `uu`.
         inner,uu,v0,vs=pc.tan2dv
         s,_,_=_occ_conic_reparam(inner,t)
-        return uu,fma(vs,s,v0)
+        return uu,_occ_fma(vs,s,v0)
     elseif hasproperty(pc,:spl2d)
         knots,p,cps=pc.spl2d
         return _occ_spl2d_eval(knots,p,cps,t)
@@ -871,11 +880,11 @@ function _occ_pcurve_d1(pc,t::Float64)
     elseif hasproperty(pc,:tan2d)
         inner,u0,us,vv=pc.tan2d
         s,ds,_=_occ_conic_reparam(inner,t)
-        return (fma(us,s,u0),vv),(us*ds,0.0)
+        return (_occ_fma(us,s,u0),vv),(us*ds,0.0)
     elseif hasproperty(pc,:tan2dv)
         inner,uu,v0,vs=pc.tan2dv
         s,ds,_=_occ_conic_reparam(inner,t)
-        return (uu,fma(vs,s,v0)),(0.0,vs*ds)
+        return (uu,_occ_fma(vs,s,v0)),(0.0,vs*ds)
     elseif hasproperty(pc,:spl2d)
         knots,p,cps=pc.spl2d
         uv=_occ_spl2d_eval(knots,p,cps,t)
@@ -888,16 +897,16 @@ function _occ_pcurve_d1(pc,t::Float64)
         # ellipse weights its own radius on each axis.
         if hasproperty(pc,:circ2d)
             o,x,r=pc.circ2d
-            s,c=_gm_sincos(t)
+            s,c=_gm87_sincos(t)
             As,Bc=r*s,r*c
             uv=_occ_circ2d_eval(o,x,r,t)
         else
             o,x,a,b=pc.ellips2d
-            s,c=_gm_sincos(t)
+            s,c=_gm87_sincos(t)
             As,Bc=a*s,b*c
             uv=_occ_ellips2d_eval(o,x,a,b,t)
         end
-        duv=(fma(-As,x[1],-(Bc*x[2])), fma(-As,x[2],Bc*x[1]))
+        duv=(_occ_fma(-As,x[1],-(Bc*x[2])), _occ_fma(-As,x[2],Bc*x[1]))
         return uv,duv
     end
 end
@@ -916,21 +925,21 @@ function _occ_pcurve_d2(pc,t::Float64)
         return _occ_lin2d_eval(o,d,t), d, (0.0,0.0)
     elseif hasproperty(pc,:circ2d)
         o,x,r=pc.circ2d
-        s,c=_gm_sincos(t)
+        s,c=_gm87_sincos(t)
         Xc,Yc=r*c,r*s
         # YDirection is the derived (−x.y, x.x); `V2 = −(Xc·X + Yc·Y)`.
         p=_occ_circ2d_eval(o,x,r,t)
-        d1=(fma(-Yc,x[1],-(Xc*x[2])), fma(-Yc,x[2],Xc*x[1]))
-        d2=(-fma(Xc,x[1],-(Yc*x[2])), -fma(Xc,x[2],Yc*x[1]))
+        d1=(_occ_fma(-Yc,x[1],-(Xc*x[2])), _occ_fma(-Yc,x[2],Xc*x[1]))
+        d2=(-_occ_fma(Xc,x[1],-(Yc*x[2])), -_occ_fma(Xc,x[2],Yc*x[1]))
         return p,d1,d2
     elseif hasproperty(pc,:tan2d)
         inner,u0,us,vv=pc.tan2d
         s,ds,dds=_occ_conic_reparam(inner,t)
-        return (fma(us,s,u0),vv),(us*ds,0.0),(us*dds,0.0)
+        return (_occ_fma(us,s,u0),vv),(us*ds,0.0),(us*dds,0.0)
     elseif hasproperty(pc,:tan2dv)
         inner,uu,v0,vs=pc.tan2dv
         s,ds,dds=_occ_conic_reparam(inner,t)
-        return (uu,fma(vs,s,v0)),(0.0,vs*ds),(0.0,vs*dds)
+        return (uu,_occ_fma(vs,s,v0)),(0.0,vs*ds),(0.0,vs*dds)
     elseif hasproperty(pc,:spl2d)
         knots,p,cps=pc.spl2d
         uv=_occ_spl2d_eval(knots,p,cps,t)
@@ -950,12 +959,12 @@ function _occ_pcurve_d2(pc,t::Float64)
         return uv,d1,d2
     end
     o,x,a,b=pc.ellips2d
-    s,c=_gm_sincos(t)
+    s,c=_gm87_sincos(t)
     Xc,Yc=a*c,b*s
     As,Bc=a*s,b*c
     p=_occ_ellips2d_eval(o,x,a,b,t)
-    d1=(fma(-As,x[1],-(Bc*x[2])), fma(-As,x[2],Bc*x[1]))
-    d2=(-fma(Xc,x[1],-(Yc*x[2])), -fma(Xc,x[2],Yc*x[1]))
+    d1=(_occ_fma(-As,x[1],-(Bc*x[2])), _occ_fma(-As,x[2],Bc*x[1]))
+    d2=(-_occ_fma(Xc,x[1],-(Yc*x[2])), -_occ_fma(Xc,x[2],Yc*x[1]))
     return p,d1,d2
 end
 
@@ -1707,7 +1716,7 @@ function _materialize_cone!(m::GeoModel, base::NTuple{3,Float64},
     # renormalizes, so mp.x differs from r2 by ~1ulp — the rim circle stores
     # the evaluated mp.x, which is why OCC's cone curvature can read
     # 1/0.9999999999999998.
-    dir2d=_occ_dir2(_gm_sincos(sa))
+    dir2d=_occ_dir2(_gm87_sincos(sa))
     mp(v)=_occ_lin2d_eval((r1,0.0),dir2d,v)
     mpT=mp(len); mpB=mp(0.0)
     Xc,Yc=_occ_ax2_setx(n,X)
@@ -1930,15 +1939,15 @@ function _occ_surface_point(g, u::Float64, v::Float64)
     C,X,Z=g.center,g.X,g.axis
     if g.occ===:plane
         # `ElSLib::PlaneValue` — U·X + V·Y + Loc.
-        return (fma(u,X[1],v*Y[1])+C[1],
-                fma(u,X[2],v*Y[2])+C[2],
-                fma(u,X[3],v*Y[3])+C[3])
+        return (_occ_fma(u,X[1],v*Y[1])+C[1],
+                _occ_fma(u,X[2],v*Y[2])+C[2],
+                _occ_fma(u,X[3],v*Y[3])+C[3])
     end
-    s,c=_gm_sincos(u)
+    s,c=_gm87_sincos(u)
     if g.occ===:cylinder
         A1,A2,A3=g.radius*c,g.radius*s,v
     elseif g.occ===:sphere
-        sv,cv=_gm_sincos(v)
+        sv,cv=_gm87_sincos(v)
         R,A3=g.radius*cv,g.radius*sv
         A1,A2=R*c,R*s
     elseif g.occ===:cone
@@ -1946,12 +1955,12 @@ function _occ_surface_point(g, u::Float64, v::Float64)
         # SetParameters) and ConeValue calls sin/cos on it per eval; the
         # slant-ratio forms differ by ~1ulp from the libm trig values.
         sa=_gm_atan((g.r2-g.r1)/g.height)
-        ssa,csa=_gm_sincos(sa)
-        R,A3=fma(v,ssa,g.r1),v*csa
+        ssa,csa=_gm87_sincos(sa)
+        R,A3=_occ_fma(v,ssa,g.r1),v*csa
         A1,A2=R*c,R*s
     elseif g.occ===:torus
-        sv,cv=_gm_sincos(v)
-        R,A3=fma(g.r2,cv,g.r1),g.r2*sv
+        sv,cv=_gm87_sincos(v)
+        R,A3=_occ_fma(g.r2,cv,g.r1),g.r2*sv
         A1,A2=R*c,R*s
         clamp_eps=10.0*(g.r2+g.r1)*eps()
         abs(A1)<=clamp_eps && (A1=0.0)
@@ -1961,9 +1970,9 @@ function _occ_surface_point(g, u::Float64, v::Float64)
         throw(ArgumentError(
             "_occ_surface_point: unsupported OCC surface kind $(g.occ)"))
     end
-    return (fma(A3,Z[1],fma(A1,X[1],A2*Y[1]))+C[1],
-            fma(A3,Z[2],fma(A1,X[2],A2*Y[2]))+C[2],
-            fma(A3,Z[3],fma(A1,X[3],A2*Y[3]))+C[3])
+    return (_occ_fma(A3,Z[1],_occ_fma(A1,X[1],A2*Y[1]))+C[1],
+            _occ_fma(A3,Z[2],_occ_fma(A1,X[2],A2*Y[2]))+C[2],
+            _occ_fma(A3,Z[3],_occ_fma(A1,X[3],A2*Y[3]))+C[3])
 end
 
 # OCC-reported parametrization bounds per surface kind.
@@ -2000,37 +2009,37 @@ function _occ_surface_d1(g,u::Float64,v::Float64)
         # `ElSLib::PlaneD1` — Vu = XDirection, Vv = YDirection.
         return p,X,Y
     end
-    s,c=_gm_sincos(u)
+    s,c=_gm87_sincos(u)
     # The `du` coefficients and `dv` are bound once as an if-expression so the
     # ntuple closures capture single-assignment locals (no Core.Box).
     A1,A2,dv=if g.occ===:cylinder
         (g.radius*c,g.radius*s,Z)
     elseif g.occ===:sphere
-        let (sv,cv)=_gm_sincos(v),R1=g.radius*cv,R2=g.radius*sv,
+        let (sv,cv)=_gm87_sincos(v),R1=g.radius*cv,R2=g.radius*sv,
             A3=R2*c,A4=R2*s
             (R1*c,R1*s,
-             ntuple(i->fma(R1,Z[i],fma(-A3,X[i],-(A4*Y[i]))),3))
+             ntuple(i->_occ_fma(R1,Z[i],_occ_fma(-A3,X[i],-(A4*Y[i]))),3))
         end
     elseif g.occ===:cone
-        let sa=_gm_atan((g.r2-g.r1)/g.height),(SinA,CosA)=_gm_sincos(sa),
-            R=fma(v,SinA,g.r1),R1=SinA*c,R2=SinA*s
+        let sa=_gm_atan((g.r2-g.r1)/g.height),(SinA,CosA)=_gm87_sincos(sa),
+            R=_occ_fma(v,SinA,g.r1),R1=SinA*c,R2=SinA*s
             (R*c,R*s,
-             ntuple(i->fma(CosA,Z[i],fma(R1,X[i],R2*Y[i])),3))
+             ntuple(i->_occ_fma(CosA,Z[i],_occ_fma(R1,X[i],R2*Y[i])),3))
         end
     elseif g.occ===:torus
-        let (sv,cv)=_gm_sincos(v),R1=g.r2*cv,R2=g.r2*sv,
-            R=fma(g.r2,cv,g.r1),clamp_eps=10.0*(g.r2+g.r1)*eps(),
+        let (sv,cv)=_gm87_sincos(v),R1=g.r2*cv,R2=g.r2*sv,
+            R=_occ_fma(g.r2,cv,g.r1),clamp_eps=10.0*(g.r2+g.r1)*eps(),
             a1=abs(R*c)<=clamp_eps ? 0.0 : R*c,
             a2=abs(R*s)<=clamp_eps ? 0.0 : R*s,
             a3=abs(R2*c)<=clamp_eps ? 0.0 : R2*c,
             a4=abs(R2*s)<=clamp_eps ? 0.0 : R2*s
-            (a1,a2,ntuple(i->fma(R1,Z[i],fma(-a3,X[i],-(a4*Y[i]))),3))
+            (a1,a2,ntuple(i->_occ_fma(R1,Z[i],_occ_fma(-a3,X[i],-(a4*Y[i]))),3))
         end
     else
         throw(ArgumentError(
             "_occ_surface_d1: unsupported OCC surface kind $(g.occ)"))
     end
-    du=ntuple(i->fma(-A2,X[i],A1*Y[i]),3)
+    du=ntuple(i->_occ_fma(-A2,X[i],A1*Y[i]),3)
     return p,du,dv
 end
 
@@ -2046,37 +2055,37 @@ function _occ_surface_d2(g,u::Float64,v::Float64)
         z=(0.0,0.0,0.0)
         return p,du,dv,z,z,z
     end
-    s,c=_gm_sincos(u)
+    s,c=_gm87_sincos(u)
     if g.occ===:cylinder
         let A1=g.radius*c,A2=g.radius*s,
-            som1=ntuple(i->fma(A1,X[i],A2*Y[i]),3)
+            som1=ntuple(i->_occ_fma(A1,X[i],A2*Y[i]),3)
             return p,du,dv,.-som1,(0.0,0.0,0.0),(0.0,0.0,0.0)
         end
     elseif g.occ===:sphere
-        let (sv,cv)=_gm_sincos(v),R1=g.radius*cv,R2=g.radius*sv,
+        let (sv,cv)=_gm87_sincos(v),R1=g.radius*cv,R2=g.radius*sv,
             A1=R1*c,A2=R1*s,A3=R2*c,A4=R2*s,
-            som1=ntuple(i->fma(A1,X[i],A2*Y[i]),3)
+            som1=ntuple(i->_occ_fma(A1,X[i],A2*Y[i]),3)
             return p,du,dv,.-som1,
                    ntuple(i->-som1[i]-R2*Z[i],3),
-                   ntuple(i->fma(A4,X[i],-(A3*Y[i])),3)
+                   ntuple(i->_occ_fma(A4,X[i],-(A3*Y[i])),3)
         end
     elseif g.occ===:cone
-        let sa=_gm_atan((g.r2-g.r1)/g.height),(SinA,CosA)=_gm_sincos(sa),
-            R=fma(v,SinA,g.r1),A1=R*c,A2=R*s,R1=SinA*c,R2=SinA*s,
-            som1=ntuple(i->fma(A1,X[i],A2*Y[i]),3)
+        let sa=_gm_atan((g.r2-g.r1)/g.height),(SinA,CosA)=_gm87_sincos(sa),
+            R=_occ_fma(v,SinA,g.r1),A1=R*c,A2=R*s,R1=SinA*c,R2=SinA*s,
+            som1=ntuple(i->_occ_fma(A1,X[i],A2*Y[i]),3)
             return p,du,dv,.-som1,(0.0,0.0,0.0),
-                   ntuple(i->fma(-R2,X[i],R1*Y[i]),3)
+                   ntuple(i->_occ_fma(-R2,X[i],R1*Y[i]),3)
         end
     elseif g.occ===:torus
-        let (sv,cv)=_gm_sincos(v),R1=g.r2*cv,R2=g.r2*sv,
-            R=fma(g.r2,cv,g.r1),clamp_eps=10.0*(g.r2+g.r1)*eps(),
+        let (sv,cv)=_gm87_sincos(v),R1=g.r2*cv,R2=g.r2*sv,
+            R=_occ_fma(g.r2,cv,g.r1),clamp_eps=10.0*(g.r2+g.r1)*eps(),
             A1=abs(R*c)<=clamp_eps ? 0.0 : R*c,
             A2=abs(R*s)<=clamp_eps ? 0.0 : R*s,
             A3=abs(R2*c)<=clamp_eps ? 0.0 : R2*c,
             A4=abs(R2*s)<=clamp_eps ? 0.0 : R2*s,
             A5=abs(R1*c)<=clamp_eps ? 0.0 : R1*c,
             A6=abs(R1*s)<=clamp_eps ? 0.0 : R1*s,
-            som1=ntuple(i->fma(A1,X[i],A2*Y[i]),3)
+            som1=ntuple(i->_occ_fma(A1,X[i],A2*Y[i]),3)
             return p,du,dv,.-som1,
                    ntuple(i->fma(-A5,X[i],-(A6*Y[i]))-R2*Z[i],3),
                    ntuple(i->fma(A4,X[i],-(A3*Y[i])),3)
@@ -2581,21 +2590,21 @@ _idom_per(d,e0,ep)=(fpt=d.fpt,fpar=d.fpar,ftol=d.ftol,hasf=d.hasf,
 # gp_Circ2d — (loc, xdir, r) with derived ydir = (−x.y, x.x) (always direct).
 @inline _circ2d_axis(pc)=let (o,x,r)=pc; ((o,x,(-x[2],x[1])),r) end
 @inline _circ2d_value(ax,r,t)=_occ_circ2d_eval(ax[1],ax[2],r,t)
-@inline _circ2d_d1(ax,r,t)=let (A2_,A1_)=_gm_sincos(t),A1=r*A1_,A2=r*A2_,x=ax[2],y=ax[3]
+@inline _circ2d_d1(ax,r,t)=let (A2_,A1_)=_gm87_sincos(t),A1=r*A1_,A2=r*A2_,x=ax[2],y=ax[3]
     (_occ_circ2d_eval(ax[1],x,r,t),
-     (fma(-A2,x[1],A1*y[1]),fma(-A2,x[2],A1*y[2])))
+     (_occ_fma(-A2,x[1],A1*y[1]),_occ_fma(-A2,x[2],A1*y[2])))
 end
-@inline _circ2d_d2(ax,r,t)=let (A2_,A1_)=_gm_sincos(t),A1=r*A1_,A2=r*A2_,x=ax[2],y=ax[3]
+@inline _circ2d_d2(ax,r,t)=let (A2_,A1_)=_gm87_sincos(t),A1=r*A1_,A2=r*A2_,x=ax[2],y=ax[3]
     (_occ_circ2d_eval(ax[1],x,r,t),
-     (fma(-A2,x[1],A1*y[1]),fma(-A2,x[2],A1*y[2])),
-     (-fma(A1,x[1],A2*y[1]),-fma(A1,x[2],A2*y[2])))
+     (_occ_fma(-A2,x[1],A1*y[1]),_occ_fma(-A2,x[2],A1*y[2])),
+     (-_occ_fma(A1,x[1],A2*y[1]),-_occ_fma(A1,x[2],A2*y[2])))
 end
 
 # gp_Elips2d — (loc, xdir, a, b): major radius a along xdir, minor b along
 # the derived ydir (−x.y, x.x), always direct.
 @inline _ellips2d_axis(pc)=let (o,x,a,b)=pc; ((o,x,(-x[2],x[1])),a,b) end
 @inline _ellips2d_value(ax,a,b,t)=_occ_ellips2d_eval(ax[1],ax[2],a,b,t)
-@inline _ellips2d_d2(ax,a,b,t)=let (A2_,A1_)=_gm_sincos(t),x=ax[2],y=ax[3],
+@inline _ellips2d_d2(ax,a,b,t)=let (A2_,A1_)=_gm87_sincos(t),x=ax[2],y=ax[3],
         A1=a*A1_,A2=b*A2_,B1=b*A1_,B2=a*A2_
     # D0: a·cos·x + b·sin·y; D1: −a·sin·x + b·cos·y; D2: −a·cos·x − b·sin·y.
     (_occ_ellips2d_eval(ax[1],x,a,b,t),
