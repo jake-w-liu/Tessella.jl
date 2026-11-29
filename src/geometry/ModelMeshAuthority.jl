@@ -18,8 +18,22 @@ include("ModelMeshEmittedProjection.jl")
 mutable struct _ModelMeshDerived
     label_rows::Union{Nothing,Dict{UInt64,Int}}
     label_max::Union{Nothing,UInt64}
+    # Curve chains read from the products (`_model_mesh_curve_births`), for
+    # the products and producer rows they were read from; see there.
+    births::Any
 end
-_ModelMeshDerived()=_ModelMeshDerived(nothing,nothing)
+_ModelMeshDerived()=_ModelMeshDerived(nothing,nothing,nothing)
+_ModelMeshDerived(label_rows,label_max)=_ModelMeshDerived(label_rows,label_max,nothing)
+
+# The Curve chains of one authority's products and producer rows. Authorities
+# that share a mesh share their derived tables, but not always their products
+# or producer rows, so the cache names the ones it was read from.
+struct _ModelMeshBirthCache
+    mesh::Any
+    products::Any
+    producer_rows::Any
+    table::Dict{Int,Any}
+end
 Base.show(io::IO,::_ModelMeshDerived)=print(io,"_ModelMeshDerived()")
 
 struct _ModelMeshAuthority
@@ -1371,6 +1385,51 @@ end
 function _model_mesh_curve_births(authority,model,curve::Int,caller;used_only=false,
                                   producer_order=true)
     authority===nothing && return nothing
+    # A transfinite face asks for each of its sides several times, and a
+    # Region again for every face: the chain is read once per authority. The
+    # result is read-only for every caller. A hit is checked against the
+    # coordinates and parameters the authority's mesh holds now, which a
+    # coordinate edit changes in place.
+    derived=authority.derived
+    cache=derived.births
+    if !(cache isa _ModelMeshBirthCache && cache.mesh===authority.mesh &&
+            cache.products===authority.products && cache.producer_rows===authority.producer_rows)
+        cache=_ModelMeshBirthCache(authority.mesh,authority.products,authority.producer_rows,
+            Dict{Int,Any}())
+        derived.births=cache
+    end
+    key=4*curve+(used_only ? 2 : 0)+(producer_order ? 1 : 0)
+    hit=get(cache.table,key,missing)
+    if hit!==missing
+        result,rows=hit
+        (result===nothing || _model_mesh_births_current(authority,result.mesh,rows)) && return result
+    end
+    result=_model_mesh_curve_births_read(authority,model,curve,caller;used_only,producer_order)
+    # The rows of the actual mesh the product cut was read from, as
+    # `_model_mesh_product` takes them.
+    product=get(authority.products,(1,Int32(curve)),nothing)
+    produced=producer_order ? get(authority.producer_rows,(1,Int32(curve)),nothing) : nothing
+    rows=product===nothing ? Int32[] : produced===nothing ? product.rows : produced
+    cache.table[key]=(result,rows)
+    return result
+end
+
+# Whether a cached chain still has the coordinates and parameters of the
+# authority's mesh at its product's rows.
+function _model_mesh_births_current(authority,mesh,rows)
+    source=authority.mesh;data=mesh.entity_data
+    length(rows)==size(mesh.coords,2) || return false
+    for (column,row) in enumerate(rows)
+        for axis in 1:3
+            isequal(mesh.coords[axis,column],source.coords[axis,row]) || return false
+        end
+        isequal(data.node_parametric[column],source.entity_data.node_parametric[row]) || return false
+    end
+    return true
+end
+
+function _model_mesh_curve_births_read(authority,model,curve::Int,caller;used_only=false,
+                                       producer_order=true)
     # A re-generated Curve leaves its superseded owned vertices in the actual
     # mesh until `_dim01_finish!` drops them. The bound producer rows name the
     # emitted chain, so read the emitted product view — owned orphans must not
