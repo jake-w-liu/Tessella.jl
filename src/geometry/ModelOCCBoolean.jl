@@ -272,10 +272,127 @@ _model_occ_boolean_kept(pub)=Set{UInt64}(id for (_,_,id) in pub.planned
 # (modified source, engine-created) gets a fresh tag — modified operands'
 # sub-shapes do not keep their tags under preserve-numbering.
 function _model_occ_boolean_reuse(pub::_ModelOCCBooleanPub,dim::Int,s::Int)
-    kid=get(pub.matmap,(dim,s),UInt64(0))
+    t=_model_occ_boolean_alias(pub,dim,s)
+    kid=get(pub.matmap,(dim,t),UInt64(0))
     kid==0 && return UInt64(0)
-    get(pub.kernel.shape_tags,kid,nothing)==(dim,s) || return UInt64(0)
+    get(pub.kernel.shape_tags,kid,nothing)==(dim,t) || return UInt64(0)
     return kid
+end
+
+# A scratch curve's shape for matching an engine copy against the operand
+# curve it reproduces: kind, end points and midpoint, rounded.
+struct _OCCCurveSig
+    kind::Symbol
+    a::NTuple{3,Float64}
+    b::NTuple{3,Float64}
+    m::NTuple{3,Float64}
+end
+
+# A scratch face's curves (aligned with their signatures) and the sorted
+# signatures that identify it.
+struct _OCCFaceSig
+    tag::Int
+    kind::Symbol
+    curves::Vector{Int}
+    sigs::Vector{_OCCCurveSig}
+    key::Vector{_OCCCurveSig}
+    points::Vector{Int}
+    coords::Vector{NTuple{3,Float64}}
+end
+
+_occ_r9(p)=(round(p[1];digits=9)+0.0,round(p[2];digits=9)+0.0,
+            round(p[3];digits=9)+0.0)
+
+function _occ_curve_sig(sm::GeoModel,c::Int)
+    a,b=sm.curves[c]
+    pa=_occ_r9(sm.points[a]);pb=_occ_r9(sm.points[b])
+    kind=get(sm.curve_types,c,:line)
+    pm=pa
+    try
+        crv,t0,t1=_brep_edge_curve(sm,c)
+        crv.kind===:degenerate || (pm=_occ_r9(_brep_curve_eval(crv,(t0+t1)/2)))
+    catch
+    end
+    pa>pb && ((pa,pb)=(pb,pa))
+    return _OCCCurveSig(kind,pa,pb,pm)
+end
+
+_occ_sig_less(x::_OCCCurveSig,y::_OCCCurveSig)=
+    (x.kind,x.a,x.b,x.m)<(y.kind,y.a,y.b,y.m)
+
+function _occ_face_sig(sm::GeoModel,s::Int)
+    curves=Int[]
+    for l in sm.surfaces[s], c in sm.loops[l]
+        abs(c) in curves || push!(curves,abs(c))
+    end
+    sigs=_OCCCurveSig[_occ_curve_sig(sm,c) for c in curves]
+    points=Int[]
+    for c in curves, p in sm.curves[c]
+        p in points || push!(points,p)
+    end
+    coords=NTuple{3,Float64}[_occ_r9(sm.points[p]) for p in points]
+    return _OCCFaceSig(s,get(sm.surface_types,s,:plane),curves,sigs,
+                       sort(sigs;lt=_occ_sig_less),points,coords)
+end
+
+function _occ_volume_face_sigs(sm::GeoModel,v::Int)
+    out=_OCCFaceSig[]
+    haskey(sm.volumes,v) || return out
+    for sl in sm.volumes[v], f in sm.surface_loops[sl]
+        any(x->x.tag==abs(f),out) || push!(out,_occ_face_sig(sm,abs(f)))
+    end
+    return out
+end
+
+# Operand faces OpenCASCADE hands to the result unchanged and Gmsh never
+# unbinds. booleanOperator walks the operands in order: one replaced by a
+# single solid is unbound and that solid bound at its tag at once, so a
+# later operand's face the solid holds survives that operand's unbinding,
+# its edges and points with it (a box cut by a sphere inside it keeps the
+# sphere's Surface 7, Curves 13-15 and Points 9-10, while the box's own
+# faces, unbound first, number 8-13). An operand that is not removed keeps
+# its shapes too. Returns `pub.desired` aliases (dim, scratch tag) => -tag.
+function _occ_kept_operand_faces(sm::GeoModel,op::Symbol,in_tags::Vector{Int},
+                                 osigs::Vector{Vector{_OCCFaceSig}},
+                                 nobj::Int,removeObject::Bool,
+                                 removeTool::Bool)
+    alias=Dict{Tuple{Int,Int},Int}()
+    op===:difference || return alias
+    for (i,ti) in enumerate(in_tags)
+        (haskey(sm.volumes,ti) && haskey(sm.booleans,ti)) || continue
+        for sl in sm.volumes[ti], f in sm.surface_loops[sl]
+            s=abs(f)
+            haskey(alias,(2,s)) && continue
+            fs=_occ_face_sig(sm,s)
+            for (j,_) in enumerate(in_tags)
+                j==i && continue
+                (j>i || !(j<=nobj ? removeObject : removeTool)) || continue
+                k=findfirst(o->o.kind===fs.kind && o.key==fs.key,osigs[j])
+                k===nothing && continue
+                o=osigs[j][k]
+                alias[(2,s)]=-o.tag
+                for (q,c) in enumerate(fs.curves)
+                    r=findfirst(==(fs.sigs[q]),o.sigs)
+                    r===nothing && continue
+                    alias[(1,c)]=-o.curves[r]
+                end
+                for (q,p) in enumerate(fs.points)
+                    r=findfirst(==(fs.coords[q]),o.coords)
+                    r===nothing || (alias[(0,p)]=-o.points[r])
+                end
+                break
+            end
+        end
+    end
+    return alias
+end
+
+# The operand entity a fresh scratch entity stands for when OpenCASCADE
+# keeps the operand's shape itself (`pub.desired[(dim,s)] == -t`, set by
+# `_model_occ_boolean_keep_tool_faces!`), else `s`.
+function _model_occ_boolean_alias(pub::_ModelOCCBooleanPub,dim::Int,s::Int)
+    d=get(pub.desired,(dim,s),0)
+    return d<0 ? -d : s
 end
 
 # A reused shape keeps its existing kernel binding — but staging runs
@@ -379,7 +496,7 @@ function _model_occ_boolean_vertex!(pub::_ModelOCCBooleanPub,s::Int,caller)
     haskey(pub.ids,skey) && return pub.ids[skey]
     kid=_model_occ_boolean_reuse(pub,0,s)
     if kid!=0
-        _model_occ_boolean_keep!(pub,0,s,kid)
+        _model_occ_boolean_keep!(pub,0,_model_occ_boolean_alias(pub,0,s),kid)
         pub.ids[skey]=kid
         return kid
     end
@@ -466,9 +583,10 @@ function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller)
     haskey(pub.ids,skey) && return pub.ids[skey]
     kid=_model_occ_boolean_reuse(pub,1,s)
     if kid!=0
-        _model_occ_boolean_keep!(pub,1,s,kid)
+        t=_model_occ_boolean_alias(pub,1,s)
+        _model_occ_boolean_keep!(pub,1,t,kid)
         pub.ids[skey]=kid
-        pub.ktags[skey]=s
+        pub.ktags[skey]=t
         return kid
     end
     a,b=pub.sm.curves[s]
@@ -700,13 +818,15 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
     skey=(2,s)
     haskey(pub.ids,skey) && return pub.ids[skey]
     desired=get(pub.desired,skey,0)
-    kid=desired==0 ? _model_occ_boolean_reuse(pub,2,s) : UInt64(0)
+    kid=desired<=0 ? _model_occ_boolean_reuse(pub,2,s) : UInt64(0)
     if kid!=0
-        _model_occ_boolean_keep!(pub,2,s,kid)
+        t=_model_occ_boolean_alias(pub,2,s)
+        _model_occ_boolean_keep!(pub,2,t,kid)
         pub.ids[skey]=kid
-        pub.ktags[skey]=s
+        pub.ktags[skey]=t
         return kid
     end
+    desired<0 && (desired=0)
     children=UInt64[]
     g=get(pub.sm.surface_geometry,s,nothing)
     wstore=g!==nothing && haskey(g,:wstore) ? g.wstore : nothing
@@ -843,8 +963,7 @@ function _model_occ_boolean_shell!(pub::_ModelOCCBooleanPub,sl::Int,
         stag=abs(sf)
         fresh=!haskey(pub.ids,(2,stag))
         fid=_model_occ_boolean_face!(pub,stag,caller;stored_rev=true)
-        rev=_model_occ_boolean_face_rev(pub,stag,sv,diag,sf<0,caller)
-        # a plane face takes its orientation from the first solid using it
+        rev=_model_occ_boolean_face_rev(pub,stag,sv,diag,sf<0,caller)        # a plane face takes its orientation from the first solid using it
         # (Gmsh 4.15.2: frag_boxes' inner wall, box 2's x = 0.5 face,
         # points out of the left region, +x)
         fresh && haskey(pub.staged,fid) &&
@@ -998,6 +1117,8 @@ function _model_occ_boolean(m::GeoModel,op::Symbol,objects,tools,
         catch
             nothing
         end for t in in_tags]
+    # the operands' faces, as the engine is about to replace them
+    osigs=[_occ_volume_face_sigs(sm,t) for t in in_tags]
     image=Vector{Int}[]
     out=boolean_volumes_multi!(sm,op,obj_tags,tool_tags;
         tag=explicit,remove_object=removeObject,remove_tool=removeTool,
@@ -1038,12 +1159,15 @@ function _model_occ_boolean(m::GeoModel,op::Symbol,objects,tools,
         haskey(sm.volumes,t) && (surviving3=max(surviving3,t))
     end
     cursor=collect(kernel.maxima);cursor[6]=surviving3
+    keepers=_occ_kept_operand_faces(sm,op,in_tags,osigs,length(obj_tags),
+                                     removeObject,removeTool)
     function stage(cursor)
         pub=_ModelOCCBooleanPub(caller,kernel,sm,matmap,
             cursor,kernel.next_shape,
             Dict{UInt64,_ModelOCCShape}(),Tuple{Int,Int,UInt64}[],
             Dict{Tuple{Int,Int},UInt64}(),Dict{Tuple{Int,Int},Int}(),
             Dict{Tuple{Int,Int},Int}(),nothing)
+        merge!(pub.desired,keepers)
         ktagmap=Dict{Int,Int}()
         for v in out
             sv=rvmap[v]
