@@ -566,6 +566,72 @@ function region(kernel,facets;seed=1,epsilon=1e-12,facet_overlap=0.1)
     return (cells=cells,steiner=steiner,seed=m.seed,mesh=m)
 end
 
+"""
+    BR.region_group(kernel, facets, marks, barrier; seed=1, epsilon=1e-12, facet_overlap=0.1)
+
+The TetGen/BR pass of MeshDelaunayVolume on several connected Regions at once:
+`facets` are every bounding and embedded face of the Regions (Gmsh's face
+order), `marks[i]` the Surface tag of facet `i`, and `tag in barrier` whether a
+Surface bounds a Region of the model. The tetrahedra are then split as
+insertVerticesInRegion classifies them: face-connected components across
+everything but bounding faces, each with the set of bounding Surfaces it
+touches. Returns `(cells, component, faces, steiner, mesh)` with `component[i]`
+the component of `cells[i]` and `faces[c]` the sorted Surface tags of
+component `c`.
+"""
+function region_group(kernel,facets,marks::Vector{Int},barrier::Set{Int};seed=1,epsilon=1e-12,facet_overlap=0.1)
+    length(marks)==length(facets) || throw(ArgumentError("region_group: one mark per facet"))
+    m=_emptytg(kernel.points,length(kernel.points),seed,epsilon)
+    _reconstruct!(m,kernel)
+    _surface!(m,facets,facet_overlap/180.0*Float64(pi))
+    for (slot,tag) in enumerate(marks);m.subfaces.mark[slot]=Int32(tag);end
+    _recoverboundary!(m)
+    _carveholes!(m)
+    _suppresssteinerpoints!(m)
+    _recoverdelaunay!(m)
+    optimizemesh!(m)
+    comp=zeros(Int32,m.tmax)
+    faces=Vector{Int}[]
+    stack=Int[]
+    for slot in 1:m.tmax
+        (tvert(m,slot,4)==0 || tvert(m,slot,7)==DUMMY || comp[slot]!=0) && continue
+        touched=Set{Int}()
+        c=Int32(length(faces)+1)
+        comp[slot]=c;push!(stack,slot)
+        while !isempty(stack)
+            s=pop!(stack)
+            for f in 0:3
+                x=m.tsub[4*(s-1)+f+1]
+                if x!=0
+                    tag=Int(m.subfaces.mark[sdec(x).sh])
+                    if tag in barrier
+                        push!(touched,tag)
+                        continue
+                    end
+                end
+                n=rawnb(m,s,f).tet
+                (n==0 || comp[n]!=0 || tvert(m,n,7)==DUMMY) && continue
+                comp[n]=c;push!(stack,n)
+            end
+        end
+        push!(faces,sort!(collect(touched)))
+    end
+    cells=NTuple{4,Int32}[];component=Int32[]
+    used=falses(length(m.xyz))
+    for slot in 1:m.tmax
+        comp[slot]==0 && continue
+        cell=(tvert(m,slot,4),tvert(m,slot,5),tvert(m,slot,6),tvert(m,slot,7))
+        push!(cells,cell);push!(component,comp[slot])
+        for p in cell;used[p]=true;end
+    end
+    steiner=Tuple{Int32,NTuple{3,Float64}}[]
+    for p in m.ninput+1:length(m.xyz)
+        t=pointtype(m,p)
+        used[p] && t in (FREESEGVERTEX,FREEFACETVERTEX,FREEVOLVERTEX) && push!(steiner,(Int32(p),m.xyz[p]))
+    end
+    return (cells=cells,component=component,faces=faces,steiner=steiner,mesh=m)
+end
+
 # TetGen keeps every tetrahedron enclosed by subfaces, holes included; Gmsh's
 # insertVerticesInRegion then classifies the face-connected components and
 # deletes those whose bounding faces are not the Region's ("void region").

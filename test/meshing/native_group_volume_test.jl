@@ -2,10 +2,52 @@ module NativeGroupVolumeTest
 using Test, Tessella
 const A = Tessella.API
 
-# Counts are Gmsh 4.15.2's (Python gmsh wheel, one thread).
+# Gmsh's MeshDelaunayVolume meshes the Regions connected through shared
+# Surfaces together: one Delaunay of all their vertices, one TetGen/BR
+# recovery of all their bounding and embedded faces, then the cells are
+# split per Region as insertVerticesInRegion classifies them. Counts are
+# Gmsh 4.15.2's (Python gmsh wheel, one thread).
 
-# A sheet crossing the shared face of two boxes, through an OpenCASCADE
-# fragment.
+# Two unit cubes sharing the face x = 1 and a sheet z = 0.5 crossing it: one
+# piece embedded in each Volume, their common edge embedded in the shared
+# face. Built-in kernel, so the 2-D mesh is Gmsh's node for node.
+const SHEET2 = """
+lc = 0.3;
+Point(1) = {0, 0, 0, lc}; Point(2) = {1, 0, 0, lc}; Point(3) = {1, 1, 0, lc}; Point(4) = {0, 1, 0, lc};
+Point(5) = {0, 0, 1, lc}; Point(6) = {1, 0, 1, lc}; Point(7) = {1, 1, 1, lc}; Point(8) = {0, 1, 1, lc};
+Point(9) = {2, 0, 0, lc}; Point(10) = {2, 1, 0, lc}; Point(11) = {2, 0, 1, lc}; Point(12) = {2, 1, 1, lc};
+Line(1) = {1, 2}; Line(2) = {2, 3}; Line(3) = {3, 4}; Line(4) = {4, 1};
+Line(5) = {5, 6}; Line(6) = {6, 7}; Line(7) = {7, 8}; Line(8) = {8, 5};
+Line(9) = {1, 5}; Line(10) = {2, 6}; Line(11) = {3, 7}; Line(12) = {4, 8};
+Line(13) = {2, 9}; Line(14) = {9, 10}; Line(15) = {10, 3};
+Line(16) = {6, 11}; Line(17) = {11, 12}; Line(18) = {12, 7};
+Line(19) = {9, 11}; Line(20) = {10, 12};
+Curve Loop(1) = {1, 2, 3, 4}; Plane Surface(1) = {1};
+Curve Loop(2) = {5, 6, 7, 8}; Plane Surface(2) = {2};
+Curve Loop(3) = {1, 10, -5, -9}; Plane Surface(3) = {3};
+Curve Loop(4) = {3, 12, -7, -11}; Plane Surface(4) = {4};
+Curve Loop(5) = {4, 9, -8, -12}; Plane Surface(5) = {5};
+Curve Loop(6) = {2, 11, -6, -10}; Plane Surface(6) = {6};
+Curve Loop(7) = {13, 14, 15, -2}; Plane Surface(7) = {7};
+Curve Loop(8) = {16, 17, 18, -6}; Plane Surface(8) = {8};
+Curve Loop(9) = {13, 19, -16, -10}; Plane Surface(9) = {9};
+Curve Loop(10) = {15, 11, -18, -20}; Plane Surface(10) = {10};
+Curve Loop(11) = {14, 20, -17, -19}; Plane Surface(11) = {11};
+Surface Loop(1) = {1, 2, 3, 4, 5, 6}; Volume(1) = {1};
+Surface Loop(2) = {7, 8, 9, 10, 11, 6}; Volume(2) = {2};
+Point(21) = {0.3, 0.2, 0.5, lc}; Point(22) = {1, 0.2, 0.5, lc};
+Point(23) = {1, 0.8, 0.5, lc}; Point(24) = {0.3, 0.8, 0.5, lc};
+Point(25) = {1.7, 0.2, 0.5, lc}; Point(26) = {1.7, 0.8, 0.5, lc};
+Line(21) = {21, 22}; Line(22) = {22, 23}; Line(23) = {23, 24}; Line(24) = {24, 21};
+Line(25) = {22, 25}; Line(26) = {25, 26}; Line(27) = {26, 23};
+Curve Loop(12) = {21, 22, 23, 24}; Plane Surface(12) = {12};
+Curve Loop(13) = {25, 26, 27, -22}; Plane Surface(13) = {13};
+Curve{22} In Surface{6};
+Surface{12} In Volume{1};
+Surface{13} In Volume{2};
+"""
+
+# The same crossing sheet through an OpenCASCADE fragment.
 const SHEET2_OCC = """
 SetFactory("OpenCASCADE");
 Mesh.MeshSizeMax = 0.3;
@@ -31,7 +73,17 @@ function counts(text, dim)
     end
 end
 
-@testset "Fragment pieces of plane faces: parameter bounds in the source frame" begin
+@testset "Connected Regions meshed together (MeshDelaunayVolume)" begin
+    nodes, per = counts(SHEET2, 3)
+    if Sys.iswindows() && Sys.ARCH === :x86_64
+        # Gmsh: 284 nodes, 478 + 486 tetrahedra (the Regions meshed one at a
+        # time give 477 in Volume 1)
+        @test (nodes, per) == (284, [478, 486])
+    else
+        @test abs(nodes - 284) <= 6
+        @test length(per) == 2 && abs(per[1] - 478) <= 15 && abs(per[2] - 486) <= 15
+    end
+
     # A fragment piece of a plane face keeps its source face's frame and its
     # parameter bounds move with it: the cut line's end Points, reparametrized
     # by projection onto the interface face, used to land outside it and the
@@ -45,14 +97,15 @@ end
         lo, hi = A.model.get_parametrization_bounds(2, 8)
         @test all(isapprox.(lo, [0.0, -1.0]; atol=1e-12)) && all(isapprox.(hi, [1.0, 0.0]; atol=1e-12))
         A.mesh.generate(2)
-        @test length(A.mesh.get_nodes()[1]) > 0
+        nodes2 = length(A.mesh.get_nodes()[1])
+        @test nodes2 > 0
+        # Gmsh 4.15.2 has 389 nodes in 2-D, 426 in 3-D (706 + 719
+        # tetrahedra); the fragment's cut curves are parametrized otherwise
+        # (their nodes differ in the last digits) and Box 2's faces are
+        # numbered differently.
+        @test_broken nodes2 == 389
     finally
         A.finalize()
     end
-    # Gmsh 4.15.2 has 389 nodes in 2-D, 426 in 3-D (706 + 719 tetrahedra);
-    # the fragment's cut curves are parametrized otherwise (their nodes differ
-    # in the last digits and Box 2's faces are numbered differently).
-    nodes2, _ = counts(SHEET2_OCC, 2)
-    @test_broken nodes2 == 389
 end
 end

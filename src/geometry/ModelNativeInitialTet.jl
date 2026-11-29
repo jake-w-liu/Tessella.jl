@@ -581,6 +581,167 @@ function _model_native_tetgen_br_fill(surface,order,kernel,caller;protected_face
     return Mesh(coords;tets=cells)
 end
 
+# MeshDelaunayVolume (meshGRegion.cpp) on the Regions connected to `t`
+# through shared Surfaces (FindConnectedRegions): one Delaunay of all their
+# vertices, one TetGen/BR pass over all their bounding and embedded faces in
+# Surface-tag order, and the classification of insertVerticesInRegion. The
+# result is kept for the group's other Regions in this generate. Returns the
+# initial fill of `t` on its own input rows, or `nothing` for a lone Region
+# without embedded faces (its own pass is the same) and for inputs the group
+# pass does not model (embedded Curves or Points, Steiner points, a Region
+# its components do not match). The switch exists for comparisons against
+# the per-Region pass.
+const _MODEL_NATIVE_GROUP_FILL=Ref(true)
+
+# One group's cells per Region (vertex UIDs, TetGen's pool order), or
+# `nothing` when the group pass does not apply; `pending` are the Regions
+# that have not taken theirs yet.
+struct _ModelNativeGroupRun
+    cells::Union{Nothing,Dict{Int,Vector{NTuple{4,UInt64}}}}
+    pending::Set{Int}
+end
+
+function _model_volume_embeds_only_faces(m,r::Int)
+    for (d,_) in get(m.embeds,(3,r),NTuple{2,Int}[])
+        d==2 || return false
+    end
+    return true
+end
+
+function _model_volume_embeds_a_face(m,r::Int)
+    for (d,_) in get(m.embeds,(3,r),NTuple{2,Int}[])
+        d==2 && return true
+    end
+    return false
+end
+
+function _model_native_group_fill(m,t,caller;_mesh_input,options,births,initial_geometry)
+    _MODEL_NATIVE_GROUP_FILL[] || return nothing
+    initial_geometry.native_node_tags===nothing && return nothing
+    _mesh_input isa _ModelMeshAuthority || return nothing
+    group=_model_hxt_group(m,t,caller)
+    length(group)==1 && !_model_volume_embeds_a_face(m,t) && return nothing
+    for r in group
+        _model_volume_embeds_only_faces(m,r) || return nothing
+    end
+    cache=get(task_local_storage(),:tessella_native_group_fills,nothing)
+    if !(cache isa Tuple && cache[1]===_mesh_input)
+        cache=(_mesh_input,Dict{Vector{Int},_ModelNativeGroupRun}())
+        task_local_storage(:tessella_native_group_fills,cache)
+    end
+    runs=cache[2]::Dict{Vector{Int},_ModelNativeGroupRun}
+    run=get(runs,group,nothing)
+    if run===nothing
+        cells=try
+            _model_native_group_cells(m,group,caller;_mesh_input,options,births)
+        catch error
+            error isa ModelNativeTetgenArena.Unsupported || rethrow()
+            nothing
+        end
+        run=_ModelNativeGroupRun(cells,Set(group))
+        runs[group]=run
+    end
+    delete!(run.pending,t)
+    isempty(run.pending) && delete!(runs,group)
+    run.cells===nothing && return nothing
+    mine=get(run.cells,t,nothing)
+    mine===nothing && return nothing
+    return _model_native_group_region_mesh(initial_geometry.surface,
+        initial_geometry.native_node_tags,mine)
+end
+
+# A Region's cells of the group pass on the Region's own input rows.
+function _model_native_group_region_mesh(surface::Mesh,tags::Vector{UInt64},
+                                         mine::Vector{NTuple{4,UInt64}})
+    rows=Dict{UInt64,Int32}()
+    sizehint!(rows,length(tags))
+    for (row,uid) in enumerate(tags);rows[uid]=Int32(row);end
+    tets=Matrix{Int32}(undef,4,length(mine))
+    for (column,cell) in enumerate(mine),slot in 1:4
+        row=get(rows,cell[slot],Int32(0))
+        row==0 && return nothing
+        tets[slot,column]=row
+    end
+    return Mesh(surface.coords;tets)
+end
+
+# The group's cells per Region, as tuples of vertex UIDs, in TetGen's pool
+# order; `nothing` when a component is not a Region or recovery added points.
+# meshGRegionBoundaryRecovery numbers TetGen's input points in MVertex
+# order (the UIDs) and hands it the faces as a GEntityPtrLessThan set.
+function _model_native_group_cells(m,group::Vector{Int},caller;_mesh_input,options,births)
+    region_faces=Dict{Int,Vector{Int}}()
+    surfaces=Int[]
+    for r in group
+        own=sort!(unique!(abs.(_model_volume_boundary_surfaces(m,r,caller))))
+        region_faces[r]=own
+        append!(surfaces,own)
+        for (d,e) in get(m.embeds,(3,r),NTuple{2,Int}[])
+            d==2 && push!(surfaces,e)
+        end
+    end
+    sort!(unique!(surfaces))
+    # buildFaceSearchStructure: the faces of every Region of the model stop
+    # the classification; embedded faces do not.
+    barrier=Set{Int}()
+    for v in keys(m.volumes)
+        union!(barrier,abs.(_model_volume_boundary_surfaces(m,v,caller)))
+    end
+    coordinate=Dict{UInt64,NTuple{3,Float64}}()
+    faces=NTuple{3,UInt64}[]
+    marks=Int[]
+    for s in surfaces
+        product=_model_mesh_product(_mesh_input,2,s;caller,producer_order=true,shared=true)
+        product isa MixedMesh && product.entity_data!==nothing || return nothing
+        uid=product.entity_data.external_node_tags
+        for row in 1:nnodes(product)
+            coordinate[uid[row]]=_model_mesh_coordinate(product,row)
+        end
+        flipped=_model_orientation_flipped(m,s)
+        for face in _volume_boundary_faces(product)
+            a,b,c=uid[face[1]],uid[face[2]],uid[face[3]]
+            push!(faces,flipped ? (a,c,b) : (a,b,c));push!(marks,s)
+        end
+    end
+    uids=sort!(collect(keys(coordinate)))
+    native=Dict{UInt64,Int32}()
+    sizehint!(native,length(uids))
+    coords=Matrix{Float64}(undef,3,length(uids))
+    for (k,u) in enumerate(uids)
+        native[u]=Int32(k)
+        p=coordinate[u]
+        coords[1,k]=p[1];coords[2,k]=p[2];coords[3,k]=p[3]
+    end
+    kernel_ref=Ref{ModelNativeInitialTet.Kernel}()
+    _model_native_initial_delaunay_fill(Mesh(coords),collect(1:length(uids)),options,caller;
+        births,kernel_output=kernel_ref,build_mesh=false)
+    facets=Vector{NTuple{3,Int32}}(undef,length(faces))
+    for (i,f) in enumerate(faces)
+        facets[i]=(native[f[1]],native[f[2]],native[f[3]])
+    end
+    result=ModelNativeTetgenArena.BR.region_group(kernel_ref[],facets,marks,barrier)
+    isempty(result.steiner) || return nothing
+    # getRegionFromBoundingFaces: a component is the Region whose faces are
+    # exactly the bounding faces it touches; any other is void.
+    owner=zeros(Int,length(result.faces))
+    for (c,touched) in enumerate(result.faces)
+        for r in group
+            region_faces[r]==touched && (owner[c]=r;break)
+        end
+    end
+    cells=Dict{Int,Vector{NTuple{4,UInt64}}}()
+    for r in group;cells[r]=NTuple{4,UInt64}[];end
+    count=length(uids)
+    for (cell,c) in zip(result.cells,result.component)
+        r=owner[c]
+        r==0 && continue
+        (1<=cell[1]<=count && 1<=cell[2]<=count && 1<=cell[3]<=count &&
+         1<=cell[4]<=count) || return nothing
+        push!(cells[r],(uids[cell[1]],uids[cell[2]],uids[cell[3]],uids[cell[4]]))
+    end
+    return cells
+end
+
 function _model_native_recovered_volume_fill(surface,order,kernel,caller;protected_facets=nothing)
     inverse=Vector{Int32}(undef,length(order))
     for (native,row) in enumerate(order);inverse[row]=Int32(native);end

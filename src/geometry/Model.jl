@@ -11767,8 +11767,10 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             _model_explicit_volume_fill(surface,t,caller;
                 interior_points=isempty(extra) ? nothing : extra)
         else
+            group_fill=native_input ? _model_native_group_fill(m,t,caller;_mesh_input,options,
+                births=_native_initial_births,initial_geometry) : nothing
             _model_native_initial_volume_fill(surface,t,caller;
-                interior_points=isempty(extra) ? nothing : extra,
+                interior_points=isempty(extra) ? nothing : extra,group_fill,
                 node_order=initial_geometry.native_order,initial_surface=initial_geometry.surface,
                 tetgen_flip=hasproperty(initial_geometry,:tetgen_flip) ? initial_geometry.tetgen_flip : nothing,
                 tetgen_surface=hasproperty(initial_geometry,:tetgen_surface) ? initial_geometry.tetgen_surface : nothing,
@@ -11913,7 +11915,10 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             # The complete structural audit runs once, on the finished Region
             # below; here it would only repeat on an intermediate mesh. Nor is
             # the fill validated again when no recovery pass replaced it.
-            audit=false,validated=mesh===filled && fill_validated[])
+            audit=false,validated=mesh===filled && fill_validated[],
+            model_face_sizes=receipt===nothing ? nothing :
+                _model_volume_model_face_sizes(m,t,mesh,receipt.node_tags,_mesh_input,
+                    mode==2,caller))
         if receipt===nothing
             mesh=refined
         else

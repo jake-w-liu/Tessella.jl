@@ -218,6 +218,50 @@ function _model_volume_embedded_sizes(m::GeoModel,tag::Int,mesh::Mesh,
     return result
 end
 
+# insertVerticesInRegion's setLcs folds the edges of every GFace of the model
+# into its boundary vertices' sizes, faces bounding other Regions included.
+# The Region's own faces (and embedded ones) are folded by the refinement
+# itself; this is the fold of the others at the Region's rows (`node_tags`,
+# born UIDs), or `nothing` when every model face is the Region's.
+function _model_volume_model_face_sizes(m::GeoModel,t::Int,mesh,node_tags,authority,
+                                        minimize::Bool,caller)
+    _MODEL_NATIVE_GROUP_FILL[] || return nothing
+    (authority isa _ModelMeshAuthority && node_tags!==nothing) || return nothing
+    own=Set{Int}(abs.(_model_volume_boundary_surfaces(m,t,caller)))
+    for (d,e) in get(m.embeds,(3,t),NTuple{2,Int}[])
+        d==2 && push!(own,e)
+    end
+    others=Int[s for s in keys(m.surfaces) if !(s in own)]
+    for (d,s) in keys(m.discrete)
+        d==2 && !(s in own) && !haskey(m.surfaces,s) && push!(others,s)
+    end
+    isempty(others) && return nothing
+    row_of=Dict{UInt64,Int32}()
+    for (row,uid) in enumerate(node_tags)
+        uid==0 || (row_of[UInt64(uid)]=Int32(row))
+    end
+    sizes=Dict{Int32,Float64}()
+    for s in sort!(others)
+        product=_model_mesh_product(authority,2,s;caller,producer_order=true,shared=true)
+        product isa MixedMesh && product.entity_data!==nothing || continue
+        uid=product.entity_data.external_node_tags
+        for face in _volume_boundary_faces(product),(i,j) in ((1,2),(2,3),(3,1))
+            ra=get(row_of,uid[face[i]],Int32(0));rb=get(row_of,uid[face[j]],Int32(0))
+            (ra==0 && rb==0) && continue
+            # _gmsh3_length with the native arithmetic the refinement uses
+            pa=_model_mesh_coordinate(product,face[i]);pb=_model_mesh_coordinate(product,face[j])
+            dx=pa[1]-pb[1];dy=pa[2]-pb[2];dz=pa[3]-pb[3]
+            edge=sqrt(dx*dx+dy*dy+dz*dz)
+            for r in (ra,rb)
+                r==0 && continue
+                old=get(sizes,r,minimize ? Inf : 0.0)
+                sizes[r]=minimize ? min(old,edge) : max(old,edge)
+            end
+        end
+    end
+    return isempty(sizes) ? nothing : sizes
+end
+
 # Native boundary vertices are immutable. A numeric perturbation used by the
 # initial tetrahedralizer must not leak into the emitted PLC or trigger a
 # centroid fan before constrained boundary recovery has been attempted.
@@ -312,7 +356,7 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
                                            interior_points=nothing,
                                            node_order=nothing,initial_surface=surface,options=nothing,births=nothing,
                                            protected_facets=nothing,tetgen_flip=nothing,validated=nothing,
-                                           tetgen_surface=nothing)
+                                           tetgen_surface=nothing,group_fill=nothing)
     # `validated[]` is set when the returned fill passed `validate` with its
     # default options (every return below except the exact-CDT fallback, which
     # carries its own certificate instead).
@@ -346,6 +390,16 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
         valid,why=certify(recovered)
         valid || (push!(failures,why);return nothing)
         return certified(_finish_interior(recovered,extra))
+    end
+    # The Region's cells of its connected group's single TetGen/BR pass
+    # (`_model_native_group_fill`); the Region's own pass is the fallback.
+    if group_fill!==nothing
+        valid,reason=certify(group_fill)
+        if valid
+            births===nothing || _model_native_volume_cell_births!(births,group_fill)
+            return certified(group_fill)
+        end
+        push!(failures,reason)
     end
     if node_order!==nothing
         native_kernel=Ref{ModelNativeInitialTet.Kernel}()
