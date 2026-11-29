@@ -30,6 +30,170 @@ mutable struct _ModelOCCBooleanPub
     # (dim, sm tag) -> operand tag the staged binding must rebind
     # (upstream's "replaced by a single shape" preserve-numbering claim)
     desired::Dict{Tuple{Int,Int},Int}
+    # operand carriers, built on first use (`_model_occ_boolean_carriers`)
+    carriers::Any
+end
+
+# The operand lines and planes a result's straight edges and fresh vertices
+# are read back onto, and the parameter shift each re-carried scratch edge
+# took (its face pcurves follow).
+struct _ModelOCCBooleanCarriers
+    lines::Vector{NTuple{2,NTuple{3,Float64}}}
+    planes::Vector{NTuple{2,NTuple{3,Float64}}}
+    # each plane's face box: a section lies in the faces it cuts, not in
+    # every coplanar one
+    boxes::Vector{NTuple{2,NTuple{3,Float64}}}
+    shift::Dict{Int,Float64}
+end
+
+# The engine works on a scratch copy whose vertices are rounded to fifteen
+# digits and whose straight edges and planes are refitted from them, so a
+# result line carries the rounded coordinates (a rectangle corner at
+# -0.2 + 0.3 = 0.09999999999999998 comes back at 0.1). OpenCASCADE keeps an
+# operand's Geom_Line on every piece of a split edge and builds a plane/plane
+# section from the two planes; these are the carriers, in operand order
+# (BOPDS's shape order), each plane as gp_Pln::Coefficients reads it:
+# location and the parametrization normal X×Y.
+function _model_occ_boolean_carriers(pub::_ModelOCCBooleanPub)
+    pub.carriers isa _ModelOCCBooleanCarriers && return pub.carriers
+    lines=NTuple{2,NTuple{3,Float64}}[];planes=NTuple{2,NTuple{3,Float64}}[]
+    boxes=NTuple{2,NTuple{3,Float64}}[]
+    # scratch tags are the operands' kernel tags, materialized in operand
+    # order: their order stands for the data structure's
+    lids=Tuple{Int,UInt64}[];fids=Tuple{Int,UInt64}[]
+    for ((d,t),kid) in pub.matmap
+        d==1 && push!(lids,(t,kid))
+        d==2 && push!(fids,(t,kid))
+    end
+    for (_,kid) in sort!(lids)
+        g=pub.kernel.shapes[kid].geometry.geometry
+        get(g,:occ,nothing)===:line && push!(lines,(g.origin,g.dir))
+    end
+    for (_,kid) in sort!(fids)
+        g=pub.kernel.shapes[kid].geometry.geometry
+        (get(g,:occ,nothing)===:plane && hasproperty(g,:X)) || continue
+        n=g.axis
+        _dot3(_b3cross(g.X,g.Y),n)<0 && (n=(-n[1],-n[2],-n[3]))
+        push!(planes,(g.center,n))
+        push!(boxes,_model_occ_shape_box(pub.kernel,kid))
+    end
+    pub.carriers=_ModelOCCBooleanCarriers(lines,planes,boxes,Dict{Int,Float64}())
+    return pub.carriers
+end
+
+# The bounding box of a kernel shape's vertices.
+function _model_occ_shape_box(kernel,id::UInt64)
+    lo=[Inf,Inf,Inf];hi=[-Inf,-Inf,-Inf]
+    stack=UInt64[id];seen=Set{UInt64}()
+    while !isempty(stack)
+        k=pop!(stack)
+        k in seen && continue
+        push!(seen,k)
+        sh=kernel.shapes[k]
+        if sh.dimension==0
+            q=sh.geometry.point
+            for i in 1:3
+                lo[i]=min(lo[i],q[i]);hi[i]=max(hi[i],q[i])
+            end
+        else
+            append!(stack,sh.children)
+        end
+    end
+    return (lo[1],lo[2],lo[3]),(hi[1],hi[2],hi[3])
+end
+
+function _model_occ_on_line(p,o,d,tol)
+    w=_arc_sub(p,o);t=_dot3(w,d)
+    q=(w[1]-t*d[1],w[2]-t*d[2],w[3]-t*d[3])
+    return _dot3(q,q)<=tol*tol
+end
+
+# IntAna_QuadQuadGeo::Perform(gp_Pln, gp_Pln): the section line of two
+# planes, its origin halfway between the planes' locations each moved onto
+# the other plane, its direction N1×N2 (no fused products, as Gmsh's Windows
+# build).
+function _model_occ_plane_plane_line(p1,p2)
+    (l1,n1),(l2,n2)=p1,p2
+    A1,B1,C1=n1;A2,B2,C2=n2
+    D1=-(A1*l1[1]+B1*l1[2]+C1*l1[3]);D2=-(A2*l2[1]+B2*l2[2]+C2*l2[3])
+    vd=_b3cross(n1,n2)
+    dist1=A2*l1[1]+B2*l1[2]+C2*l1[3]+D2
+    dist2=A1*l2[1]+B1*l2[2]+C1*l2[3]+D1
+    denom=A1*A2+B1*B2+C1*C2
+    ddenom=1.0-denom*denom
+    denom=abs(ddenom)<=1e-16 ? 1e-16 : ddenom
+    par1=dist1/denom;par2=-dist2/denom
+    i1=_b3cross(n1,vd);i2=_b3cross(n2,vd)
+    o=(((l1[1]+par1*i1[1])+(l2[1]+par2*i2[1]))*0.5,
+       ((l1[2]+par1*i1[2])+(l2[2]+par2*i2[2]))*0.5,
+       ((l1[3]+par1*i1[3])+(l2[3]+par2*i2[3]))*0.5)
+    m=sqrt(vd[1]*vd[1]+vd[2]*vd[2]+vd[3]*vd[3])
+    return o,(vd[1]/m,vd[2]/m,vd[3]/m)
+end
+
+# A fresh vertex read back onto the operands: a coordinate an operand line
+# through it holds constant (its direction has no component there), or the
+# location of an operand plane through it normal to that axis.
+function _model_occ_boolean_exact_point(pub::_ModelOCCBooleanPub,p::NTuple{3,Float64})
+    c=_model_occ_boolean_carriers(pub)
+    tol=1e-9*max(1.0,abs(p[1]),abs(p[2]),abs(p[3]))
+    x1,x2,x3=p;s1=s2=s3=false
+    for (o,d) in c.lines
+        _model_occ_on_line(p,o,d,tol) || continue
+        (d[1]==0.0 && !s1) && (x1=o[1];s1=true)
+        (d[2]==0.0 && !s2) && (x2=o[2];s2=true)
+        (d[3]==0.0 && !s3) && (x3=o[3];s3=true)
+    end
+    for (l,n) in c.planes
+        abs(_dot3(_arc_sub(p,l),n))<=tol || continue
+        (n[2]==0.0 && n[3]==0.0 && !s1) && (x1=l[1];s1=true)
+        (n[1]==0.0 && n[3]==0.0 && !s2) && (x2=l[2];s2=true)
+        (n[1]==0.0 && n[2]==0.0 && !s3) && (x3=l[3];s3=true)
+    end
+    return (x1,x2,x3)
+end
+
+# A result line on its OpenCASCADE carrier: the operand line it lies on, or
+# the section of the first two non-parallel operand planes through it;
+# `nothing` when neither is found or the carrier runs the other way.
+function _model_occ_boolean_line_carrier(pub::_ModelOCCBooleanPub,g,pa,pb)
+    c=_model_occ_boolean_carriers(pub)
+    o=g.origin;d=g.dir
+    tol=1e-9*max(1.0,abs(o[1]),abs(o[2]),abs(o[3]))
+    mid=((pa[1]+pb[1])/2,(pa[2]+pb[2])/2,(pa[3]+pb[3])/2)
+    for (lo,ld) in c.lines
+        x=_b3cross(d,ld)
+        (_dot3(x,x)<=1e-24 && _dot3(d,ld)>0 && _model_occ_on_line(o,lo,ld,tol)) &&
+            return lo,ld
+    end
+    first=0
+    for (i,(l,n)) in enumerate(c.planes)
+        (abs(_dot3(n,d))<=1e-12 && abs(_dot3(_arc_sub(o,l),n))<=tol) || continue
+        lo,hi=c.boxes[i]
+        (lo[1]-tol<=mid[1]<=hi[1]+tol && lo[2]-tol<=mid[2]<=hi[2]+tol &&
+         lo[3]-tol<=mid[3]<=hi[3]+tol) || continue
+        if first==0
+            first=i
+        else
+            x=_b3cross(c.planes[first][2],n)
+            _dot3(x,x)>1e-24 || continue
+            lo,ld=_model_occ_plane_plane_line(c.planes[first],c.planes[i])
+            _dot3(ld,d)>0 || return nothing
+            return lo,ld
+        end
+    end
+    return nothing
+end
+
+# A face pcurve of a re-carried edge, on the edge's new parameter
+# (t' = t + shift).
+function _model_occ_boolean_shift_pc(pub::_ModelOCCBooleanPub,ct::Int,entry)
+    pub.carriers isa _ModelOCCBooleanCarriers || return entry
+    shift=get(pub.carriers.shift,ct,0.0)
+    shift==0.0 && return entry
+    f=entry.fwd===nothing ? nothing : _occ_pcurve_reparam(entry.fwd,-shift,1.0)
+    r=entry.rev===nothing ? nothing : _occ_pcurve_reparam(entry.rev,-shift,1.0)
+    return (fwd=f,rev=r)
 end
 
 function _model_occ_boolean_id!(pub::_ModelOCCBooleanPub)
@@ -205,6 +369,11 @@ function _model_occ_boolean_kept_vertex(pub::_ModelOCCBooleanPub,
     return UInt64(0)
 end
 
+# The point of a staged or bound vertex shape.
+_model_occ_boolean_point_of(pub::_ModelOCCBooleanPub,id::UInt64)=
+    haskey(pub.staged,id) ? pub.staged[id].geometry.point :
+        pub.kernel.shapes[id].geometry.point
+
 function _model_occ_boolean_vertex!(pub::_ModelOCCBooleanPub,s::Int,caller)
     skey=(0,s)
     haskey(pub.ids,skey) && return pub.ids[skey]
@@ -244,7 +413,8 @@ function _model_occ_boolean_vertex!(pub::_ModelOCCBooleanPub,s::Int,caller)
         end
     end
     pub.staged[id]=_ModelOCCShape(0,
-        (point=_model_occ_boolean_snap_vertex(pub,pub.sm.points[s]),
+        (point=_model_occ_boolean_snap_vertex(pub,
+            _model_occ_boolean_exact_point(pub,pub.sm.points[s])),
         mesh_size=mesh_size),UInt64[])
     push!(pub.planned,(0,tag,id))
     pub.ids[skey]=id
@@ -266,7 +436,8 @@ function _model_occ_boolean_remap_face(pub::_ModelOCCBooleanPub,face,caller)
     pcs=Dict{Int,NamedTuple}()
     for (ct,pc) in face.pcurves
         _model_occ_boolean_edge!(pub,ct,caller)
-        pcs[pub.ktags[(1,ct)]]=_model_occ_boolean_pc_entry(pc)
+        pcs[pub.ktags[(1,ct)]]=_model_occ_boolean_shift_pc(pub,ct,
+            _model_occ_boolean_pc_entry(pc))
     end
     return merge(face,(pcurves=pcs,))
 end
@@ -297,6 +468,21 @@ function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller)
                     (pb[3]-pa[3])/dl),t0=0.0,t1=dl)
         else
             g=pub.kernel.shapes[kid].geometry.geometry
+        end
+    end
+    if get(g,:occ,nothing)===:line && hasproperty(g,:origin)
+        pa=_model_occ_boolean_point_of(pub,aid)
+        pb=_model_occ_boolean_point_of(pub,bid)
+        carrier=_model_occ_boolean_line_carrier(pub,g,pa,pb)
+        if carrier!==nothing
+            lo,ld=carrier
+            # BOPAlgo projects the split vertices onto the kept curve
+            # (ElCLib::Parameter): the piece's range on that curve
+            t0=_dot3(_arc_sub(pa,lo),ld);t1=_dot3(_arc_sub(pb,lo),ld)
+            if t0<t1
+                _model_occ_boolean_carriers(pub).shift[s]=t0-g.t0
+                g=merge(g,(origin=lo,dir=ld,t0=t0,t1=t1))
+            end
         end
     end
     id=_model_occ_boolean_id!(pub)
@@ -504,7 +690,8 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
         pcs=Dict{Int,NamedTuple}()
         for (ct,pc) in g.pcurves
             _model_occ_boolean_edge!(pub,ct,caller)
-            pcs[pub.ktags[(1,ct)]]=_model_occ_boolean_pc_entry(pc)
+            pcs[pub.ktags[(1,ct)]]=_model_occ_boolean_shift_pc(pub,ct,
+                _model_occ_boolean_pc_entry(pc))
         end
         g=merge(g,(pcurves=pcs,))
     end
@@ -808,7 +995,7 @@ function _model_occ_boolean(m::GeoModel,op::Symbol,objects,tools,
             cursor,kernel.next_shape,
             Dict{UInt64,_ModelOCCShape}(),Tuple{Int,Int,UInt64}[],
             Dict{Tuple{Int,Int},UInt64}(),Dict{Tuple{Int,Int},Int}(),
-            Dict{Tuple{Int,Int},Int}())
+            Dict{Tuple{Int,Int},Int}(),nothing)
         ktagmap=Dict{Int,Int}()
         for v in out
             sv=rvmap[v]
@@ -3106,7 +3293,7 @@ function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,odt,tdt,requested,
                 cursor,kernel.next_shape,
                 Dict{UInt64,_ModelOCCShape}(),Tuple{Int,Int,UInt64}[],
                 Dict{Tuple{Int,Int},UInt64}(),Dict{Tuple{Int,Int},Int}(),
-                Dict{Tuple{Int,Int},Int}())
+                Dict{Tuple{Int,Int},Int}(),nothing)
             if top_dim==3
                 _model_occ_boolean_solid!(pub,member.vtag,requested,caller)
             else
@@ -3225,7 +3412,7 @@ function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,odt,tdt,requested,
             cursor,kernel.next_shape,
             Dict{UInt64,_ModelOCCShape}(),Tuple{Int,Int,UInt64}[],
             Dict{Tuple{Int,Int},UInt64}(),Dict{Tuple{Int,Int},Int}(),
-            Dict{Tuple{Int,Int},Int}())
+            Dict{Tuple{Int,Int},Int}(),nothing)
         for ((dim,st),i) in claim
             rem(i) && (pub.desired[(dim,st)]=tags[i])
         end
