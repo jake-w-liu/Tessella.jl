@@ -260,18 +260,24 @@ _Dim01Assembly(nodes,cells,positions,node_max,cell_max,max_nodes,max_cells,calle
     _Dim01Assembly(nodes,cells,positions,node_max,cell_max,max_nodes,max_cells,caller,
         node_counter_wrapped,cell_counter_wrapped,0,_Dim01CellStore())
 
-# Room for `nodes` more nodes and `cells` more cells of `width` nodes.
+# Room for `nodes` more nodes and `cells` more cells of `width` nodes, when
+# they are at least as many as there are already: a large product (a Region
+# lattice) is then appended without regrowing its columns. A smaller one is
+# left to the vectors' own doubling: sizing each of many small appends
+# exactly would copy the whole assembly once per append.
 function _dim01_reserve!(assembly::_Dim01Assembly,nodes::Integer,cells::Integer,width::Integer)
-    sizehint!(assembly.nodes,length(assembly.nodes)+nodes)
-    store=assembly.store;count=length(store.msh)+cells
+    _dim01_grow!(assembly.nodes,nodes)
+    store=assembly.store
     for column in (store.msh,store.owner,store.tag,store.source,store.sourced,store.physical,
                    store.start,store.width)
-        sizehint!(column,count)
+        _dim01_grow!(column,cells)
     end
-    sizehint!(store.nodes,length(store.nodes)+cells*width)
-    sizehint!(assembly.cells,length(assembly.cells)+cells)
+    _dim01_grow!(store.nodes,cells*width)
+    _dim01_grow!(assembly.cells,cells)
     return assembly
 end
+_dim01_grow!(vector::AbstractVector,extra::Integer)=
+    (extra>=length(vector) && sizehint!(vector,length(vector)+extra);vector)
 
 # A new cell of `assembly` (not yet in `assembly.cells`).
 _dim01_new_cell(assembly::_Dim01Assembly,msh,owner,nodes,tag,source_tag,physical)=
