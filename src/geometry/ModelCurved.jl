@@ -1081,6 +1081,28 @@ function _occ_vertex_reparam_on_face(m::GeoModel, surface_tag::Int,
                                      face_g, vtag::Int, which::Int,
                                      lc::Float64)
     if _model_nurbs_surface(face_g)
+        # OCCVertex::reparamOnFace asks the first incident edge of the face
+        # for its end parameters (`reparamOnFace(gf, s0|s1, dir)`). A vertex
+        # table entry can be stale once a Boolean renumbered the vertices
+        # (examples/boolean/slicer.geo face 3: its Point 6 entry sat on the
+        # wrong side of the patch and crossed the boundary in (u, v)).
+        incident=Int[]
+        for (ct,(a,b)) in m.curves
+            (a==vtag || b==vtag) && push!(incident,ct)
+        end
+        sort!(incident)
+        for ct in incident
+            onface=false
+            for loop in m.surfaces[surface_tag], signed in m.loops[loop]
+                abs(signed)==ct && (onface=true; break)
+            end
+            onface || continue
+            rec=get(m.curve_geometry,ct,nothing)
+            (rec!==nothing && hasproperty(rec,:t0)) || break
+            a,_=m.curves[ct]
+            return _occ_edge_reparam_on_face(m,face_g,ct,
+                Float64(a==vtag ? rec.t0 : rec.t1),which,lc,"reparamOnFace")
+        end
         # a converted plane keeps its plane record beside the patch and has
         # no vertex table
         table=hasproperty(face_g,:vertex_uv) ? face_g.vertex_uv : nothing
