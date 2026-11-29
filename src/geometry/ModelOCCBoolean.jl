@@ -472,20 +472,30 @@ function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller)
         return kid
     end
     a,b=pub.sm.curves[s]
+    # Untyped-default materialization leaves :line records empty; the
+    # kernel edge they came from carries the verbatim record to publish.
+    g=get(pub.sm.curve_geometry,s,nothing)
     # Gmsh binds an edge's vertices in the order its TShape lists them. A
     # Boolean keeps an untouched edge of a box, and `BRepPrim_GWedge` lists
     # the end vertex first (the box's own Point 1 is its zmax corner):
-    # box_cut_cyl numbers (0,0,2) Point 1. A split edge lists its start.
-    if _model_occ_boolean_box_edge(pub,a,b)
+    # box_cut_cyl numbers (0,0,2) Point 1. A split edge lists its start, and
+    # so does one the operation rebuilt because a vertex of it is shared with
+    # another operand; the mixed-operand materializer decides that (`vrev`),
+    # otherwise the edge is matched to a box edge by its end points.
+    vrev=if g!==nothing && haskey(g,:vrev)
+        v=g.vrev
+        g=Base.structdiff(g,(vrev=true,))
+        v
+    else
+        _model_occ_boolean_box_edge(pub,a,b)
+    end
+    if vrev
         bid=_model_occ_boolean_vertex!(pub,b,caller)
         aid=_model_occ_boolean_vertex!(pub,a,caller)
     else
         aid=_model_occ_boolean_vertex!(pub,a,caller)
         bid=_model_occ_boolean_vertex!(pub,b,caller)
     end
-    # Untyped-default materialization leaves :line records empty; the
-    # kernel edge they came from carries the verbatim record to publish.
-    g=get(pub.sm.curve_geometry,s,nothing)
     if g===nothing
         kid=get(pub.matmap,(1,s),UInt64(0))
         if kid==0
@@ -536,9 +546,17 @@ end
 # transform is an involution). Wires and shells are internal (-1/-2) shapes
 # and always bind fresh, matching upstream's `maxTag` allocation.
 function _model_occ_boolean_wire!(pub::_ModelOCCBooleanPub,loop_tag::Int,
-                                  hole::Bool,caller;stored_rev::Bool=false)
+                                  hole::Bool,caller;stored_rev::Bool=false,
+                                  store::Union{Nothing,Vector{Int}}=nothing)
     signed=pub.sm.loops[loop_tag]
     seq=hole ? Int[-s for s in Iterators.reverse(signed)] : signed
+    # a wire the face builder collected anew binds in its stored order
+    # (`_brep_regular_store`)
+    if store!==nothing
+        for c in store
+            _model_occ_boolean_edge!(pub,c,caller)
+        end
+    end
     # OpenCASCADE stores the wire of a solid's face (a box's, or one its
     # Boolean builds) as the chain's first edge, then the rest backwards;
     # Gmsh lists the chain (ShapeFix_Wire reorders it) but numbers fresh
@@ -690,13 +708,15 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
         return kid
     end
     children=UInt64[]
+    g=get(pub.sm.surface_geometry,s,nothing)
+    wstore=g!==nothing && haskey(g,:wstore) ? g.wstore : nothing
+    wstore===nothing || (g=Base.structdiff(g,(wstore=0,)))
     for (index,loop_tag) in enumerate(pub.sm.surfaces[s])
         push!(children,_model_occ_boolean_wire!(pub,loop_tag,index>1,caller;
-                                                stored_rev=stored_rev))
+            stored_rev=stored_rev,store=index==1 ? wstore : nothing))
     end
     # Untyped-default materialization leaves :plane records empty; the
     # kernel face they came from carries the verbatim record to publish.
-    g=get(pub.sm.surface_geometry,s,nothing)
     if g===nothing
         kid=get(pub.matmap,(2,s),UInt64(0))
         kid==0 && throw(ErrorException(
@@ -1815,6 +1835,25 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                         # region in its image order
                         isvol[i] || _occ_mark_standin!(sheet_out,kept,owner,
                                                        i,ri,P,tol)
+                        # a volume's draft solid holds the owner's piece of
+                        # the wall where its own face was (two boxes with a
+                        # sheet across their shared wall: Gmsh 4.15.2 starts
+                        # box 2's shell at that wall)
+                        if isvol[i] && isvol[owner] && f.sg.occ===:plane
+                            for (fo,ks) in enumerate(kept)
+                                get(ks,:oi,0)==owner || continue
+                                ks.sg.occ===:plane || continue
+                                _brep_planes_coincident(ks.sg,f.sg) || continue
+                                uvo=_brep_surface_uv(ks.sg,P)
+                                _occ_spec_in_uv(ks,uvo[1],uvo[2],tol) ||
+                                    continue
+                                any(t->t[1]==i,get(ks,:also,())) && break
+                                also=vcat(get(ks,:also,Tuple{Int,Float64}[]),
+                                          [(i,length(kept)+0.5)])
+                                kept[fo]=merge(ks,(also=also,))
+                                break
+                            end
+                        end
                         continue
                     end
                     if !isempty(opp_p) &&
@@ -2372,7 +2411,68 @@ end
 # operand included where the source had its own: Gmsh 4.15.2 stores two
 # abutting rectangles' fragments as 1,2,3,4 and 5,6,7,-2
 # (`getBoundary(...; combined=false)`).
-function _occ_sheet_spec_canon(spec,rep,split::Bool=false)
+#
+# The block order of every edge of sheet operand `rep`'s rebuilt face, over
+# all its pieces `specs`: its own edges in stored (chain) order, each one's
+# pieces by parameter, then the section edges; every edge stores its start
+# vertex first (BRepBuilderAPI_MakeEdge, and the operation's new edges).
+# Returns arc key => rank.
+function _occ_sheet_block_rank(specs,rep)
+    src=rep.faces[1].wires[1]
+    srcpos=Dict{Int,Int}()
+    for (k,(e,_,_)) in enumerate(src)
+        srcpos[rep.ctags[e]]=k
+    end
+    arcs=Any[];seen=Set{Any}()
+    for spec in specs, w in spec.wires, ar in w
+        ar.key in seen && continue
+        push!(seen,ar.key);push!(arcs,ar)
+        # measured only for sheets cut by solids' faces: another sheet's
+        # edge lying on it (simple3.geo) enters the splitter otherwise
+        key=ar.key
+        (key isa Tuple && length(key)>=4 && key[1]===:e &&
+         !haskey(srcpos,key[2])) && return nothing
+        (key isa Tuple && (key[1]===:e || key[1]===:s)) || return nothing
+    end
+    n=length(arcs)
+    pts=NTuple{3,Float64}[]
+    function vid(q)
+        for (i,p) in enumerate(pts)
+            _b3dist(p,q)<=1e-7 && return i
+        end
+        push!(pts,q);return length(pts)
+    end
+    sv=Vector{NTuple{2,Int}}(undef,n)
+    ord=Vector{Tuple{Int,Int,Float64}}(undef,n)
+    for (k,ar) in enumerate(arcs)
+        lo,hi=minmax(ar.vt0,ar.vt1)
+        sv[k]=(vid(_brep_vertex_eval(ar.crv,lo)),vid(_brep_vertex_eval(ar.crv,hi)))
+        key=ar.key
+        pos=key isa Tuple && length(key)>=4 && key[1]===:e ?
+            get(srcpos,key[2],0) : 0
+        ord[k]=pos>0 ? (0,pos,lo) : (1,k,0.0)
+    end
+    out=_brep_level_blocks(sv,sortperm(ord),length(pts))
+    rank=Dict{Any,Int}()
+    vpts=NTuple{3,Float64}[]     # vertices in the splitter's map order
+    vin=falses(length(pts))
+    for (r,k) in enumerate(out)
+        rank[arcs[k].key]=r
+        for v in sv[k]
+            vin[v] || (vin[v]=true;push!(vpts,pts[v]))
+        end
+    end
+    return rank,vpts
+end
+
+# A sheet face a solid's faces split along a section is traced by the wire
+# splitter's path walk: over the block's vertices in map order, each one's
+# unused outgoing edge starts a loop along the face's orientation, stored
+# backwards, so Gmsh lists it from the edge before that one (`brank`, from
+# `_occ_sheet_block_rank`): a rectangle crossing a box's x = 0 face lists
+# its outside piece from its x-minimum edge and its inside piece from the
+# cut (Gmsh 4.15.2). Sheets cut only by sheets keep the rule below.
+function _occ_sheet_spec_canon(spec,rep,split::Bool=false,brank=nothing)
     spec.sg.occ===:plane || return spec
     src=rep.faces[1].wires[1]
     ns=_occ_newell(_occ_chain_samples(
@@ -2419,6 +2519,18 @@ function _occ_sheet_spec_canon(spec,rep,split::Bool=false)
                 (best===nothing || r<best[1]) && (best=(r,k))
             end
             start=best===nothing ? 1 : best[2]
+        end
+        if split && brank!==nothing && wi==outer
+            rank,vpts=brank
+            e1=0;r1=(typemax(Int),typemax(Int))
+            for (k,ar) in enumerate(w)
+                p=_brep_vertex_eval(ar.crv,(ar.fwd⊻ar.neg) ? ar.vt0 : ar.vt1)
+                vr=findfirst(q->_b3dist(q,p)<=1e-7,vpts)
+                r=(vr===nothing ? typemax(Int) : vr,
+                   get(rank,ar.key,typemax(Int)))
+                r<r1 && (r1=r;e1=k)
+            end
+            e1==0 || (start=mod1(e1-1,n))
         end
         start==1 ? w : vcat(w[start:n],w[1:start-1])
     end
@@ -2519,7 +2631,7 @@ end
 #                free faces first then shell-absorbed pieces
 function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         isvol::Vector{Bool},reps,kept,sheet_out,cells,uflat,touched,
-        nops::Int,nobj::Int,caller)
+        nops::Int,nobj::Int,caller;boxedges::Set{Int}=Set{Int}())
     tol=_BREP_TOL
     scale=1.0
     for p in values(m.points)
@@ -2801,6 +2913,20 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
     for spec in sheet_out
         verbatim(spec) || scan_arcs(spec)
     end
+    ekey=Vector{Any}(nothing,length(res_edges))
+    for (k,i) in emap
+        ekey[i]=k
+    end
+    # source edge spans of the volume operands (a whole edge keeps its
+    # stored vertex order)
+    srcspan=Dict{Int,Tuple{Float64,Float64}}()
+    for i in 1:nops
+        isvol[i] || continue
+        rep=reps[i]
+        for (e,ed) in enumerate(rep.edges)
+            srcspan[rep.ctags[e]]=minmax(ed.t0,ed.t1)
+        end
+    end
     # result vertices: a vertex is one wiring NODE shared by every arc that
     # ends there, not an independent evaluation per curve — a numerically
     # fitted section curve can terminate a fit-residual away from the wire
@@ -2993,13 +3119,29 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             end
             return src
         end
+        branks=Dict{Int,Union{Nothing,
+                              Tuple{Dict{Any,Int},Vector{NTuple{3,Float64}}}}}()
+        function sheet_brank(src)
+            # measured only for sheets cut by solids
+            any(isvol) || return nothing
+            get!(branks,src) do
+                specs=Any[]
+                for list in (kept,sheet_out), s in list
+                    get(s,:oi,0)==src && push!(specs,s)
+                end
+                _occ_sheet_block_rank(specs,reps[src])
+            end
+        end
         sheet_canon(spec)=(oi=get(spec,:oi,0);
             oi>0 && !isvol[oi] ?
                 _occ_sheet_spec_canon(spec,reps[sheet_source(spec)],
-                                      sheet_split(spec)) : spec)
+                    sheet_split(spec),
+                    sheet_split(spec) ? sheet_brank(sheet_source(spec)) :
+                                        nothing) : spec)
         function emit_spec(spec)
             pcdict=Dict{Int,NamedTuple}()
             loop_tags=Int[]
+            wstore=Int[]
             for (wi,wire) in enumerate(spec.wires)
                 ids=Int[]
                 for ar in wire
@@ -3030,11 +3172,15 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                 # as for every model face (`_model_occ_dist_materialize!`);
                 # publication reverses it back, so the kernel's hole winds
                 # against the outer wire
+                wi==1 && haskey(spec,:store) &&
+                    (wstore=Int[abs(ids[q]) for q in spec.store])
                 wi>1 && (ids=_brep_hole_loop(ids))
                 lt=add_curve_loop!(m,ids)
                 push!(loops,lt);push!(loop_tags,lt)
             end
             sg=_brep_piece_sg(spec,pcdict)
+            # the stored edge order publication binds the outer wire in
+            haskey(spec,:store) && (sg=merge(sg,(wstore=wstore,)))
             st=_add_occ_surface!(m,spec.sg.occ,loop_tags,sg)
             push!(surfaces,st)
             # a sheet's cut line inside the face is an internal edge of it
@@ -3066,6 +3212,61 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         # a solid's face is stored in its source face's orientation
         flipped=falses(length(kept))
         natw=Any[spec.wires for spec in kept]
+        # edges two operands share (a block of coincident edges) are made
+        # anew by the operation, like split pieces
+        keyops=Dict{Any,UInt64}()
+        keycrv=Dict{Any,Any}()       # key -> one arc on it
+        vtxops=Tuple{NTuple{3,Float64},UInt64}[]
+        for (fi,spec) in enumerate(kept)
+            emit[fi] || continue
+            bits=UInt64(0)
+            oi=get(spec,:oi,0)
+            oi>0 && (bits|=_brep_bit(oi))
+            for (j,_) in get(spec,:also,())
+                bits|=_brep_bit(j)
+            end
+            for w in spec.wires, ar in w
+                keyops[ar.key]=get(keyops,ar.key,UInt64(0))|bits
+                haskey(keycrv,ar.key) || (keycrv[ar.key]=ar)
+                key=ar.key
+                (key isa Tuple && length(key)>=4 && key[1]===:e) || continue
+                for t in (key[3],key[4])
+                    p=_brep_curve_eval(ar.crv,t)
+                    k=findfirst(q->_b3dist(q[1],p)<=tol3,vtxops)
+                    k===nothing ? push!(vtxops,(p,bits)) :
+                        (vtxops[k]=(vtxops[k][1],vtxops[k][2]|bits))
+                end
+            end
+        end
+        # a vertex two operands share is replaced by a new one, and every
+        # edge ending there is rebuilt (two boxes on a common wall: box 1's
+        # y = 0 face binds its z = 1 edge before the wall's edge pieces)
+        function vshared(ar,t)
+            p=_brep_curve_eval(ar.crv,t)
+            k=findfirst(q->_b3dist(q[1],p)<=tol3,vtxops)
+            return k!==nothing && count_ones(vtxops[k][2])>1
+        end
+        function endfirst(key)
+            (key isa Tuple && key[1]===:e && key[2] in boxedges) ||
+                return false
+            count_ones(get(keyops,key,UInt64(0)))<=1 || return false
+            crv=get(keycrv,key,nothing)
+            crv===nothing && return false
+            (vshared(crv,key[3]) || vshared(crv,key[4])) && return false
+            span=get(srcspan,key[2],nothing)
+            span===nothing && return false
+            lo,hi=minmax(key[3],key[4])
+            ptol=1e-9*max(1.0,abs(span[1]),abs(span[2]))
+            return abs(lo-span[1])<=ptol && abs(hi-span[2])<=ptol
+        end
+        for (i,e) in enumerate(res_edges)
+            key=ekey[i]
+            key===nothing && continue
+            c=ctag[i]
+            g=get(m.curve_geometry,c,nothing)
+            (g!==nothing && get(g,:occ,nothing)===:line) || continue
+            m.curve_geometry[c]=merge(g,(vrev=endfirst(key),))
+        end
         for (fi,spec) in enumerate(kept)
             if reuse[fi]
                 stag[fi]=spec.stag
@@ -3079,11 +3280,35 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                     if k!==nothing
                         spec,fl=_brep_spec_natural(spec,rep.faces[k],rep.edges)
                         spec=_brep_spec_start(spec,rep.faces[k],rep.edges,
-                                              rep.ctags)
+                                              rep.ctags;alias=true)
                         flipped[fi]=fl
+                        sw=rep.faces[k].wires
+                        spos=Dict{Int,Int}()
+                        if !isempty(sw)
+                            ns=length(sw[1])
+                            for (q,(e,_,_)) in enumerate(sw[1])
+                                spos[rep.ctags[e]]=q==1 ? 1 : ns+2-q
+                            end
+                        end
+                        st=_brep_regular_store(spec,spos,endfirst,tol3,
+                            _brep_src_alias(spec,rep.faces[k],rep.edges,
+                                            rep.ctags))
+                        if st!==nothing
+                            w=spec.wires[1]
+                            j=st[1]
+                            rot=vcat(j:length(w),1:j-1)
+                            pos=invperm(rot)
+                            w2=w[rot]
+                            st2=Int[pos[q] for q in st]
+                            wires=copy(spec.wires);wires[1]=w2
+                            spec=merge(spec,(wires=wires,store=st2))
+                            nw=copy(spec.wires)
+                            nw[1]=w2[vcat(st2[1:1],reverse(st2[2:end]))]
+                            natw[fi]=nw
+                        end
                     end
                 end
-                natw[fi]=spec.wires
+                haskey(spec,:store) || (natw[fi]=spec.wires)
                 stag[fi]=emit_spec(spec)
                 # shell faces absorbed into solids still credit their sheet
                 # operands — appended after the free-face images below
@@ -3267,9 +3492,17 @@ function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,odt,tdt,requested,
     end
     kept,sheet_out,touched=_occ_mixed_collect(op,reps,isvol,nobj,caller)
     cells,uflat=_occ_mixed_cells(kept,op,nobj,caller)
+    # edges of OpenCASCADE boxes (BRepPrim stores their end vertex first)
+    boxedges=Set{Int}()
+    for ((d,t),id) in matmap
+        d==1 || continue
+        g=kernel.shapes[id].geometry
+        g isa NamedTuple && hasproperty(g,:geometry) || continue
+        get(g.geometry,:primitive,nothing)===:box && push!(boxedges,t)
+    end
     pieces,vol_image,faces,face_image,fresh_faces=_occ_mixed_materialize!(
         sm,op,tags,isvol,reps,kept,sheet_out,cells,uflat,touched,N,nobj,
-        caller)
+        caller;boxedges=boxedges)
     # ── disposition (upstream preserve-numbering) ──
     # preserved: untouched operand whose result is itself — stays bound
     # deleted:   image empty — unbound when its group's remove flag is set

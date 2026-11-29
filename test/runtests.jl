@@ -435,6 +435,7 @@ end
         "meshing/native_group_volume_test.jl",
         "interfaces/api_transfinite_lazy_edge_supports_test.jl",
         "interfaces/api_occ_plane_face_gmsh_test.jl",
+        "interfaces/api_occ_fragment_numbering_test.jl",
     ), get(ENV, "TESSELLA_TEST_SHARD", ""))
         println("Testing ", path, "...")
         flush(stdout)
