@@ -230,7 +230,7 @@ end
 end
 
 function _gmsh3_initial_sizes(T,mesh,exterior,minimize,embedded_sizes;native_arithmetic=false,
-                              sheet_faces=())
+                              sheet_faces=(),model_face_sizes=nothing)
     sizes=fill(minimize ? Inf : 0.0,T.nreal)
     boundary=falses(T.nreal)
     for (node,value) in embedded_sizes
@@ -239,6 +239,15 @@ function _gmsh3_initial_sizes(T,mesh,exterior,minimize,embedded_sizes;native_ari
         (isfinite(value) && value>0) || throw(ArgumentError(
             "native 3-D Delaunay insertion: embedded size must be finite and positive"))
         sizes[node]=value
+    end
+    # setLcs runs over the triangles of every GFace of the model: a vertex
+    # also takes the edges of faces that bound other Regions (precomputed by
+    # the caller as the fold of those edges at the vertex).
+    if model_face_sizes!==nothing
+        for (node,value) in model_face_sizes
+            1<=node<=T.nreal || continue
+            sizes[node]=minimize ? min(sizes[node],value) : max(sizes[node],value)
+        end
     end
     # `exterior`: the one-cell faces, as `_gmsh3_triangulation` lists them (or
     # the keys of a table of them). The updates are minima or maxima, so
@@ -696,7 +705,7 @@ function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
         element_numbers=nothing,element_high_water=nothing,
         node_numbers=nothing,node_high_water=nothing,
         native_storage_order::Bool=false,return_numbers::Bool=false,
-        audit::Bool=true,validated::Bool=false,
+        audit::Bool=true,validated::Bool=false,model_face_sizes=nothing,
         max_nodes::Int=PIPELINE_DEFAULT_MAX_NODES,
         max_tets::Int=PIPELINE_DEFAULT_MAX_TETS,max_iterations::Int=1_000_000)
     caller="native 3-D Delaunay insertion"
@@ -720,7 +729,7 @@ function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
     storage=native_storage_order ? NTuple{4,Int32}[
         ntuple(slot->mesh.tets[slot,column],4) for column in axes(mesh.tets,2)] : nothing
     sizes,background=_gmsh3_initial_sizes(T,mesh,exterior,minimize_boundary,embedded_sizes;native_arithmetic=native_storage_order,
-        sheet_faces=protected_faces)
+        sheet_faces=protected_faces,model_face_sizes)
     # Every cell is offered to the queue once, when it is made, and the cells
     # made by an insertion all contain the new vertex: an offered cell is never
     # pending or refused already, and an entry is popped at most once. So the
