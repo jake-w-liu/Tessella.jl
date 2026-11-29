@@ -215,16 +215,26 @@ function _model_occ_plane_pcurve(g,center,X,Y)
         return (spl2d=_pchip_bspline_2d(ts,
             [uv(first(_model_occ_curve_d2(g.curve,t))) for t in ts]),)
     end
+    # `ProjLib_Plane` projects the 3-D directions and hands them to
+    # `gp_Dir2d`, which divides by their norm: a unit 3-D direction off the
+    # plane's axes comes out a few ulps longer (the slanted edge of a wedge
+    # projects to ±0.7071067811865476, not ±0.7071067811865475).
     if g.occ===:line
         o=_arc_sub(g.origin,center)
         return (lin2d=((_dot3(o,X),_dot3(o,Y)),
-                       (_dot3(g.dir,X),_dot3(g.dir,Y))),)
+                       _occ_dir2d(_dot3(g.dir,X),_dot3(g.dir,Y))),)
     end
     o=_arc_sub(g.center,center)
     g.occ===:ellipse && return (ellips2d=(
-        (_dot3(o,X),_dot3(o,Y)),(_dot3(g.X,X),_dot3(g.X,Y)),g.rx,g.ry),)
+        (_dot3(o,X),_dot3(o,Y)),_occ_dir2d(_dot3(g.X,X),_dot3(g.X,Y)),g.rx,g.ry),)
     return (circ2d=((_dot3(o,X),_dot3(o,Y)),
-                    (_dot3(g.X,X),_dot3(g.X,Y)),g.r),)
+                    _occ_dir2d(_dot3(g.X,X),_dot3(g.X,Y)),g.r),)
+end
+
+# `gp_Dir2d(Xv, Yv)`: the components over `sqrt(Xv*Xv + Yv*Yv)`.
+function _occ_dir2d(x::Float64,y::Float64)
+    norm=sqrt(x*x+y*y)
+    return (x/norm,y/norm)
 end
 
 # The location BRepLib_FindSurface gives the plane of a wire of straight

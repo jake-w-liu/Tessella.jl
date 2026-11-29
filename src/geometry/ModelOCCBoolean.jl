@@ -442,6 +442,25 @@ function _model_occ_boolean_remap_face(pub::_ModelOCCBooleanPub,face,caller)
     return merge(face,(pcurves=pcs,))
 end
 
+# Whether the edge from scratch Point `a` to `b` is an operand box's edge kept
+# whole — a `primitive=:box` kernel line with the same two end points — and
+# traversed in the box's own direction; the engine rebuilds every result edge,
+# so the match is by the end points.
+function _model_occ_boolean_box_edge(pub::_ModelOCCBooleanPub,a::Int,b::Int)
+    pa=pub.sm.points[a];pb=pub.sm.points[b]
+    for ((d,_),kid) in pub.matmap
+        d==1 || continue
+        shape=pub.kernel.shapes[kid]
+        (hasproperty(shape.geometry,:geometry) &&
+         get(shape.geometry.geometry,:primitive,nothing)===:box &&
+         length(shape.children)==2) || continue
+        p1=pub.kernel.shapes[shape.children[1]].geometry.point
+        p2=pub.kernel.shapes[shape.children[2]].geometry.point
+        p1==pa && p2==pb && return true
+    end
+    return false
+end
+
 function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller)
     skey=(1,s)
     haskey(pub.ids,skey) && return pub.ids[skey]
@@ -453,8 +472,17 @@ function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller)
         return kid
     end
     a,b=pub.sm.curves[s]
-    aid=_model_occ_boolean_vertex!(pub,a,caller)
-    bid=_model_occ_boolean_vertex!(pub,b,caller)
+    # Gmsh binds an edge's vertices in the order its TShape lists them. A
+    # Boolean keeps an untouched edge of a box, and `BRepPrim_GWedge` lists
+    # the end vertex first (the box's own Point 1 is its zmax corner):
+    # box_cut_cyl numbers (0,0,2) Point 1. A split edge lists its start.
+    if _model_occ_boolean_box_edge(pub,a,b)
+        bid=_model_occ_boolean_vertex!(pub,b,caller)
+        aid=_model_occ_boolean_vertex!(pub,a,caller)
+    else
+        aid=_model_occ_boolean_vertex!(pub,a,caller)
+        bid=_model_occ_boolean_vertex!(pub,b,caller)
+    end
     # Untyped-default materialization leaves :line records empty; the
     # kernel edge they came from carries the verbatim record to publish.
     g=get(pub.sm.curve_geometry,s,nothing)
