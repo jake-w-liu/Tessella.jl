@@ -971,10 +971,12 @@ function _model_occ_add_sphere_sector!(m,kernel,allocated,center,r,
         push!(pending,(0,vb+nv[],vids[key],
             _ModelOCCShape(0,(point=p,mesh_size=0.0),UInt64[])))
     end
-    pole_top && emit_vertex!(:pn,_occ_translated(center,n,r))
+    # A sector's pole is its swept-end meridian's end point (Gmsh 4.15.2:
+    # x = y = r·cos(pi/2)·cos(pi/4) for a pi/4 sector), not the axis point.
+    pole_top && emit_vertex!(:pn,azim ? we(a2) : _occ_translated(center,n,r))
     (azim && !pole_top) && emit_vertex!(:uat,we(a2))
     pole_top || emit_vertex!(:u0t,ws(a2))
-    pole_bot && emit_vertex!(:ps,_occ_translated(center,n,-r))
+    pole_bot && emit_vertex!(:ps,azim ? we(a1) : _occ_translated(center,n,-r))
     (azim && !pole_bot) && emit_vertex!(:uab,we(a1))
     pole_bot || emit_vertex!(:u0b,ws(a1))
     (azim && !pole_top) && emit_vertex!(:ct,_occ_translated(center,n,z2))
@@ -1011,13 +1013,13 @@ function _model_occ_add_sphere_sector!(m,kernel,allocated,center,r,
     end
     if azim
         sph_pc[etags[:mer0]]=
-            (fwd=(lin2d=((0.0,0.0),(0.0,1.0)),),rev=nothing)
+            (fwd=(lin2d=((0.0,-_OCC_TWO_PI),(0.0,1.0)),),rev=nothing)
         sph_pc[etags[:mera]]=
-            (fwd=(lin2d=((a3,0.0),(0.0,1.0)),),rev=nothing)
+            (fwd=(lin2d=((a3,-_OCC_TWO_PI),(0.0,1.0)),),rev=nothing)
     else
         sph_pc[etags[:seam]]=
-            (fwd=(lin2d=((_OCC_TWO_PI,0.0),(0.0,1.0)),),
-             rev=(lin2d=((0.0,0.0),(0.0,1.0)),))
+            (fwd=(lin2d=((_OCC_TWO_PI,-_OCC_TWO_PI),(0.0,1.0)),),
+             rev=(lin2d=((0.0,-_OCC_TWO_PI),(0.0,1.0)),))
     end
     sph_geometry=(occ=:sphere,center=center,radius=r,axis=n,X=X,Y=Y,
                   angle=a3,lat1=a1,lat2=a2,pcurves=sph_pc)
@@ -1031,9 +1033,9 @@ function _model_occ_add_sphere_sector!(m,kernel,allocated,center,r,
             (occ=:degenerate,t0=0.0,t1=azim ? a3 : _OCC_TWO_PI,
              face=sph_geometry)
         elseif key===:mer0 || key===:seam
-            (occ=:circle,center=center,n=nc0,X=X,Y=n,r=r,t0=a1,t1=a2)
+            (occ=:circle,center=center,n=nc0,X=X,Y=n,r=r,t0=a1+_OCC_TWO_PI,t1=a2+_OCC_TWO_PI)
         elseif key===:mera
-            (occ=:circle,center=center,n=nca,X=Da,Y=n,r=r,t0=a1,t1=a2)
+            (occ=:circle,center=center,n=nca,X=Da,Y=n,r=r,t0=a1+_OCC_TWO_PI,t1=a2+_OCC_TWO_PI)
         elseif key===:axis
             (occ=:line,origin=center,dir=n,t0=zax(true),t1=zax(false))
         else
