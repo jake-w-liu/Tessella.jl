@@ -227,12 +227,37 @@ function _model_occ_plane_pcurve(g,center,X,Y)
                     (_dot3(g.X,X),_dot3(g.X,Y)),g.r),)
 end
 
+# The location BRepLib_FindSurface gives the plane of a wire of straight
+# edges: each edge (in wire order) contributes its curve's values at both
+# ends, each weighted by the distance between them, and the location is the
+# weighted mean (`aBaryCenter += dfW*P`, then `/= dfSumWeight`). A rectangle
+# at x = -0.2 of width 0.3 is located at x = -0.05000000000000001, not at the
+# mean of its corners. `nothing` when an edge is not a line.
+function _model_occ_find_surface_center(shape_of,uses)
+    bx=by=bz=0.0;sw=0.0
+    for (id,_) in uses
+        g=shape_of(id).geometry.geometry
+        get(g,:occ,nothing)===:line || return nothing
+        o=g.origin;d=g.dir
+        p0=(o[1]+g.t0*d[1],o[2]+g.t0*d[2],o[3]+g.t0*d[3])
+        p1=(o[1]+g.t1*d[1],o[2]+g.t1*d[2],o[3]+g.t1*d[3])
+        dx=p1[1]-p0[1];dy=p1[2]-p0[2];dz=p1[3]-p0[3]
+        w=sqrt(dx*dx+dy*dy+dz*dz)
+        for p in (p0,p1)
+            bx+=w*p[1];by+=w*p[2];bz+=w*p[3];sw+=w
+        end
+    end
+    sw>0.0 || return nothing
+    return (bx/sw,by/sw,bz/sw)
+end
+
 # `BRepBuilderAPI_MakeFace` on the outer wire, `BRepBuilderAPI_FindPlane`
 # semantics: the fitted plane must contain every wire's boundary within
 # `Precision::Confusion`. The face axis is the traversal normal, flipped when
 # every boundary circle is oppositely wound so their `circ2d` projections
 # stay counterclockwise.
-function _model_occ_plane_face_geometry(shape_of,tag_of,uses_per_wire,caller)
+function _model_occ_plane_face_geometry(shape_of,tag_of,uses_per_wire,caller;
+                                        find_surface::Bool=false)
     # BRepBuilderAPI_MakeFace requires each wire closed on its sewn ends.
     for uses in uses_per_wire
         first_edge=shape_of(first(uses)[1]); last_edge=shape_of(last(uses)[1])
@@ -249,9 +274,12 @@ function _model_occ_plane_face_geometry(shape_of,tag_of,uses_per_wire,caller)
     _occ_modulus(axis_raw)>_OCC_CONFUSION || throw(ArgumentError(
         "$caller: Could not create surface"))
     axis=_occ_dir(axis_raw)
-    center=(sum(p[1] for p in outer)/length(outer),
-            sum(p[2] for p in outer)/length(outer),
-            sum(p[3] for p in outer)/length(outer))
+    # `find_surface`: the face of a wire (addPlaneSurface, addRectangle),
+    # whose plane BRepLib_FindSurface fits
+    center=find_surface ? _model_occ_find_surface_center(shape_of,first(uses_per_wire)) : nothing
+    center===nothing && (center=(sum(p[1] for p in outer)/length(outer),
+                                 sum(p[2] for p in outer)/length(outer),
+                                 sum(p[3] for p in outer)/length(outer)))
     samples=copy(outer)
     for uses in uses_per_wire[2:end]
         append!(samples,_model_occ_wire_samples(shape_of,uses,caller))
@@ -337,7 +365,8 @@ function _model_occ_add_plane_surface!(m::GeoModel,wire_tags;tag=-1)
     uses_per_wire=[kernel.shapes[id].geometry.uses for id in wire_ids]
     shape_of=id->kernel.shapes[id]
     tag_of=id->_model_occ_shape_tag(kernel,id,caller)
-    geometry=_model_occ_plane_face_geometry(shape_of,tag_of,uses_per_wire,caller)
+    geometry=_model_occ_plane_face_geometry(shape_of,tag_of,uses_per_wire,caller;
+        find_surface=true)
     shape=_ModelOCCShape(2,(kind=:plane,geometry=geometry),wire_ids)
     id=only(_model_occ_reserve_shapes(kernel,1,caller))
     _model_occ_bind_shape!(kernel,2,allocated,id,shape)
@@ -445,7 +474,8 @@ function _model_occ_add_rectangle!(m::GeoModel,x,y,z,dx,dy;
     wire_id=ids[2n_edges+1]; face_id=ids[2n_edges+2]
     shape_of=id->pending_shapes[id]
     tag_of=id->pending_tags[id]
-    geometry=_model_occ_plane_face_geometry(shape_of,tag_of,(uses,),caller)
+    geometry=_model_occ_plane_face_geometry(shape_of,tag_of,(uses,),caller;
+        find_surface=true)
     wire=_ModelOCCShape(-1,(uses=uses,),UInt64[first(use) for use in uses])
     face=_ModelOCCShape(2,(kind=:plane,geometry=geometry),UInt64[wire_id])
     pending_shapes[wire_id]=wire; pending_shapes[face_id]=face

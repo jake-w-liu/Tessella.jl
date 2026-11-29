@@ -108,4 +108,44 @@ end
         A.finalize()
     end
 end
+
+# A box fragmented with a rectangle reaching out of it. OpenCASCADE locates
+# the rectangle's plane where BRepLib_FindSurface puts it, keeps the
+# rectangle's lines on the pieces of its cut edges, and builds the cut line
+# of the box face from the two planes (IntAna_QuadQuadGeo). Plain arithmetic
+# on exact inputs: Gmsh 4.15.2's values on any platform.
+const RECT_FRAGMENT = """
+SetFactory("OpenCASCADE");
+Box(1) = {0, 0, 0, 1, 1, 1};
+Rectangle(18) = {-0.2, 0.3, 0.5, 0.3, 0.3, 0};
+BooleanFragments{ Volume{1}; Delete; }{ Surface{18}; Delete; }
+"""
+
+@testset "Fragment edges on OpenCASCADE's carriers" begin
+    path = joinpath(mktempdir(), "rect.geo")
+    write(path, RECT_FRAGMENT)
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        A.open(path)
+        @test A.model.get_value(2, 1, [0.0, 0.0]) == [-0.05000000000000001, 0.45000000000000007, 0.5]
+        # a piece of the rectangle's edge x = -0.2 + 0.3 (not 0.1)
+        lo, hi = A.model.get_parametrization_bounds(1, 2)
+        @test (lo[1], hi[1]) == (0.09999999999999998, 0.3)
+        @test A.model.get_value(1, 2, [0.0]) == [0.09999999999999998, 0.6, 0.5]
+        # the cut line on the box face x = 0
+        lo, hi = A.model.get_parametrization_bounds(1, 3)
+        @test (lo[1], hi[1]) == (-0.37499999999999994, -0.07499999999999996)
+        @test A.model.get_value(1, 3, [0.0]) == [0.0, 0.22500000000000003, 0.5]
+        lo, hi = A.model.get_parametrization_bounds(1, 5)
+        @test (lo[1], hi[1]) == (0.0, 0.09999999999999998)
+    finally
+        A.finalize()
+    end
+    # examples/boolean/baffles.geo: 2-D now Gmsh's counts (908 nodes, 1785
+    # triangles). The 3-D mesh is not yet Gmsh's (Tessella 1221 nodes,
+    # 3567 + 1287 tetrahedra; Gmsh 1227, 3614 + 1288): the fragment numbers
+    # Box 2's faces and some curves and points otherwise, which reorders the
+    # 2-D insertions of those faces.
+end
 end
