@@ -677,7 +677,8 @@ function _gmsh_native_surface_smooth(m,tag,product,world,frame,caller)
     parameters=copy(product.node_parameters)
     owner=(2,Int32(tag))
     for row in eachindex(parameters)
-        state.owners[row]==owner && (parameters[row]=collect(state.uv[:,row]))
+        state.owners[row]==owner &&
+            (parameters[row]=Float64[state.uv[1,row],state.uv[2,row]])
     end
     coords=copy(product.mesh.coords);coords[1:2,:].=state.uv
     mesh=Mesh(coords;tris=copy(product.mesh.tris))

@@ -253,8 +253,10 @@ end
 # Where consecutive cells of one MSH type and owner go. A merged entity
 # appends its cells in a run, so the block, the entity record, its physical
 # projection and the entity's column list are resolved once for the run
-# instead of once per cell.
-struct _ModelMeshLogRun
+# instead of once per cell. Mutable (it is never changed) so that a caller
+# holding it in a `Union{Nothing,_ModelMeshLogRun}` local passes a reference:
+# the immutable form was copied to the heap at every cell it was passed with.
+mutable struct _ModelMeshLogRun
     msh::Int
     owner::Int32
     key::Tuple{Int,Int32}
