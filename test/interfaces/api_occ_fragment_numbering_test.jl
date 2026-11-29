@@ -133,6 +133,31 @@ BooleanFragments{ Volume{1, 2}; Delete; }{ Surface{20}; Delete; }
         ((0.0,0.0,1.0),(0.0,0.0,0.0),(1.0,0.0,0.0),(1.0,0.0,1.0))
 end
 
+# booleanOperator unbinds the box (replaced by one solid) and binds that
+# solid at tag 1 before it unbinds the sphere, whose face the solid holds:
+# the sphere keeps Surface 7, Curves 13-15 and Points 9-10, the box's faces
+# number 8-13 in the rebuilt shell's order, its points 11-18.
+@testset "Box cut by a sphere inside it" begin
+    bnd,pts=listing("""
+SetFactory("OpenCASCADE");
+Box(1) = {0, 0, 0, 2, 2, 2};
+Sphere(2) = {1, 1, 1, 0.5};
+BooleanDifference{ Volume{1}; Delete; }{ Volume{2}; Delete; }
+""")
+    @test sort(collect(keys(pts)))==[9:18;]
+    @test (pts[9],pts[10],pts[11],pts[12])==
+        ((1.0,1.0,1.5),(1.0,1.0,0.5),(0.0,0.0,2.0),(0.0,0.0,0.0))
+    @test [bnd[(2,s)] for s in 7:13]==
+        [[-13,-14,15,14],[-16,19,18,-17],[-20,16,22,-21],[-17,22,24,-23],
+         [-25,18,23,-26],[-19,20,27,-25],[-21,27,26,-24]]
+    @test abs.(bnd[(3,1)])==[8,9,10,11,12,13,7]
+    @test bnd[(3,1)][1:6]==[-8,-9,10,11,-12,13]
+    # Gmsh lists the cavity's face -7; the volume boundary query negates
+    # every shell after the first (`_model_volume_boundary_surfaces`,
+    # orient_cavities), and the OCC shell already uses the face reversed
+    @test_broken bnd[(3,1)][7]==-7
+end
+
 @testset "Gmsh's baffles.geo" begin
     bnd,pts=listing("""
 SetFactory("OpenCASCADE");
