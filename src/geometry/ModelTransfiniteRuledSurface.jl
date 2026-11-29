@@ -5,6 +5,9 @@ struct _ModelTransfiniteRuledGrid
     surface::Int
     sides::NTuple{4,Vector{NTuple{2,Float64}}}
     parameters::Dict{Tuple{Int,Int},NTuple{2,Float64}}
+    # The surface point each interior (u,v) was evaluated to: the binding of
+    # an emitted coordinate to its parameters, without evaluating it again.
+    points::Dict{Tuple{Int,Int},NTuple{3,Float64}}
     u::Vector{Float64}
     v::Vector{Float64}
     caller::String
@@ -30,9 +33,9 @@ function _model_transfinite_ruled_chords(first,opposite,caller)
     return result
 end
 
-function _model_transfinite_ruled_grid(m,t,curves,frame,points,input,caller)
+function _model_transfinite_ruled_grid(m,t,curves,frame,points,input,caller;curved::Bool=false)
     _surface_type(m,t)===:ruled && !_occ_surface_entity(m,t) || return nothing
-    length(curves)==4 && all(curve->_curve_type(m,abs(curve))===:line,curves) || return nothing
+    length(curves)==4 && (curved || all(curve->_curve_type(m,abs(curve))===:line,curves)) || return nothing
     gens=m.loops[only(m.surfaces[t])]
     length(gens)==4 && allunique(abs.(gens)) || return nothing
     keys=_model_transfinite_side_keys(m,curves,frame,caller)
@@ -75,7 +78,8 @@ function _model_transfinite_ruled_grid(m,t,curves,frame,points,input,caller)
     u=_model_transfinite_ruled_chords(points[1],reverse(points[3]),caller)
     v=_model_transfinite_ruled_chords(points[2],reverse(points[4]),caller)
     return _ModelTransfiniteRuledGrid(m,t,sides,
-        Dict{Tuple{Int,Int},NTuple{2,Float64}}(),u,v,String(caller))
+        Dict{Tuple{Int,Int},NTuple{2,Float64}}(),Dict{Tuple{Int,Int},NTuple{3,Float64}}(),
+        u,v,String(caller))
 end
 
 function Transfinite._interpolate_point(grid::_ModelTransfiniteRuledGrid,u,v,i::Int,j::Int)
@@ -92,7 +96,9 @@ function Transfinite._interpolate_point(grid::_ModelTransfiniteRuledGrid,u,v,i::
          u*v*s3[axis]+(1.0-u)*v*s4[axis])
     end
     grid.parameters[(i,j)]=uv
-    return _ruled_surface_point(grid.model,grid.surface,uv[1],uv[2],grid.caller)
+    point=_ruled_surface_point(grid.model,grid.surface,uv[1],uv[2],grid.caller)
+    grid.points[(i,j)]=(Float64(point[1]),Float64(point[2]),Float64(point[3]))
+    return point
 end
 
 # Upstream smooths a ruled transfinite face in its (u,v) chart: boundary
@@ -116,6 +122,7 @@ function Transfinite._smooth_interpolated!(grid::_ModelTransfiniteRuledGrid,coor
         row=i+1+j*width
         grid.parameters[(i,j)]=(uv[1,row],uv[2,row])
         point=_ruled_surface_point(grid.model,grid.surface,uv[1,row],uv[2,row],grid.caller)
+        grid.points[(i,j)]=(Float64(point[1]),Float64(point[2]),Float64(point[3]))
         coords[1,row]=point[1];coords[2,row]=point[2];coords[3,row]=point[3]
     end
     return true
@@ -129,7 +136,7 @@ function _model_transfinite_ruled_parameters(grid::_ModelTransfiniteRuledGrid,me
     for ((i,j),uv) in grid.parameters
         0<i<L && 0<j<H || throw(ArgumentError("$caller: ruled Surface UV row is outside its interior"))
         row=Int32(i+1+j*(L+1))
-        point=_ruled_surface_point(grid.model,grid.surface,uv[1],uv[2],caller)
+        point=grid.points[(i,j)]
         all(axis->isequal(point[axis],mesh.coords[axis,row]),1:3) || throw(ArgumentError(
             "$caller: ruled Surface[$(grid.surface)] emitted UV no longer binds its actual coordinate"))
         parameters[row]=collect(uv)
