@@ -45,6 +45,8 @@ mutable struct _GmshBDS
     triangles::Vector{Int32}
     by_id::Dict{Int,Int32}
     maxpoint::Int
+    # `_periodicCounterpart`: the other BDS point of the same seam node, or 0.
+    counterpart::Vector{Int32}
 end
 
 struct _GmshBDSResult
@@ -56,7 +58,7 @@ function _gmsh_bds_add_point!(m::_GmshBDS,id::Int,u,v,X,Y,Z;deg=Int8(-1),tag=0)
     push!(m.u,u);push!(m.v,v);push!(m.X,X);push!(m.Y,Y);push!(m.Z,Z)
     push!(m.lc,0.0);push!(m.lcbgm,0.0);push!(m.id,id)
     push!(m.pdeg,Int8(deg));push!(m.ptag,tag);push!(m.pedges,Int32[])
-    push!(m.pdeleted,false)
+    push!(m.pdeleted,false);push!(m.counterpart,Int32(0))
     p=Int32(length(m.u));m.by_id[id]=p
     m.maxpoint=max(m.maxpoint,id)
     return p
@@ -213,7 +215,7 @@ end
 # `BDS_Mesh::swap_edge`. `quality` selects `BDS_SwapEdgeTestQuality(true)`
 # (delaunayizeBDS asks with `false`); the small-triangle guard and the
 # parametric convexity test always apply.
-function _gmsh_bds_swap!(m::_GmshBDS,e::Int32,quality::Bool)
+function _gmsh_bds_swap!(m::_GmshBDS,e::Int32,quality::Bool;recover::Bool=false)
     m.edge_deleted[e] && return false
     faces=m.edge_faces[e]
     length(faces)==2 || return false
@@ -237,14 +239,23 @@ function _gmsh_bds_swap!(m::_GmshBDS,e::Int32,quality::Bool)
              _gmsh_bds_gamma(m,p1,op0,op1),_gmsh_bds_gamma(m,op1,op0,p2))
         min(qb1,qb2)>min(qa1,qa2) || return false
     end
-    for p in (p1,p2)
-        d=m.pdeg[p];n=length(m.pedges[p])
-        d==2 && n<=4 && return false
-        0<=d<2 && n<=3 && return false
+    if recover
+        # BDS_SwapEdgeTestRecover: the quadrangle must be strictly convex.
+        q1=(m.u[op0],m.v[op0]);q2=(m.u[op1],m.v[op1])
+        Predicates.orient2(q1,(m.u[p1],m.v[p1]),q2)*
+            Predicates.orient2(q1,q2,(m.u[p2],m.v[p2]))>0 || return false
+    else
+        for p in (p1,p2)
+            d=m.pdeg[p];n=length(m.pedges[p])
+            d==2 && n<=4 && return false
+            0<=d<2 && n<=3 && return false
+        end
+        # BDS_SwapEdgeTestQuality: the new edge may not join two seam points.
+        (m.counterpart[op0]!=0 && m.counterpart[op1]!=0) && return false
+        s1=abs(_gmsh_bds_area(m,p1,p2,op0));s2=abs(_gmsh_bds_area(m,p1,p2,op1))
+        s3=abs(_gmsh_bds_area(m,p1,op0,op1));s4=abs(_gmsh_bds_area(m,p2,op0,op1))
+        abs(s1+s2-s3-s4)>1e-12*(s3+s4) && return false
     end
-    s1=abs(_gmsh_bds_area(m,p1,p2,op0));s2=abs(_gmsh_bds_area(m,p1,p2,op1))
-    s3=abs(_gmsh_bds_area(m,p1,op0,op1));s4=abs(_gmsh_bds_area(m,p2,op0,op1))
-    abs(s1+s2-s3-s4)>1e-12*(s3+s4) && return false
     p1_op1=_gmsh_bds_face_edge(m,f0,p1,op0)
     op1_p2=_gmsh_bds_face_edge(m,f0,op0,p2)
     p1_op2=_gmsh_bds_face_edge(m,f1,p1,op1)
@@ -291,7 +302,7 @@ function _gmsh_bds_build(p,ids::AbstractVector{<:Integer},
     m=_GmshBDS(Float64[],Float64[],Float64[],Float64[],Float64[],Float64[],
         Float64[],Int[],Int8[],Int[],Vector{Int32}[],falses(0),Int32[],Int32[],
         Vector{Int32}[],falses(0),Int8[],NTuple{3,Int32}[],falses(0),falses(0),
-        Int32[],Int32[],Dict{Int,Int32}(),typemin(Int))
+        Int32[],Int32[],Dict{Int,Int32}(),typemin(Int),Int32[])
     for v in eachindex(p.x)
         X,Y,Z=lift===nothing || ids[v]<0 ? (0.0,0.0,0.0) : lift(p.x[v],p.y[v])
         owner=owners===nothing || ids[v]<0 ? (2,0) : owners[v]

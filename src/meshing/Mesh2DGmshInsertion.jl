@@ -6,6 +6,8 @@ const _GMSH_SURFACE_RADIUS_LIMIT=sqrt(2.0)/2.0
 include("Mesh2DGmshNumeric.jl")
 include("Mesh2DGmshSurfaceTrace.jl")
 include("Mesh2DGmshBDS.jl")
+include("Mesh2DGmshDivideAndConquer.jl")
+include("Mesh2DGmshPeriodic.jl")
 
 # The MTriangle overload of inCircumCircleAniso used by insertAPoint and
 # recurFindCavityAniso compares UV metric squared distances strictly. A
@@ -593,10 +595,17 @@ function _gmsh_frontal_point(T,t,slot,gsizes,extend_boundary)
           midpoint[2]+distance*diry/ratio)
     opposite=_pt(T,_vert(T,t,slot))
     if _gmsh_trace_curved(gsizes.trace)
+        # optimalPointFrontalB takes v1 = vertex(active_edge-1), v2 =
+        # vertex(active_edge) in the MTriangle's own order; the sense of
+        # v1v2 orients the circle the Newton solve starts on.
+        o=_vert(T,t,slot)
+        logical=_gmsh_surface_triangle_nodes(T,t,gsizes.trace)
+        k=logical[1]==o ? 1 : logical[2]==o ? 2 : 3
+        v1=logical[mod1(k+1,3)];v2=logical[mod1(k+2,3)]
         return _gmsh_frontal_surface_point(fast,gsizes.trace.lift,
-            _gmsh_surface_world(gsizes.trace,T,u),
-            _gmsh_surface_world(gsizes.trace,T,v),
-            _gmsh_surface_world(gsizes.trace,T,_vert(T,t,slot)),distance)
+            _gmsh_surface_world(gsizes.trace,T,v1),
+            _gmsh_surface_world(gsizes.trace,T,v2),
+            _gmsh_surface_world(gsizes.trace,T,o),distance)
     end
     if gsizes.trace isa _GmshSurfaceMetricCarrier
         # optimalPointFrontalB's real surface circle: the circle is built in

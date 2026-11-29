@@ -1,0 +1,53 @@
+module GmshPeriodicSurfaceChecks
+using Test,Tessella
+const A=Tessella.API
+
+# OpenCASCADE faces with a period or a seam go through Gmsh's
+# meshGeneratorPeriodic: boundary points walked across the seam and the poles,
+# perturbed by the CRT rand() of Mesh.RandomSeed, DocRecord's divide-and-
+# conquer triangulation, edge recovery, delaunayizeBDS, bowyerWatsonFrontal
+# inside true_boundary, the seam copies folded back, laplaceSmoothing.
+# Gmsh 4.15.2 (2-D, one face each): sphere of radius 1 at Mesh.MeshSizeMax
+# 0.5 has 149 nodes and 316 triangles; torus (2, 0.5) at 0.6 has 128 and 322.
+# Node positions pass through x87 sin/cos and Newton solves: bit-exact pins
+# on Windows x86-64 only (platform rule), counts within a band elsewhere.
+const EXACT=Sys.iswindows() && Sys.ARCH===:x86_64
+
+function periodic_face(build,h)
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        build(A.model.occ);A.model.occ.synchronize()
+        A.option("Mesh.MeshSizeMax",h)
+        A.mesh.generate(2)
+        tags,xyz,_=A.mesh.get_nodes(2,1)
+        _,elements,nodes=A.mesh.get_elements(2,1)
+        k=argmin(tags)
+        return (length(tags),length(elements[1]),Int(tags[k]),
+                (xyz[3k-2],xyz[3k-1],xyz[3k]),Int.(nodes[1][1:3]))
+    finally
+        A.finalize()
+    end
+end
+
+@testset "meshGeneratorPeriodic: sphere and torus as Gmsh 4.15.2" begin
+    n,t,first,p,cell=periodic_face(occ->occ.add_sphere(0,0,0,1),0.5)
+    if EXACT
+        @test (n,t)==(149,316)
+        @test first==12
+        @test p==(0.39149654066242695,-0.3014462638232502,-0.8694024434497272)
+        @test cell==[1,145,106]
+    else
+        @test abs(n-149)<=6 && abs(t-316)<=12
+    end
+    n,t,first,p,cell=periodic_face(occ->occ.add_torus(0,0,0,2,0.5),0.6)
+    if EXACT
+        @test (n,t)==(128,322)
+        @test first==34
+        @test p==(-2.2706278436840406,-0.013528576907826256,-0.42040308636042156)
+        @test cell==[9,100,10]
+    else
+        @test abs(n-128)<=6 && abs(t-322)<=12
+    end
+end
+end

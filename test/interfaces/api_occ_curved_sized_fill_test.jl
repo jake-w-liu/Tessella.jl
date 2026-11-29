@@ -97,7 +97,9 @@ end
         @test s.closed
         @test s.residual<=1e-12
         @test 710<=s.cells<=870          # Gmsh: 790
-        @test s.smallest>30              # Gmsh: 29.0; was 23.8, slivers 6.8
+        # Gmsh 4.15.2: 28.985730602155776 (meshGeneratorPeriodic, which this
+        # face now runs too); was 23.8, slivers 6.8
+        @test s.smallest>28.9
         @test 0.9<=s.ratio<=1.06
         # Each pole is an ordinary vertex of the closed mesh.
         for tag in s.tags

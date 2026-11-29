@@ -1341,4 +1341,5 @@ function _model_periodic_surface_production(m::GeoModel,
 end
 
 include("ModelGmshRuledProducer.jl")
+include("ModelGmshPeriodicProducer.jl")
 include("ModelGmshMeshAdaptProducer.jl")

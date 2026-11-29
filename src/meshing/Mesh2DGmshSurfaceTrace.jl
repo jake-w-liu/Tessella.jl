@@ -20,7 +20,17 @@ mutable struct _GmshSurfaceTrace{F,G}
     child_triangles::Vector{NTuple{3,Int32}}
     child_elements::Vector{UInt64}
     child_radii::Vector{Float64}
+    # `true_boundary` of `meshGeneratorPeriodic` (pairs of sampled boundary
+    # points) and its FAR point: a frontal point outside is not inserted.
+    domain::Vector{NTuple{2,Float64}}
+    far::NTuple{2,Float64}
 end
+
+# `bowyerWatsonFrontal`'s `pointInsideParametricDomain` test.
+@inline _gmsh_surface_candidate_inside(trace,point)=true
+@inline _gmsh_surface_candidate_inside(trace::_GmshSurfaceTrace,point)=
+    isempty(trace.domain) ||
+    _gmsh_point_inside_parametric_domain(trace.domain,(point[1],point[2]),trace.far)
 
 @inline _gmsh_surface_triangle_nodes(T,t,::Nothing)=
     (_vert(T,t,1),_vert(T,t,2),_vert(T,t,3))
@@ -50,7 +60,8 @@ function _gmsh_surface_trace_radius(trace,T,nodes,lc)
     return _gmsh_norm3(_gmsh_sub3(first,center))/lc
 end
 function _gmsh_surface_trace(T,inside,world,lift,high_water,sizes,background,extend;
-                             temporary_cells=0,metric=(1.0,0.0,1.0),initial=nothing)
+                             temporary_cells=0,metric=(1.0,0.0,1.0),initial=nothing,
+                             domain=NTuple{2,Float64}[],far=(0.0,0.0))
     0<=high_water<=typemax(UInt64) || throw(ArgumentError(
         "native Surface element high water must be UInt64 representable"))
     length(world)==T.nreal || throw(ArgumentError(
@@ -58,7 +69,8 @@ function _gmsh_surface_trace(T,inside,world,lift,high_water,sizes,background,ext
     slots=length(T.alive)
     trace=_GmshSurfaceTrace(copy(world),lift,metric,
         fill((Int32(0),Int32(0),Int32(0)),slots),zeros(UInt64,slots),zeros(slots),
-        UInt64(high_water),extend,NTuple{3,Int32}[],UInt64[],Float64[])
+        UInt64(high_water),extend,NTuple{3,Int32}[],UInt64[],Float64[],
+        domain,(Float64(far[1]),Float64(far[2])))
     temporary_cells isa Integer && !(temporary_cells isa Bool) && temporary_cells>=0 ||
         throw(ArgumentError("native temporary Surface cell count must be a nonnegative integer"))
     # meshGenerator constructs the recovered initial faces, delaunayizes BDS,
