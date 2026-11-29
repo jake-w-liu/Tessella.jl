@@ -28,14 +28,32 @@ end
 # Each explicit frame stores the next incoming edge; visiting a neighbour
 # finishes its traversal before the current triangle continues. The generic
 # CDT constructor retains its own cavity traversal.
-function _gmsh_delaunay_cavity(T::Triangulation,t0,vid,trace=nothing,seed=nothing)
+# The lists one cavity search fills, reused from one insertion to the next
+# by the native insertion loop (the cavity and shell are consumed before the
+# next candidate is placed).
+struct _GmshCavityWorkspace
+    cavity::Vector{Int32}
+    boundary::Vector{Tuple{Int32,Int32,Int32}}
+    stack::Vector{Tuple{Int32,Int8}}
+end
+_GmshCavityWorkspace()=_GmshCavityWorkspace(Int32[],Tuple{Int32,Int32,Int32}[],
+    Tuple{Int32,Int8}[])
+
+function _gmsh_delaunay_cavity(T::Triangulation,t0,vid,trace=nothing,seed=nothing;
+                               workspace::Union{Nothing,_GmshCavityWorkspace}=nothing)
     root=Int32(t0)
     # The cavity is its own visited list: every visited cell is a member, and
     # a cavity has a handful of cells, so a hash set per insertion cost more
     # than the search it saved.
-    cavity=Int32[root]
-    boundary=Tuple{Int32,Int32,Int32}[]
-    stack=Tuple{Int32,Int8}[(root,Int8(1))]
+    if workspace===nothing
+        cavity=Int32[root]
+        boundary=Tuple{Int32,Int32,Int32}[]
+        stack=Tuple{Int32,Int8}[(root,Int8(1))]
+    else
+        cavity=push!(empty!(workspace.cavity),root)
+        boundary=empty!(workspace.boundary)
+        stack=push!(empty!(workspace.stack),(root,Int8(1)))
+    end
     while !isempty(stack)
         triangle,next=last(stack)
         if next>3
@@ -605,7 +623,8 @@ function _gmsh_frontal_point(T,t,slot,gsizes,extend_boundary)
         return _gmsh_frontal_surface_point(fast,gsizes.trace.lift,
             _gmsh_surface_world(gsizes.trace,T,v1),
             _gmsh_surface_world(gsizes.trace,T,v2),
-            _gmsh_surface_world(gsizes.trace,T,o),distance)
+            _gmsh_surface_world(gsizes.trace,T,o),distance,
+            gsizes.trace.newton)
     end
     if gsizes.trace isa _GmshSurfaceMetricCarrier
         # optimalPointFrontalB's real surface circle: the circle is built in
