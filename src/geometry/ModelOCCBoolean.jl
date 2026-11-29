@@ -581,13 +581,39 @@ function _model_occ_boolean_face_rev(pub::_ModelOCCBooleanPub,stag::Int,
     return sm_rev
 end
 
+# Set a freshly staged plane face's `reversed` so its normal (X×Y, negated
+# when reversed) points out of the solid whose shell uses it: `axis` is the
+# wire's winding normal and `rev` this use's reversal against it. The axis,
+# and with it every measure, is untouched.
+function _model_occ_boolean_orient_face!(pub::_ModelOCCBooleanPub,fid,
+                                         rev::Bool)
+    shape=pub.staged[fid]
+    rec=shape.geometry
+    g=rec.geometry
+    (get(g,:occ,nothing)===:plane && hasproperty(g,:axis) &&
+     hasproperty(g,:X) && hasproperty(g,:Y)) || return nothing
+    c=_occ_cross(g.X,g.Y)
+    out=rev ? (.-g.axis) : g.axis
+    want=_dot3(c,out)<0
+    get(g,:reversed,false)==want && return nothing
+    pub.staged[fid]=_ModelOCCShape(shape.dimension,
+        merge(rec,(geometry=merge(g,(reversed=want,)),)),shape.children)
+    return nothing
+end
+
 function _model_occ_boolean_shell!(pub::_ModelOCCBooleanPub,sl::Int,
                                    sv::NamedTuple,diag::Float64,caller)
     uses=Tuple{UInt64,Bool}[]
     for sf in pub.sm.surface_loops[sl]
         stag=abs(sf)
+        fresh=!haskey(pub.ids,(2,stag))
         fid=_model_occ_boolean_face!(pub,stag,caller;stored_rev=true)
         rev=_model_occ_boolean_face_rev(pub,stag,sv,diag,sf<0,caller)
+        # a plane face takes its orientation from the first solid using it
+        # (Gmsh 4.15.2: frag_boxes' inner wall, box 2's x = 0.5 face,
+        # points out of the left region, +x)
+        fresh && haskey(pub.staged,fid) &&
+            _model_occ_boolean_orient_face!(pub,fid,rev)
         push!(uses,(fid,rev))
     end
     id=_model_occ_boolean_id!(pub)

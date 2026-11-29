@@ -116,6 +116,10 @@ end
             @test maximum(abs.((pu.-p0).-X))<1e-12
             @test maximum(abs.((pv.-p0).-Y))<1e-12
         end
+        # the inner wall (box 2's x = 0.5 face) points out of the first
+        # solid using it, the left region, as Gmsh's normal
+        @test maximum(abs.(A.model.get_normal(6,[0.5,0.5]).-(1,0,0)))<1e-12
+        @test maximum(abs.(A.model.get_normal(1,[0.5,0.5]).-(-1,0,0)))<1e-12
     finally
         A.finalize()
     end
