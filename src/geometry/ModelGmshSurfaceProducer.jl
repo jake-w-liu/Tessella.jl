@@ -98,8 +98,9 @@ end
 end
 
 @inline function _surface_metric_lift(frame::_GmshNativePlaneFrame,u,v)
+    # `ElSLib::PlaneValue`, as `_occ_surface_point` evaluates it.
     frame.occ && return ntuple(axis->
-        fma(u,frame.first[axis],v*frame.second[axis])+frame.origin[axis],3)
+        _occ_fma(u,frame.first[axis],v*frame.second[axis])+frame.origin[axis],3)
     return ntuple(axis->frame.origin[axis]+frame.first[axis]*u+frame.second[axis]*v,3)
 end
 
@@ -892,7 +893,19 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
         ctx_lc=options.ctx_lc,forced,next_tag,
         _periodic_positions)
     limit=next_tag[]
-    T=_gmsh_native_surface_initial(source,tag;cleanup_faces=algorithm==3)
+    # An OpenCASCADE plane is meshed as meshGenerator meshes any OCC face:
+    # `delaunayizeBDS` swaps the initial mesh in the plane's first form, the
+    # queue starts from BDS2GMSH's cells, and `optimalPointFrontalB` solves
+    # its world circle against `OCCFace::point`.
+    occ_chart=frame.occ && algorithm in (5,6) && length(source.tags)!=3 &&
+        quad_input===nothing
+    occ_geometry=occ_chart ? m.surface_geometry[tag] : nothing
+    initial=nothing
+    if occ_chart
+        T,inside,initial=_gmsh_native_ruled_initial(source,tag,
+            _GmshOCCFirstForm(occ_geometry))    else
+        T=_gmsh_native_surface_initial(source,tag;cleanup_faces=algorithm==3)
+    end
     curve_chains=_gmsh_native_surface_curve_chains(source)
     # The committed dim-1 write-back restores each consumed Curve's own
     # (pre-coarse) chain — the temporary paired Line constructors never
@@ -901,7 +914,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
     quad_input!==nothing && quad_input.admitted &&
         (curve_chains=_gmsh_fullquad_restored_chains(m,source,curve_chains,
             quad_input,caller))
-    inside=classify_interior(T)
+    occ_chart || (inside=classify_interior(T))
     numbers=source.tags
     trace=nothing
     if algorithm in (5,6) && length(source.tags)!=3
@@ -959,10 +972,19 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
                  Mesh2D._gmsh_dot3(frame.second,frame.second))
             end
         end
-        trace=Mesh2D._gmsh_surface_trace(T,inside,source.world,lift,
-            element_high_water,sizes,background_sizes,extend>0 || extend==-2;
-            temporary_cells=length(source.tags)==3 ? 0 : count(inside),
-            metric=trace_metric)
+        trace=if occ_chart && trace_metric isa NTuple{3,Float64}
+            Mesh2D._gmsh_surface_trace(T,inside,source.world,
+                _GmshOCCLift(occ_geometry),element_high_water,sizes,
+                background_sizes,extend>0 || extend==-2;
+                temporary_cells=count(inside),
+                metric=Mesh2D._GmshFirstFundamental(_GmshOCCFirstForm(occ_geometry)),
+                initial)
+        else
+            Mesh2D._gmsh_surface_trace(T,inside,source.world,lift,
+                element_high_water,sizes,background_sizes,extend>0 || extend==-2;
+                temporary_cells=length(source.tags)==3 ? 0 : count(inside),
+                metric=trace_metric,initial)
+        end
         insertion=refine!(T;min_angle_deg=0,gmsh_insertion=true,
             gmsh_algorithm=algorithm==5 ? :delaunay : :frontal,
             gmsh_extend_boundary=extend>0 || extend==-2,

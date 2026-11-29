@@ -9808,16 +9808,20 @@ function _brep_source_frame(g,kg)
                 knots,p,cps=inner.spl2d
                 (spl2d=(knots,p,
                     NTuple{2,Float64}[_brep_map_uv(mp,q) for q in cps]),)
-            elseif !mirror && hasproperty(inner,:circ2d)
+            elseif hasproperty(inner,:circ2d)
                 cc,x,r=inner.circ2d
                 (circ2d=(_brep_map_uv(mp,cc),_brep_map_dir(mp,x),r),)
-            elseif !mirror && hasproperty(inner,:ellips2d)
+            elseif hasproperty(inner,:ellips2d)
                 o,x,a,b=inner.ellips2d
                 (ellips2d=(_brep_map_uv(mp,o),_brep_map_dir(mp,x),a,b),)
             else
                 return :fail
             end
-            wrapped ? (neg2d=(mapped,),) : mapped
+            # A reflection maps a conic traced at s onto the mapped conic
+            # traced at -s (an indirect Geom2d axis), so it toggles neg2d; a
+            # line or a B-spline maps pointwise.
+            xor(wrapped,mirror && !hasproperty(inner,:lin2d) &&
+                !hasproperty(inner,:spl2d)) ? (neg2d=(mapped,),) : mapped
         end
         f=slot(e.fwd);r=slot(e.rev)
         (f===:fail || r===:fail) && return nothing

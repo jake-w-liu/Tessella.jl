@@ -640,10 +640,15 @@ function _model_occ_add_wedge_layout!(kernel,allocated,world,ex,ey,ez,lt,
     end
     for (i,(a,b)) in enumerate(edges)
         diff=_arc_sub(points[b],points[a])
+        dir=_occ_dir(diff)
+        # `BRepPrim_GWedge` puts each vertex on its line at
+        # `ElCLib::Parameter` — (P − Loc)·Dir, not the distance: the slanted
+        # edge of a unit wedge ends at 1.414213562373095, one ulp short of
+        # sqrt(2), and its nodes follow (Gmsh 4.15.2).
         push!(pending,(1,kernel.maxima[4]+i,edge_ids[i],
             _ModelOCCShape(1,(kind=:line,geometry=
-                (occ=:line,origin=points[a],dir=_occ_dir(diff),
-                 t0=0.0,t1=_occ_modulus(diff))),
+                (occ=:line,origin=points[a],dir=dir,
+                 t0=0.0,t1=diff[1]*dir[1]+diff[2]*dir[2]+diff[3]*dir[3])),
                 UInt64[vertex_ids[a],vertex_ids[b]])))
     end
     shape_index=Dict{UInt64,_ModelOCCShape}()
@@ -664,9 +669,13 @@ function _model_occ_add_wedge_layout!(kernel,allocated,world,ex,ey,ez,lt,
         # The faces the wedge shares with its box keep the box's frames
         # (Gmsh 4.15.2: the ymax face of primitives.geo's second wedge has
         # its origin at the (0, dy, 0) corner, u along z, v along x); the
-        # slanted face keeps the fitted one.
+        # slanted face keeps the fitted directions with its origin at the
+        # (dx, 0, 0) corner (Gmsh 4.15.2 getValue(2, s, [0, 0])).
         f=forig[index]; axis=(f+1)÷2
-        if f!=2 || lt==ex
+        if f==2 && lt!=ex
+            geometry=_occ_plane_reframe(geometry,shape_of,tag_of,[uses],
+                world(ex,0.0,0.0),geometry.X,geometry.Y)
+        else
             o=world(0.0,0.0,0.0)
             loc_local=ntuple(i->i==axis && iseven(f) ? (ex,ey,ez)[i] : 0.0,3)
             Xl=axis==3 ? (1.0,0.0,0.0) : (0.0,0.0,1.0)
