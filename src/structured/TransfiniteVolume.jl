@@ -39,6 +39,8 @@ using ..StructuredNumerics: _needs_exact_affine, _affine_basis3,
                             _certify_tet_volume
 using ..StructuredRecombine: _canonical_tets
 import ..StructuredRecombine
+import ..Elements
+using ..Elements: ElementBlock, MixedMesh
 
 export mesh_transfinite_volume
 
@@ -646,10 +648,15 @@ function _certify_recombined_grid_boundary(shadow, tris, quads,
     end
     remaining = Set{NTuple{3,Int32}}()
     sizehint!(remaining, size(tris, 2) + 2 * size(quads, 2))
+    # `shadow` holds either every cell or (`size(shadow, 2)` short of that)
+    # only the cells touching a side, in the same loop order.
+    compact = size(shadow, 2) != 6 * nu * nv * nw
+    side_cell = -1
     @inbounds for i in 0:nu-1, j in 0:nv-1, k in 0:nw-1
         (i == 0 || i == nu - 1 || j == 0 || j == nv - 1 ||
          k == 0 || k == nw - 1) || continue
-        cell = (i * nv + j) * nw + k
+        side_cell += 1
+        cell = compact ? side_cell : (i * nv + j) * nw + k
         for t in 6cell+1:6cell+6
             a = shadow[1, t]; b = shadow[2, t]; c = shadow[3, t]; d = shadow[4, t]
             for (p, q, r) in ((a, b, c), (a, b, d), (a, c, d), (b, c, d))
@@ -710,11 +717,37 @@ function _shadow_partitions_reference(all_recombined::Bool)
     return shadow == reference
 end
 
-_recombined_mixed_mesh(coords, tris, tri_tags, quads, quad_tags, hexes,
-                       prisms, volume_tag::Int32) =
-    StructuredRecombine._recombined_mixed_mesh(
-        "mesh_transfinite_volume", coords, tris, tri_tags, quads, quad_tags,
-        hexes, prisms, volume_tag)
+# The recombined block's mesh, built over the kernel's own arrays. Every row
+# is a lattice index `node_id(i,j,k)` in 1:node_count, every cell takes the
+# distinct corners of its own lattice cell or face, and the tags were checked
+# by `_tag`/`_face_tags`: the repeated-node and duplicate-cell checks of
+# `validate` are proved by the lattice, so neither the copy of each array by
+# the public constructors nor a table of every cell is needed.
+function _recombined_mixed_mesh(coords::Matrix{Float64}, tris::Matrix{Int32},
+                                tri_tags::Vector{Int32}, quads::Matrix{Int32},
+                                quad_tags::Vector{Int32}, hexes::Matrix{Int32},
+                                prisms::Matrix{Int32}, volume_tag::Int32)
+    trusted = Elements._TRUSTED_MIXED_STORAGE
+    blocks = Elements.MixedElementBlock[]
+    size(tris, 2) > 0 &&
+        push!(blocks, ElementBlock(trusted, 2, tris, tri_tags))
+    size(quads, 2) > 0 &&
+        push!(blocks, ElementBlock(trusted, 3, quads, quad_tags))
+    size(hexes, 2) > 0 &&
+        push!(blocks, ElementBlock(trusted, 5, hexes,
+                                   fill(volume_tag, size(hexes, 2))))
+    size(prisms, 2) > 0 &&
+        push!(blocks, ElementBlock(trusted, 6, prisms,
+                                   fill(volume_tag, size(prisms, 2))))
+    @inbounds for i in axes(coords, 2), d in 1:3
+        isfinite(coords[d, i]) || throw(ArgumentError(
+            "mesh_transfinite_volume: non-finite coordinate"))
+    end
+    return MixedMesh(trusted, coords, blocks, Dict{Tuple{Int,Int},String}(),
+                     nothing, nothing, Elements.MixedPeriodicLink[],
+                     Elements.MshAncillarySection[], Elements.MshDataSection[],
+                     nothing)
+end
 
 function _emit_positive_tet!(tets, position::Int, coords,
                              a::Int32, b::Int32, c::Int32, d::Int32)
@@ -1513,15 +1546,27 @@ end
 
 # Volume-cell emission in Gmsh's i-outermost loop order. `mask` is already
 # validated to one of the four admissible patterns by `_recombine_volume_mask`.
+# Every cell's six shadow tetrahedra are certified positively oriented. With
+# `boundary_only`, `shadow` keeps only the cells touching a side of the block
+# (in this loop order), the only ones the boundary audit reads; an interior
+# cell's tetrahedra are certified in a scratch block and dropped.
 function _emit_six_recombined_cells!(hexes, prisms, shadow, coords,
-                                     node_id, nu::Int, nv::Int, nw::Int, mask)
+                                     node_id, nu::Int, nv::Int, nw::Int, mask;
+                                     boundary_only::Bool=false)
     hex_position = 0
     prism_position = 0
     shadow_position = 0
     all_recombined = all(mask)
     v_free = !mask[1] && !mask[3]
     u_free = !mask[2] && !mask[4]
+    scratch = Matrix{Int32}(undef, 4, 6)
+    stored = shadow
     @inbounds for i in 0:nu-1, j in 0:nv-1, k in 0:nw-1
+        kept = !boundary_only || i == 0 || i == nu - 1 || j == 0 ||
+            j == nv - 1 || k == 0 || k == nw - 1
+        shadow = kept ? stored : scratch
+        kept_position = shadow_position
+        kept || (shadow_position = 0)
         a = node_id(i, j, k); b = node_id(i + 1, j, k)
         c = node_id(i, j + 1, k); d = node_id(i, j, k + 1)
         e = node_id(i + 1, j, k + 1); f = node_id(i, j + 1, k + 1)
@@ -1561,10 +1606,13 @@ function _emit_six_recombined_cells!(hexes, prisms, shadow, coords,
                 prisms, prism_position, shadow, shadow_position, coords,
                 (g, c, b, h, f, e), _SHADOW_PRISM_2)
         end
+        kept || (shadow_position == 6 || throw(ErrorException(
+            "mesh_transfinite_volume: internal shadow cell invariant failed"));
+            shadow_position = kept_position)
     end
     hex_position == size(hexes, 2) &&
         prism_position == size(prisms, 2) &&
-        shadow_position == size(shadow, 2) || throw(ErrorException(
+        shadow_position == size(stored, 2) || throw(ErrorException(
         "mesh_transfinite_volume: internal recombined-cell count invariant " *
         "failed"))
     return nothing
@@ -1669,9 +1717,14 @@ function _transfinite_volume_recombined(converted_corners, raw_faces,
 
     hexes = Matrix{Int32}(undef, 8, hex_count)
     prisms = Matrix{Int32}(undef, 6, prism_count)
-    shadow = Matrix{Int32}(undef, 4, tet_count)
+    # The affine volume audit sums every shadow tetrahedron; otherwise only
+    # the cells on the sides of the block are kept for the boundary audit.
+    boundary_only = faces !== nothing
+    interior_cells = max(nu - 2, 0) * max(nv - 2, 0) * max(nw - 2, 0)
+    shadow = Matrix{Int32}(undef, 4,
+        boundary_only ? tet_count - 6 * interior_cells : tet_count)
     _emit_six_recombined_cells!(hexes, prisms, shadow, coords, node_id,
-                                nu, nv, nw, mask)
+                                nu, nv, nw, mask; boundary_only)
 
     # When the shadow reproduces the unrecombined partition (all-hex and the
     # w-free prism pair), certify it against the reference simplex

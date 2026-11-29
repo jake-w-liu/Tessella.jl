@@ -540,14 +540,21 @@ function _model_transfinite_volume_production(m,t,mesh,bindings,input,geometry_p
         nnodes(geometry)==nnodes(mesh) &&
             _model_transfinite_volume_cells(geometry)==_model_transfinite_volume_cells(mesh) ||
             throw(ArgumentError("$caller: geometry volume does not share actual emitter events"))
-        coordinates=copy(geometry.coords)
+        # `geometry` is this production's own (a repeat or a fresh rerun).
+        coordinates=geometry isa Mesh ? copy(geometry.coords) : geometry.coords
         for row in eachindex(tags)
             retained[row] || continue
             point=get(geometry_points,tags[row],nothing)
             point===nothing || (coordinates[:,row].=point)
         end
-        geometry=geometry isa Mesh ? Mesh(coordinates;tets=geometry.tets,tet_tag=geometry.tet_tag) :
-            MixedMesh(coordinates,geometry.blocks)
+        if geometry isa Mesh
+            geometry=Mesh(coordinates;tets=geometry.tets,tet_tag=geometry.tet_tag)
+        else
+            @inbounds for row in axes(coordinates,2),axis in 1:3
+                isfinite(coordinates[axis,row]) || throw(ArgumentError(
+                    "$caller: geometry volume has a non-finite coordinate"))
+            end
+        end
     end
     emission=_model_transfinite_volume_emission(mesh,layout,caller;
         reverse=get(m.meshing.reverse,(3,t),false))
@@ -571,12 +578,35 @@ function _model_transfinite_geometry_repeat(m,t,mesh,actual_faces,caller)
     length(boundaries)==6 || return nothing
     s,_,us,vs,ws=_transfinite_volume_frame(m,t,boundaries,caller)
     faces,_=_transfinite_volume_faces(m,t,boundaries,s,caller)
-    coords=_transfinite_volume_coords(NTuple{3,Float64}[m.points[p] for p in s],
-        (us[1],vs[1],ws[1]),Tuple(faces))
+    # The fill reads the face grids' points only: when the model's grids are
+    # the actual ones bit for bit, so is the fill.
+    same=length(actual_faces)==6
+    for slot in 1:6
+        same || break
+        same=isequal(faces[slot][1],actual_faces[slot][1])
+    end
+    coords=same ? copy(mesh.coords) :
+        _transfinite_volume_coords(NTuple{3,Float64}[m.points[p] for p in s],
+            (us[1],vs[1],ws[1]),Tuple(faces))
     size(coords)==size(mesh.coords) || return nothing
-    return mesh isa Mesh ? Mesh(coords;tets=copy(mesh.tets),tet_tag=copy(mesh.tet_tag)) :
-        MixedMesh(coords,deepcopy(mesh.blocks))
+    mesh isa Mesh && return Mesh(coords;tets=copy(mesh.tets),tet_tag=copy(mesh.tet_tag))
+    # One detached copy of the cells (the public constructor would copy the
+    # deep copy again); the coordinates are this function's own.
+    blocks=Elements.MixedElementBlock[]
+    for block in mesh.blocks
+        block isa ElementBlock || return MixedMesh(coords,deepcopy(mesh.blocks))
+        push!(blocks,ElementBlock(Elements._TRUSTED_MIXED_STORAGE,block.msh,
+            copy(block.nodes),copy(block.tags)))
+    end
+    return _model_transfinite_owned_mixed(coords,blocks)
 end
+
+# A MixedMesh over storage its caller owns and whose structure it certified
+# (cells and coordinates of a mesh that was itself validated).
+_model_transfinite_owned_mixed(coords::Matrix{Float64},blocks::Vector{Elements.MixedElementBlock})=
+    MixedMesh(Elements._TRUSTED_MIXED_STORAGE,coords,blocks,Dict{Tuple{Int,Int},String}(),
+        nothing,nothing,Elements.MixedPeriodicLink[],Elements.MshAncillarySection[],
+        Elements.MshDataSection[],nothing)
 
 _model_transfinite_volume_cells(mesh::Mesh)=[(4,mesh.tets)]
 _model_transfinite_volume_cells(mesh::MixedMesh)=[(Int(block.msh),block.nodes) for block in mesh.blocks]
