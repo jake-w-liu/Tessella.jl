@@ -149,6 +149,55 @@ end
     end
 end
 
+# extrude.geo's 2-D fragment: a rectangle, a square inside it and a disk
+# over both. Gmsh 4.15.2's points and curves, and the wires of the pieces
+# inside the disk, which OpenCASCADE rebuilds from the disk.
+@testset "OCC 2-D fragment numbering of extrude.geo" begin
+    src="""
+    SetFactory("OpenCASCADE");
+    Point(1) = {0,0,0}; Point(2) = {1,0,0}; Point(3) = {1,1,0}; Point(4) = {0,1,0};
+    Line(1) = {1,2}; Line(2) = {2,3}; Line(3) = {3,4}; Line(4) = {4,1};
+    Curve Loop(1) = {1,2,3,4}; Plane Surface(1) = {1};
+    Point(5) = {0.2,0.2,0}; Point(6) = {0.5,0.2,0}; Point(7) = {0.5,0.5,0}; Point(8) = {0.2,0.5,0};
+    Line(5) = {5,6}; Line(6) = {6,7}; Line(7) = {7,8}; Line(8) = {8,5};
+    Curve Loop(2) = {5,6,7,8}; Plane Surface(2) = {2};
+    Disk(3) = {0.6, 0.6, 0, 0.5, 0.3};
+    BooleanFragments{ Surface{1:3}; Delete; }{}
+    """
+    path=tempname()*".geo"
+    write(path,src)
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.open(path)
+        first=NTuple{3,Float64}[]
+        for (_,t) in A.model.get_entities(0)
+            v=A.model.get_value(0,t,Float64[])
+            push!(first,(v[1],v[2],v[3]))
+        end
+        want=((0,1,0),(0,0,0),(1,1,0),(1,0.78,0),(0.2,0.42,0),(0.2,0.2,0),
+              (0.5,0.2,0),(0.5,0.30611,0),(1,0.42,0),(1,0,0),(0.5,0.5,0),
+              (0.2,0.5,0),(1.1,0.6,0))
+        @test length(first)==13
+        @test all(maximum(abs.(first[k].-w))<1e-4 for (k,w) in enumerate(want))
+        ends=Tuple{Int,Int}[]
+        for (_,c) in A.model.get_entities(1)
+            b=A.model.get_boundary([(1,c)],false,true)
+            push!(ends,(b[1][2],b[2][2]))
+        end
+        @test ends==[(1,2),(3,1),(4,3),(4,5),(5,6),(6,7),(7,8),(8,9),(10,9),
+                     (2,10),(8,11),(11,12),(12,5),(9,4),(5,8),(9,13),(13,4)]
+        bnd(t)=[c for (_,c) in A.model.get_boundary([(2,t)],false,true)]
+        @test bnd(1)==[1,10,9,-8,-7,-6,-5,-4,3,2]
+        @test bnd(2)==[8,14,4,-13,-12,-11]
+        @test bnd(3)==[15,11,12,13]
+        @test bnd(5)==[16,17,-14]
+    finally
+        A.finalize()
+        rm(path;force=true)
+    end
+end
+
 # examples/boolean/simple5.geo: five tilted disks through a cylinder. A
 # plane's ellipse on the cylinder is cut at the seam only; the vertex at the
 # ellipse's own origin belongs to sections of two curved faces (crossed
