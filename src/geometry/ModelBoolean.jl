@@ -9823,9 +9823,22 @@ function _brep_source_frame(g,kg)
         (f===:fail || r===:fail) && return nothing
         pcs[c]=(fwd=f,rev=r)
     end
-    return merge(Base.structdiff(g,(src_face=0,)),
-                 (center=kg.center,X=kg.X,Y=kg.Y,axis=kg.axis,
-                  reversed=get(kg,:reversed,false),pcurves=pcs))
+    g=merge(Base.structdiff(g,(src_face=0,)),
+            (center=kg.center,X=kg.X,Y=kg.Y,axis=kg.axis,
+             reversed=get(kg,:reversed,false),pcurves=pcs))
+    # The parameter bounds move with the frame (BRepTools::UVBounds of the
+    # piece in the source's plane): a vertex reparametrized by projection
+    # onto the face (an internal edge's end) is searched inside them.
+    hasproperty(g,:uvb) || return g
+    lo,hi=g.uvb
+    (all(isfinite,lo) && all(isfinite,hi)) || return g
+    umin=vmin=Inf;umax=vmax=-Inf
+    for u in (lo[1],hi[1]),v in (lo[2],hi[2])
+        q=_brep_map_uv(mp,(u,v))
+        umin=min(umin,q[1]);umax=max(umax,q[1])
+        vmin=min(vmin,q[2]);vmax=max(vmax,q[2])
+    end
+    return merge(g,(uvb=([umin,vmin],[umax,vmax]),))
 end
 
 # ── result surfaces (any Boolean record) ────────────────────────────────────
