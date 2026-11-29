@@ -2742,9 +2742,20 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             end
             return false
         end
+        # a piece several sheets share is rebuilt from the last of them
+        # (extrude.geo: the square's and the rectangle's pieces inside the
+        # disk start at a disk arc)
+        function sheet_source(spec)
+            src=get(spec,:oi,0)
+            for (j,_) in get(spec,:standin,())
+                !isvol[j] && j>src && (src=j)
+            end
+            return src
+        end
         sheet_canon(spec)=(oi=get(spec,:oi,0);
             oi>0 && !isvol[oi] ?
-                _occ_sheet_spec_canon(spec,reps[oi],sheet_split(spec)) : spec)
+                _occ_sheet_spec_canon(spec,reps[sheet_source(spec)],
+                                      sheet_split(spec)) : spec)
         function emit_spec(spec)
             pcdict=Dict{Int,NamedTuple}()
             loop_tags=Int[]
