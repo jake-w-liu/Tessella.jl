@@ -9772,12 +9772,60 @@ _brep_pc_slots(pcdict)=Dict{Int,NamedTuple}(
 # at the whole face's area).
 function _brep_piece_sg(spec,pcdict)
     sg=merge(spec.sg,(pcurves=_brep_pc_slots(pcdict),))
+    # the source face of a rebuilt plane face: its OpenCASCADE frame is the
+    # piece's (`_brep_source_frame`)
+    sg.occ===:plane && spec.stag>0 && (sg=merge(sg,(src_face=spec.stag,)))
     (hasproperty(sg,:patch) && !get(sg,:trimmed,false)) || return sg
     for w in spec.wires, ar in w
         ar.key isa Tuple && ar.key[1]===:e && continue
         return merge(sg,(trimmed=true,))
     end
     return sg
+end
+
+# A rebuilt plane face in its source face's frame. OpenCASCADE keeps the
+# source's Geom_Plane (origin, X and Y directions) on every piece, and Gmsh
+# meshes a plane face in that parametrization: frag_boxes' x = 0 face of the
+# left region is meshed mirrored in z when the piece carries the frame fitted
+# to its wire. `g` is the piece's record (pcurves in its own frame), `kg` the
+# source's plane record; the pcurves are mapped into `kg`'s uv. `nothing`
+# when the planes differ or a conic pcurve would be mirrored by the map.
+function _brep_source_frame(g,kg)
+    (hasproperty(kg,:center) && hasproperty(kg,:X) && hasproperty(kg,:Y) &&
+     hasproperty(kg,:axis)) || return nothing
+    _brep_planes_coincident(g,kg) || return nothing
+    mp=_brep_plane_map(kg,g)
+    mirror=(mp.c1[1]*mp.c2[2]-mp.c1[2]*mp.c2[1])<0
+    pcs=Dict{Int,NamedTuple}()
+    for (c,e) in g.pcurves
+        slot(pc)=begin
+            pc===nothing && return nothing
+            inner,wrapped=_brep_pc_unneg(pc)
+            mapped=if hasproperty(inner,:lin2d)
+                o,d=inner.lin2d
+                (lin2d=(_brep_map_uv(mp,o),_brep_map_dir(mp,d)),)
+            elseif hasproperty(inner,:spl2d)
+                knots,p,cps=inner.spl2d
+                (spl2d=(knots,p,
+                    NTuple{2,Float64}[_brep_map_uv(mp,q) for q in cps]),)
+            elseif !mirror && hasproperty(inner,:circ2d)
+                cc,x,r=inner.circ2d
+                (circ2d=(_brep_map_uv(mp,cc),_brep_map_dir(mp,x),r),)
+            elseif !mirror && hasproperty(inner,:ellips2d)
+                o,x,a,b=inner.ellips2d
+                (ellips2d=(_brep_map_uv(mp,o),_brep_map_dir(mp,x),a,b),)
+            else
+                return :fail
+            end
+            wrapped ? (neg2d=(mapped,),) : mapped
+        end
+        f=slot(e.fwd);r=slot(e.rev)
+        (f===:fail || r===:fail) && return nothing
+        pcs[c]=(fwd=f,rev=r)
+    end
+    return merge(Base.structdiff(g,(src_face=0,)),
+                 (center=kg.center,X=kg.X,Y=kg.Y,axis=kg.axis,
+                  reversed=get(kg,:reversed,false),pcurves=pcs))
 end
 
 # ── result surfaces (any Boolean record) ────────────────────────────────────

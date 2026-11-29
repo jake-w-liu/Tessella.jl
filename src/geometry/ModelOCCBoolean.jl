@@ -185,6 +185,26 @@ function _model_occ_set_vertex_sizes!(m::GeoModel,points::Vector{Int},
     return nothing
 end
 
+# The bound operand vertex at `p` that a curve outside the operands holds
+# (it survives their removal), or 0.
+function _model_occ_boolean_kept_vertex(pub::_ModelOCCBooleanPub,
+                                        p::NTuple{3,Float64})
+    tol3=1e-12*max(1.0,abs(p[1]),abs(p[2]),abs(p[3]))
+    kernel=pub.kernel
+    for ((d,_),okid) in pub.matmap
+        d==0 || continue
+        q=kernel.shapes[okid].geometry.point
+        max(abs(q[1]-p[1]),abs(q[2]-p[2]),abs(q[3]-p[3]))<=tol3 || continue
+        haskey(kernel.shape_tags,okid) || continue
+        for ((cd,ct),cid) in kernel.bindings
+            cd==1 || continue
+            get(pub.matmap,(1,ct),UInt64(0))==cid && continue
+            okid in kernel.shapes[cid].children && return okid
+        end
+    end
+    return UInt64(0)
+end
+
 function _model_occ_boolean_vertex!(pub::_ModelOCCBooleanPub,s::Int,caller)
     skey=(0,s)
     haskey(pub.ids,skey) && return pub.ids[skey]
@@ -193,6 +213,15 @@ function _model_occ_boolean_vertex!(pub::_ModelOCCBooleanPub,s::Int,caller)
         _model_occ_boolean_keep!(pub,0,s,kid)
         pub.ids[skey]=kid
         return kid
+    end
+    kept=_model_occ_boolean_kept_vertex(pub,pub.sm.points[s])
+    if kept!=0
+        # an operand vertex that another shape still holds stays that
+        # vertex (OpenCASCADE keeps the TShape): a loft's corners shared
+        # with its section wires keep their tags through a fragment
+        _model_occ_boolean_keep!(pub,0,pub.kernel.shape_tags[kept][2],kept)
+        pub.ids[skey]=kept
+        return kept
     end
     id=_model_occ_boolean_id!(pub)
     tag=_model_occ_boolean_tag!(pub,0)
@@ -459,6 +488,17 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
         kid==0 && throw(ErrorException(
             "$caller: boolean result face lacks a geometry record"))
         g=pub.kernel.shapes[kid].geometry.geometry
+    end
+    if haskey(g,:src_face)
+        # a rebuilt plane face keeps its source's frame
+        skid=get(pub.matmap,(2,g.src_face),UInt64(0))
+        g2=nothing
+        if skid!=0
+            kg=pub.kernel.shapes[skid].geometry.geometry
+            get(kg,:occ,nothing)===:plane && haskey(g,:pcurves) &&
+                (g2=_brep_source_frame(g,kg))
+        end
+        g=g2===nothing ? Base.structdiff(g,(src_face=0,)) : g2
     end
     if haskey(g,:pcurves)
         pcs=Dict{Int,NamedTuple}()

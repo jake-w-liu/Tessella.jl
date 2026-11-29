@@ -91,6 +91,36 @@ end
     end
 end
 
+# Two overlapping boxes fragmented: every piece of a box face keeps that
+# face's OpenCASCADE frame (origin, X, Y), as Gmsh 4.15.2's
+# getValue(2, s, [0,0]/[1,0]/[0,1]) reads it; Gmsh meshes a plane face in that
+# frame, so a fitted frame mirrored the x = 0 face's mesh in z.
+@testset "OCC fragment keeps the source plane frames" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        occ.fragment([(3,occ.add_box(0,0,0,1,1,1))],
+                     [(3,occ.add_box(0.5,0,0,1,1,1))])
+        occ.synchronize()
+        # surface => (origin, X, Y) from Gmsh 4.15.2
+        want=Dict(1=>((0,0,0),(0,0,1),(0,-1,0)),3=>((0,0,1),(1,0,0),(0,1,0)),
+                  6=>((0.5,0,0),(0,0,1),(0,-1,0)),
+                  12=>((0.5,0,0),(0,0,1),(1,0,0)),
+                  16=>((0.5,1,0),(0,0,1),(1,0,0)))
+        for (s,(O,X,Y)) in want
+            p0=A.model.get_value(2,s,[0.0,0.0])
+            pu=A.model.get_value(2,s,[1.0,0.0])
+            pv=A.model.get_value(2,s,[0.0,1.0])
+            @test maximum(abs.(p0.-O))<1e-12
+            @test maximum(abs.((pu.-p0).-X))<1e-12
+            @test maximum(abs.((pv.-p0).-Y))<1e-12
+        end
+    finally
+        A.finalize()
+    end
+end
+
 # A square cut by a disk over its right edge. OpenCASCADE rebuilds the cut
 # square from the last piece of its last edge, stored backwards: Gmsh
 # 4.15.2 numbers the left edge Curve 1 from Point 1 = (0,1,0), and the
