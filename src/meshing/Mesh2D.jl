@@ -30,7 +30,7 @@ module Mesh2D
 import ..Predicates
 using ..Predicates: orient2, orient2_sos, incircle_sos, diametral_sign
 using ..MeshTypes: Mesh, triangle_area
-using ..GmshLibm: _gm87_sin, _gm87_cos
+using ..GmshLibm: _gm87_sin, _gm87_cos, _gm87_atan2
 
 export Triangulation, triangulate, delaunay2d, dedup_points
 export check_consistency, is_delaunay, to_mesh, ntriangles_live, insert_point!
@@ -2238,7 +2238,8 @@ function _refine_gmsh_queue!(T::Triangulation,queue::_GmshTriangleQueue,
         # this candidate reads the seed cell's tensor.
         seed=_gmsh_seed_metric(trace,T,a,b,c)
         circle_test.metric[]=seed
-        if candidate===nothing
+        if candidate===nothing || (algorithm===:frontal &&
+                                   !_gmsh_surface_candidate_inside(trace,candidate))
             push!(skipped,_trikey(T,t))
             continue
         end

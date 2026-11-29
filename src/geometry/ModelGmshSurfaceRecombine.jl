@@ -36,6 +36,10 @@ _native_smoothing_metric(frame::_GmshNativePlaneFrame)=
      Mesh2D._gmsh_dot3(frame.second,frame.second))
 @inline _native_smoothing_metric_at(metric::NTuple{3,Float64},adj)=metric
 @inline _native_smoothing_metric_at(metric,adj)=metric(adj[1],adj[2])
+# The parameters `_relocate` reads for a neighbour (`reparamMeshEdgeOnFace`):
+# its own, except on a seam, where a chart supplies the copy nearest `here`.
+@inline _native_smoothing_neighbor(frame,s,neighbor,here)=
+    (s.uv[1,neighbor],s.uv[2,neighbor])
 
 # The parametric-front variant: the state's relocation lift is the chart's own
 # `lift(u,v)` — a built-in ruled patch carries no plane frame to wrap. Node
@@ -584,7 +588,7 @@ function _native_recombine_laplace_triangles!(s,iterations,frame)
         before=(s.uv[1,node],s.uv[2,node])
         u=0.0;v=0.0;count=0.0
         for neighbor in neighbors
-            adj=(s.uv[1,neighbor],s.uv[2,neighbor])
+            adj=_native_smoothing_neighbor(frame,s,neighbor,before)
             direction=_native_recombine_unit((adj[1]-before[1],adj[2]-before[2],0.0))
             metric=_native_smoothing_metric_at(metric_source,adj)
             weight=sqrt(metric[1]*direction[1]*direction[1]+

@@ -431,6 +431,7 @@ end
         "interfaces/api_renumber_nodes_physical_test.jl",
         "interfaces/api_occ_boolean_nurbs_slice_test.jl",
         "geometry/transfinite_sphere_patch_uv_test.jl",
+        "meshing/gmsh_periodic_surface_test.jl",
     ), get(ENV, "TESSELLA_TEST_SHARD", ""))
         println("Testing ", path, "...")
         flush(stdout)
