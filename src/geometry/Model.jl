@@ -10152,9 +10152,10 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
         junctions,curve_points=_transfinite_chained_tri(
             m,signed_curves,curve_points,t,caller)
     end
-    interpolate=sphere_center===nothing ?
-        _model_transfinite_ruled_grid(m,t,signed_curves,junctions,curve_points,_mesh_input,caller) :
-        _transfinite_quad_sphere_eval(m,t,signed_curves,junctions,sphere_center,caller)
+    interpolate=_model_transfinite_ruled_grid(m,t,signed_curves,junctions,curve_points,_mesh_input,caller;
+        curved=sphere_center!==nothing)
+    interpolate===nothing && sphere_center!==nothing &&
+        (interpolate=_transfinite_quad_sphere_eval(m,t,signed_curves,junctions,sphere_center,caller))
     bottom,right,top,left=curve_points
     smoothing=_transfinite_surface_smoothing(m,t)
     kernel=if _model_surface_recombined(m,t)
