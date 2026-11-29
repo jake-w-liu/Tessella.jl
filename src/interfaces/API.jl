@@ -156,6 +156,40 @@ include("APIGmshWriters.jl")
 include("APIPlugins.jl")
 include("APIOnelab.jl")
 
+# The edge support table of a classification, built when it is first read.
+# Only order elevation, refinement and a few metadata queries read edge
+# owners; an order-1 generate publishes the classification without one. The
+# builder is a callable returning the table the eager construction would
+# have held (same keys and owners); it runs once.
+mutable struct _LazySupportTable <: AbstractDict{NTuple{2,Int32},Tuple{Int,Int32}}
+    table::Union{Nothing,Dict{NTuple{2,Int32},Tuple{Int,Int32}}}
+    build::Any
+end
+
+const _EdgeSupports=Union{Dict{NTuple{2,Int32},Tuple{Int,Int32}},_LazySupportTable}
+
+_LazySupportTable(build)=_LazySupportTable(nothing,build)
+
+_support_table(table::Dict{NTuple{2,Int32},Tuple{Int,Int32}})=table
+function _support_table(lazy::_LazySupportTable)
+    if lazy.table===nothing
+        built=lazy.build()::Dict{NTuple{2,Int32},Tuple{Int,Int32}}
+        lazy.table=built;lazy.build=nothing
+    end
+    return lazy.table::Dict{NTuple{2,Int32},Tuple{Int,Int32}}
+end
+_support_unbuilt(table)=table isa _LazySupportTable && table.table===nothing
+
+Base.length(lazy::_LazySupportTable)=length(_support_table(lazy))
+Base.isempty(lazy::_LazySupportTable)=isempty(_support_table(lazy))
+Base.iterate(lazy::_LazySupportTable,state...)=iterate(_support_table(lazy),state...)
+Base.get(lazy::_LazySupportTable,key,default)=get(_support_table(lazy),key,default)
+Base.haskey(lazy::_LazySupportTable,key)=haskey(_support_table(lazy),key)
+Base.getindex(lazy::_LazySupportTable,key)=_support_table(lazy)[key]
+Base.keys(lazy::_LazySupportTable)=keys(_support_table(lazy))
+Base.values(lazy::_LazySupportTable)=values(_support_table(lazy))
+Base.copy(lazy::_LazySupportTable)=copy(_support_table(lazy))
+
 struct _MeshClassification
     mesh::Union{Mesh,MixedMesh}
     entity::Tuple{Int,Int32}
@@ -169,7 +203,7 @@ struct _MeshClassification
     public_tags::Union{Nothing,_CachePublicTags}
     # Exact support identities from the classified lower-dimensional cells.
     # These maps are read-only once the classification is published.
-    edge_entities::Dict{NTuple{2,Int32},Tuple{Int,Int32}}
+    edge_entities::_EdgeSupports
     face_entities::Dict{NTuple{3,Int32},Tuple{Int,Int32}}
     quad_entities::Dict{NTuple{4,Int32},Tuple{Int,Int32}}
     node_parametric::Vector{Union{Nothing,Vector{Float64}}}
@@ -2209,26 +2243,23 @@ end
 # Remapping uses primary node identities only. Filtering removes supports
 # whose actual primary cell no longer survives a selection or compaction.
 function _api_remap_support_entities(class,mesh,primary_map=nothing)
-    isempty(class.edge_entities) && isempty(class.face_entities) && isempty(class.quad_entities) &&
+    edges_unbuilt=_support_unbuilt(class.edge_entities)
+    !edges_unbuilt && isempty(class.edge_entities) && isempty(class.face_entities) &&
+        isempty(class.quad_entities) &&
         return class.edge_entities,class.face_entities,class.quad_entities
-    edge_keys=Set{NTuple{2,Int32}}()
     face_keys=Set{NTuple{3,Int32}}()
     quad_keys=Set{NTuple{4,Int32}}()
-    edge_capacity=0;face_capacity=0;quad_capacity=0
+    face_capacity=0;quad_capacity=0
     for (msh,cells,_) in _cache_native_blocks(mesh)
         family=msh_family(msh)
-        edge_capacity+=length(_api_support_edges(family))*size(cells,2)
         face_capacity+=length(_api_support_faces(family))*size(cells,2)
         quad_capacity+=length(_api_support_quads(family))*size(cells,2)
     end
-    sizehint!(edge_keys,edge_capacity);sizehint!(face_keys,face_capacity)
+    sizehint!(face_keys,face_capacity)
     sizehint!(quad_keys,quad_capacity)
     for (msh,cells,_) in _cache_native_blocks(mesh)
         family=msh_family(msh)
         for column in axes(cells,2)
-            for (i,j) in _api_support_edges(family)
-                push!(edge_keys,minmax(cells[i+1,column],cells[j+1,column]))
-            end
             for (i,j,k) in _api_support_faces(family)
                 push!(face_keys,_api_support_face(cells[i,column],cells[j,column],cells[k,column]))
             end
@@ -2237,22 +2268,16 @@ function _api_remap_support_entities(class,mesh,primary_map=nothing)
             end
         end
     end
-    edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}()
     face_conflicts=Set{NTuple{3,Int32}}()
     quad_conflicts=Set{NTuple{4,Int32}}()
-    sizehint!(edges,min(length(edge_keys),length(class.edge_entities)))
     sizehint!(faces,min(length(face_keys),length(class.face_entities)))
     sizehint!(quads,min(length(quad_keys),length(class.quad_entities)))
-    for (key,owner) in class.edge_entities
-        a,b=primary_map===nothing ? key : (primary_map[key[1]],primary_map[key[2]])
-        (a==0 || b==0 || a==b) && continue
-        mapped=minmax(Int32(a),Int32(b))
-        mapped in edge_keys || continue
-        _api_support_insert!(edges,edge_conflicts,mapped,owner)
-    end
+    # An edge table not yet built stays unbuilt: its remap runs when it is read.
+    edges=edges_unbuilt ?
+        _LazySupportTable(_RemapEdgeBuild(class.edge_entities,mesh,primary_map)) :
+        _api_remap_edge_supports(class.edge_entities,mesh,primary_map)
     for (key,owner) in class.face_entities
         a,b,c=primary_map===nothing ? key :
             (primary_map[key[1]],primary_map[key[2]],primary_map[key[3]])
@@ -2270,8 +2295,77 @@ function _api_remap_support_entities(class,mesh,primary_map=nothing)
         mapped in quad_keys || continue
         _api_support_insert!(quads,quad_conflicts,mapped,owner)
     end
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
+    _api_check_support_conflicts(Set{NTuple{2,Int32}}(),face_conflicts,quad_conflicts)
     return edges,faces,quads
+end
+
+# The edge part of `_api_remap_support_entities`.
+function _api_remap_edge_supports(table,mesh,primary_map)
+    edge_keys=Set{NTuple{2,Int32}}()
+    edge_capacity=0
+    for (msh,cells,_) in _cache_native_blocks(mesh)
+        edge_capacity+=length(_api_support_edges(msh_family(msh)))*size(cells,2)
+    end
+    sizehint!(edge_keys,edge_capacity)
+    for (msh,cells,_) in _cache_native_blocks(mesh)
+        family=msh_family(msh)
+        for column in axes(cells,2)
+            for (i,j) in _api_support_edges(family)
+                push!(edge_keys,minmax(cells[i+1,column],cells[j+1,column]))
+            end
+        end
+    end
+    edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
+    edge_conflicts=Set{NTuple{2,Int32}}()
+    sizehint!(edges,min(length(edge_keys),length(table)))
+    for (key,owner) in table
+        a,b=primary_map===nothing ? key : (primary_map[key[1]],primary_map[key[2]])
+        (a==0 || b==0 || a==b) && continue
+        mapped=minmax(Int32(a),Int32(b))
+        mapped in edge_keys || continue
+        _api_support_insert!(edges,edge_conflicts,mapped,owner)
+    end
+    _api_check_support_conflicts(edge_conflicts,(),())
+    return edges
+end
+
+struct _RemapEdgeBuild
+    table::_LazySupportTable
+    mesh::Any
+    primary_map::Any
+end
+(build::_RemapEdgeBuild)()=_api_remap_edge_supports(build.table,build.mesh,build.primary_map)
+
+# The edge table of merged classified parts: part `i`'s edges through
+# `remaps[i]`, inserted part by part. Unbuilt when a part's table is.
+function _merge_edge_tables(tables,remaps)
+    edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
+    conflicts=Set{NTuple{2,Int32}}()
+    capacity=0
+    for table in tables
+        capacity=Base.checked_add(capacity,length(table))
+    end
+    sizehint!(edges,capacity)
+    for (table,remap) in zip(tables,remaps)
+        for (key,owner) in table
+            _api_support_insert!(edges,conflicts,minmax(remap[key[1]],remap[key[2]]),owner)
+        end
+    end
+    _api_check_support_conflicts(conflicts,(),())
+    return edges
+end
+
+struct _MergedEdgeBuild
+    tables::Vector{Any}
+    remaps::Vector{Any}
+end
+(build::_MergedEdgeBuild)()=_merge_edge_tables(build.tables,build.remaps)
+
+function _merged_edge_supports(tables::Vector{Any},remaps::Vector{Any})
+    for table in tables
+        _support_unbuilt(table) && return _LazySupportTable(_MergedEdgeBuild(tables,remaps))
+    end
+    return _merge_edge_tables(tables,remaps)
 end
 
 function _api_rebind_class(class,mesh::Mesh;
@@ -2381,7 +2475,6 @@ function _merge_classified_parts(parts,remaps,seg_keeps,merged::Mesh,
     node_parametric=Union{Nothing,Vector{Float64}}[nothing for _ in 1:nnodes(merged)]
     boundaries=Dict{Tuple{Int,Int32},Vector{Int32}}()
     seg_entities=Int32[];tri_entities=Int32[];tet_entities=Int32[]
-    edge_entities=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     face_entities=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quad_entities=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
     edge_conflicts=Set{NTuple{2,Int32}}()
@@ -2394,13 +2487,14 @@ function _merge_classified_parts(parts,remaps,seg_keeps,merged::Mesh,
         class.entity[1]==dim || return nothing
         push!(entities,(dim,Int32(tag)))
     end
-    edge_capacity=0;face_capacity=0;quad_capacity=0
-    for (_,_,class) in parts
-        edge_capacity=Base.checked_add(edge_capacity,length(class.edge_entities))
+    face_capacity=0;quad_capacity=0
+    edge_tables=Any[];edge_remaps=Any[]
+    for (part,(_,_,class)) in enumerate(parts)
+        push!(edge_tables,class.edge_entities);push!(edge_remaps,remaps[part])
         face_capacity=Base.checked_add(face_capacity,length(class.face_entities))
         quad_capacity=Base.checked_add(quad_capacity,length(class.quad_entities))
     end
-    sizehint!(edge_entities,edge_capacity)
+    edge_entities=_merged_edge_supports(edge_tables,edge_remaps)
     sizehint!(face_entities,face_capacity)
     sizehint!(quad_entities,quad_capacity)
     sizehint!(seg_entities,nsegs(merged))
@@ -2408,10 +2502,6 @@ function _merge_classified_parts(parts,remaps,seg_keeps,merged::Mesh,
     sizehint!(tet_entities,ntets(merged))
     for (part,(_,part_mesh,class)) in enumerate(parts)
         remap=remaps[part]
-        for (key,owner) in class.edge_entities
-            _api_support_insert!(edge_entities,edge_conflicts,
-                minmax(remap[key[1]],remap[key[2]]),owner)
-        end
         for (key,owner) in class.face_entities
             _api_support_insert!(face_entities,face_conflicts,
                 _api_support_face(remap[key[1]],remap[key[2]],remap[key[3]]),owner)

@@ -2139,7 +2139,8 @@ function _dim01_finish!(assembly,m,entities,discarded,high_order,renumber,p2_pas
             classified[column]=columns.owner[cell][2]
             external[column]=columns.tag[cell]
         end
-        push!(blocks,ElementBlock(msh,nodes,physical))
+        # Checked with the mesh's structure below (`_detached_mixed_mesh`).
+        push!(blocks,ElementBlock(Elements._TRUSTED_MIXED_STORAGE,Int(msh),nodes,physical))
         push!(block_owners,classified);push!(external_cells,external)
         owners[msh]=classified
     end
@@ -2313,8 +2314,14 @@ function _dim01_reconcile_block!(records::Dict{Tuple{Int,Int},DiscreteEntity},di
         nodes::AbstractMatrix{<:Integer},owners::Vector{Int32},labels::Vector{UInt64},
         node_tags::Vector{UInt64})
     width=size(nodes,1)
+    # A block's cells come in runs of one owner: look its record up once
+    # per run.
+    owner=typemin(Int32);record=nothing
     for column in axes(nodes,2)
-        record=get(records,(dim,Int(owners[column])),nothing)
+        if owners[column]!=owner
+            owner=owners[column]
+            record=get(records,(dim,Int(owner)),nothing)
+        end
         record===nothing && continue
         push!(record.element_types,msh)
         push!(record.element_tags,labels[column])
