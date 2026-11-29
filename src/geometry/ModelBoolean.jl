@@ -4138,7 +4138,8 @@ end
 # source edge in that stored order; whole source edges are passed over.
 # Otherwise its source edges keep their order and the first one starts it.
 # Measured against Gmsh 4.15.2 on boxes cut by boxes and by walls.
-function _brep_spec_start(spec,src,edges,ctags)
+function _brep_spec_start(spec,src,edges,ctags;alias::Bool=false)
+    use_alias=alias
     (src===nothing || isempty(spec.wires) || isempty(src.wires)) && return spec
     sw=src.wires[1]
     n=length(sw)
@@ -4159,10 +4160,17 @@ function _brep_spec_start(spec,src,edges,ctags)
     w=spec.wires[outer]
     foreign=false
     cands=Tuple{Bool,Int,Float64,Int}[]   # (whole, stored pos, param, arc)
+    alias=use_alias ? _brep_src_alias(spec,src,edges,ctags) : Dict{Any,Int}()
     for (k,ar) in enumerate(w)
         key=ar.key
         pos=key isa Tuple && length(key)>=4 && key[1]===:e ?
             get(spos,key[2],nothing) : nothing
+        if pos===nothing && haskey(alias,key)
+            # another operand's coincident copy of a whole source edge
+            si,_,_,_=spos[alias[key]]
+            push!(cands,(true,si,0.0,k))
+            continue
+        end
         if pos===nothing
             foreign=true;continue
         end
@@ -4179,6 +4187,141 @@ function _brep_spec_start(spec,src,edges,ctags)
     wires=copy(spec.wires)
     wires[outer]=vcat(w[k:end],w[1:k-1])
     return merge(spec,(wires=wires,))
+end
+
+# The stored edge order of a face OpenCASCADE's face builder
+# (BOPAlgo_BuilderFace) rebuilds because a section or internal edge lies on
+# it, when its outer wire is a regular block (every vertex on two of its
+# edges, no other edge touching it). The wire splitter then stores the block
+# as it collected it (BOPAlgo_WireSplitter::MakeConnexityBlocks): from the
+# first stored vertex of the first input edge, level by level, each
+# vertex's edges in input order. The input is the source face's edges in
+# stored order (the listing's first edge, then the rest backwards), each
+# split edge's pieces by parameter. An edge kept whole from a box stores its
+# end vertex first (BRepPrim: Gmsh 4.15.2 numbers a box's point (0,0,1)
+# before (0,0,0)); an edge the operation made (a piece, or a block of two
+# operands' coincident edges) stores its start first. The face's listing
+# starts at the first stored edge. Measured against Gmsh 4.15.2 on a box
+# with a sheet crossing its x = 0 face (it lists x0 y0 z1 z0 y1 x1) and two
+# boxes with a sheet crossing their shared wall (box 2: x0 y0 z0 z1 y1 x1).
+# `spos[ctag]` is the source edge's stored position, `endfirst(key)` the
+# vertex rule; returns the outer wire's arc indices in stored order, or
+# `nothing` when the face is not such a block.
+function _brep_regular_store(spec,spos::Dict{Int,Int},endfirst,tol,
+                             alias::Dict{Any,Int})
+    isempty(spec.wires) && return nothing
+    w=spec.wires[1]
+    n=length(w)
+    n<2 && return nothing
+    srcpos(key)=haskey(spos,key[2]) ? spos[key[2]] : spos[alias[key]]
+    for ar in w
+        key=ar.key
+        (key isa Tuple && length(key)>=4 && key[1]===:e &&
+         (haskey(spos,key[2]) || haskey(alias,key))) || return nothing
+    end
+    # rebuilt by the face builder: an internal edge, or a section edge
+    rebuilt=!isempty(get(spec,:emb,()))
+    for wi in 2:length(spec.wires), ar in spec.wires[wi]
+        ar.key isa Tuple && ar.key[1]===:e || (rebuilt=true)
+    end
+    rebuilt || return nothing
+    # the block's vertices: each arc's ends at its edge parameters
+    pt=NTuple{3,Float64}[]
+    function vid(q)
+        for (i,p) in enumerate(pt)
+            _b3dist(p,q)<=tol && return i
+        end
+        push!(pt,q);return length(pt)
+    end
+    sv=Vector{NTuple{2,Int}}(undef,n)
+    for k in 1:n
+        ar=w[k]
+        ta,tb=minmax(ar.key[3],ar.key[4])
+        lo=vid(_brep_curve_eval(ar.crv,ta));hi=vid(_brep_curve_eval(ar.crv,tb))
+        lo==hi && return nothing
+        sv[k]=endfirst(ar.key) ? (hi,lo) : (lo,hi)
+    end
+    nv=length(pt)
+    nv==n || return nothing
+    # no other edge of the face may meet the outer block
+    for wi in 2:length(spec.wires), ar in spec.wires[wi]
+        for t in (ar.t0,ar.t1)
+            q=_brep_curve_eval(ar.crv,t)
+            any(p->_b3dist(p,q)<=tol,pt) && return nothing
+        end
+    end
+    # an internal edge dangling from the wire does not count: the face
+    # builder sets aside edges with a free vertex before splitting the
+    # wires (BOPAlgo_BuilderFace::PerformShapesToAvoid) and adds them back
+    # as internal edges
+    input=sortperm([(srcpos(w[k].key),min(w[k].key[3],w[k].key[4]))
+                    for k in 1:n])
+    out=_brep_level_blocks(sv,input,nv)
+    length(out)==n || return nothing
+    return out
+end
+
+# OpenCASCADE's wire splitter collects a face's edges into blocks
+# (BOPAlgo_WireSplitter::MakeConnexityBlocks): from each not yet reached
+# vertex in the order the input edges first store them, level by level, each
+# vertex's edges in input order. `sv[k]` are edge k's stored vertices (of
+# `nv`), `input` the edge input order; returns the edges in block order.
+function _brep_level_blocks(sv::Vector{NTuple{2,Int}},input::Vector{Int},
+                            nv::Int)
+    vorder=Int[]
+    ve=[Int[] for _ in 1:nv]
+    for k in input, v in sv[k]
+        isempty(ve[v]) && push!(vorder,v)
+        k in ve[v] || push!(ve[v],k)
+    end
+    out=Int[]
+    vseen=falses(nv);eseen=falses(length(sv))
+    level=Int[];nxt=Int[]
+    for v0 in vorder
+        vseen[v0] && continue
+        vseen[v0]=true
+        empty!(level);push!(level,v0)
+        while !isempty(level)
+            empty!(nxt)
+            for v in level, k in ve[v]
+                eseen[k] && continue
+                eseen[k]=true;push!(out,k)
+                for u in sv[k]
+                    vseen[u] || (vseen[u]=true;push!(nxt,u))
+                end
+            end
+            level,nxt=nxt,level
+        end
+    end
+    return out
+end
+
+# Arcs of a result face that are another operand's coincident copy of one
+# of its source face's whole edges (a wall two boxes share keeps the lower
+# box's edge keys): arc key => source curve tag.
+function _brep_src_alias(spec,src,edges,ctags)
+    alias=Dict{Any,Int}()
+    (src===nothing || isempty(src.wires)) && return alias
+    own=Set{Int}()
+    for sw in src.wires, (e,_,_) in sw
+        push!(own,ctags[e])
+    end
+    for w in spec.wires, ar in w
+        key=ar.key
+        (key isa Tuple && length(key)>=4 && key[1]===:e &&
+         !(key[2] in own)) || continue
+        p=_brep_curve_eval(ar.crv,key[3]);q=_brep_curve_eval(ar.crv,key[4])
+        for sw in src.wires, (e,_,_) in sw
+            ed=edges[e]
+            a=_brep_curve_eval(ed.curve,ed.t0);b=_brep_curve_eval(ed.curve,ed.t1)
+            if (_b3dist(p,a)<=_BREP_TOL && _b3dist(q,b)<=_BREP_TOL) ||
+               (_b3dist(p,b)<=_BREP_TOL && _b3dist(q,a)<=_BREP_TOL)
+                alias[key]=ctags[e]
+                break
+            end
+        end
+    end
+    return alias
 end
 
 # A hole wire's signed curve list in the model's convention: the negated

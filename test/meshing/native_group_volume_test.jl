@@ -100,9 +100,12 @@ end
         nodes2 = length(A.mesh.get_nodes()[1])
         @test nodes2 > 0
         # Gmsh 4.15.2 has 389 nodes in 2-D, 426 in 3-D (706 + 719
-        # tetrahedra); the fragment's cut curves are parametrized otherwise
-        # (their nodes differ in the last digits) and Box 2's faces are
-        # numbered differently.
+        # tetrahedra). Every tag and oriented boundary now matches Gmsh's
+        # (api_occ_fragment_numbering_test.jl); Tessella has 391: Surfaces
+        # 5, 7, 8 and 11 differ by one node each (24/25/18/25 in Gmsh), so
+        # the remaining cause is in the 2-D mesh of those plane faces and of
+        # the cut curves (parametrized otherwise, nodes differ in the last
+        # digits), not in the numbering.
         @test_broken nodes2 == 389
     finally
         A.finalize()
