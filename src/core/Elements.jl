@@ -2500,6 +2500,86 @@ function _validate_fixed_block!(messages::Vector{String},
     return nothing
 end
 
+# Whether two cells of `blocks` (fixed blocks of one MSH type, rows already
+# checked to lie in 1:nn) hold the same node set. Each cell's sorted rows are
+# written once and the cells are bucketed by their least row (a counting
+# sort): two equal cells share that row, so only cells within one bucket are
+# compared, and a bucket is sorted only when it is large.
+function _fixed_blocks_repeat_a_cell(blocks::Vector{ElementBlock},nn::Int)
+    isempty(blocks) && return false
+    width=size(first(blocks).nodes,1)
+    return _fixed_blocks_repeat_a_cell(blocks,nn,Val(width))
+end
+
+function _fixed_blocks_repeat_a_cell(blocks::Vector{ElementBlock},nn::Int,::Val{N}) where N
+    total=0
+    for b in blocks
+        total+=size(b.nodes,2)
+    end
+    total<=1 && return false
+    sorted=Matrix{Int32}(undef,N,total)
+    starts=zeros(Int,nn+2)
+    column=0
+    @inbounds for b in blocks
+        nodes=b.nodes
+        for j in axes(nodes,2)
+            column+=1
+            for i in 1:N
+                value=nodes[i,j]; k=i-1
+                while k>=1 && sorted[k,column]>value
+                    sorted[k+1,column]=sorted[k,column]; k-=1
+                end
+                sorted[k+1,column]=value
+            end
+            starts[sorted[1,column]+2]+=1
+        end
+    end
+    @inbounds for v in 2:nn+2
+        starts[v]+=starts[v-1]
+    end
+    order=Vector{Int32}(undef,total)
+    @inbounds for c in 1:total
+        v=sorted[1,c]+1
+        starts[v]+=1
+        order[starts[v]]=Int32(c)
+    end
+    # The cells whose least row is r now occupy order[starts[r]+1:starts[r+1]].
+    lower=0
+    @inbounds for v in 2:nn+1
+        upper=starts[v]
+        if upper-lower>=2
+            bucket=view(order,lower+1:upper)
+            if length(bucket)>16
+                sort!(bucket;lt=(a,b)->_fixed_column_lt(sorted,a,b,Val(N)))
+                for k in 2:length(bucket)
+                    _fixed_column_eq(sorted,bucket[k-1],bucket[k],Val(N)) && return true
+                end
+            else
+                for a in 1:length(bucket)-1,b in a+1:length(bucket)
+                    _fixed_column_eq(sorted,bucket[a],bucket[b],Val(N)) && return true
+                end
+            end
+        end
+        lower=upper
+    end
+    return false
+end
+
+@inline function _fixed_column_eq(sorted::Matrix{Int32},a::Integer,b::Integer,::Val{N}) where N
+    @inbounds for i in 1:N
+        sorted[i,a]==sorted[i,b] || return false
+    end
+    return true
+end
+
+@inline function _fixed_column_lt(sorted::Matrix{Int32},a::Integer,b::Integer,::Val{N}) where N
+    @inbounds for i in 1:N
+        x=sorted[i,a];y=sorted[i,b]
+        x==y || return x<y
+    end
+    return false
+end
+
 function validate(m::MixedMesh; reject_duplicate_cells=true,
                   reject_duplicate_point_cells=true,
                   certify_jacobians=false)
@@ -2539,10 +2619,25 @@ function validate(m::MixedMesh; reject_duplicate_cells=true,
     for b in m.blocks
         b isa ElementBlock && (fixed_count[b.msh]=get(fixed_count,b.msh,0)+size(b.nodes,2))
     end
+    # Duplicate fixed cells are found by bucketing each cell under its least
+    # node, with no hashing; only a type that does repeat a cell is rescanned
+    # with the table below, so its messages keep their cell order.
+    repeating=Set{Int}()
+    if reject_duplicate_cells
+        for msh in keys(fixed_count)
+            !reject_duplicate_point_cells && msh==15 && continue
+            same=ElementBlock[]
+            for b in m.blocks
+                b isa ElementBlock && b.msh==msh && push!(same,b)
+            end
+            _fixed_blocks_repeat_a_cell(same,size(m.coords,2)) && push!(repeating,msh)
+        end
+    end
     for (bi,b) in pairs(m.blocks)
         if b isa ElementBlock
             width=size(b.nodes,1)
-            check=reject_duplicate_cells && (reject_duplicate_point_cells || b.msh!=15)
+            check=reject_duplicate_cells && (reject_duplicate_point_cells || b.msh!=15) &&
+                b.msh in repeating
             seen_fixed=nothing
             if check
                 seen_fixed=get!(fixed_seen,b.msh) do

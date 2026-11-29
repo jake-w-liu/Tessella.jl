@@ -8319,6 +8319,19 @@ function _volume_part_strip(mesh::MixedMesh)
     return MixedMesh(mesh.coords,blocks)
 end
 
+# `_volume_part_strip` of a kernel product nothing else holds: its volume
+# cells and coordinates are handed over instead of copied (the kernel
+# certified them), with fresh zero tags as above.
+function _volume_part_strip_owned(mesh::MixedMesh)
+    blocks=MixedElementBlock[]
+    for block in mesh.blocks
+        block isa ElementBlock && msh_dimension(block.msh)==3 || continue
+        push!(blocks,ElementBlock(Elements._TRUSTED_MIXED_STORAGE,block.msh,block.nodes,
+            zeros(Int32,size(block.nodes,2))))
+    end
+    return _model_transfinite_owned_mixed(mesh.coords,blocks)
+end
+
 # Embedded-curve constraint edges keyed by mesh node indices — recombination
 # must not pair the two triangles sharing such an edge, because upstream
 # keeps embedded chains visible as face-internal line edges. `internal`
@@ -11593,7 +11606,8 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         # by the boundary-surface parts) and ownership comes from the model,
         # like `tetrahedralize` output. A recombined part keeps only its
         # dim-3 blocks (tetrahedra/hexahedra/prisms) for the same reason.
-        mesh=_volume_part_strip(mesh)
+        mesh=mesh===kernel && mesh isa MixedMesh ? _volume_part_strip_owned(mesh) :
+            _volume_part_strip(mesh)
         reversed=get(m.meshing.reverse,(3,t),false)
         if !validated
             diagnostic=mesh isa Mesh ?

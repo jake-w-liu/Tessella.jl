@@ -401,15 +401,23 @@ function _merge_mixed_entity_meshes(parts,caller;node_entities=nothing,node_iden
     for (i,p) in enumerate(coordinates),axis in 1:3
         coords[axis,i]=p[axis]
     end
-    blocks=ElementBlock[]
+    blocks=Elements.MixedElementBlock[]
     output_bindings=Vector{binding_type}[]
     for msh in sort!(collect(keys(nodes)))
         n=cursors[msh]
         n==0 && continue
-        push!(blocks,ElementBlock(msh,nodes[msh][:,1:n],physical[msh][1:n]))
+        # The merged arrays are this function's own: hand them over (trimmed
+        # only when a duplicate segment was dropped). The structure check
+        # below is the one the copying constructors would run.
+        cells=nodes[msh];tags=physical[msh]
+        n==size(cells,2) || (cells=cells[:,1:n];tags=tags[1:n])
+        push!(blocks,ElementBlock(Elements._TRUSTED_MIXED_STORAGE,Int(msh),cells,tags))
         bindings===nothing || push!(output_bindings,bindings[msh][1:n])
     end
-    merged=MixedMesh(coords,blocks)
+    merged=MixedMesh(Elements._TRUSTED_MIXED_STORAGE,coords,blocks,Dict{Tuple{Int,Int},String}(),
+        nothing,nothing,Elements.MixedPeriodicLink[],Elements.MshAncillarySection[],
+        Elements.MshDataSection[],nothing)
+    Elements._assert_mixed_structure(merged,"MixedMesh")
     diagnostic=validate(merged)
     diagnostic.ok || throw(ErrorException(
         "$caller: merged mixed mesh is invalid — "*join(diagnostic.messages,"; ")))
