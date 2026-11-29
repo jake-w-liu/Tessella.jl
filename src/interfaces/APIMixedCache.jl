@@ -429,22 +429,23 @@ function _merge_classified_parts(parts,remaps,keeps,merged::MixedMesh,caller)
     node_entities=fill((0,Int32(0)),nnodes(merged))
     boundaries=Dict{Tuple{Int,Int32},Vector{Int32}}()
     owners=Dict{Int,Vector{Int32}}()
-    edges=Dict{Tuple{Int32,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
     edge_conflicts=Set{NTuple{2,Int32}}()
     face_conflicts=Set{NTuple{3,Int32}}()
     quad_conflicts=Set{NTuple{4,Int32}}()
-    edge_capacity=0;face_capacity=0;quad_capacity=0
-    for part in parts
+    face_capacity=0;quad_capacity=0
+    edge_tables=Any[];edge_remaps=Any[]
+    for (i,part) in enumerate(parts)
         record=part[3]
         record===nothing && throw(ErrorException(
             "$caller: mixed generation requires entity classification"))
-        edge_capacity+=length(record.edge_entities)
+        push!(edge_tables,record.edge_entities);push!(edge_remaps,remaps[i])
         face_capacity+=length(record.face_entities)
         quad_capacity+=length(record.quad_entities)
     end
-    sizehint!(edges,edge_capacity);sizehint!(faces,face_capacity)
+    edges=_merged_edge_supports(edge_tables,edge_remaps)
+    sizehint!(faces,face_capacity)
     sizehint!(quads,quad_capacity)
     for (i,(tag,part,class)) in enumerate(parts)
         class===nothing && throw(ErrorException(
@@ -465,10 +466,6 @@ function _merge_classified_parts(parts,remaps,keeps,merged::MixedMesh,caller)
         # Line cell still has an identical retained support, so no repeated
         # scan of the entire merged graph is needed to filter these catalogs.
         mapping=remaps[i]
-        for (support,owner) in class.edge_entities
-            _api_support_insert!(edges,edge_conflicts,
-                minmax(mapping[support[1]],mapping[support[2]]),owner)
-        end
         for (support,owner) in class.face_entities
             _api_support_insert!(faces,face_conflicts,
                 _api_support_face(mapping[support[1]],mapping[support[2]],mapping[support[3]]),owner)

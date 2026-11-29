@@ -2944,18 +2944,26 @@ function _higher_transfinite_volume_classification(assembly,m,mesh,input,tag,
         nothing
     end
     lattice_out===nothing || (lattice_out[]=lattice)
+    # With a lattice, the edge table is built when first read: the lattice
+    # edges (owned by this Volume) followed by every later support insertion,
+    # replayed in order. `edges` then holds the later insertions alone, for
+    # the eager conflict check: a lattice edge's dimension-3 owner never
+    # conflicts with the lower cells, which always replace it.
+    lattice_edges=false
+    replays=Tuple{Int,Matrix{Int32},Vector{Int32}}[]
     for (msh,cells,_) in _cache_native_blocks(mesh)
         isempty(cells) && continue
         msh_dimension(msh)==3 || throw(ArgumentError(
             "$caller: transfinite Volume[$tag] mixes cell dimensions"))
         cell_owners=fill(Int32(tag),size(cells,2))
         append!(get!(()->Int32[],owners,msh),cell_owners)
-        if lattice!==nothing && isempty(edges)
+        if lattice!==nothing && !lattice_edges && isempty(edges)
             # The lattice's cells are its lattice cells (shown above), all
             # owned by this Volume: their edges are the lattice edges, each
             # entered once, as the cell-by-cell table would hold them.
-            _higher_lattice_edges!(edges,lattice.rows,lattice.counts,primary)
+            lattice_edges=true
         else
+            lattice_edges && push!(replays,(Int(msh),Matrix{Int32}(cells),cell_owners))
             _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
                                 msh,cells,cell_owners)
         end
@@ -3010,8 +3018,10 @@ function _higher_transfinite_volume_classification(assembly,m,mesh,input,tag,
                     push!(destination,face)
                 end
             end
+            lower_owners=fill(owner[2],size(mapped,2))
+            lattice_edges && push!(replays,(Int(block.msh),mapped,lower_owners))
             _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
-                                Int(block.msh),mapped,fill(owner[2],size(mapped,2)))
+                                Int(block.msh),mapped,lower_owners)
         end
     end
     _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
@@ -3062,8 +3072,32 @@ function _higher_transfinite_volume_classification(assembly,m,mesh,input,tag,
             throw(ArgumentError("$caller: transfinite Volume[$tag] omits its embedded Point[$point]"))
     end
     boundaries=Dict(owner=>Int32[abs(child) for child in data.entities[owner].boundaries] for owner in closure)
+    edge_entities=lattice_edges ?
+        _LazySupportTable(_LatticeEdgeBuild(lattice.rows,lattice.counts,primary,replays)) : edges
     return _mixed_classification(mesh,primary,sort!(collect(closure)),node_owners,boundaries,owners;
-        edge_entities=edges,face_entities=faces,quad_entities=quads,node_parametric=parameters)
+        edge_entities,face_entities=faces,quad_entities=quads,node_parametric=parameters)
+end
+
+# The edge table of a transfinite lattice classification, as the eager pass
+# built it: lattice edges first, then each recorded support insertion.
+struct _LatticeEdgeBuild
+    rows::Vector{Int32}
+    counts::NTuple{3,Int}
+    owner::Tuple{Int,Int32}
+    replays::Vector{Tuple{Int,Matrix{Int32},Vector{Int32}}}
+end
+
+function (build::_LatticeEdgeBuild)()
+    edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
+    _higher_lattice_edges!(edges,build.rows,build.counts,build.owner)
+    conflicts=Set{NTuple{2,Int32}}()
+    faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}();face_conflicts=Set{NTuple{3,Int32}}()
+    quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}();quad_conflicts=Set{NTuple{4,Int32}}()
+    for (msh,cells,owners) in build.replays
+        _api_support_cells!(edges,conflicts,faces,face_conflicts,quads,quad_conflicts,
+                            msh,cells,owners)
+    end
+    return edges
 end
 
 
