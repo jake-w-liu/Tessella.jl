@@ -188,4 +188,52 @@ end
     end
 end
 
+const SQUARE_GEO = """
+Point(1)={0,0,0,1}; Point(2)={1,0,0,1}; Point(3)={1,1,0,1}; Point(4)={0,1,0,1};
+Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+"""
+
+function node_count_and_types(path)
+    lines = split(replace(read(path, String), "\r\n" => "\n"), '\n')
+    n = parse(Int, lines[findfirst(==("\$Nodes"), lines) + 1])
+    e = findfirst(==("\$Elements"), lines); ee = findfirst(==("\$EndElements"), lines)
+    return n, sort!(unique(parse.(Int, getindex.(split.(lines[e+2:ee-1]), 2))))
+end
+
+@testset "ASCENT: CLI arguments as Gmsh's command line" begin
+    mktempdir() do dir
+        plain = joinpath(dir, "plain.geo"); write(plain, SQUARE_GEO)
+        scripted = joinpath(dir, "scripted.geo")
+        write(scripted, SQUARE_GEO * "Mesh.MeshSizeMax = 0.5;\nMesh.ElementOrder = 1;\n")
+        # ASCENT's `_run_gmsh_mesh` appends its own `-o`: the last one wins and
+        # the earlier name is never written.
+        first_out = joinpath(dir, "first.msh"); last_out = joinpath(dir, "last.msh")
+        cli("-2", plain, "-o", first_out, "-format", "msh2", "-o", last_out)
+        @test isfile(last_out) && !isfile(first_out)
+        # Options set on the command line are the run's initial values; a
+        # script assignment overrides them (Gmsh 4.15.2: 5, 44, 13 nodes for
+        # the plain square, 12 nodes and linear elements for the scripted one).
+        out = joinpath(dir, "o.msh")
+        counts = Dict{Tuple{String,String},Tuple{Int,Vector{Int}}}()
+        for (name, geo) in (("plain", plain), ("scripted", scripted)),
+                (label, args) in (("none", String[]), ("clmax", ["-clmax", "0.2"]),
+                                  ("order", ["-order", "2"]))
+            cli("-2", geo, args..., "-format", "msh2", "-o", out)
+            counts[(name, label)] = node_count_and_types(out)
+        end
+        @test counts[("plain", "none")] == (5, [1, 2, 15])
+        @test counts[("plain", "order")] == (13, [8, 9, 15])
+        @test counts[("scripted", "none")] == (12, [1, 2, 15])
+        @test counts[("scripted", "clmax")] == (12, [1, 2, 15])
+        @test counts[("scripted", "order")] == (12, [1, 2, 15])
+        # An unstructured count: Gmsh's exactly on x86-64.
+        if Sys.ARCH === :x86_64
+            @test counts[("plain", "clmax")] == (44, [1, 2, 15])
+        else
+            @test 40 <= counts[("plain", "clmax")][1] <= 48
+        end
+    end
+end
+
 end # module

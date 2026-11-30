@@ -82,7 +82,7 @@ Usage: tessella file.geo [-1|-2|-3] [-o output.msh] [-format format] [-bin]
        tessella -help | -version | -info | -help_options
 
 Mesh size bounds apply before the positive size factor. CLI numeric options
-have priority over .geo assignments. Curve orders 1-10 are supported;
+are initial values: a later .geo assignment overrides them, as in Gmsh. Curve orders 1-10 are supported;
 Surface/Volume generation supports the orders documented in README.md.
 -check validates MSH structure and duplicate cells without generation or output.
 -part_split (aliases -part_split_files and -oneFilePerPart) replaces combined
@@ -696,8 +696,8 @@ Output flags require an output-producing action.
 `-clscale`, `-clmin`, `-clmax`, `-order`/`-degree`, `-tol`, `-clcurv`,
 `-epslc1d`, `-edgelmin`, `-clextend`, `-smooth`, `-optimize_threshold`,
 `-aniso_max`/`-anisoMax`, `-rand`, `-smooth_ratio`/`-smoothRatio`,
-`-v`/`-verbose` and `-nt` set real numeric options; they retain priority over
-script assignments, including option aliases. `-optimize`, `-optimize_netgen`,
+`-v`/`-verbose` and `-nt` set real numeric options before the input is read;
+a later script assignment (or an alias of it) overrides them, as in Gmsh. `-optimize`, `-optimize_netgen`,
 `-save_all`/`-saveall`, `-renumber`, `-nopopup`, `-term`, `-clcurviso`,
 `-ignore_periodicity`/`-ignorePeriodicity` and `-quad` set the matching
 boolean/algorithm options; `-algo name` accepts every upstream 4.15.2
@@ -889,7 +889,8 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             # merged (`GeomMeshMatcher::match`).
             numeric_options["Geometry.MatchGeomAndMesh"]=1.0
         elseif a=="-o"
-            output_seen && throw(ArgumentError("tessella: duplicate -o flag"))
+            # Upstream stores each `-o` in `CTX::outputFileName`: the last
+            # one wins (ASCENT appends its own `-o` after the caller's).
             i+=1;i<=length(tokens) || throw(ArgumentError("tessella: -o needs a path"))
             startswith(tokens[i],'-') && throw(ArgumentError(
                 "tessella: -o needs a path, got flag $(tokens[i])"))
@@ -901,8 +902,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             # oracle's "Unknown output file format" ordering).
             output_seen=true
         elseif a in ("-format","-f")
-            format_seen && throw(ArgumentError(
-                "tessella: duplicate output format flag"))
+            # Like `-o`, a later `-format`/`-vmsh` overrides an earlier one.
             i+=1;i<=length(tokens) || throw(ArgumentError(
                 "tessella: $a needs an output format name"))
             format=tokens[i]
@@ -935,8 +935,6 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             end
             format_seen=true
         elseif a=="-vmsh"
-            format_seen && throw(ArgumentError(
-                "tessella: duplicate output format flag"))
             i+=1;i<=length(tokens) || throw(ArgumentError(
                 "tessella: -vmsh needs a file version"))
             requested=tryparse(Float64,tokens[i])

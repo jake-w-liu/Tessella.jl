@@ -13,8 +13,8 @@ its input path; output-format flags require a dimension.
 | `-clmax` | Maximum mesh size | Finite, positive, at least the minimum |
 | `-order` | Generated element order | Integer 1–10; generated family support applies |
 
-Command-line values retain priority over script assignments, including sizing
-aliases and in-script mesh statements. Curve generation supports orders 1–10;
+Command-line values are set before the input is read, as in Gmsh 4.15.2: a
+later script assignment, or an alias of it, overrides them. Curve generation supports orders 1–10;
 Surface/Volume orders retain the [supported domains](index.md).
 Unsupported generated families/orders fail explicitly.
 
