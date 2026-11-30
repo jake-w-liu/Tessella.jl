@@ -59,7 +59,7 @@ function _higher_nonew_identity_classification(assembly,m,mesh,input,scope,dimen
     end
     node_tags=zeros(UInt64,nnodes(mesh));retained=falses(nnodes(mesh))
     node_owners=fill(primary,nnodes(mesh))
-    parameters=Union{Nothing,Vector{Float64}}[nothing for _ in 1:nnodes(mesh)]
+    parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(mesh)]
     function bind_lower(row)
         uid=data.external_node_tags[row]
         point=Model._extrude_nonew_coordinate(actual,row)

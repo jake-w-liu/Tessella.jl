@@ -633,8 +633,8 @@ end
         @test adopting.coords===cut.coords
         @test adopting.entity_data.external_node_tags===cut.entity_data.external_node_tags
         # What an input must own although the cut shares it with the authority.
-        @test all(first(pair)===nothing || first(pair)!==last(pair)
-            for pair in zip(adopting.entity_data.node_parametric,cut.entity_data.node_parametric))
+        # Node parameters are values; the input holds its own column of them.
+        @test adopting.entity_data.node_parametric!==cut.entity_data.node_parametric
         @test adopting.physical_names!==source.physical_names
         @test M._model_surface_constructor_binding(
             M._model_mesh_product(authority,2,1;producer_order=true,first_order=true),adopting,"test")===nothing

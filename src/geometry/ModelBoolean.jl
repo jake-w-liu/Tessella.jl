@@ -9301,7 +9301,7 @@ function _model_occ_curved_surface_mesh_tracked(m::GeoModel,t::Int,
     # plus its (u,v) for interior vertices. Same `emit` dedup rule as `lift`:
     # the first writer of a uv position owns the metadata too.
     vertex_meta=Dict{NTuple{2,Float64},
-        Tuple{Tuple{Int,Int32},Union{Nothing,Vector{Float64}}}}()
+        Tuple{Tuple{Int,Int32},Union{Nothing,NodeParameter}}}()
     # Writer-rounded pcurves of the same cylindrical seam corner can
     # disagree by a few parameter ulps (e.g. 2π versus its decimal record).
     # Reconcile only repeated actual lower-node identities. Distinct CAD
@@ -9642,7 +9642,7 @@ function _model_occ_curved_surface_mesh_tracked(m::GeoModel,t::Int,
     # recorded owner/parameter; CDT Steiner vertices are face-owned with
     # their uv as the parametrization.
     pre_owner=Vector{Tuple{Int,Int32}}(undef,length(uxs))
-    pre_param=Vector{Union{Nothing,Vector{Float64}}}(undef,length(uxs))
+    pre_param=NodeParameterColumn(undef,length(uxs))
     for k in eachindex(uxs)
         meta=get(vertex_meta,(uxs[k],uys[k]),nothing)
         if meta===nothing
@@ -9923,12 +9923,15 @@ function _model_occ_curved_surface_mesh_tracked(m::GeoModel,t::Int,
     # parameter follows the winning preimage, so a curve-owned boundary
     # vertex keeps its curve parameter and a face-owned vertex keeps a uv.
     kept_owner=Vector{Tuple{Int,Int32}}(undef,length(kept))
-    kept_param=Vector{Union{Nothing,Vector{Float64}}}(undef,length(kept))
+    kept_param=NodeParameterColumn(undef,length(kept))
+    # The preimage each kept row takes its parameter from: the seam fold
+    # below rewrites that preimage's parameter too.
+    kept_source=zeros(Int,length(kept))
     resolved=falses(length(kept))
     for (k,r) in enumerate(remap)
         owner=pre_owner[k]
         (!resolved[r] || owner[1]<kept_owner[r][1]) || continue
-        resolved[r]=true;kept_owner[r]=owner;kept_param[r]=pre_param[k]
+        resolved[r]=true;kept_owner[r]=owner;kept_param[r]=pre_param[k];kept_source[r]=k
     end
     # Periodic faces unwrap u across the domain seam while traversing the
     # wire; fold stored surface parameters back into the analytic interval so
@@ -9939,7 +9942,9 @@ function _model_occ_curved_surface_mesh_tracked(m::GeoModel,t::Int,
             kept_owner[r][1]==2 || continue
             p=kept_param[r]
             p===nothing && continue
-            p[1]=ulo+mod(p[1]-ulo,period)
+            folded=Elements._node_parameter(Base.setindex(p.values,ulo+mod(p[1]-ulo,period),1),length(p))
+            kept_param[r]=folded
+            pre_param[kept_source[r]]=folded
         end
     end
     coords=Matrix{Float64}(undef,3,length(kept))

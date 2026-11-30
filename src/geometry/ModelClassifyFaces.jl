@@ -167,14 +167,14 @@ function _cf_set_record_nodes!(record::DiscreteEntity, tags::Vector{UInt64}, coo
         record.node_coords[1, j] = p[1]; record.node_coords[2, j] = p[2]; record.node_coords[3, j] = p[3]
     end
     record.node_params = Matrix{Float64}(undef, 0, 0)
-    record.node_native_params = Dict{UInt64,Vector{Float64}}(t => get(native, t, Float64[]) for t in tags)
+    record.node_native_params = Dict{UInt64,NodeParameter}(t => get(native, t, NodeParameter()) for t in tags)
     return record
 end
 
 function _classify_faces_gmsh!(m::GeoModel, angle::Float64, include_boundary::Bool, curve_angle::Float64)
     records = _discrete_mesh_records_model(m)
     coords = Dict{UInt64,NTuple{3,Float64}}()
-    native = Dict{UInt64,Vector{Float64}}()
+    native = Dict{UInt64,NodeParameter}()
     for (_, record) in records
         for (j, t) in enumerate(record.node_tags)
             coords[t] = (record.node_coords[1, j], record.node_coords[2, j], record.node_coords[3, j])

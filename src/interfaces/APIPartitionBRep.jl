@@ -1164,7 +1164,7 @@ function _partition_brep_production_plan(model,cached,class,count,assignment,cal
     end
     sum(size(block.nodes,2) for block in blocks)<=typemax(Int32) || throw(ArgumentError("$caller: partition cell capacity exceeded"))
     data=Elements._native_mixed_entity_data(global_entities;node_entities=node_owners,
-        node_parametric=deepcopy(class.node_parametric),external_node_tags=copy(source.public.node_tags),
+        node_parametric=copy(class.node_parametric),external_node_tags=copy(source.public.node_tags),
         block_entities=owners,external_element_tags=labels)
     !iszero(get(OPTIONS,"Mesh.PartitionCreatePhysicals",1.0)) &&
         _partition_create_physicals!(staged,part_entities,blocks,owners)
@@ -1759,7 +1759,7 @@ function _partition_surface_production_plan(model,cached,class,count,assignment,
     end
     sum(size(block.nodes,2) for block in blocks)<=typemax(Int32) || throw(ArgumentError("$caller: partition cell capacity exceeded"))
     data=Elements._native_mixed_entity_data(global_entities;node_entities=node_owners,
-        node_parametric=deepcopy(class.node_parametric),external_node_tags=copy(source.public.node_tags),
+        node_parametric=copy(class.node_parametric),external_node_tags=copy(source.public.node_tags),
         block_entities=owners,external_element_tags=labels)
     !iszero(get(OPTIONS,"Mesh.PartitionCreatePhysicals",1.0)) &&
         _partition_create_physicals!(staged,part_entities,blocks,owners)

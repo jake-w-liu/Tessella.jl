@@ -2438,7 +2438,7 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
     cells=copy(unwrapped.cells)
     numbers=Vector{UInt64}(undef,nrows)
     owners=copy(unwrapped.owners)
-    node_parameters=Union{Nothing,Vector{Float64}}[
+    node_parameters=Union{Nothing,NodeParameter}[
         p===nothing ? nothing : copy(p) for p in unwrapped.params]
     retained=falses(nrows)
     next=UInt64(limit)
@@ -2538,10 +2538,8 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
         k=remap[row]
         owners[row][1]<owners[srcrow[k]][1] && (srcrow[k]=row)
     end
-    out_params=Union{Nothing,Vector{Float64}}[
-        let p=node_parameters[srcrow[k]]
-            p===nothing ? nothing : copy(p)
-        end for k in eachindex(srcrow)]
+    out_params=Union{Nothing,NodeParameter}[
+        node_parameters[srcrow[k]] for k in eachindex(srcrow)]
     # A closed seam row's canonical face parameter is the wrapped one — the
     # same fold `_gmsh_native_surface_record` applies to shared boundary rows.
     if unwrapped.period>0.0
@@ -2550,7 +2548,8 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
             owners[srcrow[k]][1]==2 || continue
             p=out_params[k]
             p===nothing && continue
-            p[1]=ulo+mod(p[1]-ulo,unwrapped.period)
+            out_params[k]=Elements._node_parameter(Base.setindex(p.values,
+                ulo+mod(p[1]-ulo,unwrapped.period),1),length(p))
         end
     end
     out_cells=NTuple{3,Int32}[]
@@ -2744,7 +2743,7 @@ function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
     xs=Float64[];ys=Float64[];segs=Tuple{Int,Int}[]
     row_uv=NTuple{2,Float64}[];row_world=NTuple{3,Float64}[]
     row_uid=UInt64[];row_owner=Tuple{Int,Int32}[]
-    row_param=Union{Nothing,Vector{Float64}}[]
+    row_param=Union{Nothing,NodeParameter}[]
     by_uid=Dict{UInt64,Int}()
     for loop_id in m.surfaces[tag]
         chain=Int[]
@@ -2838,7 +2837,7 @@ function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
     for v in eachindex(row_uv);by_uv[row_uv[v]]=v;end
     coordinates=NTuple{3,Float64}[];parameters=NTuple{2,Float64}[]
     numbers=UInt64[];owners=Tuple{Int,Int32}[]
-    node_parameters=Union{Nothing,Vector{Float64}}[]
+    node_parameters=Union{Nothing,NodeParameter}[]
     retained=BitVector()
     next=UInt64(limit)
     for v in 1:T.nreal

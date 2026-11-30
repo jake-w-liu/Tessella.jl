@@ -72,8 +72,8 @@ end
         if parameter !== nothing
             saved = data.node_parametric[parameter]
             @test seen(() -> (data.node_parametric[parameter] = nothing), () -> (data.node_parametric[parameter] = saved))
-            value = saved[1]
-            @test seen(() -> (saved[1] = prevfloat(value)), () -> (saved[1] = value))
+            moved = collect(saved); moved[1] = prevfloat(saved[1])
+            @test seen(() -> (data.node_parametric[parameter] = moved), () -> (data.node_parametric[parameter] = saved))
         end
         block = mesh.blocks[end]
         a, b = block.nodes[1, 1], block.nodes[2, 1]

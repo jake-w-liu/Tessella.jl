@@ -418,13 +418,13 @@ end
 # cells referencing cache-owned rows supplied by the API caller.
 function _model_orientation_record_input(m::GeoModel;coords=zeros(Float64,3,0),
         node_tags=UInt64[],owners=Tuple{Int,Int}[],
-        parameters=Union{Nothing,Vector{Float64}}[],key_offset::Int=0,
+        parameters=Union{Nothing,NodeParameter}[],key_offset::Int=0,
         records=sort!(_discrete_mesh_records_model(m);by=first),
         surface_tags=nothing,volume_tags=nothing)
     coordinates=NTuple{3,Float64}[ntuple(axis->coords[axis,node],3)
         for node in axes(coords,2)]
     owned=Tuple{Int,Int}[(Int(d),Int(t)) for (d,t) in owners]
-    stored=Union{Nothing,Vector{Float64}}[p for p in parameters]
+    stored=Union{Nothing,NodeParameter}[p for p in parameters]
     rows=Dict(UInt64(tag)=>Int32(index) for (index,tag) in enumerate(node_tags))
     for ((dimension,tag),record) in records
         for (index,node) in enumerate(record.node_tags)

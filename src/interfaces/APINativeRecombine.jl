@@ -113,11 +113,11 @@ function _api_native_recombine_source(m,cached,class,caller;
         "$caller: native zero-element UID contexts are not implemented by this adapter"))
     coordinates=Matrix{Float64}(undef,3,length(row_order))
     owners=Tuple{Int,Int32}[assembly.nodes[index].owner for index in row_order]
-    runtime=Union{Nothing,Vector{Float64}}[deepcopy(assembly.nodes[index].parameter) for index in row_order]
+    runtime=Union{Nothing,NodeParameter}[deepcopy(assembly.nodes[index].parameter) for index in row_order]
     for (new,old) in enumerate(row_order),axis in 1:3
         coordinates[axis,new]=assembly.nodes[old].point[axis]
     end
-    projected=Union{Nothing,Vector{Float64}}[
+    projected=Union{Nothing,NodeParameter}[
         Model._model_mesh_projected_parameter(owner,value) for (owner,value) in zip(owners,runtime)]
     entities,boundaries=_dim01_entities(m,model_entities(m),assembly,collect(eachindex(assembly.nodes)))
     names=copy(m.physical_names)
@@ -492,7 +492,7 @@ function _api_native_recombine_plan(m,cached,class,caller;
         throw(ArgumentError("$caller: recombined result exceeds the configured resource limits"))
     output_data=mesh.entity_data
     source_positions=Dict(tag=>row for (row,tag) in enumerate(data.external_node_tags))
-    runtime=Union{Nothing,Vector{Float64}}[]
+    runtime=Union{Nothing,NodeParameter}[]
     for (row,tag) in enumerate(output_data.external_node_tags)
         owner=output_data.node_entities[row]
         context=owner[1]==2 ? get(contexts,owner[2],nothing) : nothing

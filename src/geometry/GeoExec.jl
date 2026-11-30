@@ -41,6 +41,7 @@ using Printf: Format, format as _printf_format
 
 import ..Model
 import ..Elements
+using ..Elements: NodeParameter, NodeParameterColumn
 
 using ..Model: GeoModel, add_point!, set_point_mesh_size!
 using ..Model: add_line!, add_curve_loop!, add_plane_surface!
@@ -12829,7 +12830,7 @@ function _geo_remesh_owner!(context::_GeoNumericContext)
 end
 
 function _geo_mesh_stored_parameters(m,mesh,owners,context)
-    parameters=Union{Nothing,Vector{Float64}}[nothing for _ in 1:nnodes(mesh)]
+    parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(mesh)]
     if mesh isa MixedMesh && mesh.entity_data!==nothing
         return Model._model_mesh_runtime_parameters(m,mesh)
     end

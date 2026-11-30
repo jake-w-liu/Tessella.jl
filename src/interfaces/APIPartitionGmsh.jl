@@ -650,7 +650,7 @@ function _partition_gmsh_publish(model,cached,class,count,g::_GPModel,node_owner
     coords=cached.coords[:,rows]
     node_entities=Tuple{Int,Int32}[used[row] ? (node_owner[row][1],Int32(node_owner[row][2])) :
         class.node_entities[row] for row in rows]
-    node_parametric=Vector{Union{Nothing,Vector{Float64}}}(undef,length(rows))
+    node_parametric=NodeParameterColumn(undef,length(rows))
     for (i,row) in enumerate(rows)
         p=class.node_parametric[row]
         # An MVertex keeps its parameters when assignMeshVertices moves it to

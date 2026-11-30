@@ -176,7 +176,7 @@ struct _ModelSurfaceSource
     y::Vector{Float64}
     tags::Vector{UInt64}
     owners::Vector{Tuple{Int,Int32}}
-    parameters::Vector{Union{Nothing,Vector{Float64}}}
+    parameters::NodeParameterColumn
     world::Vector{NTuple{3,Float64}}
     positions::Dict{UInt64,Int}
     occurrence::Vector{UInt64}
@@ -190,7 +190,7 @@ struct _ModelSurfaceSource
 end
 
 _ModelSurfaceSource()=_ModelSurfaceSource(Float64[],Float64[],UInt64[],
-    Tuple{Int,Int32}[],Union{Nothing,Vector{Float64}}[],NTuple{3,Float64}[],
+    Tuple{Int,Int32}[],Union{Nothing,NodeParameter}[],NTuple{3,Float64}[],
     Dict{UInt64,Int}(),UInt64[],NTuple{3,Int}[],Tuple{Int,Int}[],
     Tuple{Int,Int}[],Dict{Int,Int}(),Set{Int}())
 
@@ -643,7 +643,7 @@ struct _ModelSurfaceProduction{M}
     mesh::M
     node_tags::Vector{UInt64}
     node_owners::Vector{Tuple{Int,Int32}}
-    node_parameters::Vector{Union{Nothing,Vector{Float64}}}
+    node_parameters::NodeParameterColumn
     retained_nodes::BitVector
     node_high_water::UInt64
     element_tags::Vector{UInt64}
@@ -716,7 +716,7 @@ function _gmsh_native_surface_export(T,inside,numbers,source::_ModelSurfaceSourc
     mapping[rows]=Int32.(1:length(rows))
     coords=Matrix{Float64}(undef,3,length(rows))
     owners=Vector{Tuple{Int,Int32}}(undef,length(rows))
-    parameters=Vector{Union{Nothing,Vector{Float64}}}(undef,length(rows))
+    parameters=NodeParameterColumn(undef,length(rows))
     retained=falses(length(rows))
     for (position,row) in enumerate(rows)
         if row<=length(source.tags)
@@ -1301,7 +1301,7 @@ function _model_periodic_surface_production(m::GeoModel,
     end
     count=nnodes(source);coords=Matrix{Float64}(undef,3,count)
     tags=Vector{UInt64}(undef,count);owners=Vector{Tuple{Int,Int32}}(undef,count)
-    parameters=Vector{Union{Nothing,Vector{Float64}}}(undef,count)
+    parameters=NodeParameterColumn(undef,count)
     retained=falses(count);data=source.entity_data
     for row in axes(source.coords,2)
         owner=data.node_entities[row]

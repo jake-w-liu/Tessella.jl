@@ -51,7 +51,7 @@ function _primary_recombine_mixed(mesh::Elements.MixedMesh;algorithm=:blossom,an
     isempty(groups) && return (mesh=mesh,maximum_element_tag=maximum_tag)
     blocks=Elements.ElementBlock[];block_owners=Vector{Int32}[];element_tags=Vector{UInt64}[]
     coordinates_out=copy(mesh.coords)
-    parameters_out=deepcopy(data.node_parametric)
+    parameters_out=copy(data.node_parametric)
     removed_nodes=falses(size(mesh.coords,2))
     topology_moved_tags=Set{UInt64}()
     # Untouched lower, Volume and high-order Surface cells remain in their

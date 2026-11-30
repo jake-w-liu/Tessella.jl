@@ -182,7 +182,7 @@ function _tagged_record_renumber!(model,mapping,node::Bool)
         record.aux_params=Dict{UInt64,Vector{Float64}}(
             get(mapping,tag,tag)=>parameters
             for (tag,parameters) in record.aux_params)
-        record.node_native_params=Dict{UInt64,Vector{Float64}}(
+        record.node_native_params=Dict{UInt64,NodeParameter}(
             get(mapping,tag,tag)=>parameters
             for (tag,parameters) in record.node_native_params)
     end
@@ -581,7 +581,7 @@ function _dim01_complete_native_cache(m,cached,class,caller)
         haskey(metadata,(owner[1],Int(owner[2]))) || throw(ArgumentError(
             "$caller: native source node owner $owner has no certified entity projection"))
     end
-    parameters=Union{Nothing,Vector{Float64}}[nothing for _ in node_entities]
+    parameters=Union{Nothing,NodeParameter}[nothing for _ in node_entities]
     for (node,(dim,tag)) in enumerate(node_entities)
         if dim==0 && haskey(source_model.points,Int(tag))
             parameters[node]=Float64[]

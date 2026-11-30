@@ -23,6 +23,7 @@ background-field graph.
 module IO
 
 using ..MeshTypes: Mesh, nnodes, nsegs, ntris, ntets, node, validate
+using ..Elements: NodeParameter, NodeParameterColumn
 using ..Elements: MSH_PHYSICAL_NAME_MAX_BYTES, _copy_physical_names, MixedMesh,
                   MixedEntityData, ElementBlock, SpecialElementBlock, msh_spec,
                   msh_dimension, msh_family, msh_num_nodes, msh_type,
@@ -114,7 +115,7 @@ struct MshFile
     # `node_parametric[i]` is the stored `(u)`/`(u,v)` parameter vector —
     # `nothing` marks a classified non-parametric node.
     node_entities::Vector{Tuple{Int,Int32}}
-    node_parametric::Vector{Union{Nothing,Vector{Float64}}}
+    node_parametric::NodeParameterColumn
     # Declared topology records `(dim, tag) => (boundaries, physical_tags)`.
     # MSH 4.1 `$Entities` keep their signed boundary tags; the MSH 2.2
     # `$Entities` topology section is unsigned on disk and stored that way.
@@ -122,7 +123,7 @@ struct MshFile
 end
 
 MshFile(mesh,physical_names) = MshFile(mesh,physical_names,
-    Tuple{Int,Int32}[],Union{Nothing,Vector{Float64}}[],
+    Tuple{Int,Int32}[],Union{Nothing,NodeParameter}[],
     Dict{Tuple{Int,Int},Tuple{Vector{Int32},Vector{Int32}}}())
 
 # Mutable accumulator used while parsing, converted to a `Mesh` at the end.
@@ -143,13 +144,13 @@ mutable struct _Accum
     physical_name_records::Int
     element_blocks::Int
     node_entities::Vector{Tuple{Int,Int32}}
-    node_parametric::Vector{Union{Nothing,Vector{Float64}}}
+    node_parametric::NodeParameterColumn
     topo_entities::Dict{Tuple{Int,Int},Tuple{Vector{Int32},Vector{Int32}}}
     _Accum() = new(Float64[], Float64[], Float64[], Dict{UInt64,Int32}(),
                    NTuple{2,Int32}[], NTuple{3,Int32}[], NTuple{4,Int32}[],
                    Int32[], Int32[], Int32[], Dict{Tuple{Int,Int},String}(),
                    Dict{Tuple{Int,Int},Int}(),Set{UInt64}(),0,0,
-                   Tuple{Int,Int32}[],Union{Nothing,Vector{Float64}}[],
+                   Tuple{Int,Int32}[],Union{Nothing,NodeParameter}[],
                    Dict{Tuple{Int,Int},Tuple{Vector{Int32},Vector{Int32}}}())
 end
 
@@ -1189,7 +1190,7 @@ function _msh_strip_parametric(m::MixedMesh)
     data=m.entity_data
     data===nothing && return m
     any(p->p!==nothing,data.node_parametric) || return m
-    cleared=Union{Nothing,Vector{Float64}}[nothing for _ in data.node_parametric]
+    cleared=Union{Nothing,NodeParameter}[nothing for _ in data.node_parametric]
     newdata=MixedEntityData(data.entities;
         node_entities=data.node_entities,
         node_parametric=cleared,
@@ -2250,7 +2251,7 @@ mutable struct _GeoNumericContext
     mesh_parts::Vector{Tuple{Int,Int,Union{Mesh,MixedMesh}}}
     mesh_part_rows::Vector{Vector{Int32}}
     mesh_geometry_parts::Union{Nothing,_GeoGeometryParts}
-    mesh_node_parametric::Vector{Union{Nothing,Vector{Float64}}}
+    mesh_node_parametric::NodeParameterColumn
     mesh_node_max::UInt64
     mesh_element_max::UInt64
     # `GEO_Internals::PhysicalGroups` — the raw physical-group records as the
@@ -2347,7 +2348,7 @@ _GeoNumericContext()=_GeoNumericContext(
     Dict{Tuple{String,Int,String},NTuple{4,Int}}(),0,nothing,0,Int[],nothing,
     String[],String[],String[],0,false,:run,0,Dict{Int,Tuple{Int,Int}}(),
     Tuple{Int,Int,Union{Mesh,MixedMesh}}[],Vector{Int32}[],nothing,
-    Union{Nothing,Vector{Float64}}[],UInt64(0),UInt64(0),
+    Union{Nothing,NodeParameter}[],UInt64(0),UInt64(0),
     Dict{Tuple{Int,Int},Vector{Int}}(),true,true,nothing,
     Dict{Int,Any}(),nothing,false,1.0,false,nothing,nothing,nothing,nothing,
     nothing,nothing,nothing,nothing,Int[],Bool[],0,-1,nothing,"",nothing)

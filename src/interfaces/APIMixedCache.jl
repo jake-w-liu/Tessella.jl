@@ -202,8 +202,8 @@ function _mixed_classification(cache,entity,entities,node_entities,boundaries,ow
         quad_entities=Dict{NTuple{4,Int32},Tuple{Int,Int32}}(),node_parametric=nothing)
     parameters=node_parametric===nothing ?
         (cache.entity_data===nothing ?
-            Union{Nothing,Vector{Float64}}[nothing for _ in 1:nnodes(cache)] :
-            deepcopy(cache.entity_data.node_parametric)) : node_parametric
+            Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(cache)] :
+            copy(cache.entity_data.node_parametric)) : node_parametric
     return _MeshClassification(cache,entity,entities,node_entities,boundaries,
         get(owners,1,Int32[]),get(owners,2,Int32[]),get(owners,4,Int32[]),owners,
         nothing,edge_entities,face_entities,quad_entities,parameters)
@@ -722,7 +722,7 @@ function _mixed_quadratic_cache(input_mesh,input_class,caller;
     keys=Dict{Tuple,Int32}()
     # Midpoints already created, by the packed rows of their edge.
     edge_nodes=Dict{UInt64,Int32}()
-    parameters=deepcopy(class.node_parametric)
+    parameters=copy(class.node_parametric)
     curve_geometry=Dict{Int,Any}()
     parametrizers=Dict{Tuple{Int,Int},Any}()
     point_positions=Dict{Tuple{Int,Int32},Int32}()
@@ -931,7 +931,7 @@ function _mixed_quadratic_cache(input_mesh,input_class,caller;
         first_new<=typemax(Int32)-count || throw(ArgumentError(
             "$caller: elevated public node tags exceed Int32"))
         external=vcat(data.external_node_tags,first_new .+ UInt64.(1:count))
-        projected=Union{Nothing,Vector{Float64}}[
+        projected=Union{Nothing,NodeParameter}[
             Model._model_mesh_projected_parameter(owner,value)
             for (owner,value) in zip(node_entities,parameters)]
         result=_mixed_rebuild_metadata(mesh,blocks;coords,node_entities,
@@ -1289,7 +1289,7 @@ function _dim01_actual_cache(cached,class;physical_names=Dict{Tuple{Int,Int},Str
         vcat(class.node_entities,LAST_MESH_HIGH_ORDER_MIDS[]),class.boundaries,owners;
         edge_entities=class.edge_entities,face_entities=class.face_entities,
         quad_entities=class.quad_entities,
-        node_parametric=vcat(class.node_parametric,Union{Nothing,Vector{Float64}}[
+        node_parametric=vcat(class.node_parametric,Union{Nothing,NodeParameter}[
             get(class.mid_parametric,_relocation_mid_key(class,node),nothing)
             for node in nnodes(cached)+1:nnodes(overlay)]))
     if class.public_tags!==nothing

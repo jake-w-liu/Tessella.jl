@@ -441,7 +441,7 @@ function _partition_tet_production_plan(model,cached,class,count,assignment,call
         end
     end
     data=Elements._native_mixed_entity_data(global_entities;node_entities=node_owners,
-        node_parametric=deepcopy(class.node_parametric),external_node_tags=copy(source.public.node_tags),
+        node_parametric=copy(class.node_parametric),external_node_tags=copy(source.public.node_tags),
         block_entities=owners,external_element_tags=element_uids)
     !iszero(get(OPTIONS,"Mesh.PartitionCreatePhysicals",1.0)) &&
         _partition_create_physicals!(staged,part_entities,blocks,owners)
@@ -580,7 +580,7 @@ function _partition_assign_production_plan(model,cached,class,count,assignment,c
         pick[1]<4 && (node_owners[row]=pick)
     end
     data=Elements._native_mixed_entity_data(global_entities;node_entities=node_owners,
-        node_parametric=deepcopy(class.node_parametric),
+        node_parametric=copy(class.node_parametric),
         external_node_tags=copy(public.node_tags),
         block_entities=owners,external_element_tags=uids)
     !iszero(get(OPTIONS,"Mesh.PartitionCreatePhysicals",1.0)) &&

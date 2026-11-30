@@ -279,10 +279,8 @@ function _model_mesh_projected_parameter(owner,parameter)
     parameter===nothing && return nothing
     dimension=owner[1]
     length(parameter)>=dimension || return nothing
-    # Parameter vectors are never written in place: one of the owner's
-    # dimension is shared, not sliced into a new vector per node.
-    length(parameter)==dimension && return parameter
-    return parameter[1:dimension]
+    length(parameter)==dimension && return NodeParameter(parameter)
+    return NodeParameter(view(parameter,1:dimension))
 end
 
 # Strict mesh metadata projects parameters onto the current owner dimension.
@@ -292,7 +290,7 @@ function _model_mesh_runtime_parameters(m,mesh::MixedMesh)
     data=mesh.entity_data
     data===nothing && throw(ArgumentError(
         "mesh parameters: actual mesh requires owned entity metadata"))
-    parameters=deepcopy(data.node_parametric)
+    parameters=copy(data.node_parametric)
     positions=Dict(tag=>row for (row,tag) in enumerate(data.external_node_tags))
     for ((dimension,tag),record) in _discrete_mesh_records_model(m)
         for (index,node) in enumerate(record.node_tags)
@@ -869,7 +867,7 @@ function _model_surface_constructor_input(production,actual::MixedMesh,
     elementary=actual.elementary_entities
     result=if elementary===nothing
         metadata=Elements._native_mixed_entity_data(data.entities;
-            node_entities=copy(data.node_entities),node_parametric=deepcopy(data.node_parametric),
+            node_entities=copy(data.node_entities),node_parametric=copy(data.node_parametric),
             external_node_tags=copy(data.external_node_tags),
             block_entities=deepcopy(data.block_entities),external_element_tags=labels)
         MixedMesh(copy(actual.coords),blocks;physical_names=copy(actual.physical_names),

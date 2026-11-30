@@ -202,7 +202,7 @@ function _dim01_geometry_carrier(plan,birth)
             Vector{Int32}[copy(owners) for owners in elementary],true)
     end
     coords=copy(mesh.coords)
-    parameters=deepcopy(data.node_parametric)
+    parameters=copy(data.node_parametric)
     rows=Dict(tag=>row for (row,tag) in enumerate(data.external_node_tags))
     for (tag,node) in birth.nodes
         row=get(rows,get(plan.node_tag_map,tag,UInt64(0)),0)

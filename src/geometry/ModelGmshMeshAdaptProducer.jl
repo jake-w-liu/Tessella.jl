@@ -93,7 +93,7 @@ function _gmsh_native_meshadapt_surface(m::GeoModel,tag::Int,options,input,
     npoly=length(p.x)
     output=zeros(Int32,length(bds.id))
     coords=NTuple{3,Float64}[];tags=UInt64[];node_owners=Tuple{Int,Int32}[]
-    parameters=Union{Nothing,Vector{Float64}}[];retained=Bool[]
+    parameters=Union{Nothing,NodeParameter}[];retained=Bool[]
     for v in 1:npoly
         ids[v]<0 && continue
         row=row_of[v]

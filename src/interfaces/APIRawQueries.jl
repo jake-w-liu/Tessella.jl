@@ -62,9 +62,9 @@ function _mesh_query_composed_pair(cached,class,public,records,model,caller)
                 (stored===nothing ? fill(unknown,length(points)) : copy(stored.node_entities)) :
                 copy(actual_class.node_entities)
     parameters=actual_class===nothing ?
-        (stored===nothing ? Union{Nothing,Vector{Float64}}[nothing for _ in points] :
-         deepcopy(stored.node_parametric)) :
-        deepcopy(actual_class.node_parametric)
+        (stored===nothing ? Union{Nothing,NodeParameter}[nothing for _ in points] :
+         copy(stored.node_parametric)) :
+        copy(actual_class.node_parametric)
     for (entity,record) in sort!(collect(records);by=first)
         owner=(entity[1],Int32(entity[2]))
         for column in eachindex(record.node_tags)

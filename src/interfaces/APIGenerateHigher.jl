@@ -280,7 +280,7 @@ function _higher_assembly_authority(assembly,m,done;ranks=nothing,carrier=nothin
     mesh=Elements._detached_mixed_mesh(coords,MixedElementBlock[block for block in blocks],
         Dict{Tuple{Int,Int},String}(),metadata,
         Tuple{Int,Int32}[assembly.nodes[row].owner for row in kept],
-        Union{Nothing,Vector{Float64}}[
+        Union{Nothing,NodeParameter}[
             Model._model_mesh_projected_parameter(assembly.nodes[row].owner,
                 assembly.nodes[row].parameter) for row in kept],
         UInt64[assembly.nodes[row].tag for row in kept],
@@ -1054,7 +1054,7 @@ function _higher_ordinary_sweep_classification(assembly,m,production,input,dimen
     end
     node_tags=zeros(UInt64,nnodes(mesh));retained=falses(nnodes(mesh))
     node_owners=fill(primary,nnodes(mesh))
-    parameters=Union{Nothing,Vector{Float64}}[nothing for _ in 1:nnodes(mesh)]
+    parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(mesh)]
     source_rows=Dict{UInt64,Int32}()
     function bind_source(row)
         uid=data.external_node_tags[row]
@@ -2908,7 +2908,7 @@ function _higher_transfinite_volume_classification(assembly,m,mesh,input,tag,
     targets=Dict(uid=>Int32(row) for (row,uid) in enumerate(source_tags) if retained[row])
     source_rows=Dict(uid=>row for (row,uid) in enumerate(data.external_node_tags))
     node_owners=fill(primary,nnodes(mesh))
-    parameters=Union{Nothing,Vector{Float64}}[nothing for _ in 1:nnodes(mesh)]
+    parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(mesh)]
     for (uid,row) in targets
         source=get(source_rows,uid,0)
         position=get(assembly.node_positions,uid,Int32(0))
@@ -3148,7 +3148,7 @@ function _higher_hybrid_volume_input_classification(assembly,m,production,input,
         end
     end
     primary=(3,Int32(tag));node_entities=fill(primary,nnodes(mesh))
-    parameters=Union{Nothing,Vector{Float64}}[nothing for _ in 1:nnodes(mesh)]
+    parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(mesh)]
     for (row,uid) in enumerate(source_tags)
         source=get(old_rows,uid,Int32(0));source==0 && continue
         owner=data.node_entities[source]
@@ -3208,7 +3208,7 @@ function _higher_volume_input_classification(assembly,m,mesh::Union{Mesh,MixedMe
     closure=Model._model_mesh_projection_closure(m,3,tag,caller)
     primary=(3,Int32(tag))
     node_entities=fill(primary,nnodes(mesh))
-    parameters=Union{Nothing,Vector{Float64}}[nothing for _ in 1:nnodes(mesh)]
+    parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(mesh)]
     for (row,uid) in enumerate(source_tags)
         source=get(old_rows,uid,0)
         source==0 && continue
@@ -3538,7 +3538,7 @@ function _higher_volume_wb_rebuild_constructor(assembly,m,wb,mapping,source_tags
     # constructor's node receipt so every child's support binds to an actual
     # UID row.
     extra_uids=UInt64[];extra_entities=Tuple{Int,Int32}[];
-        extra_params=Union{Nothing,Vector{Float64}}[];extra_coords=NTuple{3,Float64}[]
+        extra_params=Union{Nothing,NodeParameter}[];extra_coords=NTuple{3,Float64}[]
     child_nodes=Dict{Int,Vector{Vector{Int32}}}();child_labels=Dict{Int,Vector{UInt64}}()
     child_tags=Dict{Int,Vector{Int32}}();child_order=Int[]
     for (msh,conn,_) in cells_wb
@@ -5800,7 +5800,7 @@ function _higher_bind_completed_dim01!(m,authority,parts,caller;
     if producer_geometry_parameters!==nothing
         length(producer_geometry_parameters)==length(rows) || throw(ArgumentError(
             "$caller: alternate producer parameters do not align with bound rows"))
-        parameters=Union{Nothing,Vector{Float64}}[nothing for _ in 1:nnodes(plan.mesh)]
+        parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(plan.mesh)]
         for (slot,row) in enumerate(rows)
             value=producer_geometry_parameters[slot]
             parameters[row]=value===nothing ? nothing : copy(value)
