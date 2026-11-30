@@ -179,8 +179,13 @@ function _model_direct_boundary(
         "define it from Surface Loop entities before querying its boundary"))
     # Boundary queries expose stored CAD incidence even when automatic
     # coherence leaves coincident copies. Meshing retains shell certification.
+    # An OpenCASCADE solid's shells already carry each face's use in the
+    # solid (a cavity's face is used reversed), which is what Gmsh's
+    # OCCRegion reports: only built-in volumes flip their inner shells.
+    occ=haskey(m.occ_kernel.bindings,(3,tag))
     surfaces=_model_volume_boundary_surfaces(
-        m,tag,caller;orient_cavities=canonical_orientation,certify_shells=false)
+        m,tag,caller;orient_cavities=canonical_orientation && !occ,
+        certify_shells=false)
     return Tuple{Int,Int}[(2,surface) for surface in surfaces]
 end
 
