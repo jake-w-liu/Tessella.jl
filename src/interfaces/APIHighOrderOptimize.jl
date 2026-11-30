@@ -93,7 +93,7 @@ function _high_order_optimize_sliders(mesh::MixedMesh, class, model, caller)
         stored === nothing && continue
         owner = entities[v]
         if owner[1] == 1
-            stored isa Vector{Float64} || continue
+            stored isa AbstractVector{Float64} || continue
             length(stored) == 1 || continue
             isfinite(stored[1]) || continue
             tag = Int(owner[2])
@@ -139,7 +139,7 @@ end
 # the node fixed; mid-evaluation failures degrade to rejected probes
 # rather than aborting the pass.
 function _high_order_optimize_surface_support(model, tag::Int, stored)
-    stored isa Vector{Float64} || return nothing
+    stored isa AbstractVector{Float64} || return nothing
     length(stored) == 2 || return nothing
     (isfinite(stored[1]) && isfinite(stored[2])) || return nothing
     bounds = try
@@ -764,7 +764,7 @@ function _surface_optimize_good_move(coords,uv_for,node,incident,cells,
         surface=0.0;minimum_quality=1.0
         for index in incident
             cell=cells[index]
-            cell_uvs=Union{Nothing,Vector{Float64}}[
+            cell_uvs=Union{Nothing,NodeParameter}[
                 slot==node ? probe : uv_for(slot) for slot in cell[2]]
             any(u->u===nothing,cell_uvs) && continue
             surface+=_surface_uv_cell_area(cell_uvs)
@@ -963,7 +963,7 @@ function _optimize_surface_mixed_linear!(cached::MixedMesh,class,model,pairs,
     isempty(faces) && return nothing
     edges_of=Dict(:tri=>Elements._TRI_EDGES,:qua=>Elements._QUA_EDGES)
     coords=copy(cached.coords)
-    params=Union{Nothing,Vector{Float64}}[
+    params=Union{Nothing,NodeParameter}[
         p===nothing ? nothing : copy(p) for p in class.node_parametric]
     # The model is fixed while vertices move: each Plane frame is built once
     # (`_model_frame_scope`), not at every lifted trial position.
@@ -975,7 +975,7 @@ function _optimize_surface_mixed_linear!(cached::MixedMesh,class,model,pairs,
         for (index,(family,nodes)) in enumerate(cells),slot in nodes
             push!(get!(Vector{Int},adjacency,slot),index)
         end
-        uvmap=Dict{Int,Union{Nothing,Vector{Float64}}}()
+        uvmap=Dict{Int,Union{Nothing,NodeParameter}}()
         # Per-face (u,v) lookup: stored parameters for face-owned nodes,
         # `model_parametrization` projections for edge/point-owned
         # neighbours — `reparamMeshVertexOnFace` upstream.  Accepted moves

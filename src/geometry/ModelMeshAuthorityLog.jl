@@ -55,7 +55,7 @@ mutable struct _ModelMeshLog
     nodes::Int
     coords::Memory{Float64}
     node_entities::Memory{Tuple{Int,Int32}}
-    node_parametric::Memory{Union{Nothing,Vector{Float64}}}
+    node_parametric::Memory{Union{Nothing,NodeParameter}}
     node_tags::Memory{UInt64}
     rank::Memory{UInt64}
     carrier_rows::Memory{Int32}

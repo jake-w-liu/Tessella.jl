@@ -5,7 +5,7 @@ function _geo_dim01_producer_trace(m,merged,parts,remaps,caller)
     length(parts)==length(remaps) || throw(ArgumentError(
         "$caller: native Curve products do not align with their emitted rows"))
     owners=Dict{Int,Tuple{Int,Int}}()
-    parameters=Union{Nothing,Vector{Float64}}[nothing for _ in 1:nnodes(merged)]
+    parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(merged)]
     for ((dimension,tag,part),rows) in zip(parts,remaps)
         dimension in (0,1) && part isa Mesh && length(rows)==nnodes(part) ||
             throw(ArgumentError("$caller: native dim01 producer has invalid entity rows"))
@@ -65,7 +65,7 @@ end
 # already completed field or user-callback grading that emitted the carrier.
 function _geo_dim01_native_curve_births!(m,merged,parts,remaps,produced,options,caller)
     coordinates=copy(merged.coords)
-    parameters=Union{Nothing,Vector{Float64}}[
+    parameters=Union{Nothing,NodeParameter}[
         value===nothing ? nothing : copy(value) for value in produced.parameters]
     for ((dimension,tag,_),rows) in zip(parts,remaps)
         dimension==1 || continue

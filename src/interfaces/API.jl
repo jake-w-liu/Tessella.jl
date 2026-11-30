@@ -40,7 +40,7 @@ merge(values...)=Base.merge(values...)
 
 using ..Predicates: orient3, O3DERRBOUND_A
 using ..Recombine: recombine_triangles, _recombine_triangles
-using ..Elements: ElementBlock, msh_family, msh_dimension, msh_spec
+using ..Elements: ElementBlock, msh_family, msh_dimension, msh_spec, NodeParameter, NodeParameterColumn
 using ..Model: GeoModel, add_point!, add_line!, add_curve_loop!, add_plane_surface!
 using ..Mesh3D: _gopt_gamma
 import ..MeshTypes, ..Mesh3D
@@ -206,8 +206,8 @@ struct _MeshClassification
     edge_entities::_EdgeSupports
     face_entities::Dict{NTuple{3,Int32},Tuple{Int,Int32}}
     quad_entities::Dict{NTuple{4,Int32},Tuple{Int,Int32}}
-    node_parametric::Vector{Union{Nothing,Vector{Float64}}}
-    mid_parametric::Dict{NTuple{2,Int32},Union{Nothing,Vector{Float64}}}
+    node_parametric::NodeParameterColumn
+    mid_parametric::Dict{NTuple{2,Int32},Union{Nothing,NodeParameter}}
     mid_keys::Dict{Int32,NTuple{2,Int32}}
 end
 
@@ -220,13 +220,13 @@ _MeshClassification(mesh,entity,entities,node_entities,boundaries,segs,tris,tets
                     cells,tags,edges,faces,quads,parameters)=
     _MeshClassification(mesh,entity,entities,node_entities,boundaries,segs,tris,tets,
         cells,tags,edges,faces,quads,parameters,
-        Dict{NTuple{2,Int32},Union{Nothing,Vector{Float64}}}())
+        Dict{NTuple{2,Int32},Union{Nothing,NodeParameter}}())
 
 _MeshClassification(mesh,entity,entities,node_entities,boundaries,segs,tris,tets,
                     cells,tags,edges,faces,quads)=
     _MeshClassification(mesh,entity,entities,node_entities,boundaries,segs,tris,tets,
         cells,tags,edges,faces,quads,
-        Union{Nothing,Vector{Float64}}[nothing for _ in node_entities])
+        Union{Nothing,NodeParameter}[nothing for _ in node_entities])
 
 _MeshClassification(mesh,entity,entities,node_entities,boundaries,segs,tris,tets,
                     cells,tags,edges,faces)=
@@ -2489,7 +2489,7 @@ function _merge_classified_parts(parts,remaps,seg_keeps,merged::Mesh,
                                  caller::AbstractString)
     entities=Tuple{Int,Int32}[]
     node_entities=fill((0,Int32(0)),nnodes(merged))
-    node_parametric=Union{Nothing,Vector{Float64}}[nothing for _ in 1:nnodes(merged)]
+    node_parametric=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(merged)]
     boundaries=Dict{Tuple{Int,Int32},Vector{Int32}}()
     seg_entities=Int32[];tri_entities=Int32[];tet_entities=Int32[]
     face_entities=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
@@ -4549,7 +4549,7 @@ function _record_uncovered_view(public::_CachePublicTags,record::DiscreteEntity,
         record.element_tags[element_positions],
         record.element_nodes[element_positions],
         Dict{UInt64,Vector{Float64}}(tag=>params for (tag,params) in record.aux_params if tag in kept),
-        Dict{UInt64,Vector{Float64}}(tag=>params for (tag,params) in record.node_native_params if tag in kept),
+        Dict{UInt64,NodeParameter}(tag=>params for (tag,params) in record.node_native_params if tag in kept),
         record.geometry_parametrized)
     return filtered
 end
@@ -6159,7 +6159,7 @@ function _inherit_refined_classification(class::_MeshClassification,
     _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     all(owner->owner!=(0,Int32(0)),node_entities) || throw(ArgumentError(
         "API.mesh.refine: actual primary-edge carrier metadata is incomplete"))
-    parameters=Union{Nothing,Vector{Float64}}[nothing for _ in 1:nnodes(refined)]
+    parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(refined)]
     for old in eachindex(used)
         used[old] || continue
         parameters[remap[old]]=class.node_parametric[old]
@@ -7368,9 +7368,9 @@ function _set_node(node_tag,coord,parametric_coord=Float64[])
             "$caller: unknown node $tag; expected a dense tag in 1:$count"))
         if cached isa MixedMesh && cached.entity_data!==nothing && _mesh_public_tags(cached)!==nothing
             class=_cached_classification_locked(cached)
-            runtime=deepcopy(class.node_parametric)
+            runtime=copy(class.node_parametric)
             runtime[tag]=_mesh_update_node_parameters(runtime[tag],parametric_coord,caller)
-            parameters=Union{Nothing,Vector{Float64}}[
+            parameters=Union{Nothing,NodeParameter}[
                 value!==nothing && length(value)==owner[1] ? value : nothing
                 for (owner,value) in zip(class.node_entities,runtime)]
             coordinates=copy(cached.coords)
@@ -7490,7 +7490,7 @@ function _record_renumbering(records,old_list,new_list,label,caller,
 end
 
 function _record_renumber!(records,renames,label)
-    parameters=label=="node" ? [(Dict(get(renames,tag,tag)=>copy(value)
+    parameters=label=="node" ? [(Dict{UInt64,NodeParameter}(get(renames,tag,tag)=>value
         for (tag,value) in record.node_native_params),
         Dict(get(renames,tag,tag)=>copy(value) for (tag,value) in record.aux_params))
         for record in records] : nothing

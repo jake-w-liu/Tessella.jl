@@ -958,6 +958,51 @@ function _mixed_mesh_tag_vector(values,context;unique_values=false,allow_zero=fa
     return tags
 end
 
+"""
+    NodeParameter
+
+The parametric coordinates of one mesh node on its entity: none (a Point), `u`
+(a Curve), `(u, v)` (a Surface) or `(u, v, w)`. It reads as an
+`AbstractVector{Float64}` and is a plain value, not a heap object, so a vector
+of them (`Vector{Union{Nothing,NodeParameter}}`, as in `MixedEntityData`)
+holds every node's coordinates inline. `copy` and `collect` give a `Vector{Float64}`.
+"""
+struct NodeParameter <: AbstractVector{Float64}
+    values::NTuple{3,Float64}
+    count::Int8
+    global _node_parameter(values::NTuple{3,Float64},count::Int)=new(values,Int8(count))
+end
+
+function NodeParameter(values::AbstractVector{<:Real})
+    values isa NodeParameter && return values
+    count=length(values)
+    count<=3 || throw(ArgumentError("a node has at most three parametric coordinates, not $count"))
+    first=firstindex(values)
+    return _node_parameter((count>=1 ? Float64(values[first]) : 0.0,
+                            count>=2 ? Float64(values[first+1]) : 0.0,
+                            count>=3 ? Float64(values[first+2]) : 0.0),count)
+end
+NodeParameter(values::Tuple{Vararg{Real}})=NodeParameter(collect(Float64,values))
+NodeParameter(value::Real)=_node_parameter((Float64(value),0.0,0.0),1)
+NodeParameter(u::Real,v::Real)=_node_parameter((Float64(u),Float64(v),0.0),2)
+NodeParameter()=_node_parameter((0.0,0.0,0.0),0)
+
+Base.size(p::NodeParameter)=(Int(getfield(p,:count)),)
+Base.length(p::NodeParameter)=Int(getfield(p,:count))
+Base.IndexStyle(::Type{NodeParameter})=IndexLinear()
+Base.@propagate_inbounds function Base.getindex(p::NodeParameter,i::Int)
+    @boundscheck 1<=i<=getfield(p,:count) || throw(BoundsError(p,i))
+    return getfield(p,:values)[i]
+end
+Base.convert(::Type{NodeParameter},values::AbstractVector{<:Real})=NodeParameter(values)
+Base.:(==)(a::NodeParameter,b::NodeParameter)=
+    getfield(a,:count)==getfield(b,:count) && all(i->a[i]==b[i],1:length(a))
+Base.isequal(a::NodeParameter,b::NodeParameter)=
+    getfield(a,:count)==getfield(b,:count) && all(i->isequal(a[i],b[i]),1:length(a))
+
+# One node's parametric coordinates or `nothing`, per node row.
+const NodeParameterColumn=Vector{Union{Nothing,NodeParameter}}
+
 struct _OwnedMixedEntityData end
 const _OWNED_MIXED_ENTITY_DATA = _OwnedMixedEntityData()
 
@@ -966,14 +1011,16 @@ const _OWNED_MIXED_ENTITY_DATA = _OwnedMixedEntityData()
 
 Optional lossless MSH v4 metadata. Node arrays align with mesh coordinates;
 `block_entities` and `external_element_tags` align with every block and cell.
-`nothing` in `node_parametric` denotes a non-parametric node block, while an
-empty vector preserves a parametric dimension-zero block. External node and
+`node_parametric` holds one `NodeParameter` or `nothing` per node:
+`nothing` denotes a non-parametric node block, while an empty parameter
+preserves a parametric dimension-zero block. The constructor accepts any
+vector of real values (at most three) or `nothing` per node. External node and
 element tags use the format's full unsigned 64-bit `size_t` range.
 """
 struct MixedEntityData
     entities::Dict{Tuple{Int,Int},MixedEntity}
     node_entities::Vector{Tuple{Int,Int32}}
-    node_parametric::Vector{Union{Nothing,Vector{Float64}}}
+    node_parametric::NodeParameterColumn
     external_node_tags::Vector{UInt64}
     block_entities::Vector{Vector{Int32}}
     external_element_tags::Vector{Vector{UInt64}}
@@ -981,7 +1028,7 @@ struct MixedEntityData
     function MixedEntityData(::_OwnedMixedEntityData,
                              entities::Dict{Tuple{Int,Int},MixedEntity},
                              node_entities::Vector{Tuple{Int,Int32}},
-                             node_parametric::Vector{Union{Nothing,Vector{Float64}}},
+                             node_parametric::NodeParameterColumn,
                              external_node_tags::Vector{UInt64},
                              block_entities::Vector{Vector{Int32}},
                              external_element_tags::Vector{Vector{UInt64}},native_mesh_tags::Bool=false)
@@ -992,7 +1039,7 @@ end
 
 function MixedEntityData(entities::AbstractDict=Dict{Tuple{Int,Int},MixedEntity}();
                          node_entities=Tuple{Int,Int32}[],
-                         node_parametric=Union{Nothing,Vector{Float64}}[],
+                         node_parametric=NodeParameterColumn(),
                          external_node_tags=UInt64[],
                          block_entities=Vector{Int32}[],
                          external_element_tags=Vector{UInt64}[],_native_mesh_tags::Bool=false)
@@ -1035,10 +1082,14 @@ function MixedEntityData(entities::AbstractDict=Dict{Tuple{Int,Int},MixedEntity}
             "MixedEntityData: node entity tag")
         push!(copied_node_entities,(dim,tag))
     end
-    copied_parametric=Vector{Union{Nothing,Vector{Float64}}}()
+    copied_parametric=NodeParameterColumn();sizehint!(copied_parametric,length(node_parametric))
     for parameters in node_parametric
         if parameters===nothing
             push!(copied_parametric,nothing)
+        elseif parameters isa NodeParameter
+            all(isfinite,parameters) || throw(ArgumentError(
+                "MixedEntityData: non-finite node parameter"))
+            push!(copied_parametric,parameters)
         else
             parameters isa AbstractVector{<:Real} || throw(ArgumentError(
                 "MixedEntityData: node parameters must be vectors or nothing"))
@@ -1050,7 +1101,9 @@ function MixedEntityData(entities::AbstractDict=Dict{Tuple{Int,Int},MixedEntity}
             end
             all(isfinite,values) || throw(ArgumentError(
                 "MixedEntityData: non-finite node parameter"))
-            push!(copied_parametric,values)
+            length(values)<=3 || throw(ArgumentError(
+                "MixedEntityData: node $(length(copied_parametric)+1) parametric-coordinate length mismatch"))
+            push!(copied_parametric,NodeParameter(values))
         end
     end
     node_tags=_mixed_mesh_tag_vector(
@@ -1474,8 +1527,10 @@ _detached_mixed_entity(entity::MixedEntity)=MixedEntity(_TRUSTED_MIXED_STORAGE,
     entity.dim,entity.tag,entity.bbox,copy(entity.physical_tags),copy(entity.boundaries),
     copy(entity.embedded_curves),copy(entity.partitions),entity.parent)
 
-_detached_mixed_parameters(values)=Union{Nothing,Vector{Float64}}[
-    value===nothing ? nothing : copy(value) for value in values]
+# A column of node parameters that shares nothing with `values`. Parameters
+# are values, so this is a copy of the column.
+_detached_mixed_parameters(values::NodeParameterColumn)=copy(values)
+_detached_mixed_parameters(values)=convert(NodeParameterColumn,collect(values))
 
 # The mesh that
 #     MixedMesh(coords,blocks;physical_names,elementary_entities,
@@ -1488,7 +1543,7 @@ _detached_mixed_parameters(values)=Union{Nothing,Vector{Float64}}[
 # `entities` and `physical_names` are still the source's own tables.
 function _detached_mixed_mesh(coords::Matrix{Float64},blocks::Vector{MixedElementBlock},
         physical_names,entities,node_entities::Vector{Tuple{Int,Int32}},
-        node_parametric::Vector{Union{Nothing,Vector{Float64}}},
+        node_parametric::NodeParameterColumn,
         external_node_tags::Vector{UInt64},block_entities::Vector{Vector{Int32}},
         external_element_tags::Vector{Vector{UInt64}},
         elementary_entities::Vector{Vector{Int32}},native_mesh_tags::Bool)
@@ -1865,7 +1920,7 @@ function barycentric_refine(m::MixedMesh)
     ncoords=size(m.coords,2)
     appends=Vector{NTuple{3,Float64}}()
     append_entities=Tuple{Int,Int32}[]
-    append_parametric=Union{Nothing,Vector{Float64}}[]
+    append_parametric=NodeParameterColumn()
     next_node_tag=data===nothing || isempty(data.external_node_tags) ?
                   UInt64(ncoords) : maximum(data.external_node_tags)
     append_tags=UInt64[]
@@ -1933,7 +1988,7 @@ function barycentric_refine(m::MixedMesh)
                     parents=degree==4 ? (first_three...,data.node_parametric[v[4]]) : first_three
                     if all(p->p!==nothing && length(p)==model_dim,parents)
                         param=map(1:model_dim) do i
-                            values=map(p->(p::Vector{Float64})[i],parents)
+                            values=map(p->(p::NodeParameter)[i],parents)
                             _barycentric_mean(sum(values),values)
                         end
                     end
@@ -3475,7 +3530,7 @@ mutable struct _MixedReadAccum
     elementary_entity_keys::Set{Tuple{Int,Int}}
     external_node_tags::Vector{UInt64}
     node_entities::Vector{Tuple{Int,Int32}}
-    node_parametric::Vector{Union{Nothing,Vector{Float64}}}
+    node_parametric::NodeParameterColumn
     element_tags::_TagSet
     connectivity_entries::Int
     physical_name_records::Int
@@ -3503,7 +3558,7 @@ _MixedReadAccum(track_source_events::Bool=false,factory=nothing) = _MixedReadAcc
     Dict{Int,_MixedReadBucket}(),Dict{Tuple{Int,Int},String}(),
     Dict{Tuple{Int,Int},Int32}(),Dict{Tuple{Int,Int},MixedEntity}(),
     Set{Tuple{Int,Int}}(),Set{Tuple{Int,Int}}(),UInt64[],Tuple{Int,Int32}[],
-    Union{Nothing,Vector{Float64}}[],_TagSet(),0,0,0,0,
+    NodeParameterColumn(),_TagSet(),0,0,0,0,
     MixedPeriodicLink[],0,
     Union{MshAncillarySection,_PendingDataSection}[],-1,
     Dict{Tuple{Int,Int},MixedEntity}(),Tuple{Int32,Int32}[],
@@ -5278,13 +5333,15 @@ function _read_mixed_nodes_v4!(acc,io,limits)
             x=_msh_float(_msh_token!(reader,"v4 node coordinates"),"node coordinate")
             y=_msh_float(_msh_token!(reader,"v4 node coordinates"),"node coordinate")
             z=_msh_float(_msh_token!(reader,"v4 node coordinates"),"node coordinate")
-            parameters=parametric==1 ? Float64[] : nothing
-            if parameters!==nothing
-                for _ in 1:dim
-                    push!(parameters,_msh_float(
-                        _msh_token!(reader,"parametric node coordinate"),
-                        "parametric node coordinate"))
+            parameters=nothing
+            if parametric==1
+                read_values=(0.0,0.0,0.0)
+                for slot in 1:dim
+                    value=_msh_float(_msh_token!(reader,"parametric node coordinate"),
+                        "parametric node coordinate")
+                    read_values=Base.setindex(read_values,value,slot)
                 end
+                parameters=_node_parameter(read_values,dim)
             end
             push!(acc.x,x); push!(acc.y,y); push!(acc.z,z)
             final_tag=_mixed_msh_factory_tag!(acc.factory,:node,(dim,entity),tags[i])
@@ -5395,12 +5452,13 @@ function _read_mixed_nodes_v4_binary!(acc,io,limits,swap::Bool,wide::Bool)
             push!(acc.y,coordinates[offset+1]);
             push!(acc.z,coordinates[offset+2]);
             offset+=3
-            parameters=parametric==1 ? Float64[] : nothing
-            if parameters!==nothing
-                sizehint!(parameters,dim)
-                for _ in 1:dim
-                    push!(parameters,coordinates[offset]); offset+=1
+            parameters=nothing
+            if parametric==1
+                read_values=(0.0,0.0,0.0)
+                for slot in 1:dim
+                    read_values=Base.setindex(read_values,coordinates[offset],slot); offset+=1
                 end
+                parameters=_node_parameter(read_values,dim)
             end
             push!(acc.external_node_tags,tags[i])
             push!(acc.node_entities,(dim,Int32(entity)))

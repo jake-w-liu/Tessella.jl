@@ -328,7 +328,7 @@ function _model_removal_state(
             Vector{UInt64}[copy(nodes) for nodes in entity.element_nodes],
             Dict{UInt64,Vector{Float64}}(k=>copy(v) for (k,v) in
                                         entity.aux_params),
-            Dict(k=>copy(v) for (k,v) in entity.node_native_params),
+            copy(entity.node_native_params),
             entity.geometry_parametrized)
         discrete[key]=retained
     end

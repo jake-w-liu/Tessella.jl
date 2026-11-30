@@ -4,7 +4,7 @@ struct _Dim01Node
     tag::UInt64
     point::NTuple{3,Float64}
     owner::Tuple{Int,Int32}
-    parameter::Union{Nothing,Vector{Float64}}
+    parameter::Union{Nothing,NodeParameter}
 end
 
 # The cells of an assembly, as columns: row `r` is a cell of type `msh[r]`,
@@ -348,7 +348,7 @@ function _dim01_add_node!(assembly::_Dim01Assembly,tag::UInt64,point,owner,
         # Raw records can omit parameters that are retained in the classified
         # cache. Fill that absence without replacing caller-provided values.
         if previous.parameter===nothing && parameter!==nothing
-            assembly.nodes[position]=_Dim01Node(tag,point,owner,copy(parameter))
+            assembly.nodes[position]=_Dim01Node(tag,point,owner,parameter)
             assembly.edits+=1
         end
         return position
@@ -1353,7 +1353,7 @@ struct _Dim01NativeSupportReceipt
     tag::UInt64
     owner::Tuple{Int,Int32}
     point::NTuple{3,Float64}
-    parameter::Union{Nothing,Vector{Float64}}
+    parameter::Union{Nothing,NodeParameter}
     carriers::Vector{Int32}
 end
 
@@ -1523,7 +1523,7 @@ function _dim01_native_plane_support!(frames,m,assembly,cell,primary,slot,owner,
     elseif family===:qua
         row=only(_native_inner_rows(:qua,2))
         boundary=cell.nodes
-        uv=Union{Nothing,Vector{Float64}}[_dim01_native_plane_surface_face_uv_cached!(frames,m,assembly,node,owner[2]) for node in boundary]
+        uv=Union{Nothing,NodeParameter}[_dim01_native_plane_surface_face_uv_cached!(frames,m,assembly,node,owner[2]) for node in boundary]
         if all(value->value!==nothing,uv)
             parameter=zeros(Float64,2)
             for (column,weight) in row
@@ -2110,7 +2110,7 @@ function _dim01_finish!(assembly,m,entities,discarded,high_order,renumber,p2_pas
     Model._model_imported_ghost_remap!(m,visibility_tag_map;drop_removed=true)
     coords=Matrix{Float64}(undef,3,length(kept))
     node_entities=Tuple{Int,Int32}[]
-    node_parameters=Union{Nothing,Vector{Float64}}[]
+    node_parameters=Union{Nothing,NodeParameter}[]
     sizehint!(node_entities,length(kept))
     sizehint!(node_parameters,length(kept))
     for (slot,i) in enumerate(kept)
@@ -2144,7 +2144,7 @@ function _dim01_finish!(assembly,m,entities,discarded,high_order,renumber,p2_pas
         push!(block_owners,classified);push!(external_cells,external)
         owners[msh]=classified
     end
-    projected_parameters=Union{Nothing,Vector{Float64}}[
+    projected_parameters=Union{Nothing,NodeParameter}[
         Model._model_mesh_projected_parameter(owner,value)
         for (owner,value) in zip(node_entities,node_parameters)]
     # The arrays were built for this mesh. Those the classification below
@@ -2341,7 +2341,7 @@ function _dim01_reconcile_records!(m,entities,mesh,node_tag_map;runtime_paramete
         push!(get!(()->Int[],positions_by_owner,(owner[1],Int(owner[2]))),position)
     end
     records=Dict{Tuple{Int,Int},DiscreteEntity}()
-    no_parameter=Float64[]
+    no_parameter=NodeParameter()
     for entity in entities
         dim,tag=entity
         previous=_dim01_record(m,entity)
@@ -2353,7 +2353,7 @@ function _dim01_reconcile_records!(m,entities,mesh,node_tag_map;runtime_paramete
             copy(previous.boundary),UInt64[],zeros(3,0),zeros(0,0),
             Int32[],UInt64[],Model.RecordCellNodes(),previous.aux_params,
             runtime_parameters===nothing ? previous.node_native_params :
-                Dict{UInt64,Vector{Float64}}(),previous.geometry_parametrized)
+                Dict{UInt64,NodeParameter}(),previous.geometry_parametrized)
         positions=get(positions_by_owner,entity,Int[])
         record.node_tags=copy(data.external_node_tags[positions])
         record.node_coords=mesh.coords[:,positions]
@@ -2370,17 +2370,15 @@ function _dim01_reconcile_records!(m,entities,mesh,node_tag_map;runtime_paramete
             record.node_params=zeros(0,length(positions))
         end
         if runtime_parameters!==nothing
-            # Parameter vectors are replaced, never written in place: the
-            # record shares them (and one empty vector for the nodes without)
-            # instead of copying one per node.
-            native=Dict{UInt64,Vector{Float64}}();sizehint!(native,length(positions))
+            # Nodes without parameters hold the empty parameter.
+            native=Dict{UInt64,NodeParameter}();sizehint!(native,length(positions))
             for position in positions
                 value=runtime_parameters[position]
                 native[data.external_node_tags[position]]=value===nothing ? no_parameter : value
             end
             record.node_native_params=native
         else
-            rebound=Dict{UInt64,Vector{Float64}}()
+            rebound=Dict{UInt64,NodeParameter}()
             owned=Set(record.node_tags)
             for (tag,value) in record.node_native_params
                 haskey(node_tag_map,tag) || continue

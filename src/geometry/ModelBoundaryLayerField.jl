@@ -792,7 +792,7 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
     new_xs=Float64[];new_ys=Float64[]
     new_coords=NTuple{3,Float64}[]
     new_owners=Tuple{Int,Int32}[]
-    new_params=Vector{Union{Nothing,Vector{Float64}}}()
+    new_params=NodeParameterColumn()
     vertex_index=Dict{NTuple{2,Float64},Int}()
     # Nodes a run end column emits on the adjacent non-wall segment —
     # upstream's `addColumnAtTheEndOfTheBL` makes that column the adjacent
@@ -1637,7 +1637,7 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
     pool=Dict{NTuple{3,Float64},Int32}()
     out_coords=NTuple{3,Float64}[]
     out_owners=Tuple{Int,Int32}[]
-    out_params=Union{Nothing,Vector{Float64}}[]
+    out_params=Union{Nothing,NodeParameter}[]
     function pool_id!(coordinate,owner,param)
         return get!(pool,coordinate) do
             push!(out_coords,coordinate)

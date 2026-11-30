@@ -14,6 +14,7 @@ module Model
 
 import Mmap
 import ..Elements
+using ..Elements: NodeParameter, NodeParameterColumn
 import ..NURBS
 import ..BRep
 import ..Transfinite
@@ -262,7 +263,7 @@ mutable struct DiscreteEntity
     aux_params::Dict{UInt64,Vector{Float64}}
     # Original mesh-vertex parameters survive element-based reclassification.
     # Their length can differ from the dimension of the current owner.
-    node_native_params::Dict{UInt64,Vector{Float64}}
+    node_native_params::Dict{UInt64,NodeParameter}
     # Mesh-vertex parameters do not create a discrete CAD parametrization.
     # create_geometry! establishes that separate entity state explicitly.
     geometry_parametrized::Bool
@@ -273,11 +274,11 @@ DiscreteEntity(boundary,tags,coords,params,types,elements,nodes,aux,native)=
 
 DiscreteEntity(boundary,tags,coords,params,types,elements,nodes,aux)=
     DiscreteEntity(boundary,tags,coords,params,types,elements,nodes,aux,
-        Dict{UInt64,Vector{Float64}}())
+        Dict{UInt64,NodeParameter}())
 
 DiscreteEntity() = DiscreteEntity(NTuple{2,Int}[], UInt64[],
     Matrix{Float64}(undef,3,0), Matrix{Float64}(undef,0,0),
-    Int32[], UInt64[], RecordCellNodes(), Dict{UInt64,Vector{Float64}}())
+    Int32[], UInt64[], RecordCellNodes(), Dict{UInt64,Vector{Float64}}(), Dict{UInt64,NodeParameter}())
 
 function _model_mesh_node_parameters(record::DiscreteEntity,position::Int)
     stored=get(record.node_native_params,record.node_tags[position],nothing)
@@ -5286,7 +5287,7 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
     end
     external_node_tags=UInt64.(1:nnodes(mesh))
     external_element_tags=_model_projection_external_elements(blocks)
-    node_parametric=Union{Nothing,Vector{Float64}}[
+    node_parametric=Union{Nothing,NodeParameter}[
         nothing for _ in 1:nnodes(mesh)]
     data=Elements._native_mixed_entity_data(
         entities;node_entities=node_entities,node_parametric=node_parametric,
@@ -5480,7 +5481,7 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
 
     entities=Dict{Tuple{Int,Int},MixedEntity}()
     names=Dict{Tuple{Int,Int},String}()
-    node_parametric=Union{Nothing,Vector{Float64}}[
+    node_parametric=Union{Nothing,NodeParameter}[
         nothing for _ in 1:total_nodes]
     links=MixedPeriodicLink[]
     for (part,sub) in enumerate(subs)
@@ -7919,7 +7920,7 @@ function _model_volume_to_mixed(m::GeoModel,mesh,volume::Int;
 
     external_node_tags=UInt64.(1:nnodes(mesh))
     external_element_tags=_model_projection_external_elements(blocks)
-    node_parametric=Union{Nothing,Vector{Float64}}[
+    node_parametric=Union{Nothing,NodeParameter}[
         nothing for _ in 1:nnodes(mesh)]
     data=Elements._native_mixed_entity_data(
         entities;node_entities=node_entities,node_parametric=node_parametric,
@@ -10502,7 +10503,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
                 m,options,_mesh_input,_mesh_node_high_water,caller)
             mesh,owners,params,_=((Base.inferencebarrier(_model_occ_curved_surface_mesh_tracked)(
                 m,t,caller;initial_only=algorithm==3,sized_algorithm=algorithm,
-                size_field,_mesh1d_options=options))::Tuple{Mesh, Vector{Tuple{Int, Int32}}, Vector{Union{Nothing, Vector{Float64}}}, NamedTuple})
+                size_field,_mesh1d_options=options))::Tuple{Mesh, Vector{Tuple{Int, Int32}}, NodeParameterColumn, NamedTuple})
             diag=validate(mesh)
             diag.ok || throw(ErrorException(
                 "$caller: invalid mesh — "*join(diag.messages,"; ")))
@@ -10582,7 +10583,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
             m,t,bl_specs,forced,param_sizes,plane,caller;
             _periodic_positions=periodic_positions,uv=uv,
             dropped_curves=bl_dropped,size_field,options,
-            algorithm=_surface_mesh_algorithm(m,t)))::Tuple{Union{Mesh, MixedMesh}, Vector{Tuple{Int, Int32}}, Vector{Union{Nothing, Vector{Float64}}}})
+            algorithm=_surface_mesh_algorithm(m,t)))::Tuple{Union{Mesh, MixedMesh}, Vector{Tuple{Int, Int32}}, NodeParameterColumn})
         get(m.meshing.reverse,(2,t),false) &&
             (mesh=_reversed_surface_mesh(mesh,caller,t))
         mesh=_model_surface_boundary_writeback!(m,t,mesh,caller)

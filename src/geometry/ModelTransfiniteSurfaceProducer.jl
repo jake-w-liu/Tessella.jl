@@ -105,7 +105,7 @@ function _model_transfinite_surface_production(m,t,kernel,mesh,input,high_water,
     maximum(input.mesh.entity_data.external_node_tags;init=UInt64(0))<=limit ||
         throw(ArgumentError("$caller: transfinite high water omits actual source nodes"))
     tags=zeros(UInt64,nnodes(mesh));owners=fill((2,Int32(t)),nnodes(mesh))
-    parameters=Vector{Union{Nothing,Vector{Float64}}}(undef,nnodes(mesh))
+    parameters=NodeParameterColumn(undef,nnodes(mesh))
     fill!(parameters,nothing);retained=falses(nnodes(mesh))
     for signed in side_keys
         curve=abs(signed)

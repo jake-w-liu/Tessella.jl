@@ -3,7 +3,7 @@
 struct _NativeFullQuadMiddle
     tag::UInt64
     owner::Tuple{Int,Int32}
-    parameter::Union{Nothing,Vector{Float64}}
+    parameter::Union{Nothing,NodeParameter}
     world::NTuple{3,Float64}
     chord_world::NTuple{3,Float64}
     # `born` marks a middle minted for an uncoarsened Curve cell edge: it is

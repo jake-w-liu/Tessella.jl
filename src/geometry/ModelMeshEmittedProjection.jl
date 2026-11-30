@@ -468,7 +468,7 @@ function _model_mesh_emitted_projection(m,mesh,dimension,tag,receipt,caller)
         end
     end
     metadata=MixedEntityData(entities;
-        node_entities=data.node_entities[rows],node_parametric=Union{Nothing,Vector{Float64}}[nothing for _ in rows],
+        node_entities=data.node_entities[rows],node_parametric=Union{Nothing,NodeParameter}[nothing for _ in rows],
         external_node_tags=UInt64.(1:length(rows)),block_entities=owners,
         external_element_tags=_model_projection_external_elements(blocks))
     output=MixedMesh(coords,blocks;physical_names=names,entity_data=metadata,elementary_entities=owners)

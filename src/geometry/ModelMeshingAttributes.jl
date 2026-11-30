@@ -1161,7 +1161,7 @@ end
 
 function _record_append_node!(record::DiscreteEntity,tag::UInt64,
                               coords::Vector{Float64},
-                              params::Vector{Float64})
+                              params::AbstractVector{Float64})
     record.node_native_params[tag]=copy(params)
     push!(record.node_tags,tag)
     record.node_coords=hcat(record.node_coords,reshape(coords,3,1))

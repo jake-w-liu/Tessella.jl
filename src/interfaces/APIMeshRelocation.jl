@@ -14,7 +14,7 @@ end
 
 function _relocation_rebind_parameters(class,mesh,primary_map)
     primary_map===nothing && return class.node_parametric
-    parameters=Union{Nothing,Vector{Float64}}[nothing for _ in 1:nnodes(mesh)]
+    parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(mesh)]
     assigned=falses(nnodes(mesh))
     for old in eachindex(primary_map)
         target=primary_map[old]
@@ -28,7 +28,7 @@ end
 
 function _relocation_rebind_mid_parameters(class,primary_map)
     primary_map===nothing && return class.mid_parametric
-    parameters=Dict{NTuple{2,Int32},Union{Nothing,Vector{Float64}}}()
+    parameters=Dict{NTuple{2,Int32},Union{Nothing,NodeParameter}}()
     overlay=_high_order_overlay(class.mesh)
     source_keys=overlay===nothing ? sort!(collect(keys(class.mid_parametric))) :
         [minmax(_p2_cells(overlay)[i,column],_p2_cells(overlay)[j,column])

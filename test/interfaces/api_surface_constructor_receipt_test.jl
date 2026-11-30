@@ -4,7 +4,7 @@ const M=Tessella.Model
 const E=Tessella.Elements
 using Tessella.MeshTypes: Mesh
 coords=Float64[0 1 1 0;0 0 1 1;0 0 0 0]
-uv=Union{Nothing,Vector{Float64}}[[0.,0.],[1.,0.],[1.,1.],[0.,1.]]
+uv=Union{Nothing,E.NodeParameter}[[0.,0.],[1.,0.],[1.,1.],[0.,1.]]
 tags=UInt64[10,20,30,40];owners=fill((2,Int32(7)),4)
 cells=Int32[1 1;2 3;3 4]
 metadata=E._native_mixed_entity_data(Dict{Tuple{Int,Int},E.MixedEntity}();
@@ -35,7 +35,7 @@ production=M._ModelSurfaceProduction(Mesh(copy(coords);tris=copy(cells)),
     for mutation in (:xyz,:uv,:owner,:node_uid,:cell_uid,:cell_owner,:physical,:support)
         broken=deepcopy(receipt)
         if mutation===:xyz;broken.coords[1,1]=nextfloat(broken.coords[1,1])
-        elseif mutation===:uv;broken.entity_data.node_parametric[1][1]=nextfloat(0.)
+        elseif mutation===:uv;uv=broken.entity_data.node_parametric[1];broken.entity_data.node_parametric[1]=[nextfloat(0.),uv[2]]
         elseif mutation===:owner;broken.entity_data.node_entities[1]=(1,Int32(7))
         elseif mutation===:node_uid;broken.entity_data.external_node_tags[1]=UInt64(11)
         elseif mutation===:cell_uid;broken.entity_data.external_element_tags[1][2]=UInt64(101)
