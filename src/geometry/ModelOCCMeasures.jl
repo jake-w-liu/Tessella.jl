@@ -99,7 +99,17 @@ function _model_occ_curve_measure(kernel,id)
                   fma(rec.r*f*c,rec.X[3],fma(rec.r*f*s,rec.Y[3],rec.center[3])))
     elseif rec.occ===:degenerate
         tag=kernel.shape_tags[id][2]
-        return 0.0,_occ_degenerate_point(rec,tag,rec.t0)
+        # `GCPnts`/`GProp` on the edge's curve on its face: a sphere pole
+        # edge has |∂S/∂u| = r·|cos v|, and the x87 cos(±π/2) of Gmsh's Windows
+        # build is 6.1230317691e-17, not 0
+        L=0.0
+        p=_occ_degenerate_point(rec,tag,rec.t0)
+        face=get(rec,:face,nothing)
+        if face!==nothing && get(face,:occ,nothing)===:sphere
+            v=_dot3(_occ3_sub(p,face.center),face.axis)>=0 ? π/2 : -π/2
+            L=abs(rec.t1-rec.t0)*face.radius*abs(_gm87_sincos(v)[2])
+        end
+        return L,p
     end
     stats=_model_occ_curve_stats(rec)
     return stats.area,_occ3_add(stats.origin,stats.centroid)

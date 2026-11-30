@@ -150,14 +150,17 @@ end
     v=occ.add_volume(Int[])
     @test occ.get_mass(3,v)≈0.0
     @test collect(occ.get_center_of_mass(3,v))≈[0.0,0.0,0.0]
-    # Degenerate pole edges: zero length, centroid on the pole.
+    # Degenerate pole edges: centroid on the pole.
     occ.add_sphere(0.0,0.0,0.0,2.0)
     m=A._with_model(identity)
     deg=sort([t for ((d,t),id) in m.occ_kernel.bindings
               if d==1 && m.occ_kernel.shapes[id].geometry.geometry.occ===
                   :degenerate])
     @test length(deg)==2
-    @test occ.get_mass(1,deg[1])≈0.0
+    # Gmsh 4.15.2: 2π·r·|cos(π/2)| with the x87 cos of its Windows build
+    # (6.1230e-17, 3.3e-5 below the correctly rounded cos(π/2) that the
+    # interpreter and other platforms evaluate)
+    @test isapprox(occ.get_mass(1,deg[1]),7.694428649415526e-16;rtol=1e-4)
     cx,cy,cz=occ.get_center_of_mass(1,deg[1])
     @test abs(cz)≈2.0
     # Unknown entity and out-of-range dims reject.

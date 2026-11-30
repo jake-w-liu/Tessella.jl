@@ -43,7 +43,8 @@ end
         occ.fillet([v2],ves,fill(0.15,4))
         @test occ.get_mass(3,v2)≈1.0-4*0.15^2*(1-π/4) atol=1e-8
 
-        # Filleted edges sharing a vertex reject (corner blend).
+        # Filleted edges sharing a vertex make a two-blend corner (the
+        # cylinders meet on their intersection ellipse).
         v3=occ.add_box(4,0,0,1,1,1)
         es3=_edges_in_box(occ,4)
         # two edges incident at the same corner: pick any pair that
@@ -54,8 +55,8 @@ end
                     abs(b[1]-4)<1e-6 && abs(b[2])<1e-6 &&
                     (abs(b[3])<1e-6 || abs(b[6])<1e-6))]
         @test length(corner)>=2
-        @test occursin("share a vertex",
-                       _errtext(()->occ.fillet([v3],corner[1:2],0.1)))
+        occ.fillet([v3],corner[1:2],0.1)
+        @test occ.get_mass(3,v3)≈1.0-(2*0.1^2*(1-π/4)-0.1^3*(5/3-π/2)) rtol=1e-12
 
         # Rejections.
         @test occursin("unknown OCC Volume",

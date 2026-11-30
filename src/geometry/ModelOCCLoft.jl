@@ -2090,6 +2090,7 @@ function _model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,
             "$caller: Volume[$vt] faces bound an empty body"))
         # Chamfer half-space per requested edge.
         nplanes=copy(planes); nbs=copy(bs)
+        vchamfers=Dict{UInt64,Vector{Tuple{UInt64,Float64,Float64}}}()
         for (ci,curve_tag) in enumerate(curve_tags)
             distance1,distance2=dist_of(ci)
             et=abs(_model_occ_requested_tag(curve_tag,caller))
@@ -2147,7 +2148,12 @@ function _model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,
                     "neighboring corner of Volume[$vt]"))
             end
             push!(nplanes,nc); push!(nbs,bc)
+            for c in kernel.shapes[eid].children
+                push!(get!(vchamfers,c,Tuple{UInt64,Float64,Float64}[]),
+                      (eid,distance1,distance2))
+            end
         end
+        _occ_chamfer_corner_planes!(kernel,vchamfers,nplanes,nbs,caller)
         verts=_occ_halfspace_verts(nplanes,nbs)
         isempty(verts) && throw(ArgumentError(
             "$caller: chamfer leaves an empty body"))
@@ -3672,6 +3678,27 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
             end
         end
         fil_verts=Set{UInt64}()
+        circ_verts=Set{UInt64}()
+        # Requested straight edges (and their request rank): two or three
+        # of them meeting at a vertex make a corner blend.
+        line_req=Dict{UInt64,Float64}()
+        line_rank=Dict{UInt64,Int}()
+        for (k,(ct,r)) in enumerate(zip(curve_tags,rs))
+            eid=get(kernel.bindings,(1,abs(_model_occ_requested_tag(ct,
+                caller))),nothing)
+            eid===nothing && continue
+            fids=get(edge_faces,eid,nothing)
+            (fids===nothing || length(fids)!=2 || fids[1]==fids[2]) && continue
+            get(kernel.shapes[eid].geometry.geometry,:occ,nothing)===:line ||
+                continue
+            haskey(line_req,eid) && continue
+            line_req[eid]=r; line_rank[eid]=k
+        end
+        corners=Dict{UInt64,_OCCFilletCorner}()
+        # oblique ends: the plane sections a gap on an end face takes
+        ell_gap=Dict{Tuple{UInt64,UInt64},Tuple{NTuple{3,Float64},
+            NTuple{3,Float64},Float64}}()
+        plane_ends=Dict{Tuple{UInt64,UInt64},_OCCFilletPlaneEnd}()
         trunc=Dict{Tuple{UInt64,UInt64},NTuple{3,Float64}}()
         tangent=Dict{Tuple{UInt64,UInt64},Dict{UInt64,NTuple{3,Float64}}}()
         arc_at=Dict{Tuple{UInt64,UInt64},NTuple{3,Float64}}()
@@ -3702,7 +3729,7 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
                     vv in fil_verts && throw(ArgumentError(
                         "$caller: filleted edges share a vertex — " *
                         "corner blends are unsupported"))
-                    push!(fil_verts,vv)
+                    push!(fil_verts,vv); push!(circ_verts,vv)
                 end
                 # Coaxial revolution faces get the exact torus path;
                 # anything else with evaluators/pcurves (tensor
@@ -3760,30 +3787,52 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
             _dot3(uA,_occ3_sub(fcenters[fA],em))<0 && (uA=(.-uA))
             _dot3(uB,_occ3_sub(fcenters[fB],em))<0 && (uB=(.-uB))
             for vv in (va,vb)
-                vv in fil_verts && throw(ArgumentError(
+                vv in circ_verts && throw(ArgumentError(
                     "$caller: filleted edges share a vertex — " *
                     "corner blends are unsupported"))
             end
             push!(fil_verts,va); push!(fil_verts,vb)
-            ends=NamedTuple[]
+            ends=_OCCFilletEnd[]
             for vv in (va,vb)
                 pv=vert_pos[vv]
-                sibs=unique(s for s in vert_edges[vv] if s!=eid)
-                length(sibs)==2 || throw(ArgumentError(
+                sibs=UInt64[]
+                for s in vert_edges[vv]
+                    s!=eid && !(s in sibs) && push!(sibs,s)
+                end
+                length(sibs)>=2 || throw(ArgumentError(
                     "$caller: Curve[$et] endpoint is not a simple " *
                     "corner ($(length(sibs)) sibling edges)"))
                 iA=findfirst(s->fA in edge_faces[s],sibs)
-                iA===nothing && throw(ArgumentError(
+                iB=findfirst(s->fB in edge_faces[s],sibs)
+                (iA===nothing || iB===nothing || iA==iB) && throw(
+                    ArgumentError(
                     "$caller: broken corner topology on Curve[$et]"))
-                sA=sibs[iA]; sB=sibs[3-iA]
+                sA=sibs[iA]; sB=sibs[iB]
                 fC=only(f for f in edge_faces[sA] if f!=fA)
                 isplane[fC] || throw(ArgumentError(
                     "$caller: Curve[$et] corner touches a non-planar " *
                     "face — surface blends (ChFi3d) are unsupported"))
                 nC=fnormals[fC]
-                abs(_dot3(t,nC))>1-1e-6 || throw(ArgumentError(
-                    "$caller: fillet end face must be orthogonal " *
-                    "to the edge"))
+                if length(sibs)>2 || abs(_dot3(t,nC))<=1-1e-6
+                    # the blend ends on oblique end faces: plane sections
+                    # of its cylinder (`ChFi3d` trims the stripe there)
+                    ue=vv==va ? t : _occ3_scale(t,-1.0)
+                    s=_occ3_add(pv,_occ3_scale(bdir,h))
+                    pe=_occ_fillet_plane_end(kernel,vv,pv,eid,fA,fB,sA,sB,
+                        ue,s,r,leg,uA,uB,edge_faces,vert_edges,fnormals,
+                        isplane,line_req,et,caller)
+                    trunc[(sA,vv)]=pe.tA; trunc[(sB,vv)]=pe.tB
+                    for (x,q) in pe.cuts
+                        trunc[(x,vv)]=q
+                    end
+                    for f in pe.faces
+                        ell_gap[(f,vv)]=(s,ue,r)
+                    end
+                    plane_ends[(eid,vv)]=pe
+                    push!(ends,_OCCFilletEnd(vv,pe.tA,pe.tB,s,s,:planes,fC,
+                        sA,sB))
+                    continue
+                end
                 oA=only(c for c in kernel.shapes[sA].children
                         if c!=vv)
                 oB=only(c for c in kernel.shapes[sB].children
@@ -3795,16 +3844,54 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
                 (leg<lA-1e-9 && leg<lB-1e-9) || throw(ArgumentError(
                     "$caller: fillet on Curve[$et] overruns an " *
                     "adjacent edge"))
-                tA=_occ3_add(pv,_occ3_scale(dA,leg))
-                tB=_occ3_add(pv,_occ3_scale(dB,leg))
+                filA=haskey(line_req,sA); filB=haskey(line_req,sB)
+                ue=vv==va ? t : _occ3_scale(t,-1.0)
                 s=_occ3_add(pv,_occ3_scale(bdir,h))
-                trunc[(sA,vv)]=tA; trunc[(sB,vv)]=tB
-                arc_at[(fC,vv)]=s
-                push!(ends,(v=vv,tA=tA,tB=tB,s=s,fC=fC,
-                            sA=sA,sB=sB))
+                if filA || filB
+                    # `ChFi3d` corner of two or three blends: the orthogonal,
+                    # equal-radius corner of a box-like solid (ellipse
+                    # between two cylinders, sphere among three)
+                    for (sx,fx) in ((sA,filA),(sB,filB))
+                        fx || continue
+                        line_req[sx]==r || throw(ArgumentError(
+                            "$caller: corner blend of different radii at " *
+                            "Curve[$et] is unsupported"))
+                    end
+                    (abs(_dot3(dA,dB))<1e-9 && abs(_dot3(dA,ue))<1e-9 &&
+                     abs(_dot3(dB,ue))<1e-9) || throw(ArgumentError(
+                        "$caller: corner blend at a non-orthogonal corner " *
+                        "of Curve[$et] is unsupported"))
+                    kind=filA && filB ? :triple : :pair
+                    tA=filA ? _occ_fillet_corner_point(pv,dA,ue,r) :
+                        _occ3_add(pv,_occ3_scale(dA,leg))
+                    tB=filB ? _occ_fillet_corner_point(pv,dB,ue,r) :
+                        _occ3_add(pv,_occ3_scale(dB,leg))
+                    cen=_occ3_add(pv,_occ3_scale(_occ3_add(_occ3_add(dA,dB),
+                        ue),r))
+                    filA || (trunc[(sA,vv)]=tA)
+                    filB || (trunc[(sB,vv)]=tB)
+                    c=get!(corners,vv) do
+                        _OCCFilletCorner(vv,cen,UInt64[],
+                            NTuple{3,Float64}[])
+                    end
+                    push!(c.edges,eid); push!(c.dirs,ue)
+                else
+                    kind=:free
+                    tA=_occ3_add(pv,_occ3_scale(dA,leg))
+                    tB=_occ3_add(pv,_occ3_scale(dB,leg))
+                    cen=s
+                    trunc[(sA,vv)]=tA; trunc[(sB,vv)]=tB
+                    arc_at[(fC,vv)]=s
+                end
+                push!(ends,_OCCFilletEnd(vv,tA,tB,s,cen,kind,fC,sA,sB))
             end
-            tangent[(fA,eid)]=Dict(e.v=>e.tA for e in ends)
-            tangent[(fB,eid)]=Dict(e.v=>e.tB for e in ends)
+            tA_of=Dict{UInt64,NTuple{3,Float64}}()
+            tB_of=Dict{UInt64,NTuple{3,Float64}}()
+            for e in ends
+                tA_of[e.v]=e.tA; tB_of[e.v]=e.tB
+            end
+            tangent[(fA,eid)]=tA_of
+            tangent[(fB,eid)]=tB_of
             fillet_of[eid]=(t=t,pa=pa,pb=pb,va=va,vb=vb,r=r,
                             bdir=bdir,fA=fA,fB=fB,ends=ends)
         end
@@ -3843,8 +3930,9 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
             end
         end
         snap=_occ_explorer_snapshot(kernel,vid)
-        blended=vcat(collect(keys(fillet_of)),collect(keys(circ_specs)),
-                     collect(keys(sweep_specs)))
+        # the blended edges in request order (a corner's pivot is its first)
+        blended=sort!(collect(keys(fillet_of)),by=e->line_rank[e])
+        append!(blended,keys(circ_specs)); append!(blended,keys(sweep_specs))
         # ── rebuild geometry ─────────────────────────────────────────
         # Kept corners and edges stay the solid's own: the rebuilt faces
         # use them instead of coincident copies (a copy left the shell open
@@ -3854,9 +3942,15 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
             for v in keys(vert_pos))
         arc_centers=Set{Int}()
         function _pt(p)
-            get!(ptag,p) do
-                _model_occ_add_point!(m,p[1],p[2],p[3])
+            haskey(ptag,p) && return ptag[p]
+            if !isempty(corners) || !isempty(plane_ends)
+                # corner points reached from two blends may differ in the
+                # last bit
+                for (q,tg) in ptag
+                    _occ_modulus(_occ3_sub(p,q))<=1e-12 && return tg
+                end
             end
+            ptag[p]=_model_occ_add_point!(m,p[1],p[2],p[3])
         end
         line_id=Dict{NTuple{2,UInt64},UInt64}()
         function _line(p0,p1)
@@ -3884,6 +3978,33 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
             end
             id, kernel.shapes[id].children[1]!=i0
         end
+        # the intersection of two blends at a two-blend corner: a quarter
+        # ellipse from the corner point P on their common face to the point
+        # Q on the unblended edge (`IntAna_QuadQuadGeo` of the cylinders)
+        function _ell(P,Q,cen)
+            i0=kernel.bindings[(0,_pt(P))]
+            i1=kernel.bindings[(0,_pt(Q))]
+            key=i0<i1 ? (i0,i1,UInt64(0)) : (i1,i0,UInt64(0))
+            id=get!(arc_id,key) do
+                _occ_fillet_add_ellipse!(kernel,
+                    kernel.shapes[i0].geometry.point,
+                    kernel.shapes[i1].geometry.point,cen,i0,i1,caller)
+            end
+            id, kernel.shapes[id].children[1]!=i0
+        end
+        # a plane section of a blend's cylinder (an oblique end face)
+        function _pell(P,Q,s,t,r,n)
+            i0=kernel.bindings[(0,_pt(P))]
+            i1=kernel.bindings[(0,_pt(Q))]
+            key=i0<i1 ? (i0,i1,UInt64(1)) : (i1,i0,UInt64(1))
+            id=get!(arc_id,key) do
+                _occ_fillet_plane_ellipse!(kernel,
+                    kernel.shapes[i0].geometry.point,
+                    kernel.shapes[i1].geometry.point,i0,i1,s,t,r,n,caller)
+            end
+            id, kernel.shapes[id].children[1]!=i0
+        end
+        end_edge=Dict{Tuple{UInt64,UInt64},UInt64}()
         new_face=Dict{UInt64,Int}()
         for (fid,_) in shell_uses
             wid=wire_of[fid]
@@ -3892,7 +4013,8 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
             for (u,_) in uses
                 haskey(tangent,(fid,u)) && (dirty=true; break)
                 for c in kernel.shapes[u].children
-                    (haskey(trunc,(u,c)) || haskey(arc_at,(fid,c))) &&
+                    (haskey(trunc,(u,c)) || haskey(arc_at,(fid,c)) ||
+                     haskey(ell_gap,(fid,c))) &&
                         (dirty=true; break)
                 end
                 dirty && break
@@ -3918,23 +4040,41 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
                 end
                 if prev_end!==nothing &&
                         _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
-                    s=arc_at[(fid,oa)]
-                    push!(segs,(:arc,prev_end,p0,s))
+                    if haskey(ell_gap,(fid,oa))
+                        push!(segs,(:ell,prev_end,p0,ell_gap[(fid,oa)],fid))
+                    else
+                        s=arc_at[(fid,oa)]
+                        push!(segs,(:arc,prev_end,p0,s))
+                    end
                 end
+                # an edge an oblique blend end cuts back to its far vertex
+                # is gone
+                (!kept && !isempty(plane_ends) &&
+                    _occ_modulus(_occ3_sub(p1,p0))<=1e-9) && (prev_end=p1; continue)
                 push!(segs,kept ? (:kept,u,rev) : (:line,p0,p1))
                 prev_end=p1
             end
             # Wrap-around gap: last segment end → first segment start.
             # The junction vertex is the endpoint shared by the first
             # and last wire edges.
-            if length(segs)>1 && segs[1][1]==:line
-                p0=segs[1][2]
+            if length(segs)>1 && (segs[1][1]==:line || (segs[1][1]==:kept &&
+                    !isempty(ell_gap)))
+                p0=if segs[1][1]==:line
+                    segs[1][2]
+                else
+                    ch=kernel.shapes[segs[1][2]].children
+                    vert_pos[segs[1][3] ? ch[2] : ch[1]]
+                end
                 if _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
                     c1=kernel.shapes[uses[1][1]].children
                     cN=kernel.shapes[uses[end][1]].children
                     vj=only(v for v in c1 if v in cN)
-                    s=arc_at[(fid,vj)]
-                    pushfirst!(segs,(:arc,prev_end,p0,s))
+                    if haskey(ell_gap,(fid,vj))
+                        pushfirst!(segs,(:ell,prev_end,p0,ell_gap[(fid,vj)],fid))
+                    else
+                        s=arc_at[(fid,vj)]
+                        pushfirst!(segs,(:arc,prev_end,p0,s))
+                    end
                 end
             end
             wuses=Tuple{UInt64,Bool}[]
@@ -3944,6 +4084,11 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
                 elseif seg[1]==:line
                     lid,lr=_line(seg[2],seg[3])
                     push!(wuses,(lid,lr))
+                elseif seg[1]==:ell
+                    sp=seg[4]
+                    eid2,er=_pell(seg[2],seg[3],sp[1],sp[2],sp[3],
+                        fnormals[seg[5]])
+                    push!(wuses,(eid2,er))
                 else
                     aid,ar=_arc(seg[2],seg[3],seg[4])
                     push!(wuses,(aid,ar))
@@ -3973,16 +4118,39 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
             e0,e1=spec.ends
             lidA,dirA=_line(e0.tA,e1.tA)
             lidB,dirB=_line(e0.tB,e1.tB)
-            a0,dir0=_arc(e0.tA,e0.tB,e0.s)
-            a1,dir1=_arc(e1.tA,e1.tB,e1.s)
+            # each end's edges from its tangent point on face A to face B
+            end_uses=Vector{Tuple{UInt64,Bool}}[]
+            for e in (e0,e1)
+                eu=Tuple{UInt64,Bool}[]
+                if e.kind===:pair
+                    if haskey(line_req,e.sA)
+                        push!(eu,_ell(e.tA,e.tB,e.cen))
+                    else
+                        i,d=_ell(e.tB,e.tA,e.cen); push!(eu,(i,!d))
+                    end
+                elseif e.kind===:planes
+                    for (f,P,Q) in plane_ends[(eid,e.v)].segs
+                        push!(eu,_pell(P,Q,e.s,
+                            e.v==spec.va ? spec.t : _occ3_scale(spec.t,-1.0),
+                            spec.r,fnormals[f]))
+                    end
+                else
+                    push!(eu,_arc(e.tA,e.tB,e.cen))
+                end
+                push!(end_uses,eu)
+                end_edge[(eid,e.v)]=eu[1][1]
+            end
             s0=e0.s
-            X=_occ3_scale(_occ3_sub(e0.tA,s0),1.0/spec.r)
+            # (a corner end's tangent points sit off the axis plane at s0)
+            X=e0.kind===:free ? _occ3_scale(_occ3_sub(e0.tA,s0),1.0/spec.r) :
+                _occ_fillet_radial(e0.tA,s0,spec.t,spec.r)
             # The record frame must stay right-handed (X×Y=axis): when
             # t_B lies on the -Y side, flip the axis rather than Y so
             # the sweep reads positive.
             axisc=spec.t
             Y=_occ_crossed(axisc,X)
-            db=_occ3_sub(e0.tB,s0)
+            db=e0.kind===:free ? _occ3_sub(e0.tB,s0) :
+                _occ_fillet_radial(e0.tB,s0,spec.t,1.0)
             θB=atan(_dot3(db,Y),_dot3(db,X))
             if θB<0
                 axisc=(.-axisc); Y=(.-Y)
@@ -4004,8 +4172,15 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
             end
             # Arc edge parameters are global circle angles — affine-remap
             # u so the t_A endpoint sits at u=0 and t_B at u=θB.
-            for (aid,tA,tB) in ((a0,e0.tA,e0.tB),(a1,e1.tA,e1.tB))
+            for (ei,e) in enumerate((e0,e1)), (aid,_) in end_uses[ei]
+                tA,tB=e.tA,e.tB
                 ag=kernel.shapes[aid].geometry.geometry
+                if ag.occ===:ellipse
+                    pc[_model_occ_shape_tag(kernel,aid,caller)]=
+                        (fwd=_occ_fillet_cyl_trace(ag,s0,X,Y,axisc),
+                         rev=nothing)
+                    continue
+                end
                 p0c=_occ_circle_point(ag,ag.t0)
                 a_off=_occ_modulus(_occ3_sub(p0c,tA))<
                       _occ_modulus(_occ3_sub(p0c,tB)) ? ag.t0 : ag.t1
@@ -4018,8 +4193,12 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
             end
             # uv loop (0,0)→(θB,0)→(θB,L)→(0,L): T_A up, arc1 across
             # the top, T_B back down, arc0 back across the bottom.
-            wuses=Tuple{UInt64,Bool}[(lidA,dirA),(a1,dir1),
-                                     (lidB,!dirB),(a0,!dir0)]
+            wuses=Tuple{UInt64,Bool}[(lidA,dirA)]
+            append!(wuses,end_uses[2])
+            push!(wuses,(lidB,!dirB))
+            for k in length(end_uses[1]):-1:1
+                a,d=end_uses[1][k]; push!(wuses,(a,!d))
+            end
             wt=_occ_wire_from_uses!(m,wuses,caller)
             wid2=kernel.bindings[(-1,wt)]
             ftag=_model_occ_next_tag(kernel,2,-1,caller)
@@ -4032,6 +4211,11 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
                     UInt64[wid2]))
             kernel.next_shape=fid2+UInt64(1)
             push!(shell_uses,(fid2,false))
+        end
+        for c in values(corners)
+            length(c.edges)==3 || continue
+            _occ_fillet_sphere_corner!(m,kernel,c,line_rank,line_req,
+                end_edge,_pt,shell_uses,caller)
         end
         old_ids=UInt64[]
         stack=copy(kernel.shapes[vid].children)
