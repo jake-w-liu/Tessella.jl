@@ -141,7 +141,10 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
                                      old.faces)
         end
     end
-    wedges=Dict{UInt64,Vector{UInt64}}(f=>_occ_xp_edges(kernel,f) for f in faces)
+    wedges=Dict{UInt64,Vector{UInt64}}()
+    for f in faces
+        wedges[f]=_occ_xp_edges(kernel,f)
+    end
     efaces=Dict{UInt64,Vector{UInt64}}()
     for f in faces, e in wedges[f]
         push!(get!(efaces,e,UInt64[]),f)
@@ -154,18 +157,23 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
         if haskey(old.everts,e)
             ematch[e]=e; continue
         end
-        gs=[fmatch[f] for f in fs]
+        gs=Union{Nothing,UInt64}[]
+        for f in fs
+            push!(gs,fmatch[f])
+        end
         ematch[e]=nothing
-        (length(gs)==2 && all(!isnothing,gs)) || continue
+        (length(gs)==2 && gs[1]!==nothing && gs[2]!==nothing) || continue
         for oe in keys(old.efaces)
             Set(old.efaces[oe])==Set(gs) || continue
-            ps=[old.vpos[v] for v in old.everts[oe]]
-            length(ps)==2 || continue
-            a,b=ps; d=_occ3_sub(b,a); L2=_dot3(d,d)
-            ok=all(verts(e)) do v
+            length(old.everts[oe])==2 || continue
+            a=old.vpos[old.everts[oe][1]]; b=old.vpos[old.everts[oe][2]]
+            d=_occ3_sub(b,a); L2=_dot3(d,d)
+            ok=true
+            for v in verts(e)
                 q=_occ3_sub(pos(v),a); t=_dot3(q,d)/L2
-                -1e-9<=t<=1+1e-9 &&
-                    _occ_modulus(_occ3_sub(q,_occ3_scale(d,t)))<=1e-7
+                (-1e-9<=t<=1+1e-9 &&
+                    _occ_modulus(_occ3_sub(q,_occ3_scale(d,t)))<=1e-7) ||
+                    (ok=false; break)
             end
             ok && (ematch[e]=oe; break)
         end
@@ -179,11 +187,20 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
         oe=ematch[e]; oe===nothing && continue
         vs=verts(e)
         if unsplit(e)
-            vorder[e]=[only(v for v in vs if _occ_xp_close(pos(v),old.vpos[w]))
-                       for w in old.everts[oe]]
+            vo=UInt64[]
+            for w in old.everts[oe]
+                hit=UInt64[]
+                for v in vs
+                    _occ_xp_close(pos(v),old.vpos[w]) && push!(hit,v)
+                end
+                push!(vo,only(hit))
+            end
+            vorder[e]=vo
         else
-            olds=[v for v in vs if isold(e,v)]
-            news=[v for v in vs if !isold(e,v)]
+            olds=UInt64[]; news=UInt64[]
+            for v in vs
+                push!(isold(e,v) ? olds : news,v)
+            end
             s=old.vpos[old.estart[oe]]
             sort!(news,by=v->_occ_modulus(_occ3_sub(pos(v),s)))
             vorder[e]=vcat(news,olds)
@@ -194,8 +211,17 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
     bsrc=Dict{UInt64,_OCCBlendSource}()
     for f in faces
         fmatch[f]===nothing || continue
-        nb=Dict(e=>[fmatch[h] for h in efaces[e] if h!=f] for e in wedges[f])
-        near=Set(g for gs in values(nb) for g in gs if g!==nothing)
+        nb=Dict{UInt64,Vector{Union{Nothing,UInt64}}}()
+        near=Set{UInt64}()
+        for e in wedges[f]
+            gs=Union{Nothing,UInt64}[]
+            for h in efaces[e]
+                h==f && continue
+                push!(gs,fmatch[h])
+                fmatch[h]===nothing || push!(near,fmatch[h])
+            end
+            nb[e]=gs
+        end
         src=_occ_xp_find(oe->haskey(old.efaces,oe) &&
             all(g->g in near,old.efaces[oe]),blended)
         if src===nothing
@@ -204,17 +230,22 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
         g1,g2=sort(old.efaces[src],by=g->findfirst(==(g),old.faces))
         s=old.vpos[old.estart[src]]
         along(e,g)=g in nb[e]
-        S1=[e for e in wedges[f] if along(e,g1)]
-        S2=[e for e in wedges[f] if along(e,g2) && !(e in S1)]
+        S1=UInt64[]; S2=UInt64[]; ends=UInt64[]
+        for e in wedges[f]
+            along(e,g1) && (push!(S1,e); continue)
+        end
+        for e in wedges[f]
+            along(e,g2) && !(e in S1) && push!(S2,e)
+        end
+        for e in wedges[f]
+            !(e in S1) && !(e in S2) && push!(ends,e)
+        end
         bsrc[f]=_OCCBlendSource(src,S1,S2)
-        ends=[e for e in wedges[f] if !(e in S1) && !(e in S2)]
         # which end of the blended edge an end edge sits at, and whether it
         # meets another blend there (a corner) or a face of the solid
-        se=old.vpos[only(v for v in old.everts[src] if v!=old.estart[src])]
+        se=old.vpos[_occ_xp_other(old.everts[src],old.estart[src])]
         dvec=_occ3_sub(se,s)
-        atmax(e)=(c=reduce(_occ3_add,(pos(v) for v in verts(e)));
-                  _dot3(_occ3_sub(_occ3_scale(c,1/length(verts(e))),s),dvec)>
-                      0.5*_dot3(dvec,dvec))
+        atmax(e)=_occ_xp_atmax(kernel,e,s,dvec)
         blend_end(e)=any(isnothing,nb[e])
         cmax=any(e->blend_end(e) && atmax(e),ends)
         cmin=any(e->blend_end(e) && !atmax(e),ends)
@@ -228,18 +259,30 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
             return 5
         end
         sort!(ends,by=erank)
+        # a blend that starts at a corner of three blends where it is the
+        # pivot (the first of the three in the request; a fillet's sphere
+        # has its equator there) starts on its first face
+        sphere_start=!isempty(ends) && !isempty(S1) &&
+            blend_end(ends[1]) && !atmax(ends[1]) &&
+            _occ_xp_pivot(old,blended,src,old.estart[src])
         forder[f]=isempty(ends) ? vcat(S1,S2) :
+            sphere_start ? vcat(S1,ends,S2) :
             vcat(ends[1:1],S1,S2,ends[2:end])
         for e in vcat(S1,S2)
             haskey(vorder,e) && continue
             vorder[e]=sort(verts(e),by=v->_occ_modulus(_occ3_sub(pos(v),s)))
         end
-        s1v=Set(v for e in S1 for v in verts(e))
+        s1v=Set{UInt64}()
+        for e in S1, v in verts(e)
+            push!(s1v,v)
+        end
         # `ChFi3d` trims the end curves of a blend: Gmsh types them
         # `TrimmedCurve` (a line, or an arc of a fillet), not Line or Circle
         for e in ends
             g=kernel.shapes[e].geometry
             hasproperty(g.geometry,:native_type) && continue
+            # an end arc shared with a corner sphere stays a Circle
+            _occ_xp_on_sphere(kernel,efaces[e]) && continue
             kernel.shapes[e]=_ModelOCCShape(1,merge(g,(geometry=merge(
                 g.geometry,(native_type="TrimmedCurve",)),)),
                 kernel.shapes[e].children)
@@ -256,6 +299,11 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
     for e in keys(efaces)
         haskey(vorder,e) || (vorder[e]=verts(e))
     end
+    deferred=Set{UInt64}()
+    line_src=Dict{UInt64,UInt64}()
+    for b in values(bsrc), e in vcat(b.S1,b.S2)
+        line_src[e]=b.src
+    end
     modified=Dict{UInt64,Bool}()
     for f in faces
         g=fmatch[f]
@@ -271,8 +319,15 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
         g=fmatch[f]; g===nothing && continue
         es=wedges[f]
         if !modified[f]
-            forder[f]=[only(e for e in es if ematch[e]==oe)
-                       for oe in old.fedges[g]]
+            fo=UInt64[]
+            for oe in old.fedges[g]
+                hit=UInt64[]
+                for e in es
+                    ematch[e]==oe && push!(hit,e)
+                end
+                push!(fo,only(hit))
+            end
+            forder[f]=fo
             continue
         end
         kept=UInt64[]
@@ -282,7 +337,19 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
         for oe in old.fedges[g], e in es
             ematch[e]==oe && unsplit(e) && !(e in kept) && push!(kept,e)
         end
-        elems=vcat(kept,[e for e in es if !(e in kept)])
+        if isempty(kept)
+            # every edge of the old face blended: the blends' tangent lines
+            # in the old face's order of the edges they replace; the walk
+            # starts where the face walk first reaches the face (below)
+            for oe in old.fedges[g], e in es
+                get(line_src,e,nothing)==oe && !(e in kept) && push!(kept,e)
+            end
+            push!(deferred,f)
+        end
+        elems=copy(kept)
+        for e in es
+            e in kept || push!(elems,e)
+        end
         forder[f]=_occ_xp_bfs(elems,e->vorder[e],e->verts(e))
     end
     for f in faces
@@ -292,12 +359,28 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
     # faces: breadth first from the first modified old face
     rank(f)=(g=fmatch[f]; g===nothing ? typemax(Int) :
              findfirst(==(g),old.faces))
-    cands=[f for f in faces if modified[f] && fmatch[f]!==nothing]
-    start=isempty(cands) ? first(faces) : cands[argmin(map(rank,cands))]
+    start=first(faces); best=typemax(Int)
+    for f in faces
+        (modified[f] && fmatch[f]!==nothing) || continue
+        rf=rank(f)
+        rf<best && (best=rf; start=f)
+    end
     fq=UInt64[start]; i=1
     while i<=length(fq)
         for e in forder[fq[i]], h in efaces[e]
-            h in fq || push!(fq,h)
+            h in fq && continue
+            push!(fq,h)
+            if h in deferred
+                es=forder[h]
+                k=findfirst(==(e),es)
+                if !(k===nothing || k==1)
+                    el=UInt64[e]
+                    for x in es
+                        x!=e && push!(el,x)
+                    end
+                    forder[h]=_occ_xp_bfs(el,x->vorder[x],x->verts(x))
+                end
+            end
         end
         i+=1
     end
@@ -328,10 +411,12 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
     for sh in kernel.shapes[vid].children
         g=kernel.shapes[sh].geometry
         hasproperty(g,:uses) || continue
-        uses=sort([(f,get(frev_new,f,r)) for (f,r) in g.uses],
-                  by=u->findfirst(==(u[1]),fq))
-        kernel.shapes[sh]=_ModelOCCShape(-2,(uses=uses,),
-            UInt64[u[1] for u in uses])
+        uses=Tuple{UInt64,Bool}[]
+        for (f,r) in g.uses
+            push!(uses,(f,get(frev_new,f,r)))
+        end
+        sort!(uses,by=u->findfirst(==(u[1]),fq))
+        kernel.shapes[sh]=_ModelOCCShape(-2,(uses=uses,),_occ_xp_use_ids(uses))
     end
     for f in faces
         f in oldset && continue
@@ -342,8 +427,7 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
         k=findfirst(u->u[1]==first(forder[f]),wg.uses)
         (k===nothing || k==1) && continue
         uses=vcat(wg.uses[k:end],wg.uses[1:k-1])
-        kernel.shapes[w]=_ModelOCCShape(-1,(uses=uses,),
-            UInt64[u[1] for u in uses])
+        kernel.shapes[w]=_ModelOCCShape(-1,(uses=uses,),_occ_xp_use_ids(uses))
     end
     return order
 end
@@ -377,7 +461,7 @@ function _occ_xp_orient!(kernel,old::_OCCExplorerSnapshot,faces,oldset,fmatch,
         else
             s=old.vpos[old.estart[oe]]
             vs=verts(e)
-            vs[argmin([_occ_modulus(_occ3_sub(pos(v),s)) for v in vs])]
+            _occ_xp_nearest(kernel,vs,s)
         end
         first(sh.children)==want && continue
         a,b=sh.children
@@ -390,7 +474,7 @@ function _occ_xp_orient!(kernel,old::_OCCExplorerSnapshot,faces,oldset,fmatch,
             hasproperty(wg,:uses) || continue
             any(u->u[1]==e,wg.uses) || continue
             kernel.shapes[w]=_ModelOCCShape(-1,
-                (uses=Tuple{UInt64,Bool}[(u,u==e ? !r : r) for (u,r) in wg.uses],),
+                (uses=_occ_xp_flip_use(wg.uses,e),),
                 kernel.shapes[w].children)
         end
     end
@@ -408,8 +492,7 @@ function _occ_xp_orient!(kernel,old::_OCCExplorerSnapshot,faces,oldset,fmatch,
         elseif haskey(bsrc,f) && !isempty(bsrc[f].S1) && !isempty(bsrc[f].S2)
             b=bsrc[f]
             s=old.vpos[old.estart[b.src]]
-            se=old.vpos[only(v for v in old.everts[b.src]
-                             if v!=old.estart[b.src])]
+            se=old.vpos[_occ_xp_other(old.everts[b.src],old.estart[b.src])]
             U=_occ_dir(_occ3_sub(se,s))
             foot(e)=(p=pos(first(verts(e)));
                      _occ3_sub(p,_occ3_scale(U,_dot3(_occ3_sub(p,s),U))))
@@ -418,6 +501,12 @@ function _occ_xp_orient!(kernel,old::_OCCExplorerSnapshot,faces,oldset,fmatch,
             X=U; Y=_occ_dir(_occ3_sub(B0,A0))
             axis=_occ_cross(X,Y)
             r=_dot3(axis,_occ3_sub(s,center))<0; rv=r
+        elseif _occ_xp_corner_face(kernel,efaces,f,fmatch)
+            # a chamfer's corner triangle keeps its frame; its traces follow
+            # the edges turned above
+            og=fg.geometry
+            center,axis,X,Y=og.center,og.axis,og.X,og.Y
+            rv=get(og,:reversed,false); r=nothing
         else
             continue
         end
@@ -436,7 +525,7 @@ function _occ_xp_orient!(kernel,old::_OCCExplorerSnapshot,faces,oldset,fmatch,
         newg=merge(fg.geometry,(center=center,axis=axis,X=X,Y=Y,reversed=rv,
                                 pcurves=pcurves,uvb=([umin,vmin],[umax,vmax])))
         kernel.shapes[f]=_ModelOCCShape(2,merge(fg,(geometry=newg,)),sh.children)
-        frev_new[f]=r
+        r===nothing || (frev_new[f]=r)
         for w in sh.children
             wg=kernel.shapes[w].geometry
             pts=_model_occ_wire_samples(id->kernel.shapes[id],wg.uses,caller)
@@ -446,9 +535,12 @@ function _occ_xp_orient!(kernel,old::_OCCExplorerSnapshot,faces,oldset,fmatch,
                 area+=_dot3(p,X)*_dot3(q,Y)-_dot3(q,X)*_dot3(p,Y)
             end
             area<0 || continue
-            uses=Tuple{UInt64,Bool}[(u,!r2) for (u,r2) in reverse(wg.uses)]
-            kernel.shapes[w]=_ModelOCCShape(-1,(uses=uses,),
-                UInt64[u[1] for u in uses])
+            uses=Tuple{UInt64,Bool}[]
+            for k in length(wg.uses):-1:1
+                u,r2=wg.uses[k]
+                push!(uses,(u,!r2))
+            end
+            kernel.shapes[w]=_ModelOCCShape(-1,(uses=uses,),_occ_xp_use_ids(uses))
         end
     end
     return frev_new
@@ -469,12 +561,97 @@ function _occ_explorer_box!(kernel,vid)
     end
     for f in faces
         us=kernel.shapes[kernel.shapes[f].children[1]].geometry.uses
-        kernel.explorer[f]=UInt64[us[j][1] for j in (1,4,3,2)]
+        kernel.explorer[f]=UInt64[us[1][1],us[4][1],us[3][1],us[2][1]]
         for (e,_) in us
             kernel.explorer[e]=reverse(kernel.shapes[e].children)
         end
     end
     return nothing
+end
+
+function _occ_xp_on_sphere(kernel,fs)
+    for h in fs
+        get(kernel.shapes[h].geometry.geometry,:occ,nothing)===:sphere &&
+            return true
+    end
+    return false
+end
+
+# A plane face the blend added that meets only other added faces (the corner
+# triangle of three chamfers).
+function _occ_xp_corner_face(kernel,efaces,f,fmatch)
+    fmatch[f]===nothing || return false
+    for w in kernel.shapes[f].children
+        g=kernel.shapes[w].geometry
+        hasproperty(g,:uses) || continue
+        for (e,_) in g.uses, h in efaces[e]
+            h==f && continue
+            fmatch[h]===nothing || return false
+        end
+    end
+    return true
+end
+
+# Whether `src` is the first of the blended edges (in request order) at the
+# old vertex `w` and three blended edges meet there.
+function _occ_xp_pivot(old::_OCCExplorerSnapshot,blended,src,w)
+    first=nothing; n=0
+    for e in blended
+        haskey(old.everts,e) || continue
+        w in old.everts[e] || continue
+        n+=1
+        first===nothing && (first=e)
+    end
+    return n==3 && first==src
+end
+
+# The shape ids of a wire's or shell's uses.
+function _occ_xp_use_ids(uses)
+    out=UInt64[]
+    for (u,_) in uses
+        push!(out,u)
+    end
+    return out
+end
+
+# The vertex of a two-vertex list that is not `v`.
+function _occ_xp_other(vs,v)
+    hit=UInt64[]
+    for w in vs
+        w!=v && push!(hit,w)
+    end
+    return only(hit)
+end
+
+# Whether the centroid of edge `e`'s vertices lies past the middle of the
+# blended edge from `s` along `dvec`.
+function _occ_xp_atmax(kernel,e,s,dvec)
+    vs=unique(kernel.shapes[e].children)
+    c=kernel.shapes[vs[1]].geometry.point
+    for k in 2:length(vs)
+        c=_occ3_add(c,kernel.shapes[vs[k]].geometry.point)
+    end
+    return _dot3(_occ3_sub(_occ3_scale(c,1/length(vs)),s),dvec)>
+        0.5*_dot3(dvec,dvec)
+end
+
+# The vertex of `vs` nearest `s` (the first on a tie).
+function _occ_xp_nearest(kernel,vs,s)
+    best=vs[1]; bd=Inf
+    for v in vs
+        d=_occ_modulus(_occ3_sub(kernel.shapes[v].geometry.point,s))
+        d<bd && (best=v; bd=d)
+    end
+    return best
+end
+
+# `uses` with the orientation of edge `e` flipped.
+function _occ_xp_flip_use(uses,e)
+    out=Tuple{UInt64,Bool}[]
+    for (u,r) in uses
+        push!(out,(u,u==e ? !r : r))
+    end
+    return out
 end
 
 _occ_xp_find(p,xs)=(i=findfirst(p,xs); i===nothing ? nothing : xs[i])

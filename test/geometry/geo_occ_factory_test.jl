@@ -174,9 +174,8 @@ end
         @test r.msg_error_count == 0
         @test !isempty(r.model.volumes)
 
-        # Corner blends are a documented unsupported constraint of the OCC
-        # endpoint: `OCC.fillet` reports "filleted edges share a vertex",
-        # which surfaces as "Could not fillet shapes".
+        # Every edge of a box: the corner spheres of `ChFi3d` (Gmsh 4.15.2
+        # fillets it without an error).
         msg = _occ_geo_error("""
             SetFactory("OpenCASCADE");
             Box(1) = {0, 0, 0, 1, 1, 1};
@@ -184,7 +183,7 @@ end
             f() = Unique(Boundary{ Surface{e()}; });
             out() = Fillet{1}{f()}{0.1};
             """)
-        @test occursin("Could not fillet shapes", msg)
+        @test !occursin("Could not fillet shapes", msg)
 
         # A single-edge chamfer reaches `OCC.chamfer`; curve 1 lies on
         # Surface 1, so Gmsh 4.15.2 chamfers it (7 surfaces, no error).
