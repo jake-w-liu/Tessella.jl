@@ -441,6 +441,7 @@ end
         "interfaces/ascent_gmsh_parity_test.jl",
         "geometry/occ_fillet_corner_test.jl",
         "meshing/gmsh_meshadapt_curve_grading_test.jl",
+        "geometry/occ_loft_circle_sections_test.jl",
     ), get(ENV, "TESSELLA_TEST_SHARD", ""))
         println("Testing ", path, "...")
         flush(stdout)

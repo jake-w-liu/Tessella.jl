@@ -475,6 +475,20 @@ function _model_occ_pcurve_measure_panels(pc,t0,t1)
             t=neg ? -knot : knot
             lo<t<hi && push!(cuts,t)
         end
+        # the GL8 rule is exact to degree 15; the second-moment integrands
+        # of a degree-p trace reach degree 3p-1 (a loft's degree-13 section)
+        sub=cld(3*Int(inner.spl2d[2]),15)
+        if sub>1
+            sort!(unique!(cuts))
+            fine=Float64[]
+            for k in 1:length(cuts)-1
+                a,b=cuts[k],cuts[k+1]
+                for j in 1:sub-1
+                    push!(fine,a+(b-a)*j/sub)
+                end
+            end
+            append!(cuts,fine)
+        end
     elseif hasproperty(inner,:brep_conversion2d)
         # the trace of an edge converted to a rational curve runs through
         # that curve's span-wise reparametrization, smooth only between its

@@ -132,11 +132,12 @@ function _loft_nc_elevate1(c::NURBS.NURBSCurve)
         H[dst+1]=Pw[base+1]
         for i in 1:p
             α=i/q
+            # Q_i = α·P_{i−1} + (1−α)·P_i
             a=Pw[base+i]; b=Pw[base+i+1]
-            H[dst+i+1]=(fma(α,b[1],fma(-α,a[1],a[1])),
-                        fma(α,b[2],fma(-α,a[2],a[2])),
-                        fma(α,b[3],fma(-α,a[3],a[3])),
-                        fma(α,b[4],fma(-α,a[4],a[4])))
+            H[dst+i+1]=(fma(α,a[1],fma(-α,b[1],b[1])),
+                        fma(α,a[2],fma(-α,b[2],b[2])),
+                        fma(α,a[3],fma(-α,b[3],b[3])),
+                        fma(α,a[4],fma(-α,b[4],b[4])))
         end
         s==nseg-1 && (H[dst+q+1]=Pw[base+p+1])
     end
@@ -260,6 +261,106 @@ function _loft_vparams(centers,parametrization,caller)
     total>0.0 || throw(ArgumentError(
         "$caller: through sections have coincident centers"))
     return v./total
+end
+
+# ChordLength over polynomial sections (`AppBlend_AppSurf`): the distance
+# between consecutive sections is the norm of the difference of their pole
+# vectors, sqrt(Σᵢ|Pᵢʲ − Pᵢʲ⁻¹|²) (raised to `power`, ½ for Centripetal).
+function _loft_vparams_poles(curves,power,caller)
+    v=Float64[0.0]
+    for j in 2:length(curves)
+        a=curves[j-1].controls; b=curves[j].controls
+        s=0.0
+        for i in eachindex(a), k in 1:3
+            s+=(b[i][k]-a[i][k])^2
+        end
+        push!(v,last(v)+sqrt(s)^power)
+    end
+    total=last(v)
+    total>0.0 || throw(ArgumentError(
+        "$caller: through sections coincide"))
+    return v./total
+end
+
+# Bernstein basis of degree n at s.
+function _loft_bernstein(n,s)
+    b=zeros(n+1)
+    for k in 0:n
+        b[k+1]=binomial(n,k)*s^k*(1-s)^(n-k)
+    end
+    return b
+end
+
+# The unit circle (cos 2πs, sin 2πs), s ∈ [0,1], as the degree-n Bézier
+# curve OpenCASCADE's skinning uses (measured on Gmsh 4.15.2's lofts: poles
+# equal to 1e-12): value and first derivative interpolated at both ends, the
+# remaining poles the L²([0,1]) projection. Returns the poles and the curve's
+# largest distance from the circle.
+function _loft_unit_circle_bezier(n)
+    # 32 panels of the 8-point Gauss rule: exact well past the integrands'
+    # degree
+    ts=Float64[]; ws=Float64[]
+    for p in 0:31, i in 1:4, sg in (-1.0,1.0)
+        h=1/64
+        push!(ts,(2p+1)*h+sg*h*_OCC_GL_T[i]); push!(ws,_OCC_GL_W[i]*h)
+    end
+    τ=_OCC_TWO_PI
+    Q=zeros(n+1,2)
+    Q[1,1]=1.0; Q[1,2]=0.0; Q[2,1]=1.0; Q[2,2]=τ/n
+    Q[n+1,1]=1.0; Q[n+1,2]=0.0; Q[n,1]=1.0; Q[n,2]=-τ/n
+    nf=n-3
+    if nf>0
+        A=zeros(length(ts),nf); R=zeros(length(ts),2)
+        for (r,s) in enumerate(ts)
+            b=_loft_bernstein(n,s); w=sqrt(ws[r])
+            for c in 1:nf
+                A[r,c]=w*b[c+2]
+            end
+            for c in 1:2
+                f=c==1 ? cos(τ*s) : sin(τ*s)
+                fx=b[1]*Q[1,c]+b[2]*Q[2,c]+b[n]*Q[n,c]+b[n+1]*Q[n+1,c]
+                R[r,c]=w*(f-fx)
+            end
+        end
+        X=A\R
+        for c in 1:2, i in 1:nf
+            Q[i+2,c]=X[i,c]
+        end
+    end
+    err=0.0
+    for i in 0:2000
+        s=i/2000; b=_loft_bernstein(n,s)
+        x=0.0; y=0.0
+        for k in 1:n+1
+            x+=b[k]*Q[k,1]; y+=b[k]*Q[k,2]
+        end
+        err=max(err,hypot(x-cos(τ*s),y-sin(τ*s)))
+    end
+    return Q,err
+end
+
+# A full circle edge as OpenCASCADE skins it: the lowest-degree polynomial
+# approximation (`_loft_unit_circle_bezier`, degree ≤ 14) within 9e-8 of the
+# circle, scaled onto the edge, in the edge's direction on [0,1]. The
+# tolerance fits every radius measured (1e-3 … 10: degrees 10 … 14);
+# `nothing` past degree 14 (OpenCASCADE splits the span there).
+function _loft_circle_poly(g)
+    C=g.center; r=g.r
+    P0=_occ_circle_point(g,g.t0)
+    X=_occ3_scale(_occ3_sub(P0,C),1.0/r)
+    Y=_occ_dir(_occ_circle_derivative(g,g.t0))
+    for n in 4:14
+        Q,err=_loft_unit_circle_bezier(n)
+        err*r<=9e-8 || continue
+        poles=NTuple{3,Float64}[]
+        for k in 1:n+1
+            push!(poles,_occ3_add(C,_occ3_add(_occ3_scale(X,r*Q[k,1]),
+                _occ3_scale(Y,r*Q[k,2]))))
+        end
+        knots=vcat(zeros(n+1),ones(n+1))
+        return NURBS.NURBSCurve(n,knots,poles,ones(n+1))
+    end
+    return nothing
 end
 
 # Interpolation knots for q-degree clamped interpolation at parameters vbar
@@ -473,8 +574,43 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
         centers[j]=(cx/cnt,cy/cnt,cz/cnt)
     end
 
+    # A smooth loft through full circles: OpenCASCADE replaces each circle by
+    # a non-rational polynomial approximation before skinning and measures
+    # the section parameters on those poles (`_loft_circle_poly`).
+    polys=NURBS.NURBSCurve[]
+    if !make_ruled && nsec>=3 && ne==1
+        for j in 1:nsec
+            eid,rev=uses_per_wire[j][1]
+            g=kernel.shapes[eid].geometry.geometry
+            get(g,:occ,nothing)===:circle &&
+                abs(g.t1-g.t0-_OCC_TWO_PI)<=1e-12 || break
+            pc=_loft_circle_poly(g)
+            pc===nothing && break
+            push!(polys,pc)
+        end
+        length(polys)==nsec || empty!(polys)
+        for j in eachindex(polys)
+            rev=uses_per_wire[j][1][2]
+            nets[j][1]=rev ? _loft_nc_reverse(polys[j]) : polys[j]
+            # the section edge keeps its circle's angle parameter t:
+            # ũ = (t − t0)/2π along the edge
+            g=kernel.shapes[uses_per_wire[j][1][1]].geometry.geometry
+            umaps[j][1]=rev ? (:lin,g.t1/_OCC_TWO_PI,-1/_OCC_TWO_PI) :
+                (:lin,-g.t0/_OCC_TWO_PI,1/_OCC_TWO_PI)
+        end
+    end
+
     # ── Stage 3: column unification + patches ──
-    vbar=_loft_vparams(centers,parametrization,caller)
+    vbar=if !isempty(polys) && parametrization!="IsoParametric"
+        col=NURBS.NURBSCurve[]
+        for j in 1:nsec
+            push!(col,nets[j][1])
+        end
+        _loft_vparams_poles(_loft_nc_unify(col),
+            parametrization=="Centripetal" ? 0.5 : 1.0,caller)
+    else
+        _loft_vparams(centers,parametrization,caller)
+    end
     qv=make_ruled ? 1 : min(3,nsec-1)
     if max_degree>0
         qv=min(qv,Int(max_degree))
@@ -624,6 +760,23 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
             for k in 1:ne
                 eid,_=uses_per_wire[j][k]
                 sh=kernel.shapes[eid]
+                if !isempty(polys)
+                    # the polynomial section, in the section edge's direction
+                    cg=sh.geometry.geometry
+                    pj=polys[j]
+                    kn=Float64[]
+                    for x in pj.knots
+                        push!(kn,cg.t0+x*(cg.t1-cg.t0))
+                    end
+                    cv=_ModelOCCNURBSCurve(:bspline,
+                        NURBS.NURBSCurve(pj.degree,kn,pj.controls,pj.weights))
+                    rec=(occ=:copied_curve,curve=cv,t0=cg.t0,t1=cg.t1,
+                         approx_of=cg)
+                    _model_occ_sweep_bind!(sw,1,sec_tags[(j,k)],
+                        sec_ids[(j,k)],_ModelOCCShape(1,(kind=:tensor_bspline,
+                            geometry=rec),copy(sh.children)))
+                    continue
+                end
                 _model_occ_sweep_bind!(sw,1,sec_tags[(j,k)],sec_ids[(j,k)],
                     _ModelOCCShape(1,merge(sh.geometry,(geometry=merge(
                         sh.geometry.geometry,(native_type="BSpline",)),)),
@@ -3715,6 +3868,9 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
                 "$caller: Curve[$et] is not an edge shared by two " *
                 "faces of Volume[$vt]"))
             eg=kernel.shapes[eid].geometry.geometry
+            # a loft's polynomial section stands for the circle it
+            # approximates (within 9e-8)
+            hasproperty(eg,:approx_of) && (eg=eg.approx_of)
             eocc=get(eg,:occ,nothing)
             # Parametric seams bound the same face twice — a periodic
             # parametrization line or a degenerate meridian arc, not a
