@@ -325,6 +325,9 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     "Geometry.MatchGeomAndMesh"=>0.0,
     # Gmsh skips an MSH 2.2 `$Periodic` section unless this is cleared.
     "Mesh.IgnorePeriodicity"=>1.0,
+    # Read by Gmsh's MED importer only (Tessella imports no MED files); kept
+    # so the callers that set it, such as GridapGmsh's GmshDiscreteModel, run.
+    "Mesh.MedImportGroupsOfNodes"=>0.0,
     "Geometry.MatchMeshScaleFactor"=>1.0,
     "Geometry.MatchMeshTolerance"=>1.0e-6,
     "Mesh.MeshOnlyEmpty"=>0.0,
@@ -1010,7 +1013,7 @@ function option(name::AbstractString, value::Real)
                        (i<0 || i>4) ? 0 : i))
         elseif key=="Mesh.RecombineMinimumQuality"
             # opt_mesh_recombine_minimum_quality stores the supplied double.
-        elseif key=="Mesh.IgnorePeriodicity"
+        elseif key in ("Mesh.IgnorePeriodicity","Mesh.MedImportGroupsOfNodes")
             # `opt_mesh_ignore_periodicity` stores `(int)val`.
             v=Float64(_geo_signed_gmsh_int_value(v,"API.option"))
         else
@@ -1746,12 +1749,21 @@ synchronize()=_synchronize_native_context()
 """Built-in geometry synchronization for the live model."""
 module geo
 using ...API: _synchronize_native_context,_add_native_geo_point,_add_native_geo_line,
-    _add_native_geo_curve_loop,_add_native_geo_plane_surface,_native_geo_sweep,
+    _add_native_geo_circle_arc,_add_native_geo_curve_loop,_add_native_geo_plane_surface,_native_geo_sweep,
     _native_geo_extrude_boundary_layer
 # Gmsh's `addPoint(x, y, z, meshSize=0., tag=-1)` order also works positionally.
 add_point(x,y,z,size=0.0,id=-1;meshSize=size,tag=id)=
     _add_native_geo_point(x,y,z;meshSize,tag)
 add_line(first,last,id=-1;tag=id)=_add_native_geo_line(first,last;tag)
+"""
+    add_circle_arc(startTag, centerTag, endTag, tag=-1, nx=0, ny=0, nz=0)
+
+Built-in `geo.addCircleArc`: the arc of `Circle(tag) = {start, center, end}`
+(at most π); a nonzero `(nx, ny, nz)` is the plane normal used when the three
+Points are collinear. Returns the Curve tag.
+"""
+add_circle_arc(first,center,last,id=-1,nx=0.0,ny=0.0,nz=0.0;tag=id)=
+    _add_native_geo_circle_arc(first,center,last;tag,normal=(nx,ny,nz))
 add_curve_loop(curves,id=-1;tag=id)=_add_native_geo_curve_loop(curves;tag)
 add_plane_surface(loops,id=-1;tag=id)=_add_native_geo_plane_surface(loops;tag)
 synchronize()=_synchronize_native_context()

@@ -73,6 +73,7 @@ include("interfaces/GeoUnrolled.jl") # .geo_unrolled (-0) serialization
 include("interfaces/API.jl")      # model/mesh/option façade
 include("interfaces/CLI.jl")      # command-line entry
 include("interfaces/GUI.jl")      # headless GUI state machine
+include("interfaces/GmshNames.jl") # Gmsh's Julia API names over API
 
 using .MeshTypes: Mesh, validate, mesh_crc, tet_signed_volume, boundary_faces,
                   _throw_simplex_validation
