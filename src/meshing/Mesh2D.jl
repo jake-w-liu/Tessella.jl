@@ -2120,7 +2120,7 @@ function refine!(T::Triangulation; min_angle_deg::Real=25.0, max_area::Real=Inf,
                 end
                 if ptin!=0 && gsizes!==nothing && isfinite(lc1) && lc1>0
                     _gmsh_surface_trace_children!(_gmsh_surface_trace,T,cavity,boundary,
-                        vid,gsizes.vsize,gsizes.vbgm,lc1,bg)
+                        vid,gsizes,lc1,bg)
                 end
                 ok = ptin!=0 &&
                      (gsizes===nothing || (isfinite(lc1) && lc1>0)) &&
@@ -2217,7 +2217,6 @@ function _refine_gmsh_queue!(T::Triangulation,queue::_GmshTriangleQueue,
         extend_boundary::Bool,nsteps::Int,return_vertex_numbers::Bool)
     newt=Int32[]
     workspace=(spoke=Dict{Int32,Tuple{Int32,Int32}}(),)
-    cavity_workspace=_GmshCavityWorkspace()
     for _ in 1:nsteps
         t,active_edge=_gmsh_queue_select!(queue,T,interior,skipped,gsizes,
                                           algorithm,extend_boundary)
@@ -2266,8 +2265,7 @@ function _refine_gmsh_queue!(T::Triangulation,queue::_GmshTriangleQueue,
                     stored_point_key=true
                 end
                 if circle_test(T,t,vid)
-                    cavity,boundary=_gmsh_delaunay_cavity(T,t,vid,trace,seed;
-                        workspace=cavity_workspace)
+                    cavity,boundary=_gmsh_delaunay_cavity(T,t,vid,trace,seed)
                     ptin=_cavity_container(T,cavity,cc;native_semantics=true,
                                            trace=trace)
                 else
@@ -2275,8 +2273,7 @@ function _refine_gmsh_queue!(T::Triangulation,queue::_GmshTriangleQueue,
                     if tc!=0 && tc<=length(interior) && interior[tc] &&
                        !_is_ghost_tri(T,tc)
                         ptin=tc
-                        cavity,boundary=_gmsh_delaunay_cavity(T,ptin,vid,trace,seed;
-                            workspace=cavity_workspace)
+                        cavity,boundary=_gmsh_delaunay_cavity(T,ptin,vid,trace,seed)
                     end
                 end
                 if ptin!=0
@@ -2294,7 +2291,7 @@ function _refine_gmsh_queue!(T::Triangulation,queue::_GmshTriangleQueue,
             end
             if ptin!=0 && isfinite(lc1) && lc1>0
                 _gmsh_surface_trace_children!(trace,T,cavity,boundary,
-                    vid,gsizes.vsize,gsizes.vbgm,lc1,bg)
+                    vid,gsizes,lc1,bg)
             end
             ok = ptin!=0 && isfinite(lc1) && lc1>0 &&
                  _gmsh_cavity_accept(T,cavity,boundary,cc,onmodel,
