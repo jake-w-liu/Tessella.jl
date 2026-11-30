@@ -9,14 +9,19 @@ function _periodic_uid_history_source(m,mesh::MixedMesh,class,caller)
     positions=Dict(uid=>Int32(row) for (row,uid) in enumerate(tags))
     length(positions)==length(tags) || throw(ArgumentError(
         "$caller: periodic history source repeats a live node UID"))
-    active=Set(key for key in keys(histories) if key[1]==2 && haskey(m.periodic,key))
+    # Declared CAD relations, and the relations `setPeriodic` gives discrete
+    # Surfaces (no CAD record; see `_model_periodic_discrete_declaration!`).
+    active=Set(key for (key,history) in histories if key[1]==2 &&
+        (haskey(m.periodic,key) || (history.affine!==nothing &&
+            !haskey(m.surfaces,key[2]) && haskey(m.discrete,key))))
     isempty(active) && return mesh,class
     links=Elements.MixedPeriodicLink[link for link in mesh.periodic_links
         if !((Int(link.dim),Int(link.slave_entity)) in active)]
     for key in sort!(collect(active))
         history=histories[key]
-        constraint=m.periodic[key]
-        constraint.master_entity==history.master && constraint.affine==history.affine ||
+        constraint=get(m.periodic,key,nothing)
+        constraint===nothing || constraint.master_entity==history.master &&
+            constraint.affine==history.affine ||
             throw(ArgumentError("$caller: periodic history changed its declared CAD relation"))
         isempty(history.primary) && continue
         slave=_periodic_surface_catalog(mesh,class,key[2],caller)

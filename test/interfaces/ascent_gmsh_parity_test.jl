@@ -326,4 +326,42 @@ end
     end
 end
 
+# ASCENT/test/test_gmsh_periodic_quotient.jl's paired tetrahedra: setPeriodic
+# between discrete Surfaces pairs the nodes they hold (Gmsh's setMeshMaster);
+# the pairs' order in Gmsh follows MVertex addresses, so they compare as sets.
+@testset "ASCENT: setPeriodic on discrete Surfaces" begin
+    gmsh = Tessella.gmsh
+    mktempdir() do directory
+        path = joinpath(directory, "paired.msh")
+        gmsh.initialize(["-noenv"])
+        try
+            gmsh.model.add("paired_tetrahedra")
+            gmsh.model.addDiscreteEntity(2, 1); gmsh.model.addDiscreteEntity(2, 2)
+            gmsh.model.addDiscreteEntity(3, 1, [1]); gmsh.model.addDiscreteEntity(3, 2, [2])
+            gmsh.model.mesh.addNodes(2, 1, [1, 2, 3], [0.0, 0, 0, 1, 0, 0, 0, 1, 0])
+            gmsh.model.mesh.addNodes(3, 1, [4], [0.0, 0, 1])
+            gmsh.model.mesh.addNodes(2, 2, [5, 6, 7], [2.0, 0, 0, 3, 0, 0, 2, 1, 0])
+            gmsh.model.mesh.addNodes(3, 2, [8], [2.0, 0, 1])
+            gmsh.model.mesh.addElementsByType(1, 2, [1], [1, 2, 3])
+            gmsh.model.mesh.addElementsByType(2, 2, [2], [5, 6, 7])
+            gmsh.model.mesh.addElementsByType(1, 4, [3], [1, 2, 3, 4])
+            gmsh.model.mesh.addElementsByType(2, 4, [4], [5, 6, 7, 8])
+            gmsh.model.addPhysicalGroup(3, [1, 2], 101)
+            gmsh.model.addPhysicalGroup(2, [1], 201)
+            gmsh.model.addPhysicalGroup(2, [2], 202)
+            affine = [1.0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+            gmsh.model.mesh.setPeriodic(2, [2], [1], affine)
+            master, slaves, masters, stored = gmsh.model.mesh.getPeriodicNodes(2, 2)
+            @test master == 1 && stored == affine
+            @test Set(zip(Int.(slaves), Int.(masters))) == Set([(5, 1), (6, 2), (7, 3)])
+            gmsh.option.setNumber("Mesh.MshFileVersion", 4.1)
+            gmsh.write(path)
+        finally
+            gmsh.finalize()
+        end
+        @test section(path, "Periodic") ==
+              "\$Periodic\n1\n2 2 1\n16 1 0 0 2 0 1 0 0 0 0 1 0 0 0 0 1\n3\n5 1\n6 2\n7 3\n\$EndPeriodic\n"
+    end
+end
+
 end # module

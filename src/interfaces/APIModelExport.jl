@@ -41,6 +41,33 @@ function _model_export_periodic(source,node_map,caller)
     return links
 end
 
+# `setPeriodic` between discrete Surfaces leaves only its node-pair history
+# (no CAD relation in `model.periodic`); Gmsh writes it as a `$Periodic` link.
+function _model_export_discrete_periodic!(links,model,node_tags)
+    histories=model.meshing.periodic_uid_history
+    isempty(histories) && return links
+    positions=nothing
+    for key in sort!(collect(keys(histories)))
+        history=histories[key]
+        key[1]==2 && history.affine!==nothing && !haskey(model.periodic,key) &&
+            !haskey(model.surfaces,key[2]) && haskey(model.discrete,key) || continue
+        any(link->Int(link.dim)==2 && Int(link.slave_entity)==key[2],links) && continue
+        positions===nothing &&
+            (positions=Dict(UInt64(uid)=>Int32(row) for (row,uid) in enumerate(node_tags)))
+        slaves=Int32[];masters=Int32[]
+        for pair in history.primary
+            pair.slave_live && pair.master_live || continue
+            s=get(positions,pair.slave,Int32(0));t=get(positions,pair.master,Int32(0))
+            s>0 && t>0 || continue
+            push!(slaves,s);push!(masters,t)
+        end
+        isempty(slaves) && continue
+        push!(links,Elements.MixedPeriodicLink(2,key[2],history.master,slaves,masters;
+            affine=history.affine))
+    end
+    return links
+end
+
 # Whether a physical selection still covers every cell and node of `complete`
 # (every cell owner is selected, and each node is referenced by a cell or has a
 # selected owner), so the MSH 4.1 projection is the mesh itself.
@@ -149,6 +176,7 @@ function _model_export_mesh(model,source,class,version,save_all,caller)
         cell_map=Int32[get(cell_positions,uid,0) for uid in source_tags.cells]
     end
     links=_model_export_periodic(source,node_map,caller)
+    _model_export_discrete_periodic!(links,model,metadata.external_node_tags)
     declared=Set((Int(link.dim),Int(link.slave_entity)) for link in links)
     for ((dim,slave),_) in model.periodic
         dim==3 && continue

@@ -158,17 +158,38 @@ function _model_periodic_surface_native_declaration(m,slave_entities,master_enti
         "$caller: Surface slave/master counts must agree and be nonempty"))
     length(unique(abs.(slaves)))==length(slaves) || throw(ArgumentError(
         "$caller: repeated Surface slave identity"))
-    _periodic_affine_input(affine,caller;name="affine transform")
+    _,_,stored=_periodic_affine_input(affine,caller;name="affine transform")
     _model_periodic_tolerance(atol,caller)
     staged=_model_mesh_transaction_copy(m)
     for (slave,master) in zip(slaves,masters)
         if abs(slave)==abs(master)
             _model_periodic_surface_reset!(staged,[abs(slave)],caller)
+        elseif _model_periodic_discrete_pair(staged,abs(slave),abs(master))
+            _model_periodic_discrete_declaration!(staged,abs(slave),abs(master),stored,caller)
         else
             set_periodic!(staged,2,[slave],[master],affine;atol,overwrite=true)
         end
     end
     return staged
+end
+
+# Discrete Surfaces (`addDiscreteEntity` + `addNodes`/`addElements`) have no
+# CAD relation to certify: Gmsh's `setMeshMaster` pairs the nodes the entities
+# already hold through the affine transform (`GEntity::updateCorrespondingVertices`).
+_model_periodic_discrete_pair(m,slave::Int,master::Int)=
+    !haskey(m.surfaces,slave) && !haskey(m.surfaces,master) &&
+    haskey(m.discrete,(2,slave)) && haskey(m.discrete,(2,master))
+
+function _model_periodic_discrete_declaration!(m,slave::Int,master::Int,
+        affine::NTuple{16,Float64},caller::AbstractString)
+    pairs=_model_periodic_uid_correspondence(
+        _model_periodic_uid_owned_vertices(m,slave,caller),
+        _model_periodic_uid_owned_vertices(m,master,caller),affine,caller)
+    histories=copy(m.meshing.periodic_uid_history)
+    histories[(2,slave)]=_ModelPeriodicUIDHistory(Int32(master),affine,pairs,
+        _ModelPeriodicUIDPair[])
+    m.meshing.periodic_uid_history=histories
+    return nothing
 end
 
 # This is the explicit declared-affine correspondence operation. It records
