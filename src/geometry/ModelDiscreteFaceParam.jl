@@ -820,7 +820,11 @@ end
 # solution lands in a local `uv[2]` that shadows the caller's `newPoint`
 # (discreteFace.cpp), so a successful intersection inserts the fast point
 # itself and a failed one inserts nothing. A degenerate seed cell keeps the
-# fast point.
+# fast point. The generic method's trailing Newton workspace is accepted and
+# unused, so the native insertion loop, which passes one, still dispatches here.
+Mesh2D._gmsh_frontal_surface_point(fast,lift::_DiscreteFaceLift,v1,v2,v3,d,
+                                   ::Mesh2D._GmshNewtonWorkspace)=
+    Mesh2D._gmsh_frontal_surface_point(fast,lift,v1,v2,v3,d)
 function Mesh2D._gmsh_frontal_surface_point(fast,lift::_DiscreteFaceLift,v1,v2,v3,d)
     middle=((v1[1]+v2[1])*0.5,(v1[2]+v2[2])*0.5,(v1[3]+v2[3])*0.5)
     edge=Mesh2D._gmsh_sub3(v2,v1)
