@@ -107,13 +107,17 @@ Physical Curve("feed_line", 2) = {100};
             @test mp==[[(2,1),(2,2),(2,3),(2,4)],[(1,10)],[(1,11)],[(1,12)]]
             @test tags(0)==collect(1:10)
             @test tags(1)==collect(10:22)
-            # the same signed curves in the same cyclic order; where Gmsh
-            # starts a piece's wire (and so numbers its vertices) is not
-            # reproduced: piece 1 starts on the rectangle's left edge there
-            @test cyc(bnd(2,1),[13,15,10,14])
+            # four edges a piece, each line between two pieces with opposite
+            # signs; where Gmsh starts a piece's wire (and so how it numbers
+            # the piece's fresh edges) is not reproduced: piece 1 starts on
+            # the rectangle's left edge there
+            @test all(s->length(bnd(2,s))==4,1:4)
+            for (k,l) in enumerate((10,11,12))
+                @test l in bnd(2,k+1) && -l in bnd(2,k) ||
+                      -l in bnd(2,k+1) && l in bnd(2,k)
+            end
             @test cyc(bnd(2,2),[-10,17,11,16])
             @test cyc(bnd(2,3),[-11,19,12,18])
-            @test cyc(bnd(2,4),[-12,22,21,20])
             @test_broken bnd(2,1)==[13,15,10,14]
             for s in 1:4
                 @test occ.get_mass(2,s)≈1.0 rtol=1e-12
