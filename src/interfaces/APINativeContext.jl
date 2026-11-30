@@ -42,6 +42,11 @@ function _add_native_geo_line(first,last;tag=-1)
         Model._native_geo_kernel_add_line!(_model_locked(),first,last,tag)
     end
 end
+function _add_native_geo_circle_arc(first,center,last;tag=-1,normal=nothing)
+    return lock(STATE_LOCK) do
+        Model._native_geo_kernel_add_circle_arc!(_model_locked(),first,center,last,tag,normal)
+    end
+end
 function _add_native_geo_curve_loop(curves;tag=-1)
     return lock(STATE_LOCK) do
         Model._native_geo_kernel_add_curve_loop!(_model_locked(),curves,tag)

@@ -224,6 +224,30 @@ function _native_geo_kernel_add_line!(m::GeoModel,first,last,tag)
     return assigned
 end
 
+# `geo.addCircleArc(start, center, end, tag=-1, nx=0, ny=0, nz=0)`: the record
+# the `.geo` `Circle(tag) = {start, center, end}` statement makes (see
+# `add_circle_arc!`), buffered like `addLine` until synchronization.
+function _native_geo_kernel_add_circle_arc!(m::GeoModel,first,center,last,tag,normal)
+    caller="API.model.geo.add_circle_arc"
+    ids=(_mesh_attr_positive_int(first,caller,"start tag"),
+         _mesh_attr_positive_int(center,caller,"center tag"),
+         _mesh_attr_positive_int(last,caller,"end tag"))
+    requested=_mesh_attr_positive_int(tag,caller,"tag")
+    kernel=m.meshing.native_geo_kernel
+    all(id->haskey(kernel.points,id),ids) ||
+        throw(ArgumentError("$caller: unknown built-in GEO Point"))
+    assigned=requested<0 ? kernel.curve_max+1 : requested
+    haskey(kernel.curves,assigned) && throw(ArgumentError(
+        "$caller: built-in GEO Curve[$assigned] already exists"))
+    n=_arc_stored_normal(normal,caller)
+    points=NTuple{3,Float64}[(kernel.points[id][1],kernel.points[id][2],kernel.points[id][3])
+        for id in ids]
+    _arc_geometry(points,:circle,n,assigned,caller)
+    kernel.curves[assigned]=_ModelNativeGeoCurve((ids[1],ids[3]),Int[ids...],:circle,(n=n,))
+    kernel.curve_max=max(kernel.curve_max,assigned)
+    return assigned
+end
+
 function _native_geo_kernel_add_curve_loop!(m::GeoModel,curves,tag)
     caller="API.model.geo.add_curve_loop"
     requested=_mesh_attr_positive_int(tag,caller,"tag")

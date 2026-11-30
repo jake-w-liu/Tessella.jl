@@ -236,4 +236,94 @@ end
     end
 end
 
+# ASCENT's own call sequence (ASCENT/test/test_fetd_3d.jl), verbatim, against
+# Gmsh's Julia module layout and names; then the calls GridapGmsh's
+# GmshDiscreteModel makes on the written file.
+@testset "ASCENT: Gmsh's Julia API names (Tessella.gmsh)" begin
+    gmsh = Tessella.gmsh
+    @test gmsh.isInitialized() == 0
+    mktempdir() do directory
+        mesh_path = joinpath(directory, "fetd_box.msh")
+        gmsh.initialize(["-noenv"])
+        @test gmsh.isInitialized() == 1
+        try
+            gmsh.option.setNumber("General.Terminal", 0)
+            gmsh.model.add("fetd_box")
+            geometry = gmsh.model.geo
+            p1 = geometry.addPoint(0, 0, 0, 0.35)
+            p2 = geometry.addPoint(1.0, 0, 0, 0.35)
+            p3 = geometry.addPoint(1.0, 0.8, 0, 0.35)
+            p4 = geometry.addPoint(0, 0.8, 0, 0.35)
+            l1 = geometry.addLine(p1, p2)
+            l2 = geometry.addLine(p2, p3)
+            l3 = geometry.addLine(p3, p4)
+            l4 = geometry.addLine(p4, p1)
+            loop = geometry.addCurveLoop([l1, l2, l3, l4])
+            base = geometry.addPlaneSurface([loop])
+            geometry.synchronize()
+            extrusion = geometry.extrude([(2, base)], 0, 0, 0.6)
+            geometry.synchronize()
+            @test collect(extrusion) == [(2, 26), (3, 1), (2, 13), (2, 17), (2, 21), (2, 25)]
+            volume = extrusion[2][2]
+            gmsh.model.addPhysicalGroup(3, [volume], 1)
+            gmsh.model.setPhysicalName(3, 1, "interior")
+            surfaces = [tag for (_, tag) in gmsh.model.getEntities(2)]
+            gmsh.model.addPhysicalGroup(2, surfaces, 2)
+            gmsh.model.setPhysicalName(2, 2, "wall")
+            gmsh.option.setNumber("Mesh.MeshSizeMax", 0.35)
+            gmsh.model.mesh.generate(3)
+            gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)
+            gmsh.write(mesh_path)
+        finally
+            gmsh.finalize()
+        end
+        @test gmsh.isInitialized() == 0
+        # GridapGmsh.GmshDiscreteModel(mshfile)
+        gmsh.initialize()
+        try
+            gmsh.option.setNumber("General.Terminal", 1)
+            gmsh.option.setNumber("Mesh.SaveAll", 1)
+            gmsh.option.setNumber("Mesh.MedImportGroupsOfNodes", 1)
+            gmsh.open(mesh_path)
+            gmsh.model.mesh.renumberNodes()
+            gmsh.model.mesh.renumberElements()
+            elemTypes, = gmsh.model.mesh.getElements()
+            @test sort(Int.(elemTypes)) == [2, 4]   # MSH2 keeps the Physical cells only
+            name, dim, order, numv, parv, nprimary = gmsh.model.mesh.getElementProperties(4)
+            @test (name, dim, order, numv, nprimary) == ("Tetrahedron 4", 3, 1, 4, 4)
+            nodeTags, coord, = gmsh.model.mesh.getNodes()
+            @test nodeTags == 1:length(nodeTags) && length(coord) == 3length(nodeTags)
+            types3, tags3, = gmsh.model.mesh.getElements(3)
+            if Sys.ARCH === :x86_64      # a planar, constant-size input
+                @test (length(nodeTags), length(tags3[1])) == (66, 154)
+            else
+                @test 55 <= length(nodeTags) <= 77
+            end
+            @test gmsh.model.getPhysicalGroups() == [(2, 2), (3, 1)]
+            @test gmsh.model.getEntitiesForPhysicalGroup(2, 2) == [1, 13, 17, 21, 25, 26]
+            @test gmsh.model.getPhysicalName(3, 1) == "interior"
+            tagMaster, slaves, = gmsh.model.mesh.getPeriodicNodes(2, 1)
+            @test tagMaster == 1 && isempty(slaves)
+        finally
+            gmsh.finalize()
+        end
+        # gmsh.model.geo.addCircleArc (ASCENT/test/test_curvilinear_tet.jl)
+        gmsh.initialize()
+        try
+            g = gmsh.model.geo
+            pc = g.addPoint(0, 0, 0, 0.5); p1 = g.addPoint(1, 0, 0, 0.5)
+            p2 = g.addPoint(0, 1, 0, 0.5)
+            arc = g.addCircleArc(p1, pc, p2)
+            g.synchronize()
+            @test arc == 1
+            @test isapprox(collect(gmsh.model.getValue(1, arc, [0.5])),
+                           [sqrt(0.5), sqrt(0.5), 0.0]; atol = 1e-12)
+            gmsh.model.mesh.generate(1)
+            @test length(gmsh.model.mesh.getNodes(1, arc)[1]) == 3
+        finally
+            gmsh.finalize()
+        end
+    end
+end
+
 end # module
