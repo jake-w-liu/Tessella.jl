@@ -128,4 +128,64 @@ const DUPLICATE_MSH2 = """
     end
 end
 
+# A surface in Physical groups 14 and 12, curve 2 in groups 9 and 3.
+const TWO_GROUPS_GEO = """
+Point(1)={0,0,0,2}; Point(2)={1,0,0,2}; Point(3)={1,1,0,2}; Point(4)={0,1,0,2};
+Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+Physical Surface("outer",14)={1};
+Physical Surface("ground",12)={1};
+Physical Curve("c9",9)={1,2};
+Physical Curve("c3",3)={2,3};
+"""
+
+# `gmsh -2 two_groups.geo -format msh2`: one record per cell and group, groups
+# in ascending tag order, records numbered consecutively.
+const TWO_GROUPS_ELEMENTS = """
+\$Elements
+12
+1 1 2 9 1 1 2
+2 1 2 3 2 2 3
+3 1 2 9 2 2 3
+4 1 2 3 3 3 4
+5 2 2 12 1 1 2 5
+6 2 2 14 1 1 2 5
+7 2 2 12 1 4 1 5
+8 2 2 14 1 4 1 5
+9 2 2 12 1 2 3 5
+10 2 2 14 1 2 3 5
+11 2 2 12 1 3 4 5
+12 2 2 14 1 3 4 5
+\$EndElements
+"""
+
+function cli(args...)
+    redirect_stdio(stdout = devnull, stderr = devnull) do
+        Tessella.CLI.main(String[string(a) for a in args])
+    end
+end
+
+function section(path, name)
+    text = replace(read(path, String), "\r\n" => "\n")
+    i = findfirst("\$" * name * "\n", text)
+    j = findfirst("\$End" * name * "\n", text)
+    return text[first(i):last(j)]
+end
+
+@testset "ASCENT: MSH 2.2 output writes a cell once per Physical group" begin
+    mktempdir() do dir
+        geo = joinpath(dir, "two_groups.geo")
+        write(geo, TWO_GROUPS_GEO)
+        out = joinpath(dir, "two_groups.msh")
+        cli("-2", geo, "-format", "msh2", "-o", out)
+        @test section(out, "Elements") == TWO_GROUPS_ELEMENTS
+        # and reads back with both groups on each entity
+        opened(read(out, String)) do
+            @test [(d, t, API.model.get_entities_for_physical_group(d, t))
+                   for (d, t) in API.model.get_physical_groups()] ==
+                  [(1, 3, [2, 3]), (1, 9, [1, 2]), (2, 12, [1]), (2, 14, [1])]
+        end
+    end
+end
+
 end # module
