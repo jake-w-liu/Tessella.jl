@@ -903,8 +903,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
     initial=nothing
     if occ_chart
         T,inside,initial=_gmsh_native_ruled_initial(source,tag,
-            _GmshOCCFirstForm(occ_geometry))
-    else
+            _GmshOCCFirstForm(occ_geometry))    else
         T=_gmsh_native_surface_initial(source,tag;cleanup_faces=algorithm==3)
     end
     curve_chains=_gmsh_native_surface_curve_chains(source)

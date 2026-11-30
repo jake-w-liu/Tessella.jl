@@ -1076,7 +1076,7 @@ function _tri_topology(tris::AbstractMatrix{<:Integer},
     sort!(vertex_tris;alg=QuickSort)
     endpoints=NTuple{2,Int32}[] # (link vertex, local link-edge id)
     parent=Int32[];i=1
-    trilist=Int32[];seen=Int32[]
+    trilist=Int32[]
     while i<=n3
         j=i+1
         @inbounds while j<=n3&&vertex_tris[j][1]==vertex_tris[i][1];j+=1;end
@@ -1089,7 +1089,7 @@ function _tri_topology(tris::AbstractMatrix{<:Integer},
         else
             # Partition the star by part: each owner must form an
             # independent manifold link (path or cycle).
-            empty!(seen)
+            seen=Int32[]
             @inbounds for k in i:j-1
                 o=Int32(owners[vertex_tris[k][2]])
                 o in seen||push!(seen,o)
