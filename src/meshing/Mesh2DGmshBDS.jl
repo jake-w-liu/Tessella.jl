@@ -341,6 +341,14 @@ function _gmsh_bds_build(p,ids::AbstractVector{<:Integer},
     return m
 end
 
+# Four point numbers in ascending order, as a tuple (no vector per edge).
+function _gmsh_bds_sorted4(a::Int,b::Int,c::Int,d::Int)
+    a>b && ((a,b)=(b,a)); c>d && ((c,d)=(d,c))
+    a>c && ((a,c)=(c,a)); b>d && ((b,d)=(d,b))
+    b>c && ((b,c)=(c,b))
+    return (a,b,c,d)
+end
+
 # `delaunayizeBDS`; returns the swaps made, as (p1, p2, op0, op1).
 function _gmsh_bds_delaunayize!(m::_GmshBDS,ground::G) where {G}
     examined=Set{NTuple{4,Int}}()
@@ -356,7 +364,7 @@ function _gmsh_bds_delaunayize!(m::_GmshBDS,ground::G) where {G}
             p1=m.edge_p1[e];p2=m.edge_p2[e]
             op0=_gmsh_bds_opposite(m,faces[1],p1,p2)
             op1=_gmsh_bds_opposite(m,faces[2],p1,p2)
-            quad=Tuple(sort!(Int[m.id[p1],m.id[p2],m.id[op0],m.id[op1]]))
+            quad=_gmsh_bds_sorted4(m.id[p1],m.id[p2],m.id[op0],m.id[op1])
             quad in examined && continue
             push!(examined,quad)
             metric=ground(0.5*(m.u[p1]+m.u[p2]),0.5*(m.v[p1]+m.v[p2]))

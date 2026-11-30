@@ -233,6 +233,22 @@ function _gmsh_native_periodic_admitted(m::GeoModel,tag::Int,algorithm)
     return true
 end
 
+# `trueBoundary`'s 300 samples of Curve `c` on one side of the face, as
+# consecutive segment pairs. A function barrier: the face record arrives
+# untyped, and every sample's parameter pair was boxed.
+function _gmsh_periodic_true_boundary!(domain,m::GeoModel,geometry,c::Int,
+                                       r0::Float64,r1::Float64,side::Int,lc,caller)
+    previous=(0.0,0.0)
+    for k in 0:299
+        t=Float64(k)/299.0
+        point=_occ_edge_reparam_on_face(m,geometry,c,r0+(r1-r0)*t,side,lc,caller)
+        p=(Float64(point[1]),Float64(point[2]))
+        k>0 && (push!(domain,previous);push!(domain,p))
+        previous=p
+    end
+    return nothing
+end
+
 # The parameters `getAllParameters` lists for node `row` when it lies on a
 # seam (both sides), or none.
 function _gmsh_periodic_alternates(m::GeoModel,tag::Int,geometry,nodes,row,lc,caller)
@@ -502,13 +518,7 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
         rec=m.curve_geometry[c]
         r0=Float64(rec.t0);r1=Float64(rec.t1)
         for side in (_gmsh_periodic_seam(geometry,c) ? (0,1) : (0,))
-            previous=(0.0,0.0)
-            for k in 0:299
-                t=Float64(k)/299.0
-                point=_occ_edge_reparam_on_face(m,geometry,c,r0+(r1-r0)*t,side,lc,caller)
-                k>0 && (push!(domain,previous);push!(domain,point))
-                previous=point
-            end
+            _gmsh_periodic_true_boundary!(domain,m,geometry,c,r0,r1,side,lc,caller)
         end
     end
     far=(hi[1]+(hi[1]-lo[1]),hi[2]+(hi[2]-lo[2]))
@@ -574,6 +584,9 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
     parameters=Vector{Union{Nothing,Vector{Float64}}}(undef,N)
     tags=Vector{UInt64}(undef,N);retained=falses(N)
     alternates=Vector{Vector{NTuple{2,Float64}}}(undef,N)
+    # Interior nodes have no seam copy; they share one empty list (the lists
+    # are only read, by `_native_smoothing_neighbor`).
+    no_alternates=NTuple{2,Float64}[]
     for (k,row) in enumerate(rows)
         if row<=n
             node=bds_node[row]
@@ -588,7 +601,7 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
             physical[:,k].=trace.world[row]
             owners[k]=(2,Int32(tag));parameters[k]=[T.x[row],T.y[row]]
             tags[k]=labels[row]
-            alternates[k]=NTuple{2,Float64}[]
+            alternates[k]=no_alternates
         end
     end
     cells_matrix=Matrix{Int32}(undef,3,length(triangles))

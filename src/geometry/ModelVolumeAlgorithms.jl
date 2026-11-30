@@ -156,7 +156,10 @@ function _model_algorithm_bounded_size(background::_ModelAlgorithmBackgroundSize
     return value*options.lc_factor
 end
 
-function (background::_ModelAlgorithmBackgroundSize)(x,y,z)
+# Declared Float64: the field and callback arms below are inferred `Any`, and
+# without the declaration the constant fast path returned a boxed Float64 —
+# one heap object per inserted surface point.
+function (background::_ModelAlgorithmBackgroundSize)(x,y,z)::Float64
     m=background.model
     options=background.options
     dimension=background.dimension;tag=background.tag
