@@ -91,11 +91,32 @@ function _model_native_optimize_volume(mesh,options,births,input,faces,edges,cal
             product=_netgen_optimize_tetrahedra(mesh;movable=movement,
                 element_numbers=numbers,element_high_water=high_water,
                 embedded_faces=faces,embedded_edges=edges)
+            # NETGEN replaces the Region's vertices: the rows that stay keep
+            # their role and number, new rows are movable and take new numbers.
+            rows=product.rows
+            moved=falses(length(rows))
+            for i in eachindex(rows)
+                moved[i]=rows[i]==0 || movement[rows[i]]
+            end
+            movement=moved
             mesh=product.mesh
             if receipt!==nothing
                 receipt.cell_source=mesh
                 receipt.element_tags=product.element_numbers
                 receipt.element_high_water=product.element_high_water
+                old=receipt.node_tags
+                if all(r->r<=length(old),rows)
+                    tags=Vector{UInt64}(undef,length(rows))
+                    for i in eachindex(rows)
+                        if rows[i]==0
+                            receipt.node_high_water+=UInt64(1)
+                            tags[i]=receipt.node_high_water
+                        else
+                            tags[i]=old[rows[i]]
+                        end
+                    end
+                    receipt.node_tags=tags
+                end
             end
         end
     end
