@@ -1,0 +1,48 @@
+# A smooth loft through three circles (t19.geo's ThruSections(1)).
+# OpenCASCADE skins non-rational polynomial approximations of the circles
+# (value and tangent kept at the seam, the rest the L² projection, the
+# lowest degree within 9e-8: 13, 12, 12 here, elevated to 13) and measures
+# the section parameters on their poles (0.51625826 for the middle one).
+# Counts, types and masses are Gmsh 4.15.2's.
+module OCCLoftCircleSectionsTest
+
+using Test, Tessella
+const A = Tessella.API
+
+@testset "loft through three circles" begin
+    A.initialize(); A.option("General.Terminal", 0)
+    m = A.model; o = m.occ
+    try
+        o.add_circle(0, 0, 0, 0.5; tag=1); o.add_curve_loop([1]; tag=1)
+        o.add_circle(0.1, 0.05, 1, 0.1; tag=2); o.add_curve_loop([2]; tag=2)
+        o.add_circle(-0.1, -0.1, 2, 0.3; tag=3); o.add_curve_loop([3]; tag=3)
+        o.add_thru_sections([1, 2, 3]; tag=1)
+        o.synchronize()
+        @test [length(m.get_entities(d)) for d in 0:3] == [3, 6, 3, 1]
+        ctypes = ["Circle", "Circle", "Circle", "BSpline", "BSpline", "BSpline"]
+        for t in 1:6
+            @test m.get_type(1, t) == ctypes[t]
+        end
+        @test m.get_type(2, 1) == "BSpline surface"
+        @test m.get_type(2, 2) == "Plane" && m.get_type(2, 3) == "Plane"
+        # the end sections are the polynomial curves, 1.2e-9 shorter than
+        # the circles
+        @test isapprox(o.get_mass(1, 4), 3.141592649804398; rtol=1e-12)
+        @test isapprox(o.get_mass(1, 6), 1.884955587352743; rtol=1e-12)
+        # the seam (Gmsh's curve length quadrature is 7e-10 off)
+        @test isapprox(o.get_mass(1, 5), 2.06659636155319; rtol=2e-9)
+        @test isapprox(o.get_mass(2, 1), 2.774081721132511; rtol=1e-12)
+        @test isapprox(o.get_mass(2, 2), 0.7853981615047467; rtol=1e-12)
+        @test isapprox(o.get_mass(2, 3), 0.2827433373827044; rtol=1e-12)
+        # Gmsh reports 0.31883571699987967; the divergence integral of its
+        # own surfaces (sampled through the Python API) is 0.318835718416,
+        # Tessella's value: OpenCASCADE's GProp volume is 4.5e-9 off
+        V = o.get_mass(3, 1)
+        @test isapprox(V, 0.31883571699987967; rtol=1e-8)
+        @test_broken isapprox(V, 0.31883571699987967; rtol=1e-10)
+    finally
+        A.finalize()
+    end
+end
+
+end
