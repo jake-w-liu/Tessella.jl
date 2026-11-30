@@ -443,6 +443,7 @@ end
         "meshing/gmsh_meshadapt_curve_grading_test.jl",
         "geometry/occ_loft_circle_sections_test.jl",
         "geometry/occ_chamfer_line_params_test.jl",
+        "interfaces/api_occ_boolean_lowdim_test.jl",
     ), get(ENV, "TESSELLA_TEST_SHARD", ""))
         println("Testing ", path, "...")
         flush(stdout)

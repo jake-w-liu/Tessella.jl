@@ -1,0 +1,1490 @@
+# OCC Boolean fragments with curve and point operands —
+# `BooleanFragments{ Volume{..}; Surface{..}; }{ Curve{..}; Point{..}; }`
+# and `gmsh.model.occ.fragment` with (1,·)/(0,·) dim-tags, the way ASCENT
+# embeds its port probe lines.
+#
+# The volumes and surfaces fragment first, through the dimension-2/3 paths of
+# `_model_occ_boolean`. The curves and points then go into that result in a
+# scratch model, as OpenCASCADE's General Fuse puts them:
+#   - a point on a vertex is that vertex, on an edge it splits the edge, on a
+#     face it becomes an internal vertex of the face, inside a solid an
+#     internal vertex of the solid;
+#   - a curve splits where it crosses an edge, another curve or a face, and
+#     each piece lies in a face (an internal edge, or two faces when it runs
+#     from boundary to boundary and separates them), inside a solid (an
+#     internal edge of the solid) or nowhere (a free edge).
+# Numbering follows `OCC_Internals::booleanOperator` with preserved numbering,
+# as Gmsh 4.15.2 shows it: an entity the operation leaves alone keeps its tag;
+# a modified volume or surface rebinds 1:1 at its own tag while its sub-shapes
+# are unbound and numbered afresh; a curve lying in a face of a solid, or
+# becoming a face boundary, is rebound 1:1 and its vertices are numbered in
+# the last sweep; a split curve is replaced by fresh pieces. Fresh tags follow
+# `_multiBind`: solids (recursively), free faces, then edges in operand order,
+# then vertices.
+#
+# Not covered (they raise): a curve overlapping an existing edge, a face cut
+# by more than one separating chain or along a hole wire, a non-planar face
+# split, operations other than fragments, an explicit tag, operands kept
+# without `Delete`. With more than one volume or surface operand the
+# dimension-2/3 fragment binds its result before the curves go in, so its
+# fresh tags can differ from Gmsh's single pass (the entities are the same).
+
+const _LD_TOL=1e-7          # Precision::Confusion
+# `pub.desired` key that makes wires number an edge's vertices from the
+# start of its use (republished kernel faces)
+const _LD_USE_ORDER=(-9,0)
+
+# One curve operand: its pieces in parameter order and its disposition
+# (:kept, :rebind = replaced 1:1 at its tag, :split).
+mutable struct _LDCurve
+    tag::Int
+    pieces::Vector{Int}
+    status::Symbol
+end
+
+function _model_occ_boolean_lowdim(m::GeoModel,op::Symbol,odt,tdt,requested,
+                                   removeObject,removeTool,caller;
+                                   msg_out::Union{Nothing,AbstractVector{String}}=
+                                   nothing)
+    op===:fragments || throw(ErrorException("$caller: an OCC Boolean " *
+        "$(op) with curve or point operands is not yet supported " *
+        "(BooleanFragments only)"))
+    requested>0 && throw(ErrorException("$caller: an explicit tag on an OCC " *
+        "Boolean of curves or points is not yet supported"))
+    (removeObject && removeTool) || throw(ErrorException("$caller: an OCC " *
+        "Boolean of curves or points without Delete is not yet supported"))
+    hi_o=Tuple{Int,Int}[];hi_t=Tuple{Int,Int}[];lo=Tuple{Int,Int}[]
+    for e in odt
+        first(e)>=2 ? push!(hi_o,(Int(first(e)),Int(last(e)))) :
+                      push!(lo,(Int(first(e)),Int(last(e))))
+    end
+    for e in tdt
+        first(e)>=2 ? push!(hi_t,(Int(first(e)),Int(last(e)))) :
+                      push!(lo,(Int(first(e)),Int(last(e))))
+    end
+    in_dt=Tuple{Int,Int}[]
+    for e in Iterators.flatten((odt,tdt))
+        push!(in_dt,(Int(first(e)),Int(last(e))))
+    end
+    hosts=Tuple{Int,Int}[]
+    maps_hi=Dict{Tuple{Int,Int},Vector{Tuple{Int,Int}}}()
+    # shapes of the volume and surface operands before their fragment: a
+    # host bound to another shape afterwards was rebuilt by it, and Gmsh's
+    # single pass numbers it with the curves' result
+    kernel=m.occ_kernel
+    pre=Set{UInt64}()
+    for e in Iterators.flatten((hi_o,hi_t))
+        push!(pre,kernel.bindings[e])
+    end
+    if length(hi_o)+length(hi_t)>=2
+        objs=isempty(hi_o) ? hi_t : hi_o
+        tls=isempty(hi_o) ? Tuple{Int,Int}[] : hi_t
+        outA,mapA=_model_occ_boolean(m,:fragments,objs,tls,-1,true,true,
+                                     caller;msg_out=msg_out)
+        allhi=vcat(objs,tls)
+        for k in eachindex(allhi)
+            maps_hi[allhi[k]]=Tuple{Int,Int}[(Int(first(x)),Int(last(x)))
+                                            for x in mapA[k]]
+        end
+        for x in outA
+            push!(hosts,(Int(first(x)),Int(last(x))))
+        end
+    else
+        for e in Iterators.flatten((hi_o,hi_t))
+            push!(hosts,e);maps_hi[e]=Tuple{Int,Int}[e]
+        end
+    end
+    rebuilt=Set{Tuple{Int,Int}}()
+    for e in hosts
+        id=get(kernel.bindings,e,nothing)
+        (id===nothing || id in pre) || push!(rebuilt,e)
+    end
+    return _model_occ_lowdim_embed!(m,hosts,lo,in_dt,maps_hi,rebuilt,
+                                    String(caller))
+end
+
+# ── scratch-model geometry ──────────────────────────────────────────────────
+
+_ld_dist(a::NTuple{3,Float64},b::NTuple{3,Float64})=sqrt(_sqdist(a,b))
+
+function _ld_curve_range(sm::GeoModel,c::Int)
+    g=get(sm.curve_geometry,c,nothing)
+    (g!==nothing && hasproperty(g,:t0)) && return Float64(g.t0),Float64(g.t1)
+    a,b=sm.curves[c]
+    return 0.0,_ld_dist(sm.points[a],sm.points[b])
+end
+
+_ld_curve_point(sm::GeoModel,c::Int,t::Float64,caller)=
+    _model_curve_point(sm,c,t,caller)
+
+# Parameter on curve `c` of its closest point to `q`, and the distance.
+function _ld_curve_param(sm::GeoModel,c::Int,q::NTuple{3,Float64},caller)
+    g=_occ_geometry_checked(sm,c,caller)
+    g===nothing && throw(ErrorException(
+        "$caller: Curve[$c] carries no OpenCASCADE geometry"))
+    proj=g.occ===:degenerate ? nothing : _occ_curve_project(sm,g,c,q,caller)
+    t,pt=proj===nothing ? _occ_curve_closest(sm,g,c,q,caller) : proj
+    return Float64(t),_ld_dist(q,pt)
+end
+
+# Axis-aligned box of a curve from samples, padded.
+function _ld_curve_box(sm::GeoModel,c::Int,pad::Float64,caller)
+    t0,t1=_ld_curve_range(sm,c)
+    lo=[Inf,Inf,Inf];hi=[-Inf,-Inf,-Inf]
+    kind=get(sm.curve_types,c,:line)
+    n=kind===:line ? 1 : 32
+    for i in 0:n
+        p=_ld_curve_point(sm,c,t0+(t1-t0)*i/n,caller)
+        for k in 1:3
+            lo[k]=min(lo[k],p[k]);hi[k]=max(hi[k],p[k])
+        end
+    end
+    # a circle arc between samples bulges by at most r(1-cos(π/n))
+    g=get(sm.curve_geometry,c,nothing)
+    bulge=(g!==nothing && hasproperty(g,:r)) ? Float64(g.r)*0.01 : 0.0
+    return (lo[1]-pad-bulge,lo[2]-pad-bulge,lo[3]-pad-bulge,
+            hi[1]+pad+bulge,hi[2]+pad+bulge,hi[3]+pad+bulge)
+end
+
+_ld_box_overlap(a,b)=a[1]<=b[4] && b[1]<=a[4] && a[2]<=b[5] && b[2]<=a[5] &&
+                     a[3]<=b[6] && b[3]<=a[6]
+_ld_in_box(b,q)=b[1]<=q[1]<=b[4] && b[2]<=q[2]<=b[5] && b[3]<=q[3]<=b[6]
+
+function _ld_face_box(sm::GeoModel,f::Int,pad::Float64,caller)
+    kind=get(sm.surface_types,f,:plane)
+    kind in (:plane,:cylinder) || return (-Inf,-Inf,-Inf,Inf,Inf,Inf)
+    lo=(Inf,Inf,Inf);hi=(-Inf,-Inf,-Inf)
+    for l in sm.surfaces[f], sc in sm.loops[l]
+        b=_ld_curve_box(sm,abs(sc),pad,caller)
+        lo=(min(lo[1],b[1]),min(lo[2],b[2]),min(lo[3],b[3]))
+        hi=(max(hi[1],b[4]),max(hi[2],b[5]),max(hi[3],b[6]))
+    end
+    return (lo[1],lo[2],lo[3],hi[1],hi[2],hi[3])
+end
+
+# :in when `q` lies on face `f` inside its trim, :on on its boundary, else
+# :off. Faces whose surface the projector does not take are never hit.
+function _ld_face_hit(sm::GeoModel,f::Int,q::NTuple{3,Float64},lc::Float64,
+                      tol::Float64)
+    g=get(sm.surface_geometry,f,nothing)
+    (g===nothing || !hasproperty(g,:occ)) && return :off
+    g.occ in (:plane,:cylinder,:sphere,:cone,:torus) || return :off
+    u,v=_occ_surface_hit_uv(g,q,lc)
+    _ld_dist(q,_occ_surface_point(g,u,v))<=tol || return :off
+    for l in sm.surfaces[f], sc in sm.loops[l]
+        first(_dist_curve_project(sm,abs(sc),q,lc,"_ld_face_hit"))<=tol^2 &&
+            return :on
+    end
+    g.occ===:plane && return _ld_plane_inside(sm,f,q) ? :in : :off
+    st=_occ_face_state(sm,f,g,(u,v),_OCC_CONFUSION)
+    return st===:in ? :in : st===:on ? :on : :off
+end
+
+# Point (on the plane of face `f`, off its wires) inside the face: the
+# sampled wire polygons projected on the plane's dominant axes.
+function _ld_plane_inside(sm::GeoModel,f::Int,q::NTuple{3,Float64})
+    loops=sm.surfaces[f]
+    n,_=_model_occ_boolean_wire_normal(sm,loops[1])
+    k=argmax((abs(n[1]),abs(n[2]),abs(n[3])))
+    pr=k==3 ? (1,2) : k==2 ? (1,3) : (2,3)
+    for (i,l) in enumerate(loops)
+        pts=_model_occ_boolean_wire_pts(sm,l)
+        px=Float64[p[pr[1]] for p in pts];py=Float64[p[pr[2]] for p in pts]
+        ins=_point_in_polygon(q[pr[1]],q[pr[2]],px,py,collect(1:length(pts)))
+        i==1 ? (ins || return false) : (ins && return false)
+    end
+    return true
+end
+
+# Point strictly inside volume `v` (the Boolean engine's ray classifier).
+function _ld_in_volume(cache::Dict{Int,Any},sm::GeoModel,v::Int,
+                       q::NTuple{3,Float64},caller)
+    sv=get!(()->_brep_extract(sm,v,caller),cache,v)
+    return _brep_point_in_solid(sv,q,_BREP_TOL,caller)===true
+end
+
+# Signed offset of `q` from the surface of face `f` along its normal (plane)
+# or the residual vector (other kinds), for crossing detection.
+function _ld_face_residual(g,q::NTuple{3,Float64},lc::Float64)
+    u,v=_occ_surface_hit_uv(g,q,lc)
+    p=_occ_surface_point(g,u,v)
+    return (q[1]-p[1],q[2]-p[2],q[3]-p[3])
+end
+
+# A vertex at `q`: an existing scratch point within the tolerance, else a
+# new one.
+function _ld_vertex!(sm::GeoModel,q::NTuple{3,Float64},tol::Float64)
+    best=0;bd=Inf
+    for (t,p) in sm.points
+        d=_ld_dist(p,q)
+        (d<=tol && (d<bd || (d==bd && t<best))) && (best=t;bd=d)
+    end
+    best!=0 && return best
+    t=max(maximum(keys(sm.points);init=0),sm.next_tag[1])+1
+    sm.next_tag[1]=t
+    sm.points[t]=q
+    return t
+end
+
+# Fresh scratch tags stay above every kernel tag (`next_tag` is seeded with
+# the kernel maxima), so a new scratch entity never reads as a bound shape.
+function _ld_new_curve_tag(sm::GeoModel)
+    t=max(maximum(keys(sm.curves);init=0),sm.next_tag[2])+1
+    sm.next_tag[2]=t
+    return t
+end
+function _ld_new_surface_tag(sm::GeoModel)
+    t=max(maximum(keys(sm.surfaces);init=0),sm.next_tag[3])+1
+    sm.next_tag[3]=t
+    return t
+end
+
+# Line record through two points.
+function _ld_line_record(pa::NTuple{3,Float64},pb::NTuple{3,Float64})
+    d=(pb[1]-pa[1],pb[2]-pa[2],pb[3]-pa[3])
+    L=sqrt(d[1]^2+d[2]^2+d[3]^2)
+    return (occ=:line,origin=pa,dir=(d[1]/L,d[2]/L,d[3]/L),t0=0.0,t1=L)
+end
+
+# Split curve `c` at the (parameter, vertex) cuts. Returns the pieces in
+# parameter order; `c` itself when there is no cut. Loops, face pcurves and
+# embedded lists that used `c` take the pieces.
+function _ld_split_curve!(sm::GeoModel,c::Int,cuts::Vector{Tuple{Float64,Int}},
+                          rebuild_lines::Bool)
+    isempty(cuts) && return Int[c]
+    sort!(cuts;by=first)
+    a,b=sm.curves[c]
+    t0,t1=_ld_curve_range(sm,c)
+    verts=Int[a];pars=Float64[t0]
+    for (t,v) in cuts
+        (v==verts[end]) && continue
+        push!(verts,v);push!(pars,t)
+    end
+    push!(verts,b);push!(pars,t1)
+    rec=get(sm.curve_geometry,c,nothing)
+    kind=get(sm.curve_types,c,:line)
+    pieces=Int[]
+    for k in 1:length(verts)-1
+        verts[k]==verts[k+1] && a!=b && continue
+        nt=_ld_new_curve_tag(sm)
+        sm.curves[nt]=(verts[k],verts[k+1])
+        haskey(sm.curve_types,c) && (sm.curve_types[nt]=kind)
+        if rec!==nothing
+            sm.curve_geometry[nt]=(rebuild_lines && rec.occ===:line) ?
+                _ld_line_record(sm.points[verts[k]],sm.points[verts[k+1]]) :
+                merge(rec,(t0=pars[k],t1=pars[k+1]))
+        end
+        push!(pieces,nt)
+    end
+    # a closed edge's pieces run from its first cut (OpenCASCADE's pave
+    # blocks): the piece ending on the old vertex comes first
+    closed=a==b && length(pieces)>1
+    closed && (pieces=vcat(pieces[2:end],pieces[1:1]))
+    rseq=Int[-pieces[k] for k in length(pieces):-1:1]
+    closed && (rseq=vcat(rseq[end:end],rseq[1:end-1]))
+    for (l,seq) in sm.loops
+        any(x->abs(x)==c,seq) || continue
+        out=Int[]
+        for x in seq
+            if x==c
+                append!(out,pieces)
+            elseif x==-c
+                append!(out,rseq)
+            else
+                push!(out,x)
+            end
+        end
+        # a wire that started on the reversed edge starts on its first piece
+        if seq[1]==-c && length(pieces)>1 && !closed
+            k=findfirst(==(-pieces[1]),out)
+            out=vcat(out[k:end],out[1:k-1])
+        end
+        sm.loops[l]=out
+    end
+    for (s,g) in collect(sm.surface_geometry)
+        (hasproperty(g,:pcurves) && haskey(g.pcurves,c)) || continue
+        pcs=copy(g.pcurves)
+        entry=pcs[c];delete!(pcs,c)
+        for p in pieces
+            pcs[p]=entry
+        end
+        sm.surface_geometry[s]=merge(g,(pcurves=pcs,))
+    end
+    for (key,lst) in sm.embeds
+        k=findfirst(==((1,c)),lst)
+        k===nothing && continue
+        deleteat!(lst,k)
+        for p in pieces
+            push!(lst,(1,p))
+        end
+    end
+    delete!(sm.curves,c);delete!(sm.curve_geometry,c);delete!(sm.curve_types,c)
+    return pieces
+end
+
+# Golden-section minimum of the distance from curve `c` at parameter t to
+# curve `e`, on [ta,tb].
+function _ld_refine_crossing(sm::GeoModel,c::Int,e::Int,ta::Float64,tb::Float64,
+                             lc::Float64,caller)
+    f(t)=sqrt(first(_dist_curve_project(sm,e,_ld_curve_point(sm,c,t,caller),
+                                        lc,caller)))
+    gr=(sqrt(5.0)-1)/2
+    x1=tb-gr*(tb-ta);x2=ta+gr*(tb-ta)
+    f1=f(x1);f2=f(x2)
+    for _ in 1:80
+        if f1<f2
+            tb=x2;x2=x1;f2=f1;x1=tb-gr*(tb-ta);f1=f(x1)
+        else
+            ta=x1;x1=x2;f1=f2;x2=ta+gr*(tb-ta);f2=f(x2)
+        end
+        abs(tb-ta)<=1e-15*max(1.0,abs(ta)) && break
+    end
+    t=(ta+tb)/2
+    return t,f(t)
+end
+
+# Points where curve `c` comes within the tolerance of curve `e` away from
+# their ends: (parameter on c, point on e). Raises on an overlap.
+function _ld_curve_crossings(sm::GeoModel,c::Int,e::Int,lc::Float64,
+                             tol::Float64,caller)
+    out=Tuple{Float64,NTuple{3,Float64}}[]
+    t0,t1=_ld_curve_range(sm,c)
+    K=64
+    ts=Float64[t0+(t1-t0)*i/K for i in 0:K]
+    ds=Float64[]
+    for t in ts
+        push!(ds,sqrt(first(_dist_curve_project(sm,e,
+            _ld_curve_point(sm,c,t,caller),lc,caller))))
+    end
+    count(<=(tol),ds)>=3 && throw(ErrorException("$caller: a curve " *
+        "overlapping Curve[$e] in a Boolean of curves is not yet supported"))
+    h=_ld_dist(_ld_curve_point(sm,c,ts[1],caller),
+               _ld_curve_point(sm,c,ts[2],caller))
+    ca,cb=sm.curves[c];ea,eb=sm.curves[e]
+    for i in 2:K
+        (ds[i]<=ds[i-1] && ds[i]<=ds[i+1] && ds[i]<=2h+tol) || continue
+        t,d=_ld_refine_crossing(sm,c,e,ts[i-1],ts[i+1],lc,caller)
+        d<=tol || continue
+        q=_ld_curve_point(sm,c,t,caller)
+        _,pe=_dist_curve_project(sm,e,q,lc,caller)
+        (_ld_dist(q,sm.points[ca])<=tol || _ld_dist(q,sm.points[cb])<=tol ||
+         _ld_dist(pe,sm.points[ea])<=tol || _ld_dist(pe,sm.points[eb])<=tol) &&
+            continue
+        any(x->_ld_dist(x[2],pe)<=tol,out) || push!(out,(t,pe))
+    end
+    return out
+end
+
+# Points where curve `c` pierces the surface of face `f` inside its trim.
+function _ld_face_piercings(sm::GeoModel,c::Int,f::Int,lc::Float64,
+                            tol::Float64,caller)
+    out=NTuple{3,Float64}[]
+    g=get(sm.surface_geometry,f,nothing)
+    (g===nothing || !hasproperty(g,:occ)) && return out
+    g.occ in (:plane,:cylinder,:sphere,:cone,:torus) || return out
+    t0,t1=_ld_curve_range(sm,c)
+    K=64
+    ts=Float64[t0+(t1-t0)*i/K for i in 0:K]
+    ws=NTuple{3,Float64}[]
+    for t in ts
+        push!(ws,_ld_face_residual(g,_ld_curve_point(sm,c,t,caller),lc))
+    end
+    nrm(w)=sqrt(w[1]^2+w[2]^2+w[3]^2)
+    all(w->nrm(w)<=tol,ws) && return out          # the curve lies in it
+    ca,cb=sm.curves[c]
+    roots=Float64[]
+    for i in 1:K
+        wa=ws[i];wb=ws[i+1]
+        if nrm(wb)<=tol && 1<i+1<=K
+            push!(roots,ts[i+1]);continue
+        end
+        (nrm(wa)<=tol || nrm(wb)<=tol) && continue
+        _dot3(wa,wb)<0 || continue
+        ta=ts[i];tb=ts[i+1]
+        for _ in 1:100
+            tm=(ta+tb)/2
+            wm=_ld_face_residual(g,_ld_curve_point(sm,c,tm,caller),lc)
+            _dot3(wm,wa)>0 ? (ta=tm) : (tb=tm)
+            abs(tb-ta)<=1e-16*max(1.0,abs(ta)) && break
+        end
+        push!(roots,(ta+tb)/2)
+    end
+    for t in roots
+        q=_ld_curve_point(sm,c,t,caller)
+        (_ld_dist(q,sm.points[ca])<=tol || _ld_dist(q,sm.points[cb])<=tol) &&
+            continue
+        _ld_face_hit(sm,f,q,lc,tol)===:in || continue
+        any(x->_ld_dist(x,q)<=tol,out) || push!(out,q)
+    end
+    return out
+end
+
+# lin2d pcurve of a line on a plane face.
+function _ld_plane_pcurve(g,rec)
+    c=g.center;X=g.X;Y=g.Y
+    o=(rec.origin[1]-c[1],rec.origin[2]-c[2],rec.origin[3]-c[3])
+    return (fwd=(lin2d=((_dot3(o,X),_dot3(o,Y)),
+                        (_dot3(rec.dir,X),_dot3(rec.dir,Y))),),rev=nothing)
+end
+
+function _ld_add_pcurves!(sm::GeoModel,f::Int,edges)
+    g=get(sm.surface_geometry,f,nothing)
+    (g!==nothing && hasproperty(g,:pcurves) && get(g,:occ,:none)===:plane) ||
+        return nothing
+    pcs=copy(g.pcurves)
+    for e in edges
+        haskey(pcs,e) && continue
+        rec=get(sm.curve_geometry,e,nothing)
+        (rec!==nothing && rec.occ===:line) || continue
+        pcs[e]=_ld_plane_pcurve(g,rec)
+    end
+    sm.surface_geometry[f]=merge(g,(pcurves=pcs,))
+    return nothing
+end
+
+# Signed edge sequence of the chain `path` (unsigned curve tags) from `u`.
+function _ld_orient_path(sm::GeoModel,path::Vector{Int},u::Int)
+    seq=Int[];cur=u;left=copy(path)
+    while !isempty(left)
+        k=findfirst(e->sm.curves[e][1]==cur || sm.curves[e][2]==cur,left)
+        k===nothing && return nothing
+        e=left[k];deleteat!(left,k)
+        a,b=sm.curves[e]
+        if a==cur
+            push!(seq,e);cur=b
+        else
+            push!(seq,-e);cur=a
+        end
+    end
+    return seq,cur
+end
+
+_ld_start(sm::GeoModel,x::Int)=x>0 ? sm.curves[x][1] : sm.curves[-x][2]
+
+# Split planar face `f` along the chain `path` that joins two vertices of its
+# outer wire. Returns the two new faces (scratch tags).
+function _ld_split_face!(sm::GeoModel,f::Int,path::Vector{Int},u::Int,w::Int,
+                         caller)
+    get(sm.surface_types,f,:plane)===:plane || throw(ErrorException(
+        "$caller: a curve splitting a non-planar Surface is not yet supported"))
+    loops=sm.surfaces[f]
+    L=sm.loops[loops[1]]
+    i=findfirst(x->_ld_start(sm,x)==u,L)
+    j=findfirst(x->_ld_start(sm,x)==w,L)
+    (i===nothing || j===nothing) && throw(ErrorException(
+        "$caller: a curve cutting a Surface along a hole wire is not yet " *
+        "supported"))
+    n=length(L)
+    arc(p,q)=begin
+        out=Int[];k=p
+        while true
+            push!(out,L[k]);k=mod1(k+1,n)
+            k==q && break
+        end
+        out
+    end
+    arc_uw=arc(i,j);arc_wu=arc(j,i)
+    r=_ld_orient_path(sm,path,u)
+    (r===nothing || r[2]!=w) && throw(ErrorException(
+        "$caller: a curve cutting a Surface in a chain that is not a simple " *
+        "path is not yet supported"))
+    p_uw=r[1]
+    p_wu=Int[-x for x in Iterators.reverse(p_uw)]
+    # the piece holding the wire's start comes first (`u` is reached first)
+    newloops=(vcat(arc_wu,p_uw),vcat(arc_uw,p_wu))
+    faces=Int[]
+    for nl in newloops
+        lt=_alloc_curve_loop_tag(sm,0,caller)
+        sm.loops[lt]=nl
+        ft=_ld_new_surface_tag(sm)
+        sm.surfaces[ft]=Int[lt]
+        haskey(sm.surface_types,f) && (sm.surface_types[ft]=sm.surface_types[f])
+        g=get(sm.surface_geometry,f,nothing)
+        if g!==nothing
+            if hasproperty(g,:pcurves)
+                keep=Set{Int}(abs(x) for x in nl)
+                pcs=Dict{Int,NamedTuple}()
+                for (k,v) in g.pcurves
+                    k in keep && (pcs[k]=v)
+                end
+                g=merge(g,(pcurves=pcs,))
+            end
+            sm.surface_geometry[ft]=g
+        end
+        _ld_add_pcurves!(sm,ft,path)
+        push!(faces,ft)
+    end
+    # holes go to the piece around them
+    for l in loops[2:end]
+        q=sm.points[_ld_start(sm,sm.loops[l][1])]
+        placed=false
+        for ft in faces
+            g=sm.surface_geometry[ft]
+            n2,_=_model_occ_boolean_wire_normal(sm,sm.surfaces[ft][1])
+            k=argmax((abs(n2[1]),abs(n2[2]),abs(n2[3])))
+            pr=k==3 ? (1,2) : k==2 ? (1,3) : (2,3)
+            poly=_model_occ_boolean_wire_pts(sm,sm.surfaces[ft][1])
+            px=Float64[p[pr[1]] for p in poly];py=Float64[p[pr[2]] for p in poly]
+            if _point_in_polygon(q[pr[1]],q[pr[2]],px,py,collect(1:length(poly)))
+                push!(sm.surfaces[ft],l);placed=true;break
+            end
+        end
+        placed || throw(ErrorException(
+            "$caller: cannot place a hole wire after a Surface split"))
+    end
+    # the shells that used `f` take both pieces with its orientation
+    for (sl,seq) in sm.surface_loops
+        k=findfirst(x->abs(x)==f,seq)
+        k===nothing && continue
+        sgn=seq[k]>0 ? 1 : -1
+        sm.surface_loops[sl]=vcat(seq[1:k-1],sgn*faces[1],sgn*faces[2],
+                                  seq[k+1:end])
+    end
+    for (key,lst) in sm.embeds
+        k=findfirst(==((2,f)),lst)
+        k===nothing && continue
+        deleteat!(lst,k);push!(lst,(2,faces[1]));push!(lst,(2,faces[2]))
+    end
+    delete!(sm.surfaces,f);delete!(sm.surface_geometry,f)
+    delete!(sm.surface_types,f)
+    return faces
+end
+
+# Whether the chain `cc` (connected curve pieces inside face `g`) cuts `g`:
+# nothing when it does not separate it (it stays an internal edge), else the
+# two vertices of the outer wire it joins, the one the wire reaches first
+# leading.
+function _ld_chain_cut(sm::GeoModel,g::Int,cc::Vector{Int},caller)
+    lv=Dict{Int,Int}()
+    for (k,l) in enumerate(sm.surfaces[g]), x in sm.loops[l]
+        lv[_ld_start(sm,x)]=k
+    end
+    deg=Dict{Int,Int}()
+    for e in cc, x in sm.curves[e]
+        deg[x]=get(deg,x,0)+1
+    end
+    contacts=Int[x for x in keys(deg) if haskey(lv,x)]
+    byloop=Dict{Int,Vector{Int}}()
+    for x in contacts
+        push!(get!(Vector{Int},byloop,lv[x]),x)
+    end
+    any(v->length(v)>=2,values(byloop)) || return nothing
+    (length(contacts)==2 && length(byloop)==1 &&
+     all(x->deg[x]==1,contacts) &&
+     all(kv->kv[2]==2 || kv[1] in contacts,collect(deg)) &&
+     only(keys(byloop))==1) || throw(ErrorException("$caller: curves " *
+        "cutting a Surface in this pattern are not yet supported"))
+    L=sm.loops[sm.surfaces[g][1]]
+    u,w=contacts
+    findfirst(x->_ld_start(sm,x)==u,L)>findfirst(x->_ld_start(sm,x)==w,L) &&
+        ((u,w)=(w,u))
+    return u,w
+end
+
+# Upstream's recursive `_unbind` of the operands `ids`, simulated: the
+# (dim, tag) entries that go, and the per-dimension maxima left.
+function _ld_unbind_sim(m::GeoModel,kernel,ids::Vector{UInt64})
+    bindings=copy(kernel.bindings)
+    gone=Set{Tuple{Int,Int}}()
+    owned(id)=begin
+        dimension=kernel.shapes[id].dimension
+        owner=dimension==0 ? 1 : dimension in (-1,1) ? 2 :
+              dimension==2 ? -2 : 3
+        res=false
+        for ((d,_),parent) in bindings
+            d==owner || continue
+            _model_occ_contains_shape(kernel,parent,id) && (res=true;break)
+        end
+        res
+    end
+    function drop(id)
+        entry=get(kernel.shape_tags,id,nothing)
+        (entry===nothing || entry in gone) && return nothing
+        owned(id) && return nothing
+        push!(gone,entry);delete!(bindings,entry)
+        foreach(drop,kernel.shapes[id].children)
+        return nothing
+    end
+    foreach(drop,ids)
+    maxima=zeros(Int,6)
+    for (d,t) in keys(bindings)
+        maxima[d+3]=max(maxima[d+3],t)
+    end
+    for (d,store) in ((0,m.points),(1,m.curves),(2,m.surfaces),
+                      (3,m.volumes),(-1,m.loops),(-2,m.surface_loops))
+        for t in keys(store)
+            ((d,t) in gone || (d,t) in kernel.removed) && continue
+            maxima[d+3]=max(maxima[d+3],t)
+        end
+    end
+    return gone,maxima
+end
+
+function _ld_matmap!(sm::GeoModel,kernel,matmap,seen,d::Int,id::UInt64,caller)
+    _model_occ_dist_materialize!(sm,kernel,d,id,seen,caller)
+    _model_occ_boolean_matmap!(matmap,kernel,id,caller)
+    return nothing
+end
+
+# ── the embedding ───────────────────────────────────────────────────────────
+
+function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
+                                  lo::Vector{Tuple{Int,Int}},
+                                  in_dt::Vector{Tuple{Int,Int}},
+                                  maps_hi::Dict{Tuple{Int,Int},
+                                                Vector{Tuple{Int,Int}}},
+                                  rebuilt::Set{Tuple{Int,Int}},
+                                  caller::String)
+    kernel=m.occ_kernel
+    tol=_LD_TOL
+    # host volumes, then the faces that bound or lie in none of them
+    hv=Int[];hf=Int[]
+    for (d,t) in hosts
+        (d==3 && haskey(kernel.bindings,(3,t)) && !(t in hv)) && push!(hv,t)
+    end
+    for (d,t) in hosts
+        (d==2 && haskey(kernel.bindings,(2,t)) && !(t in hf)) || continue
+        fid=kernel.bindings[(2,t)]
+        inside=false
+        for v in hv
+            vid=kernel.bindings[(3,v)]
+            if _model_occ_contains_shape(kernel,vid,fid) ||
+                    fid in get(kernel.shapes[vid].geometry,:internal,())
+                inside=true;break
+            end
+        end
+        inside || push!(hf,t)
+    end
+    sm=GeoModel()
+    seen=Set{UInt64}()
+    matmap=Dict{Tuple{Int,Int},UInt64}()
+    for v in hv
+        _ld_matmap!(sm,kernel,matmap,seen,3,kernel.bindings[(3,v)],caller)
+    end
+    for f in hf
+        _ld_matmap!(sm,kernel,matmap,seen,2,kernel.bindings[(2,f)],caller)
+    end
+    # internal shapes of the hosts (they are no children)
+    function internals!(d::Int,t::Int)
+        kid=kernel.bindings[(d,t)]
+        for iid in get(kernel.shapes[kid].geometry,:internal,())
+            entry=get(kernel.shape_tags,iid,nothing)
+            entry===nothing && continue
+            _ld_matmap!(sm,kernel,matmap,seen,entry[1],iid,caller)
+            lst=get!(Vector{NTuple{2,Int}},sm.embeds,(d,t))
+            entry in lst || push!(lst,entry)
+        end
+        return nothing
+    end
+    for v in hv
+        internals!(3,v)
+    end
+    for f in collect(keys(sm.surfaces))
+        haskey(kernel.bindings,(2,f)) && internals!(2,f)
+    end
+    for (d,t) in lo
+        _ld_matmap!(sm,kernel,matmap,seen,d,kernel.bindings[(d,t)],caller)
+    end
+    # fresh scratch tags start above every kernel and model tag
+    for (k,store) in ((1,m.points),(2,m.curves),(3,m.surfaces))
+        sm.next_tag[k]=max(sm.next_tag[k],kernel.maxima[k+2],
+                           maximum(keys(store);init=0))
+    end
+    # bound vertices keep their mesh size through a fresh publication
+    for (p,_) in sm.points
+        kid=get(matmap,(0,p),UInt64(0))
+        kid==0 && continue
+        sz=get(kernel.shapes[kid].geometry,:mesh_size,0.0)
+        sz>0.0 && (sm.point_size[p]=sz)
+    end
+    # host entity sets
+    hostF=Int[]
+    for v in hv, sl in sm.volumes[v], sf in sm.surface_loops[sl]
+        abs(sf) in hostF || push!(hostF,abs(sf))
+    end
+    for v in hv, (d,t) in get(sm.embeds,(3,v),())
+        (d==2 && !(t in hostF)) && push!(hostF,t)
+    end
+    for f in hf
+        f in hostF || push!(hostF,f)
+    end
+    hostE=Set{Int}()
+    for f in hostF
+        for l in sm.surfaces[f], sc in sm.loops[l]
+            push!(hostE,abs(sc))
+        end
+        for (d,t) in get(sm.embeds,(2,f),())
+            d==1 && push!(hostE,t)
+        end
+    end
+    for v in hv, (d,t) in get(sm.embeds,(3,v),())
+        d==1 && push!(hostE,t)
+    end
+    hostP=Set{Int}()
+    for e in hostE
+        a,b=sm.curves[e];push!(hostP,a);push!(hostP,b)
+    end
+    for key in keys(sm.embeds), (d,t) in sm.embeds[key]
+        d==0 && push!(hostP,t)
+    end
+    curves=_LDCurve[]
+    loP=Int[]
+    for (d,t) in lo
+        if d==1
+            t in hostE || push!(curves,_LDCurve(t,Int[t],:kept))
+        else
+            t in hostP || push!(loP,t)
+        end
+    end
+    loV=Int[]                   # every vertex of the curve and point operands
+    for c in curves, p in sm.curves[c.tag]
+        p in loV || push!(loV,p)
+    end
+    for p in loP
+        p in loV || push!(loV,p)
+    end
+    isolated=Set{Int}(p for p in loP
+                      if !any(c->p in sm.curves[c.tag],curves))
+    # scale
+    lc=0.0
+    let lo3=[Inf,Inf,Inf],hi3=[-Inf,-Inf,-Inf]
+        for p in values(sm.points), k in 1:3
+            lo3[k]=min(lo3[k],p[k]);hi3[k]=max(hi3[k],p[k])
+        end
+        lc=sqrt(sum(abs2,hi3.-lo3))
+        lc==0.0 && (lc=1.0)
+    end
+    vcache=Dict{Int,Any}()
+    ebox=Dict{Int,NTuple{6,Float64}}()
+    for e in hostE
+        ebox[e]=_ld_curve_box(sm,e,tol,caller)
+    end
+    fbox=Dict{Int,NTuple{6,Float64}}()
+    for f in hostF
+        fbox[f]=_ld_face_box(sm,f,tol,caller)
+    end
+    touchedF=Set{Int}()          # host faces changed (scratch tags)
+    touchedE=Set{Int}()          # host edges changed
+    esplit=Dict{Int,Vector{Tuple{Float64,Int}}}()
+    fpts=Dict{Int,Vector{Int}}()
+    vpts=Dict{Int,Vector{Int}}()
+    lomerge=Dict{Int,Int}()      # later operand vertex -> earlier one
+    # 1. the operands' vertices against the hosts
+    for p in loV
+        q=sm.points[p]
+        # an earlier operand vertex at the same place
+        k=findfirst(x->x!=p && !haskey(lomerge,x) &&
+                    _ld_dist(sm.points[x],q)<=tol,loV)
+        if k!==nothing && k<findfirst(==(p),loV)
+            lomerge[p]=loV[k];continue
+        end
+        h=0
+        for x in hostP
+            _ld_dist(sm.points[x],q)<=tol && (h=x;break)
+        end
+        if h!=0
+            # the operand's vertex is that vertex: the host edges take it
+            sm.points[p]=sm.points[h]
+            for e in hostE
+                a,b=sm.curves[e]
+                (a==h || b==h) || continue
+                sm.curves[e]=(a==h ? p : a,b==h ? p : b)
+                push!(touchedE,e)
+            end
+            for (key,lst) in sm.embeds
+                kk=findfirst(==((0,h)),lst)
+                kk===nothing || (lst[kk]=(0,p);key[1]==2 && push!(touchedF,key[2]))
+            end
+            delete!(hostP,h);push!(hostP,p)
+            continue
+        end
+        onE=false
+        for e in hostE
+            _ld_in_box(ebox[e],q) || continue
+            t,d=_ld_curve_param(sm,e,q,caller)
+            d<=tol || continue
+            a,b=sm.curves[e]
+            (_ld_dist(q,sm.points[a])<=tol || _ld_dist(q,sm.points[b])<=tol) &&
+                continue
+            sm.points[p]=_ld_curve_point(sm,e,t,caller)
+            push!(get!(Vector{Tuple{Float64,Int}},esplit,e),(t,p))
+            onE=true;break
+        end
+        onE && continue
+        onF=false
+        for f in hostF
+            _ld_in_box(fbox[f],q) || continue
+            _ld_face_hit(sm,f,q,lc,tol)===:in || continue
+            push!(get!(Vector{Int},fpts,f),p)
+            onF=true;break
+        end
+        onF && continue
+        p in isolated || continue
+        for v in hv
+            _ld_in_volume(vcache,sm,v,q,caller) || continue
+            push!(get!(Vector{Int},vpts,v),p);break
+        end
+    end
+    # curves whose end was merged into an earlier operand vertex
+    for c in curves
+        a,b=sm.curves[c.tag]
+        (haskey(lomerge,a) || haskey(lomerge,b)) || continue
+        sm.curves[c.tag]=(get(lomerge,a,a),get(lomerge,b,b))
+        c.status=:rebind
+    end
+    # line operands follow their (possibly snapped) end vertices
+    for c in curves
+        rec=get(sm.curve_geometry,c.tag,nothing)
+        (rec!==nothing && rec.occ===:line) || continue
+        a,b=sm.curves[c.tag]
+        pa=sm.points[a];pb=sm.points[b]
+        o=Float64.(rec.origin);dd=Float64.(rec.dir)
+        qa=(o[1]+dd[1]*rec.t0,o[2]+dd[2]*rec.t0,o[3]+dd[3]*rec.t0)
+        qb=(o[1]+dd[1]*rec.t1,o[2]+dd[2]*rec.t1,o[3]+dd[3]*rec.t1)
+        sc=max(1.0,maximum(abs,pa),maximum(abs,pb))
+        if _ld_dist(qa,pa)>1e-12*sc || _ld_dist(qb,pb)>1e-12*sc
+            sm.curve_geometry[c.tag]=_ld_line_record(pa,pb)
+            c.status=:rebind
+        end
+    end
+    # 2. curve crossings: host edges, other operand curves, host faces
+    lcross=Dict{Int,Vector{Int}}()        # operand curve -> crossing vertices
+    for c in curves
+        cb=_ld_curve_box(sm,c.tag,tol,caller)
+        for e in hostE
+            _ld_box_overlap(cb,ebox[e]) || continue
+            for (_,pe) in _ld_curve_crossings(sm,c.tag,e,lc,tol,caller)
+                x=_ld_vertex!(sm,pe,tol)
+                a,b=sm.curves[e]
+                if x!=a && x!=b
+                    t,_=_ld_curve_param(sm,e,pe,caller)
+                    lst=get!(Vector{Tuple{Float64,Int}},esplit,e)
+                    any(y->y[2]==x,lst) || push!(lst,(t,x))
+                end
+                push!(get!(Vector{Int},lcross,c.tag),x)
+            end
+        end
+    end
+    for i in eachindex(curves), j in i+1:length(curves)
+        ci=curves[i].tag;cj=curves[j].tag
+        _ld_box_overlap(_ld_curve_box(sm,ci,tol,caller),
+                        _ld_curve_box(sm,cj,tol,caller)) || continue
+        for (_,pe) in _ld_curve_crossings(sm,ci,cj,lc,tol,caller)
+            x=_ld_vertex!(sm,pe,tol)
+            push!(get!(Vector{Int},lcross,ci),x)
+            push!(get!(Vector{Int},lcross,cj),x)
+        end
+    end
+    for c in curves
+        cb=_ld_curve_box(sm,c.tag,tol,caller)
+        for f in hostF
+            _ld_box_overlap(cb,fbox[f]) || continue
+            for q in _ld_face_piercings(sm,c.tag,f,lc,tol,caller)
+                x=_ld_vertex!(sm,q,tol)
+                x in hostP && continue
+                lst=get!(Vector{Int},fpts,f)
+                x in lst || push!(lst,x)
+                push!(get!(Vector{Int},lcross,c.tag),x)
+            end
+        end
+    end
+    # 3. split the host edges
+    group=Dict{Int,Vector{Int}}()     # piece -> its siblings in order
+    for (e,cuts) in esplit
+        for f in hostF
+            any(l->any(x->abs(x)==e,sm.loops[l]),sm.surfaces[f]) &&
+                push!(touchedF,f)
+            (1,e) in get(sm.embeds,(2,f),()) && push!(touchedF,f)
+        end
+        pieces=_ld_split_curve!(sm,e,cuts,false)
+        delete!(hostE,e);delete!(touchedE,e)
+        for pc in pieces
+            push!(hostE,pc);group[pc]=pieces
+        end
+        for (_,x) in cuts
+            push!(hostP,x)
+        end
+    end
+    for e in touchedE, f in hostF
+        any(l->any(x->abs(x)==e,sm.loops[l]),sm.surfaces[f]) && push!(touchedF,f)
+    end
+    # 4. split the operand curves at every vertex on them
+    for c in curves
+        a,b=sm.curves[c.tag]
+        cuts=Tuple{Float64,Int}[]
+        cands=Set{Int}(hostP)
+        for p in loV
+            push!(cands,get(lomerge,p,p))
+        end
+        for x in get(lcross,c.tag,Int[])
+            push!(cands,x)
+        end
+        for x in cands
+            (x==a || x==b || !haskey(sm.points,x)) && continue
+            t,d=_ld_curve_param(sm,c.tag,sm.points[x],caller)
+            d<=tol || continue
+            (_ld_dist(sm.points[x],sm.points[a])<=tol ||
+             _ld_dist(sm.points[x],sm.points[b])<=tol) && continue
+            any(y->y[2]==x,cuts) || push!(cuts,(t,x))
+        end
+        if !isempty(cuts)
+            c.pieces=_ld_split_curve!(sm,c.tag,cuts,true)
+            c.status=:split
+        end
+    end
+    # 5. where each piece lies
+    fedges=Dict{Int,Vector{Int}}()
+    vedges=Dict{Int,Vector{Int}}()
+    inface=Set{Int}()
+    for c in curves, pc in c.pieces
+        t0,t1=_ld_curve_range(sm,pc)
+        q=_ld_curve_point(sm,pc,(t0+t1)/2,caller)
+        for e in hostE
+            _ld_in_box(ebox_get(ebox,sm,e,tol,caller),q) || continue
+            _,d=_ld_curve_param(sm,e,q,caller)
+            d<=tol && throw(ErrorException("$caller: a curve overlapping " *
+                "Curve[$e] in a Boolean of curves is not yet supported"))
+        end
+        placed=false
+        for f in hostF
+            _ld_in_box(fbox[f],q) || continue
+            _ld_face_hit(sm,f,q,lc,tol)===:in || continue
+            push!(get!(Vector{Int},fedges,f),pc);push!(inface,pc)
+            placed=true;break
+        end
+        placed && continue
+        for v in hv
+            _ld_in_volume(vcache,sm,v,q,caller) || continue
+            push!(get!(Vector{Int},vedges,v),pc);break
+        end
+    end
+    # 6. faces: separating chains split them, the rest are internal edges
+    split_of=Dict{Int,Vector{Int}}()
+    onloop=Set{Int}()            # operand pieces that became face boundaries
+    for f in collect(keys(fedges))
+        pcs=fedges[f]
+        push!(touchedF,f)
+        # connected chains
+        comps=Vector{Vector{Int}}()
+        for pc in pcs
+            a,b=sm.curves[pc]
+            hit=Int[]
+            for (k,cc) in enumerate(comps)
+                any(e->(a in sm.curves[e]) || (b in sm.curves[e]),cc) &&
+                    push!(hit,k)
+            end
+            if isempty(hit)
+                push!(comps,Int[pc])
+            else
+                push!(comps[hit[1]],pc)
+                for k in reverse(hit[2:end])
+                    append!(comps[hit[1]],comps[k]);deleteat!(comps,k)
+                end
+            end
+        end
+        # a chain joining two vertices of a piece's outer wire splits that
+        # piece; repeat until no chain separates
+        cur=Int[f]
+        left=comps
+        old_embeds=copy(get(sm.embeds,(2,f),NTuple{2,Int}[]))
+        progress=true
+        while progress
+            progress=false
+            for (ci,cc) in enumerate(left)
+                r0,r1=_ld_curve_range(sm,cc[1])
+                q=_ld_curve_point(sm,cc[1],(r0+r1)/2,caller)
+                k=findfirst(g->_ld_face_hit(sm,g,q,lc,tol)===:in,cur)
+                k===nothing && continue
+                sep=_ld_chain_cut(sm,cur[k],cc,caller)
+                sep===nothing && continue
+                u,w=sep
+                cur[k]==f && delete!(sm.embeds,(2,f))
+                newf=_ld_split_face!(sm,cur[k],cc,u,w,caller)
+                cur=vcat(cur[1:k-1],newf,cur[k+1:end])
+                for pc in cc
+                    push!(onloop,pc)
+                end
+                deleteat!(left,ci)
+                progress=true
+                break
+            end
+        end
+        internal=Int[]
+        for cc in left
+            append!(internal,cc)
+        end
+        if length(cur)==1
+            lst=get!(Vector{NTuple{2,Int}},sm.embeds,(2,f))
+            for pc in internal
+                push!(lst,(1,pc))
+            end
+            _ld_add_pcurves!(sm,f,internal)
+            continue
+        end
+        newf=cur
+        split_of[f]=newf
+        k=findfirst(==(f),hostF)
+        hostF=vcat(hostF[1:k-1],newf,hostF[k+1:end])
+        for nf in newf
+            push!(touchedF,nf)
+        end
+        delete!(touchedF,f)
+        kf=findfirst(==(f),hf)
+        kf===nothing || (hf=vcat(hf[1:kf-1],newf,hf[kf+1:end]))
+        # what lay in `f` goes to the piece that holds it
+        for (d,t) in old_embeds
+            q=d==0 ? sm.points[t] : begin
+                r0,r1=_ld_curve_range(sm,t);_ld_curve_point(sm,t,(r0+r1)/2,caller)
+            end
+            for nf in newf
+                _ld_face_hit(sm,nf,q,lc,tol)===:off && continue
+                push!(get!(Vector{NTuple{2,Int}},sm.embeds,(2,nf)),(d,t));break
+            end
+        end
+        for pc in internal
+            r0,r1=_ld_curve_range(sm,pc)
+            q=_ld_curve_point(sm,pc,(r0+r1)/2,caller)
+            for nf in newf
+                _ld_face_hit(sm,nf,q,lc,tol)===:in || continue
+                push!(get!(Vector{NTuple{2,Int}},sm.embeds,(2,nf)),(1,pc))
+                _ld_add_pcurves!(sm,nf,Int[pc]);break
+            end
+        end
+        if haskey(fpts,f)
+            for p in fpts[f]
+                for nf in newf
+                    _ld_face_hit(sm,nf,sm.points[p],lc,tol)===:in || continue
+                    push!(get!(Vector{Int},fpts,nf),p);break
+                end
+            end
+            delete!(fpts,f)
+        end
+    end
+    # internal vertices of faces: not the ends of the face's internal edges
+    for (f,pts) in fpts
+        haskey(sm.surfaces,f) || continue
+        lst=get!(Vector{NTuple{2,Int}},sm.embeds,(2,f))
+        ends=Set{Int}()
+        for (d,t) in lst
+            d==1 && (push!(ends,sm.curves[t][1]);push!(ends,sm.curves[t][2]))
+        end
+        for p in pts
+            (p in ends || (0,p) in lst) && continue
+            push!(lst,(0,p));push!(touchedF,f)
+        end
+    end
+    # 7. volumes
+    touchedV=Set{Int}()
+    for (v,pcs) in vedges
+        lst=get!(Vector{NTuple{2,Int}},sm.embeds,(3,v))
+        for pc in pcs
+            push!(lst,(1,pc))
+        end
+        push!(touchedV,v)
+    end
+    for (v,pts) in vpts
+        lst=get!(Vector{NTuple{2,Int}},sm.embeds,(3,v))
+        for p in pts
+            push!(lst,(0,p))
+        end
+        push!(touchedV,v)
+    end
+    for (d,t) in rebuilt
+        d==3 && push!(touchedV,t)
+        (d==2 && t in hf) && push!(touchedF,t)
+    end
+    boundary_changed=Set{Int}()
+    for v in hv
+        for sl in sm.volumes[v], sf in sm.surface_loops[sl]
+            if abs(sf) in touchedF || !haskey(matmap,(2,abs(sf)))
+                push!(touchedV,v);push!(boundary_changed,v)
+            end
+        end
+        for (d,t) in get(sm.embeds,(3,v),())
+            d==2 && (t in touchedF || !haskey(matmap,(2,t))) && push!(touchedV,v)
+        end
+    end
+    # operand curves: lying in a face of a solid, or bounding a face, they
+    # are replaced 1:1
+    solid_faces=Set{Int}()
+    for v in hv, sl in sm.volumes[v], sf in sm.surface_loops[sl]
+        push!(solid_faces,abs(sf))
+    end
+    for c in curves
+        c.status===:split && continue
+        pc=c.pieces[1]
+        if pc in onloop
+            c.status=:rebind
+        elseif pc in inface
+            for f in keys(fedges)
+                (pc in fedges[f] && (f in solid_faces ||
+                    any(nf->nf in solid_faces,get(split_of,f,Int[])))) &&
+                    (c.status=:rebind)
+            end
+        end
+    end
+    # 8. what the operand removal unbinds, and the fresh-tag cursors
+    unbind=UInt64[]
+    rebind_dt=Tuple{Int,Int}[]
+    for v in hv
+        v in touchedV || continue
+        push!(unbind,kernel.bindings[(3,v)]);push!(rebind_dt,(3,v))
+    end
+    for f in hf
+        # a split free face's pieces are fresh; the face itself is gone
+        haskey(kernel.bindings,(2,f)) || continue
+        (f in touchedF || haskey(split_of,f)) || continue
+        push!(unbind,kernel.bindings[(2,f)])
+        haskey(split_of,f) || push!(rebind_dt,(2,f))
+    end
+    for (f,newf) in split_of
+        # a split face goes whatever held it (free, internal or boundary)
+        haskey(kernel.bindings,(2,f)) && !(kernel.bindings[(2,f)] in unbind) &&
+            push!(unbind,kernel.bindings[(2,f)])
+    end
+    # internal faces are no children of their solid: a changed one goes
+    # explicitly (an operand's result rebinds at its tag)
+    host_faces=Set{Int}(t for (d,t) in hosts if d==2)
+    internal_rebind=Int[]
+    for v in hv, (d,t) in get(sm.embeds,(3,v),())
+        (d==2 && t in touchedF && haskey(kernel.bindings,(2,t))) || continue
+        kid=kernel.bindings[(2,t)]
+        kid in unbind && continue
+        push!(unbind,kid)
+        if t in host_faces
+            push!(rebind_dt,(2,t));push!(internal_rebind,t)
+        end
+    end
+    for c in curves
+        c.status===:kept && continue
+        push!(unbind,kernel.bindings[(1,c.tag)])
+        c.status===:rebind && push!(rebind_dt,(1,c.tag))
+    end
+    gone,maxima=_ld_unbind_sim(m,kernel,unbind)
+    for (d,t) in rebind_dt
+        maxima[d+3]=max(maxima[d+3],t)
+    end
+    # scratch entities that changed never reuse a kernel shape
+    changed=Set{Tuple{Int,Int}}()
+    for f in touchedF
+        push!(changed,(2,f))
+    end
+    for v in touchedV
+        push!(changed,(3,v))
+    end
+    for e in touchedE
+        push!(changed,(1,e))
+    end
+    for c in curves
+        c.status===:kept || push!(changed,(1,c.tag))
+    end
+    fmatmap=Dict{Tuple{Int,Int},UInt64}()
+    for (key,kid) in matmap
+        key in changed && continue
+        entry=get(kernel.shape_tags,kid,nothing)
+        (entry===nothing || entry in gone) && continue
+        fmatmap[key]=kid
+    end
+    splitpieces=Set{Int}()
+    for nf in values(split_of)
+        union!(splitpieces,nf)
+    end
+    # 9. staging, in `_multiBind`'s order
+    pub=_ModelOCCBooleanPub(caller,kernel,sm,fmatmap,maxima,kernel.next_shape,
+        Dict{UInt64,_ModelOCCShape}(),Tuple{Int,Int,UInt64}[],
+        Dict{Tuple{Int,Int},UInt64}(),Dict{Tuple{Int,Int},Int}(),
+        Dict{Tuple{Int,Int},Int}())
+    pub.desired[_LD_USE_ORDER]=0
+    # internal vertices (and a solid's internal edges) are bound in the
+    # later sweeps: held back from the face and solid staging
+    stash=Dict{Tuple{Int,Int},Vector{NTuple{2,Int}}}()
+    for (key,lst) in collect(sm.embeds)
+        keepd=key[1]==3 ? 2 : 1
+        held=NTuple{2,Int}[x for x in lst if x[1]<keepd]
+        isempty(held) && continue
+        stash[key]=held
+        sm.embeds[key]=NTuple{2,Int}[x for x in lst if x[1]>=keepd]
+    end
+    for c in curves
+        c.status===:rebind && _model_occ_boolean_edge!(pub,c.tag,caller;
+                                                      rebind=c.tag)
+    end
+    for f in hf
+        (f in touchedF && haskey(kernel.bindings,(2,f))) &&
+            (pub.desired[(2,f)]=f)
+    end
+    for f in internal_rebind
+        pub.desired[(2,f)]=f
+    end
+    # `_multiBind`: an entity rebound 1:1 is bound before it without its
+    # sub-shapes, so a rebound solid's faces come in the face sweep and a
+    # rebound face's edges in the edge sweep; fresh solids bind recursively
+    # in the solid sweep
+    rebound_v(v)=!((3,v) in rebuilt) ||
+        any(e->e==(3,v) && maps_hi[e]==[(3,v)],keys(maps_hi))
+    for v in hv
+        (v in touchedV && !rebound_v(v)) || continue
+        _ld_stage_solid!(pub,v,group,!(v in boundary_changed),caller)
+    end
+    for f in hf
+        (f in touchedF && !haskey(pub.desired,(2,f))) || continue
+        _ld_face!(pub,f,group,f in splitpieces ? :rev : :zigzag,caller)
+    end
+    for v in hv
+        (v in touchedV && rebound_v(v)) || continue
+        for sl in sm.volumes[v], sf in sm.surface_loops[sl]
+            _ld_face!(pub,abs(sf),group,:rev,caller)
+        end
+        for (d,s) in get(sm.embeds,(3,v),())
+            (d==2 && !haskey(pub.desired,(2,s))) &&
+                _ld_face!(pub,s,group,:zigzag,caller)
+        end
+    end
+    edge_sweep=length(pub.planned)+1
+    for c in curves, pc in c.pieces
+        haskey(pub.ids,(1,pc)) || _model_occ_boolean_edge!(pub,pc,caller)
+    end
+    for f in hf
+        (f in touchedF && haskey(pub.desired,(2,f))) &&
+            _ld_face!(pub,f,group,f in splitpieces ? :rev : :zigzag,caller)
+    end
+    for f in internal_rebind
+        _ld_face!(pub,f,group,:zigzag,caller)
+    end
+    for (key,lst) in stash, (d,t) in lst
+        d==1 && (haskey(pub.ids,(1,t)) || _model_occ_boolean_edge!(pub,t,caller))
+    end
+    vertex_sweep=length(pub.planned)+1
+    for p in loP
+        q=get(lomerge,p,p)
+        haskey(sm.points,q) && _model_occ_boolean_vertex_finalize!(pub,q)
+    end
+    for c in curves, pc in c.pieces, x in sm.curves[pc]
+        _model_occ_boolean_vertex_finalize!(pub,x)
+    end
+    for (key,lst) in stash, (d,t) in lst
+        d==0 && _model_occ_boolean_vertex_finalize!(pub,t)
+    end
+    sweep_end=length(pub.planned)
+    for v in hv
+        (v in touchedV && rebound_v(v)) &&
+            _ld_stage_solid!(pub,v,group,!(v in boundary_changed),caller)
+    end
+    # the held-back internal shapes join their staged hosts
+    for (key,lst) in stash
+        hid=get(pub.ids,key,UInt64(0))
+        (hid!=0 && haskey(pub.staged,hid) && !haskey(kernel.shapes,hid)) ||
+            continue
+        sh=pub.staged[hid]
+        internal=collect(UInt64,get(sh.geometry,:internal,UInt64[]))
+        for (d,t) in lst
+            id=pub.ids[(d,t)]
+            id in internal || push!(internal,id)
+        end
+        pub.staged[hid]=_ModelOCCShape(sh.dimension,
+            merge(sh.geometry,(internal=internal,)),sh.children)
+    end
+    fresh_ids=Set{UInt64}(id for (_,_,id) in pub.planned
+                          if !haskey(kernel.shapes,id))
+    # 10. kernel: unbind, then bind the staged shapes
+    for id in unbind
+        _model_occ_unbind!(kernel,id,true)
+    end
+    for (dim,ktag,id) in pub.planned
+        _model_occ_bind_shape!(kernel,dim,ktag,id,pub.staged[id])
+    end
+    isempty(pub.planned) ||
+        (kernel.next_shape=max(kernel.next_shape,pub.next_id))
+    _model_occ_collect_shapes!(kernel)
+    # 11. output dim-tags and the operand map
+    tagof=Dict{UInt64,Int}()
+    for (_,ktag,id) in pub.planned
+        tagof[id]=ktag
+    end
+    final(d,s)=begin
+        id=get(pub.ids,(d,s),UInt64(0))
+        id==0 ? s : get(tagof,id,get(kernel.shape_tags,id,(d,s))[2])
+    end
+    out=Tuple{Int,Int}[]
+    for v in hv
+        push!(out,(3,v))
+    end
+    for f in hf
+        dt=(2,final(2,f))
+        dt in out || push!(out,dt)
+    end
+    # a rebound solid's faces are bound (and listed) in the face sweep
+    for v in hv
+        (v in touchedV && rebound_v(v)) || continue
+        for sl in sm.volumes[v], sf in sm.surface_loops[sl]
+            dt=(2,final(2,abs(sf)))
+            dt in out || push!(out,dt)
+        end
+    end
+    # edges and vertices: the operands kept or rebound at their tags, and
+    # what the edge and vertex sweeps bind new
+    for c in curves
+        c.status===:split || push!(out,(1,c.tag))
+    end
+    for k in edge_sweep:vertex_sweep-1
+        dim,ktag,id=pub.planned[k]
+        (dim==1 && id in fresh_ids) || continue
+        dt=(1,ktag)
+        dt in out || push!(out,dt)
+    end
+    for p in loP
+        q=get(lomerge,p,p)
+        final(0,q)==p && push!(out,(0,p))
+    end
+    for k in vertex_sweep:sweep_end
+        dim,ktag,id=pub.planned[k]
+        (dim==0 && id in fresh_ids) || continue
+        dt=(0,ktag)
+        dt in out || push!(out,dt)
+    end
+    out_map=Vector{Tuple{Int,Int}}[]
+    for (d,t) in in_dt
+        lst=Tuple{Int,Int}[]
+        if d>=2
+            for (dd,tt) in get(maps_hi,(d,t),Tuple{Int,Int}[])
+                if dd==2 && haskey(split_of,tt)
+                    for nf in split_of[tt]
+                        push!(lst,(2,final(2,nf)))
+                    end
+                else
+                    push!(lst,(dd,tt))
+                end
+            end
+        elseif d==1
+            k=findfirst(c->c.tag==t,curves)
+            if k===nothing
+                haskey(kernel.bindings,(1,t)) && push!(lst,(1,t))
+            else
+                for pc in curves[k].pieces
+                    push!(lst,(1,curves[k].status===:split ? final(1,pc) : t))
+                end
+            end
+        else
+            # a point's map holds it only where it kept its tag
+            q=get(lomerge,t,t)
+            (haskey(sm.points,q) && final(0,q)==t) && push!(lst,(0,t))
+        end
+        push!(out_map,lst)
+    end
+    return out,out_map
+end
+
+ebox_get(ebox,sm,e,tol,caller)=get!(()->_ld_curve_box(sm,e,tol,caller),ebox,e)
+
+# Stage the edges of face `f` in the order a fresh binding numbers them, as
+# Gmsh 4.15.2 shows it: `:rev` (a solid's face, a piece of a split face) the
+# first edge then the rest backwards, `:zigzag` (a free face) the first, the
+# last, the second, the one before the last, ...; over the original edges,
+# the pieces of a split edge together in parameter order. `group` maps a
+# piece to its siblings.
+function _ld_prestage_face_edges!(pub::_ModelOCCBooleanPub,f::Int,
+                                  group::Dict{Int,Vector{Int}},
+                                  mode::Symbol,caller)
+    sm=pub.sm
+    haskey(pub.ids,(2,f)) && return nothing
+    _model_occ_boolean_reuse(pub,2,f)!=0 && return nothing
+    for (index,l) in enumerate(sm.surfaces[f])
+        signed=sm.loops[l]
+        seq=index>1 ? Int[-s for s in Iterators.reverse(signed)] : signed
+        units=Vector{Vector{Int}}()
+        for x in seq
+            g=mode===:zigzag ? nothing : get(group,abs(x),nothing)
+            if g!==nothing && !isempty(units) && abs(units[end][1]) in g
+                push!(units[end],x)
+            else
+                push!(units,Int[x])
+            end
+        end
+        # a group split across the wire's start joins its tail
+        if length(units)>1 && mode!==:zigzag
+            g=get(group,abs(units[1][1]),nothing)
+            if g!==nothing && abs(units[end][1]) in g
+                prepend!(units[1],units[end]);pop!(units)
+            end
+        end
+        order=units
+        if mode===:rev && length(units)>2
+            order=vcat(units[1:1],reverse(units[2:end]))
+        elseif mode===:zigzag && length(units)>2
+            order=Vector{Vector{Int}}()
+            i=1;j=length(units)
+            while i<=j
+                push!(order,units[i]);i<j && push!(order,units[j])
+                i+=1;j-=1
+            end
+        end
+        for u in order
+            g=mode===:zigzag ? nothing : get(group,abs(u[1]),nothing)
+            if g===nothing
+                _model_occ_boolean_edge!(pub,abs(u[1]),caller;rev=u[1]<0)
+            else
+                sgn=Dict{Int,Bool}(abs(x)=>x<0 for x in u)
+                for p in g
+                    haskey(sgn,p) &&
+                        _model_occ_boolean_edge!(pub,p,caller;rev=sgn[p])
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+function _ld_face!(pub::_ModelOCCBooleanPub,f::Int,group::Dict{Int,Vector{Int}},
+                   mode::Symbol,caller)
+    _ld_prestage_face_edges!(pub,f,group,mode,caller)
+    return _model_occ_boolean_face!(pub,f,caller;stored_rev=mode===:rev)
+end
+
+# A host solid published afresh at its own tag: its shells with the stored
+# face orientations, its internal faces; the primitive encoding stays only
+# when its boundary did not change.
+function _ld_stage_solid!(pub::_ModelOCCBooleanPub,v::Int,
+                          group::Dict{Int,Vector{Int}},keep_primitive::Bool,
+                          caller)
+    sm=pub.sm
+    children=UInt64[]
+    for sl in sm.volumes[v]
+        uses=Tuple{UInt64,Bool}[]
+        for sf in sm.surface_loops[sl]
+            fid=_ld_face!(pub,abs(sf),group,:rev,caller)
+            push!(uses,(fid,sf<0))
+        end
+        id=_model_occ_boolean_id!(pub)
+        tag=_model_occ_boolean_tag!(pub,-2)
+        pub.staged[id]=_ModelOCCShape(-2,(uses=uses,),
+            UInt64[u[1] for u in uses])
+        push!(pub.planned,(-2,tag,id))
+        push!(children,id)
+    end
+    geometry=(kind=:solid,)
+    if keep_primitive
+        rec=get(sm.cylinders,v,nothing)
+        if rec!==nothing
+            geometry=(kind=:solid,primitive=(occ=:cylinder,record=rec))
+        else
+            rec=get(sm.spheres,v,nothing)
+            if rec!==nothing
+                geometry=(kind=:solid,primitive=(occ=:sphere,record=rec))
+            else
+                rec=get(sm.cones,v,nothing)
+                rec===nothing ||
+                    (geometry=(kind=:solid,primitive=(occ=:cone,record=rec)))
+            end
+        end
+    end
+    internal=UInt64[]
+    for (d,s) in get(sm.embeds,(3,v),())
+        d==2 && push!(internal,_ld_face!(pub,s,group,:zigzag,caller))
+    end
+    isempty(internal) || (geometry=merge(geometry,(internal=internal,)))
+    id=_model_occ_boolean_id!(pub)
+    pub.staged[id]=_ModelOCCShape(3,geometry,children)
+    push!(pub.planned,(3,v,id))
+    pub.ids[(3,v)]=id
+    return id
+end
