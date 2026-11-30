@@ -149,9 +149,9 @@ function _model_transfinite_surface_production(m,t,kernel,mesh,input,high_water,
         if producer_parameters===nothing
             push!(fresh,row)
         else
-            parameters[row]=copy(get(producer_parameters,row) do
+            parameters[row]=get(producer_parameters,row) do
                 throw(ArgumentError("$caller: emitted Surface node lacks its actual UV binding"))
-            end)
+            end
         end
     end
     # One batched parametrization: its per-call setup (surface frame, model
@@ -161,7 +161,7 @@ function _model_transfinite_surface_production(m,t,kernel,mesh,input,high_water,
         length(uv)==2*length(fresh) || throw(ArgumentError(
             "$caller: transfinite Surface parametrization lost a node"))
         for (k,row) in enumerate(fresh)
-            parameters[row]=uv[2k-1:2k]
+            parameters[row]=NodeParameter(uv[2k-1],uv[2k])
         end
     end
     allunique(tags) || throw(ArgumentError(

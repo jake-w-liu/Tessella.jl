@@ -453,26 +453,39 @@ function _higher_transfinite_quad_rows(m,tag,mesh,point_rows,caller)
         column=get(source,sorted(cell...),0)
         column>0 || throw(ArgumentError("$caller: native transfinite face loses its carrier parent"))
         push!(columns,column)
-        first=0
-        for k in 1:4
-            cells[k,column]==cell[1] && (first=k;break)
-        end
-        forward=all(k->cell[k]==cells[mod1(first+k-1,4),column],1:4)
-        backward=all(k->cell[k]==cells[mod1(first-k+1,4),column],1:4)
-        forward || backward || throw(ArgumentError("$caller: native transfinite face has inconsistent winding"))
-        target=length(columns)
-        if forward
-            for k in 1:4
-                nodes[k,target]=cell[k]
-            end
-        else
-            nodes[1,target]=cell[1];nodes[2,target]=cell[4]
-            nodes[3,target]=cell[3];nodes[4,target]=cell[2]
-        end
+        _higher_transfinite_quad_winding!(nodes,length(columns),cells,column,cell) ||
+            throw(ArgumentError("$caller: native transfinite face has inconsistent winding"))
     end
     length(columns)==size(cells,2) && allunique(columns) ||
         throw(ArgumentError("$caller: native transfinite face cells are not bijective"))
     return (block=block,nodes=nodes,columns=columns,rows=rows)
+end
+
+# Column `target` of `nodes`: the lattice cell `cell` in the winding of the
+# carrier cell `column` of `cells`; `false` when neither winding matches.
+function _higher_transfinite_quad_winding!(nodes::Matrix{Int32},target::Int,cells::AbstractMatrix,
+                                           column::Int,cell::NTuple{4,Int32})
+    start=0
+    for k in 1:4
+        if cells[k,column]==cell[1]
+            start=k;break
+        end
+    end
+    forward=true;backward=true
+    for k in 1:4
+        forward&=cell[k]==cells[mod1(start+k-1,4),column]
+        backward&=cell[k]==cells[mod1(start-k+1,4),column]
+    end
+    forward || backward || return false
+    if forward
+        for k in 1:4
+            nodes[k,target]=cell[k]
+        end
+    else
+        nodes[1,target]=cell[1];nodes[2,target]=cell[4]
+        nodes[3,target]=cell[3];nodes[4,target]=cell[2]
+    end
+    return true
 end
 
 function _higher_transfinite_hex_rows(m,tag,mesh,point_rows,caller)
@@ -1079,7 +1092,7 @@ function _higher_ordinary_sweep_classification(assembly,m,production,input,dimen
         source.owner in closure || throw(ArgumentError(
             "$caller: ordinary Layers lower cell UID $uid belongs outside its entity closure"))
         node_tags[target]=uid;retained[target]=true;node_owners[target]=source.owner
-        parameters[target]=source.parameter===nothing ? nothing : copy(source.parameter)
+        parameters[target]=source.parameter
         source_rows[uid]=target
         return target
     end
@@ -1221,7 +1234,7 @@ function _higher_ordinary_sweep_classification(assembly,m,production,input,dimen
             (retained[row] || parameters[row]!==nothing) && continue
             source_row=source_positions[production.source_node_tags[column]]
             parameter=source_product.entity_data.node_parametric[source_row]
-            parameter===nothing || (parameters[row]=copy(parameter))
+            parameter===nothing || (parameters[row]=parameter)
         end
     end
     if dimension==2
@@ -2877,6 +2890,30 @@ function _higher_native_region_surface_order!(assembly,m,tag;assembly_index=noth
     return nothing
 end
 
+# The owner and parameters of each boundary row `targets` binds, checked
+# against the actual lower record of its UID (a function barrier: the meshes
+# reach the classification untyped).
+function _higher_transfinite_boundary_records!(node_owners::Vector{Tuple{Int,Int32}},
+        parameters::NodeParameterColumn,targets::Dict{UInt64,Int32},source_rows::Dict{UInt64,Int},
+        assembly,actual_owners::Vector{Tuple{Int,Int32}},actual_coords::Matrix{Float64},
+        coords::Matrix{Float64},closure,caller)
+    for (uid,row) in targets
+        source=get(source_rows,uid,0)
+        position=get(assembly.node_positions,uid,Int32(0))
+        source>0 && position>0 || throw(ArgumentError(
+            "$caller: transfinite boundary UID $uid lacks its actual lower record"))
+        record=assembly.nodes[position]
+        owner=actual_owners[source]
+        owner in closure && owner[1]<3 && record.owner==owner &&
+            _higher_column_isequal(actual_coords,source,record.point) &&
+            _higher_column_isequal(coords,row,record.point) || throw(ArgumentError(
+                "$caller: transfinite boundary UID $uid changed coordinates or ownership"))
+        node_owners[row]=owner
+        parameters[row]=record.parameter
+    end
+    return nothing
+end
+
 # Native volume rows carry real born UIDs. Bind their lower ownership and
 # support incidence from the registered actual products before CAD projection;
 # edited source vertices need not lie on the original CAD Point/Curve image.
@@ -2909,20 +2946,8 @@ function _higher_transfinite_volume_classification(assembly,m,mesh,input,tag,
     source_rows=Dict(uid=>row for (row,uid) in enumerate(data.external_node_tags))
     node_owners=fill(primary,nnodes(mesh))
     parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(mesh)]
-    for (uid,row) in targets
-        source=get(source_rows,uid,0)
-        position=get(assembly.node_positions,uid,Int32(0))
-        source>0 && position>0 || throw(ArgumentError(
-            "$caller: transfinite boundary UID $uid lacks its actual lower record"))
-        record=assembly.nodes[position]
-        owner=data.node_entities[source]
-        owner in closure && owner[1]<3 && record.owner==owner &&
-            isequal(record.point,ntuple(axis->actual.coords[axis,source],3)) &&
-            isequal(record.point,ntuple(axis->mesh.coords[axis,row],3)) || throw(ArgumentError(
-                "$caller: transfinite boundary UID $uid changed coordinates or ownership"))
-        node_owners[row]=owner
-        parameters[row]=record.parameter===nothing ? nothing : copy(record.parameter)
-    end
+    _higher_transfinite_boundary_records!(node_owners,parameters,targets,source_rows,assembly,
+        data.node_entities,actual.coords,mesh.coords,closure,caller)
     edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
     quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
@@ -3158,7 +3183,7 @@ function _higher_hybrid_volume_input_classification(assembly,m,production,input,
         position>0 || throw(ArgumentError("$caller: hybrid lower UID $uid lacks its actual native record"))
         node_entities[row]=owner
         parameter=assembly.nodes[position].parameter
-        parameters[row]=parameter===nothing ? nothing : copy(parameter)
+        parameters[row]=parameter
     end
     edges=Dict{NTuple{2,Int32},Tuple{Int,Int32}}()
     faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
@@ -3220,7 +3245,7 @@ function _higher_volume_input_classification(assembly,m,mesh::Union{Mesh,MixedMe
         position=get(assembly.node_positions,uid,Int32(0))
         position>0 || throw(ArgumentError("$caller: Volume[$tag] source UID $uid lacks its native record"))
         parameter=assembly.nodes[position].parameter
-        parameters[row]=parameter===nothing ? nothing : copy(parameter)
+        parameters[row]=parameter
     end
     # Exact lower cell consumption is the admission certificate, independently
     # of coordinate proximity, CAD classification, and constructor row order.
@@ -3556,7 +3581,7 @@ function _higher_volume_wb_rebuild_constructor(assembly,m,wb,mapping,source_tags
             if row==0
                 push!(extra_uids,uid)
                 push!(extra_entities,node.owner)
-                push!(extra_params,node.parameter===nothing ? nothing : copy(node.parameter))
+                push!(extra_params,node.parameter)
                 push!(extra_coords,node.point)
                 row=Int32(length(data.external_node_tags)+length(extra_uids))
                 row_of_uid[uid]=row
@@ -5006,7 +5031,7 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
     _higher_ingest_native_inputs!(assembly,m,old)
     _higher_native_parameters!(assembly,m)
     _higher_complete_ranks!(ranks,assembly)
-    sort!(assembly.cells;by=_dim01_cell_order,alg=Base.Sort.MergeSort)
+    _dim01_sort_cells!(assembly.cells)
     high_order=if metric_surface===nothing
         _dim01_first_order!(assembly,m)
     else
@@ -5186,7 +5211,7 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
             native_orphan_births))
     end
     p2_pass=element_order>1 && any(cell->cell.owner[1]>0,assembly.cells)
-    sort!(assembly.cells;by=_dim01_cell_order,alg=Base.Sort.MergeSort)
+    _dim01_sort_cells!(assembly.cells)
     # Retained cells above the requested order take the general order path —
     # the same dispatch `set_order` uses — so a discrete entity storing mixed
     # P1/P3 cells converts rather than hitting the P2 pass's first-element guard.

@@ -397,6 +397,14 @@ end
 
 _dim01_cell_order(cell)=(cell.owner,_dim01_family_rank(cell.msh))
 
+# The stable sort of the cells by `_dim01_cell_order`. A generation appends
+# entities in that order already; a stable sort of sorted cells leaves them
+# as they are, so the sort (and its buffer) is skipped then.
+function _dim01_sort_cells!(cells::AbstractVector)
+    issorted(cells;by=_dim01_cell_order) && return cells
+    return sort!(cells;by=_dim01_cell_order,alg=Base.Sort.MergeSort)
+end
+
 # The cells of a finish as columns. Cell `i` has element type `msh[i]`, owner
 # `owner[i]`, label `tag[i]`, source label `source[i]` (when `sourced[i]`),
 # physical tag `physical[i]` and the node positions
@@ -686,7 +694,7 @@ function _dim01_ingest!(assembly,m,cached,cached_class;preserve_source_order::Bo
                     "ownership or coordinates"))
                 if known.parameter===nothing && parameter!==nothing
                     assembly.nodes[existing]=_Dim01Node(
-                        known.tag,known.point,known.owner,copy(parameter))
+                        known.tag,known.point,known.owner,parameter)
                 end
                 mapping[column]=existing
             else
@@ -1364,7 +1372,7 @@ function _dim01_native_support_receipt!(receipts,assembly,position,carriers)
     all(isfinite,node.point) && (node.parameter===nothing || all(isfinite,node.parameter)) ||
         throw(ArgumentError("$(assembly.caller): native CAD support is non-finite"))
     receipts[position]=_Dim01NativeSupportReceipt(node.tag,node.owner,node.point,
-        node.parameter===nothing ? nothing : copy(node.parameter),Int32[carriers...])
+        node.parameter,Int32[carriers...])
     return nothing
 end
 
@@ -2144,9 +2152,10 @@ function _dim01_finish!(assembly,m,entities,discarded,high_order,renumber,p2_pas
         push!(block_owners,classified);push!(external_cells,external)
         owners[msh]=classified
     end
-    projected_parameters=Union{Nothing,NodeParameter}[
-        Model._model_mesh_projected_parameter(owner,value)
-        for (owner,value) in zip(node_entities,node_parameters)]
+    # Parameters are values and a published column is never written, so the
+    # mesh and the classification share one column unless a projection
+    # changes a parameter.
+    projected_parameters=_dim01_projected_parameters(node_entities,node_parameters)
     # The arrays were built for this mesh. Those the classification below
     # also keeps are copied once; the rest are handed over, and the structure
     # is checked once instead of at each of three copies.
@@ -2334,6 +2343,21 @@ function _dim01_reconcile_block!(records::Dict{Tuple{Int,Int},DiscreteEntity},di
     return nothing
 end
 
+# Each node's parameters projected onto its owner's dimension; `parameters`
+# itself when no projection changes one.
+function _dim01_projected_parameters(owners::Vector{Tuple{Int,Int32}},parameters::NodeParameterColumn)
+    for (row,value) in enumerate(parameters)
+        projected=Model._model_mesh_projected_parameter(owners[row],value)
+        isequal(projected,value) && continue
+        result=copy(parameters)
+        for position in row:length(parameters)
+            result[position]=Model._model_mesh_projected_parameter(owners[position],parameters[position])
+        end
+        return result
+    end
+    return parameters
+end
+
 function _dim01_reconcile_records!(m,entities,mesh,node_tag_map;runtime_parameters=nothing)
     data=mesh.entity_data
     positions_by_owner=Dict{Tuple{Int,Int},Vector{Int}}()
@@ -2341,7 +2365,6 @@ function _dim01_reconcile_records!(m,entities,mesh,node_tag_map;runtime_paramete
         push!(get!(()->Int[],positions_by_owner,(owner[1],Int(owner[2]))),position)
     end
     records=Dict{Tuple{Int,Int},DiscreteEntity}()
-    no_parameter=NodeParameter()
     for entity in entities
         dim,tag=entity
         previous=_dim01_record(m,entity)
@@ -2357,7 +2380,7 @@ function _dim01_reconcile_records!(m,entities,mesh,node_tag_map;runtime_paramete
         positions=get(positions_by_owner,entity,Int[])
         record.node_tags=copy(data.external_node_tags[positions])
         record.node_coords=mesh.coords[:,positions]
-        parameters=data.node_parametric[positions]
+        parameters=Base.view(data.node_parametric,positions)
         if all(value->value!==nothing && length(value)==dim,parameters)
             # One column per node, written in place: splatting the vectors
             # into `hcat` dispatches on their number.
@@ -2370,11 +2393,14 @@ function _dim01_reconcile_records!(m,entities,mesh,node_tag_map;runtime_paramete
             record.node_params=zeros(0,length(positions))
         end
         if runtime_parameters!==nothing
-            # Nodes without parameters hold the empty parameter.
-            native=Dict{UInt64,NodeParameter}();sizehint!(native,length(positions))
+            # A node without parameters has no entry: its record reads
+            # `nothing` either way, since `node_params` has rows only when
+            # every node has parameters.
+            native=Dict{UInt64,NodeParameter}()
             for position in positions
                 value=runtime_parameters[position]
-                native[data.external_node_tags[position]]=value===nothing ? no_parameter : value
+                value===nothing && continue
+                native[data.external_node_tags[position]]=value
             end
             record.node_native_params=native
         else
@@ -2473,7 +2499,7 @@ function _generate_dim01_plan(source_model,cached,cached_class,dimension::Int,
     # exact result counts before allocating final coordinate/connectivity arrays.
     assembly.max_nodes=min(Int(typemax(Int32)),Base.checked_add(length(assembly.nodes),Int(max_nodes)))
     assembly.max_cells=min(Int(typemax(Int32)),Base.checked_add(length(assembly.cells),Int(max_cells)))
-    sort!(assembly.cells;by=_dim01_cell_order,alg=Base.Sort.MergeSort)
+    _dim01_sort_cells!(assembly.cells)
     high_order=_dim01_first_order!(assembly,m;retired_nodes)
     discarded=Set{Tuple{Int,Int32}}()
     if dimension==1
@@ -2549,7 +2575,7 @@ function _set_order_dim01_plan(source_model,cached,cached_class,order::Int,calle
     end
     assembly.max_nodes=min(Int(typemax(Int32)),Base.checked_add(length(assembly.nodes),Int(max_nodes)))
     assembly.max_cells=min(Int(typemax(Int32)),Base.checked_add(length(assembly.cells),Int(max_cells)))
-    sort!(assembly.cells;by=_dim01_cell_order,alg=Base.Sort.MergeSort)
+    _dim01_sort_cells!(assembly.cells)
     high_order=order==1 ? _dim01_first_order!(assembly,m;skip_discrete=false) :
                          falses(length(assembly.nodes))
     geometry_birth=_dim01_geometry_birth(m.meshing.mesh_authority)

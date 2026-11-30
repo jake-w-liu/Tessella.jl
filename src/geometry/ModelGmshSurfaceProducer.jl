@@ -235,7 +235,7 @@ function _gmsh_native_surface_add_source!(source,m,mesh,row,frame,caller;
         "$caller: actual lower node $tag has non-finite Surface parameters"))
     push!(source.x,u);push!(source.y,v);push!(source.tags,tag)
     push!(source.owners,owner);push!(source.world,point)
-    push!(source.parameters,parameter===nothing ? nothing : copy(parameter))
+    push!(source.parameters,parameter)
     position=length(source.tags);source.positions[tag]=position
     owner[1]==0 && (source.point_positions[Int(owner[2])]=position)
     return position
@@ -1334,7 +1334,7 @@ function _model_periodic_surface_production(m::GeoModel,
             coords[:,row].=product.coords[:,position]
             owners[row]=target_data.node_entities[position]
             parameter=target_data.node_parametric[position]
-            parameters[row]=parameter===nothing ? nothing : copy(parameter)
+            parameters[row]=parameter
             retained[row]=true
         end
     end

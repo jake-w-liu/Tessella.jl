@@ -6,48 +6,128 @@
 # its UID incidence, independently of coordinates and diagonal selection.
 include("ModelTransfiniteGridAlias.jl")
 
-function _model_transfinite_grid_partition(panels,cells,caller)
-    possible=Dict{Tuple,Int}()
-    supports=Vector{Vector{UInt64}}()
-    for (index,panel) in enumerate(panels)
-        vertices=unique(UInt64.(collect(panel)))
-        length(vertices) in (3,4) || throw(ArgumentError(
-            "$caller: transfinite grid cell has no triangle or quadrilateral support"))
-        push!(supports,vertices)
-        keys=Tuple[Tuple(sort(vertices))]
-        if length(vertices)==4
-            for missing in 1:4
-                push!(keys,Tuple(sort(UInt64[vertices[i] for i in 1:4 if i!=missing])))
-            end
+# The node identities of a grid cell in increasing order, with their count:
+# the key its UID incidence is looked up by. A cell of more than four nodes
+# has count -1 (no grid cell has that support).
+struct _ModelGridKey
+    count::Int8
+    ids::NTuple{4,UInt64}
+end
+
+function _model_grid_key(cell)
+    ids=(UInt64(0),UInt64(0),UInt64(0),UInt64(0));count=0
+    for value in cell
+        count+=1
+        count<=4 || return _ModelGridKey(Int8(-1),ids)
+        id=UInt64(value)
+        slot=count
+        while slot>1 && ids[slot-1]>id
+            ids=Base.setindex(ids,ids[slot-1],slot);slot-=1
         end
-        for key in keys
+        ids=Base.setindex(ids,id,slot)
+    end
+    return _ModelGridKey(Int8(count),ids)
+end
+
+# Whether the key's identities are distinct (they are sorted).
+function _model_grid_key_distinct(key::_ModelGridKey)
+    for slot in 2:key.count
+        key.ids[slot]==key.ids[slot-1] && return false
+    end
+    return true
+end
+
+# The key of `vertices` (a support of `count` distinct identities) without
+# its slot `missing`.
+function _model_grid_key_without(vertices::NTuple{4,UInt64},count::Int,missing::Int)
+    return _model_grid_key(ntuple(slot->vertices[slot<missing ? slot : slot+1],3))
+end
+
+# Whether `key` (sorted) holds `id`.
+function _model_grid_key_holds(key::_ModelGridKey,id::UInt64)
+    for slot in 1:key.count
+        key.ids[slot]==id && return true
+    end
+    return false
+end
+
+# The distinct identities of a panel in first-occurrence order and their
+# number (`unique` of the panel).
+function _model_grid_support(panel)
+    vertices=(UInt64(0),UInt64(0),UInt64(0),UInt64(0));count=0
+    for value in panel
+        id=UInt64(value);seen=false
+        for slot in 1:count
+            vertices[slot]==id && (seen=true;break)
+        end
+        seen && continue
+        count+=1
+        count<=4 || return vertices,count
+        vertices=Base.setindex(vertices,id,count)
+    end
+    return vertices,count
+end
+
+function _model_transfinite_grid_partition(panels,cells,caller)
+    possible=Dict{_ModelGridKey,Int}()
+    sizehint!(possible,5*length(panels))
+    supports=Vector{NTuple{4,UInt64}}(undef,length(panels))
+    counts=Vector{Int}(undef,length(panels))
+    for (index,panel) in enumerate(panels)
+        vertices,count=_model_grid_support(panel)
+        count in (3,4) || throw(ArgumentError(
+            "$caller: transfinite grid cell has no triangle or quadrilateral support"))
+        supports[index]=vertices;counts[index]=count
+        for missing in 0:(count==4 ? 4 : 0)
+            key=missing==0 ? _model_grid_key(ntuple(slot->vertices[slot],count)) :
+                _model_grid_key_without(vertices,count,missing)
             haskey(possible,key) && throw(ArgumentError(
                 "$caller: transfinite grid cells have ambiguous UID incidence"))
             possible[key]=index
         end
     end
-    grouped=[Tuple[] for _ in panels]
-    mapping=Dict{Tuple,Int}()
+    # The cells each panel receives: their number and the first two.
+    received=zeros(Int,length(panels))
+    first_faces=Vector{_ModelGridKey}(undef,length(panels))
+    second_faces=Vector{_ModelGridKey}(undef,length(panels))
+    mapping=Dict{_ModelGridKey,Int}()
+    sizehint!(mapping,length(cells))
     for cell in cells
-        face=Tuple(sort(UInt64.(collect(cell))))
-        length(face) in (3,4) && allunique(face) || throw(ArgumentError(
+        face=_model_grid_key(cell)
+        face.count in (3,4) && _model_grid_key_distinct(face) || throw(ArgumentError(
             "$caller: transfinite boundary cell has invalid UID incidence"))
         index=get(possible,face,0)
         index>0 || throw(ArgumentError(
             "$caller: transfinite boundary cell crosses its recorded grid cells"))
         haskey(mapping,face) && throw(ArgumentError(
             "$caller: transfinite boundary cell repeats UID incidence"))
-        mapping[face]=index;push!(grouped[index],face)
+        mapping[face]=index
+        received[index]+=1
+        received[index]==1 && (first_faces[index]=face)
+        received[index]==2 && (second_faces[index]=face)
     end
-    for (vertices,faces) in zip(supports,grouped)
-        whole=Tuple(sort(vertices))
-        length(faces)==1 && only(faces)==whole && continue
-        length(vertices)==4 && length(faces)==2 && all(face->length(face)==3,faces) ||
+    for index in eachindex(supports)
+        vertices=supports[index];count=counts[index]
+        whole=_model_grid_key(ntuple(slot->vertices[slot],count))
+        received[index]==1 && first_faces[index]==whole && continue
+        count==4 && received[index]==2 && first_faces[index].count==3 &&
+            second_faces[index].count==3 ||
             throw(ArgumentError("$caller: transfinite grid cell lacks complete boundary coverage"))
-        first,second=Set(faces[1]),Set(faces[2])
-        shared=intersect(first,second)
-        union(first,second)==Set(vertices) && length(shared)==2 &&
-            (shared==Set((vertices[1],vertices[3])) || shared==Set((vertices[2],vertices[4]))) ||
+        first,second=first_faces[index],second_faces[index]
+        # Two triangles of distinct identities: they cover the four
+        # vertices and share two of them exactly when their union has four.
+        shared=0;covered=true
+        for slot in 1:4
+            id=vertices[slot]
+            in_first=_model_grid_key_holds(first,id);in_second=_model_grid_key_holds(second,id)
+            covered&=in_first || in_second
+            shared+=in_first && in_second
+        end
+        diagonal=(_model_grid_key_holds(first,vertices[1]) && _model_grid_key_holds(second,vertices[1]) &&
+                  _model_grid_key_holds(first,vertices[3]) && _model_grid_key_holds(second,vertices[3])) ||
+                 (_model_grid_key_holds(first,vertices[2]) && _model_grid_key_holds(second,vertices[2]) &&
+                  _model_grid_key_holds(first,vertices[4]) && _model_grid_key_holds(second,vertices[4]))
+        covered && shared==2 && diagonal ||
             throw(ArgumentError("$caller: transfinite grid triangle pair has an invalid diagonal"))
     end
     return mapping
@@ -152,16 +232,23 @@ function _model_transfinite_grid_panels(ids,extents,caller)
     width,height=extents
     width>0 && height>0 && length(ids)==(width+1)*(height+1) || throw(ArgumentError(
         "$caller: transfinite boundary grid extent does not align with its UID rows"))
-    panels=Vector{UInt64}[]
+    panels=NTuple{4,UInt64}[]
+    sizehint!(panels,width*height)
     stride=width+1
     for j in 0:height-1,i in 0:width-1
         first=i+1+j*stride
-        panel=UInt64[ids[first],ids[first+1],ids[first+1+stride],ids[first+stride]]
-        length(unique(panel))>=3 || continue # Collapsed/compact aliased slots are not cells.
+        panel=(UInt64(ids[first]),UInt64(ids[first+1]),UInt64(ids[first+1+stride]),UInt64(ids[first+stride]))
+        _model_grid_support(panel)[2]>=3 || continue # Collapsed/compact aliased slots are not cells.
         push!(panels,panel)
     end
     return panels
 end
+
+# The source UIDs of one linear Surface cell, in its order.
+const _ModelGridCell=Union{NTuple{3,UInt64},NTuple{4,UInt64}}
+# A cell type and its source UIDs. Written as a union of tuples, the vector
+# holds them inline (a tuple with a union field would be boxed).
+const _ModelGridSourceCell=Union{Tuple{Int,NTuple{3,UInt64}},Tuple{Int,NTuple{4,UInt64}}}
 
 # Keep the actual input and its ordered Surface products with the logical grids.
 # The grid cells precede the independent Surface and Region diagonal choices.
@@ -169,7 +256,7 @@ struct _ModelTransfiniteGridFace
     owner::Int32
     ids::Vector{UInt64}
     extents::NTuple{2,Int}
-    cells::Vector{Tuple{Int,Tuple}}
+    cells::Vector{_ModelGridSourceCell}
     element_tags::Vector{Vector{UInt64}}
     atomic_cells::Union{Nothing,Vector{NTuple{3,UInt64}}}
 end
@@ -187,22 +274,36 @@ _ModelTransfiniteGridReceipt(input,faces)=_ModelTransfiniteGridReceipt(input,fac
 
 function _model_transfinite_grid_source_cells(input,product,caller)
     data=input.mesh.entity_data
-    cells=Tuple{Int,Tuple}[]
+    cells=_ModelGridSourceCell[]
     length(product.blocks)==length(product.element_tags) || throw(ArgumentError(
         "$caller: transfinite Surface product lacks its element bindings"))
     for (block,tags) in zip(product.blocks,product.element_tags)
         isempty(block.nodes) && continue
         block.msh in (2,3) && length(tags)==size(block.nodes,2) || throw(ArgumentError(
             "$caller: transfinite grid requires bound linear Surface cells"))
-        for column in axes(block.nodes,2)
-            ids=Tuple(data.external_node_tags[product.rows[block.nodes[row,column]]]
-                      for row in axes(block.nodes,1))
-            allunique(ids) || throw(ArgumentError(
-                "$caller: transfinite Surface cell repeats a source UID"))
-            push!(cells,(Int(block.msh),ids))
-        end
+        sizehint!(cells,length(cells)+size(block.nodes,2))
+        _model_transfinite_grid_source_cells!(cells,Int(block.msh),block.nodes,product.rows,
+            data.external_node_tags,caller)
     end
     isempty(cells) && throw(ArgumentError("$caller: transfinite Surface grid has no cells"))
+    return cells
+end
+
+function _model_transfinite_grid_source_cells!(cells::Vector{_ModelGridSourceCell},msh::Int,
+        nodes::Matrix{Int32},rows::AbstractVector{<:Integer},labels::Vector{UInt64},caller)
+    for column in axes(nodes,2)
+        a=labels[rows[nodes[1,column]]];b=labels[rows[nodes[2,column]]];c=labels[rows[nodes[3,column]]]
+        if msh==2
+            a!=b && a!=c && b!=c || throw(ArgumentError(
+                "$caller: transfinite Surface cell repeats a source UID"))
+            push!(cells,(msh,(a,b,c)))
+        else
+            d=labels[rows[nodes[4,column]]]
+            a!=b && a!=c && a!=d && b!=c && b!=d && c!=d || throw(ArgumentError(
+                "$caller: transfinite Surface cell repeats a source UID"))
+            push!(cells,(msh,(a,b,c,d)))
+        end
+    end
     return cells
 end
 
@@ -266,9 +367,9 @@ end
 function _model_transfinite_grid_boundary(receipt,input,source_tags,actual_faces,caller;mesh=nothing)
     receipt isa _ModelTransfiniteGridReceipt && receipt.input===input || throw(ArgumentError(
         "$caller: transfinite boundary lacks its current grid receipt"))
-    panels=Vector{UInt64}[]
+    panels=NTuple{4,UInt64}[]
     owners=Int32[]
-    surface_cells=Tuple[]
+    surface_cells=_ModelGridCell[]
     for face in receipt.faces
         product=get(input.products,(2,face.owner),nothing)
         product!==nothing && product.owner==(2,face.owner) || throw(ArgumentError(
@@ -306,7 +407,7 @@ function _model_transfinite_grid_boundary(receipt,input,source_tags,actual_faces
     mapping=_model_transfinite_grid_partition(panels,volume_cells,caller)
     result=Dict{Tuple,Tuple{Int,Int32}}()
     for (face,ids) in zip(row_faces,volume_cells)
-        result[face]=(2,owners[mapping[Tuple(sort(collect(ids)))]])
+        result[face]=(2,owners[mapping[_model_grid_key(ids)]])
     end
     return result
 end
