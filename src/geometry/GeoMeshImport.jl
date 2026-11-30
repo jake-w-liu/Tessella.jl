@@ -387,9 +387,10 @@ function _geo_import_cleared_native_factory!(m,context,file,caller)
     _geo_native_lower_factory_scope(m,context,file) || return false
     previous=m.meshing.mesh_authority
     switch_tags=_geo_mesh_switch_tags(context)
+    ignore_periodicity_msh2=_geo_mesh_ignore_periodicity(context)
     mixed,identities=Elements._read_mixed_msh_factory_with_identities(file,
         Elements._mixed_msh_factory_context(context.mesh_node_max,context.mesh_element_max);
-        switch_tags)
+        switch_tags,ignore_periodicity_msh2)
     plan=Model._model_mesh_factory_authority(m,mixed,identities,previous;caller)
     actual=plan.authority.mesh
     carrier=_geo_mixed_simplex_mesh(actual,caller)
@@ -419,7 +420,7 @@ end
 # A real file frontend can stage this same importer without generating a GEO
 # wrapper or installing a temporary model in the live API session.
 function _geo_stage_mesh_file(file;context_lc=1.0,forced_bbox=false,
-                              switch_tags=false)
+                              switch_tags=false,ignore_periodicity=true)
     model=GeoModel();context=_GeoNumericContext()
     model.name=splitext(basename(file))[1]
     context.file_name=String(file)
@@ -429,6 +430,8 @@ function _geo_stage_mesh_file(file;context_lc=1.0,forced_bbox=false,
     # session's option table seeds it into the staged context.
     switch_tags &&
         (context.option_numbers[("Mesh",0,"SwitchElementTags")]=1.0)
+    ignore_periodicity ||
+        (context.option_numbers[("Mesh",0,"IgnorePeriodicity")]=0.0)
     _geo_import_mesh_file!(model,context,file,"API.open")
     return (model=model,mesh=context.mesh,params=nothing,transfinite_tri=nothing,
         mesh_node_max=context.mesh_node_max,mesh_element_max=context.mesh_element_max,
@@ -448,13 +451,15 @@ function _geo_seed_mesh_context!(context,seed)
 end
 
 function _geo_stage_mesh_merge(file,model,seed;context_lc=1.0,forced_bbox=false,
-                               switch_tags=false,match_options=nothing)
+                               switch_tags=false,ignore_periodicity=true,match_options=nothing)
     context=_GeoNumericContext();_geo_seed_mesh_context!(context,seed)
     context.file_name=String(file)
     context.native_context_lc=context_lc
     context.native_context_forced_bbox=forced_bbox
     switch_tags &&
         (context.option_numbers[("Mesh",0,"SwitchElementTags")]=1.0)
+    ignore_periodicity ||
+        (context.option_numbers[("Mesh",0,"IgnorePeriodicity")]=0.0)
     # `Geometry.MatchGeomAndMesh` is a stored session option — the staged
     # context reads it through `_geo_match_active` like a `.geo` assignment.
     if match_options!==nothing
@@ -474,6 +479,10 @@ end
 # consumed when an MSH 2.2 file is merged/imported through this context.
 _geo_mesh_switch_tags(context)=
     !iszero(_geo_option_number(context,"Mesh",0,"SwitchElementTags"))
+# `Mesh.IgnorePeriodicity` (Gmsh default 1): an MSH 2.2 `$Periodic` section is
+# skipped unless the option is cleared before the file is read.
+_geo_mesh_ignore_periodicity(context)=
+    !iszero(something(_geo_option_number(context,"Mesh",0,"IgnorePeriodicity"),1.0))
 
 const _IMPORT_MSH2_PARTITIONS=Ref{Any}(nothing)
 
@@ -614,7 +623,8 @@ function _geo_import_mesh_file!(m,context,file,caller)
     _geo_match_active(m,context) &&
         return _geo_match_mesh_file!(m,context,file,caller)
     switch_tags=_geo_mesh_switch_tags(context)
-    mixed,identities=Elements._read_mixed_msh_with_identities(file;switch_tags)
+    mixed,identities=Elements._read_mixed_msh_with_identities(file;switch_tags,
+        ignore_periodicity_msh2=_geo_mesh_ignore_periodicity(context))
     # Old-style MSH 2.2 partition numbers are converted to partition entities
     # by the API session once the model is published.
     _IMPORT_MSH2_PARTITIONS[]=isempty(identities.element_partitions) ? nothing :
