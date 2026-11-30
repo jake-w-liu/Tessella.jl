@@ -9272,7 +9272,9 @@ function _exec_line!(m::GeoModel,line::AbstractString,
     elseif (physical=_geo_physical_declaration(line)) !== nothing
         caller="execute_geo: Physical $(physical.kind)"
         dim=_geo_physical_kind_dim(physical,context,caller)
-        name=physical.name===nothing ? "" : physical.name
+        name=physical.name_source!==nothing ?
+            _geo_eval_string(physical.name_source,context,"$caller name") :
+            physical.name===nothing ? "" : physical.name
         physical.tag_source===nothing && isempty(name) && throw(ArgumentError(
             "$caller: an automatic group requires a nonempty name"))
         # `PhysicalId_per_dim_entity`: an `FExpr` is the raw `(int)` tag —
