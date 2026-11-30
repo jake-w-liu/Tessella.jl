@@ -1894,6 +1894,18 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                 cycles,opof,ar->_occ_arc_operand_edge(reps,i,ar),
                 (j,region)->_occ_region_in_operand(reps[j],f,arcs,cycles,
                                                    region,tol,caller)))
+            # where the face builder's path walk starts each piece of a sheet
+            # (`_brep_path_order`); the piece order stays the rule above
+            pfirsts=nothing
+            if !isvol[i]
+                po=_brep_path_order(S,f,regions,arcs,cycles,tol;sheet=true)
+                if po!==nothing
+                    pfirsts=Dict{Int,Tuple{Any,Bool}}()
+                    for (r,pf) in zip(po[1],po[2])
+                        pfirsts[r[1]]=pf
+                    end
+                end
+            end
             (length(regions)==1 &&
              wires_original(S,arcs,cycles,regions[1])) ||
                 (touched[i]=true)
@@ -2000,6 +2012,7 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                            t0=arcs[k].t0,t1=arcs[k].t1,crv=arcs[k].crv,
                            vt0=arcs[k].vt0,vt1=arcs[k].vt1,neg=arcs[k].neg)
                          for (k,fwd) in cycles[c] ] for c in region ]
+                pf=pfirsts===nothing ? nothing : get(pfirsts,region[1],nothing)
                 if !isvol[i] && isempty(lin) && isempty(lout)
                     # sheet region touching no volume — a free result face
                     if _brep_label_keep(op,linL|loutL,nobj) ||
@@ -2007,7 +2020,7 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                         push!(sheet_out,
                               (sg=f.sg,stag=f.stag,wires=wires,
                                uses=Tuple{UInt64,Int}[],oi=i,ruv=uv,rk=ri,sgn=1,
-                               sev=sec_edges))
+                               sev=sec_edges,pfirst=pf))
                     else
                         touched[i]=true
                     end
@@ -2021,7 +2034,8 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                     else
                         push!(sheet_out,(sg=f.sg,stag=f.stag,wires=wires,
                                          uses=Tuple{UInt64,Int}[],oi=i,
-                                         ruv=uv,rk=ri,sgn=1,sev=sec_edges))
+                                         ruv=uv,rk=ri,sgn=1,sev=sec_edges,
+                                         pfirst=pf))
                         continue
                     end
                 end
@@ -2032,7 +2046,7 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                     # image; it is not a cell wall of any volume piece
                     push!(sheet_out,(sg=f.sg,stag=f.stag,wires=wires,
                                      uses=Tuple{UInt64,Int}[],oi=i,ruv=uv,rk=ri,
-                                     sgn=1,sev=sec_edges))
+                                     sgn=1,sev=sec_edges,pfirst=pf))
                     continue
                 end
                 emb=NamedTuple[]
@@ -2043,7 +2057,7 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                 end
                 push!(kept,(sg=f.sg,stag=f.stag,wires=wires,uses=uses,
                             sgn=uses[1][2],oi=i,ruv=uv,rk=ri,sev=sec_edges,
-                            emb=emb))
+                            emb=emb,pfirst=isvol[i] ? nothing : pf))
             end
         end
     end
@@ -2649,6 +2663,14 @@ function _occ_sheet_spec_canon(spec,rep,split::Bool=false,brank=nothing)
                 (best===nothing || r<best[1]) && (best=(r,k))
             end
             start=best===nothing ? 1 : best[2]
+        end
+        # the face builder's path walk (`_brep_path_order`) decides where
+        # the outer wire starts
+        pf=wi==outer ? get(spec,:pfirst,nothing) : nothing
+        if pf!==nothing
+            k=findfirst(ar->ar.key==pf[1] && ar.fwd==pf[2],w)
+            k===nothing && (k=findfirst(ar->ar.key==pf[1],w))
+            k===nothing || return k==1 ? w : vcat(w[k:n],w[1:k-1])
         end
         if split && brank!==nothing && wi==outer
             rank,vpts=brank
