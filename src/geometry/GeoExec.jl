@@ -13081,9 +13081,13 @@ function _geo_exec_command!(m::GeoModel,word::AbstractString,
                 # 2-D-only mesh above skipped it entirely (no regions).
                 # `positive` performs upstream's final positive-volume
                 # correction on the way out.
-                _netgen_optimize_tetrahedra(mesh;rounds=1).mesh :
+                _netgen_optimize_tetrahedra(mesh).mesh :
                 smooth_optimize(mesh;iters=1,require_positive_tets=false)
-            receipt=_geo_geometry_coordinate_receipt(context.mesh_geometry_parts,replacement,caller)
+            # NETGEN replaces volume vertices; the coordinate receipt only
+            # describes a carrier with the same rows.
+            receipt=nnodes(replacement)==nnodes(mesh) ?
+                _geo_geometry_coordinate_receipt(context.mesh_geometry_parts,replacement,caller) :
+                nothing
             context.mesh=replacement;context.mesh_geometry_parts=receipt
         else
             _geo_mesh_dim_cells(mesh,2)>0 || return nothing

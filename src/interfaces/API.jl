@@ -12296,12 +12296,14 @@ layer-extruded volumes retain their optimizer exclusion. Regions also owning
 hexahedra, prisms or pyramids keep the swap arm but skip relocation, matching
 `optimizeMeshGRegion`. Surviving elements keep their identities and
 interpolation vertices, while new tetrahedra receive native constructor
-identities. Mesh.Renumber controls the final numbering. `"Netgen"` runs the
-native Netgen-role pass — certified edge swaps plus a per-point worst-cell
-quality line search, without Netgen's node-removal or midpoint-insertion
-moves — on each region's tetrahedra. It ignores `niter` and `dim_tags`,
-shares the same region exclusions, and skips hybrid regions with upstream's
-`Skipping Netgen optimizer for hybrid mesh` information.
+identities. Mesh.Renumber controls the final numbering. `"Netgen"` runs
+Gmsh's NETGEN pass (`optimizeMeshGRegionNetgen`, a port of the NETGEN copy
+Gmsh ships): each region's vertices and tetrahedra are replaced by new ones
+after edge collapses, edge splits, 3-2/4-4/n-(2n-4) and 2-3 swaps and BFGS
+vertex smoothing, so node and element counts change as in Gmsh. It ignores
+`niter` and `dim_tags`, shares the same region exclusions, and skips hybrid
+regions with upstream's `Skipping Netgen optimizer for hybrid mesh`
+information.
 `"Relocate3D"` applies native golden-section relocation to the catalogued
 volume families (linear and high-order tetrahedra, hexahedra, prisms and
 pyramids where sampled SICN quality exists), including explicit tagged

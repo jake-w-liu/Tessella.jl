@@ -81,7 +81,116 @@ function _native_optimize_embedded(m,region,cells,positions)
     return faces,edges
 end
 
+# Retired vertices of a Region NETGEN re-meshed: this owner is passed to the
+# finish as discarded, so the rows vanish without renumbering the others.
+const _NATIVE_NETGEN_RETIRED=(-1,Int32(0))
+
+# optimizeMeshGRegionNetgen: buildNetgenStructure (boundary vertices of the
+# Region's faces sorted by number, then the Region's vertices, boundary
+# triangles face by face, the tetrahedra), NETGEN, deMeshGRegion and
+# TransferVolumeMesh (new vertices and tetrahedra with new numbers).
+function _native_netgen_region!(assembly,m,region,cells;keep_old=false)
+    owner=(3,Int32(region))
+    faces=Int[]
+    try
+        for (dimension,face) in Model.model_boundary(m,[(3,region)],false,false)
+            dimension==2 && push!(faces,abs(face))
+        end
+    catch err
+        # Boolean Volumes without stored topology cannot answer the query.
+        err isa InterruptException && rethrow()
+        empty!(faces)
+    end
+    if isempty(faces)
+        # No stored topology: the Surfaces that carry a boundary face of the
+        # Region's tetrahedra, in tag order.
+        bounding=Set{NTuple{3,Int32}}()
+        for cell in cells,face in ((1,2,3),(1,2,4),(1,3,4),(2,3,4))
+            key=Tuple(sort!(Int32[cell.nodes[face[1]],cell.nodes[face[2]],cell.nodes[face[3]]]))
+            key in bounding ? delete!(bounding,key) : push!(bounding,key)
+        end
+        found=Set{Int}()
+        for cell in assembly.cells
+            cell.owner[1]==2 && msh_spec(cell.msh).family===:tri || continue
+            key=Tuple(sort!(Int32[cell.nodes[1],cell.nodes[2],cell.nodes[3]]))
+            key in bounding && push!(found,Int(cell.owner[2]))
+        end
+        append!(faces,sort!(collect(found)))
+    end
+    index=zeros(Int32,length(assembly.nodes))
+    triangles_by_face=Dict{Int,Vector{NTuple{3,Int32}}}()
+    for face in faces
+        triangles_by_face[face]=NTuple{3,Int32}[]
+    end
+    for cell in assembly.cells
+        cell.owner[1]==2 || continue
+        list=get(triangles_by_face,Int(cell.owner[2]),nothing)
+        list===nothing && continue
+        msh_spec(cell.msh).family===:tri || continue
+        push!(list,(cell.nodes[1],cell.nodes[2],cell.nodes[3]))
+    end
+    boundary=Int32[]
+    for face in faces,t in triangles_by_face[face],q in t
+        if index[q]==0
+            index[q]=Int32(-1);push!(boundary,q)
+        end
+    end
+    sort!(boundary;by=q->assembly.nodes[q].tag)
+    points=NTuple{3,Float64}[]
+    for q in boundary
+        push!(points,assembly.nodes[q].point);index[q]=Int32(length(points))
+    end
+    nb=length(points)
+    volume=Int32[]
+    for q in eachindex(assembly.nodes)
+        assembly.nodes[q].owner==owner || continue
+        index[q]==0 || continue
+        push!(volume,Int32(q))
+        push!(points,assembly.nodes[q].point);index[q]=Int32(length(points))
+    end
+    triangles=NTuple{3,Int32}[]
+    for face in faces,t in triangles_by_face[face]
+        push!(triangles,(index[t[1]],index[t[2]],index[t[3]]))
+    end
+    tets=NTuple{4,Int32}[]
+    for cell in cells
+        t=(index[cell.nodes[1]],index[cell.nodes[2]],index[cell.nodes[3]],index[cell.nodes[4]])
+        # A vertex embedded in the Region is not given to NETGEN; Gmsh's result
+        # is then undefined, so the Region is left as it is.
+        all(>(0),t) || return cells
+        push!(tets,t)
+    end
+    new_points,out=Model._netgen_optimize_region(points,nb,triangles,tets)
+    # deMeshGRegion leaves a fully discrete Region's mesh in place (a forced
+    # pass): the old vertices and tetrahedra stay and NETGEN's are added.
+    keep_old && (volume=Int32[])
+    for q in volume
+        node=assembly.nodes[q]
+        delete!(assembly.node_positions,node.tag)
+        assembly.nodes[q]=_Dim01Node(node.tag,node.point,_NATIVE_NETGEN_RETIRED,node.parameter)
+    end
+    first=length(assembly.nodes)
+    for p in new_points
+        assembly.node_max+=UInt64(1)
+        push!(assembly.nodes,_Dim01Node(assembly.node_max,p,owner,nothing))
+        assembly.node_positions[assembly.node_max]=Int32(length(assembly.nodes))
+    end
+    physical=cells[1].physical
+    replacement=Vector{_Dim01Cell}(undef,length(out))
+    for (i,t) in enumerate(out)
+        nodes=Vector{Int32}(undef,4)
+        for s in 1:4
+            nodes[s]=t[s]<=nb ? boundary[t[s]] : Int32(first+t[s]-nb)
+        end
+        assembly.cell_max+=UInt64(1)
+        replacement[i]=_Dim01Cell(4,owner,nodes,assembly.cell_max,assembly.cell_max,physical)
+    end
+    return keep_old ? vcat(cells,replacement) : replacement
+end
+
 function _native_optimize_region!(assembly,m,region,cells;netgen=false,relocate=true)
+    netgen && return _native_netgen_region!(assembly,m,region,cells;
+        keep_old=_native_optimize_fully_discrete(m,region))
     rows=Int32[];positions=Dict{Int32,Int32}()
     for cell in cells,slot in 1:4
         node=cell.nodes[slot]
@@ -105,16 +214,10 @@ function _native_optimize_region!(assembly,m,region,cells;netgen=false,relocate=
         original[cell.tag]=cell
     end
     faces,edges=_native_optimize_embedded(m,region,assembly.cells,positions)
-    product=if netgen
-        Model._netgen_optimize_tetrahedra(Mesh(coords;tets=connectivity,tet_tag=physical);
-            element_numbers=numbers,element_high_water=assembly.cell_max,movable=movement,
-            embedded_faces=faces,embedded_edges=edges,positive=false)
-    else
-        Model._gmsh_optimize_tetrahedra(Mesh(coords;tets=connectivity,tet_tag=physical);
-            element_numbers=numbers,element_high_water=assembly.cell_max,movable=movement,
-            threshold=OPTIONS["Mesh.OptimizeThreshold"],embedded_faces=faces,
-            embedded_edges=edges,positive=false,relocate=relocate)
-    end
+    product=Model._gmsh_optimize_tetrahedra(Mesh(coords;tets=connectivity,tet_tag=physical);
+        element_numbers=numbers,element_high_water=assembly.cell_max,movable=movement,
+        threshold=OPTIONS["Mesh.OptimizeThreshold"],embedded_faces=faces,
+        embedded_edges=edges,positive=false,relocate=relocate)
     assembly.cell_max=product.element_high_water
     for (row,node) in enumerate(rows)
         previous=assembly.nodes[node]
@@ -202,7 +305,7 @@ function _native_default_optimize_locked!(force,pairs,caller;netgen=false)
     end
     isempty(assembly.nodes) && isempty(assembly.cells) && return nothing
     renumber=!iszero(OPTIONS["Mesh.Renumber"])
-    plan=_dim01_finish!(assembly,source,model_entities(source),Set{Tuple{Int,Int32}}(),
+    plan=_dim01_finish!(assembly,source,model_entities(source),Set([_NATIVE_NETGEN_RETIRED]),
         falses(length(assembly.nodes)),renumber,false;
         save_all=!iszero(OPTIONS["Mesh.SaveAll"]),source_mesh=actual,
         source_node_positions=mapping)

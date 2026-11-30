@@ -85,6 +85,17 @@ End of exception.
 
 The full GPL version 2 text is in [GPL-2.0-or-later.txt](GPL-2.0-or-later.txt).
 
+## NETGEN
+
+```text
+NETGEN, the copy distributed with Gmsh 4.15.2 in contrib/Netgen (svn revision
+469), by Joachim Schoeberl. The libsrc sources are distributed under the GNU
+Lesser General Public License, version 2.1 of the License, or (at your option)
+any later version.
+```
+
+The full LGPL version 2.1 text is in [LGPL-2.1-only.txt](LGPL-2.1-only.txt).
+
 ## Tetgen/BR
 
 ```text
