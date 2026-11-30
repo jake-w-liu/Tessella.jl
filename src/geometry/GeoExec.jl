@@ -981,28 +981,16 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
             context.option_numbers[(family,0,member)]=Float64(value)
         end
     end
-    # CLI options retain priority over subsequent script writes, including
-    # aliases. Seed through the existing option setter to acquire all aliases;
-    # only explicitly forced values are restored after each option assignment.
+    # CLI options are the initial values of the run, as in Gmsh 4.15.2 (the
+    # command line is parsed before the file is opened): a later script
+    # assignment overrides them (`gmsh -2 f.geo -clmax 0.2` meshes with the
+    # script's `Mesh.MeshSizeMax`). Seeding through the option setter
+    # acquires every alias.
     if _forced_numeric_options!==nothing && !isempty(_forced_numeric_options)
-        forced=Dict{Tuple{String,Int,String},Float64}()
         for (name,value) in _forced_numeric_options
             family,member=split(String(name),'.';limit=2)
-            before=copy(context.option_numbers)
             _geo_store_option_number!(context,String(family),0,String(member),
                 Float64(value),"execute_geo: command-line option")
-            for (key,stored) in context.option_numbers
-                if key==(family,0,member) || get(before,key,nothing)!=stored
-                    forced[key]=stored
-                end
-            end
-        end
-        callback=context.native_numeric_option_callback
-        context.native_numeric_option_callback=(family,member,value)->begin
-            merge!(context.option_numbers,forced)
-            callback===nothing || callback(family,member,
-                get(forced,(family,0,member),value))
-            nothing
         end
     end
     context.file_name=String(path)
