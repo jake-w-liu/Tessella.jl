@@ -8729,6 +8729,7 @@ function _geo_physical_declaration(raw::AbstractString)
         tag_source!==nothing && isempty(tag_source) && return nothing
         return (kind=String(named.captures[1]),
                 name=String(named.captures[2]),
+                name_source=nothing,
                 tag_source=tag_source,
                 op=String(named.captures[4]),
                 membership=String(strip(named.captures[5])))
@@ -8739,7 +8740,33 @@ function _geo_physical_declaration(raw::AbstractString)
     unnamed===nothing && return nothing
     tag_source=String(strip(unnamed.captures[2]))
     isempty(tag_source) && return nothing
-    return (kind=String(unnamed.captures[1]),name=nothing,
+    # `PhysicalId: StringExpr | StringExpr ',' FExpr` with a computed name,
+    # e.g. `Physical Volume(Sprintf("volume_%g", k), k)`: the name is the
+    # leading StringExpr call, the tag what follows its top-level comma.
+    name_source=nothing
+    head=match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(",tag_source)
+    if head!==nothing && head.captures[1] in _GEO_STRING_FUNCTIONS
+        depth=0;quoted=false;split_at=0
+        for (index,character) in pairs(tag_source)
+            if character=='"'
+                quoted=!quoted
+            elseif !quoted
+                character=='(' && (depth+=1)
+                character==')' && (depth-=1)
+                if character==',' && depth==0
+                    split_at=index;break
+                end
+            end
+        end
+        if split_at==0
+            name_source=tag_source;tag_source=nothing
+        else
+            name_source=String(strip(tag_source[firstindex(tag_source):prevind(tag_source,split_at)]))
+            tag_source=String(strip(tag_source[nextind(tag_source,split_at):end]))
+            isempty(tag_source) && return nothing
+        end
+    end
+    return (kind=String(unnamed.captures[1]),name=nothing,name_source=name_source,
             tag_source=tag_source,op=String(unnamed.captures[3]),
             membership=String(strip(unnamed.captures[4])))
 end
@@ -11182,7 +11209,8 @@ function read_geo_params(path;max_file_bytes=typemax(Int),_onelab_action::Abstra
         physical=_geo_physical_declaration(body)
         if physical!==nothing
             dim=_geo_physical_kind_dim(physical,context,"read_geo_params")
-            name=physical.name
+            name=physical.name_source===nothing ? physical.name :
+                _geo_eval_string(physical.name_source,context,"read_geo_params Physical name")
             # `setPhysicalName(name, dim, T)` on the name->tag mirror: a bound
             # name resolves to its (possibly negative) tag; otherwise the
             # binding lands only when `T` is still unnamed (map `insert`

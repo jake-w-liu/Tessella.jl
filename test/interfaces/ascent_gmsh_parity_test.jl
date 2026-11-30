@@ -364,4 +364,31 @@ end
     end
 end
 
+# ASCENT's CAD importer names one group per imported volume with
+# `Physical Volume(Sprintf("volume_%g", k), k)` (src/antennas/cad_import.jl).
+@testset "ASCENT: Physical names given by a StringExpr" begin
+    mktempdir() do dir
+        geo = joinpath(dir, "names.geo")
+        write(geo, """
+        Point(1) = {0, 0, 0, 1};
+        Point(2) = {1, 0, 0, 1};
+        For i In {1:2}
+          Physical Point(Sprintf("p_%g", i), 10 + i) = {i};
+        EndFor
+        Physical Point(StrCat("q", "r")) = {1};
+        """)
+        API.initialize()
+        try
+            API.open(geo)
+            # Gmsh 4.15.2: [(0, 11, 'p_1', [1]), (0, 12, 'p_2', [2]), (0, 13, 'qr', [1])]
+            @test [(d, t, API.model.get_physical_name(d, t),
+                    API.model.get_entities_for_physical_group(d, t))
+                   for (d, t) in API.model.get_physical_groups()] ==
+                  [(0, 11, "p_1", [1]), (0, 12, "p_2", [2]), (0, 13, "qr", [1])]
+        finally
+            API.finalize()
+        end
+    end
+end
+
 end # module
