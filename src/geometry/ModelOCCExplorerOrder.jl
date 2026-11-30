@@ -478,6 +478,7 @@ function _occ_xp_orient!(kernel,old::_OCCExplorerSnapshot,faces,oldset,fmatch,
                 kernel.shapes[w].children)
         end
     end
+    _occ_xp_line_params!(kernel,old,ematch,efaces,bsrc)
     frev_new=Dict{UInt64,Bool}()
     for f in faces
         f in oldset && continue
@@ -590,6 +591,61 @@ function _occ_xp_corner_face(kernel,efaces,f,fmatch)
         end
     end
     return true
+end
+
+# Line parametrizations as `ChFi3d` leaves them, on edges between planes: a
+# line on an edge of the old solid keeps that edge's parameter (origin at
+# its start vertex, so a cut-back edge runs over [d, L]); a line along a blend
+# takes the blended edge's parameter (origin at the foot of its start vertex).
+# (A blend's end lines follow other rules — the foot of the end vertex fits
+# some of chamfer.geo's, not all — and keep their own [0, L].)
+function _occ_xp_line_params!(kernel,old::_OCCExplorerSnapshot,ematch,efaces,
+                              bsrc)
+    alongsrc=Dict{UInt64,UInt64}()
+    for (h,b) in bsrc
+        for e in b.S1
+            alongsrc[e]=b.src
+        end
+        for e in b.S2
+            alongsrc[e]=b.src
+        end
+    end
+    for e in keys(efaces)
+        sh=kernel.shapes[e]; g=sh.geometry.geometry
+        get(g,:occ,nothing)===:line || continue
+        haskey(old.everts,e) && continue
+        allplane=true
+        for f in efaces[e]
+            _occ_xp_plane(kernel,f)===nothing && (allplane=false)
+        end
+        allplane || continue
+        length(unique(sh.children))==2 || continue
+        a=kernel.shapes[sh.children[1]].geometry.point
+        b=kernel.shapes[sh.children[2]].geometry.point
+        d=_occ_dir(g.dir)
+        oe=ematch[e]
+        O=if oe!==nothing
+            old.vpos[old.estart[oe]]
+        elseif haskey(alongsrc,e) && _occ_xp_parallel(old,alongsrc[e],d)
+            q=old.vpos[old.estart[alongsrc[e]]]
+            _occ3_add(a,_occ3_scale(d,_dot3(_occ3_sub(q,a),d)))
+        else
+            continue
+        end
+        t0=_dot3(_occ3_sub(a,O),d); t1=_dot3(_occ3_sub(b,O),d)
+        t0<t1 || continue
+        kernel.shapes[e]=_ModelOCCShape(1,merge(sh.geometry,(geometry=merge(g,
+            (origin=O,dir=d,t0=t0,t1=t1)),)),sh.children)
+    end
+    return nothing
+end
+
+# Whether the unit direction `d` runs along the old edge `oe`.
+function _occ_xp_parallel(old::_OCCExplorerSnapshot,oe,d)
+    vs=old.everts[oe]
+    length(vs)==2 || return false
+    sd=_occ_dir(_occ3_sub(old.vpos[vs[2]],old.vpos[vs[1]]))
+    return abs(_dot3(sd,d))>1-1e-9
 end
 
 # Whether `src` is the first of the blended edges (in request order) at the
