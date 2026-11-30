@@ -1329,6 +1329,7 @@ function validate(m::Mesh; require_positive_tets::Bool=true,
                   allow_flat_tets::Bool=false,
                   require_tet_topology::Bool=true,
                   allow_degenerate_tris::Bool=false,
+                  allow_duplicate_cells::Bool=false,
                   tri_owners::Union{Nothing,AbstractVector{<:Integer}}=nothing,
                   pinch_link_chi::AbstractDict{Int32,Int}=Dict{Int32,Int}())
     msgs = String[]
@@ -1361,7 +1362,8 @@ function validate(m::Mesh; require_positive_tets::Bool=true,
     @inbounds for s in 2:length(segkeys)
         segkeys[s] == segkeys[s-1] && (ndupseg += 1)
     end
-    ndupseg > 0 && push!(msgs, "$ndupseg duplicate undirected segments")
+    ndupseg > 0 && !allow_duplicate_cells &&
+        push!(msgs, "$ndupseg duplicate undirected segments")
     # degenerate / inverted tets
     nbadvol=0; nflat=0; nneg=0
     if workers>1
@@ -1404,7 +1406,8 @@ function validate(m::Mesh; require_positive_tets::Bool=true,
         # Lower-dimensional cells in a volume mesh may be arbitrary physical or embedded
         # entity subsets. They still may not duplicate a canonical cell globally.
         sort!(trikeys;alg=QuickSort)
-        duplicate=any(trikeys[i]==trikeys[i-1] for i in 2:length(trikeys))
+        duplicate=!allow_duplicate_cells &&
+            any(trikeys[i]==trikeys[i-1] for i in 2:length(trikeys))
         if duplicate
             push!(msgs,"non-manifold triangle complex: duplicate triangle")
         elseif require_manifold_tris

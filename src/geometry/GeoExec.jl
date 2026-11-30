@@ -14002,11 +14002,13 @@ function _geo_mixed_simplex_mesh(mixed::MixedMesh,caller::AbstractString)
         seg_tag=st,tri_tag=tt,tet_tag=qt)
     # The folded mesh is only the geometry carrier of a file Gmsh itself reads
     # verbatim, so inverted or flat tetrahedra, hanging nodes and non-manifold
-    # surface patches are legitimate input. Non-finite coordinates and
-    # duplicated cells are still rejected.
+    # surface patches are legitimate input. So are repeated cells: Gmsh's MSH2
+    # writer emits a cell once per Physical group of its entity, and its reader
+    # keeps every copy (`GModel::_readMSH2`). Non-finite coordinates are still
+    # rejected.
     diagnostic=validate(mesh;require_positive_tets=false,allow_flat_tets=true,
         allow_degenerate_segs=true,allow_degenerate_tris=true,require_manifold_tris=false,
-        require_tet_topology=false)
+        require_tet_topology=false,allow_duplicate_cells=true)
     diagnostic.ok || throw(ArgumentError(
         "$caller: merged mesh is invalid — " * join(diagnostic.messages,"; ")))
     return mesh
