@@ -242,7 +242,7 @@ function _gmsh_fullquad_input(m,tag,input,element_high_water,options,caller)
                 point
             end
             payload=_NativeFullQuadMiddle(data.external_node_tags[b],data.node_entities[b],
-                parameter===nothing ? nothing : copy(parameter),restored,point)
+                parameter,restored,point)
             middles[minmax(data.external_node_tags[a],data.external_node_tags[c])]=payload
             source.coords[:,b].=point
             push!(coarse,(first,last))

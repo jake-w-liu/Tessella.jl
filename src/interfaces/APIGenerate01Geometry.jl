@@ -18,7 +18,7 @@ function _dim01_geometry_birth(previous)
         owner=data===nothing ? actual_data.node_entities[row] : data.node_entities[slot]
         parameter=data===nothing ? actual_data.node_parametric[row] : data.node_parametric[slot]
         birth.nodes[tag]=_Dim01Node(tag,ntuple(axis->previous.carrier.coords[axis,slot],3),
-            owner,parameter===nothing ? nothing : copy(parameter))
+            owner,parameter)
     end
     return birth
 end

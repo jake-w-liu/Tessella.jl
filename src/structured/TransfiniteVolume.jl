@@ -813,15 +813,15 @@ _canonical_triangles(tris) = StructuredRecombine._canonical_triangles(tris)
 
 # The canonical face-slot parametric directions into the logical tab grid:
 # slot s maps its (p1,p2) node to tab coordinates (i,j,k) via these tables.
-# (param axis 1 index, param axis 2 index, fixed axis index, fixed value)
+# (param axis 1 index, param axis 2 index, fixed axis index, fixed side: 0 low, 1 high)
 # expressed per slot in the order (vmin, umax, vmax, umin, wmin, wmax).
 const _WARPED_SLOT_PLANE =
     ((1, 3, 2, 0),   # vmin:  (p1,p2) = (u,w),   fixed v = 0
-     (2, 3, 1, :hi), # umax:  (p1,p2) = (v,w),   fixed u = nu
-     (1, 3, 2, :hi), # vmax:  (p1,p2) = (u,w),   fixed v = nv
+     (2, 3, 1, 1), # umax:  (p1,p2) = (v,w),   fixed u = nu
+     (1, 3, 2, 1), # vmax:  (p1,p2) = (u,w),   fixed v = nv
      (2, 3, 1, 0),   # umin:  (p1,p2) = (v,w),   fixed u = 0
      (1, 2, 3, 0),   # wmin:  (p1,p2) = (u,v),   fixed w = 0
-     (1, 2, 3, :hi)) # wmax:  (p1,p2) = (u,v),   fixed w = nw
+     (1, 2, 3, 1)) # wmax:  (p1,p2) = (u,v),   fixed w = nw
 
 # The four inward tab nodes adjacent to a boundary cell: the cell at canonical
 # (I,J) has its neighbors offset one layer along the slot's fixed axis.

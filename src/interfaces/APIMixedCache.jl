@@ -203,7 +203,9 @@ function _mixed_classification(cache,entity,entities,node_entities,boundaries,ow
     parameters=node_parametric===nothing ?
         (cache.entity_data===nothing ?
             Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(cache)] :
-            copy(cache.entity_data.node_parametric)) : node_parametric
+            # Parameters are values and a published column is not written:
+            # the classification reads the mesh's own column.
+            cache.entity_data.node_parametric) : node_parametric
     return _MeshClassification(cache,entity,entities,node_entities,boundaries,
         get(owners,1,Int32[]),get(owners,2,Int32[]),get(owners,4,Int32[]),owners,
         nothing,edge_entities,face_entities,quad_entities,parameters)

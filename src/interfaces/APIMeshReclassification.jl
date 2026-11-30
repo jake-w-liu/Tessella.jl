@@ -164,7 +164,7 @@ function _reclassify_nodes_plan(model,cached,class,caller;node_max,element_max,
     cell_edit===nothing || cell_edit(assembly)
     orphan=_reclassify_element_nodes!(assembly;chains=staged.meshing.chain_entities,
                                       preserve_mesh_owners)
-    sort!(assembly.cells;by=_dim01_cell_order,alg=Base.Sort.MergeSort)
+    _dim01_sort_cells!(assembly.cells)
     plan=_dim01_finish!(assembly,staged,model_entities(staged),
         Set{Tuple{Int,Int32}}(),orphan,false,false;
         source_mesh=actual,source_node_positions=source_rows,node_tag_order=true)

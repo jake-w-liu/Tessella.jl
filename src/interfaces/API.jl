@@ -7886,7 +7886,7 @@ function _reorder_combined_elements_locked!(model,cached,class,msh,entity,orderi
     assembly=_Dim01Assembly(_Dim01Node[],_Dim01Cell[],Dict{UInt64,Int32}(),
         NODE_TAG_MAX[],ELEMENT_TAG_MAX[],typemax(Int32),typemax(Int32),String(caller))
     source_nodes=_dim01_ingest!(assembly,staged,actual,actual_class;preserve_source_order=true)
-    sort!(assembly.cells;by=_dim01_cell_order,alg=Base.Sort.MergeSort)
+    _dim01_sort_cells!(assembly.cells)
     positions=findall(cell->cell.msh==msh && cell.owner==(Elements.msh_dimension(msh),Int32(entity)),
         assembly.cells)
     (ordering isa AbstractVector || ordering isa Tuple) || throw(ArgumentError(
