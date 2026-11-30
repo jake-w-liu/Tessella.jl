@@ -166,7 +166,6 @@ function _native_netgen_region!(assembly,m,region,cells;keep_old=false)
     keep_old && (volume=Int32[])
     for q in volume
         node=assembly.nodes[q]
-        delete!(assembly.node_positions,node.tag)
         assembly.nodes[q]=_Dim01Node(node.tag,node.point,_NATIVE_NETGEN_RETIRED,node.parameter)
     end
     first=length(assembly.nodes)
@@ -183,7 +182,7 @@ function _native_netgen_region!(assembly,m,region,cells;keep_old=false)
             nodes[s]=t[s]<=nb ? boundary[t[s]] : Int32(first+t[s]-nb)
         end
         assembly.cell_max+=UInt64(1)
-        replacement[i]=_Dim01Cell(4,owner,nodes,assembly.cell_max,assembly.cell_max,physical)
+        replacement[i]=_dim01_new_cell(assembly,4,owner,nodes,assembly.cell_max,assembly.cell_max,physical)
     end
     return keep_old ? vcat(cells,replacement) : replacement
 end
