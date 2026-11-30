@@ -7826,11 +7826,24 @@ end
 # wire's first listed arc, or `nothing` when the face's blocks are plain
 # loops (stored as collected: `_brep_regular_store`) or a cycle has no
 # entry the walk can start from.
-function _brep_path_order(S,f,regions,arcs,cycles,tol)
+#
+# `sheet`: the source is a sheet, whose wire is stored as its chain and
+# whose edges (BRepBuilderAPI_MakeEdge) iterate from their start.
+function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false)
     isempty(regions) && return nothing
     (isempty(f.wires) || isempty(f.wires[1])) && return nothing
-    # only a face that is rebuilt: a section or imprint arc lies on it
-    any(ar->!(ar.key isa Tuple && ar.key[1]===:e),arcs) || return nothing
+    # only a face that is rebuilt: a section lies on it, or (a sheet)
+    # another sheet's edge. A solid's face that only another solid's edge
+    # crosses keeps the older rules: a box cut by a cylinder whose end
+    # circles lie in two of its faces (transfinite.geo) numbers as they say.
+    own=Set{Int}()
+    if sheet
+        for w in f.wires, (eidx,_,_) in w
+            push!(own,S.ctags[eidx])
+        end
+    end
+    any(ar->!(ar.key isa Tuple && ar.key[1]===:e &&
+              (!sheet || ar.key[2] in own)),arcs) || return nothing
     # the source face's winding against the traced cycles: the walk runs in
     # the face's own orientation
     sa=0.0
@@ -7880,7 +7893,7 @@ function _brep_path_order(S,f,regions,arcs,cycles,tol)
     # order
     ent=Tuple{Int,Bool}[];sv=NTuple{2,Int}[]
     added=falses(na)
-    plane=f.sg.occ===:plane
+    plane=!sheet && f.sg.occ===:plane
     function add_arc!(k)
         added[k] && return
         added[k]=true
@@ -7906,7 +7919,7 @@ function _brep_path_order(S,f,regions,arcs,cycles,tol)
     end
     for w in f.wires
         n=length(w)
-        for q in Iterators.flatten((1:min(1,n),n:-1:2))
+        for q in (sheet ? (1:n) : Iterators.flatten((1:min(1,n),n:-1:2)))
             ct=S.ctags[w[q][1]]
             ks=Int[]
             for (k,ar) in enumerate(arcs)

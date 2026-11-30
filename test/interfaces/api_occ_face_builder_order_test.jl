@@ -71,4 +71,27 @@ end
     @test [bnd[(3,v)] for v in 1:17]==gmsh
 end
 
+# simple3.geo: a square, a smaller square inside it and an elliptic disk,
+# fragmented. The pieces two sheets share are rebuilt from the first
+# sheet's face, whose wire is stored as its chain: the small square's piece
+# outside the disk starts at the edge before the disk's arc.
+@testset "Overlapping sheets fragmented (simple3)" begin
+    bnd,_=listing(o->begin
+        function sq(x0,y0,x1,y1)
+            p=[o.add_point(x0,y0,0),o.add_point(x1,y0,0),o.add_point(x1,y1,0),
+               o.add_point(x0,y1,0)]
+            l=[o.add_line(p[i],p[mod1(i+1,4)]) for i in 1:4]
+            return o.add_plane_surface([o.add_curve_loop(l)])
+        end
+        a=sq(0,0,1,1);b=sq(0.2,0.2,0.5,0.5);d=o.add_disk(0.6,0.6,0,0.5,0.3)
+        o.fragment([(2,a),(2,b),(2,d)],Tuple{Int,Int}[])
+    end)
+    @test [bnd[(2,s)] for s in 1:5]==
+        [[1,10,9,-8,-7,-6,-5,-4,3,2],[8,14,4,-13,-12,-11],[15,11,12,13],
+         [7,-15,5,6],[16,17,-14]]
+    @test [bnd[(1,c)] for c in 1:17]==
+        [[1,2],[3,1],[4,3],[4,5],[5,6],[6,7],[7,8],[8,9],[10,9],[2,10],
+         [8,11],[11,12],[12,5],[9,4],[5,8],[9,13],[13,4]]
+end
+
 end
