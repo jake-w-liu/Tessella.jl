@@ -152,10 +152,8 @@ BooleanDifference{ Volume{1}; Delete; }{ Volume{2}; Delete; }
          [-25,18,23,-26],[-19,20,27,-25],[-21,27,26,-24]]
     @test abs.(bnd[(3,1)])==[8,9,10,11,12,13,7]
     @test bnd[(3,1)][1:6]==[-8,-9,10,11,-12,13]
-    # Gmsh lists the cavity's face -7; the volume boundary query negates
-    # every shell after the first (`_model_volume_boundary_surfaces`,
-    # orient_cavities), and the OCC shell already uses the face reversed
-    @test_broken bnd[(3,1)][7]==-7
+    # the cavity's face is used reversed by the OCC solid: Gmsh lists -7
+    @test bnd[(3,1)][7]==-7
 end
 
 @testset "Gmsh's baffles.geo" begin
