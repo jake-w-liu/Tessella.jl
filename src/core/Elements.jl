@@ -7644,6 +7644,39 @@ end
     return Int32(ids[(_block_dim(block),block.tags[cell])])
 end
 
+# Gmsh's MSH2 writer emits a cell once per Physical group of its entity, in
+# ascending physical-tag order, numbering the copies consecutively
+# (`writeElementMSH` in GModelIO_MSH2.cpp). Returns the physical lists of the
+# entities that need copies, or `nothing` when every cell is written once
+# (no entity metadata, preserved numbering, or linked special records).
+function _v2_physical_copies(m::MixedMesh,explicit,preserve_numbering::Bool)
+    (preserve_numbering || explicit===nothing) && return nothing
+    data=m.entity_data
+    data===nothing && return nothing
+    any(block->block isa SpecialElementBlock,m.blocks) && return nothing
+    copies=Dict{Tuple{Int,Int32},Vector{Int32}}()
+    for entity in values(data.entities)
+        length(entity.physical_tags)>1 || continue
+        copies[(entity.dim,entity.tag)]=sort!(unique(entity.physical_tags))
+    end
+    isempty(copies) && return nothing
+    return copies
+end
+
+# Records the MSH2 element section holds once cells are copied per group.
+function _v2_record_count(m::MixedMesh,explicit,copies,nel::Int)
+    copies===nothing && return nel
+    total=nel
+    @inbounds for (bi,block) in pairs(m.blocks)
+        dim=_block_dim(block)
+        for entity in explicit[bi]
+            list=get(copies,(dim,entity),nothing)
+            list===nothing || (total+=length(list)-1)
+        end
+    end
+    return total
+end
+
 function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved;
                          preserve_numbering::Bool=false)
     println(io,"\$MeshFormat"); println(io,"2.2 0 8"); println(io,"\$EndMeshFormat")
@@ -7658,11 +7691,12 @@ function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved;
     println(io,"\$EndNodes")
     _emit_preserved!(io,preserved,3)
     nel=_assert_mixed_structure(m,"write_mixed_msh")
-    println(io,"\$Elements"); println(io,nel)
+    explicit=_v2_explicit_entities(m)
+    copies=_v2_physical_copies(m,explicit,preserve_numbering)
+    println(io,"\$Elements"); println(io,_v2_record_count(m,explicit,copies,nel))
     ids=_v2_entity_ids(m); order,output_tags=_mixed_v2_order(m)
     write_tags=_v2_write_tags(m,output_tags,preserve_numbering,"write_mixed_msh")
-    explicit=_v2_explicit_entities(m)
-    out=_AsciiOut(io); last_key=(-1,Int32(-1)); last_id=Int32(0)
+    out=_AsciiOut(io); last_key=(-1,Int32(-1)); last_id=Int32(0); num=Int32(0)
     @inbounds for ref in order
         b=m.blocks[ref.block]; j=ref.cell; physical=b.tags[j]
         if b isa ElementBlock
@@ -7673,14 +7707,20 @@ function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved;
             else
                 entity=explicit[ref.block][j]
             end
-            _aint!(out,write_tags[ref.block][j]); _aput!(out,' '); _aint!(out,b.msh)
-            _aput!(out,' '); _aput!(out,'2'); _aput!(out,' '); _aint!(out,physical)
-            _aput!(out,' '); _aint!(out,entity)
+            list=copies===nothing ? nothing : get(copies,(_block_dim(b),entity),nothing)
             nodes=b.nodes
-            for i in 1:size(nodes,1)
-                _aput!(out,' '); _aint!(out,nodes[i,j])
+            for c in 1:(list===nothing ? 1 : length(list))
+                num+=Int32(1)
+                _aint!(out,copies===nothing ? write_tags[ref.block][j] : num)
+                _aput!(out,' '); _aint!(out,b.msh)
+                _aput!(out,' '); _aput!(out,'2'); _aput!(out,' ')
+                _aint!(out,list===nothing ? physical : list[c])
+                _aput!(out,' '); _aint!(out,entity)
+                for i in 1:size(nodes,1)
+                    _aput!(out,' '); _aint!(out,nodes[i,j])
+                end
+                _aput!(out,'\n')
             end
-            _aput!(out,'\n')
             continue
         end
         _aflush!(out)
@@ -7721,6 +7761,48 @@ function _write_mixed_binary_format(io,version::AbstractString,data_size::Int)
     return nothing
 end
 
+# Binary MSH2 element section with cells copied per Physical group (see
+# `_v2_physical_copies`; no special records reach this path). One header per
+# run of equal element type, consecutive numbers across copies.
+function _write_mixed_v2_binary_copies(io,m::MixedMesh,order,explicit,copies,preserved)
+    position=1; num=Int32(0)
+    @inbounds while position<=length(order)
+        first_block=m.blocks[order[position].block]
+        last=position
+        while last<length(order) && m.blocks[order[last+1].block].msh==first_block.msh
+            last+=1
+        end
+        records=0
+        for index in position:last
+            ref=order[index]; block=m.blocks[ref.block]
+            list=get(copies,(_block_dim(block),explicit[ref.block][ref.cell]),nothing)
+            records+=list===nothing ? 1 : length(list)
+        end
+        arity=size(first_block.nodes,1)
+        write(io,Int32(first_block.msh)); write(io,Int32(records)); write(io,Int32(2))
+        packed=Vector{Int32}(undef,records*(3+arity)); at=0
+        for index in position:last
+            ref=order[index]; block=m.blocks[ref.block]; j=ref.cell
+            entity=explicit[ref.block][j]
+            list=get(copies,(_block_dim(block),entity),nothing)
+            for c in 1:(list===nothing ? 1 : length(list))
+                num+=Int32(1)
+                packed[at+1]=num
+                packed[at+2]=list===nothing ? block.tags[j] : list[c]
+                packed[at+3]=entity; at+=3
+                for i in 1:arity
+                    at+=1; packed[at]=block.nodes[i,j]
+                end
+            end
+        end
+        write(io,packed)
+        position=last+1
+    end
+    write(io,UInt8('\n')); println(io,"\$EndElements")
+    _emit_preserved!(io,preserved,4)
+    return nothing
+end
+
 function _write_mixed_v2_binary(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved;
                                 preserve_numbering::Bool=false)
     _write_mixed_binary_format(io,"2.2",8)
@@ -7736,9 +7818,13 @@ function _write_mixed_v2_binary(io,m::MixedMesh,names,gmsh_compatible::Bool,pres
     write(io,UInt8('\n')); println(io,"\$EndNodes")
     _emit_preserved!(io,preserved,3)
     nel=_assert_mixed_structure(m,"write_mixed_msh")
-    println(io,"\$Elements"); println(io,nel)
+    explicit=_v2_explicit_entities(m)
+    copies=_v2_physical_copies(m,explicit,preserve_numbering)
+    println(io,"\$Elements"); println(io,_v2_record_count(m,explicit,copies,nel))
     ids=_v2_entity_ids(m); order,output_tags=_mixed_v2_order(m)
     write_tags=_v2_write_tags(m,output_tags,preserve_numbering,"write_mixed_msh")
+    copies===nothing ||
+        return _write_mixed_v2_binary_copies(io,m,order,explicit,copies,preserved)
     position=1
     @inbounds while position<=length(order)
         first_ref=order[position]; first_block=m.blocks[first_ref.block]
