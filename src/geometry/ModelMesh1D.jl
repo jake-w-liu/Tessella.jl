@@ -100,9 +100,17 @@ function _model_curve_aniso_grading(m::GeoModel,curve::Integer)
                _model_curve_metric_faces(m,curve))
 end
 
+# A Surface meshed by the native MeshAdapt port (a built-in plane) takes
+# Gmsh's own 1-D mesh: meshGEdge picks `F_Lc_aniso` only for a global
+# `Mesh.Algorithm = 7`, never for a per-Surface MeshAdapt (t5.geo's
+# `MeshAlgorithm Surface {31, 35} = 1` left Line 5 on the directional
+# primitive, its first node at 0.1 instead of Gmsh's 0.10000000000041645),
+# and no boundary certificate regrades it. It reports algorithm 0.
 function _model_curve_metric_algorithm(m,face)
     algorithm=_surface_mesh_algorithm(m,face)
-    return algorithm==2 ? (_surface_type(m,face)===:plane ? 5 : 1) : algorithm
+    algorithm=algorithm==2 ? (_surface_type(m,face)===:plane ? 5 : 1) : algorithm
+    algorithm==1 && _gmsh_native_meshadapt_admitted(m,Int(face)) && return 0
+    return algorithm
 end
 
 function _model_curve_certificate_fields(m,curve,options,caller)
