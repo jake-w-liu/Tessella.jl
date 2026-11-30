@@ -4141,6 +4141,20 @@ end
 function _brep_spec_start(spec,src,edges,ctags;alias::Bool=false)
     use_alias=alias
     (src===nothing || isempty(spec.wires) || isempty(src.wires)) && return spec
+    # the face builder's path walk fixed where the outer wire starts
+    # (`_brep_path_order`)
+    pf=get(spec,:pfirst,nothing)
+    if pf!==nothing
+        w=spec.wires[1]
+        k=findfirst(ar->ar.key==pf[1] && ar.fwd==pf[2],w)
+        k===nothing && (k=findfirst(ar->ar.key==pf[1],w))
+        if k!==nothing
+            k==1 && return spec
+            wires=copy(spec.wires)
+            wires[1]=vcat(w[k:end],w[1:k-1])
+            return merge(spec,(wires=wires,))
+        end
+    end
     sw=src.wires[1]
     n=length(sw)
     spos=Dict{Int,Tuple{Int,Int,Float64,Float64}}()   # ctag -> (stored, sgn, t0, t1)
@@ -7605,9 +7619,15 @@ function _brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},
             isempty(extras[fidx]) || (touched[i]=true)
             regions,arcs,cycles=_brep_face_regions(
                 S,f,i,es,secs_pf[i][fidx],extras[fidx],tol,caller)
-            regions=_brep_regions_from_first_vertex(S,f,regions,arcs,cycles)
+            po=_brep_path_order(S,f,regions,arcs,cycles,tol)
+            pfirsts=nothing
+            if po===nothing
+                regions=_brep_regions_from_first_vertex(S,f,regions,arcs,cycles)
+            else
+                regions,pfirsts=po
+            end
             cofaces=get(coinc_by_face[i],fidx,Tuple{Int,Int}[])
-            for region in regions
+            for (ri,region) in enumerate(regions)
                 uv=_brep_region_sample(arcs,cycles,region,tol,caller)
                 P=_brep_surface_eval(f.sg,uv[1],uv[2])
                 if get(ENV,"BREP_DEBUG_ARCS","")!=""
@@ -7710,6 +7730,7 @@ function _brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},
                       sgn=uses[1][2],oi=i)
                 isempty(sec_edges) ||
                     (spec=merge(spec,(sev=sec_edges,)))
+                pfirsts===nothing || (spec=merge(spec,(pfirst=pfirsts[ri],)))
                 length(regions)==1 && haskey(contacts,(i,fidx)) &&
                     (spec=merge(spec,(inner=contacts[(i,fidx)],)))
                 push!(kept,spec)
@@ -7784,6 +7805,204 @@ function _brep_regions_from_first_vertex(S,f,regions,arcs,cycles)
     k=findfirst(at,regions)
     (k===nothing || k==1) && return regions
     return vcat([regions[k]],regions[1:k-1],regions[k+1:end])
+end
+
+# OpenCASCADE's face builder (BOPAlgo_BuilderFace) on a face a section or
+# imprint edge lies on. Its wire splitter takes the face's edges as
+# BOPAlgo_Builder::BuildSplitFaces lists them — the source face's edges in
+# stored order (the chain's first edge, then the rest backwards), each one's
+# pieces by parameter in the face's orientation, then every section edge
+# FORWARD and REVERSED — and collects them into connexity blocks level by
+# level (`_brep_level_blocks`). In a block that is not one plain loop the
+# path walk (BOPAlgo_WireSplitter::Path) starts at each vertex in the
+# block's vertex order, along each of its unused outgoing edges in turn, and
+# a loop closes on the cycle that edge starts; it is stored backwards from
+# the edge that closes it, which is the edge Gmsh lists first (ShapeFix_Wire
+# keeps the first stored edge). The face's pieces come in the order their
+# outer loops close. A piece's vertices iterate from its lower parameter, a
+# box edge kept whole from its end (BRepPrim).
+#
+# Returns the regions in that order and, per region, the key of the outer
+# wire's first listed arc, or `nothing` when the face's blocks are plain
+# loops (stored as collected: `_brep_regular_store`) or a cycle has no
+# entry the walk can start from.
+function _brep_path_order(S,f,regions,arcs,cycles,tol)
+    isempty(regions) && return nothing
+    (isempty(f.wires) || isempty(f.wires[1])) && return nothing
+    # only a face that is rebuilt: a section or imprint arc lies on it
+    any(ar->!(ar.key isa Tuple && ar.key[1]===:e),arcs) || return nothing
+    # the source face's winding against the traced cycles: the walk runs in
+    # the face's own orientation
+    sa=0.0
+    for (eidx,sgn,pc) in f.wires[1]
+        ed=S.edges[eidx]
+        sa+=_brep_pc_arc_area(pc,sgn>0 ? ed.t0 : ed.t1,sgn>0 ? ed.t1 : ed.t0)
+    end
+    tr=0.0
+    for r in regions
+        a=_brep_cycle_area(arcs,cycles[r[1]])
+        abs(a)>abs(tr) && (tr=a)
+    end
+    (sa==0.0 || tr==0.0) && return nothing
+    flip=(sa>0)!=(tr>0)
+    # directed arcs of each cycle in the face's orientation
+    ncyc=length(cycles)
+    nat=Vector{Vector{Tuple{Int,Bool}}}(undef,ncyc)
+    for c in 1:ncyc
+        cy=cycles[c]
+        v=Vector{Tuple{Int,Bool}}(undef,length(cy))
+        for (q,(k,fwd)) in enumerate(cy)
+            v[flip ? length(cy)+1-q : q]=(k,fwd⊻flip)
+        end
+        nat[c]=v
+    end
+    used=Dict{Tuple{Int,Bool},Int}()   # directed arc => cycle of a region
+    for rg in regions, c in rg, d in nat[c]
+        used[d]=c
+    end
+    # 3-D vertices
+    pts=NTuple{3,Float64}[]
+    function vid(q)
+        sc=max(1.0,abs(q[1]),abs(q[2]),abs(q[3]))
+        for (i,p) in enumerate(pts)
+            _b3dist(p,q)<=1e-7*sc && return i
+        end
+        push!(pts,q);return length(pts)
+    end
+    na=length(arcs)
+    vlo=Vector{Int}(undef,na);vhi=Vector{Int}(undef,na)
+    for (k,ar) in enumerate(arcs)
+        lo,hi=ar.vt0<=ar.vt1 ? (ar.vt0,ar.vt1) : (ar.vt1,ar.vt0)
+        vlo[k]=vid(_brep_vertex_eval(ar.crv,lo))
+        vhi[k]=vid(_brep_vertex_eval(ar.crv,hi))
+    end
+    # the builder's input: directed arcs with their vertices in iteration
+    # order
+    ent=Tuple{Int,Bool}[];sv=NTuple{2,Int}[]
+    added=falses(na)
+    plane=f.sg.occ===:plane
+    function add_arc!(k)
+        added[k] && return
+        added[k]=true
+        ar=arcs[k]
+        first_hi=false
+        if plane && ar.key isa Tuple && ar.key[1]===:e
+            # a box edge kept whole iterates from its end vertex
+            for (eidx,_,_) in Iterators.flatten(f.wires)
+                S.ctags[eidx]==ar.key[2] || continue
+                ed=S.edges[eidx]
+                lo,hi=minmax(ed.t0,ed.t1)
+                a,b=minmax(ar.key[3],ar.key[4])
+                ptol=1e-9*max(1.0,abs(lo),abs(hi))
+                first_hi=abs(a-lo)<=ptol && abs(b-hi)<=ptol
+                break
+            end
+        end
+        pair=first_hi ? (vhi[k],vlo[k]) : (vlo[k],vhi[k])
+        for d in ((k,true),(k,false))
+            haskey(used,d) || continue
+            push!(ent,d);push!(sv,pair)
+        end
+    end
+    for w in f.wires
+        n=length(w)
+        for q in Iterators.flatten((1:min(1,n),n:-1:2))
+            ct=S.ctags[w[q][1]]
+            ks=Int[]
+            for (k,ar) in enumerate(arcs)
+                (ar.key isa Tuple && ar.key[1]===:e && ar.key[2]==ct) &&
+                    push!(ks,k)
+            end
+            sort!(ks;by=k->min(arcs[k].key[3],arcs[k].key[4]))
+            for k in ks
+                add_arc!(k)
+            end
+        end
+    end
+    for k in 1:na
+        add_arc!(k)
+    end
+    ne=length(ent)
+    nv=length(pts)
+    # connexity blocks, level by level from each unreached vertex in input
+    # order (BOPAlgo_WireSplitter::MakeConnexityBlocks)
+    ve=[Int[] for _ in 1:nv]
+    vorder=Int[]
+    for j in 1:ne, v in sv[j]
+        isempty(ve[v]) && push!(vorder,v)
+        j in ve[v] || push!(ve[v],j)
+    end
+    blk=zeros(Int,ne);border=Int[]
+    vseen=falses(nv)
+    level=Int[];nxt=Int[]
+    nb=0
+    for v0 in vorder
+        vseen[v0] && continue
+        vseen[v0]=true;nb+=1
+        empty!(level);push!(level,v0)
+        while !isempty(level)
+            empty!(nxt)
+            for v in level, j in ve[v]
+                blk[j]==0 || continue
+                blk[j]=nb;push!(border,j)
+                for u in sv[j]
+                    vseen[u] || (vseen[u]=true;push!(nxt,u))
+                end
+            end
+            level,nxt=nxt,level
+        end
+    end
+    # a block that is one plain loop is stored as collected
+    deg=zeros(Int,nv);bv=zeros(Int,nv)
+    for b in 1:nb
+        fill!(deg,0)
+        for j in border
+            blk[j]==b || continue
+            for v in sv[j]
+                deg[v]+=1
+            end
+        end
+        all(d->d==0 || d==2,deg) && return nothing
+    end
+    # each block's vertex order and per-vertex edge lists (SplitBlock), from
+    # the block's edges in level order: Gmsh 4.15.2 lists a square's pieces
+    # cut by disks at its corners (0,0), the rest, (1,0), (0,1), (1,1)
+    vrank=zeros(Int,nv);pos=Dict{Tuple{Int,Int},Int}()
+    cnt=zeros(Int,nv);r=0
+    for j in border
+        for v in sv[j]
+            vrank[v]==0 && (r+=1;vrank[v]=r)
+            cnt[v]+=1;pos[(j,v)]=cnt[v]
+        end
+    end
+    # a directed arc's start vertex
+    function startv(d)
+        k,fwd=d;ar=arcs[k]
+        return (ar.vt0<=ar.vt1)==fwd ? vlo[k] : vhi[k]
+    end
+    best=fill((typemax(Int),typemax(Int),typemax(Int)),ncyc)
+    bstart=zeros(Int,ncyc)
+    for j in 1:ne
+        d=ent[j];c=used[d]
+        v=startv(d)
+        p=get(pos,(j,v),0)
+        p==0 && continue
+        key=(blk[j],vrank[v],p)
+        key<best[c] && (best[c]=key;bstart[c]=j)
+    end
+    order=sortperm(collect(eachindex(regions));by=ri->best[regions[ri][1]])
+    out=regions[order]
+    firsts=Tuple{Any,Bool}[]
+    for rg in out
+        c=rg[1]
+        bstart[c]==0 && return nothing
+        d=ent[bstart[c]]
+        q=findfirst(==(d),nat[c])
+        q===nothing && return nothing
+        k,fwd=nat[c][mod1(q-1,length(nat[c]))]
+        push!(firsts,(arcs[k].key,fwd))
+    end
+    return out,firsts
 end
 
 # Two sections on a common face that cross each other (the two ellipses of
@@ -8481,9 +8700,21 @@ function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
     # crossed cylinders between their end pieces ([1,2,3], [4,2,5]) and a
     # box pierced by a cylinder's piece inside the box second.
     if natural && op!==:union
+        # each face's edges as OpenCASCADE stores them: in its source face's
+        # orientation from the edge Gmsh lists first (`_brep_spec_natural`,
+        # `_brep_spec_start`)
         wires0=Vector{Any}(undef,length(kept))
+        rep0=Dict{Int,Any}()
         for (fi,s) in enumerate(kept)
             wires0[fi]=s.wires
+            haskey(s,:pfirst) || continue
+            oi=get(s,:oi,0)
+            (oi>0 && s.stag>0 && haskey(m.volumes,tags[oi])) || continue
+            rep=get!(()->_brep_extract(m,tags[oi],caller),rep0,oi)
+            k=findfirst(f->f.stag==s.stag,rep.faces)
+            k===nothing && continue
+            s2,_=_brep_spec_natural(s,rep.faces[k],rep.edges)
+            wires0[fi]=_brep_spec_start(s2,rep.faces[k],rep.edges,rep.ctags).wires
         end
         prank(pi,i,rk)=begin
             best=typemax(Int)

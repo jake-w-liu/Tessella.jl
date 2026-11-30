@@ -568,9 +568,15 @@ function _model_occ_boolean_box_edge(pub::_ModelOCCBooleanPub,a::Int,b::Int)
     for ((d,_),kid) in pub.matmap
         d==1 || continue
         shape=pub.kernel.shapes[kid]
-        (hasproperty(shape.geometry,:geometry) &&
-         get(shape.geometry.geometry,:primitive,nothing)===:box &&
-         length(shape.children)==2) || continue
+        hasproperty(shape.geometry,:geometry) && length(shape.children)==2 ||
+            continue
+        g=shape.geometry.geometry
+        # a sphere's seam (a half meridian from pole to pole) is a
+        # BRepPrim edge as well: compsolid2.geo numbers the north pole of
+        # the sphere's piece before its south pole
+        seam=get(g,:occ,nothing)===:circle && hasproperty(g,:t0) &&
+            hasproperty(g,:t1) && abs(abs(g.t1-g.t0)-pi)<=1e-12
+        (get(g,:primitive,nothing)===:box || seam) || continue
         p1=pub.kernel.shapes[shape.children[1]].geometry.point
         p2=pub.kernel.shapes[shape.children[2]].geometry.point
         p1==pa && p2==pb && return true
