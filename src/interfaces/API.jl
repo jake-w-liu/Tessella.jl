@@ -323,6 +323,8 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     # entities (upstream `matchGeomAndMesh`/`matchMeshScaleFactor`/
     # `matchMeshTolerance` defaults in DefaultOptions.h).
     "Geometry.MatchGeomAndMesh"=>0.0,
+    # Gmsh skips an MSH 2.2 `$Periodic` section unless this is cleared.
+    "Mesh.IgnorePeriodicity"=>1.0,
     "Geometry.MatchMeshScaleFactor"=>1.0,
     "Geometry.MatchMeshTolerance"=>1.0e-6,
     "Mesh.MeshOnlyEmpty"=>0.0,
@@ -1008,6 +1010,9 @@ function option(name::AbstractString, value::Real)
                        (i<0 || i>4) ? 0 : i))
         elseif key=="Mesh.RecombineMinimumQuality"
             # opt_mesh_recombine_minimum_quality stores the supplied double.
+        elseif key=="Mesh.IgnorePeriodicity"
+            # `opt_mesh_ignore_periodicity` stores `(int)val`.
+            v=Float64(_geo_signed_gmsh_int_value(v,"API.option"))
         else
             v>0 || throw(ArgumentError(
                 "API.option: $key must be positive"))

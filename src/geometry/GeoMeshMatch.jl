@@ -816,7 +816,8 @@ function _geo_match_mesh_file!(m::GeoModel,context,file,caller)
     scale=Float64(something(
         _geo_option_number(context,"Geometry",0,"MatchMeshScaleFactor"),1.0))
     switch_tags=_geo_mesh_switch_tags(context)
-    mixed,identities=Elements._read_mixed_msh_with_identities(file;switch_tags)
+    mixed,identities=Elements._read_mixed_msh_with_identities(file;switch_tags,
+        ignore_periodicity_msh2=_geo_mesh_ignore_periodicity(context))
     file_dimension=mixed.entity_data===nothing ? -1 :
         maximum(first,keys(mixed.entity_data.entities);init=-1)
     ghost_dimension=max(file_dimension,

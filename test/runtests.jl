@@ -438,6 +438,7 @@ end
         "interfaces/api_occ_fragment_numbering_test.jl",
         "meshing/netgen_optimize_test.jl",
         "interfaces/api_occ_face_builder_order_test.jl",
+        "interfaces/ascent_gmsh_parity_test.jl",
     ), get(ENV, "TESSELLA_TEST_SHARD", ""))
         println("Testing ", path, "...")
         flush(stdout)

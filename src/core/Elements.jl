@@ -3578,6 +3578,7 @@ a section whose terminator never appears is rejected explicitly.
 function read_mixed_msh(path::AbstractString;
                         tessella_extensions=false,
                         switch_tags=false,
+                        ignore_periodicity_msh2=false,
                         max_nodes=typemax(Int32),
                         max_elements=typemax(Int32),
                         max_connectivity=typemax(Int32)-1,
@@ -3594,6 +3595,8 @@ function read_mixed_msh(path::AbstractString;
         "read_mixed_msh: tessella_extensions must be Bool"))
     switch_tags isa Bool || throw(ArgumentError(
         "read_mixed_msh: switch_tags must be Bool"))
+    ignore_periodicity_msh2 isa Bool || throw(ArgumentError(
+        "read_mixed_msh: ignore_periodicity_msh2 must be Bool"))
     limits=_MixedReadLimits(
         _read_limit(max_nodes,"max_nodes";ceiling=typemax(Int32)),
         _read_limit(max_elements,"max_elements";ceiling=typemax(Int32)),
@@ -3617,7 +3620,7 @@ function read_mixed_msh(path::AbstractString;
                                           _source_identities,_factory_context;switch_tags)
             end
             return _read_mixed_stream(io,limits,tessella_extensions,_source_identities,_factory_context;
-                                      switch_tags)
+                                      switch_tags,ignore_periodicity_msh2)
         catch err
             err isa InterruptException && rethrow()
             err isa EOFError && throw(ArgumentError("read_mixed_msh: truncated MSH file"))
@@ -4328,7 +4331,7 @@ end
 
 function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Bool,
                             source_identities=nothing,factory_context=nothing;
-                            switch_tags::Bool=false)
+                            switch_tags::Bool=false,ignore_periodicity_msh2::Bool=false)
     # Per-cell source events only feed the native-factory certificate.
     acc=_MixedReadAccum(factory_context!==nothing,factory_context)
     version=0.0
@@ -4454,7 +4457,12 @@ function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Boo
             if version==2.2
                 seen_elements || throw(ArgumentError(
                     "read_mixed_msh: MSH 2.2 \$Periodic must follow \$Elements"))
-                _read_mixed_periodic_v2!(acc,io,limits)
+                # Gmsh's MSH2 reader skips the section unless
+                # `Mesh.IgnorePeriodicity` (default 1) is cleared
+                # (`GModel::_readMSH2`): MSH2 does not store the topology the
+                # relations would need.
+                ignore_periodicity_msh2 ? _skip_msh_section(io,"\$EndPeriodic") :
+                    _read_mixed_periodic_v2!(acc,io,limits)
             else
                 binary ? _read_mixed_periodic_v4_binary!(acc,io,limits,swap,wide) :
                          _read_mixed_periodic_v4!(acc,io,limits)

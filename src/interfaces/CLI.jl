@@ -2047,7 +2047,8 @@ function _session_main(files,preludes,numeric_options;
     # Options consumed while files are opened/merged must be in `API.OPTIONS`
     # before the file loop — `Mesh.SwitchElementTags` swaps MSH 2.2
     # elementary/physical fields during import.
-    session_preopen_names=("Mesh.SwitchElementTags","Geometry.MatchGeomAndMesh",
+    session_preopen_names=("Mesh.SwitchElementTags","Mesh.IgnorePeriodicity",
+        "Geometry.MatchGeomAndMesh",
         "Geometry.MatchMeshScaleFactor","Geometry.MatchMeshTolerance")
     preopen_values=Dict{String,Float64}()
     # Literal `.geo` statements need a leading `.geo` file; `(name, value)`
