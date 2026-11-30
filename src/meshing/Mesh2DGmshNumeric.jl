@@ -354,7 +354,23 @@ end
 # point at angle zero. The normals keep Gmsh's operation order: `n2` is formed
 # from the unnormalized `n1`, and each is scaled by its reciprocal norm. A
 # degenerate seed cell or a failed solve keeps the fast point.
-function _gmsh_frontal_surface_point(fast,lift,v1,v2,v3,d)
+# The arrays of one `newton_fd` solve, reused across the solves of a face.
+struct _GmshNewtonWorkspace
+    x::Vector{Float64}
+    residual::Vector{Float64}
+    perturbed::Vector{Float64}
+    step::Vector{Float64}
+    qr::Matrix{Float64}
+    h::Vector{Float64}
+    norms::Vector{Float64}
+    direct::Vector{Float64}
+    permutation::Vector{Int}
+end
+_GmshNewtonWorkspace()=_GmshNewtonWorkspace(zeros(3),zeros(3),zeros(3),zeros(3),
+    zeros(3,3),zeros(3),zeros(3),zeros(3),zeros(Int,3))
+
+function _gmsh_frontal_surface_point(fast,lift,v1,v2,v3,d,
+                                     workspace::_GmshNewtonWorkspace=_GmshNewtonWorkspace())
     middle=((v1[1]+v2[1])*0.5,(v1[2]+v2[2])*0.5,(v1[3]+v2[3])*0.5)
     edge=_gmsh_sub3(v2,v1)
     toward=_gmsh_sub3(v3,middle)
@@ -362,13 +378,13 @@ function _gmsh_frontal_surface_point(fast,lift,v1,v2,v3,d)
     _gmsh_norm3(n1)<1e-12 && return fast
     n2=_gmsh_cross3(n1,edge)
     n1=_gmsh_normalize3(n1);n2=_gmsh_normalize3(n2)
-    x=Float64[fast[1],fast[2],0.0]
-    residual=zeros(3);perturbed=similar(residual);step=similar(residual)
+    x=workspace.x;x[1]=fast[1];x[2]=fast[2];x[3]=0.0
+    residual=workspace.residual;perturbed=workspace.perturbed;step=workspace.step
     _gmsh_frontal_circle_residual!(residual,x,lift,middle,n2,n1,d)
     _gmsh_norm3(residual)<d*1e-8 && return fast
-    qr=Matrix{Float64}(undef,3,3);h=similar(residual)
-    norms=similar(residual);direct=similar(residual)
-    permutation=Vector{Int}(undef,3)
+    qr=workspace.qr;h=workspace.h
+    norms=workspace.norms;direct=workspace.direct
+    permutation=workspace.permutation
     for _ in 1:100
         _gmsh_norm3(x)>1e6 && return fast
         _gmsh_frontal_circle_residual!(residual,x,lift,middle,n2,n1,d)

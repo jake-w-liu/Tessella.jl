@@ -24,6 +24,8 @@ mutable struct _GmshSurfaceTrace{F,G}
     # points) and its FAR point: a frontal point outside is not inserted.
     domain::Vector{NTuple{2,Float64}}
     far::NTuple{2,Float64}
+    # The arrays of `optimalPointFrontalB`'s Newton solve, reused per point.
+    newton::_GmshNewtonWorkspace
 end
 
 # `bowyerWatsonFrontal`'s `pointInsideParametricDomain` test.
@@ -70,7 +72,7 @@ function _gmsh_surface_trace(T,inside,world,lift,high_water,sizes,background,ext
     trace=_GmshSurfaceTrace(copy(world),lift,metric,
         fill((Int32(0),Int32(0),Int32(0)),slots),zeros(UInt64,slots),zeros(slots),
         UInt64(high_water),extend,NTuple{3,Int32}[],UInt64[],Float64[],
-        domain,(Float64(far[1]),Float64(far[2])))
+        domain,(Float64(far[1]),Float64(far[2])),_GmshNewtonWorkspace())
     temporary_cells isa Integer && !(temporary_cells isa Bool) && temporary_cells>=0 ||
         throw(ArgumentError("native temporary Surface cell count must be a nonnegative integer"))
     # meshGenerator constructs the recovered initial faces, delaunayizes BDS,
@@ -145,7 +147,7 @@ end
     return (a,b,c)
 end
 @inline _gmsh_sorted_key(a,b,c)=_gmsh_sorted_key(Int32(a),Int32(b),Int32(c))
-function _gmsh_surface_trace_children!(trace,T,cavity,boundary,vid,gsizes,lc1,bg)
+function _gmsh_surface_trace_children!(trace,T,cavity,boundary,vid,vsize,vbgm,lc1,bg)
     trace===nothing && return nothing
     empty!(trace.child_triangles);empty!(trace.child_elements)
     empty!(trace.child_radii)
@@ -154,8 +156,8 @@ function _gmsh_surface_trace_children!(trace,T,cavity,boundary,vid,gsizes,lc1,bg
         nodes=(b,a,vid)
         push!(trace.child_triangles,nodes)
         push!(trace.child_elements,_gmsh_surface_trace_next_element!(trace))
-        lc=(gsizes.vsize[b]+gsizes.vsize[a]+lc1)*(1.0/3.0)
-        background=(gsizes.vbgm[b]+gsizes.vbgm[a]+bg)*(1.0/3.0)
+        lc=(vsize[b]+vsize[a]+lc1)*(1.0/3.0)
+        background=(vbgm[b]+vbgm[a]+bg)*(1.0/3.0)
         push!(trace.child_radii,_gmsh_surface_trace_radius(trace,T,nodes,
             trace.extend_boundary ? min(lc,background) : background))
     end
@@ -261,17 +263,19 @@ end
 # `nothing` payload keeps the per-member evaluation for other callers.
 mutable struct _GmshSurfaceCircleTest{S}
     trace::S
-    metric::Base.RefValue{Any}
+    metric::Base.RefValue{Union{Nothing,NTuple{3,Float64}}}
 end
-_GmshSurfaceCircleTest(trace)=_GmshSurfaceCircleTest{typeof(trace)}(trace,Ref{Any}(nothing))
+_GmshSurfaceCircleTest(trace)=_GmshSurfaceCircleTest{typeof(trace)}(trace,
+    Ref{Union{Nothing,NTuple{3,Float64}}}(nothing))
 function (test::_GmshSurfaceCircleTest)(T,t,vid)
-    test.metric[]===nothing && return _gmsh_in_circumcircle(T,t,vid,test.trace)
+    metric=test.metric[]
+    metric===nothing && return _gmsh_in_circumcircle(T,t,vid,test.trace)
     _is_ghost_tri(T,t) && return false
     first,second,third=_gmsh_surface_triangle_nodes(T,t,test.trace)
     a=_pt(T,first);b=_pt(T,second);c=_pt(T,third)
-    center,radius=_gmsh_circumcenter_metric(a,b,c,test.metric[])
+    center,radius=_gmsh_circumcenter_metric(a,b,c,metric)
     point=_pt(T,vid)
-    return _gmsh_metric_distance2(center,point,test.metric[])<radius
+    return _gmsh_metric_distance2(center,point,metric)<radius
 end
 
 # Metric-only carrier for the ordinary (non-trace) Surface algorithms: a
@@ -359,6 +363,6 @@ end
     return _gmsh_metric_ground_floor(metric,carrier.ground(u,v),h)
 end
 function _gmsh_surface_trace_children!(::_GmshSurfaceMetricCarrier,T,cavity,
-                                       boundary,vid,gsizes,lc1,bg)
+                                       boundary,vid,vsize,vbgm,lc1,bg)
     return nothing
 end
