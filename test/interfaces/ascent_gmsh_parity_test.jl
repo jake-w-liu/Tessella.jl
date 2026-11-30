@@ -391,4 +391,49 @@ end
     end
 end
 
+# ASCENT's STL importer: Merge, ClassifySurfaces{40°, 1, 1, Pi}, CreateGeometry,
+# a volume from every surface. On an STL cube Gmsh 4.15.2 builds 8 points,
+# 14 curves, 8 surfaces and Volume 31; Tessella builds the plain cube (8, 12,
+# 6) and Volume 14 — a reclassification difference, recorded as broken.
+@testset "ASCENT: STL ClassifySurfaces/CreateGeometry runs" begin
+    mktempdir() do dir
+        corners = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+        quads = ((1, 2, 4, 3), (5, 7, 8, 6), (1, 5, 6, 2), (3, 4, 8, 7), (1, 3, 7, 5), (2, 6, 8, 4))
+        open(joinpath(dir, "cube.stl"), "w") do io
+            println(io, "solid cube")
+            for q in quads, tri in ((q[1], q[2], q[3]), (q[1], q[3], q[4]))
+                println(io, " facet normal 0 0 0\n  outer loop")
+                for i in tri
+                    println(io, "   vertex ", join(corners[i], " "))
+                end
+                println(io, "  endloop\n endfacet")
+            end
+            println(io, "endsolid cube")
+        end
+        geo = joinpath(dir, "cube_stl.geo")
+        write(geo, """
+        Merge "cube.stl";
+        ClassifySurfaces{40 * Pi / 180, 1, 1, Pi};
+        CreateGeometry;
+        _inner_surfaces() = Surface "*";
+        _inner_loop = newsl;
+        Surface Loop(_inner_loop) = {_inner_surfaces()};
+        _scatterer = newv;
+        Volume(_scatterer) = {_inner_loop};
+        Physical Volume("volume_1", 1) = {_scatterer};
+        """)
+        API.initialize()
+        try
+            API.open(geo)   # stopped with a MethodError on record node views
+            entities = API.model.get_entities()
+            @test count(e -> e[1] == 3, entities) == 1
+            @test API.model.get_physical_groups() == [(3, 1)]
+            @test_broken [count(e -> e[1] == d, entities) for d in 0:3] == [8, 14, 8, 1]
+            @test_broken API.model.get_entities_for_physical_group(3, 1) == [31]
+        finally
+            API.finalize()
+        end
+    end
+end
+
 end # module

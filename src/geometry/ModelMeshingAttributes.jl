@@ -1526,11 +1526,11 @@ function _classify_normal(coords::Dict{UInt64,NTuple{3,Float64}},
 end
 
 # Corner node tags (first-order vertices) of a 2D element record entry.
-_classify_corners(msh_type::Int,nodes::Vector{UInt64})=
+_classify_corners(msh_type::Int,nodes::AbstractVector{UInt64})=
     nodes[1:min(length(nodes),msh_family(msh_type)===:qua ? 4 : 3)]
 
 # Edges of a 2D element restricted to its corner polygon.
-function _classify_edges(msh_type::Int,nodes::Vector{UInt64})
+function _classify_edges(msh_type::Int,nodes::AbstractVector{UInt64})
     corners=_classify_corners(msh_type,nodes)
     count=length(corners)
     edges=NTuple{2,UInt64}[]
