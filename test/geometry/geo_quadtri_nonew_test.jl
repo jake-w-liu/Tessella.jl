@@ -237,13 +237,9 @@ end
         #   "FindDiagonalEdgeIndices() encountered unexpected surface
         #   configuration"; with RecombLaterals it returns an unmerged mesh
         #   with the `unmerged` node count.
-        # Tessella agrees on every coherent case. Without AutoCoherence and
-        # without RecombLaterals it stops on every source (with Gmsh's
-        # message for the two it can bind); with RecombLaterals it returns
-        # Gmsh's unmerged mesh for the 5x1 and 2x2 sources and still refuses
-        # the other five, marked broken: Gmsh's mesh for those comes from
-        # its general QuadToTri planner classifying unmerged copies, which
-        # Tessella's catalogs do not reproduce.
+        # The unrecombined square contributes two triangular source cells.
+        # With RecombLaterals each one sweeps a prism while all the copied
+        # Points and Curves keep their separate identities.
         # Gmsh's unmerged QuadTri cells depend on vertex addresses and vary
         # between runs. Volume cells (tetrahedra, prisms, pyramids) seen in 20
         # fresh Gmsh processes each (the 5x1 set adds one earlier run);
@@ -260,11 +256,11 @@ end
             (1,1,false)=>Set([(0,2,0)]))
         volume_counts(mesh)=Tuple(sum((size(b.nodes,2) for b in mesh.blocks if b.msh==family);init=0)
             for family in (4,6,7))
-        shapes=((1,1,true,(8,9),44,false),(2,1,true,(12,14),50,false),
-            (3,1,true,(16,19),56,false),(4,1,true,(20,24),62,false),
-            (5,1,true,(24,29),68,false),(2,2,true,(18,18),58,false),
-            (1,1,false,(8,8),44,true))
-        for (n,m,recombined,merged,unmerged,refused) in shapes,laterals in (false,true)
+        shapes=((1,1,true,(8,9),44),(2,1,true,(12,14),50),
+            (3,1,true,(16,19),56),(4,1,true,(20,24),62),
+            (5,1,true,(24,29),68),(2,2,true,(18,18),58),
+            (1,1,false,(8,8),44))
+        for (n,m,recombined,merged,unmerged) in shapes,laterals in (false,true)
             body="""
             Geometry.OldRuledSurface=0;Mesh.ElementOrder=1;
             Point(1)={0,0,0,1};Point(2)={1,0,0,1};Point(3)={1,1,0,1};Point(4)={0,1,0,1};
@@ -278,16 +274,21 @@ end
             @test nnodes(_QTNN.execute("Geometry.AutoCoherence=1;"*body).mesh)==
                 merged[laterals ? 2 : 1]
             separate="Geometry.AutoCoherence=0;"*body
-            if !laterals && refused
-                @test_throws ArgumentError _QTNN.execute(separate)
-            elseif !laterals
+            if !laterals
                 @test_throws r"FindDiagonalEdgeIndices\(\) encountered unexpected surface configuration" _QTNN.execute(separate)
-            elseif refused
-                @test_broken try nnodes(_QTNN.execute(separate).mesh)==unmerged catch;false end
             else
                 execution=_QTNN.execute(separate)
                 @test nnodes(execution.mesh)==unmerged
                 @test volume_counts(execution.mesh) in unmerged_realizations[(n,m,recombined)]
+                if !recombined
+                    _qtnn_api(separate,(api,_)->begin
+                        api.mesh.generate(3)
+                        @test length(api.mesh.get_nodes()[1])==44
+                        types,elements,_=api.mesh.get_elements()
+                        @test Dict(zip(types,length.(elements)))==
+                            Dict(15=>44,1=>20,2=>4,3=>4,6=>2)
+                    end)
+                end
             end
         end
     end
@@ -494,35 +495,46 @@ end
             source=replace(_QTNN.folded_hex_source(),"QuadTriNoNewVerts"=>mode)
             geometry=_QTNN.execute(source;dim=0)
             model=geometry.model
-            params=deepcopy(model.curve_params);attributes=repr(model.meshing)
             # Gmsh 4.15.2 meshes this sweep in both modes: two tetrahedra,
             # five pyramids and one hexahedron whose minimum scaled Jacobian
-            # is -0.10, on 13 swept nodes. The Region producer returns the
-            # same cells. Gmsh's 33 nodes add one isolated node for each of
-            # the 20 Points its screw Extrude puts on the generatrices: those
-            # curves end at Points 29, 34, 48 and 62, not at the cap corners,
-            # in Gmsh as here, and the entity projection binds curve ends to
-            # swept nodes, so the GEO request stops there (broken below;
-            # repro in the structured4 scratch directory, p4.jl).
+            # is -0.10, on 13 swept nodes. The full mesh retains 20 extra
+            # Point nodes from the screw splines. Their terminal Points
+            # belong to the Lines while the walls end on the copied cap.
             volume=mesh_model_volume(model,1)
             @test nnodes(volume)==13
             @test _QTNN.counts(volume)==Dict(4=>2,5=>1,7=>5)
-            geometry=_QTNN.execute(source;dim=0)
-            model=geometry.model
-            params=deepcopy(model.curve_params);attributes=repr(model.meshing)
-            pipeline=ArgumentError
-            @test_throws pipeline _QTNN.execute(source)
-            @test_broken try nnodes(_QTNN.execute(source).mesh)==33 catch;false end
+            execution=_QTNN.execute(source)
+            @test nnodes(execution.mesh)==33
+            @test _QTNN.counts(execution.mesh)==Dict(4=>2,5=>1,7=>5)
+            @test validate(execution.mesh).ok
+            _qtnn_api(source,(api,_)->begin
+                api.mesh.generate(0)
+                @test nnodes(api.mesh.generate(3))==33
+                types,elements,_=api.mesh.get_elements()
+                @test Dict(zip(types,length.(elements)))==
+                    Dict(15=>28,1=>16,2=>2,3=>9,4=>2,5=>1,7=>5)
+                for (curve,wall,endpoint,cap) in
+                        ((11,13,29,5),(12,17,34,6),(16,21,48,10),(20,25,62,14))
+                    tip=only(api.mesh.get_nodes(0,endpoint)[1])
+                    corner=only(api.mesh.get_nodes(0,cap)[1])
+                    lines=only(api.mesh.get_elements(1,curve)[3])
+                    quads=only(api.mesh.get_elements(2,wall)[3])
+                    @test last(lines)==tip && !(corner in lines)
+                    @test corner in quads && !(tip in quads)
+                end
+            end)
 
-            # A failed GEO request also rolls back its preliminary grading,
-            # option synchronization, and replacement of existing parts.
+            # A genuinely open sweep must still roll back its preliminary
+            # grading, option synchronization and existing mesh parts.
+            open_shell!(m)=pop!(m.surface_loops[only(m.volumes[1])])
+            open_shell!(model)
             context=Tessella.IO._GeoNumericContext()
             context.option_numbers[("Mesh",0,"CharacteristicLengthFactor")]=2.
             options=deepcopy(context.option_numbers)
             old_part=Tessella.MeshTypes.Mesh(zeros(3,1))
             push!(context.mesh_parts,(0,123,old_part))
             parts=context.mesh_parts;model_value=repr(model)
-            @test_throws pipeline Tessella.GeoExec._geo_mesh_model(model,3,context)
+            @test_throws ArgumentError Tessella.GeoExec._geo_mesh_model(model,3,context)
             @test repr(model)==model_value
             @test context.option_numbers==options
             @test context.mesh_parts===parts && length(parts)==1 && parts[1][3]===old_part
@@ -530,10 +542,11 @@ end
             _qtnn_api(source,(api,_)->begin
                 api.mesh.generate(0)
                 model=api.CURRENT[];cache=api.LAST_MESH[];class=api.LAST_MESH_CLASS[]
+                open_shell!(model)
                 payload=(api.mesh.get_nodes(),api.mesh.get_elements())
                 params=deepcopy(model.curve_params);attributes=repr(model.meshing)
                 counters=(api.mesh.get_max_node_tag(),api.mesh.get_max_element_tag())
-                @test_throws pipeline api.mesh.generate(3)
+                @test_throws ArgumentError api.mesh.generate(3)
                 @test api.CURRENT[]===model && api.LAST_MESH[]===cache &&
                     api.LAST_MESH_CLASS[]===class
                 @test (api.mesh.get_nodes(),api.mesh.get_elements())==payload

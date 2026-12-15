@@ -1,8 +1,72 @@
+# A screw Extrude can give a connecting spline its own terminal Point,
+# separate from the endpoint copied onto the cap. Its Lines still end on
+# that Point. The swept wall and region instead end at the cap corner
+# corresponding to the source Point. Derive that correspondence from the
+# copied Curves so the two Point products stay distinct, even far apart.
+function _higher_quadtri_screw_endpoints(m,dimension,tag,caller)
+    spec=get(m.meshing.extrude_specs,(dimension,tag),nothing)
+    spec!==nothing && spec.type===:translate_rotate || return nothing
+    owners=dimension==3 ? Int[tag] : Model._extrude_quadtri_regions(m,tag,caller)
+    length(owners)==1 || return nothing
+    volume=only(owners)
+    link=get(m.meshing.extrude_sources,(3,volume),nothing)
+    link!==nothing && link[1]==2 || return nothing
+    source=abs(link[2])
+    length(m.volumes[volume])==1 || return nothing
+    boundary=abs.(m.surface_loops[abs(only(m.volumes[volume]))])
+    length(boundary)==6 && source in boundary || return nothing
+    caps=filter(s->get(m.meshing.extrude_sources,(2,s),nothing)==link,boundary)
+    length(caps)==1 || return nothing
+    top=only(caps)
+    laterals=filter(s->s!=source && s!=top,boundary)
+    cap=Dict{Int,Int}()
+    for curve in Model._model_projection_surface_curves(m,top)
+        parent=get(m.meshing.extrude_sources,(1,curve),nothing)
+        parent!==nothing && parent[1]==1 || return nothing
+        ends=m.curves[abs(parent[2])]
+        for (p,q) in zip(parent[2]>0 ? ends : reverse(ends),m.curves[curve])
+            get(cap,p,q)==q || return nothing
+            cap[p]=q
+        end
+    end
+    aliases=Dict{Int,Int}()
+    for wall in laterals,curve in Model._model_projection_surface_curves(m,wall)
+        parent=get(m.meshing.extrude_sources,(1,curve),nothing)
+        parent!==nothing && parent[1]==0 || continue
+        p,q=m.curves[curve]
+        p==abs(parent[2]) && haskey(cap,p) || return nothing
+        q==cap[p] && continue
+        get(aliases,q,cap[p])==cap[p] || return nothing
+        aliases[q]=cap[p]
+    end
+    isempty(aliases) && return nothing
+    # Shared faces and embedded constraints belong to their own planners.
+    isempty(get(m.embeds,(3,volume),())) && all(s->
+        isempty(get(m.embeds,(2,s),())) &&
+        length(Model._extrude_quadtri_regions(m,s,caller))==1,boundary) || return nothing
+    return (;source,top,laterals,aliases)
+end
+
 # Unmerged NoNew B4 products retain their literal CAD aliases. Bind only this
 # certified operation's emitted position rows to the current lower cell UIDs.
 # The selected UID owns the row; other coincident native records stay retained.
 function _higher_nonew_identity_classification(assembly,m,mesh,input,scope,dimension,tag,caller)
-    Model._extrude_is_nonew(Model._extrude_gate(m,dimension,tag)) || return nothing
+    params=Model._extrude_gate(m,dimension,tag)
+    if Model._extrude_is_quadtri(params) && params.recomb_laterals
+        screw=_higher_quadtri_screw_endpoints(m,dimension,tag,caller)
+        if screw!==nothing
+            emitted=Dict{NTuple{3,Float64},Int32}()
+            for row in 1:nnodes(mesh)
+                point=Model._extrude_nonew_coordinate(mesh,row)
+                haskey(emitted,point) && throw(ArgumentError(
+                    "$caller: screw sweep has distinct nodes at one coordinate"))
+                emitted[point]=Int32(row)
+            end
+            return _higher_quadtri_bind_rows(assembly,m,mesh,input,dimension,tag,caller,
+                screw.source,screw.top,screw.laterals,emitted,nothing,screw.aliases)
+        end
+    end
+    Model._extrude_is_nonew(params) || return nothing
     scope isa Model._ExtrudeNoNewScope || return nothing
     Model._extrude_nonew_require_scope(scope,m,caller)
     owners=dimension==3 ? Int[tag] : Model._extrude_quadtri_regions(m,tag,caller)
@@ -39,12 +103,21 @@ function _higher_nonew_identity_classification(assembly,m,mesh,input,scope,dimen
         face_capacity)
     input isa Model._ModelMeshAuthority && input.mesh!==nothing ||
         throw(ArgumentError("$caller: unmerged NoNew operation lacks current lower authority"))
-    actual=input.mesh;data=actual.entity_data
     source_product=Model._model_mesh_product(input,2,source;caller,producer_order=true)
     bound_source=completed.surfaces[source]
     source_product!==nothing && bound_source isa MixedMesh && bound_source.entity_data!==nothing ||
         throw(ArgumentError("$caller: unmerged NoNew Source lacks its current UID constructor"))
     Model._model_surface_constructor_binding(source_product,bound_source,caller)
+    return _higher_quadtri_bind_rows(assembly,m,mesh,input,dimension,tag,caller,
+        source,top,laterals,emitted,proof,nothing)
+end
+
+function _higher_quadtri_bind_rows(assembly,m,mesh,input,dimension,tag,caller,
+        source,top,laterals,emitted,proof,aliases)
+    input isa Model._ModelMeshAuthority && input.mesh!==nothing ||
+        throw(ArgumentError("$caller: QuadTri sweep lacks current lower mesh products"))
+    actual=input.mesh;data=actual.entity_data
+    retained_b4=proof!==nothing
     primary=(dimension,Int32(tag))
     closure=Set{Tuple{Int,Int32}}((primary,))
     lower=dimension==2 ? [(1,abs(curve)) for loop in m.surfaces[tag] for curve in m.loops[loop]] :
@@ -61,6 +134,16 @@ function _higher_nonew_identity_classification(assembly,m,mesh,input,scope,dimen
     node_owners=fill(primary,nnodes(mesh))
     parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(mesh)]
     function bind_lower(row)
+        if aliases!==nothing
+            dim,id=data.node_entities[row]
+            if dim==0 && haskey(aliases,id)
+                owner=(0,Int32(aliases[id]))
+                cap=get(input.products,owner,nothing)
+                cap!==nothing && cap.owner==owner && length(cap.rows)==1 ||
+                    throw(ArgumentError("$caller: screw sweep lacks the cap Point for Point[$id]"))
+                row=only(cap.rows)
+            end
+        end
         uid=data.external_node_tags[row]
         point=Model._extrude_nonew_coordinate(actual,row)
         target=get(emitted,point,Int32(0))
