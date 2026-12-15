@@ -8,7 +8,9 @@ using Tessella: API, gmsh
     try
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add("keep")
-        gmsh.initialize(["-noenv"])
+        @sync for _ in 1:4
+            Threads.@spawn gmsh.initialize(["-noenv"])
+        end
         @test gmsh.model.getCurrent() == "keep"
         @test gmsh.option.get_number("General.Terminal") == 0
         gmsh.model.remove()
@@ -96,6 +98,44 @@ end
         lists[3][1][1] = 99
         @test v.get_list_data(t)[3][1] == point
         @test API.view.get_list_data(t) == (["SL","SP"], [line, point])
+    finally
+        gmsh.finalize()
+    end
+end
+
+@testset "Gmsh GEO pending copies and loop orientation" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        geo = gmsh.model.geo
+        p = [geo.addPoint(x,y,0) for (x,y) in ((0,0),(1,0),(1,1),(0,1))]
+        c = [geo.addLine(p[1],p[2]), geo.addLine(p[3],p[2]),
+             geo.addLine(p[3],p[4]), geo.addLine(p[4],p[1])]
+        @test_throws ArgumentError geo.addCurveLoop(c, -1, false)
+        loop = geo.addCurveLoop(c[[1,3,2,4]], -1, true)
+        @test loop == 1
+        face = geo.addPlaneSurface([loop])
+        @test_throws ArgumentError geo.copy([(0,1),(1,999)])
+        @test geo.copy([(0,1)]) == [(0,5)]
+        @test geo.copy([(1,1)]) == [(1,5)]
+        @test geo.copy([(2,face)]) == [(2,6)]
+        @test isempty(gmsh.model.getEntities())
+        geo.synchronize()
+        @test gmsh.model.getEntities(0) == [(0,t) for t in 1:25]
+        @test gmsh.model.getEntities(2) == [(2,1),(2,6)]
+        @test gmsh.model.getBoundary([(1,5)],false) == [(0,8),(0,9)]
+        @test gmsh.model.getBoundary([(2,1)],false,true) == [(1,1),(1,-2),(1,3),(1,4)]
+        @test gmsh.model.getBoundary([(2,6)],false,true) == [(1,t) for t in 7:10]
+        @test geo.addCurveLoop([1,-2,3,4]) == 2
+        geo.mesh.setAlgorithm(2,face,6)
+        geo.mesh.setSizeFromBoundary(2,face,0)
+        geo.synchronize()
+        @test gmsh.model.getBoundary([(2,6)],false,true) == [(1,t) for t in 7:10]
+        @test API.CURRENT[].meshing.algorithm[(2,face)] == 6
+        @test API.CURRENT[].meshing.size_from_boundary[(2,face)] == 0
+        gmsh.clear()
+        @test isempty(gmsh.model.getEntities())
+        @test geo.addPoint(0,0,0) == 1
     finally
         gmsh.finalize()
     end

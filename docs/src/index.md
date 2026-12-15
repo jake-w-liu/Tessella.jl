@@ -43,6 +43,42 @@ for the top-level functions and all submodules, including internal helpers.
 Support varies by geometry and operation; unsupported contexts raise explicit
 errors. Complete Gmsh parity is not guaranteed.
 
+## Use Gmsh's Julia names
+
+`Tessella.gmsh` exposes supported operations under the Gmsh 4.15.2 module
+paths. It shares the `Tessella.API` session and runs entirely in Julia.
+Using the module does not install or load Gmsh.
+
+```julia
+using Tessella: gmsh
+
+gmsh.initialize()
+try
+    gmsh.model.add("line")
+    geo = gmsh.model.geo
+    a = geo.addPoint(0, 0, 0, 0.25)
+    b = geo.addPoint(1, 0, 0, 0.25)
+    geo.addLine(a, b)
+    geo.synchronize()
+    gmsh.model.mesh.generate(1)
+    node_tags, coordinates, parameters = gmsh.model.mesh.getNodes()
+finally
+    gmsh.finalize()
+end
+```
+
+Use `gmsh.option.setNumber(name, value)` for a session option and
+`gmsh.view.option.setNumber(tag, name, value)` for a single view.
+`gmsh.view.getModelData(tag, step)` returns the data type, tags, rows,
+time and component count. `getHomogeneousModelData` returns the same
+fields with a flat data vector and zero padding for shorter rows.
+
+Repeated `gmsh.initialize()` calls keep an existing session. The command-line,
+configuration and GUI arguments are accepted for compatibility and have no
+effect. Use `Tessella.CLI.main` for command-line processing.
+`gmsh.model.geo.copy` supports built-in points, curves and plane surfaces.
+Call `geo.synchronize()` to publish the copies.
+
 ## Command line
 
 ```sh

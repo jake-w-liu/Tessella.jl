@@ -47,9 +47,9 @@ function _add_native_geo_circle_arc(first,center,last;tag=-1,normal=nothing)
         Model._native_geo_kernel_add_circle_arc!(_model_locked(),first,center,last,tag,normal)
     end
 end
-function _add_native_geo_curve_loop(curves;tag=-1)
+function _add_native_geo_curve_loop(curves;tag=-1,reorient=false)
     return lock(STATE_LOCK) do
-        Model._native_geo_kernel_add_curve_loop!(_model_locked(),curves,tag)
+        Model._native_geo_kernel_add_curve_loop!(_model_locked(),curves,tag,reorient)
     end
 end
 function _add_native_geo_plane_surface(loops;tag=-1)
@@ -85,6 +85,14 @@ function _native_geo_publish_locked!(m::GeoModel)
     return nothing
 end
 
+function _native_geo_copy(dim_tags)
+    caller="API.model.geo.copy"
+    entities=_native_geo_dim_tags(dim_tags,caller)
+    return lock(STATE_LOCK) do
+        Model._native_geo_kernel_copy!(_model_locked(),entities,caller)
+    end
+end
+
 function _native_geo_after_sweep_locked!(m::GeoModel,points_before,curves_before)
     kernel=m.meshing.native_geo_kernel
     # Coherence merges inside the sweep delete GEO records; drop them from the
@@ -92,7 +100,7 @@ function _native_geo_after_sweep_locked!(m::GeoModel,points_before,curves_before
     removed=Tuple{Int,Int}[]
     for tag in keys(kernel.points); haskey(m.points,tag) || push!(removed,(0,tag)); end
     for tag in keys(kernel.curves); haskey(m.curves,tag) || push!(removed,(1,tag)); end
-    for tag in keys(kernel.plane_surfaces)
+    for tag in Iterators.flatten((keys(kernel.plane_surfaces),keys(kernel.copied_surfaces)))
         haskey(m.surfaces,tag) || push!(removed,(2,tag))
     end
     isempty(removed) || Model._native_geo_kernel_forget!(m,removed)

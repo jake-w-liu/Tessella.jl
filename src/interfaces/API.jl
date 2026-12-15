@@ -802,9 +802,14 @@ include("APINativeLookup.jl")
 Start a fresh process-global API session, discarding any prior model or cached
 mesh and restoring supported options to their defaults.
 """
-function initialize()
-    _onelab_cancel_session_runs!()
+initialize()=_initialize_session(false)
+
+function _initialize_session(reuse::Bool)
+    # Only a reset cancels running clients. Cancellation can wait for workers
+    # that need STATE_LOCK, so it must happen outside the critical section.
+    reuse || _onelab_cancel_session_runs!()
     lock(STATE_LOCK) do
+        reuse && CURRENT[]!==nothing && return nothing
         empty!(OPTIONS);merge!(OPTIONS,DEFAULT_OPTIONS)
         _reset_native_context_locked!()
         _native_lookup_reset_locked!()
@@ -1754,7 +1759,7 @@ synchronize()=_synchronize_native_context()
 module geo
 using ...API: _synchronize_native_context,_add_native_geo_point,_add_native_geo_line,
     _add_native_geo_circle_arc,_add_native_geo_curve_loop,_add_native_geo_plane_surface,_native_geo_sweep,
-    _native_geo_extrude_boundary_layer
+    _native_geo_extrude_boundary_layer,_native_geo_copy
 # Gmsh's `addPoint(x, y, z, meshSize=0., tag=-1)` order also works positionally.
 add_point(x,y,z,size=0.0,id=-1;meshSize=size,tag=id)=
     _add_native_geo_point(x,y,z;meshSize,tag)
@@ -1768,8 +1773,12 @@ Points are collinear. Returns the Curve tag.
 """
 add_circle_arc(first,center,last,id=-1,nx=0.0,ny=0.0,nz=0.0;tag=id)=
     _add_native_geo_circle_arc(first,center,last;tag,normal=(nx,ny,nz))
-add_curve_loop(curves,id=-1;tag=id)=_add_native_geo_curve_loop(curves;tag)
+"""Order signed curves into a closed loop, reversing curves when `reorient` is true."""
+add_curve_loop(curves,id=-1,orient=false;tag=id,reorient=orient)=
+    _add_native_geo_curve_loop(curves;tag,reorient)
 add_plane_surface(loops,id=-1;tag=id)=_add_native_geo_plane_surface(loops;tag)
+"""Duplicate built-in points, curves and plane surfaces. Publish the copies at `synchronize()`."""
+copy(dim_tags)=_native_geo_copy(dim_tags)
 synchronize()=_synchronize_native_context()
 """
     extrude(dimTags, dx, dy, dz; numElements=[], heights=[], recombine=false)
@@ -1832,6 +1841,11 @@ set_smoothing(dim,tag,val)=
 "Built-in `geo.mesh.setReverse`."
 set_reverse(dim,tag,val=true)=
     _native_geo_mesh_attribute(m->Model.set_reverse!(m,dim,tag,val))
+"""Select a meshing algorithm for a built-in surface."""
+set_algorithm(dim,tag,val)=_native_geo_mesh_attribute(m->Model.set_algorithm!(m,dim,tag,val))
+"""Control extension of boundary mesh sizes on a built-in surface."""
+set_size_from_boundary(dim,tag,val)=
+    _native_geo_mesh_attribute(m->Model.set_size_from_boundary!(m,dim,tag,val))
 "Built-in `geo.mesh.setSize` on Points not yet synchronized."
 set_size(dimTags,size)=_native_geo_set_size(dimTags,size)
 end
