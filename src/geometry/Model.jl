@@ -3335,6 +3335,10 @@ function _periodic_forced_curve_point(m::GeoModel,curve::Int,
     if positions!==nothing
         curve_positions=get(positions,curve,nothing)
         if curve_positions!==nothing
+            # A retained Curve node has its exact native parameter. Only
+            # inverse-projected or propagated values need a tolerance scan.
+            point=get(curve_positions,parameter,nothing)
+            point===nothing || return point
             t0,t1=_model_curve_param_bounds(m,curve,caller)
             tolerance=1e-9*max(1.0,abs(t1-t0))
             best=nothing;distance=Inf
@@ -10622,8 +10626,9 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
        !(occ_plane && (_return_surface_production || _mesh_input!==nothing))
         _model_surface_plane_admission(m,t,caller)
     end
+    bl_plan=_model_surface_bl_specs(m,t;report_error=options.report_error)
     forced=Dict{Int,Vector{Float64}}()
-    param_sizes=if !haskey(m.meshing.transfinite_surfaces,t) &&
+    param_sizes=if bl_plan===nothing && !haskey(m.meshing.transfinite_surfaces,t) &&
                    _surface_mesh_algorithm(m,t)==3
         # The actual Point/Curve producer has already applied its grading
         # policy, or the detached direct-Model adapter will run it once.
@@ -10641,14 +10646,10 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
     # field-listed boundary edges and re-fills the shrunken domain before the
     # ordinary mesher runs. Bounded to the plane CDT path: transfinite,
     # extruded, periodic-slave and parametric faces keep their producers
-    # (the early returns above already claimed them), while periodic-curve
-    # constraints and production tracking have no BL consumer and reject.
-    bl_plan=_model_surface_bl_specs(m,t;report_error=options.report_error)
+    # (the early returns above already claimed them). A periodic curve
+    # keeps its grading and correspondence through the strip and fill.
     if bl_plan!==nothing && !haskey(m.meshing.transfinite_surfaces,t)
         bl_specs,bl_dropped=bl_plan
-        isempty(constraints) || throw(ArgumentError(
-            "$caller: boundary-layer field on periodic-curve Surface[$t] " *
-            "is not implemented"))
         plane=_model_surface_plane(m,t,caller;allow_ruled=true)
         # Upstream `Mesh2DWithBoundaryLayers` works on the face's own
         # parametrization — ruled/tric patches take their `(u,v)` chart
@@ -10656,11 +10657,31 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         # boundaries the plane projection cannot represent); plane surfaces
         # keep the identical plane frame.
         uv=_surface_type(m,t) in (:ruled,:tric)
-        mesh,bl_owners,bl_params=((Base.inferencebarrier(_model_bl_surface_mesh)(
-            m,t,bl_specs,forced,param_sizes,plane,caller;
-            _periodic_positions=periodic_positions,uv=uv,
-            dropped_curves=bl_dropped,size_field,options,
-            algorithm=_surface_mesh_algorithm(m,t)))::Tuple{Union{Mesh, MixedMesh}, Vector{Tuple{Int, Int32}}, NodeParameterColumn})
+        local lower_input,lower_limit
+        use_source=_mesh_input!==nothing || _return_surface_production
+        if use_source
+            lower_input,lower_limit=_gmsh_native_surface_lower_input(
+                m,options,_mesh_input,_mesh_node_high_water,caller)
+            isempty(constraints) || _bl_periodic_source_positions!(
+                periodic_positions,m,constraints,lower_input,caller)
+        end
+        local bl_owners,bl_params
+        for pass in 1:npasses
+            mesh,bl_owners,bl_params=((Base.inferencebarrier(_model_bl_surface_mesh)(
+                m,t,bl_specs,forced,param_sizes,plane,caller;
+                _periodic_positions=periodic_positions,uv=uv,
+                dropped_curves=bl_dropped,size_field,options,
+                algorithm=_surface_mesh_algorithm(m,t)))::Tuple{Union{Mesh, MixedMesh}, Vector{Tuple{Int, Int32}}, NodeParameterColumn})
+            isempty(constraints) && break
+            _synchronize_periodic_parameters!(
+                forced,m,mesh,constraints,t,periodic_positions) || break
+            pass<npasses || throw(ErrorException(
+                "$caller: periodic curve synchronization did not converge " *
+                "within $npasses passes"))
+        end
+        if !use_source && !isempty(constraints)
+            mesh=_snap_surface_periodic(m,mesh,constraints,caller)
+        end
         get(m.meshing.reverse,(2,t),false) &&
             (mesh=_reversed_surface_mesh(mesh,caller,t))
         mesh=_model_surface_boundary_writeback!(m,t,mesh,caller)
@@ -10669,16 +10690,15 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         diagnostic=validate(mesh)
         diagnostic.ok || throw(ErrorException(
             "$caller: invalid final mesh — "*join(diagnostic.messages,"; ")))
-        if _mesh_input!==nothing || _return_surface_production
+        if use_source
             # The actual lower-dimension producer has already minted the
             # boundary vertices' real identities — retained bitwise, like
             # the planar native path — while strip/fill vertices mint fresh
             # labels off the authority's high water.
-            lower_input,lower_limit=_gmsh_native_surface_lower_input(
-                m,options,_mesh_input,_mesh_node_high_water,caller)
-            return _recombine3d_fold_surface_part(m,t,
-                _bl_surface_production(m,t,mesh,bl_owners,bl_params,
-                                       lower_input,lower_limit,caller))
+            product=_bl_surface_production(m,t,mesh,bl_owners,bl_params,
+                                            lower_input,lower_limit,caller)
+            isempty(constraints) || _bl_periodic_curve_chains!(product,m,constraints,caller)
+            return _recombine3d_fold_surface_part(m,t,product)
         end
         return _recombine3d_fold_surface_part(m,t,mesh)
     end

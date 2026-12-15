@@ -817,3 +817,131 @@ Mesh 2;
     wall=sort!(Float64[ys[i] for i in eachindex(xs) if xs[i]>1-1e-9])
     @test wall≈[0.0,0.06,0.138,0.2394,0.39152,0.54364,0.69576,0.84788,1.0] atol=1e-5
 end
+
+# The line product and the surface must use the same node identities,
+# including the end columns and any synchronized interior subdivisions.
+function _blf_check_curve_chain(ex,face,tag,nodes)
+    line=geo_entity_mesh(ex,1,tag)
+    edges=only(line.blocks).nodes
+    @test size(edges,2)==length(nodes)-1
+    @test edges[2,1:end-1]==edges[1,2:end]
+    chain=vcat(edges[1,:],edges[2,end])
+    @test length(chain)==nnodes(line)
+    @test line.entity_data.external_node_tags[chain]==face.entity_data.external_node_tags[nodes]
+    @test line.coords[:,chain]==face.coords[:,nodes]
+end
+
+@testset "BoundaryLayer Field — periodic side chains and opposing walls" begin
+    # Gmsh 4.15.2: a bottom wall grows three rows of four quads.
+    # With both vertical walls the opposing end columns share one node
+    # on each horizontal side, giving twenty quads. PointsList injects
+    # the schedule at the bottom corners and changes the adjacent chains.
+    for walls in ("1","2,4"), quads in (0,1), inject in (false,true)
+        points=inject ? "Field[1].PointsList={1,2};" : ""
+        ex=_blf_execute(_BLF_SQUARE_HEAD*"""
+Mesh.MeshSizeMin=0.25;
+Mesh.MeshSizeMax=0.25;
+Mesh.Algorithm=$(inject ? 3 : 6);
+Periodic Curve {2} = {4} Translate {1,0,0};
+Field[1]=BoundaryLayer;
+Field[1].CurvesList={$walls};
+Field[1].Size=0.02;
+Field[1].Thickness=0.09;
+Field[1].Ratio=1.3;
+Field[1].Quads=$quads;
+$points
+BoundaryLayer Field=1;
+Mesh 2;
+""")
+        @test isempty(ex.errors)
+        face=geo_entity_mesh(ex,2,1)
+        @test validate(face).ok
+        @test nnodes(face)==nnodes(ex.mesh)
+        pairs=model_periodic_nodes(ex.model,face,1,2)
+        @test pairs.master_entity==4
+        _blf_check_curve_chain(ex,face,2,reverse(pairs.slave_nodes))
+        _blf_check_curve_chain(ex,face,4,pairs.master_nodes)
+        @test face.coords[:,pairs.slave_nodes]≈
+            face.coords[:,pairs.master_nodes].+[1.0,0.0,0.0] atol=1e-9
+        ys=inject && walls=="1" ?
+            [0,.02,.046,.0798,.30985,.5399,.76995,1] : [0,.25,.5,.75,1]
+        @test face.coords[2,pairs.slave_nodes]≈reverse(ys) atol=1e-9
+        projected=model_to_mixed(ex.model,face,1)
+        @test validate(projected).ok
+        link=only(filter(l->l.dim==1,projected.periodic_links))
+        @test (link.slave_entity,link.master_entity)==(2,4)
+        @test sort(collect(zip(link.slave_nodes,link.master_nodes)))==
+              sort(collect(zip(pairs.slave_nodes,pairs.master_nodes)))
+
+        for off in (.02,.046,.0798), u in (.25,.5,.75)
+            if walls=="1"
+                @test _blf_node_at(face,u,off)!=0
+            else
+                @test _blf_node_at(face,off,u)!=0
+                @test _blf_node_at(face,1-off,u)!=0
+            end
+        end
+        nquads=sum(b->b.msh==3 ? size(b.nodes,2) : 0,face.blocks)
+        @test nquads==quads*(walls=="1" ? 12 : (inject ? 22 : 20))
+        # Each triangle/quad has positive winding. Every interior edge
+        # has two incidents and the sole outer loop is the unit square.
+        xy=face.coords
+        edges=Dict{Tuple{Int32,Int32},Int}()
+        areas=Float64[]
+        for block in face.blocks, cell in eachcol(block.nodes)
+            area=0.0
+            for k in eachindex(cell)
+                a,b=cell[k],cell[mod1(k+1,length(cell))]
+                area+=xy[1,a]*xy[2,b]-xy[2,a]*xy[1,b]
+                edge=minmax(a,b)
+                edges[edge]=get(edges,edge,0)+1
+            end
+            push!(areas,area/2)
+        end
+        @test all(>(0),areas)
+        @test sum(areas)≈1.0 atol=1e-12
+        @test nnodes(face)-length(edges)+length(areas)==1
+        @test all(n->n in (1,2),values(edges))
+        @test count(==(1),values(edges))==(inject ? 22 : 16)
+    end
+end
+
+@testset "BoundaryLayer Field — synchronize embedded periodic lines" begin
+    # The first fill discovers Point 7 on Curve 5. Its translated copy
+    # must split Curve 6 as well, in both surface and line products.
+    ex=_blf_execute(_BLF_SQUARE_HEAD*"""
+Point(5)={.25,.5,0,.5}; Point(6)={.75,.5,0,.5};
+Point(7)={.5,.5,0,.5};
+Point(8)={.25,.75,0,.5}; Point(9)={.75,.75,0,.5};
+Line(5)={5,6}; Line(6)={8,9};
+Point{7} In Surface{1}; Curve{5,6} In Surface{1};
+Periodic Curve {6} = {5} Translate {0,.25,0};
+Mesh.MeshSizeMin=.5;
+Mesh.MeshSizeMax=.5;
+Field[1]=BoundaryLayer;
+Field[1].CurvesList={1};
+Field[1].Size=.02;
+Field[1].Thickness=.09;
+Field[1].Ratio=1.3;
+BoundaryLayer Field=1;
+Mesh 2;
+""")
+    @test isempty(ex.errors)
+    face=geo_entity_mesh(ex,2,1)
+    pairs=model_periodic_nodes(ex.model,face,1,6)
+    @test face.coords[1,pairs.master_nodes]==[.25,.5,.75]
+    @test face.coords[:,pairs.slave_nodes]==face.coords[:,pairs.master_nodes].+[0,.25,0]
+    @test face.entity_data.node_entities[pairs.master_nodes[2]]==(0,7)
+    @test face.entity_data.node_entities[pairs.slave_nodes[2]]==(1,6)
+    _blf_check_curve_chain(ex,face,5,pairs.master_nodes)
+    _blf_check_curve_chain(ex,face,6,pairs.slave_nodes)
+    @test ex.model.curve_params[5]==ex.model.curve_params[6]==[0,.5,1]
+
+    # A projected parameter can differ from its stored value by a few
+    # ulps. Keep the exact source coordinate in both lookup paths.
+    positions=Dict(6=>Dict(0.5=>(0.5,0.75,0.0)))
+    for u in (0.5,nextfloat(0.5))
+        @test Tessella.Model._periodic_forced_curve_point(
+            ex.model,6,u,positions,"periodic strip")==positions[6][0.5]
+    end
+end
