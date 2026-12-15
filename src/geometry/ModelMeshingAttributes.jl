@@ -905,15 +905,24 @@ function add_discrete_nodes!(m::GeoModel,dim,tag,node_tags,coords,
                 "$caller: node tag $node_tag is already owned by entity $key"))
         end
     end
-    positions=Dict(node=>index for (index,node) in enumerate(record.node_tags))
     old_count=length(record.node_tags)
-    total=old_count
-    for node in tags
-        haskey(positions,node) && continue
-        total+=1;positions[node]=total
-        push!(record.node_tags,node)
+    # The common first batch is already in row order. Repeated tags and
+    # updates need a lookup so that the last supplied coordinates win.
+    positions=if iszero(old_count) && length(requested)==length(tags)
+        append!(record.node_tags,tags)
+        nothing
+    else
+        rows=Dict(node=>index for (index,node) in enumerate(record.node_tags))
+        for node in tags
+            haskey(rows,node) && continue
+            push!(record.node_tags,node)
+            rows[node]=length(record.node_tags)
+        end
+        rows
     end
+    total=length(record.node_tags)
     if total!=old_count
+        sizehint!(record.node_native_params,total;shrink=false)
         coordinates=Matrix{Float64}(undef,3,total)
         coordinates[:,1:old_count]=record.node_coords
         record.node_coords=coordinates
@@ -928,14 +937,14 @@ function add_discrete_nodes!(m::GeoModel,dim,tag,node_tags,coords,
         record.node_params=parameters
     end
     for (index,node) in enumerate(tags)
-        position=positions[node]
+        position=positions===nothing ? index : positions[node]
         record.node_coords[:,position]=@view flat[3index-2:3index]
         if !isempty(pflat)
-            values=copy(@view pflat[dimension*(index-1)+1:dimension*index])
+            values=@view pflat[dimension*(index-1)+1:dimension*index]
             record.node_native_params[node]=values
             record.node_params[:,position]=values
         elseif position>old_count
-            record.node_native_params[node]=Float64[]
+            record.node_native_params[node]=NodeParameter()
         end
     end
 
