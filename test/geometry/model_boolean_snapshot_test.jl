@@ -181,8 +181,20 @@ end
         execute_geo(path;mesh_dim=3)
     end
     @test sort!(collect(keys(nested.model.volumes)))==[5]
-    @test sort!(collect(keys(nested.model.booleans)))==[5]
-    @test sort!(collect(keys(nested.model.boolean_operands)))==[5]
+    # Typed OCC operands publish the final shell directly. The scratch
+    # model's operand snapshots must not survive either Delete operation.
+    @test isempty(nested.model.booleans)
+    @test isempty(nested.model.boolean_operands)
+    @test isempty(nested.model.boolean_components)
+    expected=[(d,t) for (d,n) in ((0,8),(1,12),(2,6)) for t in 1:n]
+    push!(expected,(3,5))
+    @test Tessella.Model.model_entities(nested.model)==expected
+    @test sort!([key for key in keys(nested.model.occ_kernel.bindings) if key[1]>=0])==expected
+    @test Tessella.Model.model_boundary(nested.model,[(3,5)],false,true)==
+        [(2,-1),(2,-2),(2,3),(2,4),(2,-5),(2,6)]
+    @test [[c for (_,c) in Tessella.Model.model_boundary(nested.model,[(2,t)],false,true)]
+           for t in 1:6]==[[-1,4,3,-2],[-5,1,7,-6],[-2,7,9,-8],
+                           [-10,3,8,-11],[-4,5,12,-10],[-6,12,11,-9]]
     @test _snapshot_volume(nested.mesh)≈0.5 atol=1e-12
     @test mesh_crc(nested.mesh).bbox==((1.5,0.0,0.0),(2.0,1.0,1.0))
 end
