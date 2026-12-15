@@ -100,6 +100,17 @@ function _mesh_volume_value(mesh)
         for cell in 1:ntets(mesh))
 end
 
+function _projected_surface_triangles(projected,tag)
+    index=only(findall(block->block.msh==2,projected.blocks))
+    cells=projected.blocks[index].nodes
+    owners=projected.entity_data.block_entities[index]
+    return [ntuple(i->Tuple(projected.coords[:,cells[i,j]]),3)
+            for j in eachindex(owners) if owners[j]==tag]
+end
+
+_projected_surface_area(projected,tag)=
+    sum(triangle_area(tri...) for tri in _projected_surface_triangles(projected,tag))
+
 function _holed_sheet_volume_fixture()
     model=GeoModel()
     add_box!(model,0,0,0,1,1,1;tag=1)
@@ -155,6 +166,10 @@ end
     @test Set(point_entities)==expected_points
     @test Set(line_entities)==expected_curves
     @test Set(surface_entities)==expected_surfaces
+    @test _mesh_volume_value(mesh)≈1.0 atol=1e-12
+    @test all(tag->isapprox(_projected_surface_area(projected,tag),1.0;
+                            atol=1e-12),box_faces)
+    @test _projected_surface_area(projected,30)≈0.18 atol=1e-12
     @test projected.entity_data.block_entities[volume_block]==
           fill(Int32(1),ntets(mesh))
     @test projected.entity_data.entities[(2,30)].boundaries==Int32[31,32,33]
@@ -186,7 +201,10 @@ end
         enumerate(projected.entity_data.node_entities)
         if entity==(0,Int32(26)))
     nested_line_cells=only(block for block in projected.blocks if block.msh==1)
-    @test nested_point in nested_line_cells.nodes
+    # Projecting detached tetrahedra follows the realized edges of the
+    # embedded sheet. Its two edges meet at Point 26, even when the source
+    # 1D mesh retains the single Line 34 joining Points 24 and 25.
+    @test count(==(nested_point),nested_line_cells.nodes[:,line_entities.==34])==2
     @test any(nested_point in projected.blocks[surface_block].nodes[:,cell]
               for cell in axes(projected.blocks[surface_block].nodes,2))
     @test nnodes(mesh)==size(projected.coords,2)
@@ -202,7 +220,7 @@ end
 
     crc=mixed_crc(projected)
     @test crc.sha==
-          "07948f5316eba9bba1e22e67e42fc322b20d3351873611811aa535acefac4e62"
+          "9798fd5c8b50497e7ecbf757cde1235fa94df0ac08396c2907ee3d09314bff2c"
     mktempdir() do directory
         for version in (2.2,4.1),binary in (false,true)
             path=joinpath(directory,"classified-volume-$version-$binary.msh")
@@ -290,8 +308,15 @@ end
                0.0,1.0,0.0,0.1,
                0.0,0.0,1.0,0.0,
                0.0,0.0,0.0,1.0)
+    # The slave owns a periodic relation. An exterior slave adds no links
+    # to its master's volume. An embedded slave needs a local master.
+    missing_master=deepcopy(periodic)
     set_periodic!(periodic,1,[21],[20],translate)
-    @test_throws ArgumentError model_to_mixed(periodic,mesh,3,1)
+    master_only=model_to_mixed(periodic,mesh,3,1)
+    @test isempty(master_only.periodic_links)
+    @test mixed_crc(master_only)==crc
+    set_periodic!(missing_master,1,[20],[21],Base.setindex(translate,-0.1,8))
+    @test_throws ArgumentError model_to_mixed(missing_master,mesh,3,1)
 end
 
 @testset "holed Surface-In-Volume recovery" begin
@@ -332,11 +357,13 @@ end
             (hole_centroid_hits+=1)
     end
     @test sheet_area≈0.45 atol=1e-12
+    @test all(tag->isapprox(_projected_surface_area(projected,tag),1.0;
+                            atol=1e-12),1:6)
     @test hole_centroid_hits==0
     @test any(entity==(0,Int32(111))
               for entity in projected.entity_data.node_entities)
     @test mixed_crc(projected).sha==
-          "c0ef37a7a94a074ade6ead430b2538ea749f336e2fc8488d0933e96554842902"
+          "7c07ef28f21a5855a07a8b7322ef44182c22921258798b6bcd36300fde45e363"
 end
 
 @testset "explicit modeled volume shells" begin
@@ -373,9 +400,11 @@ end
     @test all(==(Int32(62)),projected.blocks[curve_block].tags)
     @test all(==(Int32(63)),projected.blocks[surface_block].tags)
     @test all(==(Int32(64)),projected.blocks[volume_block].tags)
+    @test all(tag->isapprox(_projected_surface_area(projected,tag),1.0;
+                            atol=1e-12),1:6)
     crc=mixed_crc(projected)
     @test crc.sha==
-          "9bce88e319c67236317df64b876739a62f80982ed86eca028bd1e7bda022bcb6"
+          "ee9d2f6e6830625cf35a12863d7b44c943417aa77e989adc023eaa805074cc15"
 
     mktempdir() do directory
         for version in (2.2,4.1),binary in (false,true)
@@ -416,8 +445,12 @@ end
     @test validate(hollow_projected).ok
     @test hollow_projected.entity_data.entities[(3,1)].boundaries==
           Int32[1,2,3,4,5,6,-101,-102,-103,-104,-105,-106]
+    @test all(tag->isapprox(_projected_surface_area(hollow_projected,tag),4.0;
+                            atol=1e-12),1:6)
+    @test all(tag->isapprox(_projected_surface_area(hollow_projected,tag),1.0;
+                            atol=1e-12),101:106)
     @test mixed_crc(hollow_projected).sha==
-          "c5868d44b2f81e9589451a821cd3731e2281bc8e09423a76810e46d49c5dd046"
+          "7b6b0d5e3683e6119c90c24e591966f93e6197ba8b502f12a986ddd6406d68be"
 
     signed=GeoModel()
     _add_explicit_cube_shell!(signed,0,0.0,1.0)
@@ -492,12 +525,19 @@ end
 
     mesh=mesh_model_volume(model,1)
     @test validate(mesh).ok
-    @test nnodes(mesh)==11
-    @test ntets(mesh)==16
+    # Gmsh 4.15.2 with unit point sizes produces a centre on every face,
+    # including both faces in the pair with no explicit probe.
+    @test nnodes(mesh)==14
+    @test ntets(mesh)==24
+    @test _mesh_volume_value(mesh)≈1.0 atol=1e-12
+    for axis in 1:3,side in (0.0,1.0)
+        center=ntuple(d->d==axis ? side : 0.5,3)
+        @test count(i->maximum(abs,node(mesh,i).-center)<1e-10,1:nnodes(mesh))==1
+    end
     @test mesh_crc(mesh).sha==
-          "2fc8151cb4a8176a9a81e02c9c3e56ca66f9f9a46baf0d14f25f751a977ad808"
+          "147c3afaab6179b099a19dfdfb52e2d68ced53a07f46a573e455d4f815457302"
     for (slave,master,pairs,offset) in
-            ((4,6,5,(1.0,0.0,0.0)),(5,3,4,(0.0,1.0,0.0)))
+            ((4,6,5,(1.0,0.0,0.0)),(5,3,5,(0.0,1.0,0.0)))
         mapping=model_periodic_nodes(model,mesh,2,slave)
         @test mapping.master_entity==master
         @test length(mapping.slave_nodes)==length(mapping.master_nodes)==pairs
@@ -523,11 +563,11 @@ end
     @test point_links==[(2,1),(3,2),(4,1),(6,5),(7,6),(8,5)]
     @test curve_links==
           [(2,4),(3,1),(6,8),(7,5),(10,9),(11,10),(12,9)]
-    @test surface_links==[(4,6,5),(5,3,4)]
+    @test surface_links==[(4,6,5),(5,3,5)]
     @test length(projected.periodic_links)==15
     projected_crc=mixed_crc(projected)
     @test projected_crc.sha==
-          "27417f652cf93e0d6aad41c2f1b6c65af3751dfb3cb3166432d2e798f25a6493"
+          "ef792e3cc55d9b849f8f159c7d5cd3335922d9f5750656c89b64b70716f556a3"
 
     mktempdir() do directory
         for version in (2.2,4.1),binary in (false,true)
@@ -548,7 +588,7 @@ end
             else
                 @test reread.entity_data===nothing
                 @test mixed_crc(reread).sha==
-                      "9cc65eb95bbcca5508016ff7cc1340a6d1a7311d0482c2759444c16ce4120502"
+                      "59d9fee9244c3e004bd1e3a4bbd1030f56756e34b2c5caac616665785f6827d9"
             end
         end
     end
@@ -616,7 +656,23 @@ end
         0.0,1.0,0.0,2.0,
         0.0,0.0,1.0,2.0,
         0.0,0.0,0.0,1.0))
-    @test_throws ArgumentError mesh_model_volume(cross_volume,1)
+    # Each volume has only one endpoint, so a local projection cannot
+    # include the link. The two triangulations must still correspond.
+    master_mesh=mesh_model_volume(cross_volume,1)
+    slave_mesh=mesh_model_volume(cross_volume,2)
+    for part in (master_mesh,slave_mesh)
+        @test validate(part).ok
+        @test _mesh_volume_value(part)≈1.0 atol=1e-12
+    end
+    master_part=model_to_mixed(cross_volume,master_mesh,3,1)
+    slave_part=model_to_mixed(cross_volume,slave_mesh,3,2)
+    @test isempty(master_part.periodic_links)
+    @test isempty(slave_part.periodic_links)
+    master_tris=_projected_surface_triangles(master_part,6)
+    slave_tris=_projected_surface_triangles(slave_part,104)
+    @test length(master_tris)==length(slave_tris)==4
+    @test Set(sort([p.+(3.0,2.0,2.0) for p in tri]) for tri in master_tris)==
+          Set(sort(collect(tri)) for tri in slave_tris)
 end
 
 @testset "stored periodic volume relations" begin
