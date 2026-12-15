@@ -141,4 +141,75 @@ end
     end
 end
 
+@testset "Gmsh OCC positional arguments and retained solids" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        occ = gmsh.model.occ
+        for (op, mass) in ((:fillet,0.9865873852123405),(:chamfer,0.995))
+            gmsh.clear()
+            box = occ.addBox(0,0,0,1,1,1)
+            before = occ.getEntities()
+            @test_throws ArgumentError occ.fillet([box],[999],[0.25],false)
+            @test_throws ArgumentError occ.chamfer([box],[1],[1],[2.],false)
+            @test occ.getEntities() == before
+            edited = op == :fillet ? occ.fillet([box],[1],[0.25],false) :
+                                     occ.chamfer([box],[1],[1],[0.1],false)
+            @test edited == [(3,2)]
+            @test sort(occ.getEntities(3)) == [(3,1),(3,2)]
+            @test occ.getMass(3,box) ≈ 1.0
+            @test occ.getMass(3,2) ≈ mass
+            occ.synchronize()
+            @test gmsh.model.getEntities(3) == [(3,1),(3,2)]
+            group = gmsh.model.addPhysicalGroup(3, [box], 10, "untouched")
+            @test gmsh.model.getEntitiesForPhysicalGroup(3,group) == [box]
+        end
+        gmsh.clear()
+        base = occ.addBox(0,0,0,1,1,1)
+        boss = occ.addBox(.3,.3,1,.4,.4,.4)
+        fused,_ = occ.fuse([(3,base)], [(3,boss)])
+        volume = only(t for (d,t) in fused if d == 3)
+        faces = [t for (_,t) in occ.getEntities(2) if occ.getCenterOfMass(2,t)[3] > 1.0001]
+        @test occ.defeature([volume],faces,false) == [(3,2)]
+        @test occ.getMass(3,volume) ≈ 1.064
+        @test occ.getMass(3,2) ≈ 1.0
+
+        gmsh.clear()
+        @test_throws ArgumentError occ.addPoint(0,0,0,.5,1;tag=2)
+        @test isempty(occ.getEntities())
+        points = [occ.addPoint(x,y,0) for (x,y) in ((0,0),(1,0),(1,1),(0,1))]
+        edges = [occ.addLine(points[i],points[mod1(i+1,4)]) for i in 1:4]
+        wire = occ.addWire(edges)
+        @test occ.addSurfaceFilling(wire,10) == 10
+        @test occ.addBSplineFilling(wire,11,"Coons") == 11
+        @test occ.addTrimmedSurface(10,[wire],true,12) == 12
+        @test occ.getMass(2,12) ≈ 1.
+        @test_throws ArgumentError occ.addSurfaceFilling(wire,13,[1])
+        @test_throws ArgumentError occ.addTrimmedSurface(10,[wire],false,13)
+        grid = points[[1,2,4,3]]
+        @test occ.addBSplineSurface(grid,2,13,1,1,[],[],[],[],[],[],false) == 13
+        @test occ.addBSplineSurface(grid,2;tag=14,degreeU=1,degreeV=1) == 14
+        @test occ.addBezierSurface(grid,2,15,Int[],false) == 15
+        @test occ.addSpline(points,20,[]) == 20
+
+        for operation in (:fillet2D,:chamfer2D)
+            gmsh.clear()
+            a,b,c = (occ.addPoint(x,y,0) for (x,y) in ((0,0),(1,0),(1,1)))
+            first_edge = occ.addLine(a,b)
+            second_edge = occ.addLine(b,c)
+            tag = operation == :fillet2D ? occ.fillet2D(first_edge,second_edge,0.2,41,-1,false) :
+                                          occ.chamfer2_d(first_edge,second_edge,0.1,0.2,41)
+            @test tag == 41
+            @test (1,tag) in occ.getEntities(1)
+        end
+        gmsh.clear()
+        profile = occ.addDisk(0,0,0,0.5,0.5)
+        line = occ.addLine(occ.addPoint(0,0,0),occ.addPoint(0,0,1))
+        pipe = occ.addPipe([(2,profile)],occ.addWire([line]),"")
+        @test occ.getMass(3,only(t for (d,t) in pipe if d == 3)) ≈ pi/4
+    finally
+        gmsh.finalize()
+    end
+end
+
 end

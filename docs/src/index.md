@@ -79,6 +79,12 @@ effect. Use `Tessella.CLI.main` for command-line processing.
 `gmsh.model.geo.copy` supports built-in points, curves and plane surfaces.
 Call `geo.synchronize()` to publish the copies.
 
+The OCC adapters accept positional options such as
+`gmsh.model.occ.fillet([volume], [edge], [radius], false)`, which retains
+the source solid. Surface filling uses Tessella's default construction.
+`addTrimmedSurface` supports a single boundary with `wire3D=true`.
+`addPipe` accepts one surface profile with the default frame.
+
 ## Command line
 
 ```sh

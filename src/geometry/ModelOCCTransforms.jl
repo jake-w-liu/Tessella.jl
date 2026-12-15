@@ -688,7 +688,7 @@ end
 # under fresh tags. `_multiBind(result, -1, out, true, true)` binds only the
 # highest present dimension: bare wires contribute their edges and bare
 # shells their faces, exactly the TopExp level upstream reports.
-function _model_occ_copy!(m::GeoModel,dim_tags,caller::AbstractString)
+function _model_occ_copy!(m::GeoModel,dim_tags,caller::AbstractString;tag_map=nothing)
     kernel=m.occ_kernel
     units=Tuple{Int,UInt64}[]
     for entry in dim_tags
@@ -760,6 +760,12 @@ function _model_occ_copy!(m::GeoModel,dim_tags,caller::AbstractString)
     end
     _model_occ_rekey_pcurves!(kernel,newshapes,ctx.tagmap;
         tagmap0=ctx.tagmap0)
+    if tag_map!==nothing
+        for (id,nid) in remap
+            haskey(kernel.shape_tags,id) && haskey(kernel.shape_tags,nid) || continue
+            tag_map[kernel.shape_tags[id]]=last(kernel.shape_tags[nid])
+        end
+    end
     kernel.next_shape=max(kernel.next_shape,maximum(collect(values(remap)))+
         UInt64(1))
     return out
