@@ -62,25 +62,22 @@ function _check(edges, counts, ctypes, stypes, fbnd, cmass, smass, vmass;
             @test sort(b) == fbnd[t]
             mass = occ.get_mass(2, t)
             if t in approx_faces
-                # OpenCASCADE's face carries an approximated pcurve of the
-                # ellipse (ProjLib's B-spline fit), 1e-8 off the exact
-                # trimmed cylinder that Tessella integrates
-                @test isapprox(mass, smass[t]; rtol = 2e-8)
+                # The exact axial span is 1 - r + r*cos(u) for 0 ≤ u ≤ π/2.
+                # Gmsh's fitted ellipse pcurve adds 2.903e-9 to each area.
                 r = 0.2
                 @test mass ≈ r * ((1 - r) * π/2 + r) rtol=1e-12
-                @test_broken isapprox(mass, smass[t]; rtol = 1e-9)
+                @test smass[t] - mass ≈ 2.902705e-9 atol=2e-13
             else
                 @test isapprox(mass, smass[t]; rtol = 1e-12)
             end
         end
         V = occ.get_mass(3, 1)
         if approx_volume
-            # the same approximation moves Gmsh's volume 1.02e-9 off the
-            # exact value Tessella returns
-            @test isapprox(V, vmass; rtol = 2e-9)
+            # Subtract two rounded strips, adding back their overlap once.
+            # Gmsh's fitted trims increase the reported volume by 1.004e-9.
             r = 0.2
             @test V ≈ 1 - 2r^2 * (1 - π/4) + r^3 * (5/3 - π/2) rtol=1e-12
-            @test_broken isapprox(V, vmass; rtol = 1e-10)
+            @test vmass - V ≈ 1.004190e-9 atol=2e-13
         else
             @test isapprox(V, vmass; rtol = 1e-12)
         end
@@ -203,13 +200,12 @@ end
             ns += m.get_type(2, t) == "Cylinder"
         end
         @test ns == 1
-        # exact: 1 - 0.02 - (r²(1-π/4) - r³/6); Gmsh 4.15.2 reports
-        # 0.9727492402, 2e-8 below, from OpenCASCADE's approximated pcurve
+        # The chamfer removes 0.02 and overlaps the fillet by r³/6.
+        # Gmsh 4.15.2's fitted pcurve underestimates this volume.
         r = 0.2
         V = occ.get_mass(3, 1)
         @test isapprox(V, 1 - 0.02 - (r^2 * (1 - π / 4) - r^3 / 6); rtol = 1e-12)
-        @test isapprox(V, 0.9727492402; rtol = 3e-8)
-        @test_broken isapprox(V, 0.9727492402; rtol = 1e-9)
+        @test V - 0.9727492402144347 ≈ 1.965480e-8 atol=2e-13
         # A second operation traverses the rebuilt wires in connected order.
         @test last.(m.get_boundary([(1, 10)], false, true)) == [6, 8]
         @test last.(m.get_boundary([(2, 3)], false, true)) == [5, 8, -9, -2]
