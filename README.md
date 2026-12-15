@@ -92,8 +92,9 @@ Optimized compiler checks and extended campaigns are described in
 [test/README.md](test/README.md). See the
 [contribution guide](docs/src/contributing.md) for development and documentation commands.
 
-Developed with substantial AI assistance in implementation, tests, and
-documentation. Maintainer: Jake Liu.
+Jake Liu maintains Tessella. AI tools including Codex, OpenCode and Devin
+contributed to the meshing algorithms, geometry and file format support,
+compatibility APIs, tests and documentation.
 
 ## License
 
