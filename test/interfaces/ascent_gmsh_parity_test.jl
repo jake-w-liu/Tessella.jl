@@ -392,9 +392,8 @@ end
 end
 
 # ASCENT's STL importer: Merge, ClassifySurfaces{40°, 1, 1, Pi}, CreateGeometry,
-# a volume from every surface. On an STL cube Gmsh 4.15.2 builds 8 points,
-# 14 curves, 8 surfaces and Volume 31; Tessella builds the plain cube (8, 12,
-# 6) and Volume 14 — a reclassification difference, recorded as broken.
+# a volume from every surface. Gmsh 4.15.2 first cuts the closed shell into
+# two charts. Two face diagonals survive the subsequent sharp-edge split.
 @testset "ASCENT: STL ClassifySurfaces/CreateGeometry runs" begin
     mktempdir() do dir
         corners = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
@@ -424,12 +423,28 @@ end
         """)
         API.initialize()
         try
-            API.open(geo)   # stopped with a MethodError on record node views
+            API.open(geo)
             entities = API.model.get_entities()
-            @test count(e -> e[1] == 3, entities) == 1
+            @test [count(e -> e[1] == d, entities) for d in 0:3] == [8, 14, 8, 1]
             @test API.model.get_physical_groups() == [(3, 1)]
-            @test_broken [count(e -> e[1] == d, entities) for d in 0:3] == [8, 14, 8, 1]
-            @test_broken API.model.get_entities_for_physical_group(3, 1) == [31]
+            @test API.model.get_entities_for_physical_group(3, 1) == [31]
+            @test [only(API.mesh.get_elements(2, t)[2]) for t in 2:9] ==
+                  [[1, 2], [3, 4], [5], [6], [7], [8], [9, 10], [11, 12]]
+            @test [last.(API.model.get_boundary([(2, t)], false, true)) for t in 2:9] ==
+                  [[16, 20, 22, -17], [26, 28, 29, -27], [18, 27, -19], [16, 21, -19],
+                   [22, 25, -23], [24, 28, -25], [17, 24, -26, -18], [20, 23, 29, -21]]
+
+            API.option("Mesh.MeshSizeMin", 0.6)
+            API.option("Mesh.MeshSizeMax", 0.6)
+            API.option("Mesh.Optimize", 0)
+            API.mesh.generate(3)
+            types, tags, _ = API.mesh.get_elements(3, 31)
+            @test types == [4]
+            volumes = API.mesh.get_element_qualities(only(tags), "volume")
+            @test all(>(0), volumes)
+            @test sum(volumes) ≈ 1 atol = 1e-12
+            areas = API.mesh.get_element_qualities(vcat(API.mesh.get_elements(2)[2]...), "volume")
+            @test sum(areas) ≈ 6 atol = 1e-12
         finally
             API.finalize()
         end

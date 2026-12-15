@@ -33,6 +33,13 @@ The Gmsh linking exception is retained with its original scope in
 
 ## Source inventory
 
+The partitioner uses Julia adaptations of two components distributed with
+Gmsh 4.15.2. `src/interfaces/APIMetisGmsh.jl` adapts the element graph
+and topology code from `src/mesh/meshPartition.cpp` under GPL-2.0-or-later.
+`src/meshing/MetisBisection.jl` adapts recursive graph partitioning and
+random number routines from `contrib/metis/libmetis` and `contrib/metis/GKlib`
+under [Apache-2.0](Apache-2.0.txt). See the [METIS notice](NOTICES.md#metis).
+
 The following source relationships are recorded in the Julia files themselves
 and were checked against the named releases. Other comments that mention an
 upstream routine describe compatibility context and are not, by that fact
