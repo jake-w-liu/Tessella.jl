@@ -1155,8 +1155,8 @@ end
         corrupted_auto.tris[1,1]=Int32(size(C,2)+1)
         @test_throws ArgumentError AutomaticMeshSizeField(corrupted_auto)
 
-        helper=joinpath(@__DIR__,"..","tmp","extproc size helper.jl")
-        mkpath(dirname(helper))
+        helper_dir=mktempdir()
+        helper=joinpath(helper_dir,"extproc size helper.jl")
         write(helper,"""
             while true
                 eof(stdin) && break
@@ -1195,7 +1195,7 @@ end
         @test isnothing(close(nested))
         @test !isopen(nested_leaf) && !isopen(nested)
         @test_throws ArgumentError ExternalProcessField("")
-        scalar_helper=joinpath(@__DIR__,"..","tmp","extproc_scalar.jl")
+        scalar_helper=joinpath(helper_dir,"extproc_scalar.jl")
         write(scalar_helper,"""
             while true
                 eof(stdin) && break
@@ -1214,17 +1214,14 @@ end
         mktempdir() do dir
             marker=joinpath(dir,"started")
             slow=joinpath(dir,"slow_extproc.jl")
+            # Block the reply until the caller interrupts its read. The
+            # shutdown record or EOF then releases the peer, including when
+            # a Windows shell closed its end before the child exits.
             write(slow,"""
                 marker=ARGS[1]
                 x=read(stdin,Float64); y=read(stdin,Float64); z=read(stdin,Float64)
                 write(marker,"started")
-                sleep(0.5)
-                write(stdout,x+y+z+1); flush(stdout)
-                while !eof(stdin)
-                    x=read(stdin,Float64); y=read(stdin,Float64); z=read(stdin,Float64)
-                    any(isnan,(x,y,z)) && break
-                    write(stdout,x+y+z+1); flush(stdout)
-                end
+                eof(stdin) || @assert isnan(read(stdin,Float64))
                 """)
             interrupted=ExternalProcessField(
                 process_command(julia_executable,"--startup-file=no",slow,marker))
@@ -1233,12 +1230,9 @@ end
             catch err
                 err
             end
-            for _ in 1:500
-                isfile(marker) && break
-                sleep(0.01)
-            end
+            timedwait(()->isfile(marker) || istaskdone(task),30;pollint=0.01)
             @test isfile(marker)
-            schedule(task,InterruptException();error=true)
+            istaskdone(task) || schedule(task,InterruptException();error=true)
             @test fetch(task) isa InterruptException
             @test !isopen(interrupted)
             @test_throws ArgumentError size_at(interrupted,2.0,0.0,0.0)
@@ -1747,8 +1741,8 @@ end
 
         # .geo end-to-end: the automatic background field meshes a unit
         # square at its hmax = 1.3/20 default density.
-        geo_path=joinpath(@__DIR__,"..","tmp","automatic_field.geo")
-        mkpath(dirname(geo_path))
+        geo_dir=mktempdir()
+        geo_path=joinpath(geo_dir,"automatic_field.geo")
         write(geo_path,"""
             Point(1)={0,0,0,0}; Point(2)={1,0,0,0};
             Point(3)={1,1,0,0}; Point(4)={0,1,0,0};
@@ -1762,7 +1756,7 @@ end
         execution=Tessella.GeoExec.execute_geo(geo_path;mesh_dim=2)
         @test validate(execution.mesh).ok
         @test size(execution.mesh.tris,2)>100
-        p4est_path=joinpath(@__DIR__,"..","tmp","automatic_p4est.geo")
+        p4est_path=joinpath(geo_dir,"automatic_p4est.geo")
         write(p4est_path,"""
             Point(1)={0,0,0,0}; Point(2)={1,0,0,0};
             Point(3)={1,1,0,0}; Point(4)={0,1,0,0};
