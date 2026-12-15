@@ -166,7 +166,8 @@ end
 
 @testset "lower BRep ghost-only and coincident-support partition are atomic" begin
     try
-        fixture();A.option("Mesh.PartitionCreateGhostCells",1);partition_fixture()
+        fixture();A.option("Mesh.PartitionCreateTopology",0)
+        A.option("Mesh.PartitionCreateGhostCells",1);partition_fixture()
         @test isempty(A.model.get_entities(1)) && length(A.model.get_entities(2))==3
         # Ghost-only partition children stay bare ownership buckets: with
         # PartitionCreateTopology=0 Gmsh 4.15.2 emits no boundary rows for
@@ -178,7 +179,7 @@ end
         # Surface 30 sits on the shared facet: its partition child keeps the
         # cell, takes the merged [1,2] membership and binds both Regions with
         # opposite signs — no duplicate interface entity or cell is emitted.
-        A.mesh.partition(2,[601,602,603,604,605,606,607,501,502],[1,1,1,1,2,2,2,1,2])
+        A.mesh.partition(2,[601,602,603,604,605,606,607,501,502],[1,1,1,1,2,2,2,1,2];strict_brep=true)
         shared=only(tag for (_,tag) in A.model.get_entities(2)
             if A.model.get_parent(2,tag)==(2,30))
         @test A.model.get_partitions(2,shared)==[1,2]
@@ -201,7 +202,7 @@ end
         A.option("Mesh.PartitionCreateTopology",1)
         before=snapshot()
         caught=try
-            A.mesh.partition(2,[601,602,603,604,605,606,607,501,502],[1,1,1,1,2,2,2,1,2]);nothing
+            A.mesh.partition(2,[601,602,603,604,605,606,607,501,502],[1,1,1,1,2,2,2,1,2];strict_brep=true);nothing
         catch error
             error
         end
