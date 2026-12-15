@@ -1980,7 +1980,8 @@ function _occ_surface_bounds(g)
     hasproperty(g,:natural_bounds) && return g.natural_bounds
     _model_nurbs_surface(g) && return _model_nurbs_surface_bounds(g)
     if g.occ===:cylinder
-        return [0.0,0.0],[get(g,:angle,2π),g.height]
+        lo, hi = get(g, :v_bounds, (0.0, g.height))
+        return [0.0, lo], [get(g, :angle, 2π), hi]
     elseif g.occ===:sphere
         return [0.0,get(g,:lat1,-π/2)],[get(g,:angle,2π),get(g,:lat2,π/2)]
     elseif g.occ===:cone

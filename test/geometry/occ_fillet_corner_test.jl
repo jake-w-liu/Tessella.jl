@@ -66,6 +66,8 @@ function _check(edges, counts, ctypes, stypes, fbnd, cmass, smass, vmass;
                 # ellipse (ProjLib's B-spline fit), 1e-8 off the exact
                 # trimmed cylinder that Tessella integrates
                 @test isapprox(mass, smass[t]; rtol = 2e-8)
+                r = 0.2
+                @test mass ≈ r * ((1 - r) * π/2 + r) rtol=1e-12
                 @test_broken isapprox(mass, smass[t]; rtol = 1e-9)
             else
                 @test isapprox(mass, smass[t]; rtol = 1e-12)
@@ -76,6 +78,8 @@ function _check(edges, counts, ctypes, stypes, fbnd, cmass, smass, vmass;
             # the same approximation moves Gmsh's volume 1.02e-9 off the
             # exact value Tessella returns
             @test isapprox(V, vmass; rtol = 2e-9)
+            r = 0.2
+            @test V ≈ 1 - 2r^2 * (1 - π/4) + r^3 * (5/3 - π/2) rtol=1e-12
             @test_broken isapprox(V, vmass; rtol = 1e-10)
         else
             @test isapprox(V, vmass; rtol = 1e-12)
@@ -179,6 +183,7 @@ end
     try
         occ.add_box(0, 0, 0, 1, 1, 1); occ.synchronize()
         occ.chamfer([1], [1], [3], [0.2]); occ.synchronize()
+        @test last.(m.get_boundary([(2, 3)], false, true)) == [-9, 10, 5, -2]
         e = 0
         for (_, t) in m.get_entities(1)
             b = m.get_bounding_box(1, t)
@@ -205,14 +210,56 @@ end
         @test isapprox(V, 1 - 0.02 - (r^2 * (1 - π / 4) - r^3 / 6); rtol = 1e-12)
         @test isapprox(V, 0.9727492402; rtol = 3e-8)
         @test_broken isapprox(V, 0.9727492402; rtol = 1e-9)
-        # curve and surface tags: OpenCASCADE numbers the cut chamfer face's
-        # edges from its chamfer end line; Tessella's walk starts elsewhere
-        # (Gmsh: Curve 10 runs from Point 6 to Point 8)
-        b = Int[]
-        for (_, c) in m.get_boundary([(1, 10)], false, false)
-            push!(b, abs(c))
-        end
-        @test_broken sort(b) == [6, 8]
+        # A second operation traverses the rebuilt wires in connected order.
+        @test last.(m.get_boundary([(1, 10)], false, true)) == [6, 8]
+        @test last.(m.get_boundary([(2, 3)], false, true)) == [5, 8, -9, -2]
+        @test last.(m.get_boundary([(2, 4)], false, true)) == [-3, -6, 10, 11, -12]
+        lo, hi = m.get_parametrization_bounds(2, 3)
+        @test lo ≈ [0.0, -r] atol=1e-13
+        @test hi ≈ [π/2, 1-r] atol=1e-13
+        @test m.get_value(2, 3, [π/2, -r]) ≈ [r, 0, 1] atol=1e-13
+    finally
+        A.finalize()
+    end
+end
+
+@testset "fillet at the lower end of a chamfer" begin
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        m = A.model
+        occ = m.occ
+        r = 0.2
+        occ.add_box(0, 0, 0, 1, 1, 1)
+        initial = occ.get_entities()
+        @test_throws ArgumentError occ.fillet([1], collect(1:12), [0.5])
+        @test occ.get_entities() == initial
+        occ.chamfer([1], [1], [3], [r])
+        occ.synchronize()
+        # The bottom plane's origin lies outside the chamfered face. Using
+        # it to choose a side put an end vertex at x=-r instead of x=r.
+        result = occ.fillet([1], [4], [r]; removeVolume=false)
+        occ.synchronize()
+        @test result == [(3, 2)]
+        @test occ.get_mass(3, 1) ≈ 0.98 rtol=1e-12
+        volume = 0.98 - (r^2 * (1 - π/4) - r^3/6)
+        @test occ.get_mass(3, 2) ≈ volume rtol=1e-12
+        f = only(t for (_, t) in m.get_entities(2) if m.get_type(2, t) == "Cylinder")
+        @test m.get_value(2, f, [0, 0.3]) ≈ [0, 0.5, r] atol=1e-13
+        @test m.get_normal(f, [0, 0.3]) ≈ [-1, 0, 0] atol=1e-13
+        @test (2, -f) in m.get_boundary(result, false, true)
+
+        # The elliptical end extends below v=0. The trim and its spline
+        # trace scale together, and the conversion keeps this full range.
+        occ.dilate(result, 0, 0, 0, 2, 2, 2)
+        occ.synchronize()
+        @test occ.get_mass(3, 2) ≈ 8volume rtol=1e-12
+        occ.convert_to_nurbs([(2, f)])
+        occ.synchronize()
+        lo, hi = m.get_parametrization_bounds(2, f)
+        @test lo ≈ [0, -2r] atol=1e-13
+        @test hi ≈ [π/2, 2 - 2r] atol=1e-13
+        @test m.get_value(2, f, [π/2, -2r]) ≈ [2r, 0, 0] atol=1e-13
     finally
         A.finalize()
     end

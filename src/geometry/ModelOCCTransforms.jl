@@ -75,6 +75,11 @@ end
 
 function _model_occ_scale_pcurve(pc,vscale)
     pc===nothing && return nothing
+    if haskey(pc, :spl2d)
+        knots, degree, poles = pc.spl2d
+        scaled = [(u, vscale * v) for (u, v) in poles]
+        return merge(pc, (spl2d=(knots, degree, scaled),))
+    end
     haskey(pc,:lin2d) || return pc
     p0,dir=pc.lin2d
     return (lin2d=((p0[1],vscale*p0[2]),(dir[1],vscale*dir[2])),)

@@ -679,13 +679,19 @@ function _transform_occ_surface_record(g, t::_AffineTransform, caller, what;tens
         X=_finite_result(X./sqrt(_dot(X,X)),caller)
         Y=_occ_linear_apply(t,g.Y)
         Y=_finite_result(Y./sqrt(_dot(Y,Y)),caller)
-        return merge(g.occ===:cylinder ?
+        out = merge(g.occ===:cylinder ?
             (occ=:cylinder,center=tr.center,axis=n,X=X,Y=Y,
              radius=g.radius*tr.perp,height=tr.height,
              pcurves=g.pcurves) :
             (occ=:cone,center=tr.center,axis=n,X=X,Y=Y,
              r1=g.r1*tr.perp,r2=g.r2*tr.perp,height=tr.height,
              pcurves=g.pcurves),_occ_partial_face_fields(g))
+        if hasproperty(g, :v_bounds)
+            scale = tr.height / g.height
+            out = merge(out, (v_bounds=g.v_bounds .* scale,
+                reversed=xor(g.reversed, _linear_det(t.linear) < 0)))
+        end
+        return out
     elseif g.occ===:torus
         # A torus only survives a similarity: the equator and the tube
         # must stay circular, which needs an isotropic linear part.

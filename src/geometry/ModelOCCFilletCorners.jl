@@ -201,6 +201,44 @@ function _occ_fillet_add_ellipse!(kernel,P,Q,cen,iP,iQ,caller)
     return id
 end
 
+# The line of contact uses the source edge's axial parameter. An oblique
+# end can cut it before v=0 or beyond v=L.
+function _occ_fillet_tangent!(kernel, id, center, axis)
+    shape = kernel.shapes[id]
+    p = kernel.shapes[shape.children[1]].geometry.point
+    q = kernel.shapes[shape.children[2]].geometry.point
+    t0 = _dot3(_occ3_sub(p, center), axis)
+    t1 = _dot3(_occ3_sub(q, center), axis)
+    origin = _occ3_sub(p, _occ3_scale(axis, t0))
+    line = (occ=:line, origin=origin, dir=axis, t0=t0, t1=t1)
+    kernel.shapes[id] = _ModelOCCShape(1, (kind=:line, geometry=line), shape.children)
+    return nothing
+end
+
+# The axial extrema of a trimmed cylinder occur on its ends. A plane
+# section can have an interior extremum where d(a cos t + b sin t)/dt = 0.
+function _occ_fillet_axial_bounds(kernel, ends, center, axis)
+    project(p) = _dot3(_occ3_sub(p, center), axis)
+    lo, hi = Inf, -Inf
+    for arcs in ends, (edge, _) in arcs
+        shape = kernel.shapes[edge]
+        for vertex in shape.children
+            v = project(kernel.shapes[vertex].geometry.point)
+            lo, hi = min(lo, v), max(hi, v)
+        end
+        g = shape.geometry.geometry
+        g.occ === :ellipse || continue
+        phase = atan(g.ry * _dot3(g.Y, axis), g.rx * _dot3(g.X, axis))
+        t = g.t0 + mod(phase - g.t0, π)
+        while t < g.t1
+            v = project(_occ_ellipse_point(g, t))
+            lo, hi = min(lo, v), max(hi, v)
+            t += π
+        end
+    end
+    return (lo, hi)
+end
+
 # The trace of the ellipse record `eg` on the cylinder (axis point `s0`,
 # frame X, Y, axis `Z`), as a clamped degree-7 B-spline interpolating the
 # exact (u,v) at the Greville abscissae of eight uniform spans (u is linear

@@ -107,7 +107,14 @@ function _occ_explorer_snapshot(kernel,vid)
     for f in faces
         plane[f]=_occ_xp_plane(kernel,f)
         plane[f]===nothing || (pgeom[f]=kernel.shapes[f].geometry.geometry)
-        fedges[f]=copy(_occ_xp_edges(kernel,f))
+        # A second blend walks a previously rebuilt wire in connected
+        # order. A copy still uses the face's original explorer order.
+        wires = kernel.shapes[f].children
+        if length(wires) == 1 && get(kernel.shapes[first(wires)].geometry, :blend_rebuilt, false)
+            fedges[f] = _occ_xp_use_ids(kernel.shapes[first(wires)].geometry.uses)
+        else
+            fedges[f] = copy(_occ_xp_edges(kernel, f))
+        end
         for e in fedges[f]
             push!(get!(efaces,e,UInt64[]),f)
             haskey(everts,e) && continue
@@ -227,7 +234,9 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
         if src===nothing
             forder[f]=wedges[f]; continue
         end
-        g1,g2=sort(old.efaces[src],by=g->findfirst(==(g),old.faces))
+        # The snapshot visits faces in shell order. A chamfer can name
+        # the other incident face as the first side of the blend.
+        g1, g2 = old.efaces[src]
         s=old.vpos[old.estart[src]]
         along(e,g)=g in nb[e]
         S1=UInt64[]; S2=UInt64[]; ends=UInt64[]
@@ -425,9 +434,11 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
         w=first(ws); wg=kernel.shapes[w].geometry
         hasproperty(wg,:uses) || continue
         k=findfirst(u->u[1]==first(forder[f]),wg.uses)
-        (k===nothing || k==1) && continue
-        uses=vcat(wg.uses[k:end],wg.uses[1:k-1])
-        kernel.shapes[w]=_ModelOCCShape(-1,(uses=uses,),_occ_xp_use_ids(uses))
+        k === nothing && continue
+        k == 1 && !modified[f] && continue
+        uses = k == 1 ? wg.uses : vcat(wg.uses[k:end], wg.uses[1:k-1])
+        kernel.shapes[w] = _ModelOCCShape(-1,
+            (uses=uses, blend_rebuilt=modified[f]), _occ_xp_use_ids(uses))
     end
     return order
 end

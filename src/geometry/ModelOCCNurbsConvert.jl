@@ -360,14 +360,15 @@ end
 function _model_occ_nurbs_cylinder(g)
     angle=get(g,:angle,2π)
     vals,qs,ws,U,urep=_occ_nurbs_conic_axis(0.0,angle)
-    V=Float64[0.0,0.0,g.height,g.height]
+    lo, hi = get(g, :v_bounds, (0.0, g.height))
+    V = Float64[lo, lo, hi, hi]
     C,X,Y,Z=g.center,g.X,_occ_frame_y(g),g.axis
     r=g.radius
     nu=length(vals)
     controls=Matrix{NTuple{3,Float64}}(undef,nu,2)
     W=Matrix{Float64}(undef,nu,2)
     for i in 1:nu,j in 1:2
-        v=j==1 ? 0.0 : g.height
+        v = j == 1 ? lo : hi
         s,c=_gm_sincos(vals[i])
         controls[i,j]=ntuple(k->fma(qs[i]*r*c,X[k],
             fma(qs[i]*r*s,Y[k],fma(v,Z[k],C[k]))),3)
