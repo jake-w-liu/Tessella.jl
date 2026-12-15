@@ -9603,185 +9603,153 @@ function _cut_mesh_faces(msh::Int32,conn)
 end
 
 # ---- BoundaryLayer -------------------------------------------------------------
-#
-# Upstream `BoundaryLayer.cpp` mutates the current mesh in place: it spawns
-# layer nodes on curves/faces adjacent to the selected entities, inserts zero-
-# thickness quads, splits the layer columns and runs a Winslow untangler. None
-# of that is expressible through the discrete-entity records available to this
-# file, so this registration keeps the exact option table and validates the
-# selection strings like upstream's `parse` (space/comma separated integers,
-# non-numeric words skipped), then rejects the run explicitly instead of
-# pretending to grow a boundary layer.
+# Build a replacement off the live slot. Publish only after validating every
+# moved surface cell and every new layer, including the corners of bilinear quads.
 
 function _bl_parse_ints(text::AbstractString)
     out=Int[]
     for word in split(replace(text,','=>' '))
-        isempty(word) && continue
         value=tryparse(Int,word)
         value===nothing || push!(out,value)
     end
     return out
 end
 
-# Fan offsets: first width `size`, each next multiplied by `ratio`, stopping
-# before the cumulative thickness exceeds `thickness`. This reproduces the
-# upstream plugin's .01/.012/.0144 -> .01/.022/.0364 unit-square example.
 function _bl_layer_offsets(thickness,size,ratio,caller)
-    (isfinite(thickness) && thickness>0) || throw(ArgumentError(
-        "$caller: Thickness must be finite and positive"))
-    (isfinite(size) && size>0) || throw(ArgumentError(
-        "$caller: Size must be finite and positive"))
-    (isfinite(ratio) && ratio>0) || throw(ArgumentError(
-        "$caller: Ratio must be finite and positive"))
+    for (name,value) in (("Thickness",thickness),("Size",size),("Ratio",ratio))
+        isfinite(value) && value>0 || throw(ArgumentError(
+            "$caller: $name must be finite and positive"))
+    end
     thickness>=size || return Float64[]
     max_layers=10_000
-    if ratio==1.0
-        quotient=thickness/size
-        (isfinite(quotient) && quotient<=max_layers) || throw(ArgumentError(
+    if ratio<1 && thickness>=size/(1-ratio)
+        throw(ArgumentError("$caller: Thickness reaches the finite sum of a decreasing Ratio"))
+    end
+    offsets=Float64[]
+    total=0.0
+    width=size
+    for k in 1:max_layers+1
+        # Integer multiplication avoids drift for uniform layers. Compare
+        # in length units so nearly integral quotients round consistently.
+        next=ratio==1 ? k*size : total+width
+        isfinite(next) && next-thickness<=8eps(thickness) || break
+        next>total || throw(ArgumentError("$caller: layer width is below coordinate precision"))
+        k<=max_layers || throw(ArgumentError(
             "$caller: layer count exceeds the supported bound $max_layers"))
-        count=floor(Int,quotient+8eps(Float64))
-        offsets=Float64[]
-        for k in 1:count
-            next=size*k
-            (isfinite(next) && next<=thickness*(1+8eps(Float64))) || return offsets
-            push!(offsets,next)
-        end
-        return offsets
-    elseif ratio<1.0
-        # The widths form a finite geometric series; an unreachable
-        # thickness must fail instead of underflowing to a zero width.
-        finite_total=size/(1-ratio)
-        thickness<finite_total*(1+8eps(Float64)) || throw(ArgumentError(
-            "$caller: Thickness exceeds the finite sum of a decreasing Ratio"))
+        push!(offsets,next)
+        total=next
+        width*=ratio
     end
-    offsets=Float64[];total=0.0;width=size
-    for _ in 1:max_layers
-        (isfinite(width) && width>0) || return offsets
-        next=total+width
-        next<=thickness*(1+8eps(Float64)) || return offsets
-        isfinite(next) || throw(ArgumentError(
-            "$caller: layer offset exceeds the finite range"))
-        push!(offsets,next);total=next;width*=ratio
-        # A non-finite or non-advancing next width cannot add another layer
-        # within the representable range; the valid prefix is the answer.
-        (isfinite(width) && width>0 && total+width>total) || return offsets
-    end
-    throw(ArgumentError(
-        "$caller: layer count exceeds the supported bound $max_layers"))
+    return offsets
 end
 
-_bl_cross2(a,b)=a[1]*b[2]-a[2]*b[1]
-
-# Normalized-edge Newell normal of a planar polygonal cell. Subtracting the
-# first vertex and normalizing each edge keeps the direction stable under
-# large translations and very small or large coordinate scales.
-function _bl_cell_normal(coords,cell)
-    origin=ntuple(axis->coords[axis,cell[1]],3)
-    normal=(0.,0.,0.)
-    for i in 2:length(cell)-1
-        a=ntuple(axis->coords[axis,cell[i]]-origin[axis],3)
-        b=ntuple(axis->coords[axis,cell[i+1]]-origin[axis],3)
-        la=hypot(a...);lb=hypot(b...)
-        (la>0 && lb>0) || return (0.,0.,0.)
-        a=ntuple(axis->a[axis]/la,3);b=ntuple(axis->b[axis]/lb,3)
-        normal=_bl_add(normal,(a[2]*b[3]-a[3]*b[2],
-            a[3]*b[1]-a[1]*b[3],a[1]*b[2]-a[2]*b[1]))
-    end
-    return normal
-end
-function _bl_cell_positive(coords,cell,reference)
-    normal=_bl_cell_normal(coords,cell)
-    length=sqrt(sum(abs2,normal))
-    return isfinite(length) && length>0 && _bl_dot(normal,reference)>0
-end
+_bl_dot(a,b)=a[1]*b[1]+a[2]*b[2]+a[3]*b[3]
+_bl_add(a,b)=(a[1]+b[1],a[2]+b[2],a[3]+b[3])
+_bl_cross(a,b)=(a[2]*b[3]-a[3]*b[2],a[3]*b[1]-a[1]*b[3],a[1]*b[2]-a[2]*b[1])
+_bl_edge(coords,a,b)=ntuple(i->coords[i,b]-coords[i,a],3)
 
 function _bl_unit(vector,caller)
-    length=hypot(vector...)
-    isfinite(length) && length>0 || throw(ArgumentError(
-        "$caller: boundary layer normal is degenerate"))
-    return ntuple(i->vector[i]/length,3)
+    magnitude=hypot(vector...)
+    isfinite(magnitude) && magnitude>0 || throw(ArgumentError(
+        "$caller: boundary layer direction is degenerate"))
+    return ntuple(i->vector[i]/magnitude,3)
 end
-_bl_dot(a,b)=a[1]*b[1]+a[2]*b[2]+a[3]*b[3]
-_bl_sub(a,b)=(a[1]-b[1],a[2]-b[2],a[3]-b[3])
-_bl_add(a,b)=(a[1]+b[1],a[2]+b[2],a[3]+b[3])
-_bl_scale(a,s)=(a[1]*s,a[2]*s,a[3]*s)
 
-function _bl_has_edge(nodes,a,b)
-    for i in eachindex(nodes)
-        j=i==length(nodes) ? 1 : i+1
-        (nodes[i]==a && nodes[j]==b) || (nodes[i]==b && nodes[j]==a) || continue
-        return true
+# Normalize before crossing so the sign remains meaningful at small and
+# large length scales. A zero or nonfinite edge fails the positivity test.
+function _bl_corner(coords,a,b,c)
+    u=_bl_edge(coords,a,b)
+    v=_bl_edge(coords,a,c)
+    lu=hypot(u...)
+    lv=hypot(v...)
+    return _bl_cross(ntuple(i->u[i]/lu,3),ntuple(i->v[i]/lv,3))
+end
+
+_bl_cell_normal(coords,cell)=_bl_corner(coords,cell[1],cell[2],cell[end])
+
+function _bl_cell_positive(coords,cell,reference)
+    a,b,c=cell
+    if length(cell)==3
+        return _bl_dot(_bl_corner(coords,a,b,c),reference)>0
     end
-    return false
+    d=cell[4]
+    return _bl_dot(_bl_corner(coords,a,b,d),reference)>0 &&
+           _bl_dot(_bl_corner(coords,b,c,a),reference)>0 &&
+           _bl_dot(_bl_corner(coords,c,d,b),reference)>0 &&
+           _bl_dot(_bl_corner(coords,d,a,c),reference)>0
 end
 
-# Inward normal of boundary segment (a,b) from the centroid of the unique
-# adjacent surface cell, projected perpendicular to the segment. The segment
-# must be an actual cell edge (not a diagonal), and `selected_surfaces`
-# resolves crease ambiguity when the caller names Surfaces.
-function _bl_segment_normal(mixed,blocks,data,a,b,selected_surfaces,caller)
-    starts=mixed.coords[:,a];finishes=mixed.coords[:,b]
-    tangent=_bl_sub(finishes,starts)
-    tangent=_bl_unit(tangent,caller)
-    midpoint=_bl_add(starts,_bl_scale(tangent,.5))
-    accumulator=(0.,0.,0.);surface=0;physical=Int32(0)
-    reference=nothing;surfaces=Set{Int}();incident_cells=0
+# Match wall edges in one walk over the selected cells. The cell winding
+# determines the inward direction even if the line runs the opposite way.
+function _bl_segment_states(mixed,blocks,data,segments,selected_surfaces,caller)
+    lookup=Dict{Tuple{Int32,Int32},Int}()
+    sizehint!(lookup,length(segments))
+    for (k,(a,b,_)) in enumerate(segments)
+        key=minmax(a,b)
+        haskey(lookup,key) && throw(ArgumentError("$caller: duplicate boundary segment"))
+        lookup[key]=k
+    end
+    states=Vector{Tuple{NTuple{3,Float64},Int,Int32,NTuple{3,Float64}}}(undef,length(segments))
+    seen=falses(length(segments))
     for (bi,block) in enumerate(blocks)
-        msh_dimension(block.msh)==2 || continue
+        block.msh in (2,3) || continue
         for column in axes(block.nodes,2)
-            nodes=@view block.nodes[:,column]
-            _bl_has_edge(nodes,a,b) || continue
             owner=Int(data.block_entities[bi][column])
             isempty(selected_surfaces) || owner in selected_surfaces || continue
-            incident_cells+=1
-            # Relative to the segment start so large absolute coordinates
-            # do not overflow the centroid sum.
-            centroid=ntuple(axis->starts[axis]+
-                sum(mixed.coords[axis,node]-starts[axis] for node in nodes)/
-                length(nodes),3)
-            direction=_bl_sub(centroid,midpoint)
-            projected=_bl_sub(direction,_bl_scale(tangent,_bl_dot(direction,tangent)))
-            norm=hypot(projected...)
-            scale=hypot(direction...)
-            (scale>0 && norm>1e-12*scale) || continue
-            accumulator=_bl_add(accumulator,_bl_scale(projected,1/norm))
-            push!(surfaces,owner)
-            if surface==0
-                surface=owner;physical=block.tags[column]
-                cell=Int32.(nodes)
-                candidate=_bl_cell_normal(mixed.coords,cell)
-                sqrt(sum(abs2,candidate))>0 && (reference=candidate)
+            cell=@view block.nodes[:,column]
+            a=cell[end]
+            for b in cell
+                index=get(lookup,minmax(a,b),0)
+                if index!=0
+                    seen[index] && throw(ArgumentError(
+                        "$caller: selected curve lies on an internal or crease edge; name Surfaces"))
+                    reference=_bl_cell_normal(mixed.coords,cell)
+                    tangent=_bl_unit(_bl_edge(mixed.coords,a,b),caller)
+                    inward=_bl_unit(_bl_cross(reference,tangent),caller)
+                    states[index]=(inward,owner,block.tags[column],reference)
+                    seen[index]=true
+                end
+                a=b
             end
         end
     end
-    surface==0 && throw(ArgumentError(
+    all(seen) || throw(ArgumentError(
         "$caller: selected curve segment is not on a surface boundary"))
-    incident_cells==1 || throw(ArgumentError(
-        "$caller: selected curve lies on an internal or crease edge; name Surfaces"))
-    length(surfaces)==1 || throw(ArgumentError(
-        "$caller: selected curve lies on an internal or crease edge; name Surfaces"))
-    reference===nothing && throw(ArgumentError(
-        "$caller: selected surface cell is degenerate"))
-    return _bl_unit(accumulator,caller),surface,physical,reference
+    return states
 end
 
-# Adjacent unselected curve plus the exact line cell incident to the wall
-# node; the caller retimes that cell so the side mesh stays conforming.
-function _bl_adjacent_curve(blocks,data,node,selected)
-    result=0;physical=Int32(0);block_index=0;column_index=0
+# A side segment must be a boundary edge of the wall's surface. Ignore
+# curves belonging to other faces that happen to meet at the same vertex.
+function _bl_side_cells(blocks,data,incident,states,selected_curves,caller)
+    endpoints=Dict(node=>states[only(edges)][2] for (node,edges) in incident if length(edges)==1)
+    sides=Dict{Int32,Tuple{Int,Int,Int}}()
+    isempty(endpoints) && return sides
+    counts=Dict{Tuple{Int32,Int32},Int}()
     for (bi,block) in enumerate(blocks)
-        msh_dimension(block.msh)==1 && block.msh==1 || continue
-        for column in axes(block.nodes,2)
-            any(==(node),@view block.nodes[:,column]) || continue
-            owner=Int(data.block_entities[bi][column])
-            owner in selected && continue
-            if result==0
-                result=owner;physical=block.tags[column]
-                block_index=bi;column_index=column
+        block.msh in (2,3) || continue
+        n=size(block.nodes,1)
+        for col in axes(block.nodes,2),i in 1:n
+            node=block.nodes[i,col]
+            get(endpoints,node,nothing)==data.block_entities[bi][col] || continue
+            for j in (i==1 ? n : i-1,i==n ? 1 : i+1)
+                key=(node,block.nodes[j,col])
+                counts[key]=get(counts,key,0)+1
             end
         end
     end
-    return result,physical,block_index,column_index
+    for (bi,block) in enumerate(blocks)
+        block.msh==1 || continue
+        for col in axes(block.nodes,2)
+            data.block_entities[bi][col] in selected_curves && continue
+            for row in 1:2
+                node=block.nodes[row,col]
+                get(counts,(node,block.nodes[3-row,col]),0)==1 || continue
+                haskey(sides,node) && throw(ArgumentError("$caller: ambiguous side curve at node $node"))
+                sides[node]=(bi,col,row)
+            end
+        end
+    end
+    return sides
 end
 
 function _plugin_exec_boundarylayer(spec::_PluginSpec,caller::AbstractString)
@@ -9798,16 +9766,7 @@ function _plugin_exec_boundarylayer(spec::_PluginSpec,caller::AbstractString)
     for tag in _bl_parse_ints(spec.strings["Surfaces"])
         _model_entity_known(m,2,tag) && push!(selected_surfaces,tag)
     end
-    for tag in _bl_parse_ints(spec.strings["Volumes"])
-        _model_entity_known(m,3,tag)
-    end
-    if isempty(selected_curves)
-        if isempty(selected_points)
-            return nothing
-        end
-        throw(ArgumentError(
-            "$caller: point-only boundary-layer collapse requires selected curves"))
-    end
+    isempty(selected_curves) && return nothing
     _slot_capture_locked!()
     index=_current_slot_index_locked()
     index==0 && throw(ArgumentError("$caller: no current model"))
@@ -9859,247 +9818,272 @@ function _plugin_exec_boundarylayer(spec::_PluginSpec,caller::AbstractString)
     end
     isempty(segments) && throw(ArgumentError(
         "$caller: selected curves have no boundary mesh elements"))
-    # Normals and adjacent surface owner per segment.
-    segment_state=Dict{Tuple{Int32,Int32},
-        Tuple{NTuple{3,Float64},Int,Int32,NTuple{3,Float64}}}()
-    for (a,b,_) in segments
-        key=(a,b)
-        haskey(segment_state,key) && continue
-        segment_state[key]=_bl_segment_normal(mixed,blocks,data,Int(a),Int(b),
-            selected_surfaces,caller)
-    end
-    incident=Dict{Int32,Vector{Tuple{Int32,Int32}}}()
-    for (a,b,_) in segments
-        push!(get!(()->Tuple{Int32,Int32}[],incident,a),(a,b))
-        push!(get!(()->Tuple{Int32,Int32}[],incident,b),(a,b))
-    end
-    # Allocate new UIDs monotonically past every live public tag.
-    used_nodes=Set(data.external_node_tags)
-    used_elements=Set(reduce(vcat,data.external_element_tags;init=UInt64[]))
-    next_node=max(NODE_TAG_MAX[],maximum(data.external_node_tags;init=UInt64(0)))
-    next_element=max(ELEMENT_TAG_MAX[],maximum(used_elements;init=UInt64(0)))
-    function fresh_node()
-        while true
-            next_node=Base.checked_add(next_node,UInt64(1))
-            next_node in used_nodes || break
+    return _bl_build_surface(mixed,data,segments,selected_curves,selected_surfaces,
+                             selected_points,offsets,caller)
+end
+
+# When two wall segments meet at a selected point, the last miter node
+# can reuse the opposite interior vertex of the two-triangle corner fan.
+# The two original triangles then contract onto edges of the layer front.
+function _bl_corner_fans(blocks,data,incident,states,points)
+    reuse=Dict{Int32,Int32}()
+    removed=Set{Tuple{Int,Int}}()
+    isempty(points) && return reuse,removed
+    fans=Dict(node=>Tuple{Int,Int}[] for (node,ids) in incident if length(ids)==2 &&
+        data.node_entities[node][1]==0 && data.node_entities[node][2] in points)
+    isempty(fans) && return reuse,removed
+    for (bi,block) in enumerate(blocks)
+        block.msh in (2,3) || continue
+        for col in axes(block.nodes,2),node in @view(block.nodes[:,col])
+            haskey(fans,node) && push!(fans[node],(bi,col))
         end
-        push!(used_nodes,next_node)
-        return next_node
     end
-    function fresh_element()
-        while true
-            next_element=Base.checked_add(next_element,UInt64(1))
-            next_element in used_elements || break
+    claimed=Set{Int32}()
+    for (node,fan) in fans
+        length(fan)==2 || continue
+        i,j=fan
+        blocks[i[1]].msh==blocks[j[1]].msh==2 || continue
+        surface=states[first(incident[node])][2]
+        all(k->data.block_entities[k[1]][k[2]]==surface,fan) || continue
+        left=@view blocks[i[1]].nodes[:,i[2]]
+        right=@view blocks[j[1]].nodes[:,j[2]]
+        for partner in left
+            partner!=node && partner in right && !haskey(incident,partner) || continue
+            data.node_entities[partner]==(2,surface) || continue
+            partner in claimed && throw(ArgumentError(
+                "BoundaryLayer: overlapping corner fans at node $partner"))
+            reuse[node]=partner
+            push!(claimed,partner)
+            union!(removed,fan)
         end
-        push!(used_elements,next_element)
-        return next_element
     end
-    old_count=nnodes(mixed)
+    return reuse,removed
+end
+
+function _bl_build_surface(mixed,data,segments,selected_curves,selected_surfaces,
+                           selected_points,offsets,caller)
+    blocks=mixed.blocks
+    states=_bl_segment_states(mixed,blocks,data,segments,selected_surfaces,caller)
+    incident=Dict{Int32,Vector{Int}}()
+    for (index,(a,b,_)) in enumerate(segments)
+        push!(get!(()->Int[],incident,a),index)
+        push!(get!(()->Int[],incident,b),index)
+    end
     wall_nodes=sort!(collect(keys(incident)))
-    next_dense=old_count
-    coordinates=Matrix{Float64}(undef,3,old_count+length(wall_nodes)*length(offsets))
-    coordinates[:,1:old_count].=mixed.coords
+    sides=_bl_side_cells(blocks,data,incident,states,selected_curves,caller)
+    reuse,removed=_bl_corner_fans(blocks,data,incident,states,selected_points)
+    old_count=nnodes(mixed)
+    nlayers=length(offsets)
+    new_count=Base.checked_add(old_count,Base.checked_mul(length(wall_nodes),nlayers)-length(reuse))
+    new_count<=typemax(Int32) || throw(ArgumentError("$caller: too many layer nodes"))
+    coordinates=Matrix{Float64}(undef,3,new_count)
+    copyto!(coordinates,mixed.coords)
     node_tags=copy(data.external_node_tags)
     node_entities=copy(data.node_entities)
     node_parametric=copy(data.node_parametric)
-    # Offset direction per wall node: average inward normal with a miter
-    # correction for corners shared by two selected segments.
-    directions=Dict{Int32,Tuple{NTuple{3,Float64},Float64}}()
-    for node in wall_nodes
-        list=incident[node]
-        sum_normal=(0.,0.,0.)
-        for (a,b) in list
-            sum_normal=_bl_add(sum_normal,segment_state[(a,b)][1])
-        end
-        miter=_bl_unit(sum_normal,caller)
-        scale=0.0
-        for (a,b) in list
-            projection=_bl_dot(miter,segment_state[(a,b)][1])
-            projection>0.05 || throw(ArgumentError(
-                "$caller: boundary-layer corner is too sharp at node $node"))
-            scale=max(scale,1/projection)
-        end
-        scale<=4.0 || throw(ArgumentError(
-            "$caller: boundary-layer corner miter exceeds the supported range"))
-        directions[node]=(miter,scale)
+    for column in (node_tags,node_entities,node_parametric)
+        sizehint!(column,new_count)
     end
-    # Create layer nodes. Endpoint layer nodes on a side curve belong to that
-    # curve; interior layer nodes belong to the adjacent surface.
+    # Consecutive tags above each live maximum are free by construction.
+    next_node=max(NODE_TAG_MAX[],maximum(node_tags;init=UInt64(0)))
+    next_element=ELEMENT_TAG_MAX[]
+    for row in data.external_element_tags
+        next_element=max(next_element,maximum(row;init=UInt64(0)))
+    end
+    starts=Dict{Int32,Int32}()
     front=Dict{Int32,Int32}()
-    layer_nodes=Dict{Tuple{Int32,Int},Int32}()
+    for node in wall_nodes
+        edges=incident[node]
+        length(edges)<=2 || throw(ArgumentError("$caller: branched wall at node $node"))
+        normal,surface=states[first(edges)]
+        owner=(2,Int32(surface))
+        if haskey(sides,node)
+            bi,col,row=sides[node]
+            owner=(1,data.block_entities[bi][col])
+            other=blocks[bi].nodes[3-row,col]
+            # Intersect each offset with the original side line.
+            edge=_bl_edge(mixed.coords,node,other)
+            direction=_bl_unit(edge,caller)
+            last(offsets)<_bl_dot(edge,normal) || throw(ArgumentError(
+                "$caller: boundary layer consumes a side segment at node $node"))
+        elseif length(edges)==2
+            second_normal=states[last(edges)][1]
+            direction=_bl_unit(_bl_add(normal,second_normal),caller)
+        else
+            direction=normal
+        end
+        projection=_bl_dot(direction,normal)
+        projection>0 || throw(ArgumentError("$caller: invalid offset at node $node"))
+        starts[node]=Int32(length(node_tags))
+        for (layer,offset) in enumerate(offsets)
+            if layer==nlayers && haskey(reuse,node)
+                index=reuse[node]
+                node_parametric[index]=nothing
+            else
+                next_node=Base.checked_add(next_node,UInt64(1))
+                push!(node_tags,next_node)
+                push!(node_entities,owner)
+                push!(node_parametric,nothing)
+                index=Int32(length(node_tags))
+            end
+            for axis in 1:3
+                coordinates[axis,index]=mixed.coords[axis,node]+offset*(direction[axis]/projection)
+            end
+            layer==nlayers && (front[node]=index)
+        end
+    end
     new_quad_cells=Dict{Int,Vector{Int32}}()
     new_quad_tags=Dict{Int,Vector{UInt64}}()
     new_quad_physical=Dict{Int,Vector{Int32}}()
     new_line_cells=Dict{Int,Vector{Int32}}()
     new_line_tags=Dict{Int,Vector{UInt64}}()
     new_line_physical=Dict{Int,Vector{Int32}}()
-    endpoint_side=Dict{Int32,Int}()
-    endpoint_physical=Dict{Int32,Int32}()
-    endpoint_cell=Dict{Int32,Tuple{Int,Int}}()
-    for node in wall_nodes
-        adjacent,side_physical,side_block,side_column=
-            _bl_adjacent_curve(blocks,data,node,selected_curves)
-        endpoint_side[node]=adjacent
-        endpoint_physical[node]=side_physical
-        side_block==0 || (endpoint_cell[node]=(side_block,side_column))
-        incident_list=incident[node]
-        surface=segment_state[first(incident_list)][2]
-        owner_dim=adjacent==0 ? 2 : 1
-        owner_tag=adjacent==0 ? surface : adjacent
-        for (layer,offset) in enumerate(offsets)
-            normal,miter=directions[node]
-            point=_bl_add(mixed.coords[:,node],
-                _bl_scale(normal,offset*miter))
-            next_dense+=1
-            coordinates[:,next_dense].=point
-            tag=fresh_node()
-            push!(node_tags,tag)
-            push!(node_entities,(owner_dim,Int32(owner_tag)))
-            push!(node_parametric,nothing)
-            layer_nodes[(node,layer)]=Int32(next_dense)
-        end
-        front[node]=layer_nodes[(node,length(offsets))]
-    end
-    # Quads for each segment and layer.
-    for (a,b,curve) in segments
-        surface=segment_state[(a,b)][2]
+    for (index,(a,b,_)) in enumerate(segments)
+        _,surface,tag,reference=states[index]
         cells=get!(()->Int32[],new_quad_cells,surface)
         tags=get!(()->UInt64[],new_quad_tags,surface)
         physical=get!(()->Int32[],new_quad_physical,surface)
-        reference=segment_state[(a,b)][4]
-        for layer in 1:length(offsets)
-            a0=layer==1 ? a : layer_nodes[(a,layer-1)]
-            b0=layer==1 ? b : layer_nodes[(b,layer-1)]
-            a1=layer_nodes[(a,layer)];b1=layer_nodes[(b,layer)]
-            quad=Int32[a0,b0,b1,a1]
-            _bl_cell_positive(coordinates,quad,reference) || reverse!(quad)
-            _bl_cell_positive(coordinates,quad,reference) || throw(ArgumentError(
-                "$caller: boundary-layer quad is inverted"))
+        a0,b0=a,b
+        for layer in 1:nlayers
+            a1=layer==nlayers ? front[a] : starts[a]+Int32(layer)
+            b1=layer==nlayers ? front[b] : starts[b]+Int32(layer)
+            quad=(a0,b0,b1,a1)
+            if !_bl_cell_positive(coordinates,quad,reference)
+                quad=reverse(quad)
+                _bl_cell_positive(coordinates,quad,reference) || throw(ArgumentError(
+                    "$caller: boundary-layer quad is inverted"))
+            end
             append!(cells,quad)
-            push!(tags,fresh_element())
-            push!(physical,segment_state[(a,b)][3])
+            next_element=Base.checked_add(next_element,UInt64(1))
+            push!(tags,next_element)
+            push!(physical,tag)
+            a0,b0=a1,b1
         end
     end
-    # Split the side curves at both endpoints: one line per layer.
     for node in wall_nodes
-        side=endpoint_side[node]
-        side==0 && continue
+        haskey(sides,node) || continue
+        bi,col,row=sides[node]
+        side=Int(data.block_entities[bi][col])
         cells=get!(()->Int32[],new_line_cells,side)
         tags=get!(()->UInt64[],new_line_tags,side)
         physical=get!(()->Int32[],new_line_physical,side)
         previous=node
-        for layer in 1:length(offsets)
-            next=layer_nodes[(node,layer)]
-            append!(cells,Int32[previous,next])
-            push!(tags,fresh_element())
-            push!(physical,endpoint_physical[node])
+        for layer in 1:nlayers
+            next=starts[node]+Int32(layer)
+            append!(cells,row==1 ? (previous,next) : (next,previous))
+            next_element=Base.checked_add(next_element,UInt64(1))
+            push!(tags,next_element)
+            push!(physical,blocks[bi].tags[col])
             previous=next
         end
     end
-    selected_surfaces=Set(state[2] for state in values(segment_state))
-    # Original cell orientation is the certificate reference on any plane.
-    original_normals=Dict{Tuple{Int,Int},NTuple{3,Float64}}()
-    for (bi,block) in enumerate(blocks)
-        msh_dimension(block.msh)==2 || continue
-        for column in axes(block.nodes,2)
-            cell=Int32.(@view block.nodes[:,column])
-            original_normals[(bi,column)]=_bl_cell_normal(mixed.coords,cell)
-        end
-    end
-    # Retime original surface cells from the wall to the last layer front.
-    # Only the actual adjacent surface(s) move; unrelated cells sharing a
-    # coincident wall node retain their connectivity.
+    active=Set(state[2] for state in states)
     retimed=ElementBlock[]
     block_owner_rows=Vector{Vector{Int32}}()
     element_tag_rows=Vector{Vector{UInt64}}()
-    surface_cells=Tuple{Vector{Int32},NTuple{3,Float64}}[]
+    # Store block and column indices instead of owning a second copy of
+    # the connectivity of each cell. New layer cells are fixed throughout.
+    surface_cells=Tuple{Int,Int,NTuple{3,Float64}}[]
+    fixed=falses(old_count)
+    for node in values(reuse)
+        fixed[node]=true
+    end
     for (bi,block) in enumerate(blocks)
-        nodes=copy(block.nodes)
+        owners=data.block_entities[bi]
+        tags=data.external_element_tags[bi]
+        physical=block.tags
+        nodes=block.nodes
         if msh_dimension(block.msh)==2
-            for column in axes(nodes,2)
-                Int(data.block_entities[bi][column]) in selected_surfaces || continue
-                for row in axes(nodes,1)
-                    mapped=get(front,nodes[row,column],nothing)
-                    mapped===nothing || (nodes[row,column]=mapped)
+            keep=isempty(removed) ? axes(nodes,2) :
+                [j for j in axes(nodes,2) if !((bi,j) in removed)]
+            isempty(keep) && continue
+            nodes=nodes[:,keep]
+            physical=physical[keep]
+            owners=owners[keep]
+            tags=tags[keep]
+            for (col,old) in enumerate(keep)
+                cell=@view nodes[:,col]
+                if !(owners[col] in active)
+                    for node in cell
+                        fixed[node]=true
+                    end
+                    continue
                 end
-                push!(surface_cells,
-                    (Int32.(@view nodes[:,column]),original_normals[(bi,column)]))
+                reference=_bl_cell_normal(mixed.coords,cell)
+                for row in eachindex(cell)
+                    cell[row]=get(front,cell[row],cell[row])
+                end
+                _bl_cell_positive(coordinates,cell,reference) || throw(ArgumentError(
+                    "$caller: boundary-layer insertion inverts a surface cell"))
+                push!(surface_cells,(length(retimed)+1,col,reference))
             end
-        elseif msh_dimension(block.msh)==1
-            # The side-curve element incident to a selected-curve endpoint is
-            # split at the layer front, keeping the 1-D boundary conforming
-            # to the retimed surface.
-            for column in axes(nodes,2)
-                for row in axes(nodes,1)
-                    node=nodes[row,column]
-                    cell=get(endpoint_cell,node,nothing)
-                    cell===nothing && continue
-                    cell==(bi,column) || continue
-                    nodes[row,column]=front[node]
+        elseif msh_dimension(block.msh)<=1
+            nodes=copy(nodes)
+            for col in axes(nodes,2),row in axes(nodes,1)
+                node=nodes[row,col]
+                fixed[node]=true
+                if get(sides,node,nothing)==(bi,col,row)
+                    nodes[row,col]=front[node]
                 end
             end
         end
-        push!(retimed,ElementBlock(block.msh,nodes,block.tags))
-        push!(block_owner_rows,copy(data.block_entities[bi]))
-        push!(element_tag_rows,copy(data.external_element_tags[bi]))
+        push!(retimed,ElementBlock(block.msh,nodes,physical))
+        push!(block_owner_rows,owners)
+        push!(element_tag_rows,tags)
     end
     for (owner,cells) in sort!(collect(new_quad_cells);by=first)
-        block=ElementBlock(3,reshape(cells,4,:),new_quad_physical[owner])
-        push!(retimed,block)
+        push!(retimed,ElementBlock(3,reshape(cells,4,:),new_quad_physical[owner]))
         push!(block_owner_rows,fill(Int32(owner),length(cells)÷4))
         push!(element_tag_rows,new_quad_tags[owner])
-        for column in axes(block.nodes,2)
-            cell=Int32.(@view block.nodes[:,column])
-            push!(surface_cells,(cell,_bl_cell_normal(coordinates,cell)))
-        end
     end
     for (owner,cells) in sort!(collect(new_line_cells);by=first)
-        block=ElementBlock(1,reshape(cells,2,:),new_line_physical[owner])
-        push!(retimed,block)
+        push!(retimed,ElementBlock(1,reshape(cells,2,:),new_line_physical[owner]))
         push!(block_owner_rows,fill(Int32(owner),length(cells)÷2))
         push!(element_tag_rows,new_line_tags[owner])
     end
-    # Positivity certificate before smoothing.
-    for (cell,reference) in surface_cells
-        _bl_cell_positive(coordinates,cell,reference) || throw(ArgumentError(
-            "$caller: boundary-layer insertion inverts a surface cell"))
-    end
-    # Inverse-Laplace (Winslow-style) relaxation of interior and new layer
-    # nodes; every boundary node stays fixed and each step is accepted only
-    # when every surface cell remains positively oriented.
-    boundary=falses(length(node_tags))
-    for block in retimed
-        msh_dimension(block.msh)==1 || continue
-        for column in axes(block.nodes,2),row in axes(block.nodes,1)
-            boundary[Int(block.nodes[row,column])]=true
+    # Damped neighbour averaging only moves original interior nodes.
+    # Keep shared nodes, classified boundaries and geometric offsets fixed.
+    neighbours=[Int32[] for _ in 1:old_count]
+    for (bi,col,_) in surface_cells
+        cell=@view retimed[bi].nodes[:,col]
+        for node in cell
+            node<=old_count && !fixed[node] || continue
+            for other in cell
+                other==node || other in neighbours[node] || push!(neighbours[node],other)
+            end
         end
     end
-    neighbours=[Int[] for _ in 1:length(node_tags)]
-    for (cell,_) in surface_cells
-        for i in eachindex(cell),j in eachindex(cell)
-            i==j && continue
-            value=Int(cell[j])
-            value in neighbours[Int(cell[i])] || push!(neighbours[Int(cell[i])],value)
-        end
-    end
-    # Layer nodes retain their exact normal offsets; original interior nodes
-    # relax toward their element neighbours. This keeps the front parallel to
-    # the wall instead of diffusing the layer thickness.
-    free=filter(node->node<=old_count,findall(!,boundary))
-    for _ in 1:8
+    free=findall(!isempty,neighbours)
+    if !isempty(free)
         tentative=copy(coordinates)
-        for node in free
-            list=neighbours[node]
-            isempty(list) && continue
-            average=ntuple(axis->sum(coordinates[axis,other] for other in list)/length(list),3)
-            tentative[:,node].=(1-.25).*coordinates[:,node].+0.25.*collect(average)
+        for _ in 1:8
+            for node in free
+                list=neighbours[node]
+                for axis in 1:3
+                    base=coordinates[axis,node]
+                    delta=0.0
+                    for other in list
+                        delta+=(coordinates[axis,other]-base)/length(list)
+                    end
+                    tentative[axis,node]=base+0.25delta
+                end
+            end
+            valid=true
+            for (bi,col,reference) in surface_cells
+                if !_bl_cell_positive(tentative,@view(retimed[bi].nodes[:,col]),reference)
+                    valid=false
+                    break
+                end
+            end
+            valid || break
+            coordinates,tentative=tentative,coordinates
         end
-        all(pair->_bl_cell_positive(tentative,pair[1],pair[2]),surface_cells) || continue
-        coordinates=tentative
+        for node in free
+            if any(axis->coordinates[axis,node]!=mixed.coords[axis,node],1:3)
+                node_parametric[node]=nothing
+            end
+        end
     end
-    all(pair->_bl_cell_positive(coordinates,pair[1],pair[2]),surface_cells) ||
-        throw(ArgumentError(
-            "$caller: boundary-layer smoothing lost positive orientation"))
     # Publish the actual replacement mesh.
     metadata=Elements.MixedEntityData(data.entities;
         node_entities=node_entities,node_parametric=node_parametric,
@@ -10116,9 +10100,8 @@ function _plugin_exec_boundarylayer(spec::_PluginSpec,caller::AbstractString)
     _replace_mesh_cache_locked!(replacement,class;preserve_visibility=true)
     # New public UIDs invalidate the native tag catalogues.
     _native_lookup_reset_locked!()
-    NODE_TAG_MAX[]=max(NODE_TAG_MAX[],maximum(node_tags;init=UInt64(0)))
-    ELEMENT_TAG_MAX[]=max(ELEMENT_TAG_MAX[],
-        maximum(reduce(vcat,element_tag_rows;init=UInt64[]);init=UInt64(0)))
+    NODE_TAG_MAX[]=next_node
+    ELEMENT_TAG_MAX[]=next_element
     _slot_capture_locked!()
     return nothing
 end

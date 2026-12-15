@@ -82,13 +82,13 @@ function coordinates()
     return d
 end
 
-function run_layers(curves;thickness=.05,size=.01,ratio=1.2,surfaces="1")
+function run_layers(curves;thickness=.05,size=.01,ratio=1.2,surfaces="1",points="")
     A.plugin.set_number("BoundaryLayer","Thickness",thickness)
     A.plugin.set_number("BoundaryLayer","Size",size)
     A.plugin.set_number("BoundaryLayer","Ratio",ratio)
     A.plugin.set_string("BoundaryLayer","Curves",curves)
     A.plugin.set_string("BoundaryLayer","Surfaces",surfaces)
-    A.plugin.set_string("BoundaryLayer","Points","")
+    A.plugin.set_string("BoundaryLayer","Points",points)
     return A.plugin.run("BoundaryLayer")
 end
 
@@ -180,12 +180,82 @@ end
         @test_throws ArgumentError run_layers("1";thickness=0.)
         @test_throws ArgumentError run_layers("1";ratio=1e-300)
         @test A._bl_layer_offsets(.03,.01,1.,"test")≈[.01,.02,.03]
+        @test length(A._bl_layer_offsets(58*.01,.01,1.,"test"))==58
+        @test_throws ArgumentError A._bl_layer_offsets(.02,.01,.5,"test")
         @test_throws ArgumentError A._bl_layer_offsets(2.,1e-5,1.,"test")
         empty=counts()
         @test empty[1]==16 && empty[2]==44 && get(empty,3,0)==0
         @test A.mesh.get_nodes()[1]==tags
         @test A.mesh.get_nodes()[2]==source
     end
+end
+
+@testset "BoundaryLayer contracts only a selected two-triangle corner fan" begin
+    for (curves,point,reused) in (("1,4","1",31),("1,2","2",28))
+        session() do
+            before=coordinates()
+            run_layers("";points=point)
+            @test coordinates()==before
+            run_layers(curves;points=point)
+            @test counts()==Dict(1=>22,2=>42,3=>24,15=>4)
+            @test length(coordinates())==57
+            @test coordinates()[reused]!=before[reused]
+            @test coordinates()[parse(Int,point)]==before[parse(Int,point)]
+            @test conforming_boundary()
+            for tags in A.mesh.get_elements(2,1)[2]
+                @test minimum(A.mesh.get_element_qualities(tags,"minSICN"))>0
+            end
+        end
+    end
+    session() do
+        run_layers("1,4";points="4")
+        @test counts()[2]==44
+        @test length(coordinates())==58
+    end
+end
+
+@testset "BoundaryLayer preserves offsets, inclined sides and line orientation" begin
+    for (scale,angle,skew) in ((1e-16,.31,0.),(1e-10,.31,0.),(1.,0.,.5),(1e12,.8,-.25))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.model.add("parallelogram")
+            for tag in 1:4
+                A.model.add_discrete_entity(1,tag)
+            end
+            A.model.add_discrete_entity(2,2)
+            s,c=sincos(angle)
+            xy=Float64[]
+            for (x,y) in ((0,0),(1,0),(1+skew,1),(skew,1))
+                append!(xy,(scale*(c*x-s*y),scale*(s*x+c*y),0.))
+            end
+            A.mesh.add_nodes(2,2,1:4,xy)
+            for tag in 1:4
+                A.mesh.add_elements_by_type(tag,1,[10+tag],[tag,mod1(tag+1,4)])
+            end
+            A.mesh.add_elements_by_type(2,3,[21],[1,2,3,4])
+            before=coordinates()
+            run_layers("1";thickness=.05scale,size=.01scale,surfaces="2")
+            now=coordinates()
+            @test length(now)==10
+            for node in 1:2, (layer,width) in enumerate((.01,.022,.0364))
+                x,y,_=now[4+3(node-1)+layer].-before[node]
+                @test (c*y-s*x)/scale≈width
+                @test isapprox((c*x+s*y)/scale,width*skew;atol=1e-14)
+            end
+            for side in (2,4)
+                pairs=reshape(reduce(vcat,A.mesh.get_elements(1,side)[3]),2,:)
+                @test length(unique(pairs[1,:]))==length(unique(pairs[2,:]))==4
+                @test setdiff(pairs[1,:],pairs[2,:])==[side]
+                @test setdiff(pairs[2,:],pairs[1,:])==[mod1(side+1,4)]
+            end
+            @test conforming_boundary()
+        finally
+            A.finalize()
+        end
+    end
+    concave=[0. 1. .2 0.; 0. 0. .2 1.; 0. 0. 0. 0.]
+    @test !A._bl_cell_positive(concave,1:4,(0.,0.,1.))
 end
 
 @testset "BoundaryLayer modifies a model-generated surface mesh" begin
