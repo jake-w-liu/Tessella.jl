@@ -108,7 +108,10 @@ end
           { Volume{first}; Delete; }{ Volume{first + 1}; Delete; };
         """)
     @test sort!(collect(keys(boolean.model.volumes)))==[3]
-    @test boolean.model.booleans[3]==(op=:difference,operands=[1,2])
+    # OCC publishes the surviving solid and deletes the two operands.
+    @test isempty(boolean.model.booleans)
+    @test length(Tessella.Model.model_boundary(boolean.model,[(3,3)],false,false,false))==6
+    @test Tessella.Model._model_occ_get_mass(boolean.model,3,3)≈1.0 atol=1e-12
 
     # `Point(0.9)` truncates to `Point(0)` under Gmsh's `(int)` tag cast — a
     # legal entity, not an error.
@@ -148,7 +151,7 @@ end
     boolean_count_error=_geometry_expression_error(
         "SetFactory(\"OpenCASCADE\"); Box(1)={0,0,0,1,1,1}; Box(2)={2,0,0,1,1,1}; " *
         "BooleanUnion(3)={Volume{1,2};}{Volume{2};};")
-    @test occursin("Boolean operands must be distinct volumes",
+    @test occursin("Boolean operands must be distinct entities",
                    sprint(showerror,boolean_count_error))
     range_error=_geometry_expression_error(
         "Point(1)={0,0,0,1}; Line(1)={1:65537};")

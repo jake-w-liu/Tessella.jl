@@ -65,8 +65,13 @@ end
         geo_entity_mesh(meshed,3,1),3,1)
     @test validate(projected).ok
     @test projected.physical_names==model.physical_names
+    for (slave,master,count) in ((4,6,21),(5,3,20))
+        link=only(filter(l->l.dim==2 && l.slave_entity==slave,projected.periodic_links))
+        @test link.master_entity==master
+        @test length(unique(link.slave_nodes))==length(unique(link.master_nodes))==count
+    end
     @test mixed_crc(projected).sha==
-          "9ae3a60302348a0796eac739caec44cad54ffd4c9170e10e3c430e6c002465ad"
+          "8f0d1e30e405a84189522c4d569a6027b5495984372b65aa1de3af2b2e0c7a9b"
 
     # Diagnostics match Gmsh 4.15.2's recoverable `yymsg` text: the entity
     # statements still execute (e.g. `Point(missing[0])` creates `Point(0)`

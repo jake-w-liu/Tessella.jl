@@ -262,8 +262,12 @@ function _check_materialized_pcurves(model,first_surface)
             c=abs(sc)
             haskey(sg.pcurves,c) || continue   # degenerate (pole) edges bind
                                                # their 2-D trace separately
+            # A non-seam edge shares one parameter curve between both
+            # orientations. Only a seam has a second trace.
             ent=sg.pcurves[c]
-            pc=sc>0 ? ent.fwd : ent.rev
+            @test ent.fwd!==nothing
+            pc=Tessella.Model._occ_edge_pcurve_on_face(sg,c,sc>0 ? 1 : 0)
+            @test pc===(sc<0 && ent.rev!==nothing ? ent.rev : ent.fwd)
             @test pc!==nothing
             pc===nothing && continue
             cg=model.curve_geometry[c]
