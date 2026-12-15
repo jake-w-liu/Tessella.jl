@@ -198,8 +198,20 @@ function _model_mesh_bbox(m::GeoModel, caller::AbstractString)
                    record.node_coords[3,i]))
         end
     end
-    for (xmin,xmax,ymin,ymax,zmin,zmax) in values(m.box_extents)
-        grow!((xmin,ymin,zmin)); grow!((xmax,ymax,zmax))
+    # A Box stores its lower corner followed by spans. A .geo OpenCASCADE
+    # Box has its plane records before its first lazy kernel binding, so
+    # the kernel edge pass below can miss the shape tolerance.
+    for (tag,(x,y,z,dx,dy,dz)) in m.box_extents
+        gap=0.0
+        for shell in get(m.volumes,tag,()),face in get(m.surface_loops,abs(shell),())
+            geometry=get(m.surface_geometry,abs(face),nothing)
+            if geometry!==nothing && get(geometry,:primitive,nothing)===:box
+                gap=1e-7
+                break
+            end
+        end
+        grow!((x-gap,y-gap,z-gap))
+        grow!((x+dx+gap,y+dy+gap,z+dz+gap))
     end
     # Finite-primitive extents — the same vertex-cloud role OCC geometric
     # bounds play upstream (a free cylinder/sphere/cone must not shrink lc).
