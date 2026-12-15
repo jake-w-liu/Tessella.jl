@@ -133,6 +133,20 @@ end
     @test MT.ntris(mesh)>0
     # Every emitted node lies on the barrel inside the trimmed band.
     @test _on_cylinder(mesh,1.0,2.0,2.5;atol=1e-8)
+    # The source chords stay available to other shapes. The trim has its
+    # own lifted edges whose 3-D evaluator agrees with the face chart.
+    @test m.curve_types[l1]==m.curve_types[l3]==:line
+    @test !haskey(sg.pcurves,l1) && !haskey(sg.pcurves,l3)
+    @test haskey(sg.pcurves,l2) && haskey(sg.pcurves,l4)
+    for (edge,entry) in sg.pcurves
+        g=m.curve_geometry[edge]
+        for f in (0.0,0.31,0.5,0.77,1.0)
+            t=g.t0+f*(g.t1-g.t0)
+            uv=M._occ_pcurve_d0(entry.fwd,t)
+            exact=M._occ_surface_point(sg,uv...)
+            @test maximum(abs,M._model_curve_point(m,edge,t,"trim").-exact)<1e-8
+        end
+    end
 end
 
 @testset "unsupported surface attributes on curved faces reject loudly" begin

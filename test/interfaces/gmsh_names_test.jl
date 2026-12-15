@@ -3,6 +3,41 @@ using Test
 using Tessella: API, gmsh
 
 # Public SDK fixtures from Gmsh 4.15.2. The tests only use Tessella.
+@testset "OCC parameter-space and projected trim wires" begin
+    gm=gmsh
+    occ=gm.model.occ
+    gm.initialize()
+    try
+        function square(a,b;clockwise=false)
+            corners=[(a,a),(b,a),(b,b),(a,b)]
+            clockwise && reverse!(corners)
+            p=[occ.addPoint(x,y,0) for (x,y) in corners]
+            return occ.addWire([occ.addLine(p[i],p[mod1(i+1,4)]) for i in 1:4])
+        end
+        outer=square(0.1,0.9)
+        hole=square(0.3,0.7;clockwise=true)
+        poles=[occ.addPoint(x,y,2) for y in (0,2) for x in (0,2)]
+        base=occ.addBezierSurface(poles,2)
+        band=occ.addTrimmedSurface(base,[outer,hole])
+        patch=occ.addBezierSurface(poles,2;wireTags=[outer])
+        spatial=occ.addBezierSurface(poles,2;wireTags=[outer],wire3D=true)
+        spline=occ.addBSplineSurface(poles,2;degreeU=1,degreeV=1,wireTags=[outer])
+        @test occ.getMass(2,band) ≈ 1.92
+        @test occ.getMass(2,patch) ≈ 2.56
+        @test occ.getMass(2,spline) ≈ 2.56
+        @test occ.getMass(2,spatial) ≈ 0.64
+        occ.synchronize()
+        boundary=gm.model.getBoundary([(2,band)],false,false,false)
+        @test length(boundary)==8
+        for (_,edge) in boundary
+            xyz=gm.model.getValue(1,edge,[0.0])
+            @test xyz[3]≈2
+        end
+    finally
+        gm.finalize()
+    end
+end
+
 @testset "Gmsh session and logger" begin
     gmsh.initialize()
     try
@@ -434,12 +469,15 @@ end
         @test occ.addTrimmedSurface(10,[wire],true,12) == 12
         @test occ.getMass(2,12) ≈ 1.
         @test_throws ArgumentError occ.addSurfaceFilling(wire,13,[1])
-        @test_throws ArgumentError occ.addTrimmedSurface(10,[wire],false,13)
+        @test occ.addTrimmedSurface(10,[wire],false,16) == 16
+        @test occ.getMass(2,16) ≈ 1.
+        @test_throws ArgumentError occ.addTrimmedSurface(10,[wire,wire],false,17)
         grid = points[[1,2,4,3]]
         @test occ.addBSplineSurface(grid,2,13,1,1,[],[],[],[],[],[],false) == 13
         @test occ.addBSplineSurface(grid,2;tag=14,degreeU=1,degreeV=1) == 14
         @test occ.addBezierSurface(grid,2,15,Int[],false) == 15
-        @test occ.addSpline(points,20,[]) == 20
+        # Parametric trims allocate their own lifted boundary edges.
+        @test occ.addSpline(points,40,[]) == 40
 
         for operation in (:fillet2D,:chamfer2D)
             gmsh.clear()

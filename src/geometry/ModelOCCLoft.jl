@@ -1420,7 +1420,7 @@ end
 
 # Project edge `eid` onto base record `face_g`; returns a lin2d or spl2d
 # pcurve over the edge's own parameter range.
-function _trim_project_pcurve(m,kernel,face_g,eid,caller)
+function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
     g=kernel.shapes[eid].geometry.geometry
     etag=_model_occ_shape_tag(kernel,eid,caller)
     t0,t1=g.t0,g.t1
@@ -1435,6 +1435,9 @@ function _trim_project_pcurve(m,kernel,face_g,eid,caller)
         pr===nothing && throw(ArgumentError(
             "$caller: Curve[$etag] does not project onto the surface"))
         uv=(pr[1],pr[2])
+        if displaced!==nothing && _b3dist(pr[3],P)>max(1e-10,64eps(maximum(abs,P)))
+            push!(displaced,eid)
+        end
         # Off-surface edges legitimately project (3-D chords between
         # on-surface points become spl2d traces), but a wire whose
         # projection misses the domain must not silently clamp onto its
@@ -1571,77 +1574,220 @@ function _hermite_bspline_2d(ts,uvs,duv)
     return _hermite_bspline_layout(ts,us,vs,mu,mv)
 end
 
+# The 3-D edge of a projected trim follows the lifted pcurve. Meshing the
+# input chord would pull boundary nodes off the face. Keep its parameter
+# interval and fit cubic Hermite spans, splitting first at pcurve knots.
+function _trim_lift_curve(g,pc,t0,t1,caller)
+    function sample(t)
+        uv,d=_occ_pcurve_d1(pc,t)
+        p,du,dv=_occ_surface_d1(g,uv...)
+        return p,ntuple(i->du[i]*d[1]+dv[i]*d[2],3)
+    end
+    a=sample(t0)
+    controls=NTuple{3,Float64}[a[1]]
+    knots=fill(t0,4)
+    function span(lo,hi,left,right,depth)
+        p,dp=left
+        q,dq=right
+        h=(hi-lo)/3
+        b=ntuple(i->p[i]+h*dp[i],3)
+        c=ntuple(i->q[i]-h*dq[i],3)
+        tol=max(1e-10,64eps(max(maximum(abs,p),maximum(abs,q))))
+        for f in (0.5,0.25,0.75)
+            r=1-f
+            fit=ntuple(i->r^3*p[i]+3r*f*(r*b[i]+f*c[i])+f^3*q[i],3)
+            uv=_occ_pcurve_d0(pc,lo+f*(hi-lo))
+            _b3dist(fit,_occ_surface_point(g,uv...))<=tol && continue
+            mid=lo+0.5*(hi-lo)
+            depth<18 && lo<mid<hi || throw(ArgumentError(
+                "$caller: projected trim does not converge on the surface"))
+            center=sample(mid)
+            span(lo,mid,left,center,depth+1)
+            span(mid,hi,center,right,depth+1)
+            return
+        end
+        push!(controls,b,c,q)
+        push!(knots,hi,hi,hi)
+        return
+    end
+    lo=t0
+    if hasproperty(pc,:spl2d)
+        for hi in first(pc.spl2d)
+            lo<hi<t1 || continue
+            right=sample(hi)
+            span(lo,hi,a,right,0)
+            lo=hi
+            a=right
+        end
+    end
+    span(lo,t1,a,sample(t1),0)
+    push!(knots,t1)
+    curve=_ModelOCCNURBSCurve(:bspline,NURBS.NURBSCurve(3,knots,controls))
+    return (occ=:copied_curve,curve=curve,t0=t0,t1=t1)
+end
+
+# Publish the face and any projected boundary together. Other faces and
+# callers can continue using the original wire and its unprojected curves.
+function _trim_bind_face!(kernel,allocated,face,displaced,caller)
+    if isempty(displaced)
+        id=only(_model_occ_reserve_shapes(kernel,1,caller))
+        _model_occ_bind_shape!(kernel,2,allocated,id,face)
+        kernel.next_shape=id+UInt64(1)
+        return allocated
+    end
+    g=face.geometry.geometry
+    sw=_model_occ_sweep_setup((0.0,0.0,0.0),caller,kernel)
+    function vertex(vid)
+        source=kernel.shapes[vid].geometry
+        tag=_model_occ_shape_tag(kernel,vid,caller)
+        uv=g.vertex_uv[tag]
+        p=_occ_surface_point(g,uv...)
+        _b3dist(p,source.point)<=max(1e-10,64eps(maximum(abs,p))) && return vid
+        id=_model_occ_sweep_id!(sw,kernel)
+        vt=_model_occ_sweep_tag!(sw,kernel,0)
+        _model_occ_sweep_bind!(sw,0,vt,id,
+            _ModelOCCShape(0,merge(source,(point=p,)),UInt64[]))
+        g.vertex_uv[vt]=uv
+        return id
+    end
+    function edge(eid)
+        source=kernel.shapes[eid]
+        rec=source.geometry.geometry
+        tag=_model_occ_shape_tag(kernel,eid,caller)
+        entry=g.pcurves[tag]
+        lifted=_trim_lift_curve(g,entry.fwd,rec.t0,rec.t1,caller)
+        kids=UInt64[get!(() -> vertex(v),sw.vmap,v) for v in source.children]
+        id=_model_occ_sweep_id!(sw,kernel)
+        et=_model_occ_sweep_tag!(sw,kernel,1)
+        _model_occ_sweep_bind!(sw,1,et,id,
+            _ModelOCCShape(1,(kind=:tensor_bspline,geometry=lifted),kids))
+        delete!(g.pcurves,tag)
+        g.pcurves[et]=entry
+        return id
+    end
+    wires=UInt64[]
+    for wid in face.children
+        uses=kernel.shapes[wid].geometry.uses
+        if !any(u->first(u) in displaced,uses)
+            push!(wires,wid)
+            continue
+        end
+        mapped=Tuple{UInt64,Bool}[]
+        for (eid,rev) in uses
+            id=eid in displaced ? get!(() -> edge(eid),sw.emap,eid) : eid
+            push!(mapped,(id,rev))
+        end
+        id=_model_occ_sweep_id!(sw,kernel)
+        wt=_model_occ_sweep_tag!(sw,kernel,-1)
+        _model_occ_sweep_bind!(sw,-1,wt,id,
+            _ModelOCCShape(-1,(uses=mapped,),UInt64[first(e) for e in mapped]))
+        push!(wires,id)
+    end
+    for (old,new) in sw.vmap
+        old==new || delete!(g.vertex_uv,_model_occ_shape_tag(kernel,old,caller))
+    end
+    fid=_model_occ_sweep_id!(sw,kernel)
+    for (dim,tag,id,shape) in sw.pending
+        _model_occ_bind_shape!(kernel,dim,tag,id,shape)
+    end
+    _model_occ_bind_shape!(kernel,2,allocated,fid,_ModelOCCShape(2,face.geometry,wires))
+    kernel.next_shape=sw.next_id
+    return allocated
+end
+
+function _trim_wire_ids(kernel,wire_tags,caller)
+    trim_wids=UInt64[]
+    for raw in wire_tags
+        wt=abs(_model_occ_requested_tag(raw,caller))
+        wid=get(kernel.bindings,(-1,wt),nothing)
+        wid===nothing && throw(ArgumentError("$caller: unknown OCC Wire[$wt]"))
+        wid in trim_wids && throw(ArgumentError(
+            "$caller: OCC Wire[$wt] listed twice"))
+        isempty(kernel.shapes[wid].geometry.uses) && throw(ArgumentError(
+            "$caller: OCC Wire[$wt] has no edges"))
+        push!(trim_wids,wid)
+    end
+    return trim_wids
+end
+
+# A parametric wire lives in the XY plane of the support's (u,v) chart.
+# Its exact line, conic or spline parameterization is also the edge parameter
+# on the resulting face. A spatial wire instead needs closest-point projection.
+const _TRIM_UV_PLANE=(center=(0.0,0.0,0.0),X=(1.0,0.0,0.0),Y=(0.0,1.0,0.0))
+
+function _trim_on_surface!(m,allocated,wids,base,wire_3d,caller)
+    kernel=m.occ_kernel
+    g=base.geometry
+    pc=Dict{Int,NamedTuple}()
+    vuv=Dict{Int,NTuple{2,Float64}}()
+    displaced=Set{UInt64}()
+    own=get(g,:pcurves,nothing)
+    umin=vmin=Inf; umax=vmax=-Inf
+    for wid in wids, (eid,_) in kernel.shapes[wid].geometry.uses
+        etag=_model_occ_shape_tag(kernel,eid,caller)
+        haskey(pc,etag) && continue
+        edge=kernel.shapes[eid]
+        eg=edge.geometry.geometry
+        if !wire_3d
+            push!(displaced,eid)
+            pc[etag]=(fwd=_occ_brep_plane_pcurve(eg,_TRIM_UV_PLANE),rev=nothing)
+        elseif own!==nothing && haskey(own,etag)
+            pc[etag]=own[etag]
+        else
+            pc[etag]=(fwd=_trim_project_pcurve(m,kernel,g,eid,caller;displaced),rev=nothing)
+        end
+        if g.occ===:plane
+            lo,hi=_occ_pcurve_fillbndbox(pc[etag].fwd,eg.t0,eg.t1)
+            umin=min(umin,lo[1]); vmin=min(vmin,lo[2])
+            umax=max(umax,hi[1]); vmax=max(vmax,hi[2])
+        end
+        for vid in edge.children
+            vtag=_model_occ_shape_tag(kernel,vid,caller)
+            haskey(vuv,vtag) && continue
+            pt=kernel.shapes[vid].geometry.point
+            pr=wire_3d ? _occ_surface_closest(g,pt,1.0) : pt
+            pr===nothing && throw(ArgumentError(
+                "$caller: trim wire vertex does not project onto the surface"))
+            vuv[vtag]=(pr[1],pr[2])
+        end
+    end
+    geometry=merge(g,(pcurves=pc,vertex_uv=vuv,trimmed=true))
+    if g.occ===:plane
+        geometry=merge(geometry,(uvb=([umin,vmin],[umax,vmax]),))
+    end
+    face=_ModelOCCShape(2,merge(base,(geometry=geometry,)),wids)
+    return _trim_bind_face!(kernel,allocated,face,displaced,caller)
+end
+
 function _model_occ_trimmed_surface(m::GeoModel,tag,wire_tag,surface_tag;
-                                    caller="OCC.addTrimmedSurface")
+                                    wire_3d=true,caller="OCC.addTrimmedSurface")
     kernel=m.occ_kernel
     requested=_model_occ_requested_tag(tag,caller)
     allocated=_model_occ_next_tag(kernel,2,requested,caller)
     haskey(kernel.bindings,(2,allocated)) && throw(ArgumentError(
         "$caller: OCC Surface[$allocated] already exists"))
-    wt=abs(_model_occ_requested_tag(wire_tag,caller))
-    wid=get(kernel.bindings,(-1,wt),nothing)
-    wid===nothing && throw(ArgumentError("$caller: unknown OCC Wire[$wt]"))
-    uses=kernel.shapes[wid].geometry.uses
-    isempty(uses) && throw(ArgumentError("$caller: wire has no edges"))
-    shape_of=id->kernel.shapes[id]
-    tag_of=id->_model_occ_shape_tag(kernel,id,caller)
-    shape=nothing
+    wire_3d isa Bool || throw(ArgumentError("$caller: wire_3d must be Bool"))
+    wires=wire_tag isa Integer ? (wire_tag,) : wire_tag
+    wids=_trim_wire_ids(kernel,wires,caller)
+    isempty(wids) && throw(ArgumentError("$caller: a bounded trim requires a wire"))
     if surface_tag isa Integer && surface_tag>=0
         st=Int(surface_tag)
         fid=get(kernel.bindings,(2,st),nothing)
         fid===nothing && throw(ArgumentError(
             "$caller: unknown OCC Surface[$st]"))
         base=kernel.shapes[fid].geometry
-        base_g=base.geometry
-        base_g.occ in (:cylinder,:sphere,:cone,:torus,:plane,
+        base.geometry.occ in (:cylinder,:sphere,:cone,:torus,:plane,
                        :tensor_bspline,:tensor_bezier) ||
             throw(ArgumentError(
                 "$caller: Surface[$st] has no parametric OCC record"))
-        # The base face's own member edges carry pcurves already — reuse
-        # them when the trim wire re-uses those edges; otherwise project.
-        pc=Dict{Int,NamedTuple}()
-        for (eid,_) in uses
-            etag=tag_of(eid)
-            own=get(base_g,:pcurves,nothing)
-            own_pc=own===nothing ? nothing : get(own,etag,nothing)
-            pc[etag]=own_pc===nothing ?
-                (fwd=_trim_project_pcurve(m,kernel,base_g,eid,caller),
-                 rev=nothing) : own_pc
-        end
-        vuv=Dict{Int,NTuple{2,Float64}}()
-        for (eid,_) in uses, vid in kernel.shapes[eid].children
-            vtag=tag_of(vid)
-            haskey(vuv,vtag) && continue
-            pt=kernel.shapes[vid].geometry.point
-            pr=_occ_surface_closest(base_g,pt,1.0)
-            pr===nothing && throw(ArgumentError(
-                "$caller: wire vertex does not project onto the surface"))
-            vuv[vtag]=(pr[1],pr[2])
-        end
-        geometry=merge(base_g,(pcurves=pc,vertex_uv=vuv,trimmed=true))
-        if base_g.occ===:plane
-            # `uvb` is the canonical sampling domain for plane records —
-            # rebox it on the new boundary so stale bounds cannot clip the
-            # trim.
-            umin=vmin=Inf; umax=vmax=-Inf
-            for (eid,_) in uses
-                eg=kernel.shapes[eid].geometry.geometry
-                lo,hi=_occ_pcurve_fillbndbox(pc[tag_of(eid)].fwd,
-                                             eg.t0,eg.t1)
-                umin=min(umin,lo[1]); vmin=min(vmin,lo[2])
-                umax=max(umax,hi[1]); vmax=max(vmax,hi[2])
-            end
-            geometry=merge(geometry,(uvb=([umin,vmin],[umax,vmax]),))
-        end
-        shape=_ModelOCCShape(2,merge(base,(geometry=geometry,)),UInt64[wid])
-    else
-        geometry=_model_occ_plane_face_geometry(shape_of,tag_of,[uses],caller)
-        shape=_ModelOCCShape(2,(kind=:plane,geometry=geometry),UInt64[wid])
+        return _trim_on_surface!(m,allocated,wids,base,wire_3d,caller)
     end
-    id=only(_model_occ_reserve_shapes(kernel,1,caller))
-    _model_occ_bind_shape!(kernel,2,allocated,id,shape)
-    kernel.next_shape=id+UInt64(1)
-    return allocated
+    shape_of=id->kernel.shapes[id]
+    tag_of=id->_model_occ_shape_tag(kernel,id,caller)
+    loops=[kernel.shapes[wid].geometry.uses for wid in wids]
+    geometry=_model_occ_plane_face_geometry(shape_of,tag_of,loops,caller)
+    shape=_ModelOCCShape(2,(kind=:plane,geometry=geometry),wids)
+    return _trim_bind_face!(kernel,allocated,shape,(),caller)
 end
 
 # Bind a closed wire from a precomputed `uses` list — same storage as

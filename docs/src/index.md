@@ -132,7 +132,10 @@ set by `geo.setMaxTag` use dimensions -1 and -2 for curve and surface loops.
 The OCC adapters accept positional options such as
 `gmsh.model.occ.fillet([volume], [edge], [radius], false)`, which retains
 the source solid. Surface filling uses Tessella's default construction.
-`addTrimmedSurface` supports a single boundary with `wire3D=true`.
+`gmsh.model.occ.addTrimmedSurface(surface, [outer, hole])` uses the first
+wire as the exterior and any following wires as holes. By default the
+wire coordinates are surface parameters. Pass `wire3D=true` to project
+spatial wires onto the surface while retaining the original curves.
 `addPipe` accepts one surface profile with the default frame.
 
 ## Add boundary layers
