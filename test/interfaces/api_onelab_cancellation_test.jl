@@ -9,13 +9,24 @@ function relay_peer(directory)
     quote_arg=Sys.iswindows() ? A._onelab_windows_quote : Base.shell_escape_posixly
     command=join(quote_arg.(String[Base.julia_cmd().exec[1],"--startup-file=no",
         "--compile=min","-O0",fixture,"relay",output])," ")
-    return output,command
+    return command
 end
 
-function connect_peer(output)
-    @test timedwait(()->isfile(output),15.;pollint=.01)==:ok
-    host,port=split(read(output,String),':')
-    peer=connect(host,parse(Int,port))
+function connect_peer(runner)
+    # The test process is the socket peer. Get the listening port as soon
+    # as the job starts, without charging a second Julia startup against
+    # the three-second write timeout or racing a partial address file.
+    ready() = lock(A._ONELAB_RUN_LOCK) do
+        istaskdone(runner) || any(engine -> any(job -> job.reader !== nothing,
+            engine.jobs), keys(A._ONELAB_ACTIVE_ENGINES))
+    end
+    timedwait(ready,15.;pollint=.01)==:ok || error("ONELAB listener failed to start")
+    istaskdone(runner) && error("ONELAB exited before connecting: $(fetch(runner))")
+    engine = lock(A._ONELAB_RUN_LOCK) do
+        only(keys(A._ONELAB_ACTIVE_ENGINES))
+    end
+    host,port=getsockname(only(engine.jobs).listener)
+    peer=connect(host,port)
     buffer=Ref{Cint}(4096)
     result=if Sys.iswindows()
         ccall((:setsockopt,"ws2_32"),Cint,
@@ -29,7 +40,7 @@ function connect_peer(output)
         write(peer,htol(Int32(kind)));write(peer,htol(Int32(ncodeunits(payload))))
         write(peer,payload);flush(peer)
     end
-    return peer
+    return peer,engine
 end
 
 function pending_write(engine)
@@ -55,8 +66,7 @@ end
         mktempdir() do directory
             for reset in (false,true)
                 A.onelab.set_string("huge",[repeat("x",4*1024*1024)])
-                output,command=relay_peer(directory)
-                rm(output;force=true)
+                command=relay_peer(directory)
                 runner=@async try
                     A.onelab.run("separate client",command;
                         timeout=reset ? 30. : 3.,connect_timeout=10.)
@@ -64,10 +74,8 @@ end
                 catch exception
                     exception
                 end
-                peer=connect_peer(output)
-                engine=lock(A._ONELAB_RUN_LOCK) do
-                    only(keys(A._ONELAB_ACTIVE_ENGINES))
-                end
+                peer,engine=connect_peer(runner)
+                @test only(engine.jobs).process !== nothing
                 emergency_fired=Ref(false)
                 emergency=Timer(6.) do timer
                     emergency_fired[]=true
