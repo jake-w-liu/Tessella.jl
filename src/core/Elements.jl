@@ -1579,43 +1579,6 @@ function _relabeled_mixed_mesh(mesh::MixedMesh,external_node_tags::Vector{UInt64
         mesh.partition_data)
 end
 
-# `deepcopy(mesh)` for a mesh of ordinary blocks without links, sections or
-# partitions, whose arrays are not shared between its fields: every array and
-# record copied once, every table refilled in its own order as `deepcopy`
-# refills it. Anything else takes `deepcopy` itself.
-function _detached_mixed_copy(mesh::MixedMesh)
-    data=mesh.entity_data;elementary=mesh.elementary_entities
-    (isempty(mesh.periodic_links) && isempty(mesh.ancillary_sections) &&
-     isempty(mesh.data_sections) && mesh.partition_data===nothing &&
-     all(block->block isa ElementBlock,mesh.blocks)) || return deepcopy(mesh)
-    if data!==nothing && elementary!==nothing
-        for owners in elementary,other in data.block_entities
-            owners===other && return deepcopy(mesh)
-        end
-    end
-    copied=nothing
-    if data!==nothing
-        entities=empty(data.entities)
-        for (key,entity) in data.entities
-            entities[key]=_detached_mixed_entity(entity)
-        end
-        copied=MixedEntityData(_OWNED_MIXED_ENTITY_DATA,entities,copy(data.node_entities),
-            _detached_mixed_parameters(data.node_parametric),copy(data.external_node_tags),
-            Vector{Int32}[copy(owners) for owners in data.block_entities],
-            Vector{UInt64}[copy(tags) for tags in data.external_element_tags],
-            data.native_mesh_tags)
-    end
-    names=empty(mesh.physical_names)
-    for (key,name) in mesh.physical_names
-        names[key]=name
-    end
-    return MixedMesh(_TRUSTED_MIXED_STORAGE,copy(mesh.coords),
-        MixedElementBlock[ElementBlock(_TRUSTED_MIXED_STORAGE,block.msh,copy(block.nodes),
-            copy(block.tags)) for block in mesh.blocks],names,copied,
-        elementary===nothing ? nothing : Vector{Int32}[copy(owners) for owners in elementary],
-        MixedPeriodicLink[],MshAncillarySection[],MshDataSection[],nothing)
-end
-
 function _copy_mixed_elementary_entities(values,context::AbstractString)
     values isa AbstractVector || throw(ArgumentError(
         "$context must be a vector of per-block vectors"))
@@ -3929,13 +3892,6 @@ end
     return write(io,UInt32(value))
 end
 
-@inline function _binary_f64(io,swap::Bool,context::AbstractString)
-    value=reinterpret(Float64,_binary_u64(io,swap,context))
-    isfinite(value) || throw(ArgumentError(
-        "read_mixed_msh: non-finite floating-point value in $context"))
-    return value
-end
-
 @inline function _binary_f64_unchecked(io,swap::Bool,context::AbstractString)
     bits=read(io,UInt64); swap && (bits=bswap(bits))
     value=reinterpret(Float64,bits)
@@ -5566,35 +5522,6 @@ function _append_mixed_cell_metadata!(acc,etype::Int,bucket::_MixedReadBucket,la
                                       nothing
         layout.variable && push!(bucket.offsets,Int32(length(bucket.nodes)+1))
     end
-    return nothing
-end
-
-function _push_mixed_cell!(acc,etype::Int,physical::Int32,entity::Int32,
-                           element_tag::UInt64,node_tokens,limits;
-                           parent_tag::UInt64=UInt64(0),
-                           domain_tags::NTuple{2,UInt64}=(UInt64(0),UInt64(0)))
-    layout=_msh_element_layout(etype,"element")
-    if layout.variable
-        length(node_tokens)>0 && length(node_tokens)%layout.unit==0 ||
-            throw(ArgumentError(
-                "read_mixed_msh: type $etype connectivity must be a positive multiple of $(layout.unit)"))
-    else
-        length(node_tokens)==layout.nnodes || throw(ArgumentError(
-            "read_mixed_msh: type $etype expects $(layout.nnodes) node tags"))
-    end
-    _reserve_mixed_connectivity!(acc,limits,length(node_tokens),"element record")
-    bucket=get!(acc.buckets,etype) do
-        _MixedReadBucket(etype)
-    end
-    for token in node_tokens
-        external=_msh_size_t(token,"element node tag")
-        internal=get(acc.node_map,external,Int32(0))
-        internal!=0 || throw(ArgumentError(
-            "read_mixed_msh: element references unknown node tag $external"))
-        push!(bucket.nodes,internal)
-    end
-    _append_mixed_cell_metadata!(acc,etype,bucket,layout,physical,entity,element_tag,
-                                 parent_tag,domain_tags)
     return nothing
 end
 

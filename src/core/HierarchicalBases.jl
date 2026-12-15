@@ -313,10 +313,6 @@ const _SOLIN_FACES=Dict{Symbol,Tuple{Vararg{NTuple{N,Int} where N}}}(
     :pri=>((0,1,3,4),(0,2,3,5),(1,2,4,5),
            (0,1,2),(3,4,5)))
 
-# Per-edge function count for a uniform-order hierarchical basis.
-@inline _h1_edge_funcs(::Int,p::Int)=p-1
-@inline _hcurl_edge_funcs(::Int,p::Int)=p+1
-
 # (offset, count, :tri|:quad) blocks inside the concatenated face table.
 function _h1_face_blocks(family::Symbol,p::Int)
     quad_count=max(p-1,0)*max(p-1,0)
@@ -730,12 +726,6 @@ end
             _BF(1.0-u-v-w,(-1.0,-1.0,-1.0)),
             _BF(u,(1.0,0.0,0.0)),
             _BF(w,(0.0,0.0,1.0)))
-end
-@inline function _lams_qua(u::Float64,v::Float64)
-    return (_BF(0.5*(1.0+u),(0.5,0.0,0.0)),
-            _BF(0.5*(1.0-u),(-0.5,0.0,0.0)),
-            _BF(0.5*(1.0+v),(0.0,0.5,0.0)),
-            _BF(0.5*(1.0-v),(0.0,-0.5,0.0)))
 end
 @inline function _lams_hex(u::Float64,v::Float64,w::Float64)
     return (_BF(0.5*(1.0+u),(0.5,0.0,0.0)),

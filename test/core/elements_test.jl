@@ -359,16 +359,12 @@ end
 end
 
 let source_root = get(ENV, "TESSELLA_GMSH_SOURCE", "")
-    # The installed 4.15.2 API differential below is mandatory. A full source
-    # checkout is an additional provenance gate when explicitly supplied; package
-    # tests must not depend on an ephemeral machine-local `/tmp` checkout.
+    # The API fixture is self-contained. Only check an external source
+    # tree if the caller explicitly supplied one for the provenance test.
     if isempty(source_root)
-        local_checkout = "/tmp/tessella-gmsh-U09p6u"
-        isdir(local_checkout) && (source_root = local_checkout)
-    end
-    if isempty(source_root) || !isdir(source_root)
         @info "TESSELLA_GMSH_SOURCE not set; skipping optional pinned-source hashes"
     else
+        isdir(source_root) || error("TESSELLA_GMSH_SOURCE must name a source directory")
         @testset "pinned Gmsh source oracle" begin
             expected_hashes = Dict(
                 "src/numeric/pointsGenerators.cpp" =>
