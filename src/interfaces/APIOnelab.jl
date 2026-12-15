@@ -570,7 +570,47 @@ end
 
 # ---- session endpoints --------------------------------------------------------------
 
-function _onelab_set(data,format)
+# The Gmsh interface tracks integer change levels per registered client on each
+# parameter. API.onelab also exposes independent Boolean parameter-name flags.
+function _onelab_store_parameter!(p,client)
+    key=(p.kind,p.name)
+    old=get(SESSION_ONELAB,key,nothing)
+    SESSION_ONELAB[key]=p
+    if isempty(client)
+        _onelab_mark_changed!(key)
+    else
+        store=_ONELAB_SESSION_STORE
+        wire=_onelab_store_register_client!(store,p,client)
+        if old===nothing || p.values_f!=old.values_f || p.values_s!=old.values_s
+            _onelab_mark_changed!(key)
+            wire.clients[client]=wire.changed_value
+        end
+    end
+    return nothing
+end
+
+function _onelab_client_level(name,value=nothing)
+    key=_onelab_check_name(name,"gmsh.onelab")
+    value===nothing || (value isa Integer && typemin(Int32)<=value<=typemax(Int32)) ||
+        throw(ArgumentError("gmsh.onelab.setChanged: expected a 32-bit integer"))
+    return lock(STATE_LOCK) do
+        _model_locked()
+        store=_ONELAB_SESSION_STORE
+        level=Int32(0)
+        for wire in values(store.wire),client in keys(wire.clients)
+            isempty(key) || key==client || continue
+            if value===nothing
+                level=max(level,Int32(wire.clients[client]))
+            else
+                wire.clients[client]=Int(value)
+                store.client_changed[client]=!iszero(value)
+            end
+        end
+        return value===nothing ? level : nothing
+    end
+end
+
+function _onelab_set(data,format;client="")
     caller="API.onelab.set"
     data isa AbstractString || throw(ArgumentError(
         "$caller: data must be a JSON string"))
@@ -581,8 +621,7 @@ function _onelab_set(data,format)
         items=parsed isa Vector ? parsed : Any[parsed]
         for item in items
             p=_onelab_param_from_json(item,caller)
-            SESSION_ONELAB[(p.kind,p.name)]=p
-            _onelab_mark_changed!((p.kind,p.name))
+            _onelab_store_parameter!(p,client)
         end
         return nothing
     end
@@ -619,28 +658,26 @@ function _onelab_get_names(search)
     end
 end
 
-function _onelab_set_number(name,values)
+function _onelab_set_number(name,values;client="")
     caller="API.onelab.set_number"
     key=_onelab_check_name(name,caller)
     isempty(key) && throw(ArgumentError("$caller: name must be nonempty"))
     vals=_onelab_floats(values,caller)
     lock(STATE_LOCK) do
         _model_locked()
-        SESSION_ONELAB[(:number,key)]=_onelab_number_record(key,vals)
-        _onelab_mark_changed!((:number,key))
+        _onelab_store_parameter!(_onelab_number_record(key,vals),client)
         return nothing
     end
 end
 
-function _onelab_set_string(name,values)
+function _onelab_set_string(name,values;client="")
     caller="API.onelab.set_string"
     key=_onelab_check_name(name,caller)
     isempty(key) && throw(ArgumentError("$caller: name must be nonempty"))
     vals=_onelab_strings(values,caller)
     lock(STATE_LOCK) do
         _model_locked()
-        SESSION_ONELAB[(:string,key)]=_onelab_string_record(key,vals)
-        _onelab_mark_changed!((:string,key))
+        _onelab_store_parameter!(_onelab_string_record(key,vals),client)
         return nothing
     end
 end
