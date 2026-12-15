@@ -63,6 +63,9 @@ function exercise(directory)
             A.initialize()
             try
                 A.option("General.Terminal",0);A.option("Mesh.SaveAll",1)
+                # Gmsh ignores MSH 2.2 periodic links by default. Request
+                # their import for the lossless round trip below.
+                version==2.2 && A.option("Mesh.IgnorePeriodicity",0)
                 A.model.add("older");A.model.add_discrete_entity(1,88)
                 A.mesh.add_nodes(1,88,[751,752],[8.,0,0,9,0,0])
                 A.mesh.add_elements_by_type(88,1,[701],[751,752])
@@ -96,7 +99,9 @@ function exercise(directory)
                     A.view.get_model_data(added[3],0)==(["ElementNodeData"],cell_uids[1:1],[1.,2.])
                 A.option("Mesh.MshFileVersion",4.1);A.option("Mesh.Binary",binary ? 1 : 0)
                 output=joinpath(directory,"merged-$version-$binary.msh");A.write(output)
-                restored=E.read_mixed_msh(output);link=only(restored.periodic_links);original=only(literal.periodic_links)
+                restored=E.read_mixed_msh(output)
+                @test length(restored.periodic_links)==length(literal.periodic_links)==1
+                link=only(restored.periodic_links);original=only(literal.periodic_links)
                 @test length(restored.data_sections)==5 && restored.entity_data.external_node_tags[link.slave_nodes]==node_uids[original.slave_nodes] &&
                     restored.entity_data.external_node_tags[link.master_nodes]==node_uids[original.master_nodes]
                 # Native read-time caches can omit caller nodes added after
@@ -107,6 +112,27 @@ function exercise(directory)
                 @test only(view_mesh.data_sections).values==[7.25] &&
                     Set(view_mesh.entity_data.external_node_tags)==Set(A.mesh.get_nodes()[1])
             finally;A.finalize();end
+        end
+    end
+
+    @testset "default merge skips periodic links only in MSH 2.2" begin
+        for version in (2.2,4.1), binary in (false,true)
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                @test A.option("Mesh.IgnorePeriodicity")==1
+                path=joinpath(directory,"default-$version-$binary.msh")
+                E.write_mixed_msh(path,incoming_wire(;orphan=false);version,binary)
+                A.merge(path)
+                master,slaves,masters,affine=A.mesh.get_periodic_nodes(1,8)
+                if version==2.2
+                    @test master==8 && isempty(slaves) && isempty(masters) && isempty(affine)
+                else
+                    @test master==7 && Set(zip(slaves,masters))==Set([(119,117),(107,103)])
+                end
+            finally
+                A.finalize()
+            end
         end
     end
 
