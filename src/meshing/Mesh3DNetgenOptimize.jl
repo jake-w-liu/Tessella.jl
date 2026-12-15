@@ -62,8 +62,9 @@ _NgTable()=_NgTable(Int32[],Int32[],Int32[],Int32[],Int32[],Int32[],Int32[])
 mutable struct _NgPairSet
     keys::Vector{UInt64}
     mask::Int
+    count::Int
 end
-_NgPairSet()=_NgPairSet(zeros(UInt64,16),15)
+_NgPairSet()=_NgPairSet(zeros(UInt64,16),15,0)
 
 # LocalH: the octree of mesh-size boxes, as structure of arrays. GradingBox stores its
 # centre and half size as float (hopt as double); every comparison and child box is
@@ -219,14 +220,22 @@ function _ng_pairs_reset!(s::_NgPairSet,n::Integer)
     else
         size=length(s.keys)
     end
-    fill!(s.keys,UInt64(0));s.mask=size-1
+    fill!(s.keys,UInt64(0));s.mask=size-1;s.count=0
     return s
 end
 
-# Returns true when the pair was already present; inserts it otherwise.
-function _ng_pairs_test_set!(s::_NgPairSet,a::Int32,b::Int32)
-    lo,hi=a<b ? (a,b) : (b,a)
-    key=(UInt64(UInt32(lo))<<32)|UInt64(UInt32(hi))
+# The initial edge estimate can be too small, especially for disconnected
+# components. Keep an empty slot for the terminating probe in every table.
+function _ng_pairs_grow!(s::_NgPairSet)
+    old=s.keys
+    s.keys=zeros(UInt64,2*length(old));s.mask=length(s.keys)-1;s.count=0
+    for key in old
+        key==0 || _ng_pairs_insert!(s,key)
+    end
+    return nothing
+end
+
+function _ng_pairs_insert!(s::_NgPairSet,key::UInt64)
     h=Int((key*0x9e3779b97f4a7c15)>>33)&s.mask
     keys=s.keys
     while true
@@ -234,10 +243,18 @@ function _ng_pairs_test_set!(s::_NgPairSet,a::Int32,b::Int32)
         k==key && return true
         if k==0
             keys[h+1]=key
+            s.count+=1
+            s.count>=length(keys)-length(keys)÷4 && _ng_pairs_grow!(s)
             return false
         end
         h=(h+1)&s.mask
     end
+end
+
+# Returns true when the pair was already present; inserts it otherwise.
+@inline function _ng_pairs_test_set!(s::_NgPairSet,a::Int32,b::Int32)
+    lo,hi=a<b ? (a,b) : (b,a)
+    return _ng_pairs_insert!(s,(UInt64(UInt32(lo))<<32)|UInt64(UInt32(hi)))
 end
 
 # ---------------------------------------------------------------- table
@@ -1063,6 +1080,9 @@ function _ng_combine!(m::_NgMesh)
             F[ei]&_NG_DELETED!=0 && continue
             pi1=elemi[_NG_TETEDGES[j][1]];pi2=elemi[_NG_TETEDGES[j][2]]
             pi2<pi1 && ((pi1,pi2)=(pi2,pi1))
+            # A collapse requires at least one inner point. Both the point
+            # order and the set of boundary points are fixed during this pass.
+            _ng_inner(m,pi2) || continue
             _ng_pairs_test_set!(m.pairs,pi1,pi2) && continue
             empty!(hasone);empty!(hasboth)
             state=_ng_row(T,pi1)
@@ -1091,7 +1111,6 @@ function _ng_combine!(m::_NgMesh)
                 bad1+=elerrs[k]
             end
             p1=P[pi1];p2=P[pi2]
-            _ng_inner(m,pi2) || continue
             pnew=_ng_inner(m,pi1) ? _ng_center(p1,p2) : p1
             P[pi1]=pnew;P[pi2]=pnew
             resize!(oneperr,length(hasone))
@@ -1682,6 +1701,35 @@ struct _NetgenProduct
     rows::Vector{Int32}
 end
 
+# A segment or triangle can run through the interior even if all of its
+# vertices lie on the skin. NETGEN sees only the skin and can remove that
+# edge or face in a swap. Ignore cells that belong only to other regions.
+function _ng_interior_constraint(mesh,sub,allfaces,faces,referenced,isboundary,
+                                 embedded_faces,embedded_edges)
+    for triangles in (eachcol(mesh.tris),embedded_faces),t in triangles
+        for q in t
+            referenced[q] && !isboundary[q] && return true
+        end
+        _tet_face_count(allfaces,_ng_sort3(t))>1 && return true
+    end
+    isempty(mesh.segs) && isempty(embedded_edges) && return false
+    edges=Set{Tuple{Int32,Int32}}()
+    for segments in (eachcol(mesh.segs),embedded_edges),e in segments
+        a,b=e
+        (referenced[a] && !isboundary[a] || referenced[b] && !isboundary[b]) && return true
+        referenced[a] && referenced[b] && push!(edges,minmax(a,b))
+    end
+    isempty(edges) && return false
+    for (a,b,c) in faces
+        delete!(edges,(a,b));delete!(edges,(a,c));delete!(edges,(b,c))
+        isempty(edges) && return false
+    end
+    for c in axes(sub,2),(i,j) in _NG_TETEDGES
+        minmax(sub[i,c],sub[j,c]) in edges && return true
+    end
+    return false
+end
+
 """
     _netgen_optimize_tetrahedra(mesh; element_numbers, element_high_water, movable,
                                 embedded_faces, embedded_edges, positive=true)
@@ -1692,8 +1740,9 @@ Boundary vertices are ordered by row
 (the vertex number order of the rows), the
 region's other vertices are dropped and NETGEN's vertices appended after the rows
 that remain; all tetrahedra of an optimized region are new elements. A region with
-an immovable interior vertex (an embedded entity) is left as it is, since NETGEN only
-receives the region's boundary triangles. Returns a `_NetgenProduct`: the mesh, the element
+an immovable interior vertex or an embedded edge or face is left as it is,
+since NETGEN only receives the region's boundary triangles. Returns a
+`_NetgenProduct`: the mesh, the element
 numbers and high-water mark, and `rows`, where `rows[i]` is the input row of output
 row `i` (0 for a new vertex).
 """
@@ -1702,16 +1751,17 @@ function _netgen_optimize_tetrahedra(mesh::Mesh;
         element_high_water=maximum(element_numbers;init=UInt64(0)),
         movable=nothing,embedded_faces=Set{NTuple{3,Int32}}(),
         embedded_edges=Set{Tuple{Int32,Int32}}(),positive=true,rounds=1)
-    nrows=size(mesh.coords,2);ntet=size(mesh.tets,2)
+    nrows=size(mesh.coords,2)
     tags=mesh.tet_tag
     regions=sort!(unique(tags))
     keep=trues(nrows)
     region_out=Tuple{Int32,Vector{_NgPoint},Vector{NTuple{4,Int32}},Vector{Int32}}[]
     unchanged=Int[]
     for region in regions
-        columns=findall(==(region),tags)
-        sub=mesh.tets[:,columns]
-        faces=_single_tet_faces(sub)
+        columns=length(regions)==1 ? eachindex(tags) : findall(==(region),tags)
+        sub=length(regions)==1 ? mesh.tets : mesh.tets[:,columns]
+        allfaces=_sorted_tet_faces(sub)
+        faces=_single_tet_faces(allfaces)
         isboundary=falses(nrows)
         for f in faces,q in f
             isboundary[q]=true
@@ -1728,7 +1778,8 @@ function _netgen_optimize_tetrahedra(mesh::Mesh;
                 supported=false
             end
         end
-        if !supported
+        if !supported || _ng_interior_constraint(mesh,sub,allfaces,faces,referenced,
+                                                 isboundary,embedded_faces,embedded_edges)
             append!(unchanged,columns)
             continue
         end
@@ -1791,14 +1842,21 @@ function _netgen_optimize_tetrahedra(mesh::Mesh;
         for t in out
             column+=1
             v=ntuple(s->t[s]<=nb ? rowmap[brows[t[s]]] : Int32(first+t[s]-nb),4)
-            if positive
-                P=ntuple(s->(coords[1,v[s]],coords[2,v[s]],coords[3,v[s]]),4)
-                _ng_gmsh_volume(P[1],P[2],P[3],P[4])<0 && (v=(v[2],v[1],v[3],v[4]))
-            end
             for s in 1:4
                 newtets[s,column]=v[s]
             end
             push!(newtags,region);high+=UInt64(1);push!(numbers,high)
+        end
+    end
+    # setAllVolumesPositive also visits unmodified regions. Use the exact
+    # sign here: cancellation can reverse the Float64 volume of a sliver.
+    if positive
+        for c in axes(newtets,2)
+            p=ntuple(s->(coords[1,newtets[s,c]],coords[2,newtets[s,c]],
+                         coords[3,newtets[s,c]]),4)
+            if orient3(p...)>0
+                newtets[1,c],newtets[2,c]=newtets[2,c],newtets[1,c]
+            end
         end
     end
     tris=similar(mesh.tris)

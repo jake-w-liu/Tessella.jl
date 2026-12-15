@@ -25,6 +25,24 @@ const POINTS = [(1.1480684567129222e-17, 0.18750000000072575, 2.4374999999978226
         result = M3._gmsh_optimize_tetrahedra(mesh; threshold=0.0)
         @test result.mesh.tets[:, 1] == Int32[2, 1, 3, 4]
         @test Tessella.validate(result.mesh).ok
+        result = M3._netgen_optimize_tetrahedra(mesh)
+        @test result.mesh.tets[:, 1] == Int32[2, 1, 3, 4]
+        @test Tessella.validate(result.mesh).ok
+    end
+    # Native optimizers also correct the orientation of a skipped discrete
+    # region when finishing the tagged assembly.
+    A = Tessella.API
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        A.option("Mesh.Renumber", 0)
+        A.model.add_discrete_entity(3, 1)
+        A.mesh.add_nodes(3, 1, 1:4, vec(coords))
+        A.mesh.add_elements_by_type(1, 4, [11], 1:4)
+        A.mesh.optimize("Netgen")
+        @test only(A.mesh.get_elements(3, 1)[3]) == [2, 1, 3, 4]
+    finally
+        A.finalize()
     end
 end
 end
