@@ -95,15 +95,19 @@ end
         binary=_write_binary_stl(joinpath(dir,"one.stl"))
         A.merge(binary)
         @test (2,3) in A.model.get_entities()
-        # STL export rejects volume cells and never creates the destination.
+        # Only explicit surface elements are exported. A volume without
+        # surface elements yields a valid empty solid in both encodings.
         A.model.add("vol")
         A.model.add_discrete_entity(3,1)
         A.mesh.add_nodes(3,1,[1,2,3,4],[0.,0.,0., 1.,0.,0., 0.,1.,0., 0.,0.,1.])
         A.mesh.add_elements_by_type(1,4,[7],[1,2,3,4])
-        bad=joinpath(dir,"should_not_exist.stl")
-        err=_errtext(()->A.write(bad))
-        @test occursin("volume",err) && occursin("stl",lowercase(err))
-        @test !isfile(bad)
+        empty_stl=joinpath(dir,"volume.stl")
+        @test A.write(empty_stl) === nothing
+        @test readlines(empty_stl)==["solid Created by Gmsh","endsolid Created by Gmsh"]
+        A.option("Mesh.Binary",1)
+        @test A.write(empty_stl) === nothing
+        data=read(empty_stl)
+        @test length(data)==84 && all(iszero,@view(data[81:84]))
     finally
         A.finalize()
     end

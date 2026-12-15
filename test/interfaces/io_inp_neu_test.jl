@@ -508,7 +508,13 @@ ENDOFSECTION
                 @test occursin("*ELEMENT, type=CPS3, ELSET=Surface9", text)
                 @test occursin("*ELSET,ELSET=vol", text)
                 @test occursin("*ELSET,ELSET=PhysicalSurface6", text)
+                # SaveAll retains elements. Node sets have a separate switch.
+                @test !occursin("*NSET", text)
+                _INP_NEU_API.option("Mesh.SaveGroupsOfNodes", 1.0)
+                @test _INP_NEU_API.write(inp) === nothing
+                text = read(inp, String)
                 @test occursin("*NSET,NSET=vol", text)
+                @test occursin("*NSET,NSET=PhysicalSurface6", text)
 
                 _INP_NEU_API.model.add("reinp")
                 @test _INP_NEU_API.open(inp) === nothing
