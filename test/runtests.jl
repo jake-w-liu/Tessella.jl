@@ -84,23 +84,49 @@ function _shard_files(paths, shard::AbstractString)
 end
 
 # Each file owns its fixtures. Share compiled methods across the expensive
-# Delaunay walks, volume generation, loft and quadrature workloads. Keep the
+# CAD, mesh generation, numerical integration and API workloads. Keep the
 # small checks in this process and coverage runs entirely instrumented.
 const _COMPILED_REGRESSIONS = (
+    "meshing/highorder_elastic_fem_test.jl",
+    "interfaces/api_occ_conic_rational_chart_test.jl",
+    "interfaces/api_occ_brep_hyperbola_test.jl",
+    "interfaces/api_occ_import_brep_natural_test.jl",
+    "interfaces/api_occ_pcurve_edge_test.jl",
+    "interfaces/api_occ_inertia_test.jl",
+    "interfaces/api_occ_natural_measures_translation_test.jl",
+    "interfaces/api_occ_boolean_seam_test.jl",
+    "interfaces/api_occ_fuse_images_test.jl",
+    "interfaces/api_native_lookup_test.jl",
+    "interfaces/api_incomplete_pyramid_view_test.jl",
+    "interfaces/api_view_inverse_recovery_test.jl",
+    "geometry/model_meshadapt_closed_test.jl",
+    "interfaces/api_occ_curved_sized_fill_test.jl",
+    "meshing/optimize_region_interface_test.jl",
     "meshing/mesh2d_hinted_locate_test.jl",
     "meshing/mesh3d_hinted_locate_test.jl",
     "meshing/mesh2d_refine_scan_test.jl",
-    "geometry/occ_loft_circle_sections_test.jl",
-    "geometry/occ_swept_strip_surface_test.jl",
+    "interfaces/api_occ_box_volume_gmsh_test.jl",
     "interfaces/api_refine_clear_regenerate_test.jl",
-    "interfaces/api_entity_identity_test.jl",
-    "fields/geo_extend_field_volume_test.jl",
-    "interfaces/api_occ_conic_rational_chart_test.jl",
+    "geometry/geo_t3_swept_parametrization_test.jl",
+    "geometry/nurbs_projection_grid_test.jl",
+    "geometry/model_metric_volume_functional_test.jl",
     "interfaces/api_add_box_geo_construction_test.jl",
-    "meshing/native_group_volume_test.jl",
-    "interfaces/api_occ_face_builder_order_test.jl",
-    "geometry/geo_volume_optimize_test.jl",
+    "geometry/occ_swept_strip_surface_test.jl",
+    "geometry/geo_occ_boolean_native_operand_test.jl",
+    "geometry/tetgen_br_region_test.jl",
+    "structured/quadtri_nonew_gmsh_inputs_test.jl",
+    "geometry/geo_periodic_test.jl",
+    "fields/geo_extend_field_volume_test.jl",
+    "meshing/hxt_volume_test.jl",
     "interfaces/api_occ_nurbs_mesh_test.jl",
+    "interfaces/api_entity_identity_test.jl",
+    "meshing/native_group_volume_test.jl",
+    "interfaces/api_occ_plane_face_gmsh_test.jl",
+    "meshing/netgen_optimize_test.jl",
+    "geometry/geo_volume_optimize_test.jl",
+    "interfaces/api_occ_face_builder_order_test.jl",
+    "interfaces/gmsh_names_test.jl",
+    "geometry/occ_loft_circle_sections_test.jl",
 )
 
 function _run_functional_files(paths)
