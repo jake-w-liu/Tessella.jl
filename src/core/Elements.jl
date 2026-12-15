@@ -7253,7 +7253,7 @@ end
 
 function _write_mixed_msh(path::AbstractString,m::MixedMesh,zero_groups;
                           version=4.1,binary=false,gmsh_compatible=true,
-                          size_t_bytes=8,preserve_numbering=false)
+                          size_t_bytes=8,preserve_numbering=false,split=nothing)
     version isa Real || throw(ArgumentError(
         "write_mixed_msh: version must be real"))
     _elements_reject_bool(version,"write_mixed_msh: version")
@@ -7265,6 +7265,10 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,zero_groups;
     end
     value in (2.2,4.1) || throw(ArgumentError(
         "write_mixed_msh: version must be 2.2 or 4.1"))
+    if split!==nothing
+        value==2.2 && m.entity_data!==nothing && m.elementary_entities!==nothing ||
+            throw(ArgumentError("write_mixed_msh: split MSH2 records require classified elementary entities"))
+    end
     gmsh_compatible isa Bool || throw(ArgumentError(
         "write_mixed_msh: gmsh_compatible must be Bool"))
     binary isa Bool || throw(ArgumentError(
@@ -7357,9 +7361,9 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,zero_groups;
     mktemp(parent) do temporary,io
         if value==2.2
             binary ? _write_mixed_v2_binary(io,m,names,gmsh_compatible,preserved;
-                                            preserve_numbering) :
+                                            preserve_numbering,split) :
                      _write_mixed_v2(io,m,names,gmsh_compatible,preserved;
-                                     preserve_numbering)
+                                     preserve_numbering,split)
         else
             binary ? _write_mixed_v4_binary(io,m,names,gmsh_compatible,
                                             preserved,wide,zero_groups) :
@@ -7735,8 +7739,20 @@ function _v2_record_count(m::MixedMesh,explicit,copies,nel::Int)
     return total
 end
 
+# MSH 2.2 split output records the owner and negative ghost destinations
+# after the two ordinary tags, once per physical copy. Use the external
+# element tag to follow a cell through the per-file subset and reordering.
+@inline function _v2_split_ghosts(m,split,ref)
+    split===nothing && return nothing
+    isempty(split.ghosts) && return nothing
+    uid=m.entity_data.external_element_tags[ref.block][ref.cell]
+    return get(split.ghosts,uid,nothing)
+end
+@inline _v2_split_tags(split,ghosts)=split===nothing ? 2 :
+    4+(ghosts===nothing ? 0 : length(ghosts))
+
 function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved;
-                         preserve_numbering::Bool=false)
+                         preserve_numbering::Bool=false,split=nothing)
     println(io,"\$MeshFormat"); println(io,"2.2 0 8"); println(io,"\$EndMeshFormat")
     _emit_preserved!(io,preserved,0)
     _write_mixed_physical_names(io,names,gmsh_compatible)
@@ -7757,6 +7773,8 @@ function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved;
     out=_AsciiOut(io); last_key=(-1,Int32(-1)); last_id=Int32(0); num=Int32(0)
     @inbounds for ref in order
         b=m.blocks[ref.block]; j=ref.cell; physical=b.tags[j]
+        ghosts=_v2_split_ghosts(m,split,ref)
+        ntags=_v2_split_tags(split,ghosts)
         if b isa ElementBlock
             if explicit===nothing
                 key=(_block_dim(b),physical)
@@ -7771,9 +7789,20 @@ function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved;
                 num+=Int32(1)
                 _aint!(out,copies===nothing ? write_tags[ref.block][j] : num)
                 _aput!(out,' '); _aint!(out,b.msh)
-                _aput!(out,' '); _aput!(out,'2'); _aput!(out,' ')
+                _aput!(out,' ')
+                split===nothing ? _aput!(out,'2') : _aint!(out,ntags)
+                _aput!(out,' ')
                 _aint!(out,list===nothing ? physical : list[c])
                 _aput!(out,' '); _aint!(out,entity)
+                if split!==nothing
+                    _aput!(out,' '); _aint!(out,ntags-3)
+                    _aput!(out,' '); _aint!(out,split.owner)
+                    if ghosts!==nothing
+                        for part in ghosts
+                            _aput!(out,' '); _aint!(out,-part)
+                        end
+                    end
+                end
                 for i in 1:size(nodes,1)
                     _aput!(out,' '); _aint!(out,nodes[i,j])
                 end
@@ -7786,7 +7815,14 @@ function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved;
         print(io,write_tags[ref.block][j]," ",b.msh)
         if b isa SpecialElementBlock
             record=MSH_SPECIAL_RECORDS[b.msh]
-            if record.links===:parent && !_missing_ref(b.parent_refs[j])
+            if split!==nothing
+                # Split views come from MSH4, whose special elements
+                # contain no MSH2-specific parent or domain references.
+                print(io," ",ntags," ",physical," ",entity," ",ntags-3," ",split.owner)
+                if ghosts!==nothing
+                    for part in ghosts; print(io," ",-part); end
+                end
+            elseif record.links===:parent && !_missing_ref(b.parent_refs[j])
                 print(io," 5 ",physical," ",entity," 1 0 ",
                       _v2_link_tag(write_tags,b.parent_refs[j]))
             elseif record.links===:domains && !_missing_ref(b.domain_refs[1,j])
@@ -7819,37 +7855,49 @@ function _write_mixed_binary_format(io,version::AbstractString,data_size::Int)
     return nothing
 end
 
-# Binary MSH2 element section with cells copied per Physical group (see
-# `_v2_physical_copies`; no special records reach this path). One header per
-# run of equal element type, consecutive numbers across copies.
-function _write_mixed_v2_binary_copies(io,m::MixedMesh,order,explicit,copies,preserved)
+# Physical copies and split files require variable record counts. A binary
+# run has one element type and a fixed number of tags for every record.
+function _write_mixed_v2_binary_runs(io,m::MixedMesh,order,explicit,copies,preserved,
+                                     write_tags,split)
     position=1; num=Int32(0)
     @inbounds while position<=length(order)
         first_block=m.blocks[order[position].block]
+        ntags=_v2_split_tags(split,_v2_split_ghosts(m,split,order[position]))
         last=position
         while last<length(order) && m.blocks[order[last+1].block].msh==first_block.msh
+            _v2_split_tags(split,_v2_split_ghosts(m,split,order[last+1]))==ntags || break
             last+=1
         end
         records=0
         for index in position:last
             ref=order[index]; block=m.blocks[ref.block]
-            list=get(copies,(_block_dim(block),explicit[ref.block][ref.cell]),nothing)
+            list=copies===nothing ? nothing :
+                get(copies,(_block_dim(block),explicit[ref.block][ref.cell]),nothing)
             records+=list===nothing ? 1 : length(list)
         end
-        arity=size(first_block.nodes,1)
-        write(io,Int32(first_block.msh)); write(io,Int32(records)); write(io,Int32(2))
-        packed=Vector{Int32}(undef,records*(3+arity)); at=0
+        arity=_cell_arity(first_block,order[position].cell)
+        write(io,Int32(first_block.msh)); write(io,Int32(records)); write(io,Int32(ntags))
+        packed=Vector{Int32}(undef,records*(1+ntags+arity)); at=0
         for index in position:last
             ref=order[index]; block=m.blocks[ref.block]; j=ref.cell
             entity=explicit[ref.block][j]
-            list=get(copies,(_block_dim(block),entity),nothing)
+            list=copies===nothing ? nothing : get(copies,(_block_dim(block),entity),nothing)
+            ghosts=_v2_split_ghosts(m,split,ref)
             for c in 1:(list===nothing ? 1 : length(list))
                 num+=Int32(1)
-                packed[at+1]=num
+                packed[at+1]=copies===nothing ? write_tags[ref.block][j] : num
                 packed[at+2]=list===nothing ? block.tags[j] : list[c]
                 packed[at+3]=entity; at+=3
+                if split!==nothing
+                    packed[at+1]=ntags-3; packed[at+2]=split.owner; at+=2
+                    if ghosts!==nothing
+                        for part in ghosts
+                            at+=1; packed[at]=-part
+                        end
+                    end
+                end
                 for i in 1:arity
-                    at+=1; packed[at]=block.nodes[i,j]
+                    at+=1; packed[at]=_cell_node(block,j,i)
                 end
             end
         end
@@ -7862,7 +7910,7 @@ function _write_mixed_v2_binary_copies(io,m::MixedMesh,order,explicit,copies,pre
 end
 
 function _write_mixed_v2_binary(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved;
-                                preserve_numbering::Bool=false)
+                                preserve_numbering::Bool=false,split=nothing)
     _write_mixed_binary_format(io,"2.2",8)
     _emit_preserved!(io,preserved,0)
     _write_mixed_physical_names(io,names,gmsh_compatible)
@@ -7881,8 +7929,10 @@ function _write_mixed_v2_binary(io,m::MixedMesh,names,gmsh_compatible::Bool,pres
     println(io,"\$Elements"); println(io,_v2_record_count(m,explicit,copies,nel))
     ids=_v2_entity_ids(m); order,output_tags=_mixed_v2_order(m)
     write_tags=_v2_write_tags(m,output_tags,preserve_numbering,"write_mixed_msh")
-    copies===nothing ||
-        return _write_mixed_v2_binary_copies(io,m,order,explicit,copies,preserved)
+    if copies!==nothing || split!==nothing
+        return _write_mixed_v2_binary_runs(io,m,order,explicit,copies,preserved,
+                                           write_tags,split)
+    end
     position=1
     @inbounds while position<=length(order)
         first_ref=order[position]; first_block=m.blocks[first_ref.block]
