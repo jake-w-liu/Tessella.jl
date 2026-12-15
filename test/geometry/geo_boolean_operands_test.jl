@@ -7,9 +7,8 @@
 # the trailing `Delete`/`Recursive Delete` option with an optional `FExpr`
 # gate. Operand lists reduce — side effects included — before the
 # OpenCASCADE factory gate upstream, so resolution happens even under
-# built-in. All-volume operations keep the native arrangement path; any
-# sub-volume operand routes through the OCC kernel bridge like the
-# `model.occ.*` boolean endpoints. Operand dims the bounded kernel cannot
+# built-in. Typed OCC solids and mixed-dimensional operations use the
+# same native kernel as `model.occ.*`. Operand dims the bounded kernel cannot
 # map (0/1) surface the endpoint's own message plus the recoverable
 # `Could not apply boolean operator`, and the statement stream continues.
 
@@ -17,10 +16,11 @@ using Test
 using Tessella
 
 function _execute_geo_source(source::AbstractString;mesh_dim=0)
-    dir=mktempdir()
-    path=joinpath(dir,"script.geo")
-    write(path,source)
-    return execute_geo(path;mesh_dim=mesh_dim)
+    mktempdir() do dir
+        path=joinpath(dir,"script.geo")
+        write(path,source)
+        execute_geo(path;mesh_dim=mesh_dim)
+    end
 end
 
 # A unit box plus a `1×1` wall exactly covering its mid-plane — the
@@ -89,7 +89,7 @@ const _BOX_OVERHANG="""
     @test haskey(ex.model.surfaces,7)
 end
 
-@testset "volume-only operands stay on the native path" begin
+@testset "volume-only operands preserve retained shapes" begin
     ex=_execute_geo_source("""
         SetFactory("OpenCASCADE");
         Box(1) = {0,0,0, 1,1,1};
@@ -118,10 +118,34 @@ end
         """)
     @test isempty(ex.errors)
     @test sort(collect(keys(ex.model.volumes)))==[1,2]
-    # volume 1 is the kept operand (original box faces), volume 2 the
-    # union piece on fresh surfaces
-    @test all(t->abs(t)<=6,ex.model.surface_loops[only(ex.model.volumes[1])])
-    @test all(t->abs(t)>12,ex.model.surface_loops[only(ex.model.volumes[2])])
+    # Gmsh 4.15.2 retains the x=0 wall, including its orientation,
+    # and numbers five new faces after the surviving maximum.
+    m=ex.model
+    @test m.surface_loops[only(m.volumes[1])]==[-1,2,-3,4,-5,6]
+    sh=m.surface_loops[only(m.volumes[2])]
+    @test -1 in sh
+    @test sort(abs.(sh))==[1,7,8,9,10,11]
+    @test (length(m.points),length(m.curves),length(m.surfaces))==(12,20,11)
+    # Both retained end walls share their edges with the new side faces.
+    ex=_execute_geo_source("""
+        SetFactory("OpenCASCADE");
+        Box(1) = {0,0,0, 1,1,1};
+        Box(2) = {0.5,0,0, 1,1,1};
+        BooleanUnion{ Volume{1}; }{ Volume{2}; }
+        """)
+    @test isempty(ex.errors)
+    m=ex.model
+    @test sort(collect(keys(m.volumes)))==[1,2,3]
+    sh=m.surface_loops[only(m.volumes[3])]
+    @test -1 in sh && 8 in sh
+    @test sort(abs.(sh))==[1,8,13,14,15,16]
+    @test (length(m.points),length(m.curves),length(m.surfaces))==(16,28,16)
+    for sf in sh
+        wire=m.loops[only(m.surfaces[abs(sf)])]
+        edges=[c>0 ? m.curves[c] : reverse(m.curves[-c]) for c in wire]
+        @test all(last(edges[i])==first(edges[mod1(i+1,length(edges))])
+                  for i in eachindex(edges))
+    end
     # disjoint difference honours the same flags
     ex=_execute_geo_source("""
         SetFactory("OpenCASCADE");
@@ -164,9 +188,9 @@ end
         BooleanUnion{ Physical Volume{5}; Delete; }{ Volume{2}; Delete; }
         """)
     @test isempty(ex.errors)
-    @test length(ex.model.volumes)==1
-    @test all(t->abs(t)>12,
-              ex.model.surface_loops[only(only(values(ex.model.volumes)))])
+    @test only(keys(ex.model.volumes))==1
+    # With both operands deleted, numbering restarts at one.
+    @test sort(abs.(ex.model.surface_loops[only(ex.model.volumes[1])]))==1:6
     ex=_execute_geo_source("""
         SetFactory("OpenCASCADE");
         Box(1) = {0,0,0, 1,1,1};

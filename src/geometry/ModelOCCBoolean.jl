@@ -403,19 +403,43 @@ function _occ_kept_operand_faces(sm::GeoModel,op::Symbol,in_tags::Vector{Int},
                                  nobj::Int,removeObject::Bool,
                                  removeTool::Bool)
     alias=Dict{Tuple{Int,Int},Int}()
-    op===:difference || return alias
-    for (i,ti) in enumerate(in_tags)
+    union_kept=op===:union && !(removeObject && removeTool)
+    (op===:difference || union_kept) || return alias
+    # A union can be published above both inputs. Only retained operands
+    # contribute existing shapes, regardless of the result's volume tag.
+    for (i,ti) in enumerate(union_kept ? keys(sm.booleans) : in_tags)
         (haskey(sm.volumes,ti) && haskey(sm.booleans,ti)) || continue
         for sl in sm.volumes[ti], f in sm.surface_loops[sl]
             s=abs(f)
             haskey(alias,(2,s)) && continue
             fs=_occ_face_sig(sm,s)
             for (j,_) in enumerate(in_tags)
-                j==i && continue
-                (j>i || !(j<=nobj ? removeObject : removeTool)) || continue
+                removed=j<=nobj ? removeObject : removeTool
+                if union_kept
+                    removed && continue
+                else
+                    j==i && continue
+                    j>i || !removed || continue
+                end
                 k=findfirst(o->o.kind===fs.kind && o.key==fs.key,osigs[j])
                 k===nothing && continue
                 o=osigs[j][k]
+                if union_kept
+                    # Rounded signatures alone can merge distinct nearby
+                    # walls. Require a planar polygon with the same actual
+                    # vertices and consistent bindings along shared edges.
+                    fs.kind===:plane && all(c->c.kind===:line,fs.sigs) || continue
+                    all(eachindex(fs.points)) do q
+                        r=findfirst(==(fs.coords[q]),o.coords)
+                        r===nothing && return false
+                        p=fs.points[q];v=o.points[r]
+                        sm.points[p]==sm.points[v] && get(alias,(0,p),-v)==-v
+                    end || continue
+                    all(eachindex(fs.curves)) do q
+                        v=o.curves[findfirst(==(fs.sigs[q]),o.sigs)]
+                        get(alias,(1,fs.curves[q]),-v)==-v
+                    end || continue
+                end
                 alias[(2,s)]=-o.tag
                 for (q,c) in enumerate(fs.curves)
                     r=findfirst(==(fs.sigs[q]),o.sigs)
@@ -435,7 +459,7 @@ end
 
 # The operand entity a fresh scratch entity stands for when OpenCASCADE
 # keeps the operand's shape itself (`pub.desired[(dim,s)] == -t`, set by
-# `_model_occ_boolean_keep_tool_faces!`), else `s`.
+# `_occ_kept_operand_faces`), else `s`.
 function _model_occ_boolean_alias(pub::_ModelOCCBooleanPub,dim::Int,s::Int)
     d=get(pub.desired,(dim,s),0)
     return d<0 ? -d : s
@@ -739,7 +763,14 @@ function _model_occ_boolean_wire!(pub::_ModelOCCBooleanPub,loop_tag::Int,
     uses=Tuple{UInt64,Bool}[]
     for sc in seq
         eid=_model_occ_boolean_edge!(pub,abs(sc),caller)
-        push!(uses,(eid,sc<0))
+        rev=sc<0
+        kept=_model_occ_boolean_alias(pub,1,abs(sc))
+        if kept!=abs(sc) && haskey(pub.sm.curves,kept)
+            a,b=pub.sm.curves[kept]
+            start=first(pub.sm.curves[abs(sc)])
+            a!=b && _model_occ_boolean_alias(pub,0,start)==b && (rev=!rev)
+        end
+        push!(uses,(eid,rev))
     end
     id=_model_occ_boolean_id!(pub)
     tag=_model_occ_boolean_tag!(pub,-1)
@@ -1053,10 +1084,15 @@ function _model_occ_boolean_shell!(pub::_ModelOCCBooleanPub,sl::Int,
         stag=abs(sf)
         fresh=!haskey(pub.ids,(2,stag))
         fid=_model_occ_boolean_face!(pub,stag,caller;stored_rev=true)
-        rev=_model_occ_boolean_face_rev(pub,stag,sv,diag,sf<0,caller)        # a plane face takes its orientation from the first solid using it
+        # A retained face may have a wire wound opposite to the scratch
+        # copy. Orient the shell against the wire that will be published.
+        kept=_model_occ_boolean_alias(pub,2,stag)
+        wire_face=haskey(pub.sm.surfaces,kept) ? kept : stag
+        rev=_model_occ_boolean_face_rev(pub,wire_face,sv,diag,sf<0,caller)
+        # A new plane face takes its orientation from the first solid using it
         # (Gmsh 4.15.2: frag_boxes' inner wall, box 2's x = 0.5 face,
         # points out of the left region, +x)
-        fresh && haskey(pub.staged,fid) &&
+        fresh && kept==stag && haskey(pub.staged,fid) &&
             _model_occ_boolean_orient_face!(pub,fid,rev)
         push!(uses,(fid,rev))
     end

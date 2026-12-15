@@ -16,10 +16,37 @@ Box(1) = {0,0,0, 1,1,1};
 Mesh 3;
 """
 
-function _pm_execute(extra;dir=missing)
-    src = joinpath(dir===missing ? tempdir() : dir,"pm_case.geo")
-    write(src,BOX*extra)
-    return Tessella.GeoExec.execute_geo(src)
+function _pm_execute(extra)
+    mktempdir() do dir
+        src = joinpath(dir,"pm_case.geo")
+        write(src,BOX*extra)
+        Tessella.GeoExec.execute_geo(src)
+    end
+end
+
+function _pm_api_partitions()
+    API.initialize()
+    try
+        API.model.occ.add_box(0.,0.,0.,1.,1.,1.;tag=1)
+        API.model.occ.synchronize()
+        API.mesh.generate(3)
+        API.mesh.partition(3)
+        parts = Dict{UInt64,Int32}()
+        for (dim,tag) in API.model.get_entities(3)
+            owners = API.model.get_partitions(dim,tag)
+            isempty(owners) && continue
+            kinds,tags,_ = API.mesh.get_elements(dim,tag)
+            for (kind,ids) in zip(kinds,tags)
+                kind==4 || continue
+                for uid in ids
+                    parts[uid] = only(owners)
+                end
+            end
+        end
+        return parts
+    finally
+        API.finalize()
+    end
 end
 
 function _pm_cell_partitions(mesh)
@@ -50,26 +77,12 @@ _ncells(mesh,msh) = sum(size(b.nodes,2) for b in mesh.blocks if b.msh==msh)
         dim_counts = Dict(d=>count(k->k[1]==d,keys(mesh.partition_data.entities)) for d in 0:3)
         @test dim_counts[3]==3                       # one Region child per partition
         @test dim_counts[2]>0 && dim_counts[1]>0    # surface + interface/seam children
-        # The assignment matches api.mesh.partition(3) semantics exactly —
-        # compare against a fresh unpartitioned reference run.
-        base = _pm_execute("")
-        _,ref,_ = API._higher_frontend_input(base.model,base.mesh,nothing,
-            nothing,nothing,"check")
-        assignment = API._partition_lower_inherit(API._partition_elements(ref,3),ref)
+        # Compare every tetrahedron's owner to an independent run through
+        # the public API with the same default partitioning options.
         geo = _pm_cell_partitions(mesh)
-        let offset = 0, refparts = Dict{UInt64,Int32}()
-            for (bi,block) in enumerate(ref.blocks)
-                tags = ref.entity_data.external_element_tags[bi]
-                if block.msh==4
-                    for (i,uid) in enumerate(tags)
-                        refparts[uid] = assignment[offset+i]
-                    end
-                end
-                offset += size(block.nodes,2)
-            end
-            @test sort(collect(keys(geo))) == sort(collect(keys(refparts)))
-            @test all(uid->geo[uid]==refparts[uid],keys(refparts))
-        end
+        refparts = _pm_api_partitions()
+        @test keys(geo) == keys(refparts)
+        @test geo == refparts
         @test all(k->count(==(k),values(geo))>0,Int32(1):Int32(3))
         # Saved file carries MSH 4.1 partition metadata even through `.msh`.
         txt = read(out,String)
@@ -107,11 +120,9 @@ end
 @testset "GEO PartitionMesh on absent meshes is a warning" begin
     # `GModel::partitionMesh(0)` is a silent no-op upstream.
     @test _pm_execute("PartitionMesh(0);\n") isa Tessella.GeoExec.GeoExecution
-    nomesh = joinpath(tempdir(),"pm_nomesh.geo")
-    write(nomesh,BOX*"Delete Meshes;\nPartitionMesh(3);\n")
     # With no current mesh upstream emits `No mesh nodes were found` as a
     # `Msg::Warning` and continues.
-    ex = Tessella.GeoExec.execute_geo(nomesh)
+    ex = _pm_execute("Delete Meshes;\nPartitionMesh(3);\n")
     @test isempty(ex.errors)
     @test ex.warnings==["No mesh nodes were found"]
 end
