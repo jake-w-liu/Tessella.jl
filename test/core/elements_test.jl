@@ -65,11 +65,6 @@ const EXPECTED_SPECIAL = Dict(
     139 => (family=:tetrahedron_mini, dim=3, order=3, nnodes=5, kind=:basis_record),
 )
 
-const GMSH_FAMILY_NAME = Dict(
-    :pnt => "Point", :lin => "Line", :tri => "Triangle",
-    :qua => "Quadrangle", :tet => "Tetrahedron", :hex => "Hexahedron",
-    :pri => "Prism", :pyr => "Pyramid",
-)
 const GMSH_NAME_PREFIX = Dict(
     :pnt => "Point", :lin => "Line", :tri => "Triangle",
     :qua => "Quadrilateral", :tet => "Tetrahedron", :hex => "Hexahedron",
@@ -79,177 +74,8 @@ const PRIMARY_NODES = Dict(
     :pnt => 1, :lin => 2, :tri => 3, :qua => 4, :tet => 4,
     :hex => 8, :pri => 6, :pyr => 5, :trih => 4,
 )
-const PROPERTY_API_GAPS = Set([90,91,106,107,108,109,110,
-                               111,112,113,114,115,116,117,140])
-const PRISM_PROPERTY_GAPS = setdiff(PROPERTY_API_GAPS, Set([140]))
 
-function gmsh_python_environment()
-    python_name = get(ENV, "TESSELLA_PYTHON", "python3")
-    python = Sys.which(python_name)
-    # Windows CPython installs name the interpreter `python` rather than the
-    # POSIX `python3`; fall back when the env var did not pin a name.
-    if python === nothing && !haskey(ENV, "TESSELLA_PYTHON")
-        python = Sys.which("python")
-        python !== nothing && (python_name = "python")
-    end
-    python === nothing && error("Python executable '$python_name' was not found")
-
-    paths = String[]
-    explicit = get(ENV, "TESSELLA_GMSH_PYTHONPATH", "")
-    if !isempty(explicit)
-        push!(paths, explicit)
-    else
-        gmsh = Sys.which("gmsh")
-        if gmsh !== nothing
-            candidate = normpath(joinpath(dirname(realpath(gmsh)), "..", "lib"))
-            isfile(joinpath(candidate, "gmsh.py")) && push!(paths, candidate)
-        end
-    end
-    inherited = get(ENV, "PYTHONPATH", "")
-    isempty(inherited) || push!(paths, inherited)
-    return python, join(paths, Sys.iswindows() ? ';' : ':')
-end
-
-function run_gmsh_oracle()
-    tags = join(sort!(collect(keys(EXPECTED_SPECS))), ",")
-    shapes = String[]
-    for tag in sort!(collect(keys(EXPECTED_SPECS)))
-        spec = EXPECTED_SPECS[tag]
-        spec.family === :trih && continue
-        name = repr(GMSH_FAMILY_NAME[spec.family])
-        serendipity = spec.serendipity ? "True" : "False"
-        push!(shapes, "($tag,$name,$(spec.order),$serendipity)")
-    end
-    shape_table = join(shapes, ",")
-    special_tags = join(sort!(collect(keys(EXPECTED_SPECIAL))), ",")
-
-    script = """
-import gmsh
-
-TAGS = [$tags]
-SHAPES = [$shape_table]
-SPECIAL_TAGS = [$special_tags]
-
-gmsh.initialize()
-gmsh.option.setNumber("General.Terminal", 0)
-try:
-    print("VERSION\\t" + gmsh.__version__)
-    for element_type in TAGS:
-        try:
-            name, dim, order, nnodes, coords, nprimary = \\
-                gmsh.model.mesh.getElementProperties(element_type)
-            flat = ",".join(format(float(x), ".17g") for x in coords)
-            print("PROP\\t{}\\tOK\\t{}\\t{}\\t{}\\t{}\\t{}\\t{}".format(
-                element_type, name.replace("\\t", " "), dim, order,
-                nnodes, nprimary, flat))
-        except Exception:
-            print("PROP\\t{}\\tERROR".format(element_type))
-
-    for element_type in SPECIAL_TAGS:
-        try:
-            name, dim, order, nnodes, coords, nprimary = \\
-                gmsh.model.mesh.getElementProperties(element_type)
-            print("SPECIAL\\t{}\\tOK\\t{}\\t{}\\t{}\\t{}\\t{}".format(
-                element_type, name.replace("\\t", " "), dim, order,
-                nnodes, nprimary))
-        except Exception:
-            print("SPECIAL\\t{}\\tERROR".format(element_type))
-
-    for expected, family, order, serendipity in SHAPES:
-        actual = gmsh.model.mesh.getElementType(family, order, serendipity)
-        print("TYPE\\t{}\\t{}".format(expected, actual))
-
-    # getElementProperties currently throws while constructing high-order prism
-    # closures. Generate a straight one-prism mesh instead: its global (x,y,z)
-    # equal local (u,v,(w+1)/2), independently exposing every node in order.
-    for order in range(3, 10):
-        for incomplete in (False, True):
-            expected = gmsh.model.mesh.getElementType("Prism", order, incomplete)
-            gmsh.clear()
-            gmsh.model.add("reference_prism")
-            geo = gmsh.model.geo
-            p = [geo.addPoint(0, 0, 0), geo.addPoint(1, 0, 0),
-                 geo.addPoint(0, 1, 0)]
-            lines = [geo.addLine(p[0], p[1]), geo.addLine(p[1], p[2]),
-                     geo.addLine(p[2], p[0])]
-            surface = geo.addPlaneSurface([geo.addCurveLoop(lines)])
-            geo.extrude([(2, surface)], 0, 0, 1, numElements=[1],
-                        recombine=True)
-            geo.synchronize()
-            for _, curve in gmsh.model.getEntities(1):
-                gmsh.model.mesh.setTransfiniteCurve(curve, 2)
-            gmsh.model.mesh.setTransfiniteSurface(surface)
-            gmsh.model.mesh.generate(3)
-            gmsh.option.setNumber("Mesh.SecondOrderIncomplete", int(incomplete))
-            gmsh.model.mesh.setOrder(order)
-
-            types, element_tags, connectivities = gmsh.model.mesh.getElements(3)
-            volume = [(int(t), ts, ns) for t, ts, ns in
-                      zip(types, element_tags, connectivities) if len(ts)]
-            if len(volume) != 1 or volume[0][0] != expected or len(volume[0][1]) != 1:
-                raise RuntimeError("did not generate the expected single prism")
-            connectivity = volume[0][2]
-            node_tags, node_coords, _ = gmsh.model.mesh.getNodes()
-            node_index = {int(tag): i for i, tag in enumerate(node_tags)}
-            flat = []
-            for tag in connectivity:
-                i = node_index[int(tag)]
-                flat.extend(float(x) for x in node_coords[3*i:3*i+3])
-            text = ",".join(format(x, ".17g") for x in flat)
-            print("PRISM\\t{}\\t{}\\t{}".format(expected, len(connectivity), text))
-finally:
-    gmsh.finalize()
-"""
-
-    python, pythonpath = gmsh_python_environment()
-    command = Cmd([python, "-c", script])
-    isempty(pythonpath) || (command = addenv(command, "PYTHONPATH" => pythonpath))
-    output = read(command, String)
-
-    version = ""
-    properties = Dict{Int,Any}()
-    special_properties = Dict{Int,Any}()
-    type_lookups = Dict{Int,Int}()
-    prism_nodes = Dict{Int,Tuple{Int,Vector{Float64}}}()
-    for line in eachline(IOBuffer(output))
-        fields = split(line, '\t'; keepempty=true)
-        if fields[1] == "VERSION"
-            version = fields[2]
-        elseif fields[1] == "PROP"
-            tag = parse(Int, fields[2])
-            if fields[3] == "ERROR"
-                properties[tag] = nothing
-            else
-                coordinates = isempty(fields[9]) ? Float64[] :
-                    parse.(Float64, split(fields[9], ','))
-                properties[tag] = (
-                    name=fields[4], dim=parse(Int, fields[5]),
-                    order=parse(Int, fields[6]), nnodes=parse(Int, fields[7]),
-                    nprimary=parse(Int, fields[8]), coordinates=coordinates,
-                )
-            end
-        elseif fields[1] == "SPECIAL"
-            tag = parse(Int, fields[2])
-            if fields[3] == "ERROR"
-                special_properties[tag] = nothing
-            else
-                special_properties[tag] = (
-                    name=fields[4], dim=parse(Int, fields[5]),
-                    order=parse(Int, fields[6]), nnodes=parse(Int, fields[7]),
-                    nprimary=parse(Int, fields[8]),
-                )
-            end
-        elseif fields[1] == "TYPE"
-            type_lookups[parse(Int, fields[2])] = parse(Int, fields[3])
-        elseif fields[1] == "PRISM"
-            prism_nodes[parse(Int, fields[2])] = (
-                parse(Int, fields[3]), parse.(Float64, split(fields[4], ',')))
-        else
-            error("unexpected Gmsh oracle output: $line")
-        end
-    end
-    return (; version, properties, special_properties, type_lookups, prism_nodes)
-end
+const LIVE_GMSH_ELEMENTS = parse(Bool, get(ENV, "TESSELLA_LIVE_GMSH", "false"))
 
 @testset "Gmsh fixed-node catalog" begin
     @test length(EXPECTED_SPECS) == 125
@@ -419,91 +245,8 @@ let source_root = get(ENV, "TESSELLA_GMSH_SOURCE", "")
     end
 end
 
-@testset "installed Gmsh 4.15.2 differential" begin
-    oracle = run_gmsh_oracle()
-    @test oracle.version == "4.15.2"
-    @test Set(keys(oracle.properties)) == Set(keys(EXPECTED_SPECS))
-    @test Set(tag for (tag, value) in oracle.properties if value === nothing) ==
-          PROPERTY_API_GAPS
-
-    @test Set(keys(oracle.special_properties)) == Set(keys(EXPECTED_SPECIAL))
-    @test Set(tag for (tag, value) in oracle.special_properties if value === nothing) ==
-          Set([67,68,70,138,139])
-    expected_special_properties = Dict(
-        34 => ("Polygon", 2),
-        35 => ("Polyhedron", 3),
-        69 => ("Polygon Border", 2),
-        133 => ("Point Xfem", 0),
-        134 => ("Line Xfem", 1),
-        135 => ("Triangle Xfem", 2),
-        136 => ("Tetrahedron Xfem", 3),
-    )
-    for (tag, (name, dim)) in expected_special_properties
-        actual = oracle.special_properties[tag]
-        @test (actual.name, actual.dim, actual.order,
-               actual.nnodes, actual.nprimary) == (name, dim, 1, 0, 0)
-    end
-
-    @test Set(keys(oracle.type_lookups)) == setdiff(Set(keys(EXPECTED_SPECS)), Set([140]))
-    for (expected, actual) in oracle.type_lookups
-        @test actual == expected
-    end
-
-    for tag in sort!(collect(setdiff(Set(keys(EXPECTED_SPECS)),
-                                     PROPERTY_API_GAPS)))
-        expected = EXPECTED_SPECS[tag]
-        actual = oracle.properties[tag]
-        ambiguous_incomplete_name=expected.serendipity && any(
-            candidate.family===expected.family && !candidate.serendipity &&
-            candidate.nnodes==expected.nnodes for candidate in
-            values(EXPECTED_SPECS))
-        expected_name=expected.family===:pnt ? "Point" :
-            "$(GMSH_NAME_PREFIX[expected.family]) $(expected.nnodes)" *
-            (ambiguous_incomplete_name ? "I" : "")
-        @test actual.name==expected_name
-        @test actual.dim == expected.dim
-        @test actual.order == expected.order
-        @test actual.nnodes == expected.nnodes
-        @test actual.nprimary == PRIMARY_NODES[expected.family]
-
-        coordinate_dimension = max(expected.dim, 1)
-        coordinates = ElementsUnderTest.lagrange_nodes(tag)
-        wanted = vec(coordinates[1:coordinate_dimension, :])
-        @test length(actual.coordinates) == length(wanted)
-        @test isapprox(actual.coordinates, wanted; atol=8eps(Float64),
-                       rtol=8eps(Float64))
-
-        tessella=ElementsUnderTest.msh_properties(tag)
-        @test (tessella.name,tessella.dim,tessella.order,tessella.num_nodes,
-               tessella.num_primary_nodes)==
-              (actual.name,actual.dim,actual.order,actual.nnodes,actual.nprimary)
-        @test isapprox(tessella.local_node_coordinates,actual.coordinates;
-                       atol=8eps(Float64),rtol=8eps(Float64))
-    end
-
-    @test Set(keys(oracle.prism_nodes)) == PRISM_PROPERTY_GAPS
-    for tag in sort!(collect(PRISM_PROPERTY_GAPS))
-        expected = EXPECTED_SPECS[tag]
-        nnodes, global_coordinates = oracle.prism_nodes[tag]
-        @test nnodes == expected.nnodes
-        coordinates = copy(ElementsUnderTest.lagrange_nodes(tag))
-        coordinates[3, :] .= (coordinates[3, :] .+ 1) ./ 2
-        @test length(global_coordinates) == length(coordinates)
-        @test isapprox(global_coordinates, vec(coordinates); atol=2e-8, rtol=2e-8)
-        properties=ElementsUnderTest.msh_properties(tag)
-        @test properties.num_nodes==nnodes
-        @test properties.local_node_coordinates==vec(
-            ElementsUnderTest.lagrange_nodes(tag))
-    end
-
-    @test ElementsUnderTest.msh_properties(140).name=="Trihedron"
-
-    for (tag,(name,dimension)) in expected_special_properties
-        tessella=ElementsUnderTest.msh_properties(tag)
-        @test (tessella.name,tessella.dim,tessella.order,tessella.num_nodes,
-               tessella.num_primary_nodes)==(name,dimension,1,0,0)
-        @test isempty(tessella.local_node_coordinates)
-    end
+if LIVE_GMSH_ELEMENTS
+    include("../integration/gmsh_elements.jl")
 end
 
 function mixed_io_fixture(; escaped_name::Bool=true)
@@ -706,279 +449,6 @@ function exhaustive_catalog_mesh(tags=keys(ElementsUnderTest.MSH_CATALOG))
         first_node += nlocal
     end
     return ElementsUnderTest.MixedMesh(coordinates, blocks)
-end
-
-function gmsh_check(path)
-    executable = Sys.which("gmsh")
-    executable === nothing && error("gmsh executable was not found")
-    output = IOBuffer()
-    process = run(pipeline(ignorestatus(
-        `$executable $path -check -parse_and_exit -v 5`),
-        stdout=output, stderr=output))
-    return success(process), String(take!(output))
-end
-
-function gmsh_rewrite(input,output;version::Float64,binary::Bool)
-    script = raw"""
-import gmsh
-import sys
-
-gmsh.initialize()
-gmsh.option.setNumber("General.Terminal", 0)
-gmsh.option.setNumber("Mesh.IgnorePeriodicity", 0)
-try:
-    gmsh.open(sys.argv[1])
-    if "Periodic" in gmsh.model.getAttributeNames():
-        gmsh.model.removeAttribute("Periodic")
-    gmsh.option.setNumber("Mesh.MshFileVersion", float(sys.argv[3]))
-    gmsh.option.setNumber("Mesh.Binary", int(sys.argv[4]))
-    gmsh.write(sys.argv[2])
-    print(gmsh.__version__)
-finally:
-    gmsh.finalize()
-"""
-    python,pythonpath=gmsh_python_environment()
-    command=Cmd([python,"-c",script,input,output,string(version),binary ? "1" : "0"])
-    isempty(pythonpath) || (command=addenv(command,"PYTHONPATH"=>pythonpath))
-    return strip(read(command,String))
-end
-
-function gmsh_element_summary_without_finalize(path;probe_tags=Int[])
-    # Gmsh 4.15.2 constructs type 69 correctly but crashes while destroying it.
-    # Exit the subprocess directly after the independent API has parsed and
-    # enumerated the mesh. This is a parser probe only: normal Gmsh-compatible
-    # output is rejected because a normal process lifecycle is unsafe.
-    script = raw"""
-import gmsh
-import os
-import sys
-
-gmsh.initialize()
-gmsh.option.setNumber("General.Terminal", 0)
-gmsh.logger.start()
-gmsh.open(sys.argv[1])
-node_tags, _, _ = gmsh.model.mesh.getNodes()
-types, element_blocks, _ = gmsh.model.mesh.getElements()
-counts = {int(t): len(tags) for t, tags in zip(types, element_blocks)}
-print("VERSION\t" + gmsh.__version__)
-print("NODES\t{}".format(len(node_tags)))
-print("ELEMENTS\t{}".format(sum(counts.values())))
-for element_type, count in sorted(counts.items()):
-    print("TYPE\t{}\t{}".format(element_type, count))
-for tag in (int(x) for x in sys.argv[2].split(",") if x):
-    element_type, nodes, _, _ = gmsh.model.mesh.getElement(tag)
-    print("PROBE\t{}\t{}\t{}".format(tag, element_type, len(nodes)))
-for message in gmsh.logger.get():
-    print("LOG\t" + message.replace("\t", " "))
-sys.stdout.flush()
-os._exit(0)
-"""
-    python,pythonpath=gmsh_python_environment()
-    probes=join(probe_tags,",")
-    command=Cmd([python,"-c",script,path,probes])
-    isempty(pythonpath) || (command=addenv(command,"PYTHONPATH"=>pythonpath))
-    version=""; nodes=0; elements=0; counts=Dict{Int,Int}()
-    probed=Dict{Int,Tuple{Int,Int}}(); messages=String[]
-    for line in eachline(IOBuffer(read(command,String)))
-        fields=split(line,'\t')
-        if fields[1]=="VERSION"
-            version=fields[2]
-        elseif fields[1]=="NODES"
-            nodes=parse(Int,fields[2])
-        elseif fields[1]=="ELEMENTS"
-            elements=parse(Int,fields[2])
-        elseif fields[1]=="TYPE"
-            counts[parse(Int,fields[2])]=parse(Int,fields[3])
-        elseif fields[1]=="PROBE"
-            probed[parse(Int,fields[2])]=(
-                parse(Int,fields[3]),parse(Int,fields[4]))
-        elseif fields[1]=="LOG"
-            push!(messages,fields[2])
-        else
-            error("unexpected Gmsh summary output: $line")
-        end
-    end
-    return (;version,nodes,elements,counts,probed,messages)
-end
-
-function gmsh_physical_element_counts(path)
-    script = raw"""
-import gmsh
-import sys
-
-gmsh.initialize()
-gmsh.option.setNumber("General.Terminal", 0)
-try:
-    gmsh.open(sys.argv[1])
-    print("VERSION\t" + gmsh.__version__)
-    for dim, physical in sorted(gmsh.model.getPhysicalGroups()):
-        counts = {}
-        for entity in gmsh.model.getEntitiesForPhysicalGroup(dim, physical):
-            types, tags, _ = gmsh.model.mesh.getElements(dim, entity)
-            for element_type, element_tags in zip(types, tags):
-                counts[int(element_type)] = counts.get(int(element_type), 0) + len(element_tags)
-        for element_type, count in sorted(counts.items()):
-            print("COUNT\t{}\t{}\t{}\t{}".format(
-                dim, physical, element_type, count))
-finally:
-    gmsh.finalize()
-"""
-    python, pythonpath = gmsh_python_environment()
-    command = Cmd([python, "-c", script, path])
-    isempty(pythonpath) || (command = addenv(command, "PYTHONPATH" => pythonpath))
-    version = ""
-    counts = Dict{NTuple{3,Int},Int}()
-    for line in eachline(IOBuffer(read(command, String)))
-        fields = split(line, '\t')
-        if fields[1] == "VERSION"
-            version = fields[2]
-        elseif fields[1] == "COUNT"
-            counts[(parse(Int, fields[2]), parse(Int, fields[3]),
-                    parse(Int, fields[4]))] = parse(Int, fields[5])
-        else
-            error("unexpected Gmsh MSH oracle output: $line")
-        end
-    end
-    return version, counts
-end
-
-function gmsh_physical_name(path, dimension, tag)
-    script = raw"""
-import gmsh
-import sys
-
-gmsh.initialize()
-gmsh.option.setNumber("General.Terminal", 0)
-try:
-    gmsh.open(sys.argv[1])
-    print(gmsh.__version__)
-    print(gmsh.model.getPhysicalName(int(sys.argv[2]), int(sys.argv[3])))
-finally:
-    gmsh.finalize()
-"""
-    python,pythonpath=gmsh_python_environment()
-    command=Cmd([python,"-c",script,path,string(dimension),string(tag)])
-    isempty(pythonpath) || (command=addenv(command,"PYTHONPATH"=>pythonpath))
-    # Windows CPython print() emits CRLF: normalize before splitting.
-    lines=split(chomp(replace(read(command,String),"\r\n"=>"\n")),'\n';
-                keepempty=true)
-    length(lines)==2 || error("unexpected Gmsh physical-name oracle output")
-    return lines[1],lines[2]
-end
-
-function gmsh_physical_entities(path)
-    script = raw"""
-import gmsh
-import sys
-
-gmsh.initialize()
-gmsh.option.setNumber("General.Terminal", 0)
-try:
-    gmsh.open(sys.argv[1])
-    print("VERSION\t" + gmsh.__version__)
-    for dim, physical in sorted(gmsh.model.getPhysicalGroups()):
-        entities = gmsh.model.getEntitiesForPhysicalGroup(dim, physical)
-        print("ENTITY\t{}\t{}\t{}".format(
-            dim, physical, ",".join(str(int(x)) for x in entities)))
-finally:
-    gmsh.finalize()
-"""
-    python,pythonpath=gmsh_python_environment()
-    command=Cmd([python,"-c",script,path])
-    isempty(pythonpath) || (command=addenv(command,"PYTHONPATH"=>pythonpath))
-    version=""; groups=Dict{Tuple{Int,Int},Vector{Int}}()
-    for line in eachline(IOBuffer(read(command,String)))
-        fields=split(line,'\t';keepempty=true)
-        if fields[1]=="VERSION"
-            version=fields[2]
-        elseif fields[1]=="ENTITY"
-            entities=isempty(fields[4]) ? Int[] : parse.(Int,split(fields[4],','))
-            groups[(parse(Int,fields[2]),parse(Int,fields[3]))]=entities
-        else
-            error("unexpected Gmsh physical-entity oracle output: $line")
-        end
-    end
-    return version,groups
-end
-
-function gmsh_external_tags(path)
-    script = raw"""
-import gmsh
-import sys
-
-gmsh.initialize()
-gmsh.option.setNumber("General.Terminal", 0)
-try:
-    gmsh.open(sys.argv[1])
-    nodes, _, _ = gmsh.model.mesh.getNodes()
-    _, element_blocks, _ = gmsh.model.mesh.getElements()
-    elements = [int(x) for block in element_blocks for x in block]
-    print("VERSION\t" + gmsh.__version__)
-    print("NODES\t" + ",".join(str(int(x)) for x in sorted(nodes)))
-    print("ELEMENTS\t" + ",".join(str(x) for x in sorted(elements)))
-finally:
-    gmsh.finalize()
-"""
-    python,pythonpath=gmsh_python_environment()
-    command=Cmd([python,"-c",script,path])
-    isempty(pythonpath) || (command=addenv(command,"PYTHONPATH"=>pythonpath))
-    lines=collect(eachline(IOBuffer(read(command,String))))
-    length(lines)==3 || error("unexpected Gmsh external-tag oracle output")
-    parse_tags(line)=begin
-        fields=split(line,'\t';keepempty=true)
-        isempty(fields[2]) ? Int[] : parse.(Int,split(fields[2],','))
-    end
-    return split(lines[1],'\t')[2],parse_tags(lines[2]),parse_tags(lines[3])
-end
-
-function write_gmsh_reference_mesh(directory)
-    script = raw"""
-import gmsh
-import os
-import sys
-
-gmsh.initialize()
-gmsh.option.setNumber("General.Terminal", 0)
-try:
-    gmsh.model.add("mixed_reference")
-    cases = [
-        (1, 11, 6, 1, [101, 305],
-         [0, 0, 0, 1, 0, 0]),
-        (2, 22, 5, 2, [701, 702, 999],
-         [3, 0, 0, 4, 0, 0, 3, 1, 0]),
-        (3, 33, 7, 4, [1201, 1202, 1203, 1400],
-         [6, 0, 0, 7, 0, 0, 6, 1, 0, 6, 0, 1]),
-    ]
-    for dim, entity, physical, element_type, nodes, coordinates in cases:
-        gmsh.model.addDiscreteEntity(dim, entity)
-        gmsh.model.mesh.addNodes(dim, entity, nodes, coordinates)
-        gmsh.model.mesh.addElementsByType(
-            entity, element_type, [2000 + entity], nodes)
-        gmsh.model.addPhysicalGroup(dim, [entity], physical)
-        gmsh.model.setPhysicalName(dim, physical, "group {}".format(physical))
-    for binary in (0, 1):
-        gmsh.option.setNumber("Mesh.Binary", binary)
-        for version in (2.2, 4.1):
-            gmsh.option.setNumber("Mesh.MshFileVersion", version)
-            suffix = "-binary" if binary else ""
-            gmsh.write(os.path.join(
-                sys.argv[1], "gmsh-reference-{}{}.msh".format(version, suffix)))
-    gmsh.clear()
-    gmsh.model.add("empty_reference")
-    gmsh.option.setNumber("Mesh.MshFileVersion", 4.1)
-    for binary in (0, 1):
-        gmsh.option.setNumber("Mesh.Binary", binary)
-        suffix = "-binary" if binary else ""
-        gmsh.write(os.path.join(
-            sys.argv[1], "gmsh-empty-4.1{}.msh".format(suffix)))
-    print(gmsh.__version__)
-finally:
-    gmsh.finalize()
-"""
-    python,pythonpath=gmsh_python_environment()
-    command=Cmd([python,"-c",script,directory])
-    isempty(pythonpath) || (command=addenv(command,"PYTHONPATH"=>pythonpath))
-    return strip(read(command,String))
 end
 
 @testset "MixedMesh structure, CRC, and simplex conversion" begin
@@ -1341,22 +811,24 @@ end
         @test back.physical_names==mesh.physical_names
         @test ElementsUnderTest.validate(back).ok
         @test legacy_crc(back).sha==expected_crc
-        ok,output=gmsh_check(path)
-        @test ok
-        @test !occursin("Error",output)
-        @test occursin("12 nodes",output)
-        @test occursin("5 elements",output)
-        oracle_version,counts=gmsh_physical_element_counts(path)
-        @test oracle_version=="4.15.2"
-        @test counts==expected_counts
-        if version==4.1
-            rewritten=joinpath(directory,"mixed-rewritten-$mode.msh")
-            @test gmsh_rewrite(
-                path,rewritten;version=4.1,binary=binary)=="4.15.2"
-            rewritten_mesh=ElementsUnderTest.read_mixed_msh(rewritten)
-            @test ElementsUnderTest.validate(rewritten_mesh).ok
-            @test legacy_crc(rewritten_mesh).sha==expected_crc
-            @test rewritten_mesh.physical_names==mesh.physical_names
+        if LIVE_GMSH_ELEMENTS
+            ok,output=gmsh_check(path)
+            @test ok
+            @test !occursin("Error",output)
+            @test occursin("12 nodes",output)
+            @test occursin("5 elements",output)
+            oracle_version,counts=gmsh_physical_element_counts(path)
+            @test oracle_version=="4.15.2"
+            @test counts==expected_counts
+            if version==4.1
+                rewritten=joinpath(directory,"mixed-rewritten-$mode.msh")
+                @test gmsh_rewrite(
+                    path,rewritten;version=4.1,binary=binary)=="4.15.2"
+                rewritten_mesh=ElementsUnderTest.read_mixed_msh(rewritten)
+                @test ElementsUnderTest.validate(rewritten_mesh).ok
+                @test legacy_crc(rewritten_mesh).sha==expected_crc
+                @test rewritten_mesh.physical_names==mesh.physical_names
+            end
         end
     end
 
@@ -1385,9 +857,11 @@ end
             path,literal;version,binary)
         @test ElementsUnderTest.read_mixed_msh(path).physical_names==
               literal_names
-        @test gmsh_physical_name(path,2,5)==
-              ("4.15.2",raw"C:\new\tab\mesh")
-        @test gmsh_physical_name(path,1,6)==("4.15.2","wire\tA")
+        if LIVE_GMSH_ELEMENTS
+            @test gmsh_physical_name(path,2,5)==
+                  ("4.15.2",raw"C:\new\tab\mesh")
+            @test gmsh_physical_name(path,1,6)==("4.15.2","wire\tA")
+        end
     end
     for bad_name in ("line\nbreak","line\rbreak")
         bad_names=copy(mesh.physical_names);bad_names[(2,5)]=bad_name
@@ -1421,59 +895,63 @@ end
         @test legacy_crc(back).sha==
               ElementsUnderTest.mixed_crc(empty).sha
         @test back.physical_names==empty.physical_names
-        ok,output=gmsh_check(path)
-        @test ok
-        @test !occursin("Error",output)
+        if LIVE_GMSH_ELEMENTS
+            ok,output=gmsh_check(path)
+            @test ok
+            @test !occursin("Error",output)
+        end
     end
 
-    @test write_gmsh_reference_mesh(directory)=="4.15.2"
-    gmsh_reference_crc=nothing
-    gmsh_reference_v4_crc=nothing
-    for version in (2.2,4.1), binary in (false,true)
-        suffix=binary ? "-binary" : ""
-        path=joinpath(directory,"gmsh-reference-$version$suffix.msh")
-        reference=ElementsUnderTest.read_mixed_msh(path)
-        @test [(block.msh,size(block.nodes,2),block.tags) for block in reference.blocks]==[
-            (1,1,Int32[6]),(2,1,Int32[5]),(4,1,Int32[7])]
-        @test reference.physical_names==Dict(
-            (1,6)=>"group 6",(2,5)=>"group 5",(3,7)=>"group 7")
-        crc=legacy_crc(reference).sha
-        if gmsh_reference_crc===nothing
-            gmsh_reference_crc=crc
-        else
-            @test crc==gmsh_reference_crc
-        end
-        if version==4.1
-            full_crc=ElementsUnderTest.mixed_crc(reference).sha
-            if gmsh_reference_v4_crc===nothing
-                gmsh_reference_v4_crc=full_crc
+    if LIVE_GMSH_ELEMENTS
+        @test write_gmsh_reference_mesh(directory)=="4.15.2"
+        gmsh_reference_crc=nothing
+        gmsh_reference_v4_crc=nothing
+        for version in (2.2,4.1), binary in (false,true)
+            suffix=binary ? "-binary" : ""
+            path=joinpath(directory,"gmsh-reference-$version$suffix.msh")
+            reference=ElementsUnderTest.read_mixed_msh(path)
+            @test [(block.msh,size(block.nodes,2),block.tags) for block in reference.blocks]==[
+                (1,1,Int32[6]),(2,1,Int32[5]),(4,1,Int32[7])]
+            @test reference.physical_names==Dict(
+                (1,6)=>"group 6",(2,5)=>"group 5",(3,7)=>"group 7")
+            crc=legacy_crc(reference).sha
+            if gmsh_reference_crc===nothing
+                gmsh_reference_crc=crc
             else
-                @test full_crc==gmsh_reference_v4_crc
+                @test crc==gmsh_reference_crc
             end
-            @test reference.entity_data.external_node_tags==
-                  UInt64[101,305,701,702,999,1201,1202,1203,1400]
-            @test reference.entity_data.external_element_tags==
-                  [UInt64[2011],UInt64[2022],UInt64[2033]]
+            if version==4.1
+                full_crc=ElementsUnderTest.mixed_crc(reference).sha
+                if gmsh_reference_v4_crc===nothing
+                    gmsh_reference_v4_crc=full_crc
+                else
+                    @test full_crc==gmsh_reference_v4_crc
+                end
+                @test reference.entity_data.external_node_tags==
+                      UInt64[101,305,701,702,999,1201,1202,1203,1400]
+                @test reference.entity_data.external_element_tags==
+                      [UInt64[2011],UInt64[2022],UInt64[2033]]
+            end
+            ok,output=gmsh_check(path)
+            @test ok
+            @test !occursin("Error",output)
         end
-        ok,output=gmsh_check(path)
-        @test ok
-        @test !occursin("Error",output)
-    end
-    @test gmsh_reference_crc==
-          "bce5e5f31440ecf9b0765e116210b6584080663061be00482505d8b658341cf9"
-    @test gmsh_reference_v4_crc!==nothing
-    for binary in (false,true)
-        suffix=binary ? "-binary" : ""
-        path=joinpath(directory,"gmsh-empty-4.1$suffix.msh")
-        reference=ElementsUnderTest.read_mixed_msh(path)
-        @test size(reference.coords)==(3,0)
-        @test isempty(reference.blocks)
-        @test reference.entity_data!==nothing
-        @test isempty(reference.entity_data.entities)
-        @test ElementsUnderTest.validate(reference).ok
-        ok,output=gmsh_check(path)
-        @test ok
-        @test !occursin("Error",output)
+        @test gmsh_reference_crc==
+              "bce5e5f31440ecf9b0765e116210b6584080663061be00482505d8b658341cf9"
+        @test gmsh_reference_v4_crc!==nothing
+        for binary in (false,true)
+            suffix=binary ? "-binary" : ""
+            path=joinpath(directory,"gmsh-empty-4.1$suffix.msh")
+            reference=ElementsUnderTest.read_mixed_msh(path)
+            @test size(reference.coords)==(3,0)
+            @test isempty(reference.blocks)
+            @test reference.entity_data!==nothing
+            @test isempty(reference.entity_data.entities)
+            @test ElementsUnderTest.validate(reference).ok
+            ok,output=gmsh_check(path)
+            @test ok
+            @test !occursin("Error",output)
+        end
     end
 end
 
@@ -1493,18 +971,20 @@ end
     @test legacy_crc(back).sha==expected_crc
     @test Set(block.msh for block in back.blocks)==
           Set([1,2,4,34,35,67,68,69,70,133,134,135,136])
-    summary=gmsh_element_summary_without_finalize(
-        ascii;probe_tags=[10,13,16])
-    @test summary.version=="4.15.2"
-    @test summary.nodes==7
-    @test summary.elements==10
-    @test summary.counts==Dict(
-        1=>1,2=>1,4=>1,67=>1,68=>1,
-        70=>1,133=>1,134=>1,135=>1,136=>1)
-    @test summary.probed==Dict(10=>(34,4),13=>(35,5),16=>(69,4))
-    @test "Info: 8 nodes" in summary.messages
-    @test "Info: 16 elements" in summary.messages
-    @test any(message->endswith(message,"Done reading '$ascii'"),summary.messages)
+    if LIVE_GMSH_ELEMENTS
+        summary=gmsh_element_summary_without_finalize(
+            ascii;probe_tags=[10,13,16])
+        @test summary.version=="4.15.2"
+        @test summary.nodes==7
+        @test summary.elements==10
+        @test summary.counts==Dict(
+            1=>1,2=>1,4=>1,67=>1,68=>1,
+            70=>1,133=>1,134=>1,135=>1,136=>1)
+        @test summary.probed==Dict(10=>(34,4),13=>(35,5),16=>(69,4))
+        @test "Info: 8 nodes" in summary.messages
+        @test "Info: 16 elements" in summary.messages
+        @test any(message->endswith(message,"Done reading '$ascii'"),summary.messages)
+    end
 
     binary_mesh=special_v2_binary_fixture()
     binary_crc="4ef8de3b81b4449aa1b3efc3905f4418e00b5ac96ffd609e6eef2957b1156b68"
@@ -1516,11 +996,13 @@ end
     @test legacy_crc(binary_back).sha==binary_crc
     @test binary_back.blocks[7].parent_refs==
           [ElementsUnderTest.ElementRef(1,1)]
-    ok,output=gmsh_check(binary)
-    @test ok
-    @test !occursin("Error",output)
-    @test occursin("8 nodes",output)
-    @test occursin("13 elements",output)
+    if LIVE_GMSH_ELEMENTS
+        ok,output=gmsh_check(binary)
+        @test ok
+        @test !occursin("Error",output)
+        @test occursin("8 nodes",output)
+        @test occursin("13 elements",output)
+    end
 
     # Gmsh itself independently reopens and rewrites representative variable,
     # parent-linked and domain-linked MSH2 records. Polygon-border type 69 has
@@ -1560,37 +1042,41 @@ end
         source=joinpath(directory,"gmsh-$name-source.msh")
         rewritten=joinpath(directory,"gmsh-$name-rewritten.msh")
         ElementsUnderTest.write_mixed_msh(source,mesh;version=2.2)
-        @test gmsh_rewrite(
-            source,rewritten;version=2.2,binary=false)=="4.15.2"
-        ok,output=gmsh_check(rewritten)
-        @test ok
-        @test !occursin("Error",output)
-        rewritten_mesh=ElementsUnderTest.read_mixed_msh(rewritten)
-        @test ElementsUnderTest.validate(rewritten_mesh).ok
-        special=only(filter(block->block.msh==special_type,
-                            rewritten_mesh.blocks))
-        @test length(special.connectivity)==arity
-        if special_type in (34,35,134)
-            @test special.parent_refs==[ElementsUnderTest.ElementRef(1,1)]
-        else
-            @test special.domain_refs[:,1]==[
-                ElementsUnderTest.ElementRef(1,1),
-                ElementsUnderTest.ElementRef(1,2)]
+        if LIVE_GMSH_ELEMENTS
+            @test gmsh_rewrite(
+                source,rewritten;version=2.2,binary=false)=="4.15.2"
+            ok,output=gmsh_check(rewritten)
+            @test ok
+            @test !occursin("Error",output)
+            rewritten_mesh=ElementsUnderTest.read_mixed_msh(rewritten)
+            @test ElementsUnderTest.validate(rewritten_mesh).ok
+            special=only(filter(block->block.msh==special_type,
+                                rewritten_mesh.blocks))
+            @test length(special.connectivity)==arity
+            if special_type in (34,35,134)
+                @test special.parent_refs==[ElementsUnderTest.ElementRef(1,1)]
+            else
+                @test special.domain_refs[:,1]==[
+                    ElementsUnderTest.ElementRef(1,1),
+                    ElementsUnderTest.ElementRef(1,2)]
+            end
+            @test Set(Tuple(column) for column in eachcol(rewritten_mesh.coords))==
+                  Set(Tuple(column) for column in eachcol(mesh.coords))
+            @test legacy_crc(rewritten_mesh).sha==
+                  ElementsUnderTest.mixed_crc(mesh).sha
         end
-        @test Set(Tuple(column) for column in eachcol(rewritten_mesh.coords))==
-              Set(Tuple(column) for column in eachcol(mesh.coords))
-        @test legacy_crc(rewritten_mesh).sha==
-              ElementsUnderTest.mixed_crc(mesh).sha
     end
     for binary_output in (false,true)
         source=joinpath(directory,"gmsh-sub-source-$binary_output.msh")
         rewritten=joinpath(directory,"gmsh-sub-rewritten-$binary_output.msh")
         ElementsUnderTest.write_mixed_msh(source,subelement;version=2.2)
-        @test gmsh_rewrite(source,rewritten;
-                           version=2.2,binary=binary_output)=="4.15.2"
-        @test legacy_crc(
-            ElementsUnderTest.read_mixed_msh(rewritten)).sha==
-              ElementsUnderTest.mixed_crc(subelement).sha
+        if LIVE_GMSH_ELEMENTS
+            @test gmsh_rewrite(source,rewritten;
+                               version=2.2,binary=binary_output)=="4.15.2"
+            @test legacy_crc(
+                ElementsUnderTest.read_mixed_msh(rewritten)).sha==
+                  ElementsUnderTest.mixed_crc(subelement).sha
+        end
     end
 
     # Pinned Gmsh 4.15.2 preserves distinct parent links when reading Tessella's
@@ -1613,18 +1099,20 @@ end
     @test parent_source_back.blocks[2].parent_refs==[
         ElementsUnderTest.ElementRef(1,1),
         ElementsUnderTest.ElementRef(1,2)]
-    parent_ascii=joinpath(directory,"distinct-parent-gmsh-ascii.msh")
-    @test gmsh_rewrite(parent_source,parent_ascii;
-                       version=2.2,binary=false)=="4.15.2"
-    @test ElementsUnderTest.read_mixed_msh(parent_ascii).blocks[2].parent_refs==[
-        ElementsUnderTest.ElementRef(1,1),
-        ElementsUnderTest.ElementRef(1,2)]
-    parent_binary=joinpath(directory,"distinct-parent-gmsh-binary.msh")
-    @test gmsh_rewrite(parent_source,parent_binary;
-                       version=2.2,binary=true)=="4.15.2"
-    @test ElementsUnderTest.read_mixed_msh(parent_binary).blocks[2].parent_refs==[
-        ElementsUnderTest.ElementRef(1,1),
-        ElementsUnderTest.ElementRef(1,1)]
+    if LIVE_GMSH_ELEMENTS
+        parent_ascii=joinpath(directory,"distinct-parent-gmsh-ascii.msh")
+        @test gmsh_rewrite(parent_source,parent_ascii;
+                           version=2.2,binary=false)=="4.15.2"
+        @test ElementsUnderTest.read_mixed_msh(parent_ascii).blocks[2].parent_refs==[
+            ElementsUnderTest.ElementRef(1,1),
+            ElementsUnderTest.ElementRef(1,2)]
+        parent_binary=joinpath(directory,"distinct-parent-gmsh-binary.msh")
+        @test gmsh_rewrite(parent_source,parent_binary;
+                           version=2.2,binary=true)=="4.15.2"
+        @test ElementsUnderTest.read_mixed_msh(parent_binary).blocks[2].parent_refs==[
+            ElementsUnderTest.ElementRef(1,1),
+            ElementsUnderTest.ElementRef(1,1)]
+    end
 
     v4_raw=special_v4_fixture()
     @test ElementsUnderTest.mixed_crc(v4_raw).sha==
@@ -1677,17 +1165,19 @@ end
     neutral_crc=ElementsUnderTest.mixed_crc(neutral_v4).sha
     neutral_source=joinpath(directory,"gmsh-neutral-v4-source.msh")
     ElementsUnderTest.write_mixed_msh(neutral_source,neutral_v4;version=4.1)
-    for binary_output in (false,true)
-        mode=binary_output ? "binary" : "ascii"
-        rewritten=joinpath(directory,"gmsh-neutral-v4-$mode.msh")
-        @test gmsh_rewrite(neutral_source,rewritten;
-                           version=4.1,binary=binary_output)=="4.15.2"
-        rewritten_mesh=ElementsUnderTest.read_mixed_msh(rewritten)
-        @test ElementsUnderTest.validate(rewritten_mesh).ok
-        @test legacy_crc(rewritten_mesh).sha==neutral_crc
-        ok,output=gmsh_check(rewritten)
-        @test ok
-        @test !occursin("Error",output)
+    if LIVE_GMSH_ELEMENTS
+        for binary_output in (false,true)
+            mode=binary_output ? "binary" : "ascii"
+            rewritten=joinpath(directory,"gmsh-neutral-v4-$mode.msh")
+            @test gmsh_rewrite(neutral_source,rewritten;
+                               version=4.1,binary=binary_output)=="4.15.2"
+            rewritten_mesh=ElementsUnderTest.read_mixed_msh(rewritten)
+            @test ElementsUnderTest.validate(rewritten_mesh).ok
+            @test legacy_crc(rewritten_mesh).sha==neutral_crc
+            ok,output=gmsh_check(rewritten)
+            @test ok
+            @test !occursin("Error",output)
+        end
     end
 
 
@@ -1698,21 +1188,23 @@ end
     classified_source=joinpath(directory,"gmsh-classified-v4-source.msh")
     ElementsUnderTest.write_mixed_msh(
         classified_source,classified_v4;version=4.1)
-    for binary_output in (false,true)
-        mode=binary_output ? "binary" : "ascii"
-        rewritten=joinpath(directory,"gmsh-classified-v4-$mode.msh")
-        @test gmsh_rewrite(classified_source,rewritten;
-                           version=4.1,binary=binary_output)=="4.15.2"
-        rewritten_mesh=ElementsUnderTest.read_mixed_msh(rewritten)
-        @test ElementsUnderTest.validate(rewritten_mesh).ok
-        @test ElementsUnderTest.mixed_crc(rewritten_mesh).sha==classified_crc
-        @test rewritten_mesh.physical_names==classified_v4.physical_names
-        @test rewritten_mesh.entity_data.external_node_tags==UInt64.(101:117)
-        @test sort!(reduce(vcat,rewritten_mesh.entity_data.external_element_tags))==
-              UInt64.(201:207)
-        ok,output=gmsh_check(rewritten)
-        @test ok
-        @test !occursin("Error",output)
+    if LIVE_GMSH_ELEMENTS
+        for binary_output in (false,true)
+            mode=binary_output ? "binary" : "ascii"
+            rewritten=joinpath(directory,"gmsh-classified-v4-$mode.msh")
+            @test gmsh_rewrite(classified_source,rewritten;
+                               version=4.1,binary=binary_output)=="4.15.2"
+            rewritten_mesh=ElementsUnderTest.read_mixed_msh(rewritten)
+            @test ElementsUnderTest.validate(rewritten_mesh).ok
+            @test ElementsUnderTest.mixed_crc(rewritten_mesh).sha==classified_crc
+            @test rewritten_mesh.physical_names==classified_v4.physical_names
+            @test rewritten_mesh.entity_data.external_node_tags==UInt64.(101:117)
+            @test sort!(reduce(vcat,rewritten_mesh.entity_data.external_element_tags))==
+                  UInt64.(201:207)
+            ok,output=gmsh_check(rewritten)
+            @test ok
+            @test !occursin("Error",output)
+        end
     end
 
     atomic=joinpath(directory,"special-atomic.msh")
@@ -1784,9 +1276,11 @@ end
         @test tri.connectivity==Int32[1,2,3,4]
         @test tri.offsets==Int32[1,5]
         @test all(ElementsUnderTest._missing_ref,tri.parent_refs)
-        ok,output=gmsh_check(path)
-        @test !ok
-        @test occursin("Unknown type of element",output)
+        if LIVE_GMSH_ELEMENTS
+            ok,output=gmsh_check(path)
+            @test !ok
+            @test occursin("Unknown type of element",output)
+        end
     end
 end
 
@@ -1901,24 +1395,28 @@ end
     @test data.block_entities==[Int32[11,22]]
     @test data.external_element_tags==[[101,202]]
 
-    input_ok,input_output=gmsh_check(input)
-    @test input_ok
-    @test !occursin("Error",input_output)
+    if LIVE_GMSH_ELEMENTS
+        input_ok,input_output=gmsh_check(input)
+        @test input_ok
+        @test !occursin("Error",input_output)
+    end
     output=joinpath(directory,"entity-output.msh")
     ElementsUnderTest.write_mixed_msh(output,mesh;version=4.1)
-    output_ok,output_text=gmsh_check(output)
-    @test output_ok
-    @test !occursin("Error",output_text)
-    version,physical_entities=gmsh_physical_entities(output)
-    @test version=="4.15.2"
-    @test physical_entities==Dict((1,7)=>[11,22],(1,8)=>[11])
-    oracle_version,physical_counts=gmsh_physical_element_counts(output)
-    @test oracle_version=="4.15.2"
-    @test physical_counts==Dict((1,7,1)=>2,(1,8,1)=>1)
-    external_version,external_nodes,external_elements=gmsh_external_tags(output)
-    @test external_version=="4.15.2"
-    @test external_nodes==[10,20,30]
-    @test external_elements==[101,202]
+    if LIVE_GMSH_ELEMENTS
+        output_ok,output_text=gmsh_check(output)
+        @test output_ok
+        @test !occursin("Error",output_text)
+        version,physical_entities=gmsh_physical_entities(output)
+        @test version=="4.15.2"
+        @test physical_entities==Dict((1,7)=>[11,22],(1,8)=>[11])
+        oracle_version,physical_counts=gmsh_physical_element_counts(output)
+        @test oracle_version=="4.15.2"
+        @test physical_counts==Dict((1,7,1)=>2,(1,8,1)=>1)
+        external_version,external_nodes,external_elements=gmsh_external_tags(output)
+        @test external_version=="4.15.2"
+        @test external_nodes==[10,20,30]
+        @test external_elements==[101,202]
+    end
 
     roundtrip=ElementsUnderTest.read_mixed_msh(output)
     @test roundtrip.entity_data.external_node_tags==[10,20,30]
@@ -1942,17 +1440,19 @@ end
     @test binary_roundtrip.entity_data.block_entities==[Int32[11,22]]
     @test binary_roundtrip.entity_data.entities[(1,11)].physical_tags==Int32[7,8]
     @test binary_roundtrip.entity_data.entities[(1,11)].boundaries==Int32[1,-2]
-    binary_ok,binary_text=gmsh_check(binary_output)
-    @test binary_ok
-    @test !occursin("Error",binary_text)
-    binary_version,binary_entities=gmsh_physical_entities(binary_output)
-    @test binary_version=="4.15.2"
-    @test binary_entities==Dict((1,7)=>[11,22],(1,8)=>[11])
-    binary_external_version,binary_nodes,binary_elements=
-        gmsh_external_tags(binary_output)
-    @test binary_external_version=="4.15.2"
-    @test binary_nodes==[10,20,30]
-    @test binary_elements==[101,202]
+    if LIVE_GMSH_ELEMENTS
+        binary_ok,binary_text=gmsh_check(binary_output)
+        @test binary_ok
+        @test !occursin("Error",binary_text)
+        binary_version,binary_entities=gmsh_physical_entities(binary_output)
+        @test binary_version=="4.15.2"
+        @test binary_entities==Dict((1,7)=>[11,22],(1,8)=>[11])
+        binary_external_version,binary_nodes,binary_elements=
+            gmsh_external_tags(binary_output)
+        @test binary_external_version=="4.15.2"
+        @test binary_nodes==[10,20,30]
+        @test binary_elements==[101,202]
+    end
 
     function rebuild(;entities=data.entities,node_entities=data.node_entities,
                      node_parametric=data.node_parametric,
@@ -2009,9 +1509,11 @@ end
     ElementsUnderTest.write_mixed_msh(duplicate_path,duplicate_membership;version=4.1)
     duplicate_back=ElementsUnderTest.read_mixed_msh(duplicate_path)
     @test duplicate_back.entity_data.entities[(1,11)].physical_tags==Int32[7,8,7]
-    duplicate_ok,duplicate_output=gmsh_check(duplicate_path)
-    @test duplicate_ok
-    @test !occursin("Error",duplicate_output)
+    if LIVE_GMSH_ELEMENTS
+        duplicate_ok,duplicate_output=gmsh_check(duplicate_path)
+        @test duplicate_ok
+        @test !occursin("Error",duplicate_output)
+    end
 
     point=data.entities[(0,1)]
     @test_throws ArgumentError ElementsUnderTest.MixedEntity(
@@ -2088,9 +1590,11 @@ end
         @test reread.entity_data.entities[(2,1)].boundaries==Int32[1,2,3,4]
         @test reread.entity_data.entities[(2,1)].embedded_curves==Int32[5]
         @test ElementsUnderTest.mixed_crc(reread)==crc
-        ok,gmsh_output=gmsh_check(output)
-        @test ok
-        @test !occursin("Error",gmsh_output)
+        if LIVE_GMSH_ELEMENTS
+            ok,gmsh_output=gmsh_check(output)
+            @test ok
+            @test !occursin("Error",gmsh_output)
+        end
     end
     @test occursin(" 5 1 2 3 4 10\n",read(
         joinpath(directory,"embedded-entity-false.msh"),String))
@@ -2175,9 +1679,11 @@ end
         @test reread.entity_data.entities[(1,8)].physical_tags==Int32[7]
         @test reread.physical_names==Dict((1,7)=>"wire")
         @test legacy_crc(reread).sha==legacy_crc(mesh).sha
-        ok,output=gmsh_check(converted)
-        @test ok
-        @test !occursin("Error",output)
+        if LIVE_GMSH_ELEMENTS
+            ok,output=gmsh_check(converted)
+            @test ok
+            @test !occursin("Error",output)
+        end
     end
 
     cases=ElementsUnderTest.MixedMesh[
@@ -2270,13 +1776,15 @@ end
         repeated_path;max_elements=1)
     @test_throws ArgumentError ElementsUnderTest.read_mixed_msh(
         repeated_path;max_blocks=2)
-    ok,output=gmsh_check(repeated_path)
-    @test ok
-    @test !occursin("Error",output)
-    version,nodes,elements=gmsh_external_tags(repeated_path)
-    @test version=="4.15.2"
-    @test nodes==[10,20,30]
-    @test elements==[101,202]
+    if LIVE_GMSH_ELEMENTS
+        ok,output=gmsh_check(repeated_path)
+        @test ok
+        @test !occursin("Error",output)
+        version,nodes,elements=gmsh_external_tags(repeated_path)
+        @test version=="4.15.2"
+        @test nodes==[10,20,30]
+        @test elements==[101,202]
+    end
 
     canonical_path=joinpath(directory,"canonical-v4-sections.msh")
     ElementsUnderTest.write_mixed_msh(canonical_path,mesh;version=4.1)
@@ -2287,9 +1795,11 @@ end
     @test ElementsUnderTest.mixed_crc(
         ElementsUnderTest.read_mixed_msh(canonical_path)).sha==
         ElementsUnderTest.mixed_crc(mesh).sha
-    ok,output=gmsh_check(canonical_path)
-    @test ok
-    @test !occursin("Error",output)
+    if LIVE_GMSH_ELEMENTS
+        ok,output=gmsh_check(canonical_path)
+        @test ok
+        @test !occursin("Error",output)
+    end
 
     packed_entities="""
     \$MeshFormat
@@ -2325,13 +1835,15 @@ end
     @test packed_mesh.entity_data.external_node_tags==UInt64[10,20]
     @test_throws ArgumentError ElementsUnderTest.read_mixed_msh(
         packed_entities_path;max_entities=1)
-    ok,output=gmsh_check(packed_entities_path)
-    @test ok
-    @test !occursin("Error",output)
-    version,nodes,elements=gmsh_external_tags(packed_entities_path)
-    @test version=="4.15.2"
-    @test nodes==[10,20]
-    @test isempty(elements)
+    if LIVE_GMSH_ELEMENTS
+        ok,output=gmsh_check(packed_entities_path)
+        @test ok
+        @test !occursin("Error",output)
+        version,nodes,elements=gmsh_external_tags(packed_entities_path)
+        @test version=="4.15.2"
+        @test nodes==[10,20]
+        @test isempty(elements)
+    end
 
     high_node=UInt64(typemax(Int))+one(UInt64)
     high_element=high_node+one(UInt64)
@@ -2376,10 +1888,12 @@ end
         push!(full_width_outputs,output_path)
     end
     for path in (full_width_path,full_width_outputs...)
-        ok,output=gmsh_check(path)
-        @test ok
-        @test !occursin("Error",output)
-        @test occursin("1 node",output) && occursin("1 element",output)
+        if LIVE_GMSH_ELEMENTS
+            ok,output=gmsh_check(path)
+            @test ok
+            @test !occursin("Error",output)
+            @test occursin("1 node",output) && occursin("1 element",output)
+        end
     end
     @test_throws ArgumentError ElementsUnderTest.MixedEntityData(
         Dict{Tuple{Int,Int},ElementsUnderTest.MixedEntity}();
@@ -2419,10 +1933,12 @@ end
         path=joinpath(directory,"gmsh-compatible-types-$version-$binary.msh")
         ElementsUnderTest.write_mixed_msh(
             path,compatible;version=version,binary=binary)
-        ok,output=gmsh_check(path)
-        @test ok
-        @test !occursin("Error",output)
-        @test occursin("$expected_count elements",output)
+        if LIVE_GMSH_ELEMENTS
+            ok,output=gmsh_check(path)
+            @test ok
+            @test !occursin("Error",output)
+            @test occursin("$expected_count elements",output)
+        end
     end
 end
 
@@ -2513,9 +2029,11 @@ end
     @test packed.blocks[1].nodes[:,1]==Int32[3,1,2]
     @test packed.blocks[1].tags==Int32[5]
     @test packed.physical_names==Dict((2,5)=>"surface")
-    ok,output=gmsh_check(path)
-    @test ok
-    @test !occursin("Error",output)
+    if LIVE_GMSH_ELEMENTS
+        ok,output=gmsh_check(path)
+        @test ok
+        @test !occursin("Error",output)
+    end
 
     repeated_names="""
     \$MeshFormat
@@ -2539,11 +2057,13 @@ end
           Dict((1,3)=>"curve",(2,5)=>"surface")
     @test_throws ArgumentError ElementsUnderTest.read_mixed_msh(
         path;max_physical_names=2)
-    ok,output=gmsh_check(path)
-    @test ok
-    @test !occursin("Error",output)
-    @test gmsh_physical_name(path,1,3)==("4.15.2","curve")
-    @test gmsh_physical_name(path,2,5)==("4.15.2","surface")
+    if LIVE_GMSH_ELEMENTS
+        ok,output=gmsh_check(path)
+        @test ok
+        @test !occursin("Error",output)
+        @test gmsh_physical_name(path,1,3)==("4.15.2","curve")
+        @test gmsh_physical_name(path,2,5)==("4.15.2","surface")
+    end
 
     conflicting_names=replace(repeated_names,"1 3 \"curve\"\n2 5"=>
                                               "1 3 \"other\"\n2 5")
@@ -2566,7 +2086,9 @@ end
     path=joinpath(directory,"literal-backslash.msh"); write(path,literal_backslash)
     @test ElementsUnderTest.read_mixed_msh(path).physical_names[(1,3)]==
           raw"C:\new\tab\mesh"
-    @test gmsh_physical_name(path,1,3)==("4.15.2",raw"C:\new\tab\mesh")
+    if LIVE_GMSH_ELEMENTS
+        @test gmsh_physical_name(path,1,3)==("4.15.2",raw"C:\new\tab\mesh")
+    end
     @test ElementsUnderTest.read_mixed_msh(
         path;tessella_extensions=true).physical_names[(1,3)]==
           "C:\n"*"ew\t"*"ab\\mesh"
@@ -2599,17 +2121,21 @@ end
     @test isempty(implicit_mesh.entity_data.entities)
     @test implicit_mesh.entity_data.node_entities==fill((3,Int32(42)),4)
     @test implicit_mesh.entity_data.block_entities==[Int32[42]]
-    ok,output=gmsh_check(path)
-    @test ok
-    @test !occursin("Error",output)
+    if LIVE_GMSH_ELEMENTS
+        ok,output=gmsh_check(path)
+        @test ok
+        @test !occursin("Error",output)
+    end
     implicit_output=joinpath(directory,"implicit-entity-output.msh")
     ElementsUnderTest.write_mixed_msh(implicit_output,implicit_mesh;version=4.1)
     implicit_roundtrip=ElementsUnderTest.read_mixed_msh(implicit_output)
     @test ElementsUnderTest.mixed_crc(implicit_roundtrip).sha==
           ElementsUnderTest.mixed_crc(implicit_mesh).sha
-    ok,output=gmsh_check(implicit_output)
-    @test ok
-    @test !occursin("Error",output)
+    if LIVE_GMSH_ELEMENTS
+        ok,output=gmsh_check(implicit_output)
+        @test ok
+        @test !occursin("Error",output)
+    end
     parametric_nodes="""
     \$MeshFormat
     4.1 0 8
@@ -2646,9 +2172,11 @@ end
     @test parametric_roundtrip.entity_data.node_parametric==[Float64[0],Float64[1]]
     @test ElementsUnderTest.mixed_crc(parametric_roundtrip).sha==
           ElementsUnderTest.mixed_crc(parametric_mesh).sha
-    ok,output=gmsh_check(parametric_output)
-    @test ok
-    @test !occursin("Error",output)
+    if LIVE_GMSH_ELEMENTS
+        ok,output=gmsh_check(parametric_output)
+        @test ok
+        @test !occursin("Error",output)
+    end
     parametric_binary=joinpath(directory,"parametric-nodes-output-binary.msh")
     ElementsUnderTest.write_mixed_msh(
         parametric_binary,parametric_mesh;version=4.1,binary=true)
@@ -2657,9 +2185,11 @@ end
           [Float64[0],Float64[1]]
     @test ElementsUnderTest.mixed_crc(parametric_binary_roundtrip).sha==
           ElementsUnderTest.mixed_crc(parametric_mesh).sha
-    ok,output=gmsh_check(parametric_binary)
-    @test ok
-    @test !occursin("Error",output)
+    if LIVE_GMSH_ELEMENTS
+        ok,output=gmsh_check(parametric_binary)
+        @test ok
+        @test !occursin("Error",output)
+    end
 end
 
 @testset "persistent MSH periodic entity metadata" begin
@@ -2757,18 +2287,20 @@ end
             path;max_periodic_links=2)
         @test_throws ArgumentError ElementsUnderTest.read_mixed_msh(
             path;max_periodic_pairs=4)
-        ok,output=gmsh_check(path)
-        @test ok
-        @test !occursin("Error",output)
-        rewritten=joinpath(directory,"periodic-rewritten-$binary.msh")
-        @test startswith(gmsh_rewrite(
-            path,rewritten;version=4.1,binary=!binary),"4.15.2")
-        rewritten_mesh=ElementsUnderTest.read_mixed_msh(rewritten)
-        @test length(rewritten_mesh.periodic_links)==3
-        # Gmsh groups nodes and elements by entity when rewriting, so compact
-        # internal indices change. External tags prove the periodic relation
-        # itself is lossless across that independent lifecycle.
-        @test external_periodic_map(rewritten_mesh)==expected_periodic_map
+        if LIVE_GMSH_ELEMENTS
+            ok,output=gmsh_check(path)
+            @test ok
+            @test !occursin("Error",output)
+            rewritten=joinpath(directory,"periodic-rewritten-$binary.msh")
+            @test startswith(gmsh_rewrite(
+                path,rewritten;version=4.1,binary=!binary),"4.15.2")
+            rewritten_mesh=ElementsUnderTest.read_mixed_msh(rewritten)
+            @test length(rewritten_mesh.periodic_links)==3
+            # Gmsh groups nodes and elements by entity when rewriting, so compact
+            # internal indices change. External tags prove the periodic relation
+            # itself is lossless across that independent lifecycle.
+            @test external_periodic_map(rewritten_mesh)==expected_periodic_map
+        end
     end
     ascii=joinpath(directory,"periodic-false.msh")
     text=read(ascii,String)
@@ -2851,15 +2383,17 @@ end
             v2;max_periodic_links=2)
         @test_throws ArgumentError ElementsUnderTest.read_mixed_msh(
             v2;max_periodic_pairs=4)
-        ok,output=gmsh_check(v2)
-        @test ok
-        @test !occursin("Error",output)
-        rewritten=joinpath(directory,"periodic-v2-rewritten-$binary.msh")
-        @test startswith(gmsh_rewrite(
-            v2,rewritten;version=2.2,binary=!binary),"4.15.2")
-        rewritten_mesh=ElementsUnderTest.read_mixed_msh(rewritten)
-        @test length(rewritten_mesh.periodic_links)==3
-        @test coordinate_periodic_map(rewritten_mesh)==expected_coordinate_map
+        if LIVE_GMSH_ELEMENTS
+            ok,output=gmsh_check(v2)
+            @test ok
+            @test !occursin("Error",output)
+            rewritten=joinpath(directory,"periodic-v2-rewritten-$binary.msh")
+            @test startswith(gmsh_rewrite(
+                v2,rewritten;version=2.2,binary=!binary),"4.15.2")
+            rewritten_mesh=ElementsUnderTest.read_mixed_msh(rewritten)
+            @test length(rewritten_mesh.periodic_links)==3
+            @test coordinate_periodic_map(rewritten_mesh)==expected_coordinate_map
+        end
     end
     @test length(v2_crcs)==1
     @test only(v2_crcs)==
@@ -3083,9 +2617,11 @@ end
         end
         # Gmsh 4.15.2 tolerates dimension-3 periodic records on input even
         # though it never emits them.
-        ok,output=gmsh_check(path)
-        @test ok
-        @test !occursin("Error",output)
+        if LIVE_GMSH_ELEMENTS
+            ok,output=gmsh_check(path)
+            @test ok
+            @test !occursin("Error",output)
+        end
     end
 
     empty_link=ElementsUnderTest.MixedPeriodicLink(
@@ -3269,9 +2805,11 @@ end
             @test mesh.periodic_links[1].slave_nodes==Int32[2]
             @test mesh.periodic_links[1].master_nodes==Int32[1]
         end
-        ok,output=gmsh_check(path)
-        @test ok
-        @test !occursin("Error",output)
+        if LIVE_GMSH_ELEMENTS
+            ok,output=gmsh_check(path)
+            @test ok
+            @test !occursin("Error",output)
+        end
     end
 
     v2_special=write_swapped_binary_v2_special(
@@ -3282,9 +2820,11 @@ end
     @test mesh.blocks[2].parent_refs==[ElementsUnderTest.ElementRef(1,1)]
     @test mesh.physical_names==Dict((1,6)=>"curve")
     @test ElementsUnderTest.validate(mesh).ok
-    ok,output=gmsh_check(v2_special)
-    @test ok
-    @test !occursin("Error",output)
+    if LIVE_GMSH_ELEMENTS
+        ok,output=gmsh_check(v2_special)
+        @test ok
+        @test !occursin("Error",output)
+    end
 
     v4_special=write_swapped_binary_v4_special(
         joinpath(directory,"swapped-v4-special.msh"))
@@ -3297,9 +2837,11 @@ end
     @test mesh.entity_data.external_element_tags==[UInt64[77]]
     @test mesh.entity_data.block_entities==[Int32[11]]
     @test ElementsUnderTest.validate(mesh).ok
-    ok,output=gmsh_check(v4_special)
-    @test ok
-    @test !occursin("Error",output)
+    if LIVE_GMSH_ELEMENTS
+        ok,output=gmsh_check(v4_special)
+        @test ok
+        @test !occursin("Error",output)
+    end
 end
 
 function write_narrow_binary_v4(path)
@@ -3916,14 +3458,16 @@ end
             @test_throws ArgumentError ElementsUnderTest.read_mixed_msh(
                 path;max_blocks=1)
         end
-        ok,output=gmsh_check(path)
-        # Pinned Gmsh reports the earlier tag 10 as unknown after reading the
-        # second Nodes section. Tessella merges safely, then emits one canonical
-        # section that Gmsh can consume.
-        @test !ok
-        @test occursin("Error",output)
-        @test occursin(version==2.2 ? "Wrong node index 10" : "Unknown node 10",
-                       output)
+        if LIVE_GMSH_ELEMENTS
+            ok,output=gmsh_check(path)
+            # Pinned Gmsh reports the earlier tag 10 as unknown after reading the
+            # second Nodes section. Tessella merges safely, then emits one canonical
+            # section that Gmsh can consume.
+            @test !ok
+            @test occursin("Error",output)
+            @test occursin(version==2.2 ? "Wrong node index 10" : "Unknown node 10",
+                           output)
+        end
 
         canonical=joinpath(directory,"canonical-nodes-$version-$binary.msh")
         ElementsUnderTest.write_mixed_msh(canonical,mesh;version,binary=false)
@@ -3932,9 +3476,11 @@ end
         canonical_crc=version==2.2 ? legacy_crc(canonical_mesh) :
                                       ElementsUnderTest.mixed_crc(canonical_mesh)
         @test canonical_crc.sha==crcs[(version,binary)]
-        canonical_ok,canonical_output=gmsh_check(canonical)
-        @test canonical_ok
-        @test !occursin("Error",canonical_output)
+        if LIVE_GMSH_ELEMENTS
+            canonical_ok,canonical_output=gmsh_check(canonical)
+            @test canonical_ok
+            @test !occursin("Error",canonical_output)
+        end
         duplicate_path=write_repeated_node_sections(
             joinpath(directory,"repeated-duplicate-$version-$binary.msh"),
             version,binary;third_tag=20)

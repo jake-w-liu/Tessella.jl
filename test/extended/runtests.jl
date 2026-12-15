@@ -9,6 +9,7 @@ using Tessella
     include(joinpath(@__DIR__, "..", "functional/geo_mesh_match_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_model_postview_field_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_plugin_model_probe_test.jl"))
+    include(joinpath(@__DIR__, "..", "interfaces/api_onelab_client_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_view_probe_basis_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_view_probe_raw_arithmetic_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_metric_surface_embedded_test.jl"))
@@ -34,7 +35,9 @@ using Tessella
     include(joinpath(@__DIR__, "..", "core/transform_test.jl"))
     include(joinpath(@__DIR__, "..", "core/transform_axis_scale_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/io_test.jl"))
-    include(joinpath(@__DIR__, "..", "integration/gmsh_io_test.jl"))
+    if parse(Bool, get(ENV, "TESSELLA_LIVE_GMSH", "false"))
+        include(joinpath(@__DIR__, "..", "integration/gmsh_io_test.jl"))
+    end
     include(joinpath(@__DIR__, "..", "interfaces/stream_cleanup_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/cli_precision_test.jl"))
     include(joinpath(@__DIR__, "..", "core/elements_test.jl"))

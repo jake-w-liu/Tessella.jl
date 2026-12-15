@@ -3,9 +3,8 @@
 # version-1.3 NUL-separated parameter records, query/define/update, changed
 # flags, command/file messages, sub-client run/stop). Verified three ways:
 # golden wire payloads produced by the public reference client, a scripted
-# in-process fixture socket speaking the documented framing, and — when the
-# pinned gmsh 4.15.2 binary is present — the live `gmsh -listen` server
-# cross-checked by the reference python client.
+# in-process fixture socket speaking the documented framing, and an optional
+# live `gmsh -listen` server cross-checked by the reference Python client.
 module OnelabClientChecks
 
 using Test, Tessella
@@ -300,12 +299,16 @@ end
 # ---------------------------------------------------------------------------
 # Live oracle: the pinned Gmsh 4.15.2 binary as a real ONELAB server
 # (`gmsh -listen`), plus the reference python client as a second connection
-# cross-verifying what our wire wrote. Skipped when the tools are absent.
+# cross-verifying what our wire wrote.
 # ---------------------------------------------------------------------------
 
-const _GMSH_EXE="C:/Users/User/Tools/gmsh-4.15.2-Windows64/gmsh.exe"
-const _ONELAB_PY="C:/Users/User/Tools/gmsh-4.15.2-Windows64/onelab.py"
-const _PY_EXE=let p=Sys.which("python"); p===nothing ? "" : p end
+if parse(Bool,get(ENV,"TESSELLA_LIVE_ONELAB","false"))
+const _GMSH_EXE=Sys.which(get(ENV,"TESSELLA_GMSH","gmsh"))
+const _PY_EXE=Sys.which(get(ENV,"TESSELLA_PYTHON",Sys.iswindows() ? "python" : "python3"))
+_GMSH_EXE===nothing && error("Set TESSELLA_GMSH to the Gmsh 4.15.2 executable")
+_PY_EXE===nothing && error("Set TESSELLA_PYTHON to the Python interpreter")
+const _ONELAB_PY=get(ENV,"TESSELLA_ONELAB_PY",joinpath(dirname(_GMSH_EXE),"onelab.py"))
+isfile(_ONELAB_PY) || error("Set TESSELLA_ONELAB_PY to the SDK's onelab.py")
 
 function _free_port()
     s=Sockets.listen(Sockets.localhost,0)
@@ -324,9 +327,8 @@ function _py_onelab(script::String)
 end
 
 @testset "live gmsh -listen server + reference client cross-check" begin
-    ok=isfile(_GMSH_EXE) && isfile(_ONELAB_PY) && !isempty(_PY_EXE)
-    ok || @test_skip "gmsh 4.15.2 SDK/python absent"
-    if ok
+    @test startswith(strip(read(`$_GMSH_EXE --version`,String)),"4.15.2")
+    let
         port=_free_port()
         addr="127.0.0.1:$port"
         proc=run(pipeline(`$_GMSH_EXE -listen $addr`;stdout=devnull,
@@ -415,4 +417,5 @@ c.finalize()
     end
 end
 
+end # TESSELLA_LIVE_ONELAB
 end # module

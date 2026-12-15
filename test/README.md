@@ -45,7 +45,7 @@ separate line denominators because Julia instruments the two compiler modes
 differently.
 
 ```sh
-julia +1.14.0-beta1 --project=. --startup-file=no --compiled-modules=no --check-bounds=yes --compile=min -O0 --code-coverage=user test/coverage/api.jl
+julia +1.14.0-beta2 --project=. --startup-file=no --compiled-modules=no --check-bounds=yes --compile=min -O0 --code-coverage=user test/coverage/api.jl
 python3 test/coverage/verify.py api
 ```
 
@@ -76,20 +76,26 @@ Public docstrings and method ambiguities are checked once with normal compilatio
 julia --project=. --startup-file=no --check-bounds=yes -O2 test/core/public_contract_test.jl
 ```
 
-The extended suite adds larger geometry and meshing regressions and optional
-Gmsh comparisons:
+The extended suite runs larger geometry and meshing regressions in Julia.
 
 ```powershell
 julia --project=. --startup-file=no --check-bounds=yes test/extended/runtests.jl
 ```
 
-Live Gmsh I/O comparisons require the reference version checked in
-[gmsh_io_test.jl](integration/gmsh_io_test.jl) on `PATH`. They are included in
-the extended suite and can be run directly:
+For the optional independent file and element comparisons, install Gmsh
+4.15.2 on `PATH` and its matching Python bindings. Set `TESSELLA_LIVE_GMSH`
+to `true` for the extended suite or run only the comparison files below.
+The default and extended suites otherwise require neither tool.
 
 ```sh
-julia --project=. --startup-file=no --check-bounds=yes test/integration/gmsh_io_test.jl
+julia --project=. --startup-file=no --check-bounds=yes -e 'ENV["TESSELLA_LIVE_GMSH"]="true"; foreach(include, ARGS)' test/core/elements_test.jl test/integration/gmsh_io_test.jl
 ```
+
+The ONELAB client checks use a local socket fixture. To compare them with a
+live server, set `TESSELLA_LIVE_ONELAB=true` and run
+`test/interfaces/api_onelab_client_test.jl`. Use `TESSELLA_GMSH` and
+`TESSELLA_ONELAB_PY` for the executable and the SDK's `onelab.py` when
+they are outside the default search paths.
 
 The extended suite can take hours. Run the individual relevant file when
 checking a changed feature; documentation-only changes need a documentation
