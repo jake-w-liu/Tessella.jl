@@ -127,6 +127,34 @@ the source solid. Surface filling uses Tessella's default construction.
 `addTrimmedSurface` supports a single boundary with `wire3D=true`.
 `addPipe` accepts one surface profile with the default frame.
 
+## Add boundary layers
+
+Run the `BoundaryLayer` plugin on an existing mesh. For a volume mesh,
+select wall surfaces and the receiving volume. For example, to grow
+three layers from surface 5 into volume 1, use the following settings.
+
+```julia
+plugin = Tessella.API.plugin
+plugin.set_string("BoundaryLayer", "Surfaces", "5")
+plugin.set_string("BoundaryLayer", "Volumes", "1")
+plugin.set_number("BoundaryLayer", "Size", 0.01)
+plugin.set_number("BoundaryLayer", "Ratio", 1.2)
+plugin.set_number("BoundaryLayer", "Thickness", 0.04)
+plugin.run("BoundaryLayer")
+```
+
+The first layer has width 0.01. Each subsequent width grows by a factor
+of 1.2 while the total fits within 0.04. Triangular walls generate prisms
+and quadrilateral walls generate hexahedra. Select the receiving volume
+explicitly for an internal wall. For a surface mesh, select `Curves` as the
+walls, use `Surfaces` for the receiving faces and leave `Volumes` empty.
+
+The plugin rebuilds high-order supports for meshes of uniform order.
+Ambiguous interfaces, inverted cells, partitioned meshes, periodic links
+and attached mesh data sections prevent the update. Apply the layers
+before attaching field data or partitioning. The resulting prisms and
+hexahedra fall outside the simplex types accepted by `gridap_model`.
+
 ## Command line
 
 ```sh

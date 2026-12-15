@@ -107,6 +107,7 @@ end
         "interfaces/api_plugin_model_smooth_test.jl",
         "interfaces/api_plugin_model_warp_test.jl",
         "interfaces/api_plugin_boundarylayer_test.jl",
+        "interfaces/api_plugin_boundarylayer_volume_test.jl",
         "interfaces/api_occ_conic_rational_chart_test.jl",
         "interfaces/api_plugin_model_geometry_test.jl",
         "core/mesh_coordinate_cancellation_test.jl",
