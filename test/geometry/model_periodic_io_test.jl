@@ -46,7 +46,7 @@ function _holed_projection_fixture()
     return model,mesh_model_surface(model,1)
 end
 
-function _embedded_projection_fixture()
+function _embedded_projection_model()
     model=GeoModel()
     coordinates=((0.0,0.0),(1.0,0.0),(1.0,1.0),(0.0,1.0),
                  (0.25,0.5),(0.75,0.5),(0.5,0.5))
@@ -64,7 +64,21 @@ function _embedded_projection_fixture()
     add_physical_group!(model,0,[5,6,7];tag=31,name="embedded points")
     add_physical_group!(model,1,[5];tag=32,name="embedded line")
     add_physical_group!(model,2,[1];tag=33,name="domain")
-    return model,mesh_model_surface(model,1)
+    return model
+end
+
+function _embedded_periodic_model()
+    model=_embedded_projection_model()
+    add_point!(model,0.25,0.75,0;tag=8,mesh_size=0.5)
+    add_point!(model,0.75,0.75,0;tag=9,mesh_size=0.5)
+    add_line!(model,8,9;tag=6)
+    embed!(model,1,[6],2,1)
+    translate=(1.0,0.0,0.0,0.0,
+               0.0,1.0,0.0,0.25,
+               0.0,0.0,1.0,0.0,
+               0.0,0.0,0.0,1.0)
+    set_periodic!(model,1,[6],[5],translate)
+    return model
 end
 
 @testset "native model periodic projection to mixed MSH metadata" begin
@@ -73,7 +87,7 @@ end
     @test validate(projected).ok
     projected_crc=mixed_crc(projected)
     @test projected_crc.sha==
-          "05f820bb5570d9c29ba0fd08a52d1e4cde753d5518dd64ab5211f91eb534a207"
+          "0925f9a64ad20e888c00791376b5e345d76c04dbb82cf9e325a014a3d6bf4441"
     @test [block.msh for block in projected.blocks]==[15,1,2]
     @test [length(block.tags) for block in projected.blocks]==[4,8,14]
     @test all(==(11),projected.blocks[1].tags)
@@ -117,18 +131,40 @@ end
             @test write_mixed_msh(
                 path,projected;version=version,binary=binary)==path
             reread=read_mixed_msh(path)
-            @test validate(reread).ok
             @test length(reread.periodic_links)==3
             reread_curve=only(filter(link->link.dim==1,reread.periodic_links))
             @test reread_curve.slave_entity==2
             @test reread_curve.master_entity==4
             @test length(reread_curve.slave_nodes)==3
+            @test sort(collect(zip(reread_curve.slave_nodes,reread_curve.master_nodes)))==
+                  sort(collect(zip(mapping.slave_nodes,mapping.master_nodes)))
             @test reread_curve.affine==mapping.affine
             @test reread.physical_names==projected.physical_names
             if version==2.2
                 @test reread.entity_data===nothing
                 @test reread.elementary_entities!==nothing
+                # Gmsh 4.15.2 writes one legacy record per membership.
+                # Check all 14 pairs and the exact duplicate diagnostics.
+                tri=only(findall(block->block.msh==2,reread.blocks))
+                @test reread.blocks[tri].tags==repeat(Int32[13,14],14)
+                @test reread.blocks[tri].nodes==repeat(projected.blocks[3].nodes;inner=(1,2))
+                @test reread.elementary_entities[tri]==fill(Int32(1),28)
+                @test validate(reread).messages==
+                      ["duplicate type 2 cell at block $tri cell $j" for j in 2:2:28]
+                @test validate(reread;reject_duplicate_cells=false).ok
+
+                # Preserved numbering keeps exactly one record per cell.
+                @test write_mixed_msh(path,projected;version=version,
+                                       binary=binary,preserve_numbering=true)==path
+                numbered=read_mixed_msh(path)
+                @test validate(numbered).ok
+                triangles=only(filter(block->block.msh==2,numbered.blocks))
+                @test triangles.tags==projected.blocks[3].tags
+                @test triangles.nodes==projected.blocks[3].nodes
+                @test mixed_crc(numbered).sha==
+                      "211d43589c3bd10419805963fd50e053323f5406be0673fdf22768d63d25f57f"
             else
+                @test validate(reread).ok
                 @test reread.entity_data!==nothing
                 @test reread.elementary_entities===nothing
                 @test mixed_crc(reread)==projected_crc
@@ -138,7 +174,7 @@ end
     end
     @test all(length(crcs)==1 for crcs in values(format_crcs))
     @test only(format_crcs[2.2])==
-          "bd35eeb82183c0a7d744c6f83f6c107277817afd31cc4122a3e91f656cb6ffed"
+          "18513c7b3e921b0d01fccc740b920b2e01337954d2e9ce839bda2d894d6a6974"
     @test only(format_crcs[4.1])==projected_crc.sha
 
     owned_crc=mixed_crc(projected)
@@ -196,6 +232,16 @@ end
     unsnapped.coords[1,slave]+=1e-13
     @test_throws ArgumentError model_to_mixed(fresh_model,unsnapped,1)
 
+    # Projected CAD coordinates allow a bounded residual. An interior pair
+    # outside that tolerance must fail the affine check even with known IDs.
+    off_curve=deepcopy(fresh_mesh)
+    pairs=model_periodic_nodes(fresh_model,fresh_mesh,1,2)
+    off_curve.coords[1,pairs.slave_nodes[2]]+=1e-4
+    constraint=only(model_periodic_constraints(fresh_model))
+    @test_throws "is not affine" Tessella.Model._model_mapping_matches(
+        fresh_model,off_curve,constraint,pairs,"model_to_mixed";exact=false)
+    @test_throws ArgumentError model_to_mixed(fresh_model,off_curve,1)
+
     embedded=deepcopy(fresh_model)
     # The point must not coincide with an existing mesh vertex — the refined
     # mesh does contain (0.5, 0.5).
@@ -220,12 +266,13 @@ end
                 for link in double_projection.periodic_links if link.dim==1])==
           [(2,4),(3,1)]
     @test mixed_crc(double_projection).sha==
-          "83e6502e987b83a84e0953c68754bf183dafa95e8b34130844011960a0b13f7f"
+          "bcad99420ec034d0ee001a99b35f4e5e4a448f1d24cce363c3b9dbf5ac8bbe0a"
 
 end
 
 @testset "embedded native surface projection" begin
-    model,mesh=_embedded_projection_fixture()
+    model=_embedded_projection_model()
+    mesh=mesh_model_surface(model,1)
     projected=model_to_mixed(model,mesh,1)
     @test validate(projected).ok
     @test isempty(projected.periodic_links)
@@ -256,7 +303,7 @@ end
 
     crc=mixed_crc(projected)
     @test crc.sha==
-          "2c73d4f8ccfa0e2b29a036ed04b06a0f42a88fd8b5bed40f19a9f6eb24c4ce2f"
+          "1b115c01b2e8565ccf1603f20803cd6b0e612e931fd45c80adb76079c60258b0"
     mktempdir() do directory
         for version in (2.2,4.1),binary in (false,true)
             path=joinpath(directory,"embedded-$version-$binary.msh")
@@ -279,30 +326,23 @@ end
         end
     end
 
-    periodic_embedded=deepcopy(model)
-    add_point!(periodic_embedded,0.25,0.75,0;tag=8,mesh_size=0.5)
-    add_point!(periodic_embedded,0.75,0.75,0;tag=9,mesh_size=0.5)
-    add_line!(periodic_embedded,8,9;tag=6)
-    embed!(periodic_embedded,1,[6],2,1)
-    translate=(1.0,0.0,0.0,0.0,
-               0.0,1.0,0.0,0.25,
-               0.0,0.0,1.0,0.0,
-               0.0,0.0,0.0,1.0)
-    set_periodic!(periodic_embedded,1,[6],[5],translate)
+    periodic_embedded=_embedded_periodic_model()
     @test_throws ArgumentError model_to_mixed(periodic_embedded,mesh,1)
     @test_throws ArgumentError mesh_model_surface(
         periodic_embedded,1;max_periodic_passes=0)
-    # Periodic parameters resolve at master-node resolution before the first
-    # pass, so synchronization converges in one pass — the budget only needs
-    # to bound a pathological graph, not require extra iterations here.
-    @test validate(mesh_model_surface(
-        periodic_embedded,1;max_periodic_passes=1)).ok
+    # Point 7 is embedded on the face. The first triangulation recovers it
+    # on Curve 5, then a second pass inserts its counterpart on Curve 6.
+    @test_throws "periodic curve synchronization did not converge" mesh_model_surface(
+        periodic_embedded,1;max_periodic_passes=1)
     periodic_mesh=mesh_model_surface(periodic_embedded,1)
     @test validate(periodic_mesh).ok
+    @test mesh_crc(mesh_model_surface(periodic_embedded,1;max_periodic_passes=2))==
+          mesh_crc(periodic_mesh)
     periodic_mapping=model_periodic_nodes(
         periodic_embedded,periodic_mesh,1,6)
     @test periodic_mapping.master_entity==5
     @test length(periodic_mapping.slave_nodes)==3
+    @test Tuple(periodic_mesh.coords[:,periodic_mapping.master_nodes[2]])==(0.5,0.5,0.0)
     for (slave,master) in zip(periodic_mapping.slave_nodes,
                               periodic_mapping.master_nodes)
         @test Tuple(periodic_mesh.coords[:,slave])==
@@ -323,7 +363,29 @@ end
     @test periodic_link.master_entity==5
     @test periodic_link.slave_nodes==periodic_mapping.slave_nodes
     @test mixed_crc(periodic_projection).sha==
-          "0c10e0663602261eee9c0993f306f05f63e36c16d715b86476997dd0e25fe79c"
+          "1d2ef1ab14931079a5a3a46f9a1eecab884e31c44e0de68de34f6a6f58bcae08"
+
+    # With the same midpoint already in the master discretization the
+    # periodic copy is complete before triangulation, even in one pass.
+    synchronized=_embedded_periodic_model()
+    Tessella.Model.set_transfinite_curve!(synchronized,5,3)
+    first_pass=mesh_model_surface(synchronized,1;max_periodic_passes=1)
+    @test validate(first_pass).ok
+    first_mapping=model_periodic_nodes(synchronized,first_pass,1,6)
+    @test length(first_mapping.slave_nodes)==3
+    @test Tuple(first_pass.coords[:,first_mapping.slave_nodes[2]])==(0.5,0.75,0.0)
+    first_projection=model_to_mixed(synchronized,first_pass,1)
+    @test validate(first_projection).ok
+    midpoint=first_mapping.master_nodes[2]
+    @test Tuple(first_pass.coords[:,midpoint])==(0.5,0.5,0.0)
+    @test first_projection.entity_data.node_entities[midpoint]==(0,Int32(7))
+    @test count(cell->midpoint in cell,eachcol(first_projection.blocks[2].nodes))==2
+    production=mesh_model_surface(synchronized,1;max_periodic_passes=1,
+                                  _return_surface_production=true)
+    point_row=only(findall(==((0,Int32(7))),production.node_owners))
+    @test production.retained_nodes[point_row]
+    @test production.curve_chains[5][2]==production.node_tags[point_row]
+    @test count(==(production.node_tags[point_row]),production.node_tags)==1
 end
 
 @testset "holed native surface projection" begin
@@ -339,5 +401,5 @@ end
     @test projected.entity_data.entities[(1,4)].physical_tags==Int32[]
     @test projected.physical_names==Dict((1,22)=>"hole",(2,23)=>"domain")
     @test mixed_crc(projected).sha==
-          "53c9880cb9bf4269a19daf9fd8311f68ea4356f577800f8d91125a2ddf1892f3"
+          "c593812da8787b51771f244ae8bb613c701cc89fcfdc69ecd0a23760c5c2e12d"
 end
