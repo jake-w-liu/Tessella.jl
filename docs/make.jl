@@ -42,6 +42,7 @@ makedocs(;
     authors="Jake Liu",
     format=Documenter.HTML(;
         canonical="https://jake-w-liu.github.io/Tessella.jl/stable/",
+        edit_link="main",
         prettyurls=get(ENV, "CI", "false") == "true"),
     pages=["Getting started" => "index.md", "Feature reference" => reference_pages,
         "API" => api_pages, "Contributing" => "contributing.md"],
