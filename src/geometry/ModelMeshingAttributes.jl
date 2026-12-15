@@ -503,7 +503,7 @@ function add_discrete_entity!(m::GeoModel,dim,tag=0,boundary=NTuple{2,Int}[])
               haskey(m.discrete,(dimension,value))
             value+=1
         end
-        m.next_tag[dimension+1]=value
+        _tag(value,caller,dimension)
     end
     (haskey(_model_entity_dictionary(m,dimension),value) ||
      haskey(m.discrete,(dimension,value))) && throw(ArgumentError(
@@ -533,6 +533,7 @@ function add_discrete_entity!(m::GeoModel,dim,tag=0,boundary=NTuple{2,Int}[])
     entity=DiscreteEntity()
     entity.boundary=pairs
     m.discrete[(dimension,value)]=entity
+    m.next_tag[dimension+1]=max(m.next_tag[dimension+1],value)
     return value
 end
 
