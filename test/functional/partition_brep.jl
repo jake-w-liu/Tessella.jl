@@ -404,22 +404,45 @@ end
         append!(lines,["\$Periodic","1","2 32 31","16",
             "1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0 -1.0 0.0 0.0 0.0 1.0",
             "3","14 11","15 12","16 13","\$EndPeriodic"])
+        append!(lines, ["\$NodeData", "1", "\"temperature\"", "1", "0.0", "3", "0", "1", "3",
+                        "11 0.01", "13 0.03", "16 0.06", "\$EndNodeData",
+                        "\$ElementData", "1", "\"field\"", "1", "0.0", "3", "0", "1", "2",
+                        "501 9", "631 17", "\$EndElementData"])
         write(path,join(lines,"\n")*"\n")
         A.model.add("imported periodic prism");A.open(path);rm(path)
+        function check_transport()
+            pairs = A.mesh.get_periodic_nodes(2, 32)
+            @test sort(collect(zip(pairs.slave_nodes, pairs.master_nodes))) ==
+                  [(14, 11), (15, 12), (16, 13)]
+            mesh = A._cached_mesh_locked("test")
+            node_data, cell_data = mesh.data_sections
+            nodes = mesh.entity_data.external_node_tags
+            cells = vcat(mesh.entity_data.external_element_tags...)
+            @test Dict(zip(nodes[node_data.nodes], node_data.values)) ==
+                  Dict(11 => 0.01, 13 => 0.03, 16 => 0.06)
+            @test Dict(zip(cells[cell_data.elements], cell_data.values)) ==
+                  Dict(501 => 9.0, 631 => 17.0)
+        end
+        check_transport()
         A.mesh.partition(2,[631:638...,501,502,503],
             Int32[1,1,2,1,1,1,1,2,1,2,1])
+        check_transport()
         link=only(A._cached_mesh_locked("test").periodic_links)
         @test (link.dim,link.slave_entity,link.master_entity)==(2,32,31) &&
             length(link.slave_nodes)==3
         @test Tessella.validate(A.mesh.get()).ok
+        # Gmsh 4.15.2 moves four surface vertices onto interface curves.
+        # getNodes on those curves exposes u, while getNode keeps (u, v).
+        uv = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
+        @test [A.mesh.get_node(t)[2] for t in 11:16] == vcat(uv, uv)
+        @test [A.mesh.get_nodes(1, t)[3] for t in 1:2] == [[0.0, 1.0], [0.0, 1.0]]
         A.mesh.unpartition()
+        check_transport()
         @test length(A._cached_mesh_locked("test").periodic_links)==1
-        # Gmsh's assignMeshVertices puts four of the surface nodes on the
-        # interface curves; its MVertex objects keep their (u,v) through the
-        # partition and the unpartition. Tessella's node records hold
-        # parameters only on an entity of their own dimension, so those four
-        # lose them.
-        @test_broken count(!isnothing,A._cached_mesh_locked("test").entity_data.node_parametric)==6
+        @test count(!isnothing, A._cached_mesh_locked("test").entity_data.node_parametric) == 6
+        @test [A.mesh.get_node(t)[2] for t in 11:16] == vcat(uv, uv)
+        @test A.mesh.get_nodes(2, 31)[3] == [0.0, 0.0, 0.0, 1.0, 1.0, 0.0]
+        @test A.mesh.get_nodes(2, 32)[3] == [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
     finally
         A.finalize()
     end

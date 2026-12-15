@@ -650,15 +650,11 @@ function _partition_gmsh_publish(model,cached,class,count,g::_GPModel,node_owner
     coords=cached.coords[:,rows]
     node_entities=Tuple{Int,Int32}[used[row] ? (node_owner[row][1],Int32(node_owner[row][2])) :
         class.node_entities[row] for row in rows]
-    node_parametric=NodeParameterColumn(undef,length(rows))
-    for (i,row) in enumerate(rows)
-        p=class.node_parametric[row]
-        # An MVertex keeps its parameters when assignMeshVertices moves it to
-        # a partition entity; Tessella's node records hold them only on an
-        # entity of the same dimension.
-        moved=used[row] && length(something(p,Float64[]))!=node_owner[row][1]
-        node_parametric[i]=p===nothing || moved ? nothing : copy(p)
-    end
+    # assignMeshVertices can move a surface vertex to an interface curve.
+    # Keep both UVs on the vertex for getNode and unpartition, projecting
+    # only the mesh metadata onto the current owner's dimension.
+    parameters = class.node_parametric[rows]
+    node_parametric = _dim01_projected_parameters(node_entities, parameters)
     # Partition entities, their physical groups (the parent's, Gmsh's
     # assignPhysicals without PartitionCreatePhysicals) and boundaries.
     part_entities=Dict{Tuple{Int,Int},Elements.MixedEntity}()
@@ -686,6 +682,11 @@ function _partition_gmsh_publish(model,cached,class,count,g::_GPModel,node_owner
     # Blocks: one per Gmsh type, cells by entity then storage order.
     msh_of=Dict(:pnt=>15,:lin=>1,:tri=>2,:qua=>3,:tet=>4)
     blocks=ElementBlock[];owners=Vector{Int32}[];uids=Vector{UInt64}[]
+    # Source cells enter the graph in catalog order. Interface cells are
+    # appended to that graph but can precede them in the published blocks.
+    remap_data = cached isa MixedMesh && !isempty(cached.data_sections)
+    cell_rows = remap_data ? zeros(Int32, length(public.element_tags)) : Int32[]
+    offset = 0
     for t in (:pnt,:lin,:tri,:qua,:tet)
         selected=Int[];selowner=Int32[]
         for dim in 0:3,e in _gp_sorted(g,dim),c in _gp_ordered(g,e)
@@ -696,6 +697,7 @@ function _partition_gmsh_publish(model,cached,class,count,g::_GPModel,node_owner
         nodes=Matrix{Int32}(undef,_GP_NPRIM[t],length(selected))
         physical=Vector{Int32}(undef,length(selected))
         for (j,c) in enumerate(selected)
+            c <= length(cell_rows) && (cell_rows[c] = offset + j)
             for (k,row) in enumerate(g.cells.verts[c]);nodes[k,j]=inverse[row];end
             entity=get(part_entities,(_gp_dim(t),Int(selowner[j])),nothing)
             physical[j]=entity===nothing || isempty(entity.physical_tags) ? Int32(0) :
@@ -703,23 +705,26 @@ function _partition_gmsh_publish(model,cached,class,count,g::_GPModel,node_owner
         end
         push!(blocks,ElementBlock(msh_of[t],nodes,physical));push!(owners,selowner)
         push!(uids,g.cells.num[selected])
+        offset += length(selected)
     end
     data=Elements._native_mixed_entity_data(global_entities;node_entities,node_parametric,
         external_node_tags=public.node_tags[rows],block_entities=owners,external_element_tags=uids)
     partition=Elements.MixedPartitionData(count;entities=part_entities)
     target=MixedMesh(coords,blocks;entity_data=data,elementary_entities=owners,
         physical_names=staged.physical_names,partition_data=partition,
-        periodic_links=cached isa MixedMesh ? cached.periodic_links : Elements.MixedPeriodicLink[],
+        periodic_links=cached isa MixedMesh ? _mixed_remap_periodic_nodes(cached, inverse, caller) :
+            Elements.MixedPeriodicLink[],
         ancillary_sections=cached isa MixedMesh ? cached.ancillary_sections : [],
-        data_sections=cached isa MixedMesh ? cached.data_sections : Elements.MshDataSection[])
+        data_sections=remap_data ? _reclassify_remap_sections(cached, inverse, cell_rows, caller) :
+            Elements.MshDataSection[])
     _geo_import_entity_receipts!(staged,target)
     identities=Dict(uid=>uid for uid in public.node_tags)
     declarations=union(Set(keys(global_entities)),Set(keys(part_entities)))
-    _dim01_reconcile_records!(staged,declarations,target,identities;runtime_parameters=data.node_parametric)
+    _dim01_reconcile_records!(staged, declarations, target, identities; runtime_parameters=parameters)
     staged.meshing.mesh_authority=Model._model_mesh_authority(target;caller,
         private_rank=collect(UInt64,1:nnodes(target)))
     cell_map=Dict(uid=>uid for uid in public.element_tags)
-    return (;model=staged,mesh=target,class=_higher_classification_from_data(target,caller),
+    return (;model=staged,mesh=target,class=_import_classification(target, parameters, caller),
         authority=Set{Tuple{Int,Int32}}((dim,Int32(tag)) for (dim,tag) in declarations),
         max_node_tag=NODE_TAG_MAX[],max_element_tag=max(ELEMENT_TAG_MAX[],g.counter[]),
         node_tag_map=identities,element_tag_map=cell_map,visibility_tag_map=cell_map)
