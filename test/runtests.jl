@@ -1,5 +1,5 @@
 # Default checks avoid optimizing the large production dispatchers. The
-# standalone Delaunay loops below benefit from normal compilation.
+# standalone numerical and volume regressions benefit from normal compilation.
 let mode=get(ENV,"TESSELLA_TEST_COMPILER","minimal")
     mode in ("minimal","optimized") || error(
         "TESSELLA_TEST_COMPILER must be minimal or optimized")
@@ -29,11 +29,22 @@ include("functional/fixtures.jl")
 # `TESSELLA_TEST_SHARD="k/n"` runs the k-th of n parts of the file list below
 # (the feature checks run in every part). CI's interpreted coverage job runs
 # the parts on separate machines: in one process it took five of the six hours
-# a job may run. Parts are balanced by the interpreted times below (seconds on
-# the machine they were measured on, 2026-11-22); unlisted files count 1 s.
+# a job may run. Relative costs reflect interpreted runs on 1.12 and 1.13.
+# The full coverage run also interprets the normally compiled tests below.
 const _SHARD_WEIGHTS = Dict(
+    "geometry/occ_loft_circle_sections_test.jl" => 580.0,
+    "geometry/occ_swept_strip_surface_test.jl" => 500.0,
+    "meshing/mesh3d_hinted_locate_test.jl" => 320.0,
+    "interfaces/api_refine_clear_regenerate_test.jl" => 290.0,
+    "interfaces/api_entity_identity_test.jl" => 175.0,
+    "fields/geo_extend_field_volume_test.jl" => 175.0,
     "interfaces/api_occ_conic_rational_chart_test.jl" => 107.0,
     "interfaces/api_occ_import_brep_natural_test.jl" => 85.0,
+    "interfaces/api_add_box_geo_construction_test.jl" => 81.0,
+    "meshing/native_group_volume_test.jl" => 79.0,
+    "interfaces/api_occ_face_builder_order_test.jl" => 78.0,
+    "geometry/geo_volume_optimize_test.jl" => 74.0,
+    "interfaces/api_occ_nurbs_mesh_test.jl" => 71.0,
     "meshing/highorder_elastic_fem_test.jl" => 75.0,
     "interfaces/api_incomplete_pyramid_view_test.jl" => 69.0,
     "functional/occ_closest_smoke.jl" => 64.0,
@@ -45,7 +56,6 @@ const _SHARD_WEIGHTS = Dict(
     "interfaces/cli_onelab_remote_test.jl" => 39.0,
     "functional/brep_nurbs_trim_smoke.jl" => 25.0,
     "interfaces/api_occ_pcurve_edge_test.jl" => 18.0,
-    "meshing/mesh3d_hinted_locate_test.jl" => 18.0,
     "meshing/mesh2d_refine_scan_test.jl" => 17.0,
     "interfaces/api_onelab_run_test.jl" => 17.0,
     "interfaces/api_occ_inertia_test.jl" => 13.0,
@@ -73,20 +83,30 @@ function _shard_files(paths, shard::AbstractString)
     return [paths[i] for i in eachindex(paths) if owner[i] == k]
 end
 
-# These tests compare insertion against unhinted walks or full scans.
-# Under --compile=min the 2D case alone takes several minutes. Keep all
-# inputs, seeds and assertions and compile the three loops in one child.
-# Coverage runs keep the tests in the instrumented process.
-const _DELAUNAY_LOOPS = (
+# Each file owns its fixtures. Share compiled methods across the expensive
+# Delaunay walks, volume generation, loft and quadrature workloads. Keep the
+# small checks in this process and coverage runs entirely instrumented.
+const _COMPILED_REGRESSIONS = (
     "meshing/mesh2d_hinted_locate_test.jl",
     "meshing/mesh3d_hinted_locate_test.jl",
     "meshing/mesh2d_refine_scan_test.jl",
+    "geometry/occ_loft_circle_sections_test.jl",
+    "geometry/occ_swept_strip_surface_test.jl",
+    "interfaces/api_refine_clear_regenerate_test.jl",
+    "interfaces/api_entity_identity_test.jl",
+    "fields/geo_extend_field_volume_test.jl",
+    "interfaces/api_occ_conic_rational_chart_test.jl",
+    "interfaces/api_add_box_geo_construction_test.jl",
+    "meshing/native_group_volume_test.jl",
+    "interfaces/api_occ_face_builder_order_test.jl",
+    "geometry/geo_volume_optimize_test.jl",
+    "interfaces/api_occ_nurbs_mesh_test.jl",
 )
 
 function _run_functional_files(paths)
     options = Base.JLOptions()
     compile_loops = options.compile_enabled == 3 && options.code_coverage == 0
-    pending = compile_loops ? filter(in(_DELAUNAY_LOOPS), paths) : String[]
+    pending = compile_loops ? filter(in(_COMPILED_REGRESSIONS), paths) : String[]
     for path in paths
         if path in pending
             path == first(pending) || continue
@@ -94,9 +114,9 @@ function _run_functional_files(paths)
             flush(stdout)
             files = joinpath.(@__DIR__, pending)
             project = dirname(Base.active_project())
-            command = `$(Base.julia_cmd()) --startup-file=no --project=$project --compile=yes -O2 --check-bounds=yes -e 'foreach(include,ARGS)' $files`
+            command = `$(Base.julia_cmd()) --startup-file=no --project=$project --compile=yes -O0 --check-bounds=yes -e 'foreach(include,ARGS)' $files`
             elapsed = @elapsed run(command)
-            println("Completed Delaunay checks in ", round(elapsed; digits=2), " s")
+            println("Completed compiled regressions in ", round(elapsed; digits=2), " s")
             continue
         end
         println("Testing ", path, "...")
