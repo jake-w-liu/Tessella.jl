@@ -54,7 +54,7 @@ function _add_native_geo_curve_loop(curves;tag=-1,reorient=false)
 end
 function _add_native_geo_plane_surface(loops;tag=-1)
     return lock(STATE_LOCK) do
-        Model._native_geo_kernel_add_plane_surface!(_model_locked(),loops,tag)
+        Model._native_geo_kernel_add_surface!(_model_locked(),loops,tag)
     end
 end
 
@@ -100,7 +100,7 @@ function _native_geo_after_sweep_locked!(m::GeoModel,points_before,curves_before
     removed=Tuple{Int,Int}[]
     for tag in keys(kernel.points); haskey(m.points,tag) || push!(removed,(0,tag)); end
     for tag in keys(kernel.curves); haskey(m.curves,tag) || push!(removed,(1,tag)); end
-    for tag in Iterators.flatten((keys(kernel.plane_surfaces),keys(kernel.copied_surfaces)))
+    for tag in Iterators.flatten((keys(kernel.surface_wires),keys(kernel.copied_surfaces)))
         haskey(m.surfaces,tag) || push!(removed,(2,tag))
     end
     isempty(removed) || Model._native_geo_kernel_forget!(m,removed)

@@ -63,7 +63,7 @@ end
 function _native_geo_kernel_retag!(kernel,dimension::Int,old_tag::Int,new_tag::Int)
     records=dimension==0 ? kernel.points : dimension==1 ? kernel.curves :
         dimension==2 ? (haskey(kernel.copied_surfaces,old_tag) ?
-            kernel.copied_surfaces : kernel.plane_surfaces) : nothing
+            kernel.copied_surfaces : kernel.surface_wires) : nothing
     records===nothing && return nothing
     aliases=dimension==0 ? kernel.point_aliases : dimension==1 ? kernel.curve_aliases : kernel.surface_aliases
     origin=get(aliases,old_tag,old_tag)
@@ -91,7 +91,7 @@ end
 
 function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry_tolerance=1.0e-8)
     kernel=m.meshing.native_geo_kernel
-    isempty(kernel.points) && isempty(kernel.curves) && isempty(kernel.plane_surfaces) &&
+    isempty(kernel.points) && isempty(kernel.curves) && isempty(kernel.surface_wires) &&
         isempty(kernel.copied_surfaces) && isempty(kernel.surface_loops) &&
         isempty(kernel.volumes) && isempty(kernel.pending_physicals) &&
         isempty(kernel.cleared_physicals) && return nothing
@@ -133,9 +133,11 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
             add_curve_loop!(m,definition;tag,_zero_literal=true)
         end
     end
-    for tag in sort!(union(collect(keys(kernel.plane_surfaces)),keys(kernel.copied_surfaces)))
-        if haskey(kernel.copied_surfaces,tag)
-            if !haskey(m.surfaces,tag)
+    for tag in sort!(union(collect(keys(kernel.surface_wires)),keys(kernel.copied_surfaces)))
+        center=get(kernel.filling_centers,tag,nothing)
+        copied=haskey(kernel.copied_surfaces,tag)
+        if !haskey(m.surfaces,tag)
+            if copied
                 loops=Int[]
                 for curves in kernel.copied_surfaces[tag]
                     loop=maximum(keys(m.loops);init=0)+1
@@ -143,16 +145,19 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
                     push!(m.derived_loops,loop)
                     push!(loops,loop)
                 end
-                m.surfaces[tag]=loops
-                m.next_tag[3]=max(m.next_tag[3],tag)
+            else
+                loops=kernel.surface_wires[tag]
             end
-        elseif haskey(m.surfaces,tag)
-            definition=kernel.plane_surfaces[tag]
-            m.surfaces[tag]==definition || throw(ArgumentError(
-                "native GEO synchronize: conflicting Plane Surface[$tag] declaration"))
-        else
-            add_plane_surface!(m,kernel.plane_surfaces[tag];tag,_zero_literal=true)
+            if center===nothing
+                add_plane_surface!(m,loops;tag,_zero_literal=true)
+            else
+                add_ruled_surface!(m,loops;tag,_zero_literal=true,
+                    sphere_center=center<0 ? nothing : center)
+            end
+        elseif !copied && m.surfaces[tag]!=kernel.surface_wires[tag]
+            throw(ArgumentError("native GEO synchronize: conflicting Surface[$tag] declaration"))
         end
+        center===nothing || continue
         # Every explicit GEO synchronization resets its native CAD frame.
         # This happens before the session bounding-box update, including
         # repeat synchronization of an already published Plane.
@@ -234,7 +239,7 @@ function _native_geo_known(m,k,d,t)
     _has_entity(m,d,t) && return true
     d==0 && return haskey(k.points,t)
     d==1 && return haskey(k.curves,t)
-    d==2 && return (haskey(k.plane_surfaces,t) || haskey(k.copied_surfaces,t))
+    d==2 && return (haskey(k.surface_wires,t) || haskey(k.copied_surfaces,t))
     return haskey(k.volumes,t)
 end
 
@@ -363,14 +368,13 @@ function _native_geo_kernel_add_line!(m::GeoModel,first,last,tag)
     return assigned
 end
 
-# `geo.addCircleArc(start, center, end, tag=-1, nx=0, ny=0, nz=0)`: the record
-# the `.geo` `Circle(tag) = {start, center, end}` statement makes (see
-# `add_circle_arc!`), buffered like `addLine` until synchronization.
-function _native_geo_kernel_add_circle_arc!(m::GeoModel,first,center,last,tag,normal)
-    caller="API.model.geo.add_circle_arc"
-    ids=(_mesh_attr_positive_int(first,caller,"start tag"),
-         _mesh_attr_positive_int(center,caller,"center tag"),
-         _mesh_attr_positive_int(last,caller,"end tag"))
+# Keep the same control-point records as the built-in .geo constructors.
+# Validate against pending GEO points before reserving the curve tag.
+function _native_geo_kernel_add_control_curve!(m::GeoModel,controls,kind::Symbol,
+                                               tag,caller;normal=nothing)
+    (controls isa AbstractVector || controls isa Tuple) && length(controls)>=2 ||
+        throw(ArgumentError("$caller: expected at least two control points"))
+    ids=Int[_mesh_attr_positive_int(p,caller,"point tag") for p in controls]
     requested=_mesh_attr_positive_int(tag,caller,"tag")
     kernel=m.meshing.native_geo_kernel
     all(id->haskey(kernel.points,id),ids) ||
@@ -378,14 +382,22 @@ function _native_geo_kernel_add_circle_arc!(m::GeoModel,first,center,last,tag,no
     assigned=requested<0 ? kernel.curve_max+1 : requested
     haskey(kernel.curves,assigned) && throw(ArgumentError(
         "$caller: built-in GEO Curve[$assigned] already exists"))
-    n=_arc_stored_normal(normal,caller)
-    points=NTuple{3,Float64}[(kernel.points[id][1],kernel.points[id][2],kernel.points[id][3])
-        for id in ids]
-    _arc_geometry(points,:circle,n,assigned,caller)
-    kernel.curves[assigned]=_ModelNativeGeoCurve((ids[1],ids[3]),Int[ids...],:circle,(n=n,))
+    geometry=nothing
+    if kind===:circle || kind===:ellipse
+        n=_arc_stored_normal(normal,caller)
+        points=NTuple{3,Float64}[(kernel.points[id][1],kernel.points[id][2],kernel.points[id][3])
+            for id in ids]
+        _arc_geometry(points,kind,n,assigned,caller)
+        geometry=(n=n,)
+    end
+    kernel.curves[assigned]=_ModelNativeGeoCurve((first(ids),last(ids)),ids,kind,geometry)
     kernel.curve_max=max(kernel.curve_max,assigned)
     return assigned
 end
+
+_native_geo_kernel_add_circle_arc!(m::GeoModel,first,center,last,tag,normal)=
+    _native_geo_kernel_add_control_curve!(m,(first,center,last),:circle,tag,
+        "API.model.geo.add_circle_arc";normal)
 
 function _native_geo_kernel_add_curve_loop!(m::GeoModel,curves,tag,reorient=false)
     caller="API.model.geo.add_curve_loop"
@@ -417,8 +429,69 @@ function _native_geo_kernel_add_curve_loop!(m::GeoModel,curves,tag,reorient=fals
     return assigned
 end
 
-function _native_geo_kernel_add_plane_surface!(m::GeoModel,loops,tag)
-    caller="API.model.geo.add_plane_surface"
+# Gmsh publishes periodic curves first, then closed components starting at
+# their smallest point tag. Incident curve order breaks the orientation tie.
+# Keep each occurrence separate so [c, -c] is a valid two-edge loop.
+function _native_geo_kernel_add_curve_loops!(m::GeoModel,curves)
+    caller="API.model.geo.add_curve_loops"
+    (curves isa AbstractVector || curves isa Tuple) ||
+        throw(ArgumentError("$caller: curves must be a vector or tuple"))
+    k=m.meshing.native_geo_kernel
+    definitions=Vector{Int}[]
+    edges=Int[]
+    incident=Dict{Int,Vector{Int}}()
+    for value in curves
+        raw=_mesh_attr_positive_int(value,caller,"curve tag")
+        id=abs(raw)
+        id>0 && haskey(k.curves,id) || throw(ArgumentError("$caller: unknown GEO Curve[$id]"))
+        a,b=k.curves[id].endpoints
+        if a==b
+            push!(definitions,[raw])
+            continue
+        end
+        push!(edges,id)
+        for point in (a,b)
+            entries=get!(Vector{Int},incident,point)
+            length(entries)<2 || throw(ArgumentError("$caller: branch at Point[$point]"))
+            push!(entries,length(edges))
+        end
+    end
+    used=falses(length(edges))
+    for start in sort!(collect(keys(incident))),edge in incident[start]
+        used[edge] && continue
+        chain=Int[]
+        point=start
+        while true
+            candidates=incident[point]
+            next=findfirst(i->!used[i],candidates)
+            next===nothing && break
+            i=candidates[next]
+            used[i]=true
+            curve=edges[i]
+            a,b=k.curves[curve].endpoints
+            push!(chain,a==point ? curve : -curve)
+            point=a==point ? b : a
+            if point==start
+                push!(definitions,chain)
+                break
+            end
+        end
+    end
+    isempty(definitions) && return Int[]
+    k.loop_max<=typemax(Int32)-length(definitions) ||
+        throw(ArgumentError("$caller: curve loop tags exceed Int32"))
+    tags=collect(k.loop_max+1:k.loop_max+length(definitions))
+    any(t->haskey(k.curve_loops,t),tags) &&
+        throw(ArgumentError("$caller: curve loop tag already exists"))
+    for (tag,chain) in zip(tags,definitions)
+        k.curve_loops[tag]=chain
+    end
+    k.loop_max=last(tags)
+    return tags
+end
+
+function _native_geo_kernel_add_surface!(m::GeoModel,loops,tag;filling=false,sphere_center=-1)
+    caller=filling ? "API.model.geo.add_surface_filling" : "API.model.geo.add_plane_surface"
     requested=_mesh_attr_positive_int(tag,caller,"tag")
     (loops isa AbstractVector || loops isa Tuple) && !isempty(loops) ||
         throw(ArgumentError("$caller: loops must be a nonempty vector or tuple"))
@@ -427,9 +500,17 @@ function _native_geo_kernel_add_plane_surface!(m::GeoModel,loops,tag)
     all(value->value>0 && haskey(kernel.curve_loops,value),definition) ||
         throw(ArgumentError("$caller: unknown built-in GEO Curve Loop"))
     assigned=requested<0 ? kernel.surface_max+1 : requested
-    (haskey(kernel.plane_surfaces,assigned) || haskey(kernel.copied_surfaces,assigned)) &&
-        throw(ArgumentError("$caller: built-in GEO Plane Surface[$assigned] already exists"))
-    kernel.plane_surfaces[assigned]=definition;kernel.surface_max=max(kernel.surface_max,assigned)
+    (haskey(kernel.surface_wires,assigned) || haskey(kernel.copied_surfaces,assigned)) &&
+        throw(ArgumentError("$caller: built-in GEO Surface[$assigned] already exists"))
+    if filling
+        length(kernel.curve_loops[first(definition)]) in (3,4) ||
+            throw(ArgumentError("$caller: expected three or four border curves"))
+        center=_mesh_attr_positive_int(sphere_center,caller,"sphere center tag")
+        center<0 || haskey(kernel.points,center) ||
+            throw(ArgumentError("$caller: unknown sphere center Point[$center]"))
+        kernel.filling_centers[assigned]=max(center,-1)
+    end
+    kernel.surface_wires[assigned]=definition;kernel.surface_max=max(kernel.surface_max,assigned)
     return assigned
 end
 
@@ -467,12 +548,12 @@ function _native_geo_kernel_copy!(m::GeoModel,entities,caller)
         elseif dim==1
             curve!(tag)
         elseif dim==2
-            wires=if haskey(k.plane_surfaces,tag)
-                [k.curve_loops[l] for l in k.plane_surfaces[tag]]
+            wires=if haskey(k.surface_wires,tag)
+                [k.curve_loops[l] for l in k.surface_wires[tag]]
             elseif haskey(k.copied_surfaces,tag)
                 k.copied_surfaces[tag]
             else
-                throw(ArgumentError("$caller: unknown built-in GEO Plane Surface[$tag]"))
+                throw(ArgumentError("$caller: unknown built-in GEO Surface[$tag]"))
             end
             loops=Int[]
             for wire in wires
@@ -484,7 +565,7 @@ function _native_geo_kernel_copy!(m::GeoModel,entities,caller)
             end
             stage.surfaces[tag]=loops
         else
-            throw(ArgumentError("$caller: expected a Point, Curve or Plane Surface"))
+            throw(ArgumentError("$caller: expected a Point, Curve or Surface"))
         end
     end
     result=duplicate_entities!(stage,entities;caller)
@@ -495,9 +576,10 @@ function _native_geo_kernel_copy!(m::GeoModel,entities,caller)
     for tag in keys(stage.curves)
         haskey(k.curves,tag) || _native_geo_kernel_admit_curve!(stage,tag)
     end
-    for (dim,tag) in result
+    for ((_,source),(dim,tag)) in zip(entities,result)
         dim==2 || continue
         k.copied_surfaces[tag]=[stage.loops[l] for l in stage.surfaces[tag]]
+        haskey(k.filling_centers,source) && (k.filling_centers[tag]=k.filling_centers[source])
         k.surface_max=max(k.surface_max,tag)
     end
     return result
@@ -517,7 +599,8 @@ function _native_geo_kernel_forget!(m::GeoModel,removed)
             delete!(kernel.curve_aliases,tag)
             tag==kernel.curve_max && (kernel.curve_max-=1)
         elseif dimension==2
-            delete!(kernel.plane_surfaces,tag)
+            delete!(kernel.surface_wires,tag)
+            delete!(kernel.filling_centers,tag)
             delete!(kernel.copied_surfaces,tag)
             delete!(kernel.plane_frames,tag)
             delete!(kernel.surface_aliases,tag)
