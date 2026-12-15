@@ -20,6 +20,9 @@ end
 @testset "Legacy quadratic entity filtering precedes task slicing" begin
     try
         _LP2J.initialize()
+        # A private cache install bypasses generation, which would normally
+        # clear earlier sessions' lookup diagnostics before set_order.
+        _LP2J.clear()
         _LP2J.model.add_discrete_entity(2,10)
         _LP2J.model.add_discrete_entity(2,20)
         points=zeros(3,12)

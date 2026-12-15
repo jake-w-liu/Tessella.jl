@@ -71,7 +71,7 @@ end
         @test ntets(generated)==4
         generated_crc=mesh_crc(generated)
         @test generated_crc.sha==
-              "357e66dce7c727fc08cba1f1d0e9e6970a18ffd0e9f78aee3326b227c250a094"
+              "acecb3ef568df60608fdf8abc6f82d56278cf78d05687b2b3017bed6b59b545b"
         cached=_TOPOLOGY_API.LAST_MESH[]
 
         detached_entities=_TOPOLOGY_API.model.get_entities()

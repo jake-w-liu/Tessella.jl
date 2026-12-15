@@ -200,8 +200,17 @@ end
             periodic_mapping=_API.mesh.get_periodic_nodes(1,2)
             @test periodic_mapping.master_entity==4
             @test length(periodic_mapping.slave_nodes)==3
+            # GEO exposes producer order. The API returns the same mesh
+            # in public node order. Compare geometry before testing detachment.
+            stored=_API.mesh.get()
+            pointset(m)=sort!(Tuple.(eachcol(m.coords)))
+            cells(m,block)=sort!([Tuple(Tuple(m.coords[:,i]) for i in elem)
+                                  for elem in eachcol(block)])
+            @test pointset(stored)==pointset(periodic_result.mesh)
+            @test cells(stored,stored.tris)==cells(periodic_result.mesh,periodic_result.mesh.tris)
+            @test cells(stored,stored.segs)==cells(periodic_result.mesh,periodic_result.mesh.segs)
             periodic_result.mesh.coords[1,1]+=10
-            @test mesh_crc(_API.mesh.get())==periodic_crc
+            @test mesh_crc(_API.mesh.get())==mesh_crc(stored)
         finally
             _API.finalize()
         end
@@ -378,7 +387,7 @@ end
             node(generated,generated.tets[4,cell])) for cell in 1:ntets(generated))
         @test volume≈1/6 atol=1e-12
         @test mesh_crc(generated).sha==
-              "5164ef3571ab873d6335236cb5518059e895c49591f42662d609d93a157a46fb"
+              "a3eebcb1726f691c8644fff1ddd85ca24af8c475bc6515020ea3ed6a8f69148b"
         expected=mesh_crc(generated)
         @test_throws ArgumentError _API.model.add_surface_loop([1];tag=2)
         @test mesh_crc(_API.mesh.get())==expected
@@ -424,7 +433,7 @@ end
             # interior pair) and 20 on slave 5 (no embedded node); the pin
             # formerly assumed 21 on both slaves.
             @test expected.sha==
-                  "096593ef3da09ca6b76a8887a23237a066047fab3850be2bb4988715541e7a24"
+                  "b58a04a8904464b3cfd34c43fe29cc664c7aae8bc74bd3ff30b231c7e9d1cf1c"
             for (slave,master,pairs) in ((4,6,21),(5,3,20))
                 mapping=_API.mesh.get_periodic_nodes(2,slave)
                 @test mapping.master_entity==master
@@ -442,7 +451,10 @@ end
             # Same re-derivation: refined pair counts are 69 (slave 4, carries
             # the embedded node) and 65 (slave 5), matching gmsh 4.15.2.
             @test mesh_crc(refined).sha==
-                  "6d94aa163c6cf9a1b2acf210c340bf61df03451bce4ecaed7ef8a1a283ded56c"
+                  "6f6f372d4706e339b88684d6fc5efc2cb8fc09c253d6ffc9975b128ee941beaf"
+            @test mesh_crc(refined)==mesh_crc(_API.mesh.get())
+            @test ntets(refined)==8expected.n_tets
+            @test validate(refined).ok
             for (slave,master,pairs) in ((4,6,69),(5,3,65))
                 mapping=_API.mesh.get_periodic_nodes(2,slave)
                 @test mapping.master_entity==master
@@ -498,21 +510,15 @@ end
 
         generated=_API.mesh.generate(2)
         expected=mesh_crc(generated)
-        # Re-derived 2026-10-26 against gmsh 4.15.2: node tags, coordinates
-        # and periodic pairs (slaves [2,3,6], masters [1,4,8]) match upstream
-        # bit-for-bit; the pin changed because the published Mesh stores node
-        # rows in boundary-traversal order (an internal storage order that is
-        # independent of public tag order).
+        # The detached simplex view follows public node order. The
+        # periodic map refers to public tags, even after renumbering.
         @test expected.sha==
-              "cf709899a5143f91d58b4280cf9178b75f531ab84a3cfd2ff2b0c4e04add922c"
+              "ca3550f42c05950c720bb7f8011e4e78ab95aaecc2c31c727dcebafbf080c128"
         mapping=_API.mesh.get_periodic_nodes(1,2)
         @test mapping.master_entity==4
         @test mapping.affine[4]==1
         @test length(mapping.slave_nodes)==length(mapping.master_nodes)==3
-        # slave_nodes/master_nodes are public node tags. `mesh.get()` returns
-        # a carrier Mesh whose coords rows follow boundary-traversal order, so
-        # tags must be resolved through get_nodes()/get_node(), never indexed
-        # into coords columns directly.
+        # Resolve public node tags explicitly since they may be sparse.
         all_tags,flat_coords,_=_API.mesh.get_nodes()
         public_coords=Dict(UInt64(t)=>
             (flat_coords[3i-2],flat_coords[3i-1],flat_coords[3i])
@@ -563,11 +569,9 @@ end
 
         double_periodic=_API.mesh.generate(2)
         @test validate(double_periodic).ok
-        # Re-derived 2026-10-26: 12 nodes / 14 surface triangles matching
-        # gmsh 4.15.2's mesh for both periodic directions; the pin moved with
-        # the carrier's boundary-traversal node-row order.
+        @test nnodes(double_periodic)==12 && size(double_periodic.tris,2)==14
         @test mesh_crc(double_periodic).sha==
-              "223ed69f10fb67eefabb6dcf1aaff11af87788dd6113c94b2ee83b703a6ccd8a"
+              "460f65269ef726e632f9e9689abd36159bf0beed8aa7acf6bc95218850447ad6"
         @test length(_API.mesh.get_periodic_nodes(1,2).slave_nodes)==3
         @test length(_API.mesh.get_periodic_nodes(1,3).slave_nodes)==3
     finally
@@ -603,16 +607,13 @@ end
             1,[6],[5],translation)===nothing
         generated=_API.mesh.generate(2)
         @test validate(generated).ok
-        # Re-derived 2026-10-26: 14 nodes, 3 curve-6->curve-5 periodic pairs,
-        # validated mesh; the pin moved with the carrier's boundary-traversal
-        # node-row order (public tag space is unchanged).
+        @test nnodes(generated)==14
         @test mesh_crc(generated).sha==
-              "6411f525352144168403f7517fe0ec93b03853fe4fa21742952914369017ae74"
+              "965c1f4d95868642b026e28fc7fd0c0059a80a9acbbc0c755143001c2080c6b7"
         mapping=_API.mesh.get_periodic_nodes(1,6)
         @test mapping.master_entity==5
         @test length(mapping.slave_nodes)==3
-        # Public node tags resolve through get_nodes(); the carrier Mesh's
-        # coords columns are internal rows in boundary-traversal order.
+        # Map the pair tags through the node catalogue.
         all_tags,flat_coords,_=_API.mesh.get_nodes()
         public_coords=Dict(UInt64(t)=>
             (flat_coords[3i-2],flat_coords[3i-1],flat_coords[3i])
@@ -659,13 +660,10 @@ end
             1,[20,10],[30,20],translation)===nothing
         generated=_API.mesh.generate(2)
         @test validate(generated).ok
-        # Re-derived 2026-10-26: embedded-curve dependency chain gives 4 pairs
-        # on each hop (10->20, 20->30), validated mesh; the pin moved with the
-        # carrier's boundary-traversal node-row order.
+        # The dependency chain has four pairs per hop (10 to 20 to 30).
         @test mesh_crc(generated).sha==
-              "3c2a8f9ddbc19dce88338f507754aa15382f58603dc323e72a74d7e103bbd218"
-        # Mapping entries are public node tags; resolve them through
-        # get_nodes() — the carrier Mesh's coords columns are internal rows.
+              "41c7fc176f2394a80459489d3b181c5454db0413d46cd71fabad8202cbf9381b"
+        # Resolve mapping entries through the public node catalogue.
         all_tags,flat_coords,_=_API.mesh.get_nodes()
         public_coords=Dict(UInt64(t)=>
             (flat_coords[3i-2],flat_coords[3i-1],flat_coords[3i])
