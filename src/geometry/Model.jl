@@ -9363,6 +9363,7 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
             kernel=mesh_transfinite_triangle(
                 face_sides[1],face_sides[2],face_sides[3];
                 arrangement=face.spec.arrangement,
+                smoothing=_transfinite_surface_smoothing(m,face.surf),
                 project=face.ruled_tri ?
                     _transfinite_ruled_tri_project(m,face.surf,caller) :
                     nothing)
@@ -10196,11 +10197,13 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
             if recombined
                 mesh_transfinite_triangle_patch(
                     s1,s2,s3;arrangement=spec.arrangement,
+                    smoothing=_transfinite_surface_smoothing(m,t),
                     side_tags=_transfinite_side_tags(m,signed_curves,junctions,composite,caller),
                     project=project)
             else
                 mesh_transfinite_triangle(
                     s1,s2,s3;arrangement=spec.arrangement,
+                    smoothing=_transfinite_surface_smoothing(m,t),
                     side_tags=_transfinite_side_tags(m,signed_curves,junctions,composite,caller),
                     project=project)
             end
@@ -10227,8 +10230,8 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
             Mesh(kernel.coords;tris=kernel.tris)
         (composite===nothing ? _transfinite_tri_frame_reversed(m,signed_curves,junctions,caller,t) : composite.reversed) &&
             (mesh=_reversed_surface_mesh(mesh,caller,t))
-        # Upstream never Laplace-smooths a transfinite face; its three-corner
-        # `transfinite3` smoother is not implemented here.
+        # Compact triangles have already been smoothed in lattice order.
+        # The collapsed grid does not use the unstructured Laplacian either.
         mesh=_consume_surface_attributes(m,t,mesh,caller;laplacian=false)
         return _return_surface_production && _mesh_input!==nothing ?
             _model_transfinite_surface_production(m,t,kernel,mesh,_mesh_input,

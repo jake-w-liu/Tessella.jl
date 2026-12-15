@@ -33,6 +33,24 @@ function _straight_triangle(divisions::Int;
     return side1, side2, side3
 end
 
+@testset "Compact triangular smoothing keeps every boundary node fixed" begin
+    sides = _straight_triangle(5)
+    sides[1][3] = (1.4,0.0,0.0)
+    raw = mesh_transfinite_triangle(sides...)
+    smoothed = mesh_transfinite_triangle(sides...;smoothing=2)
+    mixed = mesh_transfinite_triangle_patch(sides...;smoothing=2)
+    boundary = unique(vec(raw.segs))
+    @test smoothed.coords[:,boundary] == raw.coords[:,boundary]
+    @test smoothed.coords != raw.coords
+    @test smoothed.coords == mixed.coords
+    @test smoothed.tris == raw.tris && smoothed.segs == raw.segs
+    @test validate(smoothed).ok && validate(mixed).ok
+    for bad in (true,-1,1.0,typemax(UInt64))
+        @test_throws ArgumentError mesh_transfinite_triangle(sides...;smoothing=bad)
+        @test_throws ArgumentError mesh_transfinite_triangle_patch(sides...;smoothing=bad)
+    end
+end
+
 function _triangle_surface_area(mesh)
     return sum(triangle_area(node(mesh, mesh.tris[1, triangle]),
                              node(mesh, mesh.tris[2, triangle]),
