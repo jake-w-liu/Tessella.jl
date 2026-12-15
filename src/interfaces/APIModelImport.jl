@@ -235,6 +235,7 @@ function _model_import_prepare(path,dimension;legacy=false)
             ignore_periodicity=!iszero(get(options,"Mesh.IgnorePeriodicity",1.0)))
     elseif extension in (".unv",".mesh",".meshb",".su2",".bdf",".nas",".inp",".neu",".p3d",".mail",".ir3",".diff",".vtk",".wrl",".off",".obj",".ply",".ply2")
         IO._stage_foreign_mesh_file(path;
+            read_unv_groups=!iszero(get(options,"Mesh.ReadGroupsOfElements",1.0)),
             context_lc=NATIVE_CONTEXT_LC[],forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[])
     elseif extension==".stl"
         IO._stage_stl_mesh_file(path;
@@ -456,7 +457,10 @@ Import a `.geo`, `.msh`, `.unv`, `.mesh`, `.meshb`, `.stl`, `.su2`, `.bdf`,
 `.off`, `.obj`, `.ply`, `.ply2`, `.step`, `.stp`, `.igs`, `.iges`, `.brep`, `.xao` or
 supported `.pos` list file into a new current model, reusing an empty
 current model. Nonempty prior models and session views remain alive. MSH
-imports keep actual UIDs, entity ownership and retained metadata; UNV and
+imports keep actual UIDs, entity ownership and retained metadata. UNV imports
+retain all element groups, including group zero, when the file contains a
+group dataset. Set `Mesh.ReadGroupsOfElements` to 0 to ignore that dataset
+and use only the elementary and material fields.
 Medit/MESH imports (ASCII `.mesh` and binary `.meshb` alike) publish through
 the same channel with their elementary and
 physical tags mapped to entity ownership, as do SU2 markers (mapped to

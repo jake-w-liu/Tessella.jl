@@ -12501,7 +12501,7 @@ end
 # largest group number when a group has that number. Elements other than
 # lines, triangles, quadrangles, tetrahedra, hexahedra and prisms are dropped.
 function _unv_apply_groups(records::Vector{_TextMeshCell},
-                           groups::Vector{Tuple{Int,String,Vector{Int64}}})
+                           groups::Vector{Tuple{Int,String,Vector{Int64}}};extra=nothing)
     names=Dict{Tuple{Int,Int},String}()
     isempty(groups) && return records,names
     member=Dict{Int64,Vector{Int}}()
@@ -12519,10 +12519,27 @@ function _unv_apply_groups(records::Vector{_TextMeshCell},
         msh_family(record.msh) in (:lin,:tri,:qua,:tet,:hex,:pri) || continue
         dim=msh_dimension(record.msh)
         physical=if length(key)>2
-            for g in key[3:end];names[(dim,g)]=group_names[g];end
+            for g in @view key[3:end]
+                if g==0 && extra!==nothing
+                    extra.names[(dim,g)]=group_names[g]
+                else
+                    names[(dim,g)]=group_names[g]
+                end
+            end
             key[3]
         else
             p=key[2];haskey(group_names,p) && (p+=maxgroup);p
+        end
+        # The MSH 2.2 staging stream carries one nonzero group per element.
+        # A UNV group dataset also gives unassigned elements a literal group
+        # zero when their material field is zero. Keep every additional
+        # membership once per entity, without duplicating element records.
+        if extra!==nothing && (physical==0 || length(key)>3)
+            get!(extra.memberships,(dim,tag)) do
+                ids=physical==0 ? Int[0] : Int[]
+                length(key)>3 && append!(ids,@view key[4:end])
+                ids
+            end
         end
         push!(kept,_TextMeshCell(record.label,record.msh,record.nodes,tag,physical))
     end
@@ -13093,14 +13110,14 @@ end
 _records_without_physicals(records::Vector{_TextMeshCell})=
     _TextMeshCell[_TextMeshCell(r.label,r.msh,r.nodes,r.elementary,Int64(0)) for r in records]
 
-function _read_foreign_records(path,caller::AbstractString)
+function _read_foreign_records(path,caller::AbstractString;unv_groups=nothing,read_unv_groups=true)
     extension=lowercase(splitext(String(path))[2])
     if extension==".unv"
         groups=Tuple{Int,String,Vector{Int64}}[]
         node_labels,coords,records=open(path,"r") do io
             try
                 return _read_unv(io,caller,
-                    Int(typemax(Int32)),Int(typemax(Int32));groups)
+                    Int(typemax(Int32)),Int(typemax(Int32));groups=read_unv_groups ? groups : nothing)
             catch err
                 err isa InterruptException && rethrow()
                 err isa EOFError && throw(ArgumentError(
@@ -13109,7 +13126,7 @@ function _read_foreign_records(path,caller::AbstractString)
             end
         end
         # Mesh.ReadGroupsOfElements (default 1) in the session reader.
-        records,names=_unv_apply_groups(records,groups)
+        records,names=_unv_apply_groups(records,groups;extra=unv_groups)
         return node_labels,coords,records,names
     elseif extension==".mesh"
         node_labels,coords,records=open(path,"r") do io
@@ -13311,14 +13328,42 @@ function _foreign_bridge_temp(node_labels,coords,records;
     return temporary
 end
 
-function _stage_foreign_mesh_file(path;context_lc=1.0,forced_bbox=false)
-    node_labels,coords,records,pnames=_read_foreign_records(path,"API.open")
+function _unv_extra_groups(path)
+    lowercase(splitext(String(path))[2])==".unv" || return nothing
+    return (memberships=Dict{Tuple{Int,Int},Vector{Int}}(),
+            names=Dict{Tuple{Int,Int},String}())
+end
+
+function _unv_restore_groups!(model,extra)
+    extra===nothing && return nothing
+    for entity in sort!(collect(keys(extra.memberships)))
+        dim,tag=entity
+        physicals=get!(() -> Int[],model.entity_physicals,entity)
+        for group in extra.memberships[entity]
+            group in physicals && continue
+            push!(physicals,group)
+            members=get!(() -> Int[],model.physical,(dim,group))
+            push!(members,tag)
+        end
+    end
+    for (key,name) in extra.names
+        isvalid(name) && !occursin('\0',name) || throw(ArgumentError(
+            "UNV group $key must have a valid UTF-8 name without NUL bytes"))
+        get!(model.physical_names,key,name)
+    end
+    return nothing
+end
+
+function _stage_foreign_mesh_file(path;context_lc=1.0,forced_bbox=false,read_unv_groups=true)
+    unv_groups=_unv_extra_groups(path)
+    node_labels,coords,records,pnames=_read_foreign_records(path,"API.open";unv_groups,read_unv_groups)
     temporary=_foreign_bridge_temp(node_labels,coords,records;
         physical_names=pnames)
     geo=getfield(parentmodule(@__MODULE__),:GeoExec)
     try
         result=geo._geo_stage_mesh_file(temporary;
             context_lc=context_lc,forced_bbox=forced_bbox)
+        _unv_restore_groups!(result.model,unv_groups)
         result.model.name=String(splitext(basename(String(path)))[1])
         return result
     finally
@@ -13326,8 +13371,9 @@ function _stage_foreign_mesh_file(path;context_lc=1.0,forced_bbox=false)
     end
 end
 
-function _stage_foreign_mesh_merge(path,model,seed;context_lc=1.0,forced_bbox=false)
-    node_labels,coords,records,pnames=_read_foreign_records(path,"API.merge")
+function _stage_foreign_mesh_merge(path,model,seed;context_lc=1.0,forced_bbox=false,read_unv_groups=true)
+    unv_groups=_unv_extra_groups(path)
+    node_labels,coords,records,pnames=_read_foreign_records(path,"API.merge";unv_groups,read_unv_groups)
     # File-local labels are not session UIDs; shift them past the live
     # maxima so a merge never collides with existing nodes or elements.
     temporary=_foreign_bridge_temp(node_labels,coords,records;
@@ -13336,8 +13382,10 @@ function _stage_foreign_mesh_merge(path,model,seed;context_lc=1.0,forced_bbox=fa
         physical_names=pnames)
     geo=getfield(parentmodule(@__MODULE__),:GeoExec)
     try
-        return geo._geo_stage_mesh_merge(temporary,model,seed;
+        result=geo._geo_stage_mesh_merge(temporary,model,seed;
             context_lc=context_lc,forced_bbox=forced_bbox)
+        _unv_restore_groups!(result.model,unv_groups)
+        return result
     finally
         rm(temporary;force=true)
     end

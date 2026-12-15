@@ -337,6 +337,9 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     "Mesh.RandomFactor3D"=>1e-12,
     "Mesh.Renumber"=>1.0,
     "Mesh.SaveAll"=>0.0,
+    "Mesh.ReadGroupsOfElements"=>1.0,
+    "Mesh.SaveGroupsOfElements"=>1.0,
+    "Mesh.SaveGroupsOfNodes"=>0.0,
     "Mesh.MshFileVersion"=>4.1,
     "Mesh.Binary"=>0.0,
     # Multiplies serialized vertex coordinates at export (upstream passes it
@@ -963,6 +966,8 @@ function option(name::AbstractString, value::Real)
                         "Mesh.MeshSizeFromCurvature","Mesh.MeshOnlyEmpty",
                         "Mesh.MeshOnlyVisible","Mesh.MaxRetries","Mesh.Renumber",
                         "Mesh.ElementOrder","Mesh.SaveAll","Geometry.OldRuledSurface",
+                        "Mesh.ReadGroupsOfElements","Mesh.SaveGroupsOfElements",
+                        "Mesh.SaveGroupsOfNodes",
                         "Mesh.Algorithm","Mesh.Algorithm3D","Mesh.SecondOrderLinear",
                         "Mesh.SubdivisionAlgorithm",
                         "Mesh.SecondOrderIncomplete","Mesh.RecombineOptimizeTopology",

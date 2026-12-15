@@ -10,8 +10,8 @@
 # volumes; by tag), each entity's nodes in their stored order (mesh_vertices)
 # and its elements in GEntity::getMeshElement order (per element type: lines;
 # triangles, quadrangles; tetrahedra, hexahedra, prisms, pyramids). The
-# writers cover first-order cells; `_gmsh_writer_supported` sends anything
-# else to the older writers.
+# writers cover first-order cells and the UNV writer also handles supported
+# quadratic descriptors. Other elements use the format-specific writers.
 using Printf: Format, format
 
 const _GW_RANK=Dict(:pnt=>1,:lin=>1,:tri=>1,:qua=>2,:tet=>1,:hex=>2,:pri=>3,:pyr=>4)
@@ -27,8 +27,9 @@ struct _GmshWriterView
     node_tags::Vector{UInt64}
 end
 
-function _gmsh_writer_supported(m)
+function _gmsh_writer_supported(m;unv=false)
     m isa MixedMesh && m.entity_data!==nothing || return false
+    unv && return all(b->b isa ElementBlock && haskey(IO._UNV_WRITE_TABLE,b.msh),m.blocks)
     return all(b->b isa ElementBlock && b.msh in _GW_FIRST_ORDER,m.blocks)
 end
 
@@ -292,12 +293,20 @@ function _gmsh_write_bdf(path,m::MixedMesh)
 end
 
 # ── I-DEAS UNV (Mesh.UnvStrictFormat 1, Mesh.SaveGroupsOfElements/Nodes) ─────
-const _GW_UNV=Dict(:lin=>21,:tri=>91,:qua=>94,:tet=>111,:hex=>115,:pri=>112)
 const _GW_E25=Format("%25.16E")
 
 function _gmsh_write_unv(path,m::MixedMesh,physical_names;groups_of_elements::Int=0,
-                         groups_of_nodes::Int=0)
+                         groups_of_nodes::Int=0,physical_groups=nothing)
     v=_gmsh_writer_view(m)
+    if physical_groups!==nothing
+        # UNV can write a group numbered zero. Restore those model memberships
+        # to the writer's local view without changing the cached mesh.
+        for dim in 0:3,tag in get(physical_groups,(dim,0),())
+            i=searchsortedfirst(v.entities,(dim,tag))
+            i<=length(v.entities) && v.entities[i]==(dim,tag) || continue
+            v.physicals[i]=Int32[0;v.physicals[i]]
+        end
+    end
     index,_=_gw_index(v;renumber=false)
     _gw_open(path,"API.write") do io
         print(io,lpad("-1",6),'\n',lpad("2411",6),'\n')
@@ -313,14 +322,17 @@ function _gmsh_write_unv(path,m::MixedMesh,physical_names;groups_of_elements::In
         end
         print(io,lpad("-1",6),'\n',lpad("-1",6),'\n',lpad("2412",6),'\n')
         for (i,e) in enumerate(v.entities),c in v.cells[i]
-            t=_gw_type(m,c);type=get(_GW_UNV,t,0);type==0 && continue
+            # Gmsh skips points and pyramids. A quadratic UNV record visits
+            # its edge nodes between corners, also when writing groups.
+            _gw_type(m,c) in (:pnt,:pyr) && continue
+            type,perm=IO._UNV_WRITE_TABLE[m.blocks[c[1]].msh]
             n=_gw_nvertices(m,c)
             _gw_lpad_int(io,_gw_elem_tag(m,c),10);_gw_lpad_int(io,type,10)
             _gw_lpad_int(io,e[2],10);_gw_lpad_int(io,0,10);_gw_lpad_int(io,7,10)
             _gw_lpad_int(io,n,10);Base.write(io,UInt8('\n'))
             (type==21 || type==24) && print(io,lpad("0",10),lpad("0",10),lpad("0",10),'\n')
             for k in 1:n
-                _gw_lpad_int(io,index[_gw_vertex(m,c,k)],10)
+                _gw_lpad_int(io,index[_gw_vertex(m,c,perm===nothing ? k : perm[k])],10)
                 k%8==0 && Base.write(io,UInt8('\n'))
             end
             # `if(n - 1 % 8 != 7)`: always true, so always a newline.
