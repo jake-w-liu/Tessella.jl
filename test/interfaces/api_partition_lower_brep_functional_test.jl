@@ -1,6 +1,9 @@
 module PartitionLowerBRepFunctionalChecks
 using Test, LinearAlgebra, Tessella
 const A=Tessella.API
+# Exercise the incidence-checked producer even on first-order meshes
+# that also support the Gmsh-compatible partition construction.
+partition_brep(n,tags,parts)=A.mesh.partition(n,tags,parts;strict_brep=true)
 const E=Tessella.Elements
 const CORNERS=[0. 1. 0. 0. 0.;0. 0. 1. 0. 0.;0. 0. 0. 1. -1.]
 const EXTERIOR=UInt64[11 12 13 11 13 12;12 13 11 13 12 11;14 14 14 15 15 15]
@@ -53,7 +56,7 @@ function fixture!(;surfaces=SURFACES,curves=CURVES,points=1:5,point_cells=collec
     return uid-1
 end
 # Tri3 parts follow their carrier Tet4; Line2/Point15 parts are ignored.
-partition!(last_line=709,last_point=805)=A.mesh.partition(2,
+partition!(last_line=709,last_point=805)=partition_brep(2,
     [631:636...,701:last_line...,801:last_point...,501,502],
     vcat(Int32[1,1,1,2,2,2],fill(Int32(1),last_line-700),
          fill(Int32(1),last_point-800),Int32[1,2]))
@@ -285,7 +288,7 @@ end
         A.mesh.add_elements_by_type(11,4,[501,502],vec(TETS))
         A.mesh.generate(3)
         A.option("Mesh.PartitionCreateTopology",1);A.option("Mesh.PartitionCreateGhostCells",1)
-        A.mesh.partition(2,[631:636...,701:703...,501,502],
+        partition_brep(2,[631:636...,701:703...,501,502],
             Int32[1,1,1,2,2,2,1,1,1,1,2])
         rim=child(1,41);top=child(2,30);bottom=child(2,31)
         interface=only(tag for (_,tag) in A.model.get_entities(2)
@@ -387,7 +390,7 @@ end
         A.mesh.generate(3)
         A.option("Mesh.PartitionCreateTopology",1)
         caught=try
-            A.mesh.partition(2,[631:636...,701:703...,801,501,502],
+            partition_brep(2,[631:636...,701:703...,801,501,502],
                 Int32[1,1,1,2,2,2,1,1,1,1,1,2]);nothing
         catch error;error end
         @test caught isa ArgumentError &&
@@ -508,7 +511,7 @@ end
         # border on one Quad4 side and a Quad4 partition interface.
         mixed_fixture!();original=A.mesh.get_elements()
         A.option("Mesh.PartitionCreateGhostCells",1)
-        A.mesh.partition(2,[601:609...,701:704...,801,802,805,806,501,502],
+        partition_brep(2,[601:609...,701:704...,801,802,805,806,501,502],
             Int32[1,1,1,1,1,2,2,2,2,1,1,1,1,1,1,1,1,1,2])
         @test A.model.get_number_of_partitions()==2
         surface_children=Dict(s=>only(tag for (dim,tag) in A.model.get_entities()
@@ -592,7 +595,7 @@ end
         # volume families, with Tri3 and Quad4 outer surfaces.
         prism_fixture!();original=A.mesh.get_elements()
         A.option("Mesh.PartitionCreateGhostCells",1)
-        A.mesh.partition(2,[601:607...,501,502],Int32[1,1,1,2,2,2,2,1,2])
+        partition_brep(2,[601:607...,501,502],Int32[1,1,1,2,2,2,2,1,2])
         @test A.model.get_number_of_partitions()==2
         interface=only(tag for (dim,tag) in A.model.get_entities()
             if dim==2 && A.model.get_parent(2,tag)==(3,11))
@@ -631,7 +634,7 @@ end
         mixed_fixture!(hex_nodes=[1,4,3,2,5,8,7,6])
         before=snapshot()
         caught=try
-            A.mesh.partition(2,[601:609...,701:704...,801,802,805,806,501,502],
+            partition_brep(2,[601:609...,701:704...,801,802,805,806,501,502],
                 Int32[1,1,1,1,1,2,2,2,2,1,1,1,1,1,1,1,1,1,2]);nothing
         catch error;error end
         @test caught isa ArgumentError &&
@@ -641,7 +644,7 @@ end
         mixed_fixture!(extra_quad=[1,2,3,4])
         before=snapshot()
         caught=try
-            A.mesh.partition(2,[601:610...,701:704...,801,802,805,806,501,502],
+            partition_brep(2,[601:610...,701:704...,801,802,805,806,501,502],
                 Int32[1,1,1,1,1,2,2,2,2,1,1,1,1,1,1,1,1,1,1,2]);nothing
         catch error;error end
         @test caught isa ArgumentError &&
@@ -651,7 +654,7 @@ end
         mixed_fixture!(region_bounds=[31,32,33,34,35,36,37,38])
         before=snapshot()
         caught=try
-            A.mesh.partition(2,[601:609...,701:704...,801,802,805,806,501,502],
+            partition_brep(2,[601:609...,701:704...,801,802,805,806,501,502],
                 Int32[1,1,1,1,1,2,2,2,2,1,1,1,1,1,1,1,1,1,2]);nothing
         catch error;error end
         @test caught isa ArgumentError &&
@@ -677,7 +680,7 @@ end
         A.option("Mesh.PartitionCreateTopology",1)
         before=snapshot()
         caught=try
-            A.mesh.partition(2,[601:607...,501,502],Int32[1,1,1,2,2,2,2,1,2]);nothing
+            partition_brep(2,[601:607...,501,502],Int32[1,1,1,2,2,2,2,1,2]);nothing
         catch error;error end
         @test caught isa ArgumentError &&
             occursin("positive oriented volume cells",sprint(showerror,caught))
@@ -851,7 +854,7 @@ end
         # interface border and one generated Line3 seam for the rest.
         p=p2_tets_fixture!();original=A.mesh.get_elements()
         A.option("Mesh.PartitionCreateGhostCells",1)
-        A.mesh.partition(2,[501,502,701:706...,801:803...],
+        partition_brep(2,[501,502,701:706...,801:803...],
             Int32[1,2,1,1,2,2,2,1,1,1,1])
         @test A.model.get_number_of_partitions()==2
         interface=only(tag for (dim,tag) in A.model.get_entities()
@@ -922,7 +925,7 @@ end
         # Hex27 pair: one Quad9 interface and a closed four-cell Line3 seam.
         p2_hexes_fixture!();original=A.mesh.get_elements()
         A.option("Mesh.PartitionCreateGhostCells",1)
-        A.mesh.partition(2,[501,502,701:710...],Int32[1,2,1,1,1,1,1,2,2,2,2,2])
+        partition_brep(2,[501,502,701:710...],Int32[1,2,1,1,1,1,1,2,2,2,2,2])
         @test A.model.get_number_of_partitions()==2
         interface=only(tag for (dim,tag) in A.model.get_entities()
             if dim==2 && A.model.get_parent(2,tag)==(3,11))
@@ -941,7 +944,7 @@ end
         # Tet10 + Prism18 share a Tri6; the Prism Surface child keeps Tri6 and
         # Quad9 blocks and the interface is a single Tri6 cell.
         p2_tet_prism_fixture!();original=A.mesh.get_elements()
-        A.mesh.partition(2,[501,502,701:707...],Int32[1,2,1,1,1,1,2,2,2])
+        partition_brep(2,[501,502,701:707...],Int32[1,2,1,1,1,1,2,2,2])
         @test A.model.get_number_of_partitions()==2
         interface=only(tag for (dim,tag) in A.model.get_entities()
             if dim==2 && A.model.get_parent(2,tag)==(3,11))
@@ -969,7 +972,7 @@ end
         p2_tets_fixture!(curve_maker=foreign)
         before=snapshot()
         caught=try
-            A.mesh.partition(2,[501,502,701:706...,801:803...],
+            partition_brep(2,[501,502,701:706...,801:803...],
                 Int32[1,2,1,1,2,2,2,1,1,1,1]);nothing
         catch error;error end
         @test caught isa ArgumentError &&
@@ -1006,7 +1009,7 @@ end
         A.option("Mesh.PartitionCreateTopology",1)
         before=snapshot()
         caught=try
-            A.mesh.partition(2,[501,502,701:707...],
+            partition_brep(2,[501,502,701:707...],
                 Int32[1,2,1,1,2,2,2,1,1]);nothing
         catch error;error end
         @test caught isa ArgumentError &&
@@ -1018,7 +1021,7 @@ end
         p2_tets_fixture!(tet_b=flipped)
         before=snapshot()
         caught=try
-            A.mesh.partition(2,[501,502,701:706...,801:803...],
+            partition_brep(2,[501,502,701:706...,801:803...],
                 Int32[1,2,1,1,2,2,2,1,1,1,1]);nothing
         catch error;error end
         @test caught isa ArgumentError &&
@@ -1116,7 +1119,7 @@ end
         # junction vertices; the rim certificate only requires every incident
         # volume to contribute exactly two facets on the edge.
         junction_fixture!()
-        A.mesh.partition(3,junction_tags(),junction_parts())
+        partition_brep(3,junction_tags(),junction_parts())
         jpoints=sort!(collect(tag for (_,tag) in A.model.get_entities(0)
             if A.model.get_parent(0,tag)==(2,30)))
         @test length(jpoints)==2
@@ -1163,7 +1166,7 @@ end
         # The four-volume fan has no exterior carriers on its junction edge —
         # the seam adopts the Region parent and the full partition membership.
         junction_fixture!(fan=true)
-        A.mesh.partition(4,UInt64[601:608...;501:504...],
+        partition_brep(4,UInt64[601:608...;501:504...],
             Int32[1,1,2,2,3,3,4,4,1,2,3,4])
         fseam=only(tag for (_,tag) in A.model.get_entities(1)
             if length(A.model.get_partitions(1,tag))==4)
@@ -1179,7 +1182,7 @@ end
         # A declared Curve can itself be the junction edge: every incident
         # interface binds it and its declared Point children serve as junctions.
         junction_fixture!(declared=true)
-        A.mesh.partition(3,junction_tags(declared=true),junction_parts(declared=true))
+        partition_brep(3,junction_tags(declared=true),junction_parts(declared=true))
         @test Set(tag for (_,tag) in A.model.get_entities(0)
             if A.model.get_parent(0,tag)[1]==0)==Set([child(0,7),child(0,8),child(0,9)])
         @test A.model.get_partitions(0,child(0,7))==[1,2,3]
@@ -1196,7 +1199,7 @@ end
         # A second-order junction emits a Line3 junction seam carrying the
         # junction edge's actual mid node; junction points stay corner-only.
         p=p2_junction_fixture!()
-        A.mesh.partition(3,UInt64[501:503...;601:608...],
+        partition_brep(3,UInt64[501:503...;601:608...],
             Int32[1,2,3,1,1,2,2,2,3,3,3])
         pseam=only(tag for (_,tag) in A.model.get_entities(1)
             if length(A.model.get_partitions(1,tag))==3)
@@ -1212,7 +1215,7 @@ end
         junction_fixture!()
         before=snapshot()
         caught=try
-            A.mesh.partition(4,junction_tags(),junction_parts());nothing
+            partition_brep(4,junction_tags(),junction_parts());nothing
         catch error;error end
         @test caught isa ArgumentError && snapshot()==before
         junction_fixture!(declared=true)
@@ -1222,7 +1225,7 @@ end
         coincident_parts=vcat(junction_parts(declared=true)[1:8],Int32(3),
                               junction_parts(declared=true)[9:end])
         caught=try
-            A.mesh.partition(3,UInt64[601:609...;701:703...;801:803...;501:503...],
+            partition_brep(3,UInt64[601:609...;701:703...;801:803...;501:503...],
                 coincident_parts);nothing
         catch error;error end
         @test caught isa ArgumentError && snapshot()==before
@@ -1284,7 +1287,7 @@ coincident_parts(;rim=false)=rim ?
         # opposite signs. No duplicate interface entity or cell is emitted —
         # validate's duplicate-cell certificate stays intact.
         coincident_fixture!();original=A.mesh.get_elements()
-        A.mesh.partition(2,coincident_tags(),coincident_parts())
+        partition_brep(2,coincident_tags(),coincident_parts())
         @test A.model.get_number_of_partitions()==2
         shared=child(2,30)
         @test A.model.get_partitions(2,shared)==[1,2]
@@ -1320,7 +1323,7 @@ coincident_parts(;rim=false)=rim ?
         # binds the declared Curve children, which merge the same [1,2]
         # membership their rim carriers imply.
         coincident_fixture!(rim=true)
-        A.mesh.partition(2,coincident_tags(rim=true),coincident_parts(rim=true))
+        partition_brep(2,coincident_tags(rim=true),coincident_parts(rim=true))
         rshared=child(2,30)
         @test A.model.get_partitions(2,rshared)==[1,2]
         rcurves=[child(1,c) for c in 40:42]
@@ -1337,7 +1340,7 @@ coincident_parts(;rim=false)=rim ?
         coincident_fixture!(one_sided=true)
         before=snapshot()
         caught=try
-            A.mesh.partition(2,coincident_tags(),coincident_parts());nothing
+            partition_brep(2,coincident_tags(),coincident_parts());nothing
         catch error;error end
         @test caught isa ArgumentError &&
             occursin("omits Region facets",sprint(showerror,caught))
@@ -1745,7 +1748,7 @@ end
         # closed Line4 Curve; ghosts and MSH4 round-trip keep P3 blocks.
         p=p3_tets_fixture!();original=A.mesh.get_elements()
         A.option("Mesh.PartitionCreateGhostCells",1)
-        A.mesh.partition(2,[501,502,701:706...,801:803...],
+        partition_brep(2,[501,502,701:706...,801:803...],
             Int32[1,2,1,1,1,2,2,2,1,1,1])
         @test A.model.get_number_of_partitions()==2
         interface=only(tag for (dim,tag) in A.model.get_entities()
@@ -1805,7 +1808,7 @@ end
             Set([(1,46),(2,41),(2,42),(3,11)])
         # Hex64 pair: one Quad16 interface and a closed four-cell Line4 seam.
         p3_hexes_fixture!();original=A.mesh.get_elements()
-        A.mesh.partition(2,[501,502,701:710...],Int32[1,2,1,1,1,1,1,2,2,2,2,2])
+        partition_brep(2,[501,502,701:710...],Int32[1,2,1,1,1,1,1,2,2,2,2,2])
         interface=only(tag for (dim,tag) in A.model.get_entities()
             if dim==2 && A.model.get_parent(2,tag)==(3,11))
         ids,nodes=family(2,interface,36)
@@ -1824,7 +1827,7 @@ end
         for (fixture,tags) in ((p3_prisms_fixture!,701:708),
                                (p3_pyrs_fixture!,701:708))
             fixture();original=A.mesh.get_elements()
-            A.mesh.partition(2,[501,502,collect(tags)...],
+            partition_brep(2,[501,502,collect(tags)...],
                 Int32[1,2,1,1,1,1,2,2,2,2])
             interface=only(tag for (dim,tag) in A.model.get_entities()
                 if dim==2 && A.model.get_parent(2,tag)==(3,11))
@@ -1858,7 +1861,7 @@ end
             end)
             before=snapshot()
             caught=try
-                A.mesh.partition(2,[501,502,701:706...,801:803...,900],
+                partition_brep(2,[501,502,701:706...,801:803...,900],
                     Int32[1,2,1,1,1,2,2,2,1,1,1,1]);nothing
             catch error;error end
             @test caught isa ArgumentError &&
@@ -1877,7 +1880,7 @@ end
         # lattice order under whichever carrier orientation was chosen.
         p=p4_tets_fixture!();original=A.mesh.get_elements()
         A.option("Mesh.PartitionCreateGhostCells",1)
-        A.mesh.partition(2,[501,502,701:706...,801:803...],
+        partition_brep(2,[501,502,701:706...,801:803...],
             Int32[1,2,1,1,1,2,2,2,1,1,1])
         @test A.model.get_number_of_partitions()==2
         interface=only(tag for (dim,tag) in A.model.get_entities()
@@ -1934,7 +1937,7 @@ end
             Set([(1,46),(2,41),(2,42),(3,11)])
         # Hex125 pair: one Quad25 interface and a closed four-cell Line5 seam.
         p=p4_hexes_fixture!();original=A.mesh.get_elements()
-        A.mesh.partition(2,[501,502,701:710...],
+        partition_brep(2,[501,502,701:710...],
             Int32[1,2,1,1,1,1,1,2,2,2,2,2])
         interface=only(tag for (dim,tag) in A.model.get_entities()
             if dim==2 && A.model.get_parent(2,tag)==(3,11))
@@ -1954,7 +1957,7 @@ end
         for (fixture,tags) in ((p4_prisms_fixture!,701:708),
                                (p4_pyrs_fixture!,701:708))
             fixture();original=A.mesh.get_elements()
-            A.mesh.partition(2,[501,502,collect(tags)...],
+            partition_brep(2,[501,502,collect(tags)...],
                 Int32[1,2,1,1,1,1,2,2,2,2])
             interface=only(tag for (dim,tag) in A.model.get_entities()
                 if dim==2 && A.model.get_parent(2,tag)==(3,11))
@@ -1967,7 +1970,7 @@ end
         end
         # Order 5 travels the same path: Tet56 pair, Tri21 interface, Line6 seam.
         p=p4_tets_fixture!(5);original=A.mesh.get_elements()
-        A.mesh.partition(2,[501,502,701:706...,801:803...],
+        partition_brep(2,[501,502,701:706...,801:803...],
             Int32[1,2,1,1,1,2,2,2,1,1,1])
         interface=only(tag for (dim,tag) in A.model.get_entities()
             if dim==2 && A.model.get_parent(2,tag)==(3,11))
@@ -2028,7 +2031,7 @@ end
         @test length(slave_nodes)==3 && link.affine!==nothing
         @test count(!isnothing,cached.entity_data.node_parametric)==6
         # Surface cells follow their carrier Tet4; Tet 502 gets part 2.
-        A.mesh.partition(2,[631:638...,501,502,503],
+        partition_brep(2,[631:638...,501,502,503],
             Int32[1,1,2,1,1,1,1,2,1,2,1])
         cached=A._cached_mesh_locked("test")
         # Periodic links stay bound to the original entities (Gmsh convention):
@@ -2112,14 +2115,14 @@ end
         # The bare Tet4 producer follows the same determinism rule.
         bare_tet_fixture!()
         A.option("General.NumThreads",1)
-        A.mesh.partition(2,[501,502],Int32[1,2])
+        partition_brep(2,[501,502],Int32[1,2])
         bare_one=joinpath(mktempdir(),"bare-serial.msh");A.write(bare_one)
         one=A._cached_mesh_locked("test")
         @test Tessella.validate(one).ok
         bare_bytes=read(bare_one);rm(bare_one)
         bare_tet_fixture!()
         A.option("General.NumThreads",4)
-        A.mesh.partition(2,[501,502],Int32[1,2])
+        partition_brep(2,[501,502],Int32[1,2])
         bare_two=joinpath(mktempdir(),"bare-threaded.msh");A.write(bare_two)
         two=A._cached_mesh_locked("test")
         @test Tessella.validate(two).ok

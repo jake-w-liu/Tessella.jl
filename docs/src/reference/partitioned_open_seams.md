@@ -1,6 +1,6 @@
 # Partition interface seams across original Surfaces
 
-The Tri3/Tet4 partition producer also accepts a new interface whose border
+With `strict_brep=true`, a Tri3/Tet4 mesh can have a new interface whose border
 crosses several original discrete Surfaces. Its actual lower Tri3 incidences
 select the seam's original Surface parent and signed child Surface incidences.
 Each nonbranching connected open path or closed cycle emits actual Line2 Curve
@@ -22,11 +22,5 @@ preserves the partial lower topology seen through the public Gmsh4.15.2 API;
 it does not reconstruct missing Point or original Curve topology. Curve paths
 must be connected, have at most one incoming and outgoing edge per node, and
 use only actual seam incidences. Disconnected components emit separate Curves.
-Branches, triple junctions, missing lower carriers, coincident original/new
-Tri3 roles, pre-existing Curve/Point cell or node roles, periodic data and
-high-order/parametric data still reject before publication. Normal mesh
-validation and the duplicate-cell guard stay enabled.
-
-Entity and cell ordering follows interface edge discovery and chain emission;
-it is not inferred from sorted coordinates. General Gmsh partition ordering
-and complete lower-BRep parity are not guaranteed.
+For junctions and coincident interface cells, see
+[declared topology](partitioned_declared_brep.md).

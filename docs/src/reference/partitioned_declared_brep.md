@@ -1,6 +1,6 @@
 # Declared Curve/Point lower-BRep partition production
 
-The lower-BRep partition producer accepts pre-existing `Line2` cells on
+With `strict_brep=true`, `API.mesh.partition` accepts pre-existing `Line2` cells on
 discrete Curve entities and `Point15` cells on discrete Point entities,
 declared through signed `add_discrete_entity` boundary lists. It preserves
 that declared topology while partitioning Surface and Volume cells.
