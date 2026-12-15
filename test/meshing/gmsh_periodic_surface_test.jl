@@ -30,6 +30,36 @@ function periodic_face(build,h)
     end
 end
 
+@testset "Periodic cylinder keeps curve and surface parameters" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.model.occ.add_cylinder(0,0,0,0,0,1,0.5)
+        A.model.occ.synchronize()
+        A.option("Mesh.MeshSizeMin",0.35)
+        A.option("Mesh.MeshSizeMax",0.35)
+        A.mesh.generate(2)
+        # The seam's retained nodes carry one parameter each. The inserted
+        # face nodes have two. Both pass through the periodic face producer.
+        seam,_,u=A.mesh.get_nodes(1,2)
+        face,xyz,uv=A.mesh.get_nodes(2,1)
+        @test length(seam)==length(u)==2
+        @test !isempty(face) && length(uv)==2length(face)
+        @test A.model.get_value(2,1,uv) ≈ xyz atol=1e-12
+        @test all(in(A.mesh.get_elements(2,1)[3][1]),seam)
+        if EXACT
+            # Gmsh 4.15.2, Windows x86-64, one thread.
+            @test length(A.mesh.get_nodes()[1])==54
+            @test length(face)==26
+            @test length(A.mesh.get_elements(2,1)[2][1])==74
+            @test u==[0.33333333333333254,0.6666666666666647]
+            @test uv[1:2]==[5.658697747485618,0.5001930983283165]
+        end
+    finally
+        A.finalize()
+    end
+end
+
 @testset "meshGeneratorPeriodic: sphere and torus as Gmsh 4.15.2" begin
     n,t,first,p,cell=periodic_face(occ->occ.add_sphere(0,0,0,1),0.5)
     if EXACT

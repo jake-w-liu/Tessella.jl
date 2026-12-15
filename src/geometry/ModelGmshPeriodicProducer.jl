@@ -20,13 +20,13 @@
 struct _GmshPeriodicNodes
     tags::Vector{UInt64}
     owners::Vector{Tuple{Int,Int32}}
-    parameters::Vector{Union{Nothing,Vector{Float64}}}
+    parameters::NodeParameterColumn
     world::Vector{NTuple{3,Float64}}
     index::Dict{UInt64,Int}
     points::Dict{Int,Int}
 end
 _GmshPeriodicNodes()=_GmshPeriodicNodes(UInt64[],Tuple{Int,Int32}[],
-    Union{Nothing,Vector{Float64}}[],NTuple{3,Float64}[],Dict{UInt64,Int}(),Dict{Int,Int}())
+    NodeParameterColumn(),NTuple{3,Float64}[],Dict{UInt64,Int}(),Dict{Int,Int}())
 
 function _gmsh_periodic_node!(nodes::_GmshPeriodicNodes,mesh,row,caller)
     data=mesh.entity_data
@@ -38,7 +38,7 @@ function _gmsh_periodic_node!(nodes::_GmshPeriodicNodes,mesh,row,caller)
     owner=data.node_entities[row]
     parameter=data.node_parametric[row]
     push!(nodes.tags,tag);push!(nodes.owners,owner);push!(nodes.world,point)
-    push!(nodes.parameters,parameter===nothing ? nothing : copy(parameter))
+    push!(nodes.parameters,parameter)
     position=length(nodes.tags);nodes.index[tag]=position
     owner[1]==0 && (nodes.points[Int(owner[2])]=position)
     return position
@@ -581,7 +581,7 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
     N=length(rows)
     coords=Matrix{Float64}(undef,3,N);physical=Matrix{Float64}(undef,3,N)
     owners=Vector{Tuple{Int,Int32}}(undef,N)
-    parameters=Vector{Union{Nothing,Vector{Float64}}}(undef,N)
+    parameters=NodeParameterColumn(undef,N)
     tags=Vector{UInt64}(undef,N);retained=falses(N)
     alternates=Vector{Vector{NTuple{2,Float64}}}(undef,N)
     # Interior nodes have no seam copy; they share one empty list (the lists
@@ -599,7 +599,7 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
         else
             coords[1,k]=T.x[row];coords[2,k]=T.y[row];coords[3,k]=0.0
             physical[:,k].=trace.world[row]
-            owners[k]=(2,Int32(tag));parameters[k]=[T.x[row],T.y[row]]
+            owners[k]=(2,Int32(tag));parameters[k]=NodeParameter(T.x[row],T.y[row])
             tags[k]=labels[row]
             alternates[k]=no_alternates
         end
