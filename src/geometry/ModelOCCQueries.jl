@@ -43,14 +43,11 @@ end
 
 # NURBS control-polytope box — the `Bnd_Box`-style padded hull the synced
 # `_model_entity_bounding_box` reports for tensor surfaces.
-function _model_occ_controls_box(controls)
-    bounds=_MODEL_EMPTY_BOUNDS
-    for p in controls
-        bounds=_model_bounds_include(bounds,(p[1],p[2],p[3]))
-    end
-    return (bounds[1]-1e-7,bounds[2]-1e-7,bounds[3]-1e-7,
-            bounds[4]+1e-7,bounds[5]+1e-7,bounds[6]+1e-7)
-end
+_model_occ_controls_box(controls)=_model_occ_pad_box(_model_occ_box_points(controls))
+
+@inline _model_occ_pad_box(bounds)=
+    (bounds[1]-1e-7,bounds[2]-1e-7,bounds[3]-1e-7,
+     bounds[4]+1e-7,bounds[5]+1e-7,bounds[6]+1e-7)
 
 # A partial sphere patch (records carrying `lat1`/`lat2`/`angle`) can
 # reach an axis-aligned extremum in the patch interior — the point whose
@@ -176,7 +173,7 @@ function _model_occ_shape_bbox(kernel,id)
             return _occ_torus_bounding_box(win===nothing ? rec :
                 _occ_torus_window_record(rec,win))
         end
-        haskey(rec,:patch) &&
+        haskey(rec,:patch) && !get(rec,:ruled_bounds,false) &&
             return _model_occ_controls_box(rec.patch.surface.controls)
         # Plane faces and ruled rim faces (cylinder, cone) reach every
         # axis-aligned extremum on a boundary edge — the recursive child
@@ -191,6 +188,8 @@ function _model_occ_shape_bbox(kernel,id)
     end
     bounds[1]==Inf && throw(ErrorException(
         "OCC.get_bounding_box: OCC shape has no geometry"))
+    d==2 && get(g.geometry,:ruled_bounds,false) &&
+        return _model_occ_pad_box(bounds)
     return bounds
 end
 

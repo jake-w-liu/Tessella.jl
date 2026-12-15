@@ -211,14 +211,14 @@ function _model_volume_bounds(
     end
     # A sphere face bulges past its boundary curves (a whole sphere's wire
     # is one meridian; a cap cut by a plane reaches its apex in the face
-    # interior), and a whole torus sector past its seam circles — union the
-    # face boxes so a shelled Boolean result is not boxed by its edges alone.
+    # interior), and a whole torus sector past its seam circles. Include
+    # the padded NURBS face boxes here as well, matching the OCC registry.
     for shell in m.volumes[tag]
         for signed_surface in m.surface_loops[shell]
             surface=abs(signed_surface)
             g=get(m.surface_geometry,surface,nothing)
             (g!==nothing && hasproperty(g,:occ)) || continue
-            if g.occ===:sphere
+            if g.occ===:sphere || _model_nurbs_surface(g)
                 bounds=_model_bounds_union(bounds,
                     _model_entity_bounding_box(m,2,surface,caller))
             elseif g.occ===:torus
@@ -232,23 +232,6 @@ function _model_volume_bounds(
                 bounds=_model_bounds_union(bounds,_occ_torus_bounding_box(
                     _occ_torus_window_record(rec,win)))
             end
-        end
-    end
-    # NURBS faces bound by their control hull (BRepBndLib over the poles),
-    # which no boundary curve reaches — union the padded hull so a shelled
-    # volume with tensor surfaces reports the same box the OCC kernel does.
-    for shell in m.volumes[tag]
-        for signed_surface in m.surface_loops[shell]
-            g=get(m.surface_geometry,abs(signed_surface),nothing)
-            _model_nurbs_surface(g) || continue
-            controls=g.patch.surface.controls
-            hull=_MODEL_EMPTY_BOUNDS
-            for p in controls
-                hull=_model_bounds_include(hull,(p[1],p[2],p[3]))
-            end
-            bounds=_model_bounds_union(bounds,
-                (hull[1]-1e-7,hull[2]-1e-7,hull[3]-1e-7,
-                 hull[4]+1e-7,hull[5]+1e-7,hull[6]+1e-7))
         end
     end
     return _model_bounds_checked(bounds,caller,entity)
@@ -463,13 +446,10 @@ function _model_entity_bounding_box_selected(m::GeoModel,::Val{2},tag::Int,calle
     surface_geometry!==nothing && hasproperty(surface_geometry,:natural_bounds) &&
         return _model_bounds_checked(_occ_natural_surface_bbox(surface_geometry),
             caller,"Surface[$tag]")
+    ruled_bounds=false
     if _model_nurbs_surface(surface_geometry)
-        controls=surface_geometry.patch.surface.controls
-        return ntuple(6) do index
-            axis=mod1(index,3)
-            values=(point[axis] for point in controls)
-            index<=3 ? minimum(values)-1e-7 : maximum(values)+1e-7
-        end
+        ruled_bounds=get(surface_geometry,:ruled_bounds,false)
+        ruled_bounds || return _model_occ_controls_box(surface_geometry.patch.surface.controls)
     end
     # A sphere's wire only spans a single meridian; its face bbox is the
     # analytic ball box. Cylinder/cone faces reduce to their end circles,
@@ -508,6 +488,7 @@ function _model_entity_bounding_box_selected(m::GeoModel,::Val{2},tag::Int,calle
         bounds=_model_bounds_union(
             bounds,_model_curve_bounding_box(m,curve,caller))
     end
+    ruled_bounds && (bounds=_model_occ_pad_box(bounds))
     return _model_bounds_checked(bounds,caller,"Surface[$tag]")
 end
 

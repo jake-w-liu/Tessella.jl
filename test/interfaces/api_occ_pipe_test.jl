@@ -37,10 +37,10 @@ end
         @test !isempty(out)
         f=first(dt for dt in out if dt[1]==2)[2]
         @test occ.get_mass(2,f)≈π atol=1e-8
-        xmin,ymin,zmin,xmax,ymax,zmax=occ.get_bounding_box(2,f)
-        @test xmin≈-0.5 atol=1e-6
-        @test xmax≈0.5 atol=1e-6
-        @test zmax≈1.0 atol=1e-6
+        # The circular sections attain all extrema of the ruled patch.
+        # The rational control polygon reaches twice the radius.
+        padded(z)=[-0.5-1e-7,-0.5-1e-7,z-1e-7,0.5+1e-7,0.5+1e-7,z+1+1e-7]
+        @test collect(occ.get_bounding_box(2,f))≈padded(0.0) atol=1e-12
 
         # ── face profile → solid pipe (exact cylinder volume) ────────
         dk=occ.add_disk(0.0,0.0,2.0,0.5,0.5)
@@ -54,6 +54,10 @@ end
         @test c[1]≈0.0 atol=1e-9
         @test c[2]≈0.0 atol=1e-9
         @test c[3]≈2.5 atol=1e-9
+        @test collect(occ.get_bounding_box(3,vt))≈padded(2.0) atol=1e-12
+        occ.synchronize()
+        @test collect(A.model.get_bounding_box(2,f))≈padded(0.0) atol=1e-12
+        @test collect(A.model.get_bounding_box(3,vt))≈padded(2.0) atol=1e-12
 
         # ── arc spine → quarter-torus tube ───────────────────────────
         # Spine: 90° circle arc r=1 in the xy plane from (1,0,0) to

@@ -9,8 +9,8 @@
 # edge. Swept vertices/lateral edges/top edges deduplicate across
 # inputs like upstream's single compound. `numElements`/`heights`/
 # `recombine` transport onto the Julia-native Layers machinery (the
-# upstream `ExtrudeMesh` attachment); curved profiles, solid or wire
-# inputs and in-plane directions reject loudly in phase 1 so
+# upstream `ExtrudeMesh` attachment); unsupported inputs and
+# in-plane directions reject in phase 1 so
 # rejections leave the registry untouched. Face records bake their
 # intended outward normal into the stored `axis` (the solid measure
 # path reads `σ·axis`), so `get_mass` verifies orientation end-to-end.
@@ -211,9 +211,9 @@ end
         (()->occ.extrude([(1,c)],0.0,0.0,1.0),
          "extrusion of OCC curve kind circle is not yet supported"),
         (()->occ.extrude([(2,disk)],1.0,0.0,0.0),
-         "extrusion of a disk must follow its surface normal"),
-        (()->occ.extrude([(2,ell)],0.0,0.0,1.0),
-         "extrusion of elliptical profiles is not yet supported"),
+         "coplanar with the surface"),
+        (()->occ.extrude([(2,ell)],0.0,1.0,0.0),
+         "coplanar with the surface"),
         (()->occ.extrude([(2,f)],0.0,0.0,1.0;heights=[0.5,1.0]),
          "heights requires numElements"),
         (()->occ.extrude([(2,f)],0.0,0.0,1.0;numElements=[0]),
@@ -230,8 +230,8 @@ end
         # A trailing invalid input rejects the whole call — nothing binds.
         (()->occ.extrude([(2,f),(2,999)],0.0,0.0,1.0),
          "Unknown OpenCASCADE entity of dimension 2 with tag 999"),
-        (()->occ.extrude([(2,f),(2,disk)],1.0,0.0,1.0),
-         "extrusion of a disk must follow its surface normal"),
+        (()->occ.extrude([(0,p[1]),(2,disk)],1.0,0.0,0.0),
+         "coplanar with the surface"),
     ]
     for (fnc,frag) in cases
         before=snapshot()
@@ -239,6 +239,14 @@ end
         @test occursin(frag,text)
         @test snapshot()==before
     end
+    # A nonzero normal component suffices even for a curved profile.
+    # The volume is the base area times the normal displacement.
+    cylinder=occ.extrude([(2,ell)],0.0,0.0,1.0)
+    @test occ.get_mass(3,only(t for (d,t) in cylinder if d==3))≈2π atol=1e-8
+    swept=occ.extrude([(2,f),(2,disk)],1.0,0.0,1.0)
+    volumes=[t for (d,t) in swept if d==3]
+    @test [occ.get_mass(3,t) for t in volumes]≈[2.0,π] atol=1e-8
+    @test collect(occ.get_center_of_mass(3,last(volumes)))≈[0.5,20.0,0.5] atol=1e-8
 end
 
 @testset "occ.extrude prism mesh" begin

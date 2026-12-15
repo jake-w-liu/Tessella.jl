@@ -208,27 +208,29 @@ end
 
 @testset "occ.add_surface_loop sewing — curved/closed edges" begin
     occ=_occ_setup()
-    # A sphere lateral carries degenerate pole edges embedding the face
-    # record — the sewn copy must rebind `face` onto the fresh geometry so
-    # the pole pcurve lookup still resolves under the welded tags.
+    # A single sphere face already shares its seam. Gmsh 4.15.2 wraps it
+    # in a new shell while reusing both poles, all three edges and the face.
     occ.add_sphere(0.0,0.0,0.0,1.0)
+    original=occ.get_entities()
     sphere_face=only(t for (_,t) in occ.get_entities(2))
     shell=occ.add_surface_loop([sphere_face];sewing=true)
     occ.synchronize()
     m=_current_model()
     kernel=m.occ_kernel
-    sewn_ct=[t for (_,t) in occ.get_entities(1)]
-    # sewn graph: 2 pole vertices, 3 curves (2 degenerate + meridian),
-    # 1 face copy.
-    @test length(sewn_ct)==6
+    @test occ.get_entities()==original
+    @test Tuple(length(occ.get_entities(d)) for d in 0:3)==(2,3,1,1)
+    @test m.surface_loops[shell]==[sphere_face]
+    poles=0
     for (_,ct) in occ.get_entities(1)
         id=kernel.bindings[(1,ct)]
         g=kernel.shapes[id].geometry.geometry
         hasproperty(g,:face) || continue
+        poles+=1
         @test haskey(g.face.pcurves,ct) && g.face.pcurves[ct].fwd!==nothing
         # the embedded-face eval still lands on the (unit) sphere surface
         @test abs(M._occ_modulus(M._occ_degenerate_point(g,ct,1.0))-1)<1e-9
     end
+    @test poles==2
     # A mirrored cylinder's lateral sews to its source: the z=0 rim circle
     # is a *closed* coincident edge stored direction-reversed — the weld
     # must flip the member's pcurve column onto the shared param map.
