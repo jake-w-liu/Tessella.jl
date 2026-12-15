@@ -2334,6 +2334,15 @@ function _model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,
         snap=_occ_explorer_snapshot(kernel,vid)
         blended=UInt64[kernel.bindings[(1,abs(_model_occ_requested_tag(c,
             caller)))] for c in curve_tags]
+        # The reference face determines the direction across the chamfer
+        # even for equal setbacks. The two faces are in shell order here.
+        for (edge, surface) in zip(blended, surface_tags)
+            surface == 0 && continue
+            sides = snap.efaces[edge]
+            if sides[2] == kernel.bindings[(2, abs(Int(surface)))]
+                reverse!(sides)
+            end
+        end
         # `_fillet` unbinds the volume with its sub-shapes before binding
         # the result (`removeVolume`), so the new faces, curves and points
         # take the lowest free tags as in Gmsh: the old sub-shapes nothing
@@ -3961,8 +3970,11 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
             uA=_occ_cross(t,nA); uB=_occ_cross(t,nB)
             uA=_occ3_scale(uA,1.0/_occ_modulus(uA))
             uB=_occ3_scale(uB,1.0/_occ_modulus(uB))
-            _dot3(uA,_occ3_sub(fcenters[fA],em))<0 && (uA=(.-uA))
-            _dot3(uB,_occ3_sub(fcenters[fB],em))<0 && (uB=(.-uB))
+            # Move into the other plane's material half-space. The origin
+            # of a plane trimmed by an earlier chamfer can lie on the
+            # edge or even outside the face.
+            _dot3(uA, nB) > 0 && (uA = .-uA)
+            _dot3(uB, nA) > 0 && (uB = .-uB)
             for vv in (va,vb)
                 vv in circ_verts && throw(ArgumentError(
                     "$caller: filleted edges share a vertex — " *
@@ -4061,6 +4073,12 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
                     arc_at[(fC,vv)]=s
                 end
                 push!(ends,_OCCFilletEnd(vv,tA,tB,s,cen,kind,fC,sA,sB))
+            end
+            # Meeting corners can consume both ends of a tangent line.
+            # Check before allocating points or edges for the new shell.
+            for (p, q) in ((ends[1].tA, ends[2].tA), (ends[1].tB, ends[2].tB))
+                _dot3(_occ3_sub(q, p), t) > _OCC_CONFUSION || throw(ArgumentError(
+                    "$caller: fillet on Curve[$et] collapses or inverts a tangent edge"))
             end
             tA_of=Dict{UInt64,NTuple{3,Float64}}()
             tB_of=Dict{UInt64,NTuple{3,Float64}}()
@@ -4182,6 +4200,41 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
             id, kernel.shapes[id].children[1]!=i0
         end
         end_edge=Dict{Tuple{UInt64,UInt64},UInt64}()
+        # Bind the boundary of each cylinder in its own directions before
+        # the adjacent planes reuse these edges in either direction.
+        for eid in blended
+            haskey(fillet_of, eid) || continue
+            spec = fillet_of[eid]
+            e0, e1 = spec.ends
+            lidA, _ = _line(e0.tA, e1.tA)
+            lidB, _ = _line(e0.tB, e1.tB)
+            for lid in (lidA, lidB)
+                _occ_fillet_tangent!(kernel, lid, e0.s, spec.t)
+            end
+            end_uses = Vector{Tuple{UInt64,Bool}}[]
+            for e in (e0, e1)
+                eu = Tuple{UInt64,Bool}[]
+                if e.kind === :pair
+                    if haskey(line_req, e.sA)
+                        push!(eu, _ell(e.tA, e.tB, e.cen))
+                    else
+                        i, d = _ell(e.tB, e.tA, e.cen)
+                        push!(eu, (i, !d))
+                    end
+                elseif e.kind === :planes
+                    for (f, P, Q) in plane_ends[(eid, e.v)].segs
+                        push!(eu, _pell(P, Q, e.s,
+                            e.v == spec.va ? spec.t : _occ3_scale(spec.t, -1.0),
+                            spec.r, fnormals[f]))
+                    end
+                else
+                    push!(eu, _arc(e.tA, e.tB, e.cen))
+                end
+                push!(end_uses, eu)
+                end_edge[(eid, e.v)] = eu[1][1]
+            end
+            fillet_of[eid] = merge(spec, (; lidA, lidB, end_uses))
+        end
         new_face=Dict{UInt64,Int}()
         for (fid,_) in shell_uses
             wid=wire_of[fid]
@@ -4293,59 +4346,30 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
             frev_of,new_face2,shell_uses,caller)
         for (eid,spec) in fillet_of
             e0,e1=spec.ends
-            lidA,dirA=_line(e0.tA,e1.tA)
-            lidB,dirB=_line(e0.tB,e1.tB)
-            # each end's edges from its tangent point on face A to face B
-            end_uses=Vector{Tuple{UInt64,Bool}}[]
-            for e in (e0,e1)
-                eu=Tuple{UInt64,Bool}[]
-                if e.kind===:pair
-                    if haskey(line_req,e.sA)
-                        push!(eu,_ell(e.tA,e.tB,e.cen))
-                    else
-                        i,d=_ell(e.tB,e.tA,e.cen); push!(eu,(i,!d))
-                    end
-                elseif e.kind===:planes
-                    for (f,P,Q) in plane_ends[(eid,e.v)].segs
-                        push!(eu,_pell(P,Q,e.s,
-                            e.v==spec.va ? spec.t : _occ3_scale(spec.t,-1.0),
-                            spec.r,fnormals[f]))
-                    end
-                else
-                    push!(eu,_arc(e.tA,e.tB,e.cen))
-                end
-                push!(end_uses,eu)
-                end_edge[(eid,e.v)]=eu[1][1]
-            end
+            (; lidA, lidB, end_uses) = spec
             s0=e0.s
             # (a corner end's tangent points sit off the axis plane at s0)
             X=e0.kind===:free ? _occ3_scale(_occ3_sub(e0.tA,s0),1.0/spec.r) :
                 _occ_fillet_radial(e0.tA,s0,spec.t,spec.r)
-            # The record frame must stay right-handed (X×Y=axis): when
-            # t_B lies on the -Y side, flip the axis rather than Y so
-            # the sweep reads positive.
+            # u runs from the first face to the second. v always follows
+            # the source edge. A left-handed chart reverses the shell use.
             axisc=spec.t
             Y=_occ_crossed(axisc,X)
             db=e0.kind===:free ? _occ3_sub(e0.tB,s0) :
                 _occ_fillet_radial(e0.tB,s0,spec.t,1.0)
             θB=atan(_dot3(db,Y),_dot3(db,X))
-            if θB<0
-                axisc=(.-axisc); Y=(.-Y)
+            reversed = θB < 0
+            if reversed
+                Y = .-Y
                 θB=-θB
             end
             L=_occ_modulus(_occ3_sub(spec.pb,spec.pa))
+            v_bounds = _occ_fillet_axial_bounds(kernel, end_uses, s0, axisc)
             pc=Dict{Int,NamedTuple}()
-            tagA=_model_occ_shape_tag(kernel,lidA,caller)
-            tagB=_model_occ_shape_tag(kernel,lidB,caller)
-            # v is the axial coordinate along `axisc`; the stored line
-            # direction may be either way (shared cached lines), so the
-            # pcurve v(t)=dot(origin−s0,axisc)+dot(dir,axisc)·t.
+            # Tangent lines carry the same axial parameter as the face.
             for (lid,u_c) in ((lidA,0.0),(lidB,θB))
-                lg=kernel.shapes[lid].geometry.geometry
-                v0=_dot3(_occ3_sub(lg.origin,s0),axisc)
-                dv=_dot3(lg.dir,axisc)
                 ltag=_model_occ_shape_tag(kernel,lid,caller)
-                pc[ltag]=(fwd=(lin2d=((u_c,v0),(0.0,dv)),),rev=nothing)
+                pc[ltag] = (fwd=(lin2d=((u_c, 0.0), (0.0, 1.0)),), rev=nothing)
             end
             # Arc edge parameters are global circle angles — affine-remap
             # u so the t_A endpoint sits at u=0 and t_B at u=θB.
@@ -4368,14 +4392,13 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
                 pc[atag]=(fwd=(lin2d=((-du*a_off,vv),(du,0.0)),),
                           rev=nothing)
             end
-            # uv loop (0,0)→(θB,0)→(θB,L)→(0,L): T_A up, arc1 across
-            # the top, T_B back down, arc0 back across the bottom.
-            wuses=Tuple{UInt64,Bool}[(lidA,dirA)]
-            append!(wuses,end_uses[2])
-            push!(wuses,(lidB,!dirB))
-            for k in length(end_uses[1]):-1:1
-                a,d=end_uses[1][k]; push!(wuses,(a,!d))
+            # Counterclockwise in the cylinder chart, from the first end.
+            wuses = copy(end_uses[1])
+            push!(wuses, (lidB, false))
+            for (a, d) in Iterators.reverse(end_uses[2])
+                push!(wuses, (a, !d))
             end
+            push!(wuses, (lidA, true))
             wt=_occ_wire_from_uses!(m,wuses,caller)
             wid2=kernel.bindings[(-1,wt)]
             ftag=_model_occ_next_tag(kernel,2,-1,caller)
@@ -4384,10 +4407,11 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
                 _ModelOCCShape(2,(kind=:cylinder,
                     geometry=(occ=:cylinder,center=s0,axis=axisc,
                               X=X,Y=Y,radius=spec.r,height=L,
-                              angle=θB,pcurves=pc)),
+                              angle=θB, pcurves=pc, v_bounds=v_bounds,
+                              reversed=reversed)),
                     UInt64[wid2]))
             kernel.next_shape=fid2+UInt64(1)
-            push!(shell_uses,(fid2,false))
+            push!(shell_uses, (fid2, reversed))
         end
         for c in values(corners)
             length(c.edges)==3 || continue
