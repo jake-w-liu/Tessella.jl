@@ -51,7 +51,7 @@ end
 # OpenCASCADE sews the shell into a solid of volume 1/3. Gmsh 4.15.2:
 # 21/40/24/4 entities, masses 0.29866667, 0.03466667, 0.02533333, 0.02.
 @testset "Fragment of an unoriented Plane Surface shell" begin
-    opened("""
+    script = """
         SetFactory("OpenCASCADE");
         Point(1) = {0,0,0}; Point(2) = {1,0,0}; Point(3) = {1,1,0};
         Point(4) = {0,1,0}; Point(5) = {0.5,0.5,1};
@@ -66,15 +66,22 @@ end
         Volume(1) = {1};
         Box(2) = {0.4,0.4,-0.5, 0.2,0.2,2};
         BooleanFragments{ Volume{1,2}; Delete; }{}
-        """) do
+        """
+    opened(script) do
         @test volumes()==[1,2,3,4]
         @test Tuple(length(A.model.get_entities(d)) for d in 0:3)==(21,40,24,4)
-        vols=[mass(t) for t in 1:4]
-        @test sort(vols)≈sort([1/3-0.104/3,0.104/3,0.076/3,0.02]) rtol=1e-12
-        # Gmsh orders the two rod pieces outside the pyramid top, bottom;
-        # Tessella's split-face order (`_brep_regions_from_first_vertex`)
-        # puts the bottom first here
-        @test_broken vols≈[1/3-0.104/3,0.104/3,0.076/3,0.02]
+        @test [mass(t) for t in 1:4] ≈ [1/3 - 0.104/3, 0.104/3, 0.076/3, 0.02] rtol=1e-12
+    end
+    # The rod's first edge meets a pyramid ridge and the base. With the
+    # rod first, the wire walk visits the shared part, the tip, then the foot.
+    opened(replace(script, "Volume{1,2}" => "Volume{2,1}")) do
+        @test [mass(t) for t in 1:4] ≈ [0.104/3, 0.076/3, 0.02, 1/3 - 0.104/3] rtol=1e-12
+    end
+    # Moving off the ridge leaves two face intersections. The lower
+    # outside piece now precedes the upper one, as in Gmsh 4.15.2.
+    opened(replace(script, "0.4,0.4,-0.5" => "0.41,0.4,-0.5")) do
+        @test mass(3) ≈ 0.02 rtol=1e-12
+        @test mass(4) ≈ 0.0253726666666667 rtol=1e-12
     end
 end
 end
