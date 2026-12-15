@@ -193,10 +193,14 @@ end
                 bounds=api.model.get_bounding_box(2,surface)
                 expected=ntuple(i->(bounds[i]+bounds[i+3])/2,3)
                 own,xyz,uv=api.mesh.get_nodes(2,surface,false,true)
-                @test length(own)==1 && Tuple(xyz)==expected
+                # Built-in curve arc-length integration perturbs a midpoint
+                # by about 1.4e-12 on a unit edge. Require exact agreement
+                # between both node queries and the CAD parametrization.
+                @test length(own)==1
+                @test xyz ≈ collect(expected) atol=3e-12 rtol=0
                 @test length(uv)==2
                 point,parameters,dim,entity=api.mesh.get_node(only(own))
-                @test (dim,entity)==(2,surface) && Tuple(point)==expected
+                @test (dim,entity)==(2,surface) && point==xyz
                 @test api.model.get_value(2,surface,parameters)==point
             end
             for volume in 1:2
