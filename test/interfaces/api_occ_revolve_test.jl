@@ -15,12 +15,9 @@
 # `numElements`/`heights`/`recombine` transport onto the Julia-native
 # Layers machinery (the upstream `ExtrudeMesh` attachment). Partial
 # angles sweep sector topology: rim arcs, rotated "top" copies and the
-# two meridian caps bound the wedge. Non-axial profiles, axis-crossing
-# or multi-wire faces, curved boundaries and solid inputs reject
-# loudly in phase 1 before any bind; under Layers an axis-touching
-# profile and a sub-three-subdivision full turn reject too — the
-# former collapses the column machinery, the latter welds coincident
-# cells onto the source row.
+# two meridian caps bound the wedge. An axial circle sweeps a torus.
+# Partial turns with Layers reject an axis-touching profile before
+# binding any shape. A full turn drops the layer specification.
 
 using Test
 using Tessella
@@ -52,6 +49,24 @@ function _meridian_rect(occ,rho_lo,rho_hi,h_lo,h_hi)
     es=[occ.add_line(ps[1],ps[2]),occ.add_line(ps[2],ps[3]),
         occ.add_line(ps[3],ps[4]),occ.add_line(ps[4],ps[1])]
     return ps,es,occ.add_plane_surface([occ.add_wire(es)])
+end
+
+# A closed profile swept through a full turn has two seams. Each seam
+# is one 3D edge with two distinct traces on the parameter rectangle.
+function _check_revolved_seams(out)
+    face=out[2][2]
+    @test out[3]==out[4]
+    lo,hi=A.model.get_parametrization_bounds(2,face)
+    for (axis,edge) in ((1,out[1][2]),(2,out[3][2]))
+        t=[0.1]
+        fwd=A.model.reparametrize_on_surface(1,edge,t,face,1)
+        rev=A.model.reparametrize_on_surface(1,edge,t,face,0)
+        @test fwd[axis]≈(axis==1 ? hi[axis] : lo[axis]) atol=1e-12
+        @test rev[axis]≈(axis==1 ? lo[axis] : hi[axis]) atol=1e-12
+        xyz=A.model.get_value(1,edge,t)
+        @test A.model.get_value(2,face,fwd)≈xyz atol=1e-10
+        @test A.model.get_value(2,face,rev)≈xyz atol=1e-10
+    end
 end
 
 @testset "occ.revolve point and line inputs" begin
@@ -402,6 +417,29 @@ end
     @test all(o[1]==2 for o in out[9:end])
 end
 
+@testset "occ.revolve full circle in an axial plane" begin
+    occ=_occ_setup()
+    c=occ.add_circle(2.0,0.0,0.0,0.5;zAxis=[0.0,1.0,0.0])
+    out=occ.revolve([(1,c)],0.0,0.0,0.0,0.0,0.0,1.0,2pi)
+    # Gmsh 4.15.2 reports the same parallel for both ends of the
+    # closed profile. Its swept area is (2πr)(2πR) with r=1/2, R=2.
+    @test out==[(1,c),(2,1),(1,2),(1,2)]
+    @test _occ_counts()==Dict(0=>1,1=>2,2=>1)
+    @test occ.get_mass(2,1)≈4π^2 rtol=1e-8
+    occ.synchronize()
+    _check_revolved_seams(out)
+end
+
+@testset "occ.revolve closed spline in an axial plane" begin
+    occ=_occ_setup()
+    pts=[occ.add_point(x,0.0,z) for (x,z) in
+         ((2.5,0.0),(2.0,0.5),(1.5,0.0),(2.0,-0.5))]
+    c=occ.add_spline([pts;first(pts)])
+    out=occ.revolve([(1,c)],0.0,0.0,0.0,0.0,0.0,1.0,2pi)
+    occ.synchronize()
+    _check_revolved_seams(out)
+end
+
 @testset "occ.revolve rejections are atomic" begin
     occ=_occ_setup()
     function check(f)
@@ -425,7 +463,8 @@ end
         numElements=[1]))
     check(()->occ.revolve([(0,p_off)],0.0,0.0,0.0,0.0,0.0,1.0,2pi;
         heights=[0.5]))
-    c=occ.add_circle(2.0,0.0,0.0,0.5;zAxis=[0.0,1.0,0.0])
+    # This circle lies in the xy plane, perpendicular to the axis.
+    c=occ.add_circle(2.0,0.0,0.0,0.5)
     check(()->occ.revolve([(1,c)],0.0,0.0,0.0,0.0,0.0,1.0,2pi))
     _,_,f=_meridian_rect(occ,1.0,2.0,0.0,1.0)
     # A face in the xy plane does not contain the z axis.
