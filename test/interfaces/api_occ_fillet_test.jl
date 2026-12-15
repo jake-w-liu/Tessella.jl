@@ -158,8 +158,15 @@ end
         d2=occ.add_circle(30.1,0.05,1,0.1); m5=occ.add_curve_loop([d2])
         d3=occ.add_circle(29.9,-0.1,2,0.3); m6=occ.add_curve_loop([d3])
         v4=occ.add_thru_sections([m4,m5,m6])[1][2]; occ.synchronize()
-        @test occursin("tube centre",_errtext(()->occ.fillet([v4],[d1],0.4)))
-        @test occursin("overruns",_errtext(()->occ.fillet([v4],[d1],0.9)))
+        # A smooth three-section loft owns new spline rims. The original
+        # construction circle stays free and cannot carry a fillet.
+        faces=A.model.get_boundary([(3,v4)],true,false,false)
+        edges=unique(abs(t) for (_,t) in A.model.get_boundary(faces,false,false,false))
+        bottom=only(t for t in edges if occ.get_bounding_box(1,t)[6]<1e-6)
+        @test d1 ∉ edges
+        @test occursin("not an edge shared",_errtext(()->occ.fillet([v4],[d1],0.4)))
+        @test occursin("tube centre",_errtext(()->occ.fillet([v4],[bottom],0.4)))
+        @test occursin("overruns",_errtext(()->occ.fillet([v4],[bottom],0.9)))
     finally
         A.finalize()
     end
