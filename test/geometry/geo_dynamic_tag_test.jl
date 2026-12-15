@@ -80,15 +80,20 @@ end
     @test nnodes(meshed.mesh)==83
     @test ntets(meshed.mesh)==188
     @test mesh_crc(meshed.mesh).sha==
-          "49a24ea421d10aef923abf903277505251583aab8ff2ea9f9dda1ece589ca73b"
+          "e8ea41e8f9b64095b091860d8813ab167a1c4bed658e4290478d7fc6ea043b8a"
     @test length(model_periodic_nodes(meshed.model,meshed.mesh,2,22).slave_nodes)==21
     @test length(model_periodic_nodes(meshed.model,meshed.mesh,2,23).slave_nodes)==20
     projected=model_to_mixed(meshed.model,
         geo_entity_mesh(meshed,3,26),3,26)
     @test validate(projected).ok
     @test projected.physical_names==model.physical_names
+    for (slave,master,count) in ((22,24,21),(23,21,20))
+        link=only(filter(l->l.dim==2 && l.slave_entity==slave,projected.periodic_links))
+        @test link.master_entity==master
+        @test length(unique(link.slave_nodes))==length(unique(link.master_nodes))==count
+    end
     @test mixed_crc(projected).sha==
-          "319dc114170ef39264b379d374d0bb545bca5c18527914f6f7405a9229a65beb"
+          "67358c9a447ce83fb158f9d3b03439d69be9136f839d601a54abd2fba8f9bff6"
 
     primitive_source=raw"""
         SetFactory("OpenCASCADE");
@@ -463,7 +468,7 @@ end
         "Physical Point(\"same\")={1}; Physical Point(\"same\")={2};"=>
             "Could not modify physical point",
         "Point(1)={0,0,0,1}; Physical Point(\"\")={1};"=>
-            "automatic Physical Point group requires a nonempty name",
+            "Physical Point: an automatic group requires a nonempty name",
         "Point(1)={0,0,0,1}; Physical Point={1};"=>
             "malformed Physical declaration",
         "Point(1)={0,0,0,1}; Physical Point()={1};"=>

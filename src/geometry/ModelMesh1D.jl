@@ -1612,8 +1612,14 @@ function _model_curve_transfinite_mass(m::GeoModel,curve::Int,spec,
         (m.points[first(m.curves[curve])],m.points[last(m.curves[curve])]) :
         ((0.0,0.0,0.0),(0.0,0.0,0.0))
     gamma=_model_curve_point_evaluator(m,Int(curve),caller)
+    # GEdge integrates both length and density using the CAD derivative.
+    # Finite differences on a circle perturb the primitive enough to
+    # change the odd-node decision at the recombination threshold.
+    occ=_occ_geometry(m,curve)
     speed=t->native_line ?
         _transfinite_native_line_speed(endpoints[1],endpoints[2],t) :
+        occ!==nothing && occ.occ===:circle ?
+        _occ_modulus(_occ_circle_derivative(occ,t)) :
         _length_point(gamma,nothing,t,t0,t1,caller).xp
     length_evaluate=(t,_,_)->begin
         d=speed(t)
