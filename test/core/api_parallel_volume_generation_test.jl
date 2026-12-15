@@ -73,10 +73,7 @@ Plane Surface(24)={24};Plane Surface(25)={25};Plane Surface(26)={26};
 Surface Loop(2)={21,22,23,24,25,26};Volume(2)={2};
 """
 
-# Two adjacent explicit volumes sharing one Plane Surface — both are
-# eligible consumers; whether the second's detached receipt is adopted
-# depends on whether the first's merge writes into the shared boundary's
-# stored curve discretizations (the dirty/geometry-birth checks decide).
+# Adjacent volumes share a single Delaunay fill and its random sequence.
 const SHAREDVOL="""
 Point(1)={0,0,0,0.35};Point(2)={1,0,0,0.35};Point(3)={1,1,0,0.35};Point(4)={0,1,0,0.35};
 Point(5)={0,0,1,0.35};Point(6)={1,0,1,0.35};Point(7)={1,1,1,0.35};Point(8)={0,1,1,0.35};
@@ -158,8 +155,10 @@ end
     )
     try
         for (name,src,dim,extra) in cases
+            before=get(task_local_storage(),:tessella_native_group_fills,nothing)
             scrc,sbytes,sok=_par_volume_generate(src,dim,1;extra_geo=extra)
             tcrc,tbytes,tok=_par_volume_generate(src,dim,4;extra_geo=extra)
+            @test get(task_local_storage(),:tessella_native_group_fills,nothing)===before
             @test sok
             @test tok
             @test scrc==tcrc

@@ -389,12 +389,35 @@ function _parallel_volume_prepare(m::GeoModel,volume_tags,input,caller;
     return (Base.inferencebarrier(_parallel_volume_prepare_workers))(m, volume_tags, input, caller; size_field, scope, extruded, hybrid_batch, staged)::Union{Nothing, Tuple{Vector{Any}, Vector{Union{Nothing, UInt32}}}}
 end
 
+# Regions sharing a surface take their cells from one Delaunay recovery
+# and consume its random sequence once. Separate tasks have separate group
+# caches and could even start before all faces of a neighbor exist.
+function _parallel_coupled_volumes(m::GeoModel)
+    coupled=Set{Int}()
+    length(m.volumes)<2 && return coupled
+    owners=Dict{Int,Int}()
+    for (tag,shells) in m.volumes, shell in shells
+        # Only incidence matters here. The producer certifies the shells.
+        boundary=get(m.surface_loops,shell,nothing)
+        boundary===nothing && return nothing
+        for signed in boundary
+            owner=get!(owners,abs(signed),tag)
+            owner==tag && continue
+            push!(coupled,owner)
+            push!(coupled,tag)
+        end
+    end
+    return coupled
+end
+
 function _parallel_volume_prepare_workers(m::GeoModel, volume_tags, input, caller; size_field, scope, extruded, hybrid_batch, staged)
     (scope===nothing && extruded===nothing &&
         hybrid_batch===nothing && !staged &&
         m.meshing.size_callback===nothing) || return nothing
     input isa Model._ModelMeshAuthority || return nothing
     m.meshing.algorithm_3d in (1,3,9) || return nothing
+    coupled=_parallel_coupled_volumes(m)
+    coupled===nothing && return nothing
     compound_members=Set{Int}()
     for pair in m.meshing.compounds
         pair.first==3 || continue
@@ -403,6 +426,7 @@ function _parallel_volume_prepare_workers(m::GeoModel, volume_tags, input, calle
     prepared=Vector{Any}(nothing,length(volume_tags))
     unit_draws=Vector{Union{Nothing,UInt32}}(nothing,length(volume_tags))
     for (index,tag) in enumerate(volume_tags)
+        tag in coupled && continue
         haskey(m.meshing.transfinite_volumes,tag) && continue
         Model._extrude_gate(m,3,tag)!==nothing && continue
         tag in compound_members && continue
@@ -468,7 +492,8 @@ function _parallel_volume_prepare_workers(m::GeoModel, volume_tags, input, calle
     for (index,tag) in enumerate(volume_tags)
         work=prepared[index]
         if work===nothing
-            draws=_parallel_volume_serial_draws(m,input,tag,caller)
+            # The single-region draw estimate does not describe a group.
+            draws=tag in coupled ? nothing : _parallel_volume_serial_draws(m,input,tag,caller)
             pos_draws[index]=draws
             draws===UInt32(0) || (last_drawer=index)
             if !serial_unbounded

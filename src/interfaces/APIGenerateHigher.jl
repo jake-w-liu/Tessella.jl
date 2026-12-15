@@ -5152,13 +5152,20 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
                                 optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0)))
     end
     if phases.three
-        Base.inferencebarrier(_higher_volume_phase!)(assembly,m,options,entities,discarded,done;
-                             size_field,source_nodes=length(high_order),ranks,old_supports=high_order,
-                             geometry_parts,surface_parts,geometry_cells,geometry_birth,native_orphan_births,
-                             periodic_surface_pairs=periodic_pairs,
-                             optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0)),
-                             retained_surfaces,certified_volumes,
-                             surface_constructor_inputs,volume_forward)
+        # Each connected group shares one fill on this task. Release the
+        # input mesh even if only part of a group was requested or a later
+        # region fails. Restore any enclosing generation's cache on return.
+        task_local_storage(:tessella_native_group_fills,nothing) do
+            task_local_storage(:tessella_hxt_runs,nothing) do
+                Base.inferencebarrier(_higher_volume_phase!)(assembly,m,options,entities,discarded,done;
+                    size_field,source_nodes=length(high_order),ranks,old_supports=high_order,
+                    geometry_parts,surface_parts,geometry_cells,geometry_birth,native_orphan_births,
+                    periodic_surface_pairs=periodic_pairs,
+                    optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0)),
+                    retained_surfaces,certified_volumes,
+                    surface_constructor_inputs,volume_forward)
+            end
+        end
     end
     if preserve_geometry && geometry_layout===:all
         # GEO's native carrier has the Surface/Volume products followed by
