@@ -130,7 +130,7 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
             m.loops[tag]==definition || throw(ArgumentError(
                 "native GEO synchronize: conflicting Curve Loop[$tag] declaration"))
         else
-            add_curve_loop!(m,definition;tag)
+            add_curve_loop!(m,definition;tag,_zero_literal=true)
         end
     end
     for tag in sort!(union(collect(keys(kernel.plane_surfaces)),keys(kernel.copied_surfaces)))
@@ -151,7 +151,7 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
             m.surfaces[tag]==definition || throw(ArgumentError(
                 "native GEO synchronize: conflicting Plane Surface[$tag] declaration"))
         else
-            add_plane_surface!(m,kernel.plane_surfaces[tag];tag)
+            add_plane_surface!(m,kernel.plane_surfaces[tag];tag,_zero_literal=true)
         end
         # Every explicit GEO synchronization resets its native CAD frame.
         # This happens before the session bounding-box update, including
@@ -301,7 +301,7 @@ function _native_geo_kernel_add_physical!(m::GeoModel,dim,tags,tag,name)
     allunique(members) || throw(ArgumentError("$caller: duplicate entity tags"))
     all(t->_native_geo_known(m,k,d,t),members) || throw(ArgumentError("$caller: unknown entity"))
     requested=_mesh_attr_positive_int(tag,caller,"tag")
-    id=_alloc_physical_tag(m,requested<0 ? 0 : _tag(requested,caller,d),caller;dimension=d)
+    id=requested<0 ? _alloc_physical_tag(m,0,caller;dimension=d) : _tag(requested,caller,d)
     (haskey(k.pending_physicals,(d,id)) ||
         (haskey(m.physical,(d,id)) && !((d,id) in k.cleared_physicals))) &&
         throw(ArgumentError("$caller: Physical($d,$id) already exists"))
@@ -325,7 +325,7 @@ function _native_geo_publish_physicals!(m,k)
     isempty(k.pending_physicals) && return nothing
     for (d,t) in sort!(collect(keys(k.pending_physicals)))
         members=k.pending_physicals[(d,t)]
-        add_physical_group!(m,d,members;tag=t)
+        add_physical_group!(m,d,members;tag=t,_literal_tag=true)
         delete!(k.pending_physicals,(d,t))
     end
     return nothing

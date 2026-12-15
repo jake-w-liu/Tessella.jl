@@ -1764,11 +1764,24 @@ largest tag given to a group through this function or a `.geo` script, as
 `gmsh::model::addPhysicalGroup` does: groups read from a mesh file count for
 their own dimension only.
 """
-add_physical_group(dim,tags;tag=0,name="")=_with_model(invalidate=true) do m
-    automatic=tag isa Integer && !(tag isa Bool) && tag<0
-    haskey(m.meshing.native_geo_kernel.pending_physicals,(dim,tag)) &&
-        throw(ArgumentError("API.model.add_physical_group: Physical($dim,$tag) already exists"))
-    add_physical_group!(m,dim,tags;tag=automatic ? 0 : tag,name=name)
+add_physical_group(dim,tags;tag=0,name="")=_add_physical_group(dim,tags,tag,name,false)
+_gmsh_add_physical_group(dim,tags;tag=-1,name="")=_add_physical_group(dim,tags,tag,name,true)
+
+function _add_physical_group(dim,tags,tag,name,zero_literal)
+    return _with_model(invalidate=true) do m
+        automatic=tag isa Integer && !(tag isa Bool) && (tag<0 || (!zero_literal && tag==0))
+        !automatic && haskey(m.meshing.native_geo_kernel.pending_physicals,(dim,tag)) &&
+            throw(ArgumentError("API.model.add_physical_group: Physical($dim,$tag) already exists"))
+        if zero_literal && tag isa Integer && !(tag isa Bool) && tag==0
+            # The SDK accepts group 0, but its name setter auto-allocates
+            # a name tag when given 0. Membership keeps the supplied tag.
+            name isa AbstractString || throw(ArgumentError("API.model.add_physical_group: name must be a string"))
+            id=add_physical_group!(m,dim,tags;tag=0,_literal_tag=true)
+            isempty(name) || Model.set_physical_name!(m,dim,id,name)
+            return id
+        end
+        add_physical_group!(m,dim,tags;tag=automatic ? 0 : tag,name=name)
+    end
 end
 
 """Refresh the session geometry context from the current synchronized model."""
