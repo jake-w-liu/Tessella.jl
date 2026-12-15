@@ -1597,9 +1597,11 @@ boundary) becomes a discrete curve shared by the patches it borders; chain
 endpoints and multi-valent nodes become discrete points owning their node.
 Interior chain nodes migrate to their curve record and interior surface nodes
 stay on their patch record. Chains split further where consecutive boundary
-edges meet above `curve_angle`. `boundary=false` skips curve/point creation;
-`for_reparametrization` is accepted for Gmsh compatibility. Source entities
-whose elements were fully redistributed are removed.
+edges meet above `curve_angle`. Triangle patches retain boundary and
+non-manifold edges even with `boundary=false`. With `for_reparametrization=true`,
+triangulated shells are split into patches with exterior loops suitable for
+surface charts. Source entities whose elements were fully redistributed are
+removed.
 """
 function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
                             for_reparametrization=false,curve_angle=pi)
@@ -1611,10 +1613,8 @@ function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
     boundary isa Bool || throw(ArgumentError("$caller: boundary must be Bool"))
     for_reparametrization isa Bool || throw(ArgumentError(
         "$caller: for_reparametrization must be Bool"))
-    # Gmsh's own classification (ModelClassifyFaces.jl); the patch cut for
-    # reparametrization is not ported, so that case keeps the code below.
-    if !for_reparametrization &&
-            _classify_faces_gmsh!(m,Float64(angle),boundary,Float64(curve_angle))
+    if _classify_faces_gmsh!(m, Float64(angle), boundary, Float64(curve_angle),
+                             for_reparametrization)
         _cf_publish_new_elements!(m)
         _classify_republish_mesh!(m)
         return nothing

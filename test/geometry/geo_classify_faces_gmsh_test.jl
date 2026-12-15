@@ -99,6 +99,54 @@ end
     end
 end
 
+@testset "closed components get separate charts even without sharp edges" begin
+    # Two disconnected tetrahedra. Every edge meets the angle tolerance, so
+    # the only curves are the two closed seams needed for parametrization.
+    xyz = [0.0 0 0; 1 0 0; 0 1 0; 0 0 1]
+    tri = [1 3 2; 1 2 4; 1 4 3; 2 3 4]
+    API.initialize()
+    try
+        API.model.add_discrete_entity(2, 1)
+        API.mesh.add_nodes(2, 1, collect(1:8), vec(permutedims(vcat(xyz, xyz .+ 2))))
+        API.mesh.add_elements(2, 1, [2], [collect(1:8)], [vec(permutedims(vcat(tri, tri .+ 4)))])
+        API.mesh.classify_surfaces(pi, true, true, pi)
+        @test length(API.model.get_entities(1)) == 2
+        faces = API.model.get_entities(2)
+        @test length(faces) == 4
+        seams = [only(API.model.get_boundary([face], false, false)) for face in faces]
+        @test seams[1] == seams[2] != seams[3] == seams[4]
+        API.mesh.create_geometry()
+        for (i, face) in enumerate(faces)
+            p = API.model.get_value(face..., [0.0, 0.0])
+            lo = i <= 2 ? 0.0 : 2.0
+            @test all(x -> lo - 1e-12 <= x <= lo + 1 + 1e-12, p)
+        end
+    finally
+        API.finalize()
+    end
+end
+
+@testset "open cylinder keeps both boundary loops on the same chart" begin
+    xyz = Float64[c for z in (0, 1) for (x, y) in ((0, 0), (1, 0), (1, 1), (0, 1)) for c in (x, y, z)]
+    conn = Int[]
+    for i in 1:4
+        j = mod1(i + 1, 4)
+        append!(conn, (i, j, j + 4, i, j + 4, i + 4))
+    end
+    API.initialize()
+    try
+        API.model.add_discrete_entity(2, 1)
+        API.mesh.add_nodes(2, 1, collect(1:8), xyz)
+        API.mesh.add_elements(2, 1, [2], [collect(1:8)], [conn])
+        API.mesh.classify_surfaces(pi, true, true, pi)
+        face = only(API.model.get_entities(2))
+        @test length(API.model.get_boundary([face], false, false)) == 2
+        @test sort(only(API.mesh.get_elements(face...)[2])) == 1:8
+    finally
+        API.finalize()
+    end
+end
+
 # After CreateGeometry a discrete curve is remeshed along its geometry with
 # no old polyline vertex kept: a unit-square plate of 4x4 cells, classified
 # with its corners split and meshed at MeshSizeMax 0.4, gives 10 lines per

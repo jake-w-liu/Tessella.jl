@@ -65,6 +65,7 @@ include("geometry/NURBS.jl")      # native B-spline/NURBS evaluation
 include("geometry/BRep.jl")       # ISO-10303-21 STEP / IGES classified-solid and NURBS import
 include("meshing/HighOrder.jl")   # quadratic (P2) tet generation + type-11 I/O
 include("meshing/Periodic.jl")    # periodic identification
+include("meshing/MetisBisection.jl") # shared graph bisection for mesh and discrete surface partitions
 include("geometry/Model.jl")      # tagged geometry/entity kernel
 include("geometry/GeoExec.jl")    # bounded .geo execution
 include("meshing/BoundaryLayer.jl") # prismatic and 2-D quad/fan boundary-layer extrusion
