@@ -90,7 +90,8 @@ module gmsh
         const get_entities_for_physical_name = getEntitiesForPhysicalName
         getPhysicalGroupsForEntity(args...; kwargs...) = API.model.get_physical_groups_for_entity(args...; kwargs...)
         const get_physical_groups_for_entity = getPhysicalGroupsForEntity
-        addPhysicalGroup(args...; kwargs...) = _forward(API.model.add_physical_group, 2, (:tag,:name,), args, kwargs)
+        """Add a Physical group, allocating a tag for negative values and retaining an explicit zero."""
+        addPhysicalGroup(args...; kwargs...) = _forward(API.model._gmsh_add_physical_group, 2, (:tag,:name,), args, kwargs)
         const add_physical_group = addPhysicalGroup
         removePhysicalGroups(args...; kwargs...) = API.model.remove_physical_groups(args...; kwargs...)
         const remove_physical_groups = removePhysicalGroups

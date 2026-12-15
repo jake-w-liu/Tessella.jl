@@ -151,6 +151,37 @@ end
     end
 end
 
+@testset "Gmsh literal zero tags and automatic name tags" begin
+    gmsh.initialize()
+    try
+        m = gmsh.model
+        geo = m.geo
+        for (x,y) in ((0,0),(1,0),(0,1))
+            geo.addPoint(x,y,0)
+        end
+        edges = [geo.addLine(i,mod1(i+1,3)) for i in 1:3]
+        @test geo.addCurveLoop(edges,0) == 0
+        @test geo.addCurveLoop(edges) == 1
+        @test geo.addPlaneSurface([1],0) == 0
+        @test geo.addPhysicalGroup(0,[1],0,"zero") == 0
+        @test_throws ArgumentError m.addPhysicalGroup(0,[1],0)
+        geo.synchronize()
+        @test m.getEntities(2) == [(2,0)]
+        @test m.getEntitiesForPhysicalGroup(0,0) == [1]
+        @test m.getPhysicalName(0,0) == ""
+        @test m.getPhysicalName(0,1) == "zero"
+        @test m.add_physical_group(1,[1],0,"wire") == 0
+        @test m.getPhysicalGroups() == [(0,0),(1,0)]
+        @test m.getPhysicalName(1,0) == ""
+        @test m.getPhysicalName(1,1) == "wire"
+        @test m.addPhysicalGroup(2,[0]) == 1
+        # Tessella's native convenience API retains its tag=0 default.
+        @test API.model.add_physical_group(0,[2];tag=0) == 2
+    finally
+        gmsh.finalize()
+    end
+end
+
 @testset "Gmsh view options, time steps and detached data" begin
     gmsh.initialize()
     try
