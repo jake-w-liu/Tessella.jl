@@ -146,11 +146,8 @@ end
 end
 
 @testset "Mesh.Algorithm3D ordinary-volume admission" begin
-    # Delaunay(1), initial-only(3) and R-tree(9) are the implemented
-    # ordinary policies — 9 aliases the Delaunay fill unless Recombine3D
-    # asks for the hex-combining arm.  The remaining documented selectors
-    # (Frontal 4 = netgen, MMG3D 7, HXT 10) have no native kernel and keep
-    # their loud rejection.
+    # R-tree(9) aliases the Delaunay fill unless Recombine3D asks for
+    # the hex-combining arm.
     delaunay=M.mesh_model_volume(_primitive_cylinder(6),1)
     @test MT.ntets(delaunay)>0
     m=_primitive_cylinder(6)
@@ -161,12 +158,70 @@ end
     m.meshing.algorithm_3d=9
     rtree=M.mesh_model_volume(m,1)
     @test MT.ntets(rtree)>0
-    for algorithm3d in (4,7,10)
+    # The Netgen optimizer is separate from the Frontal(4) generator.
+    # Neither that generator nor MMG3D(7) has a native producer.
+    for algorithm3d in (4,7)
         model=_primitive_cylinder(6)
         model.meshing.algorithm_3d=algorithm3d
         err=_error(()->M.mesh_model_volume(model,1))
         @test err isa ArgumentError
         @test occursin("not implemented",sprint(showerror,err))
+    end
+end
+
+@testset "direct HXT consumes generated boundary and embedded entities" begin
+    m=_primitive_cylinder(6)
+    m.meshing.algorithm_3d=10
+    hxt=M.mesh_model_volume(m,1)
+    @test MT.validate(hxt;require_positive_tets=true).ok
+    @test MT.ntets(hxt)>0
+    # Linear chords give an inscribed approximation to the curved wall.
+    @test 0.98*2pi < M._model_mesh_volume(hxt,"cylinder") < 2pi
+    @test extrema(view(hxt.coords,3,:))==(0.0,2.0)
+    @test all(p->hypot(p[1],p[2])<=1+1e-12,eachcol(hxt.coords))
+    @test m.meshing.mesh_authority===nothing
+
+    # The synchronized OCC cylinder uses the padded OCC bounds for sizing.
+    # Gmsh 4.15.2, one thread, Mesh.Algorithm=6 and Mesh.Algorithm3D=10.
+    occ=GeoModel()
+    M._model_occ_add_cylinder!(occ,0.,0.,0.,0.,0.,2.,1.;tag=1)
+    M._model_occ_synchronize!(occ)
+    occ.meshing.algorithm_2d=6
+    occ.meshing.algorithm_3d=10
+    generated=M.mesh_model_volume(occ,1)
+    @test MT.validate(generated;require_positive_tets=true).ok
+    # OCC's trigonometric kernel differs between the Windows wheel and
+    # other platforms, which can change Delaunay ties on a curved wall.
+    if Sys.iswindows() && Sys.ARCH===:x86_64
+        @test (MT.nnodes(generated),MT.ntets(generated))==(278,908)
+        @test M._model_mesh_volume(generated,"OCC cylinder")≈6.198879758861886 atol=1e-12
+    else
+        @test abs(MT.nnodes(generated)-278)<=14
+        @test abs(MT.ntets(generated)-908)<=55
+        @test 0.98*2pi < M._model_mesh_volume(generated,"OCC cylinder") < 2pi
+    end
+
+    # Two disjoint boxes. The selected Region can require a master face
+    # on the other box, or itself supply the master to an unmeshed slave.
+    # Neither direction should try to generate the unrelated Surface 8.
+    for (slave,master,dx) in ((2,7,-1.0),(7,2,1.0))
+        box=GeoModel()
+        add_box!(box,0.,0.,0.,1.,1.,1.;tag=1)
+        add_box!(box,2.,0.,0.,1.,1.,1.;tag=2)
+        box.meshing.algorithm_3d=10
+        set_periodic!(box,2,[slave],[master],(1.,0.,0.,dx,0.,1.,0.,0.,
+                                             0.,0.,1.,0.,0.,0.,0.,1.))
+        M.set_algorithm!(box,2,8,85)
+        point=(0.2,0.4,0.61)
+        p=add_point!(box,point...;tag=20)
+        embed!(box,0,[p],3,1)
+        mesh=M.mesh_model_volume(box,1;size_field=MathEvalField("0.15"))
+        @test MT.validate(mesh;require_positive_tets=true).ok
+        @test M._model_mesh_volume(mesh,"box")≈1.0 atol=1e-12
+        @test mesh_crc(mesh).bbox==((0.,0.,0.),(1.,1.,1.))
+        @test any(x->Tuple(x)==point,eachcol(mesh.coords))
+        @test haskey(box.periodic,(2,slave))
+        @test box.meshing.mesh_authority===nothing
     end
 end
 end
