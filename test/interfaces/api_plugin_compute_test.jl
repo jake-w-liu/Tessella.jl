@@ -55,7 +55,7 @@ end
         lin=A.view.add("lin")
         A.view.add_list_data(lin,"SL",1,[0.,2., 0.,0., 0.,0., 1.,3.])
         A.plugin.set_number("CutSphere","R",1.0)
-        A.plugin.set_number("CutSphere","View",lin)
+        A.plugin.set_number("CutSphere","View",A.view.get_index(lin))
         A.plugin.run("CutSphere")
         types,data=A.view.get_list_data(latest())
         @test types==["SP"]
@@ -66,13 +66,13 @@ end
         tri=A.view.add("tri")
         A.view.add_list_data(tri,"ST",1,
             [0.,0.1,0., 0.,0.,0.1, 0.,0.,0., 1.,2.,3.])
-        A.plugin.set_number("CutSphere","View",tri)
+        A.plugin.set_number("CutSphere","View",A.view.get_index(tri))
         A.plugin.run("CutSphere")
         types,_=A.view.get_list_data(latest())
         @test isempty(types)
 
         # ExtractVolume=-1 keeps elements fully inside; +1 keeps outside.
-        A.plugin.set_number("CutSphere","View",tri)
+        A.plugin.set_number("CutSphere","View",A.view.get_index(tri))
         A.plugin.set_number("CutSphere","ExtractVolume",-1)
         A.plugin.run("CutSphere")
         types,data=A.view.get_list_data(latest())
@@ -91,7 +91,7 @@ end
             [0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.,
              0.,10.,20.,30., 0.,20.,40.,60.])
         A.plugin.set_number("CutSphere","R",0.5)
-        A.plugin.set_number("CutSphere","View",tet2)
+        A.plugin.set_number("CutSphere","View",A.view.get_index(tet2))
         A.plugin.run("CutSphere")
         types,data=A.view.get_list_data(latest())
         @test types==["ST"]
@@ -126,7 +126,7 @@ end
             [0.,1.,0., 0.,0.,1., 0.,0.,0.,
              1.,0.,0., 0.,1.,0., 0.,0.,1.])
         A.plugin.set_number("Warp","Factor",2.0)
-        A.plugin.set_number("Warp","View",vec)
+        A.plugin.set_number("Warp","View",A.view.get_index(vec))
         A.plugin.run("Warp")
         _,data=A.view.get_list_data(vec)
         @test data[1]≈[2.,1.,0., 0.,2.,1., 0.,0.,2.,
@@ -141,8 +141,8 @@ end
         A.view.add_list_data(field,"VT",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0.,
              1.,0.,0., 0.,1.,0., 0.,0.,1.])
-        A.plugin.set_number("Warp","View",target)
-        A.plugin.set_number("Warp","OtherView",field)
+        A.plugin.set_number("Warp","View",A.view.get_index(target))
+        A.plugin.set_number("Warp","OtherView",A.view.get_index(field))
         A.plugin.run("Warp")
         _,data=A.view.get_list_data(target)
         @test data[1]≈[1.,1.,0., 0.,1.,1., 0.,0.,1., 1.,3.,5.]
@@ -156,8 +156,8 @@ end
         target2=A.view.add("target2")
         A.view.add_list_data(target2,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,3.,5.])
-        A.plugin.set_number("Warp","View",target2)
-        A.plugin.set_number("Warp","OtherView",field2)
+        A.plugin.set_number("Warp","View",A.view.get_index(target2))
+        A.plugin.set_number("Warp","OtherView",A.view.get_index(field2))
         A.plugin.set_number("Warp","TimeStep",1)
         A.plugin.run("Warp")
         _,data=A.view.get_list_data(target2)
@@ -175,8 +175,8 @@ end
         target3=A.view.add("target3")
         A.view.add_list_data(target3,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,3.,5.])
-        A.plugin.set_number("Warp","View",target3)
-        A.plugin.set_number("Warp","OtherView",other)
+        A.plugin.set_number("Warp","View",A.view.get_index(target3))
+        A.plugin.set_number("Warp","OtherView",A.view.get_index(other))
         A.plugin.run("Warp")
         @test A.logger.get_last_error()=="Incompatible views"
         _,data=A.view.get_list_data(target3)
@@ -184,19 +184,19 @@ end
 
         # Invalid TimeStep (past OtherView's step count) also aborts
         # without touching the view.
-        A.plugin.set_number("Warp","OtherView",field)
+        A.plugin.set_number("Warp","OtherView",A.view.get_index(field))
         A.plugin.set_number("Warp","TimeStep",4)
         A.plugin.run("Warp")
         _,data=A.view.get_list_data(target3)
         @test data[1]≈[0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,3.,5.]
         A.plugin.set_number("Warp","TimeStep",0)
 
-        # Non-integer and unknown OtherView tags throw.
+        # Fractional and out-of-range OtherView indices throw.
         A.plugin.set_number("Warp","OtherView",2.5)
-        @test occursin("OtherView tag must be an integer",
+        @test occursin("OtherView index must be an integer",
             _errtext(()->A.plugin.run("Warp")))
         A.plugin.set_number("Warp","OtherView",99)
-        @test occursin("unknown view tag 99",
+        @test occursin("View[99] does not exist",
             _errtext(()->A.plugin.run("Warp")))
     finally
         A.finalize()
@@ -214,7 +214,7 @@ end
         A.view.add_list_data(tri,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,3.,5.])
         A.plugin.set_string("MathEval","Expression0","v0*2")
-        A.plugin.set_number("MathEval","View",tri)
+        A.plugin.set_number("MathEval","View",A.view.get_index(tri))
         A.plugin.run("MathEval")
         types,data=A.view.get_list_data(latest())
         @test types==["ST"]
@@ -237,7 +237,7 @@ end
         end
         A.plugin.set_string("MathEval","Expression0",
                             "Sqrt(v0^2+v1^2+v2^2)")
-        A.plugin.set_number("MathEval","View",vec)
+        A.plugin.set_number("MathEval","View",A.view.get_index(vec))
         A.plugin.run("MathEval")
         types,data=A.view.get_list_data(latest())
         @test types==["ST"]
@@ -275,8 +275,8 @@ end
             A.plugin.set_string("MathEval","Expression$i","")
         end
         A.plugin.set_string("MathEval","Expression0","v0+w0")
-        A.plugin.set_number("MathEval","View",tri)
-        A.plugin.set_number("MathEval","OtherView",other)
+        A.plugin.set_number("MathEval","View",A.view.get_index(tri))
+        A.plugin.set_number("MathEval","OtherView",A.view.get_index(other))
         A.plugin.run("MathEval")
         types,data=A.view.get_list_data(latest())
         @test types==["ST"]
@@ -305,7 +305,7 @@ end
         A.view.add_list_data(tri2,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,3.,5., 2.,4.,6.])
         A.plugin.set_string("MathEval","Expression0","v0*10")
-        A.plugin.set_number("MathEval","View",tri2)
+        A.plugin.set_number("MathEval","View",A.view.get_index(tri2))
         A.plugin.set_number("MathEval","OtherView",-1)
         A.plugin.run("MathEval")
         _,data=A.view.get_list_data(latest())
@@ -351,9 +351,9 @@ end
         A.view.add_list_data(vz,"ST",1,[coords;[100.,300.,500.]])
 
         # Three scalar views pack into one vector record.
-        A.plugin.set_number("Scal2Vec","ViewX",vx)
-        A.plugin.set_number("Scal2Vec","ViewY",vy)
-        A.plugin.set_number("Scal2Vec","ViewZ",vz)
+        A.plugin.set_number("Scal2Vec","ViewX",A.view.get_index(vx))
+        A.plugin.set_number("Scal2Vec","ViewY",A.view.get_index(vy))
+        A.plugin.set_number("Scal2Vec","ViewZ",A.view.get_index(vz))
         A.plugin.set_string("Scal2Vec","NameNewView","packed")
         A.plugin.run("Scal2Vec")
         tag=latest()
@@ -373,7 +373,7 @@ end
         # Two steps in the reference pack both steps.
         vx2=A.view.add("vx2")
         A.view.add_list_data(vx2,"ST",1,[coords;[1.,3.,5.,2.,4.,6.]])
-        A.plugin.set_number("Scal2Vec","ViewX",vx2)
+        A.plugin.set_number("Scal2Vec","ViewX",A.view.get_index(vx2))
         A.plugin.run("Scal2Vec")
         _,data=A.view.get_list_data(latest())
         @test data[1][10:18]≈[1.,0.,0.,3.,0.,0.,5.,0.,0.]
@@ -384,7 +384,7 @@ end
         @test occursin("could not find any view",
             _errtext(()->A.plugin.run("Scal2Vec")))
         A.plugin.set_number("Scal2Vec","ViewX",88)
-        @test occursin("unknown view tag 88",
+        @test occursin("View[88] does not exist",
             _errtext(()->A.plugin.run("Scal2Vec")))
 
         # A component view with fewer elements than the reference is a
@@ -395,8 +395,8 @@ end
         big=A.view.add("big")
         A.view.add_list_data(big,"ST",2,
             [coords;[1.,3.,5.];coords;[2.,4.,6.]])
-        A.plugin.set_number("Scal2Vec","ViewX",big)
-        A.plugin.set_number("Scal2Vec","ViewY",small)
+        A.plugin.set_number("Scal2Vec","ViewX",A.view.get_index(big))
+        A.plugin.set_number("Scal2Vec","ViewY",A.view.get_index(small))
         @test occursin("incompatible element structure",
             _errtext(()->A.plugin.run("Scal2Vec")))
     finally
@@ -427,7 +427,7 @@ end
             A.plugin.set_string("MathEval","Expression$i","")
         end
         A.plugin.set_string("MathEval","Expression0","v0")
-        A.plugin.set_number("MathEval","View",field)
+        A.plugin.set_number("MathEval","View",A.view.get_index(field))
         A.plugin.run("MathEval")
         types,data=A.view.get_list_data(latest())
         # The generated surface mesh may embed corner point elements.
@@ -451,7 +451,7 @@ end
         A.view.add_list_data(probe_view,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 100.,100.,100.])
         A.plugin.set_string("MathEval","Expression0","w0")
-        A.plugin.set_number("MathEval","OtherView",probe_view)
+        A.plugin.set_number("MathEval","OtherView",A.view.get_index(probe_view))
         A.plugin.run("MathEval")
         types,data=A.view.get_list_data(latest())
         @test !isempty(types)
@@ -465,8 +465,8 @@ end
         ey=A.view.add("my")
         A.view.add_model_data(ey,0,"box","NodeData",node_ids,
                               [[node_xyz[3(i-1)+2]] for i in eachindex(node_ids)])
-        A.plugin.set_number("Scal2Vec","ViewX",ex)
-        A.plugin.set_number("Scal2Vec","ViewY",ey)
+        A.plugin.set_number("Scal2Vec","ViewX",A.view.get_index(ex))
+        A.plugin.set_number("Scal2Vec","ViewY",A.view.get_index(ey))
         A.plugin.set_number("Scal2Vec","ViewZ",-1)
         A.plugin.run("Scal2Vec")
         types,data=A.view.get_list_data(latest())
@@ -491,7 +491,7 @@ end
         surfaces=A.model.get_entities(2)
         A.model.add_physical_group(2,[surfaces[1][2]];tag=7)
         A.plugin.set_number("MathEval","PhysicalGroup",7)
-        A.plugin.set_number("MathEval","View",field)
+        A.plugin.set_number("MathEval","View",A.view.get_index(field))
         A.plugin.run("MathEval")
         types,data=A.view.get_list_data(latest())
         @test !isempty(types)

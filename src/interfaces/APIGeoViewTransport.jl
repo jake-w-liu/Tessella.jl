@@ -31,7 +31,7 @@ end
 function _geo_import_view_seed()
     memo=IdDict{Any,Any}();originals=Dict{Int,Any}()
     views=Any[]
-    for tag in sort!(collect(keys(SESSION_VIEWS)))
+    for tag in SESSION_VIEWS.order
         source=SESSION_VIEWS[tag];originals[tag]=source
         push!(views,GeoExec._GeoSessionView(tag,_geo_import_copy_view(source,memo)))
     end
@@ -93,7 +93,7 @@ function _geo_view_operation!(operation,store,maximum_tag,caller)
         VIEW_TAG_MAX[]=maximum_tag
         operation()
         result=Any[GeoExec._GeoSessionView(tag,SESSION_VIEWS[tag])
-            for tag in sort!(collect(keys(SESSION_VIEWS)))]
+            for tag in SESSION_VIEWS.order]
         errors=NATIVE_LOOKUP_QUERY_ERRORS[]>saved_errors ? [NATIVE_MSG_LAST_ERROR[]] : String[]
         return result,VIEW_TAG_MAX[],errors
     finally

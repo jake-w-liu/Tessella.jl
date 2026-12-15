@@ -25,7 +25,7 @@ end
         tp=A.view.add("tp")
         A.view.add_list_data(tp,"TP",1,
             [1., 2., 3., 1.,0.,0., 0.,4.,0., 0.,0.,9.])
-        A.plugin.set_number("Eigenvalues","View",tp)
+        A.plugin.set_number("Eigenvalues","View",A.view.get_index(tp))
         A.plugin.run("Eigenvalues")
         tags=A.view.get_tags()
         @test length(tags)==4
@@ -50,7 +50,7 @@ end
              2.,1.,0.,1.,2.,0.,0.,0.,5.,
              2.,1.,0.,1.,2.,0.,0.,0.,5.,
              2.,1.,0.,1.,2.,0.,0.,0.,5.])
-        A.plugin.set_number("Eigenvalues","View",tt)
+        A.plugin.set_number("Eigenvalues","View",A.view.get_index(tt))
         A.plugin.run("Eigenvalues")
         tags=A.view.get_tags()
         _,data=A.view.get_list_data(tags[end-2])
@@ -66,7 +66,7 @@ end
         A.view.add_list_data(tri,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,2.,3.])
         before=length(A.view.get_tags())
-        A.plugin.set_number("Eigenvalues","View",tri)
+        A.plugin.set_number("Eigenvalues","View",A.view.get_index(tri))
         A.plugin.run("Eigenvalues")
         tags=A.view.get_tags()
         @test length(tags)==before+3
@@ -89,7 +89,7 @@ end
         mp=A.view.add("mp")
         A.view.add_list_data(mp,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 3.,-3.,0., 4.,0.,-1.])
-        A.plugin.set_number("ModulusPhase","View",mp)
+        A.plugin.set_number("ModulusPhase","View",A.view.get_index(mp))
         A.plugin.run("ModulusPhase")
         types,data=A.view.get_list_data(mp)
         @test types==["ST"]
@@ -101,7 +101,7 @@ end
         vp=A.view.add("vp")
         A.view.add_list_data(vp,"VP",1,
             [5., 6., 7., 3.,0.,4., 4.,0.,-3.])
-        A.plugin.set_number("ModulusPhase","View",vp)
+        A.plugin.set_number("ModulusPhase","View",A.view.get_index(vp))
         A.plugin.run("ModulusPhase")
         _,data=A.view.get_list_data(vp)
         @test data[1][4:6]≈[5.,0.,5.]
@@ -114,7 +114,7 @@ end
         A.view.add_list_data(bad,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 3.,-3.,0., 4.,0.,-1.])
         A.plugin.set_number("ModulusPhase","ImaginaryPart",2)
-        A.plugin.set_number("ModulusPhase","View",bad)
+        A.plugin.set_number("ModulusPhase","View",A.view.get_index(bad))
         A.plugin.run("ModulusPhase")
         _,data=A.view.get_list_data(bad)
         @test data[1][10:15]≈[3.,-3.,0.,4.,0.,-1.]
@@ -128,7 +128,7 @@ end
             UInt64[1,2,3],[[3.],[0.],[6.]])
         A.view.add_model_data(md,1,"box","NodeData",
             UInt64[1,2,3],[[4.],[2.],[-8.]])
-        A.plugin.set_number("ModulusPhase","View",md)
+        A.plugin.set_number("ModulusPhase","View",A.view.get_index(md))
         A.plugin.run("ModulusPhase")
         dtype,tags0,vals0=A.view.get_model_data(md,0)
         dtype1,tags1,vals1=A.view.get_model_data(md,1)
@@ -153,7 +153,7 @@ end
         A.view.add_list_data(h,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,1.,1., 0.,0.,0.])
         A.plugin.set_number("HarmonicToTime","NumSteps",4)
-        A.plugin.set_number("HarmonicToTime","View",h)
+        A.plugin.set_number("HarmonicToTime","View",A.view.get_index(h))
         A.plugin.run("HarmonicToTime")
         tag=last(A.view.get_tags())
         types,data=A.view.get_list_data(tag)
@@ -166,7 +166,7 @@ end
         h2=A.view.add("h2")
         A.view.add_list_data(h2,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 0.,0.,0., 1.,1.,1.])
-        A.plugin.set_number("HarmonicToTime","View",h2)
+        A.plugin.set_number("HarmonicToTime","View",A.view.get_index(h2))
         A.plugin.run("HarmonicToTime")
         _,data=A.view.get_list_data(last(A.view.get_tags()))
         @test data[1][10:21]≈[0.,0.,0., -1.,-1.,-1., 0.,0.,0., 1.,1.,1.]
@@ -176,7 +176,7 @@ end
         A.view.add_list_data(h3,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 0.,0.,0., 1.,1.,1.])
         A.plugin.set_number("HarmonicToTime","TimeSign",1)
-        A.plugin.set_number("HarmonicToTime","View",h3)
+        A.plugin.set_number("HarmonicToTime","View",A.view.get_index(h3))
         A.plugin.run("HarmonicToTime")
         _,data=A.view.get_list_data(last(A.view.get_tags()))
         @test data[1][10:21]≈[0.,0.,0., 1.,1.,1., 0.,0.,0., -1.,-1.,-1.]
@@ -189,7 +189,7 @@ end
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 2.,2.,2., 1.,1.,1.])
         A.plugin.set_number("HarmonicToTime","Frequency",0)
         A.plugin.set_number("HarmonicToTime","NumSteps",3)
-        A.plugin.set_number("HarmonicToTime","View",h4)
+        A.plugin.set_number("HarmonicToTime","View",A.view.get_index(h4))
         A.plugin.run("HarmonicToTime")
         _,data=A.view.get_list_data(last(A.view.get_tags()))
         @test data[1][10:18]≈[2.,2.,2., 2.,2.,2., 2.,2.,2.]
@@ -202,7 +202,7 @@ end
         A.option("General.AbortOnError",0)
         before=length(A.view.get_tags())
         A.plugin.set_number("HarmonicToTime","NumSteps",0)
-        A.plugin.set_number("HarmonicToTime","View",h4)
+        A.plugin.set_number("HarmonicToTime","View",A.view.get_index(h4))
         A.plugin.run("HarmonicToTime")
         @test length(A.view.get_tags())==before
         A.plugin.set_number("HarmonicToTime","NumSteps",4)
@@ -228,7 +228,7 @@ end
         A.view.add_list_data(d,"ST",2,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 9.,9.,9.,
              1.,1.,0., 0.,1.,1., 0.,0.,0., 8.,8.,8.])
-        A.plugin.set_number("Density","View",d)
+        A.plugin.set_number("Density","View",A.view.get_index(d))
         A.plugin.run("Density")
         tag=last(A.view.get_tags())
         types,data=A.view.get_list_data(tag)
@@ -247,7 +247,7 @@ end
         A.view.add_list_data(l,"SL",2,
             [0.,1., 0.,0., 0.,0., 1.,2.,
              1.,2., 0.,0., 0.,0., 3.,4.])
-        A.plugin.set_number("Density","View",l)
+        A.plugin.set_number("Density","View",A.view.get_index(l))
         A.plugin.run("Density")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         @test types==["SL"]

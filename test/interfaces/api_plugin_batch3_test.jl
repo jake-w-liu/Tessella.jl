@@ -27,7 +27,7 @@ end
 
         A.plugin.set_number("CutGrid","NumPointsU",3)
         A.plugin.set_number("CutGrid","NumPointsV",2)
-        A.plugin.set_number("CutGrid","View",src)
+        A.plugin.set_number("CutGrid","View",A.view.get_index(src))
         A.plugin.run("CutGrid")
         out=last(A.view.get_tags())
         types,data=A.view.get_list_data(out)
@@ -36,7 +36,7 @@ end
         @test data[1][1:4]≈[0.0,0.5,0.5,0.0]      # first quad x-block
 
         A.plugin.set_number("CutGrid","ConnectPoints",0)
-        A.plugin.set_number("CutGrid","View",src)
+        A.plugin.set_number("CutGrid","View",A.view.get_index(src))
         A.plugin.run("CutGrid")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         @test types==["SP"]
@@ -46,7 +46,7 @@ end
         A.plugin.set_number("CutBox","NumPointsV",2)
         A.plugin.set_number("CutBox","NumPointsW",2)
         A.plugin.set_number("CutBox","Boundary",0)
-        A.plugin.set_number("CutBox","View",src)
+        A.plugin.set_number("CutBox","View",A.view.get_index(src))
         A.plugin.run("CutBox")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         @test types==["SH"]
@@ -54,7 +54,7 @@ end
 
         A.plugin.set_number("CutBox","ConnectPoints",0)
         A.plugin.set_number("CutBox","Boundary",1)
-        A.plugin.set_number("CutBox","View",src)
+        A.plugin.set_number("CutBox","View",A.view.get_index(src))
         A.plugin.run("CutBox")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         @test types==["SP"]
@@ -70,7 +70,7 @@ end
         A.plugin.set_string("CutParametric","X","u")
         A.plugin.set_string("CutParametric","Y","v")
         A.plugin.set_string("CutParametric","Z","0")
-        A.plugin.set_number("CutParametric","View",src)
+        A.plugin.set_number("CutParametric","View",A.view.get_index(src))
         A.plugin.run("CutParametric")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         @test types==["SQ"]
@@ -95,7 +95,7 @@ end
         A.plugin.set_number("StreamLines","NumPointsU",2)
         A.plugin.set_number("StreamLines","NumPointsV",1)
         A.plugin.set_number("StreamLines","MaxIter",5)
-        A.plugin.set_number("StreamLines","View",src)
+        A.plugin.set_number("StreamLines","View",A.view.get_index(src))
         A.plugin.run("StreamLines")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         @test types==["VP"]
@@ -114,7 +114,7 @@ end
         A.plugin.set_number("Particles","A1",0)
         A.plugin.set_number("Particles","A0",0)
         A.plugin.set_number("Particles","MaxIter",5)
-        A.plugin.set_number("Particles","View",src)
+        A.plugin.set_number("Particles","View",A.view.get_index(src))
         A.plugin.run("Particles")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         @test types==["VP"]
@@ -134,7 +134,7 @@ end
         A.merge(joinpath(FX,"points5.pos"))
         src=last(A.view.get_tags())
 
-        A.plugin.set_number("Triangulate","View",src)
+        A.plugin.set_number("Triangulate","View",A.view.get_index(src))
         A.plugin.run("Triangulate")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         @test types==["ST"]
@@ -154,7 +154,7 @@ end
             end
         end
 
-        A.plugin.set_number("Tetrahedralize","View",src)
+        A.plugin.set_number("Tetrahedralize","View",A.view.get_index(src))
         A.plugin.run("Tetrahedralize")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         @test types==["SS"]
@@ -177,7 +177,7 @@ end
 
         A.merge(joinpath(FX,"points4.pos"))
         srcnn=last(A.view.get_tags())
-        A.plugin.set_number("NearestNeighbor","View",srcnn)
+        A.plugin.set_number("NearestNeighbor","View",A.view.get_index(srcnn))
         A.plugin.run("NearestNeighbor")
         types,data=A.view.get_list_data(srcnn)
         @test types==["SP"]
@@ -199,16 +199,16 @@ end
         v1=last(A.view.get_tags())
 
         A.plugin.set_number("Scal2Tens","NumberOfComponents",3)
-        A.plugin.set_number("Scal2Tens","View0",v0)
-        A.plugin.set_number("Scal2Tens","View1",v0)
-        A.plugin.set_number("Scal2Tens","View2",v0)
+        A.plugin.set_number("Scal2Tens","View0",A.view.get_index(v0))
+        A.plugin.set_number("Scal2Tens","View1",A.view.get_index(v0))
+        A.plugin.set_number("Scal2Tens","View2",A.view.get_index(v0))
         A.plugin.run("Scal2Tens")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         @test types==["VT"]
         @test length(data[1])==4*(3*3+9)          # 4 tris × 3 comps
 
-        A.plugin.set_number("Summation","View 0",v0)
-        A.plugin.set_number("Summation","View 1",v1)
+        A.plugin.set_number("Summation","View 0",A.view.get_index(v0))
+        A.plugin.set_number("Summation","View 1",A.view.get_index(v1))
         A.plugin.set_string("Summation","Resuling View Name","sum")
         A.plugin.run("Summation")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
@@ -217,7 +217,7 @@ end
 
         A.merge(joinpath(FX,"tensor_tet.pos"))
         vt=last(A.view.get_tags())
-        A.plugin.set_number("Eigenvectors","View",vt)
+        A.plugin.set_number("Eigenvectors","View",A.view.get_index(vt))
         A.plugin.run("Eigenvectors")
         # Three new vector views: Min/Mid/Max eigenvector fields.
         tail=last(A.view.get_tags(),3)
@@ -237,7 +237,7 @@ end
         A.option("General.Terminal",0)
         A.merge(joinpath(FX,"lonlat.pos"))
         src=last(A.view.get_tags())
-        A.plugin.set_number("LongitudeLatitude","View",src)
+        A.plugin.set_number("LongitudeLatitude","View",A.view.get_index(src))
         A.plugin.run("LongitudeLatitude")
         types,data=A.view.get_list_data(src)
         @test types==["ST","VT"]
@@ -323,7 +323,15 @@ end
         # SimplePartition: NumSlicesX=2 splits the box into 2 partitions.
         A.plugin.set_number("SimplePartition","NumSlicesX",2)
         A.plugin.run("SimplePartition")
-        @test A.model.get_partitions(3,1)==[1,2]
+        # The original volume has no partition membership. Its children
+        # own the tetrahedra, one volume per slice.
+        @test isempty(A.model.get_partitions(3,1))
+        children = [tag for (dim,tag) in A.model.get_entities(3)
+                    if A.model.get_parent(dim,tag) == (3,1)]
+        @test sort([only(A.model.get_partitions(3,tag)) for tag in children]) == [1,2]
+        parts = [only(A.mesh.get_elements(3,tag)[2]) for tag in children]
+        @test all(!isempty,parts)
+        @test sort(vcat(parts...)) == sort(only(etags3))
 
         # MeshSizeFieldView on a NodeData view: every component is rewritten
         # with field(x,y,z) (upstream `putOnView` ignores `Component`).
@@ -334,7 +342,7 @@ end
         field=A.mesh.field.add("MathEval")
         A.mesh.field.set_string(field,"F","x + y + z + 0.25")
         A.plugin.set_number("MeshSizeFieldView","MeshSizeField",field)
-        A.plugin.set_number("MeshSizeFieldView","View",nd)
+        A.plugin.set_number("MeshSizeFieldView","View",A.view.get_index(nd))
         A.plugin.run("MeshSizeFieldView")
         _,ntags,vals=A.view.get_model_data(nd,0)
         xyz=Dict(node_ids[i]=>coords[3i-2:3i] for i in eachindex(node_ids))

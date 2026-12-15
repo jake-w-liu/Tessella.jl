@@ -45,7 +45,7 @@ end
         A.view.add_list_data(tet,"SS",1,
             [0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1., 0.,1.,2.,3.])
         A.plugin.set_number("Isosurface","Value",1.5)
-        A.plugin.set_number("Isosurface","View",tet)
+        A.plugin.set_number("Isosurface","View",A.view.get_index(tet))
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
         @test types==["SQ"]
@@ -65,7 +65,7 @@ end
         A.view.add_list_data(tet2,"SS",1,
             [0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1., 0.,1.,1.,1.])
         A.plugin.set_number("Isosurface","Value",0.5)
-        A.plugin.set_number("Isosurface","View",tet2)
+        A.plugin.set_number("Isosurface","View",A.view.get_index(tet2))
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
         @test types==["ST"]
@@ -82,7 +82,7 @@ end
              0.,0.,1.,1., 0.,0.,1.,1.,   # y
              0.,0.,0.,0., 1.,1.,1.,1.,   # z
              zeros(4)..., ones(4)...])
-        A.plugin.set_number("Isosurface","View",hex)
+        A.plugin.set_number("Isosurface","View",A.view.get_index(hex))
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
         recs=_records(types,data)
@@ -111,7 +111,7 @@ end
         tri=A.view.add("itri")
         A.view.add_list_data(tri,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 0.,1.,0.])
-        A.plugin.set_number("Isosurface","View",tri)
+        A.plugin.set_number("Isosurface","View",A.view.get_index(tri))
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
         @test types==["SL"]
@@ -126,7 +126,7 @@ end
         qua=A.view.add("iqua")
         A.view.add_list_data(qua,"SQ",1,
             [0.,1.,1.,0., 0.,0.,1.,1., 0.,0.,0.,0., 0.,1.,2.,1.])
-        A.plugin.set_number("Isosurface","View",qua)
+        A.plugin.set_number("Isosurface","View",A.view.get_index(qua))
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
         @test types==["SL"]
@@ -145,7 +145,7 @@ end
         # A 1-D line element emits a level *point*.
         lin=A.view.add("ilin")
         A.view.add_list_data(lin,"SL",1,[0.,2., 0.,0., 0.,0., 0.,1.])
-        A.plugin.set_number("Isosurface","View",lin)
+        A.plugin.set_number("Isosurface","View",A.view.get_index(lin))
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
         @test types==["SP"]
@@ -157,14 +157,14 @@ end
         A.view.add_list_data(flat,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 4.,5.,6.])
         A.plugin.set_number("Isosurface","Value",0.0)
-        A.plugin.set_number("Isosurface","View",flat)
+        A.plugin.set_number("Isosurface","View",A.view.get_index(flat))
         A.plugin.run("Isosurface")
         types,_=A.view.get_list_data(latest())
         @test isempty(types)
         flat2=A.view.add("iflat2")
         A.view.add_list_data(flat2,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 0.,0.,0.])
-        A.plugin.set_number("Isosurface","View",flat2)
+        A.plugin.set_number("Isosurface","View",A.view.get_index(flat2))
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
         @test types==["ST"]
@@ -180,7 +180,7 @@ end
              0.,1.,0.,0., 0.,0.,1.,0., -2.,-2.,-2.,-1., 0.,0.,0.,-1.]) # below
         A.plugin.set_number("Isosurface","Value",0.5)
         A.plugin.set_number("Isosurface","ExtractVolume",1.0)
-        A.plugin.set_number("Isosurface","View",pair)
+        A.plugin.set_number("Isosurface","View",A.view.get_index(pair))
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
         @test types==["SS"]
@@ -198,7 +198,7 @@ end
         A.view.add_list_data(two,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 0.,1.,0., 0.,0.,1.])
         A.plugin.set_number("Isosurface","Value",0.5)
-        A.plugin.set_number("Isosurface","View",two)
+        A.plugin.set_number("Isosurface","View",A.view.get_index(two))
         A.plugin.run("Isosurface")
         tags=A.view.get_tags()
         types,data=A.view.get_list_data(tags[end-1])
@@ -220,7 +220,7 @@ end
         end
         @test_throws ArgumentError A.plugin.set_number("Isosurface","Bogus",1.0)
         @test_throws ArgumentError A.plugin.set_string("Isosurface","View","x")
-        @test occursin("unknown view tag",
+        @test occursin("View[77] does not exist",
             _errtext(()->(A.plugin.set_number("Isosurface","View",77);
                           A.plugin.run("Isosurface"))))
     finally
@@ -246,7 +246,7 @@ SS(0,0,0,-1, 0,1,0,0, 0,0,1,0){0,1,1,-1};
         A.merge(pos)
         src=last(A.view.get_tags())
         A.plugin.set_number("Isosurface","Value",0.67)
-        A.plugin.set_number("Isosurface","View",src)
+        A.plugin.set_number("Isosurface","View",A.view.get_index(src))
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         recs=_records(types,data)

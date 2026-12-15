@@ -13423,7 +13423,7 @@ field_value(field::_GeoPostViewSizeField,x,y,z,::Tuple{T,U}) where
 # the plugin with `_GEO_EXEC_VIEWS` standing in for `SESSION_VIEWS` — swapped
 # in under `STATE_LOCK` and restored in `finally`, so a failed run leaves the
 # session store untouched and the geo store keeps its prior contents.
-# Plugin-published views append to the geo store in tag order, keeping the
+# Plugin-published views append to the geo store in creation order, keeping the
 # positional indexing `Background Mesh View[]`/`PostView` fields resolve on.
 function _geo_exec_plugin!(m::GeoModel,line::AbstractString,
                            context::_GeoNumericContext)
@@ -13488,7 +13488,7 @@ end
 # model- and mesh-based plugins (SimplePartition, model-data Integrate…)
 # resolve `MODEL_SLOTS`/`CURRENT[]` the same way upstream's `GModel` view of
 # them does. Slot mesh shares `context.mesh`, so in-place producers land on
-# the mid-file mesh. Harvested views return to the geo store by tag order
+# the mid-file mesh. Harvested views return to the geo store in creation order
 # (originals first, in-place mutation survives; published views appended).
 # Everything runs under `STATE_LOCK` and always restores, preserving
 # execution-failure atomicity.
@@ -13570,7 +13570,7 @@ function _geo_plugin_run!(api,name,m,context,caller)
                 end
                 _geo_publish_actual_plan!(m,context,plan,caller)
             end
-            tags=sort!(collect(keys(api.SESSION_VIEWS)))
+            tags=api.SESSION_VIEWS.order
             empty!(store)
             for tag in tags
                 data=api.SESSION_VIEWS[tag]

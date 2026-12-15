@@ -204,7 +204,7 @@ end
         view2=A.view.add("ls3")
         A.view.add_model_data(view2,0,"err","NodeData",[1,2,3],
             [[-0.5,0.,0.],[0.5,0.,0.],[0.5,0.,0.]])
-        A.plugin.set_number("CutMesh","View",view2)
+        A.plugin.set_number("CutMesh","View",A.view.get_index(view2))
         @test_throws ArgumentError A.plugin.run("CutMesh")
     finally
         A.finalize()
