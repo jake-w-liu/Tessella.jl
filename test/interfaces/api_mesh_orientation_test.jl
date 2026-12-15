@@ -37,9 +37,11 @@ function _mbo_cube(;occ=false,extra=true)
 end
 
 
-@testset "Native Box face sense and parameter frame" begin
+@testset "OCC box face sense and parameter frame" begin
     try
-        _MBO.initialize();_MBO.model.add_box(2,-3,5,2,3,4;tag=1)
+        _MBO.initialize()
+        _MBO.model.occ.add_box(2,-3,5,2,3,4;tag=1)
+        _MBO.model.occ.synchronize()
         normals=([-1.,0,0],[1.,0,0],[0.,-1,0],[0.,1,0],[0.,0,-1],[0.,0,1])
         points=([2.,-2.25,8.],[4.,-2.25,8.],[3.5,-3.,6.],[3.5,0.,6.],[2.5,-.75,5.],[2.5,-.75,9.])
         parameters=([3.,-.75],[3.,-.75],[1.,1.5],[1.,1.5],[.5,2.25],[.5,2.25])
@@ -125,7 +127,9 @@ end
     # OCC1e-9 absolute-tolerance case remains outside this exact collapse fix.
     for (origin,width) in ((1e16,4.0),(1e15,1.0))
         try
-            _MBO.initialize();_MBO.model.add_box(origin,0,0,width,1,1;tag=1)
+            _MBO.initialize()
+            _MBO.model.occ.add_box(origin,0,0,width,1,1;tag=1)
+            _MBO.model.occ.synchronize()
             @test length(_MBO.model.get_entities())==27
             for curve in 9:12
                 lower,upper=_MBO.model.get_parametrization_bounds(1,curve)
