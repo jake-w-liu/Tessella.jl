@@ -5173,17 +5173,32 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
         "$(length(boundary_edges)) mesh boundary edges"))
 
     mesh_edges=_model_projection_triangle_edges(mesh)
+    # A separately tagged endpoint of an embedded Curve can coincide with a
+    # boundary Point. The triangles use the corner's row. The Point and Line
+    # records need their own classified row at that very same coordinate.
+    extra_nodes=Int32[]
     for curve in embedded_curves
         entries=_model_projection_embedded_curve_nodes(
             m,mesh,curve,mesh_edges,geometric_tolerance,caller;
             owned=owned)
         curve_entries[curve]=entries
         start_point,stop_point=m.curves[curve]
-        _model_projection_point!(
-            point_nodes,node_points,start_point,entries[1][2],caller)
         closed=start_point==stop_point
-        closed || _model_projection_point!(
-            point_nodes,node_points,stop_point,entries[end][2],caller)
+        for (point,index) in ((start_point,1),(stop_point,length(entries)))
+            closed && index!=1 && continue
+            node=entries[index][2]
+            corner=get(node_points,Int32(node),0)
+            if corner!=0 && corner!=point && boundary[node] &&
+                    m.points[corner]==m.points[point]
+                existing=get(point_nodes,point,Int32(0))
+                if existing==0
+                    push!(extra_nodes,Int32(node))
+                    existing=Int32(nnodes(mesh)+length(extra_nodes))
+                end
+                node=Int(existing)
+            end
+            _model_projection_point!(point_nodes,node_points,point,node,caller)
+        end
         for index in 1:(closed ? length(entries) : length(entries)-1)
             first_node=Int32(entries[index][2])
             second_node=Int32(entries[index<length(entries) ? index+1 : 1][2])
@@ -5196,7 +5211,10 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
             owner==Int32(0) || continue
             edge_owners[edge]=Int32(curve)
             push!(claimed_edges,edge)
-            push!(line_cells,(first_node,second_node))
+            start=index==1 ? point_nodes[start_point] : first_node
+            stop=index==(closed ? length(entries) : length(entries)-1) ?
+                point_nodes[stop_point] : second_node
+            push!(line_cells,(start,stop))
             push!(line_entities,Int32(curve))
         end
     end
@@ -5207,7 +5225,8 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
             point_nodes,node_points,point,node,caller)
     end
 
-    node_entities=fill((2,Int32(surface)),nnodes(mesh))
+    coords=isempty(extra_nodes) ? mesh.coords : hcat(mesh.coords,mesh.coords[:,extra_nodes])
+    node_entities=fill((2,Int32(surface)),size(coords,2))
     for (point,node) in point_nodes
         node_entities[node]=(0,Int32(point))
     end
@@ -5261,7 +5280,7 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
         point_physical[index]=_model_projection_legacy_tag(tags)
         union!(projected_groups,((0,Int(tag)) for tag in tags))
         node=point_nodes[point]
-        coordinate=(mesh.coords[1,node],mesh.coords[2,node],mesh.coords[3,node])
+        coordinate=(coords[1,node],coords[2,node],coords[3,node])
         entities[(0,point)]=_model_mesh_entity_metadata(m,
             0,point,coordinate;physical_tags=tags)
     end
@@ -5312,10 +5331,10 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
             msh,cells,fill(surface_legacy,count)))
         push!(block_entities,fill(Int32(surface),count))
     end
-    external_node_tags=UInt64.(1:nnodes(mesh))
+    external_node_tags=UInt64.(axes(coords,2))
     external_element_tags=_model_projection_external_elements(blocks)
     node_parametric=Union{Nothing,NodeParameter}[
-        nothing for _ in 1:nnodes(mesh)]
+        nothing for _ in axes(coords,2)]
     data=Elements._native_mixed_entity_data(
         entities;node_entities=node_entities,node_parametric=node_parametric,
         external_node_tags=external_node_tags,block_entities=block_entities,
@@ -5325,7 +5344,7 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
         haskey(m.physical_names,key) && (names[key]=m.physical_names[key])
     end
     output=MixedMesh(
-        mesh.coords,blocks;physical_names=names,entity_data=data,
+        coords,blocks;physical_names=names,entity_data=data,
         elementary_entities=block_entities,periodic_links=links)
     output_diagnostic=validate(output)
     output_diagnostic.ok || throw(ErrorException(
@@ -5432,15 +5451,28 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
         end
         remaps[index]=remap
     end
+    subs=[model_to_mixed(m,mesh,tag;
+          external_curves=setdiff(included_curves,part_curves[index]))
+          for (index,(tag,mesh)) in enumerate(surface_parts)]
+    # A coincident embedded endpoint is a distinct Point in the projected
+    # Line blocks. Share such appended rows by Point identity across parts.
+    extra_points=Dict{Int32,Int32}()
+    for (index,sub) in enumerate(subs)
+        remap=remaps[index]
+        for row in length(remap)+1:nnodes(sub)
+            point=sub.entity_data.node_entities[row][2]
+            mapped=get!(extra_points,point) do
+                push!(coordinates,ntuple(axis->sub.coords[axis,row],3))
+                Int32(length(coordinates))
+            end
+            push!(remap,mapped)
+        end
+    end
     total_nodes=length(coordinates)
     merged_coords=Matrix{Float64}(undef,3,total_nodes)
     for (index,(x,y,z)) in enumerate(coordinates)
         merged_coords[1,index]=x;merged_coords[2,index]=y;merged_coords[3,index]=z
     end
-
-    subs=[model_to_mixed(m,mesh,tag;
-          external_curves=setdiff(included_curves,part_curves[index]))
-          for (index,(tag,mesh)) in enumerate(surface_parts)]
 
     # Merged cells: shared corner points and boundary curves appear in both
     # part projections — upstream serializes each entity's cells once.

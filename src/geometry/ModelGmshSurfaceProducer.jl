@@ -185,12 +185,15 @@ struct _ModelSurfaceSource
     # Source rows minted by forced periodic subdivision — actual nodes the
     # surface producer creates for a Curve, not retained lower products.
     forced_rows::Set{Int}
+    # A coincident embedded endpoint can share the boundary's triangulation
+    # vertex while its Line cells retain their original Point identity.
+    endpoint_tags::Union{Nothing,Dict{Tuple{Int32,Int},UInt64}}
 end
 
-_ModelSurfaceSource()=_ModelSurfaceSource(Float64[],Float64[],UInt64[],
+_ModelSurfaceSource(endpoint_tags=nothing)=_ModelSurfaceSource(Float64[],Float64[],UInt64[],
     Tuple{Int,Int32}[],Union{Nothing,NodeParameter}[],NTuple{3,Float64}[],
     Dict{UInt64,Int}(),UInt64[],NTuple{3,Int}[],Tuple{Int,Int}[],
-    Tuple{Int,Int}[],Dict{Int,Int}(),Set{Int}())
+    Tuple{Int,Int}[],Dict{Int,Int}(),Set{Int}(),endpoint_tags)
 
 function _gmsh_native_surface_add_source!(source,m,mesh,row,frame,caller;
                                          surface_tag,ctx_lc)
@@ -257,7 +260,7 @@ function _gmsh_native_surface_curve_rows(input,curve,caller)
 end
 
 function _gmsh_native_surface_curve!(source,m,input,curve,frame,internal,caller;
-                                    surface_tag,ctx_lc)
+                                    surface_tag,ctx_lc,boundary_points=nothing)
     mesh,rows,blocks=_gmsh_native_surface_curve_rows(input,curve,caller)
     mesh.entity_data!==nothing || throw(ArgumentError(
         "$caller: native Surface input lacks actual Curve[$curve] identities"))
@@ -274,6 +277,17 @@ function _gmsh_native_surface_curve!(source,m,input,curve,frame,internal,caller;
     mapping=zeros(Int,length(rows))
     for node in visited
         row=rows[node]
+        if boundary_points!==nothing && mesh.entity_data.node_entities[row][1]==0 &&
+                !haskey(source.positions,labels[row])
+            point=ntuple(axis->mesh.coords[axis,row],3)
+            position=get(boundary_points,point,0)
+            if position!=0
+                mapping[node]=position
+                source.point_positions[Int(mesh.entity_data.node_entities[row][2])]=position
+                source.endpoint_tags[(Int32(curve),position)]=labels[row]
+                continue
+            end
+        end
         mapping[node]=_gmsh_native_surface_add_source!(source,m,mesh,row,frame,caller;
             surface_tag,ctx_lc)
         push!(source.occurrence,labels[row])
@@ -460,19 +474,25 @@ function _gmsh_native_surface_source(m::GeoModel,tag::Int,input,frame,caller;
                                      ctx_lc=0.0,forced=nothing,
                                      next_tag=nothing,
                                      _periodic_positions=nothing)
-    source=_ModelSurfaceSource()
+    points,curves=_model_surface_embedding_tags(m,tag,caller)
+    # A GEO Curve embedded in a plane can meet a corner at an independent
+    # Point with exactly the same XYZ. Use the boundary row for face cells
+    # while retaining each consumed Curve's original endpoint UID below.
+    planar_embeds=!isempty(curves) && frame isa _GmshNativePlaneFrame && !frame.occ
+    source=_ModelSurfaceSource(planar_embeds ? Dict{Tuple{Int32,Int},UInt64}() : nothing)
     boundaries=_gmsh_native_surface_curves(m,tag)
     for curve in boundaries
         _gmsh_native_surface_curve!(source,m,input,curve,frame,false,caller;
             surface_tag=tag,ctx_lc)
     end
-    points,curves=_model_surface_embedding_tags(m,tag,caller)
     isempty(intersect(Set(boundaries),Set(curves))) || throw(ArgumentError(
         "$caller: a Surface boundary Curve cannot also be embedded"))
+    boundary_points=planar_embeds ? Dict(source.world[position]=>position
+        for position in values(source.point_positions)) : nothing
     first_internal=length(source.tags)+1
     for curve in curves
         _gmsh_native_surface_curve!(source,m,input,curve,frame,true,caller;
-            surface_tag=tag,ctx_lc)
+            surface_tag=tag,ctx_lc,boundary_points)
     end
     # A transfinite subdivision can land exactly on a face-embedded Point.
     # The initial triangulation needs a single vertex there, just as for a
@@ -647,6 +667,8 @@ function _gmsh_native_surface_curve_chains(source::_ModelSurfaceSource)
         push!(edges[key],(a,b))
     end
     chains=Dict{Int32,Vector{UInt64}}()
+    vertex_tag(key,vertex)=source.endpoint_tags===nothing ? source.tags[vertex] :
+        get(source.endpoint_tags,(key,vertex),source.tags[vertex])
     for key in order
         adjacency=Dict{Int,Int}()
         incoming=Set{Int}()
@@ -661,11 +683,11 @@ function _gmsh_native_surface_curve_chains(source::_ModelSurfaceSource)
         length(heads)>1 && continue
         vertex=isempty(heads) ? first(edges[key])[1] : only(heads)
         start=vertex
-        chain=UInt64[source.tags[vertex]]
+        chain=UInt64[vertex_tag(key,vertex)]
         for _ in eachindex(edges[key])
             vertex=get(adjacency,vertex,0)
             vertex==0 && break
-            push!(chain,source.tags[vertex])
+            push!(chain,vertex_tag(key,vertex))
             vertex==start && break
         end
         length(chain)==length(edges[key])+1 || continue
