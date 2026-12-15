@@ -39,9 +39,9 @@ end
         @test_throws ArgumentError A.plugin.set_string("NewView","Type",1)
         # Running on an empty session reports the missing view.
         @test occursin("no views exist",_errtext(()->A.plugin.run("MinMax")))
-        # Unknown view tags are rejected.
+        # Plugin options select a zero-based view index.
         A.plugin.set_number("MinMax","View",77)
-        @test occursin("unknown view tag 77",_errtext(()->A.plugin.run("MinMax")))
+        @test occursin("View[77] does not exist",_errtext(()->A.plugin.run("MinMax")))
     finally
         A.finalize()
     end
@@ -58,7 +58,7 @@ end
         latest()=last(A.view.get_tags())
 
         # MinMax produces *_Min and *_Max scalar-point views with the extrema.
-        A.plugin.set_number("MinMax","View",field)
+        A.plugin.set_number("MinMax","View",A.view.get_index(field))
         A.plugin.run("MinMax")
         tags=A.view.get_tags()
         min_tag=tags[end-1];max_tag=tags[end]
@@ -84,7 +84,7 @@ end
         A.plugin.set_number("Probe","X",0.25)
         A.plugin.set_number("Probe","Y",0.25)
         A.plugin.set_number("Probe","Z",0.0)
-        A.plugin.set_number("Probe","View",field)
+        A.plugin.set_number("Probe","View",A.view.get_index(field))
         A.plugin.run("Probe")
         probe_tag=latest()
         types,data=A.view.get_list_data(probe_tag)
@@ -92,7 +92,7 @@ end
         @test data[1]≈[0.25,0.25,0.0,2.5]
 
         # Integrate: mean(1,3,5)*area(0.5)=1.5.
-        A.plugin.set_number("Integrate","View",field)
+        A.plugin.set_number("Integrate","View",A.view.get_index(field))
         A.plugin.run("Integrate")
         integ_tag=latest()
         types,data=A.view.get_list_data(integ_tag)
@@ -101,7 +101,7 @@ end
         @test data[1][4]≈1.5
 
         # Skin of a single triangle is its 3 edges (scalar line records).
-        A.plugin.set_number("Skin","View",field)
+        A.plugin.set_number("Skin","View",A.view.get_index(field))
         A.plugin.run("Skin")
         skin_tag=latest()
         types,data=A.view.get_list_data(skin_tag)
@@ -113,7 +113,7 @@ end
 
         # ExtractElements keeps the triangle when mean(1,3,5)=3 is inside
         # [0,4) and drops it for [4,10).
-        A.plugin.set_number("ExtractElements","View",field)
+        A.plugin.set_number("ExtractElements","View",A.view.get_index(field))
         A.plugin.set_number("ExtractElements","MinVal",0.0)
         A.plugin.set_number("ExtractElements","MaxVal",4.0)
         A.plugin.run("ExtractElements")
@@ -133,7 +133,7 @@ end
         A.view.add_list_data(movable,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,3.,5.])
         A.plugin.set_number("Transform","Tx",10.0)
-        A.plugin.set_number("Transform","View",movable)
+        A.plugin.set_number("Transform","View",A.view.get_index(movable))
         A.plugin.run("Transform")
         _,data=A.view.get_list_data(movable)
         @test data[1][1:3]≈[10.,11.,10.]
@@ -146,7 +146,7 @@ end
         A.view.add_list_data(mixed,"SL",1,
             [0.,1., 0.,0., 0.,0., 2.,4.])
         A.plugin.set_number("Remove","Triangles",1.0)
-        A.plugin.set_number("Remove","View",mixed)
+        A.plugin.set_number("Remove","View",A.view.get_index(mixed))
         A.plugin.run("Remove")
         types,data=A.view.get_list_data(mixed)
         @test types==["SL"]
@@ -157,7 +157,7 @@ end
         A.view.add_list_data(shared,"ST",2,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 0.,2.,4.,
              1.,1.,0., 0.,1.,1., 0.,0.,0., 10.,20.,30.])
-        A.plugin.set_number("Smooth","View",shared)
+        A.plugin.set_number("Smooth","View",A.view.get_index(shared))
         A.plugin.run("Smooth")
         _,data=A.view.get_list_data(shared)
         # Shared (1,0,0) node: (2+10)/2=6; shared (0,1,0): (4+30)/2=17.
@@ -165,7 +165,7 @@ end
         @test data[1][22:24]≈[6.,20.,17.]
 
         # The "Run" option executes the plugin immediately.
-        A.plugin.set_number("MinMax","View",field)
+        A.plugin.set_number("MinMax","View",A.view.get_index(field))
         A.plugin.set_number("MinMax","Run",1)
         @test length(A.view.get_tags())>0
     finally
@@ -192,7 +192,7 @@ end
         nodal_rows=[[Float64(i)] for (i,_) in enumerate(node_ids)]
         A.view.add_model_data(nodal,0,"box","NodeData",
             node_ids,nodal_rows)
-        A.plugin.set_number("MinMax","View",nodal)
+        A.plugin.set_number("MinMax","View",A.view.get_index(nodal))
         A.plugin.run("MinMax")
         tags=A.view.get_tags()
         _,data=A.view.get_list_data(tags[end-1])
@@ -206,7 +206,7 @@ end
         A.plugin.set_number("Probe","X",px)
         A.plugin.set_number("Probe","Y",py)
         A.plugin.set_number("Probe","Z",pz)
-        A.plugin.set_number("Probe","View",nodal)
+        A.plugin.set_number("Probe","View",A.view.get_index(nodal))
         A.plugin.run("Probe")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         @test types==["SP"]
@@ -219,7 +219,7 @@ end
         elem=A.view.add("elemental")
         A.view.add_model_data(elem,0,"box","ElementData",
             etags,[Float64[2.0] for _ in etags])
-        A.plugin.set_number("Integrate","View",elem)
+        A.plugin.set_number("Integrate","View",A.view.get_index(elem))
         A.plugin.run("Integrate")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         @test types==["SP"]
@@ -241,7 +241,7 @@ end
 
         # Session reset restores plugin defaults: after clear() the view
         # option no longer points at the removed views.
-        A.plugin.set_number("MinMax","View",nodal)
+        A.plugin.set_number("MinMax","View",A.view.get_index(nodal))
         A.clear()
         @test occursin("no views exist",_errtext(()->A.plugin.run("MinMax")))
     finally

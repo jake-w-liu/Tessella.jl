@@ -277,13 +277,18 @@ function _plugin_scalar_rep(vals,base::Int,ncomp::Int)
     if ncomp==3
         return hypot(vals[base+1],vals[base+2],vals[base+3])
     elseif ncomp==9
-        tr=(vals[base+1]+vals[base+5]+vals[base+9])/3
-        s=0.0
-        for k in 0:8
-            d=vals[base+1+k]-(k in (0,4,8) ? tr : 0.0)
-            s=muladd(d,d,s)
+        # Pairwise diagonal differences remove hydrostatic stress before
+        # scaling, including when the trace itself would overflow.
+        a,b,c=vals[base+1],vals[base+5],vals[base+9]
+        diagonal=hypot(a-b,b-c,c-a)
+        if isfinite(diagonal)
+            diagonal/=sqrt(2.)
+        else
+            diagonal=hypot(a/2-b/2,b/2-c/2,c/2-a/2)*sqrt(2.)
         end
-        return sqrt(1.5*s)
+        shear=hypot(vals[base+2],vals[base+3],vals[base+4],
+                    vals[base+6],vals[base+7],vals[base+8])
+        return hypot(diagonal,sqrt(1.5)*shear)
     end
     return 0.0
 end
@@ -1460,51 +1465,37 @@ function _plugin_exec_smooth(spec::_PluginSpec,caller::AbstractString)
     numbers=spec.numbers
     tag,view=_plugin_view(numbers,caller)
     view.model_kind===nothing || return _plugin_model_smooth!(view,caller)
-    steps=_plugin_list_steps(view,caller)
-    sums=Dict{NTuple{3,Float64},Vector{Float64}}()
-    members=Dict{NTuple{3,Float64},Int}()
-    for type in view.list_types
-        layout=get(Post._POS_RECORD_TYPES,type,nothing)
-        layout===nothing && continue
-        _,arity,ncomp=layout
-        arity>1 || continue
-        data=view.list_data[type];count=view.list_counts[type]
-        width=3arity+arity*ncomp*steps
-        for element in 0:count-1
-            base=element*width
-            for node in 1:arity
-                key=(data[base+node],data[base+arity+node],data[base+2arity+node])
-                if !haskey(sums,key)
-                    sums[key]=zeros(steps*ncomp);members[key]=0
-                end
-                members[key]+=1
-                acc=sums[key]
-                for step in 1:steps,comp in 1:ncomp
-                    acc[(step-1)*ncomp+comp]+=
-                        data[base+3arity+(step-1)*arity*ncomp+(node-1)*ncomp+comp]
-                end
-            end
-        end
-    end
-    for (key,acc) in sums
-        acc./=members[key]
-    end
-    for type in view.list_types
-        layout=get(Post._POS_RECORD_TYPES,type,nothing)
-        layout===nothing && continue
-        _,arity,ncomp=layout
-        arity>1 || continue
-        data=view.list_data[type];count=view.list_counts[type]
-        width=3arity+arity*ncomp*steps
-        for element in 0:count-1
-            base=element*width
-            for node in 1:arity
-                key=(data[base+node],data[base+arity+node],data[base+2arity+node])
-                acc=get(sums,key,nothing)
-                acc===nothing && continue
-                for step in 1:steps,comp in 1:ncomp
-                    data[base+3arity+(step-1)*arity*ncomp+(node-1)*ncomp+comp]=
-                        acc[(step-1)*ncomp+comp]
+    _plugin_list_steps(view,caller)
+    slots=Dict{Tuple{Float64,Float64,Float64,Int,Int},Tuple{Int,Int}}()
+    sums=_SmoothSums()
+    # Record widths can differ across types. Use the actual stride of each
+    # block and group only matching component widths at a common time step.
+    for publish in (false,true)
+        for type in view.list_types
+            layout=get(Post._POS_RECORD_TYPES,type,nothing)
+            layout===nothing && continue
+            _,arity,ncomp=layout
+            count=view.list_counts[type]
+            arity>1 && count>0 || continue
+            data=view.list_data[type]
+            width=length(data)÷count
+            steps=(width-3arity)÷(arity*ncomp)
+            for element in 0:count-1
+                base=element*width
+                for node in 1:arity,step in 1:steps
+                    key=(data[base+node],data[base+arity+node],data[base+2arity+node],ncomp,step)
+                    offset=base+3arity+(step-1)*arity*ncomp+(node-1)*ncomp
+                    if !publish
+                        start=_smooth_slot!(slots,key,sums,ncomp)
+                        for comp in 1:ncomp
+                            _smooth_add!(sums,start+comp,data[offset+comp])
+                        end
+                    else
+                        start,n=slots[key]
+                        for comp in 1:ncomp
+                            data[offset+comp]=_smooth_mean(sums,start+comp,n)
+                        end
+                    end
                 end
             end
         end

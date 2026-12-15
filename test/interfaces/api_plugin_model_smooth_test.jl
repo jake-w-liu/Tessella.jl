@@ -61,6 +61,49 @@ end
     end
 end
 
+@testset "Field averages survive cancellation and intermediate overflow" begin
+    session() do
+        A.model.add("field")
+        A.model.add_discrete_entity(2,1)
+        A.mesh.add_nodes(2,1,1:4,[0.,0.,0., 1.,0.,0., 0.,1.,0., -1.,-1.,0.])
+        A.mesh.add_elements_by_type(1,2,[11,12,13],[1,2,3, 1,3,4, 1,4,2])
+        for (values,expected) in (([1e308,1.,-1e308],1/3),
+                                  ([1e15,1.,-1e15],1/3),
+                                  ([floatmax(),floatmax(),-floatmax()],floatmax()/3),
+                                  ([1e300,-1e300,1.],1/3))
+            view=A.view.add("projection")
+            A.view.add_model_data(view,0,"field","ElementData",[11,12,13],
+                                  [[x] for x in values],0.0,1)
+            A.plugin.set_number("Smooth","View",A.view.get_index(view))
+            A.plugin.run("Smooth")
+            _,tags,data=A.view.get_model_data(view,0)
+            @test data[findfirst(==(1),tags)]≈expected
+            @test all(isfinite,data)
+        end
+    end
+    session() do
+        v=A.view.add("mixed components and time steps")
+        A.view.add_list_data(v,"SL",2,[0.,1., 0.,0., 0.,0., 1e308,1., 2.,3.,
+                                        0.,-1., 0.,0., 0.,0., 1e308,2., 4.,5.])
+        vector=[0.,0., 0.,1., 0.,0., 3.,4.,5., 6.,7.,8.]
+        A.view.add_list_data(v,"VL",1,vector)
+        A.plugin.set_number("Smooth","View",A.view.get_index(v))
+        A.plugin.run("Smooth")
+        types,blocks=A.view.get_list_data(v)
+        @test blocks[findfirst(==("VL"),types)]==vector
+        scalar=blocks[findfirst(==("SL"),types)]
+        @test scalar[[7,8,9,10,17,18,19,20]]==[1e308,1.,3.,3.,1e308,2.,3.,5.]
+    end
+end
+
+@testset "Tensor invariant is independent of hydrostatic pressure" begin
+    @test A._plugin_scalar_rep([1e308,0.,0.,0.,1e308,0.,0.,0.,1e308],0,9)==0
+    for scale in (1e-200,1e300,floatmax()/2)
+        @test A._plugin_scalar_rep([scale,0.,0.,0.,0.,0.,0.,0.,0.],0,9)≈scale
+        @test A._plugin_scalar_rep([0.,scale,0.,scale,0.,0.,0.,0.,0.],0,9)≈sqrt(3)*scale
+    end
+end
+
 @testset "Model Smooth visits complete higher-order nodes" begin
     session() do
         A.model.add("high order")
