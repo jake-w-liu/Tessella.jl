@@ -1810,12 +1810,31 @@ Built-in `geo.addCircleArc`: the arc of `Circle(tag) = {start, center, end}`
 (at most π); a nonzero `(nx, ny, nz)` is the plane normal used when the three
 Points are collinear. Returns the Curve tag.
 """
-add_circle_arc(first,center,last,id=-1,nx=0.0,ny=0.0,nz=0.0;tag=id)=
+add_circle_arc(first,center,last,id=-1,x=0.0,y=0.0,z=0.0;tag=id,nx=x,ny=y,nz=z)=
     _add_native_geo_circle_arc(first,center,last;tag,normal=(nx,ny,nz))
+"""Declare an ellipse arc from start to end, with a center and a point on the major axis."""
+add_ellipse_arc(first,center,major,last,id=-1,x=0.0,y=0.0,z=0.0;tag=id,nx=x,ny=y,nz=z)=
+    _with_model(m->Model._native_geo_kernel_add_control_curve!(m,
+        (first,center,major,last),:ellipse,tag,"API.model.geo.add_ellipse_arc";normal=(nx,ny,nz)))
+"""Declare a Catmull-Rom spline through the given GEO points. Equal endpoints close the curve."""
+add_spline(points,id=-1;tag=id)=_with_model(m->Model._native_geo_kernel_add_control_curve!(
+    m,points,:spline,tag,"API.model.geo.add_spline"))
+"""Declare a cubic B-spline with the given GEO control points."""
+add_bspline(points,id=-1;tag=id)=_with_model(m->Model._native_geo_kernel_add_control_curve!(
+    m,points,:bspline,tag,"API.model.geo.add_bspline"))
+"""Declare a Bézier curve with the given GEO control points."""
+add_bezier(points,id=-1;tag=id)=_with_model(m->Model._native_geo_kernel_add_control_curve!(
+    m,points,:bezier,tag,"API.model.geo.add_bezier"))
 """Order signed curves into a closed loop, reversing curves when `reorient` is true."""
 add_curve_loop(curves,id=-1,orient=false;tag=id,reorient=orient)=
     _add_native_geo_curve_loop(curves;tag,reorient)
+"""Declare one curve loop per closed component. Ignore open chains and reject branches."""
+add_curve_loops(curves)=_with_model(m->Model._native_geo_kernel_add_curve_loops!(m,curves))
 add_plane_surface(loops,id=-1;tag=id)=_add_native_geo_plane_surface(loops;tag)
+"""Fill a three- or four-sided GEO boundary, optionally constrained by a sphere center point."""
+add_surface_filling(loops,id=-1,center=-1;tag=id,sphereCenterTag=center)=
+    _with_model(m->Model._native_geo_kernel_add_surface!(m,loops,tag;
+        filling=true,sphere_center=sphereCenterTag))
 """Declare a shell of signed surfaces. Its tag belongs to the Surface Loop namespace."""
 add_surface_loop(surfaces,id=-1;tag=id)=
     _with_model(m->Model._native_geo_kernel_add_surface_loop!(m,surfaces,tag))
@@ -1831,7 +1850,7 @@ remove_physical_groups(dim_tags=())=_remove_physical_groups(dim_tags;geo=true)
 get_max_tag(dim)=_with_model(m->Model._native_geo_counter(m,dim))
 """Set the tag counter used by the next automatic built-in entity declaration."""
 set_max_tag(dim,value::Integer)=_with_model(m->Model._native_geo_counter(m,dim,value))
-"""Duplicate built-in points, curves and plane surfaces. Publish the copies at `synchronize()`."""
+"""Duplicate built-in points, curves and surfaces. Publish the copies at `synchronize()`."""
 copy(dim_tags)=_native_geo_copy(dim_tags)
 synchronize()=_synchronize_native_context()
 """

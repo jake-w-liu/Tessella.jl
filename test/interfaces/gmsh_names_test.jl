@@ -182,6 +182,111 @@ end
     end
 end
 
+@testset "Gmsh built-in spline, Bézier and ellipse declarations" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal",0)
+        m = gmsh.model
+        geo = m.geo
+        for (x,y) in ((0,0),(1,2),(2,2),(3,0),(2,0),(0,1))
+            geo.addPoint(x,y,0,0.5)
+        end
+        ids = [1,2,3,5,4]
+        @test_throws ArgumentError geo.addSpline([1,8],99)
+        @test_throws ArgumentError geo.addBSpline([1])
+        @test_throws ArgumentError geo.addEllipseArc(5,1,99,6)
+        @test geo.getMaxTag(1) == 0
+        @test geo.add_spline(ids) == 1
+        @test geo.addBSpline(ids,2) == 2
+        @test geo.add_bezier(ids;tag=3) == 3
+        @test geo.add_ellipse_arc(5,1,5,6,-1,0,0,0) == 4
+        @test_throws ArgumentError geo.addBezier(ids,1)
+        empty!(ids)
+        @test isempty(m.getEntities(1))
+        geo.synchronize()
+        @test [m.getType(1,i) for i in 1:4] == ["Nurb","Nurb","Nurb","Ellipse"]
+        @test m.getValue(1,1,[0.25,0.5]) ≈ [1,2,0,2,2,0]
+        @test m.getValue(1,2,[0.25,0.5]) ≈ [1.15625,1.6875,0,1.75,1.5,0]
+        @test m.getValue(1,3,[0.25,0.5]) ≈ [0.94921875,1.265625,0,1.6875,1.25,0]
+        @test m.getValue(1,4,[0.5]) ≈ [sqrt(2),sqrt(2)/2,0]
+        @test m.getBoundary([(1,1)]) == [(0,1),(0,4)]
+        @test m.getBoundary([(1,4)]) == [(0,5),(0,6)]
+        m.mesh.generate(1)
+        @test [length(only(m.mesh.getElements(1,i)[2])) for i in 1:4] == [13,10,9,5]
+    finally
+        gmsh.finalize()
+    end
+end
+
+@testset "Gmsh built-in curve loop discovery" begin
+    gmsh.initialize()
+    try
+        m = gmsh.model
+        geo = m.geo
+        for (x,y) in ((0,0),(1,0),(0,1),(2,0),(3,0),(2,1))
+            geo.addPoint(x,y,0)
+        end
+        for (a,b) in ((1,2),(2,3),(3,1),(4,5),(5,6),(6,4),(3,4))
+            geo.addLine(a,b)
+        end
+        @test isempty(geo.addCurveLoops(Int[]))
+        @test isempty(geo.addCurveLoops([1,2]))
+        @test_throws ArgumentError geo.addCurveLoops([1,2,3,7])
+        @test_throws ArgumentError geo.addCurveLoops([1,2,3,99])
+        @test geo.getMaxTag(-1) == 0
+        loops = geo.add_curve_loops([3,4,1,6,5,2])
+        @test loops == [1,2]
+        surfaces = [geo.addPlaneSurface([t]) for t in loops]
+        geo.synchronize()
+        @test m.getBoundary([(2,surfaces[1])],false,true,false) == [(1,-3),(1,-2),(1,-1)]
+        @test m.getBoundary([(2,surfaces[2])],false,true,false) == [(1,4),(1,5),(1,6)]
+        periodic = geo.addSpline([4,5,6,4])
+        @test geo.addCurveLoops([1,2,3,-periodic]) == [3,4]
+        face = geo.addPlaneSurface([3])
+        geo.synchronize()
+        @test m.getBoundary([(2,face)],false,true,false) == [(1,-periodic)]
+    finally
+        gmsh.finalize()
+    end
+end
+
+@testset "Gmsh built-in surface fillings" begin
+    gmsh.initialize()
+    try
+        m = gmsh.model
+        geo = m.geo
+        for (x,y,z) in ((0,0,0),(1,0,0),(1,1,1),(0,1,0))
+            geo.addPoint(x,y,z,0.5)
+        end
+        loop = geo.addCurveLoop([geo.addLine(i,mod1(i+1,4)) for i in 1:4])
+        @test_throws ArgumentError geo.addSurfaceFilling([loop],19,99)
+        @test geo.getMaxTag(2) == 0
+        @test geo.addSurfaceFilling([loop]) == 1
+        @test_throws ArgumentError geo.addPlaneSurface([loop],1)
+        @test geo.copy([(2,1)]) == [(2,5)]
+        @test isempty(m.getEntities(2))
+        geo.synchronize()
+        geo.synchronize()
+        @test m.getEntities(2) == [(2,1),(2,5)]
+        for tag in (1,5)
+            @test m.getType(2,tag) == "Surface"
+            @test m.getValue(2,tag,[0.25,0.25,0.5,0.5]) ≈ [0.25,0.25,0.0625,0.5,0.5,0.25]
+        end
+        gmsh.clear()
+        @test geo.getMaxTag(2) == 0
+        for (x,y,z) in ((1,0,0),(0,1,0),(0,0,1),(0,0,0))
+            geo.addPoint(x,y,z,0.5)
+        end
+        arcs = [geo.addCircleArc(i,4,mod1(i+1,3);nz=0) for i in 1:3]
+        wire = geo.addCurveLoop(arcs)
+        @test geo.add_surface_filling([wire];tag=8,sphereCenterTag=4) == 8
+        geo.synchronize()
+        @test m.getValue(2,8,[0.25,0.25]) ≈ [cospi(0.125),0,sinpi(0.125)]
+    finally
+        gmsh.finalize()
+    end
+end
+
 @testset "Gmsh view options, time steps and detached data" begin
     gmsh.initialize()
     try

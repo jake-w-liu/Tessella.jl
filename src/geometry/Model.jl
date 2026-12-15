@@ -349,7 +349,9 @@ mutable struct _ModelNativeGeoKernel
     point_max::Int
     curve_max::Int
     curve_loops::Dict{Int,Vector{Int}}
-    plane_surfaces::Dict{Int,Vector{Int}}
+    surface_wires::Dict{Int,Vector{Int}}
+    # Planes have no entry. A filling has a sphere center point or -1.
+    filling_centers::Dict{Int,Int}
     # Copies carry boundary curves directly, without a user-visible Curve Loop tag.
     copied_surfaces::Dict{Int,Vector{Vector{Int}}}
     plane_frames::Dict{Int,_ModelNativePlaneFrameReceipt}
@@ -367,7 +369,7 @@ _ModelNativeGeoKernel()=_ModelNativeGeoKernel(
     Dict{Int,NTuple{4,Float64}}(),Dict{Int,_ModelNativeGeoCurve}(),
     Dict{Int,NamedTuple{(:num_nodes,:kind,:coef,:reversed),
         Tuple{Int,Symbol,Float64,Bool}}}(),Dict{Int,Int}(),Dict{Int,Int}(),Dict{Int,Set{UInt64}}(),0,0,
-    Dict{Int,Vector{Int}}(),Dict{Int,Vector{Int}}(),Dict{Int,Vector{Vector{Int}}}(),
+    Dict{Int,Vector{Int}}(),Dict{Int,Vector{Int}}(),Dict{Int,Int}(),Dict{Int,Vector{Vector{Int}}}(),
     Dict{Int,_ModelNativePlaneFrameReceipt}(),Dict{Int,Int}(),0,0,
     Dict{Int,Vector{Int}}(),Dict{Int,Vector{Int}}(),0,0,
     Dict{Tuple{Int,Int},Vector{Int}}(),Set{Tuple{Int,Int}}())
