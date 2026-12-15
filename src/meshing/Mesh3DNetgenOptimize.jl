@@ -113,7 +113,6 @@ mutable struct _NgMesh
     list2::Vector{Int32}
     errors2::Vector{Float64}
     faces::Vector{NTuple{3,Int32}}
-    pointh::Vector{Float64}
     remap::Vector{Int32}
     bfgs::_NgBfgsWork
     inner_point_searches::Int
@@ -1538,24 +1537,21 @@ end
 # ---------------------------------------------------------------- ImproveMesh
 
 function _ng_improve!(m::_NgMesh)
-    E=m.elements;P=m.points
+    P=m.points
     np=length(P)
-    # PointFunction's elementsonpoint: a static CSR of all (tetrahedral) elements.
+    np==m.nb && return m
+    # PointFunction reads this static CSR until the next table build.
+    # Append its end offset directly to the existing row starts.
     T=_ng_table_build!(m.table,m,np,false)
-    start=resize!(m.remap,np+1)
-    for p in 1:np
-        start[p]=T.start[p]
-    end
+    start=resize!(T.start,np+1)
     start[np+1]=Int32(length(T.data)+1)
-    pointh=m.pointh;resize!(pointh,np)
-    for i in 1:np
-        pointh[i]=_ng_geth(m,P[i])
-    end
     W=m.bfgs
     F=_NgFreeMin(m,start,T.data,Int32(0),(0.0,0.0,0.0),0.0)
     x=zeros(3)
     for i in Int(m.nb)+1:np
-        lh=pointh[i]
+        # Earlier moves touch only their own point. Query the fixed size
+        # tree at this point's original position, once per interior vertex.
+        lh=_ng_geth(m,P[i])
         F.h=lh
         F.sp=P[i];F.point=Int32(i)
         x[1]=0.0;x[2]=0.0;x[3]=0.0
@@ -1598,7 +1594,7 @@ function _ng_mesh(points::Vector{_NgPoint},nb::Integer,triangles::Vector{NTuple{
     m=_NgMesh(points,Int32(nb),elements,zeros(UInt8,length(elements)),triangles,
         Int32[],Int32[],Int32[],Int32[],Int32[],
         _NgLocalH(NTuple{3,Float32}[],Float32[],Float64[],Int32[],0.3),_NgTable(),_NgPairSet(),
-        Float64[],falses(0),falses(0),Int32[],Int32[],Float64[],NTuple{3,Int32}[],Float64[],
+        Float64[],falses(0),falses(0),Int32[],Int32[],Float64[],NTuple{3,Int32}[],
         Int32[],_NgBfgsWork(),0)
     _ng_boundary_build!(m)
     return m
