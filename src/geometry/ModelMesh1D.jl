@@ -235,15 +235,51 @@ function _model_mesh_bbox(m::GeoModel, caller::AbstractString)
     # `GEntity::bounds()` for those, so a curved edge or face counts where no
     # vertex reaches its extent (a torus has one vertex, a cut cylinder none on
     # most of its rim). `BRepBndLib` enlarges each box by the shape tolerance.
+    sections=false
     for ((dimension,tag),id) in m.occ_kernel.bindings
         box=dimension==1 ? _model_occ_curve_mesh_bounds(m,tag,caller) :
             dimension==2 ? _model_occ_surface_mesh_bounds(m,id,tag,caller) : nothing
         box===nothing && continue
+        if dimension==1 && !sections
+            sections=hasproperty(m.occ_kernel.shapes[id].geometry.geometry,:section_gap)
+        end
         grow!((box[1],box[2],box[3]))
         grow!((box[4],box[5],box[6]))
     end
+    if sections
+        # BRepBndLib enlarges a whole face or solid by the greatest edge
+        # tolerance in it, including internal cuts. A separate solid keeps
+        # its own gap even when both are in the same model.
+        kernel=m.occ_kernel
+        gaps=Dict{UInt64,Float64}()
+        for ((dimension,_),id) in kernel.bindings
+            dimension>0 || continue
+            gap=_model_occ_section_gap(kernel,id,gaps)
+            gap>1e-7 || continue
+            box=Base.inferencebarrier(_model_occ_shape_bbox)(kernel,id)
+            grow!((box[1]-gap,box[2]-gap,box[3]-gap))
+            grow!((box[4]+gap,box[5]+gap,box[6]+gap))
+        end
+    end
     isfinite(lo[1]) || return (-1.0,1.0,-1.0,1.0,-1.0,1.0)
     return (lo[1],hi[1],lo[2],hi[2],lo[3],hi[3])
+end
+
+function _model_occ_section_gap(kernel,id,gaps)::Float64
+    haskey(gaps,id) && return gaps[id]
+    shape=kernel.shapes[id]
+    if shape.dimension==1
+        gap=get(shape.geometry.geometry,:section_gap,0.0)
+    else
+        gap=0.0
+        for child in shape.children
+            gap=max(gap,_model_occ_section_gap(kernel,child,gaps))
+        end
+        for child in get(shape.geometry,:internal,())
+            gap=max(gap,_model_occ_section_gap(kernel,child,gaps))
+        end
+    end
+    return gaps[id]=gap
 end
 
 @inline _model_occ_bounds_gap(box)=(box[1]-1e-7,box[2]-1e-7,box[3]-1e-7,

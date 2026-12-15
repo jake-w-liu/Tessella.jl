@@ -96,19 +96,38 @@ end
         A.open(path)
         lo, hi = A.model.get_parametrization_bounds(2, 8)
         @test all(isapprox.(lo, [0.0, -1.0]; atol=1e-12)) && all(isapprox.(hi, [1.0, 0.0]; atol=1e-12))
+        # The shared wall intersects the sheet once per solid. Its common
+        # section enlarges each solid's box by hypot(1.5e-7, 1.5e-7).
+        @test A.option("General.BoundingBoxSize") ≈ 2.449490435603513 atol=1e-14
+        @test A.model.get_parametrization_bounds(1, 3) == ([-0.55], [0.050000000000000044])
+        @test A.model.get_parametrization_bounds(2, 2) ==
+            ([0.0, -0.30000000000000016], [0.7000000000000001, 0.3000000000000002])
+        # The second box's x-edges are collinear with the first box's
+        # edges. Each keeps the original line and its own parameter range.
+        for tag in (20, 22, 23, 25)
+            @test A.model.get_parametrization_bounds(1, tag) == ([0.0], [1.0])
+            @test A.model.get_value(1, tag, [0.0])[1] == 1.0
+        end
         A.mesh.generate(2)
         nodes2 = length(A.mesh.get_nodes()[1])
-        @test nodes2 > 0
-        # Gmsh 4.15.2 has 389 nodes in 2-D, 426 in 3-D (706 + 719
-        # tetrahedra). Every tag and oriented boundary now matches Gmsh's
-        # (api_occ_fragment_numbering_test.jl); Tessella has 391: Surfaces
-        # 5, 7, 8 and 11 differ by one node each (24/25/18/25 in Gmsh), so
-        # the remaining cause is in the 2-D mesh of those plane faces and of
-        # the cut curves (parametrized otherwise, nodes differ in the last
-        # digits), not in the numbering.
-        @test_broken nodes2 == 389
+        if Sys.iswindows() && Sys.ARCH === :x86_64
+            @test nodes2 == 389
+            @test [length(A.mesh.get_nodes(2, tag)[1]) for tag in 1:13] ==
+                [8, 8, 24, 24, 24, 24, 24, 18, 25, 24, 25, 25, 24]
+            @test A.mesh.get_nodes(1, 3)[3] == [-0.34999999999999987, -0.1499999999999993]
+        else
+            @test abs(nodes2 - 389) <= 6
+        end
     finally
         A.finalize()
+    end
+
+    nodes3, per3 = counts(SHEET2_OCC, 3)
+    if Sys.iswindows() && Sys.ARCH === :x86_64
+        @test (nodes3, per3) == (426, [706, 719])
+    else
+        @test abs(nodes3 - 426) <= 6
+        @test length(per3) == 2 && abs(per3[1] - 706) <= 15 && abs(per3[2] - 719) <= 15
     end
 end
 
@@ -131,6 +150,7 @@ BooleanFragments{ Volume{1}; Delete; }{ Surface{18}; Delete; }
     try
         A.option("General.Terminal", 0)
         A.open(path)
+        @test A.option("General.BoundingBoxSize") ≈ 1.8547242166964526 atol=1e-14
         @test A.model.get_value(2, 1, [0.0, 0.0]) == [-0.05000000000000001, 0.45000000000000007, 0.5]
         # a piece of the rectangle's edge x = -0.2 + 0.3 (not 0.1)
         lo, hi = A.model.get_parametrization_bounds(1, 2)
