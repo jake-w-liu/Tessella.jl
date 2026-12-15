@@ -24,12 +24,12 @@ curve_cells(m)=sum(size(b.nodes,2) for b in m.blocks if E.msh_dimension(Int(b.ms
         @test Tessella.validate(cubic).ok
         @test only(filter(b->E.msh_dimension(Int(b.msh))==1,cubic.blocks)).msh==26
         @test curve_cells(cubic)==curve_cells(baseline)
-        # Alias writes and command execution in the script still observe forced values.
+        # Command line options initialize the script. Later assignments, including aliases, win.
         write(source,LINE*"Mesh.CharacteristicLengthFactor=4;Mesh.ElementOrder=1;Mesh 1;")
         Tessella.CLI.main([source,"-1","-clscale","0.5","-order","3","-o",output])
-        forced=E.read_mixed_msh(output)
-        @test curve_cells(forced)==curve_cells(smaller)
-        @test only(filter(b->E.msh_dimension(Int(b.msh))==1,forced.blocks)).msh==26
+        assigned=E.read_mixed_msh(output)
+        @test curve_cells(assigned)==1
+        @test only(filter(b->E.msh_dimension(Int(b.msh))==1,assigned.blocks)).msh==1
         saved=read(output);original=read(source)
         for flags in (["-clscale"],["-clscale","0"],["-clscale","Inf"],
                       ["-clscale","NaN"],["-clmin","-1"],["-clmax","0"],
@@ -92,7 +92,7 @@ ST(2,-1,0, 2,2,0, -1,2,0){0.1,0.1,0.1};
         @test readback("Mesh.IgnorePeriodicity",["-ignorePeriodicity"])==1.0
         @test readback("Mesh.MeshSizeFromCurvatureIsotropic",
                        ["-clcurviso"])==1.0
-        # Script assignments lose to the forced flag value.
+        # Check the value observed during script execution as well.
         write(source,"Mesh.AnisoMax=3;"*LINE)
         Tessella.CLI.main([source,"-1","-aniso_max","8","-o",output])
         @test isfile(output)
@@ -100,7 +100,7 @@ ST(2,-1,0, 2,2,0, -1,2,0){0.1,0.1,0.1};
         write(source,"Mesh.AnisoMax=3;"*LINE*"Printf(\"%.17g\","*
                      "Mesh.AnisoMax) > \"$target\";")
         Tessella.CLI.main([source,"-1","-aniso_max","8","-o",output])
-        @test parse(Float64,read(joinpath(directory,"value.txt"),String))==8.0
+        @test parse(Float64,read(joinpath(directory,"value.txt"),String))==3.0
         # Both spellings on one option reject like other option aliases.
         @test_throws ArgumentError Tessella.CLI.main(
             [source,"-1","-aniso_max","5","-anisoMax","6"])

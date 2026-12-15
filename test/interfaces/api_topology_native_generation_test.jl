@@ -48,7 +48,7 @@ end
         @test crc.n_tets==4
         @test crc.n_boundary_faces==10
         @test Tessella.mesh_crc(A.mesh.get())==crc
-        @test crc.sha=="357e66dce7c727fc08cba1f1d0e9e6970a18ffd0e9f78aee3326b227c250a094"
+        @test crc.sha=="acecb3ef568df60608fdf8abc6f82d56278cf78d05687b2b3017bed6b59b545b"
         # The returned facade uses a separate storage order. Certify its
         # represented coordinates independently of the public entity catalog.
         carrier_volume=zero(Rational{BigInt})

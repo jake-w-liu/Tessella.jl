@@ -176,17 +176,23 @@ end
         rotate=(0.0,-1.0,0.0,0.0,
                 1.0,0.0,0.0,0.0,
                 0.0,0.0,1.0,0.0)
+        relation=_MESH_TRANSFORM_API.mesh.get_periodic_nodes(1,2)
+        before=Dict(tag=>first(_MESH_TRANSFORM_API.mesh.get_node(tag))
+                    for tag in vcat(relation.slave_nodes,relation.master_nodes))
         rotated=_MESH_TRANSFORM_API.mesh.affine_transform(rotate)
         @test validate(rotated).ok
-        periodic_error=try
-            _MESH_TRANSFORM_API.mesh.get_periodic_nodes(1,2)
-            nothing
-        catch err
-            err
+        # Gmsh 4.15.2 preserves the stored CAD relation and node pairs.
+        # The pair displacements rotate with the mesh, including the small
+        # residual from independent arc-length integration on each curve.
+        @test _MESH_TRANSFORM_API.mesh.get_periodic_nodes(1,2)==relation
+        @test length(relation.slave_nodes)==3
+        for (slave,master) in zip(relation.slave_nodes,relation.master_nodes)
+            a=first(_MESH_TRANSFORM_API.mesh.get_node(slave))
+            b=first(_MESH_TRANSFORM_API.mesh.get_node(master))
+            dx,dy,dz=before[slave]-before[master]
+            @test a-b == [-dy,dx,dz]
+            @test a-b ≈ [0,1,0] atol=1e-10
         end
-        @test periodic_error isa ErrorException
-        @test occursin("is not represented by a two-node mesh-edge chain",
-                       sprint(showerror,periodic_error))
 
         @test _MESH_TRANSFORM_API.mesh.clear()===nothing
         regenerated=_MESH_TRANSFORM_API.mesh.generate(2)

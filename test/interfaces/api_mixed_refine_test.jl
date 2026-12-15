@@ -6,6 +6,8 @@ using Tessella.MeshTypes: nnodes, validate
 function _api_refine_install(mesh)
     api=Tessella.API
     api.initialize()
+    # This synthetic cache bypasses the diagnostic reset at generation.
+    api.clear()
     dim=maximum(msh_dimension(b.msh) for b in mesh.blocks)
     api.model.add_discrete_entity(dim,7)
     owners=Dict(Int(b.msh)=>fill(Int32(7),size(b.nodes,2)) for b in mesh.blocks)
