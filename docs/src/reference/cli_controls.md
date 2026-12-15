@@ -63,6 +63,29 @@ the input or replacing output.
 
 Flag meanings follow the [Gmsh command-line manual](https://gmsh.info/doc/texinfo/gmsh.html#Gmsh-command_002dline-interface).
 
+## Choosing a volume algorithm
+
+For an unstructured volume, select a method with `-algo` or assign
+`Mesh.Algorithm3D` in the GEO file. Tessella runs these methods in Julia.
+
+| CLI value | GEO value | Behavior |
+| --- | --- | --- |
+| `del3d` | `1` | Generate a Delaunay mesh and refine it using the size field. This is the default. |
+| `initial3d` | `3` | Stop after the initial conforming fill. |
+| `rtree3d` | `9` | Use Delaunay refinement with optional 3D recombination. |
+| `hxt` | `10` | Mesh regions connected by shared surfaces together using HXT. The boundary must be triangulated. |
+
+The `front3d` and `netgen` selectors request the Netgen frontal generator
+(`4`). The `mmg3d` selector requests MMG3D (`7`). Tessella recognizes those
+names and reports an error for an ordinary volume requiring either generator.
+The native Netgen optimizer operates on an existing mesh.
+
+For adaptive refinement of a tetrahedral mesh, GEO `AdaptMesh` accepts
+technique `1` with at most one driving field. It adapts the highest mesh
+dimension and maintains the lower-dimensional mesh on split edges.
+
+## Checking a mesh
+
 `file.msh -check` reads MSH2.2/4.1 ASCII or binary and returns the input path
 without generating or writing a mesh. It checks finite coordinates, connectivity,
 positive unique stored UIDs, aligned ownership/periodic/partition/data metadata,
