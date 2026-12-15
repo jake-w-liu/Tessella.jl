@@ -53,20 +53,28 @@ function _extrude_bl_row_lookup(rows::AbstractDict{NTuple{3,Float64},V},
     for pos in keys(rows)
         scale=max(scale,abs(pos[1]),abs(pos[2]),abs(pos[3]))
     end
+    key=_extrude_bl_near_key(rows,p,scale)
+    key===nothing || return rows[key]
+    throw(ArgumentError(
+        "$caller: boundary-layer copy evaluated $(p) off the wall's " *
+        "stored nodes"))
+end
+
+# Resolve evaluation drift after an exact lookup misses. Return the key so
+# displacements and scale factors can be evaluated at the same source node.
+function _extrude_bl_near_key(rows,p,scale)
     best=nothing;bd=Inf;bd2=Inf
-    for (pos,v) in rows
+    for pos in keys(rows)
         d=hypot(p[1]-pos[1],p[2]-pos[2],p[3]-pos[3])
         if d<bd
-            bd2=bd;bd=d;best=v
+            bd2=bd;bd=d;best=pos
         elseif d<bd2
             bd2=d
         end
     end
     bd<=1e-9*scale && return best
     bd<=1e-7*scale && bd<=0.1*bd2 && return best
-    throw(ArgumentError(
-        "$caller: boundary-layer copy evaluated $(p) off the wall's " *
-        "stored nodes"))
+    return nothing
 end
 
 # `ExtrudeParams::Extrude(t)` — the rigid sweep transform at the normalized
@@ -969,18 +977,8 @@ function _extrude_bl_row_near(rows::AbstractDict{NTuple{3,Float64},V},
                               p::NTuple{3,Float64},scale::Float64) where V
     row=get(rows,p,nothing)
     row===nothing || return row
-    best=nothing;bd=Inf;bd2=Inf
-    for (pos,v) in rows
-        d=hypot(p[1]-pos[1],p[2]-pos[2],p[3]-pos[3])
-        if d<bd
-            bd2=bd;bd=d;best=v
-        elseif d<bd2
-            bd2=d
-        end
-    end
-    bd<=1e-9*scale && return best
-    bd<=1e-7*scale && bd<=0.1*bd2 && return best
-    return nothing
+    key=_extrude_bl_near_key(rows,p,scale)
+    return key===nothing ? nothing : rows[key]
 end
 
 function _extrude_bl_ensure_srcmesh!(m::GeoModel,dim::Int,tag::Int,
@@ -1859,9 +1857,19 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
         t_top=params.heights[end]
         dirs=Dict{NTuple{3,Float64},NTuple{3,Float64}}()
         levels=Dict{NTuple{3,Float64},Vector{NTuple{3,Float64}}}()
-        for pos in chain
-            n=get(field,pos,(0.0,0.0,0.0))
-            dirs[pos]=n
+        for edgepos in chain
+            # A curved edge can evaluate a few ulps away from its source
+            # face. Build the column from the face's canonical position
+            # while keeping the lateral lookup keyed by its own chain.
+            pos=edgepos
+            n=get(field,pos,nothing)
+            if n===nothing
+                scale=max(1.0,abs(pos[1]),abs(pos[2]),abs(pos[3]))
+                key=_extrude_bl_near_key(field,pos,scale)
+                key===nothing || (pos=key)
+                n=get(field,pos,(0.0,0.0,0.0))
+            end
+            dirs[edgepos]=n
             row=n==(0.0,0.0,0.0) ? fill(pos,nl) :
                 [(pos[1]+t*n[1],pos[2]+t*n[2],pos[3]+t*n[3])
                  for t in offsets]
@@ -1878,7 +1886,7 @@ function _extrude_bl_prepare_pending!(m::GeoModel,caller::AbstractString,
                     end
                 end
             end
-            levels[pos]=row
+            levels[edgepos]=row
         end
         tops=Dict{NTuple{3,Float64},NTuple{3,Float64}}(
             pos=>row[end] for (pos,row) in levels)
