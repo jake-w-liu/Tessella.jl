@@ -34,12 +34,14 @@ const A = Tessella.API
         @test isapprox(o.get_mass(2, 1), 2.774081721132511; rtol=1e-12)
         @test isapprox(o.get_mass(2, 2), 0.7853981615047467; rtol=1e-12)
         @test isapprox(o.get_mass(2, 3), 0.2827433373827044; rtol=1e-12)
-        # Gmsh reports 0.31883571699987967; the divergence integral of its
-        # own surfaces (sampled through the Python API) is 0.318835718416,
-        # Tessella's value: OpenCASCADE's GProp volume is 4.5e-9 off
+        # Gmsh 4.15.2's getMass differs from the integral of its own loft.
+        # Integrate the signed section area times dz/dv, using getValue
+        # and getDerivative on surface 1. With z independent of u, the
+        # integrand (x*y_u - y*x_u)*z_v/2 has degree at most (25, 5).
+        # Both 13×3 and 32×12 Gauss-Legendre rules give the value below.
         V = o.get_mass(3, 1)
-        @test isapprox(V, 0.31883571699987967; rtol=1e-8)
-        @test_broken isapprox(V, 0.31883571699987967; rtol=1e-10)
+        @test V ≈ 0.3188357184210003 rtol=3e-11
+        @test V ≈ 0.31883571699987967 rtol=4.5e-9
 
         # Fillet uses the section's reference circle to seed the sweep.
         # A transformed polynomial keeps its parameter, even when mirrored.
