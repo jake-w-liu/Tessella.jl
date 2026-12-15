@@ -1,10 +1,8 @@
 module CLIPartSplitFunctionalChecks
 # Functional checks for `-part_split` and its aliases `-part_split_files` /
 # `-oneFilePerPart` (upstream `Mesh.PartitionSplitMeshFiles`): one
-# `<stem>_<p>.msh` per partition carrying that partition's own cells plus its
-# ghost copies as regular cells on its ghost entity. Before the flag was
-# implemented these flags hit the _REJECTED_FLAGS table and threw
-# `ArgumentError("per-partition file output is not implemented")`.
+# `<stem>_<p>.msh` per partition carrying the partition's own cells,
+# shared interfaces and ghost copies on its ghost entity.
 using Test, Tessella
 const E=Tessella.Elements
 
@@ -62,21 +60,21 @@ function cell_key(m,bi,j)
     return sort!([tags[Int(node)] for node in _block_nodes(m.blocks[bi],j)])
 end
 
-# Split a partition file's cells into own cells (entities whose `partitions`
-# list holds `partition`) and ghost copies (cells on `partition`'s ghost
-# entity, the `(tag, partition)` records of `$PartitionedEntities`).
+# Exclusive cells belong to one partition. Interfaces belong to all listed
+# partitions, while ghost copies live on the receiving ghost entity.
 function partition_sets(m,partition)
     data=m.entity_data;pdata=m.partition_data
     ghost_tags=Set(Int(tag) for (tag,part) in pdata.ghost_entities
                    if Int(part)==partition)
     own=Set{Vector{UInt64}}();ghost=Set{Vector{UInt64}}()
+    shared=Set{Vector{UInt64}}()
     for (bi,block) in enumerate(m.blocks)
         entities=data.block_entities[bi];dim=_block_dim(block)
         for j in 1:_block_ncells(block)
             key=cell_key(m,bi,j);tag=Int(entities[j])
             record=get(pdata.entities,(dim,tag),nothing)
             if record!==nothing && Int32(partition) in record.partitions
-                push!(own,key)
+                push!(length(record.partitions)==1 ? own : shared,key)
             elseif tag in ghost_tags
                 push!(ghost,key)
             else
@@ -84,7 +82,7 @@ function partition_sets(m,partition)
             end
         end
     end
-    return own,ghost
+    return own,ghost,shared
 end
 
 cell_key_set(m)=Set(cell_key(m,bi,j) for (bi,block) in enumerate(m.blocks)
@@ -99,8 +97,8 @@ cell_key_set(m)=Set(cell_key(m,bi,j) for (bi,block) in enumerate(m.blocks)
                          for j in 1:_block_ncells(block))
         @test length(original_set)==2
 
-        # Ghost-producing split: each file holds its own tet plus a regular
-        # cell copy of the neighbour's tet on its ghost entity.
+        # Gmsh 4.15.2 writes the interface triangle in both files in addition
+        # to the owned tet and the neighbouring tet on its ghost entity.
         out=joinpath(directory,"split.msh")
         @test Tessella.CLI.main([two_tets,"-part","2","-part_ghosts",
             "-part_split","-o",out])==out
@@ -113,7 +111,10 @@ cell_key_set(m)=Set(cell_key(m,bi,j) for (bi,block) in enumerate(m.blocks)
             @test Tessella.validate(v).ok
             @test v.partition_data!==nothing
             @test Int(v.partition_data.num_partitions)==2
-            own,ghost=sets[p]
+            own,ghost,shared=sets[p]
+            @test total_cells(v)==3
+            @test shared==Set([UInt64[2,3,4]])
+            @test v.partition_data.entities[(2,1)].partitions==Int32[1,2]
             @test length(own)==1 && length(ghost)==1
             @test only(ghost)==only(sets[3-p][1])   # ghost = the other's own tet
             # One record per ghost copy: owner partition, single-destination
@@ -153,25 +154,81 @@ cell_key_set(m)=Set(cell_key(m,bi,j) for (bi,block) in enumerate(m.blocks)
             end
         end
 
-        # Label-mode `-part` (no topology/ghosts): each file holds the cells
-        # its partition owns on the original entity — the union reproduces
-        # the input exactly, with no partition metadata left over.
+        # Disable interface generation. MSH4 still declares the two volume
+        # children, each with one owner and the original volume as parent.
         lab=joinpath(directory,"lab.msh")
-        Tessella.CLI.main([two_tets,"-part","2","-part_split","-o",lab])
+        Tessella.CLI.main([two_tets,"-part","2","-part_no_topo","-part_split","-o",lab])
         @test !isfile(lab)
         label_views=[E.read_mixed_msh(joinpath(directory,"lab_$p.msh"))
                      for p in 1:2]
         @test all(v->Tessella.validate(v).ok,label_views)
-        @test all(v->v.partition_data===nothing,label_views)
+        for (p,v) in enumerate(label_views)
+            pdata=v.partition_data
+            @test pdata!==nothing
+            @test pdata.num_partitions==2
+            @test isempty(pdata.ghost_entities) && isempty(pdata.ghost_elements)
+            @test Set(keys(pdata.entities))==Set([(3,2),(3,3)])
+            @test all(e->e.parent==(3,1) && isempty(e.boundaries),values(pdata.entities))
+            @test pdata.entities[(3,4-p)].partitions==Int32[p]
+            @test only(only(v.entity_data.block_entities))==4-p
+        end
         label_union=union((Set(cell_key(v,bi,j)
             for (bi,block) in enumerate(v.blocks)
             for j in 1:_block_ncells(block)) for v in label_views)...)
         @test label_union==original_set
         @test sum(total_cells,label_views)==2
 
-        # .geo input without -o derives the stem from the input file. The
-        # mesher re-rolls between runs, so there is no cross-run baseline —
-        # the cross-file contract is disjoint coverage of one fresh mesh.
+        # MSH2 has no partition entity table. Gmsh 4.15.2 writes just the
+        # owned tet, with its original entity and negative ghost recipients.
+        for binary in (false,true), ghosts in (false,true)
+            flags=["-part","2","-part_split","-format","msh2"]
+            binary && push!(flags,"-bin")
+            ghosts && push!(flags,"-part_ghosts")
+            stem=joinpath(directory,"legacy-$(binary)-$(ghosts)")
+            Tessella.CLI.main([two_tets,flags...,"-o",stem*".msh"])
+            for p in 1:2
+                path=stem*"_$p.msh"
+                v=E.read_mixed_msh(path)
+                @test Tessella.validate(v).ok
+                @test only(v.blocks).msh==4 && total_cells(v)==1
+                @test only(only(v.elementary_entities))==1
+                expected=ghosts ? [0,1,2,p,-(3-p)] : [0,1,1,p]
+                open(path) do io
+                    readuntil(io,"\$Elements\n")
+                    @test readline(io)=="1"
+                    if binary
+                        @test [read(io,Int32) for _ in 1:3]==[4,1,length(expected)]
+                        @test read(io,Int32)==1
+                        @test [read(io,Int32) for _ in expected]==expected
+                    else
+                        fields=parse.(Int,split(readline(io)))
+                        @test fields[1:3]==[1,4,length(expected)]
+                        @test fields[4:end-4]==expected
+                    end
+                end
+            end
+        end
+        # Decorating the node section must preserve the partitioned records
+        # (including the sign of the receiving partition) byte for byte.
+        for binary in (false,true)
+            flags=["-part","2","-part_split","-format","msh2","-part_ghosts",
+                   "-save_parametric","-save_topology"]
+            binary && push!(flags,"-bin")
+            stem=joinpath(directory,"decorated-$binary")
+            Tessella.CLI.main([two_tets,flags...,"-o",stem*".msh"])
+            for p in 1:2
+                raw=read(joinpath(directory,"legacy-$(binary)-true_$p.msh"))
+                decorated=read(stem*"_$p.msh")
+                @test occursin("\$ParametricNodes\n",String(copy(decorated)))
+                @test occursin("\$Entities\n",String(copy(decorated)))
+                section=codeunits("\$Elements\n")
+                @test raw[first(findfirst(section,raw)):end]==
+                      decorated[first(findfirst(section,decorated)):end]
+            end
+        end
+
+        # .geo input without -o derives the stem from the input file.
+        # Generated interface cells must occur exactly once per member.
         square_geo=joinpath(directory,"square.geo");write(square_geo,SQUARE)
         Tessella.CLI.main([square_geo,"-2","-part","3","-part_split"])
         @test !isfile(joinpath(directory,"square.msh"))
@@ -179,16 +236,24 @@ cell_key_set(m)=Set(cell_key(m,bi,j) for (bi,block) in enumerate(m.blocks)
         @test all(isfile,square_files)
         square_views=[E.read_mixed_msh(f) for f in square_files]
         @test all(v->Tessella.validate(v).ok,square_views)
-        square_sets=[cell_key_set(v) for v in square_views]
-        @test all(!isempty,square_sets)
-        @test isempty(square_sets[1] ∩ square_sets[2])
-        @test isempty(square_sets[1] ∩ square_sets[3])
-        @test isempty(square_sets[2] ∩ square_sets[3])
-        @test length(union(square_sets...))==sum(total_cells,square_views)
+        locations=Dict{Vector{UInt64},Vector{Int32}}()
+        members=Dict{Vector{UInt64},Vector{Int32}}()
+        for (p,v) in enumerate(square_views)
+            @test v.partition_data.num_partitions==3
+            @test any(b->_block_dim(b)==2,v.blocks)
+            for (bi,block) in enumerate(v.blocks),j in 1:_block_ncells(block)
+                key=cell_key(v,bi,j)
+                owner=(_block_dim(block),Int(v.entity_data.block_entities[bi][j]))
+                parts=v.partition_data.entities[owner].partitions
+                @test get!(members,key,parts)==parts
+                _block_dim(block)==2 && @test parts==Int32[p]
+                push!(get!(Vector{Int32},locations,key),p)
+            end
+        end
+        @test any(parts->length(parts)>1,values(members))
+        @test locations==members
 
-        # Label-mode physicals: every split file keeps the parent's own
-        # physical projection — names, entity records and the legacy
-        # per-element tag — with no partition-encoded `_part{..}` leftovers.
+        # Every split file keeps the parent's physical projection.
         phys_geo=joinpath(directory,"phys.geo")
         write(phys_geo,SQUARE*"""
             Physical Curve("bd",21)={1,2,3,4};
