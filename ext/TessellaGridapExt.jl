@@ -22,6 +22,7 @@ function Tessella.gridap_model(mesh::MixedMesh)
     spec = nothing
     for b in mesh.blocks
         isempty(b.nodes) && continue
+        b = b::ElementBlock
         s = msh_spec(b.msh)
         s.family in (:pnt,:lin,:tri,:tet) && !s.serendipity && (s.dim == 0 || s.order > 0) ||
             throw(ArgumentError("expected complete Lagrange simplices, found MSH type $(b.msh)"))
@@ -30,11 +31,51 @@ function Tessella.gridap_model(mesh::MixedMesh)
             throw(ArgumentError("inconsistent order of top-dimensional cells"))
         spec = s
     end
+    dim > 1 && _check_traces(mesh, spec)
     ambient = dim
     for axis in dim+1:3
         any(!iszero, @view mesh.coords[axis,:]) && (ambient = axis)
     end
     return _model(mesh, spec, Val(dim+1), Val(ambient))
+end
+
+# Adjacent simplices must induce the same polynomial on each shared edge
+# and face. A positive Jacobian on both sides alone cannot establish this.
+# Pair each nonzero barycentric weight with its physical corner ID. Padding
+# with zero covers both edges and triangle interiors in one fixed-size key.
+const TraceKey = NTuple{3,Tuple{Int32,Int}}
+
+function _check_traces(mesh, spec)
+    nodes = Dict{TraceKey,Int32}()
+    for b in mesh.blocks
+        b = b::ElementBlock
+        isempty(b.nodes) && continue
+        s = msh_spec(b.msh)
+        s.order > 1 && s.dim > 0 || continue
+        s.order == spec.order || throw(ArgumentError(
+            "curved face order $(s.order) differs from cell order $(spec.order)"))
+        points = lagrange_nodes(s.msh)
+        s.dim == 1 && (points[1,:] .= (points[1,:] .+ 1) ./ 2)
+        for i in s.dim+2:s.nnodes
+            weights = _barycentric(view(points,:,i),s.order,Val(s.dim+1))
+            corners = findall(!iszero,weights)
+            length(corners) <= spec.dim || continue
+            pairs = ntuple(j -> j > length(corners) ? (0,0) :
+                (corners[j],weights[corners[j]]),3)
+            _check_trace_node!(nodes,b.nodes,i,pairs)
+        end
+    end
+end
+
+function _check_trace_node!(nodes,cells,i,pairs)
+    for cell in eachcol(cells)
+        key = _sorted(ntuple(3) do j
+            k,w = pairs[j]
+            (iszero(k) ? Int32(0) : cell[k],w)
+        end)
+        get!(nodes,key,cell[i]) == cell[i] || throw(ArgumentError(
+            "inconsistent nodes on shared high-order trace $key"))
+    end
 end
 
 # The integer barycentric coordinates identify a reference node even after
@@ -153,9 +194,14 @@ function _model(mesh, spec, n::Val{N}, ::Val{D}) where {N,D}
     data = Int32[]
     corner_data = Int32[]
     seen = Dict{NTuple{N,Int32},Int}()
+    count = sum(size(b.nodes,2) for b in mesh.blocks if b.msh == spec.msh)
+    sizehint!(data,count*spec.nnodes)
+    sizehint!(corner_data,count*N)
+    sizehint!(seen,count)
     used = falses(length(coords))
     for b in mesh.blocks
         b.msh == spec.msh || continue
+        b = b::ElementBlock
         for cell in eachcol(b.nodes)
             primary = ntuple(i -> cell[i],N)
             _check_cell(coords,primary)
@@ -198,17 +244,32 @@ end
 
 # Topological faces use compact vertex numbers. Match with the unordered
 # primary node IDs, never coordinates (two terminals can be coincident).
-function _assign!(groups, mesh, topo, roots, vertices, ::Val{N}) where N
+function _mark!(tags, multiple, i, tag)
+    iszero(tag) && return
+    first = tags[i]
+    if iszero(first)
+        tags[i] = tag
+    elseif first != tag
+        ids = get!(() -> Int32[first],multiple,i)
+        tag in ids || push!(ids,tag)
+    end
+    return
+end
+
+function _assign!(tags, multiple, mesh, topo, roots, vertices, ::Val{N}) where N
+    any(b -> msh_dimension(b.msh) == N-1 && !isempty(b.nodes), mesh.blocks) || return
     faces = G.get_faces(topo,N-1,0)
     lookup = Dict{NTuple{N,Int32},Int}()
     sizehint!(lookup,length(faces))
-    for (i,face) in enumerate(faces)
-        key = _sorted(ntuple(j -> Int32(vertices[face[j]]),N))
+    for i in eachindex(faces)
+        offset = Int(faces.ptrs[i])-1
+        key = _sorted(ntuple(j -> Int32(vertices[faces.data[offset+j]]),N))
         lookup[key] = i
     end
     meta = mesh.entity_data
     for (bi,b) in enumerate(mesh.blocks)
         msh_dimension(b.msh) == N-1 || continue
+        b = b::ElementBlock
         for (j,cell) in enumerate(eachcol(b.nodes))
             tag = b.tags[j]
             more = if meta !== nothing
@@ -221,10 +282,9 @@ function _assign!(groups, mesh, topo, roots, vertices, ::Val{N}) where N
             key = _sorted(ntuple(k -> roots[cell[k]],N))
             index = get(lookup,key,0)
             index > 0 || throw(ArgumentError("tagged face $key is absent from the cell topology"))
-            ids = get!(()->Int32[],groups,index)
-            iszero(tag) || tag in ids || push!(ids,tag)
+            _mark!(tags,multiple,index,tag)
             for t in more
-                t in ids || push!(ids,t)
+                _mark!(tags,multiple,index,t)
             end
         end
     end
@@ -235,36 +295,68 @@ function _labels!(labels,mesh,topo,roots,vertices,dim)
     # Multiple groups can then select that same entity without duplicating
     # cells or confusing equal numeric tags in different dimensions.
     memberships = Dict{Tuple{Int,Int},Vector{Int32}}()
+    source_dim = Int[]
     next = Int32(0)
     for d in dim:-1:0
-        groups = Dict{Int,Vector{Int32}}()
-        _assign!(groups,mesh,topo,roots,vertices,Val(d+1))
         entities = G.get_face_entity(labels,d)
+        # Store the first tag directly. Only overlapping groups require
+        # a list, and most meshes have a single material per cell.
+        multiple = Dict{Int,Vector{Int32}}()
+        _assign!(entities,multiple,mesh,topo,roots,vertices,Val(d+1))
+        single = Dict{Int32,Int32}()
         combinations = Dict{Vector{Int32},Int32}()
         for i in eachindex(entities)
-            haskey(groups,i) || continue
-            ids = sort!(groups[i])
+            tag = entities[i]
+            iszero(tag) && continue
+            if !haskey(multiple,i)
+                id = get(single,tag,Int32(0))
+                if iszero(id)
+                    next = Base.checked_add(next,Int32(1))
+                    id = single[tag] = next
+                    push!(source_dim,d)
+                    push!(get!(()->Int32[],memberships,(d,tag)),id)
+                end
+                entities[i] = id
+                continue
+            end
+            ids = sort!(multiple[i])
             id = get(combinations,ids,Int32(0))
             if iszero(id)
                 next = Base.checked_add(next,Int32(1))
                 id = combinations[ids] = next
+                push!(source_dim,d)
                 for tag in ids
                     push!(get!(()->Int32[],memberships,(d,tag)),id)
                 end
             end
             entities[i] = id
         end
-        # An unmarked subface inherits a unique parent entity. At a
-        # material interface there may be no unique owner.
+        # A boundary edge can also meet interior facets. Its explicit wall
+        # takes priority over material inherited by those facets, or PEC
+        # conditions would leave the edge degrees of freedom unconstrained.
+        # Do not choose arbitrarily between equally specific entities.
         if d < dim
             parent = G.get_face_entity(labels,d+1)
             incidence = G.get_faces(topo,d,d+1)
             for i in eachindex(entities)
                 iszero(entities[i]) || continue
-                owners = incidence[i]
-                isempty(owners) && continue
-                id = parent[first(owners)]
-                all(j -> parent[j] == id,owners) && (entities[i] = id)
+                start = Int(incidence.ptrs[i])
+                stop = Int(incidence.ptrs[i+1])-1
+                start > stop && continue
+                best = dim+1
+                owner = Int32(0)
+                for j in start:stop
+                    id = parent[incidence.data[j]]
+                    iszero(id) && continue
+                    rank = source_dim[id]
+                    if rank < best
+                        best = rank
+                        owner = id
+                    elseif rank == best && id != owner
+                        owner = Int32(0)
+                    end
+                end
+                entities[i] = owner
             end
         end
     end
