@@ -33,17 +33,27 @@ end
     @test _xbounds(m,21)==(0.0,0.75)
     @test _xbounds(m,20)==(0.75,1.2)
 
-    # fragments over three chained boxes — five cells in mask order;
-    # Gmsh: out=[(3,1)..(3,5)] with the same piece spans
-    m=GeoModel()
-    add_box!(m,0,0,0,1.5,1,1;tag=10)
-    add_box!(m,0.75,0,0,1.5,1,1;tag=20)
-    add_box!(m,1.2,0,0,1.5,1,1;tag=30)
-    out=boolean_volumes_multi!(m,:fragments,[10,20],[30];
-                             remove_object=true,remove_tool=true)
-    @test out==[1,2,3,4,5]
-    @test [_xbounds(m,t) for t in out]==
-          [(0.0,0.75),(0.75,1.2),(1.2,1.5),(1.5,2.25),(2.25,2.7)]
+    # Gmsh 4.15.2 visits each operand's fragments in shell order. Starting
+    # with the middle box changes both the result and the operand images.
+    spans=[(0.0,0.75),(0.75,1.2),(1.2,1.5),(1.5,2.25),(2.25,2.7)]
+    for axis in 1:3, middle_first in (false,true)
+        m=GeoModel()
+        for (tag,x) in ((10,0.),(20,.75),(30,1.2))
+            add_box!(m,ntuple(i->i==axis ? x : 0.,3)...,
+                ntuple(i->i==axis ? 1.5 : 1.,3)...;tag)
+        end
+        images=Vector{Int}[]
+        out=boolean_volumes_multi!(m,:fragments,middle_first ? [20,10] : [10,20],[30];
+                                 remove_object=true,remove_tool=true,image_out=images)
+        @test out==[1,2,3,4,5]
+        bounds=map(out) do tag
+            box=model_bounding_box(m,3,tag)
+            (round(box[axis];digits=9),round(box[axis+3];digits=9))
+        end
+        @test bounds==(middle_first ? spans[[2,3,4,1,5]] : spans)
+        @test images==(middle_first ? [[1,2,3],[4,1,2],[2,3,5]] :
+                                      [[1,2,3],[2,3,4],[3,4,5]])
+    end
 
     # intersection objects {10,20} ∩ tool {30} — kept cells {1,2,3} (rebinds
     # tag 10, operand 10's unique sole image) and {2,3} (fresh);

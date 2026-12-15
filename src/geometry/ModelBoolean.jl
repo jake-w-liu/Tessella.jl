@@ -8693,18 +8693,14 @@ function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
             end
         end
     end
-    # result order: fuse follows first-appearance (operand) order; the cell
-    # ops by their lowest member, then by where that member's faces first
-    # meet the piece (OpenCASCADE builds an operand's split solids from its
-    # faces in order). Gmsh 4.15.2 numbers a box fragmented by a sphere at
-    # its corner: box∩sphere, then the rest of the box.
-
+    # Fuse follows first appearance. For cell operations the lowest operand
+    # and its first face break ties in the shell traversal below.
+    first_own=_brep_piece_first_own(pieces,kept)
     if op===:union
         sort!(pieces,by=p->p.order)
     else
-        own=_brep_piece_first_own(pieces,kept)
         sort!(pieces,by=p->(trailing_zeros(p.srcs),
-            get(own,(p,trailing_zeros(p.srcs)+1),Inf),p.order))
+            get(first_own,(p,trailing_zeros(p.srcs)+1),Inf),p.order))
     end
     # the image indices were computed pre-sort — rebuild them
     image=[Int[] for _ in 1:nops]
@@ -8714,40 +8710,32 @@ function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
             (s&_brep_bit(i))!=0 && push!(image[i],pi)
         end
     end
-    let
-        # an operand's image lists its pieces as its own faces meet them, in
-        # face order (OpenCASCADE's split solids of that operand)
-        first_own=Dict{Tuple{Int,Int},Float64}()
-        for ((p,oi),pos) in _brep_piece_first_own(pieces,kept)
-            first_own[(findfirst(q->q===p,pieces),oi)]=pos
-        end
+    if op===:union
         for i in 1:nops
-            sort!(image[i],by=pi->(get(first_own,(pi,i),Inf),pi))
+            sort!(image[i],by=pi->(get(first_own,(pieces[pi],i),Inf),pi))
         end
     end
-    # On the OpenCASCADE route the pieces follow the order in which each
-    # owner's shell splitter meets them (`_brep_block_rank`), and each
-    # operand's image likewise: Gmsh 4.15.2 lists the common piece of two
-    # crossed cylinders between their end pieces ([1,2,3], [4,2,5]) and a
-    # box pierced by a cylinder's piece inside the box second.
-    if natural && op!==:union
+    # Both frontends number split solids and their images in shell traversal
+    # order. Visiting the two opposite end faces before the shared walls
+    # would put the middle piece of three overlapping boxes last.
+    srcrep=Dict{Int,Any}()
+    if op!==:union && any(img->length(img)>1,image)
         # each face's edges as OpenCASCADE stores them: in its source face's
         # orientation from the edge Gmsh lists first (`_brep_spec_natural`,
         # `_brep_spec_start`)
         wires0=Vector{Any}(undef,length(kept))
-        rep0=Dict{Int,Any}()
         for (fi,s) in enumerate(kept)
             wires0[fi]=s.wires
             haskey(s,:pfirst) || continue
             oi=get(s,:oi,0)
             (oi>0 && s.stag>0 && haskey(m.volumes,tags[oi])) || continue
-            rep=get!(()->_brep_extract(m,tags[oi],caller),rep0,oi)
+            rep=get!(()->_brep_extract(m,tags[oi],caller),srcrep,oi)
             k=findfirst(f->f.stag==s.stag,rep.faces)
             k===nothing && continue
             s2,_=_brep_spec_natural(s,rep.faces[k],rep.edges)
             wires0[fi]=_brep_spec_start(s2,rep.faces[k],rep.edges,rep.ctags).wires
         end
-        prank(pi,i,rk)=begin
+        prank(pi,rk)=begin
             best=typemax(Int)
             for cf in pieces[pi].comps, fi in cf
                 best=min(best,get(rk,fi,typemax(Int)))
@@ -8760,7 +8748,7 @@ function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
         end
         perm=sortperm(collect(eachindex(pieces));by=pi->begin
             o=trailing_zeros(pieces[pi].srcs)+1
-            (o,prank(pi,o,rks[o]),pi)
+            (o,prank(pi,rks[o]),pi)
         end)
         inv=invperm(perm)
         permute!(pieces,perm)
@@ -8769,7 +8757,7 @@ function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
                 image[i][k]=inv[image[i][k]]
             end
             rk=rks[i]
-            sort!(image[i];by=pj->(prank(pj,i,rk),pj))
+            sort!(image[i];by=pj->(prank(pj,rk),pj))
         end
     end
     emit=falses(length(kept))
@@ -8867,7 +8855,6 @@ function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
     # re-derives plane axes from the wires it publishes)
     natw=Vector{Any}(undef,length(kept))
     flipped=falses(length(kept))
-    srcrep=Dict{Int,Any}()
     for (fi,spec) in enumerate(kept)
         natw[fi]=spec.wires
         (natural && emit[fi]) || continue
