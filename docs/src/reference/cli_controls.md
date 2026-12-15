@@ -1,10 +1,48 @@
 # CLI controls
 
+## Running Tessella
+
+From a Julia environment with Tessella 0.2 or later, use the module entry
+point. In a source checkout, add `--project=.` before `-m`.
+
+```sh
+julia -m Tessella --version
+julia -m Tessella -3 file.geo -o mesh.msh -format msh2 -nopopup
+```
+
+To install a `tessella` command with [Pkg Apps](https://pkgdocs.julialang.org/v1/apps/),
+run the following in Julia.
+
+```julia
+using Pkg
+Pkg.Apps.add("Tessella")
+```
+
+For a local checkout, use `Pkg.Apps.develop(path=pwd())` from the repository
+root to run the command directly from the working tree.
+
+Add the `bin` directory of your first Julia depot to `PATH`. Run
+`joinpath(first(DEPOT_PATH), "bin")` in Julia to find it. The command
+accepts the same arguments as the module.
+
+```sh
+tessella --version
+tessella -3 file.geo -o mesh.msh -format msh2 -nopopup
+```
+
+Both commands return exit status zero on success. A failed run reports a
+diagnostic on standard error and returns a nonzero status. Inside Julia,
+`Tessella.CLI.main(args)` returns the output path or informational text
+on success and raises an exception on failure.
+
+## Mesh generation
+
 `tessella file.geo -1|-2|-3` generates a mesh. Use `-o output.msh`,
 `-format msh2|msh4` and `-bin` to choose its destination and MSH encoding.
-Input/output aliases and duplicate/conflicting flags are rejected before
-execution. Without a dimension flag, the CLI executes the script and returns
-its input path; output-format flags require a dimension.
+If `-o` or `-format` occurs more than once, the last value wins. The CLI
+rejects an output path that aliases its input. Without a dimension flag,
+the CLI executes the script and returns its input path. Output-format
+flags require a dimension.
 
 | Flag | Meaning | Accepted values |
 | --- | --- | --- |

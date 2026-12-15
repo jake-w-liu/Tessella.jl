@@ -168,11 +168,15 @@ hexahedra fall outside the simplex types accepted by `gridap_model`.
 
 ## Command line
 
+Run the module from an environment that contains Tessella 0.2 or later.
+
 ```sh
-julia -e 'using Tessella; Tessella.CLI.main(ARGS)' file.geo -3 -o mesh.msh
+julia -m Tessella -3 file.geo -o mesh.msh
 ```
 
-See the [CLI controls](reference/cli_controls.md), or pass `-help`.
+To get the `tessella` command, run `using Pkg; Pkg.Apps.add("Tessella")`
+in Julia. See [CLI controls](reference/cli_controls.md) for installation
+details and options, or run `julia -m Tessella --help`.
 
 Developed with substantial AI assistance. Maintainer: Jake Liu.
 
