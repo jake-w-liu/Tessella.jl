@@ -207,7 +207,7 @@ end
     end
 end
 
-@testset "Actual Source and cap vectors control native volume generation" begin
+@testset "Actual Source and cap vectors control native volume generation" for swap in (false,true)
     _hc_fixture() do fixture,owners
         _HC.mesh.generate(2)
         node_tags=_HC.mesh.get_nodes()[1]
@@ -215,13 +215,19 @@ end
         _HC.mesh.reorder_elements(3,owners.source,reverse(0:4))
         # A Source-only vector edit is inconsistent with the copied-cap pairs.
         before=_hc_payload()
-        @test_throws ArgumentError _HC.mesh.generate(3)
+        err=@test_throws ArgumentError _HC.mesh.generate(3)
+        @test occursin("FindDiagonalEdgeIndices() encountered unexpected surface configuration",
+            sprint(showerror,err.value))
         @test _HC.CURRENT[]===before.model && repr(_HC.CURRENT[])==before.model_repr
         @test _HC.LAST_MESH[]===before.cache && _HC.LAST_MESH_CLASS[]===before.class
         @test _HC.mesh.get_nodes()==before.nodes && _HC.mesh.get_elements()==before.cells
         @test (_HC.NODE_TAG_MAX[],_HC.ELEMENT_TAG_MAX[])==before.history
         cap_order=[2cell+offset for cell in reverse(0:4) for offset in (0,1)]
         _HC.mesh.reorder_elements(2,owners.cap,cap_order)
+        # Gmsh 4.15.2 reads only the first triangle of each pair to
+        # determine the diagonal. Swapping the two within a pair or
+        # exchanging second triangles leaves those diagonals unchanged.
+        swap && _HC.mesh.reorder_elements(2,owners.cap,[1,0,2,5,4,3,6,7,8,9])
         source_connections=_HC.mesh.get_elements(2,owners.source)[3]
         cap_connections=_HC.mesh.get_elements(2,owners.cap)[3]
         boundary_nodes=Dict(entity=>_HC.mesh.get_nodes(entity...)
