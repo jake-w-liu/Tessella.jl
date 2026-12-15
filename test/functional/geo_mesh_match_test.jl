@@ -153,6 +153,16 @@ _dim_tets(mesh)=sum(size(b.nodes,2) for b in mesh.blocks if
             @test api_auth!==nothing && api_auth.mesh isa Tessella.MixedMesh
             @test (3,1) in keys(api_auth.mesh.entity_data.entities)
             @test Tessella.validate(api_auth.mesh).ok
+            # A counted MSH4 membership can also be zero. On matching, the
+            # volume takes its complete group list from the file.
+            Tessella.gmsh.model.addPhysicalGroup(3,[1],0)
+            zero_msh=joinpath(dir,"zero.msh")
+            Tessella.API.write(zero_msh)
+            Tessella.API.open(plain_geo)
+            Tessella.API.option("Geometry.MatchGeomAndMesh",1)
+            Tessella.API.merge(zero_msh)
+            @test Tessella.API.model.get_physical_groups_for_entity(3,1)==[20,0]
+            @test Tessella.API.model.get_entities_for_physical_group(3,0)==[1]
             # A failing API merge leaves the published model untouched.
             Tessella.API.model.add("again")
             Tessella.API.open(plain_geo)

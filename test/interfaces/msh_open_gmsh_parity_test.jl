@@ -33,6 +33,45 @@ const NEGATIVE_TET = """
 \$EndElements
 """
 
+# A two-part line whose parent and partition entity both carry group zero.
+const PARTITION_ZERO = raw"""
+$MeshFormat
+4.1 0 8
+$EndMeshFormat
+$Entities
+2 1 0 0
+1 0 0 0 0
+2 1 0 0 0
+11 0 0 0 1 0 0 1 0 2 1 -2
+$EndEntities
+$PartitionedEntities
+2
+0
+2 1 0 0
+21 0 1 1 1 0 0 0 0
+22 0 2 1 2 1 0 0 0
+21 1 11 2 1 2 0 0 0 1 0 0 1 0 2 21 -22
+$EndPartitionedEntities
+$Nodes
+3 3 10 30
+0 21 0 1
+10
+0 0 0
+0 22 0 1
+20
+1 0 0
+1 21 0 1
+30
+0.5 0 0
+$EndNodes
+$Elements
+1 2 101 102
+1 21 1 2
+101 10 30
+102 30 20
+$EndElements
+"""
+
 # Two tetrahedra, the second with its own nodes lying on the first one's face
 # (a hanging node) and one inverted element.
 const HANGING = """
@@ -228,6 +267,70 @@ function opened(f, text)
 end
 
 @testset "A.open accepts what Gmsh opens" begin
+    @testset "MSH 4.1 explicitly counted physical group zero" begin
+        # In Gmsh 4.15.2, 3 7 0 4 is a list of three memberships, in
+        # declaration order. A name with tag 0 receives an automatic number.
+        source = replace(NEGATIVE_TET,
+            "1 0 0 0 1 1 1 1 1 0" => "1 0 0 0 1 1 1 3 7 0 4 0",
+            "\$Entities" => "\$PhysicalNames\n1\n3 0 \"body\"\n\$EndPhysicalNames\n\$Entities")
+        opened(source) do
+            groups = [(3,0),(3,4),(3,7)]
+            @test API.model.get_physical_groups() == groups
+            @test API.model.get_physical_groups_for_entity(3,1) == [7,0,4]
+            @test API.model.get_physical_name(3,0) == ""
+            @test API.model.get_physical_name(3,1) == "body"
+            mktempdir() do dir
+                for binary in (0,1)
+                    path = joinpath(dir,"explicit.msh")
+                    API.option("Mesh.Binary",binary)
+                    API.write(path)
+                    if binary == 0
+                        @test occursin(" 3 7 0 4 0\n",read(path,String))
+                    end
+                    # Low-level MixedMesh keeps its positive-only contract.
+                    @test_throws ArgumentError Tessella.Elements.read_mixed_msh(path)
+                    API.open(path)
+                    @test API.model.get_physical_groups() == groups
+                    @test API.model.get_physical_groups_for_entity(3,1) == [7,0,4]
+                    @test API.model.get_entities_for_physical_group(3,0) == [1]
+                    @test API.mesh.get_elements(3)[3] == [[1,3,2,4]]
+                    API.clear()
+                    API.model.add_discrete_entity(2,99)
+                    API.merge(path)
+                    @test API.model.get_physical_groups() == groups
+                    @test (2,99) in API.model.get_entities()
+                end
+            end
+        end
+        # Only membership in physical group 0. MSH 2.2 uses its single
+        # zero-valued material field for an unassigned element.
+        plain = replace(NEGATIVE_TET,"1 0 0 0 1 1 1 1 1 0" => "1 0 0 0 1 1 1 1 0 0")
+        opened(plain) do
+            @test API.model.get_physical_groups() == [(3,0)]
+            mktempdir() do dir
+                path = joinpath(dir,"legacy.msh")
+                API.option("Mesh.MshFileVersion",2.2)
+                API.write(path)
+                API.open(path)
+                @test isempty(API.model.get_physical_groups())
+                @test length(only(API.mesh.get_elements(3)[2])) == 1
+            end
+        end
+        opened(PARTITION_ZERO) do
+            mktempdir() do dir
+                for binary in (0,1)
+                    path = joinpath(dir,"partitioned.msh")
+                    API.option("Mesh.Binary",binary)
+                    API.write(path)
+                    API.open(path)
+                    @test API.model.get_physical_groups() == [(1,0)]
+                    @test API.model.get_entities_for_physical_group(1,0) == [11,21]
+                    @test API.mesh.get_elements(1)[2] == [[101,102]]
+                end
+            end
+        end
+    end
+
     @testset "inverted and hanging tetrahedra" begin
         opened(NEGATIVE_TET) do
             types, tags, nodes = API.mesh.get_elements(3)

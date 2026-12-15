@@ -500,6 +500,15 @@ $(join(["        $i         1         1        11\n   $(Float64(i)) 0.0 0.0" for
                 @test_throws ArgumentError api.open(path)
                 @test api.model.get_physical_groups() == named
                 @test api.model.get_physical_name(2,0) == "surface"
+                # Gmsh writes the literal physical name to MSH4. On reload
+                # only the name gets an automatic tag, while group 0 stays.
+                msh = joinpath(dir,"named.msh")
+                api.write(msh)
+                @test occursin("2 0 \"surface\"\n",read(msh,String))
+                api.open(msh)
+                @test api.model.get_physical_groups() == named
+                @test api.model.get_physical_name(2,0) == ""
+                @test api.model.get_physical_name(2,1) == "surface"
             end
         finally
             api.finalize()
