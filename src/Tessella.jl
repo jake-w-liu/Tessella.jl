@@ -853,6 +853,20 @@ function mesh_volume(surface::Mesh; smooth=true, smooth_iters=5,
     return m
 end
 
+# The Julia API returns the output path or information string. App callers
+# receive a process status and the same diagnostic on standard error.
+function (@main)(args)
+    try
+        CLI.main(args)
+        return 0
+    catch err
+        err isa InterruptException && rethrow()
+        showerror(stderr,err)
+        println(stderr)
+        return 1
+    end
+end
+
 include("precompile.jl")
 
 end # module Tessella

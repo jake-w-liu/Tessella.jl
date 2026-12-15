@@ -71,9 +71,15 @@ See the [Gridap example](docs/src/index.md#use-a-mesh-in-gridap).
 
 ## Command line
 
+With Tessella 0.2 or later in your active Julia environment, run
+
 ```sh
-julia -e 'using Tessella; Tessella.CLI.main(ARGS)' file.geo -3 -o mesh.msh
+julia -m Tessella -3 file.geo -o mesh.msh
 ```
+
+To install a standalone command, run `using Pkg; Pkg.Apps.add("Tessella")`
+in Julia and add the Julia depot's `bin` directory (usually `~/.julia/bin`)
+to your `PATH`. Then use `tessella -3 file.geo -o mesh.msh`.
 
 Native `.geo` execution supports modeling, sizing, physical groups, meshing,
 and post-processing. The CLI accepts `-1`, `-2`, `-3`, `-format msh2|msh4`,
