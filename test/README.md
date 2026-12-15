@@ -15,9 +15,10 @@ julia +1.12 --project=. --startup-file=no --check-bounds=yes -e 'using Pkg; Pkg.
 julia +1.13 --project=. --startup-file=no --check-bounds=yes -e 'using Pkg; Pkg.test()'
 ```
 
-The runner selects minimal compilation before loading Tessella. Three
-Delaunay comparisons run together in a normally compiled child process
-unless coverage is enabled. Child failures propagate to the suite.
+The runner selects minimal compilation before loading Tessella. The most
+expensive Delaunay, CAD and volume checks share one child process with
+normal compilation and bounds checks. Child failures propagate to the
+suite. Coverage runs keep every test in the instrumented process.
 The following command runs the same checks directly.
 
 ```powershell
