@@ -121,6 +121,25 @@ end
         bb=occ.get_bounding_box(3,1)
         @test bb[1]>-0.8 && bb[4]<0.8 && bb[3]>-1e-6 && bb[6]<2.0+1e-6
 
+        # The tangent rims and shortened seam meet at identical corners
+        # of the lateral UV wire. A tiny reversal here overlaps a segment
+        # when the constrained triangulation recovers this boundary.
+        m=A._with_model(identity)
+        lateral=only(t for (_,t) in A.model.get_boundary([(3,1)],true,false,false)
+                     if get(m.surface_geometry[t],:trimmed,false) &&
+                        length(m.loops[only(m.surfaces[t])])==4)
+        wire=m.loops[only(m.surfaces[lateral])]
+        traces=m.surface_geometry[lateral].pcurves
+        function corner(edge,at_start)
+            lo,hi=M._model_curve_param_bounds(m,abs(edge),"test")
+            entry=traces[abs(edge)]
+            pc=edge<0 && entry.rev!==nothing ? entry.rev : entry.fwd
+            return M._occ_pcurve_d0(pc,(edge>0)==at_start ? lo : hi)
+        end
+        for i in eachindex(wire)
+            @test corner(wire[i],false)==corner(wire[mod1(i+1,length(wire))],true)
+        end
+
         # Copy/translate: the filleted B-rep is invariant under
         # rigid copies (trimmed-NURBS CDT quadrature level).
         dup=occ.copy([(3,1)]); occ.translate(dup,5,0,0); occ.synchronize()
