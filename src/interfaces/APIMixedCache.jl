@@ -615,26 +615,6 @@ end
 _mixed_point_parametrizer!(cache,model,dimension,tag)=
     get!(()->Model._model_point_parametrizer(model,dimension,tag),cache,(dimension,tag))
 
-function _mixed_quadratic_node_parameters(model,mesh,class,coords,owners,caller;linear=false)
-    stored=class.node_parametric
-    length(stored)==nnodes(mesh) || throw(ArgumentError(
-        "$caller: source node parameters do not align with coordinates"))
-    parameters=deepcopy(stored)
-    parametrizers=Dict{Tuple{Int,Int},Any}()
-    for row in nnodes(mesh)+1:size(coords,2)
-        dimension,tag=owners[row]
-        parameter=if !linear && model!==nothing && dimension in (1,2) &&
-                _relocation_native_entity(model,dimension,Int(tag))
-            _mixed_point_parametrizer!(parametrizers,model,dimension,Int(tag))(
-                (coords[1,row],coords[2,row],coords[3,row]))
-        else
-            nothing
-        end
-        push!(parameters,parameter)
-    end
-    return parameters
-end
-
 # The captured discrete CAD provider may deliberately differ from edited
 # mesh vertices and their original parameters. Admit its literal Line3 supports
 # with the same identity/ownership checks used by the detached assembler.

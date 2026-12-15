@@ -1,10 +1,3 @@
-# A raw query view is operation-owned. Retain reusable location state only
-# for the actual published cache; detached raw views leave all session refs alone.
-function _mesh_query_locator_locked(mesh::Union{Mesh,MixedMesh})
-    mesh===LAST_MESH[] && return _cached_mesh_locator_locked(mesh)
-    return mesh isa MixedMesh ? _MixedMeshLocator(mesh) : SimplexLocator(mesh)
-end
-
 # Build a detached view from explicit raw identity rows. Query readers receive
 # its classification directly; they do not publish a generated mesh or alter
 # node/element high-water marks, stored owners or original parameter records.

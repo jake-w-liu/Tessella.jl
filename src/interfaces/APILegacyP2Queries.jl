@@ -46,19 +46,6 @@ function _legacy_p2_keys(mesh,selected,offset,function_space_type,
         topology,face_topology,tags,coords,caller)
 end
 
-function _legacy_p2_barycenters(mesh,selected,fast::Bool,primary::Bool,
-        caller::AbstractString)
-    positions=_legacy_p2_selected(mesh,selected,caller)
-    cells=_legacy_p2_cells(mesh)
-    count=primary ? msh_properties(_legacy_p2_type(mesh)).num_primary_nodes : size(cells,1)
-    return _mesh_barycenters(mesh,@view(cells[1:count,positions]),fast,caller)
-end
-
-function _legacy_p2_pattern_nodes(mesh,selected,patterns,caller::AbstractString)
-    positions=_legacy_p2_selected(mesh,selected,caller)
-    return _mesh_pattern_nodes(@view(_legacy_p2_cells(mesh)[:,positions]),patterns)
-end
-
 # Simplex P2 derivatives are affine. Keep their values at the reference corners
 # in tuples so repeated quality samples need neither nodal-basis arrays nor a
 # temporary mesh. Translate and scale before forming products.
