@@ -187,9 +187,9 @@ end
     @test validate(asymmetric_mesh).ok
     @test nnodes(asymmetric_mesh)==45
     @test ntris(asymmetric_mesh)==68
-    @test _point_mesh_size_quadrants(asymmetric_mesh)==[40,9,11,8]
+    @test _point_mesh_size_quadrants(asymmetric_mesh)==[40,9,10,9]
     @test mesh_crc(asymmetric_mesh).sha==
-          "de8e60256ced3756820e0bced90eec9982a84972b7f46268246e4a773ab9e759"
+          "ed0e05917d9ffbb593f8497d765cc592a16f1930fc08a03e024aa6fa44025576"
     for triangle in 1:ntris(asymmetric_mesh)
         nodes=asymmetric_mesh.tris[:,triangle]
         points=ntuple(slot->node(asymmetric_mesh,nodes[slot]),3)
@@ -262,7 +262,33 @@ end
     @test nnodes(merged_mesh)==24
     @test ntris(merged_mesh)==34
     @test mesh_crc(merged_mesh).sha==
-          "b1e06fecb120d933dec5099e3a43eda2c4c37df9b68c8a94658446b0c1f0757a"
+          "c70f8dbb3eff803bd9743c78f3943a2c54d1618cb11b36ebe3a86438e150d198"
+    # Gmsh 4.15.2 uses the corner Point 1 in triangles and the coincident
+    # Point 5 only in Line 5. The complete mixed product thus has 25 nodes.
+    production=mesh_model_surface(merged,1;min_angle_deg=20,
+                                  _return_surface_production=true)
+    @test production.curve_chains[1][1]!=production.curve_chains[5][1]
+    @test production.curve_chains[1][1] in production.node_tags
+    @test production.curve_chains[5][1] ∉ production.node_tags
+    for complete in (model_to_mixed(merged,merged_mesh,1),
+                     model_to_mixed(merged,[(1,merged_mesh)]))
+        @test validate(complete).ok
+        @test nnodes(complete)==25
+        data=complete.entity_data
+        corner=only(findall(==((0,Int32(1))),data.node_entities))
+        endpoint=only(findall(==((0,Int32(5))),data.node_entities))
+        @test complete.coords[:,corner]==complete.coords[:,endpoint]==zeros(3)
+        triangles=only(block for block in complete.blocks if block.msh==2)
+        @test corner in triangles.nodes
+        @test endpoint ∉ triangles.nodes
+        lines=only(findall(block->block.msh==1,complete.blocks))
+        diagonal=complete.blocks[lines].nodes[:,data.block_entities[lines].==5]
+        @test size(diagonal)==(2,4)
+        @test diagonal[1,1]==endpoint
+        @test diagonal[2,1:3]==diagonal[1,2:4]
+        @test complete.coords[:,diagonal[2,4]]==[1.0,1.0,0.0]
+        @test complete.coords[1,diagonal[1,:]]==merged.curve_params[5][1:4]
+    end
 
     uniform_mesh=mesh_model_surface(
         _point_mesh_size_square(fill(0.8,4)),1;min_angle_deg=20)
@@ -270,7 +296,7 @@ end
     @test nnodes(uniform_mesh)==20
     @test ntris(uniform_mesh)==26
     @test mesh_crc(uniform_mesh).sha==
-          "8698f3e7c3da38f8649bc397fb45664d6bc7cbe23a28658d31ab38d57f4cd08b"
+          "5a9d9d061f5b70dd246e0f64a5b43b534a8c5655bd2a1faa7f32f5083daceeb9"
 
     periodic=_point_mesh_size_square([0.4,0.8,0.8,0.4])
     set_periodic!(periodic,1,[2],[4],(
@@ -284,7 +310,14 @@ end
     @test length(periodic_nodes.slave_nodes)==
           length(periodic_nodes.master_nodes)==6
     @test mesh_crc(periodic_mesh).sha==
-          "92d4558dd23be71cf28830cf501695e72123b5528eac59392611886d2048ccd0"
+          "b7370fc2509ece20fb4ad847b1b0a4786618b848b545e9222d5a365ccd111960"
+    for (slave,master) in zip(periodic_nodes.slave_nodes,periodic_nodes.master_nodes)
+        @test periodic_mesh.coords[:,slave]==periodic_mesh.coords[:,master].+[2.0,0.0,0.0]
+    end
+    for mesh in (asymmetric_mesh,merged_mesh,uniform_mesh,periodic_mesh)
+        @test sum(triangle_area((node(mesh,i) for i in cell)...)
+                  for cell in eachcol(mesh.tris))≈4.0 atol=2e-14
+    end
 
     expressions=_execute_point_mesh_size_source(raw"""
         Point(1)={0,0,0,1}; Point(2)={1,0,0,1};
