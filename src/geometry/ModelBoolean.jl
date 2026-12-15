@@ -7619,7 +7619,7 @@ function _brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},
             isempty(extras[fidx]) || (touched[i]=true)
             regions,arcs,cycles=_brep_face_regions(
                 S,f,i,es,secs_pf[i][fidx],extras[fidx],tol,caller)
-            po=_brep_path_order(S,f,regions,arcs,cycles,tol)
+            po = _brep_path_order(S, f, regions, arcs, cycles, tol; sections=secs_pf[i][fidx])
             pfirsts=nothing
             if po===nothing
                 regions=_brep_regions_from_first_vertex(S,f,regions,arcs,cycles)
@@ -7788,8 +7788,7 @@ end
 # 4.15.2 lists a box fragmented by a sphere over its (xmin,ymin,zmin) corner
 # as box∩sphere, then the rest (the box's first edge -1 runs down to that
 # corner); a pyramid whose base is pierced by a cylinder as the pyramid's
-# outer part first; a cylinder's band at its top circle first. A square rod
-# through a pyramid apex is the known exception (Gmsh: top piece first).
+# outer part first; a cylinder's band at its top circle first.
 function _brep_regions_from_first_vertex(S,f,regions,arcs,cycles)
     length(regions)<2 && return regions
     (isempty(f.wires) || isempty(f.wires[1])) && return regions
@@ -7829,7 +7828,7 @@ end
 #
 # `sheet`: the source is a sheet, whose wire is stored as its chain and
 # whose edges (BRepBuilderAPI_MakeEdge) iterate from their start.
-function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false)
+function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false, sections=())
     isempty(regions) && return nothing
     (isempty(f.wires) || isempty(f.wires[1])) && return nothing
     # only a face that is rebuilt: a section lies on it, or (a sheet)
@@ -7927,6 +7926,25 @@ function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false)
                     push!(ks,k)
             end
             sort!(ks;by=k->min(arcs[k].key[3],arcs[k].key[4]))
+            if length(ks) > 2 && !isempty(sections)
+                # Edge-edge contacts split the source edge before edge-face
+                # intersections. Subdividing a span later appends its new
+                # pieces after the surviving spans. This changes the first
+                # vertex of the wire walk when a rod meets a ridge on exit.
+                eidx = w[q][1]
+                edge = S.edges[eidx]
+                early = Float64[edge.t0, edge.t1]
+                for section in sections, anchor in (section.anc0, section.anc1)
+                    anchor === nothing && continue
+                    (anchor.A === nothing || anchor.B === nothing) && continue
+                    hit = section.myside == 1 ? anchor.A : anchor.B
+                    hit[2] == eidx && push!(early, hit[3])
+                end
+                if length(early) > 2
+                    original(t) = any(u -> abs(t - u) <= tol, early)
+                    sort!(ks; by=k -> !(original(arcs[k].key[3]) && original(arcs[k].key[4])))
+                end
+            end
             for k in ks
                 add_arc!(k)
             end
