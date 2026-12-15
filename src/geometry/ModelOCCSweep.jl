@@ -1110,6 +1110,13 @@ end
 _model_occ_revol_spline_profile(g)=get(g,:occ,nothing)===:copied_curve &&
     haskey(g,:curve) && g.curve isa _ModelOCCNURBSCurve
 
+# A closed profile sweeps one parallel shared by both ends. The wire uses
+# the start rim forward and the end rim reversed, at opposite v limits.
+function _model_occ_revol_rim_trace!(pcurves,tag,trace)
+    previous=get(pcurves,tag,nothing)
+    pcurves[tag]=(fwd=previous===nothing ? trace : previous.fwd,rev=trace)
+end
+
 # Surface of revolution of a spline profile. Revolving a rational curve
 # about an axis is exact as a tensor product: every pole of the profile
 # sweeps the rational quadratic circle of its own radius, so the surface is
@@ -1160,18 +1167,16 @@ function _model_occ_revol_spline!(sw,kernel,src_id,p,n,a,Ma,loca,spec,caller)
         if rho<=_OCC_CONFUSION
             # the collapsed parallel of a profile end on the axis
             eid=_model_occ_revol_apex!(sw,kernel,vid,geometry,a,caller)
-            pcurves[_model_occ_sweep_tag_of(sw,kernel,eid,caller)]=
-                (fwd=(lin2d=((0.0,v),(1.0,0.0)),),
-                 rev=(lin2d=((0.0,v),(1.0,0.0)),))
+            trace=(lin2d=((0.0,v),(1.0,0.0)),)
         else
             # a rim circle runs in its angle, the patch in the rational
             # parameter of its pole ring
             eid=_model_occ_revol_rim!(sw,kernel,vid,p,n,a,Ma,loca,spec,caller)
             trace=(brep_conversion2d=((lin2d=((0.0,v),(1.0,0.0)),),nothing,
                                       (u=urep,v=nothing)),)
-            pcurves[_model_occ_sweep_tag_of(sw,kernel,eid,caller)]=
-                (fwd=trace,rev=trace)
         end
+        _model_occ_revol_rim_trace!(pcurves,
+            _model_occ_sweep_tag_of(sw,kernel,eid,caller),trace)
         push!(rims,eid)
     end
     rot_id=full ? src_id :
@@ -1261,8 +1266,8 @@ function _model_occ_revol_curved!(sw,kernel,src_id,p,n,a,Ma,loca,spec,caller)
             trace=(brep_conversion2d=((lin2d=((0.0,vside),(1.0,0.0)),),
                                       nothing,(u=urep,v=nothing)),)
         end
-        pcurves[_model_occ_sweep_tag_of(sw,kernel,eid,caller)]=
-            (fwd=trace,rev=trace)
+        _model_occ_revol_rim_trace!(pcurves,
+            _model_occ_sweep_tag_of(sw,kernel,eid,caller),trace)
         push!(rims,eid)
     end
     rot_id=full ? src_id :

@@ -1069,6 +1069,15 @@ function _occ_edge_reparam_on_face(m::GeoModel, face_g, edge_tag::Int,
                 edge.face.patch===face_g.patch
             return _model_surface_iso_uv(edge,epar)
         end
+        # A projection onto a seam cannot distinguish the two sides of
+        # the parameter rectangle. Select the oriented trace explicitly.
+        if hasproperty(face_g,:pcurves)
+            traces=get(face_g.pcurves,edge_tag,nothing)
+            if traces!==nothing && traces.fwd!==nothing &&
+                    traces.rev!==nothing && traces.fwd!==traces.rev
+                return _occ_pcurve_d0(which==1 ? traces.fwd : traces.rev,epar)
+            end
+        end
         project=_model_nurbs_surface_project(face_g,
             _model_curve_point(m,edge_tag,epar,caller))
         return project[1],project[2]
