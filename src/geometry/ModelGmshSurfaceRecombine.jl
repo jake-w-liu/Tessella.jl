@@ -907,6 +907,115 @@ function _gmsh_native_surface_recombine(m,tag,product,world,protected,frame,call
     return _native_recombine_export(product,state,tag,caller)
 end
 
+# A welded OCC seam has two UV representatives, and the collapsed row of a
+# pole has no unique longitude. Choose the nearest period for each candidate
+# separately and leave the pole fans triangular. The corner signs certify
+# both diagonals of a quad, including on a reversed face.
+@inline function _occ_quad_chart_convex(uv,quad,period)
+    origin=uv[quad[1]]
+    points=ntuple(4) do k
+        p=uv[quad[k]]
+        ntuple(d->period[d]>0 ? p[d]+period[d]*round((origin[d]-p[d])/period[d]) :
+               p[d],2)
+    end
+    side=orient2(points[1],points[2],points[3])
+    return side!=0 && orient2(points[2],points[3],points[4])==side &&
+        orient2(points[3],points[4],points[1])==side &&
+        orient2(points[4],points[1],points[2])==side
+end
+
+function _occ_recombine_protected(m,tag,product,geometry,lc,caller)
+    mesh=product.mesh
+    owners=product.node_owners
+    period=(_brep_uperiod(geometry),_brep_vperiod(geometry))
+    poles=Set{Int32}()
+    curves=Set{Int}()
+    seams=Int[]
+    for loop in m.surfaces[tag],signed in m.loops[loop]
+        curve=abs(signed)
+        curve in curves && push!(seams,curve)
+        push!(curves,curve)
+        record=get(m.curve_geometry,curve,nothing)
+        record!==nothing && get(record,:occ,nothing)===:degenerate || continue
+        push!(poles,Int32(first(m.curves[curve])))
+    end
+    singular=falses(nnodes(mesh))
+    uv=Vector{NTuple{2,Float64}}(undef,nnodes(mesh))
+    for i in eachindex(owners)
+        dim,entity=owners[i]
+        param=product.node_parameters[i]
+        if dim==0
+            singular[i]=entity in poles
+            uv[i]=_occ_vertex_reparam_on_face(m,tag,geometry,Int(entity),1,lc)
+        elseif param===nothing || isempty(param)
+            # Imported rows need not carry a parameter. Use their inverse
+            # only for pairing decisions and keep the source record intact.
+            xyz=(mesh.coords[1,i],mesh.coords[2,i],mesh.coords[3,i])
+            projected=_occ_surface_project(geometry,xyz)
+            projected!==nothing && _b3dist(xyz,_occ_surface_point(geometry,
+                projected[1],projected[2]))<=max(_OCC_CONFUSION,128eps(maximum(abs,xyz))) ||
+                throw(ArgumentError("$caller: unparametrized node $(product.node_tags[i]) " *
+                    "cannot be projected onto OCC Surface[$tag] for recombination"))
+            uv[i]=(projected[1],projected[2])
+        elseif length(param)!=dim || !all(isfinite,param)
+            throw(ArgumentError("$caller: invalid parameter for node $(product.node_tags[i]) " *
+                "on OCC Surface[$tag] during recombination"))
+        elseif dim==1
+            uv[i]=_occ_edge_reparam_on_face(m,geometry,Int(entity),param[1],1,lc,caller)
+        else
+            uv[i]=(param[1],param[2])
+        end
+    end
+    protected=Set{NTuple{2,Int32}}()
+    opposite=Dict{NTuple{2,Int32},Int32}()
+    sizehint!(opposite,3*ntris(mesh)÷2)
+    minimum_quality=max(0.0,m.meshing.recombine_minimum_quality)
+    on_seam(owner,c)=owner[1]==1 ? owner[2]==c :
+                     owner[1]==0 && owner[2] in m.curves[c]
+    for j in axes(mesh.tris,2),k in 1:3
+        a=mesh.tris[k,j];b=mesh.tris[mod1(k+1,3),j]
+        edge=minmax(a,b)
+        c=mesh.tris[mod1(k+2,3),j]
+        d=get!(opposite,edge,c)
+        d==c && continue # Only the second side can form a candidate.
+        # Seam edges are interior edges after welding. Other chords between
+        # lower-dimensional vertices can pair, e.g. an initial-only mesh.
+        if owners[a][1]<2 && owners[b][1]<2 &&
+                any(s->on_seam(owners[a],s) && on_seam(owners[b],s),seams)
+            push!(protected,edge)
+            continue
+        end
+        quad=(a,d,b,c)
+        if any(i->singular[i],quad) || !_occ_quad_chart_convex(uv,quad,period) ||
+                !(_native_recombine_eta((world=mesh.coords,),quad)>=minimum_quality+1e-12)
+            push!(protected,edge)
+        end
+    end
+    return protected
+end
+
+# Pair only existing triangles on the welded surface. No chart-space
+# relocation is valid across a seam here. Every UV, vertex UID and original
+# Point/Curve coordinate survives the operation unchanged.
+function _finish_occ_surface(m,tag,product,options,caller,return_production)
+    if _model_surface_recombined(m,tag)
+        protected=_occ_recombine_protected(m,tag,product,m.surface_geometry[tag],
+            Float64(options.ctx_lc),caller)
+        mesh=recombine_triangles(product.mesh;
+            algorithm=m.meshing.recombine_algo==0 ? :greedy : :blossom,
+            recombine_angle=get(m.meshing.recombine,(2,tag),45.0),
+            protected_edges=protected)
+        rec=_gmsh_native_surface_recombine_births(product,mesh,protected,caller)
+        product=_ModelSurfaceProduction(mesh,rec.node_tags,rec.node_owners,
+            rec.node_parameters,rec.retained_nodes,rec.node_high_water,
+            rec.element_tags,rec.element_high_water,product.birth_rows,
+            product.constructor_mesh,product.source_node_updates,
+            product.native_recombine_events,product.curve_chains)
+    end
+    return _recombine3d_fold_surface_part(m,tag,
+        return_production ? product : product.mesh)
+end
+
 # ── Recombine3D surface fold ────────────────────────────────────────────────
 # Upstream `Generator.cpp` `Mesh3D` runs `quadsToTriangles(gf, 1e6)` on every
 # boundary GFace of a `recombine3D`-flagged (or `Mesh.Recombine3DAll`) Region
