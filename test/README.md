@@ -15,9 +15,10 @@ julia +1.12 --project=. --startup-file=no --check-bounds=yes -e 'using Pkg; Pkg.
 julia +1.13 --project=. --startup-file=no --check-bounds=yes -e 'using Pkg; Pkg.test()'
 ```
 
-The runner selects minimal compilation automatically before loading Tessella.
-Child failures propagate. Each functional file reports start and completion,
-without timing assertions. Standalone invocation runs the same checks:
+The runner selects minimal compilation before loading Tessella. Three
+Delaunay comparisons run together in a normally compiled child process
+unless coverage is enabled. Child failures propagate to the suite.
+The following command runs the same checks directly.
 
 ```powershell
 julia --project=. --startup-file=no --check-bounds=yes --compile=min -O0 test/runtests.jl
@@ -80,6 +81,15 @@ The extended suite runs larger geometry and meshing regressions in Julia.
 
 ```powershell
 julia --project=. --startup-file=no --check-bounds=yes test/extended/runtests.jl
+```
+
+The standalone suite isolates files that define their own helpers and resets
+the API session after each file. Use four threads to exercise the parallel
+generation checks. Optional arguments select test paths by prefix.
+
+```sh
+julia --project=. --startup-file=no --threads=4 --check-bounds=yes test/extended/standalone.jl
+julia --project=. --startup-file=no --threads=4 --check-bounds=yes test/extended/standalone.jl interfaces/api_occ_ geometry/brep_
 ```
 
 For the optional independent file and element comparisons, install Gmsh
