@@ -49,7 +49,7 @@ end
 @testset "actual two-Tet partition interface, owners and ghost aliases" begin
     try
         fixture()
-        @test A.option("Mesh.PartitionCreateTopology")==0.0 && A.option("Mesh.PartitionCreateGhostCells")==0.0
+        @test A.option("Mesh.PartitionCreateTopology")==1.0 && A.option("Mesh.PartitionCreateGhostCells")==0.0
         @test A.mesh.get_element(501)[3:4]==(3,11)
         A.option("Mesh.PartitionCreateTopology",1);A.option("Mesh.PartitionCreateGhostCells",1)
         A.mesh.partition(2,[501,502],[1,2])
@@ -131,15 +131,18 @@ end
     end
 end
 
-@testset "ghost-only production and existing assignment default" begin
+@testset "ghost-only production and assignment without topology" begin
     try
-        fixture();A.mesh.partition(2,[501,502],[1,2])
+        fixture();A.option("Mesh.PartitionCreateTopology",0)
+        A.mesh.partition(2,[501,502],[1,2])
         # The entity layer materializes one child per (dim,parent,partition)
         # even with topology/ghosts off (`9417a32` / upstream
         # `createNewEntities`) — the children list beside the parents.
         @test A.model.get_entities()==[(3,11),(3,22),(3,23),(3,24)] &&
               A.model.get_number_of_partitions()==2
-        @test A.model.get_partitions(3,11)==[1] && A.model.get_partitions(3,22)==[2]
+        # Only partition children report membership in the Gmsh entity API.
+        @test isempty(A.model.get_partitions(3,11)) && isempty(A.model.get_partitions(3,22))
+        @test A.model.get_partitions(3,23)==[1] && A.model.get_partitions(3,24)==[2]
         A.mesh.unpartition();A.option("Mesh.PartitionCreateGhostCells",1)
         A.mesh.partition(2,[501,502],[1,2])
         @test isempty(A.model.get_entities(2)) && A.model.get_parent(3,23)==(3,11)
@@ -150,17 +153,17 @@ end
     end
 end
 
-@testset "unsupported topology requests reject before publication" begin
+@testset "strict topology rejects incomplete coverage before publication" begin
     try
         fixture();A.option("Mesh.PartitionCreateTopology",1)
         before=snapshot()
-        @test_throws ArgumentError A.mesh.partition(3,[501,502],[1,2])
+        @test_throws ArgumentError A.mesh.partition(3,[501,502],[1,2];strict_brep=true)
         @test snapshot()==before
         fixture(;lower=true);A.option("Mesh.PartitionCreateTopology",1)
         before=snapshot()
-        @test_throws ArgumentError A.mesh.partition(2,[501,502,503],[1,2,1])
+        @test_throws ArgumentError A.mesh.partition(2,[501,502,503],[1,2,1];strict_brep=true)
         @test snapshot()==before
-        # The existing assignment default still handles the same mixed cache.
+        # Assignment without topology still handles the same mixed cache.
         A.option("Mesh.PartitionCreateTopology",0)
         @test A.mesh.partition(2,[501,502,503],[1,2,1])===nothing
         @test A.model.get_number_of_partitions()==2

@@ -50,6 +50,9 @@ function exercise(directory)
         A.initialize()
         try
             A.option("General.Terminal",0);A.option("Mesh.SaveAll",1)
+            # MSH 2.2 skips $Periodic by default. Explicitly retain the wire
+            # links for this cross-version identity round trip.
+            A.option("Mesh.IgnorePeriodicity",0)
             A.model.add("kept model");A.model.set_file_name("kept-associated.msh")
             A.model.add_discrete_entity(1,99);A.mesh.add_nodes(1,99,[501,502],[0.,0,0,1,0,0])
             A.mesh.add_elements_by_type(99,1,[901],[501,502])

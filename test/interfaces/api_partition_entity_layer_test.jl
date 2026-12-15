@@ -14,6 +14,7 @@ const E=Tessella.Elements
 function box_fixture!()
     A.finalize();A.initialize();A.model.add("two tets")
     A.option("General.Terminal",0);A.option("Mesh.Renumber",0)
+    A.option("Mesh.PartitionCreateTopology",0)
     A.model.add_discrete_entity(3,11);A.model.add_discrete_entity(3,22)
     A.model.add_physical_group(3,[11];tag=101,name="left")
     A.model.add_physical_group(3,[22];tag=202,name="right")
@@ -28,6 +29,7 @@ end
 function square_fixture!()
     A.finalize();A.initialize();A.model.add("square")
     A.option("General.Terminal",0);A.option("Mesh.Renumber",0)
+    A.option("Mesh.PartitionCreateTopology",0)
     for p in 1:4
         A.model.add_discrete_entity(0,p)
     end
@@ -82,7 +84,9 @@ end
         @test A.model.get_number_of_partitions()==2
         @test A.model.get_parent(3,23)==(3,11) && A.model.get_partitions(3,23)==[1]
         @test A.model.get_parent(3,24)==(3,22) && A.model.get_partitions(3,24)==[2]
-        @test A.model.get_partitions(3,11)==[1] && A.model.get_partitions(3,22)==[2]
+        # Only partition children report membership in the Gmsh entity API.
+        @test isempty(A.model.get_partitions(3,11)) && isempty(A.model.get_partitions(3,22))
+        @test A.model.get_partitions(3,23)==[1] && A.model.get_partitions(3,24)==[2]
         @test Set(A.model.get_entities_for_physical_group(3,101))==Set([11,23])
         @test Set(A.model.get_entities_for_physical_group(3,202))==Set([22,24])
         # Cells moved to their partition children; parents own none.
@@ -116,7 +120,7 @@ end
     try
         A._PARTITION_ENCODED_PHYSICALS[]=true
         box_fixture!()
-        A.mesh.partition(2,[501,502],[1,2])
+        A.mesh.partition(2,[501,502],[1,2];strict_brep=true)
         pdata=A.mesh.get().partition_data
         @test pdata.entities[(3,23)].physical_tags==Int32[101,203] &&
               pdata.entities[(3,24)].physical_tags==Int32[202,204]
