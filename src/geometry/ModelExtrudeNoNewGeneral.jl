@@ -380,7 +380,6 @@ end
 # quadrangle. A cap with nodes off the swept columns, quadrangles, or a
 # triangle across two source cells cannot be followed; Gmsh stops there too.
 function _extrude_nonew_general_cap(cap,ids,region,caller)
-    top=sum(region.layers)
     blocks=cap isa Mesh ? [(2,cap.tris)] : [(Int(b.msh),b.nodes) for b in cap.blocks if b isa ElementBlock]
     cells=NTuple{3,Int}[]
     for (msh,nodes) in blocks
@@ -398,24 +397,31 @@ function _extrude_nonew_general_cap(cap,ids,region,caller)
             push!(cells,cell)
         end
     end
-    quads=[map(v->region.vid(v,top),q) for q in region.quads]
-    edge_quads=Dict{QuadToTri3D.Edge,Int}()
-    diagonal_of=Dict{QuadToTri3D.Edge,Int}()
-    for (k,q) in enumerate(quads)
-        for i in 1:4
-            edge_quads[QuadToTri3D._ekey(q[i],q[mod1(i+1,4)])]=k
-        end
-        diagonal_of[QuadToTri3D._ekey(q[1],q[3])]=k
-        diagonal_of[QuadToTri3D._ekey(q[2],q[4])]=k
-    end
-    diagonals=QuadToTri3D.Edge[]
-    for cell in cells,i in 1:3
-        e=QuadToTri3D._ekey(cell[i],cell[mod1(i+1,3)])
-        haskey(diagonal_of,e) && !(e in diagonals) && push!(diagonals,e)
-    end
-    length(diagonals)==length(quads) || throw(ArgumentError(
+    return cells,_extrude_nonew_cap_diagonals(cells,region,region.vid,caller)
+end
+
+# copyMesh stores the source triangles first. FindDiagonalEdgeIndices reads
+# the first triangle of each following pair in source Quad order. Searching
+# the whole cap for edges would hide a one-sided reorder.
+function _extrude_nonew_cap_diagonals(cells,region,vid::F,caller) where F
+    top=sum(region.layers)
+    offset=length(region.tris)
+    length(cells)==offset+2*length(region.quads) || throw(ArgumentError(
         "$caller: QuadTriNoNewVerts finalized surfaces do not exactly cover the typed volume boundary"))
-    return cells,diagonals
+    diagonals=Vector{QuadToTri3D.Edge}(undef,length(region.quads))
+    for (k,quad) in enumerate(region.quads)
+        q=map(v->vid(v,top),quad)
+        tri=cells[offset+2k-1]
+        if q[1] in tri && q[3] in tri
+            diagonals[k]=QuadToTri3D._ekey(q[1],q[3])
+        elseif q[2] in tri && q[4] in tri
+            diagonals[k]=QuadToTri3D._ekey(q[2],q[4])
+        else
+            throw(ArgumentError(
+                "$caller: FindDiagonalEdgeIndices() encountered unexpected surface configuration."))
+        end
+    end
+    return diagonals
 end
 
 # The general planner's cap: its own triangles (MeshQuadToTriTopSurface),
