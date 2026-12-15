@@ -138,7 +138,6 @@ function _gmsh_native_occ_admitted(m::GeoModel,tag::Int,algorithm)
     # A natural face (no bounding wire) has no boundary to start from.
     hasproperty(geometry,:natural_bounds) && return false
     count(_->true,(c for loop in m.surfaces[tag] for c in m.loops[loop]))>=3 || return false
-    _model_surface_recombined(m,tag) && return false
     haskey(m.periodic,(2,tag)) && return false
     any(pair->first(pair)[1]==2 && abs(Int(last(pair).master_entity))==tag,
         m.periodic) && return false

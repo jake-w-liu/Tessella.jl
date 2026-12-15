@@ -10513,20 +10513,19 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
     # the same kernel `_model_volume_surface_mesh` applies inside a volume
     # PLC. Upstream `meshGFace` takes this parametric path on OCC faces even
     # outside a volume, so a standalone curved face must not fall through to
-    # the planar gate. uv-space embedding, recombination and Laplacian
-    # smoothing have no analogue in the lifted mesh and reject loudly; a
-    # declared transfinite or extruded construction keeps its own path.
+    # the planar gate. As in meshGFace, ordinary Delaunay and Frontal
+    # producers smooth in UV with Mesh.Smoothing before the final CAD lift.
+    # The per-face Smoother attribute belongs to transfinite construction.
     if !haskey(m.meshing.transfinite_surfaces,t) &&
             _model_occ_curved_surface(m,t)
         embeds=get(m.embeds,(2,t),NTuple{2,Int}[])
         isempty(embeds) || throw(ArgumentError(
             "$caller: embedded entities on curved Surface[$t] are not " *
             "implemented"))
-        _model_surface_recombined(m,t) && throw(ArgumentError(
-            "$caller: recombination on curved Surface[$t] is not implemented"))
-        get(m.meshing.smoothing,(2,t),0)>0 && throw(ArgumentError(
-            "$caller: surface smoothing on curved Surface[$t] is not " *
-            "implemented"))
+        recombine=_model_surface_recombined(m,t)
+        recombine && !(m.meshing.recombine_algo in (0,1)) && throw(ArgumentError(
+            "$caller: curved Surface[$t] supports Mesh.RecombinationAlgorithm " *
+            "0 (simple) and 1 (blossom), got $(m.meshing.recombine_algo)"))
         # Same admission `_model_volume_surface_mesh` applies: the parametric
         # kernel is the supported native producer for the Delaunay-family
         # policies 3/5/6 — AUTO resolves to MeshAdapt off-plane and the
@@ -10559,29 +10558,30 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
                     production.source_node_updates,
                     production.native_recombine_events,production.curve_chains)
             end
-            return _recombine3d_fold_surface_part(m,t,
-                _return_surface_production ? production : mesh)
+            return _finish_occ_surface(m,t,production,options,caller,
+                _return_surface_production)
         end
         if _return_surface_production && _gmsh_native_periodic_admitted(m,t,algorithm)
             production=_gmsh_native_periodic_surface(m,t,options,_mesh_input,
                 _mesh_node_high_water,caller;algorithm,size_field,
                 element_high_water=_mesh_element_high_water)
             production===nothing ||
-                return _recombine3d_fold_surface_part(m,t,production)
+                return _finish_occ_surface(m,t,production,options,caller,true)
         end
         if _return_surface_production && _gmsh_native_occ_admitted(m,t,algorithm)
             production=_gmsh_native_occ_surface(m,t,options,_mesh_input,
                 _mesh_node_high_water,caller;algorithm,size_field,
                 element_high_water=_mesh_element_high_water)
-            return _recombine3d_fold_surface_part(m,t,production)
+            return _finish_occ_surface(m,t,production,options,caller,true)
         end
-        if _return_surface_production
+        if _return_surface_production || recombine
             # meshGFace consumes the actual lower-dimensional products, so
             # the detached Point/Curve producer supplies the boundary
             # vertices' real identities — retained bitwise, like the planar
             # native path — while interior vertices mint fresh labels.
-            lower_input,lower_limit=_gmsh_native_surface_lower_input(
-                m,options,_mesh_input,_mesh_node_high_water,caller)
+            lower_input,lower_limit=_return_surface_production ?
+                _gmsh_native_surface_lower_input(m,options,_mesh_input,
+                    _mesh_node_high_water,caller) : (nothing,UInt64(0))
             mesh,owners,params,_=((Base.inferencebarrier(_model_occ_curved_surface_mesh_tracked)(
                 m,t,caller;initial_only=algorithm==3,sized_algorithm=algorithm,
                 size_field,_mesh1d_options=options))::Tuple{Mesh, Vector{Tuple{Int, Int32}}, NodeParameterColumn, NamedTuple})
@@ -10592,9 +10592,10 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
                 "$caller: Surface[$t] produced no cells"))
             get(m.meshing.reverse,(2,t),false) &&
                 (mesh=_reversed_surface_mesh(mesh,caller,t))
-            return _recombine3d_fold_surface_part(m,t,
-                _occ_curved_surface_production(m,t,mesh,owners,params,
-                lower_input,lower_limit,caller))
+            production=_occ_curved_surface_production(m,t,mesh,owners,params,
+                lower_input,lower_limit,caller)
+            return _finish_occ_surface(m,t,production,options,caller,
+                _return_surface_production)
         end
         mesh=((Base.inferencebarrier(_model_occ_curved_surface_mesh)(m,t,caller;
             initial_only=algorithm==3,sized_algorithm=algorithm,size_field,

@@ -11,9 +11,8 @@
 # Mesh.Algorithm admission. Boundary nodes keep their canonical
 # `_periodic_curve_point` coordinates so neighbouring faces still weld
 # bitwise; no boundary writeback is needed (or possible — a seam-welded
-# patch has no conventional edge chain). uv-space embedding, recombination
-# and per-Surface smoothing have no analogue in the lifted construction and
-# reject loudly; a background size field drives the sized fill (see
+# patch has no conventional edge chain). Ordinary smoothing acts in UV
+# before lifting the surface. A background size field drives the sized fill (see
 # `api_occ_curved_sized_fill_test.jl`). Faces bounded by degenerate pole/apex
 # edges mesh through a collapsed-row pole fan — see
 # `model_occ_pole_fan_test.jl`.
@@ -149,7 +148,163 @@ end
     end
 end
 
-@testset "unsupported surface attributes on curved faces reject loudly" begin
+@testset "OCC smoothing preserves lower entities and the face chart" begin
+    for kind in (:cylinder,:sphere)
+        m=GeoModel()
+        if kind===:cylinder
+            M._model_occ_add_cylinder!(m,0.0,0.0,0.0,0.0,0.0,2.0,1.0;tag=1)
+        else
+            M._model_occ_add_sphere!(m,0.0,0.0,0.0,1.0;tag=1)
+        end
+        M._model_occ_synchronize!(m)
+        t=findfirst(==(kind),m.surface_types)
+        m.meshing.native_smoothing=0
+        direct=M.mesh_model_surface(m,t)
+        production=M.mesh_model_surface(m,t;_return_surface_production=true)
+        # Gmsh 4.15.2 uses per-face Smoother only in transfinite generation.
+        M.set_smoothing!(m,2,t,3)
+        @test isequal(M.mesh_model_surface(m,t).coords,direct.coords)
+        @test isequal(M.mesh_model_surface(m,t;_return_surface_production=true).mesh.coords,
+                      production.mesh.coords)
+        m.meshing.native_smoothing=3
+        moved=M.mesh_model_surface(m,t)
+        smoothed=M.mesh_model_surface(m,t;_return_surface_production=true)
+        @test MT.validate(moved).ok && MT.validate(smoothed.mesh).ok
+        @test direct.tris==moved.tris && production.mesh.tris==smoothed.mesh.tris
+        @test moved.coords!=direct.coords && smoothed.mesh.coords!=production.mesh.coords
+        @test smoothed.node_tags==production.node_tags
+        @test smoothed.node_owners==production.node_owners
+        @test smoothed.retained_nodes==production.retained_nodes
+        boundary=findall(owner->owner[1]<2,production.node_owners)
+        @test all(smoothed.retained_nodes[boundary])
+        @test all(i->isequal(smoothed.node_parameters[i],production.node_parameters[i]) &&
+                     _coord_bits(smoothed.mesh,i)==_coord_bits(production.mesh,i),boundary)
+        @test all(i->isequal(M._occ_surface_point(m.surface_geometry[t],
+                            smoothed.node_parameters[i]...),Tuple(smoothed.mesh.coords[:,i])),
+                  findall(owner->owner[1]==2,production.node_owners))
+        rim=Set(_coord_bits(direct,i) for i in axes(direct.coords,2)
+                if abs(direct.coords[2,i])<1e-12 && direct.coords[1,i]>=0 ||
+                   kind===:cylinder && direct.coords[3,i] in (0.0,2.0))
+        @test !isempty(rim) && rim ⊆ _coord_set(moved)
+        @test kind===:cylinder ? _on_cylinder(moved,1.0,0.0,2.0) :
+              all(p->abs(hypot(p...)-1)<1e-12,eachcol(moved.coords))
+    end
+end
+
+@testset "OCC recombination on unparametrized imported nodes" begin
+    m=GeoModel()
+    M._model_occ_add_cylinder!(m,0.,0.,0.,0.,0.,2.,1.;tag=1)
+    M._model_occ_synchronize!(m)
+    t=findfirst(==(:cylinder),m.surface_types)
+    product=M.mesh_model_surface(m,t;_return_surface_production=true)
+    curve=findfirst(owner->owner[1]==1,product.node_owners)
+    face=findfirst(owner->owner[1]==2,product.node_owners)
+    product.node_parameters[curve]=nothing
+    product.node_parameters[face]=nothing
+    geometry=m.surface_geometry[t]
+    protected=M._occ_recombine_protected(m,t,product,geometry,1.0,"test")
+    @test !isempty(protected)
+    @test product.node_parameters[curve]===nothing && product.node_parameters[face]===nothing
+    product.mesh.coords[:,face].=(2.0,0.0,1.0)
+    err=_error(()->M._occ_recombine_protected(m,t,product,geometry,1.0,"test"))
+    @test err isa ArgumentError
+    @test occursin("cannot be projected onto OCC Surface[$t]",sprint(showerror,err))
+end
+
+function _occ_cell_edges(mesh)
+    edges=Dict{NTuple{2,Int32},Int}()
+    for block in mesh.blocks,cell in eachcol(block.nodes),i in eachindex(cell)
+        edge=minmax(cell[i],cell[mod1(i+1,length(cell))])
+        edges[edge]=get(edges,edge,0)+1
+    end
+    return edges
+end
+
+@testset "OCC recombination preserves the welded surface" begin
+    for kind in (:cylinder,:sphere),algo in (0,1)
+        m=GeoModel()
+        if kind===:cylinder
+            M._model_occ_add_cylinder!(m,0.,0.,0.,0.,0.,2.,1.;tag=1)
+        else
+            M._model_occ_add_sphere!(m,0.,0.,0.,1.;tag=1)
+        end
+        M._model_occ_synchronize!(m)
+        t=findfirst(==(kind),m.surface_types)
+        m.meshing.recombine_algo=algo
+        M.set_recombine!(m,2,t)
+        algo==1 && M.set_reverse!(m,2,t,true)
+        for generated in (false,true)
+            result=M.mesh_model_surface(m,t;_return_surface_production=generated)
+            mesh=generated ? result.mesh : result
+            @test validate(mesh).ok
+            @test any(block->block.msh==3 && size(block.nodes,2)>0,mesh.blocks)
+            @test all(block->block.msh in (2,3),mesh.blocks)
+            edges=_occ_cell_edges(mesh)
+            cells=sum(size(block.nodes,2) for block in mesh.blocks)
+            @test size(mesh.coords,2)-length(edges)+cells==(kind===:sphere ? 2 : 0)
+            @test maximum(values(edges))==2
+            if kind===:sphere
+                @test all(==(2),values(edges))
+                @test all(p->abs(hypot(p...)-1)<1e-12,eachcol(mesh.coords))
+                for pole in values(m.points)
+                    row=only(i for i in axes(mesh.coords,2) if Tuple(mesh.coords[:,i])==pole)
+                    @test all(block->block.msh==2 || !(row in block.nodes),mesh.blocks)
+                end
+            else
+                @test _on_cylinder(mesh,1.,0.,2.)
+                @test all(pair->last(pair)==2 || begin
+                    a,b=first(pair)
+                    mesh.coords[3,a]==mesh.coords[3,b] && mesh.coords[3,a] in (0.,2.)
+                end,edges)
+            end
+            # Both diagonal splits of every quad must point toward the
+            # requested side. The cylinder axis and sphere centre are inside.
+            center=kind===:sphere ? (0.,0.,0.) : (0.,0.,1.)
+            sign=algo==1 ? -1 : 1
+            @test all(sign*MT.tet_signed_volume(center,
+                      (Tuple(mesh.coords[:,cell[mod1(i+k,length(cell))]]) for k in 0:2)...)>0
+                      for block in mesh.blocks for cell in eachcol(block.nodes)
+                      for i in eachindex(cell))
+            if generated
+                @test allunique(result.node_tags)
+                @test length(result.element_tags)==cells && allunique(result.element_tags)
+                @test all(i->isequal(M._occ_surface_point(m.surface_geometry[t],
+                           result.node_parameters[i]...),Tuple(mesh.coords[:,i])),
+                          findall(owner->owner[1]==2,result.node_owners))
+                # The meridian is a real Curve even after both sides weld.
+                seam=only(c for (c,v) in m.curves if v[1]!=v[2])
+                rows=findall(==((1,Int32(seam))),result.node_owners)
+                sort!(rows;by=i->result.node_parameters[i][1])
+                @test length(rows)>=2
+                @test all(i->get(edges,minmax(rows[i],rows[i+1]),0)==2,1:length(rows)-1)
+            end
+        end
+    end
+end
+
+@testset "generated OCC quadrangles retain curve nodes and face UVs" begin
+    A=Tessella.API
+    try
+        A.initialize()
+        A.model.occ.add_cylinder(0,0,0,0,0,2,1;tag=1)
+        A.model.occ.synchronize()
+        A.mesh.set_recombine(2,1)
+        A.mesh.set_smoothing(2,1,3)
+        A.option("Mesh.Smoothing",3)
+        mesh=A.mesh.generate(2)
+        @test validate(mesh).ok
+        types,tags,connectivity=A.mesh.get_elements(2,1)
+        @test 3 in types && allunique(vcat(tags...))
+        nodes,world,uv=A.mesh.get_nodes(2,1)
+        @test length(uv)==2*length(nodes)>0
+        @test A.model.get_value(2,1,uv)≈world atol=1e-12
+        @test Set(A.mesh.get_nodes(1,2,true)[1]) ⊆ Set(vcat(connectivity...))
+    finally
+        A.finalize()
+    end
+end
+
+@testset "curved surface algorithm and attribute admission" begin
     function _sector()
         m=GeoModel()
         M._model_occ_add_cylinder!(m,0.0,0.0,0.0,0.0,0.0,2.0,1.0;
@@ -172,18 +327,25 @@ end
     @test MT.validate(amesh).ok
     @test MT.ntris(amesh)>0
     @test _on_cylinder(amesh,1.0,0.0,2.0)
-    # Recombination has no uv analogue in the lifted construction.
+    # Full-quad subdivision requires new boundary nodes. It is distinct
+    # from the simple and Blossom pairing operations on the existing mesh.
     m,lat=_sector()
     m.meshing.recombine_all=true
+    combined=M.mesh_model_surface(m,lat)
+    @test validate(combined).ok
+    @test any(block->block.msh==3,combined.blocks)
+    @test _on_cylinder(combined,1.,0.,2.)
+    # Mesh.Algorithm=3 supplies boundary nodes only. Interior diagonals
+    # between two boundary nodes still pair on a trimmed sector.
+    M.set_algorithm!(m,2,lat,3)
+    initial=M.mesh_model_surface(m,lat)
+    @test validate(initial).ok
+    @test any(block->block.msh==3,initial.blocks)
+    @test _on_cylinder(initial,1.,0.,2.)
+    m.meshing.recombine_algo=2
     err=_error(()->M.mesh_model_surface(m,lat))
     @test err isa ArgumentError
-    @test occursin("recombination",sprint(showerror,err))
-    # Laplacian smoothing operates on pre-lift plane coordinates only.
-    m,lat=_sector()
-    M.set_smoothing!(m,2,lat,3)
-    err=_error(()->M.mesh_model_surface(m,lat))
-    @test err isa ArgumentError
-    @test occursin("smoothing",sprint(showerror,err))
+    @test occursin("Mesh.RecombinationAlgorithm",sprint(showerror,err))
     # uv-space embedding is not implemented for the parametric kernel.
     m,lat=_sector()
     m.embeds[(2,lat)]=NTuple{2,Int}[(0,1)]
