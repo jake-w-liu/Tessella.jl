@@ -512,7 +512,7 @@ mutable struct ModelMeshingAttributes
     # Positional post-view store — upstream's `PView::list`: `.geo`
     # `Merge`/`Include` `.pos` payloads and `Plugin(...).Run` products append
     # in load order (`_geo_sync_meshing_options!` snapshots the geo store);
-    # the API path keeps session views in tag order (`SESSION_VIEWS`).
+    # the API path keeps session views in creation order (`SESSION_VIEWS`).
     # Boundary-layer `Extrude`'s `Using View[i]` indexes this list the same
     # way upstream's `PView::list[i]` does.
     post_views::Vector{Any}

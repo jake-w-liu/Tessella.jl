@@ -232,8 +232,8 @@ end
                 0.,0.,0., 0.,0.,0., 0.,0.,0.]
         A.view.add_list_data(ev,"VT",1,vcat(geo,efield))
         A.view.add_list_data(hv,"VT",1,vcat(geo,hfield))
-        A.plugin.set_number("NearToFarField","EView",ev)
-        A.plugin.set_number("NearToFarField","HView",hv)
+        A.plugin.set_number("NearToFarField","EView",A.view.get_index(ev))
+        A.plugin.set_number("NearToFarField","HView",A.view.get_index(hv))
         A.plugin.set_number("NearToFarField","NumPointsPhi",2)
         A.plugin.set_number("NearToFarField","NumPointsTheta",2)
         A.plugin.set_number("NearToFarField","Normalize",0)
@@ -262,7 +262,7 @@ end
         # ordering: counts first, complex check second.
         sv=A.view.add("S")
         A.view.add_list_data(sv,"VT",1,vcat(geo,efield[1:9]))
-        A.plugin.set_number("NearToFarField","HView",sv)
+        A.plugin.set_number("NearToFarField","HView",A.view.get_index(sv))
         A.option("General.AbortOnError",0)
         A.plugin.run("NearToFarField")
         @test A.logger.get_last_error()==

@@ -26,7 +26,7 @@ end
         quad=A.view.add("quad")
         A.view.add_list_data(quad,"SQ",1,
             [0.,1.,1.,0., 0.,0.,1.,1., 0.,0.,0.,0., 1.,3.,5.,7.])
-        A.plugin.set_number("MakeSimplex","View",quad)
+        A.plugin.set_number("MakeSimplex","View",A.view.get_index(quad))
         A.plugin.run("MakeSimplex")
         types,data=A.view.get_list_data(quad)
         @test types==["ST"]
@@ -42,7 +42,7 @@ end
         A.view.add_list_data(vol,"SH",1,
             [0.,1.,1.,0.,0.,1.,1.,0., 0.,0.,1.,1.,0.,0.,1.,1.,
              0.,0.,0.,0.,1.,1.,1.,1., Float64.(10:10:80)...])
-        A.plugin.set_number("MakeSimplex","View",vol)
+        A.plugin.set_number("MakeSimplex","View",A.view.get_index(vol))
         A.plugin.run("MakeSimplex")
         types,data=A.view.get_list_data(vol)
         @test types==["ST","SS"]
@@ -65,7 +65,7 @@ end
         A.view.add_list_data(mix,"SY",1,
             [0.,1.,1.,0.,0., 0.,0.,1.,1.,0., 0.,0.,0.,0.,1.,
              Float64.(1:5)...])
-        A.plugin.set_number("MakeSimplex","View",mix)
+        A.plugin.set_number("MakeSimplex","View",A.view.get_index(mix))
         A.plugin.run("MakeSimplex")
         types,data=A.view.get_list_data(mix)
         @test types==["SS"]
@@ -80,7 +80,7 @@ end
         A.view.add_list_data(vec,"VQ",1,
             [0.,1.,1.,0., 0.,0.,1.,1., 0.,0.,0.,0.,
              Float64.(1:12)...])
-        A.plugin.set_number("MakeSimplex","View",vec)
+        A.plugin.set_number("MakeSimplex","View",A.view.get_index(vec))
         A.plugin.run("MakeSimplex")
         types,data=A.view.get_list_data(vec)
         @test types==["VT"]
@@ -93,7 +93,7 @@ end
         keep=A.view.add("keep")
         A.view.add_list_data(keep,"SL",1,
             [0.,1., 0.,0., 0.,0., 2.,4.])
-        A.plugin.set_number("MakeSimplex","View",keep)
+        A.plugin.set_number("MakeSimplex","View",A.view.get_index(keep))
         A.plugin.run("MakeSimplex")
         types,data=A.view.get_list_data(keep)
         @test types==["SL"] && data[1]≈[0.,1.,0.,0.,0.,0.,2.,4.]
@@ -108,7 +108,7 @@ end
         node_ids,_,_=A.mesh.get_nodes()
         A.view.add_model_data(nodal,0,"m","NodeData",
             node_ids,[[1.0] for _ in node_ids])
-        A.plugin.set_number("MakeSimplex","View",nodal)
+        A.plugin.set_number("MakeSimplex","View",A.view.get_index(nodal))
         @test occursin("list data only",
             _errtext(()->A.plugin.run("MakeSimplex")))
     finally
@@ -130,7 +130,7 @@ end
         v=A.view.add("v")
         A.view.add_list_data(v,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,3.,5.])
-        A.plugin.set_number("ModifyComponents","View",v)
+        A.plugin.set_number("ModifyComponents","View",A.view.get_index(v))
         A.plugin.run("ModifyComponents")
         types,data=A.view.get_list_data(v)
         @test types==["ST"]
@@ -145,8 +145,8 @@ end
         A.plugin.set_string("ModifyComponents","Expression0","w0 * v1")
         A.plugin.set_string("ModifyComponents","Expression1","")
         A.plugin.set_string("ModifyComponents","Expression2","")
-        A.plugin.set_number("ModifyComponents","View",w)
-        A.plugin.set_number("ModifyComponents","OtherView",w)
+        A.plugin.set_number("ModifyComponents","View",A.view.get_index(w))
+        A.plugin.set_number("ModifyComponents","OtherView",A.view.get_index(w))
         A.plugin.run("ModifyComponents")
         types,data=A.view.get_list_data(w)
         @test types==["VT"]
@@ -158,8 +158,8 @@ end
         A.view.add_list_data(two,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,3.,5., 2.,4.,6.])
         A.plugin.set_string("ModifyComponents","Expression0","w0")
-        A.plugin.set_number("ModifyComponents","View",two)
-        A.plugin.set_number("ModifyComponents","OtherView",two)
+        A.plugin.set_number("ModifyComponents","View",A.view.get_index(two))
+        A.plugin.set_number("ModifyComponents","OtherView",A.view.get_index(two))
         A.plugin.set_number("ModifyComponents","OtherTimeStep",0)
         A.plugin.set_number("ModifyComponents","TimeStep",1)
         A.plugin.run("ModifyComponents")
@@ -182,7 +182,7 @@ end
         A.view.add_list_data(three,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,3.,5.])
         A.plugin.set_string("ModifyComponents","Expression0","7.")
-        A.plugin.set_number("ModifyComponents","View",three)
+        A.plugin.set_number("ModifyComponents","View",A.view.get_index(three))
         A.plugin.set_number("ModifyComponents","TimeStep",-1)
         A.plugin.run("ModifyComponents")
         _,data=A.view.get_list_data(three)
@@ -206,8 +206,8 @@ end
             [0.,1., 0.,0., 0.,0., 8.,8., 9.,9.,
              0.,0., 0.,1., 0.,0., 8.,8., 9.,9.])
         A.plugin.set_string("ModifyComponents","Expression0","w1")
-        A.plugin.set_number("ModifyComponents","View",dst)
-        A.plugin.set_number("ModifyComponents","OtherView",src)
+        A.plugin.set_number("ModifyComponents","View",A.view.get_index(dst))
+        A.plugin.set_number("ModifyComponents","OtherView",A.view.get_index(src))
         A.plugin.set_number("ModifyComponents","OtherTimeStep",-1)
         A.plugin.set_number("ModifyComponents","TimeStep",-1)
         A.plugin.run("ModifyComponents")
@@ -237,7 +237,7 @@ end
         A.view.add_model_data(md,0,"m","NodeData",
             node_ids,[[1.5] for _ in node_ids])
         A.plugin.set_string("ModifyComponents","Expression0","v0 * 2")
-        A.plugin.set_number("ModifyComponents","View",md)
+        A.plugin.set_number("ModifyComponents","View",A.view.get_index(md))
         A.plugin.run("ModifyComponents")
         _,_,vals=A.view.get_model_data(md,0)
         @test Set(vals)==Set([3.0])
@@ -247,8 +247,8 @@ end
         A.view.add_model_data(other,0,"m","NodeData",
             node_ids,[[9.0] for _ in node_ids])
         A.plugin.set_string("ModifyComponents","Expression0","w0 + v0")
-        A.plugin.set_number("ModifyComponents","OtherView",other)
-        A.plugin.set_number("ModifyComponents","View",md)
+        A.plugin.set_number("ModifyComponents","OtherView",A.view.get_index(other))
+        A.plugin.set_number("ModifyComponents","View",A.view.get_index(md))
         A.plugin.run("ModifyComponents")
         _,_,vals=A.view.get_model_data(md,0)
         @test Set(vals)==Set([12.0])
@@ -284,8 +284,8 @@ end
             A.view.add_model_data(ph,0,"m","NodeData",
                 node_ids,[[phi] for _ in node_ids])
             A.plugin.set_number("FieldFromAmplitudePhase","Wavenumber",4.0)
-            A.plugin.set_number("FieldFromAmplitudePhase","AmplitudeView",amp)
-            A.plugin.set_number("FieldFromAmplitudePhase","PhaseView",ph)
+            A.plugin.set_number("FieldFromAmplitudePhase","AmplitudeView",A.view.get_index(amp))
+            A.plugin.set_number("FieldFromAmplitudePhase","PhaseView",A.view.get_index(ph))
             A.plugin.set_string("FieldFromAmplitudePhase","MeshFile",meshfile)
             A.plugin.run("FieldFromAmplitudePhase")
             tag=last(A.view.get_tags())
@@ -312,7 +312,7 @@ end
         A.view.add_model_data(bad,0,"m","NodeData",
             node_ids,[[0.0] for _ in node_ids])
         ntags=length(A.view.get_tags())
-        A.plugin.set_number("FieldFromAmplitudePhase","AmplitudeView",bad)
+        A.plugin.set_number("FieldFromAmplitudePhase","AmplitudeView",A.view.get_index(bad))
         A.plugin.run("FieldFromAmplitudePhase")
         @test length(A.view.get_tags())==ntags
     finally
@@ -394,7 +394,7 @@ end
         A.view.add_list_data(v,"VT",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0.,
              0.,0.,0., 0.,1.,0., -1.,0.,0.])
-        A.plugin.set_number("Vorticity","View",v)
+        A.plugin.set_number("Vorticity","View",A.view.get_index(v))
         A.plugin.run("Vorticity")
         tag=last(A.view.get_tags())
         @test A.view.get_string(tag,"Name")=="v_Vorticity"
@@ -406,7 +406,7 @@ end
         s=A.view.add("s")
         A.view.add_list_data(s,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,2.,3.])
-        A.plugin.set_number("Vorticity","View",s)
+        A.plugin.set_number("Vorticity","View",A.view.get_index(s))
         A.plugin.run("Vorticity")
         types,data=A.view.get_list_data(last(A.view.get_tags()))
         @test isempty(types)

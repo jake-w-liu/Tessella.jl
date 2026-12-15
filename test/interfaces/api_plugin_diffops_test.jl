@@ -26,7 +26,7 @@ end
         A.view.add_list_data(tri,"VT",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0.,
              0.,0.,0., 1.,0.,0., 0.,1.,0.])
-        A.plugin.set_number("Divergence","View",tri)
+        A.plugin.set_number("Divergence","View",A.view.get_index(tri))
         A.plugin.run("Divergence")
         types,data=A.view.get_list_data(latest())
         @test types==["ST"]
@@ -38,7 +38,7 @@ end
         A.view.add_list_data(tet,"VS",1,
             [0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.,
              0.,0.,0., 1.,0.,0., 0.,2.,0., 0.,0.,3.])
-        A.plugin.set_number("Divergence","View",tet)
+        A.plugin.set_number("Divergence","View",A.view.get_index(tet))
         A.plugin.run("Divergence")
         types,data=A.view.get_list_data(latest())
         @test types==["SS"]
@@ -51,7 +51,7 @@ end
             [0.,1.,0., 0.,0.,1., 0.,0.,0.,
              0.,0.,0., 1.,0.,0., 0.,1.,0.,
              0.,0.,0., 2.,0.,0., 0.,2.,0.])
-        A.plugin.set_number("Divergence","View",tri2)
+        A.plugin.set_number("Divergence","View",A.view.get_index(tri2))
         A.plugin.run("Divergence")
         _,data=A.view.get_list_data(latest())
         @test data[1][10:15]≈[2.,2.,2.,4.,4.,4.]
@@ -61,7 +61,7 @@ end
         lin=A.view.add("lin")
         A.view.add_list_data(lin,"VL",1,
             [0.,2., 0.,0., 0.,0., 0.,0.,0., 2.,0.,0.])
-        A.plugin.set_number("Divergence","View",lin)
+        A.plugin.set_number("Divergence","View",A.view.get_index(lin))
         A.plugin.run("Divergence")
         types,data=A.view.get_list_data(latest())
         @test types==["SL"]
@@ -70,7 +70,7 @@ end
         # A vector point record emits the upstream zero gradient.
         pnt=A.view.add("pnt")
         A.view.add_list_data(pnt,"VP",1,[1., 2., 3., 4.,5.,6.])
-        A.plugin.set_number("Divergence","View",pnt)
+        A.plugin.set_number("Divergence","View",A.view.get_index(pnt))
         A.plugin.run("Divergence")
         types,data=A.view.get_list_data(latest())
         @test types==["SP"]
@@ -80,7 +80,7 @@ end
         scalar=A.view.add("scalar")
         A.view.add_list_data(scalar,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,2.,3.])
-        A.plugin.set_number("Divergence","View",scalar)
+        A.plugin.set_number("Divergence","View",A.view.get_index(scalar))
         A.plugin.run("Divergence")
         types,_=A.view.get_list_data(latest())
         @test isempty(types)
@@ -100,7 +100,7 @@ end
         A.view.add_list_data(tri,"VT",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0.,
              0.,0.,0., 0.,1.,0., -1.,0.,0.])
-        A.plugin.set_number("Curl","View",tri)
+        A.plugin.set_number("Curl","View",A.view.get_index(tri))
         A.plugin.run("Curl")
         types,data=A.view.get_list_data(latest())
         @test types==["VT"]
@@ -112,7 +112,7 @@ end
         A.view.add_list_data(tet,"VS",1,
             [0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.,
              0.,0.,0., 0.,0.,0., 0.,0.,1., 0.,0.,0.])
-        A.plugin.set_number("Curl","View",tet)
+        A.plugin.set_number("Curl","View",A.view.get_index(tet))
         A.plugin.run("Curl")
         types,data=A.view.get_list_data(latest())
         @test types==["VS"]
@@ -124,7 +124,7 @@ end
         scalar=A.view.add("scalar")
         A.view.add_list_data(scalar,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,2.,3.])
-        A.plugin.set_number("Curl","View",scalar)
+        A.plugin.set_number("Curl","View",A.view.get_index(scalar))
         A.plugin.run("Curl")
         types,_=A.view.get_list_data(latest())
         @test isempty(types)
@@ -146,7 +146,7 @@ end
         A.view.add_list_data(tri,"VT",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0.,
              0.,0.,0., 0.,1.,0., -1.,0.,0.])
-        A.plugin.set_number("Lambda2","View",tri)
+        A.plugin.set_number("Lambda2","View",A.view.get_index(tri))
         A.plugin.run("Lambda2")
         types,data=A.view.get_list_data(latest())
         @test types==["ST"]
@@ -159,7 +159,7 @@ end
         A.view.add_list_data(tri2,"VT",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0.,
              0.,0.,0., 1.,0.,0., 0.,-1.,0.])
-        A.plugin.set_number("Lambda2","View",tri2)
+        A.plugin.set_number("Lambda2","View",A.view.get_index(tri2))
         A.plugin.run("Lambda2")
         types,data=A.view.get_list_data(latest())
         @test data[1][10:12]≈[1.,1.,1.]
@@ -169,7 +169,7 @@ end
         tp=A.view.add("tp")
         A.view.add_list_data(tp,"TP",1,
             [1., 2., 3., 1.,0.,0., 0.,4.,0., 0.,0.,9.])
-        A.plugin.set_number("Lambda2","View",tp)
+        A.plugin.set_number("Lambda2","View",A.view.get_index(tp))
         A.plugin.run("Lambda2")
         types,data=A.view.get_list_data(latest())
         @test types==["SP"]
@@ -209,7 +209,7 @@ end
         tri=A.view.add("tri")
         A.view.add_list_data(tri,"ST",1,
             [1.,0.,0., 0.,2.,0., 0.,0.,3., 1.,2.,3.])
-        A.plugin.set_number("SphericalRaise","View",tri)
+        A.plugin.set_number("SphericalRaise","View",A.view.get_index(tri))
         A.plugin.run("SphericalRaise")
         _,data=A.view.get_list_data(tri)
         @test data[1]≈[2.,0.,0., 0.,4.,0., 0.,0.,6., 1.,2.,3.]
@@ -219,7 +219,7 @@ end
         tri2=A.view.add("tri2")
         A.view.add_list_data(tri2,"ST",1,
             [1.,0.,0., 0.,2.,0., 0.,0.,3., 1.,2.,3.])
-        A.plugin.set_number("SphericalRaise","View",tri2)
+        A.plugin.set_number("SphericalRaise","View",A.view.get_index(tri2))
         A.plugin.set_number("SphericalRaise","Raise",-1.0)
         A.plugin.set_number("SphericalRaise","Offset",1.0)
         A.plugin.run("SphericalRaise")
@@ -235,7 +235,7 @@ end
         A.view.add_list_data(tri3,"ST",1,
             [1.,0.,0., 0.,1.,0., 0.,0.,1.,
              1.,2.,3., 10.,20.,30.])
-        A.plugin.set_number("SphericalRaise","View",tri3)
+        A.plugin.set_number("SphericalRaise","View",A.view.get_index(tri3))
         A.plugin.set_number("SphericalRaise","TimeStep",1)
         A.plugin.run("SphericalRaise")
         _,data=A.view.get_list_data(tri3)
@@ -247,7 +247,7 @@ end
         tri4=A.view.add("tri4")
         A.view.add_list_data(tri4,"ST",1,
             [1.,0.,0., 0.,2.,0., 0.,0.,3., 1.,2.,3.])
-        A.plugin.set_number("SphericalRaise","View",tri4)
+        A.plugin.set_number("SphericalRaise","View",A.view.get_index(tri4))
         A.plugin.set_number("SphericalRaise","TimeStep",5)
         A.plugin.run("SphericalRaise")
         _,data=A.view.get_list_data(tri4)
@@ -264,7 +264,7 @@ end
         node_ids,before_geometry,_=A.mesh.get_nodes()
         A.view.add_model_data(model_view,0,"box","NodeData",node_ids,
                               [[1.0] for _ in node_ids])
-        A.plugin.set_number("SphericalRaise","View",model_view)
+        A.plugin.set_number("SphericalRaise","View",A.view.get_index(model_view))
         before_data=A.view.get_model_data(model_view,0)
         A.plugin.run("SphericalRaise")
         expected_geometry=copy(before_geometry)
@@ -297,7 +297,7 @@ end
         A.plugin.set_number("Annotate","X",1.0)
         A.plugin.set_number("Annotate","Y",2.0)
         A.plugin.set_number("Annotate","Z",3.0)
-        A.plugin.set_number("Annotate","View",tri)
+        A.plugin.set_number("Annotate","View",A.view.get_index(tri))
         A.plugin.run("Annotate")
         types,strings,coords=A.view.get_list_data_strings(tri,1,-1,true)
         @test types==["T3"]
@@ -331,7 +331,7 @@ end
         md=A.view.add("md")
         A.view.add_model_data(md,0,"box","NodeData",node_ids,
                               [[1.0] for _ in node_ids])
-        A.plugin.set_number("Annotate","View",md)
+        A.plugin.set_number("Annotate","View",A.view.get_index(md))
         A.plugin.run("Annotate")
         tag=latest()
         @test tag!=md

@@ -183,7 +183,7 @@ function _native_recombine_views_plan(plan;renumber::Bool,kind=nothing)
     # Aliased views reach the same shared data through different tags;
     # renumber each data owner once.
     seen=Set{_SessionView}()
-    for view_tag in sort!(collect(keys(SESSION_VIEWS)))
+    for view_tag in SESSION_VIEWS.order
         view=_view_data_owner(SESSION_VIEWS[view_tag])
         view in seen && continue
         push!(seen,view)

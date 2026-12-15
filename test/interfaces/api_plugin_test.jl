@@ -47,6 +47,55 @@ end
     end
 end
 
+@testset "Plugin and GEO view indices follow creation order" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.clear()
+        for tag in (9,3,1,4)
+            @test A.view.add(string(tag),tag)==tag
+            A.view.add_list_data(tag,"SP",1,[0.,0.,0.,Float64(tag)])
+        end
+        @test A.view.get_tags()==[9,3,1,4]
+        @test A.view.get_index.(A.view.get_tags())==0:3
+        # Gmsh 4.15.2 advances the automatic tag for each explicit add.
+        A.plugin.set_number("MinMax","View",0)
+        A.plugin.run("MinMax")
+        @test A.view.get_tags()==[9,3,1,4,13,14]
+        for tag in (13,14)
+            @test last(only(last(A.view.get_list_data(tag))))==9.
+        end
+        @test A.view.add("replacement",3)==3
+        @test A.view.get_tags()==[9,1,4,13,14,3]
+        @test A.view.add_alias(9,false,1)==1
+        @test A.view.get_tags()==[9,4,13,14,3,1]
+        A.view.remove(9)
+        @test A.view.get_index(9)==-1 && A.view.get_index(4)==0
+        @test A.view.add("reuse",9)==9
+        A.view.add_list_data(9,"SP",1,[0.,0.,0.,99.])
+        @test first(A.view.probe(1,0.,0.,0.))==[9.]
+        @test first(A.view.probe(9,0.,0.,0.))==[99.]
+        @test A.view.add("next")==18
+        @test A.view.get_tags()==[4,13,14,3,1,9,18]
+        mktempdir() do dir
+            file=joinpath(dir,"ordered.geo")
+            before=A.view.get_tags()
+            operation="Plugin(MinMax).View=0;Plugin(MinMax).Run;Alias View[0];"
+            write(file,operation*"Delete View[0];Exit 2;")
+            @test_throws ArgumentError A.merge(file)
+            @test A.view.get_tags()==before
+            write(file,operation)
+            A.merge(file)
+            @test A.view.get_tags()==vcat(before,[19,20,21])
+            for tag in 19:21
+                @test first(A.view.probe(tag,0.,0.,0.))==[4.]
+            end
+        end
+    finally
+        A.finalize()
+    end
+end
+
 @testset "list-data plugins compute real output" begin
     A.initialize()
     try

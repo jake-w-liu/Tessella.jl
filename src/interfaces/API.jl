@@ -3112,13 +3112,13 @@ function _apply_generation_meshing_options!(m::GeoModel,settings)
     hasproperty(settings,:boundary_layer_fields) &&
         (m.meshing.boundary_layer_fields=copy(settings.boundary_layer_fields))
     # `PView::list` for boundary-layer `Extrude` `Using View[i]`: session
-    # views in tag order (upstream keeps them in creation order, which the
-    # sequential session tags reproduce). A caller that runs its own view
+    # views in creation order, including explicitly tagged views.
+    # A caller that runs its own view
     # store — `.geo` execution's `_GEO_EXEC_VIEWS` — carries it explicitly on
     # the settings bundle; `SESSION_VIEWS` is not populated there.
     post_views=get(settings,:post_views,nothing)
     m.meshing.post_views=post_views===nothing ?
-        Any[SESSION_VIEWS[tag] for tag in sort!(collect(keys(SESSION_VIEWS)))] :
+        Any[SESSION_VIEWS[tag] for tag in SESSION_VIEWS.order] :
         Any[view for view in post_views]
     return nothing
 end
@@ -10201,7 +10201,42 @@ _SessionView(name::AbstractString)=_SessionView(
     String[],Dict{String,Int}(),Dict{String,Vector{Float64}}(),
     Dict{Tuple{Int,String},Tuple{Vector{UInt64},Vector{Float64},Int}}())
 
-const SESSION_VIEWS = Dict{Int,_SessionView}()
+# View tags are stable handles. Plugins and GEO also address views by their
+# zero-based position in PView::list. Explicit tags need not be increasing,
+# and replacing a tag appends a new view after the surviving ones.
+struct _ViewStore <: AbstractDict{Int,_SessionView}
+    by_tag::Dict{Int,_SessionView}
+    order::Vector{Int}
+end
+Base.length(store::_ViewStore)=length(store.order)
+Base.haskey(store::_ViewStore,tag)=haskey(store.by_tag,tag)
+Base.get(store::_ViewStore,tag,default)=get(store.by_tag,tag,default)
+Base.getindex(store::_ViewStore,tag)=store.by_tag[tag]
+Base.copy(store::_ViewStore)=_ViewStore(copy(store.by_tag),copy(store.order))
+function Base.iterate(store::_ViewStore,i=1)
+    i>length(store.order) && return nothing
+    tag=store.order[i]
+    return tag=>store.by_tag[tag],i+1
+end
+function Base.delete!(store::_ViewStore,tag)
+    if haskey(store.by_tag,tag)
+        deleteat!(store.order,findfirst(==(tag),store.order))
+        delete!(store.by_tag,tag)
+    end
+    return store
+end
+function Base.setindex!(store::_ViewStore,view::_SessionView,tag::Integer)
+    delete!(store,tag)
+    store.by_tag[tag]=view
+    push!(store.order,tag)
+    return store
+end
+function Base.empty!(store::_ViewStore)
+    empty!(store.by_tag)
+    empty!(store.order)
+    return store
+end
+const SESSION_VIEWS = _ViewStore(Dict{Int,_SessionView}(),Int[])
 # PView::_globalTag: the next view tag is VIEW_TAG_MAX[]+1. A fresh process
 # starts at 1; gmsh.finalize and gmsh.clear (DeleteAllModelsAndViews) set it
 # to 0, and gmsh.initialize leaves it alone, so a script that runs
@@ -10211,10 +10246,21 @@ include("APIViewTime.jl")
 include("APIHighOrderOptimize.jl")
 
 function _fresh_view_tag()
-    while true
-        VIEW_TAG_MAX[]+=1
-        haskey(SESSION_VIEWS,VIEW_TAG_MAX[]) || return VIEW_TAG_MAX[]
+    VIEW_TAG_MAX[]<typemax(Int32) || throw(ArgumentError("view tag is out of range"))
+    return VIEW_TAG_MAX[]+=1
+end
+
+function _register_view!(view,requested,caller)
+    requested<=typemax(Int32) || throw(ArgumentError("$caller: tag is out of range"))
+    tag=requested<0 ? _fresh_view_tag() : Int(requested)
+    if haskey(SESSION_VIEWS,tag)
+        _native_diagnostic_emit_locked(:info,"Removing existing View (tag = $tag)")
     end
+    SESSION_VIEWS[tag]=view
+    # An explicitly requested tag consumes a counter value even when the
+    # next automatic tag already exceeds it (Gmsh 4.15.2 PView::_init).
+    requested>=0 && (VIEW_TAG_MAX[]=max(VIEW_TAG_MAX[]+1,tag))
+    return tag
 end
 
 function _view_add(name,tag=-1)
@@ -10223,14 +10269,7 @@ function _view_add(name,tag=-1)
         "$caller: name must be a string"))
     value=_mesh_query_integer(tag,caller,"tag")
     return lock(STATE_LOCK) do
-        allocated=value<0 ? _fresh_view_tag() : Int(value)
-        haskey(SESSION_VIEWS,allocated) && throw(ArgumentError(
-            "$caller: view tag $allocated already exists"))
-        allocated<=typemax(Int32) || throw(ArgumentError(
-            "$caller: tag is out of range"))
-        SESSION_VIEWS[allocated]=_SessionView(name)
-        VIEW_TAG_MAX[]=max(VIEW_TAG_MAX[],allocated)
-        return allocated
+        return _register_view!(_SessionView(name),value,caller)
     end
 end
 
@@ -10281,15 +10320,14 @@ end
 function _view_get_index(tag)
     value=_mesh_query_integer(tag,"API.view.get_index","tag")
     return lock(STATE_LOCK) do
-        view_tags=sort!(collect(keys(SESSION_VIEWS)))
-        index=findfirst(==(Int(value)),view_tags)
+        index=findfirst(==(Int(value)),SESSION_VIEWS.order)
         index===nothing && return Int32(-1)
         return Int32(index-1)
     end
 end
 
 _view_get_tags()=lock(STATE_LOCK) do
-    Int32[tag for tag in sort!(collect(keys(SESSION_VIEWS)))]
+    Int32.(SESSION_VIEWS.order)
 end
 
 # The alias shares the reference view's data; its own name and options start
@@ -10302,23 +10340,13 @@ function _view_add_alias(ref_tag,copy_options=false,tag=-1)
     value=_mesh_query_integer(tag,caller,"tag")
     return lock(STATE_LOCK) do
         source=_session_view(ref_tag,caller)
-        allocated=value>=0 ? Int(value) : _fresh_view_tag()
-        allocated<=typemax(Int32) || throw(ArgumentError(
-            "$caller: tag is out of range"))
-        if haskey(SESSION_VIEWS,allocated)
-            delete!(SESSION_VIEWS,allocated)
-            _native_diagnostic_emit_locked(:info,
-                "Removing existing View (tag = $allocated)")
-        end
         view=_SessionView(source.name)
         view.alias_of=_view_data_owner(source)
         if copy_options_value
             view.numbers=copy(source.numbers)
             view.strings=copy(source.strings)
         end
-        SESSION_VIEWS[allocated]=view
-        VIEW_TAG_MAX[]=max(VIEW_TAG_MAX[],allocated)
-        return allocated
+        return _register_view!(view,value,caller)
     end
 end
 
@@ -11012,7 +11040,7 @@ function _view_combine(what,how,remove=true,copy_options=true)
     copy_options_value=_mesh_query_bool(copy_options,caller,"copyOptions")
     return lock(STATE_LOCK) do
         labels=String[];groups=Dict{String,Vector{Int}}()
-        for tag in sort!(collect(keys(SESSION_VIEWS)))
+        for tag in SESSION_VIEWS.order
             view=SESSION_VIEWS[tag]
             how_value=="visible" &&
                 iszero(get(view.numbers,"Visible",1.0)) && continue
@@ -11593,7 +11621,7 @@ function _session_size_field_locked(m::GeoModel;raw::Bool=false)
             view_tag=selector("ViewTag",-1)
             selector("ViewIndex",0);selector("IView",0)
             if view_tag<0
-                tags=sort!(collect(keys(SESSION_VIEWS)))
+                tags=SESSION_VIEWS.order
                 index=config.view_index
                 0<=index<length(tags) || throw(ArgumentError(
                     "build_geo_size_field: PostView Field[$(spec.tag)] references unknown view index $index"))
@@ -13056,13 +13084,13 @@ using ..API: _view_add,_view_remove,_view_get_index,_view_get_tags,
              _view_add_alias,_view_combine,_view_set_interpolation_matrices,
              _view_set_color,_view_get_color
 
-"""Add a new empty view named `name`, returning its tag."""
+"""Append an empty view named `name`. An explicit tag replaces any existing view with that tag."""
 add(name,tag=-1)=_view_add(name,tag)
 "Remove the view with tag `tag`."
 remove(tag)=_view_remove(tag)
 "Return the index of view `tag` in the view list, or -1."
 get_index(tag)=_view_get_index(tag)
-"Return the tags of all views, in increasing tag order."
+"Return the tags of all views in creation order, starting with view index zero."
 get_tags()=_view_get_tags()
 "Write list or model view data using the filename's supported export format."
 write(tag,filename,append=false)=_view_write(tag,filename,append)

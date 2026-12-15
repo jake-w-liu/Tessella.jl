@@ -236,11 +236,10 @@ end
 
 # A plugin's `View` (and `OtherView`, `AmplitudeView`...) option is an index
 # into PView::list, as in Gmsh's GMSH_PostPlugin::getView(index): 0 is the
-# first view, < 0 the last one; the list holds the views in creation order,
-# which is tag order. Returns the view tag, or `nothing` with Gmsh's message
+# first view, < 0 the last one. Returns the view tag, or `nothing` with Gmsh's message
 # "View[i] does not exist".
 function _plugin_view_index_tag(raw::Real)
-    tags=sort!(collect(keys(SESSION_VIEWS)))
+    tags=SESSION_VIEWS.order
     index=raw<0 ? length(tags)-1 : Int(raw)
     0<=index<length(tags) || return nothing,index
     return tags[index+1],index
@@ -1538,12 +1537,7 @@ function _plugin_exec_new_view(spec::_PluginSpec,caller::AbstractString)
     extent=_native_model_view_extent(tags,_native_view_model_count(slot,"NodeData"))
     raw_tag=numbers["ViewTag"]
     raw_tag==floor(raw_tag) || throw(ArgumentError("$caller: ViewTag must be an integer"))
-    tag=raw_tag>0 ? Int(raw_tag) : _fresh_view_tag()
-    tag<=typemax(Int32) || throw(ArgumentError("$caller: ViewTag is out of range"))
-    if haskey(SESSION_VIEWS,tag)
-        delete!(SESSION_VIEWS,tag)
-        _native_diagnostic_emit_locked(:info,"Removing existing View (tag = $tag)")
-    end
+    raw_tag<=typemax(Int32) || throw(ArgumentError("$caller: ViewTag is out of range"))
     view=_SessionView("New view")
     view.model_kind="NodeData"
     view.model_step_ranges=[_NativeViewStepRange(0,0,slot,ncomp)]
@@ -1552,8 +1546,7 @@ function _plugin_exec_new_view(spec::_PluginSpec,caller::AbstractString)
         model_slot=slot,time=0.0,counts=counts,extent=extent,
         partitions=Set{Int}([0]),
         interpolation_msh=_plugin_mesh_msh_types(mesh))
-    SESSION_VIEWS[tag]=view
-    VIEW_TAG_MAX[]=max(VIEW_TAG_MAX[],tag)
+    _register_view!(view,raw_tag,caller)
     return nothing
 end
 
@@ -1816,7 +1809,7 @@ end
 
 # A secondary view-valued numeric option (`OtherView`, `ViewX`, ...): a value
 # < 0 names the most recent session view like `View < 0`; a nonnegative value
-# must be an existing integer tag. (Upstream's `getView(i, v)` contract.)
+# must be an existing integer index. (Upstream's `getView(i, v)` contract.)
 function _plugin_view_tag(numbers::Dict{String,Float64},opt::AbstractString,
                           caller::AbstractString)
     tag=_plugin_view_index(numbers[opt],opt,caller)
@@ -8104,7 +8097,7 @@ function _plugin_session_field_build(slot,fieldnum::Int,
             view_tag=selector("ViewTag",-1)
             selector("ViewIndex",0);selector("IView",0)
             if view_tag<0
-                tags=sort!(collect(keys(SESSION_VIEWS)))
+                tags=SESSION_VIEWS.order
                 0<=config.view_index<length(tags) || throw(ArgumentError(
                     "$caller: Field[$(spec.tag)] references unknown view " *
                     "index $(config.view_index)"))

@@ -25,7 +25,7 @@ end
         tri=A.view.add("gtri")
         A.view.add_list_data(tri,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 5.,6.,7.])
-        A.plugin.set_number("Gradient","View",tri)
+        A.plugin.set_number("Gradient","View",A.view.get_index(tri))
         A.plugin.run("Gradient")
         types,data=A.view.get_list_data(latest())
         @test types==["VT"]
@@ -36,7 +36,7 @@ end
         lin=A.view.add("glin")
         A.view.add_list_data(lin,"SL",1,
             [0.,0., 0.,0., 0.,2., 0.,6.])
-        A.plugin.set_number("Gradient","View",lin)
+        A.plugin.set_number("Gradient","View",A.view.get_index(lin))
         A.plugin.run("Gradient")
         types,data=A.view.get_list_data(latest())
         @test types==["VL"]
@@ -46,7 +46,7 @@ end
         tet=A.view.add("gtet")
         A.view.add_list_data(tet,"SS",1,
             [0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1., 0.,1.,2.,3.])
-        A.plugin.set_number("Gradient","View",tet)
+        A.plugin.set_number("Gradient","View",A.view.get_index(tet))
         A.plugin.run("Gradient")
         types,data=A.view.get_list_data(latest())
         @test types==["VS"]
@@ -59,7 +59,7 @@ end
         qua=A.view.add("gqua")
         A.view.add_list_data(qua,"SQ",1,
             [0.,1.,1.,0., 0.,0.,1.,1., 0.,0.,0.,0., 0.,0.,1.,0.])
-        A.plugin.set_number("Gradient","View",qua)
+        A.plugin.set_number("Gradient","View",A.view.get_index(qua))
         A.plugin.run("Gradient")
         types,data=A.view.get_list_data(latest())
         @test types==["VQ"]
@@ -69,7 +69,7 @@ end
         two=A.view.add("gtwo")
         A.view.add_list_data(two,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 0.,1.,0., 0.,0.,2.])
-        A.plugin.set_number("Gradient","View",two)
+        A.plugin.set_number("Gradient","View",A.view.get_index(two))
         A.plugin.run("Gradient")
         types,data=A.view.get_list_data(latest())
         @test types==["VT"]
@@ -80,20 +80,20 @@ end
         vec=A.view.add("gvec")
         A.view.add_list_data(vec,"VT",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,0.,0., 0.,1.,0., 0.,0.,1.])
-        A.plugin.set_number("Gradient","View",vec)
+        A.plugin.set_number("Gradient","View",A.view.get_index(vec))
         A.plugin.run("Gradient")
         types,_=A.view.get_list_data(latest())
         @test isempty(types)
         flat=A.view.add("gflat")
         A.view.add_list_data(flat,"ST",1,
             [0.,2.,1., 0.,0.,0., 0.,0.,0., 1.,2.,3.])
-        A.plugin.set_number("Gradient","View",flat)
+        A.plugin.set_number("Gradient","View",A.view.get_index(flat))
         A.plugin.run("Gradient")
         types,_=A.view.get_list_data(latest())
         @test isempty(types)
         pnt=A.view.add("gpnt")
         A.view.add_list_data(pnt,"SP",1,[0.5,0.5,0.5, 7.0])
-        A.plugin.set_number("Gradient","View",pnt)
+        A.plugin.set_number("Gradient","View",A.view.get_index(pnt))
         A.plugin.run("Gradient")
         types,_=A.view.get_list_data(latest())
         @test isempty(types)
@@ -155,7 +155,7 @@ end
              0.,0.,1.,1., 0.,0.,1.,1.,   # y
              0.,0.,0.,0., 1.,1.,1.,1.,   # z
              zeros(4)..., ones(4)...])
-        A.plugin.set_number("CutPlane","View",hex)
+        A.plugin.set_number("CutPlane","View",A.view.get_index(hex))
         A.plugin.run("CutPlane")
         types,data=A.view.get_list_data(latest())
         @test types==["ST","SQ"]
@@ -254,7 +254,7 @@ end
         end
         @test occursin("plane normal",_errtext(()->A.plugin.run("CutPlane")))
         @test_throws ArgumentError A.plugin.set_number("CutPlane","Bogus",1.0)
-        @test occursin("unknown view tag",
+        @test occursin("View[77] does not exist",
             _errtext(()->(A.plugin.set_number("CutPlane","View",77);
                           A.plugin.set_number("CutPlane","A",1.0);
                           A.plugin.run("CutPlane"))))
@@ -282,7 +282,7 @@ end
         field=A.view.add("xcoord")
         rows=[[node_xyz[3(i-1)+1]] for (i,_) in enumerate(node_ids)]
         A.view.add_model_data(field,0,"box","NodeData",node_ids,rows)
-        A.plugin.set_number("Gradient","View",field)
+        A.plugin.set_number("Gradient","View",A.view.get_index(field))
         A.plugin.run("Gradient")
         types,data=A.view.get_list_data(latest())
         @test sort(types)==["VL","VT"]
