@@ -44,6 +44,27 @@ end
     points=[(1e200,1e200,0.),(2e200,2e200,0.),(3e200,3e200+4e185,0.)]
     @test Tessella.Predicates.orient2(points[1],points[2],points[3])!=0
     @test Tessella.Model._model_surface_projection(points,[1,2,3],1,"test")[4]==(1,2)
+    # Rounding each component to 15 digits can also erase an oblique
+    # triangle without merging any two vertices.
+    tilted=[(x,y,x) for (x,y,z) in points]
+    basis=Tessella.Model._model_surface_projection(tilted,[1,2,3],1,"test")
+    @test basis[1:3]==Tuple(tilted)
+    @test_throws ArgumentError Tessella.Model._model_surface_projection(
+        [(0.,0.,0.),(1.,1.,1.),(2.,2.,2.)],[1,2,3],1,"test")
+    for scale in (1e-200,1e200)
+        model=GeoModel()
+        for (i,p) in enumerate(((0.,0.,0.),(scale,0.,0.),(0.,scale,0.)))
+            add_point!(model,p...;tag=i)
+        end
+        for i in 1:3
+            add_line!(model,i,mod1(i+1,3);tag=i)
+        end
+        add_curve_loop!(model,[1,2,3];tag=1)
+        add_plane_surface!(model,[1];tag=1)
+        plane=Tessella.Model._model_surface_plane(model,1,"test")
+        @test isfinite(plane.norm) && plane.norm>0
+        @test abs(Tessella.Model._plane_offset(plane,(0.,0.,scale)))==scale
+    end
 end
 
 @testset "entity model validation and tag semantics" begin
@@ -70,8 +91,14 @@ end
                       for t in 1:ntris(reversed_mesh))
     @test validate(reversed_mesh).ok
     @test reversed_area≈1.0 atol=1e-12
+    # Gmsh 4.15.2 gives 12 nodes and 14 triangles. The native planar mesh
+    # stores triangles in positive orientation in its projection.
+    @test (nnodes(reversed_mesh),ntris(reversed_mesh))==(12,14)
+    @test all(eachcol(reversed_mesh.tris)) do cell
+        Tessella.Predicates.orient2((node(reversed_mesh,i) for i in cell)...)>0
+    end
     @test mesh_crc(reversed_mesh).sha==
-          "5983e9b7479265d116ed8e98865e513e0b7177aff9f53886ad8adf406e05e52b"
+          "9b801d15d5502ff3902356256b63c9644d51fcdeff8e1cdb93081a0617f72709"
 
     loops_before=copy(oriented.loops)
     # Scrambled but chainable members sort into connectivity order like
@@ -312,6 +339,13 @@ end
         return model
     end
 
+    # Independently check coverage in addition to the native producer's
+    # exact node order and connectivity pinned below.
+    function periodic_area(mesh)
+        return sum(Tessella.MeshTypes.triangle_area(
+            (Tuple(mesh.coords[:,i]) for i in cell)...) for cell in eachcol(mesh.tris))
+    end
+
     translation=Float64[
         1,0,0,1,
         0,1,0,0,
@@ -336,8 +370,9 @@ end
 
     mesh=mesh_model_surface(model,1)
     @test validate(mesh).ok
+    @test periodic_area(mesh)≈1.0 atol=1e-14
     @test mesh_crc(mesh).sha==
-          "d9acb2f3e0e5441bfd67320ea0d3936509b2f169f073f040debf44e4dd6da2dc"
+          "ea527e46857b066e5dca66d5b3cb3816fd3f241636e5503a1d2126399c7fd49f"
     mapping=model_periodic_nodes(model,mesh,1,2)
     @test mapping.master_entity==4
     @test length(mapping.slave_nodes)==length(mapping.master_nodes)==5
@@ -397,8 +432,10 @@ end
     set_periodic!(rotation_model,1,[3],[1],rotation)
     @test !only(model_periodic_constraints(rotation_model)).reversed
     rotation_mesh=mesh_model_surface(rotation_model,1)
+    @test validate(rotation_mesh).ok
+    @test periodic_area(rotation_mesh)≈1.5 atol=1e-14
     @test mesh_crc(rotation_mesh).sha==
-          "972c55de8191c3e71928bacae2d4b4dfc4855328591d7ee0f45ab010a3ba9784"
+          "7fc58daef644a1639cf70045ef2d76e0d2687421de696ae076f5923b0ce7ac95"
     rotation_mapping=model_periodic_nodes(rotation_model,rotation_mesh,1,3)
     @test length(rotation_mapping.master_nodes)==3
     for (slave,master) in zip(rotation_mapping.slave_nodes,
@@ -422,13 +459,19 @@ end
         0.0,0.0,0.0,1.0))
     double_mesh=mesh_model_surface(double_periodic,1)
     @test validate(double_mesh).ok
+    @test periodic_area(double_mesh)≈1.0 atol=1e-14
     @test mesh_crc(double_mesh).sha==
-          "82f2073c39cc221c7c744e230cccb8cacd8d493adbb200f3331af53d243d505e"
+          "d1fe3bdd577404af8eb13412683d12bf6e02f4d44c24691928d4f62100eb84c7"
     @test length(model_periodic_constraints(double_periodic))==2
     for slave_entity in (2,3)
         double_mapping=model_periodic_nodes(
             double_periodic,double_mesh,1,slave_entity)
         @test length(double_mapping.slave_nodes)==5
+        offset=slave_entity==2 ? (1.0,0.0,0.0) : (0.0,1.0,0.0)
+        for (slave,master) in zip(double_mapping.slave_nodes,double_mapping.master_nodes)
+            @test Tuple(double_mesh.coords[:,slave])==
+                  Tuple(double_mesh.coords[:,master]).+offset
+        end
     end
 
     translate_y03=(1.0,0.0,0.0,0.0,
@@ -449,8 +492,9 @@ end
     @test branch_constraints[1].reversed
     branch_mesh=mesh_model_surface(branch,1)
     @test validate(branch_mesh).ok
+    @test periodic_area(branch_mesh)≈1.0 atol=1e-14
     @test mesh_crc(branch_mesh).sha==
-          "abcc3d4ffd0a3462bc3067129931f26af42c12ca84166c2f006cb7a0926cc1c8"
+          "c7fe89ace2c0f6bc77c7672eda3379e7938311a2c2dac2f0967e5db81a6fe500"
     for (slave_entity,offset) in ((10,0.6),(20,0.3))
         branch_mapping=model_periodic_nodes(
             branch,branch_mesh,1,slave_entity)
@@ -482,36 +526,46 @@ end
     @test Int.(getproperty.(chain_constraints,:slave_entity))==[10,20,30]
     chain_mesh=mesh_model_surface(chain,1)
     @test validate(chain_mesh).ok
+    @test periodic_area(chain_mesh)≈1.0 atol=1e-14
     @test mesh_crc(chain_mesh).sha==
-          "733022cad75c7deafb23070ea19419d7f948d7a8b15438bf3fa82585e5f5bb33"
-    for (slave_entity,master_entity) in ((10,20),(20,30))
+          "571d73e9a7391078d18534f9f8ec369c5aedf50a894a9ee31a038a4577979060"
+    chain_projection=model_to_mixed(chain,chain_mesh,1)
+    @test validate(chain_projection).ok
+    @test length(chain_projection.periodic_links)==9
+    @test chain_projection.coords==chain_mesh.coords
+    # Point 107 adds a fourth node to every synchronized chain. Curve 10
+    # runs right to left, so the closing relation reverses both node lists.
+    for (slave_entity,master_entity,offset,y) in
+            ((10,20,0.3,0.8),(20,30,0.3,0.5),(30,10,-0.6,0.2))
         chain_mapping=model_periodic_nodes(
             chain,chain_mesh,1,slave_entity)
         @test chain_mapping.master_entity==master_entity
-        @test length(chain_mapping.slave_nodes)==3
-        for (slave,master) in zip(chain_mapping.slave_nodes,
-                                  chain_mapping.master_nodes)
-            @test Tuple(chain_mesh.coords[:,slave])==
-                  (chain_mesh.coords[1,master],
-                   chain_mesh.coords[2,master]+0.3,
-                   chain_mesh.coords[3,master])
-        end
-    end
-    closing_mapping=model_periodic_nodes(chain,chain_mesh,1,30)
-    @test closing_mapping.master_entity==10
-    @test length(closing_mapping.slave_nodes)==3
-    for (index,(slave,master)) in enumerate(zip(
-            closing_mapping.slave_nodes,closing_mapping.master_nodes))
-        actual=Tuple(chain_mesh.coords[:,slave])
-        expected=(chain_mesh.coords[1,master],
-                  chain_mesh.coords[2,master]-0.6,
-                  chain_mesh.coords[3,master])
-        # Interior nodes are affine(master) bitwise; endpoints keep the slave
-        # vertex's own coordinates and agree to transform rounding only.
-        if index==1 || index==length(closing_mapping.slave_nodes)
-            @test hypot((actual.-expected)...)<=1e-15
-        else
-            @test actual==expected
+        @test length(chain_mapping.slave_nodes)==length(chain_mapping.master_nodes)==4
+        link=only(l for l in chain_projection.periodic_links
+                  if l.dim==1 && l.slave_entity==slave_entity)
+        @test link.master_entity==master_entity
+        @test link.slave_nodes==chain_mapping.slave_nodes
+        @test link.master_nodes==chain_mapping.master_nodes
+        xs=(0.2,0.425,0.5,0.8)
+        for (slave,master,x) in zip(chain_mapping.slave_nodes,
+                                    chain_mapping.master_nodes,
+                                    master_entity==10 ? reverse(xs) : xs)
+            actual=Tuple(chain_mesh.coords[:,slave])
+            expected=(chain_mesh.coords[1,master],
+                      chain_mesh.coords[2,master]+offset,
+                      chain_mesh.coords[3,master])
+            @test abs(actual[2]-y)<=1e-15
+            @test actual[3]==expected[3]==0.0
+            # Native cyclic copies evaluate each midpoint on its own curve.
+            # The independent quadratures differ by about 9e-13 in x.
+            if x==0.5
+                @test abs(actual[1]-x)<=2e-12
+                @test abs(actual[1]-expected[1])<=2e-12
+                @test abs(actual[2]-expected[2])<=1e-15
+            else
+                @test actual[1]==expected[1]==x
+                @test abs(actual[2]-expected[2])<=1e-15
+            end
         end
     end
 
@@ -526,10 +580,8 @@ end
         0.0,1.0,0.0,1.0,
         0.0,0.0,1.0,0.0,
         0.0,0.0,0.0,1.0))
-    # Declared slack stays at the slave vertices: upstream's copyMesh places
-    # interior slave nodes at affine(master) while endpoints keep their model
-    # coordinates, so a relation inconsistent within its declared tolerance
-    # still meshes (Gmsh logs the transform error as Info and continues).
+    # Gmsh 4.15.2 projects all copies onto the slave curve. Here the shear
+    # displaces every point except y=0, but x must remain exactly 1.
     inconsistent_mesh=mesh_model_surface(inconsistent,1)
     @test validate(inconsistent_mesh).ok
     inconsistent_mapping=model_periodic_nodes(
@@ -540,8 +592,17 @@ end
                     inconsistent_mesh.coords[:,master] .+ [1.0,0.0,0.0])))
         for (slave,master) in zip(inconsistent_mapping.slave_nodes,
                                   inconsistent_mapping.master_nodes)]
-    @test count(>(1e-15),inconsistent_offsets)==1
+    @test all(==(1.0),inconsistent_mesh.coords[1,inconsistent_mapping.slave_nodes])
+    @test count(>(1e-15),inconsistent_offsets)==4
+    @test sort(inconsistent_offsets)≈[0.0,2.5e-5,5e-5,7.5e-5,1e-4] atol=1e-15
     @test maximum(inconsistent_offsets)<=1e-3
+    projected=model_to_mixed(inconsistent,inconsistent_mesh,1)
+    @test validate(projected).ok
+    @test projected.coords==inconsistent_mesh.coords
+    shear=only(l for l in projected.periodic_links if l.dim==1 && l.slave_entity==2)
+    @test shear.affine==inconsistent_mapping.affine
+    @test shear.slave_nodes==inconsistent_mapping.slave_nodes
+    @test shear.master_nodes==inconsistent_mapping.master_nodes
 
     identity=(1.0,0.0,0.0,0.0,
               0.0,1.0,0.0,0.0,
@@ -688,7 +749,26 @@ end
                       node(cylgeo.mesh,cylgeo.mesh.tets[3,t]),
                       node(cylgeo.mesh,cylgeo.mesh.tets[4,t]))
            for t in 1:ntets(cylgeo.mesh))
-    @test CG≈0.5*24*sin(2π/24)*2 atol=1e-12
+    # The OCC factory grades the rims by model size (19 segments each
+    # in Gmsh 4.15.2). The barrel has additional nodes on the cylinder
+    # between the caps, so the mesh volume depends on its triangulation.
+    cm=cylgeo.mesh
+    @test Tessella.Model.model_bounding_box(cylgeo.model,3,1)==
+          (-1.0,-1.0,0.0,1.0,1.0,2.0)
+    for z in (0.0,2.0)
+        on_cap(i)=abs(cm.coords[3,i]-z)<=1e-12
+        @test count(edge->all(on_cap,edge),eachcol(cm.segs))==19
+        cap_area=sum(Tessella.MeshTypes.triangle_area(
+                         node(cm,a),node(cm,b),node(cm,c))
+                     for (a,b,c) in eachcol(cm.tris) if all(on_cap,(a,b,c)))
+        @test cap_area≈0.5*19*sin(2π/19) atol=1e-12
+    end
+    # Independently integrate the emitted shell by joining every triangle
+    # to the center. This catches gaps or overlapping tetrahedra.
+    shell_volume=sum(tet_volume((0.0,0.0,1.0),node(cm,a),node(cm,b),node(cm,c))
+                     for (a,b,c) in eachcol(cm.tris))
+    @test CG≈shell_volume atol=1e-12
+    @test 19*sin(2π/19)<CG<2π
 
     boolgeo=mktemp() do path,io
         write(io, """
@@ -829,10 +909,17 @@ end
     embed!(emb,0,[5],2,1)
     emesh=mesh_model_surface(emb,1)
     @test validate(emesh).ok
+    # Gmsh 4.15.2 also produces 16 triangles with the same connectivity
+    # up to a half turn of the square. The native node order fixes the SHA.
+    @test (nnodes(emesh),ntris(emesh))==(13,16)
     @test mesh_crc(emesh).sha==
-          "b395a6354b06674f09ecf4cd464cbb736ca94c61f98a58e8eaae99faf4bdbd55"
-    @test any(i->hypot(emesh.coords[1,i]-0.5,emesh.coords[2,i]-0.5,emesh.coords[3,i])<=1e-12,
-              1:nnodes(emesh))
+          "3cd4d59bfba6a05ea54109c39231ed3dee71f20ba4a7baf46c214566fba89fa3"
+    center=only(i for i in 1:nnodes(emesh) if node(emesh,i)==(0.5,0.5,0.0))
+    @test count(==(center),emesh.tris)==6
+    for x in (0.25,0.75), y in (0.25,0.75)
+        @test count(i->hypot(emesh.coords[1,i]-x,emesh.coords[2,i]-y,
+                             emesh.coords[3,i])<=1e-10,1:nnodes(emesh))==1
+    end
     earea=sum(abs((node(emesh,emesh.tris[2,t])[1]-node(emesh,emesh.tris[1,t])[1])*
                   (node(emesh,emesh.tris[3,t])[2]-node(emesh,emesh.tris[1,t])[2])-
                   (node(emesh,emesh.tris[3,t])[1]-node(emesh,emesh.tris[1,t])[1])*

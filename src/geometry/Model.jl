@@ -4728,14 +4728,10 @@ function _model_projection_periodic_links(m::GeoModel,mesh,point_nodes,
                 1,constraint.slave_entity,constraint.master_entity,
                 Int32[],Int32[];affine=constraint.affine))
         else
-            # Endpoint nodes keep the slave vertex's own coordinates, so
-            # exactness is verified on the interior pairs only — the same
-            # filtering `_snap_surface_periodic` snaps with.
-            interior=_model_periodic_snap_mapping(m,mesh,constraint)
-            _model_mapping_matches(
-                m,mesh,constraint,interior,caller;exact=true) ||
-                throw(ArgumentError(
-                    "$caller: periodic Curve[$(constraint.slave_entity)] nodes are not exactly snapped"))
+            # Native copies evaluate on the slave curve. Certify the same
+            # ordered pairs and affine residual as `model_periodic_nodes`,
+            # retaining the producer's coordinates for serialization.
+            _model_mapping_matches(m,mesh,constraint,mapping,caller;exact=false)
             push!(curve_links,MixedPeriodicLink(
                 1,constraint.slave_entity,constraint.master_entity,
                 mapping.slave_nodes,mapping.master_nodes;
@@ -4750,6 +4746,16 @@ function _model_projection_periodic_links(m::GeoModel,mesh,point_nodes,
         haskey(point_nodes,slave_point) && haskey(point_nodes,master_point) ||
             throw(ErrorException(
                 "$caller: periodic endpoint is absent from the surface projection"))
+        # The transform's tolerance applies between paired vertices. Each
+        # endpoint must still coincide with its own CAD Point to roundoff.
+        for point in (slave_point,master_point)
+            node=point_nodes[point]
+            actual=(mesh.coords[1,node],mesh.coords[2,node],mesh.coords[3,node])
+            expected=m.points[point]
+            _model_point_distance(actual,expected)<=128eps(Float64)*max(1.0,hypot(expected...)) ||
+                throw(ArgumentError(
+                    "$caller: periodic endpoint node $node is displaced from Point[$point]"))
+        end
         push!(links,MixedPeriodicLink(
             0,slave_point,master_point,
             Int32[point_nodes[slave_point]],Int32[point_nodes[master_point]];
@@ -4914,11 +4920,13 @@ written with [`Tessella.Elements.write_mixed_msh`](@ref) without dropping the
 supported metadata. MSH4 retains every physical membership and Gmsh's
 curve-in-surface relation. Gmsh 4.15.2 does not serialize Point-In-Surface as an
 entity relation, but the classified point node and point element are retained.
-MSH2 retains the lowest physical tag as its single legacy element membership.
+Default MSH2 output emits one record per distinct physical membership.
 
 `mesh` must be a validated, segment-free triangle mesh whose boundary and
 embedded chains represent the selected [`mesh_model_surface`](@ref) geometry.
-Stored periodic curves, whether boundary or embedded, must already be exactly snapped.
+Stored periodic curves must have matching parameter chains and satisfy the
+same affine tolerance as [`model_periodic_nodes`](@ref). Endpoints stay on
+their own model vertices.
 Periodic endpoint relations are emitted as a deterministic spanning forest when
 curve directions share corners, satisfying the MSH one-master-per-slave entity
 constraint while retaining every curve link.
@@ -5861,8 +5869,19 @@ function _model_surface_plane(m::GeoModel,surface::Int,caller::AbstractString;
     v=(third[1]-anchor[1],third[2]-anchor[2],third[3]-anchor[3])
     normal=(u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],u[1]*v[2]-u[2]*v[1])
     k=axes==(1,2) ? 3 : axes==(1,3) ? 2 : 1
+    magnitude=sqrt(normal[1]^2+normal[2]^2+normal[3]^2)
+    if !(0<magnitude<Inf) || iszero(normal[k])
+        # The exact projection proved this component nonzero. Recover its
+        # direction when forming or squaring the cross product lost it.
+        a=Rational{BigInt}.(anchor)
+        x=Rational{BigInt}.(second).-a
+        y=Rational{BigInt}.(third).-a
+        n=(x[2]*y[3]-x[3]*y[2],x[3]*y[1]-x[1]*y[3],x[1]*y[2]-x[2]*y[1])
+        normal=Float64.(n./maximum(abs,n))
+        magnitude=hypot(normal...)
+    end
     return (axes=axes,k=k,anchor=anchor,normal=normal,
-            norm=sqrt(normal[1]^2+normal[2]^2+normal[3]^2))
+            norm=magnitude)
 end
 
 # `GFace::computeMeanPlane`'s planar fast path (GFace.cpp 569-631) — the
@@ -6020,20 +6039,25 @@ function _model_surface_projection(
     # boundaries still fail at any meaningful offset. Keep exactly constant
     # components fixed: rounding their common value can translate a plane
     # at large coordinate offsets.
-    source_coordinates=coordinates
-    constant_axes=ntuple(axis->all(point->point[axis]==source_coordinates[1][axis],
-                                  source_coordinates),3)
+    # An exactly axis-aligned plane needs no noise removal. Rounding the
+    # other two coordinates can erase the only nonzero projected area.
+    any(axis->all(p->p[axis]==coordinates[1][axis],coordinates),1:3) &&
+        return _model_surface_projection_basis(
+            coordinates,point_tags,surface,caller)
     # Snapping to 15 significant digits removes OCC evaluation noise, but far
     # from the origin (|x| near 2^51) it merges distinct representable
     # coordinates; an axis the snap would merge keeps its exact values.
     merges=ntuple(3) do axis
-        constant_axes[axis] && return false
-        length(unique(c[axis] for c in source_coordinates))!=
-            length(unique(_model_occ_snap_coord(c[axis]) for c in source_coordinates))
+        length(unique(c[axis] for c in coordinates))!=
+            length(unique(_model_occ_snap_coord(c[axis]) for c in coordinates))
     end
-    coordinates=NTuple{3,Float64}[
-        ntuple(axis->(constant_axes[axis] || merges[axis]) ? c[axis] : _model_occ_snap_coord(c[axis]),3)
-        for c in source_coordinates]
+    snapped=NTuple{3,Float64}[
+        ntuple(axis->merges[axis] ? c[axis] : _model_occ_snap_coord(c[axis]),3)
+        for c in coordinates]
+    return _model_surface_projection_basis(snapped,point_tags,surface,caller,coordinates)
+end
+
+function _model_surface_projection_basis(coordinates,point_tags,surface,caller,original=nothing)
     anchor=coordinates[1]
     # The second plane point must be geometrically distinct from the anchor:
     # an evaluated rim sample of a closed circle edge lands a few ulps off
@@ -6046,9 +6070,10 @@ function _model_surface_projection(
         spread=max(spread,abs(coordinate[1]-anchor[1]),
                    abs(coordinate[2]-anchor[2]),abs(coordinate[3]-anchor[3]))
     end
+    threshold=isfinite(spread) ? 1e-9*spread : 0.0
     second_index=findfirst(@view coordinates[2:end]) do point
         max(abs(point[1]-anchor[1]),abs(point[2]-anchor[2]),
-            abs(point[3]-anchor[3]))>1e-9*spread
+            abs(point[3]-anchor[3]))>threshold
     end
     second_index===nothing && throw(ArgumentError(
         "$caller: Surface[$surface] has only one distinct coordinate"))
@@ -6084,8 +6109,11 @@ function _model_surface_projection(
             plane_third=candidate
         end
     end
-    projection===nothing && throw(ArgumentError(
-        "$caller: Surface[$surface] points are collinear"))
+    if projection===nothing
+        original===nothing || return _model_surface_projection_basis(
+            original,point_tags,surface,caller)
+        throw(ArgumentError("$caller: Surface[$surface] points are collinear"))
+    end
     third=plane_third::NTuple{3,Float64}
     # The exact predicate certifies dyadically coplanar input. A plane that
     # went through a rotation, an oblique axis or a trigonometric sector
@@ -10320,11 +10348,10 @@ curves. Point characteristic lengths are linearly interpolated over the
 deterministic initial constrained triangulation and drive refinement. Coincident
 PSLG inputs use the smaller constraint. Stored
 straight or curved periodic relations synchronize boundary or embedded curve subdivisions
-across each dependency graph, including cycles. Bounded remeshing precedes
-topology-ordered affine
-snapping, so a curve may be both a slave and a downstream master. The returned
-triangle mesh is validated before it is returned. Relations meeting at a corner
-must produce the same exact snapped coordinate. A slave surface copies its
+across each dependency graph, including cycles. Bounded remeshing propagates
+new subdivisions to linked curves. Native copies keep their evaluated CAD
+coordinates and satisfy the affine tolerance of [`model_periodic_nodes`](@ref).
+The triangle mesh is validated before it is returned. A slave surface copies its
 master's mesh; a cyclic surface dependency is rejected explicitly rather than
 recursing.
 """
