@@ -205,25 +205,6 @@ end
     return 4
 end
 
-# Vertex ownership for order-one H1 spaces, which attach to the reference
-# family rather than to the input type's Lagrange order: every fixed
-# Quadrangle type owns 4 vertex functions, every Hexahedron type 8, and every
-# Prism type 6, matching Gmsh 4.15.2's key counts.
-@inline function _h1_vertex_count(family::Symbol)
-    family===:pnt && return 1
-    family===:lin && return 2
-    family===:tri && return 3
-    (family===:tet || family===:qua) && return 4
-    family===:hex && return 8
-    return 6 # :pri
-end
-
-@inline function _edge_count(element_type::Int)
-    element_type==1 && return 1
-    element_type==2 && return 3
-    return 6
-end
-
 @inline function _orientation_count(family::Symbol)
     family===:pnt && return 1
     family===:lin && return 2

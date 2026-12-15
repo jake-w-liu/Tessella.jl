@@ -1360,7 +1360,6 @@ function parse_matheval(expr::AbstractString)
     return _me_compile(node)
 end
 
-function _me_accept!(L,t); L.tok===t || return false; _me_lex!(L); true; end
 function _me_expect!(L,t)
     L.tok===t || throw(ArgumentError("MathEval: expected $t, got $(L.tok)"))
     _me_lex!(L)
@@ -7230,12 +7229,4 @@ function field_value(field::ExternalProcessField,x,y,z)::Float64
     finally
         unlock(field.lock)
     end
-end
-
-# ── .geo builders for the remaining kinds ─────────────────────────────────────
-
-function _geo_math_fields(spec,built)
-    # MathEval F<tag> references are resolved from already-built fields; the
-    # caller must build dependencies first (the graph walker does that).
-    return Dict{Int,AbstractField}(built)
 end

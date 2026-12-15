@@ -246,24 +246,6 @@ function _msh_uid_ancillary(section::MshUIDDataSection;binary::Bool=false)
                                _MshUIDContext(section.logical_extent))
 end
 
-function _msh_uid_recombine_payload(mesh::MixedMesh;node_tags,element_tags)
-    ancillary=MshAncillarySection[]
-    for section in mesh.ancillary_sections
-        if section.uid_context!==nothing || !(section.name in ("NodeData","ElementData","ElementNodeData"))
-            push!(ancillary,section);continue
-        end
-        initial=section.name=="NodeData" ? length(node_tags) : length(element_tags)
-        uid=_msh_uid_decode(section;initial)
-        push!(ancillary,_msh_uid_ancillary(uid;binary=section.binary))
-    end
-    for section in mesh.data_sections
-        initial=section.name=="NodeData" ? length(node_tags) : length(element_tags)
-        uid=_msh_uid_from_dense(section;node_tags,element_tags,initial)
-        push!(ancillary,_msh_uid_ancillary(uid))
-    end
-    return ancillary
-end
-
 function _msh_uid_numbered_payload(mesh::MixedMesh,node_mapping,element_mapping;kind=nothing)
     kind in (nothing,:node,:element) || throw(ArgumentError(
         "MSH UID data: numbering kind must be node or element"))
