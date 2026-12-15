@@ -3,6 +3,36 @@ using Test, Tessella
 const A=Tessella.API
 const M=Tessella.Model
 
+@testset "Rational patch across repeated knots" begin
+    U=[0.,0.,0.,0.,0.25,0.5,0.5,0.8,1.,1.,1.,1.]
+    V=[0.,0.,0.,0.4,1.,1.,1.]
+    points=[(i/8,j/4,sin(i+j)) for i in 1:8,j in 1:4]
+    weights=[1+i*j/32 for i in 1:8,j in 1:4]
+    surface=Tessella.NURBS.NURBSSurface(3,2,U,V,points,weights)
+    patch=M._ModelNURBSSurface(:bspline,surface)
+    geometry=(patch=patch,)
+    scratch=M._model_nurbs_scratch(patch)
+    @test length(scratch[1])==surface.degree_u+1
+    for (u,v) in ((0.,0.),(0.25,0.2),(prevfloat(0.5),0.4),(0.5,0.4),
+                  (nextfloat(0.5),0.7),(0.92,0.83),(1.,1.))
+        expected=Tessella.NURBS.nurbs_eval(surface,u,v)
+        d2=M._model_nurbs_patch_d2(patch,u,v)
+        @test all(isapprox.(d2[1],expected;atol=1e-14))
+        @test M._occ_quadrature_d1(geometry,u,v,scratch)===d2[1:3]
+        # Compare each derivative net to evaluation of every row, including
+        # the rows outside the active knot span.
+        for (slot,(a,b)) in enumerate(((0,0),(1,0),(0,1),(2,0),(0,2),(1,1)))
+            rows=[M._model_nurbs_deboor_h(row,2-b,V[1+b:end-b],v)
+                  for row in eachrow(patch.nets[slot])]
+            @test M._model_nurbs_homogeneous(patch,slot,u,v)===
+                M._model_nurbs_deboor_h(rows,3-a,U[1+a:end-a],u)
+        end
+    end
+    if Base.JLOptions().compile_enabled==1
+        @test (@allocated M._occ_quadrature_d1(geometry,0.63,0.47,scratch))<=128
+    end
+end
+
 # `occ.add_bspline_surface` and `occ.add_bezier_surface` build an untrimmed
 # patch whose four edges are iso-parameter lines. The face record carried no
 # pcurves for them, so the mesher did not recognise a curved OCC face, sent it

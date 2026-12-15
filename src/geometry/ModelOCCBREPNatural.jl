@@ -74,10 +74,16 @@ function _occ_natural_measure_panels(g,axis)
     return collect(zip(cuts[1:end-1],cuts[2:end]))
 end
 
+# Reuse the same two de Boor buffers across all quadrature nodes, including
+# the second pass for centered moments. Each integral owns its workspace.
+@inline _occ_quadrature_d1(g,u,v,::Nothing)=_occ_surface_d1(g,u,v)
+@inline _occ_quadrature_d1(g,u,v,scratch)=_model_nurbs_surface_d1(g,u,v,scratch)
+
 function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
         centered=false,center=nothing)
     length(upanels)<=div(65536,max(1,length(vpanels))) || throw(ArgumentError(
         "OCC natural face: quadrature capacity exceeded"))
+    scratch=_model_nurbs_surface(g) ? _model_nurbs_scratch(g.patch) : nothing
     area=0.0;first=(0.0,0.0,0.0);second=zeros(3,3)
     volume=0.0;div_first=(0.0,0.0,0.0);div_second=zeros(3,3)
     absolute_first=(0.0,0.0,0.0);absolute_second=zeros(3,3)
@@ -87,7 +93,7 @@ function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
         hu=ub/2-ua/2;mu=ua/2+ub/2;hv=vb/2-va/2;mv=va/2+vb/2
         for i in eachindex(nodes),si in (-1,1),j in eachindex(nodes),sj in (-1,1)
             u=mu+si*hu*nodes[i];v=mv+sj*hv*nodes[j]
-            p,du,dv=_occ_surface_d1(g,u,v)
+            p,du,dv=_occ_quadrature_d1(g,u,v,scratch)
             normal=_occ_cross(du,dv)
             weight=weights[i]*weights[j]*hu*hv
             wa=weight*_occ_modulus(normal);rn=weight*_dot3(p,normal)
@@ -118,7 +124,7 @@ function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
             hu=ub/2-ua/2;mu=ua/2+ub/2;hv=vb/2-va/2;mv=va/2+vb/2
             for i in eachindex(nodes),si in (-1,1),j in eachindex(nodes),sj in (-1,1)
                 u=mu+si*hu*nodes[i];v=mv+sj*hv*nodes[j]
-                p,du,dv=_occ_surface_d1(g,u,v)
+                p,du,dv=_occ_quadrature_d1(g,u,v,scratch)
                 weight=weights[i]*weights[j]*hu*hv
                 normal=_occ_cross(du,dv)
                 d=_occ3_sub(p,c);wa=weight*_occ_modulus(normal)

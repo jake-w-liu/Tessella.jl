@@ -39,12 +39,7 @@ function _ModelNURBSSurface(family,surface::NURBS.NURBSSurface)
     return _ModelNURBSSurface(family,surface,(net,du,dv,duu,dvv,duv))
 end
 
-# De Boor's algorithm on homogeneous points, in a buffer the caller owns
-# (`degree+1` entries are used). `knots` may be a view: the derivative nets
-# use the knot vector with its ends trimmed.
-function _model_nurbs_deboor_h!(buffer::Vector{NTuple{4,Float64}},points,degree::Int,
-                                knots::AbstractVector{Float64},u::Float64)
-    count=length(points)
+@inline function _model_nurbs_span(knots,degree,count,u)
     span=clamp(searchsortedlast(knots,u)-1,degree,count-1)
     # A periodic spline's active upper endpoint can precede repeated knots
     # in its cyclic extension. Evaluate its last nonzero span, including a
@@ -52,6 +47,14 @@ function _model_nurbs_deboor_h!(buffer::Vector{NTuple{4,Float64}},points,degree:
     while span>degree && knots[span+1]==knots[span+2]
         span-=1
     end
+    return span
+end
+
+# De Boor's algorithm on homogeneous points. The caller supplies the active
+# span so all rows of a tensor patch share one knot search per direction.
+function _model_nurbs_deboor_h!(buffer::Vector{NTuple{4,Float64}},points,degree::Int,
+                                knots::AbstractVector{Float64},u::Float64,
+                                span::Int=_model_nurbs_span(knots,degree,length(points),u))
     @inbounds for j in 0:degree
         buffer[j+1]=points[span-degree+j+1]
     end
@@ -73,12 +76,10 @@ function _model_nurbs_deboor_h(points,degree,knots,u)
         points,Int(degree),knots,Float64(u))
 end
 
-# Scratch for one evaluation of a patch: the column of row results and one
-# de Boor buffer.
+# Only degree_u+1 rows contribute, regardless of the number of knot spans.
 function _model_nurbs_scratch(patch::_ModelNURBSSurface)
     surface=patch.surface
-    net=patch.nets[1]::Matrix{NTuple{4,Float64}}
-    return (Vector{NTuple{4,Float64}}(undef,size(net,1)),
+    return (Vector{NTuple{4,Float64}}(undef,surface.degree_u+1),
             Vector{NTuple{4,Float64}}(undef,max(surface.degree_u,surface.degree_v)+1))
 end
 
@@ -92,13 +93,15 @@ function _model_nurbs_homogeneous(patch::_ModelNURBSSurface,slot::Int,u::Float64
     surface=patch.surface
     U=@view surface.knots_u[1+ou:end-ou]
     V=@view surface.knots_v[1+ov:end-ov]
-    rows=size(net,1)
-    for i in 1:rows
-        columns[i]=_model_nurbs_deboor_h!(buffer,@view(net[i,:]),
-            surface.degree_v-ov,V,v)
+    pu,pv=surface.degree_u-ou,surface.degree_v-ov
+    su=_model_nurbs_span(U,pu,size(net,1),u)
+    sv=_model_nurbs_span(V,pv,size(net,2),v)
+    for i in 1:pu+1
+        columns[i]=_model_nurbs_deboor_h!(buffer,@view(net[su-pu+i,:]),pv,V,v,sv)
     end
-    return _model_nurbs_deboor_h!(buffer,@view(columns[1:rows]),
-        surface.degree_u-ou,U,u)
+    # Shift the knots with the active rows. This also handles evaluation
+    # just outside a clamped end and the final span of a periodic patch.
+    return _model_nurbs_deboor_h!(buffer,columns,pu,@view(U[su-pu+1:su+pu+2]),u,pu)
 end
 
 function _model_nurbs_homogeneous(patch,slot,u,v)
@@ -195,9 +198,9 @@ _model_nurbs_patch_d2(patch::_ModelNURBSSurface,u,v)=
     _model_nurbs_patch_d2(patch,Float64(u),Float64(v))
 
 # The first three results of `_model_nurbs_patch_d2`, from three nets.
-function _model_nurbs_patch_d1(patch::_ModelNURBSSurface,u::Float64,v::Float64)
+function _model_nurbs_patch_d1(patch::_ModelNURBSSurface,u::Float64,v::Float64,scratch)
     u,v=_model_nurbs_closed_parameters(patch,u,v)
-    columns,buffer=_model_nurbs_scratch(patch)
+    columns,buffer=scratch
     h=_model_nurbs_homogeneous(patch,1,u,v,columns,buffer)
     hu=_model_nurbs_homogeneous(patch,2,u,v,columns,buffer)
     hv=_model_nurbs_homogeneous(patch,3,u,v,columns,buffer)
@@ -248,11 +251,11 @@ end
 
 # `(point, du, dv)` of a NURBS record: `_model_nurbs_surface_d2` without the
 # three second-derivative nets.
-function _model_nurbs_surface_d1(g,u,v)
+function _model_nurbs_surface_d1(g,u,v,scratch=_model_nurbs_scratch(g.patch))
     _model_nurbs_reparametrized(g) ||
-        return _model_nurbs_patch_d1(g.patch,Float64(u),Float64(v))
+        return _model_nurbs_patch_d1(g.patch,Float64(u),Float64(v),scratch)
     su,dsu,_,sv,dsv,_=_model_nurbs_reparam(g,u,v)
-    point,du,dv=_model_nurbs_patch_d1(g.patch,Float64(su),Float64(sv))
+    point,du,dv=_model_nurbs_patch_d1(g.patch,Float64(su),Float64(sv),scratch)
     return point,(du[1]*dsu,du[2]*dsu,du[3]*dsu),(dv[1]*dsv,dv[2]*dsv,dv[3]*dsv)
 end
 
