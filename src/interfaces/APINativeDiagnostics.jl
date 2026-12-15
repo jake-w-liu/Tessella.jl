@@ -70,6 +70,14 @@ function _native_logger_get()
     end
 end
 
+function _native_logger_write(message::AbstractString,level::AbstractString)
+    return lock(STATE_LOCK) do
+        _model_locked()
+        level=="error" && return _native_mesh_input_error_locked(String(message))
+        _native_diagnostic_emit_locked(level=="warning" ? :warning : :info,message)
+    end
+end
+
 function _native_diagnostic_cpu_time()
     if Sys.iswindows()
         creation=Ref{UInt64}(0);exit_time=Ref{UInt64}(0)

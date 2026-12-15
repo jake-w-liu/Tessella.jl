@@ -872,6 +872,9 @@ include("APINativeDiagnostics.jl")
 """Diagnostics from the native mesh/query Msg paths implemented by this API."""
 module logger
 using ..API: _native_mesh_last_error,_native_logger_start,_native_logger_stop,_native_logger_get
+using ..API: _native_logger_write
+"""Emit a session diagnostic. The `"error"` level honors General.AbortOnError."""
+write(message,level="info")=_native_logger_write(message,level)
 get_last_error()=_native_mesh_last_error()
 start()=_native_logger_start()
 stop()=_native_logger_stop()
@@ -1064,7 +1067,7 @@ function _model_add(name)
     end
 end
 
-function _model_remove()
+function _model_remove(;keep_empty=false)
     return lock(STATE_LOCK) do
         _model_locked()
         index=_current_slot_index_locked()
@@ -1072,6 +1075,7 @@ function _model_remove()
             "API.model.remove: the current model is not in the model list"))
         _native_lookup_remove_slot_locked!(MODEL_SLOTS[index])
         deleteat!(MODEL_SLOTS,index)
+        keep_empty && isempty(MODEL_SLOTS) && push!(MODEL_SLOTS,_new_slot(""))
         if isempty(MODEL_SLOTS)
             _slot_clear_globals_locked!()
         else
@@ -10245,7 +10249,7 @@ function _view_add_list_data(tag,data_type,num_ele,data)
     end
 end
 
-function _view_get_list_data(tag,return_adaptive=false)
+function _view_get_list_data(tag,return_adaptive=false;with_counts=false)
     caller="API.view.get_list_data"
     _mesh_query_bool(return_adaptive,caller,"returnAdaptive")
     return lock(STATE_LOCK) do
@@ -10257,8 +10261,13 @@ function _view_get_list_data(tag,return_adaptive=false)
             throw(ArgumentError(message))
         end
         types=copy(view.list_types)
-        data=[copy(view.list_data[type_key])
-              for type_key in view.list_types]
+        if with_counts
+            # Gmsh returns the fixed P, L, T, ... table, independent of insertion order.
+            filter!(key->view.list_counts[key]>0,types)
+            sort!(types;by=key->something(findfirst(==(first(key,2)),_LIST_IMPORT_TYPE_ORDER),typemax(Int)))
+        end
+        data=[copy(view.list_data[type_key]) for type_key in types]
+        with_counts && return types,Int32[view.list_counts[key] for key in types],data
         return types,data
     end
 end
@@ -10330,6 +10339,8 @@ function _view_add_model_data(tag,step,model_name,data_type,tags,data,
         view.model_kind=String(data_type)
         view.list_types=list_types;view.list_counts=list_counts
         view.list_data=list_data;view.list_time=list_time
+        empty!(view.list_string_types);empty!(view.list_strings)
+        empty!(view.list_string_coords);empty!(view.list_string_counts)
         storage.reset && _native_diagnostic_emit_locked(:warning,"Changing type of view to '$(String(data_type))'")
         warning===nothing || _native_diagnostic_emit_locked(:warning,warning)
         return nothing
@@ -10367,27 +10378,47 @@ function _view_get_model_data(tag,step)
     end
 end
 
-function _view_get_model_data_full(tag,step)
+function _view_get_model_data_full(tag,step;homogeneous=false)
     caller="API.view.get_model_data_full"
     step_value=_mesh_query_integer(step,caller,"step")
     return lock(STATE_LOCK) do
         view=_session_view_data(tag,caller)
-        keys_at_step=sort!([key for key in keys(view.model_data) if key[1]==step_value])
-        if isempty(keys_at_step)
-            # Same diagnostics as the flat accessor.
-            _view_get_model_data(tag,step)
-            return ("",UInt64[],Vector{Float64}[],0.0,0)
+        key=(Int(step_value),view.model_kind)
+        if !haskey(view.model_data,key)
+            range=_native_view_step_range(view.model_step_ranges,Int(step_value))
+            if range===nothing || view.model_kind===nothing
+                # Use the same diagnostic as the flat accessor for a missing step.
+                _view_get_model_data(tag,step)
+            end
+            empty_data=homogeneous ? Float64[] : Vector{Float64}[]
+            return (view.model_kind,UInt64[],empty_data,0.0,range.components)
         end
-        key=first(keys_at_step)
         tags,values,components=view.model_data[key]
         context=get(view.model_contexts,key,nothing)
+        time=context===nothing ? 0.0 : Float64(context.time)
         counts=context===nothing ? fill(components,length(tags)) : context.counts
+        if homogeneous
+            # Mixed ElementNodeData rows are zero-padded to the longest row.
+            width=maximum(counts;init=0)
+            n=Base.checked_mul(Int(width),length(tags))
+            if n==length(values)
+                flat=copy(values)
+            else
+                flat=zeros(Float64,n)
+                offset=1
+                for index in eachindex(tags)
+                    count=Int(counts[index])
+                    copyto!(flat,1+(index-1)*width,values,offset,count)
+                    offset+=count
+                end
+            end
+            return (key[2],copy(tags),flat,time,Int(components))
+        end
         data=Vector{Vector{Float64}}(undef,length(tags));offset=0
         for index in eachindex(tags)
             width=Int(counts[index])
             data[index]=values[offset+1:offset+width];offset+=width
         end
-        time=context===nothing ? 0.0 : Float64(context.time)
         return (key[2],copy(tags),data,time,Int(components))
     end
 end
@@ -10531,6 +10562,92 @@ function _view_get_list_data_strings(tag,num_ele,dim=-1,return_coord=false)
         NATIVE_LOOKUP_QUERY_ERRORS[]+=1;NATIVE_MSG_LAST_ERROR[]=message
         _native_diagnostic_emit_locked(:error,message)
         throw(ArgumentError(message))
+    end
+end
+
+# SDK text records have one anchor for every sequence of time-step strings.
+# Store the same T2/T3 layout used by the POS reader and writer. The existing
+# API.view.add_list_data_string endpoint instead replaces a whole label block.
+function _view_append_text(tag,coord,data,style)
+    caller="gmsh.view.addListDataString"
+    (coord isa AbstractVector || coord isa Tuple) && length(coord) in (2,3) ||
+        throw(ArgumentError("$caller: expected two or three coordinates"))
+    for entries in (data,style)
+        (entries isa AbstractVector || entries isa Tuple) &&
+            all(s->s isa AbstractString && !occursin('\0',s),entries) ||
+            throw(ArgumentError("$caller: data and style must be lists of strings"))
+    end
+    isempty(data) && throw(ArgumentError("$caller: expected at least one string"))
+    iseven(length(style)) || throw(ArgumentError("Number of string style attributes should be even"))
+    xyz=Float64[_mesh_query_coordinate(x,caller,"coord") for x in coord]
+    key=length(xyz)==2 ? "T2" : "T3"
+    length(xyz)==2 && push!(xyz,0.0)
+    fontsize=isempty(style) ? 0 : 15
+    font=align=0
+    for i in 1:2:length(style)
+        name,value=style[i],style[i+1]
+        if name=="FontSize"
+            fontsize=something(tryparse(Int,value),0)
+        elseif name=="Font"
+            font=something(findfirst(==(value),IO._GEO_FONT_NAMES),5)-1
+        elseif name=="Align"
+            align=get(IO._GEO_FONT_ALIGNS,value,0)
+        end
+    end
+    push!(xyz,Float64((align<<16)|(font<<8)|fontsize))
+    text=join(data,'\0')
+    return lock(STATE_LOCK) do
+        view=_session_view_data(tag,caller)
+        if view.model_kind!==nothing
+            empty!(view.model_data);empty!(view.model_contexts)
+            empty!(view.model_step_ranges);view.model_kind=nothing
+            view.numbers["NbTimeStep"]=0.0
+        end
+        count=get(view.list_string_counts,key,0)
+        if !haskey(view.list_strings,key)
+            push!(view.list_string_types,key)
+            view.list_strings[key]=String[]
+            view.list_string_coords[key]=Float64[]
+        end
+        coords=view.list_string_coords[key]
+        if count>0 && length(coords)==3count
+            # Legacy label blocks omit the style slot.
+            resize!(coords,4count)
+            for i in count:-1:1
+                copyto!(coords,4i-3,coords,3i-2,3)
+                coords[4i]=0.0
+            end
+        end
+        push!(view.list_strings[key],text)
+        append!(coords,xyz)
+        view.list_string_counts[key]=count+1
+        if isempty(view.list_types)
+            view.numbers["NbTimeStep"]=max(get(view.numbers,"NbTimeStep",0.0),length(data))
+        end
+        return nothing
+    end
+end
+
+function _view_get_text(tag,dim)
+    caller="gmsh.view.getListDataStrings"
+    d=_mesh_query_integer(dim,caller,"dim")
+    return lock(STATE_LOCK) do
+        view=_session_view_data(tag,caller)
+        key="T$d"
+        count=get(view.list_string_counts,key,0)
+        d in (2,3) && count>0 || return (Float64[],String[],String[])
+        # Gmsh 4.15.2 exports the first anchor once per step, then the
+        # labels of every record in record-major order. Styles are empty.
+        steps=max(1,_view_data_steps(view))
+        coords=repeat(view.list_string_coords[key][1:d],steps)
+        data=String[]
+        for text in view.list_strings[key]
+            labels=split(text,'\0')
+            for step in 1:steps
+                push!(data,labels[step<=length(labels) ? step : 1])
+            end
+        end
+        return coords,data,fill("",length(data))
     end
 end
 
@@ -12897,6 +13014,8 @@ add_homogeneous_model_data(tag,step,model_name,data_type,tags,data,
 to rows owned by `modelName`."""
 get_homogeneous_model_data(tag,step,model_name)=
     _view_get_homogeneous_model_data(tag,step,model_name)
+"""Return Gmsh's five model-data fields with flat, uniformly padded rows."""
+get_homogeneous_model_data(tag,step)=_view_get_model_data_full(tag,step;homogeneous=true)
 """Sample model view `tag` at step 0 on `modelName`, using its complete
 geometry and nodal basis. Returns the component vector."""
 probe(model_name::AbstractString,tag,x,y,z)=_view_probe(model_name,tag,x,y,z)

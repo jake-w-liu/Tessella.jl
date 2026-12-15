@@ -439,6 +439,7 @@ end
         "meshing/netgen_optimize_test.jl",
         "interfaces/api_occ_face_builder_order_test.jl",
         "interfaces/ascent_gmsh_parity_test.jl",
+        "interfaces/gmsh_names_test.jl",
         "geometry/occ_fillet_corner_test.jl",
         "meshing/gmsh_meshadapt_curve_grading_test.jl",
         "geometry/occ_loft_circle_sections_test.jl",

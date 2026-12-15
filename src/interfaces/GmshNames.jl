@@ -1,6 +1,5 @@
-# Generated from Gmsh 4.15.2's api/gmsh.jl: every function there that
-# Tessella.API implements, under Gmsh's module path and camelCase name, plus
-# Gmsh's snake_case alias. Arguments and results pass through unchanged.
+# Gmsh 4.15.2 names and argument order for the supported Tessella.API operations.
+# Keep the adapters here when the two interfaces use different conventions.
 """
     Tessella.gmsh
 
@@ -9,8 +8,8 @@ Gmsh 4.15.2's Julia API layout over [`Tessella.API`](@ref): `gmsh.initialize`,
 `gmsh.model.mesh.*` (Tessella's `API.mesh`), `gmsh.model.mesh.field.*`,
 `gmsh.model.geo.*`, `gmsh.model.occ.*`, `gmsh.view.*`, `gmsh.plugin.*`,
 `gmsh.logger.*`, ... with Gmsh's camelCase names (`getNodes`) and their
-snake_case aliases (`get_nodes`). A function Gmsh has and Tessella does not
-implement is absent rather than stubbed. Code written against Gmsh's Julia
+snake_case aliases (`get_nodes`). Support is limited to Tessella's implemented
+operations and options. Code written against Gmsh's Julia
 module, such as GridapGmsh's `GmshDiscreteModel(gmsh::Module)`, can be given
 this module instead.
 """
@@ -28,16 +27,18 @@ module gmsh
     """
         initialize(argv=String[], readConfigFiles=true, run=false; interruptible=true)
 
-    Gmsh's `gmsh.initialize`: starts a fresh `Tessella.API` session. `argv` is
-    accepted for compatibility (Gmsh's own command-line flags such as `-noenv`
-    have nothing to configure here).
+    Start a session or keep the current session if already initialized.
+    The command-line, configuration and GUI arguments are accepted for
+    compatibility. Tessella does not process them through this entry point.
     """
     function initialize(argv=String[], readConfigFiles=true, run=false; interruptible=true)
-        API.initialize()
+        iszero(isInitialized()) && API.initialize()
         return nothing
     end
     """Gmsh's `gmsh.isInitialized`: 1 while a session is active, else 0."""
-    isInitialized()=Int32(API.CURRENT[]===nothing ? 0 : 1)
+    isInitialized()=lock(API.STATE_LOCK) do
+        Int32(API.CURRENT[]!==nothing)
+    end
     const is_initialized = isInitialized
     """Gmsh's `gmsh.finalize`: ends the session."""
     finalize()=API.finalize()
@@ -47,19 +48,18 @@ module gmsh
     clear(args...; kwargs...) = API.clear(args...; kwargs...)
     module option
         import ..API
-        import .._forward
         """Gmsh's `gmsh.option.setNumber(name, value)` on the session option table."""
-    setNumber(name,value)=(API.option(name,value);nothing)
-    const set_number = setNumber
-    """Gmsh's `gmsh.option.getNumber(name)`."""
-    getNumber(name)=API.option(name)
-    const get_number = getNumber
+        setNumber(name,value)=(API.option(name,value);nothing)
+        const set_number = setNumber
+        """Gmsh's `gmsh.option.getNumber(name)`."""
+        getNumber(name)=API.option(name)
+        const get_number = getNumber
     end # module option
     module model
         import ..API
         import .._forward
         add(args...; kwargs...) = API.model.add(args...; kwargs...)
-        remove(args...; kwargs...) = API.model.remove(args...; kwargs...)
+        remove() = API._model_remove(;keep_empty=true)
         list(args...; kwargs...) = API.model.list(args...; kwargs...)
         getCurrent(args...; kwargs...) = API.model.get_current(args...; kwargs...)
         const get_current = getCurrent
@@ -571,17 +571,17 @@ module gmsh
         const add_model_data = addModelData
         addHomogeneousModelData(args...; kwargs...) = API.view.add_homogeneous_model_data(args...; kwargs...)
         const add_homogeneous_model_data = addHomogeneousModelData
-        getModelData(args...; kwargs...) = API.view.get_model_data(args...; kwargs...)
+        getModelData(tag,step) = API.view.get_model_data_full(tag,step)
         const get_model_data = getModelData
         getHomogeneousModelData(args...; kwargs...) = API.view.get_homogeneous_model_data(args...; kwargs...)
         const get_homogeneous_model_data = getHomogeneousModelData
         addListData(args...; kwargs...) = API.view.add_list_data(args...; kwargs...)
         const add_list_data = addListData
-        getListData(args...; kwargs...) = API.view.get_list_data(args...; kwargs...)
+        getListData(tag,returnAdaptive=false) = API._view_get_list_data(tag,returnAdaptive;with_counts=true)
         const get_list_data = getListData
-        addListDataString(args...; kwargs...) = API.view.add_list_data_string(args...; kwargs...)
+        addListDataString(tag,coord,data,style=String[]) = API._view_append_text(tag,coord,data,style)
         const add_list_data_string = addListDataString
-        getListDataStrings(args...; kwargs...) = API.view.get_list_data_strings(args...; kwargs...)
+        getListDataStrings(tag,dim) = API._view_get_text(tag,dim)
         const get_list_data_strings = getListDataStrings
         setInterpolationMatrices(args...; kwargs...) = API.view.set_interpolation_matrices(args...; kwargs...)
         const set_interpolation_matrices = setInterpolationMatrices
@@ -594,13 +594,19 @@ module gmsh
         const set_visibility_per_window = setVisibilityPerWindow
         module option
             import ..API
-            import .._forward
-            """Gmsh's `gmsh.option.setNumber(name, value)` on the session option table."""
-    setNumber(name,value)=(API.option(name,value);nothing)
-    const set_number = setNumber
-    """Gmsh's `gmsh.option.getNumber(name)`."""
-    getNumber(name)=API.option(name)
-    const get_number = getNumber
+            setNumber(tag,name,value) = API.view.set_number(tag,name,value)
+            const set_number = setNumber
+            getNumber(tag,name) = API.view.get_number(tag,name)
+            const get_number = getNumber
+            setString(tag,name,value) = API.view.set_string(tag,name,value)
+            const set_string = setString
+            getString(tag,name) = API.view.get_string(tag,name)
+            const get_string = getString
+            setColor(tag,name,r,g,b,a=255) = API.view.set_color(tag,name,r,g,b,a)
+            const set_color = setColor
+            getColor(tag,name) = API.view.get_color(tag,name)
+            const get_color = getColor
+            copy(refTag,tag) = API.view.copy_options(refTag,tag)
         end # module option
     end # module view
     module plugin
