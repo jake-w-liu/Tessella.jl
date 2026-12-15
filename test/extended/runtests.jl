@@ -10,6 +10,7 @@ using Tessella
     include(joinpath(@__DIR__, "..", "interfaces/api_model_postview_field_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_plugin_model_probe_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_onelab_client_test.jl"))
+    include(joinpath(@__DIR__, "..", "interfaces/api_plugin_boundarylayer_volume_order_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_view_probe_basis_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_view_probe_raw_arithmetic_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_metric_surface_embedded_test.jl"))

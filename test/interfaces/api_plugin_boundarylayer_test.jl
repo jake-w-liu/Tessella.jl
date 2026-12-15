@@ -319,7 +319,9 @@ end
             A.mesh.add_elements_by_type(tag,1,[10+tag],[tag,next])
         end
         A.mesh.add_elements_by_type(2,2,[21,22],[1,2,3,1,3,4])
-        run_layers("1")
+        run_layers("1";surfaces="999")
+        @test length(A.mesh.get_nodes()[1])==4
+        run_layers("1";surfaces="2")
         now=counts()
         @test now[1]==10 && now[2]==2 && now[3]==3
         @test length(A.mesh.get_nodes()[1])==10
@@ -348,7 +350,7 @@ end
             A.mesh.add_elements_by_type(1,1,[100+i],[i+1,j+1])
             A.mesh.add_elements_by_type(2,2,[200+i],[1,i+1,j+1])
         end
-        run_layers("1";thickness=.1,size=.02)
+        run_layers("1";thickness=.1,size=.02,surfaces="2")
         now=counts()
         @test now[1]==8 && now[2]==8 && now[3]==24
         @test length(A.mesh.get_nodes()[1])==33
@@ -357,6 +359,29 @@ end
         @test minimum(A.mesh.get_element_qualities(quad_tags,"minSICN"))>0.
     finally
         A.finalize()
+    end
+end
+
+@testset "BoundaryLayer rebuilds conforming high-order supports" begin
+    for (order,line,triangle,quad,nodes) in ((2,8,9,10,159),(3,26,21,36,340))
+        session() do
+            A.mesh.set_order(order)
+            before=A.mesh.get_nodes()
+            @test_throws ArgumentError run_layers("1";thickness=2.,size=2.)
+            @test A.mesh.get_nodes()==before
+            run_layers("1")
+            mesh=A.mesh.get()
+            @test Tessella.validate(mesh;certify_jacobians=true).ok
+            tags,xyz,_=A.mesh.get_nodes()
+            @test length(tags)==length(unique(tags))==nodes==size(mesh.coords,2)
+            @test length(xyz)==3nodes
+            @test Set(A.mesh.get_elements()[1])==Set((15,line,triangle,quad))
+            @test length(A.mesh.get_elements_by_type(quad,1)[1])==12
+            @test length(A.mesh.get_elements_by_type(triangle,1)[1])==44
+            @test length(A.mesh.get_elements_by_type(line,1)[1])==4
+            @test all(tag->A.mesh.get_node(tag)[1]==collect(coordinates()[tag]),
+                (first(tags),last(tags)))
+        end
     end
 end
 

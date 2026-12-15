@@ -9743,6 +9743,8 @@ function _bl_side_cells(blocks,data,incident,states,selected_curves,caller)
     return sides
 end
 
+include("APIBoundaryLayerVolume.jl")
+
 function _plugin_exec_boundarylayer(spec::_PluginSpec,caller::AbstractString)
     m=_model_locked()
     selected_curves=Set{Int}()
@@ -9757,7 +9759,19 @@ function _plugin_exec_boundarylayer(spec::_PluginSpec,caller::AbstractString)
     for tag in _bl_parse_ints(spec.strings["Surfaces"])
         _model_entity_known(m,2,tag) && push!(selected_surfaces,tag)
     end
-    isempty(selected_curves) && return nothing
+    selected_volumes=Set{Int}()
+    for tag in _bl_parse_ints(spec.strings["Volumes"])
+        _model_entity_known(m,3,tag) && push!(selected_volumes,tag)
+    end
+    # An omitted receiver allows inference. An explicit selection that
+    # resolved to no entities must never act as a wildcard.
+    if isempty(selected_volumes) && !isempty(strip(spec.strings["Volumes"]))
+        return nothing
+    end
+    if isempty(selected_surfaces) && !isempty(strip(spec.strings["Surfaces"]))
+        return nothing
+    end
+    isempty(selected_curves) && isempty(selected_surfaces) && return nothing
     _slot_capture_locked!()
     index=_current_slot_index_locked()
     index==0 && throw(ArgumentError("$caller: no current model"))
@@ -9779,15 +9793,56 @@ function _plugin_exec_boundarylayer(spec::_PluginSpec,caller::AbstractString)
         "$caller: boundary layer needs a mesh with entity metadata"))
     mixed.partition_data===nothing || throw(ArgumentError(
         "$caller: partitioned boundary-layer modification is not supported"))
-    data=mixed.entity_data
-    any(block->msh_dimension(block.msh)==3,mixed.blocks) && throw(ArgumentError(
-        "$caller: volumetric boundary layers are not supported"))
-    any(block->msh_dimension(block.msh)==2 && !(block.msh in (2,3)),
-        mixed.blocks) && throw(ArgumentError(
-        "$caller: higher-order surface boundary layers are not supported"))
+    volume=any(block->msh_dimension(block.msh)==3 && !isempty(block.nodes),mixed.blocks)
+    if volume
+        isempty(selected_surfaces) && throw(ArgumentError(
+            "$caller: select wall surfaces for a volume boundary layer"))
+    else
+        isempty(selected_curves) && return nothing
+    end
     offsets=_bl_layer_offsets(spec.numbers["Thickness"],spec.numbers["Size"],
         spec.numbers["Ratio"],caller)
     isempty(offsets) && return nothing
+    order=maximum((msh_spec(b.msh).order for b in mixed.blocks);init=1)
+    incomplete=any(b->msh_spec(b.msh).serendipity,mixed.blocks)
+    if order>1
+        all(b->msh_dimension(b.msh)==0 || msh_spec(b.msh).order==order,mixed.blocks) ||
+            throw(ArgumentError("$caller: boundary layer requires a uniform element order"))
+        mixed,_=_mixed_linear_cache(mixed,_higher_classification_from_data(mixed,caller))
+    end
+    replacement,next_node,next_element=if volume
+        _bl_build_volume(mixed,selected_surfaces,selected_volumes,offsets,caller)
+    else
+        _bl_insert_surface(mixed,selected_curves,selected_surfaces,selected_points,offsets,caller)
+    end
+    class=_higher_classification_from_data(replacement,caller)
+    if order>1
+        # Stage the new interpolation supports before publishing any layer.
+        staged=_dim01_transaction_copy(m)
+        identity=Dict(tag=>tag for tag in class.public_tags.node_tags)
+        _dim01_reconcile_records!(staged,class.public_tags.authority,replacement,identity;
+            runtime_parameters=class.node_parametric)
+        plan=_set_order_dim01_plan(staged,replacement,class,order,caller;
+            initial_max_node_tag=next_node,initial_max_element_tag=next_element,
+            renumber=false,save_all=true,incomplete,
+            linear=!iszero(OPTIONS["Mesh.SecondOrderLinear"]))
+        replacement=plan.mesh
+        class=_classification_with_public_tags(plan.class,
+            _cache_public_tags(replacement;authority=plan.authority,caller))
+        next_node,next_element=plan.max_node_tag,plan.max_element_tag
+        check=Elements.validate(replacement;certify_jacobians=true)
+        check.ok || throw(ArgumentError("$caller: " * join(check.messages,", ")))
+    end
+    _replace_mesh_cache_locked!(replacement,class;preserve_visibility=true)
+    _native_lookup_reset_locked!()
+    NODE_TAG_MAX[]=next_node
+    ELEMENT_TAG_MAX[]=next_element
+    _slot_capture_locked!()
+    return nothing
+end
+
+function _bl_insert_surface(mixed,selected_curves,selected_surfaces,selected_points,offsets,caller)
+    data=mixed.entity_data
     blocks=mixed.blocks
     # Collect boundary segments of every selected curve, in mesh order.
     segments=Tuple{Int32,Int32,Int}[]
@@ -10087,14 +10142,7 @@ function _bl_build_surface(mixed,data,segments,selected_curves,selected_surfaces
         periodic_links=mixed.periodic_links,
         ancillary_sections=mixed.ancillary_sections,
         data_sections=mixed.data_sections)
-    class=_higher_classification_from_data(replacement,caller)
-    _replace_mesh_cache_locked!(replacement,class;preserve_visibility=true)
-    # New public UIDs invalidate the native tag catalogues.
-    _native_lookup_reset_locked!()
-    NODE_TAG_MAX[]=next_node
-    ELEMENT_TAG_MAX[]=next_element
-    _slot_capture_locked!()
-    return nothing
+    return replacement,next_node,next_element
 end
 
 # ---- registry --------------------------------------------------------------------------------
