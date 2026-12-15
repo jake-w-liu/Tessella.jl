@@ -78,8 +78,12 @@ end
         @test gmsh.model.geo.addPoint(2,2,0) > maximum(last,points)
         gmsh.clear()
         @test gmsh.model.addDiscreteEntity(2,9) == 9
+        @test_throws ArgumentError gmsh.model.addDiscreteEntity(2,-1,[999])
+        @test gmsh.model.geo.getMaxTag(2) == 9
         @test gmsh.model.addDiscreteEntity(2,-1) == 10
         @test gmsh.model.geo.getMaxTag(2) == 10
+        @test gmsh.model.addDiscreteEntity(3,typemax(Int32)) == typemax(Int32)
+        @test_throws ArgumentError gmsh.model.addDiscreteEntity(3,-1)
     finally
         gmsh.finalize()
     end
