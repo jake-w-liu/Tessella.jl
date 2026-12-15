@@ -310,6 +310,25 @@ function _model_mesh_generate_higher(args...;kwargs...)
     return generator(args...;kwargs...)
 end
 
+# Detached GEO and direct Model callers carry their own options and view
+# store. The higher-dimensional generator must not read a live API session.
+function _model_generation_settings(settings,order;optimize_pyramids=0.0)
+    return (;algorithm_2d=settings.algorithm_2d,algorithm_3d=settings.algorithm_3d,
+        flexible_transfinite=settings.flexible_transfinite,
+        lc_factor=settings.lc_factor,recombine_all=settings.recombine_all,
+        recombine_algo=settings.recombine_algo,recombine_3d_all=settings.recombine_3d_all,
+        recombine_3d_level=settings.recombine_3d_level,
+        recombine_3d_conformity=settings.recombine_3d_conformity,
+        recombine_topology_passes=settings.recombine_topology_passes,
+        recombine_node_repositioning=settings.recombine_node_repositioning,
+        recombine_minimum_quality=settings.recombine_minimum_quality,
+        native_smoothing=settings.native_smoothing,optimize_pyramids,
+        second_order_linear=settings.second_order_linear,
+        transfinite_tri=settings.transfinite_tri,
+        lc_extend_from_boundary=settings.lc_extend_from_boundary,
+        aniso_max=settings.aniso_max,order,post_views=settings.post_views)
+end
+
 function _model_mesh_has_native_sources(m)
     for ((dimension,tag),record) in _discrete_mesh_records_model(m)
         haskey(m.discrete,(dimension,tag)) && continue

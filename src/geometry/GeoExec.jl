@@ -10867,27 +10867,8 @@ function _geo_mesh_actual_higher(m,dim,context,caller)
     working=_geo_mesh_working_model(m,context)
     order=_geo_signed_gmsh_int_value(something(
         _geo_option_number(context,"Mesh",0,"ElementOrder"),1.0),caller)
-    settings=(;algorithm_2d=working.meshing.algorithm_2d,
-        algorithm_3d=working.meshing.algorithm_3d,
-        flexible_transfinite=working.meshing.flexible_transfinite,
-        lc_factor=working.meshing.lc_factor,recombine_all=working.meshing.recombine_all,
-        recombine_algo=working.meshing.recombine_algo,
-        recombine_3d_all=working.meshing.recombine_3d_all,
-        recombine_3d_level=working.meshing.recombine_3d_level,
-        recombine_3d_conformity=working.meshing.recombine_3d_conformity,
-        recombine_topology_passes=working.meshing.recombine_topology_passes,
-        recombine_node_repositioning=working.meshing.recombine_node_repositioning,
-        recombine_minimum_quality=working.meshing.recombine_minimum_quality,
-        native_smoothing=working.meshing.native_smoothing,
-        optimize_pyramids=something(_geo_option_number(context,"Mesh",0,"OptimizePyramids"),0.0),
-        second_order_linear=working.meshing.second_order_linear,
-        transfinite_tri=working.meshing.transfinite_tri,
-        lc_extend_from_boundary=working.meshing.lc_extend_from_boundary,
-        aniso_max=working.meshing.aniso_max,order,
-        # The geo view store travels the settings channel: the API fallback
-        # in `_apply_generation_meshing_options!` reads `SESSION_VIEWS`,
-        # which `.geo` execution does not populate.
-        post_views=working.meshing.post_views)
+    settings=Model._model_generation_settings(working.meshing,order;
+        optimize_pyramids=something(_geo_option_number(context,"Mesh",0,"OptimizePyramids"),0.0))
     only_empty=!iszero(something(_geo_option_number(context,"Mesh",0,"MeshOnlyEmpty"),0.0))
     previous=m.meshing.mesh_authority
     preserve_geometry=dim>=2 && !only_empty &&

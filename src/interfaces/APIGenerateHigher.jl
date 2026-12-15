@@ -4968,7 +4968,7 @@ end
 function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
         options::Model._ModelMesh1DOptions,caller;generation_meshing,
         element_order=1,renumber=true,save_all=false,linear=false,incomplete=false,size_field=nothing,
-        metric_surface=nothing,
+        metric_surface=nothing,generation_entities=nothing,
         initial_max_node_tag=UInt64(0),initial_max_element_tag=UInt64(0),
         preserve_geometry=false,geometry_layout=:top,geometry_merge=nothing)
     dimension in (2,3) || throw(ArgumentError("$caller: dim must be two or three"))
@@ -4979,6 +4979,17 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
     # transfinite, extrusion and periodic construction paths. An early API
     # whitelist would reject those specialized paths before their dispatch.
     entities=model_entities(m)
+    # Direct model-volume meshing supplies the closed set of dependencies
+    # for its detached Mesh 2 pass. Preserve the ordinary UID order and
+    # exclude both links and existing cells whose owner is outside it.
+    if generation_entities!==nothing
+        filter!(in(generation_entities),entities)
+        in_scope(pair)=first(pair) in generation_entities
+        filter!(in_scope,m.periodic)
+        filter!(in_scope,m.meshing.periodic_uid_history)
+        filter!(in_scope,m.discrete)
+        filter!(in_scope,m.meshing.attached)
+    end
     metric_surface===nothing || (dimension==2 && element_order==1 &&
         [(dim,tag) for (dim,tag) in entities if dim>=2]==[(2,metric_surface.tag)]) ||
         throw(ArgumentError("$caller: metric Surface request must select the sole two-dimensional entity"))

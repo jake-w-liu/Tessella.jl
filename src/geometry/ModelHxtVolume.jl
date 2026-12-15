@@ -30,11 +30,62 @@ function _model_hxt_group(m::GeoModel,t::Int,caller)
     return sort!([v for v in seen if meshed(v) || v==t])
 end
 
+# A direct request must not try to mesh an unrelated face. Follow the
+# boundary and embedded entities of the connected Regions, including the
+# masters and construction sources needed to produce those faces and lines.
+function _model_hxt_entities(m,group,caller)
+    selected=Set{Tuple{Int,Int}}()
+    pending=[(3,tag) for tag in group]
+    while !isempty(pending)
+        entity=pop!(pending)
+        entity in selected && continue
+        push!(selected,entity)
+        dim,tag=entity
+        if dim>0
+            for (d,signed) in _model_direct_boundary(m,dim,tag,caller;canonical_orientation=false)
+                push!(pending,(d,abs(signed)))
+            end
+            append!(pending,get(m.embeds,entity,()))
+        end
+        dim==3 && continue
+        master=get(m.periodic,entity,nothing)
+        master===nothing || push!(pending,(dim,abs(master.master_entity)))
+        source=get(m.meshing.extrude_sources,entity,nothing)
+        source===nothing || push!(pending,(source[1],abs(source[2])))
+        for (d,members) in m.meshing.compounds
+            d==dim && tag in members || continue
+            for other in members
+                other>0 && _model_entity_known(m,d,other) && push!(pending,(d,other))
+            end
+        end
+    end
+    return selected
+end
+
 function _model_hxt_volume(m::GeoModel,t::Int,caller;size_field=nothing,
                            _mesh_input=nothing,options,births=nothing)
+    group=_model_hxt_group(m,t,caller)
+    color=UInt32(findfirst(==(t),group)-1)
+    if _mesh_input===nothing
+        # A direct Model request has no prior Mesh 2 pass. Generate the
+        # triangles, lines and embedded points together so shared entities
+        # carry the same born node IDs as in a session. Nothing from this
+        # single-volume request belongs in the session's group cache.
+        grading=options.inner_field===nothing && size_field!==nothing ?
+            _mesh1d_options_with_inner_field(options,size_field) : options
+        plan=_model_mesh_generate_higher(m,nothing,Tuple{Int,Int,Mesh}[],
+            Vector{Int32}[],Tuple{Int,Int32}[],2,grading,caller;
+            generation_meshing=_model_generation_settings(m.meshing,1),
+            generation_entities=_model_hxt_entities(m,group,caller),
+            element_order=1,renumber=false,size_field)
+        input=plan.model.meshing.mesh_authority
+        hm,uids=task_local_storage(:tessella_volume_mesh_input,input) do
+            _model_hxt_run(plan.model,group,caller;size_field,_mesh_input=input,options)
+        end
+        return _model_hxt_region(hm,uids,color,births)
+    end
     _mesh_input isa _ModelMeshAuthority || throw(ArgumentError(
         "$caller: Mesh.Algorithm3D=10 (HXT) needs the generated surface meshes"))
-    group=_model_hxt_group(m,t,caller)
     cache=get(task_local_storage(),:tessella_hxt_runs,nothing)
     if !(cache isa Tuple && cache[1]===_mesh_input)
         cache=(_mesh_input,Dict{Vector{Int},Any}())
@@ -49,7 +100,7 @@ function _model_hxt_volume(m::GeoModel,t::Int,caller;size_field=nothing,
     delete!(run.pending,t)
     isempty(run.pending) && delete!(cache[2],group)
     hm,uids=run.result
-    return _model_hxt_region(hm::Hxt.Mesh,uids::Vector{UInt64},UInt32(findfirst(==(t),group)-1),births)
+    return _model_hxt_region(hm::Hxt.Mesh,uids::Vector{UInt64},color,births)
 end
 
 # One Region's cells and rows of the group's HXT mesh (a function barrier:
