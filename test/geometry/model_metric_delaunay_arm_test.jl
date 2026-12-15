@@ -21,9 +21,8 @@ function area(mesh)
     sum(norm(cross(mesh.coords[:,cell[2]]-mesh.coords[:,cell[1]],
                    mesh.coords[:,cell[3]]-mesh.coords[:,cell[1]]))/2 for cell in eachcol(mesh.tris))
 end
-# Mean |dx|/|dy| over unique interior edges: under m11=16 an x-aligned chord
-# is metric-expensive, so a tensor-aware Delaunay arm elongates its cells
-# along the weak direction (y) — the anisotropy ratio drops below 1.
+# Mean |dx|/|dy| over unique edges. A tensor with a large M11 makes
+# x-aligned chords expensive, so the ratio drops below one.
 function edge_anisotropy(mesh)
     seen=Set{Tuple{Int32,Int32}}()
     dx=Float64[];dy=Float64[]
@@ -37,66 +36,51 @@ function edge_anisotropy(mesh)
     return mean(dx)/mean(dy)
 end
 
-@testset "algorithm 5 Delaunay arm consumes a tensor field" begin
-    # xfield and yfield scalarize to the same background size (min-direction
-    # h=0.25); only the transported tensor differs, so any output difference
-    # is attributable to the metric-Delaunay cavity and circumcenter tests.
-    xmodel,xtag=rectangle();xmodel.meshing.algorithm_2d=5
-    ymodel,ytag=rectangle();ymodel.meshing.algorithm_2d=5
-    xmesh=mesh_model_surface(xmodel,xtag;
-        size_field=MathEvalAnisoField(m11="16",m22="1",m33="1"))
-    ymesh=mesh_model_surface(ymodel,ytag;
-        size_field=MathEvalAnisoField(m11="1",m22="16",m33="1"))
-    @test validate(xmesh).ok && validate(ymesh).ok
-    @test N.ntris(xmesh)>0 && N.ntris(ymesh)>0
-    @test isapprox(area(xmesh),1.;atol=1e-12) && isapprox(area(ymesh),1.;atol=1e-12)
+function sized_square(algorithm,field;counts=6)
+    model,tag=rectangle(;counts)
+    model.meshing.algorithm_2d=algorithm
+    mesh=mesh_model_surface(model,tag;size_field=field)
+    @test validate(mesh).ok && N.ntris(mesh)>0
+    @test area(mesh)≈1.0 atol=1e-12
+    return mesh
+end
+
+@testset "algorithm $algorithm uses the scalar MathEvalAniso value" for algorithm in (5,6)
+    # Gmsh 4.15.2 Delaunay and Frontal-Delaunay sample M11 as a size.
+    # Both values below exceed the spacing imposed by the boundary.
+    base=sized_square(algorithm,nothing)
+    xmesh=sized_square(algorithm,MathEvalAnisoField(m11="16",m22="1",m33="1"))
+    ymesh=sized_square(algorithm,MathEvalAnisoField(m11="1",m22="16",m33="1"))
+    @test xmesh.tris==ymesh.tris==base.tris
+    @test xmesh.coords==ymesh.coords==base.coords
+
+    # Set M11 below the boundary spacing. The field must refine the
+    # interior exactly like MathEval, even if M22 or the shear changes.
+    scalar=sized_square(algorithm,MathEvalField("0.09"))
+    fine=sized_square(algorithm,MathEvalAnisoField(m11="0.09",m22="1",m33="1"))
+    shear=sized_square(algorithm,MathEvalAnisoField(m11="0.09",m22="16",m33="1",m12="0.5"))
+    @test N.ntris(scalar)>N.ntris(base)
+    @test fine.tris==shear.tris==scalar.tris
+    @test fine.coords==shear.coords==scalar.coords
+end
+
+@testset "algorithm 7 responds to the full tensor and its strength" begin
+    xfield=MathEvalAnisoField(m11="16",m22="1",m33="1")
+    yfield=MathEvalAnisoField(m11="1",m22="16",m33="1")
+    xmesh=sized_square(7,xfield)
+    ymesh=sized_square(7,yfield)
     @test xmesh.tris!=ymesh.tris || !isequal(xmesh.coords,ymesh.coords)
-    # Directional elongation follows the transported tensor, not a constant:
-    # m11=16 suppresses x-extent while m22=16 suppresses y-extent.
     xr=edge_anisotropy(xmesh);yr=edge_anisotropy(ymesh)
     @test xr<1<yr
     @test xr<0.75 && yr>1.5
 
-    # The scalar arm on the same fixture is unchanged by the tensor path.
-    model,tag=rectangle();model.meshing.algorithm_2d=5
-    scalar=mesh_model_surface(model,tag)
-    @test validate(scalar).ok && isapprox(area(scalar),1.;atol=1e-12)
-end
-
-@testset "algorithm 6 frontal arm consumes the same tensor" begin
-    xmodel,xtag=rectangle();xmodel.meshing.algorithm_2d=6
-    ymodel,ytag=rectangle();ymodel.meshing.algorithm_2d=6
-    xmesh=mesh_model_surface(xmodel,xtag;
-        size_field=MathEvalAnisoField(m11="16",m22="1",m33="1"))
-    ymesh=mesh_model_surface(ymodel,ytag;
-        size_field=MathEvalAnisoField(m11="1",m22="16",m33="1"))
-    @test validate(xmesh).ok && validate(ymesh).ok
-    @test isapprox(area(xmesh),1.;atol=1e-12) && isapprox(area(ymesh),1.;atol=1e-12)
-    @test xmesh.tris!=ymesh.tris || !isequal(xmesh.coords,ymesh.coords)
-    @test edge_anisotropy(xmesh)<edge_anisotropy(ymesh)
-end
-
-@testset "metric queue radius replaces the scalarized bound" begin
-    # Under the carrier the queue radius is the metric-normalized
-    # circumradius: weak-direction elongation must not fire the
-    # min-direction scalar bound. An isotropic field pinned at the
-    # tensor's min direction (h=0.25) therefore refines strictly more,
-    # and strengthening the tensor's fine direction adds cells.
-    for algorithm in (5,6)
-        tmodel,ttag=rectangle();tmodel.meshing.algorithm_2d=algorithm
-        tmesh=mesh_model_surface(tmodel,ttag;
-            size_field=MathEvalAnisoField(m11="16",m22="1",m33="1"))
-        imodel,itag=rectangle();imodel.meshing.algorithm_2d=algorithm
-        imesh=mesh_model_surface(imodel,itag;
-            size_field=MathEvalField("0.25"))
-        smodel,stag=rectangle();smodel.meshing.algorithm_2d=algorithm
-        smesh=mesh_model_surface(smodel,stag;
-            size_field=MathEvalAnisoField(m11="64",m22="1",m33="1"))
-        @test validate(tmesh).ok && validate(imesh).ok && validate(smesh).ok
-        @test isapprox(area(tmesh),1.;atol=1e-12)
-        @test N.ntris(tmesh)<N.ntris(imesh)
-        @test N.ntris(smesh)>N.ntris(tmesh)
-    end
+    # Hold the boundary fixed at nine segments per side so even the
+    # strongest metric admits every retained edge (8/9 < 1).
+    coarse=sized_square(7,xfield;counts=10)
+    strong=sized_square(7,MathEvalAnisoField(m11="64",m22="1",m33="1");counts=10)
+    isotropic=sized_square(7,MathEvalField("0.25");counts=10)
+    @test N.ntris(strong)>N.ntris(coarse)
+    @test N.ntris(isotropic)>N.ntris(coarse)
 end
 
 end
