@@ -74,17 +74,18 @@ end
         bb=collect(occ.get_bounding_box(2,stag))
         @test bb[1]≈0.25 && bb[4]≈0.75 && bb[3]≈bb[6]≈0.5
 
-        # the imported sheet is a real dim-2 Boolean operand — the same
-        # mixed path a native `add_rectangle` sheet takes. A sheet wholly
-        # inside the box never partitions it (Extent 0 → preserved), and
-        # the sheet stays bound at its import tag — identical to the
-        # native-sheet disposition pinned in `occ.fragment — interior
-        # and outside sheets` upstream.
+        # An interior sheet stays bound at its import tag and becomes
+        # embedded in the rebuilt box, like a native rectangle.
         btag=occ.add_box(0,0,0,1,1,1)
         occ.synchronize()
         fout,fmap=occ.fragment([(3,btag)],[(2,stag)])
-        @test fout==[(3,btag),(2,stag)]
+        # Gmsh 4.15.2 visits the embedded sheet as a surface operand and
+        # again with the box faces. The repeated visit binds no new face.
+        @test fout==[(3,btag),(2,stag),(2,2),(2,3),(2,4),(2,5),(2,6),(2,7),(2,stag)]
+        @test occ.get_entities(2)==[(2,t) for t in 1:7]
         @test fmap==[[(3,btag)],[(2,stag)]]
+        occ.synchronize()
+        @test A.mesh.get_embedded(3,btag)==[(2,stag)]
         @test occ.get_mass(3,btag)≈1.0
         @test occ.get_mass(2,stag)≈0.25
         # intersect volume∩surface: the whole sheet lies inside the box —
