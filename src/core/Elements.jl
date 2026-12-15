@@ -5731,6 +5731,10 @@ function _mixed_ascii_cells_v2!(io::IO,buf::Vector{UInt8},
                 skip(io,-n); return (done,connectivity)
             end
             nn=Int(fixed.nnodes); dim=Int(fixed.dim); last_etype=etype
+            # Elementary tags are local to a dimension. A triangle and the
+            # following line can both be entity 1 on opposite sides of a
+            # type change, and both must enter the periodic lookup.
+            last_elementary=0
             bucket=get!(buckets,etype) do
                 _MixedReadBucket(etype)
             end
@@ -7212,8 +7216,9 @@ ASCII retains supported parent/domain links and variable decompositions; its
 binary form retains parent links but has neither variable record widths nor
 domain-link fields. MSH4 supports only fixed-width, unlinked special records.
 MSH4 periodic links require explicit entity metadata. MSH2 periodic links
-require aligned elementary-entity tags or compatible MSH4 cell classification;
-their section is ASCII in both file modes.
+require aligned elementary-entity tags or compatible MSH4 cell classification.
+MSH2 only represents entities with exported elements, so only links with
+both entities present are written. The section is ASCII in both file modes.
 Preserved [`MshAncillarySection`](@ref) and [`MshDataSection`](@ref) records
 are re-emitted at their captured anchor positions; view-data tag columns are
 re-externalized into the output's node/element tag space. Binary output emits
@@ -7431,8 +7436,27 @@ function _assert_mixed_msh_format(m::MixedMesh,version::Float64,binary::Bool)
 end
 
 function _write_mixed_periodic_v2(io,m::MixedMesh)
-    links=sort!(collect(m.periodic_links);
-                by=link->(link.dim,link.slave_entity,link.master_entity))
+    # Physical selection can retain a periodic surface and its nodes but
+    # omit the line and point elements on its boundary. MSH2 has no entity
+    # table, so it cannot declare those lower-dimensional relations.
+    explicit=_v2_explicit_entities(m)
+    emitted=Set{Tuple{Int,Int32}}()
+    for (block,tags) in zip(m.blocks,explicit)
+        dim=_block_dim(block)
+        previous=Int32(0)
+        for tag in tags
+            if tag!=previous
+                push!(emitted,(dim,tag))
+                previous=tag
+            end
+        end
+    end
+    links=filter(m.periodic_links) do link
+        (link.dim,link.slave_entity) in emitted &&
+            (link.dim,link.master_entity) in emitted
+    end
+    isempty(links) && return nothing
+    sort!(links;by=link->(link.dim,link.slave_entity,link.master_entity))
     println(io,"\$Periodic")
     println(io,length(links))
     for link in links
