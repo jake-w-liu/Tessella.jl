@@ -89,7 +89,7 @@ end
     # Every failure leaves the detached assembly and original production intact.
     assembly=assembled(model,input)
     state=([(node.tag,node.point,node.owner,node.parameter===nothing ? nothing : copy(node.parameter)) for node in assembly.nodes],
-        length(assembly.cells),copy(assembly.node_positions),assembly.node_max,assembly.cell_max)
+        length(assembly.cells),deepcopy(assembly.node_positions),assembly.node_max,assembly.cell_max)
     check(p,authority=input)=A._higher_ordinary_sweep_classification(assembly,model,p,authority,3,1,"ordinary rejection")
     duplicated=deepcopy(production);duplicated.source_node_tags[end]=duplicated.source_node_tags[1]
     @test_throws ArgumentError check(duplicated)
@@ -113,7 +113,12 @@ end
     overlap.products[(2,Int32(21))]=M._ModelMeshProduct((2,Int32(21)),first.rows,first.blocks,first.element_tags)
     @test_throws ArgumentError check(production,overlap)
     @test [(node.tag,node.point,node.owner,node.parameter) for node in assembly.nodes]==state[1]
-    @test length(assembly.cells)==state[2] && assembly.node_positions==state[3]
+    @test length(assembly.cells)==state[2]
+    # Check the compressed runs, pending run and sparse overrides, including
+    # entries that cannot be observed by looking up the retained nodes.
+    for field in fieldnames(typeof(assembly.node_positions))
+        @test getfield(assembly.node_positions,field)==getfield(state[3],field)
+    end
     @test (assembly.node_max,assembly.cell_max)==state[4:5]
 end
 end

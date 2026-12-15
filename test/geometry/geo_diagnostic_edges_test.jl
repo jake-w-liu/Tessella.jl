@@ -136,10 +136,13 @@ end
     @test ex.warnings==["Skipping unknown surface 9 in physical surface 6"]
     @test ex.model.physical_names[(2,6)]=="wall"
 
-    # Out-of-range dims reject through the same dim guard used by
-    # `GeoEntity{d}` selectors.
-    @test_throws ArgumentError _execute_geo_source("""
+    # Dynamic dimensions produce a recoverable parser diagnostic. The
+    # rejected group must not stop subsequent valid statements.
+    bad=_execute_geo_source("""
         Point(1) = {0,0,0};
         Physical GeoEntity{4}(5) = {1};
+        Physical Point(6) = {1};
         """)
+    @test bad.errors==["Physical GeoEntity{4}: GeoEntity dim out of range [0,3]"]
+    @test bad.model.physical==Dict((0,6)=>[1])
 end
