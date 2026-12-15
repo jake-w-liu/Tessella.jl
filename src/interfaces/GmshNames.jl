@@ -21,6 +21,10 @@ module gmsh
         length(args) <= npos && return f(args...; kwargs...)
         length(args) - npos <= length(names) ||
             throw(ArgumentError("gmsh: too many arguments for $f"))
+        for i in 1:length(args)-npos
+            haskey(kwargs,names[i]) && throw(ArgumentError(
+                "gmsh: $(names[i]) supplied both positionally and by keyword"))
+        end
         extra = ntuple(i -> names[i] => args[npos + i], length(args) - npos)
         return f(args[1:npos]...; extra..., kwargs...)
     end
@@ -452,7 +456,11 @@ module gmsh
             const add_ellipse_arc = addEllipseArc
             addEllipse(args...; kwargs...) = _forward(API.model.occ.add_ellipse, 5, (:tag,:angle1,:angle2,:zAxis,:xAxis,), args, kwargs)
             const add_ellipse = addEllipse
-            addSpline(args...; kwargs...) = _forward(API.model.occ.add_spline, 1, (:tag,:tangents,), args, kwargs)
+            """Interpolate a spline with automatically computed tangents."""
+            function addSpline(points,id=-1,values=Float64[];tag=id,tangents=values)
+                isempty(tangents) || throw(ArgumentError("addSpline: prescribed tangents are unsupported"))
+                API.model.occ.add_spline(points;tag)
+            end
             const add_spline = addSpline
             addBSpline(args...; kwargs...) = _forward(API.model.occ.add_bspline, 1, (:tag,:degree,:weights,:knots,:multiplicities,), args, kwargs)
             const add_bspline = addBSpline
@@ -468,15 +476,41 @@ module gmsh
             const add_disk = addDisk
             addPlaneSurface(args...; kwargs...) = _forward(API.model.occ.add_plane_surface, 1, (:tag,), args, kwargs)
             const add_plane_surface = addPlaneSurface
-            addSurfaceFilling(args...; kwargs...) = API.model.occ.add_surface_filling(args...; kwargs...)
+            """Fill a planar or four-sided boundary using the default filling parameters."""
+            function addSurfaceFilling(wire,id=-1,points=Int[],degree=2,numPointsOnCurves=15,
+                    numIter=2,anisotropic=false,tol2d=1e-5,tol3d=1e-4,tolAng=0.01,
+                    tolCurv=0.1,maxDegree=8,maxSegments=9;tag=id)
+                isempty(points) && (degree,numPointsOnCurves,numIter,anisotropic,tol2d,tol3d,
+                    tolAng,tolCurv,maxDegree,maxSegments)==(2,15,2,false,1e-5,1e-4,0.01,0.1,8,9) ||
+                    throw(ArgumentError("addSurfaceFilling: only default filling parameters are supported"))
+                API.model.occ.add_surface_filling(wire;tag)
+            end
             const add_surface_filling = addSurfaceFilling
-            addBSplineFilling(args...; kwargs...) = API.model.occ.add_bspline_filling(args...; kwargs...)
+            """Fill a boundary using Tessella's planar or Coons construction."""
+            function addBSplineFilling(wire,id=-1,type="";tag=id)
+                type in ("","Coons") || throw(ArgumentError("addBSplineFilling: expected a Coons filling"))
+                API.model.occ.add_bspline_filling(wire;tag)
+            end
             const add_bspline_filling = addBSplineFilling
-            addBSplineSurface(args...; kwargs...) = _forward(API.model.occ.add_bspline_surface, 2, (:tag,:degreeU,:degreeV,:weights,:knotsU,:knotsV,:multiplicitiesU,:multiplicitiesV,:wireTags,:wire3D,), args, kwargs)
+            const _surface_keys=(degreeU=:degree_u,degreeV=:degree_v,knotsU=:knots_u,
+                knotsV=:knots_v,multiplicitiesU=:multiplicities_u,multiplicitiesV=:multiplicities_v,
+                wireTags=:wire_tags,wire3D=:wire_3d)
+            _surface_kwargs(kwargs)=(; (get(_surface_keys,k,k)=>v for (k,v) in kwargs)...)
+            addBSplineSurface(args...; kwargs...) = _forward(API.model.occ.add_bspline_surface, 2,
+                (:tag,:degree_u,:degree_v,:weights,:knots_u,:knots_v,:multiplicities_u,
+                 :multiplicities_v,:wire_tags,:wire_3d), args, _surface_kwargs(kwargs))
             const add_bspline_surface = addBSplineSurface
-            addBezierSurface(args...; kwargs...) = _forward(API.model.occ.add_bezier_surface, 2, (:tag,:wireTags,:wire3D,), args, kwargs)
+            addBezierSurface(args...; kwargs...) = _forward(API.model.occ.add_bezier_surface, 2,
+                (:tag,:wire_tags,:wire_3d), args, _surface_kwargs(kwargs))
             const add_bezier_surface = addBezierSurface
-            addTrimmedSurface(args...; kwargs...) = API.model.occ.add_trimmed_surface(args...; kwargs...)
+            """Trim a surface by projecting one 3-D boundary wire onto it."""
+            function addTrimmedSurface(surface,wires=Int[],wire3D=false,id=-1;tag=id)
+                length(wires)==1 && wire3D===true || throw(ArgumentError(
+                    "addTrimmedSurface: expected one wire with wire3D=true"))
+                API.model.occ.add_trimmed_surface(only(wires),surface;tag)
+            end
+            addTrimmedSurface(wire,surface::Integer;tag=-1) =
+                API.model.occ.add_trimmed_surface(wire,surface;tag)
             const add_trimmed_surface = addTrimmedSurface
             addSurfaceLoop(args...; kwargs...) = _forward(API.model.occ.add_surface_loop, 1, (:tag,:sewing,), args, kwargs)
             const add_surface_loop = addSurfaceLoop
@@ -500,11 +534,28 @@ module gmsh
             const add_thick_solid = addThickSolid
             extrude(args...; kwargs...) = _forward(API.model.occ.extrude, 4, (:numElements,:heights,:recombine,), args, kwargs)
             revolve(args...; kwargs...) = _forward(API.model.occ.revolve, 8, (:numElements,:heights,:recombine,), args, kwargs)
-            addPipe(args...; kwargs...) = API.model.occ.add_pipe(args...; kwargs...)
+            """Sweep one surface profile along a wire with the default frame."""
+            function addPipe(dimTags,wire,trihedron="")
+                isempty(trihedron) && length(dimTags)==1 || throw(ArgumentError(
+                    "addPipe: expected one profile and the default trihedron"))
+                profile=only(dimTags)
+                length(profile)==2 && first(profile)==2 || throw(ArgumentError(
+                    "addPipe: expected a single (2, surfaceTag) profile"))
+                API.model.occ.add_pipe((2,last(profile)),wire)
+            end
+            addPipe(profile::Union{Integer,Tuple{Integer,Integer}},wire;kwargs...) =
+                API.model.occ.add_pipe(profile,wire;kwargs...)
             const add_pipe = addPipe
-            fillet(args...; kwargs...) = API.model.occ.fillet(args...; kwargs...)
+            """Round edges of solid volumes. Pass `false` as the fourth argument to keep the source."""
+            fillet(args...; kwargs...) = _forward(API.model.occ.fillet, 3, (:removeVolume,), args, kwargs)
             chamfer(args...; kwargs...) = _forward(API.model.occ.chamfer, 4, (:removeVolume,), args, kwargs)
-            defeature(args...; kwargs...) = _forward(API.model.occ.defeature, 2, (:removeVolume,), args, kwargs)
+            """Trim two meeting edges and insert a fillet arc."""
+            fillet2D(args...; kwargs...) = _forward(API.model.occ.fillet_2d, 3, (:tag,:pointTag,:reverse), args, kwargs)
+            const fillet2_d = fillet2D
+            """Trim two meeting edges and insert a chamfer line."""
+            chamfer2D(args...; kwargs...) = _forward(API.model.occ.chamfer_2d, 4, (:tag,), args, kwargs)
+            const chamfer2_d = chamfer2D
+            defeature(args...; kwargs...) = _forward(API.model.occ._defeature_volumes, 2, (:removeVolume,), args, kwargs)
             offsetCurve(args...; kwargs...) = API.model.occ.offset_curve(args...; kwargs...)
             const offset_curve = offsetCurve
             getDistance(args...; kwargs...) = API.model.occ.get_distance(args...; kwargs...)
