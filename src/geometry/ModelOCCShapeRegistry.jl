@@ -55,7 +55,7 @@ end
 function _model_occ_tensor_surface!(m::GeoModel,points,num_points_u,family;
     tag=-1,degree_u=3,degree_v=3,weights=Float64[],knots_u=Float64[],
     knots_v=Float64[],multiplicities_u=Int[],multiplicities_v=Int[],
-    wire_tags=Int[],wire_3d=false)
+    wire_tags=Int[],wire_3d=true)
     caller=family===:bezier ? "OCC.add_bezier_surface" : "OCC.add_bspline_surface"
     kernel=m.occ_kernel
     requested=_model_occ_requested_tag(tag,caller)
@@ -65,17 +65,7 @@ function _model_occ_tensor_surface!(m::GeoModel,points,num_points_u,family;
     # Resolve trim wires BEFORE the scratch build so every validator still
     # precedes publication. `wireTags[1]` is the outer boundary, the rest
     # are holes — same ordering convention as imported bounded faces.
-    trim_wids=UInt64[]
-    for raw in wire_tags
-        wt=abs(_model_occ_requested_tag(raw,caller))
-        wid=get(kernel.bindings,(-1,wt),nothing)
-        wid===nothing && throw(ArgumentError("$caller: unknown OCC Wire[$wt]"))
-        wid in trim_wids && throw(ArgumentError(
-            "$caller: OCC Wire[$wt] listed twice"))
-        isempty(kernel.shapes[wid].geometry.uses) && throw(ArgumentError(
-            "$caller: OCC Wire[$wt] has no edges"))
-        push!(trim_wids,wid)
-    end
+    trim_wids=_trim_wire_ids(kernel,wire_tags,caller)
     control_tags=Int[_model_occ_requested_tag(t,caller) for t in points]
     scratch=GeoModel()
     for t in control_tags
@@ -96,35 +86,9 @@ function _model_occ_tensor_surface!(m::GeoModel,points,num_points_u,family;
         multiplicities_v,Int[],wire_3d,caller)
     geometry=scratch.surface_geometry[surface]
     if !isempty(trim_wids)
-        # Curved trim: project every wire edge onto the canonical patch
-        # domain — the same BRepBuilderAPI_MakeFace path as
-        # `addTrimmedSurface`, including seam-period unwrapping for
-        # geometrically closed patches (144/114-style bounded faces).
-        tag_of=id->_model_occ_shape_tag(kernel,id,caller)
-        pc=Dict{Int,NamedTuple}(); vuv=Dict{Int,NTuple{2,Float64}}()
-        for wid in trim_wids, (eid,_) in kernel.shapes[wid].geometry.uses
-            etag=tag_of(eid)
-            haskey(pc,etag) || (pc[etag]=
-                (fwd=_trim_project_pcurve(m,kernel,geometry,eid,caller),
-                 rev=nothing))
-        end
-        for wid in trim_wids, (eid,_) in kernel.shapes[wid].geometry.uses,
-                vid in kernel.shapes[eid].children
-            vtag=tag_of(vid)
-            haskey(vuv,vtag) && continue
-            pr=_occ_surface_closest(geometry,kernel.shapes[vid].geometry.point,1.0)
-            pr===nothing && throw(ArgumentError(
-                "$caller: trim wire vertex does not project onto the surface"))
-            vuv[vtag]=(pr[1],pr[2])
-        end
-        geometry=merge(Base.structdiff(geometry,(boundary_curves=nothing,)),
-                       (pcurves=pc,vertex_uv=vuv,trimmed=true))
-        face=_ModelOCCShape(2,(kind=scratch.surface_types[surface],
-                               geometry=geometry),trim_wids)
-        id=only(_model_occ_reserve_shapes(kernel,1,caller))
-        _model_occ_bind_shape!(kernel,2,allocated,id,face)
-        kernel.next_shape=id+UInt64(1)
-        return allocated
+        g=Base.structdiff(geometry,(boundary_curves=nothing,))
+        base=(kind=scratch.surface_types[surface],geometry=g)
+        return _trim_on_surface!(m,allocated,trim_wids,base,wire_3d,caller)
     end
     curve_tags=geometry.boundary_curves
     boundary_tags=Int[]

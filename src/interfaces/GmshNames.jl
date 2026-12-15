@@ -523,18 +523,21 @@ module gmsh
                 knotsV=:knots_v,multiplicitiesU=:multiplicities_u,multiplicitiesV=:multiplicities_v,
                 wireTags=:wire_tags,wire3D=:wire_3d)
             _surface_kwargs(kwargs)=(; (get(_surface_keys,k,k)=>v for (k,v) in kwargs)...)
+            function _surface_args(args,kwargs,n)
+                kw=_surface_kwargs(kwargs)
+                return length(args)<n && !haskey(kw,:wire_3d) ? (;kw...,wire_3d=false) : kw
+            end
             addBSplineSurface(args...; kwargs...) = _forward(API.model.occ.add_bspline_surface, 2,
                 (:tag,:degree_u,:degree_v,:weights,:knots_u,:knots_v,:multiplicities_u,
-                 :multiplicities_v,:wire_tags,:wire_3d), args, _surface_kwargs(kwargs))
+                 :multiplicities_v,:wire_tags,:wire_3d), args, _surface_args(args,kwargs,12))
             const add_bspline_surface = addBSplineSurface
             addBezierSurface(args...; kwargs...) = _forward(API.model.occ.add_bezier_surface, 2,
-                (:tag,:wire_tags,:wire_3d), args, _surface_kwargs(kwargs))
+                (:tag,:wire_tags,:wire_3d), args, _surface_args(args,kwargs,5))
             const add_bezier_surface = addBezierSurface
-            """Trim a surface by projecting one 3-D boundary wire onto it."""
-            function addTrimmedSurface(surface,wires=Int[],wire3D=false,id=-1;tag=id)
-                length(wires)==1 && wire3D===true || throw(ArgumentError(
-                    "addTrimmedSurface: expected one wire with wire3D=true"))
-                API.model.occ.add_trimmed_surface(only(wires),surface;tag)
+            """Trim by an outer wire and optional holes in UV or 3-D space."""
+            function addTrimmedSurface(surface,wires=Int[],spatial=false,id=-1;
+                                       tag=id,wire3D=spatial)
+                API.model.occ.add_trimmed_surface(wires,surface;tag,wire_3d=wire3D)
             end
             addTrimmedSurface(wire,surface::Integer;tag=-1) =
                 API.model.occ.add_trimmed_surface(wire,surface;tag)
