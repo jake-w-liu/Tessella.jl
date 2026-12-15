@@ -75,6 +75,41 @@ end
     end
 end
 
+@testset "MSH2 periodic links follow the exported elementary entities" begin
+    # Only a surface and its two periodic sides survive physical selection.
+    # The points still have nodes and MSH4 entity records, but no elements.
+    coords = [0 0 1 1; 0 1 0 1; 0 0 0 0]
+    entities = Dict(
+        (2,1)=>MixedEntity(2,1,(0,0,0,1,1,0);physical_tags=[3]),
+        (1,1)=>MixedEntity(1,1,(0,0,0,0,1,0);physical_tags=[1]),
+        (1,2)=>MixedEntity(1,2,(1,0,0,1,1,0);physical_tags=[2]),
+        (0,1)=>MixedEntity(0,1,(0,0,0)), (0,3)=>MixedEntity(0,3,(1,0,0)))
+    data = MixedEntityData(entities;
+        node_entities=[(0,1),(1,1),(0,3),(1,2)],node_parametric=fill(nothing,4),
+        external_node_tags=collect(1:4),block_entities=[[1,1],[1,2]],
+        external_element_tags=[[1,2],[3,4]])
+    # Consecutive triangle and line records use tag 1 in different dimensions.
+    mesh = MixedMesh(coords,[ElementBlock(2,[1 1; 3 4; 4 2],[3,3]),
+        ElementBlock(1,[1 3; 2 4],[1,2])];entity_data=data,
+        periodic_links=[MixedPeriodicLink(0,3,1,[3],[1]),
+                        MixedPeriodicLink(1,2,1,[3,4],[1,2])])
+    mktempdir() do dir
+        path = joinpath(dir,"filtered.msh")
+        for version in (2.2,4.1), binary in (false,true)
+            write_mixed_msh(path,mesh;version,binary)
+            actual = read_mixed_msh(path)
+            @test validate(actual).ok
+            @test sort([link.dim for link in actual.periodic_links]) ==
+                  (version == 2.2 ? [1] : [0,1])
+            edge = only(filter(link -> link.dim == 1,actual.periodic_links))
+            @test (edge.slave_entity,edge.master_entity) == (2,1)
+            @test actual.coords[:,edge.slave_nodes] - actual.coords[:,edge.master_nodes] ==
+                  [1 1; 0 0; 0 0]
+        end
+    end
+    @test length(mesh.periodic_links) == 2
+end
+
 # A surface and a curve each in two Physical groups: Gmsh's MSH2 writer emits
 # every cell once per group, and its reader keeps every copy.
 const DUPLICATE_MSH2 = """
