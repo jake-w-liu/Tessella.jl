@@ -3648,6 +3648,23 @@ function _occ_fillet_sweep_plan(kernel,eg,eid,fids,frev_of,vert_pos,
             sts=sts2,tan_uv=tan_uv,rim_uv=rim_uv)
 end
 
+# A loft seam is affine in one parameter and has two traces on the
+# periodic face. Recover the cut parameter directly from the tangent's
+# UV coordinate. Reprojecting the same vertex in 3D introduces a second,
+# slightly different corner and a backtracking segment in the UV wire.
+function _occ_fillet_seam_param(g,point,traces,uv)
+    if traces!==nothing && traces.fwd!==nothing && traces.rev!==nothing &&
+            traces.fwd!==traces.rev && hasproperty(traces.fwd,:lin2d)
+        o,d=traces.fwd.lin2d
+        if iszero(d[1]) != iszero(d[2])
+            k=iszero(d[1]) ? 2 : 1
+            t=(uv[k]-o[k])/d[k]
+            g.t0<=t<=g.t1 && return t
+        end
+    end
+    return _occ_2df_param(g,point)
+end
+
 # Publish the swept fillets: tangent NURBS edges replace the rims on
 # the kept faces (wires/pcurves/vertex_uv re-bound on fresh shapes —
 # plane records demote to their trimmed-tensor form so the curved
@@ -3656,8 +3673,7 @@ end
 function _occ_fillet_sweep_rebuild!(m,kernel,specs,wires_of,frev_of,
                                    new_face2,shell_uses,caller)
     isempty(specs) && return nothing
-    rim_repl=Dict{Tuple{UInt64,UInt64},NamedTuple}()
-    vmap=Dict{Tuple{UInt64,UInt64},UInt64}()
+    vmap=Dict{Tuple{UInt64,UInt64},Tuple{UInt64,NTuple{2,Float64}}}()
     sweep_faces=Dict{Tuple{UInt64,UInt64},NamedTuple}()
     for (eid,s) in specs
         # Tangent edge records, one per incident face; both are
@@ -3694,7 +3710,7 @@ function _occ_fillet_sweep_rebuild!(m,kernel,specs,wires_of,frev_of,
             end
             sweep_faces[(fid,eid)]=(eid_new=eidn,etag=etag,vid=vnid,
                                     vtag=vtag,vuv=vuv)
-            vmap[(fid,s.rimvid)]=vnid
+            vmap[(fid,s.rimvid)]=(vnid,vuv)
         end
     end
     # Kept faces: swap rim uses for the tangent edges, truncate seam
@@ -3722,19 +3738,23 @@ function _occ_fillet_sweep_rebuild!(m,kernel,specs,wires_of,frev_of,
                     continue
                 end
                 ch=kernel.shapes[u].children
-                c1=get(vmap,(fid,ch[1]),ch[1])
-                c2=get(vmap,(fid,ch[2]),ch[2])
-                if c1==ch[1] && c2==ch[2]
+                start=get(vmap,(fid,ch[1]),nothing)
+                stop=get(vmap,(fid,ch[2]),nothing)
+                if start===nothing && stop===nothing
                     push!(nuses,(u,rev)); continue
                 end
                 changed=true
                 neid=get(truncmap,u,nothing)
                 if neid===nothing
                     g2=kernel.shapes[u].geometry.geometry
-                    tA=_occ_2df_param(g2,
-                        kernel.shapes[c1].geometry.point)
-                    tB=_occ_2df_param(g2,
-                        kernel.shapes[c2].geometry.point)
+                    oldt=_model_occ_shape_tag(kernel,u,caller)
+                    traces=get(pco,oldt,nothing)
+                    c1=start===nothing ? ch[1] : start[1]
+                    c2=stop===nothing ? ch[2] : stop[1]
+                    tA=start===nothing ? g2.t0 : _occ_fillet_seam_param(g2,
+                        kernel.shapes[c1].geometry.point,traces,start[2])
+                    tB=stop===nothing ? g2.t1 : _occ_fillet_seam_param(g2,
+                        kernel.shapes[c2].geometry.point,traces,stop[2])
                     tA<tB-1e-12 || throw(ArgumentError(
                         "$caller: fillet truncation inverts an edge " *
                         "of Surface[$ftag]"))
@@ -3750,7 +3770,6 @@ function _occ_fillet_sweep_rebuild!(m,kernel,specs,wires_of,frev_of,
                              geometry=rec),UInt64[c1,c2]))
                     kernel.next_shape=neid+UInt64(1)
                     truncmap[u]=neid
-                    oldt=_model_occ_shape_tag(kernel,u,caller)
                     haskey(pco,oldt) && (pco[netag]=pop!(pco,oldt))
                 end
                 push!(nuses,(neid,rev))
