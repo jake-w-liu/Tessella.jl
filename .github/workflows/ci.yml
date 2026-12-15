@@ -24,6 +24,28 @@ env:
   JULIA_IMAGE_THREADS: 1
 
 jobs:
+  gridap:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        julia: ['1.12', '1.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.julia }}
+      - uses: julia-actions/cache@v2
+      - name: Test the optional Gridap extension without GridapGmsh
+        shell: julia --startup-file=no --check-bounds=yes --compiled-modules=existing --compile=min -O0 {0}
+        env:
+          JULIA_PKG_PRECOMPILE_AUTO: '0'
+        run: |
+          using Pkg
+          Pkg.activate(; temp=true)
+          Pkg.develop(path=pwd())
+          Pkg.add("Gridap")
+          include(joinpath(pwd(), "test/integration/gridap_test.jl"))
+
   test:
     runs-on: ${{ matrix.os }}
     strategy:

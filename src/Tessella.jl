@@ -171,6 +171,24 @@ Mesh3D._recover_partition_exact(surfaces::AbstractVector{Mesh}) = recover_partit
 export mesh_volume, mesh_planar, mesh_sized_extrude, mesh_sized, refine_to_size, stage
 # curated re-exports of the public API
 export Mesh, validate, mesh_crc, mesh_quality, is_meshable
+export gridap_model
+
+"""
+    gridap_model(source)
+
+Construct a Gridap discrete model from a mixed mesh, a simplex mesh, or an
+MSH file. Load the optional Julia package Gridap with `using Gridap` first.
+The conversion runs directly on Tessella's connectivity and physical groups
+without an external mesher, GridapGmsh, or a global meshing session.
+
+Use one complete Lagrange simplex type for the top-dimensional cells. Local
+node permutations follow the sorted corner vertices, including the edge
+nodes of curved tetrahedra. Periodic links identify vertices in the topology
+while preserving the physical coordinates of both sides. Invalid cells,
+ambiguous periodic edge identifications and unmatched tagged faces raise an
+error. A physical group without a name is addressed as `"dim:tag"`.
+"""
+function gridap_model end
 export affine_transform, translate_mesh, rotate_mesh, dilate_mesh, mirror_mesh
 export ElementSpec, MSH_CATALOG, msh_spec, msh_num_nodes, msh_dimension, msh_order,
        msh_family, msh_type, msh_properties,

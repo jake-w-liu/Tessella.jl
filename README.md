@@ -51,6 +51,24 @@ and embedded constraints, partitions, and STEP/IGES geometry. Unsupported
 contexts return explicit errors. See the [feature reference](docs/src/reference/index.md)
 for API examples and supported domains.
 
+## Use a mesh in Gridap
+
+With the optional Gridap package loaded, `gridap_model` reads a mesh directly
+into a Gridap discrete model. This path requires neither GridapGmsh nor a
+Gmsh installation. It also accepts a Tessella `Mesh` or `MixedMesh`.
+
+```julia
+using Tessella, Gridap
+
+model = gridap_model("box.msh")
+space = TestFESpace(model, ReferenceFE(nedelec, Float64, 0); conformity=:Hcurl)
+```
+
+Use a single complete Lagrange simplex type for the top-dimensional cells.
+The importer carries physical groups into Gridap, orders curved edge nodes
+with their corners, and checks periodic edge identifications.
+See the [Gridap example](docs/src/index.md#use-a-mesh-in-gridap).
+
 ## Command line
 
 ```sh
