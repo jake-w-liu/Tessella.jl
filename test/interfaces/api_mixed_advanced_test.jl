@@ -58,6 +58,9 @@ end
         @test only(api.mesh.get().blocks).nodes==only(before.blocks).nodes
 
         _mixed_advanced_fixture()
+        # This private fixture has no external element or node identities.
+        # Exercise the assignment-only contract explicitly under the 0.2 default.
+        api.option("Mesh.PartitionCreateTopology",0)
         api.mesh.partition(2)
         record=api.LAST_MESH_PARTITION[]
         @test record.element_partitions==Int32[1,2]
