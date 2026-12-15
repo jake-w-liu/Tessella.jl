@@ -367,7 +367,7 @@ function _geo_match_rebind(m::GeoModel,incoming::MixedMesh,
         gtag=get(pairs,(dim,mtag),nothing)
         gtag===nothing && continue
         phys=dim>=2 ? copy(entity.physical_tags) :
-            Int32.(abs.(get(m.entity_physicals,(dim,gtag),Int[])))
+            Int32[abs(g) for g in get(m.entity_physicals,(dim,gtag),()) if !iszero(g)]
         bounds=Int32[]
         for b in entity.boundaries
             partner=get(pairs,(dim-1,Int32(abs(b))),nothing)
@@ -432,16 +432,26 @@ end
 # `setPhysicalNames` assigns the whole map), and dim>=2 entities adopt the
 # mesh's physical memberships while dim<=1 keep their own.
 function _geo_match_model_physicals!(m::GeoModel,incoming::MixedMesh,
-                                     pairs::Dict{Tuple{Int,Int32},Int})
+                                     pairs::Dict{Tuple{Int,Int32},Int},zero_groups=nothing)
     empty!(m.physical_names)
+    # Matching reads the mesh into a separate model with no existing groups.
+    if zero_groups!==nothing
+        for ((dim,_),name) in zero_groups.names
+            m.physical_names[(dim,1)]=name
+        end
+    end
     for (key,name) in incoming.physical_names
-        m.physical_names[(Int(key[1]),Int(key[2]))]=name
+        get!(m.physical_names,(Int(key[1]),Int(key[2])),name)
     end
     data=incoming.entity_data
     for ((dim,mtag),gtag) in pairs
         dim>=2 || continue
         entity=data.entities[(dim,mtag)]
         phys=Int.(entity.physical_tags)
+        if zero_groups!==nothing
+            index=get(zero_groups.positions,(dim,Int(mtag)),0)
+            index==0 || insert!(phys,index,0)
+        end
         for (pd,pt) in collect(keys(m.physical))
             pd==dim && filter!(t->t!=gtag,m.physical[(pd,pt)])
         end
@@ -852,7 +862,7 @@ function _geo_match_mesh_file!(m::GeoModel,context,file,caller)
     end
     pairs=_geo_match_entities(m,incoming,tol,context,caller)
     rebound=_geo_match_rebind(m,incoming,pairs)
-    _geo_match_model_physicals!(m,incoming,pairs)
+    _geo_match_model_physicals!(m,incoming,pairs,identities.zero_groups)
     _geo_match_install!(m,context,incoming,rebound,pairs,identities,
         ghost_dimension,caller)
     _geo_msg_warn!(context,"Successfully matched mesh to CAD")

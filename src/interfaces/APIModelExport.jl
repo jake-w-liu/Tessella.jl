@@ -212,6 +212,26 @@ end
 const _MSH_EXTENSION_VERSIONS=Dict{String,Union{Nothing,Float64}}(
     ".msh"=>nothing,".msh2"=>2.2,".msh22"=>2.2,".msh4"=>4.1,".msh41"=>4.1)
 
+# MixedMesh carries positive memberships only. Restore the full declaration
+# order for entities in group zero just at the MSH 4.1 serialization boundary.
+function _model_export_zero_groups(model)
+    any(d->haskey(model.physical,(d,0)) || haskey(model.physical_names,(d,0)),0:3) ||
+        return nothing
+    memberships=Dict{Tuple{Int,Int},Vector{Int32}}()
+    names=Dict{Tuple{Int,Int},String}()
+    for dim in 0:3
+        key=(dim,0)
+        haskey(model.physical_names,key) && (names[key]=model.physical_names[key])
+        for tag in get(model.physical,key,())
+            entity=(dim,tag)
+            tags=Int32[abs(g) for g in get(model.entity_physicals,entity,())]
+            0 in tags || push!(tags,0)
+            memberships[entity]=tags
+        end
+    end
+    return (;memberships,names)
+end
+
 function _model_export_write(filename)
     caller="API.write"
     filename isa AbstractString && !isempty(filename) && !occursin('\0',filename) ||
@@ -241,7 +261,8 @@ function _model_export_write(filename)
                 "$caller: MSH version must be 2.2 or 4.1"))
             target=_model_export_mesh(model,LAST_MESH[],LAST_MESH_CLASS[],version,
                 save_all,caller)
-            Elements.write_mixed_msh(filename,target;version,
+            zero_groups=version==4.1 ? _model_export_zero_groups(model) : nothing
+            Elements._write_mixed_msh(filename,target,zero_groups;version,
                 binary=!iszero(get(OPTIONS,"Mesh.Binary",0.0)),
                 # `Mesh.PreserveNumberingMsh2` keeps the stored element
                 # numbering on MSH 2.2 output (upstream's writeMSH arm).
@@ -355,7 +376,8 @@ controls physical selection for MSH and the foreign formats. `.stl` writes
 ASCII or binary surface facets according to `Mesh.Binary`
 (quads split on the first-third vertex diagonal) and
 rejects volume elements; MSH4 preserves actual UIDs and retained periodic,
-partition, ghost, and data metadata; MSH2 uses its native dense numbering.
+partition, ghost, and data metadata. MSH4 retains an explicit physical group
+zero. MSH2 uses dense numbering and treats zero as unassigned.
 `.unv` emits I-DEAS node and element datasets 2411 and 2412. By default
 dataset 2477 records element membership in all physical groups, including
 group zero. `Mesh.SaveGroupsOfElements` and `Mesh.SaveGroupsOfNodes` select

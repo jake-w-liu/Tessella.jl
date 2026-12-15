@@ -457,7 +457,9 @@ Import a `.geo`, `.msh`, `.unv`, `.mesh`, `.meshb`, `.stl`, `.su2`, `.bdf`,
 `.off`, `.obj`, `.ply`, `.ply2`, `.step`, `.stp`, `.igs`, `.iges`, `.brep`, `.xao` or
 supported `.pos` list file into a new current model, reusing an empty
 current model. Nonempty prior models and session views remain alive. MSH
-imports keep actual UIDs, entity ownership and retained metadata. UNV imports
+imports keep actual UIDs, entity ownership and retained metadata. A counted
+MSH 4.1 membership of zero creates physical group zero. A physical name with
+tag zero receives an automatic tag. UNV imports
 retain all element groups, including group zero, when the file contains a
 group dataset. Set `Mesh.ReadGroupsOfElements` to 0 to ignore that dataset
 and use only the elementary and material fields.

@@ -616,6 +616,32 @@ function _geo_merge_discrete_import!(m::GeoModel,mixed::MixedMesh,caller::Abstra
     return true
 end
 
+# The MSH 4.1 reader keeps literal group zero outside MixedMesh. Name tag 0
+# is allocated before reading entity memberships, as in Gmsh's MSH reader.
+function _geo_import_zero_names!(m,groups)
+    for ((dim,_),name) in groups.names
+        Model.set_physical_name!(m,dim,0,name)
+    end
+    return nothing
+end
+
+function _geo_import_zero_groups!(m,groups,prior=nothing)
+    for (key,index) in groups.positions
+        dim,tag=key
+        physicals=get!(() -> Int[],m.entity_physicals,key)
+        0 in physicals && continue
+        offset=prior===nothing ? 0 : prior[key]
+        insert!(physicals,min(offset+index,length(physicals)+1),0)
+        members=get!(() -> Int[],m.physical,(dim,0))
+        push!(members,tag)
+    end
+    for dim in 0:3
+        members=get(m.physical,(dim,0),nothing)
+        members===nothing || sort!(members)
+    end
+    return nothing
+end
+
 function _geo_import_mesh_file!(m,context,file,caller)
     _geo_import_cleared_native_factory!(m,context,file,caller) && return nothing
     # `Geometry.MatchGeomAndMesh` — `GeomMeshMatcher::match` grafts the file's
@@ -704,7 +730,16 @@ function _geo_import_mesh_file!(m,context,file,caller)
         authority=Model._model_mesh_with_emitted_receipt(authority,
             geometry_receipt.parts,geometry_receipt.rows;caller)
     end
+    groups=identities.zero_groups
+    prior=nothing
+    if groups!==nothing
+        _geo_import_zero_names!(m,groups)
+        if !isempty(m.entity_physicals)
+            prior=Dict(key=>length(get(m.entity_physicals,key,())) for key in keys(groups.positions))
+        end
+    end
     _geo_merge_discrete_import!(m,incoming,caller) || _geo_merge_discrete!(m,incoming,caller)
+    groups===nothing || _geo_import_zero_groups!(m,groups,prior)
     # Later imports can raise the model dimension; previous Ghost entities
     # retain the kind and partition chosen at their own read-time event.
     _geo_import_entity_receipts!(m,incoming;ghost_dimension)
