@@ -125,15 +125,22 @@ end
             _HC.mesh.generate(3)
             @test vec(reshape(_HC.mesh.get_elements_by_type(10,owners.source)[2],9,:)[1:4,:])==original_source
             @test vec(reshape(_HC.mesh.get_elements_by_type(9,owners.cap)[2],6,:)[1:3,:])==original_cap
-            repeated=_HCC.certify_quadratic(_HCC.public_volume(_HC,owners.volume),fixture,source;native_top=false)
-            # On the coherent multi-layer fixture the regeneration from the
-            # retained cap changes the B4 free planner's choice (69 -> 85 cells).
+            @test all(_HC.mesh.get_node(tag)[1]==point for (tag,point) in primary)
+            regenerated=_HCC.public_volume(_HC,owners.volume)
+            repeated=_HCC.certify_quadratic(regenerated,fixture,source;native_top=false)
+            # Gmsh 4.15.2 can change the interior subdivision while keeping
+            # all surface corners, e.g. 64 tets and 13 pyramids become 60 and
+            # 15. Check the partition of each swept quad in each layer.
             @test repeated.total==certificate.total
-            if repeated.ncell==certificate.ncell
-                @test repeated.ncell==certificate.ncell
-            else
-                @test_broken repeated.ncell==certificate.ncell
-            end
+            @test repeated.top_diagonals==certificate.top_diagonals
+            @test repeated.heights==certificate.heights
+            volumes(c)=Dict(key=>sum(cell.volume for cell in cells) for (key,cells) in c.domains)
+            @test volumes(repeated)==volumes(certificate)
+            @test all(cell->cell.volume>0 && cell.minimum>0,repeated.maps)
+            @test repeated.nsupport==Tessella.MeshTypes.nnodes(regenerated)
+            types,tags,_=_HC.mesh.get_elements(3,owners.volume)
+            @test repeated.ncell==sum(length,tags)
+            @test repeated.families==Dict(Int(t)-7=>length(ids) for (t,ids) in zip(types,tags))
             _hc_quadratic_shell(owners.volume,[owners.source,owners.cap,owners.laterals...])
         end
     end
