@@ -1,7 +1,7 @@
 module PartitionSurfaceBRepFunctionalChecks
 # Functional checks for top-dimension-2 partition topology — the `t21.geo`
 # shape: two adjacent Surfaces sharing a declared Curve, partitioned under
-# `Mesh.PartitionCreateTopology=1`. Upstream `PartitionMesh` creates one
+# `Mesh.PartitionCreateTopology=1`. The strict BRep path creates one
 # partition Surface child per (surface, partition) pair, one partition
 # Curve per connected run of cross-partition border edges and partition
 # Points where the dim-1 partition-entity network changes; a declared
@@ -9,6 +9,9 @@ module PartitionSurfaceBRepFunctionalChecks
 # its union partition vector instead of duplicating an entity.
 using Test, Tessella
 const A=Tessella.API
+# Exercise the incidence-checked producer even on first-order meshes
+# that also support the Gmsh-compatible partition construction.
+partition_brep(n,tags,parts)=A.mesh.partition(n,tags,parts;strict_brep=true)
 const E=Tessella.Elements
 
 # Unit square pair sharing the x=1 edge; node/Point tag i sits at vertex i.
@@ -67,8 +70,8 @@ end
 # 12 on edge (2,4) — the last carried by its declared Curve child.
 const TAGS=vcat(UInt64[101,102,103,104],UInt64(201):UInt64(207),UInt64(401):UInt64(406))
 const PARTS=Int32[1,2,1,2, 1,1,2,2,1,1,2, 1,1,2,2,1,1]
-partition!()=A.mesh.partition(2,TAGS,PARTS)
-partition_undeclared!()=A.mesh.partition(2,UInt64[101,102,103,104],Int32[1,2,1,2])
+partition!()=partition_brep(2,TAGS,PARTS)
+partition_undeclared!()=partition_brep(2,UInt64[101,102,103,104],Int32[1,2,1,2])
 children(dim,parent)=sort!([tag for (_,tag) in A.model.get_entities(dim)
     if A.model.get_parent(dim,tag)==(dim,parent)])
 child(dim,parent)=only(children(dim,parent))
@@ -228,7 +231,7 @@ end
     # A Curve cell assigned a partition no carrier face has is rejected.
     fixture!();before=snapshot()
     parts=copy(PARTS);parts[5]=Int32(2)
-    @test_throws ArgumentError A.mesh.partition(2,TAGS,parts)
+    @test_throws ArgumentError partition_brep(2,TAGS,parts)
     @test snapshot()==before
 
     # A nonmanifold edge (three faces on one edge) is rejected.
@@ -240,7 +243,7 @@ end
     A.mesh.add_elements_by_type(31,2,[501,502,503],vec(UInt64[1 1 1;2 2 2;3 4 5]))
     A.mesh.generate(2);A.option("Mesh.PartitionCreateTopology",1)
     before=snapshot()
-    @test_throws ArgumentError A.mesh.partition(2,UInt64[501,502,503],Int32[1,2,1])
+    @test_throws ArgumentError partition_brep(2,UInt64[501,502,503],Int32[1,2,1])
     @test snapshot()==before
 
     # Faces sharing an edge in the same traversal direction are rejected.
@@ -253,7 +256,7 @@ end
     A.mesh.add_elements_by_type(32,2,[502],UInt64[1,2,3])
     A.mesh.generate(2);A.option("Mesh.PartitionCreateTopology",1)
     before=snapshot()
-    @test_throws ArgumentError A.mesh.partition(2,UInt64[501,502],Int32[1,2])
+    @test_throws ArgumentError partition_brep(2,UInt64[501,502],Int32[1,2])
     @test snapshot()==before
 
     # A mesh with no Surface family still reports the original blocker.
@@ -266,7 +269,7 @@ end
     A.mesh.add_elements_by_type(1,15,[801],[1]);A.mesh.add_elements_by_type(2,15,[802],[2])
     A.mesh.generate(2);A.option("Mesh.PartitionCreateTopology",1)
     before=snapshot()
-    @test_throws ArgumentError A.mesh.partition(2,UInt64[701,801,802],Int32[1,1,2])
+    @test_throws ArgumentError partition_brep(2,UInt64[701,801,802],Int32[1,1,2])
     @test snapshot()==before
 end
 end

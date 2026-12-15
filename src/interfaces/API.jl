@@ -9244,7 +9244,7 @@ end
 # construction, for `Plugin(SimplePartition)` inside a `.geo` run.
 const LAST_PARTITION_SPLIT=Ref{Any}(nothing)
 
-function _partition(num_part,element_tags=(),partitions=())
+function _partition(num_part,element_tags=(),partitions=();strict_brep::Bool=false)
     caller="API.mesh.partition"
     count=_mesh_query_integer(num_part,caller,"num_part")
     # Upstream `partition(num_part)` falls back to `Mesh.NbPartitions` (the
@@ -9311,7 +9311,7 @@ function _partition(num_part,element_tags=(),partitions=())
         class=_cached_classification_locked(cached)
         # Gmsh's own entity and topology construction (APIPartitionGmsh.jl)
         # for the cells it covers; ghost cells still go through the producers.
-        if !ghosts && _partition_gmsh_supported(cached,class)
+        if !strict_brep && !ghosts && _partition_gmsh_supported(cached,class)
             plan=_partition_gmsh_plan(_model_locked(),cached,class,count,assignment,caller;topology)
             _commit_tagged_plan_locked!(plan;preserve_visibility=true,
                 element_tag_map=plan.visibility_tag_map)
@@ -9319,7 +9319,7 @@ function _partition(num_part,element_tags=(),partitions=())
             LAST_PARTITION_SPLIT[]=_MeshPartition(cached,Int(count),assignment)
             return nothing
         end
-        if topology || ghosts
+        if strict_brep || topology || ghosts
             plan=_partition_tet_production_plan(_model_locked(),cached,class,count,
                 assignment,caller;topology,ghosts)
             _commit_tagged_plan_locked!(plan;preserve_visibility=true,
@@ -12687,32 +12687,27 @@ every model mutation.
 """
 remove_embedded(dim_tags,dim=-1)=_remove_embedded(dim_tags,dim)
 """
-Partition the current mesh into `num_part` parts, optionally using a complete
-explicit element UID/partition list. Like upstream `createNewEntities`, a
-classified first-order mesh always materializes the partition entity layer:
-one partition child per (dimension, parent entity, partition) owner inherits
-the parent's physical memberships and becomes its cells' owner.
-`Mesh.PartitionCreateTopology` gates only the interface-connection layer on
-top of that — shared inter-partition Tri3 interfaces with opposite Region
-incidences, exterior Surface children with actual Line2 interface seams
-including nonbranching open paths across original Surfaces, signed
-Curve->Point and Surface->Curve child closures and literal shared partition
-memberships on declared Line2 Curve and Point15 Point BRep. New interface
-borders are fully covered; original
-Surface borders retain literal source incidence. Inputs without Point
-boundaries do not acquire fabricated Points. Original cell UIDs and physical
-memberships survive. Closed-source coverage remains complete; partial original
-BRep is not reconstructed.
-`Mesh.PartitionCreateGhostCells` independently adds ghost entities that expose
-neighboring cell UID aliases while the mesh retains one authoritative copy of
-each material cell. Both options default to zero.
-Coincident original/interface Tri3 supports, malformed declared topology,
-mixed/high-order or periodic inputs reject before
-publication; caches without classified UID authority or existing partition
-topology keep the plain element-assignment label record. Generated partition
-and ghost metadata can be exported as MSH4.
+    partition(num_part, element_tags=(), partitions=(); strict_brep=false)
+
+Partition the current mesh, optionally with a complete list of element tags
+and their partition numbers. The default first-order path follows Gmsh's
+entity splitting and can create a separate interface along a declared
+boundary. `Mesh.PartitionCreateTopology` defaults to 1 and controls those
+interfaces. `Mesh.PartitionCreateGhostCells` defaults to 0 and requests
+aliases for neighboring cells when enabled.
+
+Use `strict_brep=true` to check declared boundary incidence against the
+surface or volume mesh before publishing a partition. A declared boundary
+coincident with an interface retains its cell identities and receives all
+adjacent partition memberships. This path requires a classified mesh and
+supports surface and volume partitions. Inconsistent or unsupported
+boundary representations raise an `ArgumentError` without replacing the mesh.
+Ghost cells and supported higher-order families also use this producer.
+
+MSH4 preserves partition entities, their parents and ghost records.
 """
-partition(num_part,element_tags=(),partitions=())=_partition(num_part,element_tags,partitions)
+partition(num_part,element_tags=(),partitions=();strict_brep::Bool=false)=
+    _partition(num_part,element_tags,partitions;strict_brep)
 "Import the model file's STL triangulation (when available) as discrete mesh data."
 import_stl()=_import_stl()
 "Create a boundary representation from discrete mesh data (see `mesh.createTopology`)."

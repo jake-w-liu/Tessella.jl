@@ -1,33 +1,39 @@
-# Tet partition interfaces and ghost queries
+# Partitioning a tetrahedral mesh
 
-`API.mesh.partition` supports a bounded producer for bare, positive first-order Tet4
-discrete Regions. The existing assignment-only default is unchanged.
-`Mesh.PartitionCreateTopology=1` creates child Regions and one shared Tri3
-interface entity per connected component between two actual child Regions.
-Both Regions reference that interface with opposite signs. Exterior facets
-and Curve/Point boundary representations are not reconstructed. The source
-Tet order, actual node/cell UIDs and material volumes are retained.
+After generating or opening a mesh, call `Tessella.API.mesh.partition(2)` to
+divide it into two parts. For a prescribed split, supply one partition number
+for every element tag, including boundary elements.
 
-`Mesh.PartitionCreateGhostCells=1` adds actual Ghost Region query aliases for
-cells incident to nodes shared with another partition. Physical cells occur
-once in the owned mesh and in the MSH4 Elements section. Ghost metadata and
-entity queries refer to those same actual cell UIDs. Original physical groups
-are inherited by child Regions; no new physical groups are invented.
+```julia
+A = Tessella.API
+A.mesh.partition(2, element_tags, partition_numbers)
+A.write("parts.msh")
+A.mesh.unpartition()
+```
 
-Both options default to zero to preserve Tessella's existing partition
-assignment behavior. Gmsh's topology option defaults to one. This producer does
-not claim automatic METIS assignments or general-family partition parity.
-See the [partition tutorial](https://gmsh.info/doc/texinfo/gmsh.html#t21_003a-Mesh-partitioning)
-and [partition API](https://gmsh.info/doc/texinfo/gmsh.html#index-gmsh_002fmodel_002fmesh_002fpartition)
-for the corresponding Gmsh interface.
+`Mesh.PartitionCreateTopology` defaults to 1. With the default settings,
+Tessella follows Gmsh's partition construction for classified first-order
+points, lines, triangles, quadrangles and tetrahedra. It creates partition
+children and connects them through interfaces. Set the option to 0 to
+omit the interfaces while retaining ownership in MSH4.
 
-This document records the bare-Tet producer. The later
-[complete Tri3 BRep producer](partitioned_brep.md) also admits existing Surface
-children and a closed interface seam on one original Surface. Other lower
-cell/BRep contexts, referenced unsupported lower-classified Tet vertices, P2 or
-higher cells, periodic constraints, existing partition metadata, uncovered
-caller records and empty declared partitions reject before publication.
-Orphan nodes remain owned and retained. Standard MSH4 partition and ghost
-sections survive both the owned writer and API model-view writer, with ghost
-indices remapped by actual UID after serialization reorders cell blocks.
-These products require MSH4; MSH2 export rejects before opening the target file.
+## Preserving declared boundaries
+
+Use `A.mesh.partition(2, element_tags, partition_numbers; strict_brep=true)`
+for an incidence check on a discrete surface or volume mesh. The check
+compares the declared boundary to the actual cells before replacing the
+mesh. Use a complete assignment and make sure each part owns a cell of
+the top dimension. The [boundary representation guide](partitioned_brep.md)
+describes shared surfaces and the treatment of coincident cells.
+
+## Ghost cells and export
+
+`Mesh.PartitionCreateGhostCells` defaults to 0. Set it to 1 to query
+neighboring cells through ghost entities. The owned mesh holds a single
+copy of each material cell. Ghost records reference the same element tags.
+
+Choose MSH4 for partition entities, parents and ghost records. With the
+CLI's `-part_split` option, MSH4 files include the shared interfaces when
+topology is enabled. Split MSH2 files store the owner and negative ghost
+destinations in each owned element's tags. They omit generated interface
+cells. Use `API.open` to import MSH2 partition tags into a session.
