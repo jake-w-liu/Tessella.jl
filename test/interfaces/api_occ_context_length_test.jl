@@ -27,6 +27,39 @@ function with_model(f,build)
     end
 end
 
+@testset "Translated boxes use the stored corner and spans" begin
+    for corner in ((10,20,30,1,2,3),(-20,-10,12,-1,2,-3))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.model.add_box(corner...)
+            @test A.option("General.BoundingBoxSize") ≈ sqrt(14.0) atol=1e-14
+        finally
+            A.finalize()
+        end
+        # A .geo Box is constructed before the OpenCASCADE registry needs
+        # its topology. Its bounds and edge grading agree with addBox.
+        function grading()
+            lc=A.option("General.BoundingBoxSize")
+            A.mesh.generate(1)
+            return lc,A.mesh.get_nodes()[2]
+        end
+        expected=with_model(grading,o->o.add_box(corner...))
+        mktempdir() do directory
+            path=joinpath(directory,"translated.geo")
+            write(path,"SetFactory(\"OpenCASCADE\");\nBox(1)={$(join(corner,','))};\n")
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                A.open(path)
+                @test grading()==expected
+            finally
+                A.finalize()
+            end
+        end
+    end
+end
+
 @testset "CTX::lc of an OpenCASCADE model is Gmsh's" begin
     converted(build)=o->o.convert_to_nurbs([(3,build(o))])
     for (name,build,lc) in (
