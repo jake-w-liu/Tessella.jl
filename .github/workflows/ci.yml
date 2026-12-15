@@ -30,13 +30,15 @@ jobs:
       matrix:
         julia: ['1.12', '1.13']
     steps:
-      - uses: actions/checkout@v4
-      - uses: julia-actions/setup-julia@v2
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.julia }}
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Test the optional Gridap extension without GridapGmsh
-        shell: julia --startup-file=no --check-bounds=yes --compiled-modules=existing --compile=min -O0 {0}
+        shell: julia --startup-file=no {0}
         env:
           JULIA_PKG_PRECOMPILE_AUTO: '0'
         run: |
@@ -44,7 +46,8 @@ jobs:
           Pkg.activate(; temp=true)
           Pkg.develop(path=pwd())
           Pkg.add("Gridap")
-          include(joinpath(pwd(), "test/integration/gridap_test.jl"))
+          project = dirname(Base.active_project())
+          run(`$(Base.julia_cmd()) --project=$project --startup-file=no --check-bounds=yes --compiled-modules=existing --compile=min -O0 test/integration/gridap_test.jl`)
 
   test:
     runs-on: ${{ matrix.os }}
@@ -54,11 +57,13 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         julia: ['1.12', '1.13']
     steps:
-      - uses: actions/checkout@v4
-      - uses: julia-actions/setup-julia@v2
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.julia }}
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Add swap space for compiling the package image
         if: runner.os == 'Linux'
         run: |
@@ -85,11 +90,13 @@ jobs:
   coverage:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: julia-actions/setup-julia@v2
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
         with:
           version: '1.13'
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Instantiate dependencies
         run: julia --project=. --startup-file=no -e 'using Pkg; Pkg.instantiate(;allow_autoprecomp=false)'
       - name: Run compiled native kernel coverage
@@ -99,7 +106,7 @@ jobs:
       - uses: julia-actions/julia-processcoverage@v1
         with:
           directories: src
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: coverage-native-kernels-julia-1.13
           path: lcov.info
@@ -130,11 +137,13 @@ jobs:
     env:
       TESSELLA_TEST_SHARD: ${{ matrix.part }}/3
     steps:
-      - uses: actions/checkout@v4
-      - uses: julia-actions/setup-julia@v2
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
         with:
-          version: '1.14.0-beta1'
-      - uses: julia-actions/cache@v2
+          version: '1.14.0-beta2'
+      - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Instantiate dependencies
         run: julia --project=. --startup-file=no -e 'using Pkg; Pkg.instantiate(;allow_autoprecomp=false)'
       - name: Run interpreted session API coverage
@@ -142,7 +151,7 @@ jobs:
       - uses: julia-actions/julia-processcoverage@v1
         with:
           directories: src
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: coverage-session-api-julia-1.14-part-${{ matrix.part }}
           path: lcov.info
@@ -152,8 +161,8 @@ jobs:
     needs: coverage-api
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: coverage-session-api-julia-1.14-part-*
           path: api-coverage
@@ -165,11 +174,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: julia-actions/setup-julia@v2
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
         with:
           version: '1.13'
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
       - name: Add swap space for compiling the package image
         if: runner.os == 'Linux'
         run: |
