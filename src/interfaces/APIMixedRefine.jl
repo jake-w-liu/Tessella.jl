@@ -462,7 +462,9 @@ function _mixed_refine_locked!(m,cached::MixedMesh,max_nodes,max_cells;
         _commit_tagged_plan_locked!(result.plan;authority=stored_class.public_tags.authority,
             reconcile_records=!_dim01_plan_records_reconciled(result.plan))
         authority=result.plan.model.meshing.mesh_authority
-        authority===nothing || return _copy_mesh(authority.carrier)
+        # Present the refined simplex in the same public node order as
+        # generate() and get(), independently of producer traversal order.
+        authority===nothing || return _higher_returned_mesh(authority)
     else
         _validate_retained_cache_references(m,cached,result.class,"API.mesh.refine")
         _replace_mesh_cache_locked!(result.mesh,result.class)
