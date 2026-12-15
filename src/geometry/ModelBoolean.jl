@@ -4064,12 +4064,12 @@ end
 # chain's first edge, then the rest backwards). Measured against Gmsh 4.15.2
 # (`getBoundary(combined=false)` of fragmented slabs, cut, fused and
 # fragmented boxes). Faces the walk does not reach keep their order after it.
-function _brep_shell_bfs(cf::Vector{Int},wires)
+function _brep_shell_bfs(cf::Vector{Int},wires,edge_key=ar->ar.key)
     n=length(cf)
     n<=2 && return cf
     at=Dict{Any,Vector{Int}}()
     for (k,fi) in enumerate(cf), w in wires[fi], ar in w
-        v=get!(Vector{Int},at,ar.key)
+        v=get!(Vector{Int},at,edge_key(ar))
         k in v || push!(v,k)
     end
     seen=falses(n)
@@ -4083,7 +4083,7 @@ function _brep_shell_bfs(cf::Vector{Int},wires)
             k=order[i];i+=1
             for w in wires[cf[k]], j in Iterators.flatten((1:min(1,length(w)),
                                                           length(w):-1:2))
-                for q in at[w[j].key]
+                for q in at[edge_key(w[j])]
                     seen[q] && continue
                     seen[q]=true;push!(order,q)
                 end
@@ -4091,6 +4091,25 @@ function _brep_shell_bfs(cf::Vector{Int},wires)
         end
     end
     return cf[order]
+end
+
+# The shell splitter visits the original faces before the cut discards
+# material. If the first face disappears, start on its first surviving
+# neighbour in that walk. Scanning only the output faces can pick the
+# opposite end of a solid before any of the newly shortened side faces.
+function _brep_cut_shell_seed(cf,kept,rep)
+    faces=rep.faces
+    isempty(faces) && return 0
+    any(fi->kept[fi].stag==first(faces).stag,cf) && return 0
+    first_use=Dict{Int,Int}()
+    for (k,fi) in enumerate(cf)
+        get!(first_use,kept[fi].stag,k)
+    end
+    for i in _brep_shell_bfs(collect(eachindex(faces)),[f.wires for f in faces],first)
+        seed=get(first_use,faces[i].stag,0)
+        seed!=0 && return seed
+    end
+    return 0
 end
 
 # The faces of one result shell in OpenCASCADE's order. A solid the
@@ -4101,7 +4120,7 @@ end
 # coincident wall owned by a lower operand where its own face was (Gmsh
 # 4.15.2's compsolid.geo: two boxes touching on part of a face).
 function _brep_shell_faces(cf::Vector{Int},kept,wires,own::Int,draft::Bool,
-                           rank)
+                           rank,seed::Int=0)
     if draft
         key(fi)=begin
             s=kept[fi]
@@ -4113,7 +4132,7 @@ function _brep_shell_faces(cf::Vector{Int},kept,wires,own::Int,draft::Bool,
         end
         return sort(cf;by=key)
     end
-    k=argmin([get(rank,fi,typemax(Int)) for fi in cf])
+    k=seed==0 ? argmin([get(rank,fi,typemax(Int)) for fi in cf]) : seed
     k==1 || (cf=vcat(cf[k:k],cf[1:k-1],cf[k+1:end]))
     return _brep_shell_bfs(cf,wires)
 end
@@ -7619,7 +7638,12 @@ function _brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},
             isempty(extras[fidx]) || (touched[i]=true)
             regions,arcs,cycles=_brep_face_regions(
                 S,f,i,es,secs_pf[i][fidx],extras[fidx],tol,caller)
-            po = _brep_path_order(S, f, regions, arcs, cycles, tol; sections=secs_pf[i][fidx])
+            shared=if op===:difference && f.sg.occ===:plane && length(regions)>1 &&
+                      !isempty(extras[fidx]) && !isempty(imps[i][fidx])
+                _brep_imprinted_lines(S,f,solids,imps[i][fidx],tol)
+            end
+            po=_brep_path_order(S,f,regions,arcs,cycles,tol;
+                sections=secs_pf[i][fidx],shared)
             pfirsts=nothing
             if po===nothing
                 regions=_brep_regions_from_first_vertex(S,f,regions,arcs,cycles)
@@ -7806,6 +7830,30 @@ function _brep_regions_from_first_vertex(S,f,regions,arcs,cycles)
     return vcat([regions[k]],regions[1:k-1],regions[k+1:end])
 end
 
+# A whole line coincident with another operand's edge becomes a common
+# block. In the wire splitter it then iterates from its start, just as a
+# split edge does, even though it still spans the original parameter range.
+function _brep_imprinted_lines(S,f,solids,imprints,tol)
+    shared=Set{Int}()
+    for wire in f.wires, (eidx,_,_) in wire
+        e=S.edges[eidx]
+        e.curve.kind===:line || continue
+        a,b=S.pts[e.v1],S.pts[e.v2]
+        for (j,items) in imprints, imp in items
+            other=solids[j]
+            g=other.edges[imp.eidx]
+            g.curve.kind===:line || continue
+            c,d=other.pts[g.v1],other.pts[g.v2]
+            if (_b3dist(a,c)<=tol && _b3dist(b,d)<=tol) ||
+               (_b3dist(a,d)<=tol && _b3dist(b,c)<=tol)
+                push!(shared,S.ctags[eidx])
+                break
+            end
+        end
+    end
+    return shared
+end
+
 # OpenCASCADE's face builder (BOPAlgo_BuilderFace) on a face a section or
 # imprint edge lies on. Its wire splitter takes the face's edges as
 # BOPAlgo_Builder::BuildSplitFaces lists them — the source face's edges in
@@ -7828,21 +7876,22 @@ end
 #
 # `sheet`: the source is a sheet, whose wire is stored as its chain and
 # whose edges (BRepBuilderAPI_MakeEdge) iterate from their start.
-function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false, sections=())
+function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false, sections=(),shared=nothing)
     isempty(regions) && return nothing
     (isempty(f.wires) || isempty(f.wires[1])) && return nothing
-    # only a face that is rebuilt: a section lies on it, or (a sheet)
-    # another sheet's edge. A solid's face that only another solid's edge
-    # crosses keeps the older rules: a box cut by a cylinder whose end
-    # circles lie in two of its faces (transfinite.geo) numbers as they say.
+    # A section, a sheet edge, or a linear imprint across a planar cut
+    # requires the wire walk. A cylinder's end circles on the cutting
+    # planes keep their own ordering (transfinite.geo).
     own=Set{Int}()
-    if sheet
+    if sheet || shared!==nothing
         for w in f.wires, (eidx,_,_) in w
             push!(own,S.ctags[eidx])
         end
     end
-    any(ar->!(ar.key isa Tuple && ar.key[1]===:e &&
-              (!sheet || ar.key[2] in own)),arcs) || return nothing
+    any(arcs) do ar
+        !(ar.key isa Tuple && ar.key[1]===:e) ||
+            ((sheet || (shared!==nothing && ar.crv.kind===:line)) && !(ar.key[2] in own))
+    end || return nothing
     # the source face's winding against the traced cycles: the walk runs in
     # the face's own orientation
     sa=0.0
@@ -7906,7 +7955,8 @@ function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false, section
                 lo,hi=minmax(ed.t0,ed.t1)
                 a,b=minmax(ar.key[3],ar.key[4])
                 ptol=1e-9*max(1.0,abs(lo),abs(hi))
-                first_hi=abs(a-lo)<=ptol && abs(b-hi)<=ptol
+                first_hi=abs(a-lo)<=ptol && abs(b-hi)<=ptol &&
+                    (shared===nothing || !(ar.key[2] in shared))
                 break
             end
         end
@@ -9035,9 +9085,11 @@ function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
                 elseif natural
                     own=trailing_zeros(p.srcs)+1
                     draft=_brep_piece_draft(p.comps,kept,own,length(image[own]))
-                    rk=draft ? nothing :
+                    seed=!draft && op===:difference && length(image[own])==1 &&
+                        haskey(srcrep,own) ? _brep_cut_shell_seed(cf,kept,srcrep[own]) : 0
+                    rk=draft || seed!=0 ? nothing :
                         get!(()->_brep_block_rank(kept,natw,own),ranks,own)
-                    cf=_brep_shell_faces(cf,kept,natw,own,draft,rk)
+                    cf=_brep_shell_faces(cf,kept,natw,own,draft,rk,seed)
                 end
                 stags=Int[]
                 for fi in cf
