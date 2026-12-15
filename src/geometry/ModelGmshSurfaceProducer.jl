@@ -2,8 +2,6 @@
 # lower-dimensional products determine identity; coordinates only verify an
 # existing identity and evaluate its Surface parametrization.
 import ..Mesh2D
-using ..SizeField: AbstractAnisoField, BoundedSize, GMSH_MAX_SIZE
-import ..SizeField: metric_at
 struct _GmshNativePlaneFrame
     origin::NTuple{3,Float64}
     first::NTuple{3,Float64}
@@ -931,49 +929,9 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
             push!(model_vertices,Int32(row))
         end
         extend=_resolved_extend_from_boundary(m,2,tag)
-        # Tensor background arm: when the resolved size selection is a metric
-        # field, hand the trace a per-cell evaluator. Each cavity in-circle
-        # test and circumcenter then uses the tensor pulled back at the cell's
-        # lifted centroid; the queue's scalar criterion keeps the same
-        # directional-size policy as `_metric_surface_algorithm_field`.
-        lift=_GmshNativeSurfaceLift(frame)
-        trace_metric=let raw=options.inner_field===nothing ? size_field :
-                            options.inner_field
-            # This arm only serves algorithms 5 and 6, which read a tensor
-            # field through its scalar operator upstream (BGM_MeshSize).
-            if raw isa AbstractAnisoField && !(algorithm in _SCALAR_BACKGROUND_ALGORITHMS)
-                lc_min=isnan(options.lc_min) ? 0.0 : options.lc_min
-                lc_max=isnan(options.lc_max) ? GMSH_MAX_SIZE : options.lc_max
-                lo=min(lc_min,lc_max)
-                hi=max(lo,min(lc_max,options.ctx_lc))
-                wrapped=BoundedSize(raw;size_min=lo,size_max=hi,
-                                    factor=options.lc_factor)
-                f=frame.first;s=frame.second;entity=(2,tag)
-                fallback=(Mesh2D._gmsh_dot3(f,f),Mesh2D._gmsh_dot3(f,s),
-                          Mesh2D._gmsh_dot3(s,s))
-                (u,v)->begin
-                    w=lift(u,v)
-                    mm=try
-                        metric_at(wrapped,w[1],w[2],w[3],entity)
-                    catch err
-                        err isa InterruptException && rethrow()
-                        return fallback
-                    end
-                    (mm.m11*f[1]*f[1]+mm.m22*f[2]*f[2]+mm.m33*f[3]*f[3]+
-                     2*(mm.m12*f[1]*f[2]+mm.m13*f[1]*f[3]+mm.m23*f[2]*f[3]),
-                     mm.m11*f[1]*s[1]+mm.m22*f[2]*s[2]+mm.m33*f[3]*f[3]+
-                     mm.m12*(f[1]*s[2]+f[2]*s[1])+mm.m13*(f[1]*s[3]+f[3]*s[1])+
-                     mm.m23*(f[2]*s[3]+f[3]*s[2]),
-                     mm.m11*s[1]*s[1]+mm.m22*s[2]*s[2]+mm.m33*s[3]*s[3]+
-                     2*(mm.m12*s[1]*s[2]+mm.m13*s[1]*s[3]+mm.m23*s[2]*s[3]))
-                end
-            else
-                (Mesh2D._gmsh_dot3(frame.first,frame.first),
-                 Mesh2D._gmsh_dot3(frame.first,frame.second),
-                 Mesh2D._gmsh_dot3(frame.second,frame.second))
-            end
-        end
-        trace=if occ_chart && trace_metric isa NTuple{3,Float64}
+        # Algorithms 5 and 6 use the field's scalar value for sizing.
+        # The metric here describes only the face parametrization.
+        trace=if occ_chart
             Mesh2D._gmsh_surface_trace(T,inside,source.world,
                 _GmshOCCLift(occ_geometry),element_high_water,sizes,
                 background_sizes,extend>0 || extend==-2;
@@ -981,10 +939,12 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
                 metric=Mesh2D._GmshFirstFundamental(_GmshOCCFirstForm(occ_geometry)),
                 initial)
         else
-            Mesh2D._gmsh_surface_trace(T,inside,source.world,lift,
+            metric=(Mesh2D._gmsh_dot3(frame.first,frame.first),
+                    Mesh2D._gmsh_dot3(frame.first,frame.second),
+                    Mesh2D._gmsh_dot3(frame.second,frame.second))
+            Mesh2D._gmsh_surface_trace(T,inside,source.world,_GmshNativeSurfaceLift(frame),
                 element_high_water,sizes,background_sizes,extend>0 || extend==-2;
-                temporary_cells=length(source.tags)==3 ? 0 : count(inside),
-                metric=trace_metric,initial)
+                temporary_cells=count(inside),metric,initial)
         end
         insertion=refine!(T;min_angle_deg=0,gmsh_insertion=true,
             gmsh_algorithm=algorithm==5 ? :delaunay : :frontal,
