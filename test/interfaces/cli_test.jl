@@ -317,13 +317,35 @@ Physical Volume("domain", 72) = {1};
         @test embedded_volume.physical_names==Dict(
             (0,51)=>"sheet points",(1,52)=>"sheet curves",
             (2,53)=>"sheet",(3,54)=>"domain")
-        # Open parity item, failing on purpose: Gmsh 4.15.2 keeps the embedded
-        # Curve 104 as one line through the embedded Point 106 lying on it
-        # (7 line elements, 984 tetrahedra, 316 nodes); Tessella's surface
-        # pass writes it back split at Point 106 (8 lines), and the volume
-        # then has 917 tetrahedra on 307 nodes.
+        # Gmsh 4.15.2 keeps Curve 104 as one Line. Point 106 belongs to
+        # the sheet, so its two half-edges occur only in the higher cells.
+        sheet_data=embedded_volume.entity_data
+        coords=embedded_volume.coords
+        @test size(coords)==(3,316)
+        @test Dict(block.msh=>size(block.nodes,2) for block in embedded_volume.blocks)==
+              Dict(15=>6,1=>7,2=>16,4=>984)
+        a,b,c=(only(findall(==((0,Int32(tag))),sheet_data.node_entities))
+               for tag in (104,105,106))
+        @test coords[:,[a,b,c]]==[0.3 0.7 0.5;0.35 0.35 0.35;0.5 0.5 0.5]
+        i=only(findall(block->block.msh==1,embedded_volume.blocks))
+        j=only(findall(==(104),sheet_data.block_entities[i]))
+        @test embedded_volume.blocks[i].nodes[:,j]==[a,b]
+        @test c ∉ embedded_volume.blocks[i].nodes
+        sheet=only(block.nodes for block in embedded_volume.blocks if block.msh==2)
+        tets=only(block.nodes for block in embedded_volume.blocks if block.msh==4)
+        for endpoint in (a,b)
+            @test count(face->endpoint in face && c in face,eachcol(sheet))==2
+            @test any(cell->endpoint in cell && c in cell,eachcol(tets))
+        end
+        @test all(face->count(cell->all(in(cell),face),eachcol(tets))==2,eachcol(sheet))
+        @test sum(Tessella.MeshTypes.triangle_area(
+            (Tuple(coords[:,n]) for n in face)...) for face in eachcol(sheet))≈0.18 atol=1e-14
+        volumes=[Tessella.MeshTypes.tet_signed_volume(
+            (Tuple(coords[:,n]) for n in cell)...) for cell in eachcol(tets)]
+        @test all(>(0.0),volumes)
+        @test sum(volumes)≈1.0 atol=1e-13
         @test mixed_crc(embedded_volume).sha==
-              "c52d01fa89b0c87b3ca9ad41f9877e6e7e35c2b47afd46831df5c8675eed26f2"
+              "4db92600c0c24d98bd4a2ea8c6efa973eeb03429c5c499ecc52421398abab6a9"
 
         explicit_shell_input=joinpath(directory,"explicit-shell.geo")
         explicit_shell_output=joinpath(directory,"explicit-shell.msh")
@@ -368,8 +390,9 @@ Physical Volume("domain", 72) = {1};
         @test read(list_variable_input,String)==_LIST_VARIABLE_CLI_GEO
         list_variable_mesh=read_mixed_msh(list_variable_output)
         @test validate(list_variable_mesh).ok
+        @test count(link->link.dim==2,list_variable_mesh.periodic_links)==2
         @test mixed_crc(list_variable_mesh).sha==
-              "9ae3a60302348a0796eac739caec44cad54ffd4c9170e10e3c430e6c002465ad"
+              "8f0d1e30e405a84189522c4d569a6027b5495984372b65aa1de3af2b2e0c7a9b"
         @test list_variable_mesh.physical_names==Dict(
             (0,61)=>"corners",(0,65)=>"face probes",(1,62)=>"edges",
             (2,63)=>"boundary",(3,64)=>"domain")
@@ -384,8 +407,9 @@ Physical Volume("domain", 72) = {1};
         @test validate(dynamic_tag_mesh).ok
         # Gmsh 4.15.2 `-3` gives the same 83 nodes, 36 lines, 160 triangles
         # and 188 tetrahedra at the same positions.
+        @test count(link->link.dim==2,dynamic_tag_mesh.periodic_links)==2
         @test mixed_crc(dynamic_tag_mesh).sha==
-              "9d46557219488041b41716230ec11ad024b4f5d3b8b22d1a2eaa0d083ad8af6b"
+              "67358c9a447ce83fb158f9d3b03439d69be9136f839d601a54abd2fba8f9bff6"
         @test dynamic_tag_mesh.physical_names==Dict(
             (0,61)=>"corners",(0,65)=>"face probes",(1,62)=>"edges",
             (2,63)=>"boundary",(3,64)=>"domain")
@@ -450,8 +474,9 @@ Physical Volume("domain", 72) = {1};
         periodic_surface_volume=read_mixed_msh(
             periodic_surface_volume_output)
         @test validate(periodic_surface_volume).ok
+        @test count(link->link.dim==2,periodic_surface_volume.periodic_links)==2
         @test mixed_crc(periodic_surface_volume).sha==
-              "9ae3a60302348a0796eac739caec44cad54ffd4c9170e10e3c430e6c002465ad"
+              "8f0d1e30e405a84189522c4d569a6027b5495984372b65aa1de3af2b2e0c7a9b"
         @test length(periodic_surface_volume.periodic_links)==15
         @test sort([(Int(link.slave_entity),Int(link.master_entity),
                      length(link.slave_nodes))

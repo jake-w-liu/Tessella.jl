@@ -781,7 +781,8 @@ function _model_native_volume_input_constraints(m,volume,geometry,authority,call
     tags!==nothing && allunique(tags) && length(tags)==nnodes(geometry.surface) ||
         throw(ArgumentError("$caller: actual Volume[$volume] lacks unique initial row bindings"))
     rows=Dict(uid=>Int32(row) for (row,uid) in enumerate(tags))
-    _,curves,surfaces,_,_,boundaries=_model_volume_embedding_inventory(m,volume,caller)
+    _,curves,surfaces,sheet_points,sheet_curves,boundaries=
+        _model_volume_embedding_inventory(m,volume,caller)
     boundary_set=Set(abs.(boundaries))
     outer=Tuple{Int,UInt64,NTuple{3,Int32}}[]
     embedded=Tuple{Int,UInt64,NTuple{3,Int32}}[]
@@ -807,7 +808,67 @@ function _model_native_volume_input_constraints(m,volume,geometry,authority,call
         product===nothing && continue
         _model_native_constraint_edges!(edges,curve,product::MixedMesh,actual_row,caller)
     end
+    for surface in surfaces
+        points=sheet_points[surface]
+        lines=sheet_curves[surface]
+        (isempty(points) || isempty(lines)) && continue
+        # The face producer preserves independently embedded Line cells.
+        # A Point carried by the same sheet can split a Line's realization
+        # in the tetrahedra. Bind that Point by its actual UID, then certify
+        # all subedges against the sheet and the final tetrahedra.
+        faces=surface in boundary_set ? outer : embedded
+        rows_on_sheet,sheet_edges=_model_projection_face_topology(
+            face for (tag,_,face) in faces if tag==surface)
+        candidates=Int32[]
+        for point in points
+            product=_model_mesh_product(authority,0,point;caller,shared=true)
+            product===nothing && continue
+            for block in product.blocks, node in block.nodes
+                row=actual_row(product,node)
+                row in rows_on_sheet && push!(candidates,row)
+            end
+        end
+        isempty(candidates) && continue
+        unique!(candidates)
+        for index in eachindex(edges)
+            curve,label,edge=edges[index]
+            curve in lines && !(minmax(edge...) in sheet_edges) || continue
+            chain=_model_sheet_line_chain(geometry.surface,edge,candidates,sheet_edges)
+            chain===nothing && throw(ArgumentError(
+                "$caller: Surface[$surface] lost actual embedded Curve[$curve] Line cell $label"))
+            edges[index]=(curve,label,(chain[1],chain[2]))
+            for i in 2:length(chain)-1
+                push!(edges,(curve,label,(chain[i],chain[i+1])))
+            end
+        end
+    end
     return (outer_faces=outer,embedded_faces=embedded,edges=edges)
+end
+
+# Only exact collinearity and a strictly ordered, gap-free chain of actual
+# sheet edges justify replacing a Line chord in the volume certificate.
+function _model_sheet_line_chain(mesh,edge,candidates,sheet_edges)
+    u,v=edge
+    p,q=_pt3(mesh,u),_pt3(mesh,v)
+    axis=argmax(abs.(q.-p))
+    lo,hi=minmax(p[axis],q[axis])
+    chain=Int32[u]
+    for row in candidates
+        x=_pt3(mesh,row)
+        lo<x[axis]<hi || continue
+        all(i->i==axis || orient2((p[axis],p[i]),(q[axis],q[i]),
+                                   (x[axis],x[i]))==0,1:3) || continue
+        push!(chain,row)
+    end
+    length(chain)>1 || return nothing
+    push!(chain,v)
+    sort!(chain;by=row->mesh.coords[axis,row],rev=p[axis]>q[axis])
+    for i in 1:length(chain)-1
+        a,b=chain[i],chain[i+1]
+        mesh.coords[axis,a]!=mesh.coords[axis,b] || return nothing
+        minmax(a,b) in sheet_edges || return nothing
+    end
+    return chain
 end
 
 # The bodies of the two loops above, behind a typed product: the product

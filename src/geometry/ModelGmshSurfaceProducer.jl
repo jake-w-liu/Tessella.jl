@@ -930,6 +930,22 @@ function _gmsh_native_surface_recombine_births(product,mesh,protected,caller)
         births,high_water)
 end
 
+# Points embedded in a face can split a triangulation constraint without
+# being vertices of the corresponding Line product. Record only free Point
+# rows before the face walk. Forced subdivisions already belong to segments.
+function _gmsh_free_surface_point_tags(source,m,tag,caller)
+    isempty(source.internals) && return nothing
+    points,_=_model_surface_embedding_tags(m,tag,caller)
+    isempty(points) && return nothing
+    free=Set(source.tags[source.point_positions[p]] for p in points)
+    for (a,b,_) in source.segments
+        delete!(free,source.tags[a])
+        delete!(free,source.tags[b])
+        isempty(free) && return nothing
+    end
+    return free
+end
+
 function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
                                        high_water,caller;algorithm=3,size_field=nothing,
                                        element_high_water=UInt64(0),
@@ -971,6 +987,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
         quad_input===nothing
     occ_geometry=occ_chart ? m.surface_geometry[tag] : nothing
     initial=nothing
+    free_points=_gmsh_free_surface_point_tags(source,m,tag,caller)
     if occ_chart
         T,inside,initial=_gmsh_native_ruled_initial(source,tag,
             _GmshOCCFirstForm(occ_geometry))
@@ -978,6 +995,18 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
         T=_gmsh_native_surface_initial(source,tag;cleanup_faces=algorithm==3)
     end
     curve_chains=_gmsh_native_surface_curve_chains(source)
+    if free_points!==nothing
+        # A periodic relation needs every recovered vertex to synchronize
+        # both sides. Ordinary embedded Lines retain their original cells.
+        _,embedded_curves=_model_surface_embedding_tags(m,tag,caller)
+        for curve in embedded_curves
+            chain=get(curve_chains,Int32(curve),nothing)
+            chain===nothing && continue
+            any(c->c.dim==1 && (c.slave_entity==curve || c.master_entity==curve),
+                values(m.periodic)) && continue
+            filter!(uid->!(uid in free_points),chain)
+        end
+    end
     # The committed dim-1 write-back restores each consumed Curve's own
     # (pre-coarse) chain — the temporary paired Line constructors never
     # leave this producer. Genuinely grown chains splice their minted
