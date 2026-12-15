@@ -129,55 +129,42 @@ function _native_relocate3d_locked!(iterations,pairs,caller)
     actual,actual_class=_dim01_actual_cache(cached,class;physical_names=model.physical_names)
     isempty(pairs) || @warn "Entity selection in the mesh optimizer is ignored"
     source=Model._model_mesh_transaction_copy(model)
-    assembly=_Dim01Assembly(_Dim01Node[],_Dim01Cell[],Dict{UInt64,Int32}(),
-        NODE_TAG_MAX[],ELEMENT_TAG_MAX[],typemax(Int32),typemax(Int32),caller)
-    mapping=_dim01_ingest!(assembly,source,actual,actual_class;preserve_source_order=true)
     admitted=iszero(OPTIONS["General.AbortOnError"]) || NATIVE_LOOKUP_QUERY_ERRORS[]==0
-    if admitted && iterations!=0 && iterations>=-1
-        regions=Dict{Int,Vector{_NativeRelocate3DCell}}()
-        for cell in assembly.cells
-            cell.owner[1]==3 || continue
-            entry=_native_relocate3d_cell(cell,caller)
-            entry===nothing && continue
-            push!(get!(()->_NativeRelocate3DCell[],regions,Int(cell.owner[2])),entry)
-        end
-        for (_,region) in model_entities(source,3)
-            cells=get(regions,region,nothing)
-            cells===nothing && continue
-            adjacency=Dict{Int32,Vector{_NativeRelocate3DCell}}()
-            for entry in cells,position in entry.cell.nodes
-                push!(get!(()->_NativeRelocate3DCell[],adjacency,position),entry)
-            end
-            order=sort!(collect(keys(adjacency));by=node->assembly.nodes[node].tag)
-            # The CPP's relax argument is unused by relocateVertexGolden.
-            # Its loop intentionally performs niter+2 passes, including one
-            # pass for -1; zero is an explicit early return before that loop.
-            for _ in 1:(iterations+2),node in order
-                _native_relocate3d_vertex!(assembly,node,adjacency[node])
-            end
-        end
-    end
-    isempty(assembly.nodes) && isempty(assembly.cells) && return nothing
     renumber=!iszero(OPTIONS["Mesh.Renumber"])
-    plan=_dim01_finish!(assembly,source,model_entities(source),Set{Tuple{Int,Int32}}(),
-        falses(length(assembly.nodes)),renumber,false;
-        save_all=!iszero(OPTIONS["Mesh.SaveAll"]),source_mesh=actual,
-        source_node_positions=mapping)
-    if cached isa MixedMesh && (!isempty(cached.ancillary_sections) ||
-        !isempty(cached.data_sections) || cached.partition_data!==nothing)
-        cached.entity_data!==nothing ||
-            (isempty(cached.data_sections) && cached.partition_data===nothing) ||
-            throw(ArgumentError("$caller: retained file rows require explicit public-ID metadata"))
-        sections=_reclassify_data_sections(cached,plan.mesh,plan,caller)
-        partition=_reclassify_partition_data(cached,plan.mesh,plan,caller)
-        preserved=MixedMesh(plan.mesh.coords,plan.mesh.blocks;
-            physical_names=plan.mesh.physical_names,entity_data=plan.mesh.entity_data,
-            elementary_entities=plan.mesh.elementary_entities,periodic_links=plan.mesh.periodic_links,
-            ancillary_sections=cached.ancillary_sections,data_sections=sections,partition_data=partition)
-        plan=merge(plan,(mesh=preserved,class=_mixed_rebind_class(plan.class,preserved),))
-    end
+    plan=_native_volume_optimize_plan(source,actual,actual_class,caller;
+        cached,admitted,renumber,save_all=!iszero(OPTIONS["Mesh.SaveAll"]),
+        node_max=NODE_TAG_MAX[],element_max=ELEMENT_TAG_MAX[],
+        relocation_iterations=iterations)
+    plan===nothing && return nothing
     _commit_tagged_plan_locked!(plan;preserve_visibility=true,
         element_tag_map=plan.visibility_tag_map)
     renumber && _native_lookup_invalidate_locked!()
+    return nothing
+end
+
+function _native_relocate3d_vertices!(assembly,source,iterations,caller)
+    (iterations==0 || iterations < -1) && return nothing
+    regions=Dict{Int,Vector{_NativeRelocate3DCell}}()
+    for cell in assembly.cells
+        cell.owner[1]==3 || continue
+        entry=_native_relocate3d_cell(cell,caller)
+        entry===nothing && continue
+        push!(get!(()->_NativeRelocate3DCell[],regions,Int(cell.owner[2])),entry)
+    end
+    for (_,region) in model_entities(source,3)
+        cells=get(regions,region,nothing)
+        cells===nothing && continue
+        adjacency=Dict{Int32,Vector{_NativeRelocate3DCell}}()
+        for entry in cells,position in entry.cell.nodes
+            push!(get!(()->_NativeRelocate3DCell[],adjacency,position),entry)
+        end
+        order=sort!(collect(keys(adjacency));by=node->assembly.nodes[node].tag)
+        # The CPP's relax argument is unused by relocateVertexGolden.
+        # Its loop intentionally performs niter+2 passes, including one
+        # pass for -1; zero is an explicit early return before that loop.
+        for _ in 1:(iterations+2),node in order
+            _native_relocate3d_vertex!(assembly,node,adjacency[node])
+        end
+    end
     return nothing
 end

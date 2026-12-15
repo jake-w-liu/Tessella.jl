@@ -160,8 +160,8 @@ using ..Elements: read_mixed_msh, write_mixed_msh, MixedMesh, ElementBlock, msh_
 using ..Model: add_discrete_entity!, DiscreteEntity, _record_append_node!,
                _record_append_element!, _model_fresh_element_tag
 using ..MeshTypes: validate
-using ..Optimize: smooth_optimize, _laplacian_smooth_tri_cache
-using ..Mesh3D: _netgen_optimize_tetrahedra, adapt_mesh
+using ..Optimize: _laplacian_smooth_tri_cache
+using ..Mesh3D: adapt_mesh
 using ..IO: _geo_gmsh_number
 using ..Transform: _affine_coordinate, _periodic_affine_3x4
 using LinearAlgebra: norm, svd
@@ -11968,8 +11968,9 @@ end
 # Geometry keeps its established simplex carrier even when an actual producer
 # stores those constructors in MixedMesh blocks. Public native products remain
 # in the authority; only this detached geometry merge changes representation.
-function _geo_simplex_geometry_part(part::MixedMesh,bindings)
-    all(block->block isa ElementBlock && (isempty(block.nodes) || block.msh in (1,2,4)),part.blocks) ||
+function _geo_simplex_geometry_part(part::MixedMesh,bindings;skip_points=false)
+    all(block->block isa ElementBlock && (isempty(block.nodes) || block.msh in (1,2,4) ||
+        (skip_points && block.msh==15)),part.blocks) ||
         throw(ArgumentError("execute_geo: geometry part contains non-simplex constructors"))
     bindings===nothing || length(bindings)==length(part.blocks) || throw(ArgumentError(
         "execute_geo: geometry constructor blocks do not align"))
@@ -13002,6 +13003,41 @@ function _geo_transform_mesh_nodes!(mesh,owner,matrix,wanted)
     return nothing
 end
 
+# A region optimizer changes vertex and cell identities, including when
+# the counts happen to stay equal. Use the actual entity classification,
+# then publish its geometry and tag maps together as for RefineMesh.
+function _geo_optimize_regions!(m,context,method,caller)
+    api=getfield(parentmodule(@__MODULE__),:API)
+    _geo_sync_physical_view_if_changed!(m,context)
+    source,actual,class=api._higher_frontend_input(m,context.mesh,context.mesh_parts,
+        context.mesh_part_rows,context.mesh_node_owner,caller;
+        initial_max_node_tag=context.mesh_node_max,
+        initial_max_element_tag=context.mesh_element_max)
+    previous=source.meshing.mesh_authority
+    admitted=context.msg_error_count==0 ||
+        iszero(something(_geo_option_number(context,"General",0,"AbortOnError"),0.0))
+    plan=api._native_volume_optimize_plan(source,actual,class,caller;
+        netgen=method=="Netgen",admitted,
+        relocation_iterations=method=="Relocate3D" ? 1 : nothing,
+        renumber=!iszero(something(_geo_option_number(context,"Mesh",0,"Renumber"),1.0)),
+        save_all=!iszero(something(_geo_option_number(context,"Mesh",0,"SaveAll"),0.0)),
+        threshold=something(_geo_option_number(context,"Mesh",0,"OptimizeThreshold"),0.3),
+        node_max=context.mesh_node_max,element_max=context.mesh_element_max)
+    plan===nothing && return nothing
+    carrier=plan.mesh
+    cells=nothing
+    if context.mesh isa Mesh && all(b->b.msh in (1,2,4,15),plan.mesh.blocks)
+        # The simplex geometry has no Point cells. Their vertices and
+        # their public labels still live in the actual mesh.
+        carrier,cells=_geo_simplex_geometry_part(plan.mesh,
+            plan.mesh.entity_data.external_element_tags;skip_points=true)
+    end
+    api._higher_rebind_plan_authority!(plan,previous;carrier,carrier_cells=cells)
+    _geo_publish_actual_plan!(m,context,plan,caller;carrier)
+    context.native_element_lookup_receipt=nothing
+    return nothing
+end
+
 # ======== `Word StringExpr;` command family ========
 
 function _geo_exec_command!(m::GeoModel,word::AbstractString,
@@ -13064,22 +13100,7 @@ function _geo_exec_command!(m::GeoModel,word::AbstractString,
         mesh=context.mesh
         if arg in ("","Gmsh","Optimize","Relocate3D","Netgen")
             _geo_mesh_dim_cells(mesh,3)>0 || return nothing
-            mesh isa Mesh || throw(ArgumentError(
-                "$caller: OptimizeMesh \"$arg\" requires a simplex mesh — " *
-                "the current mesh carries non-simplex elements"))
-            replacement=arg=="Netgen" ?
-                # OptimizeMesh("Netgen") — the region optimizer pass; a
-                # 2-D-only mesh above skipped it entirely (no regions).
-                # `positive` performs upstream's final positive-volume
-                # correction on the way out.
-                _netgen_optimize_tetrahedra(mesh).mesh :
-                smooth_optimize(mesh;iters=1,require_positive_tets=false)
-            # NETGEN replaces volume vertices; the coordinate receipt only
-            # describes a carrier with the same rows.
-            receipt=nnodes(replacement)==nnodes(mesh) ?
-                _geo_geometry_coordinate_receipt(context.mesh_geometry_parts,replacement,caller) :
-                nothing
-            context.mesh=replacement;context.mesh_geometry_parts=receipt
+            return Base.inferencebarrier(_geo_optimize_regions!)(m,context,arg,caller)
         else
             _geo_mesh_dim_cells(mesh,2)>0 || return nothing
             mesh isa Mesh || throw(ArgumentError(

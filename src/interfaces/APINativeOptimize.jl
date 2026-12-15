@@ -179,7 +179,7 @@ function _native_netgen_region!(assembly,m,region,cells;keep_old=false)
     return keep_old ? vcat(cells,replacement) : replacement
 end
 
-function _native_optimize_region!(assembly,m,region,cells;netgen=false,relocate=true)
+function _native_optimize_region!(assembly,m,region,cells;netgen=false,relocate=true,threshold)
     netgen && return _native_netgen_region!(assembly,m,region,cells;
         keep_old=_native_optimize_fully_discrete(m,region))
     rows=Int32[];positions=Dict{Int32,Int32}()
@@ -207,7 +207,7 @@ function _native_optimize_region!(assembly,m,region,cells;netgen=false,relocate=
     faces,edges=_native_optimize_embedded(m,region,assembly.cells,positions)
     product=Model._gmsh_optimize_tetrahedra(Mesh(coords;tets=connectivity,tet_tag=physical);
         element_numbers=numbers,element_high_water=assembly.cell_max,movable=movement,
-        threshold=OPTIONS["Mesh.OptimizeThreshold"],embedded_faces=faces,
+        threshold,embedded_faces=faces,
         embedded_edges=edges,positive=false,relocate=relocate)
     assembly.cell_max=product.element_high_water
     for (row,node) in enumerate(rows)
@@ -243,13 +243,33 @@ function _native_default_optimize_locked!(force,pairs,caller;netgen=false)
     actual,actual_class=_dim01_actual_cache(cached,class;physical_names=model.physical_names)
     isempty(pairs) || @warn "Entity selection in the default mesh optimizer is ignored"
     source=Model._model_mesh_transaction_copy(model)
-    assembly=_Dim01Assembly(_Dim01Node[],_Dim01Cell[],Dict{UInt64,Int32}(),
-        NODE_TAG_MAX[],ELEMENT_TAG_MAX[],typemax(Int32),typemax(Int32),caller)
-    mapping=_dim01_ingest!(assembly,source,actual,actual_class;preserve_source_order=true)
     # OptimizeMesh checks Msg errors before work. GModel's final renumbering
     # still executes when that error guard skips the optimizer.
     admitted=iszero(OPTIONS["General.AbortOnError"]) || NATIVE_LOOKUP_QUERY_ERRORS[]==0
-    if admitted
+    renumber=!iszero(OPTIONS["Mesh.Renumber"])
+    plan=_native_volume_optimize_plan(source,actual,actual_class,caller;
+        cached,force,netgen,admitted,renumber,save_all=!iszero(OPTIONS["Mesh.SaveAll"]),
+        threshold=OPTIONS["Mesh.OptimizeThreshold"],node_max=NODE_TAG_MAX[],
+        element_max=ELEMENT_TAG_MAX[],diagnostic=_native_diagnostic_emit_locked)
+    plan===nothing && return nothing
+    _commit_tagged_plan_locked!(plan;preserve_visibility=true,
+        element_tag_map=plan.visibility_tag_map)
+    # With renumbering disabled native lookup memo retains misses for births.
+    renumber && _native_lookup_invalidate_locked!()
+    return nothing
+end
+
+# Detached so a .geo OptimizeMesh can use its own model, options and tag
+# counters without publishing anything to the live API session.
+function _native_volume_optimize_plan(source,actual,actual_class,caller;
+        cached=actual,force=false,netgen=false,admitted,renumber,save_all,threshold=0.3,
+        node_max,element_max,diagnostic=nothing,relocation_iterations=nothing)
+    assembly=_Dim01Assembly(_Dim01Node[],_Dim01Cell[],Dict{UInt64,Int32}(),
+        node_max,element_max,typemax(Int32),typemax(Int32),caller)
+    mapping=_dim01_ingest!(assembly,source,actual,actual_class;preserve_source_order=true)
+    if admitted && relocation_iterations!==nothing
+        _native_relocate3d_vertices!(assembly,source,relocation_iterations,caller)
+    elseif admitted
         regions=Dict{Int,Vector{_Dim01Cell}}()
         # Upstream's hybrid gates inspect only hexahedra, prisms and pyramids:
         # optimizeMeshGRegion still swaps hybrid edges but skips its relocate
@@ -269,16 +289,16 @@ function _native_default_optimize_locked!(force,pairs,caller;netgen=false)
             _native_optimize_region_skipped(source,region,force) && continue
             if netgen
                 if region in hybrid
-                    _native_diagnostic_emit_locked(:info,
+                    diagnostic===nothing || diagnostic(:info,
                         "Skipping Netgen optimizer for hybrid mesh")
                     continue
                 end
-                _native_diagnostic_emit_locked(:info,"Optimizing volume $region")
+                diagnostic===nothing || diagnostic(:info,"Optimizing volume $region")
             end
             cells=get(regions,region,nothing)
             cells===nothing || (replacements[region]=
                 _native_optimize_region!(assembly,source,region,cells;
-                    netgen=netgen,relocate=!(region in hybrid)))
+                    netgen,threshold,relocate=!(region in hybrid)))
         end
         result=_Dim01Cell[];emitted=Set{Int}()
         for cell in assembly.cells
@@ -295,10 +315,9 @@ function _native_default_optimize_locked!(force,pairs,caller;netgen=false)
         _native_optimize_volumes_positive!(assembly)
     end
     isempty(assembly.nodes) && isempty(assembly.cells) && return nothing
-    renumber=!iszero(OPTIONS["Mesh.Renumber"])
     plan=_dim01_finish!(assembly,source,model_entities(source),Set([_NATIVE_NETGEN_RETIRED]),
         falses(length(assembly.nodes)),renumber,false;
-        save_all=!iszero(OPTIONS["Mesh.SaveAll"]),source_mesh=actual,
+        save_all,source_mesh=actual,
         source_node_positions=mapping)
     if cached isa MixedMesh && (!isempty(cached.ancillary_sections) ||
         !isempty(cached.data_sections) || cached.partition_data!==nothing)
@@ -313,9 +332,5 @@ function _native_default_optimize_locked!(force,pairs,caller;netgen=false)
             ancillary_sections=cached.ancillary_sections,data_sections=sections,partition_data=partition)
         plan=merge(plan,(mesh=preserved,class=_mixed_rebind_class(plan.class,preserved),))
     end
-    _commit_tagged_plan_locked!(plan;preserve_visibility=true,
-        element_tag_map=plan.visibility_tag_map)
-    # With renumbering disabled native lookup memo retains misses for births.
-    renumber && _native_lookup_invalidate_locked!()
-    return nothing
+    return plan
 end
