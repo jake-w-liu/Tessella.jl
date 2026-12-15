@@ -421,10 +421,8 @@ end
     piece=out[1][2]
     @test occ.get_mass(3,piece)≈1-π*0.16
     # overlapping re-cut: removes the half of the piece with x<0.5,
-    # leaving 0.5 minus half the cylinder disk. The engine path runs
-    # deterministically below; the API call's provenance snapshot
-    # tetrahedralizes the ~260-node rim PLC and can escalate into a
-    # ~20 GB exact-Delaunay recovery — skipped under memory pressure.
+    # leaving 0.5 minus half the cylinder disk. The OCC bridge publishes
+    # the analytic result directly from its scratch model.
     tool=occ.add_box(-0.5,-0.5,-0.5,1.0,2.0,2.0)
     sm,vtags=_occ_scratch_operands([piece,tool])
     kept,touched=M._brep_collect_faces_n(sm,:difference,vtags,1,"cut")
@@ -433,14 +431,10 @@ end
     @test length(pieces)==1
     @test all(isapprox.(_sm_piece_bbox(sm,only(pieces)),
                         (0.5,0.0,0.0,1.0,1.0,1.0);atol=1e-9))
-    try
-        out2,map2=occ.cut([(3,piece)],[(3,tool)])
-        @test length(out2)==1
-        @test occ.get_mass(3,out2[1][2])≈0.5-(π*0.16)/2
-    catch err
-        err isa ReadOnlyMemoryError || rethrow()
-        @test_skip "provenance snapshot exceeds available memory"
-    end
+    out2, map2 = occ.cut([(3, piece)], [(3, tool)])
+    @test length(out2) == 1
+    @test map2 == [out2, Tuple{Int,Int}[]]
+    @test occ.get_mass(3, only(out2)[2]) ≈ 0.5 - (π * 0.16) / 2
 end
 
 @testset "occ.fragment — curved piece against an overlapping box" begin
@@ -478,20 +472,13 @@ end
     @test length(got)==length(expected)
     @test all(i->all(isapprox.(got[i],expected[i];atol=1e-9)),
               eachindex(expected))
-    # the API call additionally runs the operand provenance surface
-    # tetrahedralization, whose exact-Delaunay recovery on the ~260-node
-    # rim PLC needs ~20 GB — verified once with analytically exact
-    # masses (0.2486725877/0.2486725877/0.2513274123/0.5); skipped under
-    # memory pressure rather than failing the suite on a resource bound
-    try
-        out2,_=occ.fragment([(3,piece)],[(3,b2)])
-        @test length(out2)==4
-        @test sort!([occ.get_mass(3,t) for (_,t) in out2])≈
-            sort!([0.5-(π*0.16)/2,0.5-(π*0.16)/2,(π*0.16)/2,0.5])
-    catch err
-        err isa ReadOnlyMemoryError || rethrow()
-        @test_skip "provenance snapshot exceeds available memory"
-    end
+    out2, map2 = occ.fragment([(3, piece)], [(3, b2)])
+    @test length(out2) == 4
+    @test length.(map2) == [2, 3]
+    @test length(intersect(map2...)) == 1
+    @test Set(union(map2...)) == Set(out2)
+    @test sort!([occ.get_mass(3, t) for (_, t) in out2]) ≈
+          sort!([0.5 - (π * 0.16) / 2, 0.5 - (π * 0.16) / 2, (π * 0.16) / 2, 0.5])
 end
 
 @testset "occ booleans — periodic seam and partial sectors" begin
