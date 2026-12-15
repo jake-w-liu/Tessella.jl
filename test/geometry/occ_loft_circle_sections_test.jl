@@ -40,6 +40,28 @@ const A = Tessella.API
         V = o.get_mass(3, 1)
         @test isapprox(V, 0.31883571699987967; rtol=1e-8)
         @test_broken isapprox(V, 0.31883571699987967; rtol=1e-10)
+
+        # Fillet uses the section's reference circle to seed the sweep.
+        # A transformed polynomial keeps its parameter, even when mirrored.
+        copy_edge = o.copy([(1, 4)])
+        _, edge = only(copy_edge)
+        o.translate(copy_edge, 5, 0, 1)
+        o.mirror(copy_edge, 1, 0, 0, 0)
+        o.dilate(copy_edge, 0, 0, 0, 2, 2, 3)
+        o.synchronize()
+        kernel = A.CURRENT[].occ_kernel
+        rim = kernel.shapes[kernel.bindings[(1, edge)]].geometry.geometry
+        @test rim.approx_of.center == (-10.0, 0.0, 3.0)
+        for t in (0.0, 0.7, 3.2, 5.1)
+            reference = Tessella.Model._occ_circle_point(rim.approx_of, t)
+            @test m.get_value(1, edge, [t]) ≈ collect(reference) atol=2e-7
+        end
+        # Stretching just one radius invalidates the circular sweep seed.
+        o.dilate(copy_edge, 0, 0, 0, 2, 1, 1)
+        o.synchronize()
+        stretched = kernel.shapes[kernel.bindings[(1, edge)]].geometry.geometry
+        @test !hasproperty(stretched, :approx_of)
+        @test m.get_value(1, edge, [0.0]) ≈ [-22.0, 0.0, 3.0]
     finally
         A.finalize()
     end

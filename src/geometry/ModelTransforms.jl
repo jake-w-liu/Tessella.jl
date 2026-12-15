@@ -532,6 +532,21 @@ function _transform_occ_curve_record(m::GeoModel, curve::Int, g,
     end
     if g.occ===:copied_curve && hasproperty(g,:curve)
         new_curve=_model_occ_transform_nurbs_curve(g.curve,t,caller)
+        if hasproperty(g, :approx_of)
+            # A polynomial loft rim keeps its parameter under reflection.
+            # Its fillet seed stays circular exactly when the transform is
+            # a similarity in the circle's plane, regardless of axial scale.
+            source = g.approx_of
+            x = _occ_linear_apply(t, source.X)
+            y = _occ_linear_apply(t, source.Y)
+            sx, sy = hypot(x...), hypot(y...)
+            if sx > 0 && sy > 0 && abs(sx-sy) <= 1e-12 * max(sx, sy) &&
+                    abs(_dot(x, y)) <= 1e-12 * sx * sy
+                shadow = _reflect_occ_conic_shadow(source, t, caller, what)
+                return merge(g, (curve=new_curve, approx_of=shadow))
+            end
+            return merge(Base.structdiff(g, (approx_of=nothing,)), (curve=new_curve,))
+        end
         source_kind=get(g,:converted_from,nothing)
         source_kind===nothing && return merge(g,(curve=new_curve,))
         # NURBS-converted analytic record: keep the inert analytic

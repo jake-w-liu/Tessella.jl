@@ -112,8 +112,8 @@ end
 function _loft_nc_elevate1(c::NURBS.NURBSCurve)
     p=c.degree
     # Drive every distinct interior knot to multiplicity p.
-    interior=c.knots[p+2:length(c.knots)-p-1]
-    for u in unique(interior)
+    interior = unique(@view c.knots[p+2:end-p-1])
+    for u in interior
         mult=count(==(u),c.knots)
         for _ in mult+1:p
             c=_loft_nc_insert(c,u)
@@ -122,7 +122,7 @@ function _loft_nc_elevate1(c::NURBS.NURBSCurve)
     U=c.knots; Pw=_loft_hcurve(c)
     # Full-multiplicity interior knots split the pole net into Bézier
     # segments of p+1 poles each.
-    nseg=(length(Pw)-1)÷p
+    nseg = length(interior) + 1
     nseg*p+1==length(Pw) || throw(ArgumentError(
         "addThruSections: inconsistent Bézier decomposition"))
     q=p+1
@@ -145,7 +145,9 @@ function _loft_nc_elevate1(c::NURBS.NURBSCurve)
     U2=Vector{Float64}(undef,2*(q+1)+(nseg-1)*q)
     U2[1:q+1].=U[1]; U2[end-q:end].=U[end]
     o=q+1
-    for u in unique(@view U[q+2:end-q-1])
+    # The input still has degree p. Reuse its distinct breaks so no knot
+    # is lost to the extra endpoint multiplicity of the elevated curve.
+    for u in interior
         U2[o+1:o+q].=u; o+=q
     end
     controls,weights=_loft_dehom(H,"addThruSections")
@@ -282,11 +284,11 @@ function _loft_vparams_poles(curves,power,caller)
     return v./total
 end
 
-# Bernstein basis of degree n at s.
-function _loft_bernstein(n,s)
-    b=zeros(n+1)
+# Bernstein basis of degree n at s. Reuse the binomial coefficients and
+# scratch vector throughout the projection and error check.
+function _loft_bernstein!(b, coefficients, n, s)
     for k in 0:n
-        b[k+1]=binomial(n,k)*s^k*(1-s)^(n-k)
+        b[k+1] = coefficients[k+1] * s^k * (1-s)^(n-k)
     end
     return b
 end
@@ -305,6 +307,8 @@ function _loft_unit_circle_bezier(n)
         push!(ts,(2p+1)*h+sg*h*_OCC_GL_T[i]); push!(ws,_OCC_GL_W[i]*h)
     end
     τ=_OCC_TWO_PI
+    coefficients = [binomial(n, k) for k in 0:n]
+    b = Vector{Float64}(undef, n+1)
     Q=zeros(n+1,2)
     Q[1,1]=1.0; Q[1,2]=0.0; Q[2,1]=1.0; Q[2,2]=τ/n
     Q[n+1,1]=1.0; Q[n+1,2]=0.0; Q[n,1]=1.0; Q[n,2]=-τ/n
@@ -312,7 +316,8 @@ function _loft_unit_circle_bezier(n)
     if nf>0
         A=zeros(length(ts),nf); R=zeros(length(ts),2)
         for (r,s) in enumerate(ts)
-            b=_loft_bernstein(n,s); w=sqrt(ws[r])
+            _loft_bernstein!(b, coefficients, n, s)
+            w = sqrt(ws[r])
             for c in 1:nf
                 A[r,c]=w*b[c+2]
             end
@@ -328,8 +333,9 @@ function _loft_unit_circle_bezier(n)
         end
     end
     err=0.0
-    for i in 0:2000
-        s=i/2000; b=_loft_bernstein(n,s)
+    for i in 0:_LOFT_CIRCLE_INTERVALS
+        s = i / _LOFT_CIRCLE_INTERVALS
+        _loft_bernstein!(b, coefficients, n, s)
         x=0.0; y=0.0
         for k in 1:n+1
             x+=b[k]*Q[k,1]; y+=b[k]*Q[k,2]
@@ -337,6 +343,14 @@ function _loft_unit_circle_bezier(n)
         err=max(err,hypot(x-cos(τ*s),y-sin(τ*s)))
     end
     return Q,err
+end
+
+# The projection and its error depend only on degree. Fit each degree at
+# most once, leaving the shared poles read-only even for concurrent lofts.
+const _LOFT_CIRCLE_INTERVALS = 2000
+const _LOFT_UNIT_CIRCLES = ntuple(11) do i
+    Base.OncePerProcess{Tuple{Matrix{Float64},Float64}}(
+        () -> _loft_unit_circle_bezier(i + 3))
 end
 
 # A full circle edge as OpenCASCADE skins it: the lowest-degree polynomial
@@ -350,7 +364,14 @@ function _loft_circle_poly(g)
     X=_occ3_scale(_occ3_sub(P0,C),1.0/r)
     Y=_occ_dir(_occ_circle_derivative(g,g.t0))
     for n in 4:14
-        Q,err=_loft_unit_circle_bezier(n)
+        # A difference of order k = n+1 annihilates a degree-n polynomial.
+        # For exp(2πis) the same difference has modulus (2sin(πh))^k,
+        # while differences of errors bounded by ε are at most 2^k ε.
+        # Use a step on the actual sample grid to skip impossible degrees.
+        k = n + 1
+        h = div(_LOFT_CIRCLE_INTERVALS, k) / _LOFT_CIRCLE_INTERVALS
+        r * sinpi(h)^k > 9e-8 && continue
+        Q, err = _LOFT_UNIT_CIRCLES[n-3]()
         err*r<=9e-8 || continue
         poles=NTuple{3,Float64}[]
         for k in 1:n+1
