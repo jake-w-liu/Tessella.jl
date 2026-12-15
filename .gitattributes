@@ -1,41 +1,7 @@
-# Captured upstream results retain exact bytes on every checkout.
-/validation/** -text
-/test/artifacts/** -text
-
-# Captured Julia terminal output retains its literal trailing spaces.
-test/artifacts/handoff_20261011/** -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
-test/artifacts/handoff_20261011/*.log -text whitespace=-blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
-
-# Other recorded sources and fixtures retain their captured bytes.
-test/data/native_geo_auto_coherence_v1/native_degenerate_controls.json -text
-test/data/native_geo_auto_coherence_v1/native_degenerate_controls.toml -text
-test/data/native_geo_auto_coherence_v1/native_geometry_controls_v3.json -text
-test/data/native_geo_auto_coherence_v1/native_geometry_controls_v3.toml -text
-test/data/native_geo_auto_coherence_v1/native_retained_recombined.json -text
-test/data/native_geo_auto_coherence_v1/native_retained_recombined.toml -text
-test/data/native_hybrid_import_events_4152_v1/*.msh -text
-test/data/native_hybrid_import_events_4152_v1/native_hybrid_import_source_4152_v18.geo -text
+# Preserve captured mesh and geometry bytes on every checkout.
+/test/data/** -text
 /src/interfaces/APIMixedQueries.jl -text
-/test/data/native_geo_auto_coherence_v1/native_retained_lower_phase_v1.json -text
-/test/data/native_msh_import_uint64_v1/disjoint_curve5_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/disjoint_curve7_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/empty_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/ghost_alias_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/ghost_assigned_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/ghost_two_cells_forward_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/ghost_two_cells_reverse_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/io_route_native_line_orphan2_input_v1.msh -text
-/test/data/native_msh_import_uint64_v1/io_route_native_point_line_tri2_input_v1.msh -text
-/test/data/native_msh_import_uint64_v1/node_only_curve5_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/partition_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/partition_ascii4_isolated_out41_bin0_v3.msh -text
-/test/data/native_msh_import_uint64_v1/partition_binary4_isolated_out41_bin0_v3.msh -text
-/test/data/native_msh_import_uint64_v1/partition_point_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/unpartition_curve_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/unpartition_point_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/unpartition_surface_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/unpartition_volume_ascii4.msh -text
-/test/data/native_msh_import_uint64_v1/volume_entity_only_ascii4.msh -text
+/test/fixtures/gmsh_square_physical80.msh -text whitespace=-blank-at-eol,cr-at-eol
 /test/fixtures/geo_geometry_expressions.geo -text
 /test/fixtures/bl_unit_square_31.msh -text whitespace=-blank-at-eol
 /test/fixtures/brep_native_pcurve_edge_*.brep -text whitespace=-blank-at-eol

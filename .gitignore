@@ -14,7 +14,6 @@ __pycache__/
 *.msh.tmp
 
 # Large oracle/fixture datasets — kept local, not distributed.
-# (Regenerate via validation/*/reconstruct|generate*.jl scripts.)
 /test/artifacts/
 /test/data/
 /validation/

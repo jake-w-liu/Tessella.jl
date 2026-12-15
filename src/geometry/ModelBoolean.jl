@@ -8698,7 +8698,7 @@ function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
     # meet the piece (OpenCASCADE builds an operand's split solids from its
     # faces in order). Gmsh 4.15.2 numbers a box fragmented by a sphere at
     # its corner: box∩sphere, then the rest of the box.
-    
+
     if op===:union
         sort!(pieces,by=p->p.order)
     else
