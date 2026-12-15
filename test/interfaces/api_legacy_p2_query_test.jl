@@ -122,10 +122,20 @@ end
                 @test _LP2Q.mesh.get_elements_by_coordinates(point...,dimension,true)==[first(tags)]
                 @test collect(_LP2Q.mesh.get_local_coordinates_in_element(first(tags),point...))≈q atol=2e-12 rtol=2e-12
                 if dimension==3 && !reverse
-                    # This top-face point lies inside the linear skeleton but
-                    # outside the actual curved cell. The exact same Tet10
-                    # payload is rejected by pinned Gmsh 4.15.2 strict search.
-                    outside=_lp2q_map(actual,[.25,.25,-.025],3)
+                    # The moved edge is on an internal face. This point is
+                    # outside the first curved cell but inside its neighbour.
+                    # Gmsh 4.15.2 also selects the third tet for these rows.
+                    across=_lp2q_map(actual,[.25,.25,-.025],3)
+                    @test collect(_LP2Q.mesh.get_local_coordinates_in_element(
+                        first(tags),across...))≈[.25,.25,-.025] atol=2e-12
+                    adjacent=_LP2Q.mesh.get_element_by_coordinates(across...,3,true)
+                    @test adjacent[1:3]==(tags[3],Int32(msh),cells[:,3])
+                    @test _LP2Q.mesh.get_elements_by_coordinates(across...,3,true)==[tags[3]]
+                    local_point=collect(adjacent[4:6])
+                    @test minimum(local_point)>0 && sum(local_point)<1
+                    @test _lp2q_map(_lp2q_points(cells[:,3]),local_point,3)≈across atol=2e-12
+                    # The whole extruded prism lies above z=0.
+                    outside=(.25,.5,-.025)
                     @test_throws ArgumentError _LP2Q.mesh.get_element_by_coordinates(outside...,3,true)
                     @test_throws ArgumentError _LP2Q.mesh.get_elements_by_coordinates(outside...,3,true)
                 end

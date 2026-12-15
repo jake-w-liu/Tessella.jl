@@ -166,13 +166,6 @@ function _api_p2_block_certify(coords,cells,msh::Int,caller)
     return _api_p2_block_certify(coords,cells,Val(msh),caller)
 end
 
-function _api_p2_constructed_mesh_certify(mesh,caller)
-    for block in mesh.blocks
-        _api_p2_block_certify(mesh.coords,block.nodes,Int(block.msh),caller)
-    end
-    return nothing
-end
-
 function _api_p2_constructed_cell_certify(nodes,cell,kind,caller)
     vertices=ntuple(i->nodes[cell.nodes[i]].point,_api_p2_node_count(kind))
     return _api_p2_cell_certify(vertices,kind,caller)
