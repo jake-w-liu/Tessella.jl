@@ -1347,6 +1347,26 @@ function _model_mesh_rebind_authority(previous::_ModelMeshAuthority,mesh::MixedM
     return result
 end
 
+# Attached cells can survive a geometry edit or a merge. A single meshed
+# volume must not skip the curve and surface passes for a newly added one.
+function _model_completed_dimension(m,entities,have,done,only_visible)
+    for dim in (3,2,1)
+        have[dim+1]>0 || continue
+        complete=true
+        for (edim,tag) in entities
+            edim==dim || continue
+            dim==3 && haskey(m.discrete,(dim,tag)) && continue
+            only_visible && model_entity_visibility(m,dim,tag)==0 && continue
+            if !((dim,Int32(tag)) in done)
+                complete=false
+                break
+            end
+        end
+        complete && return dim
+    end
+    return -1
+end
+
 function _model_mesh_status(m,authority::_ModelMeshAuthority;only_visible=false)
     authority.mesh===nothing && return -1
     have=zeros(Int,4)
@@ -1355,20 +1375,8 @@ function _model_mesh_status(m,authority::_ModelMeshAuthority;only_visible=false)
         haskey(m.discrete,entity) && continue
         have[owner[1]+1]+=sum(size(block.nodes,2) for block in product.blocks;init=0)
     end
-    have[4]>0 && return 3
-    for dim in (2,1)
-        have[dim+1]>0 || continue
-        entities=(tag for (edim,tag) in model_entities(m) if edim==dim)
-        complete=true
-        for tag in entities
-            only_visible && model_entity_visibility(m,dim,tag)==0 && continue
-            if !((dim,Int32(tag)) in authority.done)
-                complete=false
-                break
-            end
-        end
-        complete && return dim
-    end
+    status=_model_completed_dimension(m,model_entities(m),have,authority.done,only_visible)
+    status>0 && return status
     any(owner->owner[1]==0 && haskey(m.points,Int(owner[2])),
         authority.mesh.entity_data.node_entities) && return 0
     return -1

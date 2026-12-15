@@ -217,6 +217,9 @@ end
         A.merge(merge_path)
         rm(merge_dir;recursive=true)
         post=A.CURRENT[]
+        # The attached volume cells predate the new box. Its boundary
+        # curves must still be generated before the next volume pass.
+        @test Tessella.Model._model_mesh_status(post,post.meshing.mesh_authority)<1
         # A tag-free Box must allocate the next volume-dimension tag —
         # `next_tag` is per-dimension like upstream's `getMaxTag(dim)`, so
         # the volume allocator ignores higher curve/surface counters.  A
@@ -226,6 +229,7 @@ end
         new_tag=A.model.add_box(0,-3,0,1,1,1)
         A.mesh.generate(3)
         final_mesh=A.CURRENT[].meshing.mesh_authority.mesh
+        @test all(tag->any(!isempty,A.mesh.get_elements(3,tag)[2]),(2,3,10,20,new_tag))
         return (first=first,regen=regen,
             final=(mixed_crc(final_mesh),_session_bytes(final_mesh),
                 validate(final_mesh).ok),
