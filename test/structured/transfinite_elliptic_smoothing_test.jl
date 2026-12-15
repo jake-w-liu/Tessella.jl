@@ -56,4 +56,43 @@ end
     end
 end
 
+@testset "Graded triangular lattice smoothing before recombination" begin
+    # Gmsh 4.15.2, Mesh.TransfiniteTri=1, two sweeps. Grading one
+    # boundary distinguishes simultaneous updates from in-place sweeps.
+    expected = sort([0.14885636783602316, 0.303729648636798, 0.24333310662590465,
+                     0.5327479776209522, 0.4427193604684738, 0.33100874451595674])
+    A = Tessella.API
+    mktempdir() do directory
+        for recombine in (false,true)
+            path = joinpath(directory,"triangle.geo")
+            write(path, """
+                Point(1)={0,0,0}; Point(2)={1,0,0}; Point(3)={0.25,1,0};
+                Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,1};
+                Curve Loop(1)={1,2,3}; Plane Surface(1)={1};
+                Transfinite Curve{1}=6 Using Progression 1.6;
+                Transfinite Curve{2,3}=6;
+                Mesh.TransfiniteTri=1;
+                Transfinite Surface{1}={1,2,3};
+                Mesh.Smoothing=3;
+                """, recombine ? "Recombine Surface{1};\n" : "")
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                A.open(path)
+                if recombine
+                    A.option("Mesh.Smoothing",1)
+                    A.mesh.set_smoothing(2,1,2)
+                end
+                A.mesh.generate(2)
+                actual = _smoothed_face_interior(A,2,1,first)
+                @test length(actual)==6
+                @test actual ≈ expected atol=1e-10 rtol=0
+                @test (3 in A.mesh.get_element_types(2,1)) == recombine
+            finally
+                A.finalize()
+            end
+        end
+    end
+end
+
 end # module

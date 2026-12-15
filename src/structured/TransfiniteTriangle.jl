@@ -20,7 +20,7 @@ collapsed corner. Gmsh's interpolation, chord parameters, connectivity, and
 arrangement-dependent layouts are reproduced for an affine planar surface.
 
 This module does not discretize curves, perform quasi-transfinite repair,
-CAD/ruled/spherical parameterizations, smoothing, holes, periodic seams,
+CAD/ruled/spherical parameterizations, holes, periodic seams,
 embedded entities, size/quality fields, or transfinite volumes.
 """
 module TransfiniteTriangle
@@ -601,6 +601,35 @@ end
 
 @inline _project_point(project,point,row::Int32)=project(point)
 
+# Traverse the compact rows in increasing (i,j) order. Each update sees
+# the new preceding row and left neighbor, and the old right and next row.
+# Only the final projection publishes the node's CAD parameters.
+function _smooth_triangle!(xyz, divisions, sweeps, project)
+    divisions < 3 && return
+    @inbounds for pass in 1:sweeps, i in 2:divisions-1, j in 1:i-1
+        row = _node(i,j)
+        point = ntuple(3) do axis
+            a = xyz[axis,row-i-1]
+            b = xyz[axis,row-i]
+            c = xyz[axis,row-1]
+            d = xyz[axis,row+1]
+            e = xyz[axis,row+i+1]
+            f = xyz[axis,row+i+2]
+            total = a+b+c+d+e+f
+            isfinite(total) ? total/6 : a/6+b/6+c/6+d/6+e/6+f/6
+        end
+        if project !== nothing
+            point = pass == sweeps ? _project_point(project,point,row) : project(point)
+        end
+        all(isfinite,point) || throw(ArgumentError(
+            "$_CALLER: smoothing generated a non-finite coordinate"))
+        for axis in 1:3
+            xyz[axis,row] = point[axis]
+        end
+    end
+    return nothing
+end
+
 function _fill_segments!(segments, tags, divisions::Int, side_tags)
     cursor = 0
     @inbounds for i in 0:divisions-1
@@ -859,7 +888,7 @@ end
 
 """
     mesh_transfinite_triangle(side1, side2, side3;
-        arrangement=:left, face_tag=0, side_tags=(0,0,0),
+        arrangement=:left, face_tag=0, side_tags=(0,0,0), smoothing=0,
         max_nodes=10_000_000, max_triangles=20_000_000) -> Mesh
 
 Construct a planar three-sided structured triangle patch using Gmsh 4.15.2's
@@ -876,6 +905,9 @@ when creating triangles. Arrangement-dependent triangular/quadrilateral mixes
 from Gmsh's recombined path are available through
 [`mesh_transfinite_triangle_patch`](@ref).
 
+`smoothing` sets the number of in-place six-neighbor averaging sweeps over
+the interior nodes. The three boundary chains remain fixed.
+
 The returned mesh contains all three boundary segment chains. `face_tag` is
 copied to every triangle and each entry of `side_tags` to the corresponding
 chain. Counts, Int32 topology bounds, and caller limits are checked before
@@ -887,7 +919,7 @@ fallback.
 This operation does not discretize curves, apply curve laws, reproduce Gmsh's
 legacy `Mesh.TransfiniteTri = 0` collapsed-grid algorithm, repair unequal side
 counts, map a general CAD/ruled/spherical parameterization, recombine into
-quadrangles, smooth, handle holes/periodic seams/embedded entities, apply size
+quadrangles, handle holes/periodic seams/embedded entities, apply size
 or quality fields, or construct volumes. A boundary whose spatial intersection
 audit exceeds its linear candidate budget is rejected.
 """
@@ -898,8 +930,10 @@ function mesh_transfinite_triangle(side1,
                                    face_tag=0,
                                    side_tags=(0, 0, 0),
                                    project=nothing,
+                                   smoothing=0,
                                    max_nodes=_DEFAULT_MAX_NODES,
                                    max_triangles=_DEFAULT_MAX_TRIANGLES)::Mesh
+    sweeps = _limit(smoothing, "smoothing")
     for (index, side) in enumerate((side1, side2, side3))
         side isa AbstractVector || throw(ArgumentError(
             "$_CALLER: side $index must be an AbstractVector"))
@@ -990,7 +1024,8 @@ function mesh_transfinite_triangle(side1,
                 all(isfinite, normalized) || throw(ArgumentError(
                     "$_CALLER: transfinite interpolation generated a non-finite coordinate"))
                 physical = _physical_point(normalized, origin, scale)
-                point = project === nothing ? physical : _project_point(project,physical,_node(i,j))
+                point = project === nothing ? physical : sweeps > 0 ?
+                    project(physical) : _project_point(project,physical,_node(i,j))
                 all(isfinite, point) || throw(ArgumentError(
                     "$_CALLER: surface projection generated a non-finite " *
                     "coordinate"))
@@ -1003,6 +1038,7 @@ function mesh_transfinite_triangle(side1,
         end
     end
 
+    sweeps > 0 && _smooth_triangle!(coordinates, divisions, sweeps, project)
     segment_topology = Matrix{Int32}(undef, 2, segments)
     segment_tags = Vector{Int32}(undef, segments)
     _fill_segments!(
@@ -1031,7 +1067,7 @@ end
 
 """
     mesh_transfinite_triangle_patch(side1, side2, side3;
-        arrangement=:left, face_tag=0, side_tags=(0,0,0),
+        arrangement=:left, face_tag=0, side_tags=(0,0,0), smoothing=0,
         max_nodes=10_000_000, max_triangles=20_000_000,
         max_quadrangles=10_000_000) -> MixedMesh
 
@@ -1056,7 +1092,7 @@ triangle exactly once, and an edge-incidence audit proves exact conservation of
 the emitted boundary segments.
 
 This operation does not discretize curves, implement the legacy collapsed-grid
-algorithm, repair unequal side counts, map general CAD parameterizations, smooth,
+algorithm, repair unequal side counts, map general CAD parameterizations,
 handle holes/periodic seams/embedded entities, generate high-order cells, apply
 size or quality fields, or construct volumes.
 """
@@ -1066,6 +1102,7 @@ function mesh_transfinite_triangle_patch(
     face_tag=0,
     side_tags=(0, 0, 0),
     project=nothing,
+    smoothing=0,
     max_nodes=_DEFAULT_MAX_NODES,
     max_triangles=_DEFAULT_MAX_TRIANGLES,
     max_quadrangles=_DEFAULT_MAX_QUADRANGLES)::MixedMesh
@@ -1132,6 +1169,7 @@ function mesh_transfinite_triangle_patch(
         face_tag=physical_face_tag,
         side_tags=physical_side_tags,
         project=project,
+        smoothing=smoothing,
         max_nodes=node_limit,
         max_triangles=certification_triangles)
     (nnodes(certified) == nodes && nsegs(certified) == segments &&
