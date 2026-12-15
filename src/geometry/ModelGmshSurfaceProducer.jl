@@ -469,10 +469,26 @@ function _gmsh_native_surface_source(m::GeoModel,tag::Int,input,frame,caller;
     points,curves=_model_surface_embedding_tags(m,tag,caller)
     isempty(intersect(Set(boundaries),Set(curves))) || throw(ArgumentError(
         "$caller: a Surface boundary Curve cannot also be embedded"))
+    first_internal=length(source.tags)+1
     for curve in curves
         _gmsh_native_surface_curve!(source,m,input,curve,frame,true,caller;
             surface_tag=tag,ctx_lc)
     end
+    # A transfinite subdivision can land exactly on a face-embedded Point.
+    # The initial triangulation needs a single vertex there, just as for a
+    # forced split of the same embedded Curve. Match only real interior
+    # Curve nodes at identical coordinates, never nearby recovery vertices.
+    coincident=nothing
+    if !isempty(points) && first_internal<=length(source.tags) &&
+            frame isa _GmshNativePlaneFrame && !frame.occ
+        coincident=Dict{NTuple{3,Float64},Int}()
+        for position in first_internal:length(source.tags)
+            source.owners[position][1]==1 || continue
+            key=source.world[position]
+            coincident[key]=haskey(coincident,key) ? 0 : position
+        end
+    end
+    replacements=nothing
     for point in points
         mesh=_model_mesh_product(input,0,point;caller)
         mesh!==nothing && mesh.entity_data!==nothing || throw(ArgumentError(
@@ -481,6 +497,25 @@ function _gmsh_native_surface_source(m::GeoModel,tag::Int,input,frame,caller;
         length(rows)==1 || throw(ArgumentError(
             "$caller: embedded Point[$point] needs an explicit unique actual producer node"))
         row=only(rows)
+        if coincident!==nothing
+            key=ntuple(axis->mesh.coords[axis,row],3)
+            position=get(coincident,key,-1)
+            position==0 && throw(ArgumentError(
+                "$caller: embedded Point[$point] coincides with multiple source vertices"))
+            if position>0 && _gmsh_native_surface_parameters(frame,key)==
+                    (source.x[position],source.y[position])
+                uid=mesh.entity_data.external_node_tags[row]
+                haskey(source.positions,uid) && throw(ArgumentError(
+                    "$caller: embedded Point[$point] conflicts with actual lower node $uid"))
+                coincident[key]=0
+                source.point_positions[point]=position
+                replacements===nothing && (replacements=Dict{UInt64,Tuple{
+                    UInt64,Tuple{Int,Int32},Union{Nothing,NodeParameter}}}())
+                replacements[source.tags[position]]=(uid,mesh.entity_data.node_entities[row],
+                    mesh.entity_data.node_parametric[row])
+                continue
+            end
+        end
         position=_gmsh_native_surface_add_source!(source,m,mesh,row,frame,caller;
             surface_tag=tag,ctx_lc)
         source.point_positions[point]=position
@@ -488,6 +523,21 @@ function _gmsh_native_surface_source(m::GeoModel,tag::Int,input,frame,caller;
     end
     _gmsh_native_surface_forced_subdivide!(source,m,forced,frame,next_tag,
         caller;surface_tag=tag,ctx_lc,_periodic_positions)
+    # Keep the Curve parameter through the subdivision pass, then publish
+    # the Point UID on the recovered chain in both incident segments.
+    if replacements!==nothing
+        for (old,(uid,owner,parameter)) in replacements
+            position=pop!(source.positions,old)
+            source.positions[uid]=position
+            source.tags[position]=uid
+            source.owners[position]=owner
+            source.parameters[position]=parameter
+        end
+        for i in eachindex(source.occurrence)
+            replacement=get(replacements,source.occurrence[i],nothing)
+            replacement===nothing || (source.occurrence[i]=replacement[1])
+        end
+    end
     return source
 end
 
