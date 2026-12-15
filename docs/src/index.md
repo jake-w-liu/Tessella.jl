@@ -43,6 +43,32 @@ for the top-level functions and all submodules, including internal helpers.
 Support varies by geometry and operation; unsupported contexts raise explicit
 errors. Complete Gmsh parity is not guaranteed.
 
+## Use a mesh in Gridap
+
+Install Gridap alongside Tessella to enable [`gridap_model`](@ref).
+The conversion runs in the calling Julia process, without a Gmsh library
+or GridapGmsh. It leaves the active Tessella session untouched.
+
+```julia
+using Tessella, Gridap
+
+model = gridap_model("box.msh")
+element = ReferenceFE(nedelec, Float64, 0)
+space = TestFESpace(model, element; conformity=:Hcurl)
+```
+
+Pass an MSH 2.2 or 4.1 file, a `Mesh`, or a `MixedMesh`. The top-dimensional
+elements must use a single complete Lagrange simplex type, such as linear
+or quadratic tetrahedra. The importer sorts the corner vertices and applies
+the corresponding permutation to high-order nodes for conforming edge spaces.
+Physical group names become Gridap tags. Groups with the same numeric ID in
+different dimensions remain distinct. A cell written once per physical group
+in MSH 2.2 occupies one cell in the model.
+
+Periodic meshes retain physical coordinates on each side. Refine the mesh
+if identifying opposite sides would collapse a cell or merge edges that
+are not periodic partners. Convert a global mesh before partitioning it.
+
 ## Use Gmsh's Julia names
 
 `Tessella.gmsh` exposes supported operations under the Gmsh 4.15.2 module
