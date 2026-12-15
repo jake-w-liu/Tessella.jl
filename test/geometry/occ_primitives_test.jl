@@ -16,7 +16,12 @@ using Tessella.Model: model_boundary, model_entities, model_entity_type,
                       _affine_translation, _affine_rotation, _affine_dilation,
                       _affine_symmetry,
                       _materialized_curved_consistent
-using Tessella.MeshTypes: ntets, validate
+using Tessella.MeshTypes: ntets, validate, boundary_faces, node, tet_signed_volume
+
+# Gmsh 4.15.2 on Windows evaluates these OCC angles with x87, which
+# reduces π/2 and 2π differently from the other builds' system libm.
+const _occ_sin_turn = Sys.iswindows() ? -2.4492127076447545e-16 : -2.4492935982947064e-16
+const _occ_cos_quarter = Sys.iswindows() ? 6.123031769111886e-17 : 6.123233995736766e-17
 
 @testset "OCC cylinder materialization" begin
     m=GeoModel()
@@ -25,8 +30,8 @@ using Tessella.MeshTypes: ntets, validate
     # top circle, seam line, bottom circle; lateral [-top,-seam,bottom,seam];
     # caps Plane{top}, Plane{bottom}; shell [lateral,+top,-bottom].
     @test sort!(collect(keys(m.points)))==[1,2]
-    @test m.points[1]==(1.0,-2.4492935982947064e-16,2.0) &&
-          m.points[2]==(1.0,-2.4492935982947064e-16,0.0)
+    @test m.points[1]==(1.0,_occ_sin_turn,2.0) &&
+          m.points[2]==(1.0,_occ_sin_turn,0.0)
     @test sort!(collect(keys(m.curves)))==[1,2,3]
     @test m.curves[1]==(1,1) && m.curves[2]==(2,1) && m.curves[3]==(2,2)
     @test sort!(collect(keys(m.surfaces)))==[1,2,3]
@@ -76,8 +81,8 @@ end
     # `addSphere(0,0,0,1)`: north then south pole; degenerate north edge,
     # meridian circle, degenerate south edge; one Sphere face; shell [face].
     @test sort!(collect(keys(m.points)))==[1,2]
-    @test m.points[1]==(6.123233995736766e-17,-1.4997597826618576e-32,1.0) &&
-          m.points[2]==(6.123233995736766e-17,-1.4997597826618576e-32,-1.0)
+    @test m.points[1]==(_occ_cos_quarter,_occ_cos_quarter*_occ_sin_turn,1.0) &&
+          m.points[2]==(_occ_cos_quarter,_occ_cos_quarter*_occ_sin_turn,-1.0)
     @test sort!(collect(keys(m.curves)))==[1,2,3]
     @test m.curves[1]==(1,1) && m.curves[2]==(2,1) && m.curves[3]==(2,2)
     @test sort!(collect(keys(m.surfaces)))==[1]
@@ -92,10 +97,13 @@ end
     # Degenerate edges evaluate through their pole pcurve on the face; the
     # derivative is the surface chain-rule D1 and the curvature floors at
     # OCCEdge's degenerate 1e-15 (Gmsh 4.15.2 ground truth).
-    @test model_value(m,1,1,[0.0])==[6.123233995736766e-17,0.0,1.0]
-    @test model_value(m,1,1,[2.0])==[-2.5481644567637737e-17,5.567840916174979e-17,1.0]
-    @test model_derivative(m,1,1,[1.0])==
-          [-5.152523740601808e-17,3.308397447266758e-17,0.0]
+    @test model_value(m,1,1,[0.0])==[_occ_cos_quarter,0.0,1.0]
+    @test model_value(m,1,1,[2.0])==(Sys.iswindows() ?
+          [-2.5480803007935643e-17,5.56765703202534e-17,1.0] :
+          [-2.5481644567637737e-17,5.567840916174979e-17,1.0])
+    @test model_derivative(m,1,1,[1.0])==(Sys.iswindows() ?
+          [-5.152353572764616e-17,3.3082881837550275e-17,0.0] :
+          [-5.152523740601808e-17,3.308397447266758e-17,0.0])
     @test model_curvature(m,1,1,[0.0])==[1.0e-15]
     # Meridian: OCC trims to [3π/2,5π/2], sweeping through +x̂.
     t0,t1=model_parametrization_bounds(m,1,2)
@@ -119,8 +127,10 @@ end
     m=GeoModel()
     @test add_cone!(m,0,0,0,0,0,2,2,1)==1
     @test sort!(collect(keys(m.points)))==[1,2]
-    @test all(m.points[1] .≈ (0.9999999999999999,-2.449293598294706e-16,2.0)) &&
-          all(m.points[2] .≈ (2.0,-4.898587196589413e-16,0.0))
+    @test m.points[1]==(Sys.iswindows() ?
+          (0.9999999999999998,-2.449212707644754e-16,2.0000000000000004) :
+          (0.9999999999999999,-2.449293598294706e-16,2.0))
+    @test m.points[2]==(2.0,2*_occ_sin_turn,0.0)
     @test sort!(collect(keys(m.curves)))==[1,2,3]
     @test sort!(collect(keys(m.surfaces)))==[1,2,3]
     @test m.surface_loops[1]==[1,2,-3]
@@ -135,8 +145,9 @@ end
     # r2 == 0: degenerate apex edge replaces the top circle; no top cap.
     m=GeoModel()
     @test add_cone!(m,0,0,0,0,0,2,2,0)==1
-    @test m.points[1]==(4.0586145430278105e-17,-9.940738618183812e-33,2.0000000000000004) &&
-          m.points[2]==(2.0,-4.898587196589413e-16,0.0)
+    @test m.points[1]==(Sys.iswindows() ? (0.0,0.0,2.0000000000000004) :
+          (4.0586145430278105e-17,-9.940738618183812e-33,2.0000000000000004))
+    @test m.points[2]==(2.0,2*_occ_sin_turn,0.0)
     @test sort!(collect(keys(m.curves)))==[1,2,3]
     @test sort!(collect(keys(m.surfaces)))==[1,2]
     @test m.surface_loops[1]==[1,-2]
@@ -150,7 +161,7 @@ end
     # r1 == 0: apex at the base; only the top cap.
     m=GeoModel()
     @test add_cone!(m,0,0,0,0,0,2,0,2)==1
-    @test m.points[1]==(2.0,-4.898587196589413e-16,2.0000000000000004) &&
+    @test m.points[1]==(2.0,2*_occ_sin_turn,2.0000000000000004) &&
           m.points[2]==(0.0,0.0,0.0)
     @test sort!(collect(keys(m.surfaces)))==[1,2]
     @test m.surface_loops[1]==[1,2]
@@ -282,13 +293,34 @@ end
     @test err===nothing
 end
 
+function _check_meshed_torus(m,sweep)
+    mesh=mesh_model_volume(m,1)
+    @test validate(mesh).ok
+    @test ntets(mesh)>0
+    # A full ring has genus one. The capped sector has genus zero.
+    faces,incidence=boundary_faces(mesh.tets)
+    @test incidence==2
+    vertices=Set(Iterators.flatten(faces))
+    edges=Dict{Tuple{Int32,Int32},Int}()
+    for (a,b,c) in faces, edge in ((a,b),(a,c),(b,c))
+        edges[edge]=get(edges,edge,0)+1
+    end
+    @test all(==(2),values(edges))
+    @test length(vertices)-length(edges)+length(faces)==(sweep==2π ? 0 : 2)
+    # At default resolution the Gmsh 4.15.2 meshes enclose 84% (full)
+    # and 95% (quarter) of the exact volume πr²R·sweep.
+    volume=sum(tet_signed_volume(node(mesh,a),node(mesh,b),node(mesh,c),node(mesh,d))
+               for (a,b,c,d) in eachcol(mesh.tets))
+    @test 0.8*3π*sweep<volume<3π*sweep
+end
+
 @testset "OCC torus materialization" begin
     m=GeoModel()
     # `addTorus(0,0,0,3,1)`: one rim point at (r1+r2,0,0), the outer-equator
     # and meridian circles closed on it, one Torus face, shell [face].
     @test add_torus!(m,0,0,0,3,1)==1
     @test sort!(collect(keys(m.points)))==[1]
-    @test m.points[1]==(4.0,-9.797174393178826e-16,-2.4492935982947064e-16)
+    @test m.points[1]==(4.0,4*_occ_sin_turn,_occ_sin_turn)
     @test sort!(collect(keys(m.curves)))==[1,2]
     @test m.curves[1]==(1,1) && m.curves[2]==(1,1)
     @test sort!(collect(keys(m.surfaces)))==[1]
@@ -316,17 +348,15 @@ end
     @test model_bounding_box(m,2,1)==(-4.0,-4.0,-1.0,4.0,4.0,1.0)
     @test model_bounding_box(m,3,1)==(-4.0,-4.0,-1.0,4.0,4.0,1.0)
     @test model_curvature(m,1,1,[0.3])≈[0.25]
-    # No compact encoding — the torus cannot ride the analytic mesher and the
-    # planar explicit-shell path rejects the Torus face.
-    @test_throws ErrorException mesh_model_volume(m,1)   # "rebuild the model"
+    _check_meshed_torus(m,2π)
 
     # Partial torus: end vertex first, then start; trimmed equator arc, two
     # closed meridians, Torus face + two Plane caps; shell [t,+start,-end].
     m=GeoModel()
     @test add_torus!(m,0,0,0,3,1;angle=π/2)==1
     @test sort!(collect(keys(m.points)))==[1,2]
-    @test m.points[1]==(4.440892098500626e-16,4.0,-2.4492935982947064e-16) # end
-    @test m.points[2]==(4.0,0.0,-2.4492935982947064e-16)                   # start
+    @test m.points[1]==(4.440892098500626e-16,4.0,_occ_sin_turn) # end
+    @test m.points[2]==(4.0,0.0,_occ_sin_turn)                  # start
     @test sort!(collect(keys(m.curves)))==[1,2,3]
     @test m.curves[1]==(2,1) && m.curves[2]==(1,1) && m.curves[3]==(2,2)
     @test sort!(collect(keys(m.surfaces)))==[1,2,3]
@@ -346,7 +376,7 @@ end
     # Exact face box: extremes sit on the end meridians and the equator arc.
     @test collect(model_bounding_box(m,2,1))≈[0.0,0.0,-1.0,4.0,4.0,1.0] atol=1e-15
     @test collect(model_bounding_box(m,3,1))≈[0.0,0.0,-1.0,4.0,4.0,1.0] atol=1e-15
-    @test_throws ErrorException mesh_model_volume(m,1)   # "rebuild the model"
+    _check_meshed_torus(m,π/2)
 
     # Validation mirrors gmsh: radii strictly positive, angle in (0,2π].
     m=GeoModel()
@@ -375,12 +405,13 @@ end
     @test collect(m.surface_geometry[1].X)≈[0.0,1.0,0.0] atol=1e-15
     # gp_Trsf's Rodrigues matrix leaves M11 = 1.1102230246251565e-16 (not
     # cos(π/2) = 0), so the rotated vertex keeps OCCT's exact residue.
-    @test collect(m.points[1])==[1.4238066491679452e-15,4.0,-2.4492935982947064e-16]
+    rotated=(4*eps(Float64)/2-4*_occ_sin_turn,4.0,_occ_sin_turn)
+    @test m.points[1]==rotated
     @test collect(model_bounding_box(m,3,1))≈[-4.0,-4.0,-1.0,4.0,4.0,1.0] atol=1e-15
     # Non-similarity transforms are rejected atomically.
     @test_throws ArgumentError transform_entities!(
         m,_affine_dilation((0.0,0.0,0.0),(1.0,1.0,2.0),"test"),[(3,1)])
-    @test collect(m.points[1])==[1.4238066491679452e-15,4.0,-2.4492935982947064e-16]
+    @test m.points[1]==rotated
 
     # Reflection flips the stored axis: the frame keeps Y′ = T·Y so both the
     # face record and the trimmed equator arc evaluate the reflected patch

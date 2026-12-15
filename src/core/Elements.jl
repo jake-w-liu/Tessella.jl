@@ -7228,7 +7228,10 @@ blocker for ASCII output, and an `\$ElementNodeData` section whose explicit
 node column disagrees with the element connectivity is an explicit blocker for
 Gmsh-compatible and binary output.
 Unsupported combinations are rejected before the destination is replaced.
-MSH v2.2 necessarily writes the legacy first-physical-tag projection. By default,
+MSH v2.2 stores one physical tag per element record. With entity metadata,
+ordinary meshes emit one copy per distinct physical tag in ascending order.
+Preserving element numbering or writing special element blocks uses a single
+record per cell with its legacy physical tag. By default,
 element tags that pinned Gmsh 4.15.2 cannot safely consume through its normal
 lifecycle, and quoted or line-breaking names that Gmsh cannot preserve, are
 explicit blockers. Backslashes and tabs are standard literal characters. Set
