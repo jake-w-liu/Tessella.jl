@@ -92,7 +92,9 @@ end
 function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry_tolerance=1.0e-8)
     kernel=m.meshing.native_geo_kernel
     isempty(kernel.points) && isempty(kernel.curves) && isempty(kernel.plane_surfaces) &&
-        isempty(kernel.copied_surfaces) && return nothing
+        isempty(kernel.copied_surfaces) && isempty(kernel.surface_loops) &&
+        isempty(kernel.volumes) && isempty(kernel.pending_physicals) &&
+        isempty(kernel.cleared_physicals) && return nothing
     surface_removals=Tuple{Int,Int}[(2,tag) for (tag,origin) in kernel.surface_aliases
         if tag!=origin && haskey(m.surfaces,tag)]
     isempty(surface_removals) || remove_entities!(m,surface_removals,false)
@@ -160,6 +162,27 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
         kernel.plane_frames[tag]=(origin=frame.origin,first=frame.first,
             second=frame.second,normal=frame.normal,bounds=bounds)
     end
+    for tag in sort!(collect(keys(kernel.surface_loops)))
+        surfaces=kernel.surface_loops[tag]
+        if haskey(m.surface_loops,tag)
+            m.surface_loops[tag]==surfaces || throw(ArgumentError(
+                "native GEO synchronize: conflicting Surface Loop[$tag] declaration"))
+        else
+            add_surface_loop!(m,surfaces;tag,_skip_validation=true,_zero_literal=true)
+        end
+    end
+    for tag in sort!(collect(keys(kernel.volumes)))
+        shells=kernel.volumes[tag]
+        if haskey(m.volumes,tag)
+            m.volumes[tag]==shells || throw(ArgumentError(
+                "native GEO synchronize: conflicting Volume[$tag] declaration"))
+        else
+            add_volume!(m,shells;tag,_skip_validation=true,_zero_literal=true)
+        end
+    end
+    empty!(kernel.surface_loops)
+    empty!(kernel.volumes)
+    _native_geo_publish_physicals!(m,kernel)
     point_removals=Tuple{Int,Int}[(0,tag) for (tag,origin) in kernel.point_aliases
         if tag!=origin && haskey(m.points,tag)]
     # Capture exact retained MLine incidence before the second removal pass
@@ -203,6 +226,107 @@ function _native_geo_kernel_synchronize!(m::GeoModel;context_lc=nothing,geometry
         else
             m.meshing.transfinite_curves[tag]=spec
         end
+    end
+    return nothing
+end
+
+function _native_geo_known(m,k,d,t)
+    _has_entity(m,d,t) && return true
+    d==0 && return haskey(k.points,t)
+    d==1 && return haskey(k.curves,t)
+    d==2 && return (haskey(k.plane_surfaces,t) || haskey(k.copied_surfaces,t))
+    return haskey(k.volumes,t)
+end
+
+const _GEO_COUNTER_FIELDS=(:shell_max,:loop_max,:point_max,:curve_max,:surface_max,:volume_max)
+
+function _native_geo_counter(m::GeoModel,dim,value=nothing)
+    caller="API.model.geo"
+    d=_mesh_attr_positive_int(dim,caller,"dim")
+    -2<=d<=3 || throw(ArgumentError("$caller: expected a dimension in -2:3"))
+    k=m.meshing.native_geo_kernel
+    field=_GEO_COUNTER_FIELDS[d+3]
+    value===nothing && return getfield(k,field)
+    requested=_tag(value,caller,d)
+    setfield!(k,field,requested)
+    return nothing
+end
+
+function _native_geo_reserve_tag!(k,d,t)
+    field=_GEO_COUNTER_FIELDS[d+3]
+    setfield!(k,field,max(getfield(k,field),t))
+    return nothing
+end
+
+# Surface loops have a separate tag namespace. As in the GEO file reader,
+# retain signed surfaces and defer the shell closure check until meshing.
+function _native_geo_kernel_add_surface_loop!(m::GeoModel,surfaces,tag)
+    caller="API.model.geo.add_surface_loop"
+    k=m.meshing.native_geo_kernel
+    ids=Int[_signed_surface_tag(s,caller) for s in surfaces]
+    isempty(ids) && throw(ArgumentError("$caller: expected at least one Surface"))
+    all(t->_native_geo_known(m,k,2,abs(t)),ids) ||
+        throw(ArgumentError("$caller: unknown Surface"))
+    requested=_mesh_attr_positive_int(tag,caller,"tag")
+    id=_tag(requested<0 ? Base.checked_add(k.shell_max,1) : requested,caller,2)
+    (haskey(k.surface_loops,id) || haskey(m.surface_loops,id)) &&
+        throw(ArgumentError("$caller: Surface Loop[$id] already exists"))
+    k.surface_loops[id]=ids
+    k.shell_max=max(k.shell_max,id)
+    return id
+end
+
+function _native_geo_kernel_add_volume!(m::GeoModel,shells,tag)
+    caller="API.model.geo.add_volume"
+    k=m.meshing.native_geo_kernel
+    ids=Int[_tag(t,caller,3) for t in shells]
+    isempty(ids) && throw(ArgumentError("$caller: expected an exterior Surface Loop"))
+    all(t->haskey(k.surface_loops,t) || haskey(m.surface_loops,t),ids) ||
+        throw(ArgumentError("$caller: unknown Surface Loop"))
+    requested=_mesh_attr_positive_int(tag,caller,"tag")
+    id=_tag(requested<0 ? Base.checked_add(k.volume_max,1) : requested,caller,3)
+    _native_geo_known(m,k,3,id) && throw(ArgumentError("$caller: Volume[$id] already exists"))
+    k.volumes[id]=ids
+    k.volume_max=max(k.volume_max,id)
+    return id
+end
+
+function _native_geo_kernel_add_physical!(m::GeoModel,dim,tags,tag,name)
+    caller="API.model.geo.add_physical_group"
+    k=m.meshing.native_geo_kernel
+    d=_dimension(dim,caller)
+    name isa AbstractString || throw(ArgumentError("$caller: name must be a string"))
+    members=Int[_tag(t,caller,d) for t in tags]
+    isempty(members) && throw(ArgumentError("$caller: expected at least one entity"))
+    allunique(members) || throw(ArgumentError("$caller: duplicate entity tags"))
+    all(t->_native_geo_known(m,k,d,t),members) || throw(ArgumentError("$caller: unknown entity"))
+    requested=_mesh_attr_positive_int(tag,caller,"tag")
+    id=_alloc_physical_tag(m,requested<0 ? 0 : _tag(requested,caller,d),caller;dimension=d)
+    (haskey(k.pending_physicals,(d,id)) ||
+        (haskey(m.physical,(d,id)) && !((d,id) in k.cleared_physicals))) &&
+        throw(ArgumentError("$caller: Physical($d,$id) already exists"))
+    # Gmsh binds the display name immediately, then the entities at synchronize.
+    isempty(name) || set_physical_name!(m,d,id,name)
+    k.pending_physicals[(d,id)]=members
+    m.physical_tag_max=max(m.physical_tag_max,id)
+    return id
+end
+
+function _native_geo_publish_physicals!(m,k)
+    # Clearing all GEO declarations leaves the live memberships visible
+    # until another declaration triggers a rebuild. Names survive a bulk clear.
+    if !isempty(k.cleared_physicals) && (!isempty(k.pending_physicals) ||
+            any(key->!(key in k.cleared_physicals),keys(m.physical)))
+        names=copy(m.physical_names)
+        remove_physical_groups!(m,collect(k.cleared_physicals))
+        m.physical_names=names
+        empty!(k.cleared_physicals)
+    end
+    isempty(k.pending_physicals) && return nothing
+    for (d,t) in sort!(collect(keys(k.pending_physicals)))
+        members=k.pending_physicals[(d,t)]
+        add_physical_group!(m,d,members;tag=t)
+        delete!(k.pending_physicals,(d,t))
     end
     return nothing
 end
@@ -316,9 +440,9 @@ function _native_geo_kernel_copy!(m::GeoModel,entities,caller)
     k=m.meshing.native_geo_kernel
     stage=GeoModel()
     stage.old_newreg=m.old_newreg
-    stage.physical_tag_max=max(m.physical_tag_max,k.loop_max,
+    stage.physical_tag_max=max(m.physical_tag_max,k.loop_max,k.shell_max,k.volume_max,
         maximum(keys(m.surface_loops);init=0))
-    stage.next_tag .= (k.point_max,k.curve_max,k.surface_max,m.next_tag[4])
+    stage.next_tag .= (k.point_max,k.curve_max,max(k.surface_max,m.next_tag[3]),m.next_tag[4])
     function point!(tag)
         p=get(k.points,tag,nothing)
         p===nothing && throw(ArgumentError("$caller: unknown built-in GEO Point[$tag]"))
@@ -398,6 +522,9 @@ function _native_geo_kernel_forget!(m::GeoModel,removed)
             delete!(kernel.plane_frames,tag)
             delete!(kernel.surface_aliases,tag)
             tag==kernel.surface_max && (kernel.surface_max-=1)
+        elseif dimension==3
+            delete!(kernel.volumes,tag)
+            tag==kernel.volume_max && (kernel.volume_max-=1)
         end
     end
     return nothing

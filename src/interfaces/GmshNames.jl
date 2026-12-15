@@ -413,6 +413,18 @@ module gmsh
             const add_curve_loop = addCurveLoop
             addPlaneSurface(args...; kwargs...) = API.model.geo.add_plane_surface(args...; kwargs...)
             const add_plane_surface = addPlaneSurface
+            addSurfaceLoop(args...; kwargs...) = API.model.geo.add_surface_loop(args...; kwargs...)
+            const add_surface_loop = addSurfaceLoop
+            addVolume(args...; kwargs...) = API.model.geo.add_volume(args...; kwargs...)
+            const add_volume = addVolume
+            addPhysicalGroup(args...; kwargs...) = API.model.geo.add_physical_group(args...; kwargs...)
+            const add_physical_group = addPhysicalGroup
+            removePhysicalGroups(dimTags=()) = API.model.geo.remove_physical_groups(dimTags)
+            const remove_physical_groups = removePhysicalGroups
+            getMaxTag(dim) = API.model.geo.get_max_tag(dim)
+            const get_max_tag = getMaxTag
+            setMaxTag(dim,tag) = API.model.geo.set_max_tag(dim,tag)
+            const set_max_tag = setMaxTag
             extrude(args...; kwargs...) = _forward(API.model.geo.extrude, 4, (:numElements,:heights,:recombine,), args, kwargs)
             revolve(args...; kwargs...) = _forward(API.model.geo.revolve, 8, (:numElements,:heights,:recombine,), args, kwargs)
             twist(args...; kwargs...) = _forward(API.model.geo.twist, 11, (:numElements,:heights,:recombine,), args, kwargs)

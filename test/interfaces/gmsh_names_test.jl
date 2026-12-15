@@ -76,6 +76,72 @@ end
         points = gmsh.model.getEntities(0)
         @test !isempty(points)
         @test gmsh.model.geo.addPoint(2,2,0) > maximum(last,points)
+        gmsh.clear()
+        @test gmsh.model.addDiscreteEntity(2,9) == 9
+        @test gmsh.model.addDiscreteEntity(2,-1) == 10
+        @test gmsh.model.geo.getMaxTag(2) == 10
+    finally
+        gmsh.finalize()
+    end
+end
+
+@testset "Gmsh GEO shells and pending Physical declarations" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal",0)
+        m = gmsh.model
+        geo = m.geo
+        for (x,y,z) in ((0,0,0),(1,0,0),(0,1,0),(0,0,1))
+            geo.addPoint(x,y,z,1)
+        end
+        for (a,b) in ((1,2),(2,3),(3,1),(1,4),(2,4),(3,4))
+            geo.addLine(a,b)
+        end
+        for edges in ([1,2,3],[1,5,-4],[2,6,-5],[3,4,-6])
+            geo.addPlaneSurface([geo.addCurveLoop(edges)])
+        end
+        @test_throws ArgumentError geo.addSurfaceLoop([1,2,3,999],7)
+        shell = geo.addSurfaceLoop([-1,2,3,4],7)
+        @test_throws ArgumentError geo.addVolume([999],8)
+        volume = geo.add_volume([shell],8)
+        @test [geo.getMaxTag(d) for d in -2:3] == [7,4,4,6,4,8]
+        @test geo.addPhysicalGroup(3,[volume],-1,"interior") == 1
+        members = [1,2,3,4]
+        @test geo.add_physical_group(2,members;name="wall") == 2
+        empty!(members)
+        @test_throws ArgumentError geo.addPhysicalGroup(2,[1],2,"duplicate")
+        @test m.getPhysicalName(3,1) == "interior"
+        @test isempty(m.getPhysicalGroups())
+        @test isempty(m.getEntities())
+        geo.synchronize()
+        geo.synchronize()
+        @test m.getEntities(3) == [(3,8)]
+        @test m.getBoundary([(3,8)],false,true) == [(2,-1),(2,2),(2,3),(2,4)]
+        @test m.getPhysicalGroups() == [(2,2),(3,1)]
+        @test m.getEntitiesForPhysicalGroup(2,2) == [1,2,3,4]
+        @test m.getEntitiesForPhysicalName("interior") == [(3,8)]
+        m.mesh.generate(3)
+        @test m.mesh.getElementTypes(3) == [4]
+        @test length(m.mesh.getNodes()[1]) == 7
+        @test geo.addPhysicalGroup(2,[1],-1,"floor") == 3
+        @test_throws ArgumentError m.addPhysicalGroup(2,[1],3)
+        m.removePhysicalGroups([(2,3)])
+        geo.synchronize()
+        @test m.getPhysicalName(2,3) == ""
+        @test m.getPhysicalGroups() == [(2,2),(3,1)]
+        geo.removePhysicalGroups([(2,2)])
+        @test m.getPhysicalGroups() == [(3,1)]
+        geo.removePhysicalGroups()
+        @test m.getPhysicalGroups() == [(3,1)]
+        @test geo.addPhysicalGroup(2,[4],-1,"side") == 4
+        geo.synchronize()
+        @test m.getPhysicalGroups() == [(2,4)]
+        @test m.getPhysicalName(3,1) == "interior"
+        gmsh.clear()
+        @test [geo.get_max_tag(d) for d in -2:3] == zeros(Int,6)
+        geo.setMaxTag(0,42)
+        @test geo.addPoint(0,0,0) == 43
+        @test_throws ArgumentError geo.setMaxTag(4,1)
     finally
         gmsh.finalize()
     end
