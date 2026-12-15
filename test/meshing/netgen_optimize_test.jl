@@ -9,7 +9,7 @@ const NG = Tessella.Mesh3D
 # node lists per entity, boundary triangles, region faces, tetrahedra) and
 # box045_out.txt the mesh after it. NETGEN collapses, splits and swaps edges and
 # moves every inner vertex by BFGS: 81 -> 99 nodes, 184 -> 294 tetrahedra.
-const DATA = joinpath(@__DIR__, "..", "data", "netgen_optimize")
+const DATA = joinpath(@__DIR__, "..", "fixtures", "netgen_optimize")
 
 function read_fixture(path)
     nodes = Dict{Int,NTuple{3,Float64}}(); order = Int[]
@@ -115,5 +115,64 @@ end
     finally
         A.finalize()
     end
+end
+
+@testset "NETGEN handles disconnected tetrahedra" begin
+    # Six distinct edges per component exceeds the 64 slots estimated for
+    # sixteen tets. The old combine pass probed forever on the 65th edge.
+    n = 16
+    tet = reshape(collect(Int32, 1:4n), 4, n)
+    xyz = Float64[0 1 0 0; 0 0 1 0; 0 0 0 1]
+    mesh = Mesh(reduce(hcat, (xyz .+ [2i,0,0] for i in 1:n)); tets=tet)
+    result = NG._netgen_optimize_tetrahedra(mesh)
+    @test result.mesh.coords == mesh.coords
+    @test result.mesh.tets == tet
+    @test validate(result.mesh).ok
+    # Splits and swaps also share this resizable table. Check unordered
+    # membership across growth and reuse independently of the collapse gate.
+    pairs = NG._NgPairSet()
+    edges = [(t[i],t[j]) for t in eachcol(tet) for (i,j) in NG._NG_TETEDGES]
+    for _ in 1:2
+        NG._ng_pairs_reset!(pairs, 1)
+        @test all(!NG._ng_pairs_test_set!(pairs,a,b) for (a,b) in edges)
+        @test all(NG._ng_pairs_test_set!(pairs,b,a) for (a,b) in edges)
+    end
+end
+
+@testset "NETGEN respects embedded cells and preserves their identities" begin
+    # A tetrahedron split at an interior vertex. Its three-dimensional
+    # optimizer must not retire row 5 while an embedded cell still uses it.
+    xyz = Float64[0 1 0 0 0.2; 0 0 1 0 0.2; 0 0 0 1 0.2]
+    tet = Int32[5 1 1 1; 2 5 2 2; 3 3 5 3; 4 4 4 5]
+    for (mesh, constraints) in (
+            (Mesh(xyz; tets=tet, segs=reshape([5,1],2,1), seg_tag=[7]), (;)),
+            (Mesh(xyz; tets=tet, tris=reshape([5,2,1],3,1), tri_tag=[8]), (;)),
+            (Mesh(xyz; tets=tet), (; embedded_edges=[(5,1)])),
+            (Mesh(xyz; tets=tet), (; embedded_faces=[(5,2,1)])))
+        result = NG._netgen_optimize_tetrahedra(mesh; constraints...)
+        @test result.rows == 1:5
+        @test result.element_numbers == 1:4
+        @test result.element_high_water == 4
+        @test result.mesh.tets == tet && result.mesh.coords == xyz
+        @test result.mesh.segs == mesh.segs && result.mesh.seg_tag == mesh.seg_tag
+        @test result.mesh.tris == mesh.tris && result.mesh.tri_tag == mesh.tri_tag
+    end
+
+    # The diagonal 4–5 and face (4,5,1) of this bipyramid are internal
+    # even though all five vertices are on the boundary.
+    xyz = Float64[1 0 -1 0 0; 0 1 -1 0 0; 0 0 0 -1 1]
+    tet = Int32[4 4 4; 5 5 5; 1 2 3; 2 3 1]
+    mesh = Mesh(xyz; tets=tet)
+    @test validate(mesh).ok
+    for constraints in ((; embedded_edges=[(5,4)]), (; embedded_faces=[(5,4,1)]))
+        result = NG._netgen_optimize_tetrahedra(mesh; constraints...)
+        @test result.element_numbers == 1:3
+        @test result.mesh.tets == tet
+    end
+    # The same shape with only boundary constraints must still optimize.
+    result = NG._netgen_optimize_tetrahedra(mesh; embedded_edges=[(1,4)],
+                                              embedded_faces=[(4,2,1)])
+    @test all(>(3), result.element_numbers)
+    @test validate(result.mesh).ok
 end
 end

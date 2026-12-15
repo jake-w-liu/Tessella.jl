@@ -37,15 +37,6 @@ function _native_optimize_region_skipped(m,region,force)
     return sweep!==nothing && !isempty(sweep.layers) && source!==nothing && source[1]==2
 end
 
-function _native_optimize_determinant(a,b,c,d)
-    first=ntuple(i->b[i]-a[i],3)
-    second=ntuple(i->c[i]-a[i],3)
-    third=ntuple(i->d[i]-a[i],3)
-    return first[1]*(second[2]*third[3]-third[2]*second[3])-
-        second[1]*(first[2]*third[3]-third[2]*first[3])+
-        third[1]*(first[2]*second[3]-second[2]*first[3])
-end
-
 function _native_optimize_volumes_positive!(assembly)
     for cell in assembly.cells
         cell.owner[1]==3 || continue
@@ -54,7 +45,8 @@ function _native_optimize_volumes_positive!(assembly)
               family===:hex || family===:pyr ? (1,2,4,5) : nothing
         slots===nothing && continue
         points=ntuple(i->assembly.nodes[cell.nodes[slots[i]]].point,4)
-        _native_optimize_determinant(points...)<0 &&
+        # orient3 is the exact sign of the negative edge determinant.
+        orient3(points...)>0 &&
             _record_reverse_connectivity!(Int32(cell.msh),cell.nodes)
     end
     return nothing
