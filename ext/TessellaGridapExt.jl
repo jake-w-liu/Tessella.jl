@@ -7,10 +7,12 @@ using Gridap.TensorValues: VectorValue
 import Gridap.Geometry as G
 import Gridap.ReferenceFEs as R
 
-Tessella.gridap_model(path::AbstractString) = gridap_model(read_mixed_msh(path))
-Tessella.gridap_model(mesh::Mesh) = gridap_model(simplex_to_mixed(mesh))
+Tessella.gridap_model(path::AbstractString; identify_periodic::Bool=true) =
+    gridap_model(read_mixed_msh(path); identify_periodic)
+Tessella.gridap_model(mesh::Mesh; identify_periodic::Bool=true) =
+    gridap_model(simplex_to_mixed(mesh); identify_periodic)
 
-function Tessella.gridap_model(mesh::MixedMesh)
+function Tessella.gridap_model(mesh::MixedMesh; identify_periodic::Bool=true)
     mesh.partition_data === nothing || throw(ArgumentError(
         "gridap_model requires a global mesh without partition ghosts"))
     all(b -> b isa ElementBlock, mesh.blocks) ||
@@ -31,12 +33,16 @@ function Tessella.gridap_model(mesh::MixedMesh)
             throw(ArgumentError("inconsistent order of top-dimensional cells"))
         spec = s
     end
-    dim > 1 && _check_traces(mesh, spec)
+    _check_gridap_geometry(mesh,spec)
     ambient = dim
     for axis in dim+1:3
         any(!iszero, @view mesh.coords[axis,:]) && (ambient = axis)
     end
-    return _model(mesh, spec, Val(dim+1), Val(ambient))
+    # Specialize the cell loop on the identity range or periodic parent
+    # vector. A union of the two would box each corner lookup.
+    n = Val(dim+1)
+    roots = _periodic_vertices(mesh,spec,n,identify_periodic)
+    return _model(mesh, spec, n, Val(ambient), roots)
 end
 
 # Adjacent simplices must induce the same polynomial on each shared edge
@@ -44,6 +50,8 @@ end
 # Pair each nonzero barycentric weight with its physical corner ID. Padding
 # with zero covers both edges and triangle interiors in one fixed-size key.
 const TraceKey = NTuple{3,Tuple{Int32,Int}}
+
+include("GridapGeometryChecks.jl")
 
 function _check_traces(mesh, spec)
     nodes = Dict{TraceKey,Int32}()
@@ -65,6 +73,7 @@ function _check_traces(mesh, spec)
             _check_trace_node!(nodes,b.nodes,i,pairs)
         end
     end
+    return nodes
 end
 
 function _check_trace_node!(nodes,cells,i,pairs)
@@ -144,9 +153,10 @@ end
 # An endpoint equivalence alone does not imply an edge equivalence. Two
 # different paths around a periodic domain can share the same endpoint
 # classes. Only a single declared mapping of both ends can join two edges.
-function _periodic_vertices(mesh, spec, ::Val{N}) where N
-    parents = collect(Int32, axes(mesh.coords,2))
-    isempty(mesh.periodic_links) && return parents
+function _periodic_vertices(mesh, spec, ::Val{N}, identify_periodic) where N
+    ids = Int32(1):Int32(size(mesh.coords,2))
+    (!identify_periodic || isempty(mesh.periodic_links)) && return ids
+    parents = collect(ids)
     edges = Dict{Tuple{Int32,Int32},Int}()
     for b in mesh.blocks
         b.msh == spec.msh || continue
@@ -184,13 +194,12 @@ function _periodic_vertices(mesh, spec, ::Val{N}) where N
     return parents
 end
 
-function _model(mesh, spec, n::Val{N}, ::Val{D}) where {N,D}
+function _model(mesh, spec, n::Val{N}, ::Val{D}, roots) where {N,D}
     poly = N == 4 ? R.TET : N == 3 ? R.TRI : R.SEGMENT
     reffe = R.LagrangianRefFE(Float64,poly,spec.order)
     coords = [VectorValue(ntuple(i -> mesh.coords[i,j],D)) for j in axes(mesh.coords,2)]
     from,to = _node_lookup(spec,reffe,n)
     permutations = Dict{NTuple{N,Int},Vector{Int}}()
-    roots = _periodic_vertices(mesh,spec,n)
     data = Int32[]
     corner_data = Int32[]
     seen = Dict{NTuple{N,Int32},Int}()
@@ -242,8 +251,6 @@ function _model(mesh, spec, n::Val{N}, ::Val{D}) where {N,D}
     return G.UnstructuredDiscreteModel(grid,topo,labels)
 end
 
-# Topological faces use compact vertex numbers. Match with the unordered
-# primary node IDs, never coordinates (two terminals can be coincident).
 function _mark!(tags, multiple, i, tag)
     iszero(tag) && return
     first = tags[i]
@@ -256,6 +263,8 @@ function _mark!(tags, multiple, i, tag)
     return
 end
 
+# Topological faces use compact vertex numbers. Match with the unordered
+# primary node IDs, never coordinates (two terminals can be coincident).
 function _assign!(tags, multiple, mesh, topo, roots, vertices, ::Val{N}) where N
     any(b -> msh_dimension(b.msh) == N-1 && !isempty(b.nodes), mesh.blocks) || return
     faces = G.get_faces(topo,N-1,0)
@@ -290,13 +299,36 @@ function _assign!(tags, multiple, mesh, topo, roots, vertices, ::Val{N}) where N
     end
 end
 
+function _entity!(by_dim, sets, memberships, d, tags)
+    return get!(by_dim[d+1],tags) do
+        id = Int32(length(sets)+1)
+        push!(sets,(d,tags))
+        for tag in tags
+            push!(get!(()->Int32[],memberships,(d,tag)),id)
+        end
+        id
+    end
+end
+
+# Keep the common label when a more specific group covers only part of a
+# wall. Cache pairs of group combinations, not individual mesh edges.
+function _common_entity!(cache, by_dim, sets, memberships, a, b)
+    return get!(cache,minmax(a,b)) do
+        d,left = sets[a]
+        right = sets[b][2]
+        tags = Int32[t for t in left if t in right]
+        _entity!(by_dim,sets,memberships,d,tags)
+    end
+end
+
 function _labels!(labels,mesh,topo,roots,vertices,dim)
     # Each combination of physical groups is one disjoint Gridap entity.
     # Multiple groups can then select that same entity without duplicating
     # cells or confusing equal numeric tags in different dimensions.
     memberships = Dict{Tuple{Int,Int},Vector{Int32}}()
-    source_dim = Int[]
-    next = Int32(0)
+    sets = Tuple{Int,Vector{Int32}}[]
+    by_dim = [Dict{Vector{Int32},Int32}() for _ in 0:dim]
+    common = Dict{Tuple{Int32,Int32},Int32}()
     for d in dim:-1:0
         entities = G.get_face_entity(labels,d)
         # Store the first tag directly. Only overlapping groups require
@@ -304,32 +336,18 @@ function _labels!(labels,mesh,topo,roots,vertices,dim)
         multiple = Dict{Int,Vector{Int32}}()
         _assign!(entities,multiple,mesh,topo,roots,vertices,Val(d+1))
         single = Dict{Int32,Int32}()
-        combinations = Dict{Vector{Int32},Int32}()
         for i in eachindex(entities)
             tag = entities[i]
             iszero(tag) && continue
             if !haskey(multiple,i)
                 id = get(single,tag,Int32(0))
                 if iszero(id)
-                    next = Base.checked_add(next,Int32(1))
-                    id = single[tag] = next
-                    push!(source_dim,d)
-                    push!(get!(()->Int32[],memberships,(d,tag)),id)
+                    id = single[tag] = _entity!(by_dim,sets,memberships,d,Int32[tag])
                 end
                 entities[i] = id
                 continue
             end
-            ids = sort!(multiple[i])
-            id = get(combinations,ids,Int32(0))
-            if iszero(id)
-                next = Base.checked_add(next,Int32(1))
-                id = combinations[ids] = next
-                push!(source_dim,d)
-                for tag in ids
-                    push!(get!(()->Int32[],memberships,(d,tag)),id)
-                end
-            end
-            entities[i] = id
+            entities[i] = _entity!(by_dim,sets,memberships,d,sort!(multiple[i]))
         end
         # A boundary edge can also meet interior facets. Its explicit wall
         # takes priority over material inherited by those facets, or PEC
@@ -348,16 +366,39 @@ function _labels!(labels,mesh,topo,roots,vertices,dim)
                 for j in start:stop
                     id = parent[incidence.data[j]]
                     iszero(id) && continue
-                    rank = source_dim[id]
+                    rank = sets[id][1]
                     if rank < best
                         best = rank
                         owner = id
                     elseif rank == best && id != owner
-                        owner = Int32(0)
+                        owner = _common_entity!(common,by_dim,sets,memberships,owner,id)
                     end
                 end
                 entities[i] = owner
             end
+        end
+    end
+    # An empty intersection still carries its source dimension while we
+    # propagate labels. Otherwise a plate/rim junction can inherit a rim
+    # through another edge after the conflicting edges became unmarked.
+    if !isempty(common)
+        # A pairwise intersection can disappear when we visit a third
+        # facet. Its ID must be free for callers adding synthetic entities.
+        active = falses(length(sets))
+        for d in 0:dim
+            entities = G.get_face_entity(labels,d)
+            for i in eachindex(entities)
+                id = entities[i]
+                iszero(id) && continue
+                if isempty(sets[id][2])
+                    entities[i] = 0
+                else
+                    active[id] = true
+                end
+            end
+        end
+        for ids in values(memberships)
+            filter!(id -> active[id],ids)
         end
     end
     names = Dict{String,Vector{Int32}}()
