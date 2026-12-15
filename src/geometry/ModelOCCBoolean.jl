@@ -38,7 +38,8 @@ end
 # are read back onto, and the parameter shift each re-carried scratch edge
 # took (its face pcurves follow).
 struct _ModelOCCBooleanCarriers
-    lines::Vector{NTuple{2,NTuple{3,Float64}}}
+    # Origin, direction, trimmed interval and any inherited section gap.
+    lines::Vector{Tuple{NTuple{3,Float64},NTuple{3,Float64},Float64,Float64,Float64}}
     planes::Vector{NTuple{2,NTuple{3,Float64}}}
     # each plane's face box: a section lies in the faces it cuts, not in
     # every coplanar one
@@ -56,7 +57,8 @@ end
 # location and the parametrization normal X×Y.
 function _model_occ_boolean_carriers(pub::_ModelOCCBooleanPub)
     pub.carriers isa _ModelOCCBooleanCarriers && return pub.carriers
-    lines=NTuple{2,NTuple{3,Float64}}[];planes=NTuple{2,NTuple{3,Float64}}[]
+    lines=Tuple{NTuple{3,Float64},NTuple{3,Float64},Float64,Float64,Float64}[]
+    planes=NTuple{2,NTuple{3,Float64}}[]
     boxes=NTuple{2,NTuple{3,Float64}}[]
     # scratch tags are the operands' kernel tags, materialized in operand
     # order: their order stands for the data structure's
@@ -67,7 +69,8 @@ function _model_occ_boolean_carriers(pub::_ModelOCCBooleanPub)
     end
     for (_,kid) in sort!(lids)
         g=pub.kernel.shapes[kid].geometry.geometry
-        get(g,:occ,nothing)===:line && push!(lines,(g.origin,g.dir))
+        get(g,:occ,nothing)===:line && push!(lines,
+            (g.origin,g.dir,g.t0,g.t1,get(g,:section_gap,0.0)))
     end
     for (_,kid) in sort!(fids)
         g=pub.kernel.shapes[kid].geometry.geometry
@@ -81,7 +84,8 @@ function _model_occ_boolean_carriers(pub::_ModelOCCBooleanPub)
     return pub.carriers
 end
 
-# The bounding box of a kernel shape's vertices.
+# Include each line's actual end values. These can differ by an ulp from
+# the topological vertices at the corners of a plane face.
 function _model_occ_shape_box(kernel,id::UInt64)
     lo=[Inf,Inf,Inf];hi=[-Inf,-Inf,-Inf]
     stack=UInt64[id];seen=Set{UInt64}()
@@ -96,6 +100,17 @@ function _model_occ_shape_box(kernel,id::UInt64)
                 lo[i]=min(lo[i],q[i]);hi[i]=max(hi[i],q[i])
             end
         else
+            if sh.dimension==1
+                g=sh.geometry.geometry
+                if get(g,:occ,nothing)===:line
+                    for t in (g.t0,g.t1)
+                        q=_occ_line_point(g,t)
+                        for i in 1:3
+                            lo[i]=min(lo[i],q[i]);hi[i]=max(hi[i],q[i])
+                        end
+                    end
+                end
+            end
             append!(stack,sh.children)
         end
     end
@@ -138,8 +153,9 @@ function _model_occ_boolean_exact_point(pub::_ModelOCCBooleanPub,p::NTuple{3,Flo
     c=_model_occ_boolean_carriers(pub)
     tol=1e-9*max(1.0,abs(p[1]),abs(p[2]),abs(p[3]))
     x1,x2,x3=p;s1=s2=s3=false
-    for (o,d) in c.lines
+    for (o,d,a,b,_) in c.lines
         _model_occ_on_line(p,o,d,tol) || continue
+        a-tol<=_dot3(_arc_sub(p,o),d)<=b+tol || continue
         (d[1]==0.0 && !s1) && (x1=o[1];s1=true)
         (d[2]==0.0 && !s2) && (x2=o[2];s2=true)
         (d[3]==0.0 && !s3) && (x3=o[3];s3=true)
@@ -161,28 +177,58 @@ function _model_occ_boolean_line_carrier(pub::_ModelOCCBooleanPub,g,pa,pb)
     o=g.origin;d=g.dir
     tol=1e-9*max(1.0,abs(o[1]),abs(o[2]),abs(o[3]))
     mid=((pa[1]+pb[1])/2,(pa[2]+pb[2])/2,(pa[3]+pb[3])/2)
-    for (lo,ld) in c.lines
+    for (lo,ld,a,b,gap) in c.lines
         x=_b3cross(d,ld)
-        (_dot3(x,x)<=1e-24 && _dot3(d,ld)>0 && _model_occ_on_line(o,lo,ld,tol)) &&
-            return lo,ld
+        (_dot3(x,x)<=1e-24 && _dot3(d,ld)>0 && _model_occ_on_line(o,lo,ld,tol)) ||
+            continue
+        # Collinear edges of adjacent solids can have different origins.
+        a-tol<=_dot3(_arc_sub(mid,lo),ld)<=b+tol || continue
+        return lo,ld,_dot3(_arc_sub(pa,lo),ld),_dot3(_arc_sub(pb,lo),ld),gap
     end
-    first=0
+    first=second=0
+    nfirst=nsecond=0
     for (i,(l,n)) in enumerate(c.planes)
         (abs(_dot3(n,d))<=1e-12 && abs(_dot3(_arc_sub(o,l),n))<=tol) || continue
         lo,hi=c.boxes[i]
         (lo[1]-tol<=mid[1]<=hi[1]+tol && lo[2]-tol<=mid[2]<=hi[2]+tol &&
          lo[3]-tol<=mid[3]<=hi[3]+tol) || continue
         if first==0
-            first=i
+            first=i;nfirst=1
         else
             x=_b3cross(c.planes[first][2],n)
-            _dot3(x,x)>1e-24 || continue
-            lo,ld=_model_occ_plane_plane_line(c.planes[first],c.planes[i])
-            _dot3(ld,d)>0 || return nothing
-            return lo,ld
+            if _dot3(x,x)<=1e-24
+                nfirst+=1
+            elseif second==0
+                second=i;nsecond=1
+            elseif abs(_dot3(c.planes[second][2],n))>=1-1e-12
+                nsecond+=1
+            end
         end
     end
-    return nothing
+    second==0 && return nothing
+    lo,ld=_model_occ_plane_plane_line(c.planes[first],c.planes[second])
+    _dot3(ld,d)>0 || return nothing
+    t0=_dot3(_arc_sub(pa,lo),ld);t1=_dot3(_arc_sub(pb,lo),ld)
+    # An axis-parallel section is clipped in each face's own coordinates.
+    # Projecting its rounded vertices directly loses the terminal ulp,
+    # which can move every mesh node on the cut.
+    axis=findfirst(x->abs(x)==1.0,ld)
+    if axis!==nothing
+        for i in (first,second)
+            center=c.planes[i][1][axis]
+            left,right=c.boxes[i]
+            a,b=minmax(ld[axis]*(left[axis]-center),ld[axis]*(right[axis]-center))
+            offset=ld[axis]*(lo[axis]-center)
+            abs(a-offset-t0)<=tol && (t0=a-offset)
+            abs(b-offset-t1)<=tol && (t1=b-offset)
+        end
+    end
+    # A perpendicular section carries 1.5 times the 1e-7 shape tolerance.
+    # Shared walls contribute coincident sections whose tolerances combine
+    # in quadrature in the common edge.
+    gap=abs(_dot3(c.planes[first][2],c.planes[second][2]))<=1e-12 ?
+        sqrt(nfirst*nsecond*(1.5e-7)^2) : 0.0
+    return lo,ld,t0,t1,gap
 end
 
 # A face pcurve of a re-carried edge, on the edge's new parameter
@@ -637,13 +683,11 @@ function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller)
         pb=_model_occ_boolean_point_of(pub,bid)
         carrier=_model_occ_boolean_line_carrier(pub,g,pa,pb)
         if carrier!==nothing
-            lo,ld=carrier
-            # BOPAlgo projects the split vertices onto the kept curve
-            # (ElCLib::Parameter): the piece's range on that curve
-            t0=_dot3(_arc_sub(pa,lo),ld);t1=_dot3(_arc_sub(pb,lo),ld)
+            lo,ld,t0,t1,gap=carrier
             if t0<t1
                 _model_occ_boolean_carriers(pub).shift[s]=t0-g.t0
                 g=merge(g,(origin=lo,dir=ld,t0=t0,t1=t1))
+                gap>0 && (g=merge(g,(section_gap=gap,)))
             end
         end
     end
@@ -849,7 +893,8 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
             "$caller: boolean result face lacks a geometry record"))
         g=pub.kernel.shapes[kid].geometry.geometry
     end
-    if haskey(g,:src_face)
+    source_plane=haskey(g,:src_face)
+    if source_plane
         # a rebuilt plane face keeps its source's frame
         skid=get(pub.matmap,(2,g.src_face),UInt64(0))
         g2=nothing
@@ -862,12 +907,30 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
     end
     if haskey(g,:pcurves)
         pcs=Dict{Int,NamedTuple}()
+        linear=source_plane && haskey(g,:uvb) && !isempty(g.pcurves)
+        umin=vmin=Inf;umax=vmax=-Inf
         for (ct,pc) in g.pcurves
-            _model_occ_boolean_edge!(pub,ct,caller)
-            pcs[pub.ktags[(1,ct)]]=_model_occ_boolean_shift_pc(pub,ct,
+            eid=_model_occ_boolean_edge!(pub,ct,caller)
+            entry=_model_occ_boolean_shift_pc(pub,ct,
                 _model_occ_boolean_pc_entry(pc))
+            pcs[pub.ktags[(1,ct)]]=entry
+            linear=linear && hasproperty(entry.fwd,:lin2d) && entry.rev===nothing
+            if linear
+                # The scratch face's UV box predates the final line ranges.
+                # A linear trace has its extrema at the first and last of
+                # FillBndBox's 20 samples. Keep the separate multiply and add.
+                edge=haskey(pub.staged,eid) ? pub.staged[eid] : pub.kernel.shapes[eid]
+                eg=edge.geometry.geometry
+                step=(eg.t1-eg.t0)/19
+                for t in (eg.t0,eg.t0+19*step)
+                    u,v=_occ_pcurve_d0(entry.fwd,t)
+                    umin=min(umin,u);umax=max(umax,u)
+                    vmin=min(vmin,v);vmax=max(vmax,v)
+                end
+            end
         end
         g=merge(g,(pcurves=pcs,))
+        linear && (g=merge(g,(uvb=([umin,vmin],[umax,vmax]),)))
     end
     # The kernel face's `axis` is its natural normal — the wire's winding
     # direction — but the engine's record carries only a plane fit that
