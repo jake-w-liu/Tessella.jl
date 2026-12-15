@@ -1236,13 +1236,34 @@ function _dim01_curve_phase!(assembly,m,options,entities,first_nodes,high_order;
     # Keep generated cells in their allocation order and remove stale source
     # cells in one pass, instead of scanning all cells for every meshed curve.
     if !isempty(removed)
+        retained=Dict{Int32,Tuple{Int,Int32}}()
         write=1
         for read in eachindex(assembly.cells)
-            read<=source_cells && assembly.cells[read].owner in removed && continue
-            assembly.cells[write]=assembly.cells[read]
+            cell=assembly.cells[read]
+            if read<=source_cells
+                cell.owner in removed && continue
+                # Only fully discrete surfaces and volumes survive the
+                # pre-Mesh1D removal. They can still use an old Curve node
+                # that no longer belongs to the regenerated line mesh.
+                if cell.owner[1]>=2
+                    for row in cell.nodes
+                        owner=assembly.nodes[row].owner
+                        owner[1]==1 && owner in removed || continue
+                        retained[row]=min(get(retained,row,cell.owner),cell.owner)
+                    end
+                end
+            end
+            assembly.cells[write]=cell
             write+=1
         end
         resize!(assembly.cells,write-1)
+        # Keep the public node and its incidence on the lowest-dimensional
+        # surviving owner. The old curve parameter has no meaning there.
+        for (row,owner) in retained
+            node=assembly.nodes[row]
+            assembly.nodes[row]=_Dim01Node(node.tag,node.point,owner,nothing)
+            assembly.edits+=1
+        end
     end
     return removed
 end

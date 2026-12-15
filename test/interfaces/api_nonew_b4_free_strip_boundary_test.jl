@@ -143,6 +143,39 @@ function seed_classified_primary(projected)
     return public
 end
 
+# The remeshed Curve no longer owns its old sample. Surviving discrete
+# triangles still need the vertex, with unchanged XYZ and valid incidence.
+function retained_discrete_curve_cases()
+    f=Cert.fixture("retained_curve";strip_length=5,layers=:one)
+    for (dimension,renumber) in ((3,0),(1,0),(2,1))
+        with_model(f,carriers->begin
+            API.option("Mesh.Renumber",renumber)
+            curve=f.curve_tags[first(f.long_pair)]
+            point=API.model.get_value(1,curve,[.5])
+            API.mesh.add_nodes(1,curve,[100001],point,[.5])
+            API.model.add_discrete_entity(2,41001,[curve])
+            API.mesh.add_nodes(2,41001,[100003,100005],[12.,13.,14.,13.,13.,14.])
+            API.mesh.add_elements_by_type(41001,2,[120001],[100001,100003,100005])
+            if renumber==1
+                API.model.add_discrete_entity(2,41000,[curve])
+                API.mesh.add_nodes(2,41000,[100007,100009],[0.,1.,2.,3.,4.,5.])
+                API.mesh.add_elements_by_type(41000,2,[120002],[100001,100007,100009])
+            end
+            API.mesh.generate(0)
+            API.mesh.generate(dimension)
+            node=first(only(API.mesh.get_elements(2,41001)[3]))
+            @test !(node in API.mesh.get_nodes(1,curve)[1])
+            @test API.mesh.get_node(node)==(point,Float64[],2,renumber==0 ? 41001 : 41000)
+            @test allunique(API.mesh.get_nodes()[1])
+            if renumber==0
+                @test API.mesh.get_element(120001)==(2,UInt64[100001,100003,100005],2,41001)
+            else
+                @test first(only(API.mesh.get_elements(2,41000)[3]))==node
+            end
+        end)
+    end
+end
+
 function native_record_cases()
     f=Cert.fixture("raw_closures";strip_length=5,layers=:one)
     with_model(f,carriers->begin
@@ -274,31 +307,7 @@ function native_record_cases()
             @test (API.mesh.get_nodes(0,40000),API.mesh.get_elements(0,40000))==retained
         end)
     end
-# Native Curve meshing calls deMeshGEdge; an uncovered discrete Face cannot
-# silently retain a reference to that discarded Curve-owned node identity.
-with_model(f,carriers->begin
-    API.option("Mesh.Renumber",0)
-    curve=f.curve_tags[first(f.long_pair)]
-    point=API.model.get_value(1,curve,[.5])
-    API.mesh.add_nodes(1,curve,[100001],point,[.5])
-    API.model.add_discrete_entity(2,41001,[curve])
-    API.mesh.add_nodes(2,41001,[100003,100005],[12.,13.,14.,13.,13.,14.])
-    API.mesh.add_elements_by_type(41001,2,[120001],[100001,100003,100005])
-    API.mesh.generate(0)
-    # Gmsh meshes on: deMeshGEdge drops the Curve's user node (Gmsh 4.15.2 on
-    # a unit square: the Curve holds only its regenerated node afterwards)
-    # and the discrete Face keeps a dangling reference. Tessella's generate
-    # keeps the user node on the Curve instead (the API's curve remesh, not
-    # the NoNew planner), or refuses the stale record before publication.
-    before=snapshot()
-    try
-        API.mesh.generate(3)
-        @test_broken !(UInt64(100001) in API.mesh.get_nodes(1,curve)[1])
-    catch err
-        @test err isa ArgumentError
-        unchanged(before)
-    end
-end)
+    retained_discrete_curve_cases()
 
     for policy in (:free,:rec)
         recipe=policy==:free ? extra : merge(extra,(;laterals=true,
