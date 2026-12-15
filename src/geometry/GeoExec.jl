@@ -2060,6 +2060,20 @@ function _geo_boolean_apply!(m::GeoModel,op::Symbol,objects,tools;
             m,op,obj,tool,tag,objects.delete,tools.delete,caller;
             msg_out=msgs))
         Base.inferencebarrier(_geo_occ_finish!)(m,context)
+        # OCC recomputes its maxima after deleting the operands. Lazy .geo
+        # primitives allocate their boundary directly from m.next_tag, so
+        # they must see the same counters as the next kernel operation.
+        if objects.delete || tools.delete
+            for (i,store) in enumerate((m.points,m.curves,m.surfaces,m.volumes))
+                m.next_tag[i]=max(kernel.maxima[i+2],maximum(keys(store);init=0))
+            end
+            if allocator_state!==nothing
+                allocator_state.occ_point_floor=min(allocator_state.occ_point_floor,m.next_tag[1])
+                allocator_state.occ_curve_floor=min(allocator_state.occ_curve_floor,m.next_tag[2])
+                allocator_state.occ_surface_floor=min(allocator_state.occ_surface_floor,m.next_tag[3])
+                allocator_state.occ_volume_floor=min(allocator_state.occ_volume_floor,m.next_tag[4])
+            end
+        end
         out
     catch err
         err isa InterruptException && rethrow()
