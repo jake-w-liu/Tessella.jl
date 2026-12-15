@@ -907,20 +907,27 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
     end
     if haskey(g,:pcurves)
         pcs=Dict{Int,NamedTuple}()
-        linear=source_plane && haskey(g,:uvb) && !isempty(g.pcurves)
+        linear=source_plane && get(g,:occ,nothing)===:plane && haskey(g,:uvb) &&
+            !isempty(g.pcurves) && all(values(g.pcurves)) do pc
+                entry=_model_occ_boolean_pc_entry(pc)
+                hasproperty(entry.fwd,:lin2d) && entry.rev===nothing
+            end
         umin=vmin=Inf;umax=vmax=-Inf
         for (ct,pc) in g.pcurves
             eid=_model_occ_boolean_edge!(pub,ct,caller)
             entry=_model_occ_boolean_shift_pc(pub,ct,
                 _model_occ_boolean_pc_entry(pc))
-            pcs[pub.ktags[(1,ct)]]=entry
-            linear=linear && hasproperty(entry.fwd,:lin2d) && entry.rev===nothing
             if linear
                 # The scratch face's UV box predates the final line ranges.
                 # A linear trace has its extrema at the first and last of
                 # FillBndBox's 20 samples. Keep the separate multiply and add.
                 edge=haskey(pub.staged,eid) ? pub.staged[eid] : pub.kernel.shapes[eid]
                 eg=edge.geometry.geometry
+                if eg.occ===:line
+                    # Project the retained line itself. Its constant
+                    # coordinate can differ from the rounded scratch edge.
+                    entry=(fwd=_model_occ_plane_pcurve(eg,g.center,g.X,g.Y),rev=nothing)
+                end
                 step=(eg.t1-eg.t0)/19
                 for t in (eg.t0,eg.t0+19*step)
                     u,v=_occ_pcurve_d0(entry.fwd,t)
@@ -928,6 +935,7 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
                     vmin=min(vmin,v);vmax=max(vmax,v)
                 end
             end
+            pcs[pub.ktags[(1,ct)]]=entry
         end
         g=merge(g,(pcurves=pcs,))
         linear && (g=merge(g,(uvb=([umin,vmin],[umax,vmax]),)))
@@ -952,8 +960,21 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
     internal=UInt64[]
     for (dimension,e) in get(pub.sm.embeds,(2,s),())
         dimension==0 && push!(internal,_model_occ_boolean_vertex!(pub,e,caller))
-        # an internal edge: a sheet's cut line inside the face
-        dimension==1 && push!(internal,_model_occ_boolean_edge!(pub,e,caller))
+        # A sheet's cut line also has a trace on the wall it crosses.
+        # Evaluating that trace avoids adding the line origin in world
+        # coordinates and subtracting the plane origin afterwards.
+        if dimension==1
+            eid=_model_occ_boolean_edge!(pub,e,caller)
+            push!(internal,eid)
+            if get(g,:occ,nothing)===:plane && haskey(g,:pcurves)
+                edge=haskey(pub.staged,eid) ? pub.staged[eid] : pub.kernel.shapes[eid]
+                eg=edge.geometry.geometry
+                if eg.occ===:line
+                    pc=_model_occ_plane_pcurve(eg,g.center,g.X,g.Y)
+                    g.pcurves[pub.ktags[(1,e)]]=(fwd=pc,rev=nothing)
+                end
+            end
+        end
     end
     isempty(internal) || (record=merge(record,(internal=internal,)))
     pub.staged[id]=_ModelOCCShape(2,record,children)

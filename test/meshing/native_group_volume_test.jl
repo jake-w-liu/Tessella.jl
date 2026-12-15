@@ -162,13 +162,13 @@ BooleanFragments{ Volume{1}; Delete; }{ Surface{18}; Delete; }
         @test A.model.get_value(1, 3, [0.0]) == [0.0, 0.22500000000000003, 0.5]
         lo, hi = A.model.get_parametrization_bounds(1, 5)
         @test (lo[1], hi[1]) == (0.0, 0.09999999999999998)
+        # The inner piece's right edge must stay on the original line in
+        # both the plane chart and world coordinates.
+        _, hi = A.model.get_parametrization_bounds(2, 2)
+        @test hi[1] == 0.15
+        @test A.model.get_value(2, 2, [hi[1], 0.0])[1] == 0.09999999999999998
     finally
         A.finalize()
     end
-    # examples/boolean/baffles.geo: 2-D now Gmsh's counts (908 nodes, 1785
-    # triangles). The 3-D mesh is not yet Gmsh's (Tessella 1221 nodes,
-    # 3567 + 1287 tetrahedra; Gmsh 1227, 3614 + 1288): the fragment numbers
-    # Box 2's faces and some curves and points otherwise, which reorders the
-    # 2-D insertions of those faces.
 end
 end
