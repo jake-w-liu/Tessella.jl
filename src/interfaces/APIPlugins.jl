@@ -28,7 +28,7 @@
 #   Transform       in-place affine map of list or source-model node coordinates,
 #   Remove          in-place element-class/string removal,
 #   Smooth          coincident list-value averaging or model nodal projection,
-#   NewView         constant `NodeData` model view over the current mesh,
+#   NewView         constant `NodeData` or group-filtered `ElementData`,
 #   Gradient        per-node spatial gradient of scalar data into `*_Gradient`
 #                   vector records,
 #   CutPlane        `A x + B y + C z + D = 0` levelset sections into
@@ -1513,39 +1513,75 @@ function _plugin_mesh_msh_types(mesh)
     return ()
 end
 
+# Physical tags are dimension-local. NewView selects the union of the
+# matching groups, including elements in more than one physical group.
+function _plugin_new_element_tags(mesh,model,physical)
+    data=mesh.entity_data
+    tags=UInt64[]
+    for (bi,block) in pairs(mesh.blocks)
+        ids=data.external_element_tags[bi]
+        if physical == -1
+            append!(tags,ids)
+            continue
+        end
+        members=get(model.physical,(Int(msh_dimension(block.msh)),physical),nothing)
+        members===nothing && continue
+        selected=Set(members)
+        for (i,owner) in pairs(data.block_entities[bi])
+            owner in selected && push!(tags,ids[i])
+        end
+    end
+    return tags
+end
+
 function _plugin_exec_new_view(spec::_PluginSpec,caller::AbstractString)
     numbers=spec.numbers;strings=spec.strings
-    ncomp=_mesh_query_integer(Int(numbers["NumComp"]),caller,"NumComp")
-    ncomp>=1 || throw(ArgumentError(
+    raw_comp=numbers["NumComp"]
+    isinteger(raw_comp) && 1<=raw_comp<=typemax(Int32) || throw(ArgumentError(
         "$caller: bad number of components for Plugin(NewView)"))
+    ncomp=Int(raw_comp)
     value=numbers["Value"]
     type=strings["Type"]
-    type=="NodeData" || throw(ArgumentError(
+    type in ("NodeData","ElementData") || throw(ArgumentError(
         "$caller: unknown data type '$type' for Plugin(NewView)"))
+    raw_tag=numbers["ViewTag"]
+    isinteger(raw_tag) || throw(ArgumentError("$caller: ViewTag must be an integer"))
+    typemin(Int32)<=raw_tag<=typemax(Int32) || throw(ArgumentError("$caller: ViewTag is out of range"))
     _slot_capture_locked!()
     index=_current_slot_index_locked()
     index==0 && throw(ArgumentError("$caller: no current model"))
     slot=MODEL_SLOTS[index]
-    mesh_context=_plugin_model_mesh_context(slot,_plugin_model_contexts(),caller)
-    mesh=mesh_context.mesh;public=mesh_context.public
+    mesh=_native_view_writer_mesh(slot,caller)
     nnodes(mesh)>0 || throw(ArgumentError(
         "$caller: no mesh available to create the view: please mesh your model"))
-    tags=public===nothing ?
-        UInt64[UInt64(i) for i in 1:nnodes(mesh)] : copy(public.node_tags)
+    tags=if type=="NodeData"
+        copy(mesh.entity_data.external_node_tags)
+    else
+        group=numbers["PhysicalGroup"]
+        isinteger(group) && typemin(Int32)<=group<=typemax(Int32) ||
+            throw(ArgumentError("$caller: PhysicalGroup must be an Int32"))
+        _plugin_new_element_tags(mesh,slot.model,Int(group))
+    end
+    view=_SessionView("New view")
+    view.model_kind=type
+    if isempty(tags)
+        # An empty selection creates a view with no populated step.
+        _register_view!(view,raw_tag,caller)
+        return nothing
+    end
+    issorted(tags) || sort!(tags)
     flat=fill(Float64(value),length(tags)*ncomp)
     counts=fill(Int32(ncomp),length(tags))
-    extent=_native_model_view_extent(tags,_native_view_model_count(slot,"NodeData"))
-    raw_tag=numbers["ViewTag"]
-    raw_tag==floor(raw_tag) || throw(ArgumentError("$caller: ViewTag must be an integer"))
-    raw_tag<=typemax(Int32) || throw(ArgumentError("$caller: ViewTag is out of range"))
-    view=_SessionView("New view")
-    view.model_kind="NodeData"
+    extent=_native_model_view_extent(tags,_native_view_model_count(slot,type))
     view.model_step_ranges=[_NativeViewStepRange(0,0,slot,ncomp)]
-    view.model_data[(0,"NodeData")]=(tags,flat,ncomp)
-    view.model_contexts[(0,"NodeData")]=(
-        model_slot=slot,time=0.0,counts=counts,extent=extent,
+    view.model_data[(0,type)]=(tags,flat,ncomp)
+    # The 4.15.2 writer passes ViewTag as the step time. Tessella also
+    # honors the documented explicit tag for GEO and API replacement.
+    view.model_contexts[(0,type)]=(
+        model_slot=slot,time=raw_tag,counts=counts,extent=extent,
         partitions=Set{Int}([0]),
         interpolation_msh=_plugin_mesh_msh_types(mesh))
+    view.numbers["NbTimeStep"]=1.0
     _register_view!(view,raw_tag,caller)
     return nothing
 end
@@ -10172,7 +10208,8 @@ const _PLUGINS=Dict{String,NamedTuple}(
     "Smooth"=>(number_options=Dict{String,Float64}("Run"=>0.0,"View"=>-1.0),
         string_options=Dict{String,String}(),run_fn=_plugin_exec_smooth),
     "NewView"=>(number_options=Dict{String,Float64}(
-        "Run"=>0.0,"NumComp"=>1.0,"Value"=>0.0,"ViewTag"=>-1.0),
+        "Run"=>0.0,"NumComp"=>1.0,"Value"=>0.0,"ViewTag"=>-1.0,
+        "PhysicalGroup"=>-1.0),
         string_options=Dict{String,String}("Type"=>"NodeData"),
         run_fn=_plugin_exec_new_view),
     "Gradient"=>(number_options=Dict{String,Float64}(

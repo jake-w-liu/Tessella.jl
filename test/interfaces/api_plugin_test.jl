@@ -282,8 +282,14 @@ end
         @test dtype==["NodeData"]
         @test sort(ntags)==sort(node_ids)
         @test Set(ndata)==Set([2.5])
-        # The Type string option validates like upstream.
         A.plugin.set_string("NewView","Type","ElementData")
+        A.plugin.run("NewView")
+        dtype,ids,values=A.view.get_model_data(last(A.view.get_tags()),0)
+        @test dtype==["ElementData"]
+        @test ids==sort(vcat(A.mesh.get_elements()[2]...))
+        @test values==fill(2.5,length(ids))
+        # The Type string option validates like upstream.
+        A.plugin.set_string("NewView","Type","ElementNodeData")
         @test occursin("unknown data type",
             _errtext(()->A.plugin.run("NewView")))
         A.plugin.set_string("NewView","Type","NodeData")
@@ -293,6 +299,53 @@ end
         A.plugin.set_number("MinMax","View",A.view.get_index(nodal))
         A.clear()
         @test occursin("no views exist",_errtext(()->A.plugin.run("MinMax")))
+    finally
+        A.finalize()
+    end
+end
+
+@testset "NewView selects sparse elements across physical dimensions" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.model.add("source")
+        for (dim,tag) in ((2,7),(2,8),(1,9))
+            A.model.add_discrete_entity(dim,tag)
+        end
+        A.mesh.add_nodes(2,7,[11,21,31,41],[0.,0.,0.,1.,0.,0.,0.,1.,0.,1.,1.,0.])
+        A.mesh.add_elements_by_type(7,2,[901],[11,21,31])
+        A.mesh.add_elements_by_type(8,2,[301],[21,41,31])
+        A.mesh.add_elements_by_type(9,1,[801],[11,21])
+        A.model.add_physical_group(2,[7];tag=23)
+        A.model.add_physical_group(2,[7,8];tag=24)
+        A.model.add_physical_group(1,[9];tag=23)
+        A.plugin.set_number("NewView","NumComp",3)
+        A.plugin.set_number("NewView","Value",2.5)
+        # Independently measured with Gmsh 4.15.2. Group 23 spans a line
+        # and a triangle, while the two triangles share group 24.
+        for (kind,group,expected) in (("ElementData",-1,[301,801,901]),
+                                     ("ElementData",23,[801,901]),
+                                     ("ElementData",24,[301,901]),
+                                     ("NodeData",23,[11,21,31,41]))
+            A.plugin.set_string("NewView","Type",kind)
+            A.plugin.set_number("NewView","PhysicalGroup",group)
+            A.plugin.run("NewView")
+            result=A.view.get_model_data_full(last(A.view.get_tags()),0)
+            @test result==(kind,UInt64.(expected),[fill(2.5,3) for _ in expected],-1.,3)
+        end
+        A.plugin.set_string("NewView","Type","ElementData")
+        A.plugin.set_number("NewView","PhysicalGroup",400)
+        A.plugin.run("NewView")
+        empty_tag=last(A.view.get_tags())
+        @test_throws ArgumentError A.view.get_model_data(empty_tag,0)
+        before=A.view.get_tags()
+        for (name,bad,restore) in (("NumComp",0,1),("NumComp",1.5,1),
+                                   ("PhysicalGroup",1.5,-1),("ViewTag",1.5,-1))
+            A.plugin.set_number("NewView",name,bad)
+            @test_throws ArgumentError A.plugin.run("NewView")
+            @test A.view.get_tags()==before
+            A.plugin.set_number("NewView",name,restore)
+        end
     finally
         A.finalize()
     end

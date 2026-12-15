@@ -13210,6 +13210,13 @@ Supported plugins: `AnalyseMeshQuality`, `Annotate`, `BoundaryAngles`,
 the Tessella `Vorticity` extension (Gmsh registers `Curl`, not
 `Vorticity`). Setting the numeric option `Run` to a nonzero value
 executes the plugin immediately.
+
+`NewView` creates a constant field with `NumComp` components. Set `Type`
+to `"NodeData"` for every node or `"ElementData"` for elements. The latter
+accepts `PhysicalGroup` across all dimensions, with `-1` selecting all
+elements. An empty selection produces no data step. Gmsh 4.15.2 uses
+`ViewTag` as the step time. Tessella additionally honors a nonnegative
+`ViewTag` as the requested view tag, replacing any previous view there.
 """
 module plugin
 
