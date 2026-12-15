@@ -356,14 +356,21 @@ mutable struct _ModelNativeGeoKernel
     surface_aliases::Dict{Int,Int}
     loop_max::Int
     surface_max::Int
+    surface_loops::Dict{Int,Vector{Int}}
+    volumes::Dict{Int,Vector{Int}}
+    shell_max::Int
+    volume_max::Int
+    pending_physicals::Dict{Tuple{Int,Int},Vector{Int}}
+    cleared_physicals::Set{Tuple{Int,Int}}
 end
 _ModelNativeGeoKernel()=_ModelNativeGeoKernel(
     Dict{Int,NTuple{4,Float64}}(),Dict{Int,_ModelNativeGeoCurve}(),
     Dict{Int,NamedTuple{(:num_nodes,:kind,:coef,:reversed),
         Tuple{Int,Symbol,Float64,Bool}}}(),Dict{Int,Int}(),Dict{Int,Int}(),Dict{Int,Set{UInt64}}(),0,0,
     Dict{Int,Vector{Int}}(),Dict{Int,Vector{Int}}(),Dict{Int,Vector{Vector{Int}}}(),
-    Dict{Int,_ModelNativePlaneFrameReceipt}(),
-    Dict{Int,Int}(),0,0)
+    Dict{Int,_ModelNativePlaneFrameReceipt}(),Dict{Int,Int}(),0,0,
+    Dict{Int,Vector{Int}}(),Dict{Int,Vector{Int}}(),0,0,
+    Dict{Tuple{Int,Int},Vector{Int}}(),Set{Tuple{Int,Int}}())
 Base.:(==)(a::_ModelNativeGeoKernel,b::_ModelNativeGeoKernel)=
     all(name->getfield(a,name)==getfield(b,name),fieldnames(_ModelNativeGeoKernel))
 

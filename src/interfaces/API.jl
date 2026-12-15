@@ -1188,7 +1188,10 @@ function _add_discrete_entity(dim,tag=0,boundary=())
             length(boundary)>=1 && known(boundary[1]) && push!(pairs,(0,Int(boundary[1])))
             length(boundary)>=2 && known(boundary[2]) && push!(pairs,(0,-Int(boundary[2])))
         end
-        add_discrete_entity!(model,dim,tag,pairs)
+        assigned=add_discrete_entity!(model,dim,tag,pairs)
+        model.next_tag[dimension+1]=max(model.next_tag[dimension+1],assigned)
+        Model._native_geo_reserve_tag!(model.meshing.native_geo_kernel,dimension,assigned)
+        return assigned
     end
 end
 
@@ -1585,9 +1588,24 @@ function _remove_physical_name(name)
     end
 end
 
-function _remove_physical_groups(dim_tags=())
+function _remove_physical_groups(dim_tags=();geo=false)
     return lock(STATE_LOCK) do
         current=_model_locked()
+        kernel=current.meshing.native_geo_kernel
+        selected=Model._physical_dim_tags(dim_tags,"API.model.remove_physical_groups")
+        if isempty(selected)
+            empty!(kernel.pending_physicals)
+            empty!(kernel.cleared_physicals)
+            if geo
+                union!(kernel.cleared_physicals,keys(current.physical))
+                return nothing
+            end
+        else
+            for key in selected
+                delete!(kernel.pending_physicals,key)
+                delete!(kernel.cleared_physicals,key)
+            end
+        end
         remove_physical_groups!(current,dim_tags)>0 &&
             _replace_mesh_cache_locked!(nothing)
         nothing
@@ -1749,6 +1767,8 @@ their own dimension only.
 """
 add_physical_group(dim,tags;tag=0,name="")=_with_model(invalidate=true) do m
     automatic=tag isa Integer && !(tag isa Bool) && tag<0
+    haskey(m.meshing.native_geo_kernel.pending_physicals,(dim,tag)) &&
+        throw(ArgumentError("API.model.add_physical_group: Physical($dim,$tag) already exists"))
     add_physical_group!(m,dim,tags;tag=automatic ? 0 : tag,name=name)
 end
 
@@ -1757,6 +1777,8 @@ synchronize()=_synchronize_native_context()
 
 """Built-in geometry synchronization for the live model."""
 module geo
+import ....Model
+using ...API: _with_model,_remove_physical_groups
 using ...API: _synchronize_native_context,_add_native_geo_point,_add_native_geo_line,
     _add_native_geo_circle_arc,_add_native_geo_curve_loop,_add_native_geo_plane_surface,_native_geo_sweep,
     _native_geo_extrude_boundary_layer,_native_geo_copy
@@ -1777,6 +1799,21 @@ add_circle_arc(first,center,last,id=-1,nx=0.0,ny=0.0,nz=0.0;tag=id)=
 add_curve_loop(curves,id=-1,orient=false;tag=id,reorient=orient)=
     _add_native_geo_curve_loop(curves;tag,reorient)
 add_plane_surface(loops,id=-1;tag=id)=_add_native_geo_plane_surface(loops;tag)
+"""Declare a shell of signed surfaces. Its tag belongs to the Surface Loop namespace."""
+add_surface_loop(surfaces,id=-1;tag=id)=
+    _with_model(m->Model._native_geo_kernel_add_surface_loop!(m,surfaces,tag))
+"""Declare a volume with an exterior shell followed by any cavity shells."""
+add_volume(shells,id=-1;tag=id)=
+    _with_model(m->Model._native_geo_kernel_add_volume!(m,shells,tag))
+"""Reserve a Physical group now and publish its members at `synchronize()`."""
+add_physical_group(dim,tags,id=-1,label="";tag=id,name=label)=
+    _with_model(m->Model._native_geo_kernel_add_physical!(m,dim,tags,tag,name))
+"""Remove selected Physical groups or clear the built-in declarations when empty."""
+remove_physical_groups(dim_tags=())=_remove_physical_groups(dim_tags;geo=true)
+"""Return the current built-in tag counter. Dimensions -2 and -1 denote surface and curve loops."""
+get_max_tag(dim)=_with_model(m->Model._native_geo_counter(m,dim))
+"""Set the tag counter used by the next automatic built-in entity declaration."""
+set_max_tag(dim,value::Integer)=_with_model(m->Model._native_geo_counter(m,dim,value))
 """Duplicate built-in points, curves and plane surfaces. Publish the copies at `synchronize()`."""
 copy(dim_tags)=_native_geo_copy(dim_tags)
 synchronize()=_synchronize_native_context()
@@ -8148,9 +8185,7 @@ function _classify_surfaces(angle=40*pi/180,boundary=true,
             # built-in kernel as well, so new GEO records cannot collide.
             kernel=current.meshing.native_geo_kernel
             for (d,t) in keys(current.discrete)
-                d==0 && (kernel.point_max=max(kernel.point_max,t))
-                d==1 && (kernel.curve_max=max(kernel.curve_max,t))
-                d==2 && (kernel.surface_max=max(kernel.surface_max,t))
+                Model._native_geo_reserve_tag!(kernel,d,t)
             end
         end
         # The classification re-parents elements between discrete records and

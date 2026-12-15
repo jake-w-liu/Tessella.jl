@@ -110,6 +110,9 @@ function _native_geo_after_sweep_locked!(m::GeoModel,points_before,curves_before
     for tag in sort!(collect(setdiff(keys(m.curves),curves_before)))
         haskey(kernel.curves,tag) || Model._native_geo_kernel_admit_curve!(m,tag)
     end
+    kernel.surface_max=max(kernel.surface_max,m.next_tag[3])
+    kernel.volume_max=max(kernel.volume_max,m.next_tag[4])
+    kernel.shell_max=max(kernel.shell_max,maximum(keys(m.surface_loops);init=0))
     _synchronize_native_context_locked!(m)
     _replace_mesh_cache_locked!(nothing;preserve_source_inputs=true)
     return nothing

@@ -77,7 +77,12 @@ Repeated `gmsh.initialize()` calls keep an existing session. The command-line,
 configuration and GUI arguments are accepted for compatibility and have no
 effect. Use `Tessella.CLI.main` for command-line processing.
 `gmsh.model.geo.copy` supports built-in points, curves and plane surfaces.
-Call `geo.synchronize()` to publish the copies.
+Use `geo.addSurfaceLoop` with signed surface tags to define a shell, then
+`geo.addVolume` with the exterior shell first and any cavities after it.
+`geo.addPhysicalGroup` reserves a tag and makes the group name available
+immediately. Call `geo.synchronize()` to publish the entities and group
+memberships before meshing. The tag counters read by `geo.getMaxTag` and
+set by `geo.setMaxTag` use dimensions -1 and -2 for curve and surface loops.
 
 The OCC adapters accept positional options such as
 `gmsh.model.occ.fillet([volume], [edge], [radius], false)`, which retains
