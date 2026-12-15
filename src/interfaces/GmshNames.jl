@@ -32,8 +32,7 @@ module gmsh
     compatibility. Tessella does not process them through this entry point.
     """
     function initialize(argv=String[], readConfigFiles=true, run=false; interruptible=true)
-        iszero(isInitialized()) && API.initialize()
-        return nothing
+        return API._initialize_session(true)
     end
     """Gmsh's `gmsh.isInitialized`: 1 while a session is active, else 0."""
     isInitialized()=lock(API.STATE_LOCK) do
@@ -432,6 +431,10 @@ module gmsh
                 const set_smoothing = setSmoothing
                 setReverse(args...; kwargs...) = API.model.geo.mesh.set_reverse(args...; kwargs...)
                 const set_reverse = setReverse
+                setAlgorithm(dim,tag,val) = API.model.geo.mesh.set_algorithm(dim,tag,val)
+                const set_algorithm = setAlgorithm
+                setSizeFromBoundary(dim,tag,val) = API.model.geo.mesh.set_size_from_boundary(dim,tag,val)
+                const set_size_from_boundary = setSizeFromBoundary
             end # module mesh
         end # module geo
         module occ
