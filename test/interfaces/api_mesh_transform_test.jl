@@ -1,6 +1,9 @@
 using Test
 using Tessella
 using Tessella.MeshTypes: mesh_crc, node, tet_signed_volume, validate
+if !isdefined(@__MODULE__, :ApiBoxMeshChecks)
+    include("api_box_mesh_checks.jl")
+end
 
 const _MESH_TRANSFORM_API=Tessella.API
 
@@ -41,8 +44,7 @@ end
             0,0,0,1,1,1;tag=1)==1
         base=_MESH_TRANSFORM_API.mesh.generate(3)
         base_crc=mesh_crc(base)
-        @test base_crc.sha==
-              "24516b60ce315c6c0404f81b1fbcf24013bff1a3cc6930ac1af92e638f7ce668"
+        ApiBoxMeshChecks.check(base, :unit, base_crc)
         @test _MESH_TRANSFORM_API.model.get_bounding_box(-1,-1)==
               (0.0,0.0,0.0,1.0,1.0,1.0)
 

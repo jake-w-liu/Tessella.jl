@@ -2,6 +2,9 @@ using Test
 using LinearAlgebra
 using Tessella
 using Tessella.MeshTypes: mesh_crc, nnodes, node, ntets, tet_volume, validate
+if !isdefined(@__MODULE__, :ApiBoxMeshChecks)
+    include("api_box_mesh_checks.jl")
+end
 
 const _API=Tessella.API
 
@@ -85,8 +88,7 @@ end
         # model.add_box is the built-in .geo box; Gmsh 4.15.2 meshes that
         # construction to 343 nodes / 540 triangles / 1,138 tets, as here.
         @test (size(generated.coords,2),ntets(generated))==(343,1138)
-        @test expected_crc.sha==
-              "24516b60ce315c6c0404f81b1fbcf24013bff1a3cc6930ac1af92e638f7ce668"
+        ApiBoxMeshChecks.check(generated, :unit, expected_crc)
         _,_,node_parameters=_API.mesh.get_nodes()
         @test isempty(node_parameters)
         _,_,type_node_parameters=_API.mesh.get_nodes_by_element_type(4)
@@ -318,8 +320,7 @@ end
         @test _API.model.add_point(0.75,0.75,0.75;tag=102)==102
         initial=_API.mesh.generate(3)
         @test validate(initial).ok
-        @test mesh_crc(initial).sha==
-              "0f2943547029739d8965e3d121f71b20f069d74d1eb61ab20d608ac41fc36476"
+        ApiBoxMeshChecks.check(initial, :extra_points)
 
         @test _API.mesh.set_size((0=>101,0=>102),0.25)===nothing
         @test _API.CURRENT[].point_size[101]==0.25
