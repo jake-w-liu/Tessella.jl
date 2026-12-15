@@ -86,6 +86,13 @@ end
             n+=length(A.mesh.get_embedded(2,t))
         end
         @test n==5
+        # The internal edge carries a pcurve on the wall as well as on
+        # the split baffle. Projecting its world points back to this wall
+        # drops the low bits that determine the frontal insertion order.
+        @test A.mesh.get_embedded(2,32)==[(1,50)]
+        @test A.model.reparametrize_on_surface(1,50,
+            [0.058333333333333334,0.0916666666666667],32)==
+            [0.5,0.03333333333333342,0.5,0.06666666666666679]
     finally
         A.finalize()
     end
