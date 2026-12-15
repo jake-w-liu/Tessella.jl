@@ -2186,8 +2186,10 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
     # The initial surface is consumed as the refinement's seed triangulation,
     # so its own recombination stage is suppressed — the certified triangles
     # recombine once, after refinement, through this producer's own pass.
+    # Every retained metric edge must have literal face incidence. A Point
+    # on an embedded Curve therefore splits both the face and its Line chain.
     initial=_gmsh_native_initial_surface(m,tag,options,authority,limit,caller;
-        algorithm=3,element_high_water,_allow_recombine=false)
+        algorithm=3,element_high_water,_allow_recombine=false,_retain_constraint_splits=true)
     mesh=initial.mesh
     nnodes(mesh)<=node_limit && ntris(mesh)<=triangle_limit || throw(ArgumentError(
         "$caller: initial lower mesh exceeds max_nodes or max_triangles"))

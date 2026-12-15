@@ -951,6 +951,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
                                        element_high_water=UInt64(0),
                                        forced=nothing,
                                        _periodic_positions=nothing,
+                                       _retain_constraint_splits::Bool=false,
                                        _allow_recombine::Bool=true)
     _surface_type(m,tag)===:plane || throw(ArgumentError(
         "$caller: native initial Surface[$tag] requires its actual Plane parametrization"))
@@ -987,7 +988,8 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
         quad_input===nothing
     occ_geometry=occ_chart ? m.surface_geometry[tag] : nothing
     initial=nothing
-    free_points=_gmsh_free_surface_point_tags(source,m,tag,caller)
+    free_points=_retain_constraint_splits ? nothing :
+        _gmsh_free_surface_point_tags(source,m,tag,caller)
     if occ_chart
         T,inside,initial=_gmsh_native_ruled_initial(source,tag,
             _GmshOCCFirstForm(occ_geometry))
