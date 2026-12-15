@@ -256,8 +256,21 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
         product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,chart,caller)
         mesh=product.mesh
     end
-    get(m.meshing.reverse,(2,tag),false) &&
-        (mesh=_reversed_surface_mesh(mesh,caller,tag))
+    reverse=get(m.meshing.reverse,(2,tag),false)
+    if chart isa _GmshRuledChart && ntris(mesh)>0
+        # Recovered BDS triangles wind clockwise in UV, while the
+        # three-vertex shortcut can wind counterclockwise. Built-in ruled
+        # surfaces follow du × dv. Orient the connected sheet before
+        # lifting so boundary layers grow along the declared normal.
+        uv(i)=(mesh.coords[1,i],mesh.coords[2,i])
+        a,b,c=mesh.tris[1,1],mesh.tris[2,1],mesh.tris[3,1]
+        reverse ⊻= orient2(uv(a),uv(b),uv(c))<0
+    end
+    if reverse
+        for i in axes(mesh.tris,2)
+            mesh.tris[2,i],mesh.tris[3,i]=mesh.tris[3,i],mesh.tris[2,i]
+        end
+    end
     nnodes(mesh)==length(product.node_tags) || throw(ArgumentError(
         "$caller: Surface[$tag] postprocessing changed the actual producer node set"))
     for row in axes(mesh.coords,2)

@@ -914,7 +914,11 @@ end
                     sp.coords[3, node]) ≈ 1.0 atol = 1e-9
     end
     sp_tris = _bl_cells(sp).tris
-    @test sp_tris == _bl_cells(geo_entity_mesh(r, 2, 26)).tris
+    cap = geo_entity_mesh(r, 2, 26)
+    @test sp_tris == _bl_cells(cap).tris
+    # The declared loop has outward orientation on the unit sphere. A
+    # reversed source can produce the right cell count but an inward sweep.
+    @test all(p -> hypot(p...) > 1.0, eachcol(cap.coords))
     @test sum(size(b.nodes, 2) for b in
               geo_entity_mesh(r, 3, 1).blocks if b.msh == 6; init = 0) ==
               3 * sp_tris
@@ -943,4 +947,19 @@ end
     @test sum(size(b.nodes, 2) for b in
               geo_entity_mesh(r, 3, 1).blocks if b.msh == 6; init = 0) ==
               3 * wt_tris
+    # The native ruled producer and Reverse Surface must agree on the
+    # winding of every triangle, including the boundary cells.
+    wall = first(split(wrp,"out[]"))
+    for (command,sgn) in (("",1),("Reverse Surface {1};",-1))
+        ex = _execute_bl_source(wall * command; mesh_dim=2)
+        @test isempty(ex.errors)
+        patch = geo_entity_mesh(ex, 2, 1)
+        @test _bl_cells(patch).tris > 0
+        x,y,_ = eachrow(patch.coords)
+        for block in patch.blocks, cell in eachcol(block.nodes)
+            block.msh == 2 || continue
+            a,b,c = cell
+            @test sgn*((x[b]-x[a])*(y[c]-y[a])-(y[b]-y[a])*(x[c]-x[a])) > 0
+        end
+    end
 end
