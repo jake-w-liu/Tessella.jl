@@ -17,7 +17,8 @@ end
 
 function _native_view_writer_mesh(slot,caller)
     m=slot.model;cached=slot.mesh;class=slot.class
-    cached,class=_dim01_actual_cache(cached,class;physical_names=m.physical_names)
+    physical_names=Model._model_projection_physical_names(m)
+    cached,class=_dim01_actual_cache(cached,class;physical_names)
     assembly=_Dim01Assembly(_Dim01Node[],_Dim01Cell[],Dict{UInt64,Int32}(),
         UInt64(0),UInt64(0),Int(typemax(Int32)),Int(typemax(Int32)),String(caller))
     _dim01_ingest!(assembly,m,cached,class;preserve_source_order=true)
@@ -87,7 +88,7 @@ function _native_view_writer_mesh(slot,caller)
         node_parametric=parameters,external_node_tags=node_tags,block_entities=block_owners,
         external_element_tags=element_tags)
     return MixedMesh(coordinates,blocks;entity_data=metadata,elementary_entities=block_owners,
-        physical_names=m.physical_names,partition_data=partition)
+        physical_names,partition_data=partition)
 end
 
 function _native_view_writer_section(view,key;scheme::Bool,name=view.name)

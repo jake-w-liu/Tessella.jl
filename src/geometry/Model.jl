@@ -4440,10 +4440,17 @@ end
 function _model_projection_physical_tags(m::GeoModel,dim::Int,entity::Int)
     tags=Int32[]
     for ((group_dim,physical),members) in m.physical
-        group_dim==dim && entity in members && push!(tags,Int32(physical))
+        # A model may carry literal physical group zero. MixedMesh reserves
+        # zero for the absence of a group, so keep those memberships on m.
+        group_dim==dim && physical!=0 && entity in members && push!(tags,Int32(physical))
     end
     sort!(tags)
     return tags
+end
+
+function _model_projection_physical_names(m::GeoModel)
+    any(d->haskey(m.physical_names,(d,0)),0:3) || return m.physical_names
+    return filter(pair->first(pair)[2]!=0,m.physical_names)
 end
 
 @inline _model_projection_legacy_tag(tags::Vector{Int32})=

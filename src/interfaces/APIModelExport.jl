@@ -100,7 +100,8 @@ function _model_export_selects_all(complete,physical,version,all_cells)
 end
 
 function _model_export_mesh(model,source,class,version,save_all,caller)
-    source,class=_dim01_actual_cache(source,class;physical_names=model.physical_names)
+    source,class=_dim01_actual_cache(source,class;
+        physical_names=Model._model_projection_physical_names(model))
     if source isa MixedMesh && !isempty(model.meshing.periodic_uid_history)
         source,class=_periodic_uid_history_source(model,source,class,caller)
     end
@@ -111,6 +112,9 @@ function _model_export_mesh(model,source,class,version,save_all,caller)
     declarations=complete.partition_data===nothing ? data.entities :
         merge(data.entities,complete.partition_data.entities)
     physical=Set(key for (key,entity) in declarations if !isempty(entity.physical_tags))
+    for dim in 0:3,tag in get(model.physical,(dim,0),())
+        haskey(declarations,(dim,tag)) && push!(physical,(dim,tag))
+    end
     all_cells=save_all || isempty(physical)
     # Exporting every cell and node of an MSH 4.1 projection that has nothing
     # to renumber: the projection is the complete mesh itself, shared rather
@@ -268,8 +272,8 @@ function _model_export_write(filename)
         else
             # The foreign writers use the complete MSH4-style projection:
             # actual UIDs, per-cell physical tags, and block entity ownership.
-            # UNV/MEDIT carry no group metadata so names are dropped (upstream
-            # behaviour); SU2 maps physical groups to MARKER sections with
+            # UNV exports group datasets, while MEDIT drops group names.
+            # SU2 maps physical groups to MARKER sections with
             # names; BDF carries the physical tag in each card's PID field;
             # INP emits *ELSET/*NSET sections and NEU ELEMENT GROUP/BOUNDARY
             # CONDITIONS sections carrying tags plus physical names. P3D
@@ -290,11 +294,12 @@ function _model_export_write(filename)
             # anyway in case the table grows the key. `trunc` reproduces
             # the `(int)` cast for a raw table write.
             tag_type=trunc(Int,get(OPTIONS,"Mesh.SaveElementTagType",1.0))
-            if _gmsh_writer_supported(target) &&
+            if _gmsh_writer_supported(target;unv=extension==".unv") &&
                     (extension in (".su2",".bdf",".nas",".unv",".mesh",".inp") ||
                      (extension==".vtk" && iszero(get(OPTIONS,"Mesh.Binary",0.0))))
                 extension==".su2" ? _gmsh_write_su2(filename,target,model.physical_names) :
                 extension==".unv" ? _gmsh_write_unv(filename,target,model.physical_names;
+                    physical_groups=model.physical,
                     groups_of_elements=trunc(Int,get(OPTIONS,"Mesh.SaveGroupsOfElements",1.0)),
                     groups_of_nodes=trunc(Int,get(OPTIONS,"Mesh.SaveGroupsOfNodes",0.0))) :
                 extension==".mesh" ? _gmsh_write_mesh(filename,target;element_tag_type=tag_type) :
@@ -351,7 +356,10 @@ ASCII or binary surface facets according to `Mesh.Binary`
 (quads split on the first-third vertex diagonal) and
 rejects volume elements; MSH4 preserves actual UIDs and retained periodic,
 partition, ghost, and data metadata; MSH2 uses its native dense numbering.
-`.unv` emits I-DEAS datasets 2411/2412 with elementary and physical tags;
+`.unv` emits I-DEAS node and element datasets 2411 and 2412. By default
+dataset 2477 records element membership in all physical groups, including
+group zero. `Mesh.SaveGroupsOfElements` and `Mesh.SaveGroupsOfNodes` select
+the element and node groups to write.
 `.mesh` emits INRIA/Medit sections with `ref` carrying the physical tag (or
 entity tag when no physical tag is set); `.meshb` emits the same sections in
 the libMeshb binary (GMF keyword) encoding; `.su2` emits NDIME/NPOIN/NELEM with
@@ -379,7 +387,7 @@ model-view writer uses; `.p3d` writes only
 entities with structured transfinite grids upstream, so every export
 rejects with "no structured grids to save". The foreign formats retain
 neither partitions, periodic links nor data
-sections; `.su2`, `.inp` and `.neu` retain physical names.
+sections. `.unv`, `.su2`, `.inp` and `.neu` retain physical names.
 Unsupported metadata/format combinations reject before replacing the target.
 The model, mesh cache, views, counters, and model filename remain unchanged.
 """

@@ -87,7 +87,9 @@ function _cells_by_type(get_elements)
     types, tags, nodes = get_elements
     out = Dict{Int32, Vector{Vector{UInt64}}}()
     for i in eachindex(types)
-        out[types[i]] = sort!([sort!(vec(collect(c))) for c in nodes[i]])
+        width = Tessella.Elements.msh_num_nodes(types[i])
+        cells = reshape(nodes[i], width, length(tags[i]))
+        out[types[i]] = sort!([sort!(collect(c)) for c in eachcol(cells)])
     end
     return out
 end
@@ -380,15 +382,16 @@ $(join(["        $i         1         1        11\n   $(Float64(i)) 0.0 0.0" for
                     # point cells are not representable in either format and
                     # are dropped (descriptor-0 warn+skip / Medit omission)
                     @test !haskey(re_cells, Int32(15))
-                    # UNV keeps the groups (element groups; Gmsh also adds the
-                    # physical-0 groups of the ungrouped lines and triangles,
-                    # which Tessella cannot hold). Gmsh's readMESH makes the
-                    # ref an elementary tag only.
+                    # A UNV group dataset assigns ungrouped lines and
+                    # triangles with material zero to Physical(0).
+                    # Gmsh's readMESH makes the ref an elementary tag only.
                     groups = _UNV_MESH_API.model.get_physical_groups()
                     if ext == "unv"
                         @test (2, 6) in groups && (3, 5) in groups
                         @test _UNV_MESH_API.model.get_physical_name(2, 6) == "side"
-                        @test_broken (1, 0) in groups && (2, 0) in groups
+                        @test (1, 0) in groups && (2, 0) in groups
+                        @test length(_UNV_MESH_API.model.get_entities_for_physical_group(1,0)) == 12
+                        @test length(_UNV_MESH_API.model.get_entities_for_physical_group(2,0)) == 4
                     else
                         @test isempty(groups)
                     end
@@ -396,6 +399,110 @@ $(join(["        $i         1         1        11\n   $(Float64(i)) 0.0 0.0" for
             end
         finally
             _UNV_MESH_API.finalize()
+        end
+    end
+
+    @testset "UNV material zero and multiple group memberships" begin
+        # Gmsh 4.15.2. The same zero material gives no membership without
+        # dataset 2477 and a real group zero once the dataset is present.
+        raw = replace(_UNV_FIXTURE, "42         7" => "42         0",
+                      "43         8" => "43         0", "44         9" => "44         0")
+        grouped = raw * """
+            -1
+          2477
+                 4         0         0         0         0         0         0         1
+        surface
+                 8        30         0         0
+                 7         0         0         0         0         0         0         1
+        another
+                 8        30         0         0
+            -1
+        """
+        api = _UNV_MESH_API
+        api.initialize()
+        try
+            api.option("General.Terminal",0)
+            mktempdir() do dir
+                path = joinpath(dir,"material.unv")
+                Base.write(path, raw)
+                api.open(path)
+                @test isempty(api.model.get_physical_groups())
+                Base.write(path, grouped)
+                api.open(path)
+                groups = [(1,0),(2,4),(2,7),(3,0)]
+                @test api.model.get_physical_groups() == groups
+                @test api.model.get_entities_for_physical_group(1,0) == [1]
+                @test api.model.get_entities_for_physical_group(3,0) == [3]
+                @test api.model.get_physical_groups_for_entity(2,2) == [4,7]
+                @test api.model.get_physical_name(2,7) == "another"
+                @test api.model.get_physical_name(1,0) == ""
+                exported = joinpath(dir,"exported.unv")
+                api.option("Mesh.SaveAll",0)
+                api.write(exported)
+                text = read(exported,String)
+                @test occursin("PhysicalLine0",text)
+                @test occursin("PhysicalVolume0",text)
+                @test occursin("another",text)
+                api.open(exported)
+                @test api.model.get_physical_groups() == groups
+                @test sum(length,api.mesh.get_elements()[2]) == 3
+                api.write(joinpath(dir,"repeated.unv"))
+                api.clear()
+                api.model.add_discrete_entity(2,99)
+                api.merge(path)
+                @test api.model.get_physical_groups() == groups
+                @test (2,99) in api.model.get_entities()
+                # Descriptor 24 stores the middle node between its two
+                # endpoints. Its group assignments survive the same writer.
+                quadratic = replace(grouped,
+                    "20        21        42         0         3         2" =>
+                    "20        24        42         0         3         3",
+                    "         5         7\n" => "         5        11         7\n")
+                Base.write(path,quadratic)
+                api.open(path)
+                api.write(exported)
+                api.open(exported)
+                @test api.mesh.get_elements(1)[1] == [8]
+                @test only(api.mesh.get_elements(1)[3]) == [5,7,11]
+                @test api.model.get_physical_groups() == groups
+                api.option("Mesh.SaveGroupsOfElements",0)
+                api.write(exported)
+                @test !occursin("  2477\n",read(exported,String))
+                api.option("Mesh.SaveGroupsOfNodes",1)
+                api.write(exported)
+                @test occursin("  2477\n",read(exported,String))
+                api.option("Mesh.ReadGroupsOfElements",0)
+                api.open(path)
+                @test isempty(api.model.get_physical_groups())
+                @test api.model.get_entities() == [(1,42),(2,43),(3,44)]
+                api.clear()
+                api.merge(path)
+                @test isempty(api.model.get_physical_groups())
+                @test api.model.get_entities() == [(1,42),(2,43),(3,44)]
+                # An explicit group zero may be named and share an element
+                # with another group. Unassigned material zero then collides
+                # with that name and is shifted by the largest group number.
+                api.option("Mesh.ReadGroupsOfElements",1)
+                api.option("Mesh.SaveGroupsOfElements",1)
+                api.option("Mesh.SaveGroupsOfNodes",0)
+                zero = replace(grouped,"         4         0" => "         0         0")
+                Base.write(path,zero)
+                api.open(path)
+                named = [(1,7),(2,0),(2,7),(3,7)]
+                @test api.model.get_physical_groups() == named
+                @test api.model.get_physical_name(2,0) == "surface"
+                @test api.model.get_physical_groups_for_entity(2,2) == [0,7]
+                api.write(exported)
+                api.open(exported)
+                @test api.model.get_physical_groups() == named
+                @test api.model.get_physical_name(2,0) == "surface"
+                Base.write(path,replace(zero,"surface" => "bad\0name"))
+                @test_throws ArgumentError api.open(path)
+                @test api.model.get_physical_groups() == named
+                @test api.model.get_physical_name(2,0) == "surface"
+            end
+        finally
+            api.finalize()
         end
     end
 
