@@ -25,6 +25,9 @@
 #   same `min`-paired depth: their end columns ride the adjacent edge's
 #   own mesh chain (`addColumnAtTheEndOfTheBL`), so an uninjected
 #   adjacent edge contributes its ordinary nodes only.
+# - Periodic curves use the same parameter synchronization as the
+#   ordinary planar mesher. Actual lower-dimensional vertices retain
+#   their coordinates and identities on both sides of the relation.
 # - `PointsList`/`NodesList` end nodes drive `addBoundaryLayerPoints`
 #   grading in `ModelMesh1D` (geometric schedule capped at
 #   `min(thickness, 0.4·chord)` on straight edges, reduced-interval
@@ -616,10 +619,9 @@ end
 # `addColumnAtTheEndOfTheBL` makes the end vertex's column the adjacent
 # edge's own node chain verbatim (the boundary write-back BL-graded the
 # adjacent curve near the end through `addBoundaryLayerPoints`, so the
-# chain already holds the injected layer points). The walk consumes every
-# wire position interior to `adjacent_curve` — a vertex stays in the wire
-# when the segment after it in walk direction leaves the curve (the edge's
-# far endpoint or a curve junction). Returns `(positions, dists, dir3)`:
+# chain already holds the injected layer points). Walk interior wire
+# positions up to the next curve junction, or the meeting point with
+# a column from the other end. Returns `(positions, dists, dir3)`:
 # consumed rotated positions nearest→farthest, their cumulative 2-D
 # distances from the end vertex (the column's `vertex_offsets` entry — on
 # a straight edge the 2-D and 3-D distances agree), and the unit 3-D
@@ -662,7 +664,18 @@ function _bl_run_end_chain(dsign::Int,p_end::Int,adjacent_curve::Int,
         farpos=pmod(npos+dsign)
         nsidx=dsign>0 ? mod1(start0+npos-1,nseg) :
                         mod1(start0+farpos-1,nseg)
-        (loop_curve[nsidx]==adjacent_curve && seg_spec[nsidx]==0) || break
+        if seg_spec[nsidx]!=0
+            # Both ends of this edge abut walls. Grow the columns one
+            # level at a time from opposite ends until their fronts meet.
+            # Share just the meeting vertex, never a boundary edge. The
+            # forward walk gets the odd segment, independent of run order.
+            n=length(positions)+1
+            depth=n==1 ? 0 : (dsign>0 ? cld(n,2) : fld(n,2))
+            resize!(positions,depth)
+            resize!(dists,depth)
+            break
+        end
+        loop_curve[nsidx]==adjacent_curve || break
         traveled+=sl2
         push!(positions,npos);push!(dists,traveled)
         pos=npos
@@ -675,9 +688,8 @@ end
 # strip cells ride it). `emit` is the strip's used depth
 # `min(K, neighbour_depth+1)`; chain positions beyond it keep their place
 # in the reduced wire. Two run ends meeting on one adjacent edge may
-# share exactly their deepest node (each column a single level — the
-# `meet_nodes` case upstream writes when the covered spans partition the
-# edge); any deeper sharing is an overlapping-layers rejection.
+# share exactly their deepest node when the covered spans partition the
+# edge. Any deeper sharing is an overlapping-layers rejection.
 function _bl_mark_end_covered!(positions::Vector{Int},emit::Int,
                                covered_positions::Set{Int},
                                claimed::Set{Int},meet_nodes::Set{Int},
@@ -685,7 +697,7 @@ function _bl_mark_end_covered!(positions::Vector{Int},emit::Int,
     for (j,pos) in enumerate(positions)
         j>emit && break
         if pos in claimed
-            (emit==1 && pos in meet_nodes) && continue
+            (j==emit && pos in meet_nodes) && continue
             throw(ArgumentError(
                 "$caller: Surface[$t] boundary-layer run ends consume " *
                 "overlapping spans — upstream requires separated layers"))
@@ -1763,6 +1775,47 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
         "$caller: Surface[$t] boundary-layer mesh is invalid — " *
         join(diagnostic.messages,"; ")))
     return result,out_owners,out_params
+end
+
+# A periodic Curve's actual mesh vertices are evaluated in its own CAD
+# frame. Applying the affine map to its partner again can move them by
+# roundoff and mint a second set of nodes in the surface producer.
+function _bl_periodic_source_positions!(positions,m,constraints,input,caller)
+    for constraint in constraints,
+            curve in (Int(constraint.master_entity),Int(constraint.slave_entity))
+        haskey(positions,curve) && continue
+        mesh,rows,_=_gmsh_native_surface_curve_rows(input,curve,caller)
+        data=mesh.entity_data
+        points=Dict{Float64,NTuple{3,Float64}}()
+        for row in rows
+            data.node_entities[row]==(1,curve) || continue
+            param=data.node_parametric[row]
+            point=(mesh.coords[1,row],mesh.coords[2,row],mesh.coords[3,row])
+            # Imported non-parametric node blocks only carry XYZ.
+            u=param===nothing || isempty(param) ?
+                only(model_parametrization(m,1,curve,point)) : only(param)
+            points[u]=point
+        end
+        positions[curve]=points
+    end
+    return nothing
+end
+
+# A recovered subdivision can be an embedded Point on the master and a
+# newly born Curve vertex on the slave. Publish both chains in their own
+# native directions so the higher plan can split the corresponding Lines.
+function _bl_periodic_curve_chains!(product,m,constraints,caller)
+    chains=product.curve_chains
+    tags=product.node_tags
+    for constraint in constraints
+        mapping=_model_periodic_nodes(m,product.mesh,constraint)
+        _model_mapping_matches(m,product.mesh,constraint,mapping,caller;exact=false)
+        chains[constraint.master_entity]=tags[mapping.master_nodes]
+        slave=tags[mapping.slave_nodes]
+        constraint.reversed && reverse!(slave)
+        chains[constraint.slave_entity]=slave
+    end
+    return nothing
 end
 
 # `_occ_curved_surface_production` for `Mesh|MixedMesh` strip output —
