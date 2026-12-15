@@ -1,5 +1,5 @@
-# Default checks avoid optimizing the large production dispatchers. Compiler
-# coverage is opt-in with TESSELLA_TEST_COMPILER=optimized (see README.md).
+# Default checks avoid optimizing the large production dispatchers. The
+# standalone Delaunay loops below benefit from normal compilation.
 let mode=get(ENV,"TESSELLA_TEST_COMPILER","minimal")
     mode in ("minimal","optimized") || error(
         "TESSELLA_TEST_COMPILER must be minimal or optimized")
@@ -73,6 +73,40 @@ function _shard_files(paths, shard::AbstractString)
     return [paths[i] for i in eachindex(paths) if owner[i] == k]
 end
 
+# These tests compare insertion against unhinted walks or full scans.
+# Under --compile=min the 2D case alone takes several minutes. Keep all
+# inputs, seeds and assertions and compile the three loops in one child.
+# Coverage runs keep the tests in the instrumented process.
+const _DELAUNAY_LOOPS = (
+    "meshing/mesh2d_hinted_locate_test.jl",
+    "meshing/mesh3d_hinted_locate_test.jl",
+    "meshing/mesh2d_refine_scan_test.jl",
+)
+
+function _run_functional_files(paths)
+    options = Base.JLOptions()
+    compile_loops = options.compile_enabled == 3 && options.code_coverage == 0
+    pending = compile_loops ? filter(in(_DELAUNAY_LOOPS), paths) : String[]
+    for path in paths
+        if path in pending
+            path == first(pending) || continue
+            println("Testing ", join(pending, ", "), " with normal compilation...")
+            flush(stdout)
+            files = joinpath.(@__DIR__, pending)
+            project = dirname(Base.active_project())
+            command = `$(Base.julia_cmd()) --startup-file=no --project=$project --compile=yes -O2 --check-bounds=yes -e 'foreach(include,ARGS)' $files`
+            elapsed = @elapsed run(command)
+            println("Completed Delaunay checks in ", round(elapsed; digits=2), " s")
+            continue
+        end
+        println("Testing ", path, "...")
+        flush(stdout)
+        elapsed = @elapsed include(path)
+        println("Completed ", path, " in ", round(elapsed; digits=2), " s")
+        flush(stdout)
+    end
+end
+
 @testset verbose=true "Tessella functionality" begin
     for feature in ("core", "geometry", "meshing", "io", "api")
         println("Testing ", feature, "...")
@@ -81,7 +115,7 @@ end
         println("Completed ", feature, " in ", round(elapsed; digits=2), " s")
         flush(stdout)
     end
-    for path in _shard_files((
+    paths = _shard_files((
         "meshing/ordered_matching_seeded_test.jl",
         "meshing/periodic_test.jl",
         "meshing/boundary_recovery_test.jl",
@@ -448,10 +482,5 @@ end
         "geometry/occ_loft_knot_elevation_test.jl",
         "geometry/occ_chamfer_line_params_test.jl",
     ), get(ENV, "TESSELLA_TEST_SHARD", ""))
-        println("Testing ", path, "...")
-        flush(stdout)
-        elapsed = @elapsed include(path)
-        println("Completed ", path, " in ", round(elapsed; digits=2), " s")
-        flush(stdout)
-    end
+    _run_functional_files(paths)
 end
