@@ -435,17 +435,39 @@ end
     end
 end
 
-@testset "adjacent-Face pairs sharing boundary points keep the declaration guard" begin
+@testset "adjacent periodic faces preserve the rotation axis" begin
+    rot=[0.,-1.,0.,0.,1.,0.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.]
     A.initialize()
     try
         A.option("General.Terminal",0)
         multi_cube()
-        # Faces 6 (x=0) and 3 (y=0) share a boundary edge — the rotation maps
-        # each shared Point to itself, which upstream resolves but the
-        # declaration's disjoint-tag contract still guards; chained pairs
-        # over adjacent Faces remain a classified residual.
-        rot=[0.,-1.,0.,0.,1.,0.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.]
-        @test_throws ArgumentError A.mesh.set_periodic(2,[6],[3],rot)
+        # Faces 6 (x=0) and 3 (y=0) share edge 9. The quarter turn fixes
+        # that edge pointwise. Translating along the axis breaks the match.
+        shifted=copy(rot)
+        shifted[12]=0.25
+        @test_throws ArgumentError A.mesh.set_periodic(2,[6],[3],shifted)
+        @test A.mesh.get_periodic(2,[6])==[6]
+        A.mesh.set_periodic(2,[6],[3],rot)
+        @test A.mesh.get_periodic(2,[6])==[3]
+    finally
+        A.finalize()
+    end
+
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        # Leave Face 6 for the periodic copy producer. An explicitly
+        # transfinite slave builds its own independent surface mesh.
+        multi_cube(;slaves=(6,))
+        A.mesh.set_periodic(2,[6],[3],rot)
+        A.mesh.generate(3)
+        link=slave_link(6,rot,3)
+        fixed=Set(s for (s,m) in zip(link.slave_nodes,link.master_nodes) if s==m)
+        @test length(link.slave_nodes)==4
+        @test length(fixed)==2
+        @test fixed==Set(only(A.mesh.get_elements(1,9)[3]))
+        @test Set(first(A.mesh.get_elements(3,1)))==Set(Int32[4,7])
+        @test Tessella.validate(A.mesh.get()).ok
     finally
         A.finalize()
     end
