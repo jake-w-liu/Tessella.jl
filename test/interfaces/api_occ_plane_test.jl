@@ -174,19 +174,23 @@ end
     e5=occ.add_line(p[4],p5)
     wnp=occ.add_wire([e[1],e[2],e[3],e5])
     @test occursin("Could not create surface",_errtext(()->occ.add_plane_surface([wnp])))
-    # A Bezier edge cannot carry an analytic plane pcurve (closed wire
-    # needed so the check reaches the kind test).
+    # The collinear Bézier doubles back along its chord and encloses no area.
     pb=[occ.add_point(x,5.0,0.0) for x in (0.0,0.5,1.0)]
     bz=occ.add_bezier(pb)
     bl=occ.add_line(pb[3],pb[1])
     wb=occ.add_wire([bz,bl])
-    @test occursin("only line, circle, and ellipse",_errtext(()->occ.add_plane_surface([wb])))
+    @test occursin("Could not create surface",_errtext(()->occ.add_plane_surface([wb])))
     # An open wire is not a face boundary upstream either.
     wopen=occ.add_wire([e[1],e[2]])
     @test occursin("Could not create surface",_errtext(()->occ.add_plane_surface([wopen])))
     # Wire tag allocation is not consumed by the failures above.
     @test occ.get_max_tag(-1)==4
     @test occ.get_max_tag(2)==2
+    # Moving the middle pole off the chord gives height 2x(1-x).
+    mid=occ.add_point(0.5,6.0,0.0)
+    curved=occ.add_bezier([pb[1],mid,pb[3]])
+    face=occ.add_plane_surface([occ.add_wire([curved,bl])])
+    @test occ.get_mass(2,face)≈1/3 atol=1e-10
 end
 
 @testset "OCC add_plane_surface annulus" begin

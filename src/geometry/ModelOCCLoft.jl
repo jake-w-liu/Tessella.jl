@@ -911,9 +911,17 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
                 fn=_occ_cross(fdu,fdv)
                 face_reversed=_dot3(fn,_arc_sub(pmid,centroid))<0
             end
+            # Each ruling joins two section points by a straight segment.
+            # Its extrema lie on the section edges, even when their rational
+            # control points extend beyond the curves. Polynomial section
+            # approximations do not share that exact boundary.
+            ruled_bounds=ruled && isempty(polys) &&
+                shape_of(eid_lo).geometry.geometry.occ in (:line,:circle,:ellipse) &&
+                shape_of(eid_hi).geometry.geometry.occ in (:line,:circle,:ellipse)
             geometry=(occ=:tensor_bspline,
                       patch=_ModelNURBSSurface(:bspline,patch),
-                      pcurves=pc,vertex_uv=vuv,reversed=face_reversed)
+                      pcurves=pc,vertex_uv=vuv,reversed=face_reversed,
+                      ruled_bounds=ruled_bounds)
             _model_occ_sweep_bind!(sw,-1,wire_tags[fi],wire_ids[fi],
                 _ModelOCCShape(-1,(uses=uses,),UInt64[u[1] for u in uses]))
             _model_occ_sweep_bind!(sw,2,face_tags[fi],face_ids[fi],

@@ -165,8 +165,8 @@ end
     s=occ.add_point(1.0,0.0,0.0)
     c=occ.add_point(0.0,0.0,0.0)
     e=occ.add_point(0.0,1.0,0.0)
-    occ.add_circle_arc(s,c,e)
-    occ.add_circle(5.0,0.0,0.0,2.0)
+    arc=occ.add_circle_arc(s,c,e)
+    circle=occ.add_circle(5.0,0.0,0.0,2.0)
     occ.synchronize()
     A.mesh.generate(1)
     _,coords,_=A.mesh.get_nodes()
@@ -175,8 +175,14 @@ end
     on_full=count(p->abs(sqrt((p[1]-5.0)^2+p[2]^2+p[3]^2)-2.0)<1e-9,pts)
     # The arc center stays a standalone vertex entity and meshes to a node.
     on_center=count(p->sqrt(p[1]^2+p[2]^2+p[3]^2)<1e-12,pts)
-    @test on_arc>=4
-    @test on_full>=4
+    # At this model scale, Gmsh 4.15.2 splits the quarter arc into
+    # two segments and the full circle into sixteen.
+    @test on_arc==3
+    @test on_full==16
+    @test length(only(A.mesh.get_elements(1,arc)[2]))==2
+    @test length(only(A.mesh.get_elements(1,circle)[2]))==16
+    _,interior,_=A.mesh.get_nodes(1,arc)
+    @test interior≈[sqrt(0.5),sqrt(0.5),0.0] atol=1e-10
     @test on_center==1
     @test on_arc+on_full+on_center==length(pts)
 end
