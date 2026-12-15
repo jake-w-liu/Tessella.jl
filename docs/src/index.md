@@ -71,14 +71,22 @@ corner nodes. A higher-order boundary element must match the cell order
 and share its nodes.
 
 For a conducting wall, use `dirichlet_tags="wall"` when constructing the
-space. Unmarked edges and vertices inherit a unique incident surface tag
-in preference to a volume tag. Explicit curve and point groups take
+space. Unmarked edges and vertices inherit the tags common to their incident
+marked surfaces. For example, adding a patch tag to part of a wall preserves
+the wall condition along the patch boundary. Surface tags take priority
+over inherited volume tags. Explicit curve and point groups take
 precedence. Label the intersections of distinct walls explicitly if the
 boundary condition must constrain those edges too.
 
 Periodic meshes retain physical coordinates on each side. Refine the mesh
 if identifying opposite sides would collapse a cell or merge edges that
 are not periodic partners. Convert a global mesh before partitioning it.
+
+For a Bloch or Floquet solve, use
+`gridap_model("cell.msh"; identify_periodic=false)`. This preserves separate
+facets and degrees of freedom on both sides so the solver can pair the
+master and slave tags and apply a phase shift. The importer checks the
+geometry against any supplied affine map in either mode.
 
 ## Use Gmsh's Julia names
 

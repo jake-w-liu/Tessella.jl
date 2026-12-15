@@ -53,6 +53,36 @@ end
     @test G.get_face_mask(labels,"ground",2) == G.get_face_mask(labels,"outer",2) == [true]
 end
 
+@testset "Overlapping wall groups preserve shared PEC edges" begin
+    # The two triangular contacts have a common group and distinct local
+    # groups. Only the common group owns the edge between the contacts.
+    x = Float64[0 1 0 0 1; 0 0 1 0 1; 0 0 0 1 0]
+    tets = ElementBlock(4,[1 2; 2 5; 3 3; 4 4],[3,3])
+    facets = [1 2 1 2; 2 5 2 5; 3 3 3 3]
+    names = Dict((2,1)=>"wall",(2,2)=>"left",(2,3)=>"right",(3,3)=>"air")
+    for n in 2:4
+        faces = ElementBlock(2,facets[:,1:n],[1,1,2,3][1:n])
+        model = gridap_model(MixedMesh(x,[tets,faces];physical_names=names))
+        labels = G.get_face_labeling(model)
+        @test [count(G.get_face_mask(labels,"wall",d)) for d in 0:2] == [4,5,2]
+        space = TestFESpace(model,ReferenceFE(nedelec,Float64,0);
+            conformity=:Hcurl,dirichlet_tags="wall")
+        @test num_free_dofs(space) == 4
+        n >= 3 && @test count(G.get_face_mask(labels,"left",1)) == 2
+        n == 4 && @test count(G.get_face_mask(labels,"right",1)) == 2
+    end
+    # The three edges between plate and rim belong to neither group.
+    # A fourth edge incident on the rim cannot override that conflict.
+    faces = ElementBlock(2,[1 2 3 4;2 3 4 1;3 4 1 2],[8,9,9,9])
+    model = gridap_model(MixedMesh(lagrange_nodes(4),
+        [ElementBlock(4,reshape(1:4,4,1),[10]),faces];
+        physical_names=Dict((2,8)=>"plate",(2,9)=>"rim",(3,10)=>"air")))
+    labels = G.get_face_labeling(model)
+    @test count(G.get_face_mask(labels,"rim",1)) == 3
+    @test findall(G.get_face_mask(labels,"rim",0)) == [4]
+    @test !any(G.get_face_mask(labels,"plate",0))
+end
+
 @testset "Conforming curved traces" begin
     x = [0 1 0 1 .5 .5 0 1 .5 .51;
          0 0 1 1 0 .5 .5 .5 1 .51;
@@ -115,6 +145,16 @@ end
     m = assemble_matrix((u,v) -> ∫(u ⋅ v)dΩ,trial,space)
     @test m[1,1] > 0
     @test k[1,1]/m[1,1] ≈ 16
+
+    # The three radial faces share edge (1,2). Any pair of their tag
+    # sets intersects, but none of those intersections survives the third.
+    radial = [1 1 1 1 1 1; 2 2 2 2 2 2; 3 3 4 4 5 5]
+    model = gridap_model(MixedMesh(coords,[
+        ElementBlock(4,tets,fill(4,4)),ElementBlock(2,radial,[1,2,1,3,2,3])];
+        physical_names=Dict((2,1)=>"a",(2,2)=>"b",(2,3)=>"c",(3,4)=>"bulk")))
+    labels = G.get_face_labeling(model)
+    active = Set(vcat(labels.d_to_dface_to_entity...))
+    @test all(ids -> issubset(ids,active), labels.tag_to_entities)
 end
 
 function strip(n)
@@ -141,4 +181,45 @@ end
     space = TestFESpace(model,ReferenceFE(nedelec,Float64,0);conformity=:Hcurl)
     @test num_free_dofs(space) == 12
 end
+
+@testset "Independent periodic sides for Floquet constraints" begin
+    base = strip(3)
+    boundary = ElementBlock(1,[1 7; 2 8],[1,2])
+    entities = Dict(
+        (1,1)=>MixedEntity(1,1,(0,0,0,0,1,0);physical_tags=[1]),
+        (1,2)=>MixedEntity(1,2,(3,0,0,3,1,0);physical_tags=[2]),
+        (2,1)=>MixedEntity(2,1,(0,0,0,3,1,0);boundaries=[-1,2]))
+    data = MixedEntityData(entities;
+        node_entities=[(1,1),(1,1),(2,1),(2,1),(2,1),(2,1),(1,2),(1,2)],
+        node_parametric=fill(nothing,8), external_node_tags=collect(1:8),
+        block_entities=[fill(1,6),[1,2]], external_element_tags=[collect(1:6),[7,8]])
+    mesh = MixedMesh(base.coords,[base.blocks[1],boundary];
+        physical_names=Dict((1,1)=>"master",(1,2)=>"slave"),
+        entity_data=data,
+        periodic_links=base.periodic_links)
+    masks(m) = map(tag -> G.get_face_mask(G.get_face_labeling(m),tag,1),("master","slave"))
+    master,slave = masks(gridap_model(mesh))
+    @test count(master) == 1 && master == slave
+    function check_sides(input)
+        model = gridap_model(input; identify_periodic=false)
+        @test G.num_vertices(G.get_grid_topology(model)) == 8
+        master,slave = masks(model)
+        @test count(master) == count(slave) == 1
+        @test !any(master .& slave)
+        space = TestFESpace(model,ReferenceFE(nedelec,Float64,0);conformity=:Hcurl)
+        @test num_free_dofs(space) == 13
+    end
+    check_sides(mesh)
+    mktempdir() do dir
+        path = joinpath(dir,"strip.msh")
+        for version in (2.2,4.1)
+            write_mixed_msh(path,mesh;version,binary=false)
+            @test length(read_mixed_msh(path).periodic_links) == 1
+            check_sides(path)
+        end
+    end
+    @test G.num_cells(gridap_model(strip(1); identify_periodic=false)) == 2
+end
+
+include("gridap_geometry_checks.jl")
 end

@@ -175,7 +175,7 @@ export Mesh, validate, mesh_crc, mesh_quality, is_meshable
 export gridap_model
 
 """
-    gridap_model(source)
+    gridap_model(source; identify_periodic=true)
 
 Construct a Gridap discrete model from a mixed mesh, a simplex mesh, or an
 MSH file. Load the optional Julia package Gridap with `using Gridap` first.
@@ -185,7 +185,10 @@ without an external mesher, GridapGmsh, or a global meshing session.
 Use one complete Lagrange simplex type for the top-dimensional cells. Local
 node permutations follow the sorted corner vertices, including the edge
 nodes of curved tetrahedra. Periodic links identify vertices in the topology
-while preserving the physical coordinates of both sides. Invalid cells,
+while preserving the physical coordinates of both sides. For a Bloch or
+Floquet solver that applies its own phase, pass `identify_periodic=false`
+to retain separate boundary tags and degrees of freedom. The converter
+still checks the supplied periodic geometry. Invalid cells,
 inconsistent high-order nodes on shared edges and faces, ambiguous periodic
 edge identifications and unmatched tagged faces raise an error. A physical
 group without a name is addressed as `"dim:tag"`.
