@@ -8129,7 +8129,7 @@ function _create_topology(make_simply_connected=true,export_discrete=true)
 end
 
 function _classify_surfaces(angle=40*pi/180,boundary=true,
-                            for_reparametrization=false,curve_angle=pi)
+                            for_reparametrization=false,curve_angle=pi,export_discrete=true)
     caller="API.mesh.classify_surfaces"
     for (value,name) in ((angle,"angle"),(curve_angle,"curve_angle"))
         (value isa Real && !(value isa Bool) && isfinite(value)) ||
@@ -8137,10 +8137,22 @@ function _classify_surfaces(angle=40*pi/180,boundary=true,
     end
     flag1=_mesh_query_bool(boundary,caller,"boundary")
     flag2=_mesh_query_bool(for_reparametrization,caller,"for_reparametrization")
+    publish=_mesh_query_bool(export_discrete,caller,"export_discrete")
     return lock(STATE_LOCK) do
-        classify_surfaces!(_model_locked();angle=Float64(angle),
+        current=_model_locked()
+        classify_surfaces!(current;angle=Float64(angle),
                          boundary=flag1,for_reparametrization=flag2,
                          curve_angle=Float64(curve_angle))
+        if publish
+            # Discrete entities are already live. Reserve their tags in the
+            # built-in kernel as well, so new GEO records cannot collide.
+            kernel=current.meshing.native_geo_kernel
+            for (d,t) in keys(current.discrete)
+                d==0 && (kernel.point_max=max(kernel.point_max,t))
+                d==1 && (kernel.curve_max=max(kernel.curve_max,t))
+                d==2 && (kernel.surface_max=max(kernel.surface_max,t))
+            end
+        end
         # The classification re-parents elements between discrete records and
         # adds point and line blocks to the retained mesh in place; the cached
         # classification still describes the merged input (get_elements threw
@@ -12596,10 +12608,11 @@ import_stl()=_import_stl()
 "Create a boundary representation from discrete mesh data (see `mesh.createTopology`)."
 create_topology(make_simply_connected=true,export_discrete=true)=
     _create_topology(make_simply_connected,export_discrete)
-"Classify the discrete surface mesh into angle-limited patches (see `mesh.classifySurfaces`)."
+"""Classify the discrete surface mesh into angle-limited patches.
+With `export_discrete=true`, reserve their tags in the built-in kernel."""
 classify_surfaces(angle=40*pi/180,boundary=true,for_reparametrization=false,
-                  curve_angle=pi)=
-    _classify_surfaces(angle,boundary,for_reparametrization,curve_angle)
+                  curve_angle=pi,export_discrete=true)=
+    _classify_surfaces(angle,boundary,for_reparametrization,curve_angle,export_discrete)
 "Recombine flagged surface triangles into quadrangles (see `mesh.recombine`)."
 recombine()=_recombine()
 "Split low-quality quadrangles into triangles (see `mesh.splitQuadrangles`)."

@@ -114,7 +114,9 @@ module gmsh
         const get_bounding_box = getBoundingBox
         getDimension(args...; kwargs...) = API.model.get_dimension(args...; kwargs...)
         const get_dimension = getDimension
-        addDiscreteEntity(args...; kwargs...) = API.model.add_discrete_entity(args...; kwargs...)
+        """Allocate a discrete entity. Negative tags request automatic numbering."""
+        addDiscreteEntity(dim,tag=-1,boundary=()) =
+            API.model.add_discrete_entity(dim,tag isa Integer && tag<0 ? 0 : tag,boundary)
         const add_discrete_entity = addDiscreteEntity
         removeEntities(args...; kwargs...) = API.model.remove_entities(args...; kwargs...)
         const remove_entities = removeEntities
@@ -728,21 +730,23 @@ module gmsh
     module onelab
         import ..API
         import .._forward
-        set(args...; kwargs...) = API.onelab.set(args...; kwargs...)
+        set(data,format="json") = API._onelab_set(data,format;client="Gmsh")
         get(args...; kwargs...) = API.onelab.get(args...; kwargs...)
         getNames(args...; kwargs...) = API.onelab.get_names(args...; kwargs...)
         const get_names = getNames
-        setNumber(args...; kwargs...) = API.onelab.set_number(args...; kwargs...)
+        setNumber(name,value) = API._onelab_set_number(name,value;client="Gmsh")
         const set_number = setNumber
-        setString(args...; kwargs...) = API.onelab.set_string(args...; kwargs...)
+        setString(name,value) = API._onelab_set_string(name,value;client="Gmsh")
         const set_string = setString
         getNumber(args...; kwargs...) = API.onelab.get_number(args...; kwargs...)
         const get_number = getNumber
         getString(args...; kwargs...) = API.onelab.get_string(args...; kwargs...)
         const get_string = getString
-        getChanged(args...; kwargs...) = API.onelab.get_changed(args...; kwargs...)
+        """Get the maximum ONELAB change level for a client, or all clients with an empty name."""
+        getChanged(name) = API._onelab_client_level(name)
         const get_changed = getChanged
-        setChanged(args...; kwargs...) = API.onelab.set_changed(args...; kwargs...)
+        """Set the integer change level on all parameters registered by the named client."""
+        setChanged(name,value::Integer) = API._onelab_client_level(name,value)
         const set_changed = setChanged
         clear(args...; kwargs...) = API.onelab.clear(args...; kwargs...)
         run(args...; kwargs...) = API.onelab.run(args...; kwargs...)
@@ -756,6 +760,18 @@ module gmsh
         stop(args...; kwargs...) = API.logger.stop(args...; kwargs...)
         getLastError(args...; kwargs...) = API.logger.get_last_error(args...; kwargs...)
         const get_last_error = getLastError
+        """Return wall-clock time in seconds since the Unix epoch."""
+        getWallTime() = time()
+        const get_wall_time = getWallTime
+        """Return process user CPU time in seconds."""
+        getCpuTime() = API.IO._geo_cpu_time()
+        const get_cpu_time = getCpuTime
+        """Return the process's peak resident memory in MiB."""
+        getMemory() = API.IO._geo_memory_mb()
+        const get_memory = getMemory
+        """Return total system memory in MiB."""
+        getTotalMemory() = API.IO._geo_total_memory_mb()
+        const get_total_memory = getTotalMemory
     end # module logger
     module algorithm
         import ..API

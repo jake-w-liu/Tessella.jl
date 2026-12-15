@@ -17,6 +17,10 @@ using Tessella: API, gmsh
         gmsh.model.remove()
         @test gmsh.is_initialized() == 1
         @test gmsh.model.list() == [""]
+        @test abs(gmsh.logger.getWallTime()-time()) < 2.0
+        @test gmsh.logger.get_cpu_time() >= 0.0
+        @test gmsh.logger.getMemory() > 0.0
+        @test gmsh.logger.get_total_memory() == Sys.total_memory()/1048576
         mktempdir() do dir
             path = joinpath(dir, "diagnostic.txt")
             write(path, "preserve")
@@ -36,6 +40,45 @@ using Tessella: API, gmsh
         gmsh.finalize()
     end
     @test gmsh.isInitialized() == 0
+end
+
+@testset "Gmsh ONELAB client levels and automatic discrete tags" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal",0)
+        db = gmsh.onelab
+        db.clear()
+        db.setNumber("x",[1.])
+        @test db.getChanged("Gmsh") == 31
+        @test db.get_changed("x") == 0
+        db.setChanged("Gmsh",9)
+        db.setNumber("x",[1.])
+        @test db.getChanged("") == 9
+        db.setNumber("x",[2.])
+        @test db.getChanged("") == 31
+        db.set_changed("",0)
+        @test !API.onelab.get_changed("Gmsh")
+        @test db.getChanged("Gmsh") == 0
+        db.setString("s",["value"])
+        db.setChanged("unknown",1)
+        @test db.getChanged("unknown") == 0
+        @test db.getChanged("Gmsh") == 31
+        db.clear()
+        @test db.getChanged("") == 0
+
+        mesh = gmsh.model.mesh
+        surface = gmsh.model.addDiscreteEntity(2,-1)
+        @test surface == 1
+        mesh.addNodes(2,surface,[1,2,3],[0.,0,0,1,0,0,0,1,0])
+        mesh.addElementsByType(surface,2,[1],[1,2,3])
+        @test_throws ArgumentError mesh.classifySurfaces(1.,true,false,pi,42)
+        @test mesh.classifySurfaces(1.,true,false,pi,true) === nothing
+        points = gmsh.model.getEntities(0)
+        @test !isempty(points)
+        @test gmsh.model.geo.addPoint(2,2,0) > maximum(last,points)
+    finally
+        gmsh.finalize()
+    end
 end
 
 @testset "Gmsh view options, time steps and detached data" begin
