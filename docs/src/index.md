@@ -65,6 +65,17 @@ Physical group names become Gridap tags. Groups with the same numeric ID in
 different dimensions remain distinct. A cell written once per physical group
 in MSH 2.2 occupies one cell in the model.
 
+Neighboring curved cells must share interpolation nodes on their common
+edges and faces. A linear boundary element can label a curved face by its
+corner nodes. A higher-order boundary element must match the cell order
+and share its nodes.
+
+For a conducting wall, use `dirichlet_tags="wall"` when constructing the
+space. Unmarked edges and vertices inherit a unique incident surface tag
+in preference to a volume tag. Explicit curve and point groups take
+precedence. Label the intersections of distinct walls explicitly if the
+boundary condition must constrain those edges too.
+
 Periodic meshes retain physical coordinates on each side. Refine the mesh
 if identifying opposite sides would collapse a cell or merge edges that
 are not periodic partners. Convert a global mesh before partitioning it.

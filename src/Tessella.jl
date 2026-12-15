@@ -186,8 +186,9 @@ Use one complete Lagrange simplex type for the top-dimensional cells. Local
 node permutations follow the sorted corner vertices, including the edge
 nodes of curved tetrahedra. Periodic links identify vertices in the topology
 while preserving the physical coordinates of both sides. Invalid cells,
-ambiguous periodic edge identifications and unmatched tagged faces raise an
-error. A physical group without a name is addressed as `"dim:tag"`.
+inconsistent high-order nodes on shared edges and faces, ambiguous periodic
+edge identifications and unmatched tagged faces raise an error. A physical
+group without a name is addressed as `"dim:tag"`.
 """
 function gridap_model end
 export affine_transform, translate_mesh, rotate_mesh, dilate_mesh, mirror_mesh
