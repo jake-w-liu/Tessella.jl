@@ -1,6 +1,9 @@
 using Test
 using Tessella
 using Tessella.MeshTypes: mesh_crc
+if !isdefined(@__MODULE__, :ApiBoxMeshChecks)
+    include("api_box_mesh_checks.jl")
+end
 
 const _REMOVAL_API=Tessella.API
 
@@ -26,6 +29,7 @@ end
         _REMOVAL_API.model.set_entity_name(3,1,"domain")
         generated=_REMOVAL_API.mesh.generate(3)
         generated_crc=mesh_crc(generated)
+        ApiBoxMeshChecks.check(generated, :unit, generated_crc)
         cached=_REMOVAL_API.LAST_MESH[]
 
         @test _REMOVAL_API.model.remove_entities([(3,99)])===nothing
@@ -51,8 +55,7 @@ end
         @test _REMOVAL_API.model.add_box(2,0,0,1,1,1;tag=0)==2
         # The retained boundary entities of the removed Volume still mesh, so
         # the rebuilt model produces its own deterministic topology.
-        @test mesh_crc(_REMOVAL_API.mesh.generate(3)).sha==
-              "c83a7dc94444ad9bc593d562b032ca7f6fe80954b389607efcc26ccdb4723191"
+        ApiBoxMeshChecks.check(_REMOVAL_API.mesh.generate(3), :retained_shell)
 
         _REMOVAL_API.finalize()
         _REMOVAL_API.initialize()

@@ -34,9 +34,18 @@ function meshed(build, h; repeats=1)
         h === nothing || (A.option("Mesh.MeshSizeMax", h); A.option("Mesh.MeshSizeMin", h))
         snapshots = Any[]
         for _ in 1:repeats
-            A.mesh.generate(3)
+            generated = A.mesh.generate(3)
+            cached = A.mesh.get()
             tags, xyz, _ = A.mesh.get_nodes()
             types, elements, nodes = A.mesh.get_elements()
+            # The detached simplex views follow the public node rows. Each
+            # returned tetrahedron resolves to its ordered public node tags.
+            @test vec(generated.coords) == xyz
+            @test tags[vec(generated.tets)] == nodes[only(findall(==(4), types))]
+            @test cached.coords == generated.coords
+            @test cached.tets == generated.tets
+            @test !Base.mightalias(cached.coords, generated.coords)
+            @test !Base.mightalias(cached.tets, generated.tets)
             push!(snapshots, (copy(tags), copy(xyz), copy(types), deepcopy(elements), deepcopy(nodes),
                               count_cells(2), count_cells(3)))
         end

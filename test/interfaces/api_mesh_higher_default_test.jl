@@ -1,5 +1,8 @@
 using Tessella,Test,SHA,TOML
 using Tessella.MeshTypes: Mesh,mesh_crc
+if !isdefined(@__MODULE__, :ApiBoxMeshChecks)
+    include("api_box_mesh_checks.jl")
+end
 const _DSQ=Tessella.API
 
 @testset "Higher transaction preserves callback identity without copying userdata" begin
@@ -77,7 +80,8 @@ end
             if row["only_empty"]==0
                 @test view isa Mesh
                 @test mesh_crc(_DSQ.mesh.get())==mesh_crc(view)
-                @test authority.mesh.coords[:,authority.carrier_rows]==view.coords
+                @test authority.mesh.coords[:,authority.carrier_rows]==authority.carrier.coords
+                @test authority.mesh.coords[:,sort(authority.carrier_rows)]==view.coords
             end
             for entity in row["entities"]
                 dim,tag=entity["owner"]
@@ -107,7 +111,7 @@ end
     end
 end
 
-@testset "Ordinary complete products retain the fixed native geometry CRC" begin
+@testset "Volume-only mesh follows public rows with independent Points" begin
     try
         _DSQ.initialize()
         _DSQ.model.add_box(0,0,0,1,1,1;tag=1)
@@ -115,7 +119,7 @@ end
         _DSQ.model.add_point(0.75,0.75,0.75;tag=102)
         view=_DSQ.mesh.generate(3)
         @test view isa Mesh
-        @test mesh_crc(view).sha=="0f2943547029739d8965e3d121f71b20f069d74d1eb61ab20d608ac41fc36476"
+        ApiBoxMeshChecks.check(view, :extra_points)
         @test mesh_crc(_DSQ.mesh.get())==mesh_crc(view)
         @test _DSQ.mesh.get_elements(0,101)[1]==Int32[15]
         @test _DSQ.mesh.get_elements(0,102)[1]==Int32[15]

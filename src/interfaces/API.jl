@@ -3290,10 +3290,14 @@ function _get_mesh()
         cached=_cached_mesh_locked("API.mesh.get")
         model=_model_locked()
         authority=model.meshing.mesh_authority
-        view=authority!==nothing && authority.mesh===cached && authority.carrier isa Union{Mesh,MixedMesh} ?
-             (authority.carrier isa MixedMesh ? _higher_mixed_geometry_view(authority,"API.mesh.get";model) :
-              authority.carrier) : cached
-        _copy_mesh(view)
+        if authority!==nothing && authority.mesh===cached
+            # The detached simplex view uses the same public row order as
+            # generate, even if its internal producers visited nodes differently.
+            authority.carrier isa Mesh && return _higher_returned_mesh(authority)
+            authority.carrier isa MixedMesh && return _copy_mesh(
+                _higher_mixed_geometry_view(authority,"API.mesh.get";model))
+        end
+        _copy_mesh(cached)
     end
 end
 
@@ -6620,6 +6624,12 @@ function _affine_transform_mesh(affine,dim_tags=())
         end
         _replace_mesh_cache_with_overlay_locked!(cache,new_class,caller;
             prepared_overlay=prepared,preserve_visibility=true,staged_model)
+        # The cache also holds lower-dimensional boundary cells. Return
+        # the requested simplex view after rebinding its transformed rows.
+        authority=model.meshing.mesh_authority
+        if authority!==nothing && authority.mesh===cache && authority.carrier isa Mesh
+            return _higher_returned_mesh(authority)
+        end
         transformed
     end
 end
@@ -11740,6 +11750,7 @@ the mesh, classifications and UID clocks unchanged. This endpoint does not
 select or implement native BAMG algorithm 7.
 """
 generate_metric_surface(tag;kwargs...)=_generate_metric_surface(tag;kwargs...)
+"""Get a detached copy of the current mesh. Generated simplex meshes use the same node order as `generate`."""
 get()=_get_mesh()
 
 """
