@@ -363,7 +363,9 @@ end
     for (algorithm,mode,embedded,count) in (
             (3,2,:none,32),(5,3,:none,64),(6,2,:none,98),(6,3,:none,92),
             (6,2,:curve,100),(6,3,:curve,96),(5,1,:curve,0),(6,0,:point,0),
-            (3,-1,:curve,0),(6,3,:bezier,0),(5,2,:bezier,0))
+            (3,-1,:curve,0),(6,3,:bezier,0),(5,2,:bezier,0),
+            (1,2,:curve,0),(2,3,:point,0),(1,1,:curve,0),
+            (7,-1,:curve,0),(7,2,:curve,0),(7,3,:point,0),(7,3,:bezier,0))
         A.initialize()
         try
             A.option("General.Terminal",0)
@@ -386,6 +388,14 @@ end
                 A.option("Mesh.RecombinationAlgorithm",mode)
                 A.mesh.set_recombine(2,f)
             end
+            if algorithm==7
+                field=A.mesh.field.add("MathEvalAniso")
+                for (name,value) in zip(("M11","M22","M33","M12","M13","M23"),
+                                        ("16","4","1","0","0","0"))
+                    A.mesh.field.set_string(field,name,value)
+                end
+                A.mesh.field.set_as_background_mesh(field)
+            end
             reverse=embedded===:bezier
             reverse && A.mesh.set_reverse(2,f,true)
             reverse && mode==2 && A.option("Mesh.RecombineNodeRepositioning",0)
@@ -396,6 +406,7 @@ end
             @test lower==[A.mesh.get_nodes(d,t,true) for (d,t) in curves]
             types,tags,connectivity=A.mesh.get_elements(2,f)
             @test !isempty(types) && allunique(vcat(tags...))
+            @test all(>(0),A.mesh.get_element_qualities(vcat(tags...),"minSICN"))
             if mode in (2,3)
                 @test types==[3]
                 if count>0 && Sys.iswindows() && Sys.ARCH===:x86_64
@@ -421,6 +432,15 @@ end
             end
             @test maximum(values(edges))==2
             @test length(unique(vcat(connectivity...)))-length(edges)+sum(length,tags)==1
+            if algorithm==7 && mode<0
+                @test types==[2] && !isempty(nodes)
+                # The directional size certificate is evaluated on the
+                # lifted triangles, before optional recombination.
+                @test all(keys(edges)) do (a,b)
+                    dx,dy,dz=positions[a].-positions[b]
+                    16dx^2+4dy^2+dz^2<=1+1e-12
+                end
+            end
             if point!=0
                 @test only(A.mesh.get_nodes(0,point)[1]) in vcat(connectivity...)
             end
@@ -428,6 +448,54 @@ end
                 lines=reshape(only(A.mesh.get_elements(d,t)[3]),2,:)
                 @test all(get(edges,minmax(line...),0)==(t==curve ? 2 : 1)
                           for line in eachcol(lines))
+            end
+        finally
+            A.finalize()
+        end
+    end
+end
+
+@testset "Lifted OCC quadrangles keep positive corner Jacobians after relocation" begin
+    A=Tessella.API
+    # Heights 5 and 3 expose different failures. The steeper graphs can
+    # have negative minSICN or minSJ. The shallower bowl has a concave
+    # UV quadrangle even with positive 3D quality. MeshAdapt on the
+    # steeper bowl also exercises a one-ULP-wide strip during refinement.
+    cases=((1,5.,6,2),(2,5.,3,3),(2,3.,1,2),(2,5.,1,3))
+    for (degree,height,algorithm,mode) in cases,reverse in (false,true)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            coords=range(-1.,1.;length=degree+1)
+            points=[occ.add_point(x,y,height*(degree==1 ? x*y : x^2+y^2))
+                    for y in coords for x in coords]
+            face=occ.add_bspline_surface(points,degree+1;degree_u=degree,degree_v=degree)
+            occ.synchronize()
+            A.option("Mesh.Algorithm",algorithm)
+            A.option("Mesh.RecombinationAlgorithm",mode)
+            A.mesh.set_recombine(2,face)
+            A.mesh.set_reverse(2,face,reverse)
+            @test validate(A.mesh.generate(2)).ok
+            types,tags,connectivity=A.mesh.get_elements(2,face)
+            @test 3 in types
+            labels=vcat(tags...)
+            @test allunique(labels)
+            for name in ("minSICN","minSJ","eta")
+                @test all(>(0),A.mesh.get_element_qualities(labels,name))
+            end
+            nodes,xyz,_=A.mesh.get_nodes(2,face,true)
+            @test Set(nodes)==Set(vcat(connectivity...))
+            # Both graphs project affinely to XY with positive determinant.
+            xy=Dict(node=>(p[1],p[2]) for (node,p) in zip(nodes,eachcol(reshape(xyz,3,:))))
+            for (kind,flat) in zip(types,connectivity)
+                @test all(eachcol(reshape(flat,kind+1,:))) do cell
+                    all(eachindex(cell)) do i
+                        p,q,r=ntuple(k->xy[cell[mod1(i+k-1,length(cell))]],3)
+                        turn=(q[1]-p[1])*(r[2]-p[2])-(q[2]-p[2])*(r[1]-p[1])
+                        reverse ? turn<0 : turn>0
+                    end
+                end
             end
         finally
             A.finalize()

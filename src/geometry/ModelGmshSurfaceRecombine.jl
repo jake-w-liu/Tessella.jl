@@ -822,26 +822,56 @@ function _native_recombine_diamonds!(s,owner)
         total+=count;count==0 && return total
     end
 end
-function _native_recombine_split_quality!(s,minimum)
-    keep=trues(length(s.quads))
+# An OCC face can have positive UV corner turns and still fold in 3D.
+# minSICN takes the first three nodes as its normal and minSJ uses the
+# centre normal. Require a positive corner Jacobian against each possible
+# corner normal, which also covers the centre (the mean) and Reverse Surface.
+@inline function _occ_quad_normals_agree(s,q)
+    p=ntuple(i->_native_recombine_point(s,q[i]),4)
+    edges=ntuple(i->Mesh2D._gmsh_sub3(p[mod1(i+1,4)],p[i]),4)
+    normals=ntuple(i->Mesh2D._gmsh_cross3(edges[i],edges[mod1(i+1,4)]),4)
+    for i in 2:4,j in 1:i-1
+        Mesh2D._gmsh_dot3(normals[i],normals[j])>0 || return false
+    end
+    return true
+end
+
+@inline function _native_recombine_uv_turn(s,t)
+    uv(i)=(s.uv[1,i],s.uv[2,i])
+    return orient2(uv(t[1]),uv(t[2]),uv(t[3]))
+end
+
+function _native_recombine_split_if!(reject,s;winding=0)
+    keep=nothing
     for (cell,q) in enumerate(s.quads)
-        _native_recombine_eta(s,q)<minimum+1e-12 || continue
         first=(q[1],q[2],q[3]);second=(q[3],q[4],q[1])
         third=(q[2],q[3],q[4]);fourth=(q[4],q[1],q[2])
+        # On a steep OCC patch, a positive 3D Jacobian does not imply
+        # convexity in UV. A concave quad has only one interior diagonal.
+        ac=winding==0 || (_native_recombine_uv_turn(s,first)==winding &&
+                          _native_recombine_uv_turn(s,second)==winding)
+        bd=winding==0 || (_native_recombine_uv_turn(s,third)==winding &&
+                          _native_recombine_uv_turn(s,fourth)==winding)
+        ac && bd && !reject(q) && continue
+        ac || bd || throw(ArgumentError(
+            "$(s.caller): recombined Surface quadrangle has no interior chart diagonal"))
+        keep===nothing && (keep=trues(length(s.quads)))
         tags=ntuple(_->_native_recombine_birth!(s),4)
         quality1=min(_native_recombine_gamma(s,first),_native_recombine_gamma(s,second))
         quality2=min(_native_recombine_gamma(s,third),_native_recombine_gamma(s,fourth))
         p=ntuple(i->_native_recombine_point(s,q[i]),4)
         n1=Mesh2D._gmsh_cross3(Mesh2D._gmsh_sub3(p[3],p[2]),Mesh2D._gmsh_sub3(p[4],p[2]))
         n2=Mesh2D._gmsh_cross3(Mesh2D._gmsh_sub3(p[1],p[4]),Mesh2D._gmsh_sub3(p[2],p[4]))
-        if quality1>quality2 || Mesh2D._gmsh_dot3(n1,n2)<0
+        if !bd || (ac && (quality1>quality2 || Mesh2D._gmsh_dot3(n1,n2)<0))
             push!(s.triangles,first,second);push!(s.triangle_tags,tags[1],tags[2])
         else
             push!(s.triangles,third,fourth);push!(s.triangle_tags,tags[3],tags[4])
         end
         keep[cell]=false
     end
-    s.quads=s.quads[keep];s.quad_tags=s.quad_tags[keep]
+    if keep!==nothing
+        s.quads=s.quads[keep];s.quad_tags=s.quad_tags[keep]
+    end
     return nothing
 end
 function _native_recombine_process!(state,m,tag,protected;
@@ -866,7 +896,11 @@ function _native_recombine_process!(state,m,tag,protected;
             (iteration>settings.recombine_topology_passes || two+diamonds==0) && break
         end
     end
-    minimum_quality>0 && _native_recombine_split_quality!(state,minimum_quality)
+    if minimum_quality>0
+        _native_recombine_split_if!(state) do q
+            _native_recombine_eta(state,q)<minimum_quality+1e-12
+        end
+    end
     !iszero(settings.recombine_node_repositioning) &&
         _native_recombine_relocate!(state,settings.native_smoothing)
     return nothing
@@ -987,6 +1021,7 @@ function _occ_recombine_protected(m,tag,product,geometry,lc,caller)
         end
         quad=(a,d,b,c)
         if any(i->singular[i],quad) || !_occ_quad_chart_convex(uv,quad,period) ||
+                !_occ_quad_normals_agree((world=mesh.coords,),quad) ||
                 !(_native_recombine_eta((world=mesh.coords,),quad)>=minimum_quality+1e-12)
             push!(protected,edge)
         end
@@ -1087,7 +1122,7 @@ end
 # The diagonal choice mirrors `meshGFaceOptimize.cpp`'s — the better of the
 # two candidate pairs by triangle gamma, with the second diagonal chosen when
 # folding the first would revert orientation on a non-convex quad. It is the
-# same test `_native_recombine_split_quality!` applies for
+# same test `_native_recombine_split_if!` applies for
 # `RecombineMinimumQuality`.
 @inline function _recombine3d_tri_gamma(p,q,r)
     va=_native_recombine_unit(Mesh2D._gmsh_sub3(r,q))

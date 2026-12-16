@@ -14,9 +14,16 @@ OpenCASCADE face. `Mesh.Algorithm` chooses the triangular mesh generator.
 
 Modes 0 and 1 can leave triangles around a pole or along an unfavorable
 diagonal. Shared seam edges remain part of the mesh. Modes 2 and 3 require a
-nonperiodic B-spline or Bézier patch with a boundary wire and `Mesh.Algorithm`
-3 (initial mesh), 5 (Delaunay) or 6 (Frontal-Delaunay). A cylindrical sector
-still has periodic support. Use mode 0 or 1 on such a face.
+nonperiodic B-spline or Bézier patch with a boundary wire. A cylindrical
+sector still has periodic support. Use mode 0 or 1 on such a face.
+
+The nonperiodic chart supports `Mesh.Algorithm` 1 (MeshAdapt), 2 (automatic,
+which selects MeshAdapt here), 3 (initial mesh), 5 (Delaunay), 6
+(Frontal-Delaunay) and 7 (metric refinement). Algorithm 7 needs an
+[anisotropic background field](metric_model_surfaces.md). It evaluates edge
+lengths in the world-space metric and checks that refinement preserves the
+area in the face's parameter domain. The edge bound applies before
+recombination.
 
 ## A saddle with an embedded line
 
@@ -61,6 +68,12 @@ Full-quad generation pairs consecutive line elements on both boundary and
 embedded curves. When setting a transfinite curve count, use an odd number
 of nodes to get an even number of elements. The temporary coarse mesh uses
 twice the requested size. Subdivision restores the original curve node labels
-and evaluates new face nodes at their surface parameters. A final quality
-check can split poor quadrangles, so inspect the returned element types if
-your solver requires an all-quad mesh.
+and evaluates new face nodes at their surface parameters.
+
+After relocation, the mesher checks each quadrangle in both parameter space
+and 3D. It splits quadrangles with a concave parameter outline or opposing
+corner normals along a diagonal that keeps both triangles oriented. If
+neither diagonal works, generation reports an error. A positive `minSICN`
+alone cannot establish that all corners turn the same way in parameter
+space. Inspect the returned element types if your solver requires an
+all-quad mesh.

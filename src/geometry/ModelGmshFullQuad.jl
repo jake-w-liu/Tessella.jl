@@ -556,6 +556,8 @@ function _gmsh_native_surface_fullquad(m,tag,product,world,protected,frame,input
     # subdivision consumes the already constructed GFace winding, so perform
     # that conversion before pairing and subdivision can allocate new cells.
     reverse_initial && (state.triangles=[(a,c,b) for (a,b,c) in state.triangles])
+    winding=frame isa _GmshOCCChart && !isempty(state.triangles) ?
+        _native_recombine_uv_turn(state,first(state.triangles)) : 0
     _native_recombine_process!(state,m,tag,protected;minimum_quality=0.1)
     parameters=deepcopy(product.node_parameters)
     retained=copy(product.retained_nodes)
@@ -574,6 +576,13 @@ function _gmsh_native_surface_fullquad(m,tag,product,world,protected,frame,input
         b>0 && center>0 && push!(restored,minmax(center,b))
     end
     _native_recombine_process!(state,m,tag,restored;minimum_quality=1e-3)
+    # The last relocation happens after the ordinary quality pass. Recheck
+    # the actual lifted corners before publishing a curved quadrangle.
+    if frame isa _GmshOCCChart
+        _native_recombine_split_if!(q->!_occ_quad_normals_agree(state,q),state;winding)
+        winding!=0 && all(t->_native_recombine_uv_turn(state,t)==winding,state.triangles) ||
+            throw(ArgumentError("$caller: invalid full-quad triangle winding on Surface[$tag]"))
+    end
     output=_native_recombine_export(product,state,tag,caller;retained,parameters,node_high_water)
     final_positions=Dict(uid=>row for (row,uid) in enumerate(state.node_tags))
     # Born middles are fresh identities absent from the lower producer — the

@@ -801,6 +801,8 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
     deferred_signature=Dict{NTuple{2,Int32},NTuple{2,NTuple{3,Int32}}}()
     retried_stars=Set{Tuple{NTuple{2,Int32},NTuple{2,NTuple{3,Int32}}}}()
     edge_star_retries=Dict{NTuple{2,Int32},Int}()
+    star_signature(first,second)=minmax(_model_projection_face_key(first),
+                                         _model_projection_face_key(second))
     while !isempty(heap.d) || !isempty(deferred)
         if isempty(heap.d)
             # Letting neighboring refinement change a deferred edge's star is
@@ -900,6 +902,11 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                     o1!=o2 || return false
                     (f2,l2)==(l1,f1) || return false
                     haskey(incidence,minmax(o1,o2)) && return false
+                    # On a strip only one ULP wide, neither diagonal may
+                    # admit a split. Recreating an already attempted pair
+                    # would skip the remaining certified cavity repairs.
+                    otherstar=(minmax(o1,o2),star_signature((f1,o2,o1),(o2,l1,o1)))
+                    otherstar in retried_stars && return false
                     w1=orient2(parameters[f1],parameters[l1],parameters[o1])
                     w2=orient2(parameters[f2],parameters[l2],parameters[o2])
                     (isfinite(w1) && isfinite(w2) && w1!=0 && w1==w2) ||
@@ -1498,8 +1505,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                     for new_edge in sort!(collect(new_edges));enqueue(new_edge);end
                     return true
                 end
-                star=(edge,Tuple(sort!(NTuple{3,Int32}[
-                    Tuple(sort!(collect(s))) for s in sides])))
+                star=(edge,star_signature(sides[1],sides[2]))
                 retries=get(edge_star_retries,edge,0)
                 repaired=false
                 if !(star in retried_stars) && retries<32
@@ -1737,14 +1743,9 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         w1=orient2(parameters[f1],parameters[l1],parameters[o1])
         w2=orient2(parameters[f2],parameters[l2],parameters[o2])
         (isfinite(w1) && isfinite(w2) && w1!=0 && w1==w2) || return false
-        # The quad must be strictly convex in parameter space — a reflex
-        # corner lets the swapped children cover area outside the two
-        # dropped cells and overlap a neighbour.
-        orient2(parameters[f1],parameters[o1],parameters[l1])==w1 &&
-            orient2(parameters[o1],parameters[l1],parameters[o2])==w1 &&
-            orient2(parameters[l1],parameters[o2],parameters[f1])==w1 &&
-            orient2(parameters[o2],parameters[f1],parameters[o1])==w1 ||
-            return false
+        # The perimeter in the parents' winding is (f1,o2,l1,o1).
+        # The two parent turns above and two child turns below certify
+        # all four corners. The opposite traversal reverses every sign.
         orient2(parameters[f1],parameters[o2],parameters[o1])==w1 &&
             orient2(parameters[o2],parameters[l1],parameters[o1])==w1 ||
             return false
@@ -2113,10 +2114,41 @@ function _metric_ruled_chart(m,tag,field,caller)
         candidates=helpers.candidates,fan=helpers.fan)
 end
 
-# ── planar front ─────────────────────────────────────────────────────────────
+# A single OCC chart can use the same retained Curve and embedded-edge
+# certificates as a plane. Seed it directly from the recovered BDS cells
+# so that UVs come from actual lower products, including temporarily
+# coarsened Lines. The metric core must run before any recombination.
+function _occ_metric_chart_seed(m,tag,chart,source,options,limit,element_high_water,caller)
+    points,curves=_model_surface_embedding_tags(m,tag,caller)
+    _occ_chart_validate_embeds(m,chart,source,points,curves,Float64(options.ctx_lc),caller)
+    T,inside,initial=_gmsh_native_ruled_initial(source,tag,chart.form)
+    product=_gmsh_native_surface_export(T,inside,source.tags,source,chart,tag,limit;initial)
+    mesh=product.mesh
+    cells=ntris(mesh)
+    cells>0 || throw(ArgumentError("$caller: Surface[$tag] has no interior cells"))
+    high_water=_metric_surface_birth(element_high_water,cells,caller,"element")
+    births=UInt64[element_high_water+UInt64(column) for column in 1:cells]
+    parameters=Vector{NTuple{2,Float64}}(undef,nnodes(mesh))
+    for (row,uid) in enumerate(product.node_tags)
+        src=source.positions[uid]
+        parameters[row]=(source.x[src],source.y[src])
+    end
+    a,b,c=mesh.tris[1,1],mesh.tris[2,1],mesh.tris[3,1]
+    if (orient2(parameters[a],parameters[b],parameters[c])<0) ⊻ get(chart.geometry,:reversed,false)
+        mesh=_reversed_surface_mesh(mesh,caller,tag)
+    end
+    seed=_ModelSurfaceProduction(mesh,product.node_tags,product.node_owners,
+        product.node_parameters,product.retained_nodes,product.node_high_water,births,
+        high_water,product.birth_rows,nothing,product.source_node_updates,
+        product.native_recombine_events,_gmsh_native_surface_curve_chains(source))
+    return seed,parameters
+end
+
+# ── planar and single-chart constrained fronts ───────────────────────────────
 function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
                                 input,options,node_high_water,element_high_water,caller;
-                                allow_regrade::Bool=true,local_adaptation::Bool=false)
+                                allow_regrade::Bool=true,local_adaptation::Bool=false,
+                                occ_chart=nothing)
     geometry=get(m.surface_geometry,tag,nothing)
     if geometry!==nothing && hasproperty(geometry,:natural_bounds)
         return _occ_metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
@@ -2165,13 +2197,15 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
         _gmsh_fullquad_input(m,tag,authority,element_high_water,options,caller) :
         nothing
     if quad_input!==nothing
+        occ_chart!==nothing && !quad_input.admitted && throw(ArgumentError(
+            "$caller: full-quad Surface[$tag] requires divisible Curve cells"))
         authority=quad_input.authority
         element_high_water=quad_input.element_high_water
         limit=max(limit,quad_input.node_high_water)
     end
     cert_field=quad_input!==nothing && quad_input.admitted ?
         _MetricScaledAniso(field,0.25) : field
-    frame=_gmsh_native_surface_frame(m,tag,options,caller)
+    frame=occ_chart===nothing ? _gmsh_native_surface_frame(m,tag,options,caller) : occ_chart
     source=_gmsh_native_surface_source(m,tag,authority,frame,caller;ctx_lc=options.ctx_lc)
     _gmsh_native_surface_split_constraints!(source)
     length(source.tags)<=node_limit || throw(ArgumentError(
@@ -2188,14 +2222,21 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
     # recombine once, after refinement, through this producer's own pass.
     # Every retained metric edge must have literal face incidence. A Point
     # on an embedded Curve therefore splits both the face and its Line chain.
-    initial=_gmsh_native_initial_surface(m,tag,options,authority,limit,caller;
-        algorithm=3,element_high_water,_allow_recombine=false,_retain_constraint_splits=true)
+    if occ_chart===nothing
+        initial=_gmsh_native_initial_surface(m,tag,options,authority,limit,caller;
+            algorithm=3,element_high_water,_allow_recombine=false,_retain_constraint_splits=true)
+    else
+        initial,parameters=_occ_metric_chart_seed(m,tag,frame,source,options,limit,
+            element_high_water,caller)
+    end
     mesh=initial.mesh
     nnodes(mesh)<=node_limit && ntris(mesh)<=triangle_limit || throw(ArgumentError(
         "$caller: initial lower mesh exceeds max_nodes or max_triangles"))
     validate(mesh).ok || throw(ArgumentError("$caller: initial Surface is invalid"))
     coordinates=NTuple{3,Float64}[Tuple(mesh.coords[:,row]) for row in axes(mesh.coords,2)]
-    parameters=NTuple{2,Float64}[_gmsh_native_surface_parameters(frame,point) for point in coordinates]
+    if occ_chart===nothing
+        parameters=NTuple{2,Float64}[_gmsh_native_surface_parameters(frame,point) for point in coordinates]
+    end
     cells=NTuple{3,Int32}[Tuple(cell) for cell in eachcol(mesh.tris)]
     incidence=_metric_surface_incidence(cells,caller)
     boundary=Set(edge for (edge,hits) in incidence if length(hits)==1)
@@ -2230,9 +2271,10 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
         birth_rows=copy(initial.birth_rows),
         labels=copy(initial.element_tags),
         node_max=initial.node_high_water,cell_max=initial.element_high_water)
+    chart=occ_chart===nothing ? _metric_surface_planar_chart(frame,cert_field,tag) :
+        _metric_occ_chart(frame.geometry,cert_field,tag)
     state=_metric_surface_refine_core(tag,cert_field,target,node_limit,
-        triangle_limit,caller,_metric_surface_planar_chart(frame,cert_field,tag),
-        data;local_adaptation)
+        triangle_limit,caller,chart,data;local_adaptation)
     live=state.live;live_nodes=state.live_nodes;node_alive=state.node_alive
     node_max=state.node_max;cell_max=state.cell_max
     numbers=data.numbers;owners=data.owners
@@ -2272,7 +2314,15 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
     all(edge->output_score(edge)<=target,keys(final_incidence)) ||
         throw(ErrorException("$caller: final edge exceeds max_metric_edge"))
     area(mesh)=sum(triangle_area((Tuple(mesh.coords[:,row]) for row in cell)...) for cell in eachcol(mesh.tris))
-    initial_area=area(mesh);final_area=area(output)
+    if occ_chart===nothing
+        initial_area=area(mesh);final_area=area(output)
+    else
+        # Curved facets change world area under refinement. Their chart
+        # footprint must be conserved, including all trims and holes.
+        uvarea(cell)=_metric_uv_area(parameters[cell[1]],parameters[cell[2]],parameters[cell[3]])
+        initial_area=sum(uvarea,eachcol(mesh.tris))
+        final_area=sum(i->uvarea(cells[i]),live)
+    end
     isfinite(initial_area) && initial_area>0 && isfinite(final_area) &&
         isapprox(final_area,initial_area;rtol=256eps(Float64)*max(1,ntris(output)),atol=0) ||
         throw(ErrorException("$caller: refinement changes the Surface area"))
@@ -2289,6 +2339,9 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
         initial.constructor_mesh,initial.source_node_updates,
         initial.native_recombine_events,curve_chains)
     _model_surface_recombined(m,tag) || return production
+    # _finish_occ_surface pairs modes 0 and 1 once the face has its final
+    # orientation. Only the full-quad pass needs the temporary Curve view.
+    occ_chart!==nothing && quad_input===nothing && return production
     if quad_input===nothing
         m.meshing.recombine_algo in (0,1) || throw(ArgumentError(
             "$caller: Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo) " *
@@ -2325,7 +2378,8 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
         # `_gmsh_native_surface_fullquad` lifecycle the scalar producer runs
         # on the same certified triangulation.
         rec,world_rows=_gmsh_native_surface_fullquad(m,tag,uv_product,
-            output_coordinates,protected,frame,quad_input,caller)
+            output_coordinates,protected,frame,quad_input,caller;
+            point_lift=occ_chart===nothing ? nothing : frame.lift)
         lifted=MixedMesh(copy(world_rows),rec.mesh.blocks)
         return _ModelSurfaceProduction(lifted,rec.node_tags,rec.node_owners,
             rec.node_parameters,rec.retained_nodes,rec.node_high_water,
@@ -2399,10 +2453,16 @@ end
 # all live on the welded world triangulation.
 function _occ_metric_surface_refine(m,tag,field,target,node_limit,
         triangle_limit,input,options,node_high_water,element_high_water,caller;
-        allow_regrade::Bool=true,local_adaptation::Bool=false)
+        allow_regrade::Bool=true,local_adaptation::Bool=false,constrained_chart::Bool=false)
     sg=get(m.surface_geometry,tag,nothing)
     sg===nothing && throw(ArgumentError(
         "$caller: Surface[$tag] has no parametric OCC record"))
+    if constrained_chart
+        chart=_GmshOCCChart(sg,_GmshOCCLift(sg),_GmshOCCFirstForm(sg),tag,true)
+        return _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
+            input,options,node_high_water,element_high_water,caller;
+            allow_regrade,local_adaptation,occ_chart=chart)
+    end
     options=_mesh1d_options_with_inner_field(options,field)
     saved_algorithm=m.meshing.algorithm_2d
     m.meshing.algorithm_2d=local_adaptation ? 1 : 7
@@ -2649,7 +2709,8 @@ end
 function _model_occ_metric_surface_mesh(m::GeoModel,tag::Int,
         caller::AbstractString;size_field=nothing,_mesh_input=nothing,
         _mesh1d_options=nothing,_mesh_node_high_water=nothing,
-        _mesh_element_high_water=UInt64(0),_boundary_regrade::Bool=true)
+        _mesh_element_high_water=UInt64(0),_boundary_regrade::Bool=true,
+        _constrained_chart::Bool=false)
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
     raw=options.inner_field===nothing ? size_field : options.inner_field
     geometry=get(m.surface_geometry,tag,nothing)
@@ -2662,20 +2723,22 @@ function _model_occ_metric_surface_mesh(m::GeoModel,tag::Int,
     return _occ_metric_surface_refine(m,tag,field,1.0,
         PIPELINE_DEFAULT_MAX_NODES,20_000_000,_mesh_input,options,
         _mesh_node_high_water,_mesh_element_high_water,caller;
-        allow_regrade=_boundary_regrade)
+        allow_regrade=_boundary_regrade,constrained_chart=_constrained_chart)
 end
 
 function _model_occ_meshadapt_surface_mesh(m::GeoModel,tag::Int,
         caller::AbstractString;size_field=nothing,_mesh_input=nothing,
         _mesh1d_options=nothing,_mesh_node_high_water=nothing,
-        _mesh_element_high_water=UInt64(0),_boundary_regrade::Bool=true)
+        _mesh_element_high_water=UInt64(0),_boundary_regrade::Bool=true,
+        _constrained_chart::Bool=false)
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
     field=_MetricIsotropicSize(_ModelAlgorithmBackgroundSize(m,2,tag,
         options,size_field,caller))
     product=_occ_metric_surface_refine(m,tag,field,1.0,
         PIPELINE_DEFAULT_MAX_NODES,20_000_000,_mesh_input,options,
         _mesh_node_high_water,_mesh_element_high_water,caller;
-        allow_regrade=_boundary_regrade,local_adaptation=true)
+        allow_regrade=_boundary_regrade,local_adaptation=true,
+        constrained_chart=_constrained_chart)
     return _metric_surface_bind_constructor(m,tag,product)
 end
 
