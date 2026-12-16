@@ -221,5 +221,17 @@ end
     @test G.num_cells(gridap_model(strip(1); identify_periodic=false)) == 2
 end
 
+@testset "A boundary name cannot reorder materials" begin
+    x = Float64[0 1 0 0 1; 0 0 1 0 1; 0 0 0 1 0]
+    tets = ElementBlock(4,[1 2; 2 5; 3 3; 4 4],[4,20])
+    surface = ElementBlock(2,reshape([2,5,3],3,1),[4])
+    names = Dict((2,4)=>"air",(3,4)=>"water",(3,20)=>"air")
+    labels = G.get_face_labeling(gridap_model(MixedMesh(x,[surface,tets];physical_names=names)))
+    @test labels.tag_to_name == ["water","air"]
+    @test G.get_face_mask(labels,"air",3) == [false,true]
+    @test G.get_face_mask(labels,"water",3) == [true,false]
+    @test count(G.get_face_mask(labels,"air",2)) > 0
+end
+
 include("gridap_geometry_checks.jl")
 end
