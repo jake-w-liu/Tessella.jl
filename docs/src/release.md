@@ -9,6 +9,7 @@ without a Gmsh, Netgen or MMG executable or library.
 | If you need to… | Use | Constraint |
 | --- | --- | --- |
 | Adapt an existing simplicial mesh to a scalar field | [GEO `AdaptMesh`](reference/cli_controls.md) | Coplanar linear triangles or linear tetrahedra. Set `meshAll` to zero |
+| Split orthogonal solids with sheets, lines and points | [GEO `BooleanFragments`](reference/cli_controls.md) | Use a standalone operation with both `Delete` flags and select the results by location |
 | Preserve a point or curve inside a curved patch | [OCC surface recombination](reference/occ_surface_recombination.md) | Full-quad modes 2 and 3 require a bounded nonperiodic B-spline or Bézier chart |
 | Advance a front from a triangulated boundary | [Volume algorithm 4](reference/frontal_volume.md) | Uses a conforming tetrahedral fill and scalar target sizes |
 | Adapt a volume while retaining surface triangles | [Volume algorithm 7](reference/metric_volume.md) | Scalar and anisotropic metrics guide local operations on interior tetrahedra |
@@ -24,11 +25,21 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 
 - Repeated adaptation replaces the old elements in the session and retains
   the tags of surviving nodes and unchanged cells. Coarsening protects
-  boundaries, embedded vertices and material interfaces.
-- MSH 2.2 element data now follows the emitted element number, including
+  boundaries, embedded vertices and material interfaces. If rounding a
+  midpoint would reverse a triangle, best-effort refinement leaves that
+  edge unresolved. Strict refinement reports the failure.
+- Plane boundaries can meet at a declared CAD point. Tessella checks the
+  number of incident triangle fans against the boundary loops. A standalone
+  mesh without CAD information still requires a connected link at each
+  vertex. Boolean face classification now probes near each wire so small
+  through holes retain both annular end faces.
+- MSH 2.2 export preserves elementary owners and overlapping memberships
+  from MSH 4, MED and CGNS entity tables even on nonperiodic meshes.
+  Element data now follows the emitted element number, including
   preserved sparse IDs. For a cell emitted once per physical group, its
   original data row refers to the first copy. Use MSH 4.1 for a single
-  cell with all of its memberships.
+  cell with all of its memberships. Direct exports from MED, CGNS and
+  MSH 4.1 retain elementary ownership in MSH 2.2 even without periodic links.
 - `API.open` and `API.merge` both inspect the header for unknown extensions.
   A renamed MSH or POS file can therefore select a different reader than
   in 0.2.

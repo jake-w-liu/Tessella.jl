@@ -29,7 +29,15 @@ end
             @test read(other,String)=="x=1;"
             @test read(mesh,String)=="old output"
         end
+        # A later input aliases an earlier output. Reject the batch before
+        # truncating the log or executing the first script.
+        write(geo,"Point(1)={0,0,0,1}; Mesh 0;")
+        hardlink(other,geo*"_new")
         log=joinpath(dir,"normal.log")
+        @test_throws ArgumentError Tessella.CLI.main(["-log",log,"-convert",geo,other])
+        @test !ispath(log)
+        @test read(geo*"_new",String)=="x=1;"
+        @test read(other,String)=="x=1;"
         write(geo,"Printf(\"probe\");")
         @test Tessella.CLI.main(["-log",log,geo])==geo
         @test occursin("probe",read(log,String))
@@ -51,6 +59,23 @@ end
         write(geo,"Mesh 0; Exit;")
         Tessella.CLI.main(["-convert",geo])
         @test !isfile(geo*"_new")
+        next=joinpath(dir,"next.geo")
+        line="Point(1)={0,0,0,1}; Point(2)={1,0,0,1}; Line(1)={1,2}; Mesh 1;"
+        write(next,line)
+        write(geo,line*" Exit;")
+        @test Tessella.CLI.main(["-convert",geo,next])==geo
+        @test !isfile(next*"_new")
+        for (flags,suffix) in ((["-save"],".msh"),(["-1","-combine"],".msh"),
+                               (["-0","-combine"],".geo_unrolled"),(["-1","-format","vtk"],".vtk"))
+            target=joinpath(dir,"session"*suffix)
+            write(target,"prior")
+            @test Tessella.CLI.main([geo;flags;"-o";target])==geo
+            @test read(target,String)=="prior"
+            @test Tessella.gmsh.isInitialized()==0
+        end
+        write(geo,"Exit 0;")
+        @test Tessella.CLI.main([next,"-merge",geo,"-save","-o",output])==geo
+        @test read(output,String)=="prior"
         write(geo,"Exit 2;")
         @test_throws ArgumentError Tessella.CLI.main([geo,"-3","-o",output])
         @test read(output,String)=="prior"

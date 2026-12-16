@@ -7689,9 +7689,9 @@ end
 
 function _v2_explicit_entities(m::MixedMesh)
     m.elementary_entities!==nothing && return m.elementary_entities
-    !isempty(m.periodic_links) && m.entity_data!==nothing &&
-        return m.entity_data.block_entities
-    return nothing
+    # MSH4, MED and CGNS imports can carry ownership only in the entity
+    # table. Its physical memberships apply even without periodic links.
+    return m.entity_data===nothing ? nothing : m.entity_data.block_entities
 end
 
 @inline function _v2_cell_entity(m::MixedMesh,ids,block_index::Int,cell::Int)
@@ -7770,7 +7770,7 @@ function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved,
     _emit_preserved!(io,preserved,3)
     (;nel,explicit,copies,order,write_tags)=layout
     println(io,"\$Elements"); println(io,nel)
-    ids=_v2_entity_ids(m)
+    ids=explicit===nothing ? _v2_entity_ids(m) : nothing
     out=_AsciiOut(io); last_key=(-1,Int32(-1)); last_id=Int32(0)
     @inbounds for ref in order
         b=m.blocks[ref.block]; j=ref.cell; physical=b.tags[j]
@@ -7924,7 +7924,7 @@ function _write_mixed_v2_binary(io,m::MixedMesh,names,gmsh_compatible::Bool,pres
     _emit_preserved!(io,preserved,3)
     (;nel,explicit,copies,order,write_tags)=layout
     println(io,"\$Elements"); println(io,nel)
-    ids=_v2_entity_ids(m)
+    ids=explicit===nothing ? _v2_entity_ids(m) : nothing
     if copies!==nothing || split!==nothing
         return _write_mixed_v2_binary_runs(io,m,order,explicit,copies,preserved,
                                            write_tags,split)

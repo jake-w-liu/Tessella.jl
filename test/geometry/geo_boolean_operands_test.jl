@@ -9,7 +9,7 @@
 # OpenCASCADE factory gate upstream, so resolution happens even under
 # built-in. Typed OCC solids and mixed-dimensional operations use the
 # same native kernel as `model.occ.*`. Operand dims the bounded kernel cannot
-# map (0/1) surface the endpoint's own message plus the recoverable
+# map outside orthogonal arrangements surface a diagnostic plus the recoverable
 # `Could not apply boolean operator`, and the statement stream continues.
 
 using Test
@@ -313,4 +313,77 @@ end
     @test haskey(ex.model.points,7)
     @test "Boolean operators only available with OpenCASCADE " *
           "geometry kernel" in ex.errors
+end
+
+@testset "orthogonal fragments split a through line on a shared sheet" begin
+    source="""
+    SetFactory("OpenCASCADE");
+    Mesh.MeshSizeMin=0.23; Mesh.MeshSizeMax=0.3;
+    Box(1)={0,0,0,1,1,1};
+    Rectangle(7)={0,0,0.5,1,1};
+    Point(50)={0.5,0.5,0};
+    Point(51)={0.5,0.5,1};
+    Line(55)={50,51};
+    BooleanFragments{Volume{1};Delete;}{Surface{7};Curve{55};Point{50,51};Delete;}
+    regions[]=Volume In BoundingBox{-0.01,-0.01,-0.01,1.01,1.01,1.01};
+    wall[]=Surface In BoundingBox{-0.01,-0.01,0.49,1.01,1.01,0.51};
+    probe[]=Curve In BoundingBox{0.49,0.49,-0.01,0.51,0.51,1.01};
+    Physical Volume("air",11)={regions[]};
+    Physical Surface("wall",12)={wall[]};
+    Physical Curve("line",13)={probe[]};
+    Physical Point("pin",14)={51};
+    """
+    mktempdir() do dir
+        geo=joinpath(dir,"through.geo")
+        file=joinpath(dir,"through.msh")
+        write(geo,source)
+        Tessella.CLI.main(["-3",geo,"-format","msh2","-o",file])
+        mesh=read_mixed_msh(file)
+        @test validate(mesh).ok
+        @test mesh.physical_names==Dict((0,14)=>"pin",(1,13)=>"line",
+                                         (2,12)=>"wall",(3,11)=>"air")
+        pins,wire,wall,air=(only(b for b in mesh.blocks if b.msh==t) for t in (15,1,2,4))
+        @test mesh.coords[:,only(pins.nodes)]==[0.5,0.5,1.0]
+        @test all(==(13),wire.tags) && all(==(12),wall.tags) && all(==(11),air.tags)
+        @test all(==(0.5),mesh.coords[3,wall.nodes])
+        @test all(==(0.5),mesh.coords[1:2,vec(wire.nodes)])
+        @test sum(abs(mesh.coords[3,a]-mesh.coords[3,b]) for (a,b) in eachcol(wire.nodes))≈1
+        triangles=Set(Tuple(sort(q)) for q in eachcol(wall.nodes))
+        @test length(triangles)==length(wall.tags)
+        hits=Dict(t=>0 for t in triangles)
+        edges=Set{Tuple{Int32,Int32}}()
+        for tet in eachcol(air.nodes)
+            a,b,c,d=sort(tet)
+            for face in ((a,b,c),(a,b,d),(a,c,d),(b,c,d))
+                face in triangles && (hits[face]+=1)
+            end
+            for edge in ((a,b),(a,c),(a,d),(b,c),(b,d),(c,d))
+                push!(edges,edge)
+            end
+        end
+        @test all(==(2),values(hits))
+        @test all(e->minmax(e...) in edges,eachcol(wire.nodes))
+        shared=intersect(Set(wire.nodes),Set(wall.nodes))
+        @test mesh.coords[:,only(shared)]==[0.5,0.5,0.5]
+    end
+end
+
+@testset "coaxial square bore retains both annular end faces" begin
+    # A 1 mm absolute probe on the end face of a 2.5 mm tube crosses
+    # the outer wall and lands inside the bore.
+    for u in (1.0, 1e-3, 1e-4)
+        ex=_execute_geo_source("""
+            SetFactory("OpenCASCADE");
+            u=$u;
+            Box(1)={4.25*u,-1.25*u,-10.5*u,2.5*u,2.5*u,10.5*u};
+            Box(2)={5*u,-0.5*u,-10.5*u,u,u,10.5*u};
+            BooleanDifference(3)={Volume{1};Delete;}{Volume{2};Delete;};
+            v=Mass Volume{3};
+            c()=CenterOfMass Volume{3};
+            """)
+        @test isempty(ex.errors)
+        @test ex.values["v"]≈(2.5^2-1)*10.5*u^3 rtol=1e-10
+        @test ex.lists["c"]≈u.*[5.5,0.0,-5.25] rtol=1e-10
+        @test count(loops->length(loops)==2,values(ex.model.surfaces))==2
+    end
 end

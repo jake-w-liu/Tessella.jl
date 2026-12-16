@@ -131,6 +131,18 @@ end
             m = reader(file)
             @test m.physical_names==Dict((1,7)=>"wire",(1,11)=>"feed")
             @test sort(m.entity_data.entities[(1,7)].physical_tags)==[7,11]
+            for binary in (false,true)
+                v2 = joinpath(dir,"wire-$kind-$binary.msh")
+                write_mixed_msh(v2,m;version=2.2,binary)
+                back = read_mixed_msh(v2)
+                wire = only(b for b in m.blocks if b.msh==1)
+                restored,owners = only((b,tags) for (b,tags) in
+                    zip(back.blocks,back.elementary_entities) if b.msh==1)
+                n = length(wire.tags)
+                @test restored.tags==repeat([7,11],n)
+                @test owners==fill(7,2n)
+                @test restored.nodes==repeat(wire.nodes;inner=(1,2))
+            end
             merge = joinpath(dir,"merge.geo")
             write(merge,"Merge \"unit.$kind\"; Save \"unit.msh4\";")
             Tessella.CLI.main([merge])

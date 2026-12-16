@@ -2691,6 +2691,7 @@ end
 function _merge_entity_meshes(parts,caller::AbstractString;
                               require_positive_tets::Bool=true,
                               tet_topology_certified::Bool=false,
+                              surface_model=nothing,
                               node_entities=nothing,node_identities=nothing,cell_identities=nothing)
     any(part->part[2] isa MixedMesh,parts) &&
         return _merge_mixed_entity_meshes(parts,caller;node_entities,node_identities,cell_identities)
@@ -2804,6 +2805,16 @@ function _merge_entity_meshes(parts,caller::AbstractString;
     # Flat tetrahedra stay: Gmsh emits them for a sweep in its source's plane.
     diag=validate(merged;require_positive_tets=require_positive_tets,allow_flat_tets=true,
                   tri_owners=tri_owners,require_tet_topology=volume_parts<=1 && !tet_topology_certified)
+    if !diag.ok && volume_parts==0 && surface_model!==nothing && node_entities!==nothing
+        # Resolve CAD point contacts in each surface's own vertex numbering
+        # before checking the merged, entity-local links.
+        fans=Dict{Tuple{Int32,Int32},Int}()
+        for (part,(tag,mesh)) in enumerate(parts)
+            ntris(mesh)==0 && continue
+            Model._model_boundary_fans!(fans,surface_model,tag,node_entities[part],part,remaps[part])
+        end
+        isempty(fans) || (diag=validate(merged;tri_owners,_tri_boundary_fans=fans))
+    end
     diag.ok || throw(ErrorException(
         "$caller: merged mesh is invalid — "*join(diag.messages,"; ")))
     if volume_parts>1

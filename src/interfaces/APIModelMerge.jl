@@ -246,6 +246,11 @@ Failed preparation leaves the current model, options and views unchanged.
 External GEO actions such as `Save` or `System` cannot be rolled back.
 """
 function merge(filename::AbstractString)
+    _merge_with_exit(filename)
+    return nothing
+end
+
+function _merge_with_exit(filename::AbstractString)
     path=_model_import_filename(filename,"API.merge")
     return lock(STATE_LOCK) do
         extension=_model_import_kind(path)
@@ -257,6 +262,6 @@ function merge(filename::AbstractString)
         plan=_model_merge_prepare(path,extension)
         _model_import_publish!(plan;legacy=true)
         _model_import_msh2_partitions!()
-        return nothing
+        return hasproperty(plan.result,:exit_code) ? plan.result.exit_code : nothing
     end
 end

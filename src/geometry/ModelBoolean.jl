@@ -4448,7 +4448,14 @@ function _brep_cycle_sample(arcs,cycle,area,tol,caller)
         l<eps() && continue
         s=area>0 ? 1.0 : -1.0
         left=(s*-d[2]/l,s*d[1]/l)
-        for scale in (1e-3,1e-4,1e-5,1e-6,1e-7)
+        # Classify the face immediately adjacent to the wire. An absolute
+        # 1e-3 step can cross into a nested wire and assign a hole to its
+        # own reverse traversal. Start near this arc, clear of the ray
+        # tolerance and coordinate roundoff, then try larger displacements
+        # when the near-edge parity test is ambiguous.
+        step=max(8tol,16eps(max(abs(uv[1]),abs(uv[2]))))
+        span=l*abs(ar.t1-ar.t0)
+        for scale in (step,step*4,1e-5*span,1e-4*span,1e-3*span,1e-2*span)
             cand=(uv[1]+left[1]*scale,uv[2]+left[2]*scale)
             ins=_brep_cycle_inside(arcs,cycle,cand,tol)
             ins && return cand

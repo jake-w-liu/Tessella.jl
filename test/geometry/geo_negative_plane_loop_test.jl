@@ -50,4 +50,75 @@ end
     @test (transfinite.up, transfinite.down) == (0, 8) # Gmsh 4.15.2: 8 facing -z
 end
 
+@testset "Plane boundaries meeting at a declared point" begin
+    # Two diamond-shaped holes meet at Point[5]. The two paths in its
+    # triangle link are required by these four incident boundary curves.
+    mktempdir() do dir
+        source=joinpath(dir,"touching.geo")
+        write(source,"""
+            Point(1)={0,0,0,1}; Point(2)={6,0,0,1};
+            Point(3)={6,4,0,1}; Point(4)={0,4,0,1};
+            Point(5)={3,2,0,1}; Point(6)={2,3,0,1};
+            Point(7)={1,2,0,1}; Point(8)={2,1,0,1};
+            Point(9)={4,1,0,1}; Point(10)={5,2,0,1}; Point(11)={4,3,0,1};
+            Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+            Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+            Line(9)={5,9}; Line(10)={9,10}; Line(11)={10,11}; Line(12)={11,5};
+            Curve Loop(1)={1,2,3,4}; Curve Loop(2)={5,6,7,8};
+            Curve Loop(3)={9,10,11,12}; Plane Surface(1)={1,2,3};
+            Physical Surface("sheet", 17)={1}; Mesh.Algorithm = 3;
+            """)
+        model=execute_geo(source).model
+        sheet=mesh_model_surface(model,1)
+        @test !validate(sheet).ok
+        projected=Tessella.Model.model_to_mixed(model,sheet,1)
+        @test validate(projected).ok
+        @test projected.physical_names[(2,17)]=="sheet"
+        # The same geometry can be encoded as a single closed walk with
+        # two visits to Point[5], as in a planar conductor cutout.
+        walk=joinpath(dir,"walk.geo")
+        write(walk,replace(read(source,String),
+            "Curve Loop(2)={5,6,7,8};"=>"Curve Loop(2)={5,6,7,8,9,10,11,12};",
+            "Curve Loop(3)={9,10,11,12}; Plane Surface(1)={1,2,3};"=>"Plane Surface(1)={1,2};"))
+        other=execute_geo(walk).model
+        @test Tessella.Model._model_boundary_fan_counts(other,1)==Dict(5=>2)
+        patch=mesh_model_surface(other,1)
+        @test validate(Tessella.Model.model_to_mixed(other,patch,1)).ok
+        simple=joinpath(dir,"simple.geo")
+        write(simple,replace(read(source,String),"Plane Surface(1)={1,2,3};"=>"Plane Surface(1)={1};"))
+        @test_throws ArgumentError Tessella.Model.model_to_mixed(execute_geo(simple).model,sheet,1)
+        A=Tessella.API
+        A.initialize()
+        try
+            A.open(source)
+            A.mesh.generate(2)
+            tags,xyz,_=A.mesh.get_nodes()
+            positions=Dict(tag=>(xyz[3i-2],xyz[3i-1]) for (i,tag) in enumerate(tags))
+            @test count(==((3.,2.)),values(positions))==1
+            types,_,cells=A.mesh.get_elements(2,1)
+            @test types==[2]
+            area=0.
+            for (a,b,c) in eachcol(reshape(only(cells),3,:))
+                x,y=positions[a]
+                u,v=positions[b]
+                r,s=positions[c]
+                area+=abs((u-x)*(s-y)-(v-y)*(r-x))/2
+            end
+            @test area≈20.0 rtol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+    # A disconnected link is still invalid without precise CAD ownership.
+    tris=Int32[1 1; 2 4; 3 5]
+    plain=Mesh([0. 1 0 -1 0;0 0 1 0 -1;0 0 0 0 0];tris)
+    @test !validate(plain).ok
+    fans=Dict((Int32(0),Int32(1))=>2)
+    @test validate(plain;_tri_boundary_fans=fans).ok
+    @test !validate(plain;_tri_boundary_fans=Dict((Int32(0),Int32(1))=>3)).ok
+    # Two open paths and a hidden extra cycle still give four endpoints.
+    extra=hcat(tris,Int32[1 1 1;6 7 8;7 8 6])
+    @test !first(Tessella.MeshTypes._tri_topology(extra,nothing,fans))
+end
+
 end # module

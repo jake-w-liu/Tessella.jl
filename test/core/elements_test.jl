@@ -1675,6 +1675,9 @@ end
         reread=ElementsUnderTest.read_mixed_msh(converted)
         @test ElementsUnderTest.validate(reread).ok
         @test reread.entity_data.block_entities==[Int32[7,8]]
+        restored=joinpath(directory,"restored-v2-$binary.msh")
+        ElementsUnderTest.write_mixed_msh(restored,reread;version=2.2,binary)
+        @test ElementsUnderTest.read_mixed_msh(restored).elementary_entities==mesh.elementary_entities
         @test reread.entity_data.entities[(1,7)].physical_tags==Int32[7]
         @test reread.entity_data.entities[(1,8)].physical_tags==Int32[7]
         @test reread.physical_names==Dict((1,7)=>"wire")
@@ -4007,12 +4010,10 @@ end
     write(grouped_in,replace(v4_source,"9 0 0 0 1 1 0 0 0"=>
                                          "9 0 0 0 1 1 0 2 5 7 0"))
     grouped=ElementsUnderTest.read_mixed_msh(grouped_in)
-    projected=ElementsUnderTest.MixedMesh(grouped.coords,grouped.blocks;
-        entity_data=grouped.entity_data,elementary_entities=grouped.entity_data.block_entities,
-        data_sections=grouped.data_sections)
+    @test grouped.elementary_entities===nothing
     for binary in (false,true), preserve_numbering in (false,true)
         out=joinpath(directory,"grouped-$binary-$preserve_numbering.msh")
-        ElementsUnderTest.write_mixed_msh(out,projected;version=2.2,binary,preserve_numbering)
+        ElementsUnderTest.write_mixed_msh(out,grouped;version=2.2,binary,preserve_numbering)
         back=ElementsUnderTest.read_mixed_msh(out)
         records=preserve_numbering ? Int32[1,2] : Int32[1,3]
         @test only(back.blocks).tags==(preserve_numbering ? Int32[5,5] : Int32[5,7,5,7])

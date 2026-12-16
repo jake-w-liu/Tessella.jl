@@ -950,6 +950,42 @@ function _gmsh_free_surface_point_tags(source,m,tag,caller)
     return free
 end
 
+# A planar face can include a touching inner loop or a single loop that
+# visits the same CAD Point twice. Recover the exact number of boundary
+# fans from distinct incident Curves, never from the output triangles.
+# Embedded curves and merely coincident coordinates cannot grant a waiver.
+function _model_boundary_fan_counts(m::GeoModel,tag::Int)
+    degree=Dict{Int,Int}()
+    haskey(m.surfaces,tag) && _surface_type(m,tag)===:plane || return degree
+    for curve in _gmsh_native_surface_curves(m,tag)
+        for point in m.curves[curve]
+            degree[point]=get(degree,point,0)+1
+        end
+    end
+    return Dict(point=>d÷2 for (point,d) in degree if d>=4 && iseven(d))
+end
+
+function _model_boundary_fans!(fans,m::GeoModel,tag::Int,owners,part=0,remap=nothing)
+    counts=_model_boundary_fan_counts(m,tag)
+    isempty(counts) && return fans
+    for (row,(dim,point)) in enumerate(owners)
+        dim==0 || continue
+        count=get(counts,point,0)
+        count==0 && continue
+        v=remap===nothing ? row : remap[row]
+        fans[(Int32(part),Int32(v))]=count
+    end
+    return fans
+end
+
+function _model_validate_surface(m,tag,mesh,owners)
+    diagnostic=validate(mesh)
+    (diagnostic.ok || !(mesh isa Mesh) || owners===nothing) && return diagnostic
+    fans=_model_boundary_fans!(Dict{Tuple{Int32,Int32},Int}(),m,tag,owners)
+    isempty(fans) && return diagnostic
+    return validate(mesh;_tri_boundary_fans=fans)
+end
+
 function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
                                        high_water,caller;algorithm=3,size_field=nothing,
                                        element_high_water=UInt64(0),
@@ -1160,7 +1196,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
             quad_input!==nothing && quad_input.admitted ? physical[:,row] :
             _surface_metric_lift(frame,mesh.coords[1,row],mesh.coords[2,row])
     end
-    diagnostic=validate(mesh)
+    diagnostic=_model_validate_surface(m,tag,mesh,product.node_owners)
     diagnostic.ok || throw(ErrorException(
         "$caller: invalid native initial Surface[$tag] — "*join(diagnostic.messages,"; ")))
     return _ModelSurfaceProduction(mesh,product.node_tags,product.node_owners,
@@ -1422,7 +1458,7 @@ function _model_periodic_surface_production(m::GeoModel,
     end
     mesh=length(blocks)==1 && only(blocks).msh==2 ?
         Mesh(coords;tris=only(blocks).nodes) : MixedMesh(coords,blocks)
-    diagnostic=validate(mesh)
+    diagnostic=_model_validate_surface(m,slave,mesh,owners)
     diagnostic.ok || throw(ArgumentError(
         "$caller: actual periodic Surface[$slave] mesh is invalid — " *
         join(diagnostic.messages,"; ")))

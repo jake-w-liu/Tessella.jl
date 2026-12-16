@@ -679,6 +679,28 @@ function _convert_write_mesh(path::String,mesh)
     return path
 end
 
+# Protect every conversion input before writing any output. Compare existing
+# file identities as well as paths, since a later input may link to an
+# earlier destination. Build the index once for large conversion batches.
+function _check_conversion_outputs(paths,auxiliary)
+    names=Set{String}()
+    files=Set{Tuple{UInt64,UInt64}}()
+    key(path)=Sys.iswindows() ? lowercase(abspath(path)) : abspath(path)
+    for path in Iterators.flatten((paths,auxiliary))
+        push!(names,key(path))
+        st=stat(path)
+        ispath(st) && st.inode!=0 && push!(files,(st.device,st.inode))
+    end
+    for path in paths
+        out=path*"_new"
+        st=stat(out)
+        if key(out) in names || (ispath(st) && (st.device,st.inode) in files)
+            throw(ArgumentError("tessella: -convert output '$out' must not alias an input"))
+        end
+    end
+    return nothing
+end
+
 function _convert_file(path::String)
     isfile(path) || throw(ArgumentError(
         "tessella: -convert input file $path does not exist"))
@@ -898,12 +920,14 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             # inference — `collect` would query `return_types` on
             # `_convert_file`, forcing the `execute_geo` graph to infer.
             paths=[_path_argument(token,"-convert") for token in tokens[i+1:end]]
+            _check_conversion_outputs(paths,auxiliary_inputs)
             if log_path!==nothing
                 _prepare_cli_outputs(vcat(paths,auxiliary_inputs,paths.*"_new"),log_path,nothing)
             end
             destination=nothing
             for path in paths
                 destination=_convert_file(path)
+                destination==path && return path # successful GEO Exit
             end
             return something(destination)
         elseif a in ("-","-parse_and_exit")
@@ -2177,11 +2201,12 @@ function _session_main(files,preludes,numeric_options;
             file_marker==:new && API.model.add(index<length(files) ?
                 splitext(basename(files[index+1][1]))[1] : "newmodel")
             if index==1 || file_marker==:open
-                API.open(source)
+                status=API._open_with_exit(source)
                 source==file || API.model.set_file_name(file)
             else
-                API.merge(source)
+                status=API._merge_with_exit(source)
             end
+            status===0 && return file
         end
         remote=_reuse_session ? API._onelab_remote_current() : nothing
         remote===nothing || API._onelab_remote_model_info!(remote;path=API.model.get_file_name())
