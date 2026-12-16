@@ -2308,10 +2308,8 @@ function _session_main(files,preludes,numeric_options;
                 # runs.
                 parent=dirname(destination)
                 isempty(parent) && (parent=".")
-                tmp,tmpio=mktemp(parent;cleanup=false)
-                close(tmpio)
-                tmpname=tmp*output_format
-                try
+                mktempdir(parent) do staging
+                    tmpname=joinpath(staging,"mesh"*output_format)
                     if output_format in _MESH_OUTPUT_EXTENSIONS &&
                        save_flags_set
                         write_version=output_format in (".msh2",".msh22") ?
@@ -2329,9 +2327,7 @@ function _session_main(files,preludes,numeric_options;
                     else
                         API.write(tmpname)
                     end
-                    mv(tmpname,destination;force=true)
-                finally
-                    isfile(tmpname) && rm(tmpname;force=true)
+                    Base.rename(tmpname,destination)
                 end
             elseif part_split===true && part!==nothing
                 _write_partition_files(destination;version,binary,
@@ -2344,10 +2340,8 @@ function _session_main(files,preludes,numeric_options;
                 API.option("Mesh.MshFileVersion",write_version)
                 parent=dirname(destination)
                 isempty(parent) && (parent=".")
-                tmp,tmpio=mktemp(parent;cleanup=false)
-                close(tmpio)
-                tmpmsh=tmp*".msh"
-                try
+                mktempdir(parent) do staging
+                    tmpmsh=joinpath(staging,"mesh.msh")
                     API.write(tmpmsh)
                     source=lock(API.STATE_LOCK) do
                         API.LAST_MESH[]
@@ -2357,9 +2351,7 @@ function _session_main(files,preludes,numeric_options;
                         save_parametric=save_parametric,
                         save_topology=save_topology,
                         source=source)
-                    mv(tmpmsh,destination;force=true)
-                finally
-                    isfile(tmpmsh) && rm(tmpmsh;force=true)
+                    Base.rename(tmpmsh,destination)
                 end
             else
                 API.write(destination)
