@@ -3,13 +3,14 @@
 Tessella is a Julia-native mesh generator with exact geometric predicates,
 conforming boundary recovery, CAD modeling, and explicit failure diagnostics.
 Production meshing runs in Julia without an external mesher or CAD executable.
-Julia 1.12 and later are accepted; CI tests Julia 1.12 and 1.13.
+Tessella requires Julia 1.12 or later. CI covers Julia 1.12 and 1.13.
 
 Tessella follows Gmsh 4.15.2 conventions, with support varying by geometry and
 operation. The [feature reference](docs/src/reference/index.md) describes supported
-contexts and limitations; complete Gmsh parity is not guaranteed.
+contexts and limits. Algorithms can differ in element numbering and connectivity.
 
-[Documentation](https://jake-w-liu.github.io/Tessella.jl/dev/) ·
+[Stable manual](https://jake-w-liu.github.io/Tessella.jl/stable/) ·
+[Development manual](https://jake-w-liu.github.io/Tessella.jl/dev/) ·
 [CI and coverage reports](https://github.com/jake-w-liu/Tessella.jl/actions/workflows/ci.yml) ·
 [Gmsh benchmark and reproducible results](benchmark/README.md)
 
@@ -50,6 +51,20 @@ structured grids, recombination, high-order elements, size fields, periodic
 and embedded constraints, partitions, and STEP/IGES geometry. Unsupported
 contexts return explicit errors. See the [feature reference](docs/src/reference/index.md)
 for API examples and supported domains.
+
+## Choose a meshing workflow
+
+- Refine or coarsen a triangular or tetrahedral mesh around an interface
+  with [GEO `AdaptMesh`](docs/src/reference/cli_controls.md#adapting-a-mesh-in-geo).
+- Preserve embedded curves and points while
+  [recombining a curved face](docs/src/reference/occ_surface_recombination.md).
+- Use [advancing-front generation](docs/src/reference/frontal_volume.md)
+  or [metric adaptation](docs/src/reference/metric_volume.md) for volumes
+  bounded by triangles. Both algorithms run in Julia.
+- Load HDF5.jl for [MED and CGNS exchange](docs/src/reference/hierarchical_meshes.md).
+  The default mesher needs neither HDF5 nor a native mesh format library.
+
+See the [0.3 release guide](docs/src/release.md) for compatibility details.
 
 ## Use a mesh in Gridap
 

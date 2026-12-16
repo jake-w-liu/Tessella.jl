@@ -20,6 +20,12 @@ Use the test relevant to a change before running the full suite. Changes to
 numerical code should also run with normal optimization, since compiler mode
 can affect floating-point behavior and allocation measurements.
 
+The [mesh exchange guide](reference/hierarchical_meshes.md) explains how to
+enable the optional HDF5 extension. Changes to either optional extension
+should also pass its isolated tests on both supported Julia versions.
+When changing an element layout, compare a file against an independent
+reader to catch errors that cancel out during a round trip.
+
 ## Build the documentation
 
 ```sh
@@ -29,5 +35,6 @@ julia --project=docs docs/make.jl
 
 Open `docs/build/index.html`. The build includes source docstrings and checks
 missing docstrings and unresolved cross-references. CI publishes documentation
-from `main` to the site's `dev` version. Keep usage examples and supported-input
+from `main` to the site's `dev` version. Version tags publish the
+release manual and advance `stable`. Keep usage examples and supported-input
 limits in the feature reference alongside the affected API docstrings.
