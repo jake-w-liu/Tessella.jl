@@ -166,7 +166,6 @@ end
 # mixed entries, without clamping negative function values.
 using ..SizeField: _MEProgram
 const _AdaptScalar=Union{_AdaptPlane,_AdaptSphere,_MEProgram}
-const _AdaptSym=NTuple{6,Float64}
 const _AdaptFrame=NTuple{3,_AdaptPoint}
 
 @inline _adapt_jet(f::_AdaptPlane,p,h)=
@@ -181,8 +180,19 @@ function _adapt_jet(f::_AdaptSphere,p,h)
     return s*r-f.radius,s.*n,(s/r).*(1-x*x,1-y*y,1-z*z,-x*y,-x*z,-y*z)
 end
 
+function _adapt_math_value(f,p)
+    v=try
+        eval_matheval(f,p...,())
+    catch err
+        err isa Union{ArgumentError,DomainError,DivideError,OverflowError} || rethrow()
+        throw(ArgumentError("AdaptMesh: invalid MathEval value at $p: $(sprint(showerror,err))"))
+    end
+    isfinite(v) || throw(ArgumentError("AdaptMesh: nonfinite MathEval value at $p"))
+    return v
+end
+
 function _adapt_jet(f::_MEProgram,p,h)
-    value(q)=eval_matheval(f,q...,())
+    value(q)=_adapt_math_value(f,q)
     v=value(p)
     step=ntuple(i->max(h,8*eps(p[i])),3)
     shift(q,i,s)=Base.setindex(q,q[i]+s*step[i],i)

@@ -5325,11 +5325,75 @@ function _higher_classification_from_data(mesh,caller)
     return _classification_with_public_tags(class,_cache_public_tags(mesh;authority,caller))
 end
 
+# AdaptMesh keeps surviving coordinates and entity ownership. Recover the
+# corresponding public identities, and never reuse the UID of a deleted node
+# or element for a newly created one. Only first-order simplices are admitted.
+function _higher_adapted_cache(previous,coordinates,blocks,node_entities,
+                               block_owners,node_max,element_max,caller)
+    data=previous.mesh.entity_data
+    node_max=max(node_max,maximum(data.external_node_tags;init=UInt64(0)))
+    element_max=max(element_max,maximum((maximum(b;init=UInt64(0))
+        for b in data.external_element_tags);init=UInt64(0)))
+    rows=Dict{Tuple{Tuple{Int,Int32},NTuple{3,Float64}},Int32}()
+    for (i,row) in enumerate(previous.carrier_rows)
+        point=ntuple(k->previous.carrier.coords[k,i],3)
+        key=(data.node_entities[row],point)
+        haskey(rows,key) && throw(ArgumentError(
+            "$caller: coincident vertices on entity $(key[1]) have ambiguous identities"))
+        rows[key]=row
+    end
+    nodes=Vector{UInt64}(undef,length(node_entities))
+    parameters=Union{Nothing,NodeParameter}[nothing for _ in node_entities]
+    for i in eachindex(nodes)
+        point=ntuple(k->coordinates[k,i],3)
+        row=pop!(rows,(node_entities[i],point),Int32(0))
+        if row==0
+            node_max<typemax(UInt64) || throw(ArgumentError("$caller: exhausted node tags"))
+            nodes[i]=(node_max+=UInt64(1))
+        else
+            nodes[i]=data.external_node_tags[row]
+            parameters[i]=data.node_parametric[row]
+        end
+    end
+    # Ordered vertex identities distinguish a changed cell from one whose
+    # storage row moved during compaction. Pad to keep lookup keys concrete.
+    cell_key(b,owners,ids,i)=(Int(b.msh),owners[i],
+        ntuple(k->k<=size(b.nodes,1) ? ids[b.nodes[k,i]] : UInt64(0),4))
+    cells=Dict{Tuple{Int,Int32,NTuple{4,UInt64}},UInt64}()
+    for (b,owners,tags) in zip(previous.mesh.blocks,data.block_entities,data.external_element_tags)
+        for i in eachindex(tags)
+            cells[cell_key(b,owners,data.external_node_tags,i)]=tags[i]
+        end
+    end
+    elements=[Vector{UInt64}(undef,size(b.nodes,2)) for b in blocks]
+    for (b,owners,tags) in zip(blocks,block_owners,elements)
+        for i in eachindex(tags)
+            uid=pop!(cells,cell_key(b,owners,nodes,i),UInt64(0))
+            if uid==0
+                element_max<typemax(UInt64) || throw(ArgumentError("$caller: exhausted element tags"))
+                uid=(element_max+=UInt64(1))
+            end
+            tags[i]=uid
+        end
+    end
+    metadata=Elements._native_mixed_entity_data(data.entities;node_entities,
+        node_parametric=parameters,external_node_tags=nodes,
+        block_entities=block_owners,external_element_tags=elements)
+    return MixedMesh(coordinates,blocks;entity_data=metadata,elementary_entities=block_owners)
+end
+
 function _higher_authority_from_parts(m,merged,parts,remaps,node_owner,caller;
                                      node_max=UInt64(0),element_max=UInt64(0),
                                      producer_order=nothing,producer_parameters=nothing,
-                                     producer_coordinates=nothing)
+                                     producer_coordinates=nothing,adapted=false)
     length(parts)==length(remaps) || throw(ArgumentError("$caller: actual part rows do not align"))
+    if adapted
+        # This is a detached transaction. Ingesting the old records alongside
+        # the replacement would reinsert deleted cells and orphan vertices.
+        for (_,record) in Model._discrete_mesh_records_model(m)
+            _record_clear!(record)
+        end
+    end
     blocks=ElementBlock[];block_owners=Vector{Int32}[];owners=Dict{Int,Vector{Int32}}()
     entities=Tuple{Int,Int32}[]
     point_rows=Int32[];point_owners=Int32[];seen_points=Set{Tuple{Int,Int32}}()
@@ -5372,7 +5436,11 @@ function _higher_authority_from_parts(m,merged,parts,remaps,node_owner,caller;
                                 for row in 1:nnodes(merged)]
     primary=isempty(entities) ? (0,Int32(0)) : last(entities)
     class=_mixed_classification(cached,primary,entities,node_entities,boundaries,owners)
-    if producer_order!==nothing
+    if adapted
+        cached=_higher_adapted_cache(m.meshing.mesh_authority,coordinates,blocks,
+            node_entities,block_owners,node_max,element_max,caller)
+        class=_higher_classification_from_data(cached,caller)
+    elseif producer_order!==nothing
         # This is the completed native producer schedule supplied by GEO.
         # Merge storage order remains independent of these factory identities.
         for (_,record) in Model._discrete_mesh_records_model(m)
@@ -5913,7 +5981,8 @@ function _generate_higher_frontend_plan(m,cached,parts,remaps,node_owner,dimensi
             node_max=initial_max_node_tag,element_max=initial_max_element_tag,
             producer_order=get(kwargs,:producer_order,nothing),
             producer_parameters=get(kwargs,:producer_parameters,nothing),
-            producer_coordinates=get(kwargs,:producer_coordinates,nothing))
+            producer_coordinates=get(kwargs,:producer_coordinates,nothing),
+            adapted=get(kwargs,:adapted,false))
         if dimension==1 && get(kwargs,:producer_order,nothing)!==nothing
             return Base.inferencebarrier(_higher_bind_completed_dim01!)(source,authority,parts,caller;
                 initial_max_node_tag,initial_max_element_tag,renumber,save_all,

@@ -11391,7 +11391,7 @@ function _geo_exec_adapt_mesh!(m::GeoModel,context::_GeoNumericContext,caller,
     parts,remaps,node_owner=_geo_adapt_rebuild_parts(m,context,adapted,caller)
     working=_geo_mesh_working_model(m,context)
     plan=Model._model_mesh_generate_higher(working,adapted,parts,remaps,node_owner,
-        0,nothing,caller;operation=:bind_completed,
+        0,nothing,caller;operation=:bind_completed,adapted=true,
         initial_max_node_tag=context.mesh_node_max,
         initial_max_element_tag=context.mesh_element_max)
     cells=_geo_adapt_carrier_cells(plan.model.meshing.mesh_authority,adapted,caller)

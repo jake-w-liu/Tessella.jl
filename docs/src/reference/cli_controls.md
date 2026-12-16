@@ -118,11 +118,14 @@ for the opposite width, which defaults to the first width. Technique 6
 ignores the circle count. The target count in technique 2 sets the scale
 before size limits and conformity constraints, so actual counts can differ.
 
-Tessella refines coplanar triangles and adapts tetrahedra by splitting
-long edges, collapsing short interior edges and swapping poor-quality
-tetrahedra. Splitting also subdivides coincident lower-dimensional cells.
+Tessella adapts coplanar triangles and tetrahedra by splitting long
+edges and collapsing short interior edges. The volume pass also swaps
+poor-quality tetrahedra. Splitting subdivides coincident lower-dimensional cells.
+Coarsening preserves boundary nodes, embedded points and material interfaces.
 These native operations preserve entity ownership and physical groups.
 They use straight edges and do not reproduce BAMG or MMG connectivity.
+On repeated adaptation, surviving nodes and unchanged elements retain
+their tags. New tags start above the previous maximum for each kind.
 Use `meshAll = 0`. A nonzero value emits a warning and still adapts the
 current simplices, without regenerating all dimensions from CAD.
 
