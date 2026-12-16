@@ -754,7 +754,8 @@ _ModelSurfaceProduction(mesh,tags,owners,parameters,retained,high_water)=
     _ModelSurfaceProduction(mesh,tags,owners,parameters,retained,high_water,UInt64[],UInt64(0))
 
 function _gmsh_native_surface_export(T,inside,numbers,source::_ModelSurfaceSource,
-                                      frame,tag::Int,high_water;projected=false,trace=nothing)
+                                      frame,tag::Int,high_water;projected=false,trace=nothing,
+                                      initial=nothing)
     length(numbers)==T.nreal || throw(ArgumentError(
         "native Surface producer labels do not align with actual vertices"))
     used=falses(T.nreal)
@@ -777,8 +778,11 @@ function _gmsh_native_surface_export(T,inside,numbers,source::_ModelSurfaceSourc
             return priority[a]<priority[b]
         end)
     end
-    for triangle in order
-        nodes=Mesh2D._gmsh_surface_triangle_nodes(T,triangle,trace)
+    # Initial-only parametric faces publish the BDS order after the swaps,
+    # before a Delaunay queue has reordered the recovered triangles.
+    for (i,triangle) in enumerate(order)
+        nodes=initial===nothing ? Mesh2D._gmsh_surface_triangle_nodes(T,triangle,trace) :
+            initial[i][2]
         used[nodes[1]]=true;used[nodes[2]]=true;used[nodes[3]]=true
         push!(cells,nodes)
     end

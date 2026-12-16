@@ -45,7 +45,7 @@ using ..SizeField: AbstractField, AbstractSizeField, AbstractAnisoField,
 import ..SizeField: metric_at, field_value
 using ..Geometry: box_surface, cylinder_surface, sphere_surface, cone_surface
 using ..Mesh3D: tetrahedralize, mesh_boolean, recover_segment3, recover_triangle3,
-                refine_to_size, _refine_gmsh_delaunay3, _gmsh_optimize_tetrahedra,
+                refine_to_size, _refine_gmsh_delaunay3, _refine_frontal3, _gmsh_optimize_tetrahedra,
                 _netgen_optimize_tetrahedra, _netgen_optimize_region,
                 _gopt_gamma, _gopt_area, _gmsh3_native_center
 using ..Mesh3D: mesh_covers_segment3, mesh_covers_triangle3,
@@ -10519,13 +10519,11 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
     if !haskey(m.meshing.transfinite_surfaces,t) &&
             _model_occ_curved_surface(m,t)
         embeds=get(m.embeds,(2,t),NTuple{2,Int}[])
-        isempty(embeds) || throw(ArgumentError(
-            "$caller: embedded entities on curved Surface[$t] are not " *
-            "implemented"))
         recombine=_model_surface_recombined(m,t)
-        recombine && !(m.meshing.recombine_algo in (0,1)) && throw(ArgumentError(
-            "$caller: curved Surface[$t] supports Mesh.RecombinationAlgorithm " *
-            "0 (simple) and 1 (blossom), got $(m.meshing.recombine_algo)"))
+        fullquad=recombine && m.meshing.recombine_algo in (2,3)
+        recombine && !(m.meshing.recombine_algo in (0,1,2,3)) && throw(ArgumentError(
+            "$caller: Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo) " *
+            "is unsupported on curved Surface[$t]"))
         # Same admission `_model_volume_surface_mesh` applies: the parametric
         # kernel is the supported native producer for the Delaunay-family
         # policies 3/5/6 — AUTO resolves to MeshAdapt off-plane and the
@@ -10534,6 +10532,19 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         # selector, which `_model_occ_metric_surface_mesh` implements on the
         # face's own (u,v) chart.
         algorithm=_normal_surface_mesh_algorithm(m,t,caller;metric=true)
+        # A full-quad chart consumes a temporary half-resolution Curve mesh.
+        # Embedded constraints need the actual lower products even for a
+        # direct mesh_model_surface call. Neither may use the welded fallback.
+        if fullquad || !isempty(embeds)
+            _gmsh_native_occ_admitted(m,t,algorithm) || throw(ArgumentError(
+                "$caller: " * (fullquad ? "Mesh.RecombinationAlgorithm=$(m.meshing.recombine_algo)" :
+                "embedded entities") * " on curved Surface[$t] require a nonperiodic " *
+                "B-spline or Bezier patch with a boundary wire and Mesh.Algorithm 3, 5 or 6"))
+            production=_gmsh_native_occ_surface(m,t,options,_mesh_input,
+                _mesh_node_high_water,caller;algorithm,size_field,
+                element_high_water=_mesh_element_high_water)
+            return _finish_occ_surface(m,t,production,options,caller,_return_surface_production)
+        end
         if algorithm in (1,7)
             producer=algorithm==1 ? _model_occ_meshadapt_surface_mesh : _model_occ_metric_surface_mesh
             production=((Base.inferencebarrier(producer)(m,t,caller;
@@ -10568,7 +10579,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
             production===nothing ||
                 return _finish_occ_surface(m,t,production,options,caller,true)
         end
-        if _return_surface_production && _gmsh_native_occ_admitted(m,t,algorithm)
+        if _return_surface_production && algorithm!=3 && _gmsh_native_occ_admitted(m,t,algorithm)
             production=_gmsh_native_occ_surface(m,t,options,_mesh_input,
                 _mesh_node_high_water,caller;algorithm,size_field,
                 element_high_water=_mesh_element_high_water)
@@ -11737,10 +11748,10 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         end
         return mesh
     end
-    m.meshing.algorithm_3d in (1,3,9) || throw(ArgumentError(
+    m.meshing.algorithm_3d in (1,3,4,9) || throw(ArgumentError(
         "$caller: Mesh.Algorithm3D=$(m.meshing.algorithm_3d) is not " *
         "implemented for ordinary native Volume[$t]; supported: " *
-        "1 (Delaunay), 3 (initial only), 9 (RTREE hex-combining fill), 10 (HXT)"))
+        "1 (Delaunay), 3 (initial only), 4 (frontal), 9 (RTREE hex-combining fill), 10 (HXT)"))
     if !isempty(m.volumes[t]) && !_model_factory_volume_encoding(m,t)
         hybrid=_model_native_hybrid_volume_input(m,t,_mesh_input,caller)
         if hybrid!==nothing
@@ -11995,14 +12006,15 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
     # each of which certifies the face incidence of the cells it replaces.
     topology_certified=mesh===filled && m.meshing.algorithm_3d in (1,3,9)
     # Boundary/embedded recovery precedes insertion in meshGRegion. The
-    # Delaunay path now uses the actual normalized circumradius cavity
-    # criterion; Algorithm3 retains this recovered initial complex.
-    if m.meshing.algorithm_3d in (1,9) && !legacy_factory
+    # frontal path advances from the recovered faces, while the Delaunay
+    # path selects cells by normalized circumradius. Algorithm 3 retains
+    # the recovered initial complex.
+    if m.meshing.algorithm_3d==4 || (m.meshing.algorithm_3d in (1,9) && !legacy_factory)
         mode=_resolved_extend_from_boundary(m,3,t)
         receipt=_native_initial_births!==nothing &&
             _native_initial_births.cell_source===mesh ? _native_initial_births : nothing
-        refined=_refine_gmsh_delaunay3(mesh,
-            _ModelAlgorithmBackgroundSize(m,3,t,options,size_field,caller);
+        background=_ModelAlgorithmBackgroundSize(m,3,t,options,size_field,caller)
+        settings=(;
             extend_boundary=mode>0 || mode==-3,minimize_boundary=mode==2,
             embedded_sizes=_model_volume_embedded_sizes(
                 m,t,mesh,line_tags,options,caller),
@@ -12011,7 +12023,7 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             element_high_water=receipt===nothing ? nothing : receipt.element_high_water,
             node_numbers=receipt===nothing ? nothing : receipt.node_tags,
             node_high_water=receipt===nothing ? nothing : receipt.node_high_water,
-            native_storage_order=receipt!==nothing,return_numbers=receipt!==nothing,
+            return_numbers=receipt!==nothing,
             # The complete structural audit runs once, on the finished Region
             # below; here it would only repeat on an intermediate mesh. Nor is
             # the fill validated again when no recovery pass replaced it.
@@ -12019,6 +12031,9 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             model_face_sizes=receipt===nothing ? nothing :
                 _model_volume_model_face_sizes(m,t,mesh,receipt.node_tags,_mesh_input,
                     mode==2,caller))
+        refined=m.meshing.algorithm_3d==4 ?
+            _refine_frontal3(mesh,background;settings...) :
+            _refine_gmsh_delaunay3(mesh,background;settings...,native_storage_order=receipt!==nothing)
         if receipt===nothing
             mesh=refined
         else

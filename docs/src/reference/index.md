@@ -9,6 +9,7 @@ operation and geometry; each page states its limitations.
 | Area | References |
 | --- | --- |
 | Command line | [Controls](cli_controls.md), [pyramid option scope](geo_pyramid_option_scope.md) |
+| Meshing | [Curved OCC surfaces](occ_surface_recombination.md), [advancing-front tetrahedra](frontal_volume.md) |
 | Model files | [Import](model_import.md), [merge](model_merge.md), [export](model_export.md), [CAD imports](cad_mesh_imports.md) |
 | Tensor sizing | [Explicit Surface API](api_metric_surfaces.md), [ordinary Surfaces](metric_model_surfaces.md), [constant-metric boxes](constant_metric_boxes.md) |
 | Hybrid constraints | [Points](embedded_hybrid_points.md), [Curves](hybrid_embedded_curves.md), [Surfaces](hybrid_embedded_surfaces.md), [collections](hybrid_constraint_collections.md), [polygon sheets](hybrid_polygon_sheets.md) |

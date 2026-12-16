@@ -342,14 +342,123 @@ end
     @test validate(initial).ok
     @test any(block->block.msh==3,initial.blocks)
     @test _on_cylinder(initial,1.,0.,2.)
-    m.meshing.recombine_algo=2
-    err=_error(()->M.mesh_model_surface(m,lat))
-    @test err isa ArgumentError
-    @test occursin("Mesh.RecombinationAlgorithm",sprint(showerror,err))
-    # uv-space embedding is not implemented for the parametric kernel.
+    for mode in (2,3,4)
+        m.meshing.recombine_algo=mode
+        err=_error(()->M.mesh_model_surface(m,lat))
+        @test err isa ArgumentError
+        @test occursin("Mesh.RecombinationAlgorithm",sprint(showerror,err))
+    end
+    # The sector has periodic support even when the trim spans half a turn.
     m,lat=_sector()
     m.embeds[(2,lat)]=NTuple{2,Int}[(0,1)]
     err=_error(()->M.mesh_model_surface(m,lat))
     @test err isa ArgumentError
     @test occursin("embedded",sprint(showerror,err))
+end
+
+@testset "Nonperiodic OCC charts preserve real lower chains through recombination" begin
+    A=Tessella.API
+    # Gmsh 4.15.2, degree-one saddle. Counts include both the coarse
+    # recombination and the subdivision of its remaining triangles.
+    for (algorithm,mode,embedded,count) in (
+            (3,2,:none,32),(5,3,:none,64),(6,2,:none,98),(6,3,:none,92),
+            (6,2,:curve,100),(6,3,:curve,96),(5,1,:curve,0),(6,0,:point,0),
+            (3,-1,:curve,0),(6,3,:bezier,0),(5,2,:bezier,0))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.option("Mesh.Algorithm",algorithm)
+            occ=A.model.occ
+            f=if embedded===:bezier
+                control=[occ.add_point(x,y,.2*(x^2+y^2))
+                         for y in (-1.,0.,1.) for x in (-1.,0.,1.)]
+                occ.add_bezier_surface(control,3)
+            else
+                control=[occ.add_point(x,y,.1*x*y) for y in (-1.,1.) for x in (-1.,1.)]
+                occ.add_bspline_surface(control,2;degree_u=1,degree_v=1)
+            end
+            point=embedded in (:curve,:point) ? occ.add_point(-.5,.3,-.015) : 0
+            curve=embedded===:curve ? occ.add_line(point,occ.add_point(.4,.3,.012)) : 0
+            occ.synchronize()
+            curve!=0 && A.mesh.embed(1,[curve],2,f)
+            embedded===:point && A.mesh.embed(0,[point],2,f)
+            if mode>=0
+                A.option("Mesh.RecombinationAlgorithm",mode)
+                A.mesh.set_recombine(2,f)
+            end
+            reverse=embedded===:bezier
+            reverse && A.mesh.set_reverse(2,f,true)
+            reverse && mode==2 && A.option("Mesh.RecombineNodeRepositioning",0)
+            A.mesh.generate(1)
+            curves=A.model.get_entities(1)
+            lower=[A.mesh.get_nodes(d,t,true) for (d,t) in curves]
+            @test validate(A.mesh.generate(2)).ok
+            @test lower==[A.mesh.get_nodes(d,t,true) for (d,t) in curves]
+            types,tags,connectivity=A.mesh.get_elements(2,f)
+            @test !isempty(types) && allunique(vcat(tags...))
+            if mode in (2,3)
+                @test types==[3]
+                if count>0 && Sys.iswindows() && Sys.ARCH===:x86_64
+                    @test length(only(tags))==count
+                end
+            end
+            nodes,xyz,uv=A.mesh.get_nodes(2,f)
+            @test length(uv)==2length(nodes)
+            isempty(nodes) || @test A.model.get_value(2,f,uv)≈xyz atol=2e-12
+            alltags,allxyz,_=A.mesh.get_nodes()
+            @test allunique(alltags)
+            positions=Dict(tag=>Tuple(p) for (tag,p) in zip(alltags,eachcol(reshape(allxyz,3,:))))
+            edges=Dict{Tuple{UInt64,UInt64},Int}()
+            for (kind,flat) in zip(types,connectivity),cell in eachcol(reshape(flat,kind+1,:))
+                for i in eachindex(cell)
+                    a,b,c=ntuple(k->cell[mod1(i+k-1,length(cell))],3)
+                    edge=minmax(a,b)
+                    edges[edge]=get(edges,edge,0)+1
+                    p,q,r=positions[a],positions[b],positions[c]
+                    determinant=(q[1]-p[1])*(r[2]-p[2])-(q[2]-p[2])*(r[1]-p[1])
+                    @test reverse ? determinant<0 : determinant>0
+                end
+            end
+            @test maximum(values(edges))==2
+            @test length(unique(vcat(connectivity...)))-length(edges)+sum(length,tags)==1
+            if point!=0
+                @test only(A.mesh.get_nodes(0,point)[1]) in vcat(connectivity...)
+            end
+            for (d,t) in curves
+                lines=reshape(only(A.mesh.get_elements(d,t)[3]),2,:)
+                @test all(get(edges,minmax(line...),0)==(t==curve ? 2 : 1)
+                          for line in eachcol(lines))
+            end
+        finally
+            A.finalize()
+        end
+    end
+end
+
+@testset "Invalid OCC patch embedding leaves the previous lower mesh intact" begin
+    A=Tessella.API
+    for dim in 0:1
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            control=[occ.add_point(x,y,.1*x*y) for y in (-1.,1.) for x in (-1.,1.)]
+            f=occ.add_bspline_surface(control,2;degree_u=1,degree_v=1)
+            # The line's endpoints both lie on the saddle. Its midpoint
+            # does not, even when the 1D mesh consists of a single cell.
+            entity=dim==0 ? occ.add_point(0.,0.,1.) :
+                occ.add_line(occ.add_point(-.5,.3,-.015),occ.add_point(.4,-.3,-.012))
+            occ.synchronize()
+            A.mesh.embed(dim,[entity],2,f)
+            dim==1 && A.mesh.set_transfinite_curve(entity,2)
+            A.mesh.generate(1)
+            before=A.mesh.get_nodes()
+            err=_error(()->A.mesh.generate(2))
+            @test err isa ArgumentError && occursin("embedded",sprint(showerror,err))
+            @test before==A.mesh.get_nodes()
+            @test isempty(first(A.mesh.get_elements(2,f)))
+        finally
+            A.finalize()
+        end
+    end
 end
