@@ -7604,5 +7604,6 @@ include("Mesh3DNetgenOptimize.jl")
 include("Mesh3DMetricBox.jl")
 include("Mesh3DPrismaticFill.jl")
 include("AdaptMesh.jl")
+include("Mesh3DMetricAdapt.jl")
 
 end # module Mesh3D

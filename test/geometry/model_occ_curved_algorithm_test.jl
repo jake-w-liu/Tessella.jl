@@ -166,6 +166,11 @@ end
     @test M._model_mesh_volume(front,"frontal cylinder")≈M._model_mesh_volume(initial,"initial cylinder")
     model=_primitive_cylinder(6)
     model.meshing.algorithm_3d=7
+    adapted=M.mesh_model_volume(model,1)
+    @test MT.validate(adapted;require_positive_tets=true).ok
+    @test M._model_mesh_volume(adapted,"metric cylinder")≈M._model_mesh_volume(initial,"initial cylinder")
+    model=_primitive_cylinder(6)
+    model.meshing.algorithm_3d=99
     err=_error(()->M.mesh_model_volume(model,1))
     @test err isa ArgumentError
     @test occursin("not implemented",sprint(showerror,err))

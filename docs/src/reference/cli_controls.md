@@ -73,12 +73,14 @@ For an unstructured volume, select a method with `-algo` or assign
 | `del3d` | `1` | Generate a Delaunay mesh and refine it using the size field. This is the default. |
 | `initial3d` | `3` | Stop after the initial conforming fill. |
 | `front3d`, `netgen` | `4` | [Advance a triangular front](frontal_volume.md) into a conforming tetrahedral mesh. |
+| `mmg3d` | `7` | [Adapt tetrahedra to a metric](metric_volume.md) while holding the surface mesh fixed. |
 | `rtree3d` | `9` | Use Delaunay refinement with optional 3D recombination. |
 | `hxt` | `10` | Mesh regions connected by shared surfaces together using HXT. The boundary must be triangulated. |
 
 The advancing-front generator runs in Julia and can produce different
 connectivity from Netgen. The native Netgen optimizer operates on an
-existing mesh. The `mmg3d` selector (`7`) currently raises an error.
+existing mesh. The metric remesher also runs in Julia and can produce
+different meshes from MMG3D.
 
 ### Adapting a mesh in GEO
 
