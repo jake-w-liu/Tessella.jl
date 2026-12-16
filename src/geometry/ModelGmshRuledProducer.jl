@@ -130,7 +130,7 @@ _gmsh_chart_background(chart::_GmshOCCChart,m,tag,options,size_field,caller)=
         options,size_field,String(caller)))
 
 function _gmsh_native_occ_admitted(m::GeoModel,tag::Int,algorithm)
-    algorithm in (5,6) || return false
+    algorithm in (3,5,6) || return false
     geometry=get(m.surface_geometry,tag,nothing)
     (geometry!==nothing && hasproperty(geometry,:occ) &&
      geometry.occ in (:tensor_bspline,:tensor_bezier)) || return false
@@ -141,7 +141,6 @@ function _gmsh_native_occ_admitted(m::GeoModel,tag::Int,algorithm)
     haskey(m.periodic,(2,tag)) && return false
     any(pair->first(pair)[1]==2 && abs(Int(last(pair).master_entity))==tag,
         m.periodic) && return false
-    isempty(get(m.embeds,(2,tag),NTuple{2,Int}[])) || return false
     # A curve met twice is a seam.
     seen=Set{Int}()
     for loop in m.surfaces[tag],signed in m.loops[loop]
@@ -192,30 +191,84 @@ function _gmsh_native_ruled_surface_run(m::GeoModel,tag::Int,options,input,
         _periodic_positions)
 end
 
+# Projecting a point supplies plausible UVs even if it is off the surface.
+# Check both the retained lower vertices and each embedded CAD segment's
+# midpoint. A single straight line joining two points on a saddle need not
+# lie on the saddle, even when its two endpoints are the only mesh nodes.
+function _occ_chart_validate_embeds(m,chart,source,points,curves,lc,caller)
+    function check(row)
+        xyz=source.world[row]
+        _b3dist(chart.lift(source.x[row],source.y[row]),xyz)<=
+            max(_OCC_CONFUSION,128eps(maximum(abs,xyz))) || throw(ArgumentError(
+            "$caller: embedded node $(source.tags[row]) is off OCC Surface[$(chart.tag)]"))
+    end
+    for point in points
+        check(source.point_positions[point])
+    end
+    isempty(curves) && return nothing
+    bounds=Dict(curve=>_model_curve_param_bounds(m,curve,caller) for curve in curves)
+    for (a,b,curve) in source.segments
+        haskey(bounds,curve) || continue
+        check(a);check(b)
+        t0,t1=bounds[curve]
+        first=_gmsh_native_surface_forced_endpoint(source,m,a,curve,t0,t1,true)
+        last=_gmsh_native_surface_forced_endpoint(source,m,b,curve,t0,t1,false)
+        first!==nothing && last!==nothing || throw(ArgumentError(
+            "$caller: embedded Curve[$curve] lacks its endpoint parameters"))
+        t=0.5*(first+last)
+        uv=_occ_edge_reparam_on_face(m,chart.geometry,curve,t,1,lc,caller)
+        xyz=_gmsh_native_curve_sample(m,curve,t,caller)
+        _b3dist(chart.lift(uv...),xyz)<=max(_OCC_CONFUSION,128eps(maximum(abs,xyz))) ||
+            throw(ArgumentError(
+                "$caller: embedded Curve[$curve] leaves OCC Surface[$(chart.tag)]"))
+    end
+    return nothing
+end
+
 # The meshGenerator path on a parametric chart: `chart` gives `lift(u,v)`,
 # the first fundamental form `form(u,v)` and the source parameters.
 function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
                                     high_water,caller,algorithm,size_field,
                                     element_high_water,forced,_periodic_positions)
     authority,limit=_gmsh_native_surface_lower_input(m,options,input,high_water,caller)
+    fullquad=chart isa _GmshOCCChart && _model_surface_recombined(m,tag) &&
+        m.meshing.recombine_algo in (2,3)
+    quad_input=fullquad ? _gmsh_fullquad_input(m,tag,authority,
+        element_high_water,options,caller) : nothing
+    if quad_input!==nothing
+        quad_input.admitted || throw(ArgumentError(
+            "$caller: full-quad Surface[$tag] requires divisible Curve cells"))
+        authority=quad_input.authority
+        limit=max(limit,quad_input.node_high_water)
+        element_high_water=quad_input.element_high_water
+        options=_gmsh_fullquad_size_options(options)
+    end
     next_tag=Ref{UInt64}(limit)
     source=_gmsh_native_surface_source(m,tag,authority,chart,caller;
         ctx_lc=options.ctx_lc,forced,next_tag,_periodic_positions)
     limit=next_tag[]
     ground=chart.form
+    embedded_points,embedded_curves=_model_surface_embedding_tags(m,tag,caller)
+    if chart isa _GmshOCCChart && (!isempty(embedded_points) || !isempty(embedded_curves))
+        _occ_chart_validate_embeds(m,chart,source,embedded_points,embedded_curves,
+            Float64(options.ctx_lc),caller)
+    end
     T,inside,initial=_gmsh_native_ruled_initial(source,tag,ground)
     curve_chains=_gmsh_native_surface_curve_chains(source)
+    if quad_input!==nothing
+        curve_chains=_gmsh_fullquad_restored_chains(m,source,curve_chains,quad_input,caller)
+    end
     numbers=source.tags
     trace=nothing
-    if length(source.tags)!=3
-        embedded_points,_=_model_surface_embedding_tags(m,tag,caller)
+    if algorithm!=3 && length(source.tags)!=3
         sizes=_gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded_points)
         background=_gmsh_chart_background(chart,m,tag,options,size_field,caller)
         background_sizes=copy(sizes)
         model_vertices=Int32[]
         for point in embedded_points
             row=source.point_positions[point]
-            background_sizes[row]=background.background(source.world[row]...)
+            background_sizes[row]=chart isa _GmshOCCChart ?
+                background(source.x[row],source.y[row]) : background.background(source.world[row]...)
             push!(model_vertices,Int32(row))
         end
         extend=_resolved_extend_from_boundary(m,2,tag)
@@ -234,10 +287,15 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
         limit=insertion.vertex_high_water
     end
     product=_gmsh_native_surface_export(T,inside,numbers,source,chart,tag,limit;
-        projected=true,trace)
+        projected=true,trace,initial=algorithm==3 ? initial : nothing)
     if trace===nothing
-        # meshGenerator's three-vertex shortcut constructs one triangle.
+        # Initial-only builds the temporary and final BDS cells. The
+        # three-vertex shortcut constructs just one public triangle.
         cells=ntris(product.mesh)
+        temporary=length(source.tags)==3 ? 0 : cells
+        UInt64(temporary)+UInt64(cells)<=typemax(UInt64)-element_high_water ||
+            throw(ArgumentError("$caller: initial Surface element births exhaust UInt64 labels"))
+        element_high_water+=UInt64(temporary)
         births=UInt64[element_high_water+UInt64(column) for column in 1:cells]
         product=_ModelSurfaceProduction(product.mesh,product.node_tags,
             product.node_owners,product.node_parameters,product.retained_nodes,
@@ -255,21 +313,35 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
         product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,chart,caller)
         mesh=product.mesh
     end
-    reverse=get(m.meshing.reverse,(2,tag),false)
-    if chart isa _GmshRuledChart && ntris(mesh)>0
-        # Recovered BDS triangles wind clockwise in UV, while the
-        # three-vertex shortcut can wind counterclockwise. Built-in ruled
-        # surfaces follow du × dv. Orient the connected sheet before
-        # lifting so boundary layers grow along the declared normal.
-        uv(i)=(mesh.coords[1,i],mesh.coords[2,i])
-        a,b,c=mesh.tris[1,1],mesh.tris[2,1],mesh.tris[3,1]
-        reverse ⊻= orient2(uv(a),uv(b),uv(c))<0
+    if quad_input!==nothing
+        protected=_embedded_protected_edges(mesh,source.x,source.y,source.internals)
+        # meshGFace creates a face vertex at the chord midpoint with the
+        # averaged UV. The second relocation pass then evaluates the exact
+        # CAD position. Lifting before that pass changes its quality tests.
+        # If relocation is disabled, lift during subdivision instead.
+        relocate=!iszero(m.meshing.recombine_node_repositioning) &&
+            m.meshing.native_smoothing>0
+        product,physical=_gmsh_native_surface_fullquad(m,tag,product,physical,protected,
+            chart,quad_input,caller;point_lift=relocate ? nothing : chart.lift)
+        mesh=product.mesh
     end
-    if reverse
-        for i in axes(mesh.tris,2)
-            mesh.tris[2,i],mesh.tris[3,i]=mesh.tris[3,i],mesh.tris[2,i]
+    reverse=get(m.meshing.reverse,(2,tag),false)
+    cells=mesh isa Mesh ? mesh.tris : first(mesh.blocks).nodes
+    if !isempty(cells)
+        # Recovered BDS triangles wind clockwise in UV, while the
+        # three-vertex shortcut can wind counterclockwise. A single chart
+        # follows du × dv, negated by a reversed OCC face. Apply the user
+        # reversal independently of this constructor winding.
+        uv(i)=(mesh.coords[1,i],mesh.coords[2,i])
+        a,b,c=cells[1,1],cells[2,1],cells[3,1]
+        reverse ⊻= orient2(uv(a),uv(b),uv(c))<0
+        if chart isa _GmshOCCChart
+            reverse ⊻= get(chart.geometry,:reversed,false)
+            _model_clear_orientation_flip!(m,tag)
+            reverse && _model_record_orientation_flip!(m,tag)
         end
     end
+    reverse && (mesh=_reversed_surface_mesh(mesh,caller,tag))
     nnodes(mesh)==length(product.node_tags) || throw(ArgumentError(
         "$caller: Surface[$tag] postprocessing changed the actual producer node set"))
     for row in axes(mesh.coords,2)

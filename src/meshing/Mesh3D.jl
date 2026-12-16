@@ -286,8 +286,14 @@ end
     else
         length(T.alive)<typemax(Int32) ||
             throw(ArgumentError("Mesh3D: tetrahedron storage exceeds the Int32 indexing limit"))
-        push!(T.tv, Int32(a),Int32(b),Int32(c),Int32(d))
-        push!(T.tn, Int32(0),Int32(0),Int32(0),Int32(0))
+        # Julia's vararg push! copies a tuple through a LinearIndices
+        # membership check. That check can scan the entire growing array
+        # for every new cell, particularly in bounds-checked builds.
+        push!(T.tv, Int32(a)); push!(T.tv, Int32(b))
+        push!(T.tv, Int32(c)); push!(T.tv, Int32(d))
+        for _ in 1:4
+            push!(T.tn, Int32(0))
+        end
         push!(T.alive, true)
         t = Int32(length(T.alive)); _touch_vtet!(T, t, a, b, c, d)
         return t
@@ -7592,6 +7598,7 @@ function mesh_sized_conforming(surface::Mesh; hmax::Real, inset::Real=hmax,
 end
 
 include("Mesh3DGmshInsertion.jl")
+include("Mesh3DFrontal.jl")
 include("Mesh3DGmshOptimize.jl")
 include("Mesh3DNetgenOptimize.jl")
 include("Mesh3DMetricBox.jl")

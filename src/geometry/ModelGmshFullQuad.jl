@@ -72,11 +72,23 @@ function _gmsh_fullquad_input(m,tag,input,element_high_water,options,caller)
             ctx_lc=options.ctx_lc,chains=Dict{Int32,Vector{UInt64}}(),
             parameters=Dict{UInt64,Float64}(),node_high_water=UInt64(0))
     end
-    authority=deepcopy(input)
+    points,embedded=_model_surface_embedding_tags(m,tag,caller)
+    curves=vcat(embedded,_gmsh_native_surface_curves(m,tag))
+    # The coarse view replaces Curve products, never the original blocks or
+    # coordinate rows. Copy only this face's product bindings. Duplicating
+    # the accumulated mesh, its carrier and every previous face's constructor
+    # per patch makes the full-quad pass quadratic on multi-face models.
+    products=Dict{Tuple{Int,Int32},_ModelMeshProduct}()
+    for (dim,entities) in ((0,points),(1,curves)),entity in entities
+        owner=(dim,Int32(entity))
+        product=get(input.products,owner,nothing)
+        product===nothing || (products[owner]=product)
+    end
+    authority=_ModelMeshAuthority(input.mesh,products,Set(keys(products)),
+        input.private_rank,input.native_inputs,input.carrier,input.carrier_rows,
+        input.producer_rows,input.carrier_cells,input.surface_constructor_inputs)
     source=authority.mesh
     data=source.entity_data
-    _,embedded=_model_surface_embedding_tags(m,tag,caller)
-    curves=vcat(embedded,_gmsh_native_surface_curves(m,tag))
     high_water=UInt64(element_high_water)
     transported,high_water=_gmsh_fullquad_transport_lower!(m,tag,authority,high_water,options,caller)
     # The committed dim-1 write-back restores each consumed Curve's own
@@ -167,7 +179,7 @@ function _gmsh_fullquad_input(m,tag,input,element_high_water,options,caller)
                    data.external_node_tags[original.rows[cell[2]]]) for cell in cells)
         push!(records,(curve=curve,cells=cells,groups=groups,keys=keys,edges=edges,original=original))
     end
-    node_high_water=maximum(data.external_node_tags;init=UInt64(0))
+    node_high_water=_model_mesh_label_max(input)
     for record in records
         (;curve,cells,keys,edges,original)=record
         owner=(1,Int32(curve))
@@ -244,7 +256,8 @@ function _gmsh_fullquad_input(m,tag,input,element_high_water,options,caller)
             payload=_NativeFullQuadMiddle(data.external_node_tags[b],data.node_entities[b],
                 parameter,restored,point)
             middles[minmax(data.external_node_tags[a],data.external_node_tags[c])]=payload
-            source.coords[:,b].=point
+            # The temporary chord position belongs to the detached middle
+            # payload. Only endpoints a and c occur in the coarse Line.
             push!(coarse,(first,last))
             high_water<typemax(UInt64) || throw(ArgumentError(
                 "$caller: full-quad temporary Line constructors exhaust UInt64 labels"))

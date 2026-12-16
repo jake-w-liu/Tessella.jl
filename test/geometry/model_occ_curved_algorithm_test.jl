@@ -158,15 +158,17 @@ end
     m.meshing.algorithm_3d=9
     rtree=M.mesh_model_volume(m,1)
     @test MT.ntets(rtree)>0
-    # The Netgen optimizer is separate from the Frontal(4) generator.
-    # Neither that generator nor MMG3D(7) has a native producer.
-    for algorithm3d in (4,7)
-        model=_primitive_cylinder(6)
-        model.meshing.algorithm_3d=algorithm3d
-        err=_error(()->M.mesh_model_volume(model,1))
-        @test err isa ArgumentError
-        @test occursin("not implemented",sprint(showerror,err))
-    end
+    # The frontal generator is independent of Mesh.OptimizeNetgen.
+    m=_primitive_cylinder(6)
+    m.meshing.algorithm_3d=4
+    front=M.mesh_model_volume(m,1)
+    @test MT.validate(front;require_positive_tets=true).ok
+    @test M._model_mesh_volume(front,"frontal cylinder")≈M._model_mesh_volume(initial,"initial cylinder")
+    model=_primitive_cylinder(6)
+    model.meshing.algorithm_3d=7
+    err=_error(()->M.mesh_model_volume(model,1))
+    @test err isa ArgumentError
+    @test occursin("not implemented",sprint(showerror,err))
 end
 
 @testset "direct HXT consumes generated boundary and embedded entities" begin

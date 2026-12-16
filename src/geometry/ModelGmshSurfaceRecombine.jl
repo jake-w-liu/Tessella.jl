@@ -994,13 +994,61 @@ function _occ_recombine_protected(m,tag,product,geometry,lc,caller)
     return protected
 end
 
-# Pair only existing triangles on the welded surface. No chart-space
-# relocation is valid across a seam here. Every UV, vertex UID and original
-# Point/Curve coordinate survives the operation unchanged.
+# A full-quad chart must restore the actual lower-dimensional Curve chains.
+# For an embedded Curve its chain is also a set of forbidden diagonals for
+# simple and Blossom pairing. Compare identities, including Point endpoints,
+# so a nearby UV or a coincident but independent vertex cannot pass the audit.
+function _occ_constraint_edges(m,tag,product,fullquad,caller)
+    points,curves=_model_surface_embedding_tags(m,tag,caller)
+    embedded=length(curves)
+    fullquad && append!(curves,_gmsh_native_surface_curves(m,tag))
+    isempty(points) && isempty(curves) && return nothing
+    missing=Set(points)
+    rows=Dict{UInt64,Int32}()
+    for (row,(dim,entity)) in enumerate(product.node_owners)
+        dim<2 || continue
+        dim==0 && delete!(missing,entity)
+        rows[product.node_tags[row]]=Int32(row)
+    end
+    isempty(missing) || throw(ArgumentError(
+        "$caller: embedded Point[$(minimum(missing))] is outside OCC Surface[$tag]"))
+    required=Dict{NTuple{2,Int32},Int}()
+    for (i,curve) in enumerate(curves)
+        chain=get(product.curve_chains,Int32(curve),nothing)
+        chain!==nothing && length(chain)>1 || throw(ArgumentError(
+            "$caller: OCC Surface[$tag] lacks the actual chain for Curve[$curve]"))
+        for k in 2:length(chain)
+            a=get(rows,chain[k-1],Int32(0));b=get(rows,chain[k],Int32(0))
+            a>0 && b>0 && a!=b || throw(ArgumentError(
+                "$caller: OCC Surface[$tag] lost a vertex of Curve[$curve]"))
+            required[minmax(a,b)]=i<=embedded ? 2 : 1
+        end
+    end
+    return required
+end
+
+# Count only constrained edges. Building every interior edge here would
+# require storage proportional to the refined face for a boundary audit.
+function _occ_count_constraints!(required,cells)
+    width=size(cells,1)
+    for j in axes(cells,2),k in 1:width
+        edge=minmax(cells[k,j],cells[mod1(k+1,width),j])
+        haskey(required,edge) && (required[edge]-=1)
+    end
+    return nothing
+end
+
+# Only modes 0 and 1 pair existing triangles on the welded surface. Modes
+# 2 and 3 have already subdivided and lifted on their nonperiodic chart.
 function _finish_occ_surface(m,tag,product,options,caller,return_production)
-    if _model_surface_recombined(m,tag)
+    recombine=_model_surface_recombined(m,tag)
+    fullquad=recombine && m.meshing.recombine_algo in (2,3)
+    constrained=fullquad || !isempty(get(m.embeds,(2,tag),NTuple{2,Int}[])) ?
+        _occ_constraint_edges(m,tag,product,fullquad,caller) : nothing
+    if recombine && !fullquad
         protected=_occ_recombine_protected(m,tag,product,m.surface_geometry[tag],
             Float64(options.ctx_lc),caller)
+        constrained===nothing || union!(protected,keys(constrained))
         mesh=recombine_triangles(product.mesh;
             algorithm=m.meshing.recombine_algo==0 ? :greedy : :blossom,
             recombine_angle=get(m.meshing.recombine,(2,tag),45.0),
@@ -1011,6 +1059,17 @@ function _finish_occ_surface(m,tag,product,options,caller,return_production)
             rec.element_tags,rec.element_high_water,product.birth_rows,
             product.constructor_mesh,product.source_node_updates,
             product.native_recombine_events,product.curve_chains)
+    end
+    if constrained!==nothing && !isempty(constrained)
+        if product.mesh isa Mesh
+            _occ_count_constraints!(constrained,product.mesh.tris)
+        else
+            for block in product.mesh.blocks
+                _occ_count_constraints!(constrained,block.nodes)
+            end
+        end
+        all(iszero,values(constrained)) || throw(ArgumentError(
+            "$caller: OCC Surface[$tag] changed the incidence of a constrained Curve edge"))
     end
     return _recombine3d_fold_surface_part(m,tag,
         return_production ? product : product.mesh)
