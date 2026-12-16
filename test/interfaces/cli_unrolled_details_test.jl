@@ -42,3 +42,35 @@ using Tessella
         """
     @test replace(read(out,String),"\r\n"=>"\n")==expected
 end
+
+@testset "CLI parser input and option precedence" begin
+    mktempdir() do dir
+        geo=joinpath(dir,"input.geo")
+        write(geo,"Point(1) = {x,ys(1),Mesh.MeshSizeFactor,1};")
+        dest=Tessella.CLI.main([geo,"-0","-setnumber","x","11",
+            "-setlist","ys","2","3","7","-clscale","0.5"])
+        @test occursin("Point(1) = {11, 7, 0.5,",read(dest,String))
+        saved=read(dest)
+        @test Tessella.CLI.main([geo,"-combine","-0","-setnumber","x","11",
+            "-setlist","ys","2","3","7","-clscale","0.5"])==dest
+        @test read(dest)==saved
+        @test_throws ArgumentError Tessella.CLI.main([geo,"-0","-setlist","ys","1","Inf"])
+        @test read(dest)==saved
+        before=readdir(dir)
+        @test_throws SystemError Tessella.CLI.main([joinpath(dir,"absent.geo"),
+            "-setnumber","x","1"])
+        @test readdir(dir)==before
+
+        # -combine selects the API session, which must expose command-line
+        # options to GEO before evaluating later script assignments.
+        write(geo,"""
+            Point(1) = {0,0,0,.25}; Point(2) = {Mesh.MeshSizeFactor,0,0,.25};
+            Line(1) = {1,2}; Mesh.CharacteristicLengthFactor=4; Mesh.ElementOrder=1;
+            """)
+        dest=Tessella.CLI.main([geo,"-combine","-1","-clscale","0.5","-order","3"])
+        mesh=Tessella.Elements.read_mixed_msh(dest)
+        @test maximum(mesh.coords[1,:])==0.5
+        line=only(filter(b->Tessella.Elements.msh_dimension(b.msh)==1,mesh.blocks))
+        @test line.msh==1 && size(line.nodes,2)==1
+    end
+end

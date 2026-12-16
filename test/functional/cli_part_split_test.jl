@@ -92,6 +92,12 @@ cell_key_set(m)=Set(cell_key(m,bi,j) for (bi,block) in enumerate(m.blocks)
     mktempdir() do directory
         two_tets=joinpath(directory,"two_tets.msh");write(two_tets,TWO_TETS)
         original=E.read_mixed_msh(two_tets)
+        second=joinpath(directory,"collision_2.msh")
+        write(second,TWO_TETS)
+        @test_throws ArgumentError Tessella.CLI.main([second,"-part","2",
+            "-part_split","-o",joinpath(directory,"collision.msh")])
+        @test read(second,String)==TWO_TETS
+        @test !isfile(joinpath(directory,"collision_1.msh"))
         original_set=Set(cell_key(original,bi,j)
                          for (bi,block) in enumerate(original.blocks)
                          for j in 1:_block_ncells(block))

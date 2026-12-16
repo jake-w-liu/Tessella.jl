@@ -439,8 +439,30 @@ function _default_output(path::String)
 end
 
 function _same_file_target(a::String,b::String)
-    normpath(abspath(a))==normpath(abspath(b)) && return true
+    left=normpath(abspath(a));right=normpath(abspath(b))
+    left==right && return true
+    Sys.iswindows() && lowercase(left)==lowercase(right) && return true
     return ispath(a) && ispath(b) && samefile(a,b)
+end
+
+function _check_cli_output(path,protected)
+    for other in protected
+        _same_file_target(other,path) && throw(ArgumentError(
+            "tessella: output path '$path' must not alias '$other'"))
+    end
+end
+
+# Opening the log truncates it immediately. Wait for the entire file list,
+# including -option and -bgm, and the effective output names before doing so.
+function _prepare_cli_outputs(inputs,log_path,statreport,destination=nothing)
+    protected=copy(inputs)
+    for path in (destination,statreport===nothing ? nothing : first(statreport),log_path)
+        path===nothing && continue
+        _check_cli_output(path,protected)
+        push!(protected,path)
+    end
+    log_path===nothing || IO._msg_log_open(log_path)
+    return protected
 end
 
 function _help_options()
@@ -491,17 +513,36 @@ function _inject_geo(path::String,preludes)
     # preludes become ordinary option assignments — the `.geo` option setter
     # applies its usual coercion and alias mirroring.
     directory=dirname(abspath(path))
-    temporary=tempname(directory)*".geo"
-    open(temporary,"w") do io
-        for prelude in preludes
-            prelude isa String && (println(io,prelude);continue)
-            println(io,"$(prelude[1]) = $(prelude[2]);")
-        end
+    temporary=tempname(directory;cleanup=false)*".geo"
+    created=false
+    # The caller only acquires the temporary path once this copy succeeds.
+    try
         open(path) do input
-            write(io,input)
+            open(temporary,"w") do io
+                created=true
+                for prelude in preludes
+                    prelude isa String && (println(io,prelude);continue)
+                    println(io,"$(prelude[1]) = $(prelude[2]);")
+                end
+                write(io,input)
+            end
         end
+    catch
+        created && rm(temporary;force=true)
+        rethrow()
     end
     return temporary
+end
+
+function _execute_cli_geo(path,injected,dim,numeric_options,recorder=nothing)
+    temporary=isempty(injected) ? nothing : _inject_geo(path,injected)
+    try
+        return execute_geo(something(temporary,path);mesh_dim=dim,
+            _forced_numeric_options=numeric_options,
+            _initial_numeric_option_callback=recorder)
+    finally
+        temporary===nothing || rm(temporary;force=true)
+    end
 end
 
 # `-convert` writes every input into `<input>_new`: post views go out in the
@@ -824,6 +865,8 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
     # merges (a fresh model merge is an open). Bare positional files after
     # the first still require an explicit marker.
     files=Tuple{String,Symbol}[]
+    auxiliary_inputs=String[]
+    log_path=nothing
     marker=:none;markers_seen=false
     dim=0;outfile=nothing;version=4.1;binary=false
     # `-format`/`-f` non-MSH selection: the canonical output extension the
@@ -860,9 +903,13 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             # An explicit loop avoids the comprehension's element-type
             # inference — `collect` would query `return_types` on
             # `_convert_file`, forcing the `execute_geo` graph to infer.
+            paths=[_path_argument(token,"-convert") for token in tokens[i+1:end]]
+            if log_path!==nothing
+                _prepare_cli_outputs(vcat(paths,auxiliary_inputs,paths.*"_new"),log_path,nothing)
+            end
             destination=nothing
-            for token in tokens[i+1:end]
-                destination=_convert_file(_path_argument(token,"-convert"))
+            for path in paths
+                destination=_convert_file(path)
             end
             return something(destination)
         elseif a in ("-","-parse_and_exit")
@@ -1005,9 +1052,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
         elseif a=="-log"
             i+=1;i<=length(tokens) || throw(ArgumentError(
                 "tessella: -log needs a file path"))
-            # `Msg::SetLogFileName` closes a previously opened log file.
-            IO._msg_log_close()
-            IO._msg_log_open(_path_argument(tokens[i],"-log"))
+            log_path=_path_argument(tokens[i],"-log")
         elseif a in ("-statreport","-append_statreport")
             i+=1;i<=length(tokens) || throw(ArgumentError(
                 "tessella: $a needs a file path"))
@@ -1132,11 +1177,11 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             count=tryparse(Float64,tokens[i])
             count!==nothing && isinteger(count) && count>=0 || throw(
                 ArgumentError("tessella: $a needs a nonnegative count"))
+            count<=length(tokens)-i || throw(ArgumentError(
+                "tessella: $a expected $count values"))
             needed=Int(count)
-            i+needed<=length(tokens) || throw(ArgumentError(
-                "tessella: $a expected $needed values"))
             values=tokens[i+1:i+needed];i+=needed
-            all(token->tryparse(Float64,token)!==nothing,values) || throw(
+            all(token->isfinite(something(tryparse(Float64,token),NaN)),values) || throw(
                 ArgumentError("tessella: $a values must be finite numbers"))
             push!(preludes,"$name = {$(join(values,","))};")
         elseif a=="-string"
@@ -1149,6 +1194,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             option_file=_path_argument(tokens[i],"option")
             isfile(option_file) || throw(ArgumentError(
                 "tessella: -option file $option_file does not exist"))
+            push!(auxiliary_inputs,option_file)
             push!(preludes,
                 "Include $(_escape_geo_string(abspath(option_file),a));")
         elseif a=="-bgm"
@@ -1156,6 +1202,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             i+=1;i<=length(tokens) || throw(ArgumentError(
                 "tessella: -bgm needs a background-mesh file"))
             bgm_file=_path_argument(tokens[i],"background mesh")
+            push!(auxiliary_inputs,bgm_file)
             lowercase(splitext(bgm_file)[2])==".pos" || throw(ArgumentError(
                 "tessella: -bgm supports .pos background-mesh files only"))
             if !isfile(bgm_file)
@@ -1205,6 +1252,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
          combine_seen || unroll_seen || reclassify!==nothing || reparam!==nothing ||
          part!==nothing || bgm_seen || statreport!==nothing) && throw(ArgumentError(
             "tessella: -run cannot be combined with other batch actions or output options"))
+        _prepare_cli_outputs(vcat(first.(files),auxiliary_inputs),log_path,nothing)
         return _run_onelab_cli(files,preludes,numeric_options)
     end
     if isempty(files) && _reuse_session
@@ -1215,6 +1263,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
         elseif !(dimension_seen || output_seen || format_seen || binary_seen || check_seen ||
                 refine_seen || save_seen || barycentric_seen || adapt_seen || combine_seen ||
                 unroll_seen || reclassify!==nothing || reparam!==nothing || part!==nothing || bgm_seen)
+            _prepare_cli_outputs(auxiliary_inputs,log_path,nothing)
             return _run_onelab_empty(preludes,numeric_options)
         end
     end
@@ -1231,12 +1280,13 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
     batch_actions>1 && throw(ArgumentError(
         "tessella: conflicting batch action flags"))
     inputs=[file for (file,_) in files]
+    protected_inputs=vcat(inputs,auxiliary_inputs)
     extension=lowercase(splitext(first(inputs))[2])
     if check_seen
         (dimension_seen || output_seen || format_seen || binary_seen ||
          !isempty(numeric_options) || !isempty(preludes) || bgm_seen ||
-         refine_seen || barycentric_seen || unroll_seen || save_seen ||
-         parse_seen || combine_seen ||
+         refine_seen || barycentric_seen || unroll_seen || save_seen || adapt_seen ||
+         parse_seen || combine_seen || statreport!==nothing ||
          reclassify!==nothing || reparam!==nothing || part!==nothing ||
          length(files)>1) && throw(ArgumentError(
             "tessella: -check cannot be combined with generation, sizing, " *
@@ -1245,13 +1295,14 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             "tessella: -check accepts a single input"))
         extension==".msh" || throw(ArgumentError(
             "tessella: -check requires an MSH input"))
+        _prepare_cli_outputs(protected_inputs,log_path,nothing)
         mesh=read_mixed_msh(first(inputs))
         diagnostic=validate(mesh)
         diagnostic.ok || throw(ArgumentError(
             "tessella: inconsistent mesh: "*join(diagnostic.messages,"; ")))
         return first(inputs)
     end
-    parse_seen && (dimension_seen || save_seen || refine_seen ||
+    parse_seen && (dimension_seen || save_seen || refine_seen || adapt_seen ||
         barycentric_seen || unroll_seen ||
         reclassify!==nothing || reparam!==nothing || part!==nothing ||
         output_seen || format_seen || binary_seen) && throw(ArgumentError(
@@ -1281,6 +1332,20 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
         (geo_unrolled_output && extension!=".geo") ||
         get(numeric_options,"Mesh.HighOrderOptimize",0.0)!=0.0
     if !session
+        get(numeric_options,"Mesh.MeshSizeMin",0.0)<=
+            get(numeric_options,"Mesh.MeshSizeMax",1e22) || throw(ArgumentError(
+                "tessella: minimum mesh size exceeds maximum"))
+        # Background views precede all parser input, including for -0.
+        injected=preludes
+        if !isempty(bgm_specs)
+            statements=String[]
+            for (bgm_path,bgm_index) in bgm_specs
+                push!(statements,"Merge $(_escape_geo_string(
+                    replace(bgm_path,'\\'=>'/'),"-bgm"));")
+                push!(statements,"Background Mesh View[$bgm_index];")
+            end
+            injected=vcat(statements,preludes)
+        end
         if unroll_seen
             # `-0` writes the model's unrolled `.geo` script — the geometry
             # executes without meshing, and the default destination is the
@@ -1292,9 +1357,8 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             # after the script runs, like upstream's `CreateOutputFile`.
             destination=outfile===nothing ?
                 splitext(first(inputs))[1]*".geo_unrolled" : outfile
-            _same_file_target(first(inputs),destination) && throw(ArgumentError(
-                "tessella: -0 output path must not alias the input file"))
-            result=execute_geo(first(inputs);mesh_dim=0)
+            _prepare_cli_outputs(protected_inputs,log_path,nothing,destination)
+            result=_execute_cli_geo(first(inputs),injected,0,numeric_options)
             if effective_format!==nothing &&
                effective_format!=".geo_unrolled"
                 haskey(_UNIMPLEMENTED_EXTENSIONS,effective_format) &&
@@ -1334,29 +1398,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
              (output_format!==nothing ?
               splitext(first(inputs))[1]*output_format :
               _default_output(first(inputs))) : outfile)
-        destination!==nothing &&
-            _same_file_target(first(inputs),destination) && throw(ArgumentError(
-                "tessella: output path must not alias the input file"))
-        get(numeric_options,"Mesh.MeshSizeMin",0.0)<=
-            get(numeric_options,"Mesh.MeshSizeMax",1e22) || throw(ArgumentError(
-                "tessella: minimum mesh size exceeds maximum"))
-        source=first(inputs)
-        temporary=nothing
-        # `-bgm` files load as `.pos` views before the input script runs —
-        # upstream reads the background-mesh file at startup — and each file's
-        # last view becomes a `PostView` background field. The injected
-        # `Merge`/`Background Mesh View` statements run ahead of every other
-        # prelude, so the recorded view index is exact.
-        injected=preludes
-        if !isempty(bgm_specs)
-            statements=String[]
-            for (bgm_path,bgm_index) in bgm_specs
-                push!(statements,"Merge $(_escape_geo_string(
-                    replace(bgm_path,'\\'=>'/'),"-bgm"));")
-                push!(statements,"Background Mesh View[$bgm_index];")
-            end
-            injected=vcat(statements,preludes)
-        end
+        _prepare_cli_outputs(protected_inputs,log_path,statreport,destination)
         # The `.geo` numeric-option store is internal to the execution;
         # `Mesh.SaveParametric`/`Mesh.SaveTopology` values assigned inside the
         # script or by flags reach the writer through this recorder.
@@ -1370,17 +1412,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             return nothing
         end
         exec_t0=time_ns()
-        result=try
-            if !isempty(injected)
-                temporary=_inject_geo(source,injected)
-                source=temporary
-            end
-            execute_geo(source;mesh_dim=dim,
-                _forced_numeric_options=numeric_options,
-                _initial_numeric_option_callback=save_recorder)
-        finally
-            temporary===nothing || rm(temporary;force=true)
-        end
+        result=_execute_cli_geo(first(inputs),injected,dim,numeric_options,save_recorder)
         # The run's accumulated `Error   :` diagnostics are the upstream
         # batch exit status — they are surfaced at each return below, after
         # the run's products (stat report, `-o` output) have landed, exactly
@@ -1556,6 +1588,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
         return first(inputs)
     end
     return _session_main(files,preludes,numeric_options;
+        log_path,protected_inputs,
         dim,outfile,version,binary,output_flags=format_seen || binary_seen,
         refine=refine_seen,adapt=adapt_seen,barycentric=barycentric_seen,save=save_seen,
         combine=combine_seen,
@@ -2023,6 +2056,7 @@ end
 # post-mesh actions through `API.mesh.refine`/`classify_surfaces`/
 # `create_geometry`/`partition`, and output through `API.write`.
 function _session_main(files,preludes,numeric_options;
+                       log_path,protected_inputs,
                        dim,outfile,version,binary,output_flags,refine,save,
                        reclassify,reparam,part,part_topo,part_ghosts,part_split,
                        part_physicals,part_weights=nothing,
@@ -2106,15 +2140,11 @@ function _session_main(files,preludes,numeric_options;
         outfile===nothing && throw(ArgumentError(
             "tessella: non-.geo inputs require -o for output"))
     end
-    if need_output
-        for (file,) in files
-            _same_file_target(file,destination) && throw(ArgumentError(
-                "tessella: output path must not alias the input file"))
-        end
-    end
     get(numeric_options,"Mesh.MeshSizeMin",0.0)<=
         get(numeric_options,"Mesh.MeshSizeMax",1e22) || throw(ArgumentError(
             "tessella: minimum mesh size exceeds maximum"))
+    protected_paths=_prepare_cli_outputs(protected_inputs,log_path,statreport,
+        need_output ? destination : nothing)
     _reuse_session || API.initialize()
     temporary=nothing
     # `.geo` inputs record recoverable `Error   :` diagnostics into the
@@ -2126,6 +2156,9 @@ function _session_main(files,preludes,numeric_options;
     # before the last return checks.
     input_errors=String[]
     try
+        for (name,value) in session_numeric
+            API.option(name,value)
+        end
         for (name,value) in option_preludes
             API.option(name,value)
         end
@@ -2186,9 +2219,6 @@ function _session_main(files,preludes,numeric_options;
             tag=API.mesh.field.add("PostView")
             API.mesh.field.set_number(tag,"ViewTag",source)
             API.mesh.field.set_as_background_mesh(tag)
-        end
-        for (name,value) in session_numeric
-            API.option(name,value)
         end
         API.option("Mesh.MshFileVersion",version)
         API.option("Mesh.Binary",binary ? 1.0 : 0.0)
@@ -2252,15 +2282,8 @@ function _session_main(files,preludes,numeric_options;
                     "tessella: unknown output file format " *
                     "'$effective_format'"))
             end
-            mesh=lock(API.STATE_LOCK) do
-                API.LAST_MESH[]
-            end
-            mesh isa MixedMesh || throw(ArgumentError(
-                "tessella: -0 on a mesh input requires entity metadata"))
-            write_geo_unrolled(destination,mesh)
-            isempty(input_errors) || throw(ArgumentError(
-                join(input_errors,"\n")))
-            return destination
+            # Use the common unrolled writer below. Options such as -combine
+            # select the session even when the input is an unmeshed GEO model.
         end
         if need_output
             # `-part_split` only takes effect on an active partition request —
@@ -2332,7 +2355,7 @@ function _session_main(files,preludes,numeric_options;
                 end
             elseif part_split===true && part!==nothing
                 _write_partition_files(destination;version,binary,
-                    save_parametric,save_topology)
+                    save_parametric,save_topology,protected_paths)
             elseif save_flags_set &&
                    out_extension in (".msh",".msh2",".msh22",".msh4",".msh41")
                 write_version=out_extension in (".msh2",".msh22") ? 2.2 :
@@ -2773,7 +2796,7 @@ end
 # exactly what `API.write` would serialize — MSH 4.1 keeps partition and ghost
 # metadata through that read-back regardless of the requested output version.
 function _write_partition_files(destination::String;version,binary,
-                                save_parametric=nothing,save_topology=nothing)
+                                save_parametric=nothing,save_topology=nothing,protected_paths)
     parent=dirname(abspath(destination))
     isdir(parent) || throw(ArgumentError(
         "tessella: -part_split output directory does not exist: $parent"))
@@ -2788,6 +2811,13 @@ function _write_partition_files(destination::String;version,binary,
     end
     stem,_=splitext(destination)
     pdata=mesh.partition_data
+    # The actual partition count is known only after partitioning. Check all
+    # generated names before publishing even the first part.
+    function check_parts(npart)
+        for part in 1:Int(npart)
+            _check_cli_output(stem*"_$part.msh",protected_paths)
+        end
+    end
     if pdata===nothing || version==2.2
         npart,remap,labels,ghosts=if pdata===nothing
             partition,public=lock(API.STATE_LOCK) do
@@ -2805,6 +2835,7 @@ function _write_partition_files(destination::String;version,binary,
             (Int(pdata.num_partitions),_partition_msh2_labels(mesh,pdata)...)
         end
         npart>1 || return API.write(destination)
+        check_parts(npart)
         for part in 1:Int(npart)
             view=_partition_label_view(mesh,labels,part;v2=version==2.2,owner_remap=remap)
             path=stem*"_$part.msh"
@@ -2820,6 +2851,7 @@ function _write_partition_files(destination::String;version,binary,
         return destination
     end
     pdata.num_partitions>1 || return API.write(destination)
+    check_parts(pdata.num_partitions)
     for part in 1:Int(pdata.num_partitions)
         view=_partition_view(mesh,part)
         write_msh(stem*"_$part.msh",view;version,binary,
