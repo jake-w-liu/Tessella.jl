@@ -1913,6 +1913,7 @@ function _session_adapt_mesh!()
         field===nothing && (field=GeoExec._geo_adapt_default_field(carrier,
             get(API.OPTIONS,"Mesh.MeshSizeMax",1e22),caller))
         adapted,stats=adapt_mesh(labeled,field;
+            vertex_entities=Dict(i=>entity for (i,entity) in owner if entity[1]==0),
             entity_resolver=(dim,tag)->(dim,Int(tag)),niter=10,caller)
         new_parts,new_rows,new_owner=GeoExec._geo_adapt_rebuild_parts(
             m,ctx,adapted,caller)

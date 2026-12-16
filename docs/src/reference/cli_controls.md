@@ -72,17 +72,63 @@ For an unstructured volume, select a method with `-algo` or assign
 | --- | --- | --- |
 | `del3d` | `1` | Generate a Delaunay mesh and refine it using the size field. This is the default. |
 | `initial3d` | `3` | Stop after the initial conforming fill. |
+| `front3d`, `netgen` | `4` | [Advance a triangular front](frontal_volume.md) into a conforming tetrahedral mesh. |
 | `rtree3d` | `9` | Use Delaunay refinement with optional 3D recombination. |
 | `hxt` | `10` | Mesh regions connected by shared surfaces together using HXT. The boundary must be triangulated. |
 
-The `front3d` and `netgen` selectors request the Netgen frontal generator
-(`4`). The `mmg3d` selector requests MMG3D (`7`). Tessella recognizes those
-names and reports an error for an ordinary volume requiring either generator.
-The native Netgen optimizer operates on an existing mesh.
+The advancing-front generator runs in Julia and can produce different
+connectivity from Netgen. The native Netgen optimizer operates on an
+existing mesh. The `mmg3d` selector (`7`) currently raises an error.
 
-For adaptive refinement of a tetrahedral mesh, GEO `AdaptMesh` accepts
-technique `1` with at most one driving field. It adapts the highest mesh
-dimension and maintains the lower-dimensional mesh on split edges.
+### Adapting a mesh in GEO
+
+`AdaptMesh` accepts a list of techniques, signed scalar `Levelset` tags,
+one parameter list per tag, and `{iterations, meshAll}`. For example, on a
+unit square meshed with triangles, the following statement requests edges
+as short as 0.05 across the line `x = 0.5`. The target size grows to 0.25
+at a distance of 0.2 from the line.
+
+```geo
+Mesh 2;
+Levelset Plane(1) = {1, 0, 0, -0.5};
+AdaptMesh {1} {1} {{0.2, 0.05, 0.25}} {2, 0};
+```
+
+The supported signed functions are `Plane`, `Sphere` and `MathEval`.
+For example, `Levelset Sphere(2) = {{0.5, 0.5, 0}, 0.3};` uses signed
+distance to the sphere and `Levelset MathEval(3) = "x*x + 2*y*y";`
+defines a scalar for Hessian adaptation. MathEval derivatives use centered
+differences, so the expression must be finite in a neighborhood of the mesh.
+When combining techniques, Tessella intersects the metrics at each sample.
+
+| Technique | First parameter | Metric |
+| --- | --- | --- |
+| 1 | Interface width | Coupez interpolation of size in the normal direction |
+| 2 | Positive target element count | Absolute Hessian scaled by integrated metric area or volume |
+| 3 | Interface width | Frey curvature correction to the normal metric |
+| 4 | Positive-side width | Interpolated normal metric and curvature in principal tangent directions |
+| 5 | Positive-side width | Normal size growth using `log(Mesh.SmoothRatio)` and tangential curvature |
+| 6 | Positive-side width | Isotropic linear size interpolation |
+
+Parameters two and three are positive minimum and maximum sizes.
+If omitted, set `Mesh.MeshSizeMin` and `Mesh.MeshSizeMax` to positive
+values before adapting. Techniques 3–5 accept a fourth parameter for
+elements per circle (default 15). Techniques 4–6 accept a fifth parameter
+for the opposite width, which defaults to the first width. Technique 6
+ignores the circle count. The target count in technique 2 sets the scale
+before size limits and conformity constraints, so actual counts can differ.
+
+Tessella refines coplanar triangles and adapts tetrahedra by splitting
+long edges, collapsing short interior edges and swapping poor-quality
+tetrahedra. Splitting also subdivides coincident lower-dimensional cells.
+These native operations preserve entity ownership and physical groups.
+They use straight edges and do not reproduce BAMG or MMG connectivity.
+Use `meshAll = 0`. A nonzero value emits a warning and still adapts the
+current simplices, without regenerating all dimensions from CAD.
+
+For existing Tessella scripts, `AdaptMesh {1} {} {{}} {2, 0};` retains
+the background sizing field. A single `Field` tag with optional
+`{minimum, maximum}` bounds also works if no `Levelset` has that tag.
 
 ## Checking a mesh
 

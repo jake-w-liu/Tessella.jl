@@ -9819,7 +9819,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             "post-processing view operations are not supported: $line")
         return
     elseif match(r"^Levelset\b",line)!==nothing
-        _geo_yyerror!(context,"Levelset definitions are not supported")
+        Base.inferencebarrier(_geo_exec_levelset!)(line,context)
         return
     elseif (mm=match(r"^(Homology|Cohomology|Betti)\b(.*)$",line))!==nothing
         # `Homology`/`Cohomology`/`Betti` queue a request like
@@ -11127,6 +11127,8 @@ function _geo_adapt_labeled_carrier(m,context,caller)
     authority=m.meshing.mesh_authority
     (authority===nothing || authority.carrier!==mesh) && throw(ArgumentError(
         "$caller: adaptive remeshing requires the mesh authority's simplex carrier"))
+    all(b->b.msh in (15,1,2,4),authority.mesh.blocks) || throw(ArgumentError(
+        "$caller: adaptive remeshing requires first-order simplex elements"))
     parts=context.mesh_parts;rows=context.mesh_part_rows
     (parts===nothing || isempty(parts)) && throw(ArgumentError(
         "$caller: adaptive remeshing requires classified entity parts"))
@@ -11291,8 +11293,7 @@ function _geo_adapt_field(m,context,field_tag,caller)
     if field_tag!==nothing
         fields=context.fields
         (fields===nothing || !haskey(fields,field_tag)) && throw(ArgumentError(
-            "$caller: AdaptMesh references Field[$field_tag], which is not defined"))
-        spec=fields[field_tag]
+            "$caller: no Levelset or Field[$field_tag] is defined"))
         params=GeoParams(
             something(_geo_option_number(context,"Mesh",0,"MeshSizeMin"),0.0),
             something(_geo_option_number(context,"Mesh",0,"MeshSizeMax"),1e22),
@@ -11310,7 +11311,7 @@ function _geo_adapt_field(m,context,field_tag,caller)
             context_fields=(spec,config,entities,params)->
                 _geo_mesh_context_fields(m,context,spec,config,entities,params))
         field isa AbstractSizeField || throw(ArgumentError(
-            "$caller: AdaptMesh field $field_tag does not produce a size field"))
+            "$caller: field $field_tag does not produce a size field"))
     else
         field=_geo_mesh_background_field(m,context,caller)
     end
@@ -11329,9 +11330,10 @@ function _geo_adapt_default_field(mesh,hmax,caller)
         total=0.0;count=0
         mesh isa Mesh || throw(ArgumentError(
             "$caller: AdaptMesh has no size field and no simplex carrier to derive one from"))
-        for t in axes(mesh.tets,2)
-            for (i,j) in ((1,2),(1,3),(1,4),(2,3),(2,4),(3,4))
-                a=mesh.tets[i,t];b=mesh.tets[j,t]
+        cells=isempty(mesh.tets) ? mesh.tris : mesh.tets
+        for t in axes(cells,2)
+            for j in 2:size(cells,1), i in 1:j-1
+                a=cells[i,t];b=cells[j,t]
                 total+=hypot(mesh.coords[1,a]-mesh.coords[1,b],
                              mesh.coords[2,a]-mesh.coords[2,b],
                              mesh.coords[3,a]-mesh.coords[3,b])
@@ -11339,7 +11341,7 @@ function _geo_adapt_default_field(mesh,hmax,caller)
             end
         end
         count>0 || throw(ArgumentError(
-            "$caller: AdaptMesh has no size field and no current tet mesh to derive one from"))
+            "$caller: AdaptMesh has no size field and no triangles or tetrahedra"))
         hmax=total/count
     end
     return ConstantSize(hmax)
@@ -11378,26 +11380,12 @@ function _geo_adapt_carrier_cells(authority,adapted::Mesh,caller)
     return cells
 end
 
-function _geo_exec_adapt_mesh!(m::GeoModel,rest::AbstractString,
-                               context::_GeoNumericContext,caller::AbstractString;
-                               field_tag=nothing,niter::Union{Nothing,Integer}=nothing,
-                               lcmin=nothing,lcmax=nothing)
-    caller="$caller: AdaptMesh"
-    context.mesh===nothing && throw(ArgumentError(
-        "$caller: no current mesh to adapt"))
-    context.mesh isa Mesh || throw(ArgumentError(
-        "$caller: adaptive remeshing currently supports simplex carriers"))
-    size(context.mesh.tets,2)>0 || throw(ArgumentError(
-        "$caller: adaptive remeshing currently supports tetrahedral meshes"))
-    isempty(context.mesh_parts) && throw(ArgumentError(
-        "$caller: adaptive remeshing requires a classified mesh"))
-    field=_geo_adapt_field(m,context,field_tag,caller)
-    (lcmin===nothing && lcmax===nothing) || (field=BoundedSize(field;
-        size_min=something(lcmin,0.0),size_max=something(lcmax,1e22)))
-    iterations=niter===nothing ? 10 : Int(niter)
-    iterations>0 || return nothing
+function _geo_exec_adapt_mesh!(m::GeoModel,context::_GeoNumericContext,caller,
+                               field::AbstractSizeField,iterations::Int)
     labeled=_geo_adapt_labeled_carrier(m,context,caller)
+    vertices=Dict(i=>owner for (i,owner) in context.mesh_node_owner if owner[1]==0)
     adapted,stats=adapt_mesh(labeled,field;
+        vertex_entities=vertices,
         entity_resolver=(dim,tag)->(dim,Int(tag)),
         niter=iterations,caller=caller)
     parts,remaps,node_owner=_geo_adapt_rebuild_parts(m,context,adapted,caller)
@@ -11419,88 +11407,7 @@ function _geo_exec_adapt_mesh!(m::GeoModel,rest::AbstractString,
     return nothing
 end
 
-# Extract the i-th top-level `{...}` group from `s` (1-based), or `nothing`
-# when fewer than `wanted` groups are present. Validates brace balance.
-function _geo_braced_groups(s::AbstractString,caller::AbstractString)
-    groups=String[];depth=0;start=0;i=firstindex(s);last=lastindex(s)
-    while i<=last
-        c=s[i]
-        if c=='{'
-            depth==0 && (start=i)
-            depth+=1
-        elseif c=='}'
-            depth-=1
-            depth<0 && throw(ArgumentError("$caller: unmatched closing brace"))
-            depth==0 && push!(groups,String(s[start+1:prevind(s,i)]))
-        end
-        i=nextind(s,i)
-    end
-    depth==0 || throw(ArgumentError("$caller: unmatched opening brace"))
-    return groups
-end
-
-function _geo_number_list(m::GeoModel,raw::AbstractString,
-                          context::_GeoNumericContext,caller::AbstractString)
-    s=strip(raw)
-    isempty(s) && return Float64[]
-    out=Float64[]
-    for piece in _geo_split_top_commas(s,caller)
-        isempty(piece) && continue
-        push!(out,Float64(_geo_eval_numeric(piece,context,caller)))
-    end
-    return out
-end
-
-# `.geo` `AdaptMesh {techniques} {fields} {{parameters}} {niter, meshAll};`
-# (upstream grammar `tAdaptMesh '{' list '}' '{' list '}' '{' listOfLists '}'
-# '{' expr ',' expr '}'`). Tessella is Gmsh-levelset-free, so the second list
-# names `Field[...]` tags instead of `gLevelset` ids — a Field is the same
-# scalar size/metric source our mesher consumes. Bounded scope: exactly one
-# technique, `1` (isotropic metric adaptation — the Coupez-style loop); an
-# empty field list means the active background field; the parameter list
-# supplies optional `{lcmin, lcmax}` clamps. Everything else fails loudly.
-function _geo_exec_adapt_mesh_stmt!(m::GeoModel,rest::AbstractString,
-                                    context::_GeoNumericContext,caller::AbstractString)
-    s=String(strip(rest));endswith(s,";") && (s=strip(s[1:end-1]))
-    groups=_geo_braced_groups(s,caller)
-    length(groups)==4 || throw(ArgumentError(
-        "$caller: AdaptMesh expects `{techniques} {fields} {{parameters}} " *
-        "{niter, meshAll}`"))
-    techniques=_geo_number_list(m,groups[1],context,caller)
-    fields=_geo_number_list(m,groups[2],context,caller)
-    (length(techniques)==1 && techniques[1]==1) || throw(ArgumentError(
-        "$caller: AdaptMesh currently supports exactly one adaptation " *
-        "technique — `1` (metric-driven isotropic adaptation); got " *
-        "$(Int.(techniques))"))
-    length(fields)<=1 || throw(ArgumentError(
-        "$caller: AdaptMesh currently supports at most one driving field"))
-    field_tag=isempty(fields) ? nothing : Int(fields[1])
-    # Third group is a list-of-lists: each `{{...}}` parameter set. Only the
-    # first is honored (bounded); extra non-empty sets are rejected loudly.
-    param_groups=_geo_braced_groups(groups[3],caller)
-    lcmin=lcmax=nothing
-    if !isempty(param_groups)
-        length(param_groups)==1 || throw(ArgumentError(
-            "$caller: AdaptMesh currently accepts one parameter set"))
-        params=_geo_number_list(m,param_groups[1],context,caller)
-        length(params)<=2 || throw(ArgumentError(
-            "$caller: AdaptMesh parameters are `{lcmin, lcmax}`"))
-        lcmin=length(params)>=1 ? params[1] : nothing
-        lcmax=length(params)>=2 ? params[2] : nothing
-    else
-        isempty(strip(groups[3])) || throw(ArgumentError(
-            "$caller: AdaptMesh parameter list must be braced per technique"))
-    end
-    tail=_geo_number_list(m,groups[4],context,caller)
-    length(tail)==2 || throw(ArgumentError(
-        "$caller: AdaptMesh expects `{niter, meshAll}`"))
-    niter=Int(tail[1]);mesh_all=tail[2]
-    mesh_all==0 || _geo_msg_warn!(context,
-        "AdaptMesh: meshAll=$mesh_all — only the highest mesh dimension is adapted")
-    _geo_exec_adapt_mesh!(m,"",context,caller;
-        field_tag=field_tag,niter=niter<=0 ? 10 : niter,lcmin,lcmax)
-    return nothing
-end
+include("GeoAdaptMesh.jl")
 
 include("GeoRecombineBipartite.jl")
 

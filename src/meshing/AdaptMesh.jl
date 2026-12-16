@@ -46,6 +46,23 @@ function _adapt_tet_edges(tets::Vector{NTuple{4,Int32}},dead)
     return seen
 end
 
+# On a validated tetrahedral complex a vertex is interior precisely when
+# its link has no boundary edges. Each link edge represents a face through
+# the vertex, incident to one or two tetrahedra. Check just the stars of
+# short-edge candidates, reusing one set instead of indexing every face.
+function _adapt_open_link!(link,tets,incident,v)
+    empty!(link)
+    for t in incident
+        q=tets[t]
+        for j in 2:4, i in 1:j-1
+            (q[i]==v || q[j]==v) && continue
+            e=_adapt_ek(q[i],q[j])
+            e in link ? delete!(link,e) : push!(link,e)
+        end
+    end
+    return !isempty(link)
+end
+
 """
 Interior edge collapse. Both endpoints must be referenced by tetrahedra only —
 never by a boundary/interface segment or triangle — so boundary topology cannot
@@ -57,9 +74,9 @@ own tag. A collapse commits only when every re-pointed tetrahedron stays
 strictly positively oriented and the post-collapse worst cavity quality is at
 least `min(previous_worst, qmin)`. Returns the number of committed collapses.
 """
-function _adapt_collapse_pass(m::Mesh,field,entities,ratio,qmin)
+function _adapt_collapse_pass(m::Mesh,field,entities,vertices,ratio,qmin)
     tets=NTuple{4,Int32}[ntuple(k->m.tets[k,t],4) for t in axes(m.tets,2)]
-    ttag=Int32[m.tet_tag[t] for t in axes(m.tets,2)]
+    ttag=m.tet_tag
     dead=falses(length(tets))
     boundary=Set{Int32}()
     @inbounds for s in axes(m.segs,2)
@@ -68,33 +85,41 @@ function _adapt_collapse_pass(m::Mesh,field,entities,ratio,qmin)
     @inbounds for f in axes(m.tris,2), k in 1:3
         push!(boundary,m.tris[k,f])
     end
+    # A nodal point constraint also survives in the interior of a region.
+    if vertices!==nothing
+        for v in eachindex(vertices)
+            vertices[v]===nothing || push!(boundary,Int32(v))
+        end
+    end
     incidence=Dict{Int32,Vector{Int32}}()
     @inbounds for t in eachindex(tets), k in 1:4
-        push!(get!(() -> Int32[],incidence,tets[t][k]),Int32(t))
+        v=tets[t][k]
+        incident=get!(() -> Int32[],incidence,v)
+        if !isempty(incident) && ttag[first(incident)]!=ttag[t]
+            push!(boundary,v)
+        end
+        push!(incident,Int32(t))
     end
+    length(boundary)==size(m.coords,2) && return m,0
     # Deterministic candidate order: ascending metric length, then edge key.
     candidates=Tuple{Float64,Int32,Int32}[]
+    checked=falses(size(m.coords,2))
+    link=Set{Tuple{Int32,Int32}}()
     for (a,b) in _adapt_tet_edges(tets,dead)
         (a in boundary || b in boundary) && continue
         p=(m.coords[1,a],m.coords[2,a],m.coords[3,a])
         q=(m.coords[1,b],m.coords[2,b],m.coords[3,b])
-        best=0.0
-        if entities===nothing
-            best=metric_edge_length(field,p,q)
-        else
-            for t in get(incidence,b,Int32[])
-                dead[t] && continue
-                context=get(entities,ttag[t],nothing)
-                best=max(best,metric_edge_length(field,p,q;entity=context))
-            end
-        end
-        isfinite(best) || continue
+        # Both endpoint stars now have the same single region tag. Evaluate
+        # the field once per unique edge, regardless of the star's valence.
+        context=entities===nothing ? nothing : entities[ttag[first(incidence[b])]]
+        best=metric_edge_length(field,p,q;entity=context)
         best<ratio || continue
-        # A single region tag must cover the whole removed star.
-        ts=[t for t in get(incidence,b,Int32[]) if !dead[t]]
-        isempty(ts) && continue
-        tag=ttag[ts[1]]
-        all(t->ttag[t]==tag,ts) || continue
+        for v in (a,b)
+            checked[v] && continue
+            _adapt_open_link!(link,tets,incidence[v],v) && push!(boundary,v)
+            checked[v]=true
+        end
+        (a in boundary || b in boundary) && continue
         push!(candidates,(best,a,b))
     end
     sort!(candidates)
@@ -108,11 +133,11 @@ function _adapt_collapse_pass(m::Mesh,field,entities,ratio,qmin)
         isempty(ts) && continue
         tag=ttag[ts[1]]
         all(t->ttag[t]==tag,ts) || continue
-        worst_old=Inf;survive=NTuple{4,Int32}[];dies=Int32[]
+        worst_old=minimum(t->_adapt_gamma(m.coords,tets[t]),ts)
+        survive=NTuple{4,Int32}[];dies=Int32[]
         ok=true
         for t in ts
             q=tets[t]
-            worst_old=min(worst_old,_adapt_gamma(m.coords,q))
             if a in q
                 push!(dies,t)                     # degenerates to a face — dies
             else
@@ -124,7 +149,7 @@ function _adapt_collapse_pass(m::Mesh,field,entities,ratio,qmin)
             end
         end
         ok || continue
-        length(dies)<length(ts) || continue       # whole star dying leaves a hole
+        0<length(dies)<length(ts) || continue    # stale edge or entire star
         si=1
         for t in ts
             if t in dies || (a in tets[t] && b in tets[t])
@@ -153,12 +178,18 @@ end
 # Remove nodes that no cell references (collapse orphans). Segments/triangles
 # cannot reference collapsed interior nodes, but dead cells of any family are
 # dropped and node indices compacted for a clean downstream bind.
-function _adapt_compact(m::Mesh)
+function _adapt_compact(m::Mesh,vertices)
     used=falses(size(m.coords,2))
     @inbounds for t in axes(m.tets,2), k in 1:4;used[m.tets[k,t]]=true;end
     @inbounds for f in axes(m.tris,2), k in 1:3;used[m.tris[k,f]]=true;end
     @inbounds for s in axes(m.segs,2), k in 1:2;used[m.segs[k,s]]=true;end
+    if vertices!==nothing
+        for i in eachindex(vertices)
+            vertices[i]===nothing || (used[i]=true)
+        end
+    end
     all(used) && return m
+    vertices===nothing || keepat!(vertices,used)
     nid=zeros(Int32,length(used));nv=0
     @inbounds for i in eachindex(used);used[i] && (nid[i]=(nv+=1));end
     coords=Matrix{Float64}(undef,3,nv)
@@ -171,7 +202,9 @@ function _adapt_compact(m::Mesh)
         seg_tag=m.seg_tag,tri_tag=m.tri_tag,tet_tag=m.tet_tag)
 end
 
-@inline _adapt_face_key(a,b,c)=Tuple(sort!(Int32[a,b,c]))
+@inline _adapt_face_key(a,b,c)=_sorted_face3(a,b,c)
+
+include("AdaptTriangles.jl")
 
 """
 `adapt_mesh(mesh, field; ...) -> (mesh, stats)`
@@ -182,6 +215,9 @@ entity tags: they are propagated through splits, retained by swaps and collapse,
 and select per-entity field contexts when `entity_resolver` is supplied (same
 resolver contract as [`refine_to_size`](@ref)). The loop is bounded by `niter`
 and terminates early once a full pass makes no change.
+
+For a triangle mesh, conforming metric refinement splits shared edges and
+their segments until the target is met. Swaps and collapses are volume-only.
 
 Guarantees: boundary segments/triangles stay conforming (refinement splits the
 coincident supports, collapse never touches a boundary-referenced vertex, and
@@ -202,36 +238,47 @@ function adapt_mesh(m::Mesh,field::AbstractSizeField;
         quality_threshold::Real=0.3,collapse_quality_floor::Real=0.2,
         strict::Bool=false,max_nodes=PIPELINE_DEFAULT_MAX_NODES,
         max_tets=PIPELINE_DEFAULT_MAX_TETS,
+        max_triangles=_DEFAULT_REFINE_MAX_TRIANGLES,
         caller::AbstractString="adapt_mesh")
-    m isa Mesh || throw(ArgumentError(
-        "$caller: adaptive remeshing requires a simplex carrier mesh"))
-    size(m.tets,2)>0 || throw(ArgumentError(
-        "$caller: adaptive remeshing currently supports tetrahedral meshes " *
-        "(the input carries no tetrahedra)"))
+    isempty(m.tets) && isempty(m.tris) && throw(ArgumentError(
+        "$caller: adaptive remeshing requires triangles or tetrahedra"))
     0<collapse_ratio<1 || throw(ArgumentError(
         "$caller: collapse_ratio must lie in (0,1), got $collapse_ratio"))
-    niter>=0 || throw(ArgumentError("$caller: niter must be non-negative"))
+    !(niter isa Bool) && 0<=niter<=typemax(Int) ||
+        throw(ArgumentError("$caller: niter must be a non-negative integer"))
+    0<=quality_threshold<=1 && 0<=collapse_quality_floor<=1 || throw(ArgumentError(
+        "$caller: quality thresholds must be in [0,1]"))
+    max_nodes=_refine_limit3(max_nodes,"max_nodes";minimum=1)
+    max_triangles=_refine_limit3(max_triangles,"max_triangles")
     diag=validate(m)
     diag.ok || throw(ArgumentError(
         "$caller: input mesh is invalid — "*join(diag.messages,"; ")))
-    entities=_mesh3_tag_entities(m.tet_tag,entity_resolver,3,caller;required=true)
+    vertices=_mesh3_vertex_entities(m,vertex_entities,caller)
+    entities=(_mesh3_tag_entities(m.seg_tag,entity_resolver,1,caller;required=false),
+              _mesh3_tag_entities(m.tri_tag,entity_resolver,2,caller;required=isempty(m.tets)),
+              _mesh3_tag_entities(m.tet_tag,entity_resolver,3,caller;required=true))
+    if isempty(m.tets)
+        return _adapt_triangles(m,field,entities,vertices,niter,max_nodes,max_triangles,strict,caller)
+    end
     embedded_faces=Set{NTuple{3,Int32}}()
-    for f in axes(m.tris,2)
-        push!(embedded_faces,_adapt_face_key(m.tris[1,f],m.tris[2,f],m.tris[3,f]))
-    end
     embedded_edges=Set{Tuple{Int32,Int32}}()
-    for s in axes(m.segs,2)
-        push!(embedded_edges,_adapt_ek(m.segs[1,s],m.segs[2,s]))
-    end
     mesh=m;splits=0;collapses=0;swaps=0;iterations=0;refined_stable=false
     for iteration in 1:Int(niter)
         changed=false;iterations=iteration
         # 1. collapse short interior metric edges
-        mesh,ncollapse=_adapt_collapse_pass(mesh,field,entities,
+        mesh,ncollapse=_adapt_collapse_pass(mesh,field,entities[3],vertices,
             Float64(collapse_ratio),Float64(collapse_quality_floor))
         collapses+=ncollapse;changed|=ncollapse>0
-        mesh=_adapt_compact(mesh)
+        ncollapse==0 || (mesh=_adapt_compact(mesh,vertices))
         # 2. quality-driven edge swaps (boundary cells embedded/frozen)
+        # Both compaction and refinement can change the protected node indices.
+        empty!(embedded_faces);empty!(embedded_edges)
+        for f in axes(mesh.tris,2)
+            push!(embedded_faces,_adapt_face_key(mesh.tris[1,f],mesh.tris[2,f],mesh.tris[3,f]))
+        end
+        for s in axes(mesh.segs,2)
+            push!(embedded_edges,_adapt_ek(mesh.segs[1,s],mesh.segs[2,s]))
+        end
         result=_gmsh_optimize_tetrahedra(mesh;
             embedded_faces=embedded_faces,embedded_edges=embedded_edges,
             relocate=false,threshold=Float64(quality_threshold),positive=true)
@@ -245,8 +292,11 @@ function adapt_mesh(m::Mesh,field::AbstractSizeField;
             break
         end
         refined=refine_to_size(mesh,field;
-            entity_resolver=entity_resolver,vertex_entities=vertex_entities,
-            max_nodes,max_tets,best_effort=!strict)
+            entity_resolver=entity_resolver,vertex_entities=vertices,
+            max_nodes,max_tets,max_triangles,best_effort=!strict)
+        if vertices!==nothing
+            append!(vertices,Iterators.repeated(nothing,size(refined.coords,2)-length(vertices)))
+        end
         moved=(size(refined.coords,2)!=size(mesh.coords,2) ||
                size(refined.tets,2)!=size(mesh.tets,2))
         moved && (splits+=1;changed=true)
@@ -258,14 +308,9 @@ function adapt_mesh(m::Mesh,field::AbstractSizeField;
     # guarantees it under `strict`; in best-effort mode residual violators are
     # counted and reported.
     unresolved=0
-    if !strict
-        dead=falses(size(mesh.tets,2))
-        tets=NTuple{4,Int32}[ntuple(k->mesh.tets[k,t],4) for t in axes(mesh.tets,2)]
-        for e in _adapt_tet_edges(tets,dead)
-            p=(mesh.coords[1,e[1]],mesh.coords[2,e[1]],mesh.coords[3,e[1]])
-            q=(mesh.coords[1,e[2]],mesh.coords[2,e[2]],mesh.coords[3,e[2]])
-            metric_edge_length(field,p,q)>1+1e-9 && (unresolved+=1)
-        end
+    if !strict || niter==0
+        scores=_adapt_scores(mesh,field,entities,vertices)
+        unresolved=count(>(1+1e-9),values(scores))
     end
     diag=validate(mesh)
     diag.ok || throw(ErrorException(
