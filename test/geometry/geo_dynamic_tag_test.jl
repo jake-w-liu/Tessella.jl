@@ -49,6 +49,30 @@ function _dynamic_tag_stderr(source::AbstractString)
     return (err,text)
 end
 
+@testset "Physical names preserve both quote delimiters and literal punctuation" begin
+    # Gmsh 4.15.2 assigns the implicit tag after the two explicit tags.
+    source="""
+        Point(1) = {0,0,0,1};
+        Physical Point('air"core', 2) = {1};
+        Physical Point(StrCat("air'", '"', "core"), 3) = {1};
+        Physical Point('x")=,a') = {1};
+        Physical Point(StrCat("a'(", '"', ")", ",b"), 6) = {1};
+        Physical Point(StrCat("a'", '"', "末\\"), 7) = {1};
+        Physical Point('A,"B', 9) = {1};
+        """
+    expected=Dict((0,2)=>"air\"core",(0,3)=>"air'\"core",(0,4)=>"x\")=,a",
+                  (0,6)=>"a'(\"),b",(0,7)=>"a'\"末\\",(0,9)=>"A,\"B")
+    result=_execute_dynamic_tag_source(source)
+    @test isempty(result.errors)
+    @test result.model.physical_names==expected
+    @test result.model.physical==Dict(tag=>[1] for tag in keys(expected))
+    mktemp() do path,io
+        write(io,source)
+        close(io)
+        @test Tessella.IO.read_geo_params(path).physical_groups==expected
+    end
+end
+
 @testset "bounded .geo geometry and Physical tag allocators" begin
     parsed=execute_geo(_GEO_DYNAMIC_TAG_FIXTURE)
     model=parsed.model
