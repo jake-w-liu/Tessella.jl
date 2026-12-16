@@ -1,5 +1,23 @@
 # Meshing benchmarks
 
+## MED and CGNS exchange in 0.3
+
+[The exchange benchmark](mesh_exchange.jl) builds triangular grids of
+512 and 32,768 cells and checks coordinates, connectivity and group tags
+before measuring. It reports the fastest of five warm reads and writes
+and the Julia allocation count in bytes for one additional call.
+File I/O, HDF5 and the operating system's cache affect elapsed time.
+These byte counts exclude allocations within the native HDF5 library.
+
+Run from the checkout using an environment with Tessella and HDF5.jl.
+
+```sh
+julia --startup-file=no --threads=1 --check-bounds=yes -O2 -e 'using Pkg; Pkg.activate(temp=true); Pkg.develop(path=pwd()); Pkg.add("HDF5"); include("benchmark/mesh_exchange.jl")'
+```
+
+The point-cloud and solid comparisons below are historical measurements
+on the specified builds. They do not measure the new exchange paths.
+
 ## Raw point-cloud benchmark
 
 This benchmark compares Tessella's Julia mesh kernels with Gmsh's public C API

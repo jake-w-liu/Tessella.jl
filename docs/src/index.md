@@ -2,8 +2,12 @@
 
 Tessella generates meshes in Julia, with exact geometric predicates, CAD
 modeling, size fields, and boundary recovery. Production meshing requires no
-external mesher or CAD executable. Julia 1.12 and later are accepted; CI tests
+external mesher or CAD executable. Tessella requires Julia 1.12 or later. CI tests
 Julia 1.12 and 1.13 on Linux, Windows, and macOS.
+
+The [0.3 release guide](release.md) covers adaptive sizing, curved
+quadrangles, tetrahedron generation, mesh exchange and changes affecting
+existing scripts.
 
 ## Install
 
@@ -40,8 +44,8 @@ The session API follows Gmsh conventions with Julia-style names. The
 [feature reference](reference/index.md) describes supported geometry, fields,
 constraints, formats, and post-processing. The API pages publish docstrings
 for the top-level functions and all submodules, including internal helpers.
-Support varies by geometry and operation; unsupported contexts raise explicit
-errors. Complete Gmsh parity is not guaranteed.
+Support varies by geometry and operation. Check the limits for your
+geometry before relying on a particular algorithm or file format.
 
 ## Use a mesh in Gridap
 
@@ -61,8 +65,10 @@ Pass an MSH 2.2 or 4.1 file, a `Mesh`, or a `MixedMesh`. The top-dimensional
 elements must use a single complete Lagrange simplex type, such as linear
 or quadratic tetrahedra. The importer sorts the corner vertices and applies
 the corresponding permutation to high-order nodes for conforming edge spaces.
-Physical group names become Gridap tags. Groups with the same numeric ID in
-different dimensions remain distinct. A cell written once per physical group
+Physical group names become Gridap tags. Equal numeric IDs in different
+dimensions can refer to different groups. Equal names share a Gridap tag.
+A shared name is ordered by its first physical number in the highest
+dimension where it occurs, so a new surface group cannot reorder materials. A cell written once per physical group
 in MSH 2.2 occupies one cell in the model.
 
 Neighboring curved cells must share interpolation nodes on their common
@@ -178,7 +184,7 @@ To get the `tessella` command, run `using Pkg; Pkg.Apps.add("Tessella")`
 in Julia. See [CLI controls](reference/cli_controls.md) for installation
 details and options, or run `julia -m Tessella --help`.
 
-Developed with substantial AI assistance. Maintainer: Jake Liu.
+Jake Liu maintains Tessella. Development includes substantial AI assistance.
 
 ## License
 

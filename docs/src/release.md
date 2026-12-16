@@ -1,0 +1,51 @@
+# What changed in 0.3
+
+Tessella 0.3 adds meshing algorithms and file formats to the Julia
+implementation. The minimum Julia version remains 1.12. The mesher runs
+without a Gmsh, Netgen or MMG executable or library.
+
+## Choosing a method
+
+| If you need to… | Use | Constraint |
+| --- | --- | --- |
+| Adapt an existing simplicial mesh to a scalar field | [GEO `AdaptMesh`](reference/cli_controls.md) | Coplanar linear triangles or linear tetrahedra. Set `meshAll` to zero |
+| Preserve a point or curve inside a curved patch | [OCC surface recombination](reference/occ_surface_recombination.md) | Full-quad modes 2 and 3 require a bounded nonperiodic B-spline or Bézier chart |
+| Advance a front from a triangulated boundary | [Volume algorithm 4](reference/frontal_volume.md) | Uses a conforming tetrahedral fill and scalar target sizes |
+| Adapt a volume while retaining surface triangles | [Volume algorithm 7](reference/metric_volume.md) | Scalar and anisotropic metrics guide local operations on interior tetrahedra |
+| Exchange a static unstructured mesh | [MED or CGNS](reference/hierarchical_meshes.md) | Load HDF5.jl. Use MSH 4.1 for periodic, partitioned or field data |
+
+The selectors `-algo netgen` and `-algo mmg3d` choose native algorithms
+4 and 7. Both were previously rejected. Existing scripts that depended
+on a rejection should select their intended algorithm explicitly.
+Use signed volumes, surface coverage and element quality to compare
+outputs. Neither selector promises an external mesher's exact connectivity.
+
+## Existing meshes and scripts
+
+- Repeated adaptation replaces the old elements in the session and retains
+  the tags of surviving nodes and unchanged cells. Coarsening protects
+  boundaries, embedded vertices and material interfaces.
+- MSH 2.2 element data now follows the emitted element number, including
+  preserved sparse IDs. For a cell emitted once per physical group, its
+  original data row refers to the first copy. Use MSH 4.1 for a single
+  cell with all of its memberships.
+- `API.open` and `API.merge` both inspect the header for unknown extensions.
+  A renamed MSH or POS file can therefore select a different reader than
+  in 0.2.
+- Gridap tags with the same name share memberships. When a boundary and
+  a volume share a name, the volume's physical number determines its
+  position among materials. Check material vectors previously built by
+  enumerating tags. For Bloch conditions use
+  `gridap_model(path; identify_periodic=false)` before building the
+  phase constraints.
+- CLI input files, logs, reports and partition outputs must use separate
+  destinations. The CLI now checks for aliases. Options supplied before
+  unrolling a GEO model take effect during execution. GEO `Exit` stops
+  automatic batch output and leaves existing destinations intact.
+
+## Verification
+
+The [testing guide](https://github.com/jake-w-liu/Tessella.jl/blob/main/test/README.md)
+lists the standard, optional extension and extended tests.
+The [benchmark guide](https://github.com/jake-w-liu/Tessella.jl/blob/main/benchmark/README.md)
+describes workloads and distinguishes kernel timings from first-use compilation.

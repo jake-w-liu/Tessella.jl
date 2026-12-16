@@ -23,7 +23,7 @@ for mod in modules
     name = string(mod)
     filename = name * ".md"
     open(joinpath(api_dir, filename), "w") do io
-        println(io, "# ", name, "\n\n```@meta\nCurrentModule = ", name, "\n```")
+        println(io, "# ", name, "\n\n```@meta\nEditURL = nothing\nCurrentModule = ", name, "\n```")
         println(io, "\n```@autodocs\nModules = [Main.", name, "]\nPublic = true\nPrivate = true\n```")
     end
     push!(api_pages, name => "api/" * filename)
@@ -44,7 +44,8 @@ makedocs(;
         canonical="https://jake-w-liu.github.io/Tessella.jl/stable/",
         edit_link="main",
         prettyurls=get(ENV, "CI", "false") == "true"),
-    pages=["Getting started" => "index.md", "Feature reference" => reference_pages,
+    pages=["Getting started" => "index.md", "What changed in 0.3" => "release.md",
+        "Feature reference" => reference_pages,
         "API" => api_pages, "Contributing" => "contributing.md"],
     checkdocs=:all,
     warnonly=false,
