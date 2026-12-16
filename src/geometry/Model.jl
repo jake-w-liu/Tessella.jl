@@ -46,7 +46,7 @@ import ..SizeField: metric_at, field_value
 using ..Geometry: box_surface, cylinder_surface, sphere_surface, cone_surface
 using ..Mesh3D: tetrahedralize, mesh_boolean, recover_segment3, recover_triangle3,
                 refine_to_size, _refine_gmsh_delaunay3, _refine_frontal3, _gmsh_optimize_tetrahedra,
-                _netgen_optimize_tetrahedra, _netgen_optimize_region,
+                _netgen_optimize_tetrahedra, _netgen_optimize_region, _refine_metric3,
                 _gopt_gamma, _gopt_area, _gmsh3_native_center
 using ..Mesh3D: mesh_covers_segment3, mesh_covers_triangle3,
                 _tet_edge_set, _volume_edge_set, _volume_cell_boundary_faces,
@@ -9673,7 +9673,7 @@ function _volume_metric_edge_field(m::GeoModel,t::Int,surface::Mesh,
         length(fields)==1 ? raw : MinAnisoField(Tuple(fields)))
 end
 
-# Unscaled tensor sizing source for the native hybrid 3-D inserter — the
+# Unscaled tensor sizing source for metric adaptation and hybrid insertion — the
 # `_volume_metric_edge_field` counterpart for cavity insertion. The
 # inserter's normalized queue radius reads `sqrt(RᵀMR)` against the raw
 # resolved metric (the `radius/lc` restatement), so the metric must NOT
@@ -11480,7 +11480,9 @@ metric: every tetrahedron edge's `metric_edge_length` is bounded by
 through the Loewner minimum. Ordinary Delaunay insertion keeps the scalar
 `size_at` contract — it does not yet consume metric tensors, so anisotropy on
 explicit (non-factory) volumes still collapses to the smallest directional
-size. An installed `size_callback` likewise keeps the scalar path.
+size. Set `model.meshing.algorithm_3d = 7` for metric adaptation with
+fixed boundary triangles and directional interior edge selection.
+An installed `size_callback` keeps the scalar path.
 """
 function mesh_model_volume(m::GeoModel, tag::Integer;
                            size_field::Union{Nothing,AbstractSizeField}=nothing,
@@ -11748,10 +11750,11 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         end
         return mesh
     end
-    m.meshing.algorithm_3d in (1,3,4,9) || throw(ArgumentError(
+    m.meshing.algorithm_3d in (1,3,4,7,9) || throw(ArgumentError(
         "$caller: Mesh.Algorithm3D=$(m.meshing.algorithm_3d) is not " *
         "implemented for ordinary native Volume[$t]; supported: " *
-        "1 (Delaunay), 3 (initial only), 4 (frontal), 9 (RTREE hex-combining fill), 10 (HXT)"))
+        "1 (Delaunay), 3 (initial only), 4 (frontal), 7 (metric adaptation), " *
+        "9 (RTREE hex-combining fill), 10 (HXT)"))
     if !isempty(m.volumes[t]) && !_model_factory_volume_encoding(m,t)
         hybrid=_model_native_hybrid_volume_input(m,t,_mesh_input,caller)
         if hybrid!==nothing
@@ -12001,15 +12004,25 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
     # place of the initial fill; re-bind the birth receipt so refinement and
     # the volume production below still observe a complete row/cell binding.
     _model_native_volume_rebind!(_native_initial_births,mesh)
-    # A fill that no recovery pass replaced keeps its full certificate; from
-    # here the complex changes only through cavity insertion and edge swaps,
-    # each of which certifies the face incidence of the cells it replaces.
+    # Delaunay and initial fills retain the topology certificate across
+    # certified cavity insertions and edge swaps. Frontal generation and
+    # metric adaptation get a fresh topology check after optimization.
     topology_certified=mesh===filled && m.meshing.algorithm_3d in (1,3,9)
     # Boundary/embedded recovery precedes insertion in meshGRegion. The
     # frontal path advances from the recovered faces, while the Delaunay
     # path selects cells by normalized circumradius. Algorithm 3 retains
     # the recovered initial complex.
-    if m.meshing.algorithm_3d==4 || (m.meshing.algorithm_3d in (1,9) && !legacy_factory)
+    if m.meshing.algorithm_3d==7
+        # The metric remesher freezes the entire input prefix. The final
+        # interior rows and cells therefore bind in one production step.
+        mode=_resolved_extend_from_boundary(m,3,t)
+        metric=_volume_metric_insertion_field(m,size_field,options,caller)
+        field=metric===nothing ?
+            FunctionSize(_ModelAlgorithmBackgroundSize(m,3,t,options,size_field,caller)) : metric
+        mesh,_=_refine_metric3(mesh,field;entity=(3,t),extend_boundary=mode>0 || mode==-3,
+            protected_faces,protected_edges)
+        _model_native_volume_rebind!(_native_initial_births,mesh)
+    elseif m.meshing.algorithm_3d==4 || (m.meshing.algorithm_3d in (1,9) && !legacy_factory)
         mode=_resolved_extend_from_boundary(m,3,t)
         receipt=_native_initial_births!==nothing &&
             _native_initial_births.cell_source===mesh ? _native_initial_births : nothing
