@@ -8722,55 +8722,34 @@ function _geo_physical_declaration(raw::AbstractString)
         source=String(strip(
             source[firstindex(source):prevind(source,lastindex(source))]))
     end
-    named=match(
-        r"^Physical\s+(Point|Curve|Line|Surface|Volume|GeoEntity\{[^{}]*\})\s*\(\s*\"([^\"]*)\"\s*(?:,\s*(.*?))?\s*\)\s*(=|\+=|-=|\*=|/=)\s*(.*)$",
+    prefix=match(
+        r"^Physical\s+(Point|Curve|Line|Surface|Volume|GeoEntity\{[^{}]*\})\s*\(",
         source)
-    if named!==nothing
-        raw_tag=named.captures[3]
-        tag_source=raw_tag===nothing ? nothing : String(strip(raw_tag))
-        tag_source!==nothing && isempty(tag_source) && return nothing
-        return (kind=String(named.captures[1]),
-                name=String(named.captures[2]),
-                name_source=nothing,
-                tag_source=tag_source,
-                op=String(named.captures[4]),
-                membership=String(strip(named.captures[5])))
-    end
-    unnamed=match(
-        r"^Physical\s+(Point|Curve|Line|Surface|Volume|GeoEntity\{[^{}]*\})\s*\(\s*(.*?)\s*\)\s*(=|\+=|-=|\*=|/=)\s*(.*)$",
-        source)
-    unnamed===nothing && return nothing
-    tag_source=String(strip(unnamed.captures[2]))
-    isempty(tag_source) && return nothing
-    # `PhysicalId: StringExpr | StringExpr ',' FExpr` with a computed name,
-    # e.g. `Physical Volume(Sprintf("volume_%g", k), k)`: the name is the
-    # leading StringExpr call, the tag what follows its top-level comma.
+    prefix===nothing && return nothing
+    # Both quote delimiters are literal in GEO. A name may contain a comma
+    # or even ")=", and a StringExpr may nest calls inside the argument list.
+    opener=lastindex(prefix.match)
+    closer=_geo_matching_delim(source,opener)
+    closer==0 && return nothing
+    rhs=match(r"^\s*(=|\+=|-=|\*=|/=)\s*(.*)$",SubString(source,nextind(source,closer)))
+    rhs===nothing && return nothing
+    id=strip(SubString(source,nextind(source,opener),prevind(source,closer)))
+    isempty(id) && return nothing
+    head=match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(",id)
     name_source=nothing
-    head=match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(",tag_source)
-    if head!==nothing && head.captures[1] in _GEO_STRING_FUNCTIONS
-        depth=0;quoted=false;split_at=0
-        for (index,character) in pairs(tag_source)
-            if character=='"'
-                quoted=!quoted
-            elseif !quoted
-                character=='(' && (depth+=1)
-                character==')' && (depth-=1)
-                if character==',' && depth==0
-                    split_at=index;break
-                end
-            end
-        end
-        if split_at==0
-            name_source=tag_source;tag_source=nothing
-        else
-            name_source=String(strip(tag_source[firstindex(tag_source):prevind(tag_source,split_at)]))
-            tag_source=String(strip(tag_source[nextind(tag_source,split_at):end]))
-            isempty(tag_source) && return nothing
-        end
+    if first(id) in ('"','\'') ||
+            (head!==nothing && head.captures[1] in _GEO_STRING_FUNCTIONS)
+        args=_geo_split_args(id,"Physical $(prefix.captures[1])")
+        length(args) in (1,2) || return nothing
+        name_source=args[1]
+        tag_source=length(args)==1 ? nothing : args[2]
+        tag_source!==nothing && isempty(tag_source) && return nothing
+    else
+        tag_source=String(id)
     end
-    return (kind=String(unnamed.captures[1]),name=nothing,name_source=name_source,
-            tag_source=tag_source,op=String(unnamed.captures[3]),
-            membership=String(strip(unnamed.captures[4])))
+    return (kind=String(prefix.captures[1]),name_source=name_source,
+            tag_source=tag_source,op=String(rhs.captures[1]),
+            membership=String(strip(rhs.captures[2])))
 end
 
 # `Physical GeoEntity{d}(tag) op {members}` — upstream's `GeoEntity`
@@ -11211,7 +11190,7 @@ function read_geo_params(path;max_file_bytes=typemax(Int),_onelab_action::Abstra
         physical=_geo_physical_declaration(body)
         if physical!==nothing
             dim=_geo_physical_kind_dim(physical,context,"read_geo_params")
-            name=physical.name_source===nothing ? physical.name :
+            name=physical.name_source===nothing ? nothing :
                 _geo_eval_string(physical.name_source,context,"read_geo_params Physical name")
             # `setPhysicalName(name, dim, T)` on the name->tag mirror: a bound
             # name resolves to its (possibly negative) tag; otherwise the
