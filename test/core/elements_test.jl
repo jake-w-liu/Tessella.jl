@@ -4001,6 +4001,31 @@ end
     @test occursin("100 0.10000000000000001\n200 0.20000000000000001\n"*
         "\$EndElementData",v4_dense_text)
 
+    # An MSH2 export with explicit owners can copy each cell for both
+    # physical groups. Each source row follows its cell's first record.
+    grouped_in=joinpath(directory,"grouped-v4.msh")
+    write(grouped_in,replace(v4_source,"9 0 0 0 1 1 0 0 0"=>
+                                         "9 0 0 0 1 1 0 2 5 7 0"))
+    grouped=ElementsUnderTest.read_mixed_msh(grouped_in)
+    projected=ElementsUnderTest.MixedMesh(grouped.coords,grouped.blocks;
+        entity_data=grouped.entity_data,elementary_entities=grouped.entity_data.block_entities,
+        data_sections=grouped.data_sections)
+    for binary in (false,true), preserve_numbering in (false,true)
+        out=joinpath(directory,"grouped-$binary-$preserve_numbering.msh")
+        ElementsUnderTest.write_mixed_msh(out,projected;version=2.2,binary,preserve_numbering)
+        back=ElementsUnderTest.read_mixed_msh(out)
+        records=preserve_numbering ? Int32[1,2] : Int32[1,3]
+        @test only(back.blocks).tags==(preserve_numbering ? Int32[5,5] : Int32[5,7,5,7])
+        @test only(back.blocks).nodes[:,records]==only(grouped.blocks).nodes
+        @test [(s.name,s.nodes,s.elements,s.row_nodes,s.implicit_nodes,s.values)
+               for s in back.data_sections]==
+              [(name,nodes,isempty(elements) ? elements : records,counts,implicit,values)
+               for (name,nodes,elements,counts,implicit,values) in expected]
+        if preserve_numbering && !binary
+            @test occursin("100 1 2 5 9 1 2\n200 1 2 5 9 2 3\n",read(out,String))
+        end
+    end
+
     # Binary v4 output stores view-data rows in Gmsh's binary record layout;
     # the explicit-tag section re-emerges in the connectivity-implied dialect
     # because its node column coincides with the connectivity.

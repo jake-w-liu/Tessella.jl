@@ -985,6 +985,7 @@ function option(name::AbstractString, value::Real)
                         "Mesh.PartitionPrismWeight","Mesh.PartitionPyramidWeight",
                         "Mesh.PartitionLineWeight","Mesh.PartitionTrihedronWeight",
                         "Mesh.Binary","PostProcessing.Binary",
+                        "PostProcessing.SaveMesh","PostProcessing.SaveInterpolationMatrices",
                         "Print.X3dSurfaces","Print.X3dEdges","Print.X3dVertices",
                         "General.Terminal","General.Verbosity","General.NumThreads")
             # Gmsh stores `(int)val` — truncation, not a 0/1 restriction.

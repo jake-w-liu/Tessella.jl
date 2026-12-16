@@ -1,42 +1,61 @@
-# List-based view exports
+# Export list views
 
-`API.view.write(tag, path)` accepts `.pos`, `.txt`, `.csv` and `.vtk` for
-list-based views. List data store all x coordinates, then all y and all z
-coordinates, followed by component/node values for every time step.
+`API.view.write(tag, path)` exports one list view as text. The extension
+selects the format. Setting `PostProcessing.Binary` produces a warning
+and the writer still emits text. Format and data checks run before the
+destination is opened.
 
-TXT writes one numeric row per element/time pair. Each corner contributes
-`step time 0 element x y z value...`. Steps and element ordinals start at zero;
-caller-owned implicit list times are the step indices, while imported POS
-records retain their declared physical TIME values. CSV separates the same fields with commas.
-Coordinates and values use 17 significant digits. Scalar, vector and tensor
-records retain 1, 3 and 9 components. TXT/CSV permit mixed component counts,
-so row widths follow each element's shape and component count.
+| Format | Best suited to | Append with `API.view.write(tag, path, true)` |
+| --- | --- | --- |
+| `.pos` | Parsed list views with annotations and no interpolation matrices | Yes |
+| `.msh` | Mesh-based export of supported linear and higher-order records | No |
+| `.txt`, `.csv` | Numeric rows, including mixed component counts | Yes |
+| `.vtk` | Linear cells with a common component count | No |
 
-VTK writes an ASCII legacy unstructured grid. Every element retains its own
-points: coincident coordinates can carry different values. Linear point,
-line, triangle, quadrangle, tetrahedron, hexahedron, prism and pyramid cells
-are supported. Global `TIME` field data records all step times; point arrays
-`step_0`, `step_1`, ... retain every step. Scalars use `SCALARS`, vectors use
-`VECTORS`, and tensors use nine-component `FIELD` arrays to preserve
-nonsymmetric input. VTK requires one common component count and rejects mixed
-scalar/vector/tensor storage. VTK append is rejected; TXT/CSV append adds rows.
-`PostProcessing.Binary` produces an ASCII-only warning for these formats.
-Payload and format validation occur before opening the destination.
+For [model-based views](model_view_exports.md), CSV and VTK use different
+layouts. To export the current mesh, use [`API.write`](model_export.md).
 
-Tessella emits whitespace TXT records, comma-separated CSV and valid VTK.
-The CSV and VTK representations differ from Gmsh 4.15.2's whitespace-table
-extension aliases. Corrupted mixed
-list/model storage and high-order list records remain unsupported export
-contexts. Valid [representation transitions](view_representations.md) now
-replace inactive storage and export through their actual new representation.
+## POS and MSH
 
-Model-based views use their own [CSV schema and VTK arrays](model_view_exports.md).
+POS preserves the view name, supported list records, `T2` and `T3`
+annotations and declared times, including times on empty views.
+[POS import](session_pos_import.md) can read interpolation matrices, but
+the session POS writer rejects views with those matrices.
 
-Format references: [Gmsh list-data tutorial](https://gmsh.info/doc/texinfo/gmsh.html#x3),
-[VTK legacy format](https://docs.vtk.org/en/latest/vtk_file_formats/vtk_legacy_file_format.html),
-[VTK cell types](https://github.com/Kitware/VTK/blob/master/Common/DataModel/vtkCellType.h).
+MSH output always uses ASCII 2.2 and warns when `Mesh.MshFileVersion`
+specifies another version. Identical coordinates share a node. Each
+record becomes an element in stored node order, with one `ElementNodeData`
+section per step. The shape and geometry node count must correspond to a
+supported MSH element type.
 
-[Session time metadata](view_time.md) derives ordinary list-step counts and
-selects displayed physical times while retaining the actual data arrays.
-Imported TIME history survives updates; the lossless writer rejects mismatched
-TIME/value counts.
+By default, `InterpolationScheme` stores the two value matrices for each
+bound family. Additional geometry matrices are omitted. Set
+`PostProcessing.SaveInterpolationMatrices = 0` to omit the scheme.
+The first populated record type sets the component count for every row.
+The writer truncates wider rows and pads shorter rows with zeros. Use
+TXT or CSV to retain mixed scalar, vector and tensor widths.
+
+## TXT, CSV and VTK
+
+TXT and CSV write one row per element and time step. Each node contributes
+`step time 0 element x y z value...`. Step and element indices start at zero.
+TXT uses whitespace and CSV uses commas. Numbers use 17 significant digits.
+Scalar, vector and tensor values have 1, 3 and 9 components respectively.
+If a scheme has different counts of geometry and value nodes, the writer
+includes only pairs for which both coordinates and values exist.
+
+VTK writes an ASCII legacy unstructured grid. Each element owns its points,
+so coincident coordinates can carry different values. Supported shapes are
+linear points, lines, triangles, quadrangles, tetrahedra, hexahedra, prisms
+and pyramids. A view with a bound scheme, a higher-order suffix or mixed
+component counts cannot be exported as VTK. The global `TIME` array stores
+the physical times. Arrays `step_0`, `step_1` and so on use `SCALARS`,
+`VECTORS` or a nine-component `FIELD` for nonsymmetric tensors.
+
+MSH, TXT, CSV and VTK require a common step count across the records.
+They use [imported times](view_time.md) where available and fill missing
+times with the step index. Extra times and text annotations are omitted.
+
+See the [Gmsh list-data tutorial](https://gmsh.info/doc/texinfo/gmsh.html#x3),
+[VTK legacy format](https://docs.vtk.org/en/latest/vtk_file_formats/vtk_legacy_file_format.html)
+and [VTK cell types](https://github.com/Kitware/VTK/blob/master/Common/DataModel/vtkCellType.h).

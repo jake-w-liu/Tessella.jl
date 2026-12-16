@@ -71,6 +71,50 @@ end
     end
 end
 
+@testset "MSH2 view rows follow cells across physical group copies" begin
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        A.option("Mesh.MshFileVersion", 2.2)
+        A.model.add("segments")
+        A.model.add_discrete_entity(1, 9)
+        for group in (5, 7)
+            A.model.add_physical_group(1, [9]; tag=group)
+        end
+        A.mesh.add_nodes(1, 9, [10, 20, 30], [0., 0., 0., 1., 0., 0., 2., 0., 0.])
+        A.mesh.add_elements_by_type(9, 1, [101, 201], [10, 20, 20, 30])
+        view = A.view.add("segment values")
+        A.view.add_model_data(view, 0, "segments", "ElementData", [101, 201], [[42.], [84.]])
+        mktempdir() do directory
+            path = joinpath(directory, "segments.msh")
+            for binary in (0, 1)
+                A.option("PostProcessing.Binary", binary)
+                A.view.write(view, path)
+                mesh = Tessella.read_mixed_msh(path)
+                section = only(mesh.data_sections)
+                if binary == 1
+                    @test only(mesh.blocks).tags == Int32[5, 7, 5, 7]
+                end
+                @test section.values == [42., 84.]
+                @test only(mesh.blocks).nodes[:, section.elements] == Int32[1 2; 2 3]
+                @test any(s -> s.name == "InterpolationScheme", mesh.ancillary_sections)
+            end
+
+            # A view without its mesh retains the original element tags.
+            A.option("PostProcessing.Binary", 0)
+            A.option("PostProcessing.SaveMesh", 0)
+            A.option("PostProcessing.SaveInterpolationMatrices", 0)
+            A.view.write(view, path)
+            text = replace(read(path, String), "\r\n" => "\n")
+            @test !occursin("\$Nodes", text) && !occursin("\$Elements", text)
+            @test !occursin("\$InterpolationScheme", text)
+            @test occursin("101 42\n201 84\n\$EndElementData", text)
+        end
+    finally
+        A.finalize()
+    end
+end
+
 @testset "quadratic pyramid interpolation exports with its model data" begin
     A.initialize()
     try

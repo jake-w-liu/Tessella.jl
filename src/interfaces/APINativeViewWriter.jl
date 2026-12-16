@@ -313,9 +313,12 @@ function _native_view_writer_payload(view,group,mesh;version,binary::Bool,save_m
     source_nodes=data.external_node_tags
     source_cells=UInt64[uid for tags in data.external_element_tags for uid in tags]
     node_map=Dict(uid=>uid for uid in source_nodes);element_map=Dict(uid=>uid for uid in source_cells)
+    # Only the binary MSH2 mesh writer expands physical memberships. Share
+    # its layout so those extra records also shift the following view rows.
+    v2=save_mesh && binary && version==2.2 ? Elements._mixed_v2_layout(mesh,false) : nothing
     if save_mesh && version==2.2
         node_map=Dict(uid=>UInt64(i) for (i,uid) in enumerate(source_nodes))
-        _,emitted=Elements._mixed_v2_order(mesh)
+        emitted=binary ? v2.write_tags : last(Elements._mixed_v2_order(mesh))
         element_map=Dict(uid=>emitted[bi][column] for (bi,tags) in enumerate(data.external_element_tags)
             for (column,uid) in enumerate(tags))
     end
@@ -333,7 +336,7 @@ function _native_view_writer_payload(view,group,mesh;version,binary::Bool,save_m
         if !binary
             _native_view_writer_ascii_mesh(io,mesh,version,names)
         elseif version==2.2
-            Elements._write_mixed_v2_binary(io,mesh,names,true,nothing)
+            Elements._write_mixed_v2_binary(io,mesh,names,true,nothing,v2)
         else
             Elements._write_mixed_v4_binary(io,mesh,names,true,nothing,true)
             mesh.partition_data===nothing || Elements._write_mixed_ghost_elements(io,
