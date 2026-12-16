@@ -34,7 +34,7 @@ using ..Elements: ElementBlock, MixedElementBlock, MixedEntity,
 using ..Refine: Refine
 using ..Mesh2D: constrained_delaunay, refine!, classify_interior, to_mesh,
                 _vert, _is_ghost_tri, _is_ghost_v
-using ..SizeField: AbstractField, AbstractSizeField, AbstractAnisoField,
+using ..SizeField: _DistanceCurve, AbstractField, AbstractSizeField, AbstractAnisoField,
                    ConstantSize, FunctionSize, MinSize,
                    MinAnisoField, Metric3, metric_size, PostViewField,
                    BoundedSize,
@@ -11212,6 +11212,57 @@ _model_occ_curved_surface(m::GeoModel,surface::Int) =
       # tessellate their (u,v) domain exactly like the analytic kinds.
       (get(sg,:occ,nothing) in (:tensor_bspline,:tensor_bezier) &&
        hasproperty(sg,:pcurves))))
+
+# Resolve a CAD target for both GEO and the session field builder.
+# Interior nodes of a meshed curve are already attractors. Fill the rest
+# of the sampling budget on its parameter interval, excluding endpoints.
+function _model_field_curve_points(m,tag,caller,sampling,limit)
+    lo,hi=_model_curve_param_bounds(m,tag,caller)
+    params=get(m.curve_params,tag,nothing)
+    count_nodes=params===nothing ? 0 : count(t->lo<t<hi,params)
+    count_nodes<=limit && max(0,sampling-2)<=limit || throw(ArgumentError(
+        "build_geo_size_field: curve sampling exceeds remaining max_distance_samples=$limit"))
+    points=NTuple{3,Float64}[]
+    sizehint!(points,max(count_nodes,sampling-2))
+    if params!==nothing
+        for u in params
+            lo<u<hi || continue
+            push!(points,_model_curve_part_point(m,tag,Float64(u),caller))
+        end
+    end
+    n=sampling-count_nodes
+    for i in 1:n-2
+        u=lo+(hi-lo)*(i/(n-1))
+        push!(points,_model_curve_part_point(m,tag,u,caller))
+    end
+    return points
+end
+
+function _model_field_entity_mesh(m::GeoModel,dim::Int,name::AbstractString,
+                                caller::AbstractString)
+    tag=tryparse(Int,String(name))
+    if tag===nothing
+        numeric=tryparse(Float64,String(name))
+        (numeric===nothing || !isinteger(numeric) ||
+         numeric<typemin(Int) || numeric>typemax(Int)) && return nothing
+        tag=Int(numeric)
+    end
+    if dim==0
+        haskey(m.points,tag) || return nothing
+        return Mesh(reshape(collect(Float64.(m.points[tag])),3,1))
+    elseif dim==1
+        haskey(m.curves,tag) || return nothing
+        return _DistanceCurve((sampling,limit)->
+            _model_field_curve_points(m,tag,caller,sampling,limit))
+    elseif dim==2
+        haskey(m.surfaces,tag) || return nothing
+        if _model_occ_curved_surface(m,tag)
+            return _model_occ_curved_surface_mesh(m,tag,caller)
+        end
+        return _model_planar_surface_mesh(m,tag,caller;include_embeddings=false)
+    end
+    return nothing
+end
 
 function _model_volume_surface_mesh(m::GeoModel,surface::Int,
                                     caller::AbstractString;kwargs...)
