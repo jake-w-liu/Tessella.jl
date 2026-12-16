@@ -242,7 +242,7 @@ function _model_export_write(filename)
             "$caller: unsupported MSH extension `$extension` (supported " *
             "aliases: .msh, .msh2/.msh22 for MSH 2.2, .msh4/.msh41 for MSH 4.1)"))
     end
-    (haskey(_MSH_EXTENSION_VERSIONS,extension) ||
+    (haskey(_MSH_EXTENSION_VERSIONS,extension) || extension in IO._HDF_MESH_EXTENSIONS ||
         extension in (".unv",".mesh",".meshb",".stl",".su2",".bdf",".nas",
                       ".inp",".neu",".p3d",".mail",".ir3",".diff",".vtk",
                       ".off",".obj",".ply2",".dat",".m",".wrl",".vrml",".key",
@@ -250,7 +250,7 @@ function _model_export_write(filename)
         "$caller: current-model export supports .msh, .msh2/.msh22, " *
         ".msh4/.msh41, .unv, .mesh, .meshb, .stl, .su2, .bdf, .nas, .inp, " *
         ".neu, .p3d, .mail, .ir3, .diff, .vtk, .off, .obj, .ply2, .dat, .m, " *
-        ".wrl/.vrml, .key, .rad, .x3d and .celum"))
+        ".wrl/.vrml, .key, .rad, .x3d, .celum, .med and .cgns"))
     return lock(STATE_LOCK) do
         model=_model_locked()
         save_all=!iszero(get(OPTIONS,"Mesh.SaveAll",0.0))
@@ -278,6 +278,10 @@ function _model_export_write(filename)
                     joinpath(dirname(filename),
                         splitext(basename(filename))[1]*"_topology.pro"),target)
             end
+        elseif extension in IO._HDF_MESH_EXTENSIONS
+            target=_model_export_mesh(model,LAST_MESH[],LAST_MESH_CLASS[],4.1,
+                save_all,caller)
+            IO._write_hdf_mesh(filename,target)
         elseif extension==".stl"
             # Gmsh's writeSTL saves the surfaces of physical groups (all of
             # them with Mesh.SaveAll or when there is no group).
@@ -364,53 +368,35 @@ function _model_export_write(filename)
 end
 
 """
-    write(filename)
+    write(filename) -> nothing
 
-Write the current model's actual mesh to a `.msh`, `.msh2`, `.msh22`, `.msh4`,
-`.msh41`, `.stl`, `.unv`, `.mesh`, `.meshb`, `.su2`, `.bdf`, `.nas`, `.inp`,
-`.neu`, `.p3d`, `.mail`, `.ir3`, `.diff` or `.vtk` file. `.msh` uses `Mesh.MshFileVersion`
-to select 2.2 or 4.1 while the versioned aliases force the corresponding
-dialect; `.msh1`, `.msh3` and `.msh40` reject. `Mesh.Binary` selects the
-encoding, and `Mesh.SaveAll`
-controls physical selection for MSH and the foreign formats. `.stl` writes
-ASCII or binary surface facets according to `Mesh.Binary`
-(quads split on the first-third vertex diagonal) and
-rejects volume elements; MSH4 preserves actual UIDs and retained periodic,
-partition, ghost, and data metadata. MSH4 retains an explicit physical group
-zero. MSH2 uses dense numbering and treats zero as unassigned.
-`.unv` emits I-DEAS node and element datasets 2411 and 2412. By default
-dataset 2477 records element membership in all physical groups, including
-group zero. `Mesh.SaveGroupsOfElements` and `Mesh.SaveGroupsOfNodes` select
-the element and node groups to write.
-`.mesh` emits INRIA/Medit sections with `ref` carrying the physical tag (or
-entity tag when no physical tag is set); `.meshb` emits the same sections in
-the libMeshb binary (GMF keyword) encoding; `.su2` emits NDIME/NPOIN/NELEM with
-physical groups as named MARKER sections; `.bdf`/`.nas` emit Nastran
-GRID and element cards with the physical tag in the property-id field; `.inp`
-emits Abaqus `*NODE`/`*ELEMENT` blocks plus `*ELSET`/`*NSET` physical
-sections (entity sets use the `Volume|Surface|Line|Point<tag>` convention);
-`.neu` emits a Gambit neutral deck with `ELEMENT GROUP` sections per top-dim
-physical tag and `BOUNDARY CONDITIONS` sections resolved from dim-1 physical
-cells; `.mail` emits the CEA triangulation deck (` nv nt` header,
-`%19.10E` vertex rows, dense index triples and ` 0 0 0` edge placeholders)
-keeping only triangle cells; `.ir3` emits the Iridium deck (`33` format
-line, `numVertices num2D num3D` header, `%.16g` vertex rows and
-self-describing `num tag numVert` records with per-dimension numbering)
-whose tag field carries the elementary entity tag (the upstream
-`Mesh.SaveElementTagType` default; `IO.write_ir3` also honors values 1–3);
-`.diff` emits the Diffpack/GridFE deck (counted banner, `[k]`-tagged node
-rows, top-dimension `Elm*` records whose subdomain column is each entity's
-physical tag set — one record per membership — or the entity tag when no
-physical groups exist);
-`.vtk` emits a legacy ASCII unstructured grid
-(`POINTS`/`CELLS`/`CELL_TYPES`, physical tags as a `CellEntityIds` scalar
-section when present) with the lattice-verified VTK node orderings the
-model-view writer uses; `.p3d` writes only
-entities with structured transfinite grids upstream, so every export
-rejects with "no structured grids to save". The foreign formats retain
-neither partitions, periodic links nor data
-sections. `.unv`, `.su2`, `.inp` and `.neu` retain physical names.
-Unsupported metadata/format combinations reject before replacing the target.
-The model, mesh cache, views, counters, and model filename remain unchanged.
+Export the current mesh without changing the model, associated filename,
+tags or views. Use `API.view.write(tag, filename)` to save a selected view.
+
+The extension is case insensitive. `.msh` uses `Mesh.MshFileVersion` (default
+4.1). Use `.msh2` or `.msh22` to force 2.2, and `.msh4` or `.msh41` to force
+4.1. `Mesh.Binary` selects binary output for MSH and STL.
+
+Physical groups select elements unless there are no memberships or
+`Mesh.SaveAll` is enabled. `Mesh.ScalingFactor` scales output coordinates.
+MSH 4.1 preserves public tags, group zero, unused nodes on selected entities
+and supported periodic, partition, ghost and mesh data records. MSH 2.2
+writes referenced nodes only and clears element memberships with
+`Mesh.SaveAll = 1`. It rejects partition metadata. To keep stored element
+tags in place of dense numbering, set `Mesh.PreserveNumberingMsh2 = 1`.
+If selection drops a retained periodic or data reference, try MSH 4.1
+with `Mesh.SaveAll = 1`.
+
+Other writers can omit element families or metadata. The following groups
+of extensions select additional formats.
+
+- `.unv`, `.mesh`, `.meshb`, `.su2`, `.bdf`, `.nas`, `.inp`, `.neu`, `.ir3`,
+  `.diff`, `.dat`, `.m`, `.key`, `.rad` and legacy ASCII `.vtk`.
+- `.stl`, `.mail`, `.off`, `.obj`, `.ply2`, `.wrl`, `.vrml` and `.x3d`.
+  STL needs explicit surface elements to produce facets.
+- MED (`.med`, `.mmed`, `.omm`) and CGNS (`.cgns`) with HDF5.jl loaded.
+
+PLOT3D (`.p3d`), CELUM (`.celum`) and unsupported extensions such as
+`.msh1`, `.msh3` and `.msh40` fail before writing.
 """
 write(filename)=_model_export_write(filename)

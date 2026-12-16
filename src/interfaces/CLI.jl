@@ -236,7 +236,7 @@ const _FORMAT_EXTENSIONS=Dict{String,String}(
     "vtk"=>".vtk","off"=>".off","obj"=>".obj","ply2"=>".ply2",
     "dat"=>".dat","m"=>".m","wrl"=>".wrl","vrml"=>".wrl",
     "key"=>".key","rad"=>".rad","x3d"=>".x3d","celum"=>".celum",
-    "geo_unrolled"=>".geo_unrolled")
+    "med"=>".med","cgns"=>".cgns","geo_unrolled"=>".geo_unrolled")
 
 # Output filename extensions `API.write`/`write_msh` can serialize — the MSH
 # dialects plus the foreign-mesh writers. `.geo_unrolled` routes to the
@@ -245,7 +245,7 @@ const _MESH_OUTPUT_EXTENSIONS=(".msh",".msh2",".msh22",".msh4",".msh41")
 const _FOREIGN_OUTPUT_EXTENSIONS=(".stl",".unv",".mesh",".meshb",".su2",
     ".bdf",".nas",".inp",".neu",".p3d",".mail",".ir3",".diff",".vtk",
     ".off",".obj",".ply2",".dat",".m",".wrl",".vrml",".key",".rad",
-    ".x3d",".celum")
+    ".x3d",".celum",IO._HDF_MESH_EXTENSIONS...)
 
 # Upstream `-format` names (CreateFile.cpp `GetKnownFileFormats`) that exist
 # but have no Tessella writer — rejected as "not implemented" rather than
@@ -256,8 +256,6 @@ const _UNIMPLEMENTED_FORMATS=Dict{String,String}(
     "opt"=>"optimizer-report output",
     "vis"=>"visibility output",
     "txt"=>"GUI view text output",
-    "cgns"=>"CGNS output",
-    "med"=>"MED output",
     "rmed"=>"MED field output",
     "py_unrolled"=>"unrolled Python script output",
     "gif"=>"image capture",
@@ -291,8 +289,6 @@ const _UNIMPLEMENTED_EXTENSIONS=Dict{String,String}(
     ".opt"=>"optimizer-report output",
     ".vis"=>"visibility output",
     ".txt"=>"GUI view text output",
-    ".cgns"=>"CGNS output",
-    ".med"=>"MED output",
     ".rmed"=>"MED field output",
     ".py_unrolled"=>"unrolled Python script output",
     ".gif"=>"image capture",
@@ -660,6 +656,7 @@ end
 # rewrites it as binary MSH 4.1 — the same `OpenProject` + `CreateOutputFile`
 # pipeline upstream runs for foreign formats.
 const _CONVERT_MESH_READERS=Dict{String,Function}(
+    (ext=>IO._read_hdf_mesh for ext in IO._HDF_MESH_EXTENSIONS)...,
     ".stl"=>p->IO.read_stl(p),
     ".unv"=>p->IO.read_unv(p).mesh,
     ".mesh"=>p->IO.read_mesh(p).mesh,
@@ -2081,6 +2078,7 @@ function _session_main(files,preludes,numeric_options;
     # before the file loop — `Mesh.SwitchElementTags` swaps MSH 2.2
     # elementary/physical fields during import.
     session_preopen_names=("Mesh.SwitchElementTags","Mesh.IgnorePeriodicity",
+        "Mesh.MedImportGroupsOfNodes",
         "Geometry.MatchGeomAndMesh",
         "Geometry.MatchMeshScaleFactor","Geometry.MatchMeshTolerance")
     preopen_values=Dict{String,Float64}()

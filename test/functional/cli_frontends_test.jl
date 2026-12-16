@@ -343,7 +343,10 @@ end
         # the imported cell's owner entity follows the swapped elementary tag.
         function imported_owners(path,switch)
             A.initialize()
-            A.OPTIONS["Mesh.SwitchElementTags"]=switch ? 1.0 : 0.0
+            A.option("Mesh.SwitchElementTags",switch ? 2.9 : 0.0)
+            @test A.option("Mesh.SwitchElementTags")==Float64(switch)
+            A.option("Mesh.PreserveNumberingMsh2",2.9)
+            @test A.option("Mesh.PreserveNumberingMsh2")==2.0
             A.open(path)
             mesh=lock(A.STATE_LOCK) do
                 A.LAST_MESH[]

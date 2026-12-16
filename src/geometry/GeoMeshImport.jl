@@ -420,7 +420,7 @@ end
 # A real file frontend can stage this same importer without generating a GEO
 # wrapper or installing a temporary model in the live API session.
 function _geo_stage_mesh_file(file;context_lc=1.0,forced_bbox=false,
-                              switch_tags=false,ignore_periodicity=true)
+                              switch_tags=false,med_node_groups=false,ignore_periodicity=true)
     model=GeoModel();context=_GeoNumericContext()
     model.name=splitext(basename(file))[1]
     context.file_name=String(file)
@@ -428,6 +428,8 @@ function _geo_stage_mesh_file(file;context_lc=1.0,forced_bbox=false,
     context.native_context_forced_bbox=forced_bbox
     # `Mesh.SwitchElementTags` is a stored option like any other — the API
     # session's option table seeds it into the staged context.
+    med_node_groups &&
+        (context.option_numbers[("Mesh",0,"MedImportGroupsOfNodes")]=1.0)
     switch_tags &&
         (context.option_numbers[("Mesh",0,"SwitchElementTags")]=1.0)
     ignore_periodicity ||
@@ -451,11 +453,13 @@ function _geo_seed_mesh_context!(context,seed)
 end
 
 function _geo_stage_mesh_merge(file,model,seed;context_lc=1.0,forced_bbox=false,
-                               switch_tags=false,ignore_periodicity=true,match_options=nothing)
+                               switch_tags=false,med_node_groups=false,ignore_periodicity=true,match_options=nothing)
     context=_GeoNumericContext();_geo_seed_mesh_context!(context,seed)
     context.file_name=String(file)
     context.native_context_lc=context_lc
     context.native_context_forced_bbox=forced_bbox
+    med_node_groups &&
+        (context.option_numbers[("Mesh",0,"MedImportGroupsOfNodes")]=1.0)
     switch_tags &&
         (context.option_numbers[("Mesh",0,"SwitchElementTags")]=1.0)
     ignore_periodicity ||
@@ -643,6 +647,29 @@ function _geo_import_zero_groups!(m,groups,prior=nothing)
 end
 
 function _geo_import_mesh_file!(m,context,file,caller)
+    io_mod=getfield(parentmodule(@__MODULE__),:IO)
+    if lowercase(splitext(file)[2]) in io_mod._HDF_MESH_EXTENSIONS
+        _geo_match_active(m,context) && throw(ArgumentError(
+            "$caller: geometric matching requires MSH input"))
+        node_groups=!iszero(_geo_option_number(context,"Mesh",0,"MedImportGroupsOfNodes"))
+        mixed=io_mod._read_hdf_mesh(file;node_groups)
+        data=mixed.entity_data
+        # The reader owns this detached mesh. Shift file-local labels on merge
+        # before exposing any records to the live model.
+        if !iszero(context.mesh_node_max)
+            tags=data.external_node_tags
+            map!(t->Base.checked_add(t,UInt64(context.mesh_node_max)),tags,tags)
+        end
+        if !iszero(context.mesh_element_max)
+            for tags in data.external_element_tags
+                map!(t->Base.checked_add(t,UInt64(context.mesh_element_max)),tags,tags)
+            end
+        end
+        identities=(node_tags=data.external_node_tags,element_tags=data.external_element_tags,
+            element_partitions=(),zero_groups=nothing,element_lookup_primed=false,
+            node_lookup_primed=false)
+        return _geo_publish_import_mesh!(m,context,mixed,identities,caller)
+    end
     _geo_import_cleared_native_factory!(m,context,file,caller) && return nothing
     # `Geometry.MatchGeomAndMesh` — `GeomMeshMatcher::match` grafts the file's
     # mesh onto the current model's entities instead of merging it.
@@ -651,6 +678,10 @@ function _geo_import_mesh_file!(m,context,file,caller)
     switch_tags=_geo_mesh_switch_tags(context)
     mixed,identities=Elements._read_mixed_msh_with_identities(file;switch_tags,
         ignore_periodicity_msh2=_geo_mesh_ignore_periodicity(context))
+    return _geo_publish_import_mesh!(m,context,mixed,identities,caller)
+end
+
+function _geo_publish_import_mesh!(m,context,mixed,identities,caller)
     # Old-style MSH 2.2 partition numbers are converted to partition entities
     # by the API session once the model is published.
     _IMPORT_MSH2_PARTITIONS[]=isempty(identities.element_partitions) ? nothing :
