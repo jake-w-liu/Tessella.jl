@@ -1918,7 +1918,7 @@ function _session_adapt_mesh!()
         new_parts,new_rows,new_owner=GeoExec._geo_adapt_rebuild_parts(
             m,ctx,adapted,caller)
         plan=Model._model_mesh_generate_higher(m,adapted,new_parts,new_rows,
-            new_owner,0,nothing,caller;operation=:bind_completed,
+            new_owner,0,nothing,caller;operation=:bind_completed,adapted=true,
             initial_max_node_tag=API.NODE_TAG_MAX[],
             initial_max_element_tag=API.ELEMENT_TAG_MAX[])
         cells=GeoExec._geo_adapt_carrier_cells(

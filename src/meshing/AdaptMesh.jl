@@ -204,6 +204,17 @@ end
 
 @inline _adapt_face_key(a,b,c)=_sorted_face3(a,b,c)
 
+# The optimizer gives new cells the first cavity's tag. An interface can
+# be represented solely by differing tet tags, without stored triangles.
+function _adapt_protect_interfaces!(edges,m)
+    allequal(m.tet_tag) && return
+    owner=Dict{Tuple{Int32,Int32},Int32}()
+    for t in axes(m.tets,2), j in 2:4, i in 1:j-1
+        e=_adapt_ek(m.tets[i,t],m.tets[j,t])
+        get!(owner,e,m.tet_tag[t])==m.tet_tag[t] || push!(edges,e)
+    end
+end
+
 include("AdaptTriangles.jl")
 
 """
@@ -216,8 +227,9 @@ and select per-entity field contexts when `entity_resolver` is supplied (same
 resolver contract as [`refine_to_size`](@ref)). The loop is bounded by `niter`
 and terminates early once a full pass makes no change.
 
-For a triangle mesh, conforming metric refinement splits shared edges and
-their segments until the target is met. Swaps and collapses are volume-only.
+On a planar triangle mesh, short interior edges can collapse without moving
+boundary or interface vertices. Conforming metric refinement then splits
+shared edges and their segments. Nonplanar triangles receive refinement only.
 
 Guarantees: boundary segments/triangles stay conforming (refinement splits the
 coincident supports, collapse never touches a boundary-referenced vertex, and
@@ -258,7 +270,9 @@ function adapt_mesh(m::Mesh,field::AbstractSizeField;
               _mesh3_tag_entities(m.tri_tag,entity_resolver,2,caller;required=isempty(m.tets)),
               _mesh3_tag_entities(m.tet_tag,entity_resolver,3,caller;required=true))
     if isempty(m.tets)
-        return _adapt_triangles(m,field,entities,vertices,niter,max_nodes,max_triangles,strict,caller)
+        return _adapt_triangles(m,field,entities,vertices,niter,
+            Float64(collapse_ratio),Float64(collapse_quality_floor),
+            max_nodes,max_triangles,strict,caller)
     end
     embedded_faces=Set{NTuple{3,Int32}}()
     embedded_edges=Set{Tuple{Int32,Int32}}()
@@ -279,6 +293,7 @@ function adapt_mesh(m::Mesh,field::AbstractSizeField;
         for s in axes(mesh.segs,2)
             push!(embedded_edges,_adapt_ek(mesh.segs[1,s],mesh.segs[2,s]))
         end
+        _adapt_protect_interfaces!(embedded_edges,mesh)
         result=_gmsh_optimize_tetrahedra(mesh;
             embedded_faces=embedded_faces,embedded_edges=embedded_edges,
             relocate=false,threshold=Float64(quality_threshold),positive=true)

@@ -133,6 +133,8 @@ end
     @test iso.m11≈iso.m22≈1/0.3^2
     @test_throws ArgumentError field(1,1,[0.2,0.0,0.3])
     @test_throws ArgumentError field(2,2,[12.5,0.1,0.5])
+    geo._geo_exec_levelset!("Levelset MathEval(4) = \"sqrt(-1)\";",ct)
+    @test_throws ArgumentError value(field(1,4,bounds),0.5)
 end
 
 @testset "AdaptMesh supports, bounds and repeated refinement" begin
@@ -194,6 +196,16 @@ end
     @test stats.collapses>0 && Tessella.validate(compacted).ok
     @test any(==(point),eachcol(compacted.coords))
     @test sum(t->m3._adapt_signed_volume(compacted.coords,t),eachcol(compacted.tets))≈1
+    # The central edge of a bipyramid admits a quality-improving 3-to-2
+    # exchange only when its full ring lies in the same region.
+    x=[0. 0. 1. -0.5 -0.5;0. 0. 0. sqrt(3)/2 -sqrt(3)/2;-1. 1. 0. 0. 0.]
+    cells=Int32[1 1 1;2 2 2;3 4 5;4 5 3]
+    ring=Tessella.Mesh(x;tets=cells,tet_tag=Int32[3,4,3])
+    unprotected=m3._gmsh_optimize_tetrahedra(Tessella.Mesh(x;tets=cells);
+        relocate=false,threshold=1.0)
+    @test unprotected.edge_swaps==1
+    protected,stats=m3.adapt_mesh(ring,Tessella.ConstantSize(3.0);quality_threshold=1.0)
+    @test stats.swaps==0 && protected.tet_tag==ring.tet_tag
 end
 
 const _ADAPT_SQUARE_GEO="""
@@ -242,6 +254,7 @@ Levelset Sphere(3) = {{0.5,0.5,0},0.4};
                 "AdaptMesh {7} {1} {{0.2,0.1,0.3}} {1,0};",
                 "AdaptMesh {4} {1} {{-1,0.1,0.3}} {1,0};",
                 "AdaptMesh {4} {1} {{0.2,0.1,0.3}} {1,0} garbage;",
+                "Levelset MathEval(4) = \"sqrt(-1)\"; AdaptMesh {6} {4} {{0.2,0.1,0.3}} {1,0};",
                 "Levelset Plane(1) = {1,0,0,-0.25};")
         r=square(bad)
         @test !isempty(r.errors)
@@ -255,4 +268,85 @@ Levelset Sphere(3) = {{0.5,0.5,0},0.4};
     @test Tessella.validate(r.mesh).ok
     @test sum(t->Tessella.Mesh3D._adapt_signed_volume(r.mesh.coords,t),eachcol(r.mesh.tets))≈1
     @test _adapt_physical_tags(r.model.meshing.mesh_authority.mesh)[(3,1)]==Int32[20]
+end
+
+function _adapt_identities(result)
+    actual=result.model.meshing.mesh_authority.mesh
+    data=actual.entity_data
+    uids=data.external_node_tags
+    nodes=Dict((data.node_entities[i],Tuple(actual.coords[:,i]))=>uids[i] for i in eachindex(uids))
+    cells=Dict((Int(b.msh),owners[i],Tuple(uids[b.nodes[:,i]]))=>ids[i]
+        for (b,owners,ids) in zip(actual.blocks,data.block_entities,data.external_element_tags)
+        for i in eachindex(ids))
+    @test length(nodes)==size(result.mesh.coords,2)==size(actual.coords,2)
+    @test allunique(values(nodes)) && allunique(values(cells))
+    @test count(k->k[1]==2,keys(cells))==size(result.mesh.tris,2)
+    return nodes,cells
+end
+
+@testset "Planar coarsening protects supports and rejects invalid changes" begin
+    m3=Tessella.Mesh3D
+    coarse=Tessella.ConstantSize(1.5)
+    # Two square halves have different owners, with a common diagonal.
+    # The shared curve, an embedded point and every outer vertex are fixed.
+    square=Tessella.Mesh([0. 1 1 0;0 0 1 1;0 0 0 0];
+        tris=Int32[1 1;2 3;3 4],tri_tag=Int32[11,12],
+        segs=Int32[1 2 3 4 1;2 3 4 1 3],seg_tag=Int32[1,2,3,4,5])
+    fine,_=m3.adapt_mesh(square,Tessella.ConstantSize(0.19))
+    interior=only(i for i in axes(fine.coords,2) if fine.coords[:,i]==[0.5,0.25,0.0])
+    preserved=Set(Tuple(fine.coords[:,i]) for i in fine.segs)
+    push!(preserved,Tuple(fine.coords[:,interior]))
+    owners=Dict(interior=>(0,9))
+    result,stats=m3.adapt_mesh(fine,coarse;vertex_entities=owners,niter=6,strict=true)
+    @test stats.collapses>0 && stats.unresolved_edges==0 && 1<stats.iterations<=6
+    @test size(result.tris,2)==size(fine.tris,2)-2*stats.collapses
+    @test Tessella.validate(result).ok && result.seg_tag==fine.seg_tag
+    @test preserved ⊆ Set(Tuple(p) for p in eachcol(result.coords))
+    @test result.coords[:,result.segs[:]]==fine.coords[:,fine.segs[:]]
+    for tag in (11,12)
+        x,y=@view(result.coords[1,:]),@view(result.coords[2,:])
+        areas=map(eachcol(result.tris[:,result.tri_tag.==tag])) do (a,b,c)
+            ((x[b]-x[a])*(y[c]-y[a])-(y[b]-y[a])*(x[c]-x[a]))/2
+        end
+        @test all(>(0),areas) && sum(areas)≈0.5
+    end
+    # No stored segments. Preserve outer boundary and inter-region vertices
+    # inferred from connectivity alone, including in a vertical plane.
+    vertical=Tessella.Mesh(fine.coords[[3,1,2],:];tris=fine.tris,tri_tag=fine.tri_tag)
+    v,stats=m3.adapt_mesh(vertical,coarse;niter=3)
+    @test stats.collapses>0 && Tessella.validate(v).ok
+    @test all(i->vertical.coords[:,i] in eachcol(v.coords),fine.segs)
+    folded=deepcopy(vertical)
+    folded.coords[1,interior]=0.01
+    unchanged,stats=m3.adapt_mesh(folded,coarse;niter=4)
+    @test stats.collapses==0 && unchanged.tris==folded.tris
+    none,stats=m3.adapt_mesh(fine,coarse;niter=0)
+    @test stats.iterations==0 && none.tris==fine.tris
+    # A coarse size bound contracts interior triangles while preserving GEO
+    # classification through a second invocation, then a finer size resplits.
+    mktempdir() do dir
+        path=joinpath(dir,"coarsen.geo")
+        source=replace(_ADAPT_SQUARE_GEO,"0.45"=>"0.1")
+        write(path,source)
+        before=Tessella.execute_geo(path)
+        command="AdaptMesh {6} {1} {{0.5,0.8,0.8}} {4,0};\n"
+        write(path,source*command)
+        after=Tessella.execute_geo(path)
+        @test isempty(after.errors) && size(after.mesh.tris,2)<size(before.mesh.tris,2)
+        @test Tessella.validate(after.mesh).ok
+        old_nodes,old_cells=_adapt_identities(before)
+        new_nodes,new_cells=_adapt_identities(after)
+        @test all(get(old_nodes,k,0)==v for (k,v) in new_nodes)
+        @test all(get(new_cells,k,0)==v for (k,v) in old_cells if k[1] in (15,1))
+        @test all(haskey(old_cells,k) ? old_cells[k]==v : v>maximum(values(old_cells))
+                  for (k,v) in new_cells)
+        @test _adapt_physical_tags(after.model.meshing.mesh_authority.mesh)[(2,1)]==Int32[23]
+        write(path,source*command*"AdaptMesh {6} {1} {{0.5,0.08,0.08}} {1,0};\n")
+        refined=Tessella.execute_geo(path)
+        @test isempty(refined.errors) && size(refined.mesh.tris,2)>size(after.mesh.tris,2)
+        @test Tessella.validate(refined.mesh).ok
+        final_nodes,final_cells=_adapt_identities(refined)
+        @test all(get(final_nodes,k,0)==v for (k,v) in new_nodes)
+        @test all(get(final_cells,k,0)==v for (k,v) in old_cells if k[1]==15)
+    end
 end

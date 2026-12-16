@@ -124,13 +124,138 @@ function _adapt_split_tris(m,marks,max_nodes,max_triangles,caller)
     return Mesh(coords;segs,tris,seg_tag=st,tri_tag=tags)
 end
 
-function _adapt_triangles(m,field,entities,vertices,niter,max_nodes,max_triangles,strict,caller)
+using ..MeshElementQuality: _triangle_quality
+
+# Collapse is a planar operation. Refinement still works on faceted surfaces
+# but removing a vertex on a fold would change the represented geometry.
+function _adapt_plane_axes(m)
+    a,b,c=ntuple(i->_adapt_point(m,m.tris[i,1]),3)
+    u=b.-a;v=c.-a
+    w=(u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],u[1]*v[2]-u[2]*v[1])
+    mag=hypot(w...)
+    0<mag<Inf || return nothing
+    n=w./mag
+    for node in m.tris
+        p=_adapt_point(m,node).-a
+        abs(n[1]*p[1]+n[2]*p[2]+n[3]*p[3])<=128eps(maximum(abs,p)) || return nothing
+    end
+    k=argmax(abs.(n))
+    return mod1(k+1,3),mod1(k+2,3)
+end
+
+@inline function _adapt_tri_sign(m,q,axes)
+    p(i)=(m.coords[axes[1],i],m.coords[axes[2],i])
+    return orient2(p(q[1]),p(q[2]),p(q[3]))
+end
+
+@inline _adapt_tri_gamma(m,q)=_triangle_quality("gamma",
+    _adapt_point(m,q[1]),_adapt_point(m,q[2]),_adapt_point(m,q[3]))
+
+# A legal contraction merges two interior vertex links along exactly two
+# common neighbors. Protect the worst local quality and test orientations in
+# the dominant coordinate plane with the exact sign predicate.
+function _adapt_tri_can_collapse(m,stars,src,dst,plane,qmin,neighbors)
+    empty!(neighbors)
+    for t in stars[dst], k in 1:3
+        v=m.tris[k,t]
+        (v==src || v==dst) || push!(neighbors,v)
+    end
+    shared=0
+    for t in stars[src]
+        tri=ntuple(i->m.tris[i,t],3)
+        dst in tri || continue
+        shared+=1
+        for v in tri
+            delete!(neighbors,v)
+        end
+    end
+    shared==2 || return false
+    old=1.0;new=1.0
+    for t in stars[src]
+        tri=ntuple(i->m.tris[i,t],3)
+        old=min(old,_adapt_tri_gamma(m,tri))
+        dst in tri && continue
+        for v in tri
+            v in neighbors && return false
+        end
+        replacement=ntuple(i->tri[i]==src ? dst : tri[i],3)
+        s=_adapt_tri_sign(m,tri,plane)
+        s!=0 && _adapt_tri_sign(m,replacement,plane)==s || return false
+        new=min(new,_adapt_tri_gamma(m,replacement))
+    end
+    return new+1e-12>=min(qmin,old)
+end
+
+function _adapt_tri_collapse(m,scores,vertices,ratio,qmin)
+    short=sort!([(score,e) for (e,score) in scores if score<ratio])
+    isempty(short) && return m,0
+    plane=_adapt_plane_axes(m)
+    plane===nothing && return m,0
+    nv=size(m.coords,2)
+    locked=falses(nv)
+    for v in m.segs
+        locked[v]=true
+    end
+    for (a,b) in first(boundary_edges(m.tris))
+        locked[a]=locked[b]=true
+    end
+    if vertices!==nothing
+        for v in eachindex(vertices)
+            vertices[v]===nothing || (locked[v]=true)
+        end
+    end
+    stars=[Int32[] for _ in 1:nv]
+    for t in axes(m.tris,2), k in 1:3
+        v=m.tris[k,t]
+        ts=stars[v]
+        !isempty(ts) && m.tri_tag[first(ts)]!=m.tri_tag[t] && (locked[v]=true)
+        push!(ts,Int32(t))
+    end
+    target=collect(Int32,1:nv)
+    keep=trues(size(m.tris,2))
+    neighbors=Set{Int32}()
+    collapsed=0
+    for (_,edge) in short
+        a,b=edge
+        (locked[a] || locked[b]) && continue
+        for (src,dst) in ((b,a),(a,b))
+            _adapt_tri_can_collapse(m,stars,src,dst,plane,qmin,neighbors) || continue
+            target[src]=dst
+            # Batch disjoint stars. All decisions refer to the original
+            # connectivity, even when neighboring candidates share a vertex.
+            for v in (src,dst), t in stars[v], k in 1:3
+                locked[m.tris[k,t]]=true
+            end
+            for t in stars[src]
+                dst in view(m.tris,:,t) && (keep[t]=false)
+            end
+            collapsed+=1
+            break
+        end
+    end
+    collapsed==0 && return m,0
+    result=Mesh(m.coords;segs=m.segs,seg_tag=m.seg_tag,
+        tris=target[m.tris[:,keep]],tri_tag=m.tri_tag[keep])
+    validate(result).ok || return m,0
+    return _adapt_compact(result,vertices),collapsed
+end
+
+function _adapt_triangles(m,field,entities,vertices,niter,ratio,qmin,
+                          max_nodes,max_triangles,strict,caller)
     size(m.coords,2)<=max_nodes && size(m.tris,2)<=max_triangles ||
         throw(ArgumentError("$caller: input mesh exceeds the node or triangle limit"))
-    mesh=m;splits=0
+    mesh=m;splits=0;collapses=0;iterations=0
     scores=_adapt_scores(mesh,field,entities,vertices)
-    # A refinement pass, like refine_to_size in 3-D, continues until every
-    # representable edge has met the target. No subsequent pass can change it.
+    # Coarsen before refining to avoid repeatedly contracting and bisecting
+    # the same star in an anisotropic region. The final conforming pass,
+    # like refine_to_size in 3-D, handles newly introduced long edges.
+    for iteration in 1:Int(niter)
+        iterations=iteration
+        mesh,done=_adapt_tri_collapse(mesh,scores,vertices,ratio,qmin)
+        done==0 && break
+        collapses+=done
+        scores=_adapt_scores(mesh,field,entities,vertices)
+    end
     while niter>0
         marks=Dict{_AdaptEdge,Int32}()
         nv=size(mesh.coords,2)
@@ -156,6 +281,6 @@ function _adapt_triangles(m,field,entities,vertices,niter,max_nodes,max_triangle
     diag=validate(mesh)
     diag.ok || throw(ArgumentError(
         "$caller: adaptive refinement produced an invalid surface: "*join(diag.messages,"; ")))
-    return mesh,(iterations=Int(niter>0),splits=splits,collapses=0,swaps=0,
+    return mesh,(iterations=iterations,splits=splits,collapses=collapses,swaps=0,
                  unresolved_edges=count(>(1+1e-9),values(scores)))
 end
