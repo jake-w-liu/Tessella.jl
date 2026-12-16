@@ -130,7 +130,7 @@ _gmsh_chart_background(chart::_GmshOCCChart,m,tag,options,size_field,caller)=
         options,size_field,String(caller)))
 
 function _gmsh_native_occ_admitted(m::GeoModel,tag::Int,algorithm)
-    algorithm in (3,5,6) || return false
+    algorithm in (1,3,5,6,7) || return false
     geometry=get(m.surface_geometry,tag,nothing)
     (geometry!==nothing && hasproperty(geometry,:occ) &&
      geometry.occ in (:tensor_bspline,:tensor_bezier)) || return false

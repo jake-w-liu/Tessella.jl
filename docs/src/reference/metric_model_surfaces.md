@@ -33,7 +33,9 @@ instead of silently replacing owned cells. The triangular edge bound above is
 checked before recombination and is not a claim about every final quad edge.
 
 The ordinary algorithm-7 dispatcher also has ruled and OCC parametric chart
-producers.
+producers. A [nonperiodic OCC patch](occ_surface_recombination.md) with a
+boundary wire supports embedded points and curves and recombination modes
+0–3. The chart preserves parameter area as the lifted facets refine.
 The explicit tensor overload remains planar. Transfinite and extruded Surface
 construction uses its own producer. Algorithm-7 ordering is native Julia and
 does not claim identical BAMG chronology or matching tie order.

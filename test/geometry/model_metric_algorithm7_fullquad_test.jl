@@ -3,6 +3,34 @@ using Test,Tessella,LinearAlgebra
 const K=Tessella.Model
 const N=Tessella.MeshTypes
 
+@testset "Metric refinement repairs either winding and respects protected diagonals" begin
+    field=MathEvalAnisoField(m11="1",m22="1",m33="1")
+    frame=K._GmshNativePlaneFrame((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.))
+    chart=K._metric_surface_planar_chart(frame,field,1)
+    for local_adaptation in (false,true),protected in (false,true),reversed in (false,true)
+        # All edges meet the metric length target. Only a quality-improving
+        # diagonal swap can replace the long (1,3) in this trapezoid.
+        parameters=[(0.,0.),(1.,0.),(1.,1.),(0.,.5)]
+        coordinates=[(x,y,0.) for (x,y) in parameters]
+        cells=NTuple{3,Int32}[(1,2,3),(1,3,4)]
+        reversed && (cells=[(a,c,b) for (a,b,c) in cells])
+        incidence=K._metric_surface_incidence(cells,"flip")
+        boundary=Set(e for (e,hits) in incidence if length(hits)==1)
+        constraints=Set{NTuple{2,Int32}}()
+        protected && push!(constraints,(1,3))
+        data=(;coordinates,parameters,cells,incidence,boundary,constraints,
+            numbers=UInt64[1,2,3,4],owners=[(0,Int32(i)) for i in 1:4],
+            node_parameters=fill(nothing,4),retained=trues(4),birth_rows=Int32[1,2,3,4],
+            labels=UInt64[1,2],node_max=UInt64(4),cell_max=UInt64(2))
+        output=K._metric_surface_refine_core(1,field,2.,4,2,"flip",chart,data;local_adaptation)
+        actual=K._metric_surface_incidence(cells[output.live],"flip")
+        @test length(actual[protected ? (1,3) : (2,4)])==2
+        @test !haskey(actual,protected ? (2,4) : (1,3))
+        @test output.cell_max==(protected ? 2 : 4)
+        @test all(length(actual[edge])==1 for edge in boundary)
+    end
+end
+
 # Unit square with straight boundary Lines; transfinite `counts` pins an even
 # per-curve cell count so upstream's "1D mesh cannot be divided by 2" contract
 # does not fire.
