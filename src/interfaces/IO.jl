@@ -2332,6 +2332,8 @@ mutable struct _GeoNumericContext
     # Geometry.Tolerance), so `execute_geo` reads them off its single pass;
     # `nothing` outside a run.
     scan_options::Union{Nothing,Dict{String,Float64}}
+    # Signed scalar functions for AdaptMesh. Tags are independent of Field[i].
+    levelsets::Dict{Int,Any}
 end
 _GeoNumericContext()=_GeoNumericContext(
     Dict{String,Float64}(),Dict{String,Vector{Float64}}(),Set{String}(),
@@ -2351,7 +2353,7 @@ _GeoNumericContext()=_GeoNumericContext(
     Union{Nothing,NodeParameter}[],UInt64(0),UInt64(0),
     Dict{Tuple{Int,Int},Vector{Int}}(),true,true,nothing,
     Dict{Int,Any}(),nothing,false,1.0,false,nothing,nothing,nothing,nothing,
-    nothing,nothing,nothing,nothing,Int[],Bool[],0,-1,nothing,"",nothing)
+    nothing,nothing,nothing,nothing,Int[],Bool[],0,-1,nothing,"",nothing,Dict{Int,Any}())
 
 # Thrown where the upstream grammar fails to reduce — a bison syntax error.
 # `execute_geo` catches it per statement, records `syntax error (<token>)`

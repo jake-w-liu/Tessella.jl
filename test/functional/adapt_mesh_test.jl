@@ -80,7 +80,7 @@ _adapt_physical_tags(am)=Dict((d,t)=>copy(e.physical_tags)
     @test size(m.tets,2)>size(carrier.tets,2)
 
     # ── loud bounded rejections: recorded `Error` diagnostics, mesh untouched ──
-    for bad in ("AdaptMesh {2} {} {{}} {2, 0};\n",      # unsupported technique
+    for bad in ("AdaptMesh {2} {} {{}} {2, 0};\n",      # missing scalar and Hessian target
                 "AdaptMesh {1} {} {{}} {2};\n",         # malformed `{niter, meshAll}`
                 "AdaptMesh {1} {99} {{}} {2, 0};\n")    # undefined Field tag
         badr=Tessella.execute_geo(_adapt_write_geo(bad))
@@ -100,4 +100,159 @@ _adapt_physical_tags(am)=Dict((d,t)=>copy(e.physical_tags)
     written=Tessella.read_mixed_msh(out)
     @test Tessella.validate(written).ok
     @test any(b->b.msh==4,written.blocks)
+end
+
+# A named levelset is a signed scalar, even when a sizing Field of the same
+# tag exists. These formulas are independent of the final triangulation.
+@testset "AdaptMesh levelset metrics" begin
+    geo=Tessella.GeoExec
+    ct=Tessella.IO._GeoNumericContext()
+    geo._geo_exec_levelset!("Levelset Plane(1) = {1,0,0,-0.5};",ct)
+    geo._geo_exec_levelset!("Levelset MathEval(2) = \"x*x-2*y*y\";",ct)
+    geo._geo_exec_levelset!("Levelset Sphere(3) = {{0.5,0.5,0},0.4};",ct)
+    mesh=Tessella.Mesh([0. 1 1 0; 0 0 1 1; 0 0 0 0];tris=Int32[1 1;2 3;3 4])
+    field(t,id,p)=geo._adapt_levelset_field(mesh,ct,[t],[id],[p],"test")
+    value(f,x,y=0.5)=Tessella.metric_at(f,x,y,0.0)
+    bounds=[0.5,0.1,0.5]
+    normal=field(1,1,bounds)
+    @test value(normal,0.5).m11≈100
+    @test value(normal,0.5).m22≈4
+    @test value(normal,0.75).m11≈1/0.3^2
+    # On a unit square, N = 4/sqrt(3)*sqrt(det(M)) before clipping.
+    hessian=value(field(2,2,[48.0,0.01,1.0]),0.25)
+    @test hessian.m22≈2*hessian.m11
+    @test 4/sqrt(3)*sqrt(hessian.m11*hessian.m22-hessian.m12^2)≈48
+    sphere=field(3,3,[bounds;6.0])
+    @test value(sphere,0.9).m22≈(4+(6/(2pi*0.4))^2)/0.5
+    eig=field(4,1,[bounds;12.0;-0.25])
+    @test value(eig,0.75).m11≈52
+    @test value(eig,0.25).m11≈4
+    @test value(field(4,3,[bounds;12.0]),0.9).m22≈(12/(2pi*0.4))^2
+    @test value(field(5,1,bounds),0.75).m11≈inv(0.1+0.25log(1.8))^2
+    iso=value(field(6,1,bounds),0.75)
+    @test iso.m11≈iso.m22≈1/0.3^2
+    @test_throws ArgumentError field(1,1,[0.2,0.0,0.3])
+    @test_throws ArgumentError field(2,2,[12.5,0.1,0.5])
+end
+
+@testset "AdaptMesh supports, bounds and repeated refinement" begin
+    m3=Tessella.Mesh3D
+    tri=Tessella.Mesh([0. 1 1 0; 0 0 1 1; 0 0 0 0];
+        segs=Int32[1 2 3 4;2 3 4 1],seg_tag=Int32[1,2,3,4],
+        tris=Int32[1 1;2 3;3 4],tri_tag=Int32[11,12])
+    fine=Tessella.ConstantSize(0.45)
+    result,stats=m3.adapt_mesh(tri,fine;strict=true)
+    @test Tessella.validate(result).ok
+    @test stats.unresolved_edges==0 && stats.splits>0
+    @test size(result.tris,2)==32
+    @test count(==(11),result.tri_tag)==count(==(12),result.tri_tag)==16
+    @test all(t->count(==(t),result.seg_tag)==4,1:4)
+    @test_throws ArgumentError m3.adapt_mesh(tri,fine;max_nodes=5)
+    @test_throws ArgumentError m3.adapt_mesh(tri,fine;max_triangles=3)
+    # Only the diagonal is too long. No interface may be split on one side.
+    split,_=m3.adapt_mesh(tri,Tessella.ConstantSize(1.1))
+    @test size(split.tris,2)==4 && count(==(5),split.tris)==4
+    @test split.segs==tri.segs
+    # Exhaust the eight red/green edge patterns, including both choices of
+    # diagonal and the three cyclic permutations of a partial split.
+    single=Tessella.Mesh(tri.coords[:,1:3];tris=tri.tris[:,1:1])
+    for mask in 0:7
+        marks=Dict{Tuple{Int32,Int32},Int32}()
+        for (bit,edge) in enumerate(((1,2),(2,3),(1,3)))
+            isodd(mask>>(bit-1)) && (marks[edge]=4+length(marks))
+        end
+        child=m3._adapt_split_tris(single,marks,6,4,"test")
+        @test size(child.tris,2)==1+count_ones(mask)
+        x,y=@view(child.coords[1,:]),@view(child.coords[2,:])
+        areas=map(eachcol(child.tris)) do (a,b,c)
+            ((x[b]-x[a])*(y[c]-y[a])-(y[b]-y[a])*(x[c]-x[a]))/2
+        end
+        @test all(>(0),areas) && sum(areas)==0.5
+    end
+    tet=Tessella.Mesh([0. 1 0 0;0 0 1 0;0 0 0 1];
+        tets=reshape(Int32[1,2,3,4],4,1),tet_tag=Int32[7])
+    owners=Union{Nothing,Tuple{Int,Int}}[(0,1),nothing,nothing,nothing]
+    refined,stats=m3.adapt_mesh(tet,Tessella.ConstantSize(0.8);
+        vertex_entities=owners,niter=3)
+    @test Tessella.validate(refined).ok && stats.splits>0
+    @test length(owners)==4 && owners[1]==(0,1)
+    # A volume-restricted field outside this region imposes no constraint.
+    restricted=Tessella.SizeField.RestrictField(fine;volumes=[8])
+    unchanged,stats=m3.adapt_mesh(tet,restricted;entity_resolver=(d,t)->(d,t))
+    @test unchanged.tets==tet.tets && stats.unresolved_edges==0
+    # Implicitly represented box faces cannot be coarsened away.
+    bare=m3.mesh_box(0.,1.,0.,1.,0.,1.;hmax=1.0)
+    coarse,_=m3.adapt_mesh(bare,Tessella.ConstantSize(10.);niter=2)
+    @test size(coarse.coords,2)==size(bare.coords,2)
+    @test sum(t->m3._adapt_signed_volume(coarse.coords,t),eachcol(coarse.tets))≈1
+    # An embedded point has no boundary cell in this volume. Its original
+    # row changes when neighboring interior vertices disappear.
+    box=m3.mesh_box(0.,1.,0.,1.,0.,1.;hmax=0.58)
+    point=box.coords[:,43]
+    compacted,stats=m3.adapt_mesh(box,Tessella.ConstantSize(3.0);
+        vertex_entities=Dict(43=>(0,9)),niter=4)
+    @test stats.collapses>0 && Tessella.validate(compacted).ok
+    @test any(==(point),eachcol(compacted.coords))
+    @test sum(t->m3._adapt_signed_volume(compacted.coords,t),eachcol(compacted.tets))≈1
+end
+
+const _ADAPT_SQUARE_GEO="""
+Point(1)={0,0,0,0.45};Point(2)={1,0,0,0.45};
+Point(3)={1,1,0,0.45};Point(4)={0,1,0,0.45};
+Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};
+Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+Physical Curve(17)={1}; Physical Surface(23)={1};
+Mesh 2;
+Levelset Plane(1) = {1,0,0,-0.5};
+Levelset MathEval(2) = "x*x+2*y*y";
+Levelset Sphere(3) = {{0.5,0.5,0},0.4};
+"""
+
+@testset "AdaptMesh GEO levelsets and publication" begin
+    function square(command)
+        mktempdir() do dir
+            path=joinpath(dir,"square.geo")
+            write(path,_ADAPT_SQUARE_GEO*command)
+            return Tessella.execute_geo(path)
+        end
+    end
+    initial=square("")
+    @test isempty(initial.errors)
+    for (t,id,params) in (("1","1","{0.3,0.12,0.3}"),
+                           ("2","2","{100,0.12,0.3}"),
+                           ("3","3","{0.3,0.12,0.3,10}"),
+                           ("4","3","{0.3,0.12,0.3,10,-0.2}"),
+                           ("5","1","{0.3,0.12,0.3,12,0.25}"),
+                           ("6","1","{0.3,0.12,0.3}"),
+                           ("1,6","1,3","{0.3,0.12,0.3},{0.25,0.16,0.4}"))
+        r=square("AdaptMesh {$t} {$id} {$params} {1,0};")
+        @test isempty(r.errors)
+        m=r.mesh
+        @test size(m.tris,2)>size(initial.mesh.tris,2)
+        @test Tessella.validate(m).ok
+        x,y=@view(m.coords[1,:]),@view(m.coords[2,:])
+        area=sum(eachcol(m.tris)) do (a,b,c)
+            abs((x[b]-x[a])*(y[c]-y[a])-(y[b]-y[a])*(x[c]-x[a]))/2
+        end
+        @test area≈1
+        phys=_adapt_physical_tags(r.model.meshing.mesh_authority.mesh)
+        @test phys[(1,1)]==Int32[17] && phys[(2,1)]==Int32[23]
+    end
+    for bad in ("AdaptMesh {1,2} {1} {{0.2,0.1,0.3}} {1,0};",
+                "AdaptMesh {7} {1} {{0.2,0.1,0.3}} {1,0};",
+                "AdaptMesh {4} {1} {{-1,0.1,0.3}} {1,0};",
+                "AdaptMesh {4} {1} {{0.2,0.1,0.3}} {1,0} garbage;",
+                "Levelset Plane(1) = {1,0,0,-0.25};")
+        r=square(bad)
+        @test !isempty(r.errors)
+        @test r.mesh.coords==initial.mesh.coords && r.mesh.tris==initial.mesh.tris
+    end
+    r=Tessella.execute_geo(_adapt_write_geo("""
+        Levelset MathEval(1) = "x*x+2*y*y+3*z*z";
+        AdaptMesh {2} {1} {{110,0.3,0.6}} {2,0};
+        """))
+    @test isempty(r.errors)
+    @test Tessella.validate(r.mesh).ok
+    @test sum(t->Tessella.Mesh3D._adapt_signed_volume(r.mesh.coords,t),eachcol(r.mesh.tets))≈1
+    @test _adapt_physical_tags(r.model.meshing.mesh_authority.mesh)[(3,1)]==Int32[20]
 end
