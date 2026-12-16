@@ -477,6 +477,13 @@ Failed preparation leaves models, options and views unchanged. External
 actions such as GEO `Save` and `System` cannot be rolled back.
 """
 function open(filename)
+    _open_with_exit(filename)
+    return nothing
+end
+
+# Forward each script's own termination status to the batch driver without
+# retaining a stale exit request in a caller's API session.
+function _open_with_exit(filename)
     path=_model_import_filename(filename,"API.open")
     return lock(STATE_LOCK) do
         current=_model_locked()
@@ -504,6 +511,6 @@ function open(filename)
         plan=_model_import_prepare(path,0)
         _model_import_publish!(plan)
         _model_import_msh2_partitions!()
-        nothing
+        return hasproperty(plan.result,:exit_code) ? plan.result.exit_code : nothing
     end
 end

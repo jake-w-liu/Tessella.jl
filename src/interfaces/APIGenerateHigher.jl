@@ -4862,7 +4862,7 @@ function _higher_geometry_carrier(plan,assembly,parts,dimension,caller;
                     all(part->ntets(part[2])==0 || part[3].entity[1]==3,parts)
             end
         carrier,remaps,_,carrier_cells=_merge_entity_meshes(geometry_parts,caller;node_entities,
-            node_identities,cell_identities,tet_topology_certified,
+            node_identities,cell_identities,tet_topology_certified,surface_model=plan.model,
             require_positive_tets=!any(part->part[3].entity[1]==3 &&
                 get(plan.model.meshing.reverse,(3,part[1]),false),parts))
     else

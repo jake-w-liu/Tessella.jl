@@ -4944,7 +4944,14 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
     haskey(m.surfaces,surface) || throw(ArgumentError(
         "$caller: unknown Surface[$surface]"))
     diagnostic=_model_input_diagnostic(mesh)
-    diagnostic.ok || throw(ArgumentError(
+    # A detached triangle mesh has no node classification. For an otherwise
+    # valid plane, defer a failed link check until the boundary curve chains
+    # have independently assigned their CAD points to the mesh rows below.
+    defer_links=!diagnostic.ok && mesh isa Mesh &&
+        !isempty(_model_boundary_fan_counts(m,surface)) &&
+        !_extrude_is_nonew(_extrude_gate(m,2,surface)) &&
+        validate(mesh;require_manifold_tris=false).ok
+    diagnostic.ok || defer_links || throw(ArgumentError(
         "$caller: input mesh is invalid — "*join(diagnostic.messages,"; ")))
     actual=_model_mesh_actual_projection(m,mesh,2,surface,caller)
     actual===nothing || return actual
@@ -5175,6 +5182,15 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
     claimed_edges==boundary_edges || throw(ArgumentError(
         "$caller: model curves cover $(length(claimed_edges)) of " *
         "$(length(boundary_edges)) mesh boundary edges"))
+    if defer_links
+        owners=fill((2,Int32(surface)),nnodes(mesh))
+        for (point,row) in point_nodes
+            owners[row]=(0,Int32(point))
+        end
+        checked=_model_validate_surface(m,surface,mesh,owners)
+        checked.ok || throw(ArgumentError(
+            "$caller: input mesh is invalid — "*join(checked.messages,"; ")))
+    end
 
     mesh_edges=_model_projection_triangle_edges(mesh)
     # A separately tagged endpoint of an embedded Curve can coincide with a
@@ -10390,7 +10406,10 @@ straight or curved periodic relations synchronize boundary or embedded curve sub
 across each dependency graph, including cycles. Bounded remeshing propagates
 new subdivisions to linked curves. Native copies keep their evaluated CAD
 coordinates and satisfy the affine tolerance of [`model_periodic_nodes`](@ref).
-The triangle mesh is validated before it is returned. A slave surface copies its
+The triangle mesh is validated against its CAD boundary. When loops meet at
+a declared Point, each incident sector must form a distinct open triangle fan.
+Such a mesh needs the CAD context for validation. A standalone `validate(mesh)`
+still requires a single connected fan at every point. A slave surface copies its
 master's mesh; a cyclic surface dependency is rejected explicitly rather than
 recursing.
 """
@@ -10758,7 +10777,8 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
     # source objects rather than be projected and re-evaluated afterward.
     production===nothing && (mesh=_model_surface_boundary_writeback!(m,t,mesh,caller))
     _validate_surface_embeddings(m,mesh,embedded,caller;surface=t)
-    diagnostic=validate(mesh)
+    point_owners=production isa _ModelSurfaceProduction ? production.node_owners : nothing
+    diagnostic=_model_validate_surface(m,t,mesh,point_owners)
     diagnostic.ok || throw(ErrorException(
         "$caller: invalid final mesh — "*join(diagnostic.messages,"; ")))
     production===nothing || !_return_surface_production || begin

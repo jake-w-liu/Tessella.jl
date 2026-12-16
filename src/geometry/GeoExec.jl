@@ -1995,14 +1995,16 @@ function _geo_occ_forget!(kernel,id)
     return nothing
 end
 
-# Apply the resolved operands. Volumes bounded by OpenCASCADE faces, and
-# any sub-volume operand, go through the OCC kernel like the API's
+include("GeoOrthogonalFragments.jl")
+
+# Apply the operands left after the standalone orthogonal fragment pass.
+# OCC solids and lower-dimensional operands use the OCC kernel like the API's
 # `model.occ` Booleans, whose publication numbers the result as Gmsh does
 # (compsolid2, transform and t18 get Gmsh's tags). Volumes with untyped
 # `.geo` Plane Surfaces, which the kernel cannot take, run the native
 # arrangement `boolean_volumes_multi!` (keeping the lazy `m.booleans`
-# provenance records). The kernel route is `OCC_Internals::booleanOperator` —
-# `OCC_Internals::booleanOperator` — with entities bound into `m.occ_kernel`
+# provenance records). The kernel route is `OCC_Internals::booleanOperator`
+# with entities bound into `m.occ_kernel`
 # first and the outcome synchronized back, the same routing the
 # `model.occ.fuse/cut/intersect/fragment` API takes. Operand tags that
 # resolve to no live entity report upstream's lookup `Msg::Error` plus the
@@ -2102,7 +2104,7 @@ end
 # Boolean term (the `(t) =` tagged form is a statement, not a term).
 function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
                                 context::_GeoNumericContext,
-                                allocator_state=nothing)
+                                allocator_state=nothing,standalone::Bool=false)
     source=String(strip(raw))
     mm=match(r"^Boolean(Difference|Union|Intersection|Fragments|Section|Fuse|Coherence|Common|Cut)\b(.*)$",source)
     mm===nothing && return nothing
@@ -2127,6 +2129,29 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
     op=get(_GEO_BOOLEAN_OPS,opname,nothing)
     op===nothing && throw(ArgumentError(
         "execute_geo: Boolean$opname is not implemented"))
+    # A captured Boolean result requires the upstream ordered image list.
+    # The orthogonal arrangement numbers fresh entities for spatial selection.
+    if standalone && op===:fragments && operands.objects.delete && operands.tools.delete &&
+            any(e->e[1]<2,operands.tools.dimtags) && any(e->e[1]==2,operands.tools.dimtags) &&
+            isempty(context.fields)
+        plan=try
+            Base.inferencebarrier(_geo_orthogonal_fragments)(
+                m,operands.objects.dimtags,operands.tools.dimtags)
+        catch err
+            err isa ArgumentError || rethrow()
+            _geo_occ_fail!(context,err,"Could not apply boolean operator")
+            return Float64[]
+        end
+        if plan!==nothing
+            _geo_occ_prepare_kernel!(plan,allocator_state)
+            for name in fieldnames(GeoModel)
+                setfield!(m,name,getfield(plan,name))
+            end
+            _geo_occ_allocator_resync!(allocator_state,m)
+            context.geo_changed=true
+            return Float64[]
+        end
+    end
     out=Base.inferencebarrier(_geo_boolean_apply!)(m,op,operands.objects,operands.tools;
         context=context,allocator_state=allocator_state,caller=caller)
     context.geo_changed=true
@@ -9193,7 +9218,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         body=String(strip(line))
         endswith(body,";") &&
             (body=String(strip(body[firstindex(body):prevind(body,lastindex(body))])))
-        Base.inferencebarrier(_geo_exec_boolean_term)(m,body,context,allocator_state)
+        Base.inferencebarrier(_geo_exec_boolean_term)(m,body,context,allocator_state,true)
         return
     elseif (mm=match(r"^OnelabRun\s*\(\s*(.*?)\s*\)\s*;?\s*$",line)) !== nothing
         nargs=_geo_eval_string_list(mm.captures[1],context,

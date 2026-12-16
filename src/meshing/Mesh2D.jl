@@ -1410,7 +1410,7 @@ Per-triangle interior flag by a **parity** flood-fill from the ghost region:
 crossing a constrained edge toggles inside/outside, other edges keep it. A real
 triangle is interior iff its parity is odd. This correctly excludes nested holes
 (inside the outer loop but inside a hole loop → even parity → exterior). Requires
-the domain boundary to be closed constrained loops (as a meshing domain must be).
+closed constrained boundary loops. Loops may meet at shared vertices.
 """
 function classify_interior(T::Triangulation)
     _assert_operable(T,"classify_interior")
@@ -1423,23 +1423,18 @@ function _classify_interior(T::Triangulation)
     isempty(T.seg) && throw(ArgumentError(
         "classify_interior: at least one closed constrained boundary loop is required"))
     ntri = length(T.alive)
-    if !isempty(T.seg)
-        degree = zeros(UInt8, T.nreal)
-        for (a, b) in T.seg
-            @inbounds begin
-                degree[a] < 2 ||
-                    throw(ArgumentError("classify_interior: constrained boundary branches at vertex $a"))
-                degree[b] < 2 ||
-                    throw(ArgumentError("classify_interior: constrained boundary branches at vertex $b"))
-                degree[a] += 1; degree[b] += 1
-            end
-        end
-        @inbounds for v in eachindex(degree)
-            degree[v] == 0 && continue
-            degree[v] == 2 ||
-                throw(ArgumentError("classify_interior: constrained boundary is open at vertex $v (degree $(degree[v]))"))
-        end
+    # Closed loops may meet at a vertex, including two tangent holes.
+    # Every boundary contributes two edges at that vertex. An odd degree
+    # still identifies an open end or a dangling branch. Check the parity
+    # directly so a large fan of loops cannot overflow a degree counter.
+    odd = fill(false, T.nreal)
+    @inbounds for (a, b) in T.seg
+        odd[a] = !odd[a]
+        odd[b] = !odd[b]
     end
+    v = findfirst(odd)
+    v === nothing || throw(ArgumentError(
+        "classify_interior: constrained boundary is open at vertex $v (odd degree)"))
     visited = falses(ntri)
     par = falses(ntri)                 # false = exterior side, true = interior
     stack = Tuple{Int32,Bool}[]

@@ -1889,8 +1889,10 @@ function _refine_to_size(m::Mesh, field::AbstractSizeField;
             "refine_to_size: refined nodes exceed max_nodes=$node_limit; " *
             "increase max_nodes or use a coarser size target"))
         mx=_midpoint3(cx[a],cx[b]); my=_midpoint3(cy[a],cy[b]); mz=_midpoint3(cz[a],cz[b])
-        ((mx,my,mz)!=(cx[a],cy[a],cz[a]) && (mx,my,mz)!=(cx[b],cy[b],cz[b])) ||
+        if (mx,my,mz)==(cx[a],cy[a],cz[a]) || (mx,my,mz)==(cx[b],cy[b],cz[b])
+            best_effort && (push!(unresolvable,e);continue)
             throw(ErrorException("refine_to_size: $target_description is below Float64 coordinate resolution on edge ($a,$b)"))
+        end
         splitpoint=(mx,my,mz)
         midpoint_affine=exact_affine_point(a,b,splitpoint,1,2)
         constrained=!midpoint_affine && edge_is_constrained(a,b,ts)

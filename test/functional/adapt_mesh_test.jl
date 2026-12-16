@@ -208,6 +208,39 @@ end
     @test stats.swaps==0 && protected.tet_tag==ring.tet_tag
 end
 
+@testset "AdaptMesh respects Float64 split limits" begin
+    m3=Tessella.Mesh3D
+    # At this offset the rounded midpoint of (1,2) is (x+2,x+2).
+    # It reverses both children of the first face despite nonzero areas.
+    # Reject the shared edge on both sides and refine the vertical face.
+    x=2.0^52
+    coords=[x x+5 x+3 x+2 0 6 3; x x+3 x+2 x 0 0 0; 0 0 0 0 0 0 3]
+    faces=Int32[1 2 5;2 1 6;3 4 7]
+    surface=Mesh(coords;tris=faces,tri_tag=Int32[3,4,5],
+        segs=Int32[1 5;2 6],seg_tag=Int32[6,7])
+    @test validate(surface).ok
+    field=Tessella.ConstantSize(5.)
+    @test_throws ArgumentError m3.adapt_mesh(surface,field;strict=true)
+    split,stats=m3.adapt_mesh(surface,field)
+    @test validate(split).ok
+    @test stats.splits==1 && stats.unresolved_edges==1
+    @test split.coords==hcat(coords,[3.,0.,0.])
+    @test split.tris==Int32[1 2 5 8;2 1 8 6;3 4 7 7]
+    @test split.tri_tag==[3,4,5,5]
+    @test split.segs==Int32[1 5 8;2 8 6] && split.seg_tag==[6,7,7]
+    # In three dimensions a target shorter than one ULP on a constrained
+    # segment also leaves an unresolved edge in best-effort mode.
+    volume=Mesh([x x+1 x x;0 0 1 0;0 0 0 1];
+        tets=reshape(Int32[1,2,3,4],4,1),tet_tag=Int32[1],
+        segs=reshape(Int32[1,2],2,1),seg_tag=Int32[7])
+    limited=Tessella.SizeField.RestrictField(Tessella.ConstantSize(0.9);curves=[7])
+    options=(;entity_resolver=(d,t)->(d,t),niter=1)
+    @test_throws ErrorException m3.adapt_mesh(volume,limited;options...,strict=true)
+    same,stats=m3.adapt_mesh(volume,limited;options...)
+    @test stats.splits==0 && stats.unresolved_edges==1
+    @test same.coords==volume.coords && same.tets==volume.tets && same.segs==volume.segs
+end
+
 const _ADAPT_SQUARE_GEO="""
 Point(1)={0,0,0,0.45};Point(2)={1,0,0,0.45};
 Point(3)={1,1,0,0.45};Point(4)={0,1,0,0.45};

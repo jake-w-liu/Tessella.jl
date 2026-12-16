@@ -1013,7 +1013,7 @@ end
 # indices incident to `v` in one link component scope.  A 2-manifold link is a
 # connected cycle (interior vertex) or a connected path (boundary vertex).
 function _tri_link_audit(tris::AbstractMatrix{<:Integer},v::Int32,
-                         trilist,endpoints,parent)
+                         trilist,endpoints,parent,boundary_fans::Int=0)
     degree=length(trilist)
     empty!(endpoints);resize!(parent,degree)
     @inbounds for k in 1:degree;parent[k]=Int32(k);end
@@ -1037,6 +1037,15 @@ function _tri_link_audit(tris::AbstractMatrix{<:Integer},v::Int32,
         end
         k=l
     end
+    if boundary_fans>1
+        # A CAD boundary can pass through one declared point K times.
+        # Its link must have exactly K open paths. The incidence check
+        # above excludes branches, and counting roots excludes extra cycles.
+        components=count(k->parent[k]==k,eachindex(parent))
+        components==boundary_fans && ndegree1==2boundary_fans || return (false,
+            "vertex $v triangle link does not match its $boundary_fans boundary fans")
+        return (true,"ok")
+    end
     root=_uf_find!(parent,Int32(1))
     @inbounds for k in 2:degree
         _uf_find!(parent,Int32(k))==root||return (false,"vertex $v has a disconnected triangle link")
@@ -1055,7 +1064,8 @@ end
 # entity meshes sharing a curve or point is legitimately non-manifold only between
 # parts (e.g. a closed swept strip welded to a bounded face along its seam).
 function _tri_topology(tris::AbstractMatrix{<:Integer},
-                       owners::Union{Nothing,AbstractVector{<:Integer}}=nothing)
+                       owners::Union{Nothing,AbstractVector{<:Integer}}=nothing,
+                       boundary_fans=nothing)
     nt=size(tris,2)
     nt==0&&return (true,"ok")
     nt<=typemax(Int32)||return (false,"triangle count $nt exceeds the Int32 topology-audit limit")
@@ -1087,7 +1097,8 @@ function _tri_topology(tris::AbstractMatrix{<:Integer},
         if owners===nothing
             resize!(trilist,j-i)
             @inbounds for k in i:j-1;trilist[k-i+1]=vertex_tris[k][2];end
-            ok,reason=_tri_link_audit(tris,v,trilist,endpoints,parent)
+            fans=boundary_fans===nothing ? 0 : get(boundary_fans,(Int32(0),v),0)
+            ok,reason=_tri_link_audit(tris,v,trilist,endpoints,parent,fans)
             ok||return (false,reason)
         else
             # Partition the star by part: each owner must form an
@@ -1102,7 +1113,8 @@ function _tri_topology(tris::AbstractMatrix{<:Integer},
                 @inbounds for k in i:j-1
                     Int32(owners[vertex_tris[k][2]])==o&&push!(trilist,vertex_tris[k][2])
                 end
-                ok,reason=_tri_link_audit(tris,v,trilist,endpoints,parent)
+                fans=boundary_fans===nothing ? 0 : get(boundary_fans,(o,v),0)
+                ok,reason=_tri_link_audit(tris,v,trilist,endpoints,parent,fans)
                 ok||return (false,reason)
             end
         end
@@ -1334,6 +1346,7 @@ function validate(m::Mesh; require_positive_tets::Bool=true,
                   allow_degenerate_tris::Bool=false,
                   allow_duplicate_cells::Bool=false,
                   tri_owners::Union{Nothing,AbstractVector{<:Integer}}=nothing,
+                  _tri_boundary_fans=nothing,
                   pinch_link_chi::AbstractDict{Int32,Int}=Dict{Int32,Int}())
     msgs = String[]
     _mesh_structure_messages!(msgs,m) || return MeshDiagnostic(false,msgs)
@@ -1414,7 +1427,7 @@ function validate(m::Mesh; require_positive_tets::Bool=true,
         if duplicate
             push!(msgs,"non-manifold triangle complex: duplicate triangle")
         elseif require_manifold_tris
-            topok,reason=_tri_topology(m.tris,tri_owners)
+            topok,reason=_tri_topology(m.tris,tri_owners,_tri_boundary_fans)
             topok || push!(msgs,"non-manifold triangle complex: $reason")
         end
     end

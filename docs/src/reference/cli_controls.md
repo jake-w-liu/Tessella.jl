@@ -138,6 +138,44 @@ For existing Tessella scripts, `AdaptMesh {1} {} {{}} {2, 0};` retains
 the background sizing field. A single `Field` tag with optional
 `{minimum, maximum}` bounds also works if no `Levelset` has that tag.
 
+## Splitting solids and sheets in GEO
+
+For an axis-aligned assembly, `BooleanFragments` can split a line at a
+material interface while keeping both sides conforming. For example, the
+following unit cube has a shared midplane and a line through its centre.
+
+```geo
+SetFactory("OpenCASCADE");
+Box(1) = {0,0,0,1,1,1};
+Rectangle(7) = {0,0,0.5,1,1};
+Point(50) = {0.5,0.5,0};
+Point(51) = {0.5,0.5,1};
+Line(55) = {50,51};
+BooleanFragments{ Volume{1}; Delete; }{
+    Surface{7}; Curve{55}; Point{50,51}; Delete;
+}
+parts[] = Volume In BoundingBox{-0.01,-0.01,-0.01,1.01,1.01,1.01};
+wall[] = Surface In BoundingBox{-0.01,-0.01,0.49,1.01,1.01,0.51};
+probe[] = Curve In BoundingBox{0.49,0.49,-0.01,0.51,0.51,1.01};
+Physical Volume("air",11) = {parts[]};
+Physical Surface("wall",12) = {wall[]};
+Physical Curve("probe",13) = {probe[]};
+Mesh 3;
+```
+
+Use the standalone statement with all solids in the first operand and
+axis-aligned sheets plus points or lines in the second. Set both `Delete`
+flags. Apply groups, mesh controls and periodicity afterwards. Tessella
+constructs new elementary entities and may divide a planar face into several
+rectangles. Select by position and use physical groups when passing the mesh
+to a solver. A selected group can contain more than one elementary face.
+
+This path requires closed orthogonal shells in an unmeshed model. It limits
+the partition to 256 intervals per axis, 100,000 coordinate cells and 512
+tool curves, with an additional work limit based on the number of entities.
+It does not implement ordered return lists, arbitrary CAD intersections,
+or the corresponding mixed point and curve operations in the session API.
+
 ## Protecting input files
 
 Use different paths for input files, output, `-log` and `-statreport`.

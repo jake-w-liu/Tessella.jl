@@ -43,10 +43,52 @@ function _adapt_scores(m,field,entities,vertices)
     return scores
 end
 
-# Bisect every marked edge once across the whole mesh. Cyclic permutations
-# preserve the parent's winding. For a two-edge split choose the shorter
-# diagonal of the remaining quadrilateral.
-function _adapt_split_tris(m,marks,max_nodes,max_triangles,caller)
+# Check each parent in its own projection, even on a folded surface. A
+# rounded midpoint can lie across the opposite edge of a thin triangle.
+# The floating normal only selects a projection. Exact signs decide whether
+# the child preserves the winding, with other axes as a cancellation fallback.
+@inline function _adapt_tri_projection(a,b,c)
+    u=b.-a;v=c.-a
+    w=(u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],u[1]*v[2]-u[2]*v[1])
+    k=argmax(abs.(w))
+    for _ in 1:3
+        i=k==3 ? 1 : k+1
+        j=i==3 ? 1 : i+1
+        s=orient2((a[i],a[j]),(b[i],b[j]),(c[i],c[j]))
+        s!=0 && return (i,j,s)
+        k=i
+    end
+    throw(ArgumentError("adapt_mesh: degenerate parent triangle"))
+end
+
+@inline function _adapt_tri_winding(coords,tris,t,projection)
+    i,j,s=projection
+    p(k)=(coords[i,tris[k,t]],coords[j,tris[k,t]])
+    return orient2(p(1),p(2),p(3))==s
+end
+
+function _adapt_split_tris(m,marks,max_nodes,max_triangles,caller,strict=true)
+    rejected=Set{_AdaptEdge}()
+    while !isempty(marks)
+        mesh=_adapt_try_split_tris(m,marks,max_nodes,max_triangles,caller,strict,rejected)
+        isempty(rejected) && return mesh
+        # Withdraw a rejected split on both sides and on every coincident
+        # segment. The reduced pattern may choose a different diagonal, so
+        # check it again. Each retry removes at least one marked edge.
+        for e in rejected
+            delete!(marks,e)
+        end
+        for (i,e) in enumerate(sort!(collect(keys(marks))))
+            marks[e]=size(m.coords,2)+i
+        end
+        empty!(rejected)
+    end
+    return m
+end
+
+# Bisect every marked edge once across the whole mesh. For a two-edge
+# split choose the shorter diagonal of the remaining quadrilateral.
+function _adapt_try_split_tris(m,marks,max_nodes,max_triangles,caller,strict,rejected)
     nv=size(m.coords,2)
     nv+length(marks)<=max_nodes || throw(ArgumentError(
         "$caller: refinement would exceed max_nodes=$max_nodes"))
@@ -81,7 +123,10 @@ function _adapt_split_tris(m,marks,max_nodes,max_triangles,caller)
         tag=m.tri_tag[t]
         if x==0 && y==0 && z==0
             i=emit(i,a,b,c,tag)
-        elseif x!=0 && y!=0 && z!=0
+            continue
+        end
+        start=i
+        if x!=0 && y!=0 && z!=0
             i=emit(i,a,x,z,tag)
             i=emit(i,b,y,x,tag)
             i=emit(i,c,z,y,tag)
@@ -107,7 +152,18 @@ function _adapt_split_tris(m,marks,max_nodes,max_triangles,caller)
                 end
             end
         end
+        projection=_adapt_tri_projection(_adapt_point(m,a),_adapt_point(m,b),_adapt_point(m,c))
+        for child in start:i-1
+            _adapt_tri_winding(coords,tris,child,projection) && continue
+            strict && throw(ArgumentError(
+                "$caller: rounded midpoint would flatten or invert triangle $t"))
+            x!=0 && push!(rejected,_adapt_ek(a,b))
+            y!=0 && push!(rejected,_adapt_ek(b,c))
+            z!=0 && push!(rejected,_adapt_ek(c,a))
+            break
+        end
     end
+    isempty(rejected) || return nothing
     ns=size(m.segs,2)+sum(s->haskey(marks,_adapt_ek(m.segs[1,s],m.segs[2,s])),
                             axes(m.segs,2);init=0)
     segs=Matrix{Int32}(undef,2,ns);st=Vector{Int32}(undef,ns)
@@ -271,7 +327,8 @@ function _adapt_triangles(m,field,entities,vertices,niter,ratio,qmin,
             marks[e]=Int32(nv+length(marks)+1)
         end
         isempty(marks) && break
-        mesh=_adapt_split_tris(mesh,marks,max_nodes,max_triangles,caller)
+        mesh=_adapt_split_tris(mesh,marks,max_nodes,max_triangles,caller,strict)
+        isempty(marks) && break
         if vertices!==nothing
             append!(vertices,Iterators.repeated(nothing,length(marks)))
         end

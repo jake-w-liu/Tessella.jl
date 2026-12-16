@@ -253,6 +253,23 @@ _skey_in_internal(T, vi, vj) = (Int32(min(vi,vj)), Int32(max(vi,vj))) in T.inter
         xs=Float64[0,1,1,0]; ys=Float64[0,0,1,1]
         openT = constrained_delaunay(xs, ys, [(1,2)])
         @test_throws ArgumentError classify_interior(openT)
+        branched=constrained_delaunay(xs,ys,[(1,2),(2,3),(3,4),(4,1),(1,3)])
+        @test_throws ArgumentError classify_interior(branched)
+    end
+
+    @testset "touching holes preserve the surrounding region" begin
+        xs=Float64[0,4,4,0,1,2,2,1,3,3,2]
+        ys=Float64[0,0,4,4,1,1,2,2,2,3,3]
+        # The two unit squares share only vertex 7.
+        edges=[(1,2),(2,3),(3,4),(4,1),(5,6),(6,7),(7,8),(8,5),
+               (7,9),(9,10),(10,11),(11,7)]
+        T=constrained_delaunay(xs,ys,edges)
+        m=to_mesh(T;interior=classify_interior(T))
+        @test mesh_area(m)≈14.0 atol=1e-12
+        @test all(e->edge_in(T,e...),edges)
+        refined=to_mesh(T;interior=refine!(T;min_angle_deg=20.0))
+        @test mesh_area(refined)≈14.0 atol=1e-12
+        @test is_constrained_delaunay(T)[1]
     end
 
     @testset "internal constraint is recovered and does not create a hole" begin
