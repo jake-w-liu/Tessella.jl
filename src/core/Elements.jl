@@ -6941,25 +6941,16 @@ function _block_cell_starts(m::MixedMesh)
     return starts
 end
 
-# The external element tag written for each flat cell index in the output
-# tag space — preserved external tags when v4 metadata is present, otherwise
-# the sequential order the element writer emits.
-function _external_element_tags(m::MixedMesh,version::Float64,data,
-                                starts::Vector{Int})
+# Map each flat cell index to the tag used by the element writer. Only
+# MSH4 without entity metadata needs to synthesize its own numbering here.
+function _external_element_tags(m::MixedMesh,starts::Vector{Int},v2=nothing)
     nel=starts[end]-1
     element_tags=Vector{UInt64}(undef,nel)
-    if version==4.1 && data!==nothing
+    if v2!==nothing || m.entity_data!==nothing
+        rows=v2===nothing ? m.entity_data.external_element_tags : v2.write_tags
         k=0
-        @inbounds for bi in eachindex(m.blocks)
-            tags=data.external_element_tags[bi]
-            for j in eachindex(tags)
-                k+=1; element_tags[k]=tags[j]
-            end
-        end
-    elseif version==2.2
-        order,_=_mixed_v2_order(m)
-        @inbounds for (k,ref) in pairs(order)
-            element_tags[starts[ref.block]+ref.cell-1]=UInt64(k)
+        @inbounds for tags in rows, tag in tags
+            k+=1; element_tags[k]=tag
         end
     else
         _,groups,_=m.elementary_entities===nothing ?
@@ -6975,10 +6966,10 @@ function _external_element_tags(m::MixedMesh,version::Float64,data,
 end
 
 function _preserved_emit(m::MixedMesh,version::Float64,binary::Bool,
-                         gmsh_compatible::Bool)
+                         gmsh_compatible::Bool,v2)
     isempty(m.ancillary_sections) && isempty(m.data_sections) &&
         return nothing
-    nn=size(m.coords,2); starts=_block_cell_starts(m); nel=starts[end]-1
+    nn=size(m.coords,2); starts=_block_cell_starts(m)
     data=m.entity_data
     node_tags=Vector{UInt64}(undef,nn)
     if version==4.1 && data!==nothing
@@ -6986,7 +6977,7 @@ function _preserved_emit(m::MixedMesh,version::Float64,binary::Bool,
     else
         @inbounds for i in 1:nn; node_tags[i]=UInt64(i); end
     end
-    element_tags=_external_element_tags(m,version,data,starts)
+    element_tags=_external_element_tags(m,starts,v2)
     sections=sort!(copy(m.ancillary_sections);by=s->s.anchor,alg=MergeSort)
     datasections=sort!(copy(m.data_sections);by=s->s.anchor,alg=MergeSort)
     if !binary
@@ -7194,7 +7185,8 @@ end
 
 """
     write_mixed_msh(path, mesh; version=4.1, binary=false,
-                    gmsh_compatible=true, size_t_bytes=8) -> path
+                    gmsh_compatible=true, size_t_bytes=8,
+                    preserve_numbering=false) -> path
 
 Validate and atomically write a mixed mesh as ASCII or binary MSH v2.2 or v4.1.
 `size_t_bytes` selects the `size_t` field width for binary MSH 4.1 output:
@@ -7230,8 +7222,10 @@ Gmsh-compatible and binary output.
 Unsupported combinations are rejected before the destination is replaced.
 MSH v2.2 stores one physical tag per element record. With entity metadata,
 ordinary meshes emit one copy per distinct physical tag in ascending order.
-Preserving element numbering or writing special element blocks uses a single
-record per cell with its legacy physical tag. By default,
+Each element data row refers to its cell's first copy. Set
+`preserve_numbering=true` to keep stored external element tags when available.
+This option and meshes with special element blocks both use a single record
+per cell with its legacy physical tag. By default,
 element tags that pinned Gmsh 4.15.2 cannot safely consume through its normal
 lifecycle, and quoted or line-breaking names that Gmsh cannot preserve, are
 explicit blockers. Backslashes and tabs are standard literal characters. Set
@@ -7355,7 +7349,8 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,zero_groups;
             names[key]=name
         end
     end
-    preserved=_preserved_emit(m,value,binary,gmsh_compatible)
+    v2=value==2.2 ? _mixed_v2_layout(m,preserve_numbering) : nothing
+    preserved=_preserved_emit(m,value,binary,gmsh_compatible,v2)
     target=abspath(path); parent=dirname(target)
     isdir(parent) || throw(ArgumentError(
         "write_mixed_msh: parent directory does not exist: $parent"))
@@ -7363,10 +7358,8 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,zero_groups;
         "write_mixed_msh: destination is a directory: $target"))
     mktemp(parent) do temporary,io
         if value==2.2
-            binary ? _write_mixed_v2_binary(io,m,names,gmsh_compatible,preserved;
-                                            preserve_numbering,split) :
-                     _write_mixed_v2(io,m,names,gmsh_compatible,preserved;
-                                     preserve_numbering,split)
+            binary ? _write_mixed_v2_binary(io,m,names,gmsh_compatible,preserved,v2;split) :
+                     _write_mixed_v2(io,m,names,gmsh_compatible,preserved,v2;split)
         else
             binary ? _write_mixed_v4_binary(io,m,names,gmsh_compatible,
                                             preserved,wide,zero_groups) :
@@ -7380,8 +7373,7 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,zero_groups;
            !isempty(m.partition_data.ghost_elements)
             _write_mixed_ghost_elements(
                 io,m.partition_data,
-                _external_element_tags(m,value,m.entity_data,
-                                       _block_cell_starts(m)),binary,wide)
+                _external_element_tags(m,_block_cell_starts(m)),binary,wide)
         end
         _emit_preserved!(io,preserved,5)
         flush(io); close(io)
@@ -7728,18 +7720,27 @@ function _v2_physical_copies(m::MixedMesh,explicit,preserve_numbering::Bool)
     return copies
 end
 
-# Records the MSH2 element section holds once cells are copied per group.
-function _v2_record_count(m::MixedMesh,explicit,copies,nel::Int)
-    copies===nothing && return nel
-    total=nel
-    @inbounds for (bi,block) in pairs(m.blocks)
-        dim=_block_dim(block)
-        for entity in explicit[bi]
-            list=get(copies,(dim,entity),nothing)
-            list===nothing || (total+=length(list)-1)
+# Keep one tag per source cell for links and view data. When physical
+# memberships require copies, that tag identifies the first emitted copy.
+function _mixed_v2_layout(m::MixedMesh,preserve_numbering::Bool)
+    nel=_assert_mixed_structure(m,"write_mixed_msh")
+    explicit=_v2_explicit_entities(m)
+    copies=_v2_physical_copies(m,explicit,preserve_numbering)
+    order,output_tags=_mixed_v2_order(m)
+    write_tags=_v2_write_tags(m,output_tags,preserve_numbering,"write_mixed_msh")
+    if copies!==nothing
+        nel=0
+        @inbounds for ref in order
+            dim=_block_dim(m.blocks[ref.block])
+            list=get(copies,(dim,explicit[ref.block][ref.cell]),nothing)
+            count=list===nothing ? 1 : length(list)
+            nel<=typemax(Int32)-count || throw(ArgumentError(
+                "write_mixed_msh: MSH 2.2 element count exceeds the 32-bit tag range"))
+            write_tags[ref.block][ref.cell]=Int32(nel+1)
+            nel+=count
         end
     end
-    return total
+    return (;nel,explicit,copies,order,write_tags)
 end
 
 # MSH 2.2 split output records the owner and negative ghost destinations
@@ -7754,8 +7755,8 @@ end
 @inline _v2_split_tags(split,ghosts)=split===nothing ? 2 :
     4+(ghosts===nothing ? 0 : length(ghosts))
 
-function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved;
-                         preserve_numbering::Bool=false,split=nothing)
+function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved,
+                         layout;split=nothing)
     println(io,"\$MeshFormat"); println(io,"2.2 0 8"); println(io,"\$EndMeshFormat")
     _emit_preserved!(io,preserved,0)
     _write_mixed_physical_names(io,names,gmsh_compatible)
@@ -7767,13 +7768,10 @@ function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved;
     end
     println(io,"\$EndNodes")
     _emit_preserved!(io,preserved,3)
-    nel=_assert_mixed_structure(m,"write_mixed_msh")
-    explicit=_v2_explicit_entities(m)
-    copies=_v2_physical_copies(m,explicit,preserve_numbering)
-    println(io,"\$Elements"); println(io,_v2_record_count(m,explicit,copies,nel))
-    ids=_v2_entity_ids(m); order,output_tags=_mixed_v2_order(m)
-    write_tags=_v2_write_tags(m,output_tags,preserve_numbering,"write_mixed_msh")
-    out=_AsciiOut(io); last_key=(-1,Int32(-1)); last_id=Int32(0); num=Int32(0)
+    (;nel,explicit,copies,order,write_tags)=layout
+    println(io,"\$Elements"); println(io,nel)
+    ids=_v2_entity_ids(m)
+    out=_AsciiOut(io); last_key=(-1,Int32(-1)); last_id=Int32(0)
     @inbounds for ref in order
         b=m.blocks[ref.block]; j=ref.cell; physical=b.tags[j]
         ghosts=_v2_split_ghosts(m,split,ref)
@@ -7789,8 +7787,7 @@ function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved;
             list=copies===nothing ? nothing : get(copies,(_block_dim(b),entity),nothing)
             nodes=b.nodes
             for c in 1:(list===nothing ? 1 : length(list))
-                num+=Int32(1)
-                _aint!(out,copies===nothing ? write_tags[ref.block][j] : num)
+                _aint!(out,write_tags[ref.block][j]+Int32(c-1))
                 _aput!(out,' '); _aint!(out,b.msh)
                 _aput!(out,' ')
                 split===nothing ? _aput!(out,'2') : _aint!(out,ntags)
@@ -7862,7 +7859,7 @@ end
 # run has one element type and a fixed number of tags for every record.
 function _write_mixed_v2_binary_runs(io,m::MixedMesh,order,explicit,copies,preserved,
                                      write_tags,split)
-    position=1; num=Int32(0)
+    position=1
     @inbounds while position<=length(order)
         first_block=m.blocks[order[position].block]
         ntags=_v2_split_tags(split,_v2_split_ghosts(m,split,order[position]))
@@ -7887,8 +7884,7 @@ function _write_mixed_v2_binary_runs(io,m::MixedMesh,order,explicit,copies,prese
             list=copies===nothing ? nothing : get(copies,(_block_dim(block),entity),nothing)
             ghosts=_v2_split_ghosts(m,split,ref)
             for c in 1:(list===nothing ? 1 : length(list))
-                num+=Int32(1)
-                packed[at+1]=copies===nothing ? write_tags[ref.block][j] : num
+                packed[at+1]=write_tags[ref.block][j]+Int32(c-1)
                 packed[at+2]=list===nothing ? block.tags[j] : list[c]
                 packed[at+3]=entity; at+=3
                 if split!==nothing
@@ -7912,8 +7908,8 @@ function _write_mixed_v2_binary_runs(io,m::MixedMesh,order,explicit,copies,prese
     return nothing
 end
 
-function _write_mixed_v2_binary(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved;
-                                preserve_numbering::Bool=false,split=nothing)
+function _write_mixed_v2_binary(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved,
+                                layout;split=nothing)
     _write_mixed_binary_format(io,"2.2",8)
     _emit_preserved!(io,preserved,0)
     _write_mixed_physical_names(io,names,gmsh_compatible)
@@ -7926,12 +7922,9 @@ function _write_mixed_v2_binary(io,m::MixedMesh,names,gmsh_compatible::Bool,pres
     end
     write(io,UInt8('\n')); println(io,"\$EndNodes")
     _emit_preserved!(io,preserved,3)
-    nel=_assert_mixed_structure(m,"write_mixed_msh")
-    explicit=_v2_explicit_entities(m)
-    copies=_v2_physical_copies(m,explicit,preserve_numbering)
-    println(io,"\$Elements"); println(io,_v2_record_count(m,explicit,copies,nel))
-    ids=_v2_entity_ids(m); order,output_tags=_mixed_v2_order(m)
-    write_tags=_v2_write_tags(m,output_tags,preserve_numbering,"write_mixed_msh")
+    (;nel,explicit,copies,order,write_tags)=layout
+    println(io,"\$Elements"); println(io,nel)
+    ids=_v2_entity_ids(m)
     if copies!==nothing || split!==nothing
         return _write_mixed_v2_binary_runs(io,m,order,explicit,copies,preserved,
                                            write_tags,split)

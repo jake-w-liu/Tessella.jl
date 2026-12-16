@@ -1,44 +1,59 @@
-# Session POS list import
+# Import POS list views
 
-`API.open(path)` and `API.merge(path)` now admit `.pos` files decoded by the
-existing `Post.read_pos` parser. The session contract supports all 24 plain
-linear scalar/vector/tensor families on Point, Line, Triangle, Quadrangle,
-Tetrahedron, Hexahedron, Prism and Pyramid. It retains literal coordinates,
-components, source order within a family, named/empty views and physical times.
-Imported type groups use the order observed through public Gmsh 4.15.2 queries.
+Use `API.merge("results.pos")` to add views to the session while keeping
+the current model, mesh and associated filename. `API.open("results.pos")`
+selects an empty model named `results` with the POS path as its filename.
+It reuses an empty current model or adds a model after a nonempty one.
+Views bound to earlier models remain available.
 
-Open reuses an empty current model or appends a real empty model after a
-nonempty current model; its name is the filename stem and its associated
-filename is the POS path. Prior models and held views remain alive. Merge adds
-only list views and preserves the current model, mesh and associated filename.
-Comment-only POS files create no views. Parse, admission and tag allocation
-failures publish nothing; this is intentionally stronger than native POS
-parsing that can publish a valid prefix from a malformed file.
+Both calls use `Tessella.Post.read_pos` to read parsed POS files. Each
+`View` block creates a named list view, including empty blocks. A file
+containing only comments creates no views. To identify just the newly
+imported views in an initialized session, compare the tags before and after
+the call.
 
-T2/T3 text records import as list string entries keyed `"T2"`/`"T3"`: one
-list entry per record with the record's per-step strings `'\0'`-joined
-(upstream's `T2C`/`T3C` char buffers) and four coords per record — x, y, z
-(0 for T2), style (upstream `T2D`/`T3D` minus the char-buffer index). Their
-numeric arguments are `FExpr` expressions evaluated at parse time —
-`General.GraphicsWidth/4` and friends resolve through the session `OPTIONS`
-map first and the generated `DefaultOptions` table afterwards — so the t8
-`view4.pos` annotations import with evaluated positions. `view.write` on a
-merged view re-emits the records verbatim. Interpolation schemes and
-higher-order list suffixes still reject atomically. The richer standalone
-POS decoder supports those structures; the reader does not silently
-discard them or claim the full POS language.
-Names use the actual session view for both public Name options and writer
-headers. Imported `NbTimeStep` counts data steps, so empty views report zero
-even if they declare TIME.
+```julia
+before = API.view.get_tags()
+API.merge("results.pos")
+for tag in setdiff(API.view.get_tags(), before)
+    types, data = API.view.get_list_data(tag)
+    steps = API.view.get_number(tag, "NbTimeStep")
+    @show tag types steps
+end
+```
 
-Session list storage now retains a time vector. Existing caller-owned list
-APIs keep implicit default times. POS, CSV and VTK writing preserve imported
-times, including a single nondefault time and explicit times on empty views.
-The POS serializer retains its previous output for an ordinary implicit
-single-step time of zero. Existing PostView fields still select integer step
-indices. [Session time metadata](view_time.md) now derives actual step counts
-and resolves displayed TimeStep/Time selection. Display time selection does not change the integer-step background-field selection.
+## Records and interpolation
 
-Valid [list/model representation changes](view_representations.md) replace
-inactive storage atomically. Switching through model data starts fresh implicit
-list times; updating a list within its existing representation keeps imported TIME.
+The reader accepts scalar, vector and tensor data on points, lines,
+triangles, quadrangles, tetrahedra, hexahedra, prisms and pyramids.
+`API.view.get_list_data` groups records by type and preserves their order
+within each type. Each element stores all x coordinates, then y, then z,
+followed by the node values for each time step.
+
+Supported higher-order records retain their suffix. For example, `SL2`
+stores a quadratic scalar line with three geometry nodes. A suffix or an
+`INTERPOLATION_SCHEME` record can bind interpolation matrices to an element
+family. The first binding for each family takes precedence. Coordinates
+and values must match the bound scheme. To create a view through
+`API.view.add_list_data`, use a base type such as `SL` and set any
+matrices with `API.view.set_interpolation_matrices`.
+
+`T2` and `T3` annotations become list strings with one entry per record.
+Each entry has x, y, z and style values, with z set to zero for `T2`.
+A NUL separates the strings for successive steps. Numeric expressions in
+the file can read session options such as `General.GraphicsWidth`.
+
+## Times and errors
+
+`TIME` supplies physical time values. Otherwise the steps use 0, 1, 2 and
+so on. `NbTimeStep` counts data steps, so an empty view reports zero even
+when it declares times. [Display time](view_time.md) and integer step
+selection in PostView fields are independent.
+
+A parse, validation or tag allocation failure leaves the model and views
+unchanged. The reader can report and skip an unknown record type when the
+record otherwise has the expected coordinates and values syntax.
+
+For [list view export](list_view_exports.md), use `.msh` for supported
+interpolation schemes. `API.view.write` rejects `.pos` output when a view
+has interpolation matrices.
