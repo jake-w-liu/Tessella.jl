@@ -131,7 +131,7 @@ using ..Model: _ModelMesh1DOptions, _model_mesh_lc, _model_mesh_bbox,
                _model_mesh_dim01!, _model_mesh_dim01_grade!,
                _model_mesh_dim01_parts!, _model_point_mesh_parts,
                _model_curve_mesh_parts,
-               _model_curve_part_point, _model_planar_surface_mesh,
+               _model_field_entity_mesh,
                _model_curve_param_bounds,
                _model_projection_physical_tags, _model_projection_legacy_tag,
                _model_projection_surface_curves, _model_mesh_part_node_entities,
@@ -10573,49 +10573,6 @@ function _geo_sync_native_surface_controls!(m::GeoModel,context::_GeoNumericCont
     return nothing
 end
 
-# Entity references inside `Distance`/`Restrict`/`Constant` field options —
-# the same `(dim, tag) -> Mesh` contract `build_geo_size_field`'s resolver
-# documents: a model point becomes a single-node mesh, a curve its stored
-# `curve_params` nodes when meshed (upstream samples the edge's mesh
-# vertices) else its endpoints, a surface its boundary PSLG mesh.
-function _geo_field_entity_mesh(m::GeoModel,dim::Int,name::AbstractString,
-                                caller::AbstractString)
-    tag=tryparse(Int,String(name))
-    if tag===nothing
-        numeric=tryparse(Float64,String(name))
-        (numeric===nothing || !isinteger(numeric) ||
-         numeric<typemin(Int) || numeric>typemax(Int)) && return nothing
-        tag=Int(numeric)
-    end
-    if dim==0
-        haskey(m.points,tag) || return nothing
-        return Mesh(reshape(collect(Float64.(m.points[tag])),3,1))
-    elseif dim==1
-        params=get(m.curve_params,tag,nothing)
-        if params!==nothing
-            coords=Matrix{Float64}(undef,3,length(params))
-            for (i,u) in enumerate(params)
-                p=_model_curve_part_point(m,tag,Float64(u),caller)
-                coords[1,i],coords[2,i],coords[3,i]=p
-            end
-            return Mesh(coords)
-        end
-        if haskey(m.curves,tag)
-            a,b=m.curves[tag]
-            (haskey(m.points,a) && haskey(m.points,b)) || return nothing
-            coords=hcat(collect(Float64.(m.points[a])),
-                        collect(Float64.(m.points[b])))
-            return Mesh(coords;segs=reshape(Int32[1;2],2,1))
-        end
-        return nothing
-    elseif dim==2
-        haskey(m.surfaces,tag) || return nothing
-        return _model_planar_surface_mesh(
-            m,tag,caller;include_embeddings=false)
-    end
-    return nothing
-end
-
 # `context_fields` resolver for the five model/view-backed field kinds —
 # `AutomaticMeshSizeField` resolves against the model surfaces through the
 # provided entity callback; `PostView` resolves against the `.pos` views the
@@ -10731,7 +10688,7 @@ function _geo_mesh_background_field(m::GeoModel,
     end
     entity_boundaries,entity_embedded=Model._model_field_entity_topology(m)
     return _build_geo_field(
-        params,(d,name)->_geo_field_entity_mesh(m,d,name,caller),tag;
+        params,(d,name)->_model_field_entity_mesh(m,d,name,caller),tag;
         model_bbox=bbox,geometry_tolerance=geometry_tolerance,
         entity_boundaries,entity_embedded,
         context_fields=(spec,config,entities,params)->
@@ -11326,7 +11283,7 @@ function _geo_adapt_field(m,context,field_tag,caller)
             copy(context.boundary_layer_fields),
             something(_geo_option_number(context,"Geometry",0,"Tolerance"),1e-8))
         field=_build_geo_field(
-            params,(d,name)->_geo_field_entity_mesh(m,d,name,caller),field_tag;
+            params,(d,name)->_model_field_entity_mesh(m,d,name,caller),field_tag;
             model_bbox=try _model_mesh_bbox(m,caller) catch; nothing end,
             geometry_tolerance=something(
                 _geo_option_number(context,"Geometry",0,"Tolerance"),1e-8),

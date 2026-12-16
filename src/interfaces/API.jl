@@ -74,7 +74,7 @@ using ..Model: set_periodic!, model_periodic_nodes, _model_affine_point,
               _model_cross3
 using ..Transform: _transform_homogeneous, _periodic_affine_3x4
 using ..Model: mesh_model_surface, mesh_model_volume, model_to_mixed,
-              _model_planar_surface_mesh, _automatic_context_field
+              _model_field_entity_mesh, _automatic_context_field
 using ..Model: _model_entity_known, _model_fresh_element_tag,
               _record_append_node!, _record_append_element!,
               set_transfinite_curve!,
@@ -11567,33 +11567,8 @@ function _field_set_as_boundary_layer(tag)
     end
 end
 
-# Resolve `(dimension, tag)` entity references inside field options to a Mesh,
-# as `build_geo_size_field` expects: points become a single-node mesh, curves a
-# single-segment mesh, and planar surfaces their boundary PSLG triangulation.
-function _field_entity_mesh(m::GeoModel,dim::Int,name::AbstractString)
-    tag=tryparse(Int,String(name))
-    if tag===nothing
-        numeric=tryparse(Float64,String(name))
-        (numeric===nothing || !isinteger(numeric) ||
-         numeric<typemin(Int) || numeric>typemax(Int)) && return nothing
-        tag=Int(numeric)
-    end
-    if dim==0
-        haskey(m.points,tag) || return nothing
-        return Mesh(reshape(collect(Float64.(m.points[tag])),3,1))
-    elseif dim==1
-        haskey(m.curves,tag) || return nothing
-        a,b=m.curves[tag]
-        coords=hcat(collect(Float64.(m.points[a])),
-                    collect(Float64.(m.points[b])))
-        return Mesh(coords;segs=reshape(Int32[1;2],2,1))
-    elseif dim==2
-        haskey(m.surfaces,tag) || return nothing
-        return _model_planar_surface_mesh(
-            m,tag,"API.field";include_embeddings=false)
-    end
-    return nothing
-end
+_field_entity_mesh(m::GeoModel,dim::Int,name::AbstractString) =
+    _model_field_entity_mesh(m,dim,name,"API.field")
 
 # Build the model's background size field, or `nothing` when none is selected.
 # `context_fields` handles the kinds needing model/view state; `PostView`

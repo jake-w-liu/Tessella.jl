@@ -1440,6 +1440,12 @@ function _geo_entity_name(raw::AbstractString)
     return name
 end
 
+# CAD models know the native parameter interval. Keep user-supplied
+# polyline meshes on the existing arc-length sampler.
+struct _DistanceCurve{F}
+    sample::F
+end
+
 function _geo_resolve(entities,dim::Int,raw::AbstractString)
     name=_geo_entity_name(raw)
     value = if entities isa Function
@@ -1458,6 +1464,7 @@ function _geo_resolve(entities,dim::Int,raw::AbstractString)
     end
     value===nothing && throw(ArgumentError(
         "build_geo_size_field: no dimension-$dim geometry supplied for entity $raw"))
+    dim==1 && value isa _DistanceCurve && return (value,)
     meshes = value isa Mesh ? Mesh[value] :
              value isa AbstractVector && all(v -> v isa Mesh,value) ? Mesh[value...] :
              throw(ArgumentError(
@@ -1627,7 +1634,9 @@ function _geo_distance(spec::GeoFieldSpec,entities,max_samples::Int)
                     "build_geo_size_field: point targets exceed max_distance_samples=$max_samples"))
                 append!(points,(_mesh_point(mesh,i) for i in axes(mesh.coords,2)))
             elseif dim==1
-                samples=_geo_curve_sample_points(mesh,sampling,raw,max_samples-length(points))
+                remaining=max_samples-length(points)
+                samples=mesh isa _DistanceCurve ? mesh.sample(sampling,remaining) :
+                    _geo_curve_sample_points(mesh,sampling,raw,remaining)
                 append!(points,samples)
             else
                 samples=_geo_surface_sample_points(mesh,sampling,raw,max_samples-length(points))

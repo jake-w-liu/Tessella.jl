@@ -10,6 +10,7 @@ without a Gmsh, Netgen or MMG executable or library.
 | --- | --- | --- |
 | Adapt an existing simplicial mesh to a scalar field | [GEO `AdaptMesh`](reference/cli_controls.md) | Coplanar linear triangles or linear tetrahedra. Set `meshAll` to zero |
 | Split orthogonal solids with sheets, lines and points | [GEO `BooleanFragments`](reference/cli_controls.md) | Use a standalone operation with both `Delete` flags and select the results by location |
+| Refine around an arc or a sphere | [Distance and Threshold](reference/distance_fields.md) | Approximation depends on the sampling density and surface triangulation |
 | Preserve a point or curve inside a curved patch | [OCC surface recombination](reference/occ_surface_recombination.md) | Full-quad modes 2 and 3 require a bounded nonperiodic B-spline or Bézier chart |
 | Advance a front from a triangulated boundary | [Volume algorithm 4](reference/frontal_volume.md) | Uses a conforming tetrahedral fill and scalar target sizes |
 | Adapt a volume while retaining surface triangles | [Volume algorithm 7](reference/metric_volume.md) | Scalar and anisotropic metrics guide local operations on interior tetrahedra |
