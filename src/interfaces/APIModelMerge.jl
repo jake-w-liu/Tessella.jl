@@ -166,7 +166,7 @@ function _model_merge_fields()
         boundary_layer_fields=copy(BOUNDARY_LAYER_FIELDS[]))
 end
 
-function _model_merge_prepare(path)
+function _model_merge_prepare(path,extension=_model_import_kind(path))
     caller="API.merge";current=_model_locked();index=_current_slot_index_locked()
     index!=0 || throw(ArgumentError("$caller: current model has no session slot"))
     source=MODEL_SLOTS[index]
@@ -177,11 +177,11 @@ function _model_merge_prepare(path)
     seed=_model_merge_seed(model,source,caller)
     options=copy(OPTIONS);diagnostics=_model_import_diagnostics(options)
     fields=_model_merge_fields()
-    extension=lowercase(splitext(path)[2])
     view_receipt=Ref{Any}(nothing)
-    result=if extension==".msh"
+    result=if extension==".msh" || extension in IO._HDF_MESH_EXTENSIONS
         GeoExec._geo_stage_mesh_merge(path,model,seed;
             context_lc=NATIVE_CONTEXT_LC[],forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[],
+            med_node_groups=!iszero(get(options,"Mesh.MedImportGroupsOfNodes",0.0)),
             switch_tags=!iszero(get(options,"Mesh.SwitchElementTags",0.0)),
             ignore_periodicity=!iszero(get(options,"Mesh.IgnorePeriodicity",1.0)),
             match_options=Dict(name=>get(options,"Geometry."*name,0.0) for name in
@@ -223,33 +223,38 @@ function _model_merge_prepare(path)
 end
 
 """
-    merge(filename::AbstractString)
+    merge(filename::AbstractString) -> nothing
 
-Merge a `.geo`, `.msh`, `.unv`, `.mesh`, `.meshb`, `.stl`, `.su2`, `.bdf`,
-`.nas`, `.inp`, `.neu`, `.p3d`, `.mail`, `.ir3`, `.diff`, `.vtk`, `.wrl`,
-`.off`, `.obj`, `.ply`, `.ply2`, `.step`, `.stp`, `.igs`, `.iges`, `.brep`, `.xao` or
-supported `.pos` list file atomically. Existing models,
-the current model slot, associated filename and held views survive. GEO executes
-against current entities, fields and options; an explicit `SetName` is honored.
-Supported literal MSH identities/periodic/partition/data metadata are retained;
-duplicate UID occurrences or incompatible partition namespaces reject before
-publication. STL welds through `read_stl` and lands on the lowest free discrete
-Surface tag. UNV imports use the same `Mesh.ReadGroupsOfElements` setting
-as `open`.
-STEP, IGES, BREP and XAO files add their actual native CAD entities while retaining
-the current slot, mesh, fields and held views.
-Explicit external GEO actions are outside the rollback contract.
-POS adds list views only, leaving the current model and associated filename unchanged.
+Read a file into the current model using the input formats of `API.open`.
+The model keeps its associated filename and existing view bindings.
+
+- GEO runs with the current geometry, mesh, fields, options and parser
+  variables. `SetName` can change the model name.
+- MSH preserves file node and element tags. Collisions with existing tags
+  or incompatible partition metadata fail during preparation. Only incoming
+  data sections create new views. Set `Mesh.IgnorePeriodicity = 0` to read
+  MSH 2.2 periodic links. With `Geometry.MatchGeomAndMesh = 1`, MSH input
+  replaces the mesh on matched entities.
+- Other mesh formats offset file node and element labels by the current
+  tag maxima. STL uses the lowest free surface tag. MED (`.med`, `.mmed`,
+  `.omm`) and CGNS (`.cgns`) require HDF5.jl. Enable
+  `Mesh.MedImportGroupsOfNodes` to import MED node groups as point elements.
+- STEP, IGES, BREP and XAO add native CAD entities and keep the current
+  mesh and fields. POS adds list views only.
+
+Failed preparation leaves the current model, options and views unchanged.
+External GEO actions such as `Save` or `System` cannot be rolled back.
 """
 function merge(filename::AbstractString)
     path=_model_import_filename(filename,"API.merge")
     return lock(STATE_LOCK) do
-        if lowercase(splitext(path)[2])==".pos"
+        extension=_model_import_kind(path)
+        if extension==".pos"
             _model_locked()
             return _list_model_merge!(path,"API.merge")
         end
         GeoExec._IMPORT_MSH2_PARTITIONS[]=nothing
-        plan=_model_merge_prepare(path)
+        plan=_model_merge_prepare(path,extension)
         _model_import_publish!(plan;legacy=true)
         _model_import_msh2_partitions!()
         return nothing

@@ -228,9 +228,10 @@ function _model_import_prepare(path,dimension;legacy=false)
     extension=_model_import_kind(path)
     extension==".pos" && return _list_model_open_prepare(path,caller)
     view_receipt=Ref{Any}(nothing)
-    result=if extension==".msh"
+    result=if extension==".msh" || extension in IO._HDF_MESH_EXTENSIONS
         GeoExec._geo_stage_mesh_file(path;
             context_lc=NATIVE_CONTEXT_LC[],forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[],
+            med_node_groups=!iszero(get(options,"Mesh.MedImportGroupsOfNodes",0.0)),
             switch_tags=!iszero(get(options,"Mesh.SwitchElementTags",0.0)),
             ignore_periodicity=!iszero(get(options,"Mesh.IgnorePeriodicity",1.0)))
     elseif extension in (".unv",".mesh",".meshb",".su2",".bdf",".nas",".inp",".neu",".p3d",".mail",".ir3",".diff",".vtk",".wrl",".off",".obj",".ply",".ply2")
@@ -252,7 +253,8 @@ function _model_import_prepare(path,dimension;legacy=false)
     # `_geo_stage_mesh_file` (the foreign readers stage through it too) and
     # aliased nowhere else, so the plan can adopt it without a deep copy of
     # its mesh (a third of opening a 500k-tetrahedron .mesh file).
-    detached=extension==".msh" || extension==".stl" || extension in
+    detached=extension==".msh" || extension==".stl" ||
+        extension in IO._HDF_MESH_EXTENSIONS || extension in
         (".unv",".mesh",".meshb",".su2",".bdf",".nas",".inp",".neu",".p3d",".mail",
          ".ir3",".diff",".vtk",".wrl",".off",".obj",".ply",".ply2")
     return _model_import_prepare_result(result,path,options,diagnostics;legacy,caller,
@@ -407,24 +409,15 @@ end
 const _MODEL_IMPORT_EXTENSIONS=(".geo",".msh",".pos",".unv",".mesh",".meshb",
     ".stl",".su2",".bdf",".nas",".inp",".neu",".p3d",".mail",".ir3",".diff",
     ".vtk",".wrl",".off",".obj",".ply",".ply2",".step",".stp",".igs",".iges",
-    ".xao",".brep",".cdf")
+    ".xao",".brep",IO._HDF_MESH_EXTENSIONS...)
 
 function _model_import_filename(filename,caller;geo_only=false)
     filename isa AbstractString && !isempty(filename) && !occursin('\0',filename) ||
         throw(ArgumentError("$caller: filename must be a nonempty NUL-free string"))
     extension=lowercase(splitext(filename)[2])
-    # Named dependency rejections come first so the diagnostics identify the
-    # missing upstream library instead of a generic extension complaint.
-    extension in (".med",".mmed",".omm") && throw(ArgumentError(
-        "$caller: $extension import requires the MED/MED-file library " *
-        "(upstream Gmsh must be compiled with MED support), which Tessella " *
-        "does not link"))
-    extension==".cgns" && throw(ArgumentError(
-        "$caller: .cgns import requires the CGNS library (upstream Gmsh " *
-        "must be compiled with CGNS support), which Tessella does not link"))
     # Gmsh's MergeFile reads a file of any other name by its content.
     !geo_only || extension==".geo" || throw(ArgumentError(
-        "$caller: supported file extensions are $(geo_only ? ".geo" : ".geo, .msh, .pos, .unv, .mesh, .meshb, .stl, .su2, .bdf, .nas, .inp, .neu, .p3d, .mail, .ir3, .diff, .vtk, .wrl, .off, .obj, .ply, .ply2, .step, .stp, .igs, .iges, .xao, .brep and .cdf")"))
+        "$caller: supported file extensions are .geo"))
     isfile(filename) || throw(ArgumentError("$caller: missing file $filename"))
     return String(filename)
 end
@@ -450,47 +443,38 @@ function _model_import_msh2_partitions!()
 end
 
 """
-    open(filename)
+    open(filename) -> nothing
 
-Import a `.geo`, `.msh`, `.unv`, `.mesh`, `.meshb`, `.stl`, `.su2`, `.bdf`,
-`.nas`, `.inp`, `.neu`, `.p3d`, `.mail`, `.ir3`, `.diff`, `.vtk`, `.wrl`,
-`.off`, `.obj`, `.ply`, `.ply2`, `.step`, `.stp`, `.igs`, `.iges`, `.brep`, `.xao` or
-supported `.pos` list file into a new current model, reusing an empty
-current model. Nonempty prior models and session views remain alive. MSH
-imports keep actual UIDs, entity ownership and retained metadata. A counted
-MSH 4.1 membership of zero creates physical group zero. A physical name with
-tag zero receives an automatic tag. UNV imports
-retain all element groups, including group zero, when the file contains a
-group dataset. Set `Mesh.ReadGroupsOfElements` to 0 to ignore that dataset
-and use only the elementary and material fields.
-Medit/MESH imports (ASCII `.mesh` and binary `.meshb` alike) publish through
-the same channel with their elementary and
-physical tags mapped to entity ownership, as do SU2 markers (mapped to
-physical groups and names), Nastran property ids (mapped to elementary
-entity and physical tags), Abaqus element sets (mapped to elementary and
-physical tags plus physical names), Gambit element groups/boundary sets
-(mapped the same way) and PLOT3D structured blocks (mapped to
-per-dimension entities carrying quads or hexes); MAIL imports publish their
-triangles on one implicit surface and IR3 imports publish their
-self-describing element records on the tag-column entities; DIFF imports
-publish their subdomain-column records on per-subdomain entities like the
-pinned reader; VTK imports
-publish unstructured-grid/polydata cells on per-dimension entities like
-upstream; WRL imports
-publish VRML 1.0/2.0 `IndexedFaceSet`/`IndexedLineSet` coordIndex geometry
-through `read_wrl` on per-set curve/surface entities like the pinned reader,
-STEP, IGES and BREP imports synchronize actual native CAD entities through
-the same importer as `model.occ.import_shapes`. XAO imports bind the real
-BREP topology, entity names and physical groups, including separately stored
-BREP shapes. Unsupported CAD records retain the native reader's diagnostics.
-STL imports weld through
-`read_stl` and publish one discrete Surface; ordinary
-model data sections create views bound to the imported model. The model name
-is the filename stem unless GEO `SetName` supplies one. Failed preparation
-leaves model slots, caches, options and views unchanged; this stricter failure
-contract differs from Gmsh's missing-file partial publication.
-POS imports preserve named list views, time values, text, interpolation
-schemes and supported higher-order list records.
+Load a file into a new current model, reusing an empty current model.
+Earlier nonempty models and their views remain available. The filename
+stem supplies the model name unless GEO `SetName` overrides it. Opening
+starts a new GEO namespace. Use `API.merge` to extend the current model.
+
+Supported input extensions are case insensitive.
+
+- GEO scripts (`.geo`) and parsed POS list views (`.pos`). POS opens an
+  empty model and imports names, times, text and supported interpolation
+  schemes and higher-order records.
+- Native CAD geometry (`.step`, `.stp`, `.igs`, `.iges`, `.brep`, `.xao`).
+  XAO associates names and physical groups with embedded or external BREP.
+- Gmsh mesh (`.msh`) with public tags, entity ownership and supported
+  metadata. Mesh data sections create views bound to the imported model.
+  Set `Mesh.IgnorePeriodicity = 0` to read MSH 2.2 periodic links and
+  `Mesh.SwitchElementTags = 1` to swap MSH 2.x physical and elementary tags.
+- MED (`.med`, `.mmed`, `.omm`) and CGNS (`.cgns`) with HDF5.jl loaded.
+  `Mesh.MedImportGroupsOfNodes` enables MED node groups as point elements.
+- Other meshes (`.unv`, `.mesh`, `.meshb`, `.stl`, `.su2`, `.bdf`, `.nas`,
+  `.inp`, `.neu`, `.p3d`, `.mail`, `.ir3`, `.diff`, `.vtk`, `.wrl`, `.off`,
+  `.obj`, `.ply`, `.ply2`). UNV reads element groups, including group zero,
+  unless `Mesh.ReadGroupsOfElements = 0`.
+
+For unknown extensions, MSH and POS headers select the corresponding
+readers. Other files execute as GEO scripts. With existing entities and
+`Geometry.MatchGeomAndMesh = 1`, MSH input replaces the mesh on matched
+entities in the current model and keeps its filename.
+
+Failed preparation leaves models, options and views unchanged. External
+actions such as GEO `Save` and `System` cannot be rolled back.
 """
 function open(filename)
     path=_model_import_filename(filename,"API.open")

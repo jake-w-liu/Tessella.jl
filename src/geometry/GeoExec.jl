@@ -13739,6 +13739,9 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
         end
         return nothing
     end
+    if ext in getfield(parentmodule(@__MODULE__),:IO)._HDF_MESH_EXTENSIONS
+        return _geo_import_mesh_file!(m,context,file,caller)
+    end
     if ext==".msh" || ext==".stl"
         # `GModel::readMSH` imports the file's elementary entities as discrete
         # model entities carrying their cells, and the cells join the mid-file
@@ -14170,7 +14173,9 @@ function _geo_exec_save!(m::GeoModel,path::AbstractString,
     else
         -1.0
     end
-    if !(version>0 || extension in (".stl",".pos",".vtk",".x3d"))
+    mesh_io=getfield(parentmodule(@__MODULE__),:IO)
+    if !(version>0 || extension in (".stl",".pos",".vtk",".x3d") ||
+            extension in mesh_io._HDF_MESH_EXTENSIONS)
         # `CreateOutputFile` reports an unrecognized extension as a
         # `Msg::Error` and the stream continues.
         _geo_msg_error!(context,"Unknown output file format")
@@ -14193,6 +14198,10 @@ function _geo_exec_save!(m::GeoModel,path::AbstractString,
     sf=Float64(something(
         _geo_option_number(context,"Mesh",0,"ScalingFactor"),1.0))
     sf!=1.0 && (mesh=_scaled_mesh_copy(mesh,sf))
+    if extension in mesh_io._HDF_MESH_EXTENSIONS
+        mesh_io._write_hdf_mesh(file,mesh)
+        return nothing
+    end
     if extension==".stl"
         io_mod=getfield(parentmodule(@__MODULE__),:IO)
         binary=!iszero(something(_geo_option_number(context,"Mesh",0,"Binary"),0.0))

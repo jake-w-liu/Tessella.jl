@@ -1,45 +1,70 @@
-# Atomic merge into the current model
+# Merge a file into the current model
 
-`Tessella.API.merge(filename)` merges a `.geo`, `.msh` or `.pos` file into the current
-model and returns `nothing`. Existing models and the current model's slot keep
-their identities, so held model views continue to follow that model. MSH merge
-retains its name; GEO `SetName` changes it when explicitly requested. The
-associated model filename remains unchanged.
+`Tessella.API.merge(filename)` uses the [input formats](model_import.md)
+supported by `API.open` and returns `nothing`. It keeps the current model,
+its associated filename and existing view bindings. GEO `SetName` can
+change the model name. Other models remain available.
 
-[POS list merging](session_pos_import.md) adds supported named list views and
-physical times while retaining current geometry, mesh and model identity.
-It prepares the complete file and tag allocation before publishing any view.
+```julia
+using Tessella
+API.initialize()
+try
+    API.open("part.msh")
+    API.merge("results.pos")  # Adds list views without replacing the mesh.
+    tags = API.view.get_tags()
+finally
+    API.finalize()
+end
+```
 
-The current actual cache and caller-owned records form one detached classified
-mesh, including classified unused nodes. Supported MSH2/4 ASCII/binary imports
-retain their actual UIDs, owners, physical metadata, periodic pairs, partition
-parents/memberships, ghost records, and data sections. Only incoming data
-sections create new session views; existing mesh data and held views are not
-reimported as duplicates. Metadata indices follow actual UID maps. Conflicting
-partition namespaces, duplicate UID occurrences, unsupported element layouts,
-and existing format/import admission failures reject before publication.
+## Mesh tags and data
 
-GEO executes against the actual current geometry, mesh, fields and options. It
-can reference existing entities and uses their tags for `newp` and related
-allocators. Unchanged production inputs and Surface constructors retain their ownership
-provenance after revalidation. Imported nodes or cells invalidate affected
-provenance.
-Prior GEO numeric/string variables are not stored in the API session, so their
-persistence across independent file calls is outside this contract.
+The merge combines the cached mesh with nodes and elements added through
+the API, including classified unused nodes. The input format determines
+how Tessella handles incoming tags.
 
-Parsing, options, diagnostics, mesh/lookup construction, and imported view
-transport are staged before the current slot changes. Failed preparation keeps
-models, current contents, caches, fields, options, view bindings and diagnostics
-unchanged. Explicit external GEO actions such as `Save` or `System` cannot be
-rolled back by the session transaction. Internal NamedTuple/Dict calls still
-delegate to `Base.merge`; no filename method is installed globally in Base.
-Geometry-only periodic declarations do not require realized mesh pairs until
-their mesh is produced. Supported GEO `Delete Meshes` and `Delete Model` publish
-their actual empty state. A script that changes retained data rows while adding
-other data sections currently rejects without an explicit section-occurrence
-trace; it does not invent which sections are newly imported.
+- **MSH** keeps file node and element tags. A tag already used by another
+  node or element of the same kind causes the merge to fail. Use disjoint
+  tag ranges when combining independently numbered meshes. Incompatible
+  partition counts or conflicting partition parents and memberships also
+  cause an error.
+- **Other mesh formats**, including [MED and CGNS](hierarchical_meshes.md),
+  offset incoming node and element labels by the current tag maxima.
+  This offset does not give every entity or physical group a new tag.
+  Enable `Mesh.MedImportGroupsOfNodes` to import MED node groups as point
+  elements. STL welds incoming facets onto one discrete surface with the
+  lowest available positive surface tag.
+- **MSH data sections** add views for incoming data only. Existing data
+  sections and views are retained without creating duplicate views.
+  [POS files](session_pos_import.md) add list views only.
 
-Read-time lookup caches can omit caller-owned nodes added after an earlier
-import, even though bulk node queries and held model data retain them. If a
-held view cannot resolve such a node when writing after a merge, call
-`API.mesh.rebuild_node_cache(false)` before writing the view.
+Set `API.option("Mesh.IgnorePeriodicity", 0)` before merging to include
+MSH 2.2 periodic links. MSH 4.1 retains supported periodic links and
+partition and ghost records. With `Geometry.MatchGeomAndMesh = 1` and
+existing entities, the MSH reader replaces the mesh on matched entities.
+Matching requires unpartitioned MSH input.
+
+If a view cannot find a node added through the API after an earlier import,
+call `API.mesh.rebuild_node_cache(false)` before writing the view.
+
+## Geometry and scripts
+
+STEP, IGES, BREP and XAO imports add native CAD entities and synchronize
+them while keeping the current mesh and fields. XAO can add members to
+an existing physical group.
+
+A GEO script can use the current entities, mesh, fields, options and GEO
+variables, including lists, strings and macros from earlier scripts.
+Allocators such as `newp` account for existing tags. Merging a mesh
+also preserves this namespace, including during geometric matching.
+Opening a new file resets it.
+
+GEO can change the current model explicitly, including through
+`Delete Meshes` and `Delete Model`. Geometry-only periodic declarations
+can precede meshing. A script that changes retained data sections while
+adding new ones fails if the importer cannot identify the new sections.
+
+Parsing, tag checks and view preparation finish before the merge changes
+the current model. If preparation fails, the model, fields, options and
+views stay unchanged. External effects of GEO commands such as `Save`
+or `System` cannot be rolled back.

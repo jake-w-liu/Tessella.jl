@@ -53,6 +53,16 @@ end
         @test counts.ntri == 1 && counts.nquad == 1 && counts.nline == 1 &&
             counts.nnodes == 10
         mktempdir() do dir
+            # Header detection must also accept versioned and arbitrary
+            # MSH filenames in a merge, just as it does on open.
+            for suffix in ("msh4", "cdf")
+                input = joinpath(dir,"deck."*suffix)
+                _SD_API.write(joinpath(dir,"deck.msh4"))
+                suffix=="cdf" && cp(joinpath(dir,"deck.msh4"),input)
+                _SD_API.model.add("merge-"*suffix)
+                @test _SD_API.merge(input)===nothing
+                @test _sd_counts()==counts
+            end
             # Round-trippable decks.
             for ext in ("off", "obj", "ply2")
                 p = joinpath(dir, "mesh." * ext)
@@ -252,9 +262,8 @@ end_header
     end
 end
 
-# ── Dependency-named rejections (.med/.cgns) and .cdf fallthrough ────────────
-# Upstream `.med`/`.mmed`/`.omm` and `.cgns` reads require optional libraries
-# this project does not link; the diagnostic must name the missing dependency.
+# The optional HDF5 extension handles MED/CGNS. Without HDF5, point users
+# to the Julia package they need. A malformed file fails in either mode.
 # Upstream has no `.cdf` dispatch at all — unknown extensions fall through to
 # the `.geo` parser, which Tessella reproduces literally.
 @testset "format rejection diagnostics" begin
@@ -271,9 +280,10 @@ end
                 catch e; e; end
                 @test err isa ArgumentError
                 msg = sprint(showerror, err)
-                @test occursin(
-                    ext == "cgns" ? "CGNS" : "MED", msg)
-                @test occursin("compiled with", msg)
+                if Base.get_extension(Tessella,:TessellaHDF5Ext)===nothing
+                    @test occursin(ext == "cgns" ? "CGNS" : "MED", msg)
+                    @test occursin("HDF5.jl", msg)
+                end
                 err = try
                     _SD_API.merge(p); nothing
                 catch e; e; end

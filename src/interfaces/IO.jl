@@ -13301,14 +13301,6 @@ function _read_foreign_records(path,caller::AbstractString;unv_groups=nothing,re
             "OpenCASCADE BRep boundary kernel (TShape curve/surface " *
             "reconstruction), which Tessella does not implement; " *
             "IO.read_xao/IO.read_brep expose the envelope census"))
-    elseif extension in (".med",".mmed",".omm")
-        throw(ArgumentError("$caller: $extension import requires the " *
-            "MED/MED-file library (upstream Gmsh must be compiled with " *
-            "MED support), which Tessella does not link"))
-    elseif extension==".cgns"
-        throw(ArgumentError("$caller: .cgns import requires the CGNS " *
-            "library (upstream Gmsh must be compiled with CGNS support), " *
-            "which Tessella does not link"))
     else
         throw(ArgumentError("$caller: unsupported mesh extension '$extension'"))
     end
@@ -19669,5 +19661,7 @@ function write_celum(path,m;kwargs...)
         "writes undefined data on discrete faces); use .off/.ply2/.wrl for " *
         "triangulated surface export"))
 end
+
+include("HierarchicalMeshes.jl")
 
 end # module IO

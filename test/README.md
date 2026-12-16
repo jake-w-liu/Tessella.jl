@@ -78,6 +78,19 @@ Public docstrings and method ambiguities are checked once with normal compilatio
 julia --project=. --startup-file=no --check-bounds=yes -O2 test/core/public_contract_test.jl
 ```
 
+CI also tests the optional Gridap and HDF5 extensions separately on
+Julia 1.12 and 1.13. Run either extension from the repository root in a
+temporary environment. Replace `HDF5` with `Gridap` for the FEM checks.
+
+```sh
+julia --startup-file=no -e 'using Pkg; Pkg.activate(temp=true); Pkg.develop(path=pwd()); Pkg.add("HDF5"); include("test/integration/hdf5_test.jl")'
+```
+
+The HDF5 tests cover MED and CGNS node ordering, cell and node groups,
+session and CLI conversion, malformed records and failed writes. The
+Gridap tests cover boundary membership, physical material ordering,
+curved geometry and periodic constraints.
+
 The extended suite runs larger geometry and meshing regressions in Julia.
 
 ```powershell

@@ -1,5 +1,8 @@
 # CLI controls
 
+See [MED and CGNS exchange](hierarchical_meshes.md) for the optional
+HDF5.jl setup used with `-format med` and `-format cgns`.
+
 ## Running Tessella
 
 From a Julia environment with Tessella 0.2 or later, use the module entry
@@ -134,6 +137,14 @@ current simplices, without regenerating all dimensions from CAD.
 For existing Tessella scripts, `AdaptMesh {1} {} {{}} {2, 0};` retains
 the background sizing field. A single `Field` tag with optional
 `{minimum, maximum}` bounds also works if no `Levelset` has that tag.
+
+## Protecting input files
+
+Use different paths for input files, output, `-log` and `-statreport`.
+The CLI checks aliases before opening a log or writing statistics.
+Partition files produced by `-part_split` must also leave inputs intact.
+A repeated `-o` selects the last destination. A GEO script can still
+write files itself through commands such as `Save`.
 
 ## Checking a mesh
 
