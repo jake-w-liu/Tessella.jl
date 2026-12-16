@@ -699,6 +699,7 @@ function _convert_file(path::String)
         # MSH 4.1 when a mesh exists — so in-script `Mesh n` output wins
         # over views, and geometry-only scripts produce no `_new` at all.
         result=execute_geo(path;mesh_dim=0)
+        result.exit_code===0 && return path
         views=[view for view in result.views if view isa Post.PosView]
         isempty(views) || _convert_pos_views(destination,views)
         # Prefer the classified product so the MSH keeps entity ownership —
@@ -840,12 +841,8 @@ end
 # instead of throwing; `CLI.main`'s path-valued return is the exit-0
 # contract, so an accumulated failure is re-materialized here as a thrown
 # diagnostic — the same `join(errors)` re-materialization the `execute_geo`
-# test helpers apply. An explicit `Exit 0` force-exits cleanly (upstream
-# `Msg::Exit(n)` takes `n` regardless of the error flag), so a recorded zero
-# code suppresses the channel; nonzero codes already threw inside
-# `execute_geo`.
+# test helpers apply. Explicit Exit stops the batch before output.
 function _cli_geo_batch_error(result)
-    result.exit_code===0 && return nothing
     isempty(result.errors) || return ArgumentError(join(result.errors,"\n"))
     return nothing
 end
@@ -1356,6 +1353,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                 splitext(first(inputs))[1]*".geo_unrolled" : outfile
             _prepare_cli_outputs(protected_inputs,log_path,nothing,destination)
             result=_execute_cli_geo(first(inputs),injected,0,numeric_options)
+            result.exit_code===0 && return first(inputs)
             if effective_format!==nothing &&
                effective_format!=".geo_unrolled"
                 haskey(_UNIMPLEMENTED_EXTENSIONS,effective_format) &&
@@ -1410,6 +1408,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
         end
         exec_t0=time_ns()
         result=_execute_cli_geo(first(inputs),injected,dim,numeric_options,save_recorder)
+        result.exit_code===0 && return first(inputs)
         # The run's accumulated `Error   :` diagnostics are the upstream
         # batch exit status — they are surfaced at each return below, after
         # the run's products (stat report, `-o` output) have landed, exactly
