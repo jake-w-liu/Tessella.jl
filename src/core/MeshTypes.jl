@@ -857,8 +857,11 @@ function _tet_topology_accepts(tets::Matrix{Int32},
                 end
             else
                 on_boundary[low] = true; on_boundary[middle] = true; on_boundary[high] = true
-                push!(boundary_edges, (UInt64(low) << 32) | UInt64(middle),
-                      (UInt64(low) << 32) | UInt64(high), (UInt64(middle) << 32) | UInt64(high))
+                # Vararg push! can scan the growing vector's LinearIndices
+                # on each tuple copy in bounds-checked Julia builds.
+                push!(boundary_edges, (UInt64(low) << 32) | UInt64(middle))
+                push!(boundary_edges, (UInt64(low) << 32) | UInt64(high))
+                push!(boundary_edges, (UInt64(middle) << 32) | UInt64(high))
             end
             i = j
         end
