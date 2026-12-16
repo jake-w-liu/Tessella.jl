@@ -173,6 +173,17 @@ end
         @test occursin("\$Entities",text)
         mf=read_msh(out)
         @test haskey(mf.entities,(2,1))
+        @test sort(readdir(dir))==["in.msh","s.msh","sq.geo"]
+        # A different suffix forces a separate format-specific staging path.
+        vtk=joinpath(dir,"payload.dat")
+        write(vtk,"previous file")
+        main([input,"-save","-o",vtk,"-format","vtk"])
+        @test startswith(read(vtk,String),"# vtk")
+        @test sort(readdir(dir))==["in.msh","payload.dat","s.msh","sq.geo"]
+        # Rejection during serialization must leave the original file intact.
+        @test_throws ArgumentError main([input,"-save","-o",vtk,"-format","p3d"])
+        @test startswith(read(vtk,String),"# vtk")
+        @test sort(readdir(dir))==["in.msh","payload.dat","s.msh","sq.geo"]
         # Session parametric strip on MSH 4.1 output.
         off=joinpath(dir,"soff.msh")
         main([input,"-save","-o",off,
