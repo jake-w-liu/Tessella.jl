@@ -35,3 +35,24 @@ end
         @test occursin("probe",read(log,String))
     end
 end
+
+@testset "Exit stops automatic batch output" begin
+    mktempdir() do dir
+        geo=joinpath(dir,"early.geo")
+        output=joinpath(dir,"early.msh")
+        write(geo,"Point(1)={0,0,0,1};")
+        write(output,"prior")
+        @test Tessella.CLI.main(["-3",geo,"-o",output,"-format","msh2",
+                                 "-string","Exit;"])==geo
+        @test read(output,String)=="prior"
+        write(geo,"Point(1)={0,0,0,1}; Exit 0;")
+        @test Tessella.CLI.main([geo,"-0"])==geo
+        @test !isfile(joinpath(dir,"early.geo_unrolled"))
+        write(geo,"Mesh 0; Exit;")
+        Tessella.CLI.main(["-convert",geo])
+        @test !isfile(geo*"_new")
+        write(geo,"Exit 2;")
+        @test_throws ArgumentError Tessella.CLI.main([geo,"-3","-o",output])
+        @test read(output,String)=="prior"
+    end
+end
