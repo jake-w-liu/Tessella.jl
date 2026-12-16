@@ -12,6 +12,27 @@ physical_size(value)=setprecision(BigFloat,256) do
     Float64(inv(sqrt(BigFloat(value))))
 end
 
+@testset "Diagonal and almost diagonal metric definiteness" begin
+    tiny=nextfloat(0.)
+    values=(tiny,floatmin(Float64),1.,floatmax(Float64),0.,-0.,-tiny,Inf,-Inf,NaN)
+    for i in 1:6, value in values
+        entries=Base.setindex((tiny,1.,floatmax(Float64),-0.,0.,-0.),value,i)
+        exact=all(isfinite,entries) && F._metric_exact_positive_definite(entries...)
+        @test F._metric_positive_definite(entries...)==exact
+        if exact
+            @test F.Metric3(entries...) isa F.Metric3
+        else
+            @test_throws ArgumentError F.Metric3(entries...)
+        end
+    end
+    # The determinant of the leading block underflows in Float64 in every
+    # case. Even the smallest nonzero coupling needs the full certificate.
+    for coupling in (0.,-0.,tiny,2tiny)
+        entries=(tiny,tiny,tiny,coupling,0.,0.)
+        @test F._metric_positive_definite(entries...)==F._metric_exact_positive_definite(entries...)
+    end
+end
+
 @testset "Finite tensors retain sizes beyond the eigenvalue storage range" begin
     for a in (1e-200,1.,1e200,1e308)
         b=.9a;metric=F.Metric3(a,a,a,b,b,b)

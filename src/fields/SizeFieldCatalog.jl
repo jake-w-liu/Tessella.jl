@@ -686,6 +686,9 @@ end
                                            d::Float64,e::Float64,f::Float64)::Bool
     all(isfinite,(a,b,c,d,e,f)) || return false
     (a>0 && b>0 && c>0) || return false
+    # For a diagonal matrix these are the three eigenvalues. No products
+    # are needed, even for subnormal entries or widely separated scales.
+    d==0 && e==0 && f==0 && return true
     scale=max(abs(a),abs(b),abs(c),abs(d),abs(e),abs(f))
     power=-exponent(scale)
     ia=_metric_iv_scaled(a,power); ib=_metric_iv_scaled(b,power)
