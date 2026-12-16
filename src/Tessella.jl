@@ -191,7 +191,9 @@ to retain separate boundary tags and degrees of freedom. The converter
 still checks the supplied periodic geometry. Invalid cells,
 inconsistent high-order nodes on shared edges and faces, ambiguous periodic
 edge identifications and unmatched tagged faces raise an error. A physical
-group without a name is addressed as `"dim:tag"`.
+group without a name is addressed as `"dim:tag"`. Groups with the same
+name share one Gridap tag, ordered by the lowest physical number in the
+highest dimension that uses that name.
 """
 function gridap_model end
 export affine_transform, translate_mesh, rotate_mesh, dilate_mesh, mirror_mesh

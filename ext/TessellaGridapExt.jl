@@ -401,16 +401,27 @@ function _labels!(labels,mesh,topo,roots,vertices,dim)
             filter!(id -> active[id],ids)
         end
     end
+    # A boundary can share its name with a material. Use the first
+    # physical number in the highest dimension for that name's position.
+    # Otherwise adding a boundary changes the order of the material vector.
     names = Dict{String,Vector{Int32}}()
-    for key in sort!(collect(keys(memberships)))
+    positions = Dict{String,Tuple{Int,Int}}()
+    for (key,ids) in memberships
         name = get(mesh.physical_names,key,"")
         isempty(name) && (name = "$(key[1]):$(key[2])")
         if haskey(names,name)
-            append!(names[name], memberships[key])
+            append!(names[name],ids)
+            old = positions[name]
+            if key[1]>old[1] || (key[1]==old[1] && key[2]<old[2])
+                positions[name] = key
+            end
         else
-            names[name] = memberships[key]
-            G.add_tag!(labels,name,names[name])
+            names[name] = ids
+            positions[name] = key
         end
+    end
+    for name in sort!(collect(keys(names));by=n -> positions[n])
+        G.add_tag!(labels,name,unique!(sort!(names[name])))
     end
 end
 
