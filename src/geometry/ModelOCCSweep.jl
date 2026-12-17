@@ -392,12 +392,11 @@ function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,caller)
     src_normal=g.axis
     shape_of=id->_model_occ_sweep_shape_of(sw,kernel,id)
     tag_of=id->_model_occ_sweep_tag_of(sw,kernel,id,caller)
-    outer_normal=_model_occ_newell_normal(_model_occ_wire_samples(
+    outer=_model_occ_wire_samples(
         shape_of,kernel.shapes[first(source.children)].geometry.uses,
-        caller))
-    _occ_modulus(outer_normal)>_OCC_CONFUSION || throw(ArgumentError(
-        "$caller: face boundary has no consistent normal"))
-    outer_normal=_occ_dir(outer_normal)
+        caller)
+    outer_normal=_model_occ_wire_axis(outer,
+        "$caller: face boundary has no consistent normal")
     laterals=Tuple{UInt64,Int}[]
     curved_rev=Dict{UInt64,Bool}()
     cap_uses=Vector{Tuple{UInt64,Bool}}[]

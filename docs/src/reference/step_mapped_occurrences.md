@@ -21,12 +21,13 @@ When the shared root representation context declares units, every source row
 and transform origin converts by its resolved SI or conversion-based length
 factor to millimetres; contexts without unit declarations keep raw rows.
 
-One occurrence returns `Mesh`; multiple independent occurrences return a
+One occurrence returns `Mesh`. Multiple disjoint occurrences return a
 classified `MixedMesh` with separate node/cell identities, Surface/Region
 owners and physical names containing the actual mapped-item path and source
-solid ID. The existing complete shell, positive-fill and exact geometric
-independence certificates remain required. `fill=false` returns the retained
-closed boundaries. No source nodes are welded across occurrences.
+solid ID. Touching, nested or intersecting shells follow the same
+[CAD assembly rules](cad_mesh_imports.md) as direct solids. Matching
+interface facets can share nodes. `fill=false` returns the retained
+closed boundaries.
 
 This first producer requires one explicit shape-definition root and identical
 representation-context references. Proper eight-field Cartesian transformation
@@ -35,9 +36,9 @@ operator targets (rigid, uniformly scaled, or mirrored) have a separate
 [direct product-usage producer](step_relationship_assemblies.md) owns
 NAUO/CDSR/IDT product graphs, including multiple roots, per-definition solids
 and `MAPPED_ITEM` occurrences inside product representations with per-context
-SI transport. Unreachable mapped
-items, cycles, missing references, invalid directions, empty representations,
-touching or intersecting occurrences and unsupported items reject explicitly. Limits are128 nesting
-levels,4096 solid occurrences and the existing total Surface storage caps.
+SI transport. The importer rejects unreachable mapped items, cycles, missing
+references, invalid directions, empty representations and unsupported items.
+The importer allows up to 128 nesting levels and 4096 solid occurrences.
+The existing surface storage limits also apply.
 The operation returns an owned mesh; it does not populate analytic Model/OCC
 Face maps or implement general CAD assemblies.

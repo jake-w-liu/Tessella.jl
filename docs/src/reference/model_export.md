@@ -1,13 +1,13 @@
-# Export the current mesh
+# Export geometry or a mesh
 
-`Tessella.API.write(filename)` writes the current model's mesh and returns
-`nothing`. It combines the cached mesh with nodes and elements added through
-the API. It leaves the model, mesh cache, tags, counters, views and associated
+`Tessella.API.write(filename)` selects the writer by extension and returns
+`nothing`. For mesh files it combines the cached mesh with nodes and elements
+added through the API. It leaves the model, mesh cache, tags, counters, views and associated
 filename unchanged. Use `API.view.write(tag, filename)` to export a selected
 [list view](list_view_exports.md) or [model view](model_view_exports.md).
 
 ```julia
-using Tessella
+using Tessella: API
 API.initialize()
 try
     API.open("model.msh")
@@ -19,7 +19,39 @@ finally
 end
 ```
 
-## Choose a format
+## Export planar solids to STEP
+
+In Tessella 0.3, use `.step` or `.stp` to save the synchronized solid
+geometry before generating a mesh. The writer uses the
+[STEP faceted B-rep representation](https://steptools.com/docs/stp_aim/html/t_faceted_brep_shape_representation.html).
+Coordinates are written as millimetres. Convert the model coordinates first
+if you work in other units. Mesh options such as `Mesh.ScalingFactor` and
+`Mesh.SaveAll` have no effect on STEP output.
+
+```julia
+using Tessella: API, import_step
+API.initialize()
+try
+    API.model.occ.add_box(0, 0, 0, 20, 10, 5)
+    API.model.occ.synchronize()
+    API.write("block.step")
+finally
+    API.finalize()
+end
+surface = import_step("block.step"; fill=false)
+```
+
+Each volume needs one closed, connected shell of planar faces bounded by
+straight edges. A face may have disjoint polygonal holes, so a through-hole
+can be represented. Curved geometry, separate interior void shells, discrete
+entities and models without volumes raise an error. If a volume fails
+validation, the writer leaves any existing destination unchanged.
+
+The file contains each volume and its boundary geometry. Free points,
+curves and surfaces, physical groups, mesh elements and mesh constraints are
+omitted. Use MSH 4.1 to preserve physical groups with a mesh.
+
+## Choose a mesh format
 
 The filename extension is case insensitive. [Import](model_import.md) and
 [merge](model_merge.md) support a different set of extensions.
@@ -39,7 +71,7 @@ The filename extension is case insensitive. [Import](model_import.md) and
 PLOT3D (`.p3d`) needs structured grids and CELUM (`.celum`) needs surface
 normals and principal curvatures. The mesh available to `API.write` lacks
 those records, so both requests fail before writing. Unsupported extensions
-also fail, including `.msh1`, `.msh3`, `.msh40`, `.ply` and CAD formats.
+also fail, including `.msh1`, `.msh3`, `.msh40`, `.ply`, `.iges` and `.brep`.
 
 ## Select elements
 
@@ -78,7 +110,10 @@ physical memberships.
 If selection would omit a node in a retained periodic pair or a node or
 element referenced by a data section, export fails. Try `Mesh.SaveAll = 1`
 and MSH 4.1. Declared periodic curves and surfaces need mesh links before
-export. MSH 2.2 cannot store partition or ghost metadata.
+export. `API.write` requires MSH 4.1 for a mesh with partition or ghost
+records. The CLI can also write [split MSH 2.2 files](partitioned_tets.md)
+with owner and ghost destination numbers in the element tags. These files
+omit the generated interface cells.
 
 The MSH writer validates and writes a temporary file before replacing the
 destination. On a partitioned mesh, `Mesh.PartitionTopologyFile = 1` writes

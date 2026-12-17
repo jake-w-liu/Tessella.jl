@@ -125,6 +125,36 @@ Base.getindex(::_UnreadableExactPoints,::Int)=
         @test !validate(flat).ok
         @test_throws ArgumentError insert_steiner3(flat,(0.1,0.1,0.0))
 
+        @testset "boundary-only fallback preserves embedded sheet rows" begin
+            # Row 5 belongs to an interior sheet. A boundary fallback can
+            # omit it, or use that row for an unrelated Steiner vertex.
+            coords=Float64[0 1 0 0;0 0 1 0;0 0 0 1]
+            base=Mesh(coords;tets=reshape(Int32[1,2,3,4],4,1),tet_tag=Int32[7])
+            boundary,_=boundary_faces(base.tets)
+            surface=Mesh(coords;tris=hcat(collect.(boundary)...))
+            source=Mesh(hcat(coords,[0.125,0.125,0.125]);tris=surface.tris)
+            extra,_=insert_steiner3(base,(0.25,0.25,0.25))
+            cons=(outer_faces=[(1,UInt64(i),f) for (i,f) in enumerate(boundary)],
+                  embedded_faces=[(2,UInt64(5),Int32.((1,2,5)))],
+                  edges=[(3,UInt64(6),Int32.((2,5)))])
+            for fill in (base,extra)
+                restored=Tessella.Model._model_restore_embedded_rows(
+                    fill,surface,source,"sheet rows")
+                @test restored.coords[:,1:5]==source.coords
+                @test nnodes(restored)==nnodes(fill)+1
+                if fill===extra
+                    @test restored.coords[:,6]==extra.coords[:,5]
+                end
+                @test all(==(Int32(7)),restored.tet_tag)
+                @test mesh_vol(restored)≈mesh_vol(base)
+                @test validate(restored).ok
+                @test Tessella.Model._model_certify_native_volume_constraints(
+                    restored,cons,1,"sheet rows")===nothing
+                @test Tessella.Model._model_restore_embedded_rows(
+                    restored,surface,source,"sheet rows")===restored
+            end
+        end
+
         @testset "near vertices retain exact Steiner coordinates" begin
             for scale in (1.0,1e-9)
                 coords=Float64[0 1 0 0;0 0 1 0;0 0 0 1].*scale

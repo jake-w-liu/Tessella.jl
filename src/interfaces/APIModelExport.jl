@@ -1,6 +1,7 @@
-# Current-model export consumes the actual cache/record union. It never creates
+# Mesh export consumes the actual cache/record union. It never creates
 # a post-processing view or changes the live model, cache, tags, or filename.
 import ..IO
+import ..StepExport
 
 function _model_export_source_tags(source,class,caller)
     source===nothing && return nothing
@@ -243,6 +244,7 @@ function _model_export_write(filename)
             "aliases: .msh, .msh2/.msh22 for MSH 2.2, .msh4/.msh41 for MSH 4.1)"))
     end
     (haskey(_MSH_EXTENSION_VERSIONS,extension) || extension in IO._HDF_MESH_EXTENSIONS ||
+        extension in StepExport.EXTENSIONS ||
         extension in (".unv",".mesh",".meshb",".stl",".su2",".bdf",".nas",
                       ".inp",".neu",".p3d",".mail",".ir3",".diff",".vtk",
                       ".off",".obj",".ply2",".dat",".m",".wrl",".vrml",".key",
@@ -250,9 +252,10 @@ function _model_export_write(filename)
         "$caller: current-model export supports .msh, .msh2/.msh22, " *
         ".msh4/.msh41, .unv, .mesh, .meshb, .stl, .su2, .bdf, .nas, .inp, " *
         ".neu, .p3d, .mail, .ir3, .diff, .vtk, .off, .obj, .ply2, .dat, .m, " *
-        ".wrl/.vrml, .key, .rad, .x3d, .celum, .med and .cgns"))
+        ".wrl/.vrml, .key, .rad, .x3d, .celum, .med, .cgns and .step/.stp"))
     return lock(STATE_LOCK) do
         model=_model_locked()
+        extension in StepExport.EXTENSIONS && return StepExport.write_step(filename,model)
         save_all=!iszero(get(OPTIONS,"Mesh.SaveAll",0.0))
         if haskey(_MSH_EXTENSION_VERSIONS,extension)
             version=something(_MSH_EXTENSION_VERSIONS[extension],
@@ -370,15 +373,20 @@ end
 """
     write(filename) -> nothing
 
-Export the current mesh without changing the model, associated filename,
+Export the current mesh or solid geometry without changing the model, associated filename,
 tags or views. Use `API.view.write(tag, filename)` to save a selected view.
+
+`.step` and `.stp` write synchronized solids as faceted STEP geometry in
+millimetres. Each solid needs one closed shell of planar faces bounded by
+straight edges. Face holes are supported. Free entities and physical groups
+are not exported. Mesh generation and mesh output options are unnecessary.
 
 The extension is case insensitive. `.msh` uses `Mesh.MshFileVersion` (default
 4.1). Use `.msh2` or `.msh22` to force 2.2, and `.msh4` or `.msh41` to force
 4.1. `Mesh.Binary` selects binary output for MSH and STL.
 
-Physical groups select elements unless there are no memberships or
-`Mesh.SaveAll` is enabled. `Mesh.ScalingFactor` scales output coordinates.
+Physical groups select mesh elements unless there are no memberships or
+`Mesh.SaveAll` is enabled. `Mesh.ScalingFactor` scales mesh coordinates.
 MSH 4.1 preserves public tags, group zero, unused nodes on selected entities
 and supported periodic, partition, ghost and mesh data records. MSH 2.2
 writes referenced nodes only and clears element memberships with

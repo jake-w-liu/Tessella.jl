@@ -2746,6 +2746,9 @@ function _bind_boolean_piece!(m::GeoModel,t::Int,op::Symbol,
         "$caller: Boolean result piece has no boundary shells"))
     m.volumes[t]=p.shells
     m.booleans[t]=(op=op,operands=copy(tags))
+    if get(p,:swept_tube,false)
+        m.booleans[t]=merge(m.booleans[t],(swept_tube=true,))
+    end
     m.boolean_operands[t]=(meshes=meshes,
                            cell=op===:union ? nothing : p.srcs,
                            members=p.srcs)
@@ -11447,11 +11450,12 @@ end
 # consumes the actual adapted boundary products instead, including a Box's
 # planar faces. Boolean results
 # likewise keep their materialized boundary for queries but mesh through the
-# operand snapshot (`m.booleans`/`m.boolean_operands`).
+# operand snapshot (`m.booleans`/`m.boolean_operands`). Round polyline
+# sweeps need their shared miter and cap curves even on the direct API.
 _implicit_volume_surface(m::GeoModel,t::Int) =
     !m.meshing.conforming_solids &&
     (haskey(m.cylinders,t) || haskey(m.spheres,t) || haskey(m.cones,t) ||
-     haskey(m.booleans,t))
+     (haskey(m.booleans,t) && !get(m.booleans[t],:swept_tube,false)))
 
 function _model_volume_faces_use_meshadapt(m::GeoModel,t::Int,caller)
     any(_model_volume_boundary_surfaces(m,t,caller;certify_shells=false)) do signed
@@ -11667,6 +11671,53 @@ function _volume_embedded_curve_chain(m::GeoModel,curve::Int,
     # vertex so the final link returns to the start.
     a==b ? push!(chain,p) : (chain[end]=q)
     return chain
+end
+
+# A fallback which tetrahedralizes only the outer PLC can return a perfectly
+# valid boundary with no rows for the embedded products. In particular a new
+# Steiner vertex can occupy a row reserved for a sheet vertex. Restore the
+# constructor's original row prefix before the first constraint lookup. Use
+# exact coordinates only, since two nearby input vertices can have distinct
+# UIDs, and retain any additional Steiner vertices after that prefix.
+function _model_restore_embedded_rows(mesh::Mesh,boundary::Mesh,source::Mesh,caller)
+    nnodes(source)>nnodes(boundary) || return mesh
+    _model_mesh_rows_prefix(mesh,source) && return mesh
+
+    point(m,i)=ntuple(d->m.coords[d,i]+0.0,3) # normalize signed zero
+    rows=Dict(point(mesh,i)=>Int32(i) for i in 1:nnodes(mesh))
+    length(rows)==nnodes(mesh) || throw(ArgumentError(
+        "$caller: ambiguous duplicate vertices in the recovered volume"))
+    missing=NTuple{3,Float64}[]
+    for i in 1:nnodes(source)
+        p=point(source,i)
+        haskey(rows,p) && continue
+        i>nnodes(boundary) || throw(ArgumentError(
+            "$caller: boundary recovery omitted surface vertex $i"))
+        push!(missing,p)
+    end
+    before=nnodes(mesh)
+    mesh=_finish_interior(mesh,missing)
+    for i in before+1:nnodes(mesh)
+        rows[point(mesh,i)]=Int32(i)
+    end
+
+    # A point insertion can reuse an existing vertex. Check exact identity
+    # and the one-to-one binding before assigning a published row number.
+    order=Int32[]
+    used=falses(nnodes(mesh))
+    for i in 1:nnodes(source)
+        old=get(rows,point(source,i),Int32(0))
+        old>0 && !used[old] || throw(ArgumentError(
+            "$caller: cannot restore embedded vertex $i after boundary recovery"))
+        push!(order,old)
+        used[old]=true
+    end
+    append!(order,findall(!,used))
+    all(i->order[i]==i,eachindex(order)) && return mesh
+    remap=invperm(order)
+    return Mesh(mesh.coords[:,order];segs=remap[mesh.segs],tris=remap[mesh.tris],
+                tets=remap[mesh.tets],seg_tag=mesh.seg_tag,tri_tag=mesh.tri_tag,
+                tet_tag=mesh.tet_tag)
 end
 
 # The bounded native arena recovers the boundary PLC only; an interior
@@ -11977,6 +12028,9 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
                 mesh=refine_to_size(mesh,edge_field;entity=(3,t),best_effort=true)
             end
         end
+    end
+    if native_input
+        mesh=_model_restore_embedded_rows(mesh,surface,initial_geometry.surface,caller)
     end
     sort!(unique!(line_tags))
     # The native fill was validated in full (`_certify_surface_fill`) before it

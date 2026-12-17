@@ -13,6 +13,7 @@ imported views in an initialized session, compare the tags before and after
 the call.
 
 ```julia
+using Tessella: API
 before = API.view.get_tags()
 API.merge("results.pos")
 for tag in setdiff(API.view.get_tags(), before)

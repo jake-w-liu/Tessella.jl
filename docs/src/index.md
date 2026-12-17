@@ -84,9 +84,13 @@ over inherited volume tags. Explicit curve and point groups take
 precedence. Label the intersections of distinct walls explicitly if the
 boundary condition must constrain those edges too.
 
-Periodic meshes retain physical coordinates on each side. Refine the mesh
-if identifying opposite sides would collapse a cell or merge edges that
-are not periodic partners. Convert a global mesh before partitioning it.
+Periodic meshes retain physical coordinates on each side. Gridap identifies
+each edge and face by its corner vertices. If identifying opposite sides
+would collapse a cell or merge unrelated edges or faces, the importer
+rejects the mesh. For example, pairing the three edges of a triangle leaves
+its face interior independent. Declare a periodic surface map to identify
+the whole face, or refine the mesh to keep distinct faces distinguishable.
+Convert a global mesh before partitioning it.
 
 For a Bloch or Floquet solve, use
 `gridap_model("cell.msh"; identify_periodic=false)`. This preserves separate

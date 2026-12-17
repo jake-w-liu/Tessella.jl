@@ -6,7 +6,7 @@ its associated filename and existing view bindings. GEO `SetName` can
 change the model name. Other models remain available.
 
 ```julia
-using Tessella
+using Tessella: API
 API.initialize()
 try
     API.open("part.msh")

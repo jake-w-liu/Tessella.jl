@@ -18,37 +18,40 @@ millimetres. [SI length transport](step_relationship_si_units.md) documents
 [SI unit rules](step_relationship_si_units.md).
 
 Every root product may have direct or nested leaf usages, including repeated
-uses of the same solid or intermediate definition. The usage graph must be a
-reachable acyclic forest over literal `PRODUCT_DEFINITION` nodes; independent
-roots — assembly trees and standalone products alike — expand side by side in
+uses of the same solid or intermediate definition. The usage graph must
+be acyclic, and each `PRODUCT_DEFINITION` must be reachable from a root.
+Independent roots, including assemblies and standalone products, expand in
 identifier order after the same reachability and cycle checks. Any definition,
 whether root, intermediate or leaf, may also place literal closed solids and
-`MAPPED_ITEM` occurrences next to its placement frames; a leaf must carry at
-least one solid-bearing item. Each edge binds the actual child and parent
-representations, context witnesses and member frames, and physical rigid
-transforms compose in parent-to-child order; the shared intermediate length
-factor converts only its literal frame origins, while the leaf's raw source
-rows scale once by its own declared factor. A `MAPPED_ITEM` inside a product
+`MAPPED_ITEM` occurrences next to its placement frames. A leaf must carry at
+least one solid-bearing item. Each placement binds the child and parent
+representations, their unit contexts and their local frames. Transforms
+compose in parent-to-child order. Each definition scales its own solid
+coordinates and placement origins once using its declared length unit.
+A `MAPPED_ITEM` inside a product
 representation binds an actual `REPRESENTATION_MAP` whose source representation
 carries its own declared SI context, expands transitively through nested maps,
-and composes under the same `R = AᵀB, t = Aᵀ(s_target*b − s_map*a)` law —
-including literal `CARTESIAN_TRANSFORMATION_OPERATOR_3D` targets. Every
+and uses `R = AᵀB, t = Aᵀ(s_target*b − s_map*a)` for an axis-placement
+target. A [Cartesian operator](step_cartesian_rigid_targets.md) instead
+applies its own scaled basis directly and converts its origin using the
+length factor of the containing representation. Every
 root-to-leaf usage path emits a separate occurrence, so a DAG can emit more
 occurrences than its usage count. The importer consumes the complete product,
 shape, usage, relationship, transform, map and solid inventories before
 emission. Missing, ambiguous or orphan bindings, cyclic usages or mapped
 representations, unreached definitions, unselected maps/items/representations,
 unplaced solids, geometry-free leaves, reversed relationships, nonmember
-transform frames, unsupported contexts/transforms and touching or
-intersecting occurrence shells reject explicitly. Conversion-based units, prefixed angular
+transform frames and unsupported contexts or transforms reject explicitly.
+Conversion-based units, prefixed angular
 declarations, uncertainty aliases and ordinary/mapped root unit conversion are
 covered by the [SI unit doc](step_relationship_si_units.md).
 
-Every occurrence receives separate mesh rows, UIDs and discrete Surface/Region
-owners. Names retain the root product and the literal usage/product/solid path
-in path order; deeper paths compact product labels and identifier segments to
-stay inside the bounded MSH physical-name transport. Existing closed-shell,
-independent bounding-box, positive-fill and storage certificates apply.
+Disjoint occurrences have separate mesh rows, UIDs and discrete Surface/Region
+owners. When bounding boxes overlap, the importer checks the actual shells
+and applies the [CAD assembly rules](cad_mesh_imports.md) for shared
+interfaces, containment and fragmentation. Names retain the root product
+and the literal usage/product/solid path in path order. Deeper paths compact
+product labels and identifier segments to fit MSH physical names.
 Definitions are not emitted at their original placement as extra solids.
 This mesh import does not reconstruct analytic CAD parameterization.
 

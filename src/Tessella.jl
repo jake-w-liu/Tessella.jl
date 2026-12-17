@@ -67,6 +67,7 @@ include("meshing/HighOrder.jl")   # quadratic (P2) tet generation + type-11 I/O
 include("meshing/Periodic.jl")    # periodic identification
 include("meshing/MetisBisection.jl") # shared graph bisection for mesh and discrete surface partitions
 include("geometry/Model.jl")      # tagged geometry/entity kernel
+include("interfaces/StepExport.jl")
 include("geometry/GeoExec.jl")    # bounded .geo execution
 include("meshing/BoundaryLayer.jl") # prismatic and 2-D quad/fan boundary-layer extrusion
 include("interfaces/Post.jl")     # views and plugins
@@ -190,7 +191,7 @@ Floquet solver that applies its own phase, pass `identify_periodic=false`
 to retain separate boundary tags and degrees of freedom. The converter
 still checks the supplied periodic geometry. Invalid cells,
 inconsistent high-order nodes on shared edges and faces, ambiguous periodic
-edge identifications and unmatched tagged faces raise an error. A physical
+edge or face identifications and unmatched tagged faces raise an error. A physical
 group without a name is addressed as `"dim:tag"`. Groups with the same
 name share one Gridap tag, ordered by the lowest physical number in the
 highest dimension that uses that name.

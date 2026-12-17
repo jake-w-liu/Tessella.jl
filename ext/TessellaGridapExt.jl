@@ -150,47 +150,78 @@ function _join!(parents, a, b)
     parents[max(a,b)] = min(a,b)
 end
 
-# An endpoint equivalence alone does not imply an edge equivalence. Two
-# different paths around a periodic domain can share the same endpoint
-# classes. Only a single declared mapping of both ends can join two edges.
-function _periodic_vertices(mesh, spec, ::Val{N}, identify_periodic) where N
-    ids = Int32(1):Int32(size(mesh.coords,2))
-    (!identify_periodic || isempty(mesh.periodic_links)) && return ids
-    parents = collect(ids)
-    edges = Dict{Tuple{Int32,Int32},Int}()
-    for b in mesh.blocks
-        b.msh == spec.msh || continue
-        for cell in eachcol(b.nodes), i in 1:N-1, j in i+1:N
-            get!(edges, minmax(cell[i],cell[j]), length(edges)+1)
+# A Gridap simplex is identified by its unordered corner IDs. Distinct
+# physical edges or faces may acquire the same corners in the quotient.
+# They can coincide only when a periodic map covers the whole subface
+# (possibly through a chain of maps of that dimension or higher).
+function _check_periodic_subfaces(parts::Dict{NTuple{K,Int32},Int}, parents,
+                                  links, maps, owners) where K
+    isempty(parts) && return
+    classes = collect(1:length(parts))
+    for (part,id) in parts
+        for i in get(owners,part[1],())
+            links[i].dim >= K-1 || continue
+            mapping = maps[i]
+            # Missing corners map to zero, which cannot be a node ID.
+            image = _sorted(ntuple(j -> get(mapping,part[j],Int32(0)),Val(K)))
+            other = get(parts,image,0)
+            other == 0 || _join!(classes,id,other)
         end
     end
-    classes = collect(1:length(edges))
-    adjacent = [Int32[] for _ in parents]
-    for (a,b) in keys(edges)
-        push!(adjacent[a],b)
+    quotient = Dict{NTuple{K,Int32},Int}()
+    for (part,id) in parts
+        key = _sorted(ntuple(j -> parents[part[j]],Val(K)))
+        K == 2 && key[1] == key[2] &&
+            throw(ArgumentError("periodicity collapses edge $part"))
+        root = _root!(classes,id)
+        if get!(quotient,key,root) != root
+            kind = K == 2 ? "edges" : "faces"
+            throw(ArgumentError("periodicity would merge distinct $kind at $key"))
+        end
     end
-    for link in mesh.periodic_links
-        mapping = Dict(zip(link.slave_nodes,link.master_nodes))
-        for (s,m) in mapping
-            _join!(parents,s,m)
-            for b in adjacent[s]
-                haskey(mapping,b) || continue
-                other = get(edges,minmax(m,mapping[b]),0)
-                other == 0 || _join!(classes,edges[(s,b)],other)
+end
+
+function _periodic_vertices(mesh, spec, ::Val{N}, identify_periodic) where N
+    ids = Int32(1):Int32(size(mesh.coords,2))
+    links = mesh.periodic_links
+    (!identify_periodic || isempty(links)) && return ids
+    parents = collect(ids)
+    maps = [Dict(zip(link.slave_nodes,link.master_nodes)) for link in links]
+    owners = Dict{Int32,Vector{Int}}()
+    for (i,mapping) in pairs(maps), (s,m) in mapping
+        _join!(parents,s,m)
+        push!(get!(Vector{Int},owners,s),i)
+    end
+    # Only entities touching a nontrivial vertex class can collide. Mark
+    # both the representative and every member, including master nodes.
+    active = falses(length(parents))
+    for i in eachindex(parents)
+        root = _root!(parents,Int32(i))
+        if i != root
+            active[i] = active[root] = true
+        end
+    end
+    edges = Dict{NTuple{2,Int32},Int}()
+    faces = Dict{NTuple{3,Int32},Int}()
+    for b in mesh.blocks
+        b.msh == spec.msh || continue
+        for cell in eachcol(b.nodes)
+            marked = ntuple(i -> active[cell[i]],Val(N))
+            any(marked) || continue
+            for i in 1:N-1, j in i+1:N
+                marked[i] || marked[j] || continue
+                get!(edges,minmax(cell[i],cell[j]),length(edges)+1)
+            end
+            if N == 4
+                for (i,j,k) in ((1,2,3),(1,2,4),(1,3,4),(2,3,4))
+                    marked[i] || marked[j] || marked[k] || continue
+                    get!(faces,_sorted((cell[i],cell[j],cell[k])),length(faces)+1)
+                end
             end
         end
     end
-    for i in eachindex(parents)
-        _root!(parents,Int32(i))
-    end
-    quotient = Dict{Tuple{Int32,Int32},Int}()
-    for ((a,b),i) in edges
-        pair = minmax(parents[a],parents[b])
-        pair[1] != pair[2] || throw(ArgumentError("periodicity collapses edge ($a, $b)"))
-        id = _root!(classes,i)
-        get!(quotient,pair,id) == id ||
-            throw(ArgumentError("periodicity would merge distinct edges at $pair"))
-    end
+    _check_periodic_subfaces(edges,parents,links,maps,owners)
+    N == 4 && _check_periodic_subfaces(faces,parents,links,maps,owners)
     return parents
 end
 

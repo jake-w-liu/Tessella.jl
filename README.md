@@ -48,7 +48,9 @@ end
 The model, mesh, option, field, view, and plugin APIs follow Gmsh conventions
 with Julia-style names. Native capabilities include 2-D/3-D meshing,
 structured grids, recombination, high-order elements, size fields, periodic
-and embedded constraints, partitions, and STEP/IGES geometry. Unsupported
+and embedded constraints, partitions, and STEP/IGES import. For closed
+solids with planar faces and straight edges, use [STEP export](docs/src/reference/model_export.md)
+to share the geometry before meshing. Unsupported
 contexts return explicit errors. See the [feature reference](docs/src/reference/index.md)
 for API examples and supported domains.
 
@@ -58,6 +60,8 @@ for API examples and supported domains.
   with [GEO `AdaptMesh`](docs/src/reference/cli_controls.md#adapting-a-mesh-in-geo).
 - Preserve embedded curves and points while
   [recombining a curved face](docs/src/reference/occ_surface_recombination.md).
+- Build a [round wire along a polyline](docs/src/reference/cli_controls.md#round-tubes-from-a-polyline)
+  with hemispherical ends and shared edges at each bend.
 - Use [advancing-front generation](docs/src/reference/frontal_volume.md)
   or [metric adaptation](docs/src/reference/metric_volume.md) for volumes
   bounded by triangles. Both algorithms run in Julia.
@@ -79,9 +83,11 @@ model = gridap_model("box.msh")
 space = TestFESpace(model, ReferenceFE(nedelec, Float64, 0); conformity=:Hcurl)
 ```
 
-Use a single complete Lagrange simplex type for the top-dimensional cells.
+Use complete Lagrange simplices and one order for all top-dimensional cells.
 The importer carries physical groups into Gridap, orders curved edge nodes
-with their corners, and checks periodic edge identifications.
+with their corners, and checks periodic edge and face identifications.
+For a solver that applies its own Bloch phase, pass `identify_periodic=false`
+to keep the two sides separate.
 See the [Gridap example](docs/src/index.md#use-a-mesh-in-gridap).
 
 ## Command line
@@ -99,7 +105,10 @@ to your `PATH`. Then use `tessella -3 file.geo -o mesh.msh`.
 Native `.geo` execution supports modeling, sizing, physical groups, meshing,
 and post-processing. The CLI accepts `-1`, `-2`, `-3`, `-format msh2|msh4`,
 `-bin`, `-order`, and other [documented controls](docs/src/reference/cli_controls.md).
-Use `-help` for the current option list or `file.msh -check` to validate a mesh.
+The MSH catalog covers orders 1–10 for lines, triangles, quadrangles and
+tetrahedra, and 1–9 for hexahedra, prisms and pyramids. Curved node
+placement also depends on the geometry. Use `-help` for usage or
+`file.msh -check` to check mesh structure and duplicate cells.
 
 ## Test and contribute
 

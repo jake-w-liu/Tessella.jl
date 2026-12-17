@@ -2,9 +2,7 @@ using Test
 using Tessella
 using Tessella.MeshTypes: mesh_crc
 
-# Unrun isolated proposal: retain the original complete snapshot test as a
-# mandatory neighbor. This adds the previously unobserved analytic B-rep
-# invariant immediately before the nested Boolean consumes its pcurves.
+# Check the edge and face traces before a nested Boolean consumes them.
 @testset "OCC volume transform retains unrelated Boolean pcurve ownership" begin
     M=Tessella.Model
     for repeat in 1:3

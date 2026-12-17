@@ -177,17 +177,17 @@ function _model_occ_wire_samples(shape_of,uses,caller)
     return pts
 end
 
-# Newell's normal is exact for planar polygons and robust on sampled curved
-# boundaries; its sign follows the traversal orientation.
-function _model_occ_newell_normal(pts)
-    nx=ny=nz=0.0; n=length(pts)
-    for i in 1:n
-        p=pts[i]; q=pts[i==n ? 1 : i+1]
-        nx+=(p[2]-q[2])*(p[3]+q[3])
-        ny+=(p[3]-q[3])*(p[1]+q[1])
-        nz+=(p[1]-q[1])*(p[2]+q[2])
-    end
-    return (nx,ny,nz)
+# Newell's vector has units of area. Scale the length tolerance by the
+# wire extent so a small, well-resolved face can be imported and swept.
+function _model_occ_wire_axis(pts,message)
+    length(pts)>=3 || throw(ArgumentError(message))
+    origin=first(pts)
+    extent=maximum(p->_occ_modulus(_arc_sub(p,origin)),pts)
+    normal=BRep._newell_normal(pts)
+    magnitude=_occ_modulus(normal)
+    isfinite(magnitude) && magnitude>_OCC_CONFUSION*extent ||
+        throw(ArgumentError(message))
+    return _occ_dir(normal)
 end
 
 # The 2-D image of a line/circle/ellipse OCC edge on the fitted plane: the
@@ -280,10 +280,7 @@ function _model_occ_plane_face_geometry(shape_of,tag_of,uses_per_wire,caller;
             "$caller: Could not create surface"))
     end
     outer=_model_occ_wire_samples(shape_of,first(uses_per_wire),caller)
-    axis_raw=_model_occ_newell_normal(outer)
-    _occ_modulus(axis_raw)>_OCC_CONFUSION || throw(ArgumentError(
-        "$caller: Could not create surface"))
-    axis=_occ_dir(axis_raw)
+    axis=_model_occ_wire_axis(outer,"$caller: Could not create surface")
     # `find_surface`: the face of a wire (addPlaneSurface, addRectangle),
     # whose plane BRepLib_FindSurface fits
     center=find_surface ? _model_occ_find_surface_center(shape_of,first(uses_per_wire)) : nothing

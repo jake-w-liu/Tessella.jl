@@ -40,6 +40,7 @@ module GeoExec
 using Printf: Format, format as _printf_format
 
 import ..Model
+import ..StepExport
 import ..Elements
 using ..Elements: NodeParameter, NodeParameterColumn
 
@@ -2132,7 +2133,7 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
     # A captured Boolean result requires the upstream ordered image list.
     # The orthogonal arrangement numbers fresh entities for spatial selection.
     if standalone && op===:fragments && operands.objects.delete && operands.tools.delete &&
-            any(e->e[1]<2,operands.tools.dimtags) && any(e->e[1]==2,operands.tools.dimtags) &&
+            any(e->e[1]<2,operands.tools.dimtags) &&
             isempty(context.fields)
         plan=try
             Base.inferencebarrier(_geo_orthogonal_fragments)(
@@ -14133,17 +14134,22 @@ function _geo_merge_discrete!(m::GeoModel,mixed::MixedMesh,
     return nothing
 end
 
-# `Save`/`Print` — `CreateOutputFile` writes the current mesh. `.msh` keeps
+# `Save`/`Print` select geometry or mesh output by extension. `.msh` keeps
 # its historical MSH 2.2 output; the versioned aliases `.msh2`/`.msh22` and
 # `.msh4`/`.msh41` select that dialect explicitly, while `.msh1`/`.msh3`/
 # `.msh40` reject (MSH 1.x/3.x never shipped writable support and 4.0 is not
 # a stable public dialect). `.stl` writes ASCII or binary surface facets through
-# `IO.write_stl`; `.x3d` honors the canonical Print.X3d selection options.
+# `IO.write_stl`. `.x3d` honors the canonical Print.X3d selection options.
+# STEP writes synchronized planar solids before any mesh is requested.
 function _geo_exec_save!(m::GeoModel,path::AbstractString,
                          context::_GeoNumericContext,caller::AbstractString;
                          kind::String="Save")
     file=_geo_fix_relative_path(context.file_name,path)
     extension=lowercase(splitext(file)[2])
+    if extension in StepExport.EXTENSIONS
+        _geo_sync_physical_view_if_changed!(m,context)
+        return Base.inferencebarrier(StepExport.write_step)(file,m)
+    end
     extension in (".msh1",".msh3",".msh40") && throw(ArgumentError(
         "$caller: unsupported MSH extension `$extension` (supported aliases: " *
         ".msh, .msh2/.msh22 for MSH 2.2, .msh4/.msh41 for MSH 4.1)"))

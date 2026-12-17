@@ -701,8 +701,8 @@ function _brep_wire_pts(m::GeoModel,loop_tag::Int)
         curve.kind in (:line,:degenerate) && continue
         if a==b
             # a closed edge's two endpoint samples coincide — the winding
-            # comes from the span samples alone, so take several
-            for i in 1:3
+            # comes from interior samples in the signed traversal order.
+            for i in (ce>0 ? (1:3) : (3:-1:1))
                 push!(pts,_brep_curve_eval(curve,t0+(t1-t0)*i/4))
             end
         else
@@ -712,24 +712,6 @@ function _brep_wire_pts(m::GeoModel,loop_tag::Int)
     return pts
 end
 
-# Newell normal of a stored curve loop's traversal. The surface-loop sign
-# convention ties a face's reversal flag to its outer wire's winding
-# normal, so synthesized face records take their axis from the winding —
-# `_model_plane_frame`'s certified normal is a canonical fit whose sign is
-# unrelated to traversal.
-function _brep_wire_newell(m::GeoModel,loop_tag::Int)
-    pts=_brep_wire_pts(m,loop_tag)
-    n=(0.0,0.0,0.0)
-    for i in eachindex(pts)
-        p=pts[i];q=pts[mod1(i+1,length(pts))]
-        n=(n[1]+(p[2]-q[2])*(p[3]+q[3]),
-           n[2]+(p[3]-q[3])*(p[1]+q[1]),
-           n[3]+(p[1]-q[1])*(p[2]+q[2]))
-    end
-    L=sqrt(_b3dot(n,n))
-    return L==0.0 ? (0.0,0.0,1.0) : (n[1]/L,n[2]/L,n[3]/L)
-end
-
 # Synthesize a :plane record for a native plane surface so every operand face
 # carries an occ-style record. The record's `axis` must match the outer
 # wire's winding normal — the surface-loop sign then reads the use reversal
@@ -737,7 +719,7 @@ end
 # fitted normal supplies the magnitude, the winding supplies the sign.
 function _brep_plane_record(m::GeoModel,stag::Int,caller::AbstractString)
     frame=_model_plane_frame(m,stag,caller)
-    n=_brep_wire_newell(m,m.surfaces[stag][1])
+    n=BRep._newell_normal(_brep_wire_pts(m,m.surfaces[stag][1]))
     if _b3dot(n,frame.normal)<0
         return (occ=:plane,center=frame.origin,axis=.-frame.normal,
                 X=frame.first_direction,Y=.-frame.second_direction,
@@ -896,16 +878,20 @@ function _brep_orient_shell!(m::GeoModel,faces,first_face::Int,edges)
     end
     if planar
         vol=0.0
+        origin=nothing
         for k in idx
             lt=m.surfaces[faces[k].stag]
-            n=_brep_wire_newell(m,lt[1])
-            area=_b3norm(n)
-            area==0.0 && continue
+            pts=_brep_wire_pts(m,lt[1])
+            n=BRep._newell_normal(pts)
+            outer_area=_b3norm(n)
+            outer_area==0.0 && continue
+            area=outer_area
             for h in lt[2:end]
-                area-=_b3norm(_brep_wire_newell(m,h))
+                area-=_b3norm(BRep._newell_normal(_brep_wire_pts(m,h)))
             end
-            p=_brep_wire_pts(m,lt[1])[1]
-            vol+=orev[k]*_b3dot(p,n)*area/_b3norm(n)
+            origin===nothing && (origin=pts[1])
+            p=_b3(pts[1],origin)
+            vol+=orev[k]*_b3dot(p,n)*area/outer_area
         end
         vol<0 && for k in idx
             orev[k]=-orev[k]
@@ -948,7 +934,7 @@ function _brep_pc_ray_crossings(pc,t0,t1,pu,pv,tol)
     lo,hi=minmax(t0,t1)
     if hasproperty(pc,:lin2d)
         o,d=pc.lin2d
-        abs(d[2])<tol && return 0
+        (iszero(d[2]) || abs(d[2])<tol) && return 0
         t=(pv-o[2])/d[2]
         (t<lo-tol || t>hi+tol) && return 0
         x=o[1]+t*d[1]
@@ -1164,9 +1150,10 @@ function _brep_fit_conic_pc(sg,partner,curve)
     fld,_=_brep_partner_field(partner)
     uper=_brep_uperiod(sg);vper=_brep_vperiod(sg)
     c=curve.c
-    mscale=max(1.0,abs(c[1]),abs(c[2]),abs(c[3]),
-               curve.kind===:circle ? curve.r : curve.rx)
-    tolfit=1e-9*mscale
+    # Translating the model should not loosen the fit beyond the
+    # rounding error incurred by evaluating the translated points.
+    radius=curve.kind===:circle ? curve.r : max(curve.rx,curve.ry)
+    tolfit=max(1e-9*radius,64eps(max(radius,abs(c[1]),abs(c[2]),abs(c[3]))))
     # exact chart point (on the branch nearest `ref`) and chart velocity
     function node(θ,ref)
         u,v=_brep_surface_uv(sg,_brep_curve_eval(curve,θ))
@@ -1258,7 +1245,143 @@ end
 
 # Face pairs that provably do not meet, decided from the faces themselves
 # before their carrier surfaces are intersected.
-function _brep_faces_apart(Sa,fa,Sb,fb)
+# The untrimmed surfaces of nested elbows can intersect in an entirely
+# discarded portion of each cylinder. Bound each chart by the convex
+# hulls of its trim spans. The boxes may overlap. A negative decision
+# is valid only after excluding every pair of patches.
+function _brep_trim_wire(S,wire)
+    spans=NTuple{6,Float64}[]
+    ends=NTuple{2,Float64}[]
+    for (i,_,pc) in wire
+        e=S.edges[i]
+        t0,t1=minmax(e.t0,e.t1)
+        if hasproperty(pc,:neg2d)
+            pc=pc.neg2d[1];t0,t1=-t1,-t0
+        end
+        hasproperty(pc,:lin2d) || hasproperty(pc,:spl2d) || return nothing
+        a=_brep_pc_eval(pc,t0);b=_brep_pc_eval(pc,t1)
+        push!(ends,a,b)
+        if hasproperty(pc,:lin2d)
+            push!(spans,(min(a[1],b[1]),min(a[2],b[2]),
+                         max(a[1],b[1]),max(a[2],b[2]),a[2],b[2]))
+        elseif hasproperty(pc,:spl2d)
+            knots,p,P=pc.spl2d
+            1<=p<=7 && length(knots)==length(P)+p+1 || return nothing
+            knots[p+1]<=t0 && t1<=knots[end-p] || return nothing
+            for j in p+1:length(P)
+                lo=max(t0,knots[j]);hi=min(t1,knots[j+1])
+                lo<hi || continue
+                # A discontinuous trace has no well-defined crossing parity.
+                lo>t0 && knots[j-p]==knots[j] && return nothing
+                a=b=P[j]
+                for k in j-p:j-1
+                    a=min.(a,P[k]);b=max.(b,P[k])
+                end
+                push!(spans,(a...,b...,_brep_pc_eval(pc,lo)[2],
+                             _brep_pc_eval(pc,hi)[2]))
+            end
+        end
+    end
+    # A wire that closes only modulo a period needs the normal section
+    # calculation. Close roundoff gaps explicitly for the parity test.
+    while !isempty(ends)
+        a=pop!(ends)
+        j=findfirst(b->max(abs(a[1]-b[1]),abs(a[2]-b[2]))<=_BREP_TOL,ends)
+        j===nothing && return nothing
+        b=ends[j];deleteat!(ends,j)
+        a==b || push!(spans,(min(a[1],b[1]),min(a[2],b[2]),
+                             max(a[1],b[1]),max(a[2],b[2]),a[2],b[2]))
+    end
+    return spans
+end
+
+function _brep_trim_boxes(S,f)
+    spans=NTuple{6,Float64}[]
+    for wire in f.wires
+        # Keep the broad phase bounded even on heavily subdivided imports.
+        length(wire)<=256 || return nothing
+        part=_brep_trim_wire(S,wire)
+        part===nothing && return nothing
+        append!(spans,part)
+    end
+    isempty(spans) && return nothing
+    all(s->all(isfinite,s),spans) || return nothing
+    bounds=(minimum(first,spans),minimum(b->b[2],spans),
+            maximum(b->b[3],spans),maximum(b->b[4],spans))
+    # Imported frames can be non-orthonormal. The maximum absolute row
+    # sum of their Gram matrix bounds the squared operator norm.
+    sg=f.sg
+    frame=(sg.X,sg.Y,sg.axis)
+    stretch=sqrt(maximum(x->sum(y->abs(_b3dot(x,y)),frame),frame))
+    isfinite(stretch) && stretch>0 || return nothing
+    return (;spans,bounds,stretch)
+end
+
+function _brep_trim_overlaps(spans,b,v)
+    # A span whose hull misses the rectangle and meets the centre ray
+    # must lie wholly to its right or left at that height. Endpoint
+    # parity counts all crossings, even for a tangent or looping span.
+    inside=false
+    for a in spans
+        (a[3]<b[1] || a[4]<b[2] || a[2]>b[4]) && continue
+        a[1]<=b[3] && return true
+        inside=xor(inside,xor(a[5]>v,a[6]>v))
+    end
+    return inside
+end
+
+function _brep_chart_patch(sg,trim,b)
+    u=b[1]/2+b[3]/2;v=b[2]/2+b[4]/2
+    _brep_trim_overlaps(trim.spans,b,v) || return nothing
+    du=(b[3]-b[1])*sg.radius/2
+    dv=(b[4]-b[2])*(sg.occ===:sphere ? sg.radius : 1.0)/2
+    # Bound the chart by arc length before applying the frame.
+    rounding=64eps(max(abs(u),abs(v),1.0))*max(1.0,sg.radius)
+    return (b,_brep_surface_eval(sg,u,v),trim.stretch*(hypot(du,dv)+rounding),du>=dv)
+end
+
+function _brep_patches_apart(Sa,fa,Sb,fb,tol,cache)
+    a=get!(() -> _brep_trim_boxes(Sa,fa),cache,fa.wires)
+    a===nothing && return false
+    b=get!(() -> _brep_trim_boxes(Sb,fb),cache,fb.wires)
+    b===nothing && return false
+    pa=_brep_chart_patch(fa.sg,a,a.bounds)
+    pb=_brep_chart_patch(fb.sg,b,b.bounds)
+    (pa===nothing || pb===nothing) && return false
+    stack=[(pa,pb)]
+    for _ in 1:4096
+        isempty(stack) && return true
+        x,y=pop!(stack)
+        _b3dist(x[2],y[2])>x[3]+y[3]+tol && continue
+        split_a=x[3]>=y[3]
+        p=split_a ? x : y
+        p[3]<=tol && return false
+        k=p[4] ? 1 : 2
+        mid=p[1][k]/2+p[1][k+2]/2
+        p[1][k]<mid<p[1][k+2] || return false
+        for i in (k,k+2)
+            box=Base.setindex(p[1],mid,i)
+            r=split_a ? _brep_chart_patch(fa.sg,a,box) :
+                        _brep_chart_patch(fb.sg,b,box)
+            r===nothing || push!(stack,split_a ? (r,y) : (x,r))
+        end
+    end
+    return false
+end
+
+function _brep_faces_apart(Sa,fa,Sb,fb,cache=IdDict())
+    if fa.sg.occ in (:sphere,:cylinder) && fb.sg.occ in (:sphere,:cylinder) &&
+            (fa.sg.occ===:cylinder || fb.sg.occ===:cylinder)
+        a=fa.sg;b=fb.sg
+        tol=8*_BREP_TOL+64eps(max(maximum(abs,a.center),maximum(abs,b.center),
+                                   a.radius,b.radius))
+        # Equal-radius crossed cylinders and coaxial cylinders already
+        # have analytic sections.
+        if a.occ!==b.occ || (abs(a.radius-b.radius)>tol &&
+                !iszero(_b3norm(_b3cross(a.axis,b.axis))))
+            _brep_patches_apart(Sa,fa,Sb,fb,tol,cache) && return true
+        end
+    end
     fa.sg.occ===:plane && fb.sg.occ===:sphere &&
         return _brep_plane_face_in_ball(Sa,fa,fb.sg)
     fa.sg.occ===:sphere && fb.sg.occ===:plane &&
@@ -1996,7 +2119,11 @@ const _brep_sec_tensor_analytic=_brep_sec_msq
 function _brep_sec_vertex(solids,oi,oj,esA,esB,sec,s,tol,mscale;
                            seams=nothing)
     p3=_brep_curve_eval(sec.curve,s)
-    snap3=1e-4*max(1.0,mscale)
+    # Analytic lines and conics do not need the approximation allowance of
+    # fitted curves. At millimetre scales it can span a whole end cap
+    # and snap the two ends of a diameter to the same wire pierce.
+    analytic=sec.curve.kind in (:line,:circle,:ellipse)
+    snap3=analytic ? 10tol : 1e-4*max(1.0,mscale)
     recs=Any[nothing,nothing]
     for (side,(S,fidx,spc,es)) in enumerate((
             (solids[oi],sec.fa,sec.pcA,esA),
@@ -2013,7 +2140,7 @@ function _brep_sec_vertex(solids,oi,oj,esA,esB,sec,s,tol,mscale;
                     mod(uv[1]-_brep_face_ubase(S.edges,f),uper) : uv[1]
             uv=(uw1,vper>0 ? mod(uv[2],vper) : uv[2])
         end
-        uvtol=1e-4*max(1.0,hypot(uv[1],uv[2]))
+        uvtol=analytic ? 10tol : 1e-4*max(1.0,hypot(uv[1],uv[2]))
         # a section running into a sphere pole ends on the pole's degenerate
         # edge at the section's own longitude. The 3-D nearest wire pierce
         # there is the seam meridian's end — the same point in space but a
@@ -2071,7 +2198,7 @@ function _brep_sec_vertex(solids,oi,oj,esA,esB,sec,s,tol,mscale;
             # the same edge, the canonical pierce param keeps every
             # referencing face bitwise aligned
             if res!==nothing && res[2]==proj[2] &&
-                    bestd<5e-3*mscale
+                    bestd<(analytic ? 50snap3 : 5e-3*mscale)
                 recs[side]=res
             else
                 recs[side]=proj[1:3]
@@ -2656,13 +2783,12 @@ function _brep_sec_cylinder_sphere(cy,sp,cy_is_a,caller)
     radial=_b3(d,_b3mul(cy.axis,axial))
     _b3norm(radial)>_BREP_TOL &&
         return _brep_sec_msq(cy,sp,cy_is_a,caller)
-    dz2=sp.radius^2-cy.radius^2
     # the sphere reaches the lateral wall only when r > R — a smaller
     # on-axis sphere never meets it; r ≈ R is tangent contact
-    dz2<-_BREP_TOL && return NamedTuple[]
-    dz2<=_BREP_TOL && throw(ArgumentError(
+    sp.radius<cy.radius-_BREP_TOL && return NamedTuple[]
+    sp.radius<=cy.radius+_BREP_TOL && throw(ArgumentError(
         "$caller: tangent cylinder×sphere contact is unsupported"))
-    dz=sqrt(dz2)
+    dz=sqrt((sp.radius-cy.radius)*(sp.radius+cy.radius))
     # the sphere-side pcurve is lin2d only when the sphere's own axis
     # lines up with the circle plane — otherwise trace on the cylinder
     for sgn in (1.0,-1.0)
@@ -4476,7 +4602,8 @@ function _brep_group_cycles(arcs,cycles,edges,f,tol,caller)
     samples=Tuple{Float64,Float64}[]
     in_domain=Bool[]
     for (i,a) in enumerate(areas)
-        if abs(a)<tol
+        # Compare UV area with a squared coordinate tolerance.
+        if abs(a)<tol^2
             throw(ErrorException(
                 "$caller: degenerate zero-area wire in Boolean face split"))
         end
@@ -6326,10 +6453,10 @@ function _brep_merge_union_faces(kept,comp,tol,caller)
         end
         return false
     end
-    pos=[i for i in eachindex(cycles) if areas[i]>tol]
-    neg=[i for i in eachindex(cycles) if areas[i]<-tol]
+    pos=[i for i in eachindex(cycles) if areas[i]>tol^2]
+    neg=[i for i in eachindex(cycles) if areas[i]<-tol^2]
     for i in eachindex(cycles)
-        abs(areas[i])<=tol && throw(ErrorException(
+        abs(areas[i])<=tol^2 && throw(ErrorException(
             "$caller: degenerate zero-area wire in Boolean face merge"))
     end
     samples=[_brep_cycle_sample(narcs,cycles[i],areas[i],tol,caller)
@@ -6798,12 +6925,13 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
     # imprint into each other's domain instead
     coinc=Tuple{Int,Int}[]
     sections=NamedTuple[]
+    trim_cache=IdDict()
     for (ia,fa) in enumerate(A.faces),(ib,fb) in enumerate(B.faces)
         if fa.sg.occ===:plane && fb.sg.occ===:plane &&
                 _brep_planes_coincident(fa.sg,fb.sg)
             push!(coinc,(ia,ib));continue
         end
-        _brep_faces_apart(A,fa,B,fb) && continue
+        _brep_faces_apart(A,fa,B,fb,trim_cache) && continue
         for s in _brep_face_sections(fa,fb,caller)
             # trim each section on both faces; intersect the kept span sets
             spansA=_brep_trim_section(A,fa,s.pcA,s.closed,tol;
@@ -7291,6 +7419,8 @@ function _brep_coinc_imprints_n!(solids,si,fi,oj,fj,esplits,sec_cuts,imps_out,
     return nothing
 end
 
+include("ModelBooleanSweptTube.jl")
+
 # Collect the kept face regions of an N-way Boolean. `tags` lists the operand
 # volumes in order — objects first, then tools; `nobj` is the object count.
 # Returns `(kept, touched)` where each kept spec carries
@@ -7309,9 +7439,19 @@ function _brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},
     for t in Iterators.drop(tags,1)
         push!(solids,_brep_extract(m,t,caller))
     end
+    if op===:union && N>=3 && isodd(N)
+        tube=Base.inferencebarrier(_brep_swept_tube)(solids)
+        if tube!==nothing
+            # The tube is one sewn shell. Preserve this information on
+            # the result without changing the analytic surface records.
+            tube[1]=merge(tube[1],(swept_tube=true,))
+            return tube,trues(N)
+        end
+    end
     coinc=NTuple{4,Int}[]
     sections=NamedTuple[]
     touched=falses(N)
+    trim_cache=IdDict()
     for i in 1:N, j in i+1:N
         Si=solids[i];Sj=solids[j]
         for (fi,fI) in enumerate(Si.faces), (fj,fJ) in enumerate(Sj.faces)
@@ -7320,7 +7460,7 @@ function _brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},
                 push!(coinc,(i,fi,j,fj))
                 continue
             end
-            _brep_faces_apart(Si,fI,Sj,fJ) && continue
+            _brep_faces_apart(Si,fI,Sj,fJ,trim_cache) && continue
             for s in _brep_face_sections(fI,fJ,caller)
                 spansI=_brep_trim_section(Si,fI,s.pcA,s.closed,tol;
                                           scrv=s.curve)
@@ -9128,6 +9268,9 @@ function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
                 push!(shells,sh);push!(pshells,sh)
             end
             pieces_out[pi]=(srcs=p.srcs,pseudo=p.pseudo,shells=pshells)
+            if op===:union && get(first(kept),:swept_tube,false)
+                pieces_out[pi]=merge(pieces_out[pi],(swept_tube=true,))
+            end
         end
         for (pi,p) in enumerate(pieces)
             p.pseudo==0 || (pieces_out[pi]=(srcs=p.srcs,pseudo=p.pseudo,
@@ -10335,6 +10478,12 @@ end
 function _boolean_result_surface(m::GeoModel,t::Int,
                                  caller::AbstractString)
     spec=m.booleans[t]
+    if get(spec,:swept_tube,false)
+        # A subsequent operation needs a snapshot of the sewn boundary.
+        # Intersecting independently faceted cylinders and spheres loses
+        # the tangency data even if their analytic radii agree.
+        return _model_explicit_volume_geometry(m,t,caller).surface
+    end
     rec=m.boolean_operands[t]
     surface=if rec isa Tuple{Mesh,Mesh}
         mesh_boolean(rec[1],rec[2],spec.op)
