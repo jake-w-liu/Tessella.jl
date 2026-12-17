@@ -8,8 +8,10 @@ without a Gmsh, Netgen or MMG executable or library.
 
 | If you need to… | Use | Constraint |
 | --- | --- | --- |
+| Export solid geometry before meshing | [STEP output](reference/model_export.md) via `API.write`, GEO `Save` or CLI `-0` | One shell per volume with planar faces and straight edges. Coordinates use millimetres |
 | Adapt an existing simplicial mesh to a scalar field | [GEO `AdaptMesh`](reference/cli_controls.md) | Coplanar linear triangles or linear tetrahedra. Set `meshAll` to zero |
 | Split orthogonal solids with sheets, lines and points | [GEO `BooleanFragments`](reference/cli_controls.md) | Use a standalone operation with both `Delete` flags and select the results by location |
+| Sweep a round wire along an open path | [GEO `BooleanUnion`](reference/cli_controls.md) or `model.occ.fuse` | Join equal-radius cylinders with spheres at the endpoints and bends. Leave room for each miter and avoid self-contact. |
 | Refine around an arc or a sphere | [Distance and Threshold](reference/distance_fields.md) | Approximation depends on the sampling density and surface triangulation |
 | Preserve a point or curve inside a curved patch | [OCC surface recombination](reference/occ_surface_recombination.md) | Full-quad modes 2 and 3 require a bounded nonperiodic B-spline or Bézier chart |
 | Advance a front from a triangulated boundary | [Volume algorithm 4](reference/frontal_volume.md) | Uses a conforming tetrahedral fill and scalar target sizes |
@@ -34,6 +36,10 @@ outputs. Neither selector promises an external mesher's exact connectivity.
   mesh without CAD information still requires a connected link at each
   vertex. Boolean face classification now probes near each wire so small
   through holes retain both annular end faces.
+- Boolean sections use the radius of the intersecting conic to set the
+  fitting tolerance. Plane and cylinder integrals use local coordinates
+  to reduce cancellation on small components far from the origin.
+  Reversed circular boundaries now follow their signed traversal.
 - MSH 2.2 export preserves elementary owners and overlapping memberships
   from MSH 4, MED and CGNS entity tables even on nonperiodic meshes.
   Element data now follows the emitted element number, including

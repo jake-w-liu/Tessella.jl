@@ -4,6 +4,81 @@ const A=Tessella.API
 const C=Tessella.CLI
 const E=Tessella.Elements
 
+function check_solid(path,npoints,ntriangles,volume)
+    shell=import_step(path;fill=false)
+    @test Tessella.validate(shell).ok
+    @test size(shell.coords,2)==npoints
+    @test size(shell.tris,2)==ntriangles
+    point(i)=Tuple(shell.coords[:,i])
+    origin=point(1)
+    enclosed=sum(Tessella.tet_signed_volume(origin,point(a),point(b),point(c))
+                 for (a,b,c) in eachcol(shell.tris))
+    @test enclosed≈volume rtol=1e-10
+    return shell
+end
+
+@testset "STEP geometry output from CLI, GEO and API" begin
+    mktempdir() do directory
+        source=joinpath(directory,"source.geo")
+        dest=joinpath(directory,"unit.step")
+        box="SetFactory(\"OpenCASCADE\");\nBox(1) = {0,0,0,1,1,1};\n"
+        write(source,box)
+        @test C.main([source,"-0","-o",dest])==dest
+        check_solid(dest,8,12,1.0)
+        records=values(Tessella.BRep.parse_step_entities(read(dest,String)))
+        @test count(e->e.kind=="CARTESIAN_POINT",records)==8
+        @test count(e->e.kind=="POLY_LOOP",records)==6
+        @test count(e->e.kind=="FACETED_BREP",records)==1
+        stp=joinpath(directory,"source.stp")
+        @test C.main(["-0",source,"-format","stp"])==stp
+        check_solid(stp,8,12,1.0)
+        write(source,box*"Save \"saved.STP\";\n")
+        @test isempty(execute_geo(source;mesh_dim=0).errors)
+        check_solid(joinpath(directory,"saved.STP"),8,12,1.0)
+
+        A.initialize()
+        try
+            occ=A.model.occ
+            fixture=joinpath(@__DIR__,"..","fixtures","brep_occ_planar_through_hole.step")
+            occ.import_shapes(fixture)
+            occ.synchronize()
+            @test A.write(dest)===nothing
+            check_solid(dest,16,32,0.75)
+            saved=read(dest)
+            occ.add_sphere(5,0,0,0.4)
+            @test_throws ArgumentError A.write(dest)
+            @test read(dest)==saved
+            occ.synchronize()
+            @test_throws ArgumentError A.write(dest)
+            @test read(dest)==saved
+        finally
+            A.finalize()
+        end
+
+        for (offset,side) in ((1.0e9,2.0),(0.0,1.0e-4))
+            A.initialize()
+            try
+                occ=A.model.occ
+                occ.add_box(offset,offset,offset,side,side,side)
+                occ.synchronize()
+                A.option("Mesh.ScalingFactor",10)
+                A.write(dest)
+                shell=check_solid(dest,8,12,side^3)
+                @test extrema(shell.coords)==(offset,offset+side)
+            finally
+                A.finalize()
+            end
+            # Exercise the editable solid path, including its plane fit.
+            A.initialize()
+            try
+                @test only(A.model.occ.import_shapes(dest))==(3,1)
+            finally
+                A.finalize()
+            end
+        end
+    end
+end
+
 @testset "CLI native CAD and mesh inputs use API import" begin
     mktempdir() do directory
         stl=joinpath(directory,"triangle.stl")

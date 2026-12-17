@@ -38,14 +38,31 @@ diagnostic on standard error and returns a nonzero status. Inside Julia,
 `Tessella.CLI.main(args)` returns the output path or informational text
 on success and raises an exception on failure.
 
+## Geometry output
+
+Run `tessella part.geo -0` to write `part.geo_unrolled`. For a solid with
+straight edges and planar faces, Tessella 0.3 also supports
+[STEP output](model_export.md) without generating a mesh.
+
+```sh
+tessella part.geo -0 -o part.step
+tessella part.geo -0 -format stp
+```
+
+The second command writes `part.stp`. Inside a GEO file, `Save "part.step";`
+writes the current solid geometry relative to the script. Coordinates use
+millimetres. STEP output excludes physical groups and free entities.
+
 ## Mesh generation
 
 `tessella file.geo -1|-2|-3` generates a mesh. Use `-o output.msh`,
 `-format msh2|msh4` and `-bin` to choose its destination and MSH encoding.
 If `-o` or `-format` occurs more than once, the last value wins. The CLI
-rejects an output path that aliases its input. Without a dimension flag,
-the CLI executes the script and returns its input path. Output-format
-flags require a dimension.
+rejects an output path that aliases its input. With no batch action, the
+CLI executes the script and returns its input path. To choose an output
+format, request generation or another action that writes a file. For
+example, `tessella file.msh -save -format msh2 -o copy.msh` converts an
+existing mesh without regenerating it.
 
 | Flag | Meaning | Accepted values |
 | --- | --- | --- |
@@ -54,10 +71,11 @@ flags require a dimension.
 | `-clmax` | Maximum mesh size | Finite, positive, at least the minimum |
 | `-order` | Generated element order | Integer 1–10; generated family support applies |
 
-Command-line values are set before the input is read, as in Gmsh 4.15.2: a
-later script assignment, or an alias of it, overrides them. Curve generation supports orders 1–10;
-Surface/Volume orders retain the [supported domains](index.md).
-Unsupported generated families/orders fail explicitly.
+Command-line values are set before the input is read, as in Gmsh 4.15.2.
+A later script assignment, or an alias of it, overrides them. The MSH
+catalog includes orders 1–10 for lines, triangles, quadrangles and
+tetrahedra and 1–9 for hexahedra, prisms and pyramids. Generation can
+still reject an unsupported placement of curved nodes.
 
 `-help`/`--help` prints and returns usage; `-version`/`--version` prints and
 returns the package version. Use an informational flag alone, without a file.
@@ -86,6 +104,10 @@ existing mesh. The metric remesher also runs in Julia and can produce
 different meshes from MMG3D.
 
 ### Adapting a mesh in GEO
+
+The CLI flag `-4` adapts tetrahedral regions using the active size field.
+It leaves a surface-only mesh unchanged. To adapt triangles, use the
+`AdaptMesh` statement in a GEO script.
 
 `AdaptMesh` accepts a list of techniques, signed scalar `Levelset` tags,
 one parameter list per tag, and `{iterations, meshAll}`. For example, on a
@@ -138,6 +160,37 @@ For existing Tessella scripts, `AdaptMesh {1} {} {{}} {2, 0};` retains
 the background sizing field. A single `Field` tag with optional
 `{minimum, maximum}` bounds also works if no `Levelset` has that tag.
 
+## Round tubes from a polyline
+
+Build a solid wire with one full cylinder per straight segment and one
+full sphere at each vertex, including both ends. Give all primitives the
+same radius and fuse them in a single operation. For example, this wire
+turns through 90 degrees and has hemispherical ends.
+
+```geo
+SetFactory("OpenCASCADE");
+Mesh.MeshSizeMax = 0.2;
+Mesh.MeshSizeMin = 0.025;
+Cylinder(1) = {0,0,0, 1,0,0, 0.1};
+Cylinder(2) = {1,0,0, 0,1,0, 0.1};
+Sphere(3) = {0,0,0, 0.1};
+Sphere(4) = {1,0,0, 0.1};
+Sphere(5) = {1,1,0, 0.1};
+wire[] = BooleanUnion{ Volume{1}; Delete; }{ Volume{2,3,4,5}; Delete; };
+Physical Volume("wire",1) = {wire[]};
+```
+
+Tessella constructs the exposed spherical patch at each bend and shares
+the inner elliptical edge between the two cylindrical faces. The same
+construction works with `model.occ.fuse` and with bends in different planes.
+The centreline must be an open chain. Each turn through angle `a` uses
+`radius * tan(a/2)` of each incident segment, so the two turns at a
+segment's ends must fit within its length. The construction also checks
+separation from remote parts of the path. Branches, closed paths,
+reversals and self-contact fall outside this construction and can fail
+in the general Boolean kernel. The 62-operand Boolean limit allows up to
+30 straight segments with all 31 spheres in a single sweep.
+
 ## Splitting solids and sheets in GEO
 
 For an axis-aligned assembly, `BooleanFragments` can split a line at a
@@ -163,9 +216,12 @@ Physical Curve("probe",13) = {probe[]};
 Mesh 3;
 ```
 
-Use the standalone statement with all solids in the first operand and
-axis-aligned sheets plus points or lines in the second. Set both `Delete`
-flags. Apply groups, mesh controls and periodicity afterwards. Tessella
+Use the standalone statement with all solids in the first operand. Supply
+points or axis-aligned lines in the second operand, optionally with
+axis-aligned sheets. Set both `Delete` flags. To place a diagonal feed on
+a planar face, imprint both endpoints first, then create the line between
+the resulting points and embed it in the face. Apply groups, mesh controls
+and periodicity afterwards. Tessella
 constructs new elementary entities and may divide a planar face into several
 rectangles. Select by position and use physical groups when passing the mesh
 to a solver. A selected group can contain more than one elementary face.

@@ -122,6 +122,9 @@ end
 # conic edges add their signed sector-minus-chord segment.
 function _model_occ_wire_shoelace(kernel,face_rec,uses)
     area=0.0; Mx=0.0; My=0.0
+    # Integrate relative to a point on this wire. Projected plane
+    # coordinates can be much larger than a component's width.
+    origin=(0.0,0.0)
     first_pt=nothing; last_pt=nothing
     starts=NTuple{2,Float64}[]; ends=NTuple{2,Float64}[]
     for (eid,rev) in uses
@@ -133,11 +136,13 @@ function _model_occ_wire_shoelace(kernel,face_rec,uses)
             pc=pc.neg2d[1];t0,t1=-t0,-t1
         end
         pt_a=_occ_pcurve_d0(pc,t0); pt_b=_occ_pcurve_d0(pc,t1)
+        first_pt===nothing && (origin=pt_a)
+        pt_a=_occ2_sub(pt_a,origin);pt_b=_occ2_sub(pt_b,origin)
         first_pt===nothing && (first_pt=pt_a)
         last_pt=pt_b
         push!(starts,pt_a); push!(ends,pt_b)
         if haskey(pc,:lin2d)
-            a=_occ_pcurve_d0(pc,t0); b=_occ_pcurve_d0(pc,t1)
+            a=pt_a; b=pt_b
             cr=_occ2_cross(a,b)
             area+=cr/2
             Mx+=(a[1]+b[1])*cr/6
@@ -159,7 +164,8 @@ function _model_occ_wire_shoelace(kernel,face_rec,uses)
                 a0=cuts[k]; h=(cuts[k+1]-a0)/2; mid=a0+h
                 for i in 1:4,s in (-1,1)
                     t=mid+s*h*_OCC_GL_T[i]; w=_OCC_GL_W[i]*h
-                    (u,v),(du,dv)=_occ_pcurve_d1(pc,t)
+                    p,(du,dv)=_occ_pcurve_d1(pc,t)
+                    u,v=_occ2_sub(p,origin)
                     area+=w*(u*dv-v*du)/2
                     Mx+=w*(u*u*dv-u*v*du)/3
                     My+=w*(u*v*dv-v*v*du)/3
@@ -172,7 +178,8 @@ function _model_occ_wire_shoelace(kernel,face_rec,uses)
         o,x,ra,rb=haskey(pc,:circ2d) ?
             (pc.circ2d[1],pc.circ2d[2],pc.circ2d[3],pc.circ2d[3]) :
             (pc.ellips2d[1],pc.ellips2d[2],pc.ellips2d[3],pc.ellips2d[4])
-        a=_occ_pcurve_d0(pc,t0); b=_occ_pcurve_d0(pc,t1)
+        o=_occ2_sub(o,origin)
+        a=pt_a; b=pt_b
         Δ=t1-t0
         cr=_occ2_cross(a,b)
         area+=cr/2
@@ -211,7 +218,7 @@ function _model_occ_wire_shoelace(kernel,face_rec,uses)
         Mx+=(last_pt[1]+first_pt[1])*cr/6
         My+=(last_pt[2]+first_pt[2])*cr/6
     end
-    return area,Mx,My
+    return area,muladd(origin[1],area,Mx),muladd(origin[2],area,My)
 end
 
 # uv→physical area factor |X×Y| and unit normal of a plane record. A
@@ -1877,6 +1884,25 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
     # Faces whose wire bounds only a sub-region — STEP-imported trimmed
     # patches and quadrics carrying pcurves — integrate the same
     # integrand over a CDT of the sampled uv boundary.
+    # For planar/cylindrical shells, use a common local origin in
+    # every flux and moment. Subtracting large opposing fluxes lost
+    # the volume and centroid of translated millimetre-scale parts.
+    origin=(0.0,0.0,0.0)
+    local_frame=all(uses) do use
+        rec=kernel.shapes[use[1]].geometry.geometry
+        get(rec,:occ,nothing) in (:cylinder,:plane) &&
+            !haskey(rec,:patch) && !haskey(rec,:plane_rec) &&
+            !hasproperty(rec,:natural_bounds)
+    end
+    if local_frame
+        for (fid,_) in uses
+            rec=kernel.shapes[fid].geometry.geometry
+            if rec.occ===:cylinder
+                origin=rec.center
+                break
+            end
+        end
+    end
     V=0.0; M=(0.0,0.0,0.0)
     for (fid,rev) in uses
         rec=kernel.shapes[fid].geometry.geometry
@@ -1957,12 +1983,12 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
             I1,Ic,Is,=_model_occ_cyl_face_div(kernel,fid)
             h=_dot3(_occ_cross(rec.X,_occ_frame_y(rec)),rec.axis)>=0 ?
                 1.0 : -1.0
-            Cx=_dot3(rec.center,rec.X); Cy=_dot3(rec.center,rec.Y)
+            C=_occ3_sub(rec.center,origin)
+            Cx=_dot3(C,rec.X); Cy=_dot3(C,rec.Y)
             J0=Cx*Ic+Cy*Is+rec.radius*I1
             V+=σ*h*rec.radius*J0/3
             if want_centroid
-                _,Mf,_=_model_occ_cyl_face_moment_terms(kernel,fid,
-                    (0.0,0.0,0.0))
+                _,Mf,_=_model_occ_cyl_face_moment_terms(kernel,fid,origin)
                 M=_occ3_add(M,_occ3_scale(Mf,σ*h*rec.radius))
             end
             continue
@@ -1973,6 +1999,7 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
         # moment ∬_F r(r·n̂)dA = (n̂·c̄)·A·c̄ — no per-edge tensor pass, and
         # conic-bounded plane faces stay supported.
         A,c3,_=_model_occ_plane_stats(kernel,fid)
+        c3=_occ3_sub(c3,origin)
         d=A*_dot3(n,c3)
         V+=d/3
         want_centroid && (M=_occ3_add(M,_occ3_scale(c3,d)))
@@ -1980,7 +2007,7 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
     # Upstream reports the signed divergence sum (inward-wound shells go
     # negative); a degenerate one leaves the empty-GProp centroid.
     abs(V)>_OCC_EPS_DIM || return V,(0.0,0.0,0.0)
-    return V,_occ3_scale(M,0.25/V)
+    return V,want_centroid ? _occ3_add(origin,_occ3_scale(M,0.25/V)) : (0.0,0.0,0.0)
 end
 
 # ---- public endpoints -------------------------------------------------

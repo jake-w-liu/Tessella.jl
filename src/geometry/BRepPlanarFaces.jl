@@ -61,8 +61,7 @@ function _brep_point_in_wire(point,ring)
     return inside
 end
 
-function _brep_planar_face_holes(rings,caller)
-    length(rings)>1 || throw(ArgumentError("$caller: holed Face needs an outer and inner wire"))
+function _brep_planar_wire_domain(rings,caller)
     outer=first(rings);_check_poly_face(outer,0,caller)
     normal=_brep_vunit(_newell_normal(outer),caller)
     scale=max(_poly_scale(vcat(rings...)),1.0)
@@ -108,8 +107,14 @@ function _brep_planar_face_holes(rings,caller)
                 "$caller: planar Face inner wires cannot nest"))
         end
     end
-    expected=abs(first(area))-sum(abs,area[2:end])
+    expected=abs(first(area))-sum(abs,@view(area[2:end]);init=0.0)
     expected>0 || throw(ArgumentError("$caller: planar Face holes remove the entire outer wire"))
+    return (;projected,points,area,expected,scale)
+end
+
+function _brep_planar_face_holes(rings,caller)
+    length(rings)>1 || throw(ArgumentError("$caller: holed Face needs an outer and inner wire"))
+    (;projected,points,area,expected,scale)=_brep_planar_wire_domain(rings,caller)
     segments=Tuple{Int,Int}[];offset=0
     for ring in projected
         for index in eachindex(ring)

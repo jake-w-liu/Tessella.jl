@@ -11,9 +11,9 @@ The session path (`-refine`, `-reclassify`, `-reparam`, `-part`, `-save`,
 `-open`, `-merge`, `-new`, and native CAD/mesh inputs) runs on the `API` session:
 `API.open`/`API.merge` import the files, `API.mesh.generate`/`refine`/
 `classify_surfaces`/`create_geometry`/`partition` perform the batch action, and
-`API.write` exports the current model mesh — `-o`/`-format` select any
-implemented output format, and `<name>.geo_unrolled` writes the unrolled
-model script (`FORMAT_GEO` upstream). `-convert` rewrites each listed
+`API.write` exports the current model mesh. Use `-o` or `-format` to select
+the writer. Geometry output supports `.step` and `.stp` for planar solids
+and `.geo_unrolled` for the unrolled model script. `-convert` rewrites each listed
 file into its `_new` counterpart: binary MSH 4.1 for mesh inputs (`.msh`
 and the foreign formats the import layer reads), binary `.pos` 1.3 for
 post views, and for `.geo` inputs the accumulated views followed by binary
@@ -45,6 +45,7 @@ using ..Elements: write_mixed_msh, read_mixed_msh, MixedMesh, MixedEntity,
                   msh_dimension, msh_spec, simplex_to_mixed, barycentric_refine, validate
 using ..MeshTypes: Mesh
 using ..GeoUnrolled: write_geo_unrolled
+import ..StepExport
 using ..GmshLibm: _with_win_cli_precision
 using Printf: @sprintf
 import ..IO
@@ -99,6 +100,7 @@ model-dimension simplices around their barycenter (triangles on 2-D models,
 tetrahedra on 3-D models), matching Gmsh 4.15.2. -0 writes the executed
 model's unrolled .geo script to <stem>.geo_unrolled (or -o), matching Gmsh
 4.15.2 — periodic constraints and non-built-in entity kinds are dropped.
+Use -0 -o solid.step for closed, straight-edged planar solids in millimetres.
 -aniso_max stores Mesh.AnisoMax (caps the 1-D background-mesh metric);
 -rand/-smooth_ratio store Mesh.RandomFactor/Mesh.SmoothRatio; -clcurviso
 stores Mesh.MeshSizeFromCurvatureIsotropic; -ignore_periodicity stores
@@ -236,11 +238,10 @@ const _FORMAT_EXTENSIONS=Dict{String,String}(
     "vtk"=>".vtk","off"=>".off","obj"=>".obj","ply2"=>".ply2",
     "dat"=>".dat","m"=>".m","wrl"=>".wrl","vrml"=>".wrl",
     "key"=>".key","rad"=>".rad","x3d"=>".x3d","celum"=>".celum",
-    "med"=>".med","cgns"=>".cgns","geo_unrolled"=>".geo_unrolled")
+    "med"=>".med","cgns"=>".cgns","geo_unrolled"=>".geo_unrolled",
+    "step"=>".step","stp"=>".stp")
 
-# Output filename extensions `API.write`/`write_msh` can serialize — the MSH
-# dialects plus the foreign-mesh writers. `.geo_unrolled` routes to the
-# unrolled-script writer instead.
+# Mesh output extensions. Geometry writers have their own dispatch.
 const _MESH_OUTPUT_EXTENSIONS=(".msh",".msh2",".msh22",".msh4",".msh41")
 const _FOREIGN_OUTPUT_EXTENSIONS=(".stl",".unv",".mesh",".meshb",".su2",
     ".bdf",".nas",".inp",".neu",".p3d",".mail",".ir3",".diff",".vtk",
@@ -277,8 +278,6 @@ const _UNIMPLEMENTED_FORMATS=Dict{String,String}(
     "xao"=>"XAO geometry output",
     "iges"=>"IGES geometry output",
     "igs"=>"IGES geometry output",
-    "step"=>"STEP geometry output",
-    "stp"=>"STEP geometry output",
     "xmt_txt"=>"Parasolid geometry output")
 
 # The matching `-o` extension table — upstream `GuessFileFormatFromFileName`
@@ -310,9 +309,24 @@ const _UNIMPLEMENTED_EXTENSIONS=Dict{String,String}(
     ".xao"=>"XAO geometry output",
     ".iges"=>"IGES geometry output",
     ".igs"=>"IGES geometry output",
-    ".step"=>"STEP geometry output",
-    ".stp"=>"STEP geometry output",
     ".xmt_txt"=>"Parasolid geometry output")
+
+# Both GEO execution paths check the requested format after processing
+# the input so that script diagnostics still precede output errors.
+function _check_output_format(ext,geometry_only)
+    ext===nothing && return
+    (ext==".geo_unrolled" || ext in StepExport.EXTENSIONS) && return
+    ext==".pos" && throw(ArgumentError(
+        "tessella: statistics-view POS output is not implemented"))
+    haskey(_UNIMPLEMENTED_EXTENSIONS,ext) && throw(ArgumentError(
+        "tessella: output format '$ext' is not implemented ($(_UNIMPLEMENTED_EXTENSIONS[ext]))"))
+    ext in _MESH_OUTPUT_EXTENSIONS || ext in _FOREIGN_OUTPUT_EXTENSIONS ||
+        throw(ArgumentError("tessella: unknown output file format '$ext'"))
+    geometry_only && throw(ArgumentError(
+        "tessella: -0 requires .geo_unrolled, .step or .stp " *
+        "(entity-only $ext output is not implemented)"))
+    return nothing
+end
 
 # Upstream flags that are explicitly not implemented in Tessella. Each gets a
 # loud rejection naming the missing functionality instead of falling into the
@@ -750,7 +764,7 @@ Execute the bounded Gmsh-style command line. A single `.geo` input runs the
 `-format`/`f` also accepts every non-MSH name that maps to an implemented
 writer (`stl`, `unv`, `mesh`, `su2`, `bdf`/`nas`, `inp`, `neu`, `p3d`,
 `mail`, `ir3`, `diff`, `vtk`, `off`, `obj`, `ply2`, `dat`, `m`, `wrl`/`vrml`,
-`key`, `rad`, `x3d`, `celum` and `geo_unrolled`), selecting the payload
+`key`, `rad`, `x3d`, `celum`, `med`, `cgns`, `step`/`stp` and `geo_unrolled`), selecting the payload
 format like upstream `Mesh.FileFormat`. `-bin` selects binary output.
 Output flags require an output-producing action.
 `-clscale`, `-clmin`, `-clmax`, `-order`/`-degree`, `-tol`, `-clcurv`,
@@ -1340,13 +1354,14 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
     # format flag the output name decides.
     effective_format=output_format===nothing ? out_extension : output_format
     geo_unrolled_output=effective_format==".geo_unrolled"
+    step_output=effective_format in StepExport.EXTENSIONS
     foreign_output=effective_format!==nothing &&
         effective_format in _FOREIGN_OUTPUT_EXTENSIONS
     session_input=extension!=".geo" && extension in API._MODEL_IMPORT_EXTENSIONS
     session=_reuse_session || session_input || length(files)>1 || refine_seen || combine_seen ||
         adapt_seen || barycentric_seen ||
         save_seen || reclassify!==nothing || reparam!==nothing ||
-        part!==nothing || foreign_output ||
+        part!==nothing || foreign_output || step_output ||
         (geo_unrolled_output && extension!=".geo") ||
         get(numeric_options,"Mesh.HighOrderOptimize",0.0)!=0.0
     if !session
@@ -1368,35 +1383,13 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             # `-0` writes the model's unrolled `.geo` script — the geometry
             # executes without meshing, and the default destination is the
             # input stem with a `.geo_unrolled` suffix (upstream convention).
-            # Upstream honors other `-o`/`-format` selections here by
-            # serializing the unmeshed model's entities (entity-only MSH and
-            # the foreign writers); those payloads stay unimplemented, so a
-            # non-`.geo_unrolled` effective format rejects by name — but only
-            # after the script runs, like upstream's `CreateOutputFile`.
+            # STEP requests already selected the API session.
             destination=outfile===nothing ?
                 splitext(first(inputs))[1]*".geo_unrolled" : outfile
             _prepare_cli_outputs(protected_inputs,log_path,nothing,destination)
             result=_execute_cli_geo(first(inputs),injected,0,numeric_options)
             result.exit_code===0 && return first(inputs)
-            if effective_format!==nothing &&
-               effective_format!=".geo_unrolled"
-                haskey(_UNIMPLEMENTED_EXTENSIONS,effective_format) &&
-                    throw(ArgumentError(
-                        "tessella: output format '$effective_format' is " *
-                        "not implemented " *
-                        "($(_UNIMPLEMENTED_EXTENSIONS[effective_format]))"))
-                effective_format==".pos" && throw(ArgumentError(
-                    "tessella: statistics-view POS output is not implemented"))
-                (effective_format in _MESH_OUTPUT_EXTENSIONS ||
-                 effective_format in _FOREIGN_OUTPUT_EXTENSIONS) && throw(
-                    ArgumentError(
-                        "tessella: -0 output requires a .geo_unrolled name " *
-                        "(entity-only $effective_format output is not " *
-                        "implemented)"))
-                throw(ArgumentError(
-                    "tessella: unknown output file format " *
-                    "'$effective_format'"))
-            end
+            _check_output_format(effective_format,true)
             write_geo_unrolled(destination,result.model)
             failure=_cli_geo_batch_error(result)
             failure===nothing || throw(failure)
@@ -2148,11 +2141,10 @@ function _session_main(files,preludes,numeric_options;
         haskey(API.DEFAULT_OPTIONS,name) ? (session_numeric[name]=value) :
             push!(geo_numeric_preludes,"$name = $value;")
     end
-    # `-0` always defaults to `<stem>.geo_unrolled`, even on mesh inputs; a
-    # non-MSH `-format` selection defaults to the format's canonical
-    # extension (upstream `GetDefaultFileName(Mesh.FileFormat)`).
+    # A STEP format request selects geometry output even without a filename.
     destination=outfile===nothing ?
-        (unroll ? splitext(files[1][1])[1]*".geo_unrolled" :
+        (unroll && !(output_format in StepExport.EXTENSIONS) ?
+         splitext(files[1][1])[1]*".geo_unrolled" :
          output_format!==nothing ?
          splitext(files[1][1])[1]*output_format :
          _default_output(files[1][1])) : outfile
@@ -2276,58 +2268,19 @@ function _session_main(files,preludes,numeric_options;
             end
         end
         part===nothing || API.mesh.partition(part)
-        if unroll
-            # `-0` on a mesh input serializes the loaded model's discrete
-            # point records — the only entities the unrolled format carries.
-            # Upstream would serialize the model's entities for other
-            # `-o`/`-format` selections; those stay unimplemented, so the
-            # effective format must select the unrolled script.
-            out_extension=lowercase(splitext(destination)[2])
-            effective_format=output_format===nothing ?
-                out_extension : output_format
-            if effective_format!==nothing &&
-               effective_format!=".geo_unrolled"
-                haskey(_UNIMPLEMENTED_EXTENSIONS,effective_format) &&
-                    throw(ArgumentError(
-                        "tessella: output format '$effective_format' is " *
-                        "not implemented " *
-                        "($(_UNIMPLEMENTED_EXTENSIONS[effective_format]))"))
-                effective_format==".pos" && throw(ArgumentError(
-                    "tessella: statistics-view POS output is not implemented"))
-                (effective_format in _MESH_OUTPUT_EXTENSIONS ||
-                 effective_format in _FOREIGN_OUTPUT_EXTENSIONS) && throw(
-                    ArgumentError(
-                        "tessella: -0 output requires a .geo_unrolled name " *
-                        "(entity-only $effective_format output is not " *
-                        "implemented)"))
-                throw(ArgumentError(
-                    "tessella: unknown output file format " *
-                    "'$effective_format'"))
-            end
-            # Use the common unrolled writer below. Options such as -combine
-            # select the session even when the input is an unmeshed GEO model.
-        end
         if need_output
             # `-part_split` only takes effect on an active partition request —
             # upstream's Mesh.PartitionSplitMeshFiles is inert otherwise.
             out_extension=lowercase(splitext(destination)[2])
             effective_format=output_format===nothing ?
                 out_extension : output_format
-            effective_format==".pos" && throw(ArgumentError(
-                "tessella: statistics-view POS output is not implemented"))
-            haskey(_UNIMPLEMENTED_EXTENSIONS,effective_format) &&
-                throw(ArgumentError(
-                    "tessella: output format '$effective_format' is not " *
-                    "implemented " *
-                    "($(_UNIMPLEMENTED_EXTENSIONS[effective_format]))"))
-            effective_format===nothing ||
-                effective_format in _MESH_OUTPUT_EXTENSIONS ||
-                effective_format in _FOREIGN_OUTPUT_EXTENSIONS ||
-                effective_format==".geo_unrolled" || throw(
-                    ArgumentError(
-                        "tessella: unknown output file format " *
-                        "'$effective_format'"))
-            if effective_format==".geo_unrolled"
+            _check_output_format(effective_format,unroll)
+            if effective_format in StepExport.EXTENSIONS
+                isempty(input_errors) || throw(ArgumentError(join(input_errors,"\n")))
+                lock(API.STATE_LOCK) do
+                    StepExport.write_step(destination,API._model_locked())
+                end
+            elseif effective_format==".geo_unrolled"
                 # `FORMAT_GEO` output writes the model script on a `.geo`
                 # input and the discrete-entity record on a mesh input —
                 # the same content `-0` produces.

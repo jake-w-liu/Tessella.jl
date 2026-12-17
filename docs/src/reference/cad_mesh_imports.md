@@ -106,11 +106,12 @@ This operation returns a mesh. It does not populate the Model/OCC registry,
 reconstruct analytic CAD Face/Curve parameter maps or provide general
 assembly/Boolean topology. A [mapped STEP occurrence producer](step_mapped_occurrences.md)
 supports one explicit representation root, rigid axis-placement targets,
-[unit-scale Cartesian targets](step_cartesian_rigid_targets.md) and nested maps
-of supported source solids. A separate [direct product-usage producer](step_relationship_assemblies.md)
-admits complete single-root NAUO/CDSR/IDT assembly paths with actual rigid
-frames and [SI source/placement length conversion](step_relationship_si_units.md)
-into millimetre output coordinates. See the direct product-usage interface for nested assemblies. Unsupported
+[Cartesian targets with uniform scaling or reflection](step_cartesian_rigid_targets.md)
+and nested maps of supported source solids. The separate
+[direct product-usage importer](step_relationship_assemblies.md) accepts
+multiple product roots and nested NAUO/CDSR/IDT assembly paths. It uses rigid
+placement frames and [converts source and placement lengths](step_relationship_si_units.md)
+to millimetres. Unsupported
 assembly transformations reject. Trimmed and periodic NURBS topology is not
 covered by this mesh-import interface.
 

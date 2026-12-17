@@ -684,13 +684,18 @@ function _step_face_parts(entities,fe,curvekinds,caller)
     return rings,surf,sense,straight
 end
 
+# The vector follows the traversal and has magnitude twice the projected
+# area. Work near the wire to retain small features far from the origin.
 function _newell_normal(ring::AbstractVector{<:NTuple{3}})
     nx=ny=nz=0.0; n=length(ring)
-    for i in 1:n
-        p=ring[i]; q=ring[i==n ? 1 : i+1]
-        nx+=(p[2]-q[2])*(p[3]+q[3])
-        ny+=(p[3]-q[3])*(p[1]+q[1])
-        nz+=(p[1]-q[1])*(p[2]+q[2])
+    n<3 && return (nx,ny,nz)
+    origin=first(ring)
+    p=_brep_vsub(ring[2],origin)
+    for i in 3:n
+        q=_brep_vsub(ring[i],origin)
+        x,y,z=_brep_vcross(p,q)
+        nx+=x; ny+=y; nz+=z
+        p=q
     end
     return (nx,ny,nz)
 end
@@ -2393,19 +2398,17 @@ function _dedup_ring_nodes(rings,caller)
     return nodes,irings
 end
 
-function _fan_signed_volume(ring,nodes)
-    p0=nodes[ring[1]]; s=0.0
-    for i in 2:length(ring)-1
-        s+=_brep_vdot(_brep_vcross(p0,nodes[ring[i]]),nodes[ring[i+1]])
-    end
-    return s/6
+function _fan_signed_volume(ring,nodes,origin)
+    area_vector=_newell_normal(view(nodes,ring))
+    return _brep_vdot(_brep_vsub(nodes[first(ring)],origin),area_vector)/6
 end
 
 function _signed_area2(xs,ys)
     s=0.0; n=length(xs)
-    for i in 1:n
-        j=i==n ? 1 : i+1
-        s+=xs[i]*ys[j]-xs[j]*ys[i]
+    n<3 && return s
+    x0=first(xs); y0=first(ys)
+    for i in 2:n-1
+        s+=(xs[i]-x0)*(ys[i+1]-y0)-(xs[i+1]-x0)*(ys[i]-y0)
     end
     return s/2
 end
@@ -2415,7 +2418,7 @@ end
 # when the stored ring was clockwise so they match the ring's 3-D orientation.
 function _ear_clip!(tris,ring,nodes,caller)
     n=length(ring)
-    nv=_newell_normal_idx(ring,nodes)
+    nv=_newell_normal(view(nodes,ring))
     (all(isfinite,nv) && _brep_vdot(nv,nv)>0) || throw(ArgumentError(
         "$caller: face polygon is degenerate (zero or non-finite area)"))
     ax=abs(nv[1]); ay=abs(nv[2]); az=abs(nv[3])
@@ -2442,17 +2445,6 @@ function _ear_clip!(tris,ring,nodes,caller)
     a,b,c=ring[W[1]],ring[W[2]],ring[W[3]]
     rev ? push!(tris,(a,c,b)) : push!(tris,(a,b,c))
     return tris
-end
-
-function _newell_normal_idx(ring,nodes)
-    nx=ny=nz=0.0; n=length(ring)
-    for i in 1:n
-        p=nodes[ring[i]]; q=nodes[ring[i==n ? 1 : i+1]]
-        nx+=(p[2]-q[2])*(p[3]+q[3])
-        ny+=(p[3]-q[3])*(p[1]+q[1])
-        nz+=(p[1]-q[1])*(p[2]+q[2])
-    end
-    return (nx,ny,nz)
 end
 
 # convex=true: find a convex ear (emits a triangle); convex=false: find a
@@ -2523,7 +2515,7 @@ function _polyhedral_surface(rings,roles,caller)
     end
     comp=fill(0,nfaces)
     ncomp=_brep_assign_components!(comp,face_edges,edge_faces,nfaces)
-    scale=max(_poly_scale(nodes),1.0)
+    scale=_poly_scale(nodes)
     vtol=1e-12*scale*scale*scale
     total=0.0
     for c in 1:ncomp
@@ -2531,8 +2523,10 @@ function _polyhedral_surface(rings,roles,caller)
         role=roles[members[1]]
         all(f->roles[f]==role,members) || throw(ArgumentError(
             "$caller: shell component $c mixes outer and void faces"))
-        V=sum(_fan_signed_volume(irings[f],nodes) for f in members)
-        abs(V)>vtol || throw(ArgumentError(
+        # Every face in a closed component must use the same origin.
+        origin=nodes[first(irings[first(members)])]
+        V=sum(_fan_signed_volume(irings[f],nodes,origin) for f in members)
+        isfinite(V) && abs(V)>vtol || throw(ArgumentError(
             "$caller: polyhedral shell component $c has zero volume"))
         if (role>0)==(V<0)
             for f in members

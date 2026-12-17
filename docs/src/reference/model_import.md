@@ -6,7 +6,7 @@ Otherwise it adds a model and keeps the earlier models and their views.
 Use [`API.merge`](model_merge.md) to add data to the current model.
 
 ```julia
-using Tessella
+using Tessella: API
 API.initialize()
 try
     API.open("model.msh")

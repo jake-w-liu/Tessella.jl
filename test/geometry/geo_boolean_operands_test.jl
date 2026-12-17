@@ -368,6 +368,27 @@ end
     end
 end
 
+@testset "orthogonal terminals can be imprinted without a tool sheet" begin
+    ex=_execute_geo_source("""
+        SetFactory("OpenCASCADE");
+        Box(1)={0,0,0,1,1,1};
+        Point(50)={0,0.25,0};
+        Point(51)={0,0.75,1};
+        BooleanFragments{Volume{1};Delete;}{Point{50,51};Delete;}
+        Line(100)={50,51};
+        port[]=Surface In BoundingBox{-1e-5,-1e-5,-1e-5,1e-5,1.00001,1.00001};
+        Curve{100} In Surface{port[0]};
+        """)
+    @test isempty(ex.errors)
+    @test length(ex.model.volumes)==1
+    @test ex.model.curves[100]==(50,51)
+    for p in (50,51)
+        @test count(ab->p in ab,values(ex.model.curves))==3
+    end
+    face=Int(only(ex.lists["port"]))
+    @test (1,100) in ex.model.embeds[(2,face)]
+end
+
 @testset "coaxial square bore retains both annular end faces" begin
     # A 1 mm absolute probe on the end face of a 2.5 mm tube crosses
     # the outer wall and lands inside the bore.

@@ -5,9 +5,10 @@ can consume one strictly interior embedded Point. The shell must contain at
 least one quadrangle so generation uses the Tet4/Pyramid5 hybrid constructor.
 
 After declaring the Region geometry, create and embed the Point through the
-public API:
+public API.
 
 ```julia
+using Tessella: API
 API.model.add_point(0.25, 0.3, 0.4; tag=9, meshSize=1.0)
 API.mesh.embed(0, [9], 3, 1)
 API.mesh.generate(3)

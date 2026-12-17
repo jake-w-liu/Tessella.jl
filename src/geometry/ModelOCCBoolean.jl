@@ -782,19 +782,15 @@ end
 
 # Newell normal (unnormalized) + sample centroid of a scratch wire's 3D
 # traversal. The face's natural normal is the wire's winding normal —
-# `_brep_wire_pts`/`_brep_wire_newell` share the traversal sampling; the
+# `_brep_wire_pts` and the BRep area vector follow the same traversal. The
 # engine's fitted `axis` can disagree with it.
 function _model_occ_boolean_wire_normal(sm::GeoModel,loop_tag::Int)
     pts=_brep_wire_pts(sm,loop_tag)
-    n=(0.0,0.0,0.0);c=(0.0,0.0,0.0)
-    for i in eachindex(pts)
-        p=pts[i];q=pts[mod1(i+1,length(pts))]
+    c=(0.0,0.0,0.0)
+    for p in pts
         c=c.+p
-        n=(n[1]+(p[2]-q[2])*(p[3]+q[3]),
-           n[2]+(p[3]-q[3])*(p[1]+q[1]),
-           n[3]+(p[1]-q[1])*(p[2]+q[2]))
     end
-    return n,c./length(pts)
+    return BRep._newell_normal(pts),c./length(pts)
 end
 
 # 3-D sample points of a scratch wire's traversal, dense along curved edges:
@@ -830,7 +826,7 @@ end
 # inside-inside on both offset sides.
 function _model_occ_boolean_face_probe_cands(sm::GeoModel,stag::Int,caller)
     loops=sm.surfaces[stag]
-    nw,_=_model_occ_boolean_wire_normal(sm,loops[1])
+    nw,cw=_model_occ_boolean_wire_normal(sm,loops[1])
     L=sqrt(_dot3(nw,nw))
     L==0.0 && throw(ErrorException(
         "$caller: degenerate wire on Surface[$stag] " *
@@ -841,13 +837,16 @@ function _model_occ_boolean_face_probe_cands(sm::GeoModel,stag::Int,caller)
     outer=_model_occ_boolean_wire_pts(sm,loops[1])
     ox=[p[pr[1]] for p in outer];oy=[p[pr[2]] for p in outer]
     oidx=collect(1:length(outer))
+    wpts=copy(outer)
+    holes=map(loops[2:end]) do lp
+        h=_model_occ_boolean_wire_pts(sm,lp)
+        append!(wpts,h)
+        ([p[pr[1]] for p in h],[p[pr[2]] for p in h],collect(1:length(h)))
+    end
     function inside(q)
         _point_in_polygon(q[pr[1]],q[pr[2]],ox,oy,oidx) || return false
-        for lp in loops[2:end]
-            h=_model_occ_boolean_wire_pts(sm,lp)
-            _point_in_polygon(q[pr[1]],q[pr[2]],
-                [p[pr[1]] for p in h],[p[pr[2]] for p in h],
-                collect(1:length(h))) && return false
+        for (hx,hy,indices) in holes
+            _point_in_polygon(q[pr[1]],q[pr[2]],hx,hy,indices) && return false
         end
         return true
     end
@@ -863,7 +862,6 @@ function _model_occ_boolean_face_probe_cands(sm::GeoModel,stag::Int,caller)
             inside(cand) && push!(cands,cand)
         end
     end
-    _,cw=_model_occ_boolean_wire_normal(sm,loops[1])
     inside(cw) && push!(cands,cw)
     # chord midpoints across the outer wire reach the middle of the face
     no=length(outer)
@@ -878,10 +876,6 @@ function _model_occ_boolean_face_probe_cands(sm::GeoModel,stag::Int,caller)
     # neighbouring face's trim on its ray, where a STEP edge lies off its
     # pcurve (component8.step cut by a plane oriented the cut face into
     # both pieces)
-    wpts=copy(outer)
-    for lp in loops[2:end]
-        append!(wpts,_model_occ_boolean_wire_pts(sm,lp))
-    end
     clear=Vector{Float64}(undef,length(cands))
     for (k,c) in enumerate(cands)
         d=Inf
@@ -892,6 +886,20 @@ function _model_occ_boolean_face_probe_cands(sm::GeoModel,stag::Int,caller)
     end
     cands=cands[sortperm(clear;rev=true)]
     return cands,n
+end
+
+# Reprojection as a circle is exact only for orthonormal, coplanar
+# frames. Keep the supplied trace for skew or scaled imported geometry.
+function _model_occ_boolean_rim_trace(g,eg)
+    for frame in (g,eg)
+        abs(_b3dot(frame.X,frame.X)-1)<=1e-12 &&
+        abs(_b3dot(frame.Y,frame.Y)-1)<=1e-12 &&
+        abs(_b3dot(frame.X,frame.Y))<=1e-12 || return nothing
+    end
+    n=_b3cross(g.X,g.Y)
+    abs(_b3dot(n,eg.X))<=1e-12 && abs(_b3dot(n,eg.Y))<=1e-12 &&
+        abs(_b3dot(n,_b3(eg.center,g.center)))<=_BREP_TOL || return nothing
+    return _brep_pc_circ_on_plane(g,eg.center,_b3cross(eg.X,eg.Y),eg.X,eg.r)
 end
 
 function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
@@ -948,12 +956,22 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
             eid=_model_occ_boolean_edge!(pub,ct,caller)
             entry=_model_occ_boolean_shift_pc(pub,ct,
                 _model_occ_boolean_pc_entry(pc))
+            if get(g,:occ,nothing)===:plane
+                edge=haskey(pub.staged,eid) ? pub.staged[eid] : pub.kernel.shapes[eid]
+                eg=edge.geometry.geometry
+                # A coincident rim can be retained from the opposite
+                # operand with a different start angle or direction.
+                # Reconstruct the trace in the published edge's frame.
+                if get(eg,:occ,nothing)===:circle && entry.rev===nothing &&
+                        hasproperty(first(_brep_pc_unneg(entry.fwd)),:circ2d)
+                    exact=_model_occ_boolean_rim_trace(g,eg)
+                    exact===nothing || (entry=(fwd=exact,rev=nothing))
+                end
+            end
             if linear
                 # The scratch face's UV box predates the final line ranges.
                 # A linear trace has its extrema at the first and last of
                 # FillBndBox's 20 samples. Keep the separate multiply and add.
-                edge=haskey(pub.staged,eid) ? pub.staged[eid] : pub.kernel.shapes[eid]
-                eg=edge.geometry.geometry
                 if eg.occ===:line
                     # Project the retained line itself. Its constant
                     # coordinate can differ from the rounded scratch edge.
@@ -1031,8 +1049,12 @@ function _model_occ_boolean_face_rev(pub::_ModelOCCBooleanPub,stag::Int,
     cands,n=_model_occ_boolean_face_probe_cands(pub.sm,stag,caller)
     saw_in=false
     for c in cands
+        previous=0.0
         for scale in (1e-6,1e-7,1e-8)
-            ε=scale*diag
+            # Keep the probe outside the classifier boundary band.
+            ε=max(scale*diag,8*_BREP_TOL)
+            ε==previous && break
+            previous=ε
             pin=pout=nothing
             try pin=_brep_point_in_solid(sv,c.+ε.*n,_BREP_TOL,caller)
             catch
@@ -1426,7 +1448,9 @@ function _model_occ_boolean_sanity(kernel,op,omass,nobj,out_ids,img_ids,
         push!(rmass,vol(id))
     end
     all(isfinite,rmass) || return nothing
-    scale=max(1.0,maximum(abs,omass;init=0.0))
+    # A unit-volume floor makes every operand in a small assembly
+    # look like the entire union. Scale mass and length separately.
+    scale=max(floatmin(Float64),maximum(abs,omass;init=0.0))
     tol=1e-6*scale
     M=sum(rmass;init=0.0)
     ok=if op===:union
@@ -1451,7 +1475,7 @@ function _model_occ_boolean_sanity(kernel,op,omass,nobj,out_ids,img_ids,
     # a fuse (an intersection) as large (small) as one operand alone needs
     # every other operand inside (around) it: one operand's box must hold
     # the other's
-    btol=1e-7*scale
+    btol=1e-7*cbrt(scale)
     inbox(a,b)=a!==nothing && b!==nothing &&
         all(a[k]>=b[k]-btol && a[k+3]<=b[k+3]+btol for k in 1:3)
     if ok && length(obounds)==length(omass) &&
@@ -1683,6 +1707,7 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
     coinc=NTuple{4,Int}[]
     sections=NamedTuple[]
     touched=falses(N)
+    trim_cache=IdDict()
     for i in 1:N, j in i+1:N
         sheets=!isvol[i] && !isvol[j]
         for (fi,fI) in enumerate(reps[i].faces),
@@ -1697,7 +1722,7 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
             # on each face there, while cut returns the object whole and
             # intersect's bare curve filters out below minDim
             sheets && (op===:difference || op===:intersection) && continue
-            _brep_faces_apart(reps[i],fI,reps[j],fJ) && continue
+            _brep_faces_apart(reps[i],fI,reps[j],fJ,trim_cache) && continue
             for s in _brep_face_sections(fI,fJ,caller)
                 spansI=_brep_trim_section(reps[i],fI,s.pcA,s.closed,tol;
                                           scrv=s.curve)

@@ -32,6 +32,36 @@
     @test_throws ArgumentError gridap_model(periodic_strip(0.;explicit=true))
 end
 
+@testset "Three periodic edges do not identify a tetrahedral face" begin
+    # Each base edge has a partner, but the two base interiors are distinct.
+    # Merging the bases would also tie two extra order-2 H(curl) face DOFs.
+    x = Float64[0 1 0 0 3 4 3 3; 0 0 1 0 0 0 1 0; 0 0 0 1 0 0 0 1]
+    tets = ElementBlock(4,[1 5; 2 6; 3 7; 4 8],[10,10])
+    bases = ElementBlock(2,[1 5; 2 6; 3 7],[21,22])
+    edges = ElementBlock(1,[1 2 1 5 6 5; 2 3 3 6 7 7])
+    names = Dict((2,21)=>"master",(2,22)=>"slave",(3,10)=>"bulk")
+    links = [MixedPeriodicLink(1,i+3,i,[a+4,b+4],[a,b])
+             for (i,(a,b)) in enumerate(((1,2),(2,3),(1,3)))]
+    pair(maps) = MixedMesh(x,[tets,bases,edges]; periodic_links=maps,
+        elementary_entities=[[1,2],[1,2],collect(1:6)],physical_names=names)
+    @test_throws "merge distinct faces" gridap_model(pair(links))
+    @test_throws "merge distinct faces" gridap_model(pair([
+        MixedPeriodicLink(1,4,1,[5,6,7],[1,2,3])]))
+    separated = gridap_model(pair(links); identify_periodic=false)
+    surface = MixedPeriodicLink(2,2,1,[5,6,7],[1,2,3])
+    identified = gridap_model(pair([links; surface]))
+    for (model,nfaces,ndofs) in ((separated,8,40),(identified,7,32))
+        @test G.num_faces(G.get_grid_topology(model),2) == nfaces
+        labels = G.get_face_labeling(model)
+        master = G.get_face_mask(labels,"master",2)
+        slave = G.get_face_mask(labels,"slave",2)
+        @test count(master) == count(slave) == 1
+        @test (master == slave) == (model === identified)
+        space = TestFESpace(model,ReferenceFE(nedelec,Float64,1);conformity=:Hcurl)
+        @test num_free_dofs(space) == ndofs
+    end
+end
+
 @testset "Periodic cubic face interior" begin
     a = lagrange_nodes(29)
     b = a[[2,1,3],:]
