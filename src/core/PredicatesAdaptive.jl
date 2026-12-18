@@ -109,21 +109,9 @@ _AdaptiveScratch() = _AdaptiveScratch(
     Vector{Float64}(undef, 4), Vector{Float64}(undef, 8), Vector{Float64}(undef, 12),
     Vector{Float64}(undef, 16))
 
-const _ADAPTIVE_SCRATCH = Vector{_AdaptiveScratch}()
-const _ADAPTIVE_SCRATCH_LOCK = ReentrantLock()
+const _ADAPTIVE_SCRATCH = _ThreadSlots{_AdaptiveScratch}(_AdaptiveScratch)
 
-@inline function _adaptive_scratch()
-    tid = Threads.threadid()
-    scratch = _ADAPTIVE_SCRATCH
-    if tid > length(scratch)
-        lock(_ADAPTIVE_SCRATCH_LOCK) do
-            while length(scratch) < tid
-                push!(scratch, _AdaptiveScratch())
-            end
-        end
-    end
-    @inbounds return scratch[tid]
-end
+@inline _adaptive_scratch() = _thread_slot(_ADAPTIVE_SCRATCH)
 
 # h = e * b with zero elimination; returns the component count.
 function _scale_expansion_zeroelim!(elen::Int, e::Vector{Float64}, b::Float64,
@@ -600,21 +588,9 @@ const _EXP_T1 = 41; const _EXP_T2 = 42; const _EXP_T3 = 43; const _EXP_T4 = 44
 _ExpansionPool() = _ExpansionPool([Vector{Float64}(undef, 64) for _ in 1:_EXP_SLOTS],
                                   zeros(Int, _EXP_SLOTS))
 
-const _EXPANSION_POOLS = Vector{_ExpansionPool}()
-const _EXPANSION_POOLS_LOCK = ReentrantLock()
+const _EXPANSION_POOLS = _ThreadSlots{_ExpansionPool}(_ExpansionPool)
 
-@inline function _expansion_pool()
-    tid = Threads.threadid()
-    pools = _EXPANSION_POOLS
-    if tid > length(pools)
-        lock(_EXPANSION_POOLS_LOCK) do
-            while length(pools) < tid
-                push!(pools, _ExpansionPool())
-            end
-        end
-    end
-    @inbounds return pools[tid]
-end
+@inline _expansion_pool() = _thread_slot(_EXPANSION_POOLS)
 
 @inline function _xcap!(P::_ExpansionPool, s::Int, n::Int)
     @inbounds v = P.v[s]
