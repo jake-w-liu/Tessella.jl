@@ -402,8 +402,9 @@ end
 
 @testset "occ.fuse — coincident curved carriers classify same-domain" begin
     # Coincident curved carriers are a same-domain contact, not a Boolean
-    # section — every identical pair throws a named same-domain rejection
-    # instead of fabricating a section or welding fake geometry. Distinct
+    # section — every identical pair but coaxial cylinders (imprinted like
+    # coplanar faces) throws a named same-domain rejection instead of
+    # fabricating a section or welding fake geometry. Distinct
     # coaxial/concentric carriers of one family keep their real semantics:
     # nested spheres fuse silently and different-slope coaxial cones cut a
     # genuine section circle. Identical tori trip the pre-existing operand
@@ -424,13 +425,17 @@ end
     A.initialize()
     try
         occ=A.model.occ
-        # equal coaxial cylinders — different extents, one carrier
+        # equal coaxial cylinders — different extents, one carrier: the
+        # lateral faces imprint each other and the fuse glues them into one
+        # face, like OCC (Gmsh 4.15.2: 2 points, 3 curves, 3 surfaces)
         occ.add_cylinder(0.0,0.0,-1.0,0.0,0.0,3.0,0.5)
         occ.add_cylinder(0.0,0.0,0.0,0.0,0.0,2.0,0.5)
         occ.synchronize()
-        err=_errtext(()->occ.fuse([(3,1)],[(3,2)]))
-        @test occursin("coaxial cylinders",err)
-        @test occursin("same-domain",err)
+        out,_=occ.fuse([(3,1)],[(3,2)])
+        occ.synchronize()
+        @test length(out)==1
+        @test occ.get_mass(3,only(out)[2])≈0.75π rtol=1e-12
+        @test Tuple(length(A.model.get_entities(d)) for d in 0:2)==(2,3,3)
     finally
         A.finalize()
     end
