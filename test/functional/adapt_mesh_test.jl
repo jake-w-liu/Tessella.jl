@@ -383,3 +383,202 @@ end
         @test all(get(final_cells,k,0)==v for (k,v) in old_cells if k[1]==15)
     end
 end
+
+# A narrow stretched band is approached by bisection and metric edge flips.
+# Bisection alone cascaded needles across the band: 90,576 triangles with
+# quality 5e-16 and 1,846 rejected splits for this input (Gmsh's BAMG: 84
+# to 130 triangles). The bounds below leave room for the flip schedule.
+@testset "AdaptMesh resolves a narrow anisotropic band" begin
+    function square(command)
+        mktempdir() do dir
+            path=joinpath(dir,"band.geo")
+            write(path,replace(_ADAPT_SQUARE_GEO,"0.45"=>"0.1")*command)
+            return Tessella.execute_geo(path)
+        end
+    end
+    function qualities(m)
+        map(eachcol(m.tris)) do (a,b,c)
+            pa,pb,pc=(m.coords[:,i] for i in (a,b,c))
+            u,v=pb-pa,pc-pa
+            area=abs(u[1]*v[2]-u[2]*v[1])/2
+            4sqrt(3)*area/(sum(abs2,u)+sum(abs2,v)+sum(abs2,pc-pb))
+        end
+    end
+    r=square("AdaptMesh {1} {1} {{0.05,0.005,0.25}} {3,0};\n")
+    @test isempty(r.errors) && isempty(r.warnings)
+    m=r.mesh
+    @test Tessella.validate(m).ok
+    @test size(m.tris,2)<2000
+    @test minimum(qualities(m))>1e-3
+    x,y=@view(m.coords[1,:]),@view(m.coords[2,:])
+    @test sum(eachcol(m.tris)) do (a,b,c)
+        abs((x[b]-x[a])*(y[c]-y[a])-(y[b]-y[a])*(x[c]-x[a]))/2
+    end≈1
+    # The band is resolved. A unit metric length bounds the extent of each
+    # edge normal to the plane by the largest normal size along it.
+    h(d)=d>=0.05 ? 0.25 : 0.005+0.245*d/0.05
+    @test all(eachcol(m.tris)) do (a,b,c)
+        all(abs(x[i]-x[j])<=h(max(abs(x[i]-0.5),abs(x[j]-0.5)))*(1+1e-6)
+            for (i,j) in ((a,b),(b,c),(c,a)))
+    end
+    @test _adapt_physical_tags(r.model.meshing.mesh_authority.mesh)[(2,1)]==Int32[23]
+end
+
+# Flips never cross an embedded Curve. Rating candidates by lengths
+# integrated edge by edge once flipped a band triangle into a sliver whose
+# apex was a rounded midpoint; eight of its splits were then rejected.
+@testset "AdaptMesh flips keep embedded curves resolvable" begin
+    r=mktempdir() do dir
+        path=joinpath(dir,"embedded.geo")
+        embedded="""
+            Point(10)={0.25,0.25,0,0.1}; Point(11)={0.75,0.75,0,0.1};
+            Line(10)={10,11}; Line{10} In Surface{1};
+            Physical Curve(7)={10};
+            Mesh 2;
+            """
+        write(path,replace(_ADAPT_SQUARE_GEO,"0.45"=>"0.1","Mesh 2;"=>embedded)*
+            "AdaptMesh {1} {1} {{0.2,0.02,0.25}} {3,0};\n")
+        Tessella.execute_geo(path)
+    end
+    @test isempty(r.errors) && isempty(r.warnings)
+    m=r.mesh
+    @test Tessella.validate(m).ok
+    wire=m.segs[:,m.seg_tag.==10]
+    @test size(wire,2)>=4
+    @test all(i->m.coords[1,i]==m.coords[2,i],wire)
+    @test sum(c->hypot(m.coords[:,c[1]]-m.coords[:,c[2]]...),eachcol(wire))≈sqrt(0.5)
+    @test _adapt_physical_tags(r.model.meshing.mesh_authority.mesh)[(1,10)]==Int32[7]
+end
+
+# Levelset metrics depend on relative position only. Translate the mesh and
+# every levelset and compare the metric at corresponding points.
+@testset "AdaptMesh levelset metrics are translation invariant" begin
+    geo=Tessella.GeoExec
+    base=nothing
+    for offset in (0.0,1.0,100.0)
+        ct=Tessella.IO._GeoNumericContext()
+        o=offset
+        geo._geo_exec_levelset!("Levelset Plane(1) = {1,0,0,$(-0.5-o)};",ct)
+        geo._geo_exec_levelset!("Levelset MathEval(2) = \"(x-$o)*(x-$o)+2*(y-$o)*(y-$o)\";",ct)
+        geo._geo_exec_levelset!("Levelset Sphere(3) = {{$(0.5+o),$(0.5+o),0},0.4};",ct)
+        mesh=Tessella.Mesh([0. 1 1 0; 0 0 1 1; 0 0 0 0].+[o,o,0];tris=Int32[1 1;2 3;3 4])
+        values=Float64[]
+        for (t,id,p) in ((1,1,[0.5,0.1,0.5]),(2,2,[48.0,0.01,1.0]),(3,3,[0.5,0.1,0.5,6.0]),
+                         (4,3,[0.5,0.1,0.5,12.0,0.25]),(5,1,[0.5,0.1,0.5]),(6,1,[0.5,0.1,0.5]))
+            f=geo._adapt_levelset_field(mesh,ct,[t],[id],[p],"test")
+            for (x,y) in ((0.25,0.5),(0.75,0.3),(0.9,0.6))
+                g=Tessella.metric_at(f,x+o,y+o,0.0)
+                append!(values,(g.m11,g.m22,g.m12))
+            end
+        end
+        if base===nothing
+            base=values
+        else
+            @test values≈base rtol=1e-4
+        end
+    end
+end
+
+const _ADAPT_ALL_GEO="""
+Point(1)={0,0,0,0.2};Point(2)={1,0,0,0.2};
+Point(3)={1,1,0,0.2};Point(4)={0,1,0,0.2};
+Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};
+Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+Physical Curve("bottom",17)={1}; Physical Surface("plate",23)={1};
+Mesh.Algorithm=6;
+Mesh 2;
+"""
+
+# Gmsh 4.15.2 regenerates every dimension from CAD with BAMG/MMG under the
+# metric, then restores its options and renumbers. Tessella uses its native
+# metric algorithm 7 in both dimensions. Compare invariants, not elements.
+@testset "AdaptMesh meshAll regenerates the CAD mesh" begin
+    function run(body)
+        mktempdir() do dir
+            path=joinpath(dir,"all.geo")
+            write(path,_ADAPT_ALL_GEO*body)
+            return Tessella.execute_geo(path)
+        end
+    end
+    before=run("")
+    plane="Levelset Plane(1) = {1,0,0,-0.5};\n"
+    r=run(plane*"AdaptMesh {6} {1} {{0.2,0.04,0.2}} {2,1};\nalgo=Mesh.Algorithm;\n" *
+          "lcp=Mesh.MeshSizeFromPoints;\n")
+    @test isempty(r.errors) && isempty(r.warnings)
+    m=r.mesh
+    @test Tessella.validate(m).ok
+    @test r.values["algo"]==6 && r.values["lcp"]==1
+    x,y=@view(m.coords[1,:]),@view(m.coords[2,:])
+    @test sum(eachcol(m.tris)) do (a,b,c)
+        abs((x[b]-x[a])*(y[c]-y[a])-(y[b]-y[a])*(x[c]-x[a]))/2
+    end≈1
+    # The boundary curves were remeshed under the metric as well: the
+    # bottom curve has more nodes near x = 0.5 than the coarse input.
+    bottom(m)=sort!(m.coords[1,m.coords[2,:].==0])
+    @test length(bottom(m))>length(bottom(before.mesh))
+    @test minimum(diff(bottom(m)))<0.06
+    @test maximum(diff(bottom(m)))>0.1
+    @test size(m.tris,2)>size(before.mesh.tris,2)
+    phys=_adapt_physical_tags(r.model.meshing.mesh_authority.mesh)
+    @test phys[(1,1)]==Int32[17] && phys[(2,1)]==Int32[23]
+    nodes,cells=_adapt_identities(r)
+    @test sort!(collect(values(nodes)))==UInt64.(1:size(m.coords,2))
+    # A failed regeneration restores the previous mesh and options.
+    bad=run("Levelset MathEval(4) = \"sqrt(x-0.05)\";\n" *
+            "AdaptMesh {6} {4} {{0.2,0.04,0.2}} {1,1};\nalgo=Mesh.Algorithm;\n")
+    @test !isempty(bad.errors)
+    @test bad.values["algo"]==6
+    @test bad.mesh.coords==before.mesh.coords && bad.mesh.tris==before.mesh.tris
+    @test bad.model.meshing.mesh_authority.carrier===bad.mesh
+    @test _adapt_identities(bad)==_adapt_identities(before)
+    if Base.JLOptions().compile_enabled==1
+        cube=Tessella.execute_geo(_adapt_write_geo(
+            "Levelset Plane(1) = {1,0,0,-0.5};\nAdaptMesh {6} {1} {{0.3,0.25,0.6}} {1,1};\n"))
+        @test isempty(cube.errors) && isempty(cube.warnings)
+        @test Tessella.validate(cube.mesh).ok
+        @test sum(t->Tessella.Mesh3D._adapt_signed_volume(cube.mesh.coords,t),
+                  eachcol(cube.mesh.tets))≈1
+        @test _adapt_physical_tags(cube.model.meshing.mesh_authority.mesh)[(3,1)]==Int32[20]
+        @test _adapt_physical_tags(cube.model.meshing.mesh_authority.mesh)[(2,1)]==Int32[10]
+        # The Tessella form with the background sizing Field regenerates too.
+        legacy=Tessella.execute_geo(_adapt_write_geo("AdaptMesh {1} {} {{}} {1,1};\n"))
+        @test isempty(legacy.errors) && isempty(legacy.warnings)
+        @test Tessella.validate(legacy.mesh).ok
+        @test sum(t->Tessella.Mesh3D._adapt_signed_volume(legacy.mesh.coords,t),
+                  eachcol(legacy.mesh.tets))≈1
+    end
+end
+
+# Metric algorithm 7 certifies each boundary Curve cell against the tensor
+# background. With a size slope of 0.8 the curve grader needed more than two
+# tightenings; additive 2% steps stalled at a metric length of 1.0012 after
+# eight attempts and the surface producer then threw.
+@testset "Metric surfaces resolve steep tensor gradients on curves" begin
+    f="1/(0.04+0.8*Fabs(x-0.5))^2"
+    r=mktempdir() do dir
+        path=joinpath(dir,"steep.geo")
+        write(path,"""
+            Point(1)={0,0,0,0.2};Point(2)={1,0,0,0.2};Point(3)={1,1,0,0.2};Point(4)={0,1,0,0.2};
+            Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};
+            Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+            Field[1]=MathEvalAniso;Field[1].M11="$f";Field[1].M22="$f";Field[1].M33="1";
+            Field[1].M12="0";Field[1].M13="0";Field[1].M23="0";
+            Background Field=1;Mesh.Algorithm=7;
+            Mesh 2;
+            """)
+        Tessella.execute_geo(path)
+    end
+    @test isempty(r.errors)
+    m=r.mesh
+    @test Tessella.validate(m).ok
+    # Each bottom cell has unit metric length at most, so its extent is
+    # bounded by the largest size along it.
+    bottom=sort!(m.coords[1,m.coords[2,:].==0])
+    h(x)=0.04+0.8*abs(x-0.5)
+    @test all(i->bottom[i+1]-bottom[i]<=max(h(bottom[i]),h(bottom[i+1]))*(1+1e-9),
+              1:length(bottom)-1)
+    x,y=@view(m.coords[1,:]),@view(m.coords[2,:])
+    @test sum(eachcol(m.tris)) do (a,b,c)
+        abs((x[b]-x[a])*(y[c]-y[a])-(y[b]-y[a])*(x[c]-x[a]))/2
+    end≈1
+end

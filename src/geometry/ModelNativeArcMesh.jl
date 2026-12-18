@@ -227,7 +227,7 @@ function _model_native_curve_grade_with_geometry(m::GeoModel,curve::Int,
             if worst<=1.0
                 done=true
             else
-                scale=max(scale*1.02,worst*worst)
+                scale*=max(worst*worst,1.05)
                 runopts=_mesh1d_options_with_inner_field(options,
                     _model_curve_tightened_grading(inner,cert_fields,scale))
             end

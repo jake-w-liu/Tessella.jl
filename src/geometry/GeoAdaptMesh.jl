@@ -1,6 +1,7 @@
 # Levelset declarations live in the execution context. In particular, signed
 # scalar data cannot pass through the positive-size checks of a Field.
 using ..SizeField: AbstractAnisoField, Metric3, parse_matheval, eval_matheval,
+                   isotropic_metric,
                    matheval_field_tags, _sym3_eigh, _metric_from_raw_axes,
                    intersection_conserve_mostaniso
 import ..SizeField: metric_at
@@ -138,8 +139,8 @@ function _geo_exec_adapt_mesh_stmt!(m::GeoModel,rest::AbstractString,
                 "$caller: unknown levelset $tag"))
         end
     end
+    dim=isempty(m.volumes) ? 2 : 3
     if context.mesh===nothing
-        dim=isempty(m.volumes) ? 2 : 3
         _geo_sync_physical_view_if_changed!(m,context)
         context.mesh,context.mesh_node_owner=_geo_mesh_model(m,dim,context)
     end
@@ -147,17 +148,94 @@ function _geo_exec_adapt_mesh_stmt!(m::GeoModel,rest::AbstractString,
     mesh isa Mesh && (!isempty(mesh.tets) || !isempty(mesh.tris)) ||
         throw(ArgumentError("$caller: expected a triangle or tetrahedron mesh"))
     isempty(context.mesh_parts) && throw(ArgumentError("$caller: mesh has no classification"))
-    field=if legacy
+    build_field=function (mesh)
+        legacy || return _adapt_levelset_field(mesh,context,techniques,tags,params,caller)
         f=_geo_adapt_field(m,context,isempty(tags) ? nothing : first(tags),caller)
         p=isempty(params) ? Float64[] : first(params)
-        isempty(p) ? f : BoundedSize(f;size_min=p[1],size_max=length(p)==2 ? p[2] : 1e22)
-    else
-        _adapt_levelset_field(mesh,context,techniques,tags,params,caller)
+        return isempty(p) ? f : BoundedSize(f;size_min=p[1],size_max=length(p)==2 ? p[2] : 1e22)
     end
-    tail[2]==0 || _geo_msg_warn!(context,
-        "AdaptMesh: meshAll requests complete regeneration. Adapting the current " *
-        "simplices and their coincident boundaries only.")
-    return _geo_exec_adapt_mesh!(m,context,caller,field,niter<=0 ? 10 : niter)
+    # Regeneration runs the metric producers, which certify boundary curves
+    # against a tensor field. Present a scalar sizing Field as its isotropic
+    # metric there.
+    tail[2]==0 || return _geo_exec_adapt_mesh_all!(m,context,caller,dim,niter,
+        mesh->(f=build_field(mesh);f isa AbstractAnisoField ? f : _AdaptIsotropic(f)))
+    return _geo_exec_adapt_mesh!(m,context,caller,build_field(mesh),niter<=0 ? 10 : niter)
+end
+
+struct _AdaptIsotropic{F<:AbstractSizeField} <: AbstractAnisoField
+    size::F
+end
+metric_at(f::_AdaptIsotropic,x,y,z)=isotropic_metric(field_value(f.size,x,y,z))
+metric_at(f::_AdaptIsotropic,x,y,z,entity::Tuple{T,U}) where {T<:Integer,U<:Integer}=
+    isotropic_metric(field_value(f.size,x,y,z,entity))
+
+@inline _adapt_shallow(x)=x isa Union{AbstractDict,AbstractVector,AbstractSet} ? copy(x) : x
+
+function _adapt_detach!(m::GeoModel)
+    meshing=Model.ModelMeshingAttributes()
+    for name in fieldnames(Model.ModelMeshingAttributes)
+        setfield!(meshing,name,_adapt_shallow(getfield(m.meshing,name)))
+    end
+    m.meshing=meshing
+    m.curve_params=copy(m.curve_params)
+    return m
+end
+
+# `GModel::adaptMesh` with `meshAll`: each pass builds the metric on the
+# current mesh, installs it as the only background field and regenerates
+# every dimension from the CAD model with the metric surface and volume
+# algorithms (7), integration precision 1e-4 and no point sizes. It stops
+# after `niter` passes, or after more than three when the element count
+# changes by less than one percent. All options are restored afterwards.
+# A failed pass restores the mesh, its identities and options in full.
+function _geo_exec_adapt_mesh_all!(m::GeoModel,context::_GeoNumericContext,caller,
+                                   dim::Int,iterations::Int,build_field)
+    isempty(m.discrete) || throw(ArgumentError(
+        "$caller: meshAll regenerates from CAD and cannot remesh discrete entities. " *
+        "Use meshAll = 0 to adapt their current simplices"))
+    # Publication replaces the model fields. Detach the containers that
+    # de-meshing empties in place so a failure can restore every reference.
+    original=Any[getfield(m,name) for name in fieldnames(GeoModel)]
+    _adapt_detach!(m)
+    saved=Dict{Symbol,Any}(name=>getfield(context,name) for name in
+        (:mesh,:mesh_node_owner,:mesh_parts,:mesh_part_rows,:mesh_geometry_parts,
+         :mesh_node_parametric,:mesh_node_max,:mesh_element_max,
+         :native_element_lookup_receipt))
+    context.mesh_part_rows=copy(context.mesh_part_rows)
+    context.mesh_parts=copy(context.mesh_parts)
+    context.mesh_node_parametric=copy(context.mesh_node_parametric)
+    options=copy(context.option_numbers)
+    try
+        previous=0
+        for pass in 1:max(iterations,1)
+            field=build_field(context.mesh)
+            for (name,value) in (("LcIntegrationPrecision",1e-4),("Algorithm",7.0),
+                                 ("Algorithm3D",7.0),("MeshSizeFromPoints",0.0))
+                context.option_numbers[("Mesh",0,name)]=value
+            end
+            _geo_delete_meshes!(m,context)
+            Base.ScopedValues.with(_GEO_ADAPT_BACKGROUND=>field) do
+                context.mesh,context.mesh_node_owner=_geo_mesh_model(m,dim,context)
+            end
+            mesh=context.mesh
+            count=mesh isa Mesh ? size(mesh.segs,2)+size(mesh.tris,2)+size(mesh.tets,2) :
+                  nnodes(mesh)
+            pass>3 && abs(count-previous)<0.01*previous && break
+            previous=count
+        end
+    catch
+        for (name,value) in zip(fieldnames(GeoModel),original)
+            setfield!(m,name,value)
+        end
+        for (name,value) in saved
+            setfield!(context,name,value)
+        end
+        rethrow()
+    finally
+        empty!(context.option_numbers)
+        merge!(context.option_numbers,options)
+    end
+    return nothing
 end
 
 # Metric tensors use the packed (xx, yy, zz, xy, xz, yz) ordering throughout.
