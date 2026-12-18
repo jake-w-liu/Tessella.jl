@@ -63,6 +63,9 @@ const _SHARD_WEIGHTS = Dict(
     "geometry/geo_background_mesh_view_test.jl" => 11.0,
     "interfaces/api_native_lookup_test.jl" => 9.0,
     "functional/brep_assembly_smoke.jl" => 9.0,
+    # Estimated: about 270 s each compiled at -O0, mostly first-call compilation.
+    "meshing/frontal_volume_test.jl" => 150.0,
+    "meshing/metric_volume_test.jl" => 150.0,
 )
 
 # The files of part `k` of `n`: longest first onto the lightest part, so the
@@ -131,6 +134,9 @@ const _COMPILED_REGRESSIONS = (
     "geometry/occ_loft_circle_sections_test.jl",
     "interfaces/api_occ_boolean_crossed_cylinders_test.jl",
     "geometry/model_boolean_swept_tube_test.jl",
+    "meshing/frontal_volume_test.jl",
+    "meshing/metric_volume_test.jl",
+    "interfaces/api_mesh_lifecycle_test.jl",
 )
 
 function _run_functional_files(paths)
@@ -434,6 +440,9 @@ end
         "interfaces/api_occ_revolve_spline_test.jl",
         "interfaces/api_occ_boolean_crossed_cylinders_test.jl",
         "geometry/model_boolean_swept_tube_test.jl",
+        "meshing/frontal_volume_test.jl",
+        "meshing/metric_volume_test.jl",
+        "interfaces/api_mesh_lifecycle_test.jl",
         "geometry/metric_area_sign_test.jl",
         "interfaces/api_occ_boolean_tangent_sphere_test.jl",
         "interfaces/api_occ_transform_owned_vertex_test.jl",
