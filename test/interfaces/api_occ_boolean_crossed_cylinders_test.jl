@@ -116,6 +116,52 @@ end
     @test Tessella.BRep._newell_normal([p.+1e9 for p in reverse(rect)])==(0.,0.,-12.)
 end
 
+# At an offset of 100 the branch of a tee touches the body along lines
+# and at points whose position is known to one rounding of 100.3-100.
+# The chord through such a contact is the square root of that rounding.
+@testset "Contacts within the rounding of an offset" begin
+    M=Tessella.Model
+    o=100.0;r=0.3
+    # The rounded position lies just inside the body.
+    x=prevfloat(o+r)-o
+    @test 0<r-x<1e-13
+    rim=((0.0,0.0),(1.0,0.0),r)
+    # A line touching the base rim of the branch: one double root.
+    touch=M._brep_ix_lin_circ(((x,-1.0),(0.0,1.0)),rim,0.0,2π,1e-9;
+                              ptol=M._brep_position_tol((c=(o,o,o),),rim))
+    @test length(touch)==2 && touch[1]==touch[2]
+    # A resolvable chord, 1e-11 deep, keeps both ends.
+    cross=M._brep_ix_lin_circ(((r-1e-11,-1.0),(0.0,1.0)),rim,0.0,2π,1e-9;
+                              ptol=M._brep_position_tol((c=(o,o,o),),rim))
+    @test length(cross)==2 && cross[2]<cross[1]
+    # The branch seam is tangent to the body cylinder at its base.
+    body=(occ=:cylinder,center=(o,o-3r,o),axis=(0.0,1.0,0.0),radius=r)
+    ts=M._brep_line_surface(body,(kind=:line,o=(prevfloat(o+r),o,o),
+                                  d=(0.0,0.0,1.0)))
+    @test length(ts)==2 && ts[1]==ts[2] && abs(ts[1])<=1e-12
+    ts=M._brep_line_surface(body,(kind=:line,o=(o+r-1e-6,o,o),d=(0.0,0.0,1.0)))
+    @test length(ts)==2 && ts[1]≈-ts[2] && ts[1]>1e-4
+    # The two section ellipses of the tee lie on both cylinders. They
+    # cross at the two points where the cylinders touch, not wherever
+    # rounding changes the sign of a level field.
+    a=(0.0,1.0,0.0);b=(0.0,0.0,1.0)
+    function ellipse(sg)
+        X=M._b3unit(M._b3add(a,M._b3mul(b,sg)))
+        n=M._b3unit(M._b3(a,M._b3mul(b,sg)))
+        (kind=:ellipse,c=(o,o,o),n=n,x=X,y=M._b3cross(n,X),rx=r*sqrt(2),ry=r)
+    end
+    ts=M._brep_ellipse_plane_params(ellipse(1.0),ellipse(-1.0))
+    @test length(ts)==2
+    e=ellipse(1.0)
+    at(t)=M._b3add(e.c,M._b3add(M._b3mul(e.x,e.rx*cos(t)),M._b3mul(e.y,e.ry*sin(t))))
+    points=sort(at.(ts))
+    @test all(isapprox.(points[1],(o-r,o,o);atol=1e-13))
+    @test all(isapprox.(points[2],(o+r,o,o);atol=1e-13))
+    # A plane that touches the ellipse meets it once.
+    top=merge(e,(c=M._b3add(e.c,M._b3mul(e.y,e.ry)),n=e.y))
+    @test length(M._brep_ellipse_plane_params(e,top))==1
+end
+
 @testset "A shared circular rim follows the retained edge frame" begin
     M=Tessella.Model
     X=(1.,0.,0.);Y=(0.,1.,0.);Z=(0.,0.,1.)
@@ -160,23 +206,56 @@ end
         end
         # The two sections must not inherit a tolerance proportional to
         # their distance from the origin. The common cap is bisected.
-        for offset in (0.0,1.0)
+        # Away from the origin the two section ellipses once cut each other
+        # at every rounding sign change of a level field that vanishes on
+        # both (a vertex every few degrees, then "duplicate forward
+        # pcurve"), and the branch's base cap, tangent to the body at two
+        # points, left a rounding-sized chord as a stray section edge.
+        @testset "translated tee r=$r offset=$offset reversed=$reversed" for
+                r in (0.3,3e-4,3e-5,3e-6), offset in (0.0,1.0,13.37,100.0),
+                reversed in (false,true)
             A.initialize()
             try
                 A.option("General.Terminal",0)
                 occ=A.model.occ
-                r=3e-5
                 a=occ.add_cylinder(offset,offset-3r,offset,0,6r,0,r)
                 b=occ.add_cylinder(offset,offset,offset,0,0,3r,r)
-                result,_=occ.fuse([(3,a)],[(3,b)])
+                objects,tools=reversed ? ([(3,b)],[(3,a)]) : ([(3,a)],[(3,b)])
+                result,images=occ.fuse(objects,tools)
+                # Gmsh 4.15.2 returns the same images and 7/10/5/1 entities.
+                @test result==[(3,1)]
+                @test images==(reversed ? [Tuple{Int,Int}[],[(3,1)]] :
+                                          [[(3,1)],Tuple{Int,Int}[]])
+                occ.synchronize()
+                @test Tuple(length(occ.get_entities(d)) for d in 0:3)==(7,10,5,1)
                 expected=(9π-8/3)*r^3
-                @test occ.get_mass(only(result)...)≈expected rtol=5e-7
-                center=occ.get_center_of_mass(only(result)...)
-                @test center[1]≈offset atol=1e-10
-                @test center[2]≈offset atol=1e-10
+                @test occ.get_mass(3,1)≈expected rtol=5e-7
+                center=occ.get_center_of_mass(3,1)
+                # Relative to the radius, or the rounding of the offset.
+                ctol=max(1e-9*r,16eps(offset))
+                @test center[1]≈offset atol=ctol
+                @test center[2]≈offset atol=ctol
                 # The upper half has first moment
                 # ∫₋ᵣʳ (r²-x²)^(3/2) dx = 3πr⁴/8 about the base.
-                @test center[3]≈offset+(4.5π-3π/8)*r^4/expected atol=1e-10
+                @test center[3]≈offset+(4.5π-3π/8)*r^4/expected atol=ctol
+            finally
+                A.finalize()
+            end
+        end
+        # A traced section must not be fitted to a tolerance proportional
+        # to its distance from the origin: at an offset of 100 this ball
+        # lost 1.5e-5 of its volume. Its part outside the 0.3 cylinder is
+        # ∫ (π s² - lens(0.3,s,0.25)) dz with s² = 0.1² - z², integrated to
+        # 30 digits.
+        for offset in (0.0,1.0,100.0)
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                occ=A.model.occ
+                wall=occ.add_cylinder(offset,offset,offset,0,0,1,0.3)
+                ball=occ.add_sphere(offset+0.25,offset,offset+0.5,0.1)
+                result,_=occ.fuse([(3,wall)],[(3,ball)])
+                @test occ.get_mass(only(result)...)≈0.28348235080967839 rtol=2e-6
             finally
                 A.finalize()
             end

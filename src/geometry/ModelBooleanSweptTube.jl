@@ -175,8 +175,10 @@ function _tube_section(c,r,B,Y,h,i,bend,first)
     # On the cylinder the inner half ellipse is (u,v)=(q+π/2,h+d cos q).
     # Use the same cubic Hermite pcurve format as all fitted sections;
     # the cosine interpolation error is bounded by |d| * step^4 / 384.
+    # Hold it to 1e-10 of the radius: an absolute 1e-10 cost a 30 μm
+    # elbow 1e-7 of its volume.
     d=first ? -bend.offset : bend.offset
-    n=clamp(ceil(Int,π*(abs(d)/(384e-10*max(1.0,r)))^0.25),4,2048)
+    n=clamp(ceil(Int,π*(abs(d)/(384e-10*r))^0.25),4,2048)
     ts=collect(range(lo,lo+π;length=n+1))
     pc=(spl2d=_hermite_bspline_2d(ts,[(q+π/2,h+d*cos(q)) for q in ts],
                                     [(1.0,-d*sin(q)) for q in ts]),)
@@ -220,7 +222,12 @@ function _brep_tube_faces(P,r,segments,balls)
         angle<π-1e-12 || return nothing
         σ=copysign(1.0,_b3dot(frames[i],b))
         B=_b3mul(_b3unit(b),σ)
-        if _b3dist(B,frames[i])<1e-12
+        # Bends in one plane keep one frame. Coordinates given to ten
+        # digits tilt the bend normals of a planar wire by 1e-9 (6e-10
+        # rejected such a wire), too little for a ring of arcs between
+        # the two frames. Holding the frame changes the rims by that
+        # relative amount.
+        if _b3dist(B,frames[i])<1e-8
             B=frames[i]
         end
         frames[i]=B
