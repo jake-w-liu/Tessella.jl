@@ -150,6 +150,9 @@ function cgns_groups(base,zone,total)
         bcs = zone[key]
         for name in children(bcs,"BC_t")
             bc = bcs[name]
+            # A data set without BCData only restates the boundary type.
+            any(set -> !isempty(children(bc[set],"BCData_t")),children(bc,"BCDataSet_t")) &&
+                invalid("CGNS boundary data sets are unsupported")
             haskey(bc,"GridLocation") && chars(bc["GridLocation"]) in
                 ("CellCenter","FaceCenter","EdgeCenter") ||
                 invalid("CGNS supports element-centered boundary groups only")
@@ -187,6 +190,10 @@ function read_cgns(f)
     chars(child(zone,"ZoneType_t"))=="Unstructured" || invalid("Expected unstructured CGNS")
     isempty(children(zone,"ZoneGridConnectivity_t")) || invalid("CGNS zone links are unsupported")
     isempty(children(zone,"FlowSolution_t")) || invalid("CGNS flow solutions are unsupported")
+    # Fields, named subregions and grid motion would be lost on import.
+    for label in ("DiscreteData_t","ZoneSubRegion_t","ArbitraryGridMotion_t","RigidGridMotion_t")
+        isempty(children(zone,label)) || invalid("CGNS $(chop(label;tail=2)) is unsupported")
+    end
     n,count,bnd = numbers(zone," data",Integer,3)
     0<n<=INDEX_MAX && 0<count<=INDEX_MAX && 0<=bnd<=n || invalid("Invalid CGNS zone size")
     grid = child(zone,"GridCoordinates_t")
