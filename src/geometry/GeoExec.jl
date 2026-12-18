@@ -2132,9 +2132,17 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
         "execute_geo: Boolean$opname is not implemented"))
     # A captured Boolean result requires the upstream ordered image list.
     # The orthogonal arrangement numbers fresh entities for spatial selection.
-    if standalone && op===:fragments && operands.objects.delete && operands.tools.delete &&
-            any(e->e[1]<2,operands.tools.dimtags) &&
-            isempty(context.fields)
+    # Points and curves otherwise reach the BREP kernel, which may reject
+    # them. Its failure then also reports why this arrangement was declined.
+    declined=nothing
+    if op===:fragments && any(e->e[1]<2,operands.tools.dimtags)
+        declined=!standalone ? "a captured result list is not available" :
+            !(operands.objects.delete && operands.tools.delete) ?
+                "both operands need the Delete flag" :
+            !(context.fields===nothing || isempty(context.fields)) ?
+                "define mesh size Fields after the fragment" : nothing
+    end
+    if op===:fragments && declined===nothing && any(e->e[1]<2,operands.tools.dimtags)
         plan=try
             Base.inferencebarrier(_geo_orthogonal_fragments)(
                 m,operands.objects.dimtags,operands.tools.dimtags)
@@ -2143,7 +2151,8 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
             _geo_occ_fail!(context,err,"Could not apply boolean operator")
             return Float64[]
         end
-        if plan!==nothing
+        plan isa AbstractString && (declined=plan)
+        if plan isa GeoModel
             _geo_occ_prepare_kernel!(plan,allocator_state)
             for name in fieldnames(GeoModel)
                 setfield!(m,name,getfield(plan,name))
@@ -2153,8 +2162,12 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
             return Float64[]
         end
     end
+    failures=context.msg_error_count
     out=Base.inferencebarrier(_geo_boolean_apply!)(m,op,operands.objects,operands.tools;
         context=context,allocator_state=allocator_state,caller=caller)
+    declined===nothing || context.msg_error_count==failures || _geo_msg_error!(context,
+        "$caller: points and curves split solids natively only in a standalone " *
+        "statement over closed orthogonal shells; here $declined")
     context.geo_changed=true
     # `VectorOfPairs2ListOfShapes` flattens outDimTags to the tag list — the
     # term's value carries tags only, dims dropped like upstream.
@@ -8222,22 +8235,7 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         empty!(context.option_colors)
         return 0
     elseif name=="Meshes"
-        cleared_authority=Base.inferencebarrier(Model._model_mesh_cleared_authority)(m.meshing.mesh_authority)
-        # `GModel::deleteMesh` — drops the mid-file mesh and its ownership.
-        context.mesh=nothing
-        context.mesh_node_owner=empty(context.mesh_node_owner)
-        context.mesh_parts=empty(context.mesh_parts)
-        context.mesh_geometry_parts=nothing
-        Base.inferencebarrier(_geo_forget_mesh_products!)(m,context)
-        m.meshing.mesh_authority=cleared_authority
-        context.native_element_lookup_receipt=nothing
-        empty!(m.curve_params);empty!(m.meshing.attached)
-        for record in values(m.discrete)
-            empty!(record.node_tags);record.node_coords=zeros(3,0)
-            record.node_params=zeros(0,0)
-            empty!(record.element_types);empty!(record.element_tags);empty!(record.element_nodes)
-            empty!(record.aux_params)
-        end
+        Base.inferencebarrier(_geo_delete_meshes!)(m,context)
         return nothing
     elseif name=="Struct"
         # `gmsh_yynamespaces.clear()` — every struct definition across all
@@ -10664,9 +10662,16 @@ end
 # must not wrap it in `_gmsh_background`. `FieldManager::getBackgroundField`
 # returning an undeclared id only fails when the field is queried — mirror
 # that laziness by erroring at build time (the first use is the query).
+const _GEO_ADAPT_BACKGROUND=Base.ScopedValues.ScopedValue{Any}(nothing)
+
 function _geo_mesh_background_field(m::GeoModel,
                                     context::_GeoNumericContext,
                                     caller::AbstractString)
+    # `AdaptMesh` with a nonzero `meshAll` installs its metric as the only
+    # background field while it regenerates the mesh (upstream resets the
+    # field manager first). The override is scoped to that generation.
+    override=_GEO_ADAPT_BACKGROUND[]
+    override===nothing || return override
     tag=context.background_field
     tag<=0 && return nothing
     fields=context.fields
@@ -11510,6 +11515,28 @@ function _geo_rebind_product_coordinates!(m,context)
             authority=Model._model_mesh_with_producer_rows(authority,previous.producer_rows)
         end
         m.meshing.mesh_authority=authority
+    end
+    return nothing
+end
+
+# `GModel::deleteMesh` — drops the mid-file mesh and its ownership. Shared
+# by `Delete Meshes` and the complete regeneration of `AdaptMesh` with a
+# nonzero `meshAll`, which de-meshes every entity before generating again.
+function _geo_delete_meshes!(m,context)
+    cleared_authority=Base.inferencebarrier(Model._model_mesh_cleared_authority)(m.meshing.mesh_authority)
+    context.mesh=nothing
+    context.mesh_node_owner=empty(context.mesh_node_owner)
+    context.mesh_parts=empty(context.mesh_parts)
+    context.mesh_geometry_parts=nothing
+    _geo_forget_mesh_products!(m,context)
+    m.meshing.mesh_authority=cleared_authority
+    context.native_element_lookup_receipt=nothing
+    empty!(m.curve_params);empty!(m.meshing.attached)
+    for record in values(m.discrete)
+        empty!(record.node_tags);record.node_coords=zeros(3,0)
+        record.node_params=zeros(0,0)
+        empty!(record.element_types);empty!(record.element_tags);empty!(record.element_nodes)
+        empty!(record.aux_params)
     end
     return nothing
 end

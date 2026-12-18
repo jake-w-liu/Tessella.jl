@@ -326,38 +326,46 @@ end
 function _geo_orthogonal_fragments(m,objects,tools)
     # All solids and their topology must be accounted for. Leave partially
     # selected models, classified meshes and other geometry to the BREP path.
-    all(e->first(e)==3,objects) && all(e->0<=first(e)<=2,tools) || return nothing
-    allunique(objects) && allunique(tools) || return nothing
+    # A declined arrangement returns the reason, for a precise diagnostic.
+    all(e->first(e)==3,objects) && all(e->0<=first(e)<=2,tools) ||
+        return "the objects must be volumes and the tools points, curves or surfaces"
+    allunique(objects) && allunique(tools) || return "an operand lists an entity twice"
+    m.meshing.mesh_authority===nothing || return "the model is already meshed"
     isempty(m.physical) && isempty(m.embeds) && isempty(m.discrete) &&
         isempty(m.periodic) && isempty(m.entity_names) && isempty(m.entity_colors) &&
-        isempty(m.entity_visibility) && m.meshing.mesh_authority===nothing || return nothing
+        isempty(m.entity_visibility) || return "physical groups, embedded entities, " *
+        "periodicity, discrete entities and entity attributes must be applied afterwards"
     for key in (:transfinite_curves,:transfinite_surfaces,:transfinite_volumes,
                 :recombine,:extrude,:smoothing,:reverse,:algorithm,:size_at_params,
                 :size_from_boundary,:compounds,:outward_orientation,:orientation_stl,
                 :orientation_geo_reverse,:degenerated,:quad_tri,:point_bl)
-        isempty(getproperty(m.meshing,key)) || return nothing
+        isempty(getproperty(m.meshing,key)) ||
+            return "mesh constraints must be applied afterwards"
     end
     solids=last.(objects)
-    Set(solids)==keys(m.volumes) || return nothing
+    Set(solids)==keys(m.volumes) || return "every volume of the model must be an object"
     sheets=Int[t for (d,t) in tools if d==2]
     curves=Int[t for (d,t) in tools if d==1]
     points=Int[t for (d,t) in tools if d==0]
-    all(p->haskey(m.points,p) && p>0,points) || return nothing
-    length(curves)<=512 || return nothing
+    all(p->haskey(m.points,p) && p>0,points) || return "a tool point does not exist"
+    length(curves)<=512 || return "there are $(length(curves)) tool curves; the limit is 512"
     faces=Set(sheets)
     for v in solids, l in m.volumes[v]
         shell=m.surface_loops[l]
         Model._validate_surface_loop(m,shell,"BooleanFragments")
         union!(faces,abs.(shell))
     end
-    faces==keys(m.surfaces) || return nothing
+    faces==keys(m.surfaces) ||
+        return "every surface must bound an object volume or be a tool sheet"
     edges=Set(curves)
     for f in faces, l in m.surfaces[f], c in m.loops[l]
         push!(edges,abs(c))
     end
-    edges==keys(m.curves) || return nothing
-    all(t->Model._curve_type(m,t)===:line,edges) || return nothing
-    union(Set(points),Set(Iterators.flatten(values(m.curves))))==keys(m.points) || return nothing
+    edges==keys(m.curves) || return "every curve must bound a face or be a tool curve"
+    all(t->Model._curve_type(m,t)===:line,edges) ||
+        return "curves must be straight lines; arcs and splines need the BREP kernel"
+    union(Set(points),Set(Iterators.flatten(values(m.curves))))==keys(m.points) ||
+        return "every point must be a curve endpoint or a tool point"
     coords=ntuple(3) do d
         axis=sort!([x[d] for x in values(m.points)])
         keep=Float64[]
@@ -368,16 +376,20 @@ function _geo_orthogonal_fragments(m,objects,tools)
         keep
     end
     dims=length.(coords).-1
-    all(>(0),dims) && maximum(dims)<=256 && prod(dims)<=100000 || return nothing
-    prod(dims)*(length(edges)+length(faces)+length(solids))<=10_000_000 || return nothing
+    all(>(0),dims) || return "the solids have no extent along an axis"
+    maximum(dims)<=256 && prod(dims)<=100000 || return "the coordinates form " *
+        "$(join(dims,"×")) intervals; the limits are 256 per axis and 100,000 cells"
+    prod(dims)*(length(edges)+length(faces)+length(solids))<=10_000_000 ||
+        return "the arrangement exceeds the work limit of 10,000,000 cell-entity checks"
     xyz=Dict(k=>ntuple(d->searchsortedlast(coords[d],v[d]),3) for (k,v) in m.points)
-    all(p->count(d->xyz[p[1]][d]!=xyz[p[2]][d],1:3)==1,values(m.curves)) || return nothing
+    all(p->count(d->xyz[p[1]][d]!=xyz[p[2]][d],1:3)==1,values(m.curves)) ||
+        return "every curve must be parallel to a coordinate axis"
     panels=_ortho_panels(m,xyz)
-    panels===nothing && return nothing
+    panels===nothing && return "every surface must be a plane polygon normal to an axis"
     result=_ortho_regions(dims,m,panels,solids,sheets)
-    result===nothing && return nothing
+    result===nothing && return "every solid must have faces normal to the x axis"
     labels,n,walls=result
-    n>0 || return nothing
+    n>0 || return "the solids enclose no volume"
     lines=[(xyz[a],xyz[b]) for t in curves for (a,b) in (m.curves[t],)]
     return _ortho_model(m,coords,xyz,labels,n,walls,lines,points)
 end
