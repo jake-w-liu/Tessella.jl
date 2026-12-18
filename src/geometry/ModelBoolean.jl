@@ -2039,20 +2039,24 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
     maximum(abs,F)<=ztol && throw(ArgumentError(
         "$caller: coincident surfaces (same-domain) are not yet supported"))
     # model scale for the 3-D residual (Newton target): control-pole
-    # bound on tensor patches, sampled-lift bound on analytic charts
-    mscale=1.0
+    # bound on tensor patches, sampled-lift bound on analytic charts. It
+    # is the half extent of those points, not their distance from the
+    # origin: a 0.1 ball through a cylinder wall lost 1.5e-5 of its volume
+    # at an offset of 100. Rounding of the coordinates bounds it below.
+    lo3=(Inf,Inf,Inf);hi3=(-Inf,-Inf,-Inf)
     if isT
         for c in ts.patch.surface.controls
-            mscale=max(mscale,abs(c[1]),abs(c[2]),abs(c[3]))
+            q=(c[1],c[2],c[3]);lo3=min.(lo3,q);hi3=max.(hi3,q)
         end
     else
         su=max(1,div(length(us),8));sv=max(1,div(length(vs),8))
         for i in 1:su:length(us), j in 1:sv:length(vs)
             p=_brep_surface_eval(ts,us[i],vs[j])
-            mscale=max(mscale,abs(p[1]),abs(p[2]),abs(p[3]))
+            lo3=min.(lo3,p);hi3=max.(hi3,p)
         end
     end
-    ftol=1e-9*mscale
+    mscale=max(1.0,maximum(hi3.-lo3)/2)
+    ftol=max(1e-9*mscale,64eps(max(maximum(abs,lo3),maximum(abs,hi3))))
     # canonicalize unwrapped-chart seeds into the window before Newton —
     # a seed past the seam clamps to the domain boundary and loses the
     # level entirely (the field is periodic, the box clamp is not)
@@ -2065,7 +2069,7 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
     comps=_brep_msq_trace(ts,fld2,refine,us,vs,F,ztol,ftol,caller;
                           uper=uper,vper=vper)
     out=NamedTuple[]
-    tolfit=1e-7*mscale
+    tolfit=100ftol
     for (verts,closed) in comps
         length(verts)<2 && continue
         res=_brep_fit_section_pcs(ts,sgB,fld2,refine,grd,verts,closed,
@@ -2892,9 +2896,11 @@ function _brep_pc_intersect(sec_pc,edge_pc,et0,et1,tol;
     out=if hasproperty(sec_pc,:lin2d) && hasproperty(edge_pc,:lin2d)
         _brep_ix_lin_lin(sec_pc.lin2d,edge_pc.lin2d,et0,et1,tol;pu=pu,pv=pv)
     elseif hasproperty(sec_pc,:lin2d) && hasproperty(edge_pc,:circ2d)
-        _brep_ix_lin_circ(sec_pc.lin2d,edge_pc.circ2d,et0,et1,tol)
+        _brep_ix_lin_circ(sec_pc.lin2d,edge_pc.circ2d,et0,et1,tol;
+                          ptol=_brep_position_tol(edge_crv,edge_pc.circ2d))
     elseif hasproperty(sec_pc,:circ2d) && hasproperty(edge_pc,:lin2d)
-        _brep_ix_circ_lin(sec_pc.circ2d,edge_pc.lin2d,et0,et1,tol)
+        _brep_ix_circ_lin(sec_pc.circ2d,edge_pc.lin2d,et0,et1,tol;
+                          ptol=_brep_position_tol(sec_crv,sec_pc.circ2d))
     elseif hasproperty(sec_pc,:circ2d) && hasproperty(edge_pc,:circ2d)
         _brep_ix_circ_circ(sec_pc.circ2d,edge_pc.circ2d,et0,et1,tol)
     elseif hasproperty(edge_pc,:lin2d)
@@ -3032,7 +3038,27 @@ function _brep_ix_sec_lin(sec_pc,el,et0,et1,tol;pu=0.0,pv=0.0)
 end
 
 # params on the LINE where it meets the arc.
-function _brep_ix_lin_circ(sl,ec,et0,et1,tol)
+# Rounding of the 3-D positions behind a circle's chart trace: its
+# centre's magnitude, not its radius, sets the absolute error.
+function _brep_position_tol(crv,circ)
+    scale=max(abs(circ[1][1]),abs(circ[1][2]),abs(circ[3]))
+    if crv!==nothing && hasproperty(crv,:c)
+        scale=max(scale,maximum(abs,crv.c))
+    end
+    return 16eps(scale)
+end
+
+# A line meets a circle in the chord of half-length h, at the depth
+# (sagitta) h^2/(r+sqrt(r^2-h^2)) inside it. Near tangency h is the square
+# root of the positional rounding: a line tangent to a radius-0.3 circle
+# at an offset of 100 cut a spurious 8e-8 chord. A sagitta within the
+# rounding `ptol` of the positions is one tangent contact.
+function _brep_tangent_disc(disc,A,r,ptol)
+    h2=disc/(4A)
+    return h2<=ptol*(r+sqrt(max(0.0,r*r-h2))) ? 0.0 : disc
+end
+
+function _brep_ix_lin_circ(sl,ec,et0,et1,tol;ptol=0.0)
     so,sd=sl;c,x,r=ec
     rel=(so[1]-c[1],so[2]-c[2])
     a=sd[1]*x[1]+sd[2]*x[2]
@@ -3043,6 +3069,7 @@ function _brep_ix_lin_circ(sl,ec,et0,et1,tol)
     A<tol && return Float64[]
     disc=B*B-4A*C
     disc<0 && return Float64[]
+    disc=_brep_tangent_disc(disc,A,r,ptol)
     out=Float64[];sq=sqrt(max(0.0,disc))
     lo,hi=minmax(et0,et1)
     for t in ((-B+sq)/(2A),(-B-sq)/(2A))
@@ -3056,7 +3083,7 @@ function _brep_ix_lin_circ(sl,ec,et0,et1,tol)
 end
 
 # params on the CIRCLE (section) where it meets the line segment.
-function _brep_ix_circ_lin(sc,el,et0,et1,tol)
+function _brep_ix_circ_lin(sc,el,et0,et1,tol;ptol=0.0)
     c,x,r=sc;eo,ed=el
     rel=(eo[1]-c[1],eo[2]-c[2])
     a=ed[1]*x[1]+ed[2]*x[2]
@@ -3067,6 +3094,7 @@ function _brep_ix_circ_lin(sc,el,et0,et1,tol)
     A<tol && return Float64[]
     disc=B*B-4A*C
     disc<0 && return Float64[]
+    disc=_brep_tangent_disc(disc,A,r,ptol)
     out=Float64[];sq=sqrt(max(0.0,disc))
     lo,hi=minmax(et0,et1)
     for s in ((-B+sq)/(2A),(-B-sq)/(2A))
@@ -3765,7 +3793,9 @@ function _brep_curve_grid(crv,lo,hi;subs::Int=8)
     return ts
 end
 
-# line × surface → curve params (unclamped).
+# line × surface → curve params (unclamped). A line tangent to a cylinder
+# or sphere within the rounding of the positions is one double root: the
+# branch of a translated tee has its seam tangent to the body there.
 function _brep_line_surface(sg,curve)
     o,d=curve.o,curve.d
     if sg.occ===:plane
@@ -3787,6 +3817,8 @@ function _brep_line_surface(sg,curve)
         abs(A)<_BREP_TOL && return Float64[]
         disc=B*B-4A*C
         disc<0 && return Float64[]
+        sg.occ===:cylinder && (disc=_brep_tangent_disc(disc,A,sg.radius,
+            16eps(max(maximum(abs,o),maximum(abs,sg.center),sg.radius))))
         sq=sqrt(max(0.0,disc))
         return [(-B+sq)/(2A),(-B-sq)/(2A)]
     elseif sg.occ===:sphere
@@ -3794,6 +3826,8 @@ function _brep_line_surface(sg,curve)
         A=_b3dot(d,d);B=2*_b3dot(d,rel);C=_b3dot(rel,rel)-sg.radius^2
         disc=B*B-4A*C
         disc<0 && return Float64[]
+        disc=_brep_tangent_disc(disc,A,sg.radius,
+            16eps(max(maximum(abs,o),maximum(abs,sg.center),sg.radius)))
         sq=sqrt(max(0.0,disc))
         return [(-B+sq)/(2A),(-B-sq)/(2A)]
     elseif sg.occ===:torus
@@ -8276,26 +8310,47 @@ function _brep_section_crossings!(sec_cuts,sections,skip,tol;solids=nothing)
             pa=pca;pb=pcb;break
         end
         pa===nothing && continue
+        ts=_brep_ellipse_plane_params(A.curve,B.curve)
         for (lo,hi) in A.spans, (blo,bhi) in B.spans
-        ts=try
-            _brep_pc_intersect(pa,pb,blo,bhi,tol;sec_crv=A.curve,
-                               edge_crv=B.curve)
-        catch
-            Float64[]
-        end
         for t0 in ts, k in (A.closed ? (-2:2) : (0:0))
             t=t0+k*_OCC_TWO_PI
             (lo+tol<t<hi-tol) || continue
             P=_brep_curve_eval(A.curve,t)
             tb=_brep_curve_param(B.curve,P,(blo+bhi)/2)
-            (tb===nothing || _b3dist(_brep_curve_eval(B.curve,tb),P)>
-                1e-7*max(1.0,abs(P[1]),abs(P[2]),abs(P[3]))) && continue
+            # the lift nearest the middle of B's span
+            (tb!==nothing && blo-tol<=tb<=bhi+tol) || continue
+            # Both points lie in B's plane, so this is the distance within
+            # it: relative to the conics, not to their position.
+            _b3dist(_brep_curve_eval(B.curve,tb),P)<=
+                1e-7*max(A.curve.rx,A.curve.ry,B.curve.rx,B.curve.ry) || continue
             cuts=get!(Vector{Float64},sec_cuts,si)
             any(c->abs(c-t)<tol,cuts) || push!(cuts,t)
         end
         end
     end
     return nothing
+end
+
+# Parameters where the ellipse `a` meets the plane of the ellipse `b`.
+# Two sections of the same two cylinders lie on both of them. The level
+# field of either face then vanishes along the other section, and only
+# rounding decides its sign: at an offset of 100 its roots cut the
+# ellipse every few degrees. The crossing is the root of
+# α cos t + β sin t = γ instead.
+function _brep_ellipse_plane_params(a,b)
+    n=_b3unit(b.n)
+    α=a.rx*_b3dot(n,a.x)
+    β=a.ry*_b3dot(n,a.y)
+    γ=_b3dot(n,_b3(b.c,a.c))
+    amp=hypot(α,β)
+    # Rounding of the centres and frames bounds a meaningful amplitude.
+    ptol=16eps(max(maximum(abs,a.c),maximum(abs,b.c),a.rx,a.ry,b.rx,b.ry))
+    (amp>ptol && abs(γ)<=amp+ptol) || return Float64[]
+    φ=atan(β,α)
+    # A plane touching the ellipse within that rounding meets it once.
+    amp-abs(γ)<=ptol && return [γ<0 ? φ+π : φ]
+    δ=acos(clamp(γ/amp,-1.0,1.0))
+    return [φ-δ,φ+δ]
 end
 
 # The order of a split sheet face's pieces in OpenCASCADE: as its own edges

@@ -69,6 +69,51 @@ end
     end
 end
 
+# The exact volume of an open round sweep whose remote parts stay clear.
+# A bend turning by θ adds the exposed lune 2θr³/3 of its ball and loses the
+# overlap 4r³tan(θ/2)/3 of the two half cylinders that meet at the miter.
+function tube_volume(P,r)
+    dot(a,b)=sum(a.*b)
+    V=4π*r^3/3
+    for i in 1:length(P)-1
+        V+=π*r^2*sqrt(dot(P[i+1].-P[i],P[i+1].-P[i]))
+    end
+    for i in 2:length(P)-1
+        t=P[i].-P[i-1];u=P[i+1].-P[i]
+        θ=acos(clamp(dot(t,u)/sqrt(dot(t,t)*dot(u,u)),-1.0,1.0))
+        V+=2θ*r^3/3-4r^3*tan(θ/2)/3
+    end
+    return V
+end
+
+# A rotated planar zigzag with coordinates rounded to ten digits. Its bend
+# normals differ by 6e-10, too little for a ring of arcs between two
+# frames, and the sweep fell through to the general kernel, which cannot
+# fuse the tangent balls.
+const TEN_DIGIT_WIRE=[(0.0,0.0,0.0),(0.9553364891,0.2955202067,0.0),
+    (0.7293101679,1.026201857,0.6442176872),(1.616838761,1.540926558,0.8374829934),
+    (1.559277105,2.403780415,1.546122449)]
+
+@testset "Branches, loops and rounded planar wires" begin
+    solids(m)=[M._brep_extract(m,t,"tube check") for t in sort!(collect(keys(m.volumes)))]
+    @test M._brep_swept_tube(solids(tube(TEN_DIGIT_WIRE,0.1)))!==nothing
+    # Three segments meeting at one ball, and a closed square, are no
+    # open chain. They stay with the general kernel.
+    for (P,E) in (([(0.,0.,0.),(1.,0.,0.),(2.,0.,0.),(1.,1.,0.)],[(1,2),(2,3),(2,4)]),
+                  ([(0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.)],[(1,2),(2,3),(3,4),(4,1)]),
+                  ([(0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.),(0.,0.,0.)],
+                   [(1,2),(2,3),(3,4),(4,1)]))
+        m=GeoModel()
+        for (k,(i,j)) in enumerate(E)
+            add_cylinder!(m,P[i]...,(P[j].-P[i])...,0.1;tag=k)
+        end
+        for (i,p) in enumerate(P)
+            add_sphere!(m,p...,0.1;tag=length(E)+i)
+        end
+        @test M._brep_swept_tube(solids(m))===nothing
+    end
+end
+
 @testset "Tangent tube primitives share a single boundary" begin
     P=[(0.,0.,0.),(1.,0.,0.),(1.,1.,0.)]
     r=0.1
@@ -114,6 +159,39 @@ if Base.JLOptions().compile_enabled==1
         finally
             A.finalize()
         end
+    end
+
+    # The miter trace was fitted to an absolute 1e-10, which cost a 30 μm
+    # elbow 1e-7 of its volume. 30 segments and 31 balls are the most one
+    # Boolean takes.
+    @testset "Round sweeps at micro scale, rounded input and the operand bound" begin
+        zigzag(n)=[(Float64(i),Float64(isodd(i)),0.1*i) for i in 0:n]
+        for (P,r) in (([(0.,0.,0.),(3e-4,0.,0.),(3e-4,3e-4,0.)],3e-5),
+                      (TEN_DIGIT_WIRE,0.1),(zigzag(30),0.05),(zigzag(31),0.05))
+            A.initialize()
+            try
+                occ=A.model.occ
+                n=length(P)-1
+                for i in 1:n
+                    occ.add_cylinder(P[i]...,(P[i+1].-P[i])...,r;tag=i)
+                end
+                for (i,p) in enumerate(P)
+                    occ.add_sphere(p...,r;tag=n+i)
+                end
+                tools=[(3,k) for k in 2:2n+1]
+                if n>30
+                    @test_throws ArgumentError occ.fuse([(3,1)],tools)
+                else
+                    out,_=occ.fuse([(3,1)],tools)
+                    @test length(out)==1
+                    @test occ.get_mass(only(out)...)≈tube_volume(P,r) rtol=1e-9
+                end
+            finally
+                A.finalize()
+            end
+        end
+        @test tube_volume([(0.,0.,0.),(1.,0.,0.),(1.,1.,0.)],0.1)≈
+            2π*0.1^2+(5π-4)*0.1^3/3 rtol=1e-14
     end
 
     @testset "3D swept wire and sampled coaxial centre pin" begin
