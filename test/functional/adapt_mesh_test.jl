@@ -386,8 +386,9 @@ end
 
 # A narrow stretched band is approached by bisection and metric edge flips.
 # Bisection alone cascaded needles across the band: 90,576 triangles with
-# quality 5e-16 and 1,846 rejected splits for this input (Gmsh's BAMG: 84
-# to 130 triangles). The bounds below leave room for the flip schedule.
+# quality 5e-16 and 1,846 rejected splits for this input. Gmsh's BAMG gives
+# 122 triangles but leaves 13% of its edges above sqrt(2) in this metric;
+# unit-length equilateral triangles would need about 47.
 @testset "AdaptMesh resolves a narrow anisotropic band" begin
     function square(command)
         mktempdir() do dir
@@ -408,7 +409,9 @@ end
     @test isempty(r.errors) && isempty(r.warnings)
     m=r.mesh
     @test Tessella.validate(m).ok
-    @test size(m.tris,2)<2000
+    # Bisection overshoots: before the guarded coarsening after refinement,
+    # 91% of the 552 triangles' edges were below 1/sqrt(2) in the metric.
+    @test size(m.tris,2)<450
     @test minimum(qualities(m))>1e-3
     x,y=@view(m.coords[1,:]),@view(m.coords[2,:])
     @test sum(eachcol(m.tris)) do (a,b,c)
@@ -554,6 +557,26 @@ end
 # tightenings; additive 2% steps stalled at a metric length of 1.0012 after
 # eight attempts and the surface producer then threw.
 @testset "Metric surfaces resolve steep tensor gradients on curves" begin
+    # A scalar background had no curve certificate under algorithm 7 and
+    # threw the same way, already at a slope of 0.32.
+    for f in ("0.04+0.32*Fabs(x-0.5)","0.04+0.8*Fabs(x-0.5)")
+        scalar=mktempdir() do dir
+            path=joinpath(dir,"scalar.geo")
+            write(path,"""
+                Point(1)={0,0,0,0.2};Point(2)={1,0,0,0.2};Point(3)={1,1,0,0.2};Point(4)={0,1,0,0.2};
+                Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};
+                Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+                Field[1]=MathEval;Field[1].F="$f";Background Field=1;Mesh.Algorithm=7;
+                Mesh 2;
+                """)
+            Tessella.execute_geo(path)
+        end
+        @test isempty(scalar.errors) && Tessella.validate(scalar.mesh).ok
+        xs,ys=@view(scalar.mesh.coords[1,:]),@view(scalar.mesh.coords[2,:])
+        @test sum(eachcol(scalar.mesh.tris)) do (a,b,c)
+            abs((xs[b]-xs[a])*(ys[c]-ys[a])-(ys[b]-ys[a])*(xs[c]-xs[a]))/2
+        end≈1
+    end
     f="1/(0.04+0.8*Fabs(x-0.5))^2"
     r=mktempdir() do dir
         path=joinpath(dir,"steep.geo")
