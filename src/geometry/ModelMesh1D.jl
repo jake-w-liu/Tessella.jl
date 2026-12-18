@@ -123,7 +123,9 @@ function _model_curve_certificate_fields(m,curve,options,caller)
             field=_MetricIsotropicSize(_ModelAlgorithmBackgroundSize(m,2,
                 Int(face),options,nothing,caller))
             push!(fields,(Int(face),field))
-        elseif algorithm==7 && inner isa AbstractAnisoField
+        elseif algorithm==7
+            # A scalar background reaches the producer as its isotropic
+            # metric, which certifies these cells just as a tensor does.
             push!(fields,(Int(face),
                 _metric_surface_algorithm_field(m,face,options,nothing,caller)))
         end
