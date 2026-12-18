@@ -9,8 +9,8 @@ without a Gmsh, Netgen or MMG executable or library.
 | If you need to… | Use | Constraint |
 | --- | --- | --- |
 | Export solid geometry before meshing | [STEP output](reference/model_export.md) via `API.write`, GEO `Save` or CLI `-0` | One shell per volume with planar faces and straight edges. Coordinates use millimetres |
-| Adapt an existing simplicial mesh to a scalar field | [GEO `AdaptMesh`](reference/cli_controls.md) | Coplanar linear triangles or linear tetrahedra. Set `meshAll` to zero |
-| Split orthogonal solids with sheets, lines and points | [GEO `BooleanFragments`](reference/cli_controls.md) | Use a standalone operation with both `Delete` flags and select the results by location |
+| Adapt a mesh to a scalar field | [GEO `AdaptMesh`](reference/cli_controls.md) | `meshAll` zero adapts existing coplanar linear triangles or linear tetrahedra. A nonzero `meshAll` regenerates every dimension from the CAD model with algorithm 7, as Gmsh does |
+| Split orthogonal solids with sheets, lines and points | [GEO `BooleanFragments`](reference/cli_controls.md) | Use a standalone operation with both `Delete` flags and select the results by location. A declined operation reports which condition it missed |
 | Sweep a round wire along an open path | [GEO `BooleanUnion`](reference/cli_controls.md) or `model.occ.fuse` | Join equal-radius cylinders with spheres at the endpoints and bends. Leave room for each miter and avoid self-contact. |
 | Refine around an arc or a sphere | [Distance and Threshold](reference/distance_fields.md) | Approximation depends on the sampling density and surface triangulation |
 | Preserve a point or curve inside a curved patch | [OCC surface recombination](reference/occ_surface_recombination.md) | Full-quad modes 2 and 3 require a bounded nonperiodic B-spline or Bézier chart |
