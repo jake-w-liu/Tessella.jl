@@ -131,6 +131,15 @@ function write_med(f,m,owners,groups)
     end
 end
 
+# A profile selects a subset of the stored nodes or cells. Reading the
+# arrays without it would silently misplace coordinates and connectivity.
+function med_unprofiled(g)
+    pfl = attr(g,"PFL","")
+    pfl isa AbstractString && rstrip(pfl,['\0',' ']) in ("","MED_NO_PROFILE_INTERNAL") ||
+        invalid("MED profiles are unsupported")
+    return g
+end
+
 function med_count(g,name)
     ds = g[name]
     try
@@ -187,7 +196,7 @@ function read_med(f,node_groups)
     0<=mesh_dim<=dim || invalid("Invalid MED dimensions")
     length(mesh)==1 && haskey(mesh,MED_STEP) || invalid("Expected a static MED mesh")
     step = mesh[MED_STEP]
-    nodes = step["NOE"]
+    nodes = med_unprofiled(step["NOE"])
     n = med_count(nodes,"COO")
     coords = numbers(nodes,"COO",AbstractFloat,dim*n)
     xyz = zeros(3,n)
@@ -195,6 +204,7 @@ function read_med(f,node_groups)
     node_ids = haskey(nodes,"NUM") ? numbers(nodes,"NUM",Integer,n) : 1:n
     b = Builder(xyz,UInt64.(node_ids))
     families = med_families(f,name,"ELEME")
+    haskey(step,"MAI") || invalid("No elements in MED mesh")
     cells = step["MAI"]
     owner_map = Dict{Tuple{Int,Int},Int32}()
     offset = 0
@@ -204,8 +214,9 @@ function read_med(f,node_groups)
         _,code,order = MED_TYPES[msh]
         dim = E.msh_dimension(msh)
         dim<=mesh_dim || invalid("Element dimension exceeds MED mesh dimension")
-        g = cells[kind]
+        g = med_unprofiled(cells[kind])
         attr(g,"GEO",code)==code || invalid("Conflicting MED type and geometry")
+        haskey(g,"NOD") || invalid("MED $kind requires nodal connectivity")
         count = med_count(g,"NOD")
         raw = numbers(g,"NOD",Integer,count*length(order))
         conn = connectivity(raw,order,count,true)

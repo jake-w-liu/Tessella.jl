@@ -17,7 +17,9 @@ Read a single, static MED 3 or 4 unstructured mesh with nodal connectivity.
 Load HDF5.jl alongside Tessella. The result contains discrete entity owners,
 element groups and explicit node and cell numbers when present. Grouped
 nodes become point elements unless `node_groups=false`. The session API uses
-`Mesh.MedImportGroupsOfNodes` (off by default).
+`Mesh.MedImportGroupsOfNodes` (off by default). Solution fields, profiles,
+several meshes or time steps and unsupported element types raise an
+`ArgumentError` instead of being dropped.
 """
 read_med(path::AbstractString;node_groups::Bool=true)=
     _hdf_mesh_backend("MED").read_mesh(path,:med;node_groups)
@@ -34,7 +36,10 @@ write_med(path::AbstractString,mesh)=_hdf_mesh_backend("MED").write_mesh(path,me
     read_cgns(path) -> MixedMesh
 
 Read an unstructured, single-zone CGNS/HDF5 mesh with fixed-size element
-sections and Cartesian coordinates. Requires HDF5.jl.
+sections and Cartesian coordinates. Requires HDF5.jl. Several bases or zones,
+zone connectivity, flow solutions, discrete data, subregions, grid motion,
+boundary data values, vertex-located boundary conditions and mixed or
+polyhedral sections raise an `ArgumentError` instead of being dropped.
 """
 read_cgns(path::AbstractString)=_hdf_mesh_backend("CGNS").read_mesh(path,:cgns)
 
