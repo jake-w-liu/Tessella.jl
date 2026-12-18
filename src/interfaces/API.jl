@@ -808,12 +808,40 @@ mesh and restoring supported options to their defaults.
 """
 initialize()=_initialize_session(false)
 
+# The session is process-global, like Gmsh's. Each initialize or finalize
+# starts a new generation, and the task that called initialize remembers it.
+# Such a task must not keep working on a session another task has reset since:
+# its model or mesh calls would silently mix the two sessions. Tasks that never
+# called initialize (workers, servers, callbacks) use whatever session is open.
+const SESSION_GENERATION=Ref{UInt64}(0)
+const _SESSION_GENERATION_KEY=:tessella_api_session_generation
+
+function _session_generation_check_locked(caller::AbstractString)
+    # Read the task's storage without creating it on every API call.
+    storage=current_task().storage
+    owned=storage===nothing ? nothing : get(storage,_SESSION_GENERATION_KEY,nothing)
+    owned===nothing || owned==SESSION_GENERATION[] || throw(ArgumentError(
+        "$caller: the API session this task initialized was reset or finalized " *
+        "by another task; the API is one process-global session, so serialize " *
+        "sessions across tasks or call initialize() again in this task"))
+    return nothing
+end
+
+function _session_generation_advance_locked!(owner::Bool)
+    SESSION_GENERATION[]+=1
+    storage=task_local_storage()
+    owner ? (storage[_SESSION_GENERATION_KEY]=SESSION_GENERATION[]) :
+        delete!(storage,_SESSION_GENERATION_KEY)
+    return nothing
+end
+
 function _initialize_session(reuse::Bool)
     # Only a reset cancels running clients. Cancellation can wait for workers
     # that need STATE_LOCK, so it must happen outside the critical section.
     reuse || _onelab_cancel_session_runs!()
     lock(STATE_LOCK) do
         reuse && CURRENT[]!==nothing && return nothing
+        _session_generation_advance_locked!(true)
         empty!(OPTIONS);merge!(OPTIONS,DEFAULT_OPTIONS)
         _reset_native_context_locked!()
         _native_lookup_reset_locked!()
@@ -834,8 +862,10 @@ end
 
 """End the API session, discard its model and cached mesh, and restore option defaults."""
 function finalize()
+    lock(()->_session_generation_check_locked("API.finalize"),STATE_LOCK)
     _onelab_cancel_session_runs!()
     lock(STATE_LOCK) do
+        _session_generation_advance_locked!(false)
         _native_lookup_reset_locked!()
         empty!(MODEL_SLOTS)
         _slot_clear_globals_locked!()
@@ -871,6 +901,7 @@ function clear()
 end
 
 function _model_locked()
+    _session_generation_check_locked("API")
     CURRENT[]===nothing && throw(ArgumentError(
         "API: no current model; call initialize() or model.add(name) first"))
     return CURRENT[]

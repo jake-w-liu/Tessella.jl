@@ -154,4 +154,57 @@ end
     end
 end
 
+# One process-global session: a task whose session another task reset or
+# finalized gets a clear error instead of working on the other task's model.
+# Tasks that never initialized (workers, callbacks) may use the open session.
+@testset "interleaved API sessions across tasks fail clearly" begin
+    A=_MESH_LIFECYCLE_API
+    try
+        A.initialize()
+        A.option("General.Terminal",0)
+        A.model.occ.add_box(0,0,0,1,1,1)
+        other=fetch(Threads.@spawn begin
+            A.initialize()
+            A.option("General.Terminal",0)
+            A.model.occ.add_box(0,0,0,2,2,2)
+            A.model.occ.synchronize()
+            A.model.get_bounding_box(3,1)
+        end)
+        @test other[4]==2
+        stale=try A.model.occ.synchronize();nothing catch err;err end
+        @test stale isa ArgumentError && occursin("another task",sprint(showerror,stale))
+        @test_throws ArgumentError A.finalize()
+        @test fetch(Threads.@spawn A.model.get_entities(3))==[(3,1)]
+        A.initialize()
+        @test A.model.get_entities(3)==Tuple{Int,Int}[]
+        A.finalize()
+        # Each task meshes its own box. Yields interleave them even on one
+        # thread; every result is either its own box or a clear error.
+        function own_box(k)
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                A.model.occ.add_box(0,0,0,k,1,1)
+                yield()
+                A.model.occ.synchronize()
+                yield()
+                A.model.get_bounding_box(3,1)[4]
+            finally
+                A.finalize()
+            end
+        end
+        for (k,task) in enumerate([Threads.@spawn own_box(k) for k in 1:4])
+            result=try fetch(task) catch err;err end
+            if result isa Exception
+                cause=result isa TaskFailedException ? result.task.result : result
+                @test occursin("another task",sprint(showerror,cause))
+            else
+                @test result==k
+            end
+        end
+    finally
+        A.initialize();A.finalize()
+    end
+end
+
 end
