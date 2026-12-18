@@ -148,7 +148,11 @@ before size limits and conformity constraints, so actual counts can differ.
 With `meshAll = 0`, Tessella adapts coplanar triangles and tetrahedra by
 splitting long edges and collapsing short interior edges. The planar pass
 also flips edges that raise the worst metric quality of their two
-triangles, so a narrow stretched band does not fill with needles. The
+triangles, so a narrow stretched band does not fill with needles. Because
+bisection overshoots, it then collapses edges shorter than 1/√2 in the
+metric wherever every new edge stays within the target. Existing boundary
+nodes and surviving vertices keep their positions, so a planar result has
+more triangles than a remeshing that moves vertices. The
 volume pass swaps poor-quality tetrahedra but has no metric swaps, so it
 approaches a stretched band with many small tetrahedra and can leave edges
 above the target with a warning. Use `meshAll = 1` for such a band in a
