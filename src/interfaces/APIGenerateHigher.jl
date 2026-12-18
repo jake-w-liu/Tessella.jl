@@ -3227,7 +3227,11 @@ function _higher_volume_input_classification(assembly,m,mesh::Union{Mesh,MixedMe
         source==0 && continue
         owner=data.node_entities[source]
         owner in closure || throw(ArgumentError("$caller: Volume[$tag] UID $uid belongs outside its entity closure"))
-        all(axis->isequal(actual.coords[axis,source],mesh.coords[axis,row]),1:3) ||
+        # Written out: a closure over the Mesh/MixedMesh union was allocated
+        # for every boundary row.
+        (isequal(actual.coords[1,source],mesh.coords[1,row]) &&
+         isequal(actual.coords[2,source],mesh.coords[2,row]) &&
+         isequal(actual.coords[3,source],mesh.coords[3,row])) ||
             throw(ArgumentError("$caller: Volume[$tag] UID $uid changed coordinates during projection"))
         node_entities[row]=owner
         position=get(assembly.node_positions,uid,Int32(0))
@@ -4669,6 +4673,14 @@ function _higher_primal_surface_geometry(mesh)
     return Mesh(mesh.coords;tris=triangles,tri_tag=tags)
 end
 
+function _higher_referenced_rows(assembly)
+    referenced=falses(length(assembly.nodes))
+    for cell in assembly.cells,row in cell.nodes
+        referenced[row]=true
+    end
+    return referenced
+end
+
 function _higher_lower_geometry_parts(assembly,m;sort_points=false,geometry_cells=nothing,
                                        geometry_birth=nothing,discarded=nothing,
                                        high_order=nothing,native_orphan_births=nothing)
@@ -4679,12 +4691,13 @@ function _higher_lower_geometry_parts(assembly,m;sort_points=false,geometry_cell
     # mesh. `_dim01_finish!` drops unreferenced orphans of discarded
     # (remeshed) owners and old interpolation vertices — the same rule
     # filters the owner-orphan rows below once the caller supplies it.
-    referenced=nothing
-    if discarded!==nothing || high_order!==nothing || native_orphan_births!==nothing
-        referenced=falses(length(assembly.nodes))
-        for cell in assembly.cells,row in cell.nodes
-            referenced[row]=true
-        end
+    # Bound once: `survives` captures it, and a captured variable that is
+    # assigned twice lives in a `Core.Box`, which made every `referenced[row]`
+    # below a dynamic call boxing its arguments, once per cell node.
+    referenced=if discarded!==nothing || high_order!==nothing || native_orphan_births!==nothing
+        _higher_referenced_rows(assembly)
+    else
+        nothing
     end
     survives(row,node)=
         (referenced===nothing || referenced[row]) ||
@@ -4726,7 +4739,11 @@ function _higher_lower_geometry_parts(assembly,m;sort_points=false,geometry_cell
         cells=dimension==0 ? _Dim01Cell[] : curves[tag]
         segments=Matrix{Int32}(undef,2,length(cells))
         for (column,cell) in enumerate(cells)
-            segments[:,column]=Int32[local_rows[row] for row in cell.nodes]
+            nodes=cell.nodes
+            length(nodes)==2 || throw(DimensionMismatch(
+                "a Curve segment has $(length(nodes)) nodes, not 2"))
+            segments[1,column]=local_rows[nodes[1]]
+            segments[2,column]=local_rows[nodes[2]]
         end
         mesh=Mesh(coords;segs=segments,seg_tag=Int32[cell.physical for cell in cells])
         class=_higher_geometry_part_class(mesh,dimension,tag,
@@ -4879,19 +4896,27 @@ function _higher_geometry_carrier(plan,assembly,parts,dimension,caller;
     all(>(0),rows) && allunique(rows) || throw(ArgumentError(
         "$caller: produced geometry rows do not bind uniquely to actual vertices"))
     for ((_,part,_,mapping),merged_rows) in zip(parts,remaps)
-        for (position,merged_row) in enumerate(merged_rows)
-            source=assembly.nodes[mapping[position]]
-            expected=geometry_birth===nothing ? source :
-                get(geometry_birth.nodes,source.tag,source)
-            expected.owner==source.owner || (expected=source)
-            _higher_column_isequal(carrier.coords,merged_row,expected.point) ||
-                throw(ArgumentError("$caller: produced geometry lacks its explicit birth value"))
-        end
+        _higher_check_birth_values(carrier.coords,merged_rows,mapping,assembly,
+            geometry_birth,caller)
     end
     emitted=Tuple{Int,Int,Union{Mesh,MixedMesh}}[
         (class.entity[1],tag,mesh) for (tag,mesh,class,_) in parts]
     emitted_rows=Vector{Int32}[collect(Int32,mapping) for mapping in remaps]
     return carrier,rows,carrier_cells,emitted,emitted_rows
+end
+
+# A function barrier: the merge's row vectors reach `_higher_geometry_carrier`
+# untyped, and the check inlined there boxed every carrier row it read.
+function _higher_check_birth_values(coords,merged_rows,mapping,assembly,geometry_birth,caller)
+    for (position,merged_row) in enumerate(merged_rows)
+        source=assembly.nodes[mapping[position]]
+        expected=geometry_birth===nothing ? source :
+            get(geometry_birth.nodes,source.tag,source)
+        expected.owner==source.owner || (expected=source)
+        _higher_column_isequal(coords,merged_row,expected.point) ||
+            throw(ArgumentError("$caller: produced geometry lacks its explicit birth value"))
+    end
+    return nothing
 end
 
 # The row of each tag of `tags`, as `get(table,tag,0)` reads it: a vector by
