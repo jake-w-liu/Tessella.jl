@@ -51,8 +51,9 @@ function _shell(m,volume)
     length(shells)==1 || throw(ArgumentError(
         "$_caller: Volume[$volume] must have one exterior shell without void shells"))
     tags=abs.(Model._model_volume_boundary_surfaces(m,volume,_caller))
-    length(tags)>=4 || throw(ArgumentError("$_caller: Volume[$volume] has too few faces"))
+    # Name a curved face before counting, as cylinders and spheres have few.
     faces=[_face(m,t) for t in tags]
+    length(tags)>=4 || throw(ArgumentError("$_caller: Volume[$volume] has too few faces"))
     vertices=sort!(unique!([i for face in faces for wire in face for i in wire]))
     points=_Point[m.points[i] for i in vertices]
     all(p->all(isfinite,p),points) && allunique(points) ||
