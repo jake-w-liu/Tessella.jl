@@ -163,9 +163,15 @@ end
     path=joinpath(dir,"outer.geo")
     write(path,"Include \"inner.geo\";\nouter_bad = undef_outer;\n"*
                "Point(1) = {0, 0, 0, 1};\n")
-    (result,err)=_capture_stderr() do
-        Tessella.API.initialize()
-        Tessella.API.open(path)
+    # Close the session afterwards: later suite files run CLI session
+    # commands, which refuse to replace an open API session.
+    (result,err)=try
+        _capture_stderr() do
+            Tessella.API.initialize()
+            Tessella.API.open(path)
+        end
+    finally
+        Tessella.API.finalize()
     end
     @test _err_lines(err)==
         ["Error   : '$(joinpath(dir,"inner.geo"))', line 1: Unknown variable 'undef_inner'",
