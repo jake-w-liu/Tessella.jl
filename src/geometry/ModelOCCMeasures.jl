@@ -964,8 +964,9 @@ end
 
 # Divergence contributions (V, M) = (∬p·n̂ dA/3, ∬p(p·n̂)dA) of a trimmed
 # sphere face for the outward radial normal.
-function _model_occ_sphere_face_div(rec,J)
-    R=rec.radius;X,Y,Z,C=rec.X,_occ_frame_y(rec),rec.axis,rec.center
+function _model_occ_sphere_face_div(rec,J;origin=(0.0,0.0,0.0))
+    R=rec.radius;X,Y,Z=rec.X,_occ_frame_y(rec),rec.axis
+    C=_occ3_sub(rec.center,origin)
     cl=(_dot3(C,X),_dot3(C,Y),_dot3(C,Z))
     n1=(J.Ix,J.Iy,J.Iz)
     cn=cl[1]*n1[1]+cl[2]*n1[2]+cl[3]*n1[3]          # ∬C·n̂ cos v
@@ -1096,9 +1097,12 @@ end
 # domain (STEP-imported patches, quadrics with pcurve wires). Returns
 # (V, M) with V=∬rn/3, M=∬p·rn — the same signed contributions
 # `get_mass`/`get_center_of_mass` accumulate per shell use.
-function _model_occ_trimmed_face_div(kernel,id)
+function _model_occ_trimmed_face_div(kernel,id;origin=(0.0,0.0,0.0))
     shape=kernel.shapes[id]; rec=shape.geometry.geometry
     green=_model_occ_green_face_integrals(kernel,id)
+    # The Green sum is taken about the global origin (patch faces only).
+    green===nothing || origin==(0.0,0.0,0.0) || throw(ArgumentError(
+        "OCC measures: a patch face has no local divergence origin"))
     green===nothing || return green[3],green[4]
     xs,ys,T,interior=_model_occ_trimmed_face_cdt(kernel,id,shape,rec)
     nodes=((1/6,1/6),(2/3,1/6),(1/6,2/3))
@@ -1117,6 +1121,7 @@ function _model_occ_trimmed_face_div(kernel,id)
                 u=q1[1]+s*(q2[1]-q1[1])+tt*(q3[1]-q1[1])
                 v=q1[2]+s*(q2[2]-q1[2])+tt*(q3[2]-q1[2])
                 p,du,dv=_occ_surface_d1(rec,u,v)
+                p=_occ3_sub(p,origin)
                 w=jac/2/3
                 rn=_dot3(p,_occ_cross(du,dv))
                 V+=w*rn/3; M=_occ3_add(M,_occ3_scale(p,w*rn))
@@ -1887,10 +1892,16 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
     # For planar/cylindrical shells, use a common local origin in
     # every flux and moment. Subtracting large opposing fluxes lost
     # the volume and centroid of translated millimetre-scale parts.
+    # Trimmed sphere pieces as well: about the global origin a ball of
+    # 0.1 through a cylinder wall lost 2.4e-6 of its volume at an offset
+    # of 1000 (0.4% for a ball of 1e-4), as the fit residual of its
+    # section multiplied the offset.
     origin=(0.0,0.0,0.0)
     local_frame=all(uses) do use
         rec=kernel.shapes[use[1]].geometry.geometry
-        get(rec,:occ,nothing) in (:cylinder,:plane) &&
+        kind=get(rec,:occ,nothing)
+        (kind in (:cylinder,:plane) ||
+         (kind===:sphere && haskey(rec,:pcurves))) &&
             !haskey(rec,:patch) && !haskey(rec,:plane_rec) &&
             !hasproperty(rec,:natural_bounds)
     end
@@ -1898,7 +1909,7 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
         cylinder=false
         for (fid,_) in uses
             rec=kernel.shapes[fid].geometry.geometry
-            if rec.occ===:cylinder
+            if rec.occ===:cylinder || rec.occ===:sphere
                 origin=rec.center;cylinder=true
                 break
             end
@@ -1962,7 +1973,7 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
                 # left-handed frame's natural normal is the inward one
                 h=_dot3(_occ_cross(rec.X,_occ_frame_y(rec)),rec.axis)>=0 ?
                     1.0 : -1.0
-                Vp,Mp=_model_occ_sphere_face_div(rec,J)
+                Vp,Mp=_model_occ_sphere_face_div(rec,J;origin)
                 V+=σ*h*Vp
                 want_centroid && (M=_occ3_add(M,_occ3_scale(Mp,σ*h)))
                 continue
@@ -1979,7 +1990,7 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
         end
         if haskey(rec,:pcurves) &&
             occ!==:cylinder && occ!==:plane
-            Vp,Mp=_model_occ_trimmed_face_div(kernel,fid)
+            Vp,Mp=_model_occ_trimmed_face_div(kernel,fid;origin)
             V+=σ*Vp
             want_centroid && (M=_occ3_add(M,_occ3_scale(Mp,σ)))
             continue

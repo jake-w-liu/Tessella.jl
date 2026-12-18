@@ -1909,10 +1909,7 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
     # residual off the wire vertex it meets; on the partner face that same
     # end is an interior pierce point whose neighbours come from other
     # sections — only a shared 3-D anchor keeps them coincident
-    mscale=1.0
-    for S in reps, p in S.pts
-        mscale=max(mscale,abs(p[1]),abs(p[2]),abs(p[3]))
-    end
+    mscale=_brep_anchor_scale(reps)
     for (si,sec) in enumerate(sections)
         esec_skip[si] && continue
         for (lo,hi) in sec.spans
