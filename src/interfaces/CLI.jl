@@ -1632,6 +1632,16 @@ end
 # entities, MSH 2.2 only the referenced ones (Gmsh 4.15.2 on tutorials/t2.geo
 # -2 writes the nodes of surface 1 and its boundary only).
 _cli_physical_selection(mesh,save_all::Bool;version=4.1)=mesh
+
+# A function barrier per block: the blocks vector is abstractly typed, and the
+# per-cell node read inlined in the caller dispatched (and copied) per cell.
+function _cli_mark_cell_nodes!(keep::BitVector,block,columns)
+    for j in columns,node in _partition_nodes(block,j)
+        keep[Int(node)]=true
+    end
+    return keep
+end
+
 function _cli_physical_selection(mesh::MixedMesh,save_all::Bool;version=4.1)
     save_all && return mesh
     data=mesh.entity_data
@@ -1649,8 +1659,8 @@ function _cli_physical_selection(mesh::MixedMesh,save_all::Bool;version=4.1)
                         data.block_entities[bi])
                 for (bi,block) in enumerate(mesh.blocks)]
     keep=falses(size(mesh.coords,2))
-    for (bi,block) in enumerate(mesh.blocks),j in selections[bi]
-        for node in _partition_nodes(block,j);keep[Int(node)]=true;end
+    for (bi,block) in enumerate(mesh.blocks)
+        _cli_mark_cell_nodes!(keep,block,selections[bi])
     end
     # `$Periodic` node pairs must stay resolvable: keep every node then.
     isempty(mesh.periodic_links) || fill!(keep,true)
@@ -2396,7 +2406,7 @@ _partition_ncells(block::SpecialElementBlock)=length(block.tags)
 _partition_dim(block::ElementBlock)=msh_dimension(block.msh)
 _partition_dim(block::SpecialElementBlock)=
     Elements.MSH_SPECIAL_TYPES[block.msh].dim
-_partition_nodes(block::ElementBlock,cell::Int)=block.nodes[:,cell]
+_partition_nodes(block::ElementBlock,cell::Int)=view(block.nodes,:,cell)
 _partition_nodes(block::SpecialElementBlock,cell::Int)=
     view(block.connectivity,
          Int(block.offsets[cell]):Int(block.offsets[cell+1])-1)

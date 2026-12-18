@@ -194,7 +194,7 @@ function _geo_geometry_receipt(carrier,parts,rows,node_tags,caller)
     length(node_tags)==nnodes(carrier) && allunique(node_tags) || throw(ArgumentError(
         "$caller: geometry carrier identities do not align"))
     keys=Set{Tuple{Int,Int}}()
-    emitted=Dict{Tuple,Int}()
+    emitted=Dict{Int,Vector{Int}}()
     for ((dim,tag,part),mapping) in zip(parts,rows)
         owner=(dim,tag)
         owner in keys && throw(ArgumentError("$caller: repeated geometry entity part $owner"))
@@ -202,24 +202,93 @@ function _geo_geometry_receipt(carrier,parts,rows,node_tags,caller)
         length(mapping)==nnodes(part) && allunique(mapping) &&
             all(row->0<row<=nnodes(carrier),mapping) || throw(ArgumentError(
                 "$caller: geometry entity $owner has invalid carrier rows"))
-        isequal(part.coords,carrier.coords[:,mapping]) || throw(ArgumentError(
+        _geo_columns_isequal(part.coords,carrier.coords,mapping) || throw(ArgumentError(
             "$caller: geometry entity $owner disagrees with its carrier coordinates"))
         part isa MixedMesh && part.entity_data!==nothing && throw(ArgumentError(
             "$caller: geometry entity $owner claims actual native metadata"))
-        for (msh,cells,_) in _geo_geometry_blocks(part),cell in eachcol(cells)
-            msh_dimension(msh)==dim || throw(ArgumentError(
+        for (msh,cells,_) in _geo_geometry_blocks(part)
+            size(cells,2)==0 || msh_dimension(msh)==dim || throw(ArgumentError(
                 "$caller: geometry entity $owner contains a foreign dimension"))
-            key=(msh,Tuple(mapping[cell]))
-            emitted[key]=get(emitted,key,0)+1
+            _geo_append_cells!(get!(()->Int[],emitted,Int(msh)),cells,mapping)
         end
     end
-    merged=Dict{Tuple,Int}()
-    for (msh,cells,_) in _geo_geometry_blocks(carrier),cell in eachcol(cells)
-        key=(msh,Tuple(cell));merged[key]=get(merged,key,0)+1
+    merged=Dict{Int,Vector{Int}}()
+    for (msh,cells,_) in _geo_geometry_blocks(carrier)
+        _geo_append_cells!(get!(()->Int[],merged,Int(msh)),cells,nothing)
     end
-    emitted==merged || throw(ArgumentError(
-        "$caller: geometry entity cells do not partition the returned carrier"))
+    _geo_cell_multisets_equal(emitted,merged,_geo_geometry_block_widths(carrier,parts)) ||
+        throw(ArgumentError(
+            "$caller: geometry entity cells do not partition the returned carrier"))
     return _GeoGeometryParts(carrier,parts,rows,copy(node_tags))
+end
+
+# `isequal(part, carrier[:,mapping])` without materializing the gathered copy.
+function _geo_columns_isequal(part::AbstractMatrix,carrier::AbstractMatrix,mapping)
+    size(part,1)==size(carrier,1) && size(part,2)==length(mapping) || return false
+    @inbounds for (column,row) in enumerate(mapping),k in axes(part,1)
+        isequal(part[k,column],carrier[k,row]) || return false
+    end
+    return true
+end
+
+# The receipt check compares the multiset of carrier cells (element type and
+# node rows) emitted by the entity parts against the carrier's own. A
+# dictionary keyed by `(msh, Tuple(nodes))` allocated a gathered vector, a
+# tuple and a boxed key per cell, twice over the whole mesh (over a million
+# heap objects for a 38k-tetrahedron stripline). Each element type's cells
+# are flattened into one integer vector instead and the two column multisets
+# are compared after a lexicographic sort.
+function _geo_append_cells!(flat::Vector{Int},cells::AbstractMatrix,mapping)
+    sizehint!(flat,length(flat)+length(cells))
+    for cell in axes(cells,2),k in axes(cells,1)
+        node=Int(cells[k,cell])
+        push!(flat,mapping===nothing ? node : Int(mapping[node]))
+    end
+    return flat
+end
+
+function _geo_geometry_block_widths(carrier,parts)
+    widths=Dict{Int,Int}()
+    for mesh in Iterators.flatten(((carrier,),(part for (_,_,part) in parts)))
+        for (msh,cells,_) in _geo_geometry_blocks(mesh)
+            width=size(cells,1)
+            previous=get!(widths,Int(msh),width)
+            # One element type with two node counts never compares equal.
+            previous==width || (widths[Int(msh)]=-1)
+        end
+    end
+    return widths
+end
+
+function _geo_cell_multisets_equal(emitted::Dict{Int,Vector{Int}},
+                                   merged::Dict{Int,Vector{Int}},widths::Dict{Int,Int})
+    keys_e=Set(msh for (msh,flat) in emitted if !isempty(flat))
+    keys_m=Set(msh for (msh,flat) in merged if !isempty(flat))
+    keys_e==keys_m || return false
+    for msh in keys_e
+        a=emitted[msh];b=merged[msh];width=widths[msh]
+        width>0 || return false
+        length(a)==length(b) || return false
+        _geo_sorted_columns(a,width)==_geo_sorted_columns(b,width) || return false
+    end
+    return true
+end
+
+function _geo_sorted_columns(flat::Vector{Int},width::Int)
+    count=length(flat)÷width
+    less(i,j)=begin
+        @inbounds for k in 1:width
+            x=flat[(i-1)*width+k];y=flat[(j-1)*width+k]
+            x==y || return x<y
+        end
+        false
+    end
+    order=sort!(collect(1:count);lt=less)
+    sorted=similar(flat)
+    @inbounds for (position,column) in enumerate(order),k in 1:width
+        sorted[(position-1)*width+k]=flat[(column-1)*width+k]
+    end
+    return sorted
 end
 
 function _geo_geometry_carrier_tags(authority,carrier,caller)

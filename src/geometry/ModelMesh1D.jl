@@ -674,17 +674,48 @@ end
 # 129 or more samples per Curve; resolving these once per Curve instead of
 # once per sample leaves only arithmetic in the integrand. The arithmetic is
 # that of `_model_curve_l1` and `_model_curve_l5`, in the same order.
+#
+# The background field is stored untyped, so its evaluation is a dynamic
+# call. Called as `field_value(field,x,y,z,(1,curve))`, that call boxes the
+# three coordinates, the entity tuple and the returned size: five heap
+# objects per sample, 3.2 million for the 637k samples of a stripline's
+# Curves. The query record carries the arguments and the result instead; the
+# dynamic call then takes two existing heap references and returns nothing.
+mutable struct _ModelFieldQuery
+    x::Float64
+    y::Float64
+    z::Float64
+    dim::Int
+    tag::Int
+    value::Float64
+end
+_ModelFieldQuery()=_ModelFieldQuery(0.0,0.0,0.0,0,0,0.0)
+
+function _model_field_query!(query::_ModelFieldQuery,field)
+    query.value=field_value(field,query.x,query.y,query.z,(query.dim,query.tag))
+    return nothing
+end
+
+@inline function _model_field_value(query::_ModelFieldQuery,field,
+                                    x::Float64,y::Float64,z::Float64,
+                                    dim::Int,tag::Int)
+    query.x=x;query.y=y;query.z=z;query.dim=dim;query.tag=tag
+    _model_field_query!(query,field)
+    return query.value
+end
+
 struct _ModelCurveSizeContext
     lc1::Float64
     lc2::Float64
     parametric_sizes::Bool
+    query::_ModelFieldQuery
 end
 
 function _model_curve_size_context(m::GeoModel,curve::Integer)
     a,b=m.curves[curve]
     entries=get(m.meshing.size_at_params,(1,curve),nothing)
     return _ModelCurveSizeContext(_model_vertex_lc(m,a),_model_vertex_lc(m,b),
-        entries!==nothing && !isempty(entries))
+        entries!==nothing && !isempty(entries),_ModelFieldQuery())
 end
 
 function _model_curve_bgm(context::_ModelCurveSizeContext,m::GeoModel,
@@ -708,7 +739,8 @@ function _model_curve_bgm(context::_ModelCurveSizeContext,m::GeoModel,
             _native_producer=_native_producer,_native_geometry=_native_geometry) :
         GMSH_MAX_SIZE
     l3::Float64=options.inner_field===nothing ? GMSH_MAX_SIZE :
-        field_value(options.inner_field,xyz[1],xyz[2],xyz[3],(1,curve))
+        _model_field_value(context.query,options.inner_field,
+            Float64(xyz[1]),Float64(xyz[2]),Float64(xyz[3]),1,Int(curve))
     l5::Float64=context.parametric_sizes ? _model_curve_l5(m,curve,u,caller) : GMSH_MAX_SIZE
     lc::Float64=min(l1,l2,l3,GMSH_MAX_SIZE,l5)
     if options.callback!==nothing
