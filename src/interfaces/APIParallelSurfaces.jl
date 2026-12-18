@@ -378,6 +378,18 @@ function _parallel_model_foreign_writes(working::GeoModel,m::GeoModel)
     return false
 end
 
+# A detached copy of the live model. Surface producers also record the faces
+# whose orientation pass reverses their mesh, keyed by model object
+# (`Model._model_record_orientation_flip!`); a Volume reads that record for
+# its TetGen facets. The copy starts from the live record so detached work
+# reads what the serial call would, and the attempts return every face whose
+# record they changed for replay at adoption.
+function _parallel_working_copy(m::GeoModel)
+    working=Model._model_mesh_transaction_copy(m)
+    Model._model_copy_orientation_flips!(working,m)
+    return working
+end
+
 function _parallel_replay_param_diffs!(m::GeoModel,diffs)
     for (curve,params) in diffs
         params===nothing ? delete!(m.curve_params,curve) :
@@ -412,6 +424,7 @@ function _parallel_surface_attempt(working::GeoModel,work::_ParallelSurfaceWork,
         size_field=nothing)
     out=try
         body=()->begin
+            flips=Model._model_orientation_flip_set(working)
             produced=mesh_model_surface(working,work.tag;
                 size_field,_extrude_scope=nothing,
                 _mesh_input=input,_mesh1d_options=detached_options,
@@ -421,7 +434,8 @@ function _parallel_surface_attempt(working::GeoModel,work::_ParallelSurfaceWork,
             diffs,foreign=_parallel_curve_param_diffs(
                 working.curve_params,base_params,work.footprint)
             foreign || (foreign=_parallel_model_foreign_writes(working,m))
-            (produced,diffs,base_seed,detached_options.random_state[],foreign)
+            (produced,diffs,base_seed,detached_options.random_state[],foreign,
+             Model._model_orientation_flip_changes(flips,working))
         end
         (;ok=true,value=precise ?
             GmshLibm._with_win_cli_precision(body) : body())
@@ -458,7 +472,7 @@ function _parallel_surface_fill!(results::Vector{Any},range,m::GeoModel,
         sinks=Tuple{Symbol,String}[]
         detached_options=_parallel_task_options(options,base_seed;sinks)
         results[index]=(_parallel_surface_attempt(
-            Model._model_mesh_transaction_copy(m),work,m,input,
+            _parallel_working_copy(m),work,m,input,
             detached_options,base_params,geom_points,hn,hc,base_seed,precise;
             size_field),
             hn,hc,base_dirty,geom_points,base_seed,sinks)
@@ -559,10 +573,11 @@ function _parallel_surface_products(m::GeoModel,work::_ParallelSurfaceWork,
             _geometry_points=_higher_geometry_source_points(
                 assembly,geometry_birth)))]
     end
-    produced,diffs,seed_in,seed_out,foreign=out.value
+    produced,diffs,seed_in,seed_out,foreign,flips=out.value
     _PARALLEL_ADOPTED[]+=1
     _parallel_replay_sinks!(options,sinks)
     _parallel_replay_param_diffs!(m,diffs)
+    Model._model_apply_orientation_flips!(m,flips)
     seed_out==seed_in || (options.random_state[]=seed_out)
     return [(work.tag,_parallel_surface_remap_production(produced,
         assembly.node_max-hn,assembly.cell_max-hc,hn,hc))]
@@ -634,7 +649,7 @@ function _parallel_surface_spawn!(results::Vector{Any},index::Int,m::GeoModel,
         work::_ParallelSurfaceWork,input,options,assembly,
         dirty::_ParallelDirty,geometry_birth;precise::Bool,
         size_field=nothing)
-    working=Model._model_mesh_transaction_copy(m)
+    working=_parallel_working_copy(m)
     hn=assembly.node_max;hc=assembly.cell_max
     base_params=_parallel_surface_param_refs(m)
     geom_points=_higher_geometry_source_points(assembly,geometry_birth)
