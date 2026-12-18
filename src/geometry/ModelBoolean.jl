@@ -1055,7 +1055,10 @@ function _brep_pc_circ_on_cylinder(sg,center,n,x,r)
     sgn=_b3dot(n,sg.axis)>=0 ? 1.0 : -1.0
     ca=_b3dot(x,sg.X);cb=_b3dot(x,sg.Y)
     u0=atan(cb,ca);u0<0 && (u0+=_OCC_TWO_PI)
-    sgn<0 && (u0=_OCC_TWO_PI-u0)
+    # an anti-parallel circle runs against u from x's own angle: u=u0−t.
+    # (2π−u0 is that angle only when x lies on the seam — the lift kept
+    # for it there runs the trace down from 2π.)
+    sgn<0 && u0==0 && (u0=_OCC_TWO_PI)
     v=_b3dot(_b3(center,sg.center),sg.axis)
     if sg.occ===:cone
         # cone v is slant length along the generatrix, not axial height
@@ -1883,21 +1886,32 @@ function _brep_fit_section_pcs(sg,sgB,fld2,refine,grd,verts,closed,
         # exact contour tangents on the tensor side, oriented along the
         # chain and scaled by the local chord speed so they read as
         # d(uv)/dt under the chord parameter
+        # Consecutive tangents are compared as 3-D velocities: a chart's
+        # metric can be far from isometric (a cylinder's u is an angle, its
+        # v a length), and a contour turning tightly in (u,v) — the end of
+        # a narrow oval where a torus tube pierces a cylinder wall — turns
+        # its uv tangent by more than a right angle between samples while
+        # the 3-D velocity turns smoothly. A uv comparison then reversed
+        # every later tangent and the Hermite fit never converged.
         duv=Vector{NTuple{2,Float64}}(undef,n)
-        prev=(NaN,NaN)
+        prev=(NaN,NaN,NaN)
         for i in 1:n
             dir=_brep_contour_tangent(sg,grd,pta[i][1],pta[i][2])
             if isnan(dir[1])
                 duv[i]=dir;continue
             end
-            if i>1 && !isnan(prev[1]) &&
-               dir[1]*prev[1]+dir[2]*prev[2]<0.0
-                dir=(-dir[1],-dir[2])
+            _,su,sv=_occ_surface_d1(sg,pta[i][1],pta[i][2])
+            V=(fma(dir[1],su[1],dir[2]*sv[1]),fma(dir[1],su[2],dir[2]*sv[2]),
+               fma(dir[1],su[3],dir[2]*sv[3]))
+            if i>1 && !isnan(prev[1]) && _b3dot(V,prev)<0.0
+                dir=(-dir[1],-dir[2]);V=_b3mul(V,-1.0)
             elseif i==1 && n>1
                 sx,sy=pta[2][1]-pta[1][1],pta[2][2]-pta[1][2]
-                dir[1]*sx+dir[2]*sy<0.0 && (dir=(-dir[1],-dir[2]))
+                if dir[1]*sx+dir[2]*sy<0.0
+                    dir=(-dir[1],-dir[2]);V=_b3mul(V,-1.0)
+                end
             end
-            prev=dir
+            prev=V
             lo=i==1 ? 1 : i-1; hi=i==n ? n : i+1
             h=ts[hi]-ts[lo]
             mag=h>0.0 ?
@@ -2262,7 +2276,7 @@ end
 _brep_anchor_own(myside,a) = a!==nothing &&
     (myside==1 ? a.A : a.B)!==nothing
 
-function _brep_face_sections(fa,fb,caller)
+function _brep_face_sections(fa,fb,caller;Sa=nothing,Sb=nothing)
     ka,kb=fa.sg.occ,fb.sg.occ
     # identical curved carriers are a same-domain contact — their wires
     # coincide on one physical surface, so no section curve exists.
@@ -2299,6 +2313,13 @@ function _brep_face_sections(fa,fb,caller)
         return _brep_sec_cylinder_sphere(fb.sg,fa.sg,false,caller)
     elseif ka===:cylinder && kb===:cylinder
         return _brep_sec_cylinder_cylinder(fa.sg,fb.sg,caller)
+    end
+    if ka===:cylinder && kb===:torus
+        tsec=_brep_sec_cylinder_torus_tangent(Sa,fa,Sb,fb,true)
+        tsec===nothing || return tsec
+    elseif ka===:torus && kb===:cylinder
+        tsec=_brep_sec_cylinder_torus_tangent(Sb,fb,Sa,fa,false)
+        tsec===nothing || return tsec
     end
     # generic level-set section: march the zero contour of one face's
     # signed-distance field over the other face's uv domain. The trace
@@ -2878,6 +2899,87 @@ function _brep_sec_cylinder_cylinder(ca,cb,caller)
     # non-parallel axes — the generic level-set section traces the
     # curve on the first cylinder's domain
     return _brep_sec_msq(ca,cb,true,caller)
+end
+
+# Cylinder tangent to a torus along a meridian circle — the straight leg of
+# a bend (coax centre pin: cylinder → torus elbow → cylinder). The cylinder's
+# radius equals the tube radius and its axis is tangent to the spine circle at
+# T, so the surfaces share the meridian circle at T with a common tangent
+# plane: a double root of either partner's distance field (it changes sign
+# with the tube angle along the circle and only touches zero across it),
+# which the level-set tracer cannot follow. The plane through T normal to the
+# axis splits space into two closed half-spaces. A torus point at spine angle
+# u lies at signed distance ρ·sin(u−u_T) from that plane (ρ>0 for a ring
+# torus), so a face whose spine range fits in [u_T,u_T+π] (or [u_T−π,u_T])
+# lies wholly on one side, touching the plane only along the meridians u_T
+# and u_T+π; the latter sits 2r1 from T, farther than r from the cylinder
+# axis. A cylinder face whose axial range ends at T lies wholly on one side
+# and meets the plane only in its own end circle — the u_T meridian. With the
+# faces on opposite sides that circle is therefore their whole common set,
+# returned here exactly (lin2d on both charts). Anything else (overlapping
+# legs, a full torus, a spine range wider than π) returns nothing and keeps
+# the generic path.
+function _brep_sec_cylinder_torus_tangent(Scy,fcy,Sto,fto,cy_is_a)
+    (Scy===nothing || Sto===nothing) && return nothing
+    cy=fcy.sg;to=fto.sg
+    scale=max(1.0,to.r1,maximum(abs,to.center),maximum(abs,cy.center))
+    tol=_BREP_TOL*scale
+    a=cy.axis;n=to.axis
+    (abs(_b3norm(a)-1)<=_BREP_TOL && abs(_b3norm(n)-1)<=_BREP_TOL) ||
+        return nothing
+    abs(cy.radius-to.r2)<=tol || return nothing
+    to.r1>to.r2 || return nothing
+    abs(_b3dot(a,n))<=_BREP_TOL || return nothing
+    # T: foot of the perpendicular from the torus centre onto the axis
+    zT=_b3dot(_b3(to.center,cy.center),a)
+    T=_b3add(cy.center,_b3mul(a,zT))
+    d=_b3(T,to.center)
+    abs(_b3dot(d,n))<=tol || return nothing
+    abs(_b3norm(d)-to.r1)<=tol || return nothing
+    x=_b3unit(d)
+    uT=atan(_b3dot(x,to.Y),_b3dot(x,to.X))
+    uT<0 && (uT+=_OCC_TWO_PI)
+    # direction of increasing spine angle at u_T (∥ the cylinder axis)
+    su,cu=_gm_sincos(uT)
+    tdir=(fma(-su,to.X[1],cu*to.Y[1]),fma(-su,to.X[2],cu*to.Y[2]),
+          fma(-su,to.X[3],cu*to.Y[3]))
+    σa=_b3dot(a,tdir)
+    abs(abs(σa)-1)<=1e-6 || return nothing
+    σa=sign(σa)
+    # torus face spine extent and cylinder face axial extent from the wires
+    ulo,uhi=Inf,-Inf
+    for wire in fto.wires,(eidx,_,pc) in wire
+        e=Sto.edges[eidx]
+        e.curve.kind===:degenerate && continue
+        lo,hi=_brep_pc_urange(pc,e.t0,e.t1)
+        ulo=min(ulo,lo);uhi=max(uhi,hi)
+    end
+    vlo,vhi=Inf,-Inf
+    for wire in fcy.wires,(eidx,_,pc) in wire
+        e=Scy.edges[eidx]
+        e.curve.kind===:degenerate && continue
+        lo,hi=_brep_pc_vrange(pc,e.t0,e.t1)
+        vlo=min(vlo,lo);vhi=max(vhi,hi)
+    end
+    (isfinite(ulo) && isfinite(uhi) && isfinite(vlo) && isfinite(vhi)) ||
+        return nothing
+    atol=tol/to.r1
+    w=uhi-ulo
+    w<=π+atol || return nothing
+    δp=mod(ulo-uT+atol,_OCC_TWO_PI)-atol
+    δm=mod(uT-uhi+atol,_OCC_TWO_PI)-atol
+    σt=δp+w<=π+atol ? 1.0 : δm+w<=π+atol ? -1.0 : 0.0
+    σt==0 && return nothing
+    # cylinder side of the plane, measured along tdir: (P−T)·a = v−zT
+    σc=vhi<=zT+tol ? -σa : vlo>=zT-tol ? σa : 0.0
+    σc==-σt || return nothing
+    nrm=_b3cross(x,n)
+    curve=(kind=:circle,c=T,n=nrm,x=x,y=n,r=to.r2)
+    pc_cy=_brep_pc_circ_on_cylinder(cy,T,nrm,x,cy.radius)
+    pc_to=(lin2d=((uT,0.0),(0.0,1.0)),)
+    return NamedTuple[(curve=curve,closed=true,
+                       pcA=cy_is_a ? pc_cy : pc_to,
+                       pcB=cy_is_a ? pc_to : pc_cy)]
 end
 
 # ── 2-D pcurve × pcurve intersections ───────────────────────────────────────
@@ -5806,15 +5908,19 @@ function _brep_pc_on_surface(sg,crv,t0,t1,tol,caller)
             return pc,false
         end
     end
+    # lift the samples continuously in both periodic directions: the
+    # inversion folds u (and a torus's tube angle v) into one period, so a
+    # trace crossing a seam — a full parallel, or a torus meridian whose
+    # start is off the v seam — would otherwise break at the fold. Quarter
+    # samples of a line/circle trace step well under half a period.
     uper=_brep_uperiod(sg)
+    vper=_brep_vperiod(sg)
     push!(ws,us[1])
     for i in 2:length(us)
-        # unwrap against the previous sample: the samples are a quarter of
-        # the edge apart, so a full circle around a cylinder (u advancing a
-        # whole period) still reads as one straight trace
-        uref=ws[end][1]
-        u=uper>0 ? us[i][1]+uper*round((uref-us[i][1])/uper) : us[i][1]
-        push!(ws,(u,us[i][2]))
+        p=ws[end]
+        u=uper>0 ? us[i][1]+uper*round((p[1]-us[i][1])/uper) : us[i][1]
+        v=vper>0 ? us[i][2]+vper*round((p[2]-us[i][2])/vper) : us[i][2]
+        push!(ws,(u,v))
     end
     # straight uv trace → lin2d (parametrization must stay affine in t)
     d=((ws[5][1]-ws[1][1])/(t1-t0),(ws[5][2]-ws[1][2])/(t1-t0))
@@ -5827,11 +5933,12 @@ function _brep_pc_on_surface(sg,crv,t0,t1,tol,caller)
     end
     # circular trace: circumcenter of three samples, then frame and
     # handedness from the first — a reversed trace needs the negated
-    # parameter since `circ2d` frames are right-handed
-    (a,b,c)=ws[1],ws[3],ws[5]
-    # a closed edge (a whole circle) ends where it starts: take the
-    # quarter-turn samples instead, which stay three distinct points
-    hypot(c[1]-a[1],c[2]-a[2])<100tol && ((a,b,c)=(ws[1],ws[2],ws[4]))
+    # parameter since `circ2d` frames are right-handed. A closed edge (a
+    # full circle) returns to its first sample at the last one, so the
+    # circumcircle then goes through the quarter samples instead.
+    closed=hypot(ws[5][1]-ws[1][1],ws[5][2]-ws[1][2])<=
+           tol*max(1.0,hypot(ws[3][1]-ws[1][1],ws[3][2]-ws[1][2]))
+    (a,b,c)=closed ? (ws[1],ws[2],ws[4]) : (ws[1],ws[3],ws[5])
     d1=(b[1]-a[1],b[2]-a[2]);d2=(c[1]-b[1],c[2]-b[2])
     m1=((a[1]+b[1])/2,(a[2]+b[2])/2);m2=((b[1]+c[1])/2,(b[2]+c[2])/2)
     det=d1[1]*d2[2]-d1[2]*d2[1]
@@ -6067,19 +6174,50 @@ end
 function _brep_esec_arcs(W,L,f,esecs,es_W,wside,tol)
     arcs=NamedTuple[]
     emitted=Set{Tuple{Int,Int}}()
+    uper=_brep_uperiod(f.sg);vper=_brep_vperiod(f.sg)
+    ulo=_brep_face_ubase(L.edges,f);vlo=_brep_face_vbase(L.edges,f)
     for es in esecs
         e=W.edges[es.weidx]
         pieces=_brep_split_ranges(e.t0,e.t1,get(es_W,es.weidx,Float64[]),tol)
         for (k,(ta,tb)) in enumerate(pieces)
             any(sp->ta>=sp[1]-tol && tb<=sp[2]+tol,es.spans) || continue
             sa,sb=es.neg ? (-tb,-ta) : (ta,tb)
-            _brep_uv_in_face(L.edges,f,_brep_pc_eval(es.pc,(sa+sb)/2),tol) ||
-                continue
+            pc=es.pc
+            uvm=_brep_pc_eval(pc,(sa+sb)/2)
+            # On a periodic chart (cylinder, torus) a piece running along
+            # the face's own coincident wire edge is on the face although
+            # the parity probe is ambiguous there; it must still be
+            # emitted, or the wire keeps its own piece key and the shared
+            # edge splits into two unmatched copies (a cylinder leg fused
+            # onto a torus end meridian). Planar faces keep the probe
+            # alone: their abutting rims are relabelled onto one key later
+            # by `_occ_shared_rim_keys`.
+            if !_brep_uv_in_face(L.edges,f,uvm,tol) &&
+                    !((uper>0 || vper>0) &&
+                      _brep_uv_on_wire(L.edges,f,pc,uvm,tol))
+                # a closed winner edge's trace on a periodic chart (a full
+                # circle on a cylinder or torus starting off the face's
+                # seam) runs whole periods past the face's band over part
+                # of its range; such a piece belongs to the face one
+                # period over, where the regions fold it anyway
+                (uper>0 || vper>0) || continue
+                w=_brep_wrap_uv(uvm,ulo,uper,vlo,vper)
+                du=w[1]-uvm[1];dv=w[2]-uvm[2]
+                du!=0 || dv!=0 || continue
+                base,_=_brep_pc_unneg(pc)
+                dv==0 || hasproperty(base,:lin2d) ||
+                    hasproperty(base,:spl2d) || continue
+                pcw=du==0 ? pc : _brep_shift_pc(pc,-du)
+                dv==0 || (pcw=_brep_shift_pc_v(pcw,-dv))
+                (_brep_uv_in_face(L.edges,f,w,tol) ||
+                 _brep_uv_on_wire(L.edges,f,pcw,w,tol)) || continue
+                pc=pcw
+            end
             # two degenerate sections can project the same winner-edge piece
             # onto this face — emit it once
             (es.weidx,k) in emitted && continue
             push!(emitted,(es.weidx,k))
-            push!(arcs,(pc=es.pc,t0=sa,t1=sb,
+            push!(arcs,(pc=pc,t0=sa,t1=sb,
                         key=(:e,W.ctags[es.weidx],ta,tb),crv=es.crv,
                         neg=es.neg,esec=true))
         end
@@ -7156,7 +7294,7 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
             push!(coinc,(ia,ib));continue
         end
         _brep_faces_apart(A,fa,B,fb,trim_cache) && continue
-        for s in _brep_face_sections(fa,fb,caller)
+        for s in _brep_face_sections(fa,fb,caller;Sa=A,Sb=B)
             # trim each section on both faces; intersect the kept span sets
             spansA=_brep_trim_section(A,fa,s.pcA,s.closed,tol;
                                       scrv=s.curve)
@@ -7686,7 +7824,7 @@ function _brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},
                 continue
             end
             _brep_faces_apart(Si,fI,Sj,fJ,trim_cache) && continue
-            for s in _brep_face_sections(fI,fJ,caller)
+            for s in _brep_face_sections(fI,fJ,caller;Sa=Si,Sb=Sj)
                 spansI=_brep_trim_section(Si,fI,s.pcA,s.closed,tol;
                                           scrv=s.curve)
                 spansJ=_brep_trim_section(Sj,fJ,s.pcB,s.closed,tol;
