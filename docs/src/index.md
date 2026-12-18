@@ -47,6 +47,14 @@ for the top-level functions and all submodules, including internal helpers.
 Support varies by geometry and operation. Check the limits for your
 geometry before relying on a particular algorithm or file format.
 
+`Tessella.API` is one process-global session, like Gmsh's. Do not run
+independent sessions in several tasks at once. A task that called
+`initialize()` gets an `ArgumentError` once another task resets or
+finalizes that session; tasks that did not call it use the open session.
+For concurrent meshing, mesh separate `GeoModel` objects or use separate
+processes. CLI commands that need their own session, such as `-part` or
+`-refine`, refuse to run while an API session is open in the process.
+
 ## Use a mesh in Gridap
 
 Install Gridap alongside Tessella to enable [`gridap_model`](@ref).
