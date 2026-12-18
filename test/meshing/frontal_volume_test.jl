@@ -113,6 +113,54 @@ end
     box(.25;embedded=true)
 end
 
+# Detached Surface and Volume production run on model copies. The faces
+# whose mesh the orientation pass reverses are recorded per model object and
+# decide the TetGen facets of each Volume fill. Frontal and metric generation
+# keep the fill's cell order, and the initial and Delaunay fills of detached
+# Regions read the record from their copy, so a lost record changed the mesh
+# whenever General.NumThreads requested workers.
+function parallel_mesh(build,algorithm,workers)
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.option("General.NumThreads",workers)
+        A.option("Mesh.Algorithm3D",algorithm)
+        A.option("Mesh.MeshSizeMin",.25)
+        A.option("Mesh.MeshSizeMax",.25)
+        build()
+        A.model.occ.synchronize()
+        adopted=Tessella.API._PARALLEL_ADOPTED[]
+        A.mesh.generate(3)
+        nodes=A.mesh.get_nodes()
+        return (nodes[1],nodes[2],A.mesh.get_elements(2),A.mesh.get_elements(3)),
+            Tessella.API._PARALLEL_ADOPTED[]-adopted
+    finally
+        A.finalize()
+    end
+end
+
+function hollow_cube()
+    A.model.occ.add_box(0,0,0,1,1,1)
+    A.model.occ.add_sphere(.5,.5,.5,.3)
+    A.model.occ.cut([(3,1)],[(3,2)])
+end
+
+function separate_bodies()
+    A.model.occ.add_sphere(0,0,0,.6)
+    A.model.occ.add_sphere(3,0,0,.6)
+    A.model.occ.add_box(6,0,0,1,1,1)
+end
+
+@testset "General.NumThreads keeps detached volume production identical" begin
+    for (build,algorithm) in ((hollow_cube,4),(hollow_cube,7),
+                              (separate_bodies,1),(separate_bodies,3))
+        serial,_=parallel_mesh(build,algorithm,1)
+        detached,adopted=parallel_mesh(build,algorithm,4)
+        @test adopted>0
+        @test detached==serial
+    end
+end
+
 @testset "CLI front3d and netgen select the same native front" begin
     mktempdir() do dir
         geo=joinpath(dir,"box.geo")

@@ -523,6 +523,39 @@ function _model_orientation_flipped(m,tag::Integer)
     end
 end
 
+# The record is keyed by model object, outside every field a transaction copy
+# carries. A detached producer working on a copy starts from the live record
+# and hands back each face whose state it changed, so the merge can replay it
+# on the live model before that model's Volumes read it.
+function _model_copy_orientation_flips!(target,source)
+    lock(_MODEL_ORIENTATION_FLIPS_LOCK) do
+        flips=get(_MODEL_ORIENTATION_FLIPS,source,nothing)
+        flips===nothing ? delete!(_MODEL_ORIENTATION_FLIPS,target) :
+            (_MODEL_ORIENTATION_FLIPS[target]=copy(flips))
+    end
+    return nothing
+end
+function _model_orientation_flip_set(m)
+    lock(_MODEL_ORIENTATION_FLIPS_LOCK) do
+        flips=get(_MODEL_ORIENTATION_FLIPS,m,nothing)
+        flips===nothing ? Set{Int}() : copy(flips)
+    end
+end
+function _model_orientation_flip_changes(before::Set{Int},m)
+    after=_model_orientation_flip_set(m)
+    return sort!([(tag,tag in after) for tag in symdiff(before,after)])
+end
+function _model_apply_orientation_flips!(m,changes)
+    isempty(changes) && return nothing
+    lock(_MODEL_ORIENTATION_FLIPS_LOCK) do
+        flips=get!(Set{Int},_MODEL_ORIENTATION_FLIPS,m)
+        for (tag,flipped) in changes
+            flipped ? push!(flips,tag) : delete!(flips,tag)
+        end
+    end
+    return nothing
+end
+
 # Gmsh's TetGen/BR region pass (reconstruct, recover, carve, recoverdelaunay,
 # optimizemesh) on the native Delaunay kernel. The switch exists for
 # comparisons against the earlier fill; the pass is Gmsh's and is on.
