@@ -310,10 +310,20 @@ struct _GoptSwapScratch
     star::Vector{Int32}
     frames::Vector{Tuple{Int32,Int}}
     qualities::Vector{Float64}
+    # embedded faces/edges a swap must reproduce, and those a candidate
+    # reconnection has not covered yet (emptied and refilled per swap: a
+    # fresh table per swap was most of the optimizer's heap objects on a
+    # mesh with embedded sheets)
+    constrained_faces::Dict{NTuple{3,Int32},Int}
+    constrained_edges::Dict{Tuple{Int32,Int32},Int}
+    uncovered_faces::Set{NTuple{3,Int32}}
+    uncovered_edges::Set{Tuple{Int32,Int32}}
 end
 _GoptSwapScratch()=_GoptSwapScratch(Int32[],Int32[],Int32[],NTuple{3,Int32}[],Int[],Int32[],
     NTuple{3,Int32}[],Int[],Float64[],Float64[],Float64[],Float64[],Int8[],Int8[],
-    Tuple{NTuple{3,Int32},Int32,Int8}[],Int32[],Tuple{Int32,Int}[],Float64[])
+    Tuple{NTuple{3,Int32},Int32,Int8}[],Int32[],Tuple{Int32,Int}[],Float64[],
+    Dict{NTuple{3,Int32},Int}(),Dict{Tuple{Int32,Int32},Int}(),
+    Set{NTuple{3,Int32}}(),Set{Tuple{Int32,Int32}}())
 
 # Position of `key` in `keys`, 0 when absent.
 @inline function _gopt_find(keys::Vector{NTuple{3,Int32}},key::NTuple{3,Int32})
@@ -441,8 +451,8 @@ function _gopt_swap_edge!(state,new_cells,start,edge,scratch::_GoptSwapScratch=_
     # embedded entity there is nothing to collect.)
     constrained=!isempty(state.embedded_face_carriers) ||
         !isempty(state.embedded_edge_carriers)
-    constrained_faces=constrained ? Dict{NTuple{3,Int32},Int}() : nothing
-    constrained_edges=constrained ? Dict{Tuple{Int32,Int32},Int}() : nothing
+    constrained_faces=constrained ? empty!(scratch.constrained_faces) : nothing
+    constrained_edges=constrained ? empty!(scratch.constrained_edges) : nothing
     if constrained
         for index in cavity
             vertices=state.cells[index].vertices
@@ -589,10 +599,10 @@ function _gopt_swap_edge!(state,new_cells,start,edge,scratch::_GoptSwapScratch=_
                 !((constrained_faces===nothing || isempty(constrained_faces)) &&
                   (constrained_edges===nothing || isempty(constrained_edges)) &&
                   isempty(state.embedded_verts))
-            uncovered_faces=constrained_faces===nothing ? Set{NTuple{3,Int32}}() :
-                Set(keys(constrained_faces))
-            uncovered_edges=constrained_edges===nothing ? Set{Tuple{Int32,Int32}}() :
-                Set(keys(constrained_edges))
+            uncovered_faces=empty!(scratch.uncovered_faces)
+            constrained_faces===nothing || union!(uncovered_faces,keys(constrained_faces))
+            uncovered_edges=empty!(scratch.uncovered_edges)
+            constrained_edges===nothing || union!(uncovered_edges,keys(constrained_edges))
             violation=false
             for triangle in triangulation
                 slots=triangles[triangle]

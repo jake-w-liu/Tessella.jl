@@ -577,13 +577,29 @@ end
     return (isfinite(d)&&d>0) ? prevfloat(d) : d
 end
 
+# Relative shrink applied to the rounded Euclidean box distance. The sum of
+# three squares and its square root round by a few ulps; 2^-40 covers them and
+# the primitive kernels' own few-ulp rounding with a wide margin.
+const _DISTANCE_BOX_SHRINK=1.0-2.0^-40
+
 @inline function _distance_box(p,lo,hi)
-    # Down-round each positive coordinate gap, then use the L∞ distance. This is
-    # a certified lower bound on the Euclidean AABB distance, so pruning cannot
-    # discard a primitive that could improve `best`.
-    return max(_lower_interval_gap(p[1],lo[1],hi[1]),
-               _lower_interval_gap(p[2],lo[2],hi[2]),
-               _lower_interval_gap(p[3],lo[3],hi[3]))
+    # Down-round each positive coordinate gap. Their L∞ norm is a certified
+    # lower bound on the Euclidean AABB distance; the Euclidean norm of the
+    # down-rounded gaps, shrunk past its rounding, is a tighter one. Pruning
+    # with either cannot discard a primitive that could improve `best`.
+    # The L∞ bound alone is weak exactly where Distance fields are queried
+    # most: above a flat sample cloud every box under the query is at L∞
+    # distance equal to the height. The Curve integration of a stripline
+    # (clouds of 18 to 3399 samples) tested 616 samples per query on average
+    # with it, 11 with the Euclidean bound.
+    g1=_lower_interval_gap(p[1],lo[1],hi[1])
+    g2=_lower_interval_gap(p[2],lo[2],hi[2])
+    g3=_lower_interval_gap(p[3],lo[3],hi[3])
+    linf=max(g1,g2,g3)
+    squared=g1*g1+g2*g2+g3*g3
+    # Overflow and underflow (subnormal squares round up) keep the L∞ bound.
+    (isfinite(squared) && squared>=floatmin(Float64)) || return linf
+    return max(linf,sqrt(squared)*_DISTANCE_BOX_SHRINK)
 end
 
 @inline function _distance_primitive(field::DistanceField,id::Int,p)
@@ -733,8 +749,23 @@ function ThresholdField(input::F; dist_min::Real=1.0, dist_max::Real=10.0,
     return ThresholdField{F}(input,dmin,dmax,hmin,hmax,sigmoid,stop_at_dist_max)
 end
 
+# The Threshold of a distance is constant from `dist_max` on (`size_max`, or
+# MAX_LC with `stop_at_dist_max`; the sigmoid ratio clamps at 1), so the
+# nearest-sample search only has to be exact below `dist_max`: it starts with
+# `dist_max` as its bound and prunes every box at least that far away. A query
+# with no sample closer than `dist_max` returns `dist_max` itself, which maps
+# to the same size as the true distance. Most queries of a boundary-layer
+# style field lie beyond `dist_max` and touch only the root box.
+@inline _threshold_input(input,x,y,z,entity,dist_max)=field_value(input,x,y,z,entity)
+@inline function _threshold_input(input::DistanceField,x,y,z,entity,dist_max)
+    p=(_float_value(x,"DistanceField","x"),_float_value(y,"DistanceField","y"),
+       _float_value(z,"DistanceField","z"))
+    return _distance_bvh(input,1,p,min(dist_max,GMSH_MAX_SIZE))
+end
+
 @inline function _threshold_value(field::ThresholdField, x, y, z, entity)
-    d=_checked_field_result(field_value(field.input,x,y,z,entity),"ThresholdField input",x,y,z)
+    d=_checked_field_result(_threshold_input(field.input,x,y,z,entity,field.dist_max),
+        "ThresholdField input",x,y,z)
     field.stop_at_dist_max && d>=field.dist_max && return GMSH_MAX_SIZE
     !field.sigmoid && return _field_interval_lerp(d,field.dist_min,field.dist_max,
         field.size_min,field.size_max)
@@ -1095,7 +1126,6 @@ end
 const MinField = MinSize
 const MaxField = MaxSize
 
-@inline _min_value(::Tuple{},x,y,z)=GMSH_MAX_SIZE
 @inline function _min_child_value(child::AbstractField,x,y,z,entity)
     if child isa AbstractAnisoField
         value=metric_size(metric_at(child,x,y,z,entity))
@@ -1103,17 +1133,37 @@ const MaxField = MaxSize
     end
     return _checked_field_result(field_value(child,x,y,z,entity),"MinSize input",x,y,z)
 end
-@inline function _min_value(fields::Tuple,x,y,z)
-    child=_min_child_value(first(fields),x,y,z,nothing)
-    return min(child,_min_value(Base.tail(fields),x,y,z))
+
+# A Threshold never returns less than the smaller of its two sizes: the
+# interpolation and its exact fallbacks stay between them, and beyond
+# `dist_max` it gives `size_max` or MAX_LC. Once the running minimum is at or
+# below that floor (four ulps under it, for the interpolation's rounding) the
+# child cannot lower it, and its distance search is skipped. The minimum is
+# folded child by child in the declared order, so it is the same value; only
+# the work changes. At a point on a thin conductor the first Thresholds give
+# a size far below the floors of the coarser wall and port fields, which
+# then cost nothing.
+@inline _min_child_floor(child)=-Inf
+@inline function _min_child_floor(child::ThresholdField)
+    floor=min(child.size_min,child.size_max)
+    return floor>0 && isfinite(floor) ? prevfloat(floor,4) : -Inf
 end
+@inline _min_point_finite(x,y,z)=isfinite(x) && isfinite(y) && isfinite(z)
+
+@inline _min_fold(::Tuple{},x,y,z,entity,current,finite)=current
+@inline function _min_fold(fields::Tuple,x,y,z,entity,current,finite)
+    child=first(fields)
+    current=(finite && _min_child_floor(child)>=current) ? current :
+        min(current,_min_child_value(child,x,y,z,entity))
+    return _min_fold(Base.tail(fields),x,y,z,entity,current,finite)
+end
+
+@inline _min_value(fields::Tuple,x,y,z)=
+    _min_fold(fields,x,y,z,nothing,GMSH_MAX_SIZE,_min_point_finite(x,y,z))
 @inline field_value(field::MinSize,x,y,z)=_min_value(field.fields,x,y,z)
 
-@inline _min_value(::Tuple{},x,y,z,entity)=GMSH_MAX_SIZE
-@inline function _min_value(fields::Tuple,x,y,z,entity)
-    child=_min_child_value(first(fields),x,y,z,entity)
-    return min(child,_min_value(Base.tail(fields),x,y,z,entity))
-end
+@inline _min_value(fields::Tuple,x,y,z,entity)=
+    _min_fold(fields,x,y,z,entity,GMSH_MAX_SIZE,_min_point_finite(x,y,z))
 @inline field_value(field::MinSize,x,y,z,entity::Tuple{T,U}) where
         {T<:Integer,U<:Integer}=_min_value(field.fields,x,y,z,entity)
 
