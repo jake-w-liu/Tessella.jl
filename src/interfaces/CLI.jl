@@ -455,6 +455,17 @@ function _same_file_target(a::String,b::String)
     return ispath(a) && ispath(b) && samefile(a,b)
 end
 
+function _check_no_caller_session()
+    open=lock(API.STATE_LOCK) do
+        API.CURRENT[]!==nothing
+    end
+    open && throw(ArgumentError(
+        "tessella: this command runs on the process-global API session, and an " *
+        "API session is open in this process; call Tessella.API.finalize() " *
+        "first or run the command in a separate process"))
+    return nothing
+end
+
 function _check_cli_output(path,protected)
     for other in protected
         _same_file_target(other,path) && throw(ArgumentError(
@@ -2156,6 +2167,10 @@ function _session_main(files,preludes,numeric_options;
     get(numeric_options,"Mesh.MeshSizeMin",0.0)<=
         get(numeric_options,"Mesh.MeshSizeMax",1e22) || throw(ArgumentError(
             "tessella: minimum mesh size exceeds maximum"))
+    # This path runs on the process-global API session and resets it. A
+    # caller's open session (its models, meshes, options, views and ONELAB
+    # runs) would be lost, so refuse before any file or session is touched.
+    _reuse_session || _check_no_caller_session()
     protected_paths=_prepare_cli_outputs(protected_inputs,log_path,statreport,
         need_output ? destination : nothing)
     _reuse_session || API.initialize()

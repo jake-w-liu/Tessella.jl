@@ -64,6 +64,44 @@ const ISPERRBOUND_A  = (16.0 + 224.0 * EPS) * EPS
 # operations ~10x slower), and it only matters for determinants near 2^-1022.
 const _UNDERFLOW_PAD = floatmin(Float64)
 
+# Scratch owned by the thread that runs a task. A caller takes its slot and
+# finishes with it before any yield point, so no other task on that thread can
+# touch it meanwhile. Growth may wait for the lock, and the waiting task can
+# resume on another thread, so the thread id is read again after every growth.
+# Growth publishes a new vector instead of resizing the one other threads are
+# reading; existing slots keep their objects.
+mutable struct _ThreadSlots{T,F}
+    @atomic slots::Vector{T}
+    const make::F
+    const lock::ReentrantLock
+end
+_ThreadSlots{T}(make::F) where {T,F}=_ThreadSlots{T,F}(T[],make,ReentrantLock())
+
+@inline function _thread_slot(holder::_ThreadSlots)
+    while true
+        tid=Threads.threadid()
+        slots=@atomic :acquire holder.slots
+        tid<=length(slots) && return @inbounds slots[tid]
+        _grow_thread_slots!(holder,tid)
+    end
+end
+
+@noinline function _grow_thread_slots!(holder::_ThreadSlots{T},tid::Int) where {T}
+    lock(holder.lock) do
+        old=@atomic :acquire holder.slots
+        count=max(tid,Threads.maxthreadid())
+        length(old)>=count && return nothing
+        slots=Vector{T}(undef,count)
+        copyto!(slots,old)
+        for index in length(old)+1:count
+            slots[index]=holder.make()
+        end
+        @atomic :release holder.slots=slots
+        return nothing
+    end
+    return nothing
+end
+
 include("PredicatesAdaptive.jl") # stages B–D: exact expansions for orient2/orient3
 
 # Points are accepted either as tuples/vectors of coordinates.  Predicates are public
@@ -953,21 +991,10 @@ const _DIAMETRAL_EXPANSION_CAPACITY=20
 # Smallest product magnitude whose fma error term is still exactly
 # representable: floatmin(Float64)·2^53.
 const _DIAMETRAL_PRODUCT_FLOOR=ldexp(floatmin(Float64),53)
-const _DIAMETRAL_SCRATCH=Vector{Vector{Float64}}()
-const _DIAMETRAL_SCRATCH_LOCK=ReentrantLock()
+const _DIAMETRAL_SCRATCH=_ThreadSlots{Vector{Float64}}(
+    ()->Vector{Float64}(undef,_DIAMETRAL_EXPANSION_CAPACITY))
 
-@inline function _diametral_scratch()
-    tid=Threads.threadid()
-    scratch=_DIAMETRAL_SCRATCH
-    if tid>length(scratch)
-        lock(_DIAMETRAL_SCRATCH_LOCK) do
-            while length(scratch)<tid
-                push!(scratch,Vector{Float64}(undef,_DIAMETRAL_EXPANSION_CAPACITY))
-            end
-        end
-    end
-    @inbounds return scratch[tid]
-end
+@inline _diametral_scratch()=_thread_slot(_DIAMETRAL_SCRATCH)
 
 # GROW-EXPANSION(h[1:n], b) in place; returns the new component count.
 @inline function _grow_expansion!(h::Vector{Float64},n::Int,b::Float64)

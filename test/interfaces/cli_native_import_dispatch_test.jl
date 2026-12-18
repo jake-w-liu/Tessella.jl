@@ -364,4 +364,35 @@ end
         @test C.main([path,"-parse_and_exit"])==path
     end
 end
+
+# The session commands reset the process-global API session. With a caller's
+# session open they refuse before creating any output, and the caller keeps
+# its models; without one they run as before.
+@testset "session commands keep an open caller session" begin
+    mktempdir() do directory
+        geo=joinpath(directory,"box.geo")
+        write(geo,"SetFactory(\"OpenCASCADE\");\nBox(1)={0,0,0,1,1,1};\nMesh.MeshSizeMax=.5;\n")
+        output=joinpath(directory,"parts.msh");log=joinpath(directory,"run.log")
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.option("Mesh.Algorithm3D",4)
+            A.model.add("mine")
+            A.model.occ.add_box(0,0,0,2,2,2)
+            A.model.occ.synchronize()
+            failure=try C.main([geo,"-3","-part","2","-o",output,"-log",log]);nothing catch err;err end
+            @test failure isa ArgumentError &&
+                occursin("API session is open",sprint(showerror,failure))
+            @test !ispath(output) && !ispath(log)
+            @test A.model.get_current()=="mine"
+            @test A.model.get_entities(3)==[(3,1)]
+            @test A.option("Mesh.Algorithm3D")==4
+        finally
+            A.finalize()
+        end
+        @test C.main([geo,"-3","-part","2","-o",output])==output
+        @test isfile(output)
+    end
+end
+
 end
