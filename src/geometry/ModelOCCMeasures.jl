@@ -1895,13 +1895,17 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
             !hasproperty(rec,:natural_bounds)
     end
     if local_frame
+        cylinder=false
         for (fid,_) in uses
             rec=kernel.shapes[fid].geometry.geometry
             if rec.occ===:cylinder
-                origin=rec.center
+                origin=rec.center;cylinder=true
                 break
             end
         end
+        # An all-plane shell takes its first face centroid. The global
+        # origin cancelled 1e9-sized fluxes and moved a box centre 30 units.
+        cylinder || (origin=_model_occ_plane_stats(kernel,first(first(uses)))[2])
     end
     V=0.0; M=(0.0,0.0,0.0)
     for (fid,rev) in uses
