@@ -10274,17 +10274,22 @@ end
 # sampling below is not. A shell seen before -- the same Volume in the next
 # generate's working copy -- reuses its box, bit for bit; any change to the
 # geometry it reads gives a different shell and a fresh computation.
-const _BREP_BOUNDS_MEMO=Dict{Any,NTuple{6,Float64}}()
+# The key compares the shell by value (`ModelStructuralKey.jl`): its fitted
+# pcurves hold closures, which `isequal` compares by identity, so a shell and
+# its copy were never equal and the memo never hit for such a Volume.
+const _BREP_BOUNDS_MEMO=Dict{_StructuralKey,NTuple{6,Float64}}()
 const _BREP_BOUNDS_LOCK=ReentrantLock()
 
 function _brep_shell_bounds(m::GeoModel,tag::Int,caller)
     S=_brep_extract(m,tag,caller)
-    hit=lock(()->get(_BREP_BOUNDS_MEMO,S,nothing),_BREP_BOUNDS_LOCK)
+    key=_StructuralKey(S)
+    hit=lock(()->get(_BREP_BOUNDS_MEMO,key,nothing),_BREP_BOUNDS_LOCK)
     hit===nothing || return hit
     bounds=_brep_shell_bounds(S)
     lock(_BREP_BOUNDS_LOCK) do
         length(_BREP_BOUNDS_MEMO)>=64 && empty!(_BREP_BOUNDS_MEMO)
-        _BREP_BOUNDS_MEMO[deepcopy(S)]=bounds
+        copied=deepcopy(S)
+        _BREP_BOUNDS_MEMO[_StructuralKey(copied,key.hash)]=bounds
     end
     return bounds
 end
@@ -10346,8 +10351,22 @@ function _brep_shell_bounds(S::NamedTuple)
         end
         isfinite(umin) && isfinite(vmin) || continue
         n=64
+        # On an analytic carrier the point is defined off the trim as well:
+        # one that `add` would leave the box unchanged by needs no trim
+        # test, which is the expensive part (ray crossings against every
+        # fitted pcurve) and is true of nearly every grid point once the
+        # edge samples are in. The box is the same, bit for bit.
+        analytic=sg.occ in (:cylinder,:cone,:torus)
         for i in 0:n, j in 0:n
             uv=(umin+(umax-umin)*i/n,vmin+(vmax-vmin)*j/n)
+            if analytic
+                P=_brep_surface_eval(sg,uv[1],uv[2])
+                all(k->min(lo[k],P[k])===lo[k] && max(hi[k],P[k])===hi[k],1:3) &&
+                    continue
+                _brep_uv_in_face(S.edges,f,uv,tol) || continue
+                add(P)
+                continue
+            end
             _brep_uv_in_face(S.edges,f,uv,tol) || continue
             add(_brep_surface_eval(sg,uv[1],uv[2]))
         end
