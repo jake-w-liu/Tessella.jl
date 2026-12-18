@@ -176,7 +176,8 @@ function _check_periodic_subfaces(parts::Dict{NTuple{K,Int32},Int}, parents,
         root = _root!(classes,id)
         if get!(quotient,key,root) != root
             kind = K == 2 ? "edges" : "faces"
-            throw(ArgumentError("periodicity would merge distinct $kind at $key"))
+            throw(ArgumentError("periodicity would merge distinct $kind at $key: " *
+                "no periodic link of dimension $(K-1) or higher maps all their corners"))
         end
     end
 end

@@ -188,7 +188,10 @@ node permutations follow the sorted corner vertices, including the edge
 nodes of curved tetrahedra. Periodic links identify vertices in the topology
 while preserving the physical coordinates of both sides. For a Bloch or
 Floquet solver that applies its own phase, pass `identify_periodic=false`
-to retain separate boundary tags and degrees of freedom. The converter
+to retain separate boundary tags and degrees of freedom. An edge or face is
+identified with its image only when a single link of at least its dimension
+maps all of its corners, so each link must list the whole closure of its
+slave entity, as Gmsh and Tessella write them. The converter
 still checks the supplied periodic geometry. Invalid cells,
 inconsistent high-order nodes on shared edges and faces, ambiguous periodic
 edge or face identifications and unmatched tagged faces raise an error. A physical
