@@ -1905,7 +1905,8 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
         end
         # An all-plane shell takes its first face centroid. The global
         # origin cancelled 1e9-sized fluxes and moved a box centre 30 units.
-        cylinder || (origin=_model_occ_plane_stats(kernel,first(first(uses)))[2])
+        cylinder || isempty(uses) ||
+            (origin=_model_occ_plane_stats(kernel,first(first(uses)))[2])
     end
     V=0.0; M=(0.0,0.0,0.0)
     for (fid,rev) in uses
