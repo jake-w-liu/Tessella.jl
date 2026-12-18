@@ -159,6 +159,12 @@ function _run_functional_files(paths)
         flush(stdout)
         elapsed = @elapsed include(path)
         println("Completed ", path, " in ", round(elapsed; digits=2), " s")
+        # Keep files independent of their neighbours in every shard: CLI
+        # session commands refuse to replace an API session left open.
+        if Tessella.API.CURRENT[] !== nothing
+            println("Closing the API session left open by ", path)
+            Tessella.API.finalize()
+        end
         flush(stdout)
     end
 end
