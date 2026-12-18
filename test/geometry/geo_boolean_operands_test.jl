@@ -408,3 +408,36 @@ end
         @test count(loops->length(loops)==2,values(ex.model.surfaces))==2
     end
 end
+
+# Points and curves split orthogonal solids only through the standalone
+# statement. Every declined form names its reason, keeps the original
+# model and lets the script continue to a valid mesh.
+@testset "declined mixed-dimensional fragments explain themselves" begin
+    box="""
+        SetFactory("OpenCASCADE");
+        Box(1)={0,0,0,1,1,1};
+        """
+    probe="Point(50)={0.5,0.5,0};Point(51)={0.5,0.5,1};Line(55)={50,51};\n"
+    cases=(
+        ("v()=BooleanFragments{Volume{1};Delete;}{Curve{55};Point{50,51};Delete;};",
+         probe,"a captured result list is not available"),
+        ("BooleanFragments{Volume{1};}{Curve{55};Point{50,51};}",
+         probe,"both operands need the Delete flag"),
+        ("BooleanFragments{Volume{1};Delete;}{Curve{55};Point{50,51};Delete;}",
+         "Point(50)={0.2,0.2,0};Point(51)={0.8,0.7,1};Line(55)={50,51};\n",
+         "every curve must be parallel to a coordinate axis"),
+        ("BooleanFragments{Volume{1};Delete;}{Point{101:400};Delete;}",
+         join(("Point($(100+i))={$(i/301),0.5,0.5};" for i in 1:300),"\n")*"\n",
+         "the limits are 256 per axis"),
+        ("Field[1]=MathEval;Field[1].F=\"0.3\";\n" *
+         "BooleanFragments{Volume{1};Delete;}{Curve{55};Point{50,51};Delete;}",
+         probe,"define mesh size Fields after the fragment"))
+    for (statement,setup,reason) in cases
+        ex=_execute_geo_source(box*setup*statement*"\n";mesh_dim=3)
+        @test "Could not apply boolean operator" in ex.errors
+        @test any(e->occursin(reason,e),ex.errors)
+        # The failed edit leaves the original box usable for meshing.
+        @test length(ex.model.volumes)==1
+        @test validate(ex.mesh).ok && size(ex.mesh.tets,2)>0
+    end
+end

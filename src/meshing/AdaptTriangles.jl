@@ -296,11 +296,81 @@ function _adapt_tri_collapse(m,scores,vertices,ratio,qmin)
     return _adapt_compact(result,vertices),collapsed
 end
 
+# Triangle quality from three edge lengths (Heron); zero when degenerate.
+@inline function _adapt_metric_quality(a,b,c)
+    s=(a+b+c)*(-a+b+c)*(a-b+c)*(a+b-c)
+    s>0 || return 0.0
+    return sqrt(3*s)/(a*a+b*b+c*c)
+end
+
+# Edge flips in the metric. Bisection alone refines a stretched target by
+# cascading needles across the transition. Swap the diagonal of two
+# triangles when it raises their worst quality. Measure all four candidate
+# triangles in one metric, sampled at the quadrilateral centroid: lengths
+# integrated edge by edge may violate the triangle inequality on a graded
+# field and rate a sound triangle as degenerate, inviting a sliver.
+# Segments, the outer boundary and interfaces between owners stay fixed;
+# the exact orientation predicate in the mesh plane rejects nonconvex
+# quadrilaterals.
+function _adapt_tri_flip(m,field,entities,sweeps::Int=8)
+    plane=_adapt_plane_axes(m)
+    plane===nothing && return m,0
+    tris=copy(m.tris)
+    fixed=Set{_AdaptEdge}(_adapt_ek(m.segs[1,s],m.segs[2,s]) for s in axes(m.segs,2))
+    contexts=entities[2]
+    orient(a,b,c)=_adapt_tri_sign(m,(a,b,c),plane)
+    function quality(at,a,b,c,context)
+        len(u,v)=(d=_adapt_point(m,v).-_adapt_point(m,u);
+                  hypot(d...)/directional_size(field,at,d;entity=context))
+        return _adapt_metric_quality(len(a,b),len(b,c),len(c,a))
+    end
+    flips=0
+    for _ in 1:sweeps
+        # Edge → incident (triangle, local opposite vertex) for this sweep.
+        incident=Dict{_AdaptEdge,Vector{Tuple{Int32,Int}}}()
+        for t in axes(tris,2), k in 1:3
+            e=_adapt_ek(tris[mod1(k+1,3),t],tris[mod1(k+2,3),t])
+            push!(get!(Vector{Tuple{Int32,Int}},incident,e),(Int32(t),k))
+        end
+        touched=falses(size(tris,2))
+        done=0
+        for e in sort!(collect(keys(incident)))
+            hits=incident[e]
+            length(hits)==2 && !(e in fixed) || continue
+            (t1,k1),(t2,k2)=hits
+            (touched[t1] || touched[t2]) && continue
+            tag=m.tri_tag[t1]
+            tag==m.tri_tag[t2] || continue
+            # t1 = (c, a, b) and t2 = (d, b, a) share the edge a-b.
+            c=tris[k1,t1];a=tris[mod1(k1+1,3),t1];b=tris[mod1(k1+2,3),t1]
+            d=tris[k2,t2]
+            tris[mod1(k2+1,3),t2]==b && tris[mod1(k2+2,3),t2]==a || continue
+            s=orient(c,a,b)
+            s!=0 && orient(c,a,d)==s && orient(d,b,c)==s || continue
+            context=contexts===nothing ? nothing : contexts[tag]
+            at=(_adapt_point(m,a).+_adapt_point(m,b).+_adapt_point(m,c).+_adapt_point(m,d))./4
+            old=min(quality(at,c,a,b,context),quality(at,d,b,a,context))
+            new=min(quality(at,c,a,d,context),quality(at,d,b,c,context))
+            new>old*(1+1e-3)+1e-12 || continue
+            tris[1,t1],tris[2,t1],tris[3,t1]=c,a,d
+            tris[1,t2],tris[2,t2],tris[3,t2]=d,b,c
+            touched[t1]=touched[t2]=true
+            done+=1
+        end
+        flips+=done
+        done==0 && break
+    end
+    flips==0 && return m,0
+    result=Mesh(m.coords;segs=m.segs,seg_tag=m.seg_tag,tris,tri_tag=m.tri_tag)
+    validate(result).ok || return m,0
+    return result,flips
+end
+
 function _adapt_triangles(m,field,entities,vertices,niter,ratio,qmin,
                           max_nodes,max_triangles,strict,caller)
     size(m.coords,2)<=max_nodes && size(m.tris,2)<=max_triangles ||
         throw(ArgumentError("$caller: input mesh exceeds the node or triangle limit"))
-    mesh=m;splits=0;collapses=0;iterations=0
+    mesh=m;splits=0;collapses=0;iterations=0;flips=0
     scores=_adapt_scores(mesh,field,entities,vertices)
     # Coarsen before refining to avoid repeatedly contracting and bisecting
     # the same star in an anisotropic region. The final conforming pass,
@@ -310,6 +380,8 @@ function _adapt_triangles(m,field,entities,vertices,niter,ratio,qmin,
         mesh,done=_adapt_tri_collapse(mesh,scores,vertices,ratio,qmin)
         done==0 && break
         collapses+=done
+        mesh,swapped=_adapt_tri_flip(mesh,field,entities)
+        flips+=swapped
         scores=_adapt_scores(mesh,field,entities,vertices)
     end
     while niter>0
@@ -333,11 +405,13 @@ function _adapt_triangles(m,field,entities,vertices,niter,ratio,qmin,
             append!(vertices,Iterators.repeated(nothing,length(marks)))
         end
         splits+=1
+        mesh,swapped=_adapt_tri_flip(mesh,field,entities)
+        flips+=swapped
         scores=_adapt_scores(mesh,field,entities,vertices)
     end
     diag=validate(mesh)
     diag.ok || throw(ArgumentError(
         "$caller: adaptive refinement produced an invalid surface: "*join(diag.messages,"; ")))
-    return mesh,(iterations=iterations,splits=splits,collapses=collapses,swaps=0,
+    return mesh,(iterations=iterations,splits=splits,collapses=collapses,swaps=flips,
                  unresolved_edges=count(>(1+1e-9),values(scores)))
 end

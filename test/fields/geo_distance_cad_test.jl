@@ -73,4 +73,45 @@ end
     end
 end
 
+
+# The samples and distances depend on relative position only. Offsets of 1
+# and 100 keep the sphere and arc values within a few ulps of the offset.
+@testset "CAD distance is unchanged by translation" begin
+    for o in (0.0, 1.0, 100.0)
+        mktempdir() do dir
+            path = joinpath(dir, "shifted.geo")
+            write(path, """
+                SetFactory("OpenCASCADE");
+                Sphere(1) = {$o,$o,$o,0.5};
+                Point(10) = {$(o+2),$o,$o}; Point(11) = {$(o+1),$o,$o}; Point(12) = {$(o+1),$(o+1),$o};
+                Circle(20) = {10,11,12};
+                """)
+            A.initialize()
+            try
+                A.open(path)
+                f = A.mesh.field.add("Distance")
+                A.mesh.field.set_numbers(f,"SurfacesList",[1.])
+                A.mesh.field.set_number(f,"Sampling",24.)
+                g = A.mesh.field.add("Distance")
+                A.mesh.field.set_numbers(g,"CurvesList",[20.])
+                A.mesh.field.set_number(g,"Sampling",5.)
+                A.mesh.field.set_as_background_mesh(f)
+                sphere = A._session_size_field_locked(A.CURRENT[];raw=true)
+                A.mesh.field.set_as_background_mesh(g)
+                arc = A._session_size_field_locked(A.CURRENT[];raw=true)
+                tol = 64eps(max(o,1.0))
+                @test 0.45 < Tessella.field_value(sphere,o,o,o) <= 0.5
+                for p in ((0.,0.,0.5),(0.,-0.5,0.),(0.5,0.,0.))
+                    @test Tessella.field_value(sphere,(p.+o)...) < 0.08
+                end
+                @test Tessella.field_value(arc,o+1+sqrt(0.5),o+sqrt(0.5),o) < tol
+                @test Tessella.field_value(arc,o+1,o,o) ≈ 1.0 atol=tol
+                @test Tessella.field_value(arc,o+2,o,o) ≈ 2sin(pi/16) atol=tol
+            finally
+                A.finalize()
+            end
+        end
+    end
+end
+
 end
