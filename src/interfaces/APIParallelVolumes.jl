@@ -535,6 +535,7 @@ function _parallel_volume_attempt(working::GeoModel,work::_ParallelVolumeWork,
     out=try
         body=()->begin
             entry_seed=detached_options.random_state[]
+            flips=Model._model_orientation_flip_set(working)
             produced=mesh_model_volume(working,work.tag;
                 size_field,_extrude_scope=nothing,
                 _extrude_working_model=true,_mesh_input=input,
@@ -547,7 +548,8 @@ function _parallel_volume_attempt(working::GeoModel,work::_ParallelVolumeWork,
             diffs,foreign=_parallel_curve_param_diffs(
                 working.curve_params,base_params,work.footprint)
             foreign || (foreign=_parallel_model_foreign_writes(working,m))
-            (produced,diffs,entry_seed,detached_options.random_state[],foreign)
+            (produced,diffs,entry_seed,detached_options.random_state[],foreign,
+             Model._model_orientation_flip_changes(flips,working))
         end
         (;ok=true,value=precise ?
             GmshLibm._with_win_cli_precision(body) : body())
@@ -616,7 +618,7 @@ function _parallel_volume_fill!(results::Vector{Any},range,m::GeoModel,
         detached_options=_parallel_task_options(options,
             get(entry_seeds,index,base_seed);sinks)
         results[index]=(_parallel_volume_attempt(
-            Model._model_mesh_transaction_copy(m),work,m,input,
+            _parallel_working_copy(m),work,m,input,
             detached_options,geom_points,base_params,hn,hc;
             periodic_surface_pairs,optimize_pyramids,precise,size_field),
             hn,hc,base_dirty,geom_points,base_seed,sinks)
@@ -773,11 +775,12 @@ function _parallel_volume_product(m::GeoModel,work::_ParallelVolumeWork,
             _geometry_points=_higher_geometry_source_points(
                 assembly,geometry_birth))
     end
-    produced,diffs,seed_in,seed_out,foreign=out.value
+    produced,diffs,seed_in,seed_out,foreign,flips=out.value
     _PARALLEL_ADOPTED[]+=1
     seed_out!=seed_in && (_PARALLEL_SEED_ADOPTED[]+=1)
     _parallel_replay_sinks!(options,sinks)
     _parallel_replay_param_diffs!(m,diffs)
+    Model._model_apply_orientation_flips!(m,flips)
     seed_out==seed_in || (options.random_state[]=seed_out)
     return _parallel_volume_remap_production(produced,
         assembly.node_max-hn,assembly.cell_max-hc,hn,hc)
@@ -885,7 +888,7 @@ function _parallel_volume_spawn!(results::Vector{Any},index::Int,m::GeoModel,
         dirty::_ParallelDirty,geometry_birth;
         periodic_surface_pairs,optimize_pyramids,precise::Bool,
         size_field=nothing,entry_seed::Union{Nothing,UInt32}=nothing)
-    working=Model._model_mesh_transaction_copy(m)
+    working=_parallel_working_copy(m)
     hn=assembly.node_max;hc=assembly.cell_max
     base_params=_parallel_surface_param_refs(m)
     geom_points=_higher_geometry_source_points(assembly,geometry_birth)
