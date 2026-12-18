@@ -129,6 +129,8 @@ const _COMPILED_REGRESSIONS = (
     "interfaces/api_occ_face_builder_order_test.jl",
     "interfaces/gmsh_names_test.jl",
     "geometry/occ_loft_circle_sections_test.jl",
+    "interfaces/api_occ_boolean_crossed_cylinders_test.jl",
+    "geometry/model_boolean_swept_tube_test.jl",
 )
 
 function _run_functional_files(paths)
@@ -431,6 +433,7 @@ end
         "interfaces/api_occ_affine_shapes_test.jl",
         "interfaces/api_occ_revolve_spline_test.jl",
         "interfaces/api_occ_boolean_crossed_cylinders_test.jl",
+        "geometry/model_boolean_swept_tube_test.jl",
         "geometry/metric_area_sign_test.jl",
         "interfaces/api_occ_boolean_tangent_sphere_test.jl",
         "interfaces/api_occ_transform_owned_vertex_test.jl",
