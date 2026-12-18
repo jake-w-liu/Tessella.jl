@@ -57,4 +57,43 @@ using .Oracles
     Base.JLOptions().compile_enabled != 3 &&
         @test _ic_alloc((1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)) == 0
 end
+
+# Each scratch slot belongs to the thread running the task that took it. A
+# task that waited for slot growth may resume on another thread; it must take
+# that thread's slot, never the one of the thread it started on. With one
+# thread this only checks the growth path.
+@testset "predicate scratch follows the running thread" begin
+    for holder in (P._ADAPTIVE_SCRATCH, P._EXPANSION_POOLS, P._DIAMETRAL_SCRATCH)
+        stale = Threads.Atomic{Int}(0)
+        for _ in 1:20
+            lock(holder.lock)
+            @atomic holder.slots = empty(@atomic holder.slots)
+            tasks = [Threads.@spawn begin
+                slot = P._thread_slot(holder)
+                slots = @atomic holder.slots
+                tid = Threads.threadid()
+                tid <= length(slots) && slots[tid] === slot ||
+                    Threads.atomic_add!(stale, 1)
+            end for _ in 1:4Threads.nthreads()]
+            sleep(0.005)
+            unlock(holder.lock)
+            foreach(wait, tasks)
+        end
+        @test stale[] == 0
+    end
+    # Concurrent exact evaluations agree with the serial ones.
+    points = [(1.0 + k * eps(), 0.0, 0.0) for k in 0:63]
+    serial = [insphere((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0),
+                       (0.0, 0.0, 1.0), p) for p in points]
+    serial_orient = [orient3((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (2.0, 2.0, 2.0 + k * eps(2.0)),
+                             (3.0, 1.0, 2.0)) for k in 0:63]
+    concurrent = fetch.([Threads.@spawn begin
+        yield()
+        (insphere((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), points[k]),
+         orient3((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (2.0, 2.0, 2.0 + (k - 1) * eps(2.0)),
+                 (3.0, 1.0, 2.0)))
+    end for k in 1:64])
+    @test first.(concurrent) == serial
+    @test last.(concurrent) == serial_orient
+end
 end

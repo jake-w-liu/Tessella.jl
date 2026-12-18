@@ -20,7 +20,8 @@ neighbours/tet, one opposite each vertex) plus a free list.
 """
 module Mesh3D
 
-using ..Predicates: orient3, orient3_sos, insphere_sos, incircle3_sos, orient2
+using ..Predicates: orient3, orient3_sos, insphere_sos, incircle3_sos, orient2,
+                    _ThreadSlots, _thread_slot
 using ..MeshTypes: Mesh, tet_dihedral_extrema, validate, is_closed_manifold, boundary_edges, boundary_faces, tet_signed_volume, _pinch_link_chi,
                    _tet_tables, _tet_tables_faces!, _sort_face_bucket!
 using ..Elements: MixedMesh, ElementBlock,
@@ -762,17 +763,10 @@ mutable struct _SpokeTable
 end
 _SpokeTable() = _SpokeTable(zeros(UInt64, 1024), zeros(Int32, 1024), zeros(Int8, 1024),
                             zeros(Int, 1024), 0, 0)
-const _SPOKE_TABLES = Vector{_SpokeTable}()
-const _SPOKE_TABLES_LOCK = ReentrantLock()
+const _SPOKE_TABLES = _ThreadSlots{_SpokeTable}(_SpokeTable)
 
 function _spoke_table(nentries::Int)
-    tid = Threads.threadid()
-    if tid > length(_SPOKE_TABLES)
-        lock(_SPOKE_TABLES_LOCK) do
-            while length(_SPOKE_TABLES) < tid; push!(_SPOKE_TABLES, _SpokeTable()); end
-        end
-    end
-    S = @inbounds _SPOKE_TABLES[tid]
+    S = _thread_slot(_SPOKE_TABLES)
     _clear_spoke_table!(S)                    # leftovers of an aborted insertion
     if 2 * nentries > length(S.keys)          # load factor <= 1/2
         n = 1024; while n < 2 * nentries; n *= 2; end
