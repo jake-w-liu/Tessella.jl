@@ -145,16 +145,32 @@ for the opposite width, which defaults to the first width. Technique 6
 ignores the circle count. The target count in technique 2 sets the scale
 before size limits and conformity constraints, so actual counts can differ.
 
-Tessella adapts coplanar triangles and tetrahedra by splitting long
-edges and collapsing short interior edges. The volume pass also swaps
-poor-quality tetrahedra. Splitting subdivides coincident lower-dimensional cells.
+With `meshAll = 0`, Tessella adapts coplanar triangles and tetrahedra by
+splitting long edges and collapsing short interior edges. The planar pass
+also flips edges that raise the worst metric quality of their two
+triangles, so a narrow stretched band does not fill with needles. The
+volume pass swaps poor-quality tetrahedra but has no metric swaps, so it
+approaches a stretched band with many small tetrahedra and can leave edges
+above the target with a warning. Use `meshAll = 1` for such a band in a
+volume. Splitting subdivides coincident lower-dimensional cells.
 Coarsening preserves boundary nodes, embedded points and material interfaces.
 These native operations preserve entity ownership and physical groups.
 They use straight edges and do not reproduce BAMG or MMG connectivity.
 On repeated adaptation, surviving nodes and unchanged elements retain
 their tags. New tags start above the previous maximum for each kind.
-Use `meshAll = 0`. A nonzero value emits a warning and still adapts the
-current simplices, without regenerating all dimensions from CAD.
+
+A nonzero `meshAll` regenerates every dimension from the CAD model, as in
+Gmsh. Each pass builds the metric again, so a technique 2 target is scaled
+by the current mesh. It installs the metric as the only background field and meshes curves, surfaces and volumes with
+algorithm 7, an integration precision of 1e-4 and no point sizes. The
+loop stops after `iterations` passes, or after more than three passes once
+the element count changes by less than one percent. The previous options
+are then restored and tags are numbered afresh. Unlike Gmsh, which deletes
+every `Field` after `AdaptMesh`, Tessella keeps them. Gmsh's BAMG and MMG
+produce different elements, so compare sizes and counts, not
+connectivity. Discrete entities have no CAD to regenerate from, so use
+`meshAll = 0` for them. If a pass fails, the previous mesh, its tags and
+the options are restored.
 
 For existing Tessella scripts, `AdaptMesh {1} {} {{}} {2, 0};` retains
 the background sizing field. A single `Field` tag with optional
@@ -229,8 +245,14 @@ to a solver. A selected group can contain more than one elementary face.
 This path requires closed orthogonal shells in an unmeshed model. It limits
 the partition to 256 intervals per axis, 100,000 coordinate cells and 512
 tool curves, with an additional work limit based on the number of entities.
-It does not implement ordered return lists, arbitrary CAD intersections,
-or the corresponding mixed point and curve operations in the session API.
+It does not implement ordered return lists, retained operands, arbitrary
+CAD intersections, or the corresponding mixed point and curve operations
+in the session API. When the statement falls outside this path, the
+recoverable `Could not apply boolean operator` diagnostic is preceded by
+the reason, for example a captured `v() = BooleanFragments` result, a
+missing `Delete` flag, a `Field` defined before the fragment, a diagonal
+curve or a coordinate limit. The model is left unchanged and the script
+continues.
 
 ## Protecting input files
 

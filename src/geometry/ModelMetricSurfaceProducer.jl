@@ -399,7 +399,7 @@ function _metric_surface_boundary_grade!(m,tag,field,target,options,input,
                                                        tag,field,caller))
         end
         worst<=target && return authority,limit
-        scale=max(scale*1.02,(worst/target)^2)
+        scale*=max((worst/target)^2,1.05)
         grading=_MetricScaledAniso(field,scale)
     end
     return authority,limit
