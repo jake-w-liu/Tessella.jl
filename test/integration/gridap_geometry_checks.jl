@@ -94,3 +94,123 @@ end
     # All four nodes increase in parameter order but x'(1/2) is negative.
     @test_throws ArgumentError gridap_model(segment([0.,1.,0.49,0.51]))
 end
+
+@testset "Periodic Kuhn boxes in one, two and three directions" begin
+    # Kuhn cubes (or squares) of unit size. Every slave side lists its
+    # closure, so edge and corner nodes belong to several links, as Gmsh
+    # writes them. Shuffled node IDs move the sorted corner order.
+    function kuhn_box(D, n, periodic; shuffle=false)
+        grid = CartesianIndices(ntuple(_ -> 0:n, D))
+        order = shuffle ? [mod(7i, length(grid)) + 1 for i in 0:length(grid)-1] :
+            collect(1:length(grid))
+        id(c) = Int32(order[LinearIndices(grid)[(c .+ 1)...]])
+        x = zeros(3, length(grid))
+        for c in grid
+            x[1:D, id(Tuple(c))] .= Tuple(c)
+        end
+        unit(a) = ntuple(i -> Int(i == a), D)
+        cells = Int32[]
+        for c in CartesianIndices(ntuple(_ -> 0:n-1, D))
+            for p in (D == 3 ? ((1,2,3),(1,3,2),(2,1,3),(2,3,1),(3,1,2),(3,2,1)) : ((1,2),(2,1)))
+                corners = [Tuple(c)]
+                for a in p
+                    push!(corners, corners[end] .+ unit(a))
+                end
+                ids = id.(corners)
+                # Odd axis permutations are inverted; swap two corners.
+                isodd(count(i -> p[i] > p[i+1], 1:D-1) + (D == 3 && p[1] > p[3])) &&
+                    ((ids[2], ids[3]) = (ids[3], ids[2]))
+                append!(cells, ids)
+            end
+        end
+        links = MixedPeriodicLink[]
+        for a in 1:D
+            periodic[a] || continue
+            slaves = [c for c in Tuple.(grid) if c[a] == n]
+            masters = [Base.setindex(c, 0, a) for c in slaves]
+            shift = Float64[i == j for i in 1:4, j in 1:4]
+            shift[a, 4] = n
+            push!(links, MixedPeriodicLink(D-1, 2a, 2a-1, id.(slaves), id.(masters); affine=shift))
+        end
+        # Boundary facets carry the entities that the links name.
+        cells = reshape(cells, D+1, :)
+        seen = Dict{Vector{Int32},Int}()
+        for cell in eachcol(cells), skip in 1:D+1
+            facet = sort!(cell[setdiff(1:D+1, skip)])
+            seen[facet] = get(seen, facet, 0) + 1
+        end
+        facets = sort!([f for (f,k) in seen if k == 1])
+        sides = map(facets) do f
+            a = findfirst(axis -> allequal(x[axis, f]), 1:D)
+            Int32(2a - (x[a, f[1]] == 0))
+        end
+        blocks = [ElementBlock(D == 3 ? 4 : 2, cells), ElementBlock(D == 3 ? 2 : 1, reduce(hcat, facets))]
+        # MSH 4.1 stores nodes per entity. Classify each boundary node on
+        # one side containing it and the rest on the volume.
+        box(a, side) = Tuple(i == a || i == a + 3 ? side : (i > 3 ? n : 0) for i in 1:6)
+        entities = Dict((D, 1) => MixedEntity(D, 1, box(0, 0)))
+        for a in 1:D, side in (0, n)
+            tag = 2a - (side == 0)
+            entities[(D-1, tag)] = MixedEntity(D-1, tag, box(a, side))
+        end
+        owner = fill((D, 1), size(x, 2))
+        for (f, side) in zip(facets, sides), v in f
+            owner[v] = (D-1, Int(side))
+        end
+        nc, nf = size(cells, 2), length(facets)
+        data = MixedEntityData(entities; node_entities=owner,
+            node_parametric=fill(nothing, size(x, 2)), external_node_tags=collect(1:size(x, 2)),
+            block_entities=[ones(Int32, nc), sides], external_element_tags=[collect(1:nc), collect(nc+1:nc+nf)])
+        return MixedMesh(x, blocks; periodic_links=links, entity_data=data)
+    end
+    # Kuhn edges point along the nonzero 0/1 vectors. A periodic axis has
+    # n base positions, an open axis n+1-d.
+    function counts(D, n, periodic)
+        extent(d) = prod(periodic[a] ? n : n + 1 - d[a] for a in 1:D)
+        directions = filter(any, collect(Iterators.product(ntuple(_ -> (false,true), D)...)))
+        return extent(ntuple(_ -> 0, D)), sum(d -> extent(Int.(d)), directions)
+    end
+    function topology(model)
+        topo = G.get_grid_topology(model)
+        return [G.num_faces(topo, d) for d in 0:G.num_cell_dims(model)]
+    end
+    mktempdir() do dir
+        for D in (2, 3), k in 1:D, shuffle in (false, true)
+            periodic = ntuple(a -> a <= k, D)
+            mesh = kuhn_box(D, 3, periodic; shuffle)
+            vertices, edges = counts(D, 3, periodic)
+            for version in (2.2, 4.1), binary in (false, true)
+                path = joinpath(dir, "kuhn.msh")
+                write_mixed_msh(path, mesh; version, binary)
+                @test length(read_mixed_msh(path).periodic_links) == k
+                for identify in (true, false)
+                    model = gridap_model(path; identify_periodic=identify)
+                    faces = topology(model)
+                    # Identified boxes are tori or solid tori: Euler characteristic 0.
+                    @test sum((-1)^d * faces[d+1] for d in 0:D) == (identify ? 0 : 1)
+                    @test faces[end] == (D == 3 ? 6 : 2) * 3^D
+                    if identify
+                        @test faces[1:2] == [vertices, edges]
+                    else
+                        @test faces[1] == 4^D
+                    end
+                end
+            end
+        end
+        # Order-one Nédélec spaces carry face moments whose orientation must
+        # agree across the identified sides. A periodic constant field is
+        # then reproduced exactly.
+        model = gridap_model(kuhn_box(3, 3, (true,true,true); shuffle=true))
+        @test topology(model) == [27, 189, 324, 162]
+        space = TestFESpace(model, ReferenceFE(nedelec, Float64, 1); conformity=:Hcurl)
+        @test num_free_dofs(space) == 2*189 + 2*324
+        field = VectorValue(1.0, -2.0, 0.5)
+        u = interpolate(x -> field, TrialFESpace(space))
+        dΩ = Measure(Triangulation(model), 4)
+        @test sum(∫((u - field) ⋅ (u - field))dΩ) < 1e-20
+        # Two cells per period make distinct edges share both endpoint
+        # classes; Gridap cannot represent them.
+        @test_throws "merge distinct edges" gridap_model(kuhn_box(3, 2, (true,false,false)))
+        @test_throws "merge distinct edges" gridap_model(kuhn_box(2, 2, (false,true)))
+    end
+end

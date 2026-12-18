@@ -218,4 +218,49 @@ end
         end
     end
 end
+
+@testset "Unsupported MED and CGNS content is not dropped" begin
+    hdf = Base.get_extension(Tessella,:TessellaHDF5Ext)
+    node(f,parent,name,label) = hdf.ascii_attr(create_group(f[parent],name),"label",label,33)
+    function step(f)
+        mesh = f["ENS_MAA/Mesh"]
+        return mesh[only(keys(mesh))]
+    end
+    profile(name) = f -> begin
+        g = step(f)[name]
+        HDF5.delete_attribute(g,"PFL")
+        hdf.ascii_attr(g,"PFL","nodes_on_wall")
+    end
+    med = (
+        "MED profiles" => profile("NOE"),
+        "MED profiles" => profile("MAI/TE4"),
+        "nodal connectivity" => f -> HDF5.delete_object(step(f),"MAI/TR3/NOD"),
+        "No elements" => f -> HDF5.delete_object(step(f),"MAI"))
+    zone = "Base/Mesh"
+    cgns = (
+        "DiscreteData" => f -> node(f,zone,"Data","DiscreteData_t"),
+        "ZoneSubRegion" => f -> node(f,zone,"Region","ZoneSubRegion_t"),
+        "ArbitraryGridMotion" => f -> node(f,zone,"Motion","ArbitraryGridMotion_t"),
+        "RigidGridMotion" => f -> node(f,zone,"Motion","RigidGridMotion_t"),
+        "boundary data" => f -> begin
+            node(f,"$zone/ZoneBC/V_7","Values","BCDataSet_t")
+            node(f,"$zone/ZoneBC/V_7/Values","Dirichlet","BCData_t")
+        end)
+    mktempdir() do dir
+        for (kind,reader,writer) in formats, (message,mutate!) in (kind=="med" ? med : cgns)
+            path = joinpath(dir,"unsupported.$kind")
+            writer(path,fixture())
+            h5open(mutate!,path,"r+")
+            @test_throws message reader(path)
+            # The failed read must release the file, also on Windows.
+            rm(path)
+        end
+        # Boundary data sets without values only restate the BC type.
+        path = joinpath(dir,"typed.cgns")
+        write_cgns = formats[2][3]
+        write_cgns(path,fixture())
+        h5open(f -> node(f,"$zone/ZoneBC/V_7","Type","BCDataSet_t"),path,"r+")
+        check_mesh(formats[2][2](path))
+    end
+end
 end
