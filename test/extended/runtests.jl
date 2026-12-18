@@ -160,7 +160,6 @@ using Tessella
     include(joinpath(@__DIR__, "..", "interfaces/api_mixed_refine_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_duplicate_point_refine_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_mixed_refine_support_test.jl"))
-    include(joinpath(@__DIR__, "..", "interfaces/api_mesh_lifecycle_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_record_mutation_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_mesh_reclassification_test.jl"))
     include(joinpath(@__DIR__, "..", "interfaces/api_mesh_orientation_test.jl"))

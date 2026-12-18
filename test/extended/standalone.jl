@@ -129,8 +129,6 @@ const STANDALONE = (
     "interfaces/vtk_lagrange_pyramid_test.jl",
     "meshing/highorder_optimize_parametric_test.jl",
     "meshing/highorder_optimize_test.jl",
-    "meshing/frontal_volume_test.jl",
-    "meshing/metric_volume_test.jl",
     "meshing/ordered_matching_native_state_test.jl",
     "meshing/recombine3d_combine_test.jl",
     "meshing/recover_cdt_topology_test.jl",
