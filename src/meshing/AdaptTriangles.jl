@@ -210,7 +210,7 @@ end
 # A legal contraction merges two interior vertex links along exactly two
 # common neighbors. Protect the worst local quality and test orientations in
 # the dominant coordinate plane with the exact sign predicate.
-function _adapt_tri_can_collapse(m,stars,src,dst,plane,qmin,neighbors)
+function _adapt_tri_can_collapse(m,stars,src,dst,plane,qmin,neighbors,guard=nothing)
     empty!(neighbors)
     for t in stars[dst], k in 1:3
         v=m.tris[k,t]
@@ -226,10 +226,11 @@ function _adapt_tri_can_collapse(m,stars,src,dst,plane,qmin,neighbors)
         end
     end
     shared==2 || return false
+    rate(tri,t)=guard===nothing ? _adapt_tri_gamma(m,tri) : guard.quality(dst,tri,m.tri_tag[t])
     old=1.0;new=1.0
     for t in stars[src]
         tri=ntuple(i->m.tris[i,t],3)
-        old=min(old,_adapt_tri_gamma(m,tri))
+        old=min(old,rate(tri,t))
         dst in tri && continue
         for v in tri
             v in neighbors && return false
@@ -237,12 +238,45 @@ function _adapt_tri_can_collapse(m,stars,src,dst,plane,qmin,neighbors)
         replacement=ntuple(i->tri[i]==src ? dst : tri[i],3)
         s=_adapt_tri_sign(m,tri,plane)
         s!=0 && _adapt_tri_sign(m,replacement,plane)==s || return false
-        new=min(new,_adapt_tri_gamma(m,replacement))
+        if guard!==nothing
+            for v in tri
+                v==src || guard.length(dst,v,m.tri_tag[t]) || return false
+            end
+        end
+        new=min(new,rate(replacement,t))
     end
     return new+1e-12>=min(qmin,old)
 end
 
-function _adapt_tri_collapse(m,scores,vertices,ratio,qmin)
+# After refinement, a collapse must not create an edge above the target,
+# and it rates the star in the metric at the surviving vertex: a stretched
+# target makes the Euclidean quality of a sound anisotropic star small.
+function _adapt_length_guard(m,field,entities,vertices)
+    contexts=entities[2]
+    function length(a,b,tag)
+        p=_adapt_point(m,a);q=_adapt_point(m,b)
+        context=contexts===nothing ? nothing : contexts[tag]
+        metric_edge_length(field,p,q;entity=context)<=1 || return false
+        vertices===nothing && return true
+        for (v,x,y) in ((a,p,q),(b,q,p))
+            owner=vertices[v]
+            owner===nothing && continue
+            dir=y.-x
+            hypot(dir...)<=directional_size(field,x,dir;entity=owner) || return false
+        end
+        return true
+    end
+    function quality(at,tri,tag)
+        x=_adapt_point(m,at)
+        context=contexts===nothing ? nothing : contexts[tag]
+        len(u,v)=(d=_adapt_point(m,v).-_adapt_point(m,u);
+                  hypot(d...)/directional_size(field,x,d;entity=context))
+        return _adapt_metric_quality(len(tri[1],tri[2]),len(tri[2],tri[3]),len(tri[3],tri[1]))
+    end
+    return (;length,quality)
+end
+
+function _adapt_tri_collapse(m,scores,vertices,ratio,qmin;guard=nothing)
     short=sort!([(score,e) for (e,score) in scores if score<ratio])
     isempty(short) && return m,0
     plane=_adapt_plane_axes(m)
@@ -275,7 +309,8 @@ function _adapt_tri_collapse(m,scores,vertices,ratio,qmin)
         a,b=edge
         (locked[a] || locked[b]) && continue
         for (src,dst) in ((b,a),(a,b))
-            _adapt_tri_can_collapse(m,stars,src,dst,plane,qmin,neighbors) || continue
+            _adapt_tri_can_collapse(m,stars,src,dst,plane,qmin,neighbors,
+                guard===nothing ? nothing : guard(m)) || continue
             target[src]=dst
             # Batch disjoint stars. All decisions refer to the original
             # connectivity, even when neighboring candidates share a vertex.
@@ -366,6 +401,9 @@ function _adapt_tri_flip(m,field,entities,sweeps::Int=8)
     return result,flips
 end
 
+const _ADAPT_TRI_MAX_PASSES=200
+const _ADAPT_TRI_MAX_COARSEN=32
+
 function _adapt_triangles(m,field,entities,vertices,niter,ratio,qmin,
                           max_nodes,max_triangles,strict,caller)
     size(m.coords,2)<=max_nodes && size(m.tris,2)<=max_triangles ||
@@ -384,30 +422,50 @@ function _adapt_triangles(m,field,entities,vertices,niter,ratio,qmin,
         flips+=swapped
         scores=_adapt_scores(mesh,field,entities,vertices)
     end
-    while niter>0
-        marks=Dict{_AdaptEdge,Int32}()
-        nv=size(mesh.coords,2)
-        for e in sort!([edge for (edge,score) in scores if score>1+1e-9])
-            p=_adapt_point(mesh,e[1]);q=_adapt_point(mesh,e[2])
-            mid=p.*0.5.+q.*0.5
-            if mid==p || mid==q
-                strict && throw(ArgumentError("$caller: no representable midpoint for edge $e"))
-                continue
+    # Bisect every edge above the target, then flip. Each pass at least
+    # halves the marked edges; a bounded number of passes keeps a target
+    # below Float64 resolution from growing the mesh without end.
+    function refine!()
+        for _ in 1:_ADAPT_TRI_MAX_PASSES
+            marks=Dict{_AdaptEdge,Int32}()
+            nv=size(mesh.coords,2)
+            for e in sort!([edge for (edge,score) in scores if score>1+1e-9])
+                p=_adapt_point(mesh,e[1]);q=_adapt_point(mesh,e[2])
+                mid=p.*0.5.+q.*0.5
+                if mid==p || mid==q
+                    strict && throw(ArgumentError("$caller: no representable midpoint for edge $e"))
+                    continue
+                end
+                nv+length(marks)<max_nodes || throw(ArgumentError(
+                    "$caller: refinement would exceed max_nodes=$max_nodes"))
+                marks[e]=Int32(nv+length(marks)+1)
             end
-            nv+length(marks)<max_nodes || throw(ArgumentError(
-                "$caller: refinement would exceed max_nodes=$max_nodes"))
-            marks[e]=Int32(nv+length(marks)+1)
+            isempty(marks) && return
+            mesh=_adapt_split_tris(mesh,marks,max_nodes,max_triangles,caller,strict)
+            isempty(marks) && return
+            if vertices!==nothing
+                append!(vertices,Iterators.repeated(nothing,length(marks)))
+            end
+            splits+=1
+            mesh,swapped=_adapt_tri_flip(mesh,field,entities)
+            flips+=swapped
+            scores=_adapt_scores(mesh,field,entities,vertices)
         end
-        isempty(marks) && break
-        mesh=_adapt_split_tris(mesh,marks,max_nodes,max_triangles,caller,strict)
-        isempty(marks) && break
-        if vertices!==nothing
-            append!(vertices,Iterators.repeated(nothing,length(marks)))
-        end
-        splits+=1
+    end
+    niter>0 && refine!()
+    # Bisection halves edges and overshoots: most refined edges end far below
+    # unit metric length. Coarsen again where every new edge stays within the
+    # target, then flip; refine whatever a flip left above it. Each round
+    # contracts disjoint stars only, so run until none remains (bounded).
+    for _ in 1:(niter>0 ? _ADAPT_TRI_MAX_COARSEN : 0)
+        mesh,done=_adapt_tri_collapse(mesh,scores,vertices,max(ratio,inv(sqrt(2))),qmin;
+            guard=current->_adapt_length_guard(current,field,entities,vertices))
+        done==0 && break
+        collapses+=done
         mesh,swapped=_adapt_tri_flip(mesh,field,entities)
         flips+=swapped
         scores=_adapt_scores(mesh,field,entities,vertices)
+        any(>(1+1e-9),values(scores)) && refine!()
     end
     diag=validate(mesh)
     diag.ok || throw(ArgumentError(
