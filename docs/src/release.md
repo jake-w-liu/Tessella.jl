@@ -50,6 +50,20 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - `API.open` and `API.merge` both inspect the header for unknown extensions.
   A renamed MSH or POS file can therefore select a different reader than
   in 0.2.
+- Boolean operations now accept coaxial cylinders of equal radius,
+  whose lateral faces lie on one cylindrical surface, and cylinder legs
+  of the tube radius meeting a torus at an end meridian. Coaxial
+  connectors with dielectric sleeves and torus bends therefore fragment
+  and fuse as in OpenCASCADE. A ball of the cylinder radius on its axis
+  and sections through both poles of a sphere are also supported.
+- Section tolerances follow the size of the intersecting features rather
+  than the distance from the origin. Small components far from the
+  origin keep their sections, masses and centroids. Solid measures of
+  planar and spherical shells use a local origin.
+- MED and CGNS readers reject profiles, field and motion nodes and
+  boundary data instead of ignoring them.
+- Volume meshing with `General.NumThreads` above one reproduces the
+  single-thread mesh exactly.
 - Gridap tags with the same name share memberships. When a boundary and
   a volume share a name, the volume's physical number determines its
   position among materials. Check material vectors previously built by
