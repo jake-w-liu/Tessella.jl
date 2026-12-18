@@ -1723,7 +1723,8 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
             # intersect's bare curve filters out below minDim
             sheets && (op===:difference || op===:intersection) && continue
             _brep_faces_apart(reps[i],fI,reps[j],fJ,trim_cache) && continue
-            for s in _brep_face_sections(fI,fJ,caller)
+            for s in _brep_face_sections(fI,fJ,caller;
+                                         Sa=reps[i],Sb=reps[j])
                 spansI=_brep_trim_section(reps[i],fI,s.pcA,s.closed,tol;
                                           scrv=s.curve)
                 spansJ=_brep_trim_section(reps[j],fJ,s.pcB,s.closed,tol;
