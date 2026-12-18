@@ -279,6 +279,118 @@ end
     end
 end
 
+# Fitted sections snap their ends within 1e-4 of the operands' extent; the
+# distance from the origin made that 0.1 at an offset of 1000.
+@testset "Section anchoring follows the feature size" begin
+    M=Tessella.Model
+    m=GeoModel()
+    add_cylinder!(m,0,0,0,0,0,1e-3,3e-4;tag=1)
+    add_cylinder!(m,1000,1000,1000,0,0,1e-3,3e-4;tag=2)
+    near,far=(M._brep_anchor_scale((M._brep_extract(m,t,"anchor"),)) for t in (1,2))
+    @test 3e-4<=near<=1e-3
+    # Only coordinate rounding (6.4e10 ulps of 1000) may widen it.
+    @test near<=far<=max(near,6.4e10*eps(1000.0))
+end
+
+# A ball through a cylinder wall, a ball whose poles lie on the wall, and
+# a ball of the cylinder's own radius on its axis. Exact volumes: the ball
+# part outside the cylinder of radius 0.3 is ∫ (π s² - lens(0.3,s,d)) dz,
+# s² = 0.1² - z², integrated to 30 digits (mpmath); Gmsh 4.15.2 agrees to
+# 4e-7 (d = 0.25) and 3e-9 (d = 0.3) and gives the entity counts.
+@testset "Cylinder and ball contacts across offsets and scales" begin
+    if Base.JLOptions().compile_enabled==1
+        function boolean(op,s,o,cylinder,ball)
+            A.initialize()
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            a=occ.add_cylinder((o.+s.*cylinder[1:3])...,(s.*cylinder[4:6])...,s*cylinder[7])
+            b=occ.add_sphere((o.+s.*ball[1:3])...,s*ball[4])
+            out,_=getproperty(occ,op)([(3,a)],[(3,b)])
+            occ.synchronize()
+            return out,occ
+        end
+        counts()=Tuple(length(A.model.get_entities(d)) for d in 0:3)
+        # The volume was measured about the global origin (0.4% lost for
+        # a 1e-4 ball at an offset of 1000) and the section fitted to a
+        # tolerance growing with the offset; offset 1000 failed outright.
+        for s in (1.0,1e-3), o in (0.0,1.0,100.0,1000.0)
+            try
+                out,occ=boolean(:fuse,s,o,(0,0,0,0,0,1,0.3),(0.25,0,0.5,0.1))
+                @test out==[(3,1)] && counts()==(5,7,4,1)
+                @test occ.get_mass(3,1)≈0.28348235080967839*s^3 rtol=3e-8
+            finally
+                A.finalize()
+            end
+        end
+        # Through both poles: the longitude jumps by π there, and the trace
+        # never fitted ("tensor×analytic section trace did not converge").
+        poles=Dict(:fuse=>(0.284968939022972755,(4,10,4,1)),
+                   :cut=>(0.280780148818186364,(4,8,4,1)),
+                   :intersect=>(0.00196319000489502734,(2,5,3,1)))
+        for o in (0.0,100.0), (op,(exact,n)) in poles
+            try
+                out,occ=boolean(op,1.0,o,(0,0,0,0,0,1,0.3),(0.3,0,0.5,0.1))
+                # Gmsh splits each pole once more on its rebuilt face: 8 curves.
+                @test counts()==n
+                @test occ.get_mass(only(out)...)≈exact rtol=3e-7
+            finally
+                A.finalize()
+            end
+        end
+        # An equal ball on the axis touches the wall along a great circle
+        # ("tangent cylinder×sphere contact is unsupported"). Gmsh 4.15.2
+        # entity counts for the fuse, cut and intersection.
+        r=0.1;cap=2π*r^3/3;cyl=π*r^2
+        slab=π*(r^3/2-r^3/24)
+        for (cylinder,ball,parts,n) in (
+                ((0,0,0,0,0,1,r),(0,0,1,r),(cap,cyl-cap,cyl+cap),((2,3,2,1),(3,5,3,1),(3,5,3,1))),
+                ((0,0,0,0,0,1,r),(0,0,0,r),(cap,cyl-cap,cyl+cap),((2,3,2,1),(3,5,3,1),(3,5,3,1))),
+                ((0,0,0,1,0,0,r),(1,0,0,r),(cap,cyl-cap,cyl+cap),((2,4,2,1),(3,6,3,1),nothing)),
+                ((0,0,0,0,0,r/2,r),(0,0,r/2,r),(slab,cyl*r/2-slab,cyl*r/2+4π*r^3/3-slab),
+                 ((2,3,3,1),(3,5,3,1),(5,8,4,1)))),
+            o in (0.0,100.0), (k,op) in enumerate((:intersect,:cut,:fuse))
+            try
+                out,occ=boolean(op,1.0,o,cylinder,ball)
+                @test length(out)==1
+                @test occ.get_mass(only(out)...)≈parts[k] rtol=1e-9
+                n[k]===nothing || @test counts()==n[k]
+            finally
+                A.finalize()
+            end
+        end
+        # Radii equal to 1e-9 of their size share the two section ellipses;
+        # 1e-7 apart they do not (an absolute 1e-9 once merged 3e-6 and
+        # 3.0000003e-6 and missed the volume by 2e-5).
+        common(R,ρ)=(n=4000;h=(π/2)/n;8h/3*sum((i==0 || i==n ? 1 : iseven(i) ? 2 : 4)*
+            sqrt(R^2-ρ^2*sin(i*h)^2)*ρ^2*cos(i*h)^2 for i in 0:n))
+        for (r,δ) in ((3e-3,1e-7),(3e-3,1e-4),(3e-6,1e-7)), o in (0.0,100.0)
+            R=r*(1+δ)
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                occ=A.model.occ
+                a=occ.add_cylinder(o,o-3r,o,0,6r,0,R)
+                b=occ.add_cylinder(o,o,o,0,0,3r,r)
+                exact=6r*π*R^2+3r*π*r^2-common(R,r)/2
+                result=try
+                    first(occ.fuse([(3,a)],[(3,b)]))
+                catch err
+                    # The 3 μm pair is still refused (its near-tangent
+                    # trace at an offset of 100 duplicates a pcurve), but
+                    # never answered with a wrong volume.
+                    (r,δ)==(3e-6,1e-7) || rethrow()
+                    nothing
+                end
+                (r,δ)==(3e-6,1e-7) || @test result!==nothing
+                result===nothing ||
+                    @test occ.get_mass(only(result)...)≈exact rtol=1e-8
+            finally
+                A.finalize()
+            end
+        end
+    end
+end
+
 @testset "nested T-junctions share the two terminal annuli" begin
     if Base.JLOptions().compile_enabled==1
         A.initialize()

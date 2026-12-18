@@ -1880,6 +1880,7 @@ function _brep_fit_section_pcs(sg,sgB,fld2,refine,grd,verts,closed,
     ptb=_brep_unwrap_v!(_brep_unwrap_u!(NTuple{2,Float64}[
         _brep_surface_uv(sgB,_brep_surface_eval(sg,q...)) for q in pta],
         uper),vper)
+    _brep_pole_longitude!(ptb,sgB)
     for it in 1:30
         n=length(pta)
         n>=2 || return nothing
@@ -1941,7 +1942,11 @@ function _brep_fit_section_pcs(sg,sgB,fld2,refine,grd,verts,closed,
             _,bu,bv=_occ_surface_d1(sgB,ptb[i][1],ptb[i][2])
             a=_b3dot(bu,bu);b=_b3dot(bu,bv);c=_b3dot(bv,bv)
             det=a*c-b*b
-            if !(det>eps()*a*c)  # singular partner chart (pole/apex)
+            # singular partner chart (pole/apex): at a sphere pole the
+            # Gram determinant is a rounding residue, and its 1e15 slope
+            # held a section through the poles off its fit
+            if !(det>eps()*a*c) ||
+                    (sgB.occ===:sphere && abs(abs(ptb[i][2])-π/2)<=1e-7)
                 duvB[i]=(NaN,NaN);continue
             end
             r1=_b3dot(V,bu);r2=_b3dot(V,bv)
@@ -1989,6 +1994,7 @@ function _brep_fit_section_pcs(sg,sgB,fld2,refine,grd,verts,closed,
             splice!(ts,i+1:i,[tm])
         end
         _brep_unwrap_v!(_brep_unwrap_u!(ptb,uper),vper)
+        _brep_pole_longitude!(ptb,sgB)
         _brep_unwrap_v!(_brep_unwrap_u!(pta,tuper),tvper)
         ts=chords(pta)
     end
@@ -2047,13 +2053,6 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
     vper = vper>0.0 && vhi-vlo>=vper-1e-9*max(1.0,vper) ? vper : 0.0
     fld2=(u,v)->fld(_brep_surface_eval(ts,u,v))
     F=[fld2(u,v) for u in us, v in vs]
-    fscl=max(1.0,maximum(abs,F))
-    ztol=1e-9*fscl
-    # a field below the zero tolerance on EVERY grid node is a coincident
-    # surface pair (same-domain contact) — every cell would flood with
-    # node crossings; reject like the other same-domain carriers
-    maximum(abs,F)<=ztol && throw(ArgumentError(
-        "$caller: coincident surfaces (same-domain) are not yet supported"))
     # model scale for the 3-D residual (Newton target): control-pole
     # bound on tensor patches, sampled-lift bound on analytic charts. It
     # is the half extent of those points, not their distance from the
@@ -2071,8 +2070,17 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
             lo3=min.(lo3,p);hi3=max.(hi3,p)
         end
     end
-    mscale=max(1.0,maximum(hi3.-lo3)/2)
+    mscale=maximum(hi3.-lo3)/2
     ftol=max(1e-9*mscale,64eps(max(maximum(abs,lo3),maximum(abs,hi3))))
+    # The zero tolerance of the grid field, relative to the field itself
+    # (an absolute 1e-9 was 3e-4 of two crossing 3 μm cylinders and hid
+    # the gap between near-equal radii) and above the coordinate rounding.
+    ztol=max(1e-9*maximum(abs,F),ftol/64)
+    # a field below the zero tolerance on EVERY grid node is a coincident
+    # surface pair (same-domain contact) — every cell would flood with
+    # node crossings; reject like the other same-domain carriers
+    maximum(abs,F)<=ztol && throw(ArgumentError(
+        "$caller: coincident surfaces (same-domain) are not yet supported"))
     # canonicalize unwrapped-chart seeds into the window before Newton —
     # a seed past the seam clamps to the domain boundary and loses the
     # level entirely (the field is periodic, the box clamp is not)
@@ -2084,6 +2092,7 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
     end
     comps=_brep_msq_trace(ts,fld2,refine,us,vs,F,ztol,ftol,caller;
                           uper=uper,vper=vper)
+    isT || (comps=_brep_msq_pole_split(ts,sgB,comps,ftol,uper))
     out=NamedTuple[]
     tolfit=100ftol
     for (verts,closed) in comps
@@ -2127,6 +2136,65 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
 end
 const _brep_sec_tensor_analytic=_brep_sec_msq
 
+# A section through a pole of a partner sphere (a ball centred on a
+# cylinder wall) has no pcurve on the sphere's chart across the pole:
+# the longitude jumps by π there. End the traced chains at the poles, as
+# OpenCASCADE does, so each piece keeps one longitude up to the pole.
+function _brep_msq_pole_split(ts,sgB,comps,ftol,uper)
+    sgB.occ===:sphere || return comps
+    fldT,_=_brep_partner_field(ts)
+    ax=_b3unit(sgB.axis)
+    for sgn in (1.0,-1.0)
+        P=_b3add(sgB.center,_b3mul(ax,sgn*sgB.radius))
+        abs(fldT(P))<=100ftol || continue
+        uvP=_brep_surface_uv(ts,P)
+        # the traced vertex nearest the pole, over every chain
+        best=Inf;ci=0;k=0
+        for (c,(verts,_)) in enumerate(comps), (i,q) in enumerate(verts)
+            d=_b3dist(_brep_surface_eval(ts,q...),P)
+            d<best && (best=d;ci=c;k=i)
+        end
+        ci==0 && continue
+        verts,closed=comps[ci]
+        q=verts[k]
+        uv=uper>0 ? (uvP[1]+uper*round((q[1]-uvP[1])/uper),uvP[2]) : uvP
+        verts=copy(verts)
+        verts[k]=uv
+        pieces=Tuple{Vector{NTuple{2,Float64}},Bool}[]
+        if closed
+            n=length(verts)
+            push!(pieces,(NTuple{2,Float64}[verts[mod1(k+j,n)] for j in 0:n],false))
+            # the wrap of a periodic chart: keep the chain unwrapped
+            if uper>0
+                w=pieces[1][1]
+                for j in 2:length(w)
+                    w[j]=(w[j][1]+uper*round((w[j-1][1]-w[j][1])/uper),w[j][2])
+                end
+            end
+        else
+            if k==1 || k==length(verts)
+                # the chain already ends at the pole
+                comps=[c==ci ? (verts,false) : comps[c] for c in eachindex(comps)]
+                continue
+            end
+            push!(pieces,(verts[1:k],false),(verts[k:end],false))
+        end
+        comps=vcat(comps[1:ci-1],pieces,comps[ci+1:end])
+    end
+    return comps
+end
+
+# A fitted chain that ends on a pole of a partner sphere takes the
+# longitude of its approach there (the chart is singular at the pole).
+function _brep_pole_longitude!(ptb,sgB)
+    sgB.occ===:sphere && length(ptb)>=2 || return ptb
+    for (i,j) in ((1,2),(length(ptb),length(ptb)-1))
+        abs(abs(ptb[i][2])-π/2)<=1e-7 || continue
+        ptb[i]=(ptb[j][1],ptb[i][2])
+    end
+    return ptb
+end
+
 # Vertex anchoring for numerically-fitted section endpoints. A traced
 # contour's fitted pcurve terminates a fit-residual off the wire edge it
 # meets; projected per face that endpoint disagrees with the true pierce
@@ -2143,7 +2211,8 @@ function _brep_sec_vertex(solids,oi,oj,esA,esB,sec,s,tol,mscale;
     # fitted curves. At millimetre scales it can span a whole end cap
     # and snap the two ends of a diameter to the same wire pierce.
     analytic=sec.curve.kind in (:line,:circle,:ellipse)
-    snap3=analytic ? 10tol : 1e-4*max(1.0,mscale)
+    # `mscale` is the operands' feature scale (`_brep_anchor_scale`).
+    snap3=analytic ? 10tol : 1e-4*mscale
     recs=Any[nothing,nothing]
     for (side,(S,fidx,spc,es)) in enumerate((
             (solids[oi],sec.fa,sec.pcA,esA),
@@ -2229,6 +2298,21 @@ function _brep_sec_vertex(solids,oi,oj,esA,esB,sec,s,tol,mscale;
     end
     (recs[1]===nothing && recs[2]===nothing) && return nothing
     return (A=recs[1],B=recs[2])
+end
+
+# The scale of the fitted-section anchoring in `_brep_sec_vertex`: the
+# half extent of the operands' vertices, not their distance from the
+# origin (which made the snap 1e-2 at an offset of 100). A fit holds 6400
+# ulps of the coordinates at best (`_brep_sec_msq`), and the snap stays a
+# thousand times the fit.
+function _brep_anchor_scale(solids)
+    lo=(Inf,Inf,Inf);hi=(-Inf,-Inf,-Inf)
+    for S in solids, p in S.pts
+        lo=min.(lo,p);hi=max.(hi,p)
+    end
+    isfinite(lo[1]) || return 1.0
+    return max(maximum(hi.-lo)/2,
+               6.4e10*eps(max(maximum(abs,lo),maximum(abs,hi))))
 end
 
 # Internal periodic cuts are endpoints of result edges too. Resolve only
@@ -2813,18 +2897,24 @@ function _brep_sec_cylinder_sphere(cy,sp,cy_is_a,caller)
     # the sphere reaches the lateral wall only when r > R — a smaller
     # on-axis sphere never meets it; r ≈ R is tangent contact
     sp.radius<cy.radius-_BREP_TOL && return NamedTuple[]
-    sp.radius<=cy.radius+_BREP_TOL && throw(ArgumentError(
-        "$caller: tangent cylinder×sphere contact is unsupported"))
-    dz=sqrt((sp.radius-cy.radius)*(sp.radius+cy.radius))
+    # An equal ball on the axis touches the wall along one great circle,
+    # a double root no trace can follow (a cylinder capped by a ball).
+    # It is the exact section when the circle is a latitude or meridian
+    # of the sphere's own chart.
+    tangent=sp.radius<=cy.radius+_BREP_TOL
+    dz=tangent ? 0.0 : sqrt((sp.radius-cy.radius)*(sp.radius+cy.radius))
+    sgns=tangent ? (1.0,) : (1.0,-1.0)
     # the sphere-side pcurve is lin2d only when the sphere's own axis
     # lines up with the circle plane — otherwise trace on the cylinder
-    for sgn in (1.0,-1.0)
+    for sgn in sgns
         c=_b3add(cy.center,_b3mul(cy.axis,axial+sgn*dz))
-        _brep_sphere_pc_ok(sp,c,cy.axis,cy.radius) ||
-            return _brep_sec_msq(cy,sp,cy_is_a,caller)
+        _brep_sphere_pc_ok(sp,c,cy.axis,cy.radius) && continue
+        tangent && throw(ArgumentError(
+            "$caller: tangent cylinder×sphere contact is unsupported"))
+        return _brep_sec_msq(cy,sp,cy_is_a,caller)
     end
     out=NamedTuple[]
-    for sgn in (1.0,-1.0)
+    for sgn in sgns
         z0=axial+sgn*dz
         c=_b3add(cy.center,_b3mul(cy.axis,z0))
         n=cy.axis
@@ -2867,11 +2957,16 @@ function _brep_sec_cylinder_cylinder(ca,cb,caller)
     # cylinders): the section is two ellipses in the planes bisecting the
     # axes, crossing each other where the cylinders touch. The level-set
     # trace cannot follow that singular curve; it is exact here.
-    if abs(ca.radius-cb.radius)<=_BREP_TOL*max(1.0,ca.radius)
+    # Equal and meeting are relative to the radius: an absolute 1e-9 made
+    # radii of 3e-6 and 3.0002e-6 equal. Coordinate rounding bounds both.
+    rtol=max(1e-9*max(ca.radius,cb.radius),
+             16eps(max(maximum(abs,ca.center),maximum(abs,cb.center),
+                       ca.radius,cb.radius)))
+    if abs(ca.radius-cb.radius)<=rtol
         a=_b3unit(ca.axis);b=_b3unit(cb.axis)
         m=_b3cross(a,b);mm=_b3norm(m)
         w=_b3(cb.center,ca.center)
-        if abs(_b3dot(w,m))<=_BREP_TOL*mm*max(1.0,_b3norm(w))
+        if abs(_b3dot(w,m))<=mm*max(rtol,16eps(_b3norm(w)))
             # the axes meet at O = ca.center + s a
             c=_b3dot(a,b);wa=_b3dot(w,a);wb=_b3dot(w,b)
             s=(wa-c*wb)/(1-c*c)
@@ -7477,10 +7572,7 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
     secs_A=[NamedTuple[] for _ in A.faces]
     secs_B=[NamedTuple[] for _ in B.faces]
     # fitted-section endpoint anchors — see `_brep_sec_vertex`
-    mscale=1.0
-    for S in (A,B), p in S.pts
-        mscale=max(mscale,abs(p[1]),abs(p[2]),abs(p[3]))
-    end
+    mscale=_brep_anchor_scale((A,B))
     for (si,sec) in enumerate(sections)
         esec_skip[si] && continue
         for (lo,hi) in sec.spans
@@ -8022,10 +8114,7 @@ function _brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},
     sec_edges=NamedTuple[]
     secs_pf=[[NamedTuple[] for _ in solids[i].faces] for i in 1:N]
     # fitted-section endpoint anchors — see `_brep_sec_vertex`
-    mscale=1.0
-    for S in solids, p in S.pts
-        mscale=max(mscale,abs(p[1]),abs(p[2]),abs(p[3]))
-    end
+    mscale=_brep_anchor_scale(solids)
     for (si,sec) in enumerate(sections)
         esec_skip[si] && continue
         for (lo,hi) in sec.spans
