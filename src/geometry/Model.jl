@@ -1616,13 +1616,12 @@ function set_periodic!(m::GeoModel,dim,slave_entities,master_entities,affine;
                 # the length call keeps the degenerate (zero-length)
                 # rejection and now covers curved kinds via integrated arc
                 # length.
+                # Curves may share an endpoint: the radial sides of a
+                # rotational sector share the rotation centre, which then is
+                # its own counterpart (`GEdge::setMeshMaster` has no such
+                # restriction; Gmsh pairs the centre with itself).
                 _model_curve_length(m,slave,caller)
                 _model_curve_length(m,master,caller)
-                slave_points=m.curves[slave];master_points=m.curves[master]
-                isempty(intersect(Set(slave_points),Set(master_points))) ||
-                    throw(ArgumentError(
-                        "$caller: Curve[$slave] and Curve[$master] must " *
-                        "have disjoint endpoints"))
                 orientation=_model_periodic_curve_orientation(
                     m,slave,master,coefficients,translation,tolerance,caller,
                     2pair_index-1)
@@ -1642,9 +1641,27 @@ function set_periodic!(m::GeoModel,dim,slave_entities,master_entities,affine;
                     enumerate(curve_pairs)
                 # A shared edge is its own counterpart: no curve master.
                 slave_curve==master_curve && continue
-                push!(derived_curve_constraints,ModelPeriodicConstraint(
+                # `GFace::setMeshMaster` leaves a master curve whose own
+                # master already is this slave alone (`masterEdge->
+                # getMeshMaster() != localEdge`), so the declared direction
+                # survives instead of closing a two-curve cycle. Relations
+                # induced earlier in this call count, as upstream installs
+                # them pair by pair.
+                induced=findlast(c->Int(c.slave_entity)==master_curve,
+                                 derived_curve_constraints)
+                current=induced===nothing ? get(m.periodic,(1,master_curve),nothing) :
+                    derived_curve_constraints[induced]
+                current!==nothing && Int(current.master_entity)==slave_curve && continue
+                constraint=ModelPeriodicConstraint(
                     1,Int32(slave_curve),Int32(master_curve),stored_affine,
-                    curve_reversed[pair_index],tolerance,true))
+                    curve_reversed[pair_index],tolerance,true)
+                # Several face pairs can induce the same slave curve; the
+                # last relation replaces the earlier one, as a repeated
+                # `GEdge::setMeshMaster` does.
+                previous=findfirst(c->Int(c.slave_entity)==slave_curve,
+                                   derived_curve_constraints)
+                previous===nothing ? push!(derived_curve_constraints,constraint) :
+                    (derived_curve_constraints[previous]=constraint)
             end
         end
         push!(pending,ModelPeriodicConstraint(
@@ -2288,7 +2305,8 @@ function remove_embedded!(m::GeoModel, dim_tags, dim=-1)
             "$caller: embedded parents must be Surfaces or Volumes " *
             "(got dim=$pd)"))
         parent_dict=pd==2 ? m.surfaces : m.volumes
-        haskey(parent_dict,pt) || throw(ArgumentError(
+        # `embed!` records embeddings on discrete parents too.
+        haskey(parent_dict,pt) || haskey(m.discrete,(pd,pt)) || throw(ArgumentError(
             "$caller: unknown $(pd==2 ? "Surface" : "Volume")[$pt]"))
         entries=get(m.embeds,(pd,pt),NTuple{2,Int}[])
         if filter_dim<0
@@ -4275,7 +4293,15 @@ function _model_periodic_curve_nodes(m::GeoModel,mesh,
     slave_entries,slave_tolerance=_periodic_curve_parameter_nodes(
         m,mesh,slave,mesh_edges,constraint.atol,"model_periodic_nodes";
         owned=owned)
-    ordered_slave=constraint.reversed ? reverse(slave_entries) : slave_entries
+    # A closed Curve lists its seam vertex once, first. Reversal maps the
+    # seam onto the seam (its vertex is its own counterpart) and walks the
+    # remaining nodes backwards; reversing the whole list would pair the
+    # master seam with the slave's last interior node.
+    closed=haskey(m.curves,slave) && first(m.curves[slave])==last(m.curves[slave])
+    ordered_slave=!constraint.reversed ? slave_entries :
+        closed && !isempty(slave_entries) ?
+            vcat(slave_entries[1:1],reverse(slave_entries[2:end])) :
+            reverse(slave_entries)
     length(master_entries)==length(ordered_slave) || throw(ErrorException(
         "model_periodic_nodes: Curve[$slave] and Curve[$master] node counts differ"))
     slave_bounds=_model_curve_param_bounds(m,slave,"model_periodic_nodes")
@@ -4296,6 +4322,10 @@ function _model_periodic_curve_nodes(m::GeoModel,mesh,
         mapped=constraint.reversed ?
             slave_bounds[2]-slave_parameter+master_bounds[1] :
             slave_parameter-slave_bounds[1]+master_bounds[1]
+        # On a closed Curve the mirrored seam lands on the master's end
+        # parameter, the same vertex as its start.
+        closed && constraint.reversed && index==firstindex(master_entries) &&
+            abs(mapped-master_bounds[2])<=tolerance && (mapped=master_bounds[1])
         abs(master_parameter-mapped)<=tolerance || throw(ErrorException(
             "model_periodic_nodes: Curve[$slave]/Curve[$master] parameters differ"))
         master_nodes[index]=Int32(master_node);slave_nodes[index]=Int32(slave_node)
