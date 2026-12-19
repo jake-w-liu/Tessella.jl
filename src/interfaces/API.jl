@@ -7158,6 +7158,11 @@ function _remove_elements_native_lookup_live(dim,tag,element_tags=())
         # records can coexist with an admitted legacy cache on the same entity.
         record=get(model.discrete,(dimension,entity),nothing)
         if record!==nothing
+            if !isempty(selected_tags)
+                held=Set{UInt64}(record.element_tags)
+                selected_tags=_held_element_selection(in(held),model,selected_tags,dimension,caller)
+                isempty(selected_tags) && return nothing
+            end
             _record_remove_elements!(record,selected_tags,caller)
             return nothing
         end
@@ -7191,6 +7196,31 @@ function _remove_elements_native_lookup_live(dim,tag,element_tags=())
                         return nothing
                     end
                 end
+            end
+        end
+        if !isempty(selected_tags)
+            # The rest is no element of this entity's record: without a
+            # cache it can only be another entity's, and a cache keeps the
+            # entries it holds.
+            if cached===nothing
+                attached===nothing && (typemin(Int32)<=entity<=typemax(Int32) &&
+                    haskey(_mesh_entity_dictionary(model,dimension),entity) || throw(ArgumentError(
+                        "$caller: unknown $(_MESH_ENTITY_LABELS[dimension+1])[$entity]")))
+                _held_element_selection(Returns(false),model,selected_tags,dimension,caller)
+                pending_attached_tags===nothing ||
+                    _record_remove_elements!(attached,pending_attached_tags,caller)
+                return nothing
+            end
+            current_class=_cached_classification_locked(cached)
+            public=current_class===nothing ? nothing : current_class.public_tags
+            _,_,count=_mesh_element_offsets(cached)
+            selected_tags=_held_element_selection(model,selected_tags,dimension,caller) do label
+                public===nothing ? 1<=label<=count : get(public.element_indices,label,0)!=0
+            end
+            if isempty(selected_tags)
+                pending_attached_tags===nothing ||
+                    _record_remove_elements!(attached,pending_attached_tags,caller)
+                return nothing
             end
         end
         cached=_cached_mesh_locked(caller)
@@ -7237,11 +7267,8 @@ function _remove_elements_native_lookup_live(dim,tag,element_tags=())
                 block_owners=block_dimension==1 ? class.seg_entities :
                              block_dimension==2 ? class.tri_entities :
                              class.tet_entities
-                (block_dimension==dimension &&
-                 block_owners[position]==Int32(entity)) || throw(ArgumentError(
-                    "$caller: element $dense is not classified on " *
-                    "$(_MESH_ENTITY_LABELS[dimension+1])[$entity]"))
-                dropped[position]=true
+                _remove_element_dimension_check(block_dimension,dimension,dense,caller)
+                block_owners[position]==Int32(entity) && (dropped[position]=true)
             end
         end
         any(dropped) &&
@@ -8262,6 +8289,54 @@ function _renumber_elements_native_lookup_live(old_tags=(),new_tags=())
     end
 end
 
+# Gmsh's `GEntity::removeElement`: an element of another dimension is an
+# error ("Trying to remove unsupported element"); one of the entity's
+# dimension that the entity does not hold is skipped.
+function _remove_element_dimension_check(element_dimension,dimension,label,caller)
+    Int(element_dimension)==dimension || throw(ArgumentError(
+        "$caller: element $label is not a dimension-$dimension element"))
+    return nothing
+end
+
+# The dimension of the element a record or the published cache holds under
+# `label`, or `nothing` when no element has the tag.
+function _known_element_dimension(model,label::UInt64)
+    owned=_record_entry_owner(model,label;elements=true)
+    owned===nothing || return Int(msh_dimension(owned[3].element_types[owned[4]]))
+    cached=LAST_MESH[]
+    cached===nothing && return nothing
+    class=_cached_classification_locked(cached)
+    public=class===nothing ? nothing : class.public_tags
+    index=if public===nothing
+        _,_,count=_mesh_element_offsets(cached)
+        1<=label<=count ? Int(label) : 0
+    else
+        get(public.element_indices,label,0)
+    end
+    index==0 && return nothing
+    for (_,dim,offset,cells,_) in _cache_catalog(cached,class)
+        offset<index<=offset+size(cells,2) && return Int(dim)
+    end
+    return nothing
+end
+
+# The entries of `tags` for which `held(label)` is true. Every other entry
+# must name a known element of the entity's dimension, which is skipped.
+function _held_element_selection(held,model,tags,dimension,caller)
+    selection=Any[]
+    for value in tags
+        label=_mesh_query_uid(value,caller,"element_tags entry")
+        if held(label)
+            push!(selection,value)
+            continue
+        end
+        element_dimension=_known_element_dimension(model,label)
+        element_dimension===nothing && throw(ArgumentError("$caller: unknown element $label"))
+        _remove_element_dimension_check(element_dimension,dimension,label,caller)
+    end
+    return selection
+end
+
 function _remove_public_elements_locked!(model,cached,class,dimension,entity,element_tags,caller)
     _mesh_classified_entity(model,class,dimension,entity,caller)
     public=class.public_tags
@@ -8283,16 +8358,25 @@ function _remove_public_elements_locked!(model,cached,class,dimension,entity,ele
                 push!(record_tags,label);continue
             end
             index=get(public.element_indices,label,0)
-            index!=0 || throw(ArgumentError("$caller: unknown element $label"))
+            if index==0
+                # Another entity's record element: skipped like any element
+                # the entity does not hold (below), unless no record has it.
+                owned=_record_entry_owner(model,label;elements=true)
+                owned===nothing && throw(ArgumentError("$caller: unknown element $label"))
+                _remove_element_dimension_check(
+                    msh_dimension(owned[3].element_types[owned[4]]),dimension,label,caller)
+                continue
+            end
             found=false
             for (_,dim,offset,cells,owners) in catalog
                 offset<index<=offset+size(cells,2) || continue
-                dim==dimension && owners[index-offset]==entity || throw(ArgumentError(
-                    "$caller: element $label is not classified on dimension $dimension entity $entity"))
+                # `GEntity::removeElement` skips an element the entity does
+                # not hold and rejects one of another dimension.
+                _remove_element_dimension_check(dim,dimension,label,caller)
+                owners[index-offset]==entity && push!(dense,index)
                 found=true;break
             end
             found || throw(ArgumentError("$caller: unknown element $label"))
-            push!(dense,index)
         end
     end
     staged=Model._model_mesh_transaction_copy(model)

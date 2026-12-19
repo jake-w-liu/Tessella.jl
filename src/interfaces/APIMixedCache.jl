@@ -1107,10 +1107,13 @@ function _mixed_remove_elements(mesh,class,dim,entity,tags,caller)
     if !isempty(listed)
         for tag in listed
             _,_,owner_dim,owner=_mixed_element_record(mesh,class,tag)
-            (owner_dim==dim && owner==entity) || throw(ArgumentError(
-                "$caller: element $tag is not classified on dimension $dim entity $entity"))
+            # Another entity's element is skipped (it is not selected below).
+            _remove_element_dimension_check(owner_dim,dim,tag,caller)
         end
     end
+    isempty(tags) || any(listed) do tag
+        _mixed_element_record(mesh,class,tag)[4]==entity
+    end || return nothing
     selections=[findall(column->!(bdim==dim && owners[column]==entity &&
                            (isempty(listed) || offset+column in listed)),axes(cells,2))
         for (_,bdim,offset,cells,owners) in catalog]
