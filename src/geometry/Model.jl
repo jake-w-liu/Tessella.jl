@@ -4050,7 +4050,8 @@ end
 function _surface_periodic_constraints(m::GeoModel,t::Int,
                                        caller::AbstractString;
                                        external_curves::Union{Nothing,
-                                                              Set{Int}}=nothing)
+                                                              Set{Int}}=nothing,
+                                       reject_one_sided::Bool=false)
     boundary_curves=Set{Int}()
     for loop in m.surfaces[t],signed in m.loops[loop]
         push!(boundary_curves,abs(signed))
@@ -4076,9 +4077,13 @@ function _surface_periodic_constraints(m::GeoModel,t::Int,
             # master edge that does not bound this face. The owned lower
             # producer already enforces that copy through
             # `_periodic_curve_point`, so no local parameter sync applies.
-            # Directly declared cross-surface curve relations keep the
-            # explicit failure below.
             constraint.derived && continue
+            # A declared relation across surfaces is the same copy (Gmsh
+            # 4.15.2 meshes `Periodic Curve {7} = {-1}` between two
+            # rectangles), so meshing skips it too; only the single-surface
+            # classified projection, which serializes the relation, needs
+            # both curves.
+            reject_one_sided || continue
             throw(ArgumentError(
                 "$caller: periodic Curve[$slave]/Curve[$master] relation " *
                 "has only one entity on Surface[$t]"))
@@ -5115,7 +5120,7 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
 
     plane=_model_surface_plane_admission(m,surface,caller)
     constraints=_surface_periodic_constraints(
-        m,surface,caller;external_curves=external_curves)
+        m,surface,caller;external_curves=external_curves,reject_one_sided=true)
     geometric_tolerance=max(1e-12,
         isempty(constraints) ? 0.0 : maximum(c.atol for c in constraints))
     if plane===nothing
@@ -7585,8 +7590,12 @@ function _model_periodic_curve_entry_mapping(
         ordered_slave=reversed ? reverse(slave_entries) : slave_entries
         length(master_entries)==length(ordered_slave) || throw(ArgumentError(
             "$caller: periodic Curve[$slave]/Curve[$master] node counts differ"))
+        # Native parameter frames, as the copy maps them (an OCC edge keeps
+        # its own range, [0,2] for a rectangle side of length 2).
+        s0,_=_model_curve_param_bounds(m,slave,caller)
+        m0,m1=_model_curve_param_bounds(m,master,caller)
         for (master_entry,slave_entry) in zip(master_entries,ordered_slave)
-            mapped=reversed ? 1-slave_entry[1] : slave_entry[1]
+            mapped=reversed ? m1-(slave_entry[1]-s0) : slave_entry[1]-s0+m0
             abs(master_entry[1]-mapped)<=atol || throw(ArgumentError(
                 "$caller: periodic Curve[$slave]/Curve[$master] parameters " *
                 "differ"))

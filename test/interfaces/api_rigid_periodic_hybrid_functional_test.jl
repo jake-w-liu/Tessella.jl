@@ -473,7 +473,7 @@ end
     end
 end
 
-@testset "directly declared cross-surface curve relation keeps its guard" begin
+@testset "directly declared cross-surface curve relation meshes like Gmsh" begin
     A.initialize()
     try
         A.option("General.Terminal",0)
@@ -494,18 +494,22 @@ end
             A.model.add_plane_surface([tag];tag)
         end
         # A directly declared (non-derived) relation pairing Curve 5 — a
-        # boundary of Surfaces 2 and 3 — to Curve 1 off Surface 2 stays an
-        # explicit admission failure; only Surface-induced cross-side
-        # relations route through the owned lower producer.
+        # boundary of Surfaces 2 and 3 — to Curve 1 off Surface 2 needs no
+        # partner on Surface 2: the lower producer copies Curve 5 from
+        # Curve 1, as it does for Surface-induced cross-side relations. It
+        # was an admission failure; Gmsh 4.15.2 meshes it to 14 nodes with
+        # Curve 5 <- 1 (two node pairs) and Points 5 <- 1, 6 <- 2.
         A.mesh.set_periodic(1,[5],[1],
             [1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,1.,0.,0.,0.,1.])
-        error=try
-            A.mesh.generate(2);nothing
-        catch failure
-            failure isa InterruptException && rethrow();failure
-        end
-        @test error isa ArgumentError
-        @test occursin("has only one entity",sprint(showerror,error))
+        A.mesh.generate(2)
+        @test Tessella.validate(A.mesh.get()).ok
+        @test length(first(A.mesh.get_nodes()))==14
+        link=A.mesh.get_periodic_nodes(1,5)
+        @test link.master_entity==1
+        @test [(first(A.mesh.get_node(s)),first(A.mesh.get_node(q)))
+               for (s,q) in zip(link.slave_nodes,link.master_nodes)]==
+              [([0.0,0.0,1.0],[0.0,0.0,0.0]),([1.0,0.0,1.0],[1.0,0.0,0.0])]
+        @test A.mesh.get_periodic(0,collect(1:8))==[1,2,3,4,1,2,7,8]
     finally
         A.finalize()
     end

@@ -407,8 +407,11 @@ end
     @test mesh_crc(mesh_model_surface(model,1;max_periodic_passes=1)).sha==
           mesh_crc(mesh).sha
 
-    # A surface containing only one entity from a relation is an explicit
-    # blocker: silently meshing it would lose the required correspondence.
+    # A surface containing only one entity of a relation meshes: the copy
+    # lives in the curves' shared discretization, which the boundary keeps
+    # (Gmsh 4.15.2 meshes this second square, Curve 2 <- 4 with 5 pairs), so
+    # Surface 2 repeats Surface 1's Curve 2 nodes bitwise. The single-surface
+    # classified projection, which serializes the relation, still needs both.
     add_point!(model,2,0,0;tag=5,mesh_size=0.25)
     add_point!(model,2,1,0;tag=6,mesh_size=0.25)
     add_line!(model,2,5;tag=5)
@@ -416,7 +419,13 @@ end
     add_line!(model,6,3;tag=7)
     add_curve_loop!(model,[5,6,7,-2];tag=2)
     add_plane_surface!(model,[2];tag=2)
-    @test_throws ArgumentError mesh_model_surface(model,2)
+    second=mesh_model_surface(model,2)
+    @test validate(second).ok
+    on_curve_2(part)=sort!([Tuple(part.coords[:,node]) for node in axes(part.coords,2)
+                            if part.coords[1,node]==1.0])
+    @test length(on_curve_2(second))==5
+    @test on_curve_2(second)==on_curve_2(mesh)
+    @test_throws ArgumentError model_to_mixed(model,second,2)
 
     rotation_model=GeoModel()
     for (tag,(x,y)) in enumerate(((1.0,0.0),(2.0,0.0),
