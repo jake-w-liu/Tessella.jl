@@ -2616,10 +2616,12 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
     end
     out_cells=NTuple{3,Int32}[]
     out_labels=UInt64[]
+    decision=0
     for column in live
         cell=cells[column]
         c=(remap[cell[1]],remap[cell[2]],remap[cell[3]])
         (c[1]==c[2] || c[2]==c[3] || c[3]==c[1]) && continue
+        decision==0 && (decision=column)
         push!(out_cells,c);push!(out_labels,labels[column])
     end
     isempty(out_cells) && throw(ArgumentError(
@@ -2633,19 +2635,20 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
     # Align the patch with the face's geometric normal: the unwrapped uv-CCW
     # winding lifts to either side depending on the parametrization's
     # handedness — the tracked builder's own flip, repeated on the weld.
-    uv_of(k)=parameters[kept[k]]
-    cell=out_cells[1]
-    um=(uv_of(cell[1])[1]+uv_of(cell[2])[1]+uv_of(cell[3])[1])/3
-    vm=(uv_of(cell[1])[2]+uv_of(cell[2])[2]+uv_of(cell[3])[2])/3
-    nn=_brep_surface_normal(sg,um,vm)
-    pa=out_coords[:,cell[1]];pb=out_coords[:,cell[2]];pc=out_coords[:,cell[3]]
-    n3=_b3cross(_b3(pb,pa),_b3(pc,pa))
-    if _b3dot(n3,nn)<0
-        flipped=Matrix{Int32}(undef,3,length(out_cells))
-        flipped[1,:].=getindex.(out_cells,1)
-        flipped[2,:].=getindex.(out_cells,3)
-        flipped[3,:].=getindex.(out_cells,2)
-        out_cells=NTuple{3,Int32}[Tuple(flipped[:,i]) for i in 1:length(out_cells)]
+    # Decide on the sheet cell behind the first welded cell: its three rows
+    # carry one sheet's (u,v). A welded seam or pole node keeps only its
+    # first preimage, so a cell touching one would average parameters from
+    # both sheets (a third of the period away on a full turn) and read the
+    # normal at an unrelated point of the face. The welded rows share the
+    # sheet rows' bitwise world positions.
+    sheet=cells[decision]
+    pa,pb,pc=parameters[sheet[1]],parameters[sheet[2]],parameters[sheet[3]]
+    nn=_brep_surface_normal(sg,(pa[1]+pb[1]+pc[1])/3,(pa[2]+pb[2]+pc[2])/3)
+    a,b,c=coordinates[sheet[1]],coordinates[sheet[2]],coordinates[sheet[3]]
+    if _b3dot(_b3cross(_b3(b,a),_b3(c,a)),nn)<0
+        for i in eachindex(out_cells)
+            cell=out_cells[i];out_cells[i]=(cell[1],cell[3],cell[2])
+        end
     end
     out_tris=Matrix{Int32}(undef,3,length(out_cells))
     for (i,c) in enumerate(out_cells)
