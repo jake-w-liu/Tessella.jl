@@ -1755,10 +1755,6 @@ function _dim01_quadratic!(assembly,m,entities;only_visible=false,linear=false,g
         _mixed_require_linear_cad(m,guard_class,assembly.caller)
     end
     closures=_dim01_entity_closures(m,entities,assembly)
-    incident_entities=Dict{Int32,Vector{Tuple{Int,Int}}}()
-    for entity in entities,node in closures[entity]
-        push!(get!(()->Tuple{Int,Int}[],incident_entities,node),entity)
-    end
     support_nodes=Dict{Tuple,Int32}()
     curve_geometry=Dict{Int,Any}()
     surface_frames=Dict{Int,Any}()
@@ -1810,16 +1806,14 @@ function _dim01_quadratic!(assembly,m,entities;only_visible=false,linear=false,g
             if node==0
                 point=ntuple(axis->sum(weight*assembly.nodes[index].point[axis]
                                      for (index,weight) in key),3)
+                # A support no lower-dimensional cell created belongs to this
+                # cell's entity, as in Gmsh's HighOrder `getEdgeVertices`:
+                # lines run first, so an edge of a line element was found
+                # above. Two endpoints in another entity's closure do not
+                # make the edge one of its edges (a one-segment chord across
+                # an arc's endpoints took the arc's apex, an interior tet
+                # edge between two face nodes was put on the face).
                 owner=cell.owner
-                if !(cell.owner[1]==2 &&
-                        Model._model_high_order_ruled_surface(m,Int(cell.owner[2]),assembly.caller))
-                    for candidate in get(incident_entities,key[1][1],Tuple{Int,Int}[])
-                        candidate[1]>cell.owner[1] && break
-                        all(term->term[1] in closures[candidate],key) || continue
-                        owner=(candidate[1],Int32(candidate[2]))
-                        break
-                    end
-                end
                 parameter=nothing
                 legacy_surface_parameter=nothing
                 center=nothing
