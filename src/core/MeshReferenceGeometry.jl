@@ -440,19 +440,33 @@ function _checked_element_range(element_range::UnitRange{Int},
     return first_element,last_element
 end
 
+# The element dimension is resolved once per call: a `Val` built from the
+# runtime type inside the cell loop made every cell a dynamic dispatch.
+@inline _cell_dimension(msh::Int)=Val(msh==1 ? 1 : msh==2 ? 2 : 3)
+
 function _write_cells_in_range!(jacobians,determinants,coordinates,
                                  mesh::Mesh,msh::Int,offset::Int,
                                  cells::AbstractMatrix{Int32},
                                  local_coordinates,point_count::Int,
                                  first_element::Int,last_element::Int,
                                  caller::AbstractString)
+    return _write_cells_in_range!(jacobians,determinants,coordinates,mesh,
+        offset,cells,local_coordinates,point_count,first_element,last_element,
+        caller,_cell_dimension(msh))
+end
+
+function _write_cells_in_range!(jacobians,determinants,coordinates,
+                                 mesh::Mesh,offset::Int,
+                                 cells::AbstractMatrix{Int32},
+                                 local_coordinates,point_count::Int,
+                                 first_element::Int,last_element::Int,
+                                 caller::AbstractString,dimension::Val)
     slot=0
     @inbounds for cell in first_element:last_element
         slot+=1
         _write_cell!(
             jacobians,determinants,coordinates,mesh,cells,cell,slot,
-            offset+cell,point_count,local_coordinates,caller,
-            Val(msh==1 ? 1 : msh==2 ? 2 : 3))
+            offset+cell,point_count,local_coordinates,caller,dimension)
     end
     return nothing
 end
@@ -478,12 +492,22 @@ function _write_cells_at_positions!(jacobians,determinants,coordinates,
                                     local_coordinates,point_count::Int,
                                     positions::Vector{Int},
                                     caller::AbstractString)
+    return _write_cells_at_positions!(jacobians,determinants,coordinates,mesh,
+        offset,cells,local_coordinates,point_count,positions,caller,
+        _cell_dimension(msh))
+end
+
+function _write_cells_at_positions!(jacobians,determinants,coordinates,
+                                    mesh::Mesh,offset::Int,
+                                    cells::AbstractMatrix{Int32},
+                                    local_coordinates,point_count::Int,
+                                    positions::Vector{Int},
+                                    caller::AbstractString,dimension::Val)
     @inbounds for slot in eachindex(positions)
         cell=positions[slot]
         _write_cell!(
             jacobians,determinants,coordinates,mesh,cells,cell,slot,
-            offset+cell,point_count,local_coordinates,caller,
-            Val(msh==1 ? 1 : msh==2 ? 2 : 3))
+            offset+cell,point_count,local_coordinates,caller,dimension)
     end
     return nothing
 end
