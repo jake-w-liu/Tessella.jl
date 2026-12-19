@@ -1746,4 +1746,43 @@ end
         end
     end
 end
+
+# An explicit Volume refused a Curve relation no Surface induces ("supports
+# planar periodic surfaces but not independent periodic curves"); the curve
+# copy its boundary faces carry already enforces it. Gmsh 4.15.2 meshes the
+# cube in 3-D (45 nodes) and serializes (0,3<-2), (0,4<-1), (1,3<-1).
+@testset "a Volume carries an independent periodic Curve relation" begin
+    cube="""
+        Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Point(3)={1,1,0,0.5}; Point(4)={0,1,0,0.5};
+        Point(5)={0,0,1,0.5}; Point(6)={1,0,1,0.5}; Point(7)={1,1,1,0.5}; Point(8)={0,1,1,0.5};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+        Line(9)={1,5}; Line(10)={2,6}; Line(11)={3,7}; Line(12)={4,8};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+        Curve Loop(3)={1,10,-5,-9}; Plane Surface(3)={3};
+        Curve Loop(4)={2,11,-6,-10}; Plane Surface(4)={4};
+        Curve Loop(5)={3,12,-7,-11}; Plane Surface(5)={5};
+        Curve Loop(6)={4,9,-8,-12}; Plane Surface(6)={6};
+        Surface Loop(1)={1,2,3,4,5,6}; Volume(1)={1};
+        Periodic Curve {3} = {1} Translate {0,1,0};
+        """
+    model=_execute_geo_source(cube).model
+    volume=model_to_mixed(model,mesh_model_volume(model,1),3,1)
+    @test sort!([(l.dim,Int(l.slave_entity),Int(l.master_entity),length(l.slave_nodes))
+                 for l in volume.periodic_links])==[(0,3,2,1),(0,4,1,1),(1,3,1,3)]
+    path=joinpath(mktempdir(),"cube.geo");write(path,cube)
+    G=Tessella.gmsh
+    G.initialize()
+    try
+        G.option.set_number("General.Terminal",0)
+        G.open(path);G.model.mesh.generate(3)
+        @test length(G.model.mesh.get_nodes()[1])==45        # Gmsh 4.15.2
+        @test G.model.mesh.get_periodic(1,[3])==[1]
+        @test G.model.mesh.get_periodic(0,[3,4])==[2,1]
+        @test length(G.model.mesh.get_periodic_nodes(1,3).slave_nodes)==3
+    finally
+        G.finalize()
+    end
+end
 end

@@ -11083,8 +11083,11 @@ function _model_volume_periodic_surface_constraints(
     end
     # Dim-1 relations derived from a boundary surface pair are enforced by
     # the slave-face copy (upstream `GEdge::setMeshMaster` inside
-    # `GFace::setMeshMaster`); only independent curve relations remain a
-    # blocker for the explicit-volume path.
+    # `GFace::setMeshMaster`). An independent curve relation between this
+    # Region's curves is enforced by the curve copy its boundary surfaces
+    # already carry, as upstream's own `GEdge::setMeshMaster` is, and the
+    # projection serializes it with the other stored relations; only a
+    # relation with one entity on this Region remains a blocker.
     implied=Set{NTuple{2,Int}}()
     for constraint in constraints
         _,pairs,_=_model_periodic_surface_edge_map(
@@ -11109,9 +11112,6 @@ function _model_volume_periodic_surface_constraints(
         slave_present==master_present || throw(ArgumentError(
             "$caller: periodic Curve[$slave]/Curve[$master] relation " *
             "has only one entity on Volume[$volume]"))
-        throw(ArgumentError(
-            "$caller: explicit Volume[$volume] supports planar periodic " *
-            "surfaces but not independent periodic curves"))
     end
     return _model_periodic_constraint_order(constraints,caller)
 end
