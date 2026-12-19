@@ -57,6 +57,20 @@ end
     # Hexahedra into eight.
     @test _run(_GRID*"Extrude{0,0,1}{Surface{1};Layers{2};Recombine;}\n",3,2)==
         (125,Dict(1=>48,3=>96,5=>64,15=>8))
+    # Gmsh decides by the mesh status, not the requested dimension:
+    # generate(3) on a model without volumes splits under algorithm 1 and
+    # leaves the triangles under algorithm 2.
+    @test _run(_SQUARE,3,1)==(51,Dict(1=>16,3=>42,15=>4))
+    @test _run(_SQUARE,3,2)==(12,Dict(1=>8,2=>14,15=>4))
+    # Algorithm 3 is BarycentricRefineMesh: every simplex of the model
+    # dimension splits at its barycenter (it used to be ignored after
+    # generate and to fall back to the red refinement in refine()).
+    @test _run(_SQUARE,2,3)==(26,Dict(1=>8,2=>42,15=>4))
+    @test _run(_SQUARE,3,3)==(26,Dict(1=>8,2=>42,15=>4))
+    @test _run(_SQUARE,2,3;refine=true)==(26,Dict(1=>8,2=>42,15=>4))
+    box="SetFactory(\"OpenCASCADE\");Box(1)={0,0,0,1,1,1};Mesh.MeshSizeMax=0.6;\n"
+    @test _run(box,3,3)==(1464,Dict(1=>72,2=>540,4=>4500,15=>8))
+    @test _run(box,3,3;refine=true)==(1464,Dict(1=>72,2=>540,4=>4500,15=>8))
 end
 
 end

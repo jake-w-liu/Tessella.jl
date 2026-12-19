@@ -3349,12 +3349,21 @@ function _generate_native_lookup_live(dim::Integer)
         # GenerateMesh subdivides a surface mesh into quadrangles
         # (SubdivisionAlgorithm 1) or a volume mesh into hexahedra (2) before
         # it raises the order.
+        # Gmsh decides by the mesh status (the highest dimension holding
+        # elements), not by the requested dimension: generate(3) on a model
+        # without volumes still splits its triangles under algorithm 1.
         split=Int(OPTIONS["Mesh.SubdivisionAlgorithm"])
-        if (split==1 && dimension==2) || (split==2 && dimension==3)
+        status=_cache_mesh_status(LAST_MESH[])
+        if (split==1 && status==2) || (split==2 && status==3) || (split==3 && status>=2)
             cached=LAST_MESH[]
             if cached isa MixedMesh
-                Base.inferencebarrier(_mixed_refine_locked!)(_model_locked(),cached,
-                    typemax(Int32),typemax(Int32);split)
+                if split==3
+                    order>1 && Base.inferencebarrier(_set_order_native_lookup_live)(1)
+                    _barycentric_refine_cache_locked!(caller)
+                else
+                    Base.inferencebarrier(_mixed_refine_locked!)(_model_locked(),cached,
+                        typemax(Int32),typemax(Int32);split)
+                end
                 _native_lookup_invalidate_locked!()
                 order>1 && Base.inferencebarrier(_set_order_native_lookup_live)(order)
                 return (Base.inferencebarrier(_get_mesh)())::Union{Mesh,MixedMesh}
@@ -3362,6 +3371,32 @@ function _generate_native_lookup_live(dim::Integer)
         end
         (Base.inferencebarrier(_higher_returned_mesh)(plan.model.meshing.mesh_authority))::Union{Mesh,MixedMesh}
     end
+end
+
+# Gmsh's `GModel::getMeshStatus()`: the highest dimension holding elements.
+function _cache_mesh_status(cached)
+    cached===nothing && return -1
+    status=-1
+    for (_,dim,_,cells,_) in _cache_catalog(cached)
+        size(cells,2)>0 && (status=max(status,dim))
+    end
+    return status
+end
+
+# Gmsh's `BarycentricRefineMesh` (Mesh.SubdivisionAlgorithm 3): every linear
+# simplex at the model dimension splits at its barycenter, as the CLI's
+# `-barycentric_refine` does with `Elements.barycentric_refine`. The refined
+# cache is published with the classification of its own entity metadata.
+function _barycentric_refine_cache_locked!(caller)
+    cached=LAST_MESH[]
+    cached isa MixedMesh && cached.entity_data!==nothing || throw(ArgumentError(
+        "$caller: Mesh.SubdivisionAlgorithm 3 requires a classified mixed mesh"))
+    refined=Elements.barycentric_refine(cached)
+    refined===cached && return nothing
+    class=_higher_classification_from_data(refined,caller)
+    class=_mixed_rebind_class(class,refined;node_parametric=refined.entity_data.node_parametric)
+    _replace_mesh_cache_locked!(refined,class)
+    return nothing
 end
 
 function _cached_mesh_locked(caller::AbstractString)
@@ -6656,6 +6691,11 @@ function _refine_native_lookup_live(;max_nodes=typemax(Int32),max_cells=typemax(
                 _discrete_mesh_records(m;include_authoritative=true)) &&
                 return _mixed_refine_raw_locked!(m,max_nodes,max_cells)
             throw(ArgumentError("API.mesh.refine: no mesh; call API.mesh.generate first"))
+        end
+        if cached isa MixedMesh && Int(get(OPTIONS,"Mesh.SubdivisionAlgorithm",0.0))==3
+            # `GModel::refineMesh(..., barycentric)`: BarycentricRefineMesh.
+            _barycentric_refine_cache_locked!("API.mesh.refine")
+            return _copy_mesh(LAST_MESH[])
         end
         cached isa MixedMesh && return _mixed_refine_locked!(m,cached,max_nodes,max_cells)
         overlay=_high_order_overlay(cached)
