@@ -2223,6 +2223,7 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
     comps=_brep_msq_trace(ts,fld2,refine,us,vs,F,ztol,ftol,caller;
                           uper=uper,vper=vper)
     isT || (comps=_brep_msq_pole_split(ts,sgB,comps,ftol,uper))
+    comps=_brep_msq_ring_start(ts,comps,ulo,uper,vlo,vper)
     out=NamedTuple[]
     tolfit=100ftol
     for (verts,closed) in comps
@@ -2312,6 +2313,48 @@ function _brep_msq_pole_split(ts,sgB,comps,ftol,uper)
         comps=vcat(comps[1:ci-1],pieces,comps[ci+1:end])
     end
     return comps
+end
+
+# A ring's first vertex is where its fitted trace starts and ends, a vertex
+# of the result like OpenCASCADE's own start of a closed intersection line.
+# On a periodic chart the section is also cut where it crosses the seam
+# (`_brep_pc_seam_cuts`), and the marching squares put a vertex on every
+# grid line it crosses, the seam line included. Near a pole the ring
+# starts beside such a crossing, because the lowest cell row runs along
+# the pole: 6.5e-6 from it for a ball centred 1e-4 inside a box face. That
+# is within the snap of the fitted-end anchoring (`_brep_sec_vertex`), so
+# the start welds onto the crossing and the piece between them closes on
+# itself, a loop the face split cannot sample. A ring starting that close
+# to one of its seam crossings, but not on it, starts instead at the vertex
+# farthest from them all. A ring that starts on a crossing is left alone:
+# the crossing's cut is its own end (a tee of near-equal cylinders, Gmsh's
+# 6 points). Starting every ring on a crossing instead dropped the start
+# vertex OpenCASCADE keeps on a ball fused through a cylinder wall (Gmsh's
+# 5 points there became 4), and at a millimetre scale broke that shell.
+function _brep_msq_ring_start(ts,comps,ulo,uper,vlo,vper)
+    (uper>0 || vper>0) || return comps
+    onseam(q)=(uper>0 && abs(rem(q[1]-ulo,uper,RoundNearest))<=1e-9*uper) ||
+              (vper>0 && abs(rem(q[2]-vlo,vper,RoundNearest))<=1e-9*vper)
+    out=copy(comps)
+    for (c,(verts,closed)) in enumerate(comps)
+        (closed && length(verts)>=4 && verts[end]==verts[1]) || continue
+        n=length(verts)-1
+        any(i->onseam(verts[i]),1:n) || continue
+        pts=NTuple{3,Float64}[_brep_surface_eval(ts,verts[i]...) for i in 1:n]
+        seams=[pts[i] for i in 1:n if onseam(verts[i])]
+        lo=reduce((a,b)->min.(a,b),pts);hi=reduce((a,b)->max.(a,b),pts)
+        extent=maximum(hi.-lo)/2
+        gap=minimum(s->_b3dist(pts[1],s),seams)
+        1e-9*extent<gap<=1e-2*extent || continue
+        best=-1.0;k=1
+        for i in 1:n
+            d=minimum(s->_b3dist(pts[i],s),seams)
+            d>best && (best=d;k=i)
+        end
+        k==1 && continue
+        out[c]=(NTuple{2,Float64}[verts[mod1(k+j,n)] for j in 0:n],true)
+    end
+    return out
 end
 
 # A fitted chain that ends on a pole of a partner sphere takes the
