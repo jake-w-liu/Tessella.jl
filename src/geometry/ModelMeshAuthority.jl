@@ -817,6 +817,56 @@ function _model_surface_constructor_binding(actual::MixedMesh,constructor::Mixed
     return nothing
 end
 
+# A receipt binds its producer's node and cell order, and the cells' winding,
+# to the actual product through node and cell UIDs; the coordinates and
+# parameters it holds are those of its nodes when it was made. An edit that
+# moves nodes and keeps every identity (API `set_node`, like Gmsh's setNode on
+# the MVertex its GFace vectors hold) leaves that binding as it was: the
+# receipt follows its nodes, as `set_point_coordinates!` and a GEO coordinate
+# rebuild move the receipts they reach. The result is the receipt with the
+# `actual` coordinates and parameters of its moved nodes, in arrays of its own,
+# and everything else shared. `nothing` when no node moved or a node identity
+# (UID set, owner) differs; the caller's binding check of the result decides
+# the cells.
+function _model_surface_constructor_moved(actual::MixedMesh,constructor::MixedMesh,
+                                          caller::AbstractString)
+    actual=_model_mesh_first_order_skeleton(actual,caller)
+    data=actual.entity_data;receipt=constructor.entity_data
+    data!==nothing && receipt!==nothing || return nothing
+    count=nnodes(constructor)
+    count==nnodes(actual)==length(data.external_node_tags)==length(data.node_entities)==
+        length(data.node_parametric)==length(receipt.external_node_tags)==
+        length(receipt.node_entities)==length(receipt.node_parametric) || return nothing
+    rows=Dict{UInt64,Int32}();sizehint!(rows,count)
+    for (row,uid) in enumerate(data.external_node_tags)
+        rows[uid]=Int32(row)
+    end
+    length(rows)==count || return nothing
+    coords=copy(constructor.coords)
+    parameters=Elements._detached_mixed_parameters(receipt.node_parametric)
+    moved=false
+    for (row,uid) in enumerate(receipt.external_node_tags)
+        bound=get(rows,uid,Int32(0))
+        bound>0 && receipt.node_entities[row]==data.node_entities[bound] || return nothing
+        for axis in 1:3
+            value=actual.coords[axis,bound]
+            isequal(coords[axis,row],value) && continue
+            coords[axis,row]=value;moved=true
+        end
+        value=data.node_parametric[bound]
+        isequal(parameters[row],value) && continue
+        parameters[row]=value;moved=true
+    end
+    moved || return nothing
+    metadata=Elements.MixedEntityData(Elements._OWNED_MIXED_ENTITY_DATA,receipt.entities,
+        receipt.node_entities,parameters,receipt.external_node_tags,receipt.block_entities,
+        receipt.external_element_tags,receipt.native_mesh_tags)
+    return MixedMesh(Elements._OWNED_MIXED_MESH,coords,constructor.blocks,
+        constructor.physical_names,metadata,constructor.elementary_entities,
+        constructor.periodic_links,constructor.ancillary_sections,constructor.data_sections,
+        constructor.partition_data)
+end
+
 # `adopt=true`: `actual` is a shared cut made for this call and dropped after
 # it. The input then keeps the cut's own arrays (coordinates, node owners and
 # labels, cell owners) instead of copying them, shares the authority's entity
@@ -1353,22 +1403,46 @@ function _model_mesh_rebind_authority(previous::_ModelMeshAuthority,mesh::MixedM
     end
     result=_model_mesh_with_producer_rows(authority,produced)
     # Constructor receipts stay bound only while the rebound product keeps the
-    # same node/cell identities; retain each receipt that still validates and
-    # drop the ones the new mesh genuinely invalidated. Each receipt is checked
-    # on its own, and the table is bound once: binding replaces the whole
-    # receipt table, so binding them one after the other kept only the last.
+    # same node/cell identities; retain each receipt that still validates,
+    # move the ones whose bound nodes only moved, and drop the ones the new
+    # mesh genuinely invalidated. Each receipt is checked on its own, and the
+    # table is bound once: binding replaces the whole receipt table, so
+    # binding them one after the other kept only the last.
     retained=Dict{Tuple{Int,Int32},MixedMesh}()
     for (owner,receipt) in previous.surface_constructor_inputs
-        try
-            _model_mesh_with_surface_constructor_inputs(result,Dict(owner=>receipt))
-        catch err
-            err isa ArgumentError || rethrow()
-            continue
-        end
-        retained[owner]=receipt
+        bound=_model_mesh_rebound_surface_constructor(result,owner,receipt)
+        bound===nothing || (retained[owner]=bound)
     end
     isempty(retained) && return result
     return _model_mesh_with_surface_constructor_inputs(result,retained;trusted=keys(retained))
+end
+
+# The receipt of `owner` over a rebound authority: the receipt itself while
+# it still validates; else, when only bound node coordinates and parameters
+# changed, the receipt moved with its nodes (`_model_surface_constructor_moved`)
+# once it validates; else `nothing`.
+function _model_mesh_rebound_surface_constructor(authority::_ModelMeshAuthority,owner,receipt)
+    caller="Surface constructor input"
+    try
+        _model_mesh_with_surface_constructor_inputs(authority,Dict(owner=>receipt);caller)
+        return receipt
+    catch err
+        err isa ArgumentError || rethrow()
+    end
+    owner[1]==2 && haskey(authority.products,owner) || return nothing
+    try
+        # The view `_model_mesh_with_surface_constructor_inputs` validates
+        # against, read and dropped here: the moved receipt copies its values.
+        actual=_model_mesh_product(authority,2,Int(owner[2]);caller,
+            producer_order=true,first_order=true,shared=true)
+        moved=_model_surface_constructor_moved(actual,receipt,caller)
+        moved===nothing && return nothing
+        _model_surface_constructor_binding(actual,moved,caller)
+        return moved
+    catch err
+        err isa ArgumentError || rethrow()
+        return nothing
+    end
 end
 
 # Attached cells can survive a geometry edit or a merge. A single meshed
