@@ -15,7 +15,8 @@ end
 # leave out an angle unit: both were refused ("assembly unit declaration is
 # malformed", "assembly unit context is truncated"). Comments may stand
 # wherever whitespace may (ISO 10303-21) and stopped the parser. Gmsh 4.15.2
-# reads the inch box as 25.4 mm.
+# reads an inch box written in OpenCASCADE's own encoding as 25.4 mm (it
+# leaves this fixture's box, in either encoding, unconverted at 1).
 let src=read(joinpath(@__DIR__,"..","fixtures","brep_unit_inch.step"),String),
     old="#346 = ( LENGTH_UNIT() NAMED_UNIT(*) CONVERSION_BASED_UNIT('INCH',#900) );"
     function imported(text)
