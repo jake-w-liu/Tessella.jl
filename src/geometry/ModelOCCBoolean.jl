@@ -1903,6 +1903,8 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
     end
     # sections crossing each other on a shared face cut each other there
     _brep_section_crossings!(sec_cuts,sections,esec_skip,tol;solids=reps)
+    # sections touching a face's boundary are cut where its edge is split
+    _brep_section_touch_cuts!(sec_cuts,sections,esec_skip,reps,esplits,tol)
     sec_edges=NamedTuple[]
     sec_ops=Tuple{Int,Int}[]   # the two operands of each section edge
     secs_pf=[[NamedTuple[] for _ in reps[i].faces] for i in 1:N]
