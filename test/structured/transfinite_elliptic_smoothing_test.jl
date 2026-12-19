@@ -121,6 +121,66 @@ end
     end
 end
 
+# The per-Surface `Smoother`/`setSmoothing` count is a transfinite attribute:
+# Gmsh reads it only in meshGFaceTransfinite ("smoothing only applies to
+# transfinite meshes", gmsh.texi). Tessella also ran a world-space Laplacian
+# with it after other producers: a recombined ruled Surface with an embedded
+# Point threw "embedded Point[5] ... is not a mesh node" (Gmsh 4.15.2 gives
+# the same 31 nodes with and without the Smoother), and the interior of a
+# transfinite Bezier patch left the surface by 0.015.
+@testset "per-Surface smoothing never moves nodes off their producer" begin
+    A = Tessella.API
+    ruled(smoother) = """
+        Point(1)={0,0,0,0.25}; Point(2)={1,0,0,0.25}; Point(3)={1,1,0,0.25}; Point(4)={0,1,0,0.25};
+        Point(5)={0.37,0.41,0,0.25};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Curve Loop(1)={1,2,3,4}; Surface(1)={1};
+        Point{5} In Surface{1};
+        Recombine Surface{1};
+        $(smoother ? "Smoother Surface{1}=5;" : "")
+        """
+    function nodes(source)
+        path = joinpath(mktempdir(), "ruled.geo")
+        write(path, source)
+        A.initialize()
+        try
+            A.option("General.Terminal", 0)
+            A.open(path)
+            A.mesh.generate(2)
+            _, xyz, _ = A.mesh.get_nodes()
+            return sort([Tuple(xyz[3i-2:3i]) for i in 1:length(xyz)÷3])
+        finally
+            A.finalize()
+        end
+    end
+    plain = nodes(ruled(false))
+    @test length(plain) == 31
+    @test nodes(ruled(true)) == plain
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        occ = A.model.occ
+        control = [occ.add_point(x, y, 0.2 * (x^2 + y^2)) for y in (-1.0, 0.0, 1.0) for x in (-1.0, 0.0, 1.0)]
+        face = occ.add_bezier_surface(control, 3)
+        occ.synchronize()
+        for (_, curve) in A.model.get_entities(1)
+            A.mesh.set_transfinite_curve(curve, 9, "Progression", 1.25)
+        end
+        A.mesh.set_transfinite_surface(face)
+        A.mesh.set_smoothing(2, face, 5)
+        A.mesh.generate(2)
+        tags, xyz, _ = A.mesh.get_nodes(2, face, false, false)
+        @test length(tags) == 49
+        @test all(eachindex(tags)) do i
+            point = xyz[3i-2:3i]
+            closest, _ = A.model.get_closest_point(2, face, point)
+            maximum(abs.(point .- closest)) <= 1e-12
+        end
+    finally
+        A.finalize()
+    end
+end
+
 @testset "Graded triangular lattice smoothing before recombination" begin
     # Gmsh 4.15.2, Mesh.TransfiniteTri=1, two sweeps. Grading one
     # boundary distinguishes simultaneous updates from in-place sweeps.

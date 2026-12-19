@@ -8681,91 +8681,21 @@ function _apply_size_callback(callback,dim::Int,tag::Int,x::Float64,
     return Float64(h)
 end
 
-# Post-refinement attribute passes for a surface mesh: `smoothing` runs that
-# many boundary-preserving Laplacian iterations; `reverse` flips triangle
-# orientation, matching Gmsh's `setReverse`/`setSmoothing` semantics.
+# Post-refinement attribute passes for a surface mesh: the canonical plane
+# orientation, then `reverse` flips the cell orientation, matching Gmsh's
+# `setReverse` semantics. The per-Surface `Smoother`/`setSmoothing` count is
+# not consumed here: upstream reads `transfiniteSmoothing` only in
+# `meshGFaceTransfinite` (meshGFaceTransfinite.cpp 677-685), as the elliptic
+# sweeps over a transfinite grid's (u,v) chart that Tessella's transfinite
+# kernels run themselves (`_transfinite_surface_smoothing`). Gmsh documents
+# the attribute as transfinite-only, and an unstructured surface meshes the
+# same with or without it.
 function _consume_surface_attributes(m::GeoModel,t::Int,mesh,
-                                     caller::AbstractString;laplacian::Bool=true)
-    iterations=laplacian ? get(m.meshing.smoothing,(2,t),0) : 0
-    iterations>0 && (mesh=_laplacian_smooth_surface(mesh,iterations,caller,t))
+                                     caller::AbstractString)
     mesh=_model_orientation_canonical_plane(m,t,mesh,caller)
     get(m.meshing.reverse,(2,t),false) &&
         (mesh=_reversed_surface_mesh(mesh,caller,t))
     return mesh
-end
-
-# Laplacian smoothing shared by simplex and mixed surfaces: the neighbor graph
-# is the union of all dim-2 cell edges (triangle edges + quadrangle
-# perimeters), the boundary mask is the degree-1 edge set. Only the (u,v)
-# parametric plane coordinates are averaged — the lifted coordinate is
-# re-solved afterwards by the caller.
-function _surface_smooth_neighbors(mesh,caller::AbstractString)
-    boundary,_=_surface_boundary_topology(mesh,caller)
-    neighbors=[Int32[] for _ in 1:nnodes(mesh)]
-    if mesh isa Mesh
-        @inbounds for cell in axes(mesh.tris,2),e in ((1,2),(2,3),(3,1))
-            a=mesh.tris[e[1],cell];b=mesh.tris[e[2],cell]
-            push!(neighbors[a],b);push!(neighbors[b],a)
-        end
-    else
-        for block in mesh.blocks
-            block isa ElementBlock || continue
-            msh_dimension(block.msh)==2 || continue
-            slots=_surface_cell_edge_slots(msh_num_nodes(block.msh))
-            slots===nothing && continue
-            @inbounds for cell in axes(block.nodes,2),e in slots
-                a=block.nodes[e[1],cell];b=block.nodes[e[2],cell]
-                push!(neighbors[a],b);push!(neighbors[b],a)
-            end
-        end
-    end
-    for list in neighbors
-        sort!(unique!(list))
-    end
-    return boundary,neighbors
-end
-
-function _surface_smooth_coords(mesh,boundary,neighbors,iterations::Int)
-    coords=Matrix{Float64}(mesh.coords)
-    for _ in 1:iterations
-        next=copy(coords)
-        @inbounds for node in axes(coords,2)
-            boundary[node] && continue
-            list=neighbors[node]
-            isempty(list) && continue
-            sx=0.0;sy=0.0
-            for other in list
-                sx+=coords[1,other];sy+=coords[2,other]
-            end
-            next[1,node]=sx/length(list)
-            next[2,node]=sy/length(list)
-        end
-        coords=next
-    end
-    return coords
-end
-
-function _laplacian_smooth_surface(mesh::Mesh,iterations::Int,
-                                   caller::AbstractString,t::Int)
-    boundary,neighbors=_surface_smooth_neighbors(mesh,caller)
-    coords=_surface_smooth_coords(mesh,boundary,neighbors,iterations)
-    return Mesh(coords;segs=mesh.segs,tris=mesh.tris,tets=mesh.tets,
-                seg_tag=mesh.seg_tag,tri_tag=mesh.tri_tag,
-                tet_tag=mesh.tet_tag)
-end
-
-function _laplacian_smooth_surface(mesh::MixedMesh,iterations::Int,
-                                   caller::AbstractString,t::Int)
-    boundary,neighbors=_surface_smooth_neighbors(mesh,caller)
-    coords=_surface_smooth_coords(mesh,boundary,neighbors,iterations)
-    return MixedMesh(coords,mesh.blocks;
-                     physical_names=mesh.physical_names,
-                     entity_data=mesh.entity_data,
-                     elementary_entities=mesh.elementary_entities,
-                     periodic_links=mesh.periodic_links,
-                     ancillary_sections=mesh.ancillary_sections,
-                     data_sections=mesh.data_sections,
-                     partition_data=mesh.partition_data)
 end
 
 # `GEntity::reverse` per family: a triangle swaps its last two vertices, a
@@ -10463,9 +10393,9 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
             Mesh(kernel.coords;tris=kernel.tris)
         (composite===nothing ? _transfinite_tri_frame_reversed(m,signed_curves,junctions,caller,t) : composite.reversed) &&
             (mesh=_reversed_surface_mesh(mesh,caller,t))
-        # Compact triangles have already been smoothed in lattice order.
-        # The collapsed grid does not use the unstructured Laplacian either.
-        mesh=_consume_surface_attributes(m,t,mesh,caller;laplacian=false)
+        # Compact triangles have already been smoothed in lattice order;
+        # upstream smooths no collapsed grid.
+        mesh=_consume_surface_attributes(m,t,mesh,caller)
         return _return_surface_production && _mesh_input!==nothing ?
             _model_transfinite_surface_production(m,t,kernel,mesh,_mesh_input,
                 _mesh_node_high_water,param_sizes,caller;size_field,_geometry_points,
@@ -10507,7 +10437,7 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
         Mesh(kernel.coords;tris=kernel.tris)
     (composite===nothing ? _transfinite_quad_frame_reversed(m,signed_curves,junctions,caller,t) : composite.reversed) &&
         (mesh=_reversed_surface_mesh(mesh,caller,t))
-    mesh=_consume_surface_attributes(m,t,mesh,caller;laplacian=false)
+    mesh=_consume_surface_attributes(m,t,mesh,caller)
     L=length(bottom)-1;H=length(right)-1
     birth_rows=Int32[i+1+j*(L+1) for i in 0:L for j in 0:H]
     producer_parameters=_model_transfinite_ruled_parameters(interpolate,mesh,L,H,caller)
