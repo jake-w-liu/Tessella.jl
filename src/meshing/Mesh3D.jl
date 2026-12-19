@@ -5199,13 +5199,14 @@ end
 
 Fill the volume enclosed by a triangulated `surface` with tetrahedra. The input
 must be a structurally valid triangle surface with no unreferenced nodes or
-tetrahedra. The fast path Delaunay-tetrahedralizes its vertices and retains tets
-whose centroids lie inside. Before a checked result can escape, the PLC gate used
-by boundary recovery certifies positive volume, manifold vertex links, creases,
-and the complete input boundary. A failed restriction is rebuilt by the exact
-conforming-Delaunay backend, with bounded multi-seed [`recover_boundary`](@ref)
-as a final alternative. If neither recovery succeeds, an explicit blocker is
-thrown.
+tetrahedra. Before a checked result can escape, the PLC gate used by boundary
+recovery certifies positive volume, manifold vertex links, creases, and the
+complete input boundary. The candidates are tried in this order: a one-point fan
+when the surface is star-shaped from a simple kernel point, a rigid-prism fill,
+the Delaunay tetrahedralization of the vertices on their exact coordinates
+restricted to the tets whose centroids lie inside, the exact conforming-Delaunay
+backend, and bounded multi-seed [`recover_boundary`](@ref) as a final
+alternative. If none succeeds, an explicit blocker is thrown.
 
 `interior_points`, when supplied, must be an iterable of finite three-component
 real tuples or vectors. Points are inserted after the certified fill, without
@@ -5214,7 +5215,10 @@ bounded by `max_interior_points` and the Int32 mesh-indexing limit.
 
 `check=false` is an expert bypass for the closed-PLC certificate and recovery;
 basic input structure and all interior-point/output safety checks still apply.
-The caller owns the resulting boundary-conformity assessment.
+It returns the restriction of the jittered Delaunay tetrahedralization
+([`delaunay3d`](@ref) with its default perturbation), whose vertices are the input
+vertices moved by up to `1e-8` of the bounding-box diagonal. The caller owns the
+resulting boundary-conformity assessment.
 """
 function tetrahedralize(surface::Mesh; rng_seed::Integer=1, optimize::Bool=false,
                         check::Bool=true, interior_points=nothing,
@@ -5228,15 +5232,15 @@ function tetrahedralize(surface::Mesh; rng_seed::Integer=1, optimize::Bool=false
     seed=_seed3(rng_seed,"tetrahedralize")
     xs = Vector{Float64}(undef, nn); ys = similar(xs); zs = similar(xs)
     @inbounds for i in 1:nn; xs[i]=surface.coords[1,i]; ys[i]=surface.coords[2,i]; zs[i]=surface.coords[3,i]; end
-    T = delaunay3d(xs, ys, zs; rng_seed=seed)
-    optimize && optimize_flips!(T; passes=4)     # sliver-reducing flips (safe, volume-preserving)
-    keep = _classify_by_centroid(T, surface)
-    m = to_mesh3(T; keep=keep)
-    check || return insert_interior_points(m, extra)
-    ok, reason = _certify_surface_fill(surface, m)
-    if ok
-        return _finish_interior(m, extra)
+    # Restriction of the Delaunay tetrahedralization of the surface vertices.
+    function restricted(perturb::Bool)
+        T = delaunay3d(xs, ys, zs; rng_seed=seed, perturb=perturb)
+        optimize && optimize_flips!(T; passes=4)     # sliver-reducing flips (safe, volume-preserving)
+        return to_mesh3(T; keep=_classify_by_centroid(T, surface))
     end
+    # The expert bypass keeps the jittered restriction, which avoids the flat
+    # cells of cospherical inputs.
+    check || return insert_interior_points(restricted(true), extra)
     # A kernel fan is the cheapest conforming repair for star-shaped PLCs and avoids
     # repeating equivalent cospherical Delaunay builds (notably polygonal cylinders).
     # It is accepted only through the full PLC certificate; non-star-shaped inputs
@@ -5251,6 +5255,15 @@ function tetrahedralize(surface::Mesh; rng_seed::Integer=1, optimize::Bool=false
     end
     prismatic=_try_prismatic_surface_fill(surface)
     prismatic===nothing || return _finish_interior(prismatic,extra)
+    # The PLC gate compares a fill with the exact input coordinates, so the
+    # restriction is built on them, unperturbed (SoS breaks the ties). The
+    # jittered one this used to try first moves every vertex by up to 1e-8 of
+    # the diagonal and never passed the gate: every checked call paid for it
+    # and for its certificate before the fallbacks, and a surface the exact
+    # restriction already conforms to went on to the exact backend.
+    m = restricted(false)
+    ok, reason = _certify_surface_fill(surface, m)
+    ok && return _finish_interior(m, extra)
     exact_reason = ""
     if applicable(_recover_boundary_exact, surface)
         try
