@@ -9838,8 +9838,12 @@ function _set_size(dim_tags,size)
     end
 end
 
-function _set_periodic(dim,slave_entities,master_entities,affine;atol=1e-12)
+function _set_periodic(dim,slave_entities,master_entities,affine;atol=nothing)
     return _with_model(invalidate=true) do current
+        # `GEdge::setMeshMaster` matches the transformed endpoints within
+        # Geometry.Tolerance times the characteristic length (CTX::lc); an
+        # absolute 1e-12 rejected rotations of curves far from the origin.
+        atol===nothing && (atol=OPTIONS["Geometry.Tolerance"]*NATIVE_CONTEXT_LC[])
         if dim==2
             _mesh_query_integer(dim,"API.mesh.set_periodic","dim")
             staged=Model._model_periodic_surface_native_declaration(
@@ -9850,8 +9854,9 @@ function _set_periodic(dim,slave_entities,master_entities,affine;atol=1e-12)
             CURRENT[]=staged
             return nothing
         end
+        # A slave declared again replaces its relation, as setMeshMaster does.
         set_periodic!(
-            current,dim,slave_entities,master_entities,affine;atol=atol)
+            current,dim,slave_entities,master_entities,affine;atol=atol,overwrite=true)
     end
 end
 
@@ -12883,7 +12888,7 @@ Set a finite, positive mesh-size constraint on the dimension-0 Point entities in
 set_size(dim_tags,size)=_set_size(dim_tags,size)
 
 """
-    set_periodic(dim, slave_entities, master_entities, affine; atol=1e-12)
+    set_periodic(dim, slave_entities, master_entities, affine; atol=nothing)
 
 Store validated straight or curved curve (`dim=1`), planar-surface (`dim=2`), or volume
 (`dim=3`) relations in
@@ -12892,9 +12897,12 @@ to its corresponding slave in Gmsh row-major 4×4 order. Each slave has one mast
 masters may be reused, and a slave may become a master in a dependency chain or
 cycle. Curves must share a planar surface when meshed. Surfaces must be
 affine-equivalent boundaries of one explicit planar-shell volume. Volume
-relations are stored and reported but mesh-inert, as in Gmsh 4.15.2.
+relations are stored and reported but mesh-inert, as in Gmsh 4.15.2. Corresponding
+points must match within `atol`, by default Gmsh's `Geometry.Tolerance` times the
+model's characteristic length; declaring a slave again replaces its relation, as
+Gmsh's `setMeshMaster` does.
 """
-set_periodic(dim,slave_entities,master_entities,affine;atol=1e-12)=
+set_periodic(dim,slave_entities,master_entities,affine;atol=nothing)=
     _set_periodic(dim,slave_entities,master_entities,affine;atol=atol)
 
 """
