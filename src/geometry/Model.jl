@@ -1616,13 +1616,12 @@ function set_periodic!(m::GeoModel,dim,slave_entities,master_entities,affine;
                 # the length call keeps the degenerate (zero-length)
                 # rejection and now covers curved kinds via integrated arc
                 # length.
+                # Curves may share an endpoint: the radial sides of a
+                # rotational sector share the rotation centre, which then is
+                # its own counterpart (`GEdge::setMeshMaster` has no such
+                # restriction; Gmsh pairs the centre with itself).
                 _model_curve_length(m,slave,caller)
                 _model_curve_length(m,master,caller)
-                slave_points=m.curves[slave];master_points=m.curves[master]
-                isempty(intersect(Set(slave_points),Set(master_points))) ||
-                    throw(ArgumentError(
-                        "$caller: Curve[$slave] and Curve[$master] must " *
-                        "have disjoint endpoints"))
                 orientation=_model_periodic_curve_orientation(
                     m,slave,master,coefficients,translation,tolerance,caller,
                     2pair_index-1)
@@ -1642,9 +1641,27 @@ function set_periodic!(m::GeoModel,dim,slave_entities,master_entities,affine;
                     enumerate(curve_pairs)
                 # A shared edge is its own counterpart: no curve master.
                 slave_curve==master_curve && continue
-                push!(derived_curve_constraints,ModelPeriodicConstraint(
+                # `GFace::setMeshMaster` leaves a master curve whose own
+                # master already is this slave alone (`masterEdge->
+                # getMeshMaster() != localEdge`), so the declared direction
+                # survives instead of closing a two-curve cycle. Relations
+                # induced earlier in this call count, as upstream installs
+                # them pair by pair.
+                induced=findlast(c->Int(c.slave_entity)==master_curve,
+                                 derived_curve_constraints)
+                current=induced===nothing ? get(m.periodic,(1,master_curve),nothing) :
+                    derived_curve_constraints[induced]
+                current!==nothing && Int(current.master_entity)==slave_curve && continue
+                constraint=ModelPeriodicConstraint(
                     1,Int32(slave_curve),Int32(master_curve),stored_affine,
-                    curve_reversed[pair_index],tolerance,true))
+                    curve_reversed[pair_index],tolerance,true)
+                # Several face pairs can induce the same slave curve; the
+                # last relation replaces the earlier one, as a repeated
+                # `GEdge::setMeshMaster` does.
+                previous=findfirst(c->Int(c.slave_entity)==slave_curve,
+                                   derived_curve_constraints)
+                previous===nothing ? push!(derived_curve_constraints,constraint) :
+                    (derived_curve_constraints[previous]=constraint)
             end
         end
         push!(pending,ModelPeriodicConstraint(
@@ -2288,7 +2305,8 @@ function remove_embedded!(m::GeoModel, dim_tags, dim=-1)
             "$caller: embedded parents must be Surfaces or Volumes " *
             "(got dim=$pd)"))
         parent_dict=pd==2 ? m.surfaces : m.volumes
-        haskey(parent_dict,pt) || throw(ArgumentError(
+        # `embed!` records embeddings on discrete parents too.
+        haskey(parent_dict,pt) || haskey(m.discrete,(pd,pt)) || throw(ArgumentError(
             "$caller: unknown $(pd==2 ? "Surface" : "Volume")[$pt]"))
         entries=get(m.embeds,(pd,pt),NTuple{2,Int}[])
         if filter_dim<0
@@ -3243,12 +3261,14 @@ end
 function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
                                caller::AbstractString;_native_producer::Bool=false,
                                _parameter_source=m.curve_params)
-    return _periodic_curve_point(m,curve,parameter,caller,Set{Int}();
+    # The cycle guard is made only on an affine slave's routed chain: an
+    # ordinary Curve evaluates each node without allocating one.
+    return _periodic_curve_point(m,curve,parameter,caller,nothing;
         _native_producer,_parameter_source)
 end
 
 function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
-                               caller::AbstractString,seen::Set{Int};
+                               caller::AbstractString,seen::Union{Nothing,Set{Int}};
                                _native_producer::Bool=false,
                                _parameter_source=m.curve_params)
     # A periodic slave curve emits its master's mesh coordinates verbatim:
@@ -3264,7 +3284,7 @@ function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
     # shared node.
     constraint=get(m.periodic,(1,curve),nothing)
     if constraint!==nothing && constraint.affine!==nothing &&
-            !(curve in seen)
+            (seen===nothing || !(curve in seen))
         master=Int(abs(constraint.master_entity))
         seeds=_model_periodic_cycle_seeds(m,(curve,))
         if haskey(m.curves,master) && (isempty(seeds) || only(seeds)!=curve)
@@ -3280,7 +3300,9 @@ function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
             master_params=get(_parameter_source,master,nothing)
             if slave_params!==nothing && master_params!==nothing &&
                     length(slave_params)==length(master_params)
-                index=argmin(abs.(slave_params .- parameter))
+                # The first nearest stored parameter, without an n-entry
+                # temporary per node (a slave sweep was quadratic in bytes).
+                _,index=findmin(value->abs(value-parameter),slave_params)
                 if abs(slave_params[index]-parameter)<=
                         1e-9*max(1.0,abs(t1-t0))
                     u=constraint.reversed ? master_params[end+1-index] :
@@ -3289,6 +3311,7 @@ function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
             end
             u===nothing && (u=constraint.reversed ?
                 m1-(parameter-t0) : parameter-t0+m0)
+            seen===nothing && (seen=Set{Int}())
             push!(seen,curve)
             point=_periodic_curve_point(m,master,u,caller,seen;
                 _native_producer,_parameter_source)
@@ -4275,7 +4298,15 @@ function _model_periodic_curve_nodes(m::GeoModel,mesh,
     slave_entries,slave_tolerance=_periodic_curve_parameter_nodes(
         m,mesh,slave,mesh_edges,constraint.atol,"model_periodic_nodes";
         owned=owned)
-    ordered_slave=constraint.reversed ? reverse(slave_entries) : slave_entries
+    # A closed Curve lists its seam vertex once, first. Reversal maps the
+    # seam onto the seam (its vertex is its own counterpart) and walks the
+    # remaining nodes backwards; reversing the whole list would pair the
+    # master seam with the slave's last interior node.
+    closed=haskey(m.curves,slave) && first(m.curves[slave])==last(m.curves[slave])
+    ordered_slave=!constraint.reversed ? slave_entries :
+        closed && !isempty(slave_entries) ?
+            vcat(slave_entries[1:1],reverse(slave_entries[2:end])) :
+            reverse(slave_entries)
     length(master_entries)==length(ordered_slave) || throw(ErrorException(
         "model_periodic_nodes: Curve[$slave] and Curve[$master] node counts differ"))
     slave_bounds=_model_curve_param_bounds(m,slave,"model_periodic_nodes")
@@ -4296,6 +4327,10 @@ function _model_periodic_curve_nodes(m::GeoModel,mesh,
         mapped=constraint.reversed ?
             slave_bounds[2]-slave_parameter+master_bounds[1] :
             slave_parameter-slave_bounds[1]+master_bounds[1]
+        # On a closed Curve the mirrored seam lands on the master's end
+        # parameter, the same vertex as its start.
+        closed && constraint.reversed && index==firstindex(master_entries) &&
+            abs(mapped-master_bounds[2])<=tolerance && (mapped=master_bounds[1])
         abs(master_parameter-mapped)<=tolerance || throw(ErrorException(
             "model_periodic_nodes: Curve[$slave]/Curve[$master] parameters differ"))
         master_nodes[index]=Int32(master_node);slave_nodes[index]=Int32(slave_node)
@@ -8219,29 +8254,35 @@ function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_ang
                                       Dict{Tuple{Int,Float64},Float64}(),
                                   _periodic_positions=nothing)
     algorithm=_normal_surface_mesh_algorithm(m,t,caller;metric=true)
+    # Every built-in Plane producer below emits its mean-plane frame's
+    # winding; `_gmsh_native_builtin_plane_orientation` is orientMeshGFace.
     if algorithm==1 && (_return_surface_production || _mesh_input!==nothing) &&
        _gmsh_native_meshadapt_admitted(m,t)
         options=_model_algorithm_size_options(m,_mesh1d_options,caller)
-        return _gmsh_native_meshadapt_surface(m,t,options,_mesh_input,
+        production=_gmsh_native_meshadapt_surface(m,t,options,_mesh_input,
             _mesh_node_high_water,caller;size_field,
             element_high_water=_mesh_element_high_water,forced,
-            _periodic_positions),get(m.embeds,(2,t),NTuple{2,Int}[])
+            _periodic_positions)
+        return _gmsh_native_builtin_plane_orientation(m,t,production,caller),
+            get(m.embeds,(2,t),NTuple{2,Int}[])
     end
-    algorithm==1 && return ((Base.inferencebarrier(_meshadapt_surface_algorithm_mesh)(m,t,caller;
+    algorithm==1 && return _gmsh_native_builtin_plane_orientation(m,t,
+        ((Base.inferencebarrier(_meshadapt_surface_algorithm_mesh)(m,t,caller;
         size_field,_mesh_input,_mesh1d_options,_mesh_node_high_water,
-        _mesh_element_high_water,_boundary_regrade))::_ModelSurfaceProduction),
+        _mesh_element_high_water,_boundary_regrade))::_ModelSurfaceProduction),caller),
         get(m.embeds,(2,t),NTuple{2,Int}[])
     # Upstream's algorithm 7 (BAMG) selects the native metric-driven surface
     # construction: the conforming tensor-bisection producer, fed by the
     # selected tensor background field or the isotropic scalar-context metric.
     # Non-planar and other unsupported Surface contexts reject through its
     # admission contract rather than being silently substituted.
-    algorithm==7 && return ((Base.inferencebarrier(_metric_surface_algorithm_mesh)(m,t,caller;
+    algorithm==7 && return _gmsh_native_builtin_plane_orientation(m,t,
+        ((Base.inferencebarrier(_metric_surface_algorithm_mesh)(m,t,caller;
         size_field=size_field,_mesh_input=_mesh_input,
         _mesh1d_options=_mesh1d_options,
         _mesh_node_high_water=_mesh_node_high_water,
         _mesh_element_high_water=_mesh_element_high_water,
-        _boundary_regrade=_boundary_regrade))::_ModelSurfaceProduction),
+        _boundary_regrade=_boundary_regrade))::_ModelSurfaceProduction),caller),
         get(m.embeds,(2,t),NTuple{2,Int}[])
     geometry=get(m.surface_geometry,t,nothing)
     builtin_plane=_surface_type(m,t)===:plane &&
@@ -8252,13 +8293,18 @@ function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_ang
     # source (`_mesh_input`) and a naked model call, whose producer meshes
     # its own Points and Curves — gets the same native producer, so a
     # surface is the mesh Gmsh gives it whichever path asks.
-    if algorithm==3 || native_plane
+    # A ruled patch keeps its own chart for the initial mesh too: the plane
+    # producer needs a Plane parametrization.
+    ruled_initial=algorithm==3 && _surface_type(m,t) in (:ruled,:tric) &&
+        _gmsh_native_ruled_admitted(m,t,algorithm)
+    if (algorithm==3 && !ruled_initial) || native_plane
         options=_model_algorithm_size_options(m,_mesh1d_options,caller)
         production=_gmsh_native_initial_surface(m,t,options,_mesh_input,
             _mesh_node_high_water,caller;algorithm,size_field,
             element_high_water=_mesh_element_high_water,forced,
             _periodic_positions)
-        return production,get(m.embeds,(2,t),NTuple{2,Int}[])
+        return _gmsh_native_builtin_plane_orientation(m,t,production,caller),
+            get(m.embeds,(2,t),NTuple{2,Int}[])
     end
     # A declared `Surface` is a `RuledSurface` GFace in Gmsh whether or not its
     # boundary is coplanar: `meshGenerator` meshes its own ruled parameters.

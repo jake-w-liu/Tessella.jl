@@ -273,4 +273,41 @@ end
     @test K._gmsh_swapquad(7, 3, 9, 1) === (Int32(1), Int32(3), Int32(7), Int32(9))
     @test K._gmsh_swapquad(1, 3, 7, 9) === K._gmsh_swapquad(9, 7, 3, 1)
 end
+# Mesh.Algorithm=3 sent every Surface to the plane producer, so a warped
+# built-in `Surface` threw "requires its actual Plane parametrization". The
+# ruled chart meshes it: Gmsh 4.15.2 gives 16 nodes and 14 triangles, all
+# facing the Surface normal.
+@testset "initial-only mesh of a warped built-in Surface" begin
+    A=Tessella.API
+    path=joinpath(mktempdir(),"ruled_initial.geo")
+    write(path,"""
+        Point(1)={0,0,0,0.3}; Point(2)={1,0,0,0.3}; Point(3)={1,1,0.4,0.3}; Point(4)={0,1,0,0.3};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Curve Loop(1)={1,2,3,4}; Surface(1)={1};
+        Mesh.Algorithm=3;
+        """)
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.open(path)
+        A.mesh.generate(2)
+        tags,xyz,_=A.mesh.get_nodes()
+        @test length(tags)==16
+        types,_,nodes=A.mesh.get_elements(2,1)
+        @test types==[2] && length(only(nodes))==3*14
+        position=Dict(tag=>(xyz[3i-2],xyz[3i-1],xyz[3i]) for (i,tag) in enumerate(tags))
+        facing=0
+        for c in 1:3:length(only(nodes))
+            a,b,d=(position[only(nodes)[c+k]] for k in 0:2)
+            u=b.-a;v=d.-a
+            normal=(u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],u[1]*v[2]-u[2]*v[1])
+            centroid=collect((a.+b.+d)./3)
+            reference=A.model.get_normal(1,A.model.get_parametrization(2,1,centroid))
+            facing+=sum(normal.*reference)>0
+        end
+        @test facing==14
+    finally
+        A.finalize()
+    end
+end
 end

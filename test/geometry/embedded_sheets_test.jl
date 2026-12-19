@@ -174,6 +174,26 @@ end
     @test get(m.embeds,(2,1),[])==[(1,2)]
 end
 
+# `embed!` accepts a discrete parent (a Surface read from a mesh file), but
+# `remove_embedded!` only knew geometric parents, so such an embedding could
+# never be removed; Gmsh 4.15.2 removes it.
+@testset "remove_embedded! on a discrete parent" begin
+    A=Tessella.API
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        point=A.model.geo.add_point(0.5,0.5,0,0.05)
+        A.model.geo.synchronize()
+        surface=A.model.add_discrete_entity(2)
+        A.mesh.embed(0,[point],2,surface)
+        @test A.mesh.get_embedded(2,surface)==[(0,point)]
+        @test A.mesh.remove_embedded([(2,surface)])===nothing
+        @test isempty(A.mesh.get_embedded(2,surface))
+    finally
+        A.finalize()
+    end
+end
+
 @testset "non-planar embedded ruled sheet meshes" begin
     # The ruled embedded sheet is certified through the curved-source tier
     # (67bd8db/fb6867e): the disk is parameterized in the patch's own uv
