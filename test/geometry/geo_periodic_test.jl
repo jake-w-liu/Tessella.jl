@@ -1482,4 +1482,38 @@ end
         @test mixed.coords[:,s]≈mixed.coords[:,q].+[3.0,0.0,0.0] atol=1e-12
     end
 end
+
+# The merged projection assembled its periodic surface maps from `mesh.tris`
+# only, so a recombined (MixedMesh) part with a periodic relation threw a
+# MethodError (`ntris(::MixedMesh)`). Gmsh 4.15.2 meshes these recombined
+# squares with links 5<-1 6<-2 7<-3 8<-4 (points), 5<-1 6<-2 7<-3 8<-4
+# (curves) and 2<-1 (surface).
+@testset "merged projection of recombined periodic parts" begin
+    built=_execute_geo_source("""
+        Point(1)={0,0,0,0.3}; Point(2)={1,0,0,0.3}; Point(3)={1,1,0,0.3}; Point(4)={0,1,0,0.3};
+        Point(5)={2,0,0,0.3}; Point(6)={3,0,0,0.3}; Point(7)={3,1,0,0.3}; Point(8)={2,1,0,0.3};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+        Periodic Surface {2} = {1} Translate {2,0,0};
+        Recombine Surface{1,2};
+        """)
+    m=built.model
+    parts=[(t,mesh_model_surface(m,t)) for t in (1,2)]
+    @test all(part->last(part) isa Tessella.Elements.MixedMesh,parts)
+    mixed=model_to_mixed(m,parts)
+    @test Tessella.validate(mixed).ok
+    pairs(dim)=sort!([(Int(l.slave_entity),Int(l.master_entity))
+                      for l in mixed.periodic_links if l.dim==dim])
+    @test pairs(0)==[(5,1),(6,2),(7,3),(8,4)]
+    @test pairs(1)==[(5,1),(6,2),(7,3),(8,4)]
+    @test pairs(2)==[(2,1)]
+    surface=only(l for l in mixed.periodic_links if l.dim==2)
+    owned=count(owner->owner==(2,Int32(2)),mixed.entity_data.node_entities)
+    @test length(surface.slave_nodes)>=owned>0
+    for link in mixed.periodic_links, (s,q) in zip(link.slave_nodes,link.master_nodes)
+        @test mixed.coords[:,s]≈mixed.coords[:,q].+[2.0,0.0,0.0] atol=1e-12
+    end
+end
 end

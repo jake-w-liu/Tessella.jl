@@ -5638,25 +5638,39 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
     end
 
     if !isempty(surface_constraints) || !isempty(cross_curve_constraints)
-        total_tris=sum(ntris(mesh) for (_,mesh) in surface_parts)
-        merged_tris=Matrix{Int32}(undef,3,total_tris)
-        surface_tris=Dict{Int,Vector{Int32}}()
+        # Each part's dim-2 cells in merged node numbering — the triangles of
+        # a simplex part, the triangle and quadrangle blocks of a recombined
+        # one — for the surface maps; the merged carrier holds coordinates.
+        surface_cells=Dict{Int,_ModelProjectionSurfaceCells}()
         surface_nodes=Dict{Int,Set{Int32}}()
-        column=0
         for (index,(tag,mesh)) in enumerate(surface_parts)
-            columns=Int32[];nodes=Set{Int32}()
-            for cell in axes(mesh.tris,2)
-                column+=1
-                for slot in 1:3
-                    node=remaps[index][mesh.tris[slot,cell]]
-                    merged_tris[slot,column]=node
-                    push!(nodes,node)
+            remap=remaps[index]
+            triangles=NTuple{3,Int32}[];quadrangles=NTuple{4,Int32}[]
+            nodes=Set{Int32}()
+            for (msh,connectivity) in _surface_dim2_blocks(mesh)
+                width=size(connectivity,1)
+                (msh in (2,3) && width==msh_num_nodes(msh)) ||
+                    throw(ArgumentError(
+                        "$caller: periodic Surface[$tag] part has MSH $msh " *
+                        "cells; only linear triangles and quadrangles map"))
+                for cell in axes(connectivity,2), slot in 1:width
+                    push!(nodes,remap[connectivity[slot,cell]])
                 end
-                push!(columns,Int32(column))
+                if width==3
+                    for cell in axes(connectivity,2)
+                        push!(triangles,
+                            ntuple(slot->remap[connectivity[slot,cell]],Val(3)))
+                    end
+                else
+                    for cell in axes(connectivity,2)
+                        push!(quadrangles,
+                            ntuple(slot->remap[connectivity[slot,cell]],Val(4)))
+                    end
+                end
             end
-            surface_tris[tag]=columns;surface_nodes[tag]=nodes
+            surface_cells[tag]=(triangles,quadrangles);surface_nodes[tag]=nodes
         end
-        merged_mesh=Mesh(merged_coords;tris=merged_tris)
+        merged_mesh=Mesh(merged_coords)
         tolerance=max(1e-12,maximum(
             (constraint.atol for constraint in Iterators.flatten(
                 (surface_constraints,cross_curve_constraints))),init=0.0))
@@ -5705,7 +5719,7 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
         append!(links,_model_projection_periodic_surface_links(
             m,merged_mesh,surface_constraints,point_nodes,curve_entries,
             surface_nodes,caller;curve_constraints=cross_curve_constraints,
-            surface_tris=surface_tris))
+            surface_cells=surface_cells))
     end
 
     data=Elements._native_mixed_entity_data(
@@ -7535,25 +7549,35 @@ function _model_periodic_curve_entry_mapping(
     return mapping
 end
 
+# A projected surface part's dim-2 cells — triangles, then quadrangles of a
+# recombined part — in the numbering of the mesh the surface maps read.
+const _ModelProjectionSurfaceCells=
+    Tuple{Vector{NTuple{3,Int32}},Vector{NTuple{4,Int32}}}
+
 function _model_periodic_surface_nodes_2d(
     m::GeoModel,mesh::Mesh,constraint::ModelPeriodicConstraint,
-    surface_nodes,surface_tris,caller::AbstractString)
+    surface_nodes,surface_cells::Dict{Int,_ModelProjectionSurfaceCells},
+    caller::AbstractString)
     slave=Int(constraint.slave_entity);master=Int(constraint.master_entity)
     mapping=_model_affine_node_pairs(
         m,mesh,constraint,surface_nodes[master],surface_nodes[slave],caller)
     node_map=Dict(master_node=>slave_node for (master_node,slave_node) in
         zip(mapping.master_nodes,mapping.slave_nodes))
-    mapped_master_faces=Set{NTuple{3,Int32}}()
-    for cell in surface_tris[master]
-        mapped=ntuple(slot->node_map[mesh.tris[slot,cell]],3)
-        push!(mapped_master_faces,_model_projection_face_key(mapped))
+    function matches(master_cells::Vector{NTuple{N,Int32}},
+                     slave_cells::Vector{NTuple{N,Int32}}) where N
+        mapped_master_faces=Set{NTuple{N,Int32}}()
+        for face in master_cells
+            mapped=ntuple(slot->node_map[face[slot]],Val(N))
+            push!(mapped_master_faces,_model_projection_face_key(mapped))
+        end
+        slave_face_keys=Set{NTuple{N,Int32}}(
+            _model_projection_face_key(face) for face in slave_cells)
+        return mapped_master_faces==slave_face_keys
     end
-    slave_face_keys=Set{NTuple{3,Int32}}()
-    for cell in surface_tris[slave]
-        push!(slave_face_keys,_model_projection_face_key(
-            ntuple(slot->mesh.tris[slot,cell],3)))
-    end
-    mapped_master_faces==slave_face_keys || throw(ArgumentError(
+    master_triangles,master_quadrangles=surface_cells[master]
+    slave_triangles,slave_quadrangles=surface_cells[slave]
+    (matches(master_triangles,slave_triangles) &&
+     matches(master_quadrangles,slave_quadrangles)) || throw(ArgumentError(
         "$caller: periodic Surface[$slave]/Surface[$master] face topology " *
         "does not match under the affine node map"))
     return mapping
@@ -7563,7 +7587,7 @@ function _model_projection_periodic_surface_links(
     m::GeoModel,mesh,constraints,point_nodes,curve_entries,
     surface_nodes,caller::AbstractString;
     curve_constraints=ModelPeriodicConstraint[],
-    surface_tris::Union{Nothing,Dict{Int,Vector{Int32}}}=nothing)
+    surface_cells::Union{Nothing,Dict{Int,_ModelProjectionSurfaceCells}}=nothing)
     point_relations=Dict{Tuple{Int,Int},
         Tuple{Union{Nothing,NTuple{16,Float64}},Float64}}()
     curve_relations=Dict{Tuple{Int,Int},
@@ -7657,10 +7681,10 @@ function _model_projection_periodic_surface_links(
     for constraint in constraints
         slave=Int(constraint.slave_entity)
         master=Int(constraint.master_entity)
-        mapping=surface_tris===nothing ?
+        mapping=surface_cells===nothing ?
             _model_periodic_surface_nodes(m,mesh,constraint) :
             _model_periodic_surface_nodes_2d(
-                m,mesh,constraint,surface_nodes,surface_tris,caller)
+                m,mesh,constraint,surface_nodes,surface_cells,caller)
         Set(mapping.slave_nodes)==surface_nodes[slave] || throw(ErrorException(
             "$caller: periodic Surface[$slave] mapping omits classified nodes"))
         Set(mapping.master_nodes)==surface_nodes[master] || throw(ErrorException(
