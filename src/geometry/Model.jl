@@ -677,6 +677,13 @@ mutable struct GeoModel
     # coherence merge resets the per-dimension counters to the live maxima;
     # without it they use `getMaxTag(dim) + 1` and the counters only grow.
     old_newreg::Bool
+    # `(maximum, length(loops))`: the largest declared (non-derived) curve
+    # loop tag and the loop-table size it was counted at. An automatic tag is
+    # that maximum plus one; the maximum is recounted only when the table
+    # changed size behind the allocator.
+    loop_tag_cache::NTuple{2,Int}
+    # `(maximum, length(surface_loops))` for the surface-loop tags.
+    surface_loop_tag_cache::NTuple{2,Int}
 end
 
 """
@@ -720,7 +727,9 @@ GeoModel() = GeoModel(Dict{Int,NTuple{3,Float64}}(), Dict{Int,Float64}(),
                       "",
                       _ModelNativeOCCKernel(),
                       Set{Int}(),
-                      true)
+                      true,
+                      (0,0),
+                      (0,0))
 
 include("ModelMeshProjection.jl")
 
@@ -820,33 +829,88 @@ function _alloc_physical_tag(m::GeoModel, requested::Int, caller;
     return current+1
 end
 
+# An automatic loop tag is the largest live loop tag plus one, like OCC's
+# `_recomputeMaxTag` for its wire and shell tags; the `.geo` path resolves
+# `newll`/`newsl` itself and hands the model explicit tags. The largest tag is
+# cached with the table size it was counted at, and every tag this allocator
+# hands out or is asked for is recorded as about to enter the table, so a run
+# of allocations costs O(1) each. Only a change of table size by another
+# path — an insertion that bypassed the allocator, a removal — recounts.
 function _alloc_surface_loop_tag(m::GeoModel,requested::Int,caller;
                                  literal_zero::Bool=false)
-    (requested!=0 || literal_zero) && return requested
-    current=isempty(m.surface_loops) ? 0 : maximum(keys(m.surface_loops))
+    if requested!=0 || literal_zero
+        _surface_loop_tag_reserved!(m,requested)
+        return requested
+    end
+    current=_surface_loop_tag_max(m)
+    # A loop at the next tag means the table changed behind the cache.
+    if haskey(m.surface_loops,current+1)
+        m.surface_loop_tag_cache=(0,-1)
+        current=_surface_loop_tag_max(m)
+    end
     current<typemax(Int32) || throw(ArgumentError(
         "$caller: no automatic Surface Loop tags remain"))
+    _surface_loop_tag_reserved!(m,current+1)
     return current+1
+end
+
+function _surface_loop_tag_max(m::GeoModel)
+    cached,count=m.surface_loop_tag_cache
+    count==length(m.surface_loops) && return cached
+    current=isempty(m.surface_loops) ? 0 : maximum(keys(m.surface_loops))
+    m.surface_loop_tag_cache=(current,length(m.surface_loops))
+    return current
+end
+
+# Surface-loop tag `t` is about to enter the table (a present `t` keeps its
+# size).
+function _surface_loop_tag_reserved!(m::GeoModel,t::Int)
+    current=_surface_loop_tag_max(m)
+    count=length(m.surface_loops)+(haskey(m.surface_loops,t) ? 0 : 1)
+    m.surface_loop_tag_cache=(max(current,t),count)
+    return nothing
 end
 
 # Curve-loop tags live in their own Gmsh namespace (`_maxLineLoopNum`), not the
 # curve counter — `Curve Loop() = {1}` after `Circle(7)` still yields loop 1.
 function _alloc_curve_loop_tag(m::GeoModel,requested::Int,caller;
                                literal_zero::Bool=false)
-    (requested!=0 || literal_zero) && return requested
+    if requested!=0 || literal_zero
+        _curve_loop_tag_reserved!(m,requested)
+        return requested
+    end
     current=_declared_loop_max(m)
+    # A declared loop at the next tag means the table changed behind the
+    # cache; a derived loop there yields to the new declaration.
+    if haskey(m.loops,current+1) && !(current+1 in m.derived_loops)
+        m.loop_tag_cache=(0,-1)
+        current=_declared_loop_max(m)
+    end
     current<typemax(Int32) || throw(ArgumentError(
         "$caller: no automatic Curve Loop tags remain"))
+    _curve_loop_tag_reserved!(m,current+1)
     return current+1
 end
 
 # Largest curve-loop tag outside the derived (`Extrude`/`Duplicata`) records.
 function _declared_loop_max(m::GeoModel)
+    cached,count=m.loop_tag_cache
+    count==length(m.loops) && return cached
     mx=0
     for t in keys(m.loops)
         t in m.derived_loops || (mx=max(mx,t))
     end
+    m.loop_tag_cache=(mx,length(m.loops))
     return mx
+end
+
+# Declared curve-loop tag `t` is about to enter the table (a present `t`
+# keeps its size).
+function _curve_loop_tag_reserved!(m::GeoModel,t::Int)
+    current=_declared_loop_max(m)
+    count=length(m.loops)+(haskey(m.loops,t) ? 0 : 1)
+    m.loop_tag_cache=(max(current,t),count)
+    return nothing
 end
 
 # A derived loop occupying the tag of an explicit `Curve Loop(t)` declaration

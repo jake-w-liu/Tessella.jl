@@ -46,4 +46,40 @@ const F=Tessella.SizeField
                  for cell in eachcol(surface.tris))
     @test actual==expected
 end
+
+# `add_curve_loop!`/`add_surface_loop!` with `tag=0` scanned every loop for
+# the largest declared tag, so building n primitives cost O(n^2): 4000
+# `add_box!` calls took 2.5 s. The largest tag is cached with the table size
+# it was counted at, so allocations run off it; the automatic tag is still the
+# largest live declared tag plus one through removals, direct insertions and
+# derived (Extrude/Duplicata) loops.
+@testset "automatic loop tags run off a cached maximum" begin
+    m=GeoModel()
+    for i in 1:40
+        add_box!(m,2.0i,0,0,1,1,1)
+        @test m.loop_tag_cache==(6i,length(m.loops))
+        @test m.surface_loop_tag_cache==(i,length(m.surface_loops))
+    end
+    @test sort!(collect(keys(m.loops)))==collect(1:240)
+    @test M.remove_entities!(m,[(3,40)],true)>0
+    @test maximum(keys(m.loops))==234 && maximum(keys(m.surface_loops))==39
+    p=[add_point!(m,x,y,0) for (x,y) in ((0,5),(1,5),(1,6))]
+    c=[add_line!(m,p[1],p[2]),add_line!(m,p[2],p[3]),add_line!(m,p[3],p[1])]
+    @test add_curve_loop!(m,c)==235
+    m.loops[400]=copy(m.loops[235])          # a record inserted directly
+    @test add_curve_loop!(m,c)==401
+    m.loops[500]=copy(m.loops[235]);push!(m.derived_loops,500)
+    @test add_curve_loop!(m,c)==402          # derived loops stay out
+    @test add_curve_loop!(m,c;tag=450)==450
+    @test add_curve_loop!(m,c)==451
+    delete!(m.loops,451);delete!(m.loops,450)
+    @test add_curve_loop!(m,c)==403
+    @test add_surface_loop!(m,collect(1:6))==40
+    m.surface_loops[70]=copy(m.surface_loops[40])
+    @test add_surface_loop!(m,collect(7:12))==71
+    @test add_surface_loop!(m,collect(13:18);tag=90)==90
+    @test add_surface_loop!(m,collect(19:24))==91
+    copied=deepcopy(m)
+    @test add_curve_loop!(copied,c)==add_curve_loop!(m,c)==404
+end
 end
