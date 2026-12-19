@@ -91,11 +91,11 @@ end
                       for t in 1:ntris(reversed_mesh))
     @test validate(reversed_mesh).ok
     @test reversed_area≈1.0 atol=1e-12
-    # Gmsh 4.15.2 gives 12 nodes and 14 triangles. The native planar mesh
-    # stores triangles in positive orientation in its projection.
+    # Gmsh 4.15.2 gives 12 nodes and 14 triangles, all facing -z: the loop of
+    # negated Curves turns the Plane's normal, and orientMeshGFace follows it.
     @test (nnodes(reversed_mesh),ntris(reversed_mesh))==(12,14)
     @test all(eachcol(reversed_mesh.tris)) do cell
-        Tessella.Predicates.orient2((node(reversed_mesh,i) for i in cell)...)>0
+        Tessella.Predicates.orient2((node(reversed_mesh,i) for i in cell)...)<0
     end
     @test mesh_crc(reversed_mesh).sha==
           "9b801d15d5502ff3902356256b63c9644d51fcdeff8e1cdb93081a0617f72709"
