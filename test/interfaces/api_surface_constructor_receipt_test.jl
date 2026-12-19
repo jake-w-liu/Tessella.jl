@@ -355,4 +355,48 @@ end
     end
 end
 
+# Rebinding the geometry carrier to an edited mesh built a table of every cell
+# with a view of its nodes, a node vector per carrier cell, and three slices
+# per node: 286,791 heap objects (26 MB) for a 13,885-node tetrahedral box
+# with one moved node, almost all of the rebind's. A carrier without cell
+# labels also sorted each cell key through a boxed closure: 29 million
+# objects and 5 s. Both now allocate per block, and the keys nothing.
+@testset "rebinding the geometry carrier allocates per block, not per cell" begin
+    api=Tessella.API
+    try
+        api.initialize()
+        api.option("General.Terminal",0)
+        api.model.occ.add_box(0,0,0,1,1,1)
+        api.model.occ.synchronize()
+        api.option("Mesh.MeshSizeMax",0.1)
+        api.mesh.generate(3)
+        authority=api.CURRENT[].meshing.mesh_authority
+        moved=deepcopy(authority.mesh);moved.coords[2,end]+=1e-6
+        unlabeled=M._ModelMeshAuthority(authority.mesh,authority.products,authority.done,
+            authority.private_rank,authority.native_inputs,authority.carrier,authority.carrier_rows,
+            authority.producer_rows,Vector{Union{Nothing,UInt64}}[],authority.surface_constructor_inputs)
+        @test authority.carrier isa Mesh && !isempty(authority.carrier_cells)
+        for previous in (authority,unlabeled)
+            carrier,rows=M._model_mesh_rebound_carrier(previous,moved)
+            # The same cells over the same rows; the moved node's coordinates.
+            @test carrier isa Mesh && rows==previous.carrier_rows
+            @test (carrier.segs,carrier.tris,carrier.tets)==
+                (previous.carrier.segs,previous.carrier.tris,previous.carrier.tets)
+            @test carrier.coords==moved.coords[:,rows]
+            if Base.JLOptions().compile_enabled!=3
+                stats=@timed M._model_mesh_rebound_carrier(previous,moved)
+                @test Base.gc_alloc_count(stats.gcstats)<=400
+            end
+        end
+        if Base.JLOptions().compile_enabled!=3
+            measure(f)=(f(); @allocated f())
+            key=ntuple(i->UInt64(17-2i),8)
+            @test M._model_mesh_sort8(key)==Tuple(sort!(collect(key)))
+            @test measure(()->M._model_mesh_sort8(key))==0
+        end
+    finally
+        api.finalize()
+    end
+end
+
 end
