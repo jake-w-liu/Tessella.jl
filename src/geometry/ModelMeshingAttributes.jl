@@ -2546,24 +2546,116 @@ function _model_remesh_orientation(triangles,points,reference)
     isempty(reference) && return 1
     centers=NTuple{3,Float64}[]
     normals=NTuple{3,Float64}[]
+    sizehint!(centers,length(reference));sizehint!(normals,length(reference))
     for (a,b,c) in reference
         push!(centers,(a.+b.+c)./3)
         push!(normals,_model_cross3(b.-a,c.-a))
     end
+    grid=_model_remesh_center_grid(centers)
     score=0.0
     for tri in triangles
         p,q,r=points[tri[1]],points[tri[2]],points[tri[3]]
         normal=_model_cross3(q.-p,r.-p)
-        center=(p.+q.+r)./3
-        best=1;distance=Inf
-        for (index,rc) in enumerate(centers)
-            d=(rc[1]-center[1])^2+(rc[2]-center[2])^2+(rc[3]-center[3])^2
-            d<distance && (distance=d;best=index)
-        end
+        best=_model_remesh_nearest_center(grid,centers,(p.+q.+r)./3)
         score+=normal[1]*normals[best][1]+normal[2]*normals[best][2]+
                normal[3]*normals[best][3]
     end
     return score<0.0 ? -1 : 1
+end
+
+# Uniform buckets over the reference centres, about one per centre: the vote
+# above asked every centre for every produced triangle, quadratic in the
+# patch. A query visits rings of buckets around its own and stops once no
+# unvisited bucket can hold a centre as close as the best one, so it returns
+# the first nearest index, as the scan did.
+function _model_remesh_center_grid(centers::Vector{NTuple{3,Float64}})
+    lo=(Inf,Inf,Inf);hi=(-Inf,-Inf,-Inf)
+    for center in centers
+        lo=min.(lo,center);hi=max.(hi,center)
+    end
+    spans=hi.-lo
+    active=count(>(0.0),spans)
+    per_axis=active==0 ? 1 : max(1,round(Int,length(centers)^(1/active)))
+    dims=ntuple(axis->spans[axis]>0 ? per_axis : 1,3)
+    width=ntuple(axis->spans[axis]>0 ? spans[axis]/dims[axis] : 0.0,3)
+    # Coordinates and bucket bounds round differently: an unvisited centre
+    # may lie this much inside a bound.
+    slack=16*eps(Float64)*(maximum(abs,lo)+maximum(abs,hi))
+    grid=(lo=lo,width=width,dims=dims,slack=slack,start=Int[],items=Int32[])
+    cells=prod(dims)
+    start=zeros(Int,cells+1)
+    for center in centers
+        start[_model_remesh_grid_index(grid,_model_remesh_grid_cell(grid,center))+1]+=1
+    end
+    start[1]=1
+    for cell in 1:cells
+        start[cell+1]+=start[cell]
+    end
+    items=Vector{Int32}(undef,length(centers))
+    fill_at=start[1:cells]
+    for (index,center) in enumerate(centers)
+        cell=_model_remesh_grid_index(grid,_model_remesh_grid_cell(grid,center))
+        items[fill_at[cell]]=Int32(index);fill_at[cell]+=1
+    end
+    return (lo=lo,width=width,dims=dims,slack=slack,start=start,items=items)
+end
+
+@inline function _model_remesh_grid_cell(grid,point)
+    return ntuple(3) do axis
+        grid.width[axis]>0 ? clamp(floor(Int,(point[axis]-grid.lo[axis])/
+            grid.width[axis])+1,1,grid.dims[axis]) : 1
+    end
+end
+
+@inline _model_remesh_grid_index(grid,cell)=
+    cell[1]+(cell[2]-1)*grid.dims[1]+(cell[3]-1)*grid.dims[1]*grid.dims[2]
+
+function _model_remesh_nearest_center(grid,centers,query)
+    home=_model_remesh_grid_cell(grid,query)
+    slack=grid.slack+16*eps(Float64)*maximum(abs,query)
+    best=0;distance=Inf
+    work=0
+    for ring in 0:maximum(grid.dims)
+        lower=max.(home.-ring,1);upper=min.(home.+ring,grid.dims)
+        # Far from every centre the rings visit more buckets than there are
+        # centres: the scan is then the cheaper exact answer.
+        work+=prod(upper.-lower.+1)
+        work>length(centers) && return _model_remesh_scan_nearest(centers,query)
+        for k in lower[3]:upper[3],j in lower[2]:upper[2],i in lower[1]:upper[1]
+            max(abs(i-home[1]),abs(j-home[2]),abs(k-home[3]))==ring || continue
+            cell=_model_remesh_grid_index(grid,(i,j,k))
+            for slot in grid.start[cell]:grid.start[cell+1]-1
+                index=Int(grid.items[slot]);center=centers[index]
+                d=(center[1]-query[1])^2+(center[2]-query[2])^2+(center[3]-query[3])^2
+                (d<distance || (d==distance && index<best)) && (distance=d;best=index)
+            end
+        end
+        # A centre outside the visited block lies beyond one of its faces;
+        # a face on the grid boundary has none beyond it.
+        gap=Inf
+        for axis in 1:3
+            grid.width[axis]>0 || continue
+            lower[axis]>1 &&
+                (gap=min(gap,query[axis]-(grid.lo[axis]+(lower[axis]-1)*grid.width[axis])))
+            upper[axis]<grid.dims[axis] &&
+                (gap=min(gap,grid.lo[axis]+upper[axis]*grid.width[axis]-query[axis]))
+        end
+        gap==Inf && break
+        gap-=slack
+        best!=0 && gap>0 && distance<gap*gap && break
+    end
+    # The scan started from the first centre: no finite distance keeps it.
+    return best==0 ? 1 : best
+end
+
+# The first centre nearest to `query`, scanning all of them.
+function _model_remesh_scan_nearest(centers,query)
+    best=1;distance=Inf
+    for (index,center) in enumerate(centers)
+        d=(center[1]-query[1])^2+(center[2]-query[2])^2+(center[3]-query[3])^2
+        d<distance && (distance=d;best=index)
+    end
+    return best
 end
 
 # Tutte-style embedding for patches whose least-squares projection folds
