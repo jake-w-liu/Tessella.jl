@@ -9134,14 +9134,55 @@ function _brep_vertex_face_touch!(touched,solids,coinc,tol;modify=true)
     return contacts
 end
 
-# Whether the shell component `fis` lies inside the solid view `outer`. Its
-# representative vertex decides, unless the two shells touch there: the pole
-# of a sphere touching a box face from inside is on the box, where the
-# containment test answers either way (the cavity then became a solid of
-# its own, with a negative volume). Two more points of the same boundary
-# edge are asked and the majority holds; shells that share no edge cannot
-# touch in all three.
+# Whether the 3-D point P lies on the boundary of the solid view `solid`:
+# on one of its faces (carrier within 100·tol of P, uv inside the trim) or
+# on a face's wire. Ray parity says nothing there.
+function _brep_point_on_view(solid,P,tol)
+    dtol=100tol*max(1.0,abs(P[1]),abs(P[2]),abs(P[3]))
+    for face in solid.faces
+        sg=face.sg
+        uv=_brep_surface_uv(sg,P)
+        _b3dist(_brep_surface_eval(sg,uv[1],uv[2]),P)<=dtol || continue
+        uper=_brep_uperiod(sg);vper=_brep_vperiod(sg)
+        (uper>0 || vper>0) && (uv=_brep_wrap_uv(uv,
+            _brep_face_ubase(solid.edges,face),uper,
+            _brep_face_vbase(solid.edges,face),vper))
+        _brep_uv_in_face(solid.edges,face,uv,tol) && return true
+        for wire in face.wires,(eidx,_,pc) in wire
+            e=solid.edges[eidx]
+            e.curve.kind===:degenerate && continue
+            _brep_pc_near(pc,e.t0,e.t1,uv,20tol) && return true
+        end
+    end
+    return false
+end
+
+# Whether the shell component `fis` lies inside the solid view `outer`. The
+# first of its points off `outer`'s boundary decides — its representative
+# vertex, then points along its edges, then inside its faces. Where the two
+# shells touch the containment test answers either way: a sphere inscribed
+# in a box touches it at its poles and at the middle of its seam, the old
+# vote over those three points read the cavity as outside, and it became a
+# solid of its own with a negative volume. The vote is kept for a component
+# every sampled point of which lies on `outer`.
 function _brep_spec_inside(kept,fis,outer,tol,caller)
+    decide(P)=_brep_point_on_view(outer,P,tol) ? nothing :
+        _brep_point_in_solid(outer,P,tol,caller)
+    r=decide(_brep_spec_rep(kept,fis))
+    r===nothing || return r
+    for fi in fis, wire in kept[fi].wires, ar in wire
+        ar.crv.kind===:degenerate && continue
+        span=ar.vt1-ar.vt0
+        for f in (0.5,0.25,0.75)
+            r=decide(_brep_curve_eval(ar.crv,ar.vt0+f*span))
+            r===nothing || return r
+        end
+    end
+    for fi in fis
+        uv=_occ_spec_ruv(kept[fi],tol,caller)
+        r=decide(_brep_surface_eval(kept[fi].sg,uv[1],uv[2]))
+        r===nothing || return r
+    end
     first=_brep_point_in_solid(outer,_brep_spec_rep(kept,fis),tol,caller)
     for fi in fis, wire in kept[fi].wires, ar in wire
         ar.crv.kind===:degenerate && continue
@@ -9155,17 +9196,88 @@ function _brep_spec_inside(kept,fis,outer,tol,caller)
     return first
 end
 
-# Join the shell components that meet at a non-manifold result edge (more
-# than two face uses) where they are open. A component using the edge an
-# even number of times is closed there and stays a solid of its own, as
-# OpenCASCADE's shell splitter keeps it: the four corner solids of a box cut
-# by a cylinder inscribed in it each bound a tangent line with two faces of
-# their own, and joining every use glued them into one broken shell. An open
-# component joins another open one; faces of disjoint cell sets never join
-# (a rim imprinted across operands carries one key, and gluing the operands'
-# faces breaks both shells). `fs` lists the edge's face uses (a face using
-# it twice, along its seam, twice), `at(fi)` a face's union-find index.
-function _brep_join_open_shells!(parent,findroot,fs,at,kept)
+# Join the faces that meet at a non-manifold result edge (more than two face
+# uses) as OpenCASCADE's shell splitter does: around the edge, two faces
+# next to each other with the solid's material between them bound the same
+# solid there. Joining every use glued the four corner solids of a box cut
+# by a cylinder inscribed in it, which meet along the tangent lines, into one
+# broken shell, and a pairing by count alone joined the two halves of a
+# cylinder cut by a ball tangent to it at the equator into one solid with a
+# cavity touching its wall. Faces leaving the edge tangentially (the side of
+# the box and the cylinder there) part at a nudge into each face. `key` is
+# the edge's arc key, `fs` its face uses, `sgnof(fi)` a face's side sign in
+# this cell (the cell lies on the −sign·normal side), `at(fi)` a face's
+# union-find index. When the fan cannot be laid out, shells the edge leaves
+# open (an odd number of uses) join each other.
+function _brep_fan_join!(parent,findroot,at,kept,key,fs,sgnof)
+    tol=_BREP_TOL
+    rows=Tuple{Int,NTuple{3,Float64},NTuple{3,Float64}}[]   # (fi, Pin, m)
+    ar0=nothing
+    for fi in unique(fs)
+        spec=kept[fi]
+        for w in spec.wires, ar in w
+            ar.key==key || continue
+            ar0===nothing && (ar0=ar)
+            tm=(ar.t0+ar.t1)/2
+            uvm=_brep_pc_eval(ar.pc,tm)
+            dt=_brep_pc_tangent(ar.pc,tm)
+            dn=hypot(dt[1],dt[2])
+            dn>0.0 || return false
+            nx,ny=-dt[2]/dn,dt[1]/dn
+            ext=max(_brep_pc_uv_extent(ar.pc,ar.t0,ar.t1),tol)
+            Pin=nothing
+            for fδ in (1e-2,1e-3,1e-1,1e-4)
+                δ=fδ*ext;pt=nothing;nside=0
+                for sgn in (1,-1)
+                    q=(uvm[1]+sgn*δ*nx,uvm[2]+sgn*δ*ny)
+                    _occ_spec_in_uv(spec,q[1],q[2],tol) || continue
+                    nside+=1;pt=q
+                end
+                nside==1 || continue
+                Pin=_brep_surface_eval(spec.sg,pt[1],pt[2])
+                break
+            end
+            Pin===nothing && return false
+            # the cell lies on the −sign·normal side of the face
+            m=_b3mul(_brep_surface_normal(spec.sg,uvm[1],uvm[2]),
+                     -Float64(sgnof(fi)))
+            push!(rows,(fi,Pin,m))
+        end
+    end
+    (ar0===nothing || length(rows)<3) && return false
+    tm=(ar0.vt0+ar0.vt1)/2
+    Pe=_brep_curve_eval(ar0.crv,tm)
+    t=_occ_edge_tangent(ar0.crv,tm,tol)
+    (t===nothing || _b3norm(t)<tol) && return false
+    t=_b3unit(t)
+    ref=abs(t[1])<0.9 ? (1.0,0.0,0.0) : (0.0,1.0,0.0)
+    u1=_b3unit(_b3cross(t,ref));u2=_b3cross(t,u1)
+    # each face's angle around the edge (counterclockwise about t) and the
+    # side of its radial its material lies on: the cross product of the
+    # radial with the material normal stays clear of zero for faces leaving
+    # tangentially, where the normal against a bisector does not
+    fan=Tuple{Float64,Int,Int}[]
+    for (fi,Pin,m) in rows
+        r=_b3(Pin,Pe);r=_b3(r,_b3mul(t,_b3dot(r,t)))
+        _b3norm(r)<tol && return false
+        side=_b3dot(_b3cross(r,m),t)
+        side==0.0 && return false
+        push!(fan,(atan(_b3dot(r,u2),_b3dot(r,u1)),fi,side>0 ? 1 : -1))
+    end
+    sort!(fan;by=first)
+    k=length(fan)
+    for i in 1:k
+        _,fa,sa=fan[i];_,fb,sb=fan[mod1(i+1,k)]
+        # material counterclockwise of a and clockwise of b: one wedge
+        (sa>0 && sb<0 && fa!=fb) || continue
+        ri,rj=findroot(parent,at(fa)),findroot(parent,at(fb))
+        ri!=rj && (parent[ri]=rj)
+    end
+    return true
+end
+
+function _brep_join_open_shells!(parent,findroot,fs,at,kept,key,sgnof)
+    _brep_fan_join!(parent,findroot,at,kept,key,fs,sgnof) && return nothing
     open=Dict{Int,Bool}()
     for fi in fs
         r=findroot(parent,at(fi))
@@ -9296,10 +9408,15 @@ function _brep_materialize_boolean!(m::GeoModel,t::Int,op::Symbol,
         ri,rj=findroot(parent,fi),findroot(parent,fj)
         ri!=rj && (parent[ri]=rj)
     end
+    ekey=Vector{Any}(undef,length(res_edges))
+    for (k,i) in emap
+        ekey[i]=k
+    end
     for ei in eachindex(res_edges)
         fs=get(edge_faces,ei,nothing)
         (fs===nothing || length(fs)<=2) && continue
-        _brep_join_open_shells!(parent,findroot,fs,identity,kept)
+        _brep_join_open_shells!(parent,findroot,fs,identity,kept,ekey[ei],
+                                fi->kept[fi].sgn)
     end
     comps=Dict{Int,Vector{Int}}()
     for fi in 1:length(kept)
@@ -9533,7 +9650,10 @@ function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
         for key in keyorder
             fs=edge_faces[key]
             length(fs)>2 || continue
-            _brep_join_open_shells!(parent,findroot,fs,fi->pos[fi],kept)
+            _brep_join_open_shells!(parent,findroot,fs,fi->pos[fi],kept,key,
+                fi->op===:union ? kept[fi].uses[1][2] :
+                    kept[fi].uses[findfirst(u->u[1]==gmasks[gi],
+                                            kept[fi].uses)][2])
         end
         compsd=Dict{Int,Vector{Int}}()
         for fi in fis
