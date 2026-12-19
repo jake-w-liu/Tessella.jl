@@ -1019,7 +1019,10 @@ function option(name::AbstractString, value::Real)
                         "Mesh.Binary","PostProcessing.Binary",
                         "PostProcessing.SaveMesh","PostProcessing.SaveInterpolationMatrices",
                         "Print.X3dSurfaces","Print.X3dEdges","Print.X3dVertices",
-                        "General.Terminal","General.Verbosity","General.NumThreads")
+                        "General.Terminal","General.Verbosity","General.NumThreads",
+                        # Flags whose default is 0 (`opt_geometry_match_geom_and_mesh`,
+                        # `opt_mesh_partition_topology_file` store `(int)val`).
+                        "Geometry.MatchGeomAndMesh","Mesh.PartitionTopologyFile")
             # Gmsh stores `(int)val` — truncation, not a 0/1 restriction.
             v=Float64(_geo_signed_gmsh_int_value(v,"API.option"))
             key=="Mesh.Algorithm3D" && v==2 && (v=1.0)
@@ -1097,14 +1100,19 @@ end
 
 # Multi-model session state: the session owns an ordered list of model slots
 # (duplicate names are permitted, as in Gmsh). `add` always appends a fresh
-# model and selects it; `set_current` selects the first slot with a matching
-# name; `remove` deletes the current slot and selects the last remaining one.
+# model and selects it; `set_current` selects the last slot with a matching
+# name (`GModel::findByName` searches from the back); `remove` deletes the
+# current slot and selects the slot that takes its position in the list, or
+# the last one when it was the last (`GModel::current` keeps its index).
 # `get_file_name`/`set_file_name` track the current model's associated file.
 function _model_add(name)
     caller="API.model.add"
     name isa AbstractString || throw(ArgumentError(
         "$caller: name must be a string"))
     return lock(STATE_LOCK) do
+        # A model call like any other: a task whose session was reset by
+        # another task must not append to (and switch) that session.
+        _session_generation_check_locked(caller)
         _slot_capture_locked!()
         slot=_new_slot(name)
         push!(MODEL_SLOTS,slot)
@@ -1125,7 +1133,9 @@ function _model_remove(;keep_empty=false)
         if isempty(MODEL_SLOTS)
             _slot_clear_globals_locked!()
         else
-            _slot_load_locked!(MODEL_SLOTS[end])
+            # Gmsh keeps the current index: the model after the removed one
+            # becomes current, or the last model when none follows.
+            _slot_load_locked!(MODEL_SLOTS[min(index,length(MODEL_SLOTS))])
         end
         return nothing
     end
@@ -1133,6 +1143,7 @@ end
 
 function _model_list()
     return lock(STATE_LOCK) do
+        _session_generation_check_locked("API.model.list")
         return String[slot.name for slot in MODEL_SLOTS]
     end
 end
@@ -1151,7 +1162,8 @@ function _set_current(name)
     return lock(STATE_LOCK) do
         _model_locked()
         target=String(name)
-        index=findfirst(slot->slot.name==target,MODEL_SLOTS)
+        # `GModel::findByName` returns the last model with the name.
+        index=findlast(slot->slot.name==target,MODEL_SLOTS)
         index===nothing && throw(ArgumentError(
             "$caller: unknown model \"$target\""))
         _slot_capture_locked!()
@@ -1979,9 +1991,10 @@ geometry, mesh, and visibility state; duplicate names are permitted.
 add(name)=_model_add(name)
 
 """
-Remove the session's current model from the model list and make the last
-remaining model current. Removing the final model leaves the session
-model-less until `add` is called.
+Remove the session's current model from the model list. As in Gmsh, the model
+that followed it in the list becomes current, or the last model when it was
+the last one. Removing the final model leaves the session model-less until
+`add` is called.
 """
 remove()=_model_remove()
 
@@ -1991,9 +2004,9 @@ list()=_model_list()
 """
     set_current(name)
 
-Make the first model named `name` current. Its geometry, mesh cache, and
-element visibility state are restored exactly as it was left; unknown names
-throw.
+Make the model named `name` current; with duplicate names, the last one, as
+Gmsh's `GModel::findByName` does. Its geometry, mesh cache, and element
+visibility state are restored exactly as it was left; unknown names throw.
 """
 set_current(name)=_set_current(name)
 
@@ -10298,6 +10311,9 @@ function _fresh_view_tag()
 end
 
 function _register_view!(view,requested,caller)
+    # Views belong to the session: a task whose session another task reset
+    # must not add one to the other session.
+    _session_generation_check_locked(caller)
     requested<=typemax(Int32) || throw(ArgumentError("$caller: tag is out of range"))
     tag=requested<0 ? _fresh_view_tag() : Int(requested)
     if haskey(SESSION_VIEWS,tag)
@@ -10321,6 +10337,7 @@ function _view_add(name,tag=-1)
 end
 
 function _session_view(tag,caller::AbstractString)
+    _session_generation_check_locked(caller)
     value=_mesh_query_integer(tag,caller,"tag")
     view=get(SESSION_VIEWS,Int(value),nothing)
     view===nothing && throw(ArgumentError(
