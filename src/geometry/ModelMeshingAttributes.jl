@@ -756,8 +756,10 @@ function set_transfinite_automatic!(m::GeoModel,dim_tags=NTuple{2,Int}[],
         end
         length(chord)>=2 && push!(chords,chord)
     end
-    for chord in chords
-        average=sum(target_points,chord)/length(chord)
+    # Every chord's target is graded before any attribute is written, so a
+    # failure (a size callback error, say) leaves the model unchanged.
+    averages=[sum(target_points,chord)/length(chord) for chord in chords]
+    for (chord,average) in zip(chords,averages)
         n=trunc(Int,average+0.5)
         n==0 && (n=2)
         isodd(n) && (n+=1)
