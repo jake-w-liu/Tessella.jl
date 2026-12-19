@@ -338,6 +338,20 @@ function _dim01_next_tag!(assembly::_Dim01Assembly,node::Bool)
     return value
 end
 
+# The entities owning a cell of `cells`. `Set(cell.owner for cell in cells)`
+# reserves a slot for every cell (2.1 MiB for 72,000 cells) to hold a handful
+# of owners; consecutive cells mostly share an owner and skip the hash.
+function _dim01_cell_owners(cells)
+    owners=Set{Tuple{Int,Int32}}()
+    previous=(-1,Int32(0))
+    for cell in cells
+        owner=cell.owner
+        owner==previous && continue
+        push!(owners,owner);previous=owner
+    end
+    return owners
+end
+
 function _dim01_add_node!(assembly::_Dim01Assembly,tag::UInt64,point,owner,
                           parameter=nothing)
     position=get(assembly.node_positions,tag,Int32(0))
@@ -612,6 +626,17 @@ function _dim01_ingest_record_cells!(assembly,m,records;preserve_source_order::B
     raw_cells=Set{Tuple{Int,Tuple{Int,Int32},Tuple}}()
     count=sum(length(record.element_tags) for (_,record) in records;init=0)
     sizehint!(cell_tags,count);raw && sizehint!(raw_cells,count)
+    if columns===nothing
+        # The cells land in the assembly's store: room for them at once, not
+        # by doubling (13 MiB of growth for a 72,000-triangle record).
+        store=assembly.store
+        for vector in (assembly.cells,store.msh,store.owner,store.tag,store.source,
+                       store.sourced,store.physical,store.start,store.width)
+            _dim01_grow!(vector,count)
+        end
+        _dim01_grow!(store.nodes,sum(record->sum(Int,record[2].element_nodes.width;init=0),
+            records;init=0))
+    end
     buffer=Int32[]
     for ((dim,tag),record) in records
         owner=(dim,Int32(tag))
@@ -648,6 +673,8 @@ end
 function _dim01_ingest!(assembly,m,cached,cached_class;preserve_source_order::Bool=false,
                        retired_nodes=nothing,columns::_Dim01CellSink=nothing)
     records=sort!(collect(Model._discrete_mesh_records_model(m));by=first)
+    sizehint!(assembly.nodes,length(assembly.nodes)+
+        sum(record->length(record[2].node_tags),records;init=0))
     for ((dim,tag),record) in records
         owner=(dim,Int32(tag))
         for column in eachindex(record.node_tags)
@@ -816,7 +843,7 @@ function _dim01_point_phase!(assembly,m,entities;create_cells=true,create_nodes=
     for (position,node) in enumerate(assembly.nodes)
         push!(get!(()->Int32[],owned,node.owner),Int32(position))
     end
-    have_cells=Set(cell.owner for cell in assembly.cells)
+    have_cells=_dim01_cell_owners(assembly.cells)
     for (dim,tag) in entities
         dim==0 || continue
         owner=(0,Int32(tag))
@@ -1022,7 +1049,7 @@ function _dim01_curve_phase!(assembly,m,options,entities,first_nodes,high_order;
     # Generator::Mesh1D resets every Curve to PENDING before its skip gates.
     done===nothing || filter!(owner->owner[1]!=1,done)
     removed=Set{Tuple{Int,Int32}}()
-    have_cells=Set(cell.owner for cell in assembly.cells)
+    have_cells=_dim01_cell_owners(assembly.cells)
     source_cells=length(assembly.cells)
     owned_nodes=Dict{Tuple{Int,Int32},Vector{Int32}}()
     for (position,node) in enumerate(assembly.nodes)
@@ -1895,22 +1922,40 @@ function _dim01_quadratic!(assembly,m,entities;only_visible=false,linear=false,g
     return true
 end
 
+# The first row noted for `owner`, and the box of every row noted for it.
+@inline function _dim01_note_box!(boxes,owner,row,point)
+    entry=get(boxes,owner,nothing)
+    boxes[owner]=entry===nothing ? (row,(point[1],point[2],point[3],point[1],point[2],point[3])) :
+        (entry[1],(min(entry[2][1],point[1]),min(entry[2][2],point[2]),min(entry[2][3],point[3]),
+                   max(entry[2][4],point[1]),max(entry[2][5],point[2]),max(entry[2][6],point[3])))
+    return nothing
+end
+
 function _dim01_entities(m,entities,assembly,kept)
     metadata=Dict{Tuple{Int,Int},Elements.MixedEntity}()
     boundaries=Dict{Tuple{Int,Int32},Vector{Int32}}()
-    owned=Dict{Tuple{Int,Int32},Vector{Int}}()
-    for position in kept
-        push!(get!(()->Int[],owned,assembly.nodes[position].owner),position)
-    end
     # A discrete entity's box is that of its elements' nodes, boundary nodes
-    # included, as GEntity::bounds gives it (a classified square: 0 0 0 1 1 0).
-    if assembly isa _Dim01Assembly && !isempty(m.discrete)
-        kept_set=BitSet(kept)
-        for cell in assembly.cells
-            cell.owner[1]>=1 && haskey(m.discrete,(cell.owner[1],Int(cell.owner[2]))) || continue
-            positions=get!(()->Int[],owned,cell.owner)
-            for node in cell.nodes
-                Int(node) in kept_set && push!(positions,Int(node))
+    # included, as GEntity::bounds gives it (a classified square: 0 0 0 1 1 0);
+    # a discrete Point's is its first node. Only discrete entities read these
+    # boxes, so they are accumulated for them alone, in one pass, instead of
+    # listing every row of every entity (a row once per incident cell).
+    boxes=Dict{Tuple{Int,Int32},Tuple{Int,NTuple{6,Float64}}}()
+    if !isempty(m.discrete)
+        for position in kept
+            node=assembly.nodes[position]
+            owner=node.owner
+            haskey(m.discrete,(owner[1],Int(owner[2]))) &&
+                _dim01_note_box!(boxes,owner,Int(position),node.point)
+        end
+        if assembly isa _Dim01Assembly
+            kept_set=BitSet(kept)
+            for cell in assembly.cells
+                owner=cell.owner
+                owner[1]>=1 && haskey(m.discrete,(owner[1],Int(owner[2]))) || continue
+                for node in cell.nodes
+                    Int(node) in kept_set &&
+                        _dim01_note_box!(boxes,owner,Int(node),assembly.nodes[node].point)
+                end
             end
         end
     end
@@ -1933,18 +1978,14 @@ function _dim01_entities(m,entities,assembly,kept)
         boundaries[(dim,Int32(tag))]=abs.(boundary)
         record=_dim01_record(m,entity)
         bounds=if haskey(m.discrete,entity)
-            positions=get(owned,(dim,Int32(tag)),Int[])
-            if isempty(positions)
+            entry=get(boxes,(dim,Int32(tag)),nothing)
+            if entry===nothing
                 (0.0,0.0,0.0,0.0,0.0,0.0)
             elseif dim==0
-                point=assembly.nodes[positions[1]].point
+                point=assembly.nodes[entry[1]].point
                 (point...,point...)
             else
-                ntuple(6) do axis
-                    coordinate=mod1(axis,3)
-                    values=(assembly.nodes[i].point[coordinate] for i in positions)
-                    axis<=3 ? minimum(values) : maximum(values)
-                end
+                entry[2]
             end
         else
             model_bounding_box(m,dim,tag)
