@@ -1246,4 +1246,133 @@ end
                   stripped.model.points[b],1:nnodes(stripped.mesh))
 end
 
+# The radial sides of a rotational sector share the rotation centre. Affine
+# curve relations once required disjoint endpoints and rejected the sector;
+# Gmsh 4.15.2 pairs the centre with itself and writes the dim-0 relation
+# (0, 3 <- 2) and 11 node pairs (1 1, 3 2, then the interior nodes).
+@testset "rotational sector with a shared rotation centre" begin
+    A=Tessella.API
+    path=joinpath(mktempdir(),"sector.geo")
+    write(path,"""
+        Point(1) = {0,0,0,0.1};
+        Point(2) = {1,0,0,0.1};
+        Point(3) = {0.5,0.8660254037844386,0,0.1};
+        Line(1) = {1,2};
+        Circle(2) = {2,1,3};
+        Line(3) = {3,1};
+        Curve Loop(1) = {1,2,3};
+        Plane Surface(1) = {1};
+        Periodic Curve {3} = {1} Rotate {{0,0,1},{0,0,0},Pi/3};
+        """)
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.open(path)
+        A.mesh.generate(2)
+        master,slaves,masters,affine=A.mesh.get_periodic_nodes(1,3)
+        @test master==1
+        @test length(slaves)==length(masters)==11
+        @test (UInt64(1),UInt64(1)) in collect(zip(slaves,masters))
+        @test (UInt64(3),UInt64(2)) in collect(zip(slaves,masters))
+        point_master,point_slaves,point_masters,_=A.mesh.get_periodic_nodes(0,3)
+        @test point_master==2 && point_slaves==[UInt64(3)] && point_masters==[UInt64(2)]
+        tags,xyz,_=A.mesh.get_nodes()
+        position=Dict(tag=>(xyz[3i-2],xyz[3i-1],xyz[3i]) for (i,tag) in enumerate(tags))
+        # The slave nodes lie on the slave Line, an ulp off the rotated master.
+        c,s=cos(pi/3),sin(pi/3)
+        for (slave,source) in zip(slaves,masters)
+            p=position[source];q=position[slave]
+            @test hypot(c*p[1]-s*p[2]-q[1],s*p[1]+c*p[2]-q[2],q[3]-p[3])<1e-10
+        end
+    finally
+        A.finalize()
+    end
+end
+
+# A reversed relation between two closed Curves reversed the whole node list,
+# pairing the master seam with the slave's last interior node, and generate(2)
+# threw "parameters differ". Gmsh 4.15.2 pairs seam with seam and walks the
+# rest backwards (90 degrees with 270 degrees here).
+@testset "reversed periodic relation between closed curves" begin
+    A=Tessella.API
+    path=joinpath(mktempdir(),"closed.geo")
+    write(path,"""
+        SetFactory("OpenCASCADE");
+        Point(1) = {0,0,0,0.2}; Point(2) = {4,0,0,0.2}; Point(3) = {4,2,0,0.2}; Point(4) = {0,2,0,0.2};
+        Line(1) = {1,2}; Line(2) = {2,3}; Line(3) = {3,4}; Line(4) = {4,1};
+        Circle(5) = {1,1,0,0.5};
+        Circle(6) = {3,1,0,0.5};
+        Curve Loop(1) = {1,2,3,4};
+        Curve Loop(2) = {5};
+        Curve Loop(3) = {6};
+        Plane Surface(1) = {1,2,3};
+        Periodic Curve{6} = {-5};
+        """)
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.open(path)
+        A.mesh.generate(2)
+        master,slaves,masters,_=A.mesh.get_periodic_nodes(1,6)
+        @test master==5
+        @test length(slaves)==length(masters)==8
+        tags,xyz,_=A.mesh.get_nodes()
+        position=Dict(tag=>(xyz[3i-2],xyz[3i-1]) for (i,tag) in enumerate(tags))
+        for (slave,source) in zip(slaves,masters)
+            p=position[source];q=position[slave]
+            # (x,y) on the master circle about (1,1) pairs with its mirror
+            # through the horizontal diameter on the slave circle about (3,1).
+            @test isapprox(q[1]-3,p[1]-1;atol=1e-9)
+            @test isapprox(q[2]-1,1-p[2];atol=1e-9)
+        end
+    finally
+        A.finalize()
+    end
+end
+
+# Periodic Surface{2}={1} induces 5<-1 although Curve 1 already has master 5:
+# GFace::setMeshMaster keeps the declared direction (it skips a master curve
+# whose own master is the slave), so Gmsh 4.15.2 reports Curve 5 as its own
+# master and Curve 1 <- 5. Several face pairs in one declaration that induce
+# the same curve relation replace it instead of failing as a second master.
+@testset "induced curve relations follow GFace::setMeshMaster" begin
+    A=Tessella.API
+    path=joinpath(mktempdir(),"guard.geo")
+    write(path,"""
+        Point(1) = {0,0,0,0.5}; Point(2) = {1,0,0,0.5}; Point(3) = {1,1,0,0.5}; Point(4) = {0,1,0,0.5};
+        Point(5) = {0,0,1,0.5}; Point(6) = {1,0,1,0.5}; Point(7) = {1,1,1,0.5}; Point(8) = {0,1,1,0.5};
+        Line(1) = {1,2}; Line(2) = {2,3}; Line(3) = {3,4}; Line(4) = {4,1};
+        Line(5) = {5,6}; Line(6) = {6,7}; Line(7) = {7,8}; Line(8) = {8,5};
+        Curve Loop(1) = {1,2,3,4}; Plane Surface(1) = {1};
+        Curve Loop(2) = {5,6,7,8}; Plane Surface(2) = {2};
+        Periodic Curve{1} = {5} Translate{0,0,-1};
+        Periodic Surface{2} = {1} Translate{0,0,1};
+        """)
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.open(path)
+        @test A.mesh.get_periodic(1,[5])==[5]
+        @test A.mesh.get_periodic(1,[1])==[5]
+        @test A.mesh.get_periodic(1,[6,7,8])==[2,3,4]
+    finally
+        A.finalize()
+    end
+    M=Tessella.Model
+    m=M.GeoModel()
+    points=Dict{NTuple{3,Float64},Int}();lines=Dict{Tuple{Int,Int},Int}()
+    point(p)=get!(()->M.add_point!(m,p...),points,p)
+    line(a,b)=haskey(lines,(b,a)) ? -lines[(b,a)] : get!(()->M.add_line!(m,a,b),lines,(a,b))
+    function square(x0,z)
+        k=[point((x0,0.0,z)),point((x0+1,0.0,z)),point((x0+1,1.0,z)),point((x0,1.0,z))]
+        M.add_plane_surface!(m,[M.add_curve_loop!(m,[line(k[i],k[mod1(i+1,4)]) for i in 1:4])])
+    end
+    bottom=(square(0.0,0.0),square(1.0,0.0));top=(square(0.0,1.0),square(1.0,1.0))
+    shift=(1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,1.0, 0.0,0.0,0.0,1.0)
+    @test M.set_periodic!(m,2,collect(top),collect(bottom),shift)===nothing
+    shared=abs(only(intersect(Set(abs.(m.loops[only(m.surfaces[top[1]])])),
+                              Set(abs.(m.loops[only(m.surfaces[top[2]])])))))
+    @test haskey(m.periodic,(1,shared))
+end
+
 end
