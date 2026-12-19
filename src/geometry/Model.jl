@@ -6668,16 +6668,15 @@ function _model_periodic_surface_mesh(
             output_coordinates[:,node].=m.points[slave_point]
         end
     end
-    coefficients_det=coefficients[1]*(coefficients[5]*coefficients[9]-
-        coefficients[6]*coefficients[8])-
-        coefficients[4]*(coefficients[2]*coefficients[9]-
-        coefficients[3]*coefficients[8])+
-        coefficients[7]*(coefficients[2]*coefficients[6]-
-        coefficients[3]*coefficients[5])
-    # A mirrored transform flips cell winding; swapping two vertices keeps
-    # the copied mesh positively oriented. Dim-2 blocks on a recombined
-    # master copy over with the same convention `_reversed_surface_mesh`
-    # uses — triangles swap 2↔3, quadrangles 2↔4.
+    # Upstream copyMesh repeats the master's cells in their own order, so a
+    # mirrored transform turns the copy against the slave's geometry (Gmsh
+    # 4.15.2 faces every slave triangle of an x-mirrored square -z), and
+    # orientMeshGFace never reorients a slave but applies each face's own
+    # `reverseMesh` after the copy. `master_mesh` carries the master's
+    # Reverse, which therefore comes off again; the slave's own goes on.
+    # Swaps follow `_reversed_surface_mesh`: triangles 2↔3, quadrangles 2↔4.
+    reverse_cells=xor(get(m.meshing.reverse,(2,master),false),
+                      get(m.meshing.reverse,(2,slave),false))
     flip=cell->begin
         width=size(cell,1)
         width==3 && return cell[[1,3,2],:]
@@ -6686,14 +6685,14 @@ function _model_periodic_surface_mesh(
     end
     if master_mesh isa Mesh
         tris=master_mesh.tris
-        coefficients_det<0 && (tris=flip(tris))
+        reverse_cells && (tris=flip(tris))
         output=Mesh(output_coordinates;tris=tris)
     else
         blocks=map(master_mesh.blocks) do block
             block isa ElementBlock &&
                 msh_dimension(block.msh)==2 ||
                 return block
-            nodes=coefficients_det<0 ?
+            nodes=reverse_cells ?
                 flip(block.nodes) : Matrix{Int32}(block.nodes)
             ElementBlock(block.msh,nodes,copy(block.tags))
         end

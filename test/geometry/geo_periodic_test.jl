@@ -1516,4 +1516,55 @@ end
         @test mixed.coords[:,s]≈mixed.coords[:,q].+[2.0,0.0,0.0] atol=1e-12
     end
 end
+
+# Facing of a surface mesh: counts of triangles winding +z and -z.
+function _z_facing(mesh)
+    cells=mesh isa Tessella.Mesh ? mesh.tris :
+        only(block.nodes for block in mesh.blocks
+             if block isa Tessella.Elements.ElementBlock && block.msh==2)
+    up=down=0
+    for cell in axes(cells,2)
+        a,b,c=(mesh.coords[:,cells[k,cell]] for k in 1:3)
+        z=(b[1]-a[1])*(c[2]-a[2])-(b[2]-a[2])*(c[1]-a[1])
+        z>0 ? (up+=1) : (down+=1)
+    end
+    return up,down
+end
+
+# A periodic slave copies its master's cells: upstream copyMesh keeps their
+# order, so a mirrored transform turns the copy against the slave's geometry,
+# and orientMeshGFace leaves the slave's winding alone but applies each
+# face's own Reverse after the copy — the master's Reverse does not reach the
+# slave. The direct `mesh_model_surface` flipped mirrored copies and ignored
+# both Reverse flags. Gmsh 4.15.2 facings (x-translation / x-mirror, with
+# Reverse on the master, the slave, or both) are the table below.
+@testset "direct periodic slave copies keep the master's cell order" begin
+    function slave_facing(mirror,reverse_master,reverse_slave)
+        affine=mirror ? "Affine {-1,0,0,3, 0,1,0,0, 0,0,1,0, 0,0,0,1}" :
+                        "Translate {2,0,0}"
+        built=_execute_geo_source("""
+            Point(1)={0,0,0,0.3}; Point(2)={1,0,0,0.3}; Point(3)={1,1,0,0.3}; Point(4)={0,1,0,0.3};
+            Point(5)={2,0,0,0.3}; Point(6)={3,0,0,0.3}; Point(7)={3,1,0,0.3}; Point(8)={2,1,0,0.3};
+            Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+            Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+            Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+            Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+            Periodic Surface {2} = {1} $affine;
+            $(reverse_master ? "Reverse Surface{1};" : "")
+            $(reverse_slave ? "Reverse Surface{2};" : "")
+            """)
+        master=_z_facing(mesh_model_surface(built.model,1))
+        slave=_z_facing(mesh_model_surface(built.model,2))
+        return master,slave
+    end
+    for mirror in (false,true),reverse_master in (false,true),
+            reverse_slave in (false,true)
+        master,slave=slave_facing(mirror,reverse_master,reverse_slave)
+        # Gmsh 4.15.2: the master faces +z unless reversed; the slave faces
+        # +z iff exactly one of (mirror, slave Reverse) holds.
+        @test (master[1]>0)==(master[2]==0)==!reverse_master
+        @test (slave[1]>0)==(slave[2]==0)==!xor(mirror,reverse_slave)
+        @test sum(slave)==sum(master)
+    end
+end
 end
