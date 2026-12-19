@@ -1042,7 +1042,8 @@ Append elements to entity `(dim, tag)`, matching Gmsh's `mesh.addElements`:
 the tag vector and flattened connectivity of block `i`. Every referenced node
 must already exist in the model; nodes retain their owning entity, including
 boundary nodes used by higher-dimensional elements. Element tags must be strictly
-positive and unique across the model.
+positive and unique across the model. A non-empty block must hold cells of the
+entity's dimension: upstream rejects any other as the wrong type of element.
 """
 function add_discrete_elements!(m::GeoModel,dim,tag,element_types,element_tags,
                                 node_tags;_known_node_tags=())
@@ -1112,6 +1113,14 @@ function add_discrete_elements!(m::GeoModel,dim,tag,element_types,element_tags,
             end
             push!(staged,(Int32(msh_type),element_tag,connectivity))
         end
+        # `_addElements` checks the block's family against the entity after
+        # its nodes: points on Points, lines on Curves, triangles and
+        # quadrangles on Surfaces, volume cells on Volumes.
+        isempty(block_tags) || msh_dimension(msh_type)==dimension ||
+            throw(ArgumentError(
+                "$caller: wrong type of element for " *
+                "$(("Point","Curve","Surface","Volume")[dimension+1]) $t " *
+                "(MSH type $msh_type has dimension $(msh_dimension(msh_type)))"))
     end
     for (msh_type,element_tag,connectivity) in staged
         push!(record.element_types,msh_type)

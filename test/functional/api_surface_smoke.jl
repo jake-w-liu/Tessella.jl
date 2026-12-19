@@ -384,4 +384,19 @@ let api=Tessella.API
         api.finalize()
     end
 end
+
+# addElements: a Triangle is the wrong type of element for a Curve.
+let api=Tessella.API
+    try
+        api.initialize()
+        api.model.add_discrete_entity(1,1)
+        api.mesh.add_nodes(1,1,[1,2,3],[0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0])
+        @test_throws ArgumentError api.mesh.add_elements(1,1,[2],[[7]],[[1,2,3]])
+        @test isempty(api.mesh.get_elements(1,1)[1])
+        api.mesh.add_elements(1,1,[1],[[7]],[[1,2]])
+        @test api.mesh.get_elements(1,1)[1]==[1]
+    finally
+        api.finalize()
+    end
+end
 end
