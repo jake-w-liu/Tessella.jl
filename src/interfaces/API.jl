@@ -4486,9 +4486,56 @@ function _mesh_element_types(mesh::Mesh,dimension::Int)
     return result
 end
 
+# The node rows of every owner in one pass over an owner column: `rows` holds
+# each owner's rows in increasing order, owner `id` at `start[id]:start[id+1]-1`.
+# Queries that visit many entities (or one entity and its boundary closure)
+# read rows here instead of scanning the column once per entity, which made
+# them cost the node count times the entity count. Built per query from the
+# current column; generated columns hold an entity's rows in runs, so the
+# owner table is consulted once per run.
+struct _OwnerRowIndex{K}
+    ids::Dict{K,Int}
+    start::Vector{Int}
+    rows::Vector{Int}
+end
+
+function _owner_row_index(owners::AbstractVector{K}) where K
+    ids=Dict{K,Int}()
+    counts=Int[]
+    slots=Vector{Int32}(undef,length(owners))
+    previous=nothing;id=0
+    @inbounds for row in eachindex(owners)
+        owner=owners[row]
+        if previous===nothing || owner!=previous
+            id=get!(ids,owner,length(ids)+1)
+            id>length(counts) && push!(counts,0)
+            previous=owner
+        end
+        counts[id]+=1;slots[row]=Int32(id)
+    end
+    start=Vector{Int}(undef,length(counts)+1);start[1]=1
+    for id in eachindex(counts);start[id+1]=start[id]+counts[id];end
+    rows=Vector{Int}(undef,length(owners))
+    next=start[1:end-1]
+    @inbounds for row in eachindex(owners)
+        id=slots[row];rows[next[id]]=row;next[id]+=1
+    end
+    return _OwnerRowIndex{K}(ids,start,rows)
+end
+
+# The rows of `owner` as a new vector (callers append to it).
+function _owner_rows(index::_OwnerRowIndex,owner)
+    id=get(index.ids,owner,0)
+    id==0 && return Int[]
+    return index.rows[index.start[id]:index.start[id+1]-1]
+end
+
+_entity_node_index(class::_MeshClassification)=_owner_row_index(class.node_entities)
+
 # Node indices classified on `(dim, tag)`, in node-tag order.
 function _mesh_entity_node_positions(class::_MeshClassification,
-                                     key::Tuple{Int,Int32})
+                                     key::Tuple{Int,Int32};node_index=nothing)
+    node_index===nothing || return _owner_rows(node_index,key)
     return findall(==(key),class.node_entities)
 end
 
@@ -4524,13 +4571,13 @@ end
 # Ordered node indices for one entity: its own classified nodes first, then
 # its boundary entities' nodes in Gmsh's `includeBoundary` emission order.
 function _mesh_entity_nodes_with_boundary(class::_MeshClassification,
-                                          dim::Int,tag::Int32)
-    order=_mesh_entity_node_positions(class,(dim,tag))
+                                          dim::Int,tag::Int32;node_index=nothing)
+    order=_mesh_entity_node_positions(class,(dim,tag);node_index)
     surfaces,curves,points=_boundary_entities_gmsh_order(dim,tag) do child_dim,child
         get(class.boundaries,(child_dim,Int32(child)),Int32[])
     end
     for (child_dim,tags) in ((2,surfaces),(1,curves),(0,points)), child in tags
-        append!(order,_mesh_entity_node_positions(class,(child_dim,Int32(child))))
+        append!(order,_mesh_entity_node_positions(class,(child_dim,Int32(child));node_index))
     end
     return order
 end
@@ -4569,10 +4616,20 @@ end
 
 # Entities of `dimension` known to the classification: any entity that owns
 # nodes or appears in the boundary map.
-function _mesh_classified_entities(class::_MeshClassification,dimension::Int)
+function _mesh_classified_entities(class::_MeshClassification,dimension::Int;node_index=nothing)
     tags=Set{Int32}()
-    for (entity_dim,entity_tag) in class.node_entities
-        entity_dim==dimension && push!(tags,entity_tag)
+    if node_index===nothing
+        # An entity's rows form runs: insert once per run.
+        previous=nothing
+        for key in class.node_entities
+            key===previous && continue
+            previous=key
+            key[1]==dimension && push!(tags,key[2])
+        end
+    else
+        for (entity_dim,entity_tag) in keys(node_index.ids)
+            entity_dim==dimension && push!(tags,entity_tag)
+        end
     end
     for (entity_dim,entity_tag) in keys(class.boundaries)
         entity_dim==dimension && push!(tags,entity_tag)
@@ -4590,6 +4647,38 @@ function _mesh_nodes_payload(mesh::Union{Mesh,MixedMesh},indices::Vector{Int})
     return node_tags,coordinates
 end
 
+# The parameters on the native carrier `(dim, tag)` of the nodes in `indices`
+# it does not own, in order, from one parametrization call (`dim` values per
+# node); `nothing` when there are none or the call fails, so the caller's
+# per-node route reproduces the first error exactly.
+function _mesh_batched_parameters(model::GeoModel,mesh,class,dim::Int,tag::Int,
+                                  indices::Vector{Int})
+    isempty(indices) && return nothing
+    key=(dim,Int32(tag))
+    count=0
+    for index in indices
+        class.node_entities[index]==key || (count+=1)
+    end
+    count==0 && return nothing
+    coordinates=Vector{Float64}(undef,Base.checked_mul(3,count))
+    position=0
+    for index in indices
+        class.node_entities[index]==key && continue
+        for axis in 1:3
+            coordinates[position+axis]=mesh.coords[axis,index]
+        end
+        position+=3
+    end
+    result=try
+        _api_model_parametrization(model,dim,tag,coordinates)
+    catch err
+        err isa InterruptException && rethrow()
+        return nothing
+    end
+    length(result)==dim*count || return nothing
+    return result
+end
+
 # Flat parametric coordinates of the node positions in `indices` on the entity
 # `(dim, tag)`, matching Gmsh's `returnParametricCoord` output: one `u` per node
 # on a Curve, `(u, v)` per node on a Surface, and nothing for Points, Volumes, or
@@ -4602,13 +4691,25 @@ function _mesh_entity_parameters(model::GeoModel,mesh::Union{Mesh,MixedMesh,P2Tr
     class=mesh isa Union{Mesh,MixedMesh} ? _cached_classification_locked(mesh) : nothing
     if class!==nothing
         values=Float64[]
+        # Nodes of other entities on a native carrier take parameters computed
+        # on it. The parametrization is per point, so one call for all of them
+        # gives each node's parameters; a call per node resolved the carrier's
+        # geometry again each time (about 2 us and 5 KiB per boundary node).
+        computed=haskey(model.discrete,(dim,tag)) ? nothing :
+            _mesh_batched_parameters(model,mesh,class,dim,tag,indices)
+        position=0
         for index in indices
             if class.node_entities[index]==(dim,Int32(tag))
                 parameter=class.node_parametric[index]
                 parameter===nothing || append!(values,@view parameter[1:min(dim,length(parameter))])
             elseif !haskey(model.discrete,(dim,tag))
-                append!(values,_api_model_parametrization(model,dim,tag,
-                    collect(@view mesh.coords[:,index])))
+                if computed===nothing
+                    append!(values,_api_model_parametrization(model,dim,tag,
+                        collect(@view mesh.coords[:,index])))
+                else
+                    append!(values,@view computed[position+1:position+dim])
+                    position+=dim
+                end
             else
                 _append_discrete_boundary_parameter!(values,model,dim,tag,
                     class.node_entities[index])
@@ -4836,10 +4937,12 @@ end
 Records on authority-covered entities answer only their caller-owned entries
 (cache-mirrored entries are read through the generated cache); with
 `include_authoritative` every stored record is returned verbatim."""
-function _discrete_mesh_records(m::GeoModel;include_authoritative=false)
+function _discrete_mesh_records(m::GeoModel;include_authoritative=false,dim=nothing)
     public=include_authoritative ? nothing : _mesh_public_tags(LAST_MESH[])
     pairs=Tuple{Int,Int,DiscreteEntity}[]
     for (key,record) in m.discrete
+        # `dim` lists one dimension's records without building the others' views.
+        dim===nothing || key[1]==dim || continue
         if !include_authoritative && _cache_covers_record(public,key...)
             record=_record_uncovered_view(public,record)
             record===nothing && continue
@@ -4847,6 +4950,7 @@ function _discrete_mesh_records(m::GeoModel;include_authoritative=false)
         push!(pairs,(key[1],key[2],record))
     end
     for (key,record) in m.meshing.attached
+        dim===nothing || key[1]==dim || continue
         if !include_authoritative && _cache_covers_record(public,key...)
             record=_record_uncovered_view(public,record)
             record===nothing && continue
@@ -4941,7 +5045,7 @@ end
 # gmsh.cpp _getAdditionalNodesOnBoundary; Volume queries have no parameters.
 function _append_native_boundary_nodes!(tags,coordinates,parameters,
                                         m::GeoModel,cached,dim::Int,entity::Int,
-                                        parametric::Bool)
+                                        parametric::Bool;node_index=nothing)
     dim==0 && return nothing
     cached===nothing && isempty(m.meshing.attached) && isempty(m.discrete) && return nothing
     children=Tuple{Int,Int}[]
@@ -4968,7 +5072,7 @@ function _append_native_boundary_nodes!(tags,coordinates,parameters,
     class=cached===nothing ? nothing : _cached_classification_locked(cached)
     for child in children
         if class!==nothing
-            indices=_mesh_entity_node_positions(class,(child[1],Int32(child[2])))
+            indices=_mesh_entity_node_positions(class,(child[1],Int32(child[2]));node_index)
             node_tags,points=_mesh_nodes_payload(cached,indices)
             for (index,tag) in enumerate(node_tags)
                 if dim==1
@@ -5029,17 +5133,110 @@ function _record_element_blocks(record)
     return element_types,element_tags,node_tags
 end
 
+# Append the public labels of the cells `positions` of a block at dense
+# `offset` (element tags) and of their connectivity columns (node tags).
+function _append_cell_labels!(tags_out::Vector{UInt64},nodes_out::Vector{UInt64},
+                              public,offset::Int,cells::AbstractMatrix{Int32},positions)
+    width=size(cells,1)
+    first_tag=length(tags_out);first_node=length(nodes_out)
+    resize!(tags_out,first_tag+length(positions))
+    resize!(nodes_out,first_node+width*length(positions))
+    for (k,position) in enumerate(positions)
+        tags_out[first_tag+k]=_cache_element_tag(public,offset+position)
+        base=first_node+width*(k-1)
+        for row in 1:width
+            nodes_out[base+row]=_cache_node_tag(public,cells[row,position])
+        end
+    end
+    return nothing
+end
+
+# The classified branch of `_merged_element_data` for a model without Ghost
+# entities, emitting the same blocks in the same order. The catalog, the
+# record listing and the classified entity set are read once per query, each
+# block's cells are grouped by owner in one pass, and the first Line type of
+# every Curve (`_mesh_curve_first_type`) comes from one pass over the Line
+# blocks: the per-entity scans of every block cost the cell count times the
+# entity count.
+function _merged_classified_element_data!(emit!,bucket!,m::GeoModel,cached,class,overlay,dimension::Int)
+    catalog=_cache_catalog(cached,class)
+    block_rows=Vector{Union{Nothing,_OwnerRowIndex{Int32}}}(nothing,length(catalog))
+    curve_blocks=false
+    first_curve=Dict{Int32,Int32}()
+    for (etype,dim,_,_,owners) in catalog
+        dim==1 || continue
+        curve_blocks=true
+        previous=nothing
+        for owner in owners
+            owner===previous && continue
+            previous=owner
+            haskey(first_curve,owner) || (first_curve[owner]=Int32(etype))
+        end
+    end
+    records=_discrete_mesh_records(m;dim=dimension<0 ? nothing : dimension)
+    for dim in (dimension<0 ? (0:3) : (dimension:dimension))
+        tags=Int.(_mesh_classified_entities(class,dim))
+        for (edim,etag,_) in records
+            edim==dim && push!(tags,etag)
+        end
+        sort!(unique!(tags))
+        for etag in tags
+            _public_bulk_entity_visible(m,dim,etag) || continue
+            curve_type=nothing
+            if dim==1
+                curve_blocks && (curve_type=get(first_curve,Int32(etag),nothing))
+                if curve_type===nothing
+                    record=_dim01_record(m,(1,Int(etag)))
+                    curve_type=record===nothing || isempty(record.element_types) ?
+                        nothing : first(record.element_types)
+                end
+            end
+            for (block,(etype,_,offset,cells,cell_owners)) in enumerate(catalog)
+                Int(msh_spec(etype).dim)==dim || continue
+                dim==1 && etype!=curve_type && continue
+                positions=if etag<0
+                    collect(1:length(cell_owners))
+                elseif typemin(Int32)<=etag<=typemax(Int32)
+                    rows=block_rows[block]
+                    rows===nothing && (rows=block_rows[block]=_owner_row_index(cell_owners))
+                    _owner_rows(rows,Int32(etag))
+                else
+                    Int[]
+                end
+                isempty(positions) && continue
+                # The labels go straight into the type's bucket.
+                overlaid=overlay!==nothing && _p2_skeleton_etype(overlay)==etype
+                tags_out,nodes_out=bucket!(overlaid ? _p2_etype(overlay) : etype)
+                _append_cell_labels!(tags_out,nodes_out,class.public_tags,offset,
+                    overlaid ? _p2_cells(overlay) : cells,positions)
+            end
+            record=_model_mesh_record(m,dim,etag)
+            if record!==nothing
+                rtypes,rtags,rnodes=_record_bulk_element_blocks(record,dim)
+                for i in eachindex(rtypes)
+                    dim==1 && rtypes[i]!=curve_type && continue
+                    emit!(rtypes[i],rtags[i],rnodes[i])
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 # Merge cache and record elements into per-type blocks in Gmsh's emission
 # order: entities iterate in (dim, tag) order; each entity's elements join the
 # global bucket of their type (first-appearance type ordering).
 function _merged_element_data(m::GeoModel,cached,dimension::Int)
     order=Int32[]
     buckets=Dict{Int32,Tuple{Vector{UInt64},Vector{UInt64}}}()
-    emit! = function (etype::Int32,tags,nodes)
-        bucket=get!(buckets,etype) do
+    bucket! = function (etype::Int32)
+        return get!(buckets,etype) do
             push!(order,etype)
             (UInt64[],UInt64[])
         end
+    end
+    emit! = function (etype::Int32,tags,nodes)
+        bucket=bucket!(etype)
         append!(bucket[1],tags)
         append!(bucket[2],nodes)
         return nothing
@@ -5074,6 +5271,8 @@ function _merged_element_data(m::GeoModel,cached,dimension::Int)
                 emit!(rtypes[i],rtags[i],rnodes[i])
             end
         end
+    elseif ghost_positions===nothing
+        _merged_classified_element_data!(emit!,bucket!,m,cached,class,overlay,dimension)
     else
         for dim in (dimension<0 ? (0:3) : (dimension:dimension))
             tags=Int.(_mesh_classified_entities(class,dim))
@@ -5126,24 +5325,37 @@ function _get_nodes(dim=-1,tag=-1,include_boundary=false,
     caller="API.mesh.get_nodes"
     return lock(STATE_LOCK) do
         model=_model_locked()
-        cached=LAST_MESH[]
         dimension=_mesh_query_dimension(dim,caller)
         entity=_mesh_query_integer(tag,caller,"tag")
         boundary=_mesh_query_bool(include_boundary,caller,"include_boundary")
         parametric=_mesh_query_bool(
             return_parametric_coord,caller,"return_parametric_coord")
+        _get_nodes_locked(model,dimension,entity,boundary,parametric,caller)
+    end
+end
+
+# `_get_nodes` on checked arguments. A query that visits several entities (a
+# dimension, a boundary closure, every entity) reads each entity's node rows
+# from one `_entity_node_index` built for the whole query.
+function _get_nodes_locked(model,dimension::Int,entity::Int,boundary::Bool,
+                           parametric::Bool,caller;node_index=nothing)
+    cached=LAST_MESH[]
+    begin
         if dimension<0
             # Gmsh returns empty arrays when the model holds no mesh rather
             # than erroring — `clear` and unmeshed models behave the same.
             node_tags=UInt64[]
             coordinates=Float64[]
             parameters=Float64[]
-            if boundary && (cached===nothing || _cached_classification_locked(cached)!==nothing)
+            class=cached===nothing ? nothing : _cached_classification_locked(cached)
+            if boundary && (cached===nothing || class!==nothing)
                 # Aggregate boundary queries emit each entity's closure. Shared
                 # vertices intentionally occur once per incident entity, as in
                 # Gmsh, including native entities with no owned record nodes.
+                index=class===nothing ? nothing : _entity_node_index(class)
                 for (entity_dim,entity_tag) in model_entities(model)
-                    nt,co,_=_get_nodes(entity_dim,entity_tag,true,false)
+                    nt,co,_=_get_nodes_locked(model,entity_dim,Int(entity_tag),true,false,
+                        caller;node_index=index)
                     append!(node_tags,nt);append!(coordinates,co)
                 end
                 return node_tags,coordinates,parameters
@@ -5202,11 +5414,13 @@ function _get_nodes(dim=-1,tag=-1,include_boundary=false,
                 "$caller: dimension-specific nodes require mesh " *
                 "classification metadata; use dim=-1 for all cached nodes"))
             _mesh_classified_entity(model,class,dimension,entity,caller)
+            # The boundary closure reads a row list per closure entity, twice.
+            boundary && node_index===nothing && (node_index=_entity_node_index(class))
             indices=boundary ?
                 _mesh_entity_nodes_with_boundary(
-                    class,dimension,Int32(entity)) :
+                    class,dimension,Int32(entity);node_index) :
                 _mesh_entity_node_positions(
-                    class,(dimension,Int32(entity)))
+                    class,(dimension,Int32(entity));node_index)
             node_tags,coordinates=_mesh_nodes_payload(cached,indices)
             parameters=parametric ?
                 _mesh_entity_parameters(model,cached,dimension,entity,indices) :
@@ -5217,7 +5431,7 @@ function _get_nodes(dim=-1,tag=-1,include_boundary=false,
             end
             boundary && !haskey(model.discrete,(dimension,entity)) &&
                 _append_native_boundary_nodes!(node_tags,coordinates,parameters,
-                    model,cached,dimension,entity,parametric)
+                    model,cached,dimension,entity,parametric;node_index)
             _append_p2_midnodes!(node_tags,coordinates,parameters,
                                  model,cached,dimension,entity,parametric;
                                  include_boundary=boundary)
@@ -5229,8 +5443,11 @@ function _get_nodes(dim=-1,tag=-1,include_boundary=false,
         coordinates=Float64[]
         parameters=Float64[]
         if boundary
+            class=cached===nothing ? nothing : _cached_classification_locked(cached)
+            index=class===nothing ? nothing : _entity_node_index(class)
             for (_,entity_tag) in model_entities(model,dimension)
-                nt,co,uv=_get_nodes(dimension,entity_tag,true,parametric)
+                nt,co,uv=_get_nodes_locked(model,dimension,Int(entity_tag),true,parametric,
+                    caller;node_index=index)
                 append!(node_tags,nt);append!(coordinates,co);append!(parameters,uv)
             end
             return node_tags,coordinates,parameters
@@ -5240,12 +5457,9 @@ function _get_nodes(dim=-1,tag=-1,include_boundary=false,
             class===nothing && throw(ArgumentError(
                 "$caller: dimension-specific nodes require mesh " *
                 "classification metadata; use dim=-1 for all cached nodes"))
-            for entity_tag in _mesh_classified_entities(class,dimension)
-                group=boundary ?
-                    _mesh_entity_nodes_with_boundary(
-                        class,dimension,entity_tag) :
-                    _mesh_entity_node_positions(
-                        class,(dimension,entity_tag))
+            index=_entity_node_index(class)
+            for entity_tag in _mesh_classified_entities(class,dimension;node_index=index)
+                group=_mesh_entity_node_positions(class,(dimension,entity_tag);node_index=index)
                 nt,co=_mesh_nodes_payload(cached,group)
                 append!(node_tags,nt)
                 append!(coordinates,co)
@@ -5257,7 +5471,7 @@ function _get_nodes(dim=-1,tag=-1,include_boundary=false,
                                      include_boundary=boundary)
             end
         end
-        for (edim,etag,record) in _discrete_mesh_records(model)
+        for (edim,etag,record) in _discrete_mesh_records(model;dim=dimension)
             edim==dimension || continue
             _append_record_nodes!(
                 node_tags,coordinates,parameters,record,parametric;query_dim=dimension)
@@ -5318,13 +5532,15 @@ function _mesh_physical_group_nodes(class::_MeshClassification,model::GeoModel,
     indices=Int[]
     seen_nodes=Set{Int}()
     seen_entities=Set{Tuple{Int,Int32}}()
+    # One row index for the whole closure walk (an entity per visit).
+    node_index=_entity_node_index(class)
     for entity_tag in entities
         queue=Tuple{Int,Int32}[(dimension,Int32(entity_tag))]
         while !isempty(queue)
             key=popfirst!(queue)
             key in seen_entities && continue
             push!(seen_entities,key)
-            for node in _mesh_entity_node_positions(class,key)
+            for node in _mesh_entity_node_positions(class,key;node_index)
                 node in seen_nodes && continue
                 push!(seen_nodes,node)
                 push!(indices,node)
@@ -5953,13 +6169,28 @@ function _get_nodes_by_element_type(element_type,tag=-1,
                 end
                 if block!==nothing
                     _,cells=block
-                    selected=cells[:,_mesh_selected_columns(cells,positions)]
+                    # Read a whole block in place; label the node rows in
+                    # place; adopt the first block's arrays as the result.
+                    selected=positions===nothing ? cells :
+                        cells[:,_mesh_selected_columns(cells,positions)]
                     nt,co=_mesh_nodes_for_cells(query_mesh,selected)
-                    append!(node_tags,_cache_node_tags(_mesh_public_tags(cached),nt))
-                    append!(coordinates,co)
+                    public=_mesh_public_tags(cached)
+                    if public!==nothing
+                        for i in eachindex(nt)
+                            nt[i]=_cache_node_tag(public,Int(nt[i]))
+                        end
+                    end
+                    isempty(node_tags) ? (node_tags=nt) : append!(node_tags,nt)
+                    isempty(coordinates) ? (coordinates=co) : append!(coordinates,co)
                     if parametric
                         class=_cached_classification_locked(cached)
-                        if class!==nothing
+                        if class!==nothing && class.public_tags!==nothing && cached isa MixedMesh
+                            # A tagged cache stores every node's parameters on
+                            # its owner: read them in entry order (what the
+                            # grouped route below returns for such a cache,
+                            # without a lookup table and vector per node).
+                            _mesh_append_stored_parameters!(parameters,class,selected)
+                        elseif class!==nothing
                             # Gmsh packs each repeated node's parameters on its
                             # owning entity — one `u` for Line owners, `(u, v)`
                             # for Plane owners, and nothing for Point or Volume
@@ -6006,6 +6237,19 @@ function _get_nodes_by_element_type(element_type,tag=-1,
         append!(parameters,rparams)
         return node_tags,coordinates,parameters
     end
+end
+
+# Each node's stored parameters on its Curve or Surface owner, in entry order
+# (none for Point and Volume owners), sized once.
+function _mesh_append_stored_parameters!(parameters::Vector{Float64},class,nodes)
+    width(node)=(owner=class.node_entities[node];stored=class.node_parametric[node];
+        owner[1] in (1,2) && stored!==nothing ? min(owner[1],length(stored)) : 0)
+    sizehint!(parameters,length(parameters)+sum(width,nodes;init=0))
+    for node in nodes
+        count=width(node)
+        count==0 || append!(parameters,@view class.node_parametric[node][1:count])
+    end
+    return parameters
 end
 
 # Node-tag lists of record elements of type `msh` on entity `tag` (all records

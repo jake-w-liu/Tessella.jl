@@ -661,9 +661,10 @@ function _mixed_quadratic_entity_nodes!(storage,class)
     catalog=storage[]
     catalog===nothing || return catalog
     catalog=Tuple{Tuple{Int,Int32},Set{Int}}[]
+    node_index=_entity_node_index(class)
     for (entity,_) in class.boundaries
         push!(catalog,(entity,Set(Int.(
-            _mesh_entity_nodes_with_boundary(class,entity[1],entity[2])))))
+            _mesh_entity_nodes_with_boundary(class,entity[1],entity[2];node_index)))))
     end
     sort!(catalog;by=first)
     storage[]=catalog

@@ -204,4 +204,78 @@ end
     end
 end
 
+function grid_squares!(n,h)
+    geo=A.model.geo
+    P=Dict((i,j)=>geo.add_point(i,j,0,h) for i in 0:n for j in 0:n)
+    H=Dict((i,j)=>geo.add_line(P[(i,j)],P[(i+1,j)]) for i in 0:n-1 for j in 0:n)
+    V=Dict((i,j)=>geo.add_line(P[(i,j)],P[(i,j+1)]) for i in 0:n for j in 0:n-1)
+    for i in 0:n-1,j in 0:n-1
+        geo.add_plane_surface([geo.add_curve_loop([H[(i,j)],V[(i+1,j)],-H[(i,j+1)],-V[(i,j)]])])
+    end
+    geo.synchronize()
+    return nothing
+end
+
+# Queries over a dimension, a boundary closure or the whole model answer what
+# the per-entity queries answer, concatenated in entity order, and visit each
+# entity's nodes and cells once: they read node and cell owners in one pass
+# instead of scanning all of them per entity (cost: nodes times entities), and
+# compute the parameters of a surface's boundary nodes in one call.
+@testset "bulk node and element queries visit each entity once" begin
+    try
+        A.finalize();A.initialize();A.option("General.Terminal",0)
+        grid_squares!(3,0.4)
+        A.mesh.generate(2)
+        flat(results)=(reduce(vcat,first.(results)),reduce(vcat,getindex.(results,2)),
+                       reduce(vcat,last.(results)))
+        for dim in 0:2,boundary in (false,true),parametric in (false,true)
+            entities=A.model.get_entities(dim)
+            @test A.mesh.get_nodes(dim,-1,boundary,parametric)==
+                flat([A.mesh.get_nodes(dim,tag,boundary,parametric) for (_,tag) in entities])
+        end
+        nodes,coordinates,_=flat([A.mesh.get_nodes(dim,tag,true,false)
+                                  for (dim,tag) in A.model.get_entities()])
+        @test A.mesh.get_nodes(-1,-1,true,false)[1:2]==(nodes,coordinates)
+        for dim in 1:2
+            expected=Dict{Int32,Tuple{Vector{UInt64},Vector{UInt64}}}()
+            for (_,tag) in A.model.get_entities(dim)
+                for (type,cells,cell_nodes) in zip(A.mesh.get_elements(dim,tag)...)
+                    bucket=get!(()->(UInt64[],UInt64[]),expected,type)
+                    append!(bucket[1],cells);append!(bucket[2],cell_nodes)
+                end
+            end
+            types=sort!(collect(keys(expected)))
+            @test A.mesh.get_elements(dim,-1)==
+                (types,[expected[t][1] for t in types],[expected[t][2] for t in types])
+        end
+        node_tags,_,parameters=A.mesh.get_nodes_by_element_type(2)
+        stored=Float64[]
+        for tag in node_tags
+            _,values,owner,_=A.mesh.get_node(tag)
+            owner in (1,2) && append!(stored,values[1:min(owner,length(values))])
+        end
+        @test parameters==stored
+        if Base.JLOptions().compile_enabled==1
+            # 144 surfaces, 312 curves, ~18k nodes. Before the one-pass
+            # owners these took 19x (Curves) and 220x (every closure) a
+            # getNodes() call, and getNodes(2,-1,true) allocated 45x its
+            # output (a parametrization setup per boundary node).
+            A.finalize();A.initialize();A.option("General.Terminal",0)
+            grid_squares!(12,0.1)
+            A.mesh.generate(2)
+            fastest(f)=(f();minimum(@elapsed(f()) for _ in 1:5))
+            reference=fastest(()->A.mesh.get_nodes())
+            @test fastest(()->A.mesh.get_nodes(1,-1))<=8reference
+            @test fastest(()->A.mesh.get_nodes(-1,-1,true,false))<=60reference
+            payload(result)=sum(sizeof,result)
+            closure=A.mesh.get_nodes(2,-1,true)
+            @test (@allocated A.mesh.get_nodes(2,-1,true))<=20payload(closure)
+            by_type=A.mesh.get_nodes_by_element_type(2)
+            @test (@allocated A.mesh.get_nodes_by_element_type(2))<=3payload(by_type)
+        end
+    finally
+        A.finalize()
+    end
+end
+
 end # module
