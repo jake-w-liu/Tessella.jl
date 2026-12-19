@@ -179,6 +179,27 @@ const OPAQUE_DATA = """
         back = E.read_mixed_msh(ascii)
         @test [section.values for section in back.data_sections] == [[10.0, 20.0, 30.0]]
         @test any(section -> section.name == "ElementData", back.ancillary_sections)
+        # Such a file written by another program: text rows where the binary
+        # header promises a 12-byte record read past "$EndElementData", and
+        # the verbatim fallback swallowed the next ElementData section whole.
+        plain = E.MixedMesh(mesh.coords, mesh.blocks; entity_data = mesh.entity_data)
+        base = joinpath(dir, "base-bin.msh")
+        E.write_mixed_msh(base, plain; version = 4.1, binary = true)
+        header(label) = "\$ElementData\n1\n\"$label\"\n1\n0\n3\n0\n1\n1\n"
+        binary_row(value) = vcat(collect(reinterpret(UInt8, [Int32(1)])),
+                                 collect(reinterpret(UInt8, [value])))
+        good = codeunits(header("good")) |> collect
+        append!(good, binary_row(7.25)); append!(good, codeunits("\n\$EndElementData\n"))
+        swallowing = joinpath(dir, "swallowing.msh")
+        write(swallowing, vcat(read(base), collect(codeunits(header("stale") *
+            "99 5.5\n\$EndElementData\n")), good))
+        @test_throws r"run into \$EndElementData" E.read_mixed_msh(swallowing)
+        twice = joinpath(dir, "two-binary-sections.msh")
+        first = codeunits(header("first")) |> collect
+        append!(first, binary_row(5.5)); append!(first, codeunits("\n\$EndElementData\n"))
+        write(twice, vcat(read(base), first, good))
+        @test [section.values for section in E.read_mixed_msh(twice).data_sections] ==
+              [[5.5], [7.25]]
     end
     # A periodic link, ghost element or partitioned entity whose header claims
     # 2e7 values reserved them all before reading one (305 MiB for a 189-byte

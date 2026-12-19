@@ -4281,11 +4281,37 @@ function _binary_data_header(io,name::AbstractString,lines::Vector{String})
     end
 end
 
+# A binary view section whose rows do not fit their header (text rows in a
+# binary file, a wrong count) can read past its own `$End<name>`: the marker
+# then starts inside the bytes already consumed, or the consumed bytes end in
+# a marker prefix that the stream completes. Scanning on from there for a
+# terminator found the next same-name section's and silently swallowed it.
+function _binary_terminator_overrun(io,buffer::Vector{UInt8},name::AbstractString)
+    marker=codeunits("\$End"*name); n=length(marker); len=length(buffer)
+    linestart(p)=p==1 || buffer[p-1]==UInt8('\n')
+    @inbounds for p in 1:len-n+1
+        linestart(p) && all(i->buffer[p+i-1]==marker[i],1:n) && return true
+    end
+    # The consumed bytes end inside a marker that the stream completes.
+    @inbounds for k in min(n-1,len):-1:1
+        (linestart(len-k+1) && all(i->buffer[len-k+i]==marker[i],1:k)) || continue
+        start=position(io)
+        rest=read(io,n-k)
+        seek(io,start)
+        rest==marker[k+1:n] && return true
+    end
+    return false
+end
+
 # Rebuild a verbatim payload for a view-data section whose binary framing did
 # not hold: the consumed ASCII header lines, the bytes captured so far, and
 # the remainder scanned up to the terminator.
 function _verbatim_binary_rest(io,name::AbstractString,lines::Vector{String},
                                buffer::Vector{UInt8})
+    _binary_terminator_overrun(io,buffer,name) && throw(ArgumentError(
+        "read_mixed_msh: the binary \$$name rows do not match their header " *
+        "and run into \$End$name (text rows in a binary file?); the section " *
+        "cannot be delimited"))
     rest=_capture_binary_section(io,name)
     out=IOBuffer()
     for line in lines
