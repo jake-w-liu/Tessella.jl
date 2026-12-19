@@ -119,4 +119,59 @@ let source=read(joinpath(@__DIR__,"..","fixtures","brep_disjoint_overlap.step"),
                   [(2,t) for t in 1:5] ∪ [(3,t) for t in 1:3])
     end
 end
+
+# A CSG tree or a swept solid in a file was dropped without a word beside a
+# recognized solid (a sphere minus a block came back as the sphere, a box
+# with an extruded disk as the box): explicit blockers, as for several
+# solids. Four nested boxes failed to fill for 10 of their 24 record orders:
+# the nesting reduction deleted pairs from the set it tested against.
+let B=Tessella.BRep
+    function imported(text)
+        path=tempname()*".step"
+        write(path,text)
+        try
+            return import_step(path;fill=false)
+        finally
+            rm(path;force=true)
+        end
+    end
+    csg="""ISO-10303-21;
+        HEADER;
+        ENDSEC;
+        DATA;
+        #1=CARTESIAN_POINT('',(0.,0.,0.));
+        #2=DIRECTION('',(0.,0.,1.));
+        #3=DIRECTION('',(1.,0.,0.));
+        #4=AXIS2_PLACEMENT_3D('',#1,#2,#3);
+        #5=SPHERE('',#4,1.5);
+        #6=BLOCK('',#4,3.,3.,3.);
+        #7=BOOLEAN_RESULT('',.DIFFERENCE.,#5,#6);
+        #8=CSG_SOLID('',#7);
+        ENDSEC;
+        END-ISO-10303-21;
+        """
+    @test_throws ArgumentError imported(csg)
+    @test imported(replace(csg,r"#6=.*\n#7=.*\n#8=.*\n"=>"")) isa Tessella.Mesh
+    box=read(joinpath(@__DIR__,"..","fixtures","brep_occ_box.step"),String)
+    extruded="""#9001=CARTESIAN_POINT('',(20.,0.,0.));
+        #9002=DIRECTION('',(0.,0.,1.));
+        #9003=DIRECTION('',(1.,0.,0.));
+        #9004=AXIS2_PLACEMENT_3D('',#9001,#9002,#9003);
+        #9005=AXIS2_PLACEMENT_2D('',#9006,#9007);
+        #9006=CARTESIAN_POINT('',(0.,0.));
+        #9007=DIRECTION('',(1.,0.));
+        #9008=CIRCLE_PROFILE_DEF(.AREA.,'',#9005,1.);
+        #9009=EXTRUDED_AREA_SOLID('',#9008,#9004,#9002,5.);
+        ENDSEC;"""
+    @test occursin("ENDSEC;",box)
+    @test_throws ArgumentError imported(replace(box,r"ENDSEC;(\s*END-ISO)"=>
+                                                SubstitutionString(extruded*"\\1")))
+    boxes=Dict(h=>B.box_surface(-h,h,-h,h,-h,h) for h in 1:4)
+    perms(v)=length(v)<=1 ? [v] :
+        [vcat(v[i],p) for i in eachindex(v) for p in perms(vcat(v[1:i-1],v[i+1:end]))]
+    @test all(perms([1,2,3,4])) do order
+        records=[(name="box$(h)",surface=boxes[h]) for h in order]
+        B._brep_assembly(records,true,"test") isa Tessella.MixedMesh
+    end
+end
 end

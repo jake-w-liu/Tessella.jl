@@ -51,8 +51,21 @@ struct StepEntity
     args::Vector{Any}
 end
 
+# Whitespace and ISO 10303-21 comments (`/* … */`, allowed wherever
+# whitespace is; never inside a string, which the list parser reads whole).
 @inline function _step_skipws(s, i, last)
-    while i<=last && isspace(s[i]); i=nextind(s,i); end
+    while i<=last
+        if isspace(s[i])
+            i=nextind(s,i)
+        elseif s[i]=='/' && i<last && s[nextind(s,i)]=='*'
+            close=findnext("*/",s,nextind(s,nextind(s,i)))
+            (close===nothing || close[end]>last) &&
+                throw(ArgumentError("import_step: unterminated comment"))
+            i=nextind(s,close[end])
+        else
+            break
+        end
+    end
     return i
 end
 
@@ -282,6 +295,17 @@ function _deref_direction(entities, arg)
     return nothing
 end
 
+# AXIS2_PLACEMENT_3D(name, location, axis, ref_direction) by position:
+# [location, axis, ref_direction], `nothing` where an optional one is `$`.
+# Filtering the references made the ref_direction the axis of a placement
+# that leaves its axis to the default (0,0,1): a torus came in turned 90°.
+function _step_axis2_refs(plc)
+    i=_skip_name(plc.args)
+    slot(k)=(j=i+k;j<=length(plc.args) && plc.args[j] isa Tuple &&
+             plc.args[j][1]===:ref ? plc.args[j] : nothing)
+    return Any[slot(0),slot(1),slot(2)]
+end
+
 function _as_sphere(entities)
     for ent in values(entities)
         ent.kind=="SPHERE" || continue
@@ -381,6 +405,7 @@ function import_step(path::AbstractString; fill::Bool=true)
     occurrences=_step_occurrence_import(entities,fill)
     occurrences===nothing || return occurrences
     roots=_step_solid_roots(entities)
+    _step_reject_unsupported_solids(entities)
     length(roots)>1 && return _brep_assembly(_step_assembly_records(roots,entities),fill,"import_step")
     breps=[ent for ent in sort!(collect(values(entities)); by=e->e.id)
            if ent.kind in _STEP_BREP_SOLID_KINDS]
@@ -423,7 +448,9 @@ function import_step(path::AbstractString; fill::Bool=true)
         fill || return surface
         return _filled(surface,"import_step")
     end
-    tor=_as_torus(entities)
+    # only an unbounded TOROIDAL_SURFACE is a torus solid; one carrying a
+    # face is a trimmed face of a sheet (`_step_solid_roots`)
+    tor=any(r->r.kind=="TOROIDAL_SURFACE",roots) ? _as_torus(entities) : nothing
     if tor!==nothing
         surface=_step_unit_scaled(
             _torus_surface(tor[1],tor[2],tor[3],tor[4],tor[5],"import_step"),primitive_factor)
@@ -769,7 +796,7 @@ function _step_torus_params(entities,surf,caller)
         if plc!==nothing && plc.kind=="AXIS2_PLACEMENT_3D"
             p=_deref_point(entities,_first_ref(plc.args))
             p===nothing || (center=p)
-            refs=[a for a in plc.args if a isa Tuple && a[1]===:ref]
+            refs=_step_axis2_refs(plc)
             if length(refs)>=2
                 d=_deref_direction(entities,refs[2]); d===nothing || (z=d)
             end
@@ -810,7 +837,7 @@ function _step_sphere_params(entities,surf,caller)
         if plc!==nothing && plc.kind=="AXIS2_PLACEMENT_3D"
             p=_deref_point(entities,_first_ref(plc.args))
             p===nothing || (center=p)
-            refs=[a for a in plc.args if a isa Tuple && a[1]===:ref]
+            refs=_step_axis2_refs(plc)
             if length(refs)>=2
                 d=_deref_direction(entities,refs[2]); d===nothing || (z=d)
             end
@@ -854,7 +881,7 @@ function _step_cylinder_params(entities,surf,caller)
         if plc!==nothing && plc.kind=="AXIS2_PLACEMENT_3D"
             p=_deref_point(entities,_first_ref(plc.args))
             p===nothing || (center=p)
-            refs=[a for a in plc.args if a isa Tuple && a[1]===:ref]
+            refs=_step_axis2_refs(plc)
             if length(refs)>=2
                 d=_deref_direction(entities,refs[2]); d===nothing || (z=d)
             end
@@ -942,7 +969,7 @@ function _step_circle_frame(entities,ent,caller)
         if plc!==nothing && plc.kind=="AXIS2_PLACEMENT_3D"
             p=_deref_point(entities,_first_ref(plc.args))
             p===nothing || (center=p)
-            refs=[a for a in plc.args if a isa Tuple && a[1]===:ref]
+            refs=_step_axis2_refs(plc)
             if length(refs)>=2
                 d=_deref_direction(entities,refs[2]); d===nothing || (z=d)
             end
@@ -1117,7 +1144,7 @@ function _step_cylinder_frame(entities,surf,caller)
         if plc!==nothing && plc.kind=="AXIS2_PLACEMENT_3D"
             p=_deref_point(entities,_first_ref(plc.args))
             p===nothing || (center=p)
-            refs=[a for a in plc.args if a isa Tuple && a[1]===:ref]
+            refs=_step_axis2_refs(plc)
             if length(refs)>=2
                 d=_deref_direction(entities,refs[2]); d===nothing || (z=d)
             end
@@ -1150,7 +1177,7 @@ function _step_circle_frame_full(entities,ent,caller)
         if plc!==nothing && plc.kind=="AXIS2_PLACEMENT_3D"
             p=_deref_point(entities,_first_ref(plc.args))
             p===nothing || (center=p)
-            refs=[a for a in plc.args if a isa Tuple && a[1]===:ref]
+            refs=_step_axis2_refs(plc)
             if length(refs)>=2
                 d=_deref_direction(entities,refs[2]); d===nothing || (z=d)
             end
@@ -1183,7 +1210,7 @@ function _step_ellipse_frame_full(entities,ent,caller)
         if plc!==nothing && plc.kind=="AXIS2_PLACEMENT_3D"
             p=_deref_point(entities,_first_ref(plc.args))
             p===nothing || (center=p)
-            refs=[a for a in plc.args if a isa Tuple && a[1]===:ref]
+            refs=_step_axis2_refs(plc)
             if length(refs)>=2
                 d=_deref_direction(entities,refs[2]); d===nothing || (z=d)
             end
@@ -1862,7 +1889,7 @@ function _step_cone_params(entities,surf,caller)
         if plc!==nothing && plc.kind=="AXIS2_PLACEMENT_3D"
             p=_deref_point(entities,_first_ref(plc.args))
             p===nothing || (center=p)
-            refs=[a for a in plc.args if a isa Tuple && a[1]===:ref]
+            refs=_step_axis2_refs(plc)
             if length(refs)>=2
                 d=_deref_direction(entities,refs[2]); d===nothing || (z=d)
             end
@@ -2448,29 +2475,32 @@ function _ear_clip!(tris,ring,nodes,caller)
 end
 
 # convex=true: find a convex ear (emits a triangle); convex=false: find a
-# straight-line vertex safe to remove without emitting.
+# straight-line vertex safe to remove without emitting. A vertex on the
+# ear's closed triangle blocks it, with the exact orientation predicate: a
+# reflex vertex lying on the diagonal (an L-shaped face, whose notch corner
+# lines up with two others) let a triangle cover the notch and fold another
+# one over. Vertices at one of the ear's own corners (a ring touching
+# itself) do not block.
 function _find_ear(W,xs,ys,convex)
     m=length(W)
     for t in 1:m
         ip=W[t==1 ? m : t-1]; ic=W[t]; inx=W[t==m ? 1 : t+1]
-        ax=xs[ip]; ay=ys[ip]; bx=xs[ic]; by=ys[ic]; cx=xs[inx]; cy=ys[inx]
-        cross=(bx-ax)*(cy-ay)-(by-ay)*(cx-ax)
+        a=(xs[ip],ys[ip]); b=(xs[ic],ys[ic]); c=(xs[inx],ys[inx])
+        cross=orient2(a,b,c)
         if convex
             cross>0 || continue
         else
             cross==0 || continue
-            dabx=cx-ax; daby=cy-ay
-            dot=(bx-ax)*dabx+(by-ay)*daby
+            dabx=c[1]-a[1]; daby=c[2]-a[2]
+            dot=(b[1]-a[1])*dabx+(b[2]-a[2])*daby
             (0<=dot<=dabx*dabx+daby*daby) || continue
         end
         inside=false
         for u in W
             (u==ip||u==ic||u==inx) && continue
-            x=xs[u]; y=ys[u]
-            c1=(bx-ax)*(y-ay)-(by-ay)*(x-ax)
-            c2=(cx-bx)*(y-by)-(cy-by)*(x-bx)
-            c3=(ax-cx)*(y-cy)-(ay-cy)*(x-cx)
-            if c1>0 && c2>0 && c3>0
+            q=(xs[u],ys[u])
+            (q==a || q==b || q==c) && continue
+            if orient2(a,b,q)>=0 && orient2(b,c,q)>=0 && orient2(c,a,q)>=0
                 inside=true; break
             end
         end
@@ -2751,6 +2781,14 @@ function import_iges(path::AbstractString; fill::Bool=true)
     isfile(path) || throw(ArgumentError("import_iges: missing file $path"))
     lines=read(path,String)
     types,params,bad,transforms,frame_context=_iges_entity_records(lines;with_frame_context=true)
+    # CSG solids no reader here classifies are explicit blockers: beside a
+    # block, a 154 cylinder or a 180 Boolean tree was dropped without a word
+    unsupported=sort!(unique(t for t in values(types)
+                             if t in (152,154,162,164,168,180)))
+    isempty(unsupported) || throw(ArgumentError(
+        "import_iges: unsupported solid entity type $(first(unsupported)) " *
+        "(152 wedge, 154 cylinder, 162/164 swept solids, 168 ellipsoid and " *
+        "180 Boolean trees are not read)"))
     has_structured=any(type->type in (143,144,160,186,198),values(types))
     primitive_entries=has_structured ? _iges_linked_primitive_entries(types,params,bad) :
                                      _iges_records_with_ids(lines)

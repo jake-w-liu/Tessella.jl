@@ -42,6 +42,21 @@ const _STEP_UNIT_MEASURE_WITH_UNITS=Dict(
     "PLANE_ANGLE_MEASURE_WITH_UNIT"=>"PLANE_ANGLE_UNIT",
     "SOLID_ANGLE_MEASURE_WITH_UNIT"=>"SOLID_ANGLE_UNIT")
 
+# The dimensions a conversion-based unit's NAMED_UNIT states: derived (`*`),
+# or a DIMENSIONAL_EXPONENTS whose seven exponents (length, mass, time,
+# current, temperature, amount, luminous intensity) are the category's —
+# (1,0,…,0) for a length unit, all zero for an angle unit.
+function _step_conversion_dimensions_ok(entities,named_args,kind)
+    named_args==Any[nothing] && return true
+    length(named_args)==1 || return false
+    dims=_deref_entity(entities,named_args[1])
+    (dims!==nothing && dims.kind=="DIMENSIONAL_EXPONENTS" &&
+     length(dims.args)==7 &&
+     all(x->x isa Real && !(x isa Bool),dims.args)) || return false
+    expected=kind=="LENGTH_UNIT" ? (1,0,0,0,0,0,0) : (0,0,0,0,0,0,0)
+    return all(i->dims.args[i]==expected[i],1:7)
+end
+
 function _step_unit_declaration(entities,unit;depth::Int=8)
     depth>0 || throw(ArgumentError("import_step: assembly unit conversion is too deep"))
     unit_parts=_step_relationship_parts(unit)
@@ -54,7 +69,13 @@ function _step_unit_declaration(entities,unit;depth::Int=8)
             part_kinds==union(category,Set(("NAMED_UNIT","CONVERSION_BASED_UNIT"))) ||
             throw(ArgumentError("import_step: assembly supports explicit SI or conversion-based unit contexts only"))
         kind=only(category)
-        isempty(unit_parts[kind].args) && unit_parts["NAMED_UNIT"].args==Any[nothing] ||
+        # NAMED_UNIT's dimensions are derived for an SI unit only: a
+        # conversion-based one states them (`NAMED_UNIT(#dims)`, as CATIA,
+        # SolidWorks and OpenCASCADE write DEGREE and INCH), or leaves them
+        # derived (`*`)
+        isempty(unit_parts[kind].args) &&
+            _step_conversion_dimensions_ok(entities,unit_parts["NAMED_UNIT"].args,
+                                           kind) ||
             throw(ArgumentError("import_step: assembly unit declaration is malformed"))
         args=unit_parts["CONVERSION_BASED_UNIT"].args
         length(args)==2 && args[1] isa AbstractString || throw(ArgumentError(
@@ -115,8 +136,11 @@ function _step_relationship_context(entities,reference)
     dimension=parts["GEOMETRIC_REPRESENTATION_CONTEXT"].args
     length(dimension)==1 && dimension[1] isa Real && !(dimension[1] isa Bool) &&
         dimension[1]==3 || throw(ArgumentError("import_step: assembly context must be three-dimensional"))
+    # one unit per category, the length unit among them: a context may leave
+    # out the angle units it has no use for
     assigned=parts["GLOBAL_UNIT_ASSIGNED_CONTEXT"].args
-    length(assigned)==1 && assigned[1] isa AbstractVector && length(assigned[1])==3 &&
+    length(assigned)==1 && assigned[1] isa AbstractVector &&
+        1<=length(assigned[1])<=3 &&
         allunique(assigned[1]) || throw(ArgumentError("import_step: assembly unit context is truncated"))
     kinds=Set{String}();units=Set{Int}();length_factor=0.0
     witnesses=Dict{String,NamedTuple}()
@@ -131,6 +155,8 @@ function _step_relationship_context(entities,reference)
             name=declaration.name,factor=declaration.factor)
         kind=="LENGTH_UNIT" && (length_factor=declaration.factor)
     end
+    "LENGTH_UNIT" in kinds || throw(ArgumentError(
+        "import_step: assembly unit context declares no length unit"))
     if haskey(parts,"GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT")
         uncertainty=parts["GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT"].args
         length(uncertainty)==1 && uncertainty[1] isa AbstractVector ||
@@ -434,9 +460,12 @@ function _step_relationship_import(entities,fill_solids)
         relationship[3]==(:ref,info.representation.id) &&
             relationship[4]==(:ref,parent_info.representation.id) ||
             throw(ArgumentError("import_step: relationship direction disagrees with parent/child usage"))
-        info.context!=parent_info.context && all(
-            info.unit_witnesses[kind].factor==parent_info.unit_witnesses[kind].factor
-            for kind in ("PLANE_ANGLE_UNIT","SOLID_ANGLE_UNIT")) ||
+        # an angle unit one context leaves out constrains nothing
+        info.context!=parent_info.context && all(begin
+                a=get(info.unit_witnesses,kind,nothing)
+                b=get(parent_info.unit_witnesses,kind,nothing)
+                a===nothing || b===nothing || a.factor==b.factor
+            end for kind in ("PLANE_ANGLE_UNIT","SOLID_ANGLE_UNIT")) ||
             throw(ArgumentError("import_step: assembly needs distinct compatible three-dimensional unit contexts"))
         transform=_step_relationship_entity(entities,transformed[1],"ITEM_DEFINED_TRANSFORMATION")
         length(transform.args)==4 && transform.args[1] isa AbstractString &&
