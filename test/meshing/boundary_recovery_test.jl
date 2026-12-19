@@ -246,3 +246,24 @@ end
     @test size(filled.coords, 2) == length(points)
     @test Set(eachcol(filled.coords)) == Set(collect(p) for p in points)
 end
+
+# recover_boundary and mesh_sized_conforming retried a failed candidate with
+# up to max_seeds seeds, but the predicates break every tie by vertex index:
+# the Delaunay tetrahedralization of the vertices is the same for every seed,
+# which only orders the insertion. A failing surface was rebuilt and gated
+# max_seeds times for the same blocker (a 132-vertex OCC sphere surface took
+# 0.019 s with one seed and 1.6 s with the default 64).
+@testset "a failed recovery candidate is not rebuilt for every seed" begin
+    twist = 0.5
+    points = [(cos(2pi * k / 3 + off), sin(2pi * k / 3 + off), z)
+              for (z, off) in ((0.0, 0.0), (1.0, twist)) for k in 0:2]
+    coords, tris = brt_matrix(points, [(1, 3, 2), (4, 5, 6), (1, 2, 5), (1, 5, 4),
+                                       (2, 3, 6), (2, 6, 5), (3, 1, 4), (3, 4, 6)])
+    prism = Tessella.Mesh(coords; tris=tris)     # Schönhardt: no Steiner-free fill
+    blocker(f) = try f(); nothing catch err; err end
+    err = blocker(() -> Tessella.Mesh3D.recover_boundary(prism; max_seeds=64))
+    @test err isa ErrorException && occursin("after 1 seed ", err.msg)
+    sized(seeds) = blocker(() -> Tessella.Mesh3D.mesh_sized_conforming(prism; hmax=10.0, max_seeds=seeds))
+    @test sized(1) isa ErrorException && sized(32) isa ErrorException
+    @test (@allocated sized(32)) < 2 * (@allocated sized(1))
+end
