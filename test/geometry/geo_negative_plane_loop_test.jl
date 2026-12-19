@@ -176,4 +176,75 @@ end
     @test !first(Tessella.MeshTypes._tri_topology(extra,nothing,fans))
 end
 
+# Summed (b-a)×(c-a) over the triangles a classified projection assigns to
+# one surface: twice the surface's area along the emitted winding's normal.
+function projected_winding(mixed, surface)
+    acc = [0.0, 0.0, 0.0]
+    data = mixed.entity_data
+    for (index, block) in enumerate(mixed.blocks)
+        block isa Tessella.Elements.ElementBlock && block.msh == 2 || continue
+        for cell in axes(block.nodes, 2)
+            Int(data.block_entities[index][cell]) == surface || continue
+            a, b, c = (mixed.coords[:, block.nodes[k, cell]] for k in 1:3)
+            u = b .- a; v = c .- a
+            acc .+= (u[2]*v[3]-u[3]*v[2], u[3]*v[1]-u[1]*v[3], u[1]*v[2]-u[2]*v[1])
+        end
+    end
+    return acc
+end
+
+function projected_volume(source)
+    path = joinpath(mktempdir(), "projected.geo")
+    write(path, source)
+    m = execute_geo(path).model
+    return model_to_mixed(m, mesh_model_volume(m, 1), 3, 1)
+end
+
+const EXPLICIT_CUBE = """
+    Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Point(3)={1,1,0,0.5}; Point(4)={0,1,0,0.5};
+    Point(5)={0,0,1,0.5}; Point(6)={1,0,1,0.5}; Point(7)={1,1,1,0.5}; Point(8)={0,1,1,0.5};
+    Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+    Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+    Line(9)={1,5}; Line(10)={2,6}; Line(11)={3,7}; Line(12)={4,8};
+    Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+    Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+    Curve Loop(3)={1,10,-5,-9}; Plane Surface(3)={3};
+    Curve Loop(4)={2,11,-6,-10}; Plane Surface(4)={4};
+    Curve Loop(5)={3,12,-7,-11}; Plane Surface(5)={5};
+    Curve Loop(6)={4,9,-8,-12}; Plane Surface(6)={6};
+    Surface Loop(1)={1,2,3,4,5,6}; Volume(1)={1};
+    """
+
+# The classified volume projection oriented each plane boundary face from the
+# winding of an anchor triple chosen for its projected area, and never read
+# `Reverse Surface`. Gmsh 4.15.2 (generate(3), summed cross products below)
+# keeps the loop's own winding — an L-shaped face and its extruded copy face
+# +z although the widest triple turns the other way — and reverses a face the
+# model reverses.
+@testset "volume projection winds plane faces by their loop and Reverse" begin
+    expected = Dict(1=>[0,0,2], 2=>[0,0,2], 3=>[0,-2,0], 4=>[2,0,0],
+                    5=>[0,2,0], 6=>[-2,0,0])
+    plain = projected_volume(EXPLICIT_CUBE)
+    for (surface, value) in expected
+        @test projected_winding(plain, surface) ≈ value atol=1e-9
+    end
+    reversed = projected_volume(EXPLICIT_CUBE * "Reverse Surface{1,4};\n")
+    for (surface, value) in expected
+        sign = surface in (1, 4) ? -1 : 1                  # Gmsh 4.15.2
+        @test projected_winding(reversed, surface) ≈ sign .* value atol=1e-9
+    end
+    prism = projected_volume("""
+        Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Point(3)={1,-3,0,0.5};
+        Point(4)={2,-3,0,0.5}; Point(5)={2,1,0,0.5}; Point(6)={0,1,0,0.5};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,5}; Line(5)={5,6}; Line(6)={6,1};
+        Curve Loop(1)={1,2,3,4,5,6}; Plane Surface(1)={1};
+        Extrude {0,0,1} { Surface{1}; }
+        """)
+    for (surface, value) in (1=>[0,0,10], 17=>[0,-2,0], 21=>[-6,0,0],
+                             25=>[0,-2,0], 29=>[8,0,0], 33=>[0,4,0],
+                             37=>[-2,0,0], 38=>[0,0,10])  # Gmsh 4.15.2
+        @test projected_winding(prism, surface) ≈ value atol=1e-9
+    end
+end
+
 end # module

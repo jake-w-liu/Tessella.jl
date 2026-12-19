@@ -6940,12 +6940,25 @@ function _model_projection_boundary_surface_faces!(
         end
         push!(polygons,polygon)
     end
-    anchor2=(anchor[first_axis],anchor[second_axis])
-    second2=(second[first_axis],second[second_axis])
-    third2=(third[first_axis],third[second_axis])
-    target_orientation=orient2(anchor2,second2,third2)
-    target_orientation!=0 || throw(ErrorException(
+    # The face winds like its outer loop, as the generated surface mesh does
+    # (Gmsh 4.15.2 meshes an L-shaped plane +z along its counter-clockwise
+    # loop). An anchor triple taken for its projected area turns against the
+    # loop on a non-convex face, so the signed shoelace area of the projected
+    # outer polygon decides; `Reverse Surface` then flips it, as upstream's
+    # orientMeshGFace applies `reverseMesh` to every face.
+    outer=first(polygons)
+    origin=first(outer)
+    winding=0.0
+    for (index,current) in pairs(outer)
+        following=outer[index==length(outer) ? 1 : index+1]
+        winding+=(current[1]-origin[1])*(following[2]-origin[2])-
+                 (following[1]-origin[1])*(current[2]-origin[2])
+    end
+    (isfinite(winding) && winding!=0) || throw(ErrorException(
         "$caller: Surface[$surface] projection lost its plane orientation"))
+    target_orientation=winding>0 ? 1 : -1
+    get(m.meshing.reverse,(2,surface),false) &&
+        (target_orientation=-target_orientation)
     # Boundary-face ownership is geometric: a face belongs to this surface
     # when every vertex is on the model plane. `orient3` is exact — copied
     # periodic nodes carry ~ulp-level transform noise — so a scale-relative
