@@ -147,4 +147,48 @@ end
         end
     end
 end
+
+# The algorithm-7 size policy on the unit square with a MathEval/MathEvalAniso
+# background (extend 0, no point sizes): `BGM_MeshMetric` clamps only its base
+# size into [MeshSizeMin, MeshSizeMax]. Gmsh 4.15.2 (its BAMG varies by a few
+# cells between runs): tensor h=(0.1,0.5) 70 triangles with and without
+# MeshSizeMin=0.25; MathEval 0.1 about 240 with and without it.
+function policy_square(;scalar=false,hx=0.1,hy=0.5,smin=0.0,factor=1.0,amax=nothing)
+    A.initialize()
+    try
+        for (name,value) in (("General.Terminal",0),("Mesh.Algorithm",7),
+                ("Mesh.MeshSizeFromPoints",0),("Mesh.MeshSizeExtendFromBoundary",0),
+                ("Mesh.MeshSizeMin",smin),("Mesh.MeshSizeFactor",factor))
+            A.option(name,value)
+        end
+        amax===nothing || A.option("Mesh.AnisoMax",amax)
+        A.model.add("metric policy")
+        corners=[A.model.add_point(x,y,0.;meshSize=.5) for (x,y) in
+                 ((0.,0.),(1.,0.),(1.,1.),(0.,1.))]
+        curves=[A.model.add_line(corners[i],corners[mod1(i+1,4)]) for i in 1:4]
+        surface=A.model.add_plane_surface([A.model.add_curve_loop(curves)])
+        field=if scalar
+            f=A.mesh.field.add("MathEval");A.mesh.field.set_string(f,"F","$hx");f
+        else
+            f=A.mesh.field.add("MathEvalAniso")
+            for (name,value) in zip(("M11","M22","M33","M12","M13","M23"),
+                    ("1/$hx^2","1/$hy^2","1","0","0","0"))
+                A.mesh.field.set_string(f,name,value)
+            end
+            f
+        end
+        A.mesh.field.set_as_background_mesh(field)
+        A.mesh.generate(2)
+        _,_,nodes=A.mesh.get_elements(2,surface)
+        lines=[length(only(A.mesh.get_elements(1,curve)[2])) for curve in curves]
+        return length(only(nodes))÷3,lines
+    finally
+        A.finalize()
+    end
+end
+@testset "Algorithm 7 size policy follows BGM_MeshMetric and BAMG" begin
+    # MeshSizeMin bounds the base size only: a field size below it is kept.
+    @test policy_square(smin=0.25)==policy_square()
+    @test policy_square(scalar=true,smin=0.25)==policy_square(scalar=true)
+end
 end

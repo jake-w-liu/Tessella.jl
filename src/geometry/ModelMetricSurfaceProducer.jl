@@ -3183,6 +3183,48 @@ end
 
 metric_at(field::_MetricIsotropicSize,x,y,z)=isotropic_metric(field.size(x,y,z))
 
+# `BGM_MeshMetric`'s isotropic case, the algorithm-7 scalar metric: the base
+# size — CTX::lc clamped into [lcMin, lcMax]; a Surface has no Point or entity
+# size term — intersected with I/L² of the scalar background field (or the
+# `size_field` argument) and the curvature and callback terms, then the lcFactor
+# rescale. Unlike `BGM_MeshSize` (`_ModelAlgorithmBackgroundSize`), lcMin bounds
+# only that base, so a field size below it is kept. Gmsh 4.15.2, unit square,
+# MathEval 0.02 as background: 5,732 BAMG triangles with and without
+# Mesh.MeshSizeMin=0.05, while Frontal-Delaunay drops to 940.
+struct _MetricBackgroundIsotropic{B}
+    background::B # _ModelAlgorithmBackgroundSize (defined after this file)
+end
+
+function (size::_MetricBackgroundIsotropic)(x,y,z)::Float64
+    background=size.background;options=background.options
+    dimension=background.dimension;tag=background.tag
+    base=_model_algorithm_bounded_size(background,GMSH_MAX_SIZE)
+    options.inner_field===nothing && background.field===nothing &&
+        options.callback===nothing && !(dimension==2 && options.from_curvature>0) &&
+        return base
+    value::Float64=if options.inner_field!==nothing
+        _model_field_value(background.query,options.inner_field,
+            Float64(x),Float64(y),Float64(z),dimension,tag)
+    elseif background.field!==nothing
+        size_at(background.field,x,y,z,(dimension,tag))
+    else
+        GMSH_MAX_SIZE
+    end
+    if dimension==2 && options.from_curvature>0
+        parameters=model_parametrization(background.model,2,tag,[x,y,z])
+        curvature=only(model_curvature(background.model,2,tag,parameters))
+        curvature>0 && (value=min(value,2π/curvature/options.from_curvature))
+    end
+    options.callback===nothing || (value=_model_algorithm_callback(
+        options.callback,dimension,tag,x,y,z,value,background.caller))
+    if !(value>0)
+        _model_mesh_error(options,
+            "Wrong mesh element size lc = $value on entity ($dimension,$tag)")
+        return base
+    end
+    return min(value*options.lc_factor,base)
+end
+
 # Upstream `BGM_MeshMetric` applies `CTX::mesh.aniso_max` after the field's
 # own bound and the `lcFactor` rescale — the same terminal clamp
 # `_model_curve_bgm_metric` applies before it hands the integrand to the
@@ -3206,15 +3248,15 @@ field_value(field::_MetricAnisoCapped,x,y,z,entity::Tuple{T,U}) where
         {T<:Integer,U<:Integer}=
     metric_size(metric_at(field,x,y,z,entity))
 
-# Resolve the producer's metric field the way `_ModelAlgorithmBackgroundSize`
-# resolves its scalar: `options.inner_field` is the raw selected background
-# and shadows the `size_field` argument. A tensor selection gets the global
-# size policy applied per direction — the cap at CTX::lc, the [lcMin, lcMax]
-# clamp and lcFactor act on each directional size exactly as they act on the
-# scalar value — while a scalar or absent selection takes the isotropic
-# context metric. A `size_field` tensor arriving without `inner_field` (a
-# direct Model call) is wrapped by the same policy rather than used raw,
-# matching how a scalar `size_field` is treated.
+# Resolve the producer's metric field the way `BGM_MeshMetric` resolves the
+# metric BAMG reads: `options.inner_field` is the raw selected background and
+# shadows the `size_field` argument. The isotropic base — CTX::lc clamped into
+# [lcMin, lcMax] — is intersected with a tensor selection's metric, so it caps
+# every directional size while a size below lcMin is kept (only the base is
+# clamped), and lcFactor rescales the result; a scalar or absent selection
+# takes the same policy's isotropic metric. A `size_field` tensor arriving
+# without `inner_field` (a direct Model call) is wrapped by the same policy
+# rather than used raw, matching how a scalar `size_field` is treated.
 function _metric_surface_algorithm_field(m::GeoModel,tag::Int,options,
         size_field,caller::AbstractString)
     raw=options.inner_field===nothing ? size_field : options.inner_field
@@ -3224,11 +3266,11 @@ function _metric_surface_algorithm_field(m::GeoModel,tag::Int,options,
         lo=min(lc_min,lc_max)
         hi=max(lo,min(lc_max,options.ctx_lc))
         return _MetricAnisoCapped(
-            BoundedSize(raw;size_min=lo,size_max=hi,factor=options.lc_factor),
+            BoundedSize(raw;size_max=hi,factor=options.lc_factor),
             options.aniso_max)
     end
-    return _MetricIsotropicSize(
-        _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller))
+    return _MetricIsotropicSize(_MetricBackgroundIsotropic(
+        _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller)))
 end
 
 # The working model is meshed in place: the producer's lazy boundary grading
