@@ -148,4 +148,60 @@ end
     end
 end
 
+# A generated mesh leaves a record on every entity that mirrors the entity's
+# cached nodes and elements. getNode, getElement and the tag maxima answer a
+# caller-owned record entry first and a published tag from the cache; they
+# must not scan the mirrors (together the whole mesh) on every call: a 4x4
+# grid has 81 such records, and the scans cost about 5 KiB per call there.
+@testset "single-tag lookups beside mirrored records" begin
+    try
+        A.finalize();A.initialize();A.option("General.Terminal",0)
+        geo=A.model.geo;n=4
+        P=Dict((i,j)=>geo.add_point(i,j,0,0.5) for i in 0:n for j in 0:n)
+        H=Dict((i,j)=>geo.add_line(P[(i,j)],P[(i+1,j)]) for i in 0:n-1 for j in 0:n)
+        V=Dict((i,j)=>geo.add_line(P[(i,j)],P[(i,j+1)]) for i in 0:n for j in 0:n-1)
+        for i in 0:n-1,j in 0:n-1
+            geo.add_plane_surface([geo.add_curve_loop([H[(i,j)],V[(i+1,j)],-H[(i,j+1)],-V[(i,j)]])])
+        end
+        geo.synchronize()
+        A.mesh.generate(2)
+        tags,coordinates,_=A.mesh.get_nodes()
+        types,element_tags,element_nodes=A.mesh.get_elements()
+        all_elements=reduce(vcat,element_tags)
+        max_node=A.mesh.get_max_node_tag();max_element=A.mesh.get_max_element_tag()
+        # The element maximum is a high-water mark: generation retires
+        # intermediate tags (Gmsh 4.15.2 reports 642 for these 329 elements).
+        @test max_node==maximum(tags) && max_element>=maximum(all_elements)
+        @test all(A.mesh.get_node(tag)[1]==coordinates[3i-2:3i] for (i,tag) in enumerate(tags))
+        for (type,block,nodes) in zip(types,element_tags,element_nodes)
+            width=length(nodes)÷length(block)
+            @test all(A.mesh.get_element(tag)[1:2]==(type,nodes[width*(i-1)+1:width*i])
+                      for (i,tag) in enumerate(block))
+        end
+        if Base.JLOptions().compile_enabled==1
+            node=tags[end];element=all_elements[end]
+            A.mesh.get_node(node);A.mesh.get_element(element)
+            @test (@allocated A.mesh.get_node(node))<=2048
+            @test (@allocated A.mesh.get_element(element))<=2048
+            @test (@allocated A.mesh.get_max_node_tag())<=2048
+            @test (@allocated A.mesh.get_max_element_tag())<=2048
+        end
+        # Sparse caller tags on a discrete entity, and a caller node added to
+        # a generated surface whose record mirrors the cache.
+        A.model.add_discrete_entity(2,50)
+        A.mesh.add_nodes(2,50,[max_node+10,max_node+20,max_node+30],[5.0,0,0,6,0,0,5,1,0])
+        A.mesh.add_elements_by_type(50,2,[max_element+100],[max_node+10,max_node+20,max_node+30])
+        A.mesh.add_nodes(2,1,[max_node+40],[0.5,0.5,0.0])
+        @test A.mesh.get_node(max_node+20)==([6.0,0,0],Float64[],2,50)
+        @test A.mesh.get_node(max_node+40)==([0.5,0.5,0.0],Float64[],2,1)
+        @test A.mesh.get_element(max_element+100)==
+            (Int32(2),UInt64[max_node+10,max_node+20,max_node+30],2,50)
+        @test A.mesh.get_max_node_tag()==max_node+40
+        @test A.mesh.get_max_element_tag()==max_element+100
+        @test A.mesh.get_node(tags[1])[1]==coordinates[1:3]
+    finally
+        A.finalize()
+    end
+end
+
 end # module

@@ -4856,6 +4856,30 @@ function _discrete_mesh_records(m::GeoModel;include_authoritative=false)
     return sort!(pairs;by=entry->(entry[1],entry[2]))
 end
 
+# The record that `_discrete_mesh_records` lists first among those whose
+# caller-owned entries hold node (`elements=false`) or element tag `tag`, as
+# `(dim, entity_tag, record, position)` with `position` indexing the stored
+# record, or `nothing`. The same answer without building the views: a record
+# on an authority-covered entity mirrors the cache, and its entries with a tag
+# the cache publishes are never its own, so a published tag skips such a
+# record before its tags are scanned. A single-tag lookup then costs the
+# number of records, not the size of the mesh they mirror.
+function _record_entry_owner(m::GeoModel,tag::UInt64;elements::Bool=false)
+    public=_mesh_public_tags(LAST_MESH[])
+    published=public!==nothing &&
+        haskey(elements ? public.element_indices : public.node_indices,tag)
+    best=nothing
+    # Listing order: (dim, tag) ascending, a discrete record before an
+    # attached record of the same entity (the listing sort is stable).
+    for records in (m.discrete,m.meshing.attached),(key,record) in records
+        best!==nothing && (key[1],key[2])>=(best[1],best[2]) && continue
+        published && _cache_covers_record(public,key...) && continue
+        position=findfirst(==(tag),elements ? record.element_tags : record.node_tags)
+        position===nothing || (best=(key[1],key[2],record,position))
+    end
+    return best
+end
+
 # Global node-tag → (record, position) index across every discrete and
 # attached record. Record node tags are globally unique, so connectivity may
 # reference nodes owned by a different (boundary) entity's record.
@@ -5254,10 +5278,9 @@ function _get_node_native_lookup_live(node_tag)
         tag=_mesh_query_uid(node_tag,caller,"node_tag")
         # Discrete and attached records carry caller-assigned tags — check them
         # first so a sparse tag resolves even without a generated mesh.
-        tag32=tag
-        for (edim,etag,record) in _discrete_mesh_records(model)
-            position=findfirst(==(tag32),record.node_tags)
-            position===nothing && continue
+        owned=_record_entry_owner(model,UInt64(tag))
+        if owned!==nothing
+            edim,etag,record,position=owned
             stored=Model._model_mesh_node_parameters(record,position)
             parameters=stored===nothing ? Float64[] : copy(stored)
             return vec(record.node_coords[:,position]),parameters,edim,etag
@@ -5645,10 +5668,9 @@ function _get_element_native_lookup_live(element_tag)
         tag=_mesh_query_uid(element_tag,caller,"element_tag")
         # Discrete/attached element tags are caller-assigned and sparse —
         # resolve them before the dense generated range.
-        tag32=tag
-        for (edim,etag,record) in _discrete_mesh_records(model)
-            position=findfirst(==(tag32),record.element_tags)
-            position===nothing && continue
+        owned=_record_entry_owner(model,UInt64(tag);elements=true)
+        if owned!==nothing
+            edim,etag,record,position=owned
             return record.element_types[position],
                 UInt64.(record.element_nodes[position]),edim,etag
         end
@@ -6213,9 +6235,11 @@ function _get_max_node_tag()
             (cached===nothing ? 0 : nnodes(cached)) : nnodes(overlay)
         table=_mesh_public_tags(cached)
         table===nothing || (maximum_tag=maximum(table.node_tags;init=UInt64(0)))
-        for (_,_,record) in _discrete_mesh_records(model)
-            isempty(record.node_tags) ||
-                (maximum_tag=max(maximum_tag,maximum(record.node_tags)))
+        # Every record entry, not only the caller-owned ones: an entry a
+        # covered record mirrors from the cache is a cache tag, already in the
+        # maximum, so the result is the same without filtering the mirrors.
+        for records in (model.discrete,model.meshing.attached),record in values(records)
+            maximum_tag=max(maximum_tag,maximum(record.node_tags;init=UInt64(0)))
         end
         return max(UInt64(maximum_tag),NODE_TAG_MAX[])
     end
@@ -6230,9 +6254,9 @@ function _get_max_element_tag()
         maximum_tag=total
         table=_mesh_public_tags(cached)
         table===nothing || (maximum_tag=maximum(table.element_tags;init=UInt64(0)))
-        for (_,_,record) in _discrete_mesh_records(model)
-            isempty(record.element_tags) ||
-                (maximum_tag=max(maximum_tag,maximum(record.element_tags)))
+        # As in `_get_max_node_tag`: mirrored entries are cache tags.
+        for records in (model.discrete,model.meshing.attached),record in values(records)
+            maximum_tag=max(maximum_tag,maximum(record.element_tags;init=UInt64(0)))
         end
         return max(UInt64(maximum_tag),ELEMENT_TAG_MAX[])
     end
