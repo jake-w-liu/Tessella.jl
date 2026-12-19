@@ -261,8 +261,16 @@ function _write_complete_line!(result,coordinates,point_count,p,gradient,
     return result
 end
 
+# The dimension selects the tuple shapes below, so it is a type parameter:
+# as a runtime Int it made every per-node tuple a Union and allocated about
+# 6 KB per point for a quadratic tetrahedron.
+_write_complete_simplex!(result,coordinates,point_count,p,gradient,
+                         layout,dimension::Int,caller)=
+    _write_complete_simplex!(result,coordinates,point_count,p,gradient,
+                             layout,Val(dimension),caller)
+
 function _write_complete_simplex!(result,coordinates,point_count,p,gradient,
-                                  layout,dimension::Int,caller)
+                                  layout,::Val{dimension},caller) where {dimension}
     gradients=dimension==2 ?
         ((-1.0,-1.0,0.0),(1.0,0.0,0.0),(0.0,1.0,0.0)) :
         ((-1.0,-1.0,-1.0),(1.0,0.0,0.0),
