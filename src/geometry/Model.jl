@@ -9942,6 +9942,10 @@ end
 # plane through the first two samples and the first later sample not
 # collinear with them. A loop whose leading straight edges span a plane
 # keeps it regardless of off-plane curved samples later in the loop.
+# A sample triple spans the plane when its cross product is longer than
+# `sqrt(Geometry.Tolerance)·lc` — upstream's absolute bound in the model's
+# characteristic length (GFace.cpp, `computeMeanPlane`), which does not
+# depend on where the model sits.
 # Returns `(anchor, normal)` with an unnormalized `normal`, or `nothing`
 # when every sample triple is collinear (a degenerate ribbon cannot
 # declare a plane).
@@ -9959,15 +9963,16 @@ function _transfinite_declared_plane(m::GeoModel,signed_curves,
     anchor=samples[1]
     u=(samples[2][1]-anchor[1],samples[2][2]-anchor[2],
        samples[2][3]-anchor[3])
-    scale=max(1.0,maximum(p->maximum(abs,p),samples))
-    threshold=1e-9*scale*scale
+    # `Geometry.Tolerance` keeps its 1e-8 default on the model path, as the
+    # model's curve options do (`_model_default_mesh1d_options`).
+    threshold=sqrt(1e-8)*_model_lc(m)
     for i in 3:length(samples)
         v=(samples[i][1]-anchor[1],samples[i][2]-anchor[2],
            samples[i][3]-anchor[3])
         normal=(u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],
                 u[1]*v[2]-u[2]*v[1])
-        norm2=normal[1]^2+normal[2]^2+normal[3]^2
-        (isfinite(norm2)&&norm2>threshold^2) && return (anchor,normal)
+        norm=sqrt(normal[1]^2+normal[2]^2+normal[3]^2)
+        (isfinite(norm)&&norm>threshold) && return (anchor,normal)
     end
     return nothing
 end
