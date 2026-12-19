@@ -185,3 +185,6 @@ end
     @test element_types==Int32[4]
     @test length(element_tags[1])>0
 end
+
+# Later suite files run CLI session commands, which refuse an open session.
+Tessella.API.CURRENT[] === nothing || Tessella.API.finalize()
