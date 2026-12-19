@@ -10692,7 +10692,10 @@ function _geo_mesh_context_fields(m::GeoModel,
         pt(em,i)=(em.coords[1,i],em.coords[2,i],em.coords[3,i])
         for (dim,tags) in ((0,config.points),(1,config.curves))
             for tag in tags
-                mesh=entities(dim,string(tag))
+                # Distance fields sample curves lazily; a wall is the
+                # curve's discretization: its mesh nodes, else the chord.
+                mesh=dim==1 ? _geo_boundary_layer_curve_mesh(m,tag) :
+                     entities(dim,string(tag))
                 mesh===nothing && throw(ArgumentError(
                     "build_geo_size_field: Field[$(spec.tag)] references " *
                     "unknown entity ($dim,$tag)"))
@@ -10724,6 +10727,26 @@ function _geo_mesh_context_fields(m::GeoModel,
     throw(ArgumentError(
         "build_geo_size_field: Field[$(spec.tag)] kind $(spec.kind) " *
         "requires model context that is not available to .geo meshing"))
+end
+
+# A BoundaryLayer wall curve as upstream's `FieldManager::BoundaryLayer`
+# sees it: the curve's mesh vertices once meshed, else its two endpoints
+# joined by one segment. `nothing` for an unknown curve.
+function _geo_boundary_layer_curve_mesh(m::GeoModel,tag::Integer)
+    haskey(m.curves,tag) || return nothing
+    params=get(m.curve_params,tag,nothing)
+    if params!==nothing
+        coords=Matrix{Float64}(undef,3,length(params))
+        for (i,u) in enumerate(params)
+            p=Model._model_curve_part_point(m,tag,Float64(u),"execute_geo")
+            coords[1,i],coords[2,i],coords[3,i]=p
+        end
+        return Mesh(coords)
+    end
+    a,b=m.curves[tag]
+    (haskey(m.points,a) && haskey(m.points,b)) || return nothing
+    coords=hcat(collect(Float64.(m.points[a])),collect(Float64.(m.points[b])))
+    return Mesh(coords;segs=reshape(Int32[1;2],2,1))
 end
 
 # The exec-time background field — `BGM_MeshSize` consumes the raw field
