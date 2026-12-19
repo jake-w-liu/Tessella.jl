@@ -755,6 +755,15 @@ function _model_surface_cells_aligned(actual::MixedMesh,constructor::MixedMesh)
     return true
 end
 
+# Whether Surface receipt `constructor` is bound to `actual`, its Surface's
+# product: the same node UIDs with the same coordinates, owners and
+# parameters, and the same cell UIDs with the same family, owner, physical tag
+# and support (sorted node UIDs). Winding is not compared. A reversed cell
+# (`reverse_elements`, `reverse`) keeps its UID, support and place in the
+# receipt, as Gmsh's reverseElements reverses the MElement in place in its
+# face vector, and the hybrid Volume input reads each cell's winding from the
+# actual mesh: a reversed recombined box Face meshes as Gmsh meshes it.
+# Throws an ArgumentError naming the first difference.
 function _model_surface_constructor_binding(actual::MixedMesh,constructor::MixedMesh,
                                              caller::AbstractString)
     actual=_model_mesh_first_order_skeleton(actual,caller)
@@ -817,9 +826,9 @@ function _model_surface_constructor_binding(actual::MixedMesh,constructor::Mixed
     return nothing
 end
 
-# A receipt binds its producer's node and cell order, and the cells' winding,
-# to the actual product through node and cell UIDs; the coordinates and
-# parameters it holds are those of its nodes when it was made. An edit that
+# A receipt binds its producer's node and cell order to the actual product
+# through node and cell UIDs, and holds the producer's winding; the coordinates
+# and parameters it holds are those of its nodes when it was made. An edit that
 # moves nodes and keeps every identity (API `set_node`, like Gmsh's setNode on
 # the MVertex its GFace vectors hold) leaves that binding as it was: the
 # receipt follows its nodes, as `set_point_coordinates!` and a GEO coordinate

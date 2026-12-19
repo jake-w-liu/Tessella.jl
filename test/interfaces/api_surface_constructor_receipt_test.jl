@@ -317,4 +317,42 @@ end
     end
 end
 
+# Reversing Surface cells changes their winding and nothing else, as Gmsh's
+# reverseElements reverses each MElement in place in its face vector. The
+# receipts stay bound (a binding compares cell supports), and the hybrid
+# Volume reads each Quad's winding from the actual mesh. Gmsh 4.15.2 meshes
+# the reversed recombined boxes: 1695 tetrahedra with one reversed Quad of
+# Surface 1, 1686 with all of Surface 1 reversed, 268 Pyramids in both.
+@testset "reversed recombined Surface cells keep their receipts and mesh the Volume" begin
+    api=Tessella.API
+    try
+        for whole in (false,true)
+            api.initialize()
+            api.model.occ.add_box(0,0,0,1,1,1)
+            api.model.occ.synchronize()
+            api.option("Mesh.MeshSizeMax",0.3)
+            api.option("Mesh.RecombineAll",1)
+            api.mesh.generate(2)
+            before=copy(api.CURRENT[].meshing.mesh_authority.surface_constructor_inputs)
+            _,tags,_=api.mesh.get_elements(2,1)
+            whole ? api.mesh.reverse([(2,1)]) : api.mesh.reverse_elements([tags[1][1]])
+            after=api.CURRENT[].meshing.mesh_authority.surface_constructor_inputs
+            @test length(before)==6 && keys(after)==keys(before) &&
+                all(owner->after[owner]===before[owner],keys(before))
+            types,cells,_=api.mesh.get_elements(2)
+            quads=sum(length(list) for (type,list) in zip(types,cells) if type==3;init=0)
+            api.mesh.generate(3)
+            types,cells,_=api.mesh.get_elements(3)
+            result=Dict(Int(type)=>length(list) for (type,list) in zip(types,cells))
+            @test keys(result)==Set([4,7]) && result[7]==quads>0
+            if Sys.iswindows() && Sys.ARCH===:x86_64
+                @test result==Dict(4=>whole ? 1686 : 1695,7=>268)
+            end
+            @test Tessella.validate(api.mesh.get()).ok
+        end
+    finally
+        api.finalize()
+    end
+end
+
 end

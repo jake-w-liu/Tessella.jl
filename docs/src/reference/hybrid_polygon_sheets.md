@@ -29,6 +29,13 @@ linear cell labels before binding Volume inputs while preserving owner-bound
 cyclic incidence. The public renumber pass can change labels according to
 physical-group priority while preserving cells, owners and coordinates.
 
-Reversing one retained Tri through the public mutation API invalidates the
-owned Surface constructor. The subsequent Volume request rejects at that
-ownership guard and leaves the retained public mesh unchanged.
+Reversing a retained Tri through the public mutation API keeps the owned
+Surface constructor. The cell keeps its UID, support and place in the
+constructor order, as Gmsh's `reverseElements` reverses the element in place
+in its face vector; the Volume reads each Tri's winding from the actual mesh.
+Reversing one Tri makes two sheet Tris traverse their shared edge in the same
+direction, so the subsequent Volume request rejects at the admission above
+("incoherent or nonmanifold actual triangle edges") and leaves the retained
+public mesh unchanged. Gmsh 4.15.2 meshes that Region and reorients the sheet
+afterwards. Reversing every Tri of the sheet keeps it coherent, and the Volume
+is meshed as without the reversal.
