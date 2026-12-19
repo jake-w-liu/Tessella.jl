@@ -1109,8 +1109,66 @@ function optimize_flips!(T::Triangulation3; passes::Integer=4, tol::Real=1e-9)
     return nflips
 end
 
+# The live cells (ghost cells included) incident to vertex `u`, left in
+# `T.stack` (insertion scratch, idle while cells are flipped): a walk across
+# the faces through `u` from the cell `T.vtet[u]`, which every `_newtet!`
+# refreshes (a flip remakes cells on each vertex of the cells it removes).
+# Returns `false`, leaving the caller to scan every cell, when that cell is
+# dead or no longer holds `u`. The three queries below scanned every cell,
+# which made each `optimize_flips!` pass quadratic in the mesh size.
+function _vertex_star3!(T::Triangulation3, u::Integer)
+    star = T.stack
+    empty!(star)
+    1 <= u <= length(T.vtet) || return false
+    s = @inbounds T.vtet[u]
+    (1 <= s <= length(T.alive) && @inbounds(T.alive[s])) || return false
+    (_vert(T,s,1) == u || _vert(T,s,2) == u || _vert(T,s,3) == u ||
+     _vert(T,s,4) == u) || return false
+    push!(star, s)
+    seen = nothing
+    head = 1
+    @inbounds while head <= length(star)
+        t = star[head]; head += 1
+        for k in 1:4
+            _vert(T,t,k) == u && continue
+            nb = _nbr(T,t,k)
+            nb == 0 && continue
+            if seen === nothing
+                nb in star && continue
+                length(star) >= 64 && (seen = Set{Int32}(star))
+            else
+                nb in seen && continue
+            end
+            push!(star, nb)
+            seen === nothing || push!(seen, nb)
+        end
+    end
+    return true
+end
+
+@inline _holds3(T::Triangulation3, t, w) =
+    _vert(T,t,1) == w || _vert(T,t,2) == w || _vert(T,t,3) == w || _vert(T,t,4) == w
+
+# The live real cells holding every vertex in `others` besides `u`, in
+# increasing cell order (the order of a scan over all cells).
+function _star_cells3(T::Triangulation3, u, others::Tuple)
+    _vertex_star3!(T, u) || return nothing
+    out = Int32[]
+    @inbounds for t in T.stack
+        (T.alive[t] && !_is_ghost_tet(T,t)) || continue
+        all(w -> _holds3(T, t, w), others) && push!(out, t)
+    end
+    return sort!(out)
+end
+
 # does any live ghost tet contain both edge endpoints (⇒ boundary edge)?
 function _ghost_touches_edge(T::Triangulation3, u, v)
+    if _vertex_star3!(T, u)
+        @inbounds for t in T.stack
+            T.alive[t] && _is_ghost_tet(T,t) && _holds3(T, t, v) && return true
+        end
+        return false
+    end
     @inbounds for t in eachindex(T.alive)
         (T.alive[t] && _is_ghost_tet(T,t)) || continue
         hu=false; hv=false
@@ -1124,6 +1182,8 @@ end
 
 # the (≤2) live real tets that contain all of a,b,c as vertices
 function _face_tets(T::Triangulation3, a, b, c)
+    local_cells = _star_cells3(T, a, (b, c))
+    local_cells === nothing || return local_cells
     out = Int32[]
     @inbounds for t in eachindex(T.alive)
         (T.alive[t] && !_is_ghost_tet(T,t)) || continue
@@ -1145,6 +1205,8 @@ function tets_around_edge(T::Triangulation3, u::Integer, v::Integer)
     (1 <= u <= T.nreal && 1 <= v <= T.nreal) ||
         throw(ArgumentError("tets_around_edge: endpoints ($u,$v) must lie in 1:$(T.nreal)"))
     u != v || throw(ArgumentError("tets_around_edge: endpoints must be distinct"))
+    local_cells = _star_cells3(T, u, (v,))
+    local_cells === nothing || return local_cells
     out = Int32[]
     @inbounds for t in eachindex(T.alive)
         (T.alive[t] && !_is_ghost_tet(T,t)) || continue
