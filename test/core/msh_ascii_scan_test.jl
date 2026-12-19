@@ -110,4 +110,118 @@ end
     end
 end
 
+# An $ElementData section naming an unknown element is kept verbatim. Its
+# ASCII rows used to be written into binary output, where every reader takes
+# them for binary records: Tessella's reread then failed ("unterminated
+# section") and Gmsh built a garbage view.
+const OPAQUE_DATA = """
+\$MeshFormat
+4.1 0 8
+\$EndMeshFormat
+\$Entities
+0 0 1 0
+1 0 0 0 1 1 0 0 0
+\$EndEntities
+\$Nodes
+1 3 1 3
+2 1 0 3
+1
+2
+3
+0 0 0
+1 0 0
+0 1 0
+\$EndNodes
+\$Elements
+1 1 1 1
+2 1 2 1
+1 1 2 3
+\$EndElements
+\$ElementData
+1
+"stale"
+1
+0
+3
+0
+1
+1
+99 5.5
+\$EndElementData
+\$NodeData
+1
+"good"
+1
+0
+3
+0
+1
+3
+1 10
+2 20
+3 30
+\$EndNodeData
+"""
+
+@testset "Opaque ASCII view data and MSH4 P0 prisms are not written where readers fail" begin
+    mktempdir() do dir
+        source = joinpath(dir, "opaque.msh")
+        write(source, OPAQUE_DATA)
+        mesh = E.read_mixed_msh(source)
+        @test any(section -> section.name == "ElementData" && !section.binary,
+                  mesh.ancillary_sections)
+        for version in (2.2, 4.1)
+            @test_throws ArgumentError E.write_mixed_msh(
+                joinpath(dir, "out$version.msh"), mesh; version = version, binary = true)
+        end
+        ascii = joinpath(dir, "ascii.msh")
+        E.write_mixed_msh(ascii, mesh; version = 4.1, binary = false)
+        back = E.read_mixed_msh(ascii)
+        @test [section.values for section in back.data_sections] == [[10.0, 20.0, 30.0]]
+        @test any(section -> section.name == "ElementData", back.ancillary_sections)
+    end
+    # A periodic link, ghost element or partitioned entity whose header claims
+    # 2e7 values reserved them all before reading one (305 MiB for a 189-byte
+    # file); storage now grows with the values actually present.
+    claim = 20_000_000
+    hostile = Dict(
+        "periodic41" => "\$MeshFormat\n4.1 0 8\n\$EndMeshFormat\n\$Entities\n2 0 0 0\n" *
+            "1 0 0 0 0\n2 1 0 0 0\n\$EndEntities\n\$Nodes\n2 2 1 2\n0 1 0 1\n1\n0 0 0\n" *
+            "0 2 0 1\n2\n1 0 0\n\$EndNodes\n\$Periodic\n1\n0 2 1\n0\n$claim\n2 1\n\$EndPeriodic\n",
+        "periodic22" => "\$MeshFormat\n2.2 0 8\n\$EndMeshFormat\n\$Nodes\n2\n1 0 0 0\n2 1 0 0\n" *
+            "\$EndNodes\n\$Elements\n2\n1 15 2 0 1 1\n2 15 2 0 2 2\n\$EndElements\n" *
+            "\$Periodic\n1\n0 2 1\n$claim\n2 1\n\$EndPeriodic\n",
+        "ghosts" => "\$MeshFormat\n4.1 0 8\n\$EndMeshFormat\n\$Entities\n1 0 0 0\n1 0 0 0 0\n" *
+            "\$EndEntities\n\$Nodes\n1 1 1 1\n0 1 0 1\n1\n0 0 0\n\$EndNodes\n\$Elements\n1 1 1 1\n" *
+            "0 1 15 1\n1 1\n\$EndElements\n\$GhostElements\n1\n1 1 $claim 2\n\$EndGhostElements\n")
+    mktempdir() do dir
+        for (name, text) in hostile
+            path = joinpath(dir, name * ".msh"); write(path, text)
+            @test_throws ArgumentError E.read_mixed_msh(path)
+            if Base.JLOptions().compile_enabled != 3
+                bytes = @allocated try E.read_mixed_msh(path) catch end
+                @test bytes < 16 * 2^20
+            end
+        end
+    end
+    # Gmsh's MSH 2.2 Mesh.SaveParametric=1 output: named, not "$Elements
+    # appeared before $Nodes".
+    mktempdir() do dir
+        path = joinpath(dir, "parametric22.msh")
+        write(path, "\$MeshFormat\n2.2 0 8\n\$EndMeshFormat\n\$ParametricNodes\n3\n" *
+                    "1 0 0 0 0 1\n2 1 0 0 0 2\n3 0 1 0 2 1 0.0 1.0\n\$EndParametricNodes\n" *
+                    "\$Elements\n1\n1 2 2 0 1 1 2 3\n\$EndElements\n")
+        @test_throws r"ParametricNodes" E.read_mixed_msh(path)
+    end
+    # Gmsh 4.15.2 opens an MSH4 file with a P0 prism (type 89), then crashes
+    # on getElements and on a resave (access violation).
+    prism = E.MixedMesh([0.0 0.0 0.0]', [E.ElementBlock(89, reshape(Int32[1], 1, 1), Int32[1])])
+    mktempdir() do dir
+        @test_throws ArgumentError E.write_mixed_msh(joinpath(dir, "p.msh"), prism; version = 4.1)
+        path = joinpath(dir, "q.msh")
+        E.write_mixed_msh(path, prism; version = 4.1, gmsh_compatible = false)
+        @test only(E.read_mixed_msh(path).blocks).msh == 89
+    end
+end
+
 end # module
