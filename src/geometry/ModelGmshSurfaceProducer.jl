@@ -1209,6 +1209,9 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
             product.node_high_water,product.element_tags,product.element_high_water,
             product.birth_rows)
     end
+    # Whether the published coordinates are `physical` rather than a lift of
+    # each row's UV.
+    world_rows=quad_input!==nothing && quad_input.admitted
     if _allow_recombine && _model_surface_recombined(m,tag)
         recombine_algorithm=m.meshing.recombine_algo
         recombine_algorithm in (0,1,2,3,4) || throw(ArgumentError(
@@ -1217,11 +1220,13 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
         if recombine_algorithm==4
             product,physical=_gmsh_native_surface_bipartite(m,tag,product,physical,caller)
         elseif quad_input===nothing
-            product=_gmsh_native_surface_recombine(m,tag,product,physical,protected,frame,caller)
             # Recombination deletes and relocates rows (two-quad and diamond
-            # removal, RelocateVertices): the orientation and a periodic
-            # master's constructor below read the recombined product's rows.
-            physical=_gmsh_native_surface_world_rows(product,source,frame)
+            # removal, RelocateVertices): the orientation, a periodic master's
+            # constructor and the published coordinates below read the
+            # recombined rows' own world positions.
+            product,physical=_gmsh_native_surface_recombine(m,tag,product,physical,
+                protected,frame,caller)
+            world_rows=true
         elseif quad_input.admitted
             product,physical=_gmsh_native_surface_fullquad(m,tag,product,physical,protected,
                 frame,quad_input,caller;reverse_initial=trace===nothing)
@@ -1271,7 +1276,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
     for row in axes(mesh.coords,2)
         original=get(source.positions,product.node_tags[row],0)
         mesh.coords[:,row].=original>0 ? source.world[original] :
-            quad_input!==nothing && quad_input.admitted ? physical[:,row] :
+            world_rows ? physical[:,row] :
             _surface_metric_lift(frame,mesh.coords[1,row],mesh.coords[2,row])
     end
     diagnostic=_model_validate_surface(m,tag,mesh,product.node_owners)

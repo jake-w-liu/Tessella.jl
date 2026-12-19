@@ -178,6 +178,39 @@ end
     end
 end
 
+# A rejected diamond collapse restores both MVertex positions but leaves the
+# second endpoint's v in the first one's parameter (meshGFaceOptimize.cpp).
+# With no relocation after it (Mesh.Smoothing=0) Gmsh 4.15.2 keeps the node's
+# xyz and only its parameter moves: OCC rectangle 3 x 1, MeshSizeMax 0.2,
+# RecombineAll, nodes 74 and 77 (103 quads, 82 face nodes). Tessella lifted
+# the moved parameter instead and published (1.587458,0.499349,0) for node 74.
+@testset "rejected diamond collapse keeps the node where Gmsh keeps it" begin
+    call(A.initialize)
+    try
+        call(A.option,"General.Terminal",0)
+        call(A.model.occ.add_rectangle,0,0,0,3,1);call(A.model.occ.synchronize)
+        call(A.option,"Mesh.MeshSizeMax",0.2);call(A.option,"Mesh.Smoothing",0)
+        call(A.option,"Mesh.RecombineAll",1)
+        call(A.mesh.generate,2)
+        types,tags,_=call(A.mesh.get_elements,2,1)
+        @test types==[3] && length(only(tags))==103
+        nodes,_,_=call(A.mesh.get_nodes,2,1)
+        @test length(nodes)==82
+        for (uid,xyz,uv) in ((74,(1.5874579933433812,0.5003829086102161),
+                              (0.08745799334338114,-0.000651185327561964)),
+                             (77,(1.774924989675744,0.4976253247761414),
+                              (0.2749249896757441,-0.0003064873483026413)))
+            position,parameter,_,_=call(A.mesh.get_node,uid)
+            @test isapprox(position[1],xyz[1];atol=1e-12) &&
+                  isapprox(position[2],xyz[2];atol=1e-12) && position[3]==0
+            @test isapprox(parameter[1],uv[1];atol=1e-12) &&
+                  isapprox(parameter[2],uv[2];atol=1e-12)
+        end
+    finally
+        call(A.finalize)
+    end
+end
+
 # meshGenerator's recovered MTriangles wind clockwise in UV and are the cells
 # `recombineIntoQuads` pairs, while the initial-only constructor stores its
 # PolyMesh cells counterclockwise: pairing those formed the right quad with
