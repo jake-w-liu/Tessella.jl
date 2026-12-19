@@ -141,17 +141,20 @@ end
             @test reread_curve.affine==mapping.affine
             @test reread.physical_names==projected.physical_names
             if version==2.2
-                @test reread.entity_data===nothing
+                # Gmsh 4.15.2 writes one legacy record per membership (28 for
+                # the 14 triangles). The reader merges each cell's records
+                # again: the triangles come back once, their entity carrying
+                # both memberships as the MSH 4.1 representation does.
+                @test reread.entity_data!==nothing
                 @test reread.elementary_entities!==nothing
-                # Gmsh 4.15.2 writes one legacy record per membership.
-                # Check all 14 pairs and the exact duplicate diagnostics.
                 tri=only(findall(block->block.msh==2,reread.blocks))
-                @test reread.blocks[tri].tags==repeat(Int32[13,14],14)
-                @test reread.blocks[tri].nodes==repeat(projected.blocks[3].nodes;inner=(1,2))
-                @test reread.elementary_entities[tri]==fill(Int32(1),28)
-                @test validate(reread).messages==
-                      ["duplicate type 2 cell at block $tri cell $j" for j in 2:2:28]
-                @test validate(reread;reject_duplicate_cells=false).ok
+                @test reread.blocks[tri].tags==fill(Int32(13),14)
+                @test reread.blocks[tri].nodes==projected.blocks[3].nodes
+                @test reread.elementary_entities[tri]==fill(Int32(1),14)
+                @test reread.entity_data.entities[(2,1)].physical_tags==Int32[13,14]
+                @test Set(reread.entity_data.entities[(2,1)].physical_tags)==
+                      Set(data.entities[(2,1)].physical_tags)
+                @test validate(reread).ok
 
                 # Preserved numbering keeps exactly one record per cell.
                 @test write_mixed_msh(path,projected;version=version,
@@ -173,8 +176,10 @@ end
         end
     end
     @test all(length(crcs)==1 for crcs in values(format_crcs))
+    # The 2.2 reread merges the per-membership copies (entity metadata, first
+    # copies' element numbers), so it hashes differently from the source.
     @test only(format_crcs[2.2])==
-          "18513c7b3e921b0d01fccc740b920b2e01337954d2e9ce839bda2d894d6a6974"
+          "aa347b87a9f27addf74bafd45f9b68ca5097c7d8203db3c4d7bd12e2bb92f5e4"
     @test only(format_crcs[4.1])==projected_crc.sha
 
     owned_crc=mixed_crc(projected)
