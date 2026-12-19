@@ -6939,6 +6939,12 @@ classified (ray-cast, orientation-independent). Returns the interior tet [`Mesh`
 or THROWS an explicit blocker naming the first unrecovered input facet (never a
 silently non-conforming mesh).
 
+The candidate is the Delaunay tetrahedralization of the exact vertices, which is
+unique: the predicates break every tie symbolically by vertex index, and the seed
+only orders the insertion. A candidate that fails the gate is therefore not
+rebuilt with another seed; `rng_seed`, `rng_seed + 1`, … up to `max_seeds` seeds
+are used only while the construction itself fails.
+
 `steiner=true` enables a **Steiner-point fallback** for genuinely non-tetrahedral-
 izable but STAR-SHAPED inputs (e.g. the Schönhardt polyhedron): when Delaunay
 recovery cannot conform, fan-tetrahedralize from an interior kernel point (one
@@ -6962,8 +6968,10 @@ function recover_boundary(surface::Mesh; rng_seed::Integer=1, max_seeds::Integer
     S = _rb_crease_segments(regions)
     lastreason = "no seed produced a conforming valid mesh"
     lastnrec = 0
+    attempts = 0
     for k in 0:nseeds-1
         seed = base + k
+        attempts += 1
         try
             T = delaunay3d(copy(Px),copy(Py),copy(Pz); perturb=false, rng_seed=seed)
             keep = _classify_by_centroid(T, surface)
@@ -6975,6 +6983,12 @@ function recover_boundary(surface::Mesh; rng_seed::Integer=1, max_seeds::Integer
                 ok && return m
                 nrec >= lastnrec && (lastnrec = nrec; lastreason = reason)
             end
+            # The predicates break every tie symbolically by vertex index, so
+            # this is the unique Delaunay tetrahedralization of the vertices:
+            # a seed only reorders the insertion, and every later seed would
+            # rebuild these cells and fail the same gate. Only an internal
+            # failure moves on to the next seed.
+            break
         catch err
             err isa InterruptException && rethrow()
             (err isa ArgumentError || err isa ErrorException) || rethrow()
@@ -6991,7 +7005,7 @@ function recover_boundary(surface::Mesh; rng_seed::Integer=1, max_seeds::Integer
             return fm
         end
     end
-    throw(ErrorException("recover_boundary: recovery FAILED after $nseeds seeds " *
+    throw(ErrorException("recover_boundary: recovery FAILED after $attempts seed$(attempts == 1 ? "" : "s") " *
         "($(lastnrec)/$(length(facets)) facets recovered)" *
         (steiner ? " and the Steiner fan fallback did not apply (input not star-shaped from a simple kernel point)" : "") *
         ". First blocker: $lastreason" *
@@ -7552,6 +7566,11 @@ Robust for well-conditioned curved domains (spheres, generic surfaces). For
 the lattice can break validity — the gate then **throws an explicit blocker**
 rather than return an invalid mesh (never silent). For axis-aligned box assemblies
 prefer [`mesh_box_regions`](@ref) (uniform `maxedge ≤ hmax`, exact).
+
+The Delaunay tetrahedralization of the points is unique (the predicates break
+every tie symbolically by vertex index); `rng_seed` only orders the insertion and
+another seed cannot change the result, so `max_seeds` is validated but one
+tetrahedralization is built.
 """
 function mesh_sized_conforming(surface::Mesh; hmax::Real, inset::Real=hmax,
                                rng_seed::Integer=1, max_seeds::Integer=32)
@@ -7594,20 +7613,21 @@ function mesh_sized_conforming(surface::Mesh; hmax::Real, inset::Real=hmax,
         push!(Ix,px); push!(Iy,py); push!(Iz,pz)
     end
     lastreason="no seed produced a conforming valid sized mesh"; lastnrec=0
-    for kk in 0:nseeds-1
-        seed=base+kk
-        T=delaunay3d(vcat(Px,Ix), vcat(Py,Iy), vcat(Pz,Iz); perturb=false, rng_seed=seed)
-        keep=_classify_by_centroid(T,surface)
-        for drop in (false,true)
-            k2 = drop ? _rb_drop_flats(T,keep) : keep
-            any(k2) || continue
-            m=to_mesh3(T; keep=k2)
-            ok,nrec,reason=_rb_gate(surface,m,regions,S,Px,Py,Pz,facets)
-            ok && return m
-            nrec>=lastnrec && (lastnrec=nrec; lastreason=reason)
-        end
+    # The predicates break every tie symbolically by vertex index, so this is
+    # the unique Delaunay tetrahedralization of the points: a seed only
+    # reorders the insertion, and each further seed rebuilt the same cells and
+    # failed the same gate.
+    T=delaunay3d(vcat(Px,Ix), vcat(Py,Iy), vcat(Pz,Iz); perturb=false, rng_seed=base)
+    keep=_classify_by_centroid(T,surface)
+    for drop in (false,true)
+        k2 = drop ? _rb_drop_flats(T,keep) : keep
+        any(k2) || continue
+        m=to_mesh3(T; keep=k2)
+        ok,nrec,reason=_rb_gate(surface,m,regions,S,Px,Py,Pz,facets)
+        ok && return m
+        nrec>=lastnrec && (lastnrec=nrec; lastreason=reason)
     end
-    throw(ErrorException("mesh_sized_conforming: no conforming valid sized mesh after $nseeds seeds " *
+    throw(ErrorException("mesh_sized_conforming: no conforming valid sized mesh " *
         "($(lastnrec)/$(length(facets)) facets recovered — likely a cospherical-degenerate input; use " *
         "recover_boundary without interior size control, or mesh_box_regions for boxes). Blocker: $lastreason"))
 end
