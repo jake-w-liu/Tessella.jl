@@ -6,12 +6,15 @@ function _mesh_query_pair_locked(caller::AbstractString)
     cached=LAST_MESH[]
     if cached!==nothing
         class=_cached_classification_locked(cached)
-        records=Model._discrete_mesh_records_model(model)
-        any(!isempty(record.element_tags) for (_,record) in records) || return cached,class
+        # Read the records in place; only a composed view needs their list.
+        stored=(record for records in (model.discrete,model.meshing.attached)
+                for record in values(records))
+        any(!isempty(record.element_tags) for record in stored) || return cached,class
         public=_mesh_query_cache_tags(cached,class)
-        uncovered=any(any(tag->!haskey(public.element_indices,UInt64(tag)),record.element_tags)
-                      for (_,record) in records)
+        uncovered=any(!_cache_publishes_all(public.element_indices,record.element_tags)
+                      for record in stored)
         uncovered || return cached,class
+        records=Model._discrete_mesh_records_model(model)
         return _mesh_query_composed_pair(cached,class,public,records,model,caller)
     end
     records=Model._discrete_mesh_records_model(model)
@@ -27,6 +30,22 @@ function _mesh_query_pair_locked(caller::AbstractString)
         node_tag_order=true,record_view=true)
     class=_classification_with_public_tags(plan.class)
     return plan.mesh,class
+end
+
+# Whether the table has a slot for every tag: a range check when it is the
+# identity (tags 1..count), as the per-tag lookup reduces to there, which
+# vectorizes; a lookup per tag otherwise. Single-element queries make this
+# check over every record (together the whole mesh) on each call.
+function _cache_publishes_all(index::_CacheTagIndex,tags::AbstractVector{UInt64})
+    if index.count>=0
+        # Branch-free so that it vectorizes: tag 0 wraps past the count.
+        count=UInt64(index.count);outside=false
+        @inbounds for tag in tags
+            outside|=tag-UInt64(1)>=count
+        end
+        return !outside
+    end
+    return all(tag->haskey(index,tag),tags)
 end
 
 # A legacy cache can coexist with caller-owned records. Its public label table

@@ -279,6 +279,17 @@ end
                 single=A.mesh.get_nodes(dim,tag,true)
                 @test (@allocated A.mesh.get_nodes(dim,tag,true))<=16payload(single)+16384
             end
+            # Single-element queries look for a caller-owned point record by
+            # the tag, not by listing all 625 mirrored records (~45 KiB).
+            element=Int(A.mesh.get_elements_by_type(2)[1][end])
+            queries=(()->A.mesh.get_jacobian(element,[0.2,0.2,0.0]),
+                     ()->A.mesh.get_local_coordinates_in_element(element,6.5,6.5,0.0),
+                     ()->A.mesh.get_keys_for_element(element,"Lagrange"),
+                     ()->A.mesh.get_basis_functions_orientation_for_element(element,"H1Legendre1"))
+            for query in queries
+                query()
+                @test (@allocated query())<=16384
+            end
         end
     finally
         A.finalize()

@@ -3905,7 +3905,7 @@ function _get_local_coordinates_in_element(element_tag,x,y,z)
             return (0.0,0.0,0.0)
         cached,class=_mesh_query_pair_locked(caller)
         p=_mesh_query_point(x,y,z,caller)
-        point_mesh=_public_point_record_mesh(_model_locked(),cached,element_tag,caller)
+        point_mesh=_record_point_mesh(_model_locked(),cached,element_tag,caller)
         if point_mesh!==nothing
             coordinates,_,_=_local_coordinates(point_mesh,1,p,caller)
             return _require_local_coordinates(coordinates,caller,element_tag)
@@ -4033,7 +4033,7 @@ function _get_jacobian(element_tag,local_coord)
         _native_lookup_require_element_locked(public_tag,caller)===nothing &&
             return Float64[],Float64[],Float64[]
         cached,class=_mesh_query_pair_locked(caller)
-        point_mesh=_public_point_record_mesh(_model_locked(),cached,element_tag,caller)
+        point_mesh=_record_point_mesh(_model_locked(),cached,element_tag,caller)
         point_mesh===nothing || return mesh_jacobian(point_mesh,1,local_coord)
         tag=_mesh_public_element_index(cached,element_tag,caller,class)
         composed=_mesh_query_composed_jacobian(cached,class,tag,local_coord,caller)
@@ -4128,7 +4128,7 @@ function _get_basis_functions_orientation_for_element(
     caller="API.mesh.get_basis_functions_orientation_for_element"
     return lock(STATE_LOCK) do
         cached,class=_mesh_query_pair_locked(caller)
-        point_mesh=_public_point_record_mesh(_model_locked(),cached,element_tag,caller)
+        point_mesh=_record_point_mesh(_model_locked(),cached,element_tag,caller)
         point_mesh===nothing || return mesh_basis_orientation(point_mesh,1,function_space_type;caller)
         tag=_mesh_public_element_index(cached,element_tag,caller,class)
         overlay=_high_order_overlay(cached)
@@ -4242,7 +4242,7 @@ function _get_keys_for_element(element_tag,function_space_type,
         _native_lookup_require_element_locked(public_tag,caller)===nothing &&
             return Int32[],UInt64[],Float64[]
         cached,class=_mesh_query_pair_locked(caller)
-        point_mesh=_public_point_record_mesh(_model_locked(),cached,element_tag,caller)
+        point_mesh=_record_point_mesh(_model_locked(),cached,element_tag,caller)
         point_mesh===nothing || return mesh_keys_for_element(point_mesh,1,function_space_type,
             LAST_MESH_EDGES[],LAST_MESH_FACES[];return_coord,caller)
         tag=_mesh_public_element_index(cached,element_tag,caller,class)
@@ -5018,6 +5018,15 @@ function _record_entry_owner(m::GeoModel,tag::UInt64;elements::Bool=false)
         position===nothing || (best=(key[1],key[2],record,position))
     end
     return best
+end
+
+# `_public_point_record_mesh` when a caller-owned record entry holds
+# `element_tag`. Without one (the tag is the cache's) it has nothing to find,
+# and its listing of every record view (the whole mesh) is skipped.
+function _record_point_mesh(model,cached,element_tag,caller)
+    tag=_mesh_query_uid(element_tag,caller,"element_tag")
+    _record_entry_owner(model,tag;elements=true)===nothing && return nothing
+    return _public_point_record_mesh(model,cached,element_tag,caller)
 end
 
 # Global node-tag → (record, position) index across every discrete and
