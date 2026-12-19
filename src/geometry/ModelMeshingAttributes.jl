@@ -14,6 +14,8 @@ export set_transfinite_curve!, set_transfinite_surface!, set_transfinite_volume!
        model_discrete_entity,
        model_discrete_entities
 
+using ..FEMLinearSolvers: _fem_solve_spd
+
 function _mesh_attr_entity!(m::GeoModel,dim::Int,tag::Int,caller::AbstractString;
                             allow_discrete::Bool=false)
     haskey(m.discrete,(dim,tag)) && return allow_discrete ? nothing :
@@ -2638,10 +2640,15 @@ function _model_polygon_domain_remesh(
             (return nothing)
     end
     # Free vertices land on the harmonic (Tutte) map of the retained
-    # incidence: each sits at the barycenter of its neighbors. Solve the
-    # sparse system directly — a Jacobi sweep count that converged for
-    # small patches leaves large patches crumpled, and a crumpled domain
-    # lifts to self-intersecting chords on the folded patch.
+    # incidence: each sits at the barycenter of its distinct neighbors. The
+    # incidence lists every interior edge once per triangle, so neighbours
+    # are deduplicated: with the repeats, free neighbours kept half their
+    # weight and every free vertex was drawn toward the origin, into the
+    # inner circles. Times its degree, the system is the graph Laplacian,
+    # solved sparse (a dense matrix is quadratic in memory and cubic in time)
+    # — a Jacobi sweep count that converged for small patches leaves large
+    # patches crumpled, and a crumpled domain lifts to self-intersecting
+    # chords on the folded patch.
     adjacency=Vector{Int32}[Int32[] for _ in eachindex(xs)]
     for (a,b) in interior_edges
         push!(adjacency[a],b);push!(adjacency[b],a)
@@ -2654,39 +2661,40 @@ function _model_polygon_domain_remesh(
     nfree=length(free)
     if nfree>0
         row_of=Dict{Int32,Int}(index=>row for (row,index) in enumerate(free))
-        system=zeros(Float64,nfree,nfree)
+        rows=Int[];columns=Int[];values=Float64[]
         rhs_x=zeros(Float64,nfree);rhs_y=zeros(Float64,nfree)
-        disconnected=Int[]
         for (row,index) in enumerate(free)
-            neighbors=adjacency[index]
-            system[row,row]=1.0
-            isempty(neighbors) && (push!(disconnected,row);continue)
-            weight=1.0/length(neighbors)
+            neighbors=unique!(sort!(adjacency[index]))
+            push!(rows,row);push!(columns,row)
+            # A free vertex with no retained-incidence neighbours cannot be
+            # placed by the map; pin it to the polygon centroid.
+            if isempty(neighbors)
+                push!(values,1.0)
+                rhs_x[row]=centroid[1];rhs_y[row]=centroid[2]
+                continue
+            end
+            push!(values,Float64(length(neighbors)))
             for neighbor in neighbors
                 neighbor_row=get(row_of,neighbor,0)
                 if neighbor_row==0
-                    rhs_x[row]+=weight*xs[neighbor]
-                    rhs_y[row]+=weight*ys[neighbor]
+                    rhs_x[row]+=xs[neighbor]
+                    rhs_y[row]+=ys[neighbor]
                 else
-                    system[row,neighbor_row]=-weight
+                    push!(rows,row);push!(columns,neighbor_row);push!(values,-1.0)
                 end
             end
         end
-        # A free vertex with no retained-incidence neighbours cannot be
-        # placed by the map; pin it to the polygon centroid.
-        for row in disconnected
-            rhs_x[row]=centroid[1];rhs_y[row]=centroid[2]
-        end
-        solved_x=try system\rhs_x catch error
-            error isa InterruptException && rethrow()
-            return nothing
-        end
-        solved_y=try system\rhs_y catch error
-            error isa InterruptException && rethrow()
+        # A free component without a fixed neighbour has no unique map: the
+        # Laplacian is singular and the patch cannot be embedded.
+        solved=try
+            (_fem_solve_spd(nfree,rows,columns,values,rhs_x),
+             _fem_solve_spd(nfree,rows,columns,values,rhs_y))
+        catch error
+            error isa ArgumentError || rethrow()
             return nothing
         end
         for (row,index) in enumerate(free)
-            xs[index]=solved_x[row];ys[index]=solved_y[row]
+            xs[index]=solved[1][row];ys[index]=solved[2][row]
         end
     end
     all(isfinite,xs) && all(isfinite,ys) ||

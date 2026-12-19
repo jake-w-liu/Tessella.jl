@@ -212,6 +212,38 @@ end
     end
 end
 
+# The folded-patch fallback places free vertices at the barycentre of their
+# distinct neighbours (a Tutte map): on a short open cylinder every interior
+# vertex stays between the two boundary circles, so the remesh uses all of
+# them and has as many triangles as the retained patch.
+@testset "polygon-domain remesh of a folded patch keeps every vertex" begin
+    M = Tessella.Model
+    nt, nz = 24, 4
+    ring(k) = [(cos(2pi * i / nt), sin(2pi * i / nt), k / nz) for i in 0:nt-1]
+    boundary = vcat(ring(0), ring(nz))
+    interior = reduce(vcat, [ring(k) for k in 1:nz-1])
+    index(k, i) = Int32(k == 0 ? i + 1 : k == nz ? nt + i + 1 : 2nt + (k - 1) * nt + i + 1)
+    points = vcat(boundary, interior)
+    retained = NTuple{3,Int32}[]
+    for k in 0:nz-1, i in 0:nt-1
+        a = index(k, i); b = index(k, mod(i + 1, nt)); c = index(k + 1, mod(i + 1, nt)); d = index(k + 1, i)
+        push!(retained, (a, b, c), (a, c, d))
+    end
+    edges = NTuple{2,Int32}[]
+    for t in retained
+        push!(edges, (t[1], t[2]), (t[2], t[3]), (t[3], t[1]))
+    end
+    reference = [(points[t[1]], points[t[2]], points[t[3]]) for t in retained]
+    loops = [Int32.(1:nt), Int32.(nt+1:2nt)]
+    triangles = M._model_polygon_domain_remesh(boundary, loops, interior, edges,
+                                               p -> (p[1], p[2]), reference)
+    @test triangles !== nothing
+    @test length(triangles) == length(retained)
+    @test sort!(unique!(Int32[v for t in triangles for v in t])) == 1:length(points)
+    @test M._model_remesh_component_count(triangles) == 1
+    @test !M._model_remesh_self_intersects(triangles, points)
+end
+
 # The least-squares-plane parametrization stores each node's coordinates in
 # the patch's principal frame (here the x and y extents of a 2:1 grid).
 @testset "least-squares plane parameters of a discrete patch" begin
