@@ -477,13 +477,27 @@ Failed preparation leaves models, options and views unchanged. External
 actions such as GEO `Save` and `System` cannot be rolled back.
 """
 function open(filename)
-    _open_with_exit(filename)
+    _open_with_exit(filename;abort_on_error=true)
     return nothing
+end
+
+# Upstream's API runs with `General.AbortOnError = 2`: an `Error   :` of an
+# opened or merged script throws instead of leaving a partial model (a
+# fragment whose section fit failed kept its operands whole, and the caller
+# counted 2 volumes for 3). A script may set the option to 0 to continue
+# past its statement errors; the batch driver keeps reporting them through
+# its exit status.
+function _model_import_abort_on_error(plan,caller)
+    result=plan.result
+    (hasproperty(result,:errors) && !isempty(result.errors)) || return nothing
+    hasproperty(result,:exit_code) && result.exit_code===0 && return nothing
+    get(plan.options,"General.AbortOnError",2.0)>=2 || return nothing
+    throw(ArgumentError("$caller: $(first(result.errors))"))
 end
 
 # Forward each script's own termination status to the batch driver without
 # retaining a stale exit request in a caller's API session.
-function _open_with_exit(filename)
+function _open_with_exit(filename;abort_on_error::Bool=false)
     path=_model_import_filename(filename,"API.open")
     return lock(STATE_LOCK) do
         current=_model_locked()
@@ -509,6 +523,7 @@ function _open_with_exit(filename)
         end
         GeoExec._IMPORT_MSH2_PARTITIONS[]=nothing
         plan=_model_import_prepare(path,0)
+        abort_on_error && _model_import_abort_on_error(plan,"API.open")
         _model_import_publish!(plan)
         _model_import_msh2_partitions!()
         return hasproperty(plan.result,:exit_code) ? plan.result.exit_code : nothing
