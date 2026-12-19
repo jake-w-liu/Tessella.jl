@@ -229,7 +229,8 @@ end
     set_smoothing!(model, dim, tag, val)
 
 Record `val` Laplace-smoother iterations applied to the mesh of entity
-`(dim, tag)` during generation, matching Gmsh's `setSmoothing`.
+`(dim, tag)` during generation, matching Gmsh's `setSmoothing`. A Volume has
+no smoothing attribute in Gmsh: a dimension-3 call is accepted and ignored.
 """
 function set_smoothing!(m::GeoModel,dim,tag,val)
     caller="set_smoothing!"
@@ -237,6 +238,10 @@ function set_smoothing!(m::GeoModel,dim,tag,val)
     t=_tag(tag,caller,dimension)
     _mesh_attr_entity!(m,dimension,t,caller)
     count=_mesh_attr_positive_int(val,caller,"val")
+    # `GEO_Internals::setSmoothing` and `gmsh::model::mesh::setSmoothing`
+    # only reach Surfaces; a stored Volume count smoothed the tetrahedra and
+    # moved embedded nodes off their entities.
+    dimension==3 && return nothing
     m.meshing.smoothing[(dimension,t)]=count
     return nothing
 end
@@ -246,7 +251,8 @@ end
 
 Record a reverse-orientation constraint on entity `(dim, tag)`, matching
 Gmsh's `setReverse`. Generated element orientations on that entity are flipped
-with respect to the natural orientation when `val` is true.
+with respect to the natural orientation when `val` is true. Gmsh reverses only
+Curves and Surfaces: a Volume call is accepted and ignored.
 """
 function set_reverse!(m::GeoModel,dim,tag,val=true)
     caller="set_reverse!"
@@ -256,6 +262,10 @@ function set_reverse!(m::GeoModel,dim,tag,val=true)
         "$caller: reverse applies to curves, surfaces, or volumes"))
     val isa Bool || throw(ArgumentError("$caller: val must be Bool"))
     _mesh_attr_entity!(m,dimension,t,caller)
+    # `setReverseMesh` stores the flag on GEdges and GFaces only, and
+    # Generator.cpp leaves every volume element positive: a stored Volume flag
+    # emitted every tetrahedron inverted.
+    dimension==3 && return nothing
     if val
         m.meshing.reverse[(dimension,t)]=true
     else
