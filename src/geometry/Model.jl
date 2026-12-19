@@ -5696,7 +5696,10 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
                 curve_entries[curve]=remapped
                 start_point,stop_point=m.curves[curve]
                 point_nodes[start_point]=Int32(remapped[1][2])
-                point_nodes[stop_point]=Int32(remapped[end][2])
+                # A closed curve's last entry is interior: its chain wraps
+                # back to the single Point at `remapped[1]`.
+                start_point==stop_point ||
+                    (point_nodes[stop_point]=Int32(remapped[end][2]))
             end
         end
         append!(links,_model_projection_periodic_surface_links(

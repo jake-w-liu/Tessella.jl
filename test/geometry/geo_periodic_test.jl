@@ -1452,4 +1452,34 @@ end
     @test length(_periodic_parameter_fill!(Float64[],5000))==5000
     @test bytes<2^20
 end
+
+# A closed boundary curve's discretization ends on an interior node — its
+# chain wraps back to the curve's single Point. The merged projection took
+# that last entry as the curve's end Point, so the dim-0 link of a periodic
+# disk paired two interior curve nodes. Gmsh 4.15.2 links Point 5 at (4,0,0)
+# to Point 1 at (1,0,0).
+@testset "merged projection links the Point of a closed periodic curve" begin
+    built=_execute_geo_source("""
+        Point(1)={1,0,0,0.3}; Point(2)={0,1,0,0.3}; Point(3)={-1,0,0,0.3}; Point(4)={0,-1,0,0.3};
+        Spline(1)={1,2,3,4,1}; Curve Loop(1)={1}; Plane Surface(1)={1};
+        Point(5)={4,0,0,0.3}; Point(6)={3,1,0,0.3}; Point(7)={2,0,0,0.3}; Point(8)={3,-1,0,0.3};
+        Spline(2)={5,6,7,8,5}; Curve Loop(2)={2}; Plane Surface(2)={2};
+        Periodic Surface {2} = {1} Translate {3,0,0};
+        """)
+    m=built.model
+    mixed=model_to_mixed(m,[(t,mesh_model_surface(m,t)) for t in (1,2)])
+    points=[link for link in mixed.periodic_links if link.dim==0]
+    @test [(Int(l.slave_entity),Int(l.master_entity)) for l in points]==[(5,1)]
+    link=only(points)
+    slave=Int(only(link.slave_nodes));master=Int(only(link.master_nodes))
+    @test mixed.coords[:,slave]==[4.0,0.0,0.0]
+    @test mixed.coords[:,master]==[1.0,0.0,0.0]
+    @test mixed.entity_data.node_entities[slave]==(0,Int32(5))
+    @test mixed.entity_data.node_entities[master]==(0,Int32(1))
+    curves=[link for link in mixed.periodic_links if link.dim==1]
+    @test [(Int(l.slave_entity),Int(l.master_entity)) for l in curves]==[(2,1)]
+    for (s,q) in zip(only(curves).slave_nodes,only(curves).master_nodes)
+        @test mixed.coords[:,s]≈mixed.coords[:,q].+[3.0,0.0,0.0] atol=1e-12
+    end
+end
 end
