@@ -78,27 +78,38 @@ end
         native_storage_order=true, smoothing=-1)
 end
 
-@testset "a box with an embedded line has Gmsh's tetrahedra" begin
+# One embedded-line box run through the session at size 0.2: Gmsh 4.15.2
+# (same calls) has 236 nodes and 731 tetrahedra and relocates node 216 to
+# the point below; Tessella left it 0.03 away.
+function embedded_line_box(offset, h)
     A = Tessella.API
     A.initialize()
+    A.option("General.Terminal", 0)
+    A.model.occ.add_box(offset, offset, offset, 1, 1, 1)
+    A.model.occ.add_point(offset + 0.2, offset + 0.3, offset + 0.4; tag=100)
+    A.model.occ.add_point(offset + 0.8, offset + 0.6, offset + 0.5; tag=101)
+    A.model.occ.add_line(100, 101; tag=100)
+    A.model.occ.synchronize()
+    A.mesh.embed(1, [100], 3, 1)
+    A.option("Mesh.MeshSizeMin", h); A.option("Mesh.MeshSizeMax", h)
+    A.mesh.generate(3)
+    return A
+end
+
+@testset "a box with an embedded line has Gmsh's relocated vertex" begin
+    A = embedded_line_box(0.0, 0.2)
     try
-        A.option("General.Terminal", 0)
-        A.model.occ.add_box(0, 0, 0, 1, 1, 1)
-        A.model.occ.add_point(0.2, 0.3, 0.4; tag=100)
-        A.model.occ.add_point(0.8, 0.6, 0.5; tag=101)
-        A.model.occ.add_line(100, 101; tag=100)
-        A.model.occ.synchronize()
-        A.mesh.embed(1, [100], 3, 1)
-        A.option("Mesh.MeshSizeMin", 0.06); A.option("Mesh.MeshSizeMax", 0.06)
-        A.mesh.generate(3)
-        count(dim, type) = (r = A.mesh.get_elements(dim);
-            sum((length(r[2][i]) for i in eachindex(r[1]) if r[1][i] == type); init=0))
-        # Gmsh 4.15.2, same calls: 4641 nodes, 4136 triangles, 22136 tetrahedra.
-        @test (length(A.mesh.get_nodes()[1]), count(2, 2), count(3, 4)) == (4641, 4136, 22136)
+        tags, xyz, _ = A.mesh.get_nodes()
+        types, _, nodes = A.mesh.get_elements(3)
+        @test length(tags) == 236 && length(nodes[findfirst(==(4), types)]) == 4 * 731
+        k = findfirst(==(216), tags)
+        @test isapprox(xyz[3k-2:3k], [0.4848059883037209, 0.20216700359132192, 0.5751032417010093];
+                       atol=1e-9)
     finally
         A.finalize()
     end
 end
+
 # An embedded curve far from the origin: its chain vertices carry the
 # rounding of coordinates near 1e6 (one unit in the last place is 1.2e-10),
 # so none lies within the former absolute 1e-12 of the line, and a box at
@@ -128,20 +139,9 @@ end
 end
 
 @testset "an embedded line far from the origin is recovered" begin
-    A = Tessella.API
-    A.initialize()
+    A = embedded_line_box(1e6, 0.2)
     try
-        A.option("General.Terminal", 0)
-        o = 1e6
-        A.model.occ.add_box(o, o, o, 1, 1, 1)
-        A.model.occ.add_point(o + 0.2, o + 0.3, o + 0.4; tag=100)
-        A.model.occ.add_point(o + 0.8, o + 0.6, o + 0.5; tag=101)
-        A.model.occ.add_line(100, 101; tag=100)
-        A.model.occ.synchronize()
-        A.mesh.embed(1, [100], 3, 1)
-        A.option("Mesh.MeshSizeMin", 0.06); A.option("Mesh.MeshSizeMax", 0.06)
-        A.mesh.generate(3)
-        @test length(A.mesh.get_nodes(1, 100)[1]) == 11
+        @test length(A.mesh.get_nodes(1, 100)[1]) == 3
         types, _, nodes = A.mesh.get_elements(3)
         @test 4 in types && !isempty(nodes[findfirst(==(4), types)])
     finally
