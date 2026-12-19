@@ -324,6 +324,36 @@ function _model_curve_tightened_grading(inner,cert_fields,scale::Float64,
     return _MetricScaledAniso(_MetricCertificateMin(cert_fields),scale*factor)
 end
 
+# The faces' certificate metrics intersected, as one field.
+struct _MetricCertificateIntersection{V} <: AbstractAnisoField
+    fields::V
+end
+function metric_at(field::_MetricCertificateIntersection,x,y,z)
+    local metric
+    for (index,(face,certificate)) in enumerate(field.fields)
+        current=metric_at(certificate,x,y,z,(2,face))
+        metric=index==1 ? current : _gmsh_metric_intersection(metric,current)
+    end
+    return metric
+end
+metric_at(field::_MetricCertificateIntersection,x,y,z,entity::Tuple{T,U}) where
+        {T<:Integer,U<:Integer}=metric_at(field,x,y,z)
+field_value(field::_MetricCertificateIntersection,x,y,z)=
+    metric_size(metric_at(field,x,y,z))
+field_value(field::_MetricCertificateIntersection,x,y,z,entity::Tuple{T,U}) where
+        {T<:Integer,U<:Integer}=metric_size(metric_at(field,x,y,z))
+
+# A face metric bounded by Mesh.AnisoMax is not the background field the 1-D
+# pass grades with, and the certificate loop's isotropic tightening crawled
+# towards it (OCC unit square, h=(0.05,0.5), AnisoMax=2: eight attempts ended
+# one ulp above the bound, 10 Lines where the face needs 11, and the surface
+# rejected its boundary). Such a Curve is graded under its faces' metrics
+# directly, as the producer grades its own Curves; `nothing` otherwise.
+function _model_curve_bounded_grading(cert_fields,lc_factor::Float64)
+    any(entry->entry[2] isa _MetricTangentAnisoBound,cert_fields) || return nothing
+    return _metric_grading_field(_MetricCertificateIntersection(cert_fields),lc_factor)
+end
+
 # Whether `triangle_area(a,b,c)` is finite, and whether it is positive, without
 # its value. A split point is admitted when each child cell has a positive
 # area; the search for one on a razor cell tries candidates one ulp apart,
@@ -3319,6 +3349,7 @@ end
     m.m23*(a[2]*b[3]+a[3]*b[2])
 
 function _metric_bound_tangent(m::Metric3,frame,coefficient::Float64)
+    frame===nothing && return m
     t1,t2=frame
     a=_metric_quadratic(m,t1,t1);b=_metric_quadratic(m,t1,t2)
     c=_metric_quadratic(m,t2,t2)
@@ -3370,11 +3401,13 @@ struct _MetricOCCTangent{G}
     geometry::G
     caller::String
 end
+# A point without a closest surface point (a chord midpoint on a cylinder's
+# axis, of a Curve meshed with one cell) has no tangent plane; its sample keeps
+# the input metric, the looser one, since the bound only raises it.
 function (tangent::_MetricOCCTangent)(x,y,z)
     point=(Float64(x),Float64(y),Float64(z))
     uv=_occ_surface_project(tangent.geometry,point)
-    uv===nothing && throw(ArgumentError(
-        "$(tangent.caller): Mesh.AnisoMax cannot project $point onto its Surface"))
+    uv===nothing && return nothing
     return _metric_tangent_frame(_brep_surface_normal(tangent.geometry,
         Float64(uv[1]),Float64(uv[2])))
 end

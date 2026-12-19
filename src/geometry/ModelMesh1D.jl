@@ -1203,6 +1203,9 @@ function _model_curve_grade_params_general(m::GeoModel,curve::Integer,t0::Float6
     # persists — the same tightening the standalone producer applies, moved
     # upstream of emission where regrading is still legal.
     cert_fields=_model_curve_certificate_fields(m,curve,options,caller)
+    # Mesh.AnisoMax: grade under the bounded face metrics themselves.
+    seeded=_model_curve_bounded_grading(cert_fields,options.lc_factor)
+    seeded===nothing || (inner=seeded)
     # A `_MetricScaledAniso` inner_field is the standalone producer's own
     # regrade in flight — it owns the tightening, and measuring the emitted
     # parameters against a cert built from the scaled field would scale the
@@ -1231,7 +1234,7 @@ function _model_curve_grade_params_general(m::GeoModel,curve::Integer,t0::Float6
     # `Integration` precision upstream is `lcIntegrationPrecision * lc`.
     precision=options.integration_precision*options.ctx_lc
     size_context=_model_curve_size_context(m,curve)
-    runopts=options
+    runopts=seeded===nothing ? options : _mesh1d_options_with_inner_field(options,seeded)
     scale=1.0
     local parameters
     for _attempt in 1:8

@@ -121,6 +121,21 @@ end
     end
 end
 
+# Mesh.AnisoMax restricts the face metric to the tangent plane at each sample's
+# closest point. A chord through the cylinder's axis (a half-circle meshed with
+# one cell) has none: its sample keeps the input metric instead of throwing.
+@testset "algorithm 7 AnisoMax on a cylinder sector" begin
+    field=MathEvalAnisoField(m11="100",m22="4",m33="4")
+    counts=map((1e33,2.0)) do aniso_max
+        m,lateral=_sector_lateral()
+        m.meshing.algorithm_2d=7;m.meshing.aniso_max=aniso_max
+        mesh=M.mesh_model_surface(m,lateral;size_field=field)
+        @test MT.validate(mesh).ok
+        MT.ntris(mesh)
+    end
+    @test counts[2]>counts[1]
+end
+
 @testset "closed OCC cylinder lateral: algorithm 7 welds the seam" begin
     m,lateral=_full_lateral()
     m.meshing.algorithm_2d=7

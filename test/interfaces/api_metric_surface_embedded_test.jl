@@ -204,6 +204,27 @@ end
     @test four>1.4plain && two>1.4four
     @test lines4[[1,3]]==lines[[1,3]] && lines2[[1,3]]==lines[[1,3]]
     @test lines[2]<lines4[2]<lines2[2] && lines4[2]==lines4[4]
+    # The Lines of an OCC square (point sizes on) reach the bounded face
+    # metric too: the 1-D certificate loop used to stop one ulp above it
+    # (10 Lines where 11 are needed) and generate(2) rejected its boundary.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.model.occ.add_rectangle(0,0,0,1,1);A.model.occ.synchronize()
+        field=A.mesh.field.add("MathEvalAniso")
+        for (name,value) in zip(("M11","M22","M33","M12","M13","M23"),("400","4","1","0","0","0"))
+            A.mesh.field.set_string(field,name,value)
+        end
+        A.mesh.field.set_as_background_mesh(field)
+        for (name,value) in (("Mesh.Algorithm",7),("Mesh.MeshSizeExtendFromBoundary",0),
+                ("Mesh.AnisoMax",2))
+            A.option(name,value)
+        end
+        A.mesh.generate(2)
+        @test [length(only(A.mesh.get_elements(1,curve)[2])) for curve in 1:4]==[21,11,21,11]
+    finally
+        A.finalize()
+    end
     # MeshSizeFactor applies once, to Curves graded inside the producer too.
     _,unit=policy_square(scalar=true,hx=0.2)
     _,halved=policy_square(scalar=true,hx=0.2,factor=0.5)

@@ -211,6 +211,9 @@ function _model_native_line_grade_params(m::GeoModel,curve::Int,
     # intentionally tolerates it (uniform spacing is the unique solution),
     # so only a regraded count resolves it.
     cert_fields=_model_curve_certificate_fields(m,curve,options,caller)
+    # Mesh.AnisoMax: grade under the bounded face metrics themselves.
+    seeded=_model_curve_bounded_grading(cert_fields,options.lc_factor)
+    seeded===nothing || (inner=seeded)
     minimum=_model_minimum_curve_segments(m,curve,options,caller)
     force_odd=m.meshing.recombine_algo!=0 && m.meshing.recombine_all
     odd_nodes=m.meshing.recombine_algo!=0 && (m.meshing.recombine_all ||
@@ -221,7 +224,7 @@ function _model_native_line_grade_params(m::GeoModel,curve::Int,
     # native placement kernel's Float64 interpolation.
     cert_gamma=_model_curve_point_evaluator(m,Int(curve),caller)
     size_context=_model_curve_size_context(m,curve)
-    runopts=options
+    runopts=seeded===nothing ? options : _mesh1d_options_with_inner_field(options,seeded)
     scale=1.0
     local params,count,rows
     done=false
@@ -328,13 +331,16 @@ function _model_occ_line_grade_params(m::GeoModel,curve::Int,occ,
         "$caller: OpenCASCADE Line[$curve] has no direction"))
     inner=options.inner_field
     cert_fields=_model_curve_certificate_fields(m,curve,options,caller)
+    # Mesh.AnisoMax: grade under the bounded face metrics themselves.
+    seeded=_model_curve_bounded_grading(cert_fields,options.lc_factor)
+    seeded===nothing || (inner=seeded)
     minimum=_model_minimum_curve_segments(m,curve,options,caller)
     force_odd=m.meshing.recombine_algo!=0 && m.meshing.recombine_all
     odd_nodes=m.meshing.recombine_algo!=0 && (m.meshing.recombine_all ||
         any(face->haskey(m.meshing.recombine,(2,face)),_model_curve_faces(m,curve)))
     cert_gamma=_model_curve_point_evaluator(m,Int(curve),caller)
     size_context=_model_curve_size_context(m,curve)
-    runopts=options
+    runopts=seeded===nothing ? options : _mesh1d_options_with_inner_field(options,seeded)
     scale=1.0
     local params,count,rows
     done=false
