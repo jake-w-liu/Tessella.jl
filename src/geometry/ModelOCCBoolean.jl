@@ -1184,10 +1184,17 @@ function _model_occ_boolean_dim_tags(entries,caller)
     return out
 end
 
-function _model_occ_boolean(m::GeoModel,op::Symbol,objects,tools,
-                            tag,removeObject,removeTool,caller;
-                            msg_out::Union{Nothing,AbstractVector{String}}=
-                            nothing)
+# one span layout table (`_brep_with_span_layouts`) for the whole operation:
+# sections, imprints and materialization project onto the same section traces
+_model_occ_boolean(m::GeoModel,op::Symbol,objects,tools,tag,removeObject,
+                   removeTool,caller;
+                   msg_out::Union{Nothing,AbstractVector{String}}=nothing)=
+    _brep_with_span_layouts(()->_model_occ_boolean_impl(
+        m,op,objects,tools,tag,removeObject,removeTool,caller;msg_out=msg_out))
+function _model_occ_boolean_impl(m::GeoModel,op::Symbol,objects,tools,
+                                 tag,removeObject,removeTool,caller;
+                                 msg_out::Union{Nothing,AbstractVector{String}}=
+                                 nothing)
     caller=String(caller)
     kernel=m.occ_kernel
     removeObject isa Bool || throw(ArgumentError(

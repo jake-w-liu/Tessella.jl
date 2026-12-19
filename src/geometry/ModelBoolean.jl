@@ -539,21 +539,38 @@ end
 # projects thousands of points onto the same trimmed section curve; each
 # projection rebuilt them (with the box order, a third of the coax bend's
 # fragment time; 50,000 projections there fall on 78 (spline, interval)
-# pairs). The layouts are kept per pole vector, found by its identity (the
-# table holds the vector, so its address cannot be reused) and checked
-# bit for bit against copies of the knots and poles, so a spline changed in
-# place reads as a miss.
+# pairs). A Boolean operation keeps the layouts while it runs
+# (`_brep_with_span_layouts`): per pole vector, found by its identity, and
+# checked bit for bit against copies of the knots and poles, so a spline
+# changed in place reads as a miss. They are dropped with the operation. A
+# table outliving it could not hit again: the next operation works on a
+# fresh copy of the model, whose vectors are new objects. It would only
+# keep the poles of finalized models alive (about 0.45 MB per sphere
+# section) and carry the precompile workload's entries in the package image.
 struct _BRepSplSpanLayout
-    knots_ref::Vector{Float64}
     knots::Vector{Float64}
     cps::Vector{NTuple{2,Float64}}
+    p::Int
     lo::Float64
     hi::Float64
     bounds::Vector{Float64}
     boxes::Union{Nothing,Vector{NTuple{4,Float64}}}
 end
-const _BREP_SPL_SPAN_LAYOUTS=IdDict{Vector{NTuple{2,Float64}},Vector{_BRepSplSpanLayout}}()
-const _BREP_SPL_SPAN_LOCK=ReentrantLock()
+struct _BRepSplSpanLayouts
+    table::IdDict{Vector{NTuple{2,Float64}},Vector{_BRepSplSpanLayout}}
+    lock::ReentrantLock
+end
+_BRepSplSpanLayouts()=_BRepSplSpanLayouts(
+    IdDict{Vector{NTuple{2,Float64}},Vector{_BRepSplSpanLayout}}(),ReentrantLock())
+const _BREP_SPL_SPAN_LAYOUTS=
+    Base.ScopedValues.ScopedValue{Union{Nothing,_BRepSplSpanLayouts}}(nothing)
+
+# `f()` with a span layout table: the enclosing operation's, or a new one
+# that lives exactly as long as this call.
+function _brep_with_span_layouts(f)
+    _BREP_SPL_SPAN_LAYOUTS[]===nothing || return f()
+    return Base.ScopedValues.with(f,_BREP_SPL_SPAN_LAYOUTS=>_BRepSplSpanLayouts())
+end
 
 @inline function _brep_bits_equal(a::Vector{T},b::Vector{T}) where {T}
     length(a)==length(b) || return false
@@ -563,15 +580,17 @@ const _BREP_SPL_SPAN_LOCK=ReentrantLock()
 end
 
 function _brep_spl_span_layout(knots,p::Int,cps,lo::Float64,hi::Float64)
-    knots isa Vector{Float64} && cps isa Vector{NTuple{2,Float64}} ||
+    layouts=_BREP_SPL_SPAN_LAYOUTS[]
+    (layouts!==nothing && knots isa Vector{Float64} &&
+     cps isa Vector{NTuple{2,Float64}}) ||
         return _brep_spl_span_layout_build(knots,p,cps,lo,hi)
     hit=nothing
-    lock(_BREP_SPL_SPAN_LOCK)
+    lock(layouts.lock)
     try
-        entries=get(_BREP_SPL_SPAN_LAYOUTS,cps,nothing)
+        entries=get(layouts.table,cps,nothing)
         if entries!==nothing
             for entry in entries
-                if entry.knots_ref===knots && entry.lo===lo && entry.hi===hi &&
+                if entry.p==p && entry.lo===lo && entry.hi===hi &&
                         _brep_bits_equal(entry.knots,knots) &&
                         _brep_bits_equal(entry.cps,cps)
                     hit=entry;break
@@ -579,20 +598,19 @@ function _brep_spl_span_layout(knots,p::Int,cps,lo::Float64,hi::Float64)
             end
         end
     finally
-        unlock(_BREP_SPL_SPAN_LOCK)
+        unlock(layouts.lock)
     end
     if hit===nothing
         layout=_brep_spl_span_layout_build(knots,p,cps,lo,hi)
         bounds,boxes=layout===nothing ? (Float64[],nothing) : layout
-        hit=_BRepSplSpanLayout(knots,copy(knots),copy(cps),lo,hi,bounds,boxes)
-        lock(_BREP_SPL_SPAN_LOCK)
+        hit=_BRepSplSpanLayout(copy(knots),copy(cps),p,lo,hi,bounds,boxes)
+        lock(layouts.lock)
         try
-            length(_BREP_SPL_SPAN_LAYOUTS)>=256 && empty!(_BREP_SPL_SPAN_LAYOUTS)
-            entries=get!(()->_BRepSplSpanLayout[],_BREP_SPL_SPAN_LAYOUTS,cps)
+            entries=get!(()->_BRepSplSpanLayout[],layouts.table,cps)
             length(entries)>=16 && empty!(entries)
             push!(entries,hit)
         finally
-            unlock(_BREP_SPL_SPAN_LOCK)
+            unlock(layouts.lock)
         end
     end
     hit.boxes===nothing && return nothing
@@ -8052,8 +8070,10 @@ include("ModelBooleanSweptTube.jl")
 # mask) plus the face sign inside that cell's shell — and `touched` marks
 # operands participating in any geometric interaction (needed for OCC's
 # modified-vs-unmodified tag semantics downstream).
-function _brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},
-                               nobj::Int,caller)
+_brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},nobj::Int,caller)=
+    _brep_with_span_layouts(()->_brep_collect_faces_n_impl(m,op,tags,nobj,caller))
+function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
+                                    nobj::Int,caller)
     tol=_BREP_TOL
     N=length(tags)
     N<=62 || throw(ArgumentError(
@@ -9334,8 +9354,10 @@ function _brep_volume_groups(inside,inside_count,caller)
     return groups
 end
 
-function _brep_materialize_boolean!(m::GeoModel,t::Int,op::Symbol,
-                                    ta::Int,tb::Int,caller)
+_brep_materialize_boolean!(m::GeoModel,t::Int,op::Symbol,ta::Int,tb::Int,caller)=
+    _brep_with_span_layouts(()->_brep_materialize_boolean_impl!(m,t,op,ta,tb,caller))
+function _brep_materialize_boolean_impl!(m::GeoModel,t::Int,op::Symbol,
+                                         ta::Int,tb::Int,caller)
     kept=_brep_collect_faces(m,op,ta,tb,caller)
     isempty(kept) && return nothing   # empty result — the caller drops the
                                       # preallocated records and binds nothing
@@ -9603,9 +9625,13 @@ end
 #       (union/difference credit objects only, matching OCC's GF maps)
 #   created — every materialized entity tag, for caller-side rollback
 
-function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
-                                  kept,touched,nops::Int,nobj::Int,caller;
-                                  natural::Bool=false)
+_brep_materialize_multi!(m::GeoModel,op::Symbol,tags,kept,touched,nops::Int,
+                         nobj::Int,caller;natural::Bool=false)=
+    _brep_with_span_layouts(()->_brep_materialize_multi_impl!(
+        m,op,tags,kept,touched,nops,nobj,caller;natural=natural))
+function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
+                                       kept,touched,nops::Int,nobj::Int,caller;
+                                       natural::Bool=false)
     tol=_BREP_TOL
     scale=1.0
     for p in values(m.points)
@@ -11096,7 +11122,14 @@ end
 # The key compares the shell by value (`ModelStructuralKey.jl`): its fitted
 # pcurves hold closures, which `isequal` compares by identity, so a shell and
 # its copy were never equal and the memo never hit for such a Volume.
+# Each key is a deep copy of its shell (about 40 KB on the coax bend, 180 KB
+# for a sphere piece, more for a shell with many fitted faces). The memo
+# outlives models, so it is bounded by bytes as well as by count. Shells seen
+# while the package image is generated stay out of it: the image would carry
+# them into every session.
 const _BREP_BOUNDS_MEMO=Dict{_StructuralKey,NTuple{6,Float64}}()
+const _BREP_BOUNDS_MEMO_BYTES=Ref(0)
+const _BREP_BOUNDS_MEMO_BUDGET=32*2^20
 const _BREP_BOUNDS_LOCK=ReentrantLock()
 
 function _brep_shell_bounds(m::GeoModel,tag::Int,caller)
@@ -11105,10 +11138,20 @@ function _brep_shell_bounds(m::GeoModel,tag::Int,caller)
     hit=lock(()->get(_BREP_BOUNDS_MEMO,key,nothing),_BREP_BOUNDS_LOCK)
     hit===nothing || return hit
     bounds=_brep_shell_bounds(S)
+    copied=deepcopy(S)
+    bytes=Base.summarysize(copied)
+    bytes<=_BREP_BOUNDS_MEMO_BUDGET || return bounds
+    # the precompile workload runs this store too, into a table of its own
+    memo=Base.generating_output() ? Dict{_StructuralKey,NTuple{6,Float64}}() :
+        _BREP_BOUNDS_MEMO
     lock(_BREP_BOUNDS_LOCK) do
-        length(_BREP_BOUNDS_MEMO)>=64 && empty!(_BREP_BOUNDS_MEMO)
-        copied=deepcopy(S)
-        _BREP_BOUNDS_MEMO[_StructuralKey(copied,key.hash)]=bounds
+        if memo===_BREP_BOUNDS_MEMO && (length(memo)>=64 ||
+                _BREP_BOUNDS_MEMO_BYTES[]+bytes>_BREP_BOUNDS_MEMO_BUDGET)
+            empty!(memo)
+            _BREP_BOUNDS_MEMO_BYTES[]=0
+        end
+        memo[_StructuralKey(copied,key.hash)]=bounds
+        memo===_BREP_BOUNDS_MEMO && (_BREP_BOUNDS_MEMO_BYTES[]+=bytes)
     end
     return bounds
 end
