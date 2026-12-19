@@ -1375,4 +1375,37 @@ end
     @test haskey(m.periodic,(1,shared))
 end
 
+# orientMeshGFace leaves a periodic slave's copied winding alone but applies
+# its Reverse constraint; the slave copy ignored `Reverse Surface`. Gmsh 4.15.2
+# reverses every slave cell, swapping its last two vertices.
+@testset "Reverse Surface on a periodic slave" begin
+    A=Tessella.API
+    function slave_cells(reverse::Bool)
+        path=joinpath(mktempdir(),"slave.geo")
+        write(path,"""
+            lc=0.2;
+            Point(1)={0,0,0,lc}; Point(2)={1,0,0,lc}; Point(3)={1,1,0,lc}; Point(4)={0,1,0,lc};
+            Point(5)={0,0,1,lc}; Point(6)={1,0,1,lc}; Point(7)={1,1,1,lc}; Point(8)={0,1,1,lc};
+            Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+            Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+            Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+            Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+            Periodic Surface{2} = {1} Translate{0,0,1};
+            $(reverse ? "Reverse Surface{2};" : "")
+            """)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.open(path)
+            A.mesh.generate(2)
+            _,_,nodes=A.mesh.get_elements(2,2)
+            return reshape(Int.(only(nodes)),3,:)
+        finally
+            A.finalize()
+        end
+    end
+    plain=slave_cells(false);reversed=slave_cells(true)
+    @test size(plain)==size(reversed)
+    @test reversed==plain[[1,3,2],:]
+end
 end
