@@ -47,49 +47,45 @@ function _mesh_attr_finite(value,caller::AbstractString,name::AbstractString)
     return result
 end
 
-# Gmsh's meshType table (gmsh.cpp `setTransfiniteCurve`): `Power` aliases
-# `Progression`, and the `_HWall` kinds interpret `coef` as a signed first-layer
-# wall height instead of a distribution coefficient.
+# Gmsh's meshType table (gmsh.cpp `setTransfiniteCurve`), matched exactly:
+# `Power` aliases `Progression`, the `_HWall` kinds interpret `coef` as a
+# signed first-layer wall height instead of a distribution coefficient, and
+# any other name, another spelling included, selects Progression.
 const _TRANSFINITE_CURVE_KINDS = Dict{String,Symbol}(
-    "progression"=>:progression, "power"=>:progression,
-    "bump"=>:bump, "beta"=>:beta,
-    "progression_hwall"=>:progression_hwall,
-    "bump_hwall"=>:bump_hwall, "beta_hwall"=>:beta_hwall,
-    # Grammar-level types 8/9 — Gmsh's `F_Transfinite` has no case for them, so
-    # they hit the unknown-type warning and produce a uniform distribution.
-    "beta_symmetrical"=>:beta_symmetrical,
-    "beta_symmetrical_hwall"=>:beta_symmetrical_hwall)
+    "Progression"=>:progression, "Power"=>:progression,
+    "Bump"=>:bump, "Beta"=>:beta,
+    "Progression_HWall"=>:progression_hwall,
+    "Bump_HWall"=>:bump_hwall, "Beta_HWall"=>:beta_hwall)
 const _TRANSFINITE_HWALL_KINDS = (:progression_hwall,:bump_hwall,:beta_hwall)
+# `setTransfiniteSurface`'s arrangement table, matched exactly: bare
+# `Alternate` is AlternateRight and any other name is Left.
 const _TRANSFINITE_ARRANGEMENTS = Dict{String,Symbol}(
-    "left"=>:left, "right"=>:right,
-    # Gmsh's TransfiniteArrangement maps bare `Alternate` to AlternateRight.
-    "alternate"=>:alternate_right,
-    "alternateleft"=>:alternate_left, "alternateright"=>:alternate_right)
+    "Left"=>:left, "Right"=>:right,
+    "AlternateLeft"=>:alternate_left, "AlternateRight"=>:alternate_right,
+    "Alternate"=>:alternate_right)
 
 """
     set_transfinite_curve!(model, tag, num_nodes, mesh_type="Progression", coef=1.0)
 
 Record a transfinite meshing constraint on `Curve[tag]` — `num_nodes` nodes
 distributed by `mesh_type` (`"Progression"`/`"Power"`, `"Bump"`, `"Beta"`, or
-the `"Progression_HWall"`/`"Bump_HWall"`/`"Beta_HWall"` wall-height variants,
-case-insensitive) with `coef`, matching Gmsh's `setTransfiniteCurve`. For the
-ordinary kinds a negative `coef` flips the distribution direction, as upstream;
-for the HWall kinds `coef` is the signed first-layer wall height.
+the `"Progression_HWall"`/`"Bump_HWall"`/`"Beta_HWall"` wall-height variants)
+with `coef`, matching Gmsh's `setTransfiniteCurve`: names match exactly and any
+other name selects Progression, and fewer than 2 nodes mesh the Curve as one
+segment, as upstream. For the ordinary kinds a negative `coef` flips the
+distribution direction, as upstream; for the HWall kinds `coef` is the signed
+first-layer wall height.
 """
 function set_transfinite_curve!(m::GeoModel,tag,num_nodes,mesh_type="Progression",
                                 coef=1.0)
     caller="set_transfinite_curve!"
     t=_tag(tag,caller,1)
     _mesh_attr_entity!(m,1,t,caller)
-    count=_mesh_attr_positive_int(num_nodes,caller,"num_nodes")
-    count>=2 || throw(ArgumentError(
-        "$caller: num_nodes must be at least 2 (got $count)"))
+    # meshGEdge places at least the two end nodes, as for the GEO setter.
+    count=max(2,_mesh_attr_positive_int(num_nodes,caller,"num_nodes"))
     mesh_type isa AbstractString || throw(ArgumentError(
         "$caller: mesh_type must be a string"))
-    kind=get(_TRANSFINITE_CURVE_KINDS,lowercase(String(mesh_type)),nothing)
-    kind===nothing && throw(ArgumentError(
-        "$caller: mesh_type must be Progression/Power, Bump, Beta, or a " *
-        "*_HWall variant (got \"$mesh_type\")"))
+    kind=get(_TRANSFINITE_CURVE_KINDS,String(mesh_type),:progression)
     coefficient=_mesh_attr_finite(coef,caller,"coef")
     # Gmsh's API stores `abs(coef)` for the ordinary types and negates the
     # (signed) type when `coef < 0` — a negative coefficient means a reversed
@@ -109,7 +105,8 @@ end
 
 Record a transfinite constraint on `Surface[tag]`, matching Gmsh's
 `setTransfiniteSurface`. `arrangement` is `"Left"`, `"Right"`,
-`"AlternateLeft"`, or `"AlternateRight"`; `corners` optionally pins the corner
+`"AlternateLeft"`, or `"AlternateRight"` (`"Alternate"` is AlternateRight, and
+any other name Left, as upstream); `corners` optionally pins the corner
 Point tags (3 or 4 entries, empty = automatic from the boundary loop).
 """
 function set_transfinite_surface!(m::GeoModel,tag,arrangement="Left",
@@ -119,10 +116,7 @@ function set_transfinite_surface!(m::GeoModel,tag,arrangement="Left",
     _mesh_attr_entity!(m,2,t,caller)
     arrangement isa AbstractString || throw(ArgumentError(
         "$caller: arrangement must be a string"))
-    mode=get(_TRANSFINITE_ARRANGEMENTS,lowercase(String(arrangement)),nothing)
-    mode===nothing && throw(ArgumentError(
-        "$caller: arrangement must be Left, Right, AlternateLeft, or " *
-        "AlternateRight (got \"$arrangement\")"))
+    mode=get(_TRANSFINITE_ARRANGEMENTS,String(arrangement),:left)
     (corners isa AbstractVector || corners isa Tuple) || throw(ArgumentError(
         "$caller: corners must be a vector or tuple of Point tags"))
     corner_tags=Int[_mesh_attr_positive_int(c,caller,"corners entry")

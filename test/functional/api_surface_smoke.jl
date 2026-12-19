@@ -200,4 +200,79 @@ let api=Tessella.API
         istaskfailed(listener) || wait(listener)
     end
 end
+
+# Meshing-constraint setters against Gmsh 4.15.2: the counts and spacings
+# below were read from its Python wheel.
+_constraint_nodes(dim,tag)=length(Tessella.API.mesh.get_nodes(dim,tag,true)[2])÷3
+_constraint_xs(tag)=sort(Tessella.API.mesh.get_nodes(1,tag,true)[2][1:3:end])
+function _constraint_spacing(tag)
+    xs=_constraint_xs(tag)
+    return [round(b-a;digits=4) for (a,b) in zip(xs,xs[2:end])]
+end
+function _constraint_square(lc)
+    api=Tessella.API
+    api.initialize()
+    geo=api.model.geo
+    for (i,(x,y)) in enumerate(((0,0),(1,0),(1,1),(0,1)))
+        geo.add_point(x,y,0,lc,i)
+    end
+    for i in 1:4;geo.add_line(i,mod1(i+1,4),i);end
+    geo.add_curve_loop([1,2,3,4],1);geo.add_plane_surface([1],1)
+    geo.synchronize()
+end
+function _constraint_occ_line(length;size=0.0)
+    api=Tessella.API
+    api.initialize()
+    occ=api.model.occ
+    a=occ.add_point(0.0,0.0,0.0;meshSize=size)
+    b=occ.add_point(length,0.0,0.0;meshSize=size)
+    line=occ.add_line(a,b);occ.synchronize()
+    return line
+end
+function _constraint_geo_file(source)
+    Tessella.API.initialize()
+    mktempdir() do dir
+        path=joinpath(dir,"constraints.geo");write(path,source);Tessella.API.open(path)
+    end
+end
+
+# Mesh-type and arrangement names match exactly: any other name selects
+# Progression or Left, and fewer than two nodes mesh one segment.
+let api=Tessella.API
+    try
+        for (kind,coef,expected) in (
+                ("Progression",1.5,[0.0758,0.1137,0.1706,0.2559,0.3839]),
+                ("Beta_Symmetrical",1.5,[0.0758,0.1137,0.1706,0.2559,0.3839]),
+                ("Foo",1.5,[0.0758,0.1137,0.1706,0.2559,0.3839]),
+                ("bump",0.2,[0.8003,0.1601,0.032,0.0064,0.0013]),
+                ("Bump",0.2,[0.109,0.2339,0.3141,0.2339,0.109]))
+            api.initialize()
+            geo=api.model.geo
+            geo.add_point(0,0,0,1,1);geo.add_point(1,0,0,1,2);geo.add_line(1,2,1)
+            geo.synchronize()
+            api.mesh.set_transfinite_curve(1,6,kind,coef)
+            api.mesh.generate(1)
+            @test _constraint_spacing(1)==expected
+        end
+        _constraint_square(0.1)
+        api.mesh.set_transfinite_curve(1,1)
+        api.mesh.generate(1)
+        @test _constraint_nodes(1,1)==2
+        triangles=Dict(map(("Left","Right","AlternateLeft","AlternateRight",
+                            "Alternate","right","alternate","Foo")) do arrangement
+            _constraint_square(1.0)
+            for curve in 1:4;api.mesh.set_transfinite_curve(curve,3);end
+            api.mesh.set_transfinite_surface(1,arrangement)
+            api.mesh.generate(2)
+            arrangement=>api.mesh.get_elements(2,1)[3]
+        end)
+        @test triangles["Alternate"]==triangles["AlternateRight"]
+        @test triangles["Right"]!=triangles["Left"]
+        for name in ("right","alternate","Foo")
+            @test triangles[name]==triangles["Left"]
+        end
+    finally
+        api.finalize()
+    end
+end
 end
