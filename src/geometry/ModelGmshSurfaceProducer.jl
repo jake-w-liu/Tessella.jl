@@ -1520,6 +1520,14 @@ function _model_periodic_surface_production(m::GeoModel,
     end
     mesh=length(blocks)==1 && only(blocks).msh==2 ?
         Mesh(coords;tris=only(blocks).nodes) : MixedMesh(coords,blocks)
+    # orientMeshGFace leaves a periodic slave's copied winding alone but still
+    # applies its Reverse constraint, after Mesh3D: record the flip so a Volume
+    # meshed in the same generate() sees the copy as made.
+    _model_clear_orientation_flip!(m,slave)
+    if get(m.meshing.reverse,(2,slave),false)
+        mesh=_reversed_surface_mesh(mesh,caller,slave)
+        _model_record_orientation_flip!(m,slave)
+    end
     diagnostic=_model_validate_surface(m,slave,mesh,owners)
     diagnostic.ok || throw(ArgumentError(
         "$caller: actual periodic Surface[$slave] mesh is invalid — " *
