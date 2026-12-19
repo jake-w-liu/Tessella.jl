@@ -88,6 +88,91 @@ end
     @test lattice_tets(_LEFT_HANDED_GEO) == _GMSH_LEFT_HANDED_TETS
 end
 
+# Cells of `generate(dim)` as integer lattice keys round.(scale .* xyz).
+function lattice_cells(source, dim, scale)
+    A = Tessella.API
+    path = joinpath(mktempdir(), "lattice.geo")
+    write(path, source)
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        A.open(path)
+        A.mesh.generate(dim)
+        tags, xyz, _ = A.mesh.get_nodes()
+        key = Dict(t => ntuple(a -> round(Int, scale[a] * xyz[3i-3+a]), 3)
+                   for (i, t) in enumerate(tags))
+        types, _, nodes = A.mesh.get_elements(dim)
+        width = dim == 3 ? 4 : 3
+        return length(tags), Set(Tuple(sort([key[n] for n in only(nodes)[q:q+width-1]]))
+                                 for q in 1:width:length(only(nodes)))
+    finally
+        A.finalize()
+    end
+end
+
+# The default collapsed (`Mesh.TransfiniteTri = 0`) triangle put its apex at
+# the start of the signed loop: `{-1,2,3}` collapsed Point 2. Gmsh's
+# `findTransfiniteCorners` chains the loop through `GEdgeLoop` — first Curve
+# in its storage direction — so the apex is Point 1, as for the compact
+# algorithm. The prism below (both triangular loops restarted with a
+# negative first Curve) threw "Incompatible surface 2 in transfinite volume
+# 1". Expected cells are Gmsh 4.15.2's, as keys 9xyz (triangle) and
+# (4x,4y,2z) (prism).
+const _GMSH_COLLAPSED_TRIANGLES = Set([
+    ((0,0,0),(0,3,0),(1,2,0)),((0,0,0),(1,2,0),(2,1,0)),((0,0,0),(2,1,0),(3,0,0)),
+    ((0,3,0),(0,6,0),(2,4,0)),((0,3,0),(1,2,0),(2,4,0)),((0,6,0),(0,9,0),(3,6,0)),
+    ((0,6,0),(2,4,0),(3,6,0)),((1,2,0),(2,1,0),(4,2,0)),((1,2,0),(2,4,0),(4,2,0)),
+    ((2,1,0),(3,0,0),(6,0,0)),((2,1,0),(4,2,0),(6,0,0)),((2,4,0),(3,6,0),(6,3,0)),
+    ((2,4,0),(4,2,0),(6,3,0)),((4,2,0),(6,0,0),(9,0,0)),((4,2,0),(6,3,0),(9,0,0))])
+const _GMSH_COLLAPSED_PRISM_TETS = Set([
+    ((0,0,0),(0,0,1),(0,2,1),(1,2,0)),((0,0,0),(0,0,1),(1,2,0),(2,0,0)),
+    ((0,0,0),(0,2,0),(0,2,1),(1,2,0)),((0,0,1),(0,0,2),(0,2,2),(1,2,1)),
+    ((0,0,1),(0,0,2),(1,2,1),(2,0,1)),((0,0,1),(0,2,1),(0,2,2),(1,2,1)),
+    ((0,0,1),(0,2,1),(1,2,0),(1,2,1)),((0,0,1),(1,2,0),(1,2,1),(2,0,0)),
+    ((0,0,1),(1,2,1),(2,0,0),(2,0,1)),((0,0,2),(0,2,2),(1,2,1),(1,2,2)),
+    ((0,0,2),(1,2,1),(1,2,2),(2,0,1)),((0,0,2),(1,2,2),(2,0,1),(2,0,2)),
+    ((0,2,0),(0,2,1),(0,4,1),(1,2,0)),((0,2,0),(0,4,0),(0,4,1),(1,2,0)),
+    ((0,2,1),(0,2,2),(0,4,2),(1,2,1)),((0,2,1),(0,4,1),(0,4,2),(1,2,1)),
+    ((0,2,1),(0,4,1),(1,2,0),(1,2,1)),((0,2,2),(0,4,2),(1,2,1),(1,2,2)),
+    ((0,4,0),(0,4,1),(1,2,0),(2,2,0)),((0,4,1),(0,4,2),(1,2,1),(2,2,1)),
+    ((0,4,1),(1,2,0),(1,2,1),(2,2,0)),((0,4,1),(1,2,1),(2,2,0),(2,2,1)),
+    ((0,4,2),(1,2,1),(1,2,2),(2,2,1)),((0,4,2),(1,2,2),(2,2,1),(2,2,2)),
+    ((1,2,0),(1,2,1),(2,0,0),(2,2,0)),((1,2,1),(1,2,2),(2,0,1),(2,2,1)),
+    ((1,2,1),(2,0,0),(2,0,1),(2,2,0)),((1,2,1),(2,0,1),(2,2,0),(2,2,1)),
+    ((1,2,2),(2,0,1),(2,0,2),(2,2,1)),((1,2,2),(2,0,2),(2,2,1),(2,2,2)),
+    ((2,0,0),(2,0,1),(2,2,0),(4,0,0)),((2,0,1),(2,0,2),(2,2,1),(4,0,1)),
+    ((2,0,1),(2,2,0),(2,2,1),(4,0,0)),((2,0,1),(2,2,1),(4,0,0),(4,0,1)),
+    ((2,0,2),(2,2,1),(2,2,2),(4,0,1)),((2,0,2),(2,2,2),(4,0,1),(4,0,2))])
+
+@testset "collapsed transfinite triangles take the GEdgeLoop apex" begin
+    triangle = """
+        Point(1)={0,0,0}; Point(2)={1,0,0}; Point(3)={0,1,0};
+        Line(1)={1,2}; Line(2)={1,3}; Line(3)={3,2};
+        Curve Loop(1)={-1,2,3}; Plane Surface(1)={1};
+        Transfinite Curve{:}=4;
+        Transfinite Surface{1};
+        """
+    @test lattice_cells(triangle, 2, (9, 9, 9)) == (13, _GMSH_COLLAPSED_TRIANGLES)
+    prism = """
+        Point(1)={0,0,0}; Point(2)={1,0,0}; Point(3)={0,1,0};
+        Point(4)={0,0,1}; Point(5)={1,0,1}; Point(6)={0,1,1};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,1};
+        Line(4)={1,4}; Line(5)={2,5}; Line(6)={3,6};
+        Line(7)={4,5}; Line(8)={5,6}; Line(9)={6,4};
+        Curve Loop(1)={-3,-2,-1}; Curve Loop(2)={9,7,8};
+        Curve Loop(3)={1,5,-7,-4}; Curve Loop(4)={2,6,-8,-5};
+        Curve Loop(5)={3,4,-9,-6};
+        Surface(1)={1}; Surface(2)={2};
+        Surface(3)={3}; Surface(4)={4}; Surface(5)={5};
+        Surface Loop(1)={1,2,3,4,5};
+        Volume(1)={1};
+        Transfinite Curve{:}=3;
+        Transfinite Surface{:};
+        Transfinite Volume{1};
+        """
+    @test lattice_cells(prism, 3, (4, 4, 2)) == (21, _GMSH_COLLAPSED_PRISM_TETS)
+end
+
 # Gmsh stores Reverse and Smoothing attributes on Curves and Surfaces only
 # (`setReverseMesh`, `setSmoothing`) and leaves every volume element
 # positive. `geo.mesh.set_reverse(3,…)` was stored and emitted all 48

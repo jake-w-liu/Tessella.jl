@@ -9547,24 +9547,26 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
         "$caller: transfinite Volume[$t] requires a prism boundary " *
         "(exactly two three-sided surfaces); found $(length(tri_faces))"))
 
-    # The collapsed apex of each triangular face is its first node — the
-    # kernel's `allow_corner_rotation` may shift which junction it is. The
-    # compact kernel has no apex: Gmsh's `GEdgeLoop` chains its boundary
-    # geometrically (unsigned, from the first loop curve's storage direction)
-    # and the chained corner order is the face's canonical orientation.
+    # Gmsh's `GEdgeLoop` chains each triangular boundary geometrically
+    # (unsigned, from the first loop curve's storage direction) and the
+    # chained corner order is the face's canonical orientation, as on the
+    # public surface path. The collapsed apex of each triangular face is its
+    # first node — the kernel's `allow_corner_rotation` may shift which
+    # junction it is. The compact kernel has no apex.
     apex_junction=Dict{Int,NTuple{3,Int}}()
     tri_kernels=Dict{Int,Tuple{Mesh,Int}}()
     chained=Dict{Int,Tuple{Vector{Int},Vector{Vector{NTuple{3,Float64}}}}}()
     for index in tri_faces
         face=faces_data[index]
+        # Explicit `Transfinite Surface … {corners}` pins replace the
+        # geometric chaining (upstream's explicit-corners branch).
+        face_junctions,face_sides=isempty(face.spec.corners) ?
+            _transfinite_chained_tri(m,face.signed_curves,
+                                     face.curve_points,
+                                     face.surf,caller) :
+            (face.junctions,face.curve_points)
+        chained[face.surf]=(face_junctions,face_sides)
         if compact
-            # Explicit `Transfinite Surface … {corners}` pins replace the
-            # geometric chaining (upstream's explicit-corners branch).
-            face_junctions,face_sides=isempty(face.spec.corners) ?
-                _transfinite_chained_tri(m,face.signed_curves,
-                                         face.curve_points,
-                                         face.surf,caller) :
-                (face.junctions,face.curve_points)
             kernel=mesh_transfinite_triangle(
                 face_sides[1],face_sides[2],face_sides[3];
                 arrangement=face.spec.arrangement,
@@ -9575,22 +9577,21 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
             apex_junction[face.surf]=(face_junctions[1],
                 face_junctions[2],face_junctions[3])
             tri_kernels[face.surf]=(kernel,0)
-            chained[face.surf]=(face_junctions,face_sides)
         else
-            s1,s2,s3=face.curve_points
             kernel=mesh_transfinite_triangle_collapsed(
-                s1,s2,s3;arrangement=face.spec.arrangement,
+                face_sides[1],face_sides[2],face_sides[3];
+                arrangement=face.spec.arrangement,
                 allow_corner_rotation=isempty(face.spec.corners),
                 project=face.ruled_tri ?
                     _transfinite_ruled_tri_project(m,face.surf,caller) :
                     nothing)
             apex=(kernel.coords[1,1],kernel.coords[2,1],kernel.coords[3,1])
-            r=findfirst(j->m.points[j]==apex,face.junctions::Vector{Int})
+            r=findfirst(j->m.points[j]==apex,face_junctions)
             r===nothing && throw(ErrorException(
                 "$caller: transfinite Surface[$(face.surf)] collapsed " *
                 "apex is not a boundary junction"))
-            apex_junction[face.surf]=(face.junctions[r],
-                face.junctions[mod1(r+1,3)],face.junctions[mod1(r+2,3)])
+            apex_junction[face.surf]=(face_junctions[r],
+                face_junctions[mod1(r+1,3)],face_junctions[mod1(r+2,3)])
             tri_kernels[face.surf]=(kernel,r)
         end
     end
@@ -9663,8 +9664,7 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
             _transfinite_volume_face_grid(m,t,face.surf,s8,caller;_mesh_input,_geometry_points)
         else
             kernel,r=tri_kernels[face.surf]
-            face_junctions,face_sides=compact ? chained[face.surf] :
-                (face.junctions,face.curve_points)
+            face_junctions,face_sides=chained[face.surf]
             _transfinite_prism_tri_face_grid(
                 m,t,face.surf,s8,kernel,r,face_junctions,face_sides,
                 caller;compact,_mesh_input,_geometry_points)
@@ -10382,6 +10382,16 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
         sphere_center,ruled_tri,composite=_transfinite_surface_sides(m,t,caller;_mesh_input,
             _geometry_points=_return_surface_production ? nothing : _geometry_points)
     if nside==3
+        # `findTransfiniteCorners` canonicalizes an unpinned boundary through
+        # `GEdgeLoop` for both triangle algorithms, so the lattice — the
+        # collapsed apex included — is independent of declared signs and
+        # welds bitwise onto a prism volume's canonical face grid. Emitted
+        # surface winding is reconciled below, without changing that
+        # interpolation frame.
+        if isempty(spec.corners)
+            junctions,curve_points=_transfinite_chained_tri(
+                m,signed_curves,curve_points,t,caller)
+        end
         s1,s2,s3=curve_points
         project=ruled_tri ? _transfinite_ruled_tri_project(m,t,caller) :
             nothing
@@ -10392,16 +10402,6 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
                     "$caller: transfinite Surface[$t] has mismatched " *
                     "boundary curve node counts ($(length(s1)), " *
                     "$(length(s2)), $(length(s3)))"))
-            # `findTransfiniteCorners` canonicalizes an unpinned boundary
-            # through `GEdgeLoop` so the compact lattice is independent of
-            # declared signs and welds bitwise onto a prism volume's canonical
-            # face grid. Emitted surface winding is reconciled below, without
-            # changing that interpolation frame.
-            if isempty(spec.corners)
-                junctions,curve_points=_transfinite_chained_tri(
-                    m,signed_curves,curve_points,t,caller)
-                s1,s2,s3=curve_points
-            end
             # `Recombine Surface` selects the `_patch` variant, which emits
             # quadrangle blocks where the arrangement pairs base triangles.
             if recombined
