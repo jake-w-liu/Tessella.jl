@@ -6864,7 +6864,11 @@ function _finish_mixed_read(acc,is_v4::Bool,source_identities=nothing;
     block_entities=Vector{Int32}[]
     external_element_tags=Vector{UInt64}[]
     ordered=sort!(collect(acc.buckets);by=first)
-    merged=(!is_v4 && acc.factory===nothing && !acc.track_source_events) ?
+    # The model import (`API.open`, `API.merge`) keeps the copies: Gmsh's
+    # reader does, and GridapGmsh's model construction in ASCENT sees every
+    # record as an element (test/interfaces/ascent_gmsh_parity_test.jl).
+    merged=(!is_v4 && acc.factory===nothing && !acc.track_source_events &&
+            source_identities===nothing) ?
         _msh2_merge_group_copies!(acc,ordered,coords) : nothing
     tag_to_ref=Dict{UInt64,ElementRef}()
     sizehint!(tag_to_ref,length(acc.element_tags))
@@ -6985,8 +6989,10 @@ function _finish_mixed_read(acc,is_v4::Bool,source_identities=nothing;
     elementary=!is_v4 &&
         (!isempty(acc.periodic_links) || declared_elementary || merged!==nothing) ?
         block_entities : nothing
+    # The model import gives the mesh entity metadata with the file's tags,
+    # so its rows keep those tags.
     data_sections,ancillary=_resolve_pending_data_sections(
-        acc,tag_to_ref,ordered;internal_numbering=data===nothing,
+        acc,tag_to_ref,ordered;internal_numbering=data===nothing && source_identities===nothing,
         aliases=merged===nothing ? Dict{UInt64,UInt64}() :
             Dict{UInt64,UInt64}(merged.aliases))
     !isempty(acc.ghost_elements) && acc.num_partitions<0 && throw(ArgumentError(

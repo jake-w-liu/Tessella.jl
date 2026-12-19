@@ -295,6 +295,27 @@ const OPAQUE_DATA = """
                 @test values_by_place(E.read_mixed_msh(out), kind) == expected
             end
         end
+        # `API.open` gives the mesh entity metadata with the file's tags, so
+        # there the rows keep those tags (with storage positions they landed
+        # on other nodes, and element rows were lost).
+        API = Tessella.API
+        for index in (1, 3)
+            nodes, cells, data, kind, expected = cases[index]
+            for version in (2.2, 4.1), binary in (0, 1)
+                API.initialize()
+                try
+                    API.option("General.Terminal", 0)
+                    API.open(joinpath(dir, "uid$index.msh"))
+                    API.option("Mesh.MshFileVersion", version)
+                    API.option("Mesh.Binary", binary)
+                    out = joinpath(dir, "api$index-$version-$binary.msh")
+                    API.write(out)
+                    @test values_by_place(E.read_mixed_msh(out), kind) == expected
+                finally
+                    API.finalize()
+                end
+            end
+        end
     end
     # Gmsh 4.15.2 opens an MSH4 file with a P0 prism (type 89), then crashes
     # on getElements and on a resave (access violation).
@@ -368,17 +389,15 @@ const GROUPED_V4 = """
         end
         # `-check` reported "inconsistent mesh: duplicate type 2 cell".
         @test (redirect_stdout(() -> Tessella.CLI.main([v2, "-check"]), devnull); true)
+        # `API.open` keeps every record as an element, as Gmsh 4.15.2 does
+        # (ascent_gmsh_parity_test.jl pins that for GridapGmsh).
         API = Tessella.API
         API.initialize()
         try
             API.option("General.Terminal", 0)
             API.open(v2)
-            @test length(API.mesh.get_elements(2)[2][1]) == 2
+            @test length(API.mesh.get_elements(2)[2][1]) == 4
             @test sort([tag for (dim, tag) in API.model.get_physical_groups(2)]) == [3, 8]
-            out = joinpath(dir, "api22.msh")
-            API.option("Mesh.MshFileVersion", 2.2)
-            API.write(out)
-            @test members(E.read_mixed_msh(out)) == members(reference)
         finally
             API.finalize()
         end
