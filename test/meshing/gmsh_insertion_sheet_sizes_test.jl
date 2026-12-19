@@ -148,4 +148,20 @@ end
         A.finalize()
     end
 end
+
+# Gmsh 4.15.2 inserts without an iteration limit (Mesh.MaxIterDelaunay3D is
+# 0). Each iteration pops a cell once, so the node limit bounds the loop; a
+# default of one million iterations, a tenth of the node limit, stopped a
+# unit cube refined to size 0.0085 (about two million vertices) with
+# "iteration limit reached" after its first million insertions.
+@testset "insertion is bounded by the node limit, not an iteration count" begin
+    @test M3._GMSH3_MAX_ITERATIONS >= M3.PIPELINE_DEFAULT_MAX_NODES
+    box = M3.mesh_box(0, 1, 0, 1, 0, 1; hmax=0.5)
+    sizes = Dict(Int32(i) => 0.1 for i in axes(box.coords, 2))
+    refine(; limits...) = M3._refine_gmsh_delaunay3(box, (x, y, z) -> 0.1;
+        extend_boundary=false, minimize_boundary=true, embedded_sizes=sizes, limits...)
+    refined = refine(max_iterations=M3._GMSH3_MAX_ITERATIONS)
+    @test size(refined.coords, 2) > 2 * size(box.coords, 2) && Tessella.validate(refined).ok
+    @test_throws ArgumentError refine(max_nodes=size(box.coords, 2) + 1)
+end
 end
