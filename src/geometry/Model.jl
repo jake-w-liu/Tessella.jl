@@ -8219,29 +8219,35 @@ function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_ang
                                       Dict{Tuple{Int,Float64},Float64}(),
                                   _periodic_positions=nothing)
     algorithm=_normal_surface_mesh_algorithm(m,t,caller;metric=true)
+    # Every built-in Plane producer below emits its mean-plane frame's
+    # winding; `_gmsh_native_builtin_plane_orientation` is orientMeshGFace.
     if algorithm==1 && (_return_surface_production || _mesh_input!==nothing) &&
        _gmsh_native_meshadapt_admitted(m,t)
         options=_model_algorithm_size_options(m,_mesh1d_options,caller)
-        return _gmsh_native_meshadapt_surface(m,t,options,_mesh_input,
+        production=_gmsh_native_meshadapt_surface(m,t,options,_mesh_input,
             _mesh_node_high_water,caller;size_field,
             element_high_water=_mesh_element_high_water,forced,
-            _periodic_positions),get(m.embeds,(2,t),NTuple{2,Int}[])
+            _periodic_positions)
+        return _gmsh_native_builtin_plane_orientation(m,t,production,caller),
+            get(m.embeds,(2,t),NTuple{2,Int}[])
     end
-    algorithm==1 && return ((Base.inferencebarrier(_meshadapt_surface_algorithm_mesh)(m,t,caller;
+    algorithm==1 && return _gmsh_native_builtin_plane_orientation(m,t,
+        ((Base.inferencebarrier(_meshadapt_surface_algorithm_mesh)(m,t,caller;
         size_field,_mesh_input,_mesh1d_options,_mesh_node_high_water,
-        _mesh_element_high_water,_boundary_regrade))::_ModelSurfaceProduction),
+        _mesh_element_high_water,_boundary_regrade))::_ModelSurfaceProduction),caller),
         get(m.embeds,(2,t),NTuple{2,Int}[])
     # Upstream's algorithm 7 (BAMG) selects the native metric-driven surface
     # construction: the conforming tensor-bisection producer, fed by the
     # selected tensor background field or the isotropic scalar-context metric.
     # Non-planar and other unsupported Surface contexts reject through its
     # admission contract rather than being silently substituted.
-    algorithm==7 && return ((Base.inferencebarrier(_metric_surface_algorithm_mesh)(m,t,caller;
+    algorithm==7 && return _gmsh_native_builtin_plane_orientation(m,t,
+        ((Base.inferencebarrier(_metric_surface_algorithm_mesh)(m,t,caller;
         size_field=size_field,_mesh_input=_mesh_input,
         _mesh1d_options=_mesh1d_options,
         _mesh_node_high_water=_mesh_node_high_water,
         _mesh_element_high_water=_mesh_element_high_water,
-        _boundary_regrade=_boundary_regrade))::_ModelSurfaceProduction),
+        _boundary_regrade=_boundary_regrade))::_ModelSurfaceProduction),caller),
         get(m.embeds,(2,t),NTuple{2,Int}[])
     geometry=get(m.surface_geometry,t,nothing)
     builtin_plane=_surface_type(m,t)===:plane &&
@@ -8258,7 +8264,8 @@ function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_ang
             _mesh_node_high_water,caller;algorithm,size_field,
             element_high_water=_mesh_element_high_water,forced,
             _periodic_positions)
-        return production,get(m.embeds,(2,t),NTuple{2,Int}[])
+        return _gmsh_native_builtin_plane_orientation(m,t,production,caller),
+            get(m.embeds,(2,t),NTuple{2,Int}[])
     end
     # A declared `Surface` is a `RuledSurface` GFace in Gmsh whether or not its
     # boundary is coplanar: `meshGenerator` meshes its own ruled parameters.

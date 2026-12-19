@@ -169,6 +169,55 @@ function _gmsh_native_surface_canonical_orientation(m,tag,mesh,physical,caller)
     return _reversed_surface_mesh(mesh,caller,tag)
 end
 
+# orientMeshGFace on a built-in Plane. Its producers emit the winding of the
+# mean-plane frame, which `computeMeanPlane` fits to Curve samples taken in
+# each Curve's own direction; `gmshFace::normal` instead orients the Plane by
+# the winding of its signed Curve Loops. A negative exterior loop, or a loop of
+# negated Curves ({-4,-3,-2,-1}), turns that normal over the same frame, and
+# Gmsh 4.15.2 then reverses every cell. The first nondegenerate cell is
+# compared with the normal `model_normal` (the API's `getNormal`) reports at
+# its centroid; a Reverse constraint the producer has already applied flips
+# the expected side. A periodic slave keeps its master's copied winding, as
+# upstream leaves `getMeshMaster() != gf` alone. The flip is recorded like
+# the OCC Plane's, so a Volume meshed in the same generate() still reads the
+# cells as the producer left them.
+function _gmsh_native_builtin_plane_orientation(m::GeoModel,tag::Int,production,caller)
+    _surface_type(m,tag)===:plane || return production
+    geometry=get(m.surface_geometry,tag,nothing)
+    geometry!==nothing && hasproperty(geometry,:occ) && return production
+    haskey(m.periodic,(2,tag)) && return production
+    mesh=production isa _ModelSurfaceProduction ? production.mesh : production
+    mesh isa Union{Mesh,MixedMesh} || return production
+    blocks=mesh isa Mesh ? (mesh.tris,) :
+        Tuple(block.nodes for block in mesh.blocks
+            if block isa ElementBlock && msh_dimension(block.msh)==2)
+    coords=mesh.coords
+    point(row)=(coords[1,row],coords[2,row],coords[3,row])
+    expected=get(m.meshing.reverse,(2,tag),false) ? -1.0 : 1.0
+    for cells in blocks,column in axes(cells,2)
+        a=point(cells[1,column]);b=point(cells[2,column]);c=point(cells[3,column])
+        winding=_model_orientation_cross(_model_orientation_sub(b,a),
+            _model_orientation_sub(c,a))
+        winding==(0.0,0.0,0.0) && continue
+        centroid=[(a[axis]+b[axis]+c[axis])/3 for axis in 1:3]
+        normal=model_normal(m,tag,model_parametrization(m,2,tag,centroid))
+        product=_model_orientation_dot(winding,(normal[1],normal[2],normal[3]))
+        product==0.0 && continue
+        (product>0.0)==(expected>0.0) && return production
+        _model_record_orientation_flip!(m,tag)
+        reversed=_reversed_surface_mesh(mesh,caller,tag)
+        production isa _ModelSurfaceProduction || return reversed
+        return _ModelSurfaceProduction(reversed,production.node_tags,
+            production.node_owners,production.node_parameters,
+            production.retained_nodes,production.node_high_water,
+            production.element_tags,production.element_high_water,
+            production.birth_rows,production.constructor_mesh,
+            production.source_node_updates,production.native_recombine_events,
+            production.curve_chains)
+    end
+    return production
+end
+
 struct _ModelSurfaceSource
     x::Vector{Float64}
     y::Vector{Float64}
