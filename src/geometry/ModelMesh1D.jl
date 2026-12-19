@@ -14,8 +14,7 @@
 
 import ..SizeField: field_value, metric_at
 using ..SizeField: AbstractAnisoField, Metric3, isotropic_metric,
-                   size_at, _gmsh_metric_intersection, _metric_scale,
-                   metric_aniso_cap
+                   size_at, _gmsh_metric_intersection, _metric_scale
 
 # Mesh-time option bundle — values mirrored from the `.geo`/API option store
 # each time a model mesh runs, mirroring upstream's global `CTX::mesh` reads.
@@ -801,7 +800,9 @@ function _model_vertex_bgm_metric(m::GeoModel,point::Int,xyz,
     factor=options.lc_factor
     (factor!=0 && factor!=1) &&
         (metric=_metric_scale(metric,inv(factor*factor)))
-    metric=metric_aniso_cap(metric,options.aniso_max)
+    # `Mesh.AnisoMax` is no BGM_MeshMetric term: only BAMG bounds a face's
+    # metric with it (`_MetricTangentAnisoBound`). Gmsh 4.15.2 keeps the
+    # 50/5/50/5 Lines of a 0.02 x 0.2 tensor square under AnisoMax=4.
     return metric
 end
 
@@ -853,7 +854,6 @@ function _model_curve_bgm_metric(m::GeoModel,curve::Integer,u::Float64,xyz,
     factor=options.lc_factor
     (factor!=0 && factor!=1) &&
         (metric=_metric_scale(metric,inv(factor*factor)))
-    metric=metric_aniso_cap(metric,options.aniso_max)
     return metric
 end
 

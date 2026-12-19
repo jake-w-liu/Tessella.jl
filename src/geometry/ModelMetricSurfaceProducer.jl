@@ -1,6 +1,6 @@
 using ..SizeField: AbstractAnisoField, metric_edge_length,
                    isotropic_metric, BoundedSize, GMSH_MAX_SIZE
-import ..SizeField: metric_at, field_value, metric_aniso_cap, metric_size,
+import ..SizeField: metric_at, field_value, metric_size,
                     _gmsh_metric_intersection, Metric3
 using ..PipelineSupport: pipeline_float, pipeline_limit, PIPELINE_DEFAULT_MAX_NODES
 using ..Mesh3D: _EHeap, _hpush!, _hpop!
@@ -3257,28 +3257,128 @@ _metric_grading_field(field,lc_factor::Float64)=
     isfinite(lc_factor) && lc_factor>0 && lc_factor!=1 ?
         _MetricUnfactored(field,lc_factor*lc_factor) : field
 
-# Upstream `BGM_MeshMetric` applies `CTX::mesh.aniso_max` after the field's
-# own bound and the `lcFactor` rescale — the same terminal clamp
-# `_model_curve_bgm_metric` applies before it hands the integrand to the
-# boundary grader. Resolving the producer's certificate metric with the
-# identical clamp keeps the strict retained-boundary and interior
-# `metric_edge_length` certificates on the metric the whole pass graded to,
-# instead of a stiffer uncapped tensor the boundary products can never have
-# been generated against.
-struct _MetricAnisoCapped{F<:AbstractAnisoField} <: AbstractAnisoField
+# `Mesh.AnisoMax` for `Mesh.Algorithm=7`. It is no `BGM_MeshMetric` term:
+# meshGFaceBamg hands it to BAMG (args[16]), whose `BoundAnisotropy` runs
+# `BoundAniso2(1/anisoMax²)` on each vertex's 2x2 face metric and raises the
+# smaller eigenvalue to λmax/anisoMax², refining the coarse direction until
+# hmax/hmin <= anisoMax (anisoMax below 1 acts as 1). The bound acts here on
+# the restriction R = T'MT to an orthonormal tangent frame T — on a plane that
+# is BAMG's own metric, a Plane's parametrization being orthonormal — and the
+# rank-one update M + δww' along the coarse in-plane eigenvector w gives every
+# in-plane chord the bounded metric length (it depends on the plane only, not
+# on the basis). Gmsh 4.15.2, unit square with h=(0.02,0.2): 552 triangles,
+# 1408 with Mesh.AnisoMax=4. BAMG keeps the boundary Lines as required edges
+# and leaves stretched cells along them (50/5 Lines per side either way);
+# here every retained boundary cell must satisfy the face metric, so the
+# Lines of the face's coarse direction are graded under the bounded metric
+# too. `tangent(x,y,z)` returns T.
+struct _MetricTangentAnisoBound{F<:AbstractAnisoField,T} <: AbstractAnisoField
     input::F
-    aniso_max::Float64
+    tangent::T
+    coefficient::Float64
 end
-metric_at(field::_MetricAnisoCapped,x,y,z)=
-    metric_aniso_cap(metric_at(field.input,x,y,z),field.aniso_max)
-metric_at(field::_MetricAnisoCapped,x,y,z,entity::Tuple{T,U}) where
+
+_metric_aniso_bound_active(aniso_max::Float64)=!isnan(aniso_max) && aniso_max<1e33
+
+function _metric_tangent_aniso_bound(field,tangent,aniso_max::Float64)
+    _metric_aniso_bound_active(aniso_max) || return field
+    return _MetricTangentAnisoBound(field,tangent,inv(max(aniso_max,1.0))^2)
+end
+
+# An orthonormal tangent frame of the plane normal to `normal`.
+function _metric_tangent_frame(normal)
+    n=_b3unit((Float64(normal[1]),Float64(normal[2]),Float64(normal[3])))
+    reference=abs(n[1])<=abs(n[2]) && abs(n[1])<=abs(n[3]) ? (1.0,0.0,0.0) :
+        abs(n[2])<=abs(n[3]) ? (0.0,1.0,0.0) : (0.0,0.0,1.0)
+    first=_b3unit(_b3cross(n,reference))
+    return first,_b3cross(n,first)
+end
+
+@inline _metric_quadratic(m,a,b)=
+    m.m11*a[1]*b[1]+m.m22*a[2]*b[2]+m.m33*a[3]*b[3]+
+    m.m12*(a[1]*b[2]+a[2]*b[1])+m.m13*(a[1]*b[3]+a[3]*b[1])+
+    m.m23*(a[2]*b[3]+a[3]*b[2])
+
+function _metric_bound_tangent(m::Metric3,frame,coefficient::Float64)
+    t1,t2=frame
+    a=_metric_quadratic(m,t1,t1);b=_metric_quadratic(m,t1,t2)
+    c=_metric_quadratic(m,t2,t2)
+    (isfinite(a) && isfinite(b) && isfinite(c)) || return m
+    largest=(a+c)/2+hypot((a-c)/2,b)
+    largest>0 || return m
+    # The determinant over the larger root keeps the smaller one accurate
+    # when the restriction is strongly anisotropic.
+    smallest=max((a*c-b*b)/largest,0.0)
+    increment=largest*coefficient-smallest
+    increment>0 || return m
+    # Eigenvector of the smaller root: the better conditioned of the two
+    # rows of R - λI.
+    v=if b==0
+        a<=c ? (1.0,0.0) : (0.0,1.0)
+    else
+        first=(b,smallest-a);second=(smallest-c,b)
+        hypot(first...)>=hypot(second...) ? first : second
+    end
+    scale=hypot(v...)
+    w=_b3unit(((v[1]*t1[1]+v[2]*t2[1])/scale,(v[1]*t1[2]+v[2]*t2[2])/scale,
+               (v[1]*t1[3]+v[2]*t2[3])/scale))
+    return Metric3(m.m11+increment*w[1]*w[1],m.m22+increment*w[2]*w[2],
+        m.m33+increment*w[3]*w[3],m.m12+increment*w[1]*w[2],
+        m.m13+increment*w[1]*w[3],m.m23+increment*w[2]*w[3])
+end
+
+metric_at(field::_MetricTangentAnisoBound,x,y,z)=
+    _metric_bound_tangent(metric_at(field.input,x,y,z),
+        field.tangent(x,y,z),field.coefficient)
+metric_at(field::_MetricTangentAnisoBound,x,y,z,entity::Tuple{T,U}) where
         {T<:Integer,U<:Integer}=
-    metric_aniso_cap(metric_at(field.input,x,y,z,entity),field.aniso_max)
-field_value(field::_MetricAnisoCapped,x,y,z)=
+    _metric_bound_tangent(metric_at(field.input,x,y,z,entity),
+        field.tangent(x,y,z),field.coefficient)
+field_value(field::_MetricTangentAnisoBound,x,y,z)=
     metric_size(metric_at(field,x,y,z))
-field_value(field::_MetricAnisoCapped,x,y,z,entity::Tuple{T,U}) where
+field_value(field::_MetricTangentAnisoBound,x,y,z,entity::Tuple{T,U}) where
         {T<:Integer,U<:Integer}=
     metric_size(metric_at(field,x,y,z,entity))
+
+# Tangent frames for the bound: a plane's constant parametrization basis, or,
+# on a curved chart, the plane normal to the surface at the closest point —
+# the certificates also sample chord midpoints, which leave the surface.
+struct _MetricPlaneTangent
+    frame::NTuple{2,NTuple{3,Float64}}
+end
+(tangent::_MetricPlaneTangent)(x,y,z)=tangent.frame
+struct _MetricOCCTangent{G}
+    geometry::G
+    caller::String
+end
+function (tangent::_MetricOCCTangent)(x,y,z)
+    point=(Float64(x),Float64(y),Float64(z))
+    uv=_occ_surface_project(tangent.geometry,point)
+    uv===nothing && throw(ArgumentError(
+        "$(tangent.caller): Mesh.AnisoMax cannot project $point onto its Surface"))
+    return _metric_tangent_frame(_brep_surface_normal(tangent.geometry,
+        Float64(uv[1]),Float64(uv[2])))
+end
+struct _MetricModelTangent
+    model::GeoModel
+    tag::Int
+end
+function (tangent::_MetricModelTangent)(x,y,z)
+    m=tangent.model;tag=tangent.tag
+    return _metric_tangent_frame(model_normal(m,tag,
+        model_parametrization(m,2,tag,[Float64(x),Float64(y),Float64(z)])))
+end
+
+function _metric_surface_tangent(m::GeoModel,tag::Int,options,caller::AbstractString)
+    geometry=get(m.surface_geometry,tag,nothing)
+    if geometry!==nothing && hasproperty(geometry,:occ)
+        geometry.occ===:plane && return _MetricPlaneTangent(_metric_tangent_frame(geometry.axis))
+        return _MetricOCCTangent(geometry,String(caller))
+    end
+    _surface_type(m,tag)===:plane && return _MetricPlaneTangent(_metric_tangent_frame(
+        _gmsh_native_surface_frame(m,tag,options,caller).normal))
+    return _MetricModelTangent(m,tag)
+end
 
 # Resolve the producer's metric field the way `BGM_MeshMetric` resolves the
 # metric BAMG reads: `options.inner_field` is the raw selected background and
@@ -3297,9 +3397,10 @@ function _metric_surface_algorithm_field(m::GeoModel,tag::Int,options,
         lc_max=isnan(options.lc_max) ? GMSH_MAX_SIZE : options.lc_max
         lo=min(lc_min,lc_max)
         hi=max(lo,min(lc_max,options.ctx_lc))
-        return _MetricAnisoCapped(
-            BoundedSize(raw;size_max=hi,factor=options.lc_factor),
-            options.aniso_max)
+        bounded=BoundedSize(raw;size_max=hi,factor=options.lc_factor)
+        _metric_aniso_bound_active(options.aniso_max) || return bounded
+        return _metric_tangent_aniso_bound(bounded,
+            _metric_surface_tangent(m,tag,options,caller),options.aniso_max)
     end
     return _MetricIsotropicSize(_MetricBackgroundIsotropic(
         _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller)))
