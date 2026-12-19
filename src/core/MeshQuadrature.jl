@@ -206,7 +206,31 @@ include("MeshQuadratureSimplex.jl")
 # Authority: the low-order economical tables in Gmsh 4.15.2's
 # GaussQuadratureQuad.cpp and GaussQuadratureHex.cpp. Higher orders use the
 # canonical tensor constructors below, as Gmsh does.
-function _quadrangle_gauss(order::Int)
+#
+# Two of these tables are not what they mean to be. GQQ7 (quadrangle Gauss2)
+# is Radon's 7-point rule with the y of its four corner points copied from
+# their x, sqrt(3/5) instead of sqrt(1/3): it integrates v^2 to 1.926 instead
+# of 4/3, so it is not even exact to degree 2. The 6-point hexahedron table
+# (Gauss1) has 8 digits, 0.40824826 for 1/sqrt(6) = 0.40824829 among them,
+# and misses even its degree-0 integral by 2e-10; the 3-point quadrangle
+# table has 12 digits and y = 2^(-1/4) where Stroud's degree-2 rule has
+# 1/sqrt(2), so it is exact to degree 1 only. `gmsh_tables=false` serves
+# Tessella's own integrations correct rules with the same number of points:
+# Radon's rule (degree 5), Stroud's rule (degree 2) and the 6-point rule in
+# full precision (degree 3).
+function _quadrangle_gauss(order::Int,gmsh_tables::Bool=true)
+    if !gmsh_tables
+        order==1 && return _flatten_rule(
+            ((sqrt(2/3),0.0,0.0),(-1/sqrt(6),1/sqrt(2),0.0),
+             (-1/sqrt(6),-1/sqrt(2),0.0)),(4/3,4/3,4/3))
+        order==2 || error(
+            "MeshQuadrature: internal economical quadrangle order is invalid")
+        r=sqrt(14/15);s=sqrt(3/5);t=sqrt(1/3)
+        return _flatten_rule(
+            ((0.0,0.0,0.0),(0.0,r,0.0),(0.0,-r,0.0),
+             (s,t,0.0),(s,-t,0.0),(-s,t,0.0),(-s,-t,0.0)),
+            (8/7,20/63,20/63,5/9,5/9,5/9,5/9))
+    end
     order==1 && return _flatten_rule(
         ((0.816496580928,0.0,0.0),
          (-0.408248290464,0.840896415255,0.0),
@@ -228,7 +252,13 @@ function _quadrangle_gauss(order::Int)
          0.5555555555555556,0.5555555555555556))
 end
 
-function _hexahedron_gauss_one()
+function _hexahedron_gauss_one(gmsh_tables::Bool=true)
+    if !gmsh_tables
+        a=1/sqrt(6);b=1/sqrt(2);c=1/sqrt(3);d=sqrt(2/3)
+        return _flatten_rule(
+            ((a,b,-c),(a,-b,-c),(-a,b,c),(-a,-b,c),(-d,0.0,-c),(d,0.0,c)),
+            (4/3,4/3,4/3,4/3,4/3,4/3))
+    end
     return _flatten_rule(
         ((0.40824826,0.70710678,-0.57735027),
          (0.40824826,-0.70710678,-0.57735027),
@@ -414,7 +444,7 @@ function _pyramid_rule(order::Int,caller::AbstractString)
 end
 
 """
-    mesh_integration_points(element_type, integration_type)
+    mesh_integration_points(element_type, integration_type; gmsh_tables=true)
 
 Return detached `(local_coordinates, weights)` for any fixed-node family with a
 Gmsh 4.15.2 integration rule. `integration_type` is `GaussN` or
@@ -423,10 +453,21 @@ economical tables through order 20, while Tetrahedron rules use economical
 tables through order 21; higher orders and `CompositeGaussN` use bounded tensor
 constructions. Prism rules combine the corresponding Triangle and Line rules.
 Trihedra have no rule in the pinned Gmsh release.
+
+With the default `gmsh_tables=true` the rules are Gmsh's, point for point, as
+`getIntegrationPoints` returns them, defects included: Gmsh's quadrangle
+`Gauss2` table is not exact for `v^2` (it gives 1.926 for 4/3), its
+hexahedron `Gauss1` table has 8 digits and its quadrangle `Gauss1` table 12.
+Integrations that compute a quantity pass `gmsh_tables=false` and get correct
+rules with the same number of points: Radon's 7-point rule (exact to degree 5)
+for quadrangle `Gauss2`, Stroud's 3-point degree-2 rule for quadrangle
+`Gauss1` and the 6-point degree-3 hexahedron rule in full precision. Every
+other rule is the same either way.
 """
 function mesh_integration_points(element_type,integration_type;
                                  caller::AbstractString=
-                                     "mesh_integration_points")
+                                     "mesh_integration_points",
+                                 gmsh_tables::Bool=true)
     spec=_quadrature_element_spec(element_type,caller)
     composite,order=_integration_rule(integration_type,caller)
     family=spec.family
@@ -439,10 +480,10 @@ function mesh_integration_points(element_type,integration_type;
                (composite ? _tetrahedron_composite(order,caller) :
                             _tetrahedron_gauss(order,caller))
     elseif family===:qua
-        !composite && order in (1,2) && return _quadrangle_gauss(order)
+        !composite && order in (1,2) && return _quadrangle_gauss(order,gmsh_tables)
         return _cartesian_tensor_rule(:qua,order,caller)
     elseif family===:hex
-        !composite && order==1 && return _hexahedron_gauss_one()
+        !composite && order==1 && return _hexahedron_gauss_one(gmsh_tables)
         return _cartesian_tensor_rule(:hex,order,caller)
     elseif family===:pri
         return _prism_rule(order,composite,caller)

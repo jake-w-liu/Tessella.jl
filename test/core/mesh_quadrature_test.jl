@@ -448,3 +448,34 @@ end
 #   across complete, serendipity, and order-zero family types.
 # - Allocating before the family-specific total-point preflight is rejected by
 #   the first over-limit quadrangle, hexahedron, prism, and pyramid requests.
+
+# Gmsh 4.15.2's quadrangle Gauss2 table (GQQ7) is Radon's 7-point rule with the
+# y of its corner points copied from x: it integrates v^2 over [-1,1]^2 to
+# 1.926 instead of 4/3, so a load vector on a trapezoid is 5.6% off per node.
+# getIntegrationPoints keeps Gmsh's tables; gmsh_tables=false is for
+# integrations that compute something.
+@testset "Corrected low-order quadrangle and hexahedron tables" begin
+    exact(a, b) = (isodd(a) || isodd(b)) ? 0.0 : 4.0 / ((a + 1) * (b + 1))
+    exact(a, b, c) = (isodd(a) || isodd(b) || isodd(c)) ? 0.0 :
+        8.0 / ((a + 1) * (b + 1) * (c + 1))
+    moment(p, w, a, b) = sum(w[i] * p[3i-2]^a * p[3i-1]^b for i in eachindex(w))
+    moment(p, w, a, b, c) = sum(w[i] * p[3i-2]^a * p[3i-1]^b * p[3i]^c for i in eachindex(w))
+    gmsh_points, gmsh_weights = mesh_integration_points(3, "Gauss2")
+    @test abs(moment(gmsh_points, gmsh_weights, 0, 2) - 4 / 3) > 0.5
+    for (name, degree, count) in (("Gauss2", 5, 7), ("Gauss1", 2, 3))
+        points, weights = mesh_integration_points(3, name; gmsh_tables = false)
+        @test length(weights) == count
+        @test all(abs(moment(points, weights, a, b) - exact(a, b)) < 1e-14
+                  for a in 0:degree for b in 0:degree - a)
+    end
+    points, weights = mesh_integration_points(5, "Gauss1"; gmsh_tables = false)
+    @test length(weights) == 6
+    @test all(abs(moment(points, weights, a, b, c) - exact(a, b, c)) < 1e-14
+              for a in 0:3 for b in 0:3 - a for c in 0:3 - a - b)
+    for family in (1, 2, 3, 4, 5, 6, 7), order in 0:8, prefix in ("Gauss", "CompositeGauss")
+        (family in (3, 5) && prefix == "Gauss" && order <= 2 &&
+         !(family == 5 && order != 1) && order >= 1) && continue
+        @test mesh_integration_points(family, prefix * string(order)) ==
+              mesh_integration_points(family, prefix * string(order); gmsh_tables = false)
+    end
+end
