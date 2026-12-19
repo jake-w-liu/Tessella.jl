@@ -1771,6 +1771,7 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                 (es[eidx]=_brep_edge_splits(e.curve,ps,e.t0,e.t1,tol))
         end
     end
+    _brep_snap_touch_pierces!(esplits,reps,sections)
     sec_cuts=Dict{Int,Vector{Float64}}()
     imps=[[Dict{Int,Vector{NamedTuple}}() for _ in reps[i].faces]
           for i in 1:N]
@@ -1910,6 +1911,8 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
     end
     # sections crossing each other on a shared face cut each other there
     _brep_section_crossings!(sec_cuts,sections,esec_skip,tol;solids=reps)
+    # and where three operands meet inside their faces
+    triples=_brep_section_triple_cuts!(sec_cuts,sections,esec_skip,reps,tol)
     # sections touching a face's boundary are cut where its edge is split
     _brep_section_touch_cuts!(sec_cuts,sections,esec_skip,reps,esplits,tol)
     sec_edges=NamedTuple[]
@@ -1946,9 +1949,12 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
             for (s0,s1) in _brep_split_ranges(lo,hi,cuts,tol)
                 a0=s0-lo<tol ? va : nothing
                 a1=s1-hi>-tol ? vb : nothing
+                # a meeting of three operands: one vertex and node for all
+                P0=_brep_triple_at(triples,si,s0,tol)
+                P1=_brep_triple_at(triples,si,s1,tol)
                 push!(sec_edges,(curve=sec.curve,t0=s0,t1=s1,
-                                 v0=_brep_sec_vfix(a0),
-                                 v1=_brep_sec_vfix(a1)))
+                                 v0=P0===nothing ? _brep_sec_vfix(a0) : P0,
+                                 v1=P1===nothing ? _brep_sec_vfix(a1) : P1))
                 se=length(sec_edges)
                 push!(sec_ops,(sec.oi,sec.oj))
                 fa=reps[sec.oi].faces[sec.fa]
@@ -1956,13 +1962,17 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                 push!(secs_pf[sec.oi][sec.fa],
                       (se=se,span=(s0,s1),pc=sec.pcA,crv=sec.curve,
                        anc0=a0,anc1=a1,myside=1,
-                       fix0=_brep_anchor_uv(fa,1,a0),
-                       fix1=_brep_anchor_uv(fa,1,a1)))
+                       fix0=P0===nothing ? _brep_anchor_uv(fa,1,a0) :
+                            _brep_triple_uv(fa,P0),
+                       fix1=P1===nothing ? _brep_anchor_uv(fa,1,a1) :
+                            _brep_triple_uv(fa,P1)))
                 push!(secs_pf[sec.oj][sec.fb],
                       (se=se,span=(s0,s1),pc=sec.pcB,crv=sec.curve,
                        anc0=a0,anc1=a1,myside=2,
-                       fix0=_brep_anchor_uv(fb,2,a0),
-                       fix1=_brep_anchor_uv(fb,2,a1)))
+                       fix0=P0===nothing ? _brep_anchor_uv(fb,2,a0) :
+                            _brep_triple_uv(fb,P0),
+                       fix1=P1===nothing ? _brep_anchor_uv(fb,2,a1) :
+                            _brep_triple_uv(fb,P1)))
             end
         end
     end

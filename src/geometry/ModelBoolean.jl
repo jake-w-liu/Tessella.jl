@@ -2452,9 +2452,15 @@ function _brep_sec_vertex(solids,oi,oj,esA,esB,sec,s,tol,mscale;
                     "projd=$(round(projd,sigdigits=3)) " *
                     "projedge=$(proj===nothing ? -1 : proj[2]) uvtol=$uvtol")
         end
+        # The uv reach is 1e-4 of the coordinates' magnitude, and a chart's
+        # coordinates can be lengths: the axial span of a 0.3 mm tee's branch
+        # is 9e-4, and a section 3.4e-4 above its bottom circle was anchored
+        # onto it and split it. Its point in space must lie within the same
+        # slack of the edge as a fitted end's pierce may.
+        slack=analytic ? 50snap3 : 5e-3*mscale
         if res!==nothing && bestd<snap3
             recs[side]=res
-        elseif proj!==nothing && projd<=uvtol
+        elseif proj!==nothing && projd<=uvtol && _b3dist(p3,proj[1])<=slack
             # the endpoint sits on proj's edge in uv; if it also lies
             # within the section's 3-D slack of a registered pierce on
             # the same edge, the canonical pierce param keeps every
@@ -3112,6 +3118,55 @@ function _brep_sec_cylinder_sphere(cy,sp,cy_is_a,caller)
     return out
 end
 
+# The tolerance within which two cylinders' radii are equal, and their axes
+# meet, for the exact two-ellipse section (`_brep_sec_cylinder_cylinder`).
+_brep_cyl_equal_rtol(ca,cb)=max(1e-9*max(ca.radius,cb.radius),
+    16eps(max(maximum(abs,ca.center),maximum(abs,cb.center),
+              ca.radius,cb.radius)))
+
+# Two cylinders whose radii agree within `_brep_cyl_equal_rtol` are cut as
+# equal: two ellipses crossing where the cylinders touch, O ± r·(a×b)/|a×b|.
+# An operand edge running through such a point pierces the other cylinder
+# beside it, at a root the radius difference moves by its square root: in a
+# tee of radii 0.003 and 0.003(1+1e-12) the branch's seam pierced the main
+# cylinder 4.2e-9 from the touch point. The anchoring of section ends tied
+# the ellipses to that pierce, and their result vertex lay off the ellipse
+# by more than a curve's end may ("Curve[6] geometry is inconsistent with
+# its endpoints"). At an offset of 100 the coordinate rounding made the
+# pierce a tangency as well, and the fuse matched Gmsh's. Pierces within
+# that square-root reach of a touch point are moved onto it: the contact
+# is the tangency the sections take it for. `sections` carry their faces as
+# (oi,fa) and (oj,fb), operands 1 and 2 when unnamed.
+function _brep_snap_touch_pierces!(esplits,solids,sections)
+    touches=Tuple{NTuple{3,Float64},Float64}[]
+    for sec in sections
+        sec.curve.kind===:ellipse || continue
+        ca=solids[get(sec,:oi,1)].faces[sec.fa].sg
+        cb=solids[get(sec,:oj,2)].faces[sec.fb].sg
+        (ca.occ===:cylinder && cb.occ===:cylinder) || continue
+        rtol=_brep_cyl_equal_rtol(ca,cb)
+        gap=abs(ca.radius-cb.radius)
+        (0<gap<=rtol) || continue
+        m=_b3cross(_b3unit(ca.axis),_b3unit(cb.axis));mm=_b3norm(m)
+        mm>_BREP_TOL || continue
+        reach=4*sqrt(2*max(ca.radius,cb.radius)*rtol)
+        for sg in (1.0,-1.0)
+            T=_b3add(sec.curve.c,_b3mul(m,sg*ca.radius/mm))
+            any(x->_b3dist(x[1],T)<=reach,touches) || push!(touches,(T,reach))
+        end
+    end
+    isempty(touches) && return nothing
+    for (k,S) in enumerate(solids), (eidx,ps) in esplits[k]
+        e=S.edges[eidx]
+        for i in eachindex(ps), (T,reach) in touches
+            _b3dist(_brep_curve_eval(e.curve,ps[i]),T)<=reach || continue
+            t=_brep_curve_param(e.curve,T,ps[i])
+            t===nothing || (ps[i]=t)
+        end
+    end
+    return nothing
+end
+
 function _brep_sec_cylinder_cylinder(ca,cb,caller)
     if _b3norm(_b3cross(ca.axis,cb.axis))<_BREP_TOL
         d=_b3(cb.center,ca.center)
@@ -3146,9 +3201,7 @@ function _brep_sec_cylinder_cylinder(ca,cb,caller)
     # trace cannot follow that singular curve; it is exact here.
     # Equal and meeting are relative to the radius: an absolute 1e-9 made
     # radii of 3e-6 and 3.0002e-6 equal. Coordinate rounding bounds both.
-    rtol=max(1e-9*max(ca.radius,cb.radius),
-             16eps(max(maximum(abs,ca.center),maximum(abs,cb.center),
-                       ca.radius,cb.radius)))
+    rtol=_brep_cyl_equal_rtol(ca,cb)
     if abs(ca.radius-cb.radius)<=rtol
         a=_b3unit(ca.axis);b=_b3unit(cb.axis)
         m=_b3cross(a,b);mm=_b3norm(m)
@@ -3177,6 +3230,35 @@ function _brep_sec_cylinder_cylinder(ca,cb,caller)
             end
             return out
         end
+    end
+    # Radii that differ by more than that but little: where the cylinders
+    # nearly touch, the section's two branches pass d = 2√(2Δr) apart. The
+    # trace's fitted ends are anchored to operand-edge pierces within 1e-4 of
+    # the operands' extent (`_brep_sec_vertex`), which can weld an end of one
+    # branch to the other's. A tee of radii 3e-5 and 3e-5(1+1e-7) at an offset
+    # of 100 (where the coordinate rounding sets that extent to 9.1e-4) came
+    # out 3.7e-5 too large in volume, and across four scales and two offsets
+    # every wrong volume had d below that reach. d also has to clear the
+    # kernel's 1e-9 tolerance by tenfold: a 3 μm tee 1e-8 apart could not be
+    # wired. Such crossings are refused rather than cut from welded branches.
+    a=_b3unit(ca.axis);b=_b3unit(cb.axis)
+    m=_b3cross(a,b);mm=_b3norm(m)
+    w=_b3(cb.center,ca.center)
+    if abs(_b3dot(w,m))<=mm*max(rtol,16eps(_b3norm(w)))
+        Δ=abs(ca.radius-cb.radius)
+        rmin=min(ca.radius,cb.radius)
+        d=2sqrt(2Δ*rmin)
+        # the anchoring reach of `_brep_anchor_scale`, from these operands
+        ext=max(ca.radius,cb.radius,get(ca,:height,0.0),get(cb,:height,0.0))/2
+        scale=max(ext,6.4e10*eps(max(maximum(abs,ca.center),
+                                     maximum(abs,cb.center))))
+        d<=max(2e-4*scale,10*_BREP_TOL) && throw(ArgumentError(
+            "$caller: cylinders of radii $(ca.radius) and $(cb.radius) " *
+            "cross where they nearly touch: the radii differ by " *
+            "$(Float32(Δ/rmin)) of the smaller one, and the two branches of " *
+            "their section pass $(Float32(d)) apart there, within the " *
+            "kernel's resolution at this size and position; make the radii " *
+            "equal or more distinct"))
     end
     # non-parallel axes — the generic level-set section traces the
     # curve on the first cylinder's domain
@@ -4284,6 +4366,45 @@ function _brep_uv_nodes(points,tol)
         push!(idx,found)
     end
     return nodes,idx
+end
+
+# A face's wire meets itself at its vertices: two consecutive edges of a
+# wire end at one vertex even where their pcurves end apart in uv by more
+# than the node tolerance. A fitted section piece of a Boolean result ends
+# a fit residual off the exact rim it meets: 1.7e-7 on the ball of a coax
+# pin joint (2.7e-10 in space). In the next Boolean of that result the
+# ball's wire fell apart and the face was lost. Each wire arc end carries
+# the junction it sits on (`j0`/`j1`); the two ends of one junction share a
+# node when they lie within 1e-6 of the face's uv extent of each other. The
+# two images of a vertex on either side of a periodic seam are a period
+# apart and stay two nodes.
+function _brep_wire_junctions!(idx,pts,arcs)
+    seen=Dict{Any,Int}()
+    lo1=lo2=Inf;hi1=hi2=-Inf
+    for p in pts
+        lo1=min(lo1,p[1]);hi1=max(hi1,p[1]);lo2=min(lo2,p[2]);hi2=max(hi2,p[2])
+    end
+    bound=1e-6*hypot(hi1-lo1,hi2-lo2)
+    parent=Dict{Int,Int}()
+    root(x)=(while get(parent,x,x)!=x; x=parent[x]; end; x)
+    for (i,ar) in enumerate(arcs), (k,j) in ((2i-1,get(ar,:j0,nothing)),
+                                             (2i,get(ar,:j1,nothing)))
+        j===nothing && continue
+        o=get(seen,j,0)
+        if o==0
+            seen[j]=k
+        else
+            p,q=pts[o],pts[k]
+            ra,rb=root(idx[o]),root(idx[k])
+            ra!=rb && hypot(p[1]-q[1],p[2]-q[2])<=bound &&
+                (parent[rb]=ra)
+        end
+    end
+    isempty(parent) && return idx
+    for k in eachindex(idx)
+        idx[k]=root(idx[k])
+    end
+    return idx
 end
 
 # Departure tangent of arc at a node it leaves from (a-leaving or b-leaving).
@@ -5467,8 +5588,12 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
                 kept_secs)
         dup || push!(kept_secs,sf)
     end
-    for wire in f.wires,(eidx,sign,pc) in wire
+    for (wi,wire) in enumerate(f.wires),(wp,(eidx,sign,pc)) in enumerate(wire)
         e=solid.edges[eidx]
+        # the wire's junctions at this use's parameter ends: the one after it
+        # in traversal and the one before it (`_brep_wire_junctions!`)
+        jend=(wi,wp);jstart=(wi,mod1(wp-1,length(wire)))
+        jt0,jt1=sign>0 ? (jstart,jend) : (jend,jstart)
         # every writer upstream (pierce roots, section endpoints, imprint
         # contacts) feeds one vertex set — collapse params whose 3-D images
         # coincide so a grazing or doubly-reported contact can't grow a
@@ -5495,7 +5620,9 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
             # one result edge; pieces split differently per operand keep
             # distinct keys rather than union into a broken loop
             push!(raw,(pc=pc,t0=ta,t1=tb,
-                       key=(:e,solid.ctags[eidx],ta,tb),crv=e.curve))
+                       key=(:e,solid.ctags[eidx],ta,tb),crv=e.curve,
+                       j0=ta==e.t0 ? jt0 : nothing,
+                       j1=tb==e.t1 ? jt1 : nothing))
         end
     end
     for sf in kept_secs
@@ -5582,7 +5709,9 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
                     end
                     push!(arcs,(pc=pc2,t0=ta,t1=tb,key=ar.key,crv=ar.crv,
                                 vt0=va,vt1=vb,neg=neg,a=0,b=0,
-                                fix0=fx0,fix1=fx1))
+                                fix0=fx0,fix1=fx1,
+                                j0=ta==ar.t0 ? get(ar,:j0,nothing) : nothing,
+                                j1=tb==ar.t1 ? get(ar,:j1,nothing) : nothing))
                 end
             end
         else
@@ -5590,7 +5719,8 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
             push!(arcs,(pc=ar.pc,t0=ar.t0,t1=ar.t1,key=ar.key,crv=ar.crv,
                         vt0=va,vt1=vb,neg=neg,a=0,b=0,
                         fix0=get(ar,:fix0,nothing),
-                        fix1=get(ar,:fix1,nothing)))
+                        fix1=get(ar,:fix1,nothing),
+                        j0=get(ar,:j0,nothing),j1=get(ar,:j1,nothing)))
         end
     end
     isempty(arcs) && return NamedTuple[],arcs,Vector{Tuple{Int,Bool}}[]
@@ -5602,6 +5732,7 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
         push!(pts,ar.fix1===nothing ? _brep_pc_eval(ar.pc,ar.t1) : ar.fix1)
     end
     nodes,idx=_brep_uv_nodes(pts,tol)
+    _brep_wire_junctions!(idx,pts,arcs)
     arcs=[merge(ar,(a=idx[2i-1],b=idx[2i])) for (i,ar) in enumerate(arcs)]
     # coincident duplicate arcs — e.g. two operands' edges imprinted onto the
     # same span of this face — only pair into zero-area lens cycles; keep the
@@ -7647,6 +7778,7 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
                 (es[eidx]=_brep_edge_splits(e.curve,ps,e.t0,e.t1,tol))
         end
     end
+    _brep_snap_touch_pierces!(esplits,(A,B),sections)
     # coincident-face imprints: crossings and collinear contacts become edge
     # splits and section cuts
     sec_cuts=Dict{Int,Vector{Float64}}()
@@ -8199,6 +8331,7 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
             end
         end
     end
+    _brep_snap_touch_pierces!(esplits,solids,sections)
     # coincident face pairs imprint each partner's boundary onto the other
     sec_cuts=Dict{Int,Vector{Float64}}()
     imps=[[Dict{Int,Vector{NamedTuple}}() for _ in solids[i].faces]
@@ -8341,6 +8474,8 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
     end
     # sections crossing each other on a shared face cut each other there
     _brep_section_crossings!(sec_cuts,sections,esec_skip,tol;solids=solids)
+    # and where three operands meet inside their faces
+    triples=_brep_section_triple_cuts!(sec_cuts,sections,esec_skip,solids,tol)
     # sections touching a face's boundary are cut where its edge is split
     _brep_section_touch_cuts!(sec_cuts,sections,esec_skip,solids,esplits,tol)
     # section sub-edges, cut at both faces' seam lifts and contact cuts
@@ -8380,22 +8515,28 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
                     esplits[sec.oi],esplits[sec.oj],sec,s0,seamcuts,tol,mscale)
                 a1=s1-hi>-tol ? vb : _brep_sec_seam_vertex(solids,sec.oi,sec.oj,
                     esplits[sec.oi],esplits[sec.oj],sec,s1,seamcuts,tol,mscale)
+                P0=_brep_triple_at(triples,si,s0,tol)
+                P1=_brep_triple_at(triples,si,s1,tol)
                 push!(sec_edges,(curve=sec.curve,t0=s0,t1=s1,
-                                 v0=_brep_sec_vfix(a0),
-                                 v1=_brep_sec_vfix(a1)))
+                                 v0=P0===nothing ? _brep_sec_vfix(a0) : P0,
+                                 v1=P1===nothing ? _brep_sec_vfix(a1) : P1))
                 se=length(sec_edges)
                 fa=solids[sec.oi].faces[sec.fa]
                 fb=solids[sec.oj].faces[sec.fb]
                 push!(secs_pf[sec.oi][sec.fa],
                       (se=se,span=(s0,s1),pc=sec.pcA,crv=sec.curve,
                        anc0=a0,anc1=a1,myside=1,
-                       fix0=_brep_anchor_uv(fa,1,a0),
-                       fix1=_brep_anchor_uv(fa,1,a1)))
+                       fix0=P0===nothing ? _brep_anchor_uv(fa,1,a0) :
+                            _brep_triple_uv(fa,P0),
+                       fix1=P1===nothing ? _brep_anchor_uv(fa,1,a1) :
+                            _brep_triple_uv(fa,P1)))
                 push!(secs_pf[sec.oj][sec.fb],
                       (se=se,span=(s0,s1),pc=sec.pcB,crv=sec.curve,
                        anc0=a0,anc1=a1,myside=2,
-                       fix0=_brep_anchor_uv(fb,2,a0),
-                       fix1=_brep_anchor_uv(fb,2,a1)))
+                       fix0=P0===nothing ? _brep_anchor_uv(fb,2,a0) :
+                            _brep_triple_uv(fb,P0),
+                       fix1=P1===nothing ? _brep_anchor_uv(fb,2,a1) :
+                            _brep_triple_uv(fb,P1)))
             end
         end
     end
@@ -8976,6 +9117,128 @@ function _brep_section_crossings!(sec_cuts,sections,skip,tol;solids=nothing)
         end
     end
     return nothing
+end
+
+# Three operands meet in points where a face of each crosses the other two:
+# the ball of a coax pin joint, the rod ending in it and the cross rod
+# leaving it meet in two such points, through which run the rod's rim on
+# the ball, the cross rod's rim on the ball and the two rods' own section.
+# With two operands, two sections on one face meet only on an edge of the
+# other operand, and its edge splits cut them there. Points of three lie
+# inside all three faces and nothing cut the sections at them, so the
+# faces' wiring ran through them: the union of the rod with the ball and
+# the cross rod left Curve[17] on one face, where uniting the three one at
+# a time succeeded. A pair of sections on a common face whose other faces
+# belong to two different operands is cut where the two curves cross: a
+# crossing of their pcurves on that face, refined to the meeting point in
+# space. The ellipse pairs are `_brep_section_crossings!`'s. Coincident
+# sections give no crossings: a ball across the common wall of two abutting
+# boxes meets both walls in one circle (compsolid2.geo), where a search for
+# crossings once found hundreds. Returns each cut section's (parameter,
+# point) pairs, one point per meeting shared by all the sections through
+# it: their pieces end at that vertex, and on each face at one uv node (a
+# fitted pcurve reaches it a residual off the exact one, and the ball's two
+# rims never met in the wiring).
+function _brep_section_triple_cuts!(sec_cuts,sections,skip,solids,tol)
+    n=length(sections)
+    triples=Dict{Int,Vector{Tuple{Float64,NTuple{3,Float64}}}}()
+    n<3 && return triples
+    points=NTuple{3,Float64}[]
+    samples(sec)=begin
+        lo,hi=sec.spans[1]
+        [_brep_curve_eval(sec.curve,lo+(hi-lo)*k/16) for k in 0:16]
+    end
+    pts=[skip[i] ? NTuple{3,Float64}[] : samples(sections[i]) for i in 1:n]
+    function box(p)
+        lo=reduce((a,b)->min.(a,b),p);hi=reduce((a,b)->max.(a,b),p)
+        return lo,hi
+    end
+    boxes=[isempty(p) ? nothing : box(p) for p in pts]
+    for si in 1:n, sj in si+1:n
+        (skip[si] || skip[sj]) && continue
+        A=sections[si];B=sections[sj]
+        (A.curve.kind===:ellipse && B.curve.kind===:ellipse) && continue
+        shared=nothing
+        for (ka,fa,pa,oa) in ((A.oi,A.fa,A.pcA,A.oj),(A.oj,A.fb,A.pcB,A.oi)),
+                (kb,fb,pb,ob) in ((B.oi,B.fa,B.pcA,B.oj),(B.oj,B.fb,B.pcB,B.oi))
+            (ka==kb && fa==fb && oa!=ob) || continue
+            shared=(k=ka,f=fa,pa=pa,pb=pb);break
+        end
+        shared===nothing && continue
+        (alo,aB),(blo,bB)=boxes[si],boxes[sj]
+        ext=max(maximum(aB.-alo),maximum(bB.-blo))
+        ctol=1e-6*ext
+        all(i->alo[i]<=bB[i]+ctol && blo[i]<=aB[i]+ctol,1:3) || continue
+        _brep_same_curve3d(A.curve,B.curve,tol) && continue
+        a0,a1=A.spans[1];b0,b1=B.spans[1]
+        # coincident: B's samples lie on A
+        on=count(q->begin
+                ta=_brep_curve_param(A.curve,q,(a0+a1)/2)
+                ta!==nothing && _b3dist(_brep_curve_eval(A.curve,ta),q)<=ctol
+            end,pts[sj])
+        on>=3 && continue
+        face=solids[shared.k].faces[shared.f]
+        tas=_brep_ix_generic(shared.pa,shared.pb,b0,b1,tol;
+                             sec_crv=A.curve,edge_crv=B.curve,
+                             pu=_brep_uperiod(face.sg),pv=_brep_vperiod(face.sg))
+        periodic=A.curve.kind in (:circle,:ellipse)
+        for ta in tas
+            if periodic
+                ta=a0+mod(ta-a0,_OCC_TWO_PI)
+            end
+            tb=_brep_curve_param(B.curve,_brep_curve_eval(A.curve,ta),(b0+b1)/2)
+            tb===nothing && continue
+            # the meeting point in space: Gauss-Newton on |A(s)-B(t)|²
+            s,t=ta,tb
+            for _ in 1:12
+                P,dA=_brep_curve_d1(A.curve,s);Q,dB=_brep_curve_d1(B.curve,t)
+                r=_b3(P,Q)
+                g11=_b3dot(dA,dA);g12=-_b3dot(dA,dB);g22=_b3dot(dB,dB)
+                h1=_b3dot(dA,r);h2=-_b3dot(dB,r)
+                det=g11*g22-g12*g12
+                det>0 || break
+                ds=-(g22*h1-g12*h2)/det;dt=-(g11*h2-g12*h1)/det
+                s+=ds;t+=dt
+                abs(ds)+abs(dt)<=1e-15*max(1.0,abs(s),abs(t)) && break
+            end
+            # on both trimmed spans
+            (a0-tol<=s<=a1+tol && b0-tol<=t<=b1+tol) || continue
+            P,dA=_brep_curve_d1(A.curve,s);Q,dB=_brep_curve_d1(B.curve,t)
+            _b3dist(P,Q)<=ctol || continue
+            # a transversal crossing; a touching pair is no vertex here
+            _b3norm(_b3cross(dA,dB))>1e-6*_b3norm(dA)*_b3norm(dB) || continue
+            M=_b3mul(_b3add(P,Q),0.5)
+            k=findfirst(X->_b3dist(X,M)<=ctol,points)
+            k===nothing ? push!(points,M) : (M=points[k])
+            for (idx,sec,u,(lo,hi)) in ((si,A,s,(a0,a1)),(sj,B,t,(b0,b1)))
+                lo+tol<u<hi-tol || continue
+                cuts=get!(Vector{Float64},sec_cuts,idx)
+                X=_brep_curve_eval(sec.curve,u)
+                any(c->abs(c-u)<tol ||
+                       _b3dist(_brep_curve_eval(sec.curve,c),X)<=ctol,cuts) &&
+                    continue
+                push!(cuts,u)
+                push!(get!(Vector{Tuple{Float64,NTuple{3,Float64}}},
+                           triples,idx),(u,M))
+            end
+        end
+    end
+    return triples
+end
+
+# The meeting point a triple cut of section `si` placed at parameter `t`.
+function _brep_triple_at(triples,si,t,tol)
+    for (u,P) in get(triples,si,())
+        abs(u-t)<tol && return P
+    end
+    return nothing
+end
+
+# A meeting point's node on face `f`, the same for every piece ending there.
+function _brep_triple_uv(f,P)
+    uv=_brep_surface_uv(f.sg,P)
+    _brep_uv_singular(f.sg,uv,1e-9) && return nothing
+    return uv
 end
 
 # A section that touches a boundary edge of one of its faces without
