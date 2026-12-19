@@ -42,84 +42,8 @@ const A=Tessella.API
     end
 end
 
-# A cylinder inscribed in a box touches four of its side faces along a line
-# each and the sides of its top and bottom faces at a point each. The cut
-# leaves four corner solids that meet only along the tangent lines; it
-# failed ("Curve[25] must occur once on each of two distinct surfaces (found
-# 4 occurrences on 4 surfaces)"), and so did the fragments. The fuse came
-# back with the four corners of the top face as one face pinched at the
-# tangent points. Counts (points, curves, surfaces, volumes), output tags
-# and masses are Gmsh 4.15.2's for the same calls.
-@testset "OCC Booleans of a cylinder inscribed in a box" begin
-    q=1-pi/4
-    for (op,counts,masses) in ((:cut,(16,32,20,4),fill(q,4)),
-                               (:fuse,(18,32,16,1),[4+pi]),
-                               (:intersect,(8,12,6,1),[pi]),
-                               (:fragment,(18,36,26,7),[q,q,pi,q,q,pi/2,pi/2]))
-        A.initialize()
-        try
-            A.option("General.Terminal",0)
-            occ=A.model.occ
-            occ.add_box(0,0,0,2,2,1)
-            occ.add_cylinder(1,1,-0.5,0,0,2,1)
-            out,_=getproperty(occ,op)([(3,1)],[(3,2)])
-            occ.synchronize()
-            @test out==[(3,k) for k in eachindex(masses)]
-            @test Tuple(length(A.model.get_entities(d)) for d in 0:3)==counts
-            @test [occ.get_mass(3,t) for (_,t) in out]≈masses rtol=1e-12
-            # each result solid is closed by its own faces
-            for v in out
-                faces=A.model.get_boundary([v],false,true,false)
-                @test isempty(A.model.get_boundary(faces,true,true,false))
-            end
-        finally
-            A.finalize()
-        end
-    end
-end
-
-# A ball inscribed in a box touches each face at one point, among them the
-# ends and the middle of its seam: the containment vote over those three
-# points took the cavity for a solid outside the box (the cut returned
-# volumes 8 and −4.19). A ball inside a cylinder tangent at its equator cuts
-# it into two halves meeting along that circle, which joined into one solid
-# with a cavity touching its wall: the four faces on the circle pair by
-# their order around it. Outputs, masses and (for the cylinder) entity
-# counts are Gmsh 4.15.2's.
-@testset "OCC Booleans of a ball touching its container" begin
-    ball=4pi/3
-    box(occ)=(occ.add_box(-1,-1,-1,2,2,2),occ.add_sphere(0,0,0,1))
-    tube(occ)=(occ.add_cylinder(0,0,-2,0,0,4,1),occ.add_sphere(0,0,0,1))
-    for (build,op,expected,masses,counts) in (
-            (box,:cut,[(3,1)],[8-ball],nothing),
-            (box,:fragment,[(3,3),(3,2)],[8-ball,ball],nothing),
-            (tube,:cut,[(3,1),(3,2)],[ball,ball],(5,9,6,2)),
-            (tube,:fragment,[(3,3),(3,4),(3,2)],[ball,ball,ball],(5,9,6,3)))
-        A.initialize()
-        try
-            A.option("General.Terminal",0)
-            occ=A.model.occ
-            a,b=build(occ)
-            out,_=getproperty(occ,op)([(3,a)],[(3,b)])
-            occ.synchronize()
-            @test out==expected
-            @test [occ.get_mass(3,t) for (_,t) in out]≈masses rtol=1e-9
-            counts===nothing ||
-                @test Tuple(length(A.model.get_entities(d)) for d in 0:3)==counts
-            # closed but for the ball's pole edges (length 4e-16 here as in
-            # Gmsh), which its face uses once
-            for v in out
-                faces=A.model.get_boundary([v],false,true,false)
-                open=A.model.get_boundary(faces,true,true,false)
-                @test all(c->occ.get_mass(1,abs(c[2]))<1e-12,open)
-            end
-        finally
-            A.finalize()
-        end
-    end
-end
-
-# Two kernels behind the inscribed cylinder. A line missing a unit circle
+# Two kernels behind a cylinder inscribed in a box (its Booleans run
+# compiled, in api_occ_boolean_crossed_cylinders_test.jl). A line missing a unit circle
 # by 4e-16 is a tangent contact as much as one cutting it 4e-16 deep:
 # rounding decides the sign of the discriminant.
 @testset "tangent line and circle within rounding" begin
