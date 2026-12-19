@@ -1109,8 +1109,66 @@ function optimize_flips!(T::Triangulation3; passes::Integer=4, tol::Real=1e-9)
     return nflips
 end
 
+# The live cells (ghost cells included) incident to vertex `u`, left in
+# `T.stack` (insertion scratch, idle while cells are flipped): a walk across
+# the faces through `u` from the cell `T.vtet[u]`, which every `_newtet!`
+# refreshes (a flip remakes cells on each vertex of the cells it removes).
+# Returns `false`, leaving the caller to scan every cell, when that cell is
+# dead or no longer holds `u`. The three queries below scanned every cell,
+# which made each `optimize_flips!` pass quadratic in the mesh size.
+function _vertex_star3!(T::Triangulation3, u::Integer)
+    star = T.stack
+    empty!(star)
+    1 <= u <= length(T.vtet) || return false
+    s = @inbounds T.vtet[u]
+    (1 <= s <= length(T.alive) && @inbounds(T.alive[s])) || return false
+    (_vert(T,s,1) == u || _vert(T,s,2) == u || _vert(T,s,3) == u ||
+     _vert(T,s,4) == u) || return false
+    push!(star, s)
+    seen = nothing
+    head = 1
+    @inbounds while head <= length(star)
+        t = star[head]; head += 1
+        for k in 1:4
+            _vert(T,t,k) == u && continue
+            nb = _nbr(T,t,k)
+            nb == 0 && continue
+            if seen === nothing
+                nb in star && continue
+                length(star) >= 64 && (seen = Set{Int32}(star))
+            else
+                nb in seen && continue
+            end
+            push!(star, nb)
+            seen === nothing || push!(seen, nb)
+        end
+    end
+    return true
+end
+
+@inline _holds3(T::Triangulation3, t, w) =
+    _vert(T,t,1) == w || _vert(T,t,2) == w || _vert(T,t,3) == w || _vert(T,t,4) == w
+
+# The live real cells holding every vertex in `others` besides `u`, in
+# increasing cell order (the order of a scan over all cells).
+function _star_cells3(T::Triangulation3, u, others::Tuple)
+    _vertex_star3!(T, u) || return nothing
+    out = Int32[]
+    @inbounds for t in T.stack
+        (T.alive[t] && !_is_ghost_tet(T,t)) || continue
+        all(w -> _holds3(T, t, w), others) && push!(out, t)
+    end
+    return sort!(out)
+end
+
 # does any live ghost tet contain both edge endpoints (⇒ boundary edge)?
 function _ghost_touches_edge(T::Triangulation3, u, v)
+    if _vertex_star3!(T, u)
+        @inbounds for t in T.stack
+            T.alive[t] && _is_ghost_tet(T,t) && _holds3(T, t, v) && return true
+        end
+        return false
+    end
     @inbounds for t in eachindex(T.alive)
         (T.alive[t] && _is_ghost_tet(T,t)) || continue
         hu=false; hv=false
@@ -1124,6 +1182,8 @@ end
 
 # the (≤2) live real tets that contain all of a,b,c as vertices
 function _face_tets(T::Triangulation3, a, b, c)
+    local_cells = _star_cells3(T, a, (b, c))
+    local_cells === nothing || return local_cells
     out = Int32[]
     @inbounds for t in eachindex(T.alive)
         (T.alive[t] && !_is_ghost_tet(T,t)) || continue
@@ -1145,6 +1205,8 @@ function tets_around_edge(T::Triangulation3, u::Integer, v::Integer)
     (1 <= u <= T.nreal && 1 <= v <= T.nreal) ||
         throw(ArgumentError("tets_around_edge: endpoints ($u,$v) must lie in 1:$(T.nreal)"))
     u != v || throw(ArgumentError("tets_around_edge: endpoints must be distinct"))
+    local_cells = _star_cells3(T, u, (v,))
+    local_cells === nothing || return local_cells
     out = Int32[]
     @inbounds for t in eachindex(T.alive)
         (T.alive[t] && !_is_ghost_tet(T,t)) || continue
@@ -2325,6 +2387,12 @@ function _volume_cell_boundary_faces(mesh::MixedMesh)
 end
 
 function mesh_covers_segment3(mesh::Mesh, p, q; atol=1e-12)
+    # A chain vertex carries the rounding of its own coordinates: far from the
+    # origin no Float64 point lies within 1e-12 of the line (one unit in the
+    # last place of 1e6 is 1.2e-10), so a recovered curve read as absent. The
+    # distance tolerance also covers the ulps of the endpoint magnitude, as
+    # the curve-chain projection does.
+    atol=max(atol,128eps(Float64)*max(1.0,hypot(p[1],p[2],p[3]),hypot(q[1],q[2],q[3])))
     a=_node_at3(mesh,p; atol=atol); b=_node_at3(mesh,q; atol=atol)
     a==0 && return false; b==0 && return false
     a==b && return true
@@ -5193,13 +5261,14 @@ end
 
 Fill the volume enclosed by a triangulated `surface` with tetrahedra. The input
 must be a structurally valid triangle surface with no unreferenced nodes or
-tetrahedra. The fast path Delaunay-tetrahedralizes its vertices and retains tets
-whose centroids lie inside. Before a checked result can escape, the PLC gate used
-by boundary recovery certifies positive volume, manifold vertex links, creases,
-and the complete input boundary. A failed restriction is rebuilt by the exact
-conforming-Delaunay backend, with bounded multi-seed [`recover_boundary`](@ref)
-as a final alternative. If neither recovery succeeds, an explicit blocker is
-thrown.
+tetrahedra. Before a checked result can escape, the PLC gate used by boundary
+recovery certifies positive volume, manifold vertex links, creases, and the
+complete input boundary. The candidates are tried in this order: a one-point fan
+when the surface is star-shaped from a simple kernel point, a rigid-prism fill,
+the Delaunay tetrahedralization of the vertices on their exact coordinates
+restricted to the tets whose centroids lie inside, the exact conforming-Delaunay
+backend, and bounded multi-seed [`recover_boundary`](@ref) as a final
+alternative. If none succeeds, an explicit blocker is thrown.
 
 `interior_points`, when supplied, must be an iterable of finite three-component
 real tuples or vectors. Points are inserted after the certified fill, without
@@ -5208,7 +5277,10 @@ bounded by `max_interior_points` and the Int32 mesh-indexing limit.
 
 `check=false` is an expert bypass for the closed-PLC certificate and recovery;
 basic input structure and all interior-point/output safety checks still apply.
-The caller owns the resulting boundary-conformity assessment.
+It returns the restriction of the jittered Delaunay tetrahedralization
+([`delaunay3d`](@ref) with its default perturbation), whose vertices are the input
+vertices moved by up to `1e-8` of the bounding-box diagonal. The caller owns the
+resulting boundary-conformity assessment.
 """
 function tetrahedralize(surface::Mesh; rng_seed::Integer=1, optimize::Bool=false,
                         check::Bool=true, interior_points=nothing,
@@ -5222,15 +5294,15 @@ function tetrahedralize(surface::Mesh; rng_seed::Integer=1, optimize::Bool=false
     seed=_seed3(rng_seed,"tetrahedralize")
     xs = Vector{Float64}(undef, nn); ys = similar(xs); zs = similar(xs)
     @inbounds for i in 1:nn; xs[i]=surface.coords[1,i]; ys[i]=surface.coords[2,i]; zs[i]=surface.coords[3,i]; end
-    T = delaunay3d(xs, ys, zs; rng_seed=seed)
-    optimize && optimize_flips!(T; passes=4)     # sliver-reducing flips (safe, volume-preserving)
-    keep = _classify_by_centroid(T, surface)
-    m = to_mesh3(T; keep=keep)
-    check || return insert_interior_points(m, extra)
-    ok, reason = _certify_surface_fill(surface, m)
-    if ok
-        return _finish_interior(m, extra)
+    # Restriction of the Delaunay tetrahedralization of the surface vertices.
+    function restricted(perturb::Bool)
+        T = delaunay3d(xs, ys, zs; rng_seed=seed, perturb=perturb)
+        optimize && optimize_flips!(T; passes=4)     # sliver-reducing flips (safe, volume-preserving)
+        return to_mesh3(T; keep=_classify_by_centroid(T, surface))
     end
+    # The expert bypass keeps the jittered restriction, which avoids the flat
+    # cells of cospherical inputs.
+    check || return insert_interior_points(restricted(true), extra)
     # A kernel fan is the cheapest conforming repair for star-shaped PLCs and avoids
     # repeating equivalent cospherical Delaunay builds (notably polygonal cylinders).
     # It is accepted only through the full PLC certificate; non-star-shaped inputs
@@ -5245,6 +5317,15 @@ function tetrahedralize(surface::Mesh; rng_seed::Integer=1, optimize::Bool=false
     end
     prismatic=_try_prismatic_surface_fill(surface)
     prismatic===nothing || return _finish_interior(prismatic,extra)
+    # The PLC gate compares a fill with the exact input coordinates, so the
+    # restriction is built on them, unperturbed (SoS breaks the ties). The
+    # jittered one this used to try first moves every vertex by up to 1e-8 of
+    # the diagonal and never passed the gate: every checked call paid for it
+    # and for its certificate before the fallbacks, and a surface the exact
+    # restriction already conforms to went on to the exact backend.
+    m = restricted(false)
+    ok, reason = _certify_surface_fill(surface, m)
+    ok && return _finish_interior(m, extra)
     exact_reason = ""
     if applicable(_recover_boundary_exact, surface)
         try
@@ -6920,6 +7001,12 @@ classified (ray-cast, orientation-independent). Returns the interior tet [`Mesh`
 or THROWS an explicit blocker naming the first unrecovered input facet (never a
 silently non-conforming mesh).
 
+The candidate is the Delaunay tetrahedralization of the exact vertices, which is
+unique: the predicates break every tie symbolically by vertex index, and the seed
+only orders the insertion. A candidate that fails the gate is therefore not
+rebuilt with another seed; `rng_seed`, `rng_seed + 1`, … up to `max_seeds` seeds
+are used only while the construction itself fails.
+
 `steiner=true` enables a **Steiner-point fallback** for genuinely non-tetrahedral-
 izable but STAR-SHAPED inputs (e.g. the Schönhardt polyhedron): when Delaunay
 recovery cannot conform, fan-tetrahedralize from an interior kernel point (one
@@ -6943,8 +7030,10 @@ function recover_boundary(surface::Mesh; rng_seed::Integer=1, max_seeds::Integer
     S = _rb_crease_segments(regions)
     lastreason = "no seed produced a conforming valid mesh"
     lastnrec = 0
+    attempts = 0
     for k in 0:nseeds-1
         seed = base + k
+        attempts += 1
         try
             T = delaunay3d(copy(Px),copy(Py),copy(Pz); perturb=false, rng_seed=seed)
             keep = _classify_by_centroid(T, surface)
@@ -6956,6 +7045,12 @@ function recover_boundary(surface::Mesh; rng_seed::Integer=1, max_seeds::Integer
                 ok && return m
                 nrec >= lastnrec && (lastnrec = nrec; lastreason = reason)
             end
+            # The predicates break every tie symbolically by vertex index, so
+            # this is the unique Delaunay tetrahedralization of the vertices:
+            # a seed only reorders the insertion, and every later seed would
+            # rebuild these cells and fail the same gate. Only an internal
+            # failure moves on to the next seed.
+            break
         catch err
             err isa InterruptException && rethrow()
             (err isa ArgumentError || err isa ErrorException) || rethrow()
@@ -6972,7 +7067,7 @@ function recover_boundary(surface::Mesh; rng_seed::Integer=1, max_seeds::Integer
             return fm
         end
     end
-    throw(ErrorException("recover_boundary: recovery FAILED after $nseeds seeds " *
+    throw(ErrorException("recover_boundary: recovery FAILED after $attempts seed$(attempts == 1 ? "" : "s") " *
         "($(lastnrec)/$(length(facets)) facets recovered)" *
         (steiner ? " and the Steiner fan fallback did not apply (input not star-shaped from a simple kernel point)" : "") *
         ". First blocker: $lastreason" *
@@ -7533,6 +7628,11 @@ Robust for well-conditioned curved domains (spheres, generic surfaces). For
 the lattice can break validity — the gate then **throws an explicit blocker**
 rather than return an invalid mesh (never silent). For axis-aligned box assemblies
 prefer [`mesh_box_regions`](@ref) (uniform `maxedge ≤ hmax`, exact).
+
+The Delaunay tetrahedralization of the points is unique (the predicates break
+every tie symbolically by vertex index); `rng_seed` only orders the insertion and
+another seed cannot change the result, so `max_seeds` is validated but one
+tetrahedralization is built.
 """
 function mesh_sized_conforming(surface::Mesh; hmax::Real, inset::Real=hmax,
                                rng_seed::Integer=1, max_seeds::Integer=32)
@@ -7575,20 +7675,21 @@ function mesh_sized_conforming(surface::Mesh; hmax::Real, inset::Real=hmax,
         push!(Ix,px); push!(Iy,py); push!(Iz,pz)
     end
     lastreason="no seed produced a conforming valid sized mesh"; lastnrec=0
-    for kk in 0:nseeds-1
-        seed=base+kk
-        T=delaunay3d(vcat(Px,Ix), vcat(Py,Iy), vcat(Pz,Iz); perturb=false, rng_seed=seed)
-        keep=_classify_by_centroid(T,surface)
-        for drop in (false,true)
-            k2 = drop ? _rb_drop_flats(T,keep) : keep
-            any(k2) || continue
-            m=to_mesh3(T; keep=k2)
-            ok,nrec,reason=_rb_gate(surface,m,regions,S,Px,Py,Pz,facets)
-            ok && return m
-            nrec>=lastnrec && (lastnrec=nrec; lastreason=reason)
-        end
+    # The predicates break every tie symbolically by vertex index, so this is
+    # the unique Delaunay tetrahedralization of the points: a seed only
+    # reorders the insertion, and each further seed rebuilt the same cells and
+    # failed the same gate.
+    T=delaunay3d(vcat(Px,Ix), vcat(Py,Iy), vcat(Pz,Iz); perturb=false, rng_seed=base)
+    keep=_classify_by_centroid(T,surface)
+    for drop in (false,true)
+        k2 = drop ? _rb_drop_flats(T,keep) : keep
+        any(k2) || continue
+        m=to_mesh3(T; keep=k2)
+        ok,nrec,reason=_rb_gate(surface,m,regions,S,Px,Py,Pz,facets)
+        ok && return m
+        nrec>=lastnrec && (lastnrec=nrec; lastreason=reason)
     end
-    throw(ErrorException("mesh_sized_conforming: no conforming valid sized mesh after $nseeds seeds " *
+    throw(ErrorException("mesh_sized_conforming: no conforming valid sized mesh " *
         "($(lastnrec)/$(length(facets)) facets recovered — likely a cospherical-degenerate input; use " *
         "recover_boundary without interior size control, or mesh_box_regions for boxes). Blocker: $lastreason"))
 end

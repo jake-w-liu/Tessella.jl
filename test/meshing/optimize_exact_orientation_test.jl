@@ -45,4 +45,32 @@ const POINTS = [(1.1480684567129222e-17, 0.18750000000072575, 2.4374999999978226
         A.finalize()
     end
 end
+
+# optimize_flips! asks for the cells around an edge, the cells on a face and
+# whether a ghost cell touches an edge. Each query scanned every cell, so a
+# pass was quadratic in the mesh (11,655 cells: 3.6 s for four passes); they
+# now walk the vertex star and must return what the scan did, in its order.
+@testset "the flip optimizer's local cell queries agree with a scan" begin
+    state = Ref(UInt64(5))
+    draw() = (state[] = state[] * 6364136223846793005 + 1442695040888963407; (state[] >> 11) / 2.0^53)
+    xs = [draw() for _ in 1:300]; ys = [draw() for _ in 1:300]; zs = [draw() for _ in 1:300]
+    T = M3.delaunay3d(xs, ys, zs; perturb=false)
+    @test M3.optimize_flips!(T; passes=2) > 0
+    holds(t, w) = any(k -> M3._vert(T, t, k) == w, 1:4)
+    solid(t) = T.alive[t] && !M3._is_ghost_tet(T, t)
+    scan(ws...) = Int32[t for t in eachindex(T.alive) if solid(t) && all(w -> holds(t, w), ws)]
+    ghost(u, v) = any(t -> T.alive[t] && M3._is_ghost_tet(T, t) && holds(t, u) && holds(t, v),
+                      eachindex(T.alive))
+    edges = Set{NTuple{2,Int32}}(); faces = Set{NTuple{3,Int32}}()
+    for t in eachindex(T.alive)
+        solid(t) || continue
+        vs = sort!([M3._vert(T, t, k) for k in 1:4])
+        for (i, j) in ((1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)); push!(edges, (vs[i], vs[j])); end
+        for skip in 1:4; push!(faces, Tuple(vs[k] for k in 1:4 if k != skip)); end
+    end
+    @test all(((u, v),) -> M3.tets_around_edge(T, u, v) == scan(u, v), edges)
+    @test all(((u, v),) -> M3._ghost_touches_edge(T, u, v) == ghost(u, v), edges)
+    @test any(((u, v),) -> ghost(u, v), edges)       # hull edges are among them
+    @test all(((a, b, c),) -> M3._face_tets(T, a, b, c) == scan(a, b, c), faces)
+end
 end

@@ -697,6 +697,124 @@ function _gmsh3_compatible(T,point,lc,protected_faces,protected_edges,
     return true
 end
 
+# --- The vertex relocation that closes insertVerticesInRegion: Mesh.Smoothing
+# passes over the set of cells in its order; every cell whose quality is below
+# 0.4 tries smoothVertex (meshGRegionLocalMeshMod.cpp, QMTET_GAMMA) on each of
+# its four vertices. A cell's quality is its normalized circumradius (0 for a
+# refused cell) until a relocation sets it to the gamma of the moved star, as
+# MTet4 keeps both in one field. Only vertices classified on the Region move:
+# not the exterior, a surface, curve or point of the input, nor an embedded one.
+
+# Faces of the MTet4 storage order that contain each vertex (vFac).
+const _GMSH_VERTEX_FACES=((1,2,3),(1,3,4),(1,2,4),(2,3,4))
+
+# MTetrahedron::getVolume: det3x3 of the edge matrix times 1/6.
+@inline function _gmsh3_volume(a,b,c,d)
+    e1=_gmsh3_sub(b,a);e2=_gmsh3_sub(c,a);e3=_gmsh3_sub(d,a)
+    return (e1[1]*(e2[2]*e3[3]-e3[2]*e2[3])-e2[1]*(e1[2]*e3[3]-e3[2]*e1[3])+
+        e3[1]*(e1[2]*e2[3]-e2[2]*e1[3]))*0.166666666666666666
+end
+
+# buildVertexCavity_recur from `start`: the cells around `v` in Gmsh's
+# depth-first order, not crossing an embedded face (an MTet4 has no
+# neighbour there). The recursion is a stack of (cell, next face) frames.
+function _gmsh3_vertex_star!(star::Vector{Int32},frames::Vector{Tuple{Int32,Int}},
+                             T,storage,start::Int32,v::Int32,protected_faces)
+    empty!(star);empty!(frames)
+    push!(star,start);push!(frames,(start,1))
+    guarded=!isempty(protected_faces)
+    @inbounds while !isempty(frames)
+        t,position=pop!(frames)
+        T.alive[t] || return false
+        s=storage[t]
+        role=s[1]==v ? 1 : s[2]==v ? 2 : s[3]==v ? 3 : s[4]==v ? 4 : 0
+        role==0 && return false
+        position>3 && continue
+        push!(frames,(t,position+1))
+        face=_GMSH_VERTEX_FACES[role][position]
+        nb=_gmsh3_gnbr(T,storage,t,face)
+        nb==0 && continue
+        guarded && _sort3t(_gmsh3_gface(s,face)...) in protected_faces && continue
+        nb in star && continue
+        push!(star,nb);push!(frames,(nb,1))
+    end
+    return true
+end
+
+# smoothVertex: move `v` to the volume-weighted mean of its star's centroids
+# when the star keeps its volume and its worst gamma does not fall below the
+# star's worst quality.
+function _gmsh3_smooth_vertex!(T,storage,t::Int32,v::Int32,quality::Vector{Float64},
+                               protected_faces,star,frames,trial::Vector{Float64})
+    _gmsh3_vertex_star!(star,frames,T,storage,t,v,protected_faces) || return false
+    x=0.0;y=0.0;z=0.0;total=0.0;worst=1.0
+    @inbounds for c in star
+        s=storage[c]
+        a=_pt(T,s[1]);b=_pt(T,s[2]);p=_pt(T,s[3]);d=_pt(T,s[4])
+        volume=abs(_gmsh3_volume(a,b,p,d))
+        q=quality[c];q<worst && (worst=q)
+        x+=0.25*(a[1]+b[1]+p[1]+d[1])*volume
+        y+=0.25*(a[2]+b[2]+p[2]+d[2])*volume
+        z+=0.25*(a[3]+b[3]+p[3]+d[3])*volume
+        total+=volume
+    end
+    # A star of flat cells has no centroid (Gmsh would write NaN coordinates).
+    total>0 || return false
+    x/=total;y/=total;z/=total
+    old=_pt(T,v)
+    @inbounds T.x[v]=x;T.y[v]=y;T.z[v]=z
+    resize!(trial,length(star))
+    after=0.0;worst_after=1.0
+    @inbounds for (k,c) in enumerate(star)
+        s=storage[c]
+        q,volume=_gopt_gamma(_pt(T,s[1]),_pt(T,s[2]),_pt(T,s[3]),_pt(T,s[4]))
+        trial[k]=q;after+=volume
+        q<worst_after && (worst_after=q)
+    end
+    if abs(after-total)>1e-10*total || worst_after<worst
+        @inbounds T.x[v]=old[1];T.y[v]=old[2];T.z[v]=old[3]
+        return false
+    end
+    @inbounds for (k,c) in enumerate(star)
+        quality[c]=trial[k]
+    end
+    return true
+end
+
+function _gmsh3_relocate!(T,storage,rows,order,mesh,exterior,protected_faces,
+                          protected_edges,embedded_sizes,passes::Int)
+    fixed=falses(T.nreal)
+    for face in exterior,node in face;fixed[node]=true;end
+    for node in mesh.tris;fixed[node]=true;end
+    for node in mesh.segs;fixed[node]=true;end
+    for face in protected_faces,node in face;0<node<=T.nreal && (fixed[node]=true);end
+    for edge in protected_edges,node in edge;0<node<=T.nreal && (fixed[node]=true);end
+    for (node,_) in embedded_sizes;fixed[node]=true;end
+    quality=zeros(Float64,length(T.alive))
+    @inbounds for (negative,_,t) in order;quality[t]=-negative;end
+    star=Int32[];frames=Tuple{Int32,Int}[];trial=Float64[]
+    for _ in 1:passes, t in rows
+        cell=Int32(t)
+        @inbounds quality[cell]<0.4 || continue
+        for i in 1:4
+            v=@inbounds storage[cell][i]
+            @inbounds fixed[v] && continue
+            _gmsh3_smooth_vertex!(T,storage,cell,v,quality,protected_faces,star,frames,trial)
+        end
+    end
+    return nothing
+end
+
+# Gmsh's Mesh.MaxIterDelaunay3D defaults to 0, no limit: insertion runs until
+# every cell meets its size. Each iteration pops a cell once, when it is
+# created, and either inserts a vertex (at most `max_nodes` of them) or
+# refuses the cell for good, so the node limit already bounds the loop; the
+# default iteration limit is only the Int32 range of the counts. It was one
+# million, which stopped every region needing more than a million insertions
+# (about six million tetrahedra) with "iteration limit reached", a tenth of
+# the node limit.
+const _GMSH3_MAX_ITERATIONS=Int(typemax(Int32))
+
 function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
         extend_boundary::Bool=true,minimize_boundary::Bool=false,
         embedded_sizes=Dict{Int32,Float64}(),
@@ -706,12 +824,14 @@ function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
         node_numbers=nothing,node_high_water=nothing,
         native_storage_order::Bool=false,return_numbers::Bool=false,
         audit::Bool=true,validated::Bool=false,model_face_sizes=nothing,
+        smoothing::Int=1,
         max_nodes::Int=PIPELINE_DEFAULT_MAX_NODES,
-        max_tets::Int=PIPELINE_DEFAULT_MAX_TETS,max_iterations::Int=1_000_000)
+        max_tets::Int=PIPELINE_DEFAULT_MAX_TETS,max_iterations::Int=_GMSH3_MAX_ITERATIONS)
     caller="native 3-D Delaunay insertion"
     max_nodes=_refine_limit3(max_nodes,"max_nodes";minimum=1)
     max_tets=_refine_limit3(max_tets,"max_tets";minimum=1)
     max_iterations=_refine_limit3(max_iterations,"max_iterations";minimum=1)
+    smoothing=_refine_limit3(smoothing,"smoothing")
     nn=size(mesh.coords,2);nt=size(mesh.tets,2)
     (nn<=max_nodes && nt<=max_tets) || throw(ArgumentError(
         "$caller: input exceeds the construction limits"))
@@ -830,6 +950,26 @@ function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
         end
         live=remaining+length(newtets)
     end
+    output_rows=findall(T.alive)
+    if storage!==nothing
+        # Largest radius first, then the element number: numbers are unique, so
+        # sorting (-radius, number, row) triples gives the same order as the
+        # comparison sort of the rows, without a closure per comparison. This
+        # is the order of Gmsh's set of cells (a refused cell's radius is 0);
+        # the relocation below neither reorders it nor uses moved coordinates.
+        order=Vector{Tuple{Float64,UInt64,Int32}}(undef,length(output_rows))
+        for (index,t) in enumerate(output_rows)
+            radius=skipped[t] ? 0. :
+                _gmsh3_native_radius(T,storage[t],sizes,background,extend_boundary)
+            order[index]=(-radius,numbers[t],Int32(t))
+        end
+        sort!(order)
+        for index in eachindex(order)
+            output_rows[index]=Int(order[index][3])
+        end
+        smoothing>0 && _gmsh3_relocate!(T,storage,output_rows,order,mesh,exterior,
+            protected_faces,protected_edges,embedded_sizes,smoothing)
+    end
     # Rows no cell uses any more (swallowed by a cavity, as Gmsh allows)
     # are dropped like _deleteUnusedVertices; the others keep their order.
     used=falses(T.nreal)
@@ -855,22 +995,6 @@ function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
     tets=Matrix{Int32}(undef,4,live)
     output_tags=isempty(mesh.tet_tag) ? Int32[] : Vector{Int32}(undef,live)
     output_numbers=return_numbers ? Vector{UInt64}(undef,live) : UInt64[]
-    output_rows=findall(T.alive)
-    if storage!==nothing
-        # Largest radius first, then the element number: numbers are unique, so
-        # sorting (-radius, number, row) triples gives the same order as the
-        # comparison sort of the rows, without a closure per comparison.
-        order=Vector{Tuple{Float64,UInt64,Int32}}(undef,length(output_rows))
-        for (index,t) in enumerate(output_rows)
-            radius=skipped[t] ? 0. :
-                _gmsh3_native_radius(T,storage[t],sizes,background,extend_boundary)
-            order[index]=(-radius,numbers[t],Int32(t))
-        end
-        sort!(order)
-        for index in eachindex(order)
-            output_rows[index]=Int(order[index][3])
-        end
-    end
     column=0
     for t in output_rows
         column+=1
