@@ -48,24 +48,43 @@ function _gmsh_native_ruled_initial(source::_ModelSurfaceSource,tag::Int,ground)
     (;T,inside,p,row_of,ids,interior_faces,constrained,owners)=
         _gmsh_native_bds_input(source,tag)
     bds=Mesh2D._gmsh_bds_delaunayize(p,ids,interior_faces,constrained,ground;owners)
+    # Each swap flips the lowest-numbered interior triangle carrying its edge.
+    # The interior triangles are kept by undirected edge through the replay:
+    # scanning every triangle per swap made it quadratic (a 20 x 1 ruled patch
+    # at size 0.01: 469,598 swaps over 8,400 triangles, 4.2 s of 6.6 s).
+    replayed(t)=T.alive[t] && inside[t] && !Mesh2D._is_ghost_tri(T,t)
+    carriers=Dict{NTuple{2,Int32},NTuple{2,Int32}}()
+    function attach!(t)
+        for k in 1:3
+            key=minmax(Mesh2D._edge(T,t,k)...)
+            pair=get(carriers,key,(Int32(0),Int32(0)))
+            carriers[key]=pair[1]==0 ? (Int32(t),pair[2]) : (pair[1],Int32(t))
+        end
+    end
+    function detach!(t)
+        for k in 1:3
+            key=minmax(Mesh2D._edge(T,t,k)...)
+            pair=carriers[key]
+            carriers[key]=pair[1]==t ? (Int32(0),pair[2]) : (pair[1],Int32(0))
+        end
+    end
+    for t in eachindex(T.alive)
+        replayed(t) && attach!(t)
+    end
     for (a,b,c,d) in bds.swaps
         ra=row_of[a];rb=row_of[b];rc=row_of[c];rd=row_of[d]
-        done=false
-        for t in eachindex(T.alive)
-            (T.alive[t] && inside[t] && !Mesh2D._is_ghost_tri(T,t)) || continue
-            for k in 1:3
-                q,r=Mesh2D._edge(T,t,k)
-                ((q==ra && r==rb) || (q==rb && r==ra)) || continue
-                apex=Mesh2D._vert(T,t,k)
-                (apex==rc || apex==rd) || throw(ErrorException(
-                    "native initial mesh: BDS swap does not match the triangulation"))
-                Mesh2D._flip!(T,t,k)
-                done=true
-                break
-            end
-            done && break
-        end
-        done || throw(ErrorException("native initial mesh: BDS swap edge not found"))
+        pair=get(carriers,minmax(Int32(ra),Int32(rb)),(Int32(0),Int32(0)))
+        t=pair[1]==0 ? pair[2] : pair[2]==0 ? pair[1] : min(pair[1],pair[2])
+        t==0 && throw(ErrorException("native initial mesh: BDS swap edge not found"))
+        k=findfirst(k->minmax(Mesh2D._edge(T,t,k)...)==minmax(ra,rb),1:3)
+        apex=Mesh2D._vert(T,t,k)
+        (apex==rc || apex==rd) || throw(ErrorException(
+            "native initial mesh: BDS swap does not match the triangulation"))
+        other=Mesh2D._nbr(T,t,k)
+        tracked=other!=0 && replayed(other)
+        detach!(t);tracked && detach!(other)
+        Mesh2D._flip!(T,t,k)
+        attach!(t);tracked && attach!(other)
     end
     slots=Dict{NTuple{3,Int32},Int32}()
     for t in eachindex(T.alive)
