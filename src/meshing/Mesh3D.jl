@@ -2325,6 +2325,12 @@ function _volume_cell_boundary_faces(mesh::MixedMesh)
 end
 
 function mesh_covers_segment3(mesh::Mesh, p, q; atol=1e-12)
+    # A chain vertex carries the rounding of its own coordinates: far from the
+    # origin no Float64 point lies within 1e-12 of the line (one unit in the
+    # last place of 1e6 is 1.2e-10), so a recovered curve read as absent. The
+    # distance tolerance also covers the ulps of the endpoint magnitude, as
+    # the curve-chain projection does.
+    atol=max(atol,128eps(Float64)*max(1.0,hypot(p[1],p[2],p[3]),hypot(q[1],q[2],q[3])))
     a=_node_at3(mesh,p; atol=atol); b=_node_at3(mesh,q; atol=atol)
     a==0 && return false; b==0 && return false
     a==b && return true

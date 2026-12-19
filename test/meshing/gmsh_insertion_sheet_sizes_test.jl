@@ -99,4 +99,53 @@ end
         A.finalize()
     end
 end
+# An embedded curve far from the origin: its chain vertices carry the
+# rounding of coordinates near 1e6 (one unit in the last place is 1.2e-10),
+# so none lies within the former absolute 1e-12 of the line, and a box at
+# offset 1e6 with an embedded line stopped with "embedded Curve[100] is
+# absent from the final tetrahedron edge complex" (Gmsh 4.15.2 meshes it).
+@testset "segment coverage far from the origin" begin
+    o = 1e6
+    p = (o + 0.2, o + 0.3, o + 0.4); q = (o + 0.8, o + 0.6, o + 0.5)
+    m = p .+ (q .- p) ./ 3
+    v = q .- p; w = m .- p
+    off = hypot(v[2]*w[3]-v[3]*w[2], v[3]*w[1]-v[1]*w[3], v[1]*w[2]-v[2]*w[1]) / hypot(v...)
+    @test off > 1e-12
+    a = (o + 0.5, o + 0.2, o + 0.9); b = (o + 0.4, o + 0.8, o + 0.1)
+    coords = reduce(hcat, [collect(x) for x in (p, m, q, a, b)])
+    tets = Int32[1 2; 2 3; 4 4; 5 5]
+    for column in axes(tets, 2)
+        x = ntuple(k -> Tuple(coords[:, tets[k, column]]), 4)
+        if Tessella.MeshTypes.tet_signed_volume(x...) < 0
+            tets[3, column], tets[4, column] = tets[4, column], tets[3, column]
+        end
+    end
+    mesh = Tessella.Mesh(coords; tets=tets)
+    @test Tessella.validate(mesh).ok
+    @test M3.mesh_covers_segment3(mesh, p, q)
+    @test !M3.mesh_covers_segment3(mesh, p, q .+ (0.0, 1e-6, 0.0))
+    @test !M3.mesh_covers_segment3(mesh, p, a .+ (0.0, 0.0, 1e-6))
+end
+
+@testset "an embedded line far from the origin is recovered" begin
+    A = Tessella.API
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        o = 1e6
+        A.model.occ.add_box(o, o, o, 1, 1, 1)
+        A.model.occ.add_point(o + 0.2, o + 0.3, o + 0.4; tag=100)
+        A.model.occ.add_point(o + 0.8, o + 0.6, o + 0.5; tag=101)
+        A.model.occ.add_line(100, 101; tag=100)
+        A.model.occ.synchronize()
+        A.mesh.embed(1, [100], 3, 1)
+        A.option("Mesh.MeshSizeMin", 0.06); A.option("Mesh.MeshSizeMax", 0.06)
+        A.mesh.generate(3)
+        @test length(A.mesh.get_nodes(1, 100)[1]) == 11
+        types, _, nodes = A.mesh.get_elements(3)
+        @test 4 in types && !isempty(nodes[findfirst(==(4), types)])
+    finally
+        A.finalize()
+    end
+end
 end
