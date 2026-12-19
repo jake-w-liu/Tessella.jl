@@ -2588,7 +2588,16 @@ function _brep_sec_plane_cylinder(pl,cy,plane_is_a,caller)
         foot=_b3add(axpt,_b3mul(pl.axis,dist))
         out=NamedTuple[]
         off=_b3unit(_b3cross(pl.axis,cy.axis))
-        w=sqrt(max(0.0,cy.radius*cy.radius-dist*dist))
+        # A plane at the radius within the rounding of the positions touches
+        # the cylinder along one line, as a line edge there pierces it once
+        # (`_brep_line_surface`). The half-width sqrt(r²−d²) of the chord is
+        # the square root of that rounding: a radius-0.5 rod mirrored about
+        # x = −0.5 gave two lines 1.5e-8 apart, whose ends split the plane's
+        # edges beside the tangent point.
+        h2=_brep_tangent_disc(4*(cy.radius*cy.radius-dist*dist),1.0,
+            cy.radius,16eps(max(maximum(abs,pl.center),
+                                maximum(abs,cy.center),cy.radius)))/4
+        w=sqrt(max(0.0,h2))
         for sgn in (w<=_BREP_TOL ? (1.0,) : (1.0,-1.0))
             o=_b3add(foot,_b3mul(off,sgn*w))
             pcA=plane_is_a ? _brep_pc_line_on_plane(pl,o,cy.axis) :
@@ -3363,10 +3372,14 @@ end
 # (sagitta) h^2/(r+sqrt(r^2-h^2)) inside it. Near tangency h is the square
 # root of the positional rounding: a line tangent to a radius-0.3 circle
 # at an offset of 100 cut a spurious 8e-8 chord. A sagitta within the
-# rounding `ptol` of the positions is one tangent contact.
+# rounding `ptol` of the positions is one tangent contact. So is a line
+# missing the circle by that rounding: h^2 < 0 then, and the same formula
+# is its distance from the circle. Rounding gives either sign: a box face
+# around an inscribed cylinder lost two of its four tangent points, and
+# the face's corner regions merged through them.
 function _brep_tangent_disc(disc,A,r,ptol)
     h2=disc/(4A)
-    return h2<=ptol*(r+sqrt(max(0.0,r*r-h2))) ? 0.0 : disc
+    return abs(h2)<=ptol*(r+sqrt(max(0.0,r*r-h2))) ? 0.0 : disc
 end
 
 function _brep_ix_lin_circ(sl,ec,et0,et1,tol;ptol=0.0)
@@ -3378,9 +3391,8 @@ function _brep_ix_lin_circ(sl,ec,et0,et1,tol;ptol=0.0)
     f=rel[2]*x[1]-rel[1]*x[2]
     A=a*a+b*b;B=2(e*a+f*b);C=e*e+f*f-r*r
     A<tol && return Float64[]
-    disc=B*B-4A*C
+    disc=_brep_tangent_disc(B*B-4A*C,A,r,ptol)
     disc<0 && return Float64[]
-    disc=_brep_tangent_disc(disc,A,r,ptol)
     out=Float64[];sq=sqrt(max(0.0,disc))
     lo,hi=minmax(et0,et1)
     for t in ((-B+sq)/(2A),(-B-sq)/(2A))
@@ -3403,9 +3415,8 @@ function _brep_ix_circ_lin(sc,el,et0,et1,tol;ptol=0.0)
     f=rel[2]*x[1]-rel[1]*x[2]
     A=a*a+b*b;B=2(e*a+f*b);C=e*e+f*f-r*r
     A<tol && return Float64[]
-    disc=B*B-4A*C
+    disc=_brep_tangent_disc(B*B-4A*C,A,r,ptol)
     disc<0 && return Float64[]
-    disc=_brep_tangent_disc(disc,A,r,ptol)
     out=Float64[];sq=sqrt(max(0.0,disc))
     lo,hi=minmax(et0,et1)
     for s in ((-B+sq)/(2A),(-B-sq)/(2A))
@@ -4127,18 +4138,17 @@ function _brep_line_surface(sg,curve)
         end
         abs(A)<_BREP_TOL && return Float64[]
         disc=B*B-4A*C
-        disc<0 && return Float64[]
         sg.occ===:cylinder && (disc=_brep_tangent_disc(disc,A,sg.radius,
             16eps(max(maximum(abs,o),maximum(abs,sg.center),sg.radius))))
+        disc<0 && return Float64[]
         sq=sqrt(max(0.0,disc))
         return [(-B+sq)/(2A),(-B-sq)/(2A)]
     elseif sg.occ===:sphere
         rel=_b3(o,sg.center)
         A=_b3dot(d,d);B=2*_b3dot(d,rel);C=_b3dot(rel,rel)-sg.radius^2
-        disc=B*B-4A*C
-        disc<0 && return Float64[]
-        disc=_brep_tangent_disc(disc,A,sg.radius,
+        disc=_brep_tangent_disc(B*B-4A*C,A,sg.radius,
             16eps(max(maximum(abs,o),maximum(abs,sg.center),sg.radius)))
+        disc<0 && return Float64[]
         sq=sqrt(max(0.0,disc))
         return [(-B+sq)/(2A),(-B-sq)/(2A)]
     elseif sg.occ===:torus
@@ -4220,6 +4230,19 @@ end
 function _brep_arc_arr_tangent(ar,into_b::Bool)
     d=_brep_pc_tangent(ar.pc,into_b ? ar.t1 : ar.t0)
     return into_b ? d : (.-d)
+end
+
+# Signed uv curvature of an arc leaving a node (a-leaving runs forward from
+# t0, b-leaving backward from t1, which turns the other way). Two arcs that
+# leave a node along one direction — a circle touching a line, a cylinder
+# inscribed in a box — part at second order: the one curving more to the
+# left lies first counterclockwise.
+function _brep_arc_dep_curvature(ar,from_a::Bool)
+    _,d1,d2=_occ_pcurve_d2(ar.pc,Float64(from_a ? ar.t0 : ar.t1))
+    n=hypot(d1[1],d1[2])
+    n==0.0 && return 0.0
+    k=(d1[1]*d2[2]-d1[2]*d2[1])/(n*n*n)
+    return from_a ? k : -k
 end
 
 # u-extent of a pcurve arc over [t0,t1].
@@ -4398,7 +4421,8 @@ function _brep_uv_arrange(arcs,nnodes::Int,tol,caller)
             tin=_brep_arc_arr_tangent(ar,fwd)   # travel direction INTO node
             rev=(-tin[1],-tin[2])
             angrev=atan(rev[2],rev[1])
-            best=0;bestfwd=true;bestang=Inf
+            best=0;bestfwd=true;bestang=Inf;bestk=NaN
+            krev=NaN               # curvature of the reversed arrival, lazily
             for (j,departs_a) in adj[node]
                 jfwd=departs_a
                 if j==i0 && jfwd==fwd0
@@ -4410,9 +4434,34 @@ function _brep_uv_arrange(arcs,nnodes::Int,tol,caller)
                 angdep=atan(tdep[2],tdep[1])
                 # smallest clockwise turn from reversed-arrival
                 da=mod(angrev-angdep,_OCC_TWO_PI)
-                da<tol && (da=_OCC_TWO_PI)  # straight back — last resort
-                if da<bestang
-                    bestang=da;best=j;bestfwd=jfwd
+                kj=NaN
+                if da<tol || da>_OCC_TWO_PI-tol
+                    # Leaving along the arrival line: the curvatures decide
+                    # whether the arc turns just clockwise of the way back
+                    # (the first turn of all), just counterclockwise of it
+                    # (the last), or runs straight back — the last resort.
+                    # Taking every such arc as straight back walked a box
+                    # face around a cylinder inscribed in it and left the
+                    # disk as a hole touching the outer wire.
+                    isnan(krev) && (krev=_brep_arc_dep_curvature(ar,!fwd))
+                    kj=_brep_arc_dep_curvature(arcs[j],jfwd)
+                    dk=krev-kj
+                    ktol=1e-9*max(1.0,abs(krev),abs(kj))
+                    da=dk>ktol ? 0.0 :
+                       dk<-ktol ? _OCC_TWO_PI : _OCC_TWO_PI+1.0
+                end
+                if best==0 || da<bestang-tol
+                    bestang=da;best=j;bestfwd=jfwd;bestk=kj
+                elseif abs(da-bestang)<=tol
+                    # two arcs leave along one direction: the one curving
+                    # more to the left is met first clockwise from the
+                    # way back
+                    isnan(kj) && (kj=_brep_arc_dep_curvature(arcs[j],jfwd))
+                    isnan(bestk) &&
+                        (bestk=_brep_arc_dep_curvature(arcs[best],bestfwd))
+                    if kj>bestk+1e-9*max(1.0,abs(kj),abs(bestk))
+                        bestang=min(da,bestang);best=j;bestfwd=jfwd;bestk=kj
+                    end
                 end
             end
             if best==0
@@ -7677,6 +7726,8 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
             end
         end
     end
+    # sections touching a face's boundary are cut where its edge is split
+    _brep_section_touch_cuts!(sec_cuts,sections,esec_skip,(A,B),esplits,tol)
     # section sub-edges, cut at both faces' cut-domain seams (a seam crossing
     # is a real result vertex shared by both faces' arcs, so the same
     # sub-edge keys must appear on each side) and at coincident contacts
@@ -8222,6 +8273,8 @@ function _brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},
     end
     # sections crossing each other on a shared face cut each other there
     _brep_section_crossings!(sec_cuts,sections,esec_skip,tol;solids=solids)
+    # sections touching a face's boundary are cut where its edge is split
+    _brep_section_touch_cuts!(sec_cuts,sections,esec_skip,solids,esplits,tol)
     # section sub-edges, cut at both faces' seam lifts and contact cuts
     sec_edges=NamedTuple[]
     secs_pf=[[NamedTuple[] for _ in solids[i].faces] for i in 1:N]
@@ -8857,6 +8910,48 @@ function _brep_section_crossings!(sec_cuts,sections,skip,tol;solids=nothing)
     return nothing
 end
 
+# A section that touches a boundary edge of one of its faces without
+# crossing it — a box face's trace of a cylinder inscribed in the box, a
+# circle tangent to the face's side — keeps its span through the point,
+# where the edge itself is split (the pierce of a tangent line is a double
+# root). The point is a vertex of both: cut the section there, or the face's
+# wiring passes it by and the regions on either side merge through it
+# (four corners of the face came out as one face pinched at the tangent
+# points, and a cut of the box failed). Only analytic sections: a traced one
+# ends where it meets a wire. `sections` carry their faces as (oi,fa) and
+# (oj,fb), operands 1 and 2 when unnamed; `esplits[k]` is operand k's edge
+# split table.
+function _brep_section_touch_cuts!(sec_cuts,sections,skip,solids,esplits,tol)
+    for (si,sec) in enumerate(sections)
+        skip[si] && continue
+        sec.curve.kind in (:line,:circle,:ellipse) || continue
+        for (k,fidx) in ((get(sec,:oi,1),sec.fa),(get(sec,:oj,2),sec.fb))
+            S=solids[k];es=esplits[k]
+            for wire in S.faces[fidx].wires,(eidx,_,_) in wire
+                ps=get(es,eidx,nothing)
+                ps===nothing && continue
+                e=S.edges[eidx]
+                e.curve.kind===:degenerate && continue
+                for t in ps, (lo,hi) in sec.spans
+                    P=_brep_curve_eval(e.curve,t)
+                    s=_brep_curve_param(sec.curve,P,(lo+hi)/2)
+                    (s!==nothing && lo+tol<s<hi-tol) || continue
+                    Q=_brep_curve_eval(sec.curve,s)
+                    _b3dist(Q,P)<=10tol*max(1.0,maximum(abs,P)) || continue
+                    # a point the edge's splits take for a vertex the section
+                    # already has (`_brep_edge_splits` merges them) is that
+                    # vertex, not a cut a few 1e-8 beside it
+                    near(x)=_b3dist(_brep_curve_eval(sec.curve,x),Q)<100tol
+                    (near(lo) || near(hi)) && continue
+                    cuts=get!(Vector{Float64},sec_cuts,si)
+                    any(near,cuts) || push!(cuts,s)
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 # Parameters where the ellipse `a` meets the plane of the ellipse `b`.
 # Two sections of the same two cylinders lie on both of them. The level
 # field of either face then vanishes along the other section, and only
@@ -9060,6 +9155,36 @@ function _brep_spec_inside(kept,fis,outer,tol,caller)
     return first
 end
 
+# Join the shell components that meet at a non-manifold result edge (more
+# than two face uses) where they are open. A component using the edge an
+# even number of times is closed there and stays a solid of its own, as
+# OpenCASCADE's shell splitter keeps it: the four corner solids of a box cut
+# by a cylinder inscribed in it each bound a tangent line with two faces of
+# their own, and joining every use glued them into one broken shell. An open
+# component joins another open one; faces of disjoint cell sets never join
+# (a rim imprinted across operands carries one key, and gluing the operands'
+# faces breaks both shells). `fs` lists the edge's face uses (a face using
+# it twice, along its seam, twice), `at(fi)` a face's union-find index.
+function _brep_join_open_shells!(parent,findroot,fs,at,kept)
+    open=Dict{Int,Bool}()
+    for fi in fs
+        r=findroot(parent,at(fi))
+        open[r]=!get(open,r,false)
+    end
+    any(values(open)) || return nothing
+    for i in eachindex(fs), j in i+1:length(fs)
+        fi,fj=fs[i],fs[j]
+        (hasproperty(kept[fi],:uses) && hasproperty(kept[fj],:uses) &&
+         isdisjoint((u[1] for u in kept[fi].uses),
+                    (u[1] for u in kept[fj].uses))) && continue
+        ri,rj=findroot(parent,at(fi)),findroot(parent,at(fj))
+        (ri==rj || !open[ri] || !open[rj]) && continue
+        parent[ri]=rj
+        open[rj]=false;open[ri]=false
+    end
+    return nothing
+end
+
 # Containment forms a forest: a component's parent is the component containing
 # it one nesting level up. Even-depth components are disjoint solids — each
 # becomes its own result volume (Gmsh's OCC Boolean returns one volume per
@@ -9157,31 +9282,24 @@ function _brep_materialize_boolean!(m::GeoModel,t::Int,op::Symbol,
         end
         x
     end
-    edge_faces=Dict{Any,Vector{Int}}()
+    edge_faces=Dict{Int,Vector{Int}}()
     for (fi,spec) in enumerate(kept), wire in spec.wires, ar in wire
         ei=emap[ar.key]
         push!(get!(Vector{Int},edge_faces,ei),fi)
     end
     # two faces on a result edge is a manifold edge — join unconditionally.
     # More than two is a non-manifold tangent contact through one shared
-    # key: pair only faces whose cell masks intersect so disjoint cells
-    # keep separate shells instead of gluing into a broken shell.
+    # key: only shells left open there join (`_brep_join_open_shells!`).
     for fs in values(edge_faces)
-        if length(fs)==2
-            fi,fj=fs
-            ri,rj=findroot(parent,fi),findroot(parent,fj)
-            ri!=rj && (parent[ri]=rj)
-        else
-            for i in eachindex(fs), j in i+1:length(fs)
-                fi,fj=fs[i],fs[j]
-                (hasproperty(kept[fi],:uses) &&
-                 hasproperty(kept[fj],:uses) &&
-                 isdisjoint((u[1] for u in kept[fi].uses),
-                            (u[1] for u in kept[fj].uses))) && continue
-                ri,rj=findroot(parent,fi),findroot(parent,fj)
-                ri!=rj && (parent[ri]=rj)
-            end
-        end
+        length(fs)==2 || continue
+        fi,fj=fs
+        ri,rj=findroot(parent,fi),findroot(parent,fj)
+        ri!=rj && (parent[ri]=rj)
+    end
+    for ei in eachindex(res_edges)
+        fs=get(edge_faces,ei,nothing)
+        (fs===nothing || length(fs)<=2) && continue
+        _brep_join_open_shells!(parent,findroot,fs,identity,kept)
     end
     comps=Dict{Int,Vector{Int}}()
     for fi in 1:length(kept)
@@ -9393,34 +9511,29 @@ function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
             end
             x
         end
+        # each key's face uses, keys in first-use order
         edge_faces=Dict{Any,Vector{Int}}()
+        keyorder=Any[]
         for fi in fis, wire in kept[fi].wires, ar in wire
+            haskey(edge_faces,ar.key) || push!(keyorder,ar.key)
             push!(get!(Vector{Int},edge_faces,ar.key),fi)
         end
         # A key shared by two faces is an ordinary manifold edge — join them
-        # even across operands (section rims bound both cells). A key shared
-        # by MORE than two faces is a non-manifold tangent contact: a rim
-        # imprinted across operands carries ONE key, and joining all four
-        # faces would glue disjoint volumes into a broken shell. Pair only
-        # faces whose cell masks intersect — each operand's own pair then
-        # keeps its cell's shell connectivity (OCC fuse of tangent solids
-        # likewise yields separate solids sharing the edge geometrically).
+        # even across operands (section rims bound both cells).
         for fs in values(edge_faces)
-            if length(fs)==2
-                fi,fj=fs
-                ri,rj=findroot(parent,pos[fi]),findroot(parent,pos[fj])
-                ri!=rj && (parent[ri]=rj)
-            else
-                for i in eachindex(fs), j in i+1:length(fs)
-                    fi,fj=fs[i],fs[j]
-                    (hasproperty(kept[fi],:uses) &&
-                     hasproperty(kept[fj],:uses) &&
-                     isdisjoint((u[1] for u in kept[fi].uses),
-                                (u[1] for u in kept[fj].uses))) && continue
-                    ri,rj=findroot(parent,pos[fi]),findroot(parent,pos[fj])
-                    ri!=rj && (parent[ri]=rj)
-                end
-            end
+            length(fs)==2 || continue
+            fi,fj=fs
+            ri,rj=findroot(parent,pos[fi]),findroot(parent,pos[fj])
+            ri!=rj && (parent[ri]=rj)
+        end
+        # A key shared by MORE than two faces is a non-manifold tangent
+        # contact: a rim imprinted across operands carries ONE key, and
+        # joining all four faces would glue disjoint volumes into a broken
+        # shell.
+        for key in keyorder
+            fs=edge_faces[key]
+            length(fs)>2 || continue
+            _brep_join_open_shells!(parent,findroot,fs,fi->pos[fi],kept)
         end
         compsd=Dict{Int,Vector{Int}}()
         for fi in fis
