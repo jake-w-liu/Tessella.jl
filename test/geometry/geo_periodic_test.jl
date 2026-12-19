@@ -1567,4 +1567,59 @@ end
         @test sum(slave)==sum(master)
     end
 end
+
+# Upstream sets a vertex's mesh master in every `GEdge::setMeshMaster` call
+# on a curve it bounds, so the curve relation installed last on a vertex
+# names its master. Tessella chose a spanning-forest parent instead: on an
+# OCC box made periodic in x, y and z (in that order) Points 3..8 took
+# 1,_,1,_,5,4 where Gmsh 4.15.2 gives 4,2,6,2,8,6. Gmsh's masters and the
+# translation each vertex reports, per declaration order, are below.
+@testset "periodic vertex masters follow the last curve relation" begin
+    G=Tessella.gmsh
+    gmsh=Dict(
+        "xyz"=>([2,2,4,2,6,2,8,6],
+                Dict(1=>(0,0,1),3=>(0,0,1),4=>(0,1,0),5=>(0,0,1),
+                     6=>(1,0,0),7=>(0,0,1),8=>(0,1,0))),
+        "yxz"=>([2,2,4,2,6,2,8,4],
+                Dict(1=>(0,0,1),3=>(0,0,1),4=>(0,1,0),5=>(0,0,1),
+                     6=>(1,0,0),7=>(0,0,1),8=>(1,0,0))),
+        "zyx"=>([2,2,1,2,1,2,3,4],
+                Dict(1=>(0,0,1),3=>(0,1,0),4=>(0,1,0),5=>(1,0,0),
+                     6=>(1,0,0),7=>(1,0,0),8=>(1,0,0))))
+    for (order,(masters,shifts)) in gmsh
+        G.initialize()
+        try
+            G.option.set_number("General.Terminal",0)
+            G.model.add("box");G.model.occ.add_box(0,0,0,1,1,1)
+            G.model.occ.synchronize()
+            face_at(axis,value)=first(t for (_,t) in G.model.get_entities(2)
+                if abs(G.model.occ.get_center_of_mass(2,t)[axis]-value)<1e-9)
+            for direction in order
+                axis=findfirst(==(direction),"xyz")
+                d=zeros(3);d[axis]=1
+                G.model.mesh.set_periodic(2,[face_at(axis,1)],[face_at(axis,0)],
+                    [1,0,0,d[1], 0,1,0,d[2], 0,0,1,d[3], 0,0,0,1])
+            end
+            @test G.model.mesh.get_periodic(0,collect(1:8))==masters
+            G.option.set_number("Mesh.MeshSizeMax",0.5)
+            G.model.mesh.generate(3)
+            @test G.model.mesh.get_periodic(0,collect(1:8))==masters
+            for point in 1:8
+                link=G.model.mesh.get_periodic_nodes(0,point)
+                @test link.master_entity==masters[point]
+                if haskey(shifts,point)
+                    @test Tuple(link.affine[[4,8,12]])==Float64.(shifts[point])
+                    @test length(link.slave_nodes)==length(link.master_nodes)==1
+                    @test first(G.model.mesh.get_node(only(link.slave_nodes)))≈
+                          first(G.model.mesh.get_node(only(link.master_nodes))).+
+                          collect(shifts[point])
+                else
+                    @test isempty(link.slave_nodes) && isempty(link.affine)
+                end
+            end
+        finally
+            G.finalize()
+        end
+    end
+end
 end

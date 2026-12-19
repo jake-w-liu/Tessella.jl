@@ -684,6 +684,11 @@ mutable struct GeoModel
     loop_tag_cache::NTuple{2,Int}
     # `(maximum, length(surface_loops))` for the surface-loop tags.
     surface_loop_tag_cache::NTuple{2,Int}
+    # Installation order of every stored periodic relation, keyed like
+    # `periodic`. Upstream sets a vertex's mesh master in each
+    # `GEdge::setMeshMaster` call on a curve it bounds, so the curve relation
+    # installed last on a vertex names the vertex's master.
+    periodic_order::Dict{Tuple{Int,Int},Int}
 end
 
 """
@@ -729,7 +734,8 @@ GeoModel() = GeoModel(Dict{Int,NTuple{3,Float64}}(), Dict{Int,Float64}(),
                       Set{Int}(),
                       true,
                       (0,0),
-                      (0,0))
+                      (0,0),
+                      Dict{Tuple{Int,Int},Int}())
 
 include("ModelMeshProjection.jl")
 
@@ -1657,6 +1663,10 @@ function set_periodic!(m::GeoModel,dim,slave_entities,master_entities,affine;
     # (`GFace::setMeshMaster` calls `GEdge::setMeshMaster` per resolved
     # boundary pair) — collect them alongside the surface pair.
     derived_curve_constraints=ModelPeriodicConstraint[]
+    # Upstream's `setMeshMaster` call order, one stamp per installed
+    # relation: the vertex masters read the last relation on each vertex.
+    stamp=maximum(values(m.periodic_order);init=0)
+    pending_order=Int[];derived_order=Int[]
     for (pair_index,(signed_slave,signed_master)) in
             enumerate(zip(slaves,masters))
         slave=abs(signed_slave);master=abs(signed_master)
@@ -1722,14 +1732,22 @@ function set_periodic!(m::GeoModel,dim,slave_entities,master_entities,affine;
                 # Several face pairs can induce the same slave curve; the
                 # last relation replaces the earlier one, as a repeated
                 # `GEdge::setMeshMaster` does.
+                stamp+=1
                 previous=findfirst(c->Int(c.slave_entity)==slave_curve,
                                    derived_curve_constraints)
-                previous===nothing ? push!(derived_curve_constraints,constraint) :
-                    (derived_curve_constraints[previous]=constraint)
+                if previous===nothing
+                    push!(derived_curve_constraints,constraint)
+                    push!(derived_order,stamp)
+                else
+                    derived_curve_constraints[previous]=constraint
+                    derived_order[previous]=stamp
+                end
             end
         end
+        stamp+=1
         push!(pending,ModelPeriodicConstraint(
             d,Int32(slave),Int32(master),stored_affine,reversed,tolerance))
+        push!(pending_order,stamp)
     end
     existing=_model_all_periodic_constraints(m)
     # Every newly installed pair — declared or surface-derived — replaces the
@@ -1757,15 +1775,19 @@ function set_periodic!(m::GeoModel,dim,slave_entities,master_entities,affine;
         histories[(2,Int(constraint.slave_entity))]=
             _model_periodic_uid_declaration_history(m,constraint,caller)
     end
-    for constraint in pending
-        m.periodic[(constraint.dim,Int(constraint.slave_entity))]=constraint
+    for (constraint,order) in zip(pending,pending_order)
+        key=(constraint.dim,Int(constraint.slave_entity))
+        m.periodic[key]=constraint
+        m.periodic_order[key]=order
     end
     m.meshing.periodic_uid_history=histories
     # Derived curve masters install last so the slave curve's stored
     # parameters mirror its master (upstream `GEdge::setMeshMaster` semantics
     # — later relations overwrite earlier ones for the same slave curve).
-    for constraint in derived_curve_constraints
-        m.periodic[(1,Int(constraint.slave_entity))]=constraint
+    for (constraint,order) in zip(derived_curve_constraints,derived_order)
+        key=(1,Int(constraint.slave_entity))
+        m.periodic[key]=constraint
+        m.periodic_order[key]=order
     end
     # A newly declared relation makes its slave's retained `Mesh 1`
     # discretization (`GEdge::mesh_vertices`) stale: the slave must re-copy
@@ -4548,9 +4570,10 @@ relations return empty node arrays with the stored master and affine: as in
 Gmsh 4.15.2, volume periodicity is mesh-inert and carries no node
 correspondence. `dim=0` queries a periodic vertex relation derived from the
 stored curve constraints — upstream's `GVertex` master set inside
-`GEdge::setMeshMaster`. A corner shared by several curve directions resolves to
-the deterministic spanning-forest parent, the same dim-0 pair `model_to_mixed`
-serializes; its node is the unique mesh row on the point.
+`GEdge::setMeshMaster`. A corner shared by several curve directions takes the
+master of the curve relation installed last on it, like upstream's last
+`GEdge::setMeshMaster` call, the same dim-0 pair `model_to_mixed` serializes;
+its node is the unique mesh row on the point.
 """
 function model_periodic_nodes(m::GeoModel,mesh,dim,slave_entity)
     caller="model_periodic_nodes"
@@ -4911,89 +4934,45 @@ function _model_projection_periodic_links(m::GeoModel,mesh,point_nodes,
     return links
 end
 
-# Deterministic directed spanning forest through shared periodic corners —
-# the endpoint half of `_model_projection_periodic_links`, shared with the
-# actual-product link assembly, which attaches the same dim-0 relations to
-# the merged generation output instead of a projected surface part.
+# Vertex masters of the dim-1 relations among `constraints`, assigned like
+# upstream: every `GEdge::setMeshMaster` call sets the masters of the slave
+# curve's begin and end vertices (begin first), so the relation installed
+# last on a vertex (`periodic_order`; relations without one rank first, in the
+# given order) names its master. A vertex mapped onto itself — the centre of
+# a rotation, a corner shared by both faces of a rotation about their common
+# edge — has no master. Returns `slave point => (master point, affine)`,
+# one master per vertex as MSH requires, for the surface projection and the
+# actual-product link assembly alike.
 function _model_periodic_endpoint_forest(m::GeoModel,constraints,
                                          caller::AbstractString)
-    outgoing=Dict{Int,Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}}}}}()
-    indegree=Dict{Int,Int}()
-    periodic_points=Set{Int}()
-    candidates=Dict{Int,Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}}}}}()
+    relations=ModelPeriodicConstraint[]
     for constraint in constraints
-        constraint.dim==1 || continue
+        constraint.dim==1 && push!(relations,constraint)
+    end
+    sort!(relations;alg=MergeSort,
+          by=constraint->get(m.periodic_order,
+                             (1,Int(constraint.slave_entity)),0))
+    parents=Dict{Int,Tuple{Int,Union{Nothing,NTuple{16,Float64}}}}()
+    for constraint in relations
         slave_start,slave_stop=m.curves[Int(constraint.slave_entity)]
         master_start,master_stop=m.curves[Int(constraint.master_entity)]
         endpoint_pairs=constraint.reversed ?
-            ((slave_stop,master_start),(slave_start,master_stop)) :
+            ((slave_start,master_stop),(slave_stop,master_start)) :
             ((slave_start,master_start),(slave_stop,master_stop))
         for (slave_point,master_point) in endpoint_pairs
-            push!(periodic_points,slave_point);push!(periodic_points,master_point)
-            edges=get!(Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}}}},
-                       outgoing,master_point)
-            edge=(slave_point,constraint.affine)
-            if !(edge in edges)
-                push!(edges,edge)
-                push!(get!(
-                    Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}}}},
-                    candidates,slave_point),(master_point,constraint.affine))
-                indegree[slave_point]=get(indegree,slave_point,0)+1
-            end
-            get!(indegree,master_point,0)
+            parents[slave_point]=(master_point,constraint.affine)
         end
     end
-    for edges in values(outgoing)
-        # `nothing` affines compare against tuples through `isless` — map them
-        # to a shared sentinel so a corner carrying mixed orientation-only
-        # and transform relations still sorts deterministically.
-        sort!(edges;by=edge->(edge[1],edge[2]===nothing ? () : edge[2]))
-    end
-    for edges in values(candidates)
-        sort!(edges;by=edge->(edge[1],edge[2]===nothing ? () : edge[2]))
-    end
-
-    # MSH periodic metadata permits only one relation per slave entity. Choose
-    # a deterministic directed spanning forest through shared periodic corners,
-    # matching Gmsh's endpoint-link convention without discarding curve links.
-    visited=Set{Int}()
-    parents=Dict{Int,Tuple{Int,Union{Nothing,NTuple{16,Float64}}}}()
-    roots=sort!(Int[point for point in periodic_points
-                    if get(indegree,point,0)==0])
-    append!(roots,sort!(collect(setdiff(periodic_points,Set(roots)))))
-    for root in roots
-        root in visited && continue
-        push!(visited,root)
-        queue=Int[root];head=1
-        while head<=length(queue)
-            master_point=queue[head];head+=1
-            for (slave_point,affine) in get(
-                    outgoing,master_point,
-                    Tuple{Int,Union{Nothing,NTuple{16,Float64}}}[])
-                slave_point in visited && continue
-                push!(visited,slave_point)
-                parents[slave_point]=(master_point,affine)
-                push!(queue,slave_point)
-            end
-        end
-    end
-    visited==periodic_points || throw(ErrorException(
-        "$caller: internal periodic endpoint traversal was incomplete"))
-    # A relation cycle leaves its lowest-tag member parentless — every member
-    # was reached as a fallback root, so the closing edge never fires. Upstream
-    # stores one master per vertex and emits it, so emit the stored pair.
-    for slave_point in sort!(collect(keys(candidates)))
-        haskey(parents,slave_point) && continue
-        parents[slave_point]=first(candidates[slave_point])
-    end
+    filter!(entry->first(entry)!=first(last(entry)),parents)
     return parents
 end
 
 # Vertex periodicity is never a stored constraint: upstream sets each
 # `GVertex`'s mesh master inside `GEdge::setMeshMaster` (declared curve
 # relations) and `GFace::setMeshMaster` (surface-derived boundary pairs), so
-# the dim-0 relation lives in the dim-1 endpoint graph. The deterministic
-# spanning forest picks the same parent the serialized dim-0 links carry.
+# the dim-0 relation lives in the dim-1 endpoint graph. The relation
+# installed last on the vertex names the parent the serialized dim-0 links
+# carry.
 # `(master, affine, atol)` is returned, or `nothing` when no stored curve
 # relation binds the point; `atol` is the strictest declaring tolerance among
 # the constraints producing the chosen pair (the forest may select either of
@@ -5073,9 +5052,9 @@ embedded chains represent the selected [`mesh_model_surface`](@ref) geometry.
 Stored periodic curves must have matching parameter chains and satisfy the
 same affine tolerance as [`model_periodic_nodes`](@ref). Endpoints stay on
 their own model vertices.
-Periodic endpoint relations are emitted as a deterministic spanning forest when
-curve directions share corners, satisfying the MSH one-master-per-slave entity
-constraint while retaining every curve link.
+Each periodic endpoint takes the master of the curve relation installed last on
+it, as Gmsh's `GEdge::setMeshMaster` assigns vertex masters: one master per
+slave Point, as MSH requires, while every curve link is retained.
 """
 function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
                         surface_tag::Integer;
