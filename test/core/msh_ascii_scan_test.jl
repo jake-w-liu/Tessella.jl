@@ -204,6 +204,15 @@ const OPAQUE_DATA = """
             end
         end
     end
+    # Gmsh's MSH 2.2 Mesh.SaveParametric=1 output: named, not "$Elements
+    # appeared before $Nodes".
+    mktempdir() do dir
+        path = joinpath(dir, "parametric22.msh")
+        write(path, "\$MeshFormat\n2.2 0 8\n\$EndMeshFormat\n\$ParametricNodes\n3\n" *
+                    "1 0 0 0 0 1\n2 1 0 0 0 2\n3 0 1 0 2 1 0.0 1.0\n\$EndParametricNodes\n" *
+                    "\$Elements\n1\n1 2 2 0 1 1 2 3\n\$EndElements\n")
+        @test_throws r"ParametricNodes" E.read_mixed_msh(path)
+    end
     # Gmsh 4.15.2 opens an MSH4 file with a P0 prism (type 89), then crashes
     # on getElements and on a resave (access violation).
     prism = E.MixedMesh([0.0 0.0 0.0]', [E.ElementBlock(89, reshape(Int32[1], 1, 1), Int32[1])])
