@@ -539,21 +539,38 @@ end
 # projects thousands of points onto the same trimmed section curve; each
 # projection rebuilt them (with the box order, a third of the coax bend's
 # fragment time; 50,000 projections there fall on 78 (spline, interval)
-# pairs). The layouts are kept per pole vector, found by its identity (the
-# table holds the vector, so its address cannot be reused) and checked
-# bit for bit against copies of the knots and poles, so a spline changed in
-# place reads as a miss.
+# pairs). A Boolean operation keeps the layouts while it runs
+# (`_brep_with_span_layouts`): per pole vector, found by its identity, and
+# checked bit for bit against copies of the knots and poles, so a spline
+# changed in place reads as a miss. They are dropped with the operation. A
+# table outliving it could not hit again: the next operation works on a
+# fresh copy of the model, whose vectors are new objects. It would only
+# keep the poles of finalized models alive (about 0.45 MB per sphere
+# section) and carry the precompile workload's entries in the package image.
 struct _BRepSplSpanLayout
-    knots_ref::Vector{Float64}
     knots::Vector{Float64}
     cps::Vector{NTuple{2,Float64}}
+    p::Int
     lo::Float64
     hi::Float64
     bounds::Vector{Float64}
     boxes::Union{Nothing,Vector{NTuple{4,Float64}}}
 end
-const _BREP_SPL_SPAN_LAYOUTS=IdDict{Vector{NTuple{2,Float64}},Vector{_BRepSplSpanLayout}}()
-const _BREP_SPL_SPAN_LOCK=ReentrantLock()
+struct _BRepSplSpanLayouts
+    table::IdDict{Vector{NTuple{2,Float64}},Vector{_BRepSplSpanLayout}}
+    lock::ReentrantLock
+end
+_BRepSplSpanLayouts()=_BRepSplSpanLayouts(
+    IdDict{Vector{NTuple{2,Float64}},Vector{_BRepSplSpanLayout}}(),ReentrantLock())
+const _BREP_SPL_SPAN_LAYOUTS=
+    Base.ScopedValues.ScopedValue{Union{Nothing,_BRepSplSpanLayouts}}(nothing)
+
+# `f()` with a span layout table: the enclosing operation's, or a new one
+# that lives exactly as long as this call.
+function _brep_with_span_layouts(f)
+    _BREP_SPL_SPAN_LAYOUTS[]===nothing || return f()
+    return Base.ScopedValues.with(f,_BREP_SPL_SPAN_LAYOUTS=>_BRepSplSpanLayouts())
+end
 
 @inline function _brep_bits_equal(a::Vector{T},b::Vector{T}) where {T}
     length(a)==length(b) || return false
@@ -563,15 +580,17 @@ const _BREP_SPL_SPAN_LOCK=ReentrantLock()
 end
 
 function _brep_spl_span_layout(knots,p::Int,cps,lo::Float64,hi::Float64)
-    knots isa Vector{Float64} && cps isa Vector{NTuple{2,Float64}} ||
+    layouts=_BREP_SPL_SPAN_LAYOUTS[]
+    (layouts!==nothing && knots isa Vector{Float64} &&
+     cps isa Vector{NTuple{2,Float64}}) ||
         return _brep_spl_span_layout_build(knots,p,cps,lo,hi)
     hit=nothing
-    lock(_BREP_SPL_SPAN_LOCK)
+    lock(layouts.lock)
     try
-        entries=get(_BREP_SPL_SPAN_LAYOUTS,cps,nothing)
+        entries=get(layouts.table,cps,nothing)
         if entries!==nothing
             for entry in entries
-                if entry.knots_ref===knots && entry.lo===lo && entry.hi===hi &&
+                if entry.p==p && entry.lo===lo && entry.hi===hi &&
                         _brep_bits_equal(entry.knots,knots) &&
                         _brep_bits_equal(entry.cps,cps)
                     hit=entry;break
@@ -579,20 +598,19 @@ function _brep_spl_span_layout(knots,p::Int,cps,lo::Float64,hi::Float64)
             end
         end
     finally
-        unlock(_BREP_SPL_SPAN_LOCK)
+        unlock(layouts.lock)
     end
     if hit===nothing
         layout=_brep_spl_span_layout_build(knots,p,cps,lo,hi)
         bounds,boxes=layout===nothing ? (Float64[],nothing) : layout
-        hit=_BRepSplSpanLayout(knots,copy(knots),copy(cps),lo,hi,bounds,boxes)
-        lock(_BREP_SPL_SPAN_LOCK)
+        hit=_BRepSplSpanLayout(copy(knots),copy(cps),p,lo,hi,bounds,boxes)
+        lock(layouts.lock)
         try
-            length(_BREP_SPL_SPAN_LAYOUTS)>=256 && empty!(_BREP_SPL_SPAN_LAYOUTS)
-            entries=get!(()->_BRepSplSpanLayout[],_BREP_SPL_SPAN_LAYOUTS,cps)
+            entries=get!(()->_BRepSplSpanLayout[],layouts.table,cps)
             length(entries)>=16 && empty!(entries)
             push!(entries,hit)
         finally
-            unlock(_BREP_SPL_SPAN_LOCK)
+            unlock(layouts.lock)
         end
     end
     hit.boxes===nothing && return nothing
@@ -2205,6 +2223,7 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
     comps=_brep_msq_trace(ts,fld2,refine,us,vs,F,ztol,ftol,caller;
                           uper=uper,vper=vper)
     isT || (comps=_brep_msq_pole_split(ts,sgB,comps,ftol,uper))
+    comps=_brep_msq_ring_start(ts,comps,ulo,uper,vlo,vper)
     out=NamedTuple[]
     tolfit=100ftol
     for (verts,closed) in comps
@@ -2294,6 +2313,48 @@ function _brep_msq_pole_split(ts,sgB,comps,ftol,uper)
         comps=vcat(comps[1:ci-1],pieces,comps[ci+1:end])
     end
     return comps
+end
+
+# A ring's first vertex is where its fitted trace starts and ends, a vertex
+# of the result like OpenCASCADE's own start of a closed intersection line.
+# On a periodic chart the section is also cut where it crosses the seam
+# (`_brep_pc_seam_cuts`), and the marching squares put a vertex on every
+# grid line it crosses, the seam line included. Near a pole the ring
+# starts beside such a crossing, because the lowest cell row runs along
+# the pole: 6.5e-6 from it for a ball centred 1e-4 inside a box face. That
+# is within the snap of the fitted-end anchoring (`_brep_sec_vertex`), so
+# the start welds onto the crossing and the piece between them closes on
+# itself, a loop the face split cannot sample. A ring starting that close
+# to one of its seam crossings, but not on it, starts instead at the vertex
+# farthest from them all. A ring that starts on a crossing is left alone:
+# the crossing's cut is its own end (a tee of near-equal cylinders, Gmsh's
+# 6 points). Starting every ring on a crossing instead dropped the start
+# vertex OpenCASCADE keeps on a ball fused through a cylinder wall (Gmsh's
+# 5 points there became 4), and at a millimetre scale broke that shell.
+function _brep_msq_ring_start(ts,comps,ulo,uper,vlo,vper)
+    (uper>0 || vper>0) || return comps
+    onseam(q)=(uper>0 && abs(rem(q[1]-ulo,uper,RoundNearest))<=1e-9*uper) ||
+              (vper>0 && abs(rem(q[2]-vlo,vper,RoundNearest))<=1e-9*vper)
+    out=copy(comps)
+    for (c,(verts,closed)) in enumerate(comps)
+        (closed && length(verts)>=4 && verts[end]==verts[1]) || continue
+        n=length(verts)-1
+        any(i->onseam(verts[i]),1:n) || continue
+        pts=NTuple{3,Float64}[_brep_surface_eval(ts,verts[i]...) for i in 1:n]
+        seams=[pts[i] for i in 1:n if onseam(verts[i])]
+        lo=reduce((a,b)->min.(a,b),pts);hi=reduce((a,b)->max.(a,b),pts)
+        extent=maximum(hi.-lo)/2
+        gap=minimum(s->_b3dist(pts[1],s),seams)
+        1e-9*extent<gap<=1e-2*extent || continue
+        best=-1.0;k=1
+        for i in 1:n
+            d=minimum(s->_b3dist(pts[i],s),seams)
+            d>best && (best=d;k=i)
+        end
+        k==1 && continue
+        out[c]=(NTuple{2,Float64}[verts[mod1(k+j,n)] for j in 0:n],true)
+    end
+    return out
 end
 
 # A fitted chain that ends on a pole of a partner sphere takes the
@@ -2588,7 +2649,16 @@ function _brep_sec_plane_cylinder(pl,cy,plane_is_a,caller)
         foot=_b3add(axpt,_b3mul(pl.axis,dist))
         out=NamedTuple[]
         off=_b3unit(_b3cross(pl.axis,cy.axis))
-        w=sqrt(max(0.0,cy.radius*cy.radius-dist*dist))
+        # A plane at the radius within the rounding of the positions touches
+        # the cylinder along one line, as a line edge there pierces it once
+        # (`_brep_line_surface`). The half-width sqrt(r²−d²) of the chord is
+        # the square root of that rounding: a radius-0.5 rod mirrored about
+        # x = −0.5 gave two lines 1.5e-8 apart, whose ends split the plane's
+        # edges beside the tangent point.
+        h2=_brep_tangent_disc(4*(cy.radius*cy.radius-dist*dist),1.0,
+            cy.radius,16eps(max(maximum(abs,pl.center),
+                                maximum(abs,cy.center),cy.radius)))/4
+        w=sqrt(max(0.0,h2))
         for sgn in (w<=_BREP_TOL ? (1.0,) : (1.0,-1.0))
             o=_b3add(foot,_b3mul(off,sgn*w))
             pcA=plane_is_a ? _brep_pc_line_on_plane(pl,o,cy.axis) :
@@ -3058,7 +3128,12 @@ function _brep_sec_cylinder_cylinder(ca,cb,caller)
         # parallel off-axis: the section is axial lines where the
         # lateral fields meet — the generic trace finds them; a
         # single-line tangent contact is a degenerate root the trace
-        # cannot certify
+        # cannot certify. Axes farther apart than the radii's sum, or
+        # nearer than their difference, never meet: a plate drilled with
+        # 60 equal holes traced all 1,770 pairs of them on a 97×97 grid,
+        # 4.2 GiB and most of the cut's time for no section at all.
+        (rd>ca.radius+cb.radius+_BREP_TOL ||
+         rd<abs(ca.radius-cb.radius)-_BREP_TOL) && return NamedTuple[]
         (abs(rd-(ca.radius+cb.radius))<=_BREP_TOL ||
          abs(rd-abs(ca.radius-cb.radius))<=_BREP_TOL) &&
             throw(ArgumentError(
@@ -3363,10 +3438,14 @@ end
 # (sagitta) h^2/(r+sqrt(r^2-h^2)) inside it. Near tangency h is the square
 # root of the positional rounding: a line tangent to a radius-0.3 circle
 # at an offset of 100 cut a spurious 8e-8 chord. A sagitta within the
-# rounding `ptol` of the positions is one tangent contact.
+# rounding `ptol` of the positions is one tangent contact. So is a line
+# missing the circle by that rounding: h^2 < 0 then, and the same formula
+# is its distance from the circle. Rounding gives either sign: a box face
+# around an inscribed cylinder lost two of its four tangent points, and
+# the face's corner regions merged through them.
 function _brep_tangent_disc(disc,A,r,ptol)
     h2=disc/(4A)
-    return h2<=ptol*(r+sqrt(max(0.0,r*r-h2))) ? 0.0 : disc
+    return abs(h2)<=ptol*(r+sqrt(max(0.0,r*r-h2))) ? 0.0 : disc
 end
 
 function _brep_ix_lin_circ(sl,ec,et0,et1,tol;ptol=0.0)
@@ -3378,9 +3457,8 @@ function _brep_ix_lin_circ(sl,ec,et0,et1,tol;ptol=0.0)
     f=rel[2]*x[1]-rel[1]*x[2]
     A=a*a+b*b;B=2(e*a+f*b);C=e*e+f*f-r*r
     A<tol && return Float64[]
-    disc=B*B-4A*C
+    disc=_brep_tangent_disc(B*B-4A*C,A,r,ptol)
     disc<0 && return Float64[]
-    disc=_brep_tangent_disc(disc,A,r,ptol)
     out=Float64[];sq=sqrt(max(0.0,disc))
     lo,hi=minmax(et0,et1)
     for t in ((-B+sq)/(2A),(-B-sq)/(2A))
@@ -3403,9 +3481,8 @@ function _brep_ix_circ_lin(sc,el,et0,et1,tol;ptol=0.0)
     f=rel[2]*x[1]-rel[1]*x[2]
     A=a*a+b*b;B=2(e*a+f*b);C=e*e+f*f-r*r
     A<tol && return Float64[]
-    disc=B*B-4A*C
+    disc=_brep_tangent_disc(B*B-4A*C,A,r,ptol)
     disc<0 && return Float64[]
-    disc=_brep_tangent_disc(disc,A,r,ptol)
     out=Float64[];sq=sqrt(max(0.0,disc))
     lo,hi=minmax(et0,et1)
     for s in ((-B+sq)/(2A),(-B-sq)/(2A))
@@ -4127,18 +4204,17 @@ function _brep_line_surface(sg,curve)
         end
         abs(A)<_BREP_TOL && return Float64[]
         disc=B*B-4A*C
-        disc<0 && return Float64[]
         sg.occ===:cylinder && (disc=_brep_tangent_disc(disc,A,sg.radius,
             16eps(max(maximum(abs,o),maximum(abs,sg.center),sg.radius))))
+        disc<0 && return Float64[]
         sq=sqrt(max(0.0,disc))
         return [(-B+sq)/(2A),(-B-sq)/(2A)]
     elseif sg.occ===:sphere
         rel=_b3(o,sg.center)
         A=_b3dot(d,d);B=2*_b3dot(d,rel);C=_b3dot(rel,rel)-sg.radius^2
-        disc=B*B-4A*C
-        disc<0 && return Float64[]
-        disc=_brep_tangent_disc(disc,A,sg.radius,
+        disc=_brep_tangent_disc(B*B-4A*C,A,sg.radius,
             16eps(max(maximum(abs,o),maximum(abs,sg.center),sg.radius)))
+        disc<0 && return Float64[]
         sq=sqrt(max(0.0,disc))
         return [(-B+sq)/(2A),(-B-sq)/(2A)]
     elseif sg.occ===:torus
@@ -4220,6 +4296,19 @@ end
 function _brep_arc_arr_tangent(ar,into_b::Bool)
     d=_brep_pc_tangent(ar.pc,into_b ? ar.t1 : ar.t0)
     return into_b ? d : (.-d)
+end
+
+# Signed uv curvature of an arc leaving a node (a-leaving runs forward from
+# t0, b-leaving backward from t1, which turns the other way). Two arcs that
+# leave a node along one direction — a circle touching a line, a cylinder
+# inscribed in a box — part at second order: the one curving more to the
+# left lies first counterclockwise.
+function _brep_arc_dep_curvature(ar,from_a::Bool)
+    _,d1,d2=_occ_pcurve_d2(ar.pc,Float64(from_a ? ar.t0 : ar.t1))
+    n=hypot(d1[1],d1[2])
+    n==0.0 && return 0.0
+    k=(d1[1]*d2[2]-d1[2]*d2[1])/(n*n*n)
+    return from_a ? k : -k
 end
 
 # u-extent of a pcurve arc over [t0,t1].
@@ -4398,7 +4487,8 @@ function _brep_uv_arrange(arcs,nnodes::Int,tol,caller)
             tin=_brep_arc_arr_tangent(ar,fwd)   # travel direction INTO node
             rev=(-tin[1],-tin[2])
             angrev=atan(rev[2],rev[1])
-            best=0;bestfwd=true;bestang=Inf
+            best=0;bestfwd=true;bestang=Inf;bestk=NaN
+            krev=NaN               # curvature of the reversed arrival, lazily
             for (j,departs_a) in adj[node]
                 jfwd=departs_a
                 if j==i0 && jfwd==fwd0
@@ -4410,9 +4500,34 @@ function _brep_uv_arrange(arcs,nnodes::Int,tol,caller)
                 angdep=atan(tdep[2],tdep[1])
                 # smallest clockwise turn from reversed-arrival
                 da=mod(angrev-angdep,_OCC_TWO_PI)
-                da<tol && (da=_OCC_TWO_PI)  # straight back — last resort
-                if da<bestang
-                    bestang=da;best=j;bestfwd=jfwd
+                kj=NaN
+                if da<tol || da>_OCC_TWO_PI-tol
+                    # Leaving along the arrival line: the curvatures decide
+                    # whether the arc turns just clockwise of the way back
+                    # (the first turn of all), just counterclockwise of it
+                    # (the last), or runs straight back — the last resort.
+                    # Taking every such arc as straight back walked a box
+                    # face around a cylinder inscribed in it and left the
+                    # disk as a hole touching the outer wire.
+                    isnan(krev) && (krev=_brep_arc_dep_curvature(ar,!fwd))
+                    kj=_brep_arc_dep_curvature(arcs[j],jfwd)
+                    dk=krev-kj
+                    ktol=1e-9*max(1.0,abs(krev),abs(kj))
+                    da=dk>ktol ? 0.0 :
+                       dk<-ktol ? _OCC_TWO_PI : _OCC_TWO_PI+1.0
+                end
+                if best==0 || da<bestang-tol
+                    bestang=da;best=j;bestfwd=jfwd;bestk=kj
+                elseif abs(da-bestang)<=tol
+                    # two arcs leave along one direction: the one curving
+                    # more to the left is met first clockwise from the
+                    # way back
+                    isnan(kj) && (kj=_brep_arc_dep_curvature(arcs[j],jfwd))
+                    isnan(bestk) &&
+                        (bestk=_brep_arc_dep_curvature(arcs[best],bestfwd))
+                    if kj>bestk+1e-9*max(1.0,abs(kj),abs(bestk))
+                        bestang=min(da,bestang);best=j;bestfwd=jfwd;bestk=kj
+                    end
                 end
             end
             if best==0
@@ -7677,6 +7792,8 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
             end
         end
     end
+    # sections touching a face's boundary are cut where its edge is split
+    _brep_section_touch_cuts!(sec_cuts,sections,esec_skip,(A,B),esplits,tol)
     # section sub-edges, cut at both faces' cut-domain seams (a seam crossing
     # is a real result vertex shared by both faces' arcs, so the same
     # sub-edge keys must appear on each side) and at coincident contacts
@@ -7996,8 +8113,10 @@ include("ModelBooleanSweptTube.jl")
 # mask) plus the face sign inside that cell's shell — and `touched` marks
 # operands participating in any geometric interaction (needed for OCC's
 # modified-vs-unmodified tag semantics downstream).
-function _brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},
-                               nobj::Int,caller)
+_brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},nobj::Int,caller)=
+    _brep_with_span_layouts(()->_brep_collect_faces_n_impl(m,op,tags,nobj,caller))
+function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
+                                    nobj::Int,caller)
     tol=_BREP_TOL
     N=length(tags)
     N<=62 || throw(ArgumentError(
@@ -8222,6 +8341,8 @@ function _brep_collect_faces_n(m::GeoModel,op::Symbol,tags::Vector{Int},
     end
     # sections crossing each other on a shared face cut each other there
     _brep_section_crossings!(sec_cuts,sections,esec_skip,tol;solids=solids)
+    # sections touching a face's boundary are cut where its edge is split
+    _brep_section_touch_cuts!(sec_cuts,sections,esec_skip,solids,esplits,tol)
     # section sub-edges, cut at both faces' seam lifts and contact cuts
     sec_edges=NamedTuple[]
     secs_pf=[[NamedTuple[] for _ in solids[i].faces] for i in 1:N]
@@ -8857,6 +8978,48 @@ function _brep_section_crossings!(sec_cuts,sections,skip,tol;solids=nothing)
     return nothing
 end
 
+# A section that touches a boundary edge of one of its faces without
+# crossing it — a box face's trace of a cylinder inscribed in the box, a
+# circle tangent to the face's side — keeps its span through the point,
+# where the edge itself is split (the pierce of a tangent line is a double
+# root). The point is a vertex of both: cut the section there, or the face's
+# wiring passes it by and the regions on either side merge through it
+# (four corners of the face came out as one face pinched at the tangent
+# points, and a cut of the box failed). Only analytic sections: a traced one
+# ends where it meets a wire. `sections` carry their faces as (oi,fa) and
+# (oj,fb), operands 1 and 2 when unnamed; `esplits[k]` is operand k's edge
+# split table.
+function _brep_section_touch_cuts!(sec_cuts,sections,skip,solids,esplits,tol)
+    for (si,sec) in enumerate(sections)
+        skip[si] && continue
+        sec.curve.kind in (:line,:circle,:ellipse) || continue
+        for (k,fidx) in ((get(sec,:oi,1),sec.fa),(get(sec,:oj,2),sec.fb))
+            S=solids[k];es=esplits[k]
+            for wire in S.faces[fidx].wires,(eidx,_,_) in wire
+                ps=get(es,eidx,nothing)
+                ps===nothing && continue
+                e=S.edges[eidx]
+                e.curve.kind===:degenerate && continue
+                for t in ps, (lo,hi) in sec.spans
+                    P=_brep_curve_eval(e.curve,t)
+                    s=_brep_curve_param(sec.curve,P,(lo+hi)/2)
+                    (s!==nothing && lo+tol<s<hi-tol) || continue
+                    Q=_brep_curve_eval(sec.curve,s)
+                    _b3dist(Q,P)<=10tol*max(1.0,maximum(abs,P)) || continue
+                    # a point the edge's splits take for a vertex the section
+                    # already has (`_brep_edge_splits` merges them) is that
+                    # vertex, not a cut a few 1e-8 beside it
+                    near(x)=_b3dist(_brep_curve_eval(sec.curve,x),Q)<100tol
+                    (near(lo) || near(hi)) && continue
+                    cuts=get!(Vector{Float64},sec_cuts,si)
+                    any(near,cuts) || push!(cuts,s)
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 # Parameters where the ellipse `a` meets the plane of the ellipse `b`.
 # Two sections of the same two cylinders lie on both of them. The level
 # field of either face then vanishes along the other section, and only
@@ -9039,14 +9202,55 @@ function _brep_vertex_face_touch!(touched,solids,coinc,tol;modify=true)
     return contacts
 end
 
-# Whether the shell component `fis` lies inside the solid view `outer`. Its
-# representative vertex decides, unless the two shells touch there: the pole
-# of a sphere touching a box face from inside is on the box, where the
-# containment test answers either way (the cavity then became a solid of
-# its own, with a negative volume). Two more points of the same boundary
-# edge are asked and the majority holds; shells that share no edge cannot
-# touch in all three.
+# Whether the 3-D point P lies on the boundary of the solid view `solid`:
+# on one of its faces (carrier within 100·tol of P, uv inside the trim) or
+# on a face's wire. Ray parity says nothing there.
+function _brep_point_on_view(solid,P,tol)
+    dtol=100tol*max(1.0,abs(P[1]),abs(P[2]),abs(P[3]))
+    for face in solid.faces
+        sg=face.sg
+        uv=_brep_surface_uv(sg,P)
+        _b3dist(_brep_surface_eval(sg,uv[1],uv[2]),P)<=dtol || continue
+        uper=_brep_uperiod(sg);vper=_brep_vperiod(sg)
+        (uper>0 || vper>0) && (uv=_brep_wrap_uv(uv,
+            _brep_face_ubase(solid.edges,face),uper,
+            _brep_face_vbase(solid.edges,face),vper))
+        _brep_uv_in_face(solid.edges,face,uv,tol) && return true
+        for wire in face.wires,(eidx,_,pc) in wire
+            e=solid.edges[eidx]
+            e.curve.kind===:degenerate && continue
+            _brep_pc_near(pc,e.t0,e.t1,uv,20tol) && return true
+        end
+    end
+    return false
+end
+
+# Whether the shell component `fis` lies inside the solid view `outer`. The
+# first of its points off `outer`'s boundary decides — its representative
+# vertex, then points along its edges, then inside its faces. Where the two
+# shells touch the containment test answers either way: a sphere inscribed
+# in a box touches it at its poles and at the middle of its seam, the old
+# vote over those three points read the cavity as outside, and it became a
+# solid of its own with a negative volume. The vote is kept for a component
+# every sampled point of which lies on `outer`.
 function _brep_spec_inside(kept,fis,outer,tol,caller)
+    decide(P)=_brep_point_on_view(outer,P,tol) ? nothing :
+        _brep_point_in_solid(outer,P,tol,caller)
+    r=decide(_brep_spec_rep(kept,fis))
+    r===nothing || return r
+    for fi in fis, wire in kept[fi].wires, ar in wire
+        ar.crv.kind===:degenerate && continue
+        span=ar.vt1-ar.vt0
+        for f in (0.5,0.25,0.75)
+            r=decide(_brep_curve_eval(ar.crv,ar.vt0+f*span))
+            r===nothing || return r
+        end
+    end
+    for fi in fis
+        uv=_occ_spec_ruv(kept[fi],tol,caller)
+        r=decide(_brep_surface_eval(kept[fi].sg,uv[1],uv[2]))
+        r===nothing || return r
+    end
     first=_brep_point_in_solid(outer,_brep_spec_rep(kept,fis),tol,caller)
     for fi in fis, wire in kept[fi].wires, ar in wire
         ar.crv.kind===:degenerate && continue
@@ -9058,6 +9262,107 @@ function _brep_spec_inside(kept,fis,outer,tol,caller)
             outer,_brep_curve_eval(ar.crv,ar.vt0+0.25*span),tol,caller)
     end
     return first
+end
+
+# Join the faces that meet at a non-manifold result edge (more than two face
+# uses) as OpenCASCADE's shell splitter does: around the edge, two faces
+# next to each other with the solid's material between them bound the same
+# solid there. Joining every use glued the four corner solids of a box cut
+# by a cylinder inscribed in it, which meet along the tangent lines, into one
+# broken shell, and a pairing by count alone joined the two halves of a
+# cylinder cut by a ball tangent to it at the equator into one solid with a
+# cavity touching its wall. Faces leaving the edge tangentially (the side of
+# the box and the cylinder there) part at a nudge into each face. `key` is
+# the edge's arc key, `fs` its face uses, `sgnof(fi)` a face's side sign in
+# this cell (the cell lies on the −sign·normal side), `at(fi)` a face's
+# union-find index. When the fan cannot be laid out, shells the edge leaves
+# open (an odd number of uses) join each other.
+function _brep_fan_join!(parent,findroot,at,kept,key,fs,sgnof)
+    tol=_BREP_TOL
+    rows=Tuple{Int,NTuple{3,Float64},NTuple{3,Float64}}[]   # (fi, Pin, m)
+    ar0=nothing
+    for fi in unique(fs)
+        spec=kept[fi]
+        for w in spec.wires, ar in w
+            ar.key==key || continue
+            ar0===nothing && (ar0=ar)
+            tm=(ar.t0+ar.t1)/2
+            uvm=_brep_pc_eval(ar.pc,tm)
+            dt=_brep_pc_tangent(ar.pc,tm)
+            dn=hypot(dt[1],dt[2])
+            dn>0.0 || return false
+            nx,ny=-dt[2]/dn,dt[1]/dn
+            ext=max(_brep_pc_uv_extent(ar.pc,ar.t0,ar.t1),tol)
+            Pin=nothing
+            for fδ in (1e-2,1e-3,1e-1,1e-4)
+                δ=fδ*ext;pt=nothing;nside=0
+                for sgn in (1,-1)
+                    q=(uvm[1]+sgn*δ*nx,uvm[2]+sgn*δ*ny)
+                    _occ_spec_in_uv(spec,q[1],q[2],tol) || continue
+                    nside+=1;pt=q
+                end
+                nside==1 || continue
+                Pin=_brep_surface_eval(spec.sg,pt[1],pt[2])
+                break
+            end
+            Pin===nothing && return false
+            # the cell lies on the −sign·normal side of the face
+            m=_b3mul(_brep_surface_normal(spec.sg,uvm[1],uvm[2]),
+                     -Float64(sgnof(fi)))
+            push!(rows,(fi,Pin,m))
+        end
+    end
+    (ar0===nothing || length(rows)<3) && return false
+    tm=(ar0.vt0+ar0.vt1)/2
+    Pe=_brep_curve_eval(ar0.crv,tm)
+    t=_occ_edge_tangent(ar0.crv,tm,tol)
+    (t===nothing || _b3norm(t)<tol) && return false
+    t=_b3unit(t)
+    ref=abs(t[1])<0.9 ? (1.0,0.0,0.0) : (0.0,1.0,0.0)
+    u1=_b3unit(_b3cross(t,ref));u2=_b3cross(t,u1)
+    # each face's angle around the edge (counterclockwise about t) and the
+    # side of its radial its material lies on: the cross product of the
+    # radial with the material normal stays clear of zero for faces leaving
+    # tangentially, where the normal against a bisector does not
+    fan=Tuple{Float64,Int,Int}[]
+    for (fi,Pin,m) in rows
+        r=_b3(Pin,Pe);r=_b3(r,_b3mul(t,_b3dot(r,t)))
+        _b3norm(r)<tol && return false
+        side=_b3dot(_b3cross(r,m),t)
+        side==0.0 && return false
+        push!(fan,(atan(_b3dot(r,u2),_b3dot(r,u1)),fi,side>0 ? 1 : -1))
+    end
+    sort!(fan;by=first)
+    k=length(fan)
+    for i in 1:k
+        _,fa,sa=fan[i];_,fb,sb=fan[mod1(i+1,k)]
+        # material counterclockwise of a and clockwise of b: one wedge
+        (sa>0 && sb<0 && fa!=fb) || continue
+        ri,rj=findroot(parent,at(fa)),findroot(parent,at(fb))
+        ri!=rj && (parent[ri]=rj)
+    end
+    return true
+end
+
+function _brep_join_open_shells!(parent,findroot,fs,at,kept,key,sgnof)
+    _brep_fan_join!(parent,findroot,at,kept,key,fs,sgnof) && return nothing
+    open=Dict{Int,Bool}()
+    for fi in fs
+        r=findroot(parent,at(fi))
+        open[r]=!get(open,r,false)
+    end
+    any(values(open)) || return nothing
+    for i in eachindex(fs), j in i+1:length(fs)
+        fi,fj=fs[i],fs[j]
+        (hasproperty(kept[fi],:uses) && hasproperty(kept[fj],:uses) &&
+         isdisjoint((u[1] for u in kept[fi].uses),
+                    (u[1] for u in kept[fj].uses))) && continue
+        ri,rj=findroot(parent,at(fi)),findroot(parent,at(fj))
+        (ri==rj || !open[ri] || !open[rj]) && continue
+        parent[ri]=rj
+        open[rj]=false;open[ri]=false
+    end
+    return nothing
 end
 
 # Containment forms a forest: a component's parent is the component containing
@@ -9092,8 +9397,10 @@ function _brep_volume_groups(inside,inside_count,caller)
     return groups
 end
 
-function _brep_materialize_boolean!(m::GeoModel,t::Int,op::Symbol,
-                                    ta::Int,tb::Int,caller)
+_brep_materialize_boolean!(m::GeoModel,t::Int,op::Symbol,ta::Int,tb::Int,caller)=
+    _brep_with_span_layouts(()->_brep_materialize_boolean_impl!(m,t,op,ta,tb,caller))
+function _brep_materialize_boolean_impl!(m::GeoModel,t::Int,op::Symbol,
+                                         ta::Int,tb::Int,caller)
     kept=_brep_collect_faces(m,op,ta,tb,caller)
     isempty(kept) && return nothing   # empty result — the caller drops the
                                       # preallocated records and binds nothing
@@ -9157,31 +9464,29 @@ function _brep_materialize_boolean!(m::GeoModel,t::Int,op::Symbol,
         end
         x
     end
-    edge_faces=Dict{Any,Vector{Int}}()
+    edge_faces=Dict{Int,Vector{Int}}()
     for (fi,spec) in enumerate(kept), wire in spec.wires, ar in wire
         ei=emap[ar.key]
         push!(get!(Vector{Int},edge_faces,ei),fi)
     end
     # two faces on a result edge is a manifold edge — join unconditionally.
     # More than two is a non-manifold tangent contact through one shared
-    # key: pair only faces whose cell masks intersect so disjoint cells
-    # keep separate shells instead of gluing into a broken shell.
+    # key: only shells left open there join (`_brep_join_open_shells!`).
     for fs in values(edge_faces)
-        if length(fs)==2
-            fi,fj=fs
-            ri,rj=findroot(parent,fi),findroot(parent,fj)
-            ri!=rj && (parent[ri]=rj)
-        else
-            for i in eachindex(fs), j in i+1:length(fs)
-                fi,fj=fs[i],fs[j]
-                (hasproperty(kept[fi],:uses) &&
-                 hasproperty(kept[fj],:uses) &&
-                 isdisjoint((u[1] for u in kept[fi].uses),
-                            (u[1] for u in kept[fj].uses))) && continue
-                ri,rj=findroot(parent,fi),findroot(parent,fj)
-                ri!=rj && (parent[ri]=rj)
-            end
-        end
+        length(fs)==2 || continue
+        fi,fj=fs
+        ri,rj=findroot(parent,fi),findroot(parent,fj)
+        ri!=rj && (parent[ri]=rj)
+    end
+    ekey=Vector{Any}(undef,length(res_edges))
+    for (k,i) in emap
+        ekey[i]=k
+    end
+    for ei in eachindex(res_edges)
+        fs=get(edge_faces,ei,nothing)
+        (fs===nothing || length(fs)<=2) && continue
+        _brep_join_open_shells!(parent,findroot,fs,identity,kept,ekey[ei],
+                                fi->kept[fi].sgn)
     end
     comps=Dict{Int,Vector{Int}}()
     for fi in 1:length(kept)
@@ -9363,9 +9668,13 @@ end
 #       (union/difference credit objects only, matching OCC's GF maps)
 #   created — every materialized entity tag, for caller-side rollback
 
-function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
-                                  kept,touched,nops::Int,nobj::Int,caller;
-                                  natural::Bool=false)
+_brep_materialize_multi!(m::GeoModel,op::Symbol,tags,kept,touched,nops::Int,
+                         nobj::Int,caller;natural::Bool=false)=
+    _brep_with_span_layouts(()->_brep_materialize_multi_impl!(
+        m,op,tags,kept,touched,nops,nobj,caller;natural=natural))
+function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
+                                       kept,touched,nops::Int,nobj::Int,caller;
+                                       natural::Bool=false)
     tol=_BREP_TOL
     scale=1.0
     for p in values(m.points)
@@ -9393,34 +9702,32 @@ function _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,
             end
             x
         end
+        # each key's face uses, keys in first-use order
         edge_faces=Dict{Any,Vector{Int}}()
+        keyorder=Any[]
         for fi in fis, wire in kept[fi].wires, ar in wire
+            haskey(edge_faces,ar.key) || push!(keyorder,ar.key)
             push!(get!(Vector{Int},edge_faces,ar.key),fi)
         end
         # A key shared by two faces is an ordinary manifold edge — join them
-        # even across operands (section rims bound both cells). A key shared
-        # by MORE than two faces is a non-manifold tangent contact: a rim
-        # imprinted across operands carries ONE key, and joining all four
-        # faces would glue disjoint volumes into a broken shell. Pair only
-        # faces whose cell masks intersect — each operand's own pair then
-        # keeps its cell's shell connectivity (OCC fuse of tangent solids
-        # likewise yields separate solids sharing the edge geometrically).
+        # even across operands (section rims bound both cells).
         for fs in values(edge_faces)
-            if length(fs)==2
-                fi,fj=fs
-                ri,rj=findroot(parent,pos[fi]),findroot(parent,pos[fj])
-                ri!=rj && (parent[ri]=rj)
-            else
-                for i in eachindex(fs), j in i+1:length(fs)
-                    fi,fj=fs[i],fs[j]
-                    (hasproperty(kept[fi],:uses) &&
-                     hasproperty(kept[fj],:uses) &&
-                     isdisjoint((u[1] for u in kept[fi].uses),
-                                (u[1] for u in kept[fj].uses))) && continue
-                    ri,rj=findroot(parent,pos[fi]),findroot(parent,pos[fj])
-                    ri!=rj && (parent[ri]=rj)
-                end
-            end
+            length(fs)==2 || continue
+            fi,fj=fs
+            ri,rj=findroot(parent,pos[fi]),findroot(parent,pos[fj])
+            ri!=rj && (parent[ri]=rj)
+        end
+        # A key shared by MORE than two faces is a non-manifold tangent
+        # contact: a rim imprinted across operands carries ONE key, and
+        # joining all four faces would glue disjoint volumes into a broken
+        # shell.
+        for key in keyorder
+            fs=edge_faces[key]
+            length(fs)>2 || continue
+            _brep_join_open_shells!(parent,findroot,fs,fi->pos[fi],kept,key,
+                fi->op===:union ? kept[fi].uses[1][2] :
+                    kept[fi].uses[findfirst(u->u[1]==gmasks[gi],
+                                            kept[fi].uses)][2])
         end
         compsd=Dict{Int,Vector{Int}}()
         for fi in fis
@@ -10858,7 +11165,14 @@ end
 # The key compares the shell by value (`ModelStructuralKey.jl`): its fitted
 # pcurves hold closures, which `isequal` compares by identity, so a shell and
 # its copy were never equal and the memo never hit for such a Volume.
+# Each key is a deep copy of its shell (about 40 KB on the coax bend, 180 KB
+# for a sphere piece, more for a shell with many fitted faces). The memo
+# outlives models, so it is bounded by bytes as well as by count. Shells seen
+# while the package image is generated stay out of it: the image would carry
+# them into every session.
 const _BREP_BOUNDS_MEMO=Dict{_StructuralKey,NTuple{6,Float64}}()
+const _BREP_BOUNDS_MEMO_BYTES=Ref(0)
+const _BREP_BOUNDS_MEMO_BUDGET=32*2^20
 const _BREP_BOUNDS_LOCK=ReentrantLock()
 
 function _brep_shell_bounds(m::GeoModel,tag::Int,caller)
@@ -10867,10 +11181,20 @@ function _brep_shell_bounds(m::GeoModel,tag::Int,caller)
     hit=lock(()->get(_BREP_BOUNDS_MEMO,key,nothing),_BREP_BOUNDS_LOCK)
     hit===nothing || return hit
     bounds=_brep_shell_bounds(S)
+    copied=deepcopy(S)
+    bytes=Base.summarysize(copied)
+    bytes<=_BREP_BOUNDS_MEMO_BUDGET || return bounds
+    # the precompile workload runs this store too, into a table of its own
+    memo=Base.generating_output() ? Dict{_StructuralKey,NTuple{6,Float64}}() :
+        _BREP_BOUNDS_MEMO
     lock(_BREP_BOUNDS_LOCK) do
-        length(_BREP_BOUNDS_MEMO)>=64 && empty!(_BREP_BOUNDS_MEMO)
-        copied=deepcopy(S)
-        _BREP_BOUNDS_MEMO[_StructuralKey(copied,key.hash)]=bounds
+        if memo===_BREP_BOUNDS_MEMO && (length(memo)>=64 ||
+                _BREP_BOUNDS_MEMO_BYTES[]+bytes>_BREP_BOUNDS_MEMO_BUDGET)
+            empty!(memo)
+            _BREP_BOUNDS_MEMO_BYTES[]=0
+        end
+        memo[_StructuralKey(copied,key.hash)]=bounds
+        memo===_BREP_BOUNDS_MEMO && (_BREP_BOUNDS_MEMO_BYTES[]+=bytes)
     end
     return bounds
 end
