@@ -3708,22 +3708,47 @@ function _curve_parameter_nodes(m::GeoModel,mesh,curve::Int,eligible_nodes,
         "$caller: Curve[$curve] has an unusable parameter range"))
     admittance_tolerance=fraction_tolerance*span
     parameter_tolerance=fraction_tolerance<0.5 ? admittance_tolerance : 0.0
+    # An evaluated sample rounds at its coordinate magnitude: on an oblique
+    # line near x = 1e5 the emitted nodes sit ~5.6e-12 off the exact chord,
+    # outside the length-relative band. Within a magnitude-relative band a
+    # node is admitted only as one of the curve's own stored samples, bitwise,
+    # with that sample's native parameter — the identity the curved
+    # classifier uses — so no neighboring vertex of a translated patch joins.
+    magnitude=max(1.0,hypot(p[1],p[2],p[3]),hypot(q[1],q[2],q[3]))
+    sample_bound=(max(geometric_tolerance,128eps(Float64)*magnitude)*length1)^2
+    stored=get(m.curve_params,curve,nothing)
+    samples=nothing
     entries=Tuple{Float64,Int}[]
     @inbounds for node in 1:nnodes(mesh)
         eligible_nodes[node] || continue
         wx=mesh.coords[1,node]-p[1];wy=mesh.coords[2,node]-p[2]
         wz=mesh.coords[3,node]-p[3]
         cx=vy*wz-vz*wy;cy=vz*wx-vx*wz;cz=vx*wy-vy*wx
-        muladd(cx,cx,muladd(cy,cy,cz*cz))<=cross_bound || continue
-        fraction=muladd(wx,vx,muladd(wy,vy,wz*vz))/length2
-        -geometric_tolerance/length1<=fraction<=
-            1+geometric_tolerance/length1 || continue
-        fraction=clamp(fraction,0.0,1.0)
-        # Keep represented interior fractions until the complete chain can
-        # bound snapping below its actual neighboring sample separation.
-        parameter=fraction==0.0 ? t0 : fraction==1.0 ? t1 :
-                  t0+fraction*span
-        push!(entries,(parameter,node))
+        cross2=muladd(cx,cx,muladd(cy,cy,cz*cz))
+        if cross2<=cross_bound
+            fraction=muladd(wx,vx,muladd(wy,vy,wz*vz))/length2
+            if -geometric_tolerance/length1<=fraction<=
+                    1+geometric_tolerance/length1
+                fraction=clamp(fraction,0.0,1.0)
+                # Keep represented interior fractions until the complete
+                # chain can bound snapping below its actual neighboring
+                # sample separation.
+                parameter=fraction==0.0 ? t0 : fraction==1.0 ? t1 :
+                          t0+fraction*span
+                push!(entries,(parameter,node))
+                continue
+            end
+        end
+        (stored!==nothing && cross2<=sample_bound) || continue
+        if samples===nothing
+            samples=Dict{NTuple{3,Float64},Float64}()
+            for u in stored
+                get!(samples,_model_curve_part_point(m,curve,u,caller),u)
+            end
+        end
+        hit=get(samples,(mesh.coords[1,node],mesh.coords[2,node],
+                         mesh.coords[3,node]),nothing)
+        hit===nothing || push!(entries,(hit,node))
     end
     sort!(entries;by=first)
     length(entries)>=2 || throw(ErrorException(
@@ -5103,10 +5128,15 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
             coordinate=(mesh.coords[1,node],mesh.coords[2,node],
                         mesh.coords[3,node])
             offset=_plane_offset(plane,coordinate)
-            abs(offset)<=geometric_tolerance || throw(ArgumentError(
+            # The plane offset of a lifted node rounds with its coordinate
+            # magnitude, like the Point audits below (`1e-12*scale`): an
+            # oblique face near x = 1e5 places its own nodes ~5e-12 off.
+            tolerance=max(geometric_tolerance,
+                          1e-12*max(1.0,hypot(coordinate...)))
+            abs(offset)<=tolerance || throw(ArgumentError(
                 "$caller: input node $node is $offset off the " *
                 "Surface[$surface] plane, outside the tolerance " *
-                "$geometric_tolerance"))
+                "$tolerance"))
         end
     end
     curve_tags=_model_projection_surface_curves(m,surface)

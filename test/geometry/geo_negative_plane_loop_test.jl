@@ -247,4 +247,38 @@ const EXPLICIT_CUBE = """
     end
 end
 
+# The surface projection audited every input node against the plane with an
+# absolute 1e-12, while its sibling Point audits scale with the coordinates:
+# an oblique face near x = 1e5 failed with "input node 3 is 5.56e-12 off the
+# Surface[1] plane, outside the tolerance 1e-12" on its own generated mesh
+# (Gmsh 4.15.2 meshes it). The node audit is now relative like the others,
+# and a node really lifted off the plane is still rejected.
+@testset "plane projection audits nodes relative to their coordinates" begin
+    path = joinpath(mktempdir(), "far.geo")
+    write(path, """
+        Point(1)={100000,0,0,0.1}; Point(2)={100000.1,0,1,0.1};
+        Point(3)={100000.1,1,1,0.1}; Point(4)={100000,1,0,0.1};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        """)
+    m = execute_geo(path).model
+    mesh = mesh_model_surface(m, 1)
+    mixed = model_to_mixed(m, mesh, 1)
+    @test Tessella.validate(mixed).ok
+    @test count(owner -> owner == (2, Int32(1)), mixed.entity_data.node_entities) > 0
+    boundary = falses(size(mesh.coords, 2))
+    for cell in axes(mesh.tris, 2), (a, b) in ((1, 2), (2, 3), (3, 1))
+        edge = minmax(mesh.tris[a, cell], mesh.tris[b, cell])
+        count(c -> minmax(mesh.tris[1, c], mesh.tris[2, c]) == edge ||
+                   minmax(mesh.tris[2, c], mesh.tris[3, c]) == edge ||
+                   minmax(mesh.tris[3, c], mesh.tris[1, c]) == edge,
+              axes(mesh.tris, 2)) == 1 && (boundary[edge[1]] = boundary[edge[2]] = true)
+    end
+    interior = findfirst(!, boundary)
+    lifted = copy(mesh.coords)
+    normal = [-1.0, 0.0, 0.1] ./ hypot(1.0, 0.1)
+    lifted[:, interior] .+= 1e-6 .* normal
+    @test_throws ArgumentError model_to_mixed(m, Tessella.Mesh(lifted; tris=mesh.tris), 1)
+end
+
 end # module
