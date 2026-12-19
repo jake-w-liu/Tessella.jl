@@ -4141,11 +4141,11 @@ function _get_basis_functions_orientation_for_element(
         end
         public=_mesh_query_detached_public(cached,class)
         if public!==nothing
-            query_record=mesh_element_record(cached,tag)
+            query_msh,_,query_cells,query_cell,_=_mixed_query_reference(cached,tag,caller;
+                require_reference=false)
             query_space=MeshFunctionSpaces._function_space(function_space_type,caller)
-            _,query_family,_,_=MeshFunctionSpaces._orientation_element_contract(Int(query_record.element_type),query_space,caller)
-            query_cells=reshape(Int32.(query_record.node_tags),length(query_record.node_tags),1)
-            return _mixed_cell_orientation(cached,query_cells,1,query_space,query_family,public)
+            _,query_family,_,_=MeshFunctionSpaces._orientation_element_contract(query_msh,query_space,caller)
+            return _mixed_cell_orientation(cached,query_cells,query_cell,query_space,query_family,public)
         end
         if cached isa Mesh && _mesh_public_tags(cached)!==nothing
             record=mesh_element_record(cached,tag)
