@@ -117,6 +117,12 @@ include("PredicatesAdaptive.jl") # stages B–D: exact expansions for orient2/or
     end
     raw isa Bool && throw(ArgumentError(
         "geometric predicate: coordinate $i must not be Bool"))
+    v=_coord_float64(raw,i)
+    isfinite(v)||throw(ArgumentError("geometric predicate: coordinate $i must be finite (got $v)"))
+    v
+end
+@inline _coord_float64(raw::Float64,::Int)=raw
+function _coord_float64(raw,i::Int)
     v=try
         Float64(raw)
     catch err
@@ -124,7 +130,13 @@ include("PredicatesAdaptive.jl") # stages B–D: exact expansions for orient2/or
         throw(ArgumentError("geometric predicate: coordinate $i must be Float64-representable: " *
                             sprint(showerror,err)))
     end
-    isfinite(v)||throw(ArgumentError("geometric predicate: coordinate $i must be finite (got $v)"))
+    # `Float64` rounds a rational, a wide integer or a BigFloat without a word,
+    # and the sign would then be that of the rounded point: (1, 1//3) is exactly
+    # on the line through (0,0) and (3,1), its rounding is not. The *_rat
+    # predicates take exact coordinates.
+    (isfinite(v) && v!=raw) && throw(ArgumentError(
+        "geometric predicate: coordinate $i ($raw) is not exactly a Float64; " *
+        "use the *_rat predicates for exact rational coordinates"))
     v
 end
 @inline _x(p) = _coordf(p,1)
@@ -194,12 +206,15 @@ function orient2(a, b, c)::Int
     detright = (ay - cy) * (bx - cx)
     det = detleft - detright
 
-    # Certain-sign shortcuts + A-stage filter.
+    # Certain-sign shortcuts + A-stage filter. A product rounds to a value of
+    # its own sign, but it can underflow to zero: then only an exactly zero
+    # factor certifies detright = 0. Near 2^-1075 the rounded differences can
+    # even order detleft and an underflowed detright the wrong way.
     if detleft > 0.0
-        detright <= 0.0 && return 1
+        (detright < 0.0 || (detright == 0.0 && (ay == cy || bx == cx))) && return 1
         detsum = detleft + detright
     elseif detleft < 0.0
-        detright >= 0.0 && return -1
+        (detright > 0.0 || (detright == 0.0 && (ay == cy || bx == cx))) && return -1
         detsum = -detleft - detright
     else
         if ax==cx||by==cy
