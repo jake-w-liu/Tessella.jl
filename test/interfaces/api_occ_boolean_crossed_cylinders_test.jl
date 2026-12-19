@@ -475,6 +475,35 @@ Rotate { {1, 0, 0}, {0, 0.004, 0.01448}, 3.1415926535897931 } { Volume{t}; }
     end
 end
 
+# A Boolean that fails inside an opened script must not leave its operands
+# standing for the caller to count: with a section fit stopped short, the
+# pin x fill fragment returned 2 volumes for 3. As upstream's API
+# (General.AbortOnError = 2), `open` and `merge` throw the first error and
+# leave the session as it was; a script setting the option to 0 continues.
+@testset "A failed Boolean in an opened script throws" begin
+    mktempdir() do dir
+        script="SetFactory(\"OpenCASCADE\");\nBox(1)={0,0,0,1,1,1};\n"*
+            "BooleanUnion{ Volume{1}; Delete; }{ Volume{7}; Delete; }\n"*
+            "Box(2)={2,0,0,1,1,1};\n"
+        failing=joinpath(dir,"failing.geo");write(failing,script)
+        lenient=joinpath(dir,"lenient.geo")
+        write(lenient,"General.AbortOnError=0;\n"*script)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            models=A.model.list()
+            @test_throws ArgumentError A.open(failing)
+            @test A.model.list()==models && isempty(A.model.get_entities(3))
+            @test_throws ArgumentError A.merge(failing)
+            @test isempty(A.model.get_entities(3))
+            A.open(lenient)
+            @test A.model.get_entities(3)==[(3,1),(3,2)]
+        finally
+            A.finalize()
+        end
+    end
+end
+
 @testset "nested T-junctions share the two terminal annuli" begin
     if Base.JLOptions().compile_enabled==1
         A.initialize()
