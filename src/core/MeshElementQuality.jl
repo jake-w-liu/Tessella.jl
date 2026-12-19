@@ -493,9 +493,18 @@ function _cross_norm_filtered(edge1,edge2,a,b,c,frame)
                  abs(cross[component])>16eps(Float64)*permanent)
     end
     magnitude=_norm3(cross)
-    if safe && isfinite(magnitude) && magnitude>0
-        return magnitude
-    end
+    (isfinite(magnitude) && magnitude>0) ||
+        return _exact_cross_norm_scaled(a,b,c,frame)
+    safe && return magnitude
+    # A component can cancel to zero while the others carry the norm: a face
+    # in a diagonal plane of a structured mesh, e.g. edges (1,1,0) and (1,1,1).
+    # Certify the norm against the whole permanent, as `triangle_area` does;
+    # the per-component test sent a quarter of the faces of a box mesh to
+    # BigInt arithmetic (16 KiB and 30 us per tetrahedron).
+    permanent=(abs(edge1[2]*edge2[3])+abs(edge1[3]*edge2[2]))+
+              (abs(edge1[3]*edge2[1])+abs(edge1[1]*edge2[3]))+
+              (abs(edge1[1]*edge2[2])+abs(edge1[2]*edge2[1]))
+    (isfinite(permanent) && magnitude>16eps(Float64)*permanent) && return magnitude
     return _exact_cross_norm_scaled(a,b,c,frame)
 end
 
@@ -702,7 +711,7 @@ function _triangle_geometry(a,b,c)
     return scale,lengths,area2,area2>0
 end
 
-function _tetrahedron_geometry(a,b,c,d)
+function _tetrahedron_geometry(a,b,c,d,faces::Bool=true)
     points=(a,b,c,d)
     scale,edges=_normalized_frame(points)
     edge1,edge2,edge3=edges
@@ -712,11 +721,12 @@ function _tetrahedron_geometry(a,b,c,d)
     lengths=(_norm3(edge1),_norm3(edge2),_norm3(edge3),
              _norm3(edge4),_norm3(edge5),_norm3(edge6))
     determinant,exact=_det_filtered(edge1,edge2,edge3,points)
-    face_area2=(
+    # Only the in-radius (and so gamma) reads the face areas.
+    face_area2=faces ? (
         _cross_norm_filtered(edge1,edge2,a,b,c,points),
         _cross_norm_filtered(edge2,edge3,a,c,d,points),
         _cross_norm_filtered(edge1,edge3,a,b,d,points),
-        _cross_norm_filtered(edge4,edge5,b,c,d,points))
+        _cross_norm_filtered(edge4,edge5,b,c,d,points)) : (0.0,0.0,0.0,0.0)
     return scale,edges,lengths,determinant,face_area2,exact,determinant!=0
 end
 
@@ -858,7 +868,7 @@ function _tetrahedron_quality(name,a,b,c,d)
         return 6tet_signed_volume(a,b,c,d)
     end
     scale,edges,lengths,determinant,face_area2,exact_fallback,valid=
-        _tetrahedron_geometry(a,b,c,d)
+        _tetrahedron_geometry(a,b,c,d,name=="gamma" || name=="innerRadius")
     name=="minSJ" && return valid ? copysign(1.0,determinant) : 0.0
     name=="angleShape" && return 1.0
     ill_conditioned=valid &&
