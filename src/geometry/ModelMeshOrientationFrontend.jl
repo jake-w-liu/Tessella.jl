@@ -479,11 +479,12 @@ function _model_orient_record_mesh!(m::GeoModel,tag::Int)
     input=_model_orientation_record_input(m;surface_tags=surfaces,volume_tags=volumes)
     plan=_model_prepare_mesh_orientation(m,[tag],input.coords,input.surface_cells,
         input.owners,input.parameters;volume_nodes=input.volume_nodes,node_tags=input.node_tags)
-    inverse=Dict(row=>Int32(node) for (node,row) in input.rows)
-    replacements=Tuple{DiscreteEntity,Int,Vector{Int32}}[]
+    # Record node labels are UInt64, like Gmsh's std::size_t node tags.
+    inverse=Dict(row=>UInt64(node) for (node,row) in input.rows)
+    replacements=Tuple{DiscreteEntity,Int,Vector{UInt64}}[]
     for (key,nodes) in plan.cells
         record,index=input.bindings[key]
-        push!(replacements,(record,index,Int32[inverse[row] for row in nodes]))
+        push!(replacements,(record,index,UInt64[inverse[row] for row in nodes]))
     end
     _model_publish_mesh_orientation!(m,plan)
     for (record,index,nodes) in replacements;record.element_nodes[index]=nodes;end
