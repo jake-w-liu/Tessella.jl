@@ -6623,54 +6623,29 @@ end
 # drops unused nodes). Otherwise nothing is merged and the copies stay
 # separate cells, which `validate` reports.
 #
-# Returns `nothing`, or the per-entity membership lists and the
-# (copy tag => first-copy tag) aliases after compacting the buckets.
+# Returns `nothing`, or the per-entity membership lists and, when a view
+# section may name a copy, the (copy tag => first-copy tag) aliases, after
+# compacting the buckets.
 function _msh2_merge_group_copies!(acc,ordered,coords::Matrix{Float64})
     isempty(ordered) && return nothing
-    nn=size(coords,2)
-    # Pass 1: find the runs. Nothing is allocated per cell; a file without
-    # copies costs one comparison per record.
+    # Pass 1: mark the copies. A file without them costs a few comparisons
+    # per record and allocates nothing per cell.
     keeps=Vector{Union{Nothing,BitVector}}(nothing,length(ordered))
-    lists=[Dict{Int,Vector{Int32}}() for _ in ordered]
+    run=Int32[]
     any_copy=false
     for (bi,(etype,bucket)) in pairs(ordered)
-        layout=_msh_element_layout(etype,"element")
-        layout.special && return nothing
-        width=layout.nnodes;count=length(bucket.tags)
-        head=0
-        @inbounds for j in 1:count
-            bucket.entities[j]>0 || return nothing
-            tag=bucket.tags[j]
-            if head>0 && tag>0 && bucket.tags[head]>0 &&
-               bucket.entities[j]==bucket.entities[head] &&
-               bucket.partitions[j]==bucket.partitions[head]
-                same=true
-                for i in 1:width
-                    bucket.nodes[(j-1)*width+i]==bucket.nodes[(head-1)*width+i] ||
-                        (same=false;break)
-                end
-                if same
-                    list=get(lists[bi],head,nothing)
-                    known=list===nothing ? tag==bucket.tags[head] : tag in list
-                    if !known
-                        list===nothing && (list=lists[bi][head]=Int32[bucket.tags[head]])
-                        push!(list,tag)
-                        keep=keeps[bi]
-                        keep===nothing && (keep=keeps[bi]=trues(count))
-                        keep[j]=false;any_copy=true
-                        continue
-                    end
-                end
-            end
-            head=j
-        end
+        haskey(_MSH_CATALOG_LOOKUP,etype) || return nothing
+        ok,keep=_msh2_mark_copies(bucket,Int(msh_spec(etype).nnodes),run)
+        ok || return nothing
+        keeps[bi]=keep;any_copy|=keep!==nothing
     end
     any_copy || return nothing
-    # A view-data section with rows on two copies of one cell tells the
-    # copies apart, and the merged cell could keep only one of them: such a
-    # file keeps its copies. Gmsh's own MSH 2.2 output has one row per cell,
-    # on its last copy.
-    if any(entry->entry isa _PendingDataSection && entry.name!="NodeData",acc.preserved)
+    viewed=any(entry->entry isa _PendingDataSection && entry.name!="NodeData",acc.preserved)
+    # A view section with rows on two copies of one cell tells the copies
+    # apart, and the merged cell could keep only one of them: such a file
+    # keeps its copies. Gmsh's own MSH 2.2 output has one row per cell, on
+    # its last copy.
+    if viewed
         head_of=Dict{UInt64,UInt64}()
         for (bi,(_,bucket)) in pairs(ordered)
             keep=keeps[bi];keep===nothing && continue
@@ -6698,73 +6673,136 @@ function _msh2_merge_group_copies!(acc,ordered,coords::Matrix{Float64})
             end
         end
     end
-    # Pass 2: the memberships must be the entity's: one set per elementary
-    # entity, point entities on one node, every node in a cell.
+    # Pass 2: the groups must be the entity's: one set per elementary entity,
+    # point entities on one node, every node in a cell.
     memberships=Dict{Tuple{Int,Int},Vector{Int32}}()
-    referenced=falses(nn)
+    referenced=falses(size(coords,2))
     point_node=Dict{Int,Int32}()
     for (bi,(etype,bucket)) in pairs(ordered)
-        spec=msh_spec(etype);dim=spec.dim;width=spec.nnodes
-        keep=keeps[bi]
-        @inbounds for j in eachindex(bucket.tags)
-            (keep===nothing || keep[j]) || continue
-            key=(dim,Int(bucket.entities[j]))
-            list=get(lists[bi],j,nothing)
-            tag=bucket.tags[j]
-            known=get(memberships,key,nothing)
-            if known===nothing
-                memberships[key]=list!==nothing ? list : tag>0 ? Int32[tag] : Int32[]
-            elseif list!==nothing
-                (length(known)==length(list) && all(in(known),list)) || return nothing
-            else
-                (tag>0 ? (length(known)==1 && known[1]==tag) : isempty(known)) ||
-                    return nothing
-            end
-            for i in 1:width
-                referenced[bucket.nodes[(j-1)*width+i]]=true
-            end
-            if dim==0
-                node=bucket.nodes[(j-1)*width+1]
-                previous=get(point_node,key[2],node)
-                (coords[1,previous]==coords[1,node] && coords[2,previous]==coords[2,node] &&
-                 coords[3,previous]==coords[3,node]) || return nothing
-                point_node[key[2]]=node
-            end
-        end
+        spec=msh_spec(etype)
+        _msh2_check_memberships!(memberships,referenced,point_node,coords,bucket,
+            keeps[bi],Int(spec.dim),Int(spec.nnodes)) || return nothing
     end
     all(referenced) || return nothing
     # Apply: compact each bucket to its first copies; every cell's legacy tag
-    # is its entity's first membership, as for an MSH 4.1 read.
+    # is its entity's first group, as for an MSH 4.1 read.
     aliases=Tuple{UInt64,UInt64}[]
     for (bi,(etype,bucket)) in pairs(ordered)
-        keep=keeps[bi];keep===nothing && continue
-        width=msh_spec(etype).nnodes
-        head_tag=UInt64(0);out=0
-        for j in eachindex(keep)
-            if !keep[j]
-                push!(aliases,(bucket.external_tags[j],head_tag))
-                continue
-            end
-            head_tag=bucket.external_tags[j];out+=1
-            for i in 1:width
-                bucket.nodes[(out-1)*width+i]=bucket.nodes[(j-1)*width+i]
-            end
-            bucket.tags[out]=bucket.tags[j];bucket.entities[out]=bucket.entities[j]
-            bucket.external_tags[out]=bucket.external_tags[j]
-            bucket.partitions[out]=bucket.partitions[j]
-        end
-        resize!(bucket.nodes,out*width);resize!(bucket.tags,out)
-        resize!(bucket.entities,out);resize!(bucket.external_tags,out)
-        resize!(bucket.partitions,out)
-    end
-    for (etype,bucket) in ordered
-        dim=msh_spec(etype).dim
-        @inbounds for j in eachindex(bucket.tags)
-            list=memberships[(dim,Int(bucket.entities[j]))]
-            bucket.tags[j]=isempty(list) ? Int32(0) : first(list)
-        end
+        spec=msh_spec(etype)
+        keep=keeps[bi]
+        keep===nothing ||
+            _msh2_compact_copies!(bucket,keep,Int(spec.nnodes),viewed ? aliases : nothing)
+        _msh2_entity_tags!(bucket,memberships,Int(spec.dim))
     end
     return (;memberships,aliases)
+end
+
+# The copies in one bucket: records after a run's first one with its type,
+# nodes in the same order, elementary entity and partition and a physical tag
+# the run does not have yet. `(false, nothing)` when a cell has no elementary
+# entity (nothing can be merged then).
+function _msh2_mark_copies(bucket::_MixedReadBucket,width::Int,run::Vector{Int32})
+    tags=bucket.tags;entities=bucket.entities;partitions=bucket.partitions
+    nodes=bucket.nodes;count=length(tags)
+    keep=nothing;head=0
+    empty!(run)
+    @inbounds for j in 1:count
+        entities[j]>0 || return false,keep
+        tag=tags[j]
+        if head>0 && tag>0 && tags[head]>0 && entities[j]==entities[head] &&
+           partitions[j]==partitions[head] && !(tag in run)
+            same=true
+            for i in 1:width
+                nodes[(j-1)*width+i]==nodes[(head-1)*width+i] || (same=false;break)
+            end
+            if same
+                keep===nothing && (keep=trues(count))
+                keep[j]=false;push!(run,tag)
+                continue
+            end
+        end
+        head=j;empty!(run);tag>0 && push!(run,tag)
+    end
+    return true,keep
+end
+
+function _msh2_check_memberships!(memberships,referenced::BitVector,point_node,
+                                  coords::Matrix{Float64},bucket::_MixedReadBucket,
+                                  keep::Union{Nothing,BitVector},dim::Int,width::Int)
+    tags=bucket.tags;entities=bucket.entities;nodes=bucket.nodes;count=length(tags)
+    current=Int32(-1);list=Int32[]
+    j=1
+    @inbounds while j<=count
+        stop=j
+        if keep!==nothing
+            while stop<count && !keep[stop+1]
+                stop+=1
+            end
+        end
+        entity=entities[j]
+        if entity!=current
+            key=(dim,Int(entity))
+            known=get(memberships,key,nothing)
+            known===nothing &&
+                (known=memberships[key]=Int32[tags[r] for r in j:stop if tags[r]>0])
+            list=known;current=entity
+        end
+        # The run's tags are distinct, and only a lone record has tag 0.
+        members=0
+        for r in j:stop
+            tags[r]>0 || continue
+            members+=1
+            tags[r] in list || return false
+        end
+        members==length(list) || return false
+        for i in 1:width
+            referenced[nodes[(j-1)*width+i]]=true
+        end
+        if dim==0
+            node=nodes[(j-1)*width+1]
+            previous=get(point_node,Int(entity),node)
+            (coords[1,previous]==coords[1,node] && coords[2,previous]==coords[2,node] &&
+             coords[3,previous]==coords[3,node]) || return false
+            point_node[Int(entity)]=node
+        end
+        j=stop+1
+    end
+    return true
+end
+
+function _msh2_compact_copies!(bucket::_MixedReadBucket,keep::BitVector,width::Int,
+                               aliases::Union{Nothing,Vector{Tuple{UInt64,UInt64}}})
+    nodes=bucket.nodes;tags=bucket.tags;entities=bucket.entities
+    external=bucket.external_tags;partitions=bucket.partitions
+    head_tag=UInt64(0);out=0
+    @inbounds for j in eachindex(keep)
+        if !keep[j]
+            aliases===nothing || push!(aliases,(external[j],head_tag))
+            continue
+        end
+        head_tag=external[j];out+=1
+        for i in 1:width
+            nodes[(out-1)*width+i]=nodes[(j-1)*width+i]
+        end
+        tags[out]=tags[j];entities[out]=entities[j]
+        external[out]=external[j];partitions[out]=partitions[j]
+    end
+    resize!(nodes,out*width);resize!(tags,out);resize!(entities,out)
+    resize!(external,out);resize!(partitions,out)
+    return bucket
+end
+
+function _msh2_entity_tags!(bucket::_MixedReadBucket,memberships,dim::Int)
+    tags=bucket.tags;entities=bucket.entities
+    current=Int32(-1);first_tag=Int32(0)
+    @inbounds for j in eachindex(tags)
+        if entities[j]!=current
+            list=memberships[(dim,Int(entities[j]))]
+            first_tag=isempty(list) ? Int32(0) : first(list);current=entities[j]
+        end
+        tags[j]=first_tag
+    end
+    return bucket
 end
 
 # Entity metadata for an MSH 2.2 read whose group copies were merged: the
@@ -6775,24 +6813,12 @@ function _msh2_merged_entity_data(acc,coords::Matrix{Float64},blocks,block_entit
                                   external_element_tags,memberships)
     nn=size(coords,2)
     owners=fill((typemax(Int),Int32(0)),nn)
-    lower=Dict{Tuple{Int,Int},Vector{Float64}}()
+    boxes=Dict{Tuple{Int,Int},Vector{Float64}}()
     for (block,entities) in zip(blocks,block_entities)
-        dim=msh_spec(block.msh).dim
-        @inbounds for j in axes(block.nodes,2)
-            key=(dim,Int(entities[j]))
-            box=get!(()->Float64[Inf,Inf,Inf,-Inf,-Inf,-Inf],lower,key)
-            for row in view(block.nodes,:,j)
-                for axis in 1:3
-                    value=coords[axis,row]
-                    box[axis]=min(box[axis],value);box[axis+3]=max(box[axis+3],value)
-                end
-                isless(key,(owners[row][1],Int(owners[row][2]))) &&
-                    (owners[row]=(key[1],Int32(key[2])))
-            end
-        end
+        _msh2_entity_boxes!(boxes,owners,coords,block.nodes,entities,Int(msh_spec(block.msh).dim))
     end
     entities=Dict{Tuple{Int,Int},MixedEntity}()
-    for (key,box) in lower
+    for (key,box) in boxes
         entities[key]=MixedEntity(key[1],key[2],Tuple(box);
                                   physical_tags=memberships[key])
     end
@@ -6804,6 +6830,28 @@ function _msh2_merged_entity_data(acc,coords::Matrix{Float64},blocks,block_entit
         node_parametric=NodeParameterColumn(fill(nothing,nn)),
         external_node_tags=node_tags,block_entities=block_entities,
         external_element_tags=external_element_tags)
+end
+
+function _msh2_entity_boxes!(boxes,owners::Vector{Tuple{Int,Int32}},coords::Matrix{Float64},
+                             nodes::AbstractMatrix{Int32},entities::Vector{Int32},dim::Int)
+    current=Int32(-1);box=Float64[]
+    @inbounds for j in axes(nodes,2)
+        entity=entities[j]
+        if entity!=current
+            box=get!(()->Float64[Inf,Inf,Inf,-Inf,-Inf,-Inf],boxes,(dim,Int(entity)))
+            current=entity
+        end
+        for i in axes(nodes,1)
+            row=nodes[i,j]
+            for axis in 1:3
+                value=coords[axis,row]
+                box[axis]=min(box[axis],value);box[axis+3]=max(box[axis+3],value)
+            end
+            owner=owners[row]
+            (dim<owner[1] || (dim==owner[1] && entity<owner[2])) && (owners[row]=(dim,entity))
+        end
+    end
+    return boxes
 end
 
 function _finish_mixed_read(acc,is_v4::Bool,source_identities=nothing;
