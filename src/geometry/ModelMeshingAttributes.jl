@@ -2190,11 +2190,14 @@ function _record_referenced_nodes(record::DiscreteEntity,dim::Int)
 end
 
 # Store `params` for `node` on `target` — into `node_params` when the record
-# owns the node, into `aux_params` when a boundary entity owns it.
+# owns the node, into `aux_params` when a boundary entity owns it. `columns`
+# maps each owned node to its first column; without it the column is found
+# by a scan of the record's nodes.
 function _record_store_param!(m::GeoModel,target::DiscreteEntity,dim::Int,
                               node::UInt64,params::Vector{Float64},
-                              caller::AbstractString)
-    column=findfirst(==(node),target.node_tags)
+                              caller::AbstractString;columns=nothing)
+    column=columns===nothing ? findfirst(==(node),target.node_tags) :
+        get(columns,node,nothing)
     if column===nothing
         target.aux_params[node]=params
         return nothing
@@ -2238,13 +2241,18 @@ function _parametrize_discrete_surface!(m::GeoModel,record::DiscreteEntity,
     order=sortperm(factorization.values;rev=true)
     first_axis=factorization.vectors[:,order[1]]
     second_axis=factorization.vectors[:,order[2]]
+    # One column lookup per node: a scan per node was quadratic in the patch.
+    columns=Dict{UInt64,Int}()
+    for (column,node) in enumerate(record.node_tags)
+        haskey(columns,node) || (columns[node]=column)
+    end
     for node in tags
         point=coords[node]
         delta=(point[1]-centroid[1],point[2]-centroid[2],point[3]-centroid[3])
         u=delta[1]*first_axis[1]+delta[2]*first_axis[2]+delta[3]*first_axis[3]
         v=delta[1]*second_axis[1]+delta[2]*second_axis[2]+
           delta[3]*second_axis[3]
-        _record_store_param!(m,record,2,node,[u,v],caller)
+        _record_store_param!(m,record,2,node,[u,v],caller;columns)
     end
     record.geometry_parametrized=true
     return nothing

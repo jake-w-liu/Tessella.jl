@@ -212,4 +212,30 @@ end
     end
 end
 
+# The least-squares-plane parametrization stores each node's coordinates in
+# the patch's principal frame (here the x and y extents of a 2:1 grid).
+@testset "least-squares plane parameters of a discrete patch" begin
+    M = Tessella.Model
+    model = M.GeoModel()
+    M.add_discrete_entity!(model, 2, 1)
+    nx, ny = 8, 4
+    coordinates = Float64[c for j in 0:ny for i in 0:nx for c in (2i / nx, j / ny, 0.0)]
+    M.add_discrete_nodes!(model, 2, 1, collect(1:(nx + 1) * (ny + 1)), coordinates)
+    conn = Int[]
+    for j in 0:ny-1, i in 0:nx-1
+        a = j * (nx + 1) + i + 1
+        append!(conn, (a, a + 1, a + nx + 2, a, a + nx + 2, a + nx + 1))
+    end
+    M.add_discrete_elements!(model, 2, 1, [2], [collect(1:length(conn) ÷ 3)], [conn])
+    record = model.discrete[(2, 1)]
+    M._parametrize_discrete_surface!(model, record, M._model_record_node_coords(model), "test")
+    @test size(record.node_params) == (2, length(record.node_tags))
+    for (column, tag) in enumerate(record.node_tags)
+        x, y = coordinates[3tag - 2], coordinates[3tag - 1]
+        @test abs(record.node_params[1, column]) ≈ abs(x - 1.0) atol = 1e-12
+        @test abs(record.node_params[2, column]) ≈ abs(y - 0.5) atol = 1e-12
+    end
+    @test record.geometry_parametrized
+end
+
 end
