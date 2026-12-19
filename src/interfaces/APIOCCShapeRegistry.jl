@@ -2,7 +2,8 @@
 module occ
 import ....Model
 import ....GeoExec
-using ...API: _with_model, OPTIONS, _native_diagnostic_emit_locked,LAST_MESH,LAST_MESH_CLASS,CURRENT
+using ...API: _with_model, OPTIONS, _native_diagnostic_emit_locked,LAST_MESH,LAST_MESH_CLASS,CURRENT,
+    _replace_mesh_cache_locked!
 
 # Recoverable OCC `Msg::Error` diagnostics the operation survives — e.g.
 # `_multiBind`'s "Cannot bind multiple volumes to single tag" — ride the
@@ -349,7 +350,18 @@ end
 
 function synchronize()
     _with_model(synchronize_geometry=true) do m
+        # Entities the kernel unbound since the last synchronize (removed, or
+        # rebound to a new shape by a transform or a Boolean) leave the model
+        # here, and with them their mesh: `OCC_Internals::synchronize` deletes
+        # the GEntities no longer bound (Gmsh 4.15.2: translating one of two
+        # meshed boxes leaves only the other box's mesh). Their mesh records
+        # go with them; the cache, which also holds their cells, is dropped,
+        # so the surviving entities answer from their records, as after
+        # `model.removeEntities`.
+        stale=any(entity->entity[1]>=0 && Model._model_entity_known(m,entity...),
+                  m.occ_kernel.removed)
         Model._model_occ_synchronize!(m)
+        stale && LAST_MESH[]!==nothing && _replace_mesh_cache_locked!(nothing)
     end
     return nothing
 end

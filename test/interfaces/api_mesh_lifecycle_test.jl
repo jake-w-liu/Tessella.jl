@@ -284,4 +284,59 @@ end
     end
 end
 
+# `OCC_Internals::synchronize` deletes the entities the kernel no longer binds,
+# and their mesh, while bound entities keep theirs. Gmsh 4.15.2 with two boxes
+# at MeshSizeMax 0.3 (286 nodes): translating box 1 leaves box 2's 143 nodes
+# and 387 tetrahedra; rotating box 2 leaves no mesh; removing a meshed volume
+# keeps the mesh of its surfaces; a translated square has no mesh until it is
+# generated again. The cache used to keep every cell, at the old positions.
+@testset "OCC synchronize drops the mesh of unbound and moved entities" begin
+    gm=Tessella.gmsh
+    occ=gm.model.occ
+    # Node tag => coordinates of an entity's closure (-1: every node).
+    entity_mesh(dim,tag)=(result=gm.model.mesh.getNodes(dim,tag,dim>=0,false);
+        Dict(t=>result[2][3i-2:3i] for (i,t) in enumerate(result[1])))
+    try
+        Tessella.API.finalize();gm.initialize();gm.option.setNumber("General.Terminal",0)
+        occ.addBox(0,0,0,1,1,1);occ.addBox(2,0,0,1,1,1);occ.synchronize()
+        gm.option.setNumber("Mesh.MeshSizeMax",0.3);gm.model.mesh.generate(3)
+        box2=entity_mesh(3,2)
+        box2_cells=gm.model.mesh.getElements(3,2)
+        occ.addPoint(9,9,9);occ.synchronize()
+        @test entity_mesh(3,2)==box2 && !isempty(entity_mesh(3,1))
+        occ.translate([(3,1)],0,0,5)
+        @test !isempty(entity_mesh(3,1))  # until synchronize
+        occ.synchronize()
+        @test isempty(entity_mesh(3,1))
+        @test entity_mesh(-1,-1)==box2
+        @test gm.model.mesh.getElements(3,-1)==box2_cells
+        @test all(isempty(gm.model.mesh.getNodes(2,tag)[1]) for (_,tag) in
+            gm.model.getBoundary([(3,1)],false))
+        occ.rotate([(3,2)],0,0,0,0,0,1,0.3);occ.synchronize()
+        @test isempty(gm.model.mesh.getNodes()[1])
+        gm.finalize()
+
+        gm.initialize();gm.option.setNumber("General.Terminal",0)
+        occ.addBox(0,0,0,1,1,1);occ.synchronize()
+        gm.option.setNumber("Mesh.MeshSizeMax",0.3);gm.model.mesh.generate(3)
+        surfaces=gm.model.mesh.getElements(2,-1)
+        occ.remove([(3,1)]);occ.synchronize()
+        @test isempty(gm.model.mesh.getElements(3,-1)[1])
+        @test gm.model.mesh.getElements(2,-1)==surfaces
+        gm.finalize()
+
+        gm.initialize();gm.option.setNumber("General.Terminal",0)
+        occ.addRectangle(0,0,0,1,1);occ.synchronize()
+        gm.option.setNumber("Mesh.MeshSizeMax",0.25);gm.model.mesh.generate(2)
+        counts=length.(gm.model.mesh.getElements()[2])
+        occ.translate([(2,1)],1,0,0);occ.synchronize()
+        @test isempty(gm.model.mesh.getNodes()[1])
+        gm.model.mesh.generate(2)
+        @test length.(gm.model.mesh.getElements()[2])==counts
+        @test minimum(gm.model.mesh.getNodes()[2][1:3:end])==1.0
+    finally
+        Tessella.API.finalize()
+    end
+end
+
 end
