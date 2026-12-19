@@ -31,4 +31,20 @@ import Tessella.MeshFunctionSpaces as FS
         end
     end
 end
+
+@testset "Orientation counts and key-type ranges" begin
+    # gmsh.model.mesh.getNumberOfOrientations(140, space) == 24 in Gmsh 4.15.2:
+    # the trihedron has four primary vertices (the count fell through to 720).
+    for space in ("H1Legendre1", "GradH1Legendre3", "HcurlLegendre0")
+        @test FS.mesh_number_of_orientations(140, space) == 24
+        @test FS.mesh_number_of_orientations(6, space) == 720
+        @test FS.mesh_number_of_orientations(4, space) == 24
+    end
+    @test FS.mesh_number_of_orientations(140, "Lagrange") == 1
+    # A type key outside Int32 is an invalid argument like every other bad key
+    # (it raised an InexactError).
+    @test_throws ArgumentError FS.mesh_keys_information([2^31], [1], 4, "H1Legendre1")
+    @test_throws ArgumentError FS.mesh_keys_information([-2^31 - 1], [1], 4, "H1Legendre1")
+    @test_throws ArgumentError FS.mesh_keys_information([2^31, 0, 0, 0], [1, 2, 3, 4], 4, "Lagrange")
+end
 end

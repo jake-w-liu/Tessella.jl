@@ -1908,8 +1908,10 @@ end
     @test ElementsUnderTest.validate(mesh).ok
     expected=ElementsUnderTest.mixed_crc(mesh).sha
     @test expected=="17f74d0e0185e18bf87eb4d987fe820af43d0ca28c66d29ce7989892aecd3933"
+    # 89: Gmsh 4.15.2 opens an MSH4 P0 prism, then crashes on getElements
+    # and on a resave (access violation).
     @test Set(ElementsUnderTest.GMSH_4_15_2_MSH_READER_GAPS_V4)==Set([
-        84,85,86,87,88,100,101,102,103,104,105,
+        84,85,86,87,88,89,100,101,102,103,104,105,
         125,126,127,128,129,130,131,132,138,139,
     ])
     @test Set(ElementsUnderTest.GMSH_4_15_2_MSH_READER_GAPS_V2)==union(

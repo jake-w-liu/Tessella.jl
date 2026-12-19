@@ -1866,7 +1866,7 @@ end
 Gmsh 4.15.2 `-barycentric_refine` semantics: entities at the model dimension
 subdivide their linear simplex cells around the element barycenter `c` — a
 triangle (v1,v2,v3) emits the centroid-connected children
-(v3,v1,c),(v1,v2,c),(v2,v3,c); a tetrahedron (v1,v2,v3,v4) emits
+(v1,v2,c),(v2,v3,c),(v3,v1,c); a tetrahedron (v1,v2,v3,v4) emits
 (v1,v2,v3,c),(v2,v3,v4,c),(v3,v4,v1,c),(v4,v1,v2,c). Each parent contributes its own
 centroid node (appended in block/cell order) and its physical tag is
 inherited by every child; element file tags are renumbered sequentially in
@@ -1891,6 +1891,10 @@ function barycentric_refine(m::MixedMesh)
     new_blocks=MixedElementBlock[]
     new_element_tags=Vector{UInt64}[]
     new_block_entities=Vector{Int32}[]
+    # MSH2 elementary-entity tags align with the cells like the blocks do:
+    # every child keeps its parent's tag.
+    elementary=m.elementary_entities
+    new_elementary=elementary===nothing ? nothing : Vector{Int32}[]
     element_tag=UInt64(0)
     changed=false
     for (bi,block) in pairs(m.blocks)
@@ -1899,10 +1903,12 @@ function barycentric_refine(m::MixedMesh)
                      data===nothing ||
                          (push!(new_element_tags,UInt64[]);
                           push!(new_block_entities,Int32[]));
+                     new_elementary===nothing || push!(new_elementary,Int32[]);
                      continue)
         if !(block isa ElementBlock) ||
            !((model_dim==2 && block.msh==2) || (model_dim==3 && block.msh==4))
             push!(new_blocks,block)
+            new_elementary===nothing || push!(new_elementary,copy(elementary[bi]))
             if data!==nothing
                 tags=data.external_element_tags[bi]
                 length(tags)==ncell || throw(ArgumentError(
@@ -1961,10 +1967,13 @@ function barycentric_refine(m::MixedMesh)
                 push!(append_tags,next_node_tag+=UInt64(1))
             end
             phys=block.tags[j]
+            # `BarycentricRefineMesh` (meshRefine.cpp) creates the children
+            # (v1,v2,c), (v2,v3,c), (v3,v1,c) and (v1,v2,v3,c), (v2,v3,v4,c),
+            # (v3,v4,v1,c), (v4,v1,v2,c) in this order.
             if block.msh==2
-                child_nodes[:,column+1]=[v[3],v[1],cindex]
-                child_nodes[:,column+2]=[v[1],v[2],cindex]
-                child_nodes[:,column+3]=[v[2],v[3],cindex]
+                child_nodes[:,column+1]=[v[1],v[2],cindex]
+                child_nodes[:,column+2]=[v[2],v[3],cindex]
+                child_nodes[:,column+3]=[v[3],v[1],cindex]
             else
                 child_nodes[:,column+1]=[v[1],v[2],v[3],cindex]
                 child_nodes[:,column+2]=[v[2],v[3],v[4],cindex]
@@ -1981,6 +1990,8 @@ function barycentric_refine(m::MixedMesh)
         push!(new_blocks,ElementBlock(block.msh,child_nodes,child_phys))
         data===nothing || (push!(new_element_tags,child_tags);
                            push!(new_block_entities,child_entities))
+        new_elementary===nothing ||
+            push!(new_elementary,repeat(elementary[bi];inner=children))
     end
     changed || return m
     coords=hcat(m.coords,reshape(reinterpret(Float64,appends),3,:))
@@ -1993,7 +2004,7 @@ function barycentric_refine(m::MixedMesh)
         _native_mesh_tags=data.native_mesh_tags)
     return MixedMesh(coords,new_blocks;
         physical_names=m.physical_names,entity_data=new_data,
-        elementary_entities=m.elementary_entities,
+        elementary_entities=new_elementary,
         periodic_links=m.periodic_links,
         ancillary_sections=m.ancillary_sections,
         data_sections=m.data_sections,
@@ -2031,9 +2042,9 @@ function barycentric_refine(m::Mesh)
             push!(appends,center)
             cindex=Int32(size(m.coords,2)+length(appends))
             if degree==3
-                out_nodes[:,column+1]=[v[3],v[1],cindex]
-                out_nodes[:,column+2]=[v[1],v[2],cindex]
-                out_nodes[:,column+3]=[v[2],v[3],cindex]
+                out_nodes[:,column+1]=[v[1],v[2],cindex]
+                out_nodes[:,column+2]=[v[2],v[3],cindex]
+                out_nodes[:,column+3]=[v[3],v[1],cindex]
             else
                 out_nodes[:,column+1]=[v[1],v[2],v[3],cindex]
                 out_nodes[:,column+2]=[v[2],v[3],v[4],cindex]
@@ -3386,7 +3397,9 @@ const MSH_PHYSICAL_NAME_MAX_BYTES = 128
 # round-trip support, but make unsafe output an explicit opt-in instead of
 # silently producing a file Gmsh cannot consume through its normal lifecycle.
 const GMSH_4_15_2_MSH_READER_GAPS_V4 = (
-    84,85,86,87,88,             # P0 line/triangle/quad/tet/hex
+    84,85,86,87,88,89,          # P0 line/triangle/quad/tet/hex/prism (an
+                                # MSH4 P0 prism opens, then crashes Gmsh on
+                                # getElements and on a resave)
     100,101,102,103,104,105,    # incomplete hex P4:P9
     125,126,127,128,129,130,131,# incomplete pyramid P3:P9
     132,                         # P0 pyramid
@@ -3394,7 +3407,7 @@ const GMSH_4_15_2_MSH_READER_GAPS_V4 = (
 )
 const GMSH_4_15_2_MSH_READER_GAPS_V2 = (
     GMSH_4_15_2_MSH_READER_GAPS_V4...,
-    69,89,140) # v2 also crashes on polygon-border/P0 prism and rejects trihedron
+    69,140) # v2 also crashes on polygon-border and rejects trihedron
 
 struct _MixedReadLimits
     max_nodes::Int
@@ -3729,7 +3742,14 @@ function _msh40_to_41(io)
                     block=split(take_line())
                     length(block)==4 || throw(ArgumentError(
                         "read_mixed_msh: malformed MSH 4.0 node-block header"))
-                    nodes=[split(take_line()) for _ in 1:parse(Int,block[4])]
+                    declared=parse(Int,block[4])
+                    declared>=0 || throw(ArgumentError(
+                        "read_mixed_msh: negative MSH 4.0 node-block count"))
+                    nodes=Vector{SubString{String}}[]
+                    sizehint!(nodes,min(declared,4096))
+                    for _ in 1:declared
+                        push!(nodes,split(take_line()))
+                    end
                     println(body,block[2]," ",block[1]," ",block[3]," ",block[4])
                     for node in nodes
                         tag=parse(UInt64,node[1])
@@ -4195,29 +4215,35 @@ end
 function _capture_binary_section(io,name::AbstractString)
     needle=codeunits("\$End"*name)
     n=length(needle); buffer=UInt8[]
+    # The marker must sit at a line start: either the payload is empty (the
+    # header newline was consumed) or a newline precedes it. So the payload is
+    # read a line at a time (one bulk read each; the byte-by-byte scan with a
+    # slice per byte took 1.4 s and 2.6 GiB for a 32 MB section) and only the
+    # start of each line is compared with the marker.
     while !eof(io)
-        push!(buffer,read(io,UInt8))
-        length(buffer)<n && continue
-        buffer[end-n+1:end]==needle || continue
-        # The marker must sit at a line start: either the payload is empty
-        # (the header newline was consumed) or a newline precedes it.
-        length(buffer)>n && buffer[end-n]!=UInt8('\n') && continue
-        payload=length(buffer)==n ? UInt8[] : buffer[1:end-n-1]
-        if eof(io)
-            return payload
-        end
-        nextbyte=read(io,UInt8)
-        if nextbyte==UInt8('\r')
-            eof(io) || read(io,UInt8)==UInt8('\n') || throw(ArgumentError(
+        chunk=readuntil(io,UInt8('\n');keep=true)
+        if length(chunk)>=n && _bytes_start_with(chunk,needle)
+            rest=length(chunk)-n
+            terminated=rest==0 ||
+                (rest==1 && (chunk[n+1]==UInt8('\n') ||
+                             (chunk[n+1]==UInt8('\r') && eof(io)))) ||
+                (rest==2 && chunk[n+1]==UInt8('\r') && chunk[n+2]==UInt8('\n'))
+            terminated || throw(ArgumentError(
                 "read_mixed_msh: malformed binary terminator for \$End$name"))
-        elseif nextbyte!=UInt8('\n')
-            throw(ArgumentError(
-                "read_mixed_msh: malformed binary terminator for \$End$name"))
+            isempty(buffer) || pop!(buffer)   # the newline before the marker
+            return buffer
         end
-        return payload
+        append!(buffer,chunk)
     end
     throw(ArgumentError(
         "read_mixed_msh: unterminated section; missing \$End$name"))
+end
+
+@inline function _bytes_start_with(bytes::AbstractVector{UInt8},prefix)
+    @inbounds for i in eachindex(prefix)
+        bytes[i]==prefix[i] || return false
+    end
+    return true
 end
 
 # Parse the ASCII header of a view-data section inside a binary file, pushing
@@ -4525,6 +4551,15 @@ function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Boo
                      _read_mixed_ghost_elements_v4!(acc,io,limits)
         elseif startswith(header,"\$End")
             throw(ArgumentError("read_mixed_msh: unexpected section terminator $header"))
+        elseif header=="\$ParametricNodes" && version==2.2
+            # Gmsh's MSH 2.2 writer replaces $Nodes by this section under
+            # Mesh.SaveParametric=1 (records `tag x y z dim entity [u [v]]`).
+            # Kept as an opaque section, it left the file without nodes and
+            # failed later with "$Elements appeared before $Nodes".
+            throw(ArgumentError(
+                "read_mixed_msh: MSH 2.2 \$ParametricNodes (Gmsh " *
+                "Mesh.SaveParametric=1) is not supported; write the mesh " *
+                "as MSH 4.1 or without parametric coordinates"))
         elseif startswith(header,"\$")
             seen_format || throw(ArgumentError(
                 "read_mixed_msh: section $header appeared before \$MeshFormat"))
@@ -4686,6 +4721,12 @@ function _mixed_v4_entity_link!(boundaries,embedded_curves,entities,
     return nothing
 end
 
+# Largest curve tag among `entities`: the offset Gmsh's MSH4 writer adds to an
+# embedded curve listed among a surface's boundaries. Curves precede surfaces
+# in every entity section, so it is taken once per section, not per surface
+# (that made reading 16000 surfaces quadratic: 3.2 s).
+_msh4_max_curve_tag(entities)=maximum((key[2] for key in keys(entities) if key[1]==1);init=0)
+
 function _read_mixed_entities_v4!(acc,io,limits)
     reader=_MshTokenReader(io)
     counts=ntuple(4) do _
@@ -4712,6 +4753,7 @@ function _read_mixed_entities_v4!(acc,io,limits)
         "read_mixed_msh: cumulative v4 entity count $cumulative exceeds " *
         "max_entities=$(limits.max_entities)"))
     for dim in 0:3
+        max_curve_tag=dim==2 ? _msh4_max_curve_tag(acc.entities) : 0
         for _ in 1:counts[dim+1]
             tag=_msh_int(_msh_token!(reader,"dimension-$dim entity"),"entity tag")
             0<=tag<=typemax(Int32) || throw(ArgumentError(
@@ -4751,9 +4793,6 @@ function _read_mixed_entities_v4!(acc,io,limits)
                     "entity boundary count")
                 nboundary>=0 || throw(ArgumentError(
                     "read_mixed_msh: negative boundary count on entity ($dim,$tag)"))
-                max_curve_tag=dim==2 ? maximum(
-                    (key[2] for key in keys(acc.entities) if key[1]==1);
-                    init=0) : 0
                 for _ in 1:nboundary
                     boundary=_msh_int(
                         _msh_token!(reader,"entity boundary tag"),"entity boundary tag")
@@ -4797,6 +4836,7 @@ function _read_mixed_entities_v4_binary!(acc,io,limits,swap::Bool,wide::Bool)
         "max_entities=$(limits.max_entities)"))
 
     for dim in 0:3
+        max_curve_tag=dim==2 ? _msh4_max_curve_tag(acc.entities) : 0
         for _ in 1:counts[dim+1]
             tag=Int(_binary_i32(io,swap,"dimension-$dim entity tag"))
             0<=tag<=typemax(Int32) || throw(ArgumentError(
@@ -4828,9 +4868,6 @@ function _read_mixed_entities_v4_binary!(acc,io,limits,swap::Bool,wide::Bool)
                     io,nboundary,swap,"entity boundary tags")
                 encoded_boundaries=boundaries
                 boundaries=Int32[]
-                max_curve_tag=dim==2 ? maximum(
-                    (key[2] for key in keys(acc.entities) if key[1]==1);
-                    init=0) : 0
                 @inbounds for boundary in encoded_boundaries
                     _mixed_v4_entity_link!(
                         boundaries,embedded_curves,acc.entities,
@@ -4907,15 +4944,23 @@ function _read_mixed_partitioned_entities_v4!(acc,io,limits)
         "read_mixed_msh: cumulative v4 entity count $cumulative exceeds " *
         "max_entities=$(limits.max_entities)"))
     for dim in 0:3
+        max_curve_tag=dim==2 ? _msh4_max_curve_tag(acc.partitioned_entities) : 0
         for _ in 1:counts[dim+1]
-            _read_partitioned_entity_ascii!(acc,reader,dim,num_partitions)
+            _read_partitioned_entity_ascii!(acc,reader,dim,num_partitions,max_curve_tag)
         end
     end
     _expect_msh_token_end!(reader,"\$EndPartitionedEntities")
     return nothing
 end
 
-function _read_partitioned_entity_ascii!(acc,reader,dim::Int,num_partitions::Int)
+# Room for `count` values announced by an ASCII header. The values are read
+# one token at a time, so storage grows with what the file really holds; a
+# header that only claims billions of values fails at the end of the file
+# without reserving gigabytes first.
+@inline _ascii_reserve(::Type{T},count::Int) where {T}=sizehint!(T[],min(count,4096))
+
+function _read_partitioned_entity_ascii!(acc,reader,dim::Int,num_partitions::Int,
+                                         max_curve_tag::Int)
     tag=_msh_int(_msh_token!(reader,"dimension-$dim partitioned entity"),
                  "partitioned entity tag")
     1<=tag<=typemax(Int32) || throw(ArgumentError(
@@ -4940,14 +4985,14 @@ function _read_partitioned_entity_ascii!(acc,reader,dim::Int,num_partitions::Int
     1<=npartitions<=num_partitions || throw(ArgumentError(
         "read_mixed_msh: partitioned entity ($dim,$tag) partition count " *
         "$npartitions is outside 1:$num_partitions"))
-    partitions=Vector{Int32}(undef,npartitions)
+    partitions=_ascii_reserve(Int32,npartitions)
     for i in 1:npartitions
         partition=_msh_int(_msh_token!(reader,"partitioned entity partition"),
                            "partitioned entity partition")
         1<=partition<=num_partitions || throw(ArgumentError(
             "read_mixed_msh: partitioned entity ($dim,$tag) partition " *
             "$partition is outside 1:$num_partitions"))
-        partitions[i]=Int32(partition)
+        push!(partitions,Int32(partition))
     end
     ncoordinates=dim==0 ? 3 : 6
     box=ntuple(ncoordinates) do _
@@ -4986,9 +5031,6 @@ function _read_partitioned_entity_ascii!(acc,reader,dim::Int,num_partitions::Int
         nboundary>=0 || throw(ArgumentError(
             "read_mixed_msh: negative boundary count on partitioned entity " *
             "($dim,$tag)"))
-        max_curve_tag=dim==2 ? maximum(
-            (entity_key[2] for entity_key in keys(acc.partitioned_entities)
-             if entity_key[1]==1);init=0) : 0
         for _ in 1:nboundary
             boundary=_msh_int(
                 _msh_token!(reader,"partitioned entity boundary tag"),
@@ -5052,8 +5094,10 @@ function _read_mixed_partitioned_entities_v4_binary!(acc,io,limits,
         "read_mixed_msh: cumulative v4 entity count $cumulative exceeds " *
         "max_entities=$(limits.max_entities)"))
     for dim in 0:3
+        max_curve_tag=dim==2 ? _msh4_max_curve_tag(acc.partitioned_entities) : 0
         for _ in 1:counts[dim+1]
-            _read_partitioned_entity_binary!(acc,io,dim,num_partitions,swap,wide)
+            _read_partitioned_entity_binary!(acc,io,dim,num_partitions,swap,wide,
+                                             max_curve_tag)
         end
     end
     _consume_binary_newline(io,"PartitionedEntities section")
@@ -5062,7 +5106,7 @@ function _read_mixed_partitioned_entities_v4_binary!(acc,io,limits,
 end
 
 function _read_partitioned_entity_binary!(acc,io,dim::Int,num_partitions::Int,
-                                          swap::Bool,wide::Bool)
+                                          swap::Bool,wide::Bool,max_curve_tag::Int)
     tag=Int(_binary_i32(io,swap,"dimension-$dim partitioned entity tag"))
     tag>=1 || throw(ArgumentError(
         "read_mixed_msh: partitioned entity tags must be positive"))
@@ -5112,9 +5156,6 @@ function _read_partitioned_entity_binary!(acc,io,dim::Int,num_partitions::Int,
             typemax(Int),"partitioned entity boundary")
         encoded=_binary_i32_vector(
             io,nboundary,swap,"partitioned entity boundary tags")
-        max_curve_tag=dim==2 ? maximum(
-            (entity_key[2] for entity_key in keys(acc.partitioned_entities)
-             if entity_key[1]==1);init=0) : 0
         @inbounds for boundary in encoded
             _mixed_v4_entity_link!(
                 boundaries,embedded_curves,acc.partitioned_entities,
@@ -5156,14 +5197,14 @@ function _read_mixed_ghost_elements_v4!(acc,io,limits)
         1<=nghost<=typemax(Int32) || throw(ArgumentError(
             "read_mixed_msh: ghost element owner count is outside " *
             "1:$(typemax(Int32))"))
-        owners=Vector{Int32}(undef,nghost)
+        owners=_ascii_reserve(Int32,nghost)
         for i in 1:nghost
             owner=_msh_int(_msh_token!(reader,"ghost element owner"),
                            "ghost element owner partition")
             1<=owner<=typemax(Int32) || throw(ArgumentError(
                 "read_mixed_msh: ghost element owner partitions must be " *
                 "positive and fit Int32"))
-            owners[i]=Int32(owner)
+            push!(owners,Int32(owner))
         end
         push!(acc.ghost_elements,(tag,Int32(partition),owners))
     end
@@ -6437,15 +6478,15 @@ function _read_mixed_periodic_v2!(acc,io,limits)
         remaining_pairs=limits.max_periodic_pairs-acc.periodic_pairs
         0<=npairs<=remaining_pairs || throw(ArgumentError(
             "read_mixed_msh: cumulative periodic node-pair count exceeds max_periodic_pairs"))
-        slaves=Vector{UInt64}(undef,npairs)
-        masters=similar(slaves)
+        slaves=_ascii_reserve(UInt64,npairs)
+        masters=_ascii_reserve(UInt64,npairs)
         for index in 1:npairs
-            slaves[index]=_msh_size_t(
+            push!(slaves,_msh_size_t(
                 _msh_token!(reader,"periodic slave node tag"),
-                "periodic slave node tag")
-            masters[index]=_msh_size_t(
+                "periodic slave node tag"))
+            push!(masters,_msh_size_t(
                 _msh_token!(reader,"periodic master node tag"),
-                "periodic master node tag")
+                "periodic master node tag"))
         end
         _append_mixed_periodic_link!(
             acc,limits,dim,slave,master,affine,slaves,masters,false)
@@ -6481,14 +6522,14 @@ function _read_mixed_periodic_v4!(acc,io,limits)
                         "periodic node-pair count")
         0<=npairs<=remaining_pairs || throw(ArgumentError(
             "read_mixed_msh: cumulative periodic node-pair count exceeds max_periodic_pairs"))
-        slaves=Vector{UInt64}(undef,npairs);masters=similar(slaves)
+        slaves=_ascii_reserve(UInt64,npairs);masters=_ascii_reserve(UInt64,npairs)
         for i in 1:npairs
-            slaves[i]=_msh_size_t(
+            push!(slaves,_msh_size_t(
                 _msh_token!(reader,"periodic slave node tag"),
-                "periodic slave node tag")
-            masters[i]=_msh_size_t(
+                "periodic slave node tag"))
+            push!(masters,_msh_size_t(
                 _msh_token!(reader,"periodic master node tag"),
-                "periodic master node tag")
+                "periodic master node tag"))
         end
         _append_mixed_periodic_link!(
             acc,limits,dim,slave,master,affine,slaves,masters,true)
@@ -6989,6 +7030,19 @@ function _preserved_emit(m::MixedMesh,version::Float64,binary::Bool,
                 "write_mixed_msh: binary-captured section \$$(section.name) " *
                 "holds non-text payload bytes and cannot be emitted into an " *
                 "ASCII output file"))
+        end
+    else
+        # The rows of a view-data section in a binary file are binary records:
+        # a reader of that file (Gmsh or this one) decodes ASCII rows emitted
+        # verbatim as garbage and overruns the section's terminator.
+        for section in sections
+            section.binary && continue
+            section.uid_context===nothing || continue
+            section.name in ("NodeData","ElementData","ElementNodeData") &&
+                throw(ArgumentError(
+                    "write_mixed_msh: the \$$(section.name) section kept " *
+                    "verbatim from an ASCII source cannot be emitted into a " *
+                    "binary output file; write ASCII output instead"))
         end
     end
     pw=_PreservedEmit(sections,datasections,node_tags,element_tags,
