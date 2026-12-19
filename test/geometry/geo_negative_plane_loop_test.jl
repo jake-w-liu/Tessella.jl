@@ -50,6 +50,61 @@ end
     @test (transfinite.up, transfinite.down) == (0, 8) # Gmsh 4.15.2: 8 facing -z
 end
 
+# The unstructured producers emitted the mean-plane frame's winding, which
+# `computeMeanPlane` fits to Curve samples in each Curve's own direction, so a
+# negative exterior loop kept the +z winding of the positive one while its
+# normal is -z. orientMeshGFace reverses the cells: Gmsh 4.15.2 leaves every
+# cell facing -z for algorithms 1, 3, 5, 6 and 7 on `Plane Surface(1)={-1}`
+# and on a loop of negated Curves, recombined or not, and +z under
+# `Reverse Surface{1}`.
+function oriented_cells(extra::AbstractString, loop::AbstractString, curve_loop::AbstractString)
+    path = joinpath(mktempdir(), "oriented.geo")
+    write(path, """
+        Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Point(3)={1,1,0,0.5}; Point(4)={0,1,0,0.5};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Curve Loop(1)={$curve_loop};
+        Plane Surface(1)={$loop};
+        $extra
+        """)
+    A = Tessella.API
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        A.open(path)
+        A.mesh.generate(2)
+        tags, xyz, _ = A.mesh.get_nodes()
+        pos = Dict(tags[i] => (xyz[3i-2], xyz[3i-1]) for i in eachindex(tags))
+        types, _, nodes = A.mesh.get_elements(2, 1)
+        up = down = 0
+        for (type, cells) in zip(types, nodes)
+            width = type == 2 ? 3 : 4
+            for c in 1:width:length(cells)
+                a, b, d = pos[cells[c]], pos[cells[c+1]], pos[cells[c+2]]
+                nz = (b[1]-a[1])*(d[2]-a[2]) - (b[2]-a[2])*(d[1]-a[1])
+                nz > 0 ? (up += 1) : (down += 1)
+            end
+        end
+        return (normal = A.model.get_normal(1, [0.5, 0.5]), up = up, down = down)
+    finally
+        A.finalize()
+    end
+end
+
+@testset "unstructured cells of a negative exterior loop face its normal" begin
+    for algorithm in (1, 3, 5, 6, 7),
+        (loop, curve_loop) in (("-1", "1,2,3,4"), ("1", "-4,-3,-2,-1"))
+        plain = oriented_cells("Mesh.Algorithm=$algorithm;", loop, curve_loop)
+        @test plain.normal[3] ≈ -1.0
+        @test plain.up == 0 && plain.down > 0
+        quads = oriented_cells("Mesh.Algorithm=$algorithm; Recombine Surface{1};", loop, curve_loop)
+        @test quads.up == 0 && quads.down > 0
+        reversed = oriented_cells("Mesh.Algorithm=$algorithm; Reverse Surface{1};", loop, curve_loop)
+        @test reversed.up > 0 && reversed.down == 0
+    end
+    positive = oriented_cells("", "1", "1,2,3,4")
+    @test positive.up > 0 && positive.down == 0
+end
+
 @testset "Plane boundaries meeting at a declared point" begin
     # Two diamond-shaped holes meet at Point[5]. The two paths in its
     # triangle link are required by these four incident boundary curves.

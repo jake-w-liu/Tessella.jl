@@ -1354,16 +1354,21 @@ function _model_mesh_rebind_authority(previous::_ModelMeshAuthority,mesh::MixedM
     result=_model_mesh_with_producer_rows(authority,produced)
     # Constructor receipts stay bound only while the rebound product keeps the
     # same node/cell identities; retain each receipt that still validates and
-    # drop the ones the new mesh genuinely invalidated.
-    for (owner,mesh) in previous.surface_constructor_inputs
+    # drop the ones the new mesh genuinely invalidated. Each receipt is checked
+    # on its own, and the table is bound once: binding replaces the whole
+    # receipt table, so binding them one after the other kept only the last.
+    retained=Dict{Tuple{Int,Int32},MixedMesh}()
+    for (owner,receipt) in previous.surface_constructor_inputs
         try
-            result=_model_mesh_with_surface_constructor_inputs(result,
-                Dict(owner=>mesh))
-        catch
+            _model_mesh_with_surface_constructor_inputs(result,Dict(owner=>receipt))
+        catch err
+            err isa ArgumentError || rethrow()
             continue
         end
+        retained[owner]=receipt
     end
-    return result
+    isempty(retained) && return result
+    return _model_mesh_with_surface_constructor_inputs(result,retained;trusted=keys(retained))
 end
 
 # Attached cells can survive a geometry edit or a merge. A single meshed

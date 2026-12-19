@@ -161,10 +161,11 @@ function _gmsh_native_occ_surface(m::GeoModel,tag::Int,options,input,high_water,
 end
 
 # Whether the ruled producer below serves Surface `tag`: a warped built-in
-# patch meshed by Delaunay or Frontal-Delaunay, without the recombination
-# and periodic paths the plane producer has and this one has not been given.
+# patch meshed by Delaunay or Frontal-Delaunay, or left as its initial mesh
+# (algorithm 3), without the recombination and periodic paths the plane
+# producer has and this one has not been given.
 function _gmsh_native_ruled_admitted(m::GeoModel,tag::Int,algorithm)
-    algorithm in (5,6) || return false
+    algorithm in (3,5,6) || return false
     _model_surface_recombined(m,tag) && return false
     any(pair->first(pair)[1]==2 && (first(pair)[2]==tag ||
         abs(Int(last(pair).master_entity))==tag),m.periodic) && return false
