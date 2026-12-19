@@ -218,7 +218,11 @@ end
     # the verified basis count, not the metadata divergence.
     family===:hex && return 40320
     family===:pyr && return 120
-    return 720 # :pri
+    # The trihedron has four primary vertices: 4! orientations, as Gmsh 4.15.2
+    # reports (it fell through to the prism's 720).
+    family===:trih && return 24
+    family===:pri && return 720
+    throw(ArgumentError("orientation count: unsupported element family $family"))
 end
 
 function _checked_orientation_sequence(values,norientations::Int,
@@ -1372,6 +1376,8 @@ function _checked_key_ints(values,caller::AbstractString)
             throw(ArgumentError(
                 "$caller: type_keys[$index] exceeds Int bounds"))
         end
+        typemin(Int32)<=converted<=typemax(Int32) || throw(ArgumentError(
+            "$caller: type_keys[$index] exceeds the Int32 range"))
         result[index]=Int32(converted)
     end
     return result
