@@ -293,7 +293,8 @@ function _model_native_line_grade_params(m::GeoModel,curve::Int,
             else
                 scale*=max(worst*worst,1.05)
                 runopts=_mesh1d_options_with_inner_field(options,
-                    _model_curve_tightened_grading(inner,cert_fields,scale))
+                    _model_curve_tightened_grading(inner,cert_fields,scale,
+                        options.lc_factor))
             end
         end
         finally
@@ -386,7 +387,8 @@ function _model_occ_line_grade_params(m::GeoModel,curve::Int,occ,
                 else
                     scale*=max(worst*worst,1.05)
                     runopts=_mesh1d_options_with_inner_field(options,
-                        _model_curve_tightened_grading(inner,cert_fields,scale))
+                        _model_curve_tightened_grading(inner,cert_fields,scale,
+                            options.lc_factor))
                 end
             end
         finally

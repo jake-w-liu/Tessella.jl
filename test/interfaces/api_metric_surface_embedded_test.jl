@@ -150,9 +150,11 @@ end
 
 # The algorithm-7 size policy on the unit square with a MathEval/MathEvalAniso
 # background (extend 0, no point sizes): `BGM_MeshMetric` clamps only its base
-# size into [MeshSizeMin, MeshSizeMax]. Gmsh 4.15.2 (its BAMG varies by a few
-# cells between runs): tensor h=(0.1,0.5) 70 triangles with and without
-# MeshSizeMin=0.25; MathEval 0.1 about 240 with and without it.
+# size into [MeshSizeMin, MeshSizeMax] and applies MeshSizeFactor once. Gmsh
+# 4.15.2 (its BAMG varies by a few cells between runs): tensor h=(0.1,0.5) 70
+# triangles with and without MeshSizeMin=0.25; MathEval 0.1 about 240 with and
+# without it; h=0.2 with MeshSizeFactor=0.5: 10 Lines per side, scalar or
+# tensor.
 function policy_square(;scalar=false,hx=0.1,hy=0.5,smin=0.0,factor=1.0,amax=nothing)
     A.initialize()
     try
@@ -190,5 +192,11 @@ end
     # MeshSizeMin bounds the base size only: a field size below it is kept.
     @test policy_square(smin=0.25)==policy_square()
     @test policy_square(scalar=true,smin=0.25)==policy_square(scalar=true)
+    # MeshSizeFactor applies once, to Curves graded inside the producer too.
+    _,unit=policy_square(scalar=true,hx=0.2)
+    _,halved=policy_square(scalar=true,hx=0.2,factor=0.5)
+    _,tensor_halved=policy_square(hx=0.2,hy=0.2,factor=0.5)
+    @test all(n->9<=n<=12,halved) && halved==tensor_halved
+    @test all(((a,b),)->b<=2a+1,zip(unit,halved))
 end
 end

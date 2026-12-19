@@ -312,10 +312,13 @@ field_value(field::_MetricCertificateMin,x,y,z,entity::Tuple{T,U}) where
 # Grading field for the next attempt of a Curve whose emitted cells exceed a
 # face certificate: the selected tensor background tightened by `scale`, or,
 # when the selection is scalar or absent, the certificates themselves
-# tightened by it.
-function _model_curve_tightened_grading(inner,cert_fields,scale::Float64)
+# tightened by it. A certificate already carries lcFactor, which the grader
+# applies again to its background field: divide it out (`lc_factor²`).
+function _model_curve_tightened_grading(inner,cert_fields,scale::Float64,
+                                        lc_factor::Float64=1.0)
     inner isa AbstractAnisoField && return _MetricScaledAniso(inner,scale)
-    return _MetricScaledAniso(_MetricCertificateMin(cert_fields),scale)
+    factor=isfinite(lc_factor) && lc_factor>0 ? lc_factor*lc_factor : 1.0
+    return _MetricScaledAniso(_MetricCertificateMin(cert_fields),scale*factor)
 end
 
 # Whether `triangle_area(a,b,c)` is finite, and whether it is positive, without
@@ -360,7 +363,8 @@ end
 function _metric_surface_boundary_grade!(m,tag,field,target,options,input,
                                          node_high_water,caller,
                                          allow_regrade::Bool)
-    grading=field;scale=1.0
+    unfactored=_metric_grading_field(field,options.lc_factor)
+    grading=unfactored;scale=1.0
     local authority,limit
     for _ in 1:8
         pinned=false
@@ -400,7 +404,7 @@ function _metric_surface_boundary_grade!(m,tag,field,target,options,input,
         end
         worst<=target && return authority,limit
         scale*=max((worst/target)^2,1.05)
-        grading=_MetricScaledAniso(field,scale)
+        grading=_MetricScaledAniso(unfactored,scale)
     end
     return authority,limit
 end
@@ -2164,7 +2168,8 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
     # duration of the lower-dimensional pass. `m` is the working model; the
     # stored flag is restored afterwards so unrelated surfaces keep their
     # caller's resolution.
-    options=_mesh1d_options_with_inner_field(options,field)
+    options=_mesh1d_options_with_inner_field(options,
+        _metric_grading_field(field,options.lc_factor))
     saved_algorithm=m.meshing.algorithm_2d
     m.meshing.algorithm_2d=local_adaptation ? 1 : 7
     local authority, limit
@@ -2463,7 +2468,8 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
             input,options,node_high_water,element_high_water,caller;
             allow_regrade,local_adaptation,occ_chart=chart)
     end
-    options=_mesh1d_options_with_inner_field(options,field)
+    options=_mesh1d_options_with_inner_field(options,
+        _metric_grading_field(field,options.lc_factor))
     saved_algorithm=m.meshing.algorithm_2d
     m.meshing.algorithm_2d=local_adaptation ? 1 : 7
     local authority,limit,unwrapped
@@ -2761,7 +2767,8 @@ end
 function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
         triangle_limit,input,options,node_high_water,element_high_water,caller;
         allow_regrade::Bool=true,local_adaptation::Bool=false)
-    options=_mesh1d_options_with_inner_field(options,field)
+    options=_mesh1d_options_with_inner_field(options,
+        _metric_grading_field(field,options.lc_factor))
     saved_algorithm=m.meshing.algorithm_2d
     m.meshing.algorithm_2d=local_adaptation ? 1 : 7
     local authority,limit
@@ -3224,6 +3231,31 @@ function (size::_MetricBackgroundIsotropic)(x,y,z)::Float64
     end
     return min(value*options.lc_factor,base)
 end
+
+# The 1-D graders (`_model_curve_bgm`, `_model_curve_bgm_metric`) and
+# BGM_MeshSize end with the lcFactor rescale of the background field they read,
+# while the producer's resolved field already carries that factor. Handing them
+# the resolved field graded its Curves at lcFactor² (unit square, h=0.2 tensor,
+# Mesh.MeshSizeFactor=0.5: 84 boundary edges instead of about 40), so they get
+# it with the factor divided out: metric times lcFactor².
+struct _MetricUnfactored{F<:AbstractAnisoField} <: AbstractAnisoField
+    input::F
+    factor::Float64
+end
+metric_at(field::_MetricUnfactored,x,y,z)=
+    _metric_scale(metric_at(field.input,x,y,z),field.factor)
+metric_at(field::_MetricUnfactored,x,y,z,entity::Tuple{T,U}) where
+        {T<:Integer,U<:Integer}=
+    _metric_scale(metric_at(field.input,x,y,z,entity),field.factor)
+field_value(field::_MetricUnfactored,x,y,z)=
+    metric_size(metric_at(field,x,y,z))
+field_value(field::_MetricUnfactored,x,y,z,entity::Tuple{T,U}) where
+        {T<:Integer,U<:Integer}=
+    metric_size(metric_at(field,x,y,z,entity))
+
+_metric_grading_field(field,lc_factor::Float64)=
+    isfinite(lc_factor) && lc_factor>0 && lc_factor!=1 ?
+        _MetricUnfactored(field,lc_factor*lc_factor) : field
 
 # Upstream `BGM_MeshMetric` applies `CTX::mesh.aniso_max` after the field's
 # own bound and the `lcFactor` rescale — the same terminal clamp
