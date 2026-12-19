@@ -142,4 +142,39 @@ end
         end
     end
 end
+# Simple and blossom recombination delete and relocate rows, but the producer
+# kept the pre-recombination world rows: a periodic master's constructor was
+# built from them and generate(2) threw "Surface constructor row loses its
+# actual node binding". Gmsh 4.15.2 meshes both squares with 45 quadrangles
+# and 34 interior nodes each, and 58 periodic node pairs.
+@testset "recombined periodic master keeps its recombined rows" begin
+    path=joinpath(mktempdir(),"periodic_recombine.geo")
+    write(path,"""
+        lc=0.2;
+        Point(1)={0,0,0,lc}; Point(2)={1,0,0,lc}; Point(3)={1,1,0,lc}; Point(4)={0,1,0,lc};
+        Point(5)={0,0,1,lc}; Point(6)={1,0,1,lc}; Point(7)={1,1,1,lc}; Point(8)={0,1,1,lc};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+        Periodic Surface{2} = {1} Translate{0,0,1};
+        Recombine Surface{1,2};
+        """)
+    call(A.initialize)
+    try
+        call(A.option,"General.Terminal",0)
+        call(A.open,path)
+        call(A.mesh.generate,2)
+        for surface in (1,2)
+            types,tags,_=call(A.mesh.get_elements,2,surface)
+            @test types==[3] && length(only(tags))==45
+            nodes,_,_=call(A.mesh.get_nodes,2,surface)
+            @test length(nodes)==34
+        end
+        master,slaves,masters,_=call(A.mesh.get_periodic_nodes,2,2)
+        @test master==1 && length(slaves)==length(masters)==58
+    finally
+        call(A.finalize)
+    end
+end
 end

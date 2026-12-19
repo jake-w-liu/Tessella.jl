@@ -145,6 +145,20 @@ function _gmsh_native_surface_frame(m::GeoModel,tag::Int,options,caller)
     return _gmsh_native_plane_birth_frame(m,tag,options.geometry_tolerance,options.ctx_lc)
 end
 
+# The world coordinates of each row of a planar product whose coordinates are
+# still its (u,v): a source vertex keeps its own point, a new vertex is lifted
+# from the frame, exactly as the final coordinates are published.
+function _gmsh_native_surface_world_rows(product,source,frame)
+    mesh=product.mesh
+    physical=Matrix{Float64}(undef,3,nnodes(mesh))
+    for row in axes(physical,2)
+        original=get(source.positions,product.node_tags[row],0)
+        physical[:,row].=original>0 ? source.world[original] :
+            _surface_metric_lift(frame,mesh.coords[1,row],mesh.coords[2,row])
+    end
+    return physical
+end
+
 function _gmsh_native_surface_canonical_orientation(m,tag,mesh,physical,caller)
     geometry=get(m.surface_geometry,tag,nothing)
     geometry!==nothing && hasproperty(geometry,:occ) && geometry.occ===:plane || return mesh
@@ -1174,12 +1188,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
             mesh.tris[slot,1]=nodes[mod1(first_slot+slot-1,3)]
         end
     end
-    physical=Matrix{Float64}(undef,3,nnodes(mesh))
-    for row in axes(physical,2)
-        original=get(source.positions,product.node_tags[row],0)
-        physical[:,row].=original>0 ? source.world[original] :
-            _surface_metric_lift(frame,mesh.coords[1,row],mesh.coords[2,row])
-    end
+    physical=_gmsh_native_surface_world_rows(product,source,frame)
     if algorithm in (5,6)
         product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,frame,caller)
         mesh=product.mesh
@@ -1193,6 +1202,10 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
             product,physical=_gmsh_native_surface_bipartite(m,tag,product,physical,caller)
         elseif quad_input===nothing
             product=_gmsh_native_surface_recombine(m,tag,product,physical,protected,frame,caller)
+            # Recombination deletes and relocates rows (two-quad and diamond
+            # removal, RelocateVertices): the orientation and a periodic
+            # master's constructor below read the recombined product's rows.
+            physical=_gmsh_native_surface_world_rows(product,source,frame)
         elseif quad_input.admitted
             product,physical=_gmsh_native_surface_fullquad(m,tag,product,physical,protected,
                 frame,quad_input,caller;reverse_initial=trace===nothing)
