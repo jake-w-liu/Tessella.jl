@@ -4484,7 +4484,7 @@ function _higher_bound_rows_check(authority,mesh,rows,tag,caller)
         # beyond it is a real mismatch, not a weld.
         delta=abs.(authority.mesh.coords[:,rows].-mesh.coords)
         bad=count(axes(delta,2)) do j
-            tolerance=64eps(Float64)*max(1.0,maximum(@view mesh.coords[:,j]))
+            tolerance=64eps(Float64)*max(1.0,maximum(abs,@view mesh.coords[:,j]))
             maximum(@view delta[:,j])>tolerance
         end
         bad>0 && begin

@@ -738,4 +738,17 @@ Transfinite Volume{1};
         A.finalize()
     end
 end
+
+# A produced Surface may bind a row welded within 64eps*max(1,|p|), the rule
+# `_higher_append_part!` welds by; the bound-row check used max(p) instead of
+# max(|p|), so the same weld was rejected at negative coordinates.
+@testset "bound-row weld tolerance is symmetric in the coordinate sign" begin
+    check(bound,part)=A._higher_bound_rows_check((mesh=(coords=reshape(bound,3,1),),),
+        (coords=reshape(part,3,1),),Int32[1],1,"weld")
+    for x in (1000.0,-1000.0)
+        @test check([x,0.0,0.0],[prevfloat(x),0.0,0.0])===nothing
+        @test check([x,0.0,0.0],[nextfloat(x),0.0,0.0])===nothing
+        @test_throws ArgumentError check([x,0.0,0.0],[x+sign(x)*1e-9,0.0,0.0])
+    end
+end
 end
