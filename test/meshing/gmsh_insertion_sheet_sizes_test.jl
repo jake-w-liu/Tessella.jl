@@ -36,4 +36,67 @@ import Tessella.Mesh3D as M3
     @test sized[center] ≈ sqrt(0.7^2 + 2 * 0.3^2)
     @test sized[1:8] == plain[1:8]
 end
+
+# insertVerticesInRegion ends with Mesh.Smoothing passes of smoothVertex over
+# the cells whose quality (the normalized circumradius) is below 0.4: such a
+# cell's Region vertices move to the volume-weighted centroid of their stars.
+# Tessella's insertion stopped before that pass, so a box with an embedded
+# line (whose short chain links leave small cells) kept 69 interior vertices
+# where Gmsh 4.15.2 had relocated them, and after optimization had 22,141
+# tetrahedra where Gmsh has 22,136.
+@testset "insertion relocates the vertices of small cells" begin
+    corners = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0),
+               (0.0, 0.0, 1.0), (1.0, 0.0, 1.0), (1.0, 1.0, 1.0), (0.0, 1.0, 1.0)]
+    faces = [(1, 3, 2), (1, 4, 3), (5, 6, 7), (5, 7, 8), (1, 2, 6), (1, 6, 5),
+             (2, 3, 7), (2, 7, 6), (3, 4, 8), (3, 8, 7), (4, 1, 5), (4, 5, 8)]
+    coords = hcat(reduce(hcat, [collect(p) for p in corners]), [0.3, 0.3, 0.3])
+    tets = reduce(hcat, [Int32[f[1], f[2], f[3], 9] for f in faces])
+    mesh = Tessella.Mesh(coords; tets=tets)
+    for column in axes(mesh.tets, 2)
+        a, b, c, d = (Tuple(mesh.coords[:, mesh.tets[k, column]]) for k in 1:4)
+        if Tessella.MeshTypes.tet_signed_volume(a, b, c, d) < 0
+            mesh.tets[1, column], mesh.tets[2, column] = mesh.tets[2, column], mesh.tets[1, column]
+        end
+    end
+    # Large corner sizes: every cell is far below the insertion target, and its
+    # normalized circumradius is below 0.4.
+    corner_sizes = Dict(Int32(i) => 10.0 for i in 1:8)
+    refine(smoothing) = M3._refine_gmsh_delaunay3(mesh, (x, y, z) -> 10.0;
+        native_storage_order=true, embedded_sizes=corner_sizes, smoothing)
+    # The cells come back in Gmsh's order; compare them as vertex sets.
+    cells(m) = sort!([sort!(m.tets[:, c]) for c in axes(m.tets, 2)])
+    still = refine(0)
+    @test still.coords == mesh.coords && cells(still) == cells(mesh)
+    moved = refine(1)
+    @test cells(moved) == cells(mesh)
+    @test moved.coords[:, 1:8] == mesh.coords[:, 1:8]
+    # The cells tile the unit cube, so the centroid of their volume-weighted
+    # centroids is the cube's centre.
+    @test isapprox(moved.coords[:, 9], [0.5, 0.5, 0.5]; atol=1e-12)
+    @test Tessella.validate(moved).ok
+    @test_throws ArgumentError M3._refine_gmsh_delaunay3(mesh, (x, y, z) -> 10.0;
+        native_storage_order=true, smoothing=-1)
+end
+
+@testset "a box with an embedded line has Gmsh's tetrahedra" begin
+    A = Tessella.API
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        A.model.occ.add_box(0, 0, 0, 1, 1, 1)
+        A.model.occ.add_point(0.2, 0.3, 0.4; tag=100)
+        A.model.occ.add_point(0.8, 0.6, 0.5; tag=101)
+        A.model.occ.add_line(100, 101; tag=100)
+        A.model.occ.synchronize()
+        A.mesh.embed(1, [100], 3, 1)
+        A.option("Mesh.MeshSizeMin", 0.06); A.option("Mesh.MeshSizeMax", 0.06)
+        A.mesh.generate(3)
+        count(dim, type) = (r = A.mesh.get_elements(dim);
+            sum((length(r[2][i]) for i in eachindex(r[1]) if r[1][i] == type); init=0))
+        # Gmsh 4.15.2, same calls: 4641 nodes, 4136 triangles, 22136 tetrahedra.
+        @test (length(A.mesh.get_nodes()[1]), count(2, 2), count(3, 4)) == (4641, 4136, 22136)
+    finally
+        A.finalize()
+    end
+end
 end
