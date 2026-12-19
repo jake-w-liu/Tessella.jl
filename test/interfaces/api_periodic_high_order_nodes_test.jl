@@ -69,6 +69,14 @@ end
         @test A.mesh.get_periodic(1,[slave])==[master]
         A.mesh.generate(1)
         @test length(A.mesh.get_periodic_nodes(1,slave).slave_nodes)==11
+        # The tolerance scales with the model (Geometry.Tolerance 1e-8 times
+        # lc 2.4e5): Gmsh accepts a translation that misses by 1e-5 here.
+        e=g.add_point(P(1e5,0.3)[1]+1e-5,P(1e5,0.3)[2],1e5,1e4)
+        f=g.add_point(P(2e5,0.3)[1]+1e-5,P(2e5,0.3)[2],1e5,1e4)
+        lifted=g.add_line(e,f);g.synchronize()
+        @test A.mesh.set_periodic(1,[lifted],[master],
+            [1.0,0,0,0, 0,1,0,0, 0,0,1,1e5, 0,0,0,1])===nothing
+        @test A.mesh.get_periodic(1,[lifted])==[master]
         # A map that misses by much more than the tolerance is still refused.
         @test_throws ArgumentError A.mesh.set_periodic(1,[slave],[master],
             [1.0,0,0,0, 0,1,0,1, 0,0,1,0, 0,0,0,1])
