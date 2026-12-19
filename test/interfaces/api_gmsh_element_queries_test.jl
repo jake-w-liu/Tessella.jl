@@ -272,6 +272,13 @@ end
             @test (@allocated A.mesh.get_nodes(2,-1,true))<=20payload(closure)
             by_type=A.mesh.get_nodes_by_element_type(2)
             @test (@allocated A.mesh.get_nodes_by_element_type(2))<=3payload(by_type)
+            # One entity's closure reads only its own rows: an index of every
+            # node (12 bytes a node) per call made a loop over the 840 curves
+            # of a 20x20 grid allocate 2 GiB.
+            for (dim,tag) in ((1,5),(2,7))
+                single=A.mesh.get_nodes(dim,tag,true)
+                @test (@allocated A.mesh.get_nodes(dim,tag,true))<=16payload(single)+16384
+            end
         end
     finally
         A.finalize()

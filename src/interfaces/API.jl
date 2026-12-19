@@ -459,11 +459,11 @@ const MODEL_SLOTS = _ModelSlot[]
 # Recoverable `Error   :` diagnostics produced while input files are opened
 # or merged into the session, accumulated in statement order — the
 # session-level mirror of upstream's process-global `Msg::GetErrorCount` /
-# `_atLeastOneErrorInRun` channel for file inputs. `API.open`/`API.merge`
-# keep their void contract (upstream `gmsh::open`/`merge` do not throw on
-# parse diagnostics); the CLI batch driver converts a nonempty accumulation
-# into its nonzero-exit failure. `initialize`/`finalize` reset it with the
-# rest of the session state.
+# `_atLeastOneErrorInRun` channel for file inputs. Under General.AbortOnError
+# >= 2 (the API default) `API.open`/`API.merge` throw the first one instead
+# of publishing (`_model_import_abort_on_error`); the CLI batch driver keeps
+# going and converts a nonempty accumulation into its nonzero-exit failure.
+# `initialize`/`finalize` reset it with the rest of the session state.
 const SESSION_INPUT_ERRORS=Ref{Vector{String}}(String[])
 
 function _new_slot(name::AbstractString)
@@ -4497,6 +4497,8 @@ struct _OwnerRowIndex{K}
     ids::Dict{K,Int}
     start::Vector{Int}
     rows::Vector{Int}
+    # `false` when built for selected owners only: others are not listed.
+    complete::Bool
 end
 
 function _owner_row_index(owners::AbstractVector{K}) where K
@@ -4520,7 +4522,28 @@ function _owner_row_index(owners::AbstractVector{K}) where K
     @inbounds for row in eachindex(owners)
         id=slots[row];rows[next[id]]=row;next[id]+=1
     end
-    return _OwnerRowIndex{K}(ids,start,rows)
+    return _OwnerRowIndex{K}(ids,start,rows,true)
+end
+
+# The same index restricted to the owners in `wanted` (one entity and its
+# boundary closure): one pass, storage for their rows only.
+function _owner_row_index(owners::AbstractVector{K},wanted) where K
+    ids=Dict{K,Int}()
+    for owner in wanted
+        haskey(ids,owner) || (ids[owner]=length(ids)+1)
+    end
+    buckets=[Int[] for _ in 1:length(ids)]
+    previous=nothing;bucket=0
+    @inbounds for row in eachindex(owners)
+        owner=owners[row]
+        if previous===nothing || owner!=previous
+            bucket=get(ids,owner,0);previous=owner
+        end
+        bucket==0 || push!(buckets[bucket],row)
+    end
+    start=Vector{Int}(undef,length(buckets)+1);start[1]=1
+    for id in eachindex(buckets);start[id+1]=start[id]+length(buckets[id]);end
+    return _OwnerRowIndex{K}(ids,start,reduce(vcat,buckets;init=Int[]),false)
 end
 
 # The rows of `owner` as a new vector (callers append to it).
@@ -4532,10 +4555,23 @@ end
 
 _entity_node_index(class::_MeshClassification)=_owner_row_index(class.node_entities)
 
+# The node rows of `(dim, tag)` and of its boundary closure in the classification.
+function _entity_closure_node_index(class::_MeshClassification,dim::Int,tag::Int32)
+    surfaces,curves,points=_boundary_entities_gmsh_order(dim,tag) do child_dim,child
+        get(class.boundaries,(child_dim,Int32(child)),Int32[])
+    end
+    wanted=Tuple{Int,Int32}[(dim,tag)]
+    for (child_dim,tags) in ((2,surfaces),(1,curves),(0,points)),child in tags
+        push!(wanted,(child_dim,Int32(child)))
+    end
+    return _owner_row_index(class.node_entities,wanted)
+end
+
 # Node indices classified on `(dim, tag)`, in node-tag order.
 function _mesh_entity_node_positions(class::_MeshClassification,
                                      key::Tuple{Int,Int32};node_index=nothing)
-    node_index===nothing || return _owner_rows(node_index,key)
+    node_index!==nothing && (node_index.complete || haskey(node_index.ids,key)) &&
+        return _owner_rows(node_index,key)
     return findall(==(key),class.node_entities)
 end
 
@@ -4618,7 +4654,7 @@ end
 # nodes or appears in the boundary map.
 function _mesh_classified_entities(class::_MeshClassification,dimension::Int;node_index=nothing)
     tags=Set{Int32}()
-    if node_index===nothing
+    if node_index===nothing || !node_index.complete
         # An entity's rows form runs: insert once per run.
         previous=nothing
         for key in class.node_entities
@@ -5414,8 +5450,11 @@ function _get_nodes_locked(model,dimension::Int,entity::Int,boundary::Bool,
                 "$caller: dimension-specific nodes require mesh " *
                 "classification metadata; use dim=-1 for all cached nodes"))
             _mesh_classified_entity(model,class,dimension,entity,caller)
-            # The boundary closure reads a row list per closure entity, twice.
-            boundary && node_index===nothing && (node_index=_entity_node_index(class))
+            # The boundary closure reads a row list per closure entity, twice:
+            # read them in one pass (a closure entity the model's topology adds
+            # beyond the classification's is still found by its own scan).
+            boundary && node_index===nothing &&
+                (node_index=_entity_closure_node_index(class,dimension,Int32(entity)))
             indices=boundary ?
                 _mesh_entity_nodes_with_boundary(
                     class,dimension,Int32(entity);node_index) :
