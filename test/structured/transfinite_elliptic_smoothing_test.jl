@@ -56,6 +56,71 @@ end
     end
 end
 
+# A transfinite volume reads its faces' (smoothed) transfinite grids. Called
+# directly on the model, without the surface pass's products, the volume
+# remeshed each face with the bare Coons patch: no elliptic smoothing, no
+# ruled chart and the signed-loop frame, so 25 of the 49 nodes of the
+# smoothed Surface[1] below were absent from the volume mesh. Every face
+# mesh's nodes are now volume nodes, and the direct call gives the nodes of
+# the generated mesh.
+@testset "a direct transfinite volume reads its faces' own grids" begin
+    box = """
+        Point(1)={0,0,0}; Point(2)={1,0,0}; Point(3)={1,1,0}; Point(4)={0,1,0};
+        Point(5)={0,0,1}; Point(6)={1,0,1}; Point(7)={1,1,1}; Point(8)={0,1,1};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+        Line(9)={1,5}; Line(10)={2,6}; Line(11)={3,7}; Line(12)={4,8};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+        Curve Loop(3)={1,10,-5,-9}; Plane Surface(3)={3};
+        Curve Loop(4)={2,11,-6,-10}; Plane Surface(4)={4};
+        Curve Loop(5)={3,12,-7,-11}; Plane Surface(5)={5};
+        Curve Loop(6)={4,9,-8,-12}; Plane Surface(6)={6};
+        Surface Loop(1)={1,2,3,4,5,6}; Volume(1)={1};
+        Transfinite Curve{1,3,5,7} = 7 Using Progression 1.4;
+        Transfinite Curve{2,4,6,8} = 7 Using Progression 0.8;
+        Transfinite Curve{9,10,11,12} = 4;
+        Transfinite Surface{:};
+        Smoother Surface{:} = 3;
+        Transfinite Volume{1};
+        """
+    extruded = """
+        Point(1)={0,0,0}; Point(2)={1,0,0}; Point(3)={1,1,0}; Point(4)={0,1,0};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Extrude {0,0,1} { Surface{1}; }
+        Transfinite Curve{:} = 5 Using Bump 0.3;
+        Transfinite Surface{:};
+        Transfinite Volume{1};
+        Mesh.Smoothing=5;
+        """
+    A = Tessella.API
+    for source in (box, extruded)
+        path = joinpath(mktempdir(), "volume.geo")
+        write(path, source)
+        model = execute_geo(path; mesh_dim=0).model
+        volume = Tessella.Model.mesh_model_volume(model, 1)
+        nodes = Set(Tuple(c) for c in eachcol(volume.coords))
+        for signed in Tessella.Model._model_volume_boundary_surfaces(model, 1, "test")
+            face = mesh_model_surface(model, abs(signed))
+            @test all(c -> Tuple(c) in nodes, eachcol(face.coords))
+        end
+        A.initialize()
+        try
+            A.option("General.Terminal", 0)
+            A.open(path)
+            A.mesh.generate(3)
+            _, xyz, _ = A.mesh.get_nodes()
+            generated = [Tuple(xyz[3i-2:3i]) for i in 1:length(xyz)÷3]
+            # The 1-D chords of the two paths may differ in the last bits.
+            @test length(generated) == length(nodes) &&
+                  all(p -> any(q -> maximum(abs.(p .- q)) <= 1e-10, generated), nodes)
+        finally
+            A.finalize()
+        end
+    end
+end
+
 @testset "Graded triangular lattice smoothing before recombination" begin
     # Gmsh 4.15.2, Mesh.TransfiniteTri=1, two sweeps. Grading one
     # boundary distinguishes simultaneous updates from in-place sweeps.

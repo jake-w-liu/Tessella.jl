@@ -9036,26 +9036,35 @@ function _transfinite_volume_face_grid(m::GeoModel, volume::Int, surf::Int,
     composite===nothing || throw(ArgumentError(
         "$caller: transfinite Volume[$volume] face Surface[$surf] chains " *
         "several curves on one side, which volume faces do not support"))
-    L=length(curve_points[1])-1
-    H=length(curve_points[2])-1
     # With the surface pass's products at hand the face is read from them,
     # as Gmsh's MeshTransfiniteVolume reads each face's transfinite_vertices:
     # every grid point is overwritten from the actual product below, and the
     # triangles are the grid's own arrangement. Only a naked model call
-    # (no lower products) runs the patch kernel again.
+    # (no lower products) runs the patch kernel again, and it runs it as
+    # `_transfinite_surface_mesh` does — the unpinned GEdgeLoop frame, the
+    # surface's own S(u,v) and its elliptic smoothing — so the block reads
+    # the grid its face mesh carries.
     # `_transfinite_surface_sides` already welds every chain end to the
     # shared vertex coordinates — the volume kernel's bitwise shared-edge
     # certification relies on the same weld.
+    grid_junctions,grid_sides=_mesh_input===nothing && isempty(spec.corners) ?
+        _transfinite_chained_tri(m,signed_curves,curve_points,surf,caller) :
+        (junctions,curve_points)
+    L=length(grid_sides[1])-1
+    H=length(grid_sides[2])-1
     kernel=if _mesh_input===nothing
-        mesh_transfinite_patch(curve_points[1],curve_points[2],
-                               curve_points[3],curve_points[4];
+        interpolate=_model_transfinite_ruled_grid(m,surf,signed_curves,
+            grid_junctions,grid_sides,nothing,caller;curved=sphere_center!==nothing)
+        interpolate===nothing && sphere_center!==nothing &&
+            (interpolate=_transfinite_quad_sphere_eval(m,surf,signed_curves,
+                grid_junctions,sphere_center,caller))
+        mesh_transfinite_patch(grid_sides[1],grid_sides[2],
+                               grid_sides[3],grid_sides[4];
                                arrangement=spec.arrangement,
                                allow_warped=allow_warped,
                                project_plane=project_plane,
-                               interpolate=sphere_center===nothing ?
-                                   nothing : _transfinite_sphere_eval(
-                                       m,surf,signed_curves,
-                                       sphere_center,caller))
+                               interpolate=interpolate,
+                               smoothing=_transfinite_surface_smoothing(m,surf))
     else
         length(curve_points[3])==L+1 && length(curve_points[4])==H+1 ||
             throw(ArgumentError(
@@ -9070,7 +9079,7 @@ function _transfinite_volume_face_grid(m::GeoModel, volume::Int, surf::Int,
         perm=_VOLUME_FACE_PERMS[p]
         for f in 1:6
             corners=_VOLUME_FACE_SLOTS[f]
-            all(k->ordered[corners[k]]==junctions[perm[k]],1:4) || continue
+            all(k->ordered[corners[k]]==grid_junctions[perm[k]],1:4) || continue
             found==0 || throw(ArgumentError(
                 "$caller: Incompatible surface $surf in transfinite " *
                 "volume $volume (ambiguous slot orientation)"))
