@@ -937,6 +937,33 @@ function _discrete_mesh_records_model(m::GeoModel)
     return pairs
 end
 
+# Tag membership over record tag columns, consulted in order. A column whose
+# tag range excludes the tag is skipped, and a column is hashed the first
+# time a tag falls in its range, so a check costs one range scan per column
+# instead of hashing every tag of the model.
+function _record_tag_lookup(columns::Vector{Vector{UInt64}})
+    ranges=NTuple{2,UInt64}[isempty(column) ? (typemax(UInt64),UInt64(0)) :
+                            extrema(column) for column in columns]
+    sets=Union{Nothing,Set{UInt64}}[nothing for _ in columns]
+    highest=maximum(range->range[2],ranges;init=UInt64(0))
+    return (columns=columns,ranges=ranges,sets=sets,highest=highest)
+end
+
+function _record_tag_lookup_has(lookup,tag::UInt64)
+    tag>lookup.highest && return false
+    for index in eachindex(lookup.columns)
+        low,high=lookup.ranges[index]
+        low<=tag<=high || continue
+        set=lookup.sets[index]
+        if set===nothing
+            set=Set{UInt64}(lookup.columns[index])
+            lookup.sets[index]=set
+        end
+        tag in set && return true
+    end
+    return false
+end
+
 """
     add_discrete_nodes!(model, dim, tag, node_tags, coords, params=Float64[])
 
@@ -978,8 +1005,14 @@ function add_discrete_nodes!(m::GeoModel,dim,tag,node_tags,coords,
     dimension==3 && empty!(pflat)
     record=_discrete_data(m,dimension,t,caller)
     requested=Set(tags)
+    lowest,highest=isempty(tags) ? (typemax(UInt64),UInt64(0)) : extrema(tags)
     for (key,other) in _discrete_mesh_records_model(m)
         other===record && continue
+        # A record whose tag range misses the requested one owns none of
+        # them; the range scan is far cheaper than hashing every tag.
+        isempty(other.node_tags) && continue
+        low,high=extrema(other.node_tags)
+        (high<lowest || low>highest) && continue
         for node_tag in other.node_tags
             node_tag in requested && throw(ArgumentError(
                 "$caller: node tag $node_tag is already owned by entity $key"))
@@ -1063,19 +1096,19 @@ function add_discrete_elements!(m::GeoModel,dim,tag,element_types,element_tags,
         "$caller: element_types, element_tags, and node_tags must have the " *
         "same block count"))
     record=_discrete_data(m,dimension,t,caller)
-    known=Set{UInt64}()
     staged=Tuple{Int32,UInt64,Vector{UInt64}}[]
     seen=Set{UInt64}()
-    for (_,other) in _discrete_mesh_records_model(m)
-        union!(known,other.node_tags)
-        union!(seen,other.element_tags)
-    end
+    # The model's node and element tags, consulted without hashing every
+    # record on each call (a batched import is otherwise quadratic): the
+    # target record comes first, as a block's nodes are mostly its own.
+    records=_discrete_mesh_records_model(m)
+    order=sortperm([other===record ? 0 : 1 for (_,other) in records])
+    known=_record_tag_lookup([records[index][2].node_tags for index in order])
+    existing=_record_tag_lookup([records[index][2].element_tags for index in order])
     # API caches retain their dense geometry separately from mesh records.
     # A detached record edit may reference those already-published nodes without
     # creating mirror records or changing which entity owns the node.
-    for node in _known_node_tags
-        push!(known,_discrete_mesh_tag(node,caller,"known node tag"))
-    end
+    cached=nothing
     for block in eachindex(element_types)
         msh_type=_mesh_attr_positive_int(element_types[block],caller,
                                          "element_types entry")
@@ -1101,13 +1134,17 @@ function add_discrete_elements!(m::GeoModel,dim,tag,element_types,element_tags,
                        for v in block_nodes]
         for (element_index,raw_tag) in enumerate(block_tags)
             element_tag=_discrete_mesh_tag(raw_tag,caller,"element tag")
-            element_tag in seen && throw(ArgumentError(
-                "$caller: duplicate element tag $element_tag"))
+            (element_tag in seen || _record_tag_lookup_has(existing,element_tag)) &&
+                throw(ArgumentError("$caller: duplicate element tag $element_tag"))
             push!(seen,element_tag)
             connectivity=flat_nodes[
                 spec_nodes*(element_index-1)+1:spec_nodes*element_index]
             for node in connectivity
-                node in known || throw(ArgumentError(
+                _record_tag_lookup_has(known,node) && continue
+                cached===nothing && (cached=Set{UInt64}(
+                    _discrete_mesh_tag(cached_node,caller,"known node tag")
+                    for cached_node in _known_node_tags))
+                node in cached || throw(ArgumentError(
                     "$caller: element $element_tag references node $node " *
                     "which does not exist in the model"))
             end
