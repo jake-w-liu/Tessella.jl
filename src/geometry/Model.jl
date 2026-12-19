@@ -3261,12 +3261,14 @@ end
 function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
                                caller::AbstractString;_native_producer::Bool=false,
                                _parameter_source=m.curve_params)
-    return _periodic_curve_point(m,curve,parameter,caller,Set{Int}();
+    # The cycle guard is made only on an affine slave's routed chain: an
+    # ordinary Curve evaluates each node without allocating one.
+    return _periodic_curve_point(m,curve,parameter,caller,nothing;
         _native_producer,_parameter_source)
 end
 
 function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
-                               caller::AbstractString,seen::Set{Int};
+                               caller::AbstractString,seen::Union{Nothing,Set{Int}};
                                _native_producer::Bool=false,
                                _parameter_source=m.curve_params)
     # A periodic slave curve emits its master's mesh coordinates verbatim:
@@ -3282,7 +3284,7 @@ function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
     # shared node.
     constraint=get(m.periodic,(1,curve),nothing)
     if constraint!==nothing && constraint.affine!==nothing &&
-            !(curve in seen)
+            (seen===nothing || !(curve in seen))
         master=Int(abs(constraint.master_entity))
         seeds=_model_periodic_cycle_seeds(m,(curve,))
         if haskey(m.curves,master) && (isempty(seeds) || only(seeds)!=curve)
@@ -3298,7 +3300,9 @@ function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
             master_params=get(_parameter_source,master,nothing)
             if slave_params!==nothing && master_params!==nothing &&
                     length(slave_params)==length(master_params)
-                index=argmin(abs.(slave_params .- parameter))
+                # The first nearest stored parameter, without an n-entry
+                # temporary per node (a slave sweep was quadratic in bytes).
+                _,index=findmin(value->abs(value-parameter),slave_params)
                 if abs(slave_params[index]-parameter)<=
                         1e-9*max(1.0,abs(t1-t0))
                     u=constraint.reversed ? master_params[end+1-index] :
@@ -3307,6 +3311,7 @@ function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
             end
             u===nothing && (u=constraint.reversed ?
                 m1-(parameter-t0) : parameter-t0+m0)
+            seen===nothing && (seen=Set{Int}())
             push!(seen,curve)
             point=_periodic_curve_point(m,master,u,caller,seen;
                 _native_producer,_parameter_source)
