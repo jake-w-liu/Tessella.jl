@@ -869,100 +869,81 @@ function _h1_all_oriented_faces(family::Symbol,p::Int,
     return quad_all,tri_all,quad_total
 end
 
+# Edge and face orientation choices of one vertex permutation. They do not
+# depend on the evaluation point, so they are taken once per orientation:
+# `negative[edge]` selects the reversed edge table, `face_orientation[face]`
+# the oriented face table (`_number_orientation_*`).
+function _h1_orientation_flags!(negative::BitVector,face_orientation::Vector{Int},
+                                edges,faces,blocks,perm::Vector{Int})
+    for (edge,(a,b)) in enumerate(edges)
+        negative[edge]=perm[b+1]<perm[a+1]
+    end
+    for (face,verts) in enumerate(faces)
+        _,count,kind=blocks[face]
+        count==0 && continue
+        face_orientation[face]=if kind===:tri
+            f1,f2=_tri_face_flags(ntuple(i->perm[verts[i]+1],3))
+            _number_orientation_tri(f1,f2)
+        else
+            f1,f2,f3=_quad_face_flags(ntuple(i->perm[verts[i]+1],4))
+            _number_orientation_quad(f1,f2,f3)
+        end
+    end
+    return nothing
+end
+
+@inline function _h1_put!(out::Vector{Float64},cursor::Int,table::Vector{_BF},
+                          first::Int,last::Int,components::Int)
+    @inbounds if components==1
+        for i in first:last
+            out[cursor+=1]=table[i].v
+        end
+    else
+        for i in first:last
+            g=table[i].g
+            out[cursor+=1]=g[1];out[cursor+=1]=g[2];out[cursor+=1]=g[3]
+        end
+    end
+    return cursor
+end
+
 # Evaluate the whole oriented hierarchy for one point and one vertex
 # permutation, writing function-major results into `out` (1:values,
-# 2..4:gradient components).
+# 2..4:gradient components). The oriented edge and face entries are written
+# straight from their tables: copying the edge and face tables per point and
+# orientation allocated 9.5 KB to write 512 B (hexahedron, order 3).
 function _h1_write_point!(out::Vector{Float64},cursor::Int,
                           vt::Vector{_BF},et::Vector{_BF},
                           eneg::Vector{_BF},ftab::Vector{_BF},
                           bt::Vector{_BF},
                           quad_all,tri_all,quad_total::Int,
-                          family::Symbol,p::Int,perm::Vector{Int},
-                          components::Int)
-    blocks=_h1_face_blocks(family,p)
+                          blocks,p::Int,negative::BitVector,
+                          face_orientation::Vector{Int},components::Int)
+    cursor=_h1_put!(out,cursor,vt,1,length(vt),components)
     edge_funcs=p-1
-    # edge selection by Solin edge flag
-    ecopy=et
-    edges=get(_SOLIN_EDGES,family,())
-    oriented=false
-    eout=et
-    if !isempty(edges)
-        eout=copy(et)
-        for (edge,(a,b)) in enumerate(edges)
-            flag=perm[b+1]<perm[a+1] ? -1 : 1
-            if flag==-1
-                oriented=true
-                lo=(edge-1)*edge_funcs
-                for k in 1:edge_funcs
-                    eout[lo+k]=eneg[lo+k]
-                end
-            end
+    covered=0
+    if edge_funcs>0
+        for edge in eachindex(negative)
+            lo=(edge-1)*edge_funcs
+            cursor=_h1_put!(out,cursor,negative[edge] ? eneg : et,
+                            lo+1,lo+edge_funcs,components)
         end
+        covered=length(negative)*edge_funcs
     end
-    # face selection by MFace flags
-    fout=ftab
-    if !isempty(blocks)
-        fout=copy(ftab)
-        faces=_SOLIN_FACES[family]
-        for (face,verts) in enumerate(faces)
-            offset,count,kind=blocks[face]
-            count==0 && continue
-            if kind===:tri
-                nums=ntuple(i->perm[verts[i]+1],3)
-                f1,f2=_tri_face_flags(nums)
-                io=_number_orientation_tri(f1,f2)
-                src=tri_all[io+1]
-                base=offset-quad_total
-                for k in 1:count
-                    fout[offset+k]=src[base+k]
-                end
-            else
-                nums=ntuple(i->perm[verts[i]+1],4)
-                f1,f2,f3=_quad_face_flags(nums)
-                io=_number_orientation_quad(f1,f2,f3)
-                src=quad_all[io+1]
-                for k in 1:count
-                    fout[offset+k]=src[offset+k]
-                end
-            end
+    cursor=_h1_put!(out,cursor,et,covered+1,length(et),components)
+    covered=0
+    for (face,(offset,count,kind)) in enumerate(blocks)
+        if count>0
+            io=face_orientation[face]
+            cursor=kind===:tri ?
+                _h1_put!(out,cursor,tri_all[io+1],offset-quad_total+1,
+                         offset-quad_total+count,components) :
+                _h1_put!(out,cursor,quad_all[io+1],offset+1,offset+count,components)
         end
+        covered=offset+count
     end
-    if components==1
-        for f in vt
-            out[cursor+=1]=f.v
-        end
-        for f in eout
-            out[cursor+=1]=f.v
-        end
-        for f in fout
-            out[cursor+=1]=f.v
-        end
-        for f in bt
-            out[cursor+=1]=f.v
-        end
-    else
-        for f in vt
-            for c in 1:3
-                out[cursor+=1]=f.g[c]
-            end
-        end
-        for f in eout
-            for c in 1:3
-                out[cursor+=1]=f.g[c]
-            end
-        end
-        for f in fout
-            for c in 1:3
-                out[cursor+=1]=f.g[c]
-            end
-        end
-        for f in bt
-            for c in 1:3
-                out[cursor+=1]=f.g[c]
-            end
-        end
-    end
-    return cursor
+    cursor=_h1_put!(out,cursor,ftab,covered+1,length(ftab),components)
+    return _h1_put!(out,cursor,bt,1,length(bt),components)
 end
 
 # ---------------------------------------------------------------------------
@@ -1106,14 +1087,20 @@ function _h1_basis_eval(family::Symbol,p::Int,gradient::Bool,
             quadtotals[q]=qt
         end
     end
+    blocks=_h1_face_blocks(family,p)
+    edges=get(_SOLIN_EDGES,family,())
+    negative=falses(length(edges))
+    face_orientation=zeros(Int,length(blocks))
+    faces=isempty(blocks) ? () : _SOLIN_FACES[family]
     cursor=0
     for orientation in orientations
         perm=_orientation_permutation(nvertices,orientation)
+        _h1_orientation_flags!(negative,face_orientation,edges,faces,blocks,perm)
         for q in 1:point_count
             cursor=_h1_write_point!(
                 result,cursor,vtabs[q],etabs[q],enegs[q],ftabs[q],
                 btabs[q],quads[q],tris[q],quadtotals[q],
-                family,p,perm,components)
+                blocks,p,negative,face_orientation,components)
         end
     end
     return result
