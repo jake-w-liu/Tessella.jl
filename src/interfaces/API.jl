@@ -3387,10 +3387,22 @@ end
 # simplex at the model dimension splits at its barycenter, as the CLI's
 # `-barycentric_refine` does with `Elements.barycentric_refine`. The refined
 # cache is published with the classification of its own entity metadata.
-function _barycentric_refine_cache_locked!(caller)
-    cached=LAST_MESH[]
+function _barycentric_refine_check(cached,caller)
     cached isa MixedMesh && cached.entity_data!==nothing || throw(ArgumentError(
         "$caller: Mesh.SubdivisionAlgorithm 3 requires a classified mixed mesh"))
+    # Gmsh splits a high-order element into linear children and keeps its
+    # other nodes unconnected; Elements.barycentric_refine splits linear
+    # simplices only, and would leave such a mesh unchanged without a word.
+    any(block->block isa ElementBlock && size(block.nodes,2)>0 && msh_spec(block.msh).order>1,
+        cached.blocks) && throw(ArgumentError(
+        "$caller: Mesh.SubdivisionAlgorithm 3 subdivides a linear mesh; " *
+        "call API.mesh.set_order(1) first"))
+    return nothing
+end
+
+function _barycentric_refine_cache_locked!(caller)
+    cached=LAST_MESH[]
+    _barycentric_refine_check(cached,caller)
     refined=Elements.barycentric_refine(cached)
     refined===cached && return nothing
     class=_higher_classification_from_data(refined,caller)
@@ -6688,9 +6700,19 @@ function _refine_native_lookup_live(;max_nodes=typemax(Int32),max_cells=typemax(
         cached=LAST_MESH[]
         if cached===nothing
             any(entry->!isempty(entry[3].element_tags),
-                _discrete_mesh_records(m;include_authoritative=true)) &&
+                _discrete_mesh_records(m;include_authoritative=true)) || throw(ArgumentError(
+                "API.mesh.refine: no mesh; call API.mesh.generate first"))
+            Int(get(OPTIONS,"Mesh.SubdivisionAlgorithm",0.0))==3 ||
                 return _mixed_refine_raw_locked!(m,max_nodes,max_cells)
-            throw(ArgumentError("API.mesh.refine: no mesh; call API.mesh.generate first"))
+            # Only records hold the mesh (after a synchronize, say): publish
+            # them as the cache, as the red refinement's raw route reads them,
+            # and split that.
+            plan=_reclassify_nodes_plan(m,nothing,nothing,"API.mesh.refine";
+                node_max=NODE_TAG_MAX[],element_max=ELEMENT_TAG_MAX[],preserve_mesh_owners=true)
+            _barycentric_refine_check(plan.mesh,"API.mesh.refine")
+            _commit_tagged_plan_locked!(plan;preserve_visibility=true,reconcile_records=false)
+            _barycentric_refine_cache_locked!("API.mesh.refine")
+            return _copy_mesh(LAST_MESH[])
         end
         if cached isa MixedMesh && Int(get(OPTIONS,"Mesh.SubdivisionAlgorithm",0.0))==3
             # `GModel::refineMesh(..., barycentric)`: BarycentricRefineMesh.
