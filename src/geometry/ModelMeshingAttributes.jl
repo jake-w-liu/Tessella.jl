@@ -434,39 +434,26 @@ end
 """
     remove_constraints!(model, dim_tags=NTuple{2,Int}[])
 
-Clear generation-scoped per-entity meshing attributes — transfinite, recombine,
-smoothing, reverse, algorithm, compound, and outward-orientation records, plus
-parametric and boundary size channels — matching Gmsh 4.15.2's
-`mesh.removeConstraints`. With an empty `dim_tags` every entity's constraints
-and the size callback are cleared; otherwise only the listed entities'
-records are removed. Periodic relations, embeddings, and Point sizes are
+Reset the meshing constraints of the listed entities — every entity when
+`dim_tags` is empty — matching Gmsh 4.15.2's `mesh.removeConstraints`, which
+calls `GEntity::resetMeshAttributes` on each entity once all are found: an
+unknown entry fails before anything changes. Transfinite, recombine,
+smoothing, reverse, algorithm and boundary-size records are cleared, except
+that a built-in GEO Curve takes back the transfinite law of its GEO
+declaration (`gmshEdge` copies its `Curve`'s). Extrusion and QuadTri records
+are cleared on OpenCASCADE entities and kept on built-in GEO ones, which
+restore them from their GEO declaration (no mesh setter writes them).
+OpenCASCADE and discrete Points lose their prescribed size (`MAX_LC`),
+built-in GEO Points keep theirs (`gmshVertex` restores its `Vertex::lc`).
+Sizes at parametric points, the size callback, compounds, `Degenerated`
+Curves, periodic relations and embeddings are not reset upstream and are
 retained.
 """
 function remove_constraints!(m::GeoModel,dim_tags=NTuple{2,Int}[])
     caller="remove_constraints!"
-    meshing=m.meshing
-    if isempty(dim_tags)
-        empty!(meshing.transfinite_curves)
-        empty!(meshing.transfinite_surfaces)
-        empty!(meshing.transfinite_volumes)
-        empty!(meshing.recombine)
-        empty!(meshing.extrude)
-        empty!(meshing.extrude_sources)
-        empty!(meshing.extrude_specs)
-        empty!(meshing.smoothing)
-        empty!(meshing.reverse)
-        empty!(meshing.algorithm)
-        empty!(meshing.size_at_params)
-        empty!(meshing.size_from_boundary)
-        meshing.size_callback=nothing
-        empty!(meshing.compounds)
-        empty!(meshing.outward_orientation)
-        empty!(meshing.degenerated)
-        empty!(meshing.quad_tri)
-        return nothing
-    end
     (dim_tags isa AbstractVector || dim_tags isa Tuple) || throw(ArgumentError(
         "$caller: dim_tags must be a vector or tuple of (dim, tag) pairs"))
+    entities=Tuple{Int,Int}[]
     for entry in dim_tags
         pair=if entry isa Pair
             (first(entry),last(entry))
@@ -480,24 +467,102 @@ function remove_constraints!(m::GeoModel,dim_tags=NTuple{2,Int}[])
         tag=_tag(pair[2],caller,dimension)
         _model_entity_known(m,dimension,tag) || throw(ArgumentError(
             "$caller: unknown entity ($dimension,$tag)"))
-        dimension==1 && delete!(meshing.transfinite_curves,tag)
-        dimension==1 && delete!(meshing.degenerated,tag)
-        dimension==2 && delete!(meshing.transfinite_surfaces,tag)
-        if dimension==3
+        push!(entities,(dimension,tag))
+    end
+    meshing=m.meshing
+    occ_points=_remove_constraints_occ_points(m)
+    occ(dimension,tag)=_remove_constraints_occ(m,dimension,tag,occ_points)
+    if isempty(entities)
+        empty!(meshing.transfinite_curves)
+        for curve in keys(m.curves)
+            declared=_remove_constraints_geo_transfinite(m,curve)
+            declared===nothing || (meshing.transfinite_curves[curve]=declared)
+        end
+        empty!(meshing.transfinite_surfaces)
+        empty!(meshing.transfinite_volumes)
+        empty!(meshing.recombine)
+        empty!(meshing.smoothing)
+        empty!(meshing.reverse)
+        empty!(meshing.algorithm)
+        empty!(meshing.size_from_boundary)
+        empty!(meshing.outward_orientation)
+        for store in (meshing.extrude,meshing.extrude_sources,meshing.extrude_specs)
+            filter!(entry->!occ(first(entry)...),store)
+        end
+        filter!(volume->!occ(3,volume),meshing.quad_tri)
+        for point in keys(m.points)
+            _remove_constraints_point_size!(m,point,occ_points)
+        end
+        for (dimension,point) in keys(m.discrete)
+            dimension==0 && _remove_constraints_point_size!(m,point,occ_points)
+        end
+        return nothing
+    end
+    for (dimension,tag) in entities
+        if dimension==0
+            _remove_constraints_point_size!(m,tag,occ_points)
+        elseif dimension==1
+            declared=_remove_constraints_geo_transfinite(m,tag)
+            if declared===nothing
+                delete!(meshing.transfinite_curves,tag)
+            else
+                meshing.transfinite_curves[tag]=declared
+            end
+        elseif dimension==2
+            delete!(meshing.transfinite_surfaces,tag)
+        else
             delete!(meshing.transfinite_volumes,tag)
             delete!(meshing.outward_orientation,tag)
-            delete!(meshing.quad_tri,tag)
+            occ(3,tag) && delete!(meshing.quad_tri,tag)
         end
         for store in (meshing.recombine,meshing.smoothing,meshing.reverse,
-                      meshing.algorithm,meshing.size_at_params,
-                      meshing.size_from_boundary,meshing.extrude,
-                      meshing.extrude_sources,meshing.extrude_specs)
+                      meshing.algorithm,meshing.size_from_boundary)
             delete!(store,(dimension,tag))
         end
-        filter!(compound->!(compound.first==dimension && tag in compound.second),
-                meshing.compounds)
+        if occ(dimension,tag)
+            for store in (meshing.extrude,meshing.extrude_sources,meshing.extrude_specs)
+                delete!(store,(dimension,tag))
+            end
+        end
     end
     return nothing
+end
+
+# OpenCASCADE entities take the base `resetMeshAttributes` defaults, built-in
+# GEO ones their GEO declaration. An entity bound in the OCC kernel or
+# carrying OCC geometry is an OpenCASCADE one, and so is a Point bounding an
+# OpenCASCADE Curve: an `OCCVertex` only bounds `OCCEdge`s.
+function _remove_constraints_occ(m::GeoModel,dimension::Int,tag::Int,occ_points)
+    haskey(m.occ_kernel.bindings,(dimension,tag)) && return true
+    dimension==0 && return tag in occ_points
+    geometry=dimension==1 ? get(m.curve_geometry,tag,nothing) :
+        dimension==2 ? get(m.surface_geometry,tag,nothing) : nothing
+    return geometry!==nothing && hasproperty(geometry,:occ)
+end
+
+function _remove_constraints_occ_points(m::GeoModel)
+    points=Set{Int}()
+    for (curve,(a,b)) in m.curves
+        _remove_constraints_occ(m,1,curve,points) || continue
+        push!(points,a,b)
+    end
+    return points
+end
+
+function _remove_constraints_point_size!(m::GeoModel,point::Int,occ_points)
+    haskey(m.point_size,point) || return nothing
+    (haskey(m.discrete,(0,point)) ||
+     _remove_constraints_occ(m,0,point,occ_points)) && (m.point_size[point]=0.0)
+    return nothing
+end
+
+# `gmshEdge::resetMeshAttributes` copies back the GEO Curve's own transfinite
+# declaration; `nothing` for other Curves and for undeclared ones.
+function _remove_constraints_geo_transfinite(m::GeoModel,curve::Int)
+    kernel=m.meshing.native_geo_kernel
+    origin=get(kernel.curve_aliases,curve,curve)
+    haskey(kernel.curves,origin) || return nothing
+    return get(kernel.transfinite_curves,origin,nothing)
 end
 
 """
