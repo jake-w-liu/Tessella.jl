@@ -54,4 +54,34 @@ end
         end
     end
 end
+
+# Gmsh 4.15.2 (meshRefine.cpp `BarycentricRefineMesh`, and `gmsh base.msh
+# -barycentric_refine`): a triangle (1,2,3) with barycenter 4 becomes
+# (1,2,4),(2,3,4),(3,1,4) in this order; a tetrahedron (1,2,3,4) with
+# barycenter 5 becomes (1,2,3,5),(2,3,4,5),(3,4,1,5),(4,1,2,5).
+@testset "Barycentric subdivision child order and MSH2 elementary entities" begin
+    triangle=M.Mesh([0. 1 0;0 0 1;0 0 0];tris=reshape(Int32[1,2,3],3,1),tri_tag=[7])
+    tetrahedron=M.Mesh([0. 1 0 0;0 0 1 0;0 0 0 1];tets=reshape(Int32[1,2,3,4],4,1),tet_tag=[7])
+    expected_triangles=Int32[1 2 3;2 3 1;4 4 4]
+    expected_tetrahedra=Int32[1 2 3 4;2 3 4 1;3 4 1 2;5 5 5 5]
+    @test E.barycentric_refine(triangle).tris==expected_triangles
+    @test E.barycentric_refine(tetrahedron).tets==expected_tetrahedra
+    for (mesh,expected,msh) in ((triangle,expected_triangles,2),
+                                (tetrahedron,expected_tetrahedra,4))
+        mixed=E.simplex_to_mixed(mesh)
+        @test E.barycentric_refine(mixed).blocks[1].nodes==expected
+        # A mesh read from MSH 2.2 carries one elementary-entity tag per cell;
+        # the children keep their parent's tag (this used to throw an
+        # elementary-entity length mismatch).
+        segments=E.ElementBlock(1,reshape(Int32[1,2],2,1),Int32[0])
+        legacy=E.MixedMesh(mixed.coords,[segments,mixed.blocks[1]];
+                           elementary_entities=[Int32[3],Int32[5]])
+        refined=E.barycentric_refine(legacy)
+        children=msh==2 ? 3 : 4
+        @test refined.blocks[2].nodes==expected
+        @test refined.elementary_entities==[Int32[3],fill(Int32(5),children)]
+        @test refined.blocks[1].nodes==segments.nodes
+        @test E.validate(refined).ok
+    end
+end
 end

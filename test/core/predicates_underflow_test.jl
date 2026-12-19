@@ -60,4 +60,39 @@ using .Oracles
     end
     @test bad == 0
 end
+
+@testset "Predicates — orient2 sign shortcut with an underflowed product" begin
+    # detleft = fl(u*v) = 2^-1074 > 0 while detright = fl(w*z) = 2^-1075 rounds
+    # to zero; the rounded differences put detleft above detright although the
+    # exact products are in the opposite order. The shortcut returned +1.
+    u = ldexp(nextfloat(4/3), -501)
+    a = (u, ldexp(1 + 2.0^-52, -576))
+    b = (ldexp(1.0, -499), ldexp(1.5, -575))
+    c = (0.0, ldexp(1 + 2.0^-52, -629))
+    @test oracle_orient2(a, b, c) == -1
+    @test orient2(a, b, c) == -1
+    @test orient2(b, a, c) == 1
+    @test orient2_sos(a, b, c, 1, 2, 3) == -1
+    flip(p) = (-p[1], p[2])
+    @test orient2(flip(a), flip(b), flip(c)) == oracle_orient2(flip(a), flip(b), flip(c)) == 1
+    # an exactly zero factor still certifies the shortcut
+    @test orient2((1.0, 0.0), (0.0, 1.0), (0.0, 0.0)) == 1
+end
+
+@testset "Predicates — coordinates that are not exactly Float64" begin
+    # (1, 1//3) lies exactly on the line through (0,0) and (3,1); its Float64
+    # rounding does not, so rounding silently returned -1.
+    @test_throws ArgumentError orient2((0, 0), (3, 1), (1, 1//3))
+    @test_throws ArgumentError orient3((0, 0, 0), (3, 0, 1), (0, 1, 0), (1, 0, 1//3))
+    @test_throws ArgumentError incircle((1, 0), (0, 1), (-1, 0), (3//5, 4//5))
+    @test_throws ArgumentError insphere((1, 0, 0), (0, 1, 0), (0, 0, 1), (-1, 0, 0),
+                                        (0, 0, big"0.1"))
+    @test_throws ArgumentError orient2((0, 0), (1, 0), (2^53 + 1, 1))
+    @test orient2_rat((0, 0), (3, 1), (1, 1//3), 1, 2, 3) != 0
+    # exactly representable values of other types keep working
+    @test orient2((0, 0), (3, 1), (6, 2)) == 0
+    @test orient2((0, 0), (1, 0), (1//2, 1//4)) == 1
+    @test orient2((0f0, 0f0), (1f0, 0f0), (0.5f0, 0.1f0)) == 1
+    @test orient3((0, 0, 0), (1, 0, 0), (0, 1, 0), (big"0.25", 0.5, 1//2)) == -1
+end
 end
