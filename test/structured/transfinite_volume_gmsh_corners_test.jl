@@ -220,6 +220,73 @@ const _GMSH_COLLAPSED_PRISM_TETS = Set([
     @test lattice_cells(prism, 3, (4, 4, 2)) == (21, _GMSH_COLLAPSED_PRISM_TETS)
 end
 
+# A five-face prism whose first triangular face chains clockwise seen from
+# above has a left-handed upstream (s0,s1,s2,s4) frame: Gmsh builds its tab
+# on that frame and makes the elements positive afterwards. Tessella
+# relabelled the frame right-handed (s1 and s2 exchanged), which is a
+# different split — it gave the mirrored prism's tetrahedra — and the
+# compact (`Mesh.TransfiniteTri = 1`) variant threw "interpolation produced
+# a zero-volume tetrahedron"; an explicit left-handed corner list was
+# rejected. Expected cells are Gmsh 4.15.2's, as keys (4x,4y,2z).
+const _GMSH_LEFT_PRISM_TETS = Set([
+    ((0,0,0),(0,0,1),(0,2,0),(1,1,0)),((0,0,0),(0,0,1),(1,1,0),(2,0,0)),
+    ((0,0,1),(0,0,2),(0,2,1),(1,1,1)),((0,0,1),(0,0,2),(1,1,1),(2,0,1)),
+    ((0,0,1),(0,2,0),(0,2,1),(1,1,0)),((0,0,1),(0,2,1),(1,1,0),(1,1,1)),
+    ((0,0,1),(1,1,0),(1,1,1),(2,0,0)),((0,0,1),(1,1,1),(2,0,0),(2,0,1)),
+    ((0,0,2),(0,2,1),(0,2,2),(1,1,1)),((0,0,2),(0,2,2),(1,1,1),(1,1,2)),
+    ((0,0,2),(1,1,1),(1,1,2),(2,0,1)),((0,0,2),(1,1,2),(2,0,1),(2,0,2)),
+    ((0,2,0),(0,2,1),(0,4,0),(1,1,0)),((0,2,1),(0,2,2),(0,4,1),(1,1,1)),
+    ((0,2,1),(0,4,0),(0,4,1),(1,1,0)),((0,2,1),(0,4,1),(1,1,0),(1,1,1)),
+    ((0,2,2),(0,4,1),(0,4,2),(1,1,1)),((0,2,2),(0,4,2),(1,1,1),(1,1,2)),
+    ((0,4,0),(0,4,1),(1,1,0),(2,2,0)),((0,4,1),(0,4,2),(1,1,1),(2,2,1)),
+    ((0,4,1),(1,1,0),(1,1,1),(2,2,0)),((0,4,1),(1,1,1),(2,2,0),(2,2,1)),
+    ((0,4,2),(1,1,1),(1,1,2),(2,2,1)),((0,4,2),(1,1,2),(2,2,1),(2,2,2)),
+    ((1,1,0),(1,1,1),(2,0,0),(2,2,0)),((1,1,1),(1,1,2),(2,0,1),(2,2,1)),
+    ((1,1,1),(2,0,0),(2,0,1),(2,2,1)),((1,1,1),(2,0,0),(2,2,0),(2,2,1)),
+    ((1,1,2),(2,0,1),(2,0,2),(2,2,2)),((1,1,2),(2,0,1),(2,2,1),(2,2,2)),
+    ((2,0,0),(2,0,1),(2,2,1),(4,0,0)),((2,0,0),(2,2,0),(2,2,1),(4,0,0)),
+    ((2,0,1),(2,0,2),(2,2,2),(4,0,1)),((2,0,1),(2,2,1),(2,2,2),(4,0,1)),
+    ((2,0,1),(2,2,1),(4,0,0),(4,0,1)),((2,0,2),(2,2,2),(4,0,1),(4,0,2))])
+const _GMSH_LEFT_COMPACT_PRISM_TETS = Set([
+    ((0,0,0),(0,0,1),(0,2,0),(2,0,0)),((0,0,1),(0,0,2),(0,2,1),(2,0,1)),
+    ((0,0,1),(0,2,0),(0,2,1),(2,0,0)),((0,0,1),(0,2,1),(2,0,0),(2,0,1)),
+    ((0,0,2),(0,2,1),(0,2,2),(2,0,1)),((0,0,2),(0,2,2),(2,0,1),(2,0,2)),
+    ((0,2,0),(0,2,1),(0,4,0),(2,2,0)),((0,2,0),(0,2,1),(2,0,0),(2,2,0)),
+    ((0,2,1),(0,2,2),(0,4,1),(2,2,1)),((0,2,1),(0,2,2),(2,0,1),(2,2,1)),
+    ((0,2,1),(0,4,0),(0,4,1),(2,2,0)),((0,2,1),(0,4,1),(2,2,0),(2,2,1)),
+    ((0,2,1),(2,0,0),(2,0,1),(2,2,0)),((0,2,1),(2,0,1),(2,2,0),(2,2,1)),
+    ((0,2,2),(0,4,1),(0,4,2),(2,2,1)),((0,2,2),(0,4,2),(2,2,1),(2,2,2)),
+    ((0,2,2),(2,0,1),(2,0,2),(2,2,1)),((0,2,2),(2,0,2),(2,2,1),(2,2,2)),
+    ((2,0,0),(2,0,1),(2,2,0),(4,0,0)),((2,0,1),(2,0,2),(2,2,1),(4,0,1)),
+    ((2,0,1),(2,2,0),(2,2,1),(4,0,0)),((2,0,1),(2,2,1),(4,0,0),(4,0,1)),
+    ((2,0,2),(2,2,1),(2,2,2),(4,0,1)),((2,0,2),(2,2,2),(4,0,1),(4,0,2))])
+
+@testset "left-handed transfinite prism frames keep their own tab" begin
+    prism(header, volume) = """
+        $header
+        Point(1)={0,0,0}; Point(2)={1,0,0}; Point(3)={0,1,0};
+        Point(4)={0,0,1}; Point(5)={1,0,1}; Point(6)={0,1,1};
+        Line(1)={1,3}; Line(2)={3,2}; Line(3)={2,1};
+        Line(4)={4,6}; Line(5)={6,5}; Line(6)={5,4};
+        Line(7)={1,4}; Line(8)={2,5}; Line(9)={3,6};
+        Curve Loop(1)={1,2,3}; Plane Surface(1)={1};
+        Curve Loop(2)={4,5,6}; Plane Surface(2)={2};
+        Curve Loop(3)={1,9,-4,-7}; Plane Surface(3)={3};
+        Curve Loop(4)={-3,8,6,-7}; Plane Surface(4)={4};
+        Curve Loop(5)={2,8,-5,-9}; Plane Surface(5)={5};
+        Surface Loop(1)={1,3,4,5,2}; Volume(1)={1};
+        Transfinite Curve{:} = 3;
+        Transfinite Surface{:};
+        $volume
+        """
+    @test lattice_cells(prism("", "Transfinite Volume{1};"), 3, (4, 4, 2)) ==
+          (21, _GMSH_LEFT_PRISM_TETS)
+    @test lattice_cells(prism("", "Transfinite Volume{1} = {1,3,2,4,6,5};"), 3, (4, 4, 2)) ==
+          (21, _GMSH_LEFT_PRISM_TETS)
+    @test lattice_cells(prism("Mesh.TransfiniteTri=1;", "Transfinite Volume{1};"), 3, (4, 4, 2)) ==
+          (19, _GMSH_LEFT_COMPACT_PRISM_TETS)
+end
+
 # Gmsh stores Reverse and Smoothing attributes on Curves and Surfaces only
 # (`setReverseMesh`, `setSmoothing`) and leaves every volume element
 # positive. `geo.mesh.set_reverse(3,…)` was stored and emitted all 48

@@ -9306,6 +9306,58 @@ function _transfinite_prism_tri_face_grid(m::GeoModel,volume::Int,surf::Int,
     return slot,points,tris,ids
 end
 
+# The x/y exchange that carries a left-handed transfinite frame onto its
+# right-handed mirror image: an exact reflection (no coordinate bit changes,
+# and every sum, difference and chord length of the component-wise kernels
+# evaluates identically on the exchanged axes).
+function _transfinite_exchange_xy(points::AbstractMatrix{Float64})
+    exchanged=Matrix{Float64}(undef,3,size(points,2))
+    @inbounds for column in axes(points,2)
+        exchanged[1,column]=points[2,column]
+        exchanged[2,column]=points[1,column]
+        exchanged[3,column]=points[3,column]
+    end
+    return exchanged
+end
+
+# Upstream's element `reverse()` orders (MTriangle, MQuadrangle,
+# MTetrahedron, MHexahedron, MPrism), keyed by linear MSH type.
+const _GMSH_REVERSED_ORDER=Dict{Int,Vector{Int}}(
+    2=>[1,3,2],3=>[1,4,3,2],4=>[2,1,3,4],5=>[3,2,1,4,7,6,5,8],6=>[2,1,3,5,4,6])
+
+# A kernel mesh of the mirror image carried back: the axes exchanged again
+# and every cell reversed — each one was positive in the mirror, so it is
+# positive again, in the vertex order upstream's setAllVolumesPositive gives
+# the template cell.
+function _transfinite_mirrored_back(mesh::Mesh,caller::AbstractString,t::Int)
+    order(cells,width)=size(cells,2)==0 ? copy(cells) :
+        cells[_GMSH_REVERSED_ORDER[width==3 ? 2 : 4],:]
+    return Mesh(_transfinite_exchange_xy(mesh.coords);segs=mesh.segs,
+                tris=order(mesh.tris,3),tets=order(mesh.tets,4),
+                seg_tag=mesh.seg_tag,tri_tag=mesh.tri_tag,tet_tag=mesh.tet_tag)
+end
+
+function _transfinite_mirrored_back(mesh::MixedMesh,caller::AbstractString,t::Int)
+    blocks=map(mesh.blocks) do block
+        block isa ElementBlock || throw(ArgumentError(
+            "$caller: transfinite Volume[$t] mirror carries an unsupported block"))
+        dimension=msh_dimension(block.msh)
+        dimension<=1 && return block
+        reversed=get(_GMSH_REVERSED_ORDER,Int(block.msh),nothing)
+        reversed===nothing && throw(ArgumentError(
+            "$caller: transfinite Volume[$t] mirror cannot reverse MSH type $(block.msh)"))
+        ElementBlock(block.msh,block.nodes[reversed,:],copy(block.tags))
+    end
+    return MixedMesh(_transfinite_exchange_xy(mesh.coords),blocks;
+                     physical_names=mesh.physical_names,
+                     entity_data=mesh.entity_data,
+                     elementary_entities=mesh.elementary_entities,
+                     periodic_links=mesh.periodic_links,
+                     ancillary_sections=mesh.ancillary_sections,
+                     data_sections=mesh.data_sections,
+                     partition_data=mesh.partition_data)
+end
+
 # Transfinite volume fill for a five-face prism — Gmsh's second
 # `MeshTransfiniteVolume` branch. Six corners map onto the degenerate
 # hexahedral layout (s3≡s0, s7≡s4): the two three-sided boundary faces are
@@ -9438,13 +9490,6 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
                 "$caller: transfinite Volume[$t] boundary is not a prism " *
                 "edge graph"))
         s4=only(s4set); s5=only(s5set); s6=only(s6set)
-        # The kernel requires orient3(s0,s1,s2,s4) < 0; mirroring the lower
-        # face's corner order flips the orientation.
-        if orient3(m.points[s0],m.points[s1],m.points[s2],
-                   m.points[s4])>0
-            s1,s2=s2,s1
-            s5,s6=s6,s5
-        end
         (s0,s1,s2,s4,s5,s6)
     else
         length(stored)==6 || throw(ArgumentError(
@@ -9512,10 +9557,25 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
     # faces. Their stored `arrangement` steers the compact layout's
     # recombined triangular boundary sheets.
     face_spec=Dict(face.surf=>face.spec for face in faces_data)
+    # Upstream builds the (i,j,k) tab on its corner frame in whatever
+    # handedness the frame has and makes the elements positive afterwards
+    # (GModel::setAllVolumesPositive); the kernel takes right-handed frames
+    # only. Relabelling a left-handed frame right-handed changes the
+    # tetrahedra (the collapsed wedge and the SIM templates are not symmetric
+    # in j), so a left-handed frame is instead meshed in its mirror image,
+    # with x and y exchanged — exact in every coordinate bit — and mirrored
+    # back with each element reversed as upstream reverses it.
+    corners=NTuple{3,Float64}[m.points[p] for p in ordered]
+    left_handed=orient3(corners[1],corners[2],corners[3],corners[4])>0
+    slots=(faces[1],faces[2],faces[3],faces[5],faces[6])
+    if left_handed
+        corners=NTuple{3,Float64}[(p[2],p[1],p[3]) for p in corners]
+        slots=map(face->(_transfinite_exchange_xy(face[1]),face[2],face[3]),slots)
+    end
     mesh=mesh_transfinite_prism(
-        NTuple{3,Float64}[m.points[p] for p in ordered],
+        corners,
         (us[1],vs[1],ws[1]);volume_tag=t,
-        faces=(faces[1],faces[2],faces[3],faces[5],faces[6]),
+        faces=slots,
         face_tags=(slot_tags[1],slot_tags[2],slot_tags[3],slot_tags[5],
                    slot_tags[6]),
         compact=compact,
@@ -9527,6 +9587,7 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
             _model_surface_recombined(m,Int(slot_tags[6]))),
         arrangement=(face_spec[Int(slot_tags[5])].arrangement,
                      face_spec[Int(slot_tags[6])].arrangement))
+    left_handed && (mesh=_transfinite_mirrored_back(mesh,caller,t))
     mesh=quadtri ? _model_transfinite_quadtri(m,t,mesh,boundaries,caller;_mesh_input) : mesh
     return _return_bindings ? (mesh,_model_transfinite_volume_boundary(
         mesh,face_ids,(us[1],vs[1],ws[1]),caller;prism=true,compact,input=_mesh_input,
