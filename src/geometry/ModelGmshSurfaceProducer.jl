@@ -145,6 +145,20 @@ function _gmsh_native_surface_frame(m::GeoModel,tag::Int,options,caller)
     return _gmsh_native_plane_birth_frame(m,tag,options.geometry_tolerance,options.ctx_lc)
 end
 
+# The world coordinates of each row of a planar product whose coordinates are
+# still its (u,v): a source vertex keeps its own point, a new vertex is lifted
+# from the frame, exactly as the final coordinates are published.
+function _gmsh_native_surface_world_rows(product,source,frame)
+    mesh=product.mesh
+    physical=Matrix{Float64}(undef,3,nnodes(mesh))
+    for row in axes(physical,2)
+        original=get(source.positions,product.node_tags[row],0)
+        physical[:,row].=original>0 ? source.world[original] :
+            _surface_metric_lift(frame,mesh.coords[1,row],mesh.coords[2,row])
+    end
+    return physical
+end
+
 function _gmsh_native_surface_canonical_orientation(m,tag,mesh,physical,caller)
     geometry=get(m.surface_geometry,tag,nothing)
     geometry!==nothing && hasproperty(geometry,:occ) && geometry.occ===:plane || return mesh
@@ -167,6 +181,55 @@ function _gmsh_native_surface_canonical_orientation(m,tag,mesh,physical,caller)
     # same call sees this face before the reversal.
     _model_record_orientation_flip!(m,tag)
     return _reversed_surface_mesh(mesh,caller,tag)
+end
+
+# orientMeshGFace on a built-in Plane. Its producers emit the winding of the
+# mean-plane frame, which `computeMeanPlane` fits to Curve samples taken in
+# each Curve's own direction; `gmshFace::normal` instead orients the Plane by
+# the winding of its signed Curve Loops. A negative exterior loop, or a loop of
+# negated Curves ({-4,-3,-2,-1}), turns that normal over the same frame, and
+# Gmsh 4.15.2 then reverses every cell. The first nondegenerate cell is
+# compared with the normal `model_normal` (the API's `getNormal`) reports at
+# its centroid; a Reverse constraint the producer has already applied flips
+# the expected side. A periodic slave keeps its master's copied winding, as
+# upstream leaves `getMeshMaster() != gf` alone. The flip is recorded like
+# the OCC Plane's, so a Volume meshed in the same generate() still reads the
+# cells as the producer left them.
+function _gmsh_native_builtin_plane_orientation(m::GeoModel,tag::Int,production,caller)
+    _surface_type(m,tag)===:plane || return production
+    geometry=get(m.surface_geometry,tag,nothing)
+    geometry!==nothing && hasproperty(geometry,:occ) && return production
+    haskey(m.periodic,(2,tag)) && return production
+    mesh=production isa _ModelSurfaceProduction ? production.mesh : production
+    mesh isa Union{Mesh,MixedMesh} || return production
+    blocks=mesh isa Mesh ? (mesh.tris,) :
+        Tuple(block.nodes for block in mesh.blocks
+            if block isa ElementBlock && msh_dimension(block.msh)==2)
+    coords=mesh.coords
+    point(row)=(coords[1,row],coords[2,row],coords[3,row])
+    expected=get(m.meshing.reverse,(2,tag),false) ? -1.0 : 1.0
+    for cells in blocks,column in axes(cells,2)
+        a=point(cells[1,column]);b=point(cells[2,column]);c=point(cells[3,column])
+        winding=_model_orientation_cross(_model_orientation_sub(b,a),
+            _model_orientation_sub(c,a))
+        winding==(0.0,0.0,0.0) && continue
+        centroid=[(a[axis]+b[axis]+c[axis])/3 for axis in 1:3]
+        normal=model_normal(m,tag,model_parametrization(m,2,tag,centroid))
+        product=_model_orientation_dot(winding,(normal[1],normal[2],normal[3]))
+        product==0.0 && continue
+        (product>0.0)==(expected>0.0) && return production
+        _model_record_orientation_flip!(m,tag)
+        reversed=_reversed_surface_mesh(mesh,caller,tag)
+        production isa _ModelSurfaceProduction || return reversed
+        return _ModelSurfaceProduction(reversed,production.node_tags,
+            production.node_owners,production.node_parameters,
+            production.retained_nodes,production.node_high_water,
+            production.element_tags,production.element_high_water,
+            production.birth_rows,production.constructor_mesh,
+            production.source_node_updates,production.native_recombine_events,
+            production.curve_chains)
+    end
+    return production
 end
 
 struct _ModelSurfaceSource
@@ -1125,12 +1188,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
             mesh.tris[slot,1]=nodes[mod1(first_slot+slot-1,3)]
         end
     end
-    physical=Matrix{Float64}(undef,3,nnodes(mesh))
-    for row in axes(physical,2)
-        original=get(source.positions,product.node_tags[row],0)
-        physical[:,row].=original>0 ? source.world[original] :
-            _surface_metric_lift(frame,mesh.coords[1,row],mesh.coords[2,row])
-    end
+    physical=_gmsh_native_surface_world_rows(product,source,frame)
     if algorithm in (5,6)
         product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,frame,caller)
         mesh=product.mesh
@@ -1144,6 +1202,10 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
             product,physical=_gmsh_native_surface_bipartite(m,tag,product,physical,caller)
         elseif quad_input===nothing
             product=_gmsh_native_surface_recombine(m,tag,product,physical,protected,frame,caller)
+            # Recombination deletes and relocates rows (two-quad and diamond
+            # removal, RelocateVertices): the orientation and a periodic
+            # master's constructor below read the recombined product's rows.
+            physical=_gmsh_native_surface_world_rows(product,source,frame)
         elseif quad_input.admitted
             product,physical=_gmsh_native_surface_fullquad(m,tag,product,physical,protected,
                 frame,quad_input,caller;reverse_initial=trace===nothing)
@@ -1458,6 +1520,14 @@ function _model_periodic_surface_production(m::GeoModel,
     end
     mesh=length(blocks)==1 && only(blocks).msh==2 ?
         Mesh(coords;tris=only(blocks).nodes) : MixedMesh(coords,blocks)
+    # orientMeshGFace leaves a periodic slave's copied winding alone but still
+    # applies its Reverse constraint, after Mesh3D: record the flip so a Volume
+    # meshed in the same generate() sees the copy as made.
+    _model_clear_orientation_flip!(m,slave)
+    if get(m.meshing.reverse,(2,slave),false)
+        mesh=_reversed_surface_mesh(mesh,caller,slave)
+        _model_record_orientation_flip!(m,slave)
+    end
     diagnostic=_model_validate_surface(m,slave,mesh,owners)
     diagnostic.ok || throw(ArgumentError(
         "$caller: actual periodic Surface[$slave] mesh is invalid — " *

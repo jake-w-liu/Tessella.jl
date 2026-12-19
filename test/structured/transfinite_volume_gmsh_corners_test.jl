@@ -88,4 +88,60 @@ end
     @test lattice_tets(_LEFT_HANDED_GEO) == _GMSH_LEFT_HANDED_TETS
 end
 
+# Gmsh stores Reverse and Smoothing attributes on Curves and Surfaces only
+# (`setReverseMesh`, `setSmoothing`) and leaves every volume element
+# positive. `geo.mesh.set_reverse(3,…)` was stored and emitted all 48
+# tetrahedra of this transfinite cube inverted; Gmsh 4.15.2 gives 48
+# positive tetrahedra, the same with or without both calls.
+@testset "Volume Reverse and Smoothing attributes are Gmsh no-ops" begin
+    A = Tessella.API
+    function tetrahedra(attributes::Bool)
+        path = joinpath(mktempdir(), "cube.geo")
+        write(path, """
+            Point(1)={0,0,0}; Point(2)={1,0,0}; Point(3)={1,1,0}; Point(4)={0,1,0};
+            Point(5)={0,0,1}; Point(6)={1,0,1}; Point(7)={1,1,1}; Point(8)={0,1,1};
+            Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+            Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+            Line(9)={1,5}; Line(10)={2,6}; Line(11)={3,7}; Line(12)={4,8};
+            Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+            Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+            Curve Loop(3)={1,10,-5,-9}; Plane Surface(3)={3};
+            Curve Loop(4)={2,11,-6,-10}; Plane Surface(4)={4};
+            Curve Loop(5)={3,12,-7,-11}; Plane Surface(5)={5};
+            Curve Loop(6)={4,9,-8,-12}; Plane Surface(6)={6};
+            Surface Loop(1)={1,2,3,4,5,6}; Volume(1)={1};
+            Transfinite Curve{:} = 3;
+            Transfinite Surface{:};
+            Transfinite Volume{1} = {1,2,3,4,5,6,7,8};
+            """)
+        A.initialize()
+        try
+            A.option("General.Terminal", 0)
+            A.open(path)
+            if attributes
+                A.model.geo.mesh.set_reverse(3, 1, true)
+                A.model.geo.mesh.set_smoothing(3, 1, 3)
+                A.model.geo.synchronize()
+            end
+            A.mesh.generate(3)
+            tags, xyz, _ = A.mesh.get_nodes()
+            position = Dict(tag => (xyz[3i-2], xyz[3i-1], xyz[3i]) for (i, tag) in enumerate(tags))
+            _, _, nodes = A.mesh.get_elements(3, 1)
+            cells = reshape(only(nodes), 4, :)
+            volumes = map(eachcol(cells)) do cell
+                a, b, c, d = (position[node] for node in cell)
+                u = b .- a; v = c .- a; w = d .- a
+                u[1]*(v[2]*w[3]-v[3]*w[2]) - u[2]*(v[1]*w[3]-v[3]*w[1]) + u[3]*(v[1]*w[2]-v[2]*w[1])
+            end
+            return cells, volumes
+        finally
+            A.finalize()
+        end
+    end
+    plain, plain_volumes = tetrahedra(false)
+    attributed, attributed_volumes = tetrahedra(true)
+    @test size(plain, 2) == 48 && all(>(0), plain_volumes)
+    @test attributed == plain && all(>(0), attributed_volumes)
+end
+
 end # module

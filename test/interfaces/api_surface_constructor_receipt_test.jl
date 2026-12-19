@@ -136,4 +136,45 @@ end
     @test orphan_tags==UInt64[999]
 end
 
+# Rebinding an authority to a replaced mesh kept only the last receipt that
+# validated: each validation replaced the whole receipt table. A null edit of
+# one Point node (its own coordinates written back) then left five of a
+# recombined box's six Surfaces without receipts, and generate(3) threw
+# "hybrid boundary lacks its owned Surface constructor vector".
+@testset "rebinding an authority retains every receipt that still validates" begin
+    api=Tessella.API
+    function recombined_box()
+        api.initialize()
+        api.model.occ.add_box(0,0,0,1,1,1)
+        api.model.occ.synchronize()
+        api.option("Mesh.MeshSizeMax",0.3)
+        api.option("Mesh.RecombineAll",1)
+        api.mesh.generate(2)
+        return api.CURRENT[].meshing.mesh_authority
+    end
+    counts()=begin
+        types,tags,_=api.mesh.get_elements()
+        Dict(type=>length(cells) for (type,cells) in zip(types,tags))
+    end
+    try
+        authority=recombined_box()
+        owners=sort!(collect(keys(authority.surface_constructor_inputs)))
+        @test owners==[(2,Int32(surface)) for surface in 1:6]
+        rebound=M._model_mesh_rebind_authority(authority,authority.mesh)
+        @test sort!(collect(keys(rebound.surface_constructor_inputs)))==owners
+        @test all(owner->rebound.surface_constructor_inputs[owner]===
+            authority.surface_constructor_inputs[owner],owners)
+        api.mesh.generate(3)
+        expected=counts()
+        recombined_box()
+        node,coordinates,parameters=api.mesh.get_nodes(0,1)
+        api.mesh.set_node(only(node),coordinates,parameters)
+        @test sort!(collect(keys(api.CURRENT[].meshing.mesh_authority.surface_constructor_inputs)))==owners
+        api.mesh.generate(3)
+        @test counts()==expected
+    finally
+        api.finalize()
+    end
+end
+
 end
