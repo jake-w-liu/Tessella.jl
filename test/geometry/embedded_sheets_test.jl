@@ -166,12 +166,66 @@ end
     @test M.embed!(m,1,[2],2,1)==1
     @test_throws ArgumentError M.embed!(m,2,[1],3,7)      # unknown Volume
     @test_throws ArgumentError M.embed!(m,0,[9],2,1)      # unknown Point
-    @test_throws ArgumentError M.embed!(m,0,[5],2,1)      # duplicate
+    @test M.embed!(m,0,[5],2,1)==1                        # repeat: recorded once
+    @test M.embed!(m,1,[2,2],2,1)==1                      # repeat in one call
     @test_throws ArgumentError M.embed!(m,2,[1],2,1)      # dim !< target
     @test_throws ArgumentError M.embed!(m,1,[1],1,1)      # inDim must be 2|3
     @test get(m.embeds,(2,1),[])==[(0,5),(1,2)]
     M.remove_embedded!(m,[(2,1)],0)
     @test get(m.embeds,(2,1),[])==[(1,2)]
+end
+
+# Gmsh 4.15.2 accepts a repeated embedding, through the API and in `.geo`
+# (`Point{5} In Surface{1};` twice, or `Point{5,5}`): GFace keeps a set of
+# embedded points, and a repeated Curve or Volume member meshes exactly like
+# a single one (120 nodes / 218 triangles, 313 nodes / 955 tetrahedra for
+# the fixtures below in both cases). Tessella rejected the repeat; it now
+# records each embedded entity once.
+@testset "repeated embeddings are recorded once" begin
+    path=joinpath(mktempdir(),"embed_repeat.geo")
+    write(path,"""
+        Point(1)={0,0,0,0.2}; Point(2)={1,0,0,0.2}; Point(3)={1,1,0,0.2}; Point(4)={0,1,0,0.2};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Point(5)={0.5,0.5,0,0.05};
+        Point{5} In Surface{1};
+        Point{5} In Surface{1};
+        Point{5,5} In Surface{1};
+        """)
+    built=Tessella.execute_geo(path;mesh_dim=2)
+    @test built.msg_error_count==0
+    @test built.model.embeds[(2,1)]==[(0,5)]
+    @test Tessella.validate(built.mesh).ok
+    single=replace(read(path,String),"Point{5} In Surface{1};\n"=>"",
+                   "Point{5,5} In Surface{1};"=>"Point{5} In Surface{1};")
+    write(path,single)
+    once=Tessella.execute_geo(path;mesh_dim=2)
+    @test once.model.embeds[(2,1)]==[(0,5)]
+    @test size(once.mesh.coords)==size(built.mesh.coords)
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        g=A.model.geo
+        corners=[g.add_point(x,y,0,0.2) for (x,y) in ((0,0),(1,0),(1,1),(0,1))]
+        lines=[g.add_line(corners[i],corners[mod1(i+1,4)]) for i in 1:4]
+        face=g.add_plane_surface([g.add_curve_loop(lines)])
+        point=g.add_point(0.5,0.5,0,0.05)
+        a=g.add_point(0.2,0.2,0,0.05);b=g.add_point(0.3,0.7,0,0.05)
+        chord=g.add_line(a,b)
+        g.synchronize()
+        A.mesh.embed(0,[point,point],2,face)
+        A.mesh.embed(0,[point],2,face)
+        A.mesh.embed(1,[chord],2,face)
+        A.mesh.embed(1,[chord],2,face)
+        @test A.mesh.get_embedded(2,face)==[(0,point),(1,chord)]
+        A.mesh.generate(2)
+        @test Tessella.validate(A.mesh.get()).ok
+        # An unknown member still adds nothing.
+        @test_throws ArgumentError A.mesh.embed(0,[a,999],2,face)
+        @test A.mesh.get_embedded(2,face)==[(0,point),(1,chord)]
+    finally
+        A.finalize()
+    end
 end
 
 # `embed!` accepts a discrete parent (a Surface read from a mesh file), but

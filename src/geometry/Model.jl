@@ -2239,8 +2239,10 @@ end
     embed!(model, dim, tags, target_dim, target_tag) -> target_tag
 
 Embed existing points or curves in a surface, or existing points, curves, or
-surfaces in a volume. The operation is atomic: invalid or duplicate entries do
-not add a partial embedding.
+surfaces in a volume. The operation is atomic: an invalid entry adds no
+embedding. An entity repeated in `tags`, or already embedded in the target, is
+recorded once — Gmsh 4.15.2 accepts such repeats through `mesh.embed` and the
+`.geo` `In Surface`/`In Volume` statements, and a repeat changes no mesh.
 """
 function embed!(m::GeoModel, dim, tags, target_dim, target_tag)
     caller="embed!"
@@ -2258,9 +2260,6 @@ function embed!(m::GeoModel, dim, tags, target_dim, target_tag)
         haskey(m.volumes,tt) || discrete || throw(ArgumentError("$caller: unknown Volume[$tt]"))
     end
     ents=Int[_tag(raw,caller,d) for raw in tags]
-    length(unique(ents))==length(ents) || throw(ArgumentError(
-        "$caller: embedding contains duplicate entity tags"))
-    existing=get(m.embeds,(td,tt),NTuple{2,Int}[])
     for ent in ents
         known=discrete && haskey(m.discrete,(d,ent))
         if d==0
@@ -2270,11 +2269,18 @@ function embed!(m::GeoModel, dim, tags, target_dim, target_tag)
         else
             haskey(m.surfaces,ent) || known || throw(ArgumentError("$caller: unknown Surface[$ent]"))
         end
-        (d,ent) in existing && throw(ArgumentError(
-            "$caller: entity ($d,$ent) already embedded in ($td,$tt)"))
     end
-    isempty(ents) || append!(get!(Vector{NTuple{2,Int}},m.embeds,(td,tt)),
-                             ((d,ent) for ent in ents))
+    # Upstream `GFace::addEmbeddedVertex` inserts into a set; its Curve and
+    # Volume members are vectors whose repeats mesh like one entry. A repeat
+    # is not a second constraint, so each entity enters once, in first-seen
+    # order.
+    recorded=Set{NTuple{2,Int}}(get(m.embeds,(td,tt),NTuple{2,Int}[]))
+    added=NTuple{2,Int}[]
+    for ent in ents
+        (d,ent) in recorded && continue
+        push!(recorded,(d,ent));push!(added,(d,ent))
+    end
+    isempty(added) || append!(get!(Vector{NTuple{2,Int}},m.embeds,(td,tt)),added)
     return tt
 end
 

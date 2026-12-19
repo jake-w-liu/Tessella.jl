@@ -192,9 +192,13 @@ end
     @test_throws ArgumentError embed!(embedded,0,[10,99],3,1)
     @test !haskey(embedded.embeds,(3,1))
     @test embed!(embedded,0,[10],3,1)==1
+    # A repeated member, in one call or across calls, embeds once (Gmsh
+    # 4.15.2 accepts the repeat and meshes it like a single embedding).
+    @test embed!(embedded,0,[11,11],3,1)==1
+    @test embed!(embedded,0,[10],3,1)==1
+    @test embedded.embeds[(3,1)]==[(0,10),(0,11)]
     embedded_before=copy(embedded.embeds[(3,1)])
-    @test_throws ArgumentError embed!(embedded,0,[11,11],3,1)
-    @test_throws ArgumentError embed!(embedded,0,[10],3,1)
+    @test_throws ArgumentError embed!(embedded,0,[10,99],3,1)
     @test embedded.embeds[(3,1)]==embedded_before
 
     physical=GeoModel()
