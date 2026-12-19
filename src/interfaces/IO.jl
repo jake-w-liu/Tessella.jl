@@ -23,6 +23,7 @@ background-field graph.
 module IO
 
 using ..MeshTypes: Mesh, nnodes, nsegs, ntris, ntets, node, validate
+import ..Elements
 using ..Elements: NodeParameter, NodeParameterColumn
 using ..Elements: MSH_PHYSICAL_NAME_MAX_BYTES, _copy_physical_names, MixedMesh,
                   MixedEntityData, ElementBlock, SpecialElementBlock, msh_spec,
@@ -960,11 +961,18 @@ function _write_msh_v2(io, m::Mesh, physical_names, gmsh_compatible::Bool,
     println(io, "\$MeshFormat"); println(io, "2.2 0 8"); println(io, "\$EndMeshFormat")
     _write_physical_names(io, physical_names, gmsh_compatible)
     # nodes
+    # Records go through the writer's byte buffer (`Elements._AsciiOut`):
+    # the same text as `@printf`, without a String per record.
     println(io, "\$Nodes"); println(io, nnodes(m))
+    out = Elements._AsciiOut(io)
     @inbounds for i in 1:nnodes(m)
-        p = node(m, i)
-        @printf(io, "%d %.17g %.17g %.17g\n", i, p[1], p[2], p[3])
+        Elements._aint!(out, i)
+        for k in 1:3
+            Elements._aput!(out, ' '); Elements._afloat!(out, m.coords[k, i])
+        end
+        Elements._aput!(out, '\n')
     end
+    Elements._aflush!(out)
     println(io, "\$EndNodes")
     # elements — point cells first, matching upstream's per-vertex emission
     nel = length(point_elements) + nsegs(m) + ntris(m) + ntets(m)
@@ -972,22 +980,36 @@ function _write_msh_v2(io, m::Mesh, physical_names, gmsh_compatible::Bool,
     eid = 0
     @inbounds for (node, physical, elementary) in point_elements
         eid += 1
-        @printf(io, "%d %d 2 %d %d %d\n", eid, MSH_POINT, physical,
-                elementary, node)
+        _ascii_v2_record!(out, eid, MSH_POINT, physical, elementary, (node,))
     end
     @inbounds for t in 1:nsegs(m)
         eid += 1; tag = m.seg_tag[t]
-        @printf(io, "%d %d 2 %d %d %d %d\n", eid, MSH_LINE, tag, tag, m.segs[1,t], m.segs[2,t])
+        _ascii_v2_record!(out, eid, MSH_LINE, tag, tag, (m.segs[1,t], m.segs[2,t]))
     end
     @inbounds for t in 1:ntris(m)
         eid += 1; tag = m.tri_tag[t]
-        @printf(io, "%d %d 2 %d %d %d %d %d\n", eid, MSH_TRI, tag, tag, m.tris[1,t], m.tris[2,t], m.tris[3,t])
+        _ascii_v2_record!(out, eid, MSH_TRI, tag, tag, (m.tris[1,t], m.tris[2,t], m.tris[3,t]))
     end
     @inbounds for t in 1:ntets(m)
         eid += 1; tag = m.tet_tag[t]
-        @printf(io, "%d %d 2 %d %d %d %d %d %d\n", eid, MSH_TET, tag, tag, m.tets[1,t], m.tets[2,t], m.tets[3,t], m.tets[4,t])
+        _ascii_v2_record!(out, eid, MSH_TET, tag, tag,
+            (m.tets[1,t], m.tets[2,t], m.tets[3,t], m.tets[4,t]))
     end
+    Elements._aflush!(out)
     println(io, "\$EndElements")
+end
+
+# `"%d %d 2 %d %d" * " %d"^n * "\n"`
+@inline function _ascii_v2_record!(out, eid, etype, physical, elementary, nodes)
+    Elements._aint!(out, eid); Elements._aput!(out, ' ')
+    Elements._aint!(out, etype); Elements._aput!(out, ' '); Elements._aput!(out, '2')
+    Elements._aput!(out, ' '); Elements._aint!(out, physical)
+    Elements._aput!(out, ' '); Elements._aint!(out, elementary)
+    for node in nodes
+        Elements._aput!(out, ' '); Elements._aint!(out, node)
+    end
+    Elements._aput!(out, '\n')
+    return nothing
 end
 
 function _write_msh_v4(io, m::Mesh, physical_names, gmsh_compatible::Bool)
@@ -1020,10 +1042,18 @@ function _write_msh_v4(io, m::Mesh, physical_names, gmsh_compatible::Bool)
     println(io, nnodes(m)==0 ? 0 : 1, " ", nnodes(m), " ", nnodes(m) == 0 ? 0 : 1, " ", nnodes(m))
     if nnodes(m)>0
         println(io, node_dim, " ", node_entity, " ", 0, " ", nnodes(m))
-        @inbounds for i in 1:nnodes(m); println(io, i); end
+        out = Elements._AsciiOut(io)
         @inbounds for i in 1:nnodes(m)
-            p = node(m, i); @printf(io, "%.17g %.17g %.17g\n", p[1], p[2], p[3])
+            Elements._aint!(out, i); Elements._aput!(out, '\n')
         end
+        @inbounds for i in 1:nnodes(m)
+            for k in 1:3
+                k > 1 && Elements._aput!(out, ' ')
+                Elements._afloat!(out, m.coords[k, i])
+            end
+            Elements._aput!(out, '\n')
+        end
+        Elements._aflush!(out)
     end
     println(io, "\$EndNodes")
 
@@ -1545,18 +1575,23 @@ function _all_node_bounds(m::Mesh)
 end
 
 function _write_elem_blocks_v4(io, cells::Matrix{Int32}, blocks, dim::Int, etype::Int, eid)
+    out = Elements._AsciiOut(io)
     for (_, entity, cols) in blocks
-        println(io, dim, " ", entity, " ", etype, " ", length(cols))
+        Elements._aint!(out, dim); Elements._aput!(out, ' ')
+        Elements._aint!(out, entity); Elements._aput!(out, ' ')
+        Elements._aint!(out, etype); Elements._aput!(out, ' ')
+        Elements._aint!(out, length(cols)); Elements._aput!(out, '\n')
         k = size(cells, 1)
         @inbounds for j in cols
             eid[] += 1
-            print(io, eid[])
+            Elements._aint!(out, eid[])
             for i in 1:k
-                print(io, " ", cells[i, j])
+                Elements._aput!(out, ' '); Elements._aint!(out, cells[i, j])
             end
-            println(io)
+            Elements._aput!(out, '\n')
         end
     end
+    Elements._aflush!(out)
 end
 
 # ════════════════════════════════════════════════════════════════════════════════
