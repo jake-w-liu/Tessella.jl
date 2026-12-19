@@ -1707,4 +1707,43 @@ end
         G.finalize()
     end
 end
+
+# Projections serialize each periodic slave entity's stored master. The merged
+# surface projection appended every part's own links next to its own and
+# resolved the masters of the surface-induced pairs through a spanning
+# forest: a 2x2 tiling made periodic by three Surface relations threw
+# "duplicate periodic slave entity (0, 2)". Masters are Gmsh 4.15.2's
+# (getPeriodic after generate(2)).
+@testset "merged projection serializes the stored periodic masters once" begin
+    grid="""
+        Point(1)={0,0,0,0.25}; Point(2)={1,0,0,0.25}; Point(3)={2,0,0,0.25};
+        Point(4)={0,1,0,0.25}; Point(5)={1,1,0,0.25}; Point(6)={2,1,0,0.25};
+        Point(7)={0,2,0,0.25}; Point(8)={1,2,0,0.25}; Point(9)={2,2,0,0.25};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={4,5}; Line(4)={5,6}; Line(5)={7,8}; Line(6)={8,9};
+        Line(7)={1,4}; Line(8)={4,7}; Line(9)={2,5}; Line(10)={5,8}; Line(11)={3,6}; Line(12)={6,9};
+        Curve Loop(1)={1,9,-3,-7}; Plane Surface(1)={1};
+        Curve Loop(2)={2,11,-4,-9}; Plane Surface(2)={2};
+        Curve Loop(3)={3,10,-5,-8}; Plane Surface(3)={3};
+        Curve Loop(4)={4,12,-6,-10}; Plane Surface(4)={4};
+        Periodic Surface {2} = {1} Translate {1,0,0};
+        Periodic Surface {3} = {1} Translate {0,1,0};
+        Periodic Surface {4} = {1} Translate {1,1,0};
+        """
+    model=_execute_geo_source(grid).model
+    mixed=model_to_mixed(model,[(t,mesh_model_surface(model,t)) for t in 1:4])
+    masters(mesh,d)=sort!([(Int(l.slave_entity),Int(l.master_entity))
+                           for l in mesh.periodic_links if l.dim==d])
+    @test masters(mixed,0)==[(2,1),(3,2),(4,1),(5,1),(6,2),(7,4),(8,4),(9,5)]
+    @test masters(mixed,1)==[(2,1),(3,1),(4,1),(5,3),(6,3),(8,7),(9,7),
+                             (10,7),(11,9),(12,9)]
+    @test masters(mixed,2)==[(2,1),(3,1),(4,1)]
+    # Every node pair is the link's translation of its master.
+    for link in mixed.periodic_links
+        @test !isempty(link.slave_nodes)
+        a=link.affine
+        for (s,q) in zip(link.slave_nodes,link.master_nodes)
+            @test mixed.coords[:,s]≈mixed.coords[:,q].+[a[4],a[8],a[12]] atol=1e-9
+        end
+    end
+end
 end

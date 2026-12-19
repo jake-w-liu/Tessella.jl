@@ -4950,6 +4950,17 @@ end
 # actual-product link assembly alike.
 function _model_periodic_endpoint_forest(m::GeoModel,constraints,
                                          caller::AbstractString)
+    parents=Dict{Int,Tuple{Int,Union{Nothing,NTuple{16,Float64}}}}()
+    for (point,(master,constraint)) in _model_periodic_endpoint_relations(m,constraints)
+        parents[point]=(master,constraint.affine)
+    end
+    return parents
+end
+
+# The relation behind each vertex master of `_model_periodic_endpoint_forest`:
+# `slave point => (master point, constraint)` — the last relation installed
+# on the vertex, whose transform and tolerance its dim-0 record carries.
+function _model_periodic_endpoint_relations(m::GeoModel,constraints)
     relations=ModelPeriodicConstraint[]
     for constraint in constraints
         constraint.dim==1 && push!(relations,constraint)
@@ -4957,7 +4968,7 @@ function _model_periodic_endpoint_forest(m::GeoModel,constraints,
     sort!(relations;alg=MergeSort,
           by=constraint->get(m.periodic_order,
                              (1,Int(constraint.slave_entity)),0))
-    parents=Dict{Int,Tuple{Int,Union{Nothing,NTuple{16,Float64}}}}()
+    producers=Dict{Int,Tuple{Int,ModelPeriodicConstraint}}()
     for constraint in relations
         slave_start,slave_stop=m.curves[Int(constraint.slave_entity)]
         master_start,master_stop=m.curves[Int(constraint.master_entity)]
@@ -4965,11 +4976,11 @@ function _model_periodic_endpoint_forest(m::GeoModel,constraints,
             ((slave_start,master_stop),(slave_stop,master_start)) :
             ((slave_start,master_start),(slave_stop,master_stop))
         for (slave_point,master_point) in endpoint_pairs
-            parents[slave_point]=(master_point,constraint.affine)
+            producers[slave_point]=(master_point,constraint)
         end
     end
-    filter!(entry->first(entry)!=first(last(entry)),parents)
-    return parents
+    filter!(entry->first(entry)!=first(last(entry)),producers)
+    return producers
 end
 
 # Vertex periodicity is never a stored constraint: upstream sets each
@@ -5516,11 +5527,14 @@ coordinates, and cells shared by two projected surfaces are emitted once,
 matching the single record per entity upstream writes.
 
 Periodic surface relations whose slave and master surfaces are both projected
-emit their dim-2 node map plus the induced boundary point and curve links;
-explicit periodic curve relations spanning two projected surfaces emit their
-link here as well. A periodic relation whose far endpoint does not belong to
-any projected surface is rejected like the single-entity projection, and a
-surface relation covering only one projected surface fails.
+emit their dim-2 node map. Every stored periodic curve relation between
+projected curves — declared or induced by a surface relation, within one
+surface or across two — emits its curve link once, and each periodic vertex
+the master of the relation installed last on it, as Gmsh's
+`GEdge::setMeshMaster` assigns vertex masters. A periodic relation whose far
+endpoint does not belong to any projected surface is rejected like the
+single-entity projection, and a surface relation covering only one projected
+surface fails.
 """
 function model_to_mixed(m::GeoModel,parts::AbstractVector)
     caller="model_to_mixed"
@@ -5569,16 +5583,14 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
             "entity among the projected surfaces"))
         slave_present && push!(surface_constraints,constraint)
     end
-    cross_curve_constraints=ModelPeriodicConstraint[]
+    # Every stored curve relation between projected curves, within one
+    # surface or across two, serializes once at the merged level below.
+    curve_relations=ModelPeriodicConstraint[]
     for constraint in all_constraints
         constraint.dim==1 || continue
-        slave_surfaces=get(
-            curve_surfaces,Int(constraint.slave_entity),Set{Int}())
-        master_surfaces=get(
-            curve_surfaces,Int(constraint.master_entity),Set{Int}())
-        isempty(intersect(slave_surfaces,master_surfaces)) || continue
-        isempty(slave_surfaces) || isempty(master_surfaces) || push!(
-            cross_curve_constraints,constraint)
+        Int(constraint.slave_entity) in included_curves &&
+            Int(constraint.master_entity) in included_curves &&
+            push!(curve_relations,constraint)
     end
 
     # Nodes shared across surfaces are bitwise-identical (the surface mesher
@@ -5706,16 +5718,12 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
             value===nothing && continue
             node_parametric[Int(remap[column])]=value
         end
-        for link in sub.periodic_links
-            push!(links,MixedPeriodicLink(
-                link.dim,link.slave_entity,link.master_entity,
-                Int32[remap[Int(node)] for node in link.slave_nodes],
-                Int32[remap[Int(node)] for node in link.master_nodes];
-                affine=link.affine))
-        end
     end
 
-    if !isempty(surface_constraints) || !isempty(cross_curve_constraints)
+    # The parts' own periodic links are not merged: a vertex shared by two
+    # parts takes one master (the relation installed last on it), and each
+    # relation serializes once, so every link is emitted here.
+    if !isempty(surface_constraints) || !isempty(curve_relations)
         # Each part's dim-2 cells in merged node numbering — the triangles of
         # a simplex part, the triangle and quadrangle blocks of a recombined
         # one — for the surface maps; the merged carrier holds coordinates.
@@ -5751,7 +5759,7 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
         merged_mesh=Mesh(merged_coords)
         tolerance=max(1e-12,maximum(
             (constraint.atol for constraint in Iterators.flatten(
-                (surface_constraints,cross_curve_constraints))),init=0.0))
+                (surface_constraints,curve_relations))),init=0.0))
         point_nodes=Dict{Int,Int32}()
         curve_entries=Dict{Int,Vector{Tuple{Float64,Int}}}()
         # Classification runs on each part's own mesh — identical inputs to the
@@ -5796,7 +5804,7 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
         end
         append!(links,_model_projection_periodic_surface_links(
             m,merged_mesh,surface_constraints,point_nodes,curve_entries,
-            surface_nodes,caller;curve_constraints=cross_curve_constraints,
+            surface_nodes,caller;curves=included_curves,
             surface_cells=surface_cells))
     end
 
@@ -7476,108 +7484,6 @@ function _model_projection_validate_nested_surface(
     return nothing
 end
 
-function _model_periodic_surface_boundary_maps(
-    m::GeoModel,constraint::ModelPeriodicConstraint,caller::AbstractString)
-    slave=Int(constraint.slave_entity)
-    master=Int(constraint.master_entity)
-    # The declaration-time resolver already applied `GFace::setMeshMaster`'s
-    # correspondence rules (boundary and embedded edges alike); reuse it so
-    # projection sees the same induced pairs the declaration validated.
-    point_map,pairs,_=_model_periodic_surface_edge_map(
-        m,slave,master,constraint.affine,constraint.atol,caller)
-    curve_map=Dict{Int,Int}(master_curve=>slave_curve
-                          for (slave_curve,master_curve) in pairs)
-    # Upstream's dim-0 records exist only for vertices that are endpoints of
-    # a resolved curve — `GEdge::setMeshMaster` sets vertex masters there.
-    # Standalone embedded points enter `point_map` for the correspondence
-    # check but carry no vertex master, so they emit no point link.
-    endpoints=Set{Int}()
-    for (slave_curve,_) in pairs
-        union!(endpoints,m.curves[slave_curve])
-    end
-    point_map=Dict{Int,Int}(master_point=>slave_point
-        for (master_point,slave_point) in point_map
-        if slave_point in endpoints)
-    return point_map,curve_map
-end
-
-function _model_periodic_add_relation!(
-    relations::Dict{Tuple{Int,Int},
-                    Tuple{Union{Nothing,NTuple{16,Float64}},Float64}},
-    slave::Int,master::Int,constraint::ModelPeriodicConstraint,
-    caller::AbstractString,label::AbstractString)
-    key=(slave,master)
-    existing=get(relations,key,nothing)
-    if existing===nothing
-        relations[key]=(constraint.affine,constraint.atol)
-    else
-        existing[1]==constraint.affine || throw(ArgumentError(
-            "$caller: periodic $label[$slave]/$label[$master] is induced " *
-            "by inconsistent surface transforms"))
-        relations[key]=(existing[1],min(existing[2],constraint.atol))
-    end
-    return nothing
-end
-
-function _model_periodic_spanning_relations(
-    relations::Dict{Tuple{Int,Int},
-                    Tuple{Union{Nothing,NTuple{16,Float64}},Float64}})
-    outgoing=Dict{Int,
-                  Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}},Float64}}}()
-    candidates=Dict{Int,
-                    Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}},
-                                 Float64}}}()
-    indegree=Dict{Int,Int}()
-    entities=Set{Int}()
-    for ((slave,master),(affine,atol)) in relations
-        push!(get!(Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}},Float64}},
-                   outgoing,master),(slave,affine,atol))
-        push!(get!(Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}},
-                                 Float64}},
-                   candidates,slave),(master,affine,atol))
-        indegree[slave]=get(indegree,slave,0)+1
-        get!(indegree,master,0)
-        push!(entities,slave,master)
-    end
-    for edges in values(outgoing)
-        sort!(edges;by=edge->(edge[1],edge[2],edge[3]))
-    end
-    for edges in values(candidates)
-        sort!(edges;by=edge->(edge[1],edge[2]===nothing ? () : edge[2],edge[3]))
-    end
-    roots=sort!(Int[entity for entity in entities
-                    if get(indegree,entity,0)==0])
-    append!(roots,sort!(collect(setdiff(entities,Set(roots)))))
-    visited=Set{Int}()
-    parents=Dict{Int,Tuple{Int,Union{Nothing,NTuple{16,Float64}},Float64}}()
-    for root in roots
-        root in visited && continue
-        push!(visited,root)
-        queue=Int[root];head=1
-        while head<=length(queue)
-            master=queue[head];head+=1
-            for (slave,affine,atol) in get(
-                    outgoing,master,
-                    Tuple{Int,Union{Nothing,NTuple{16,Float64}},Float64}[])
-                slave in visited && continue
-                push!(visited,slave)
-                parents[slave]=(master,affine,atol)
-                push!(queue,slave)
-            end
-        end
-    end
-    visited==entities || throw(ErrorException(
-        "internal periodic entity traversal was incomplete"))
-    # A relation cycle leaves its lowest-tag member parentless — it entered as
-    # a fallback root, so the closing edge never fired. Upstream stores one
-    # master per entity and emits it, so emit the stored pair.
-    for slave in sort!(collect(keys(candidates)))
-        haskey(parents,slave) && continue
-        parents[slave]=first(candidates[slave])
-    end
-    return parents
-end
-
 function _model_periodic_curve_entry_mapping(
     m::GeoModel,mesh,slave::Int,master::Int,affine,atol::Float64,
     slave_entries,master_entries,caller::AbstractString;
@@ -7667,97 +7573,64 @@ end
 function _model_projection_periodic_surface_links(
     m::GeoModel,mesh,constraints,point_nodes,curve_entries,
     surface_nodes,caller::AbstractString;
-    curve_constraints=ModelPeriodicConstraint[],
+    curves=Set{Int}(keys(curve_entries)),
     surface_cells::Union{Nothing,Dict{Int,_ModelProjectionSurfaceCells}}=nothing)
-    point_relations=Dict{Tuple{Int,Int},
-        Tuple{Union{Nothing,NTuple{16,Float64}},Float64}}()
-    curve_relations=Dict{Tuple{Int,Int},
-        Tuple{Union{Nothing,NTuple{16,Float64}},Float64}}()
-    for constraint in constraints
-        point_map,curve_map=
-            _model_periodic_surface_boundary_maps(m,constraint,caller)
-        for (master,slave) in point_map
-            _model_periodic_add_relation!(
-                point_relations,slave,master,constraint,caller,"Point")
-        end
-        for (master,slave) in curve_map
-            _model_periodic_add_relation!(
-                curve_relations,slave,master,constraint,caller,"Curve")
-        end
+    # Upstream serializes each slave GEdge's master — the relation its last
+    # `GEdge::setMeshMaster` call installed, declared or induced inside
+    # `GFace::setMeshMaster`, which is the stored dim-1 relation — and each
+    # GVertex's master, set by those same calls (last wins,
+    # `_model_periodic_endpoint_relations`). Emit both for the relations
+    # between curves of this projection, one record per slave entity as MSH
+    # requires; the surface pairs below only add their dim-2 maps.
+    relations=ModelPeriodicConstraint[]
+    for constraint in _model_all_periodic_constraints(m)
+        constraint.dim==1 || continue
+        Int(constraint.slave_entity) in curves &&
+            Int(constraint.master_entity) in curves || continue
+        push!(relations,constraint)
     end
-    # Explicit curve relations spanning projected surfaces fold into the same
-    # spanning forests: endpoint vertices join the dim-0 relations like the
-    # per-surface path, and the curve pair joins the dim-1 relations — where a
-    # surface-induced pair already registered, consistency is enforced by
-    # `_model_periodic_add_relation!`.
-    for constraint in curve_constraints
-        slave=Int(constraint.slave_entity);master=Int(constraint.master_entity)
-        _model_periodic_add_relation!(
-            curve_relations,slave,master,constraint,caller,"Curve")
-        slave_start,slave_stop=m.curves[slave]
-        master_start,master_stop=m.curves[master]
-        endpoint_pairs=constraint.reversed ?
-            ((slave_stop,master_start),(slave_start,master_stop)) :
-            ((slave_start,master_start),(slave_stop,master_stop))
-        for (slave_point,master_point) in endpoint_pairs
-            _model_periodic_add_relation!(
-                point_relations,slave_point,master_point,constraint,
-                caller,"Point")
-        end
-    end
-
+    sort!(relations;by=constraint->Int(constraint.slave_entity))
     links=MixedPeriodicLink[]
-    point_parents=_model_periodic_spanning_relations(point_relations)
-    for slave in sort!(collect(keys(point_parents)))
-        master,affine,atol=point_parents[slave]
+    endpoints=_model_periodic_endpoint_relations(m,relations)
+    for slave in sort!(collect(keys(endpoints)))
+        master,relation=endpoints[slave]
         haskey(point_nodes,slave) && haskey(point_nodes,master) ||
             throw(ErrorException(
                 "$caller: periodic point entity is absent from projection"))
         constraint=ModelPeriodicConstraint(
-            0,Int32(slave),Int32(master),affine,false,atol)
+            0,Int32(slave),Int32(master),relation.affine,false,relation.atol)
         mapping=(master_entity=master,
                  slave_nodes=Int32[point_nodes[slave]],
-                 master_nodes=Int32[point_nodes[master]],affine=affine)
+                 master_nodes=Int32[point_nodes[master]],affine=relation.affine)
         _model_mapping_matches(m,mesh,constraint,mapping,caller;exact=false)
         push!(links,MixedPeriodicLink(
             0,slave,master,mapping.slave_nodes,mapping.master_nodes;
-            affine=affine))
+            affine=relation.affine))
     end
-    curve_parents=_model_periodic_spanning_relations(curve_relations)
-    explicit_curve_slaves=Set(
-        Int(constraint.slave_entity) for constraint in curve_constraints)
     # A relation cycle's members can legitimately be absent from the mesh —
     # upstream's deferred copy starves them and still serializes the link with
     # an empty node list.
     starved_curves=_model_periodic_starved(
         Iterators.filter(
             constraint->constraint.dim==1,_model_all_periodic_constraints(m)))
-    for slave in sort!(collect(keys(curve_parents)))
-        master,affine,atol=curve_parents[slave]
+    for relation in relations
+        slave=Int(relation.slave_entity);master=Int(relation.master_entity)
         if !(haskey(curve_entries,slave) && haskey(curve_entries,master))
             slave in starved_curves || throw(ErrorException(
                 "$caller: periodic curve entity is absent from projection"))
             push!(links,MixedPeriodicLink(
-                1,slave,master,Int32[],Int32[];affine=affine))
+                1,slave,master,Int32[],Int32[];affine=relation.affine))
             continue
         end
-        # An explicit relation already induced by a surface constraint emits
-        # one link through the induced mapping; `reversed` only applies to a
-        # transform-free pair that was never surface-induced.
-        explicit=slave in explicit_curve_slaves
-        reversed=explicit && any(
-            constraint->Int(constraint.slave_entity)==slave &&
-                           Int(constraint.master_entity)==master &&
-                           constraint.affine===nothing &&
-                           constraint.reversed,
-            curve_constraints)
+        # `reversed` orders a transform-free pair's parameters; a transform
+        # pairs the nodes geometrically.
         mapping=_model_periodic_curve_entry_mapping(
-            m,mesh,slave,master,affine,atol,
+            m,mesh,slave,master,relation.affine,relation.atol,
             curve_entries[slave],curve_entries[master],caller;
-            reversed=reversed)
+            reversed=relation.affine===nothing && relation.reversed)
         push!(links,MixedPeriodicLink(
             1,slave,master,mapping.slave_nodes,mapping.master_nodes;
-            affine=affine))
+            affine=relation.affine))
     end
     for constraint in constraints
         slave=Int(constraint.slave_entity)
