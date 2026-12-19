@@ -391,6 +391,90 @@ end
     end
 end
 
+# The pin of a dielectric-loaded coax bend: a quarter torus (R = 4 mm,
+# tube 1.52 mm) inside the 3.51 mm fill cylinders. Its traced sections
+# refine slowly where the contour turns sharply; a pass limit stopped the
+# fit short of 1e-7 of the face extent ("tensor×analytic section trace did
+# not converge") or left a 4e-9 m³ piece unsplit. Gmsh 4.15.2 volumes.
+const COAX_BEND_FRAGMENT="""
+SetFactory("OpenCASCADE");
+sm_c1_vertical = newv; Cylinder(sm_c1_vertical) = {0, 0, 0, 0, 0, 0.01448, 0.0015200000000000001};
+sm_c_bend_torus = newv; Torus(sm_c_bend_torus) = {0, 0.0040000000000000001, 0.01448, 0.0040000000000000001, 0.0015200000000000001, 1.5707963267948966};
+Rotate { {0, 1, 0}, {0, 0.0040000000000000001, 0.01448}, 1.5707963267948966 } { Volume{sm_c_bend_torus}; }
+Rotate { {1, 0, 0}, {0, 0.0040000000000000001, 0.01448}, 3.1415926535897931 } { Volume{sm_c_bend_torus}; }
+sm_c2_horizontal = newv; Cylinder(sm_c2_horizontal) = {0, 0.0040000000000000001, 0.01848, 0, 0.0043600000000000002, 0, 0.0015200000000000001};
+sm_c3_thick = newv; Cylinder(sm_c3_thick) = {0, 0.0083599999999999994, 0.01848, 0, 0.012999999999999999, 0, 0.0022499999999999998};
+Rotate { {0, 0.99999999999999989, 0}, {0, 0.021360000000000001, 0.01848}, 1.5707963267948966 } { Volume{sm_c3_thick}; }
+sm_f_male = newv; Cylinder(sm_f_male) = {0, 0, 0, 0, 0, 0.023480000000000001, 0.0035100000000000001};
+sm_f_fbend = newv; Cylinder(sm_f_fbend) = {0, -0.0040000000000000001, 0.01848, 0, 0.012359999999999999, 0, 0.0035100000000000001};
+sm_f_female = newv; Cylinder(sm_f_female) = {0, 0.0083599999999999994, 0.01848, 0, 0.012999999999999999, 0, 0.00511};
+Rotate { {0, 0.99999999999999989, 0}, {0, 0.021360000000000001, 0.01848}, 1.5707963267948966 } { Volume{sm_f_female}; }
+sm_shield = newv; Box(sm_shield) = {-0.0064999999999999997, -0.0060000000000000001, 0, 0.012999999999999999, 0.027359999999999999, 0.024};
+sm_tv1_out = newv; Cylinder(sm_tv1_out) = {0, 0, 0.0045999999999999999, 0, 0, 0.0027599999999999999, 0.00511};
+sm_tv1_in = newv; Cylinder(sm_tv1_in) = {0, 0, 0.0045999999999999999, 0, 0, 0.0027599999999999999, 0.0015200000000000001};
+sm_rv_out = newv; Cylinder(sm_rv_out) = {0, 0, 0.0073600000000000002, 0, 0, 0.0023600000000000001, 0.00511};
+sm_rv_in = newv; Cylinder(sm_rv_in) = {0, 0, 0.0073600000000000002, 0, 0, 0.0023600000000000001, 0.0035100000000000001};
+sm_tvr_out = newv; Cylinder(sm_tvr_out) = {0, 0, 0.0073600000000000002, 0, 0, 0.0023600000000000001, 0.0035100000000000001};
+sm_tvr_in = newv; Cylinder(sm_tvr_in) = {0, 0, 0.0073600000000000002, 0, 0, 0.0023600000000000001, 0.0015200000000000001};
+sm_tv2_out = newv; Cylinder(sm_tv2_out) = {0, 0, 0.0097199999999999995, 0, 0, 0.0027599999999999999, 0.00511};
+sm_tv2_in = newv; Cylinder(sm_tv2_in) = {0, 0, 0.0097199999999999995, 0, 0, 0.0027599999999999999, 0.0015200000000000001};
+sm_th_out = newv; Cylinder(sm_th_out) = {0, 0.0060000000000000001, 0.01848, 0, 0.0023600000000000001, 0, 0.00511};
+sm_th_in = newv; Cylinder(sm_th_in) = {0, 0.0060000000000000001, 0.01848, 0, 0.0023600000000000001, 0, 0.0015200000000000001};
+sm_c_pin[] = BooleanUnion{ Volume{sm_c1_vertical}; Delete; }{ Volume{sm_c_bend_torus, sm_c2_horizontal}; Delete; };
+sm_center_conductor[] = BooleanUnion{ Volume{sm_c_pin[]}; Delete; }{ Volume{sm_c3_thick}; Delete; };
+sm_fill[] = BooleanUnion{ Volume{sm_f_male}; Delete; }{ Volume{sm_f_fbend, sm_f_female}; Delete; };
+sm_teflon_v1[] = BooleanDifference{ Volume{sm_tv1_out}; Delete; }{ Volume{sm_tv1_in}; Delete; };
+sm_ring_v[] = BooleanDifference{ Volume{sm_rv_out}; Delete; }{ Volume{sm_rv_in}; Delete; };
+sm_teflon_v_ring_inner[] = BooleanDifference{ Volume{sm_tvr_out}; Delete; }{ Volume{sm_tvr_in}; Delete; };
+sm_teflon_v2[] = BooleanDifference{ Volume{sm_tv2_out}; Delete; }{ Volume{sm_tv2_in}; Delete; };
+sm_teflon_h[] = BooleanDifference{ Volume{sm_th_out}; Delete; }{ Volume{sm_th_in}; Delete; };
+BooleanFragments{ Volume{sm_shield, sm_center_conductor[], sm_fill[], sm_teflon_v1[], sm_ring_v[], sm_teflon_v_ring_inner[], sm_teflon_v2[], sm_teflon_h[]}; Delete; }{ }
+"""
+const COAX_BEND_PIN="""
+SetFactory("OpenCASCADE");
+t = newv; Torus(t) = {0, 0.004, 0.01448, 0.004, 0.00152, 1.5707963267948966};
+Rotate { {0, 1, 0}, {0, 0.004, 0.01448}, 1.5707963267948966 } { Volume{t}; }
+Rotate { {1, 0, 0}, {0, 0.004, 0.01448}, 3.1415926535897931 } { Volume{t}; }
+"""
+@testset "Torus pin bend in its dielectric fill at millimetre scale" begin
+    if Base.JLOptions().compile_enabled==1
+        function fragment_volumes(geo)
+            path,io=mktemp()
+            write(io,geo);close(io)
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                A.open(path)
+                occ=A.model.occ
+                return sort([occ.get_mass(3,t) for (_,t) in A.model.get_entities(3)])
+            finally
+                A.finalize()
+                rm(path;force=true)
+            end
+        end
+        fill="f = newv; Cylinder(f) = {0, -0.004, 0.01848, 0, 0.01236, 0, 0.00351};\n"
+        male="m = newv; Cylinder(m) = {0, 0, 0, 0, 0, 0.02348, 0.00351};\n"
+        for (tools,gmsh) in ((fill,[4.1858e-9,4.1419615e-8,4.36970907e-7]),
+                             (male*fill,[4.185792e-9,4.1419659e-8,4.78390533e-7,
+                                         8.67367532e-7]))
+            names=occursin("m = newv",tools) ? "m" : "f"
+            ms=fragment_volumes(COAX_BEND_PIN*tools*
+                "BooleanFragments{ Volume{t}; Delete; }{ Volume{$names}; Delete; }\n")
+            @test length(ms)==length(gmsh)
+            length(ms)==length(gmsh) && @test ms≈sort(gmsh) rtol=5e-6
+        end
+        ms=fragment_volumes(COAX_BEND_FRAGMENT)
+        gmsh=sort([1.02256076e-7,7.4213504e-8,3.89108578e-7,5.869698674e-6,
+                   8.59680493e-7,1.4465344e-7,1.02256076e-7,8.6792064e-8,
+                   1.19587615e-7,7.4213504e-8,5.07495327e-7,8.6792064e-8,
+                   1.19587615e-7])
+        @test length(ms)==13
+        # The fill and the shield split their 3e-11 m³ interface
+        # differently from Gmsh (6.5e-5 and 8e-6), as before.
+        length(ms)==13 && @test all(abs.(ms.-gmsh)./gmsh.<1e-4)
+    end
+end
+
 @testset "nested T-junctions share the two terminal annuli" begin
     if Base.JLOptions().compile_enabled==1
         A.initialize()
