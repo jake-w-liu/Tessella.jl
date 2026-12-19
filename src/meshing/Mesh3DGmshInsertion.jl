@@ -805,6 +805,16 @@ function _gmsh3_relocate!(T,storage,rows,order,mesh,exterior,protected_faces,
     return nothing
 end
 
+# Gmsh's Mesh.MaxIterDelaunay3D defaults to 0, no limit: insertion runs until
+# every cell meets its size. Each iteration pops a cell once, when it is
+# created, and either inserts a vertex (at most `max_nodes` of them) or
+# refuses the cell for good, so the node limit already bounds the loop; the
+# default iteration limit is only the Int32 range of the counts. It was one
+# million, which stopped every region needing more than a million insertions
+# (about six million tetrahedra) with "iteration limit reached", a tenth of
+# the node limit.
+const _GMSH3_MAX_ITERATIONS=Int(typemax(Int32))
+
 function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
         extend_boundary::Bool=true,minimize_boundary::Bool=false,
         embedded_sizes=Dict{Int32,Float64}(),
@@ -816,7 +826,7 @@ function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
         audit::Bool=true,validated::Bool=false,model_face_sizes=nothing,
         smoothing::Int=1,
         max_nodes::Int=PIPELINE_DEFAULT_MAX_NODES,
-        max_tets::Int=PIPELINE_DEFAULT_MAX_TETS,max_iterations::Int=1_000_000)
+        max_tets::Int=PIPELINE_DEFAULT_MAX_TETS,max_iterations::Int=_GMSH3_MAX_ITERATIONS)
     caller="native 3-D Delaunay insertion"
     max_nodes=_refine_limit3(max_nodes,"max_nodes";minimum=1)
     max_tets=_refine_limit3(max_tets,"max_tets";minimum=1)
