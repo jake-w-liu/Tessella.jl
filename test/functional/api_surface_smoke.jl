@@ -275,4 +275,30 @@ let api=Tessella.API
         api.finalize()
     end
 end
+
+# Sizes at parametric points take the Curve's native parameter and prescribe
+# a size, not a node: Gmsh meshes Curve 1 with 51 nodes in generate(2) as in
+# generate(1); on an OCC Line of length 2, u=[0,1] sizes its left half (12
+# nodes, 9 left of x=1) and u=2 is its far end (u=[0,2]: 15 nodes, 12 left).
+let api=Tessella.API
+    try
+        _constraint_square(0.2)
+        api.mesh.set_size_at_parametric_points(1,1,[0.5],[0.02])
+        api.mesh.generate(2)
+        @test _constraint_nodes(1,1)==51
+        @test !isempty(api.mesh.get_elements(2,1)[2])
+        for (us,expected) in (([0.0,1.0],(12,9)),([0.0,2.0],(15,12)))
+            line=_constraint_occ_line(2.0)
+            api.option("Mesh.MeshSizeMax",0.5)
+            api.mesh.set_size_at_parametric_points(1,line,us,[0.02,0.5])
+            api.mesh.generate(1)
+            xs=_constraint_xs(line)
+            @test (length(xs),count(<(1.0),xs))==expected
+            api.option("Mesh.MeshSizeMax",1e22)
+        end
+    finally
+        api.option("Mesh.MeshSizeMax",1e22)
+        api.finalize()
+    end
+end
 end

@@ -300,11 +300,14 @@ end
 """
     set_size_at_parametric_points!(model, dim, tag, parametric_coord, sizes)
 
-Record mesh-size constraints at parametric points on entity `(dim, tag)`,
-matching Gmsh's `setSizeAtParametricPoints`. Only `dim == 1` is supported, as
-upstream: `parametric_coord` lists curve parameters in `[0, 1]` and `sizes` the
-matching target sizes — the generator inserts a boundary node at each location
-with the recorded size.
+Record mesh sizes at parametric points of entity `(dim, tag)`, matching Gmsh's
+`setSizeAtParametricPoints`. Only `dim == 1` is supported, as upstream:
+`parametric_coord` lists parameters of the Curve's own parametrization (the
+range `model_parametrization_bounds` reports; values outside it are admitted,
+as upstream) and `sizes` the sizes there. They enter the Curve's size field
+only — interpolated linearly, constant before the first parameter and
+extrapolated past the last (`GEdge::prescribedMeshSizeAtParam`) — and place no
+mesh node.
 """
 function set_size_at_parametric_points!(m::GeoModel,dim,tag,parametric_coord,
                                         sizes)
@@ -322,16 +325,24 @@ function set_size_at_parametric_points!(m::GeoModel,dim,tag,parametric_coord,
     length(parametric_coord)==length(sizes) || throw(ArgumentError(
         "$caller: parametric_coord and sizes length mismatch " *
         "($(length(parametric_coord)) vs $(length(sizes)))"))
+    # Entries are stored as fractions of the native range, the frame
+    # `_model_curve_l5` samples in. The affine map keeps upstream's order and
+    # interpolation weights between the native parameters.
+    t0,t1=_model_curve_param_bounds(m,t,caller)
+    t1>t0 || throw(ArgumentError(
+        "$caller: Curve[$t] has an empty parameter range"))
     entries=Tuple{Float64,Float64}[]
     for i in eachindex(parametric_coord)
         parameter=_mesh_attr_finite(parametric_coord[i],caller,
                                     "parametric_coord entry")
-        0<=parameter<=1 || throw(ArgumentError(
-            "$caller: parametric_coord entry $parameter is outside [0, 1]"))
+        fraction=(parameter-t0)/(t1-t0)
+        isfinite(fraction) || throw(ArgumentError(
+            "$caller: parametric_coord entry $parameter is not representable " *
+            "relative to the range [$t0, $t1]"))
         size_value=_mesh_attr_finite(sizes[i],caller,"sizes entry")
         size_value>0 || throw(ArgumentError(
             "$caller: sizes entry $size_value must be positive"))
-        push!(entries,(parameter,size_value))
+        push!(entries,(fraction,size_value))
     end
     sort!(entries;by=entry->entry[1])
     m.meshing.size_at_params[(1,t)]=[(Float64[p],s) for (p,s) in entries]
@@ -2943,10 +2954,12 @@ function _transfinite_parameters(m::GeoModel,num_nodes::Int,kind::Symbol,
     return _transfinite_uniform_parameters(num_nodes)
 end
 
-# Seed `forced` curve-parameter lists and the `(curve, parameter) => size`
-# override map from stored transfinite and size-at-parametric-point
-# attributes. `forced` also carries periodic synchronization entries, which
-# take precedence for curves already constrained.
+# Seed `forced` curve-parameter lists from stored transfinite attributes and
+# check that every list spans its Curve. `forced` also carries periodic
+# synchronization entries, which take precedence for curves already
+# constrained. Sizes at parametric points only shape a Curve's 1-D size field
+# (`_model_curve_l5`) and place no node, as upstream: the returned
+# `(curve, parameter) => size` override map stays empty.
 function _attribute_forced_parameters(m::GeoModel,t::Int,
                                       forced::Dict{Int,Vector{Float64}},
                                       caller::AbstractString;_mesh1d_options=nothing)
@@ -2978,21 +2991,6 @@ function _attribute_forced_parameters(m::GeoModel,t::Int,
         t0,t1=_model_curve_param_bounds(m,curve,caller)
         forced[curve]=_model_curve_transfinite_native_params(
             m,curve,t0,t1,spec,caller)
-    end
-    for ((edim,etag),entries) in m.meshing.size_at_params
-        edim==1 || continue
-        etag in boundary_curves || continue
-        etag in m.meshing.degenerated && continue
-        # `set_size_at_parametric_points!` stores normalized [0,1] positions;
-        # `forced` and `param_sizes` live in the curve's native frame.
-        s0,s1=_model_curve_param_bounds(m,etag,caller)
-        list=get!(forced,etag,Float64[])
-        for (param,size) in entries
-            p=s0+only(param)*(s1-s0)
-            p in list || push!(list,p)
-            param_sizes[(etag,p)]=size
-        end
-        sort!(list)
     end
     for (curve,list) in forced
         curve in boundary_curves || continue
