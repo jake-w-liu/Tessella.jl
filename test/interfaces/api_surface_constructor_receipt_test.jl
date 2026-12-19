@@ -268,6 +268,7 @@ end
         for (dimension,shift,uv_shift) in ((2,[0.0,1e-3,1e-3],0.0),(2,zeros(3),1e-3),
                                           (1,[1e-3,1e-3,0.0],0.0),(0,fill(1e-3,3),0.0))
             before=recombined_box().surface_constructor_inputs
+            surface=counts()
             nodes,coordinates,parameters=api.mesh.get_nodes(dimension,1)
             node=UInt64(nodes[1]);target=coordinates[1:3] .+ shift
             uv=dimension==0 ? Float64[] : parameters[1:dimension] .+ uv_shift
@@ -292,8 +293,10 @@ end
             end
             @test holders==(dimension==2 ? 1 : dimension==1 ? 2 : 3)
             api.mesh.generate(3)
+            # The boundary is kept, with one Pyramid on each Quad.
             result=counts()
-            @test [get(result,type,0) for type in (1,3,7,15)]==[72,268,268,8]
+            @test all(type->get(result,type,0)==get(surface,type,0),(1,3,15))
+            @test get(result,7,0)==get(surface,3,0)>0
             @test get(result,4,0)>0
             if Sys.iswindows() && Sys.ARCH===:x86_64
                 @test result==Dict(1=>72,3=>268,4=>1695,7=>268,15=>8)
