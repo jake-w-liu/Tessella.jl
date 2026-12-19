@@ -1016,8 +1016,7 @@ function _pcurve2d_curve(entities,pc,caller)
         pts=_ref_points2d(entities,cv.args[k+1])
         pts===nothing && return nothing
         knots=_expand_knots(cv.args[k+5],cv.args[k+6],caller)
-        return _Pcurve2d(:bspline,(0.0,0.0),(0.0,0.0),deg,knots,pts,
-                         ones(length(pts)))
+        return _pcurve2d_bspline(deg,knots,pts,ones(length(pts)),caller)
     elseif cv.kind=="COMPLEX"
         parts=_complex_parts(cv,caller)
         (haskey(parts,"B_SPLINE_CURVE") &&
@@ -1033,9 +1032,23 @@ function _pcurve2d_curve(entities,pc,caller)
             _float_vec(parts["RATIONAL_B_SPLINE_CURVE"].args[1],caller) :
             ones(length(pts))
         length(weights)==length(pts) || return nothing
-        return _Pcurve2d(:bspline,(0.0,0.0),(0.0,0.0),deg,knots,pts,weights)
+        return _pcurve2d_bspline(deg,knots,pts,weights,caller)
     end
     return nothing
+end
+
+# A parsed 2-D B-spline pcurve, checked like a 3-D `NURBSCurve`: the de Boor
+# evaluation gathers poles by knot span under `@inbounds`, and a knot vector
+# longer than poles+degree+1 read past the pole array.
+function _pcurve2d_bspline(deg,knots,pts,weights,caller)
+    n=length(pts)
+    (deg>=1 && n>deg && length(knots)==n+deg+1 && all(isfinite,knots) &&
+     issorted(knots) && knots[deg+1]<knots[n+1] &&
+     all(w->isfinite(w) && w>0,weights)) || throw(ArgumentError(
+        "$caller: B-spline pcurve needs degree ≥ 1, poles+degree+1 " *
+        "nondecreasing knots over a nonempty span, and positive weights " *
+        "(degree $deg, $n poles, $(length(knots)) knots)"))
+    return _Pcurve2d(:bspline,(0.0,0.0),(0.0,0.0),deg,knots,pts,weights)
 end
 
 # The PCURVE authored for `use` on the surface `surf_id`: walks the

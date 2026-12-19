@@ -1184,10 +1184,17 @@ function _model_occ_boolean_dim_tags(entries,caller)
     return out
 end
 
-function _model_occ_boolean(m::GeoModel,op::Symbol,objects,tools,
-                            tag,removeObject,removeTool,caller;
-                            msg_out::Union{Nothing,AbstractVector{String}}=
-                            nothing)
+# one span layout table (`_brep_with_span_layouts`) for the whole operation:
+# sections, imprints and materialization project onto the same section traces
+_model_occ_boolean(m::GeoModel,op::Symbol,objects,tools,tag,removeObject,
+                   removeTool,caller;
+                   msg_out::Union{Nothing,AbstractVector{String}}=nothing)=
+    _brep_with_span_layouts(()->_model_occ_boolean_impl(
+        m,op,objects,tools,tag,removeObject,removeTool,caller;msg_out=msg_out))
+function _model_occ_boolean_impl(m::GeoModel,op::Symbol,objects,tools,
+                                 tag,removeObject,removeTool,caller;
+                                 msg_out::Union{Nothing,AbstractVector{String}}=
+                                 nothing)
     caller=String(caller)
     kernel=m.occ_kernel
     removeObject isa Bool || throw(ArgumentError(
@@ -1903,6 +1910,8 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
     end
     # sections crossing each other on a shared face cut each other there
     _brep_section_crossings!(sec_cuts,sections,esec_skip,tol;solids=reps)
+    # sections touching a face's boundary are cut where its edge is split
+    _brep_section_touch_cuts!(sec_cuts,sections,esec_skip,reps,esplits,tol)
     sec_edges=NamedTuple[]
     sec_ops=Tuple{Int,Int}[]   # the two operands of each section edge
     secs_pf=[[NamedTuple[] for _ in reps[i].faces] for i in 1:N]
