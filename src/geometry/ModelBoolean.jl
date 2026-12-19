@@ -3067,7 +3067,12 @@ function _brep_sec_cylinder_cylinder(ca,cb,caller)
         # parallel off-axis: the section is axial lines where the
         # lateral fields meet — the generic trace finds them; a
         # single-line tangent contact is a degenerate root the trace
-        # cannot certify
+        # cannot certify. Axes farther apart than the radii's sum, or
+        # nearer than their difference, never meet: a plate drilled with
+        # 60 equal holes traced all 1,770 pairs of them on a 97×97 grid,
+        # 4.2 GiB and most of the cut's time for no section at all.
+        (rd>ca.radius+cb.radius+_BREP_TOL ||
+         rd<abs(ca.radius-cb.radius)-_BREP_TOL) && return NamedTuple[]
         (abs(rd-(ca.radius+cb.radius))<=_BREP_TOL ||
          abs(rd-abs(ca.radius-cb.radius))<=_BREP_TOL) &&
             throw(ArgumentError(
