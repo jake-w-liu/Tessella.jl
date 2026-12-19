@@ -336,11 +336,11 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
         uv(i)=(mesh.coords[1,i],mesh.coords[2,i])
         a,b,c=cells[1,1],cells[2,1],cells[3,1]
         reverse ⊻= orient2(uv(a),uv(b),uv(c))<0
-        if chart isa _GmshOCCChart
-            reverse ⊻= get(chart.geometry,:reversed,false)
-            _model_clear_orientation_flip!(m,tag)
-            reverse && _model_record_orientation_flip!(m,tag)
-        end
+        chart isa _GmshOCCChart && (reverse ⊻= get(chart.geometry,:reversed,false))
+        # orientMeshGFace runs after Mesh3D for every chart: a Volume meshed in
+        # the same generate() sees the cells as the mesher left them.
+        _model_clear_orientation_flip!(m,tag)
+        reverse && _model_record_orientation_flip!(m,tag)
     end
     reverse && (mesh=_reversed_surface_mesh(mesh,caller,tag))
     nnodes(mesh)==length(product.node_tags) || throw(ArgumentError(

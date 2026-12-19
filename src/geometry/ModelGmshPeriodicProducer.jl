@@ -616,10 +616,16 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
     # size above its tube); that path is not ported, so the previous producer
     # keeps such a face.
     _gmsh_periodic_mesh_valid(geometry,product.mesh,physical) || return nothing
+    # The record holds the parity of every reversal orientMeshGFace applies
+    # after Mesh3D — the normal's flip and the Reverse constraint — for this
+    # production of the face only.
+    _model_clear_orientation_flip!(m,tag)
     mesh=_gmsh_periodic_orientation(m,tag,geometry,product.mesh,physical,
         product.node_owners,caller)
-    get(m.meshing.reverse,(2,tag),false) &&
-        (mesh=_reversed_surface_mesh(mesh,caller,tag))
+    if get(m.meshing.reverse,(2,tag),false)
+        mesh=_reversed_surface_mesh(mesh,caller,tag)
+        _model_record_orientation_flip!(m,tag)
+    end
     nnodes(mesh)==length(product.node_tags) || throw(ArgumentError(
         "$caller: Surface[$tag] postprocessing changed the actual producer node set"))
     for row in axes(mesh.coords,2)
