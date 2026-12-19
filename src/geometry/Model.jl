@@ -9159,6 +9159,26 @@ function _transfinite_volume_gmsh_corners(m::GeoModel,boundaries,neighbors)
     return ((s[1],s[4],s[3],s[2],s[5],s[8],s[7],s[6]),true)
 end
 
+# An explicit `Transfinite Volume{t} = {s0,…,s7}` list is upstream's
+# `findTransfiniteCorners` explicit branch: the (i,j,k) tab follows the list
+# in whatever handedness it has, and `GModel::setAllVolumesPositive` orients
+# the elements afterwards (meshGRegionTransfinite.cpp, Generator.cpp). A
+# left-handed list therefore comes back relabelled right-handed with
+# `mirror=true`, exactly as a left-handed automatic frame does. A coplanar
+# frame stays as given; the kernel rejects it.
+function _transfinite_volume_explicit_corners(m::GeoModel,t::Int,stored,
+                                              corners,caller::AbstractString)
+    length(stored)==8 || throw(ArgumentError(
+        "$caller: transfinite Volume[$t] supports only 8-corner blocks"))
+    Set(stored)==Set(corners) || throw(ArgumentError(
+        "$caller: transfinite Volume[$t] corners must be its 8 " *
+        "boundary corner Points"))
+    s=Tuple(stored)
+    orient3(m.points[s[1]],m.points[s[2]],m.points[s[4]],m.points[s[5]])>0 ||
+        return (s,false)
+    return ((s[1],s[4],s[3],s[2],s[5],s[8],s[7],s[6]),true)
+end
+
 function _transfinite_volume_mesh(m::GeoModel,t::Int,caller::AbstractString;
     _mesh_input=nothing,_geometry_points=nothing,_return_bindings=false)
     get(m.embeds,(3,t),NTuple{2,Int}[]) |> isempty || throw(ArgumentError(
@@ -9225,11 +9245,12 @@ function _transfinite_volume_frame(m::GeoModel,t::Int,boundaries,caller::Abstrac
         "found $(length(edge_curve))"))
     stored=m.meshing.transfinite_volumes[t]
     gmsh_order=isempty(stored) ?
-        _transfinite_volume_gmsh_corners(m,boundaries,neighbors) : nothing
+        _transfinite_volume_gmsh_corners(m,boundaries,neighbors) :
+        _transfinite_volume_explicit_corners(m,t,stored,corners,caller)
     mirror=gmsh_order!==nothing && gmsh_order[2]
     ordered=if gmsh_order!==nothing
         gmsh_order[1]
-    elseif isempty(stored)
+    else
         s0=corners[1]
         near=sort!(collect(neighbors[s0]))
         length(near)==3 || throw(ArgumentError(
@@ -9255,13 +9276,6 @@ function _transfinite_volume_frame(m::GeoModel,t::Int,boundaries,caller::Abstrac
             "$caller: transfinite Volume[$t] boundary is not a cube " *
             "edge graph"))
         (s0,s1,s2,s3,s4,s5,only(remaining),s7)
-    else
-        length(stored)==8 || throw(ArgumentError(
-            "$caller: transfinite Volume[$t] supports only 8-corner blocks"))
-        Set(stored)==Set(corners) || throw(ArgumentError(
-            "$caller: transfinite Volume[$t] corners must be its 8 " *
-            "boundary corner Points"))
-        Tuple(stored)
     end
     s=ordered
     function edge_count(a,b)
