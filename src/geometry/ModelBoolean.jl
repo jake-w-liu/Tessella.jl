@@ -533,19 +533,74 @@ function _brep_pc_project(pc,uv,lo,hi,tol)
     return t
 end
 
-# The node of `_brep_pc_grid(pc,lo,hi;subs)` nearest to `uv`, the first one
-# in grid order among equals, for a plain B-spline pcurve; `nothing` for
-# any other record. Every projection onto a fitted trace walked that whole
-# grid (five points in each of some 1,400 knot spans, about 300 projections
-# in one sphere/box Boolean: 2.2 million evaluations). A knot span lies in
-# the box of its poles, so the distance from `uv` to that box bounds what
-# any of its nodes can reach: the spans are visited nearest box first and
-# the walk ends when no box left can beat the node in hand.
-function _brep_spl_nearest_node(pc,uv,lo,hi;subs::Int=4)
-    hasproperty(pc,:spl2d) || return nothing
-    knots,deg,cps=pc.spl2d
-    (deg isa Integer && 0<=deg<=7 && length(cps)>deg) || return nothing
-    p=Int(deg);npoles=length(cps);count=length(knots)
+# The grid spans of a B-spline pcurve over [lo,hi] and the box of each
+# span's poles: `(bounds, boxes)`, or `nothing` when a box is not finite.
+# They depend on the spline and the interval only, and a fragment pass
+# projects thousands of points onto the same trimmed section curve; each
+# projection rebuilt them (with the box order, a third of the coax bend's
+# fragment time; 50,000 projections there fall on 78 (spline, interval)
+# pairs). The layouts are kept per pole vector, found by its identity (the
+# table holds the vector, so its address cannot be reused) and checked
+# bit for bit against copies of the knots and poles, so a spline changed in
+# place reads as a miss.
+struct _BRepSplSpanLayout
+    knots_ref::Vector{Float64}
+    knots::Vector{Float64}
+    cps::Vector{NTuple{2,Float64}}
+    lo::Float64
+    hi::Float64
+    bounds::Vector{Float64}
+    boxes::Union{Nothing,Vector{NTuple{4,Float64}}}
+end
+const _BREP_SPL_SPAN_LAYOUTS=IdDict{Vector{NTuple{2,Float64}},Vector{_BRepSplSpanLayout}}()
+const _BREP_SPL_SPAN_LOCK=ReentrantLock()
+
+@inline function _brep_bits_equal(a::Vector{T},b::Vector{T}) where {T}
+    length(a)==length(b) || return false
+    GC.@preserve a b begin
+        return Base.memcmp(pointer(a),pointer(b),sizeof(T)*length(a))==0
+    end
+end
+
+function _brep_spl_span_layout(knots,p::Int,cps,lo::Float64,hi::Float64)
+    knots isa Vector{Float64} && cps isa Vector{NTuple{2,Float64}} ||
+        return _brep_spl_span_layout_build(knots,p,cps,lo,hi)
+    hit=nothing
+    lock(_BREP_SPL_SPAN_LOCK)
+    try
+        entries=get(_BREP_SPL_SPAN_LAYOUTS,cps,nothing)
+        if entries!==nothing
+            for entry in entries
+                if entry.knots_ref===knots && entry.lo===lo && entry.hi===hi &&
+                        _brep_bits_equal(entry.knots,knots) &&
+                        _brep_bits_equal(entry.cps,cps)
+                    hit=entry;break
+                end
+            end
+        end
+    finally
+        unlock(_BREP_SPL_SPAN_LOCK)
+    end
+    if hit===nothing
+        layout=_brep_spl_span_layout_build(knots,p,cps,lo,hi)
+        bounds,boxes=layout===nothing ? (Float64[],nothing) : layout
+        hit=_BRepSplSpanLayout(knots,copy(knots),copy(cps),lo,hi,bounds,boxes)
+        lock(_BREP_SPL_SPAN_LOCK)
+        try
+            length(_BREP_SPL_SPAN_LAYOUTS)>=256 && empty!(_BREP_SPL_SPAN_LAYOUTS)
+            entries=get!(()->_BRepSplSpanLayout[],_BREP_SPL_SPAN_LAYOUTS,cps)
+            length(entries)>=16 && empty!(entries)
+            push!(entries,hit)
+        finally
+            unlock(_BREP_SPL_SPAN_LOCK)
+        end
+    end
+    hit.boxes===nothing && return nothing
+    return hit.bounds,hit.boxes
+end
+
+function _brep_spl_span_layout_build(knots,p::Int,cps,lo::Float64,hi::Float64)
+    npoles=length(cps);count=length(knots)
     bounds=Float64[lo]
     last_knot=NaN
     for k in knots
@@ -557,12 +612,18 @@ function _brep_spl_nearest_node(pc,uv,lo,hi;subs::Int=4)
     sort!(bounds)
     spans=length(bounds)-1
     spans>=1 || return nothing
-    reach=Vector{Float64}(undef,spans)     # squared distance to the box
     at=Vector{Int}(undef,spans)            # knot span of each grid span
+    # `searchsortedlast(knots,mid)` for increasing mids: one walk over the
+    # knots instead of a binary search per span
+    position=0
     for k in 1:spans
         mid=clamp((bounds[k]+bounds[k+1])/2,knots[1],knots[end])
-        at[k]=clamp(searchsortedlast(knots,mid),p+1,count-p-1)
+        while position<count && !(mid<knots[position+1])
+            position+=1
+        end
+        at[k]=clamp(position,p+1,count-p-1)
     end
+    boxes=Vector{NTuple{4,Float64}}(undef,spans)
     for k in 1:spans
         umin=vmin=Inf;umax=vmax=-Inf
         # the span's own poles, and the next span's: the last node sits on
@@ -575,27 +636,74 @@ function _brep_spl_nearest_node(pc,uv,lo,hi;subs::Int=4)
         end
         (isfinite(umin) && isfinite(umax) && isfinite(vmin) && isfinite(vmax)) ||
             return nothing
+        boxes[k]=(umin,umax,vmin,vmax)
+    end
+    return bounds,boxes
+end
+
+# The node of `_brep_pc_grid(pc,lo,hi;subs)` nearest to `uv`, the first one
+# in grid order among equals, for a plain B-spline pcurve; `nothing` for
+# any other record. Every projection onto a fitted trace walked that whole
+# grid (five points in each of some 1,400 knot spans, about 300 projections
+# in one sphere/box Boolean: 2.2 million evaluations). A knot span lies in
+# the box of its poles, so the distance from `uv` to that box bounds what
+# any of its nodes can reach: the spans are visited nearest box first and
+# the walk ends when no box left can beat the node in hand.
+function _brep_spl_nearest_node(pc,uv,lo,hi;subs::Int=4)
+    hasproperty(pc,:spl2d) || return nothing
+    knots,deg,cps=pc.spl2d
+    (deg isa Integer && 0<=deg<=7 && length(cps)>deg) || return nothing
+    layout=_brep_spl_span_layout(knots,Int(deg),cps,Float64(lo),Float64(hi))
+    layout===nothing && return nothing
+    bounds,boxes=layout
+    spans=length(boxes)
+    reach=Vector{Float64}(undef,spans)     # squared distance to the box
+    @inbounds for k in 1:spans
+        umin,umax,vmin,vmax=boxes[k]
         du=max(umin-uv[1],0.0,uv[1]-umax);dv=max(vmin-uv[2],0.0,uv[2]-vmax)
         reach[k]=du*du+dv*dv
     end
-    best=bounds[1];bd=Inf;best_index=typemax(Int)
-    for k in sortperm(reach)
+    # The spans are visited in the stable order of `sortperm(reach)` until a
+    # box is farther than the node in hand. Only the boxes within reach of
+    # the first span's best node can be visited at all, so those few are
+    # ordered instead of every span: sorting all of them was a third of a
+    # projection, and a coax bend's fragments project 10^5 points.
+    first_span=1
+    @inbounds for k in 2:spans
+        reach[k]<reach[first_span] && (first_span=k)
+    end
+    state=_brep_spl_visit_span(pc,uv,bounds,subs,first_span,
+        (bounds[1],Inf,typemax(Int)))
+    limit=state[2]*(1.0+1.0e-9)
+    candidates=Int[]
+    @inbounds for k in 1:spans
+        k!=first_span && !(reach[k]>limit) && push!(candidates,k)
+    end
+    sort!(candidates;by=k->(reach[k],k))
+    for k in candidates
         # a box strictly farther than the node in hand (rounding allowed
         # for) holds no nearer node, and no equal one either
-        reach[k]>bd*(1.0+1.0e-9) && break
-        lower=bounds[k];upper=bounds[k+1]
-        for j in 0:subs
-            t=fma(upper-lower,j/subs,lower)
-            q=_brep_pc_eval(pc,t)
-            d2=(q[1]-uv[1])*(q[1]-uv[1])+(q[2]-uv[2])*(q[2]-uv[2])
-            index=(subs+1)*(k-1)+j+1
-            if d2<bd || (d2==bd && index<best_index)
-                bd=d2;best=t;best_index=index
-            end
-        end
+        reach[k]>state[2]*(1.0+1.0e-9) && break
+        state=_brep_spl_visit_span(pc,uv,bounds,subs,k,state)
     end
+    best,bd,_=state
     isfinite(bd) || return nothing
     return best
+end
+
+function _brep_spl_visit_span(pc,uv,bounds,subs,k,state)
+    best,bd,best_index=state
+    lower=bounds[k];upper=bounds[k+1]
+    for j in 0:subs
+        t=fma(upper-lower,j/subs,lower)
+        q=_brep_pc_eval(pc,t)
+        d2=(q[1]-uv[1])*(q[1]-uv[1])+(q[2]-uv[2])*(q[2]-uv[2])
+        index=(subs+1)*(k-1)+j+1
+        if d2<bd || (d2==bd && index<best_index)
+            bd=d2;best=t;best_index=index
+        end
+    end
+    return (best,bd,best_index)
 end
 
 # project uv onto pc over [lo,hi] — returns (t, uv residual) at the
