@@ -179,4 +179,37 @@ end
     end
 end
 
+# A mesh with no triangle takes the element-record classifier: an n x n quad
+# grid gives one surface (its interior nodes), one closed boundary curve and
+# its seam point, with fresh element tags following the n^2 quads.
+@testset "quadrangle-only classification keeps every node and numbers its new cells" begin
+    M = Tessella.Model
+    n = 12
+    model = M.GeoModel()
+    M.add_discrete_entity!(model, 2, 1)
+    position(tag) = ((tag - 1) % (n + 1) / n, (tag - 1) ÷ (n + 1) / n, 0.0)
+    tags = collect(1:(n + 1)^2)
+    M.add_discrete_nodes!(model, 2, 1, tags, Float64[c for tag in tags for c in position(tag)])
+    conn = Int[]
+    for j in 0:n-1, i in 0:n-1
+        a = j * (n + 1) + i + 1
+        append!(conn, (a, a + 1, a + n + 2, a + n + 1))
+    end
+    M.add_discrete_elements!(model, 2, 1, [3], [collect(1:n^2)], [conn])
+    M.classify_surfaces!(model; angle = pi / 4)
+    records(dim) = [record for (key, record) in model.discrete if key[1] == dim]
+    surface = only(records(2)); curve = only(records(1)); point = only(records(0))
+    @test sort(surface.element_tags) == 1:n^2
+    @test curve.element_types == fill(Int32(1), 4n)
+    @test curve.element_tags == UInt64(n^2) .+ (1:4n)
+    @test point.element_tags == [UInt64(n^2 + 4n + 1)]
+    @test length(point.node_tags) == 1
+    @test length(curve.node_tags) == 4n - 1
+    @test length(surface.node_tags) == (n - 1)^2
+    @test sort!(vcat(point.node_tags, curve.node_tags, surface.node_tags)) == tags
+    for record in (point, curve, surface), (column, tag) in enumerate(record.node_tags)
+        @test Tuple(record.node_coords[:, column]) == position(Int(tag))
+    end
+end
+
 end

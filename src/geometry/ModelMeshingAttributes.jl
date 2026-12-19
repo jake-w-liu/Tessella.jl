@@ -1315,6 +1315,48 @@ function _record_append_node!(record::DiscreteEntity,tag::UInt64,
     return nothing
 end
 
+# Append `tags` with their coordinates (columns of `coords`) and parameters
+# in one step, as repeated `_record_append_node!` calls would: those grow the
+# coordinate matrix by `hcat` per node, quadratic in a long chain or patch.
+function _record_append_nodes!(record::DiscreteEntity,tags::AbstractVector{UInt64},
+                               coords::AbstractMatrix{Float64},
+                               params::AbstractVector{<:AbstractVector{Float64}})
+    count=length(tags)
+    count==0 && return nothing
+    old=length(record.node_tags)
+    for index in 1:count
+        record.node_native_params[tags[index]]=copy(params[index])
+    end
+    append!(record.node_tags,tags)
+    coordinates=Matrix{Float64}(undef,3,old+count)
+    copyto!(view(coordinates,:,1:old),record.node_coords)
+    copyto!(view(coordinates,:,old+1:old+count),coords)
+    record.node_coords=coordinates
+    rows=size(record.node_params,1)
+    width=max(rows,maximum(length,params;init=0))
+    if width>0
+        parameters=zeros(width,old+count)
+        rows>0 && (parameters[1:rows,1:old].=record.node_params)
+        for index in 1:count
+            values=params[index]
+            parameters[1:length(values),old+index].=values
+        end
+        record.node_params=parameters
+    end
+    return nothing
+end
+
+# Parameter-free nodes at their `coords` positions, appended in one step.
+function _record_append_coordinates!(record::DiscreteEntity,tags::Vector{UInt64},
+                                     coords::Dict{UInt64,NTuple{3,Float64}})
+    columns=Matrix{Float64}(undef,3,length(tags))
+    for (column,tag) in enumerate(tags), axis in 1:3
+        columns[axis,column]=coords[tag][axis]
+    end
+    _record_append_nodes!(record,tags,columns,[Float64[] for _ in tags])
+    return nothing
+end
+
 function _record_append_element!(record::DiscreteEntity,msh_type::Int,
                                  element_tag::UInt64,nodes::Vector{UInt64})
     push!(record.element_types,Int32(msh_type))
@@ -1332,6 +1374,22 @@ function _model_fresh_element_tag(m::GeoModel)
     end
     result<typemax(UInt64) || throw(ArgumentError("discrete topology: element tag counter would wrap UInt64"))
     return result+UInt64(1)
+end
+
+# Fresh element tags for one topology pass, which numbers its new cells one
+# after another: the first is `_model_fresh_element_tag` when first needed,
+# and each later one follows the previous — the tag a rescan of every record
+# after each insertion returned, without that per-cell scan. The counter
+# holds 0 before the first tag and -1 once typemax(UInt64) is spent.
+_model_element_tag_counter()=Ref{Int128}(0)
+
+function _model_take_element_tag!(counter::Base.RefValue{Int128},m::GeoModel)
+    iszero(counter[]) && (counter[]=Int128(_model_fresh_element_tag(m)))
+    counter[]<0 && throw(ArgumentError(
+        "discrete topology: element tag counter would wrap UInt64"))
+    tag=UInt64(counter[])
+    counter[]=tag==typemax(UInt64) ? Int128(-1) : counter[]+1
+    return tag
 end
 
 # Chain boundary segments (node-tag pairs) into loops or open chains. Each
@@ -1423,17 +1481,23 @@ function _record_migrate_nodes!(record::DiscreteEntity,child::DiscreteEntity,
                                 tags::Set{UInt64})
     keep=setdiff(Set{UInt64}(record.node_tags),tags)
     migrated=_record_extract_nodes!(record,keep)
-    for (tag,(coords,params)) in sort!(collect(migrated);by=first)
-        tag in tags || continue
-        _record_append_node!(child,tag,coords,params)
+    moved=UInt64[tag for tag in sort!(collect(keys(migrated))) if tag in tags]
+    coords=Matrix{Float64}(undef,3,length(moved))
+    params=Vector{Vector{Float64}}(undef,length(moved))
+    for (column,tag) in enumerate(moved)
+        coordinates,parameters=migrated[tag]
+        coords[:,column]=coordinates
+        params[column]=parameters
     end
+    _record_append_nodes!(child,moved,coords,params)
     return nothing
 end
 
 # Derive a boundary entity of dimension `dim-1` for `record` at `key`. Returns
 # the child entity tag or `nothing` when no boundary exists.
 function _record_derive_boundary!(m::GeoModel,dim::Int,tag::Int,
-                                  record::DiscreteEntity,caller::AbstractString)
+                                  record::DiscreteEntity,caller::AbstractString,
+                                  next_element=_model_element_tag_counter())
     cells=_record_dim_cells(record,dim)
     isempty(cells) && return nothing
     element_index=0
@@ -1464,7 +1528,7 @@ function _record_derive_boundary!(m::GeoModel,dim::Int,tag::Int,
         point_record=m.discrete[(0,point_tag)]
         _record_migrate_nodes!(record,point_record,Set{UInt64}([node]))
         _record_append_element!(point_record,15,
-            UInt64(_model_fresh_element_tag(m)),UInt64[node])
+            _model_take_element_tag!(next_element,m),UInt64[node])
         record.boundary=NTuple{2,Int}[(0,point_tag)]
         return nothing
     end
@@ -1482,7 +1546,7 @@ function _record_derive_boundary!(m::GeoModel,dim::Int,tag::Int,
             point_record=m.discrete[(0,point_tag)]
             _record_migrate_nodes!(record,point_record,Set{UInt64}([node]))
             _record_append_element!(point_record,15,
-                UInt64(_model_fresh_element_tag(m)),UInt64[node])
+                _model_take_element_tag!(next_element,m),UInt64[node])
             push!(point_tags,point_tag)
         end
         record.boundary=NTuple{2,Int}[(0,t) for t in point_tags]
@@ -1504,7 +1568,7 @@ function _record_derive_boundary!(m::GeoModel,dim::Int,tag::Int,
             _record_migrate_nodes!(record,curve_record,chain_nodes)
             for k in 1:length(chain)-1
                 _record_append_element!(curve_record,1,
-                    UInt64(_model_fresh_element_tag(m)),
+                    _model_take_element_tag!(next_element,m),
                     UInt64[chain[k],chain[k+1]])
             end
             point_tags=Int[]
@@ -1515,7 +1579,7 @@ function _record_derive_boundary!(m::GeoModel,dim::Int,tag::Int,
                 _record_migrate_nodes!(curve_record,point_record,
                                        Set{UInt64}([node]))
                 _record_append_element!(point_record,15,
-                    UInt64(_model_fresh_element_tag(m)),UInt64[node])
+                    _model_take_element_tag!(next_element,m),UInt64[node])
                 push!(point_tags,point_tag)
             end
             curve_record.boundary=NTuple{2,Int}[(0,t) for t in point_tags]
@@ -1541,7 +1605,7 @@ function _record_derive_boundary!(m::GeoModel,dim::Int,tag::Int,
             facet=facets[index]
             child_type=length(facet)==3 ? 2 : 3
             _record_append_element!(surface_record,child_type,
-                UInt64(_model_fresh_element_tag(m)),facet)
+                _model_take_element_tag!(next_element,m),facet)
         end
         push!(surface_tags,surface_tag)
     end
@@ -1572,12 +1636,13 @@ function create_topology!(m::GeoModel;make_simply_connected=true,
     # Gmsh's createTopologyFromMesh for first-order discrete meshes; other
     # element families keep the derivation below.
     _topo_supported(m) && return _create_topology_from_mesh!(m)
+    next_element=_model_element_tag_counter()
     for dim in (3,2,1)
         for key in sort!(collect(keys(m.discrete)))
             key[1]==dim || continue
             record=m.discrete[key]
             isempty(record.boundary) || continue
-            _record_derive_boundary!(m,dim,key[2],record,caller)
+            _record_derive_boundary!(m,dim,key[2],record,caller,next_element)
         end
     end
     return nothing
@@ -1836,6 +1901,7 @@ function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
     curve_nodes=Dict{Int,Vector{UInt64}}()
     curve_patches=Dict{Int,Set{Int}}()
     point_of=Dict{UInt64,Int}()
+    next_element=_model_element_tag_counter()
     if boundary
         graph_edges=collect(keys(edge_patches))
         chains,multivalent=_chain_boundary_graph(graph_edges)
@@ -1849,7 +1915,7 @@ function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
                 edge=a<b ? (a,b) : (b,a)
                 union!(involved,get(edge_patches,edge,Set{Int}()))
                 _record_append_element!(curve_record,1,
-                    UInt64(_model_fresh_element_tag(m)),UInt64[a,b])
+                    _model_take_element_tag!(next_element,m),UInt64[a,b])
             end
             interior=closed ? chain[1:end-1] : chain[2:end-1]
             curve_nodes[curve_tag]=UInt64[interior...]
@@ -1861,7 +1927,7 @@ function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
                     point_tag=add_discrete_entity!(m,0,0)
                     point_record=m.discrete[(0,point_tag)]
                     _record_append_element!(point_record,15,
-                        UInt64(_model_fresh_element_tag(m)),UInt64[node])
+                        _model_take_element_tag!(next_element,m),UInt64[node])
                     point_tag
                 end
                 push!(point_tags,tag)
@@ -1919,22 +1985,12 @@ function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
             union!(interior,_classify_corners(elements[i][3],elements[i][4]))
             union!(interior,elements[i][4])
         end
-        for node in interior
-            node in point_nodes && continue
-            haskey(curve_owner,node) && continue
-            _record_append_node!(record,node,
-                [coords[node][1],coords[node][2],coords[node][3]],
-                Float64[])
-        end
+        _record_append_coordinates!(record,UInt64[node for node in interior
+            if !(node in point_nodes) && !haskey(curve_owner,node)],coords)
     end
     for (curve_tag,nodes) in curve_nodes
-        record=m.discrete[(1,curve_tag)]
-        for node in nodes
-            haskey(curve_owner,node) || continue
-            _record_append_node!(record,node,
-                [coords[node][1],coords[node][2],coords[node][3]],
-                Float64[])
-        end
+        _record_append_coordinates!(m.discrete[(1,curve_tag)],
+            UInt64[node for node in nodes if haskey(curve_owner,node)],coords)
     end
     for (node,tag) in point_of
         record=m.discrete[(0,tag)]
