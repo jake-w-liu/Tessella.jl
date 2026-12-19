@@ -839,14 +839,16 @@ function _transfinite_automatic_tangent(m::GeoModel,curve::Int,at_end::Bool,
                                         caller::AbstractString)
     t0,t1=_model_curve_param_bounds(m,curve,caller)
     t=at_end ? t1 : t0
-    d=try
-        model_derivative(m,1,curve,[t])
-    catch err
-        err isa InterruptException && rethrow()
+    d=if _curve_type(m,curve)===:boundary_layer
+        # A BoundaryLayerCurve has no CAD and no derivative; its points are
+        # its extrusion's (`_model_curve_point`), differenced here. Every
+        # other Curve evaluates its derivative, and an error there is real.
         h=(t1-t0)*1e-6
         p=_model_curve_point(m,curve,at_end ? t-h : t,caller)
         q=_model_curve_point(m,curve,at_end ? t : t+h,caller)
         [(q[k]-p[k])/h for k in 1:3]
+    else
+        model_derivative(m,1,curve,[t])
     end
     n=hypot(d[1],d[2],d[3])
     return n>0 ? (d[1]/n,d[2]/n,d[3]/n) : (0.0,0.0,0.0)

@@ -60,4 +60,26 @@ end
     end
 end
 
+# A BoundaryLayerCurve has no CAD derivative: its corner tangents come from
+# differences of its extrusion's points, and the strip still qualifies.
+@testset "set_transfinite_automatic on a boundary-layer strip" begin
+    A = Tessella.API
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        mktempdir() do dir
+            path = joinpath(dir, "strip.geo")
+            write(path, "Point(1) = {0,0,0,0.1};\nPoint(2) = {1,0,0,0.1};\nLine(1) = {1,2};\n" *
+                        "out[] = Extrude { Curve{1}; Layers{3}; Recombine; };\n")
+            A.open(path)
+        end
+        @test Tessella.Model._curve_type(A.CURRENT[], 2) === :boundary_layer
+        @test_throws ArgumentError Tessella.Model.model_derivative(A.CURRENT[], 1, 2, [0.0])
+        A.mesh.set_transfinite_automatic()
+        @test sort!(collect(keys(A.CURRENT[].meshing.transfinite_surfaces))) == [5]
+    finally
+        A.finalize()
+    end
+end
+
 end # module
