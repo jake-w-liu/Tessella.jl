@@ -1881,7 +1881,11 @@ function _brep_fit_section_pcs(sg,sgB,fld2,refine,grd,verts,closed,
         _brep_surface_uv(sgB,_brep_surface_eval(sg,q...)) for q in pta],
         uper),vper)
     _brep_pole_longitude!(ptb,sgB)
-    for it in 1:30
+    # The point budget below bounds the refinement, not a pass count.
+    # Near a point where the contour turns sharply each pass halves only
+    # the worst interval: the mm-scale torus x fill-cylinder section of a
+    # coax bend needed more than 30 passes to reach 1e-7 of its extent.
+    for it in 1:256
         n=length(pta)
         n>=2 || return nothing
         # exact contour tangents on the tensor side, oriented along the
