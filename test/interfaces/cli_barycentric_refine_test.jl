@@ -1,6 +1,6 @@
 # CLI `-barycentric_refine` — verified against the Gmsh 4.15.2 oracle:
 # only linear simplices on entities at the model dimension subdivide —
-# triangles split (v3,v1,c),(v1,v2,c),(v2,v3,c) and tetrahedra split
+# triangles split (v1,v2,c),(v2,v3,c),(v3,v1,c) and tetrahedra split
 # (v1,v2,v3,c),(v2,v3,v4,c),(v3,v4,v1,c),(v4,v1,v2,c) with one fresh
 # barycenter node per parent. Boundary/lower-dimensional cells, quads and
 # higher-order cells pass through; children inherit the parent physical tag
@@ -77,13 +77,14 @@ _ncells(mesh::MixedMesh,msh::Int)=
         @test _ncells(refined,1)==nseg
         @test _ncells(refined,15)==npnt
         @test size(refined.coords,2)==size(before.coords,2)+ntri
-        # Child connectivity follows the oracle's (v3,v1),(v1,v2),(v2,v3)
-        # cyclic order around the appended centroid.
+        # Child connectivity follows the oracle's (v1,v2),(v2,v3),(v3,v1)
+        # cyclic order around the appended centroid (meshRefine.cpp and
+        # `gmsh base.msh -barycentric_refine`).
         before_cells=_cells(before,2)
         refined_cells=_cells(refined,2)
         for (i,(phys,v)) in enumerate(before_cells)
             c=size(before.coords,2)+i
-            expected=((v[3],v[1],c),(v[1],v[2],c),(v[2],v[3],c))
+            expected=((v[1],v[2],c),(v[2],v[3],c),(v[3],v[1],c))
             for (k,conn) in enumerate(expected)
                 _,got=refined_cells[(i-1)*3+k]
                 @test collect(conn)==got

@@ -1866,7 +1866,7 @@ end
 Gmsh 4.15.2 `-barycentric_refine` semantics: entities at the model dimension
 subdivide their linear simplex cells around the element barycenter `c` — a
 triangle (v1,v2,v3) emits the centroid-connected children
-(v3,v1,c),(v1,v2,c),(v2,v3,c); a tetrahedron (v1,v2,v3,v4) emits
+(v1,v2,c),(v2,v3,c),(v3,v1,c); a tetrahedron (v1,v2,v3,v4) emits
 (v1,v2,v3,c),(v2,v3,v4,c),(v3,v4,v1,c),(v4,v1,v2,c). Each parent contributes its own
 centroid node (appended in block/cell order) and its physical tag is
 inherited by every child; element file tags are renumbered sequentially in
@@ -1891,6 +1891,10 @@ function barycentric_refine(m::MixedMesh)
     new_blocks=MixedElementBlock[]
     new_element_tags=Vector{UInt64}[]
     new_block_entities=Vector{Int32}[]
+    # MSH2 elementary-entity tags align with the cells like the blocks do:
+    # every child keeps its parent's tag.
+    elementary=m.elementary_entities
+    new_elementary=elementary===nothing ? nothing : Vector{Int32}[]
     element_tag=UInt64(0)
     changed=false
     for (bi,block) in pairs(m.blocks)
@@ -1899,10 +1903,12 @@ function barycentric_refine(m::MixedMesh)
                      data===nothing ||
                          (push!(new_element_tags,UInt64[]);
                           push!(new_block_entities,Int32[]));
+                     new_elementary===nothing || push!(new_elementary,Int32[]);
                      continue)
         if !(block isa ElementBlock) ||
            !((model_dim==2 && block.msh==2) || (model_dim==3 && block.msh==4))
             push!(new_blocks,block)
+            new_elementary===nothing || push!(new_elementary,copy(elementary[bi]))
             if data!==nothing
                 tags=data.external_element_tags[bi]
                 length(tags)==ncell || throw(ArgumentError(
@@ -1961,10 +1967,13 @@ function barycentric_refine(m::MixedMesh)
                 push!(append_tags,next_node_tag+=UInt64(1))
             end
             phys=block.tags[j]
+            # `BarycentricRefineMesh` (meshRefine.cpp) creates the children
+            # (v1,v2,c), (v2,v3,c), (v3,v1,c) and (v1,v2,v3,c), (v2,v3,v4,c),
+            # (v3,v4,v1,c), (v4,v1,v2,c) in this order.
             if block.msh==2
-                child_nodes[:,column+1]=[v[3],v[1],cindex]
-                child_nodes[:,column+2]=[v[1],v[2],cindex]
-                child_nodes[:,column+3]=[v[2],v[3],cindex]
+                child_nodes[:,column+1]=[v[1],v[2],cindex]
+                child_nodes[:,column+2]=[v[2],v[3],cindex]
+                child_nodes[:,column+3]=[v[3],v[1],cindex]
             else
                 child_nodes[:,column+1]=[v[1],v[2],v[3],cindex]
                 child_nodes[:,column+2]=[v[2],v[3],v[4],cindex]
@@ -1981,6 +1990,8 @@ function barycentric_refine(m::MixedMesh)
         push!(new_blocks,ElementBlock(block.msh,child_nodes,child_phys))
         data===nothing || (push!(new_element_tags,child_tags);
                            push!(new_block_entities,child_entities))
+        new_elementary===nothing ||
+            push!(new_elementary,repeat(elementary[bi];inner=children))
     end
     changed || return m
     coords=hcat(m.coords,reshape(reinterpret(Float64,appends),3,:))
@@ -1993,7 +2004,7 @@ function barycentric_refine(m::MixedMesh)
         _native_mesh_tags=data.native_mesh_tags)
     return MixedMesh(coords,new_blocks;
         physical_names=m.physical_names,entity_data=new_data,
-        elementary_entities=m.elementary_entities,
+        elementary_entities=new_elementary,
         periodic_links=m.periodic_links,
         ancillary_sections=m.ancillary_sections,
         data_sections=m.data_sections,
@@ -2031,9 +2042,9 @@ function barycentric_refine(m::Mesh)
             push!(appends,center)
             cindex=Int32(size(m.coords,2)+length(appends))
             if degree==3
-                out_nodes[:,column+1]=[v[3],v[1],cindex]
-                out_nodes[:,column+2]=[v[1],v[2],cindex]
-                out_nodes[:,column+3]=[v[2],v[3],cindex]
+                out_nodes[:,column+1]=[v[1],v[2],cindex]
+                out_nodes[:,column+2]=[v[2],v[3],cindex]
+                out_nodes[:,column+3]=[v[3],v[1],cindex]
             else
                 out_nodes[:,column+1]=[v[1],v[2],v[3],cindex]
                 out_nodes[:,column+2]=[v[2],v[3],v[4],cindex]
