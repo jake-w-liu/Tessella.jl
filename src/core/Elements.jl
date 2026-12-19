@@ -24,6 +24,7 @@ import ..MeshTypes: validate, nnodes
 using ..Transform: _periodic_affine_input
 using SHA
 using Printf: @printf
+import Printf
 using ..GmshLibm: _gm_scanf_double
 
 export ElementSpec, MSH_CATALOG, msh_spec, msh_num_nodes, msh_dimension, msh_order,
@@ -7579,6 +7580,16 @@ function _aint!(out::_AsciiOut,x::Integer)
     return nothing
 end
 
+# `%.17g` into the buffer: Printf's own formatter, so the text is what
+# `@printf(io,"%.17g",x)` writes, without the String that call allocates
+# for every number (three or more per node).
+const _AFLOAT_FORMAT=Printf.Format("%.17g")
+function _afloat!(out::_AsciiOut,x::Float64)
+    out.n+32>length(out.buf) && _aflush!(out)
+    out.n=Printf.format(out.buf,out.n+1,_AFLOAT_FORMAT,x)-1
+    return nothing
+end
+
 function _mixed_v2_order(m::MixedMesh)
     starts=Vector{Int}(undef,length(m.blocks)+1); starts[1]=1
     for (bi,block) in pairs(m.blocks)
@@ -7763,9 +7774,15 @@ function _write_mixed_v2(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved,
     _emit_preserved!(io,preserved,1)
     nn=size(m.coords,2)
     println(io,"\$Nodes"); println(io,nn)
+    out=_AsciiOut(io)
     @inbounds for i in 1:nn
-        @printf(io,"%d %.17g %.17g %.17g\n",i,m.coords[1,i],m.coords[2,i],m.coords[3,i])
+        _aint!(out,i)
+        for k in 1:3
+            _aput!(out,' '); _afloat!(out,Float64(m.coords[k,i]))
+        end
+        _aput!(out,'\n')
     end
+    _aflush!(out)
     println(io,"\$EndNodes")
     _emit_preserved!(io,preserved,3)
     (;nel,explicit,copies,order,write_tags)=layout
@@ -8669,25 +8686,30 @@ function _write_mixed_v4_metadata(
     maximum_node=nn==0 ? 0 : maximum(data.external_node_tags)
     println(io,"\$Nodes")
     println(io,length(node_runs)," ",nn," ",minimum_node," ",maximum_node)
+    out=_AsciiOut(io)
     @inbounds for run in node_runs
         first_node=first(run); dim,entity=data.node_entities[first_node]
         parametric=data.node_parametric[first_node]!==nothing
-        println(io,dim," ",entity," ",parametric ? 1 : 0," ",length(run))
+        _aint!(out,dim); _aput!(out,' '); _aint!(out,entity); _aput!(out,' ')
+        _aput!(out,parametric ? '1' : '0'); _aput!(out,' ')
+        _aint!(out,length(run)); _aput!(out,'\n')
         for i in run
-            println(io,data.external_node_tags[i])
+            _aint!(out,data.external_node_tags[i]); _aput!(out,'\n')
         end
         for i in run
-            @printf(io,"%.17g %.17g %.17g",
-                    m.coords[1,i],m.coords[2,i],m.coords[3,i])
+            _afloat!(out,Float64(m.coords[1,i])); _aput!(out,' ')
+            _afloat!(out,Float64(m.coords[2,i])); _aput!(out,' ')
+            _afloat!(out,Float64(m.coords[3,i]))
             parameters=data.node_parametric[i]
             if parameters!==nothing
                 for value in parameters
-                    @printf(io," %.17g",value)
+                    _aput!(out,' '); _afloat!(out,value)
                 end
             end
-            println(io)
+            _aput!(out,'\n')
         end
     end
+    _aflush!(out)
     println(io,"\$EndNodes")
     _emit_preserved!(io,preserved,3)
 
@@ -8748,12 +8770,16 @@ function _write_mixed_v4(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved,
     println(io,nn==0 ? 0 : 1," ",nn," ",nn==0 ? 0 : 1," ",nn)
     if nn>0
         println(io,node_owner[1]," ",node_owner[2]," 0 ",nn)
+        out=_AsciiOut(io)
         for i in 1:nn
-            println(io,i)
+            _aint!(out,i); _aput!(out,'\n')
         end
         @inbounds for i in 1:nn
-            @printf(io,"%.17g %.17g %.17g\n",m.coords[1,i],m.coords[2,i],m.coords[3,i])
+            _afloat!(out,Float64(m.coords[1,i])); _aput!(out,' ')
+            _afloat!(out,Float64(m.coords[2,i])); _aput!(out,' ')
+            _afloat!(out,Float64(m.coords[3,i])); _aput!(out,'\n')
         end
+        _aflush!(out)
     end
     println(io,"\$EndNodes")
     _emit_preserved!(io,preserved,3)

@@ -123,6 +123,11 @@ function _model_native_optimize_volume(mesh,options,births,input,faces,edges,cal
     return mesh
 end
 
+# `query` carries the untyped background field's arguments and result
+# (`_model_field_value`): the dynamic call no longer boxes the point, the
+# entity tuple and the size. Each functor owns its record; every functor is
+# built by the Surface/Volume producer that uses it, on one task, and the
+# field it evaluates never calls back into it.
 struct _ModelAlgorithmBackgroundSize
     model::GeoModel
     dimension::Int
@@ -130,11 +135,13 @@ struct _ModelAlgorithmBackgroundSize
     options::_ModelMesh1DOptions
     field::Union{Nothing,AbstractSizeField}
     caller::String
+    query::_ModelFieldQuery
 end
 
 function _ModelAlgorithmBackgroundSize(m::GeoModel,dimension::Int,tag::Int,
                                        options,field,caller)
-    return _ModelAlgorithmBackgroundSize(m,dimension,tag,options,field,String(caller))
+    return _ModelAlgorithmBackgroundSize(m,dimension,tag,options,field,String(caller),
+        _ModelFieldQuery())
 end
 
 function _model_algorithm_callback(callback,dimension,tag,x,y,z,value,caller)
@@ -176,8 +183,9 @@ function (background::_ModelAlgorithmBackgroundSize)(x,y,z)::Float64
     # Raw background comes before the callback; CTX::lc, Min/Max and factors
     # are applied after it by BGM_MeshSize. A callback may enlarge the raw
     # minimum as well as tighten it.
-    value=if options.inner_field!==nothing
-        field_value(options.inner_field,x,y,z,entity)
+    value::Float64=if options.inner_field!==nothing
+        _model_field_value(background.query,options.inner_field,
+            Float64(x),Float64(y),Float64(z),dimension,tag)
     elseif background.field!==nothing
         size_at(background.field,x,y,z,entity)
     else
