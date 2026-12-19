@@ -1470,8 +1470,13 @@ function _brep_assembly(records,fill_solids,caller;joint_fill::Bool=false)
     # outermost container (the middle Region's boundary separates them).
     depth=zeros(Int,length(records))
     for (i,j) in nested;depth[i]+=1;end
-    for (i,j) in collect(nested)
-        any(k->k!=i && k!=j && (i,k) in nested && (k,j) in nested,
+    # the transitive reduction, tested against the whole relation: deleting
+    # from the set being tested kept a transitive pair whenever its middle
+    # pairs went first, which the set's hash order decided (four nested
+    # solids failed to fill for 10 of 24 record orders)
+    containment=copy(nested)
+    for (i,j) in containment
+        any(k->k!=i && k!=j && (i,k) in containment && (k,j) in containment,
             1:length(records)) && delete!(nested,(i,j))
     end
     # Certify every source boundary before any fill. Independent fills leave
@@ -1870,6 +1875,11 @@ end
 function _step_solid_roots(entities)
     breps=[ent for ent in values(entities) if ent.kind in _STEP_BREP_SOLID_KINDS]
     descendants=Set{Int}();queue=Any[ent.args for ent in breps]
+    # a surface carrying a face is no unbounded primitive: an open shell's
+    # trimmed toroidal face came in as the whole closed torus
+    for ent in values(entities)
+        ent.kind in ("ADVANCED_FACE","FACE_SURFACE") && push!(queue,ent.args)
+    end
     while !isempty(queue)
         value=pop!(queue)
         if value isa Tuple && length(value)==2 && value[1]===:ref
@@ -1909,11 +1919,20 @@ function _step_root_surface(ent,entities)
     throw(ArgumentError("import_step: source solid #$(ent.id) $(ent.kind) is truncated"))
 end
 
+# Solid kinds no importer here reads — CSG trees and swept solids — are
+# explicit blockers for single and multi-solid files alike: beside a
+# recognized solid they were dropped without a word (a sphere minus a block
+# came back as the sphere).
+function _step_reject_unsupported_solids(entities)
+    bad=[ent for ent in values(entities) if ent.kind=="BOOLEAN_RESULT" ||
+         (endswith(ent.kind,"SOLID") && !(ent.kind in _STEP_BREP_SOLID_KINDS))]
+    isempty(bad) && return nothing
+    ent=bad[argmin([e.id for e in bad])]
+    throw(ArgumentError("import_step: unsupported solid root #$(ent.id) $(ent.kind)"))
+end
+
 function _step_assembly_records(roots,entities)
-    for ent in values(entities)
-        endswith(ent.kind,"SOLID") && !(ent.kind in _STEP_BREP_SOLID_KINDS) &&
-            throw(ArgumentError("import_step: unsupported solid root #$(ent.id) $(ent.kind)"))
-    end
+    _step_reject_unsupported_solids(entities)
     factors=_step_member_unit_factors(entities)
     return [(name="STEP #$(ent.id) $(ent.kind)"*
                  (!isempty(ent.args) && ent.args[1] isa String && !isempty(ent.args[1]) ? " "*ent.args[1] : ""),
