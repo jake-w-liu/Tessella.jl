@@ -177,4 +177,34 @@ end
         call(A.finalize)
     end
 end
+
+# meshGenerator's recovered MTriangles wind clockwise in UV and are the cells
+# `recombineIntoQuads` pairs, while the initial-only constructor stores its
+# PolyMesh cells counterclockwise: pairing those formed the right quad with
+# another first corner and split the rejected pairs into rotated triangles.
+# Gmsh 4.15.2 on this file (exact cells):
+@testset "Mesh.Algorithm=3 simple recombination pairs meshGenerator's cells" begin
+    path=joinpath(mktempdir(),"alg3_square.geo")
+    write(path,"""
+        Point(1)={0,0,0,0.3}; Point(2)={1,0,0,0.3}; Point(3)={1,1,0,0.3}; Point(4)={0,1,0,0.3};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Transfinite Curve{1,2,3,4}=4;
+        Recombine Surface{1};
+        Mesh.Algorithm=3; Mesh.RecombinationAlgorithm=0;
+        """)
+    call(A.initialize)
+    try
+        call(A.option,"General.Terminal",0)
+        call(A.open,path)
+        call(A.mesh.generate,2)
+        _,triangles=call(A.mesh.get_elements_by_type,2,1)
+        _,quads=call(A.mesh.get_elements_by_type,3,1)
+        @test Int.(triangles)==[5,6,12, 12,1,5, 7,8,6, 6,2,7, 9,10,8, 8,3,9,
+                                10,4,11, 11,12,10]
+        @test Int.(quads)==[10,12,6,8]
+    finally
+        call(A.finalize)
+    end
+end
 end

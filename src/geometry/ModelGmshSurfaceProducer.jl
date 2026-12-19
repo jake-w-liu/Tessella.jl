@@ -1193,6 +1193,22 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
         product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,frame,caller)
         mesh=product.mesh
     end
+    # Initial PolyMesh storage is CCW in UV; meshGenerator's recovered
+    # MTriangles are CW, and those are the cells `recombineIntoQuads` pairs:
+    # the first endpoint of each shared edge and so every quad's corner order
+    # follow their winding (unit square, Transfinite 4, Mesh.Algorithm=3,
+    # simple recombination: Gmsh 4.15.2 forms the quad (10,12,6,8) and splits
+    # its rejected pairs into (5,6,12),(12,1,5),...). Pair the CW cells.
+    pair_reversed=trace===nothing && _allow_recombine &&
+        _model_surface_recombined(m,tag) && quad_input===nothing &&
+        m.meshing.recombine_algo in (0,1)
+    if pair_reversed
+        mesh=_reversed_surface_mesh(mesh,caller,tag)
+        product=_ModelSurfaceProduction(mesh,product.node_tags,
+            product.node_owners,product.node_parameters,product.retained_nodes,
+            product.node_high_water,product.element_tags,product.element_high_water,
+            product.birth_rows)
+    end
     if _allow_recombine && _model_surface_recombined(m,tag)
         recombine_algorithm=m.meshing.recombine_algo
         recombine_algorithm in (0,1,2,3,4) || throw(ArgumentError(
@@ -1218,7 +1234,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
     # are CW. OCC subsequently orients these cells against its CAD normal in
     # world coordinates, while the built-in mean Plane basis is opposite its
     # declared normal.
-    trace===nothing && !(quad_input!==nothing && quad_input.admitted) &&
+    trace===nothing && !(quad_input!==nothing && quad_input.admitted) && !pair_reversed &&
         (mesh=_reversed_surface_mesh(mesh,caller,tag))
     constructor_mesh=if any(pair->first(pair)[1]==2 &&
             abs(Int(last(pair).master_entity))==tag,m.periodic)
