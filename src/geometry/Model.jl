@@ -3898,12 +3898,20 @@ function _curve_parameter_nodes_curved(m::GeoModel,mesh,curve::Int,
     return entries,parameter_tolerance
 end
 
+# `parameters` is ascending — every list merged here is a curve's native
+# parameter sequence. Subtraction is monotone, so the candidate's two sorted
+# neighbours are the nearest entries: if neither lies within `tolerance`, no
+# entry does. A merge of n candidates is O(n log n) comparisons instead of a
+# scan and a full sort per insertion.
 function _insert_periodic_parameter!(parameters::Vector{Float64},value::Float64,
                                      tolerance::Float64,
                                      bounds::Tuple{Float64,Float64})
     candidate=clamp(value,bounds[1],bounds[2])
-    any(existing->abs(existing-candidate)<=tolerance,parameters) && return false
-    push!(parameters,candidate);sort!(parameters)
+    slot=searchsortedfirst(parameters,candidate)
+    slot>1 && abs(parameters[slot-1]-candidate)<=tolerance && return false
+    slot<=length(parameters) && abs(parameters[slot]-candidate)<=tolerance &&
+        return false
+    insert!(parameters,slot,candidate)
     return true
 end
 

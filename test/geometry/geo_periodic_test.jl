@@ -1408,4 +1408,48 @@ end
     @test size(plain)==size(reversed)
     @test reversed==plain[[1,3,2],:]
 end
+
+# Fills a periodic parameter list one candidate at a time, as
+# `_synchronize_periodic_parameters!` merges synced curve parameters.
+function _periodic_parameter_fill!(values,n;tolerance=1e-12,bounds=(0.0,1.0))
+    for k in 1:n
+        Tessella.Model._insert_periodic_parameter!(
+            values,mod(k*0.6180339887498949,1.0),tolerance,bounds)
+    end
+    return values
+end
+
+# `_synchronize_periodic_parameters!` merges every synced parameter through
+# `_insert_periodic_parameter!`; a linear duplicate scan plus a full re-sort
+# per insertion made 20000 parameters cost 2.9 s and 1.7 GB. The list stays
+# sorted, so the candidate's slot and its two neighbours decide.
+@testset "periodic parameter merge inserts into the sorted list" begin
+    insert=Tessella.Model._insert_periodic_parameter!
+    function reference!(values,value,tolerance,bounds)
+        candidate=clamp(value,bounds[1],bounds[2])
+        any(existing->abs(existing-candidate)<=tolerance,values) && return false
+        push!(values,candidate);sort!(values)
+        return true
+    end
+    for (tolerance,bounds) in ((0.0,(0.0,1.0)),(1e-9,(0.0,1.0)),
+                               (0.01,(-2.0,3.5)),(0.3,(0.0,1.0)))
+        fast=Float64[];slow=Float64[]
+        for k in 1:400
+            value=bounds[1]-0.25+mod(k*0.6180339887498949,1.0)*
+                (bounds[2]-bounds[1]+0.5)
+            if k%7==0 && !isempty(slow)
+                value=slow[1+k%length(slow)]+(k%2==0 ? 0.4 : -0.6)*tolerance
+            end
+            k%11==0 && (value=-0.0)
+            @test insert(fast,value,tolerance,bounds)==
+                reference!(slow,value,tolerance,bounds)
+        end
+        @test isequal(fast,slow)
+        @test issorted(fast)
+    end
+    _periodic_parameter_fill!(Float64[],10)
+    bytes=@allocated _periodic_parameter_fill!(Float64[],5000)
+    @test length(_periodic_parameter_fill!(Float64[],5000))==5000
+    @test bytes<2^20
+end
 end
