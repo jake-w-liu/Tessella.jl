@@ -150,7 +150,7 @@ function _run_functional_files(paths)
             flush(stdout)
             files = joinpath.(@__DIR__, pending)
             project = dirname(Base.active_project())
-            command = `$(Base.julia_cmd()) --startup-file=no --project=$project --compile=yes -O0 --check-bounds=yes -e 'foreach(include,ARGS)' $files`
+            command = `$(Base.julia_cmd()) --startup-file=no --project=$project --compile=yes -O0 --check-bounds=yes -e 'using Tessella; for f in ARGS; include(f); Tessella.API.CURRENT[]===nothing || (println("Closing the API session left open by ",f); Tessella.API.finalize()); end' $files`
             elapsed = @elapsed run(command)
             println("Completed compiled regressions in ", round(elapsed; digits=2), " s")
             continue
