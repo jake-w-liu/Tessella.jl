@@ -396,6 +396,33 @@ end
 # the wall normals like every other fan. Node assertions below are the
 # Gmsh 4.15.2 oracle's emitted coordinates on this exact L-shaped
 # fixture — matched bitwise through the mean-plane working frame.
+# Mesh.BoundaryLayerFanElements is only clamped at zero upstream; 0 and 1
+# are ordinary fan sizes (a field fan's wedges are round(frac*size)+1). Both
+# were refused with "fan_elements must be ≥ 2". Gmsh 4.15.2: 80 quadrangles
+# without fans, 82 with the one-element fan at Point 2 and 81 with size 0
+# (the two boundary rays only).
+@testset "BoundaryLayer Field — fan sizes 0 and 1" begin
+    geo(fan,fan_size)="""
+Point(1)={0,0,0,0.1}; Point(2)={1,0,0,0.1}; Point(3)={1,1,0,0.1}; Point(4)={0,1,0,0.1};
+Point(5)={-2,-2,0,0.5}; Point(6)={3,-2,0,0.5}; Point(7)={3,3,0,0.5}; Point(8)={-2,3,0,0.5};
+Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+Curve Loop(1)={5,6,7,8}; Curve Loop(2)={1,2,3,4};
+Plane Surface(1)={1,2};
+Field[1]=BoundaryLayer; Field[1].CurvesList={1,2,3,4};
+Field[1].Size=0.01; Field[1].Ratio=1.2; Field[1].Thickness=0.03; Field[1].Quads=1;
+$(fan ? "Field[1].FanPointsList={2};" : "")
+BoundaryLayer Field=1;
+Mesh.BoundaryLayerFanElements=$fan_size;
+"""
+    for (fan,fan_size,quads) in ((false,0,80),(true,1,82),(true,0,81))
+        ex=_blf_execute(geo(fan,fan_size))
+        @test isempty(ex.errors)
+        @test validate(ex.mesh).ok
+        @test sum(size(b.nodes,2) for b in ex.mesh.blocks if b.msh==3)==quads
+    end
+end
+
 @testset "BoundaryLayer Field — negative FanPointsSizesList fan types" begin
     head="""
 Point(1)={0,0,0,1};

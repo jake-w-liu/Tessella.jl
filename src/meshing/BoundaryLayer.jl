@@ -566,7 +566,11 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
         (scale_over!==nothing && off>scale_prev) || return off
         return scale_prev+(off-scale_prev)*get(scale_over,v,1.0)
     end
-    nfan=_bounded_int(fan_elements,caller,"fan_elements";minimum=2)
+    # Only plain `fans` take their wedge count from `fan_elements`; the field
+    # path's per-point sizes come in through `vertex_fans`, where Gmsh's
+    # Mesh.BoundaryLayerFanElements may be 0 or 1. The two-wedge minimum is
+    # checked where a plain fan uses it.
+    nfan=_bounded_int(fan_elements,caller,"fan_elements";minimum=0)
     normal=_plane_unit_normal(plane_normal,caller)
     cell_limit=_bounded_int(max_cells,caller,"max_cells")
     nv=nnodes(curve)
@@ -822,6 +826,7 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
         else
             θ>0 || throw(ArgumentError(
                 "$caller: fan vertex $v does not have a positive CCW sector"))
+            nfan>=2 || throw(ArgumentError("$caller: fan_elements must be ≥ 2"))
             fanw[i]=nfan
             fansweep[i]=θ
         end
