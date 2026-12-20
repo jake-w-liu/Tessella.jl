@@ -125,4 +125,38 @@ end
     end
 end
 
+# `Geometry.OrientedPhysicals = 0` makes the physical pass of each sync
+# resolve a member by its signed tag: `-1` is an unknown entity, skipped with
+# the sync-time warning. The option is read when the groups synchronize, so a
+# write after the declarations still applies. Tessella always resolved
+# `abs(member)`. The expected groups and warnings are Gmsh 4.15.2's.
+@testset "Geometry.OrientedPhysicals = 0 resolves signed members" begin
+    mktempdir() do dir
+        path = joinpath(dir, "oriented.geo")
+        function run(before, after)
+            write(path, before * """
+                Point(1)={0,0,0,1}; Point(2)={1,0,0,1}; Point(3)={1,1,0,1};
+                Line(1)={1,2}; Line(2)={2,3};
+                Physical Curve(5) = {-1, 2};
+                Physical Point(3) = {-1, 3};
+                """ * after)
+            return cd(() -> GX.execute_geo(path; mesh_dim=0), dir)
+        end
+        ex = run("", "")
+        @test ex.model.physical[(1, 5)] == [1, 2]
+        @test ex.model.physical[(0, 3)] == [1, 3]
+        @test isempty(ex.warnings)
+        ex = run("Geometry.OrientedPhysicals = 0;\n", "")
+        @test ex.model.physical[(1, 5)] == [2]
+        @test ex.model.physical[(0, 3)] == [3]
+        @test ex.warnings == ["Skipping unknown point -1 in physical point 3",
+                              "Skipping unknown curve -1 in physical curve 5"]
+        ex = run("", "Geometry.OrientedPhysicals = 0;\n")
+        @test ex.model.physical[(1, 5)] == [2]
+        @test ex.model.physical[(0, 3)] == [3]
+        @test ex.warnings == ["Skipping unknown point -1 in physical point 3",
+                              "Skipping unknown curve -1 in physical curve 5"]
+    end
+end
+
 end

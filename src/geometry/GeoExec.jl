@@ -3748,11 +3748,12 @@ end
 _gmsh_sign(x::Integer)=sign(x)
 
 # `GEO_Internals::synchronize` — the physical pass rebuilds entity physicals
-# from the raw group records (`orientedPhysicals` on): member `num` resolves
-# the entity `abs(num)` and stores the signed entity-level physical
-# `gmsh_sign(num) * Num` (`gmsh_sign(0) == 0`, so member `0` lands in physical
-# group `0`); the observable group view is then keyed by `abs` of those stored
-# values. Unresolvable members are skipped with Gmsh's sync-time warning; a
+# from the raw group records. With `orientedPhysicals` on (the default)
+# member `num` resolves the entity `abs(num)` and stores the signed
+# entity-level physical `gmsh_sign(num) * Num` (`gmsh_sign(0) == 0`, so member
+# `0` lands in physical group `0`); with it off, `num` itself and `Num`. The
+# observable group view is then keyed by `abs` of those stored values.
+# Unresolvable members are skipped with Gmsh's sync-time warning; a
 # duplicated entity appears once in each view list (its last entity-level
 # physical wins the position).
 # `GModel::getNumMeshElements()` for a `.geo` execution — elements merged by a
@@ -3809,13 +3810,19 @@ function _geo_sync_physical_view!(m::GeoModel,context::_GeoNumericContext)
                   Int64(2)^Int64(32))+Int64(typemin(Int32))
             return d<0
         end)
+    # `Geometry.OrientedPhysicals` is read at each sync, like upstream's
+    # `CTX::instance()->geom.orientedPhysicals`. When it is 0 a member resolves
+    # its raw signed tag (so `-1` is an unknown entity, skipped with the
+    # warning) and the entity stores the unsigned group tag.
+    oriented=something(_geo_option_number(context,"Geometry",0,
+                                          "OrientedPhysicals"),1.0)!=0
     for (dim,tag) in group_keys
         word=("point","curve","surface","volume")[dim+1]
         for member in raw[(dim,tag)]
-            entity=abs(member)
+            entity=oriented ? abs(member) : member
             if Base.inferencebarrier(_has_entity)(m,dim,entity)
                 ep=get!(m.entity_physicals,(dim,entity),Int[])
-                p=_gmsh_sign(member)*tag
+                p=oriented ? _gmsh_sign(member)*tag : tag
                 p in ep || push!(ep,p)
             else
                 _geo_msg_warn!(context,
