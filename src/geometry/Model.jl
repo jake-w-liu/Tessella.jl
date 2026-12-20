@@ -10706,6 +10706,20 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
                 "embedded entities") * " on curved Surface[$t] require a nonperiodic " *
                 "B-spline or Bezier patch with a boundary wire"))
         end
+        if _return_surface_production && _gmsh_native_periodic_admitted(m,t,algorithm)
+            production=_gmsh_native_periodic_surface(m,t,options,_mesh_input,
+                _mesh_node_high_water,caller;algorithm,size_field,
+                element_high_water=_mesh_element_high_water)
+            # meshGFace (Mesh.AlgorithmSwitchOnFailure): a non-planar OCC face
+            # whose Delaunay-family mesh fails isMeshValid is remeshed with
+            # MeshAdapt. The previous producer folded such faces (a cone with
+            # top radius 1e-3: 11 triangles reversed, then a failed volume).
+            if production===:invalid
+                algorithm=1
+            elseif production!==nothing
+                return _finish_occ_surface(m,t,production,options,caller,true)
+            end
+        end
         if algorithm in (1,7)
             producer=algorithm==1 ? _model_occ_meshadapt_surface_mesh : _model_occ_metric_surface_mesh
             production=((Base.inferencebarrier(producer)(m,t,caller;
@@ -10733,13 +10747,6 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
             end
             return _finish_occ_surface(m,t,production,options,caller,
                 _return_surface_production)
-        end
-        if _return_surface_production && _gmsh_native_periodic_admitted(m,t,algorithm)
-            production=_gmsh_native_periodic_surface(m,t,options,_mesh_input,
-                _mesh_node_high_water,caller;algorithm,size_field,
-                element_high_water=_mesh_element_high_water)
-            production===nothing ||
-                return _finish_occ_surface(m,t,production,options,caller,true)
         end
         if constrained_chart || (_return_surface_production && algorithm!=3 &&
                 _gmsh_native_occ_admitted(m,t,algorithm))

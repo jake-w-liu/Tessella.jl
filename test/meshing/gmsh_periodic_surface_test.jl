@@ -104,4 +104,37 @@ end
         end
     end
 end
+# meshGFace remeshes an OCC face whose Delaunay-family mesh fails isMeshValid
+# with MeshAdapt (Mesh.AlgorithmSwitchOnFailure). A cone with top radius 1e-3
+# at Mesh.MeshSizeMax 0.3 is such a face in Gmsh 4.15.2 (654 frontal
+# triangles, then 460 from MeshAdapt). Tessella kept the face for an older
+# producer whose mesh had 11 triangles facing inward, and generate(3) failed.
+@testset "meshGeneratorPeriodic switches an invalid cone face to MeshAdapt" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.model.occ.add_cone(0,0,0,0,0,1,1,1e-3);A.model.occ.synchronize()
+        A.option("Mesh.MeshSizeMax",0.3)
+        A.mesh.generate(2)
+        tags,xyz,_=A.mesh.get_nodes()
+        position=Dict(Int(tags[i])=>(xyz[3i-2],xyz[3i-1],xyz[3i]) for i in eachindex(tags))
+        _,_,nodes=A.mesh.get_elements(2,1)
+        inward=0
+        for k in 1:3:length(nodes[1])
+            a,b,c=(position[Int(nodes[1][k+j])] for j in 0:2)
+            center=(a.+b.+c)./3;r=hypot(center[1],center[2])
+            normal=(center[1]/r,center[2]/r,1-1e-3)
+            e1=b.-a;e2=c.-a
+            n=(e1[2]*e2[3]-e1[3]*e2[2],e1[3]*e2[1]-e1[1]*e2[3],e1[1]*e2[2]-e1[2]*e2[1])
+            sum(n.*normal)<0 && (inward+=1)
+        end
+        @test length(nodes[1])>0
+        @test inward==0
+        A.mesh.generate(3)
+        _,tets,_=A.mesh.get_elements(3)
+        @test sum(length,tets)>0
+    finally
+        A.finalize()
+    end
+end
 end
