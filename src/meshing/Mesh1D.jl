@@ -548,6 +548,8 @@ function _smooth_primitive!(points::AbstractVector{_IntegrationPoint}, ratio::Fl
             end
         end
 
+        # The backward sweep tests the slope at the earlier point but, as in
+        # meshGEdge.cpp, grows the size from the later one by its own speed.
         @inbounds for i in length(points):-1:2
             previous = points[i - 1]
             current = points[i]
@@ -556,7 +558,7 @@ function _smooth_primitive!(points::AbstractVector{_IntegrationPoint}, ratio::Fl
             dt = current.t - previous.t
             limit = dt * alpha_minus_one * previous.xp
             if hprevious - hcurrent > limit * 1.01
-                hnew = hcurrent + limit
+                hnew = hcurrent + dt * alpha_minus_one * current.xp
                 (isfinite(hnew) && hnew > 0) || throw(ArgumentError(
                     "$caller: scalar size smoothing produced an invalid size"))
                 lcnew = previous.xp == 0 ? 0.0 : previous.xp / hnew
