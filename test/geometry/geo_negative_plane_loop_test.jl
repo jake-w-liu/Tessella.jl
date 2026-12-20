@@ -420,9 +420,9 @@ end
     @test l("u1") == [1, 2]
     @test l("u2") == [1, 2]
     @test l("u3") == [1]
-    @test any(occursin("Unknown model face with tag 99"), ex.errors)
-    @test any(occursin("Unknown model curve with tag 77"), ex.errors)
-    @test count(occursin("Could not apply operation on shapes"), ex.errors) == 2
+    @test any(e->occursin("Unknown model face with tag 99",e),ex.errors)
+    @test any(e->occursin("Unknown model curve with tag 77",e),ex.errors)
+    @test count(e->occursin("Could not apply operation on shapes",e),ex.errors) == 2
 end
 
 end # module

@@ -120,7 +120,7 @@ end
         out[] = Extrude {0,0,1} { Curve{1}; };
         """)
     ex=execute_geo(path)
-    @test any(occursin("Could not extrude shapes"),ex.errors)
+    @test any(e->occursin("Could not extrude shapes",e),ex.errors)
     @test isempty(ex.model.surfaces)
     @test sort!(collect(keys(ex.model.curves)))==[1]
     @test_broken Int.(ex.lists["out"])==[4,1,2,3]

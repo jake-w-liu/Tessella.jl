@@ -62,7 +62,7 @@ end
         """)
     ex=execute_geo(path)
     @test sort!(collect(keys(ex.model.surfaces)))==[10]
-    seen(text)=count(occursin(text),ex.errors)
+    seen(text)=count(e->occursin(text,e),ex.errors)
     @test seen("OpenCASCADE BSpline filling requires a single curve loop")==1
     @test seen("Bounding curve for Bezier filling should be a Bezier curve")==4
     @test seen("Bezier filling requires between 2 and 4 boundary Bezier curves")==1
@@ -101,7 +101,7 @@ end
         """)
     ex=execute_geo(example)
     @test haskey(ex.model.surfaces,1) && haskey(ex.model.surfaces,4)
-    @test !any(occursin("control points"),ex.errors)
+    @test !any(e->occursin("control points",e),ex.errors)
     @test_broken haskey(ex.model.surfaces,2)
 end
 end

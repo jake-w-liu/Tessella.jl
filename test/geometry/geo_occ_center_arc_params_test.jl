@@ -99,6 +99,6 @@ end
         @test 106 in keys(ex.model.points)
         @test collect(ex.model.points[106])≈[1.0333333333333332,-1.5166666666666668,0.0] atol=1e-12
     else
-        @test any(occursin("Could not add BSpline"),ex.errors)
+        @test any(e->occursin("Could not add BSpline",e),ex.errors)
     end
 end
