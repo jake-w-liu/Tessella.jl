@@ -256,4 +256,58 @@ end
         end
     end
 end
+@testset "Composite BREP locations compose later terms on the left" begin
+    # TopTools_LocationSet::Read builds `2 1 1 2 1 0` as L2*L1: the vertex
+    # (1,0,0) rotated a quarter turn about z, then moved by +10 in x, lies
+    # at (10,1,0) (Gmsh 4.15.2); composing L1*L2 put it at (0,11,0) and
+    # misplaced 16 of the 18 solids of a Gmsh-written assembly BREP.
+    source="""
+DBRep_DrawableShape
+
+CASCADE Topology V1, (c) Matra-Datavision
+Locations 3
+1
+              0              -1               0               0
+              1               0               0               0
+              0               0               1               0
+1
+              1               0               0              10
+              0               1               0               0
+              0               0               1               0
+2  1 1 2 1 0
+Curve2ds 0
+Curves 0
+Polygon3D 0
+PolygonOnTriangulations 0
+Surfaces 0
+Triangulations 0
+
+TShapes 2
+Ve
+1e-07
+1 0 0
+0 0
+
+0101101
+*
+Co
+
+1100000
++2 3 *
+
++1 0
+"""
+    path=tempname()*".brep"
+    write(path,source)
+    try
+        session() do occ
+            @test occ.import_shapes(path)==[(0,1)]
+            occ.synchronize()
+            @test collect(A.model.get_value(0,1,Float64[]))≈[10.0,1.0,0.0] atol=1e-12
+        end
+    finally
+        rm(path;force=true)
+    end
+end
+
 end
