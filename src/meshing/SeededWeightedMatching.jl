@@ -54,6 +54,9 @@ mutable struct _SeededWeightedMatching
     offset::Int64
     batches::Vector{Vector{Int}}
     batch_depth::Int
+    # Explicit frames of the depth-first scan: (1, v, next neighbour of the
+    # second loop; 0 = entry) or (2, batch depth, next batch position).
+    scan_frames::Vector{NTuple{3,Int}}
     roots::Vector{Int}
     outer_members::Vector{Int}
     outer_children::Vector{Union{Nothing,Vector{Int}}}
@@ -224,77 +227,111 @@ end
 
 # Scan exactly the entries appended to the queue after `first`, in arrival
 # order; the region is consumed whether or not an augment results. Buffers
-# are pooled by recursion depth so deeper descents cannot clobber this frame.
-function _seeded_scan_batch!(s,first)
+# are pooled by nesting depth so a deeper descent cannot clobber this batch.
+function _seeded_push_batch!(s,frames,first)
     depth=s.batch_depth+=1
     depth>length(s.batches) && push!(s.batches,Int[])
     batch=s.batches[depth];empty!(batch)
     queue=s.queue
     for i in first+1:length(queue);push!(batch,queue[i]);end
     resize!(queue,first)
-    found=false
-    for vertex in batch
-        _seeded_depth_scan!(s,vertex) && (found=true;break)
-    end
-    s.batch_depth-=1
-    return found
+    push!(frames,(2,depth,1))
+    return nothing
 end
 
-function _seeded_depth_scan!(s,v)
-    @assert s.label[s.inside[v]]==1
-    # Prefer an already tight connection to an actual free base before
-    # descending any matched-neighbor subtree. This check does not label
-    # siblings or change the existing adjacency order and dual arithmetic.
-    for w in s.neighbors[v]
-        bv=s.inside[v];bw=s.inside[w]
-        bv==bw && continue
-        s.label[bw]==0 && s.mate[s.base[bw]]==0 || continue
-        _weighted_slack(s,v,w)<=0 || continue
-        _weighted_allow!(s,v,w)
-        _seeded_label!(s,w,1,0);_weighted_augment!(s,v,w)
-        return true
-    end
-    for w in s.neighbors[v]
-        bv=s.inside[v];bw=s.inside[w];bv==bw && continue
-        edge_id=s.edge_index[minmax(v,w)];slack=_weighted_slack(s,v,w)
-        slack<=0 && (s.allowed[edge_id]=true)
-        if s.allowed[edge_id]
-            if s.label[bw]==0
-                if s.mate[s.base[bw]]==0
-                    _seeded_label!(s,w,1,0);_weighted_augment!(s,v,w)
-                    return true
-                end
-                pending=length(s.queue);_seeded_label!(s,w,2,v)
-                # Complete the newly discovered alternating subtree before
-                # returning to the remaining incident edges of this vertex.
-                _seeded_scan_batch!(s,pending) && return true
-            elseif s.label[bw]==1
-                base=_weighted_scan!(s,v,w)
-                if base!=0
-                    pending=length(s.queue);_seeded_add!(s,base,v,w)
-                    # The new blossom's own leaves replace the inner entries
-                    # the contraction just queued, anchored at its free base.
-                    resize!(s.queue,pending)
-                    blossom=s.inside[base]
-                    leaves=_weighted_leaves(s,blossom)
-                    at=findfirst(==(s.base[blossom]),leaves)
-                    @assert at!==nothing
-                    for i in at:length(leaves);push!(s.queue,leaves[i]);end
-                    for i in 1:at-1;push!(s.queue,leaves[i]);end
-                    _seeded_scan_batch!(s,pending) && return true
-                else
-                    _weighted_augment!(s,v,w);return true
-                end
-            elseif s.label[w]==0
-                s.label[w]=2;s.label_edge[w]=(v,w)
+# Depth-first scan from `v0`. A newly labeled matched subtree is completed
+# before the remaining incident edges of its parent vertex; the frames keep
+# that order without native recursion, which a 40,006-vertex alternating
+# chain ran out of (StackOverflowError).
+function _seeded_depth_scan!(s,v0)
+    frames=s.scan_frames;empty!(frames)
+    outer_depth=s.batch_depth
+    push!(frames,(1,v0,0))
+    found=false
+    while !isempty(frames)
+        kind,a,next=frames[end]
+        if kind==2
+            batch=s.batches[a]
+            if next>length(batch)
+                pop!(frames);s.batch_depth-=1
+                continue
             end
-        elseif s.label[bw]==1
-            (s.best[bv]==(0,0) || slack<_weighted_slack(s,s.best[bv]...)) && (s.best[bv]=(v,w))
-        elseif s.label[w]==0
-            (s.best[w]==(0,0) || slack<_weighted_slack(s,s.best[w]...)) && (s.best[w]=(v,w))
+            frames[end]=(2,a,next+1)
+            push!(frames,(1,batch[next],0))
+            continue
         end
+        v=a
+        if next==0
+            @assert s.label[s.inside[v]]==1
+            # Prefer an already tight connection to an actual free base before
+            # descending any matched-neighbor subtree. This check does not label
+            # siblings or change the existing adjacency order and dual arithmetic.
+            for w in s.neighbors[v]
+                bv=s.inside[v];bw=s.inside[w]
+                bv==bw && continue
+                s.label[bw]==0 && s.mate[s.base[bw]]==0 || continue
+                _weighted_slack(s,v,w)<=0 || continue
+                _weighted_allow!(s,v,w)
+                _seeded_label!(s,w,1,0);_weighted_augment!(s,v,w)
+                found=true;break
+            end
+            found && break
+            next=1
+        end
+        descended=false
+        neighbors=s.neighbors[v]
+        while next<=length(neighbors)
+            w=neighbors[next];next+=1
+            bv=s.inside[v];bw=s.inside[w];bv==bw && continue
+            edge_id=s.edge_index[minmax(v,w)];slack=_weighted_slack(s,v,w)
+            slack<=0 && (s.allowed[edge_id]=true)
+            if s.allowed[edge_id]
+                if s.label[bw]==0
+                    if s.mate[s.base[bw]]==0
+                        _seeded_label!(s,w,1,0);_weighted_augment!(s,v,w)
+                        found=true;break
+                    end
+                    pending=length(s.queue);_seeded_label!(s,w,2,v)
+                    # Complete the newly discovered alternating subtree before
+                    # returning to the remaining incident edges of this vertex.
+                    frames[end]=(1,v,next)
+                    _seeded_push_batch!(s,frames,pending)
+                    descended=true;break
+                elseif s.label[bw]==1
+                    base=_weighted_scan!(s,v,w)
+                    if base!=0
+                        pending=length(s.queue);_seeded_add!(s,base,v,w)
+                        # The new blossom's own leaves replace the inner entries
+                        # the contraction just queued, anchored at its free base.
+                        resize!(s.queue,pending)
+                        blossom=s.inside[base]
+                        leaves=_weighted_leaves(s,blossom)
+                        at=findfirst(==(s.base[blossom]),leaves)
+                        @assert at!==nothing
+                        for k in at:length(leaves);push!(s.queue,leaves[k]);end
+                        for k in 1:at-1;push!(s.queue,leaves[k]);end
+                        frames[end]=(1,v,next)
+                        _seeded_push_batch!(s,frames,pending)
+                        descended=true;break
+                    else
+                        _weighted_augment!(s,v,w);found=true;break
+                    end
+                elseif s.label[w]==0
+                    s.label[w]=2;s.label_edge[w]=(v,w)
+                end
+            elseif s.label[bw]==1
+                (s.best[bv]==(0,0) || slack<_weighted_slack(s,s.best[bv]...)) && (s.best[bv]=(v,w))
+            elseif s.label[w]==0
+                (s.best[w]==(0,0) || slack<_weighted_slack(s,s.best[w]...)) && (s.best[w]=(v,w))
+            end
+        end
+        found && break
+        descended && continue
+        pop!(frames)
     end
-    return false
+    s.batch_depth=outer_depth
+    empty!(frames)
+    return found
 end
 
 function _seeded_reset_forest!(s)
@@ -381,7 +418,7 @@ function _seeded_matching_run(count::Int,input,initial::_SeededInitial;
         fill((0,0),slots),fill((0,0),slots),fill(maximum_weight,count),zeros(Int64,slots),
         storage,vcat(trues(count),falses(count)),falses(slots),falses(length(edges)),
         Int[],collect(slots:-1:count+1),Int[],Int[],Int[],Int[],Int[],fill((0,0),slots),Int[],
-        offset,Vector{Int}[],0,Int[],Int[],Vector{Union{Nothing,Vector{Int}}}(nothing,slots),
+        offset,Vector{Int}[],0,NTuple{3,Int}[],Int[],Int[],Vector{Union{Nothing,Vector{Int}}}(nothing,slots),
         zeros(Int,slots),
         zeros(Int8,slots),Int[],Int[],Int[],false,false,0,allow_dual)
     sizehint!(s.queue,count)
