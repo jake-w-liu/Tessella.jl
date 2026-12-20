@@ -62,8 +62,15 @@ const IOA_QUAD_TRI_MSH4 = """
             try
                 IOA_API.open(src)
                 IOA_API.open(src)
+                @test IOA_API.model.list() == ["qt", "qt"]
                 IOA_API.model.set_entity_name(2, 1, "second")
+                # Gmsh selects the most recent model with a matching name.
+                # Remove it to inspect the earlier import independently.
                 IOA_API.model.set_current(IOA_API.model.list()[1])
+                @test IOA_API.model.get_entity_name(2, 1) == "second"
+                IOA_API.model.remove()
+                @test IOA_API.model.list() == ["qt"]
+                @test IOA_API.model.get_entities(2) == [(2, 1), (2, 2)]
                 @test IOA_API.model.get_entity_name(2, 1) == ""
             finally
                 IOA_API.finalize()

@@ -155,25 +155,31 @@ end
          "\"Built-in\" instead"]
 end
 
-@testset "API .geo execution keeps the same continuation stream" begin
-    # `API.open` routes through the same `execute_geo` engine — identical
-    # file/line diagnostics and continuation.
+@testset "API .geo diagnostics respect AbortOnError across Include" begin
     dir=mktempdir()
     write(joinpath(dir,"inner.geo"),"inner_bad = undef_inner;\n")
     path=joinpath(dir,"outer.geo")
     write(path,"Include \"inner.geo\";\nouter_bad = undef_outer;\n"*
                "Point(1) = {0, 0, 0, 1};\n")
-    # Close the session afterwards: later suite files run CLI session
-    # commands, which refuse to replace an open API session.
-    (result,err)=try
-        _capture_stderr() do
-            Tessella.API.initialize()
-            Tessella.API.open(path)
+    messages=["Error   : '$(joinpath(dir,"inner.geo"))', line 1: Unknown variable 'undef_inner'",
+              "Error   : '$path', line 2: Unknown variable 'undef_outer'"]
+    for mode in (2,1,0)
+        Tessella.API.initialize()
+        try
+            # Exercise the API default without overriding it.
+            mode==2 || Tessella.API.option("General.AbortOnError",mode)
+            result,err=_capture_stderr(()->Tessella.API.open(path))
+            if mode==2
+                @test result isa ArgumentError
+                @test _err_lines(err)==messages[1:1]
+                @test isempty(Tessella.API.model.get_entities(0))
+            else
+                @test result===nothing
+                @test _err_lines(err)==messages
+                @test Tessella.API.model.get_entities(0)==[(0,1)]
+            end
+        finally
+            Tessella.API.finalize()
         end
-    finally
-        Tessella.API.finalize()
     end
-    @test _err_lines(err)==
-        ["Error   : '$(joinpath(dir,"inner.geo"))', line 1: Unknown variable 'undef_inner'",
-         "Error   : '$path', line 2: Unknown variable 'undef_outer'"]
 end

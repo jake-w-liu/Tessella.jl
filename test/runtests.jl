@@ -32,6 +32,9 @@ include("functional/fixtures.jl")
 # a job may run. Relative costs reflect interpreted runs on 1.12 and 1.13.
 # The full coverage run also interprets the normally compiled tests below.
 const _SHARD_WEIGHTS = Dict(
+    # A 3D box rebind and the unlabelled carrier each traverse the full
+    # mesh. The interpreted file exceeded twenty minutes on Windows.
+    "interfaces/api_surface_constructor_receipt_test.jl" => 1200.0,
     "geometry/occ_loft_circle_sections_test.jl" => 580.0,
     "geometry/occ_swept_strip_surface_test.jl" => 500.0,
     "meshing/mesh3d_hinted_locate_test.jl" => 320.0,
@@ -40,6 +43,7 @@ const _SHARD_WEIGHTS = Dict(
     "fields/geo_extend_field_volume_test.jl" => 175.0,
     "fields/geo_distance_cad_test.jl" => 90.0,
     "interfaces/api_occ_conic_rational_chart_test.jl" => 107.0,
+    "geometry/geo_swept_surface_fill_test.jl" => 118.0,
     "interfaces/api_occ_import_brep_natural_test.jl" => 85.0,
     "interfaces/api_add_box_geo_construction_test.jl" => 81.0,
     "meshing/native_group_volume_test.jl" => 79.0,
@@ -57,6 +61,7 @@ const _SHARD_WEIGHTS = Dict(
     "interfaces/cli_onelab_remote_test.jl" => 39.0,
     "functional/brep_nurbs_trim_smoke.jl" => 25.0,
     "interfaces/api_occ_pcurve_edge_test.jl" => 18.0,
+    "interfaces/api_occ_boolean_lowdim_test.jl" => 45.0,
     "meshing/mesh2d_refine_scan_test.jl" => 17.0,
     "interfaces/api_onelab_run_test.jl" => 17.0,
     "interfaces/api_occ_inertia_test.jl" => 13.0,
@@ -92,6 +97,7 @@ end
 # small checks in this process and coverage runs entirely instrumented.
 const _COMPILED_REGRESSIONS = (
     "meshing/highorder_elastic_fem_test.jl",
+    "geometry/geo_swept_surface_fill_test.jl",
     "interfaces/api_occ_conic_rational_chart_test.jl",
     "interfaces/api_occ_brep_hyperbola_test.jl",
     "interfaces/api_occ_import_brep_natural_test.jl",
