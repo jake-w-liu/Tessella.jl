@@ -2293,11 +2293,10 @@ end
 # degree-4 Gram bound), type 10 (Quad9, degree-(6,6) Gram bound), type 11
 # (Tet10, degree-3 determinant bound), type 12 (Hex27, degree-(5,5,5)
 # determinant bound) and type 13 (Prism18, product triangle-degree-4 ×
-# line-degree-5 determinant bound).  Type 14 (Pyr14) carries only the
-# throw-based interval/Bernstein sign certificate of HighOrderPyramid.jl —
-# no boolean bound here, and its collapsed apex is a degenerate sample
-# point — so pyramid blocks stay unoptimized, and every node referenced
-# by an uncertified block is excluded as a candidate.
+# line-degree-5 determinant bound).  Type 14 (Pyr14) is admitted by
+# HighOrderPyramid.jl, which wraps its throw-based interval/Bernstein sign
+# certificate as the gate (an inconclusive bound freezes the element).
+# Every node referenced by an uncertified block is excluded as a candidate.
 #
 # A node moves only when it is strictly interior to ONE certified family:
 #   * a mid-edge node whose supporting primary edge touches no boundary
@@ -2381,8 +2380,9 @@ const _P2OPT_FAMILIES = (
      samples=_P2OPT_PRI18_SAMPLES, volume=true))
 
 # The certified relocation families by gmsh type; `nothing` for every other
-# block type (Pyr14, linear cells, points), whose nodes are only tracked as
-# exclusions.
+# block type (linear cells, points), whose nodes are only tracked as
+# exclusions. HighOrderPyramid.jl adds Pyr14 (type 14) through methods on
+# the concrete integer types.
 function _p2opt_family(msh::Integer)
     for fam in _P2OPT_FAMILIES
         fam.msh == msh && return fam
@@ -2815,7 +2815,7 @@ end
         -> (moved, min_before, min_after, sweeps, evals)
 
 Bounded relocation pass for the interior high-order nodes of the certified
-quadratic families (gmsh types 9, 10, 11, 12, 13) — the
+quadratic families (gmsh types 9, 10, 11, 12, 13 and 14) — the
 `Mesh.HighOrderOptimize=1` engine.  `coords` is the shared `3 × nnodes`
 Float64 matrix updated in place; `blocks` is an iterable of
 `(msh_type, connectivity)` pairs covering the blocks that share `coords`
@@ -2861,10 +2861,12 @@ bounds global sweeps (a sweep without any accepted move stops early),
 `hmin_fraction` stops the descent below that fraction, and `tolerance` is
 the strict improvement threshold.  `threshold_min`/`threshold_max` bound
 the optimization band: a node is only a candidate when its incident
-minimum lies inside `[threshold_min, threshold_max)` — mirroring upstream
-`Mesh.HighOrderThresholdMin/Max`.  Returns the number of moved nodes, the
-global sampled minimum before/after over all certified blocks, the number
-of sweeps performed, and the count of candidate evaluations.
+minimum lies inside `[threshold_min, threshold_max)`.  (Upstream Gmsh's
+`Mesh.HighOrderThresholdMin/Max` select the opposite set: elements whose
+scaled Jacobian falls outside the band.)  Returns the number of accepted
+node relocations summed over the sweeps (a node moved in two sweeps counts
+twice), the global sampled minimum before/after over all certified blocks,
+the number of sweeps performed, and the count of candidate evaluations.
 """
 function optimize_p2_interior!(coords::AbstractMatrix{Float64},
                                blocks,
