@@ -358,4 +358,42 @@ Physical Curve("feed_line", 2) = {100};
     end
 end
 
+@testset "Point and curve fragments refuse B-spline host faces they reach" begin
+    # The hit and piercing tests take analytic faces only: a line through a
+    # B-spline surface came back uncut and unembedded (Gmsh 4.15.2 splits
+    # it and embeds the piercing point), and a line through a cylinder
+    # converted to NURBS was embedded whole in the volume, which then failed
+    # to mesh. Refused now, unchanged; operands clear of the face still work.
+    function bsurf(occ)
+        tags=Int[]
+        for j in 0:3, i in 0:3
+            push!(tags,occ.add_point(Float64(i),Float64(j),0.3*sin(i)*cos(j)))
+        end
+        return occ.add_bspline_surface(tags,4)
+    end
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        s=bsurf(occ)
+        l=occ.add_line(occ.add_point(1.5,1.5,-1.0),occ.add_point(1.5,1.5,2.0))
+        occ.synchronize()
+        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
+        @test_throws ArgumentError occ.fragment([(2,s)],[(1,l)])
+        @test m.occ_kernel==k0
+        far=occ.add_line(occ.add_point(10.0,10.0,-1.0),occ.add_point(10.0,10.0,2.0))
+        out,_=occ.fragment([(2,s)],[(1,far)])
+        @test (1,far) in out && (2,s) in out
+        A.model.add("converted")
+        v=occ.add_cylinder(0,0,0,0,0,2,1.0); occ.convert_to_nurbs([(3,v)])
+        l=occ.add_line(occ.add_point(-2,0.3,1.0),occ.add_point(2,0.3,1.0))
+        occ.synchronize()
+        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
+        @test_throws ArgumentError occ.fragment([(3,v)],[(1,l)])
+        @test m.occ_kernel==k0
+    finally
+        A.finalize()
+    end
+end
+
 end
