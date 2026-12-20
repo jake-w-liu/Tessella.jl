@@ -6195,6 +6195,60 @@ end
 # a positive tag binds verbatim.
 _geo_occ_requested_tag(tag::Int,zero_literal::Bool)=tag>0 ? tag : -1
 
+# `Spline`/`BSpline`/`Bezier`/`Nurbs` under `SetFactory("OpenCASCADE")` run
+# `OCC_Internals::addSpline`/`addBSpline`/`addBezier` (Gmsh.y), not the
+# built-in curve records: a Spline is OCC's C2 interpolation with chord-length
+# parameters (the built-in Catmull-Rom curve is a different shape), BSpline
+# and Bezier keep OCC's knot parametrization, and an end that misses its end
+# pole gets a new vertex. `_addBSpline` checks the tag, the pole count and
+# then each pole, with these messages; kernel failures are the recoverable
+# "Could not add <what>" after the kernel's own error.
+function _geo_occ_curve_statement!(m::GeoModel,context::_GeoNumericContext,
+        family::Symbol,tag::Int,zero_literal::Bool,points::Vector{Int},
+        what::AbstractString,caller::AbstractString,allocator_state;
+        degree::Union{Nothing,Int}=nothing,knots::Vector{Float64}=Float64[],
+        multiplicities::Vector{Int}=Int[])
+    kernel=_geo_occ_prepare_kernel!(m)
+    _geo_dup_entity!(context,haskey(m.curves,tag) || haskey(kernel.bindings,(1,tag)),
+                     :curve,what,tag,zero_literal,allocator_state) && return nothing
+    if length(points)<2
+        _geo_msg_error!(context,"Number of control points should be at least 2")
+        _geo_yyerror!(context,"Could not add $what")
+        return nothing
+    end
+    for point in points
+        (haskey(m.points,point) || haskey(kernel.bindings,(0,point))) && continue
+        _geo_msg_error!(context,"Unknown OpenCASCADE point with tag $point")
+        _geo_yyerror!(context,"Could not add $what")
+        return nothing
+    end
+    tolerance=something(_geo_option_number(context,"Geometry",0,"Tolerance"),1e-8)
+    requested=_geo_occ_requested_tag(tag,zero_literal)
+    try
+        _geo_occ_bind_entities!(m,[(0,point) for point in points],kernel,caller)
+        if family===:spline
+            Base.inferencebarrier(Model._model_occ_add_spline!)(m,points;
+                tag=requested,tolerance=tolerance)
+        elseif family===:bezier
+            Base.inferencebarrier(Model._model_occ_add_bezier!)(m,points;tag=requested)
+        elseif degree===nothing
+            Base.inferencebarrier(Model._model_occ_add_bspline!)(m,points;
+                tag=requested,tolerance=tolerance)
+        else
+            Base.inferencebarrier(Model._model_occ_add_bspline!)(m,points;
+                tag=requested,tolerance=tolerance,degree=degree,knots=knots,
+                multiplicities=multiplicities)
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        err isa ArgumentError || rethrow()
+        _geo_occ_fail!(context,err,"Could not add $what")
+        return nothing
+    end
+    Base.inferencebarrier(_geo_occ_finish!)(m,context)
+    return nothing
+end
+
 # After statements the text observer cannot model (OCC-only creates and the
 # topology rewrites below), rebuild live sets and counters from the synced
 # model and carry the kernel loop maxima across — upstream `newcl`/`newsl`
@@ -8652,6 +8706,11 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         points=_geo_exec_entity_rhs_tags(
             mm.captures[2],context,"$caller control points";
             abs_refs=true,allow_empty=true)
+        if allocator_state!==nothing && allocator_state.factory===:opencascade
+            _geo_occ_curve_statement!(m,context,:spline,tag,zero_literal,points,
+                                      "spline",caller,allocator_state)
+            return
+        end
         _geo_dup_entity!(context,haskey(m.curves,trunc(Int,tag)),
                          :curve,"spline",tag,zero_literal,allocator_state) &&
             return
@@ -8675,6 +8734,11 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         points=_geo_exec_entity_rhs_tags(
             mm.captures[2],context,"$caller control points";
             abs_refs=true,allow_empty=true)
+        if allocator_state!==nothing && allocator_state.factory===:opencascade
+            _geo_occ_curve_statement!(m,context,:bspline,tag,zero_literal,points,
+                                      "BSpline",caller,allocator_state)
+            return
+        end
         _geo_dup_entity!(context,haskey(m.curves,trunc(Int,tag)),
                          :curve,"BSpline",tag,zero_literal,allocator_state) &&
             return
@@ -8698,6 +8762,11 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         points=_geo_exec_entity_rhs_tags(
             mm.captures[2],context,"$caller control points";
             abs_refs=true,allow_empty=true)
+        if allocator_state!==nothing && allocator_state.factory===:opencascade
+            _geo_occ_curve_statement!(m,context,:bezier,tag,zero_literal,points,
+                                      "Bezier",caller,allocator_state)
+            return
+        end
         _geo_dup_entity!(context,haskey(m.curves,trunc(Int,tag)),
                          :curve,"Bezier",tag,zero_literal,allocator_state) &&
             return
@@ -8737,7 +8806,24 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         isempty(order_raw) && throw(ArgumentError(
             "$caller: Nurbs requires an `Order` expression"))
         knots=_geo_numeric_list_values(knots_raw,context,"$caller knots")
-        _geo_eval_numeric(order_raw,context,"$caller Order")
+        order=_geo_eval_numeric(order_raw,context,"$caller Order")
+        if allocator_state!==nothing && allocator_state.factory===:opencascade
+            # `degree = (int)Order`; consecutive knots within 1e-12 merge into
+            # one knot with a multiplicity; the weights stay unit.
+            occ_knots=Float64[];occ_multiplicities=Int[]
+            for (i,knot) in enumerate(knots)
+                if i==1 || abs(knot-knots[i-1])>1e-12
+                    push!(occ_knots,knot);push!(occ_multiplicities,1)
+                else
+                    occ_multiplicities[end]+=1
+                end
+            end
+            _geo_occ_curve_statement!(m,context,:bspline,tag,zero_literal,points,
+                "nurbs",caller,allocator_state;
+                degree=Int(_geo_signed_gmsh_int_value(order,"$caller Order")),
+                knots=occ_knots,multiplicities=occ_multiplicities)
+            return
+        end
         _geo_dup_entity!(context,haskey(m.curves,trunc(Int,tag)),
                          :curve,"nurbs",tag,zero_literal,allocator_state) &&
             return
