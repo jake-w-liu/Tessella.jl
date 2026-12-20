@@ -135,3 +135,30 @@ end
             """
     end
 end
+
+# `gmshEdge::writeGEO` writes a Nurbs curve with its float knots and
+# inferred degree and returns before any `Transfinite Curve` (Gmsh 4.15.2
+# writes this exact text).
+@testset "CLI -0 writes Nurbs curves" begin
+    mktempdir() do dir
+        geo=joinpath(dir,"nurbs.geo")
+        write(geo,"""
+            Point(1)={0,0,0,0.1}; Point(2)={1,1,0,0.1}; Point(3)={2,-1,0,0.1}; Point(4)={3,0,0,0.1};
+            Nurbs(1) = {1,2,3,4} Knots {0,0,0,0.1,1,1,1} Order 2;
+            Transfinite Curve{1} = 5;
+            """)
+        out=joinpath(dir,"nurbs.geo_unrolled")
+        Tessella.CLI.main([geo,"-0","-o",out])
+        @test read(out,String)=="""
+            cl__1 = 0.1;
+            Point(1) = {0, 0, 0, cl__1};
+            Point(2) = {1, 1, 0, cl__1};
+            Point(3) = {2, -1, 0, cl__1};
+            Point(4) = {3, 0, 0, cl__1};
+            Nurbs(1) = {1, 2, 3, 4}
+              Knots {0, 0, 0, 0.1000000014901161, 1
+                    , 1, 1}
+              Order 2;
+            """
+    end
+end

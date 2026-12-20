@@ -7,8 +7,9 @@ action. Every model entity emits one `.geo` statement in a fixed order:
 followed by its `Transfinite Curve`, each surface preceded by its lazily
 emitted `Curve Loop`s and followed by `Transfinite Surface`/`Recombine
 Surface`/`In` embeds, each volume preceded by its `Surface Loop`s and
-followed by `Transfinite Volume`, then physical groups. Periodic
-constraints and `Nurbs`/`BSpline Surface`/`Nurbs Surface` records do not
+followed by `Transfinite Volume`, then physical groups. `Nurbs` curves
+write their control points, knots and degree like `gmshEdge::writeGEO`.
+Periodic constraints and `BSpline Surface`/`Nurbs Surface` records do not
 serialize into the unrolled format upstream and are dropped, matching the
 observed 4.15.2 output.
 """
@@ -40,6 +41,27 @@ function _unrolled_curve_statement(tag,kind,curves,control_points)
     verts=kind==:line ? collect(get(curves,tag,(0,0))) :
           get(control_points,tag,Int[])
     return "$kw($tag) = {$(join(verts,", "))};"
+end
+
+# `gmshEdge::writeGEO` for `MSH_SEGM_NURBS`: control points with a line
+# break after every eighth, the stored (float) knots with one after every
+# fifth, then the inferred degree.
+function _unrolled_nurbs_statement(tag,points,record)
+    io=IOBuffer()
+    print(io,"Nurbs($tag) = {")
+    for (i,point) in enumerate(points)
+        i>1 && print(io,", ")
+        print(io,point)
+        i%8==0 && i!=length(points) && print(io,"\n")
+    end
+    print(io,"}\n  Knots {")
+    for (j,knot) in enumerate(record.knots)
+        j>1 && print(io,", ")
+        print(io,_gnum(knot))
+        j%5==0 && j!=length(record.knots) && print(io,"\n        ")
+    end
+    print(io,"}\n  Order $(record.deg);")
+    return String(take!(io))
 end
 
 # `Physical Dim = {…}` with an auto-assigned tag does not serialize
@@ -79,7 +101,13 @@ function write_geo_unrolled(io::IO,m::GeoModel)
         kind=get(m.curve_types,tag,:line)
         # `GEdge::writeGEO` returns early for `MSH_SEGM_BND_LAYER` — a
         # boundary-layer chapeau has no `.geo` statement.
-        kind in (:nurbs,:boundary_layer) && continue
+        kind===:boundary_layer && continue
+        if kind===:nurbs
+            # `gmshEdge::writeGEO` returns right after a Nurbs statement.
+            println(io,_unrolled_nurbs_statement(tag,m.curve_control_points[tag],
+                m.curve_geometry[tag]))
+            continue
+        end
         println(io,_unrolled_curve_statement(
             tag,kind,m.curves,m.curve_control_points))
         tf=get(m.meshing.transfinite_curves,tag,nothing)
