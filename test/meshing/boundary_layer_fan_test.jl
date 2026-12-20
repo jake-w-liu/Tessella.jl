@@ -52,6 +52,22 @@ function _fan_boundary(m::MixedMesh)
     return bnd,ok
 end
 
+# Every type-6 prism is right-handed: all six corner Jacobians are positive.
+function _fan_right_handed(m::MixedMesh)
+    for b in m.blocks
+        b.msh==6 || continue
+        for c in 1:size(b.nodes,2)
+            p(i)=_pt(m.coords,b.nodes[i,c])
+            for (a,q,d) in ((1,2,3),(2,3,1),(3,1,2)), o in (0,3)
+                u=p(q+o).-p(a+o);v=p(d+o).-p(a+o);w=p(a+3).-p(a)
+                u[1]*(v[2]*w[3]-v[3]*w[2])-u[2]*(v[1]*w[3]-v[3]*w[1])+
+                    u[3]*(v[1]*w[2]-v[2]*w[1])>0 || return false
+            end
+        end
+    end
+    return true
+end
+
 function _fan_input_boundary(surface::Mesh)
     Set{NTuple{3,Int32}}(_srt(surface.tris[1,t],surface.tris[2,t],surface.tris[3,t])
                          for t in 1:ntris(surface))
@@ -98,6 +114,17 @@ end
         @test man
         @test bnd==_fan_input_boundary(cube)
         @test _fan_volume(m)≈1.0 atol=1e-9
+        # The solid wall's layers grow against its outward winding; the
+        # prisms used to be emitted left-handed.
+        @test _fan_right_handed(m)
+        # Layer and cap volumes are summed about a node, not the origin: from
+        # an offset of 300 the identities failed and the core was refused.
+        for offset in (1e3,1e6)
+            far=mesh_boundary_layer_fan(box_surface(offset,offset+1,offset,offset+1,
+                offset,offset+1);regions=regions,hwall=0.1,ratio=1.5,nlayers=2,fan_elements=3)
+            @test validate(far).ok && _fan_right_handed(far)
+            @test _fan_volume(far)≈1.0 rtol=1e-9
+        end
         m2=mesh_boundary_layer_fan(cube;regions=regions,hwall=0.1,ratio=1.5,
                                    nlayers=2,fan_elements=3)
         @test m2.coords==m.coords
@@ -109,6 +136,7 @@ end
         m=mesh_boundary_layer_fan(cube;regions=regions,hwall=0.08,ratio=1.4,
                                   nlayers=2,fan_elements=4)
         @test validate(m).ok
+        @test _fan_right_handed(m)
         bnd,man=_fan_boundary(m)
         @test man
         @test bnd==_fan_input_boundary(cube)
