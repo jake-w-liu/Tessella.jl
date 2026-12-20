@@ -968,3 +968,37 @@ end
         min_quality=nextfloat(quality),full_quad=true)
 end
 end # module RecombineQualityReuseRegressionTests
+
+module RecombineSeamRelocationRegressionTests
+using Test,Tessella
+const R=Tessella.Recombine
+
+# Upstream relocateVertex leaves a vertex alone when one of its cells has a
+# node on a seam Curve: that node's single stored parameter is on one side of
+# the seam. A 4 by 3 grid of quadrangles with its left column marked as seam
+# rows relocates only the interior node away from it.
+@testset "Relocation skips vertices whose cells touch a seam row" begin
+    id(i,j)=Int32(j*4+i+1)
+    coords=zeros(3,12)
+    for j in 0:2,i in 0:3;coords[1,id(i,j)]=i;coords[2,id(i,j)]=j;end
+    coords[1,id(1,1)]+=0.2;coords[2,id(1,1)]+=0.1
+    coords[1,id(2,1)]-=0.2;coords[2,id(2,1)]-=0.1
+    quads=NTuple{4,Int32}[(id(i,j),id(i+1,j),id(i+1,j+1),id(i,j+1)) for j in 0:1 for i in 0:2]
+    owners=Tuple{Int,Int32}[(0<i<3 && j==1) ? (2,Int32(1)) :
+        ((i in (0,3) && j in (0,2)) ? (0,Int32(1)) : (1,Int32(1))) for j in 0:2 for i in 0:3]
+    function relocated(seam)
+        c=copy(coords)
+        context=R._PrimarySurfaceContext(1,owners,UInt64.(1:12),c[1:2,:],(u,v)->(u,v,0.0);seam)
+        R._primary_relocate!(c,NTuple{3,Int32}[],quads,context)
+        return c
+    end
+    free=relocated(falses(12))
+    @test free[:,id(1,1)]!=coords[:,id(1,1)] && free[:,id(2,1)]!=coords[:,id(2,1)]
+    seam=falses(12);seam[[id(0,j) for j in 0:2]].=true
+    guarded=relocated(seam)
+    @test guarded[:,id(1,1)]==coords[:,id(1,1)]
+    @test guarded[:,id(2,1)]!=coords[:,id(2,1)]
+    @test_throws ArgumentError R._PrimarySurfaceContext(1,owners,UInt64.(1:12),
+        coords[1:2,:],(u,v)->(u,v,0.0);seam=falses(11))
+end
+end # module RecombineSeamRelocationRegressionTests

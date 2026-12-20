@@ -13,11 +13,18 @@ struct _PrimarySurfaceContext{F,P}
     topology_passes::Int
     smoothing::Int
     topology_admitted::Bool
+    # Rows on a seam Curve of a periodic face (met twice in its loops) and
+    # collapsed pole Points. Their one stored parameter sits on one side of
+    # the seam, so upstream `relocateVertex` leaves every vertex whose cells
+    # touch one alone ("do not take any chance"); averaging across it moved
+    # cylinder nodes to the far side of the chart.
+    seam::BitVector
 end
 
 function _PrimarySurfaceContext(entity,node_entities,node_tags,parameters,evaluate;
         reposition=true,topology_passes=5,smoothing=1,topology_admitted=true,
-        parameter_present=trues(length(node_tags)),project=nothing)
+        parameter_present=trues(length(node_tags)),project=nothing,
+        seam=falses(length(node_tags)))
     length(node_entities)==length(node_tags)==size(parameters,2) ||
         throw(ArgumentError("native Surface context rows do not align"))
     size(parameters,1)==2 || throw(ArgumentError("native Surface context requires two parameter rows"))
@@ -30,9 +37,11 @@ function _PrimarySurfaceContext(entity,node_entities,node_tags,parameters,evalua
     topology_passes isa Integer && !(topology_passes isa Bool) &&
         smoothing isa Integer && !(smoothing isa Bool) ||
         throw(ArgumentError("native optimization pass counts must be integers"))
+    length(seam)==length(node_tags) && all(value->value isa Bool,seam) ||
+        throw(ArgumentError("native Surface context seam rows do not bind input rows"))
     return _PrimarySurfaceContext(Int32(entity),Tuple{Int,Int32}[(Int(d),Int32(t)) for (d,t) in node_entities],
         UInt64.(node_tags),copy(parameters),evaluate,BitVector(parameter_present),project,Bool(reposition),Int(topology_passes),
-        Int(smoothing),Bool(topology_admitted))
+        Int(smoothing),Bool(topology_admitted),BitVector(seam))
 end
 
 # This is the affine Plane operation order used by native public evaluation
@@ -175,6 +184,8 @@ function _primary_relocate!(coords,triangles,quadrangles,context::_PrimarySurfac
     for _ in 1:context.smoothing,vertex in order
         context.node_entities[vertex][1]==2 || continue
         isempty(triangles_at[vertex]) && isempty(quads_at[vertex]) && continue
+        (any(column->any(node->context.seam[node],triangles[column]),triangles_at[vertex]) ||
+         any(column->any(node->context.seam[node],quadrangles[column]),quads_at[vertex])) && continue
         if context.parameter_present[vertex]
             _primary_relocate_vertex!(coords,context.parameters,triangles,quadrangles,vertex,
                 context.evaluate,triangles_at[vertex],quads_at[vertex])
