@@ -10,25 +10,63 @@
 @inline _model_occ_vertices_coincide(p,q)=
     _occ_modulus(_arc_sub(p,q))<=_OCC_CONFUSION
 
+# MakeWire looks up every curve end it does not share among the wire's
+# vertices (closer than the vertex tolerance, first in insertion order),
+# which scans: building an n-curve wire is O(n^2) in OpenCASCADE (Gmsh:
+# 463 ms for a 10000-gon). For large wires the same answer comes from a
+# grid of cells four times the tolerance: the tolerance ball around a point
+# lies in the 2x2x2 cells nearest it, a quarter cell clear of the others.
+# While every |coordinate| < 1e6 the cell coordinates round by less than
+# 1e-3 of a cell; beyond that, and below `grid_min` curves, where the scan
+# is cheaper, the vertices are scanned.
+@inline _model_occ_wire_cell(p)=(floor(Int,p[1]/(4*_OCC_CONFUSION)),
+                                 floor(Int,p[2]/(4*_OCC_CONFUSION)),
+                                 floor(Int,p[3]/(4*_OCC_CONFUSION)))
+
 # A vertex joins the wire under construction (`myVertices`, an indexed map:
-# insertion order, `IsSame` lookup).
-function _model_occ_wire_vertex!(order,known,points,kernel,v)
+# insertion order, `IsSame` lookup) and, unless `grid===nothing`, its cell
+# (`grid` holds a cell's last vertex, `chain` each vertex's predecessor).
+function _model_occ_wire_vertex!(order,known,points,grid,chain,kernel,v)
     haskey(known,v) && return nothing
-    push!(order,v); push!(points,kernel.shapes[v].geometry.point)
-    known[v]=length(order)
+    p=kernel.shapes[v].geometry.point
+    push!(order,v); push!(points,p)
+    k=length(order); known[v]=k
+    if grid!==nothing
+        key=_model_occ_wire_cell(p)
+        push!(chain,get(grid,key,0)); grid[key]=k
+    end
     return nothing
 end
 
-# The first wire vertex, in insertion order, closer to `p` than the vertex
-# tolerance (`l < BRep_Tool::Tolerance`, l the `gp_Pnt::Distance`), or 0.
-function _model_occ_wire_nearby(points,p)
-    for k in eachindex(points)
-        q=points[k]
-        dx=p[1]-q[1]; dy=p[2]-q[2]; dz=p[3]-q[3]
-        d2=dx*dx+dy*dy+dz*dz
-        d2<4*_OCC_CONFUSION^2 && sqrt(d2)<_OCC_CONFUSION && return k
+# `l < BRep_Tool::Tolerance(V)`, l the `gp_Pnt::Distance`.
+@inline function _model_occ_wire_close(p,q)
+    dx=p[1]-q[1]; dy=p[2]-q[2]; dz=p[3]-q[3]
+    d2=dx*dx+dy*dy+dz*dz
+    return d2<4*_OCC_CONFUSION^2 && sqrt(d2)<_OCC_CONFUSION
+end
+
+# The first wire vertex, in insertion order, within the vertex tolerance of
+# `p`, or 0.
+function _model_occ_wire_nearby(points,grid,chain,p)
+    if grid===nothing
+        for k in eachindex(points)
+            _model_occ_wire_close(p,points[k]) && return k
+        end
+        return 0
     end
-    return 0
+    h=4*_OCC_CONFUSION
+    fx=p[1]/h; fy=p[2]/h; fz=p[3]/h
+    cx=floor(Int,fx); cy=floor(Int,fy); cz=floor(Int,fz)
+    sx=fx-cx<0.5 ? -1 : 1; sy=fy-cy<0.5 ? -1 : 1; sz=fz-cz<0.5 ? -1 : 1
+    best=0
+    for ix in (cx,cx+sx), iy in (cy,cy+sy), iz in (cz,cz+sz)
+        k=get(grid,(ix,iy,iz),0)
+        while k!=0
+            (best==0 || k<best) && _model_occ_wire_close(p,points[k]) && (best=k)
+            k=chain[k]
+        end
+    end
+    return best
 end
 
 # `TopExp::Vertices` of a wire: the vertices met an odd number of times, the
@@ -67,16 +105,26 @@ end
 # below 1e-7) is not reproduced. Returns the stored curves `(edge, rev, a,
 # b, copied)` — `a`/`b` the curve's start and end vertex after substitution
 # — whether the last `Add` succeeded (`IsDone`) and the wire's `Closed` flag.
-function _model_occ_make_wire(kernel,edge_ids)
+function _model_occ_make_wire(kernel,edge_ids;grid_min::Int=2048)
+    n=length(edge_ids)
     stored=@NamedTuple{edge::UInt64,rev::Bool,a::UInt64,b::UInt64,copied::Bool}[]
     order=UInt64[]; known=Dict{UInt64,Int}(); points=NTuple{3,Float64}[]
+    sizehint!(stored,n); sizehint!(order,n+1); sizehint!(known,n+1)
+    sizehint!(points,n+1)
+    use_grid=n>=grid_min && all(edge_ids) do id
+        all(kernel.shapes[id].children) do v
+            all(x->abs(x)<1e6,kernel.shapes[v].geometry.point)
+        end
+    end
+    grid=use_grid ? sizehint!(Dict{NTuple{3,Int},Int}(),n+1) : nothing
+    chain=sizehint!(Int[],use_grid ? n+1 : 0)
     VF=VL=UInt64(0); state=:done; done=false; closed=false
     for id in edge_ids
         a,b=kernel.shapes[id].children
         if isempty(stored)
             push!(stored,(edge=id,rev=false,a=a,b=b,copied=false))
-            _model_occ_wire_vertex!(order,known,points,kernel,a)
-            _model_occ_wire_vertex!(order,known,points,kernel,b)
+            _model_occ_wire_vertex!(order,known,points,grid,chain,kernel,a)
+            _model_occ_wire_vertex!(order,known,points,grid,chain,kernel,b)
             VF,VL=_model_occ_wire_ends(stored)
             closed=VF!=0 && VF==VL; state=:done; done=true
             continue
@@ -92,7 +140,8 @@ function _model_occ_make_wire(kernel,edge_ids)
             if haskey(known,VE)
                 connected=true; vertex=VE; W=VE
             else
-                k=_model_occ_wire_nearby(points,kernel.shapes[VE].geometry.point)
+                k=_model_occ_wire_nearby(points,grid,chain,
+                                         kernel.shapes[VE].geometry.point)
                 k==0 || (copied=true; W=order[k])
                 copied && (connected=true)
             end
@@ -113,20 +162,22 @@ function _model_occ_make_wire(kernel,edge_ids)
         end
         ea,eb=a,b
         if !copied
-            _model_occ_wire_vertex!(order,known,points,kernel,a)
-            _model_occ_wire_vertex!(order,known,points,kernel,b)
+            _model_occ_wire_vertex!(order,known,points,grid,chain,kernel,a)
+            _model_occ_wire_vertex!(order,known,points,grid,chain,kernel,b)
         else
-            ends=UInt64[]
-            for VE in (a,b)
-                k=_model_occ_wire_nearby(points,kernel.shapes[VE].geometry.point)
-                if k==0
-                    _model_occ_wire_vertex!(order,known,points,kernel,VE)
-                    push!(ends,VE)
-                else
-                    vertex=order[k]; push!(ends,vertex)
-                end
+            # the copy takes the wire's vertex at each end that has one
+            k=_model_occ_wire_nearby(points,grid,chain,kernel.shapes[a].geometry.point)
+            if k==0
+                _model_occ_wire_vertex!(order,known,points,grid,chain,kernel,a)
+            else
+                ea=vertex=order[k]
             end
-            ea,eb=ends
+            k=_model_occ_wire_nearby(points,grid,chain,kernel.shapes[b].geometry.point)
+            if k==0
+                _model_occ_wire_vertex!(order,known,points,grid,chain,kernel,b)
+            else
+                eb=vertex=order[k]
+            end
         end
         push!(stored,(edge=id,rev=reverse && !forward,a=ea,b=eb,copied=copied))
         closed=false
@@ -167,25 +218,32 @@ end
 # step takes the first unused curve starting where the last one ended. A
 # branching wire comes back short.
 function _model_occ_wire_traversal(stored)
+    n=length(stored)
     slot=Dict{UInt64,Int}(); odd=UInt64[]; starts=Bool[]
-    outgoing=Dict{UInt64,Vector{Int}}()
-    for (i,s) in enumerate(stored)
+    # the curves starting at each vertex, in stored order: `first_out[v]`,
+    # then `next[i]` (0 ends a list)
+    first_out=sizehint!(Dict{UInt64,Int}(),n); next=zeros(Int,n)
+    for i in n:-1:1
+        s=stored[i]; v=s.rev ? s.b : s.a
+        next[i]=get(first_out,v,0); first_out[v]=i
+    end
+    for s in stored
         v1,v2=s.rev ? (s.b,s.a) : (s.a,s.b)
-        push!(get!(()->Int[],outgoing,v1),i)
         for (v,leading) in ((v1,true),(v2,false))
             k=get(slot,v,0)
             if k==0
                 push!(odd,v); push!(starts,leading); slot[v]=length(odd)
             else
-                n=length(odd)
-                if k!=n
-                    odd[k]=odd[n]; starts[k]=starts[n]; slot[odd[k]]=k
+                last_key=length(odd)
+                if k!=last_key
+                    odd[k]=odd[last_key]; starts[k]=starts[last_key]
+                    slot[odd[k]]=k
                 end
                 pop!(odd); pop!(starts); delete!(slot,v)
             end
         end
     end
-    seq=Int[]
+    seq=sizehint!(Int[],n)
     v=UInt64(0)
     if isempty(odd)
         s=stored[1]; v=s.rev ? s.b : s.a
@@ -194,9 +252,9 @@ function _model_occ_wire_traversal(stored)
         k===nothing || (v=odd[k])
     end
     while v!=0
-        list=get(outgoing,v,nothing)
-        (list===nothing || isempty(list)) && break
-        i=popfirst!(list); push!(seq,i)
+        i=get(first_out,v,0)
+        i==0 && break
+        first_out[v]=next[i]; push!(seq,i)
         s=stored[i]; v=s.rev ? s.a : s.b
     end
     return seq
@@ -224,7 +282,7 @@ function _model_occ_add_wire!(m::GeoModel,curve_tags;tag=-1,check_closed=false)
     haskey(kernel.bindings,(-1,allocated)) && throw(ArgumentError(
         "$caller: OCC wire or curve loop with tag $allocated already exists"))
     isempty(curve_tags) && throw(ArgumentError("$caller: Could not create wire"))
-    ids=UInt64[]; reversed=false
+    ids=sizehint!(UInt64[],length(curve_tags)); reversed=false
     for (i,raw) in enumerate(curve_tags)
         signed=_model_occ_requested_tag(raw,caller)
         i==1 && (reversed=signed<0)
@@ -245,7 +303,7 @@ function _model_occ_add_wire!(m::GeoModel,curve_tags;tag=-1,check_closed=false)
         head,tail=_model_occ_wire_ends(stored)
         closed=head!=0 && head==tail
     end
-    seen=Set{UInt64}()
+    seen=sizehint!(Set{UInt64}(),length(stored))
     for s in stored
         s.edge in seen && throw(ArgumentError(
             "$caller: Curve[$(_model_occ_shape_tag(kernel,s.edge,caller))] " *

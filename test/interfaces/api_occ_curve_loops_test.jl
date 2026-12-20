@@ -398,3 +398,56 @@ end
         @test first(occ.get_curve_loops(s2))==[3]
     end
 end
+
+# MakeWire's vertex lookup scans the wire's vertices (O(n^2) per wire); large
+# wires use a grid instead. Both give the same stored wire, including the
+# copies made through coincident vertices and the curves dropped.
+@testset "occ.add_wire vertex lookup: grid and scan agree" begin
+    M=Tessella.Model
+    function polygon(occ,n;split=0,offset=0.0,gap=0.0)
+        P=[(offset+cos(2pi*k/n),offset+sin(2pi*k/n)) for k in 0:n-1]
+        start=Int[]; stop=Int[]
+        for k in 1:n
+            push!(start,occ.add_point(P[k]...,0.0))
+            if split>0 && k%split==0
+                push!(stop,occ.add_point(P[k][1]+gap,P[k][2],0.0))
+            else
+                push!(stop,start[end])
+            end
+        end
+        return [occ.add_line(start[k],stop[mod1(k+1,n)]) for k in 1:n]
+    end
+    for (n,split,offset,gap,shuffle) in ((7,0,0.0,0.0,[7,1,6,2,5,3,4]),
+                                         (9,3,0.0,0.0,[9,8,7,6,5,4,3,2,1]),
+                                         (9,2,4e-7,5e-8,[2,1,4,3,6,5,8,7,9]),
+                                         (12,4,1e3,9e-8,[1,12,2,11,3,10,4,9,5,8,6,7]),
+                                         (12,5,2e6,0.0,[6,5,4,3,2,1,7,8,9,10,11,12]))
+        occ=_occ_setup()
+        try
+            tags=polygon(occ,n;split,offset,gap)
+            k=A._with_model(m->m.occ_kernel)
+            ids=[k.bindings[(1,tags[i])] for i in shuffle]
+            grid=M._model_occ_make_wire(k,ids;grid_min=0)
+            scan=M._model_occ_make_wire(k,ids;grid_min=typemax(Int))
+            @test grid==scan
+            @test grid[2]
+        finally
+            A.finalize()
+        end
+    end
+    # A 3000-gon with unshared corners every 7 curves, given in reverse:
+    # every curve joins at the wire's open end, the copies take the next
+    # curve tags and the face is the full polygon.
+    occ=_occ_setup()
+    try
+        n=3000
+        tags=polygon(occ,n;split=7)
+        w=occ.add_curve_loop(reverse(tags))
+        s=occ.add_plane_surface([w])
+        @test length(occ.get_entities(1))==n+n÷7
+        @test length(only(last(occ.get_curve_loops(s))))==n
+        @test occ.get_mass(2,s)≈n/2*sin(2pi/n) rtol=1e-12
+    finally
+        A.finalize()
+    end
+end
