@@ -390,3 +390,31 @@ end
         A.finalize()
     end
 end
+
+@testset "Concave straight edges are refused, not filleted as convex" begin
+    # The inner edge of an extruded L is concave: Gmsh 4.15.2 adds material
+    # (3 + r²(1-π/4) = 3.002146). The convexity probe on the bisector of
+    # the outward normals passed for every edge, so this was cut like a
+    # convex edge (2.996441). Concave fillets are documented unsupported.
+    A.initialize(); occ=A.model.occ
+    try
+        A.option("General.Terminal",0)
+        pts=[occ.add_point(p...,0) for p in [(0,0),(2,0),(2,1),(1,1),(1,2),(0,2)]]
+        ls=[occ.add_line(pts[i],pts[mod1(i+1,6)]) for i in 1:6]
+        s=occ.add_plane_surface([occ.add_curve_loop(ls)])
+        ex=occ.extrude([(2,s)],0,0,1); occ.synchronize()
+        v=only(t for (d,t) in ex if d==3)
+        inner=[t for (d,t) in occ.get_entities_in_bounding_box(
+                   0.99,0.99,-0.01,1.01,1.01,1.01;dim=1)]
+        outer=[t for (d,t) in occ.get_entities_in_bounding_box(
+                   1.99,-0.01,-0.01,2.01,0.01,1.01;dim=1)]
+        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
+        @test occursin("concave",_errtext(()->occ.fillet([v],inner,[0.1])))
+        @test m.occ_kernel==k0
+        # the convex edge at (2,0) still fillets: 3 - r²(1-π/4)
+        r=occ.fillet([v],outer,[0.1]); occ.synchronize()
+        @test occ.get_mass(3,r[1][2])≈3-0.01*(1-π/4) rtol=1e-12
+    finally
+        A.finalize()
+    end
+end

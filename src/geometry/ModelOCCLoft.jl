@@ -4168,14 +4168,26 @@ function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
                 "$caller: degenerate dihedral on Curve[$et]"))
             leg=r/tan(δ/2)
             h=r/sin(δ/2)
-            nb=_occ3_add(nA,nB)
-            bdir=_occ3_scale(nb,-1.0/_occ_modulus(nb))
-            pin=_occ3_add(em,_occ3_scale(bdir,0.01))
-            (_dot3(nA,pin)<=_dot3(nA,fcenters[fA])+1e-9 &&
-             _dot3(nB,pin)<=_dot3(nB,fcenters[fB])+1e-9) ||
-                throw(ArgumentError(
+            # A face's material lies left of its wire walked about the
+            # face axis, so its interior at the edge is axis × (the edge's
+            # direction in that wire). The edge is convex when each face's
+            # interior runs below the other face's outward plane. (A probe
+            # on the bisector of the outward normals passed for every edge,
+            # and a concave edge was filleted as a convex one.)
+            for (f,o) in ((fA,fB),(fB,fA))
+                used=nothing
+                for w in wires_of[f], (u,urev) in kernel.shapes[w].geometry.uses
+                    u==eid && (used=urev; break)
+                end
+                used===nothing && continue
+                inward=_occ_cross(kernel.shapes[f].geometry.geometry.axis,
+                                  used ? _occ3_scale(t,-1.0) : t)
+                _dot3(inward,fnormals[o])<0.0 || throw(ArgumentError(
                     "$caller: Curve[$et] is a concave edge — " *
                     "concave fillets are unsupported"))
+            end
+            nb=_occ3_add(nA,nB)
+            bdir=_occ3_scale(nb,-1.0/_occ_modulus(nb))
             uA=_occ_cross(t,nA); uB=_occ_cross(t,nB)
             uA=_occ3_scale(uA,1.0/_occ_modulus(uA))
             uB=_occ3_scale(uB,1.0/_occ_modulus(uB))
