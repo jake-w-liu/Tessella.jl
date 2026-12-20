@@ -2373,6 +2373,17 @@ end
 # forced onto the removed side, and any *other* original vertex on the
 # removed side means the chamfer overruns a neighboring corner — a
 # loud rejection like upstream's "chamfer could not be computed".
+# Indices of the first occurrence of each curve tag (sign ignored).
+function _occ_first_occurrences(curve_tags,caller)
+    keep=Int[]; seen=Set{Int}()
+    for (i,t) in enumerate(curve_tags)
+        k=abs(_model_occ_requested_tag(t,caller))
+        k in seen && continue
+        push!(seen,k); push!(keep,i)
+    end
+    return keep
+end
+
 function _model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,
                             distance1::Real,distance2::Real;
                             caller="OCC.chamfer")
@@ -2406,8 +2417,16 @@ function _model_occ_chamfer_build(m::GeoModel,volume_tags,curve_tags,
         "$caller: distances must hold one value, one per curve or two " *
         "per curve"))
     dist=Float64[Float64(d) for d in distances]
-    dist_of(i)=nd==1 ? (dist[1],dist[1]) :
-        nd==ncurve ? (dist[i],dist[i]) : (dist[2i-1],dist[2i])
+    pairs=[nd==1 ? (dist[1],dist[1]) :
+           nd==ncurve ? (dist[i],dist[i]) : (dist[2i-1],dist[2i])
+           for i in 1:ncurve]
+    # Each edge is chamfered once, with its first surface and distances
+    # (Gmsh 4.15.2 ignores a repeat; a repeat added a duplicate face and a
+    # solid larger than the box).
+    keep=_occ_first_occurrences(curve_tags,caller)
+    curve_tags=curve_tags[keep]; surface_tags=surface_tags[keep]
+    pairs=pairs[keep]; ncurve=length(curve_tags)
+    dist_of(i)=pairs[i]
     out=Tuple{Int,Int}[]
     for volume_tag in volume_tags
         vt=abs(_model_occ_requested_tag(volume_tag,caller))
@@ -4036,6 +4055,10 @@ function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
         "$caller: radii and curveTags must have the same length"))
     all(>(0.0),rs) || throw(ArgumentError(
         "$caller: fillet radii must be positive"))
+    # The builder takes each edge once (Gmsh 4.15.2 ignores a repeat); a
+    # repeated curve registered twice at its corners and failed.
+    keep=_occ_first_occurrences(curve_tags,caller)
+    curve_tags=curve_tags[keep]; rs=rs[keep]
     out=Tuple{Int,Int}[]
     for volume_tag in volume_tags
         vt=abs(_model_occ_requested_tag(volume_tag,caller))

@@ -440,3 +440,27 @@ end
         A.finalize()
     end
 end
+
+@testset "A curve listed twice is filleted or chamfered once" begin
+    # Gmsh 4.15.2 ignores repeated curves. A repeat added a second blend
+    # face (chamfer [a,a]: 1.01, larger than the box) or failed inside the
+    # corner planner (fillet [a,a,b]).
+    for (op,tags,volume,counts) in (
+            (:chamfer,[1,1],0.995,[10,15,7,1]),
+            (:chamfer,[1,1,4],0.9903333333333333,[11,17,8,1]),
+            (:fillet,[1,1],1-0.01*(1-π/4),[10,15,7,1]),
+            (:fillet,[1,1,4],0.9958038336078203,[11,17,8,1]))
+        A.initialize(); occ=A.model.occ
+        try
+            A.option("General.Terminal",0)
+            v=occ.add_box(0,0,0,1,1,1); occ.synchronize()
+            r=op===:fillet ? occ.fillet([v],tags,[0.1]) :
+                occ.chamfer([v],tags,0.1,0.1)
+            occ.synchronize()
+            @test occ.get_mass(3,r[1][2])≈volume rtol=1e-10
+            @test [length(occ.get_entities(d)) for d in 0:3]==counts
+        finally
+            A.finalize()
+        end
+    end
+end
