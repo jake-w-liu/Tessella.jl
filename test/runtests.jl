@@ -106,6 +106,7 @@ const _COMPILED_REGRESSIONS = (
     "geometry/model_meshadapt_closed_test.jl",
     "geometry/model_plane_closed_curve_test.jl",
     "geometry/geo_occ_boolean_coplanar_operand_test.jl",
+    "interfaces/api_occ_boolean_lowdim_test.jl",
     "geometry/geo_negative_plane_loop_test.jl",
     "interfaces/api_occ_curved_sized_fill_test.jl",
     "meshing/optimize_region_interface_test.jl",
@@ -566,6 +567,7 @@ end
         "geometry/occ_loft_circle_sections_test.jl",
         "geometry/occ_loft_knot_elevation_test.jl",
         "geometry/occ_chamfer_line_params_test.jl",
+        "interfaces/api_occ_boolean_lowdim_test.jl",
     ), get(ENV, "TESSELLA_TEST_SHARD", ""))
     _run_functional_files(paths)
 end

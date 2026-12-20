@@ -274,6 +274,7 @@ end
         SetFactory("OpenCASCADE");
         Box(1) = {0,0,0, 1,1,1};
         BooleanFragments{ }{ Volume{1}; }
+        BooleanFragments{ }{ Point{1}; }
         """)
     @test isempty(ex.errors)
     @test sort(collect(keys(ex.model.volumes)))==[1]
@@ -409,9 +410,55 @@ end
     end
 end
 
-# Points and curves split orthogonal solids only through the standalone
-# statement. Every declined form names its reason, keeps the original
-# model and lets the script continue to a valid mesh.
+@testset "Captured and diagonal feeds retain their curve and both endpoints" begin
+    for (a,b,c,d,capture) in ((0.5,0.5,0.5,0.5,true),(0.2,0.2,0.8,0.7,false),
+                               (0.2,0.2,0.8,0.7,true))
+        op="BooleanFragments{Volume{1};Delete;}{Curve{55};Point{50,51};Delete;}"
+        ex=_execute_geo_source("""
+            SetFactory("OpenCASCADE");
+            Box(1)={0,0,0,1,1,1};
+            Point(50)={$a,$b,0}; Point(51)={$c,$d,1}; Line(55)={50,51};
+            $(capture ? "v()="*op*";" : op)
+            """;mesh_dim=3)
+        @test isempty(ex.errors)
+        @test length(ex.model.volumes)==1
+        @test validate(ex.mesh).ok && size(ex.mesh.tets,2)>0
+        @test ex.model.curves[55]==(50,51)
+        @test (1,55) in ex.model.embeds[(3,1)]
+        @test (0,50) in ex.model.embeds[(2,5)]
+        @test (0,51) in ex.model.embeds[(2,6)]
+        # One result per distinct dim-tag, in Gmsh's traversal order.
+        capture && @test ex.lists["v"]==[1,1,2,3,4,5,6,55,50,51]
+    end
+end
+
+@testset "GEO fragments preserve curve and point operand order" begin
+    prefix="""
+        SetFactory("OpenCASCADE");
+        Point(1)={0,0,0}; Point(2)={1,0,0}; Line(10)={1,2};
+        """
+    ex=_execute_geo_source(prefix*"""
+        Point(3)={0.5,-1,0}; Point(4)={0.5,1,0}; Line(20)={3,4};
+        v()=BooleanFragments{Curve{10};Delete;}{Curve{20};Delete;};
+        """)
+    @test isempty(ex.errors)
+    @test ex.lists["v"]==[1,2,3,4]
+    @test length(ex.model.points)==5
+    @test ex.model.points[2]==(0.5,0.0,0.0)
+    @test length(ex.model.curves)==4 && all(e->2 in e,values(ex.model.curves))
+    for (obj,tool) in (("Point{3}","Curve{10}"),("Curve{10}","Point{3}"))
+        ex=_execute_geo_source(prefix*"""
+            Point(3)={0.5,0,0};
+            v()=BooleanFragments{$obj;Delete;}{$tool;Delete;};
+            """)
+        @test isempty(ex.errors)
+        @test ex.lists["v"]==[1,2,3]
+        @test length(ex.model.curves)==2 && all(e->3 in e,values(ex.model.curves))
+        @test ex.model.points[3]==(0.5,0.0,0.0)
+    end
+end
+
+# A declined edit names its reason and leaves the original model usable.
 @testset "declined mixed-dimensional fragments explain themselves" begin
     box="""
         SetFactory("OpenCASCADE");
@@ -419,13 +466,13 @@ end
         """
     probe="Point(50)={0.5,0.5,0};Point(51)={0.5,0.5,1};Line(55)={50,51};\n"
     cases=(
-        ("v()=BooleanFragments{Volume{1};Delete;}{Curve{55};Point{50,51};Delete;};",
-         probe,"a captured result list is not available"),
+        ("v()=BooleanFragments{Volume{1};}{Curve{55};Point{50,51};Delete;};",
+         probe,"both operands need the Delete flag"),
         ("BooleanFragments{Volume{1};}{Curve{55};Point{50,51};}",
          probe,"both operands need the Delete flag"),
-        ("BooleanFragments{Volume{1};Delete;}{Curve{55};Point{50,51};Delete;}",
+        ("BooleanFragments{Volume{1};Delete;}{Curve{55};Point{50,51};}",
          "Point(50)={0.2,0.2,0};Point(51)={0.8,0.7,1};Line(55)={50,51};\n",
-         "every curve must be parallel to a coordinate axis"),
+         "both operands need the Delete flag"),
         ("BooleanFragments{Volume{1};Delete;}{Point{101:400};Delete;}",
          join(("Point($(100+i))={$(i/301),0.5,0.5};" for i in 1:300),"\n")*"\n",
          "the limits are 256 per axis"),

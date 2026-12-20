@@ -1,0 +1,361 @@
+module OCCBooleanLowDimChecks
+using Test,Tessella
+const A=Tessella.API
+
+# OCC fragments with curve and point operands (ASCENT embeds its port probe
+# lines this way). Every expected value is Gmsh 4.15.2's (Python wheel),
+# with getBoundary(combined=false, oriented=true); `out` is compared without
+# the repeated entries Gmsh lists once per explorer visit.
+bnd(d,t)=Int[s for (_,s) in A.model.get_boundary([(d,t)],false,true)]
+tags(d)=Int[t for (_,t) in A.model.get_entities(d)]
+uniq(v)=unique(Tuple{Int,Int}[(Int(a),Int(b)) for (a,b) in v])
+cyc(a,b)=length(a)==length(b) &&
+    any(k->vcat(a[k:end],a[1:k-1])==b,1:length(a))
+
+@testset "OCC fragment with curves and points" begin
+    @testset "a line inside a box (ASCENT repro frag_curve.geo)" begin
+        path=tempname()*".geo"
+        write(path,"""SetFactory("OpenCASCADE");
+Box(1) = {0, 0, 0, 1, 1, 1};
+Point(100) = {0.5, 0.5, 0.2, 0.1};
+Point(101) = {0.5, 0.5, 0.8, 0.1};
+Line(100) = {100, 101};
+out() = BooleanFragments{ Volume{1}; Delete; }{ Curve{100}; Point{100, 101}; Delete; };
+Physical Volume("air", 1) = {1};
+Physical Curve("feed_line", 2) = {100};
+""")
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.open(path)
+            @test tags(0)==collect(100:109)
+            @test tags(1)==collect(100:112)
+            @test tags(2)==collect(1:6)
+            @test tags(3)==[1]
+            @test A.model.get_value(0,102,Float64[])==[0.0,0.0,1.0]
+            @test A.model.get_value(0,103,Float64[])==[0.0,0.0,0.0]
+            @test bnd(1,100)==[100,101]
+            @test bnd(1,101)==[103,102]
+            @test bnd(1,112)==[104,108]
+            @test bnd(2,1)==[-101,104,103,-102]
+            @test bnd(2,6)==[-102,110,106,-112]
+            @test bnd(3,1)==[-1,2,-3,4,-5,6]
+            emb=A.mesh.get_embedded(3,1)
+            @test (1,100) in emb
+            # Gmsh also lists the edge's vertices (and the point operands)
+            # as embedded in the volume; Tessella keeps them on the edge only
+            @test emb==[(1,100)]
+            @test bnd(1,only(emb)[2])==[100,101]
+            @test A.model.get_entities_for_physical_group(1,2)==[100]
+            if Base.JLOptions().compile_enabled==1
+                A.mesh.generate(3)
+                nn=length(A.mesh.get_nodes()[1])
+                ntet=sum(length,A.mesh.get_elements(3)[2])
+                ntri=sum(length,A.mesh.get_elements(2)[2])
+                nseg=sum(length,A.mesh.get_elements(1)[2])
+                # the line is meshed inside the volume: 78 segments (Gmsh's)
+                @test nseg==78
+                if Sys.ARCH===:x86_64
+                    @test (nn,ntri,ntet)==(304,540,892)
+                else
+                    @test abs(nn-304)<=15 && abs(ntet-892)<=60
+                end
+            end
+        finally
+            A.finalize()
+            rm(path;force=true)
+        end
+    end
+
+    @testset "a line lying in a box face" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_box(0,0,0,1,1,1;tag=1)
+            occ.add_point(0.2,0.5,0;tag=100);occ.add_point(0.8,0.5,0;tag=101)
+            occ.add_line(100,101;tag=100)
+            out,mp=occ.fragment([(3,1)],[(1,100),(0,100),(0,101)])
+            occ.synchronize()
+            # the curve is rebound at its tag, its vertices numbered last
+            @test uniq(out)==[(3,1),(2,1),(2,2),(2,3),(2,4),(2,5),(2,6),
+                              (1,100),(0,9),(0,10)]
+            @test mp==[[(3,1)],[(1,100)],Tuple{Int,Int}[],Tuple{Int,Int}[]]
+            @test tags(0)==collect(1:10)
+            @test bnd(1,100)==[9,10]
+            @test bnd(1,101)==[2,1]
+            @test bnd(2,5)==[-104,109,108,-111]
+            @test A.mesh.get_embedded(2,5)==[(1,100)]
+            @test isempty(A.mesh.get_embedded(3,1))
+        finally
+            A.finalize()
+        end
+    end
+
+    @testset "a rectangle cut by three lines" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_rectangle(0,0,0,4,1;tag=1)
+            for (k,x) in enumerate((1,2,3))
+                occ.add_point(x,0,0;tag=8+2k);occ.add_point(x,1,0;tag=9+2k)
+                occ.add_line(8+2k,9+2k;tag=9+k)
+            end
+            out,mp=occ.fragment([(2,1)],[(1,10),(1,11),(1,12)])
+            occ.synchronize()
+            @test uniq(out)==[(2,1),(2,2),(2,3),(2,4),(1,10),(1,11),(1,12)]
+            @test mp==[[(2,1),(2,2),(2,3),(2,4)],[(1,10)],[(1,11)],[(1,12)]]
+            @test tags(0)==collect(1:10)
+            @test tags(1)==collect(10:22)
+            # four edges a piece, each line between two pieces with opposite
+            # signs; where Gmsh starts a piece's wire (and so how it numbers
+            # the piece's fresh edges) is not reproduced: piece 1 starts on
+            # the rectangle's left edge there
+            @test all(s->length(bnd(2,s))==4,1:4)
+            for (k,l) in enumerate((10,11,12))
+                @test l in bnd(2,k+1) && -l in bnd(2,k) ||
+                      -l in bnd(2,k+1) && l in bnd(2,k)
+            end
+            @test cyc(bnd(2,2),[-10,17,11,16])
+            @test cyc(bnd(2,3),[-11,19,12,18])
+            @test bnd(2,1)==[13,15,14,10]
+            @test bnd(2,4)==[20,22,21,-12]
+            for s in 1:4
+                @test occ.get_mass(2,s)≈1.0 rtol=1e-12
+            end
+        finally
+            A.finalize()
+        end
+    end
+
+    @testset "overlapping lines cannot publish an earlier solid split" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_box(0,0,0,1,1,1;tag=1)
+            occ.add_box(0.5,0,0,1,1,1;tag=2)
+            p=[occ.add_point(x,0.5,0.5) for x in (0.15,0.75,0.25,0.6)]
+            lines=[occ.add_line(p[1],p[2]),occ.add_line(p[3],p[4])]
+            before=sort(occ.get_entities())
+            @test_throws "overlapping" occ.fragment([(3,1),(3,2)],[(1,t) for t in lines])
+            @test sort(occ.get_entities())==before
+            @test all(t->isapprox(occ.get_mass(3,t),1;rtol=1e-12),1:2)
+            occ.synchronize()
+            @test tags(3)==[1,2]
+        finally
+            A.finalize()
+        end
+    end
+
+    @testset "a crossing close to an endpoint and a short overlap" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            p=[occ.add_point(x,y,0) for (x,y) in
+               ((0,0),(1,0),(0.001,-0.5),(0.001,0.5))]
+            a=occ.add_line(p[1],p[2])
+            b=occ.add_line(p[3],p[4])
+            out,mp=occ.fragment([(1,a)],[(1,b)])
+            @test out==[(1,1),(1,2),(1,3),(1,4)]
+            @test mp==[[(1,1),(1,2)],[(1,3),(1,4)]]
+            occ.synchronize()
+            v=only(intersect((bnd(1,t) for t in tags(1))...))
+            @test A.model.get_value(0,v,Float64[])≈[0.001,0,0] atol=1e-15
+        finally
+            A.finalize()
+        end
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            p=[occ.add_point(x,0,0) for x in (0,1,0.002,0.004)]
+            a=occ.add_line(p[1],p[2])
+            b=occ.add_line(p[3],p[4])
+            before=sort(occ.get_entities())
+            @test_throws "overlapping" occ.fragment([(1,a)],[(1,b)])
+            @test sort(occ.get_entities())==before
+            occ.synchronize()
+            @test bnd(1,a)==p[1:2] && bnd(1,b)==p[3:4]
+        finally
+            A.finalize()
+        end
+    end
+
+    @testset "edge results at a shared endpoint or a T junction" begin
+        for x in (0.0,0.5)
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                occ=A.model.occ
+                p=[occ.add_point(a,b,0;tag=t) for (a,b,t) in
+                   ((0,0,10),(1,0,11),(x,0,100),(x,1,101))]
+                a=occ.add_line(p[1],p[2])
+                b=occ.add_line(p[3],p[4])
+                out,mp=occ.fragment([(1,a)],[(1,b)])
+                occ.synchronize()
+                @test out==(x==0 ? [(1,1),(1,2)] : [(1,3),(1,4),(1,2)])
+                @test out==vcat(mp...)
+                @test tags(0)==(x==0 ? [1,2,3] : [100,101,102,103])
+                @test length(intersect((bnd(1,t) for (_,t) in out)...))==1
+            finally
+                A.finalize()
+            end
+        end
+    end
+
+    @testset "a second fragment splits an already embedded line" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            v=occ.add_box(0,0,0,1,1,1)
+            a=occ.add_point(0.5,0.5,0.2)
+            b=occ.add_point(0.5,0.5,0.8)
+            c=occ.add_line(a,b)
+            occ.fragment([(3,v)],[(1,c)])
+            occ.synchronize()
+            @test A.mesh.get_embedded(3,v)==[(1,c)]
+            p=occ.add_point(0.5,0.5,0.5)
+            out,mp=occ.fragment([(3,v)],[(0,p)])
+            occ.synchronize()
+            @test mp==[[(3,v)],[(0,p)]]
+            pieces=filter(e->first(e)==1,out)
+            @test pieces==[(1,26),(1,27)]
+            @test filter(e->first(e)==1,A.mesh.get_embedded(3,v))==pieces
+            @test bnd(1,26)==[a,p] && bnd(1,27)==[p,b]
+            @test occ.get_mass(3,v)≈1.0
+        finally
+            A.finalize()
+        end
+    end
+
+    @testset "coincident point operands share an image" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            p=occ.add_point(0,0,0;tag=3)
+            q=occ.add_point(0,0,0;tag=2)
+            occ.synchronize()
+            out,mp=occ.fragment([(0,p)],[(0,q)])
+            @test out==[(0,p)]
+            @test mp==[[(0,p)],[(0,p)]]
+            @test occ.get_entities(0)==out
+            occ.synchronize()
+            @test tags(0)==[p]
+        finally
+            A.finalize()
+        end
+        # A point named explicitly keeps its tag when incident curves
+        # with coincident endpoints are both rebound.
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_point(0,0,0;tag=10)
+            occ.add_point(1,0,0;tag=11)
+            occ.add_point(0,0,0;tag=100)
+            occ.add_point(0,1,0;tag=101)
+            a=occ.add_line(10,11)
+            b=occ.add_line(100,101)
+            out,mp=occ.fragment([(1,a)],[(1,b),(0,100)])
+            occ.synchronize()
+            @test out==[(1,a),(1,b),(0,100),(0,101),(0,102)]
+            @test mp==[[(1,a)],[(1,b)],[(0,100)]]
+            @test bnd(1,a)==[100,101] && bnd(1,b)==[100,102]
+            @test tags(0)==[100,101,102]
+        finally
+            A.finalize()
+        end
+    end
+
+    @testset "a closed interior cut cannot be published as embedded edges" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            f=occ.add_rectangle(0,0,0,1,1)
+            p=[occ.add_point(x,y,0) for (x,y) in
+               ((0.2,0.2),(0.8,0.2),(0.8,0.8),(0.2,0.8))]
+            edges=[(1,occ.add_line(p[i],p[mod1(i+1,4)])) for i in 1:4]
+            before=sort(occ.get_entities())
+            @test_throws "closed chain" occ.fragment([(2,f)],edges)
+            @test sort(occ.get_entities())==before
+            occ.synchronize()
+            @test isempty(A.mesh.get_embedded(2,f))
+            @test occ.get_mass(2,f)≈1.0
+        finally
+            A.finalize()
+        end
+    end
+
+    @testset "two crossing lines; a radial line across an annulus" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_point(0,0,0;tag=1);occ.add_point(1,1,0;tag=2)
+            occ.add_point(0,1,0;tag=3);occ.add_point(1,0,0;tag=4)
+            occ.add_line(1,2;tag=1);occ.add_line(3,4;tag=2)
+            out,mp=occ.fragment([(1,1)],[(1,2)])
+            @test out==[(1,1),(1,2),(1,3),(1,4)]
+            @test mp==[[(1,1),(1,2)],[(1,3),(1,4)]]
+            occ.synchronize()
+            @test bnd(1,1)==[1,2] && bnd(1,2)==[2,3]
+            @test bnd(1,3)==[4,2] && bnd(1,4)==[2,5]
+            @test A.model.get_value(0,2,Float64[])≈[0.5,0.5,0.0] atol=1e-15
+        finally
+            A.finalize()
+        end
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_disk(0,0,0,2,2;tag=1);occ.add_disk(0,0,0,1,1;tag=2)
+            occ.cut([(2,1)],[(2,2)])
+            occ.add_point(2,0,0;tag=100);occ.add_point(1,0,0;tag=101)
+            occ.add_line(100,101;tag=100)
+            out,mp=occ.fragment([(2,1)],[(1,100),(0,100),(0,101)])
+            occ.synchronize()
+            @test uniq(out)==[(2,1),(1,100),(1,101),(1,102),(0,100),(0,101)]
+            @test mp==[[(2,1)],[(1,100)],[(0,100)],[(0,101)]]
+            @test tags(0)==[100,101]
+            @test tags(1)==[100,101,102]
+            @test bnd(1,101)==[100,100] && bnd(1,102)==[101,101]
+            @test bnd(2,1)==[101,-102]
+            @test A.mesh.get_embedded(2,1)==[(1,100)]
+        finally
+            A.finalize()
+        end
+    end
+
+    @testset "a line through two boxes sharing a face" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_box(0,0,0,1,1,1;tag=1);occ.add_box(1,0,0,1,1,1;tag=2)
+            occ.add_point(0.5,0.5,0.5;tag=100);occ.add_point(1.5,0.5,0.5;tag=101)
+            occ.add_line(100,101;tag=100)
+            out,mp=occ.fragment([(3,1),(3,2)],[(1,100),(0,100),(0,101)])
+            occ.synchronize()
+            @test mp==[[(3,1)],[(3,2)],[(1,21),(1,22)],Tuple{Int,Int}[],
+                       Tuple{Int,Int}[]]
+            @test tags(1)[end-1:end]==[21,22]
+            @test tags(0)==collect(1:15)
+            @test A.model.get_value(0,14,Float64[])==[1.0,0.5,0.5]
+            @test bnd(1,21)==[13,14] && bnd(1,22)==[14,15]
+            @test (1,21) in A.mesh.get_embedded(3,1)
+            @test (1,22) in A.mesh.get_embedded(3,2)
+            @test A.mesh.get_embedded(2,2)==[(0,14)]
+            @test occ.get_mass(3,1)≈1.0 rtol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+end
+
+end

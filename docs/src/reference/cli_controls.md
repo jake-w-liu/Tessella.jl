@@ -250,9 +250,7 @@ Mesh 3;
 
 Use the standalone statement with all solids in the first operand. Supply
 points or axis-aligned lines in the second operand, optionally with
-axis-aligned sheets. Set both `Delete` flags. To place a diagonal feed on
-a planar face, imprint both endpoints first, then create the line between
-the resulting points and embed it in the face. Apply groups, mesh controls
+axis-aligned sheets. Set both `Delete` flags. Apply groups, mesh controls
 and periodicity afterwards. Tessella
 constructs new elementary entities and may divide a planar face into several
 rectangles. Select by position and use physical groups when passing the mesh
@@ -261,14 +259,40 @@ to a solver. A selected group can contain more than one elementary face.
 This path requires closed orthogonal shells in an unmeshed model. It limits
 the partition to 256 intervals per axis, 100,000 coordinate cells and 512
 tool curves, with an additional work limit based on the number of entities.
-It does not implement ordered return lists, retained operands, arbitrary
-CAD intersections, or the corresponding mixed point and curve operations
-in the session API. When the statement falls outside this path, the
-recoverable `Could not apply boolean operator` diagnostic is preceded by
-the reason, for example a captured `v() = BooleanFragments` result, a
-missing `Delete` flag, a `Field` defined before the fragment, a diagonal
-curve or a coordinate limit. The model is left unchanged and the script
-continues.
+For a diagonal feed or a captured result, the same preflight checks run
+before the CAD kernel splits the geometry. This example embeds a diagonal
+line and imprints its two endpoints on opposite faces.
+
+```geo
+SetFactory("OpenCASCADE");
+Box(1) = {0,0,0,1,1,1};
+Point(50) = {0.2,0.2,0};
+Point(51) = {0.8,0.7,1};
+Line(55) = {50,51};
+parts() = BooleanFragments{Volume{1}; Delete;}{Curve{55}; Point{50,51}; Delete;};
+```
+
+The list contains one tag per distinct dimension and entity, in traversal
+order. A tag can occur in different dimensions. Gmsh can also repeat visits
+to the same entity. Use the session API when the dimension or the origin of
+each piece matters.
+
+`API.model.occ.fragment` accepts point and curve operands alongside faces
+and solids. The second return value maps each input, objects first and
+tools second, to its surviving entities. A crossing can split a curve into
+several pieces. A line between boundary points can split a planar face.
+When a volume contains an embedded line, query the line boundary for its
+endpoints. Fresh entity numbering and wire start positions may differ
+from Gmsh.
+
+GEO also accepts points and curves on either side of a fragment. For
+example, two crossing lines produce four edges sharing a single vertex.
+Mixed operations with points or curves require automatic result numbering
+and removal of both operand sets. Overlapping curves, closed cuts inside
+a face and cuts through a nonplanar face are unsupported. A rejected
+operation preserves the
+original geometry. In GEO, the diagnostic gives the reason before
+`Could not apply boolean operator`.
 
 ## Protecting input files
 

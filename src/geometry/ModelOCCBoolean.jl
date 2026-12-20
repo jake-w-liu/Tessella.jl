@@ -546,10 +546,15 @@ function _model_occ_boolean_kept_vertex(pub::_ModelOCCBooleanPub,
     return UInt64(0)
 end
 
-# The point of a staged or bound vertex shape.
-_model_occ_boolean_point_of(pub::_ModelOCCBooleanPub,id::UInt64)=
-    haskey(pub.staged,id) ? pub.staged[id].geometry.point :
-        pub.kernel.shapes[id].geometry.point
+# A rebound curve reserves the endpoints before their tags are assigned.
+# Project them onto the same carriers used by the later vertex sweep.
+_model_occ_boolean_fresh_point(pub,s)=_model_occ_boolean_snap_vertex(pub,
+    _model_occ_boolean_exact_point(pub,pub.sm.points[s]))
+function _model_occ_boolean_point_of(pub::_ModelOCCBooleanPub,id::UInt64,s::Int)
+    haskey(pub.staged,id) && return pub.staged[id].geometry.point
+    haskey(pub.kernel.shapes,id) && return pub.kernel.shapes[id].geometry.point
+    return _model_occ_boolean_fresh_point(pub,s)
+end
 
 function _model_occ_boolean_vertex!(pub::_ModelOCCBooleanPub,s::Int,caller)
     skey=(0,s)
@@ -570,6 +575,35 @@ function _model_occ_boolean_vertex!(pub::_ModelOCCBooleanPub,s::Int,caller)
         return kept
     end
     id=_model_occ_boolean_id!(pub)
+    _model_occ_boolean_vertex_stage!(pub,s,id)
+    return id
+end
+
+# A vertex whose shape id is handed out before its tag: Gmsh binds the
+# vertices of an edge rebound 1:1 (`_bind(..., recursive=false)`) and the
+# isolated internal vertices of a face or solid only in `_multiBind`'s last
+# (vertex) sweep, after every fresh edge. Such an id sits in `pub.ids` with
+# no staged record; an edge staged recursively stages it on the spot.
+_model_occ_boolean_vertex_reserved(pub::_ModelOCCBooleanPub,id::UInt64)=
+    !haskey(pub.staged,id) && !haskey(pub.kernel.shapes,id)
+
+function _model_occ_boolean_vertex_reserve!(pub::_ModelOCCBooleanPub,s::Int)
+    skey=(0,s)
+    haskey(pub.ids,skey) && return pub.ids[skey]
+    kid=_model_occ_boolean_reuse(pub,0,s)
+    if kid!=0
+        _model_occ_boolean_keep!(pub,0,s,kid)
+        pub.ids[skey]=kid
+        return kid
+    end
+    id=_model_occ_boolean_id!(pub)
+    pub.ids[skey]=id
+    return id
+end
+
+function _model_occ_boolean_vertex_stage!(pub::_ModelOCCBooleanPub,s::Int,
+                                          id::UInt64)
+    skey=(0,s)
     tag=_model_occ_boolean_tag!(pub,0)
     kid=get(pub.matmap,skey,UInt64(0))
     mesh_size=kid==0 ? get(pub.sm.point_size,s,0.0) :
@@ -590,11 +624,19 @@ function _model_occ_boolean_vertex!(pub::_ModelOCCBooleanPub,s::Int,caller)
         end
     end
     pub.staged[id]=_ModelOCCShape(0,
-        (point=_model_occ_boolean_snap_vertex(pub,
-            _model_occ_boolean_exact_point(pub,pub.sm.points[s])),
+        (point=_model_occ_boolean_fresh_point(pub,s),
         mesh_size=mesh_size),UInt64[])
     push!(pub.planned,(0,tag,id))
     pub.ids[skey]=id
+    return id
+end
+
+# Stage a reserved vertex now (no-op for a staged or kept one).
+function _model_occ_boolean_vertex_finalize!(pub::_ModelOCCBooleanPub,s::Int)
+    id=get(pub.ids,(0,s),UInt64(0))
+    id==0 && return _model_occ_boolean_vertex!(pub,s,pub.caller)
+    _model_occ_boolean_vertex_reserved(pub,id) &&
+        _model_occ_boolean_vertex_stage!(pub,s,id)
     return id
 end
 
@@ -644,10 +686,14 @@ function _model_occ_boolean_box_edge(pub::_ModelOCCBooleanPub,a::Int,b::Int)
     return false
 end
 
-function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller)
+# `rebind` > 0 stages the edge at that tag without binding its vertices
+# (upstream's 1:1 `_bind(shape, dim, tag, false)`): they are reserved for the
+# vertex sweep.
+function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller;
+                                  rebind::Int=0,rev::Bool=false)
     skey=(1,s)
     haskey(pub.ids,skey) && return pub.ids[skey]
-    kid=_model_occ_boolean_reuse(pub,1,s)
+    kid=rebind==0 ? _model_occ_boolean_reuse(pub,1,s) : UInt64(0)
     if kid!=0
         t=_model_occ_boolean_alias(pub,1,s)
         _model_occ_boolean_keep!(pub,1,t,kid)
@@ -673,12 +719,20 @@ function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller)
     else
         _model_occ_boolean_box_edge(pub,a,b)
     end
-    if vrev
-        bid=_model_occ_boolean_vertex!(pub,b,caller)
-        aid=_model_occ_boolean_vertex!(pub,a,caller)
+    # the low-dimensional fragment republishes kernel faces: an edge bound
+    # from a wire that uses it reversed numbers its end vertex first (the
+    # use's start); an edge rebound 1:1 leaves its vertices to the vertex
+    # sweep
+    haskey(pub.desired,_LD_USE_ORDER) && (vrev=rev)
+    if rebind!=0
+        aid=_model_occ_boolean_vertex_reserve!(pub,a)
+        bid=_model_occ_boolean_vertex_reserve!(pub,b)
+    elseif vrev
+        bid=_model_occ_boolean_vertex_finalize!(pub,b)
+        aid=_model_occ_boolean_vertex_finalize!(pub,a)
     else
-        aid=_model_occ_boolean_vertex!(pub,a,caller)
-        bid=_model_occ_boolean_vertex!(pub,b,caller)
+        aid=_model_occ_boolean_vertex_finalize!(pub,a)
+        bid=_model_occ_boolean_vertex_finalize!(pub,b)
     end
     if g===nothing
         kid=get(pub.matmap,(1,s),UInt64(0))
@@ -693,8 +747,8 @@ function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller)
         end
     end
     if get(g,:occ,nothing)===:line && hasproperty(g,:origin)
-        pa=_model_occ_boolean_point_of(pub,aid)
-        pb=_model_occ_boolean_point_of(pub,bid)
+        pa=_model_occ_boolean_point_of(pub,aid,a)
+        pb=_model_occ_boolean_point_of(pub,bid,b)
         carrier=_model_occ_boolean_line_carrier(pub,g,pa,pb)
         if carrier!==nothing
             lo,ld,t0,t1,gap=carrier
@@ -706,7 +760,7 @@ function _model_occ_boolean_edge!(pub::_ModelOCCBooleanPub,s::Int,caller)
         end
     end
     id=_model_occ_boolean_id!(pub)
-    tag=_model_occ_boolean_tag!(pub,1)
+    tag=rebind==0 ? _model_occ_boolean_tag!(pub,1) : rebind
     # publish the id BEFORE the face remap descends: a degenerate edge's
     # `face` record carries the adopting face's pcurve table keyed by that
     # face's edges — the degenerate edge itself included — so the remap's
@@ -744,15 +798,20 @@ function _model_occ_boolean_wire!(pub::_ModelOCCBooleanPub,loop_tag::Int,
     # Gmsh lists the chain (ShapeFix_Wire reorders it) but numbers fresh
     # edges in stored order: a box face reads -1,4,3,-2 over edges bound
     # 1,2,3,4. A sheet's wire is stored as its chain.
+    # (the low-dimensional fragment republishes kernel faces, whose edges
+    # number their vertices from the use's start: `_LD_USE_ORDER`)
+    userev=haskey(pub.desired,_LD_USE_ORDER)
     if stored_rev && length(seq)>2
-        _model_occ_boolean_edge!(pub,abs(seq[1]),caller)
+        _model_occ_boolean_edge!(pub,abs(seq[1]),caller;
+                                 rev=userev && seq[1]<0)
         for k in length(seq):-1:2
-            _model_occ_boolean_edge!(pub,abs(seq[k]),caller)
+            _model_occ_boolean_edge!(pub,abs(seq[k]),caller;
+                                     rev=userev && seq[k]<0)
         end
     end
     uses=Tuple{UInt64,Bool}[]
     for sc in seq
-        eid=_model_occ_boolean_edge!(pub,abs(sc),caller)
+        eid=_model_occ_boolean_edge!(pub,abs(sc),caller;rev=userev && sc<0)
         rev=sc<0
         kept=_model_occ_boolean_alias(pub,1,abs(sc))
         if kept!=abs(sc) && haskey(pub.sm.curves,kept)
@@ -1206,7 +1265,7 @@ function _model_occ_boolean_impl(m::GeoModel,op::Symbol,objects,tools,
         throw(ArgumentError("$caller: OpenCASCADE entity with tag " *
                             "$explicit already exists"))
     for (d,t) in Iterators.flatten((odt,tdt))
-        (d==3 || d==2) || throw(ArgumentError(
+        (d in (2,3) || (op===:fragments && d in (0,1))) || throw(ArgumentError(
             "$caller: OCC Boolean operands of dimension $d are not yet " *
             "supported (volumes and surfaces only)"))
         haskey(kernel.bindings,(d,t)) || throw(ArgumentError(
@@ -1217,6 +1276,24 @@ function _model_occ_boolean_impl(m::GeoModel,op::Symbol,objects,tools,
     in_dt=vcat(obj_dt,tool_dt)
     length(unique(in_dt))==length(in_dt) || throw(ArgumentError(
         "$caller: Boolean operands must be distinct entities"))
+    # curves and points: `ModelOCCBooleanLowDim.jl`
+    if any(e->first(e)<=1,in_dt)
+        # The host solids can be split before a curve is found to be
+        # unsupported. Keep the original kernel live until both steps
+        # succeed. GEO also holds a reference to this kernel.
+        staged=deepcopy(kernel)
+        m.occ_kernel=staged
+        result=try
+            Base.inferencebarrier(_model_occ_boolean_lowdim)(m,op,odt,tdt,
+                requested,removeObject,removeTool,caller;msg_out=msg_out)
+        finally
+            m.occ_kernel=kernel
+        end
+        for name in fieldnames(_ModelNativeOCCKernel)
+            setfield!(kernel,name,getfield(staged,name))
+        end
+        return result
+    end
     # a lone operand under union/fragments/difference maps to itself
     # upstream (A∪∅, fragments of one arg, A−∅ all return A); skipping
     # materialization keeps operands the engine cannot yet
