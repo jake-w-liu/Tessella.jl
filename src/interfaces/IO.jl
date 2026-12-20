@@ -12401,10 +12401,14 @@ function _unv_read_nodes!(io::Base.IO,caller::AbstractString,
     return nothing
 end
 
+# `switch_tags` reads field 3 as the physical and field 4 as the elementary
+# tag (Mesh.SwitchElementTags). A negative elementary tag becomes
+# `entity_base+1`, upstream's `getMaxElementaryNumber(-1)+1` on the model the
+# file is read into (constant while the file is read).
 function _unv_read_elements!(io::Base.IO,caller::AbstractString,
         node_rows::Dict{Int64,Int32},records::Vector{_TextMeshCell},
-        warned::Set{Int},next_elementary::Base.RefValue{Int64},
-        element_labels::Set{Int64},limit::Int)
+        warned::Set{Int},entity_base::Int64,
+        element_labels::Set{Int64},limit::Int;switch_tags::Bool=false)
     while !eof(io)
         stripped=strip(readline(io))
         _unv_separator(stripped) && return nothing
@@ -12416,6 +12420,7 @@ function _unv_read_elements!(io::Base.IO,caller::AbstractString,
         descriptor=_unv_int(fields[2],caller,"UNV element descriptor")
         elementary=_unv_int(fields[3],caller,"UNV elementary tag")
         physical=_unv_int(fields[4],caller,"UNV physical tag")
+        switch_tags && ((elementary,physical)=(physical,elementary))
         _unv_int(fields[5],caller,"UNV element color")
         count=_unv_int(fields[6],caller,"UNV element node count")
         label>=1 || throw(ArgumentError(
@@ -12479,10 +12484,7 @@ function _unv_read_elements!(io::Base.IO,caller::AbstractString,
                 "$caller: UNV element $label references unknown node $(nodelabels[i])"))
             rows[i]=row
         end
-        if elementary<0
-            elementary=next_elementary[]+Int64(1)
-        end
-        next_elementary[]=max(next_elementary[],elementary)
+        elementary<0 && (elementary=entity_base+Int64(1))
         physical<0 && (physical=0)
         0<=elementary<=typemax(Int32) || throw(ArgumentError(
             "$caller: UNV elementary tag $elementary on element $label exceeds Int32"))
@@ -12531,7 +12533,8 @@ end
 # largest group number when a group has that number. Elements other than
 # lines, triangles, quadrangles, tetrahedra, hexahedra and prisms are dropped.
 function _unv_apply_groups(records::Vector{_TextMeshCell},
-                           groups::Vector{Tuple{Int,String,Vector{Int64}}};extra=nothing)
+                           groups::Vector{Tuple{Int,String,Vector{Int64}}};extra=nothing,
+                           switch_tags::Bool=false)
     names=Dict{Tuple{Int,Int},String}()
     isempty(groups) && return records,names
     member=Dict{Int64,Vector{Int}}()
@@ -12558,7 +12561,9 @@ function _unv_apply_groups(records::Vector{_TextMeshCell},
             end
             key[3]
         else
-            p=key[2];haskey(group_names,p) && (p+=maxgroup);p
+            # Upstream picks the elementary slot under SwitchElementTags.
+            p=switch_tags ? key[1] : key[2]
+            haskey(group_names,p) && (p+=maxgroup);p
         end
         # The MSH 2.2 staging stream carries one nonzero group per element.
         # A UNV group dataset also gives unassigned elements a literal group
@@ -12577,13 +12582,13 @@ function _unv_apply_groups(records::Vector{_TextMeshCell},
 end
 
 function _read_unv(io::Base.IO,caller::AbstractString,node_limit::Int,
-                   element_limit::Int;groups=nothing)
+                   element_limit::Int;groups=nothing,switch_tags::Bool=false,
+                   entity_base::Integer=0)
     node_labels=Int64[]
     node_rows=Dict{Int64,Int32}()
     coords=Float64[]
     records=_TextMeshCell[]
     warned=Set{Int}()
-    next_elementary=Ref{Int64}(0)
     element_labels=Set{Int64}()
     while !eof(io)
         line=readline(io)
@@ -12600,7 +12605,7 @@ function _read_unv(io::Base.IO,caller::AbstractString,node_limit::Int,
             _unv_read_nodes!(io,caller,node_labels,node_rows,coords,node_limit)
         elseif number==2412
             _unv_read_elements!(io,caller,node_rows,records,warned,
-                next_elementary,element_labels,element_limit)
+                Int64(entity_base),element_labels,element_limit;switch_tags)
         elseif groups!==nothing && number in (2477,2452,2435)
             _unv_read_groups!(io,groups)
         end
@@ -13140,14 +13145,16 @@ end
 _records_without_physicals(records::Vector{_TextMeshCell})=
     _TextMeshCell[_TextMeshCell(r.label,r.msh,r.nodes,r.elementary,Int64(0)) for r in records]
 
-function _read_foreign_records(path,caller::AbstractString;unv_groups=nothing,read_unv_groups=true)
+function _read_foreign_records(path,caller::AbstractString;unv_groups=nothing,read_unv_groups=true,
+                               switch_tags::Bool=false,entity_base::Integer=0)
     extension=lowercase(splitext(String(path))[2])
     if extension==".unv"
         groups=Tuple{Int,String,Vector{Int64}}[]
         node_labels,coords,records=open(path,"r") do io
             try
                 return _read_unv(io,caller,
-                    Int(typemax(Int32)),Int(typemax(Int32));groups=read_unv_groups ? groups : nothing)
+                    Int(typemax(Int32)),Int(typemax(Int32));groups=read_unv_groups ? groups : nothing,
+                    switch_tags,entity_base)
             catch err
                 err isa InterruptException && rethrow()
                 err isa EOFError && throw(ArgumentError(
@@ -13156,7 +13163,7 @@ function _read_foreign_records(path,caller::AbstractString;unv_groups=nothing,re
             end
         end
         # Mesh.ReadGroupsOfElements (default 1) in the session reader.
-        records,names=_unv_apply_groups(records,groups;extra=unv_groups)
+        records,names=_unv_apply_groups(records,groups;extra=unv_groups,switch_tags)
         return node_labels,coords,records,names
     elseif extension==".mesh"
         node_labels,coords,records=open(path,"r") do io
@@ -13376,9 +13383,46 @@ function _unv_restore_groups!(model,extra)
     return nothing
 end
 
-function _stage_foreign_mesh_file(path;context_lc=1.0,forced_bbox=false,read_unv_groups=true)
+# Mesh.SwitchElementTags of the session being imported into (read by the UNV
+# reader, like upstream's readUNV).
+function _foreign_switch_tags()
+    api=getfield(parentmodule(@__MODULE__),:API)
+    return !iszero(get(api.OPTIONS,"Mesh.SwitchElementTags",0.0))
+end
+
+# Largest entity tag over every dimension of the merge target — upstream's
+# `getMaxElementaryNumber(-1)` before the file's own entities exist.
+function _model_max_entity_tag(model)
+    mod=getfield(parentmodule(@__MODULE__),:Model)
+    result=0
+    for (_,tag) in mod.model_entities(model)
+        result=max(result,Int(tag))
+    end
+    for (_,tag) in keys(model.discrete)
+        result=max(result,Int(tag))
+    end
+    for (_,tag) in keys(model.meshing.imported_entities)
+        result=max(result,Int(tag))
+    end
+    authority=model.meshing.mesh_authority
+    if authority!==nothing
+        for mesh in (authority.mesh,authority.carrier)
+            if mesh!==nothing && hasproperty(mesh,:entity_data) &&
+                    mesh.entity_data!==nothing
+                for (_,tag) in keys(mesh.entity_data.entities)
+                    result=max(result,Int(tag))
+                end
+            end
+        end
+    end
+    return result
+end
+
+function _stage_foreign_mesh_file(path;context_lc=1.0,forced_bbox=false,read_unv_groups=true,
+                                  switch_tags::Bool=_foreign_switch_tags())
     unv_groups=_unv_extra_groups(path)
-    node_labels,coords,records,pnames=_read_foreign_records(path,"API.open";unv_groups,read_unv_groups)
+    node_labels,coords,records,pnames=_read_foreign_records(path,"API.open";unv_groups,
+        read_unv_groups,switch_tags)
     temporary=_foreign_bridge_temp(node_labels,coords,records;
         physical_names=pnames)
     geo=getfield(parentmodule(@__MODULE__),:GeoExec)
@@ -13393,9 +13437,11 @@ function _stage_foreign_mesh_file(path;context_lc=1.0,forced_bbox=false,read_unv
     end
 end
 
-function _stage_foreign_mesh_merge(path,model,seed;context_lc=1.0,forced_bbox=false,read_unv_groups=true)
+function _stage_foreign_mesh_merge(path,model,seed;context_lc=1.0,forced_bbox=false,read_unv_groups=true,
+                                   switch_tags::Bool=_foreign_switch_tags())
     unv_groups=_unv_extra_groups(path)
-    node_labels,coords,records,pnames=_read_foreign_records(path,"API.merge";unv_groups,read_unv_groups)
+    node_labels,coords,records,pnames=_read_foreign_records(path,"API.merge";unv_groups,
+        read_unv_groups,switch_tags,entity_base=_model_max_entity_tag(model))
     # File-local labels are not session UIDs; shift them past the live
     # maxima so a merge never collides with existing nodes or elements.
     temporary=_foreign_bridge_temp(node_labels,coords,records;
