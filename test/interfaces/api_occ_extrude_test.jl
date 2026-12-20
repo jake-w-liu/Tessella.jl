@@ -75,12 +75,12 @@ end
     @test collect(la.geometry.geometry.dir)≈collect((0.0,0.0,1.0))
     lb=kernel.shapes[kernel.bindings[1,lb_tag]]
     @test collect(lb.geometry.geometry.origin)≈collect((2.0,0.0,0.0))
-    # The swept face is a plane through the four corners whose axis
-    # points to the exterior of the profile direction (here +y or -y
-    # depending on traversal: the quad a→b→b'→a'→a yields -y).
+    # The swept face is a plane through the four corners facing d×dE, as
+    # OpenCASCADE's (Gmsh 4.15.2: +y for this +x line swept by +z; its wire
+    # a→a'→b'→b→a, the line used reversed).
     fs=kernel.shapes[kernel.bindings[2,face_tag]]
     @test fs.geometry.kind===:plane
-    @test collect(fs.geometry.geometry.axis)≈collect((0.0,-1.0,0.0))
+    @test collect(fs.geometry.geometry.axis)≈collect((0.0,1.0,0.0))
     @test occ.get_mass(2,face_tag)≈8.0
     @test collect(occ.get_center_of_mass(2,face_tag))≈collect((1.0,0.0,2.0))
 end
@@ -417,5 +417,38 @@ end
         @test occ.get_mass(3,out[2][2])≈3π/4 rtol=1e-13
     finally
         A.finalize()
+    end
+end
+
+@testset "A swept line's face takes Gmsh's normal, wire and mesh orientation" begin
+    # OpenCASCADE's face of a line swept by d faces d×dE of the line as
+    # stored, with the wire [lateral at a, top, lateral at b reversed, the
+    # line reversed]; the face faced dE×d. Gmsh 4.15.2 normals and oriented
+    # boundaries.
+    for (p0,p1,d,normal) in (((0,0,0),(2,0,0),(0,0,4),(0,1,0)),
+                             ((2,0,0),(0,0,0),(0,0,4),(0,-1,0)),
+                             ((0,0,0),(2,0,0),(0,0,-4),(0,-1,0)))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            out=occ.extrude([(1,occ.add_line(occ.add_point(p0...),occ.add_point(p1...)))],d...)
+            occ.synchronize()
+            face=out[2][2]
+            lo,hi=A.model.get_parametrization_bounds(2,face)
+            @test A.model.get_normal(face,(lo.+hi)./2)≈collect(Float64.(normal)) atol=1e-15
+            @test [t for (_,t) in A.model.get_boundary([(2,face)],false,true)]==[2,4,-3,-1]
+            A.mesh.generate(2)
+            _,_,enodes=A.mesh.get_elements(2,face)
+            total=[0.0,0.0,0.0]
+            for k in 1:3:length(first(enodes))
+                P=[A.mesh.get_node(Int(t))[1] for t in first(enodes)[k:k+2]]
+                u=P[2].-P[1]; v=P[3].-P[1]
+                total.+=[u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],u[1]*v[2]-u[2]*v[1]]
+            end
+            @test total≈16.0.*collect(Float64.(normal)) atol=1e-9   # Gmsh: 16 = 2·area
+        finally
+            A.finalize()
+        end
     end
 end

@@ -888,3 +888,108 @@ end
         A.finalize()
     end
 end
+
+@testset "Revolved faces take Gmsh's normals and mesh orientation" begin
+    # OpenCASCADE gives the face a profile edge sweeps the natural normal
+    # dtheta x dE of the edge as stored, and Gmsh binds the faces of a
+    # revolved solid outward, through the solid. Full-turn annulus and disk
+    # faces always faced +n (the plane fit's conic flip undid the requested
+    # side): the radial line r 1->4 swept an annulus facing +z (Gmsh -z), a
+    # rectangle on the axis a bottom disk facing +z used with sign -2 and
+    # meshed inward (Gmsh -z, +2, summed (u x v)_z -24.9). Expected normals at
+    # the parameter middle, and signs, are Gmsh 4.15.2's; a canonical
+    # cylinder or cone record keeps its normal away from the axis, so where
+    # OpenCASCADE's points inward (edge stored descending) the face is bound
+    # reversed and only its sign in the solid differs (not checked).
+    mid(f)=(b=A.model.get_parametrization_bounds(2,f); (b[1].+b[2])./2)
+    function meshsum(f)
+        _,_,enodes=A.mesh.get_elements(2,f)
+        s=[0.0,0.0,0.0]
+        nodes=first(enodes)
+        for k in 1:3:length(nodes)
+            P=[A.mesh.get_node(Int(t))[1] for t in nodes[k:k+2]]
+            u=P[2].-P[1]; v=P[3].-P[1]
+            s.+=[u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],u[1]*v[2]-u[2]*v[1]]
+        end
+        return s
+    end
+    line(p0,p1)=o->(1,o.add_line(o.add_point(p0...),o.add_point(p1...)))
+    function poly(pts)
+        return o->begin
+            p=[o.add_point(q...) for q in pts]
+            (2,o.add_plane_surface([o.add_curve_loop(
+                [o.add_line(p[i],p[mod1(i+1,length(p))]) for i in eachindex(p)])]))
+        end
+    end
+    function quarter_disk(cw)
+        return o->begin
+            c=o.add_point(0,0,0); b=o.add_point(1,0,0); t=o.add_point(0,0,1)
+            (2,o.add_plane_surface([o.add_curve_loop(cw ?
+                [o.add_line(b,c),o.add_line(c,t),o.add_circle_arc(t,c,b)] :
+                [o.add_circle_arc(b,c,t),o.add_line(t,c),o.add_line(c,b)])]))
+        end
+    end
+    function arc_ring_cw(o)
+        c=o.add_point(2,0,0); b=o.add_point(3,0,0); t=o.add_point(2,0,1)
+        return (2,o.add_plane_surface([o.add_curve_loop(
+            [o.add_line(b,c),o.add_line(c,t),o.add_circle_arc(t,c,b)])]))
+    end
+    s=sqrt(0.5); c=0.5; h=sqrt(0.5)
+    # (profile, angle, [(face, normal, sign or nothing)], [(face, mesh direction)])
+    cases=(
+        (line((1,0,0),(4,0,0)),2π,[(1,(0,0,-1),nothing)],[(1,(0,0,-1))]),
+        (line((1,0,0),(4,0,0)),π/2,[(1,(0,0,-1),nothing)],[(1,(0,0,-1))]),
+        (line((4,0,0),(1,0,0)),2π,[(1,(0,0,1),nothing)],[]),
+        (line((0,0,0),(1,0,0)),2π,[(1,(0,0,-1),nothing)],[(1,(0,0,-1))]),
+        (line((2,0,0),(2,0,3)),2π,[(1,(-1,0,0),nothing)],[]),
+        (line((2,0,3),(2,0,0)),2π,[(1,(1,0,0),nothing)],[]),
+        (line((2,0,3),(2,0,0)),π/2,[(1,(-s,-s,0),nothing)],[(1,(-s,-s,0))]),
+        (line((3,0,2),(1,0,0)),2π,[(1,(s,0,s),nothing)],[]),
+        (line((0,0,1),(1,0,0)),π/2,[(1,(-c,-c,-h),nothing)],[]),
+        (poly([(0,0,0),(2,0,0),(2,0,5),(0,0,5)]),2π,
+         [(2,(0,0,-1),1),(3,(-1,0,0),1),(4,(0,0,1),1)],[(2,(0,0,-1)),(4,(0,0,1))]),
+        (poly([(0,0,0),(2,0,0),(2,0,5),(0,0,5)]),π/2,
+         [(2,(0,0,-1),1),(3,(s,s,0),1),(4,(0,0,1),1),(5,(-1,0,0),-1)],[(5,(-1,0,0))]),
+        (poly([(0,0,0),(0,0,5),(2,0,5),(2,0,0)]),2π,
+         [(2,(0,0,1),-1),(3,(-1,0,0),nothing),(4,(0,0,-1),-1)],[(2,(0,0,1)),(4,(0,0,-1))]),
+        (poly([(1,0,0),(2,0,0),(2,0,1),(1,0,1)]),2π,
+         [(2,(0,0,-1),1),(3,(-1,0,0),1),(4,(0,0,1),1),(5,(1,0,0),nothing)],[]),
+        (poly([(1,0,0),(1,0,1),(2,0,1),(2,0,0)]),π/2,
+         [(2,(-s,-s,0),-1),(3,(0,0,1),-1),(4,(s,s,0),nothing),(5,(0,0,-1),-1),
+          (6,(-1,0,0),1)],[(2,(-s,-s,0)),(6,(-1,0,0))]),
+        (quarter_disk(false),π/2,[(2,(c,c,h),1),(3,(0,0,-1),1),(4,(-1,0,0),-1)],[]),
+        (quarter_disk(true),2π,[(2,(0,0,-1),-1),(3,(-h,0,h),-1)],[(2,(0,0,-1))]),
+        (arc_ring_cw,π/2,[(2,(0,0,-1),-1),(3,(-s,-s,0),-1),(4,(c,c,h),-1),
+                          (5,(-1,0,0),1)],[(4,(c,c,h))]))
+    for (make,angle,normals,meshes) in cases
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            o=A.model.occ
+            out=o.revolve([make(o)],0,0,0,0,0,1,angle)
+            o.synchronize()
+            volumes=[t for (d,t) in out if d==3]
+            signs=Dict{Int,Int}()
+            for v in volumes, (_,t) in A.model.get_boundary([(3,v)],false,true)
+                signs[abs(t)]=sign(t)
+            end
+            for (f,normal,sgn) in normals
+                @test A.model.get_normal(f,mid(f))≈collect(Float64.(normal)) atol=1e-12
+                sgn===nothing || @test signs[f]==sgn
+            end
+            for v in volumes
+                @test o.get_mass(3,v)>0
+            end
+            if !isempty(meshes)
+                A.option("Mesh.MeshSizeMax",0.5)
+                A.mesh.generate(2)
+                for (f,direction) in meshes
+                    total=meshsum(f)
+                    @test total'*collect(Float64.(direction))>0.9*sqrt(total'*total)
+                end
+            end
+        finally
+            A.finalize()
+        end
+    end
+end
