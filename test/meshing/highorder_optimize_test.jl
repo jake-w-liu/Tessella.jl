@@ -174,6 +174,22 @@ end
         @test bad_mid in boundary_mids
     end
 
+    @testset "coordinate views relocate like matrices" begin
+        # The engine accepts any AbstractMatrix{Float64}; a view used to stop
+        # at a Matrix-only element check with a MethodError.
+        coords, tet10, _, _, _ =
+            _opt_fan10(moves=Dict((1,5)=>(_OPT_SHIFT,-_OPT_SHIFT,0.0)))
+        dense = copy(coords)
+        padded = hcat(copy(coords), zeros(3,2))
+        shared = view(padded, :, 1:size(coords,2))
+        a = optimize_p2_tet_interior!(dense, tet10, trues(size(coords,2));
+                                      itermax=60, passes=10)
+        b = optimize_p2_tet_interior!(shared, tet10, trues(size(coords,2));
+                                      itermax=60, passes=10)
+        @test a == b && a[1] >= 1
+        @test shared == dense
+    end
+
     @testset "corners never move" begin
         coords, tet10, _, _, _ =
             _opt_fan10(moves=Dict((1,5)=>(_OPT_SHIFT,-_OPT_SHIFT,0.0)))

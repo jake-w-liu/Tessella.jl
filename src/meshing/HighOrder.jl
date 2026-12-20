@@ -1982,7 +1982,7 @@ function _p2_element_conn(conn, rows::Int, what::AbstractString,
     return T
 end
 
-function _p2_element_check(coords::Matrix{Float64}, conn::Matrix{Int32},
+function _p2_element_check(coords::AbstractMatrix{Float64}, conn::Matrix{Int32},
                            what::AbstractString, caller::AbstractString)
     nn = size(coords, 2)
     @inbounds for t in axes(conn, 2), k in axes(conn, 1)
