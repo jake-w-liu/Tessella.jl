@@ -129,6 +129,23 @@ end
             _errtext(()->occ.add_wedge(0.0,0.0,0.0,ext...)))
     end
     @test length(occ.get_entities())==before
+    # BRepPrim_GWedge's Standard_DomainError (Gmsh 4.15.2): spans up to
+    # Precision::Confusion, and a top extent below the ridge. A mirrored
+    # wedge whose ltx crosses the x=0 edge would be a self-intersecting
+    # bow-tie profile (mass 0.25 and centroid y=0 for ltx=-0.5).
+    for ext in ((1e-7,1.0,1.0),(1.0,-1e-7,1.0),(1.0,1.0,1e-7))
+        @test occursin("Degenerate wedge",
+            _errtext(()->occ.add_wedge(0.0,0.0,0.0,ext...)))
+    end
+    @test occ.get_mass(3,occ.add_wedge(5.0,0.0,0.0,1.5e-7,1.0,1.0))≈7.5e-8 rtol=1e-9
+    occ.remove([(3,maximum(last.(occ.get_entities(3))))],true)
+    for (dx,lt) in ((1.0,-0.5),(1.0,-1e-12),(-1.0,0.5))
+        @test occursin("Standard_DomainError",
+            _errtext(()->occ.add_wedge(0.0,0.0,0.0,dx,1.0,1.0;ltx=lt)))
+    end
+    @test occ.get_mass(3,occ.add_wedge(5.0,0.0,0.0,-1.0,-1.0,-1.0;ltx=-0.5))≈0.75
+    occ.remove([(3,maximum(last.(occ.get_entities(3))))],true)
+    @test length(occ.get_entities())==before
     # Non-finite inputs reject on each slot.
     @test occursin("must be finite",
         _errtext(()->occ.add_wedge(NaN,0.0,0.0,1.0,1.0,1.0)))

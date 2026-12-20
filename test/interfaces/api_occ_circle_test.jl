@@ -153,11 +153,59 @@ end
     @test occursin("3-element vector",_errtext(()->occ.add_circle(0,0,0,1;zAxis="z")))
     @test occursin("must be finite",_errtext(()->occ.add_circle(0,0,0,1;angle1=NaN)))
     @test occ.get_entities(1)==[]
-    # Angle swap: [max,min] input trims CCW min→max like upstream's
-    # Geom_TrimmedCurve parameter swap.
+    # A decreasing pair is no swap: Geom_TrimmedCurve's periodic adjustment
+    # runs forward from angle1 through 2π (Gmsh 4.15.2: 3π/2..5π/2).
     @test occ.add_circle(0,0,0,1;angle1=3π/2,angle2=π/2)==1
     occ.synchronize()
-    @test A.model.get_parametrization_bounds(1,1)==([π/2],[3π/2])
+    @test A.model.get_parametrization_bounds(1,1)==([3π/2],[5π/2])
+end
+
+@testset "OCC add_circle/add_ellipse trim like Geom_TrimmedCurve" begin
+    # Gmsh 4.15.2 getParametrizationBounds, boundary vertices and lengths
+    # (circle r=1; the ellipse 2×1 lengths are exact quarter multiples,
+    # 9.688448220547676/4 each, where OCC's GProp drifts by up to 1.3e-3).
+    quarter=2.422112055136919
+    for (a1,a2,lo,hi,ends,quarters) in (
+            (π/2,0.0,π/2,2π,2,3),(0.0,-π/2,0.0,3π/2,2,3),
+            (-π/2,π/2,3π/2,5π/2,2,2),(0.0,3π,0.0,π,2,2),
+            (7.0,8.0,7.0-2π,8.0-2π,2,nothing),
+            (1.0,1.0+2π,1.0,1.0+2π,0,4),(2π,0.0,0.0,2π,0,4),
+            (-2π,0.0,0.0,2π,0,4),(-π,π,π,3π,0,4))
+        occ=_occ_setup()
+        c=occ.add_circle(0,0,0,1;angle1=a1,angle2=a2)
+        e=occ.add_ellipse(5,0,0,2,1;angle1=a1,angle2=a2)
+        occ.synchronize()
+        for t in (c,e)
+            l,h=A.model.get_parametrization_bounds(1,t)
+            @test only(l)≈lo atol=1e-14
+            @test only(h)≈hi atol=1e-14
+            @test length(A.model.get_boundary([(1,t)]))==ends
+        end
+        # A closed trimmed conic has one vertex (BRepLib_MakeEdge).
+        @test length(A.model.get_entities(0))==(ends==0 ? 2 : 4)
+        @test occ.get_mass(1,c)≈hi-lo rtol=1e-14
+        quarters===nothing ||
+            @test occ.get_mass(1,e)≈quarters*quarter rtol=1e-12
+        if ends==2
+            p=A.model.get_value(0,abs(last(first(A.model.get_boundary([(1,c)])))),Float64[])
+            @test collect(p)≈[cos(lo),sin(lo),0.0] atol=1e-15
+        end
+        A.finalize()
+    end
+    # A disk bounded by the -π..π circle meshes (one seam vertex; Gmsh
+    # 4.15.2: 123 nodes, 212 triangles at Mesh.MeshSizeMax 0.2).
+    occ=_occ_setup()
+    c=occ.add_circle(0,0,0,1;angle1=-π,angle2=π)
+    s=occ.add_plane_surface([occ.add_curve_loop([c])])
+    occ.synchronize()
+    @test A.model.get_entities(0)==[(0,1)]
+    @test collect(A.model.get_value(0,1,Float64[]))≈[-1.0,0.0,0.0] atol=1e-15
+    @test occ.get_mass(2,s)≈π rtol=1e-14
+    A.option("Mesh.MeshSizeMax",0.2)
+    A.mesh.generate(2)
+    @test length(A.mesh.get_nodes()[1])==123
+    @test length(A.mesh.get_elements_by_type(2)[1])==212
+    A.finalize()
 end
 
 @testset "OCC circle end-to-end mesh" begin
@@ -185,4 +233,67 @@ end
     @test interior≈[sqrt(0.5),sqrt(0.5),0.0] atol=1e-10
     @test on_center==1
     @test on_arc+on_full+on_center==length(pts)
+end
+
+@testset "Closed circles starting off zero sweep like full circles" begin
+    # add_circle(a, a+2π) is one closed edge whose parameter starts at the
+    # periodic image of a (5.58 for -6.986, with a span of 2π-ulp; π for
+    # -π). The prism seam, its top circle and the torus meridian legs
+    # follow that start: Gmsh 4.15.2 extrudes and revolves these disks to
+    # the analytic π and 2π·3·π (or π·3·π/2) volumes, and so does this.
+    function tet_volume()
+        _,conn=A.mesh.get_elements_by_type(4)
+        nodes,xyz,_=A.mesh.get_nodes()
+        P=Dict(Int(nodes[i])=>xyz[3i-2:3i] for i in eachindex(nodes))
+        total=0.0; smallest=Inf
+        for k in 1:4:length(conn)
+            a,b,c,d=(P[Int(conn[k+j])] for j in 0:3)
+            u=b-a; w=c-a; z=d-a
+            v=(u[1]*(w[2]*z[3]-w[3]*z[2])-u[2]*(w[1]*z[3]-w[3]*z[1])+
+               u[3]*(w[1]*z[2]-w[2]*z[1]))/6
+            total+=v; smallest=min(smallest,v)
+        end
+        return total,smallest
+    end
+    # quarter torus of the unit disk 3 from the axis: centroid
+    # (R²+a²/4)/R·sin(α/2)/(α/2) from the axis, along the bisector
+    arm=(9.25/3)*sin(π/4)/(π/4)*sqrt(0.5)
+    for a1 in (0.4,-6.986,-π)
+        for (dz,zc) in ((1.0,0.5),(-1.0,-0.5))
+            occ=_occ_setup()
+            c=occ.add_circle(0,0,0,1;angle1=a1,angle2=a1+2π)
+            s=occ.add_plane_surface([occ.add_curve_loop([c])])
+            out=occ.extrude([(2,s)],0,0,dz)
+            occ.synchronize()
+            v=last(only(filter(e->e[1]==3,out)))
+            @test occ.get_mass(3,v)≈π rtol=1e-13
+            @test collect(occ.get_center_of_mass(3,v))≈[0,0,zc] atol=1e-13
+            A.option("Mesh.MeshSizeMax",0.3)
+            A.mesh.generate(3)
+            total,smallest=tet_volume()
+            @test smallest>0
+            @test total≈π rtol=0.02
+            A.finalize()
+        end
+        for (ax,angle,mass,zc) in ((1.0,π/2,3π^2/2,-arm),(-1.0,π/2,3π^2/2,arm),
+                                   (1.0,2π,6π^2,0.0))
+            occ=_occ_setup()
+            c=occ.add_circle(0,0,0,1;angle1=a1,angle2=a1+2π)
+            s=occ.add_plane_surface([occ.add_curve_loop([c])])
+            out=occ.revolve([(2,s)],0,3,0,ax,0,0,angle)
+            occ.synchronize()
+            v=last(only(filter(e->e[1]==3,out)))
+            @test occ.get_mass(3,v)≈mass rtol=1e-13
+            @test collect(occ.get_center_of_mass(3,v))≈
+                [0,angle==2π ? 3.0 : 3-arm,zc] atol=1e-12
+            if angle!=2π
+                A.option("Mesh.MeshSizeMax",0.3)
+                A.mesh.generate(3)
+                total,smallest=tet_volume()
+                @test smallest>0
+                @test total≈mass rtol=0.02
+            end
+            A.finalize()
+        end
+    end
 end

@@ -754,8 +754,18 @@ function _model_occ_add_wedge!(m::GeoModel,x,y,z,dx,dy,dz;
     ey=_finite_scalar(dy,caller,"dy")
     ez=_finite_scalar(dz,caller,"dz")
     lt=_finite_scalar(ltx,caller,"ltx")
-    (ex==0.0 || ey==0.0 || ez==0.0) && throw(ArgumentError(
+    # BRepPrim_GWedge raises Standard_DomainError for a span up to
+    # Precision::Confusion (Gmsh 4.15.2: 1e-7 fails, 1.5e-7 is a wedge), as
+    # `add_box` does.
+    (abs(ex)<=_OCC_CONFUSION || abs(ey)<=_OCC_CONFUSION ||
+     abs(ez)<=_OCC_CONFUSION) && throw(ArgumentError(
         "$caller: Degenerate wedge"))
+    # It also refuses a top extent below the ridge (ltx<0). The mirrored
+    # extents this kernel accepts keep that rule: a top extent across the
+    # x=0 edge from dx would cross the profile into a bow-tie.
+    lt*ex<0.0 && throw(ArgumentError(
+        "$caller: OpenCASCADE exception Standard_DomainError: ltx lies " *
+        "across the x=0 edge from dx"))
     axis_dir=if isempty(zAxis)
         (0.0,0.0,1.0)
     else

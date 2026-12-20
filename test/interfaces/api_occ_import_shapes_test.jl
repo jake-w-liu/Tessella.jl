@@ -99,3 +99,32 @@ end
         A.finalize()
     end
 end
+
+@testset "Imported B-spline edges keep their curve domain and exact plane pcurves" begin
+    # An unclamped (periodic) knot vector extends past the curve's domain
+    # [u_(p+1), u_(m-p)]; the edge spanned the whole vector, so the closed
+    # IGES 126 curve measured 4.422 on [-3,15] (Gmsh 4.15.2: 2.709 on
+    # [0,12]) and a STEP plate with that hole 5.014. On the plane the hole's
+    # exact pcurve is the B-spline of the projected poles: area
+    # 6 - 0.5733247420398 (Green's theorem), Gmsh 5.426692.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        occ.import_shapes(joinpath(FIX,"occ_iges_closed_unclamped_bspline.igs"))
+        occ.synchronize()
+        c=only(t for (d,t) in A.model.get_entities(1))
+        lo,hi=A.model.get_parametrization_bounds(1,c)
+        @test (lo,hi)==([0.0],[12.0])
+        @test occ.get_mass(1,c)≈2.709207965 rtol=1e-9
+        A.model.add("plate")
+        @test occ.import_shapes(joinpath(FIX,"occ_step_plate_periodic_bspline_hole.step"))==[(2,1)]
+        occ.synchronize()
+        spline=only(t for (d,t) in A.model.get_entities(1) if A.model.get_type(1,t)=="BSpline")
+        @test A.model.get_parametrization_bounds(1,spline)==([0.0],[12.0])
+        @test occ.get_mass(1,spline)≈2.70920796495993 rtol=1e-12
+        @test occ.get_mass(2,1)≈6-0.5733247420398125 rtol=1e-12
+    finally
+        A.finalize()
+    end
+end

@@ -306,3 +306,161 @@ end
         A.finalize()
     end
 end
+
+@testset "A refused fillet or chamfer leaves the kernel unchanged" begin
+    # Gmsh validates before it edits OCC_Internals. Tessella's builders
+    # refuse some requests late (after rebuilding faces): the kernel and
+    # the entity list must still be the ones from before the call.
+    A.initialize(); occ=A.model.occ
+    try
+        A.option("General.Terminal",0)
+        b=occ.add_box(0,0,0,1,1,1); c=occ.add_cylinder(0.5,0.5,-0.1,0,0,1.2,0.2)
+        out,_=occ.cut([(3,b)],[(3,c)]); occ.synchronize(); v=out[1][2]
+        top=[t for (d,t) in occ.get_entities_in_bounding_box(
+                 -0.01,-0.01,0.99,1.01,0.01,1.01;dim=1)]
+        rim=[t for (d,t) in occ.get_entities_in_bounding_box(
+                 0.29,0.29,0.99,0.71,0.71,1.01;dim=1)]
+        m=A._with_model(identity); k0=deepcopy(m.occ_kernel); e0=occ.get_entities()
+        ok=try
+            occ.fillet([v],vcat(top,rim),[0.05]); true
+        catch err
+            err isa ArgumentError || rethrow(); false
+        end
+        if ok   # Gmsh 4.15.2 builds this one
+            occ.synchronize()
+            @test occ.get_mass(3,v)≈0.8730879495171546 rtol=1e-6
+        else
+            @test m.occ_kernel==k0
+            @test occ.get_entities()==e0
+        end
+        # a 1e-6 box chamfered at two edges by 1e-7 fails while building a
+        # face, after the old shell was released (Gmsh refuses the scale)
+        A.model.add("tiny"); s=1e-6
+        w=occ.add_box(0,0,0,s,s,s); occ.synchronize()
+        edges=[t for (d,t) in occ.get_entities(1)
+               if maximum(abs.(occ.get_bounding_box(1,t)[1:3]))<1e-12][1:2]
+        faces=[A.model.get_adjacencies(1,t)[1][1] for t in edges]
+        m=A._with_model(identity); k0=deepcopy(m.occ_kernel)
+        threw=try
+            occ.chamfer([w],edges,faces,[0.1s]); false
+        catch err
+            err isa ArgumentError || rethrow(); true
+        end
+        if threw
+            @test m.occ_kernel==k0
+            occ.synchronize()
+            @test occ.get_mass(3,w)≈s^3 rtol=1e-9
+        end
+    finally
+        A.finalize()
+    end
+end
+
+@testset "Rim fillets keep one seam edge with its pcurve" begin
+    # The lateral face uses its seam twice; both uses must move to one
+    # truncated edge. A second copy without a pcurve made get_mass throw
+    # (KeyError) after any cylinder, hole or sphere-zone rim fillet.
+    # Gmsh 4.15.2: 5 / 7 curves, volumes 0.778957433419712 and
+    # 0.772516703441976; the hole rim 17 curves, 0.8736244541086609.
+    for (rims,ncurves,volume) in (([1],5,0.778957433419712),
+                                  ([3],5,0.778957433419712),
+                                  ([1,3],7,0.772516703441976))
+        A.initialize(); occ=A.model.occ
+        try
+            A.option("General.Terminal",0)
+            v=occ.add_cylinder(0,0,0,0,0,1,0.5); occ.synchronize()
+            r=occ.fillet([v],rims,[0.1]); occ.synchronize()
+            @test length(occ.get_entities(1))==ncurves
+            @test occ.get_mass(3,r[1][2])≈volume rtol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+    A.initialize(); occ=A.model.occ
+    try
+        A.option("General.Terminal",0)
+        b=occ.add_box(0,0,0,1,1,1); c=occ.add_cylinder(0.5,0.5,-0.1,0,0,1.2,0.2)
+        out,_=occ.cut([(3,b)],[(3,c)]); occ.synchronize(); v=out[1][2]
+        rim=[t for (d,t) in occ.get_entities_in_bounding_box(
+                 0.29,0.29,0.99,0.71,0.71,1.01;dim=1)]
+        r=occ.fillet([v],rim,[0.05]); occ.synchronize()
+        @test [length(occ.get_entities(d)) for d in 0:3]==[11,17,8,1]
+        @test occ.get_mass(3,r[1][2])≈0.8736244541086609 rtol=1e-10
+    finally
+        A.finalize()
+    end
+end
+
+@testset "Concave straight edges are refused, not filleted as convex" begin
+    # The inner edge of an extruded L is concave: Gmsh 4.15.2 adds material
+    # (3 + r²(1-π/4) = 3.002146). The convexity probe on the bisector of
+    # the outward normals passed for every edge, so this was cut like a
+    # convex edge (2.996441). Concave fillets are documented unsupported.
+    A.initialize(); occ=A.model.occ
+    try
+        A.option("General.Terminal",0)
+        pts=[occ.add_point(p...,0) for p in [(0,0),(2,0),(2,1),(1,1),(1,2),(0,2)]]
+        ls=[occ.add_line(pts[i],pts[mod1(i+1,6)]) for i in 1:6]
+        s=occ.add_plane_surface([occ.add_curve_loop(ls)])
+        ex=occ.extrude([(2,s)],0,0,1); occ.synchronize()
+        v=only(t for (d,t) in ex if d==3)
+        inner=[t for (d,t) in occ.get_entities_in_bounding_box(
+                   0.99,0.99,-0.01,1.01,1.01,1.01;dim=1)]
+        outer=[t for (d,t) in occ.get_entities_in_bounding_box(
+                   1.99,-0.01,-0.01,2.01,0.01,1.01;dim=1)]
+        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
+        @test occursin("concave",_errtext(()->occ.fillet([v],inner,[0.1])))
+        @test m.occ_kernel==k0
+        # the convex edge at (2,0) still fillets: 3 - r²(1-π/4)
+        r=occ.fillet([v],outer,[0.1]); occ.synchronize()
+        @test occ.get_mass(3,r[1][2])≈3-0.01*(1-π/4) rtol=1e-12
+    finally
+        A.finalize()
+    end
+end
+
+@testset "A straight-edge fillet keeps the holes of the faces it rebuilds" begin
+    # Filleting a top edge of a box drilled through rebuilds the top face:
+    # it must keep its hole (Gmsh 4.15.2: area 0.9-0.04π, volume
+    # 1-0.04π-r²(1-π/4)). Only the first wire was rebuilt: area 0.9.
+    A.initialize(); occ=A.model.occ
+    try
+        A.option("General.Terminal",0)
+        b=occ.add_box(0,0,0,1,1,1); c=occ.add_cylinder(0.5,0.5,-0.1,0,0,1.2,0.2)
+        out,_=occ.cut([(3,b)],[(3,c)]); occ.synchronize(); v=out[1][2]
+        e=[t for (d,t) in occ.get_entities_in_bounding_box(
+               -0.01,-0.01,0.99,1.01,0.01,1.01;dim=1)]
+        r=occ.fillet([v],e,[0.1]); occ.synchronize()
+        top=only(t for (d,t) in occ.get_entities_in_bounding_box(
+                     -0.01,-0.01,0.99,1.01,1.01,1.01;dim=2))
+        @test length(occ.get_curve_loops(top)[1])==2
+        @test occ.get_mass(2,top)≈0.9-0.04π rtol=1e-13
+        @test occ.get_mass(3,r[1][2])≈1-0.04π-0.01*(1-π/4) rtol=1e-12
+    finally
+        A.finalize()
+    end
+end
+
+@testset "A curve listed twice is filleted or chamfered once" begin
+    # Gmsh 4.15.2 ignores repeated curves. A repeat added a second blend
+    # face (chamfer [a,a]: 1.01, larger than the box) or failed inside the
+    # corner planner (fillet [a,a,b]).
+    for (op,tags,volume,counts) in (
+            (:chamfer,[1,1],0.995,[10,15,7,1]),
+            (:chamfer,[1,1,4],0.9903333333333333,[11,17,8,1]),
+            (:fillet,[1,1],1-0.01*(1-π/4),[10,15,7,1]),
+            (:fillet,[1,1,4],0.9958038336078203,[11,17,8,1]))
+        A.initialize(); occ=A.model.occ
+        try
+            A.option("General.Terminal",0)
+            v=occ.add_box(0,0,0,1,1,1); occ.synchronize()
+            r=op===:fillet ? occ.fillet([v],tags,[0.1]) :
+                occ.chamfer([v],tags,0.1,0.1)
+            occ.synchronize()
+            @test occ.get_mass(3,r[1][2])≈volume rtol=1e-10
+            @test [length(occ.get_entities(d)) for d in 0:3]==counts
+        finally
+            A.finalize()
+        end
+    end
+end
