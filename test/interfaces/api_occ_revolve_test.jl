@@ -628,3 +628,27 @@ end
         A.finalize()
     end
 end
+
+@testset "Revolve angles within Precision::Angular of a turn are full turns" begin
+    # Gmsh 4.15.2 revolves prevfloat(2π), 2π-1e-13, nextfloat(2π) and
+    # 25*(2π/25) fully (counts 4/8/5/1); one ulp short built a partial
+    # turn with coincident duplicate faces, one ulp over was rejected.
+    # recombine is read as an int (2 recombines; it raised InexactError).
+    for angle in (2π,prevfloat(2π),2π-1e-13,nextfloat(2π),25*(2π/25))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            p=[occ.add_point(r,0,h) for (r,h) in [(1,0),(2,0),(2,1),(1,1)]]
+            f=occ.add_plane_surface([occ.add_curve_loop(
+                [occ.add_line(p[i],p[mod1(i+1,4)]) for i in 1:4])])
+            out=occ.revolve([(2,f)],0,0,0,0,0,1,angle;
+                            numElements=[4],recombine=2)
+            occ.synchronize()
+            @test [length(A.model.get_entities(d)) for d in 0:3]==[4,8,5,1]
+            @test occ.get_mass(3,out[2][2])≈3π rtol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+end

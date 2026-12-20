@@ -529,6 +529,14 @@ function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,caller)
     return cap_tag,solid_tag,[tag for (_,tag) in laterals]
 end
 
+# Gmsh reads `recombine` as an int: any nonzero value recombines
+# (`recombine=2` raised InexactError from Bool(2)).
+function _model_occ_sweep_flag(value,caller)
+    value isa Bool && return value
+    value isa Real && isfinite(value) && return !iszero(value)
+    throw(ArgumentError("$caller: recombine must be a Bool or a number"))
+end
+
 # `numElements`/`heights`/`recombine` — the OCC sweep meshing options.
 # Upstream attaches `ExtrudeParams` (`mesh.ExtrudeMesh`) to every entity the
 # sweep creates; here the equivalent `_GeoExtrudeParams` record plus the
@@ -564,7 +572,8 @@ function _model_occ_sweep_mesh_params(num_elements,heights,recombine,caller)
         "$caller: heights must be normalized to 1 — the last cumulative " *
         "layer boundary is the swept cap"))
     return (layers=layers,heights=hs,scale_last=false,
-            recombine=Bool(recombine),quad_to_tri=:none,
+            recombine=_model_occ_sweep_flag(recombine,caller),
+            quad_to_tri=:none,
             recomb_laterals=false)::_GeoExtrudeParams
 end
 
@@ -1977,6 +1986,10 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
     a==0.0 && throw(ArgumentError("$caller: angle must be nonzero"))
     # Revolving by -a about n is the same as a about -n.
     a<0.0 && (a=-a; n=_occ3_scale(n,-1.0))
+    # BRepSweep_Revol closes a sweep within Precision::Angular of a turn
+    # (Gmsh 4.15.2 revolves prevfloat(2π), 2π-1e-13 and 25*(2π/25) fully;
+    # a partial turn one ulp short left coincident duplicate faces)
+    abs(a-_OCC_TWO_PI)<=1e-12 && (a=_OCC_TWO_PI)
     a<=_OCC_TWO_PI || throw(ArgumentError(
         "$caller: angle magnitude must not exceed 2*Pi"))
     full=a==_OCC_TWO_PI
