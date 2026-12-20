@@ -163,3 +163,100 @@ end
         A.finalize()
     end
 end
+
+@testset "Smooth lofts skin the sections like OpenCASCADE (Gmsh 4.15.2)" begin
+    # BRepOffsetAPI_ThruSections approximates the compatible section poles
+    # in v with Approx_BSplComputeLine: chord-length parameters over the
+    # poles of the whole (closed) section, one Bezier of degree nsec-1 when
+    # maxDegree allows it, else knots at fractional-index parameters (or the
+    # C2 cubic through every section). Tessella used section barycentres and
+    # capped the degree at 3 (s3 3.90417, s5 8.09329 against 7.36348).
+    # Volumes: Gmsh's getMass where it integrates its own surface to 1e-12,
+    # else 16-point Gauss per knot span of Gmsh's surface (GProp is off by up
+    # to 6.3e-5 on knotted patches: s5 maxDegree=3 7.5502523407, maxDegree=2
+    # 8.8098819199, 12 sections 65.3067149940).
+    sq(o,h,z,dx)=begin
+        ps=[o.add_point(dx+h*a,h*b,z) for (a,b) in ((1,1),(-1,1),(-1,-1),(1,-1))]
+        o.add_curve_loop([o.add_line(ps[i],ps[mod1(i+1,4)]) for i in 1:4])
+    end
+    s3=[(1,0,0),(0.5,1,0),(0.8,2.5,0)]
+    s4=[(1,0,0),(0.5,1,0.1),(0.8,2.5,0),(0.6,3.0,0.2)]
+    s5=[(1,0,0),(0.5,1,0.1),(0.8,2.5,0),(0.6,3.0,0.2),(1.1,4.5,0)]
+    s3x=[(1,0,0),(0.5,1,0.3),(0.8,2.5,0)]
+    spec(n)=[(1+0.3*sin(1.7i),0.6i+0.08i^2,0.04i*(-1)^i) for i in 0:n-1]
+    flat(km)=reduce(vcat,[fill(k,m) for (k,m) in km])
+    # Gmsh's getValue on surface 1 at (u,v)
+    md2pts=[((0.3,0.1),(0.35455122756586532,0.65077191660531319,0.37859144076165974)),
+            ((0.7,0.45),(-0.3819901221711664,0.81106232085753505,2.0295618317805064)),
+            ((0.1,0.97),(0.85483055915307515,0.97170224484434176,4.353873462919319))]
+    c1pts=[((0.3,0.1),(0.3896167706667592,0.47009028263981134,0.3409262725852758)),
+           ((0.5,0.8),(0.43806078190863218,0.33733487284371272,3.5210089798907571)),
+           ((0.1,0.97),(0.8348576407561763,0.82441709838554711,4.3266261951281608))]
+    s10pts=[((0.3,0.1),(0.58030195433690346,1.1468831323838273,1.0857243694419025)),
+            ((0.5,0.8),(-2.1090516948875599,1.2630421212316698,9.8080829872774018)),
+            ((0.1,0.97),(8.2227505205699671,0.87766899961034994,10.337270227297008))]
+    s12pts=[((0.3,0.1),(0.45298512590906792,0.92709594784194327,1.5116386197948533)),
+            ((0.7,0.45),(-0.062161745274470347,0.68332289746935626,7.2028212023384208)),
+            ((0.1,0.97),(2.5908587579865681,0.76999335228556287,15.619811260319462))]
+    # (sections, options, volume, v-degree, v-knots, surface points, atol)
+    cases=[
+        (s3,(;),3.96972736527163,2,flat([(0.0,3),(1.0,3)]),nothing,0.0),
+        (s4,(;),5.40813485316669,3,flat([(0.0,4),(1.0,4)]),nothing,0.0),
+        (s5,(;),7.36347848441191,4,flat([(0.0,5),(1.0,5)]),nothing,0.0),
+        (s3x,(;),3.96943039167197,2,flat([(0.0,3),(1.0,3)]),nothing,0.0),
+        (s3,(;parametrization="IsoParametric"),3.98933333333333,2,nothing,nothing,0.0),
+        (s3,(;parametrization="Centripetal"),3.99110958981064,2,nothing,nothing,0.0),
+        # this skin turns back just above its first section (z falls), so
+        # only the shell's signed volume orients it
+        (s5,(;parametrization="IsoParametric"),8.29294618139063,4,nothing,nothing,0.0),
+        (s5,(;parametrization="Centripetal"),7.88224531234533,4,nothing,nothing,0.0),
+        (s5,(;maxDegree=2),8.8068269445373,2,flat([(0.0,3),
+            (0.34578789700849644,1),(0.6310447142925487,1),(1.0,3)]),md2pts,1e-12),
+        (s5,(;maxDegree=3),7.5508327605934,3,flat([(0.0,4),
+            (0.5522210348218949,1),(1.0,4)]),nothing,0.0),
+        (s5,(;maxDegree=3,continuity="C1"),7.1046403566006,3,flat([(0.0,4),
+            (0.2425713281017972,1),(0.5522210348218949,1),
+            (0.6704565540278756,1),(1.0,4)]),c1pts,1e-12),
+        # maxDegree=1 still skins at degree 2 (OpenCASCADE's minimum)
+        (s3,(;maxDegree=1),3.96972736527163,2,nothing,nothing,0.0),
+        (spec(6),(;maxDegree=4),23.6978522758551,3,flat([(0.0,4),
+            (0.142977101252968,1),(0.320606681143973,1),
+            (0.5117343290869322,1),(0.7545214187953211,1),(1.0,4)]),nothing,0.0),
+        (spec(7),(;maxDegree=4),29.431616717225,4,flat([(0.0,5),
+            (0.39515446499671075,2),(1.0,5)]),nothing,0.0),
+        # end tangents from 9-section Bezier fits, solved through normal
+        # equations upstream (4.3e-11 here)
+        (spec(10),(;),47.1991235787042,3,flat([(0.0,4),
+            (0.06106826994621732,1),(0.13693728001954814,1),
+            (0.21857157457777499,1),(0.32227061032431625,1),
+            (0.42711923385668465,1),(0.5531294568051872,1),
+            (0.6847612532456019,1),(0.8397680092022143,1),(1.0,4)]),s10pts,1e-9),
+        (spec(12),(;maxDegree=5),65.3026029373752,5,flat([(0.0,6),
+            (0.21115435858773968,3),(0.5404870885419444,3),(1.0,6)]),s12pts,1e-12),
+    ]
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        for (i,(sections,kw,volume,vdeg,vknots,points,atol)) in enumerate(cases)
+            A.model.add("smooth$i")
+            o=A.model.occ
+            out=o.add_thru_sections([sq(o,h,z,dx) for (h,z,dx) in sections];kw...)
+            o.synchronize()
+            @test o.get_mass(3,out[1][2])≈volume rtol=1e-11
+            kernel=A.CURRENT[].occ_kernel
+            patch=kernel.shapes[kernel.bindings[(2,1)]].geometry.geometry.patch.surface
+            @test patch.degree_v==vdeg
+            vknots===nothing || @test length(patch.knots_v)==length(vknots) &&
+                isapprox(patch.knots_v,vknots;atol=1e-14)
+            points===nothing || for (uv,p) in points
+                @test A.model.get_value(2,1,collect(uv))≈collect(p) atol=atol
+            end
+            # four laterals and two caps; the section curves stay free
+            n=length(sections)
+            @test [length(A.model.get_entities(d)) for d in 0:3]==[4n,4n+12,6,1]
+        end
+    finally
+        A.finalize()
+    end
+end
+

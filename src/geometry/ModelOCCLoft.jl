@@ -12,13 +12,17 @@
 # exact; traversal-reversed members are pole/knot-reversed). `makeRuled`
 # builds the v-degree-1 ruled patch between each pair of consecutive
 # unified nets — the `GeomFill_Generator` construction — producing
-# (nsec−1)·ne lateral faces. The default smooth path interpolates all
-# section nets in v (`GeomFill_BSplineCurves` skinning in homogeneous
-# coordinates) at ChordLength/Centripetal/IsoParametric section
-# parameters with degree min(3, nsec−1) capped by `maxDegree`, producing
-# one face per edge column. Unification elevates lower-degree members and
-# merges knot vectors through exact homogeneous knot insertion, so every
-# lateral patch interpolates its boundary edges exactly.
+# (nsec−1)·ne lateral faces; two sections always loft ruled. The default
+# smooth path through three sections or more approximates the section nets
+# in v in homogeneous coordinates the way `BRepOffsetAPI_ThruSections::
+# TotalSurf` does (`Approx_BSplComputeLine`: ChordLength/Centripetal/
+# IsoParametric parameters over the compatible section poles, one Bézier of
+# degree nsec−1 when maxDegree — 8 by default, at least 2 — allows it, else
+# knots at fractional-index parameters or the C2 cubic through every
+# section), producing one face per edge column. Unification elevates
+# lower-degree members and merges knot vectors through exact homogeneous
+# knot insertion, so every lateral patch interpolates its boundary edges
+# exactly.
 #
 # Seam edges join corresponding section vertices: straight line records on
 # ruled faces, the surface's v-direction boundary interpolant (a
@@ -234,11 +238,335 @@ function _loft_edge_nc(geometry,rev,caller)
     return _loft_nc_rescale01(nc),umap
 end
 
-# ── v-direction interpolation (GeomFill_BSplineCurves skinning) ─────────────
+# ── v-direction skinning (BRepOffsetAPI_ThruSections::TotalSurf) ────────────
+#
+# A smooth loft through three sections or more approximates the compatible
+# section poles in v with `GeomFill_AppSurf` → `AppDef_BSplineCompute`
+# (`Approx_BSplComputeLine`: degrees 2 … max(maxDegree, 2) with maxDegree 8
+# by default, tolerance 1e-6, no parameter iterations, cutting, least
+# squares). Its data (the `AppDef_MultiLine`) holds per section every pole of
+# the whole section curve times its weight as a 3-D point and the weight as a
+# 2-D point (w, 0). `_loft_occ_sections` builds that data,
+# `_loft_occ_params` its section parameters, `_loft_occ_vfit` the knots,
+# degree and the linear map from section data to v-poles; the map applied to
+# each column's homogeneous poles gives the column's patch (the v-fit is
+# linear, so it commutes with the degree elevation and knot insertion that
+# relate a column's net to the concatenated section).
 
-# Section parameters per upstream ParType: IsoParametric → uniform [0,1];
-# ChordLength (the default) → normalized cumulative chord lengths between
-# section barycenters; Centripetal → sqrt-chord normalization.
+# The compatible sections: every section edge raised to the largest degree of
+# all section edges (`GeomConvert_CompCurveToBSplineCurve` within a section,
+# `GeomFill_Profiler` across them; `Geom_BSplineCurve::IncreaseDegree` adds
+# one multiplicity per degree to every interior knot), each column's knots
+# merged across the sections, the edges of a section joined C0 into one curve
+# whose next edge's weights continue the previous edge's last weight, and a
+# rational section's weights scaled to mean 1 (`GeomFill_Profiler`). Returns
+# the MultiLine's homogeneous poles X (nsec × 3np) and weights W (nsec × np),
+# and per section and column the factor scaling that column's homogeneous
+# poles the same way. (OpenCASCADE also lowers a junction knot where two edges
+# meet C1 in their [0,1] parameters; such sections are not matched.)
+function _loft_occ_sections(nets)
+    nsec=length(nets); ne=length(nets[1])
+    pglob=maximum(c.degree for net in nets for c in net)
+    cols=[_loft_nc_unify([_loft_nc_raise(nets[j][k],pglob) for j in 1:nsec])
+          for k in 1:ne]
+    np=sum(length(cols[k][1].controls) for k in 1:ne)-(ne-1)
+    X=Matrix{Float64}(undef,nsec,3np); W=Matrix{Float64}(undef,nsec,np)
+    scale=Matrix{Float64}(undef,nsec,ne)
+    P=Vector{NTuple{3,Float64}}(undef,np)
+    for j in 1:nsec
+        o=0; r=1.0; wlast=1.0
+        for k in 1:ne
+            # a junction pole comes from the next edge, as the concatenation
+            # keeps the first curve's poles but its last
+            c=cols[k][j]
+            k>1 && (r=wlast/c.weights[1])
+            scale[j,k]=r
+            for i in 1:(k==ne ? length(c.controls) : length(c.controls)-1)
+                o+=1
+                W[j,o]=r*c.weights[i]; P[o]=c.controls[i]
+            end
+            wlast=r*c.weights[end]
+        end
+        w1=W[j,1]
+        if any(w->w!=w1,@view W[j,:])
+            sigma=0.0
+            for i in 1:np
+                sigma+=W[j,i]
+            end
+            sigma/=np
+            for i in 1:np
+                W[j,i]/=sigma
+            end
+            for k in 1:ne
+                scale[j,k]/=sigma
+            end
+        end
+        for i in 1:np, d in 1:3
+            X[j,3(i-1)+d]=P[i][d]*W[j,i]
+        end
+    end
+    return X,W,scale
+end
+
+# `Geom_BSplineCurve::IncreaseDegree`: the same curve at degree q with every
+# interior knot q−p times more multiple. Bézier nets elevate in closed form;
+# otherwise the target net interpolates the curve at the Greville abscissae
+# of the target knots (a square collocation, exact for a curve of that
+# space). A polynomial curve keeps its weights exactly (collocating the
+# constant weight would leave it 1±ulp, a rational section to OpenCASCADE).
+function _loft_nc_raise(c::NURBS.NURBSCurve,q)
+    p=c.degree
+    p==q && return c
+    p<q || throw(ArgumentError("addThruSections: cannot lower a degree"))
+    length(c.knots)==2*(p+1) && return _loft_nc_elevate_to(c,q)
+    U=c.knots
+    knots=Float64[]
+    append!(knots,fill(U[1],q+1))
+    i=p+2
+    while i<=length(U)-p-1
+        u=U[i]; m=0
+        while i<=length(U)-p-1 && U[i]==u
+            m+=1; i+=1
+        end
+        append!(knots,fill(u,m+q-p))
+    end
+    append!(knots,fill(U[end],q+1))
+    n=length(knots)-q-1
+    A=Matrix{Float64}(undef,n,n); R=Matrix{Float64}(undef,n,4)
+    for r in 1:n
+        g=0.0
+        for k in r+1:r+q
+            g+=knots[k]
+        end
+        g/=q
+        s=clamp(searchsortedlast(knots,g),q+1,n)
+        A[r,:]=_loft_basis_row(knots,q,s,g,n)
+        h=_fill_nc_eval(c,g)
+        R[r,1]=h[1]; R[r,2]=h[2]; R[r,3]=h[3]; R[r,4]=h[4]
+    end
+    H=A\R
+    all(isfinite,H) || throw(ArgumentError(
+        "addThruSections: degree elevation is singular"))
+    w1=c.weights[1]
+    if all(==(w1),c.weights)
+        controls=NTuple{3,Float64}[(H[r,1]/w1,H[r,2]/w1,H[r,3]/w1) for r in 1:n]
+        return NURBS.NURBSCurve(q,knots,controls,fill(w1,n))
+    end
+    controls,weights=_loft_dehom(
+        NTuple{4,Float64}[(H[r,1],H[r,2],H[r,3],H[r,4]) for r in 1:n],
+        "addThruSections")
+    return NURBS.NURBSCurve(q,knots,controls,weights)
+end
+
+# `Approx_BSplComputeLine::Parameters`: ChordLength sums the squared
+# distances of every 3-D point and then every 2-D point of consecutive
+# sections; Centripetal takes the square root of each chord; IsoParametric
+# is uniform.
+function _loft_occ_params(X,W,parametrization,caller)
+    n=size(X,1)
+    parametrization=="IsoParametric" &&
+        return Float64[(i-1)/(n-1) for i in 1:n]
+    centripetal=parametrization=="Centripetal"
+    v=zeros(Float64,n)
+    for j in 2:n
+        d=0.0
+        for c in 1:3:size(X,2)
+            dx=X[j,c]-X[j-1,c]; dy=X[j,c+1]-X[j-1,c+1]; dz=X[j,c+2]-X[j-1,c+2]
+            d+=dx*dx+dy*dy+dz*dz
+        end
+        for i in 1:size(W,2)
+            dw=W[j,i]-W[j-1,i]
+            d+=dw*dw
+        end
+        d=sqrt(d)
+        v[j]=v[j-1]+(centripetal ? sqrt(d) : d)
+    end
+    total=v[n]
+    total>0.0 || throw(ArgumentError("$caller: through sections coincide"))
+    for j in 2:n
+        v[j]/=total
+    end
+    return v
+end
+
+# Basis matrix of the clamped spline (flat knots, degree q, N poles) at the
+# section parameters.
+function _loft_occ_basis(knots,q,vbar,N)
+    A=Matrix{Float64}(undef,length(vbar),N)
+    for (j,v) in enumerate(vbar)
+        s=clamp(searchsortedlast(knots,v),q+1,N)
+        A[j,:]=_loft_basis_row(knots,q,s,v,N)
+    end
+    return A
+end
+
+# `AppParCurves_LeastSquare` with both ends `PassPoint`: the first and last
+# poles are the end sections, the others fit the interior sections in least
+# squares. Returns the N×n map from section data to poles, `nothing` when the
+# system is singular.
+function _loft_occ_lsq(A)
+    n,N=size(A)
+    M=zeros(Float64,N,n)
+    M[1,1]=1.0; M[N,n]=1.0
+    N==2 && return M
+    S=zeros(Float64,n-2,n)
+    for i in 2:n-1
+        S[i-1,i]=1.0; S[i-1,1]-=A[i,1]; S[i-1,n]-=A[i,N]
+    end
+    B=A[2:n-1,2:N-1]
+    Xi=try
+        B\S
+    catch err
+        err isa LinearAlgebra.SingularException || rethrow()
+        return nothing
+    end
+    all(isfinite,Xi) || return nothing
+    M[2:N-1,:]=Xi
+    return M
+end
+
+# The Bézier `Approx_BSplComputeLine::Interpol` fits for its end tangents: as
+# many poles as points, the first and last pole pinned to the first and last
+# point although their parameters need not be 0 and 1, the interior points
+# interpolated at their raw parameters.
+function _loft_occ_bezier_fit(ts)
+    m=length(ts); deg=m-1
+    coefficients=[binomial(deg,k) for k in 0:deg]
+    b=Vector{Float64}(undef,m)
+    A=Matrix{Float64}(undef,m,m)
+    for (r,t) in enumerate(ts)
+        A[r,:]=_loft_bernstein!(b,coefficients,deg,t)
+    end
+    return _loft_occ_lsq(A)
+end
+
+# `Approx_BSplComputeLine::Interpol` (five points or more): the C2 cubic with
+# knots at every section parameter through every section, its end derivatives
+# those of Bézier fits through the first and last min(n, 9) sections.
+function _loft_occ_interpol(vbar,caller)
+    n=length(vbar)
+    n>=5 || throw(ArgumentError(
+        "$caller: through-sections interpolation needs five sections"))
+    N=n+2
+    knots=Float64[0.0,0.0,0.0,0.0]
+    append!(knots,@view vbar[2:n-1])
+    append!(knots,(1.0,1.0,1.0,1.0))
+    nnp=min(n,9)
+    T1=_loft_occ_bezier_fit(vbar[1:nnp])
+    V1=zeros(Float64,n); V2=zeros(Float64,n)
+    T1===nothing && throw(ArgumentError(
+        "$caller: through-sections interpolation is singular"))
+    for c in 1:nnp
+        V1[c]=(nnp-1)*(T1[2,c]-T1[1,c])
+    end
+    if nnp==n
+        for c in 1:n
+            V2[c]=(nnp-1)*(T1[nnp,c]-T1[nnp-1,c])
+        end
+    else
+        first=n-nnp+1
+        T2=_loft_occ_bezier_fit(vbar[first:n])
+        T2===nothing && throw(ArgumentError(
+            "$caller: through-sections interpolation is singular"))
+        for c in 1:nnp
+            V2[first+c-1]=(nnp-1)*(T2[nnp,c]-T2[nnp-1,c])
+        end
+    end
+    lambda1=1.0/3; lambda1=lambda1*(knots[5]-knots[1])/(knots[end]-knots[1])
+    lambda2=1.0/3; lambda2=lambda2*(knots[end]-knots[end-4])/(knots[end]-knots[1])
+    M=zeros(Float64,N,n)
+    M[1,1]=1.0; M[N,n]=1.0
+    for c in 1:n
+        M[2,c]=lambda1*V1[c]; M[N-1,c]=-lambda2*V2[c]
+    end
+    M[2,1]+=1.0; M[N-1,n]+=1.0
+    A=_loft_occ_basis(knots,3,vbar,N)
+    S=zeros(Float64,n-2,n)
+    for i in 2:n-1
+        S[i-1,i]=1.0
+        for (r,coef) in ((1,A[i,1]),(2,A[i,2]),(N-1,A[i,N-1]),(N,A[i,N]))
+            for c in 1:n
+                S[i-1,c]-=coef*M[r,c]
+            end
+        end
+    end
+    Xi=try
+        A[2:n-1,3:N-2]\S
+    catch err
+        err isa LinearAlgebra.SingularException || rethrow()
+        throw(ArgumentError(
+            "$caller: through-sections interpolation is singular"))
+    end
+    all(isfinite,Xi) || throw(ArgumentError(
+        "$caller: through-sections interpolation is singular"))
+    M[3:N-2,:]=Xi
+    return 3,knots,M
+end
+
+# `Approx_BSplComputeLine::Perform` with cutting: knots at fractional-index
+# section parameters, two at first and one more per pass; per pass the
+# degrees from 2 up, interior multiplicity max(1, degree − continuity); the
+# first least-squares fit within 1e-6 of every 3-D and 2-D point wins, and a
+# candidate with more poles than sections hands over to `Interpol`. Returns
+# (degree, flat knots, the map from section data to poles).
+function _loft_occ_vfit(X,W,vbar,degmax,cont,caller)
+    n=length(vbar)
+    K=2
+    while true
+        dk=Vector{Float64}(undef,K)
+        dk[1]=0.0; dk[K]=1.0
+        for i in 2:K-1
+            l=(n-1)*Float64(i-1)/Float64(K-1)
+            ll=trunc(Int,l); a=l-ll
+            dk[i]=(1.0-a)*vbar[ll+1]+a*vbar[ll+2]
+        end
+        for deg in 2:degmax
+            mult=max(1,deg-cont)
+            N=deg+1+(K-2)*mult
+            N>n && return _loft_occ_interpol(vbar,caller)
+            knots=fill(0.0,deg+1)
+            for i in 2:K-1
+                append!(knots,fill(dk[i],mult))
+            end
+            append!(knots,fill(1.0,deg+1))
+            A=_loft_occ_basis(knots,deg,vbar,N)
+            M=_loft_occ_lsq(A)
+            M===nothing && continue
+            _loft_occ_fit_error(A*M,X,W)<=1e-6 && return deg,knots,M
+        end
+        K+=1
+    end
+end
+
+# Largest 3-D and 2-D (weight) error of the fit `F = A·M` at the interior
+# sections (`AppParCurves_LeastSquare::Error`).
+function _loft_occ_fit_error(F,X,W)
+    n=size(X,1)
+    e3=0.0; e2=0.0
+    for i in 2:n-1
+        for c in 1:3:size(X,2)
+            fx=fy=fz=0.0
+            for j in 1:n
+                f=F[i,j]
+                fx+=f*X[j,c]; fy+=f*X[j,c+1]; fz+=f*X[j,c+2]
+            end
+            dx=fx-X[i,c]; dy=fy-X[i,c+1]; dz=fz-X[i,c+2]
+            e3=max(e3,dx*dx+dy*dy+dz*dz)
+        end
+        for c in 1:size(W,2)
+            fw=0.0
+            for j in 1:n
+                fw+=F[i,j]*W[j,c]
+            end
+            e2=max(e2,(fw-W[i,c])^2)
+        end
+    end
+    return max(sqrt(e3),sqrt(e2))
+end
+
+# Section parameters of a ruled loft's faces: normalized cumulative chord
+# lengths between section barycenters (IsoParametric: uniform; Centripetal:
+# square-rooted chords).
 function _loft_vparams(centers,parametrization,caller)
     n=length(centers)
     if parametrization=="" || parametrization=="ChordLength"
@@ -262,25 +590,6 @@ function _loft_vparams(centers,parametrization,caller)
     total=last(v)
     total>0.0 || throw(ArgumentError(
         "$caller: through sections have coincident centers"))
-    return v./total
-end
-
-# ChordLength over polynomial sections (`AppBlend_AppSurf`): the distance
-# between consecutive sections is the norm of the difference of their pole
-# vectors, sqrt(Σᵢ|Pᵢʲ − Pᵢʲ⁻¹|²) (raised to `power`, ½ for Centripetal).
-function _loft_vparams_poles(curves,power,caller)
-    v=Float64[0.0]
-    for j in 2:length(curves)
-        a=curves[j-1].controls; b=curves[j].controls
-        s=0.0
-        for i in eachindex(a), k in 1:3
-            s+=(b[i][k]-a[i][k])^2
-        end
-        push!(v,last(v)+sqrt(s)^power)
-    end
-    total=last(v)
-    total>0.0 || throw(ArgumentError(
-        "$caller: through sections coincide"))
     return v./total
 end
 
@@ -384,24 +693,6 @@ function _loft_circle_poly(g)
     return nothing
 end
 
-# Interpolation knots for q-degree clamped interpolation at parameters vbar
-# (averaging method — the GeomFill/BSplCLib convention).
-function _loft_vknots(vbar,q)
-    n=length(vbar)
-    knots=Vector{Float64}(undef,2*(q+1)+max(n-1-q,0))
-    knots[1:q+1].=vbar[1]
-    knots[end-q:end].=vbar[end]
-    o=q+1
-    for i in 2:n-q
-        s=0.0
-        for j in i:i+q-1
-            s+=vbar[j]
-        end
-        knots[o+1]=s/q; o+=1
-    end
-    return knots
-end
-
 # All degree-q basis values at v ∈ [knots[s], knots[s+1]) — The NURBS Book
 # A2.2 BasisFuns — scattered into an n-length row (active indices s−q..s).
 function _loft_basis_row(knots,q,s,v,n)
@@ -426,43 +717,6 @@ function _loft_basis_row(knots,q,s,v,n)
         1<=idx<=n && (row[idx]=N[r+1])
     end
     return row
-end
-
-# Solve the n×n clamped interpolation A·X = R in homogeneous space for every
-# u-pole column; `columns[j]` is section j's homogeneous net (length nu).
-# Returns (rows, knots) — rows[i][j] is the interpolated homogeneous pole at
-# u-index i, section row j.
-function _loft_vinterp(columns,vbar,q,caller)
-    n=length(vbar)
-    nu=length(columns[1])
-    knots=_loft_vknots(vbar,q)
-    nb=length(knots)-q-1
-    A=Matrix{Float64}(undef,n,n)
-    for j in 1:n
-        s=clamp(searchsortedlast(knots,vbar[j]),q+1,nb)
-        A[j,:]=_loft_basis_row(knots,q,s,vbar[j],n)
-    end
-    F=try
-        LinearAlgebra.lu(A)
-    catch err
-        err isa LinearAlgebra.SingularException || rethrow()
-        throw(ArgumentError(
-            "$caller: through-sections interpolation is singular"))
-    end
-    rows=Vector{Vector{NTuple{4,Float64}}}(undef,nu)
-    R=Matrix{Float64}(undef,n,4)
-    for i in 1:nu
-        for j in 1:n
-            h=columns[j][i]
-            R[j,1]=h[1]; R[j,2]=h[2]; R[j,3]=h[3]; R[j,4]=h[4]
-        end
-        X=F\R
-        all(isfinite,X) || throw(ArgumentError(
-            "$caller: through-sections interpolation is singular"))
-        rows[i]=NTuple{4,Float64}[
-            (X[j,1],X[j,2],X[j,3],X[j,4]) for j in 1:n]
-    end
-    return rows,knots
 end
 
 # ── edge/face record builders ───────────────────────────────────────────────
@@ -622,30 +876,28 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
     end
 
     # ── Stage 3: column unification + patches ──
-    vbar=if !isempty(polys) && parametrization!="IsoParametric"
-        col=NURBS.NURBSCurve[]
-        for j in 1:nsec
-            push!(col,nets[j][1])
-        end
-        _loft_vparams_poles(_loft_nc_unify(col),
-            parametrization=="Centripetal" ? 0.5 : 1.0,caller)
+    # Two sections always loft ruled (`BRepOffsetAPI_ThruSections::Build`);
+    # maxDegree only bounds the smooth approximation, never below 2.
+    ruled=make_ruled || nsec==2
+    if ruled
+        vbar=_loft_vparams(centers,parametrization,caller)
     else
-        _loft_vparams(centers,parametrization,caller)
-    end
-    qv=make_ruled ? 1 : min(3,nsec-1)
-    if max_degree>0
-        qv=min(qv,Int(max_degree))
-        qv<1 && (qv=1)
+        X,W,hscale=_loft_occ_sections(nets)
+        vbar=_loft_occ_params(X,W,parametrization,caller)
+        # `AppBlend_AppSurf::SetContinuity`: C1 → 1, C2 (the default) → 2,
+        # and every other value (C0 included) → 3.
+        cont=continuity in ("","C2") ? 2 : continuity=="C1" ? 1 : 3
+        degmax=max(max_degree>0 ? Int(max_degree) : 8,2)
+        qv,vknots,vmap=_loft_occ_vfit(X,W,vbar,degmax,cont,caller)
     end
     # col_patches[k]: ruled → Vector of per-gap patches; smooth → single patch
     col_patches=Vector{Any}(undef,ne)
-    col_vknots=Vector{Any}(undef,ne)
     for k in 1:ne
         unified=_loft_nc_unify([nets[j][k] for j in 1:nsec])
         pu=unified[1].degree
         knotsU=unified[1].knots
         nu=length(unified[1].controls)
-        if make_ruled || qv==1
+        if ruled
             patches=Vector{NURBS.NURBSSurface}(undef,nsec-1)
             for j in 1:nsec-1
                 A=_loft_hcurve(unified[j]); B=_loft_hcurve(unified[j+1])
@@ -660,25 +912,43 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
                 patches[j]=NURBS.NURBSSurface(pu,1,knotsU,
                     Float64[vbar[j],vbar[j],vbar[j+1],vbar[j+1]],ctrl,wts)
             end
-            col_patches[k]=patches; col_vknots[k]=nothing
+            col_patches[k]=patches
         else
+            # the column's homogeneous nets, scaled like the concatenated
+            # section's, through the section-data → v-pole map. Equal weights
+            # throughout fit the poles themselves: the weights' fit would
+            # come back 1±ulp, a rational patch to every later evaluator.
+            polynomial=all(==(first(W)),W)
             columns=[_loft_hcurve(unified[j]) for j in 1:nsec]
-            rows,vknots=_loft_vinterp(columns,vbar,qv,caller)
-            ctrl=Matrix{NTuple{3,Float64}}(undef,nu,nsec)
-            wts=Matrix{Float64}(undef,nu,nsec)
-            for i in 1:nu, j in 1:nsec
-                h=rows[i][j]; w=h[4]
-                ctrl[i,j]=(h[1]/w,h[2]/w,h[3]/w); wts[i,j]=w
+            nv=size(vmap,1)
+            ctrl=Matrix{NTuple{3,Float64}}(undef,nu,nv)
+            wts=Matrix{Float64}(undef,nu,nv)
+            for i in 1:nu, r in 1:nv
+                if polynomial
+                    x=y=z=0.0
+                    for j in 1:nsec
+                        f=vmap[r,j]; c=unified[j].controls[i]
+                        x+=f*c[1]; y+=f*c[2]; z+=f*c[3]
+                    end
+                    ctrl[i,r]=(x,y,z); wts[i,r]=1.0
+                    continue
+                end
+                x=y=z=w=0.0
+                for j in 1:nsec
+                    f=vmap[r,j]*hscale[j,k]; h=columns[j][i]
+                    x+=f*h[1]; y+=f*h[2]; z+=f*h[3]; w+=f*h[4]
+                end
+                (isfinite(w) && w>0.0) || throw(ArgumentError(
+                    "$caller: loft produced a non-positive control weight"))
+                ctrl[i,r]=(x/w,y/w,z/w); wts[i,r]=w
             end
             col_patches[k]=NURBS.NURBSSurface(pu,qv,knotsU,vknots,ctrl,wts)
-            col_vknots[k]=vknots
         end
     end
 
     # ── Stage 4: allocation (ids + tags through the sweep cursor) ──
     sw=_model_occ_sweep_setup((0.0,0.0,0.0),caller,kernel)
     # Seam edges: ruled → one per (gap, column); smooth → one per column.
-    ruled=make_ruled || qv==1
     nseams=ruled ? (nsec-1)*ncols : ncols
     nfaces=ruled ? (nsec-1)*ne : ne
     # A smooth loft through three sections or more bounds its faces with new
@@ -759,8 +1029,9 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
             else
                 patch=col_patches[ne]; iu=size(patch.controls,1)
             end
-            poles=[patch.controls[iu,j] for j in 1:nsec]
-            wts=[patch.weights[iu,j] for j in 1:nsec]
+            nv=size(patch.controls,2)
+            poles=[patch.controls[iu,j] for j in 1:nv]
+            wts=[patch.weights[iu,j] for j in 1:nv]
             nc=NURBS.NURBSCurve(patch.degree_v,patch.knots_v,poles,wts)
             cv=_ModelOCCNURBSCurve(:bspline,nc)
             lo,hi=_model_occ_curve_bounds(cv)
@@ -812,11 +1083,16 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
     # t and v from section to section (local loft direction L), so all of
     # them share the natural normal t × L; it points away from the section
     # interior exactly when the section winds counterclockwise about L
-    # (Newell normal N with L·N > 0), whatever the section's shape. The
-    # caps face -L at the first section and +L at the last. A per-face
-    # test against the section centres' mean flipped the notch faces of a
-    # concave section and every face of a loft bent past 180°.
-    lat_flip=false; L_first=L_last=(0.0,0.0,0.0)
+    # (Newell normal N with L·N > 0), whatever the section's shape. With
+    # that normal the caps face −N at the first section and +N at the last
+    # (each cap edge is traversed against its lateral). A per-face test
+    # against the section centres' mean flipped the notch faces of a
+    # concave section and every face of a loft bent past 180°. A smooth
+    # loft can leave an end section backwards (OpenCASCADE's IsoParametric
+    # skin of five squares does, z falling just above the first one): when
+    # the two ends disagree, the sign of the shell's natural signed volume
+    # decides, as OpenCASCADE classifies the finished solid.
+    lat_flip=false; N_first=N_last=nothing; L_first=L_last=(0.0,0.0,0.0)
     if make_solid
         function loft_dir(j,v)
             patch=ruled ? col_patches[1][j] : col_patches[1]
@@ -826,20 +1102,47 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
         end
         L_first=loft_dir(1,v_lo_of(1))
         L_last=loft_dir(ruled ? nsec-1 : 1,v_hi_of(ruled ? nsec-1 : 1))
-        winding=nothing
+        ends=Any[]
         for (j,L) in ((1,L_first),(nsec,L_last))
             samples=_model_occ_wire_samples(shape_of,uses_per_wire[j],caller)
             N=try
                 _model_occ_wire_axis(samples,"")
             catch err
                 err isa ArgumentError || rethrow()
-                continue
+                nothing
             end
-            winding=_dot3(L,N); break
+            j==1 ? (N_first=N) : (N_last=N)
+            N===nothing && continue
+            push!(ends,(samples,_dot3(L,N)/max(_occ_modulus(L),floatmin())))
         end
-        winding===nothing && throw(ArgumentError(
+        isempty(ends) && throw(ArgumentError(
             "$caller: cannot orient a loft without a planar end section"))
-        lat_flip=winding<0
+        windings=[w for (_,w) in ends]
+        if length(ends)==2 && !(all(>(1e-9),windings) || all(<(-1e-9),windings))
+            # 3·volume = ∮ (r−c)·n dA with the laterals' natural normals and
+            # the caps consistent with them (a closed shell's flux does not
+            # depend on c, taken on the first section against cancellation);
+            # a planar cap's flux is (r₀−c)·(vector area)
+            (s1,_),(sn,_)=ends
+            c=s1[1]
+            vecarea(ps)=begin
+                a=(0.0,0.0,0.0)
+                for i in eachindex(ps)
+                    a=_occ3_add(a,_occ_cross(_occ3_sub(ps[i],c),
+                        _occ3_sub(ps[mod1(i+1,length(ps))],c)))
+                end
+                _occ3_scale(a,0.5)
+            end
+            flux=0.0
+            for k in 1:ne, patch in (ruled ? col_patches[k] : (col_patches[k],))
+                flux+=_loft_patch_flux(patch,c)
+            end
+            flux-=_dot3(_occ3_sub(s1[1],c),vecarea(s1))
+            flux+=_dot3(_occ3_sub(sn[1],c),vecarea(sn))
+            lat_flip=flux<0
+        else
+            lat_flip=first(windings)<0
+        end
     end
     face_of=Dict{Tuple{Int,Int},Int}()   # (gap_or_0, col) -> face_ids index
     lat_rev=Dict{Int,Bool}()             # face_ids index -> outward flip
@@ -964,7 +1267,12 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
         caps=Tuple{Int,UInt64,Bool}[]
         for (which,uses) in enumerate(cap_uses)
             geo=_model_occ_plane_face_geometry(shape_of,tag_of,[uses],caller)
-            outward=which==1 ? _occ3_scale(L_first,-1.0) : L_last
+            # −N at the first section and +N at the last face the laterals'
+            # natural side; the loft's flip turns both
+            N=which==1 ? N_first : N_last
+            outward=N===nothing ?
+                (which==1 ? _occ3_scale(L_first,-1.0) : L_last) :
+                _occ3_scale(N,xor(which==1,lat_flip) ? -1.0 : 1.0)
             # `_model_occ_plane_face_geometry` normalizes `axis` back to the
             # boundary conics' intrinsic normal, so reversing the wire uses
             # cannot bake an outward normal — the `reversed` record flag is
@@ -1054,6 +1362,25 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
     isempty(sw.pending) ||
         (kernel.next_shape=max(kernel.next_shape,sw.next_id))
     return out
+end
+
+# ∬ (r−c)·(∂u×∂v) du dv over a tensor patch with the 8-point Gauss rule per
+# knot span: three times its share of a closed shell's signed volume, enough
+# to tell the shell's orientation (not a measure).
+function _loft_patch_flux(patch::NURBS.NURBSSurface,c)
+    rec=(patch=_ModelNURBSSurface(:bspline,patch),)
+    spans(U)=[(a,b) for (a,b) in zip(@view(U[1:end-1]),@view(U[2:end])) if b>a]
+    flux=0.0
+    for (ua,ub) in spans(patch.knots_u), (va,vb) in spans(patch.knots_v)
+        hu=(ub-ua)/2; mu=(ua+ub)/2; hv=(vb-va)/2; mv=(va+vb)/2
+        for i in 1:4, si in (-1,1), j in 1:4, sj in (-1,1)
+            p,du,dv=_occ_surface_d1(rec,mu+si*hu*_OCC_GL_T[i],
+                                    mv+sj*hv*_OCC_GL_T[j])
+            flux+=_OCC_GL_W[i]*_OCC_GL_W[j]*hu*hv*
+                _dot3(_occ3_sub(p,c),_occ_cross(du,dv))
+        end
+    end
+    return flux
 end
 
 function _loft_line_record(a,b,caller)
@@ -2625,21 +2952,27 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
             end
         end
     end
+    # Tolerances are relative to the solid's size: an absolute 1e-7 cut
+    # nothing off a 1e-6 cube chamfered by 1e-7 (volume 1.0 for 0.995) and
+    # broke its corners.
+    c0=_occ3_scale(reduce(_occ3_add,corner_pts),1.0/length(corner_pts))
+    L=maximum(x->_occ_modulus(_occ3_sub(x,c0)),corner_pts)
+    tol=1e-7*L
     for fid in face_ids
         fg=kernel.shapes[fid].geometry.geometry
         n=_occ3_scale(fg.axis,1.0/_occ_modulus(fg.axis))
         b=_dot3(n,fg.center)
         hi=maximum(x->_dot3(n,x)-b,corner_pts)
         lo=minimum(x->_dot3(n,x)-b,corner_pts)
-        if hi>1e-7
-            lo< -1e-7 && throw(ArgumentError(
+        if hi>tol
+            lo< -tol && throw(ArgumentError(
                 "$caller: chamfer needs a convex solid (Volume[$vt])"))
             n=(.-n); b=-b
         end
         fnormals[fid]=n
         push!(planes,n); push!(bs,b)
     end
-    overs=_occ_halfspace_verts(planes,bs)
+    overs=_occ_chamfer_verts(planes,bs,c0,L)
     isempty(overs) && throw(ArgumentError(
         "$caller: Volume[$vt] faces bound an empty body"))
     # Chamfer half-space per requested edge.
@@ -2684,7 +3017,7 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
         w=_occ3_sub(qB,qA)
         nc=_occ_cross(t,w)
         nl=_occ_modulus(nc)
-        nl<1e-12 && throw(ArgumentError(
+        nl<=1e-9*_occ_modulus(w) && throw(ArgumentError(
             "$caller: degenerate chamfer on Curve[$et]"))
         nc=_occ3_scale(nc,1.0/nl)
         bc=_dot3(nc,qA)
@@ -2695,8 +3028,8 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
         ends=[kernel.shapes[c].geometry.point
               for c in kernel.shapes[eid].children]
         for x in overs
-            _dot3(nc,x)>bc+1e-7 || continue
-            any(e->_occ_modulus(_occ3_sub(e,x))<=1e-7,ends) &&
+            _dot3(nc,x)>bc+tol || continue
+            any(e->_occ_modulus(_occ3_sub(e,x))<=tol,ends) &&
                 continue
             throw(ArgumentError(
                 "$caller: chamfer on Curve[$et] overruns a " *
@@ -2715,7 +3048,7 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
     end
     patches=_occ_chamfer_corners!(kernel,vchamfers,face_plane,vert_degree,
                                   nplanes,nbs,caller)
-    verts=_occ_halfspace_verts(nplanes,nbs)
+    verts=_occ_chamfer_verts(nplanes,nbs,c0,L)
     isempty(verts) && throw(ArgumentError(
         "$caller: chamfer leaves an empty body"))
     snap=_occ_explorer_snapshot(kernel,vid)
@@ -2731,14 +3064,22 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
         end
     end
     return (vid=vid,vt=vt,nplanes=nplanes,nbs=nbs,verts=verts,snap=snap,
-            blended=blended,patches=patches)
+            blended=blended,patches=patches,tol=tol)
+end
+
+# `_occ_halfspace_verts` on the solid's own scale: the planes are expressed
+# about `c0` in units of `L`, so its 1e-7 tolerances are relative.
+function _occ_chamfer_verts(planes,bs,c0,L)
+    rbs=Float64[(b-_dot3(n,c0))/L for (n,b) in zip(planes,bs)]
+    return NTuple{3,Float64}[_occ3_add(c0,_occ3_scale(y,L))
+                             for y in _occ_halfspace_verts(planes,rbs)]
 end
 
 # Rebuild one planned chamfer: the solid is replaced by the half-space
 # intersection (with its bilinear corner patches); returns its explorer
 # order for the numbering.
 function _occ_chamfer_apply!(m::GeoModel,kernel,plan,caller)
-    (; vid,vt,nplanes,nbs,verts,snap,blended,patches)=plan
+    (; vid,vt,nplanes,nbs,verts,snap,blended,patches,tol)=plan
     # `_fillet` unbinds the volume with its sub-shapes before binding
     # the result (`removeVolume`), so the new faces, curves and points
     # take the lowest free tags as in Gmsh: the old sub-shapes nothing
@@ -2754,8 +3095,7 @@ function _occ_chamfer_apply!(m::GeoModel,kernel,plan,caller)
     end
     kernel.shapes[vid]=_ModelOCCShape(3,(kind=:solid,),UInt64[])
     _occ_unbind_orphans!(kernel,Set(old_ids))
-    shell=isempty(patches) ? _occ_solid_from_planes!(m,nplanes,nbs,verts,caller) :
-        _occ_chamfer_solid!(m,nplanes,nbs,verts,patches,1e-7,caller)
+    shell=_occ_chamfer_solid!(m,nplanes,nbs,verts,patches,tol,caller)
     sid=kernel.bindings[(-2,shell)]
     kernel.shapes[vid]=_ModelOCCShape(3,(kind=:solid,),UInt64[sid])
     _occ_invalidate_volume_tables!(m,vt)
@@ -2828,8 +3168,10 @@ function _occ_chamfer_solid!(m::GeoModel,planes,bs,verts,patches,tol,caller)
     all(n->n==0 || n>=3,nface) || throw(ArgumentError(
         "$caller: chamfer corner patch does not close the solid"))
     ptags=Dict{Int,Int}()
-    ptag(k)=get!(()->_model_occ_add_point!(m,pts[k][1],pts[k][2],pts[k][3]),
-                 ptags,k)
+    for k in eachindex(pts)
+        nface[k]>0 && (ptags[k]=_model_occ_add_point!(m,pts[k]...))
+    end
+    ptag(k)=ptags[k]
     edge_of=Dict{NTuple{2,Int},Tuple{UInt64,Int}}()
     function use(a,b)
         key=a<b ? (a,b) : (b,a)
