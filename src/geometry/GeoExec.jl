@@ -14438,11 +14438,22 @@ function _geo_exec_save!(m::GeoModel,path::AbstractString,
     return nothing
 end
 
+# Upstream `SystemCallExe` drops the command's result (`CreateProcessW` on
+# Windows, `system` elsewhere), so a command that exits with a nonzero status
+# leaves the script running without a diagnostic. Only a failure to launch
+# the command is reported, as a recoverable statement error. The message
+# omits the command text, which must not be read as an executor bound.
 function _geo_system_call(command::AbstractString,caller::AbstractString;
                           wait::Bool=true)
     isempty(strip(command)) && return nothing
-    cmd=Sys.iswindows() ? `cmd /c $command` : `sh -c $command`
-    wait ? run(cmd) : run(cmd;wait=false)
+    cmd=ignorestatus(Sys.iswindows() ? `cmd /c $command` : `sh -c $command`)
+    try
+        wait ? run(cmd) : run(cmd;wait=false)
+    catch err
+        err isa InterruptException && rethrow()
+        throw(ArgumentError("$caller: could not launch the command " *
+            "($(nameof(typeof(err))))"))
+    end
     return nothing
 end
 
