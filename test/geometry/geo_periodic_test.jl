@@ -1447,10 +1447,13 @@ end
         @test isequal(fast,slow)
         @test issorted(fast)
     end
-    _periodic_parameter_fill!(Float64[],10)
-    bytes=@allocated _periodic_parameter_fill!(Float64[],5000)
     @test length(_periodic_parameter_fill!(Float64[],5000))==5000
-    @test bytes<2^20
+    # API coverage runs under --compile=min and counts interpreter allocations.
+    # The normal package suite runs this file in its compiled regression group.
+    if Base.JLOptions().compile_enabled!=3
+        bytes=@allocated _periodic_parameter_fill!(Float64[],5000)
+        @test bytes<2^20
+    end
 end
 
 # A closed boundary curve's discretization ends on an interior node — its
