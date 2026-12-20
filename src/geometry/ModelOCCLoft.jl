@@ -731,9 +731,6 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
     end
 
     # ── Stage 5: records ──
-    loft_centroid=(sum(c[1] for c in centers)/nsec,
-                   sum(c[2] for c in centers)/nsec,
-                   sum(c[3] for c in centers)/nsec)
     # seam_at(j,c): seam edge (id,tag) at gap j (ruled) or column c (smooth).
     seam_at(j,c)=ruled ? ((j-1)*ncols+c) : c
     # v-span helpers
@@ -811,7 +808,39 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
     # Lateral faces.
     shape_of=id->_model_occ_sweep_shape_of(sw,kernel,id)
     tag_of=id->_model_occ_sweep_tag_of(sw,kernel,id,caller)
-    centroid=loft_centroid
+    # Orientation. Every lateral runs u along its section edge's traversal
+    # t and v from section to section (local loft direction L), so all of
+    # them share the natural normal t × L; it points away from the section
+    # interior exactly when the section winds counterclockwise about L
+    # (Newell normal N with L·N > 0), whatever the section's shape. The
+    # caps face -L at the first section and +L at the last. A per-face
+    # test against the section centres' mean flipped the notch faces of a
+    # concave section and every face of a loft bent past 180°.
+    lat_flip=false; L_first=L_last=(0.0,0.0,0.0)
+    if make_solid
+        function loft_dir(j,v)
+            patch=ruled ? col_patches[1][j] : col_patches[1]
+            _,_,dv=_occ_surface_d1(
+                (patch=_ModelNURBSSurface(:bspline,patch),),0.5,v)
+            return dv
+        end
+        L_first=loft_dir(1,v_lo_of(1))
+        L_last=loft_dir(ruled ? nsec-1 : 1,v_hi_of(ruled ? nsec-1 : 1))
+        winding=nothing
+        for (j,L) in ((1,L_first),(nsec,L_last))
+            samples=_model_occ_wire_samples(shape_of,uses_per_wire[j],caller)
+            N=try
+                _model_occ_wire_axis(samples,"")
+            catch err
+                err isa ArgumentError || rethrow()
+                continue
+            end
+            winding=_dot3(L,N); break
+        end
+        winding===nothing && throw(ArgumentError(
+            "$caller: cannot orient a loft without a planar end section"))
+        lat_flip=winding<0
+    end
     face_of=Dict{Tuple{Int,Int},Int}()   # (gap_or_0, col) -> face_ids index
     lat_rev=Dict{Int,Bool}()             # face_ids index -> outward flip
     fi=0
@@ -849,13 +878,17 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
             if plangeo!==nothing
                 planar_rev=false
                 if make_solid
-                    mid=_occ_surface_point(
-                        (patch=_ModelNURBSSurface(:bspline,patch),),
-                        0.5,(ulo+ulo2)/2)
                     # Same mechanism as the caps: `reversed` flips the stored
                     # normal; reversing the wire uses would be cancelled by
                     # conic axis normalization.
-                    planar_rev=_dot3(plangeo.axis,_arc_sub(mid,centroid))<0
+                    # The plane's axis is its traversal's normal, the
+                    # patch's t × L; follow the laterals' common flip
+                    # relative to it.
+                    _,pdu,pdv=_occ_surface_d1(
+                        (patch=_ModelNURBSSurface(:bspline,patch),),
+                        0.5,(ulo+ulo2)/2)
+                    planar_rev=xor(lat_flip,
+                        _dot3(plangeo.axis,_occ_cross(pdu,pdv))<0)
                     planar_rev && (plangeo=(;plangeo...,reversed=true))
                 end
                 _model_occ_sweep_bind!(sw,-1,wire_tags[fi],wire_ids[fi],
@@ -900,17 +933,7 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
             # `abs(signed_surface)`, so shell use-signs cannot reorient the
             # PLC — the stored `reversed` flag is what the curved mesher's
             # winding alignment (via `_brep_surface_normal`) honors.
-            face_reversed=false
-            if make_solid
-                pmid=_occ_surface_point(
-                    (patch=_ModelNURBSSurface(:bspline,patch),),
-                    0.5,(ulo+ulo2)/2)
-                _,fdu,fdv=_occ_surface_d1(
-                    (patch=_ModelNURBSSurface(:bspline,patch),),
-                    0.5,(ulo+ulo2)/2)
-                fn=_occ_cross(fdu,fdv)
-                face_reversed=_dot3(fn,_arc_sub(pmid,centroid))<0
-            end
+            face_reversed=make_solid && lat_flip
             # Each ruling joins two section points by a straight segment.
             # Its extrema lie on the section edges, even when their rational
             # control points extend beyond the curves. Polynomial section
@@ -941,9 +964,7 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
         caps=Tuple{Int,UInt64,Bool}[]
         for (which,uses) in enumerate(cap_uses)
             geo=_model_occ_plane_face_geometry(shape_of,tag_of,[uses],caller)
-            outward=which==1 ?
-                _arc_sub(centers[1],centroid) :
-                _arc_sub(centers[nsec],centroid)
+            outward=which==1 ? _occ3_scale(L_first,-1.0) : L_last
             # `_model_occ_plane_face_geometry` normalizes `axis` back to the
             # boundary conics' intrinsic normal, so reversing the wire uses
             # cannot bake an outward normal — the `reversed` record flag is

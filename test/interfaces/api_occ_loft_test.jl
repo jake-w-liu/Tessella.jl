@@ -115,3 +115,51 @@ end
         A.finalize()
     end
 end
+
+@testset "Loft solids are oriented by the section winding, not by a centroid" begin
+    # A U-shaped section (area 7) lofted by 1: Gmsh 4.15.2 7.0 with the
+    # centroid at z=0.5; the per-face centroid test flipped the notch faces
+    # (8.5714). Circles lofted around a ring past 180° and pipes along a
+    # 270° arc came out inside-out (-0.5906, -0.59218).
+    function uwire(o,z)
+        P=[(0,0),(3,0),(3,3),(2,3),(2,1),(1,1),(1,3),(0,3)]
+        ps=[o.add_point(x,y,z) for (x,y) in P]
+        o.add_curve_loop([o.add_line(ps[i],ps[mod1(i+1,8)]) for i in 1:8])
+    end
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        for ruled in (true,false), flip in (false,true)
+            A.model.add("u$ruled$flip")
+            w1=uwire(o,flip ? 1.0 : 0.0); w2=uwire(o,flip ? 0.0 : 1.0)
+            v=o.add_thru_sections([w1,w2];makeRuled=ruled)[1][2]
+            o.synchronize()
+            @test o.get_mass(3,v)≈7.0 rtol=1e-12
+            @test collect(o.get_center_of_mass(3,v))≈[1.5,19/14,0.5] atol=1e-12
+        end
+        for seam_out in (true,false)
+            A.model.add("ring$seam_out")
+            ws=Int[]
+            for a in (0,90,180,270)
+                t=deg2rad(a); c=(cos(t),sin(t),0.0)
+                x=seam_out ? [c[1],c[2],0.0] : [-c[1],-c[2],0.0]
+                push!(ws,o.add_curve_loop([o.add_circle(c...,0.2;
+                    zAxis=[-sin(t),cos(t),0.0],xAxis=x)]))
+            end
+            v=o.add_thru_sections(ws)[1][2]
+            o.synchronize()
+            @test o.get_mass(3,v)≈0.5906194 rtol=1e-6
+        end
+        for (deg,xax) in ((270,[1.0,0,0]),(270,[-1.0,0,0]),(180,[1.0,0,0]))
+            A.model.add("pipe$deg$(xax[1])")
+            w=o.add_wire([o.add_circle(0,0,0,1;angle1=0,angle2=deg2rad(deg))])
+            dk=o.add_disk(1,0,0,0.2,0.2;zAxis=[0.0,1,0],xAxis=xax)
+            v=only(t for (d,t) in o.add_pipe((2,dk),w) if d==3)
+            o.synchronize()
+            @test o.get_mass(3,v)≈π*0.04*deg2rad(deg) rtol=1e-5
+        end
+    finally
+        A.finalize()
+    end
+end
