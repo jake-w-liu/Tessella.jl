@@ -477,6 +477,21 @@ end
         @test without_segments.blocks[1].nodes==reshape(Int32[1,2,3,4],4,1)
     end
 
+    @testset "triangles meeting only at a vertex pair up" begin
+        # Two unit squares, each split by its diagonal, touch at vertex 3 —
+        # the triangles a quad-dominant surface leaves beside its existing
+        # quadrangles. Pairing needs edge manifoldness only; the vertex-link
+        # audit refused the input ("vertex 3 has a disconnected triangle link").
+        pinched=Tessella.Mesh(Float64[0 1 1 0 2 2 1; 0 0 1 1 1 2 2; 0 0 0 0 0 0 0];
+            tris=Int32[1 1 3 3; 2 3 5 6; 3 4 6 7],tri_tag=Int32[7,7,7,7])
+        for algorithm in (:greedy,:blossom)
+            result=recombine_triangles(pinched;algorithm)
+            @test Tessella.Elements.validate(result).ok
+            quads=only(block for block in result.blocks if block.msh==3)
+            @test size(quads.nodes,2)==2
+        end
+    end
+
     @testset "selection contracts" begin
         different_tags=recombine_triangles(
             _recombine_square(tags=Int32[7,8]);preserve_segments=false)

@@ -474,7 +474,11 @@ function _recombine_triangles(mesh::MeshTypes.Mesh;min_quality=0.0,
             recombine_priority_coords,mesh,:recombine_priority_coords)
     size(mesh.tets,2)==0 || throw(ArgumentError(
         "recombine_triangles: input must not contain tetrahedra"))
-    diagnostic=MeshTypes.validate(mesh)
+    # Pairing needs at most two triangles per edge, which the candidate scan
+    # below enforces; a subset whose triangles meet only at a vertex (the
+    # triangles left beside existing quadrangles, or holes touching at a
+    # point) is recombined by Gmsh and is not a vertex-manifold surface.
+    diagnostic=MeshTypes.validate(mesh;require_manifold_tris=false)
     diagnostic.ok || throw(ArgumentError(
         "recombine_triangles: input mesh is invalid — "*
         join(diagnostic.messages,"; ")))
