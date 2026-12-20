@@ -13518,10 +13518,10 @@ end
 
 include("GeoMeshImport.jl")
 
-# Lowest free Surface tag for an imported STL discrete surface — the same
-# `API.mesh.import_stl` allocation rule, extended over imported mesh entities
-# and the live mesh authority so a merged STL can never shadow an entity a
-# previous `Include`/`Merge` created.
+# Surface tag for an imported STL discrete surface: `GModel::readSTL` takes
+# `getMaxElementaryNumber(2) + 1`, counted over model, imported and live
+# mesh entities so a merged STL never shadows one a previous `Include` or
+# `Merge` created.
 function _geo_stl_surface_tag(m::GeoModel)
     occupied=Set{Int}()
     for (dim,tag) in Model.model_entities(m)
@@ -13543,11 +13543,7 @@ function _geo_stl_surface_tag(m::GeoModel)
             end
         end
     end
-    tag=1
-    while tag in occupied
-        tag+=1
-    end
-    return tag
+    return maximum(occupied;init=0)+1
 end
 
 # Parsed `.pos` views for the running execution, keyed on the numeric context.
@@ -14236,7 +14232,7 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
         # MSH2 elementary / MSH4 entity classification the simplex `read_msh`
         # folds away. `.stl` takes the same channel: `read_stl` welds the
         # facet soup into a surface `Mesh`, a temporary MSH 2.2 bridge encodes
-        # it under the lowest free Surface tag, and the importer publishes it
+        # it under the next Surface tag, and the importer publishes it
         # as a discrete Surface — matching `GModel::readSTL`'s discreteFace.
         if ext==".stl"
             io_mod=getfield(parentmodule(@__MODULE__),:IO)
