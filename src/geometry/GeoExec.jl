@@ -6651,56 +6651,65 @@ function _geo_exec_occ_shape_def!(m::GeoModel,s::AbstractString,
     end
     if (mm=match(
             r"^(BSpline|Bezier)\s+Surface\s*\(\s*(.*?)\s*\)\s*=\s*(.*?)\s*;$",s))!==nothing
-        family=mm.captures[1]=="BSpline" ? :bspline : :bezier
-        caller="execute_geo: $(mm.captures[1]) Surface"
+        family=String(mm.captures[1])
+        caller="execute_geo: $family Surface"
+        word="$family surface"
         (tag,zero_literal)=_geo_exec_def_tag(
             mm.captures[2],context,"$caller tag")
-        # `{{row},{row},...}` — upstream accepts a `ListOfLists` of control
-        # point rows (each row a `{tags}` group) as well as a flat list.
-        raw=String(strip(mm.captures[3]))
-        points=Int[]
-        if startswith(raw,"{") && startswith(strip(raw[2:end]),"{")
-            inner=String(strip(raw[2:prevind(raw,end)]))
-            while !isempty(inner)
-                startswith(inner,"{") || _geo_selector_abort(inner)
-                (row,inner)=_geo_balanced_group(inner,caller)
-                append!(points,_geo_exec_entity_rhs_tags(
-                    "{"*row*"}",context,"$caller control points";
-                    abs_refs=true,allow_empty=true))
-                inner=String(strip(inner))
-                startswith(inner,",") &&
-                    (inner=String(strip(inner[2:end])))
-            end
-        else
-            append!(points,_geo_exec_entity_rhs_tags(
-                raw,context,"$caller control points";
-                abs_refs=true,allow_empty=true))
+        # `tBSpline|tBezier tSurface '(' FExpr ')' tAFFECT ListOfDouble` lists
+        # curve loops, not control points: upstream fills exactly one of them
+        # with `addBSplineFilling`/`addBezierFilling(num, wires[0])` (Gmsh.y;
+        # both rules print the BSpline wording for a wrong loop count).
+        wires=_geo_exec_entity_rhs_tags(
+            mm.captures[3],context,"$caller curve loops";
+            signed=true,allow_empty=true)
+        if length(wires)!=1
+            _geo_yyerror!(context,
+                "OpenCASCADE BSpline filling requires a single curve loop")
+            return
         end
         _geo_dup_entity!(context,
             haskey(m.surfaces,tag)||haskey(kernel.bindings,(2,tag)),
-            :surface,"$(family) surface",tag,zero_literal,allocator_state) && return
-        # `addBSplineSurface(tag, pointTags)` derives the u count as
-        # `sqrt(|points|)` — a non-square grid is an upstream addX failure.
-        nu=isqrt(length(points))
-        if nu*nu!=length(points)
+            :surface,word,tag,zero_literal,allocator_state) && return
+        wire=only(wires)
+        if !(wire>0 && (haskey(m.loops,wire) || haskey(kernel.bindings,(-1,wire))))
             _geo_msg_error!(context,
-                "Number of control points $(length(points)) is not a square")
-            _geo_yyerror!(context,"Could not add $(family) surface")
+                "Unknown OpenCASCADE curve loop with tag $wire")
+            _geo_yyerror!(context,"Could not add $word")
             return
         end
         try
-            for p in points
-                Base.inferencebarrier(_geo_occ_pipe_vertex!)(m,p,kernel,caller)
+            Base.inferencebarrier(_geo_occ_wire_tag!)(m,wire,kernel,caller)
+            uses=kernel.shapes[kernel.bindings[(-1,wire)]].geometry.uses
+            # `GeomFill_BSplineCurves` converts every edge to a B-spline; the
+            # Bezier filling keeps only `Geom_BezierCurve` edges and reports
+            # each other one. Both accept two to four boundary curves.
+            curves=length(uses)
+            if family=="Bezier"
+                curves=0
+                for (edge,_) in uses
+                    kind=get(kernel.shapes[edge].geometry,:kind,nothing)
+                    if kind===:bezier || kind===:tensor_bezier
+                        curves+=1
+                    else
+                        _geo_msg_error!(context,
+                            "Bounding curve for Bezier filling should be a Bezier curve")
+                    end
+                end
             end
-            family===:bspline ?
-                Base.inferencebarrier(Model._model_occ_add_bspline_surface!)(m,points,nu;
-                    tag=_geo_occ_requested_tag(tag,zero_literal)) :
-                Base.inferencebarrier(Model._model_occ_add_bezier_surface!)(m,points,nu;
-                    tag=_geo_occ_requested_tag(tag,zero_literal))
+            if !(2<=curves<=4)
+                _geo_msg_error!(context,
+                    "$family filling requires between 2 and 4 boundary $family curves")
+                _geo_yyerror!(context,"Could not add $word")
+                return
+            end
+            Base.inferencebarrier(Model._model_occ_surface_filling)(m,
+                _geo_occ_requested_tag(tag,zero_literal),wire;
+                caller="OCC.add$(family)Filling")
         catch err
             err isa InterruptException && rethrow()
             err isa ArgumentError || rethrow()
-            _geo_occ_fail!(context,err,"Could not add $(family) surface")
+            _geo_occ_fail!(context,err,"Could not add $word")
             return
         end
         Base.inferencebarrier(_geo_occ_finish!)(m,context)
