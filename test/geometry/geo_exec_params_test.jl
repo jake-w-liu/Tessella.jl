@@ -159,4 +159,43 @@ end
     end
 end
 
+# Gmsh's option callbacks coerce integer, flag, range-checked and clamped
+# options on every write. These had no storage rule: a fractional
+# `Mesh.Optimize` read back raw and reached `Int(0.5)` in the 1-D mesh
+# options (an `InexactError` that aborted the run), and
+# `Mesh.MeshSizeFromPoints = 0.5` stayed on. The expected values are
+# Gmsh 4.15.2's for the same script at General.AbortOnError 2.
+@testset "GEO option writes store Gmsh's coerced values" begin
+    mktempdir() do dir
+        path = joinpath(dir, "coerce.geo")
+        write(path, """
+            Point(1) = {0, 0, 0, 0.25}; Point(2) = {1, 0, 0, 0.25}; Line(1) = {1, 2};
+            Mesh.Optimize = 0.5; a = Mesh.Optimize;
+            Mesh.MeshSizeFromPoints = 0.5; b = Mesh.MeshSizeFromPoints;
+            Mesh.MinimumCircleNodes = -3.5; c = Mesh.MinimumCircleNodes;
+            General.GraphicsHeight = -3.5; d = General.GraphicsHeight;
+            Mesh.LightLines = 7; e = Mesh.LightLines;
+            General.ClipFactor = -3.5; f = General.ClipFactor;
+            Geometry.OCCSewFaces = 2.7; g = Geometry.OCCSewFaces;
+            View.TensorType = 1e5; h = View.TensorType;
+            Mesh 1;
+            """)
+        ex = GX.execute_geo(path)
+        @test isempty(ex.errors)
+        @test [ex.values[k] for k in ("a", "b", "c", "d", "e", "f", "g", "h")] ==
+            [0.0, 0.0, 2.0, 600.0, 1.0, 0.01, 1.0, 1.0]
+        A = Tessella.API
+        A.initialize()
+        try
+            A.option("General.Terminal", 0)
+            A.open(path)
+            # MeshSizeFromPoints is off, so the Point sizes 0.25 do not apply:
+            # Gmsh meshes the unit Curve with one segment (2 nodes).
+            @test length(A.mesh.get_nodes()[1]) == 2
+        finally
+            A.finalize()
+        end
+    end
+end
+
 end

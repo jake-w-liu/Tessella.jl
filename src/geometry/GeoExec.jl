@@ -10295,7 +10295,7 @@ function _geo_exec_field_declare!(context::_GeoNumericContext,tag_src,kind::Stri
     end
     curvature=_geo_option_number(context,"Mesh",0,"MeshSizeFromCurvature")
     fields[tag]=GeoFieldSpec(tag,kind,Dict{String,String}(),String[],
-        curvature===nothing ? 0 : Int(curvature))
+        curvature===nothing ? 0 : _geo_signed_gmsh_int_value(curvature,caller))
     return nothing
 end
 
@@ -10320,7 +10320,7 @@ function _geo_exec_background_mesh_view!(index_src,
     curvature=_geo_option_number(context,"Mesh",0,"MeshSizeFromCurvature")
     fields[tag]=GeoFieldSpec(tag,"PostView",
         Dict{String,String}("ViewIndex"=>string(index)),String[],
-        curvature===nothing ? 0 : Int(curvature))
+        curvature===nothing ? 0 : _geo_signed_gmsh_int_value(curvature,caller))
     context.background_field=tag
     if allocator_state!==nothing
         push!(allocator_state.live_fields,tag)
@@ -11106,9 +11106,10 @@ function _geo_mesh_1d_options(m::GeoModel,context::_GeoNumericContext,
         msg->_geo_msg_error!(context,msg),
         Ref(Model._model_native_random_seed(Int(something(opt("RandomSeed"),1.0)))),
         something(opt("RandomFactor3D"),1e-12),
-        Int(something(opt("Optimize"),1.0)),
+        # `opt_mesh_optimize`/`opt_mesh_optimize_netgen` store `(int)val`.
+        iopt("Optimize",1.0),
         something(opt("OptimizeThreshold"),0.3),
-        Int(something(opt("OptimizeNetgen"),0.0)),
+        iopt("OptimizeNetgen",0.0),
         m.meshing.aniso_max)
 end
 
