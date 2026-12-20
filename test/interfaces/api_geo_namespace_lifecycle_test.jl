@@ -93,4 +93,130 @@ end
         end
     end
 end
+
+# `Geometry.MatchGeomAndMesh` grafts a merged mesh onto the model through
+# `GeomMeshMatcher::match`. These files number their entities differently
+# from the model, so the pairing is geometric.
+function _matched_counts(directory,geo,files)
+    for (name,text) in files
+        write(joinpath(directory,name),text)
+    end
+    path=joinpath(directory,"match.geo")
+    write(path,geo)
+    A.initialize();A.option("General.Terminal",0);A.option("General.AbortOnError",0)
+    try
+        A.open(path)
+        return Dict((d,t)=>(length(first(A.mesh.get_nodes(d,t))),
+                            sum(length,A.mesh.get_elements(d,t)[2];init=0),
+                            A.mesh.get_nodes(d,t)[2])
+                    for d in 0:3 for (_,t) in A.model.get_entities(d))
+    finally
+        A.finalize()
+    end
+end
+
+const _TET_GEO="""
+    Point(1)={0,0,0}; Point(2)={1,0,0}; Point(3)={0,1,0}; Point(4)={0,0,1};
+    Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,1}; Line(4)={1,4}; Line(5)={2,4}; Line(6)={3,4};
+    Curve Loop(1)={1,2,3}; Plane Surface(1)={1};
+    Curve Loop(2)={1,5,-4}; Plane Surface(2)={2};
+    Curve Loop(3)={2,6,-5}; Plane Surface(3)={3};
+    Curve Loop(4)={3,4,-6}; Plane Surface(4)={4};
+    Surface Loop(1)={1,2,3,4}; Volume(1)={1};
+    """
+
+# Gmsh 4.15.2 mesh of the tetrahedron's four faces, numbered 11 to 14, with
+# no volume entity.
+const _TET_FACES_MSH="""
+    \$MeshFormat
+    4.1 0 8
+    \$EndMeshFormat
+    \$Entities
+    4 6 4 0
+    1 0 0 0 0
+    2 1 0 0 0
+    3 0 1 0 0
+    4 0 0 1 0
+    1 0 0 0 1 0 0 0 2 1 -2
+    2 0 0 0 1 1 0 0 2 2 -3
+    3 0 0 0 0 1 0 0 2 3 -1
+    4 0 0 0 0 0 1 0 2 1 -4
+    5 0 0 0 1 0 1 0 2 2 -4
+    6 0 0 0 0 1 1 0 2 3 -4
+    11 0 0 0 1 1 0 0 3 1 2 3
+    12 0 0 0 1 0 1 0 3 1 5 -4
+    13 0 0 0 1 1 1 0 3 2 6 -5
+    14 0 0 0 0 1 1 0 3 3 4 -6
+    \$EndEntities
+    \$Nodes
+    14 4 1 4
+    0 1 0 1
+    1
+    0 0 0
+    0 2 0 1
+    2
+    1 0 0
+    0 3 0 1
+    3
+    0 1 0
+    0 4 0 1
+    4
+    0 0 1
+    1 1 0 0
+    1 2 0 0
+    1 3 0 0
+    1 4 0 0
+    1 5 0 0
+    1 6 0 0
+    2 11 0 0
+    2 12 0 0
+    2 13 0 0
+    2 14 0 0
+    \$EndNodes
+    \$Elements
+    14 14 1 14
+    0 1 15 1
+    1 1
+    0 2 15 1
+    2 2
+    0 3 15 1
+    3 3
+    0 4 15 1
+    4 4
+    1 1 1 1
+    5 1 2
+    1 2 1 1
+    6 2 3
+    1 3 1 1
+    7 3 1
+    1 4 1 1
+    8 1 4
+    1 5 1 1
+    9 2 4
+    1 6 1 1
+    10 3 4
+    2 11 2 1
+    11 1 2 3
+    2 12 2 1
+    12 1 2 4
+    2 13 2 1
+    13 2 3 4
+    2 14 2 1
+    14 1 4 3
+    \$EndElements
+    """
+
+# `matchRegions` succeeds at once when either model has no volume (Gmsh
+# 4.15.2: one triangle on each face, the volume unmeshed).
+@testset "A matched surface mesh needs no volume in the file" begin
+    mktempdir() do directory
+        counts=_matched_counts(directory,_TET_GEO*"""
+            Geometry.MatchGeomAndMesh=1;
+            Merge "faces.msh";
+            """,("faces.msh"=>_TET_FACES_MSH,))
+        @test [counts[(2,t)][2] for t in 1:4]==[1,1,1,1]
+        @test [counts[(1,t)][2] for t in 1:6]==fill(1,6)
+        @test counts[(3,1)][2]==0
+    end
+end
 end

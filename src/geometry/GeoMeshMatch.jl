@@ -314,6 +314,9 @@ function _geo_match_entities(m::GeoModel,incoming::MixedMesh,tol::Float64,
         "GeomMeshMatcher: could only match $matched_faces surfaces out of " *
         "$(length(bydim[3])) — unmatched face elements are not transferred")
     # ── regions: every model boundary face must land on the candidate ──
+    # `matchRegions` succeeds at once when either model has no volume:
+    # a surface mesh grafts onto a CAD model whose volumes stay unmeshed.
+    (isempty(model_baskets[4]) || isempty(bydim[4])) && return pairs
     matched_regions=0
     for gtag in model_baskets[4]
         boundary=_geo_match_model_boundary(m,3,gtag)
