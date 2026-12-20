@@ -388,3 +388,34 @@ end
         A.finalize()
     end
 end
+
+@testset "An input listed twice is swept once and listed again" begin
+    # Gmsh 4.15.2 sweeps one compound: extrude([(2,s),(2,s)]) has one
+    # solid (counts 8/12/6/1) and repeats its out entries; a second sweep
+    # added a coincident solid of volume -2.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        s=occ.add_rectangle(0,0,0,3,2)
+        out=occ.extrude([(2,s),(2,s)],0,0,1); occ.synchronize()
+        @test out==[(2,6),(3,1),(2,2),(2,3),(2,4),(2,5),(2,6),(3,1),(2,2),(2,3),(2,4),(2,5)]
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[8,12,6,1]
+        @test occ.get_mass(3,1)≈6.0
+        A.model.add("line")
+        e=occ.add_line(occ.add_point(0,0,0),occ.add_point(2,0,0))
+        @test occ.extrude([(1,e),(1,e)],0,0,1)==[(1,4),(2,1),(1,2),(1,3),(1,4),(2,1),(1,2),(1,3)]
+        occ.synchronize()
+        @test length(A.model.get_entities(2))==1
+        A.model.add("revolve")
+        p=[occ.add_point(r,0,h) for (r,h) in [(1,0),(2,0),(2,1),(1,1)]]
+        f=occ.add_plane_surface([occ.add_curve_loop(
+            [occ.add_line(p[i],p[mod1(i+1,4)]) for i in 1:4])])
+        out=occ.revolve([(2,f),(2,f)],0,0,0,0,0,1,π/2); occ.synchronize()
+        @test out[1:6]==out[7:12]
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[8,12,6,1]
+        @test occ.get_mass(3,out[2][2])≈3π/4 rtol=1e-13
+    finally
+        A.finalize()
+    end
+end

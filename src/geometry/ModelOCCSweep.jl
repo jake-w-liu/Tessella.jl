@@ -748,9 +748,17 @@ function _model_occ_extrude(m::GeoModel,dim_tags,dx,dy,dz;
     out=Tuple{Int,Int}[]
     # Phase 2: construct per ascending dimension like upstream's
     # `_extrude` per-dim compound pass.
+    # Upstream sweeps one compound: an input listed twice is swept once
+    # and its results are listed again (a second sweep of the same face
+    # made a coincident solid of volume -2 next to the true one).
+    swept=Dict{UInt64,UnitRange{Int}}()
     for dim in (0,1,2)
         for (edim,id,kind) in classified
             edim==dim || continue
+            if haskey(swept,id)
+                append!(out,out[swept[id]]); continue
+            end
+            first_out=length(out)+1
             if dim==0
                 top,body=_model_occ_extrude_point!(sw,kernel,id)
                 push!(out,(0,top));push!(out,(1,body))
@@ -770,6 +778,7 @@ function _model_occ_extrude(m::GeoModel,dim_tags,dx,dy,dz;
                     push!(out,(2,tag))
                 end
             end
+            swept[id]=first_out:length(out)
         end
         dim<2 && _model_occ_sweep_next_dim!(sw,kernel)
     end
@@ -2037,9 +2046,15 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
     end
     sw=_model_occ_sweep_setup(n,caller,kernel)
     out=Tuple{Int,Int}[]
+    # one compound upstream: a repeated input is swept once, listed again
+    swept=Dict{UInt64,UnitRange{Int}}()
     for dim in (0,1,2)
         for (edim,id,kind) in classified
             edim==dim || continue
+            if haskey(swept,id)
+                append!(out,out[swept[id]]); continue
+            end
+            first_out=length(out)+1
             if dim==0
                 top,body=_model_occ_revol_point!(
                     sw,kernel,id,p,n,a,Ma,loca,spec,caller)
@@ -2062,6 +2077,7 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
                     push!(out,(2,tag))
                 end
             end
+            swept[id]=first_out:length(out)
         end
         dim<2 && _model_occ_sweep_next_dim!(sw,kernel)
     end
