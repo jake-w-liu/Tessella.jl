@@ -790,6 +790,28 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
     for f in hostF
         fbox[f]=_ld_face_box(sm,f,tol,caller)
     end
+    # The hit and piercing tests take analytic faces only. A point or curve
+    # reaching a B-spline (or other) face was left uncut and unembedded on
+    # it (a line through a cylinder converted to NURBS was embedded whole
+    # in the volume, which then failed to mesh): refuse it instead.
+    for f in hostF
+        g=get(sm.surface_geometry,f,nothing)
+        # (a quadric converted to NURBS keeps its kind but evaluates
+        # through the patch, which the analytic projection does not invert)
+        (g!==nothing && hasproperty(g,:occ) && !hasproperty(g,:patch) &&
+         g.occ in (:plane,:cylinder,:sphere,:cone,:torus)) && continue
+        box=(g!==nothing && hasproperty(g,:patch)) ?
+            _model_occ_controls_box(g.patch.surface.controls) :
+            (-Inf,-Inf,-Inf,Inf,Inf,Inf)
+        box=(box[1]-tol,box[2]-tol,box[3]-tol,box[4]+tol,box[5]+tol,box[6]+tol)
+        (any(p->_ld_in_box(box,sm.points[p]),loV) ||
+         any(c->_ld_box_overlap(_ld_curve_box(sm,c.tag,tol,caller),box),
+             curves)) && throw(ArgumentError(
+            "$caller: fragments of points or curves with a " *
+            "$(g!==nothing && hasproperty(g,:patch) ? "B-spline" :
+               get(sm.surface_types,f,:unknown)) face are not supported " *
+            "yet (Surface[$f])"))
+    end
     touchedF=Set{Int}()          # host faces changed (scratch tags)
     touchedE=Set{Int}()          # host edges changed
     esplit=Dict{Int,Vector{Tuple{Float64,Int}}}()

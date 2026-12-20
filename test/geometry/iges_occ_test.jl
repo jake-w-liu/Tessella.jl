@@ -47,7 +47,8 @@ end
     @test count(e->e[1]==1,ents)==6
     @test count(e->e[1]==2,ents)==4
     @test count(e->e[1]==3,ents)==1
-    @test collect(model_bounding_box(m,3,1))≈[0.0,0.0,0.0,1.0,1.0,1.0]
+    # No units flag: the IGES default inch, as OpenCASCADE reads it.
+    @test collect(model_bounding_box(m,3,1))≈[0.0,0.0,0.0,25.4,25.4,25.4]
     m,roots=_iges_import("brep_two_msbo_tets.igs")
     @test roots==[(3,1),(3,2)]
     @test count(e->e[1]==3,model_entities(m))==2
@@ -90,7 +91,9 @@ end
     m,roots=_iges_import("iges_occ_bspline_surface.igs")
     @test roots==[(2,1)]
     @test m.surface_types[1]==:tensor_bspline
-    @test collect(model_bounding_box(m,2,1))≈[0.0,0.0,0.0,1.0,1.0,2.0] atol=1e-6
+    # Units flag 6 (metres): lengths in millimetres (Gmsh 4.15.2 0..1000,
+    # 0..2000).
+    @test collect(model_bounding_box(m,2,1))≈[0.0,0.0,0.0,1000.0,1000.0,2000.0] atol=1e-6
     m,roots=_iges_import("iges_occ_trimmed_bspline.igs")
     @test roots==[(2,1)]
     @test m.surface_types[1]==:tensor_bspline
@@ -99,18 +102,18 @@ end
     # 120 full-circle generatrix about the x axis: ring torus R=2,r=.5.
     @test m.surface_types[1]==:torus
     bb=model_bounding_box(m,2,1)
-    @test bb[1]≈-0.5 atol=1e-9
-    @test bb[4]≈0.5 atol=1e-9
-    @test bb[2]≈-2.5 atol=1e-9
-    @test bb[5]≈2.5 atol=1e-9
+    @test bb[1]≈-500.0 atol=1e-9
+    @test bb[4]≈500.0 atol=1e-9
+    @test bb[2]≈-2500.0 atol=1e-9
+    @test bb[5]≈2500.0 atol=1e-9
     # 122 arc generatrix → quarter-cylinder tensor extrusion.
     bb=model_bounding_box(m,2,2)
-    @test bb[2]≈3.0 atol=1e-6
-    @test bb[6]≈2.0 atol=1e-6
+    @test bb[2]≈3000.0 atol=1e-6
+    @test bb[6]≈2000.0 atol=1e-6
     # 122 line generatrix → swept strip face.
     bb=model_bounding_box(m,2,3)
-    @test bb[1]≈3.0 atol=1e-6
-    @test bb[4]≈5.0 atol=1e-6
+    @test bb[1]≈3000.0 atol=1e-6
+    @test bb[4]≈5000.0 atol=1e-6
 end
 
 @testset "IGES standalone curves and points" begin
@@ -164,6 +167,51 @@ function _mini_iges(t::Int,params::Vector)
     push!(lines,rec("T",1)("S"*lpad(1,7)*"G"*lpad(1,7)*"D"*lpad(2,7)*
         "P"*lpad(length(chunks),7)))
     return join(lines,"\n")*"\n"
+end
+
+@testset "IGES lengths convert from the Global section unit to millimetres" begin
+    # OpenCASCADE's reader (Gmsh 4.15.2 bounding boxes): a units flag other
+    # than 3 decides alone, otherwise the units name does; an unknown name
+    # reads as millimetres and a missing one as the IGES default inch.
+    source=read(joinpath(FIXTURES,"brep_occ_box.igs"),String)
+    lines=split(source,'\n')
+    k=findfirst(l->occursin(",1.,2,2HMM,",l),lines)
+    for (field,size) in ((",1.,1,2HIN,",25.4),(",1.,6,1HM,",1000.0),
+                         (",1.,3,2HFT,",304.8),(",1.,3,2HXX,",1.0),
+                         (",1.,1,2HMM,",25.4),(",1.,,2HMM,",1.0),
+                         (",1.,,,",25.4),(",1.,9,2HUM,",0.001),
+                         (",1.,10,2HCM,",10.0),(",1.,2,2HMM,",1.0))
+        edited=copy(lines)
+        body=replace(rpad(edited[k],80)[1:72],",1.,2,2HMM,"=>field)
+        edited[k]=rpad(body,72)[1:72]*rpad(edited[k],80)[73:80]
+        path=tempname()*".igs"
+        write(path,join(edited,'\n'))
+        try
+            m,roots=_iges_import(path)
+            @test length(roots)==6
+            @test collect(model_bounding_box(m,-1,-1))≈[0,0,0,size,size,size] rtol=1e-12 atol=1e-12
+        finally
+            rm(path;force=true)
+        end
+    end
+end
+
+@testset "IGES cyclic boundaries and huge indices fail cleanly" begin
+    # A 141 listing itself or a 142 whose model-space curve is itself
+    # recursed until the stack overflowed; a vertex or edge index near
+    # 2^62 wrapped the record offset negative and threw a BoundsError.
+    for name in ("occ_iges_cyclic_141.igs","occ_iges_cyclic_142.igs",
+                 "occ_iges_edge_index_overflow.igs",
+                 "occ_iges_vertex_index_overflow.igs")
+        m=GeoModel(); k0=deepcopy(m.occ_kernel)
+        err=try
+            _model_occ_import_shapes(m,joinpath(FIXTURES,name)); nothing
+        catch e
+            e
+        end
+        @test err isa ArgumentError
+        @test m.occ_kernel==k0
+    end
 end
 
 @testset "IGES unsupported-entity blockers" begin

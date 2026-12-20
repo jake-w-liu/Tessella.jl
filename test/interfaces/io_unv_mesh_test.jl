@@ -598,6 +598,49 @@ MeshVersionFormatted 2
             _UNV_MESH_API.finalize()
         end
     end
+
+    @testset "UNV elementary/physical fields follow Gmsh 4.15.2 readUNV" begin
+        node(i, x, y) = "$(lpad(i,10))$(lpad(1,10))$(lpad(1,10))$(lpad(11,10))\n" *
+            "  $(x).0E+00  $(y).0E+00  0.0E+00\n"
+        elem(num, ent, phys, conn) =
+            join(lpad.([num, 91, ent, phys, 7, 3], 10)) * "\n" * join(lpad.(conn, 10)) * "\n"
+        nodes = node(1, 0, 0) * node(2, 1, 0) * node(3, 1, 1) * node(4, 0, 1)
+        deck(els) = "    -1\n  2411\n" * nodes * "    -1\n    -1\n  2412\n" * els * "    -1\n"
+        mktempdir() do dir
+            swap = joinpath(dir, "swap.unv")
+            Base.write(swap, deck(elem(1, 5, 9, [1, 2, 3]) * elem(2, 5, 9, [1, 3, 4])))
+            neg = joinpath(dir, "neg.unv")
+            Base.write(neg, deck(elem(1, -1, 0, [1, 2, 3]) * elem(2, -1, 0, [1, 3, 4]) *
+                                 elem(3, 3, 0, [2, 3, 4])))
+            API = _UNV_MESH_API
+            API.initialize()
+            try
+                API.option("General.Terminal", 0)
+                API.open(swap)
+                @test API.model.get_entities() == [(2, 5)]
+                @test API.model.get_physical_groups() == [(2, 9)]
+                API.option("Mesh.SwitchElementTags", 1)
+                API.open(swap)
+                @test API.model.get_entities() == [(2, 9)]
+                @test API.model.get_physical_groups() == [(2, 5)]
+                API.option("Mesh.SwitchElementTags", 0)
+                # A negative elementary tag takes getMaxElementaryNumber(-1)+1
+                # of the model being read into, shared by the whole file.
+                API.open(neg)
+                @test API.model.get_entities() == [(2, 1), (2, 3)]
+                @test length(only(API.mesh.get_elements(2, 1)[2])) == 2
+                API.model.add("host")
+                API.model.add_discrete_entity(2, 7)
+                API.mesh.add_nodes(2, 7, [101, 102, 103], [5.0, 5, 0, 6, 5, 0, 5, 6, 0])
+                API.mesh.add_elements_by_type(7, 2, [201], [101, 102, 103])
+                API.merge(neg)
+                @test API.model.get_entities(2) == [(2, 3), (2, 7), (2, 8)]
+                @test length(only(API.mesh.get_elements(2, 8)[2])) == 2
+            finally
+                API.finalize()
+            end
+        end
+    end
 end
 
 end

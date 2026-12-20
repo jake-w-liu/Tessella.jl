@@ -1426,13 +1426,14 @@ end
 
 # Map 3-D coordinates to the mesh node index — exact binary reinterpretation,
 # deterministic under the `%.17g` text round-trip. Values are queues so
-# coincident nodes resolve in mesh order.
-function _msh_coord_index(m::MixedMesh)
+# coincident nodes resolve in mesh order. `scaling` is the `Mesh.ScalingFactor`
+# the writer multiplied the serialized coordinates by (one product per value).
+function _msh_coord_index(m::MixedMesh,scaling::Float64=1.0)
     index=Dict{NTuple{3,Int},Vector{Int}}()
     @inbounds for i in axes(m.coords,2)
-        key=(reinterpret(Int,m.coords[1,i]),
-             reinterpret(Int,m.coords[2,i]),
-             reinterpret(Int,m.coords[3,i]))
+        key=(reinterpret(Int,m.coords[1,i]*scaling),
+             reinterpret(Int,m.coords[2,i]*scaling),
+             reinterpret(Int,m.coords[3,i]*scaling))
         push!(get!(index,key,Int[]),i)
     end
     return index
@@ -1440,17 +1441,19 @@ end
 
 """
     _msh_rewrite_save_options(path; version, binary, save_parametric,
-                              save_topology, source=nothing) -> nothing
+                              save_topology, source=nothing,
+                              scaling=1.0) -> nothing
 
 Post-process an MSH file already written by `API.write` so it honours
 `Mesh.SaveParametric`/`Mesh.SaveTopology` (used by the CLI session path, where
 the session writer owns serialization). `source` is the classified `MixedMesh`
 the file was exported from; it is required for MSH 2.2 `save_parametric` and
-supplies the `\$Entities` records for `save_topology`.
+supplies the `\$Entities` records for `save_topology`. `scaling` is the
+`Mesh.ScalingFactor` the file's coordinates carry relative to `source`.
 """
 function _msh_rewrite_save_options(path;version,binary,
                                    save_parametric,save_topology,
-                                   source=nothing)
+                                   source=nothing,scaling::Real=1.0)
     version isa Real || throw(ArgumentError(
         "write_msh: version must be real"))
     ver=Float64(version)
@@ -1477,7 +1480,10 @@ function _msh_rewrite_save_options(path;version,binary,
         data===nothing && throw(ArgumentError(
             "write_msh: save_parametric requires classified node/entity " *
             "metadata on the source mesh"))
-        records=_msh2_parametric_lookup(bytes,source,binary)
+        factor=Float64(scaling)
+        isfinite(factor) || throw(ArgumentError(
+            "write_msh: scaling must be finite"))
+        records=_msh2_parametric_lookup(bytes,source,binary,factor)
     end
     entities=nothing
     if st===true
@@ -1498,9 +1504,9 @@ end
 # Build per-file-node `(dim,tag,params)` records by matching the file's node
 # coordinates against `source`'s coordinate map.
 function _msh2_parametric_lookup(bytes::Vector{UInt8},source::MixedMesh,
-                               binary::Bool)
+                               binary::Bool,scaling::Float64=1.0)
     data=source.entity_data
-    index=_msh_coord_index(source)
+    index=_msh_coord_index(source,scaling)
     sm=findfirst(codeunits("\$Nodes\n"),bytes)
     sm===nothing && throw(ArgumentError(
         "write_msh: MSH 2.2 stream is missing the \$Nodes section"))
@@ -12395,10 +12401,15 @@ function _unv_read_nodes!(io::Base.IO,caller::AbstractString,
     return nothing
 end
 
+# `switch_tags` reads field 3 as the physical and field 4 as the elementary
+# tag (Mesh.SwitchElementTags). A negative elementary tag becomes
+# `entity_base+1`, upstream's `getMaxElementaryNumber(-1)+1` on the model the
+# file is read into (constant while the file is read).
 function _unv_read_elements!(io::Base.IO,caller::AbstractString,
         node_rows::Dict{Int64,Int32},records::Vector{_TextMeshCell},
-        warned::Set{Int},next_elementary::Base.RefValue{Int64},
-        element_labels::Set{Int64},limit::Int)
+        warned::Set{Int},entity_base::Int64,
+        element_labels::Set{Int64},limit::Int;switch_tags::Bool=false,
+        file_bytes::Integer=_io_remaining_bytes(io))
     while !eof(io)
         stripped=strip(readline(io))
         _unv_separator(stripped) && return nothing
@@ -12410,6 +12421,7 @@ function _unv_read_elements!(io::Base.IO,caller::AbstractString,
         descriptor=_unv_int(fields[2],caller,"UNV element descriptor")
         elementary=_unv_int(fields[3],caller,"UNV elementary tag")
         physical=_unv_int(fields[4],caller,"UNV physical tag")
+        switch_tags && ((elementary,physical)=(physical,elementary))
         _unv_int(fields[5],caller,"UNV element color")
         count=_unv_int(fields[6],caller,"UNV element node count")
         label>=1 || throw(ArgumentError(
@@ -12441,7 +12453,10 @@ function _unv_read_elements!(io::Base.IO,caller::AbstractString,
                 "$caller: truncated UNV beam orientation line"))
             readline(io)   # orientation triplet — parsed positionally, unused
         end
-        _foreign_payload_count(count,_io_remaining_bytes(io),1,caller,
+        # The stream's extent bounds the declared node count before the
+        # label buffer is sized (measured once: seeking per record would
+        # discard the read buffer for every element).
+        _foreign_payload_count(count,file_bytes,1,caller,
                                "UNV element $label node count")
         nodelabels=Int64[]
         count>0 && sizehint!(nodelabels,Int(count))
@@ -12473,10 +12488,7 @@ function _unv_read_elements!(io::Base.IO,caller::AbstractString,
                 "$caller: UNV element $label references unknown node $(nodelabels[i])"))
             rows[i]=row
         end
-        if elementary<0
-            elementary=next_elementary[]+Int64(1)
-        end
-        next_elementary[]=max(next_elementary[],elementary)
+        elementary<0 && (elementary=entity_base+Int64(1))
         physical<0 && (physical=0)
         0<=elementary<=typemax(Int32) || throw(ArgumentError(
             "$caller: UNV elementary tag $elementary on element $label exceeds Int32"))
@@ -12525,7 +12537,8 @@ end
 # largest group number when a group has that number. Elements other than
 # lines, triangles, quadrangles, tetrahedra, hexahedra and prisms are dropped.
 function _unv_apply_groups(records::Vector{_TextMeshCell},
-                           groups::Vector{Tuple{Int,String,Vector{Int64}}};extra=nothing)
+                           groups::Vector{Tuple{Int,String,Vector{Int64}}};extra=nothing,
+                           switch_tags::Bool=false)
     names=Dict{Tuple{Int,Int},String}()
     isempty(groups) && return records,names
     member=Dict{Int64,Vector{Int}}()
@@ -12552,7 +12565,9 @@ function _unv_apply_groups(records::Vector{_TextMeshCell},
             end
             key[3]
         else
-            p=key[2];haskey(group_names,p) && (p+=maxgroup);p
+            # Upstream picks the elementary slot under SwitchElementTags.
+            p=switch_tags ? key[1] : key[2]
+            haskey(group_names,p) && (p+=maxgroup);p
         end
         # The MSH 2.2 staging stream carries one nonzero group per element.
         # A UNV group dataset also gives unassigned elements a literal group
@@ -12571,14 +12586,15 @@ function _unv_apply_groups(records::Vector{_TextMeshCell},
 end
 
 function _read_unv(io::Base.IO,caller::AbstractString,node_limit::Int,
-                   element_limit::Int;groups=nothing)
+                   element_limit::Int;groups=nothing,switch_tags::Bool=false,
+                   entity_base::Integer=0)
     node_labels=Int64[]
     node_rows=Dict{Int64,Int32}()
     coords=Float64[]
     records=_TextMeshCell[]
     warned=Set{Int}()
-    next_elementary=Ref{Int64}(0)
     element_labels=Set{Int64}()
+    file_bytes=_io_remaining_bytes(io)
     while !eof(io)
         line=readline(io)
         _unv_separator(line) || continue
@@ -12594,7 +12610,8 @@ function _read_unv(io::Base.IO,caller::AbstractString,node_limit::Int,
             _unv_read_nodes!(io,caller,node_labels,node_rows,coords,node_limit)
         elseif number==2412
             _unv_read_elements!(io,caller,node_rows,records,warned,
-                next_elementary,element_labels,element_limit)
+                Int64(entity_base),element_labels,element_limit;switch_tags,
+                file_bytes)
         elseif groups!==nothing && number in (2477,2452,2435)
             _unv_read_groups!(io,groups)
         end
@@ -13111,37 +13128,60 @@ function _write_foreign_bridge(path,node_labels::Vector{Int64},
         # Hexadecimal floats: the bridge must hand the reader the doubles the
         # foreign reader produced, and a decimal would be read back the way
         # Gmsh's Windows `%lf` reads it (`_gm_scanf_double`), rounding twice.
+        # Records go through the MSH writers' byte buffer: the same text as
+        # `print`/`@printf`, without a String per number.
+        out=Elements._AsciiOut(io)
         @inbounds for i in eachindex(node_labels)
-            @printf(io,"%d %a %a %a\n",node_labels[i]+node_offset,
-                coords[3i-2],coords[3i-1],coords[3i])
+            Elements._aint!(out,node_labels[i]+node_offset)
+            for k in 2:-1:0
+                Elements._aput!(out,' ');_bridge_hex!(out,coords[3i-k])
+            end
+            Elements._aput!(out,'\n')
         end
+        Elements._aflush!(out)
         println(io,"\$EndNodes")
         println(io,"\$Elements")
         println(io,length(records))
-        for record in records
-            print(io,record.label+element_offset," ",record.msh," 2 ",
-                record.physical," ",record.elementary)
+        @inbounds for record in records
+            Elements._aint!(out,record.label+element_offset)
+            Elements._aput!(out,' ');Elements._aint!(out,record.msh)
+            Elements._aput!(out,' ');Elements._aput!(out,'2')
+            Elements._aput!(out,' ');Elements._aint!(out,record.physical)
+            Elements._aput!(out,' ');Elements._aint!(out,record.elementary)
             for row in record.nodes
-                print(io," ",node_labels[Int(row)]+node_offset)
+                Elements._aput!(out,' ')
+                Elements._aint!(out,node_labels[Int(row)]+node_offset)
             end
-            println(io)
+            Elements._aput!(out,'\n')
         end
+        Elements._aflush!(out)
         println(io,"\$EndElements")
     end
     return path
 end
 
+# `%a` into the MSH writers' byte buffer (Printf's own formatter, so the text
+# is `@printf(io,"%a",x)`'s); 32 bytes cover any Float64.
+const _BRIDGE_HEX_FORMAT=Format("%a")
+@inline function _bridge_hex!(out::Elements._AsciiOut,x::Float64)
+    out.n+32>length(out.buf) && Elements._aflush!(out)
+    out.n=format(out.buf,out.n+1,_BRIDGE_HEX_FORMAT,x)-1
+    return nothing
+end
+
 _records_without_physicals(records::Vector{_TextMeshCell})=
     _TextMeshCell[_TextMeshCell(r.label,r.msh,r.nodes,r.elementary,Int64(0)) for r in records]
 
-function _read_foreign_records(path,caller::AbstractString;unv_groups=nothing,read_unv_groups=true)
+function _read_foreign_records(path,caller::AbstractString;unv_groups=nothing,read_unv_groups=true,
+                               switch_tags::Bool=false,entity_base::Integer=0)
     extension=lowercase(splitext(String(path))[2])
     if extension==".unv"
         groups=Tuple{Int,String,Vector{Int64}}[]
         node_labels,coords,records=open(path,"r") do io
             try
                 return _read_unv(io,caller,
-                    Int(typemax(Int32)),Int(typemax(Int32));groups=read_unv_groups ? groups : nothing)
+                    Int(typemax(Int32)),Int(typemax(Int32));groups=read_unv_groups ? groups : nothing,
+                    switch_tags,entity_base)
             catch err
                 err isa InterruptException && rethrow()
                 err isa EOFError && throw(ArgumentError(
@@ -13150,7 +13190,7 @@ function _read_foreign_records(path,caller::AbstractString;unv_groups=nothing,re
             end
         end
         # Mesh.ReadGroupsOfElements (default 1) in the session reader.
-        records,names=_unv_apply_groups(records,groups;extra=unv_groups)
+        records,names=_unv_apply_groups(records,groups;extra=unv_groups,switch_tags)
         return node_labels,coords,records,names
     elseif extension==".mesh"
         node_labels,coords,records=open(path,"r") do io
@@ -13370,9 +13410,46 @@ function _unv_restore_groups!(model,extra)
     return nothing
 end
 
-function _stage_foreign_mesh_file(path;context_lc=1.0,forced_bbox=false,read_unv_groups=true)
+# Mesh.SwitchElementTags of the session being imported into (read by the UNV
+# reader, like upstream's readUNV).
+function _foreign_switch_tags()
+    api=getfield(parentmodule(@__MODULE__),:API)
+    return !iszero(get(api.OPTIONS,"Mesh.SwitchElementTags",0.0))
+end
+
+# Largest entity tag over every dimension of the merge target — upstream's
+# `getMaxElementaryNumber(-1)` before the file's own entities exist.
+function _model_max_entity_tag(model)
+    mod=getfield(parentmodule(@__MODULE__),:Model)
+    result=0
+    for (_,tag) in mod.model_entities(model)
+        result=max(result,Int(tag))
+    end
+    for (_,tag) in keys(model.discrete)
+        result=max(result,Int(tag))
+    end
+    for (_,tag) in keys(model.meshing.imported_entities)
+        result=max(result,Int(tag))
+    end
+    authority=model.meshing.mesh_authority
+    if authority!==nothing
+        for mesh in (authority.mesh,authority.carrier)
+            if mesh!==nothing && hasproperty(mesh,:entity_data) &&
+                    mesh.entity_data!==nothing
+                for (_,tag) in keys(mesh.entity_data.entities)
+                    result=max(result,Int(tag))
+                end
+            end
+        end
+    end
+    return result
+end
+
+function _stage_foreign_mesh_file(path;context_lc=1.0,forced_bbox=false,read_unv_groups=true,
+                                  switch_tags::Bool=_foreign_switch_tags())
     unv_groups=_unv_extra_groups(path)
-    node_labels,coords,records,pnames=_read_foreign_records(path,"API.open";unv_groups,read_unv_groups)
+    node_labels,coords,records,pnames=_read_foreign_records(path,"API.open";unv_groups,
+        read_unv_groups,switch_tags)
     temporary=_foreign_bridge_temp(node_labels,coords,records;
         physical_names=pnames)
     geo=getfield(parentmodule(@__MODULE__),:GeoExec)
@@ -13387,9 +13464,11 @@ function _stage_foreign_mesh_file(path;context_lc=1.0,forced_bbox=false,read_unv
     end
 end
 
-function _stage_foreign_mesh_merge(path,model,seed;context_lc=1.0,forced_bbox=false,read_unv_groups=true)
+function _stage_foreign_mesh_merge(path,model,seed;context_lc=1.0,forced_bbox=false,read_unv_groups=true,
+                                   switch_tags::Bool=_foreign_switch_tags())
     unv_groups=_unv_extra_groups(path)
-    node_labels,coords,records,pnames=_read_foreign_records(path,"API.merge";unv_groups,read_unv_groups)
+    node_labels,coords,records,pnames=_read_foreign_records(path,"API.merge";unv_groups,
+        read_unv_groups,switch_tags,entity_base=_model_max_entity_tag(model))
     # File-local labels are not session UIDs; shift them past the live
     # maxima so a merge never collides with existing nodes or elements.
     temporary=_foreign_bridge_temp(node_labels,coords,records;
@@ -13975,7 +14054,8 @@ end
 #   `MARKER_TAG= name`/`MARKER_ELEMS= n` boundary-element lists. Element type
 #   identifiers are the VTK codes: 3=line, 5=triangle, 9=quadrilateral,
 #   10=tetrahedron, 12=hexahedron, 13=prism, 14=pyramid; connectivity is
-#   0-based and already in Gmsh vertex order. `%` starts a comment line.
+#   0-based in VTK vertex order, which is Gmsh's except that Gmsh's writer
+#   (getVertexVTK) lists a prism's triangles reversed. `%` starts a comment line.
 #   Marker *i* (1-based) becomes physical tag *i* and, on domain elements
 #   (NELEM), physical tag 0; elementary entity tags are 1 for NELEM records
 #   and *i* for marker records. Marker names are returned as
@@ -14003,10 +14083,14 @@ end
 
 # SU2 element-type identifier → (Gmsh type, file node count). Connectivity
 # follows VTK ordering, which coincides with the Gmsh vertex order for every
-# supported family, so no permutation is needed.
+# supported family except the prism: Gmsh 4.15.2 writes SU2 cells through
+# MPrism::getVertexVTK = (0,2,1,3,5,4), reversing both triangles.
 const _SU2_ELEMENT_TYPES=Dict{Int,Tuple{Int,Int}}(
     3=>(1,2),5=>(2,3),9=>(3,4),10=>(4,4),12=>(5,8),13=>(6,6),14=>(7,5))
 const _SU2_WRITE_TABLE=Dict{Int,Int}(1=>3,2=>5,3=>9,4=>10,5=>12,6=>13,7=>14)
+# File slot k ↔ Gmsh node perm[k]; the prism permutation is an involution,
+# so reading and writing share it.
+const _SU2_NODE_ORDER=Dict{Int,NTuple{6,Int}}(6=>(1,3,2,4,6,5))
 
 function _su2_next(io)
     # Next meaningful line: blank lines and `%` comments are skipped.
@@ -14055,6 +14139,8 @@ function _su2_element_row(line::AbstractString,caller::AbstractString,
     end
     index=length(fields)==arity+2 ?
         _unv_int(fields[end],caller,".su2 element index") : Int64(-1)
+    order=get(_SU2_NODE_ORDER,msh,nothing)
+    order===nothing || (nodes=nodes[collect(order)])
     return msh,nodes,index
 end
 
@@ -14323,10 +14409,11 @@ function write_su2(path,input_mesh)
         for block in m.blocks
             msh_dimension(block.msh)==ndime || continue
             su2type=_SU2_WRITE_TABLE[block.msh];arity=size(block.nodes,1)
+            order=get(_SU2_NODE_ORDER,block.msh,nothing)
             for j in 1:size(block.nodes,2)
                 print(io,su2type)
                 for k in 1:arity
-                    print(io," ",block.nodes[k,j]-1)
+                    print(io," ",block.nodes[order===nothing ? k : order[k],j]-1)
                 end
                 println(io," ",eidx);eidx+=1
             end
@@ -14346,9 +14433,10 @@ function write_su2(path,input_mesh)
             println(io,"MARKER_ELEMS= $(length(cells))")
             for (bi,j) in cells
                 block=m.blocks[bi];arity=size(block.nodes,1)
+                order=get(_SU2_NODE_ORDER,block.msh,nothing)
                 print(io,_SU2_WRITE_TABLE[block.msh])
                 for k in 1:arity
-                    print(io," ",block.nodes[k,j]-1)
+                    print(io," ",block.nodes[order===nothing ? k : order[k],j]-1)
                 end
                 println(io)
             end
@@ -14967,7 +15055,9 @@ const _INP_ELEMENT_TYPES=Dict{String,Tuple{Int,Union{Nothing,NTuple{N,Int} where
     "CPS8"=>(16,nothing),"CPE8"=>(16,nothing),"CAX8"=>(16,nothing),
     "C2D8"=>(16,nothing),"S8"=>(16,nothing),
     "M3D9"=>(10,nothing),
-    "C3D4"=>(4,nothing),"C3D10"=>(11,(1,2,3,4,5,6,7,9,10,8)),
+    # Abaqus orders the last two C3D10 midside nodes on edges 2-4, 3-4;
+    # Gmsh on 3-4, 2-4 (MTetrahedron10::getVertexINP swaps 9 and 10).
+    "C3D4"=>(4,nothing),"C3D10"=>(11,(1,2,3,4,5,6,7,8,10,9)),
     "C3D6"=>(6,nothing),
     "C3D15"=>(18,(1,2,3,4,5,6,7,9,13,8,14,15,10,12,11)),
     "C3D8"=>(5,nothing),
@@ -14984,7 +15074,7 @@ const _INP_WRITE_TABLE=Dict{Int,Tuple{String,Union{Nothing,NTuple{N,Int} where N
     1=>("T3D2",nothing),8=>("T3D3",(1,3,2)),
     2=>("CPS3",nothing),9=>("CPS6",nothing),
     3=>("CPS4",nothing),16=>("CPS8",nothing),10=>("M3D9",nothing),
-    4=>("C3D4",nothing),11=>("C3D10",(1,2,3,4,5,6,7,10,8,9)),
+    4=>("C3D4",nothing),11=>("C3D10",(1,2,3,4,5,6,7,8,10,9)),
     5=>("C3D8",nothing),
     17=>("C3D20",(1,2,3,4,5,6,7,8,9,12,14,10,17,19,20,18,11,13,15,16)),
     12=>("C3D27",(1,2,3,4,5,6,7,8,9,12,14,10,17,19,20,18,11,13,15,16,
@@ -16788,9 +16878,14 @@ const _DIFF_READ_TABLE=Dict{String,Tuple{Int,NTuple{N,Int} where N}}(
     "ElmT4n3D"=>(4,(1,2,3,4)),
     "ElmT10n3D"=>(11,(1,2,3,4,5,6,7,8,9,10)),
     "ElmB8n3D"=>(5,(5,6,1,2,8,7,4,3)),
-    "ElmB20n3D"=>(17,(5,6,1,2,8,7,4,3,17,9,20,14,16,13,15,18,19,10,12)),
     "ElmB27n3D"=>(12,(5,17,6,11,22,13,1,9,2,18,26,19,23,27,24,10,21,12,8,
         20,7,16,25,15,4,14,3)))
+
+# The pinned `readDIFF` table for `ElmB20n3D` initializes 19 of its 20
+# entries (the last one defaults to slot 0 and slot 11 is never filled), so
+# Gmsh 4.15.2 cannot read 20-node bricks. There is no upstream placement to
+# mirror; the reader refuses such records.
+const _DIFF_UNREADABLE_TYPES=("ElmB20n3D",)
 
 # Upstream scans each header marker with `strstr` (substring anywhere on the
 # line) and fails through a stale sscanf at end-of-file; this version reports
@@ -16936,6 +17031,10 @@ function _read_diff(io::Base.IO,caller::AbstractString,node_limit::Int,
         # The element-number column is a required integer but carries no
         # identity upstream — records are numbered by file order.
         _unv_int(fields[1],caller,".diff element number")
+        fields[2] in _DIFF_UNREADABLE_TYPES && throw(ArgumentError(
+            "$caller: .diff element $e uses $(fields[2]), whose Gmsh 4.15.2 " *
+            "readDIFF node table covers only 19 of its 20 slots; 20-node " *
+            "brick records cannot be read"))
         entry=get(_DIFF_READ_TABLE,fields[2],nothing)
         entry===nothing && throw(ArgumentError(
             "$caller: unsupported .diff element type '$(fields[2])' on " *
@@ -16993,7 +17092,9 @@ rows whose boundary-indicator lists are consumed but unused upstream, and a
 ten `Elm*` type names. Each type's arity comes from its own name (the
 declared maximum width is informational only) and node placement follows
 the pinned `readDIFF` `mapping` tables; the subdomain column becomes the
-elementary entity tag. Missing headers, malformed records, non-positive
+elementary entity tag. `ElmB20n3D` records are refused: the pinned table
+places only 19 of the 20 nodes, and Gmsh 4.15.2 cannot read them either.
+Missing headers, malformed records, non-positive
 node numbers, duplicate or dangling node references, unknown element types,
 negative counts and short lines are errors; duplicate nodes warn and keep
 the first coordinates.
@@ -18438,38 +18539,79 @@ end
 
 @inline _io_dim(msh::Int)=msh_spec(msh).dim
 
-# Element string tables (upstream getStringForTOCHNOG / getStringForKEY /
-# getStringForRAD); families with no entry are skipped upstream (`typ==nullptr`).
+# TOCHNOG element strings (upstream getStringForTOCHNOG); families with no
+# entry are skipped upstream (`typ==nullptr`).
 const _TOCHNOG_STRINGS=Dict{Int,String}(1=>"-bar2",8=>"-bar3",2=>"-tria3",
     9=>"-tria6",3=>"-quad4",10=>"-quad9",4=>"-tet4",11=>"-tet10",5=>"-hex8",
     17=>"-hex20",12=>"-hex27")
-const _KEY_STRINGS=Dict{Int,String}(1=>"_BEAM",8=>"_BEAM_ELBOW",2=>"_SHELL",
-    9=>"_SHELL",3=>"_SHELL",16=>"_SHELL",4=>"_SOLID",11=>"_SOLID",
-    5=>"_SOLID",17=>"_SOLID_H20",12=>"_SOLID_H27",6=>"_SOLID",7=>"_SOLID")
-const _RAD_STRINGS=Dict{Int,String}(1=>"/TRUSS",8=>"/BEAM",2=>"/SH3N",
-    9=>"/SHELL",3=>"/SHELL",16=>"/SHELL",4=>"/TETRA4",11=>"/TETRA10",
-    5=>"/BRICK",17=>"/BRIC20",12=>"/BRIC20",6=>"/BRICK",7=>"/BRICK")
-# KEY/RAD vertex orders reuse the BDF map for tets/prisms and the UNV map for
-# lines (upstream MLine::getVertexKEY/RAD = getVertexUNV, tet/prism = BDF);
-# hex20/hex27 use the upstream KEY and RAD tables below.
+# LS-DYNA and RADIOSS element strings follow the Gmsh element classes
+# (`getStringForKEY`/`getStringForRAD`): MLineN, MTriangle6/N,
+# MQuadrangle8/9/N, MTetrahedronN, MHexahedronN and MPrism18/N inherit their
+# base class string. Points, pyramids and trihedra have none upstream; they
+# are skipped (RADIOSS also skips pyramids, which upstream never loops over).
+function _deck_string(msh::Int,rad::Bool)
+    spec=msh_spec(msh);family=spec.family
+    family===:lin && return msh==8 ? (rad ? "/BEAM" : "_BEAM_ELBOW") :
+        (rad ? "/TRUSS" : "_BEAM")
+    family===:tri && return rad ? "/SH3N" : "_SHELL"
+    family===:qua && return rad ? "/SHELL" : "_SHELL"
+    family===:tet && return rad ? (msh==11 ? "/TETRA10" : "/TETRA4") : "_SOLID"
+    family===:hex && return msh==17 ? (rad ? "/BRIC20" : "_SOLID_H20") :
+        msh==12 ? (rad ? "/BRIC20" : "_SOLID_H27") : (rad ? "/BRICK" : "_SOLID")
+    family===:pri && return msh==18 && !rad ? "_SOLID_P15" :
+        (rad ? "/BRICK" : "_SOLID")
+    return nothing
+end
+# `getVertexKEY`/`getVertexRAD` (1-based): file slot k holds the element's
+# local node perm[k]. MLine3 uses getVertexUNV, MTetrahedron10 and (KEY only)
+# MPrism15 use getVertexBDF, and the 20/27-node hexahedra have their own
+# tables. Every other type is written in Gmsh order.
 const _KEY_PERM=Dict{Int,NTuple{N,Int} where N}(
-    8=>(1,3,2),11=>(1,5,2,6,3,7,8,10,9,4),
-    18=>(1,7,2,10,3,8,9,11,12,4,13,5,15,6,14),
+    8=>(1,3,2),
+    11=>(1,2,3,4,5,6,7,8,10,9),
+    18=>(1,2,3,4,5,6,7,10,8,9,11,12,13,15,14),
     17=>(1,2,3,4,5,6,7,8,9,12,14,10,17,19,20,18,11,13,15,16),
-    19=>(1,2,3,4,5,6,7,8,9,12,14,10,17,19,20,18,11,13,15,16,27,21,26,22,24,25,23))
+    12=>(1,2,3,4,5,6,7,8,9,12,14,10,17,19,20,18,11,13,15,16,27,21,26,22,24,25,23))
 const _RAD_PERM=Dict{Int,NTuple{N,Int} where N}(
-    8=>(1,3,2),11=>(1,5,2,6,3,7,8,10,9,4),
-    18=>(1,7,2,10,3,8,9,11,12,4,13,5,15,6,14),
+    8=>(1,3,2),
+    11=>(1,2,3,4,5,6,7,8,10,9),
     17=>(1,2,3,4,5,6,7,8,9,12,14,10,11,13,15,16,17,19,20,18),
-    19=>(1,2,3,4,5,6,7,8,9,12,14,10,11,13,15,16,17,19,20,18,20,21,22,23,24,25,26))
-# MATLAB LOAD_GMSH2 section name per MSH type (upstream getMATLABName; types
-# absent here have getTypeForMSH()==0 upstream and are skipped).
-const _MATLAB_NAMES=Dict{Int,String}(1=>"LINES",2=>"TRIANGLES",3=>"QUADS",
-    4=>"TETS",5=>"HEXAS",6=>"PRISMS",7=>"PYRAMIDS",8=>"LINES3",
-    9=>"TRIANGLES6",10=>"QUADS9",16=>"QUADS8",11=>"TETS10",17=>"HEXAS20",
-    12=>"HEXAS27",13=>"PRISMS18",18=>"PRISMS15",14=>"PYRAMIDS14",
-    19=>"PYRAMIDS13",15=>"PNT",20=>"LINES4",26=>"LINES5",21=>"TRIANGLES9",
-    22=>"TRIANGLES12",24=>"TRIANGLES15")
+    12=>(1,2,3,4,5,6,7,8,9,12,14,10,11,13,15,16,17,19,20,18,21,22,23,24,25,26,27))
+# MATLAB LOAD_GMSH2 section name per MSH type: upstream getMATLABName,
+# every type it names (types it does not name are skipped).
+const _MATLAB_NAMES=Dict{Int,String}(
+    1=>"LINES",2=>"TRIANGLES",3=>"QUADS",4=>"TETS",5=>"HEXAS",6=>"PRISMS",
+    7=>"PYRAMIDS",8=>"LINES3",9=>"TRIANGLES6",10=>"QUADS9",11=>"TETS10",
+    12=>"HEXAS27",13=>"PRISMS18",14=>"PYRAMIDS14",15=>"PNT",16=>"QUADS8",
+    17=>"HEXAS20",18=>"PRISMS15",19=>"PYRAMIDS13",20=>"TRIANGLES9",
+    21=>"TRIANGLES10",22=>"TRIANGLES12",23=>"TRIANGLES15",24=>"TRIANGLES15I",
+    25=>"TRIANGLES21",26=>"LINES4",27=>"LINES5",28=>"LINES6",29=>"TETS20",
+    30=>"TETS35",31=>"TETS56",32=>"TETS22",33=>"TETS28",34=>"POLYG_",
+    35=>"POLYH_",36=>"QUADS16",37=>"QUADS25",38=>"QUADS36",39=>"QUADS12",
+    40=>"QUADS16I",41=>"QUADS20",42=>"TRIANGLES28",43=>"TRIANGLES36",
+    44=>"TRIANGLES45",45=>"TRIANGLES55",46=>"TRIANGLES66",47=>"QUADS49",
+    48=>"QUADS64",49=>"QUADS81",50=>"QUADS100",51=>"QUADS121",
+    52=>"TRIANGLES18",53=>"TRIANGLES21I",54=>"TRIANGLES24",55=>"TRIANGLES27",
+    56=>"TRIANGLES30",57=>"QUADS24",58=>"QUADS28",59=>"QUADS32",
+    60=>"QUADS36I",61=>"QUADS40",62=>"LINES7",63=>"LINES8",64=>"LINES9",
+    65=>"LINES10",66=>"LINES11",67=>"LINESB",68=>"TRIANGLESB",69=>"POLYG_B",
+    70=>"LINESC",71=>"TETS84",72=>"TETS120",73=>"TETS165",74=>"TETS220",
+    75=>"TETS286",79=>"TETS34",80=>"TETS40",81=>"TETS46",82=>"TETS52",
+    83=>"TETS58",84=>"LINES1",85=>"TRIANGLES1",86=>"QUADS1",87=>"TETS1",
+    88=>"HEXAS1",89=>"PRISMS1",90=>"PRISMS40",91=>"PRISMS75",92=>"HEXAS64",
+    93=>"HEXAS125",94=>"HEXAS216",95=>"HEXAS343",96=>"HEXAS512",
+    97=>"HEXAS729",98=>"HEXAS1000",99=>"HEXAS32",100=>"HEXAS44",
+    101=>"HEXAS56",102=>"HEXAS68",103=>"HEXAS80",104=>"HEXAS92",
+    105=>"HEXAS104",106=>"PRISMS126",107=>"PRISMS196",108=>"PRISMS288",
+    109=>"PRISMS405",110=>"PRISMS550",111=>"PRISMS24",112=>"PRISMS33",
+    113=>"PRISMS42",114=>"PRISMS51",115=>"PRISMS60",116=>"PRISMS69",
+    117=>"PRISMS78",118=>"PYRAMIDS30",119=>"PYRAMIDS55",120=>"PYRAMIDS91",
+    121=>"PYRAMIDS140",122=>"PYRAMIDS204",123=>"PYRAMIDS285",
+    124=>"PYRAMIDS385",125=>"PYRAMIDS21",126=>"PYRAMIDS29",127=>"PYRAMIDS37",
+    128=>"PYRAMIDS45",129=>"PYRAMIDS53",130=>"PYRAMIDS61",131=>"PYRAMIDS69",
+    132=>"PYRAMIDS1",133=>"PNT_SUB",134=>"LINESSUB",135=>"TRIANGLESSUB",
+    136=>"TETSSUB",137=>"TETS16",138=>"TRIANGLESMINI",139=>"TETSMINI",
+    140=>"TRIH_4")
 
 @inline function _perm_apply(perm,arity,k)
     perm===nothing && return k
@@ -19294,6 +19436,76 @@ function write_wrl(path,input_mesh;scaling_factor::Real=1.0)
     return path
 end
 
+# Element numbers shared by element records and set lists: the external
+# element tags when the mesh carries them, otherwise 1..N in block order.
+function _deck_cell_uids(m::MixedMesh)
+    uids=Vector{Vector{UInt64}}(undef,length(m.blocks));counter=UInt64(0)
+    for (bi,block) in enumerate(m.blocks)
+        ids=Vector{UInt64}(undef,size(block.nodes,2))
+        for j in eachindex(ids)
+            counter+=UInt64(1)
+            ids[j]=_foreign_cell_uid(m,bi,j,counter)
+        end
+        uids[bi]=ids
+    end
+    return uids
+end
+
+# Upstream writes one element section per (entity, element vector): entities
+# by dimension and tag, then triangles before quadrangles and tetrahedra,
+# hexahedra, prisms, pyramids. The first element names the section.
+const _DECK_FAMILY_RANK=Dict{Symbol,Int}(:pnt=>1,:lin=>1,:tri=>1,:qua=>2,
+    :tet=>1,:hex=>2,:pri=>3,:pyr=>4,:trih=>5)
+
+function _deck_sections(m::MixedMesh,rad::Bool)
+    buckets=Dict{Tuple{Int,Int64,Int},Vector{Tuple{Int,Int}}}()
+    for (bi,block) in enumerate(m.blocks)
+        block isa ElementBlock || continue
+        spec=msh_spec(block.msh)
+        rank=get(_DECK_FAMILY_RANK,spec.family,6)
+        for j in axes(block.nodes,2)
+            key=(spec.dim,_foreign_cell_entity(m,bi,j),rank)
+            push!(get!(()->Tuple{Int,Int}[],buckets,key),(bi,j))
+        end
+    end
+    sections=Tuple{Int,Int64,String,Vector{Tuple{Int,Int}}}[]
+    for key in sort!(collect(keys(buckets)))
+        cells=buckets[key]
+        typ=_deck_string(m.blocks[cells[1][1]].msh,rad)
+        typ===nothing && continue
+        push!(sections,(key[1],key[2],typ,cells))
+    end
+    return sections
+end
+
+# `physicalName(model, dim, num)` of the KEY/RAD writers: the name of
+# physical group `num`, or `PhysicalVolume|Surface|Line<num>` (points also
+# use `PhysicalLine`), with spaces replaced by underscores.
+function _deck_physical_name(m::MixedMesh,dim::Int,num::Integer)
+    name=get(m.physical_names,(dim,Int(num)),"")
+    isempty(name) && (name=string(dim==3 ? "PhysicalVolume" :
+        dim==2 ? "PhysicalSurface" : "PhysicalLine",num))
+    return replace(name,' '=>'_')
+end
+
+# MElement::writeKEY node fields: tet4 repeats node 4 into slots 5–8, penta6
+# writes n1..n5,n5,n6,n6, a 3-node shell repeats node 3, a 6-node shell
+# writes n1,n2,n3,n3,n4,n5,n6,n6 and a 3-node beam writes n1,n2, six zeros
+# and n3.
+function _key_node_fields(dim::Int,nid::Vector{Int64})
+    n=length(nid)
+    if dim==3
+        n==4 && return Int64[nid[1],nid[2],nid[3],nid[4],nid[4],nid[4],nid[4],nid[4]]
+        n==6 && return Int64[nid[1],nid[2],nid[3],nid[4],nid[5],nid[5],nid[6],nid[6]]
+    elseif dim==2
+        n==3 && return Int64[nid[1],nid[2],nid[3],nid[3]]
+        n==6 && return Int64[nid[1],nid[2],nid[3],nid[3],nid[4],nid[5],nid[6],nid[6]]
+    elseif dim==1
+        n==3 && return Int64[nid[1],nid[2],0,0,0,0,0,0,nid[3]]
+    end
+    return nid
+end
+
 # ── LS-DYNA keyword (.key) ───────────────────────────────────────────────────
 """
     write_key(path, mesh)
@@ -19301,20 +19513,23 @@ end
 Write a `Mesh`/`MixedMesh` as an LS-DYNA keyword deck (`*KEYWORD`, `*TITLE`,
 `*NODE` rows `%ld, %.12g, %.12g, %.12g`, per-entity `*ELEMENT_<KIND>` sections
 with the upstream `partID(dim,tag)=dim*1e6+tag` part id, `*SET_*_LIST`
-physical-group sections, `*END`). Implements the upstream node-filling rules:
-tet4 repeats node 4 into slots 4–8, penta6 into 7–8/5–6 pattern, tri3 shell
-repeats node 3, 6-node shell expands to 8, 3-node beam appends its third node
-on a second field.
+physical-group sections, `*END`). Element sections, strings, node orders and
+node fields follow Gmsh's `GModel::writeKEY`/`MElement::writeKEY`: tet4
+repeats node 4 into slots 5–8, penta6 writes `n1..n5,n5,n6,n6`, a 3-node
+shell repeats node 3, a 6-node shell expands to 8 fields and a 3-node beam
+puts its third node in the ninth field. Points and pyramids have no LS-DYNA
+string upstream and are skipped. Element records and set lists share the
+external element tags, or 1..N in block order without them.
 """
 function write_key(path,input_mesh;scaling_factor::Real=1.0)
     caller="write_key"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
         "$caller: mesh must be a Mesh or MixedMesh"))
-    # Element families without an upstream KEY mnemonic are skipped
-    # (upstream getStringForKEY returns nullptr), including point cells.
     target,parent=_foreign_target(path,caller)
     labels=_dense_labels(m)
+    uids=_deck_cell_uids(m)
+    sections=_deck_sections(m,false)
     mktemp(parent) do temporary,io
         println(io,"\$# LS-DYNA Keyword file created by Gmsh")
         println(io,"*KEYWORD")
@@ -19326,81 +19541,42 @@ function write_key(path,input_mesh;scaling_factor::Real=1.0)
                 ", ",@sprintf("%.12g",m.coords[2,i]*scaling_factor),", ",
                 @sprintf("%.12g",m.coords[3,i]*scaling_factor))
         end
-        # Per-entity element sections in entity order per dim (upstream loops
-        # points, lines, surfaces, volumes in entity iteration order).
-        for wanted in (0,1,2,3)
-            seen=Dict{Int64,Vector{Int}}()
-            for (bi,block) in enumerate(m.blocks)
-                block isa ElementBlock && _io_dim(block.msh)==wanted || continue
-                seen[_foreign_cell_entity(m,bi,1)]=Int[]
-            end
-            for (bi,block) in enumerate(m.blocks)
-                block isa ElementBlock && _io_dim(block.msh)==wanted || continue
-                typ=get(_KEY_STRINGS,block.msh,nothing)
-                typ===nothing && continue
-                for etag in sort!(collect(keys(seen)))
-                    rows=[j for j in 1:size(block.nodes,2) if
-                        _foreign_cell_entity(m,bi,j)==etag]
-                    isempty(rows) && continue
-                    pid=wanted*1000000+etag
-                    println(io,"*ELEMENT",typ)
-                    println(io,"\$#SET_ELEMENT=",etag)
-                    counter=UInt64(0)
-                    for j in rows
-                        elnum=_foreign_cell_uid(m,bi,j,UInt64(j))
-                        print(io,elnum,", ",pid,", ")
-                        n=size(block.nodes,1)
-                        perm=get(_KEY_PERM,block.msh,nothing)
-                        nid=[labels[block.nodes[_perm_apply(perm,n,k),j]]
-                            for k in 1:n]
-                        d=_io_dim(block.msh)
-                        if d==3
-                            if n==4
-                                append!(nid,fill(nid[4],4))
-                            elseif n==6
-                                nid=[nid[1:6];nid[6];nid[6]]
-                            end
-                            length(nid)<8 && append!(nid,fill(0,8-length(nid)))
-                        elseif d==2
-                            if n==3
-                                nid=[nid;nid[3]]
-                            elseif n==6
-                                nid=[nid[1:3];nid[3];nid[4:6];nid[6]]
-                            end
-                        elseif d==1 && n==3
-                            # 3-node beam: third node written on the 9th field.
-                            append!(nid,fill(0,6));push!(nid,nid[3])
-                        end
-                        for (i,v) in enumerate(nid)
-                            print(io,v)
-                            i!=length(nid) && print(io,", ")
-                            mod(i+1,10)==0 && i!=length(nid) && println(io)
-                        end
-                        println(io)
+        for (dim,etag,typ,cells) in sections
+            pid=dim*1000000+etag
+            println(io,"*ELEMENT",typ)
+            println(io,"\$#SET_ELEMENT=",_deck_physical_name(m,dim,etag),etag)
+            for (bi,j) in cells
+                block=m.blocks[bi];n=size(block.nodes,1)
+                perm=get(_KEY_PERM,block.msh,nothing)
+                nid=Int64[labels[block.nodes[_perm_apply(perm,n,k),j]] for k in 1:n]
+                nid=_key_node_fields(dim,nid)
+                print(io,uids[bi][j],", ",pid,", ")
+                for (i,v) in enumerate(nid)
+                    print(io,v)
+                    if i!=length(nid)
+                        print(io,", ")
+                        mod(i+1,10)==0 && println(io)
                     end
                 end
+                println(io)
             end
         end
         # *SET_<SOLID|SHELL|BEAM|NODE>_LIST per physical tag.
         sets=Dict{Tuple{Int,Int64},Vector{UInt64}}()
-        counter=UInt64(0)
         for (bi,block) in enumerate(m.blocks)
             block isa ElementBlock || continue
             for j in 1:size(block.nodes,2)
-                counter+=UInt64(1)
                 tag=Int64(block.tags[j]);tag==0 && continue
-                push!(get!(sets,(_io_dim(block.msh),tag),UInt64[]),
-                    _foreign_cell_uid(m,bi,j,counter))
+                push!(get!(sets,(_io_dim(block.msh),tag),UInt64[]),uids[bi][j])
             end
         end
         setid=0
-        for ((d,tag),uids) in sort!(collect(sets);by=first)
+        for ((d,tag),ids) in sort!(collect(sets);by=first)
             kind=d==3 ? "SOLID" : d==2 ? "SHELL" : d==1 ? "BEAM" : "NODE"
             setid+=1
-            println(io,"*SET_",kind,"_LIST")
-            println(io,"\$# ",tag)
-            println(io,setid)
-            for (n,uid) in enumerate(uids)
+            print(io,"*SET_",kind,"_LIST\n\$# ",_deck_physical_name(m,d,tag),
+                "\n",setid)
+            for (n,uid) in enumerate(ids)
                 mod(n-1,8)==0 ? print(io,"\n",uid) : print(io,", ",uid)
             end
             println(io)
@@ -19412,6 +19588,37 @@ function write_key(path,input_mesh;scaling_factor::Real=1.0)
     return path
 end
 
+# MElement::writeRAD records: `%10d` fields, the element number first. A
+# penta6 becomes the degenerate brick n4,n1,n3,n6,n5,n2,n2,n5, a tet10 puts
+# its nodes on the next line, 20- and 27-node solids write their first 20
+# nodes as 8/8/4 lines and a 6-node shell expands to 8 fields.
+function _rad_record(io,num::Integer,dim::Int,nid::Vector{Int64})
+    n=length(nid)
+    print(io,@sprintf("%10d",num))
+    if dim==3
+        if n==6
+            nid=Int64[nid[4],nid[1],nid[3],nid[6],nid[5],nid[2],nid[2],nid[5]]
+        elseif n==10
+            print(io,"\n")
+        elseif n==20 || n==27
+            for (first,last) in ((1,8),(9,16),(17,20))
+                for i in first:last
+                    print(io,@sprintf("%10d",nid[i]))
+                end
+                print(io,"\n")
+            end
+            return nothing
+        end
+    elseif dim==2 && n==6
+        nid=Int64[nid[1],nid[2],nid[3],nid[3],nid[4],nid[5],nid[6],nid[6]]
+    end
+    for v in nid
+        print(io,@sprintf("%10d",v))
+    end
+    print(io,"\n")
+    return nothing
+end
+
 # ── RADIOSS starter (.rad) ───────────────────────────────────────────────────
 """
     write_rad(path, mesh)
@@ -19419,18 +19626,23 @@ end
 Write a `Mesh`/`MixedMesh` as a RADIOSS starter deck (`#RADIOSS STARTER`,
 `/BEGIN` header, `/NODE` `%10ld%20g` rows, per-entity `<TYPE>/<part>` blocks
 with `%10d` element records, `/GRSH3N/SH3N` physical-group sections for
-triangles and `/GR...` element sets, `*`-free Radioss syntax). Implements the
-upstream degenerate-node fills (penta→brick pattern, tet4 4-node records).
+triangles, `*`-free Radioss syntax). Element sections, strings, node orders
+and record layouts follow Gmsh's `GModel::writeRAD`/`MElement::writeRAD`:
+penta6 is written as a degenerate brick, tet10 nodes start on a new line,
+20/27-node solids use 8/8/4-node lines (27-node bricks as BRIC20) and a
+6-node shell expands to 8 fields. Points and pyramids are skipped like
+upstream. Element records and sets share the external element tags, or 1..N
+in block order without them.
 """
 function write_rad(path,input_mesh;scaling_factor::Real=1.0)
     caller="write_rad"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
         "$caller: mesh must be a Mesh or MixedMesh"))
-    # Element families without an upstream RAD card are skipped
-    # (upstream getStringForRAD returns nullptr), including point cells.
     target,parent=_foreign_target(path,caller)
     labels=_dense_labels(m)
+    uids=_deck_cell_uids(m)
+    sections=_deck_sections(m,true)
     beginname=basename(target)
     for pat in ("_0000.rad",".rad")
         endswith(beginname,pat) && (beginname=beginname[1:end-length(pat)])
@@ -19452,55 +19664,25 @@ function write_rad(path,input_mesh;scaling_factor::Real=1.0)
                 m.coords[1,i]*scaling_factor,m.coords[2,i]*scaling_factor,
                 m.coords[3,i]*scaling_factor))
         end
-        # Per-entity blocks per dimension, upstream entity order.
-        for wanted in (0,1,2,3)
-            for (bi,block) in enumerate(m.blocks)
-                block isa ElementBlock && _io_dim(block.msh)==wanted || continue
-                typ=get(_RAD_STRINGS,block.msh,nothing)
-                typ===nothing && continue
-                byent=Dict{Int64,Vector{Int}}()
-                for j in 1:size(block.nodes,2)
-                    push!(get!(byent,_foreign_cell_entity(m,bi,j),Int[]),j)
-                end
-                for (etag,rows) in sort!(collect(byent);by=first)
-                    pid=wanted*1000000+etag
-                    println(io,typ,"/",pid)
-                    println(io,"#SET_ELEMENT=",etag)
-                    perm=get(_RAD_PERM,block.msh,nothing)
-                    for j in rows
-                        elnum=_foreign_cell_uid(m,bi,j,UInt64(j))
-                        n=size(block.nodes,1)
-                        nid=[labels[block.nodes[_perm_apply(perm,n,k),j]]
-                            for k in 1:n]
-                        d=_io_dim(block.msh)
-                        if d==3 && n==6
-                            # penta6 degenerated to brick — upstream
-                            # writeRAD's slot swap produces source positions
-                            # [4,1,3,6,5,2,2,5].
-                            nid=[nid[4],nid[1],nid[3],nid[6],nid[5],nid[2],
-                                nid[2],nid[5]]
-                        end
-                        print(io,@sprintf("%10d",elnum))
-                        for v in nid
-                            print(io,@sprintf("%10d",v))
-                        end
-                        println(io)
-                    end
-                end
+        for (dim,etag,typ,cells) in sections
+            pid=dim*1000000+etag
+            println(io,typ,"/",pid)
+            println(io,"#SET_ELEMENT=",_deck_physical_name(m,dim,etag),etag)
+            for (bi,j) in cells
+                block=m.blocks[bi];n=size(block.nodes,1)
+                perm=get(_RAD_PERM,block.msh,nothing)
+                nid=Int64[labels[block.nodes[_perm_apply(perm,n,k),j]] for k in 1:n]
+                _rad_record(io,uids[bi][j],dim,nid)
             end
         end
-        # /GRSH3N/SH3N physical-group sections for 3-node shells, then
-        # generic /GRPART-style element lists per physical tag.
-        sets=Dict{Tuple{Int,Int64},Vector{Tuple{Int,Int64}}}()
-        counter=UInt64(0)
+        # /GRSH3N/SH3N physical-group sections for 3-node shells.
+        sets=Dict{Tuple{Int,Int64},Vector{Tuple{Int,UInt64}}}()
         for (bi,block) in enumerate(m.blocks)
             block isa ElementBlock || continue
             for j in 1:size(block.nodes,2)
-                counter+=UInt64(1)
                 tag=Int64(block.tags[j]);tag==0 && continue
                 push!(get!(sets,(_io_dim(block.msh),tag),
-                    Tuple{Int,Int64}[]),(size(block.nodes,1),
-                    _foreign_cell_uid(m,bi,j,counter)))
+                    Tuple{Int,UInt64}[]),(size(block.nodes,1),uids[bi][j]))
             end
         end
         setid=0
@@ -19510,7 +19692,7 @@ function write_rad(path,input_mesh;scaling_factor::Real=1.0)
             isempty(tris) && continue
             setid+=1
             println(io,"/GRSH3N/SH3N/",setid)
-            println(io,tag)
+            println(io,_deck_physical_name(m,d,tag))
             for (n,uid) in enumerate(tris)
                 print(io,@sprintf("%10d",uid))
                 mod(n,8)==0 && println(io)

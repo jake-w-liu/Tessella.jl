@@ -253,8 +253,11 @@ function _occ_brep_parse(source::String,caller)
                 power=_occ_brep_number!(c,Int)
                 typemin(Int32)<=power<=typemax(Int32) || throw(ArgumentError(
                     "$caller: BREP location power exceeds Int32"))
-                word=_occ_brep_location_product(word,
-                    _occ_brep_location_power(location_words[ref],power,caller),caller)
+                # TopTools_LocationSet::Read: L = L_ref.Powered(p) * L, so
+                # each later term applies after (left of) the earlier ones.
+                word=_occ_brep_location_product(
+                    _occ_brep_location_power(location_words[ref],power,caller),
+                    word,caller)
             end
             matrix=_occ_brep_location_matrix(word,locations,caller)
         else

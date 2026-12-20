@@ -298,6 +298,11 @@ function _model_occ_extrude_disk!(m::GeoModel,kernel,sw,face_id,d,caller)
     # runs backward around +d̂, so wire flags and pcurve legs mirror.
     flips=_dot3(nd,g.n)<0
     Xf,Yf=_occ_ax2_setx(nd,g.X)
+    # The lateral u is the profile's parameter t (2π-t when anti-normal).
+    # A closed profile circle can start off zero (add_circle(-π,π) runs
+    # π..3π, its vertex at t=π), so the seam sits at the domain ends and
+    # the top circle keeps the profile's range rather than 0..2π.
+    u0,u1=flips ? (_OCC_TWO_PI-g.t1,_OCC_TWO_PI-g.t0) : (g.t0,g.t1)
     top_vtx=_occ3_add(src_vtx,d)
     top_vid=_model_occ_sweep_id!(sw,kernel)
     tv_tag=_model_occ_sweep_tag!(sw,kernel,0)
@@ -312,7 +317,7 @@ function _model_occ_extrude_disk!(m::GeoModel,kernel,sw,face_id,d,caller)
     _model_occ_sweep_bind!(sw,1,rim_tag,rim_id,
         _ModelOCCShape(1,(kind=:circle,
             geometry=(occ=:circle,center=_occ3_add(g.center,d),n=nd,
-                      X=Xf,Y=Yf,r=radius,t0=0.0,t1=_OCC_TWO_PI)),
+                      X=Xf,Y=Yf,r=radius,t0=u0,t1=u1)),
             UInt64[top_vid,top_vid]))
     seam_id=_model_occ_sweep_id!(sw,kernel)
     _model_occ_sweep_bind!(sw,1,seam_tag,seam_id,
@@ -321,8 +326,8 @@ function _model_occ_extrude_disk!(m::GeoModel,kernel,sw,face_id,d,caller)
             UInt64[src_vid,top_vid]))
     lat_pc=Dict{Int,NamedTuple}(
         rim_tag=>(fwd=(lin2d=((0.0,h),(1.0,0.0)),),rev=nothing),
-        seam_tag=>(fwd=(lin2d=((_OCC_TWO_PI,0.0),(0.0,1.0)),),
-                   rev=(lin2d=((0.0,0.0),(0.0,1.0)),)))
+        seam_tag=>(fwd=(lin2d=((u1,0.0),(0.0,1.0)),),
+                   rev=(lin2d=((u0,0.0),(0.0,1.0)),)))
     lat_pc[circle_tag]=flips ?
         (fwd=(lin2d=((_OCC_TWO_PI,0.0),(-1.0,0.0)),),rev=nothing) :
         (fwd=(lin2d=((0.0,0.0),(1.0,0.0)),),rev=nothing)
@@ -354,7 +359,7 @@ function _model_occ_extrude_disk!(m::GeoModel,kernel,sw,face_id,d,caller)
             geometry=(occ=:plane,center=top_center,axis=nd,X=Xf,Y=Yf,
                       reversed=false,pcurves=top_pc,
                       uvb=_model_occ_prim_uvb(top_pc,
-                          Dict(rim_tag=>(0.0,_OCC_TWO_PI))))),
+                          Dict(rim_tag=>(u0,u1))))),
             UInt64[twire_id]))
     shell_id=_model_occ_sweep_id!(sw,kernel)
     shell_tag=_model_occ_sweep_tag!(sw,kernel,-2)
@@ -479,13 +484,17 @@ function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,caller)
     end
     # When the sweep runs against the profile normal the translated cap
     # must wind opposite so its Newell — hence `axis` — points along d̂.
+    # A conic-bounded profile keeps its conics' axis whatever the winding,
+    # so the cap's normal is prescribed rather than fitted: rewound, it
+    # pointed into the solid (a rounded 3x2 rectangle swept by -1 measured
+    # 1.928 instead of 5.785).
     cap_geometry=_model_occ_plane_face_geometry(
-        shape_of,tag_of,cap_uses,caller)
+        shape_of,tag_of,cap_uses,caller;orient=sw.d)
     if _dot3(cap_geometry.axis,sw.d)<0
         cap_uses=[Tuple{UInt64,Bool}[(e,!r) for (e,r) in
                     Iterators.reverse(cap)] for cap in cap_uses]
         cap_geometry=_model_occ_plane_face_geometry(
-            shape_of,tag_of,cap_uses,caller)
+            shape_of,tag_of,cap_uses,caller;orient=sw.d)
     end
     cap_wire_ids=UInt64[]
     for cap in cap_uses
@@ -518,6 +527,14 @@ function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,caller)
     push!(sw.links,(2,cap_tag,(2,src_tag)))
     push!(sw.links,(3,solid_tag,(2,src_tag)))
     return cap_tag,solid_tag,[tag for (_,tag) in laterals]
+end
+
+# Gmsh reads `recombine` as an int: any nonzero value recombines
+# (`recombine=2` raised InexactError from Bool(2)).
+function _model_occ_sweep_flag(value,caller)
+    value isa Bool && return value
+    value isa Real && isfinite(value) && return !iszero(value)
+    throw(ArgumentError("$caller: recombine must be a Bool or a number"))
 end
 
 # `numElements`/`heights`/`recombine` — the OCC sweep meshing options.
@@ -555,7 +572,8 @@ function _model_occ_sweep_mesh_params(num_elements,heights,recombine,caller)
         "$caller: heights must be normalized to 1 — the last cumulative " *
         "layer boundary is the swept cap"))
     return (layers=layers,heights=hs,scale_last=false,
-            recombine=Bool(recombine),quad_to_tri=:none,
+            recombine=_model_occ_sweep_flag(recombine,caller),
+            quad_to_tri=:none,
             recomb_laterals=false)::_GeoExtrudeParams
 end
 
@@ -711,7 +729,11 @@ function _model_occ_extrude(m::GeoModel,dim_tags,dx,dy,dz;
                 if eg.occ===:circle ||
                         (eg.occ===:ellipse &&
                          abs(eg.rx-eg.ry)<=_OCC_CONFUSION*eg.rx)
-                    eg.t1-eg.t0==_OCC_TWO_PI || throw(ArgumentError(
+                    # a closed edge (one vertex) is the full turn, also
+                    # when it starts off zero with a span of 2π-ulp
+                    let es=kernel.shapes[eid]
+                        es.children[1]==es.children[2]
+                    end || throw(ArgumentError(
                         "$caller: extrusion of partial-circle " *
                         "profiles is not yet supported"))
                     # an oblique sweep of a disk is the general prism
@@ -735,9 +757,17 @@ function _model_occ_extrude(m::GeoModel,dim_tags,dx,dy,dz;
     out=Tuple{Int,Int}[]
     # Phase 2: construct per ascending dimension like upstream's
     # `_extrude` per-dim compound pass.
+    # Upstream sweeps one compound: an input listed twice is swept once
+    # and its results are listed again (a second sweep of the same face
+    # made a coincident solid of volume -2 next to the true one).
+    swept=Dict{UInt64,UnitRange{Int}}()
     for dim in (0,1,2)
         for (edim,id,kind) in classified
             edim==dim || continue
+            if haskey(swept,id)
+                append!(out,out[swept[id]]); continue
+            end
+            first_out=length(out)+1
             if dim==0
                 top,body=_model_occ_extrude_point!(sw,kernel,id)
                 push!(out,(0,top));push!(out,(1,body))
@@ -757,6 +787,7 @@ function _model_occ_extrude(m::GeoModel,dim_tags,dx,dy,dz;
                     push!(out,(2,tag))
                 end
             end
+            swept[id]=first_out:length(out)
         end
         dim<2 && _model_occ_sweep_next_dim!(sw,kernel)
     end
@@ -844,10 +875,17 @@ function _model_occ_revol_top_edge!(sw,kernel,src_id,p,n,Ma,loca,spec,
     a=_model_occ_revol_vertex!(sw,kernel,a_id,p,n,Ma,loca,spec)
     b=_model_occ_revol_vertex!(sw,kernel,b_id,p,n,Ma,loca,spec)
     if conic
-        # the rotated conic keeps its parameter: centre and frame rotate
-        X=_occ_xform_dir(Ma,g.X); N=_occ_xform_dir(Ma,g.n)
-        rec=merge(g,(center=_occ_xform_pnt(Ma,loca,g.center),X=X,n=N))
-        hasproperty(g,:Y) && (rec=merge(rec,(Y=_occ_xform_dir(Ma,g.Y),)))
+        # the rotated conic keeps its parameter: centre and frame rotate,
+        # also those of the native record a center-form arc evaluates
+        # first (left behind, the rotated copy traced the source arc)
+        function rotated(c)
+            r=merge(c,(center=_occ_xform_pnt(Ma,loca,c.center),
+                       X=_occ_xform_dir(Ma,c.X),n=_occ_xform_dir(Ma,c.n)))
+            return hasproperty(c,:Y) ? merge(r,(Y=_occ_xform_dir(Ma,c.Y),)) : r
+        end
+        rec=rotated(g)
+        hasproperty(g,:native_geometry) &&
+            (rec=merge(rec,(native_geometry=rotated(g.native_geometry),)))
         id=_model_occ_sweep_id!(sw,kernel)
         tag=_model_occ_sweep_tag!(sw,kernel,1)
         _model_occ_sweep_bind!(sw,1,tag,id,
@@ -1470,6 +1508,10 @@ function _model_occ_revol_disk!(m::GeoModel,kernel,sw,face_id,p,n,a,
     v_s=atan(hs-h_c,rs-r1)
     flips=_dot3(g.n,Ys)>0.0
     full=a==_OCC_TWO_PI
+    # The profile parameter reaches the seam vertex at t0, which a closed
+    # circle need not start at zero (add_circle(-π,π) runs π..3π): the
+    # meridian legs read v = v_s + σ(t - t0).
+    v_t0=iszero(g.t0) ? v_s : v_s-(flips ? -1.0 : 1.0)*g.t0
     eq_id=_model_occ_revol_rim!(sw,kernel,src_vid,p,n,a,Ma,loca,spec,
                                 caller)
     eq_id==zero(UInt64) && throw(ArgumentError(
@@ -1490,10 +1532,10 @@ function _model_occ_revol_disk!(m::GeoModel,kernel,sw,face_id,p,n,a,
         # The source circle answers both meridian legs — u=0 under one
         # traversal flag, u=2*Pi under the other.
         tpc[circle_tag]=flips ?
-            (fwd=(lin2d=((0.0,v_s),(0.0,-1.0)),),
-             rev=(lin2d=((_OCC_TWO_PI,v_s),(0.0,-1.0)),)) :
-            (fwd=(lin2d=((_OCC_TWO_PI,v_s),(0.0,1.0)),),
-             rev=(lin2d=((0.0,v_s),(0.0,1.0)),))
+            (fwd=(lin2d=((0.0,v_t0),(0.0,-1.0)),),
+             rev=(lin2d=((_OCC_TWO_PI,v_t0),(0.0,-1.0)),)) :
+            (fwd=(lin2d=((_OCC_TWO_PI,v_t0),(0.0,1.0)),),
+             rev=(lin2d=((0.0,v_t0),(0.0,1.0)),))
         torus_uses=Tuple{UInt64,Bool}[(eq_id,true),
             (edge_id,flips),(eq_id,false),(edge_id,!flips)]
         end_cap_id=zero(UInt64);end_cap_tag=0
@@ -1515,11 +1557,11 @@ function _model_occ_revol_disk!(m::GeoModel,kernel,sw,face_id,p,n,a,
                     (g.occ===:circle ? (;r=g.r) : (;rx=g.rx,ry=g.ry))...,
                     t0=g.t0,t1=g.t1)),UInt64[rot_vid,rot_vid]))
         tpc[circle_tag]=
-            (fwd=(lin2d=((0.0,v_s),(0.0,σ)),),
-             rev=(lin2d=((0.0,v_s),(0.0,σ)),))
+            (fwd=(lin2d=((0.0,v_t0),(0.0,σ)),),
+             rev=(lin2d=((0.0,v_t0),(0.0,σ)),))
         tpc[rot_tag]=
-            (fwd=(lin2d=((a,v_s),(0.0,σ)),),
-             rev=(lin2d=((a,v_s),(0.0,σ)),))
+            (fwd=(lin2d=((a,v_t0),(0.0,σ)),),
+             rev=(lin2d=((a,v_t0),(0.0,σ)),))
         torus_uses=Tuple{UInt64,Bool}[(eq_id,true),
             (edge_id,true),(eq_id,false),(rot_id,false)]
         # Meridian caps: the source disk bounds the u=0 cut and its
@@ -1944,6 +1986,10 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
     a==0.0 && throw(ArgumentError("$caller: angle must be nonzero"))
     # Revolving by -a about n is the same as a about -n.
     a<0.0 && (a=-a; n=_occ3_scale(n,-1.0))
+    # BRepSweep_Revol closes a sweep within Precision::Angular of a turn
+    # (Gmsh 4.15.2 revolves prevfloat(2π), 2π-1e-13 and 25*(2π/25) fully;
+    # a partial turn one ulp short left coincident duplicate faces)
+    abs(a-_OCC_TWO_PI)<=1e-12 && (a=_OCC_TWO_PI)
     a<=_OCC_TWO_PI || throw(ArgumentError(
         "$caller: angle magnitude must not exceed 2*Pi"))
     full=a==_OCC_TWO_PI
@@ -2013,9 +2059,15 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
     end
     sw=_model_occ_sweep_setup(n,caller,kernel)
     out=Tuple{Int,Int}[]
+    # one compound upstream: a repeated input is swept once, listed again
+    swept=Dict{UInt64,UnitRange{Int}}()
     for dim in (0,1,2)
         for (edim,id,kind) in classified
             edim==dim || continue
+            if haskey(swept,id)
+                append!(out,out[swept[id]]); continue
+            end
+            first_out=length(out)+1
             if dim==0
                 top,body=_model_occ_revol_point!(
                     sw,kernel,id,p,n,a,Ma,loca,spec,caller)
@@ -2038,6 +2090,7 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
                     push!(out,(2,tag))
                 end
             end
+            swept[id]=first_out:length(out)
         end
         dim<2 && _model_occ_sweep_next_dim!(sw,kernel)
     end
@@ -2147,7 +2200,9 @@ function _model_occ_thick_sections(m::GeoModel,tag,surface_tag,offsets;
         eg=kernel.shapes[eid].geometry.geometry
         if eg.occ===:circle || (eg.occ===:ellipse &&
                 abs(eg.rx-eg.ry)<=_OCC_CONFUSION*eg.rx)
-            eg.t1-eg.t0==_OCC_TWO_PI || throw(ArgumentError(
+            let es=kernel.shapes[eid]
+                es.children[1]==es.children[2]
+            end || throw(ArgumentError(
                 "$caller: addThickSections supports full-circle " *
                 "profiles only"))
         else

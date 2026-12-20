@@ -199,6 +199,16 @@ end
         @test occursin("\$ParametricNodes",ptext)
         mfp=read_msh(par)
         @test !isempty(mfp.node_entities)
+        # `-meshscale` scales the written coordinates, not the parameters;
+        # the parametric records still pair with every node (Gmsh 4.15.2).
+        scaled=joinpath(dir,"sps.msh")
+        main([input,"-save","-o",scaled,"-format","msh2","-save_parametric",
+              "-meshscale","2"])
+        plain=_parse_v2_nodes(par,"\$ParametricNodes")
+        twice=_parse_v2_nodes(scaled,"\$ParametricNodes")
+        @test length(twice)==length(plain)
+        @test all(parse.(Float64,t[2:4])==2 .* parse.(Float64,p[2:4]) &&
+                  t[5:end]==p[5:end] for (t,p) in zip(twice,plain))
     end
 end
 
@@ -246,12 +256,15 @@ end
             _errtext(()->main([geo,"-2","-save_topology","-save_entities"])))
         # Options whose only documented consumers are absent upstream
         # backends still reject — the rejection names the missing feature.
-        # `-scale` is implemented (Mesh.ScalingFactor) and no longer
-        # belongs on this list.
         for flag in ("-swapangle",)
             @test occursin("not implemented",
                 _errtext(()->main([geo,"-2",flag,"1"])))
         end
+        # Upstream `-scale` sets Geometry.ScalingFactor (built-in points and
+        # their sizes), not Mesh.ScalingFactor: with a fixed MeshSizeMax Gmsh
+        # 4.15.2 refines the scaled square, so -meshscale cannot stand in.
+        @test occursin("Geometry.ScalingFactor",
+            _errtext(()->main([geo,"-2","-scale","2"])))
     end
 end
 

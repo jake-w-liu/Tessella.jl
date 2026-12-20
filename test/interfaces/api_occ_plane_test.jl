@@ -246,10 +246,42 @@ end
     @test A.model.get_value(2,r,[0.0,0.0])≈[1.0,0.5,0.0] atol=1e-12
     @test A.model.get_normal(r,[0.0,0.0])≈[0.0,0.0,1.0] atol=1e-12
     @test sort!(A.model.get_boundary([(2,r)]))==[(1,1),(1,2),(1,3),(1,4)]
-    # Negative dx/dy normalize to the same CCW cell (x∈[2,4], y∈[2,3]).
+    # Negative dx and dy: the cell x∈[2,4], y∈[2,3], wound from (4,3).
     rn=occ.add_rectangle(4.0,3.0,0.0,-2.0,-1.0)
     occ.synchronize()
     @test A.model.get_value(2,rn,[0.0,0.0])≈[3.0,2.5,0.0] atol=1e-12
+end
+
+@testset "OCC add_rectangle with one negative side winds clockwise" begin
+    # makeRectangle sorts corners only when rounded: (x,y) is Point 1 and
+    # (x+dx,y) Point 2, so one negative side flips the face normal to -z
+    # (Gmsh 4.15.2: vertices, normals, parametrization, 71 nodes and 112
+    # triangles with the first triangle's orientation following the face).
+    for (dx,dy,nz,probe) in ((1.0,2.0,1.0,[0.6,0.45,0.3]),
+            (-1.0,2.0,-1.0,[0.4,0.45,0.3]),(1.0,-2.0,-1.0,[1.4,-1.55,0.3]),
+            (-1.0,-2.0,1.0,[-0.4,-1.55,0.3]))
+        occ=_occ_setup()
+        s=occ.add_rectangle(0.5,0.25,0.3,dx,dy)
+        occ.synchronize()
+        corners=[(0.5,0.25),(0.5+dx,0.25),(0.5+dx,0.25+dy),(0.5,0.25+dy)]
+        for (t,(x,y)) in enumerate(corners)
+            @test collect(A.model.get_value(0,t,Float64[]))≈[x,y,0.3] atol=1e-15
+        end
+        @test A.model.get_normal(s,[0.0,0.0])≈[0.0,0.0,nz] atol=1e-15
+        lo,hi=A.model.get_parametrization_bounds(2,s)
+        @test lo≈[-0.5,-1.0] atol=1e-15
+        @test hi≈[0.5,1.0] atol=1e-15
+        @test collect(A.model.get_value(2,s,[lo[1]+0.1,lo[2]+0.2]))≈probe atol=1e-14
+        A.option("Mesh.MeshSizeMax",0.5)
+        A.mesh.generate(2)
+        nodes,xyz,_=A.mesh.get_nodes()
+        tris,conn=A.mesh.get_elements_by_type(2)
+        @test (length(nodes),length(tris))==(71,112)
+        position=Dict(nodes[i]=>xyz[3i-2:3i] for i in eachindex(nodes))
+        a,b,c=(position[conn[k]] for k in 1:3)
+        @test sign((b[1]-a[1])*(c[2]-a[2])-(b[2]-a[2])*(c[1]-a[1]))==nz
+        A.finalize()
+    end
 end
 
 @testset "OCC add_rectangle guards" begin

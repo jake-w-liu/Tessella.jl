@@ -267,7 +267,8 @@ end
 # every boundary circle is oppositely wound so their `circ2d` projections
 # stay counterclockwise.
 function _model_occ_plane_face_geometry(shape_of,tag_of,uses_per_wire,caller;
-                                        find_surface::Bool=false)
+                                        find_surface::Bool=false,
+                                        orient=nothing)
     # BRepBuilderAPI_MakeFace requires each wire closed on its sewn ends.
     for uses in uses_per_wire
         first_edge=shape_of(first(uses)[1]); last_edge=shape_of(last(uses)[1])
@@ -314,8 +315,15 @@ function _model_occ_plane_face_geometry(shape_of,tag_of,uses_per_wire,caller;
     end
     # A unanimous disagreement flips the fit; a conic wound against the
     # face axis among others (the ellipse arcs of examples/boolean/
-    # twist.geo) traces its projection backwards: a `neg2d` pcurve.
-    !isempty(signs) && all(==(-1),signs) && (axis=(.-axis))
+    # twist.geo) traces its projection backwards: a `neg2d` pcurve. A face
+    # whose normal is prescribed (`orient`: a prism's translated cap faces
+    # the sweep, as BRepSweep_Prism's does) keeps the traversal's axis, its
+    # conics wound against it.
+    if orient===nothing
+        !isempty(signs) && all(==(-1),signs) && (axis=(.-axis))
+    else
+        _dot3(axis,orient)<0 && (axis=(.-axis))
+    end
     X,Y=_occ_ax2_frame(axis)
     pcurves=Dict{Int,NamedTuple}()
     umin=vmin=Inf; umax=vmax=-Inf
@@ -400,9 +408,12 @@ function _model_occ_add_rectangle!(m::GeoModel,x,y,z,dx,dy;
     (w!=0.0 && h!=0.0) || throw(ArgumentError(
         "$caller: Rectangle with zero width or height"))
     rr=_finite_scalar(rounded_radius,caller,"roundedRadius")
-    x1=w>0.0 ? ox : ox+w; x2=w>0.0 ? ox+w : ox
-    y1=h>0.0 ? oy : oy+h; y2=h>0.0 ? oy+h : oy
     rounded=rr>0.0
+    # `makeRectangle` sorts the corners only for the rounded outline. The
+    # sharp one starts at (x,y) and runs through (x+dx,y), so a negative dx
+    # or dy (not both) winds it clockwise and the face normal is -z.
+    x1=!rounded || w>0.0 ? ox : ox+w; x2=!rounded || w>0.0 ? ox+w : ox
+    y1=!rounded || h>0.0 ? oy : oy+h; y2=!rounded || h>0.0 ? oy+h : oy
     n_edges=rounded ? 8 : 4
     kernel.maxima[3]<=typemax(Int32)-n_edges || throw(ArgumentError(
         "$caller: OCC vertex tag allocation exceeds Int32"))

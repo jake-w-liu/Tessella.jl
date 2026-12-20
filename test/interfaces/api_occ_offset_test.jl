@@ -1,6 +1,7 @@
 # `model.occ.offsetCurve` — `BRepOffsetAPI_MakeOffset` with `GeomAbs_Arc`
-# joins. Every member of a planar wire is offset `offset` to the left of its
-# travel direction (the wire normal follows the right-hand winding); adjacent
+# joins. A positive offset grows a closed planar wire (Gmsh 4.15.2, either
+# winding); an open wire's members move `offset` to the left of their travel
+# direction (the wire normal follows the right-hand winding); adjacent
 # offsets trim to a mutual intersection or bridge through a |offset|-radius
 # arc centered on the shared vertex. Upstream `_multiBind` returns only the
 # offset edges (dim-1 tags); the wire itself stays unbound.
@@ -37,8 +38,8 @@ end
 @testset "occ.offsetCurve closed polygon (trim joins)" begin
     occ=_occ_setup()
     es,lp=_unit_square(occ)
-    out=occ.offset_curve(lp,0.1)
-    # CCW wire: positive offset goes inward — inner square [0.1,0.9]^2.
+    out=occ.offset_curve(lp,-0.1)
+    # A negative offset shrinks a closed wire — inner square [0.1,0.9]^2.
     @test length(out)==4
     @test all(d==1 for (d,_) in out)
     occ.synchronize(); m=_current_model()
@@ -64,7 +65,7 @@ end
 @testset "occ.offsetCurve outward polygon (arc joins)" begin
     occ=_occ_setup()
     es,lp=_unit_square(occ)
-    out=occ.offset_curve(lp,-0.1)
+    out=occ.offset_curve(lp,0.1)
     @test length(out)==8                     # 4 lines + 4 corner arcs
     occ.synchronize(); m=_current_model()
     kinds=[m.curve_geometry[t].occ for (_,t) in out]
@@ -90,7 +91,7 @@ end
     occ=_occ_setup()
     c=occ.add_circle(0.0,0.0,0.0,2.0)
     lp=occ.add_curve_loop([c])
-    out=occ.offset_curve(lp,0.5)
+    out=occ.offset_curve(lp,-0.5)
     @test length(out)==1
     occ.synchronize(); m=_current_model()
     g=m.curve_geometry[out[1][2]]
@@ -117,14 +118,14 @@ end
     @test g2.occ===:line && collect(g2.origin)≈[0.9,0.0,0.0]
     @test g2.t0≈0.1
     # D-shape: line + semicircle (center origin, bulge +x), inward offset
-    # trims the arc, outward (-0.1) adds quarter-round caps at both ends.
+    # trims the arc, outward (+0.1) adds quarter-round caps at both ends.
     occ=_occ_setup()
     q1=occ.add_point(0.0,-1.0,0.0); q2=occ.add_point(0.0,1.0,0.0)
     qC=occ.add_point(0.0,0.0,0.0)
     ln=occ.add_line(q1,q2)
     arc=occ.add_circle_arc(q2,qC,q1)
     lp=occ.add_curve_loop([ln,arc])
-    out=occ.offset_curve(lp,-0.1)
+    out=occ.offset_curve(lp,0.1)
     @test length(out)==4
     occ.synchronize(); m=_current_model()
     kinds=[m.curve_geometry[t].occ for (_,t) in out]
@@ -144,7 +145,7 @@ end
     pt=[occ.add_point(p...) for p in ps]
     es=[occ.add_line(pt[i],pt[mod1(i+1,6)]) for i in 1:6]
     lp=occ.add_curve_loop(es)
-    out=occ.offset_curve(lp,0.1)
+    out=occ.offset_curve(lp,-0.1)
     @test length(out)==7
     occ.synchronize(); m=_current_model()
     kinds=[m.curve_geometry[t].occ for (_,t) in out]
@@ -179,10 +180,10 @@ end
     dw=occ.add_wire([fa,fb])
     occ.fillet_2d(fa,fb,0.2)
     @test occursin("not connected",_errtext(()->occ.offset_curve(dw,0.1)))
-    # Offset swallowing a circle.
+    # Offset swallowing a circle (a negative offset shrinks it).
     sc=occ.add_circle(0.0,0.0,0.0,0.05)
     sl=occ.add_curve_loop([sc])
-    @test occursin("offset swallows",_errtext(()->occ.offset_curve(sl,0.1)))
+    @test occursin("offset swallows",_errtext(()->occ.offset_curve(sl,-0.1)))
     # Failed calls bind nothing.
     occ.synchronize(); m=_current_model()
     kernel=m.occ_kernel
@@ -191,4 +192,29 @@ end
     _errtext(()->occ.offset_curve(999,0.1))
     _errtext(()->occ.offset_curve(w,0.1))
     @test length(kernel.bindings)==nb
+end
+
+@testset "occ.offsetCurve: a positive offset grows a closed wire like Gmsh" begin
+    # Gmsh 4.15.2: a unit square by +0.1, wound either way, is the 8-edge
+    # rounded square of length 4 + 0.2π spanning [-0.1,1.1]; by -0.1 the
+    # inner square of length 3.2; a radius-2 circle by +0.5 has radius 2.5.
+    for (cw,o,n,len,lo,hi) in ((false,0.1,8,4+0.2π,-0.1,1.1),
+                               (true,0.1,8,4+0.2π,-0.1,1.1),
+                               (false,-0.1,4,3.2,0.1,0.9))
+        occ=_occ_setup()
+        P=[(0.0,0.0),(1.0,0.0),(1.0,1.0),(0.0,1.0)]
+        cw && reverse!(P)
+        p=[occ.add_point(x,y,0.0) for (x,y) in P]
+        lp=occ.add_curve_loop([occ.add_line(p[i],p[mod1(i+1,4)]) for i in 1:4])
+        out=occ.offset_curve(lp,o); occ.synchronize()
+        @test length(out)==n
+        @test sum(occ.get_mass(1,t) for (_,t) in out)≈len rtol=1e-12
+        boxes=[occ.get_bounding_box(1,t) for (_,t) in out]
+        @test minimum(b[1] for b in boxes)≈lo atol=1e-12
+        @test maximum(b[4] for b in boxes)≈hi atol=1e-12
+    end
+    occ=_occ_setup()
+    out=occ.offset_curve(occ.add_curve_loop([occ.add_circle(0,0,0,2.0)]),0.5)
+    occ.synchronize()
+    @test _current_model().curve_geometry[only(out)[2]].r≈2.5
 end

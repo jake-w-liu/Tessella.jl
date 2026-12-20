@@ -157,10 +157,9 @@ const _NUMERIC_FLAGS=Dict(
     "-v"=>("General.Verbosity",:finite),
     "-verbose"=>("General.Verbosity",:finite),
     "-nt"=>("General.NumThreads",:nonnegint),
-    # `-scale`/-meshscale store `Mesh.ScalingFactor` — applied to node
-    # coordinates at export by every mesh writer upstream
-    # (`CreateFile.cpp` passes it to writeMSH/writeSTL/writeVTK/…).
-    "-scale"=>("Mesh.ScalingFactor",:finite),
+    # `-meshscale` stores `Mesh.ScalingFactor` — applied to node coordinates
+    # at export by every mesh writer upstream (`CreateFile.cpp` passes it to
+    # writeMSH/writeSTL/writeVTK/…). Upstream `-scale` is a different option.
     "-meshscale"=>("Mesh.ScalingFactor",:finite))
 
 # Valueless flags that store `1` into the given numeric option.
@@ -336,6 +335,12 @@ const _REJECTED_FLAGS=Dict{String,String}(
     # discrete-surface edge-swap pass (meshGFaceBDS edgeSwapTest), which
     # Tessella's surface pipelines do not expose.
     "-swapangle"=>"BDS surface edge-swap optimization (Mesh.AllowSwapAngle) is not implemented",
+    # Upstream `-scale` stores `Geometry.ScalingFactor`, which multiplies the
+    # coordinates and mesh size of every built-in `Point` as it is defined, so
+    # size fields and global size bounds keep their values; `-meshscale`
+    # (Mesh.ScalingFactor) scales only the saved coordinates.
+    "-scale"=>"geometry scaling of built-in points and sizes (Geometry.ScalingFactor) " *
+        "is not implemented; -meshscale scales the saved mesh",
 
     "-numsubedges"=>"high-order element display subdivision is GUI-only",
     # Upstream `-debugSurface` restricts surface meshing to a tagged face and
@@ -2360,7 +2365,8 @@ function _session_main(files,preludes,numeric_options;
                             version=write_version,binary=binary,
                             save_parametric=save_parametric,
                             save_topology=save_topology,
-                            source=source)
+                            source=source,
+                            scaling=API.option("Mesh.ScalingFactor"))
                     else
                         API.write(tmpname)
                     end
@@ -2387,7 +2393,8 @@ function _session_main(files,preludes,numeric_options;
                         version=write_version,binary=binary,
                         save_parametric=save_parametric,
                         save_topology=save_topology,
-                        source=source)
+                        source=source,
+                        scaling=API.option("Mesh.ScalingFactor"))
                     Base.rename(tmpmsh,destination)
                 end
             else

@@ -257,6 +257,35 @@ ENDOFSECTION
         end
     end
 
+    @testset "INP C3D10 node layout matches Abaqus and Gmsh 4.15.2" begin
+        # Abaqus C3D10 midside nodes 5..10 sit on edges 1-2, 2-3, 3-1, 1-4,
+        # 2-4, 3-4. Gmsh's tet10 lists 9 on edge 3-4 and 10 on edge 2-4, so
+        # its INP writer (getVertexINP) swaps only the last two nodes.
+        dir = mktempdir()
+        corners = [0.0 0 0; 1 0 0; 0 1 0; 0 0 1]
+        abaqus_edges = [(1, 2), (2, 3), (3, 1), (1, 4), (2, 4), (3, 4)]
+        abaqus = vcat(corners,
+            [(corners[a, :] + corners[b, :])' / 2 for (a, b) in abaqus_edges]...)
+        deck = "*NODE\n" * join(["$i, $(abaqus[i,1]), $(abaqus[i,2]), $(abaqus[i,3])"
+                                for i in 1:10], "\n") *
+               "\n*ELEMENT, type=C3D10\n1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10\n"
+        path = joinpath(dir, "c3d10.inp")
+        Base.write(path, deck)
+        f = read_inp(path)
+        gmsh_edges = [(1, 2), (2, 3), (3, 1), (1, 4), (3, 4), (2, 4)]
+        expected = vcat(corners,
+            [(corners[a, :] + corners[b, :])' / 2 for (a, b) in gmsh_edges]...)
+        block = only(f.mesh.blocks)
+        @test block.msh == 11
+        @test f.mesh.coords[:, block.nodes[:, 1]] == permutedims(expected)
+        # writing a Gmsh-ordered tet10 emits the Abaqus order
+        tet = MixedMesh(permutedims(expected),
+            [ElementBlock(11, reshape(Int32[1:10;], 10, 1), Int32[0])])
+        out = joinpath(dir, "out.inp")
+        write_inp(out, tet)
+        @test "1, 1, 2, 3, 4, 5, 6, 7, 8, 10, 9" in readlines(out)
+    end
+
     @testset "INP reader: failure paths" begin
         dir = mktempdir()
         function _w(text)

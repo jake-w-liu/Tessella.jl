@@ -305,7 +305,8 @@ function _occ_iges_curve_geom!(ctx::_OCCIgesCtx,de::Int)
         # V0/V1 follow the control block, before the unit normal.
         n=length(nc.controls);nknots=length(nc.knots)
         i=8+nknots+n+3n
-        lo,hi=nc.knots[1],nc.knots[end]
+        # the curve's domain, also for an unclamped knot vector
+        lo,hi=nc.knots[nc.degree+1],nc.knots[end-nc.degree]
         v0=length(rec)>=i+1 ? rec[i] : lo
         v1=length(rec)>=i+1 ? rec[i+1] : hi
         (isfinite(v0) && isfinite(v1)) || throw(ArgumentError(
@@ -820,9 +821,11 @@ function _occ_iges_502_point(ctx::_OCCIgesCtx,vde::Int,idx::Int)
         "List (type 502)"))
     push!(ctx.referenced,vde)
     rec=BRep._iges_rec(ctx.params,ctx.bad,vde,ctx.caller)
-    base=3+3*(idx-1)
-    (idx>=1 && length(rec)>=base+2) || throw(ArgumentError(
+    # compare the index, not 3idx (a huge index wrapped negative and read
+    # the record out of bounds)
+    (1<=idx<=(length(rec)-2)÷3) || throw(ArgumentError(
         "$(ctx.caller): vertex list #$vde is truncated at index $idx"))
+    base=3+3*(idx-1)
     return _occ_iges_pt(ctx,vde,(rec[base],rec[base+1],rec[base+2]))
 end
 
@@ -865,9 +868,9 @@ function _occ_iges_edge504_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                 ede::Int,ndx::Int)
     push!(ctx.referenced,ede)
     erec=BRep._iges_rec(ctx.params,ctx.bad,ede,ctx.caller)
-    base=3+5*(ndx-1)
-    (ndx>=1 && length(erec)>=base+4) || throw(ArgumentError(
+    (1<=ndx<=(length(erec)-2)÷5) || throw(ArgumentError(
         "$(ctx.caller): edge list #$ede is truncated at edge $ndx"))
+    base=3+5*(ndx-1)
     cde=BRep._iges_param_int(erec,base,ctx.caller,"edge curve")
     svp=BRep._iges_param_int(erec,base+1,ctx.caller,
         "edge start vertex list")
@@ -967,9 +970,27 @@ function _occ_iges_member_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
 end
 
 # Resolve one boundary/loop entity de to ordered (ecid,rev) uses.
+# A 142 or 141 that reaches itself again (its model-space curve or a
+# member pointing back) is a cycle; recursing on it overflowed the stack.
 function _occ_iges_boundary_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                  de::Int;expected_surface::Int=0,
-                                 prev_end=nothing)
+                                 prev_end=nothing,active=Set{Int}())
+    de in active && throw(ArgumentError(
+        "$(ctx.caller): IGES boundary #$de refers back to itself"))
+    length(active)<128 || throw(ArgumentError(
+        "$(ctx.caller): IGES boundary #$de nests deeper than 128 levels"))
+    push!(active,de)
+    try
+        return _occ_iges_boundary_step!(ctx,synth,de,expected_surface,
+                                        prev_end,active)
+    finally
+        delete!(active,de)
+    end
+end
+
+function _occ_iges_boundary_step!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
+                                  de::Int,expected_surface::Int,prev_end,
+                                  active::Set{Int})
     push!(ctx.referenced,de)
     t=get(ctx.types,de,0);caller=ctx.caller
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
@@ -985,7 +1006,7 @@ function _occ_iges_boundary_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
         pde=BRep._iges_param_int(rec,4,caller,"parametric curve")
         cde=BRep._iges_param_int(rec,5,caller,"model-space curve")
         cde!=0 && return _occ_iges_boundary_uses!(ctx,synth,cde;
-            prev_end=prev_end)
+            prev_end=prev_end,active=active)
         pde!=0 || throw(ArgumentError(
             "$caller: curve-on-surface #$de carries neither a " *
             "model-space nor a parametric curve"))
@@ -1017,7 +1038,7 @@ function _occ_iges_boundary_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                 "$caller: boundary #$de uses orientation flag $mflag"))
             part=_occ_iges_boundary_uses!(ctx,synth,mde;
                 prev_end=isempty(uses) ? prev_end :
-                    _occ_iges_use_end(ctx,uses[end]))
+                    _occ_iges_use_end(ctx,uses[end]),active=active)
             mflag==2 && (part=reverse!([(e,!r) for (e,r) in part]))
             append!(uses,part)
         end
@@ -1669,6 +1690,87 @@ curves/points as edges/points, and CSG primitives (150/156/158/160) as
 primitive volumes. `highest_dim_only` keeps only the top-dimensional
 products, matching OCC's `importShapes` contract.
 """
+# The Global section's parameters (columns 1-72 of the `G` lines), with
+# Hollerith strings (`nH...`) read verbatim; `nothing` for an empty one.
+function _occ_iges_global_params(source::AbstractString)
+    text=IOBuffer()
+    for line in eachline(IOBuffer(source))
+        line=rstrip(line,'\r')
+        if length(line)>=73 && line[73]=='G'
+            print(text,line[1:72])
+        else
+            # a short record still ends in its section letter and an
+            # eight-column sequence field
+            short=match(r"^(.{0,72})G[ 0-9]{7}$",line)
+            short===nothing || print(text,short.captures[1])
+        end
+    end
+    g=String(take!(text))
+    delim=',';record=';'
+    if startswith(g,"1H") && length(g)>=3
+        delim=g[3]; g=g[4:end]
+        startswith(g,string(delim)) && (g=g[2:end])
+    elseif startswith(g,",")
+        g=g[2:end]
+    end
+    if startswith(g,"1H") && length(g)>=3
+        record=g[3]; g=g[4:end]
+    end
+    params=Union{Nothing,String}[string(delim),string(record)]
+    i=firstindex(g)
+    startswith(g,string(delim)) && (i=nextind(g,i))
+    while i<=lastindex(g)
+        j=i
+        while j<=lastindex(g) && isspace(g[j]); j=nextind(g,j); end
+        k=j
+        while k<=lastindex(g) && isdigit(g[k]); k=nextind(g,k); end
+        if k>j && k<=lastindex(g) && g[k]=='H'
+            n=parse(Int,g[j:prevind(g,k)])
+            start=nextind(g,k)
+            stop=min(lastindex(g),start+n-1)
+            push!(params,start<=lastindex(g) ? g[start:stop] : "")
+            i=nextind(g,stop)
+            while i<=lastindex(g) && g[i]!=delim && g[i]!=record
+                i=nextind(g,i)
+            end
+        else
+            k=j
+            while k<=lastindex(g) && g[k]!=delim && g[k]!=record
+                k=nextind(g,k)
+            end
+            token=strip(g[j:prevind(g,k)])
+            push!(params,isempty(token) ? nothing : String(token))
+            i=k
+        end
+        i>lastindex(g) && break
+        g[i]==record && break
+        i=nextind(g,i)
+    end
+    return params
+end
+
+const _OCC_IGES_UNIT_MM=Dict(1=>25.4,2=>1.0,4=>304.8,5=>1609344.0,6=>1000.0,
+    7=>1.0e6,8=>0.0254,9=>0.001,10=>10.0,11=>2.54e-5)
+const _OCC_IGES_UNIT_NAMES=Dict("IN"=>1,"INCH"=>1,"MM"=>2,"FT"=>4,"MI"=>5,
+    "M"=>6,"KM"=>7,"MIL"=>8,"UM"=>9,"CM"=>10,"UIN"=>11)
+
+# Millimetres per model unit from Global parameters 14 (units flag) and 15
+# (units name), as OpenCASCADE's IGES reader converts them (Gmsh 4.15.2):
+# a flag other than 3 decides alone; otherwise the name does, an unknown
+# name reading as millimetres and a missing one as the inch default.
+function _occ_iges_length_factor(source::AbstractString)
+    params=_occ_iges_global_params(source)
+    flag=length(params)>=14 ? params[14] : nothing
+    code=flag===nothing ? nothing : tryparse(Float64,flag)
+    if code!==nothing && isinteger(code) && haskey(_OCC_IGES_UNIT_MM,Int(code))
+        return _OCC_IGES_UNIT_MM[Int(code)]
+    end
+    name=length(params)>=15 ? params[15] : nothing
+    (name===nothing || isempty(strip(name))) && return 25.4
+    unit=get(_OCC_IGES_UNIT_NAMES,uppercase(strip(name)),nothing)
+    return unit===nothing ? 1.0 : _OCC_IGES_UNIT_MM[unit]
+end
+
 function _model_occ_import_iges(m::GeoModel,path;highest_dim_only=true,
                                 caller="OCC.importShapes")
     isfile(path) || throw(ArgumentError("$caller: missing file $path"))
@@ -1679,6 +1781,11 @@ function _model_occ_import_iges(m::GeoModel,path;highest_dim_only=true,
         "$caller: $path has no IGES directory entries"))
     ctx=_OCCIgesCtx(types,params,bad,transforms,frame_context.forms,
         caller)
+    # Lengths convert from the file's unit to millimetres after the
+    # transfer (an inch box measured 1 instead of 25.4).
+    factor=_occ_iges_length_factor(source)
+    kernel=m.occ_kernel
+    before=Set{UInt64}(keys(kernel.shapes))
     out=Tuple{Int,Int,Int}[]   # (root de, dim, tag)
     des=sort!(collect(keys(types)))
     for de in des
@@ -1739,6 +1846,16 @@ function _model_occ_import_iges(m::GeoModel,path;highest_dim_only=true,
     isempty(out) && throw(ArgumentError(
         "$caller: no supported IGES geometry in $path (saw entity " *
         "types $(sort!(unique(collect(values(types))))))"))
+    if factor!=1.0
+        t=_affine_dilation((0.0,0.0,0.0),(factor,factor,factor),caller)
+        for id in collect(keys(kernel.shapes))
+            id in before && continue
+            shape=kernel.shapes[id]
+            kernel.shapes[id]=_ModelOCCShape(shape.dimension,
+                _model_occ_transform_geometry(m,shape,t,caller,"IGES shape"),
+                shape.children)
+        end
+    end
     result=Tuple{Int,Int}[(dim,tag) for (_,dim,tag) in
                           sort!(out;by=r->r[1])]
     if highest_dim_only

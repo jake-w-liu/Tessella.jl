@@ -47,3 +47,29 @@ end
         A.finalize()
     end
 end
+
+@testset "A refused defeature leaves the kernel unchanged" begin
+    # Removing a box's top face leaves planes that close no solid: the
+    # rebuilt faces bound before that check must be released again.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        b=occ.add_box(0,0,0,1,1,1); occ.synchronize()
+        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel); e0=occ.get_entities()
+        ok=try
+            occ.defeature([(3,b)],[6]); true
+        catch err
+            err isa ArgumentError || rethrow(); false
+        end
+        if ok   # Gmsh 4.15.2 returns the box unchanged
+            occ.synchronize()
+            @test occ.get_mass(3,b)≈1.0
+        else
+            @test m.occ_kernel==k0
+            @test occ.get_entities()==e0
+        end
+    finally
+        A.finalize()
+    end
+end
