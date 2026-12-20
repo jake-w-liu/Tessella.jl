@@ -229,10 +229,16 @@ function _model_occ_extrude_curved_lateral!(sw::_ModelOCCSweep,kernel,edge_id,
         _ModelOCCShape(-1,(uses=uses,),UInt64[u[1] for u in uses]))
     face_id=_model_occ_sweep_id!(sw,kernel)
     face_tag=_model_occ_sweep_tag!(sw,kernel,2)
+    # Gmsh's getType: BRepSweep_Translation canonizes a circle swept along
+    # its axis to a Cylinder; every other curve sweeps a surface of linear
+    # extrusion, "Unknown" (an ellipse too, also addDisk's)
+    native=g.occ===:circle &&
+        _occ_modulus(_occ_cross(_occ_dir(sw.d),g.n))<=_OCC_ANGULAR ?
+        "Cylinder" : "Unknown"
     _model_occ_sweep_bind!(sw,2,face_tag,face_id,
         _ModelOCCShape(2,(kind=:tensor_bspline,geometry=(occ=:tensor_bspline,
             patch=patch,pcurves=pc,vertex_uv=vuv,reversed=reversed,
-            native_type="Unknown")),
+            native_type=native)),
             UInt64[wire_id]))
     sw.smap[face_id]=edge_id
     return face_id,face_tag,reversed
@@ -330,10 +336,15 @@ function _model_occ_extrude_disk!(m::GeoModel,kernel,sw,face_id,d,caller)
     # translated circle: a disk's prism has seam 2 and top circle 3
     seam_tag=_model_occ_sweep_tag!(sw,kernel,1)
     rim_tag=_model_occ_sweep_tag!(sw,kernel,1)
+    # addDisk bounds its disk by an ellipse of equal radii: Gmsh 4.15.2 types
+    # the prism's top curve Ellipse and its lateral Unknown (a surface of
+    # linear extrusion); the records stay the exact circle and cylinder
+    ellipse=g.occ===:ellipse
+    rim_geometry=(occ=:circle,center=_occ3_add(g.center,d),n=nd,
+                  X=Xf,Y=Yf,r=radius,t0=u0,t1=u1)
+    ellipse && (rim_geometry=merge(rim_geometry,(native_type="Ellipse",)))
     _model_occ_sweep_bind!(sw,1,rim_tag,rim_id,
-        _ModelOCCShape(1,(kind=:circle,
-            geometry=(occ=:circle,center=_occ3_add(g.center,d),n=nd,
-                      X=Xf,Y=Yf,r=radius,t0=u0,t1=u1)),
+        _ModelOCCShape(1,(kind=:circle,geometry=rim_geometry),
             UInt64[top_vid,top_vid]))
     seam_id=_model_occ_sweep_id!(sw,kernel)
     _model_occ_sweep_bind!(sw,1,seam_tag,seam_id,
@@ -355,10 +366,11 @@ function _model_occ_extrude_disk!(m::GeoModel,kernel,sw,face_id,d,caller)
             UInt64[rim_id,seam_id,edge_id,seam_id]))
     lat_id=_model_occ_sweep_id!(sw,kernel)
     lat_tag=_model_occ_sweep_tag!(sw,kernel,2)
+    lat_geometry=(occ=:cylinder,center=g.center,axis=nd,X=Xf,Y=Yf,
+                  radius=radius,height=h,pcurves=lat_pc)
+    ellipse && (lat_geometry=merge(lat_geometry,(native_type="Unknown",)))
     _model_occ_sweep_bind!(sw,2,lat_tag,lat_id,
-        _ModelOCCShape(2,(kind=:cylinder,
-            geometry=(occ=:cylinder,center=g.center,axis=nd,X=Xf,Y=Yf,
-                      radius=radius,height=h,pcurves=lat_pc)),
+        _ModelOCCShape(2,(kind=:cylinder,geometry=lat_geometry),
             UInt64[lwire_id]))
     top_center=_occ3_add(g.center,d)
     twire_id=_model_occ_sweep_id!(sw,kernel)
@@ -1259,6 +1271,23 @@ function _model_occ_revol_spline!(sw,kernel,src_id,p,n,a,Ma,loca,spec,caller)
     return face_id
 end
 
+# Gmsh's getType of the face a conic sweeps
+# (`GeomAdaptor_SurfaceOfRevolution::GetType`, which BRepSweep_Rotation
+# canonizes by): a circle coplanar with the axis revolves to a Sphere when its
+# centre lies on the axis line (within Precision::Confusion), to a Torus when
+# farther from it than its radius (Gmsh 4.15.2: d=1+1e-13, r=1 is a Torus,
+# the horn torus d=r is not), else to a Surface of Revolution, as an ellipse
+# and every other curve does.
+function _model_occ_revol_native_type(g,p,n)
+    g.occ===:circle || return "Surface of Revolution"
+    (abs(_dot3(g.n,n))<=_OCC_ANGULAR &&
+     abs(_dot3(_arc_sub(g.center,p),g.n))<=_OCC_CONFUSION) ||
+        return "Surface of Revolution"
+    d,_,_=_model_occ_revol_rh(g.center,p,n)
+    d<_OCC_CONFUSION && return "Sphere"
+    return d>g.r ? "Torus" : "Surface of Revolution"
+end
+
 # The profile edge's trace on its surface of revolution: u fixed at the
 # seam's angle, v the profile's normalized parameter (`_loft_umap_pcurve`
 # with the two coordinates exchanged).
@@ -1308,7 +1337,7 @@ function _model_occ_revol_curved!(sw,kernel,src_id,p,n,a,Ma,loca,spec,caller)
     pcurves=Dict{Int,NamedTuple}()
     geometry=(occ=:tensor_bspline,patch=patch,pcurves=pcurves,
               vertex_uv=Dict{Int,NTuple{2,Float64}}(),reversed=false,
-              native_type="Surface of Revolution")
+              native_type=_model_occ_revol_native_type(g,p,n))
     rims=UInt64[]
     for (vid,vside) in ((a_id,0.0),(b_id,1.0))
         rho,_,_=_model_occ_revol_rh(kernel.shapes[vid].geometry.point,p,n)
@@ -1622,10 +1651,13 @@ function _model_occ_revol_disk!(m::GeoModel,kernel,sw,face_id,p,n,a,
         _ModelOCCShape(-1,(uses=torus_uses,),
             UInt64[u[1] for u in torus_uses]))
     face_id2=_model_occ_sweep_id!(sw,kernel)
+    # an ellipse of equal radii (addDisk's) revolves to what Gmsh 4.15.2
+    # types a Surface of Revolution; the record stays the exact torus
+    torus=(occ=:torus,center=cen,axis=n,X=Xs,Y=Ys,
+           r1=r1,r2=radius,angle=a,pcurves=tpc)
+    g.occ===:ellipse && (torus=merge(torus,(native_type="Surface of Revolution",)))
     _model_occ_sweep_bind!(sw,2,face_tag,face_id2,
-        _ModelOCCShape(2,(kind=:torus,
-            geometry=(occ=:torus,center=cen,axis=n,X=Xs,Y=Ys,
-                      r1=r1,r2=radius,angle=a,pcurves=tpc)),
+        _ModelOCCShape(2,(kind=:torus,geometry=torus),
             UInt64[lwire_id]))
     shell_id=_model_occ_sweep_id!(sw,kernel)
     shell_tag=_model_occ_sweep_tag!(sw,kernel,-2)

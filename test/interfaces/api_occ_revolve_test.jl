@@ -993,3 +993,89 @@ end
         end
     end
 end
+
+@testset "Revolved and extruded conics report Gmsh's surface types" begin
+    # OpenCASCADE canonizes the face a circle sweeps: a circle coplanar with
+    # the axis revolves to a Sphere (centre on the axis line within
+    # Precision::Confusion) or a Torus (centre farther from it than the
+    # radius), else a Surface of Revolution, as an ellipse always does;
+    # addDisk bounds its disk by an ellipse. Gmsh 4.15.2 types; Tessella
+    # reported Surface of Revolution for every arc and Torus for addDisk.
+    types(dim)=[A.model.get_type(dim,t) for (_,t) in A.model.get_entities(dim)]
+    arc(o,a,c,b)=o.add_circle_arc(o.add_point(a...),o.add_point(c...),o.add_point(b...))
+    for (a,c,b,expected) in (((1,0,0),(0,0,0),(0,0,1),"Sphere"),
+                             ((1,0,5),(0,0,5),(0,0,6),"Sphere"),
+                             ((0.6,0,5.8),(0,0,5),(1,0,5),"Sphere"),
+                             ((1+5e-8,0,0),(5e-8,0,0),(5e-8,0,1),"Sphere"),
+                             ((1+2e-7,0,0),(2e-7,0,0),(2e-7,0,1),"Surface of Revolution"),
+                             ((3,0,0),(2,0,0),(2,0,1),"Torus"),
+                             ((2+1e-9,0,0),(1+1e-9,0,0),(1+1e-9,0,1),"Torus"),
+                             ((2,0,0),(1,0,0),(1,0,1),"Surface of Revolution"),
+                             ((1.5,0,0),(0.5,0,0),(0.5,0,1),"Surface of Revolution"),
+                             ((3,1,0),(2,1,0),(2,1,1),"Surface of Revolution"))
+        # (an end 5e-8 off the axis is on it for the sweep; its rotated copy
+        # misses the unmoved vertex by more than the 1e-9 endpoint check, so
+        # that arc is revolved fully only)
+        for angle in (c[1]==5e-8 ? (2π,) : (2π,π/3))
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                o=A.model.occ
+                o.revolve([(1,arc(o,a,c,b))],0,0,0,0,0,1,angle)
+                o.synchronize()
+                @test types(2)==[expected]
+            finally
+                A.finalize()
+            end
+        end
+    end
+    for (make,surfaces,curves) in (
+            (o->o.revolve([(1,o.add_ellipse_arc(o.add_point(3,0,0),o.add_point(2,0,0),
+                o.add_point(3,0,0),o.add_point(2,0,0.5)))],0,0,0,0,0,1,2π),
+             ["Surface of Revolution"],["Ellipse","Circle","Circle"]),
+            (o->o.revolve([(2,o.add_disk(5,0,0,1,1;zAxis=[0,1,0]))],0,0,0,0,0,1,2π),
+             ["Plane","Surface of Revolution"],["Ellipse","Circle"]),
+            (o->o.revolve([(2,o.add_disk(5,0,0,1,1;zAxis=[0,1,0]))],0,0,0,0,0,1,π/2),
+             ["Plane","Surface of Revolution","Plane"],["Ellipse","Circle","Ellipse"]),
+            (o->o.revolve([(2,o.add_plane_surface([o.add_curve_loop(
+                [o.add_circle(5,0,0,1;zAxis=[0,1,0])])]))],0,0,0,0,0,1,2π),
+             ["Plane","Torus"],["Circle","Circle"]),
+            (o->begin
+                 c=o.add_point(0,0,0); b=o.add_point(0,0,-1); t=o.add_point(0,0,1)
+                 m=o.add_point(1,0,0)
+                 o.revolve([(2,o.add_plane_surface([o.add_curve_loop([o.add_circle_arc(b,c,m),
+                     o.add_circle_arc(m,c,t),o.add_line(t,b)])]))],0,0,0,0,0,1,2π)
+             end,["Plane","Sphere","Sphere"],nothing),
+            (o->begin
+                 c=o.add_point(2,0,0); b=o.add_point(3,0,0); t=o.add_point(2,0,1)
+                 o.revolve([(2,o.add_plane_surface([o.add_curve_loop([o.add_circle_arc(b,c,t),
+                     o.add_line(t,c),o.add_line(c,b)])]))],0,0,0,0,0,1,2π)
+             end,["Plane","Torus","Cylinder","Plane"],nothing),
+            (o->o.extrude([(2,o.add_rectangle(0,0,0,3,2;roundedRadius=0.5))],0,0,1),
+             ["Plane","Plane","Cylinder","Plane","Cylinder","Plane","Cylinder","Plane",
+              "Cylinder","Plane"],nothing),
+            (o->o.extrude([(2,o.add_rectangle(0,0,0,3,2;roundedRadius=0.5))],1,0,1),
+             ["Plane","Plane","Unknown","Plane","Unknown","Plane","Unknown","Plane",
+              "Unknown","Plane"],nothing),
+            (o->o.extrude([(2,o.add_disk(0,0,0,2,2))],0,0,1),
+             ["Plane","Unknown","Plane"],["Ellipse","Line","Ellipse"]),
+            (o->o.extrude([(2,o.add_disk(0,0,0,2,2))],1,0,1),
+             ["Plane","Unknown","Plane"],["Ellipse","Line","Ellipse"]),
+            (o->o.extrude([(2,o.add_plane_surface([o.add_curve_loop(
+                [o.add_circle(0,0,0,2)])]))],0,0,1),
+             ["Plane","Cylinder","Plane"],["Circle","Line","Circle"]),
+            (o->o.extrude([(2,o.add_disk(0,0,0,2,1))],0,0,1),
+             ["Plane","Unknown","Plane"],["Ellipse","Line","Ellipse"]))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            o=A.model.occ
+            make(o)
+            o.synchronize()
+            @test types(2)==surfaces
+            curves===nothing || @test types(1)==curves
+        finally
+            A.finalize()
+        end
+    end
+end
