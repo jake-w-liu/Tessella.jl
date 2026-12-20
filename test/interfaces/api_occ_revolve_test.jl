@@ -592,3 +592,39 @@ end
     @test 6 in element_types
     @test !(4 in element_types)
 end
+
+@testset "A center-form arc revolved by a partial turn rotates its native record" begin
+    # add_circle_arc arcs evaluate their native OCC record first. The
+    # rotated end copy kept the source's native record, so it traced the
+    # source arc: the face revolve threw "Could not create surface" and the
+    # dim-1 revolve left a curve inconsistent with its endpoints. Gmsh
+    # 4.15.2: volume 2.99099987587, torus face area 6.50559852734.
+    function quarter_arc(o)
+        c=o.add_point(2,0,0); b=o.add_point(3,0,0); t=o.add_point(2,0,1)
+        return o.add_circle_arc(b,c,t),b,c,t
+    end
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        a,b,c,t=quarter_arc(o)
+        f=o.add_plane_surface([o.add_curve_loop([a,o.add_line(t,c),o.add_line(c,b)])])
+        out=o.revolve([(2,f)],0,0,0,0,0,1,π/2)
+        o.synchronize()
+        @test o.get_mass(3,out[2][2])≈2.99099987587064 rtol=1e-10
+        A.model.add("arc")
+        a,=quarter_arc(o)
+        out=o.revolve([(1,a)],0,0,0,0,0,1,π/2)
+        o.synchronize()
+        face=only(t for (d,t) in out if d==2)
+        @test o.get_mass(2,face)≈6.5055985273395756 rtol=1e-10
+        top=out[1][2]
+        lo,hi=A.model.get_parametrization_bounds(1,top)
+        # the rotated copy lies in the plane y-z ... x=0 after the quarter turn
+        for s in (lo[1],(lo[1]+hi[1])/2,hi[1])
+            @test abs(A.model.get_value(1,top,[s])[1])<1e-12
+        end
+    finally
+        A.finalize()
+    end
+end

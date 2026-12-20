@@ -857,10 +857,17 @@ function _model_occ_revol_top_edge!(sw,kernel,src_id,p,n,Ma,loca,spec,
     a=_model_occ_revol_vertex!(sw,kernel,a_id,p,n,Ma,loca,spec)
     b=_model_occ_revol_vertex!(sw,kernel,b_id,p,n,Ma,loca,spec)
     if conic
-        # the rotated conic keeps its parameter: centre and frame rotate
-        X=_occ_xform_dir(Ma,g.X); N=_occ_xform_dir(Ma,g.n)
-        rec=merge(g,(center=_occ_xform_pnt(Ma,loca,g.center),X=X,n=N))
-        hasproperty(g,:Y) && (rec=merge(rec,(Y=_occ_xform_dir(Ma,g.Y),)))
+        # the rotated conic keeps its parameter: centre and frame rotate,
+        # also those of the native record a center-form arc evaluates
+        # first (left behind, the rotated copy traced the source arc)
+        function rotated(c)
+            r=merge(c,(center=_occ_xform_pnt(Ma,loca,c.center),
+                       X=_occ_xform_dir(Ma,c.X),n=_occ_xform_dir(Ma,c.n)))
+            return hasproperty(c,:Y) ? merge(r,(Y=_occ_xform_dir(Ma,c.Y),)) : r
+        end
+        rec=rotated(g)
+        hasproperty(g,:native_geometry) &&
+            (rec=merge(rec,(native_geometry=rotated(g.native_geometry),)))
         id=_model_occ_sweep_id!(sw,kernel)
         tag=_model_occ_sweep_tag!(sw,kernel,1)
         _model_occ_sweep_bind!(sw,1,tag,id,
