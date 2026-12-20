@@ -337,4 +337,92 @@ end
     @test_throws ArgumentError model_to_mixed(m, Tessella.Mesh(lifted; tris=mesh.tris), 1)
 end
 
+# Boundary-family actions in list expressions follow `GModel::getBoundaryTags`:
+# inputs in their own order, signs only for the Oriented forms (a positive hole
+# loop runs backwards and negated), per-dimension cancellation for the Combined
+# forms, per-input PointsOf vertex sets (shared Points repeat, a negative Curve
+# swaps its ends) and recoverable diagnostics for unknown entities. Tessella
+# regrouped inputs by dimension, dropped the Oriented signs, never combined
+# OrientedCombinedBoundary, sorted and deduplicated PointsOf and stopped on
+# `PointsOf{Curve{-3};}`. Every expected list is Gmsh 4.15.2's.
+@testset "boundary-family list actions follow getBoundaryTags" begin
+    path = joinpath(mktempdir(), "boundary_family.geo")
+    write(path, """
+        Point(1)={0,0,0,1}; Point(2)={1,0,0,1}; Point(3)={1,1,0,1}; Point(4)={0,1,0,1};
+        Point(5)={2,0,0,1}; Point(6)={2,1,0,1};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={4,3}; Line(4)={4,1};
+        Line(5)={2,5}; Line(6)={5,6}; Line(7)={6,3};
+        Curve Loop(1)={1,2,-3,4}; Plane Surface(1)={1};
+        Curve Loop(2)={5,6,7,-2}; Plane Surface(2)={2};
+        Point(21)={3,0,0,1}; Point(22)={4,0,0,1}; Point(23)={4,1,0,1}; Point(24)={3,1,0,1};
+        Line(21)={21,22}; Line(22)={22,23}; Line(23)={23,24}; Line(24)={24,21};
+        Curve Loop(4)={21,22,23,24};
+        Point(31)={3.2,0.2,0,1}; Point(32)={3.4,0.2,0,1}; Point(33)={3.4,0.4,0,1};
+        Line(31)={31,32}; Line(32)={32,33}; Line(33)={33,31}; Curve Loop(5)={31,32,33};
+        Point(41)={3.6,0.6,0,1}; Point(42)={3.8,0.6,0,1}; Point(43)={3.8,0.8,0,1};
+        Line(41)={41,42}; Line(42)={42,43}; Line(43)={43,41}; Curve Loop(6)={41,42,43};
+        Plane Surface(3)={4,5,-6};
+        ob[] = OrientedBoundary{Surface{1};};
+        ob2[] = OrientedBoundary{Surface{1}; Surface{1};};
+        ocb[] = OrientedCombinedBoundary{Surface{1}; Surface{2};};
+        ocbc[] = OrientedCombinedBoundary{Curve{1}; Curve{2};};
+        cb[] = CombinedBoundary{Surface{1}; Surface{2};};
+        b2[] = Boundary{Surface{1}; Surface{2};};
+        bmix[] = Boundary{Curve{3}; Surface{1};};
+        cbmix[] = CombinedBoundary{Curve{3}; Surface{1};};
+        brev[] = Boundary{Curve{-3};};
+        bpt[] = Boundary{Point{1};};
+        bh[] = Boundary{Surface{3};};
+        obh[] = OrientedBoundary{Surface{3};};
+        ph[] = PointsOf{Surface{3};};
+        p12[] = PointsOf{Curve{1}; Curve{2};};
+        p31[] = PointsOf{Curve{3}; Curve{1};};
+        pm3[] = PointsOf{Curve{-3};};
+        pv[] = PointsOf{Surface{1}; Curve{3};};
+        pmix[] = PointsOf{Point{6}; Curve{1};};
+        e[] = Extrude {0,0,1} { Surface{1}; };
+        obv[] = OrientedBoundary{Volume{1};};
+        obneg[] = OrientedBoundary{Surface{-1};};
+        pvol[] = PointsOf{Volume{1};};
+        Translate {0,0,5} { Point{ PointsOf{Curve{6}; Curve{7};} }; }
+        c6() = Point{6};
+        u1[] = Boundary{Curve{1}; Surface{99};};
+        u2[] = PointsOf{Curve{77}; Curve{1};};
+        u3[] = PointsOf{Point{55}; Point{1};};
+        """)
+    ex = execute_geo(path)
+    l(name) = ex.lists[name]
+    @test l("ob") == [1, 2, -3, 4]
+    @test l("ob2") == [1, 2, -3, 4, 1, 2, -3, 4]
+    @test l("ocb") == [1, -3, 4, 5, 6, 7]
+    @test l("ocbc") == [1, 3]
+    @test l("cb") == [1, 3, 4, 5, 6, 7]
+    @test l("b2") == [1, 2, 3, 4, 5, 6, 7, 2]
+    @test l("bmix") == [4, 3, 1, 2, 3, 4]
+    @test l("cbmix") == [3, 4, 1, 2, 3, 4]
+    @test l("brev") == [3, 4]
+    @test isempty(l("bpt"))
+    @test l("bh") == [21, 22, 23, 24, 33, 32, 31, 41, 42, 43]
+    @test l("obh") == [21, 22, 23, 24, -33, -32, -31, 41, 42, 43]
+    @test l("ph") == [21, 22, 23, 24, 31, 32, 33, 41, 42, 43]
+    @test l("p12") == [1, 2, 2, 3]
+    @test l("p31") == [4, 3, 1, 2]
+    @test l("pm3") == [3, 4]
+    @test l("pv") == [1, 2, 3, 4, 4, 3]
+    @test l("pmix") == [6, 1, 2]
+    @test l("e") == [65, 1, 52, 56, 60, 64]
+    @test l("obv") == [-1, 65, 52, 56, -60, 64]
+    @test l("obneg") == [1, 2, -3, 4]
+    @test l("pvol") == [1, 2, 3, 4, 44, 45, 49, 53]
+    # A Point listed twice by PointsOf still moves once (Gmsh: (2, 1, 5)).
+    @test l("c6") == [2, 1, 5]
+    # Unknown entities: diagnostics, and the query still runs on the rest.
+    @test l("u1") == [1, 2]
+    @test l("u2") == [1, 2]
+    @test l("u3") == [1]
+    @test any(occursin("Unknown model face with tag 99"), ex.errors)
+    @test any(occursin("Unknown model curve with tag 77"), ex.errors)
+    @test count(occursin("Could not apply operation on shapes"), ex.errors) == 2
+end
+
 end # module

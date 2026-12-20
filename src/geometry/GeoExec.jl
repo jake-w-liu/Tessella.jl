@@ -4593,48 +4593,70 @@ function _geo_shape_action!(m::GeoModel, name::AbstractString,
         dropped && _geo_yyerror!(context,"Could not apply operation on shapes")
         return out===nothing ? NTuple{2,Int}[] : out
     elseif name in ("Boundary","CombinedBoundary","OrientedBoundary",
-                    "OrientedCombinedBoundary")
+                    "OrientedCombinedBoundary","PointsOf")
+        # `GModel::getBoundaryTags`: the inputs are walked in their own order
+        # (dimensions are not regrouped) and each one appends its boundary:
+        # a Volume its faces and a Surface its curves in the face's own order
+        # (signed only for the Oriented forms; the input sign is ignored), a
+        # Curve its begin and end Points (swapped for a negative tag, also
+        # under PointsOf), a Point nothing (itself under PointsOf). PointsOf
+        # appends each Surface/Volume's own sorted vertex set, so Points
+        # shared by several inputs repeat. The Combined forms cancel even
+        # incidences per dimension and emit Points, Curves, then Surfaces,
+        # each by absolute tag, the surviving entry keeping its sign.
         combined=occursin("Combined",name)
         oriented=occursin("Oriented",name)
+        recursive=name=="PointsOf"
         entries=NTuple{2,Int}[];failed=false
-        for d in sort!(unique!(first.(inner));rev=true)
-            d==0 && continue   # Points have no boundary (Gmsh returns none)
-            # Unknown entities are upstream `Msg::Error`s ("Unknown model
-            # <kind> with tag <n>") — skipped while the boundary still
-            # applies to the rest; any drop ends in the recoverable
-            # `yymsg(0)` "Could not apply operation on shapes".
-            group=NTuple{2,Int}[]
-            for (ed,t) in inner
-                ed==d || continue
-                if Base.inferencebarrier(_geo_geo_entity_known)(m,d,abs(t))
-                    push!(group,(d,t))
-                else
-                    failed=true
-                    _geo_msg_error!(context,"Unknown model " *
-                        "$(_GEO_MODEL_NOUNS[d+1]) with tag $(abs(t))")
-                end
+        function add_entry!(entry::NTuple{2,Int})
+            length(entries)<_MAX_GEO_LIST_ITEMS || throw(ArgumentError(
+                "$caller: $name expands beyond $_MAX_GEO_LIST_ITEMS entities"))
+            push!(entries,entry)
+            return nothing
+        end
+        for (d,signed_tag) in inner
+            tag=abs(signed_tag)
+            if d==0
+                # GModel has no diagnostic for an unknown vertex here.
+                recursive && Base.inferencebarrier(_geo_geo_entity_known)(m,0,tag) &&
+                    add_entry!((0,tag))
+                continue
             end
-            isempty(group) && continue
-            if oriented
-                for (_,signed_tag) in Iterators.flatten(
-                        Base.inferencebarrier(_model_direct_boundary)(
-                            m,d,t,caller;canonical_orientation=false)
-                        for (_,t) in group)
-                    push!(entries,(d-1,abs(signed_tag)))
+            # Unknown entities are upstream `Msg::Error`s ("Unknown model
+            # curve/face/region with tag <n>") — skipped while the query still
+            # applies to the rest; any drop ends in the recoverable `yymsg(0)`
+            # "Could not apply operation on shapes".
+            if !(1<=d<=3 && Base.inferencebarrier(_geo_geo_entity_known)(m,d,tag))
+                failed=true
+                _geo_msg_error!(context,"Unknown model " *
+                    "$(("curve","face","region")[clamp(d,1,3)]) with tag $tag")
+                continue
+            end
+            if d==1
+                for (_,point) in Base.inferencebarrier(_model_direct_boundary)(
+                        m,1,signed_tag,caller;canonical_orientation=true)
+                    add_entry!((0,abs(point)))
+                end
+            elseif recursive
+                points=Int[abs(point) for (_,point) in
+                    Base.inferencebarrier(Model._model_recursive_boundary)(m,d,tag,caller)]
+                for point in sort!(unique!(points))
+                    add_entry!((0,point))
                 end
             else
-                for tag in Base.inferencebarrier(_model_boundary)(
-                        m,group,caller;
-                        combined=combined,max_entities=_MAX_GEO_LIST_ITEMS)
-                    push!(entries,(d-1,tag))
+                for (child_dim,child) in Base.inferencebarrier(_model_direct_boundary)(
+                        m,d,tag,caller;canonical_orientation=true)
+                    add_entry!((child_dim,oriented ? child : abs(child)))
                 end
             end
         end
+        if combined
+            entries=NTuple{2,Int}[entry for entry in
+                Base.inferencebarrier(Model._model_combined_boundary)(
+                    Tuple{Int,Int}[entry for entry in entries])]
+        end
         failed && _geo_yyerror!(context,"Could not apply operation on shapes")
         return entries
-    elseif name=="PointsOf"
-        return NTuple{2,Int}[(0,t) for t in Base.inferencebarrier(_model_points_of)(
-            m,inner,"$caller: PointsOf")]
     end
     # `yymsg(0, "Unknown action on multiple shapes '%s'")` — recoverable, the
     # action contributes nothing.
