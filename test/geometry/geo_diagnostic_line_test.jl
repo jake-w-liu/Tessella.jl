@@ -320,3 +320,39 @@ end
         end
     end
 end
+
+@testset "Transfinite diagnostics still apply the constraint" begin
+    # Gmsh 4.15.2: an unknown `Using` law is a `yymsg(0)` that falls back to
+    # Progression, and a corner list of 5 is a `Msg::Error` that leaves the
+    # corners automatic. Both scripts still mesh the unit square as a 5 x 5
+    # transfinite grid: 32 triangles on 25 nodes (26 with the free Point 5).
+    # Tessella used to drop both statements and mesh 4 and 31 nodes.
+    dir=mktempdir()
+    square="Point(1)={0,0,0,1}; Point(2)={1,0,0,1}; Point(3)={1,1,0,1}; Point(4)={0,1,0,1};\n"*
+           "Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};\n"*
+           "Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};\n"
+    for (name,source,message,nodes) in (
+            ("law.geo",
+             square*"Transfinite Curve{1,2,3,4} = 5 Using Foo 1.0;\n"*
+             "Transfinite Surface{1};\nMesh 2;\n",
+             path->"Error   : '$path', line 4: Unknown transfinite mesh type",25),
+            ("corners.geo",
+             square*"Point(5)={2,2,0,1};\nTransfinite Curve{1,2,3,4} = 5;\n"*
+             "Transfinite Surface{1} = {1,2,3,4,5};\nMesh 2;\n",
+             path->"Error   : Transfinite surface requires 3 or 4 corner points",26))
+        path=joinpath(dir,name)
+        write(path,source)
+        Tessella.API.initialize()
+        try
+            Tessella.API.option("General.AbortOnError",0)
+            (result,err)=_capture_stderr(()->Tessella.API.open(path))
+            @test result===nothing
+            @test _err_lines(err)==[message(path)]
+            @test length(Tessella.API.mesh.get_nodes()[1])==nodes
+            types,_,cells=Tessella.API.mesh.get_elements(2)
+            @test types==[2] && length(only(cells))==3*32
+        finally
+            Tessella.API.finalize()
+        end
+    end
+end

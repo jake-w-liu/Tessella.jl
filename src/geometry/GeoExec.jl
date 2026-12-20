@@ -7941,10 +7941,15 @@ function _geo_exec_transfinite_curve!(m::GeoModel,list_raw::AbstractString,
                  String(strip(using_tail)))
         um===nothing && throw(ArgumentError(
             "$caller: expected `Using <law> <coefficient>`"))
-        kind=get(_GEO_TRANSFINITE_CURVE_LAWS,um.captures[1],nothing)
-        kind===nothing && throw(ArgumentError(
-            "$caller: unknown transfinite mesh type $(repr(um.captures[1]))"))
         coef=_geo_eval_numeric(um.captures[2],context,"$caller coefficient")
+        kind=get(_GEO_TRANSFINITE_CURVE_LAWS,um.captures[1],nothing)
+        if kind===nothing
+            # `TransfiniteType` reports the name with `yymsg(0)` once the
+            # coefficient has reduced and falls back to Progression; the
+            # constraint still applies with the given coefficient.
+            _geo_yyerror!(context,"Unknown transfinite mesh type")
+            kind=:progression
+        end
     end
     isfinite(coef) || throw(ArgumentError(
         "$caller: coefficient must be finite"))
@@ -8036,17 +8041,33 @@ function _geo_exec_transfinite_surface!(m::GeoModel,body::AbstractString,
                     for v in values]
     end
     list=_geo_constraint_list(list_raw,context,caller;allow_all=true)
+    # `GEO_Internals::setTransfiniteSurface` always sets the method and the
+    # arrangement: a corner count other than 3 or 4 is a `Msg::Error` that
+    # leaves the corners automatic, and an unknown corner Point is a
+    # `Msg::Error` that skips only that Point. An OpenCASCADE surface reaches
+    # only the grammar's `GFace` branch, which reports both cases through
+    # `yymsg(0)`.
     function apply(tag::Int,corner_tags::Vector{Int})
-        if !isempty(corner_tags)
-            length(corner_tags) in (3,4) || throw(ArgumentError(
-                "$caller: Transfinite surface requires 3 or 4 corner points"))
+        occ=haskey(m.occ_kernel.bindings,(2,tag))
+        kept=Int[]
+        if length(corner_tags) in (0,3,4)
             for point_tag in corner_tags
-                haskey(m.points,point_tag) || throw(ArgumentError(
-                    "$caller: unknown corner Point[$point_tag]"))
+                if haskey(m.points,point_tag)
+                    push!(kept,point_tag)
+                elseif occ
+                    _geo_yyerror!(context,"Unknown model point with tag $point_tag")
+                else
+                    _geo_msg_error!(context,"Unknown GEO point $point_tag")
+                end
             end
+        elseif occ
+            _geo_yyerror!(context,
+                "Transfinite surface requires 3 or 4 corners vertices")
+        else
+            _geo_msg_error!(context,
+                "Transfinite surface requires 3 or 4 corner points")
         end
-        m.meshing.transfinite_surfaces[tag]=(
-            arrangement=mode,corners=copy(corner_tags))
+        m.meshing.transfinite_surfaces[tag]=(arrangement=mode,corners=kept)
         return nothing
     end
     list===nothing && return (foreach(
@@ -8084,12 +8105,22 @@ function _geo_exec_transfinite_volume!(m::GeoModel,body::AbstractString,
         length(corner_tags) in (6,8) && (corners=corner_tags)
     end
     list=_geo_constraint_list(list_raw,context,caller;allow_all=true)
+    # `GEO_Internals::setTransfiniteVolume` sets the method first; an unknown
+    # corner Point is a `Msg::Error` that skips only that Point (`yymsg(0)` on
+    # the grammar's `GRegion` branch for an OpenCASCADE volume).
     function apply(tag::Int,corner_tags::Vector{Int})
+        occ=haskey(m.occ_kernel.bindings,(3,tag))
+        kept=Int[]
         for point_tag in corner_tags
-            haskey(m.points,point_tag) || throw(ArgumentError(
-                "$caller: unknown corner Point[$point_tag]"))
+            if haskey(m.points,point_tag)
+                push!(kept,point_tag)
+            elseif occ
+                _geo_yyerror!(context,"Unknown model point with tag $point_tag")
+            else
+                _geo_msg_error!(context,"Unknown GEO point $point_tag")
+            end
         end
-        m.meshing.transfinite_volumes[tag]=copy(corner_tags)
+        m.meshing.transfinite_volumes[tag]=kept
         return nothing
     end
     list===nothing && return (foreach(
