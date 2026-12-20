@@ -260,10 +260,10 @@ function _merge_with_exit(filename::AbstractString;abort_on_error::Bool=false)
             _model_locked()
             return _list_model_merge!(path,"API.merge")
         end
-        GeoExec._IMPORT_MSH2_PARTITIONS[]=nothing
-        plan=_model_merge_prepare(path,extension;abort_on_error)
+        plan=_model_import_with_partitions() do
+            _model_merge_prepare(path,extension;abort_on_error)
+        end
         _model_import_publish!(plan;legacy=true)
-        _model_import_msh2_partitions!()
         return hasproperty(plan.result,:exit_code) ? plan.result.exit_code : nothing
     end
 end

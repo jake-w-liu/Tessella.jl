@@ -82,6 +82,8 @@ step. Binary and partitioned 4.0 files are unsupported.
   `API.option("Mesh.IgnorePeriodicity", 0)` before reading. The default
   skips these links. `Mesh.SwitchElementTags = 1` swaps the physical and
   elementary tags on input. Old partition numbers become partition entities.
+  Merging such a file assigns existing unpartitioned elements to partition 1.
+  If partition conversion fails, the current model and its mesh stay unchanged.
 - MSH 4.1 can retain classified unused nodes, periodic pairs, partition
   parents and memberships, and ghost records. A counted membership of zero
   creates physical group zero. A physical name tagged zero receives an

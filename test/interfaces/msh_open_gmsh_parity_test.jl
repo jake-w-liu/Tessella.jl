@@ -381,6 +381,67 @@ end
         end
     end
 
+    @testset "old-style partition merge includes the current mesh and publishes atomically" begin
+        base = """
+            \$MeshFormat
+            2.2 0 8
+            \$EndMeshFormat
+            \$Nodes
+            3
+            11 2 0 0
+            12 3 0 0
+            13 2 1 0
+            \$EndNodes
+            \$Elements
+            1
+            11 2 2 0 1 11 12 13
+            \$EndElements
+            """
+        # This Hex8 is readable. The topology builder rejects a split
+        # whose partition 1 has no volume cell.
+        unsupported = """
+            \$MeshFormat
+            2.2 0 8
+            \$EndMeshFormat
+            \$Nodes
+            8
+            1 0 0 0
+            2 1 0 0
+            3 1 1 0
+            4 0 1 0
+            5 0 0 1
+            6 1 0 1
+            7 1 1 1
+            8 0 1 1
+            \$EndNodes
+            \$Elements
+            1
+            1 5 4 0 2 1 2 1 2 3 4 5 6 7 8
+            \$EndElements
+            """
+        opened(base) do
+            state() = (API.model.list(), API.model.get_entities(), API.mesh.get_nodes(),
+                       API.mesh.get_elements(), API.option("Mesh.PartitionCreateTopology"))
+            before = deepcopy(state())
+            with_file(unsupported) do path
+                for operation in (API.open, API.merge)
+                    @test_throws "partition" operation(path)
+                    @test state() == before
+                end
+            end
+            # Gmsh 4.15.2 puts the original triangle in partition 1.
+            with_file(partitioned("2.2", ([0,2,1,1], [0,2,1,2]))) do path
+                @test API.merge(path) === nothing
+            end
+            @test length(API.mesh.get_nodes()[1]) == 7
+            @test API.model.get_number_of_partitions() == 2
+            @test API.model.get_partitions(1, 1) == [1,2]
+            @test [API.model.get_partitions(2, t) for t in 3:5] == [[1],[1],[2]]
+            @test API.mesh.get_elements(2, 3)[2] == [UInt64[11]]
+            @test API.option("Mesh.PartitionCreateTopology") == last(before)
+        end
+    end
+
     @testset "boundary entities are listed once" begin
         opened(SEAM) do
             @test [b[2] for b in API.model.get_boundary([(2, 1)], false, false, false)] == [1, 2]

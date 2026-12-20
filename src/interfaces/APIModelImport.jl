@@ -427,22 +427,54 @@ function _model_import_filename(filename,caller;geo_only=false)
     return String(filename)
 end
 
-# Gmsh's MSH 2.2 reader converts old-style partition numbers into partition
-# entities (`convertOldPartitioningToNewOne` = `PartitionUsingThisSplit` with
-# |partition|, 0 -> 1). The staged reader leaves the per-element numbers here.
-function _model_import_msh2_partitions!()
-    parts=GeoExec._IMPORT_MSH2_PARTITIONS[]
-    GeoExec._IMPORT_MSH2_PARTITIONS[]=nothing
-    parts===nothing && return nothing
-    # Gmsh converts with its own default `Mesh.PartitionCreateTopology=1`
-    # (the session default here is 0), so the interface entities exist.
-    saved=OPTIONS["Mesh.PartitionCreateTopology"]
-    OPTIONS["Mesh.PartitionCreateTopology"]=1.0
+# Gmsh's convertOldPartitioningToNewOne applies PartitionUsingThisSplit
+# to the whole model. On merge, pre-existing unpartitioned cells belong
+# to partition 1, just like unmarked cells in the incoming file.
+function _model_import_with_partitions(prepare)
+    parts=Tuple{UInt64,Int32}[]
+    plan=Base.ScopedValues.with(prepare,GeoExec._IMPORT_MSH2_PARTITIONS=>parts)
+    isempty(parts) || Base.invokelatest(_model_import_msh2_partitions!,plan,parts)
+    return plan
+end
+
+function _model_import_msh2_partitions!(plan,parts)
+    slot=plan.slot
+    class=slot.class
+    class===nothing && return nothing  # a later GEO statement cleared the mesh
+    tags=class.public_tags
+    tags===nothing && throw(ArgumentError("MSH 2 partition import requires public element tags"))
+    assignment=ones(Int32,length(tags.element_tags))
+    matched=false
+    for (uid,part) in parts
+        row=get(tags.element_indices,uid,nothing)
+        row===nothing && continue
+        assignment[row]=part
+        matched=true
+    end
+    matched || return nothing
+    # Partition production reads session counters and options. Run it on
+    # the detached slot under STATE_LOCK so any error precedes publication
+    # of the model, views, GEO namespace, options and diagnostic state.
+    previous=MODEL_SLOTS[_current_slot_index_locked()]
+    _slot_capture_locked!()
+    saved=copy(OPTIONS)
+    split=LAST_PARTITION_SPLIT[]
+    locator=LAST_MIXED_MESH_LOCATOR[]
+    push!(MODEL_SLOTS,slot)
     try
-        _partition(Int(maximum(last,parts)),UInt64[first(p) for p in parts],
-            Int[Int(last(p)) for p in parts])
+        _slot_load_locked!(slot)
+        NATIVE_LOOKUP_CATALOGUES[slot]=plan.lookup
+        merge!(OPTIONS,plan.options)
+        OPTIONS["Mesh.PartitionCreateTopology"]=1.0
+        _partition(Int(maximum(assignment)),tags.element_tags,assignment)
+        _slot_capture_locked!()
     finally
-        OPTIONS["Mesh.PartitionCreateTopology"]=saved
+        delete!(NATIVE_LOOKUP_CATALOGUES,slot)
+        pop!(MODEL_SLOTS)
+        _slot_load_locked!(previous)
+        LAST_PARTITION_SPLIT[]=split
+        LAST_MIXED_MESH_LOCATOR[]=locator
+        merge!(OPTIONS,saved)
     end
     return nothing
 end
@@ -517,17 +549,16 @@ function _open_with_exit(filename;abort_on_error::Bool=false)
                 !iszero(get(OPTIONS,"Geometry.MatchGeomAndMesh",0.0)) &&
                 _current_slot_index_locked()!=0 &&
                 !isempty(Model.model_entities(current))
-            GeoExec._IMPORT_MSH2_PARTITIONS[]=nothing
             plan=_model_merge_prepare(path)
             # The mesh match reuses the current slot, while opening a new
             # input still clears the previous GEO language namespace.
             _model_import_publish!(plan;legacy=true,preserve_namespace=false)
             return nothing
         end
-        GeoExec._IMPORT_MSH2_PARTITIONS[]=nothing
-        plan=_model_import_prepare(path,0;abort_on_error)
+        plan=_model_import_with_partitions() do
+            _model_import_prepare(path,0;abort_on_error)
+        end
         _model_import_publish!(plan)
-        _model_import_msh2_partitions!()
         return hasproperty(plan.result,:exit_code) ? plan.result.exit_code : nothing
     end
 end

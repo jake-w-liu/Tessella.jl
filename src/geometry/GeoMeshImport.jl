@@ -488,7 +488,10 @@ _geo_mesh_switch_tags(context)=
 _geo_mesh_ignore_periodicity(context)=
     !iszero(something(_geo_option_number(context,"Mesh",0,"IgnorePeriodicity"),1.0))
 
-const _IMPORT_MSH2_PARTITIONS=Ref{Any}(nothing)
+# Only the enclosing API import converts old-style MSH partition tags.
+# Other readers and failed scripts must leave no receipt for the next load.
+const _IMPORT_MSH2_PARTITIONS=
+    Base.ScopedValues.ScopedValue{Union{Nothing,Vector{Tuple{UInt64,Int32}}}}(nothing)
 
 # Switch for tests: false forces the general `_geo_merge_discrete!`.
 const _IMPORT_FAST_MERGE=Ref(true)
@@ -682,10 +685,6 @@ function _geo_import_mesh_file!(m,context,file,caller)
 end
 
 function _geo_publish_import_mesh!(m,context,mixed,identities,caller)
-    # Old-style MSH 2.2 partition numbers are converted to partition entities
-    # by the API session once the model is published.
-    _IMPORT_MSH2_PARTITIONS[]=isempty(identities.element_partitions) ? nothing :
-        identities.element_partitions
     # Native MSH4 creates ghosts at the live model dimension after ordinary
     # file entities are read, before partition entities are constructed.
     file_dimension=mixed.entity_data===nothing ? -1 :
@@ -784,5 +783,7 @@ function _geo_publish_import_mesh!(m,context,mixed,identities,caller)
     context.mesh_element_max=max(context.mesh_element_max,
         maximum((maximum(tags;init=UInt64(0)) for tags in identities.element_tags);init=UInt64(0)))
     _geo_import_element_lookup!(context,incoming,identities)
+    parts=_IMPORT_MSH2_PARTITIONS[]
+    parts===nothing || append!(parts,identities.element_partitions)
     return nothing
 end

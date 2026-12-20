@@ -11632,6 +11632,8 @@ end
 
 function _geo_forget_mesh_products!(m,context;reset_tags=false)
     empty!(context.mesh_parts);empty!(context.mesh_part_rows)
+    parts=_IMPORT_MSH2_PARTITIONS[]
+    parts===nothing || empty!(parts)
     context.mesh_geometry_parts=nothing
     empty!(context.mesh_node_parametric)
     m.meshing.mesh_authority=nothing
