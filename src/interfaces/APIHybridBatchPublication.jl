@@ -55,7 +55,8 @@ function _higher_hybrid_product_snapshot(production,tag,input,m,caller)
         embedded_point=production.constructor.embedded_point,
         embedded_curve=production.constructor.embedded_curve,
         embedded_surface=production.constructor.embedded_surface,
-        embedded_constraints=production.constructor.embedded_constraints)
+        embedded_constraints=production.constructor.embedded_constraints,
+        orientation_flips=production.constructor.orientation_flips)
     isequal(current,production.constructor) || throw(ArgumentError(
         "$caller: hybrid publication changed its current owned constructor presentation"))
     Model._model_native_hybrid_volume_certificate(production.mesh,production.boundary_node_tags,
