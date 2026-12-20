@@ -281,3 +281,42 @@ end
         end
     end
 end
+
+@testset "Delete of a missing entity: silent built-in, OCC warning" begin
+    # Gmsh 4.15.2 on these scripts: no message with the built-in kernel
+    # (`GEO_Internals::remove` skips unknown tags), two `Msg::Warning`s with
+    # OpenCASCADE, and `gmsh.open` succeeds at General.AbortOnError 2 with
+    # Points 1, 2 and Curve 1 left (Point 1 is still used by Curve 1).
+    # A spurious `Unknown model vertex` error used to make `API.open` throw.
+    dir=mktempdir()
+    body="Point(1) = {0, 0, 0, 1};\nPoint(2) = {1, 0, 0, 1};\nLine(1) = {1, 2};\n"*
+         "Delete {Point{99};}\nDelete {Curve{77};}\nDelete {Point{1};}\n"
+    for (name,source,warnings) in (
+            ("builtin.geo",body,String[]),
+            ("occ.geo","SetFactory(\"OpenCASCADE\");\n"*body,
+             ["Unknown OpenCASCADE entity of dimension 0 with tag 99",
+              "Unknown OpenCASCADE entity of dimension 1 with tag 77"]))
+        path=joinpath(dir,name)
+        write(path,source)
+        (result,err)=_capture_stderr(()->begin
+            ex=execute_geo(path)
+            @test isempty(ex.errors)
+            @test ex.msg_error_count==0
+            @test ex.warnings==warnings
+            @test sort!(collect(keys(ex.model.points)))==[1,2]
+            @test sort!(collect(keys(ex.model.curves)))==[1]
+        end)
+        @test result===nothing
+        @test isempty(_err_lines(err))
+        Tessella.API.initialize()
+        try
+            # The API default AbortOnError (2) opens the model like Gmsh.
+            (result,err)=_capture_stderr(()->Tessella.API.open(path))
+            @test result===nothing
+            @test Tessella.API.model.get_entities(0)==[(0,1),(0,2)]
+            @test Tessella.API.model.get_entities(1)==[(1,1)]
+        finally
+            Tessella.API.finalize()
+        end
+    end
+end

@@ -110,7 +110,8 @@ end
         Point(1)={0,0,0};Point(2)={1,0,0};Line(1)={1,2};
         Delete { Point{9}; Curve{1}; }
         Point(3)={0,1,0};""")
-    @test "Unknown model vertex with tag 9" in ex.errors
+    # Gmsh 4.15.2: the built-in kernel skips the missing Point silently.
+    @test isempty(ex.errors)
     @test !haskey(ex.model.curves,1)
     @test haskey(ex.model.points,3)
     ex=_execute_geo_source("Delete View[5];\nPoint(1)={0,0,0};")

@@ -8332,14 +8332,18 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         entities=Base.inferencebarrier(_geo_shape_list_entities!)(
             m,inner,context,caller;signed_tags=true,
             allocator_state=allocator_state)
-        # `GModel::remove` reports each unresolved entity as a
-        # `Msg::Error` and still removes the rest — the deletion itself
-        # skips missing tags like upstream's best-effort removal.
-        for (d,t) in entities
-            (0<=d<=3 && Base.inferencebarrier(_geo_geo_entity_known)(m,d,abs(t))) &&
-                continue
-            _geo_msg_error!(context,"Unknown model " *
-                "$(_GEO_MODEL_NOUNS[clamp(d,0,3)+1]) with tag $(abs(t))")
+        # A missing entity is no error upstream: `GEO_Internals::remove`
+        # skips unknown tags silently and marks the internals changed, so the
+        # grammar never reaches `GModel::remove`; `OCC_Internals::remove`
+        # issues `Msg::Warning` for each entity it does not bind. The
+        # deletion itself removes the rest.
+        if allocator_state!==nothing && allocator_state.factory===:opencascade
+            for (d,t) in entities
+                (0<=d<=3 && Base.inferencebarrier(_geo_geo_entity_known)(m,d,abs(t))) &&
+                    continue
+                _geo_msg_warn!(context,
+                    "Unknown OpenCASCADE entity of dimension $d with tag $t")
+            end
         end
         removed=Base.inferencebarrier(_geo_delete_entities!)(m,entities;recursive=recursive)
         # `GModel::remove` unbinds every OCC-resident entity it deletes —
