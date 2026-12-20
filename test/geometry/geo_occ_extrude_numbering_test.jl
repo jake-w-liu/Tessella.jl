@@ -106,4 +106,24 @@ end
     @test values["v"]≈0.5 rtol=1e-12
 end
 
+# A sweep the OCC kernel cannot build reports upstream's recoverable "Could
+# not extrude shapes" and creates nothing. Tessella silently ran the built-in
+# sweep instead: the quarter-circle arc below became the ruled Surface 5 with
+# top curve 2 (`out[] = 2 5 4 -3`), where Gmsh 4.15.2 builds the OCC cylinder
+# face 1 with top curve 4 (`out[] = 4 1 2 3`). The OCC sweep does not extrude
+# curved edges yet, so Gmsh's list is a broken test.
+@testset "geo OCC Extrude reports a sweep the OCC kernel cannot build" begin
+    path=joinpath(mktempdir(),"arc.geo")
+    write(path,"""
+        SetFactory("OpenCASCADE");
+        Circle(1) = {0,0,0, 1, 0, Pi/2};
+        out[] = Extrude {0,0,1} { Curve{1}; };
+        """)
+    ex=execute_geo(path)
+    @test any(occursin("Could not extrude shapes"),ex.errors)
+    @test isempty(ex.model.surfaces)
+    @test sort!(collect(keys(ex.model.curves)))==[1]
+    @test_broken Int.(ex.lists["out"])==[4,1,2,3]
+end
+
 end # module

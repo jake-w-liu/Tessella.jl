@@ -5858,11 +5858,11 @@ function _geo_exec_extrude_run!(m::GeoModel,entities,params,blmeta,delta,
         # Under `SetFactory("OpenCASCADE")` upstream's parser action calls
         # `OCC_Internals::extrude`/`revolve`: the sweep runs in the OCC kernel
         # with OCC numbering (no GEO chapeau points or axis centres), and the
-        # created shapes are published by the synchronization. A profile the
-        # OCC sweep does not cover yet keeps the built-in sweep.
-        tags=_geo_exec_occ_extrude_run!(m,entities,params,delta,revolve,
-                                        context,caller,allocator_state)
-        tags===nothing || return tags
+        # created shapes are published by the synchronization. A sweep the
+        # OCC kernel cannot build is a recoverable failure; the built-in sweep
+        # is no stand-in (other tags, geometry types and surfaces).
+        return _geo_exec_occ_extrude_run!(m,entities,params,delta,revolve,
+                                          context,caller,allocator_state)
     end
     tags=revolve===nothing ?
         extrude_entities!(m,entities,delta;params=params,
@@ -5888,13 +5888,14 @@ end
 # free tag in exploration order — a rectangle's prism has laterals 2–5 and
 # top 6, where the built-in kernel's shared `newreg` counter gives 13…26 —
 # and the parsed `Layers` record goes to the sweep verbatim. The OCC sweep
-# rejects the profiles it does not cover before it touches the registry;
-# `nothing` then leaves the statement to the built-in sweep.
+# rejects the profiles it does not cover before it touches the registry; the
+# statement then reports upstream's `Could not extrude shapes` and its value
+# is the empty list (`$$` holds the failed sweep's empty `outDimTags`).
 function _geo_exec_occ_extrude_run!(m::GeoModel,entities,params,delta,revolve,
                                     context::_GeoNumericContext,
                                     caller::AbstractString,allocator_state)
     shapes=NTuple{2,Int}[(dim,abs(tag)) for (dim,tag) in entities]
-    isempty(shapes) && return nothing
+    isempty(shapes) && return Float64[]
     kernel=_geo_occ_prepare_kernel!(m,allocator_state)
     # a statement without `Layers` carries an empty record: no mesh transport
     layered=params!==nothing && !isempty(params.layers) ? params : nothing
@@ -5908,8 +5909,11 @@ function _geo_exec_occ_extrude_run!(m::GeoModel,entities,params,delta,revolve,
                 revolve.axis...,revolve.angle;params_override=layered)
         end
     catch err
+        err isa InterruptException && rethrow()
         err isa ArgumentError || rethrow()
-        return nothing
+        _geo_argerror_fatal(err) && rethrow()
+        _geo_occ_fail!(context,err,"Could not extrude shapes")
+        return Float64[]
     end
     _geo_occ_finish!(m,context)
     return Float64[Float64(t) for (_,t) in out]
