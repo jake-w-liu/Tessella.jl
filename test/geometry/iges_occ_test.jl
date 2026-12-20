@@ -265,6 +265,57 @@ end
     @test [bb[1],bb[3],bb[4],bb[6]]≈[1.75,0.0,3.25,2.0] atol=1e-6
 end
 
+@testset "IGES seam copies weld by geometry and direction" begin
+    mass(m,dt)=Tessella.Model._model_occ_get_mass(m,dt...)
+    # Gmsh 4.15.2 writes a closed face's seam as two coincident curves
+    # running opposite ways, each under its own matrix, so their
+    # coordinates differ in the last bits. Bitwise keys kept a sphere's
+    # two meridians apart (get_mass threw in insert_segment!), lines keyed
+    # by their unordered ends reused a hole's seam in the same direction
+    # ("do not form an ordered closed chain"), and two semicircles with
+    # the same ends collided into one edge.
+    m,roots=_iges_import("iges_gmsh_sphere.igs")
+    @test mass(m,only(roots))≈4pi rtol=1e-9
+    # a sphere of radius 0.75 at (1,2,3): its 120 lies under a translation
+    m,roots=_iges_import("iges_gmsh_sphere_offset.igs")
+    @test mass(m,only(roots))≈4pi*0.75^2 rtol=1e-9
+    @test collect(Tessella.Model._model_occ_get_center_of_mass(m,only(roots)...))≈
+        [1.0,2.0,3.0] atol=1e-9
+    m,roots=_iges_import("iges_disk_semicircles.igs")
+    @test mass(m,only(roots))≈pi rtol=1e-9
+    m,roots=_iges_import("iges_gmsh_box_hole.igs")
+    @test first.(roots)==fill(2,7)
+    masses=sort([mass(m,dt) for dt in roots])
+    @test masses[1:5]≈[2.,2.,2.,2.,2pi*0.4] rtol=1e-9
+    # The hole circles run against their plane's normal, and the STEP
+    # face importer fits such a circle's pcurve instead of taking the
+    # exact reversed circle: 3.4979419 against 4-0.16pi (Gmsh 3.4973452).
+    hole=4-pi*0.4^2
+    @test masses[6:7]≈[hole,hole] rtol=2e-4
+    @test_broken masses[6:7]≈[hole,hole] rtol=1e-9
+    # The welded seam meshes conformally: the IGES sphere's surface mesh is
+    # closed (Gmsh 4.15.2 leaves 22 open mesh edges and 10 doubled nodes
+    # along its two seam copies).
+    A=Tessella.API
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.model.occ.import_shapes(joinpath(FIXTURES,"iges_gmsh_sphere.igs"))
+        A.model.occ.synchronize()
+        A.option("Mesh.MeshSizeMax",0.3)
+        A.mesh.generate(2)
+        _,_,cells=A.mesh.get_elements(2)
+        incidence=Dict{Tuple{UInt64,UInt64},Int}()
+        for group in cells,i in 1:3:length(group),(a,b) in ((0,1),(1,2),(2,0))
+            edge=minmax(group[i+a],group[i+b])
+            incidence[edge]=get(incidence,edge,0)+1
+        end
+        @test !isempty(incidence) && all(==(2),values(incidence))
+    finally
+        A.finalize()
+    end
+end
+
 @testset "IGES unsupported-entity blockers" begin
     mktempdir() do dir
         # 104 conic arc — no supported geometry root at all.

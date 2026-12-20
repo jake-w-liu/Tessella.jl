@@ -812,42 +812,126 @@ end
 
 # ── edges and boundary loops ──────────────────────────────────────────
 
-# Canonical coincidence signature so a boundary's duplicated seam
-# curves weld into one EDGE_CURVE (STEP's shared-edge semantics).
-# Splines key on their entity id only — coincident NURBS pairs are not
-# hashed.
-function _occ_iges_edge_signature(ctx::_OCCIgesCtx,de::Int,pa,pb)
-    t=get(ctx.types,de,0)
-    lo,hi=pa<pb ? (pa,pb) : (pb,pa)
-    if t==110
-        return (:line,lo,hi)
-    elseif t==100
-        ent=ctx.entities[ctx.geom[de]]
+# Geometric identity of a line or arc segment traversed pa→pb, for the
+# seam weld: its kind, ends, the point halfway along it (complementary
+# semicircles share their ends but not this point) and, for an arc, its
+# circle. `nothing` for B-splines, which weld by entity only.
+function _occ_iges_segment_probe(ctx::_OCCIgesCtx,cent::Int,pa,pb)
+    ent=ctx.entities[cent]
+    if ent.kind=="LINE"
+        mid=((pa[1]+pb[1])/2,(pa[2]+pb[2])/2,(pa[3]+pb[3])/2)
+        return (kind=:line,pa=pa,pb=pb,mid=mid,center=mid,r=0.0,
+                n=(0.0,0.0,0.0))
+    elseif ent.kind=="CIRCLE"
         plc=BRep._deref_entity(ctx.entities,ent.args[2])
         C=BRep._deref_point(ctx.entities,plc.args[2])
         n=BRep._deref_direction(ctx.entities,plc.args[3])
-        r=ent.args[3]
-        return (:circle,C,r,abs(n[1]),abs(n[2]),abs(n[3]),lo,hi)
+        X=BRep._deref_direction(ctx.entities,plc.args[4])
+        Y=BRep._brep_vcross(n,X)
+        r=Float64(ent.args[3])
+        angle(p)=(d=BRep._brep_vsub(p,C);
+            atan(BRep._brep_vdot(d,Y),BRep._brep_vdot(d,X)))
+        # an IGES arc runs counterclockwise about n from its start
+        ta=angle(pa)
+        sweep=_model_occ_vertices_coincide(pa,pb) ? 2π :
+            mod(angle(pb)-ta,2π)
+        sm,cm=sincos(ta+sweep/2)
+        mid=(C[1]+r*(cm*X[1]+sm*Y[1]),C[2]+r*(cm*X[2]+sm*Y[2]),
+             C[3]+r*(cm*X[3]+sm*Y[3]))
+        return (kind=:circle,pa=pa,pb=pb,mid=mid,center=C,r=r,n=n)
     end
-    return (:entity,de)
+    return nothing
+end
+
+function _occ_iges_edge_probe(ctx::_OCCIgesCtx,ecid::Int)
+    ec=ctx.entities[ecid]
+    return _occ_iges_segment_probe(ctx,ec.args[4][2],
+        BRep._step_vertex_point(ctx.entities,ec.args[2]),
+        BRep._step_vertex_point(ctx.entities,ec.args[3]))
+end
+
+# Weld cells: the line/arc EDGE_CURVEs of one binding unit are filed in
+# `synth.ecmap` under (:weld, cell, k) by the cell of their halfway point
+# ((:weld, cell, 0) holds the count), so a probe compares only the edges of
+# the 27 neighbouring cells — coincident points lie within one cell.
+_occ_iges_weld_cell(p)=(floor(p[1]/1e-5),floor(p[2]/1e-5),floor(p[3]/1e-5))
+
+function _occ_iges_weld_file!(synth::_OCCIgesSynth,ecid::Int,probe)
+    cell=_occ_iges_weld_cell(probe.mid)
+    k=get(synth.ecmap,(:weld,cell,0),0)+1
+    synth.ecmap[(:weld,cell,0)]=k
+    synth.ecmap[(:weld,cell,k)]=ecid
+    return nothing
+end
+
+# The existing edge this segment duplicates, as (ecid, rev), or nothing:
+# the same kind and circle, the same halfway point and both ends (either
+# order) within Precision::Confusion — the kernel's vertex-weld rule.
+# `rev` follows the traversal: an open copy is reversed when it starts at
+# the edge's end, a closed one when its circle turns the other way.
+function _occ_iges_weld_find(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,probe)
+    near=_model_occ_vertices_coincide
+    c=_occ_iges_weld_cell(probe.mid)
+    for dx in -1.0:1.0,dy in -1.0:1.0,dz in -1.0:1.0
+        cell=(c[1]+dx,c[2]+dy,c[3]+dz)
+        for k in 1:get(synth.ecmap,(:weld,cell,0),0)
+            ecid=synth.ecmap[(:weld,cell,k)]
+            rec=_occ_iges_edge_probe(ctx,ecid)
+            (rec.kind===probe.kind && near(rec.mid,probe.mid)) || continue
+            if rec.kind===:circle
+                (near(rec.center,probe.center) &&
+                 abs(rec.r-probe.r)<=_OCC_CONFUSION &&
+                 _occ_modulus(BRep._brep_vcross(rec.n,probe.n))<=1e-9) ||
+                    continue
+            end
+            if near(probe.pa,probe.pb)
+                near(rec.pa,probe.pa) || continue
+                return ecid,BRep._brep_vdot(rec.n,probe.n)<0
+            elseif near(rec.pa,probe.pa) && near(rec.pb,probe.pb)
+                return ecid,false
+            elseif near(rec.pa,probe.pb) && near(rec.pb,probe.pa)
+                return ecid,true
+            end
+        end
+    end
+    return nothing
 end
 
 # One (edge_curve_id, rev) use for a simple curve de bounded by pa→pb
-# (transformed positions). `key` overrides signature dedupe.
+# (transformed positions). `key` names an explicit shared edge (an edge
+# list entry, a UV segment); otherwise a line or arc that duplicates an
+# earlier edge of this binding unit — the coincident seam copies OCC
+# writes for a closed face — reuses that edge in its own direction, and a
+# B-spline reuses the edge of its own entity.
 function _occ_iges_edge_use!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                             de::Int,pa,pb;key=nothing,rev::Bool=false,
                             snappable::Bool=true)
-    ekey=key===nothing ?
-        _occ_iges_edge_signature(ctx,de,pa,pb) : key
-    ecid=get(synth.ecmap,ekey,nothing)
-    if ecid===nothing
-        cent,_=_occ_iges_curve_geom!(ctx,de)
-        ec=_occ_iges_ent!(ctx,"EDGE_CURVE",
-            ("",(:ref,_occ_iges_vert!(ctx,synth,pa)),
-             (:ref,_occ_iges_vert!(ctx,synth,pb)),(:ref,cent),".T."))
-        ecid=ec.id;synth.ecmap[ekey]=ecid
-        snappable && push!(synth.snappable,ecid)
+    newedge(cent)=_occ_iges_ent!(ctx,"EDGE_CURVE",
+        ("",(:ref,_occ_iges_vert!(ctx,synth,pa)),
+         (:ref,_occ_iges_vert!(ctx,synth,pb)),(:ref,cent),".T.")).id
+    if key!==nothing
+        ecid=get(synth.ecmap,key,nothing)
+        if ecid===nothing
+            cent,_=_occ_iges_curve_geom!(ctx,de)
+            ecid=newedge(cent);synth.ecmap[key]=ecid
+            snappable && push!(synth.snappable,ecid)
+        end
+        return (ecid,rev)
     end
+    cent,_=_occ_iges_curve_geom!(ctx,de)
+    probe=_occ_iges_segment_probe(ctx,cent,pa,pb)
+    hit=probe===nothing ? get(synth.ecmap,(:entity,de),nothing) :
+        _occ_iges_weld_find(ctx,synth,probe)
+    if hit!==nothing
+        ecid,reused_rev=hit isa Int ? (hit,false) : hit
+        # a shared edge keeps its vertices (no closing-junction rewrite)
+        delete!(synth.snappable,ecid)
+        return (ecid,reused_rev)
+    end
+    ecid=newedge(cent)
+    probe===nothing ? (synth.ecmap[(:entity,de)]=ecid) :
+        _occ_iges_weld_file!(synth,ecid,probe)
+    snappable && push!(synth.snappable,ecid)
     return (ecid,rev)
 end
 
@@ -1199,6 +1283,69 @@ function _occ_iges_loop_bound!(ctx::_OCCIgesCtx,uses;outer::Bool)
         ("",(:ref,loop.id),".T.")).id
 end
 
+# The points where a surface collapses a whole parameter line — the pole
+# of a revolve whose generatrix touches its axis (a sphere, an apex cone)
+# or a cone's apex.
+function _occ_iges_surface_poles(ctx::_OCCIgesCtx,surf_ent::Int)
+    ent=ctx.entities[surf_ent]
+    poles=NTuple{3,Float64}[]
+    if ent.kind=="CONICAL_SURFACE" && Float64(ent.args[3])==0.0
+        plc=BRep._deref_entity(ctx.entities,ent.args[2])
+        push!(poles,BRep._deref_point(ctx.entities,plc.args[2]))
+    elseif ent.kind in ("B_SPLINE_SURFACE_WITH_KNOTS","COMPLEX")
+        ns=BRep._step_nurbs_surface(ent,ctx.entities)
+        ns===nothing && return poles
+        for (fixed,knots,p) in ((:u,ns.knots_u,ns.degree_u),
+                                (:v,ns.knots_v,ns.degree_v)),
+                value in (knots[p+1],knots[end-p])
+            side=_occ_iges_iso_curve(ns,fixed,value).controls
+            all(q->_model_occ_vertices_coincide(q,side[1]),side) &&
+                push!(poles,side[1])
+        end
+    end
+    return poles
+end
+
+# A wire through a pole meets it at two different chart points, so
+# OpenCASCADE's reader adds a degenerate edge there (Gmsh 4.15.2 reads a
+# Gmsh-written sphere's seam pair with one at each pole); without it the
+# sphere's chart wire did not close and meshing threw in insert_segment!.
+# The degenerate use is a closed LINE edge at the junction vertex, which
+# the STEP importer binds as its pole connector.
+function _occ_iges_pole_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
+                              uses::Vector{Tuple{Int,Bool}},poles)
+    isempty(poles) && return uses
+    # a use that is itself a pole edge: a closed LINE (a degenerate edge)
+    # or a B-spline whose poles all coincide (a natural chart's collapsed
+    # side)
+    collapsed(use)=begin
+        a,b=_occ_iges_use_ends(ctx,use)
+        _model_occ_vertices_coincide(a,b) || return false
+        curve=ctx.entities[ctx.entities[use[1]].args[4][2]]
+        curve.kind=="LINE" && return true
+        nc=BRep._step_nurbs_curve(curve,ctx.entities)
+        nc!==nothing &&
+            all(q->_model_occ_vertices_coincide(q,a),nc.controls)
+    end
+    out=Tuple{Int,Bool}[]
+    n=length(uses)
+    for (i,use) in enumerate(uses)
+        push!(out,use)
+        next=uses[mod1(i+1,n)]
+        q=_occ_iges_use_end(ctx,use)
+        any(p->_model_occ_vertices_coincide(q,p),poles) || continue
+        (collapsed(use) || collapsed(next)) && continue
+        vid=_occ_iges_vert!(ctx,synth,q)
+        vec=_occ_iges_ent!(ctx,"VECTOR",
+            ("",(:ref,_occ_iges_dir!(ctx,(1.0,0.0,0.0))),1.0))
+        line=_occ_iges_ent!(ctx,"LINE",
+            ("",(:ref,_occ_iges_cp!(ctx,q)),(:ref,vec.id)))
+        push!(out,(_occ_iges_ent!(ctx,"EDGE_CURVE",
+            ("",(:ref,vid),(:ref,vid),(:ref,line.id),".T.")).id,false))
+    end
+    return out
+end
+
 # Synthesize one ADVANCED_FACE over `surf_ent` from per-loop uses
 # lists; `outer` is the designated outer loop index (0 → resolve by
 # containment). `sense` is the ADVANCED_FACE same_sense flag.
@@ -1214,6 +1361,9 @@ function _occ_iges_synth_face!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
         idx=findfirst(==(first(ordered)),rings)
         outer=idx===nothing ? 1 : idx
     end
+    poles=_occ_iges_surface_poles(ctx,surf_ent)
+    loop_uses=[_occ_iges_pole_uses!(ctx,synth,uses,poles)
+               for uses in loop_uses]
     bounds=Any[]
     for (i,uses) in enumerate(loop_uses)
         isempty(uses) && throw(ArgumentError(
