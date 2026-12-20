@@ -840,6 +840,36 @@ function _brep_wire_pts(m::GeoModel,loop_tag::Int)
     return pts
 end
 
+# One circular rim, possibly split into arcs or closed by a chord, fixes
+# its plane analytically. Fitting a tiny cap to translated points can tilt
+# its plane enough for two adjacent cylinder caps to appear nonparallel.
+function _brep_cap_circle(m::GeoModel,stag::Int)
+    length(m.surfaces[stag])==1 || return nothing
+    rim=nothing
+    chord=nothing
+    for sc in m.loops[only(m.surfaces[stag])]
+        c,_,_=_brep_edge_curve(m,abs(sc))
+        if c.kind===:circle
+            if rim!==nothing
+                c.c==rim.c && c.r==rim.r || return nothing
+                _b3norm(_b3cross(c.n,rim.n))<_BREP_TOL || return nothing
+            end
+            rim=c
+        elseif c.kind===:line && chord===nothing
+            chord=m.curves[abs(sc)]
+        else
+            return nothing
+        end
+    end
+    rim===nothing && return nothing
+    if chord!==nothing
+        for p in chord
+            abs(_b3dot(_b3(m.points[p],rim.c),rim.n))<_BREP_TOL || return nothing
+        end
+    end
+    return rim
+end
+
 # Synthesize a :plane record for a native plane surface so every operand face
 # carries an occ-style record. The record's `axis` must match the outer
 # wire's winding normal — the surface-loop sign then reads the use reversal
@@ -848,6 +878,13 @@ end
 function _brep_plane_record(m::GeoModel,stag::Int,caller::AbstractString)
     frame=_model_plane_frame(m,stag,caller)
     n=BRep._newell_normal(_brep_wire_pts(m,m.surfaces[stag][1]))
+    rim=_brep_cap_circle(m,stag)
+    if rim!==nothing
+        axis=_b3dot(n,rim.n)<0 ? .-rim.n : rim.n
+        X,Y=_occ_ax2_setx(axis,frame.first_direction)
+        return (occ=:plane,center=rim.c,axis=axis,X=X,Y=Y,
+                reversed=false,pcurves=Dict{Int,NamedTuple}())
+    end
     if _b3dot(n,frame.normal)<0
         return (occ=:plane,center=frame.origin,axis=.-frame.normal,
                 X=frame.first_direction,Y=.-frame.second_direction,
@@ -1285,9 +1322,18 @@ function _brep_fit_conic_pc(sg,partner,curve)
     # rounding error incurred by evaluating the translated points.
     radius=curve.kind===:circle ? curve.r : max(curve.rx,curve.ry)
     tolfit=max(1e-9*radius,64eps(max(radius,abs(c[1]),abs(c[2]),abs(c[3]))))
+    # Invert the ellipse in the cylinder's frame. At an offset of 100,
+    # rounding a 3 μm point in world coordinates displaces the angle by
+    # several times the parameter tolerance, adding a spurious seam arc.
+    chart,conic=sg,curve
+    if sg.occ===:cylinder && curve.kind===:ellipse
+        c0=_b3(curve.c,sg.center)
+        chart=merge(sg,(center=(0.,0.,0.),))
+        conic=merge(curve,(c=c0,g=merge(curve.g,(center=c0,))))
+    end
     # exact chart point (on the branch nearest `ref`) and chart velocity
     function node(θ,ref)
-        u,v=_brep_surface_uv(sg,_brep_curve_eval(curve,θ))
+        u,v=_brep_surface_uv(chart,_brep_curve_eval(conic,θ))
         if ref!==nothing
             uper>0 && (u+=uper*round((ref[1]-u)/uper))
             vper>0 && (v+=vper*round((ref[2]-v)/vper))
@@ -3907,8 +3953,8 @@ function _brep_trim_section(solid,face,pc,closed,tol;scrv=nothing)
     end
     out=Tuple{Float64,Float64}[]
     # a section whose uv trace closes on itself (circ2d) wraps its parameter;
-    # a lin2d trace (even a latitude circle, closed only by periodicity) is
-    # handled as an open curve — the seam cut normalizes the wrap
+    # a cylindrical latitude circle closes by periodicity alone and is
+    # handled below over one unwrapped parameter interval
     if _brep_pc_iscirc(pc)
         isempty(uniq) && begin
             uv0=_brep_wrap_uv(_brep_pc_eval(pc,0.0),ulo,uper,vlo,vper)
@@ -3935,9 +3981,31 @@ function _brep_trim_section(solid,face,pc,closed,tol;scrv=nothing)
         return out
     end
     dlo,dhi=_brep_pc_domain(pc)
+    # A latitude circle is a line in the cylindrical chart. Limit its
+    # parameter to one turn. Probing beyond both ends of the line can
+    # wrap onto a kept half-rim and incorrectly extend it to a full rim.
+    on_rim=false
+    if closed && face.sg.occ===:cylinder && hasproperty(pc,:lin2d)
+        o,d=pc.lin2d
+        if d[2]==0 && abs(d[1])==1
+            dlo,dhi=minmax((ulo-o[1])/d[1],(ulo+uper-o[1])/d[1])
+            # At the axial limit a horizontal ray runs along the rim.
+            # Roundoff at a fitted endpoint can flip its parity, so only
+            # the intervals covered by a real rim edge can be retained.
+            vmin,vmax=Inf,-Inf
+            coincident=false
+            for (eidx,_,epc) in face.wires[1]
+                e=solid.edges[eidx]
+                coincident |= _brep_pc_same_carrier(pc,epc,tol)
+                lo,hi=_brep_pc_vrange(epc,e.t0,e.t1)
+                vmin=min(vmin,lo);vmax=max(vmax,hi)
+            end
+            on_rim=coincident && (abs(o[2]-vmin)<=tol || abs(o[2]-vmax)<=tol)
+        end
+    end
     if isfinite(dlo) && isfinite(dhi)
-        # bounded traces (spl2d/tan2d): the section exists only on its own
-        # knot domain — wire crossings delimit sub-intervals of it, and a
+        # A bounded trace exists only on its own parameter domain.
+        # Wire crossings delimit subintervals of the trace, and a
         # crossing-free contour is kept or dropped by a single probe
         cuts=Float64[dlo]
         for p in uniq
@@ -3948,7 +4016,7 @@ function _brep_trim_section(solid,face,pc,closed,tol;scrv=nothing)
             a,b=cuts[i],cuts[i+1]
             b-a<tol && continue
             uvm=_brep_wrap_uv(_brep_pc_eval(pc,(a+b)/2),ulo,uper,vlo,vper)
-            (_brep_uv_in_face(solid.edges,face,uvm,tol) ||
+            ((!on_rim && _brep_uv_in_face(solid.edges,face,uvm,tol)) ||
              _brep_uv_on_wire(solid.edges,face,pc,uvm,tol)) || continue
             push!(out,(a,b))
         end
@@ -9300,6 +9368,19 @@ function _brep_section_touch_cuts!(sec_cuts,sections,skip,solids,esplits,tol)
                     # vertex, not a cut a few 1e-8 beside it
                     near(x)=_b3dist(_brep_curve_eval(sec.curve,x),Q)<100tol
                     (near(lo) || near(hi)) && continue
+                    # A cylinder seam crossing is cut on the local chart.
+                    # Re-inverting its rounded world point on a translated
+                    # ellipse can place a second cut a few ulps beside it.
+                    f=S.faces[fidx]
+                    if sec.curve.kind===:ellipse && f.sg.occ===:cylinder &&
+                            e.curve.kind===:line
+                        pc=k==get(sec,:oi,1) ? sec.pcA : sec.pcB
+                        seams=_brep_pc_seam_cuts(S.edges,f,pc,lo,hi,tol)
+                        scale=max(maximum(abs,P),sec.curve.rx,sec.curve.ry)
+                        ptol=min(100tol,16eps(scale))
+                        any(u->_b3dist(P,_brep_curve_eval(sec.curve,u))<=ptol,
+                            seams) && continue
+                    end
                     cuts=get!(Vector{Float64},sec_cuts,si)
                     any(near,cuts) || push!(cuts,s)
                 end

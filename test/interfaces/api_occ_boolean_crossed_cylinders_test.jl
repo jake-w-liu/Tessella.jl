@@ -311,19 +311,22 @@ end
 # Extending the elbow with the opposite leg imprints its two quarter
 # ellipses on the new cylinder. Both level fields vanish along both curves,
 # so numerical level roots once left 18 vertices and an unmeasurable curve.
-# Gmsh 4.15.2 has eight vertices and four quarter ellipses. It merges the
-# two legs into one cylindrical face with a bent seam. Our opposite seams
+# For an axis-aligned tee Gmsh 4.15.2 has eight vertices and four quarter
+# ellipses, merging the two legs into one cylindrical face. Our opposite seams
 # keep a separate chart for each leg and one extra quarter-circle edge.
 @testset "Extending an elbow to a tee" begin
     if Base.JLOptions().compile_enabled==1
-        for (r,o) in ((0.002,0.),(3e-6,100.)), reversed in (false,true)
+        cases=((0.002,0.,0.),(3e-6,100.,0.),
+               (3e-6,0.,5.),(3e-6,100.,5.),(3e-6,0.,15.),(3e-6,100.,15.))
+        for (r,o,angle) in cases, reversed in (false,true)
             A.initialize()
             try
                 A.option("General.Terminal",0)
                 occ=A.model.occ
-                occ.add_cylinder(o,o,o,0,-3r,0,r;tag=1)
+                dx,dy=3r*sind(angle),3r*cosd(angle)
+                occ.add_cylinder(o,o,o,-dx,-dy,0,r;tag=1)
                 occ.add_cylinder(o,o,o,0,0,3r,r;tag=2)
-                occ.add_cylinder(o,o,o,0,3r,0,r;tag=3)
+                occ.add_cylinder(o,o,o,dx,dy,0,r;tag=3)
                 elbow,_=occ.fuse([(3,1)],[(3,2)])
                 leg=[(3,3)]
                 result,_=reversed ? occ.fuse(leg,elbow) : occ.fuse(elbow,leg)
@@ -337,9 +340,19 @@ end
                 @test all(x->isfinite(x) && x>0,lengths)
                 ellipses=[x for (c,x) in zip(curves,lengths)
                           if A.model.get_type(c...)=="Ellipse"]
-                @test length(ellipses)==4
                 # Gmsh quarter-ellipse arc length for semiaxes √2r and r.
-                @test all(x->isapprox(x,1.91009889451875r;rtol=1e-8),ellipses)
+                quarter=1.91009889451875r
+                if iszero(angle)
+                    @test length(ellipses)==4
+                    @test all(x->isapprox(x,quarter;rtol=1e-8),ellipses)
+                else
+                    # Turning the horizontal arms moves the vertical cylinder's
+                    # seam into one of the four intersection arcs, splitting it.
+                    sort!(ellipses)
+                    @test length(ellipses)==5
+                    @test all(x->isapprox(x,quarter;rtol=1e-8),ellipses[3:end])
+                    @test sum(ellipses[1:2])≈quarter rtol=1e-8
+                end
             finally
                 A.finalize()
             end
