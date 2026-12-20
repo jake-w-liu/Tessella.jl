@@ -2330,21 +2330,17 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
     # geometric edit, including when the tools are points or curves.
     isempty(operands.objects.dimtags) && return Float64[]
     # A captured Boolean result requires the upstream ordered image list.
-    # The orthogonal arrangement numbers fresh entities for spatial selection.
-    # Captures and diagonal lines use the BREP kernel after preflight.
-    declined=nothing
+    # The orthogonal arrangement keeps input tags like Gmsh's preserved
+    # numbering; it rebuilds the model destructively, so it applies only when
+    # both operands are deleted and no mesh size Field exists. Captures,
+    # diagonal lines and every other model use the BREP kernel.
     mixed=op===:fragments && any(e->e[1]<2,
         Iterators.flatten((operands.objects.dimtags,operands.tools.dimtags)))
-    if mixed
-        # A single fragment list uses an empty tool block. There is no
-        # tool to preserve in that form, even when Delete is omitted.
-        declined=!(operands.objects.delete &&
-                   (isempty(operands.tools.dimtags) || operands.tools.delete)) ?
-                "both operands need the Delete flag" :
-            !(context.fields===nothing || isempty(context.fields)) ?
-                "define mesh size Fields after the fragment" : nothing
-    end
-    if mixed && declined===nothing
+    # A single fragment list uses an empty tool block. There is no
+    # tool to preserve in that form, even when Delete is omitted.
+    if mixed && operands.objects.delete &&
+            (isempty(operands.tools.dimtags) || operands.tools.delete) &&
+            (context.fields===nothing || isempty(context.fields))
         plan=try
             Base.inferencebarrier(_geo_orthogonal_fragments)(
                 m,operands.objects.dimtags,operands.tools.dimtags;capture=!standalone)
@@ -2353,7 +2349,6 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
             _geo_occ_fail!(context,err,"Could not apply boolean operator")
             return Float64[]
         end
-        plan isa AbstractString && (declined=plan)
         if plan isa GeoModel
             _geo_occ_prepare_kernel!(plan,allocator_state)
             for name in fieldnames(GeoModel)
@@ -2363,11 +2358,6 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
             context.geo_changed=true
             return Float64[]
         end
-    end
-    if declined!==nothing
-        _geo_occ_fail!(context,ArgumentError("$caller: $declined"),
-                       "Could not apply boolean operator")
-        return Float64[]
     end
     out=Base.inferencebarrier(_geo_boolean_apply!)(m,op,operands.objects,operands.tools;
         context=context,allocator_state=allocator_state,caller=caller)
