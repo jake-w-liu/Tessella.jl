@@ -2447,6 +2447,14 @@ end
     _p2pri_bernstein_bound(coords, conn, t)[1]
 _p2opt_certify(::Val, coords, conn, t) = false
 
+# Every element of the incident list `inc` certified.
+function _p2opt_certified(coords, fams, conns, inc)
+    @inbounds for (b, t) in inc
+        _p2opt_certify(fams[b].kind, coords, conns[b], t) || return false
+    end
+    return true
+end
+
 # Scaled Jacobian measure of the isoparametric map at reference point
 # (r,s,u): detJ/(|c1|·|c2|·|c3|) for volume families, |c1×c2|/(|c1|·|c2|)
 # for surface families; degenerate or non-finite Jacobian columns give -Inf.
@@ -2637,15 +2645,13 @@ function _p2_opt_relocate!(coords, fams, conns, inc_v, v::Integer,
                 @inbounds begin
                     coords[1,v] = cx; coords[2,v] = cy; coords[3,v] = cz
                 end
-                certified = true
-                @inbounds for (b, t) in inc_v
-                    _p2opt_certify(fams[b].kind, coords, conns[b], t) ||
-                        (certified = false; break)
-                end
-                f_new = certified ?
-                    _p2opt_node_jac(coords, fams, conns, inc_v) : -Inf
+                # The sampled measure decides first; only an improving step
+                # pays for the exact certificates. The accepted steps are
+                # those of certifying first: both tests must pass.
+                f_new = _p2opt_node_jac(coords, fams, conns, inc_v)
                 evals += 1
-                if f_new > f_old + tolerance
+                if f_new > f_old + tolerance &&
+                        _p2opt_certified(coords, fams, conns, inc_v)
                     f_old = f_new
                     moved = true
                 else
@@ -2782,15 +2788,10 @@ function _p2_opt_slide!(coords, fams, conns, inc_v, v::Integer,
                 if p !== nothing
                     ox = coords[1,v]; oy = coords[2,v]; oz = coords[3,v]
                     coords[1,v] = p[1]; coords[2,v] = p[2]; coords[3,v] = p[3]
-                    certified = true
-                    for (b, t) in inc_v
-                        _p2opt_certify(fams[b].kind, coords, conns[b], t) ||
-                            (certified = false; break)
-                    end
-                    f_new = certified ?
-                        _p2opt_node_jac(coords, fams, conns, inc_v) : -Inf
+                    f_new = _p2opt_node_jac(coords, fams, conns, inc_v)
                     evals += 1
-                    if f_new > f_old + tolerance
+                    if f_new > f_old + tolerance &&
+                            _p2opt_certified(coords, fams, conns, inc_v)
                         f_old = f_new
                         copyto!(u, cand)
                         moved = true

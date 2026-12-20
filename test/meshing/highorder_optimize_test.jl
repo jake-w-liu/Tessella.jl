@@ -261,6 +261,20 @@ end
         @test p.coords == before
     end
 
+    # Every step on a straight mesh lowers the sampled measure, so no exact
+    # certificate is needed: they cost tens of kilobytes of BigInt each and
+    # once ran first on every step (7.1 MiB for this fan; a 657-tet sphere
+    # at Mesh.HighOrderOptimize=1 grew past 16 GB before the change).
+    @testset "a straight mesh pays for no exact certificate" begin
+        straight_pass() = begin
+            coords, tet10, _, _, _ = _opt_fan10()
+            optimize_p2_tet_interior!(coords, tet10, trues(size(coords, 2));
+                                      itermax=60, passes=10)
+        end
+        @test straight_pass()[1] == 0
+        @test (@allocated straight_pass()) < 2^20
+    end
+
     @testset "itermax=0 bounds the pass to zero work" begin
         coords, tet10, _, _, _ =
             _opt_fan10(moves=Dict((1,5)=>(_OPT_SHIFT,-_OPT_SHIFT,0.0)))
