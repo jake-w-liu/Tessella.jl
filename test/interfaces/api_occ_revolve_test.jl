@@ -652,3 +652,98 @@ end
         end
     end
 end
+
+@testset "Small revolve profiles keep their swept volume; a refused revolve leaves the kernel as it was" begin
+    # The zero-volume guard held the Pappus volume (a cube of the profile
+    # size) against the length tolerance 1e-7, so a (s..2s)x(0..s) rectangle
+    # revolved by 2pi was refused from s=1e-3 on. Gmsh 4.15.2: 9.42477796e-9
+    # (s=1e-3) and 9.42477796e-18 (s=1e-6), a quarter of it by pi/2; the
+    # double cone of the triangle (0,0),(s,s/2),(0,s): 1.0471975512e-9/-18.
+    function rect(o,r0,r1,h0,h1)
+        p=[o.add_point(r,0,h) for (r,h) in ((r0,h0),(r1,h0),(r1,h1),(r0,h1))]
+        return o.add_plane_surface([o.add_curve_loop(
+            [o.add_line(p[i],p[mod1(i+1,4)]) for i in 1:4])])
+    end
+    function triangle(o,s)
+        p=[o.add_point(r,0,h) for (r,h) in ((0,0),(s,s/2),(0,s))]
+        return o.add_plane_surface([o.add_curve_loop(
+            [o.add_line(p[i],p[mod1(i+1,3)]) for i in 1:3])])
+    end
+    for (s,full,quarter,double_cone) in (
+            (1e-3,9.424777960769382e-9,2.3561944901923454e-9,1.0471975511965977e-9),
+            (1e-6,9.42477796076938e-18,2.356194490192344e-18,1.0471975511965976e-18))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            o=A.model.occ
+            out=o.revolve([(2,rect(o,s,2s,0,s))],0,0,0,0,0,1,2π)
+            o.synchronize()
+            @test o.get_mass(3,out[2][2])≈full rtol=1e-12
+            @test collect(o.get_center_of_mass(3,out[2][2]))≈[0,0,s/2] atol=1e-12*s
+            A.model.add("quarter")
+            out=o.revolve([(2,rect(o,s,2s,0,s))],0,0,0,0,0,1,π/2)
+            o.synchronize()
+            @test o.get_mass(3,out[2][2])≈quarter rtol=1e-12
+            # Gmsh 4.15.2: (0.99029742368e-3, 0.99029742368e-3, 0.5e-3)*s/1e-3
+            @test collect(o.get_center_of_mass(3,out[2][2]))≈
+                [0.9902974236829045,0.9902974236829045,0.5].*s atol=1e-12*s
+            A.model.add("double cone")
+            out=o.revolve([(2,triangle(o,s))],0,0,0,0,0,1,2π)
+            o.synchronize()
+            @test o.get_mass(3,out[2][2])≈double_cone rtol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+    # The needle triangle (0,0),(w,1/2),(0,1) has its centroid at w/3: at
+    # w=1e-6 it sweeps the double cone pi*w^2/3 (Gmsh 4.15.2 measures
+    # 1.5628e-12, 49% over); at w=1.5e-7 its centroid lies within
+    # Precision::Confusion of the axis, which refuses (Gmsh: 3.01e-14 for
+    # 2.36e-14, no laterals listed).
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        for (w,expected) in ((1e-6,π*1e-12/3),(1.5e-7,nothing))
+            p=[o.add_point(r,0,h) for (r,h) in ((0,0),(w,0.5),(0,1))]
+            f=o.add_plane_surface([o.add_curve_loop(
+                [o.add_line(p[i],p[mod1(i+1,3)]) for i in 1:3])])
+            if expected===nothing
+                before=_occ_counts()
+                @test occursin("zero swept volume",_errtext(
+                    ()->o.revolve([(2,f)],0,0,0,0,0,1,2π)))
+                @test _occ_counts()==before
+            else
+                out=o.revolve([(2,f)],0,0,0,0,0,1,2π)
+                @test o.get_mass(3,out[2][2])≈expected rtol=1e-12
+            end
+        end
+    finally
+        A.finalize()
+    end
+    # A refusal while sweeping a later input (here the solid tag would
+    # pass Int32) left the explorer order recorded for an earlier full-turn
+    # line's face: the kernel had changed, and the next new line took that
+    # face's shape id, so copying it threw KeyError.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        l=o.add_line(o.add_point(2,0,0),o.add_point(2,0,1))
+        f=rect(o,1,2,0,1)
+        o.add_box(10,10,10,1,1,1;tag=typemax(Int32))
+        kernel=_kernel()
+        before=deepcopy(kernel)
+        @test occursin("exceeds Int32",
+            _errtext(()->o.revolve([(1,l),(2,f)],0,0,0,0,0,1,2π)))
+        @test kernel==before
+        q=[o.add_point(10+i,0,0) for i in 1:3]
+        e=o.add_line(q[1],q[2])
+        @test only(o.copy([(1,e)]))[1]==1
+        o.translate([(1,e)],0,0,1)
+        o.synchronize()
+        @test A.model.get_value(1,e,[0.0])≈[11.0,0.0,1.0] atol=1e-14
+    finally
+        A.finalize()
+    end
+end

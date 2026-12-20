@@ -1023,21 +1023,22 @@ _occ_pcurve_shift(o,d,t0)=(o[1]-d[1]*t0,o[2]-d[2]*t0)
 # sector bisector at radius 2·sin(a/2)·∫∫ρ² dA/(a·J0) — the quadratic
 # ρ² integrates exactly through the edge-midpoint rule
 # A/3·Σ ρ(mᵢⱼ)² with ρ(mᵢⱼ)=(ρᵢ+ρⱼ)/2 for linear ρ. Signed terms
-# cancel in the ratios; V takes |a·J0|.
+# cancel in the ratios; V takes |a·J0|, the profile area |ΣA2|/2.
 function _model_occ_revol_profile_moments(verts,a)
     r0,h0=verts[1]
-    J0=J1=J2=0.0
+    J0=J1=J2=area2=0.0
     for i in 2:length(verts)-1
         r1,h1=verts[i];r2,h2=verts[i+1]
         A2=(r1-r0)*(h2-h0)-(r2-r0)*(h1-h0)
         sr=r0+r1+r2;sh=h0+h1+h2
+        area2+=A2
         J0+=A2*sr/6
         J1+=A2*(sh*sr+r0*h0+r1*h1+r2*h2)/24
         J2+=A2*((r0+r1)^2+(r1+r2)^2+(r2+r0)^2)/24
     end
     s2,c2=_gm_sincos(a/2)
     arm=J0==0.0 ? 0.0 : 2*s2*J2/(a*J0)
-    return abs(a*J0),J0==0.0 ? 0.0 : J1/J0,arm
+    return abs(a*J0),J0==0.0 ? 0.0 : J1/J0,arm,abs(area2)/2
 end
 
 # Meridian face swept by a profile line edge: the canonical
@@ -1414,8 +1415,9 @@ end
 # dim-1 input: the line sweeps a meridian lateral or an annulus/disk
 # plane face; laterals are the rim curves swept by its vertices. The
 # reported top edge is the source at 2·Pi, its rotated copy otherwise.
+# Explorer orders go to `xp`, which the caller publishes with the shapes.
 function _model_occ_revol_line!(sw,kernel,src_id,p,n,a,Ma,loca,spec,
-                                kind,caller)
+                                kind,xp,caller)
     a_id,b_id=kernel.shapes[src_id].children
     pa=kernel.shapes[a_id].geometry.point
     pb=kernel.shapes[b_id].geometry.point
@@ -1445,7 +1447,7 @@ function _model_occ_revol_line!(sw,kernel,src_id,p,n,a,Ma,loca,spec,
                                    caller)
     top_tag=_model_occ_sweep_tag_of(sw,kernel,top_eid,caller)
     face_tag=_model_occ_sweep_tag_of(sw,kernel,face_id,caller)
-    full && _model_occ_revol_explorer!(sw,kernel,face_id,src_id)
+    full && _model_occ_revol_explorer!(xp,sw,kernel,face_id,src_id)
     laterals=Int[]
     for vid in (a_id,b_id)
         eid=_model_occ_revol_rim!(sw,kernel,vid,p,n,a,Ma,loca,spec,caller)
@@ -1461,8 +1463,10 @@ end
 # `TopExp_Explorer` order of a full-turn face of revolution (what a later
 # sewing or blend renumbers from): the parallel swept by the profile's start
 # vertex, the one swept by its end vertex, then the profile as the seam — the
-# order its edges take their tags in.
-function _model_occ_revol_explorer!(sw,kernel,face_id,src_id)
+# order its edges take their tags in. Staged in `xp` (face id => edges) and
+# published with the shapes: a sweep refused after this input left the entry
+# in `kernel.explorer` under a shape id the next new shape then took.
+function _model_occ_revol_explorer!(xp,sw,kernel,face_id,src_id)
     face=_model_occ_sweep_shape_of(sw,kernel,face_id)
     a_id,b_id=kernel.shapes[src_id].children
     edges=UInt64[u for w in face.children
@@ -1471,7 +1475,7 @@ function _model_occ_revol_explorer!(sw,kernel,face_id,src_id)
         v in _model_occ_sweep_shape_of(sw,kernel,e).children,edges)
     ia=rim(a_id); ib=rim(b_id)
     (ia===nothing || ib===nothing || ia==ib) && return nothing
-    kernel.explorer[face_id]=UInt64[edges[ia],edges[ib],src_id]
+    xp[face_id]=UInt64[edges[ia],edges[ib],src_id]
     return nothing
 end
 
@@ -1798,9 +1802,14 @@ function _model_occ_revol_planar!(sw,kernel,src_id,p,n,a,Ma,loca,spec,
     # then integrates over the boundary like any other solid)
     if !curved && !haskey(solid_geometry,:primitive) &&
             !haskey(solid_geometry,:sector)
-        V,h_c,arm=_model_occ_revol_profile_moments(verts,a)
-        V>_OCC_CONFUSION || throw(ArgumentError(
-            "$caller: revolved profile has zero swept volume"))
+        V,h_c,arm,area=_model_occ_revol_profile_moments(verts,a)
+        # V/(a·area) is the profile centroid's distance to the axis, a
+        # length held against Precision::Confusion; V itself scales with
+        # the cube of the profile (a 1e-3 rectangle sweeps 9.4e-9, which
+        # the length tolerance refused although Gmsh 4.15.2 builds it).
+        V>_OCC_CONFUSION*a*area || throw(ArgumentError(
+            "$caller: revolved profile has zero swept volume (its " *
+            "material lies on the revolution axis)"))
         solid_geometry=(kind=:solid,
             primitive=(occ=:revolved,
                 record=full ? (point=p,axis=n,V=V,h_c=h_c) :
@@ -2058,6 +2067,9 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
             "needs at least $need total numElements subdivisions"))
     end
     sw=_model_occ_sweep_setup(n,caller,kernel)
+    # explorer orders of the new shapes, published with them below so a
+    # refusal in a later input leaves `kernel.explorer` untouched
+    xp=Dict{UInt64,Vector{UInt64}}()
     out=Tuple{Int,Int}[]
     # one compound upstream: a repeated input is swept once, listed again
     swept=Dict{UInt64,UnitRange{Int}}()
@@ -2074,7 +2086,7 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
                 push!(out,(0,top));push!(out,(1,body))
             elseif dim==1
                 top,body,laterals=_model_occ_revol_line!(
-                    sw,kernel,id,p,n,a,Ma,loca,spec,kind,caller)
+                    sw,kernel,id,p,n,a,Ma,loca,spec,kind,xp,caller)
                 push!(out,(1,top));push!(out,(2,body))
                 for tag in laterals
                     push!(out,(1,tag))
@@ -2097,6 +2109,7 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
     for (dimension,tag,id,shape) in sw.pending
         _model_occ_bind_shape!(kernel,dimension,tag,id,shape)
     end
+    merge!(kernel.explorer,xp)
     isempty(sw.pending) ||
         (kernel.next_shape=max(kernel.next_shape,sw.next_id))
     params===nothing || _model_occ_sweep_transport!(
