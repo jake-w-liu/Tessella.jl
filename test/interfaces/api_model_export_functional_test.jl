@@ -184,6 +184,44 @@ end
                     end
                     @test eof(io)
                 end
+                if mode==1
+                    mesh=Tessella.IO.read_stl(path)
+                    @test mesh.coords[3,mesh.tris[1,:]]==(save_all==1 ? [4,8,10] : [4,8])
+                end
+            end
+
+            # A binary header can look like the ASCII keyword. Check the
+            # second solid too, including its contribution to the budgets.
+            A.model.set_entity_name(2,4,"solid first")
+            A.option("Mesh.SaveAll",0)
+            A.option("Mesh.StlOneSolidPerSurface",1)
+            A.option("Mesh.Binary",1)
+            A.write(path)
+            bytes=read(path)
+            @test size(Tessella.IO.read_stl(path;max_facets=2).tris,2)==2
+            @test_throws ArgumentError Tessella.IO.read_stl(path;max_facets=1)
+            @test_throws ArgumentError Tessella.IO.read_stl(path;max_nodes=5)
+            @test_throws ArgumentError Tessella.IO.read_stl(path;max_file_bytes=length(bytes)-1)
+            A.open(path)
+            @test sum(length,A.mesh.get_elements(2)[2])==2
+            # An unmeshed face may have an empty solid. The whole file
+            # must still contain at least one facet.
+            empty_solid=zeros(UInt8,84)
+            write(path,vcat(empty_solid,bytes,empty_solid))
+            @test size(Tessella.IO.read_stl(path;max_facets=2).tris,2)==2
+            write(path,empty_solid)
+            @test_throws ArgumentError Tessella.IO.read_stl(path)
+            # Truncated second header, truncated payload, and extra bytes.
+            for bad in (bytes[1:134+83],bytes[1:end-1],vcat(bytes,0x00))
+                write(path,bad)
+                @test_throws ArgumentError Tessella.IO.read_stl(path)
+            end
+            # Corrupt only the second solid's normal, then its count.
+            for offset in (134+84,134+80)
+                bad=copy(bytes)
+                bad[offset+1:offset+4].=0xff
+                write(path,bad)
+                @test_throws ArgumentError Tessella.IO.read_stl(path)
             end
         end
     finally

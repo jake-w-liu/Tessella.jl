@@ -1602,10 +1602,11 @@ end
     read_stl(path; merge_tol=1e-9, max_nodes=typemax(Int32),
              max_facets=typemax(Int32), max_file_bytes=typemax(Int)) -> Mesh
 
-Read an ASCII or binary STL. Coincident vertices within `merge_tol` (relative to
-the bounding-box diagonal) are merged so the result is a connected triangle
-surface, not a triangle soup. File, facet, and unique-node ceilings are checked
-before their corresponding bulk allocations.
+Read an ASCII or binary STL. Multiple solids, including consecutive Gmsh
+binary solids, form one surface mesh. Coincident vertices within `merge_tol`
+(relative to the bounding-box diagonal) are merged across solids. Repeated
+triangles are rejected. File, total facet, and unique-node ceilings are
+checked before their corresponding bulk allocations.
 """
 function read_stl(path; merge_tol=1e-9,
                   max_nodes=typemax(Int32),max_facets=typemax(Int32),
@@ -1631,12 +1632,20 @@ function read_stl(path; merge_tol=1e-9,
     facet_limit=_io_limit(max_facets,caller,"max_facets";
                           ceiling=Int(typemax(Int32)))
     file_limit=_io_limit(max_file_bytes,caller,"max_file_bytes")
-    filesize(path)<=file_limit || throw(ArgumentError(
-        "$caller: file exceeds max_file_bytes=$file_limit"))
     try
-        isbin = _stl_is_binary(path)
-        tris_xyz = isbin ? _read_stl_binary(path,facet_limit) :
-                           _read_stl_ascii(path,facet_limit)
+        tris_xyz = open(path,"r") do io
+            bytes=filesize(io)
+            bytes<=file_limit || throw(ArgumentError(
+                "$caller: file exceeds max_file_bytes=$file_limit"))
+            count=_stl_binary_facet_count(io,bytes)
+            seekstart(io)
+            count===nothing && return _read_stl_ascii(io,facet_limit)
+            count>0 || throw(ArgumentError("read_stl: binary STL contains no facets"))
+            count<=typemax(Int32) || throw(ArgumentError("read_stl: binary facet count exceeds Int32"))
+            count<=facet_limit || throw(ArgumentError(
+                "read_stl: binary facet count $count exceeds max_facets=$facet_limit"))
+            return _read_stl_binary(io,Int(count))
+        end
         out=_weld_triangles(tris_xyz, mtol, node_limit)
         # Welded STL soups routinely contain non-manifold edges and sliver
         # triangles (Gmsh keeps them); only invalid indices, non-finite
@@ -1649,45 +1658,42 @@ function read_stl(path; merge_tol=1e-9,
         err isa InterruptException && rethrow()
         err isa OutOfMemoryError && rethrow()
         err isa ArgumentError && rethrow()
+        err isa EOFError && throw(ArgumentError("read_stl: truncated binary STL data"))
         err isa Base.InvalidCharError && throw(ArgumentError(
             "read_stl: malformed STL text — "*sprint(showerror,err)))
         rethrow()
     end
 end
 
-function _stl_is_binary(path)
-    open(path, "r") do io
-        head = read(io, min(filesize(path), 84))
-        # ASCII STL starts with "solid"; but some binary files do too, so also
-        # check the 80-byte-header + uint32 triangle count against file size.
-        if length(head) >= 84
-            ntri = ltoh(reinterpret(UInt32, head[81:84])[1])
-            expected = try Base.checked_add(84,Base.checked_mul(50,Int(ntri))) catch err
-                err isa InterruptException && rethrow()
-                -1
-            end
-            filesize(path) == expected && return true
-        end
-        # A valid ASCII STL may carry a UTF-8 BOM and/or a non-ASCII solid name,
-        # so test only for the "solid" keyword followed by ASCII whitespace (after
-        # skipping an optional BOM) — NOT that the whole 84-byte header is 7-bit
-        # ASCII (which misclassifies such files as binary → a garbage-count crash).
-        i = (length(head) >= 3 && head[1] == 0xEF && head[2] == 0xBB && head[3] == 0xBF) ? 4 : 1
-        isws(b) = b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d
-        return !(length(head) >= i + 5 && @view(head[i:i+4]) == b"solid" && isws(head[i+5]))
+# Gmsh writes a separate 80-byte header and little-endian facet count
+# per binary solid. The first header can itself start with "solid ", so
+# check the complete framing before falling back to the text parser.
+function _stl_binary_facet_count(io,bytes)
+    total=Int64(0)
+    while bytes-position(io)>=84
+        skip(io,80)
+        n=Int64(ltoh(read(io,UInt32)))
+        payload=50n
+        remaining=bytes-position(io)
+        payload>remaining && break
+        total+=n
+        payload==remaining && return total
+        skip(io,payload)
     end
+    # A valid ASCII header may have a UTF-8 BOM or a non-ASCII solid name.
+    seekstart(io)
+    head=read(io,84)
+    i = (length(head) >= 3 && head[1] == 0xEF && head[2] == 0xBB && head[3] == 0xBF) ? 4 : 1
+    isws(b) = b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d
+    length(head)>=i+5 && @view(head[i:i+4])==b"solid" && isws(head[i+5]) &&
+        !any(iszero,head) && return nothing
+    throw(ArgumentError("read_stl: binary STL size does not match solid headers and facet counts"))
 end
 
 # Gmsh's readSTL reads coordinates with `sscanf("%lf")`, which the Windows
 # build rounds twice (`_gm_scanf_double`): "-0.529113" becomes
 # -0.5291129999999999 (examples/simple_geo/sphere-surf.stl).
 _stl_scanf_double(s::AbstractString)=_gm_scanf_double(s)
-
-function _read_stl_ascii(path,facet_limit::Int=Int(typemax(Int32)))
-    open(path,"r") do stream
-        _read_stl_ascii(stream,facet_limit)
-    end
-end
 
 function _read_stl_ascii(stream::Base.IO,facet_limit::Int=Int(typemax(Int32)))
     tris = NTuple{9,Float64}[]
@@ -1736,38 +1742,25 @@ function _read_stl_ascii(stream::Base.IO,facet_limit::Int=Int(typemax(Int32)))
     return tris
 end
 
-function _read_stl_binary(path,facet_limit::Int=Int(typemax(Int32)))
-    open(path, "r") do io
-        filesize(path) >= 84 || throw(ArgumentError("read_stl: truncated binary STL header"))
-        skip(io, 80)
-        ntri = Int(ltoh(read(io, UInt32)))
-        ntri>0 || throw(ArgumentError("read_stl: binary STL contains no facets"))
-        ntri<=typemax(Int32) || throw(ArgumentError("read_stl: binary facet count exceeds Int32"))
-        ntri<=facet_limit || throw(ArgumentError(
-            "read_stl: binary facet count $ntri exceeds max_facets=$facet_limit"))
-        expected = try Base.checked_add(84,Base.checked_mul(50,ntri)) catch err
-            err isa InterruptException && rethrow()
-            throw(ArgumentError("read_stl: binary triangle count overflows file-size arithmetic"))
+function _read_stl_binary(io::Base.IO,total::Int)
+    tris = Vector{NTuple{9,Float64}}(undef,total)
+    t=0
+    while !eof(io)
+        skip(io,80)
+        count=ltoh(read(io,UInt32))
+        count<=total-t || throw(ArgumentError("read_stl: binary facet count changed during read"))
+        for _ in 1:Int(count)
+            t+=1
+            normal=ntuple(_ -> Float64(reinterpret(Float32,ltoh(read(io,UInt32)))),3)
+            all(isfinite,normal) || throw(ArgumentError("read_stl: binary facet $t has a non-finite normal"))
+            v = ntuple(_ -> Float64(reinterpret(Float32,ltoh(read(io,UInt32)))), 9)
+            all(isfinite,v) || throw(ArgumentError("read_stl: binary facet $t has non-finite coordinates"))
+            tris[t] = v
+            read(io,UInt16)    # attribute byte count
         end
-        filesize(path)==expected ||
-            throw(ArgumentError("read_stl: binary STL size $(filesize(path)) does not match triangle count $ntri (expected $expected bytes)"))
-        tris = Vector{NTuple{9,Float64}}(undef, ntri)
-        try
-            for t in 1:ntri
-                normal=ntuple(_ -> Float64(reinterpret(Float32,ltoh(read(io,UInt32)))),3)
-                all(isfinite,normal) || throw(ArgumentError("read_stl: binary facet $t has a non-finite normal"))
-                v = ntuple(_ -> Float64(reinterpret(Float32,ltoh(read(io,UInt32)))), 9)
-                all(isfinite,v) || throw(ArgumentError("read_stl: binary facet $t has non-finite coordinates"))
-                tris[t] = v
-                skip(io, 2)    # attribute byte count
-            end
-        catch err
-            err isa ArgumentError && rethrow()
-            err isa EOFError && throw(ArgumentError("read_stl: truncated binary STL facet data"))
-            rethrow()
-        end
-        return tris
     end
+    t==total || throw(ArgumentError("read_stl: binary facet count changed during read"))
+    return tris
 end
 
 # Compare an exact represented-coordinate difference with an integer multiple
