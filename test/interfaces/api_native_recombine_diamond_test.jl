@@ -240,6 +240,26 @@ end
         call(A.finalize)
     end
 end
+# Upstream `_tryToCollapseThatVertex` contracts a diamond only when the worst
+# eta of the neighbouring quadrangles improves. Gmsh 4.15.2 on the inner
+# diamond (-a,0),(0,-b),(a,0),(0,b) with parameters: these thin diamonds
+# keep all seven quadrangles, which the convexity rule alone contracted.
+@testset "A diamond contraction must raise the worst neighbour quality" begin
+    for (a,b,collapsed) in ((.05,.3,false),(.1,.2,false),(.1,.3,false),(.2,.5,false),
+                            (.1,.1,true),(.2,.4,true),(.3,.6,true))
+        setup(;inner=[(-a,0.,0.),(0.,-b,0.),(a,0.,0.),(0.,b,0.)],parameters=true)
+        try
+            call(A.mesh.recombine)
+            types,tags,_=call(A.mesh.get_elements,2,1)
+            nodes,_,_=call(A.mesh.get_nodes)
+            @test types==[3] && length(only(tags))==(collapsed ? 6 : 7)
+            @test (UInt64(11) in nodes)==!collapsed
+        finally
+            call(A.finalize)
+        end
+    end
+end
+
 # The triangles beside existing quadrangles meet only at the face node 5.
 # Gmsh 4.15.2 recombines them into four quadrangles under both algorithms;
 # the vertex-link audit of the triangle subset refused the call.
