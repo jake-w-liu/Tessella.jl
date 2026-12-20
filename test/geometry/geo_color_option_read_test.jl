@@ -46,3 +46,25 @@ end
         end
     end
 end
+
+# `Color X{...}` with a name outside the X11 table: Gmsh 4.15.2 reports the
+# recoverable "Unknown color 'X'" and applies the table's terminating entry,
+# opaque black, then continues. Names are case-sensitive (`red` is unknown).
+@testset "geo Color with an unknown name" begin
+    dir=mktempdir()
+    path=joinpath(dir,"unknown_color.geo")
+    write(path,"""
+        Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Point(3)={1,1,0,0.5};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,1};
+        Curve Loop(1)={1,2,3}; Plane Surface(1)={1};
+        Color Foo{ Surface{1}; }
+        Color red{ Curve{1}; }
+        after = 1;
+        """)
+    ex=Tessella.GeoExec.execute_geo(path)
+    @test "Unknown color 'Foo'" in ex.errors
+    @test "Unknown color 'red'" in ex.errors
+    @test ex.model.entity_colors[(2,1)]==(0,0,0,255)
+    @test ex.model.entity_colors[(1,1)]==(0,0,0,255)
+    @test ex.values["after"]==1.0
+end

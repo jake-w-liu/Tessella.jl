@@ -10944,6 +10944,12 @@ function _geo_parse_color_expr(s::AbstractString,context::_GeoNumericContext,
         end
         haskey(_GEO_COLOR_NAMES,word) &&
             return _GEO_COLOR_NAMES[word],rest
+        # `GetColorForString` misses: the recoverable `Unknown color` and the
+        # table's terminating entry (opaque black) as the color.
+        if !occursin('.',word)
+            _geo_yyerror!(context,"Unknown color '$word'")
+            return (0,0,0,255),rest
+        end
     end
     throw(ArgumentError("$caller: unrecognized color expression: $src"))
 end
