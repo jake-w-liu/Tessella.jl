@@ -32,8 +32,10 @@ selection, and checked mutation; entity lists can expand whole variables. Mesh 2
 runs through the native [`Model`](@ref) kernel. Boolean results own operation-time
 operand geometry. `Delete` also removes the operand's native encoding, target
 embeddings, and Physical memberships; a group and its name are removed when no
-members remain. Macros, extrusions, fillets, and general OCC
-BREP remain explicit blockers.
+members remain. Macros (`Macro`/`Function` with `Call`), extrusions and
+OpenCASCADE fillets execute natively; a statement without a native
+implementation, such as `HealShapes` or a periodic OpenCASCADE `BSpline`,
+reports an explicit error instead of an approximation.
 """
 module GeoExec
 # Runtime-selected CAD and meshing calls use inference barriers to bound parser compilation.
