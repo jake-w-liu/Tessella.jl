@@ -14244,6 +14244,10 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
             end
             return nothing
         end
+        # OpenFile resets Geometry.MatchMeshScaleFactor to 1 whenever it
+        # reads an MSH file without matching it to the model.
+        _geo_match_active(m,context) ||
+            (context.option_numbers[("Geometry",0,"MatchMeshScaleFactor")]=1.0)
         _geo_import_mesh_file!(m,context,file,caller)
         return nothing
     end

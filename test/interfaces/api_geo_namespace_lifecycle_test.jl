@@ -379,4 +379,28 @@ const _ROTATED_SQUARE_MSH="""
         @test all(value->value[1]==0 && value[2]==0,values(counts))
     end
 end
+
+# OpenFile resets Geometry.MatchMeshScaleFactor to 1 when it reads an MSH
+# file without matching, and keeps it when the matcher runs (Gmsh 4.15.2:
+# x = 1, y = 3).
+@testset "A plain MSH merge resets Geometry.MatchMeshScaleFactor" begin
+    mktempdir() do directory
+        write(joinpath(directory,"point.msh"),"\$MeshFormat\n2.2 0 8\n\$EndMeshFormat\n"*
+            "\$Nodes\n1\n1 0 0 0\n\$EndNodes\n\$Elements\n1\n1 15 2 0 1 1\n\$EndElements\n")
+        path=joinpath(directory,"scale.geo")
+        write(path,"""
+            Geometry.MatchMeshScaleFactor=2;
+            Merge "point.msh";
+            x = Geometry.MatchMeshScaleFactor;
+            Point(10)={5,0,0};
+            Geometry.MatchMeshScaleFactor=3;
+            Geometry.MatchGeomAndMesh=1;
+            Merge "point.msh";
+            y = Geometry.MatchMeshScaleFactor;
+            """)
+        ex=Tessella.GeoExec.execute_geo(path)
+        @test ex.values["x"]==1.0
+        @test ex.values["y"]==3.0
+    end
+end
 end
