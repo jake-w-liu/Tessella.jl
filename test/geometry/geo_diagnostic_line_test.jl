@@ -230,3 +230,54 @@ end
         end
     end
 end
+
+@testset "a malformed end of file keeps the complete statements" begin
+    # Gmsh 4.15.2 (AbortOnError 0, the CLI default) reports these and keeps
+    # Point 1; `gmsh f.geo -1` still meshes it. The line is the number of
+    # line feeds the lexer consumed by end of file.
+    cases=[
+        ("Point(1) = {0,0,0};\nx = 1",
+         ["Error   : '%PATH%', line 1: syntax error ()"]),
+        ("Point(1) = {0,0,0};\ns = \"abc;\ny = 2;\n",
+         ["Error   : End of file in string",
+          "Error   : '%PATH%', line 3: syntax error ()"]),
+        ("Point(1) = {0,0,0};\n/* open comment\nv = 4;\n",
+         ["Error   : End of file in commented region"])]
+    for (source,expected) in cases
+        dir=mktempdir();path=joinpath(dir,"script.geo")
+        write(path,source)
+        ex=nothing
+        (result,err)=_capture_stderr(()->(ex=execute_geo(path)))
+        @test result===nothing
+        @test _err_lines(err)==[replace(line,"%PATH%"=>path) for line in expected]
+        @test sort!(collect(keys(ex.model.points)))==[1]
+        @test isempty(intersect(keys(ex.values),("x","y","v")))
+    end
+    # An unclosed brace also leaves Point 1 standing (Gmsh resynchronizes at
+    # the `;` inside the list instead of at end of file).
+    dir=mktempdir();path=joinpath(dir,"script.geo")
+    write(path,"Point(1) = {0,0,0};\nz[] = {1,2;\nw = 3;\n")
+    ex=nothing
+    (result,err)=_capture_stderr(()->(ex=execute_geo(path)))
+    @test result===nothing
+    @test length(_err_lines(err))==1
+    @test sort!(collect(keys(ex.model.points)))==[1]
+    # Through the API the default AbortOnError 2 still rejects the file.
+    write(path,"Point(1) = {0,0,0};\nx = 1")
+    for mode in (0,2)
+        Tessella.API.initialize()
+        try
+            mode==2 || Tessella.API.option("General.AbortOnError",mode)
+            result,err=_capture_stderr(()->Tessella.API.open(path))
+            if mode==2
+                @test result isa ArgumentError
+                @test isempty(Tessella.API.model.get_entities(0))
+            else
+                @test result===nothing
+                @test Tessella.API.model.get_entities(0)==[(0,1)]
+            end
+        finally
+            Tessella.API.finalize()
+        end
+    end
+end

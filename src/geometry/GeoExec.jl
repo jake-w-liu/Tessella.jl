@@ -531,9 +531,10 @@ struct GeoExecution
     views::Vector
     # Statement-level diagnostics (`Error   : ...`) that Gmsh reports and
     # continues past — `yymsg(0)` parse diagnostics and recoverable
-    # statement failures. Empty for a clean run; `execute_geo` still
-    # throws for fatal input (unterminated statements, unmatched braces,
-    # resource bounds) exactly like upstream's parser aborts.
+    # statement failures, including a malformed end of file (unterminated
+    # statement, string, comment or brace), after which the complete
+    # statements still stand as in Gmsh. Empty for a clean run;
+    # `execute_geo` still throws for resource bounds.
     errors::Vector{String}
 end
 
@@ -615,9 +616,17 @@ end
 # line feeds stand (the scanner writes one `' '` per crossed line boundary —
 # `'\n'` inside quoted text — so each recorded offset marks one consumed
 # line, exactly like the flex scanner's `yylineno++`).
-function _geo_exec_statements(path::AbstractString)
+#
+# Input that ends inside a statement, a quoted string, a block comment or an
+# open brace throws by default. With `eof_errors` (a vector) the scan instead
+# drops that malformed tail and records `(kind, line, pending)` — the
+# condition (`:statement`, `:string`, `:comment`, `:brace`), the
+# `gmsh_yylineno - 1` value at end of file (the number of line feeds), and
+# whether a statement was still open — so the caller can report it like
+# Gmsh's lexer and parser do after the complete statements ran.
+function _geo_exec_statements(path::AbstractString;eof_errors=nothing)
     open(path,"r") do stream
-        _geo_exec_statements(stream)
+        _geo_exec_statements(stream;eof_errors=eof_errors)
     end
 end
 
@@ -643,7 +652,7 @@ function _geo_emit_statement!(statements,locs,buf,buf_nl,buf_line0,cur_line,line
     return nothing
 end
 
-function _geo_exec_statements(stream::Base.IO)
+function _geo_exec_statements(stream::Base.IO;eof_errors=nothing)
     statements=String[]
     locs=Tuple{Int,Vector{Int},Vector{Bool}}[]
     buf=IOBuffer()
@@ -704,7 +713,15 @@ function _geo_exec_statements(stream::Base.IO)
                     last=lastindex(raw)
                     control=_geo_control_statement_open(raw,i,last)
                 end
-                control===:open && (control=_geo_control_statement(raw,i,last))
+                if control===:open
+                    # The header is still open at end of file.
+                    if eof_errors!==nothing
+                        push!(eof_errors,(kind=:statement,
+                            line=count(l->endswith(l,"\n"),lines),pending=true))
+                        return statements,locs
+                    end
+                    control=_geo_control_statement(raw,i,last)
+                end
                 if control!==nothing
                     take!(buf)
                     empty!(buf_nl)
@@ -813,6 +830,16 @@ function _geo_exec_statements(stream::Base.IO)
             push!(buf_nl,position(buf))
         end
     end
+    if eof_errors!==nothing && (quote_char!='\0' || block_comment || depth!=0)
+        # `parsestring`/`skipcomments` hit end of file (their own
+        # `Msg::Error`) and the parser then meets `$end` inside the open
+        # statement, which bison cannot recover: the tail is dropped.
+        pending=!isempty(strip(String(take!(buf))))
+        push!(eof_errors,(kind=quote_char!='\0' ? :string :
+                               block_comment ? :comment : :brace,
+                          line=count(l->endswith(l,"\n"),lines),pending=pending))
+        return statements,locs
+    end
     quote_char=='\0' || throw(ArgumentError("execute_geo: unterminated quoted string"))
     block_comment && throw(ArgumentError("execute_geo: unterminated block comment"))
     depth==0 || throw(ArgumentError("execute_geo: unmatched opening brace"))
@@ -852,10 +879,16 @@ function _geo_exec_statements(stream::Base.IO)
     elseif !isempty(tail)
         # Control keywords need no `;` upstream — a trailing `EndFor`,
         # `EndIf` or `Return` still takes its action at EOF. Ordinary
-        # unterminated text stays a hard error.
+        # unterminated text is an error: thrown, or collected in `eof_errors`.
         control=_geo_control_statement(tail,firstindex(tail),lastindex(tail))
-        control===nothing && throw(ArgumentError(
-            "execute_geo: unterminated statement: $tail"))
+        if control===nothing
+            eof_errors===nothing && throw(ArgumentError(
+                "execute_geo: unterminated statement: $tail"))
+            # `syntax error ()` at `$end`; the statement never runs.
+            push!(eof_errors,(kind=:statement,
+                              line=count(l->endswith(l,"\n"),lines),pending=true))
+            return statements,locs
+        end
         length(statements)<_MAX_GEO_EXEC_STATEMENTS || throw(ArgumentError(
             "execute_geo: input exceeds $_MAX_GEO_EXEC_STATEMENTS statements"))
         push!(statements,control[1])
@@ -890,7 +923,9 @@ Use `mesh_dim=1`, `2` or `3` to mesh curves, surfaces or volumes — multiple
 entities merge on bitwise coordinates like a `Mesh n` statement; `mesh_dim=0`
 only builds the model. Geometry statements outside the bounded
 subset and malformed input raise `ArgumentError` instead of being partially
-accepted. Every numeric parameter, entity tag, and numeric entity-list entry in a
+accepted, except a malformed end of file (unterminated statement, string,
+comment or brace): like Gmsh, it is reported after the complete statements
+ran, and those statements stand. Every numeric parameter, entity tag, and numeric entity-list entry in a
 supported statement accepts finite arithmetic, prior scalar bindings, pure
 numeric functions, and Gmsh's comparison, logical, and ternary operators.
 `If (expr) ... ElseIf (expr) ... Else ... EndIf` and
@@ -1102,12 +1137,29 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
     end
     context.exec_hook=src->Base.inferencebarrier(_geo_exec_value_term)(
         model,src,context,allocator_state)
-    statements,stmt_locs=_geo_exec_statements(path)
+    eof_errors=NamedTuple{(:kind,:line,:pending),Tuple{Symbol,Int,Bool}}[]
+    statements,stmt_locs=_geo_exec_statements(path;eof_errors=eof_errors)
     context.scan_options=Dict{String,Float64}()
     executed=Ref(0)
     transfinite_tri=Base.inferencebarrier(_exec_geo_statements!)(
         model,statements,stmt_locs,firstindex(statements),
         lastindex(statements),context,allocator_state,executed)
+    # A malformed end of file reports once every complete statement ran,
+    # where Gmsh's lexer and parser meet it: `End of file in string` /
+    # `End of file in commented region` (`Msg::Error`), then `syntax error
+    # ()` at `$end` for the open statement, on line `gmsh_yylineno - 1`.
+    # A file stopped by `Exit`, `Abort` or too many errors never got there.
+    # An unclosed brace reports at `$end` too; upstream would already
+    # resynchronize at the first `;` that cannot continue the list.
+    if !isempty(eof_errors) && context.stop===:run
+        record=only(eof_errors)
+        context.exec_line=record.line
+        record.kind===:string && _geo_msg_error!(context,"End of file in string")
+        record.kind===:comment &&
+            _geo_msg_error!(context,"End of file in commented region")
+        (record.kind!==:comment || record.pending) &&
+            _geo_yyerror!(context,"syntax error ()")
+    end
     # End-of-parse `synchronize` — the raw physical-group records materialize
     # into the observable view (`m.physical`), forwarding-declared members
     # resolve, and unknown members warn once.
