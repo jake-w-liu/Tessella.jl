@@ -9505,8 +9505,11 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         t=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
         (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
         Base.inferencebarrier(_geo_line_tolerance_warn!)(m,context,found,t)
+        # The same `addLine` as `Line(n)`: under OpenCASCADE the edge carries
+        # its arc-length line parametrization.
+        occ=allocator_state!==nothing && allocator_state.factory===:opencascade
         Base.inferencebarrier(_geo_store_curve!)(m,t,found;control_points=length(found)>2,
-            native_geo=allocator_state===nothing || allocator_state.factory!==:opencascade)
+            geometry=occ ? Base.inferencebarrier(_geo_occ_line_geometry)(m,found) : nothing,native_geo=!occ)
         ok || _geo_yyerror!(context,"Could not add line")
         return
     elseif (mm=match(

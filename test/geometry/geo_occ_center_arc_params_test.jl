@@ -102,3 +102,34 @@ end
         @test any(e->occursin("Could not add BSpline",e),ex.errors)
     end
 end
+
+# `Curve(n) = {a, b}` is the grammar's alias of `Line(n)` (`addLine` in both
+# kernels). Under OpenCASCADE it lacked the line geometry `Line(n)` records,
+# so it was parametrized on [0, 1] instead of [0, edge length]. Gmsh 4.15.2
+# on this script: both Curves have bounds [0, 2] and pass through x = 0.5 at
+# t = 0.5.
+@testset "geo OCC Curve(n) alias matches Line(n)" begin
+    dir=mktempdir()
+    path=joinpath(dir,"curve_alias.geo")
+    write(path,"""
+        SetFactory("OpenCASCADE");
+        Point(1)={0,0,0,1}; Point(2)={2,0,0,1};
+        Point(3)={0,1,0,1}; Point(4)={2,1,0,1};
+        Line(1)={1,2};
+        Curve(2)={3,4};
+        """)
+    api=Tessella.API
+    api.initialize()
+    try
+        api.option("General.Terminal",0)
+        api.open(path)
+        for (curve,y) in ((1,0.0),(2,1.0))
+            lo,hi=api.model.get_parametrization_bounds(1,curve)
+            @test lo≈[0.0] atol=1e-12
+            @test hi≈[2.0] atol=1e-12
+            @test api.model.get_value(1,curve,[0.5])≈[0.5,y,0.0] atol=1e-12
+        end
+    finally
+        api.finalize()
+    end
+end
