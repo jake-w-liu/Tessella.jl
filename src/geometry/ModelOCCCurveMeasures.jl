@@ -86,8 +86,12 @@ function _model_occ_curve_integrals(visit,panels,origin,order;center=nothing,
 end
 
 function _model_occ_curve_stats(rec;want_second=false)
+    # Evaluate an ellipse relative to its centre. Adding and subtracting
+    # a large translation at every quadrature point buries the small arc's
+    # centroid in roundoff and prevents successive rules from converging.
+    ellipse=rec.occ===:ellipse ? merge(rec,(center=(0.,0.,0.),)) : nothing
     visit=rec.occ===:ellipse ?
-        t->(_occ_ellipse_point(rec,t),_occ_ellipse_derivative(rec,t)) :
+        t->(_occ_ellipse_point(ellipse,t),_occ_ellipse_derivative(ellipse,t)) :
         rec.occ===:copied_curve ?
         t->begin values=_model_occ_curve_d2(rec.curve,t)
             (values[1],values[2]) end :
@@ -109,5 +113,9 @@ function _model_occ_curve_stats(rec;want_second=false)
     centroid=integrals.first
     second=want_second ? _model_occ_curve_integrals(visit,panels,origin,order;
         center=centroid,fields=(:second,)).second : zeros(3,3)
+    if ellipse!==nothing
+        centroid=_occ3_add(origin,centroid)
+        origin=rec.center
+    end
     return (area=integrals.area,origin=origin,centroid=centroid,second=second)
 end

@@ -134,6 +134,13 @@ end
     cross=M._brep_ix_lin_circ(((r-1e-11,-1.0),(0.0,1.0)),rim,0.0,2π,1e-9;
                               ptol=M._brep_position_tol((c=(o,o,o),),rim))
     @test length(cross)==2 && cross[2]<cross[1]
+    # A tiny disk intersected along its diameter, with the line origin
+    # far from both chord ends. The squared distances cancel in B²-4AC.
+    small=((o,o),(1.0,0.0),3e-6)
+    chord=((o,0.),(0.,1.))
+    @test sort(M._brep_ix_lin_circ(chord,small,0.,2π,1e-9))≈
+          [o-3e-6,o+3e-6] atol=2eps(o)
+    @test sort(M._brep_ix_circ_lin(small,chord,0.,2o,1e-9))≈[π/2,3π/2]
     # The branch seam is tangent to the body cylinder at its base.
     body=(occ=:cylinder,center=(o,o-3r,o),axis=(0.0,1.0,0.0),radius=r)
     ts=M._brep_line_surface(body,(kind=:line,o=(prevfloat(o+r),o,o),
@@ -148,7 +155,8 @@ end
     function ellipse(sg)
         X=M._b3unit(M._b3add(a,M._b3mul(b,sg)))
         n=M._b3unit(M._b3(a,M._b3mul(b,sg)))
-        (kind=:ellipse,c=(o,o,o),n=n,x=X,y=M._b3cross(n,X),rx=r*sqrt(2),ry=r)
+        g=(center=(o,o,o),X=X,Y=M._b3cross(n,X),rx=r*sqrt(2),ry=r)
+        (kind=:ellipse,c=g.center,n=n,x=X,y=g.Y,rx=g.rx,ry=g.ry,g=g)
     end
     ts=M._brep_ellipse_plane_params(ellipse(1.0),ellipse(-1.0))
     @test length(ts)==2
@@ -157,6 +165,15 @@ end
     points=sort(at.(ts))
     @test all(isapprox.(points[1],(o-r,o,o);atol=1e-13))
     @test all(isapprox.(points[2],(o+r,o,o);atol=1e-13))
+    # The imprinted edge still cuts the section at a true interior
+    # crossing. The opposite crossing lies beyond both trimmed arcs.
+    cuts=Dict{Int,Vector{Float64}}()
+    splits=Dict{Int,Vector{Float64}}()
+    section=(curve=e,spans=[(0.,Float64(π))])
+    @test M._brep_imprint_ellipses!(cuts,1,section,splits,2,ellipse(-1.),
+                                    -Float64(π),0.,1e-9)
+    @test only(cuts[1])≈π/2
+    @test only(splits[2])≈-π/2
     # A plane that touches the ellipse meets it once.
     top=merge(e,(c=M._b3add(e.c,M._b3mul(e.y,e.ry)),n=e.y))
     @test length(M._brep_ellipse_plane_params(e,top))==1
@@ -275,6 +292,45 @@ end
             @test occ.get_mass(only(out)...)≈(15-1/4)*t*w^2 rtol=1e-8
         finally
             A.finalize()
+        end
+    end
+end
+
+# Extending the elbow with the opposite leg imprints its two quarter
+# ellipses on the new cylinder. Both level fields vanish along both curves,
+# so numerical level roots once left 18 vertices and an unmeasurable curve.
+# Gmsh 4.15.2 has eight vertices and four quarter ellipses. It merges the
+# two legs into one cylindrical face with a bent seam. Our opposite seams
+# keep a separate chart for each leg and one extra quarter-circle edge.
+@testset "Extending an elbow to a tee" begin
+    if Base.JLOptions().compile_enabled==1
+        for (r,o) in ((0.002,0.),(3e-6,100.)), reversed in (false,true)
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                occ=A.model.occ
+                occ.add_cylinder(o,o,o,0,-3r,0,r;tag=1)
+                occ.add_cylinder(o,o,o,0,0,3r,r;tag=2)
+                occ.add_cylinder(o,o,o,0,3r,0,r;tag=3)
+                elbow,_=occ.fuse([(3,1)],[(3,2)])
+                leg=[(3,3)]
+                result,_=reversed ? occ.fuse(leg,elbow) : occ.fuse(elbow,leg)
+                occ.synchronize()
+                @test length(A.model.get_entities(0))==8
+                @test occ.get_mass(only(result)...)≈(9π-8/3)*r^3 rtol=5e-8
+                faces=A.model.get_boundary(result,false,true)
+                @test isempty(A.model.get_boundary(faces,true,true))
+                curves=A.model.get_entities(1)
+                lengths=[occ.get_mass(c...) for c in curves]
+                @test all(x->isfinite(x) && x>0,lengths)
+                ellipses=[x for (c,x) in zip(curves,lengths)
+                          if A.model.get_type(c...)=="Ellipse"]
+                @test length(ellipses)==4
+                # Gmsh quarter-ellipse arc length for semiaxes √2r and r.
+                @test all(x->isapprox(x,1.91009889451875r;rtol=1e-8),ellipses)
+            finally
+                A.finalize()
+            end
         end
     end
 end

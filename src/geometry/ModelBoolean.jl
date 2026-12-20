@@ -3533,6 +3533,9 @@ function _brep_tangent_disc(disc,A,r,ptol)
     return abs(h2)<=ptol*(r+sqrt(max(0.0,r*r-h2))) ? 0.0 : disc
 end
 
+# For both line-circle queries compute the discriminant from the normal
+# offset e*b-f*a. Subtracting squared distances along the line erased the
+# chord of a 3 μm disk translated by 100.
 function _brep_ix_lin_circ(sl,ec,et0,et1,tol;ptol=0.0)
     so,sd=sl;c,x,r=ec
     rel=(so[1]-c[1],so[2]-c[2])
@@ -3540,9 +3543,9 @@ function _brep_ix_lin_circ(sl,ec,et0,et1,tol;ptol=0.0)
     b=sd[2]*x[1]-sd[1]*x[2]
     e=rel[1]*x[1]+rel[2]*x[2]
     f=rel[2]*x[1]-rel[1]*x[2]
-    A=a*a+b*b;B=2(e*a+f*b);C=e*e+f*f-r*r
+    A=a*a+b*b;B=2(e*a+f*b)
     A<tol && return Float64[]
-    disc=_brep_tangent_disc(B*B-4A*C,A,r,ptol)
+    disc=_brep_tangent_disc(4*(A*r*r-(e*b-f*a)^2),A,r,ptol)
     disc<0 && return Float64[]
     out=Float64[];sq=sqrt(max(0.0,disc))
     lo,hi=minmax(et0,et1)
@@ -3564,9 +3567,9 @@ function _brep_ix_circ_lin(sc,el,et0,et1,tol;ptol=0.0)
     b=ed[2]*x[1]-ed[1]*x[2]
     e=rel[1]*x[1]+rel[2]*x[2]
     f=rel[2]*x[1]-rel[1]*x[2]
-    A=a*a+b*b;B=2(e*a+f*b);C=e*e+f*f-r*r
+    A=a*a+b*b;B=2(e*a+f*b)
     A<tol && return Float64[]
-    disc=_brep_tangent_disc(B*B-4A*C,A,r,ptol)
+    disc=_brep_tangent_disc(4*(A*r*r-(e*b-f*a)^2),A,r,ptol)
     disc<0 && return Float64[]
     out=Float64[];sq=sqrt(max(0.0,disc))
     lo,hi=minmax(et0,et1)
@@ -5638,26 +5641,11 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
     # own wires. Stray section pieces fold into it; arcs ON the right seam
     # (u≈ulo+uper) stay — the two seam wedges of a periodic edge are distinct
     # arcs and must not collapse onto each other.
-    ulo=0.0
-    if uper>0
-        ulo=Inf
-        for ar in raw
-            ar.key[1]===:e || continue
-            lo,_=_brep_pc_urange(ar.pc,ar.t0,ar.t1)
-            ulo=min(ulo,lo)
-        end
-        isfinite(ulo) || (ulo=0.0)
-    end
-    vlo=0.0
-    if vper>0
-        vlo=Inf
-        for ar in raw
-            ar.key[1]===:e || continue
-            lo,_=_brep_pc_vrange(ar.pc,ar.t0,ar.t1)
-            vlo=min(vlo,lo)
-        end
-        isfinite(vlo) || (vlo=0.0)
-    end
+    # A partner's imprinted edge also has an :e key but may live on an
+    # adjacent lift. Including its minimum moves the seam through this
+    # face's original wires and can discard an entire cylindrical wall.
+    ulo=_brep_face_ubase(solid.edges,f)
+    vlo=_brep_face_vbase(solid.edges,f)
     arcs=NamedTuple[]
     for ar in raw
         # `neg` arcs are imprinted pcurves evaluated at s = −t_edge — the
@@ -6354,14 +6342,15 @@ function _brep_pc_on_surface(sg,crv,t0,t1,tol,caller)
     for t in ts
         push!(us,_brep_surface_uv(sg,_brep_curve_eval(crv,t)))
     end
-    # an ellipse or B-spline trace on an untyped plane is exactly its frame
-    # projection — use the synthesized record when it reproduces the samples
-    if sg.occ===:plane && crv.kind in (:ellipse,:bspline)
+    # Project a conic's frame directly. Fitting a tiny circle to samples
+    # far from the origin can move its centre by a few ulps, splitting
+    # the same rim at different angles on its adjacent faces.
+    if sg.occ===:plane && crv.kind in (:circle,:ellipse,:bspline)
         pc=_brep_synth_pcurve(sg,crv,t0,t1,caller)
         if all(i->(pe=_brep_pc_eval(pc,ts[i]);
                    abs(pe[1]-us[i][1])<100tol &&
                    abs(pe[2]-us[i][2])<100tol),eachindex(us))
-            return pc,false
+            return crv.kind===:circle ? _brep_pc_unneg(pc) : (pc,false)
         end
     end
     # lift the samples continuously in both periodic directions: the
@@ -6432,6 +6421,30 @@ function _brep_pc_on_surface(sg,crv,t0,t1,tol,caller)
         "non-angular parametrization — unrepresentable pcurve"))
 end
 
+# An imprinted ellipse and a new section can both lie on the same two
+# cylinders. Their common level field then vanishes along both curves.
+# Inverting its numerical roots on a fitted chart makes spurious vertices
+# in the middle of the new section. For nonparallel planes, intersect the
+# conics in space and keep only points on both trimmed arcs.
+function _brep_imprint_ellipses!(cuts,si,sec,splits,ei,e,lo,hi,tol)
+    a=sec.curve
+    (a.kind===:ellipse && e.kind===:ellipse) || return false
+    _b3norm(_b3cross(a.n,e.n))>100tol || return false
+    radius=max(a.rx,a.ry,e.rx,e.ry)
+    ptol=max(1e-7*radius,16eps(max(maximum(abs,a.c),maximum(abs,e.c))))
+    for θ in _brep_ellipse_plane_params(a,e), (s0,s1) in sec.spans
+        s=_brep_snap_theta(θ,s0,s1,tol)
+        s===nothing && continue
+        P=_brep_curve_eval(a,s)
+        t=_brep_curve_param(e,P,(lo+hi)/2)
+        lo-tol<=t<=hi+tol || continue
+        _b3dist(P,_brep_curve_eval(e,t))<=ptol || continue
+        s0+tol<s<s1-tol && push!(get!(Vector{Float64},cuts,si),s)
+        lo+tol<t<hi-tol && push!(get!(Vector{Float64},splits,ei),t)
+    end
+    return true
+end
+
 # Contact pass for one edge trace `mpc` imprinted onto S's face `fidx`
 # (O's edge `eOidx`, parametrized by s with edge param t = neg ? −s : s over
 # [slo,shi]): crossings and collinear contacts with the face's wires and
@@ -6486,6 +6499,8 @@ function _brep_imprint_contacts!(S,O,fidx,eOidx,mpc,neg,slo,shi,es_S,es_O,
         si==skip_sec && continue
         (S_is_A ? sec.fa : sec.fb)==fidx || continue
         spc=S_is_A ? sec.pcA : sec.pcB
+        _brep_imprint_ellipses!(sec_cuts,si,sec,es_O,eOidx,O.edges[eOidx].curve,
+                                 minmax(s2t(slo),s2t(shi))...,tol) && continue
         # circ2d intersections report mod-2π — push every lift so spans at
         # other lifts are still cut
         nlifts=_brep_pc_iscirc(spc) ? (-1,0,1) : (0,)
@@ -8185,6 +8200,8 @@ function _brep_imprint_contacts_n!(solids,si,fidx,oi,eOidx,mpc,neg,slo,shi,
         else
             continue
         end
+        _brep_imprint_ellipses!(sec_cuts,nsi,sec,es_O,eOidx,O.edges[eOidx].curve,
+                                 minmax(s2t(slo),s2t(shi))...,tol) && continue
         nlifts=_brep_pc_iscirc(spc) ? (-1,0,1) : (0,)
         for t in _brep_pc_intersect(spc,mpc,slo,shi,tol), k in nlifts
             push!(get!(Vector{Float64},sec_cuts,nsi),t+k*_OCC_TWO_PI)
