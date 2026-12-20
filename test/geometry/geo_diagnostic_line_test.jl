@@ -183,3 +183,21 @@ end
         end
     end
 end
+
+@testset "a failing tag re-read stays inside its statement" begin
+    # The statement reports the Int32 tag overflow; the allocator observer's
+    # re-read of the same tag used to throw out of execute_geo and drop the
+    # rest of the file. Gmsh 4.15.2 keeps executing (x = 1; its x86 cast
+    # auto-tags the point, which Tessella rejects with this diagnostic).
+    dir=mktempdir();path=joinpath(dir,"script.geo")
+    write(path,"Point(1) = {0, 0, 0, 1};\nPoint(3e9) = {2, 0, 0, 1};\n"*
+               "x = 1;\nPoint(newp) = {3, 0, 0, 1};\n")
+    ex=nothing
+    (result,err)=_capture_stderr(()->(ex=execute_geo(path)))
+    @test result===nothing
+    @test _err_lines(err)==["Error   : '$path', line 2: Point tag is outside " *
+                            "Gmsh's signed 32-bit integer range"]
+    @test ex.values["x"]==1.0
+    # `newp` reads the model-resynchronized allocator: Point 2.
+    @test sort!(collect(keys(ex.model.points)))==[1,2]
+end

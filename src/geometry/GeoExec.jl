@@ -1642,9 +1642,26 @@ function _exec_geo_statements!(m::GeoModel,statements::Vector{String},
             end
             assigned===nothing || (transfinite_tri=assigned)
             # `Delete`-family statements already drove the allocator update
-            # inside `_geo_exec_delete!`; the observer skips them.
-            syntax_aborted || _geo_allocator_observe_statement!(
-                allocator_state,line,context,"execute_geo")
+            # inside `_geo_exec_delete!`; the observer skips them. It re-reads
+            # the statement's tag expressions: when that re-read fails (the
+            # statement already reported its own diagnostic, e.g. a tag
+            # outside Int32), the failure stays inside this statement and the
+            # allocator falls back to the model, its source of truth.
+            if !syntax_aborted
+                try
+                    _geo_allocator_observe_statement!(
+                        allocator_state,line,context,"execute_geo")
+                catch err
+                    err isa InterruptException && rethrow()
+                    (err isa ArgumentError || err isa _GeoSyntaxAbort) || rethrow()
+                    _geo_argerror_fatal(err) && rethrow()
+                    if allocator_state.factory===:opencascade
+                        Base.inferencebarrier(_geo_occ_allocator_resync!)(allocator_state,m)
+                    else
+                        _geo_allocator_resync_builtin_model!(allocator_state,m)
+                    end
+                end
+            end
             occ_sig!==nothing &&
                 (m.occ_kernel.next_shape,length(m.occ_kernel.bindings),
                  m.occ_kernel.maxima)!=occ_sig &&
