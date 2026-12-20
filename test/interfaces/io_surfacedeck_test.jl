@@ -393,3 +393,16 @@ end
         @test occursin("/GRSH3N/SH3N/1\nPhysicalSurface5\n" * _sd_r(1, 2) * "\n", rtext)
     end
 end
+
+@testset "MATLAB section names match Gmsh 4.15.2 getMATLABName" begin
+    mktempdir() do dir
+        for (msh, name) in ((20, "TRIANGLES9"), (21, "TRIANGLES10"), (24, "TRIANGLES15I"),
+                            (26, "LINES4"), (27, "LINES5"), (29, "TETS20"), (23, "TRIANGLES15"))
+            path = joinpath(dir, "t$msh.m")
+            Tessella.IO.write_m(path, _sd_one_element(msh))
+            sections = [l for l in readlines(path) if startswith(l, "msh.") &&
+                        !any(k -> startswith(l, "msh." * k), ("nbNod", "POS", "MAX", "MIN"))]
+            @test sections == ["msh.$name =["]
+        end
+    end
+end
