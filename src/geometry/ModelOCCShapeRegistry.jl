@@ -293,11 +293,16 @@ function _model_occ_synchronize!(m::GeoModel)
             # internal faces of a Boolean result solid (TopAbs_INTERNAL)
             # are embedded surfaces of the volume, as Gmsh's synchronize
             # embeds them
+            # (and internal edges and vertices: a curve or point fragmented
+            # with the solid)
             for face in get(shape.geometry,:internal,())
                 entry=get(kernel.shape_tags,face,nothing)
-                (entry===nothing || !haskey(m.surfaces,entry[2])) && continue
+                entry===nothing && continue
+                (entry[1]==2 ? haskey(m.surfaces,entry[2]) :
+                 entry[1]==1 ? haskey(m.curves,entry[2]) :
+                 entry[1]==0 && haskey(m.points,entry[2])) || continue
                 inner=get!(Vector{NTuple{2,Int}},m.embeds,(3,tag))
-                (2,entry[2]) in inner || push!(inner,(2,entry[2]))
+                (entry[1],entry[2]) in inner || push!(inner,(entry[1],entry[2]))
             end
             # A primitive solid carries its compact analytic encoding, like
             # the geo-pipeline `add_*!` producers: the boundary stays

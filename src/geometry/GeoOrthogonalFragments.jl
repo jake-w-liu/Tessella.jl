@@ -323,12 +323,10 @@ function _ortho_model(m,coords,xyz,labels,n,walls,lines,points)
     return out
 end
 
-function _geo_orthogonal_fragments(m,objects,tools)
+function _geo_orthogonal_fragments(m,objects,tools;capture=false)
     # All solids and their topology must be accounted for. Leave partially
     # selected models, classified meshes and other geometry to the BREP path.
     # A declined arrangement returns the reason, for a precise diagnostic.
-    all(e->first(e)==3,objects) && all(e->0<=first(e)<=2,tools) ||
-        return "the objects must be volumes and the tools points, curves or surfaces"
     allunique(objects) && allunique(tools) || return "an operand lists an entity twice"
     m.meshing.mesh_authority===nothing || return "the model is already meshed"
     isempty(m.physical) && isempty(m.embeds) && isempty(m.discrete) &&
@@ -342,13 +340,17 @@ function _geo_orthogonal_fragments(m,objects,tools)
         isempty(getproperty(m.meshing,key)) ||
             return "mesh constraints must be applied afterwards"
     end
+    # Curves can be objects as well as tools. Point, curve and surface
+    # hosts use the CAD kernel directly, without a volume arrangement.
+    ncurves=count(e->first(e)==1,Iterators.flatten((objects,tools)))
+    ncurves<=512 || return "there are $ncurves fragment curves; the limit is 512"
+    all(e->first(e)==3,objects) && all(e->0<=first(e)<=2,tools) || return nothing
     solids=last.(objects)
     Set(solids)==keys(m.volumes) || return "every volume of the model must be an object"
     sheets=Int[t for (d,t) in tools if d==2]
     curves=Int[t for (d,t) in tools if d==1]
     points=Int[t for (d,t) in tools if d==0]
     all(p->haskey(m.points,p) && p>0,points) || return "a tool point does not exist"
-    length(curves)<=512 || return "there are $(length(curves)) tool curves; the limit is 512"
     faces=Set(sheets)
     for v in solids, l in m.volumes[v]
         shell=m.surface_loops[l]
@@ -382,8 +384,11 @@ function _geo_orthogonal_fragments(m,objects,tools)
     prod(dims)*(length(edges)+length(faces)+length(solids))<=10_000_000 ||
         return "the arrangement exceeds the work limit of 10,000,000 cell-entity checks"
     xyz=Dict(k=>ntuple(d->searchsortedlast(coords[d],v[d]),3) for (k,v) in m.points)
+    # A captured expression needs the OCC shape map. A diagonal line
+    # also needs the BREP path. Both still respect the work limits above.
+    capture && return nothing
     all(p->count(d->xyz[p[1]][d]!=xyz[p[2]][d],1:3)==1,values(m.curves)) ||
-        return "every curve must be parallel to a coordinate axis"
+        return nothing
     panels=_ortho_panels(m,xyz)
     panels===nothing && return "every surface must be a plane polygon normal to an axis"
     result=_ortho_regions(dims,m,panels,solids,sheets)

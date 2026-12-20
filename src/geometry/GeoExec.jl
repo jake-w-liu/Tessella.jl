@@ -2202,22 +2202,25 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
     op=get(_GEO_BOOLEAN_OPS,opname,nothing)
     op===nothing && throw(ArgumentError(
         "execute_geo: Boolean$opname is not implemented"))
+    # Operand expressions have run, but an empty object list performs no
+    # geometric edit, including when the tools are points or curves.
+    isempty(operands.objects.dimtags) && return Float64[]
     # A captured Boolean result requires the upstream ordered image list.
     # The orthogonal arrangement numbers fresh entities for spatial selection.
-    # Points and curves otherwise reach the BREP kernel, which may reject
-    # them. Its failure then also reports why this arrangement was declined.
+    # Captures and diagonal lines use the BREP kernel after preflight.
     declined=nothing
-    if op===:fragments && any(e->e[1]<2,operands.tools.dimtags)
-        declined=!standalone ? "a captured result list is not available" :
-            !(operands.objects.delete && operands.tools.delete) ?
+    mixed=op===:fragments && any(e->e[1]<2,
+        Iterators.flatten((operands.objects.dimtags,operands.tools.dimtags)))
+    if mixed
+        declined=!(operands.objects.delete && operands.tools.delete) ?
                 "both operands need the Delete flag" :
             !(context.fields===nothing || isempty(context.fields)) ?
                 "define mesh size Fields after the fragment" : nothing
     end
-    if op===:fragments && declined===nothing && any(e->e[1]<2,operands.tools.dimtags)
+    if mixed && declined===nothing
         plan=try
             Base.inferencebarrier(_geo_orthogonal_fragments)(
-                m,operands.objects.dimtags,operands.tools.dimtags)
+                m,operands.objects.dimtags,operands.tools.dimtags;capture=!standalone)
         catch err
             err isa ArgumentError || rethrow()
             _geo_occ_fail!(context,err,"Could not apply boolean operator")
@@ -2234,12 +2237,13 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
             return Float64[]
         end
     end
-    failures=context.msg_error_count
+    if declined!==nothing
+        _geo_occ_fail!(context,ArgumentError("$caller: $declined"),
+                       "Could not apply boolean operator")
+        return Float64[]
+    end
     out=Base.inferencebarrier(_geo_boolean_apply!)(m,op,operands.objects,operands.tools;
         context=context,allocator_state=allocator_state,caller=caller)
-    declined===nothing || context.msg_error_count==failures || _geo_msg_error!(context,
-        "$caller: points and curves split solids natively only in a standalone " *
-        "statement over closed orthogonal shells; here $declined")
     context.geo_changed=true
     # `VectorOfPairs2ListOfShapes` flattens outDimTags to the tag list — the
     # term's value carries tags only, dims dropped like upstream.
