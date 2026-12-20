@@ -12408,7 +12408,8 @@ end
 function _unv_read_elements!(io::Base.IO,caller::AbstractString,
         node_rows::Dict{Int64,Int32},records::Vector{_TextMeshCell},
         warned::Set{Int},entity_base::Int64,
-        element_labels::Set{Int64},limit::Int;switch_tags::Bool=false)
+        element_labels::Set{Int64},limit::Int;switch_tags::Bool=false,
+        file_bytes::Integer=_io_remaining_bytes(io))
     while !eof(io)
         stripped=strip(readline(io))
         _unv_separator(stripped) && return nothing
@@ -12452,7 +12453,10 @@ function _unv_read_elements!(io::Base.IO,caller::AbstractString,
                 "$caller: truncated UNV beam orientation line"))
             readline(io)   # orientation triplet — parsed positionally, unused
         end
-        _foreign_payload_count(count,_io_remaining_bytes(io),1,caller,
+        # The stream's extent bounds the declared node count before the
+        # label buffer is sized (measured once: seeking per record would
+        # discard the read buffer for every element).
+        _foreign_payload_count(count,file_bytes,1,caller,
                                "UNV element $label node count")
         nodelabels=Int64[]
         count>0 && sizehint!(nodelabels,Int(count))
@@ -12590,6 +12594,7 @@ function _read_unv(io::Base.IO,caller::AbstractString,node_limit::Int,
     records=_TextMeshCell[]
     warned=Set{Int}()
     element_labels=Set{Int64}()
+    file_bytes=_io_remaining_bytes(io)
     while !eof(io)
         line=readline(io)
         _unv_separator(line) || continue
@@ -12605,7 +12610,8 @@ function _read_unv(io::Base.IO,caller::AbstractString,node_limit::Int,
             _unv_read_nodes!(io,caller,node_labels,node_rows,coords,node_limit)
         elseif number==2412
             _unv_read_elements!(io,caller,node_rows,records,warned,
-                Int64(entity_base),element_labels,element_limit;switch_tags)
+                Int64(entity_base),element_labels,element_limit;switch_tags,
+                file_bytes)
         elseif groups!==nothing && number in (2477,2452,2435)
             _unv_read_groups!(io,groups)
         end
@@ -13122,24 +13128,45 @@ function _write_foreign_bridge(path,node_labels::Vector{Int64},
         # Hexadecimal floats: the bridge must hand the reader the doubles the
         # foreign reader produced, and a decimal would be read back the way
         # Gmsh's Windows `%lf` reads it (`_gm_scanf_double`), rounding twice.
+        # Records go through the MSH writers' byte buffer: the same text as
+        # `print`/`@printf`, without a String per number.
+        out=Elements._AsciiOut(io)
         @inbounds for i in eachindex(node_labels)
-            @printf(io,"%d %a %a %a\n",node_labels[i]+node_offset,
-                coords[3i-2],coords[3i-1],coords[3i])
+            Elements._aint!(out,node_labels[i]+node_offset)
+            for k in 2:-1:0
+                Elements._aput!(out,' ');_bridge_hex!(out,coords[3i-k])
+            end
+            Elements._aput!(out,'\n')
         end
+        Elements._aflush!(out)
         println(io,"\$EndNodes")
         println(io,"\$Elements")
         println(io,length(records))
-        for record in records
-            print(io,record.label+element_offset," ",record.msh," 2 ",
-                record.physical," ",record.elementary)
+        @inbounds for record in records
+            Elements._aint!(out,record.label+element_offset)
+            Elements._aput!(out,' ');Elements._aint!(out,record.msh)
+            Elements._aput!(out,' ');Elements._aput!(out,'2')
+            Elements._aput!(out,' ');Elements._aint!(out,record.physical)
+            Elements._aput!(out,' ');Elements._aint!(out,record.elementary)
             for row in record.nodes
-                print(io," ",node_labels[Int(row)]+node_offset)
+                Elements._aput!(out,' ')
+                Elements._aint!(out,node_labels[Int(row)]+node_offset)
             end
-            println(io)
+            Elements._aput!(out,'\n')
         end
+        Elements._aflush!(out)
         println(io,"\$EndElements")
     end
     return path
+end
+
+# `%a` into the MSH writers' byte buffer (Printf's own formatter, so the text
+# is `@printf(io,"%a",x)`'s); 32 bytes cover any Float64.
+const _BRIDGE_HEX_FORMAT=Format("%a")
+@inline function _bridge_hex!(out::Elements._AsciiOut,x::Float64)
+    out.n+32>length(out.buf) && Elements._aflush!(out)
+    out.n=format(out.buf,out.n+1,_BRIDGE_HEX_FORMAT,x)-1
+    return nothing
 end
 
 _records_without_physicals(records::Vector{_TextMeshCell})=
