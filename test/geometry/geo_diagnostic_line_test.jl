@@ -201,3 +201,32 @@ end
     # `newp` reads the model-resynchronized allocator: Point 2.
     @test sort!(collect(keys(ex.model.points)))==[1,2]
 end
+
+@testset "more than 20 errors stop the file without failing the open" begin
+    # `ParseFile` breaks out after the 21st yymsg(0) with an unprefixed
+    # `Msg::Error`; Gmsh 4.15.2 (AbortOnError 0) keeps x1..x21 = 0 and never
+    # reaches x22 or y.
+    dir=mktempdir();path=joinpath(dir,"script.geo")
+    write(path,join(("x$i = u$i;" for i in 1:25),"\n")*"\ny = 1;\n")
+    ex=nothing
+    (result,err)=_capture_stderr(()->(ex=execute_geo(path)))
+    @test result===nothing
+    @test _err_lines(err)==vcat(
+        ["Error   : '$path', line $i: Unknown variable 'u$i'" for i in 1:21],
+        ["Error   : Too many errors: aborting parser..."])
+    @test all(ex.values["x$i"]==0.0 for i in 1:21)
+    @test !haskey(ex.values,"x22") && !haskey(ex.values,"y")
+    for mode in (0,1)
+        Tessella.API.initialize()
+        try
+            Tessella.API.option("General.AbortOnError",mode)
+            result,err=_capture_stderr(()->Tessella.API.open(path))
+            @test result===nothing
+            defined=Tessella.API.parser.get_names("")
+            @test "x21" in defined
+            @test !("x22" in defined) && !("y" in defined)
+        finally
+            Tessella.API.finalize()
+        end
+    end
+end

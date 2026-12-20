@@ -1131,10 +1131,11 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
     # Statement-level diagnostics (`Error   : ...`) do not fail the run —
     # upstream reports them and continues; they surface on
     # `GeoExecution.errors`/`msg_error_count` like the Gmsh batch exit
-    # status. A `:toomany` stop is upstream's parser abort (>20 errors in
-    # one file), which does reject.
-    context.stop===:toomany && throw(ArgumentError(
-        "execute_geo: Too many errors: aborting parser..."))
+    # status. A `:toomany` stop (>20 errors in one file) is `ParseFile`
+    # breaking out of its loop after `Msg::Error("Too many errors: aborting
+    # parser...")`: the file stops there and the open still returns its
+    # model, as Gmsh 4.15.2 does at General.AbortOnError 0 and 1. (At 2 and
+    # above the first error already aborted through `_GeoImportAbort`.)
     # `Msg::Error` diagnostics (option writes, `Error(...)`) do not fail the
     # parse — they surface through `GeoExecution.msg_error_count`/`errors`
     # like the Gmsh batch exit code.
