@@ -119,6 +119,33 @@ end
         @test validate(m).ok
     end
 
+    # Loop offsets are taken before normalizing, and the coplanarity bound
+    # admits the rounding of the coordinates themselves. Normalizing first
+    # rejected this exactly coplanar pentagon from offset 3e4 and the tilted
+    # square with a hole from 1e4.
+    @testset "coplanar loops far from the origin" begin
+        base=[(0.,0.,0.),(3.,0.,-1.),(3.,3.,-3.),(1.,4.,-3.),(-2.,4.,-2.)]  # x+2y+3z=0
+        reference=surf_area(mesh_planar_face([base],ConstantSize(1.0)))
+        @test reference≈5sqrt(14.0) atol=1e-8
+        for offset in (3e4,1e6)
+            loop=[(offset+a,offset+b,offset+c) for (a,b,c) in base]
+            m=mesh_planar_face([loop],ConstantSize(1.0))
+            @test validate(m).ok
+            @test surf_area(m)≈reference rtol=1e-8
+        end
+        for o in (1e4,1e6)
+            square(x0,x1)=[(o+x,o+y*cosd(30),o+y*sind(30))
+                           for (x,y) in ((x0,x0),(x1,x0),(x1,x1),(x0,x1))]
+            m=mesh_planar_face([square(0.0,10.0),reverse(square(4.0,6.0))],ConstantSize(1.0))
+            @test validate(m).ok
+            @test surf_area(m)≈96.0 rtol=1e-8
+        end
+        lifted=[(1e6+a,1e6+b,1e6+c) for (a,b,c) in base]
+        lifted[3]=lifted[3].+(0.0,0.0,1e-3)
+        @test_throws ArgumentError mesh_planar_face([lifted],ConstantSize(1.0))
+        @test_throws ArgumentError plane_frame(lifted)
+    end
+
     @testset "planar face with a hole" begin
         outer=[(0.0,0.0,0.0),(10.0,0.0,0.0),(10.0,10.0,0.0),(0.0,10.0,0.0)]
         hole =[(4.0,4.0,0.0),(4.0,6.0,0.0),(6.0,6.0,0.0),(6.0,4.0,0.0)]
