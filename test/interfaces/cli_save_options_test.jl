@@ -246,12 +246,15 @@ end
             _errtext(()->main([geo,"-2","-save_topology","-save_entities"])))
         # Options whose only documented consumers are absent upstream
         # backends still reject — the rejection names the missing feature.
-        # `-scale` is implemented (Mesh.ScalingFactor) and no longer
-        # belongs on this list.
         for flag in ("-swapangle",)
             @test occursin("not implemented",
                 _errtext(()->main([geo,"-2",flag,"1"])))
         end
+        # Upstream `-scale` sets Geometry.ScalingFactor (built-in points and
+        # their sizes), not Mesh.ScalingFactor: with a fixed MeshSizeMax Gmsh
+        # 4.15.2 refines the scaled square, so -meshscale cannot stand in.
+        @test occursin("Geometry.ScalingFactor",
+            _errtext(()->main([geo,"-2","-scale","2"])))
     end
 end
 
