@@ -178,3 +178,88 @@ end
         end
     end
 end
+
+@testset "Three chamfers at a corner follow OpenCASCADE's corner rule" begin
+    # ChFi3d_ChBuilder::PerformThreeCorner: the corner is the triangle of
+    # the chamfer lines' crossings, or a quadrilateral (a plane when its
+    # four points are coplanar, else the bilinear patch on its straight
+    # sides). The corner plane was always pv+(u_i+u_j)d, right only at a
+    # right-angled corner with equal distances (wedge 0.485654, Gmsh
+    # 0.485517), and different distances were refused. Volumes, counts and
+    # the patch area are Gmsh 4.15.2's.
+    occ=A.model.occ
+    function at(p)
+        out=Int[]
+        for (d,t) in occ.get_entities(1)
+            for (_,q) in A.model.get_boundary([(1,t)],false,false,false)
+                b=occ.get_bounding_box(0,abs(q))
+                maximum(abs.(collect(b[1:3]).-p))<1e-9 && (push!(out,t); break)
+            end
+        end
+        return out
+    end
+    wedge()=occ.add_wedge(0,0,0,1,1,1)
+    wedge5()=occ.add_wedge(0,0,0,1,1,1;ltx=0.5)
+    box()=occ.add_box(0,0,0,1,1,1)
+    function prism()
+        p=[occ.add_point(0,0,0),occ.add_point(1,0,0),occ.add_point(0.5,sqrt(3)/2,0)]
+        l=[occ.add_line(p[i],p[mod1(i+1,3)]) for i in 1:3]
+        s=occ.add_plane_surface([occ.add_curve_loop(l)])
+        return only(t for (d,t) in occ.extrude([(2,s)],0,0,1) if d==3)
+    end
+    function skew()
+        p=[occ.add_point(x,y,0) for (x,y) in ((0,0),(1,0),(1.3,0.9),(0.3,0.9))]
+        l=[occ.add_line(p[i],p[mod1(i+1,4)]) for i in 1:4]
+        s=occ.add_plane_surface([occ.add_curve_loop(l)])
+        return only(t for (d,t) in occ.extrude([(2,s)],0.2,0.3,1) if d==3)
+    end
+    # (solid, corner, distances, order, volume, points, patch area or 0)
+    for (make,corner,ds,ord,vol,np,patch) in (
+            (wedge,(1,0,0),[0.1],[1,2,3],0.485517171730055,12,0.01675650979),
+            (wedge,(1,0,0),[0.1],[3,2,1],0.485517171730055,12,0.01675650979),
+            (wedge,(1,0,0),[0.1],[2,3,1],0.485517171730055,12,0.01675650979),
+            (wedge,(1,0,0),[0.2],[1,2,3],0.446563780711633,12,0.06702603916),
+            (wedge5,(1,0,0),[0.1],[1,2,3],0.735645782294126,14,0.011559129342),
+            (wedge5,(0.5,1,0),[0.1],[1,2,3],0.737946491835334,14,0.0),
+            (wedge5,(0,1,0),[0.1],[1,2,3],0.738083333333333,13,0.0),
+            (box,(0,0,0),[0.1],[1,2,3],0.985666666666667,13,0.0),
+            (box,(0,0,0),[0.2,0.1,0.1],[1,2,3],0.971166666666667,14,0.0),
+            (box,(0,0,0),[0.1,0.2,0.1],[1,2,3],0.971166666666667,14,0.0),
+            (box,(0,0,0),[0.12,0.1,0.1],[1,2,3],0.983613333333333,13,0.0),
+            (box,(0,0,0),[0.1,0.15,0.2],[1,2,3],0.965729166666667,14,0.02998210299),
+            (box,(0,0,0),[0.1,0.2,0.1,0.2,0.1,0.2],[1,2,3],0.972,13,0.0),
+            (prism,(0,0,0),[0.1],[1,2,3],0.41968821915046,12,0.012241851692),
+            (skew,(0,0,0),[0.1],[1,2,3],0.88605380798281,13,0.0),
+            (skew,(1,0,0),[0.1],[1,2,3],0.885981166518092,14,0.014628312553))
+        A.initialize(); A.option("General.Terminal",0)
+        try
+            v=make(); occ.synchronize()
+            es=at(corner)[ord]
+            fs=[A.model.get_adjacencies(1,t)[1][1] for t in es]
+            r=occ.chamfer([v],es,fs,ds); occ.synchronize()
+            @test occ.get_mass(3,r[1][2])≈vol rtol=1e-12
+            @test length(occ.get_entities(0))==np
+            curved=[t for (_,t) in occ.get_entities(2) if A.model.get_type(2,t)!="Plane"]
+            @test length(curved)==(patch>0 ? 1 : 0)
+            if patch>0
+                @test A.model.get_type(2,only(curved))=="BSpline surface"
+                @test occ.get_mass(2,only(curved))≈patch rtol=1e-9
+            end
+        finally
+            A.finalize()
+        end
+    end
+    # the bilinear corner meshes
+    A.initialize(); A.option("General.Terminal",0)
+    try
+        v=wedge(); occ.synchronize()
+        es=at((1,0,0)); fs=[A.model.get_adjacencies(1,t)[1][1] for t in es]
+        r=occ.chamfer([v],es,fs,[0.1]); occ.synchronize()
+        A.option("Mesh.MeshSizeMax",0.1)
+        A.mesh.generate(3)
+        ets,etags,_=A.mesh.get_elements(3,r[1][2])
+        @test !isempty(etags[findfirst(==(4),ets)])
+    finally
+        A.finalize()
+    end
+end

@@ -153,36 +153,108 @@ function _occ_fillet_radial(p,s,t,r)
     return _occ3_scale(d,1.0/r)
 end
 
-# `occ.chamfer` at a vertex where three chamfered edges meet: OpenCASCADE
-# cuts the corner by the plane through the three points at the chamfer
-# distance from two of the edges on each face (a triangle face). Only equal
-# symmetric distances are built.
-function _occ_chamfer_corner_planes!(kernel,vchamfers,nplanes,nbs,caller)
-    vs=sort!(collect(keys(vchamfers)))
-    for v in vs
+# The point where the planes n·x = b of three (unit) normals meet; nothing
+# when they are nearly parallel.
+function _occ_planes_meet(n1,b1,n2,b2,n3,b3)
+    c23=_occ_cross(n2,n3)
+    det=_dot3(n1,c23)
+    abs(det)<1e-12 && return nothing
+    return _occ3_scale(_occ3_add(_occ3_add(_occ3_scale(c23,b1),
+        _occ3_scale(_occ_cross(n3,n1),b2)),_occ3_scale(_occ_cross(n1,n2),b3)),
+        1.0/det)
+end
+
+# `occ.chamfer` at a vertex where three chamfered edges meet
+# (`ChFi3d_ChBuilder::PerformThreeCorner`). `list` holds, per chamfer in
+# request order, (edge, its plane's index in `nplanes`, its two faces). Two
+# chamfers meet on their common face where their lines cross (Q). The pivot
+# is the first chamfer the other two (deb, fin) meet farther from the vertex
+# than they meet each other (`ChFi3d_SearchPivot`; the first when none
+# does). On the face of deb and fin, A and B are the points of their lines
+# across from where they meet the pivot (same spine parameter). The corner
+# is the triangle of the three crossings when |A−B| < 0.3·max(|B−Q_pd|,
+# |A−Q_pf|), else the quadrilateral A, B, Q_pf, Q_pd: a plane through A,
+# Q_pf, Q_pd when B lies on it, otherwise the bilinear patch on its four
+# straight sides (OpenCASCADE fills them with `GeomFill_ConstrainedFilling`,
+# whose surface is that patch: Gmsh 4.15.2's volumes agree to 1e-15). The
+# coplanarity tests are relative to the corner; OpenCASCADE's absolute
+# 1e-7 makes corners below about 0.015 planar (wedge, d=0.01: 0.49983417
+# instead of a patch) and depends on the scale and the offset of the part.
+# Planar corners add their half-space to `nplanes`/`nbs`; the patches are
+# returned for the rebuild.
+function _occ_chamfer_corners!(kernel,vchamfers,face_plane,vert_degree,
+                               nplanes,nbs,caller)
+    patches=NamedTuple[]
+    for v in sort!(collect(keys(vchamfers)))
         list=vchamfers[v]
         length(list)==3 || continue
-        d=list[1][2]
-        for (_,d1,d2) in list
-            (d1==d && d2==d) || throw(ArgumentError(
-                "$caller: a corner of three chamfers with different " *
-                "distances is unsupported"))
-        end
+        get(vert_degree,v,0)==3 || throw(ArgumentError(
+            "$caller: three chamfers meeting at a vertex of more than " *
+            "three edges are unsupported"))
         pv=kernel.shapes[v].geometry.point
         us=NTuple{3,Float64}[]
-        for (eid,_,_) in list
+        for (eid,_,_,_) in list
             o=only(c for c in kernel.shapes[eid].children if c!=v)
             push!(us,_occ_dir(_occ3_sub(kernel.shapes[o].geometry.point,pv)))
         end
-        P1=_occ_fillet_corner_point(pv,us[1],us[2],d)
-        P2=_occ_fillet_corner_point(pv,us[2],us[3],d)
-        P3=_occ_fillet_corner_point(pv,us[1],us[3],d)
+        common=Dict{Tuple{Int,Int},UInt64}()
+        Q=Dict{Tuple{Int,Int},NTuple{3,Float64}}()
+        for a in 1:3, b in a+1:3
+            fs=UInt64[f for f in (list[a][3],list[a][4])
+                      if f in (list[b][3],list[b][4])]
+            length(fs)==1 || throw(ArgumentError(
+                "$caller: the chamfers at a corner do not meet pairwise " *
+                "on common faces — unsupported"))
+            ia,ib,iF=list[a][2],list[b][2],face_plane[fs[1]]
+            q=_occ_planes_meet(nplanes[ia],nbs[ia],nplanes[ib],nbs[ib],
+                               nplanes[iF],nbs[iF])
+            q===nothing && throw(ArgumentError(
+                "$caller: degenerate chamfer corner"))
+            common[(a,b)]=common[(b,a)]=fs[1]
+            Q[(a,b)]=Q[(b,a)]=q
+        end
+        λ(a,x)=_dot3(_occ3_sub(x,pv),us[a])
+        ext=0.0
+        for q in values(Q)
+            ext=max(ext,_occ_modulus(_occ3_sub(q,pv)))
+        end
+        p=1
+        for i in 1:3
+            d=mod1(i+1,3); f=mod1(i+2,3)
+            if λ(d,Q[(d,i)])-λ(d,Q[(d,f)])>=-1e-9*ext &&
+               λ(f,Q[(f,i)])-λ(f,Q[(f,d)])>=-1e-9*ext
+                p=i; break
+            end
+        end
+        d=mod1(p+1,3); f=mod1(p+2,3)
+        Qpd=Q[(p,d)]; Qpf=Q[(p,f)]
+        ic_d,ic_f,ic_p=list[d][2],list[f][2],list[p][2]
+        iFp=face_plane[common[(d,f)]]
+        A=_occ_planes_meet(nplanes[ic_d],nbs[ic_d],nplanes[iFp],nbs[iFp],
+                           us[d],_dot3(us[d],Qpd))
+        B=_occ_planes_meet(nplanes[ic_f],nbs[ic_f],nplanes[iFp],nbs[iFp],
+                           us[f],_dot3(us[f],Qpf))
+        (A===nothing || B===nothing) && throw(ArgumentError(
+            "$caller: degenerate chamfer corner"))
+        dmin=max(_occ_modulus(_occ3_sub(B,Qpd)),_occ_modulus(_occ3_sub(A,Qpf)))
+        P1,P2,P3=Q[(d,f)],Qpf,Qpd
+        if !(_occ_modulus(_occ3_sub(A,B))<0.3*dmin)
+            nrm=_occ_cross(_occ3_sub(Qpf,A),_occ3_sub(Qpd,A))
+            nl=_occ_modulus(nrm)
+            if nl>1e-7*dmin*dmin &&
+               abs(_dot3(_occ3_sub(B,A),nrm))>1e-7*dmin*nl
+                push!(patches,(pv=pv,A=A,B=B,C=Qpf,D=Qpd,fp=iFp,cf=ic_f,
+                               cp=ic_p,cd=ic_d))
+                continue
+            end
+            P1=A
+        end
         n=_occ_dir(_occ_cross(_occ3_sub(P2,P1),_occ3_sub(P3,P1)))
         b=_dot3(n,P1)
         _dot3(n,pv)>b || (n=_occ3_scale(n,-1.0); b=-b)
         push!(nplanes,n); push!(nbs,b)
     end
-    return nothing
+    return patches
 end
 
 # The quarter ellipse from P (minor-axis end) to Q (major-axis end) about

@@ -2644,7 +2644,8 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
         "$caller: Volume[$vt] faces bound an empty body"))
     # Chamfer half-space per requested edge.
     nplanes=copy(planes); nbs=copy(bs)
-    vchamfers=Dict{UInt64,Vector{Tuple{UInt64,Float64,Float64}}}()
+    # chamfers at each vertex: (edge, its plane's index, its two faces)
+    vchamfers=Dict{UInt64,Vector{Tuple{UInt64,Int,UInt64,UInt64}}}()
     for (ci,curve_tag) in enumerate(curve_tags)
         distance1,distance2=dist_of(ci)
         et=abs(_model_occ_requested_tag(curve_tag,caller))
@@ -2703,11 +2704,17 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
         end
         push!(nplanes,nc); push!(nbs,bc)
         for c in kernel.shapes[eid].children
-            push!(get!(vchamfers,c,Tuple{UInt64,Float64,Float64}[]),
-                  (eid,distance1,distance2))
+            push!(get!(vchamfers,c,Tuple{UInt64,Int,UInt64,UInt64}[]),
+                  (eid,length(nplanes),fA,fB))
         end
     end
-    _occ_chamfer_corner_planes!(kernel,vchamfers,nplanes,nbs,caller)
+    face_plane=Dict{UInt64,Int}(f=>i for (i,f) in enumerate(face_ids))
+    vert_degree=Dict{UInt64,Int}()
+    for u in keys(edge_faces), c in unique(kernel.shapes[u].children)
+        vert_degree[c]=get(vert_degree,c,0)+1
+    end
+    patches=_occ_chamfer_corners!(kernel,vchamfers,face_plane,vert_degree,
+                                  nplanes,nbs,caller)
     verts=_occ_halfspace_verts(nplanes,nbs)
     isempty(verts) && throw(ArgumentError(
         "$caller: chamfer leaves an empty body"))
@@ -2724,13 +2731,14 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
         end
     end
     return (vid=vid,vt=vt,nplanes=nplanes,nbs=nbs,verts=verts,snap=snap,
-            blended=blended)
+            blended=blended,patches=patches)
 end
 
 # Rebuild one planned chamfer: the solid is replaced by the half-space
-# intersection; returns its explorer order for the numbering.
+# intersection (with its bilinear corner patches); returns its explorer
+# order for the numbering.
 function _occ_chamfer_apply!(m::GeoModel,kernel,plan,caller)
-    (; vid,vt,nplanes,nbs,verts,snap,blended)=plan
+    (; vid,vt,nplanes,nbs,verts,snap,blended,patches)=plan
     # `_fillet` unbinds the volume with its sub-shapes before binding
     # the result (`removeVolume`), so the new faces, curves and points
     # take the lowest free tags as in Gmsh: the old sub-shapes nothing
@@ -2746,12 +2754,143 @@ function _occ_chamfer_apply!(m::GeoModel,kernel,plan,caller)
     end
     kernel.shapes[vid]=_ModelOCCShape(3,(kind=:solid,),UInt64[])
     _occ_unbind_orphans!(kernel,Set(old_ids))
-    shell=_occ_solid_from_planes!(m,nplanes,nbs,verts,caller)
+    shell=isempty(patches) ? _occ_solid_from_planes!(m,nplanes,nbs,verts,caller) :
+        _occ_chamfer_solid!(m,nplanes,nbs,verts,patches,1e-7,caller)
     sid=kernel.bindings[(-2,shell)]
     kernel.shapes[vid]=_ModelOCCShape(3,(kind=:solid,),UInt64[sid])
     _occ_invalidate_volume_tables!(m,vt)
     kernel.changed=true
     return _occ_explorer_rebuild!(kernel,snap,vid,blended)
+end
+
+# The chamfered solid as a B-rep: one face per plane on the enumerated body
+# vertices (each polygon counterclockwise about its outward normal, its
+# edges shared), except that the four faces around each bilinear corner
+# patch are cut back along its sides (a vertex beyond a side, on the corner
+# side, leaves that face) and the patch closes the corner. `tol` is the
+# on-plane and coincidence tolerance. Returns the shell tag.
+function _occ_chamfer_solid!(m::GeoModel,planes,bs,verts,patches,tol,caller)
+    kernel=m.occ_kernel
+    pts=collect(NTuple{3,Float64},verts)
+    on=[Int[] for _ in planes]
+    for (i,n) in enumerate(planes), (k,x) in enumerate(pts)
+        abs(_dot3(n,x)-bs[i])<=tol && push!(on[i],k)
+    end
+    function vertex!(x)
+        for (k,y) in enumerate(pts)
+            _occ_modulus(_occ3_sub(x,y))<=tol && return k
+        end
+        push!(pts,x)
+        return length(pts)
+    end
+    drop=[Set{Int}() for _ in planes]
+    quads=NTuple{4,Int}[]
+    for pt in patches
+        ks=(vertex!(pt.A),vertex!(pt.B),vertex!(pt.C),vertex!(pt.D))
+        length(unique(ks))==4 || throw(ArgumentError(
+            "$caller: degenerate chamfer corner patch"))
+        push!(quads,ks)
+        for (pl,i0,i1) in ((pt.fp,ks[1],ks[2]),(pt.cf,ks[2],ks[3]),
+                           (pt.cp,ks[3],ks[4]),(pt.cd,ks[4],ks[1]))
+            P=pts[i0]
+            w=_occ_cross(planes[pl],_occ3_sub(pts[i1],P))
+            _dot3(w,_occ3_sub(pt.pv,P))<0 && (w=_occ3_scale(w,-1.0))
+            wl=_occ_modulus(w)
+            for k in on[pl]
+                (k==i0 || k==i1) && continue
+                _dot3(w,_occ3_sub(pts[k],P))>tol*wl && push!(drop[pl],k)
+            end
+            i0 in on[pl] || push!(on[pl],i0)
+            i1 in on[pl] || push!(on[pl],i1)
+        end
+    end
+    polys=Vector{Int}[]
+    for (i,n) in enumerate(planes)
+        ks=Int[k for k in on[i] if !(k in drop[i])]
+        if length(ks)<3
+            push!(polys,Int[]); continue
+        end
+        ax=abs(n[1])<0.9 ? (1.0,0.0,0.0) : (0.0,1.0,0.0)
+        e1=_occ_dir(_occ_cross(n,ax)); e2=_occ_cross(n,e1)
+        c=_occ3_scale(reduce(_occ3_add,(pts[k] for k in ks)),1.0/length(ks))
+        sort!(ks,by=k->atan(_dot3(_occ3_sub(pts[k],c),e2),
+                            _dot3(_occ3_sub(pts[k],c),e1)))
+        push!(polys,ks)
+    end
+    # every vertex left must close at least three faces
+    nface=zeros(Int,length(pts))
+    for ks in polys, k in ks
+        nface[k]+=1
+    end
+    for q in quads, k in q
+        nface[k]+=1
+    end
+    all(n->n==0 || n>=3,nface) || throw(ArgumentError(
+        "$caller: chamfer corner patch does not close the solid"))
+    ptags=Dict{Int,Int}()
+    ptag(k)=get!(()->_model_occ_add_point!(m,pts[k][1],pts[k][2],pts[k][3]),
+                 ptags,k)
+    edge_of=Dict{NTuple{2,Int},Tuple{UInt64,Int}}()
+    function use(a,b)
+        key=a<b ? (a,b) : (b,a)
+        eu=get!(edge_of,key) do
+            et=_model_occ_add_line!(m,ptag(a),ptag(b))
+            (kernel.bindings[(1,et)],b)
+        end
+        return (eu[1],eu[2]!=b)
+    end
+    shell_uses=Tuple{UInt64,Bool}[]
+    for ks in polys
+        isempty(ks) && continue
+        uses=Tuple{UInt64,Bool}[use(ks[j],ks[mod1(j+1,length(ks))])
+                                for j in eachindex(ks)]
+        w=_occ_wire_from_uses!(m,uses,caller)
+        ft=_model_occ_add_plane_surface!(m,[w])
+        push!(shell_uses,(kernel.bindings[(2,ft)],false))
+    end
+    count(!isempty,polys)+length(quads)>=4 || throw(ArgumentError(
+        "$caller: kept faces do not close a solid"))
+    for (pt,(iA,iB,iC,iD)) in zip(patches,quads)
+        A,B,C,D=pts[iA],pts[iB],pts[iC],pts[iD]
+        ctrl=Matrix{NTuple{3,Float64}}(undef,2,2)
+        ctrl[1,1]=A; ctrl[2,1]=B; ctrl[1,2]=D; ctrl[2,2]=C
+        surf=NURBS.NURBSSurface(1,1,Float64[0,0,1,1],Float64[0,0,1,1],ctrl,
+                                ones(Float64,2,2))
+        pc=Dict{Int,NamedTuple}()
+        wuses=Tuple{UInt64,Bool}[]
+        # sides v=0 (A→B), u=1 (B→C), v=1 (D→C), u=0 (A→D): (u,v) is
+        # affine in each line's own parameter
+        for (a,b,P0,P1,fixed,val) in ((iA,iB,A,B,2,0.0),(iB,iC,B,C,1,1.0),
+                                      (iC,iD,D,C,2,1.0),(iD,iA,A,D,1,0.0))
+            eid,rv=use(a,b)
+            push!(wuses,(eid,rv))
+            g=kernel.shapes[eid].geometry.geometry
+            dv=_occ3_sub(P1,P0); l2=_dot3(dv,dv)
+            s0=_dot3(_occ3_sub(g.origin,P0),dv)/l2
+            ds=_dot3(g.dir,dv)/l2
+            pc[_model_occ_shape_tag(kernel,eid,caller)]=(fwd=(lin2d=
+                fixed==2 ? ((s0,val),(ds,0.0)) : ((val,s0),(0.0,ds)),),
+                rev=nothing)
+        end
+        vuv=Dict{Int,NTuple{2,Float64}}(ptag(iA)=>(0.0,0.0),
+            ptag(iB)=>(1.0,0.0),ptag(iC)=>(1.0,1.0),ptag(iD)=>(0.0,1.0))
+        Su=_occ3_scale(_occ3_add(_occ3_sub(B,A),_occ3_sub(C,D)),0.5)
+        Sv=_occ3_scale(_occ3_add(_occ3_sub(D,A),_occ3_sub(C,B)),0.5)
+        mid=_occ3_scale(_occ3_add(_occ3_add(A,B),_occ3_add(C,D)),0.25)
+        frev=_dot3(_occ_cross(Su,Sv),_occ3_sub(pt.pv,mid))<0
+        wt=_occ_wire_from_uses!(m,wuses,caller)
+        nft=_model_occ_next_tag(kernel,2,-1,caller)
+        nfid=only(_model_occ_reserve_shapes(kernel,1,caller))
+        _model_occ_bind_shape!(kernel,2,nft,nfid,
+            _ModelOCCShape(2,(kind=:tensor_bspline,
+                geometry=(occ=:tensor_bspline,
+                    patch=_ModelNURBSSurface(:bspline,surf),
+                    pcurves=pc,vertex_uv=vuv,reversed=frev)),
+                UInt64[kernel.bindings[(-1,wt)]]))
+        kernel.next_shape=nfid+UInt64(1)
+        push!(shell_uses,(nfid,frev))
+    end
+    return _occ_shell_from_uses!(m,shell_uses,caller)
 end
 
 

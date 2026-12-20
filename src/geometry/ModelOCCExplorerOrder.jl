@@ -519,14 +519,14 @@ function _occ_xp_orient!(kernel,old::_OCCExplorerSnapshot,faces,oldset,fmatch,
                 "OCC.chamfer/fillet: the plane of a blend face misses its " *
                 "own boundary (internal error)"))
             r=_dot3(axis,_occ3_sub(s,center))<0; rv=r
-        elseif _occ_xp_corner_face(kernel,efaces,f,fmatch)
-            # a chamfer's corner triangle keeps its frame; its traces follow
-            # the edges turned above
+        else
+            # any other added plane (a chamfer's corner triangle or
+            # quadrilateral) keeps its frame; its traces follow the edges
+            # turned above (a corner quadrilateral against an old face kept
+            # the traces of edges turned since, and the wrong area)
             og=fg.geometry
             center,axis,X,Y=og.center,og.axis,og.X,og.Y
             rv=get(og,:reversed,false); r=nothing
-        else
-            continue
         end
         pcurves=Dict{Int,NamedTuple}()
         umin=vmin=Inf; umax=vmax=-Inf
@@ -593,21 +593,6 @@ function _occ_xp_on_sphere(kernel,fs)
             return true
     end
     return false
-end
-
-# A plane face the blend added that meets only other added faces (the corner
-# triangle of three chamfers).
-function _occ_xp_corner_face(kernel,efaces,f,fmatch)
-    fmatch[f]===nothing || return false
-    for w in kernel.shapes[f].children
-        g=kernel.shapes[w].geometry
-        hasproperty(g,:uses) || continue
-        for (e,_) in g.uses, h in efaces[e]
-            h==f && continue
-            fmatch[h]===nothing || return false
-        end
-    end
-    return true
 end
 
 # Line parametrizations as `ChFi3d` leaves them, on edges between planes: a
