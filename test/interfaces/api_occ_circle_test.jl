@@ -153,11 +153,59 @@ end
     @test occursin("3-element vector",_errtext(()->occ.add_circle(0,0,0,1;zAxis="z")))
     @test occursin("must be finite",_errtext(()->occ.add_circle(0,0,0,1;angle1=NaN)))
     @test occ.get_entities(1)==[]
-    # Angle swap: [max,min] input trims CCW min→max like upstream's
-    # Geom_TrimmedCurve parameter swap.
+    # A decreasing pair is no swap: Geom_TrimmedCurve's periodic adjustment
+    # runs forward from angle1 through 2π (Gmsh 4.15.2: 3π/2..5π/2).
     @test occ.add_circle(0,0,0,1;angle1=3π/2,angle2=π/2)==1
     occ.synchronize()
-    @test A.model.get_parametrization_bounds(1,1)==([π/2],[3π/2])
+    @test A.model.get_parametrization_bounds(1,1)==([3π/2],[5π/2])
+end
+
+@testset "OCC add_circle/add_ellipse trim like Geom_TrimmedCurve" begin
+    # Gmsh 4.15.2 getParametrizationBounds, boundary vertices and lengths
+    # (circle r=1; the ellipse 2×1 lengths are exact quarter multiples,
+    # 9.688448220547676/4 each, where OCC's GProp drifts by up to 1.3e-3).
+    quarter=2.422112055136919
+    for (a1,a2,lo,hi,ends,quarters) in (
+            (π/2,0.0,π/2,2π,2,3),(0.0,-π/2,0.0,3π/2,2,3),
+            (-π/2,π/2,3π/2,5π/2,2,2),(0.0,3π,0.0,π,2,2),
+            (7.0,8.0,7.0-2π,8.0-2π,2,nothing),
+            (1.0,1.0+2π,1.0,1.0+2π,0,4),(2π,0.0,0.0,2π,0,4),
+            (-2π,0.0,0.0,2π,0,4),(-π,π,π,3π,0,4))
+        occ=_occ_setup()
+        c=occ.add_circle(0,0,0,1;angle1=a1,angle2=a2)
+        e=occ.add_ellipse(5,0,0,2,1;angle1=a1,angle2=a2)
+        occ.synchronize()
+        for t in (c,e)
+            l,h=A.model.get_parametrization_bounds(1,t)
+            @test only(l)≈lo atol=1e-14
+            @test only(h)≈hi atol=1e-14
+            @test length(A.model.get_boundary([(1,t)]))==ends
+        end
+        # A closed trimmed conic has one vertex (BRepLib_MakeEdge).
+        @test length(A.model.get_entities(0))==(ends==0 ? 2 : 4)
+        @test occ.get_mass(1,c)≈hi-lo rtol=1e-14
+        quarters===nothing ||
+            @test occ.get_mass(1,e)≈quarters*quarter rtol=1e-12
+        if ends==2
+            p=A.model.get_value(0,abs(last(first(A.model.get_boundary([(1,c)])))),Float64[])
+            @test collect(p)≈[cos(lo),sin(lo),0.0] atol=1e-15
+        end
+        A.finalize()
+    end
+    # A disk bounded by the -π..π circle meshes (one seam vertex; Gmsh
+    # 4.15.2: 123 nodes, 212 triangles at Mesh.MeshSizeMax 0.2).
+    occ=_occ_setup()
+    c=occ.add_circle(0,0,0,1;angle1=-π,angle2=π)
+    s=occ.add_plane_surface([occ.add_curve_loop([c])])
+    occ.synchronize()
+    @test A.model.get_entities(0)==[(0,1)]
+    @test collect(A.model.get_value(0,1,Float64[]))≈[-1.0,0.0,0.0] atol=1e-15
+    @test occ.get_mass(2,s)≈π rtol=1e-14
+    A.option("Mesh.MeshSizeMax",0.2)
+    A.mesh.generate(2)
+    @test length(A.mesh.get_nodes()[1])==123
+    @test length(A.mesh.get_elements_by_type(2)[1])==212
+    A.finalize()
 end
 
 @testset "OCC circle end-to-end mesh" begin
