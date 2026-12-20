@@ -342,13 +342,21 @@ function _entity!(by_dim, sets, memberships, d, tags)
     end
 end
 
-# Keep the common label when a more specific group covers only part of a
-# wall. Cache pairs of group combinations, not individual mesh edges.
-function _common_entity!(cache, by_dim, sets, memberships, a, b)
+function _label_name(names,key)
+    name = get(names,key,"")
+    return isempty(name) ? "$(key[1]):$(key[2])" : name
+end
+
+# Intersect Gridap labels. Adjacent patches with different physical numbers
+# but the same name also share that label on their common edges and vertices.
+# Cache pairs of group combinations, not individual mesh edges.
+function _common_entity!(cache, by_dim, sets, memberships, names, a, b)
     return get!(cache,minmax(a,b)) do
         d,left = sets[a]
         right = sets[b][2]
-        tags = Int32[t for t in left if t in right]
+        tags = Int32[t for t in left if t in right ||
+            (!isempty(names) && any(u -> _label_name(names,(d,t)) ==
+                                         _label_name(names,(d,u)),right))]
         _entity!(by_dim,sets,memberships,d,tags)
     end
 end
@@ -403,7 +411,8 @@ function _labels!(labels,mesh,topo,roots,vertices,dim)
                         best = rank
                         owner = id
                     elseif rank == best && id != owner
-                        owner = _common_entity!(common,by_dim,sets,memberships,owner,id)
+                        owner = _common_entity!(common,by_dim,sets,memberships,
+                                                mesh.physical_names,owner,id)
                     end
                 end
                 entities[i] = owner
@@ -439,8 +448,7 @@ function _labels!(labels,mesh,topo,roots,vertices,dim)
     names = Dict{String,Vector{Int32}}()
     positions = Dict{String,Tuple{Int,Int}}()
     for (key,ids) in memberships
-        name = get(mesh.physical_names,key,"")
-        isempty(name) && (name = "$(key[1]):$(key[2])")
+        name = _label_name(mesh.physical_names,key)
         if haskey(names,name)
             append!(names[name],ids)
             old = positions[name]

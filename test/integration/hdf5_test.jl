@@ -139,9 +139,13 @@ end
                 restored,owners = only((b,tags) for (b,tags) in
                     zip(back.blocks,back.elementary_entities) if b.msh==1)
                 n = length(wire.tags)
-                @test restored.tags==repeat([7,11],n)
-                @test owners==fill(7,2n)
-                @test restored.nodes==repeat(wire.nodes;inner=(1,2))
+                # The standalone MSH2 reader merges per-group copies and
+                # records the complete membership on their owning curve.
+                @test restored.tags==fill(7,n)
+                @test owners==fill(7,n)
+                @test restored.nodes==wire.nodes
+                @test back.entity_data.entities[(1,7)].physical_tags==[7,11]
+                @test validate(back).ok
             end
             merge = joinpath(dir,"merge.geo")
             write(merge,"Merge \"unit.$kind\"; Save \"unit.msh4\";")
@@ -216,6 +220,42 @@ end
             end
             @test_throws ArgumentError reader(path)
         end
+    end
+end
+
+@testset "Families across sections and optional MED numbers" begin
+    mktempdir() do dir
+        points = MixedMesh([0. 1; 0 0; 0 0],[
+            ElementBlock(1,reshape([1,2],2,1),[3]),
+            ElementBlock(15,[1 2],[7,7])];
+            elementary_entities=[[3],[1,2]],physical_names=Dict((0,7)=>""))
+        for (kind,reader,writer) in formats
+            path = joinpath(dir,"points.$kind")
+            writer(path,points)
+            if kind=="cgns"
+                # Two separate NODE sections refer to the same family P_1.
+                h5open(path,"r+") do f
+                    f["Base/Mesh/ZoneBC/P_2/FamilyName/ data"][3] = Int8('1')
+                end
+            end
+            back = reader(path)
+            @test back.physical_names[(0,7)]=="Physical_7"
+            @test count(k->k[1]==0,keys(back.entity_data.entities))==2
+            @test validate(back).ok
+        end
+        path = joinpath(dir,"partial.med")
+        T.write_med(path,fixture())
+        h5open(path,"r+") do f
+            mesh = f["ENS_MAA/Mesh"]
+            tri = mesh[only(keys(mesh))]["MAI/TR3"]
+            # The tetrahedra already use 1 and 3. A positional number for
+            # the triangle would clash in either possible block order.
+            HDF5.delete_object(tri,"NUM")
+        end
+        back = T.read_med(path)
+        check_mesh(back)
+        @test Dict(block.msh=>ids for (block,ids) in
+            zip(back.blocks,back.entity_data.external_element_tags))==Dict(4=>[1,3],2=>[2])
     end
 end
 

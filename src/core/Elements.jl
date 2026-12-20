@@ -3606,6 +3606,11 @@ classification, parametric coordinate, and external node/element tag.
 whenever the file declares a positive entity (and retains all tags needed by
 periodic relations), while
 `periodic_links` retains standard MSH2/MSH4 entity transforms and node pairs.
+For MSH2, consecutive copies of a cell for different physical groups are
+merged when all cells of each elementary entity agree on their memberships
+and the file can represent those entities without losing view rows. The
+merged mesh retains all memberships in `entity_data`. Session imports keep
+the individual records, as Gmsh does.
 `data_sections` retains parsed `\$NodeData`/`\$ElementData`/`\$ElementNodeData`
 views with tag columns resolved to internal indices (both Gmsh
 `\$ElementNodeData` dialects — the explicit node-tag column and the
@@ -3620,7 +3625,9 @@ payload bytes, binary flag, and the position at which it appeared — so
 Gmsh 4.15.2 does not serialize Point-In-Surface or Point/Line/Surface-In-Volume
 relations; their classified nodes and elements remain readable. Node, element,
 connectivity, block, entity, periodic-link/pair, physical-name, and file-size
-limits are checked before bulk allocation. Repeated physical-name, entity,
+limits are checked before bulk allocation. In MSH2, `max_entities` counts
+distinct positive elementary tags by dimension, `max_blocks` counts binary
+element blocks, and `max_connectivity` includes every copy. Repeated physical-name, entity,
 pre-element node, element, and disjoint periodic sections are merged, with
 cumulative resource limits and global external-tag uniqueness. Gmsh treats
 backslashes in physical names literally. Set
@@ -5658,11 +5665,20 @@ end
 @inline _mixed_v2_partition(value::Integer)=
     Int32(clamp(abs(value),0,typemax(Int32)))
 
-function _mixed_elementary_entity!(acc,value::Int,dim::Int,context::AbstractString)
+# MSH2 declares elementary entities through its cells. Charge each positive
+# (dimension, tag) once, including across repeated sections and group copies.
+@inline function _record_mixed_elementary_key!(keys,key,max_entities)
+    length(keys)<max_entities || key in keys || throw(ArgumentError(
+        "read_mixed_msh: elementary entity count exceeds max_entities=$max_entities"))
+    push!(keys,key)
+end
+
+function _mixed_elementary_entity!(acc,value::Int,dim::Int,context::AbstractString,limits)
     0<=value<=typemax(Int32) || throw(ArgumentError(
         "read_mixed_msh: $context must be non-negative and fit Int32"))
     entity=Int32(value)
-    entity==0 || push!(acc.elementary_entity_keys,(dim,value))
+    entity==0 || _record_mixed_elementary_key!(acc.elementary_entity_keys,(dim,value),
+                                              limits.max_entities)
     return entity
 end
 
@@ -5776,9 +5792,10 @@ function _mixed_ascii_cells_v2!(io::IO,buf::Vector{UInt8},
         buckets::Dict{Int,_MixedReadBucket},
         scratch::Vector{UInt64},want::Int,switch_tags::Bool,old_partition::Bool,
         nodevec::Union{Nothing,Vector{Int32}},nodemap::Dict{UInt64,Int32},
-        seen::_TagSet,keys::Set{Tuple{Int,Int}},
+        seen::_TagSet,keys::Set{Tuple{Int,Int}},limits::_MixedReadLimits,used::Int,
         events::Union{Nothing,Vector{Tuple{Int,Int32,UInt64}}})
     done=0; connectivity=0
+    remaining=limits.max_connectivity-used
     last_etype=typemin(Int); nn=0; dim=0
     bucket=_MixedReadBucket(15); last_elementary=0
     while done<want
@@ -5836,8 +5853,13 @@ function _mixed_ascii_cells_v2!(io::IO,buf::Vector{UInt8},
             "read_mixed_msh: duplicate element tag $tag"))
         push!(seen,tag)
         if elementary_value!=0 && elementary_value!=last_elementary
-            push!(keys,(dim,elementary_value)); last_elementary=elementary_value
+            _record_mixed_elementary_key!(keys,(dim,elementary_value),limits.max_entities)
+            last_elementary=elementary_value
         end
+        # The caller commits the batch count on return. Do not build the
+        # entire connectivity array before detecting a breached budget.
+        nn<=remaining-connectivity || throw(ArgumentError(
+            "read_mixed_msh: cumulative connectivity count exceeds max_connectivity=$(limits.max_connectivity)"))
         first_node=4+ntags
         @inbounds for i in 1:nn
             external=scratch[first_node+i-1]
@@ -5867,6 +5889,7 @@ function _read_mixed_elements_v2!(acc,io,limits;switch_tags::Bool=false,
             done,connectivity=_mixed_ascii_cells_v2!(io,buf,acc.buckets,scratch,
                 count-cell,switch_tags,old_partition,nodevec,acc.node_map,
                 acc.element_tags,acc.elementary_entity_keys,
+                limits,acc.connectivity_entries,
                 acc.track_source_events ? acc.source_cell_events : nothing)
             connectivity>0 && _reserve_mixed_connectivity!(acc,limits,connectivity,
                                                           "v2 element record")
@@ -5917,7 +5940,7 @@ function _read_mixed_elements_v2!(acc,io,limits;switch_tags::Bool=false,
                         (elementary_value,physical_value))
         physical=_mixed_physical_tag(physical_value,"physical tag")
         elementary=_mixed_elementary_entity!(
-            acc,elementary_value,layout.dim,"elementary entity tag")
+            acc,elementary_value,layout.dim,"elementary entity tag",limits)
         parent_tag=UInt64(0); domain_tags=(UInt64(0),UInt64(0))
         if layout.special
             ntags==3 && throw(ArgumentError(
@@ -5973,7 +5996,7 @@ function _mixed_fill_block_v2!(bucket::_MixedReadBucket,data::Vector{Int32},
         nlocal::Int,ntags::Int,nn::Int,width::Int,dim::Int,switch_tags::Bool,
         old_partition::Bool,nodevec::Union{Nothing,Vector{Int32}},
         nodemap::Dict{UInt64,Int32},seen::_TagSet,
-        keys::Set{Tuple{Int,Int}})
+        keys::Set{Tuple{Int,Int}},max_entities::Int)
     n0=length(bucket.nodes); c0=length(bucket.tags)
     resize!(bucket.nodes,n0+nlocal*nn); resize!(bucket.tags,c0+nlocal)
     resize!(bucket.entities,c0+nlocal); resize!(bucket.external_tags,c0+nlocal)
@@ -5999,7 +6022,8 @@ function _mixed_fill_block_v2!(bucket::_MixedReadBucket,data::Vector{Int32},
         elementary_value>=0 || throw(ArgumentError(
             "read_mixed_msh: elementary entity tag must be non-negative and fit Int32"))
         if elementary_value!=0 && elementary_value!=last_elementary
-            push!(keys,(dim,elementary_value)); last_elementary=elementary_value
+            _record_mixed_elementary_key!(keys,(dim,elementary_value),max_entities)
+            last_elementary=elementary_value
         end
         base=n0+(k-1)*nn
         first_node=offset+1+ntags
@@ -6035,6 +6059,9 @@ function _read_mixed_elements_v2_binary!(acc,io,limits,swap::Bool;
     nread=0
     last_etype=typemin(Int); layout=_msh_element_layout(15,"binary MSH 2.2")
     while nread<count
+        acc.element_blocks<limits.max_blocks || throw(ArgumentError(
+            "read_mixed_msh: cumulative v2 binary element-block count exceeds max_blocks"))
+        acc.element_blocks+=1
         etype=Int(_binary_i32(io,swap,"v2 binary element-block type"))
         nlocal=Int(_binary_i32(io,swap,"v2 binary element-block count"))
         ntags=Int(_binary_i32(io,swap,"v2 binary element tag count"))
@@ -6072,7 +6099,7 @@ function _read_mixed_elements_v2_binary!(acc,io,limits,swap::Bool;
             c0=length(bucket.tags)
             _mixed_fill_block_v2!(bucket,data,nlocal,ntags,layout.nnodes,width,
                 layout.dim,switch_tags,old_partition,nodevec,acc.node_map,
-                acc.element_tags,acc.elementary_entity_keys)
+                acc.element_tags,acc.elementary_entity_keys,limits.max_entities)
             if acc.track_source_events
                 @inbounds for k in 1:nlocal
                     push!(acc.source_cell_events,(etype,bucket.entities[c0+k],
@@ -6097,7 +6124,7 @@ function _read_mixed_elements_v2_binary!(acc,io,limits,swap::Bool;
                             (elementary_value,physical_value))
             physical=_mixed_physical_tag(physical_value,"physical tag")
             elementary=_mixed_elementary_entity!(
-                acc,elementary_value,layout.dim,"elementary entity tag")
+                acc,elementary_value,layout.dim,"elementary entity tag",limits)
             parent_tag=UInt64(0)
             if layout.special
                 npart=0; base_tags=min(ntags,2)
@@ -7750,7 +7777,9 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,zero_groups;
         end
         _emit_preserved!(io,preserved,5)
         flush(io); close(io)
-        mv(temporary,target;force=true)
+        # Same-directory rename replaces the file atomically. A forced mv
+        # may remove the destination and retry after a failed rename.
+        Base.rename(temporary,target)
     end
     return path
 end

@@ -150,7 +150,10 @@ function connectivity(raw,order,count,component_major)
 end
 
 function group_names(m,key,tags)
-    names = [get(m.physical_names,(key[1],Int(p)),"Physical_$p") for p in tags]
+    names = map(tags) do p
+        name = get(m.physical_names,(key[1],Int(p)),"")
+        isempty(name) ? "Physical_$p" : name
+    end
     all(name->isvalid(name) && !isempty(name) && strip(name)==name &&
         !occursin('\0',name),names) || invalid("Invalid physical group name on $key")
     allunique(names) || invalid("Duplicate physical group name on $key")
@@ -204,25 +207,6 @@ end
 function addblock!(b,msh,nodes,owners,ids)
     length(ids)==length(owners)==size(nodes,2) || invalid("Element number count mismatch")
     dim = E.msh_dimension(msh)
-    # A family may contain several isolated points. Each location must
-    # have its own zero-dimensional entity and a degenerate bounding box.
-    if dim==0 && !allunique(owners)
-        seen = Set{Int32}()
-        tag = Int32(0)
-        for j in eachindex(owners)
-            owner = owners[j]
-            if owner in seen
-                while true
-                    tag = Base.checked_add(tag,Int32(1))
-                    haskey(b.groups,(0,tag)) || break
-                end
-                owners[j] = tag
-                b.groups[(0,tag)] = copy(b.groups[(0,owner)])
-            else
-                push!(seen,owner)
-            end
-        end
-    end
     tags = Int32[firstgroup(b.groups[(dim,t)]) for t in owners]
     push!(b.blocks,ElementBlock(msh,nodes,tags))
     push!(b.entities,owners)
@@ -235,10 +219,22 @@ function finish(b)
     # entity. Bounds depend on all incident nodes, including shared ones.
     owners = fill((4,Int32(0)),size(b.coords,2))
     bounds = Dict{Owner,Vector{Float64}}()
+    point_tag = Int32(0)
     for (block,tags) in zip(b.blocks,b.entities)
         dim = E.msh_dimension(block.msh)
         for j in eachindex(tags)
             key = (dim,tags[j])
+            # One family can span several NODE sections. Split repeated
+            # point owners across the entire mesh so each box has one location.
+            if dim==0 && haskey(bounds,key)
+                while true
+                    point_tag = Base.checked_add(point_tag,Int32(1))
+                    haskey(b.groups,(0,point_tag)) || break
+                end
+                b.groups[(0,point_tag)] = copy(b.groups[key])
+                tags[j] = point_tag
+                key = (0,point_tag)
+            end
             box = get!(bounds,key) do
                 [Inf,Inf,Inf,-Inf,-Inf,-Inf]
             end

@@ -102,6 +102,14 @@ end
         @test fails(replace(V2, "2 4 2 8 2 1 2 3 4" => "2 4 2 8 2 1 2 3 9"); message = "unknown node tag")
         @test fails(replace(V2, "1 2 2 7 1 1 2 3" => "0 2 2 7 1 1 2 3"); message = "positive")
         @test fails(replace(V2, "1 2 2 7 1 1 2 3" => "1 2 2 7 1 1 2"))
+        for text in (V2,signed(V2))
+            @test fails(text; max_entities = 0, message = "max_entities")
+            @test fails(text; max_entities = 2, message = "max_entities")
+            # Refuse the second record before scanning a malformed third
+            # record, even when the first went through the general tokenizer.
+            bad = replace(text, "3 3 2 9 3 2 3 5 1" => "3 3 2 9 3 2 3 5 9")
+            @test fails(bad; max_connectivity = 6, message = "max_connectivity=6")
+        end
         @test fails(replace(V4, "2 2 3 5" => "2 2 3 9"); message = "unknown node tag")
         @test fails(replace(V4, "1 1 2 3\n" => "2 1 2 3\n"); message = "duplicate element tag")
         # A record of 300 000 tokens is refused without reading it as a line.
@@ -380,6 +388,19 @@ const GROUPED_V4 = """
         @test only(back.blocks).nodes == only(reference.blocks).nodes
         @test members(back) == members(reference)
         @test E.validate(back).ok
+        # A group copy costs connectivity but no additional entity. The
+        # binary representation also has a single element block.
+        for binary in (false,true)
+            bounded = joinpath(dir, "bounded-$binary.msh")
+            E.write_mixed_msh(bounded,reference; version=2.2,binary)
+            @test members(E.read_mixed_msh(bounded; max_entities=1,
+                max_connectivity=12,max_blocks=1)) == members(reference)
+            @test_throws "max_entities" E.read_mixed_msh(bounded; max_entities=0)
+            @test_throws "max_connectivity" E.read_mixed_msh(bounded; max_connectivity=11)
+            if binary
+                @test_throws "max_blocks" E.read_mixed_msh(bounded; max_blocks=0)
+            end
+        end
         for version in (2.2, 4.1), binary in (false, true)
             out = joinpath(dir, "again-$version-$binary.msh")
             E.write_mixed_msh(out, back; version = version, binary = binary)

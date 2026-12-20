@@ -208,6 +208,7 @@ function read_med(f,node_groups)
     cells = step["MAI"]
     owner_map = Dict{Tuple{Int,Int},Int32}()
     offset = 0
+    numbered = Bool[]
     for kind in keys(cells)
         haskey(MED_MSH,kind) || invalid("Unsupported MED element $kind")
         msh = MED_MSH[kind]
@@ -221,10 +222,29 @@ function read_med(f,node_groups)
         raw = numbers(g,"NOD",Integer,count*length(order))
         conn = connectivity(raw,order,count,true)
         fam = haskey(g,"FAM") ? numbers(g,"FAM",Integer,count) : zeros(Int32,count)
-        ids = haskey(g,"NUM") ? numbers(g,"NUM",Integer,count) : (offset+1:offset+count)
+        push!(numbered,haskey(g,"NUM"))
+        ids = numbered[end] ? numbers(g,"NUM",Integer,count) : (offset+1:offset+count)
         owners = med_owners!(b,dim,owner_map,families,fam)
         addblock!(b,msh,conn,owners,UInt64.(ids))
         offset += count
+    end
+    if any(numbered) && !all(numbered)
+        # NUM is optional per geometry. Keep explicit numbers, even in
+        # later blocks, and replace only conflicting positional defaults.
+        used = falses(offset)
+        for ids in b.element_ids[numbered], id in ids
+            1<=id<=offset && (used[id]=true)
+        end
+        next = 1
+        for ids in b.element_ids[.!numbered], j in eachindex(ids)
+            if used[ids[j]]
+                while used[next]
+                    next += 1
+                end
+                ids[j] = next
+            end
+            used[ids[j]] = true
+        end
     end
     if haskey(nodes,"FAM")
         fam = numbers(nodes,"FAM",Integer,n)

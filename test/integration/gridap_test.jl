@@ -71,6 +71,17 @@ end
         n >= 3 && @test count(G.get_face_mask(labels,"left",1)) == 2
         n == 4 && @test count(G.get_face_mask(labels,"right",1)) == 2
     end
+    # The common edge still belongs to the conducting wall when each
+    # patch has its own physical number but both carry the same name.
+    patches = ElementBlock(2,facets[:,1:2],[2,3])
+    model = gridap_model(MixedMesh(x,[tets,patches];physical_names=
+        Dict((2,2)=>"wall",(2,3)=>"wall",(3,3)=>"air")))
+    labels = G.get_face_labeling(model)
+    @test [count(G.get_face_mask(labels,"wall",d)) for d in 0:2] == [4,5,2]
+    space = TestFESpace(model,ReferenceFE(nedelec,Float64,0);
+        conformity=:Hcurl,dirichlet_tags="wall")
+    @test num_free_dofs(space) == 4
+
     # The three edges between plate and rim belong to neither group.
     # A fourth edge incident on the rim cannot override that conflict.
     faces = ElementBlock(2,[1 2 3 4;2 3 4 1;3 4 1 2],[8,9,9,9])
