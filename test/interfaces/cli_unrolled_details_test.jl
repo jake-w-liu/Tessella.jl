@@ -162,3 +162,26 @@ end
             """
     end
 end
+
+# OpenCASCADE circles keep analytic geometry and have no `.geo` statement.
+# The writer omits them with the loops, faces, shells and volumes that use
+# them and warns, instead of writing `Circle(14) = {};`, which Gmsh 4.15.2
+# rejects ("Circle requires 3 points"); Gmsh exports such models to `.xao`.
+@testset "-0 output omits curves without a .geo statement" begin
+    mktempdir() do dir
+        geo=joinpath(dir,"cut.geo")
+        write(geo,"""
+            SetFactory("OpenCASCADE");
+            Box(1) = {0,0,0,1,1,1};
+            Sphere(2) = {0,0,0,0.35};
+            BooleanDifference(3) = { Volume{1}; Delete; }{ Volume{2}; Delete; };
+            """)
+        model=Tessella.GeoExec.execute_geo(geo).model
+        io=IOBuffer()
+        @test_logs (:warn,r"have no \.geo statement") match_mode=:any Tessella.GeoUnrolled.write_geo_unrolled(io,model)
+        text=String(take!(io))
+        @test !occursin("= {};",text)
+        @test occursin(r"\nLine\(\d+\) = \{\d+, \d+\};\n",text)
+        @test !occursin(r"\nVolume\(",text)
+    end
+end
