@@ -432,6 +432,26 @@ end
     end
 end
 
+@testset "A destructive fragment list can end with an empty tool block" begin
+    # The paired terminal GEO groups the air volume and its probes together.
+    ex=_execute_geo_source("""
+        SetFactory("OpenCASCADE");
+        Box(1)={0,0,0,1,1,1};
+        Point(50)={0,0.5,0.25}; Point(51)={0,0.5,0.75}; Line(55)={50,51};
+        BooleanFragments{Volume{1}; Curve{55}; Point{50,51}; Delete;}{}
+        Physical Curve("terminal",31)={55};
+        """;mesh_dim=3)
+    @test isempty(ex.errors)
+    @test length(ex.model.volumes)==1
+    @test ex.model.physical[(1,31)]==[55]
+    # Gmsh 4.15.2 rebinds these on-face points to 9 and 10.
+    @test ex.model.curves[55]==(9,10)
+    @test ex.model.points[9]==(0.0,0.5,0.25)
+    @test ex.model.points[10]==(0.0,0.5,0.75)
+    @test (1,55) in ex.model.embeds[(2,1)]
+    @test validate(ex.mesh).ok && size(ex.mesh.tets,2)>0
+end
+
 @testset "GEO fragments preserve curve and point operand order" begin
     prefix="""
         SetFactory("OpenCASCADE");

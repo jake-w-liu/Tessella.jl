@@ -2212,7 +2212,10 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
     mixed=op===:fragments && any(e->e[1]<2,
         Iterators.flatten((operands.objects.dimtags,operands.tools.dimtags)))
     if mixed
-        declined=!(operands.objects.delete && operands.tools.delete) ?
+        # A single fragment list uses an empty tool block. There is no
+        # tool to preserve in that form, even when Delete is omitted.
+        declined=!(operands.objects.delete &&
+                   (isempty(operands.tools.dimtags) || operands.tools.delete)) ?
                 "both operands need the Delete flag" :
             !(context.fields===nothing || isempty(context.fields)) ?
                 "define mesh size Fields after the fragment" : nothing

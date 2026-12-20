@@ -51,7 +51,7 @@ function _model_occ_boolean_lowdim(m::GeoModel,op::Symbol,odt,tdt,requested,
         "(BooleanFragments only)"))
     requested>0 && throw(ErrorException("$caller: an explicit tag on an OCC " *
         "Boolean of curves or points is not yet supported"))
-    (removeObject && removeTool) || throw(ErrorException("$caller: an OCC " *
+    (removeObject && (isempty(tdt) || removeTool)) || throw(ErrorException("$caller: an OCC " *
         "Boolean of curves or points without Delete is not yet supported"))
     hi_o=Tuple{Int,Int}[];hi_t=Tuple{Int,Int}[];lo=Tuple{Int,Int}[]
     for e in odt

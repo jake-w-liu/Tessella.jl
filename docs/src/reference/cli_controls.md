@@ -262,7 +262,9 @@ Mesh 3;
 
 Use the standalone statement with all solids in the first operand. Supply
 points or axis-aligned lines in the second operand, optionally with
-axis-aligned sheets. Set both `Delete` flags. Apply groups, mesh controls
+axis-aligned sheets. Set `Delete` on each nonempty operand. A single list
+of volumes, curves and points followed by an empty `{}` tool block uses
+the CAD kernel. Apply groups, mesh controls
 and periodicity afterwards. Tessella
 constructs new elementary entities and may divide a planar face into several
 rectangles. Select by position and use physical groups when passing the mesh
