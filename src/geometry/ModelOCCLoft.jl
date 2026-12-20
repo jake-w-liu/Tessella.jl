@@ -4478,96 +4478,106 @@ function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
             fillet_of[eid] = merge(spec, (; lidA, lidB, end_uses))
         end
         new_face=Dict{UInt64,Int}()
-        for (fid,_) in shell_uses
-            wid=wire_of[fid]
-            uses=kernel.shapes[wid].geometry.uses
-            dirty=false
+        # Each wire of a face is rebuilt only when a fillet touches it; the
+        # face keeps its other wires (holes) as they are. Rebuilding the
+        # first wire alone dropped the holes of every face it remade.
+        function wire_dirty(fid,uses)
             for (u,_) in uses
-                haskey(tangent,(fid,u)) && (dirty=true; break)
+                haskey(tangent,(fid,u)) && return true
                 for c in kernel.shapes[u].children
                     (haskey(trunc,(u,c)) || haskey(arc_at,(fid,c)) ||
-                     haskey(ell_gap,(fid,c))) &&
-                        (dirty=true; break)
+                     haskey(ell_gap,(fid,c))) && return true
                 end
-                dirty && break
             end
-            dirty || continue
+            return false
+        end
+        for (fid,_) in shell_uses
+            any(wid->wire_dirty(fid,kernel.shapes[wid].geometry.uses),
+                wires_of[fid]) || continue
             focc=get(kernel.shapes[fid].geometry.geometry,:occ,nothing)
             isplane[fid] || throw(ArgumentError(
                 "$caller: fillet truncates an edge of a non-planar face " *
                 "(occ=$focc) — surface blends are unsupported"))
-            segs=Any[]
-            prev_end=nothing
-            for (u,rev) in uses
-                ch=kernel.shapes[u].children
-                oa,ob=rev ? (ch[2],ch[1]) : (ch[1],ch[2])
-                kept=false
-                if haskey(tangent,(fid,u))
-                    p0=tangent[(fid,u)][oa]
-                    p1=tangent[(fid,u)][ob]
-                else
-                    kept=!haskey(trunc,(u,oa)) && !haskey(trunc,(u,ob))
-                    p0=get(trunc,(u,oa),vert_pos[oa])
-                    p1=get(trunc,(u,ob),vert_pos[ob])
+            face_wires=Int[]
+            for wid in wires_of[fid]
+                uses=kernel.shapes[wid].geometry.uses
+                if !wire_dirty(fid,uses)
+                    push!(face_wires,_model_occ_shape_tag(kernel,wid,caller))
+                    continue
                 end
-                if prev_end!==nothing &&
-                        _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
-                    if haskey(ell_gap,(fid,oa))
-                        push!(segs,(:ell,prev_end,p0,ell_gap[(fid,oa)],fid))
+                segs=Any[]
+                prev_end=nothing
+                for (u,rev) in uses
+                    ch=kernel.shapes[u].children
+                    oa,ob=rev ? (ch[2],ch[1]) : (ch[1],ch[2])
+                    kept=false
+                    if haskey(tangent,(fid,u))
+                        p0=tangent[(fid,u)][oa]
+                        p1=tangent[(fid,u)][ob]
                     else
-                        s=arc_at[(fid,oa)]
-                        push!(segs,(:arc,prev_end,p0,s))
+                        kept=!haskey(trunc,(u,oa)) && !haskey(trunc,(u,ob))
+                        p0=get(trunc,(u,oa),vert_pos[oa])
+                        p1=get(trunc,(u,ob),vert_pos[ob])
+                    end
+                    if prev_end!==nothing &&
+                            _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
+                        if haskey(ell_gap,(fid,oa))
+                            push!(segs,(:ell,prev_end,p0,ell_gap[(fid,oa)],fid))
+                        else
+                            s=arc_at[(fid,oa)]
+                            push!(segs,(:arc,prev_end,p0,s))
+                        end
+                    end
+                    # an edge an oblique blend end cuts back to its far vertex
+                    # is gone
+                    (!kept && !isempty(plane_ends) &&
+                        _occ_modulus(_occ3_sub(p1,p0))<=1e-9) && (prev_end=p1; continue)
+                    push!(segs,kept ? (:kept,u,rev) : (:line,p0,p1))
+                    prev_end=p1
+                end
+                # Wrap-around gap: last segment end → first segment start.
+                # The junction vertex is the endpoint shared by the first
+                # and last wire edges.
+                if length(segs)>1 && (segs[1][1]==:line || (segs[1][1]==:kept &&
+                        !isempty(ell_gap)))
+                    p0=if segs[1][1]==:line
+                        segs[1][2]
+                    else
+                        ch=kernel.shapes[segs[1][2]].children
+                        vert_pos[segs[1][3] ? ch[2] : ch[1]]
+                    end
+                    if _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
+                        c1=kernel.shapes[uses[1][1]].children
+                        cN=kernel.shapes[uses[end][1]].children
+                        vj=only(v for v in c1 if v in cN)
+                        if haskey(ell_gap,(fid,vj))
+                            pushfirst!(segs,(:ell,prev_end,p0,ell_gap[(fid,vj)],fid))
+                        else
+                            s=arc_at[(fid,vj)]
+                            pushfirst!(segs,(:arc,prev_end,p0,s))
+                        end
                     end
                 end
-                # an edge an oblique blend end cuts back to its far vertex
-                # is gone
-                (!kept && !isempty(plane_ends) &&
-                    _occ_modulus(_occ3_sub(p1,p0))<=1e-9) && (prev_end=p1; continue)
-                push!(segs,kept ? (:kept,u,rev) : (:line,p0,p1))
-                prev_end=p1
-            end
-            # Wrap-around gap: last segment end → first segment start.
-            # The junction vertex is the endpoint shared by the first
-            # and last wire edges.
-            if length(segs)>1 && (segs[1][1]==:line || (segs[1][1]==:kept &&
-                    !isempty(ell_gap)))
-                p0=if segs[1][1]==:line
-                    segs[1][2]
-                else
-                    ch=kernel.shapes[segs[1][2]].children
-                    vert_pos[segs[1][3] ? ch[2] : ch[1]]
-                end
-                if _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
-                    c1=kernel.shapes[uses[1][1]].children
-                    cN=kernel.shapes[uses[end][1]].children
-                    vj=only(v for v in c1 if v in cN)
-                    if haskey(ell_gap,(fid,vj))
-                        pushfirst!(segs,(:ell,prev_end,p0,ell_gap[(fid,vj)],fid))
+                wuses=Tuple{UInt64,Bool}[]
+                for seg in segs
+                    if seg[1]==:kept
+                        push!(wuses,(seg[2],seg[3]))
+                    elseif seg[1]==:line
+                        lid,lr=_line(seg[2],seg[3])
+                        push!(wuses,(lid,lr))
+                    elseif seg[1]==:ell
+                        sp=seg[4]
+                        eid2,er=_pell(seg[2],seg[3],sp[1],sp[2],sp[3],
+                            fnormals[seg[5]])
+                        push!(wuses,(eid2,er))
                     else
-                        s=arc_at[(fid,vj)]
-                        pushfirst!(segs,(:arc,prev_end,p0,s))
+                        aid,ar=_arc(seg[2],seg[3],seg[4])
+                        push!(wuses,(aid,ar))
                     end
                 end
+                push!(face_wires,_occ_wire_from_uses!(m,wuses,caller))
             end
-            wuses=Tuple{UInt64,Bool}[]
-            for seg in segs
-                if seg[1]==:kept
-                    push!(wuses,(seg[2],seg[3]))
-                elseif seg[1]==:line
-                    lid,lr=_line(seg[2],seg[3])
-                    push!(wuses,(lid,lr))
-                elseif seg[1]==:ell
-                    sp=seg[4]
-                    eid2,er=_pell(seg[2],seg[3],sp[1],sp[2],sp[3],
-                        fnormals[seg[5]])
-                    push!(wuses,(eid2,er))
-                else
-                    aid,ar=_arc(seg[2],seg[3],seg[4])
-                    push!(wuses,(aid,ar))
-                end
-            end
-            wt=_occ_wire_from_uses!(m,wuses,caller)
-            new_face[fid]=_model_occ_add_plane_surface!(m,[wt])
+            new_face[fid]=_model_occ_add_plane_surface!(m,face_wires)
         end
         # Circle-edge fillets: conflict with the planar line-edge rebuild
         # is a shared dirty face — reject loudly rather than tangle.

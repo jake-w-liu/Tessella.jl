@@ -418,3 +418,25 @@ end
         A.finalize()
     end
 end
+
+@testset "A straight-edge fillet keeps the holes of the faces it rebuilds" begin
+    # Filleting a top edge of a box drilled through rebuilds the top face:
+    # it must keep its hole (Gmsh 4.15.2: area 0.9-0.04π, volume
+    # 1-0.04π-r²(1-π/4)). Only the first wire was rebuilt: area 0.9.
+    A.initialize(); occ=A.model.occ
+    try
+        A.option("General.Terminal",0)
+        b=occ.add_box(0,0,0,1,1,1); c=occ.add_cylinder(0.5,0.5,-0.1,0,0,1.2,0.2)
+        out,_=occ.cut([(3,b)],[(3,c)]); occ.synchronize(); v=out[1][2]
+        e=[t for (d,t) in occ.get_entities_in_bounding_box(
+               -0.01,-0.01,0.99,1.01,0.01,1.01;dim=1)]
+        r=occ.fillet([v],e,[0.1]); occ.synchronize()
+        top=only(t for (d,t) in occ.get_entities_in_bounding_box(
+                     -0.01,-0.01,0.99,1.01,1.01,1.01;dim=2))
+        @test length(occ.get_curve_loops(top)[1])==2
+        @test occ.get_mass(2,top)≈0.9-0.04π rtol=1e-13
+        @test occ.get_mass(3,r[1][2])≈1-0.04π-0.01*(1-π/4) rtol=1e-12
+    finally
+        A.finalize()
+    end
+end
