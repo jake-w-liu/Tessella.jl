@@ -57,6 +57,66 @@ end
 _dim_tets(mesh)=sum(size(b.nodes,2) for b in mesh.blocks if
     Tessella.Elements.msh_family(b.msh)===:tet;init=0)
 
+@testset "MSH2 matching infers prism and quadrangle boundaries at file scale" begin
+    mktempdir() do dir
+        A=Tessella.API
+        geo=joinpath(dir,"prism.geo")
+        mesh=joinpath(dir,"prism.msh")
+        points=((2,1,0),(4,1,0),(2,3,0),(2,1,2),(4,1,2),(2,3,2))
+        edges=((1,2),(2,3),(3,1),(4,5),(5,6),(6,4),(1,4),(2,5),(3,6))
+        open(geo,"w") do io
+            for (i,p) in enumerate(points)
+                println(io,"Point($i)={$(join(p,',')),1};")
+            end
+            for (i,edge) in enumerate(edges)
+                println(io,"Line($i)={$(join(edge,','))};")
+            end
+            loops=((-3,-2,-1),(4,5,6),(1,8,-4,-7),(2,9,-5,-8),(3,7,-6,-9))
+            for (i,wire) in enumerate(loops)
+                println(io,"Curve Loop($i)={$(join(wire,','))}; Plane Surface($i)={$i};")
+            end
+            println(io,"Surface Loop(1)={1,2,3,4,5}; Volume(1)={1};")
+        end
+        # No $Entities section. The three quadrangles are needed to find
+        # the volume through the shared edges and faces of the prism.
+        for (operation,scale) in ((A.merge,1.),(A.open,2.),(A.merge,0.5))
+            open(mesh,"w") do io
+                println(io,"\$MeshFormat\n2.2 0 8\n\$EndMeshFormat\n\$Nodes\n6")
+                for (i,p) in enumerate(points)
+                    println(io,"$i $(join(p ./ scale,' '))")
+                end
+                println(io,"\$EndNodes\n\$Elements\n21")
+                for i in eachindex(points)
+                    println(io,"$i 15 2 0 $i $i")
+                end
+                for (i,edge) in enumerate(edges)
+                    println(io,"$(i+6) 1 2 0 $i $(join(edge,' '))")
+                end
+                println(io,"16 2 2 0 1 1 3 2\n17 2 2 0 2 4 5 6")
+                println(io,"18 3 2 0 3 1 2 5 4\n19 3 2 0 4 2 3 6 5\n20 3 2 0 5 3 1 4 6")
+                println(io,"21 6 2 0 1 1 2 3 4 5 6\n\$EndElements")
+            end
+            A.initialize()
+            try
+                A.open(geo)
+                A.option("Geometry.MatchGeomAndMesh",1)
+                A.option("Geometry.MatchMeshScaleFactor",scale)
+                operation(mesh)
+                @test only(A.mesh.get_elements(3,1)[2])==[21]
+                @test all(i->only(A.mesh.get_elements(2,i)[2])==[i+15],1:5)
+                @test first(A.mesh.get_node(5))==[4.,1.,2.]
+                # Old-style partition tags cannot be silently discarded on match.
+                before=(A.mesh.get_nodes(),A.mesh.get_elements())
+                write(mesh,replace(read(mesh,String),"21 6 2 0 1 "=>"21 6 4 0 1 1 2 "))
+                @test_throws "partitioned MSH" operation(mesh)
+                @test before==(A.mesh.get_nodes(),A.mesh.get_elements())
+            finally
+                A.finalize()
+            end
+        end
+    end
+end
+
 @testset "geometry/mesh matching" begin
     mktempdir() do dir
         box_msh=_match_generate_msh(dir,"box",_match_box_geo(1.5))

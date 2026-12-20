@@ -35,18 +35,10 @@ function _geo_match_active(m::GeoModel,context)
     return !isempty(Model.model_entities(m))
 end
 
-# Canonical corner count — MSH records list corner nodes first.
+# MSH records list corner nodes first. Order-zero cells have only one node.
 function _geo_match_cell_corners(msh::Int)
-    msh_spec(msh).dim==0 && return 1
-    family=msh_family(msh)
-    family===:lin && return 2
-    family===:tri && return 3
-    family===:quad && return 4
-    family===:tet && return 4
-    family===:hex && return 8
-    family===:prism && return 6
-    family===:pyr && return 5
-    return 0
+    spec=msh_spec(msh)
+    return min(Int(spec.nnodes),Elements._msh_primary_nodes(spec.family))
 end
 
 _geo_match_edge_key(a,b)=a<b ? (Int32(a),Int32(b)) : (Int32(b),Int32(a))
@@ -121,6 +113,7 @@ function _geo_match_inboundaries(incoming,data)
                 hit=false
                 for (bi,c) in clist
                     block=incoming.blocks[bi]
+                    size(block.nodes,1)>=2 || continue
                     _geo_match_edge_key(block.nodes[1,c],block.nodes[2,c]) in edges ||
                         continue
                     hit=true;break
@@ -131,6 +124,7 @@ function _geo_match_inboundaries(incoming,data)
             faces=Set{NTuple{4,Int32}}()
             for (bi,c) in get(cells,key,NTuple{2,Int}[])
                 block=incoming.blocks[bi];family=msh_family(block.msh)
+                size(block.nodes,1)>=4 || continue
                 rows=view(block.nodes,:,c)
                 if family===:tet
                     for f in ((1,2,3),(1,2,4),(1,3,4),(2,3,4))
@@ -141,7 +135,7 @@ function _geo_match_inboundaries(incoming,data)
                               (3,4,8,7),(4,1,5,8))
                         push!(faces,_geo_match_pad4(rows[k] for k in f))
                     end
-                elseif family===:prism
+                elseif family===:pri
                     for f in ((1,2,3),(4,5,6),(1,2,5,4),(2,3,6,5),(3,1,4,6))
                         push!(faces,_geo_match_pad4(rows[k] for k in f))
                     end
@@ -828,20 +822,22 @@ function _geo_match_mesh_file!(m::GeoModel,context,file,caller)
     switch_tags=_geo_mesh_switch_tags(context)
     mixed,identities=Elements._read_mixed_msh_with_identities(file;switch_tags,
         ignore_periodicity_msh2=_geo_mesh_ignore_periodicity(context))
+    # MSH2 carries old-style partition numbers separately until publication.
+    (mixed.partition_data!==nothing || !isempty(identities.element_partitions)) &&
+        throw(ArgumentError("$caller: -match on a partitioned MSH is not supported"))
     file_dimension=mixed.entity_data===nothing ? -1 :
         maximum(first,keys(mixed.entity_data.entities);init=-1)
     ghost_dimension=max(file_dimension,
         maximum(first,Model.model_entities(m);init=-1))
     incoming=_geo_import_actual_mesh(mixed,identities,caller;ghost_dimension)
-    incoming.partition_data!==nothing && throw(ArgumentError(
-        "$caller: -match on a partitioned MSH is not supported"))
     if !(scale==1.0)
         entities=Dict{Tuple{Int,Int},Elements.MixedEntity}()
+        # Scaling preserves coordinate axes. A negative factor exchanges the
+        # lower and upper bound on each axis.
+        indices=scale<0 ? (4,5,6,1,2,3) : (1,2,3,4,5,6)
         for (key,e) in incoming.entity_data.entities
-            lo=Tuple(sort!(Float64[e.bbox[i]*scale for i in 1:3]))[[1,2,3]]
-            hi=Tuple(sort!(Float64[e.bbox[i+3]*scale for i in 1:3]))[[1,2,3]]
-            entities[key]=Elements._native_mixed_entity(e.dim,e.tag,
-                (lo[1],lo[2],lo[3],hi[1],hi[2],hi[3]);
+            bounds=ntuple(i->e.bbox[indices[i]]*scale,6)
+            entities[key]=Elements._native_mixed_entity(e.dim,e.tag,bounds;
                 physical_tags=e.physical_tags,boundaries=e.boundaries,
                 embedded_curves=e.embedded_curves,partitions=e.partitions,
                 parent=e.parent)
