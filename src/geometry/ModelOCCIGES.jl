@@ -305,7 +305,8 @@ function _occ_iges_curve_geom!(ctx::_OCCIgesCtx,de::Int)
         # V0/V1 follow the control block, before the unit normal.
         n=length(nc.controls);nknots=length(nc.knots)
         i=8+nknots+n+3n
-        lo,hi=nc.knots[1],nc.knots[end]
+        # the curve's domain, also for an unclamped knot vector
+        lo,hi=nc.knots[nc.degree+1],nc.knots[end-nc.degree]
         v0=length(rec)>=i+1 ? rec[i] : lo
         v1=length(rec)>=i+1 ? rec[i+1] : hi
         (isfinite(v0) && isfinite(v1)) || throw(ArgumentError(

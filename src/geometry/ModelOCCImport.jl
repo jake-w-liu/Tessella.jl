@@ -270,7 +270,9 @@ function _occ_import_step_edge!(m,d,st,entities,eref,curvekinds,caller)
             "LINE/CIRCLE/ELLIPSE/B_SPLINE curves import currently"))
         sense || (nc=_occ_import_reverse_nurbs(nc))
         cv=_ModelOCCNURBSCurve(:bspline,nc)
-        lo,hi=nc.knots[1],nc.knots[end]
+        # The curve's domain is [u_(p+1), u_(m-p)]: an unclamped (closed or
+        # periodic) knot vector extends past it on both sides.
+        lo,hi=_model_occ_curve_bounds(cv)
         if closed
             t0,t1=lo,hi
         else
@@ -711,10 +713,14 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
         haskey(base_pc,eid) && continue
         eg=kernel.shapes[eid].geometry.geometry
         eg.occ===:degenerate && continue
+        # On a plane the exact pcurve of a line, an agreeing conic or a
+        # B-spline (its projected poles) is known; a fitted projection
+        # of a B-spline hole put a plate's area off by 1.3e-4.
         base_pc[eid]=if fkind===:plane &&
             (eg.occ===:line ||
              (eg.occ in (:circle,:ellipse) &&
-              BRep._brep_vdot(eg.n,base_g.axis)>0.0))
+              BRep._brep_vdot(eg.n,base_g.axis)>0.0) ||
+             _model_occ_plane_nurbs_edge(eg))
             _model_occ_plane_pcurve(eg,base_g.center,base_g.X,base_g.Y)
         else
             _trim_project_pcurve(m,kernel,base_g,eid,caller)
