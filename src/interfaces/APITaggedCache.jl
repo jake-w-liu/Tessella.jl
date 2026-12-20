@@ -334,7 +334,7 @@ function _native_public_node_remap(class,new_class,geometry;primary_map,source_m
     return remap
 end
 
-function _native_dedup_node_identity_check(overlay,primary_map,class,selected,scan_cache,caller,tol)
+function _native_dedup_node_identity_check(overlay,primary_map,class,selected,scan_cache,caller,tol,pairs)
     (overlay===nothing || !scan_cache) && return nothing
     count=length(primary_map)
     identities=fill((0,Int32(0),Int32(0)),nnodes(overlay))
@@ -347,7 +347,7 @@ function _native_dedup_node_identity_check(overlay,primary_map,class,selected,sc
         identities[cells[slot,column]]=(1,a,b)
     end
     seen=_NodeCoincidences(Tuple{Int,Int32,Int32},tol)
-    for node in axes(overlay.coords,2)
+    for node in _duplicate_node_rows(class,pairs,size(overlay.coords,2))
         owner=node<=count ? (class===nothing ? nothing : class.node_entities[node]) :
             LAST_MESH_HIGH_ORDER_MIDS[][node-count]
         (selected===nothing || owner in selected) || continue

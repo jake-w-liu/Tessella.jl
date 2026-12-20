@@ -43,4 +43,36 @@ end
         end
     end
 end
+
+@testset "Explicit reversal changes the orientation of a retained face" begin
+    mesh=G.model.mesh
+    for which in (:all,:first,:second)
+        G.initialize()
+        try
+            G.option.setNumber("General.Terminal",0)
+            G.option.setNumber("Mesh.MeshOnlyEmpty",1)
+            _,face=square()
+            mesh.generate(2)
+            mesh.setReverse(2,face)
+            mesh.generate(3)
+            tags=only(mesh.getElements(2,face)[2])
+            if which===:all
+                mesh.reverse([(2,face)])
+            else
+                mesh.reverseElements([tags[which===:first ? 1 : 2]])
+            end
+            before=reshape(only(mesh.getElements(2,face)[3]),3,:)
+            mesh.generate(3)
+            after=reshape(only(mesh.getElements(2,face)[3]),3,:)
+            # Gmsh uses the first surface element to decide whether to
+            # reverse the entire face relative to its CAD normal.
+            @test after==(which===:second ? before : before[[1,3,2],:])
+            mesh.setReverse(2,face,false)
+            mesh.generate(3)
+            @test reshape(only(mesh.getElements(2,face)[3]),3,:)==after[[1,3,2],:]
+        finally
+            G.finalize()
+        end
+    end
+end
 end

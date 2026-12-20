@@ -132,4 +132,62 @@ end
     retained=get(ENV,"TESSELLA_MODEL_EXPORT_RETAIN_DIR",nothing)
     if retained===nothing;mktempdir(exercise);else;mkpath(retained);exercise(retained);end
 end
+
+@testset "STL grouping respects face names, selection and overlapping groups" begin
+    A.initialize()
+    try
+        A.model.add("sheets")
+        for z in (4,8,10)
+            A.model.add_discrete_entity(2,z)
+            nodes=10z .+ (1:3)
+            A.mesh.add_nodes(2,z,nodes,[0.,0,z,1,0,z,0,1,z])
+            A.mesh.add_elements_by_type(z,2,[z],nodes)
+        end
+        A.model.set_entity_name(2,4,"named face")
+        A.model.add_physical_group(2,[4,8];tag=9)
+        A.model.set_physical_name(2,9,"both")
+        A.model.add_physical_group(2,[4];tag=5)
+        mktempdir() do dir
+            path=joinpath(dir,"sheets.stl")
+            for save_all in (0,1), mode in (0,1,2), binary in (0,1)
+                A.option("Mesh.SaveAll",save_all)
+                A.option("Mesh.StlOneSolidPerSurface",mode)
+                A.option("Mesh.Binary",binary)
+                A.write(path)
+                # Gmsh 4.15.2 writes a separate header and count for each
+                # binary solid. The third face belongs to neither group.
+                expected=mode==2 ? [("Gmsh Physical Surface 5",[4]),("both",[4,8])] :
+                    mode==1 ? [("named face",[4]),("Gmsh Surface 8",[8])] :
+                    [("Created by Gmsh",save_all==1 ? [4,8,10] : [4,8])]
+                mode==1 && save_all==1 && push!(expected,("Gmsh Surface 10",[10]))
+                open(path) do io
+                    for (name,planes) in expected
+                        if binary==1
+                            @test rstrip(String(read(io,80)),'\0')==name
+                            @test read(io,UInt32)==length(planes)
+                            for z in planes
+                                triangle=read!(io,zeros(Float32,12))
+                                @test triangle[6:3:12]==fill(z,3)
+                                @test read(io,UInt16)==0
+                            end
+                        else
+                            @test readline(io)=="solid "*name
+                            for z in planes
+                                @test readline(io)=="facet normal 0 0 1"
+                                @test readline(io)=="  outer loop"
+                                @test all(endswith(readline(io)," $z") for _ in 1:3)
+                                @test readline(io)=="  endloop"
+                                @test readline(io)=="endfacet"
+                            end
+                            @test readline(io)=="endsolid "*name
+                        end
+                    end
+                    @test eof(io)
+                end
+            end
+        end
+    finally
+        A.finalize()
+    end
+end
 end

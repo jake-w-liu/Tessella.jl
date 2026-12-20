@@ -468,7 +468,7 @@ function _gmsh_write_vtk(path,m::MixedMesh,model_name::AbstractString)
     end
 end
 
-# ── STL (one solid, Mesh.StlOneSolidPerSurface 0) ───────────────────────────
+# ── STL ─────────────────────────────────────────────────────────────────────
 const _GW_GN=Format("%g")
 function _gw_normal(m::MixedMesh,c)
     a=_gw_vertex(m,c,1);b=_gw_vertex(m,c,2);d=_gw_vertex(m,c,3);x=m.coords
@@ -481,25 +481,23 @@ function _gw_normal(m::MixedMesh,c)
     return (n0,n1,n2)
 end
 
-function _gmsh_write_stl(path,m::MixedMesh;binary::Bool=false)
-    v=_gmsh_writer_view(m)
-    faces=[i for (i,e) in enumerate(v.entities) if e[1]==2]
-    facets=Tuple{Int32,Int32,Int}[]       # (block, column, sub-triangle)
-    for i in faces,c in v.cells[i]
-        t=_gw_type(m,c)
-        t===:tri && push!(facets,(c[1],c[2],1))
-        t===:qua && (push!(facets,(c[1],c[2],1));push!(facets,(c[1],c[2],2)))
-    end
-    _gw_open(path,"API.write") do io
-        name="Created by Gmsh"
-        if binary
-            header=zeros(UInt8,80);copyto!(header,codeunits(name));Base.write(io,header)
-            Base.write(io,UInt32(length(facets)))
-        else
-            print(io,"solid ",name,'\n')
+function _gw_stl_solid(io,v,faces,name,binary)
+    m=v.mesh
+    if binary
+        header=zeros(UInt8,80)
+        copyto!(header,1,codeunits(name),1,min(79,ncodeunits(name)))
+        Base.write(io,header)
+        facets=0
+        for i in faces,c in v.cells[i]
+            facets+=_gw_type(m,c)===:qua ? 2 : 1
         end
-        for (bi,j,sub) in facets
-            c=(bi,j);n=_gw_normal(m,c)
+        Base.write(io,UInt32(facets))
+    else
+        print(io,"solid ",name,'\n')
+    end
+    for i in faces,c in v.cells[i]
+        n=_gw_normal(m,c)
+        for sub in 1:(_gw_type(m,c)===:qua ? 2 : 1)
             corners=sub==1 ? (1,2,3) : (1,3,4)
             if binary
                 Base.write(io,Float32(n[1]),Float32(n[2]),Float32(n[3]))
@@ -518,7 +516,37 @@ function _gmsh_write_stl(path,m::MixedMesh;binary::Bool=false)
                 print(io,"  endloop\nendfacet\n")
             end
         end
-        binary || print(io,"endsolid ",name,'\n')
+    end
+    binary || print(io,"endsolid ",name,'\n')
+end
+
+function _gmsh_write_stl(path,m::MixedMesh,model;mode=0,save_all=false,binary::Bool=false)
+    v=_gmsh_writer_view(m)
+    faces=[i for (i,e) in enumerate(v.entities) if e[1]==2]
+    _gw_open(path,"API.write") do io
+        if mode==1
+            all_faces=save_all || isempty(model_physical_groups(model))
+            for i in faces
+                owner=v.entities[i]
+                all_faces || !isempty(v.physicals[i]) ||
+                    owner[2] in get(model.physical,(2,0),()) || continue
+                name=get(model.entity_names,owner,"")
+                isempty(name) && (name="Gmsh Surface $(owner[2])")
+                _gw_stl_solid(io,v,(i,),name,binary)
+            end
+        elseif mode==2
+            # A face in several groups is emitted once for each membership.
+            by_tag=Dict(v.entities[i][2]=>i for i in faces)
+            for key in model_physical_groups(model,2)
+                members=Model.model_entities_for_physical_group(model,key...)
+                indices=[by_tag[tag] for tag in members if haskey(by_tag,tag)]
+                name=get(model.physical_names,key,"")
+                isempty(name) && (name="Gmsh Physical Surface $(key[2])")
+                _gw_stl_solid(io,v,indices,name,binary)
+            end
+        else
+            _gw_stl_solid(io,v,faces,"Created by Gmsh",binary)
+        end
     end
 end
 

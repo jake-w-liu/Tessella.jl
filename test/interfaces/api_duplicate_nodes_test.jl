@@ -67,6 +67,53 @@ end
     end
 end
 
+@testset "Explicit entity order chooses representatives of overlapping boxes" begin
+    for generated in (false,true), order in ((2,3,1),(3,2,1))
+        A.initialize()
+        try
+            A.option("Mesh.Renumber",0)
+            for i in 3:-1:1
+                x=(i-1)*1.5e-8
+                A.model.add_discrete_entity(1,i)
+                A.mesh.add_nodes(1,i,[10i,10i+1],[x,0.,0.,x,1.,0.])
+                A.mesh.add_elements_by_type(i,1,[i],[10i,10i+1])
+            end
+            generated && A.mesh.generate(1)
+            selection=[(1,i) for i in order]
+            # Only the middle pair overlaps both end pairs. If it is seen
+            # first, both ends merge with it and all six tags are reported.
+            middle=first(order)==2
+            @test A.mesh.get_duplicate_nodes(selection)==
+                (middle ? [10,11,20,21,30,31] : [20,21,30,31])
+            A.mesh.remove_duplicate_nodes(selection)
+            @test sort(A.mesh.get_nodes()[1])==(middle ? [20,21] : [10,11,30,31])
+            @test A.mesh.get_element(2)[2]==(middle ? [20,21] : [30,31])
+        finally
+            A.finalize()
+        end
+    end
+end
+
+@testset "Element cleanup renumbers even when connectivity is unique" begin
+    for duplicate in (false,true),renumber in (false,true)
+        A.initialize()
+        try
+            A.option("Mesh.Renumber",Int(renumber))
+            A.model.add_discrete_entity(1,1)
+            A.mesh.add_nodes(1,1,[30,10,20],[0.,0.,0.,1.,0.,0.,2.,0.,0.])
+            A.mesh.add_elements_by_type(1,1,duplicate ? [10,2,30] : [10,30],
+                duplicate ? [30,10,10,30,10,20] : [30,10,10,20])
+            A.mesh.remove_duplicate_elements()
+            tags,nodes=A.mesh.get_elements_by_type(1)
+            @test sort(tags)==(renumber ? [1,2] : [10,30])
+            @test sort(collect.(eachcol(reshape(nodes,2,:))))==[[10,20],[30,10]]
+            @test A.mesh.get_nodes()[1]==[30,10,20]
+        finally
+            A.finalize()
+        end
+    end
+end
+
 @testset "Duplicate elements preserve 64-bit node references" begin
     A.initialize()
     try

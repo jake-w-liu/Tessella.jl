@@ -19,6 +19,32 @@ end
 
 @inline _node_xyz(coords,i)=(coords[1,i],coords[2,i],coords[3,i])
 
+# Gmsh visits an explicit selection in the caller's order. The first
+# representative matters for a chain where only the middle node overlaps
+# both ends. Within an entity the stored vertex order stays unchanged.
+_duplicate_entity_ranks(pairs)=Dict(pairs[i]=>i for i in reverse(eachindex(pairs)))
+
+function _duplicate_records(records,pairs)
+    (pairs===nothing || length(pairs)<=1) && return records
+    ranks=_duplicate_entity_ranks(pairs)
+    return sort(records;by=r->get(ranks,(r[1],r[2]),typemax(Int)),alg=Base.Sort.MergeSort)
+end
+
+function _duplicate_node_rows(class,pairs,n;classified_order=false)
+    class===nothing && return 1:n
+    owners=class.node_entities
+    if isempty(pairs)
+        return classified_order ? sortperm(owners;alg=Base.Sort.MergeSort) : (1:n)
+    end
+    length(pairs)==1 && return 1:n
+    ranks=_duplicate_entity_ranks(pairs)
+    function rank(i)
+        owner=i<=length(owners) ? owners[i] : LAST_MESH_HIGH_ORDER_MIDS[][i-length(owners)]
+        return get(ranks,owner,typemax(Int))
+    end
+    return sortperm(1:n;by=rank,alg=Base.Sort.MergeSort)
+end
+
 function _duplicate_node_tolerance(model,cached,records)
     # An unclassified cache or a discrete entity with no elements can have
     # coordinates without any geometric entity supplying a bounding box.

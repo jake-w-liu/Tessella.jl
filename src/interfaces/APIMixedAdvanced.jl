@@ -14,8 +14,7 @@ function _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller,tol)
     public_tags=class===nothing ? nothing : class.public_tags
     # Gmsh visits classified entities in dimension/tag order. Public tag order
     # does not select the survivor of two coincident sparse-tag vertices.
-    candidates=public_tags===nothing ? (1:count) :
-               sortperm(class.node_entities;alg=Base.Sort.MergeSort)
+    candidates=_duplicate_node_rows(class,pairs,count;classified_order=public_tags!==nothing)
     for node in candidates
         (scan_cache && (selected===nothing || class.node_entities[node] in selected)) || continue
         point=(cached.coords[1,node],cached.coords[2,node],cached.coords[3,node])
@@ -51,7 +50,7 @@ function _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller,tol)
     end
     isempty(records) && return _finish_duplicate_nodes!(!all(keep))
     keepers=_NodeCoincidences(UInt64,tol)
-    for node in 1:count
+    for node in candidates
         keep[node] || continue
         (scan_cache && (selected===nothing || class.node_entities[node] in selected)) || continue
         point=(cached.coords[1,remap[node]],cached.coords[2,remap[node]],cached.coords[3,remap[node]])

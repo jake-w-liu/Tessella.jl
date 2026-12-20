@@ -86,6 +86,14 @@ not extract boundary faces from volume cells. Selecting only a physical
 volume can therefore produce an STL with zero facets. Include the surface
 elements in a physical group or enable `Mesh.SaveAll` if they already exist.
 
+For `API.write`, `Mesh.StlOneSolidPerSurface` controls how STL facets are
+grouped. The default (0) writes a single solid. Value 1 writes a solid
+per selected face using its entity name. Value 2 writes a solid for each
+physical surface group, including shared faces in each group they belong
+to. This mode requires physical surface groups even with `Mesh.SaveAll`.
+Unnamed faces and groups receive labels based on their tags. Each binary
+solid has its own 80-byte header and facet count.
+
 Use MSH 4.1 to retain mesh metadata. MED and CGNS reject unreferenced nodes,
 periodic links, partitions and attached data sections. Other formats can
 discard metadata or physical names. UNV and Abaqus support

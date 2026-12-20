@@ -290,8 +290,14 @@ function _model_export_write(filename)
             # them with Mesh.SaveAll or when there is no group).
             selected=_model_export_mesh(model,LAST_MESH[],LAST_MESH_CLASS[],4.1,
                 save_all,caller)
-            if _gmsh_writer_supported(selected) && iszero(get(OPTIONS,"Mesh.StlOneSolidPerSurface",0.0))
-                _gmsh_write_stl(filename,selected;binary=!iszero(get(OPTIONS,"Mesh.Binary",0.0)))
+            mode=Int(OPTIONS["Mesh.StlOneSolidPerSurface"])
+            if _gmsh_writer_supported(selected) || (mode in (1,2) &&
+                    selected.entity_data!==nothing && all(b->haskey(_GW_RANK,msh_family(b.msh)),
+                                                           selected.blocks))
+                _gmsh_write_stl(filename,selected,model;mode,save_all,
+                    binary=!iszero(get(OPTIONS,"Mesh.Binary",0.0)))
+            elseif mode in (1,2)
+                throw(ArgumentError("$caller: grouped STL needs classified triangle or quadrangle faces"))
             else
                 target=_model_export_mesh(model,LAST_MESH[],LAST_MESH_CLASS[],4.1,
                     true,caller)

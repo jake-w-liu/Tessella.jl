@@ -342,6 +342,7 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     "Mesh.ReadGroupsOfElements"=>1.0,
     "Mesh.SaveGroupsOfElements"=>1.0,
     "Mesh.SaveGroupsOfNodes"=>0.0,
+    "Mesh.StlOneSolidPerSurface"=>0.0,
     "Mesh.MshFileVersion"=>4.1,
     "Mesh.Binary"=>0.0,
     # Multiplies serialized vertex coordinates at export (upstream passes it
@@ -1000,7 +1001,7 @@ function option(name::AbstractString, value::Real)
                         "Mesh.MeshOnlyVisible","Mesh.MaxRetries","Mesh.Renumber",
                         "Mesh.ElementOrder","Mesh.SaveAll","Geometry.OldRuledSurface",
                         "Mesh.ReadGroupsOfElements","Mesh.SaveGroupsOfElements",
-                        "Mesh.SaveGroupsOfNodes",
+                        "Mesh.SaveGroupsOfNodes","Mesh.StlOneSolidPerSurface",
                         "Mesh.Algorithm","Mesh.Algorithm3D","Mesh.SecondOrderLinear",
                         "Mesh.SubdivisionAlgorithm",
                         "Mesh.SecondOrderIncomplete","Mesh.RecombineOptimizeTopology",
@@ -7366,6 +7367,7 @@ function _reverse_mesh_native_lookup_live(dim_tags=())
         if cached isa MixedMesh
             replacement,new_class=_mixed_reverse_cache(cached,class;selected=selected)
             _replace_mesh_cache_locked!(replacement,new_class;preserve_visibility=true)
+            _record_face_reversals!(model,cached,class;selected)
             return nothing
         end
         replacement=_copy_mesh(cached)
@@ -7390,6 +7392,7 @@ function _reverse_mesh_native_lookup_live(dim_tags=())
         new_class=class===nothing ? nothing : _api_rebind_class(class,replacement)
         _replace_mesh_cache_with_overlay_locked!(replacement,new_class,caller;
             overlay,certify=false,preserve_visibility=class!==nothing && class.public_tags!==nothing)
+        _record_face_reversals!(model,cached,class;selected)
         return nothing
     end
 end
@@ -7435,8 +7438,10 @@ function _reverse_elements_native_lookup_live(element_tags)
             _,_,mixed_total=_mesh_element_offsets(cached)
             mixed_class=_cached_classification_locked(cached)
             mixed_pending=[_cache_element_index(mixed_class.public_tags,tag,mixed_total,caller) for tag in pending]
-            replacement,new_class=_mixed_reverse_cache(cached,mixed_class;tags=Set(mixed_pending))
+            tags=Set(mixed_pending)
+            replacement,new_class=_mixed_reverse_cache(cached,mixed_class;tags)
             _replace_mesh_cache_locked!(replacement,new_class;preserve_visibility=true)
+            _record_face_reversals!(model,cached,mixed_class;tags)
             return nothing
         end
         triangle_offset,tetrahedron_offset,total=_mesh_element_offsets(cached)
@@ -7463,6 +7468,7 @@ function _reverse_elements_native_lookup_live(element_tags)
         new_class=final_class===nothing ? nothing : _api_rebind_class(final_class,replacement)
         _replace_mesh_cache_with_overlay_locked!(replacement,new_class,caller;
             overlay,certify=false,preserve_visibility=final_class!==nothing && final_class.public_tags!==nothing)
+        _record_face_reversals!(model,cached,final_class;tags=Set(pending))
         return nothing
     end
 end
@@ -7475,7 +7481,7 @@ function _record_dedup_nodes!(records,pairs,keepers)
     selected=pairs===nothing ? nothing :
              Set{Tuple{Int,Int}}(pairs)
     remap=Dict{UInt64,UInt64}()
-    for (edim,etag,record) in records
+    for (edim,etag,record) in _duplicate_records(records,pairs)
         (selected===nothing || (edim,etag) in selected) || continue
         for i in eachindex(record.node_tags)
             tag=record.node_tags[i]
@@ -7543,14 +7549,15 @@ function _remove_duplicate_nodes(dim_tags=())
         count=nnodes(cached)
         replacement=collect(Int32,1:count)
         groups=_NodeCoincidences(Int32,tol)
-        for node in 1:count
+        candidates=_duplicate_node_rows(class,pairs,count)
+        for node in candidates
             (scan_cache && (selected===nothing ||
              class.node_entities[node] in selected)) || continue
             replacement[node]=_node_representative!(groups,_node_xyz(cached.coords,node),Int32(node))
         end
         keep=Bool[replacement[node]==node for node in 1:count]
         _native_dedup_node_identity_check(_high_order_overlay(cached),replacement,
-            class,selected,scan_cache,caller,tol)
+            class,selected,scan_cache,caller,tol,pairs)
         if !all(keep)
             old_to_new=Vector{Int32}(undef,count)
             index=0
@@ -7561,7 +7568,7 @@ function _remove_duplicate_nodes(dim_tags=())
             # record nodes merge onto them (dense positions cannot hold
             # caller-assigned tags, so the cache member must win).
             cache_keepers=_NodeCoincidences(UInt64,tol)
-            for node in 1:count
+            for node in candidates
                 keep[node] && (selected===nothing || class.node_entities[node] in selected) || continue
                 public=class===nothing ? nothing : class.public_tags
                 _node_representative!(cache_keepers,_node_xyz(cached.coords,node),
@@ -7627,7 +7634,7 @@ function _remove_duplicate_nodes(dim_tags=())
         # coordinates when the selection admits both.
         isempty(records) && return nothing
         cache_keepers=_NodeCoincidences(UInt64,tol)
-        for node in 1:count
+        for node in candidates
             (scan_cache && (selected===nothing ||
              class.node_entities[node] in selected)) || continue
             _node_representative!(cache_keepers,_node_xyz(cached.coords,node),
@@ -7673,6 +7680,16 @@ function _record_dedup_elements!(record,seed=nothing)
 end
 
 function _remove_duplicate_elements(dim_tags=())
+    return lock(STATE_LOCK) do
+        _deduplicate_entity_elements(dim_tags)
+        # GModel::removeDuplicateMeshElements renumbers after the scan,
+        # including when every element already had unique connectivity.
+        iszero(OPTIONS["Mesh.Renumber"]) || _renumber_elements()
+        return nothing
+    end
+end
+
+function _deduplicate_entity_elements(dim_tags)
     caller="API.mesh.remove_duplicate_elements"
     return lock(STATE_LOCK) do
         model=_model_locked()
@@ -7803,8 +7820,8 @@ function _get_duplicate_nodes(dim_tags=())
             overlay=_high_order_overlay(cached)
             query_mesh=overlay===nothing ? cached : overlay
             public=_mesh_public_tags(cached)
-            candidates=cached isa MixedMesh && public!==nothing ?
-                sortperm(class.node_entities;alg=Base.Sort.MergeSort) : axes(query_mesh.coords,2)
+            candidates=_duplicate_node_rows(class,pairs,size(query_mesh.coords,2);
+                classified_order=cached isa MixedMesh && public!==nothing)
             for node in candidates
                 owner=node<=nnodes(cached) ? (class===nothing ? nothing : class.node_entities[node]) :
                     LAST_MESH_HIGH_ORDER_MIDS[][node-nnodes(cached)]
@@ -7813,7 +7830,7 @@ function _get_duplicate_nodes(dim_tags=())
                 visit(_node_xyz(query_mesh.coords,node),_cache_node_tag(public,node))
             end
         end
-        for (edim,etag,record) in records
+        for (edim,etag,record) in _duplicate_records(records,pairs)
             (selected_records===nothing || (edim,etag) in selected_records) ||
                 continue
             for i in eachindex(record.node_tags)
@@ -12864,8 +12881,8 @@ get_duplicate_nodes(dim_tags=())=_get_duplicate_nodes(dim_tags)
 
 Merge coincident nodes using the tolerance of `get_duplicate_nodes`, keeping
 the first representative and remapping connectivity. An empty selection scans
-all entities. A nonempty selection merges only nodes owned by the listed
-entities. `Mesh.Renumber` controls renumbering after a merge.
+all entities. A nonempty selection visits the listed entities in the supplied
+order. `Mesh.Renumber` controls renumbering after a merge.
 """
 remove_duplicate_nodes(dim_tags=())=_remove_duplicate_nodes(dim_tags)
 
@@ -12875,8 +12892,8 @@ remove_duplicate_nodes(dim_tags=())=_remove_duplicate_nodes(dim_tags)
 Drop cells whose sorted connectivity repeats an earlier cell owned by the same
 entity, matching Gmsh 4.15.2's `removeDuplicateElements`. An empty selection
 scans every block; a nonempty selection scans only cells classified on the
-listed entities. Requires the classification snapshot built by
-[`generate`](@ref).
+listed entities. When `Mesh.Renumber` is enabled, all element tags are
+renumbered even if there are no duplicates. Node tags are unchanged.
 """
 remove_duplicate_elements(dim_tags=())=_remove_duplicate_elements(dim_tags)
 

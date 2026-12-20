@@ -538,6 +538,28 @@ function _dim01_fully_discrete(m,entity)
     return true
 end
 
+# Changing the current mesh via reverse / reverseElements is independent
+# of setting a meshing constraint. On regeneration the orientation of the
+# leading surface element determines whether the whole face must flip.
+function _record_face_reversals!(m,mesh,class;selected=nothing,tags=nothing)
+    class===nothing && return nothing
+    seen=Set{Int}()
+    applied=m.meshing.applied_surface_reverse
+    for (_,dim,offset,_,owners) in _cache_catalog(mesh,class)
+        dim==2 || continue
+        for (j,owner) in enumerate(owners)
+            tag=Int(owner)
+            tag in seen && continue
+            push!(seen,tag)
+            selected===nothing || (2,owner) in selected || continue
+            tags===nothing || offset+j in tags || continue
+            (haskey(m.periodic,(2,tag)) || _dim01_fully_discrete(m,(2,tag))) && continue
+            tag in applied ? delete!(applied,tag) : push!(applied,tag)
+        end
+    end
+    return nothing
+end
+
 # Gmsh applies the Curve constraint to the current connectivity on every
 # generate call, after the higher-dimensional producers have read it.
 # CAD faces, in contrast, are oriented relative to the surface normal.
