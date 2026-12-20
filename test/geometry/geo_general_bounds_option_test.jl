@@ -102,3 +102,38 @@ end
         Tessella.API.finalize()
     end
 end
+
+# The unit square of the CLI/IO audit with Mesh.MeshSizeMax = 0.3: Gmsh 4.15.2
+# meshes it with 30 nodes and 42 triangles, and with `Geometry.ScalingFactor
+# = 2;` (the option `gmsh -scale 2` sets) with 75 nodes and 120 triangles on
+# [0,2]^2, the Point sizes 0.5 having become 1.0 under the 0.3 cap.
+@testset "geo Geometry.ScalingFactor meshes the scaled square like Gmsh" begin
+    square="""
+        Point(1) = {0, 0, 0, 0.5}; Point(2) = {1, 0, 0, 0.5};
+        Point(3) = {1, 1, 0, 0.5}; Point(4) = {0, 1, 0, 0.5};
+        Line(1) = {1, 2}; Line(2) = {2, 3}; Line(3) = {3, 4}; Line(4) = {4, 1};
+        Curve Loop(1) = {1, 2, 3, 4};
+        Plane Surface(1) = {1};
+        Mesh.MeshSizeMax = 0.3;
+        """
+    A=Tessella.API
+    dir=mktempdir()
+    for (prefix,nodes,triangles,extent) in (("",30,42,1.0),
+                                            ("Geometry.ScalingFactor = 2;\n",75,120,2.0))
+        path=joinpath(dir,"square.geo")
+        write(path,prefix*square)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.open(path)
+            A.mesh.generate(2)
+            tags,coordinates,_=A.mesh.get_nodes()
+            _,_,cells=A.mesh.get_elements(2)
+            @test length(tags)==nodes
+            @test length(cells[1])÷3==triangles
+            @test maximum(coordinates[1:3:end])==extent
+        finally
+            A.finalize()
+        end
+    end
+end
