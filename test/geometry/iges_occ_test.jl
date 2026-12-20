@@ -106,14 +106,17 @@ end
     @test bb[4]≈500.0 atol=1e-9
     @test bb[2]≈-2500.0 atol=1e-9
     @test bb[5]≈2500.0 atol=1e-9
-    # 122 arc generatrix → quarter-cylinder tensor extrusion.
+    # 122 quarter-arc directrix swept from its start (1,3,0) to L=(0,0,2):
+    # Gmsh 4.15.2 box [-1000,0,0,1000,4000,2000], area 5133272.390934
+    # (the integral of sqrt(4+(3sin t+cos t)^2) over [0,pi/2], in mm^2).
     bb=model_bounding_box(m,2,2)
-    @test bb[2]≈3000.0 atol=1e-6
-    @test bb[6]≈2000.0 atol=1e-6
-    # 122 line generatrix → swept strip face.
+    @test collect(bb)≈[-1000.0,0.0,0.0,1000.0,4000.0,2000.0] atol=1e-6
+    @test Tessella.Model._model_occ_get_mass(m,2,2)≈5133272.390933933 rtol=1e-9
+    # 122 line directrix (3,3,0)-(5,3,0) swept to L=(0,0,1.5): a planar
+    # strip |(2,0,0)x(-3,-3,1.5)| = sqrt(45) m^2 (Gmsh 6708203.932499).
     bb=model_bounding_box(m,2,3)
-    @test bb[1]≈3000.0 atol=1e-6
-    @test bb[4]≈5000.0 atol=1e-6
+    @test collect(bb)≈[0.0,0.0,0.0,5000.0,3000.0,1500.0] atol=1e-6
+    @test Tessella.Model._model_occ_get_mass(m,2,3)≈sqrt(45)*1e6 rtol=1e-12
 end
 
 @testset "IGES standalone curves and points" begin
@@ -212,6 +215,54 @@ end
         @test err isa ArgumentError
         @test m.occ_kernel==k0
     end
+end
+
+@testset "IGES 120/122 apply their own transform; 122 L ends the generatrix" begin
+    mass(m,dt)=Tessella.Model._model_occ_get_mass(m,dt...)
+    # Gmsh 4.15.2 writes occ.addCone(0,0,0, 0,0,3, 1,0.25) with a 120
+    # lateral surface under diag(1,-1,-1): the stored axis and generatrix
+    # map onto z in [0,3]. Ignoring the matrix measured 22.816 instead of
+    # pi*(1+0.25)*sqrt(9+0.75^2) (Gmsh 12.1435484).
+    m,roots=_iges_import("iges_gmsh_cone.igs")
+    @test first.(roots)==[2,2,2]
+    @test mass(m,roots[1])≈pi*1.25*sqrt(9.5625) rtol=1e-9
+    @test mass(m,roots[2])≈pi*0.25^2 rtol=1e-9
+    @test mass(m,roots[3])≈pi rtol=1e-9
+    bb=model_bounding_box(m,roots[1]...)
+    @test bb[3]≈0.0 atol=1e-9
+    @test bb[6]≈3.0 atol=1e-9
+    # IGES 5.3 section 4.19: the generatrix runs from the directrix start
+    # to L=(LX,LY,LZ). Reading L as a displacement gave 4.472, 5.607,
+    # 6.675 and 0.0 (Gmsh 4.0, 4.712389, 6.5496079, 6.5365765). The spline
+    # strips are twice their directrix length (1024-point Gauss rule).
+    for (name,area,box) in (
+            ("iges_tabulated_line.igs",4.0,[1.,1.,0.,3.,1.,2.]),
+            ("iges_tabulated_arc.igs",1.5pi,[1.,1.,0.,2.,2.,3.]),
+            ("iges_tabulated_spline.igs",6.549607918863766,nothing),
+            ("iges_gmsh_extruded_spline.igs",6.53657647934894,nothing),
+            # 122 and 120 under their own DE-7 translation: z+5 and x+10.
+            ("iges_tabulated_transform.igs",4.0,[0.,0.,5.,2.,0.,7.]),
+            ("iges_revolution_transform.igs",1.5pi*sqrt(2),[8.,0.,0.,12.,2.,1.]),
+            # A 270-degree arc generatrix (bare tensor roots): its sweep was
+            # wrapped to 180 degrees (6.659 and 14.804; Gmsh 9.424778 and
+            # 20.6358136, Pappus (9pi/2-1)*pi/2).
+            ("iges_tabulated_arc270.igs",3pi,[-1.,-1.,0.,1.,1.,2.]),
+            ("iges_revolution_arc270.igs",(9pi/2-1)*pi/2,[0.,-1.,-4.,4.,1.,0.]))
+        m,roots=_iges_import(name)
+        face=only(dt for dt in roots if first(dt)==2)
+        @test mass(m,face)≈area rtol=1e-9
+        bb=model_bounding_box(m,face...)
+        box===nothing || @test collect(bb)≈box atol=1e-6
+        # every strip spans the generatrix in z
+        name in ("iges_tabulated_spline.igs","iges_gmsh_extruded_spline.igs") &&
+            @test [bb[3],bb[6]]≈[0.0,2.0] atol=1e-6
+    end
+    # A directrix B-spline restricted to V0=0.25, V1=0.75 sweeps only that
+    # part (Gmsh 3.2197099; twice the arc length over [0.25,0.75]).
+    m,roots=_iges_import("iges_tabulated_spline_range.igs")
+    @test mass(m,roots[1])≈3.219709880967226 rtol=1e-9
+    bb=model_bounding_box(m,roots[1]...)
+    @test [bb[1],bb[3],bb[4],bb[6]]≈[1.75,0.0,3.25,2.0] atol=1e-6
 end
 
 @testset "IGES unsupported-entity blockers" begin

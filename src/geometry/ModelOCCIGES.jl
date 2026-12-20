@@ -255,6 +255,65 @@ function _occ_iges_arc_nurbs(C,X,n,r::Float64,ta::Float64,tb::Float64)
     return NURBS.NURBSCurve(2,knots,controls,weights)
 end
 
+# A 126 record → (curve under its DE-7 transform, V0, V1). V0/V1 follow
+# the control block, before the unit normal; they default to the curve's
+# domain [u_(p+1), u_(m-p)], also for an unclamped knot vector.
+function _occ_iges_bspline126(ctx::_OCCIgesCtx,de::Int)
+    caller=ctx.caller
+    push!(ctx.referenced,de)
+    rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
+    nc=BRep._iges_nurbs_curve(rec)
+    nc===nothing && throw(ArgumentError(
+        "$caller: IGES entity #$de is not a rational B-spline curve"))
+    xf=_occ_iges_xf(ctx,de)
+    if xf!==nothing
+        controls=NTuple{3,Float64}[
+            BRep._iges_xf_apply(xf,p,true) for p in nc.controls]
+        nc=NURBS.NURBSCurve(nc.degree,nc.knots,controls,nc.weights)
+    end
+    n=length(nc.controls);nknots=length(nc.knots)
+    i=8+nknots+n+3n
+    lo,hi=nc.knots[nc.degree+1],nc.knots[end-nc.degree]
+    v0=length(rec)>=i+1 ? rec[i] : lo
+    v1=length(rec)>=i+1 ? rec[i+1] : hi
+    (isfinite(v0) && isfinite(v1)) || throw(ArgumentError(
+        "$caller: IGES B-spline curve #$de has a non-finite range"))
+    v0=clamp(v0,lo,hi);v1=clamp(v1,lo,hi)
+    v1>v0 || throw(ArgumentError(
+        "$caller: IGES B-spline curve #$de has an empty range"))
+    return nc,v0,v1
+end
+
+# A rigid DE-7 transform applied to a tensor surface's control net (exact:
+# rational B-splines are affine invariant).
+function _occ_iges_xf_surface(xf,ns::NURBS.NURBSSurface)
+    xf===nothing && return ns
+    controls=Matrix{NTuple{3,Float64}}(undef,size(ns.controls))
+    for idx in eachindex(ns.controls)
+        controls[idx]=BRep._iges_xf_apply(xf,ns.controls[idx],true)
+    end
+    return NURBS.NURBSSurface(ns.degree_u,ns.degree_v,ns.knots_u,ns.knots_v,
+                              controls,ns.weights)
+end
+
+# The start point of a directrix/generatrix curve, under its own DE-7
+# transform: a line's first point, an arc's start, a B-spline at V0.
+function _occ_iges_curve_start(ctx::_OCCIgesCtx,de::Int)
+    t=get(ctx.types,de,0);caller=ctx.caller
+    t==110 && return first(_occ_iges_line_ends(ctx,de))
+    if t==100
+        rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
+        length(rec)>=8 || throw(ArgumentError(
+            "$caller: IGES arc #$de is truncated"))
+        return _occ_iges_pt(ctx,de,(rec[5],rec[6],rec[2]))
+    elseif t==126
+        nc,v0,_=_occ_iges_bspline126(ctx,de)
+        return NURBS.nurbs_eval(nc,v0)
+    end
+    throw(ArgumentError(
+        "$caller: IGES generatrix entity #$de has unsupported type $t"))
+end
+
 # Simple curve de → (geometry entity id, transformed stored endpoints).
 # 102 expands at the edge layer so it is rejected here.
 function _occ_iges_curve_geom!(ctx::_OCCIgesCtx,de::Int)
@@ -295,25 +354,7 @@ function _occ_iges_curve_geom!(ctx::_OCCIgesCtx,de::Int)
         ent=_occ_iges_ent!(ctx,"CIRCLE",("",(:ref,plc),r))
         ends=(S,E)
     elseif t==126
-        nc=BRep._iges_nurbs_curve(rec)
-        xf=_occ_iges_xf(ctx,de)
-        if xf!==nothing
-            controls=NTuple{3,Float64}[
-                BRep._iges_xf_apply(xf,p,true) for p in nc.controls]
-            nc=NURBS.NURBSCurve(nc.degree,nc.knots,controls,nc.weights)
-        end
-        # V0/V1 follow the control block, before the unit normal.
-        n=length(nc.controls);nknots=length(nc.knots)
-        i=8+nknots+n+3n
-        # the curve's domain, also for an unclamped knot vector
-        lo,hi=nc.knots[nc.degree+1],nc.knots[end-nc.degree]
-        v0=length(rec)>=i+1 ? rec[i] : lo
-        v1=length(rec)>=i+1 ? rec[i+1] : hi
-        (isfinite(v0) && isfinite(v1)) || throw(ArgumentError(
-            "$caller: IGES B-spline curve #$de has a non-finite range"))
-        v0=clamp(v0,lo,hi);v1=clamp(v1,lo,hi)
-        v1>v0 || throw(ArgumentError(
-            "$caller: IGES B-spline curve #$de has an empty range"))
+        nc,v0,v1=_occ_iges_bspline126(ctx,de)
         ends=(NURBS.nurbs_eval(nc,v0),NURBS.nurbs_eval(nc,v1))
         id=_occ_iges_bspline_curve_ent!(ctx,nc)
         ctx.geom[de]=id;ctx.geom_ends[de]=ends
@@ -326,32 +367,40 @@ function _occ_iges_curve_geom!(ctx::_OCCIgesCtx,de::Int)
     return ent.id,ends
 end
 
-# A generatrix de → NURBSCurve for the 120/122 tensor fallback.
+# The part of a NURBS curve over [a,b] ⊆ its domain as a clamped curve:
+# Boehm insertion brings both ends to multiplicity p, after which the
+# poles between them span exactly [a,b] (the same locus and parameter).
+function _occ_iges_nurbs_segment(nc::NURBS.NURBSCurve,a::Float64,b::Float64)
+    p=nc.degree
+    c=nc
+    for u in (a,b),_ in count(==(u),c.knots)+1:p
+        c=_loft_nc_insert(c,u)
+    end
+    U=c.knots
+    e=findlast(==(a),U);s2=findfirst(==(b),U)
+    first_pole,last_pole=e-p,s2-1
+    (first_pole==1 && last_pole==length(c.controls) &&
+     e==p+1 && s2==length(U)-p) && return c
+    knots=Float64[fill(a,p+1);U[e+1:s2-1];fill(b,p+1)]
+    return NURBS.NURBSCurve(p,knots,c.controls[first_pole:last_pole],
+                            c.weights[first_pole:last_pole])
+end
+
+# A generatrix de → NURBSCurve for the 120/122 tensor fallback, under the
+# curve's own DE-7 transform and over its IGES range (a B-spline's
+# [V0,V1], an arc from its start counterclockwise to its end).
 function _occ_iges_generatrix_nurbs(ctx::_OCCIgesCtx,de::Int)
     t=get(ctx.types,de,0);caller=ctx.caller
-    if t==110 || t==126
-        t==126 || begin
-            rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
-            length(rec)>=7 || throw(ArgumentError(
-                "$caller: IGES line #$de is truncated"))
-            push!(ctx.referenced,de)
-            p1=_occ_iges_pt(ctx,de,(rec[2],rec[3],rec[4]))
-            p2=_occ_iges_pt(ctx,de,(rec[5],rec[6],rec[7]))
-            d=BRep._brep_vsub(p2,p1)
-            len=sqrt(BRep._brep_vdot(d,d))
-            len>0 || throw(ArgumentError(
-                "$caller: IGES line #$de has zero length"))
-            return NURBS.NURBSCurve(1,[0.0,0.0,len,len],
-                [p1,p2],[1.0,1.0])
-        end
-        rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
-        push!(ctx.referenced,de)
-        nc=BRep._iges_nurbs_curve(rec)
-        xf=_occ_iges_xf(ctx,de)
-        xf===nothing && return nc
-        controls=NTuple{3,Float64}[
-            BRep._iges_xf_apply(xf,p,true) for p in nc.controls]
-        return NURBS.NURBSCurve(nc.degree,nc.knots,controls,nc.weights)
+    if t==110
+        p1,p2=_occ_iges_line_ends(ctx,de)
+        d=BRep._brep_vsub(p2,p1)
+        len=sqrt(BRep._brep_vdot(d,d))
+        len>0 || throw(ArgumentError(
+            "$caller: IGES line #$de has zero length"))
+        return NURBS.NURBSCurve(1,[0.0,0.0,len,len],[p1,p2],[1.0,1.0])
+    elseif t==126
+        nc,v0,v1=_occ_iges_bspline126(ctx,de)
+        return _occ_iges_nurbs_segment(nc,v0,v1)
     elseif t==100
         rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
         length(rec)>=8 || throw(ArgumentError(
@@ -371,10 +420,11 @@ function _occ_iges_generatrix_nurbs(ctx::_OCCIgesCtx,de::Int)
         re=BRep._brep_vsub(E,C)
         closed=sqrt(BRep._brep_vdot(BRep._brep_vsub(E,S),
                     BRep._brep_vsub(E,S)))<=1e-9*max(1.0,r)
-        ta=0.0
-        tb=atan(BRep._brep_vdot(re,Y),BRep._brep_vdot(re,X))
-        tb<=ta && (tb+= closed ? 2π : 2π-mod(ta-tb,2π))
-        return _occ_iges_arc_nurbs(C,X,n,r,ta,tb)
+        # Counterclockwise from S (angle 0) to E: atan2 lies in (-pi,pi],
+        # so a sweep beyond pi wraps once (it was shortened to 2pi+2tb).
+        tb=closed ? 2π : atan(BRep._brep_vdot(re,Y),BRep._brep_vdot(re,X))
+        tb<=0 && (tb+=2π)
+        return _occ_iges_arc_nurbs(C,X,n,r,0.0,tb)
     end
     throw(ArgumentError(
         "$caller: IGES generatrix entity #$de has unsupported type $t"))
@@ -445,6 +495,16 @@ end
 function _occ_iges_plane_ent!(ctx::_OCCIgesCtx,loc,axis,x)
     plc=_occ_iges_plc!(ctx,loc,axis,x)
     return _occ_iges_ent!(ctx,"PLANE",("",(:ref,plc))).id
+end
+
+# A placement (location, axis, reference direction) given in an entity's
+# definition space, mapped to model space by its rigid DE-7 transform.
+function _occ_iges_xf_plc!(ctx::_OCCIgesCtx,xf,loc,axis,x)
+    xf===nothing && return _occ_iges_plc!(ctx,loc,axis,x)
+    caller=ctx.caller
+    n=BRep._brep_vunit(BRep._iges_xf_apply(xf,axis,false),caller)
+    return _occ_iges_plc!(ctx,BRep._iges_xf_apply(xf,loc,true),n,
+        BRep._brep_ortho(BRep._iges_xf_apply(xf,x,false),n,caller))
 end
 
 # Point (116) / direction (123) readers — each record's own DE
@@ -518,11 +578,8 @@ function _occ_iges_surface_ent!(ctx::_OCCIgesCtx,de::Int;
                 BRep._iges_param_int(rec,4,caller,
                     "plane surface reference direction")),n,caller) :
             BRep._brep_default_x(n,caller)
-        xf=_occ_iges_xf(ctx,de)
-        loc=BRep._iges_xf_apply(xf,loc,true)
-        n=BRep._brep_vunit(BRep._iges_xf_apply(xf,n,false),caller)
-        x=BRep._brep_ortho(BRep._iges_xf_apply(xf,x,false),n,caller)
-        id=_occ_iges_plane_ent!(ctx,loc,n,x)
+        id=_occ_iges_ent!(ctx,"PLANE",
+            ("",(:ref,_occ_iges_xf_plc!(ctx,_occ_iges_xf(ctx,de),loc,n,x)))).id
     elseif t==198
         length(rec)>=5 || throw(ArgumentError(
             "$caller: IGES toroidal surface #$de is truncated"))
@@ -540,11 +597,7 @@ function _occ_iges_surface_ent!(ctx::_OCCIgesCtx,de::Int;
                 BRep._iges_param_int(rec,6,caller,
                     "torus reference direction")),n,caller) :
             BRep._brep_default_x(n,caller)
-        xf=_occ_iges_xf(ctx,de)
-        C=BRep._iges_xf_apply(xf,C,true)
-        n=BRep._brep_vunit(BRep._iges_xf_apply(xf,n,false),caller)
-        x=BRep._brep_ortho(BRep._iges_xf_apply(xf,x,false),n,caller)
-        plc=_occ_iges_plc!(ctx,C,n,x)
+        plc=_occ_iges_xf_plc!(ctx,_occ_iges_xf(ctx,de),C,n,x)
         id=_occ_iges_ent!(ctx,"TOROIDAL_SURFACE",
             ("",(:ref,plc),R,r)).id
     elseif t==120
@@ -552,18 +605,8 @@ function _occ_iges_surface_ent!(ctx::_OCCIgesCtx,de::Int;
     elseif t==122
         id=_occ_iges_surf122!(ctx,de,rec;bounded_root=bounded_root)
     elseif t==128
-        ns=BRep._iges_nurbs_surface(rec)
-        xf=_occ_iges_xf(ctx,de)
-        if xf!==nothing
-            controls=Matrix{NTuple{3,Float64}}(undef,
-                size(ns.controls,1),size(ns.controls,2))
-            for idx in eachindex(ns.controls)
-                controls[idx]=BRep._iges_xf_apply(xf,
-                    ns.controls[idx],true)
-            end
-            ns=NURBS.NURBSSurface(ns.degree_u,ns.degree_v,
-                ns.knots_u,ns.knots_v,controls,ns.weights)
-        end
+        ns=_occ_iges_xf_surface(_occ_iges_xf(ctx,de),
+            BRep._iges_nurbs_surface(rec))
         id=_occ_iges_bspline_surf_ent!(ctx,ns)
     else
         throw(ArgumentError(
@@ -582,6 +625,11 @@ end
 # the analytic record only when it is closed in both directions (a
 # torus); every other generatrix takes the tensor revolve whose
 # natural domain is the (sweep × generatrix) box.
+#
+# The axis and generatrix are read in the 120's definition space (each
+# under its own DE-7 transform); the 120's own transform then maps the
+# surface to model space, as OpenCASCADE moves the revolved face by it
+# (a Gmsh-written cone lies under diag(1,-1,-1)).
 function _occ_iges_surf120!(ctx::_OCCIgesCtx,de::Int,rec;
                             bounded_root::Bool=false)
     caller=ctx.caller
@@ -592,6 +640,7 @@ function _occ_iges_surf120!(ctx::_OCCIgesCtx,de::Int,rec;
     sa,ea=rec[4],rec[5]
     (isfinite(sa) && isfinite(ea) && ea>sa) || throw(ArgumentError(
         "$caller: surface of revolution #$de has an invalid sweep"))
+    xf=_occ_iges_xf(ctx,de)
     p1,p2=_occ_iges_line_ends(ctx,lde)
     axis=BRep._brep_vunit(BRep._brep_vsub(p2,p1),caller)
     A0=p1
@@ -619,7 +668,7 @@ function _occ_iges_surf120!(ctx::_OCCIgesCtx,de::Int,rec;
             loc=(A0[1]+axis[1]*axial,A0[2]+axis[2]*axial,
                  A0[3]+axis[3]*axial)
             X=BRep._brep_vunit(rad,caller)
-            plc=_occ_iges_plc!(ctx,loc,axis,X)
+            plc=_occ_iges_xf_plc!(ctx,xf,loc,axis,X)
             return _occ_iges_ent!(ctx,"CYLINDRICAL_SURFACE",
                 ("",(:ref,plc),rho)).id
         end
@@ -643,7 +692,7 @@ function _occ_iges_surf120!(ctx::_OCCIgesCtx,de::Int,rec;
                     ((g1[1]+g2[1])/2,(g1[2]+g2[2])/2,(g1[3]+g2[3])/2),
                     apex)
                 X=BRep._brep_ortho(mid,ax,caller)
-                plc=_occ_iges_plc!(ctx,apex,ax,X)
+                plc=_occ_iges_xf_plc!(ctx,xf,apex,ax,X)
                 return _occ_iges_ent!(ctx,"CONICAL_SURFACE",
                     ("",(:ref,plc),0.0,alpha)).id
             end
@@ -680,7 +729,7 @@ function _occ_iges_surf120!(ctx::_OCCIgesCtx,de::Int,rec;
                 center=(A0[1]+axis[1]*axial,A0[2]+axis[2]*axial,
                         A0[3]+axis[3]*axial)
                 X=BRep._brep_vunit(radial,caller)
-                plc=_occ_iges_plc!(ctx,center,axis,X)
+                plc=_occ_iges_xf_plc!(ctx,xf,center,axis,X)
                 return _occ_iges_ent!(ctx,"TOROIDAL_SURFACE",
                     ("",(:ref,plc),R,rl)).id
             end
@@ -688,7 +737,7 @@ function _occ_iges_surf120!(ctx::_OCCIgesCtx,de::Int,rec;
     end
     gen=_occ_iges_generatrix_nurbs(ctx,gde)
     ns=_occ_iges_revolve_surface(gen,A0,axis,sa,ea,caller)
-    return _occ_iges_bspline_surf_ent!(ctx,ns)
+    return _occ_iges_bspline_surf_ent!(ctx,_occ_iges_xf_surface(xf,ns))
 end
 
 # Type 122 tabulated cylinder: a line generatrix gives a plane strip,
@@ -696,6 +745,11 @@ end
 # else is the exact NURBS extrusion of the generatrix. A bare root
 # always binds the extruded tensor — its natural domain is bounded
 # where the analytic plane/cylinder records are not.
+#
+# IGES 5.3 §4.19: the generatrix runs from the directrix's start point to
+# L=(LX,LY,LZ), both in the 122's definition space (the directrix under
+# its own DE-7 transform); the 122's own transform then maps the surface
+# to model space. L read as the displacement itself tilted every strip.
 function _occ_iges_surf122!(ctx::_OCCIgesCtx,de::Int,rec;
                             bounded_root::Bool=false)
     caller=ctx.caller
@@ -703,12 +757,15 @@ function _occ_iges_surf122!(ctx::_OCCIgesCtx,de::Int,rec;
         "$caller: tabulated cylinder #$de is truncated"))
     gde=BRep._iges_param_int(rec,2,caller,
         "tabulated cylinder generatrix")
-    disp=(rec[3],rec[4],rec[5])
-    all(isfinite,disp) || throw(ArgumentError(
-        "$caller: tabulated cylinder #$de has a non-finite direction"))
+    L=(rec[3],rec[4],rec[5])
+    all(isfinite,L) || throw(ArgumentError(
+        "$caller: tabulated cylinder #$de has a non-finite generatrix " *
+        "end point"))
+    xf=_occ_iges_xf(ctx,de)
+    disp=BRep._brep_vsub(L,_occ_iges_curve_start(ctx,gde))
     dlen=sqrt(BRep._brep_vdot(disp,disp))
-    dlen>0 || throw(ArgumentError(
-        "$caller: tabulated cylinder #$de has a zero direction"))
+    (isfinite(dlen) && dlen>0) || throw(ArgumentError(
+        "$caller: tabulated cylinder #$de has a zero-length generatrix"))
     dhat=(disp[1]/dlen,disp[2]/dlen,disp[3]/dlen)
     gt=get(ctx.types,gde,0)
     tol=1e-9
@@ -726,7 +783,8 @@ function _occ_iges_surf122!(ctx::_OCCIgesCtx,de::Int,rec;
             "$caller: tabulated cylinder #$de sweeps along its own " *
             "generatrix — degenerate surface"))
         n=(n[1]/nn,n[2]/nn,n[3]/nn)
-        return _occ_iges_plane_ent!(ctx,g1,n,ghat)
+        return _occ_iges_ent!(ctx,"PLANE",
+            ("",(:ref,_occ_iges_xf_plc!(ctx,xf,g1,n,ghat)))).id
     elseif !bounded_root && gt==100
         grec=BRep._iges_rec(ctx.params,ctx.bad,gde,caller)
         length(grec)>=8 || throw(ArgumentError(
@@ -742,14 +800,14 @@ function _occ_iges_surf122!(ctx::_OCCIgesCtx,de::Int,rec;
             sgn=BRep._brep_vdot(dhat,an)>0 ? 1.0 : -1.0
             ax=(sgn*dhat[1],sgn*dhat[2],sgn*dhat[3])
             X=BRep._brep_vunit(rad,caller)
-            plc=_occ_iges_plc!(ctx,C,ax,X)
+            plc=_occ_iges_xf_plc!(ctx,xf,C,ax,X)
             return _occ_iges_ent!(ctx,"CYLINDRICAL_SURFACE",
                 ("",(:ref,plc),rl)).id
         end
     end
     gen=_occ_iges_generatrix_nurbs(ctx,gde)
     ns=_occ_iges_extrude_surface(gen,disp)
-    return _occ_iges_bspline_surf_ent!(ctx,ns)
+    return _occ_iges_bspline_surf_ent!(ctx,_occ_iges_xf_surface(xf,ns))
 end
 
 # ── edges and boundary loops ──────────────────────────────────────────
