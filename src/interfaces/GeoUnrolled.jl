@@ -132,8 +132,10 @@ function write_geo_unrolled(io::IO,m::GeoModel)
         end
         println(io,"Volume($tag) = {$(join(m.volumes[tag],", "))};")
         corners=get(m.meshing.transfinite_volumes,tag,nothing)
-        corners===nothing || isempty(corners) ||
-            println(io,"Transfinite Volume {$tag} = {$(join(corners,","))};")
+        # `GRegion::writeGEO` writes a transfinite volume without corners too.
+        corners===nothing || println(io,isempty(corners) ?
+            "Transfinite Volume {$tag};" :
+            "Transfinite Volume {$tag} = {$(join(corners,","))};")
         for (edim,etag) in get(m.embeds,(3,tag),NTuple{2,Int}[])
             println(io,"$(edim==1 ? "Line" : _DIM_NAMES[edim+1]) {$etag} In Volume {$tag};")
         end
