@@ -3893,12 +3893,15 @@ function _geo_exec_physical_modify!(m::GeoModel,dim::Int,op::AbstractString,
             delete!(context.raw_physicals,(dim,tag))
             # `DeletePhysicalX` routes through `GModel::removePhysicalGroup`
             # with the raw tag: it erases the `(dim, tag)` name binding and
-            # strips stored entity memberships whose `abs` equals the tag.
-            # For a negative raw tag `abs(p) == tag` can never hold, so a `-=`
-            # that empties group `-4` leaves the `-4` memberships on the
-            # entities — they only disappear on the next clearing sync.
+            # strips stored memberships whose `abs` equals the tag from the
+            # entities of that dimension only (`getEntities(entities, dim)`),
+            # so a merged mesh's same-numbered group of another dimension
+            # survives. For a negative raw tag `abs(p) == tag` can never hold,
+            # so a `-=` that empties group `-4` leaves the `-4` memberships on
+            # the entities — they only disappear on the next clearing sync.
             delete!(m.physical_names,(dim,tag))
             for (ekey,pnums) in m.entity_physicals
+                ekey[1]==dim || continue
                 filter!(p->abs(p)!=tag,pnums)
             end
         end

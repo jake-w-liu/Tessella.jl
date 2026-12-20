@@ -41,4 +41,88 @@ const GX = Tessella.GeoExec
     end
 end
 
+# Physical groups of a merged mesh live on its entities, outside the raw GEO
+# groups. A `-=` that empties a raw group removes that tag only from entities
+# of the group's own dimension (`GModel::removePhysicalGroup(dim, tag)`), so
+# the merged mesh's same-numbered group of the other dimension survives.
+# Tessella stripped the tag from every dimension and lost both merged groups.
+# The expected groups are Gmsh 4.15.2's for the same scripts.
+@testset "Physical -= removes memberships of its own dimension only" begin
+    mktempdir() do dir
+        # Gmsh 4.15.2 writes this unit square (mesh size 2) with
+        # Physical Curve(1) "c1" = {1} and Physical Surface(1) "s1" = {1}.
+        write(joinpath(dir, "sq.msh"), """
+            \$MeshFormat
+            4.1 0 8
+            \$EndMeshFormat
+            \$PhysicalNames
+            2
+            1 1 "c1"
+            2 1 "s1"
+            \$EndPhysicalNames
+            \$Entities
+            4 4 1 0
+            1 0 0 0 0
+            2 1 0 0 0
+            3 1 1 0 0
+            4 0 1 0 0
+            1 0 0 0 1 0 0 1 1 2 1 -2
+            2 1 0 0 1 1 0 0 2 2 -3
+            3 0 1 0 1 1 0 0 2 3 -4
+            4 0 0 0 0 1 0 0 2 4 -1
+            1 0 0 0 1 1 0 1 1 4 1 2 3 4
+            \$EndEntities
+            \$Nodes
+            6 5 1 5
+            0 1 0 1
+            1
+            0 0 0
+            0 2 0 1
+            2
+            1 0 0
+            0 3 0 1
+            3
+            1 1 0
+            0 4 0 1
+            4
+            0 1 0
+            1 1 0 0
+            2 1 0 1
+            5
+            0.5 0.5 0
+            \$EndNodes
+            \$Elements
+            2 5 1 5
+            1 1 1 1
+            1 1 2
+            2 1 2 4
+            2 1 2 5
+            3 4 1 5
+            4 2 3 5
+            5 3 4 5
+            \$EndElements
+            """)
+        A = Tessella.API
+        function groups(body)
+            path = joinpath(dir, "strip.geo")
+            write(path, "Merge \"sq.msh\";\n" * body)
+            A.initialize()
+            try
+                A.option("General.Terminal", 0)
+                cd(() -> A.open(path), dir)
+                return Dict((d, t) => (A.model.get_physical_name(d, t),
+                        sort!(collect(Int, A.model.get_entities_for_physical_group(d, t))))
+                    for (d, t) in A.model.get_physical_groups())
+            finally
+                A.finalize()
+            end
+        end
+        @test groups("") == Dict((1, 1) => ("c1", [1]), (2, 1) => ("s1", [1]))
+        @test groups("Physical Surface(1) = {1};\nPhysical Surface(1) -= {1};\n") ==
+            Dict((1, 1) => ("c1", [1]))
+        @test groups("Physical Curve(1) = {2};\nPhysical Curve(1) -= {2};\n") ==
+            Dict((2, 1) => ("s1", [1]))
+    end
+end
+
 end
