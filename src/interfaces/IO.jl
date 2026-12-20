@@ -14967,7 +14967,9 @@ const _INP_ELEMENT_TYPES=Dict{String,Tuple{Int,Union{Nothing,NTuple{N,Int} where
     "CPS8"=>(16,nothing),"CPE8"=>(16,nothing),"CAX8"=>(16,nothing),
     "C2D8"=>(16,nothing),"S8"=>(16,nothing),
     "M3D9"=>(10,nothing),
-    "C3D4"=>(4,nothing),"C3D10"=>(11,(1,2,3,4,5,6,7,9,10,8)),
+    # Abaqus orders the last two C3D10 midside nodes on edges 2-4, 3-4;
+    # Gmsh on 3-4, 2-4 (MTetrahedron10::getVertexINP swaps 9 and 10).
+    "C3D4"=>(4,nothing),"C3D10"=>(11,(1,2,3,4,5,6,7,8,10,9)),
     "C3D6"=>(6,nothing),
     "C3D15"=>(18,(1,2,3,4,5,6,7,9,13,8,14,15,10,12,11)),
     "C3D8"=>(5,nothing),
@@ -14984,7 +14986,7 @@ const _INP_WRITE_TABLE=Dict{Int,Tuple{String,Union{Nothing,NTuple{N,Int} where N
     1=>("T3D2",nothing),8=>("T3D3",(1,3,2)),
     2=>("CPS3",nothing),9=>("CPS6",nothing),
     3=>("CPS4",nothing),16=>("CPS8",nothing),10=>("M3D9",nothing),
-    4=>("C3D4",nothing),11=>("C3D10",(1,2,3,4,5,6,7,10,8,9)),
+    4=>("C3D4",nothing),11=>("C3D10",(1,2,3,4,5,6,7,8,10,9)),
     5=>("C3D8",nothing),
     17=>("C3D20",(1,2,3,4,5,6,7,8,9,12,14,10,17,19,20,18,11,13,15,16)),
     12=>("C3D27",(1,2,3,4,5,6,7,8,9,12,14,10,17,19,20,18,11,13,15,16,
