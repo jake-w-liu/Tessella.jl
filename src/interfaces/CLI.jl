@@ -2365,7 +2365,8 @@ function _session_main(files,preludes,numeric_options;
                             version=write_version,binary=binary,
                             save_parametric=save_parametric,
                             save_topology=save_topology,
-                            source=source)
+                            source=source,
+                            scaling=API.option("Mesh.ScalingFactor"))
                     else
                         API.write(tmpname)
                     end
@@ -2392,7 +2393,8 @@ function _session_main(files,preludes,numeric_options;
                         version=write_version,binary=binary,
                         save_parametric=save_parametric,
                         save_topology=save_topology,
-                        source=source)
+                        source=source,
+                        scaling=API.option("Mesh.ScalingFactor"))
                     Base.rename(tmpmsh,destination)
                 end
             else

@@ -199,6 +199,16 @@ end
         @test occursin("\$ParametricNodes",ptext)
         mfp=read_msh(par)
         @test !isempty(mfp.node_entities)
+        # `-meshscale` scales the written coordinates, not the parameters;
+        # the parametric records still pair with every node (Gmsh 4.15.2).
+        scaled=joinpath(dir,"sps.msh")
+        main([input,"-save","-o",scaled,"-format","msh2","-save_parametric",
+              "-meshscale","2"])
+        plain=_parse_v2_nodes(par,"\$ParametricNodes")
+        twice=_parse_v2_nodes(scaled,"\$ParametricNodes")
+        @test length(twice)==length(plain)
+        @test all(parse.(Float64,t[2:4])==2 .* parse.(Float64,p[2:4]) &&
+                  t[5:end]==p[5:end] for (t,p) in zip(twice,plain))
     end
 end
 

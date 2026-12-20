@@ -1426,13 +1426,14 @@ end
 
 # Map 3-D coordinates to the mesh node index — exact binary reinterpretation,
 # deterministic under the `%.17g` text round-trip. Values are queues so
-# coincident nodes resolve in mesh order.
-function _msh_coord_index(m::MixedMesh)
+# coincident nodes resolve in mesh order. `scaling` is the `Mesh.ScalingFactor`
+# the writer multiplied the serialized coordinates by (one product per value).
+function _msh_coord_index(m::MixedMesh,scaling::Float64=1.0)
     index=Dict{NTuple{3,Int},Vector{Int}}()
     @inbounds for i in axes(m.coords,2)
-        key=(reinterpret(Int,m.coords[1,i]),
-             reinterpret(Int,m.coords[2,i]),
-             reinterpret(Int,m.coords[3,i]))
+        key=(reinterpret(Int,m.coords[1,i]*scaling),
+             reinterpret(Int,m.coords[2,i]*scaling),
+             reinterpret(Int,m.coords[3,i]*scaling))
         push!(get!(index,key,Int[]),i)
     end
     return index
@@ -1440,17 +1441,19 @@ end
 
 """
     _msh_rewrite_save_options(path; version, binary, save_parametric,
-                              save_topology, source=nothing) -> nothing
+                              save_topology, source=nothing,
+                              scaling=1.0) -> nothing
 
 Post-process an MSH file already written by `API.write` so it honours
 `Mesh.SaveParametric`/`Mesh.SaveTopology` (used by the CLI session path, where
 the session writer owns serialization). `source` is the classified `MixedMesh`
 the file was exported from; it is required for MSH 2.2 `save_parametric` and
-supplies the `\$Entities` records for `save_topology`.
+supplies the `\$Entities` records for `save_topology`. `scaling` is the
+`Mesh.ScalingFactor` the file's coordinates carry relative to `source`.
 """
 function _msh_rewrite_save_options(path;version,binary,
                                    save_parametric,save_topology,
-                                   source=nothing)
+                                   source=nothing,scaling::Real=1.0)
     version isa Real || throw(ArgumentError(
         "write_msh: version must be real"))
     ver=Float64(version)
@@ -1477,7 +1480,10 @@ function _msh_rewrite_save_options(path;version,binary,
         data===nothing && throw(ArgumentError(
             "write_msh: save_parametric requires classified node/entity " *
             "metadata on the source mesh"))
-        records=_msh2_parametric_lookup(bytes,source,binary)
+        factor=Float64(scaling)
+        isfinite(factor) || throw(ArgumentError(
+            "write_msh: scaling must be finite"))
+        records=_msh2_parametric_lookup(bytes,source,binary,factor)
     end
     entities=nothing
     if st===true
@@ -1498,9 +1504,9 @@ end
 # Build per-file-node `(dim,tag,params)` records by matching the file's node
 # coordinates against `source`'s coordinate map.
 function _msh2_parametric_lookup(bytes::Vector{UInt8},source::MixedMesh,
-                               binary::Bool)
+                               binary::Bool,scaling::Float64=1.0)
     data=source.entity_data
-    index=_msh_coord_index(source)
+    index=_msh_coord_index(source,scaling)
     sm=findfirst(codeunits("\$Nodes\n"),bytes)
     sm===nothing && throw(ArgumentError(
         "write_msh: MSH 2.2 stream is missing the \$Nodes section"))
