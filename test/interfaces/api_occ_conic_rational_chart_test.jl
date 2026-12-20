@@ -18,11 +18,14 @@ end
 @testset "Converted conics expose rational public parameters" begin
     A.initialize()
     try
-        for (lower,upper,rx,ry) in ((.1,1.1,1.,1.),(0.,2π,1.,1.),
-                (.4,.4+2π,1.,1.),(.1,3.7,3.,1.),
-                (-2π,0.,1.,1.),(-1.7,.9,3.,1.))
-            tag=rx==ry ? A.model.occ.add_circle(0.,0.,0.,rx;angle1=lower,angle2=upper) :
-                A.model.occ.add_ellipse(0.,0.,0.,rx,ry;angle1=lower,angle2=upper)
+        # The angles trim like Geom_TrimmedCurve (Gmsh 4.15.2 bounds):
+        # -2π..0 is the full turn 0..2π and -1.7..0.9 starts at -1.7+2π.
+        for (angle1,angle2,lower,upper,rx,ry) in ((.1,1.1,.1,1.1,1.,1.),
+                (0.,2π,0.,2π,1.,1.),(.4,.4+2π,.4,.4+2π,1.,1.),
+                (.1,3.7,.1,3.7,3.,1.),(-2π,0.,0.,2π,1.,1.),
+                (-1.7,.9,-1.7+2π,.9+2π,3.,1.))
+            tag=rx==ry ? A.model.occ.add_circle(0.,0.,0.,rx;angle1,angle2) :
+                A.model.occ.add_ellipse(0.,0.,0.,rx,ry;angle1,angle2)
             A.model.occ.synchronize()
             probe=lower+.23*(upper-lower)
             angular=A.model.get_value(1,tag,[probe])
@@ -160,7 +163,7 @@ end
         # Trimmed/full circles and an ellipse keep p'(t)=T·p(t).
         for (create,lower,upper) in (
                 (()->A.model.occ.add_circle(0.,0.,0.,1.;angle1=.2,angle2=2.1),.2,2.1),
-                (()->A.model.occ.add_circle(0.,0.,0.,1.;angle1=-2π,angle2=0.),-2π,0.),
+                (()->A.model.occ.add_circle(0.,0.,0.,1.;angle1=-2π,angle2=0.),0.,2π),
                 (()->A.model.occ.add_ellipse(0.,0.,0.,3.,1.;angle1=.1,angle2=3.7),.1,3.7))
             tag=create();A.model.occ.synchronize()
             A.model.occ.convert_to_nurbs([(1,tag)]);A.model.occ.synchronize()

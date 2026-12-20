@@ -108,8 +108,11 @@ end
 
 # `gmsh.model.occ.addCircle(x,y,z,r,angle1=0,angle2=2π,zAxis,xAxis)` —
 # center/radius/axis form. Full circles (`angle1==0 && angle2==2π` exactly,
-# matching upstream's `MakeEdge(circ)` branch) collapse to one vertex;
-# trimmed ranges emit one vertex per endpoint after OCCT's parameter swap.
+# matching upstream's `MakeEdge(circ)` branch) collapse to one vertex.
+# Trimmed ranges follow `Geom_TrimmedCurve`'s periodic adjustment
+# (`_model_occ_periodic_trim`) and emit one vertex per endpoint, or a single
+# one when `BRepLib_MakeEdge` finds the ends within Precision::Confusion
+# (`-π..π` is a closed edge starting at angle π).
 function _model_occ_add_circle!(m::GeoModel,x,y,z,radius;tag=-1,
                                 angle1=0.0,angle2=2π,
                                 zaxis=nothing,xaxis=nothing)
@@ -146,20 +149,22 @@ function _model_occ_add_circle!(m::GeoModel,x,y,z,radius;tag=-1,
     full=a1==0.0 && a2==2π
     full || a1!=a2 || throw(ArgumentError(
         "$caller: OpenCASCADE exception Geom_TrimmedCurve::U1 == U2"))
-    t0,t1=full ? (0.0,2π) : minmax(a1,a2)
+    t0,t1=full ? (0.0,2π) : _model_occ_periodic_trim(a1,a2)
     geometry=(occ=:circle,center=center,n=n,X=X,Y=Y,r=r,t0=t0,t1=t1)
-    shape_ids=_model_occ_reserve_shapes(kernel,full ? 2 : 3,caller)
+    closed=full || _occ_modulus(_arc_sub(_occ_circle_point(geometry,t0),
+        _occ_circle_point(geometry,t1)))<=_OCC_CONFUSION
+    shape_ids=_model_occ_reserve_shapes(kernel,closed ? 2 : 3,caller)
     pending=Tuple{Int,Int,UInt64,_ModelOCCShape}[]
-    kernel.maxima[3]<=typemax(Int32)-(full ? 1 : 2) || throw(ArgumentError(
+    kernel.maxima[3]<=typemax(Int32)-(closed ? 1 : 2) || throw(ArgumentError(
         "$caller: OCC endpoint tag allocation exceeds Int32"))
-    vertex_tags=[kernel.maxima[3]+i for i in 1:(full ? 1 : 2)]
-    for (ordinal,parameter) in enumerate(full ? (t0,) : (t0,t1))
+    vertex_tags=[kernel.maxima[3]+i for i in 1:(closed ? 1 : 2)]
+    for (ordinal,parameter) in enumerate(closed ? (t0,) : (t0,t1))
         push!(pending,(0,vertex_tags[ordinal],shape_ids[ordinal],
             _ModelOCCShape(0,(point=_occ_circle_point(geometry,parameter),
                               mesh_size=0.0),UInt64[])))
     end
-    endpoints=full ? UInt64[shape_ids[1],shape_ids[1]] :
-                     UInt64[shape_ids[1],shape_ids[2]]
+    endpoints=closed ? UInt64[shape_ids[1],shape_ids[1]] :
+                       UInt64[shape_ids[1],shape_ids[2]]
     push!(pending,(1,allocated,shape_ids[end],
         _ModelOCCShape(1,(kind=:circle,geometry=geometry),endpoints)))
     for (dimension,current,id,shape) in pending
@@ -202,7 +207,7 @@ end
 
 # `gmsh.model.occ.addEllipse(x,y,z,rx,ry,angle1=0,angle2=2π,zAxis,xAxis)` —
 # center/radii/axis form. Upstream requires `0 < ry <= rx`; a full ellipse
-# collapses to one vertex, trimmed ranges emit one per endpoint.
+# collapses to one vertex, trimmed ranges are trimmed like `addCircle`'s.
 function _model_occ_add_ellipse!(m::GeoModel,x,y,z,rx,ry;tag=-1,
                                  angle1=0.0,angle2=2π,
                                  zaxis=nothing,xaxis=nothing)
@@ -240,20 +245,22 @@ function _model_occ_add_ellipse!(m::GeoModel,x,y,z,rx,ry;tag=-1,
     full=a1==0.0 && a2==2π
     full || a1!=a2 || throw(ArgumentError(
         "$caller: OpenCASCADE exception Geom_TrimmedCurve::U1 == U2"))
-    t0,t1=full ? (0.0,2π) : minmax(a1,a2)
+    t0,t1=full ? (0.0,2π) : _model_occ_periodic_trim(a1,a2)
     geometry=(occ=:ellipse,center=center,n=n,X=X,Y=Y,rx=a,ry=b,t0=t0,t1=t1)
-    shape_ids=_model_occ_reserve_shapes(kernel,full ? 2 : 3,caller)
+    closed=full || _occ_modulus(_arc_sub(_occ_ellipse_point(geometry,t0),
+        _occ_ellipse_point(geometry,t1)))<=_OCC_CONFUSION
+    shape_ids=_model_occ_reserve_shapes(kernel,closed ? 2 : 3,caller)
     pending=Tuple{Int,Int,UInt64,_ModelOCCShape}[]
-    kernel.maxima[3]<=typemax(Int32)-(full ? 1 : 2) || throw(ArgumentError(
+    kernel.maxima[3]<=typemax(Int32)-(closed ? 1 : 2) || throw(ArgumentError(
         "$caller: OCC endpoint tag allocation exceeds Int32"))
-    vertex_tags=[kernel.maxima[3]+i for i in 1:(full ? 1 : 2)]
-    for (ordinal,parameter) in enumerate(full ? (t0,) : (t0,t1))
+    vertex_tags=[kernel.maxima[3]+i for i in 1:(closed ? 1 : 2)]
+    for (ordinal,parameter) in enumerate(closed ? (t0,) : (t0,t1))
         push!(pending,(0,vertex_tags[ordinal],shape_ids[ordinal],
             _ModelOCCShape(0,(point=_occ_ellipse_point(geometry,parameter),
                               mesh_size=0.0),UInt64[])))
     end
-    endpoints=full ? UInt64[shape_ids[1],shape_ids[1]] :
-                     UInt64[shape_ids[1],shape_ids[2]]
+    endpoints=closed ? UInt64[shape_ids[1],shape_ids[1]] :
+                       UInt64[shape_ids[1],shape_ids[2]]
     push!(pending,(1,allocated,shape_ids[end],
         _ModelOCCShape(1,(kind=:ellipse,geometry=geometry),endpoints)))
     for (dimension,current,id,shape) in pending

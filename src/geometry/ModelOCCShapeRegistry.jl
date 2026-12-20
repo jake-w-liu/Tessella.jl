@@ -353,6 +353,42 @@ function _model_occ_synchronize!(m::GeoModel)
     return imported || !isempty(removed)
 end
 
+# Kernel edits that validate while they rebuild (fillet, chamfer, defeature,
+# thick solid, pipe) bind new shapes and release old ones before a late check
+# can still refuse the call. Upstream checks before it touches
+# OCC_Internals, so a refused call must leave the kernel, and the model
+# tables such edits invalidate, as they were. Shapes are immutable and these
+# edits replace them rather than mutate them, so copying the containers is a
+# complete snapshot (a deepcopy of a 400-box kernel costs 44 ms, this ~1 ms).
+const _MODEL_OCC_TXN_TABLES=(:volumes,:cylinders,:spheres,:cones,:box_extents,
+    :booleans,:boolean_operands,:boolean_components,:curves,:curve_types,
+    :curve_geometry,:curve_params,:surfaces,:surface_types,:surface_geometry)
+
+function _model_occ_transaction(f,m::GeoModel)
+    kernel=m.occ_kernel
+    saved=_ModelNativeOCCKernel(copy(kernel.bindings),copy(kernel.shape_tags),
+        copy(kernel.shapes),
+        map(e->_ModelOCCEntityMap(copy(e.heads),copy(e.links)),
+            kernel.entity_maps),
+        copy(kernel.maxima),kernel.next_shape,copy(kernel.removed),
+        kernel.changed,copy(kernel.shell_loops),copy(kernel.mirrored_points),
+        copy(kernel.former_tags),copy(kernel.explorer))
+    tables=map(name->copy(getfield(m,name)),_MODEL_OCC_TXN_TABLES)
+    try
+        return f()
+    catch
+        for name in fieldnames(_ModelNativeOCCKernel)
+            setfield!(kernel,name,getfield(saved,name))
+        end
+        m.occ_kernel=kernel
+        for (name,table) in zip(_MODEL_OCC_TXN_TABLES,tables)
+            live=getfield(m,name)
+            empty!(live);merge!(live,table)
+        end
+        rethrow()
+    end
+end
+
 function _model_occ_contains_shape(kernel,parent,id)
     for child in kernel.shapes[parent].children
         child==id && return true

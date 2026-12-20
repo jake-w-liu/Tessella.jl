@@ -112,6 +112,17 @@ function _model_native_occ_adjust_circle_period(lower,upper,precision)
     return lower,upper
 end
 
+# `Geom_TrimmedCurve(conic, angle1, angle2, Sense=true)` on a periodic conic,
+# then `BRepLib_MakeEdge`'s own `AdjustPeriodic`: the start lands in [0,2π)
+# and the end in (start, start+2π]. A decreasing pair runs forward through
+# 2π (π/2→0 is the 3π/2 arc) and a span beyond one turn wraps — nothing
+# swaps the bounds or keeps a multi-turn range.
+function _model_occ_periodic_trim(angle1::Float64,angle2::Float64)
+    trim1,trim2=_model_native_occ_adjust_circle_period(
+        angle1,angle2,min(abs(angle2-angle1)/2,1e-9))
+    return _model_native_occ_adjust_circle_period(trim1,trim2,1e-9)
+end
+
 function _model_native_occ_circle_geometry(first,center,last)
     normal=_model_native_occ_cross(_arc_sub(center,first),_arc_sub(last,first))
     n=_model_native_occ_modulus(normal)<floatmin(Float64) ?

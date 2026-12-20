@@ -103,6 +103,24 @@ end
         occ.get_entities_in_bounding_box(0.,0.,0.,1.,1.,1.;dim=9)))
 end
 
+@testset "occ.get_entities_in_bounding_box follows the OCC tag map order" begin
+    # Gmsh 4.15.2 walks `_tagVertex` (101 buckets here): 105 and 206 hash
+    # to bucket 4 with tag 4, and a bucket lists its newest key first.
+    occ=_occ_setup()
+    for p in (1,2,3,105,4,5,206,7)
+        occ.add_point(10.0+p,0.0,0.0;tag=p)
+    end
+    expected=[(0,t) for t in (1,2,3,206,4,105,5,7)]
+    @test occ.get_entities(0)==expected
+    @test occ.get_entities_in_bounding_box(-1e9,-1.,-1.,1e9,1.,1.;dim=0)==expected
+    @test occ.get_entities_in_bounding_box(-1e9,-1.,-1.,1e9,1.,1.)==expected
+    # The synchronized model's query stays sorted, like GModel's sets.
+    occ.synchronize()
+    @test A.model.get_entities_in_bounding_box(-1e9,-1.,-1.,1e9,1.,1.,0)==
+        [(0,t) for t in (1,2,3,4,5,7,105,206)]
+    A.finalize()
+end
+
 @testset "occ.get_curve_loops" begin
     occ=_occ_setup()
     # Plane face with a hole: two wires, outer first, traversal order.

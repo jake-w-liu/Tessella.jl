@@ -12,9 +12,9 @@ let api=Tessella.API
         es=[occ.add_line(p1,p2),occ.add_line(p2,p3),
             occ.add_line(p3,p4),occ.add_line(p4,p1)]
         lp=occ.add_curve_loop(es)
-        inn=occ.offset_curve(lp,0.1)
+        inn=occ.offset_curve(lp,-0.1)
         @test length(inn)==4
-        out=occ.offset_curve(lp,-0.1)
+        out=occ.offset_curve(lp,0.1)
         @test length(out)==8
         occ.synchronize()
         m=api._with_model(identity)

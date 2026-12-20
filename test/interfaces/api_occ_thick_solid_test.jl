@@ -99,3 +99,22 @@ end
         A.finalize()
     end
 end
+
+@testset "addThickSolid onto a taken tag leaves the kernel unchanged" begin
+    # Gmsh rejects the tag before building anything; the offset solid's
+    # points, faces and shells must not survive the refusal either.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        b=occ.add_box(0,0,0,2,2,2); occ.synchronize()
+        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel); e0=occ.get_entities()
+        @test_throws ArgumentError occ.add_thick_solid(b,[6],-0.2;tag=b)
+        @test m.occ_kernel==k0
+        @test occ.get_entities()==e0
+        occ.synchronize()
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[8,12,6,1]
+    finally
+        A.finalize()
+    end
+end

@@ -206,7 +206,9 @@ end
 # `getEntitiesInBoundingBox` — upstream iterates the bound public maps for
 # dims 0..3 (`dim=-1` selects all) and keeps entities whose box is
 # CONTAINED in the query box. Result order is dim-ascending like the
-# upstream loop, tag-sorted inside each dim for determinism.
+# upstream loop and, inside each dim, the `_tagVertex`/`_tagEdge`/...
+# `TopTools_DataMap` iteration order `get_entities` reproduces (tags past
+# the bucket count interleave, e.g. 1,2,3,206,4,105,5,7).
 function _model_occ_entities_in_bounding_box(
         m::GeoModel,xmin,ymin,zmin,xmax,ymax,zmax,dim)
     caller="OCC.get_entities_in_bounding_box"
@@ -218,8 +220,7 @@ function _model_occ_entities_in_bounding_box(
     out=Tuple{Int,Int}[]
     for d in 0:3
         (dim==-1 || dim==d) || continue
-        for t in sort!(Int[last(k) for k in keys(kernel.bindings)
-                           if first(k)==d])
+        for (_,t) in _model_occ_entity_map_entities(kernel.entity_maps[d+3],d)
             b=_model_occ_shape_bbox(kernel,kernel.bindings[(d,t)])
             (b[1]>=box[1] && b[4]<=box[4] && b[2]>=box[2] &&
              b[5]<=box[5] && b[3]>=box[3] && b[6]<=box[6]) &&

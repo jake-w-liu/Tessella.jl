@@ -731,9 +731,6 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
     end
 
     # ── Stage 5: records ──
-    loft_centroid=(sum(c[1] for c in centers)/nsec,
-                   sum(c[2] for c in centers)/nsec,
-                   sum(c[3] for c in centers)/nsec)
     # seam_at(j,c): seam edge (id,tag) at gap j (ruled) or column c (smooth).
     seam_at(j,c)=ruled ? ((j-1)*ncols+c) : c
     # v-span helpers
@@ -811,7 +808,39 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
     # Lateral faces.
     shape_of=id->_model_occ_sweep_shape_of(sw,kernel,id)
     tag_of=id->_model_occ_sweep_tag_of(sw,kernel,id,caller)
-    centroid=loft_centroid
+    # Orientation. Every lateral runs u along its section edge's traversal
+    # t and v from section to section (local loft direction L), so all of
+    # them share the natural normal t × L; it points away from the section
+    # interior exactly when the section winds counterclockwise about L
+    # (Newell normal N with L·N > 0), whatever the section's shape. The
+    # caps face -L at the first section and +L at the last. A per-face
+    # test against the section centres' mean flipped the notch faces of a
+    # concave section and every face of a loft bent past 180°.
+    lat_flip=false; L_first=L_last=(0.0,0.0,0.0)
+    if make_solid
+        function loft_dir(j,v)
+            patch=ruled ? col_patches[1][j] : col_patches[1]
+            _,_,dv=_occ_surface_d1(
+                (patch=_ModelNURBSSurface(:bspline,patch),),0.5,v)
+            return dv
+        end
+        L_first=loft_dir(1,v_lo_of(1))
+        L_last=loft_dir(ruled ? nsec-1 : 1,v_hi_of(ruled ? nsec-1 : 1))
+        winding=nothing
+        for (j,L) in ((1,L_first),(nsec,L_last))
+            samples=_model_occ_wire_samples(shape_of,uses_per_wire[j],caller)
+            N=try
+                _model_occ_wire_axis(samples,"")
+            catch err
+                err isa ArgumentError || rethrow()
+                continue
+            end
+            winding=_dot3(L,N); break
+        end
+        winding===nothing && throw(ArgumentError(
+            "$caller: cannot orient a loft without a planar end section"))
+        lat_flip=winding<0
+    end
     face_of=Dict{Tuple{Int,Int},Int}()   # (gap_or_0, col) -> face_ids index
     lat_rev=Dict{Int,Bool}()             # face_ids index -> outward flip
     fi=0
@@ -849,13 +878,17 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
             if plangeo!==nothing
                 planar_rev=false
                 if make_solid
-                    mid=_occ_surface_point(
-                        (patch=_ModelNURBSSurface(:bspline,patch),),
-                        0.5,(ulo+ulo2)/2)
                     # Same mechanism as the caps: `reversed` flips the stored
                     # normal; reversing the wire uses would be cancelled by
                     # conic axis normalization.
-                    planar_rev=_dot3(plangeo.axis,_arc_sub(mid,centroid))<0
+                    # The plane's axis is its traversal's normal, the
+                    # patch's t × L; follow the laterals' common flip
+                    # relative to it.
+                    _,pdu,pdv=_occ_surface_d1(
+                        (patch=_ModelNURBSSurface(:bspline,patch),),
+                        0.5,(ulo+ulo2)/2)
+                    planar_rev=xor(lat_flip,
+                        _dot3(plangeo.axis,_occ_cross(pdu,pdv))<0)
                     planar_rev && (plangeo=(;plangeo...,reversed=true))
                 end
                 _model_occ_sweep_bind!(sw,-1,wire_tags[fi],wire_ids[fi],
@@ -900,17 +933,7 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
             # `abs(signed_surface)`, so shell use-signs cannot reorient the
             # PLC — the stored `reversed` flag is what the curved mesher's
             # winding alignment (via `_brep_surface_normal`) honors.
-            face_reversed=false
-            if make_solid
-                pmid=_occ_surface_point(
-                    (patch=_ModelNURBSSurface(:bspline,patch),),
-                    0.5,(ulo+ulo2)/2)
-                _,fdu,fdv=_occ_surface_d1(
-                    (patch=_ModelNURBSSurface(:bspline,patch),),
-                    0.5,(ulo+ulo2)/2)
-                fn=_occ_cross(fdu,fdv)
-                face_reversed=_dot3(fn,_arc_sub(pmid,centroid))<0
-            end
+            face_reversed=make_solid && lat_flip
             # Each ruling joins two section points by a straight segment.
             # Its extrema lie on the section edges, even when their rational
             # control points extend beyond the curves. Polynomial section
@@ -941,9 +964,7 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
         caps=Tuple{Int,UInt64,Bool}[]
         for (which,uses) in enumerate(cap_uses)
             geo=_model_occ_plane_face_geometry(shape_of,tag_of,[uses],caller)
-            outward=which==1 ?
-                _arc_sub(centers[1],centroid) :
-                _arc_sub(centers[nsec],centroid)
+            outward=which==1 ? _occ3_scale(L_first,-1.0) : L_last
             # `_model_occ_plane_face_geometry` normalizes `axis` back to the
             # boundary conics' intrinsic normal, so reversing the wire uses
             # cannot bake an outward normal — the `reversed` record flag is
@@ -1268,7 +1289,11 @@ function _pipe_min_rotation(a,b)
     return _occ_rotation_matrix((x,y,z),atan(s,c))
 end
 
-function _model_occ_add_pipe!(m::GeoModel,tag,profile,wire_tag)
+# The pipe binds its transported sections before the loft can refuse them.
+_model_occ_add_pipe!(m::GeoModel,tag,profile,wire_tag)=_model_occ_transaction(
+    ()->_model_occ_add_pipe_build!(m,tag,profile,wire_tag),m)
+
+function _model_occ_add_pipe_build!(m::GeoModel,tag,profile,wire_tag)
     caller="OCC.addPipe"
     kernel=m.occ_kernel
     make_solid=false
@@ -1280,6 +1305,10 @@ function _model_occ_add_pipe!(m::GeoModel,tag,profile,wire_tag)
         wires=kernel.shapes[fid].children
         isempty(wires) && throw(ArgumentError(
             "$caller: profile face has no boundary"))
+        # The sections loft the outer wire only: a hole would silently
+        # fill (an annulus 1/0.5 swept by 1 measured π, not 3π/4).
+        length(wires)==1 || throw(ArgumentError(
+            "$caller: pipes of faces with holes are not supported"))
         profile_uses=kernel.shapes[wires[1]].geometry.uses
         make_solid=true
     else
@@ -1821,7 +1850,12 @@ end
 #
 # Restricted to planar-faced solids — curved faces reject loudly (analytic
 # curved offsets remain with the 3-D fillet backlog).
-function _model_occ_thick_solid(m::GeoModel,tag,volume_tag,exclude_tags,
+# The offset solid's points, faces and shells bind before `add_volume`
+# can refuse the requested tag.
+_model_occ_thick_solid(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
+    ()->_model_occ_thick_solid_build(m,args...;kwargs...),m)
+
+function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
                                 offset;caller="OCC.addThickSolid")
     kernel=m.occ_kernel
     vt=abs(_model_occ_requested_tag(volume_tag,caller))
@@ -2089,7 +2123,11 @@ end
 # are published through the same shared-edge path `addThickSolid` uses;
 # kept faces are re-bound fresh from their polygons (half-space
 # membership can grow their extent past the original wire).
-function _model_occ_defeature(m::GeoModel,volume_tag,remove_tags;
+# The rebuilt faces bind before the closure check of the kept planes.
+_model_occ_defeature(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
+    ()->_model_occ_defeature_build(m,args...;kwargs...),m)
+
+function _model_occ_defeature_build(m::GeoModel,volume_tag,remove_tags;
                               caller="OCC.defeature")
     kernel=m.occ_kernel
     vt=abs(_model_occ_requested_tag(volume_tag,caller))
@@ -2335,6 +2373,17 @@ end
 # forced onto the removed side, and any *other* original vertex on the
 # removed side means the chamfer overruns a neighboring corner — a
 # loud rejection like upstream's "chamfer could not be computed".
+# Indices of the first occurrence of each curve tag (sign ignored).
+function _occ_first_occurrences(curve_tags,caller)
+    keep=Int[]; seen=Set{Int}()
+    for (i,t) in enumerate(curve_tags)
+        k=abs(_model_occ_requested_tag(t,caller))
+        k in seen && continue
+        push!(seen,k); push!(keep,i)
+    end
+    return keep
+end
+
 function _model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,
                             distance1::Real,distance2::Real;
                             caller="OCC.chamfer")
@@ -2349,7 +2398,13 @@ end
 # every curve, one per curve, or a pair per curve (on the given surface,
 # then on the other face of the edge). A surface tag 0 leaves the choice
 # to the first face that uses the edge.
-function _model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,
+_model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,
+                   surface_tags::AbstractVector,distances::AbstractVector;
+                   kwargs...)=_model_occ_transaction(
+    ()->_model_occ_chamfer_build(m,volume_tags,curve_tags,surface_tags,
+                                 distances;kwargs...),m)
+
+function _model_occ_chamfer_build(m::GeoModel,volume_tags,curve_tags,
                             surface_tags::AbstractVector,
                             distances::AbstractVector;
                             caller="OCC.chamfer")
@@ -2362,8 +2417,16 @@ function _model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,
         "$caller: distances must hold one value, one per curve or two " *
         "per curve"))
     dist=Float64[Float64(d) for d in distances]
-    dist_of(i)=nd==1 ? (dist[1],dist[1]) :
-        nd==ncurve ? (dist[i],dist[i]) : (dist[2i-1],dist[2i])
+    pairs=[nd==1 ? (dist[1],dist[1]) :
+           nd==ncurve ? (dist[i],dist[i]) : (dist[2i-1],dist[2i])
+           for i in 1:ncurve]
+    # Each edge is chamfered once, with its first surface and distances
+    # (Gmsh 4.15.2 ignores a repeat; a repeat added a duplicate face and a
+    # solid larger than the box).
+    keep=_occ_first_occurrences(curve_tags,caller)
+    curve_tags=curve_tags[keep]; surface_tags=surface_tags[keep]
+    pairs=pairs[keep]; ncurve=length(curve_tags)
+    dist_of(i)=pairs[i]
     out=Tuple{Int,Int}[]
     for volume_tag in volume_tags
         vt=abs(_model_occ_requested_tag(volume_tag,caller))
@@ -2935,6 +2998,10 @@ function _occ_fillet_circle_rebuild!(m,kernel,circ_specs,wires_of,frev_of,
         pco=ispl ? nothing : copy(fg.pcurves)
         vuvo=hasproperty(fg,:vertex_uv) ? copy(fg.vertex_uv) : nothing
         new_wtags=Int[]; new_wids=UInt64[]
+        # A seam is used twice by its face's wire: both uses must take the
+        # same truncated edge, the one its pcurve moves to (a second copy
+        # had no pcurve, and get_mass of a rim-filleted cylinder threw).
+        truncated=Dict{UInt64,UInt64}()
         for wid in wires_of[fid]
             uses=kernel.shapes[wid].geometry.uses
             changed=false; nuses=Tuple{UInt64,Bool}[]
@@ -2951,6 +3018,9 @@ function _occ_fillet_circle_rebuild!(m,kernel,circ_specs,wires_of,frev_of,
                     push!(nuses,(u,rev)); continue
                 end
                 changed=true
+                if haskey(truncated,u)
+                    push!(nuses,(truncated[u],rev)); continue
+                end
                 g2=kernel.shapes[u].geometry.geometry
                 tA=_occ_2df_param(g2,kernel.shapes[c1].geometry.point)
                 tB=_occ_2df_param(g2,kernel.shapes[c2].geometry.point)
@@ -2967,6 +3037,7 @@ function _occ_fillet_circle_rebuild!(m,kernel,circ_specs,wires_of,frev_of,
                     _ModelOCCShape(1,(kind=kernel.shapes[u].geometry.kind,
                                     geometry=rec),UInt64[c1,c2]))
                 kernel.next_shape=neid+UInt64(1)
+                truncated[u]=neid
                 push!(nuses,(neid,rev))
                 if pco!==nothing
                     oldt=_model_occ_shape_tag(kernel,u,caller)
@@ -3968,7 +4039,12 @@ function _occ_fillet_sweep_rebuild!(m,kernel,specs,wires_of,frev_of,
     return nothing
 end
 
-function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
+# A fillet rebuilds faces and releases the old shell before its later
+# checks (mixed rim kinds, corner blends) can still refuse the request.
+_model_occ_fillet(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
+    ()->_model_occ_fillet_build(m,args...;kwargs...),m)
+
+function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
                            caller="OCC.fillet")
     kernel=m.occ_kernel
     rs=radii isa AbstractVector ? Float64[Float64(r) for r in radii] :
@@ -3979,6 +4055,10 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
         "$caller: radii and curveTags must have the same length"))
     all(>(0.0),rs) || throw(ArgumentError(
         "$caller: fillet radii must be positive"))
+    # The builder takes each edge once (Gmsh 4.15.2 ignores a repeat); a
+    # repeated curve registered twice at its corners and failed.
+    keep=_occ_first_occurrences(curve_tags,caller)
+    curve_tags=curve_tags[keep]; rs=rs[keep]
     out=Tuple{Int,Int}[]
     for volume_tag in volume_tags
         vt=abs(_model_occ_requested_tag(volume_tag,caller))
@@ -4132,14 +4212,26 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
                 "$caller: degenerate dihedral on Curve[$et]"))
             leg=r/tan(δ/2)
             h=r/sin(δ/2)
-            nb=_occ3_add(nA,nB)
-            bdir=_occ3_scale(nb,-1.0/_occ_modulus(nb))
-            pin=_occ3_add(em,_occ3_scale(bdir,0.01))
-            (_dot3(nA,pin)<=_dot3(nA,fcenters[fA])+1e-9 &&
-             _dot3(nB,pin)<=_dot3(nB,fcenters[fB])+1e-9) ||
-                throw(ArgumentError(
+            # A face's material lies left of its wire walked about the
+            # face axis, so its interior at the edge is axis × (the edge's
+            # direction in that wire). The edge is convex when each face's
+            # interior runs below the other face's outward plane. (A probe
+            # on the bisector of the outward normals passed for every edge,
+            # and a concave edge was filleted as a convex one.)
+            for (f,o) in ((fA,fB),(fB,fA))
+                used=nothing
+                for w in wires_of[f], (u,urev) in kernel.shapes[w].geometry.uses
+                    u==eid && (used=urev; break)
+                end
+                used===nothing && continue
+                inward=_occ_cross(kernel.shapes[f].geometry.geometry.axis,
+                                  used ? _occ3_scale(t,-1.0) : t)
+                _dot3(inward,fnormals[o])<0.0 || throw(ArgumentError(
                     "$caller: Curve[$et] is a concave edge — " *
                     "concave fillets are unsupported"))
+            end
+            nb=_occ3_add(nA,nB)
+            bdir=_occ3_scale(nb,-1.0/_occ_modulus(nb))
             uA=_occ_cross(t,nA); uB=_occ_cross(t,nB)
             uA=_occ3_scale(uA,1.0/_occ_modulus(uA))
             uB=_occ3_scale(uB,1.0/_occ_modulus(uB))
@@ -4409,96 +4501,106 @@ function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
             fillet_of[eid] = merge(spec, (; lidA, lidB, end_uses))
         end
         new_face=Dict{UInt64,Int}()
-        for (fid,_) in shell_uses
-            wid=wire_of[fid]
-            uses=kernel.shapes[wid].geometry.uses
-            dirty=false
+        # Each wire of a face is rebuilt only when a fillet touches it; the
+        # face keeps its other wires (holes) as they are. Rebuilding the
+        # first wire alone dropped the holes of every face it remade.
+        function wire_dirty(fid,uses)
             for (u,_) in uses
-                haskey(tangent,(fid,u)) && (dirty=true; break)
+                haskey(tangent,(fid,u)) && return true
                 for c in kernel.shapes[u].children
                     (haskey(trunc,(u,c)) || haskey(arc_at,(fid,c)) ||
-                     haskey(ell_gap,(fid,c))) &&
-                        (dirty=true; break)
+                     haskey(ell_gap,(fid,c))) && return true
                 end
-                dirty && break
             end
-            dirty || continue
+            return false
+        end
+        for (fid,_) in shell_uses
+            any(wid->wire_dirty(fid,kernel.shapes[wid].geometry.uses),
+                wires_of[fid]) || continue
             focc=get(kernel.shapes[fid].geometry.geometry,:occ,nothing)
             isplane[fid] || throw(ArgumentError(
                 "$caller: fillet truncates an edge of a non-planar face " *
                 "(occ=$focc) — surface blends are unsupported"))
-            segs=Any[]
-            prev_end=nothing
-            for (u,rev) in uses
-                ch=kernel.shapes[u].children
-                oa,ob=rev ? (ch[2],ch[1]) : (ch[1],ch[2])
-                kept=false
-                if haskey(tangent,(fid,u))
-                    p0=tangent[(fid,u)][oa]
-                    p1=tangent[(fid,u)][ob]
-                else
-                    kept=!haskey(trunc,(u,oa)) && !haskey(trunc,(u,ob))
-                    p0=get(trunc,(u,oa),vert_pos[oa])
-                    p1=get(trunc,(u,ob),vert_pos[ob])
+            face_wires=Int[]
+            for wid in wires_of[fid]
+                uses=kernel.shapes[wid].geometry.uses
+                if !wire_dirty(fid,uses)
+                    push!(face_wires,_model_occ_shape_tag(kernel,wid,caller))
+                    continue
                 end
-                if prev_end!==nothing &&
-                        _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
-                    if haskey(ell_gap,(fid,oa))
-                        push!(segs,(:ell,prev_end,p0,ell_gap[(fid,oa)],fid))
+                segs=Any[]
+                prev_end=nothing
+                for (u,rev) in uses
+                    ch=kernel.shapes[u].children
+                    oa,ob=rev ? (ch[2],ch[1]) : (ch[1],ch[2])
+                    kept=false
+                    if haskey(tangent,(fid,u))
+                        p0=tangent[(fid,u)][oa]
+                        p1=tangent[(fid,u)][ob]
                     else
-                        s=arc_at[(fid,oa)]
-                        push!(segs,(:arc,prev_end,p0,s))
+                        kept=!haskey(trunc,(u,oa)) && !haskey(trunc,(u,ob))
+                        p0=get(trunc,(u,oa),vert_pos[oa])
+                        p1=get(trunc,(u,ob),vert_pos[ob])
+                    end
+                    if prev_end!==nothing &&
+                            _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
+                        if haskey(ell_gap,(fid,oa))
+                            push!(segs,(:ell,prev_end,p0,ell_gap[(fid,oa)],fid))
+                        else
+                            s=arc_at[(fid,oa)]
+                            push!(segs,(:arc,prev_end,p0,s))
+                        end
+                    end
+                    # an edge an oblique blend end cuts back to its far vertex
+                    # is gone
+                    (!kept && !isempty(plane_ends) &&
+                        _occ_modulus(_occ3_sub(p1,p0))<=1e-9) && (prev_end=p1; continue)
+                    push!(segs,kept ? (:kept,u,rev) : (:line,p0,p1))
+                    prev_end=p1
+                end
+                # Wrap-around gap: last segment end → first segment start.
+                # The junction vertex is the endpoint shared by the first
+                # and last wire edges.
+                if length(segs)>1 && (segs[1][1]==:line || (segs[1][1]==:kept &&
+                        !isempty(ell_gap)))
+                    p0=if segs[1][1]==:line
+                        segs[1][2]
+                    else
+                        ch=kernel.shapes[segs[1][2]].children
+                        vert_pos[segs[1][3] ? ch[2] : ch[1]]
+                    end
+                    if _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
+                        c1=kernel.shapes[uses[1][1]].children
+                        cN=kernel.shapes[uses[end][1]].children
+                        vj=only(v for v in c1 if v in cN)
+                        if haskey(ell_gap,(fid,vj))
+                            pushfirst!(segs,(:ell,prev_end,p0,ell_gap[(fid,vj)],fid))
+                        else
+                            s=arc_at[(fid,vj)]
+                            pushfirst!(segs,(:arc,prev_end,p0,s))
+                        end
                     end
                 end
-                # an edge an oblique blend end cuts back to its far vertex
-                # is gone
-                (!kept && !isempty(plane_ends) &&
-                    _occ_modulus(_occ3_sub(p1,p0))<=1e-9) && (prev_end=p1; continue)
-                push!(segs,kept ? (:kept,u,rev) : (:line,p0,p1))
-                prev_end=p1
-            end
-            # Wrap-around gap: last segment end → first segment start.
-            # The junction vertex is the endpoint shared by the first
-            # and last wire edges.
-            if length(segs)>1 && (segs[1][1]==:line || (segs[1][1]==:kept &&
-                    !isempty(ell_gap)))
-                p0=if segs[1][1]==:line
-                    segs[1][2]
-                else
-                    ch=kernel.shapes[segs[1][2]].children
-                    vert_pos[segs[1][3] ? ch[2] : ch[1]]
-                end
-                if _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
-                    c1=kernel.shapes[uses[1][1]].children
-                    cN=kernel.shapes[uses[end][1]].children
-                    vj=only(v for v in c1 if v in cN)
-                    if haskey(ell_gap,(fid,vj))
-                        pushfirst!(segs,(:ell,prev_end,p0,ell_gap[(fid,vj)],fid))
+                wuses=Tuple{UInt64,Bool}[]
+                for seg in segs
+                    if seg[1]==:kept
+                        push!(wuses,(seg[2],seg[3]))
+                    elseif seg[1]==:line
+                        lid,lr=_line(seg[2],seg[3])
+                        push!(wuses,(lid,lr))
+                    elseif seg[1]==:ell
+                        sp=seg[4]
+                        eid2,er=_pell(seg[2],seg[3],sp[1],sp[2],sp[3],
+                            fnormals[seg[5]])
+                        push!(wuses,(eid2,er))
                     else
-                        s=arc_at[(fid,vj)]
-                        pushfirst!(segs,(:arc,prev_end,p0,s))
+                        aid,ar=_arc(seg[2],seg[3],seg[4])
+                        push!(wuses,(aid,ar))
                     end
                 end
+                push!(face_wires,_occ_wire_from_uses!(m,wuses,caller))
             end
-            wuses=Tuple{UInt64,Bool}[]
-            for seg in segs
-                if seg[1]==:kept
-                    push!(wuses,(seg[2],seg[3]))
-                elseif seg[1]==:line
-                    lid,lr=_line(seg[2],seg[3])
-                    push!(wuses,(lid,lr))
-                elseif seg[1]==:ell
-                    sp=seg[4]
-                    eid2,er=_pell(seg[2],seg[3],sp[1],sp[2],sp[3],
-                        fnormals[seg[5]])
-                    push!(wuses,(eid2,er))
-                else
-                    aid,ar=_arc(seg[2],seg[3],seg[4])
-                    push!(wuses,(aid,ar))
-                end
-            end
-            wt=_occ_wire_from_uses!(m,wuses,caller)
-            new_face[fid]=_model_occ_add_plane_surface!(m,[wt])
+            new_face[fid]=_model_occ_add_plane_surface!(m,face_wires)
         end
         # Circle-edge fillets: conflict with the planar line-edge rebuild
         # is a shared dirty face — reject loudly rather than tangle.
