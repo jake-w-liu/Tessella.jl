@@ -80,4 +80,28 @@ end
         @test abs(n-128)<=6 && abs(t-322)<=12
     end
 end
+# The DocRecord perturbation is 1e-9 of the chart diagonal while the BDS
+# points keep exact parameters. On a cylinder of radius 5e-5 the perturbed
+# triangulation joins three consecutive seam points into a face of zero
+# area, which the insertion kernel refused ("real triangle 1 not CCW") from
+# scale 1e-4 down; Gmsh meshes the drilled block at every scale (1e-4: 5,388
+# nodes, 10,776 triangles; 1e-6: 5,385 and 10,770).
+@testset "meshGeneratorPeriodic swaps zero-area seam faces at small scales" begin
+    for (scale,gmsh_triangles) in ((1e-4,10_776),(1e-6,10_770))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            b=A.model.occ.add_box(0,0,0,2scale,2scale,2scale)
+            d=A.model.occ.add_cylinder(scale,scale,-scale,0,0,4scale,0.5scale)
+            A.model.occ.cut([(3,b)],[(3,d)]);A.model.occ.synchronize()
+            A.option("Mesh.MeshSizeMin",0.08scale);A.option("Mesh.MeshSizeMax",0.08scale)
+            A.mesh.generate(2)
+            _,elements,_=A.mesh.get_elements(2)
+            triangles=sum(length,elements)
+            @test abs(triangles-gmsh_triangles)<=0.01gmsh_triangles
+        finally
+            A.finalize()
+        end
+    end
+end
 end
