@@ -2565,12 +2565,42 @@ end
     return nothing
 end
 
+# Unit normal of the surface an interior node of a surface family lies on —
+# the Newell normal of its elements' primary corners — or `nothing` for
+# nodes free in space, and `false` when the surface has no normal.
+function _p2opt_support_normal(coords, fams, conns, inc_v, v, interiors)
+    v in interiors || return nothing
+    nx = ny = nz = 0.0
+    for (b, t) in inc_v
+        fam = fams[b]
+        fam.volume && return nothing
+        conn = conns[b]
+        o = conn[1, t]
+        @inbounds for k in 1:fam.primary
+            p = conn[k, t]; q = conn[k == fam.primary ? 1 : k + 1, t]
+            px = coords[1,p]-coords[1,o]; py = coords[2,p]-coords[2,o]; pz = coords[3,p]-coords[3,o]
+            qx = coords[1,q]-coords[1,o]; qy = coords[2,q]-coords[2,o]; qz = coords[3,q]-coords[3,o]
+            nx += (py - qy) * (pz + qz)
+            ny += (pz - qz) * (px + qx)
+            nz += (px - qx) * (py + qy)
+        end
+    end
+    length_n = hypot(nx, ny, nz)
+    (isfinite(length_n) && length_n > 0) || return false
+    return (nx/length_n, ny/length_n, nz/length_n)
+end
+
 # One bounded descent for node `v` with incident list `inc_v` and initial
 # step `h`.  Mutates `coords` in place; returns `(moved, evals)` where
 # `evals` counts incident-minimum scaled-Jacobian evaluations performed.
+# `normal` confines the steps to the plane orthogonal to it: a surface
+# family's interior node (the Quad9 centre) is a surface support, and the
+# measure rises when it leaves the surface, so unconfined steps drifted a
+# planar Quad9 centre 0.028 off its plane.
 function _p2_opt_relocate!(coords, fams, conns, inc_v, v::Integer,
                            h::Float64, hmin::Float64,
-                           itermax::Int, tolerance::Float64)
+                           itermax::Int, tolerance::Float64,
+                           normal::Union{Nothing,NTuple{3,Float64}}=nothing)
     f_old = _p2opt_node_jac(coords, fams, conns, inc_v)
     moved = false
     evals = 1
@@ -2593,6 +2623,10 @@ function _p2_opt_relocate!(coords, fams, conns, inc_v, v::Integer,
             coords[3,v] = oz
         end
         evals += 3
+        if normal !== nothing
+            along = gx*normal[1] + gy*normal[2] + gz*normal[3]
+            gx -= along*normal[1]; gy -= along*normal[2]; gz -= along*normal[3]
+        end
         gn = hypot(gx, gy, gz)
         if gn > 0 && isfinite(gn)
             inv = h / gn
@@ -3054,9 +3088,12 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
                     elen = _p2opt_incident_diameter(coords, fams, conns, inc_v)
                 end
                 (isfinite(elen) && elen > 0) || continue
+                normal = _p2opt_support_normal(coords, fams, conns, inc_v, mid,
+                                               interiors)
+                normal === false && continue
                 node_moved, node_evals = _p2_opt_relocate!(
                     coords, fams, conns, inc_v, mid,
-                    frac*elen, hfrac*elen, iters, tol)
+                    frac*elen, hfrac*elen, iters, tol, normal)
             else
                 # Parameter-space step scale: the entity's parameter range
                 # (the widest coordinate bound) plays the role `elen` plays

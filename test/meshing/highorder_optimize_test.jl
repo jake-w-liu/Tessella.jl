@@ -685,6 +685,9 @@ end
         @test _opt_oracle_min_scaled(coords, q9, Val(9)) > min0
         # center moved toward the square centroid; all other nodes bitwise
         @test norm(coords[:,center] .- target) < norm(warped .- target)
+        # The centre is a surface support: steps stay in the quad's plane
+        # (unconfined, the measure pulled it to z=0.028).
+        @test coords[3,center] == 0.0
         for v in axes(coords,2)
             v == center && continue
             @test coords[:,v] == before[:,v]
@@ -894,6 +897,7 @@ end
                 p,_,_,_ = api.mesh.get_node(UInt64(v))
                 if v == center
                     @test norm(p .- target) < norm(warped .- target)
+                    @test p[3] == 0.0
                 else
                     @test p == coords[:,v]
                 end
