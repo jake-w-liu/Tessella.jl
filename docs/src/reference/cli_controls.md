@@ -13,6 +13,18 @@ julia -m Tessella --version
 julia -m Tessella -3 file.geo -o mesh.msh -format msh2 -nopopup
 ```
 
+To use four threads for eligible meshing operations, start Julia with
+four threads and request them in the CLI.
+
+```sh
+julia --threads=4 -m Tessella -nt 4 -3 file.geo -o mesh.msh
+```
+
+`-nt` sets `General.NumThreads` for this run. A GEO script can limit the
+worker count separately for each dimension with `Mesh.MaxNumThreads1D`,
+`Mesh.MaxNumThreads2D` and `Mesh.MaxNumThreads3D`. When you call
+`Tessella.CLI.main` from Julia, these settings stay local to the CLI run.
+
 To install a `tessella` command with [Pkg Apps](https://pkgdocs.julialang.org/v1/apps/),
 run the following in Julia.
 
@@ -290,8 +302,8 @@ example, two crossing lines produce four edges sharing a single vertex.
 Mixed operations with points or curves require automatic result numbering
 and removal of both operand sets. Overlapping curves, closed cuts inside
 a face and cuts through a nonplanar face are unsupported. A rejected
-operation preserves the
-original geometry. In GEO, the diagnostic gives the reason before
+operation preserves the original geometry. In GEO, the diagnostic gives
+the reason before
 `Could not apply boolean operator`.
 
 ## Protecting input files

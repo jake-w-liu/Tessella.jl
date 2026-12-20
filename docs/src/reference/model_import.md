@@ -47,6 +47,11 @@ For example, a file written as `.msh41` is recognized by its MSH header.
 | STL | `.stl` | Welded facets on one discrete surface |
 | Other surface and line formats | `.off`, `.obj`, `.ply`, `.ply2`, `.wrl` | Supported surface records or VRML indexed face and line sets |
 
+STL imports combine ASCII solids or consecutive binary solids into a
+single surface. Tessella welds matching vertices across solids and
+rejects repeated triangles. For overlapping physical groups, use MSH
+to preserve shared faces and their memberships.
+
 The session skips MED node groups by default. Set
 `API.option("Mesh.MedImportGroupsOfNodes", 1)` before opening or merging
 to import grouped nodes as point elements. The standalone reader
