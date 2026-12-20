@@ -54,6 +54,7 @@ const _GM_LIBM = NamedTuple{_GM_LIBM_FUNS}(
 # standalone `sin`, so paired evaluations need the combined entry point.
 const _GM_SINCOS_STRET = Ref{Ptr{Cvoid}}(Ptr{Cvoid}(0))
 const _GM_SINCOS = Ref{Ptr{Cvoid}}(Ptr{Cvoid}(0))
+const _GM_SINCOS_COMPILED = Ref(false)
 
 function _gm_resolve_libm!()
     handle = _gm_mathlib_handle()
@@ -70,6 +71,8 @@ function _gm_resolve_libm!()
         Ptr{Cvoid}(0) :
         something(Libdl.dlsym(handle, "sincos"; throw_error=false),
                   Ptr{Cvoid}(0))
+    # A package image can be loaded by a process using --compile=min.
+    _GM_SINCOS_COMPILED[] = Base.JLOptions().compile_enabled in (1, 2)
     return nothing
 end
 
@@ -645,6 +648,18 @@ end
 @inline _gm_pow(x::Float64, y::Float64) = _GM_LIBM.pow[] == C_NULL ? x^y :
     ccall(_GM_LIBM.pow[], Float64, (Float64, Float64), x, y)
 
+# At -O0 the two Ref arguments to sincos escape to the heap at each
+# evaluation of a swept surface. Keep their storage local to the C call.
+# Pass the resolved address at runtime so a package image never embeds it.
+const _GM_SINCOS_IR = """
+    %fn = inttoptr i$(Sys.WORD_SIZE) %0 to ptr
+    %out = alloca [2 x double], align 8
+    %cos = getelementptr [2 x double], ptr %out, i32 0, i32 1
+    call void %fn(double %1, ptr %out, ptr %cos)
+    %pair = load [2 x double], ptr %out, align 8
+    ret [2 x double] %pair
+"""
+
 # Returns `(sin(x), cos(x))` through the toolchain's fused entry point —
 # `__sincos_stret` on macOS (two-double register struct return), `sincos` on
 # Linux (out-param form). Falls back to the separate shims, which in turn fall
@@ -653,6 +668,11 @@ end
     if _GM_SINCOS_STRET[] != C_NULL
         return ccall(_GM_SINCOS_STRET[], NTuple{2,Float64}, (Float64,), x)
     elseif _GM_SINCOS[] != C_NULL
+        if _GM_SINCOS_COMPILED[]
+            return Base.llvmcall(_GM_SINCOS_IR, NTuple{2,Float64},
+                                 Tuple{UInt,Float64}, UInt(_GM_SINCOS[]), x)
+        end
+        # The interpreter cannot execute llvmcall.
         s = Ref{Float64}(); c = Ref{Float64}()
         ccall(_GM_SINCOS[], Cvoid, (Float64, Ptr{Float64}, Ptr{Float64}), x, s, c)
         return (s[], c[])

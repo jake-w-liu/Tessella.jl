@@ -1,6 +1,25 @@
 using Test
 using Tessella
 
+@testset "Fused libm sincos preserves both output parameters" begin
+    g = Tessella.GmshLibm
+    ptr = g._GM_SINCOS[]
+    if ptr != C_NULL
+        # Use the ordinary C ABI as the oracle, including the sign of zero.
+        for x in (-0.0, 0.0, -0.4, 0.3, pi/2, -1.0e20, floatmax(Float64), Inf, NaN)
+            s = Ref{Float64}()
+            c = Ref{Float64}()
+            ccall(ptr, Cvoid, (Float64, Ptr{Float64}, Ptr{Float64}), x, s, c)
+            @test isequal(g._gm_sincos(x), (s[], c[]))
+        end
+        if Base.JLOptions().compile_enabled == 1
+            probe(x) = @allocated Tessella.GmshLibm._gm_sincos(x)
+            probe(0.3)
+            @test probe(0.3) == 0
+        end
+    end
+end
+
 @testset "Windows integer powers preserve large exponent direction" begin
     # Powers of two have an independent exact exponent oracle. Large integer
     # exponents belong to the primary log2l/exp2l path; their product must retain
