@@ -141,3 +141,40 @@ end
         A.finalize()
     end
 end
+
+@testset "Two chamfers at a non-right corner keep each face on its own plane" begin
+    # Chamfering two edges of a wedge that meet at its 45-degree corner:
+    # the chamfer face of the later edge took the earlier edge's plane
+    # record when both faces of the earlier edge bordered it, so the
+    # result depended on the request order ([5,8] 0.485978, [8,5]
+    # 0.491902; [5,7] 0.487614). Volumes are Gmsh 4.15.2's, which do not
+    # depend on the order.
+    occ=A.model.occ
+    for (lst,vol) in (([5,8],0.491901352817994),([8,5],0.491901352817994),
+                      ([5,7],0.489996951672795),([7,5],0.489996951672795),
+                      ([7,8],0.488900336708926),([8,7],0.488900336708926),
+                      ([2,5],0.491631132760734),([1,4],0.4905))
+        A.initialize(); A.option("General.Terminal",0)
+        try
+            v=occ.add_wedge(0,0,0,1,1,1); occ.synchronize()
+            f=[A.model.get_adjacencies(1,t)[1][1] for t in lst]
+            r=occ.chamfer([v],lst,f,[0.1]); occ.synchronize()
+            @test occ.get_mass(3,r[1][2])≈vol rtol=1e-12
+            # every plane face's vertices lie on its plane record
+            k=A.CURRENT[].occ_kernel; off=0.0
+            for ((d,t),fid) in k.bindings
+                d==2 || continue
+                fg=k.shapes[fid].geometry.geometry
+                get(fg,:occ,nothing)===:plane || continue
+                n=fg.axis./sqrt(sum(abs2,fg.axis))
+                for w in k.shapes[fid].children, (u,_) in k.shapes[w].geometry.uses,
+                        c in k.shapes[u].children
+                    off=max(off,abs(sum((k.shapes[c].geometry.point.-fg.center).*n)))
+                end
+            end
+            @test off<1e-12
+        finally
+            A.finalize()
+        end
+    end
+end

@@ -229,8 +229,8 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
             end
             nb[e]=gs
         end
-        src=_occ_xp_find(oe->haskey(old.efaces,oe) &&
-            all(g->g in near,old.efaces[oe]),blended)
+        src=_occ_xp_find(oe->_occ_xp_blend_of(kernel,old,oe,wedges[f],nb,near),
+                         blended)
         if src===nothing
             forder[f]=wedges[f]; continue
         end
@@ -512,6 +512,12 @@ function _occ_xp_orient!(kernel,old::_OCCExplorerSnapshot,faces,oldset,fmatch,
             center=_occ3_scale(_occ3_add(A0,B0),0.5)
             X=U; Y=_occ_dir(_occ3_sub(B0,A0))
             axis=_occ_cross(X,Y)
+            # the frame must carry the face's own boundary (a blend source
+            # taken from the wrong edge gave a chamfer face another one's
+            # plane, and a wrong volume)
+            _occ_xp_carries(kernel,sh,center,axis) || throw(ArgumentError(
+                "OCC.chamfer/fillet: the plane of a blend face misses its " *
+                "own boundary (internal error)"))
             r=_dot3(axis,_occ3_sub(s,center))<0; rv=r
         elseif _occ_xp_corner_face(kernel,efaces,f,fmatch)
             # a chamfer's corner triangle keeps its frame; its traces follow
@@ -657,6 +663,46 @@ function _occ_xp_parallel(old::_OCCExplorerSnapshot,oe,d)
     length(vs)==2 || return false
     sd=_occ_dir(_occ3_sub(old.vpos[vs[2]],old.vpos[vs[1]]))
     return abs(_dot3(sd,d))>1-1e-9
+end
+
+# Whether the new face with edges `es` (`nb`: the old faces each edge
+# borders; `near`: all of them) is the blend of the old edge `oe`: both
+# faces of `oe` border it and, for a straight edge, it runs along each of
+# them on a line parallel to `oe` (the chamfer or tangent lines). At a
+# corner that is not a right angle the blend of another edge can border
+# both faces of `oe` as well.
+function _occ_xp_blend_of(kernel,old::_OCCExplorerSnapshot,oe,es,nb,near)
+    haskey(old.efaces,oe) || return false
+    all(g->g in near,old.efaces[oe]) || return false
+    length(old.everts[oe])==2 || return true
+    for g in old.efaces[oe]
+        hit=false
+        for e in es
+            g in nb[e] || continue
+            ge=kernel.shapes[e].geometry.geometry
+            get(ge,:occ,nothing)===:line || continue
+            _occ_xp_parallel(old,oe,_occ_dir(ge.dir)) && (hit=true; break)
+        end
+        hit || return false
+    end
+    return true
+end
+
+# Whether the plane through `c` with normal `n` holds every vertex of the
+# face shape `sh`, within 1e-9 of the face's size.
+function _occ_xp_carries(kernel,sh,c,n)
+    nn=_occ_dir(n)
+    ext=0.0
+    for w in sh.children, (u,_) in kernel.shapes[w].geometry.uses,
+            v in kernel.shapes[u].children
+        ext=max(ext,_occ_modulus(_occ3_sub(kernel.shapes[v].geometry.point,c)))
+    end
+    for w in sh.children, (u,_) in kernel.shapes[w].geometry.uses,
+            v in kernel.shapes[u].children
+        abs(_dot3(_occ3_sub(kernel.shapes[v].geometry.point,c),nn))<=1e-9*ext ||
+            return false
+    end
+    return true
 end
 
 # Whether `src` is the first of the blended edges (in request order) at the
