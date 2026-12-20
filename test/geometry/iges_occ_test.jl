@@ -196,6 +196,24 @@ end
     end
 end
 
+@testset "IGES cyclic boundaries and huge indices fail cleanly" begin
+    # A 141 listing itself or a 142 whose model-space curve is itself
+    # recursed until the stack overflowed; a vertex or edge index near
+    # 2^62 wrapped the record offset negative and threw a BoundsError.
+    for name in ("occ_iges_cyclic_141.igs","occ_iges_cyclic_142.igs",
+                 "occ_iges_edge_index_overflow.igs",
+                 "occ_iges_vertex_index_overflow.igs")
+        m=GeoModel(); k0=deepcopy(m.occ_kernel)
+        err=try
+            _model_occ_import_shapes(m,joinpath(FIXTURES,name)); nothing
+        catch e
+            e
+        end
+        @test err isa ArgumentError
+        @test m.occ_kernel==k0
+    end
+end
+
 @testset "IGES unsupported-entity blockers" begin
     mktempdir() do dir
         # 104 conic arc — no supported geometry root at all.

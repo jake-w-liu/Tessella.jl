@@ -821,9 +821,11 @@ function _occ_iges_502_point(ctx::_OCCIgesCtx,vde::Int,idx::Int)
         "List (type 502)"))
     push!(ctx.referenced,vde)
     rec=BRep._iges_rec(ctx.params,ctx.bad,vde,ctx.caller)
-    base=3+3*(idx-1)
-    (idx>=1 && length(rec)>=base+2) || throw(ArgumentError(
+    # compare the index, not 3idx (a huge index wrapped negative and read
+    # the record out of bounds)
+    (1<=idx<=(length(rec)-2)÷3) || throw(ArgumentError(
         "$(ctx.caller): vertex list #$vde is truncated at index $idx"))
+    base=3+3*(idx-1)
     return _occ_iges_pt(ctx,vde,(rec[base],rec[base+1],rec[base+2]))
 end
 
@@ -866,9 +868,9 @@ function _occ_iges_edge504_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                 ede::Int,ndx::Int)
     push!(ctx.referenced,ede)
     erec=BRep._iges_rec(ctx.params,ctx.bad,ede,ctx.caller)
-    base=3+5*(ndx-1)
-    (ndx>=1 && length(erec)>=base+4) || throw(ArgumentError(
+    (1<=ndx<=(length(erec)-2)÷5) || throw(ArgumentError(
         "$(ctx.caller): edge list #$ede is truncated at edge $ndx"))
+    base=3+5*(ndx-1)
     cde=BRep._iges_param_int(erec,base,ctx.caller,"edge curve")
     svp=BRep._iges_param_int(erec,base+1,ctx.caller,
         "edge start vertex list")
@@ -968,9 +970,27 @@ function _occ_iges_member_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
 end
 
 # Resolve one boundary/loop entity de to ordered (ecid,rev) uses.
+# A 142 or 141 that reaches itself again (its model-space curve or a
+# member pointing back) is a cycle; recursing on it overflowed the stack.
 function _occ_iges_boundary_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                  de::Int;expected_surface::Int=0,
-                                 prev_end=nothing)
+                                 prev_end=nothing,active=Set{Int}())
+    de in active && throw(ArgumentError(
+        "$(ctx.caller): IGES boundary #$de refers back to itself"))
+    length(active)<128 || throw(ArgumentError(
+        "$(ctx.caller): IGES boundary #$de nests deeper than 128 levels"))
+    push!(active,de)
+    try
+        return _occ_iges_boundary_step!(ctx,synth,de,expected_surface,
+                                        prev_end,active)
+    finally
+        delete!(active,de)
+    end
+end
+
+function _occ_iges_boundary_step!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
+                                  de::Int,expected_surface::Int,prev_end,
+                                  active::Set{Int})
     push!(ctx.referenced,de)
     t=get(ctx.types,de,0);caller=ctx.caller
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
@@ -986,7 +1006,7 @@ function _occ_iges_boundary_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
         pde=BRep._iges_param_int(rec,4,caller,"parametric curve")
         cde=BRep._iges_param_int(rec,5,caller,"model-space curve")
         cde!=0 && return _occ_iges_boundary_uses!(ctx,synth,cde;
-            prev_end=prev_end)
+            prev_end=prev_end,active=active)
         pde!=0 || throw(ArgumentError(
             "$caller: curve-on-surface #$de carries neither a " *
             "model-space nor a parametric curve"))
@@ -1018,7 +1038,7 @@ function _occ_iges_boundary_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                 "$caller: boundary #$de uses orientation flag $mflag"))
             part=_occ_iges_boundary_uses!(ctx,synth,mde;
                 prev_end=isempty(uses) ? prev_end :
-                    _occ_iges_use_end(ctx,uses[end]))
+                    _occ_iges_use_end(ctx,uses[end]),active=active)
             mflag==2 && (part=reverse!([(e,!r) for (e,r) in part]))
             append!(uses,part)
         end
