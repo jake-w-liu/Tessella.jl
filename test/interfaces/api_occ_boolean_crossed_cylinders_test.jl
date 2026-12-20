@@ -687,4 +687,105 @@ end
         end
     end
 end
+
+# The ball joint united in one operation: the rod's rim and the cross rod's
+# rim cross on the ball where the two rods meet it, three operands' faces
+# meeting inside all three. Nothing cut the sections there and the union
+# left "Curve[17] must occur once on each of two distinct surfaces". Its
+# volume is exact by inclusion-exclusion (the rods' common part inside the
+# ball integrated to 1e-15); Gmsh 4.15.2's one-step union is 7e-6 short.
+# The joint then extends with a thicker coaxial rod, as in a coax pin: the
+# ball's face of the joint carries a fitted rim ending 1.7e-7 off the exact
+# one in its chart, and that face's wire fell apart in the second union.
+@testset "Ball joint united in one operation, then extended" begin
+    if Base.JLOptions().compile_enabled==1
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_cylinder(0,0,0,0,0,0.01848,0.00152;tag=1)
+            occ.add_sphere(0,0,0.01848,0.002;tag=2)
+            occ.add_cylinder(0,0,0.01848,0,0.00836,0,0.00152;tag=3)
+            pin,_=occ.fuse([(3,1)],[(3,2),(3,3)])
+            occ.synchronize()
+            joint=2.039933578732133e-7
+            @test length(pin)==1
+            @test occ.get_mass(only(pin)...)≈joint rtol=1e-7
+            @test length(A.model.get_entities(2))==5
+            occ.add_cylinder(0,0.00836,0.01848,0,0.013,0,0.00225;tag=10)
+            out,_=occ.fuse(pin,[(3,10)])
+            occ.synchronize()
+            @test length(out)==1
+            @test occ.get_mass(only(out)...)≈joint+π*0.00225^2*0.013 rtol=1e-7
+            # closed but for the ball's degenerate pole edge
+            faces=A.model.get_boundary(out,false,true,false)
+            open=A.model.get_boundary(faces,true,true,false)
+            @test all(c->occ.get_mass(1,abs(c[2]))<1e-12,open)
+        finally
+            A.finalize()
+        end
+    end
+end
+
+# A tee of a cylinder and a branch from its axis. With radii equal to 1e-12
+# the section is the two ellipses of equal radii, crossing where the
+# cylinders touch; the branch's seam pierced the main cylinder 4.2e-9 from
+# that point, the ellipses were tied to the pierce, and at the origin the
+# fuse stopped with "Curve[6] geometry is inconsistent with its endpoints"
+# (at an offset of 100 it already matched Gmsh). Radii 1e-8 apart give a
+# section whose two branches pass 8.5e-7 apart where the cylinders nearly
+# touch, within the reach of the trace's end anchoring: refused, and the
+# model is unchanged (1e-7 apart they are cut, above).
+# Unequal radii below a millimetre failed outright: a fitted section's end
+# 3.4e-4 above the branch's bottom circle was anchored onto it in uv.
+@testset "Tees of near-equal and of sub-millimetre cylinders" begin
+    if Base.JLOptions().compile_enabled==1
+        function simpson(f,a,b,n=2000)
+            h=(b-a)/n;s=f(a)+f(b)
+            for i in 1:n-1
+                s+=(isodd(i) ? 4 : 2)*f(a+i*h)
+            end
+            return s*h/3
+        end
+        # the branch's part inside the main cylinder of radius R ≥ r
+        common(R,r)=4*simpson(t->sqrt(R^2-r^2*sin(t)^2)*r^2*cos(t)^2,0,π/2)
+        tee(r,R)=6r*π*R^2+3r*π*r^2-common(R,r)
+        function fuse(r,R)
+            A.initialize()
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            a=occ.add_cylinder(0,-3r,0,0,6r,0,R)
+            b=occ.add_cylinder(0,0,0,0,0,3r,r)
+            return occ,a,b
+        end
+        try
+            occ,a,b=fuse(0.003,0.003*(1+1e-12))
+            out,_=occ.fuse([(3,a)],[(3,b)])
+            occ.synchronize()
+            @test length(out)==1
+            @test occ.get_mass(only(out)...)≈(9π-8/3)*0.003^3 rtol=1e-9
+        finally
+            A.finalize()
+        end
+        try
+            occ,a,b=fuse(0.003,0.003*(1+1e-8))
+            before=[length(occ.get_entities(d)) for d in 0:3]
+            @test_throws "nearly touch" occ.fuse([(3,a)],[(3,b)])
+            @test [length(occ.get_entities(d)) for d in 0:3]==before
+        finally
+            A.finalize()
+        end
+        for (r,R) in ((3e-4,4.5e-4),(3e-6,3.03e-6))
+            try
+                occ,a,b=fuse(r,R)
+                out,_=occ.fuse([(3,a)],[(3,b)])
+                occ.synchronize()
+                @test length(out)==1
+                @test occ.get_mass(only(out)...)≈tee(r,R) rtol=1e-8
+            finally
+                A.finalize()
+            end
+        end
+    end
+end
 end
