@@ -219,4 +219,77 @@ const _TET_FACES_MSH="""
         @test counts[(3,1)][2]==0
     end
 end
+
+# Gmsh 4.15.2 mesh of an OpenCASCADE unit disk with its point, circle and
+# face renumbered 3, 5 and 7; the closed circle lists its vertex twice.
+const _DISK_MSH="""
+    \$MeshFormat
+    4.1 0 8
+    \$EndMeshFormat
+    \$Entities
+    1 1 1 0
+    3 1 0 0 0
+    5 -1.0000001 -1.0000001 -1e-07 1.0000001 1.0000001 1e-07 0 2 3 -3
+    7 -1.0000001 -1.0000001 -1e-07 1.0000001 1.0000001 1e-07 0 1 5
+    \$EndEntities
+    \$Nodes
+    3 8 1 8
+    0 3 0 1
+    1
+    1 0 0
+    1 5 0 6
+    2
+    3
+    4
+    5
+    6
+    7
+    0.6234898018587336 0.7818314824680298 0
+    -0.2225209339563143 0.9749279121818236 0
+    -0.900968867902419 0.4338837391175582 0
+    -0.9009688679024191 -0.433883739117558 0
+    -0.2225209339563146 -0.9749279121818236 0
+    0.6234898018587334 -0.7818314824680299 0
+    2 7 0 1
+    8
+    1.520288840329713e-17 -7.784672907807423e-18 0
+    \$EndNodes
+    \$Elements
+    3 15 1 15
+    0 3 15 1
+    1 1
+    1 5 1 7
+    2 1 2
+    3 2 3
+    4 3 4
+    5 4 5
+    6 5 6
+    7 6 7
+    8 7 1
+    2 7 2 7
+    9 4 8 3
+    10 5 8 4
+    11 3 8 2
+    12 6 8 5
+    13 2 8 1
+    14 7 8 6
+    15 1 8 7
+    \$EndElements
+    """
+
+# `matchEdges` pairs a closed model curve with a closed mesh curve (Gmsh
+# 4.15.2: 6 nodes and 7 segments on the circle, 7 triangles on the face).
+@testset "Matching pairs closed curves" begin
+    mktempdir() do directory
+        counts=_matched_counts(directory,"""
+            SetFactory("OpenCASCADE");
+            Disk(1) = {0,0,0,1};
+            Geometry.MatchGeomAndMesh=1;
+            Merge "disk.msh";
+            """,("disk.msh"=>_DISK_MSH,))
+        @test counts[(1,1)][1:2]==(6,7)
+        @test counts[(2,1)][2]==7
+        @test counts[(0,1)][3]==[1.0,0.0,0.0]
+    end
+end
 end

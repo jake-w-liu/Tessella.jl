@@ -257,7 +257,9 @@ function _geo_match_entities(m::GeoModel,incoming::MixedMesh,tol::Float64,
     closed_curves=Set{Int32}()
     for mtag in bydim[2]
         b=get(inbound,(1,mtag),Set{Int32}())
-        if isempty(b)
+        # `matchEdges` calls a curve closed when its begin and end vertices
+        # coincide; MSH 4.1 lists that one vertex twice (`p -p`).
+        if length(b)<=1
             push!(closed_curves,mtag)
         else
             for p in b
