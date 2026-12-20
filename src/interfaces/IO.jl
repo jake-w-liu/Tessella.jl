@@ -18451,30 +18451,44 @@ end
 
 @inline _io_dim(msh::Int)=msh_spec(msh).dim
 
-# Element string tables (upstream getStringForTOCHNOG / getStringForKEY /
-# getStringForRAD); families with no entry are skipped upstream (`typ==nullptr`).
+# TOCHNOG element strings (upstream getStringForTOCHNOG); families with no
+# entry are skipped upstream (`typ==nullptr`).
 const _TOCHNOG_STRINGS=Dict{Int,String}(1=>"-bar2",8=>"-bar3",2=>"-tria3",
     9=>"-tria6",3=>"-quad4",10=>"-quad9",4=>"-tet4",11=>"-tet10",5=>"-hex8",
     17=>"-hex20",12=>"-hex27")
-const _KEY_STRINGS=Dict{Int,String}(1=>"_BEAM",8=>"_BEAM_ELBOW",2=>"_SHELL",
-    9=>"_SHELL",3=>"_SHELL",16=>"_SHELL",4=>"_SOLID",11=>"_SOLID",
-    5=>"_SOLID",17=>"_SOLID_H20",12=>"_SOLID_H27",6=>"_SOLID",7=>"_SOLID")
-const _RAD_STRINGS=Dict{Int,String}(1=>"/TRUSS",8=>"/BEAM",2=>"/SH3N",
-    9=>"/SHELL",3=>"/SHELL",16=>"/SHELL",4=>"/TETRA4",11=>"/TETRA10",
-    5=>"/BRICK",17=>"/BRIC20",12=>"/BRIC20",6=>"/BRICK",7=>"/BRICK")
-# KEY/RAD vertex orders reuse the BDF map for tets/prisms and the UNV map for
-# lines (upstream MLine::getVertexKEY/RAD = getVertexUNV, tet/prism = BDF);
-# hex20/hex27 use the upstream KEY and RAD tables below.
+# LS-DYNA and RADIOSS element strings follow the Gmsh element classes
+# (`getStringForKEY`/`getStringForRAD`): MLineN, MTriangle6/N,
+# MQuadrangle8/9/N, MTetrahedronN, MHexahedronN and MPrism18/N inherit their
+# base class string. Points, pyramids and trihedra have none upstream; they
+# are skipped (RADIOSS also skips pyramids, which upstream never loops over).
+function _deck_string(msh::Int,rad::Bool)
+    spec=msh_spec(msh);family=spec.family
+    family===:lin && return msh==8 ? (rad ? "/BEAM" : "_BEAM_ELBOW") :
+        (rad ? "/TRUSS" : "_BEAM")
+    family===:tri && return rad ? "/SH3N" : "_SHELL"
+    family===:qua && return rad ? "/SHELL" : "_SHELL"
+    family===:tet && return rad ? (msh==11 ? "/TETRA10" : "/TETRA4") : "_SOLID"
+    family===:hex && return msh==17 ? (rad ? "/BRIC20" : "_SOLID_H20") :
+        msh==12 ? (rad ? "/BRIC20" : "_SOLID_H27") : (rad ? "/BRICK" : "_SOLID")
+    family===:pri && return msh==18 && !rad ? "_SOLID_P15" :
+        (rad ? "/BRICK" : "_SOLID")
+    return nothing
+end
+# `getVertexKEY`/`getVertexRAD` (1-based): file slot k holds the element's
+# local node perm[k]. MLine3 uses getVertexUNV, MTetrahedron10 and (KEY only)
+# MPrism15 use getVertexBDF, and the 20/27-node hexahedra have their own
+# tables. Every other type is written in Gmsh order.
 const _KEY_PERM=Dict{Int,NTuple{N,Int} where N}(
-    8=>(1,3,2),11=>(1,5,2,6,3,7,8,10,9,4),
-    18=>(1,7,2,10,3,8,9,11,12,4,13,5,15,6,14),
+    8=>(1,3,2),
+    11=>(1,2,3,4,5,6,7,8,10,9),
+    18=>(1,2,3,4,5,6,7,10,8,9,11,12,13,15,14),
     17=>(1,2,3,4,5,6,7,8,9,12,14,10,17,19,20,18,11,13,15,16),
-    19=>(1,2,3,4,5,6,7,8,9,12,14,10,17,19,20,18,11,13,15,16,27,21,26,22,24,25,23))
+    12=>(1,2,3,4,5,6,7,8,9,12,14,10,17,19,20,18,11,13,15,16,27,21,26,22,24,25,23))
 const _RAD_PERM=Dict{Int,NTuple{N,Int} where N}(
-    8=>(1,3,2),11=>(1,5,2,6,3,7,8,10,9,4),
-    18=>(1,7,2,10,3,8,9,11,12,4,13,5,15,6,14),
+    8=>(1,3,2),
+    11=>(1,2,3,4,5,6,7,8,10,9),
     17=>(1,2,3,4,5,6,7,8,9,12,14,10,11,13,15,16,17,19,20,18),
-    19=>(1,2,3,4,5,6,7,8,9,12,14,10,11,13,15,16,17,19,20,18,20,21,22,23,24,25,26))
+    12=>(1,2,3,4,5,6,7,8,9,12,14,10,11,13,15,16,17,19,20,18,21,22,23,24,25,26,27))
 # MATLAB LOAD_GMSH2 section name per MSH type (upstream getMATLABName; types
 # absent here have getTypeForMSH()==0 upstream and are skipped).
 const _MATLAB_NAMES=Dict{Int,String}(1=>"LINES",2=>"TRIANGLES",3=>"QUADS",
@@ -19307,6 +19321,76 @@ function write_wrl(path,input_mesh;scaling_factor::Real=1.0)
     return path
 end
 
+# Element numbers shared by element records and set lists: the external
+# element tags when the mesh carries them, otherwise 1..N in block order.
+function _deck_cell_uids(m::MixedMesh)
+    uids=Vector{Vector{UInt64}}(undef,length(m.blocks));counter=UInt64(0)
+    for (bi,block) in enumerate(m.blocks)
+        ids=Vector{UInt64}(undef,size(block.nodes,2))
+        for j in eachindex(ids)
+            counter+=UInt64(1)
+            ids[j]=_foreign_cell_uid(m,bi,j,counter)
+        end
+        uids[bi]=ids
+    end
+    return uids
+end
+
+# Upstream writes one element section per (entity, element vector): entities
+# by dimension and tag, then triangles before quadrangles and tetrahedra,
+# hexahedra, prisms, pyramids. The first element names the section.
+const _DECK_FAMILY_RANK=Dict{Symbol,Int}(:pnt=>1,:lin=>1,:tri=>1,:qua=>2,
+    :tet=>1,:hex=>2,:pri=>3,:pyr=>4,:trih=>5)
+
+function _deck_sections(m::MixedMesh,rad::Bool)
+    buckets=Dict{Tuple{Int,Int64,Int},Vector{Tuple{Int,Int}}}()
+    for (bi,block) in enumerate(m.blocks)
+        block isa ElementBlock || continue
+        spec=msh_spec(block.msh)
+        rank=get(_DECK_FAMILY_RANK,spec.family,6)
+        for j in axes(block.nodes,2)
+            key=(spec.dim,_foreign_cell_entity(m,bi,j),rank)
+            push!(get!(()->Tuple{Int,Int}[],buckets,key),(bi,j))
+        end
+    end
+    sections=Tuple{Int,Int64,String,Vector{Tuple{Int,Int}}}[]
+    for key in sort!(collect(keys(buckets)))
+        cells=buckets[key]
+        typ=_deck_string(m.blocks[cells[1][1]].msh,rad)
+        typ===nothing && continue
+        push!(sections,(key[1],key[2],typ,cells))
+    end
+    return sections
+end
+
+# `physicalName(model, dim, num)` of the KEY/RAD writers: the name of
+# physical group `num`, or `PhysicalVolume|Surface|Line<num>` (points also
+# use `PhysicalLine`), with spaces replaced by underscores.
+function _deck_physical_name(m::MixedMesh,dim::Int,num::Integer)
+    name=get(m.physical_names,(dim,Int(num)),"")
+    isempty(name) && (name=string(dim==3 ? "PhysicalVolume" :
+        dim==2 ? "PhysicalSurface" : "PhysicalLine",num))
+    return replace(name,' '=>'_')
+end
+
+# MElement::writeKEY node fields: tet4 repeats node 4 into slots 5–8, penta6
+# writes n1..n5,n5,n6,n6, a 3-node shell repeats node 3, a 6-node shell
+# writes n1,n2,n3,n3,n4,n5,n6,n6 and a 3-node beam writes n1,n2, six zeros
+# and n3.
+function _key_node_fields(dim::Int,nid::Vector{Int64})
+    n=length(nid)
+    if dim==3
+        n==4 && return Int64[nid[1],nid[2],nid[3],nid[4],nid[4],nid[4],nid[4],nid[4]]
+        n==6 && return Int64[nid[1],nid[2],nid[3],nid[4],nid[5],nid[5],nid[6],nid[6]]
+    elseif dim==2
+        n==3 && return Int64[nid[1],nid[2],nid[3],nid[3]]
+        n==6 && return Int64[nid[1],nid[2],nid[3],nid[3],nid[4],nid[5],nid[6],nid[6]]
+    elseif dim==1
+        n==3 && return Int64[nid[1],nid[2],0,0,0,0,0,0,nid[3]]
+    end
+    return nid
+end
+
 # ── LS-DYNA keyword (.key) ───────────────────────────────────────────────────
 """
     write_key(path, mesh)
@@ -19314,20 +19398,23 @@ end
 Write a `Mesh`/`MixedMesh` as an LS-DYNA keyword deck (`*KEYWORD`, `*TITLE`,
 `*NODE` rows `%ld, %.12g, %.12g, %.12g`, per-entity `*ELEMENT_<KIND>` sections
 with the upstream `partID(dim,tag)=dim*1e6+tag` part id, `*SET_*_LIST`
-physical-group sections, `*END`). Implements the upstream node-filling rules:
-tet4 repeats node 4 into slots 4–8, penta6 into 7–8/5–6 pattern, tri3 shell
-repeats node 3, 6-node shell expands to 8, 3-node beam appends its third node
-on a second field.
+physical-group sections, `*END`). Element sections, strings, node orders and
+node fields follow Gmsh's `GModel::writeKEY`/`MElement::writeKEY`: tet4
+repeats node 4 into slots 5–8, penta6 writes `n1..n5,n5,n6,n6`, a 3-node
+shell repeats node 3, a 6-node shell expands to 8 fields and a 3-node beam
+puts its third node in the ninth field. Points and pyramids have no LS-DYNA
+string upstream and are skipped. Element records and set lists share the
+external element tags, or 1..N in block order without them.
 """
 function write_key(path,input_mesh;scaling_factor::Real=1.0)
     caller="write_key"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
         "$caller: mesh must be a Mesh or MixedMesh"))
-    # Element families without an upstream KEY mnemonic are skipped
-    # (upstream getStringForKEY returns nullptr), including point cells.
     target,parent=_foreign_target(path,caller)
     labels=_dense_labels(m)
+    uids=_deck_cell_uids(m)
+    sections=_deck_sections(m,false)
     mktemp(parent) do temporary,io
         println(io,"\$# LS-DYNA Keyword file created by Gmsh")
         println(io,"*KEYWORD")
@@ -19339,81 +19426,42 @@ function write_key(path,input_mesh;scaling_factor::Real=1.0)
                 ", ",@sprintf("%.12g",m.coords[2,i]*scaling_factor),", ",
                 @sprintf("%.12g",m.coords[3,i]*scaling_factor))
         end
-        # Per-entity element sections in entity order per dim (upstream loops
-        # points, lines, surfaces, volumes in entity iteration order).
-        for wanted in (0,1,2,3)
-            seen=Dict{Int64,Vector{Int}}()
-            for (bi,block) in enumerate(m.blocks)
-                block isa ElementBlock && _io_dim(block.msh)==wanted || continue
-                seen[_foreign_cell_entity(m,bi,1)]=Int[]
-            end
-            for (bi,block) in enumerate(m.blocks)
-                block isa ElementBlock && _io_dim(block.msh)==wanted || continue
-                typ=get(_KEY_STRINGS,block.msh,nothing)
-                typ===nothing && continue
-                for etag in sort!(collect(keys(seen)))
-                    rows=[j for j in 1:size(block.nodes,2) if
-                        _foreign_cell_entity(m,bi,j)==etag]
-                    isempty(rows) && continue
-                    pid=wanted*1000000+etag
-                    println(io,"*ELEMENT",typ)
-                    println(io,"\$#SET_ELEMENT=",etag)
-                    counter=UInt64(0)
-                    for j in rows
-                        elnum=_foreign_cell_uid(m,bi,j,UInt64(j))
-                        print(io,elnum,", ",pid,", ")
-                        n=size(block.nodes,1)
-                        perm=get(_KEY_PERM,block.msh,nothing)
-                        nid=[labels[block.nodes[_perm_apply(perm,n,k),j]]
-                            for k in 1:n]
-                        d=_io_dim(block.msh)
-                        if d==3
-                            if n==4
-                                append!(nid,fill(nid[4],4))
-                            elseif n==6
-                                nid=[nid[1:6];nid[6];nid[6]]
-                            end
-                            length(nid)<8 && append!(nid,fill(0,8-length(nid)))
-                        elseif d==2
-                            if n==3
-                                nid=[nid;nid[3]]
-                            elseif n==6
-                                nid=[nid[1:3];nid[3];nid[4:6];nid[6]]
-                            end
-                        elseif d==1 && n==3
-                            # 3-node beam: third node written on the 9th field.
-                            append!(nid,fill(0,6));push!(nid,nid[3])
-                        end
-                        for (i,v) in enumerate(nid)
-                            print(io,v)
-                            i!=length(nid) && print(io,", ")
-                            mod(i+1,10)==0 && i!=length(nid) && println(io)
-                        end
-                        println(io)
+        for (dim,etag,typ,cells) in sections
+            pid=dim*1000000+etag
+            println(io,"*ELEMENT",typ)
+            println(io,"\$#SET_ELEMENT=",_deck_physical_name(m,dim,etag),etag)
+            for (bi,j) in cells
+                block=m.blocks[bi];n=size(block.nodes,1)
+                perm=get(_KEY_PERM,block.msh,nothing)
+                nid=Int64[labels[block.nodes[_perm_apply(perm,n,k),j]] for k in 1:n]
+                nid=_key_node_fields(dim,nid)
+                print(io,uids[bi][j],", ",pid,", ")
+                for (i,v) in enumerate(nid)
+                    print(io,v)
+                    if i!=length(nid)
+                        print(io,", ")
+                        mod(i+1,10)==0 && println(io)
                     end
                 end
+                println(io)
             end
         end
         # *SET_<SOLID|SHELL|BEAM|NODE>_LIST per physical tag.
         sets=Dict{Tuple{Int,Int64},Vector{UInt64}}()
-        counter=UInt64(0)
         for (bi,block) in enumerate(m.blocks)
             block isa ElementBlock || continue
             for j in 1:size(block.nodes,2)
-                counter+=UInt64(1)
                 tag=Int64(block.tags[j]);tag==0 && continue
-                push!(get!(sets,(_io_dim(block.msh),tag),UInt64[]),
-                    _foreign_cell_uid(m,bi,j,counter))
+                push!(get!(sets,(_io_dim(block.msh),tag),UInt64[]),uids[bi][j])
             end
         end
         setid=0
-        for ((d,tag),uids) in sort!(collect(sets);by=first)
+        for ((d,tag),ids) in sort!(collect(sets);by=first)
             kind=d==3 ? "SOLID" : d==2 ? "SHELL" : d==1 ? "BEAM" : "NODE"
             setid+=1
-            println(io,"*SET_",kind,"_LIST")
-            println(io,"\$# ",tag)
-            println(io,setid)
-            for (n,uid) in enumerate(uids)
+            print(io,"*SET_",kind,"_LIST\n\$# ",_deck_physical_name(m,d,tag),
+                "\n",setid)
+            for (n,uid) in enumerate(ids)
                 mod(n-1,8)==0 ? print(io,"\n",uid) : print(io,", ",uid)
             end
             println(io)
@@ -19425,6 +19473,37 @@ function write_key(path,input_mesh;scaling_factor::Real=1.0)
     return path
 end
 
+# MElement::writeRAD records: `%10d` fields, the element number first. A
+# penta6 becomes the degenerate brick n4,n1,n3,n6,n5,n2,n2,n5, a tet10 puts
+# its nodes on the next line, 20- and 27-node solids write their first 20
+# nodes as 8/8/4 lines and a 6-node shell expands to 8 fields.
+function _rad_record(io,num::Integer,dim::Int,nid::Vector{Int64})
+    n=length(nid)
+    print(io,@sprintf("%10d",num))
+    if dim==3
+        if n==6
+            nid=Int64[nid[4],nid[1],nid[3],nid[6],nid[5],nid[2],nid[2],nid[5]]
+        elseif n==10
+            print(io,"\n")
+        elseif n==20 || n==27
+            for (first,last) in ((1,8),(9,16),(17,20))
+                for i in first:last
+                    print(io,@sprintf("%10d",nid[i]))
+                end
+                print(io,"\n")
+            end
+            return nothing
+        end
+    elseif dim==2 && n==6
+        nid=Int64[nid[1],nid[2],nid[3],nid[3],nid[4],nid[5],nid[6],nid[6]]
+    end
+    for v in nid
+        print(io,@sprintf("%10d",v))
+    end
+    print(io,"\n")
+    return nothing
+end
+
 # ── RADIOSS starter (.rad) ───────────────────────────────────────────────────
 """
     write_rad(path, mesh)
@@ -19432,18 +19511,23 @@ end
 Write a `Mesh`/`MixedMesh` as a RADIOSS starter deck (`#RADIOSS STARTER`,
 `/BEGIN` header, `/NODE` `%10ld%20g` rows, per-entity `<TYPE>/<part>` blocks
 with `%10d` element records, `/GRSH3N/SH3N` physical-group sections for
-triangles and `/GR...` element sets, `*`-free Radioss syntax). Implements the
-upstream degenerate-node fills (penta→brick pattern, tet4 4-node records).
+triangles, `*`-free Radioss syntax). Element sections, strings, node orders
+and record layouts follow Gmsh's `GModel::writeRAD`/`MElement::writeRAD`:
+penta6 is written as a degenerate brick, tet10 nodes start on a new line,
+20/27-node solids use 8/8/4-node lines (27-node bricks as BRIC20) and a
+6-node shell expands to 8 fields. Points and pyramids are skipped like
+upstream. Element records and sets share the external element tags, or 1..N
+in block order without them.
 """
 function write_rad(path,input_mesh;scaling_factor::Real=1.0)
     caller="write_rad"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
         "$caller: mesh must be a Mesh or MixedMesh"))
-    # Element families without an upstream RAD card are skipped
-    # (upstream getStringForRAD returns nullptr), including point cells.
     target,parent=_foreign_target(path,caller)
     labels=_dense_labels(m)
+    uids=_deck_cell_uids(m)
+    sections=_deck_sections(m,true)
     beginname=basename(target)
     for pat in ("_0000.rad",".rad")
         endswith(beginname,pat) && (beginname=beginname[1:end-length(pat)])
@@ -19465,55 +19549,25 @@ function write_rad(path,input_mesh;scaling_factor::Real=1.0)
                 m.coords[1,i]*scaling_factor,m.coords[2,i]*scaling_factor,
                 m.coords[3,i]*scaling_factor))
         end
-        # Per-entity blocks per dimension, upstream entity order.
-        for wanted in (0,1,2,3)
-            for (bi,block) in enumerate(m.blocks)
-                block isa ElementBlock && _io_dim(block.msh)==wanted || continue
-                typ=get(_RAD_STRINGS,block.msh,nothing)
-                typ===nothing && continue
-                byent=Dict{Int64,Vector{Int}}()
-                for j in 1:size(block.nodes,2)
-                    push!(get!(byent,_foreign_cell_entity(m,bi,j),Int[]),j)
-                end
-                for (etag,rows) in sort!(collect(byent);by=first)
-                    pid=wanted*1000000+etag
-                    println(io,typ,"/",pid)
-                    println(io,"#SET_ELEMENT=",etag)
-                    perm=get(_RAD_PERM,block.msh,nothing)
-                    for j in rows
-                        elnum=_foreign_cell_uid(m,bi,j,UInt64(j))
-                        n=size(block.nodes,1)
-                        nid=[labels[block.nodes[_perm_apply(perm,n,k),j]]
-                            for k in 1:n]
-                        d=_io_dim(block.msh)
-                        if d==3 && n==6
-                            # penta6 degenerated to brick — upstream
-                            # writeRAD's slot swap produces source positions
-                            # [4,1,3,6,5,2,2,5].
-                            nid=[nid[4],nid[1],nid[3],nid[6],nid[5],nid[2],
-                                nid[2],nid[5]]
-                        end
-                        print(io,@sprintf("%10d",elnum))
-                        for v in nid
-                            print(io,@sprintf("%10d",v))
-                        end
-                        println(io)
-                    end
-                end
+        for (dim,etag,typ,cells) in sections
+            pid=dim*1000000+etag
+            println(io,typ,"/",pid)
+            println(io,"#SET_ELEMENT=",_deck_physical_name(m,dim,etag),etag)
+            for (bi,j) in cells
+                block=m.blocks[bi];n=size(block.nodes,1)
+                perm=get(_RAD_PERM,block.msh,nothing)
+                nid=Int64[labels[block.nodes[_perm_apply(perm,n,k),j]] for k in 1:n]
+                _rad_record(io,uids[bi][j],dim,nid)
             end
         end
-        # /GRSH3N/SH3N physical-group sections for 3-node shells, then
-        # generic /GRPART-style element lists per physical tag.
-        sets=Dict{Tuple{Int,Int64},Vector{Tuple{Int,Int64}}}()
-        counter=UInt64(0)
+        # /GRSH3N/SH3N physical-group sections for 3-node shells.
+        sets=Dict{Tuple{Int,Int64},Vector{Tuple{Int,UInt64}}}()
         for (bi,block) in enumerate(m.blocks)
             block isa ElementBlock || continue
             for j in 1:size(block.nodes,2)
-                counter+=UInt64(1)
                 tag=Int64(block.tags[j]);tag==0 && continue
                 push!(get!(sets,(_io_dim(block.msh),tag),
-                    Tuple{Int,Int64}[]),(size(block.nodes,1),
-                    _foreign_cell_uid(m,bi,j,counter)))
+                    Tuple{Int,UInt64}[]),(size(block.nodes,1),uids[bi][j]))
             end
         end
         setid=0
@@ -19523,7 +19577,7 @@ function write_rad(path,input_mesh;scaling_factor::Real=1.0)
             isempty(tris) && continue
             setid+=1
             println(io,"/GRSH3N/SH3N/",setid)
-            println(io,tag)
+            println(io,_deck_physical_name(m,d,tag))
             for (n,uid) in enumerate(tris)
                 print(io,@sprintf("%10d",uid))
                 mod(n,8)==0 && println(io)

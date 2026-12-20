@@ -308,3 +308,88 @@ end
         _SD_API.finalize()
     end
 end
+
+# Element sections of Gmsh 4.15.2's writeKEY/writeRAD for one element of each
+# type on entity 1 (node tags 1..n, element tag 1), captured from the Gmsh
+# Python module; a type with no section maps to "".
+const _SD_GMSH_KEY = Dict(
+    8 => "*ELEMENT_BEAM_ELBOW\n\$#SET_ELEMENT=PhysicalLine11\n1, 1000001, 1, 3, 0, 0, 0, 0, 0, 0, 2\n",
+    26 => "*ELEMENT_BEAM\n\$#SET_ELEMENT=PhysicalLine11\n1, 1000001, 1, 2, 3, 4\n",
+    9 => "*ELEMENT_SHELL\n\$#SET_ELEMENT=PhysicalSurface11\n1, 2000001, 1, 2, 3, 3, 4, 5, 6, 6\n",
+    20 => "*ELEMENT_SHELL\n\$#SET_ELEMENT=PhysicalSurface11\n1, 2000001, 1, 2, 3, 4, 5, 6, 7, 8, 9\n",
+    11 => "*ELEMENT_SOLID\n\$#SET_ELEMENT=PhysicalVolume11\n1, 3000001, 1, 2, 3, 4, 5, 6, 7, 8, 10, \n9\n",
+    29 => "*ELEMENT_SOLID\n\$#SET_ELEMENT=PhysicalVolume11\n1, 3000001, 1, 2, 3, 4, 5, 6, 7, 8, 9, \n10, 11, 12, 13, 14, 15, 16, 17, 18, 19, \n20\n",
+    17 => "*ELEMENT_SOLID_H20\n\$#SET_ELEMENT=PhysicalVolume11\n1, 3000001, 1, 2, 3, 4, 5, 6, 7, 8, 9, \n12, 14, 10, 17, 19, 20, 18, 11, 13, 15, \n16\n",
+    12 => "*ELEMENT_SOLID_H27\n\$#SET_ELEMENT=PhysicalVolume11\n1, 3000001, 1, 2, 3, 4, 5, 6, 7, 8, 9, \n12, 14, 10, 17, 19, 20, 18, 11, 13, 15, \n16, 27, 21, 26, 22, 24, 25, 23\n",
+    6 => "*ELEMENT_SOLID\n\$#SET_ELEMENT=PhysicalVolume11\n1, 3000001, 1, 2, 3, 4, 5, 5, 6, 6\n",
+    18 => "*ELEMENT_SOLID_P15\n\$#SET_ELEMENT=PhysicalVolume11\n1, 3000001, 1, 2, 3, 4, 5, 6, 7, 10, 8, \n9, 11, 12, 13, 15, 14\n",
+    13 => "*ELEMENT_SOLID\n\$#SET_ELEMENT=PhysicalVolume11\n1, 3000001, 1, 2, 3, 4, 5, 6, 7, 8, 9, \n10, 11, 12, 13, 14, 15, 16, 17, 18\n",
+    7 => "", 14 => "", 15 => "")
+_sd_r(xs...) = join((lpad(x, 10) for x in xs), "")
+const _SD_GMSH_RAD = Dict(
+    8 => "/BEAM/1000001\n#SET_ELEMENT=PhysicalLine11\n" * _sd_r(1, 1, 3, 2) * "\n",
+    9 => "/SH3N/2000001\n#SET_ELEMENT=PhysicalSurface11\n" * _sd_r(1, 1, 2, 3, 3, 4, 5, 6, 6) * "\n",
+    11 => "/TETRA10/3000001\n#SET_ELEMENT=PhysicalVolume11\n" * _sd_r(1) * "\n" *
+          _sd_r(1, 2, 3, 4, 5, 6, 7, 8, 10, 9) * "\n",
+    29 => "/TETRA4/3000001\n#SET_ELEMENT=PhysicalVolume11\n" * _sd_r(1, 1:8...) * "\n" *
+          _sd_r(9:16...) * "\n" * _sd_r(17:20...) * "\n",
+    17 => "/BRIC20/3000001\n#SET_ELEMENT=PhysicalVolume11\n" * _sd_r(1, 1:8...) * "\n" *
+          _sd_r(9, 12, 14, 10, 11, 13, 15, 16) * "\n" * _sd_r(17, 19, 20, 18) * "\n",
+    12 => "/BRIC20/3000001\n#SET_ELEMENT=PhysicalVolume11\n" * _sd_r(1, 1:8...) * "\n" *
+          _sd_r(9, 12, 14, 10, 11, 13, 15, 16) * "\n" * _sd_r(17, 19, 20, 18) * "\n",
+    6 => "/BRICK/3000001\n#SET_ELEMENT=PhysicalVolume11\n" * _sd_r(1, 4, 1, 3, 6, 5, 2, 2, 5) * "\n",
+    18 => "/BRICK/3000001\n#SET_ELEMENT=PhysicalVolume11\n" * _sd_r(1, 1:15...) * "\n",
+    7 => "", 14 => "", 15 => "")
+
+function _sd_one_element(msh)
+    n = Tessella.Elements.msh_num_nodes(msh)
+    return Tessella.Elements.MixedMesh(rand(3, n),
+        [Tessella.Elements.ElementBlock(msh, reshape(Int32(1):Int32(n), n, 1), Int32[0])];
+        elementary_entities=[Int32[1]])
+end
+
+# The text between the node table and the first set or end keyword.
+function _sd_sections(text, rad)
+    body = rad ? split(text, "\n/NODE\n")[2] : split(text, "\n*NODE\n")[2]
+    lines = split(body, '\n')
+    first = findfirst(l -> rad ? startswith(l, "/") && !startswith(l, "/END") &&
+                                 !startswith(l, "/GR") : startswith(l, "*ELEMENT"), lines)
+    first === nothing && return ""
+    stop = findnext(l -> rad ? (startswith(l, "/END") || startswith(l, "/GR")) :
+                         (startswith(l, "*SET") || startswith(l, "*END")), lines, first)
+    return join(lines[first:stop-1], "\n") * "\n"
+end
+
+@testset "KEY/RAD element records match Gmsh 4.15.2" begin
+    mktempdir() do dir
+        for (table, rad, ext) in ((_SD_GMSH_KEY, false, "key"), (_SD_GMSH_RAD, true, "rad"))
+            for (msh, expected) in table
+                path = joinpath(dir, "t$msh.$ext")
+                rad ? Tessella.IO.write_rad(path, _sd_one_element(msh)) :
+                      Tessella.IO.write_key(path, _sd_one_element(msh))
+                @test _sd_sections(read(path, String), rad) == expected
+            end
+        end
+        # Cells of one block on two entities are both written, and element
+        # records and set lists share one numbering across blocks.
+        coords = rand(3, 7)
+        mesh = Tessella.Elements.MixedMesh(coords,
+            [Tessella.Elements.ElementBlock(2, Int32[1 2; 2 3; 3 4], Int32[5, 5]),
+             Tessella.Elements.ElementBlock(3, reshape(Int32[4, 5, 6, 7], 4, 1), Int32[5])];
+            elementary_entities=[Int32[1, 2], Int32[2]])
+        key = joinpath(dir, "two.key")
+        Tessella.IO.write_key(key, mesh)
+        text = read(key, String)
+        @test occursin("*ELEMENT_SHELL\n\$#SET_ELEMENT=PhysicalSurface11\n1, 2000001, 1, 2, 3, 3\n", text)
+        @test occursin("*ELEMENT_SHELL\n\$#SET_ELEMENT=PhysicalSurface22\n2, 2000002, 2, 3, 4, 4\n", text)
+        @test occursin("3, 2000002, 4, 5, 6, 7\n", text)
+        @test occursin("*SET_SHELL_LIST\n\$# PhysicalSurface5\n1\n1, 2, 3\n", text)
+        rad = joinpath(dir, "two.rad")
+        Tessella.IO.write_rad(rad, mesh)
+        rtext = read(rad, String)
+        @test occursin("/SH3N/2000001\n#SET_ELEMENT=PhysicalSurface11\n" * _sd_r(1, 1, 2, 3) * "\n", rtext)
+        @test occursin("/SH3N/2000002\n#SET_ELEMENT=PhysicalSurface22\n" * _sd_r(2, 2, 3, 4) * "\n", rtext)
+        @test occursin("/SHELL/2000002\n#SET_ELEMENT=PhysicalSurface22\n" * _sd_r(3, 4, 5, 6, 7) * "\n", rtext)
+        @test occursin("/GRSH3N/SH3N/1\nPhysicalSurface5\n" * _sd_r(1, 2) * "\n", rtext)
+    end
+end
