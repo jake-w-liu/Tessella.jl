@@ -2384,6 +2384,144 @@ function _occ_first_occurrences(curve_tags,caller)
     return keep
 end
 
+# `OCC_Internals::_fillet` blends one compound of every listed volume: each
+# curve goes to the volume that owns it, and a curve of no listed volume is
+# ignored (`BRepFilletAPI_MakeFillet::Add` does nothing for an edge outside
+# the shape). Returns the volume tags and ids in request order and, per
+# volume, the indices of its curves in `curve_tags`. A volume listed twice,
+# an edge of two listed volumes (Gmsh: "ChFi3d_Builder:only 2 faces") and a
+# request without an edge of any listed volume are refused.
+function _occ_blend_groups(kernel,volume_tags,curve_tags,caller)
+    vts=Int[]; vids=UInt64[]
+    for t in volume_tags
+        vt=abs(_model_occ_requested_tag(t,caller))
+        vid=get(kernel.bindings,(3,vt),nothing)
+        vid===nothing && throw(ArgumentError(
+            "$caller: unknown OCC Volume[$vt]"))
+        vid in vids && throw(ArgumentError(
+            "$caller: Volume[$vt] is listed twice"))
+        push!(vts,vt); push!(vids,vid)
+    end
+    owner=Dict{UInt64,Int}(); shared=Set{UInt64}()
+    for (k,vid) in enumerate(vids), sh in kernel.shapes[vid].children
+        g=kernel.shapes[sh].geometry
+        hasproperty(g,:uses) || continue
+        for (fid,_) in g.uses, wid in kernel.shapes[fid].children
+            wg=kernel.shapes[wid].geometry
+            hasproperty(wg,:uses) || continue
+            for (u,_) in wg.uses
+                get!(owner,u,k)==k || push!(shared,u)
+            end
+        end
+    end
+    groups=[Int[] for _ in vids]
+    foreign=0
+    for (i,ct) in enumerate(curve_tags)
+        et=abs(_model_occ_requested_tag(ct,caller))
+        eid=get(kernel.bindings,(1,et),nothing)
+        eid===nothing && throw(ArgumentError(
+            "$caller: unknown OCC Curve[$et]"))
+        eid in shared && throw(ArgumentError(
+            "$caller: Curve[$et] is an edge of more than one listed " *
+            "volume — a blend needs an edge of two faces only"))
+        k=get(owner,eid,0)
+        k==0 ? (foreign==0 && (foreign=et)) : push!(groups[k],i)
+    end
+    all(isempty,groups) && throw(ArgumentError(foreign==0 ?
+        "$caller: no valid edges (no curve given)" :
+        "$caller: Curve[$foreign] is not an edge shared by two faces of " *
+        "the listed volumes — no suitable edges for chamfer or fillet"))
+    return vts,vids,groups
+end
+
+# Number the blended compound as `_multiBind` meets its solids: `_fillet`
+# released every listed volume first; the blended solids come in the order
+# of their first blended edge (`firsts`), the untouched ones after them in
+# request order, each with its own explorer order (`orders`; nothing keeps
+# the closure order). A single volume takes the shared one-solid path.
+function _occ_blend_retag!(m::GeoModel,kernel,vts,vids,firsts,orders,caller)
+    if length(vids)==1
+        return [(3,_occ_retag_result!(kernel,vids[1],caller;
+                                      order=orders[1]))]
+    end
+    for vt in vts
+        _occ_invalidate_volume_tables!(m,vt)
+    end
+    seq=sortperm(collect(eachindex(vids)),
+                 by=i->firsts[i]==0 ? (1,i) : (0,firsts[i]))
+    for i in seq
+        firsts[i]==0 || continue
+        rank=_model_occ_walk_rank(kernel,vids[i])
+        orders[i]=sort!(collect(keys(rank)),by=x->rank[x])
+    end
+    return [(3,t) for t in _occ_retag_results!(kernel,vids[seq],orders[seq],
+                                              caller)]
+end
+
+# `_occ_retag_result!` for the solids of one compound result: the volume
+# tags and the sub-shapes no other bound shape uses are released for all of
+# them, then each solid in turn takes the next tags of every dimension (its
+# faces, edges and vertices in `orders[k]`, then the rest of its closure).
+function _occ_retag_results!(kernel,vids,orders,caller)
+    for vid in vids
+        vt=kernel.shape_tags[vid][2]
+        _model_occ_entity_map_unbind!(kernel.entity_maps[6],vt)
+        delete!(kernel.bindings,(3,vt)); delete!(kernel.shape_tags,vid)
+        push!(kernel.removed,(3,vt))
+    end
+    closures=[_model_occ_closure(kernel,UInt64[vid]) for vid in vids]
+    inside=Set{UInt64}()
+    for c in closures
+        union!(inside,c)
+    end
+    used_outside=Set{UInt64}()
+    for ((d,_),id) in kernel.bindings
+        id in inside && continue
+        union!(used_outside,_model_occ_closure(kernel,UInt64[id]))
+    end
+    seqs=[o===nothing ? c : vcat(o,UInt64[x for x in c if !(x in o)])
+          for (o,c) in zip(orders,closures)]
+    tagmap=Dict{Int,Int}(); tagmap0=Dict{Int,Int}()
+    for d in (2,1,0)
+        shapes=UInt64[]; taken=Set{UInt64}()
+        for (k,seq) in enumerate(seqs), id in seq
+            (id==vids[k] || id in taken || id in used_outside) && continue
+            kernel.shapes[id].dimension==d || continue
+            haskey(kernel.shape_tags,id) || continue
+            push!(taken,id); push!(shapes,id)
+        end
+        isempty(shapes) && continue
+        olds=Int[kernel.shape_tags[id][2] for id in shapes]
+        for (id,t) in zip(shapes,olds)
+            _model_occ_entity_map_unbind!(kernel.entity_maps[d+3],t)
+            delete!(kernel.bindings,(d,t)); delete!(kernel.shape_tags,id)
+            push!(kernel.removed,(d,t))
+            d==0 && delete!(kernel.mirrored_points,t)
+        end
+        base=maximum((t for (dd,t) in keys(kernel.bindings) if dd==d);init=0)
+        kernel.maxima[d+3]=base
+        for (i,(id,t)) in enumerate(zip(shapes,olds))
+            _model_occ_bind_shape!(kernel,d,base+i,id,kernel.shapes[id])
+            d==1 && (tagmap[t]=base+i)
+            d==0 && (tagmap0[t]=base+i)
+        end
+    end
+    nvt=maximum((t for (d,t) in keys(kernel.bindings) if d==3);init=0)
+    kernel.maxima[6]=nvt
+    tags=Int[]
+    for (k,vid) in enumerate(vids)
+        _model_occ_bind_shape!(kernel,3,nvt+k,vid,kernel.shapes[vid])
+        push!(tags,nvt+k)
+    end
+    faces=Dict{UInt64,_ModelOCCShape}()
+    for c in closures, id in c
+        kernel.shapes[id].dimension in (1,2) && (faces[id]=kernel.shapes[id])
+    end
+    _model_occ_rekey_pcurves!(kernel,faces,tagmap;tagmap0,caller)
+    kernel.changed=true
+    return tags
+end
+
 function _model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,
                             distance1::Real,distance2::Real;
                             caller="OCC.chamfer")
@@ -2425,166 +2563,184 @@ function _model_occ_chamfer_build(m::GeoModel,volume_tags,curve_tags,
     # solid larger than the box).
     keep=_occ_first_occurrences(curve_tags,caller)
     curve_tags=curve_tags[keep]; surface_tags=surface_tags[keep]
-    pairs=pairs[keep]; ncurve=length(curve_tags)
+    pairs=pairs[keep]
+    # Every volume is planned before any is rebuilt (the transaction
+    # restores the model if a rebuild still refuses).
+    vts,vids,groups=_occ_blend_groups(kernel,volume_tags,curve_tags,caller)
+    plans=Any[]
+    for (vt,vid,g) in zip(vts,vids,groups)
+        push!(plans,isempty(g) ? nothing : _occ_chamfer_plan(kernel,vid,vt,
+            curve_tags[g],surface_tags[g],pairs[g],caller))
+    end
+    orders=Any[]
+    for p in plans
+        push!(orders,p===nothing ? nothing : _occ_chamfer_apply!(m,kernel,p,caller))
+    end
+    firsts=Int[isempty(g) ? 0 : first(g) for g in groups]
+    return _occ_blend_retag!(m,kernel,vts,vids,firsts,orders,caller)
+end
+
+# One volume's chamfer: its planes, the chamfer half-space of each of its
+# edges (`pairs` holds the two distances of each), the corner planes and
+# the vertices of the result. Reads the kernel only.
+function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
     dist_of(i)=pairs[i]
-    out=Tuple{Int,Int}[]
-    for volume_tag in volume_tags
-        vt=abs(_model_occ_requested_tag(volume_tag,caller))
-        vid=get(kernel.bindings,(3,vt),nothing)
-        vid===nothing && throw(ArgumentError(
-            "$caller: unknown OCC Volume[$vt]"))
-        # Planes + edge→adjacent-face map. The half-space intersection is
-        # exact for a convex planar solid, so every plane is oriented by
-        # the solid's own vertices (all on its inner side) rather than by
-        # face-use flags.
-        planes=NTuple{3,Float64}[]; bs=Float64[]
-        fnormals=Dict{UInt64,NTuple{3,Float64}}()
-        edge_faces=Dict{UInt64,Vector{UInt64}}()
-        corner_pts=NTuple{3,Float64}[]
-        face_ids=UInt64[]
-        for shell_id in kernel.shapes[vid].children
-            for (fid,_) in kernel.shapes[shell_id].geometry.uses
-                fg=kernel.shapes[fid].geometry
-                get(fg.geometry,:occ,nothing)!==:plane &&
-                    throw(ArgumentError(
-                        "$caller: chamfer needs planar faces (got " *
-                        "occ=$(get(fg.geometry,:occ,nothing)))"))
-                push!(face_ids,fid)
-                for wid in kernel.shapes[fid].children
-                    wsh=kernel.shapes[wid]
-                    hasproperty(wsh.geometry,:uses) || continue
-                    for (u,_) in wsh.geometry.uses
-                        push!(get!(edge_faces,u,UInt64[]),fid)
-                        for c in kernel.shapes[u].children
-                            push!(corner_pts,kernel.shapes[c].geometry.point)
-                        end
+    # Planes + edge→adjacent-face map. The half-space intersection is
+    # exact for a convex planar solid, so every plane is oriented by
+    # the solid's own vertices (all on its inner side) rather than by
+    # face-use flags.
+    planes=NTuple{3,Float64}[]; bs=Float64[]
+    fnormals=Dict{UInt64,NTuple{3,Float64}}()
+    edge_faces=Dict{UInt64,Vector{UInt64}}()
+    corner_pts=NTuple{3,Float64}[]
+    face_ids=UInt64[]
+    for shell_id in kernel.shapes[vid].children
+        for (fid,_) in kernel.shapes[shell_id].geometry.uses
+            fg=kernel.shapes[fid].geometry
+            get(fg.geometry,:occ,nothing)!==:plane &&
+                throw(ArgumentError(
+                    "$caller: chamfer needs planar faces (got " *
+                    "occ=$(get(fg.geometry,:occ,nothing)))"))
+            push!(face_ids,fid)
+            for wid in kernel.shapes[fid].children
+                wsh=kernel.shapes[wid]
+                hasproperty(wsh.geometry,:uses) || continue
+                for (u,_) in wsh.geometry.uses
+                    push!(get!(edge_faces,u,UInt64[]),fid)
+                    for c in kernel.shapes[u].children
+                        push!(corner_pts,kernel.shapes[c].geometry.point)
                     end
                 end
             end
         end
-        for fid in face_ids
-            fg=kernel.shapes[fid].geometry.geometry
-            n=_occ3_scale(fg.axis,1.0/_occ_modulus(fg.axis))
-            b=_dot3(n,fg.center)
-            hi=maximum(x->_dot3(n,x)-b,corner_pts)
-            lo=minimum(x->_dot3(n,x)-b,corner_pts)
-            if hi>1e-7
-                lo< -1e-7 && throw(ArgumentError(
-                    "$caller: chamfer needs a convex solid (Volume[$vt])"))
-                n=(.-n); b=-b
-            end
-            fnormals[fid]=n
-            push!(planes,n); push!(bs,b)
-        end
-        overs=_occ_halfspace_verts(planes,bs)
-        isempty(overs) && throw(ArgumentError(
-            "$caller: Volume[$vt] faces bound an empty body"))
-        # Chamfer half-space per requested edge.
-        nplanes=copy(planes); nbs=copy(bs)
-        vchamfers=Dict{UInt64,Vector{Tuple{UInt64,Float64,Float64}}}()
-        for (ci,curve_tag) in enumerate(curve_tags)
-            distance1,distance2=dist_of(ci)
-            et=abs(_model_occ_requested_tag(curve_tag,caller))
-            eid=get(kernel.bindings,(1,et),nothing)
-            eid===nothing && throw(ArgumentError(
-                "$caller: unknown OCC Curve[$et]"))
-            fids=get(edge_faces,eid,nothing)
-            (fids===nothing || length(fids)!=2) && throw(ArgumentError(
-                "$caller: Curve[$et] is not an edge shared by two " *
-                "faces of Volume[$vt]"))
-            eg=kernel.shapes[eid].geometry.geometry
-            get(eg,:occ,nothing)==:line || throw(ArgumentError(
-                "$caller: chamfer edge must be a line " *
-                "(Curve[$et] is occ=$(get(eg,:occ,nothing)))"))
-            t=_occ3_scale(eg.dir,1.0/_occ_modulus(eg.dir))
-            em=_occ3_add(eg.origin,
-                         _occ3_scale(eg.dir,(eg.t0+eg.t1)/2))
-            fA,fB=fids
-            st=abs(Int(surface_tags[ci]))
-            if st!=0
-                sid=get(kernel.bindings,(2,st),nothing)
-                (sid===nothing || !(sid in fids)) && throw(ArgumentError(
-                    "$caller: Surface[$st] is not a face of Curve[$et]"))
-                sid==fB && ((fA,fB)=(fB,fA))
-            end
-            nA,nB=fnormals[fA],fnormals[fB]
-            # In-face inward directions perpendicular to the edge.
-            uA=_occ_cross(t,nA); uB=_occ_cross(t,nB)
-            uA=_occ3_scale(uA,1.0/_occ_modulus(uA))
-            uB=_occ3_scale(uB,1.0/_occ_modulus(uB))
-            # inward along a face = away from the other (outward) face
-            _dot3(uA,nB)>0 && (uA=(.-uA))
-            _dot3(uB,nA)>0 && (uB=(.-uB))
-            qA=_occ3_add(em,_occ3_scale(uA,distance1))
-            qB=_occ3_add(em,_occ3_scale(uB,distance2))
-            w=_occ3_sub(qB,qA)
-            nc=_occ_cross(t,w)
-            nl=_occ_modulus(nc)
-            nl<1e-12 && throw(ArgumentError(
-                "$caller: degenerate chamfer on Curve[$et]"))
-            nc=_occ3_scale(nc,1.0/nl)
-            bc=_dot3(nc,qA)
-            # Corner side must violate the kept half-space.
-            _dot3(nc,em)>bc || (nc=(.-nc); bc=-bc)
-            # No original vertex other than the edge's own endpoints
-            # may cross the cut — else the chamfer overruns a corner.
-            ends=[kernel.shapes[c].geometry.point
-                  for c in kernel.shapes[eid].children]
-            for x in overs
-                _dot3(nc,x)>bc+1e-7 || continue
-                any(e->_occ_modulus(_occ3_sub(e,x))<=1e-7,ends) &&
-                    continue
-                throw(ArgumentError(
-                    "$caller: chamfer on Curve[$et] overruns a " *
-                    "neighboring corner of Volume[$vt]"))
-            end
-            push!(nplanes,nc); push!(nbs,bc)
-            for c in kernel.shapes[eid].children
-                push!(get!(vchamfers,c,Tuple{UInt64,Float64,Float64}[]),
-                      (eid,distance1,distance2))
-            end
-        end
-        _occ_chamfer_corner_planes!(kernel,vchamfers,nplanes,nbs,caller)
-        verts=_occ_halfspace_verts(nplanes,nbs)
-        isempty(verts) && throw(ArgumentError(
-            "$caller: chamfer leaves an empty body"))
-        snap=_occ_explorer_snapshot(kernel,vid)
-        blended=UInt64[kernel.bindings[(1,abs(_model_occ_requested_tag(c,
-            caller)))] for c in curve_tags]
-        # The reference face determines the direction across the chamfer
-        # even for equal setbacks. The two faces are in shell order here.
-        for (edge, surface) in zip(blended, surface_tags)
-            surface == 0 && continue
-            sides = snap.efaces[edge]
-            if sides[2] == kernel.bindings[(2, abs(Int(surface)))]
-                reverse!(sides)
-            end
-        end
-        # `_fillet` unbinds the volume with its sub-shapes before binding
-        # the result (`removeVolume`), so the new faces, curves and points
-        # take the lowest free tags as in Gmsh: the old sub-shapes nothing
-        # else uses are released first.
-        old_ids=UInt64[]
-        stack=copy(kernel.shapes[vid].children)
-        while !isempty(stack)
-            x=pop!(stack); x in old_ids && continue
-            push!(old_ids,x); append!(stack,kernel.shapes[x].children)
-            hasproperty(kernel.shapes[x].geometry,:uses) &&
-                append!(stack,(u for (u,_) in
-                               kernel.shapes[x].geometry.uses))
-        end
-        kernel.shapes[vid]=_ModelOCCShape(3,(kind=:solid,),UInt64[])
-        _occ_unbind_orphans!(kernel,Set(old_ids))
-        shell=_occ_solid_from_planes!(m,nplanes,nbs,verts,caller)
-        sid=kernel.bindings[(-2,shell)]
-        kernel.shapes[vid]=_ModelOCCShape(3,(kind=:solid,),UInt64[sid])
-        _occ_invalidate_volume_tables!(m,vt)
-        xorder=_occ_explorer_rebuild!(kernel,snap,vid,blended)
-        vt=_occ_retag_result!(kernel,vid,caller;order=xorder)
-        kernel.changed=true
-        push!(out,(3,vt))
     end
-    return out
+    for fid in face_ids
+        fg=kernel.shapes[fid].geometry.geometry
+        n=_occ3_scale(fg.axis,1.0/_occ_modulus(fg.axis))
+        b=_dot3(n,fg.center)
+        hi=maximum(x->_dot3(n,x)-b,corner_pts)
+        lo=minimum(x->_dot3(n,x)-b,corner_pts)
+        if hi>1e-7
+            lo< -1e-7 && throw(ArgumentError(
+                "$caller: chamfer needs a convex solid (Volume[$vt])"))
+            n=(.-n); b=-b
+        end
+        fnormals[fid]=n
+        push!(planes,n); push!(bs,b)
+    end
+    overs=_occ_halfspace_verts(planes,bs)
+    isempty(overs) && throw(ArgumentError(
+        "$caller: Volume[$vt] faces bound an empty body"))
+    # Chamfer half-space per requested edge.
+    nplanes=copy(planes); nbs=copy(bs)
+    vchamfers=Dict{UInt64,Vector{Tuple{UInt64,Float64,Float64}}}()
+    for (ci,curve_tag) in enumerate(curve_tags)
+        distance1,distance2=dist_of(ci)
+        et=abs(_model_occ_requested_tag(curve_tag,caller))
+        eid=get(kernel.bindings,(1,et),nothing)
+        eid===nothing && throw(ArgumentError(
+            "$caller: unknown OCC Curve[$et]"))
+        fids=get(edge_faces,eid,nothing)
+        (fids===nothing || length(fids)!=2) && throw(ArgumentError(
+            "$caller: Curve[$et] is not an edge shared by two " *
+            "faces of Volume[$vt]"))
+        eg=kernel.shapes[eid].geometry.geometry
+        get(eg,:occ,nothing)==:line || throw(ArgumentError(
+            "$caller: chamfer edge must be a line " *
+            "(Curve[$et] is occ=$(get(eg,:occ,nothing)))"))
+        t=_occ3_scale(eg.dir,1.0/_occ_modulus(eg.dir))
+        em=_occ3_add(eg.origin,
+                     _occ3_scale(eg.dir,(eg.t0+eg.t1)/2))
+        fA,fB=fids
+        st=abs(Int(surface_tags[ci]))
+        if st!=0
+            sid=get(kernel.bindings,(2,st),nothing)
+            (sid===nothing || !(sid in fids)) && throw(ArgumentError(
+                "$caller: Surface[$st] is not a face of Curve[$et]"))
+            sid==fB && ((fA,fB)=(fB,fA))
+        end
+        nA,nB=fnormals[fA],fnormals[fB]
+        # In-face inward directions perpendicular to the edge.
+        uA=_occ_cross(t,nA); uB=_occ_cross(t,nB)
+        uA=_occ3_scale(uA,1.0/_occ_modulus(uA))
+        uB=_occ3_scale(uB,1.0/_occ_modulus(uB))
+        # inward along a face = away from the other (outward) face
+        _dot3(uA,nB)>0 && (uA=(.-uA))
+        _dot3(uB,nA)>0 && (uB=(.-uB))
+        qA=_occ3_add(em,_occ3_scale(uA,distance1))
+        qB=_occ3_add(em,_occ3_scale(uB,distance2))
+        w=_occ3_sub(qB,qA)
+        nc=_occ_cross(t,w)
+        nl=_occ_modulus(nc)
+        nl<1e-12 && throw(ArgumentError(
+            "$caller: degenerate chamfer on Curve[$et]"))
+        nc=_occ3_scale(nc,1.0/nl)
+        bc=_dot3(nc,qA)
+        # Corner side must violate the kept half-space.
+        _dot3(nc,em)>bc || (nc=(.-nc); bc=-bc)
+        # No original vertex other than the edge's own endpoints
+        # may cross the cut — else the chamfer overruns a corner.
+        ends=[kernel.shapes[c].geometry.point
+              for c in kernel.shapes[eid].children]
+        for x in overs
+            _dot3(nc,x)>bc+1e-7 || continue
+            any(e->_occ_modulus(_occ3_sub(e,x))<=1e-7,ends) &&
+                continue
+            throw(ArgumentError(
+                "$caller: chamfer on Curve[$et] overruns a " *
+                "neighboring corner of Volume[$vt]"))
+        end
+        push!(nplanes,nc); push!(nbs,bc)
+        for c in kernel.shapes[eid].children
+            push!(get!(vchamfers,c,Tuple{UInt64,Float64,Float64}[]),
+                  (eid,distance1,distance2))
+        end
+    end
+    _occ_chamfer_corner_planes!(kernel,vchamfers,nplanes,nbs,caller)
+    verts=_occ_halfspace_verts(nplanes,nbs)
+    isempty(verts) && throw(ArgumentError(
+        "$caller: chamfer leaves an empty body"))
+    snap=_occ_explorer_snapshot(kernel,vid)
+    blended=UInt64[kernel.bindings[(1,abs(_model_occ_requested_tag(c,
+        caller)))] for c in curve_tags]
+    # The reference face determines the direction across the chamfer
+    # even for equal setbacks. The two faces are in shell order here.
+    for (edge, surface) in zip(blended, surface_tags)
+        surface == 0 && continue
+        sides = snap.efaces[edge]
+        if sides[2] == kernel.bindings[(2, abs(Int(surface)))]
+            reverse!(sides)
+        end
+    end
+    return (vid=vid,vt=vt,nplanes=nplanes,nbs=nbs,verts=verts,snap=snap,
+            blended=blended)
+end
+
+# Rebuild one planned chamfer: the solid is replaced by the half-space
+# intersection; returns its explorer order for the numbering.
+function _occ_chamfer_apply!(m::GeoModel,kernel,plan,caller)
+    (; vid,vt,nplanes,nbs,verts,snap,blended)=plan
+    # `_fillet` unbinds the volume with its sub-shapes before binding
+    # the result (`removeVolume`), so the new faces, curves and points
+    # take the lowest free tags as in Gmsh: the old sub-shapes nothing
+    # else uses are released first.
+    old_ids=UInt64[]
+    stack=copy(kernel.shapes[vid].children)
+    while !isempty(stack)
+        x=pop!(stack); x in old_ids && continue
+        push!(old_ids,x); append!(stack,kernel.shapes[x].children)
+        hasproperty(kernel.shapes[x].geometry,:uses) &&
+            append!(stack,(u for (u,_) in
+                           kernel.shapes[x].geometry.uses))
+    end
+    kernel.shapes[vid]=_ModelOCCShape(3,(kind=:solid,),UInt64[])
+    _occ_unbind_orphans!(kernel,Set(old_ids))
+    shell=_occ_solid_from_planes!(m,nplanes,nbs,verts,caller)
+    sid=kernel.bindings[(-2,shell)]
+    kernel.shapes[vid]=_ModelOCCShape(3,(kind=:solid,),UInt64[sid])
+    _occ_invalidate_volume_tables!(m,vt)
+    kernel.changed=true
+    return _occ_explorer_rebuild!(kernel,snap,vid,blended)
 end
 
 
@@ -4059,677 +4215,707 @@ function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
     # repeated curve registered twice at its corners and failed.
     keep=_occ_first_occurrences(curve_tags,caller)
     curve_tags=curve_tags[keep]; rs=rs[keep]
-    out=Tuple{Int,Int}[]
-    for volume_tag in volume_tags
-        vt=abs(_model_occ_requested_tag(volume_tag,caller))
-        vid=get(kernel.bindings,(3,vt),nothing)
-        vid===nothing && throw(ArgumentError(
-            "$caller: unknown OCC Volume[$vt]"))
-        fnormals=Dict{UInt64,NTuple{3,Float64}}()
-        fcenters=Dict{UInt64,NTuple{3,Float64}}()
-        edge_faces=Dict{UInt64,Vector{UInt64}}()
-        vert_edges=Dict{UInt64,Vector{UInt64}}()
-        vert_pos=Dict{UInt64,NTuple{3,Float64}}()
-        wire_of=Dict{UInt64,UInt64}()
-        wires_of=Dict{UInt64,Vector{UInt64}}()
-        frev_of=Dict{UInt64,Bool}()
-        planes=NTuple{3,Float64}[]; bs=Float64[]
-        shell_uses=copy(kernel.shapes[
-            kernel.shapes[vid].children[1]].geometry.uses)
-        isplane=Dict{UInt64,Bool}()
-        for (fid,rev) in shell_uses
-            frev_of[fid]=rev
-            fg=kernel.shapes[fid].geometry
-            isplane[fid]=get(fg.geometry,:occ,nothing)===:plane
-            if isplane[fid]
-                σ=rev ? -1.0 : 1.0
-                n=_occ3_scale(fg.geometry.axis,σ)
-                    n=_occ3_scale(n,1.0/_occ_modulus(n))
-                fnormals[fid]=n; fcenters[fid]=fg.geometry.center
-                push!(planes,n); push!(bs,_dot3(n,fg.geometry.center))
-            end
-            wlist=kernel.shapes[fid].children
-            wires_of[fid]=wlist
-            wire_of[fid]=wlist[1]
-            for wid in wlist, (u,_) in kernel.shapes[wid].geometry.uses
-                push!(get!(edge_faces,u,UInt64[]),fid)
-                for c in kernel.shapes[u].children
-                    push!(get!(vert_edges,c,UInt64[]),u)
-                    vert_pos[c]=kernel.shapes[c].geometry.point
-                end
+    # Every volume is planned before any is rebuilt (the transaction
+    # restores the model when a rebuild still refuses).
+    vts,vids,groups=_occ_blend_groups(kernel,volume_tags,curve_tags,caller)
+    plans=Any[]
+    for (vt,vid,g) in zip(vts,vids,groups)
+        push!(plans,isempty(g) ? nothing :
+            _occ_fillet_plan(kernel,vid,vt,curve_tags[g],rs[g],g,caller))
+    end
+    # A same-face seam edge is skipped per-edge (OCC `Add` treats it as
+    # unsuitable); when nothing requested was suitable, OCC reports "no
+    # suitable edges for chamfer or fillet".
+    all(isnothing,plans) && throw(ArgumentError(
+        "$caller: no valid edges to fillet"))
+    orders=Any[]
+    for p in plans
+        push!(orders,p===nothing ? nothing :
+            _occ_fillet_apply!(m,kernel,p,caller))
+    end
+    firsts=Int[p===nothing ? 0 : p.first for p in plans]
+    return _occ_blend_retag!(m,kernel,vts,vids,firsts,orders,caller)
+end
+
+# One volume's fillet: the face, edge and vertex maps of the solid, the blend
+# of each of its edges (`ranks`: their indices in the request), the corners,
+# the strip-overrun certificates and the explorer snapshot. Reads the kernel
+# only; nothing when every edge is a parametric seam.
+function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
+    fnormals=Dict{UInt64,NTuple{3,Float64}}()
+    fcenters=Dict{UInt64,NTuple{3,Float64}}()
+    edge_faces=Dict{UInt64,Vector{UInt64}}()
+    vert_edges=Dict{UInt64,Vector{UInt64}}()
+    vert_pos=Dict{UInt64,NTuple{3,Float64}}()
+    wire_of=Dict{UInt64,UInt64}()
+    wires_of=Dict{UInt64,Vector{UInt64}}()
+    frev_of=Dict{UInt64,Bool}()
+    planes=NTuple{3,Float64}[]; bs=Float64[]
+    shell_uses=copy(kernel.shapes[
+        kernel.shapes[vid].children[1]].geometry.uses)
+    isplane=Dict{UInt64,Bool}()
+    for (fid,rev) in shell_uses
+        frev_of[fid]=rev
+        fg=kernel.shapes[fid].geometry
+        isplane[fid]=get(fg.geometry,:occ,nothing)===:plane
+        if isplane[fid]
+            σ=rev ? -1.0 : 1.0
+            n=_occ3_scale(fg.geometry.axis,σ)
+                n=_occ3_scale(n,1.0/_occ_modulus(n))
+            fnormals[fid]=n; fcenters[fid]=fg.geometry.center
+            push!(planes,n); push!(bs,_dot3(n,fg.geometry.center))
+        end
+        wlist=kernel.shapes[fid].children
+        wires_of[fid]=wlist
+        wire_of[fid]=wlist[1]
+        for wid in wlist, (u,_) in kernel.shapes[wid].geometry.uses
+            push!(get!(edge_faces,u,UInt64[]),fid)
+            for c in kernel.shapes[u].children
+                push!(get!(vert_edges,c,UInt64[]),u)
+                vert_pos[c]=kernel.shapes[c].geometry.point
             end
         end
-        # The half-space boundedness/orientation certificate needs every
-        # face planar — a curved shell's planar subset needn't bound a
-        # region, so the check (and the inward-flip retry) stays limited
-        # to the all-planar case it was designed for.
-        if all(values(isplane))
+    end
+    # The half-space boundedness/orientation certificate needs every
+    # face planar — a curved shell's planar subset needn't bound a
+    # region, so the check (and the inward-flip retry) stays limited
+    # to the all-planar case it was designed for.
+    if all(values(isplane))
+        overs=_occ_halfspace_verts(planes,bs)
+        if isempty(overs)
+            planes=[(.-n) for n in planes]; bs=(.-bs)
+            fnormals=Dict(k=>(.-v) for (k,v) in fnormals)
             overs=_occ_halfspace_verts(planes,bs)
-            if isempty(overs)
-                planes=[(.-n) for n in planes]; bs=(.-bs)
-                fnormals=Dict(k=>(.-v) for (k,v) in fnormals)
-                overs=_occ_halfspace_verts(planes,bs)
-                isempty(overs) && throw(ArgumentError(
-                    "$caller: Volume[$vt] faces bound an empty body"))
-            end
+            isempty(overs) && throw(ArgumentError(
+                "$caller: Volume[$vt] faces bound an empty body"))
         end
-        fil_verts=Set{UInt64}()
-        circ_verts=Set{UInt64}()
-        # Requested straight edges (and their request rank): two or three
-        # of them meeting at a vertex make a corner blend.
-        line_req=Dict{UInt64,Float64}()
-        line_rank=Dict{UInt64,Int}()
-        for (k,(ct,r)) in enumerate(zip(curve_tags,rs))
-            eid=get(kernel.bindings,(1,abs(_model_occ_requested_tag(ct,
-                caller))),nothing)
-            eid===nothing && continue
-            fids=get(edge_faces,eid,nothing)
-            (fids===nothing || length(fids)!=2 || fids[1]==fids[2]) && continue
-            get(kernel.shapes[eid].geometry.geometry,:occ,nothing)===:line ||
-                continue
-            haskey(line_req,eid) && continue
-            line_req[eid]=r; line_rank[eid]=k
+    end
+    fil_verts=Set{UInt64}()
+    circ_verts=Set{UInt64}()
+    # Requested straight edges (and their request rank): two or three
+    # of them meeting at a vertex make a corner blend.
+    line_req=Dict{UInt64,Float64}()
+    line_rank=Dict{UInt64,Int}()
+    for (k,(ct,r)) in enumerate(zip(curve_tags,rs))
+        eid=get(kernel.bindings,(1,abs(_model_occ_requested_tag(ct,
+            caller))),nothing)
+        eid===nothing && continue
+        fids=get(edge_faces,eid,nothing)
+        (fids===nothing || length(fids)!=2 || fids[1]==fids[2]) && continue
+        get(kernel.shapes[eid].geometry.geometry,:occ,nothing)===:line ||
+            continue
+        haskey(line_req,eid) && continue
+        line_req[eid]=r; line_rank[eid]=ranks[k]
+    end
+    corners=Dict{UInt64,_OCCFilletCorner}()
+    # oblique ends: the plane sections a gap on an end face takes
+    ell_gap=Dict{Tuple{UInt64,UInt64},Tuple{NTuple{3,Float64},
+        NTuple{3,Float64},Float64}}()
+    plane_ends=Dict{Tuple{UInt64,UInt64},_OCCFilletPlaneEnd}()
+    trunc=Dict{Tuple{UInt64,UInt64},NTuple{3,Float64}}()
+    tangent=Dict{Tuple{UInt64,UInt64},Dict{UInt64,NTuple{3,Float64}}}()
+    arc_at=Dict{Tuple{UInt64,UInt64},NTuple{3,Float64}}()
+    fillet_of=Dict{UInt64,NamedTuple}()
+    circ_specs=Dict{UInt64,NamedTuple}()
+    sweep_specs=Dict{UInt64,NamedTuple}()
+    first_used=0
+    for (k,(ct,r)) in enumerate(zip(curve_tags,rs))
+        et=abs(_model_occ_requested_tag(ct,caller))
+        eid=get(kernel.bindings,(1,et),nothing)
+        eid===nothing && throw(ArgumentError(
+            "$caller: unknown OCC Curve[$et]"))
+        fids=get(edge_faces,eid,nothing)
+        (fids===nothing || length(fids)!=2) && throw(ArgumentError(
+            "$caller: Curve[$et] is not an edge shared by two " *
+            "faces of Volume[$vt]"))
+        eg=kernel.shapes[eid].geometry.geometry
+        # a loft's polynomial section stands for the circle it
+        # approximates (within 9e-8)
+        hasproperty(eg,:approx_of) && (eg=eg.approx_of)
+        eocc=get(eg,:occ,nothing)
+        # Parametric seams bound the same face twice — a periodic
+        # parametrization line or a degenerate meridian arc, not a
+        # material edge. OCC's fillet builder skips them silently
+        # (a smooth G1 edge carries no blend); mirror that for any
+        # curve kind.
+        if fids[1]==fids[2]
+            continue
         end
-        corners=Dict{UInt64,_OCCFilletCorner}()
-        # oblique ends: the plane sections a gap on an end face takes
-        ell_gap=Dict{Tuple{UInt64,UInt64},Tuple{NTuple{3,Float64},
-            NTuple{3,Float64},Float64}}()
-        plane_ends=Dict{Tuple{UInt64,UInt64},_OCCFilletPlaneEnd}()
-        trunc=Dict{Tuple{UInt64,UInt64},NTuple{3,Float64}}()
-        tangent=Dict{Tuple{UInt64,UInt64},Dict{UInt64,NTuple{3,Float64}}}()
-        arc_at=Dict{Tuple{UInt64,UInt64},NTuple{3,Float64}}()
-        fillet_of=Dict{UInt64,NamedTuple}()
-        circ_specs=Dict{UInt64,NamedTuple}()
-        sweep_specs=Dict{UInt64,NamedTuple}()
-        for (ct,r) in zip(curve_tags,rs)
-            et=abs(_model_occ_requested_tag(ct,caller))
-            eid=get(kernel.bindings,(1,et),nothing)
-            eid===nothing && throw(ArgumentError(
-                "$caller: unknown OCC Curve[$et]"))
-            fids=get(edge_faces,eid,nothing)
-            (fids===nothing || length(fids)!=2) && throw(ArgumentError(
-                "$caller: Curve[$et] is not an edge shared by two " *
-                "faces of Volume[$vt]"))
-            eg=kernel.shapes[eid].geometry.geometry
-            # a loft's polynomial section stands for the circle it
-            # approximates (within 9e-8)
-            hasproperty(eg,:approx_of) && (eg=eg.approx_of)
-            eocc=get(eg,:occ,nothing)
-            # Parametric seams bound the same face twice — a periodic
-            # parametrization line or a degenerate meridian arc, not a
-            # material edge. OCC's fillet builder skips them silently
-            # (a smooth G1 edge carries no blend); mirror that for any
-            # curve kind.
-            if fids[1]==fids[2]
-                continue
-            end
-            if eocc===:circle
-                for vv in unique(kernel.shapes[eid].children)
-                    vv in fil_verts && throw(ArgumentError(
-                        "$caller: filleted edges share a vertex — " *
-                        "corner blends are unsupported"))
-                    push!(fil_verts,vv); push!(circ_verts,vv)
-                end
-                # Coaxial revolution faces get the exact torus path;
-                # anything else with evaluators/pcurves (tensor
-                # lofts, trimmed caps, off-axis analytics) takes the
-                # swept rolling-ball path.
-                anal(k)=k in (:plane,:cylinder,:cone,:sphere,:torus)
-                kA=get(kernel.shapes[fids[1]].geometry.geometry,:occ,
-                       nothing)
-                kB=get(kernel.shapes[fids[2]].geometry.geometry,:occ,
-                       nothing)
-                if anal(kA) && anal(kB)
-                    circ_specs[eid]=_occ_fillet_circle_plan(
-                        kernel,eg,eid,fids,frev_of,vert_pos,et,r,
-                        caller)
-                else
-                    sweep_specs[eid]=_occ_fillet_sweep_plan(
-                        kernel,eg,eid,fids,frev_of,vert_pos,
-                        wires_of,et,r,caller)
-                end
-                continue
-            end
-            eocc===:line || throw(ArgumentError(
-                "$caller: fillet edge must be a line or a full circle " *
-                "on coaxial revolution faces (Curve[$et] is occ=$eocc)"))
-            t=_occ3_scale(eg.dir,1.0/_occ_modulus(eg.dir))
-            va,vb=kernel.shapes[eid].children
-            pa,pb=vert_pos[va],vert_pos[vb]
-            em=_occ3_scale(_occ3_add(pa,pb),0.5)
-            L=_occ_modulus(_occ3_sub(pb,pa))
-            fA,fB=fids
-            for f in (fA,fB)
-                focc=get(kernel.shapes[f].geometry.geometry,:occ,nothing)
-                isplane[f] || throw(ArgumentError(
-                    "$caller: Curve[$et] touches a non-planar face " *
-                    "(occ=$focc) — surface blends (ChFi3d) are unsupported"))
-            end
-            nA,nB=fnormals[fA],fnormals[fB]
-            φ=acos(clamp(_dot3(nA,nB),-1.0,1.0))
-            δ=π-φ
-            (δ>0.05 && δ<π-0.05) || throw(ArgumentError(
-                "$caller: degenerate dihedral on Curve[$et]"))
-            leg=r/tan(δ/2)
-            h=r/sin(δ/2)
-            # A face's material lies left of its wire walked about the
-            # face axis, so its interior at the edge is axis × (the edge's
-            # direction in that wire). The edge is convex when each face's
-            # interior runs below the other face's outward plane. (A probe
-            # on the bisector of the outward normals passed for every edge,
-            # and a concave edge was filleted as a convex one.)
-            for (f,o) in ((fA,fB),(fB,fA))
-                used=nothing
-                for w in wires_of[f], (u,urev) in kernel.shapes[w].geometry.uses
-                    u==eid && (used=urev; break)
-                end
-                used===nothing && continue
-                inward=_occ_cross(kernel.shapes[f].geometry.geometry.axis,
-                                  used ? _occ3_scale(t,-1.0) : t)
-                _dot3(inward,fnormals[o])<0.0 || throw(ArgumentError(
-                    "$caller: Curve[$et] is a concave edge — " *
-                    "concave fillets are unsupported"))
-            end
-            nb=_occ3_add(nA,nB)
-            bdir=_occ3_scale(nb,-1.0/_occ_modulus(nb))
-            uA=_occ_cross(t,nA); uB=_occ_cross(t,nB)
-            uA=_occ3_scale(uA,1.0/_occ_modulus(uA))
-            uB=_occ3_scale(uB,1.0/_occ_modulus(uB))
-            # Move into the other plane's material half-space. The origin
-            # of a plane trimmed by an earlier chamfer can lie on the
-            # edge or even outside the face.
-            _dot3(uA, nB) > 0 && (uA = .-uA)
-            _dot3(uB, nA) > 0 && (uB = .-uB)
-            for vv in (va,vb)
-                vv in circ_verts && throw(ArgumentError(
+        first_used==0 && (first_used=ranks[k])
+        if eocc===:circle
+            for vv in unique(kernel.shapes[eid].children)
+                vv in fil_verts && throw(ArgumentError(
                     "$caller: filleted edges share a vertex — " *
                     "corner blends are unsupported"))
+                push!(fil_verts,vv); push!(circ_verts,vv)
             end
-            push!(fil_verts,va); push!(fil_verts,vb)
-            ends=_OCCFilletEnd[]
-            for vv in (va,vb)
-                pv=vert_pos[vv]
-                sibs=UInt64[]
-                for s in vert_edges[vv]
-                    s!=eid && !(s in sibs) && push!(sibs,s)
-                end
-                length(sibs)>=2 || throw(ArgumentError(
-                    "$caller: Curve[$et] endpoint is not a simple " *
-                    "corner ($(length(sibs)) sibling edges)"))
-                iA=findfirst(s->fA in edge_faces[s],sibs)
-                iB=findfirst(s->fB in edge_faces[s],sibs)
-                (iA===nothing || iB===nothing || iA==iB) && throw(
-                    ArgumentError(
-                    "$caller: broken corner topology on Curve[$et]"))
-                sA=sibs[iA]; sB=sibs[iB]
-                fC=only(f for f in edge_faces[sA] if f!=fA)
-                isplane[fC] || throw(ArgumentError(
-                    "$caller: Curve[$et] corner touches a non-planar " *
-                    "face — surface blends (ChFi3d) are unsupported"))
-                nC=fnormals[fC]
-                if length(sibs)>2 || abs(_dot3(t,nC))<=1-1e-6
-                    # the blend ends on oblique end faces: plane sections
-                    # of its cylinder (`ChFi3d` trims the stripe there)
-                    ue=vv==va ? t : _occ3_scale(t,-1.0)
-                    s=_occ3_add(pv,_occ3_scale(bdir,h))
-                    pe=_occ_fillet_plane_end(kernel,vv,pv,eid,fA,fB,sA,sB,
-                        ue,s,r,leg,uA,uB,edge_faces,vert_edges,fnormals,
-                        isplane,line_req,et,caller)
-                    trunc[(sA,vv)]=pe.tA; trunc[(sB,vv)]=pe.tB
-                    for (x,q) in pe.cuts
-                        trunc[(x,vv)]=q
-                    end
-                    for f in pe.faces
-                        ell_gap[(f,vv)]=(s,ue,r)
-                    end
-                    plane_ends[(eid,vv)]=pe
-                    push!(ends,_OCCFilletEnd(vv,pe.tA,pe.tB,s,s,:planes,fC,
-                        sA,sB))
-                    continue
-                end
-                oA=only(c for c in kernel.shapes[sA].children
-                        if c!=vv)
-                oB=only(c for c in kernel.shapes[sB].children
-                        if c!=vv)
-                dA=_occ3_sub(vert_pos[oA],pv)
-                dB=_occ3_sub(vert_pos[oB],pv)
-                lA=_occ_modulus(dA); lB=_occ_modulus(dB)
-                dA=_occ3_scale(dA,1.0/lA); dB=_occ3_scale(dB,1.0/lB)
-                (leg<lA-1e-9 && leg<lB-1e-9) || throw(ArgumentError(
-                    "$caller: fillet on Curve[$et] overruns an " *
-                    "adjacent edge"))
-                filA=haskey(line_req,sA); filB=haskey(line_req,sB)
+            # Coaxial revolution faces get the exact torus path;
+            # anything else with evaluators/pcurves (tensor
+            # lofts, trimmed caps, off-axis analytics) takes the
+            # swept rolling-ball path.
+            anal(k)=k in (:plane,:cylinder,:cone,:sphere,:torus)
+            kA=get(kernel.shapes[fids[1]].geometry.geometry,:occ,
+                   nothing)
+            kB=get(kernel.shapes[fids[2]].geometry.geometry,:occ,
+                   nothing)
+            if anal(kA) && anal(kB)
+                circ_specs[eid]=_occ_fillet_circle_plan(
+                    kernel,eg,eid,fids,frev_of,vert_pos,et,r,
+                    caller)
+            else
+                sweep_specs[eid]=_occ_fillet_sweep_plan(
+                    kernel,eg,eid,fids,frev_of,vert_pos,
+                    wires_of,et,r,caller)
+            end
+            continue
+        end
+        eocc===:line || throw(ArgumentError(
+            "$caller: fillet edge must be a line or a full circle " *
+            "on coaxial revolution faces (Curve[$et] is occ=$eocc)"))
+        t=_occ3_scale(eg.dir,1.0/_occ_modulus(eg.dir))
+        va,vb=kernel.shapes[eid].children
+        pa,pb=vert_pos[va],vert_pos[vb]
+        em=_occ3_scale(_occ3_add(pa,pb),0.5)
+        L=_occ_modulus(_occ3_sub(pb,pa))
+        fA,fB=fids
+        for f in (fA,fB)
+            focc=get(kernel.shapes[f].geometry.geometry,:occ,nothing)
+            isplane[f] || throw(ArgumentError(
+                "$caller: Curve[$et] touches a non-planar face " *
+                "(occ=$focc) — surface blends (ChFi3d) are unsupported"))
+        end
+        nA,nB=fnormals[fA],fnormals[fB]
+        φ=acos(clamp(_dot3(nA,nB),-1.0,1.0))
+        δ=π-φ
+        (δ>0.05 && δ<π-0.05) || throw(ArgumentError(
+            "$caller: degenerate dihedral on Curve[$et]"))
+        leg=r/tan(δ/2)
+        h=r/sin(δ/2)
+        # A face's material lies left of its wire walked about the
+        # face axis, so its interior at the edge is axis × (the edge's
+        # direction in that wire). The edge is convex when each face's
+        # interior runs below the other face's outward plane. (A probe
+        # on the bisector of the outward normals passed for every edge,
+        # and a concave edge was filleted as a convex one.)
+        for (f,o) in ((fA,fB),(fB,fA))
+            used=nothing
+            for w in wires_of[f], (u,urev) in kernel.shapes[w].geometry.uses
+                u==eid && (used=urev; break)
+            end
+            used===nothing && continue
+            inward=_occ_cross(kernel.shapes[f].geometry.geometry.axis,
+                              used ? _occ3_scale(t,-1.0) : t)
+            _dot3(inward,fnormals[o])<0.0 || throw(ArgumentError(
+                "$caller: Curve[$et] is a concave edge — " *
+                "concave fillets are unsupported"))
+        end
+        nb=_occ3_add(nA,nB)
+        bdir=_occ3_scale(nb,-1.0/_occ_modulus(nb))
+        uA=_occ_cross(t,nA); uB=_occ_cross(t,nB)
+        uA=_occ3_scale(uA,1.0/_occ_modulus(uA))
+        uB=_occ3_scale(uB,1.0/_occ_modulus(uB))
+        # Move into the other plane's material half-space. The origin
+        # of a plane trimmed by an earlier chamfer can lie on the
+        # edge or even outside the face.
+        _dot3(uA, nB) > 0 && (uA = .-uA)
+        _dot3(uB, nA) > 0 && (uB = .-uB)
+        for vv in (va,vb)
+            vv in circ_verts && throw(ArgumentError(
+                "$caller: filleted edges share a vertex — " *
+                "corner blends are unsupported"))
+        end
+        push!(fil_verts,va); push!(fil_verts,vb)
+        ends=_OCCFilletEnd[]
+        for vv in (va,vb)
+            pv=vert_pos[vv]
+            sibs=UInt64[]
+            for s in vert_edges[vv]
+                s!=eid && !(s in sibs) && push!(sibs,s)
+            end
+            length(sibs)>=2 || throw(ArgumentError(
+                "$caller: Curve[$et] endpoint is not a simple " *
+                "corner ($(length(sibs)) sibling edges)"))
+            iA=findfirst(s->fA in edge_faces[s],sibs)
+            iB=findfirst(s->fB in edge_faces[s],sibs)
+            (iA===nothing || iB===nothing || iA==iB) && throw(
+                ArgumentError(
+                "$caller: broken corner topology on Curve[$et]"))
+            sA=sibs[iA]; sB=sibs[iB]
+            fC=only(f for f in edge_faces[sA] if f!=fA)
+            isplane[fC] || throw(ArgumentError(
+                "$caller: Curve[$et] corner touches a non-planar " *
+                "face — surface blends (ChFi3d) are unsupported"))
+            nC=fnormals[fC]
+            if length(sibs)>2 || abs(_dot3(t,nC))<=1-1e-6
+                # the blend ends on oblique end faces: plane sections
+                # of its cylinder (`ChFi3d` trims the stripe there)
                 ue=vv==va ? t : _occ3_scale(t,-1.0)
                 s=_occ3_add(pv,_occ3_scale(bdir,h))
-                if filA || filB
-                    # `ChFi3d` corner of two or three blends: the orthogonal,
-                    # equal-radius corner of a box-like solid (ellipse
-                    # between two cylinders, sphere among three)
-                    for (sx,fx) in ((sA,filA),(sB,filB))
-                        fx || continue
-                        line_req[sx]==r || throw(ArgumentError(
-                            "$caller: corner blend of different radii at " *
-                            "Curve[$et] is unsupported"))
-                    end
-                    (abs(_dot3(dA,dB))<1e-9 && abs(_dot3(dA,ue))<1e-9 &&
-                     abs(_dot3(dB,ue))<1e-9) || throw(ArgumentError(
-                        "$caller: corner blend at a non-orthogonal corner " *
-                        "of Curve[$et] is unsupported"))
-                    kind=filA && filB ? :triple : :pair
-                    tA=filA ? _occ_fillet_corner_point(pv,dA,ue,r) :
-                        _occ3_add(pv,_occ3_scale(dA,leg))
-                    tB=filB ? _occ_fillet_corner_point(pv,dB,ue,r) :
-                        _occ3_add(pv,_occ3_scale(dB,leg))
-                    cen=_occ3_add(pv,_occ3_scale(_occ3_add(_occ3_add(dA,dB),
-                        ue),r))
-                    filA || (trunc[(sA,vv)]=tA)
-                    filB || (trunc[(sB,vv)]=tB)
-                    c=get!(corners,vv) do
-                        _OCCFilletCorner(vv,cen,UInt64[],
-                            NTuple{3,Float64}[])
-                    end
-                    push!(c.edges,eid); push!(c.dirs,ue)
-                else
-                    kind=:free
-                    tA=_occ3_add(pv,_occ3_scale(dA,leg))
-                    tB=_occ3_add(pv,_occ3_scale(dB,leg))
-                    cen=s
-                    trunc[(sA,vv)]=tA; trunc[(sB,vv)]=tB
-                    arc_at[(fC,vv)]=s
+                pe=_occ_fillet_plane_end(kernel,vv,pv,eid,fA,fB,sA,sB,
+                    ue,s,r,leg,uA,uB,edge_faces,vert_edges,fnormals,
+                    isplane,line_req,et,caller)
+                trunc[(sA,vv)]=pe.tA; trunc[(sB,vv)]=pe.tB
+                for (x,q) in pe.cuts
+                    trunc[(x,vv)]=q
                 end
-                push!(ends,_OCCFilletEnd(vv,tA,tB,s,cen,kind,fC,sA,sB))
-            end
-            # Meeting corners can consume both ends of a tangent line.
-            # Check before allocating points or edges for the new shell.
-            for (p, q) in ((ends[1].tA, ends[2].tA), (ends[1].tB, ends[2].tB))
-                _dot3(_occ3_sub(q, p), t) > _OCC_CONFUSION || throw(ArgumentError(
-                    "$caller: fillet on Curve[$et] collapses or inverts a tangent edge"))
-            end
-            tA_of=Dict{UInt64,NTuple{3,Float64}}()
-            tB_of=Dict{UInt64,NTuple{3,Float64}}()
-            for e in ends
-                tA_of[e.v]=e.tA; tB_of[e.v]=e.tB
-            end
-            tangent[(fA,eid)]=tA_of
-            tangent[(fB,eid)]=tB_of
-            fillet_of[eid]=(t=t,pa=pa,pb=pb,va=va,vb=vb,r=r,
-                            bdir=bdir,fA=fA,fB=fB,ends=ends)
-        end
-        # A same-face seam edge is skipped per-edge (OCC `Add` treats
-        # it as unsuitable); when nothing requested was suitable, OCC
-        # reports "no suitable edges for chamfer or fillet" — the
-        # guard mirrors that, covering both all-seam lists and the
-        # empty input.
-        isempty(fillet_of) && isempty(circ_specs) &&
-            isempty(sweep_specs) && throw(ArgumentError(
-            "$caller: no valid edges to fillet"))
-        # Strip-overrun certificates for the circle fillets, now that
-        # every filleted rim on each face is known.
-        for (eid,s) in circ_specs
-            et=_model_occ_shape_tag(kernel,eid,caller)
-            for (fid,p,other,T,leg) in ((s.fA,s.pA,s.pB,s.TA,s.legA),
-                                        (s.fB,s.pB,s.pA,s.TB,s.legB))
-                extra=NTuple{2,Float64}[]
-                for (eid2,s2) in circ_specs
-                    eid2===eid && continue
-                    s2.fA===fid && push!(extra,s2.TA)
-                    s2.fB===fid && push!(extra,s2.TB)
+                for f in pe.faces
+                    ell_gap[(f,vv)]=(s,ue,r)
                 end
-                _occ_fillet_overrun(kernel,fid,eid,p,s.rim,other.nin,leg,
-                    extra,s.axis,s.o,wires_of,et,caller)
+                plane_ends[(eid,vv)]=pe
+                push!(ends,_OCCFilletEnd(vv,pe.tA,pe.tB,s,s,:planes,fC,
+                    sA,sB))
+                continue
             end
-        end
-        # uv-strip overruns for the swept fillets: every other boundary
-        # of each kept face and every other tangent trace on it must
-        # stay clear of the strip the fillet removes.
-        for (eid,s) in sweep_specs
-            et=_model_occ_shape_tag(kernel,eid,caller)
-            for fid in (s.fA,s.fB)
-                _occ_fillet_sweep_overrun(kernel,fid,eid,s,sweep_specs,
-                    wires_of,et,caller)
-            end
-        end
-        snap=_occ_explorer_snapshot(kernel,vid)
-        # the blended edges in request order (a corner's pivot is its first)
-        blended=sort!(collect(keys(fillet_of)),by=e->line_rank[e])
-        append!(blended,keys(circ_specs)); append!(blended,keys(sweep_specs))
-        # ── rebuild geometry ─────────────────────────────────────────
-        # Kept corners and edges stay the solid's own: the rebuilt faces
-        # use them instead of coincident copies (a copy left the shell open
-        # along every kept edge of a rebuilt face).
-        ptag=Dict{NTuple{3,Float64},Int}(
-            vert_pos[v]=>_model_occ_shape_tag(kernel,v,caller)
-            for v in keys(vert_pos))
-        arc_centers=Set{Int}()
-        function _pt(p)
-            haskey(ptag,p) && return ptag[p]
-            if !isempty(corners) || !isempty(plane_ends)
-                # corner points reached from two blends may differ in the
-                # last bit
-                for (q,tg) in ptag
-                    _occ_modulus(_occ3_sub(p,q))<=1e-12 && return tg
+            oA=only(c for c in kernel.shapes[sA].children
+                    if c!=vv)
+            oB=only(c for c in kernel.shapes[sB].children
+                    if c!=vv)
+            dA=_occ3_sub(vert_pos[oA],pv)
+            dB=_occ3_sub(vert_pos[oB],pv)
+            lA=_occ_modulus(dA); lB=_occ_modulus(dB)
+            dA=_occ3_scale(dA,1.0/lA); dB=_occ3_scale(dB,1.0/lB)
+            (leg<lA-1e-9 && leg<lB-1e-9) || throw(ArgumentError(
+                "$caller: fillet on Curve[$et] overruns an " *
+                "adjacent edge"))
+            filA=haskey(line_req,sA); filB=haskey(line_req,sB)
+            ue=vv==va ? t : _occ3_scale(t,-1.0)
+            s=_occ3_add(pv,_occ3_scale(bdir,h))
+            if filA || filB
+                # `ChFi3d` corner of two or three blends: the orthogonal,
+                # equal-radius corner of a box-like solid (ellipse
+                # between two cylinders, sphere among three)
+                for (sx,fx) in ((sA,filA),(sB,filB))
+                    fx || continue
+                    line_req[sx]==r || throw(ArgumentError(
+                        "$caller: corner blend of different radii at " *
+                        "Curve[$et] is unsupported"))
                 end
-            end
-            ptag[p]=_model_occ_add_point!(m,p[1],p[2],p[3])
-        end
-        line_id=Dict{NTuple{2,UInt64},UInt64}()
-        function _line(p0,p1)
-            i0=kernel.bindings[(0,_pt(p0))]
-            i1=kernel.bindings[(0,_pt(p1))]
-            key=i0<i1 ? (i0,i1) : (i1,i0)
-            id=get!(line_id,key) do
-                lt=_model_occ_add_line!(m,_pt(p0),_pt(p1))
-                kernel.bindings[(1,lt)]
-            end
-            # rev: stored children order vs requested traversal
-            id, kernel.shapes[id].children[1]!=i0
-        end
-        arc_id=Dict{Tuple{UInt64,UInt64,UInt64},UInt64}()
-        function _arc(p0,p1,cen)
-            i0=kernel.bindings[(0,_pt(p0))]
-            i1=kernel.bindings[(0,_pt(p1))]
-            ic=kernel.bindings[(0,_pt(cen))]
-            key=i0<i1 ? (i0,i1,ic) : (i1,i0,ic)
-            id=get!(arc_id,key) do
-                push!(arc_centers,_pt(cen))
-                at=_model_occ_add_circle_arc!(m,_pt(p0),_pt(cen),
-                                              _pt(p1))
-                kernel.bindings[(1,at)]
-            end
-            id, kernel.shapes[id].children[1]!=i0
-        end
-        # the intersection of two blends at a two-blend corner: a quarter
-        # ellipse from the corner point P on their common face to the point
-        # Q on the unblended edge (`IntAna_QuadQuadGeo` of the cylinders)
-        function _ell(P,Q,cen)
-            i0=kernel.bindings[(0,_pt(P))]
-            i1=kernel.bindings[(0,_pt(Q))]
-            key=i0<i1 ? (i0,i1,UInt64(0)) : (i1,i0,UInt64(0))
-            id=get!(arc_id,key) do
-                _occ_fillet_add_ellipse!(kernel,
-                    kernel.shapes[i0].geometry.point,
-                    kernel.shapes[i1].geometry.point,cen,i0,i1,caller)
-            end
-            id, kernel.shapes[id].children[1]!=i0
-        end
-        # a plane section of a blend's cylinder (an oblique end face)
-        function _pell(P,Q,s,t,r,n)
-            i0=kernel.bindings[(0,_pt(P))]
-            i1=kernel.bindings[(0,_pt(Q))]
-            key=i0<i1 ? (i0,i1,UInt64(1)) : (i1,i0,UInt64(1))
-            id=get!(arc_id,key) do
-                _occ_fillet_plane_ellipse!(kernel,
-                    kernel.shapes[i0].geometry.point,
-                    kernel.shapes[i1].geometry.point,i0,i1,s,t,r,n,caller)
-            end
-            id, kernel.shapes[id].children[1]!=i0
-        end
-        end_edge=Dict{Tuple{UInt64,UInt64},UInt64}()
-        # Bind the boundary of each cylinder in its own directions before
-        # the adjacent planes reuse these edges in either direction.
-        for eid in blended
-            haskey(fillet_of, eid) || continue
-            spec = fillet_of[eid]
-            e0, e1 = spec.ends
-            lidA, _ = _line(e0.tA, e1.tA)
-            lidB, _ = _line(e0.tB, e1.tB)
-            for lid in (lidA, lidB)
-                _occ_fillet_tangent!(kernel, lid, e0.s, spec.t)
-            end
-            end_uses = Vector{Tuple{UInt64,Bool}}[]
-            for e in (e0, e1)
-                eu = Tuple{UInt64,Bool}[]
-                if e.kind === :pair
-                    if haskey(line_req, e.sA)
-                        push!(eu, _ell(e.tA, e.tB, e.cen))
-                    else
-                        i, d = _ell(e.tB, e.tA, e.cen)
-                        push!(eu, (i, !d))
-                    end
-                elseif e.kind === :planes
-                    for (f, P, Q) in plane_ends[(eid, e.v)].segs
-                        push!(eu, _pell(P, Q, e.s,
-                            e.v == spec.va ? spec.t : _occ3_scale(spec.t, -1.0),
-                            spec.r, fnormals[f]))
-                    end
-                else
-                    push!(eu, _arc(e.tA, e.tB, e.cen))
+                (abs(_dot3(dA,dB))<1e-9 && abs(_dot3(dA,ue))<1e-9 &&
+                 abs(_dot3(dB,ue))<1e-9) || throw(ArgumentError(
+                    "$caller: corner blend at a non-orthogonal corner " *
+                    "of Curve[$et] is unsupported"))
+                kind=filA && filB ? :triple : :pair
+                tA=filA ? _occ_fillet_corner_point(pv,dA,ue,r) :
+                    _occ3_add(pv,_occ3_scale(dA,leg))
+                tB=filB ? _occ_fillet_corner_point(pv,dB,ue,r) :
+                    _occ3_add(pv,_occ3_scale(dB,leg))
+                cen=_occ3_add(pv,_occ3_scale(_occ3_add(_occ3_add(dA,dB),
+                    ue),r))
+                filA || (trunc[(sA,vv)]=tA)
+                filB || (trunc[(sB,vv)]=tB)
+                c=get!(corners,vv) do
+                    _OCCFilletCorner(vv,cen,UInt64[],
+                        NTuple{3,Float64}[])
                 end
-                push!(end_uses, eu)
-                end_edge[(eid, e.v)] = eu[1][1]
-            end
-            fillet_of[eid] = merge(spec, (; lidA, lidB, end_uses))
-        end
-        new_face=Dict{UInt64,Int}()
-        # Each wire of a face is rebuilt only when a fillet touches it; the
-        # face keeps its other wires (holes) as they are. Rebuilding the
-        # first wire alone dropped the holes of every face it remade.
-        function wire_dirty(fid,uses)
-            for (u,_) in uses
-                haskey(tangent,(fid,u)) && return true
-                for c in kernel.shapes[u].children
-                    (haskey(trunc,(u,c)) || haskey(arc_at,(fid,c)) ||
-                     haskey(ell_gap,(fid,c))) && return true
-                end
-            end
-            return false
-        end
-        for (fid,_) in shell_uses
-            any(wid->wire_dirty(fid,kernel.shapes[wid].geometry.uses),
-                wires_of[fid]) || continue
-            focc=get(kernel.shapes[fid].geometry.geometry,:occ,nothing)
-            isplane[fid] || throw(ArgumentError(
-                "$caller: fillet truncates an edge of a non-planar face " *
-                "(occ=$focc) — surface blends are unsupported"))
-            face_wires=Int[]
-            for wid in wires_of[fid]
-                uses=kernel.shapes[wid].geometry.uses
-                if !wire_dirty(fid,uses)
-                    push!(face_wires,_model_occ_shape_tag(kernel,wid,caller))
-                    continue
-                end
-                segs=Any[]
-                prev_end=nothing
-                for (u,rev) in uses
-                    ch=kernel.shapes[u].children
-                    oa,ob=rev ? (ch[2],ch[1]) : (ch[1],ch[2])
-                    kept=false
-                    if haskey(tangent,(fid,u))
-                        p0=tangent[(fid,u)][oa]
-                        p1=tangent[(fid,u)][ob]
-                    else
-                        kept=!haskey(trunc,(u,oa)) && !haskey(trunc,(u,ob))
-                        p0=get(trunc,(u,oa),vert_pos[oa])
-                        p1=get(trunc,(u,ob),vert_pos[ob])
-                    end
-                    if prev_end!==nothing &&
-                            _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
-                        if haskey(ell_gap,(fid,oa))
-                            push!(segs,(:ell,prev_end,p0,ell_gap[(fid,oa)],fid))
-                        else
-                            s=arc_at[(fid,oa)]
-                            push!(segs,(:arc,prev_end,p0,s))
-                        end
-                    end
-                    # an edge an oblique blend end cuts back to its far vertex
-                    # is gone
-                    (!kept && !isempty(plane_ends) &&
-                        _occ_modulus(_occ3_sub(p1,p0))<=1e-9) && (prev_end=p1; continue)
-                    push!(segs,kept ? (:kept,u,rev) : (:line,p0,p1))
-                    prev_end=p1
-                end
-                # Wrap-around gap: last segment end → first segment start.
-                # The junction vertex is the endpoint shared by the first
-                # and last wire edges.
-                if length(segs)>1 && (segs[1][1]==:line || (segs[1][1]==:kept &&
-                        !isempty(ell_gap)))
-                    p0=if segs[1][1]==:line
-                        segs[1][2]
-                    else
-                        ch=kernel.shapes[segs[1][2]].children
-                        vert_pos[segs[1][3] ? ch[2] : ch[1]]
-                    end
-                    if _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
-                        c1=kernel.shapes[uses[1][1]].children
-                        cN=kernel.shapes[uses[end][1]].children
-                        vj=only(v for v in c1 if v in cN)
-                        if haskey(ell_gap,(fid,vj))
-                            pushfirst!(segs,(:ell,prev_end,p0,ell_gap[(fid,vj)],fid))
-                        else
-                            s=arc_at[(fid,vj)]
-                            pushfirst!(segs,(:arc,prev_end,p0,s))
-                        end
-                    end
-                end
-                wuses=Tuple{UInt64,Bool}[]
-                for seg in segs
-                    if seg[1]==:kept
-                        push!(wuses,(seg[2],seg[3]))
-                    elseif seg[1]==:line
-                        lid,lr=_line(seg[2],seg[3])
-                        push!(wuses,(lid,lr))
-                    elseif seg[1]==:ell
-                        sp=seg[4]
-                        eid2,er=_pell(seg[2],seg[3],sp[1],sp[2],sp[3],
-                            fnormals[seg[5]])
-                        push!(wuses,(eid2,er))
-                    else
-                        aid,ar=_arc(seg[2],seg[3],seg[4])
-                        push!(wuses,(aid,ar))
-                    end
-                end
-                push!(face_wires,_occ_wire_from_uses!(m,wuses,caller))
-            end
-            new_face[fid]=_model_occ_add_plane_surface!(m,face_wires)
-        end
-        # Circle-edge fillets: conflict with the planar line-edge rebuild
-        # is a shared dirty face — reject loudly rather than tangle.
-        for (eid,s) in circ_specs, fid in (s.fA,s.fB)
-            haskey(new_face,fid) && throw(ArgumentError(
-                "$caller: fillet mixes line and circle edges on one " *
-                "face — unsupported"))
-        end
-        for (eid,s) in sweep_specs, fid in (s.fA,s.fB)
-            haskey(new_face,fid) && throw(ArgumentError(
-                "$caller: fillet mixes line and circle edges on one " *
-                "face — unsupported"))
-        end
-        new_face2=Dict{UInt64,Tuple{UInt64,Bool}}()
-        _occ_fillet_circle_rebuild!(m,kernel,circ_specs,wires_of,
-            frev_of,fnormals,new_face2,shell_uses,caller)
-        _occ_fillet_sweep_rebuild!(m,kernel,sweep_specs,wires_of,
-            frev_of,new_face2,shell_uses,caller)
-        for (eid,spec) in fillet_of
-            e0,e1=spec.ends
-            (; lidA, lidB, end_uses) = spec
-            s0=e0.s
-            # (a corner end's tangent points sit off the axis plane at s0)
-            X=e0.kind===:free ? _occ3_scale(_occ3_sub(e0.tA,s0),1.0/spec.r) :
-                _occ_fillet_radial(e0.tA,s0,spec.t,spec.r)
-            # u runs from the first face to the second. v always follows
-            # the source edge. A left-handed chart reverses the shell use.
-            axisc=spec.t
-            Y=_occ_crossed(axisc,X)
-            db=e0.kind===:free ? _occ3_sub(e0.tB,s0) :
-                _occ_fillet_radial(e0.tB,s0,spec.t,1.0)
-            θB=atan(_dot3(db,Y),_dot3(db,X))
-            reversed = θB < 0
-            if reversed
-                Y = .-Y
-                θB=-θB
-            end
-            L=_occ_modulus(_occ3_sub(spec.pb,spec.pa))
-            v_bounds = _occ_fillet_axial_bounds(kernel, end_uses, s0, axisc)
-            pc=Dict{Int,NamedTuple}()
-            # Tangent lines carry the same axial parameter as the face.
-            for (lid,u_c) in ((lidA,0.0),(lidB,θB))
-                ltag=_model_occ_shape_tag(kernel,lid,caller)
-                pc[ltag] = (fwd=(lin2d=((u_c, 0.0), (0.0, 1.0)),), rev=nothing)
-            end
-            # Arc edge parameters are global circle angles — affine-remap
-            # u so the t_A endpoint sits at u=0 and t_B at u=θB.
-            for (ei,e) in enumerate((e0,e1)), (aid,_) in end_uses[ei]
-                tA,tB=e.tA,e.tB
-                ag=kernel.shapes[aid].geometry.geometry
-                if ag.occ===:ellipse
-                    pc[_model_occ_shape_tag(kernel,aid,caller)]=
-                        (fwd=_occ_fillet_cyl_trace(ag,s0,X,Y,axisc),
-                         rev=nothing)
-                    continue
-                end
-                p0c=_occ_circle_point(ag,ag.t0)
-                a_off=_occ_modulus(_occ3_sub(p0c,tA))<
-                      _occ_modulus(_occ3_sub(p0c,tB)) ? ag.t0 : ag.t1
-                a_op=ag.t0+ag.t1-a_off
-                du=a_op>a_off ? 1.0 : -1.0
-                vv=_dot3(_occ3_sub(tA,s0),axisc)
-                atag=_model_occ_shape_tag(kernel,aid,caller)
-                pc[atag]=(fwd=(lin2d=((-du*a_off,vv),(du,0.0)),),
-                          rev=nothing)
-            end
-            # Counterclockwise in the cylinder chart, from the first end.
-            wuses = copy(end_uses[1])
-            push!(wuses, (lidB, false))
-            for (a, d) in Iterators.reverse(end_uses[2])
-                push!(wuses, (a, !d))
-            end
-            push!(wuses, (lidA, true))
-            wt=_occ_wire_from_uses!(m,wuses,caller)
-            wid2=kernel.bindings[(-1,wt)]
-            ftag=_model_occ_next_tag(kernel,2,-1,caller)
-            fid2=only(_model_occ_reserve_shapes(kernel,1,caller))
-            _model_occ_bind_shape!(kernel,2,ftag,fid2,
-                _ModelOCCShape(2,(kind=:cylinder,
-                    geometry=(occ=:cylinder,center=s0,axis=axisc,
-                              X=X,Y=Y,radius=spec.r,height=L,
-                              angle=θB, pcurves=pc, v_bounds=v_bounds,
-                              reversed=reversed)),
-                    UInt64[wid2]))
-            kernel.next_shape=fid2+UInt64(1)
-            push!(shell_uses, (fid2, reversed))
-        end
-        for c in values(corners)
-            length(c.edges)==3 || continue
-            _occ_fillet_sphere_corner!(m,kernel,c,line_rank,line_req,
-                end_edge,_pt,shell_uses,caller)
-        end
-        old_ids=UInt64[]
-        stack=copy(kernel.shapes[vid].children)
-        while !isempty(stack)
-            x=pop!(stack); x in old_ids && continue
-            push!(old_ids,x); append!(stack,kernel.shapes[x].children)
-            hasproperty(kernel.shapes[x].geometry,:uses) &&
-                append!(stack,(u for (u,_) in
-                               kernel.shapes[x].geometry.uses))
-        end
-        sus=Tuple{UInt64,Bool}[]
-        for (fid,rev) in shell_uses
-            if haskey(new_face,fid)
-                nf=kernel.bindings[(2,new_face[fid])]
-                na=kernel.shapes[nf].geometry.geometry.axis
-                push!(sus,(nf,_dot3(na,fnormals[fid])<0))
-            elseif haskey(new_face2,fid)
-                nf,rv=new_face2[fid]
-                push!(sus,(nf,rv))
+                push!(c.edges,eid); push!(c.dirs,ue)
             else
-                push!(sus,(fid,rev))
+                kind=:free
+                tA=_occ3_add(pv,_occ3_scale(dA,leg))
+                tB=_occ3_add(pv,_occ3_scale(dB,leg))
+                cen=s
+                trunc[(sA,vv)]=tA; trunc[(sB,vv)]=tB
+                arc_at[(fC,vv)]=s
+            end
+            push!(ends,_OCCFilletEnd(vv,tA,tB,s,cen,kind,fC,sA,sB))
+        end
+        # Meeting corners can consume both ends of a tangent line.
+        # Check before allocating points or edges for the new shell.
+        for (p, q) in ((ends[1].tA, ends[2].tA), (ends[1].tB, ends[2].tB))
+            _dot3(_occ3_sub(q, p), t) > _OCC_CONFUSION || throw(ArgumentError(
+                "$caller: fillet on Curve[$et] collapses or inverts a tangent edge"))
+        end
+        tA_of=Dict{UInt64,NTuple{3,Float64}}()
+        tB_of=Dict{UInt64,NTuple{3,Float64}}()
+        for e in ends
+            tA_of[e.v]=e.tA; tB_of[e.v]=e.tB
+        end
+        tangent[(fA,eid)]=tA_of
+        tangent[(fB,eid)]=tB_of
+        fillet_of[eid]=(t=t,pa=pa,pb=pb,va=va,vb=vb,r=r,
+                        bdir=bdir,fA=fA,fB=fB,ends=ends)
+    end
+    # only parametric seams: this volume stays as it is
+    isempty(fillet_of) && isempty(circ_specs) &&
+        isempty(sweep_specs) && return nothing
+    # Strip-overrun certificates for the circle fillets, now that
+    # every filleted rim on each face is known.
+    for (eid,s) in circ_specs
+        et=_model_occ_shape_tag(kernel,eid,caller)
+        for (fid,p,other,T,leg) in ((s.fA,s.pA,s.pB,s.TA,s.legA),
+                                    (s.fB,s.pB,s.pA,s.TB,s.legB))
+            extra=NTuple{2,Float64}[]
+            for (eid2,s2) in circ_specs
+                eid2===eid && continue
+                s2.fA===fid && push!(extra,s2.TA)
+                s2.fB===fid && push!(extra,s2.TB)
+            end
+            _occ_fillet_overrun(kernel,fid,eid,p,s.rim,other.nin,leg,
+                extra,s.axis,s.o,wires_of,et,caller)
+        end
+    end
+    # uv-strip overruns for the swept fillets: every other boundary
+    # of each kept face and every other tangent trace on it must
+    # stay clear of the strip the fillet removes.
+    for (eid,s) in sweep_specs
+        et=_model_occ_shape_tag(kernel,eid,caller)
+        for fid in (s.fA,s.fB)
+            _occ_fillet_sweep_overrun(kernel,fid,eid,s,sweep_specs,
+                wires_of,et,caller)
+        end
+    end
+    snap=_occ_explorer_snapshot(kernel,vid)
+    # the blended edges in request order (a corner's pivot is its first)
+    blended=sort!(collect(keys(fillet_of)),by=e->line_rank[e])
+    append!(blended,keys(circ_specs)); append!(blended,keys(sweep_specs))
+    return (vid=vid,vt=vt,first=first_used,snap=snap,blended=blended,
+            vert_pos=vert_pos,corners=corners,plane_ends=plane_ends,
+            fillet_of=fillet_of,line_req=line_req,line_rank=line_rank,
+            fnormals=fnormals,tangent=tangent,trunc=trunc,arc_at=arc_at,
+            ell_gap=ell_gap,shell_uses=shell_uses,wires_of=wires_of,
+            isplane=isplane,frev_of=frev_of,circ_specs=circ_specs,
+            sweep_specs=sweep_specs)
+end
+
+# Rebuild one planned fillet: the new points, edges and faces, the shell
+# and the explorer order the numbering takes (nothing without straight
+# blends, which keeps the closure order).
+function _occ_fillet_apply!(m::GeoModel,kernel,plan,caller)
+    (; vid,vt,snap,blended,vert_pos,corners,plane_ends,fillet_of,
+       line_req,line_rank,fnormals,tangent,trunc,arc_at,ell_gap,
+       shell_uses,wires_of,isplane,frev_of,circ_specs,sweep_specs)=plan
+    # ── rebuild geometry ─────────────────────────────────────────
+    # Kept corners and edges stay the solid's own: the rebuilt faces
+    # use them instead of coincident copies (a copy left the shell open
+    # along every kept edge of a rebuilt face).
+    ptag=Dict{NTuple{3,Float64},Int}(
+        vert_pos[v]=>_model_occ_shape_tag(kernel,v,caller)
+        for v in keys(vert_pos))
+    arc_centers=Set{Int}()
+    function _pt(p)
+        haskey(ptag,p) && return ptag[p]
+        if !isempty(corners) || !isempty(plane_ends)
+            # corner points reached from two blends may differ in the
+            # last bit
+            for (q,tg) in ptag
+                _occ_modulus(_occ3_sub(p,q))<=1e-12 && return tg
             end
         end
-        shell=_occ_shell_from_uses!(m,sus,caller)
-        sid=kernel.bindings[(-2,shell)]
-        kernel.shapes[vid]=_ModelOCCShape(3,(kind=:solid,),UInt64[sid])
-        _occ_unbind_orphans!(kernel,Set(old_ids))
-        # the arcs' centre points were construction points, not vertices
-        for t in arc_centers
-            cid=get(kernel.bindings,(0,t),nothing)
-            cid===nothing || _model_occ_unbind!(kernel,cid,false)
-        end
-        _occ_invalidate_volume_tables!(m,vt)
-        xorder=isempty(fillet_of) ? nothing :
-            _occ_explorer_rebuild!(kernel,snap,vid,blended)
-        vt=_occ_retag_result!(kernel,vid,caller;order=xorder)
-        kernel.changed=true
-        push!(out,(3,vt))
+        ptag[p]=_model_occ_add_point!(m,p[1],p[2],p[3])
     end
-    return out
+    line_id=Dict{NTuple{2,UInt64},UInt64}()
+    function _line(p0,p1)
+        i0=kernel.bindings[(0,_pt(p0))]
+        i1=kernel.bindings[(0,_pt(p1))]
+        key=i0<i1 ? (i0,i1) : (i1,i0)
+        id=get!(line_id,key) do
+            lt=_model_occ_add_line!(m,_pt(p0),_pt(p1))
+            kernel.bindings[(1,lt)]
+        end
+        # rev: stored children order vs requested traversal
+        id, kernel.shapes[id].children[1]!=i0
+    end
+    arc_id=Dict{Tuple{UInt64,UInt64,UInt64},UInt64}()
+    function _arc(p0,p1,cen)
+        i0=kernel.bindings[(0,_pt(p0))]
+        i1=kernel.bindings[(0,_pt(p1))]
+        ic=kernel.bindings[(0,_pt(cen))]
+        key=i0<i1 ? (i0,i1,ic) : (i1,i0,ic)
+        id=get!(arc_id,key) do
+            push!(arc_centers,_pt(cen))
+            at=_model_occ_add_circle_arc!(m,_pt(p0),_pt(cen),
+                                          _pt(p1))
+            kernel.bindings[(1,at)]
+        end
+        id, kernel.shapes[id].children[1]!=i0
+    end
+    # the intersection of two blends at a two-blend corner: a quarter
+    # ellipse from the corner point P on their common face to the point
+    # Q on the unblended edge (`IntAna_QuadQuadGeo` of the cylinders)
+    function _ell(P,Q,cen)
+        i0=kernel.bindings[(0,_pt(P))]
+        i1=kernel.bindings[(0,_pt(Q))]
+        key=i0<i1 ? (i0,i1,UInt64(0)) : (i1,i0,UInt64(0))
+        id=get!(arc_id,key) do
+            _occ_fillet_add_ellipse!(kernel,
+                kernel.shapes[i0].geometry.point,
+                kernel.shapes[i1].geometry.point,cen,i0,i1,caller)
+        end
+        id, kernel.shapes[id].children[1]!=i0
+    end
+    # a plane section of a blend's cylinder (an oblique end face)
+    function _pell(P,Q,s,t,r,n)
+        i0=kernel.bindings[(0,_pt(P))]
+        i1=kernel.bindings[(0,_pt(Q))]
+        key=i0<i1 ? (i0,i1,UInt64(1)) : (i1,i0,UInt64(1))
+        id=get!(arc_id,key) do
+            _occ_fillet_plane_ellipse!(kernel,
+                kernel.shapes[i0].geometry.point,
+                kernel.shapes[i1].geometry.point,i0,i1,s,t,r,n,caller)
+        end
+        id, kernel.shapes[id].children[1]!=i0
+    end
+    end_edge=Dict{Tuple{UInt64,UInt64},UInt64}()
+    # Bind the boundary of each cylinder in its own directions before
+    # the adjacent planes reuse these edges in either direction.
+    for eid in blended
+        haskey(fillet_of, eid) || continue
+        spec = fillet_of[eid]
+        e0, e1 = spec.ends
+        lidA, _ = _line(e0.tA, e1.tA)
+        lidB, _ = _line(e0.tB, e1.tB)
+        for lid in (lidA, lidB)
+            _occ_fillet_tangent!(kernel, lid, e0.s, spec.t)
+        end
+        end_uses = Vector{Tuple{UInt64,Bool}}[]
+        for e in (e0, e1)
+            eu = Tuple{UInt64,Bool}[]
+            if e.kind === :pair
+                if haskey(line_req, e.sA)
+                    push!(eu, _ell(e.tA, e.tB, e.cen))
+                else
+                    i, d = _ell(e.tB, e.tA, e.cen)
+                    push!(eu, (i, !d))
+                end
+            elseif e.kind === :planes
+                for (f, P, Q) in plane_ends[(eid, e.v)].segs
+                    push!(eu, _pell(P, Q, e.s,
+                        e.v == spec.va ? spec.t : _occ3_scale(spec.t, -1.0),
+                        spec.r, fnormals[f]))
+                end
+            else
+                push!(eu, _arc(e.tA, e.tB, e.cen))
+            end
+            push!(end_uses, eu)
+            end_edge[(eid, e.v)] = eu[1][1]
+        end
+        fillet_of[eid] = merge(spec, (; lidA, lidB, end_uses))
+    end
+    new_face=Dict{UInt64,Int}()
+    # Each wire of a face is rebuilt only when a fillet touches it; the
+    # face keeps its other wires (holes) as they are. Rebuilding the
+    # first wire alone dropped the holes of every face it remade.
+    function wire_dirty(fid,uses)
+        for (u,_) in uses
+            haskey(tangent,(fid,u)) && return true
+            for c in kernel.shapes[u].children
+                (haskey(trunc,(u,c)) || haskey(arc_at,(fid,c)) ||
+                 haskey(ell_gap,(fid,c))) && return true
+            end
+        end
+        return false
+    end
+    for (fid,_) in shell_uses
+        any(wid->wire_dirty(fid,kernel.shapes[wid].geometry.uses),
+            wires_of[fid]) || continue
+        focc=get(kernel.shapes[fid].geometry.geometry,:occ,nothing)
+        isplane[fid] || throw(ArgumentError(
+            "$caller: fillet truncates an edge of a non-planar face " *
+            "(occ=$focc) — surface blends are unsupported"))
+        face_wires=Int[]
+        for wid in wires_of[fid]
+            uses=kernel.shapes[wid].geometry.uses
+            if !wire_dirty(fid,uses)
+                push!(face_wires,_model_occ_shape_tag(kernel,wid,caller))
+                continue
+            end
+            segs=Any[]
+            prev_end=nothing
+            for (u,rev) in uses
+                ch=kernel.shapes[u].children
+                oa,ob=rev ? (ch[2],ch[1]) : (ch[1],ch[2])
+                kept=false
+                if haskey(tangent,(fid,u))
+                    p0=tangent[(fid,u)][oa]
+                    p1=tangent[(fid,u)][ob]
+                else
+                    kept=!haskey(trunc,(u,oa)) && !haskey(trunc,(u,ob))
+                    p0=get(trunc,(u,oa),vert_pos[oa])
+                    p1=get(trunc,(u,ob),vert_pos[ob])
+                end
+                if prev_end!==nothing &&
+                        _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
+                    if haskey(ell_gap,(fid,oa))
+                        push!(segs,(:ell,prev_end,p0,ell_gap[(fid,oa)],fid))
+                    else
+                        s=arc_at[(fid,oa)]
+                        push!(segs,(:arc,prev_end,p0,s))
+                    end
+                end
+                # an edge an oblique blend end cuts back to its far vertex
+                # is gone
+                (!kept && !isempty(plane_ends) &&
+                    _occ_modulus(_occ3_sub(p1,p0))<=1e-9) && (prev_end=p1; continue)
+                push!(segs,kept ? (:kept,u,rev) : (:line,p0,p1))
+                prev_end=p1
+            end
+            # Wrap-around gap: last segment end → first segment start.
+            # The junction vertex is the endpoint shared by the first
+            # and last wire edges.
+            if length(segs)>1 && (segs[1][1]==:line || (segs[1][1]==:kept &&
+                    !isempty(ell_gap)))
+                p0=if segs[1][1]==:line
+                    segs[1][2]
+                else
+                    ch=kernel.shapes[segs[1][2]].children
+                    vert_pos[segs[1][3] ? ch[2] : ch[1]]
+                end
+                if _occ_modulus(_occ3_sub(p0,prev_end))>1e-9
+                    c1=kernel.shapes[uses[1][1]].children
+                    cN=kernel.shapes[uses[end][1]].children
+                    vj=only(v for v in c1 if v in cN)
+                    if haskey(ell_gap,(fid,vj))
+                        pushfirst!(segs,(:ell,prev_end,p0,ell_gap[(fid,vj)],fid))
+                    else
+                        s=arc_at[(fid,vj)]
+                        pushfirst!(segs,(:arc,prev_end,p0,s))
+                    end
+                end
+            end
+            wuses=Tuple{UInt64,Bool}[]
+            for seg in segs
+                if seg[1]==:kept
+                    push!(wuses,(seg[2],seg[3]))
+                elseif seg[1]==:line
+                    lid,lr=_line(seg[2],seg[3])
+                    push!(wuses,(lid,lr))
+                elseif seg[1]==:ell
+                    sp=seg[4]
+                    eid2,er=_pell(seg[2],seg[3],sp[1],sp[2],sp[3],
+                        fnormals[seg[5]])
+                    push!(wuses,(eid2,er))
+                else
+                    aid,ar=_arc(seg[2],seg[3],seg[4])
+                    push!(wuses,(aid,ar))
+                end
+            end
+            push!(face_wires,_occ_wire_from_uses!(m,wuses,caller))
+        end
+        new_face[fid]=_model_occ_add_plane_surface!(m,face_wires)
+    end
+    # Circle-edge fillets: conflict with the planar line-edge rebuild
+    # is a shared dirty face — reject loudly rather than tangle.
+    for (eid,s) in circ_specs, fid in (s.fA,s.fB)
+        haskey(new_face,fid) && throw(ArgumentError(
+            "$caller: fillet mixes line and circle edges on one " *
+            "face — unsupported"))
+    end
+    for (eid,s) in sweep_specs, fid in (s.fA,s.fB)
+        haskey(new_face,fid) && throw(ArgumentError(
+            "$caller: fillet mixes line and circle edges on one " *
+            "face — unsupported"))
+    end
+    new_face2=Dict{UInt64,Tuple{UInt64,Bool}}()
+    _occ_fillet_circle_rebuild!(m,kernel,circ_specs,wires_of,
+        frev_of,fnormals,new_face2,shell_uses,caller)
+    _occ_fillet_sweep_rebuild!(m,kernel,sweep_specs,wires_of,
+        frev_of,new_face2,shell_uses,caller)
+    for (eid,spec) in fillet_of
+        e0,e1=spec.ends
+        (; lidA, lidB, end_uses) = spec
+        s0=e0.s
+        # (a corner end's tangent points sit off the axis plane at s0)
+        X=e0.kind===:free ? _occ3_scale(_occ3_sub(e0.tA,s0),1.0/spec.r) :
+            _occ_fillet_radial(e0.tA,s0,spec.t,spec.r)
+        # u runs from the first face to the second. v always follows
+        # the source edge. A left-handed chart reverses the shell use.
+        axisc=spec.t
+        Y=_occ_crossed(axisc,X)
+        db=e0.kind===:free ? _occ3_sub(e0.tB,s0) :
+            _occ_fillet_radial(e0.tB,s0,spec.t,1.0)
+        θB=atan(_dot3(db,Y),_dot3(db,X))
+        reversed = θB < 0
+        if reversed
+            Y = .-Y
+            θB=-θB
+        end
+        L=_occ_modulus(_occ3_sub(spec.pb,spec.pa))
+        v_bounds = _occ_fillet_axial_bounds(kernel, end_uses, s0, axisc)
+        pc=Dict{Int,NamedTuple}()
+        # Tangent lines carry the same axial parameter as the face.
+        for (lid,u_c) in ((lidA,0.0),(lidB,θB))
+            ltag=_model_occ_shape_tag(kernel,lid,caller)
+            pc[ltag] = (fwd=(lin2d=((u_c, 0.0), (0.0, 1.0)),), rev=nothing)
+        end
+        # Arc edge parameters are global circle angles — affine-remap
+        # u so the t_A endpoint sits at u=0 and t_B at u=θB.
+        for (ei,e) in enumerate((e0,e1)), (aid,_) in end_uses[ei]
+            tA,tB=e.tA,e.tB
+            ag=kernel.shapes[aid].geometry.geometry
+            if ag.occ===:ellipse
+                pc[_model_occ_shape_tag(kernel,aid,caller)]=
+                    (fwd=_occ_fillet_cyl_trace(ag,s0,X,Y,axisc),
+                     rev=nothing)
+                continue
+            end
+            p0c=_occ_circle_point(ag,ag.t0)
+            a_off=_occ_modulus(_occ3_sub(p0c,tA))<
+                  _occ_modulus(_occ3_sub(p0c,tB)) ? ag.t0 : ag.t1
+            a_op=ag.t0+ag.t1-a_off
+            du=a_op>a_off ? 1.0 : -1.0
+            vv=_dot3(_occ3_sub(tA,s0),axisc)
+            atag=_model_occ_shape_tag(kernel,aid,caller)
+            pc[atag]=(fwd=(lin2d=((-du*a_off,vv),(du,0.0)),),
+                      rev=nothing)
+        end
+        # Counterclockwise in the cylinder chart, from the first end.
+        wuses = copy(end_uses[1])
+        push!(wuses, (lidB, false))
+        for (a, d) in Iterators.reverse(end_uses[2])
+            push!(wuses, (a, !d))
+        end
+        push!(wuses, (lidA, true))
+        wt=_occ_wire_from_uses!(m,wuses,caller)
+        wid2=kernel.bindings[(-1,wt)]
+        ftag=_model_occ_next_tag(kernel,2,-1,caller)
+        fid2=only(_model_occ_reserve_shapes(kernel,1,caller))
+        _model_occ_bind_shape!(kernel,2,ftag,fid2,
+            _ModelOCCShape(2,(kind=:cylinder,
+                geometry=(occ=:cylinder,center=s0,axis=axisc,
+                          X=X,Y=Y,radius=spec.r,height=L,
+                          angle=θB, pcurves=pc, v_bounds=v_bounds,
+                          reversed=reversed)),
+                UInt64[wid2]))
+        kernel.next_shape=fid2+UInt64(1)
+        push!(shell_uses, (fid2, reversed))
+    end
+    for c in values(corners)
+        length(c.edges)==3 || continue
+        _occ_fillet_sphere_corner!(m,kernel,c,line_rank,line_req,
+            end_edge,_pt,shell_uses,caller)
+    end
+    old_ids=UInt64[]
+    stack=copy(kernel.shapes[vid].children)
+    while !isempty(stack)
+        x=pop!(stack); x in old_ids && continue
+        push!(old_ids,x); append!(stack,kernel.shapes[x].children)
+        hasproperty(kernel.shapes[x].geometry,:uses) &&
+            append!(stack,(u for (u,_) in
+                           kernel.shapes[x].geometry.uses))
+    end
+    sus=Tuple{UInt64,Bool}[]
+    for (fid,rev) in shell_uses
+        if haskey(new_face,fid)
+            nf=kernel.bindings[(2,new_face[fid])]
+            na=kernel.shapes[nf].geometry.geometry.axis
+            push!(sus,(nf,_dot3(na,fnormals[fid])<0))
+        elseif haskey(new_face2,fid)
+            nf,rv=new_face2[fid]
+            push!(sus,(nf,rv))
+        else
+            push!(sus,(fid,rev))
+        end
+    end
+    shell=_occ_shell_from_uses!(m,sus,caller)
+    sid=kernel.bindings[(-2,shell)]
+    kernel.shapes[vid]=_ModelOCCShape(3,(kind=:solid,),UInt64[sid])
+    _occ_unbind_orphans!(kernel,Set(old_ids))
+    # the arcs' centre points were construction points, not vertices
+    for t in arc_centers
+        cid=get(kernel.bindings,(0,t),nothing)
+        cid===nothing || _model_occ_unbind!(kernel,cid,false)
+    end
+    _occ_invalidate_volume_tables!(m,vt)
+    kernel.changed=true
+    return isempty(fillet_of) ? nothing :
+        _occ_explorer_rebuild!(kernel,snap,vid,blended)
 end

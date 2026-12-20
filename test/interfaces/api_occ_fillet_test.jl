@@ -464,3 +464,99 @@ end
         end
     end
 end
+
+@testset "Fillet several volumes at once, numbered as Gmsh numbers them" begin
+    # Gmsh 4.15.2 fillets the compound of every listed volume: each edge
+    # goes to the volume that owns it, all inputs are released first, the
+    # blended solids come back first (in the order of their first edge),
+    # then the untouched ones in the order listed; an edge of no listed
+    # volume is ignored (OCC adds nothing for it). Every curve had to be
+    # an edge of every volume, so two boxes with one edge each were
+    # refused. Expected tags, centres and masses are Gmsh's.
+    occ=A.model.occ
+    f1=1-0.01*(1-π/4)
+    xmid(t)=(b=occ.get_bounding_box(3,t); (b[1]+b[4])/2)
+    xedge(k)=only(t for (d,t) in occ.get_entities_in_bounding_box(
+        3k-0.01,-0.01,-0.01,3k+1.01,0.01,0.01;dim=1))
+    zedge(k)=only(t for (d,t) in occ.get_entities_in_bounding_box(
+        3k+0.99,0.99,-0.01,3k+1.01,1.01,1.01;dim=1))
+    function boxes(n)
+        A.initialize(); A.option("General.Terminal",0)
+        vs=[occ.add_box(3i,0,0,1,1,1) for i in 0:n-1]
+        occ.synchronize()
+        return vs
+    end
+    # (box count, volumes, edges as (box, :x/:z)) => (x centre, mass) of
+    # (3,1), (3,2), ...
+    for (n,vols,edges,want) in (
+            (2,[1,2],[(0,:x),(1,:x)],[(0.5,f1),(3.5,f1)]),
+            (2,[1,2],[(0,:x)],[(0.5,f1),(3.5,1.0)]),
+            (2,[1,2],[(1,:x)],[(3.5,f1),(0.5,1.0)]),
+            (2,[2,1],[(0,:x)],[(0.5,f1),(3.5,1.0)]),
+            (2,[2,1],[(0,:x),(1,:x)],[(0.5,f1),(3.5,f1)]),
+            (2,[1,2],[(1,:x),(0,:x)],[(3.5,f1),(0.5,f1)]),
+            (2,[1,2],[(0,:x),(0,:z),(1,:z)],[(0.5,1-0.02*(1-π/4)),(3.5,f1)]),
+            (3,[1,2,3],[(1,:x)],[(3.5,f1),(0.5,1.0),(6.5,1.0)]),
+            (3,[3,2,1],[(1,:x)],[(3.5,f1),(6.5,1.0),(0.5,1.0)]),
+            (3,[1,2,3],[(2,:x),(0,:x)],[(6.5,f1),(0.5,f1),(3.5,1.0)]),
+            (3,[2,3,1],[(0,:z),(2,:x)],[(0.5,f1),(6.5,f1),(3.5,1.0)]))
+        boxes(n)
+        try
+            es=[k==:x ? xedge(b) : zedge(b) for (b,k) in edges]
+            r=occ.fillet(vols,es,[0.1]); occ.synchronize()
+            @test r==[(3,i) for i in 1:n]
+            got=Float64[]
+            for (_,t) in r
+                push!(got,xmid(t),occ.get_mass(3,t))
+            end
+            @test got≈collect(Iterators.flatten(want)) rtol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+    # Full numbering of fillet([v1,v2],[edge of v2]) against Gmsh: the
+    # blended box takes the first tags, the untouched one follows in its
+    # own explorer order.
+    boxes(2)
+    try
+        r=occ.fillet([1,2],[xedge(1)],[0.1]); occ.synchronize()
+        @test r==[(3,1),(3,2)]
+        @test [length(occ.get_entities(d)) for d in 0:3]==[18,27,13,2]
+        bnd(d,t)=Int.(collect(A.model.get_adjacencies(d,t)[2]))
+        @test bnd(2,1)==[1,2,4,5,3]
+        @test bnd(2,3)==[2,9,10,7]
+        @test bnd(2,7)==[6,10,14,15,12]
+        @test bnd(2,8)==[16,19,18,17]
+        @test bnd(2,13)==[17,25,21,27]
+        @test bnd(1,16)==[12,11]
+        @test bnd(1,27)==[13,17]
+        @test collect(occ.get_bounding_box(0,11))[1:3]≈[0,0,1] atol=1e-12
+        @test collect(occ.get_bounding_box(0,18))[1:3]≈[1,1,0] atol=1e-12
+        @test collect(occ.get_bounding_box(0,1))[1:3]≈[3,0,0.1] atol=1e-12
+    finally
+        A.finalize()
+    end
+    # Other entities keep their tags; an edge of an unlisted volume is
+    # ignored (Gmsh: v2 stays (3,2), the result is (3,3)).
+    boxes(2)
+    try
+        r=occ.fillet([1],[xedge(0),xedge(1)],[0.1]); occ.synchronize()
+        @test r==[(3,3)]
+        @test occ.get_mass(3,2)≈1.0 rtol=1e-14
+        @test occ.get_mass(3,3)≈f1 rtol=1e-12
+        @test [length(occ.get_entities(d)) for d in 0:3]==[18,27,13,2]
+    finally
+        A.finalize()
+    end
+    # No edge of a listed volume, a volume listed twice: refused and the
+    # model left as it was (Gmsh errors too).
+    boxes(2)
+    try
+        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
+        @test occursin("not an edge shared",_errtext(()->occ.fillet([1],[xedge(1)],[0.1])))
+        @test occursin("listed twice",_errtext(()->occ.fillet([1,1],[xedge(0)],[0.1])))
+        @test m.occ_kernel==k0
+    finally
+        A.finalize()
+    end
+end

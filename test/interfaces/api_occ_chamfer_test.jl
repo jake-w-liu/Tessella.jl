@@ -73,3 +73,71 @@ end
         A.finalize()
     end
 end
+
+@testset "Chamfer several volumes at once, numbered as Gmsh numbers them" begin
+    # Gmsh 4.15.2 chamfers the compound of every listed volume: each edge
+    # goes to the volume that owns it, the chamfered solids come back first
+    # (in the order of their first edge), then the untouched ones in the
+    # order listed; an edge of no listed volume is ignored. Every curve had
+    # to be an edge of every volume. Expected tags and masses are Gmsh's.
+    occ=A.model.occ
+    xmid(t)=(b=occ.get_bounding_box(3,t); (b[1]+b[4])/2)
+    xedge(k)=only(t for (d,t) in occ.get_entities_in_bounding_box(
+        3k-0.01,-0.01,-0.01,3k+1.01,0.01,0.01;dim=1))
+    zedge(k)=only(t for (d,t) in occ.get_entities_in_bounding_box(
+        3k+0.99,0.99,-0.01,3k+1.01,1.01,1.01;dim=1))
+    function boxes(n)
+        A.initialize(); A.option("General.Terminal",0)
+        vs=[occ.add_box(3i,0,0,1,1,1) for i in 0:n-1]
+        occ.synchronize()
+        return vs
+    end
+    face(e)=A.model.get_adjacencies(1,e)[1][1]
+    for (n,vols,edges,want) in (
+            (2,[1,2],[(0,:x),(1,:x)],[(0.5,0.995),(3.5,0.995)]),
+            (2,[1,2],[(1,:x)],[(3.5,0.995),(0.5,1.0)]),
+            (2,[2,1],[(0,:x)],[(0.5,0.995),(3.5,1.0)]),
+            (3,[3,2,1],[(1,:x),(0,:z)],[(3.5,0.995),(0.5,0.995),(6.5,1.0)]))
+        boxes(n)
+        try
+            es=[k==:x ? xedge(b) : zedge(b) for (b,k) in edges]
+            r=occ.chamfer(vols,es,face.(es),[0.1]); occ.synchronize()
+            @test r==[(3,i) for i in 1:n]
+            got=Float64[]
+            for (_,t) in r
+                push!(got,xmid(t),occ.get_mass(3,t))
+            end
+            @test got≈collect(Iterators.flatten(want)) rtol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+    boxes(2)
+    try
+        r=occ.chamfer([1,2],[xedge(1)],[face(xedge(1))],[0.1]); occ.synchronize()
+        @test r==[(3,1),(3,2)]
+        @test [length(occ.get_entities(d)) for d in 0:3]==[18,27,13,2]
+        bnd(d,t)=Int.(collect(A.model.get_adjacencies(d,t)[2]))
+        @test bnd(2,1)==[1,2,4,5,3]
+        @test bnd(2,3)==[2,7,10,9]
+        @test bnd(2,8)==[16,19,18,17]
+        @test bnd(1,16)==[12,11]
+    finally
+        A.finalize()
+    end
+    boxes(2)
+    try
+        es=[xedge(0),xedge(1)]
+        r=occ.chamfer([1],es,face.(es),[0.1]); occ.synchronize()
+        @test r==[(3,3)]
+        @test occ.get_mass(3,2)≈1.0 rtol=1e-14
+        @test occ.get_mass(3,3)≈0.995 rtol=1e-12
+        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
+        e=xedge(1)
+        @test occursin("not an edge",_errtext(()->occ.chamfer([3],[e],[face(e)],[0.1])))
+        @test occursin("listed twice",_errtext(()->occ.chamfer([2,2],[e],[face(e)],[0.1])))
+        @test m.occ_kernel==k0
+    finally
+        A.finalize()
+    end
+end
