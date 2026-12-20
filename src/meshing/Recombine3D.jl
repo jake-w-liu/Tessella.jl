@@ -578,12 +578,20 @@ end
 # Tet whose four vertices coincide with one quad facet's vertex set —
 # a sliver living on the cell surface (`isTetInBoundary`).
 function _tet_in_boundary(m::_RTetMesh,t,cellv)
-    tv=sort!(Int32[m.tets[i,t] for i in 1:4])
+    tv=_sorted_quad4(m.tets[1,t],m.tets[2,t],m.tets[3,t],m.tets[4,t])
     for facet in _HEX_FACETS
-        fv=sort!(Int32[cellv[facet[1]],cellv[facet[2]],cellv[facet[3]],cellv[facet[4]]])
-        tv==fv && return true
+        _sorted_quad4(cellv[facet[1]],cellv[facet[2]],cellv[facet[3]],cellv[facet[4]])==tv &&
+            return true
     end
     return false
+end
+
+# Four vertex ids in ascending order, without a temporary vector per test.
+@inline function _sorted_quad4(a::Int32,b::Int32,c::Int32,d::Int32)
+    a>b && ((a,b)=(b,a)); c>d && ((c,d)=(d,c))
+    a>c && ((a,c)=(c,a)); b>d && ((b,d)=(d,b))
+    b>c && ((b,c)=(c,b))
+    return (a,b,c,d)
 end
 
 function _has4cellvertices(m::_RTetMesh,t,cellv)
@@ -649,7 +657,9 @@ function _candidate_cell(m::_RTetMesh,cellv)
     seed==0 && return nothing
     interior=Int32[seed]
     boundary=Int32[]
-    incell=falses(size(m.tets,2));incell[seed]=true
+    # A cell holds at most 16 interior and 6 boundary tets, so membership is
+    # a scan of those lists: a mask over every tet, allocated per candidate,
+    # made the candidate walk quadratic in the mesh size.
     stack=Int32[seed]
     while !isempty(stack)
         t=pop!(stack)
@@ -657,12 +667,10 @@ function _candidate_cell(m::_RTetMesh,cellv)
             (length(interior)>15 || length(boundary)>5) && return nothing
             if !_is_boundary_facet(m,t,f)
                 adj=m.adjacent[f,t]
-                if !incell[adj]
+                if !(adj in interior || adj in boundary)
                     if _theoretical_slot(m,t,f,cellv)==0
-                        incell[adj]=true
                         push!(interior,adj);push!(stack,adj)
                     elseif _tet_in_boundary(m,adj,cellv)
-                        incell[adj]=true
                         push!(boundary,adj)
                     end
                 end
@@ -680,7 +688,8 @@ function _candidate_cell(m::_RTetMesh,cellv)
     slots=fill((Int32(0),Int32(0)),12)
     for t in Iterators.flatten((interior,boundary)), f in 1:4
         if !_is_boundary_facet(m,t,f)
-            incell[m.adjacent[f,t]] && continue
+            adj=m.adjacent[f,t]
+            (insorted(adj,interior) || insorted(adj,boundary)) && continue
         end
         slot=_theoretical_slot(m,t,f,cellv)
         slot==0 && return nothing
@@ -843,7 +852,7 @@ function combine_volume_to_hexes(mesh::Mesh,boundary_owner=nothing;
     selected=_select_cells(cells,m)
     any(selected) || return nothing
     # --- volume element emission (old index space) --------------------------
-    hexes=Matrix{Int32}(undef,8,0)
+    hex_nodes=Int32[]
     surface_quads=NTuple{4,Int32}[]
     quad_surfaces=Int32[]
     surface_halves=NTuple{2,NTuple{3,Int32}}[]
@@ -854,7 +863,7 @@ function combine_volume_to_hexes(mesh::Mesh,boundary_owner=nothing;
     for i in eachindex(cells)
         selected[i] || continue
         v=cells[i].vertices
-        hexes=hcat(hexes,collect(v))
+        append!(hex_nodes,v)
         for vert in v; used_vertices[vert]=true; end
         for face in _HEX_FACES
             f=(v[face[1]],v[face[2]],v[face[3]],v[face[4]])
@@ -882,14 +891,19 @@ function combine_volume_to_hexes(mesh::Mesh,boundary_owner=nothing;
         union!(consumed,cells[i].interior)
         union!(consumed,cells[i].boundary)
     end
-    tets_out=Matrix{Int32}(undef,4,0)
+    # Columns are gathered flat and reshaped once: growing the matrices with
+    # hcat copied every kept tetrahedron again for each new one.
+    hexes=reshape(hex_nodes,8,:)
+    tet_nodes=Int32[]
     kept_tets=Int32[]
     for t in 1:size(m.tets,2)
         t in consumed && continue
         push!(kept_tets,Int32(t))
-        tets_out=hcat(tets_out,m.tets[:,t])
-        for i in 1:4; used_vertices[m.tets[i,t]]=true; end
+        for i in 1:4
+            push!(tet_nodes,m.tets[i,t]); used_vertices[m.tets[i,t]]=true
+        end
     end
+    tets_out=reshape(tet_nodes,4,:)
     # --- odd-incidence faces + trihedron conformalizer (old index space) ----
     face_count=Dict{Tuple{Vararg{Int32}},Tuple{Int,Tuple{Vararg{Int32}}}}()
     function bump(face)
@@ -925,20 +939,21 @@ function combine_volume_to_hexes(mesh::Mesh,boundary_owner=nothing;
             push!(hanging_tris,face)
         end
     end
-    trihs=Matrix{Int32}(undef,4,0)
+    trih_nodes=Int32[]
     for (face,witness) in sort!(hanging;by=first)
         w=witness
         length(w)==4 || continue
         t1=_sorted_tri(w[1],w[2],w[3]);t2=_sorted_tri(w[3],w[4],w[1])
         if t1 in hanging_tris && t2 in hanging_tris
-            trihs=hcat(trihs,Int32[w[4],w[1],w[2],w[3]])
+            append!(trih_nodes,(w[4],w[1],w[2],w[3]))
             continue
         end
         t1=_sorted_tri(w[1],w[2],w[4]);t2=_sorted_tri(w[4],w[2],w[3])
         if t1 in hanging_tris && t2 in hanging_tris
-            trihs=hcat(trihs,Int32[w[1],w[2],w[3],w[4]])
+            append!(trih_nodes,(w[1],w[2],w[3],w[4]))
         end
     end
+    trihs=reshape(trih_nodes,4,:)
     for col in eachcol(trihs)
         for i in 1:4; used_vertices[col[i]]=true; end
     end
