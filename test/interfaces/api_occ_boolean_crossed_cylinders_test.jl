@@ -152,10 +152,10 @@ end
     # cross at the two points where the cylinders touch, not wherever
     # rounding changes the sign of a level field.
     a=(0.0,1.0,0.0);b=(0.0,0.0,1.0)
-    function ellipse(sg)
-        X=M._b3unit(M._b3add(a,M._b3mul(b,sg)))
-        n=M._b3unit(M._b3(a,M._b3mul(b,sg)))
-        g=(center=(o,o,o),X=X,Y=M._b3cross(n,X),rx=r*sqrt(2),ry=r)
+    function ellipse(sg,axis=a,radius=r)
+        X=M._b3unit(M._b3add(axis,M._b3mul(b,sg)))
+        n=M._b3unit(M._b3(axis,M._b3mul(b,sg)))
+        g=(center=(o,o,o),X=X,Y=M._b3cross(n,X),rx=radius*sqrt(2),ry=radius)
         (kind=:ellipse,c=g.center,n=n,x=X,y=g.Y,rx=g.rx,ry=g.ry,g=g)
     end
     ts=M._brep_ellipse_plane_params(ellipse(1.0),ellipse(-1.0))
@@ -174,6 +174,18 @@ end
                                     -Float64(π),0.,1e-9)
     @test only(cuts[1])≈π/2
     @test only(splits[2])≈-π/2
+    # At the edge's endpoint only the section needs a cut. Rounding the
+    # translated intersection put it just inside the edge at 5° and just
+    # outside at 15°, adding a sliver or missing the cut altogether.
+    for angle in (5.,15.)
+        axis=(sind(angle),cosd(angle),0.)
+        sec=(curve=ellipse(1.,axis,3e-6),spans=[(0.,Float64(π))])
+        edge=ellipse(-1.,axis,3e-6)
+        empty!(cuts);empty!(splits)
+        @test M._brep_imprint_ellipses!(cuts,1,sec,splits,2,edge,-π/2,0.,1e-9)
+        @test haskey(cuts,1) && only(cuts[1])≈π/2
+        @test isempty(splits)
+    end
     # A plane that touches the ellipse meets it once.
     top=merge(e,(c=M._b3add(e.c,M._b3mul(e.y,e.ry)),n=e.y))
     @test length(M._brep_ellipse_plane_params(e,top))==1

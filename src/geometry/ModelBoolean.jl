@@ -6432,13 +6432,19 @@ function _brep_imprint_ellipses!(cuts,si,sec,splits,ei,e,lo,hi,tol)
     _b3norm(_b3cross(a.n,e.n))>100tol || return false
     radius=max(a.rx,a.ry,e.rx,e.ry)
     ptol=max(1e-7*radius,16eps(max(maximum(abs,a.c),maximum(abs,e.c))))
+    # Invert relative to the imprinted edge's centre. Rounding a 3 μm
+    # ellipse point at an offset of 100 can move an exact endpoint by
+    # more than the angular tolerance, either inside or outside the arc.
+    recenter(crv,c)=merge(crv,(c=c,g=merge(crv.g,(center=c,))))
+    a0=recenter(a,_b3(a.c,e.c))
+    e0=recenter(e,(0.,0.,0.))
     for θ in _brep_ellipse_plane_params(a,e), (s0,s1) in sec.spans
         s=_brep_snap_theta(θ,s0,s1,tol)
         s===nothing && continue
-        P=_brep_curve_eval(a,s)
-        t=_brep_curve_param(e,P,(lo+hi)/2)
+        P=_brep_curve_eval(a0,s)
+        t=_brep_curve_param(e0,P,(lo+hi)/2)
         lo-tol<=t<=hi+tol || continue
-        _b3dist(P,_brep_curve_eval(e,t))<=ptol || continue
+        _b3dist(P,_brep_curve_eval(e0,t))<=ptol || continue
         s0+tol<s<s1-tol && push!(get!(Vector{Float64},cuts,si),s)
         lo+tol<t<hi-tol && push!(get!(Vector{Float64},splits,ei),t)
     end
