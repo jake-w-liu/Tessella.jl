@@ -4487,8 +4487,11 @@ function _geo_multiple_shape_element!(m::GeoModel, s0::AbstractString,
         return (Base.inferencebarrier(_geo_shape_action!)(m,name,inner,context,caller;
                                    allocator_state=allocator_state),s,true)
     end
+    # Other definitions (`Box(10) = {..};`, `Plane Surface(1) = {..};`) run
+    # under the statement's factory like the entity-keyword ones above.
     (startswith(s,"(") || match(r"^[A-Za-z_]",s)!==nothing) &&
-        return Base.inferencebarrier(_geo_shape_definition_element!)(m,s0,context,caller)
+        return Base.inferencebarrier(_geo_shape_definition_element!)(m,s0,context,caller,
+                                              allocator_state)
     _geo_selector_abort(s)
 end
 
