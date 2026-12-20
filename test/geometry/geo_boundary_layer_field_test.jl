@@ -423,6 +423,31 @@ Mesh.BoundaryLayerFanElements=$fan_size;
     end
 end
 
+# A right-angle fan corner at the default size 5 puts round(frac*5) on the
+# 2.5 tie: frac must come from the two atan2 angles as upstream forms it.
+# Gmsh 4.15.2 on the obstacle rotated by k/10 degree: 84 quadrangles for
+# k=3 and 6 (where one atan(cross,dot) gave 83), 83 for k=4.
+@testset "BoundaryLayer Field — fan wedge count at the rounding tie" begin
+    geo(k)="""
+phi = $k*Pi/1800; c = Cos(phi); s = Sin(phi);
+Point(1)={0,0,0,0.1}; Point(2)={c,s,0,0.1}; Point(3)={c-s,s+c,0,0.1}; Point(4)={-s,c,0,0.1};
+Point(5)={-2,-2,0,0.5}; Point(6)={3,-2,0,0.5}; Point(7)={3,3,0,0.5}; Point(8)={-2,3,0,0.5};
+Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+Curve Loop(1)={5,6,7,8}; Curve Loop(2)={1,2,3,4};
+Plane Surface(1)={1,2};
+Field[1]=BoundaryLayer; Field[1].CurvesList={1,2,3,4};
+Field[1].Size=0.01; Field[1].Ratio=1.2; Field[1].Thickness=0.03; Field[1].Quads=1;
+Field[1].FanPointsList={2};
+BoundaryLayer Field=1;
+"""
+    for (k,quads) in ((3,84),(4,83),(6,84))
+        ex=_blf_execute(geo(k))
+        @test isempty(ex.errors)
+        @test sum(size(b.nodes,2) for b in ex.mesh.blocks if b.msh==3)==quads
+    end
+end
+
 @testset "BoundaryLayer Field — negative FanPointsSizesList fan types" begin
     head="""
 Point(1)={0,0,0,1};

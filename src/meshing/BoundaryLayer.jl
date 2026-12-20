@@ -820,8 +820,14 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
         elseif haskey(vfans,v)
             # Upstream `treat2Connections` always sweeps the short arc —
             # the AMIN→AMAX wrap normalizes the sector below π — and the
-            # wedge count follows `round(frac·fanSize)` with `frac=|θ|/π`.
-            fanw[i]=max(1, floor(Int, abs(θ)/π*vfans[v]+0.5)+1)
+            # wedge count follows `round(frac·fanSize)`. `frac` is taken
+            # from the two atan2 angles as upstream forms it: a right-angle
+            # corner at the default size 5 puts frac·5 on the 2.5 rounding
+            # tie, where |θ| from one atan(cross,dot) rounded the other way.
+            α1=_gm_atan2(nin[2],nin[1]); α2=_gm_atan2(nout[2],nout[1])
+            amax=max(α1,α2); amin=min(α1,α2)
+            amax-amin>=π && ((amin,amax)=(amax,amin+2π))
+            fanw[i]=max(1, floor(Int, abs(amax-amin)/π*vfans[v]+0.5)+1)
             fansweep[i]=θ
         else
             θ>0 || throw(ArgumentError(
