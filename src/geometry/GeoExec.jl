@@ -3106,9 +3106,60 @@ function _geo_exec_selector_term(m::GeoModel,raw::AbstractString,
         m,head[1],head[2],head[3],context,caller)
 end
 
+# Leading names that some value-term hook below takes (Extrude, Boolean*,
+# ShapeFromFile, the transform and OCC keywords of `_geo_exec_transform_term`,
+# the keyword selectors and the entity heads). Any other identifier is a
+# hook term only when `{` follows it (a `tSTRING '{' MultipleShape '}'`
+# action).
+const _GEO_VALUE_TERM_NAMES=Set{String}(("Extrude","BooleanDifference",
+    "BooleanUnion","BooleanIntersection","BooleanFragments","BooleanSection",
+    "BooleanFuse","BooleanCoherence","BooleanCommon","BooleanCut",
+    "ShapeFromFile","Split","Intersect","Ruled","Translate","Rotate","Dilate",
+    "Symmetry","Affine","Closest","Fillet","Chamfer","ThruSections",
+    "Physical","Parent","BoundingBox","Mass","CenterOfMass","MatrixOfInertia",
+    "Normal","Parametric","Color","Point","Curve","Line","Surface","Volume",
+    "GeoEntity"))
+
+@inline _geo_value_term_space(c::UInt8)=c==0x20 || 0x09<=c<=0x0d
+@inline _geo_value_term_head(c::UInt8)=
+    UInt8('A')<=c<=UInt8('Z') || UInt8('a')<=c<=UInt8('z') || c==UInt8('_')
+@inline _geo_value_term_word(c::UInt8)=
+    _geo_value_term_head(c) || UInt8('0')<=c<=UInt8('9')
+
+# True when no hook can take `raw`, decided on its bytes without copying:
+# the term starts with something other than an identifier, or with an
+# identifier outside `_GEO_VALUE_TERM_NAMES` that no `{` follows. A non-ASCII
+# byte where it could matter (Unicode spaces are stripped by the hooks)
+# leaves the decision to the hooks.
+function _geo_value_term_plain(raw::AbstractString)
+    raw isa Union{String,SubString{String}} || return false
+    n=ncodeunits(raw);i=1
+    @inbounds while i<=n && _geo_value_term_space(codeunit(raw,i))
+        i+=1
+    end
+    i>n && return true
+    @inbounds c=codeunit(raw,i)
+    c>=0x80 && return false
+    _geo_value_term_head(c) || return true
+    j=i+1
+    @inbounds while j<=n && _geo_value_term_word(codeunit(raw,j))
+        j+=1
+    end
+    SubString(raw,i,j-1) in _GEO_VALUE_TERM_NAMES && return false
+    @inbounds while j<=n && _geo_value_term_space(codeunit(raw,j))
+        j+=1
+    end
+    j>n && return true
+    @inbounds c=codeunit(raw,j)
+    return !(c==UInt8('{') || c>=0x80)
+end
+
 function _geo_exec_value_term(m::GeoModel,raw::AbstractString,
                               context::_GeoNumericContext,
                               allocator_state=nothing)
+    # Plain numeric terms (most terms of a loop body) skip the hooks' copies
+    # and regular-expression matches.
+    _geo_value_term_plain(raw) && return nothing
     extruded=Base.inferencebarrier(_geo_exec_extrude_term)(m,raw,context,allocator_state)
     extruded!==nothing && return extruded
     boolean=Base.inferencebarrier(_geo_exec_boolean_term)(m,raw,context,allocator_state)
