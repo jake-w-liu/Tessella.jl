@@ -378,7 +378,9 @@ end
 
 # --- occ.offsetCurve (upstream OCC_Internals::offsetCurve) -------------------
 # BRepOffsetAPI_MakeOffset(wire, GeomAbs_Arc): every member edge of a planar
-# wire is offset by `offset` along its left-of-travel normal n̂×t̂ and
+# wire is offset by `offset` away from a closed wire's interior (along the
+# right-of-travel normal of its counterclockwise winding; an open wire's
+# members along their left-of-travel normal n̂×t̂) and
 # consecutive offsets are re-joined — trimmed to a mutual intersection when
 # the offset curves meet inside their spans, otherwise bridged by a
 # vertex-centered arc of radius |offset| (the offset image of each original
@@ -555,6 +557,12 @@ function _model_occ_offset_wire!(m::GeoModel,loop_tag,offset;caller)
     tN=shapes[uses[N][1]].children[uses[N][2] ? 1 : 2]
     closed=_model_occ_vertices_coincide(
         shapes[h1].geometry.point,shapes[tN].geometry.point)
+    # The members shift to the left of travel about the winding normal n,
+    # into a closed wire. Upstream a positive offset grows a closed wire
+    # whatever its winding (Gmsh 4.15.2: a unit square by +0.1 is the
+    # 8-edge rounded square of length 4.628, a circle of radius 2 by +0.5
+    # has radius 2.5), so it shifts to the right.
+    closed && (o=-o)
     offs=[_occ_off_shift(g,o,n,caller) for g in gs]
     joins=Vector{Any}(undef,N)
     npairs=closed ? N : N-1
