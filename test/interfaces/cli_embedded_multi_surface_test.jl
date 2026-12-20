@@ -31,3 +31,52 @@ using Tessella
     @test count(2)==30
     @test any(i->m.coords[:,i]≈[0.5,0.5,0.0],axes(m.coords,2))
 end
+
+if Threads.threadpoolsize(:default)>=2
+    @testset "Standalone CLI generation owns its thread options" begin
+        api=Tessella.API
+        api.initialize()
+        try
+            api.option("General.Terminal",0)
+            api.model.add_point(1.,0.,0.)
+            api.mesh.generate(0)
+            model=api.CURRENT[]
+            cache=api.LAST_MESH[]
+            mktempdir() do dir
+                geo=joinpath(dir,"threads.geo")
+                out=joinpath(dir,"threads.msh")
+                source="""
+                    Point(1)={0,0,0,.6};Point(2)={1,0,0,.6};Point(3)={0,1,0,.6};
+                    Line(1)={1,2};Line(2)={2,3};Line(3)={3,1};
+                    Curve Loop(1)={1,2,3};Plane Surface(1)={1};
+                    Point(4)={3,0,0,.6};Point(5)={4,0,0,.6};Point(6)={3,1,0,.6};
+                    Line(4)={4,5};Line(5)={5,6};Line(6)={6,4};
+                    Curve Loop(2)={4,5,6};Plane Surface(2)={2};
+                    """
+                meshes=Vector{UInt8}[]
+                for (session,requested,script,parallel) in (
+                        (4,1,"",false),
+                        (1,4,"",true),
+                        (1,0,"",true),
+                        (1,1,"General.NumThreads=4;",true),
+                        (4,4,"General.NumThreads=1;",false),
+                        (4,4,"Mesh.MaxNumThreads1D=1;Mesh.MaxNumThreads2D=1;",false))
+                    api.option("General.NumThreads",session)
+                    api._PARALLEL_ADOPTED[]=0
+                    write(geo,source*script)
+                    @test Tessella.CLI.main([geo,"-2","-nt",string(requested),"-o",out])==out
+                    @test (api._PARALLEL_ADOPTED[]>0)==parallel
+                    @test api._partition_workers()==session
+                    push!(meshes,read(out))
+                end
+                @test allequal(meshes)
+                write(geo,"Exit 1;")
+                @test_throws ArgumentError Tessella.CLI.main([geo,"-2","-nt","1","-o",out])
+                @test api._partition_workers()==4
+                @test api.CURRENT[]===model && api.LAST_MESH[]===cache
+            end
+        finally
+            api.finalize()
+        end
+    end
+end

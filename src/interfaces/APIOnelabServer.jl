@@ -256,13 +256,14 @@ function _onelab_watchdog!(engine)
     return nothing
 end
 
-function _onelab_cancel_session_runs!()
+function _onelab_cancel_session_runs!(epoch=nothing)
     engines=lock(_ONELAB_RUN_LOCK) do
-        [engine for engine in keys(_ONELAB_ACTIVE_ENGINES) if engine.epoch!==nothing]
+        [engine for engine in keys(_ONELAB_ACTIVE_ENGINES)
+            if engine.epoch!==nothing && (epoch===nothing || engine.epoch==epoch)]
     end
     foreach(_onelab_engine_cancel!,engines)
-    _onelab_cancel_remote_sessions!()
-    _onelab_cancel_listeners!()
+    _onelab_cancel_remote_sessions!(epoch)
+    _onelab_cancel_listeners!(epoch)
     return nothing
 end
 

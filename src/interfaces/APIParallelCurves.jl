@@ -79,7 +79,7 @@ end
 function _parallel_curve_workers()
     workers=_partition_workers()
     workers>=2 || return 1
-    cap=get(OPTIONS,"Mesh.MaxNumThreads1D",0.0)
+    cap=get(_thread_options(),"Mesh.MaxNumThreads1D",0.0)
     cap>0 && (workers=min(workers,max(1,floor(Int,cap))))
     return workers
 end

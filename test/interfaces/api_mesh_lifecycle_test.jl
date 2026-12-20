@@ -207,6 +207,51 @@ end
     end
 end
 
+@testset "finalize cannot clear a session opened during cancellation" begin
+    A=_MESH_LIFECYCLE_API
+    ready=Base.Event()
+    start=Base.Event()
+    entering=Base.Event()
+    old=@async begin
+        A.initialize()
+        notify(ready)
+        wait(start)
+        notify(entering)
+        try
+            A.finalize()
+            nothing
+        catch err
+            err
+        end
+    end
+    wait(ready)
+    try
+        # Hold the client registry while the old owner enters cancellation.
+        # The replacement starts an idle engine without any external process.
+        engine,watchdog=lock(A._ONELAB_RUN_LOCK) do
+            notify(start)
+            wait(entering)
+            yield()
+            @test !istaskdone(old)
+            A.initialize()
+            A.model.add("replacement")
+            A._onelab_engine_start(A._ONELAB_SESSION_STORE;command_hook=nothing,
+                log_hook=nothing,epoch=A._ONELAB_SESSION_EPOCH[])
+        end
+        try
+            err=fetch(old)
+            @test err isa ArgumentError && occursin("another task",sprint(showerror,err))
+            @test !engine.cancelled[]
+            @test A.model.get_current()=="replacement"
+        finally
+            A._onelab_engine_finish!(engine,watchdog)
+        end
+    finally
+        A.initialize()
+        A.finalize()
+    end
+end
+
 # `model.add`, `model.list` and views are session calls like any other: a task
 # whose session another task reset must not append a model (switching the
 # other session's current model) or a view to it.

@@ -555,12 +555,25 @@ function _inject_geo(path::String,preludes)
     return temporary
 end
 
-function _execute_cli_geo(path,injected,dim,numeric_options,recorder=nothing)
+function _execute_cli_geo(path,injected,dim,numeric_options,recorder=nothing;kwargs...)
     temporary=isempty(injected) ? nothing : _inject_geo(path,injected)
     try
-        return execute_geo(something(temporary,path);mesh_dim=dim,
-            _forced_numeric_options=numeric_options,
-            _initial_numeric_option_callback=recorder)
+        # The option setter sees both -nt and subsequent script assignments,
+        # including changes between explicit Mesh commands.
+        threads=Dict{String,Float64}()
+        function record(family,member,value)
+            if (family=="General" && member=="NumThreads") ||
+                    (family=="Mesh" && member in ("MaxNumThreads1D","MaxNumThreads2D","MaxNumThreads3D"))
+                threads["$family.$member"]=value
+            end
+            recorder===nothing || recorder(family,member,value)
+            return nothing
+        end
+        return Base.ScopedValues.with(API._CLI_THREAD_OPTIONS=>threads) do
+            execute_geo(something(temporary,path);mesh_dim=dim,
+                _forced_numeric_options=numeric_options,
+                _initial_numeric_option_callback=record,kwargs...)
+        end
     finally
         temporary===nothing || rm(temporary;force=true)
     end

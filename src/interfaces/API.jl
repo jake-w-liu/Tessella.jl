@@ -864,9 +864,16 @@ end
 
 """End the API session, discard its model and cached mesh, and restore option defaults."""
 function finalize()
-    lock(()->_session_generation_check_locked("API.finalize"),STATE_LOCK)
-    _onelab_cancel_session_runs!()
+    generation,epoch=lock(STATE_LOCK) do
+        _session_generation_check_locked("API.finalize")
+        (SESSION_GENERATION[],_ONELAB_SESSION_EPOCH[])
+    end
+    # Cancellation can block outside STATE_LOCK. A replacement session owns
+    # its own clients and must survive the old owner's return from this wait.
+    _onelab_cancel_session_runs!(epoch)
     lock(STATE_LOCK) do
+        generation==SESSION_GENERATION[] || throw(ArgumentError(
+            "API.finalize: the API session was reset or finalized by another task"))
         _session_generation_advance_locked!(false)
         _native_lookup_reset_locked!()
         empty!(MODEL_SLOTS)

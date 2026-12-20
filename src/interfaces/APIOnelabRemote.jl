@@ -46,9 +46,10 @@ function _onelab_remote_cancel!(session)
     return nothing
 end
 
-function _onelab_cancel_remote_sessions!()
+function _onelab_cancel_remote_sessions!(epoch)
     sessions=lock(_ONELAB_RUN_LOCK) do
-        collect(keys(_ONELAB_ACTIVE_REMOTE))
+        [session for session in keys(_ONELAB_ACTIVE_REMOTE)
+            if epoch===nothing || session.epoch==epoch]
     end
     foreach(_onelab_remote_cancel!,sessions)
     return nothing

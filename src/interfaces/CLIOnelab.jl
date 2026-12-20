@@ -17,9 +17,7 @@ function _run_onelab_geo(path,preludes,numeric_options)
                 API._onelab_database_load!(runner.store,database)
                 API._onelab_geo_refresh!(runner)
             end
-            result=Base.invokelatest(execute_geo,source;mesh_dim=0,
-                _forced_numeric_options=numeric_options,
-                _initial_numeric_option_callback=recorder,
+            result=Base.invokelatest(_execute_cli_geo,source,(),0,numeric_options,recorder;
                 _initial_onelab_numbers=runner.numbers,
                 _initial_onelab_strings=runner.strings,
                 _initial_onelab_runner=runner,_initial_onelab_action=action)
@@ -104,6 +102,7 @@ end
 function _run_onelab_listener_cli(tokens,selected)
     selected.metamodel && throw(ArgumentError("tessella: -listen cannot be combined with -run"))
     epoch=lock(API.STATE_LOCK) do
+        _check_no_caller_session()
         API.initialize();API.option("Solver.AlwaysListen",1.)
         API._ONELAB_SESSION_EPOCH[]
     end
@@ -155,6 +154,7 @@ end
 
 function _run_onelab_remote_cli(tokens,selected)
     epoch=lock(API.STATE_LOCK) do
+        _check_no_caller_session()
         API.initialize()
         API._ONELAB_SESSION_EPOCH[]
     end

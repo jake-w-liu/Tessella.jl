@@ -50,9 +50,10 @@ function _onelab_listener_cancel!(listener)
     return nothing
 end
 
-function _onelab_cancel_listeners!()
+function _onelab_cancel_listeners!(epoch)
     listeners=lock(_ONELAB_RUN_LOCK) do
-        collect(keys(_ONELAB_ACTIVE_LISTENERS))
+        [listener for listener in keys(_ONELAB_ACTIVE_LISTENERS)
+            if epoch===nothing || listener.epoch==epoch]
     end
     foreach(_onelab_listener_cancel!,listeners)
     return nothing

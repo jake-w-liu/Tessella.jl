@@ -106,8 +106,14 @@ function _partition_parallel_for(body::F,indices,workers::Int) where {F}
     return MeshTypes._parallel_for(body,indices,workers)
 end
 
+# A standalone CLI run has its own GEO options. Its workers inherit that
+# scope, while ordinary API calls continue to follow the active session.
+const _CLI_THREAD_OPTIONS=
+    Base.ScopedValues.ScopedValue{Union{Nothing,Dict{String,Float64}}}(nothing)
+_thread_options()=something(_CLI_THREAD_OPTIONS[],OPTIONS)
+
 function _partition_workers()
-    requested=get(OPTIONS,"General.NumThreads",1.0)
+    requested=get(_thread_options(),"General.NumThreads",1.0)
     requested==0.0 && return Threads.threadpoolsize(:default)
     (isfinite(requested) && requested>=2.0) || return 1
     return Int(requested)

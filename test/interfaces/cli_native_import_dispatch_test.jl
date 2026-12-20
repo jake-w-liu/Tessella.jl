@@ -365,6 +365,29 @@ end
     end
 end
 
+@testset "CLI ONELAB requires an unowned session" begin
+    mktempdir() do directory
+        geo=joinpath(directory,"exit.geo")
+        write(geo,"Exit;\n")
+        for flags in (["-listen","127.0.0.1:0"],["-socket","127.0.0.1:99999"])
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                A.model.add("caller")
+                A.model.add_point(1.,0.,0.)
+                A.mesh.generate(0)
+                original=A.CURRENT[]
+                cache=A.LAST_MESH[]
+                failure=try C.main([geo;flags]);nothing catch err;err end
+                @test failure isa ArgumentError && occursin("API session is open",sprint(showerror,failure))
+                @test A.CURRENT[]===original && A.LAST_MESH[]===cache
+            finally
+                A.finalize()
+            end
+        end
+    end
+end
+
 # The session commands reset the process-global API session. With a caller's
 # session open they refuse before creating any output, and the caller keeps
 # its models; without one they run as before.

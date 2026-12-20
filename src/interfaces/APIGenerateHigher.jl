@@ -2521,7 +2521,7 @@ function _higher_surface_merge_product!(assembly,m,tag,produced,input,scope,disc
 end
 
 function _higher_surface_phase!(assembly,m,options,entities,discarded,done;
-                                size_field=nothing,metric_surface=nothing,
+                                volume_spawns,size_field=nothing,metric_surface=nothing,
                                 source_nodes=length(assembly.nodes),ranks=nothing,
                                 old_supports=nothing,geometry_parts=nothing,dimension=2,
                                  geometry_cells=nothing,geometry_birth=nothing,
@@ -2621,7 +2621,7 @@ function _higher_surface_phase!(assembly,m,options,entities,discarded,done;
         volume_plan===nothing || (volume_forward=(
             tags=volume_tags,prepared=volume_plan[1],
             pos_draws=volume_plan[2],
-            results=fill!(Vector{Any}(undef,length(volume_tags)),nothing),
+            results=fill!(resize!(volume_spawns,length(volume_tags)),nothing),
             dirty=parallel_dirty,precise=GmshLibm._win_cli_precision(),
             size_field=size_field))
     end
@@ -5146,8 +5146,6 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
                 ranks,old_supports=high_order,surface_parts,
                 size_field=size_field))
         end
-        union!(discarded,_dim01_curve_phase!(assembly,m,options,entities,first_nodes,high_order;
-            done,geometry_birth,curve_births,surface_forward))
     else
         # A legacy Surface/Volume projection omitted its Point and Line
         # products. Only this projection needs them reconstructed. With an
@@ -5164,34 +5162,50 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
     native_recombine_events=Tuple{Symbol,String}[]
     surface_constructor_inputs=first_order_constructor_inputs
     retained_surfaces=Set(keys(first_order_constructor_inputs))
-    if phases.two
-        for entity in entities
-            entity[1]==3 && !_dim01_fully_discrete(m,entity) &&
-                push!(discarded,(3,Int32(entity[2])))
+    # Own both spawn tables before starting the producers. A Curve or Surface
+    # merge can throw before returning the jobs intended for the next phase.
+    volume_spawns=Any[]
+    try
+        try
+            if phases.one
+                union!(discarded,_dim01_curve_phase!(assembly,m,options,entities,first_nodes,high_order;
+                    done,geometry_birth,curve_births,surface_forward))
+            end
+            if phases.two
+                for entity in entities
+                    entity[1]==3 && !_dim01_fully_discrete(m,entity) &&
+                        push!(discarded,(3,Int32(entity[2])))
+                end
+                filter!(cell->cell.source_tag===nothing || !(cell.owner in discarded),assembly.cells)
+                _,_,retained_surfaces,volume_forward,surface_certificate=Base.inferencebarrier(_higher_surface_phase!)(assembly,m,options,entities,discarded,done;
+                    volume_spawns,size_field,metric_surface,source_nodes=length(high_order),ranks,old_supports=high_order,
+                    geometry_parts=surface_parts,dimension,geometry_cells,
+                    geometry_birth,geometry_alternates,curve_births,periodic_pairs,native_orphan_births,native_recombine_events,
+                    surface_constructor_inputs,surface_forward,
+                    optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0)))
+            end
+        finally
+            # Release the completed Surface receipts before filling Volumes.
+            surface_forward===nothing || _parallel_join_spawns!(surface_forward.results)
         end
-        filter!(cell->cell.source_tag===nothing || !(cell.owner in discarded),assembly.cells)
-        _,_,retained_surfaces,volume_forward,surface_certificate=Base.inferencebarrier(_higher_surface_phase!)(assembly,m,options,entities,discarded,done;
-                               size_field,metric_surface,source_nodes=length(high_order),ranks,old_supports=high_order,
-                                geometry_parts=surface_parts,dimension,geometry_cells,
-                                geometry_birth,geometry_alternates,curve_births,periodic_pairs,native_orphan_births,native_recombine_events,
-                                surface_constructor_inputs,surface_forward,
-                                optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0)))
-    end
-    if phases.three
-        # Each connected group shares one fill on this task. Release the
-        # input mesh even if only part of a group was requested or a later
-        # region fails. Restore any enclosing generation's cache on return.
-        task_local_storage(:tessella_native_group_fills,nothing) do
-            task_local_storage(:tessella_hxt_runs,nothing) do
-                Base.inferencebarrier(_higher_volume_phase!)(assembly,m,options,entities,discarded,done;
-                    size_field,source_nodes=length(high_order),ranks,old_supports=high_order,
-                    geometry_parts,surface_parts,geometry_cells,geometry_birth,native_orphan_births,
-                    periodic_surface_pairs=periodic_pairs,
-                    optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0)),
-                    retained_surfaces,certified_volumes,
-                    surface_constructor_inputs,volume_forward)
+        if phases.three
+            # Each connected group shares one fill on this task. Release the
+            # input mesh even if only part of a group was requested or a later
+            # region fails. Restore any enclosing generation's cache on return.
+            task_local_storage(:tessella_native_group_fills,nothing) do
+                task_local_storage(:tessella_hxt_runs,nothing) do
+                    Base.inferencebarrier(_higher_volume_phase!)(assembly,m,options,entities,discarded,done;
+                        size_field,source_nodes=length(high_order),ranks,old_supports=high_order,
+                        geometry_parts,surface_parts,geometry_cells,geometry_birth,native_orphan_births,
+                        periodic_surface_pairs=periodic_pairs,
+                        optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0)),
+                        retained_surfaces,certified_volumes,
+                        surface_constructor_inputs,volume_forward)
+                end
             end
         end
+    finally
+        _parallel_join_spawns!(volume_spawns)
     end
     _orient_generated_cells!(assembly,m)
     if preserve_geometry && geometry_layout===:all

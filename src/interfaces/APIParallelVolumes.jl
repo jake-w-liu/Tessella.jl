@@ -135,7 +135,7 @@ end
 function _parallel_volume_workers()
     workers=_partition_workers()
     workers>=2 || return 1
-    cap=get(OPTIONS,"Mesh.MaxNumThreads3D",0.0)
+    cap=get(_thread_options(),"Mesh.MaxNumThreads3D",0.0)
     cap>0 && (workers=min(workers,max(1,floor(Int,cap))))
     return workers
 end
@@ -896,9 +896,10 @@ function _parallel_volume_spawn!(results::Vector{Any},index::Int,m::GeoModel,
     sinks=Tuple{Symbol,String}[]
     detached_options=_parallel_task_options(options,
         entry_seed===nothing ? base_seed : entry_seed;sinks)
+    base_dirty=copy(dirty)
     task=Threads.@spawn _parallel_volume_attempt(working,work,m,input,
         detached_options,geom_points,base_params,hn,hc;
         periodic_surface_pairs,optimize_pyramids,precise,size_field)
-    results[index]=(task,hn,hc,copy(dirty),geom_points,base_seed,sinks)
+    results[index]=(task,hn,hc,base_dirty,geom_points,base_seed,sinks)
     return nothing
 end

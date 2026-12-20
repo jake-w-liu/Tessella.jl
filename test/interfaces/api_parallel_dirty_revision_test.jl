@@ -70,6 +70,74 @@ function surface_run(workers)
  end
 end
 if Threads.nthreads()>=2
+@testset "Cross-phase Surface workers stay inside generation" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.option("General.NumThreads",4)
+        for offset in (0.,3.)
+            pts=[A.model.add_point(offset+x,y,0.;meshSize=.6)
+                 for (x,y) in ((0.,0.),(1.,0.),(0.,1.))]
+            lines=[A.model.add_line(pts[i],pts[mod1(i+1,3)]) for i in 1:3]
+            A.model.add_plane_surface([A.model.add_curve_loop(lines)])
+        end
+        m=A.CURRENT[]
+        opts=A._session_mesh1d_options(m,"worker lifetime")
+        # The first Surface fails again on serial retry. Even the unclaimed
+        # second slot must have stopped using the field before we return.
+        second=Channel{Task}(1)
+        field=Tessella.SizeField.FunctionSize() do x,y,z
+            x<2 && error("first Surface failed")
+            put!(second,current_task())
+            sleep(0.1)
+            error("second Surface failed")
+        end
+        @test_throws ErrorException("first Surface failed") A._generate_higher_plan(
+            m,nothing,nothing,2,opts,"worker lifetime";
+            generation_meshing=A._generation_meshing_options(1),size_field=field)
+        @test isready(second)
+        if isready(second)
+            task=take!(second)
+            @test task!==current_task()
+            @test istaskdone(task)
+            task===current_task() || wait(task)
+        end
+        @test m.meshing.mesh_authority===nothing
+        @test isempty(m.curve_params)
+        @test A.LAST_MESH[]===nothing
+
+        # A retry can publish the Curve inputs normally. An in-phase batch
+        # with a hole must keep a later slot's task.
+        A.mesh.generate(1)
+        m=A.CURRENT[]
+        input=m.meshing.mesh_authority
+        prepared=[A._ParallelSurfaceWork(i,A._parallel_surface_footprint(m,i),nothing)
+                  for i in 1:2]
+        assembly=(node_max=A.NODE_TAG_MAX[],cell_max=A.ELEMENT_TAG_MAX[])
+        results=Any[nothing,nothing]
+        dirty=A._ParallelDirty()
+        A._parallel_surface_spawn!(results,2,m,prepared[2],input,opts,assembly,
+                                   dirty,nothing;precise=false)
+        entry=results[2]
+        wait(entry[1])
+        A._parallel_surface_fill!(results,1:2,m,prepared,input,opts,assembly,
+                                  dirty,false,nothing)
+        @test results[2]===entry
+
+        # A later closed Curve can record an unrelated endpoint between the
+        # snapshot and production. Only writes made by this worker are foreign.
+        working=A._parallel_working_copy(m)
+        m.meshing.native_curve_endpoints[4]=M._ModelNativeCurveEndpoint(
+            4,UInt64(4),(3.,0.,0.))
+        seed=opts.random_state[]
+        out=A._parallel_surface_attempt(working,prepared[1],m,input,
+            A._parallel_task_options(opts,seed),A._parallel_surface_param_refs(m),
+            nothing,assembly.node_max,assembly.cell_max,seed,false)
+        @test out.ok && !out.value[5]
+    finally
+        A.finalize()
+    end
+end
  @testset "Revision transport preserves actual parallel Curve and Surface meshes" begin
   serial=surface_run(1);parallel=surface_run(4)
   @test serial[2] && parallel[2]

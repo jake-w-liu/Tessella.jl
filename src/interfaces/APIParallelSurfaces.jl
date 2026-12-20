@@ -186,7 +186,7 @@ end
 function _parallel_surface_workers()
     workers=_partition_workers()
     workers>=2 || return 1
-    cap=get(OPTIONS,"Mesh.MaxNumThreads2D",0.0)
+    cap=get(_thread_options(),"Mesh.MaxNumThreads2D",0.0)
     cap>0 && (workers=min(workers,max(1,floor(Int,cap))))
     return workers
 end
@@ -350,16 +350,17 @@ end
 # anywhere else in the model stores — entity births through `next_tag`,
 # topology, names, constraints, discrete records, kernel records, meshing
 # attributes — can never be transported and must send the slot back to the
-# serial arm.  The parent's stores are safe to read from a worker: while a
-# fill runs, the merge loop is suspended inside the same batch, and during a
-# spawned attempt the only live `m` writes are `m.curve_params` (covered by
-# the diff scan) and `m.meshing.mesh_authority` (rebound by merges —
-# excluded below).  `size_callback` is the one shared field of the
+# serial arm. During a batch the merge loop is suspended. A spawned Surface
+# may overlap a closed Curve recording its endpoint, so the Surface supplies
+# the endpoint snapshot it started with. The diff scan covers `curve_params`
+# and the check excludes `mesh_authority`, which merges can rebind.
+# `size_callback` is the one shared field of the
 # transaction copy and cannot diverge.  Every record type in these stores
 # (`DiscreteEntity`, `_ModelNativeGeoKernel`, `_ModelNativeOCCKernel`,
 # `ModelPeriodicConstraint`, ...) defines `==`, so a plain fieldwise
 # comparison is the certificate.
-function _parallel_model_foreign_writes(working::GeoModel,m::GeoModel)
+function _parallel_model_foreign_writes(working::GeoModel,m::GeoModel,
+        endpoints=m.meshing.native_curve_endpoints)
     for name in (:points,:point_size,:point_w,:curves,:curve_control_points,
             :curve_types,:curve_geometry,:loops,:surfaces,:surface_loops,
             :surface_types,:surface_geometry,:volumes,:entity_names,
@@ -373,7 +374,8 @@ function _parallel_model_foreign_writes(working::GeoModel,m::GeoModel)
     wa,ma=working.meshing,m.meshing
     for name in fieldnames(Model.ModelMeshingAttributes)
         name in (:mesh_authority,:size_callback) && continue
-        getfield(wa,name)==getfield(ma,name) || return true
+        baseline=name===:native_curve_endpoints ? endpoints : getfield(ma,name)
+        getfield(wa,name)==baseline || return true
     end
     return false
 end
@@ -425,6 +427,7 @@ function _parallel_surface_attempt(working::GeoModel,work::_ParallelSurfaceWork,
     out=try
         body=()->begin
             flips=Model._model_orientation_flip_set(working)
+            endpoints=copy(working.meshing.native_curve_endpoints)
             produced=mesh_model_surface(working,work.tag;
                 size_field,_extrude_scope=nothing,
                 _mesh_input=input,_mesh1d_options=detached_options,
@@ -433,7 +436,7 @@ function _parallel_surface_attempt(working::GeoModel,work::_ParallelSurfaceWork,
                 _geometry_points=geom_points)
             diffs,foreign=_parallel_curve_param_diffs(
                 working.curve_params,base_params,work.footprint)
-            foreign || (foreign=_parallel_model_foreign_writes(working,m))
+            foreign || (foreign=_parallel_model_foreign_writes(working,m,endpoints))
             (produced,diffs,base_seed,detached_options.random_state[],foreign,
              Model._model_orientation_flip_changes(flips,working))
         end
@@ -464,9 +467,10 @@ function _parallel_surface_fill!(results::Vector{Any},range,m::GeoModel,
     geom_points=_higher_geometry_source_points(assembly,geometry_birth)
     base_seed=options.random_state[]
     eager=_parallel_eager_indices(prepared,results,range)
-    (length(range)<2 && isempty(eager)) && return nothing
-    indices=Int[index for index in range]
+    # A later slot in this run may already have a cross-phase task.
+    indices=Int[index for index in range if results[index]===nothing]
     append!(indices,eager)
+    length(indices)<2 && return nothing
     Threads.@threads for index in indices
         work=prepared[index]
         sinks=Tuple{Symbol,String}[]
@@ -477,6 +481,17 @@ function _parallel_surface_fill!(results::Vector{Any},range,m::GeoModel,
             size_field),
             hn,hc,base_dirty,geom_points,base_seed,sinks)
     end
+    return nothing
+end
+
+# An early failure or a change in eligibility can leave speculative tasks
+# unclaimed. Only the serial merge consumes results and propagates failures.
+# Join every worker here without replacing the merge's original exception.
+function _parallel_join_spawns!(results::Vector{Any})
+    for entry in results
+        entry===nothing || wait(entry[1];throw=false)
+    end
+    empty!(results)
     return nothing
 end
 
@@ -656,9 +671,10 @@ function _parallel_surface_spawn!(results::Vector{Any},index::Int,m::GeoModel,
     base_seed=options.random_state[]
     sinks=Tuple{Symbol,String}[]
     detached_options=_parallel_task_options(options,base_seed;sinks)
+    base_dirty=copy(dirty)
     task=Threads.@spawn _parallel_surface_attempt(working,work,m,input,
         detached_options,base_params,geom_points,hn,hc,base_seed,precise;
         size_field)
-    results[index]=(task,hn,hc,copy(dirty),geom_points,base_seed,sinks)
+    results[index]=(task,hn,hc,base_dirty,geom_points,base_seed,sinks)
     return nothing
 end
