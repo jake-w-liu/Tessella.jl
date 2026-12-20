@@ -148,4 +148,152 @@ end
     end
 end
 
+# A generated mesh leaves a record on every entity that mirrors the entity's
+# cached nodes and elements. getNode, getElement and the tag maxima answer a
+# caller-owned record entry first and a published tag from the cache; they
+# must not scan the mirrors (together the whole mesh) on every call: a 4x4
+# grid has 81 such records, and the scans cost about 5 KiB per call there.
+@testset "single-tag lookups beside mirrored records" begin
+    try
+        A.finalize();A.initialize();A.option("General.Terminal",0)
+        geo=A.model.geo;n=4
+        P=Dict((i,j)=>geo.add_point(i,j,0,0.5) for i in 0:n for j in 0:n)
+        H=Dict((i,j)=>geo.add_line(P[(i,j)],P[(i+1,j)]) for i in 0:n-1 for j in 0:n)
+        V=Dict((i,j)=>geo.add_line(P[(i,j)],P[(i,j+1)]) for i in 0:n for j in 0:n-1)
+        for i in 0:n-1,j in 0:n-1
+            geo.add_plane_surface([geo.add_curve_loop([H[(i,j)],V[(i+1,j)],-H[(i,j+1)],-V[(i,j)]])])
+        end
+        geo.synchronize()
+        A.mesh.generate(2)
+        tags,coordinates,_=A.mesh.get_nodes()
+        types,element_tags,element_nodes=A.mesh.get_elements()
+        all_elements=reduce(vcat,element_tags)
+        max_node=A.mesh.get_max_node_tag();max_element=A.mesh.get_max_element_tag()
+        # The element maximum is a high-water mark: generation retires
+        # intermediate tags (Gmsh 4.15.2 reports 642 for these 329 elements).
+        @test max_node==maximum(tags) && max_element>=maximum(all_elements)
+        @test all(A.mesh.get_node(tag)[1]==coordinates[3i-2:3i] for (i,tag) in enumerate(tags))
+        for (type,block,nodes) in zip(types,element_tags,element_nodes)
+            width=length(nodes)÷length(block)
+            @test all(A.mesh.get_element(tag)[1:2]==(type,nodes[width*(i-1)+1:width*i])
+                      for (i,tag) in enumerate(block))
+        end
+        if Base.JLOptions().compile_enabled==1
+            node=tags[end];element=all_elements[end]
+            A.mesh.get_node(node);A.mesh.get_element(element)
+            @test (@allocated A.mesh.get_node(node))<=2048
+            @test (@allocated A.mesh.get_element(element))<=2048
+            @test (@allocated A.mesh.get_max_node_tag())<=2048
+            @test (@allocated A.mesh.get_max_element_tag())<=2048
+        end
+        # Sparse caller tags on a discrete entity, and a caller node added to
+        # a generated surface whose record mirrors the cache.
+        A.model.add_discrete_entity(2,50)
+        A.mesh.add_nodes(2,50,[max_node+10,max_node+20,max_node+30],[5.0,0,0,6,0,0,5,1,0])
+        A.mesh.add_elements_by_type(50,2,[max_element+100],[max_node+10,max_node+20,max_node+30])
+        A.mesh.add_nodes(2,1,[max_node+40],[0.5,0.5,0.0])
+        @test A.mesh.get_node(max_node+20)==([6.0,0,0],Float64[],2,50)
+        @test A.mesh.get_node(max_node+40)==([0.5,0.5,0.0],Float64[],2,1)
+        @test A.mesh.get_element(max_element+100)==
+            (Int32(2),UInt64[max_node+10,max_node+20,max_node+30],2,50)
+        @test A.mesh.get_max_node_tag()==max_node+40
+        @test A.mesh.get_max_element_tag()==max_element+100
+        @test A.mesh.get_node(tags[1])[1]==coordinates[1:3]
+    finally
+        A.finalize()
+    end
+end
+
+function grid_squares!(n,h)
+    geo=A.model.geo
+    P=Dict((i,j)=>geo.add_point(i,j,0,h) for i in 0:n for j in 0:n)
+    H=Dict((i,j)=>geo.add_line(P[(i,j)],P[(i+1,j)]) for i in 0:n-1 for j in 0:n)
+    V=Dict((i,j)=>geo.add_line(P[(i,j)],P[(i,j+1)]) for i in 0:n for j in 0:n-1)
+    for i in 0:n-1,j in 0:n-1
+        geo.add_plane_surface([geo.add_curve_loop([H[(i,j)],V[(i+1,j)],-H[(i,j+1)],-V[(i,j)]])])
+    end
+    geo.synchronize()
+    return nothing
+end
+
+# Queries over a dimension, a boundary closure or the whole model answer what
+# the per-entity queries answer, concatenated in entity order, and visit each
+# entity's nodes and cells once: they read node and cell owners in one pass
+# instead of scanning all of them per entity (cost: nodes times entities), and
+# compute the parameters of a surface's boundary nodes in one call.
+@testset "bulk node and element queries visit each entity once" begin
+    try
+        A.finalize();A.initialize();A.option("General.Terminal",0)
+        grid_squares!(3,0.4)
+        A.mesh.generate(2)
+        flat(results)=(reduce(vcat,first.(results)),reduce(vcat,getindex.(results,2)),
+                       reduce(vcat,last.(results)))
+        for dim in 0:2,boundary in (false,true),parametric in (false,true)
+            entities=A.model.get_entities(dim)
+            @test A.mesh.get_nodes(dim,-1,boundary,parametric)==
+                flat([A.mesh.get_nodes(dim,tag,boundary,parametric) for (_,tag) in entities])
+        end
+        nodes,coordinates,_=flat([A.mesh.get_nodes(dim,tag,true,false)
+                                  for (dim,tag) in A.model.get_entities()])
+        @test A.mesh.get_nodes(-1,-1,true,false)[1:2]==(nodes,coordinates)
+        for dim in 1:2
+            expected=Dict{Int32,Tuple{Vector{UInt64},Vector{UInt64}}}()
+            for (_,tag) in A.model.get_entities(dim)
+                for (type,cells,cell_nodes) in zip(A.mesh.get_elements(dim,tag)...)
+                    bucket=get!(()->(UInt64[],UInt64[]),expected,type)
+                    append!(bucket[1],cells);append!(bucket[2],cell_nodes)
+                end
+            end
+            types=sort!(collect(keys(expected)))
+            @test A.mesh.get_elements(dim,-1)==
+                (types,[expected[t][1] for t in types],[expected[t][2] for t in types])
+        end
+        node_tags,_,parameters=A.mesh.get_nodes_by_element_type(2)
+        stored=Float64[]
+        for tag in node_tags
+            _,values,owner,_=A.mesh.get_node(tag)
+            owner in (1,2) && append!(stored,values[1:min(owner,length(values))])
+        end
+        @test parameters==stored
+        if Base.JLOptions().compile_enabled==1
+            # 144 surfaces, 312 curves, ~18k nodes. Before the one-pass
+            # owners these took 19x (Curves) and 220x (every closure) a
+            # getNodes() call, and getNodes(2,-1,true) allocated 45x its
+            # output (a parametrization setup per boundary node).
+            A.finalize();A.initialize();A.option("General.Terminal",0)
+            grid_squares!(12,0.1)
+            A.mesh.generate(2)
+            fastest(f)=(f();minimum(@elapsed(f()) for _ in 1:5))
+            reference=fastest(()->A.mesh.get_nodes())
+            @test fastest(()->A.mesh.get_nodes(1,-1))<=8reference
+            @test fastest(()->A.mesh.get_nodes(-1,-1,true,false))<=60reference
+            payload(result)=sum(sizeof,result)
+            closure=A.mesh.get_nodes(2,-1,true)
+            @test (@allocated A.mesh.get_nodes(2,-1,true))<=20payload(closure)
+            by_type=A.mesh.get_nodes_by_element_type(2)
+            @test (@allocated A.mesh.get_nodes_by_element_type(2))<=3payload(by_type)
+            # One entity's closure reads only its own rows: an index of every
+            # node (12 bytes a node) per call made a loop over the 840 curves
+            # of a 20x20 grid allocate 2 GiB.
+            for (dim,tag) in ((1,5),(2,7))
+                single=A.mesh.get_nodes(dim,tag,true)
+                @test (@allocated A.mesh.get_nodes(dim,tag,true))<=16payload(single)+16384
+            end
+            # Single-element queries look for a caller-owned point record by
+            # the tag, not by listing all 625 mirrored records (~45 KiB).
+            element=Int(A.mesh.get_elements_by_type(2)[1][end])
+            queries=(()->A.mesh.get_jacobian(element,[0.2,0.2,0.0]),
+                     ()->A.mesh.get_local_coordinates_in_element(element,6.5,6.5,0.0),
+                     ()->A.mesh.get_keys_for_element(element,"Lagrange"),
+                     ()->A.mesh.get_basis_functions_orientation_for_element(element,"H1Legendre1"))
+            for query in queries
+                query()
+                @test (@allocated query())<=16384
+            end
+        end
+    finally
+        A.finalize()
+    end
+end
+
 end # module

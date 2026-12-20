@@ -2531,7 +2531,7 @@ function _higher_surface_phase!(assembly,m,options,entities,discarded,done;
                                  surface_forward=nothing,optimize_pyramids::Float64=0.0)
     # Mesh2D resets all face statuses before OnlyEmpty/OnlyVisible dispatch.
     filter!(owner->owner[1]!=2,done)
-    have=Set(cell.owner for cell in assembly.cells)
+    have=_dim01_cell_owners(assembly.cells)
     meshed,retained=_higher_surface_mesh_scan(m,entities,options,have,
         discarded,assembly.caller;dimension)
     filter!(cell->cell.source_tag===nothing || !(cell.owner in discarded),assembly.cells)
@@ -2787,7 +2787,7 @@ function _higher_periodic_surface_links(plan,pairs,m,caller)
 end
 
 function _higher_retained_curves!(assembly,m,entities,first_nodes,high_order,done)
-    have=Set(cell.owner for cell in assembly.cells)
+    have=_dim01_cell_owners(assembly.cells)
     owned=Dict{Tuple{Int,Int32},Vector{Int32}}()
     for (position,node) in enumerate(assembly.nodes)
         push!(get!(()->Int32[],owned,node.owner),Int32(position))
@@ -2809,7 +2809,7 @@ end
 
 function _higher_ingest_native_inputs!(assembly,m,authority)
     authority===nothing && return nothing
-    have=Set(cell.owner for cell in assembly.cells)
+    have=_dim01_cell_owners(assembly.cells)
     owners=Set(keys(authority.native_inputs))
     # Compile retained native-input classification only when inputs are present.
     isempty(owners) && return nothing
@@ -4106,7 +4106,7 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
                                certified_volumes=nothing,
                                surface_constructor_inputs=Dict{Tuple{Int,Int32},MixedMesh}(),
                                volume_forward=nothing)
-    have=Set(cell.owner for cell in assembly.cells)
+    have=_dim01_cell_owners(assembly.cells)
     # Native extrusion is scheduled before meshGRegion's OnlyEmpty gate.
     meshed=_higher_volume_mesh_tags(m,entities,options,have)
     for tag in meshed
@@ -4484,7 +4484,7 @@ function _higher_bound_rows_check(authority,mesh,rows,tag,caller)
         # beyond it is a real mismatch, not a weld.
         delta=abs.(authority.mesh.coords[:,rows].-mesh.coords)
         bad=count(axes(delta,2)) do j
-            tolerance=64eps(Float64)*max(1.0,maximum(@view mesh.coords[:,j]))
+            tolerance=64eps(Float64)*max(1.0,maximum(abs,@view mesh.coords[:,j]))
             maximum(@view delta[:,j])>tolerance
         end
         bad>0 && begin
@@ -5113,7 +5113,7 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
             # exists here; `scope` alone stays speculative and the phase's
             # real `_parallel_surface_prepare` keeps the final word on every
             # adopted slot.
-            forward_have=Set(cell.owner for cell in assembly.cells)
+            forward_have=_dim01_cell_owners(assembly.cells)
             forward_meshed,_=_higher_surface_mesh_scan(m,entities,options,
                 forward_have,discarded,assembly.caller;dimension)
             forward_units=_higher_surface_units(m,

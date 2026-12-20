@@ -48,4 +48,41 @@ pairs_of(link) = Dict(Int(s) => Int(m) for (s, m) in zip(link.slave_nodes, link.
         A.finalize()
     end
 end
+
+# `GEdge::setMeshMaster` (Gmsh 4.15.2) matches the transformed endpoints within
+# Geometry.Tolerance times the characteristic length and replaces the relation
+# of a slave declared again. A rotation of radial lines 1e5 from the origin
+# misses the endpoints by about 3e-11: Gmsh accepts it (11 node pairs at this
+# size); an absolute default of 1e-12 rejected it, and the second declaration
+# threw "already has a periodic master".
+@testset "set_periodic uses Gmsh's relative tolerance and replaces a slave" begin
+    try
+        A.finalize();A.initialize();A.option("General.Terminal",0)
+        g=A.model.geo
+        P(r,angle)=(r*cos(angle),r*sin(angle),0.0)
+        a=g.add_point(P(1e5,0.3)...,1e4);b=g.add_point(P(2e5,0.3)...,1e4)
+        c=g.add_point(P(1e5,0.3+2pi/7)...,1e4);d=g.add_point(P(2e5,0.3+2pi/7)...,1e4)
+        master=g.add_line(a,b);slave=g.add_line(c,d);g.synchronize()
+        R=[cos(2pi/7),-sin(2pi/7),0,0, sin(2pi/7),cos(2pi/7),0,0, 0,0,1,0, 0,0,0,1]
+        @test A.mesh.set_periodic(1,[slave],[master],R)===nothing
+        @test A.mesh.set_periodic(1,[slave],[master],R)===nothing
+        @test A.mesh.get_periodic(1,[slave])==[master]
+        A.mesh.generate(1)
+        @test length(A.mesh.get_periodic_nodes(1,slave).slave_nodes)==11
+        # The tolerance scales with the model (Geometry.Tolerance 1e-8 times
+        # lc 2.4e5): Gmsh accepts a translation that misses by 1e-5 here.
+        e=g.add_point(P(1e5,0.3)[1]+1e-5,P(1e5,0.3)[2],1e5,1e4)
+        f=g.add_point(P(2e5,0.3)[1]+1e-5,P(2e5,0.3)[2],1e5,1e4)
+        lifted=g.add_line(e,f);g.synchronize()
+        @test A.mesh.set_periodic(1,[lifted],[master],
+            [1.0,0,0,0, 0,1,0,0, 0,0,1,1e5, 0,0,0,1])===nothing
+        @test A.mesh.get_periodic(1,[lifted])==[master]
+        # A map that misses by much more than the tolerance is still refused.
+        @test_throws ArgumentError A.mesh.set_periodic(1,[slave],[master],
+            [1.0,0,0,0, 0,1,0,1, 0,0,1,0, 0,0,0,1])
+        @test A.mesh.get_periodic(1,[slave])==[master]
+    finally
+        A.finalize()
+    end
+end
 end

@@ -53,7 +53,10 @@ function _mesh_query_face_patterns(msh::Int,face_type::Int,primary::Bool,caller:
     end for face in patterns)
 end
 
-function _mixed_query_reference(mesh::MixedMesh,tag::Int,caller::AbstractString)
+# `require_reference=false` serves queries that read only the vertex tags
+# (orientations), which Gmsh answers for a Trihedron too.
+function _mixed_query_reference(mesh::MixedMesh,tag::Int,caller::AbstractString;
+                                require_reference::Bool=true)
     offset=0
     for block in mesh.blocks
         block isa ElementBlock || throw(ArgumentError(
@@ -61,7 +64,7 @@ function _mixed_query_reference(mesh::MixedMesh,tag::Int,caller::AbstractString)
         msh=block.msh;cells=block.nodes
         if offset<tag<=offset+size(cells,2)
             spec=msh_spec(msh)
-            spec.family===:trih && throw(ArgumentError(
+            require_reference && spec.family===:trih && throw(ArgumentError(
                 "$caller: Trihedron has no reference mapping in Gmsh 4.15.2"))
             return Int(msh),spec.dim,cells,tag-offset,spec.family
         end
@@ -624,9 +627,11 @@ end
 
 @inline function _mixed_cell_orientation(mesh,cells,cell,space,family,public=nothing)
     space.hierarchical || return Int32(0)
+    # A Trihedron has 4 vertices (the pyramid's 5 read past its block).
     vertex_count=family===:pnt ? 1 : family===:lin ? 2 : family===:tri ? 3 :
-        (family===:tet || family===:qua) ? 4 : family===:hex ? 8 :
-        family===:pri ? 6 : 5
+        (family===:tet || family===:qua || family===:trih) ? 4 : family===:hex ? 8 :
+        family===:pri ? 6 : family===:pyr ? 5 :
+        throw(ArgumentError("orientation: unknown element family $family"))
     # Hierarchical orientations are determined by public vertex tags. Sparse
     # tags can reverse a corner comparison even when dense indices increase.
     rank=0
@@ -645,7 +650,7 @@ function mesh_basis_orientation(mesh::MixedMesh,element_tag,function_space_type;
                                 caller::AbstractString="mesh_basis_orientation")
     tag=_mesh_query_element_tag(mesh,element_tag,caller)
     space=MeshFunctionSpaces._function_space(function_space_type,caller)
-    msh,_,cells,cell,family=_mixed_query_reference(mesh,tag,caller)
+    msh,_,cells,cell,family=_mixed_query_reference(mesh,tag,caller;require_reference=false)
     MeshFunctionSpaces._orientation_element_contract(msh,space,caller)
     return _mixed_cell_orientation(mesh,cells,cell,space,family)
 end

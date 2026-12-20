@@ -294,4 +294,25 @@ end
     end
 end
 
+# A Trihedron (MSH 140) has 4 vertices: its orientation index is their Lehmer
+# code, and the per-element query needs no reference mapping. Gmsh 4.15.2 on
+# this discrete volume: [12, 3] and 12, 3. The type query read a fifth vertex
+# past the block (BoundsError) and the element query threw.
+@testset "trihedron orientations read four vertices" begin
+    api=_MIXED_QUERY_API
+    gm=Tessella.gmsh
+    try
+        api.finalize();gm.initialize();gm.option.setNumber("General.Terminal",0)
+        volume=gm.model.addDiscreteEntity(3)
+        gm.model.mesh.addNodes(3,volume,[1,2,3,4,5,6],[0,0,0, 1,0,0, 1,1,0, 0,1,0, 2,0,0, 2,1,0])
+        gm.model.mesh.addElementsByType(volume,140,[7,8],[3,1,2,4, 2,5,6,3])
+        @test gm.model.mesh.getBasisFunctionsOrientation(140,"H1Legendre1")==[12,3]
+        @test gm.model.mesh.getBasisFunctionsOrientationForElement(7,"H1Legendre1")==12
+        @test gm.model.mesh.getBasisFunctionsOrientationForElement(8,"H1Legendre1")==3
+        @test gm.model.mesh.getBasisFunctionsOrientation(140,"Lagrange")==[0,0]
+    finally
+        api.finalize()
+    end
+end
+
 end

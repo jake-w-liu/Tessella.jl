@@ -57,6 +57,50 @@ end
     # Hexahedra into eight.
     @test _run(_GRID*"Extrude{0,0,1}{Surface{1};Layers{2};Recombine;}\n",3,2)==
         (125,Dict(1=>48,3=>96,5=>64,15=>8))
+    # Gmsh decides by the mesh status, not the requested dimension:
+    # generate(3) on a model without volumes splits under algorithm 1 and
+    # leaves the triangles under algorithm 2.
+    @test _run(_SQUARE,3,1)==(51,Dict(1=>16,3=>42,15=>4))
+    @test _run(_SQUARE,3,2)==(12,Dict(1=>8,2=>14,15=>4))
+    # Algorithm 3 is BarycentricRefineMesh: every simplex of the model
+    # dimension splits at its barycenter (it used to be ignored after
+    # generate and to fall back to the red refinement in refine()).
+    @test _run(_SQUARE,2,3)==(26,Dict(1=>8,2=>42,15=>4))
+    @test _run(_SQUARE,3,3)==(26,Dict(1=>8,2=>42,15=>4))
+    @test _run(_SQUARE,2,3;refine=true)==(26,Dict(1=>8,2=>42,15=>4))
+    box="SetFactory(\"OpenCASCADE\");Box(1)={0,0,0,1,1,1};Mesh.MeshSizeMax=0.6;\n"
+    @test _run(box,3,3)==(1464,Dict(1=>72,2=>540,4=>4500,15=>8))
+    @test _run(box,3,3;refine=true)==(1464,Dict(1=>72,2=>540,4=>4500,15=>8))
+    # At order 2 GenerateMesh splits the linear mesh and then raises the
+    # order (Gmsh: 93 nodes, 8 P2 lines, 42 P2 triangles). refine() on a P2
+    # mesh would leave Gmsh with linear children beside P2 lines and 17
+    # unconnected nodes; the session refuses it instead of returning the
+    # mesh unchanged.
+    @test _run(_SQUARE*"Mesh.ElementOrder=2;\n",2,3)==(93,Dict(8=>8,9=>42,15=>4))
+    @test_throws ArgumentError _run(_SQUARE*"Mesh.ElementOrder=2;\n",2,3;refine=true)
+    # After a built-in synchronize only the entity records hold the mesh;
+    # refine() under algorithm 3 used the red refinement there (Gmsh: the
+    # 42 barycentric triangles split again into 126).
+    let gm=Tessella.gmsh
+        _A.initialize()
+        try
+            gm.option.setNumber("General.Terminal",0)
+            geo=gm.model.geo
+            p=[geo.addPoint(x,y,0,0.5) for (x,y) in ((0,0),(1,0),(1,1),(0,1))]
+            geo.addPlaneSurface([geo.addCurveLoop([geo.addLine(p[i],p[mod1(i+1,4)]) for i in 1:4])])
+            geo.synchronize()
+            gm.option.setNumber("Mesh.SubdivisionAlgorithm",3)
+            gm.model.mesh.generate(2)
+            @test _counts()==(26,Dict(1=>8,2=>42,15=>4))
+            geo.synchronize()
+            @test _A.LAST_MESH[]===nothing
+            gm.model.mesh.refine()
+            @test validate(_A.mesh.get()).ok
+            @test _counts()==(68,Dict(1=>8,2=>126,15=>4))
+        finally
+            _A.finalize()
+        end
+    end
 end
 
 end
