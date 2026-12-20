@@ -9981,12 +9981,15 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         return
     elseif (mm=match(
             r"^Mesh\.TransfiniteTri\s*=\s*(.*?)\s*;$",line)) !== nothing
-        value=_geo_eval_numeric(mm.captures[1],context,
-                                "execute_geo: Mesh.TransfiniteTri")
-        isinteger(value) || throw(ArgumentError(
-            "execute_geo: Mesh.TransfiniteTri must be 0 or 1 (got $value)"))
-        Base.inferencebarrier(set_transfinite_tri!)(m,Int(value))
-        return Int(value)
+        caller="execute_geo: Mesh.TransfiniteTri"
+        value=_geo_eval_numeric(mm.captures[1],context,caller)
+        # `opt_mesh_transfinite_tri` stores `(int)val`, which reads back
+        # verbatim; the three-sided algorithm runs for any nonzero value.
+        _geo_store_option_number!(context,"Mesh",0,"TransfiniteTri",value,caller)
+        flag=iszero(something(
+            _geo_option_number(context,"Mesh",0,"TransfiniteTri"),0.0)) ? 0 : 1
+        Base.inferencebarrier(set_transfinite_tri!)(m,flag)
+        return flag
     elseif startswith(line,"Coherence")
         throw(ArgumentError(
             "execute_geo: unknown coherence command: $line"))
@@ -9999,7 +10002,13 @@ function _exec_line!(m::GeoModel,line::AbstractString,
                                       "Geometry.ExtrudeReturnLateralEntities")
         length(vals)==1 || throw(ArgumentError(
             "Geometry.ExtrudeReturnLateralEntities expects a scalar value"))
-        context.extrude_return_lateral=!iszero(vals[1])
+        # `opt_geometry_extrude_return_lateral` stores `(int)val`, which reads
+        # back verbatim and gates the lateral entities of `Extrude` lists.
+        _geo_store_option_number!(context,"Geometry",0,
+            "ExtrudeReturnLateralEntities",vals[1],
+            "execute_geo: Geometry.ExtrudeReturnLateralEntities")
+        context.extrude_return_lateral=!iszero(something(_geo_option_number(
+            context,"Geometry",0,"ExtrudeReturnLateralEntities"),1.0))
         return
     elseif (fm=match(r"^Field\s*\[\s*(.*?)\s*\]\s*=\s*([A-Za-z][A-Za-z0-9_]*)\s*;?$",
                      line))!==nothing

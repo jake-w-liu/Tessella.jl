@@ -198,4 +198,37 @@ end
     end
 end
 
+# `Mesh.TransfiniteTri` and `Geometry.ExtrudeReturnLateralEntities` have their
+# own statement handlers, which never stored the option, so reading them back
+# gave the defaults (0 and 1), and TransfiniteTri rejected anything but 0 or
+# 1. Gmsh 4.15.2 stores `(int)val` for both (values below are its read-backs
+# on this script): any nonzero TransfiniteTri enables the three-sided
+# algorithm, and ExtrudeReturnLateralEntities = 0.5 is 0, so the first Extrude
+# list has only its top Curve and Surface.
+@testset "TransfiniteTri and ExtrudeReturnLateralEntities store (int)val" begin
+    mktempdir() do dir
+        path = joinpath(dir, "readback.geo")
+        write(path, """
+            Mesh.TransfiniteTri = 1; a = Mesh.TransfiniteTri;
+            Geometry.ExtrudeReturnLateralEntities = 0; b = Geometry.ExtrudeReturnLateralEntities;
+            Mesh.TransfiniteTri = 2.5; c = Mesh.TransfiniteTri;
+            Geometry.ExtrudeReturnLateralEntities = 0.5; d = Geometry.ExtrudeReturnLateralEntities;
+            Point(1) = {0, 0, 0}; Point(2) = {1, 0, 0}; Line(1) = {1, 2};
+            e[] = Extrude {0, 1, 0} { Curve{1}; };
+            Geometry.ExtrudeReturnLateralEntities = 1;
+            f[] = Extrude {0, 0, 1} { Curve{1}; };
+            Mesh.TransfiniteTri = 0.5; h = Mesh.TransfiniteTri;
+            Mesh.TransfiniteTri = -1; g = Mesh.TransfiniteTri;
+            """)
+        ex = GX.execute_geo(path)
+        @test isempty(ex.errors)
+        @test [ex.values[k] for k in ("a", "b", "c", "d", "h", "g")] ==
+            [1.0, 0.0, 2.0, 0.0, 0.0, -1.0]
+        @test ex.lists["e"] == [2.0, 5.0]
+        @test length(ex.lists["f"]) == 4
+        @test ex.transfinite_tri == 1
+        @test ex.model.meshing.transfinite_tri == 1
+    end
+end
+
 end
