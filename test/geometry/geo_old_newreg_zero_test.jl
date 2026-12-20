@@ -30,4 +30,43 @@ using Test, Tessella
     @test ex.lists["c"]==[2.0]
     @test ex.lists["n2"]==[157.0,49.0,15.0,3.0,51.0]
 end
+
+# `Split Curve` breaks a multi-point `Line` (a polyline) at its control points
+# and allocates the pieces through NEWREG. Splitting used to read only the
+# end points of a `Line`, so 1-2-3-4 became the single straight Curve 1->4.
+# Gmsh 4.15.2 on these scripts: Curves 2 = 1->2, 3 = 2->3, 4 = 3->4; the
+# zigzag pieces 1->3 and 3->5 keep their middle points (value at u = 0.5).
+@testset "geo Split Curve on a multi-point Line" begin
+    dir=mktempdir()
+    A=Tessella.API
+    function split_curves(source)
+        path=joinpath(dir,"split.geo")
+        write(path,source)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.open(path)
+            return [(t,[p for (_,p) in A.model.get_boundary([(1,t)],false,true,false)],
+                     A.model.get_value(1,t,[0.5])) for (_,t) in A.model.get_entities(1)]
+        finally
+            A.finalize()
+        end
+    end
+    pieces=split_curves("""
+        Point(1)={0,0,0,1}; Point(2)={1,0,0,1}; Point(3)={2,0,0,1}; Point(4)={3,1,0,1};
+        Line(1)={1,2,3,4};
+        Split Curve{1} Point{2,3};
+        """)
+    @test [(t,b) for (t,b,_) in pieces]==[(2,[1,2]),(3,[2,3]),(4,[3,4])]
+    @test pieces[3][3]≈[2.5,0.5,0.0] atol=1e-12
+    pieces=split_curves("""
+        Point(1)={0,0,0,1}; Point(2)={1,1,0,1}; Point(3)={2,0,0,1};
+        Point(4)={3,1,0,1}; Point(5)={4,0,0,1};
+        Line(1)={1,2,3,4,5};
+        Split Curve{1} Point{3};
+        """)
+    @test [(t,b) for (t,b,_) in pieces]==[(2,[1,3]),(3,[3,5])]
+    @test pieces[1][3]≈[1.0,1.0,0.0] atol=1e-12
+    @test pieces[2][3]≈[3.0,1.0,0.0] atol=1e-12
+end
 end

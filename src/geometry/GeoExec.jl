@@ -8242,8 +8242,11 @@ function _geo_split_curve_impl!(m::GeoModel,curve_tag::Int,
             "Cannot split curve $curve_tag with type $type_id")
         return nothing
     end
-    controls=kind==:line ? collect(m.curves[curve_tag]) :
-             copy(m.curve_control_points[curve_tag])
+    # `c->Control_Points` for every type: a multi-point `Line` is a polyline
+    # whose interior points are break candidates; a two-point Line stores
+    # only its end points.
+    controls=haskey(m.curve_control_points,curve_tag) ?
+        copy(m.curve_control_points[curve_tag]) : collect(m.curves[curve_tag])
     breaks=Set(point_tags)
     a,b=m.curves[curve_tag]
     periodic=a==b
@@ -8277,9 +8280,11 @@ function _geo_split_curve_impl!(m::GeoModel,curve_tag::Int,
     for nodes in runs
         tag=old_new_reg ? _geo_newreg_alloc!(m,1,caller) :
             _alloc_tag!(m,1,0,caller)
+        # A `Line` run of more than two points stays a polyline, stored like
+        # the `Line` statement stores one.
         _geo_store_curve!(m,tag,nodes;
             kind=kind==:line ? nothing : kind,
-            control_points=kind!=:line)
+            control_points=kind!=:line || length(nodes)>2)
         push!(new_tags,tag)
     end
     for (loop,signed_curves) in m.loops
