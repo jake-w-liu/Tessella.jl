@@ -368,6 +368,23 @@ function finished(mesh,model,blockwise,renumber,p2_pass)
     return plan,assembly
 end
 
+@testset "cell publication keeps the original order of each family" begin
+    columns=A._Dim01CellColumns()
+    @test A._dim01_cell_publication_order(columns)===nothing
+    append!(columns.msh,[15,1,2,9,3,3])
+    append!(columns.owner,[(0,1),(1,1),(2,1),(2,1),(2,1),(2,2)])
+    @test A._dim01_cell_publication_order(columns)===nothing
+    push!(columns.msh,2);push!(columns.owner,(2,1))
+    @test A._dim01_cell_publication_order(columns)==[1,2,3,4,7,5,6]
+    if Base.JLOptions().compile_enabled==1
+        sorted=A._Dim01CellColumns()
+        append!(sorted.msh,fill(2,4096))
+        append!(sorted.owner,fill((2,Int32(1)),4096))
+        @test A._dim01_cell_publication_order(sorted)===nothing
+        @test (@allocated A._dim01_cell_publication_order(sorted))<=256
+    end
+end
+
 @testset "a finish from cell blocks is the finish from cell objects" begin
     A.initialize()
     try

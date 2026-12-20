@@ -513,15 +513,30 @@ end
 # the order given. `nothing` when they are in that order already.
 function _dim01_cell_publication_order(columns::_Dim01CellColumns)
     count=length(columns)
+    # The common case has already been ordered when the cells were
+    # assembled. Only an inversion needs a key array and a permutation.
+    previous=((0,Int32(0)),0)
+    rank=0;ranked=0
+    for cell in 1:count
+        msh=columns.msh[cell]
+        msh==ranked || (rank=_dim01_family_rank(msh);ranked=msh)
+        key=(columns.owner[cell],rank)
+        cell>1 && isless(key,previous) && return _dim01_sort_permutation(columns)
+        previous=key
+    end
+    return nothing
+end
+
+function _dim01_sort_permutation(columns::_Dim01CellColumns)
+    count=length(columns)
     keys=Vector{Tuple{Tuple{Int,Int32},Int}}(undef,count)
-    sorted=true;rank=0;ranked=0
+    rank=0;ranked=0
     for cell in 1:count
         msh=columns.msh[cell]
         msh==ranked || (rank=_dim01_family_rank(msh);ranked=msh)
         keys[cell]=(columns.owner[cell],rank)
-        cell>1 && isless(keys[cell],keys[cell-1]) && (sorted=false)
     end
-    return sorted ? nothing : sortperm(keys;alg=Base.Sort.MergeSort)
+    return sortperm(keys;alg=Base.Sort.MergeSort)
 end
 
 function _dim01_fully_discrete(m,entity)

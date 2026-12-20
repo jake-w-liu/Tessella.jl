@@ -184,6 +184,23 @@ end
     @test unchanged.tets==tet.tets && stats.unresolved_edges==0
     # Implicitly represented box faces cannot be coarsened away.
     bare=m3.mesh_box(0.,1.,0.,1.,0.,1.;hmax=1.0)
+    # A zero-pass certification must honor the same resource limits as
+    # refinement, even though it does not split any edges.
+    @test_throws ArgumentError m3.adapt_mesh(bare,fine;niter=0,max_nodes=size(bare.coords,2)-1)
+    @test_throws ArgumentError m3.adapt_mesh(bare,fine;niter=0,max_tets=size(bare.tets,2)-1)
+    @test_throws ArgumentError m3.adapt_mesh(bare,fine;niter=0,max_tets=false)
+    supported=Tessella.Mesh(tet.coords;tets=tet.tets,tris=reshape(Int32[1,3,2],3,1))
+    @test_throws ArgumentError m3.adapt_mesh(supported,fine;niter=0,max_triangles=0)
+    unchanged,stats=m3.adapt_mesh(bare,fine;niter=0,max_nodes=size(bare.coords,2),
+        max_tets=size(bare.tets,2),max_triangles=size(bare.tris,2))
+    @test unchanged.tets==bare.tets && stats.iterations==0
+    # Untagged cells evaluate each edge once. With a resolver, the
+    # stricter of two incident cells still controls their shared edge.
+    simple=m3._adapt_scores(tri,fine,(nothing,nothing,nothing),nothing)
+    @test length(simple)==5 && simple[(1,3)]≈sqrt(2)/0.45
+    tagged=Tessella.SizeField.RestrictField(fine;surfaces=[12])
+    resolved=m3._adapt_scores(tri,tagged,(nothing,Dict(11=>(2,11),12=>(2,12)),nothing),nothing)
+    @test resolved[(1,3)]≈simple[(1,3)] && resolved[(1,2)]<1
     coarse,_=m3.adapt_mesh(bare,Tessella.ConstantSize(10.);niter=2)
     @test size(coarse.coords,2)==size(bare.coords,2)
     @test sum(t->m3._adapt_signed_volume(coarse.coords,t),eachcol(coarse.tets))≈1

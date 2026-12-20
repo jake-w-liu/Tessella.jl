@@ -8,6 +8,7 @@ function _adapt_scores(m,field,entities,vertices)
     scores=Dict{_AdaptEdge,Float64}()
     seen=Set{Tuple{Int32,Int32,Int32}}()
     dim=isempty(m.tets) ? 2 : 3
+    sizehint!(scores,dim==2 ? size(m.tris,2) : size(m.tets,2))
     for d in dim:-1:1
         cells,tags=d==3 ? (m.tets,m.tet_tag) :
                    d==2 ? (m.tris,m.tri_tag) : (m.segs,m.seg_tag)
@@ -20,9 +21,16 @@ function _adapt_scores(m,field,entities,vertices)
             for j in 2:d+1, i in 1:j-1
                 a,b=e=_adapt_ek(cells[i,t],cells[j,t])
                 d<dim && !haskey(scores,e) && continue
-                key=(a,b,tag)
-                key in seen && continue
-                push!(seen,key)
+                if d==dim && contexts===nothing
+                    # Without an entity resolver, each top-dimensional
+                    # edge has just one score. Its presence in scores
+                    # already records that we evaluated it.
+                    haskey(scores,e) && continue
+                else
+                    key=(a,b,tag)
+                    key in seen && continue
+                    push!(seen,key)
+                end
                 p=_adapt_point(m,a);q=_adapt_point(m,b)
                 score=get(scores,e,0.0)
                 if d==dim || context!==nothing
@@ -406,8 +414,6 @@ const _ADAPT_TRI_MAX_COARSEN=32
 
 function _adapt_triangles(m,field,entities,vertices,niter,ratio,qmin,
                           max_nodes,max_triangles,strict,caller)
-    size(m.coords,2)<=max_nodes && size(m.tris,2)<=max_triangles ||
-        throw(ArgumentError("$caller: input mesh exceeds the node or triangle limit"))
     mesh=m;splits=0;collapses=0;iterations=0;flips=0
     scores=_adapt_scores(mesh,field,entities,vertices)
     # Coarsen before refining to avoid repeatedly contracting and bisecting

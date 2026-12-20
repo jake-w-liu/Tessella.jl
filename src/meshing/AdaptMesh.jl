@@ -261,7 +261,13 @@ function adapt_mesh(m::Mesh,field::AbstractSizeField;
     0<=quality_threshold<=1 && 0<=collapse_quality_floor<=1 || throw(ArgumentError(
         "$caller: quality thresholds must be in [0,1]"))
     max_nodes=_refine_limit3(max_nodes,"max_nodes";minimum=1)
+    max_tets=_refine_limit3(max_tets,"max_tets")
     max_triangles=_refine_limit3(max_triangles,"max_triangles")
+    # Reject oversize inputs before allocating for validation or collapse.
+    # A zero-iteration pass never reaches the refinement checks.
+    size(m.coords,2)<=max_nodes || throw(ArgumentError("$caller: input mesh exceeds max_nodes=$max_nodes"))
+    size(m.tris,2)<=max_triangles || throw(ArgumentError("$caller: input mesh exceeds max_triangles=$max_triangles"))
+    size(m.tets,2)<=max_tets || throw(ArgumentError("$caller: input mesh exceeds max_tets=$max_tets"))
     diag=validate(m)
     diag.ok || throw(ArgumentError(
         "$caller: input mesh is invalid — "*join(diag.messages,"; ")))
