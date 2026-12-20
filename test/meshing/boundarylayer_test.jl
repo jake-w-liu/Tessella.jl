@@ -500,6 +500,16 @@ end
     # The vertex-normal offset eats more than an ideal offset, so the filled
     # core must sit strictly between zero and the analytic annulus volume.
     @test 0 < at < (Vout-Vin)
+    # Wall nesting is classified with facet-relative ray thresholds: with the
+    # absolute ones every facet of the 1e-7 annulus was skipped and the walls
+    # were refused as approaching within the layer depth.
+    tiny=1e-7
+    small_shell=Mesh(tiny.*hcat(outer.coords,inner.coords);
+                     tris=hcat(outer.tris, inner.tris .+ Int32(n1)))
+    small_ann=mesh_boundary_layer_filled(small_shell; hwall=0.04tiny, ratio=1.25,
+                                         nlayers=2, cavities=(2,))
+    @test validate(small_ann).ok
+    @test _bl_mixed_volumes(small_ann)[2]≈at*tiny^3 rtol=1e-6
 
     # Blockers: oversized layers fold the shell and violate its identity.
     @test_throws ErrorException mesh_boundary_layer_filled(cube; hwall=0.6,

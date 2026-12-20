@@ -1641,7 +1641,11 @@ function _ray_inside(p, dir, coords, faces)
         e2=(pc[1]-pa[1],pc[2]-pa[2],pc[3]-pa[3])
         pv=_cross3(dir,e2)
         det=_dot3(e1,pv)
-        abs(det)>1e-14 || continue
+        # Thresholds relative to the facet: det scales with its two edges and
+        # t (a distance along the unit ray) with their length. Absolute 1e-14
+        # and 1e-10 skipped every facet of a wall 1e-7 across.
+        edge=max(hypot(e1...),hypot(e2...))
+        abs(det)>1e-14*edge*edge || continue
         inv=1.0/det
         s=(p[1]-pa[1],p[2]-pa[2],p[3]-pa[3])
         u=_dot3(s,pv)*inv
@@ -1650,7 +1654,7 @@ function _ray_inside(p, dir, coords, faces)
         v=_dot3(dir,q)*inv
         (v<-1e-12 || u+v>1+1e-12) && continue
         t=_dot3(e2,q)*inv
-        t>1e-10 && (crossings+=1)
+        t>1e-10*edge && (crossings+=1)
     end
     return isodd(crossings)
 end
