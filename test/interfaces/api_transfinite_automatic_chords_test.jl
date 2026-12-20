@@ -35,4 +35,51 @@ using Tessella
     end
 end
 
+# Every chord is sized before any constraint is written: a size callback that
+# fails on the second chord's Curve leaves no chord of the square transfinite.
+@testset "set_transfinite_automatic writes nothing when a chord fails" begin
+    A = Tessella.API
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        g = A.model.geo
+        for (i, (x, y)) in enumerate(((0, 0), (1, 0), (1, 1), (0, 1)))
+            g.add_point(x, y, 0, 0.25, i)
+        end
+        for i in 1:4; g.add_line(i, mod1(i + 1, 4), i); end
+        g.add_curve_loop([1, 2, 3, 4], 1); g.add_plane_surface([1], 1); g.synchronize()
+        A.mesh.set_size_callback((dim, tag, x, y, z, lc) -> dim == 1 && tag == 2 ? error("no size") : lc)
+        @test_throws ErrorException A.mesh.set_transfinite_automatic()
+        @test isempty(A.CURRENT[].meshing.transfinite_curves)
+        @test isempty(A.CURRENT[].meshing.transfinite_surfaces)
+        A.mesh.remove_size_callback()
+        A.mesh.set_transfinite_automatic()
+        @test sort!(collect(keys(A.CURRENT[].meshing.transfinite_curves))) == 1:4
+    finally
+        A.finalize()
+    end
+end
+
+# A BoundaryLayerCurve has no CAD derivative: its corner tangents come from
+# differences of its extrusion's points, and the strip still qualifies.
+@testset "set_transfinite_automatic on a boundary-layer strip" begin
+    A = Tessella.API
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        mktempdir() do dir
+            path = joinpath(dir, "strip.geo")
+            write(path, "Point(1) = {0,0,0,0.1};\nPoint(2) = {1,0,0,0.1};\nLine(1) = {1,2};\n" *
+                        "out[] = Extrude { Curve{1}; Layers{3}; Recombine; };\n")
+            A.open(path)
+        end
+        @test Tessella.Model._curve_type(A.CURRENT[], 2) === :boundary_layer
+        @test_throws ArgumentError Tessella.Model.model_derivative(A.CURRENT[], 1, 2, [0.0])
+        A.mesh.set_transfinite_automatic()
+        @test sort!(collect(keys(A.CURRENT[].meshing.transfinite_surfaces))) == [5]
+    finally
+        A.finalize()
+    end
+end
+
 end # module

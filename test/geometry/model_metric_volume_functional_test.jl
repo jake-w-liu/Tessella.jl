@@ -216,4 +216,73 @@ end
     end
 end
 
+# orientMeshGFace applies a Reverse constraint after Mesh3D, so in one
+# generate(3) TetGen sees every face as its 2-D mesher left it and Gmsh 4.15.2
+# returns the same tetrahedra, node for node, with or without the constraint:
+# each of these was compared with the wheel for every reversed face of the box
+# (80 tets with MeshAdapt, 665 on the sphere). Producers that reversed a face
+# without recording it changed the volume (MeshAdapt Planes, built-in ruled
+# Surfaces and OCC periodic faces).
+function reverse_box_tets(keyword,algorithm,reverse)
+    source="""
+    lc=0.2;
+    Point(1)={0,0,0,lc}; Point(2)={1,0,0,lc}; Point(3)={1,1,0,lc}; Point(4)={0,1,0,lc};
+    Point(5)={0,0,1,lc}; Point(6)={1,0,1,lc}; Point(7)={1,1,1,lc}; Point(8)={0,1,1,lc};
+    Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+    Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+    Line(9)={1,5}; Line(10)={2,6}; Line(11)={3,7}; Line(12)={4,8};
+    Curve Loop(1)={-4,-3,-2,-1}; $keyword(1)={1};
+    Curve Loop(2)={5,6,7,8}; $keyword(2)={2};
+    Curve Loop(3)={1,10,-5,-9}; $keyword(3)={3};
+    Curve Loop(4)={2,11,-6,-10}; $keyword(4)={4};
+    Curve Loop(5)={3,12,-7,-11}; $keyword(5)={5};
+    Curve Loop(6)={4,9,-8,-12}; $keyword(6)={6};
+    Surface Loop(1)={1,2,3,4,5,6}; Volume(1)={1};
+    Mesh.Algorithm=$algorithm;
+    Mesh.MeshSizeExtendFromBoundary=0;
+    Field[1]=MathEvalAniso; Field[1].M11="64"; Field[1].M22="1"; Field[1].M33="1";
+    Field[1].M12="0"; Field[1].M13="0"; Field[1].M23="0";
+    Background Field=1;
+    $(reverse==0 ? "" : "Reverse Surface{$reverse};")
+    """
+    mktempdir() do directory
+        path=joinpath(directory,"reverse_box.geo")
+        write(path,source)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.open(path)
+            A.mesh.generate(3)
+            return A.mesh.get_elements_by_type(4)[2]
+        finally
+            A.finalize()
+        end
+    end
+end
+function reverse_sphere_tets(reverse)
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.model.occ.add_sphere(0,0,0,0.5);A.model.occ.synchronize()
+        A.option("Mesh.MeshSizeMax",0.25)
+        reverse && A.mesh.set_reverse(2,1)
+        A.mesh.generate(3)
+        return A.mesh.get_elements_by_type(4)[2]
+    finally
+        A.finalize()
+    end
+end
+@testset "Reverse Surface leaves a one-shot generate(3) unchanged" begin
+    plain=reverse_box_tets("Plane Surface",1,0)
+    @test length(plain)==4*80 # Gmsh 4.15.2: 80 tets, the same nodes
+    @test reverse_box_tets("Plane Surface",1,1)==plain
+    @test reverse_box_tets("Plane Surface",1,4)==plain
+    ruled=reverse_box_tets("Surface",6,0)
+    @test reverse_box_tets("Surface",6,1)==ruled
+    @test reverse_box_tets("Surface",6,3)==ruled
+    sphere=reverse_sphere_tets(false)
+    @test length(sphere)==4*665 # Gmsh 4.15.2: 665 tets with or without
+    @test reverse_sphere_tets(true)==sphere
+end
+
 end

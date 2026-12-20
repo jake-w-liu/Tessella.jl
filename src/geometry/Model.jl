@@ -677,6 +677,18 @@ mutable struct GeoModel
     # coherence merge resets the per-dimension counters to the live maxima;
     # without it they use `getMaxTag(dim) + 1` and the counters only grow.
     old_newreg::Bool
+    # `(maximum, length(loops))`: the largest declared (non-derived) curve
+    # loop tag and the loop-table size it was counted at. An automatic tag is
+    # that maximum plus one; the maximum is recounted only when the table
+    # changed size behind the allocator.
+    loop_tag_cache::NTuple{2,Int}
+    # `(maximum, length(surface_loops))` for the surface-loop tags.
+    surface_loop_tag_cache::NTuple{2,Int}
+    # Installation order of every stored periodic relation, keyed like
+    # `periodic`. Upstream sets a vertex's mesh master in each
+    # `GEdge::setMeshMaster` call on a curve it bounds, so the curve relation
+    # installed last on a vertex names the vertex's master.
+    periodic_order::Dict{Tuple{Int,Int},Int}
 end
 
 """
@@ -720,7 +732,10 @@ GeoModel() = GeoModel(Dict{Int,NTuple{3,Float64}}(), Dict{Int,Float64}(),
                       "",
                       _ModelNativeOCCKernel(),
                       Set{Int}(),
-                      true)
+                      true,
+                      (0,0),
+                      (0,0),
+                      Dict{Tuple{Int,Int},Int}())
 
 include("ModelMeshProjection.jl")
 
@@ -820,33 +835,88 @@ function _alloc_physical_tag(m::GeoModel, requested::Int, caller;
     return current+1
 end
 
+# An automatic loop tag is the largest live loop tag plus one, like OCC's
+# `_recomputeMaxTag` for its wire and shell tags; the `.geo` path resolves
+# `newll`/`newsl` itself and hands the model explicit tags. The largest tag is
+# cached with the table size it was counted at, and every tag this allocator
+# hands out or is asked for is recorded as about to enter the table, so a run
+# of allocations costs O(1) each. Only a change of table size by another
+# path — an insertion that bypassed the allocator, a removal — recounts.
 function _alloc_surface_loop_tag(m::GeoModel,requested::Int,caller;
                                  literal_zero::Bool=false)
-    (requested!=0 || literal_zero) && return requested
-    current=isempty(m.surface_loops) ? 0 : maximum(keys(m.surface_loops))
+    if requested!=0 || literal_zero
+        _surface_loop_tag_reserved!(m,requested)
+        return requested
+    end
+    current=_surface_loop_tag_max(m)
+    # A loop at the next tag means the table changed behind the cache.
+    if haskey(m.surface_loops,current+1)
+        m.surface_loop_tag_cache=(0,-1)
+        current=_surface_loop_tag_max(m)
+    end
     current<typemax(Int32) || throw(ArgumentError(
         "$caller: no automatic Surface Loop tags remain"))
+    _surface_loop_tag_reserved!(m,current+1)
     return current+1
+end
+
+function _surface_loop_tag_max(m::GeoModel)
+    cached,count=m.surface_loop_tag_cache
+    count==length(m.surface_loops) && return cached
+    current=isempty(m.surface_loops) ? 0 : maximum(keys(m.surface_loops))
+    m.surface_loop_tag_cache=(current,length(m.surface_loops))
+    return current
+end
+
+# Surface-loop tag `t` is about to enter the table (a present `t` keeps its
+# size).
+function _surface_loop_tag_reserved!(m::GeoModel,t::Int)
+    current=_surface_loop_tag_max(m)
+    count=length(m.surface_loops)+(haskey(m.surface_loops,t) ? 0 : 1)
+    m.surface_loop_tag_cache=(max(current,t),count)
+    return nothing
 end
 
 # Curve-loop tags live in their own Gmsh namespace (`_maxLineLoopNum`), not the
 # curve counter — `Curve Loop() = {1}` after `Circle(7)` still yields loop 1.
 function _alloc_curve_loop_tag(m::GeoModel,requested::Int,caller;
                                literal_zero::Bool=false)
-    (requested!=0 || literal_zero) && return requested
+    if requested!=0 || literal_zero
+        _curve_loop_tag_reserved!(m,requested)
+        return requested
+    end
     current=_declared_loop_max(m)
+    # A declared loop at the next tag means the table changed behind the
+    # cache; a derived loop there yields to the new declaration.
+    if haskey(m.loops,current+1) && !(current+1 in m.derived_loops)
+        m.loop_tag_cache=(0,-1)
+        current=_declared_loop_max(m)
+    end
     current<typemax(Int32) || throw(ArgumentError(
         "$caller: no automatic Curve Loop tags remain"))
+    _curve_loop_tag_reserved!(m,current+1)
     return current+1
 end
 
 # Largest curve-loop tag outside the derived (`Extrude`/`Duplicata`) records.
 function _declared_loop_max(m::GeoModel)
+    cached,count=m.loop_tag_cache
+    count==length(m.loops) && return cached
     mx=0
     for t in keys(m.loops)
         t in m.derived_loops || (mx=max(mx,t))
     end
+    m.loop_tag_cache=(mx,length(m.loops))
     return mx
+end
+
+# Declared curve-loop tag `t` is about to enter the table (a present `t`
+# keeps its size).
+function _curve_loop_tag_reserved!(m::GeoModel,t::Int)
+    current=_declared_loop_max(m)
+    count=length(m.loops)+(haskey(m.loops,t) ? 0 : 1)
+    m.loop_tag_cache=(max(current,t),count)
+    return nothing
 end
 
 # A derived loop occupying the tag of an explicit `Curve Loop(t)` declaration
@@ -1593,6 +1663,10 @@ function set_periodic!(m::GeoModel,dim,slave_entities,master_entities,affine;
     # (`GFace::setMeshMaster` calls `GEdge::setMeshMaster` per resolved
     # boundary pair) — collect them alongside the surface pair.
     derived_curve_constraints=ModelPeriodicConstraint[]
+    # Upstream's `setMeshMaster` call order, one stamp per installed
+    # relation: the vertex masters read the last relation on each vertex.
+    stamp=maximum(values(m.periodic_order);init=0)
+    pending_order=Int[];derived_order=Int[]
     for (pair_index,(signed_slave,signed_master)) in
             enumerate(zip(slaves,masters))
         slave=abs(signed_slave);master=abs(signed_master)
@@ -1658,14 +1732,22 @@ function set_periodic!(m::GeoModel,dim,slave_entities,master_entities,affine;
                 # Several face pairs can induce the same slave curve; the
                 # last relation replaces the earlier one, as a repeated
                 # `GEdge::setMeshMaster` does.
+                stamp+=1
                 previous=findfirst(c->Int(c.slave_entity)==slave_curve,
                                    derived_curve_constraints)
-                previous===nothing ? push!(derived_curve_constraints,constraint) :
-                    (derived_curve_constraints[previous]=constraint)
+                if previous===nothing
+                    push!(derived_curve_constraints,constraint)
+                    push!(derived_order,stamp)
+                else
+                    derived_curve_constraints[previous]=constraint
+                    derived_order[previous]=stamp
+                end
             end
         end
+        stamp+=1
         push!(pending,ModelPeriodicConstraint(
             d,Int32(slave),Int32(master),stored_affine,reversed,tolerance))
+        push!(pending_order,stamp)
     end
     existing=_model_all_periodic_constraints(m)
     # Every newly installed pair — declared or surface-derived — replaces the
@@ -1693,15 +1775,19 @@ function set_periodic!(m::GeoModel,dim,slave_entities,master_entities,affine;
         histories[(2,Int(constraint.slave_entity))]=
             _model_periodic_uid_declaration_history(m,constraint,caller)
     end
-    for constraint in pending
-        m.periodic[(constraint.dim,Int(constraint.slave_entity))]=constraint
+    for (constraint,order) in zip(pending,pending_order)
+        key=(constraint.dim,Int(constraint.slave_entity))
+        m.periodic[key]=constraint
+        m.periodic_order[key]=order
     end
     m.meshing.periodic_uid_history=histories
     # Derived curve masters install last so the slave curve's stored
     # parameters mirror its master (upstream `GEdge::setMeshMaster` semantics
     # — later relations overwrite earlier ones for the same slave curve).
-    for constraint in derived_curve_constraints
-        m.periodic[(1,Int(constraint.slave_entity))]=constraint
+    for (constraint,order) in zip(derived_curve_constraints,derived_order)
+        key=(1,Int(constraint.slave_entity))
+        m.periodic[key]=constraint
+        m.periodic_order[key]=order
     end
     # A newly declared relation makes its slave's retained `Mesh 1`
     # discretization (`GEdge::mesh_vertices`) stale: the slave must re-copy
@@ -2239,8 +2325,10 @@ end
     embed!(model, dim, tags, target_dim, target_tag) -> target_tag
 
 Embed existing points or curves in a surface, or existing points, curves, or
-surfaces in a volume. The operation is atomic: invalid or duplicate entries do
-not add a partial embedding.
+surfaces in a volume. The operation is atomic: an invalid entry adds no
+embedding. An entity repeated in `tags`, or already embedded in the target, is
+recorded once — Gmsh 4.15.2 accepts such repeats through `mesh.embed` and the
+`.geo` `In Surface`/`In Volume` statements, and a repeat changes no mesh.
 """
 function embed!(m::GeoModel, dim, tags, target_dim, target_tag)
     caller="embed!"
@@ -2258,9 +2346,6 @@ function embed!(m::GeoModel, dim, tags, target_dim, target_tag)
         haskey(m.volumes,tt) || discrete || throw(ArgumentError("$caller: unknown Volume[$tt]"))
     end
     ents=Int[_tag(raw,caller,d) for raw in tags]
-    length(unique(ents))==length(ents) || throw(ArgumentError(
-        "$caller: embedding contains duplicate entity tags"))
-    existing=get(m.embeds,(td,tt),NTuple{2,Int}[])
     for ent in ents
         known=discrete && haskey(m.discrete,(d,ent))
         if d==0
@@ -2270,11 +2355,18 @@ function embed!(m::GeoModel, dim, tags, target_dim, target_tag)
         else
             haskey(m.surfaces,ent) || known || throw(ArgumentError("$caller: unknown Surface[$ent]"))
         end
-        (d,ent) in existing && throw(ArgumentError(
-            "$caller: entity ($d,$ent) already embedded in ($td,$tt)"))
     end
-    isempty(ents) || append!(get!(Vector{NTuple{2,Int}},m.embeds,(td,tt)),
-                             ((d,ent) for ent in ents))
+    # Upstream `GFace::addEmbeddedVertex` inserts into a set; its Curve and
+    # Volume members are vectors whose repeats mesh like one entry. A repeat
+    # is not a second constraint, so each entity enters once, in first-seen
+    # order.
+    recorded=Set{NTuple{2,Int}}(get(m.embeds,(td,tt),NTuple{2,Int}[]))
+    added=NTuple{2,Int}[]
+    for ent in ents
+        (d,ent) in recorded && continue
+        push!(recorded,(d,ent));push!(added,(d,ent))
+    end
+    isempty(added) || append!(get!(Vector{NTuple{2,Int}},m.embeds,(td,tt)),added)
     return tt
 end
 
@@ -3702,22 +3794,47 @@ function _curve_parameter_nodes(m::GeoModel,mesh,curve::Int,eligible_nodes,
         "$caller: Curve[$curve] has an unusable parameter range"))
     admittance_tolerance=fraction_tolerance*span
     parameter_tolerance=fraction_tolerance<0.5 ? admittance_tolerance : 0.0
+    # An evaluated sample rounds at its coordinate magnitude: on an oblique
+    # line near x = 1e5 the emitted nodes sit ~5.6e-12 off the exact chord,
+    # outside the length-relative band. Within a magnitude-relative band a
+    # node is admitted only as one of the curve's own stored samples, bitwise,
+    # with that sample's native parameter — the identity the curved
+    # classifier uses — so no neighboring vertex of a translated patch joins.
+    magnitude=max(1.0,hypot(p[1],p[2],p[3]),hypot(q[1],q[2],q[3]))
+    sample_bound=(max(geometric_tolerance,128eps(Float64)*magnitude)*length1)^2
+    stored=get(m.curve_params,curve,nothing)
+    samples=nothing
     entries=Tuple{Float64,Int}[]
     @inbounds for node in 1:nnodes(mesh)
         eligible_nodes[node] || continue
         wx=mesh.coords[1,node]-p[1];wy=mesh.coords[2,node]-p[2]
         wz=mesh.coords[3,node]-p[3]
         cx=vy*wz-vz*wy;cy=vz*wx-vx*wz;cz=vx*wy-vy*wx
-        muladd(cx,cx,muladd(cy,cy,cz*cz))<=cross_bound || continue
-        fraction=muladd(wx,vx,muladd(wy,vy,wz*vz))/length2
-        -geometric_tolerance/length1<=fraction<=
-            1+geometric_tolerance/length1 || continue
-        fraction=clamp(fraction,0.0,1.0)
-        # Keep represented interior fractions until the complete chain can
-        # bound snapping below its actual neighboring sample separation.
-        parameter=fraction==0.0 ? t0 : fraction==1.0 ? t1 :
-                  t0+fraction*span
-        push!(entries,(parameter,node))
+        cross2=muladd(cx,cx,muladd(cy,cy,cz*cz))
+        if cross2<=cross_bound
+            fraction=muladd(wx,vx,muladd(wy,vy,wz*vz))/length2
+            if -geometric_tolerance/length1<=fraction<=
+                    1+geometric_tolerance/length1
+                fraction=clamp(fraction,0.0,1.0)
+                # Keep represented interior fractions until the complete
+                # chain can bound snapping below its actual neighboring
+                # sample separation.
+                parameter=fraction==0.0 ? t0 : fraction==1.0 ? t1 :
+                          t0+fraction*span
+                push!(entries,(parameter,node))
+                continue
+            end
+        end
+        (stored!==nothing && cross2<=sample_bound) || continue
+        if samples===nothing
+            samples=Dict{NTuple{3,Float64},Float64}()
+            for u in stored
+                get!(samples,_model_curve_part_point(m,curve,u,caller),u)
+            end
+        end
+        hit=get(samples,(mesh.coords[1,node],mesh.coords[2,node],
+                         mesh.coords[3,node]),nothing)
+        hit===nothing || push!(entries,(hit,node))
     end
     sort!(entries;by=first)
     length(entries)>=2 || throw(ErrorException(
@@ -3898,12 +4015,20 @@ function _curve_parameter_nodes_curved(m::GeoModel,mesh,curve::Int,
     return entries,parameter_tolerance
 end
 
+# `parameters` is ascending — every list merged here is a curve's native
+# parameter sequence. Subtraction is monotone, so the candidate's two sorted
+# neighbours are the nearest entries: if neither lies within `tolerance`, no
+# entry does. A merge of n candidates is O(n log n) comparisons instead of a
+# scan and a full sort per insertion.
 function _insert_periodic_parameter!(parameters::Vector{Float64},value::Float64,
                                      tolerance::Float64,
                                      bounds::Tuple{Float64,Float64})
     candidate=clamp(value,bounds[1],bounds[2])
-    any(existing->abs(existing-candidate)<=tolerance,parameters) && return false
-    push!(parameters,candidate);sort!(parameters)
+    slot=searchsortedfirst(parameters,candidate)
+    slot>1 && abs(parameters[slot-1]-candidate)<=tolerance && return false
+    slot<=length(parameters) && abs(parameters[slot]-candidate)<=tolerance &&
+        return false
+    insert!(parameters,slot,candidate)
     return true
 end
 
@@ -3925,7 +4050,8 @@ end
 function _surface_periodic_constraints(m::GeoModel,t::Int,
                                        caller::AbstractString;
                                        external_curves::Union{Nothing,
-                                                              Set{Int}}=nothing)
+                                                              Set{Int}}=nothing,
+                                       reject_one_sided::Bool=false)
     boundary_curves=Set{Int}()
     for loop in m.surfaces[t],signed in m.loops[loop]
         push!(boundary_curves,abs(signed))
@@ -3951,9 +4077,13 @@ function _surface_periodic_constraints(m::GeoModel,t::Int,
             # master edge that does not bound this face. The owned lower
             # producer already enforces that copy through
             # `_periodic_curve_point`, so no local parameter sync applies.
-            # Directly declared cross-surface curve relations keep the
-            # explicit failure below.
             constraint.derived && continue
+            # A declared relation across surfaces is the same copy (Gmsh
+            # 4.15.2 meshes `Periodic Curve {7} = {-1}` between two
+            # rectangles), so meshing skips it too; only the single-surface
+            # classified projection, which serializes the relation, needs
+            # both curves.
+            reject_one_sided || continue
             throw(ArgumentError(
                 "$caller: periodic Curve[$slave]/Curve[$master] relation " *
                 "has only one entity on Surface[$t]"))
@@ -4445,9 +4575,10 @@ relations return empty node arrays with the stored master and affine: as in
 Gmsh 4.15.2, volume periodicity is mesh-inert and carries no node
 correspondence. `dim=0` queries a periodic vertex relation derived from the
 stored curve constraints — upstream's `GVertex` master set inside
-`GEdge::setMeshMaster`. A corner shared by several curve directions resolves to
-the deterministic spanning-forest parent, the same dim-0 pair `model_to_mixed`
-serializes; its node is the unique mesh row on the point.
+`GEdge::setMeshMaster`. A corner shared by several curve directions takes the
+master of the curve relation installed last on it, like upstream's last
+`GEdge::setMeshMaster` call, the same dim-0 pair `model_to_mixed` serializes;
+its node is the unique mesh row on the point.
 """
 function model_periodic_nodes(m::GeoModel,mesh,dim,slave_entity)
     caller="model_periodic_nodes"
@@ -4808,89 +4939,56 @@ function _model_projection_periodic_links(m::GeoModel,mesh,point_nodes,
     return links
 end
 
-# Deterministic directed spanning forest through shared periodic corners —
-# the endpoint half of `_model_projection_periodic_links`, shared with the
-# actual-product link assembly, which attaches the same dim-0 relations to
-# the merged generation output instead of a projected surface part.
+# Vertex masters of the dim-1 relations among `constraints`, assigned like
+# upstream: every `GEdge::setMeshMaster` call sets the masters of the slave
+# curve's begin and end vertices (begin first), so the relation installed
+# last on a vertex (`periodic_order`; relations without one rank first, in the
+# given order) names its master. A vertex mapped onto itself — the centre of
+# a rotation, a corner shared by both faces of a rotation about their common
+# edge — has no master. Returns `slave point => (master point, affine)`,
+# one master per vertex as MSH requires, for the surface projection and the
+# actual-product link assembly alike.
 function _model_periodic_endpoint_forest(m::GeoModel,constraints,
                                          caller::AbstractString)
-    outgoing=Dict{Int,Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}}}}}()
-    indegree=Dict{Int,Int}()
-    periodic_points=Set{Int}()
-    candidates=Dict{Int,Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}}}}}()
+    parents=Dict{Int,Tuple{Int,Union{Nothing,NTuple{16,Float64}}}}()
+    for (point,(master,constraint)) in _model_periodic_endpoint_relations(m,constraints)
+        parents[point]=(master,constraint.affine)
+    end
+    return parents
+end
+
+# The relation behind each vertex master of `_model_periodic_endpoint_forest`:
+# `slave point => (master point, constraint)` — the last relation installed
+# on the vertex, whose transform and tolerance its dim-0 record carries.
+function _model_periodic_endpoint_relations(m::GeoModel,constraints)
+    relations=ModelPeriodicConstraint[]
     for constraint in constraints
-        constraint.dim==1 || continue
+        constraint.dim==1 && push!(relations,constraint)
+    end
+    sort!(relations;alg=MergeSort,
+          by=constraint->get(m.periodic_order,
+                             (1,Int(constraint.slave_entity)),0))
+    producers=Dict{Int,Tuple{Int,ModelPeriodicConstraint}}()
+    for constraint in relations
         slave_start,slave_stop=m.curves[Int(constraint.slave_entity)]
         master_start,master_stop=m.curves[Int(constraint.master_entity)]
         endpoint_pairs=constraint.reversed ?
-            ((slave_stop,master_start),(slave_start,master_stop)) :
+            ((slave_start,master_stop),(slave_stop,master_start)) :
             ((slave_start,master_start),(slave_stop,master_stop))
         for (slave_point,master_point) in endpoint_pairs
-            push!(periodic_points,slave_point);push!(periodic_points,master_point)
-            edges=get!(Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}}}},
-                       outgoing,master_point)
-            edge=(slave_point,constraint.affine)
-            if !(edge in edges)
-                push!(edges,edge)
-                push!(get!(
-                    Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}}}},
-                    candidates,slave_point),(master_point,constraint.affine))
-                indegree[slave_point]=get(indegree,slave_point,0)+1
-            end
-            get!(indegree,master_point,0)
+            producers[slave_point]=(master_point,constraint)
         end
     end
-    for edges in values(outgoing)
-        # `nothing` affines compare against tuples through `isless` — map them
-        # to a shared sentinel so a corner carrying mixed orientation-only
-        # and transform relations still sorts deterministically.
-        sort!(edges;by=edge->(edge[1],edge[2]===nothing ? () : edge[2]))
-    end
-    for edges in values(candidates)
-        sort!(edges;by=edge->(edge[1],edge[2]===nothing ? () : edge[2]))
-    end
-
-    # MSH periodic metadata permits only one relation per slave entity. Choose
-    # a deterministic directed spanning forest through shared periodic corners,
-    # matching Gmsh's endpoint-link convention without discarding curve links.
-    visited=Set{Int}()
-    parents=Dict{Int,Tuple{Int,Union{Nothing,NTuple{16,Float64}}}}()
-    roots=sort!(Int[point for point in periodic_points
-                    if get(indegree,point,0)==0])
-    append!(roots,sort!(collect(setdiff(periodic_points,Set(roots)))))
-    for root in roots
-        root in visited && continue
-        push!(visited,root)
-        queue=Int[root];head=1
-        while head<=length(queue)
-            master_point=queue[head];head+=1
-            for (slave_point,affine) in get(
-                    outgoing,master_point,
-                    Tuple{Int,Union{Nothing,NTuple{16,Float64}}}[])
-                slave_point in visited && continue
-                push!(visited,slave_point)
-                parents[slave_point]=(master_point,affine)
-                push!(queue,slave_point)
-            end
-        end
-    end
-    visited==periodic_points || throw(ErrorException(
-        "$caller: internal periodic endpoint traversal was incomplete"))
-    # A relation cycle leaves its lowest-tag member parentless — every member
-    # was reached as a fallback root, so the closing edge never fires. Upstream
-    # stores one master per vertex and emits it, so emit the stored pair.
-    for slave_point in sort!(collect(keys(candidates)))
-        haskey(parents,slave_point) && continue
-        parents[slave_point]=first(candidates[slave_point])
-    end
-    return parents
+    filter!(entry->first(entry)!=first(last(entry)),producers)
+    return producers
 end
 
 # Vertex periodicity is never a stored constraint: upstream sets each
 # `GVertex`'s mesh master inside `GEdge::setMeshMaster` (declared curve
 # relations) and `GFace::setMeshMaster` (surface-derived boundary pairs), so
-# the dim-0 relation lives in the dim-1 endpoint graph. The deterministic
-# spanning forest picks the same parent the serialized dim-0 links carry.
+# the dim-0 relation lives in the dim-1 endpoint graph. The relation
+# installed last on the vertex names the parent the serialized dim-0 links
+# carry.
 # `(master, affine, atol)` is returned, or `nothing` when no stored curve
 # relation binds the point; `atol` is the strictest declaring tolerance among
 # the constraints producing the chosen pair (the forest may select either of
@@ -4970,9 +5068,9 @@ embedded chains represent the selected [`mesh_model_surface`](@ref) geometry.
 Stored periodic curves must have matching parameter chains and satisfy the
 same affine tolerance as [`model_periodic_nodes`](@ref). Endpoints stay on
 their own model vertices.
-Periodic endpoint relations are emitted as a deterministic spanning forest when
-curve directions share corners, satisfying the MSH one-master-per-slave entity
-constraint while retaining every curve link.
+Each periodic endpoint takes the master of the curve relation installed last on
+it, as Gmsh's `GEdge::setMeshMaster` assigns vertex masters: one master per
+slave Point, as MSH requires, while every curve link is retained.
 """
 function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
                         surface_tag::Integer;
@@ -5033,7 +5131,7 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
 
     plane=_model_surface_plane_admission(m,surface,caller)
     constraints=_surface_periodic_constraints(
-        m,surface,caller;external_curves=external_curves)
+        m,surface,caller;external_curves=external_curves,reject_one_sided=true)
     geometric_tolerance=max(1e-12,
         isempty(constraints) ? 0.0 : maximum(c.atol for c in constraints))
     if plane===nothing
@@ -5089,10 +5187,15 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
             coordinate=(mesh.coords[1,node],mesh.coords[2,node],
                         mesh.coords[3,node])
             offset=_plane_offset(plane,coordinate)
-            abs(offset)<=geometric_tolerance || throw(ArgumentError(
+            # The plane offset of a lifted node rounds with its coordinate
+            # magnitude, like the Point audits below (`1e-12*scale`): an
+            # oblique face near x = 1e5 places its own nodes ~5e-12 off.
+            tolerance=max(geometric_tolerance,
+                          1e-12*max(1.0,hypot(coordinate...)))
+            abs(offset)<=tolerance || throw(ArgumentError(
                 "$caller: input node $node is $offset off the " *
                 "Surface[$surface] plane, outside the tolerance " *
-                "$geometric_tolerance"))
+                "$tolerance"))
         end
     end
     curve_tags=_model_projection_surface_curves(m,surface)
@@ -5424,11 +5527,14 @@ coordinates, and cells shared by two projected surfaces are emitted once,
 matching the single record per entity upstream writes.
 
 Periodic surface relations whose slave and master surfaces are both projected
-emit their dim-2 node map plus the induced boundary point and curve links;
-explicit periodic curve relations spanning two projected surfaces emit their
-link here as well. A periodic relation whose far endpoint does not belong to
-any projected surface is rejected like the single-entity projection, and a
-surface relation covering only one projected surface fails.
+emit their dim-2 node map. Every stored periodic curve relation between
+projected curves — declared or induced by a surface relation, within one
+surface or across two — emits its curve link once, and each periodic vertex
+the master of the relation installed last on it, as Gmsh's
+`GEdge::setMeshMaster` assigns vertex masters. A periodic relation whose far
+endpoint does not belong to any projected surface is rejected like the
+single-entity projection, and a surface relation covering only one projected
+surface fails.
 """
 function model_to_mixed(m::GeoModel,parts::AbstractVector)
     caller="model_to_mixed"
@@ -5477,16 +5583,14 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
             "entity among the projected surfaces"))
         slave_present && push!(surface_constraints,constraint)
     end
-    cross_curve_constraints=ModelPeriodicConstraint[]
+    # Every stored curve relation between projected curves, within one
+    # surface or across two, serializes once at the merged level below.
+    curve_relations=ModelPeriodicConstraint[]
     for constraint in all_constraints
         constraint.dim==1 || continue
-        slave_surfaces=get(
-            curve_surfaces,Int(constraint.slave_entity),Set{Int}())
-        master_surfaces=get(
-            curve_surfaces,Int(constraint.master_entity),Set{Int}())
-        isempty(intersect(slave_surfaces,master_surfaces)) || continue
-        isempty(slave_surfaces) || isempty(master_surfaces) || push!(
-            cross_curve_constraints,constraint)
+        Int(constraint.slave_entity) in included_curves &&
+            Int(constraint.master_entity) in included_curves &&
+            push!(curve_relations,constraint)
     end
 
     # Nodes shared across surfaces are bitwise-identical (the surface mesher
@@ -5614,38 +5718,48 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
             value===nothing && continue
             node_parametric[Int(remap[column])]=value
         end
-        for link in sub.periodic_links
-            push!(links,MixedPeriodicLink(
-                link.dim,link.slave_entity,link.master_entity,
-                Int32[remap[Int(node)] for node in link.slave_nodes],
-                Int32[remap[Int(node)] for node in link.master_nodes];
-                affine=link.affine))
-        end
     end
 
-    if !isempty(surface_constraints) || !isempty(cross_curve_constraints)
-        total_tris=sum(ntris(mesh) for (_,mesh) in surface_parts)
-        merged_tris=Matrix{Int32}(undef,3,total_tris)
-        surface_tris=Dict{Int,Vector{Int32}}()
+    # The parts' own periodic links are not merged: a vertex shared by two
+    # parts takes one master (the relation installed last on it), and each
+    # relation serializes once, so every link is emitted here.
+    if !isempty(surface_constraints) || !isempty(curve_relations)
+        # Each part's dim-2 cells in merged node numbering — the triangles of
+        # a simplex part, the triangle and quadrangle blocks of a recombined
+        # one — for the surface maps; the merged carrier holds coordinates.
+        surface_cells=Dict{Int,_ModelProjectionSurfaceCells}()
         surface_nodes=Dict{Int,Set{Int32}}()
-        column=0
         for (index,(tag,mesh)) in enumerate(surface_parts)
-            columns=Int32[];nodes=Set{Int32}()
-            for cell in axes(mesh.tris,2)
-                column+=1
-                for slot in 1:3
-                    node=remaps[index][mesh.tris[slot,cell]]
-                    merged_tris[slot,column]=node
-                    push!(nodes,node)
+            remap=remaps[index]
+            triangles=NTuple{3,Int32}[];quadrangles=NTuple{4,Int32}[]
+            nodes=Set{Int32}()
+            for (msh,connectivity) in _surface_dim2_blocks(mesh)
+                width=size(connectivity,1)
+                (msh in (2,3) && width==msh_num_nodes(msh)) ||
+                    throw(ArgumentError(
+                        "$caller: periodic Surface[$tag] part has MSH $msh " *
+                        "cells; only linear triangles and quadrangles map"))
+                for cell in axes(connectivity,2), slot in 1:width
+                    push!(nodes,remap[connectivity[slot,cell]])
                 end
-                push!(columns,Int32(column))
+                if width==3
+                    for cell in axes(connectivity,2)
+                        push!(triangles,
+                            ntuple(slot->remap[connectivity[slot,cell]],Val(3)))
+                    end
+                else
+                    for cell in axes(connectivity,2)
+                        push!(quadrangles,
+                            ntuple(slot->remap[connectivity[slot,cell]],Val(4)))
+                    end
+                end
             end
-            surface_tris[tag]=columns;surface_nodes[tag]=nodes
+            surface_cells[tag]=(triangles,quadrangles);surface_nodes[tag]=nodes
         end
-        merged_mesh=Mesh(merged_coords;tris=merged_tris)
+        merged_mesh=Mesh(merged_coords)
         tolerance=max(1e-12,maximum(
             (constraint.atol for constraint in Iterators.flatten(
-                (surface_constraints,cross_curve_constraints))),init=0.0))
+                (surface_constraints,curve_relations))),init=0.0))
         point_nodes=Dict{Int,Int32}()
         curve_entries=Dict{Int,Vector{Tuple{Float64,Int}}}()
         # Classification runs on each part's own mesh — identical inputs to the
@@ -5682,13 +5796,16 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
                 curve_entries[curve]=remapped
                 start_point,stop_point=m.curves[curve]
                 point_nodes[start_point]=Int32(remapped[1][2])
-                point_nodes[stop_point]=Int32(remapped[end][2])
+                # A closed curve's last entry is interior: its chain wraps
+                # back to the single Point at `remapped[1]`.
+                start_point==stop_point ||
+                    (point_nodes[stop_point]=Int32(remapped[end][2]))
             end
         end
         append!(links,_model_projection_periodic_surface_links(
             m,merged_mesh,surface_constraints,point_nodes,curve_entries,
-            surface_nodes,caller;curve_constraints=cross_curve_constraints,
-            surface_tris=surface_tris))
+            surface_nodes,caller;curves=included_curves,
+            surface_cells=surface_cells))
     end
 
     data=Elements._native_mixed_entity_data(
@@ -6607,16 +6724,15 @@ function _model_periodic_surface_mesh(
             output_coordinates[:,node].=m.points[slave_point]
         end
     end
-    coefficients_det=coefficients[1]*(coefficients[5]*coefficients[9]-
-        coefficients[6]*coefficients[8])-
-        coefficients[4]*(coefficients[2]*coefficients[9]-
-        coefficients[3]*coefficients[8])+
-        coefficients[7]*(coefficients[2]*coefficients[6]-
-        coefficients[3]*coefficients[5])
-    # A mirrored transform flips cell winding; swapping two vertices keeps
-    # the copied mesh positively oriented. Dim-2 blocks on a recombined
-    # master copy over with the same convention `_reversed_surface_mesh`
-    # uses — triangles swap 2↔3, quadrangles 2↔4.
+    # Upstream copyMesh repeats the master's cells in their own order, so a
+    # mirrored transform turns the copy against the slave's geometry (Gmsh
+    # 4.15.2 faces every slave triangle of an x-mirrored square -z), and
+    # orientMeshGFace never reorients a slave but applies each face's own
+    # `reverseMesh` after the copy. `master_mesh` carries the master's
+    # Reverse, which therefore comes off again; the slave's own goes on.
+    # Swaps follow `_reversed_surface_mesh`: triangles 2↔3, quadrangles 2↔4.
+    reverse_cells=xor(get(m.meshing.reverse,(2,master),false),
+                      get(m.meshing.reverse,(2,slave),false))
     flip=cell->begin
         width=size(cell,1)
         width==3 && return cell[[1,3,2],:]
@@ -6625,14 +6741,14 @@ function _model_periodic_surface_mesh(
     end
     if master_mesh isa Mesh
         tris=master_mesh.tris
-        coefficients_det<0 && (tris=flip(tris))
+        reverse_cells && (tris=flip(tris))
         output=Mesh(output_coordinates;tris=tris)
     else
         blocks=map(master_mesh.blocks) do block
             block isa ElementBlock &&
                 msh_dimension(block.msh)==2 ||
                 return block
-            nodes=coefficients_det<0 ?
+            nodes=reverse_cells ?
                 flip(block.nodes) : Matrix{Int32}(block.nodes)
             ElementBlock(block.msh,nodes,copy(block.tags))
         end
@@ -6926,12 +7042,25 @@ function _model_projection_boundary_surface_faces!(
         end
         push!(polygons,polygon)
     end
-    anchor2=(anchor[first_axis],anchor[second_axis])
-    second2=(second[first_axis],second[second_axis])
-    third2=(third[first_axis],third[second_axis])
-    target_orientation=orient2(anchor2,second2,third2)
-    target_orientation!=0 || throw(ErrorException(
+    # The face winds like its outer loop, as the generated surface mesh does
+    # (Gmsh 4.15.2 meshes an L-shaped plane +z along its counter-clockwise
+    # loop). An anchor triple taken for its projected area turns against the
+    # loop on a non-convex face, so the signed shoelace area of the projected
+    # outer polygon decides; `Reverse Surface` then flips it, as upstream's
+    # orientMeshGFace applies `reverseMesh` to every face.
+    outer=first(polygons)
+    origin=first(outer)
+    winding=0.0
+    for (index,current) in pairs(outer)
+        following=outer[index==length(outer) ? 1 : index+1]
+        winding+=(current[1]-origin[1])*(following[2]-origin[2])-
+                 (following[1]-origin[1])*(current[2]-origin[2])
+    end
+    (isfinite(winding) && winding!=0) || throw(ErrorException(
         "$caller: Surface[$surface] projection lost its plane orientation"))
+    target_orientation=winding>0 ? 1 : -1
+    get(m.meshing.reverse,(2,surface),false) &&
+        (target_orientation=-target_orientation)
     # Boundary-face ownership is geometric: a face belongs to this surface
     # when every vertex is on the model plane. `orient3` is exact — copied
     # periodic nodes carry ~ulp-level transform noise — so a scale-relative
@@ -7355,108 +7484,6 @@ function _model_projection_validate_nested_surface(
     return nothing
 end
 
-function _model_periodic_surface_boundary_maps(
-    m::GeoModel,constraint::ModelPeriodicConstraint,caller::AbstractString)
-    slave=Int(constraint.slave_entity)
-    master=Int(constraint.master_entity)
-    # The declaration-time resolver already applied `GFace::setMeshMaster`'s
-    # correspondence rules (boundary and embedded edges alike); reuse it so
-    # projection sees the same induced pairs the declaration validated.
-    point_map,pairs,_=_model_periodic_surface_edge_map(
-        m,slave,master,constraint.affine,constraint.atol,caller)
-    curve_map=Dict{Int,Int}(master_curve=>slave_curve
-                          for (slave_curve,master_curve) in pairs)
-    # Upstream's dim-0 records exist only for vertices that are endpoints of
-    # a resolved curve — `GEdge::setMeshMaster` sets vertex masters there.
-    # Standalone embedded points enter `point_map` for the correspondence
-    # check but carry no vertex master, so they emit no point link.
-    endpoints=Set{Int}()
-    for (slave_curve,_) in pairs
-        union!(endpoints,m.curves[slave_curve])
-    end
-    point_map=Dict{Int,Int}(master_point=>slave_point
-        for (master_point,slave_point) in point_map
-        if slave_point in endpoints)
-    return point_map,curve_map
-end
-
-function _model_periodic_add_relation!(
-    relations::Dict{Tuple{Int,Int},
-                    Tuple{Union{Nothing,NTuple{16,Float64}},Float64}},
-    slave::Int,master::Int,constraint::ModelPeriodicConstraint,
-    caller::AbstractString,label::AbstractString)
-    key=(slave,master)
-    existing=get(relations,key,nothing)
-    if existing===nothing
-        relations[key]=(constraint.affine,constraint.atol)
-    else
-        existing[1]==constraint.affine || throw(ArgumentError(
-            "$caller: periodic $label[$slave]/$label[$master] is induced " *
-            "by inconsistent surface transforms"))
-        relations[key]=(existing[1],min(existing[2],constraint.atol))
-    end
-    return nothing
-end
-
-function _model_periodic_spanning_relations(
-    relations::Dict{Tuple{Int,Int},
-                    Tuple{Union{Nothing,NTuple{16,Float64}},Float64}})
-    outgoing=Dict{Int,
-                  Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}},Float64}}}()
-    candidates=Dict{Int,
-                    Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}},
-                                 Float64}}}()
-    indegree=Dict{Int,Int}()
-    entities=Set{Int}()
-    for ((slave,master),(affine,atol)) in relations
-        push!(get!(Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}},Float64}},
-                   outgoing,master),(slave,affine,atol))
-        push!(get!(Vector{Tuple{Int,Union{Nothing,NTuple{16,Float64}},
-                                 Float64}},
-                   candidates,slave),(master,affine,atol))
-        indegree[slave]=get(indegree,slave,0)+1
-        get!(indegree,master,0)
-        push!(entities,slave,master)
-    end
-    for edges in values(outgoing)
-        sort!(edges;by=edge->(edge[1],edge[2],edge[3]))
-    end
-    for edges in values(candidates)
-        sort!(edges;by=edge->(edge[1],edge[2]===nothing ? () : edge[2],edge[3]))
-    end
-    roots=sort!(Int[entity for entity in entities
-                    if get(indegree,entity,0)==0])
-    append!(roots,sort!(collect(setdiff(entities,Set(roots)))))
-    visited=Set{Int}()
-    parents=Dict{Int,Tuple{Int,Union{Nothing,NTuple{16,Float64}},Float64}}()
-    for root in roots
-        root in visited && continue
-        push!(visited,root)
-        queue=Int[root];head=1
-        while head<=length(queue)
-            master=queue[head];head+=1
-            for (slave,affine,atol) in get(
-                    outgoing,master,
-                    Tuple{Int,Union{Nothing,NTuple{16,Float64}},Float64}[])
-                slave in visited && continue
-                push!(visited,slave)
-                parents[slave]=(master,affine,atol)
-                push!(queue,slave)
-            end
-        end
-    end
-    visited==entities || throw(ErrorException(
-        "internal periodic entity traversal was incomplete"))
-    # A relation cycle leaves its lowest-tag member parentless — it entered as
-    # a fallback root, so the closing edge never fired. Upstream stores one
-    # master per entity and emits it, so emit the stored pair.
-    for slave in sort!(collect(keys(candidates)))
-        haskey(parents,slave) && continue
-        parents[slave]=first(candidates[slave])
-    end
-    return parents
-end
-
 function _model_periodic_curve_entry_mapping(
     m::GeoModel,mesh,slave::Int,master::Int,affine,atol::Float64,
     slave_entries,master_entries,caller::AbstractString;
@@ -7469,8 +7496,12 @@ function _model_periodic_curve_entry_mapping(
         ordered_slave=reversed ? reverse(slave_entries) : slave_entries
         length(master_entries)==length(ordered_slave) || throw(ArgumentError(
             "$caller: periodic Curve[$slave]/Curve[$master] node counts differ"))
+        # Native parameter frames, as the copy maps them (an OCC edge keeps
+        # its own range, [0,2] for a rectangle side of length 2).
+        s0,_=_model_curve_param_bounds(m,slave,caller)
+        m0,m1=_model_curve_param_bounds(m,master,caller)
         for (master_entry,slave_entry) in zip(master_entries,ordered_slave)
-            mapped=reversed ? 1-slave_entry[1] : slave_entry[1]
+            mapped=reversed ? m1-(slave_entry[1]-s0) : slave_entry[1]-s0+m0
             abs(master_entry[1]-mapped)<=atol || throw(ArgumentError(
                 "$caller: periodic Curve[$slave]/Curve[$master] parameters " *
                 "differ"))
@@ -7505,25 +7536,35 @@ function _model_periodic_curve_entry_mapping(
     return mapping
 end
 
+# A projected surface part's dim-2 cells — triangles, then quadrangles of a
+# recombined part — in the numbering of the mesh the surface maps read.
+const _ModelProjectionSurfaceCells=
+    Tuple{Vector{NTuple{3,Int32}},Vector{NTuple{4,Int32}}}
+
 function _model_periodic_surface_nodes_2d(
     m::GeoModel,mesh::Mesh,constraint::ModelPeriodicConstraint,
-    surface_nodes,surface_tris,caller::AbstractString)
+    surface_nodes,surface_cells::Dict{Int,_ModelProjectionSurfaceCells},
+    caller::AbstractString)
     slave=Int(constraint.slave_entity);master=Int(constraint.master_entity)
     mapping=_model_affine_node_pairs(
         m,mesh,constraint,surface_nodes[master],surface_nodes[slave],caller)
     node_map=Dict(master_node=>slave_node for (master_node,slave_node) in
         zip(mapping.master_nodes,mapping.slave_nodes))
-    mapped_master_faces=Set{NTuple{3,Int32}}()
-    for cell in surface_tris[master]
-        mapped=ntuple(slot->node_map[mesh.tris[slot,cell]],3)
-        push!(mapped_master_faces,_model_projection_face_key(mapped))
+    function matches(master_cells::Vector{NTuple{N,Int32}},
+                     slave_cells::Vector{NTuple{N,Int32}}) where N
+        mapped_master_faces=Set{NTuple{N,Int32}}()
+        for face in master_cells
+            mapped=ntuple(slot->node_map[face[slot]],Val(N))
+            push!(mapped_master_faces,_model_projection_face_key(mapped))
+        end
+        slave_face_keys=Set{NTuple{N,Int32}}(
+            _model_projection_face_key(face) for face in slave_cells)
+        return mapped_master_faces==slave_face_keys
     end
-    slave_face_keys=Set{NTuple{3,Int32}}()
-    for cell in surface_tris[slave]
-        push!(slave_face_keys,_model_projection_face_key(
-            ntuple(slot->mesh.tris[slot,cell],3)))
-    end
-    mapped_master_faces==slave_face_keys || throw(ArgumentError(
+    master_triangles,master_quadrangles=surface_cells[master]
+    slave_triangles,slave_quadrangles=surface_cells[slave]
+    (matches(master_triangles,slave_triangles) &&
+     matches(master_quadrangles,slave_quadrangles)) || throw(ArgumentError(
         "$caller: periodic Surface[$slave]/Surface[$master] face topology " *
         "does not match under the affine node map"))
     return mapping
@@ -7532,105 +7573,72 @@ end
 function _model_projection_periodic_surface_links(
     m::GeoModel,mesh,constraints,point_nodes,curve_entries,
     surface_nodes,caller::AbstractString;
-    curve_constraints=ModelPeriodicConstraint[],
-    surface_tris::Union{Nothing,Dict{Int,Vector{Int32}}}=nothing)
-    point_relations=Dict{Tuple{Int,Int},
-        Tuple{Union{Nothing,NTuple{16,Float64}},Float64}}()
-    curve_relations=Dict{Tuple{Int,Int},
-        Tuple{Union{Nothing,NTuple{16,Float64}},Float64}}()
-    for constraint in constraints
-        point_map,curve_map=
-            _model_periodic_surface_boundary_maps(m,constraint,caller)
-        for (master,slave) in point_map
-            _model_periodic_add_relation!(
-                point_relations,slave,master,constraint,caller,"Point")
-        end
-        for (master,slave) in curve_map
-            _model_periodic_add_relation!(
-                curve_relations,slave,master,constraint,caller,"Curve")
-        end
+    curves=Set{Int}(keys(curve_entries)),
+    surface_cells::Union{Nothing,Dict{Int,_ModelProjectionSurfaceCells}}=nothing)
+    # Upstream serializes each slave GEdge's master — the relation its last
+    # `GEdge::setMeshMaster` call installed, declared or induced inside
+    # `GFace::setMeshMaster`, which is the stored dim-1 relation — and each
+    # GVertex's master, set by those same calls (last wins,
+    # `_model_periodic_endpoint_relations`). Emit both for the relations
+    # between curves of this projection, one record per slave entity as MSH
+    # requires; the surface pairs below only add their dim-2 maps.
+    relations=ModelPeriodicConstraint[]
+    for constraint in _model_all_periodic_constraints(m)
+        constraint.dim==1 || continue
+        Int(constraint.slave_entity) in curves &&
+            Int(constraint.master_entity) in curves || continue
+        push!(relations,constraint)
     end
-    # Explicit curve relations spanning projected surfaces fold into the same
-    # spanning forests: endpoint vertices join the dim-0 relations like the
-    # per-surface path, and the curve pair joins the dim-1 relations — where a
-    # surface-induced pair already registered, consistency is enforced by
-    # `_model_periodic_add_relation!`.
-    for constraint in curve_constraints
-        slave=Int(constraint.slave_entity);master=Int(constraint.master_entity)
-        _model_periodic_add_relation!(
-            curve_relations,slave,master,constraint,caller,"Curve")
-        slave_start,slave_stop=m.curves[slave]
-        master_start,master_stop=m.curves[master]
-        endpoint_pairs=constraint.reversed ?
-            ((slave_stop,master_start),(slave_start,master_stop)) :
-            ((slave_start,master_start),(slave_stop,master_stop))
-        for (slave_point,master_point) in endpoint_pairs
-            _model_periodic_add_relation!(
-                point_relations,slave_point,master_point,constraint,
-                caller,"Point")
-        end
-    end
-
+    sort!(relations;by=constraint->Int(constraint.slave_entity))
     links=MixedPeriodicLink[]
-    point_parents=_model_periodic_spanning_relations(point_relations)
-    for slave in sort!(collect(keys(point_parents)))
-        master,affine,atol=point_parents[slave]
+    endpoints=_model_periodic_endpoint_relations(m,relations)
+    for slave in sort!(collect(keys(endpoints)))
+        master,relation=endpoints[slave]
         haskey(point_nodes,slave) && haskey(point_nodes,master) ||
             throw(ErrorException(
                 "$caller: periodic point entity is absent from projection"))
         constraint=ModelPeriodicConstraint(
-            0,Int32(slave),Int32(master),affine,false,atol)
+            0,Int32(slave),Int32(master),relation.affine,false,relation.atol)
         mapping=(master_entity=master,
                  slave_nodes=Int32[point_nodes[slave]],
-                 master_nodes=Int32[point_nodes[master]],affine=affine)
+                 master_nodes=Int32[point_nodes[master]],affine=relation.affine)
         _model_mapping_matches(m,mesh,constraint,mapping,caller;exact=false)
         push!(links,MixedPeriodicLink(
             0,slave,master,mapping.slave_nodes,mapping.master_nodes;
-            affine=affine))
+            affine=relation.affine))
     end
-    curve_parents=_model_periodic_spanning_relations(curve_relations)
-    explicit_curve_slaves=Set(
-        Int(constraint.slave_entity) for constraint in curve_constraints)
     # A relation cycle's members can legitimately be absent from the mesh —
     # upstream's deferred copy starves them and still serializes the link with
     # an empty node list.
     starved_curves=_model_periodic_starved(
         Iterators.filter(
             constraint->constraint.dim==1,_model_all_periodic_constraints(m)))
-    for slave in sort!(collect(keys(curve_parents)))
-        master,affine,atol=curve_parents[slave]
+    for relation in relations
+        slave=Int(relation.slave_entity);master=Int(relation.master_entity)
         if !(haskey(curve_entries,slave) && haskey(curve_entries,master))
             slave in starved_curves || throw(ErrorException(
                 "$caller: periodic curve entity is absent from projection"))
             push!(links,MixedPeriodicLink(
-                1,slave,master,Int32[],Int32[];affine=affine))
+                1,slave,master,Int32[],Int32[];affine=relation.affine))
             continue
         end
-        # An explicit relation already induced by a surface constraint emits
-        # one link through the induced mapping; `reversed` only applies to a
-        # transform-free pair that was never surface-induced.
-        explicit=slave in explicit_curve_slaves
-        reversed=explicit && any(
-            constraint->Int(constraint.slave_entity)==slave &&
-                           Int(constraint.master_entity)==master &&
-                           constraint.affine===nothing &&
-                           constraint.reversed,
-            curve_constraints)
+        # `reversed` orders a transform-free pair's parameters; a transform
+        # pairs the nodes geometrically.
         mapping=_model_periodic_curve_entry_mapping(
-            m,mesh,slave,master,affine,atol,
+            m,mesh,slave,master,relation.affine,relation.atol,
             curve_entries[slave],curve_entries[master],caller;
-            reversed=reversed)
+            reversed=relation.affine===nothing && relation.reversed)
         push!(links,MixedPeriodicLink(
             1,slave,master,mapping.slave_nodes,mapping.master_nodes;
-            affine=affine))
+            affine=relation.affine))
     end
     for constraint in constraints
         slave=Int(constraint.slave_entity)
         master=Int(constraint.master_entity)
-        mapping=surface_tris===nothing ?
+        mapping=surface_cells===nothing ?
             _model_periodic_surface_nodes(m,mesh,constraint) :
             _model_periodic_surface_nodes_2d(
-                m,mesh,constraint,surface_nodes,surface_tris,caller)
+                m,mesh,constraint,surface_nodes,surface_cells,caller)
         Set(mapping.slave_nodes)==surface_nodes[slave] || throw(ErrorException(
             "$caller: periodic Surface[$slave] mapping omits classified nodes"))
         Set(mapping.master_nodes)==surface_nodes[master] || throw(ErrorException(
@@ -8546,91 +8554,21 @@ function _apply_size_callback(callback,dim::Int,tag::Int,x::Float64,
     return Float64(h)
 end
 
-# Post-refinement attribute passes for a surface mesh: `smoothing` runs that
-# many boundary-preserving Laplacian iterations; `reverse` flips triangle
-# orientation, matching Gmsh's `setReverse`/`setSmoothing` semantics.
+# Post-refinement attribute passes for a surface mesh: the canonical plane
+# orientation, then `reverse` flips the cell orientation, matching Gmsh's
+# `setReverse` semantics. The per-Surface `Smoother`/`setSmoothing` count is
+# not consumed here: upstream reads `transfiniteSmoothing` only in
+# `meshGFaceTransfinite` (meshGFaceTransfinite.cpp 677-685), as the elliptic
+# sweeps over a transfinite grid's (u,v) chart that Tessella's transfinite
+# kernels run themselves (`_transfinite_surface_smoothing`). Gmsh documents
+# the attribute as transfinite-only, and an unstructured surface meshes the
+# same with or without it.
 function _consume_surface_attributes(m::GeoModel,t::Int,mesh,
-                                     caller::AbstractString;laplacian::Bool=true)
-    iterations=laplacian ? get(m.meshing.smoothing,(2,t),0) : 0
-    iterations>0 && (mesh=_laplacian_smooth_surface(mesh,iterations,caller,t))
+                                     caller::AbstractString)
     mesh=_model_orientation_canonical_plane(m,t,mesh,caller)
     get(m.meshing.reverse,(2,t),false) &&
         (mesh=_reversed_surface_mesh(mesh,caller,t))
     return mesh
-end
-
-# Laplacian smoothing shared by simplex and mixed surfaces: the neighbor graph
-# is the union of all dim-2 cell edges (triangle edges + quadrangle
-# perimeters), the boundary mask is the degree-1 edge set. Only the (u,v)
-# parametric plane coordinates are averaged — the lifted coordinate is
-# re-solved afterwards by the caller.
-function _surface_smooth_neighbors(mesh,caller::AbstractString)
-    boundary,_=_surface_boundary_topology(mesh,caller)
-    neighbors=[Int32[] for _ in 1:nnodes(mesh)]
-    if mesh isa Mesh
-        @inbounds for cell in axes(mesh.tris,2),e in ((1,2),(2,3),(3,1))
-            a=mesh.tris[e[1],cell];b=mesh.tris[e[2],cell]
-            push!(neighbors[a],b);push!(neighbors[b],a)
-        end
-    else
-        for block in mesh.blocks
-            block isa ElementBlock || continue
-            msh_dimension(block.msh)==2 || continue
-            slots=_surface_cell_edge_slots(msh_num_nodes(block.msh))
-            slots===nothing && continue
-            @inbounds for cell in axes(block.nodes,2),e in slots
-                a=block.nodes[e[1],cell];b=block.nodes[e[2],cell]
-                push!(neighbors[a],b);push!(neighbors[b],a)
-            end
-        end
-    end
-    for list in neighbors
-        sort!(unique!(list))
-    end
-    return boundary,neighbors
-end
-
-function _surface_smooth_coords(mesh,boundary,neighbors,iterations::Int)
-    coords=Matrix{Float64}(mesh.coords)
-    for _ in 1:iterations
-        next=copy(coords)
-        @inbounds for node in axes(coords,2)
-            boundary[node] && continue
-            list=neighbors[node]
-            isempty(list) && continue
-            sx=0.0;sy=0.0
-            for other in list
-                sx+=coords[1,other];sy+=coords[2,other]
-            end
-            next[1,node]=sx/length(list)
-            next[2,node]=sy/length(list)
-        end
-        coords=next
-    end
-    return coords
-end
-
-function _laplacian_smooth_surface(mesh::Mesh,iterations::Int,
-                                   caller::AbstractString,t::Int)
-    boundary,neighbors=_surface_smooth_neighbors(mesh,caller)
-    coords=_surface_smooth_coords(mesh,boundary,neighbors,iterations)
-    return Mesh(coords;segs=mesh.segs,tris=mesh.tris,tets=mesh.tets,
-                seg_tag=mesh.seg_tag,tri_tag=mesh.tri_tag,
-                tet_tag=mesh.tet_tag)
-end
-
-function _laplacian_smooth_surface(mesh::MixedMesh,iterations::Int,
-                                   caller::AbstractString,t::Int)
-    boundary,neighbors=_surface_smooth_neighbors(mesh,caller)
-    coords=_surface_smooth_coords(mesh,boundary,neighbors,iterations)
-    return MixedMesh(coords,mesh.blocks;
-                     physical_names=mesh.physical_names,
-                     entity_data=mesh.entity_data,
-                     elementary_entities=mesh.elementary_entities,
-                     periodic_links=mesh.periodic_links,
-                     ancillary_sections=mesh.ancillary_sections,
-                     data_sections=mesh.data_sections,
-                     partition_data=mesh.partition_data)
 end
 
 # `GEntity::reverse` per family: a triangle swaps its last two vertices, a
@@ -8901,26 +8839,35 @@ function _transfinite_volume_face_grid(m::GeoModel, volume::Int, surf::Int,
     composite===nothing || throw(ArgumentError(
         "$caller: transfinite Volume[$volume] face Surface[$surf] chains " *
         "several curves on one side, which volume faces do not support"))
-    L=length(curve_points[1])-1
-    H=length(curve_points[2])-1
     # With the surface pass's products at hand the face is read from them,
     # as Gmsh's MeshTransfiniteVolume reads each face's transfinite_vertices:
     # every grid point is overwritten from the actual product below, and the
     # triangles are the grid's own arrangement. Only a naked model call
-    # (no lower products) runs the patch kernel again.
+    # (no lower products) runs the patch kernel again, and it runs it as
+    # `_transfinite_surface_mesh` does — the unpinned GEdgeLoop frame, the
+    # surface's own S(u,v) and its elliptic smoothing — so the block reads
+    # the grid its face mesh carries.
     # `_transfinite_surface_sides` already welds every chain end to the
     # shared vertex coordinates — the volume kernel's bitwise shared-edge
     # certification relies on the same weld.
+    grid_junctions,grid_sides=_mesh_input===nothing && isempty(spec.corners) ?
+        _transfinite_chained_tri(m,signed_curves,curve_points,surf,caller) :
+        (junctions,curve_points)
+    L=length(grid_sides[1])-1
+    H=length(grid_sides[2])-1
     kernel=if _mesh_input===nothing
-        mesh_transfinite_patch(curve_points[1],curve_points[2],
-                               curve_points[3],curve_points[4];
+        interpolate=_model_transfinite_ruled_grid(m,surf,signed_curves,
+            grid_junctions,grid_sides,nothing,caller;curved=sphere_center!==nothing)
+        interpolate===nothing && sphere_center!==nothing &&
+            (interpolate=_transfinite_quad_sphere_eval(m,surf,signed_curves,
+                grid_junctions,sphere_center,caller))
+        mesh_transfinite_patch(grid_sides[1],grid_sides[2],
+                               grid_sides[3],grid_sides[4];
                                arrangement=spec.arrangement,
                                allow_warped=allow_warped,
                                project_plane=project_plane,
-                               interpolate=sphere_center===nothing ?
-                                   nothing : _transfinite_sphere_eval(
-                                       m,surf,signed_curves,
-                                       sphere_center,caller))
+                               interpolate=interpolate,
+                               smoothing=_transfinite_surface_smoothing(m,surf))
     else
         length(curve_points[3])==L+1 && length(curve_points[4])==H+1 ||
             throw(ArgumentError(
@@ -8935,7 +8882,7 @@ function _transfinite_volume_face_grid(m::GeoModel, volume::Int, surf::Int,
         perm=_VOLUME_FACE_PERMS[p]
         for f in 1:6
             corners=_VOLUME_FACE_SLOTS[f]
-            all(k->ordered[corners[k]]==junctions[perm[k]],1:4) || continue
+            all(k->ordered[corners[k]]==grid_junctions[perm[k]],1:4) || continue
             found==0 || throw(ArgumentError(
                 "$caller: Incompatible surface $surf in transfinite " *
                 "volume $volume (ambiguous slot orientation)"))
@@ -9024,6 +8971,26 @@ function _transfinite_volume_gmsh_corners(m::GeoModel,boundaries,neighbors)
     return ((s[1],s[4],s[3],s[2],s[5],s[8],s[7],s[6]),true)
 end
 
+# An explicit `Transfinite Volume{t} = {s0,…,s7}` list is upstream's
+# `findTransfiniteCorners` explicit branch: the (i,j,k) tab follows the list
+# in whatever handedness it has, and `GModel::setAllVolumesPositive` orients
+# the elements afterwards (meshGRegionTransfinite.cpp, Generator.cpp). A
+# left-handed list therefore comes back relabelled right-handed with
+# `mirror=true`, exactly as a left-handed automatic frame does. A coplanar
+# frame stays as given; the kernel rejects it.
+function _transfinite_volume_explicit_corners(m::GeoModel,t::Int,stored,
+                                              corners,caller::AbstractString)
+    length(stored)==8 || throw(ArgumentError(
+        "$caller: transfinite Volume[$t] supports only 8-corner blocks"))
+    Set(stored)==Set(corners) || throw(ArgumentError(
+        "$caller: transfinite Volume[$t] corners must be its 8 " *
+        "boundary corner Points"))
+    s=Tuple(stored)
+    orient3(m.points[s[1]],m.points[s[2]],m.points[s[4]],m.points[s[5]])>0 ||
+        return (s,false)
+    return ((s[1],s[4],s[3],s[2],s[5],s[8],s[7],s[6]),true)
+end
+
 function _transfinite_volume_mesh(m::GeoModel,t::Int,caller::AbstractString;
     _mesh_input=nothing,_geometry_points=nothing,_return_bindings=false)
     get(m.embeds,(3,t),NTuple{2,Int}[]) |> isempty || throw(ArgumentError(
@@ -9090,11 +9057,12 @@ function _transfinite_volume_frame(m::GeoModel,t::Int,boundaries,caller::Abstrac
         "found $(length(edge_curve))"))
     stored=m.meshing.transfinite_volumes[t]
     gmsh_order=isempty(stored) ?
-        _transfinite_volume_gmsh_corners(m,boundaries,neighbors) : nothing
+        _transfinite_volume_gmsh_corners(m,boundaries,neighbors) :
+        _transfinite_volume_explicit_corners(m,t,stored,corners,caller)
     mirror=gmsh_order!==nothing && gmsh_order[2]
     ordered=if gmsh_order!==nothing
         gmsh_order[1]
-    elseif isempty(stored)
+    else
         s0=corners[1]
         near=sort!(collect(neighbors[s0]))
         length(near)==3 || throw(ArgumentError(
@@ -9120,13 +9088,6 @@ function _transfinite_volume_frame(m::GeoModel,t::Int,boundaries,caller::Abstrac
             "$caller: transfinite Volume[$t] boundary is not a cube " *
             "edge graph"))
         (s0,s1,s2,s3,s4,s5,only(remaining),s7)
-    else
-        length(stored)==8 || throw(ArgumentError(
-            "$caller: transfinite Volume[$t] supports only 8-corner blocks"))
-        Set(stored)==Set(corners) || throw(ArgumentError(
-            "$caller: transfinite Volume[$t] corners must be its 8 " *
-            "boundary corner Points"))
-        Tuple(stored)
     end
     s=ordered
     function edge_count(a,b)
@@ -9345,6 +9306,58 @@ function _transfinite_prism_tri_face_grid(m::GeoModel,volume::Int,surf::Int,
     return slot,points,tris,ids
 end
 
+# The x/y exchange that carries a left-handed transfinite frame onto its
+# right-handed mirror image: an exact reflection (no coordinate bit changes,
+# and every sum, difference and chord length of the component-wise kernels
+# evaluates identically on the exchanged axes).
+function _transfinite_exchange_xy(points::AbstractMatrix{Float64})
+    exchanged=Matrix{Float64}(undef,3,size(points,2))
+    @inbounds for column in axes(points,2)
+        exchanged[1,column]=points[2,column]
+        exchanged[2,column]=points[1,column]
+        exchanged[3,column]=points[3,column]
+    end
+    return exchanged
+end
+
+# Upstream's element `reverse()` orders (MTriangle, MQuadrangle,
+# MTetrahedron, MHexahedron, MPrism), keyed by linear MSH type.
+const _GMSH_REVERSED_ORDER=Dict{Int,Vector{Int}}(
+    2=>[1,3,2],3=>[1,4,3,2],4=>[2,1,3,4],5=>[3,2,1,4,7,6,5,8],6=>[2,1,3,5,4,6])
+
+# A kernel mesh of the mirror image carried back: the axes exchanged again
+# and every cell reversed — each one was positive in the mirror, so it is
+# positive again, in the vertex order upstream's setAllVolumesPositive gives
+# the template cell.
+function _transfinite_mirrored_back(mesh::Mesh,caller::AbstractString,t::Int)
+    order(cells,width)=size(cells,2)==0 ? copy(cells) :
+        cells[_GMSH_REVERSED_ORDER[width==3 ? 2 : 4],:]
+    return Mesh(_transfinite_exchange_xy(mesh.coords);segs=mesh.segs,
+                tris=order(mesh.tris,3),tets=order(mesh.tets,4),
+                seg_tag=mesh.seg_tag,tri_tag=mesh.tri_tag,tet_tag=mesh.tet_tag)
+end
+
+function _transfinite_mirrored_back(mesh::MixedMesh,caller::AbstractString,t::Int)
+    blocks=map(mesh.blocks) do block
+        block isa ElementBlock || throw(ArgumentError(
+            "$caller: transfinite Volume[$t] mirror carries an unsupported block"))
+        dimension=msh_dimension(block.msh)
+        dimension<=1 && return block
+        reversed=get(_GMSH_REVERSED_ORDER,Int(block.msh),nothing)
+        reversed===nothing && throw(ArgumentError(
+            "$caller: transfinite Volume[$t] mirror cannot reverse MSH type $(block.msh)"))
+        ElementBlock(block.msh,block.nodes[reversed,:],copy(block.tags))
+    end
+    return MixedMesh(_transfinite_exchange_xy(mesh.coords),blocks;
+                     physical_names=mesh.physical_names,
+                     entity_data=mesh.entity_data,
+                     elementary_entities=mesh.elementary_entities,
+                     periodic_links=mesh.periodic_links,
+                     ancillary_sections=mesh.ancillary_sections,
+                     data_sections=mesh.data_sections,
+                     partition_data=mesh.partition_data)
+end
+
 # Transfinite volume fill for a five-face prism — Gmsh's second
 # `MeshTransfiniteVolume` branch. Six corners map onto the degenerate
 # hexahedral layout (s3≡s0, s7≡s4): the two three-sided boundary faces are
@@ -9412,24 +9425,26 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
         "$caller: transfinite Volume[$t] requires a prism boundary " *
         "(exactly two three-sided surfaces); found $(length(tri_faces))"))
 
-    # The collapsed apex of each triangular face is its first node — the
-    # kernel's `allow_corner_rotation` may shift which junction it is. The
-    # compact kernel has no apex: Gmsh's `GEdgeLoop` chains its boundary
-    # geometrically (unsigned, from the first loop curve's storage direction)
-    # and the chained corner order is the face's canonical orientation.
+    # Gmsh's `GEdgeLoop` chains each triangular boundary geometrically
+    # (unsigned, from the first loop curve's storage direction) and the
+    # chained corner order is the face's canonical orientation, as on the
+    # public surface path. The collapsed apex of each triangular face is its
+    # first node — the kernel's `allow_corner_rotation` may shift which
+    # junction it is. The compact kernel has no apex.
     apex_junction=Dict{Int,NTuple{3,Int}}()
     tri_kernels=Dict{Int,Tuple{Mesh,Int}}()
     chained=Dict{Int,Tuple{Vector{Int},Vector{Vector{NTuple{3,Float64}}}}}()
     for index in tri_faces
         face=faces_data[index]
+        # Explicit `Transfinite Surface … {corners}` pins replace the
+        # geometric chaining (upstream's explicit-corners branch).
+        face_junctions,face_sides=isempty(face.spec.corners) ?
+            _transfinite_chained_tri(m,face.signed_curves,
+                                     face.curve_points,
+                                     face.surf,caller) :
+            (face.junctions,face.curve_points)
+        chained[face.surf]=(face_junctions,face_sides)
         if compact
-            # Explicit `Transfinite Surface … {corners}` pins replace the
-            # geometric chaining (upstream's explicit-corners branch).
-            face_junctions,face_sides=isempty(face.spec.corners) ?
-                _transfinite_chained_tri(m,face.signed_curves,
-                                         face.curve_points,
-                                         face.surf,caller) :
-                (face.junctions,face.curve_points)
             kernel=mesh_transfinite_triangle(
                 face_sides[1],face_sides[2],face_sides[3];
                 arrangement=face.spec.arrangement,
@@ -9440,22 +9455,21 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
             apex_junction[face.surf]=(face_junctions[1],
                 face_junctions[2],face_junctions[3])
             tri_kernels[face.surf]=(kernel,0)
-            chained[face.surf]=(face_junctions,face_sides)
         else
-            s1,s2,s3=face.curve_points
             kernel=mesh_transfinite_triangle_collapsed(
-                s1,s2,s3;arrangement=face.spec.arrangement,
+                face_sides[1],face_sides[2],face_sides[3];
+                arrangement=face.spec.arrangement,
                 allow_corner_rotation=isempty(face.spec.corners),
                 project=face.ruled_tri ?
                     _transfinite_ruled_tri_project(m,face.surf,caller) :
                     nothing)
             apex=(kernel.coords[1,1],kernel.coords[2,1],kernel.coords[3,1])
-            r=findfirst(j->m.points[j]==apex,face.junctions::Vector{Int})
+            r=findfirst(j->m.points[j]==apex,face_junctions)
             r===nothing && throw(ErrorException(
                 "$caller: transfinite Surface[$(face.surf)] collapsed " *
                 "apex is not a boundary junction"))
-            apex_junction[face.surf]=(face.junctions[r],
-                face.junctions[mod1(r+1,3)],face.junctions[mod1(r+2,3)])
+            apex_junction[face.surf]=(face_junctions[r],
+                face_junctions[mod1(r+1,3)],face_junctions[mod1(r+2,3)])
             tri_kernels[face.surf]=(kernel,r)
         end
     end
@@ -9476,13 +9490,6 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
                 "$caller: transfinite Volume[$t] boundary is not a prism " *
                 "edge graph"))
         s4=only(s4set); s5=only(s5set); s6=only(s6set)
-        # The kernel requires orient3(s0,s1,s2,s4) < 0; mirroring the lower
-        # face's corner order flips the orientation.
-        if orient3(m.points[s0],m.points[s1],m.points[s2],
-                   m.points[s4])>0
-            s1,s2=s2,s1
-            s5,s6=s6,s5
-        end
         (s0,s1,s2,s4,s5,s6)
     else
         length(stored)==6 || throw(ArgumentError(
@@ -9528,8 +9535,7 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
             _transfinite_volume_face_grid(m,t,face.surf,s8,caller;_mesh_input,_geometry_points)
         else
             kernel,r=tri_kernels[face.surf]
-            face_junctions,face_sides=compact ? chained[face.surf] :
-                (face.junctions,face.curve_points)
+            face_junctions,face_sides=chained[face.surf]
             _transfinite_prism_tri_face_grid(
                 m,t,face.surf,s8,kernel,r,face_junctions,face_sides,
                 caller;compact,_mesh_input,_geometry_points)
@@ -9551,10 +9557,25 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
     # faces. Their stored `arrangement` steers the compact layout's
     # recombined triangular boundary sheets.
     face_spec=Dict(face.surf=>face.spec for face in faces_data)
+    # Upstream builds the (i,j,k) tab on its corner frame in whatever
+    # handedness the frame has and makes the elements positive afterwards
+    # (GModel::setAllVolumesPositive); the kernel takes right-handed frames
+    # only. Relabelling a left-handed frame right-handed changes the
+    # tetrahedra (the collapsed wedge and the SIM templates are not symmetric
+    # in j), so a left-handed frame is instead meshed in its mirror image,
+    # with x and y exchanged — exact in every coordinate bit — and mirrored
+    # back with each element reversed as upstream reverses it.
+    corners=NTuple{3,Float64}[m.points[p] for p in ordered]
+    left_handed=orient3(corners[1],corners[2],corners[3],corners[4])>0
+    slots=(faces[1],faces[2],faces[3],faces[5],faces[6])
+    if left_handed
+        corners=NTuple{3,Float64}[(p[2],p[1],p[3]) for p in corners]
+        slots=map(face->(_transfinite_exchange_xy(face[1]),face[2],face[3]),slots)
+    end
     mesh=mesh_transfinite_prism(
-        NTuple{3,Float64}[m.points[p] for p in ordered],
+        corners,
         (us[1],vs[1],ws[1]);volume_tag=t,
-        faces=(faces[1],faces[2],faces[3],faces[5],faces[6]),
+        faces=slots,
         face_tags=(slot_tags[1],slot_tags[2],slot_tags[3],slot_tags[5],
                    slot_tags[6]),
         compact=compact,
@@ -9566,6 +9587,7 @@ function _transfinite_prism_volume_mesh(m::GeoModel,t::Int,boundaries,
             _model_surface_recombined(m,Int(slot_tags[6]))),
         arrangement=(face_spec[Int(slot_tags[5])].arrangement,
                      face_spec[Int(slot_tags[6])].arrangement))
+    left_handed && (mesh=_transfinite_mirrored_back(mesh,caller,t))
     mesh=quadtri ? _model_transfinite_quadtri(m,t,mesh,boundaries,caller;_mesh_input) : mesh
     return _return_bindings ? (mesh,_model_transfinite_volume_boundary(
         mesh,face_ids,(us[1],vs[1],ws[1]),caller;prism=true,compact,input=_mesh_input,
@@ -9807,6 +9829,10 @@ end
 # plane through the first two samples and the first later sample not
 # collinear with them. A loop whose leading straight edges span a plane
 # keeps it regardless of off-plane curved samples later in the loop.
+# A sample triple spans the plane when its cross product is longer than
+# `sqrt(Geometry.Tolerance)·lc` — upstream's absolute bound in the model's
+# characteristic length (GFace.cpp, `computeMeanPlane`), which does not
+# depend on where the model sits.
 # Returns `(anchor, normal)` with an unnormalized `normal`, or `nothing`
 # when every sample triple is collinear (a degenerate ribbon cannot
 # declare a plane).
@@ -9824,15 +9850,16 @@ function _transfinite_declared_plane(m::GeoModel,signed_curves,
     anchor=samples[1]
     u=(samples[2][1]-anchor[1],samples[2][2]-anchor[2],
        samples[2][3]-anchor[3])
-    scale=max(1.0,maximum(p->maximum(abs,p),samples))
-    threshold=1e-9*scale*scale
+    # `Geometry.Tolerance` keeps its 1e-8 default on the model path, as the
+    # model's curve options do (`_model_default_mesh1d_options`).
+    threshold=sqrt(1e-8)*_model_lc(m)
     for i in 3:length(samples)
         v=(samples[i][1]-anchor[1],samples[i][2]-anchor[2],
            samples[i][3]-anchor[3])
         normal=(u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],
                 u[1]*v[2]-u[2]*v[1])
-        norm2=normal[1]^2+normal[2]^2+normal[3]^2
-        (isfinite(norm2)&&norm2>threshold^2) && return (anchor,normal)
+        norm=sqrt(normal[1]^2+normal[2]^2+normal[3]^2)
+        (isfinite(norm)&&norm>threshold) && return (anchor,normal)
     end
     return nothing
 end
@@ -10242,6 +10269,16 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
         sphere_center,ruled_tri,composite=_transfinite_surface_sides(m,t,caller;_mesh_input,
             _geometry_points=_return_surface_production ? nothing : _geometry_points)
     if nside==3
+        # `findTransfiniteCorners` canonicalizes an unpinned boundary through
+        # `GEdgeLoop` for both triangle algorithms, so the lattice — the
+        # collapsed apex included — is independent of declared signs and
+        # welds bitwise onto a prism volume's canonical face grid. Emitted
+        # surface winding is reconciled below, without changing that
+        # interpolation frame.
+        if isempty(spec.corners)
+            junctions,curve_points=_transfinite_chained_tri(
+                m,signed_curves,curve_points,t,caller)
+        end
         s1,s2,s3=curve_points
         project=ruled_tri ? _transfinite_ruled_tri_project(m,t,caller) :
             nothing
@@ -10252,16 +10289,6 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
                     "$caller: transfinite Surface[$t] has mismatched " *
                     "boundary curve node counts ($(length(s1)), " *
                     "$(length(s2)), $(length(s3)))"))
-            # `findTransfiniteCorners` canonicalizes an unpinned boundary
-            # through `GEdgeLoop` so the compact lattice is independent of
-            # declared signs and welds bitwise onto a prism volume's canonical
-            # face grid. Emitted surface winding is reconciled below, without
-            # changing that interpolation frame.
-            if isempty(spec.corners)
-                junctions,curve_points=_transfinite_chained_tri(
-                    m,signed_curves,curve_points,t,caller)
-                s1,s2,s3=curve_points
-            end
             # `Recombine Surface` selects the `_patch` variant, which emits
             # quadrangle blocks where the arrangement pairs base triangles.
             if recombined
@@ -10300,9 +10327,9 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
             Mesh(kernel.coords;tris=kernel.tris)
         (composite===nothing ? _transfinite_tri_frame_reversed(m,signed_curves,junctions,caller,t) : composite.reversed) &&
             (mesh=_reversed_surface_mesh(mesh,caller,t))
-        # Compact triangles have already been smoothed in lattice order.
-        # The collapsed grid does not use the unstructured Laplacian either.
-        mesh=_consume_surface_attributes(m,t,mesh,caller;laplacian=false)
+        # Compact triangles have already been smoothed in lattice order;
+        # upstream smooths no collapsed grid.
+        mesh=_consume_surface_attributes(m,t,mesh,caller)
         return _return_surface_production && _mesh_input!==nothing ?
             _model_transfinite_surface_production(m,t,kernel,mesh,_mesh_input,
                 _mesh_node_high_water,param_sizes,caller;size_field,_geometry_points,
@@ -10344,7 +10371,7 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
         Mesh(kernel.coords;tris=kernel.tris)
     (composite===nothing ? _transfinite_quad_frame_reversed(m,signed_curves,junctions,caller,t) : composite.reversed) &&
         (mesh=_reversed_surface_mesh(mesh,caller,t))
-    mesh=_consume_surface_attributes(m,t,mesh,caller;laplacian=false)
+    mesh=_consume_surface_attributes(m,t,mesh,caller)
     L=length(bottom)-1;H=length(right)-1
     birth_rows=Int32[i+1+j*(L+1) for i in 0:L for j in 0:H]
     producer_parameters=_model_transfinite_ruled_parameters(interpolate,mesh,L,H,caller)
@@ -11117,8 +11144,11 @@ function _model_volume_periodic_surface_constraints(
     end
     # Dim-1 relations derived from a boundary surface pair are enforced by
     # the slave-face copy (upstream `GEdge::setMeshMaster` inside
-    # `GFace::setMeshMaster`); only independent curve relations remain a
-    # blocker for the explicit-volume path.
+    # `GFace::setMeshMaster`). An independent curve relation between this
+    # Region's curves is enforced by the curve copy its boundary surfaces
+    # already carry, as upstream's own `GEdge::setMeshMaster` is, and the
+    # projection serializes it with the other stored relations; only a
+    # relation with one entity on this Region remains a blocker.
     implied=Set{NTuple{2,Int}}()
     for constraint in constraints
         _,pairs,_=_model_periodic_surface_edge_map(
@@ -11143,9 +11173,6 @@ function _model_volume_periodic_surface_constraints(
         slave_present==master_present || throw(ArgumentError(
             "$caller: periodic Curve[$slave]/Curve[$master] relation " *
             "has only one entity on Volume[$volume]"))
-        throw(ArgumentError(
-            "$caller: explicit Volume[$volume] supports planar periodic " *
-            "surfaces but not independent periodic curves"))
     end
     return _model_periodic_constraint_order(constraints,caller)
 end

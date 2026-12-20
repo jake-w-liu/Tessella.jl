@@ -82,11 +82,15 @@ end
     @test record.node_tags==UInt64[10,20,typemax(Int32)]
     @test record.node_coords==[5. 1 6;0 0 0;0 0 0]
     @test record.node_params==reshape([0.5,1.,0.75],1,3)
-    # Element dimension remains independent of its classification entity.
-    add_discrete_elements!(model,1,1,[2],[[typemax(Int32)]],
-                           [[10,20,typemax(Int32)]])
+    # A Triangle is the wrong type of element for a Curve: Gmsh 4.15.2's
+    # addElements raises "Wrong type of element for Curve 1".
+    @test_throws ArgumentError add_discrete_elements!(model,1,1,[2],
+        [[typemax(Int32)]],[[10,20,typemax(Int32)]])
+    @test record.element_tags==UInt64[50]
+    add_discrete_elements!(model,1,1,[1],[[typemax(Int32)]],
+                           [[20,typemax(Int32)]])
     @test record.element_tags==UInt64[50,typemax(Int32)]
-    @test record.element_types==Int32[1,2]
+    @test record.element_types==Int32[1,1]
     add_discrete_nodes!(model,1,3,[70],[7.,0,0])
     @test model.meshing.attached[(1,3)].node_tags==UInt64[70]
 end

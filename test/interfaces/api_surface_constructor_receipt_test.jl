@@ -177,4 +177,226 @@ end
     end
 end
 
+# The `actual` above with Surface node 30 moved by `shift` (x) and
+# `uv_shift` (parameters), and with one identity optionally changed.
+function moved_actual(;shift=0.0,uv_shift=0.0,owner=(2,Int32(7)),node_uid=UInt64(30),
+        cell_uids=UInt64[101,102],cell_owner=Int32(7),physical=Int32(0),support=cells)
+    moved=copy(coords);moved[1,3]+=shift
+    entities=Dict{Tuple{Int,Int},E.MixedEntity}()
+    physical==0 || (entities[(2,7)]=E.MixedEntity(2,7,[0.,0.,0.,2.,2.,0.];physical_tags=[physical]))
+    cell_owner==7 || (entities[(2,Int(cell_owner))]=E.MixedEntity(2,Int(cell_owner),[0.,0.,0.,2.,2.,0.]))
+    metadata=E._native_mixed_entity_data(entities;
+        node_entities=[(2,Int32(7)),(2,Int32(7)),owner,(2,Int32(7))],
+        node_parametric=Union{Nothing,E.NodeParameter}[[0.,0.],[1.,0.],
+            owner[1]==2 ? [1.,1.] .+ uv_shift : nothing,[0.,1.]],
+        external_node_tags=UInt64[10,20,node_uid,40],
+        block_entities=[Int32[7,cell_owner]],external_element_tags=[cell_uids])
+    E.MixedMesh(moved,[E.ElementBlock(2,support,fill(physical,2))];entity_data=metadata,
+        elementary_entities=[Int32[7,cell_owner]])
+end
+# Rebinding an authority to a mesh in which a bound node had only moved (new
+# coordinates or parameters, every identity kept) dropped the node's Surface
+# receipt, because a receipt's node coordinates are compared bitwise.
+@testset "rebinding carries a receipt over its moved bound nodes" begin
+    receipt=M._model_surface_constructor_input(production,actual,"test")
+    owner=(2,Int32(7))
+    bound=M._model_mesh_with_surface_constructor_inputs(M._model_mesh_authority(actual,[(2,7)]),
+        Dict(owner=>receipt))
+    original=deepcopy(receipt)
+    @test M._model_mesh_rebind_authority(bound,moved_actual()).surface_constructor_inputs[owner]===receipt
+    for (shift,uv_shift) in ((0.25,0.0),(0.0,0.125),(0.25,0.125))
+        moved=moved_actual(;shift,uv_shift)
+        carried=get(M._model_mesh_rebind_authority(bound,moved).surface_constructor_inputs,owner,nothing)
+        @test carried!==nothing
+        carried===nothing && continue
+        # The moved node's values come from the edited mesh; the producer's
+        # cell order, winding and labels stay those of the receipt.
+        @test reinterpret(UInt64,vec(carried.coords))==reinterpret(UInt64,vec(moved.coords))
+        @test isequal(carried.entity_data.node_parametric,moved.entity_data.node_parametric)
+        @test carried.blocks[1].nodes==receipt.blocks[1].nodes==constructor.tris
+        @test carried.blocks[1].tags==receipt.blocks[1].tags
+        @test carried.entity_data.external_node_tags==receipt.entity_data.external_node_tags
+        @test carried.entity_data.node_entities==receipt.entity_data.node_entities
+        @test carried.entity_data.external_element_tags==receipt.entity_data.external_element_tags
+        @test carried.entity_data.block_entities==receipt.entity_data.block_entities
+        @test M._model_mesh_with_surface_constructor_inputs(M._model_mesh_authority(moved,[(2,7)]),
+            Dict(owner=>carried)).surface_constructor_inputs[owner]===carried
+        @test reinterpret(UInt64,vec(receipt.coords))==reinterpret(UInt64,vec(original.coords))
+        @test isequal(receipt.entity_data.node_parametric,original.entity_data.node_parametric)
+    end
+    # Any change beyond bound coordinates and parameters still drops it.
+    for changed in (moved_actual(shift=0.25,owner=(1,Int32(7))),
+                    moved_actual(shift=0.25,node_uid=UInt64(31)),
+                    moved_actual(shift=0.25,cell_uids=UInt64[101,103]),
+                    moved_actual(shift=0.25,cell_owner=Int32(8)),
+                    moved_actual(shift=0.25,physical=Int32(9)),
+                    moved_actual(shift=0.25,support=Int32[1 2;2 3;4 4]),
+                    moved_actual(owner=(1,Int32(7))),
+                    moved_actual(support=Int32[1 2;2 3;4 4]))
+        authority=M._model_mesh_authority(changed,[(2,7)])
+        @test M._model_mesh_rebound_surface_constructor(authority,owner,receipt)===nothing
+        # This hand-made carrier keeps its own cell tags: a full rebind is
+        # checked for the changes that keep the physical groups.
+        any(!iszero,changed.blocks[1].tags) && continue
+        @test !haskey(M._model_mesh_rebind_authority(bound,changed).surface_constructor_inputs,owner)
+    end
+end
+
+# Moving one node of a recombined box Surface with API `set_node` dropped the
+# receipt of every Surface holding it, and generate(3) then threw "hybrid
+# boundary lacks its owned Surface constructor vector". Gmsh 4.15.2 meshes the
+# moved boundary for each of these edits: {1:72, 3:268, 4:1695, 7:268, 15:8}.
+@testset "a moved recombined Surface node keeps its receipts and meshes the Volume" begin
+    api=Tessella.API
+    function recombined_box()
+        api.initialize()
+        api.model.occ.add_box(0,0,0,1,1,1)
+        api.model.occ.synchronize()
+        api.option("Mesh.MeshSizeMax",0.3)
+        api.option("Mesh.RecombineAll",1)
+        api.mesh.generate(2)
+        return api.CURRENT[].meshing.mesh_authority
+    end
+    counts()=begin
+        types,tags,_=api.mesh.get_elements()
+        Dict(Int(type)=>length(cells) for (type,cells) in zip(types,tags))
+    end
+    owners=[(2,Int32(surface)) for surface in 1:6]
+    try
+        # (entity dimension, coordinate shift, parameter shift): a Surface node
+        # moved in its plane, a parameter-only edit, a Curve node, a corner.
+        for (dimension,shift,uv_shift) in ((2,[0.0,1e-3,1e-3],0.0),(2,zeros(3),1e-3),
+                                          (1,[1e-3,1e-3,0.0],0.0),(0,fill(1e-3,3),0.0))
+            before=recombined_box().surface_constructor_inputs
+            surface=counts()
+            nodes,coordinates,parameters=api.mesh.get_nodes(dimension,1)
+            node=UInt64(nodes[1]);target=coordinates[1:3] .+ shift
+            uv=dimension==0 ? Float64[] : parameters[1:dimension] .+ uv_shift
+            api.mesh.set_node(node,target,uv)
+            after=api.CURRENT[].meshing.mesh_authority.surface_constructor_inputs
+            @test sort!(collect(keys(after)))==owners
+            holders=0
+            for owner in owners
+                haskey(after,owner) || continue
+                receipt=after[owner];old=before[owner]
+                @test [block.nodes for block in receipt.blocks]==[block.nodes for block in old.blocks]
+                @test receipt.entity_data.external_element_tags==old.entity_data.external_element_tags
+                @test receipt.entity_data.external_node_tags==old.entity_data.external_node_tags
+                row=findfirst(==(node),receipt.entity_data.external_node_tags)
+                if row===nothing
+                    @test receipt===old
+                    continue
+                end
+                holders+=1
+                @test receipt.coords[:,row]==target
+                dimension==2 && @test receipt.entity_data.node_parametric[row]==uv
+            end
+            @test holders==(dimension==2 ? 1 : dimension==1 ? 2 : 3)
+            api.mesh.generate(3)
+            # The boundary is kept, with one Pyramid on each Quad.
+            result=counts()
+            @test all(type->get(result,type,0)==get(surface,type,0),(1,3,15))
+            @test get(result,7,0)==get(surface,3,0)>0
+            @test get(result,4,0)>0
+            if Sys.iswindows() && Sys.ARCH===:x86_64
+                @test result==Dict(1=>72,3=>268,4=>1695,7=>268,15=>8)
+            end
+            moved,_,_,_=api.mesh.get_node(node)
+            @test moved==target
+            _,_,volume_nodes=api.mesh.get_elements(3)
+            @test any(cells->node in cells,volume_nodes)
+        end
+        # A changed cell set is not a move: the edited Surface loses its receipt.
+        recombined_box()
+        _,tags,_=api.mesh.get_elements(2,1)
+        api.mesh.remove_elements(2,1,[tags[1][1]])
+        @test sort!(collect(keys(api.CURRENT[].meshing.mesh_authority.surface_constructor_inputs)))==
+            owners[2:end]
+    finally
+        api.finalize()
+    end
+end
+
+# Reversing Surface cells changes their winding and nothing else, as Gmsh's
+# reverseElements reverses each MElement in place in its face vector. The
+# receipts stay bound (a binding compares cell supports), and the hybrid
+# Volume reads each Quad's winding from the actual mesh. Gmsh 4.15.2 meshes
+# the reversed recombined boxes: 1695 tetrahedra with one reversed Quad of
+# Surface 1, 1686 with all of Surface 1 reversed, 268 Pyramids in both.
+@testset "reversed recombined Surface cells keep their receipts and mesh the Volume" begin
+    api=Tessella.API
+    try
+        for whole in (false,true)
+            api.initialize()
+            api.model.occ.add_box(0,0,0,1,1,1)
+            api.model.occ.synchronize()
+            api.option("Mesh.MeshSizeMax",0.3)
+            api.option("Mesh.RecombineAll",1)
+            api.mesh.generate(2)
+            before=copy(api.CURRENT[].meshing.mesh_authority.surface_constructor_inputs)
+            _,tags,_=api.mesh.get_elements(2,1)
+            whole ? api.mesh.reverse([(2,1)]) : api.mesh.reverse_elements([tags[1][1]])
+            after=api.CURRENT[].meshing.mesh_authority.surface_constructor_inputs
+            @test length(before)==6 && keys(after)==keys(before) &&
+                all(owner->after[owner]===before[owner],keys(before))
+            types,cells,_=api.mesh.get_elements(2)
+            quads=sum(length(list) for (type,list) in zip(types,cells) if type==3;init=0)
+            api.mesh.generate(3)
+            types,cells,_=api.mesh.get_elements(3)
+            result=Dict(Int(type)=>length(list) for (type,list) in zip(types,cells))
+            @test keys(result)==Set([4,7]) && result[7]==quads>0
+            if Sys.iswindows() && Sys.ARCH===:x86_64
+                @test result==Dict(4=>whole ? 1686 : 1695,7=>268)
+            end
+            @test Tessella.validate(api.mesh.get()).ok
+        end
+    finally
+        api.finalize()
+    end
+end
+
+# Rebinding the geometry carrier to an edited mesh built a table of every cell
+# with a view of its nodes, a node vector per carrier cell, and three slices
+# per node: 286,791 heap objects (26 MB) for a 13,885-node tetrahedral box
+# with one moved node, almost all of the rebind's. A carrier without cell
+# labels also sorted each cell key through a boxed closure: 29 million
+# objects and 5 s. Both now allocate per block, and the keys nothing.
+@testset "rebinding the geometry carrier allocates per block, not per cell" begin
+    api=Tessella.API
+    try
+        api.initialize()
+        api.option("General.Terminal",0)
+        api.model.occ.add_box(0,0,0,1,1,1)
+        api.model.occ.synchronize()
+        api.option("Mesh.MeshSizeMax",0.1)
+        api.mesh.generate(3)
+        authority=api.CURRENT[].meshing.mesh_authority
+        moved=deepcopy(authority.mesh);moved.coords[2,end]+=1e-6
+        unlabeled=M._ModelMeshAuthority(authority.mesh,authority.products,authority.done,
+            authority.private_rank,authority.native_inputs,authority.carrier,authority.carrier_rows,
+            authority.producer_rows,Vector{Union{Nothing,UInt64}}[],authority.surface_constructor_inputs)
+        @test authority.carrier isa Mesh && !isempty(authority.carrier_cells)
+        for previous in (authority,unlabeled)
+            carrier,rows=M._model_mesh_rebound_carrier(previous,moved)
+            # The same cells over the same rows; the moved node's coordinates.
+            @test carrier isa Mesh && rows==previous.carrier_rows
+            @test (carrier.segs,carrier.tris,carrier.tets)==
+                (previous.carrier.segs,previous.carrier.tris,previous.carrier.tets)
+            @test carrier.coords==moved.coords[:,rows]
+            if Base.JLOptions().compile_enabled!=3
+                stats=@timed M._model_mesh_rebound_carrier(previous,moved)
+                @test Base.gc_alloc_count(stats.gcstats)<=400
+            end
+        end
+        if Base.JLOptions().compile_enabled!=3
+            measure(f)=(f(); @allocated f())
+            key=ntuple(i->UInt64(17-2i),8)
+            @test M._model_mesh_sort8(key)==Tuple(sort!(collect(key)))
+            @test measure(()->M._model_mesh_sort8(key))==0
+        end
+    finally
+        api.finalize()
+    end
+end
+
 end

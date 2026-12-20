@@ -1,11 +1,14 @@
 using ..SizeField: AbstractAnisoField, metric_edge_length,
                    isotropic_metric, BoundedSize, GMSH_MAX_SIZE
-import ..SizeField: metric_at, field_value, metric_aniso_cap, metric_size,
+import ..SizeField: metric_at, field_value, metric_size,
                     _gmsh_metric_intersection, Metric3
 using ..PipelineSupport: pipeline_float, pipeline_limit, PIPELINE_DEFAULT_MAX_NODES
 using ..Mesh3D: _EHeap, _hpush!, _hpop!
 
 @inline _metric_surface_edges(cell)=((cell[1],cell[2]),(cell[2],cell[3]),(cell[3],cell[1]))
+# Column `i` of a 3-row matrix as a tuple: `Tuple(M[:,i])` slices a vector
+# first, a heap object per element.
+@inline _metric_column3(M,i)=(M[1,i],M[2,i],M[3,i])
 # Unsigned parametric (u,v) triangle area — `orient2` is a sign predicate, so
 # the conservation certificates use the raw determinant.
 @inline _metric_uv_area(pa,pb,pc)=
@@ -312,10 +315,43 @@ field_value(field::_MetricCertificateMin,x,y,z,entity::Tuple{T,U}) where
 # Grading field for the next attempt of a Curve whose emitted cells exceed a
 # face certificate: the selected tensor background tightened by `scale`, or,
 # when the selection is scalar or absent, the certificates themselves
-# tightened by it.
-function _model_curve_tightened_grading(inner,cert_fields,scale::Float64)
+# tightened by it. A certificate already carries lcFactor, which the grader
+# applies again to its background field: divide it out (`lc_factor²`).
+function _model_curve_tightened_grading(inner,cert_fields,scale::Float64,
+                                        lc_factor::Float64=1.0)
     inner isa AbstractAnisoField && return _MetricScaledAniso(inner,scale)
-    return _MetricScaledAniso(_MetricCertificateMin(cert_fields),scale)
+    factor=isfinite(lc_factor) && lc_factor>0 ? lc_factor*lc_factor : 1.0
+    return _MetricScaledAniso(_MetricCertificateMin(cert_fields),scale*factor)
+end
+
+# The faces' certificate metrics intersected, as one field.
+struct _MetricCertificateIntersection{V} <: AbstractAnisoField
+    fields::V
+end
+function metric_at(field::_MetricCertificateIntersection,x,y,z)
+    local metric
+    for (index,(face,certificate)) in enumerate(field.fields)
+        current=metric_at(certificate,x,y,z,(2,face))
+        metric=index==1 ? current : _gmsh_metric_intersection(metric,current)
+    end
+    return metric
+end
+metric_at(field::_MetricCertificateIntersection,x,y,z,entity::Tuple{T,U}) where
+        {T<:Integer,U<:Integer}=metric_at(field,x,y,z)
+field_value(field::_MetricCertificateIntersection,x,y,z)=
+    metric_size(metric_at(field,x,y,z))
+field_value(field::_MetricCertificateIntersection,x,y,z,entity::Tuple{T,U}) where
+        {T<:Integer,U<:Integer}=metric_size(metric_at(field,x,y,z))
+
+# A face metric bounded by Mesh.AnisoMax is not the background field the 1-D
+# pass grades with, and the certificate loop's isotropic tightening crawled
+# towards it (OCC unit square, h=(0.05,0.5), AnisoMax=2: eight attempts ended
+# one ulp above the bound, 10 Lines where the face needs 11, and the surface
+# rejected its boundary). Such a Curve is graded under its faces' metrics
+# directly, as the producer grades its own Curves; `nothing` otherwise.
+function _model_curve_bounded_grading(cert_fields,lc_factor::Float64)
+    any(entry->entry[2] isa _MetricTangentAnisoBound,cert_fields) || return nothing
+    return _metric_grading_field(_MetricCertificateIntersection(cert_fields),lc_factor)
 end
 
 # Whether `triangle_area(a,b,c)` is finite, and whether it is positive, without
@@ -360,7 +396,8 @@ end
 function _metric_surface_boundary_grade!(m,tag,field,target,options,input,
                                          node_high_water,caller,
                                          allow_regrade::Bool)
-    grading=field;scale=1.0
+    unfactored=_metric_grading_field(field,options.lc_factor)
+    grading=unfactored;scale=1.0
     local authority,limit
     for _ in 1:8
         pinned=false
@@ -400,7 +437,7 @@ function _metric_surface_boundary_grade!(m,tag,field,target,options,input,
         end
         worst<=target && return authority,limit
         scale*=max((worst/target)^2,1.05)
-        grading=_MetricScaledAniso(field,scale)
+        grading=_MetricScaledAniso(unfactored,scale)
     end
     return authority,limit
 end
@@ -418,6 +455,12 @@ end
 #   chart.candidates(pa,pb,wa,wb)    — dyadic+ULP fallback splits
 #   chart.fan(polygon,cuv,coordinates) — world point for a cavity-fan Steiner
 #
+mutable struct _MetricCoreCounters
+    live::Int
+    node_max::UInt64
+    cell_max::UInt64
+end
+
 # The planar producer's chart is the affine mean-Plane frame (a constant
 # pullback); the OCC chart is the face's own non-affine parametrization with
 # the Jacobian of `_occ_surface_d1`. `data` carries the initial triangulation
@@ -433,7 +476,10 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
     local_sizes=local_adaptation && hasproperty(data,:local_sizes) ? data.local_sizes : nothing
     numbers=data.numbers;owners=data.owners;node_parameters=data.node_parameters
     retained=data.retained;birth_rows=data.birth_rows;labels=data.labels
-    node_max=data.node_max;cell_max=data.cell_max
+    # Running counters live in one record: closures below assign them, and a
+    # captured local that a closure assigns is a `Core.Box` (dynamic dispatch
+    # and a heap object at every birth).
+    counters=_MetricCoreCounters(length(cells),data.node_max,data.cell_max)
     # The two ends of a collapsed pole row are distinct vertices on the
     # cover but carry one actual Point UID. A natural face can instead carry
     # a boundary fiber certified from its analytic pole or constant control
@@ -474,7 +520,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         end
         return value
     end
-    alive=trues(length(cells));live_count=length(cells)
+    alive=trues(length(cells))
     node_alive=trues(length(coordinates))
     heap=_EHeap();queued=Set{NTuple{2,Int32}}()
     function enqueue(edge)
@@ -498,7 +544,9 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         for p in coordinates;counts[p]=get(counts,p,0)+1;end
         union!(aliases,(p for (p,count) in counts if count>1))
     end
-    function quotient_safe(removed,added;future=nothing)
+    # One method, all arguments positional: a local function with optional
+    # or keyword arguments is captured as a `Core.Box`.
+    function quotient_safe(removed,added,future)
         quotient || return true
         any(column->any(row->coordinates[row] in aliases,cells[column]),removed) ||
             any(cell->any(row->row>0 && coordinates[row] in aliases,cell),added) ||
@@ -573,59 +621,9 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
             return column
         end
     end
-    # Metric-Delaunay Steiner insertion. Conforming midpoint bisection can
-    # only shorten edges — it can never reorient connectivity onto the metric
-    # ellipse — so under strongly anisotropic fields every direction collapses
-    # toward h_min and the fill overshoots the prescribed triangle count by
-    # tens of times. The upstream remedy is an anisotropic Delaunay
-    # construction; here the worst violating edge's incident cells nominate a
-    # Steiner point at their metric circumcenter, inserted through an
-    # anisotropic Bowyer-Watson cavity under the constant local metric at the
-    # point. The commit keeps every certificate of the split path:
-    # the perimeter — including every retained boundary edge — survives
-    # verbatim as fan edges, each fan cell carries the cavity winding and a
-    # positive physical area, no surviving live vertex lands strictly inside
-    # a fan cell, cavity-interior vertices are non-retained and dissolve like
-    # the razor repair, and the birth is a distinct representable position.
-    # Any failed check falls through to the certified midpoint split.
-    function _metric_insert_steiner(sides,hits)
-        length(sides)==2 || return false
-        (f1,l1,o1),(f2,l2,o2)=sides
-        o1!=o2 || return false
-        (f2,l2)==(l1,f1) || return false
-        w=orient2(parameters[f1],parameters[l1],parameters[o1])
-        (isfinite(w) && w!=0 &&
-         orient2(parameters[f2],parameters[l2],parameters[o2])==w) ||
-            return false
-        # Candidate insertion points are the incident cells' metric
-        # circumcenters, worst first. An outside center is the usual case for
-        # a metric-obtuse violating cell — locate the containing cell by a
-        # parameter-space visibility walk and let the cavity flood reach the
-        # popped edge's cells when the metric says they belong.
-        for column in sort!(collect(hits);by=column->begin
-                cell=cells[column]
-                pa,pb,pc=parameters[cell[1]],parameters[cell[2]],parameters[cell[3]]
-                centroid=((pa[1]+pb[1]+pc[1])/3,(pa[2]+pb[2]+pc[2])/3)
-                solved=uv_circumcircle(column,
-                    uv_metric(centroid[1],centroid[2]))
-                solved===nothing ? 0.0 : solved[2]
-            end,rev=true)
-            cell=cells[column]
-            pa,pb,pc=parameters[cell[1]],parameters[cell[2]],parameters[cell[3]]
-            centroid=((pa[1]+pb[1]+pc[1])/3,(pa[2]+pb[2]+pc[2])/3)
-            solved=uv_circumcircle(column,
-                uv_metric(centroid[1],centroid[2]))
-            solved===nothing && (steiner_fail[:cc]=get(steiner_fail,:cc,0)+1;continue)
-            p_uv,_=solved
-            p_world=chart.lift(p_uv[1],p_uv[2])
-            (haskey(positions,p_world) || p_world in retired) && (steiner_fail[:dup]=get(steiner_fail,:dup,0)+1;continue)
-            home=uv_locate(column,p_uv,w)
-            home===nothing && (steiner_fail[:locate]=get(steiner_fail,:locate,0)+1;continue)
-            mp=uv_metric(p_uv[1],p_uv[2])
-            _metric_steiner_commit(p_uv,p_world,home,mp,w) && return true
-        end
-        return false
-    end
+    steiner_budget=Dict{NTuple{2,Int32},Int}()
+    steiner_stats=[0,0]  # temporary diagnostic: attempts, commits
+    steiner_fail=Dict{Symbol,Int}()
     # Commit one Bowyer-Watson insertion: flood the constant-local-metric
     # cavity from `home` through interior edges while neighbours' metric
     # circumcircles contain p, certify the disk and the retriangulated fan,
@@ -745,18 +743,18 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
             end
         end
         (length(coordinates)-length(interior)<node_limit &&
-            live_count-length(cavity)+length(newcells)<=triangle_limit) ||
+            counters.live-length(cavity)+length(newcells)<=triangle_limit) ||
             (steiner_fail[:limit]=get(steiner_fail,:limit,0)+1;return false)
-        next_node=_metric_surface_birth(node_max,1,caller,"node")
-        next_cell=_metric_surface_birth(cell_max,length(newcells),
+        next_node=_metric_surface_birth(counters.node_max,1,caller,"node")
+        next_cell=_metric_surface_birth(counters.cell_max,length(newcells),
                                         caller,"cell")
         row=Int32(length(coordinates)+1)
         push!(coordinates,p_world);push!(parameters,p_uv)
         positions[p_world]=row
         push!(numbers,next_node);push!(owners,(2,Int32(tag)))
-        push!(node_parameters,collect(p_uv))
+        push!(node_parameters,NodeParameter(p_uv[1],p_uv[2]))
         push!(retained,false);push!(birth_rows,row);push!(node_alive,true)
-        node_max=next_node
+        counters.node_max=next_node
         for column in cavity
             alive[column]=false
             for old_edge in _metric_surface_edges(cells[column])
@@ -769,27 +767,77 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         for child in newcells
             born=(child[1],child[2],row)
             push!(cells,born);push!(alive,true)
-            cell_max+=UInt64(1);push!(labels,cell_max)
+            counters.cell_max+=UInt64(1);push!(labels,counters.cell_max)
             for child_edge in _metric_surface_edges(born)
                 key=minmax(child_edge...)
                 push!(get!(()->Int[],incidence,key),length(cells))
                 push!(new_edges,key)
             end
         end
-        cell_max==next_cell ||
+        counters.cell_max==next_cell ||
             error("$caller: internal cell birth count mismatch")
         for vertex in interior
             node_alive[vertex]=false
             push!(retired,coordinates[vertex])
             delete!(positions,coordinates[vertex])
         end
-        live_count+=length(newcells)-length(cavity)
+        counters.live+=length(newcells)-length(cavity)
         for new_edge in sort!(collect(new_edges));enqueue(new_edge);end
         return true
     end
-    steiner_budget=Dict{NTuple{2,Int32},Int}()
-    steiner_stats=[0,0]  # temporary diagnostic: attempts, commits
-    steiner_fail=Dict{Symbol,Int}()
+    # Metric-Delaunay Steiner insertion. Conforming midpoint bisection can
+    # only shorten edges — it can never reorient connectivity onto the metric
+    # ellipse — so under strongly anisotropic fields every direction collapses
+    # toward h_min and the fill overshoots the prescribed triangle count by
+    # tens of times. The upstream remedy is an anisotropic Delaunay
+    # construction; here the worst violating edge's incident cells nominate a
+    # Steiner point at their metric circumcenter, inserted through an
+    # anisotropic Bowyer-Watson cavity under the constant local metric at the
+    # point. The commit keeps every certificate of the split path:
+    # the perimeter — including every retained boundary edge — survives
+    # verbatim as fan edges, each fan cell carries the cavity winding and a
+    # positive physical area, no surviving live vertex lands strictly inside
+    # a fan cell, cavity-interior vertices are non-retained and dissolve like
+    # the razor repair, and the birth is a distinct representable position.
+    # Any failed check falls through to the certified midpoint split.
+    function _metric_insert_steiner(sides,hits)
+        length(sides)==2 || return false
+        (f1,l1,o1),(f2,l2,o2)=sides
+        o1!=o2 || return false
+        (f2,l2)==(l1,f1) || return false
+        w=orient2(parameters[f1],parameters[l1],parameters[o1])
+        (isfinite(w) && w!=0 &&
+         orient2(parameters[f2],parameters[l2],parameters[o2])==w) ||
+            return false
+        # Candidate insertion points are the incident cells' metric
+        # circumcenters, worst first. An outside center is the usual case for
+        # a metric-obtuse violating cell — locate the containing cell by a
+        # parameter-space visibility walk and let the cavity flood reach the
+        # popped edge's cells when the metric says they belong.
+        for column in sort!(collect(hits);by=column->begin
+                cell=cells[column]
+                pa,pb,pc=parameters[cell[1]],parameters[cell[2]],parameters[cell[3]]
+                centroid=((pa[1]+pb[1]+pc[1])/3,(pa[2]+pb[2]+pc[2])/3)
+                solved=uv_circumcircle(column,
+                    uv_metric(centroid[1],centroid[2]))
+                solved===nothing ? 0.0 : solved[2]
+            end,rev=true)
+            cell=cells[column]
+            pa,pb,pc=parameters[cell[1]],parameters[cell[2]],parameters[cell[3]]
+            centroid=((pa[1]+pb[1]+pc[1])/3,(pa[2]+pb[2]+pc[2])/3)
+            solved=uv_circumcircle(column,
+                uv_metric(centroid[1],centroid[2]))
+            solved===nothing && (steiner_fail[:cc]=get(steiner_fail,:cc,0)+1;continue)
+            p_uv,_=solved
+            p_world=chart.lift(p_uv[1],p_uv[2])
+            (haskey(positions,p_world) || p_world in retired) && (steiner_fail[:dup]=get(steiner_fail,:dup,0)+1;continue)
+            home=uv_locate(column,p_uv,w)
+            home===nothing && (steiner_fail[:locate]=get(steiner_fail,:locate,0)+1;continue)
+            mp=uv_metric(p_uv[1],p_uv[2])
+            _metric_steiner_commit(p_uv,p_world,home,mp,w) && return true
+        end
+        return false
+    end
     function _metric_steiner_attempt(sides,hits)
         steiner_stats[1]+=1
         ok=_metric_insert_steiner(sides,hits)
@@ -819,7 +867,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         score(edge)>target || continue
         hits=copy(incidence[edge]);length(hits)==2 || throw(ArgumentError(
             "$caller: metric refinement would split an owned lower boundary"))
-        length(coordinates)<node_limit && live_count+length(hits)<=triangle_limit ||
+        length(coordinates)<node_limit && counters.live+length(hits)<=triangle_limit ||
             throw(ArgumentError("$caller: metric refinement exceeds max_nodes or max_triangles"))
         sides=[begin
             cell=cells[column]
@@ -920,8 +968,8 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                      isfinite(area2) && area2>0) || return false
                     _metric_preserves_constraints(cells,hits,
                         ((f1,o2,o1),(o2,l1,o1)),constraints) || return false
-                    quotient_safe(hits,((f1,o2,o1),(o2,l1,o1))) || return false
-                    _metric_surface_birth(cell_max,2,caller,"cell")
+                    quotient_safe(hits,((f1,o2,o1),(o2,l1,o1)),nothing) || return false
+                    _metric_surface_birth(counters.cell_max,2,caller,"cell")
                     for column in hits
                         alive[column]=false
                         for old_edge in _metric_surface_edges(cells[column])
@@ -933,7 +981,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                     new_edges=Set{NTuple{2,Int32}}()
                     for child in ((f1,o2,o1),(o2,l1,o1))
                         push!(cells,child);push!(alive,true)
-                        cell_max+=UInt64(1);push!(labels,cell_max)
+                        counters.cell_max+=UInt64(1);push!(labels,counters.cell_max)
                         for child_edge in _metric_surface_edges(child)
                             key=minmax(child_edge...)
                             push!(get!(()->Int[],incidence,key),length(cells))
@@ -1004,7 +1052,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                             end
                         end
                         _metric_preserves_constraints(cells,hits,newcells,constraints) || continue
-                        quotient_safe(hits,newcells) || continue
+                        quotient_safe(hits,newcells,nothing) || continue
                         all(keys(delta)) do key
                             final=length(get(incidence,key,Int[]))+delta[key]
                             final==0 ||
@@ -1072,7 +1120,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                             inside && break
                         end
                         inside && continue
-                        _metric_surface_birth(cell_max,length(newcells),
+                        _metric_surface_birth(counters.cell_max,length(newcells),
                                               caller,"cell")
                         for column in hits
                             alive[column]=false
@@ -1086,7 +1134,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                         new_edges=Set{NTuple{2,Int32}}()
                         for child in newcells
                             push!(cells,child);push!(alive,true)
-                            cell_max+=UInt64(1);push!(labels,cell_max)
+                            counters.cell_max+=UInt64(1);push!(labels,counters.cell_max)
                             for child_edge in _metric_surface_edges(child)
                                 key=minmax(child_edge...)
                                 push!(get!(()->Int[],incidence,key),
@@ -1094,7 +1142,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                                 push!(new_edges,key)
                             end
                         end
-                        live_count+=length(newcells)-length(hits)
+                        counters.live+=length(newcells)-length(hits)
                         for new_edge in sort!(collect(new_edges))
                             enqueue(new_edge)
                         end
@@ -1341,16 +1389,16 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                     # Commit. A fan first births its Steiner vertex, then the
                     # placeholder resolves to the new row.
                     _metric_preserves_constraints(cells,cavity,newcells,constraints) || return false
-                    quotient_safe(cavity,newcells;
-                        future=steiner===nothing ? nothing : steiner[1]) || return false
+                    quotient_safe(cavity,newcells,
+                        steiner===nothing ? nothing : steiner[1]) || return false
                     steiner===nothing ||
-                        (_metric_surface_birth(node_max,1,caller,"node"))
-                    _metric_surface_birth(cell_max,length(newcells),
+                        (_metric_surface_birth(counters.node_max,1,caller,"node"))
+                    _metric_surface_birth(counters.cell_max,length(newcells),
                                           caller,"cell")
                     if steiner!==nothing
                         cxyz,cuv=steiner
                         row=Int32(length(coordinates)+1)
-                        next_node=_metric_surface_birth(node_max,1,caller,
+                        next_node=_metric_surface_birth(counters.node_max,1,caller,
                                                       "node")
                         push!(coordinates,cxyz);push!(parameters,cuv)
                         local_sizes===nothing || push!(local_sizes,
@@ -1358,9 +1406,9 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                         positions[cxyz]=row
                         push!(numbers,next_node)
                         push!(owners,(2,Int32(tag)))
-                        push!(node_parameters,collect(cuv))
+                        push!(node_parameters,NodeParameter(cuv[1],cuv[2]))
                         push!(retained,false);push!(birth_rows,row)
-                        push!(node_alive,true);node_max=next_node
+                        push!(node_alive,true);counters.node_max=next_node
                         newcells=NTuple{3,Int32}[
                             (cell[1],cell[2],row) for cell in newcells]
                     end
@@ -1375,7 +1423,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                     new_edges=Set{NTuple{2,Int32}}()
                     for child in newcells
                         push!(cells,child);push!(alive,true)
-                        cell_max+=UInt64(1);push!(labels,cell_max)
+                        counters.cell_max+=UInt64(1);push!(labels,counters.cell_max)
                         for child_edge in _metric_surface_edges(child)
                             key=minmax(child_edge...)
                             push!(get!(()->Int[],incidence,key),length(cells))
@@ -1387,7 +1435,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                         push!(retired,coordinates[vertex])
                         delete!(positions,coordinates[vertex])
                     end
-                    live_count+=length(newcells)-length(cavity)
+                    counters.live+=length(newcells)-length(cavity)
                     for new_edge in sort!(collect(new_edges))
                         enqueue(new_edge)
                     end
@@ -1479,8 +1527,8 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                     (isfinite(area) && area>0) || return false
                     push!(newcells,(prev,vtx,nxtv))
                     _metric_preserves_constraints(cells,starcells,newcells,constraints) || return false
-                    quotient_safe(starcells,newcells) || return false
-                    _metric_surface_birth(cell_max,length(newcells),caller,"cell")
+                    quotient_safe(starcells,newcells,nothing) || return false
+                    _metric_surface_birth(counters.cell_max,length(newcells),caller,"cell")
                     for column in starcells
                         alive[column]=false
                         for old_edge in _metric_surface_edges(cells[column])
@@ -1492,7 +1540,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                     new_edges=Set{NTuple{2,Int32}}()
                     for child in newcells
                         push!(cells,child);push!(alive,true)
-                        cell_max+=UInt64(1);push!(labels,cell_max)
+                        counters.cell_max+=UInt64(1);push!(labels,counters.cell_max)
                         for child_edge in _metric_surface_edges(child)
                             key=minmax(child_edge...)
                             push!(get!(()->Int[],incidence,key),length(cells))
@@ -1501,7 +1549,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                     end
                     node_alive[u]=false;push!(retired,coordinates[u])
                     delete!(positions,coordinates[u])
-                    live_count-=2
+                    counters.live-=2
                     for new_edge in sort!(collect(new_edges));enqueue(new_edge);end
                     return true
                 end
@@ -1552,19 +1600,19 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
             end
             splitpoint,split_uv=found
         end
-        next_node=_metric_surface_birth(node_max,1,caller,"node")
-        next_cell=_metric_surface_birth(cell_max,2length(hits),caller,"cell")
-        row=Int32(length(coordinates)+1)
+        split_node=_metric_surface_birth(counters.node_max,1,caller,"node")
+        split_cell=_metric_surface_birth(counters.cell_max,2length(hits),caller,"cell")
+        split_row=Int32(length(coordinates)+1)
         children=NTuple{3,Int32}[]
         for (first,last,other) in sides
-            push!(children,(first,row,other),(row,last,other))
+            push!(children,(first,split_row,other),(split_row,last,other))
         end
         _metric_preserves_constraints(cells,hits,children,constraints) ||
             throw(ErrorException("$caller: metric split changes an embedded Curve cell"))
-        push!(coordinates,splitpoint);push!(parameters,split_uv);positions[splitpoint]=row
+        push!(coordinates,splitpoint);push!(parameters,split_uv);positions[splitpoint]=split_row
         local_sizes===nothing || push!(local_sizes,(local_sizes[a]+local_sizes[b])/2)
-        push!(numbers,next_node);push!(owners,(2,Int32(tag)));push!(node_parameters,collect(split_uv))
-        push!(retained,false);push!(birth_rows,row);push!(node_alive,true);node_max=next_node
+        push!(numbers,split_node);push!(owners,(2,Int32(tag)));push!(node_parameters,NodeParameter(split_uv[1],split_uv[2]))
+        push!(retained,false);push!(birth_rows,split_row);push!(node_alive,true);counters.node_max=split_node
         for column in hits
             alive[column]=false
             for old_edge in _metric_surface_edges(cells[column])
@@ -1572,16 +1620,16 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                 isempty(incidence[key]) && delete!(incidence,key)
             end
         end
-        new_edges=Set{NTuple{2,Int32}}()
+        split_edges=Set{NTuple{2,Int32}}()
         for child in children
-            push!(cells,child);push!(alive,true);cell_max+=UInt64(1);push!(labels,cell_max)
+            push!(cells,child);push!(alive,true);counters.cell_max+=UInt64(1);push!(labels,counters.cell_max)
             for child_edge in _metric_surface_edges(child)
-                key=minmax(child_edge...);push!(get!(()->Int[],incidence,key),length(cells));push!(new_edges,key)
+                key=minmax(child_edge...);push!(get!(()->Int[],incidence,key),length(cells));push!(split_edges,key)
             end
         end
-        cell_max==next_cell || error("$caller: internal cell birth count mismatch")
-        live_count+=length(hits)
-        for new_edge in sort!(collect(new_edges));enqueue(new_edge);end
+        counters.cell_max==split_cell || error("$caller: internal cell birth count mismatch")
+        counters.live+=length(hits)
+        for split_edge in sort!(collect(split_edges));enqueue(split_edge);end
     end
     # ── Certified coarsening post-pass ───────────────────────────────────
     # Edge bisection can only shorten edges: it cannot reorient connectivity
@@ -1639,7 +1687,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         push!(cells,child);push!(alive,true)
         clock[]+=1
         for vertex in child;changed[vertex]=clock[];end
-        cell_max+=UInt64(1);push!(labels,cell_max)
+        counters.cell_max+=UInt64(1);push!(labels,counters.cell_max)
         for child_edge in _metric_surface_edges(child)
             push!(get!(()->Int[],incidence,minmax(child_edge...)),length(cells))
         end
@@ -1700,13 +1748,13 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
             new_area=sum(child->_metric_uv_area((parameters[row] for row in child)...),children)
             isapprox(old_area,new_area;rtol=1e-9,atol=1024eps(Float64)*old_area) || continue
             _metric_preserves_constraints(cells,star,children,constraints) || continue
-            quotient_safe(star,children) || continue
-            _metric_surface_birth(cell_max,length(children),caller,"cell")
+            quotient_safe(star,children,nothing) || continue
+            _metric_surface_birth(counters.cell_max,length(children),caller,"cell")
             for column in star;drop_cell(column);end
             for child in children;add_cell(child);end
             node_alive[removed]=false
             push!(retired,coordinates[removed]);delete!(positions,coordinates[removed])
-            live_count-=2
+            counters.live-=2
             return true
         end
         return false
@@ -1762,8 +1810,8 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                  _metric_uv_area(parameters[l1],parameters[f1],parameters[o2]);
                  rtol=1e-9,atol=0) ||
             return false
-        quotient_safe(hits,((f1,o2,o1),(o2,l1,o1))) || return false
-        _metric_surface_birth(cell_max,2,caller,"cell")
+        quotient_safe(hits,((f1,o2,o1),(o2,l1,o1)),nothing) || return false
+        _metric_surface_birth(counters.cell_max,2,caller,"cell")
         drop_cell(hits[1]);drop_cell(hits[2])
         add_cell((f1,o2,o1));add_cell((o2,l1,o1))
         return true
@@ -1890,13 +1938,13 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
          isapprox(new_area,star_area;rtol=1e-9,
                   atol=1024eps(Float64)*star_area)) || return false
         _metric_preserves_constraints(cells,star,newcells,constraints) || return false
-        _metric_surface_birth(cell_max,length(newcells),caller,"cell")
+        _metric_surface_birth(counters.cell_max,length(newcells),caller,"cell")
         for column in star;drop_cell(column);end
         for child in newcells;add_cell(child);end
         node_alive[vertex]=false
         push!(retired,coordinates[vertex])
         delete!(positions,coordinates[vertex])
-        live_count-=2
+        counters.live-=2
         return true
     end
     star_tried=fill(-1,length(coordinates))
@@ -1950,9 +1998,9 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         moved || break
     end
     get(ENV,"TESS_METRIC_DEBUG","")!="" && println(stderr,
-        "metric steiner: attempts=$(steiner_stats[1]) commits=$(steiner_stats[2]) fails=$(sort!(collect(steiner_fail))) tris=$live_count nodes=$(count(node_alive))")
+        "metric steiner: attempts=$(steiner_stats[1]) commits=$(steiner_stats[2]) fails=$(sort!(collect(steiner_fail))) tris=$(counters.live) nodes=$(count(node_alive))")
     return (live=findall(alive),live_nodes=findall(node_alive),
-        node_alive=node_alive,node_max=node_max,cell_max=cell_max)
+        node_alive=node_alive,node_max=counters.node_max,cell_max=counters.cell_max)
 end
 
 # ── surface charts ───────────────────────────────────────────────────────────
@@ -2164,7 +2212,8 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
     # duration of the lower-dimensional pass. `m` is the working model; the
     # stored flag is restored afterwards so unrelated surfaces keep their
     # caller's resolution.
-    options=_mesh1d_options_with_inner_field(options,field)
+    options=_mesh1d_options_with_inner_field(options,
+        _metric_grading_field(field,options.lc_factor))
     saved_algorithm=m.meshing.algorithm_2d
     m.meshing.algorithm_2d=local_adaptation ? 1 : 7
     local authority, limit
@@ -2233,11 +2282,11 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
     nnodes(mesh)<=node_limit && ntris(mesh)<=triangle_limit || throw(ArgumentError(
         "$caller: initial lower mesh exceeds max_nodes or max_triangles"))
     validate(mesh).ok || throw(ArgumentError("$caller: initial Surface is invalid"))
-    coordinates=NTuple{3,Float64}[Tuple(mesh.coords[:,row]) for row in axes(mesh.coords,2)]
+    coordinates=NTuple{3,Float64}[_metric_column3(mesh.coords,row) for row in axes(mesh.coords,2)]
     if occ_chart===nothing
         parameters=NTuple{2,Float64}[_gmsh_native_surface_parameters(frame,point) for point in coordinates]
     end
-    cells=NTuple{3,Int32}[Tuple(cell) for cell in eachcol(mesh.tris)]
+    cells=NTuple{3,Int32}[_metric_column3(mesh.tris,column) for column in axes(mesh.tris,2)]
     incidence=_metric_surface_incidence(cells,caller)
     boundary=Set(edge for (edge,hits) in incidence if length(hits)==1)
     original_boundary=Set(minmax(initial.node_tags[edge[1]],initial.node_tags[edge[2]]) for edge in boundary)
@@ -2294,7 +2343,8 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
     for (row,point) in enumerate(coordinates[live_nodes]);output_coordinates[:,row].=point;end
     output=Mesh(output_coordinates;tris=connectivity)
     validate(output).ok || throw(ErrorException("$caller: refined Surface is invalid"))
-    final_incidence=_metric_surface_incidence(NTuple{3,Int32}[Tuple(cell) for cell in eachcol(output.tris)],caller)
+    final_incidence=_metric_surface_incidence(NTuple{3,Int32}[_metric_column3(output.tris,column)
+        for column in axes(output.tris,2)],caller)
     output_boundary=Set((remap[edge[1]],remap[edge[2]]) for edge in boundary)
     Set(edge for (edge,hits) in final_incidence if length(hits)==1)==output_boundary || throw(ErrorException(
         "$caller: refined Surface changes its retained boundary"))
@@ -2309,11 +2359,13 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
         push!(protected,mapped)
     end
     output_score(edge)=metric_edge_length(cert_field,
-        Tuple(output_coordinates[:,edge[1]]),Tuple(output_coordinates[:,edge[2]]);
+        _metric_column3(output_coordinates,edge[1]),_metric_column3(output_coordinates,edge[2]);
         entity=(2,tag))
     all(edge->output_score(edge)<=target,keys(final_incidence)) ||
         throw(ErrorException("$caller: final edge exceeds max_metric_edge"))
-    area(mesh)=sum(triangle_area((Tuple(mesh.coords[:,row]) for row in cell)...) for cell in eachcol(mesh.tris))
+    area(mesh)=sum(triangle_area(_metric_column3(mesh.coords,mesh.tris[1,column]),
+        _metric_column3(mesh.coords,mesh.tris[2,column]),
+        _metric_column3(mesh.coords,mesh.tris[3,column])) for column in axes(mesh.tris,2))
     if occ_chart===nothing
         initial_area=area(mesh);final_area=area(output)
     else
@@ -2463,7 +2515,8 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
             input,options,node_high_water,element_high_water,caller;
             allow_regrade,local_adaptation,occ_chart=chart)
     end
-    options=_mesh1d_options_with_inner_field(options,field)
+    options=_mesh1d_options_with_inner_field(options,
+        _metric_grading_field(field,options.lc_factor))
     saved_algorithm=m.meshing.algorithm_2d
     m.meshing.algorithm_2d=local_adaptation ? 1 : 7
     local authority,limit,unwrapped
@@ -2567,9 +2620,7 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
                  atol=1e-9*max(1.0,abs_a)) || throw(
         ArgumentError("$caller: Mesh.Algorithm=$(local_adaptation ? 1 : 7) on Surface[$tag] requires " *
             "a planar-embedded unwrapped parametric sheet"))
-    state=_metric_surface_refine_core(tag,field,target,node_limit,
-        triangle_limit,caller,_metric_occ_chart(sg,field,tag),
-        (coordinates=coordinates,parameters=parameters,cells=cells,
+    data=(coordinates=coordinates,parameters=parameters,cells=cells,
          incidence=incidence,boundary=boundary,
          local_sizes=local_adaptation ? _meshadapt_vertex_sizes(m,tag,options,
              coordinates,cells,owners) : nothing,
@@ -2577,7 +2628,10 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
              _occ_natural_collapsed_groups(sg,parameters,coordinates) : nothing,
          numbers=numbers,owners=owners,node_parameters=node_parameters,
          retained=retained,birth_rows=Int32.(1:nrows),
-         labels=labels,node_max=next,cell_max=cell_max);local_adaptation)
+         labels=labels,node_max=next,cell_max=cell_max)
+    state=_metric_surface_refine_core(tag,field,target,node_limit,
+        triangle_limit,caller,_metric_occ_chart(sg,field,tag),
+        data;local_adaptation)
     live=state.live;live_nodes=state.live_nodes
     node_max=state.node_max;cell_max=state.cell_max
     _metric_surface_quotient_ok((cells[column] for column in live),coordinates,boundary) ||
@@ -2616,10 +2670,12 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
     end
     out_cells=NTuple{3,Int32}[]
     out_labels=UInt64[]
+    decision=0
     for column in live
         cell=cells[column]
         c=(remap[cell[1]],remap[cell[2]],remap[cell[3]])
         (c[1]==c[2] || c[2]==c[3] || c[3]==c[1]) && continue
+        decision==0 && (decision=column)
         push!(out_cells,c);push!(out_labels,labels[column])
     end
     isempty(out_cells) && throw(ArgumentError(
@@ -2633,19 +2689,20 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
     # Align the patch with the face's geometric normal: the unwrapped uv-CCW
     # winding lifts to either side depending on the parametrization's
     # handedness — the tracked builder's own flip, repeated on the weld.
-    uv_of(k)=parameters[kept[k]]
-    cell=out_cells[1]
-    um=(uv_of(cell[1])[1]+uv_of(cell[2])[1]+uv_of(cell[3])[1])/3
-    vm=(uv_of(cell[1])[2]+uv_of(cell[2])[2]+uv_of(cell[3])[2])/3
-    nn=_brep_surface_normal(sg,um,vm)
-    pa=out_coords[:,cell[1]];pb=out_coords[:,cell[2]];pc=out_coords[:,cell[3]]
-    n3=_b3cross(_b3(pb,pa),_b3(pc,pa))
-    if _b3dot(n3,nn)<0
-        flipped=Matrix{Int32}(undef,3,length(out_cells))
-        flipped[1,:].=getindex.(out_cells,1)
-        flipped[2,:].=getindex.(out_cells,3)
-        flipped[3,:].=getindex.(out_cells,2)
-        out_cells=NTuple{3,Int32}[Tuple(flipped[:,i]) for i in 1:length(out_cells)]
+    # Decide on the sheet cell behind the first welded cell: its three rows
+    # carry one sheet's (u,v). A welded seam or pole node keeps only its
+    # first preimage, so a cell touching one would average parameters from
+    # both sheets (a third of the period away on a full turn) and read the
+    # normal at an unrelated point of the face. The welded rows share the
+    # sheet rows' bitwise world positions.
+    sheet=cells[decision]
+    pa,pb,pc=parameters[sheet[1]],parameters[sheet[2]],parameters[sheet[3]]
+    nn=_brep_surface_normal(sg,(pa[1]+pb[1]+pc[1])/3,(pa[2]+pb[2]+pc[2])/3)
+    a,b,c=coordinates[sheet[1]],coordinates[sheet[2]],coordinates[sheet[3]]
+    if _b3dot(_b3cross(_b3(b,a),_b3(c,a)),nn)<0
+        for i in eachindex(out_cells)
+            cell=out_cells[i];out_cells[i]=(cell[1],cell[3],cell[2])
+        end
     end
     out_tris=Matrix{Int32}(undef,3,length(out_cells))
     for (i,c) in enumerate(out_cells)
@@ -2673,7 +2730,7 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
     output_boundary==Set(key for (key,count) in welded_boundary if count==1) ||
         throw(ErrorException("$caller: refined Surface changes its retained boundary"))
     output_score(edge)=metric_edge_length(field,
-        Tuple(out_coords[:,edge[1]]),Tuple(out_coords[:,edge[2]]);
+        _metric_column3(out_coords,edge[1]),_metric_column3(out_coords,edge[2]);
         entity=(2,tag))
     all(edge->output_score(edge)<=target,keys(final_incidence)) || throw(
         ErrorException("$caller: final edge exceeds max_metric_edge"))
@@ -2689,7 +2746,7 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
         throw(ErrorException("$caller: refinement changes the Surface parameter domain"))
     for row in live_nodes
         retained[row] || continue
-        isequal(Tuple(out_coords[:,remap[row]]),coordinates[row]) || throw(
+        isequal(_metric_column3(out_coords,remap[row]),coordinates[row]) || throw(
             ErrorException("$caller: refinement changes a retained lower vertex"))
     end
     minpre=Vector{Int32}(undef,length(kept))
@@ -2758,7 +2815,8 @@ end
 function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
         triangle_limit,input,options,node_high_water,element_high_water,caller;
         allow_regrade::Bool=true,local_adaptation::Bool=false)
-    options=_mesh1d_options_with_inner_field(options,field)
+    options=_mesh1d_options_with_inner_field(options,
+        _metric_grading_field(field,options.lc_factor))
     saved_algorithm=m.meshing.algorithm_2d
     m.meshing.algorithm_2d=local_adaptation ? 1 : 7
     local authority,limit
@@ -2915,7 +2973,7 @@ function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
         else
             next=_metric_surface_birth(next,1,caller,"node")
             push!(coordinates,lift(uv[1],uv[2]));push!(numbers,next)
-            push!(owners,(2,Int32(tag)));push!(node_parameters,collect(uv))
+            push!(owners,(2,Int32(tag)));push!(node_parameters,NodeParameter(uv[1],uv[2]))
             push!(retained,false)
         end
         push!(parameters,uv)
@@ -2962,15 +3020,16 @@ function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
     initial_uv=sum(cell->_metric_uv_area(
             parameters[cell[1]],parameters[cell[2]],parameters[cell[3]]),cells)
     birth_rows=Int32.(1:T.nreal)
-    state=_metric_surface_refine_core(tag,cert_field,target,node_limit,
-        triangle_limit,caller,_metric_ruled_chart(m,tag,cert_field,caller),
-        (coordinates=coordinates,parameters=parameters,cells=cells,
+    data=(coordinates=coordinates,parameters=parameters,cells=cells,
          incidence=incidence,boundary=boundary,
          local_sizes=local_adaptation ? _meshadapt_vertex_sizes(m,tag,options,
              coordinates,cells,owners) : nothing,
          numbers=numbers,owners=owners,node_parameters=node_parameters,
          retained=retained,birth_rows=birth_rows,
-         labels=labels,node_max=next,cell_max=cell_max);local_adaptation)
+         labels=labels,node_max=next,cell_max=cell_max)
+    state=_metric_surface_refine_core(tag,cert_field,target,node_limit,
+        triangle_limit,caller,_metric_ruled_chart(m,tag,cert_field,caller),
+        data;local_adaptation)
     live=state.live;live_nodes=state.live_nodes;node_alive=state.node_alive
     node_max=state.node_max;cell_max=state.cell_max
     remap=zeros(Int32,length(coordinates))
@@ -3009,14 +3068,14 @@ function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
     validate(output).ok || throw(ErrorException(
         "$caller: refined Surface is invalid"))
     final_incidence=_metric_surface_incidence(
-        NTuple{3,Int32}[Tuple(c) for c in eachcol(output.tris)],caller)
+        NTuple{3,Int32}[_metric_column3(output.tris,column) for column in axes(output.tris,2)],caller)
     output_boundary=Set((remap[edge[1]],remap[edge[2]]) for edge in boundary)
     Set(edge for (edge,hits) in final_incidence if length(hits)==1)==
         output_boundary || throw(ErrorException(
             "$caller: refined Surface changes its retained boundary"))
     output_score(edge)=metric_edge_length(cert_field,
-        Tuple(output_coordinates[:,edge[1]]),
-        Tuple(output_coordinates[:,edge[2]]);entity=(2,tag))
+        _metric_column3(output_coordinates,edge[1]),
+        _metric_column3(output_coordinates,edge[2]);entity=(2,tag))
     all(edge->output_score(edge)<=target,keys(final_incidence)) ||
         throw(ErrorException("$caller: final edge exceeds max_metric_edge"))
     # The conserved quantity on a parametric patch is the (u,v) footprint —
@@ -3031,7 +3090,7 @@ function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
             "$caller: refinement changes the Surface parameter domain"))
     for row in live_nodes
         retained[row] || continue
-        isequal(Tuple(output_coordinates[:,remap[row]]),coordinates[row]) ||
+        isequal(_metric_column3(output_coordinates,remap[row]),coordinates[row]) ||
             throw(ErrorException(
                 "$caller: refinement changes a retained lower vertex"))
     end
@@ -3180,38 +3239,208 @@ end
 
 metric_at(field::_MetricIsotropicSize,x,y,z)=isotropic_metric(field.size(x,y,z))
 
-# Upstream `BGM_MeshMetric` applies `CTX::mesh.aniso_max` after the field's
-# own bound and the `lcFactor` rescale — the same terminal clamp
-# `_model_curve_bgm_metric` applies before it hands the integrand to the
-# boundary grader. Resolving the producer's certificate metric with the
-# identical clamp keeps the strict retained-boundary and interior
-# `metric_edge_length` certificates on the metric the whole pass graded to,
-# instead of a stiffer uncapped tensor the boundary products can never have
-# been generated against.
-struct _MetricAnisoCapped{F<:AbstractAnisoField} <: AbstractAnisoField
-    input::F
-    aniso_max::Float64
+# `BGM_MeshMetric`'s isotropic case, the algorithm-7 scalar metric: the base
+# size — CTX::lc clamped into [lcMin, lcMax]; a Surface has no Point or entity
+# size term — intersected with I/L² of the scalar background field (or the
+# `size_field` argument) and the curvature and callback terms, then the lcFactor
+# rescale. Unlike `BGM_MeshSize` (`_ModelAlgorithmBackgroundSize`), lcMin bounds
+# only that base, so a field size below it is kept. Gmsh 4.15.2, unit square,
+# MathEval 0.02 as background: 5,732 BAMG triangles with and without
+# Mesh.MeshSizeMin=0.05, while Frontal-Delaunay drops to 940.
+struct _MetricBackgroundIsotropic{B}
+    background::B # _ModelAlgorithmBackgroundSize (defined after this file)
 end
-metric_at(field::_MetricAnisoCapped,x,y,z)=
-    metric_aniso_cap(metric_at(field.input,x,y,z),field.aniso_max)
-metric_at(field::_MetricAnisoCapped,x,y,z,entity::Tuple{T,U}) where
+
+function (size::_MetricBackgroundIsotropic)(x,y,z)::Float64
+    background=size.background;options=background.options
+    dimension=background.dimension;tag=background.tag
+    base=_model_algorithm_bounded_size(background,GMSH_MAX_SIZE)
+    options.inner_field===nothing && background.field===nothing &&
+        options.callback===nothing && !(dimension==2 && options.from_curvature>0) &&
+        return base
+    value::Float64=if options.inner_field!==nothing
+        _model_field_value(background.query,options.inner_field,
+            Float64(x),Float64(y),Float64(z),dimension,tag)
+    elseif background.field!==nothing
+        size_at(background.field,x,y,z,(dimension,tag))
+    else
+        GMSH_MAX_SIZE
+    end
+    if dimension==2 && options.from_curvature>0
+        parameters=model_parametrization(background.model,2,tag,[x,y,z])
+        curvature=only(model_curvature(background.model,2,tag,parameters))
+        curvature>0 && (value=min(value,2π/curvature/options.from_curvature))
+    end
+    options.callback===nothing || (value=_model_algorithm_callback(
+        options.callback,dimension,tag,x,y,z,value,background.caller))
+    if !(value>0)
+        _model_mesh_error(options,
+            "Wrong mesh element size lc = $value on entity ($dimension,$tag)")
+        return base
+    end
+    return min(value*options.lc_factor,base)
+end
+
+# The 1-D graders (`_model_curve_bgm`, `_model_curve_bgm_metric`) and
+# BGM_MeshSize end with the lcFactor rescale of the background field they read,
+# while the producer's resolved field already carries that factor. Handing them
+# the resolved field graded its Curves at lcFactor² (unit square, h=0.2 tensor,
+# Mesh.MeshSizeFactor=0.5: 84 boundary edges instead of about 40), so they get
+# it with the factor divided out: metric times lcFactor².
+struct _MetricUnfactored{F<:AbstractAnisoField} <: AbstractAnisoField
+    input::F
+    factor::Float64
+end
+metric_at(field::_MetricUnfactored,x,y,z)=
+    _metric_scale(metric_at(field.input,x,y,z),field.factor)
+metric_at(field::_MetricUnfactored,x,y,z,entity::Tuple{T,U}) where
         {T<:Integer,U<:Integer}=
-    metric_aniso_cap(metric_at(field.input,x,y,z,entity),field.aniso_max)
-field_value(field::_MetricAnisoCapped,x,y,z)=
+    _metric_scale(metric_at(field.input,x,y,z,entity),field.factor)
+field_value(field::_MetricUnfactored,x,y,z)=
     metric_size(metric_at(field,x,y,z))
-field_value(field::_MetricAnisoCapped,x,y,z,entity::Tuple{T,U}) where
+field_value(field::_MetricUnfactored,x,y,z,entity::Tuple{T,U}) where
         {T<:Integer,U<:Integer}=
     metric_size(metric_at(field,x,y,z,entity))
 
-# Resolve the producer's metric field the way `_ModelAlgorithmBackgroundSize`
-# resolves its scalar: `options.inner_field` is the raw selected background
-# and shadows the `size_field` argument. A tensor selection gets the global
-# size policy applied per direction — the cap at CTX::lc, the [lcMin, lcMax]
-# clamp and lcFactor act on each directional size exactly as they act on the
-# scalar value — while a scalar or absent selection takes the isotropic
-# context metric. A `size_field` tensor arriving without `inner_field` (a
-# direct Model call) is wrapped by the same policy rather than used raw,
-# matching how a scalar `size_field` is treated.
+_metric_grading_field(field,lc_factor::Float64)=
+    isfinite(lc_factor) && lc_factor>0 && lc_factor!=1 ?
+        _MetricUnfactored(field,lc_factor*lc_factor) : field
+
+# `Mesh.AnisoMax` for `Mesh.Algorithm=7`. It is no `BGM_MeshMetric` term:
+# meshGFaceBamg hands it to BAMG (args[16]), whose `BoundAnisotropy` runs
+# `BoundAniso2(1/anisoMax²)` on each vertex's 2x2 face metric and raises the
+# smaller eigenvalue to λmax/anisoMax², refining the coarse direction until
+# hmax/hmin <= anisoMax (anisoMax below 1 acts as 1). The bound acts here on
+# the restriction R = T'MT to an orthonormal tangent frame T — on a plane that
+# is BAMG's own metric, a Plane's parametrization being orthonormal — and the
+# rank-one update M + δww' along the coarse in-plane eigenvector w gives every
+# in-plane chord the bounded metric length (it depends on the plane only, not
+# on the basis). Gmsh 4.15.2, unit square with h=(0.02,0.2): 552 triangles,
+# 1408 with Mesh.AnisoMax=4. BAMG keeps the boundary Lines as required edges
+# and leaves stretched cells along them (50/5 Lines per side either way);
+# here every retained boundary cell must satisfy the face metric, so the
+# Lines of the face's coarse direction are graded under the bounded metric
+# too. `tangent(x,y,z)` returns T.
+struct _MetricTangentAnisoBound{F<:AbstractAnisoField,T} <: AbstractAnisoField
+    input::F
+    tangent::T
+    coefficient::Float64
+end
+
+_metric_aniso_bound_active(aniso_max::Float64)=!isnan(aniso_max) && aniso_max<1e33
+
+function _metric_tangent_aniso_bound(field,tangent,aniso_max::Float64)
+    _metric_aniso_bound_active(aniso_max) || return field
+    return _MetricTangentAnisoBound(field,tangent,inv(max(aniso_max,1.0))^2)
+end
+
+# An orthonormal tangent frame of the plane normal to `normal`.
+function _metric_tangent_frame(normal)
+    n=_b3unit((Float64(normal[1]),Float64(normal[2]),Float64(normal[3])))
+    reference=abs(n[1])<=abs(n[2]) && abs(n[1])<=abs(n[3]) ? (1.0,0.0,0.0) :
+        abs(n[2])<=abs(n[3]) ? (0.0,1.0,0.0) : (0.0,0.0,1.0)
+    first=_b3unit(_b3cross(n,reference))
+    return first,_b3cross(n,first)
+end
+
+@inline _metric_quadratic(m,a,b)=
+    m.m11*a[1]*b[1]+m.m22*a[2]*b[2]+m.m33*a[3]*b[3]+
+    m.m12*(a[1]*b[2]+a[2]*b[1])+m.m13*(a[1]*b[3]+a[3]*b[1])+
+    m.m23*(a[2]*b[3]+a[3]*b[2])
+
+function _metric_bound_tangent(m::Metric3,frame,coefficient::Float64)
+    frame===nothing && return m
+    t1,t2=frame
+    a=_metric_quadratic(m,t1,t1);b=_metric_quadratic(m,t1,t2)
+    c=_metric_quadratic(m,t2,t2)
+    (isfinite(a) && isfinite(b) && isfinite(c)) || return m
+    largest=(a+c)/2+hypot((a-c)/2,b)
+    largest>0 || return m
+    # The determinant over the larger root keeps the smaller one accurate
+    # when the restriction is strongly anisotropic.
+    smallest=max((a*c-b*b)/largest,0.0)
+    increment=largest*coefficient-smallest
+    increment>0 || return m
+    # Eigenvector of the smaller root: the better conditioned of the two
+    # rows of R - λI.
+    v=if b==0
+        a<=c ? (1.0,0.0) : (0.0,1.0)
+    else
+        first=(b,smallest-a);second=(smallest-c,b)
+        hypot(first...)>=hypot(second...) ? first : second
+    end
+    scale=hypot(v...)
+    w=_b3unit(((v[1]*t1[1]+v[2]*t2[1])/scale,(v[1]*t1[2]+v[2]*t2[2])/scale,
+               (v[1]*t1[3]+v[2]*t2[3])/scale))
+    return Metric3(m.m11+increment*w[1]*w[1],m.m22+increment*w[2]*w[2],
+        m.m33+increment*w[3]*w[3],m.m12+increment*w[1]*w[2],
+        m.m13+increment*w[1]*w[3],m.m23+increment*w[2]*w[3])
+end
+
+metric_at(field::_MetricTangentAnisoBound,x,y,z)=
+    _metric_bound_tangent(metric_at(field.input,x,y,z),
+        field.tangent(x,y,z),field.coefficient)
+metric_at(field::_MetricTangentAnisoBound,x,y,z,entity::Tuple{T,U}) where
+        {T<:Integer,U<:Integer}=
+    _metric_bound_tangent(metric_at(field.input,x,y,z,entity),
+        field.tangent(x,y,z),field.coefficient)
+field_value(field::_MetricTangentAnisoBound,x,y,z)=
+    metric_size(metric_at(field,x,y,z))
+field_value(field::_MetricTangentAnisoBound,x,y,z,entity::Tuple{T,U}) where
+        {T<:Integer,U<:Integer}=
+    metric_size(metric_at(field,x,y,z,entity))
+
+# Tangent frames for the bound: a plane's constant parametrization basis, or,
+# on a curved chart, the plane normal to the surface at the closest point —
+# the certificates also sample chord midpoints, which leave the surface.
+struct _MetricPlaneTangent
+    frame::NTuple{2,NTuple{3,Float64}}
+end
+(tangent::_MetricPlaneTangent)(x,y,z)=tangent.frame
+struct _MetricOCCTangent{G}
+    geometry::G
+    caller::String
+end
+# A point without a closest surface point (a chord midpoint on a cylinder's
+# axis, of a Curve meshed with one cell) has no tangent plane; its sample keeps
+# the input metric, the looser one, since the bound only raises it.
+function (tangent::_MetricOCCTangent)(x,y,z)
+    point=(Float64(x),Float64(y),Float64(z))
+    uv=_occ_surface_project(tangent.geometry,point)
+    uv===nothing && return nothing
+    return _metric_tangent_frame(_brep_surface_normal(tangent.geometry,
+        Float64(uv[1]),Float64(uv[2])))
+end
+struct _MetricModelTangent
+    model::GeoModel
+    tag::Int
+end
+function (tangent::_MetricModelTangent)(x,y,z)
+    m=tangent.model;tag=tangent.tag
+    return _metric_tangent_frame(model_normal(m,tag,
+        model_parametrization(m,2,tag,[Float64(x),Float64(y),Float64(z)])))
+end
+
+function _metric_surface_tangent(m::GeoModel,tag::Int,options,caller::AbstractString)
+    geometry=get(m.surface_geometry,tag,nothing)
+    if geometry!==nothing && hasproperty(geometry,:occ)
+        geometry.occ===:plane && return _MetricPlaneTangent(_metric_tangent_frame(geometry.axis))
+        return _MetricOCCTangent(geometry,String(caller))
+    end
+    _surface_type(m,tag)===:plane && return _MetricPlaneTangent(_metric_tangent_frame(
+        _gmsh_native_surface_frame(m,tag,options,caller).normal))
+    return _MetricModelTangent(m,tag)
+end
+
+# Resolve the producer's metric field the way `BGM_MeshMetric` resolves the
+# metric BAMG reads: `options.inner_field` is the raw selected background and
+# shadows the `size_field` argument. The isotropic base — CTX::lc clamped into
+# [lcMin, lcMax] — is intersected with a tensor selection's metric, so it caps
+# every directional size while a size below lcMin is kept (only the base is
+# clamped), and lcFactor rescales the result; a scalar or absent selection
+# takes the same policy's isotropic metric. A `size_field` tensor arriving
+# without `inner_field` (a direct Model call) is wrapped by the same policy
+# rather than used raw, matching how a scalar `size_field` is treated.
 function _metric_surface_algorithm_field(m::GeoModel,tag::Int,options,
         size_field,caller::AbstractString)
     raw=options.inner_field===nothing ? size_field : options.inner_field
@@ -3220,12 +3449,13 @@ function _metric_surface_algorithm_field(m::GeoModel,tag::Int,options,
         lc_max=isnan(options.lc_max) ? GMSH_MAX_SIZE : options.lc_max
         lo=min(lc_min,lc_max)
         hi=max(lo,min(lc_max,options.ctx_lc))
-        return _MetricAnisoCapped(
-            BoundedSize(raw;size_min=lo,size_max=hi,factor=options.lc_factor),
-            options.aniso_max)
+        bounded=BoundedSize(raw;size_max=hi,factor=options.lc_factor)
+        _metric_aniso_bound_active(options.aniso_max) || return bounded
+        return _metric_tangent_aniso_bound(bounded,
+            _metric_surface_tangent(m,tag,options,caller),options.aniso_max)
     end
-    return _MetricIsotropicSize(
-        _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller))
+    return _MetricIsotropicSize(_MetricBackgroundIsotropic(
+        _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller)))
 end
 
 # The working model is meshed in place: the producer's lazy boundary grading

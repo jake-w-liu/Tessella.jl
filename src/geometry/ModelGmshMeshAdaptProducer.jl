@@ -133,8 +133,15 @@ function _gmsh_native_meshadapt_surface(m::GeoModel,tag::Int,options,input,
     births_start=element_high_water+UInt64(temporary)
     births=UInt64[births_start+UInt64(k) for k in 1:length(cells)]
     mesh=Mesh(matrix;tris=triangles)
-    get(m.meshing.reverse,(2,tag),false) &&
-        (mesh=_reversed_surface_mesh(mesh,caller,tag))
+    # orientMeshGFace applies the Reverse constraint after Mesh3D: record it,
+    # as the other native producers do, so a Volume meshed in the same
+    # generate() sees the cells as the mesher left them. The caller's
+    # `_gmsh_native_builtin_plane_orientation` records the normal's flip.
+    _model_clear_orientation_flip!(m,tag)
+    if get(m.meshing.reverse,(2,tag),false)
+        mesh=_reversed_surface_mesh(mesh,caller,tag)
+        _model_record_orientation_flip!(m,tag)
+    end
     diagnostic=validate(mesh)
     diagnostic.ok || throw(ErrorException(
         "$caller: invalid MeshAdapt Surface[$tag] — "*join(diagnostic.messages,"; ")))

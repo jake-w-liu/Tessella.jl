@@ -50,4 +50,37 @@ Transfinite Volume{1}={1,2,3,4,5,6,7,8};
     @test_throws ArgumentError _mesh(replace(_BOX,"LC"=>"0.4","N"=>"3"),3)
 end
 
+# A transfinite Plane Surface whose fourth corner sits 0.01 off the plane of
+# the other three interpolates its interior on the declared mean plane, here
+# z=0 (`computeMeanPlane`'s on-curve samples). Whether a sample triple spans
+# that plane was bounded by 1e-9 times the squared coordinate magnitude, so
+# the same square moved to x=1e5 found no plane and threw "Point[2] is not
+# coplanar with Surface[1]". Gmsh 4.15.2 bounds the cross product by
+# sqrt(Geometry.Tolerance)*lc and meshes every position alike: 25 nodes,
+# 32 triangles, the 9 interior nodes at z=0.
+@testset "transfinite Plane Surface mean plane does not depend on position" begin
+    for x0 in (0,100000,-3e6)
+        source="""x0=$x0;
+            Point(1)={x0,0,0};Point(2)={x0+1,0,0};Point(3)={x0+1,1,0};Point(4)={x0,1,0.01};
+            Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};
+            Curve Loop(1)={1,2,3,4};Plane Surface(1)={1};
+            Transfinite Curve{:}=5;Transfinite Surface{1};"""
+        @test _mesh(source,2)==(25,[(2,32)])
+        _A.initialize()
+        try
+            mktempdir() do directory
+                path=joinpath(directory,"offset.geo")
+                write(path,source)
+                _A.open(path)
+                _A.mesh.generate(2)
+                tags,xyz,_=_A.mesh.get_nodes(2,1,false,false)
+                @test length(tags)==9
+                @test all(i->abs(xyz[3i])<=1e-12,eachindex(tags))
+            end
+        finally
+            _A.finalize()
+        end
+    end
+end
+
 end

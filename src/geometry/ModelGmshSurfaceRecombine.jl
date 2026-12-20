@@ -935,10 +935,17 @@ function _native_recombine_export(product,state,tag,caller;
         vcat(state.triangle_tags,state.quad_tags),state.high_water)
 end
 
+# The recombined product and its rows' world positions. The positions are the
+# state's own, not a lift of the exported UV: a rejected diamond collapse
+# restores both endpoints' MVertex xyz but writes the second endpoint's v into
+# the first one's parameter (meshGFaceOptimize.cpp), so with no relocation pass
+# after it (Mesh.Smoothing=0 or Mesh.RecombineNodeRepositioning=0) Gmsh 4.15.2
+# keeps the node where it was and only its parameter moves.
 function _gmsh_native_surface_recombine(m,tag,product,world,protected,frame,caller)
     state=_native_recombine_state(product,world,frame,caller)
     _native_recombine_process!(state,m,tag,protected)
-    return _native_recombine_export(product,state,tag,caller)
+    return _native_recombine_export(product,state,tag,caller),
+        state.world[:,findall(state.alive)]
 end
 
 # A welded OCC seam has two UV representatives, and the collapsed row of a

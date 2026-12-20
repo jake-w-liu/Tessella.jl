@@ -14,8 +14,7 @@
 
 import ..SizeField: field_value, metric_at
 using ..SizeField: AbstractAnisoField, Metric3, isotropic_metric,
-                   size_at, _gmsh_metric_intersection, _metric_scale,
-                   metric_aniso_cap
+                   size_at, _gmsh_metric_intersection, _metric_scale
 
 # Mesh-time option bundle — values mirrored from the `.geo`/API option store
 # each time a model mesh runs, mirroring upstream's global `CTX::mesh` reads.
@@ -801,7 +800,9 @@ function _model_vertex_bgm_metric(m::GeoModel,point::Int,xyz,
     factor=options.lc_factor
     (factor!=0 && factor!=1) &&
         (metric=_metric_scale(metric,inv(factor*factor)))
-    metric=metric_aniso_cap(metric,options.aniso_max)
+    # `Mesh.AnisoMax` is no BGM_MeshMetric term: only BAMG bounds a face's
+    # metric with it (`_MetricTangentAnisoBound`). Gmsh 4.15.2 keeps the
+    # 50/5/50/5 Lines of a 0.02 x 0.2 tensor square under AnisoMax=4.
     return metric
 end
 
@@ -853,7 +854,6 @@ function _model_curve_bgm_metric(m::GeoModel,curve::Integer,u::Float64,xyz,
     factor=options.lc_factor
     (factor!=0 && factor!=1) &&
         (metric=_metric_scale(metric,inv(factor*factor)))
-    metric=metric_aniso_cap(metric,options.aniso_max)
     return metric
 end
 
@@ -1203,6 +1203,9 @@ function _model_curve_grade_params_general(m::GeoModel,curve::Integer,t0::Float6
     # persists — the same tightening the standalone producer applies, moved
     # upstream of emission where regrading is still legal.
     cert_fields=_model_curve_certificate_fields(m,curve,options,caller)
+    # Mesh.AnisoMax: grade under the bounded face metrics themselves.
+    seeded=_model_curve_bounded_grading(cert_fields,options.lc_factor)
+    seeded===nothing || (inner=seeded)
     # A `_MetricScaledAniso` inner_field is the standalone producer's own
     # regrade in flight — it owns the tightening, and measuring the emitted
     # parameters against a cert built from the scaled field would scale the
@@ -1231,7 +1234,7 @@ function _model_curve_grade_params_general(m::GeoModel,curve::Integer,t0::Float6
     # `Integration` precision upstream is `lcIntegrationPrecision * lc`.
     precision=options.integration_precision*options.ctx_lc
     size_context=_model_curve_size_context(m,curve)
-    runopts=options
+    runopts=seeded===nothing ? options : _mesh1d_options_with_inner_field(options,seeded)
     scale=1.0
     local parameters
     for _attempt in 1:8
@@ -1290,7 +1293,7 @@ function _model_curve_grade_params_general(m::GeoModel,curve::Integer,t0::Float6
         worst<=1.0 && return parameters
         scale*=max(worst*worst,1.05)
         runopts=_mesh1d_options_with_inner_field(options,
-            _model_curve_tightened_grading(inner,cert_fields,scale))
+            _model_curve_tightened_grading(inner,cert_fields,scale,options.lc_factor))
     end
     return parameters
 end

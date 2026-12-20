@@ -624,20 +624,99 @@ function _gmsh_native_surface_source(m::GeoModel,tag::Int,input,frame,caller;
     return source
 end
 
+# The source vertices bucketed on a uniform grid over their (u,v) box, about
+# one vertex per cell and the cells as square as the box allows. A vertex on
+# a segment lies in the segment's bounding box, hence in a cell that box
+# covers: the cell of a coordinate is monotone in it. Testing every vertex
+# against every segment made the two scans below quadratic in the boundary
+# (a 200 x 1 rectangle at MeshSizeMax=0.01 has 40,200 source rows).
+struct _GmshSourceGrid
+    xmin::Float64
+    ymin::Float64
+    sx::Float64
+    sy::Float64
+    nx::Int
+    ny::Int
+    offsets::Vector{Int}
+    items::Vector{Int}
+end
+
+@inline _gmsh_source_axis(value,low,scale,count)=
+    1+Int(clamp(floor((value-low)*scale),0.0,Float64(count-1)))
+@inline _gmsh_source_cell(grid::_GmshSourceGrid,x,y)=
+    _gmsh_source_axis(x,grid.xmin,grid.sx,grid.nx)+
+    grid.nx*(_gmsh_source_axis(y,grid.ymin,grid.sy,grid.ny)-1)
+
+function _gmsh_source_grid(x::Vector{Float64},y::Vector{Float64})
+    n=length(x)
+    n==0 && return _GmshSourceGrid(0.0,0.0,0.0,0.0,1,1,[1,1],Int[])
+    xmin,xmax=extrema(x);ymin,ymax=extrema(y)
+    wx=xmax-xmin;wy=ymax-ymin
+    nx,ny=if wx>0 && wy>0
+        aspect=sqrt(n*wx/wy)
+        clamp(round(Int,aspect),1,n),clamp(round(Int,n/aspect),1,n)
+    else
+        wx>0 ? (n,1) : wy>0 ? (1,n) : (1,1)
+    end
+    sx=wx>0 ? nx/wx : 0.0;sy=wy>0 ? ny/wy : 0.0
+    grid=_GmshSourceGrid(xmin,ymin,sx,sy,nx,ny,zeros(Int,nx*ny+1),Vector{Int}(undef,n))
+    offsets=grid.offsets
+    for v in 1:n
+        offsets[_gmsh_source_cell(grid,x[v],y[v])+1]+=1
+    end
+    offsets[1]=1
+    for cell in 1:nx*ny
+        offsets[cell+1]+=offsets[cell]
+    end
+    fill=copy(offsets)
+    for v in 1:n
+        cell=_gmsh_source_cell(grid,x[v],y[v])
+        grid.items[fill[cell]]=v;fill[cell]+=1
+    end
+    return grid
+end
+
+# The grid cell range covering a box: x range, then y range.
+@inline _gmsh_source_cells(grid::_GmshSourceGrid,lo_x,hi_x,lo_y,hi_y)=(
+    _gmsh_source_axis(lo_x,grid.xmin,grid.sx,grid.nx):_gmsh_source_axis(hi_x,grid.xmin,grid.sx,grid.nx),
+    _gmsh_source_axis(lo_y,grid.ymin,grid.sy,grid.ny):_gmsh_source_axis(hi_y,grid.ymin,grid.sy,grid.ny))
+
+# A source this small is scanned row by row: that scan allocates nothing.
+const _GMSH_SOURCE_GRID_ROWS=128
+_gmsh_source_grid_for(source)=length(source.x)<=_GMSH_SOURCE_GRID_ROWS ? nothing :
+    _gmsh_source_grid(source.x,source.y)
+
+# Whether source row `v` lies exactly on the segment a-b it does not end.
+@inline function _gmsh_source_on_segment(source,v,a,b,ax,ay,bx,by,lo_x,hi_x,lo_y,hi_y,scratch)
+    (v==a || v==b) && return false
+    vx,vy=source.x[v],source.y[v]
+    (lo_x<=vx<=hi_x && lo_y<=vy<=hi_y) || return false
+    return Mesh2D._gmsh_orient2_value((ax,ay),(bx,by),(vx,vy),scratch)==0.0
+end
+
 # Whether any source vertex lies exactly on a segment it does not end: the
 # test `_gmsh_native_surface_split_constraints!` applies per segment.
-function _gmsh_native_surface_split_needed(source::_ModelSurfaceSource,scratch)
+function _gmsh_native_surface_split_needed(source::_ModelSurfaceSource,scratch,
+                                           grid=_gmsh_source_grid_for(source))
     for (a,b,_) in source.segments
         ax,ay=source.x[a],source.y[a]
         bx,by=source.x[b],source.y[b]
         (bx-ax!=0.0 || by-ay!=0.0) || continue
         lo_x,hi_x=minmax(ax,bx);lo_y,hi_y=minmax(ay,by)
-        for v in eachindex(source.x)
-            (v==a || v==b) && continue
-            vx,vy=source.x[v],source.y[v]
-            (lo_x<=vx<=hi_x && lo_y<=vy<=hi_y) || continue
-            Mesh2D._gmsh_orient2_value((ax,ay),(bx,by),(vx,vy),scratch)==0.0 &&
-                return true
+        if grid===nothing
+            for v in eachindex(source.x)
+                _gmsh_source_on_segment(source,v,a,b,ax,ay,bx,by,lo_x,hi_x,lo_y,hi_y,
+                    scratch) && return true
+            end
+        else
+            xs,ys=_gmsh_source_cells(grid,lo_x,hi_x,lo_y,hi_y)
+            for cy in ys,cx in xs
+                cell=cx+grid.nx*(cy-1)
+                for slot in grid.offsets[cell]:grid.offsets[cell+1]-1
+                    _gmsh_source_on_segment(source,grid.items[slot],a,b,ax,ay,bx,by,
+                        lo_x,hi_x,lo_y,hi_y,scratch) && return true
+                end
+            end
         end
     end
     return false
@@ -650,9 +729,10 @@ end
 # boundary/internal classification.
 function _gmsh_native_surface_split_constraints!(source::_ModelSurfaceSource)
     scratch=Mesh2D._GmshOrientScratch()
+    grid=_gmsh_source_grid_for(source)
     # No source vertex on any segment is the ordinary case, and then every
     # chain below is the segment itself: nothing to rewrite.
-    _gmsh_native_surface_split_needed(source,scratch) || return nothing
+    _gmsh_native_surface_split_needed(source,scratch,grid) || return nothing
     chains=Dict{Tuple{Int,Int},Vector{Int}}()
     for (a,b,_) in source.segments
         haskey(chains,(a,b)) && continue
@@ -663,15 +743,23 @@ function _gmsh_native_surface_split_constraints!(source::_ModelSurfaceSource)
         if dx!=0.0 || dy!=0.0
             lo_x,hi_x=minmax(ax,bx);lo_y,hi_y=minmax(ay,by)
             denom=dx*dx+dy*dy
-            for v in eachindex(source.x)
-                (v==a || v==b) && continue
-                vx,vy=source.x[v],source.y[v]
-                (lo_x<=vx<=hi_x && lo_y<=vy<=hi_y) || continue
-                Mesh2D._gmsh_orient2_value((ax,ay),(bx,by),(vx,vy),scratch)==
-                    0.0 || continue
-                push!(hits,(((vx-ax)*dx+(vy-ay)*dy)/denom,v))
+            hit!(v)=_gmsh_source_on_segment(source,v,a,b,ax,ay,bx,by,lo_x,hi_x,
+                lo_y,hi_y,scratch) &&
+                push!(hits,(((source.x[v]-ax)*dx+(source.y[v]-ay)*dy)/denom,v))
+            if grid===nothing
+                foreach(hit!,eachindex(source.x))
+            else
+                xs,ys=_gmsh_source_cells(grid,lo_x,hi_x,lo_y,hi_y)
+                for cy in ys,cx in xs
+                    cell=cx+grid.nx*(cy-1)
+                    for slot in grid.offsets[cell]:grid.offsets[cell+1]-1
+                        hit!(grid.items[slot])
+                    end
+                end
             end
-            sort!(hits;by=first,alg=Base.Sort.MergeSort)
+            # The order of the former scan over every row: by position along
+            # the segment, then by row.
+            sort!(hits)
         end
         chain=Int[a]
         last_x,last_y=ax,ay
@@ -1193,6 +1281,25 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
         product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,frame,caller)
         mesh=product.mesh
     end
+    # Initial PolyMesh storage is CCW in UV; meshGenerator's recovered
+    # MTriangles are CW, and those are the cells `recombineIntoQuads` pairs:
+    # the first endpoint of each shared edge and so every quad's corner order
+    # follow their winding (unit square, Transfinite 4, Mesh.Algorithm=3,
+    # simple recombination: Gmsh 4.15.2 forms the quad (10,12,6,8) and splits
+    # its rejected pairs into (5,6,12),(12,1,5),...). Pair the CW cells.
+    pair_reversed=trace===nothing && _allow_recombine &&
+        _model_surface_recombined(m,tag) && quad_input===nothing &&
+        m.meshing.recombine_algo in (0,1)
+    if pair_reversed
+        mesh=_reversed_surface_mesh(mesh,caller,tag)
+        product=_ModelSurfaceProduction(mesh,product.node_tags,
+            product.node_owners,product.node_parameters,product.retained_nodes,
+            product.node_high_water,product.element_tags,product.element_high_water,
+            product.birth_rows)
+    end
+    # Whether the published coordinates are `physical` rather than a lift of
+    # each row's UV.
+    world_rows=quad_input!==nothing && quad_input.admitted
     if _allow_recombine && _model_surface_recombined(m,tag)
         recombine_algorithm=m.meshing.recombine_algo
         recombine_algorithm in (0,1,2,3,4) || throw(ArgumentError(
@@ -1201,11 +1308,13 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
         if recombine_algorithm==4
             product,physical=_gmsh_native_surface_bipartite(m,tag,product,physical,caller)
         elseif quad_input===nothing
-            product=_gmsh_native_surface_recombine(m,tag,product,physical,protected,frame,caller)
             # Recombination deletes and relocates rows (two-quad and diamond
-            # removal, RelocateVertices): the orientation and a periodic
-            # master's constructor below read the recombined product's rows.
-            physical=_gmsh_native_surface_world_rows(product,source,frame)
+            # removal, RelocateVertices): the orientation, a periodic master's
+            # constructor and the published coordinates below read the
+            # recombined rows' own world positions.
+            product,physical=_gmsh_native_surface_recombine(m,tag,product,physical,
+                protected,frame,caller)
+            world_rows=true
         elseif quad_input.admitted
             product,physical=_gmsh_native_surface_fullquad(m,tag,product,physical,protected,
                 frame,quad_input,caller;reverse_initial=trace===nothing)
@@ -1218,7 +1327,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
     # are CW. OCC subsequently orients these cells against its CAD normal in
     # world coordinates, while the built-in mean Plane basis is opposite its
     # declared normal.
-    trace===nothing && !(quad_input!==nothing && quad_input.admitted) &&
+    trace===nothing && !(quad_input!==nothing && quad_input.admitted) && !pair_reversed &&
         (mesh=_reversed_surface_mesh(mesh,caller,tag))
     constructor_mesh=if any(pair->first(pair)[1]==2 &&
             abs(Int(last(pair).master_entity))==tag,m.periodic)
@@ -1255,7 +1364,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
     for row in axes(mesh.coords,2)
         original=get(source.positions,product.node_tags[row],0)
         mesh.coords[:,row].=original>0 ? source.world[original] :
-            quad_input!==nothing && quad_input.admitted ? physical[:,row] :
+            world_rows ? physical[:,row] :
             _surface_metric_lift(frame,mesh.coords[1,row],mesh.coords[2,row])
     end
     diagnostic=_model_validate_surface(m,tag,mesh,product.node_owners)

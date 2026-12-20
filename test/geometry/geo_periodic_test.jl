@@ -1408,4 +1408,381 @@ end
     @test size(plain)==size(reversed)
     @test reversed==plain[[1,3,2],:]
 end
+
+# Fills a periodic parameter list one candidate at a time, as
+# `_synchronize_periodic_parameters!` merges synced curve parameters.
+function _periodic_parameter_fill!(values,n;tolerance=1e-12,bounds=(0.0,1.0))
+    for k in 1:n
+        Tessella.Model._insert_periodic_parameter!(
+            values,mod(k*0.6180339887498949,1.0),tolerance,bounds)
+    end
+    return values
+end
+
+# `_synchronize_periodic_parameters!` merges every synced parameter through
+# `_insert_periodic_parameter!`; a linear duplicate scan plus a full re-sort
+# per insertion made 20000 parameters cost 2.9 s and 1.7 GB. The list stays
+# sorted, so the candidate's slot and its two neighbours decide.
+@testset "periodic parameter merge inserts into the sorted list" begin
+    insert=Tessella.Model._insert_periodic_parameter!
+    function reference!(values,value,tolerance,bounds)
+        candidate=clamp(value,bounds[1],bounds[2])
+        any(existing->abs(existing-candidate)<=tolerance,values) && return false
+        push!(values,candidate);sort!(values)
+        return true
+    end
+    for (tolerance,bounds) in ((0.0,(0.0,1.0)),(1e-9,(0.0,1.0)),
+                               (0.01,(-2.0,3.5)),(0.3,(0.0,1.0)))
+        fast=Float64[];slow=Float64[]
+        for k in 1:400
+            value=bounds[1]-0.25+mod(k*0.6180339887498949,1.0)*
+                (bounds[2]-bounds[1]+0.5)
+            if k%7==0 && !isempty(slow)
+                value=slow[1+k%length(slow)]+(k%2==0 ? 0.4 : -0.6)*tolerance
+            end
+            k%11==0 && (value=-0.0)
+            @test insert(fast,value,tolerance,bounds)==
+                reference!(slow,value,tolerance,bounds)
+        end
+        @test isequal(fast,slow)
+        @test issorted(fast)
+    end
+    _periodic_parameter_fill!(Float64[],10)
+    bytes=@allocated _periodic_parameter_fill!(Float64[],5000)
+    @test length(_periodic_parameter_fill!(Float64[],5000))==5000
+    @test bytes<2^20
+end
+
+# A closed boundary curve's discretization ends on an interior node — its
+# chain wraps back to the curve's single Point. The merged projection took
+# that last entry as the curve's end Point, so the dim-0 link of a periodic
+# disk paired two interior curve nodes. Gmsh 4.15.2 links Point 5 at (4,0,0)
+# to Point 1 at (1,0,0).
+@testset "merged projection links the Point of a closed periodic curve" begin
+    built=_execute_geo_source("""
+        Point(1)={1,0,0,0.3}; Point(2)={0,1,0,0.3}; Point(3)={-1,0,0,0.3}; Point(4)={0,-1,0,0.3};
+        Spline(1)={1,2,3,4,1}; Curve Loop(1)={1}; Plane Surface(1)={1};
+        Point(5)={4,0,0,0.3}; Point(6)={3,1,0,0.3}; Point(7)={2,0,0,0.3}; Point(8)={3,-1,0,0.3};
+        Spline(2)={5,6,7,8,5}; Curve Loop(2)={2}; Plane Surface(2)={2};
+        Periodic Surface {2} = {1} Translate {3,0,0};
+        """)
+    m=built.model
+    mixed=model_to_mixed(m,[(t,mesh_model_surface(m,t)) for t in (1,2)])
+    points=[link for link in mixed.periodic_links if link.dim==0]
+    @test [(Int(l.slave_entity),Int(l.master_entity)) for l in points]==[(5,1)]
+    link=only(points)
+    slave=Int(only(link.slave_nodes));master=Int(only(link.master_nodes))
+    @test mixed.coords[:,slave]==[4.0,0.0,0.0]
+    @test mixed.coords[:,master]==[1.0,0.0,0.0]
+    @test mixed.entity_data.node_entities[slave]==(0,Int32(5))
+    @test mixed.entity_data.node_entities[master]==(0,Int32(1))
+    curves=[link for link in mixed.periodic_links if link.dim==1]
+    @test [(Int(l.slave_entity),Int(l.master_entity)) for l in curves]==[(2,1)]
+    for (s,q) in zip(only(curves).slave_nodes,only(curves).master_nodes)
+        @test mixed.coords[:,s]≈mixed.coords[:,q].+[3.0,0.0,0.0] atol=1e-12
+    end
+end
+
+# The merged projection assembled its periodic surface maps from `mesh.tris`
+# only, so a recombined (MixedMesh) part with a periodic relation threw a
+# MethodError (`ntris(::MixedMesh)`). Gmsh 4.15.2 meshes these recombined
+# squares with links 5<-1 6<-2 7<-3 8<-4 (points), 5<-1 6<-2 7<-3 8<-4
+# (curves) and 2<-1 (surface).
+@testset "merged projection of recombined periodic parts" begin
+    built=_execute_geo_source("""
+        Point(1)={0,0,0,0.3}; Point(2)={1,0,0,0.3}; Point(3)={1,1,0,0.3}; Point(4)={0,1,0,0.3};
+        Point(5)={2,0,0,0.3}; Point(6)={3,0,0,0.3}; Point(7)={3,1,0,0.3}; Point(8)={2,1,0,0.3};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+        Periodic Surface {2} = {1} Translate {2,0,0};
+        Recombine Surface{1,2};
+        """)
+    m=built.model
+    parts=[(t,mesh_model_surface(m,t)) for t in (1,2)]
+    @test all(part->last(part) isa Tessella.Elements.MixedMesh,parts)
+    mixed=model_to_mixed(m,parts)
+    @test Tessella.validate(mixed).ok
+    pairs(dim)=sort!([(Int(l.slave_entity),Int(l.master_entity))
+                      for l in mixed.periodic_links if l.dim==dim])
+    @test pairs(0)==[(5,1),(6,2),(7,3),(8,4)]
+    @test pairs(1)==[(5,1),(6,2),(7,3),(8,4)]
+    @test pairs(2)==[(2,1)]
+    surface=only(l for l in mixed.periodic_links if l.dim==2)
+    owned=count(owner->owner==(2,Int32(2)),mixed.entity_data.node_entities)
+    @test length(surface.slave_nodes)>=owned>0
+    for link in mixed.periodic_links, (s,q) in zip(link.slave_nodes,link.master_nodes)
+        @test mixed.coords[:,s]≈mixed.coords[:,q].+[2.0,0.0,0.0] atol=1e-12
+    end
+end
+
+# Facing of a surface mesh: counts of triangles winding +z and -z.
+function _z_facing(mesh)
+    cells=mesh isa Tessella.Mesh ? mesh.tris :
+        only(block.nodes for block in mesh.blocks
+             if block isa Tessella.Elements.ElementBlock && block.msh==2)
+    up=down=0
+    for cell in axes(cells,2)
+        a,b,c=(mesh.coords[:,cells[k,cell]] for k in 1:3)
+        z=(b[1]-a[1])*(c[2]-a[2])-(b[2]-a[2])*(c[1]-a[1])
+        z>0 ? (up+=1) : (down+=1)
+    end
+    return up,down
+end
+
+# A periodic slave copies its master's cells: upstream copyMesh keeps their
+# order, so a mirrored transform turns the copy against the slave's geometry,
+# and orientMeshGFace leaves the slave's winding alone but applies each
+# face's own Reverse after the copy — the master's Reverse does not reach the
+# slave. The direct `mesh_model_surface` flipped mirrored copies and ignored
+# both Reverse flags. Gmsh 4.15.2 facings (x-translation / x-mirror, with
+# Reverse on the master, the slave, or both) are the table below.
+@testset "direct periodic slave copies keep the master's cell order" begin
+    function slave_facing(mirror,reverse_master,reverse_slave)
+        affine=mirror ? "Affine {-1,0,0,3, 0,1,0,0, 0,0,1,0, 0,0,0,1}" :
+                        "Translate {2,0,0}"
+        built=_execute_geo_source("""
+            Point(1)={0,0,0,0.3}; Point(2)={1,0,0,0.3}; Point(3)={1,1,0,0.3}; Point(4)={0,1,0,0.3};
+            Point(5)={2,0,0,0.3}; Point(6)={3,0,0,0.3}; Point(7)={3,1,0,0.3}; Point(8)={2,1,0,0.3};
+            Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+            Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+            Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+            Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+            Periodic Surface {2} = {1} $affine;
+            $(reverse_master ? "Reverse Surface{1};" : "")
+            $(reverse_slave ? "Reverse Surface{2};" : "")
+            """)
+        master=_z_facing(mesh_model_surface(built.model,1))
+        slave=_z_facing(mesh_model_surface(built.model,2))
+        return master,slave
+    end
+    for mirror in (false,true),reverse_master in (false,true),
+            reverse_slave in (false,true)
+        master,slave=slave_facing(mirror,reverse_master,reverse_slave)
+        # Gmsh 4.15.2: the master faces +z unless reversed; the slave faces
+        # +z iff exactly one of (mirror, slave Reverse) holds.
+        @test (master[1]>0)==(master[2]==0)==!reverse_master
+        @test (slave[1]>0)==(slave[2]==0)==!xor(mirror,reverse_slave)
+        @test sum(slave)==sum(master)
+    end
+end
+
+# Upstream sets a vertex's mesh master in every `GEdge::setMeshMaster` call
+# on a curve it bounds, so the curve relation installed last on a vertex
+# names its master. Tessella chose a spanning-forest parent instead: on an
+# OCC box made periodic in x, y and z (in that order) Points 3..8 took
+# 1,_,1,_,5,4 where Gmsh 4.15.2 gives 4,2,6,2,8,6. Gmsh's masters and the
+# translation each vertex reports, per declaration order, are below.
+@testset "periodic vertex masters follow the last curve relation" begin
+    G=Tessella.gmsh
+    gmsh=Dict(
+        "xyz"=>([2,2,4,2,6,2,8,6],
+                Dict(1=>(0,0,1),3=>(0,0,1),4=>(0,1,0),5=>(0,0,1),
+                     6=>(1,0,0),7=>(0,0,1),8=>(0,1,0))),
+        "yxz"=>([2,2,4,2,6,2,8,4],
+                Dict(1=>(0,0,1),3=>(0,0,1),4=>(0,1,0),5=>(0,0,1),
+                     6=>(1,0,0),7=>(0,0,1),8=>(1,0,0))),
+        "zyx"=>([2,2,1,2,1,2,3,4],
+                Dict(1=>(0,0,1),3=>(0,1,0),4=>(0,1,0),5=>(1,0,0),
+                     6=>(1,0,0),7=>(1,0,0),8=>(1,0,0))))
+    for (order,(masters,shifts)) in gmsh
+        G.initialize()
+        try
+            G.option.set_number("General.Terminal",0)
+            G.model.add("box");G.model.occ.add_box(0,0,0,1,1,1)
+            G.model.occ.synchronize()
+            face_at(axis,value)=first(t for (_,t) in G.model.get_entities(2)
+                if abs(G.model.occ.get_center_of_mass(2,t)[axis]-value)<1e-9)
+            for direction in order
+                axis=findfirst(==(direction),"xyz")
+                d=zeros(3);d[axis]=1
+                G.model.mesh.set_periodic(2,[face_at(axis,1)],[face_at(axis,0)],
+                    [1,0,0,d[1], 0,1,0,d[2], 0,0,1,d[3], 0,0,0,1])
+            end
+            @test G.model.mesh.get_periodic(0,collect(1:8))==masters
+            G.option.set_number("Mesh.MeshSizeMax",0.5)
+            G.model.mesh.generate(3)
+            @test G.model.mesh.get_periodic(0,collect(1:8))==masters
+            for point in 1:8
+                link=G.model.mesh.get_periodic_nodes(0,point)
+                @test link.master_entity==masters[point]
+                if haskey(shifts,point)
+                    @test Tuple(link.affine[[4,8,12]])==Float64.(shifts[point])
+                    @test length(link.slave_nodes)==length(link.master_nodes)==1
+                    @test first(G.model.mesh.get_node(only(link.slave_nodes)))≈
+                          first(G.model.mesh.get_node(only(link.master_nodes))).+
+                          collect(shifts[point])
+                else
+                    @test isempty(link.slave_nodes) && isempty(link.affine)
+                end
+            end
+        finally
+            G.finalize()
+        end
+    end
+end
+
+# A curve relation between curves of two different surfaces needs no partner
+# on the surface being meshed: the 1-D producer copies the slave's
+# discretization from its master, and a slave's nodes evaluate through it,
+# exactly as for a relation a periodic surface induces. Meshing threw
+# "relation has only one entity on Surface[1]" for a declared one, so
+# `generate` failed where Gmsh 4.15.2 meshes: two OCC rectangles with
+# `Periodic Curve {7} = {-1}` (Curve 7 <- 1, 8 node pairs, no affine, slave
+# (3,1,0) paired with master (0,0,0)) and a cube with `Periodic Curve {3} =
+# {1} Translate {0,1,0}` (Point 3 <- 2, Point 4 <- 1, Curve 3 <- 1; its
+# surfaces mesh — the explicit-volume fill rejects independent curve
+# relations separately).
+@testset "a curve relation across surfaces meshes surface by surface" begin
+    rectangles="""
+        SetFactory("OpenCASCADE");
+        Mesh.MeshSizeMax = 0.3;
+        Rectangle(1) = {0,0,0,2,1};
+        Rectangle(2) = {3,0,0,2,1};
+        Periodic Curve {7} = {-1};
+        """
+    G=Tessella.gmsh
+    path=joinpath(mktempdir(),"rectangles.geo");write(path,rectangles)
+    G.initialize()
+    try
+        G.option.set_number("General.Terminal",0)
+        G.open(path);G.model.mesh.generate(2)
+        link=G.model.mesh.get_periodic_nodes(1,7)
+        @test link.master_entity==1 && isempty(link.affine)
+        @test length(link.slave_nodes)==length(link.master_nodes)==8
+        for (s,q) in zip(link.slave_nodes,link.master_nodes)
+            @test first(G.model.mesh.get_node(s))≈
+                  first(G.model.mesh.get_node(q)).+[3.0,1.0,0.0] atol=1e-12
+        end
+    finally
+        G.finalize()
+    end
+    built=_execute_geo_source(rectangles)
+    first_part=mesh_model_surface(built.model,1)
+    # The single-surface classified projection serializes the surface's
+    # relations, so it still needs both curves.
+    @test_throws ArgumentError model_to_mixed(built.model,first_part,1)
+    mixed=model_to_mixed(built.model,[(1,first_part),
+                                     (2,mesh_model_surface(built.model,2))])
+    curve=only(l for l in mixed.periodic_links if l.dim==1)
+    @test (Int(curve.slave_entity),Int(curve.master_entity))==(7,1)
+    @test curve.affine===nothing
+    @test length(curve.slave_nodes)==length(curve.master_nodes)>2
+    for (s,q) in zip(curve.slave_nodes,curve.master_nodes)
+        @test mixed.coords[:,s]≈mixed.coords[:,q].+[3.0,1.0,0.0] atol=1e-12
+    end
+    cube="""
+        Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Point(3)={1,1,0,0.5}; Point(4)={0,1,0,0.5};
+        Point(5)={0,0,1,0.5}; Point(6)={1,0,1,0.5}; Point(7)={1,1,1,0.5}; Point(8)={0,1,1,0.5};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+        Line(9)={1,5}; Line(10)={2,6}; Line(11)={3,7}; Line(12)={4,8};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+        Curve Loop(3)={1,10,-5,-9}; Plane Surface(3)={3};
+        Curve Loop(4)={2,11,-6,-10}; Plane Surface(4)={4};
+        Curve Loop(5)={3,12,-7,-11}; Plane Surface(5)={5};
+        Curve Loop(6)={4,9,-8,-12}; Plane Surface(6)={6};
+        Surface Loop(1)={1,2,3,4,5,6}; Volume(1)={1};
+        Periodic Curve {3} = {1} Translate {0,1,0};
+        """
+    path=joinpath(mktempdir(),"cube.geo");write(path,cube)
+    G.initialize()
+    try
+        G.option.set_number("General.Terminal",0)
+        G.open(path);G.model.mesh.generate(2)
+        @test G.model.mesh.get_periodic(1,[3])==[1]
+        @test G.model.mesh.get_periodic(0,[3,4])==[2,1]
+        link=G.model.mesh.get_periodic_nodes(1,3)
+        @test !isempty(link.slave_nodes)
+        # Within the relation's certified coordinate tolerance: the native
+        # copy lands ~1e-12 off the exact translate here (Gmsh copies
+        # bitwise) — a 1-D grading matter, not this projection's.
+        for (s,q) in zip(link.slave_nodes,link.master_nodes)
+            @test first(G.model.mesh.get_node(s))≈
+                  first(G.model.mesh.get_node(q)).+[0.0,1.0,0.0] atol=1e-9
+        end
+    finally
+        G.finalize()
+    end
+end
+
+# Projections serialize each periodic slave entity's stored master. The merged
+# surface projection appended every part's own links next to its own and
+# resolved the masters of the surface-induced pairs through a spanning
+# forest: a 2x2 tiling made periodic by three Surface relations threw
+# "duplicate periodic slave entity (0, 2)". Masters are Gmsh 4.15.2's
+# (getPeriodic after generate(2)).
+@testset "merged projection serializes the stored periodic masters once" begin
+    grid="""
+        Point(1)={0,0,0,0.25}; Point(2)={1,0,0,0.25}; Point(3)={2,0,0,0.25};
+        Point(4)={0,1,0,0.25}; Point(5)={1,1,0,0.25}; Point(6)={2,1,0,0.25};
+        Point(7)={0,2,0,0.25}; Point(8)={1,2,0,0.25}; Point(9)={2,2,0,0.25};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={4,5}; Line(4)={5,6}; Line(5)={7,8}; Line(6)={8,9};
+        Line(7)={1,4}; Line(8)={4,7}; Line(9)={2,5}; Line(10)={5,8}; Line(11)={3,6}; Line(12)={6,9};
+        Curve Loop(1)={1,9,-3,-7}; Plane Surface(1)={1};
+        Curve Loop(2)={2,11,-4,-9}; Plane Surface(2)={2};
+        Curve Loop(3)={3,10,-5,-8}; Plane Surface(3)={3};
+        Curve Loop(4)={4,12,-6,-10}; Plane Surface(4)={4};
+        Periodic Surface {2} = {1} Translate {1,0,0};
+        Periodic Surface {3} = {1} Translate {0,1,0};
+        Periodic Surface {4} = {1} Translate {1,1,0};
+        """
+    model=_execute_geo_source(grid).model
+    mixed=model_to_mixed(model,[(t,mesh_model_surface(model,t)) for t in 1:4])
+    masters(mesh,d)=sort!([(Int(l.slave_entity),Int(l.master_entity))
+                           for l in mesh.periodic_links if l.dim==d])
+    @test masters(mixed,0)==[(2,1),(3,2),(4,1),(5,1),(6,2),(7,4),(8,4),(9,5)]
+    @test masters(mixed,1)==[(2,1),(3,1),(4,1),(5,3),(6,3),(8,7),(9,7),
+                             (10,7),(11,9),(12,9)]
+    @test masters(mixed,2)==[(2,1),(3,1),(4,1)]
+    # Every node pair is the link's translation of its master.
+    for link in mixed.periodic_links
+        @test !isempty(link.slave_nodes)
+        a=link.affine
+        for (s,q) in zip(link.slave_nodes,link.master_nodes)
+            @test mixed.coords[:,s]≈mixed.coords[:,q].+[a[4],a[8],a[12]] atol=1e-9
+        end
+    end
+end
+
+# An explicit Volume refused a Curve relation no Surface induces ("supports
+# planar periodic surfaces but not independent periodic curves"); the curve
+# copy its boundary faces carry already enforces it. Gmsh 4.15.2 meshes the
+# cube in 3-D (45 nodes) and serializes (0,3<-2), (0,4<-1), (1,3<-1).
+@testset "a Volume carries an independent periodic Curve relation" begin
+    cube="""
+        Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Point(3)={1,1,0,0.5}; Point(4)={0,1,0,0.5};
+        Point(5)={0,0,1,0.5}; Point(6)={1,0,1,0.5}; Point(7)={1,1,1,0.5}; Point(8)={0,1,1,0.5};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+        Line(9)={1,5}; Line(10)={2,6}; Line(11)={3,7}; Line(12)={4,8};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+        Curve Loop(3)={1,10,-5,-9}; Plane Surface(3)={3};
+        Curve Loop(4)={2,11,-6,-10}; Plane Surface(4)={4};
+        Curve Loop(5)={3,12,-7,-11}; Plane Surface(5)={5};
+        Curve Loop(6)={4,9,-8,-12}; Plane Surface(6)={6};
+        Surface Loop(1)={1,2,3,4,5,6}; Volume(1)={1};
+        Periodic Curve {3} = {1} Translate {0,1,0};
+        """
+    model=_execute_geo_source(cube).model
+    volume=model_to_mixed(model,mesh_model_volume(model,1),3,1)
+    @test sort!([(l.dim,Int(l.slave_entity),Int(l.master_entity),length(l.slave_nodes))
+                 for l in volume.periodic_links])==[(0,3,2,1),(0,4,1,1),(1,3,1,3)]
+    path=joinpath(mktempdir(),"cube.geo");write(path,cube)
+    G=Tessella.gmsh
+    G.initialize()
+    try
+        G.option.set_number("General.Terminal",0)
+        G.open(path);G.model.mesh.generate(3)
+        @test length(G.model.mesh.get_nodes()[1])==45        # Gmsh 4.15.2
+        @test G.model.mesh.get_periodic(1,[3])==[1]
+        @test G.model.mesh.get_periodic(0,[3,4])==[2,1]
+        @test length(G.model.mesh.get_periodic_nodes(1,3).slave_nodes)==3
+    finally
+        G.finalize()
+    end
+end
 end

@@ -14,6 +14,7 @@
 module ModelOCCMetricAlgorithm7Checks
 using Test
 using Tessella
+using LinearAlgebra: cross, dot
 const M=Tessella.Model
 const MT=Tessella.MeshTypes
 const SF=Tessella.SizeField
@@ -83,6 +84,56 @@ function _assert_metric_cert(mesh,field,tag)
         SF.metric_edge_length(bounded,Tuple(mesh.coords[:,a]),
             Tuple(mesh.coords[:,b]);entity=(2,tag))<=1.0+1e-12
     end
+end
+
+# The weld folds a seam (or pole) node onto its first preimage row. The face
+# orientation was decided on the first welded cell from those rows' (u,v), so
+# a cell touching the seam read the normal a third of a turn away: on the
+# torus (R=2, r=0.5) at h=0.6 and 0.5 every cell faced inward. Each cell must
+# face the analytic outward normal at its centroid.
+@testset "algorithm 7 on closed OCC faces faces the outward normal" begin
+    function outward_cells(kind,h)
+        m=GeoModel()
+        if kind===:torus
+            M._model_occ_add_torus!(m,0.0,0.0,0.0,2.0,0.5;tag=1)
+        elseif kind===:sphere
+            M._model_occ_add_sphere!(m,0.0,0.0,0.0,1.0;tag=1)
+        else
+            M._model_occ_add_cylinder!(m,0.0,0.0,0.0,0.0,0.0,2.0,1.5;tag=1)
+        end
+        M._model_occ_synchronize!(m)
+        face=findfirst(==(kind),m.surface_types)
+        m.meshing.algorithm_2d=7
+        s=string(1/h^2)
+        mesh=M.mesh_model_surface(m,face;size_field=MathEvalAnisoField(m11=s,m22=s,m33=s))
+        X=mesh.coords
+        return count(axes(mesh.tris,2)) do c
+            a,b,d=(X[:,mesh.tris[k,c]] for k in 1:3)
+            n=cross(b-a,d-a);p=(a+b+d)/3
+            o=kind===:torus ? p-[2p[1],2p[2],0.0]/hypot(p[1],p[2]) :
+              kind===:sphere ? p : [p[1],p[2],0.0]
+            dot(n,o)>0
+        end,MT.ntris(mesh)
+    end
+    for (kind,h) in ((:torus,0.6),(:torus,0.5),(:cylinder,0.6),(:sphere,0.6))
+        outward,total=outward_cells(kind,h)
+        @test total>0 && outward==total
+    end
+end
+
+# Mesh.AnisoMax restricts the face metric to the tangent plane at each sample's
+# closest point. A chord through the cylinder's axis (a half-circle meshed with
+# one cell) has none: its sample keeps the input metric instead of throwing.
+@testset "algorithm 7 AnisoMax on a cylinder sector" begin
+    field=MathEvalAnisoField(m11="100",m22="4",m33="4")
+    counts=map((1e33,2.0)) do aniso_max
+        m,lateral=_sector_lateral()
+        m.meshing.algorithm_2d=7;m.meshing.aniso_max=aniso_max
+        mesh=M.mesh_model_surface(m,lateral;size_field=field)
+        @test MT.validate(mesh).ok
+        MT.ntris(mesh)
+    end
+    @test counts[2]>counts[1]
 end
 
 @testset "closed OCC cylinder lateral: algorithm 7 welds the seam" begin

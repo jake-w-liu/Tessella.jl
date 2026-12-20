@@ -200,4 +200,203 @@ let api=Tessella.API
         istaskfailed(listener) || wait(listener)
     end
 end
+
+# Meshing-constraint setters against Gmsh 4.15.2: the counts and spacings
+# below were read from its Python wheel.
+_constraint_nodes(dim,tag)=length(Tessella.API.mesh.get_nodes(dim,tag,true)[2])÷3
+_constraint_xs(tag)=sort(Tessella.API.mesh.get_nodes(1,tag,true)[2][1:3:end])
+function _constraint_spacing(tag)
+    xs=_constraint_xs(tag)
+    return [round(b-a;digits=4) for (a,b) in zip(xs,xs[2:end])]
+end
+function _constraint_square(lc)
+    api=Tessella.API
+    api.initialize()
+    geo=api.model.geo
+    for (i,(x,y)) in enumerate(((0,0),(1,0),(1,1),(0,1)))
+        geo.add_point(x,y,0,lc,i)
+    end
+    for i in 1:4;geo.add_line(i,mod1(i+1,4),i);end
+    geo.add_curve_loop([1,2,3,4],1);geo.add_plane_surface([1],1)
+    geo.synchronize()
+end
+function _constraint_occ_line(length;size=0.0)
+    api=Tessella.API
+    api.initialize()
+    occ=api.model.occ
+    a=occ.add_point(0.0,0.0,0.0;meshSize=size)
+    b=occ.add_point(length,0.0,0.0;meshSize=size)
+    line=occ.add_line(a,b);occ.synchronize()
+    return line
+end
+function _constraint_geo_file(source)
+    Tessella.API.initialize()
+    mktempdir() do dir
+        path=joinpath(dir,"constraints.geo");write(path,source);Tessella.API.open(path)
+    end
+end
+
+# Mesh-type and arrangement names match exactly: any other name selects
+# Progression or Left, and fewer than two nodes mesh one segment.
+let api=Tessella.API
+    try
+        for (kind,coef,expected) in (
+                ("Progression",1.5,[0.0758,0.1137,0.1706,0.2559,0.3839]),
+                ("Beta_Symmetrical",1.5,[0.0758,0.1137,0.1706,0.2559,0.3839]),
+                ("Foo",1.5,[0.0758,0.1137,0.1706,0.2559,0.3839]),
+                ("bump",0.2,[0.8003,0.1601,0.032,0.0064,0.0013]),
+                ("Bump",0.2,[0.109,0.2339,0.3141,0.2339,0.109]))
+            api.initialize()
+            geo=api.model.geo
+            geo.add_point(0,0,0,1,1);geo.add_point(1,0,0,1,2);geo.add_line(1,2,1)
+            geo.synchronize()
+            api.mesh.set_transfinite_curve(1,6,kind,coef)
+            api.mesh.generate(1)
+            @test _constraint_spacing(1)==expected
+        end
+        _constraint_square(0.1)
+        api.mesh.set_transfinite_curve(1,1)
+        api.mesh.generate(1)
+        @test _constraint_nodes(1,1)==2
+        triangles=Dict(map(("Left","Right","AlternateLeft","AlternateRight",
+                            "Alternate","right","alternate","Foo")) do arrangement
+            _constraint_square(1.0)
+            for curve in 1:4;api.mesh.set_transfinite_curve(curve,3);end
+            api.mesh.set_transfinite_surface(1,arrangement)
+            api.mesh.generate(2)
+            arrangement=>api.mesh.get_elements(2,1)[3]
+        end)
+        @test triangles["Alternate"]==triangles["AlternateRight"]
+        @test triangles["Right"]!=triangles["Left"]
+        for name in ("right","alternate","Foo")
+            @test triangles[name]==triangles["Left"]
+        end
+    finally
+        api.finalize()
+    end
+end
+
+# Sizes at parametric points take the Curve's native parameter and prescribe
+# a size, not a node: Gmsh meshes Curve 1 with 51 nodes in generate(2) as in
+# generate(1); on an OCC Line of length 2, u=[0,1] sizes its left half (12
+# nodes, 9 left of x=1) and u=2 is its far end (u=[0,2]: 15 nodes, 12 left).
+let api=Tessella.API
+    try
+        _constraint_square(0.2)
+        api.mesh.set_size_at_parametric_points(1,1,[0.5],[0.02])
+        api.mesh.generate(2)
+        @test _constraint_nodes(1,1)==51
+        @test !isempty(api.mesh.get_elements(2,1)[2])
+        for (us,expected) in (([0.0,1.0],(12,9)),([0.0,2.0],(15,12)))
+            line=_constraint_occ_line(2.0)
+            api.option("Mesh.MeshSizeMax",0.5)
+            api.mesh.set_size_at_parametric_points(1,line,us,[0.02,0.5])
+            api.mesh.generate(1)
+            xs=_constraint_xs(line)
+            @test (length(xs),count(<(1.0),xs))==expected
+            api.option("Mesh.MeshSizeMax",1e22)
+        end
+    finally
+        api.option("Mesh.MeshSizeMax",1e22)
+        api.finalize()
+    end
+end
+
+# removeConstraints is GEntity::resetMeshAttributes on each listed entity,
+# once every entity is found. It keeps the size callback, parametric sizes,
+# compounds and Degenerated Curves; OpenCASCADE Points lose their size (101 ->
+# 6 nodes, 3 when one end is reset); built-in GEO extrusions and GEO-declared
+# transfinite Curves survive, model-level transfinite laws do not.
+let api=Tessella.API
+    try
+        line=_constraint_occ_line(1.0)
+        api.mesh.set_size_callback((dim,tag,x,y,z,lc)->0.01)
+        api.mesh.remove_constraints()
+        api.mesh.generate(1)
+        @test _constraint_nodes(1,line)==101
+        api.mesh.remove_size_callback()
+        line=_constraint_occ_line(1.0)
+        api.mesh.set_size_at_parametric_points(1,line,[0.0,1.0],[0.01,0.01])
+        api.mesh.remove_constraints([(1,line)])
+        api.mesh.generate(1)
+        @test _constraint_nodes(1,line)==101
+        line=_constraint_occ_line(1.0)
+        api.mesh.generate(1)
+        unsized=_constraint_nodes(1,line)
+        line=_constraint_occ_line(1.0;size=0.01)
+        api.mesh.generate(1)
+        @test _constraint_nodes(1,line)==101
+        api.mesh.clear()
+        api.mesh.remove_constraints()
+        api.mesh.generate(1)
+        @test _constraint_nodes(1,line)==unsized==6
+        line=_constraint_occ_line(1.0;size=0.01)
+        api.mesh.remove_constraints([(0,1)])
+        api.mesh.generate(1)
+        @test _constraint_nodes(1,line)==3
+        counts=map((false,true)) do removed
+            api.initialize()
+            geo=api.model.geo
+            geo.add_point(0,0,0,0.3,1);geo.add_point(1,0,0,0.3,2);geo.add_point(1.05,0,0,0.3,3)
+            geo.add_line(1,2,1);geo.add_line(2,3,2);geo.synchronize()
+            api.mesh.set_compound(1,[1,2])
+            if removed
+                api.mesh.remove_constraints()
+                @test api.CURRENT[].meshing.compounds==[1=>[1,2]]
+            end
+            api.mesh.generate(1)
+            length(api.mesh.get_nodes()[1])
+        end
+        @test counts[1]==counts[2]
+        square="Point(1)={0,0,0,0.1};Point(2)={1,0,0,0.1};Point(3)={1,1,0,0.1};"*
+            "Point(4)={0,1,0,0.1};Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};\n"
+        _constraint_geo_file(square*"Degenerated Curve{1};\n")
+        api.mesh.remove_constraints()
+        api.mesh.generate(1)
+        @test _constraint_nodes(1,1)==2 && _constraint_nodes(1,2)==11
+        @test isempty(api.mesh.get_elements(1,1)[1])
+        _constraint_geo_file("Point(1)={0,0,0,0.5};Point(2)={1,0,0,0.5};Point(3)={1,1,0,0.5};"*
+            "Point(4)={0,1,0,0.5};Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};\n"*
+            "Curve Loop(1)={1,2,3,4};Plane Surface(1)={1};\n"*
+            "Extrude {0,0,1} { Surface{1}; Layers{3}; Recombine; }\n")
+        api.mesh.remove_constraints()
+        api.mesh.generate(3)
+        types,cells,_=api.mesh.get_elements(3)
+        @test types==[6] && length(only(cells))==42
+        for declared in (true,false)
+            _constraint_square(0.1)
+            if declared
+                api.model.geo.mesh.set_transfinite_curve(1,4);api.model.geo.synchronize()
+            else
+                api.mesh.set_transfinite_curve(1,4)
+            end
+            api.mesh.remove_constraints()
+            api.mesh.generate(1)
+            @test _constraint_nodes(1,1)==(declared ? 4 : 11)
+        end
+        # An unknown entity fails before any attribute is reset.
+        _constraint_square(0.1)
+        api.mesh.set_transfinite_curve(1,5)
+        @test_throws ArgumentError api.mesh.remove_constraints([(1,1),(1,999)])
+        api.mesh.generate(1)
+        @test _constraint_nodes(1,1)==5
+    finally
+        api.finalize()
+    end
+end
+
+# addElements: a Triangle is the wrong type of element for a Curve.
+let api=Tessella.API
+    try
+        api.initialize()
+        api.model.add_discrete_entity(1,1)
+        api.mesh.add_nodes(1,1,[1,2,3],[0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0])
+        @test_throws ArgumentError api.mesh.add_elements(1,1,[2],[[7]],[[1,2,3]])
+        @test isempty(api.mesh.get_elements(1,1)[1])
+        api.mesh.add_elements(1,1,[1],[[7]],[[1,2]])
+        @test api.mesh.get_elements(1,1)[1]==[1]
+    finally
+        api.finalize()
+    end
+end
 end

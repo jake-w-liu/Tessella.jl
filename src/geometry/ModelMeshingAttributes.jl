@@ -14,6 +14,8 @@ export set_transfinite_curve!, set_transfinite_surface!, set_transfinite_volume!
        model_discrete_entity,
        model_discrete_entities
 
+using ..FEMLinearSolvers: _fem_solve_spd
+
 function _mesh_attr_entity!(m::GeoModel,dim::Int,tag::Int,caller::AbstractString;
                             allow_discrete::Bool=false)
     haskey(m.discrete,(dim,tag)) && return allow_discrete ? nothing :
@@ -47,49 +49,45 @@ function _mesh_attr_finite(value,caller::AbstractString,name::AbstractString)
     return result
 end
 
-# Gmsh's meshType table (gmsh.cpp `setTransfiniteCurve`): `Power` aliases
-# `Progression`, and the `_HWall` kinds interpret `coef` as a signed first-layer
-# wall height instead of a distribution coefficient.
+# Gmsh's meshType table (gmsh.cpp `setTransfiniteCurve`), matched exactly:
+# `Power` aliases `Progression`, the `_HWall` kinds interpret `coef` as a
+# signed first-layer wall height instead of a distribution coefficient, and
+# any other name, another spelling included, selects Progression.
 const _TRANSFINITE_CURVE_KINDS = Dict{String,Symbol}(
-    "progression"=>:progression, "power"=>:progression,
-    "bump"=>:bump, "beta"=>:beta,
-    "progression_hwall"=>:progression_hwall,
-    "bump_hwall"=>:bump_hwall, "beta_hwall"=>:beta_hwall,
-    # Grammar-level types 8/9 — Gmsh's `F_Transfinite` has no case for them, so
-    # they hit the unknown-type warning and produce a uniform distribution.
-    "beta_symmetrical"=>:beta_symmetrical,
-    "beta_symmetrical_hwall"=>:beta_symmetrical_hwall)
+    "Progression"=>:progression, "Power"=>:progression,
+    "Bump"=>:bump, "Beta"=>:beta,
+    "Progression_HWall"=>:progression_hwall,
+    "Bump_HWall"=>:bump_hwall, "Beta_HWall"=>:beta_hwall)
 const _TRANSFINITE_HWALL_KINDS = (:progression_hwall,:bump_hwall,:beta_hwall)
+# `setTransfiniteSurface`'s arrangement table, matched exactly: bare
+# `Alternate` is AlternateRight and any other name is Left.
 const _TRANSFINITE_ARRANGEMENTS = Dict{String,Symbol}(
-    "left"=>:left, "right"=>:right,
-    # Gmsh's TransfiniteArrangement maps bare `Alternate` to AlternateRight.
-    "alternate"=>:alternate_right,
-    "alternateleft"=>:alternate_left, "alternateright"=>:alternate_right)
+    "Left"=>:left, "Right"=>:right,
+    "AlternateLeft"=>:alternate_left, "AlternateRight"=>:alternate_right,
+    "Alternate"=>:alternate_right)
 
 """
     set_transfinite_curve!(model, tag, num_nodes, mesh_type="Progression", coef=1.0)
 
 Record a transfinite meshing constraint on `Curve[tag]` — `num_nodes` nodes
 distributed by `mesh_type` (`"Progression"`/`"Power"`, `"Bump"`, `"Beta"`, or
-the `"Progression_HWall"`/`"Bump_HWall"`/`"Beta_HWall"` wall-height variants,
-case-insensitive) with `coef`, matching Gmsh's `setTransfiniteCurve`. For the
-ordinary kinds a negative `coef` flips the distribution direction, as upstream;
-for the HWall kinds `coef` is the signed first-layer wall height.
+the `"Progression_HWall"`/`"Bump_HWall"`/`"Beta_HWall"` wall-height variants)
+with `coef`, matching Gmsh's `setTransfiniteCurve`: names match exactly and any
+other name selects Progression, and fewer than 2 nodes mesh the Curve as one
+segment, as upstream. For the ordinary kinds a negative `coef` flips the
+distribution direction, as upstream; for the HWall kinds `coef` is the signed
+first-layer wall height.
 """
 function set_transfinite_curve!(m::GeoModel,tag,num_nodes,mesh_type="Progression",
                                 coef=1.0)
     caller="set_transfinite_curve!"
     t=_tag(tag,caller,1)
     _mesh_attr_entity!(m,1,t,caller)
-    count=_mesh_attr_positive_int(num_nodes,caller,"num_nodes")
-    count>=2 || throw(ArgumentError(
-        "$caller: num_nodes must be at least 2 (got $count)"))
+    # meshGEdge places at least the two end nodes, as for the GEO setter.
+    count=max(2,_mesh_attr_positive_int(num_nodes,caller,"num_nodes"))
     mesh_type isa AbstractString || throw(ArgumentError(
         "$caller: mesh_type must be a string"))
-    kind=get(_TRANSFINITE_CURVE_KINDS,lowercase(String(mesh_type)),nothing)
-    kind===nothing && throw(ArgumentError(
-        "$caller: mesh_type must be Progression/Power, Bump, Beta, or a " *
-        "*_HWall variant (got \"$mesh_type\")"))
+    kind=get(_TRANSFINITE_CURVE_KINDS,String(mesh_type),:progression)
     coefficient=_mesh_attr_finite(coef,caller,"coef")
     # Gmsh's API stores `abs(coef)` for the ordinary types and negates the
     # (signed) type when `coef < 0` — a negative coefficient means a reversed
@@ -109,7 +107,8 @@ end
 
 Record a transfinite constraint on `Surface[tag]`, matching Gmsh's
 `setTransfiniteSurface`. `arrangement` is `"Left"`, `"Right"`,
-`"AlternateLeft"`, or `"AlternateRight"`; `corners` optionally pins the corner
+`"AlternateLeft"`, or `"AlternateRight"` (`"Alternate"` is AlternateRight, and
+any other name Left, as upstream); `corners` optionally pins the corner
 Point tags (3 or 4 entries, empty = automatic from the boundary loop).
 """
 function set_transfinite_surface!(m::GeoModel,tag,arrangement="Left",
@@ -119,10 +118,7 @@ function set_transfinite_surface!(m::GeoModel,tag,arrangement="Left",
     _mesh_attr_entity!(m,2,t,caller)
     arrangement isa AbstractString || throw(ArgumentError(
         "$caller: arrangement must be a string"))
-    mode=get(_TRANSFINITE_ARRANGEMENTS,lowercase(String(arrangement)),nothing)
-    mode===nothing && throw(ArgumentError(
-        "$caller: arrangement must be Left, Right, AlternateLeft, or " *
-        "AlternateRight (got \"$arrangement\")"))
+    mode=get(_TRANSFINITE_ARRANGEMENTS,String(arrangement),:left)
     (corners isa AbstractVector || corners isa Tuple) || throw(ArgumentError(
         "$caller: corners must be a vector or tuple of Point tags"))
     corner_tags=Int[_mesh_attr_positive_int(c,caller,"corners entry")
@@ -306,11 +302,14 @@ end
 """
     set_size_at_parametric_points!(model, dim, tag, parametric_coord, sizes)
 
-Record mesh-size constraints at parametric points on entity `(dim, tag)`,
-matching Gmsh's `setSizeAtParametricPoints`. Only `dim == 1` is supported, as
-upstream: `parametric_coord` lists curve parameters in `[0, 1]` and `sizes` the
-matching target sizes — the generator inserts a boundary node at each location
-with the recorded size.
+Record mesh sizes at parametric points of entity `(dim, tag)`, matching Gmsh's
+`setSizeAtParametricPoints`. Only `dim == 1` is supported, as upstream:
+`parametric_coord` lists parameters of the Curve's own parametrization (the
+range `model_parametrization_bounds` reports; values outside it are admitted,
+as upstream) and `sizes` the sizes there. They enter the Curve's size field
+only — interpolated linearly, constant before the first parameter and
+extrapolated past the last (`GEdge::prescribedMeshSizeAtParam`) — and place no
+mesh node.
 """
 function set_size_at_parametric_points!(m::GeoModel,dim,tag,parametric_coord,
                                         sizes)
@@ -328,16 +327,24 @@ function set_size_at_parametric_points!(m::GeoModel,dim,tag,parametric_coord,
     length(parametric_coord)==length(sizes) || throw(ArgumentError(
         "$caller: parametric_coord and sizes length mismatch " *
         "($(length(parametric_coord)) vs $(length(sizes)))"))
+    # Entries are stored as fractions of the native range, the frame
+    # `_model_curve_l5` samples in. The affine map keeps upstream's order and
+    # interpolation weights between the native parameters.
+    t0,t1=_model_curve_param_bounds(m,t,caller)
+    t1>t0 || throw(ArgumentError(
+        "$caller: Curve[$t] has an empty parameter range"))
     entries=Tuple{Float64,Float64}[]
     for i in eachindex(parametric_coord)
         parameter=_mesh_attr_finite(parametric_coord[i],caller,
                                     "parametric_coord entry")
-        0<=parameter<=1 || throw(ArgumentError(
-            "$caller: parametric_coord entry $parameter is outside [0, 1]"))
+        fraction=(parameter-t0)/(t1-t0)
+        isfinite(fraction) || throw(ArgumentError(
+            "$caller: parametric_coord entry $parameter is not representable " *
+            "relative to the range [$t0, $t1]"))
         size_value=_mesh_attr_finite(sizes[i],caller,"sizes entry")
         size_value>0 || throw(ArgumentError(
             "$caller: sizes entry $size_value must be positive"))
-        push!(entries,(parameter,size_value))
+        push!(entries,(fraction,size_value))
     end
     sort!(entries;by=entry->entry[1])
     m.meshing.size_at_params[(1,t)]=[(Float64[p],s) for (p,s) in entries]
@@ -429,39 +436,26 @@ end
 """
     remove_constraints!(model, dim_tags=NTuple{2,Int}[])
 
-Clear generation-scoped per-entity meshing attributes — transfinite, recombine,
-smoothing, reverse, algorithm, compound, and outward-orientation records, plus
-parametric and boundary size channels — matching Gmsh 4.15.2's
-`mesh.removeConstraints`. With an empty `dim_tags` every entity's constraints
-and the size callback are cleared; otherwise only the listed entities'
-records are removed. Periodic relations, embeddings, and Point sizes are
+Reset the meshing constraints of the listed entities — every entity when
+`dim_tags` is empty — matching Gmsh 4.15.2's `mesh.removeConstraints`, which
+calls `GEntity::resetMeshAttributes` on each entity once all are found: an
+unknown entry fails before anything changes. Transfinite, recombine,
+smoothing, reverse, algorithm and boundary-size records are cleared, except
+that a built-in GEO Curve takes back the transfinite law of its GEO
+declaration (`gmshEdge` copies its `Curve`'s). Extrusion and QuadTri records
+are cleared on OpenCASCADE entities and kept on built-in GEO ones, which
+restore them from their GEO declaration (no mesh setter writes them).
+OpenCASCADE and discrete Points lose their prescribed size (`MAX_LC`),
+built-in GEO Points keep theirs (`gmshVertex` restores its `Vertex::lc`).
+Sizes at parametric points, the size callback, compounds, `Degenerated`
+Curves, periodic relations and embeddings are not reset upstream and are
 retained.
 """
 function remove_constraints!(m::GeoModel,dim_tags=NTuple{2,Int}[])
     caller="remove_constraints!"
-    meshing=m.meshing
-    if isempty(dim_tags)
-        empty!(meshing.transfinite_curves)
-        empty!(meshing.transfinite_surfaces)
-        empty!(meshing.transfinite_volumes)
-        empty!(meshing.recombine)
-        empty!(meshing.extrude)
-        empty!(meshing.extrude_sources)
-        empty!(meshing.extrude_specs)
-        empty!(meshing.smoothing)
-        empty!(meshing.reverse)
-        empty!(meshing.algorithm)
-        empty!(meshing.size_at_params)
-        empty!(meshing.size_from_boundary)
-        meshing.size_callback=nothing
-        empty!(meshing.compounds)
-        empty!(meshing.outward_orientation)
-        empty!(meshing.degenerated)
-        empty!(meshing.quad_tri)
-        return nothing
-    end
     (dim_tags isa AbstractVector || dim_tags isa Tuple) || throw(ArgumentError(
         "$caller: dim_tags must be a vector or tuple of (dim, tag) pairs"))
+    entities=Tuple{Int,Int}[]
     for entry in dim_tags
         pair=if entry isa Pair
             (first(entry),last(entry))
@@ -475,24 +469,102 @@ function remove_constraints!(m::GeoModel,dim_tags=NTuple{2,Int}[])
         tag=_tag(pair[2],caller,dimension)
         _model_entity_known(m,dimension,tag) || throw(ArgumentError(
             "$caller: unknown entity ($dimension,$tag)"))
-        dimension==1 && delete!(meshing.transfinite_curves,tag)
-        dimension==1 && delete!(meshing.degenerated,tag)
-        dimension==2 && delete!(meshing.transfinite_surfaces,tag)
-        if dimension==3
+        push!(entities,(dimension,tag))
+    end
+    meshing=m.meshing
+    occ_points=_remove_constraints_occ_points(m)
+    occ(dimension,tag)=_remove_constraints_occ(m,dimension,tag,occ_points)
+    if isempty(entities)
+        empty!(meshing.transfinite_curves)
+        for curve in keys(m.curves)
+            declared=_remove_constraints_geo_transfinite(m,curve)
+            declared===nothing || (meshing.transfinite_curves[curve]=declared)
+        end
+        empty!(meshing.transfinite_surfaces)
+        empty!(meshing.transfinite_volumes)
+        empty!(meshing.recombine)
+        empty!(meshing.smoothing)
+        empty!(meshing.reverse)
+        empty!(meshing.algorithm)
+        empty!(meshing.size_from_boundary)
+        empty!(meshing.outward_orientation)
+        for store in (meshing.extrude,meshing.extrude_sources,meshing.extrude_specs)
+            filter!(entry->!occ(first(entry)...),store)
+        end
+        filter!(volume->!occ(3,volume),meshing.quad_tri)
+        for point in keys(m.points)
+            _remove_constraints_point_size!(m,point,occ_points)
+        end
+        for (dimension,point) in keys(m.discrete)
+            dimension==0 && _remove_constraints_point_size!(m,point,occ_points)
+        end
+        return nothing
+    end
+    for (dimension,tag) in entities
+        if dimension==0
+            _remove_constraints_point_size!(m,tag,occ_points)
+        elseif dimension==1
+            declared=_remove_constraints_geo_transfinite(m,tag)
+            if declared===nothing
+                delete!(meshing.transfinite_curves,tag)
+            else
+                meshing.transfinite_curves[tag]=declared
+            end
+        elseif dimension==2
+            delete!(meshing.transfinite_surfaces,tag)
+        else
             delete!(meshing.transfinite_volumes,tag)
             delete!(meshing.outward_orientation,tag)
-            delete!(meshing.quad_tri,tag)
+            occ(3,tag) && delete!(meshing.quad_tri,tag)
         end
         for store in (meshing.recombine,meshing.smoothing,meshing.reverse,
-                      meshing.algorithm,meshing.size_at_params,
-                      meshing.size_from_boundary,meshing.extrude,
-                      meshing.extrude_sources,meshing.extrude_specs)
+                      meshing.algorithm,meshing.size_from_boundary)
             delete!(store,(dimension,tag))
         end
-        filter!(compound->!(compound.first==dimension && tag in compound.second),
-                meshing.compounds)
+        if occ(dimension,tag)
+            for store in (meshing.extrude,meshing.extrude_sources,meshing.extrude_specs)
+                delete!(store,(dimension,tag))
+            end
+        end
     end
     return nothing
+end
+
+# OpenCASCADE entities take the base `resetMeshAttributes` defaults, built-in
+# GEO ones their GEO declaration. An entity bound in the OCC kernel or
+# carrying OCC geometry is an OpenCASCADE one, and so is a Point bounding an
+# OpenCASCADE Curve: an `OCCVertex` only bounds `OCCEdge`s.
+function _remove_constraints_occ(m::GeoModel,dimension::Int,tag::Int,occ_points)
+    haskey(m.occ_kernel.bindings,(dimension,tag)) && return true
+    dimension==0 && return tag in occ_points
+    geometry=dimension==1 ? get(m.curve_geometry,tag,nothing) :
+        dimension==2 ? get(m.surface_geometry,tag,nothing) : nothing
+    return geometry!==nothing && hasproperty(geometry,:occ)
+end
+
+function _remove_constraints_occ_points(m::GeoModel)
+    points=Set{Int}()
+    for (curve,(a,b)) in m.curves
+        _remove_constraints_occ(m,1,curve,points) || continue
+        push!(points,a,b)
+    end
+    return points
+end
+
+function _remove_constraints_point_size!(m::GeoModel,point::Int,occ_points)
+    haskey(m.point_size,point) || return nothing
+    (haskey(m.discrete,(0,point)) ||
+     _remove_constraints_occ(m,0,point,occ_points)) && (m.point_size[point]=0.0)
+    return nothing
+end
+
+# `gmshEdge::resetMeshAttributes` copies back the GEO Curve's own transfinite
+# declaration; `nothing` for other Curves and for undeclared ones.
+function _remove_constraints_geo_transfinite(m::GeoModel,curve::Int)
+    kernel=m.meshing.native_geo_kernel
+    origin=get(kernel.curve_aliases,curve,curve)
+    haskey(kernel.curves,origin) || return nothing
+    return get(kernel.transfinite_curves,origin,nothing)
 end
 
 """
@@ -684,8 +756,10 @@ function set_transfinite_automatic!(m::GeoModel,dim_tags=NTuple{2,Int}[],
         end
         length(chord)>=2 && push!(chords,chord)
     end
-    for chord in chords
-        average=sum(target_points,chord)/length(chord)
+    # Every chord's target is graded before any attribute is written, so a
+    # failure (a size callback error, say) leaves the model unchanged.
+    averages=[sum(target_points,chord)/length(chord) for chord in chords]
+    for (chord,average) in zip(chords,averages)
         n=trunc(Int,average+0.5)
         n==0 && (n=2)
         isodd(n) && (n+=1)
@@ -765,14 +839,16 @@ function _transfinite_automatic_tangent(m::GeoModel,curve::Int,at_end::Bool,
                                         caller::AbstractString)
     t0,t1=_model_curve_param_bounds(m,curve,caller)
     t=at_end ? t1 : t0
-    d=try
-        model_derivative(m,1,curve,[t])
-    catch err
-        err isa InterruptException && rethrow()
+    d=if _curve_type(m,curve)===:boundary_layer
+        # A BoundaryLayerCurve has no CAD and no derivative; its points are
+        # its extrusion's (`_model_curve_point`), differenced here. Every
+        # other Curve evaluates its derivative, and an error there is real.
         h=(t1-t0)*1e-6
         p=_model_curve_point(m,curve,at_end ? t-h : t,caller)
         q=_model_curve_point(m,curve,at_end ? t : t+h,caller)
         [(q[k]-p[k])/h for k in 1:3]
+    else
+        model_derivative(m,1,curve,[t])
     end
     n=hypot(d[1],d[2],d[3])
     return n>0 ? (d[1]/n,d[2]/n,d[3]/n) : (0.0,0.0,0.0)
@@ -867,6 +943,33 @@ function _discrete_mesh_records_model(m::GeoModel)
     return pairs
 end
 
+# Tag membership over record tag columns, consulted in order. A column whose
+# tag range excludes the tag is skipped, and a column is hashed the first
+# time a tag falls in its range, so a check costs one range scan per column
+# instead of hashing every tag of the model.
+function _record_tag_lookup(columns::Vector{Vector{UInt64}})
+    ranges=NTuple{2,UInt64}[isempty(column) ? (typemax(UInt64),UInt64(0)) :
+                            extrema(column) for column in columns]
+    sets=Union{Nothing,Set{UInt64}}[nothing for _ in columns]
+    highest=maximum(range->range[2],ranges;init=UInt64(0))
+    return (columns=columns,ranges=ranges,sets=sets,highest=highest)
+end
+
+function _record_tag_lookup_has(lookup,tag::UInt64)
+    tag>lookup.highest && return false
+    for index in eachindex(lookup.columns)
+        low,high=lookup.ranges[index]
+        low<=tag<=high || continue
+        set=lookup.sets[index]
+        if set===nothing
+            set=Set{UInt64}(lookup.columns[index])
+            lookup.sets[index]=set
+        end
+        tag in set && return true
+    end
+    return false
+end
+
 """
     add_discrete_nodes!(model, dim, tag, node_tags, coords, params=Float64[])
 
@@ -908,8 +1011,14 @@ function add_discrete_nodes!(m::GeoModel,dim,tag,node_tags,coords,
     dimension==3 && empty!(pflat)
     record=_discrete_data(m,dimension,t,caller)
     requested=Set(tags)
+    lowest,highest=isempty(tags) ? (typemax(UInt64),UInt64(0)) : extrema(tags)
     for (key,other) in _discrete_mesh_records_model(m)
         other===record && continue
+        # A record whose tag range misses the requested one owns none of
+        # them; the range scan is far cheaper than hashing every tag.
+        isempty(other.node_tags) && continue
+        low,high=extrema(other.node_tags)
+        (high<lowest || low>highest) && continue
         for node_tag in other.node_tags
             node_tag in requested && throw(ArgumentError(
                 "$caller: node tag $node_tag is already owned by entity $key"))
@@ -972,7 +1081,8 @@ Append elements to entity `(dim, tag)`, matching Gmsh's `mesh.addElements`:
 the tag vector and flattened connectivity of block `i`. Every referenced node
 must already exist in the model; nodes retain their owning entity, including
 boundary nodes used by higher-dimensional elements. Element tags must be strictly
-positive and unique across the model.
+positive and unique across the model. A non-empty block must hold cells of the
+entity's dimension: upstream rejects any other as the wrong type of element.
 """
 function add_discrete_elements!(m::GeoModel,dim,tag,element_types,element_tags,
                                 node_tags;_known_node_tags=())
@@ -992,19 +1102,19 @@ function add_discrete_elements!(m::GeoModel,dim,tag,element_types,element_tags,
         "$caller: element_types, element_tags, and node_tags must have the " *
         "same block count"))
     record=_discrete_data(m,dimension,t,caller)
-    known=Set{UInt64}()
     staged=Tuple{Int32,UInt64,Vector{UInt64}}[]
     seen=Set{UInt64}()
-    for (_,other) in _discrete_mesh_records_model(m)
-        union!(known,other.node_tags)
-        union!(seen,other.element_tags)
-    end
+    # The model's node and element tags, consulted without hashing every
+    # record on each call (a batched import is otherwise quadratic): the
+    # target record comes first, as a block's nodes are mostly its own.
+    records=_discrete_mesh_records_model(m)
+    order=sortperm([other===record ? 0 : 1 for (_,other) in records])
+    known=_record_tag_lookup([records[index][2].node_tags for index in order])
+    existing=_record_tag_lookup([records[index][2].element_tags for index in order])
     # API caches retain their dense geometry separately from mesh records.
     # A detached record edit may reference those already-published nodes without
     # creating mirror records or changing which entity owns the node.
-    for node in _known_node_tags
-        push!(known,_discrete_mesh_tag(node,caller,"known node tag"))
-    end
+    cached=nothing
     for block in eachindex(element_types)
         msh_type=_mesh_attr_positive_int(element_types[block],caller,
                                          "element_types entry")
@@ -1030,18 +1140,30 @@ function add_discrete_elements!(m::GeoModel,dim,tag,element_types,element_tags,
                        for v in block_nodes]
         for (element_index,raw_tag) in enumerate(block_tags)
             element_tag=_discrete_mesh_tag(raw_tag,caller,"element tag")
-            element_tag in seen && throw(ArgumentError(
-                "$caller: duplicate element tag $element_tag"))
+            (element_tag in seen || _record_tag_lookup_has(existing,element_tag)) &&
+                throw(ArgumentError("$caller: duplicate element tag $element_tag"))
             push!(seen,element_tag)
             connectivity=flat_nodes[
                 spec_nodes*(element_index-1)+1:spec_nodes*element_index]
             for node in connectivity
-                node in known || throw(ArgumentError(
+                _record_tag_lookup_has(known,node) && continue
+                cached===nothing && (cached=Set{UInt64}(
+                    _discrete_mesh_tag(cached_node,caller,"known node tag")
+                    for cached_node in _known_node_tags))
+                node in cached || throw(ArgumentError(
                     "$caller: element $element_tag references node $node " *
                     "which does not exist in the model"))
             end
             push!(staged,(Int32(msh_type),element_tag,connectivity))
         end
+        # `_addElements` checks the block's family against the entity after
+        # its nodes: points on Points, lines on Curves, triangles and
+        # quadrangles on Surfaces, volume cells on Volumes.
+        isempty(block_tags) || msh_dimension(msh_type)==dimension ||
+            throw(ArgumentError(
+                "$caller: wrong type of element for " *
+                "$(("Point","Curve","Surface","Volume")[dimension+1]) $t " *
+                "(MSH type $msh_type has dimension $(msh_dimension(msh_type)))"))
     end
     for (msh_type,element_tag,connectivity) in staged
         push!(record.element_types,msh_type)
@@ -1199,6 +1321,48 @@ function _record_append_node!(record::DiscreteEntity,tag::UInt64,
     return nothing
 end
 
+# Append `tags` with their coordinates (columns of `coords`) and parameters
+# in one step, as repeated `_record_append_node!` calls would: those grow the
+# coordinate matrix by `hcat` per node, quadratic in a long chain or patch.
+function _record_append_nodes!(record::DiscreteEntity,tags::AbstractVector{UInt64},
+                               coords::AbstractMatrix{Float64},
+                               params::AbstractVector{<:AbstractVector{Float64}})
+    count=length(tags)
+    count==0 && return nothing
+    old=length(record.node_tags)
+    for index in 1:count
+        record.node_native_params[tags[index]]=copy(params[index])
+    end
+    append!(record.node_tags,tags)
+    coordinates=Matrix{Float64}(undef,3,old+count)
+    copyto!(view(coordinates,:,1:old),record.node_coords)
+    copyto!(view(coordinates,:,old+1:old+count),coords)
+    record.node_coords=coordinates
+    rows=size(record.node_params,1)
+    width=max(rows,maximum(length,params;init=0))
+    if width>0
+        parameters=zeros(width,old+count)
+        rows>0 && (parameters[1:rows,1:old].=record.node_params)
+        for index in 1:count
+            values=params[index]
+            parameters[1:length(values),old+index].=values
+        end
+        record.node_params=parameters
+    end
+    return nothing
+end
+
+# Parameter-free nodes at their `coords` positions, appended in one step.
+function _record_append_coordinates!(record::DiscreteEntity,tags::Vector{UInt64},
+                                     coords::Dict{UInt64,NTuple{3,Float64}})
+    columns=Matrix{Float64}(undef,3,length(tags))
+    for (column,tag) in enumerate(tags), axis in 1:3
+        columns[axis,column]=coords[tag][axis]
+    end
+    _record_append_nodes!(record,tags,columns,[Float64[] for _ in tags])
+    return nothing
+end
+
 function _record_append_element!(record::DiscreteEntity,msh_type::Int,
                                  element_tag::UInt64,nodes::Vector{UInt64})
     push!(record.element_types,Int32(msh_type))
@@ -1216,6 +1380,22 @@ function _model_fresh_element_tag(m::GeoModel)
     end
     result<typemax(UInt64) || throw(ArgumentError("discrete topology: element tag counter would wrap UInt64"))
     return result+UInt64(1)
+end
+
+# Fresh element tags for one topology pass, which numbers its new cells one
+# after another: the first is `_model_fresh_element_tag` when first needed,
+# and each later one follows the previous — the tag a rescan of every record
+# after each insertion returned, without that per-cell scan. The counter
+# holds 0 before the first tag and -1 once typemax(UInt64) is spent.
+_model_element_tag_counter()=Ref{Int128}(0)
+
+function _model_take_element_tag!(counter::Base.RefValue{Int128},m::GeoModel)
+    iszero(counter[]) && (counter[]=Int128(_model_fresh_element_tag(m)))
+    counter[]<0 && throw(ArgumentError(
+        "discrete topology: element tag counter would wrap UInt64"))
+    tag=UInt64(counter[])
+    counter[]=tag==typemax(UInt64) ? Int128(-1) : counter[]+1
+    return tag
 end
 
 # Chain boundary segments (node-tag pairs) into loops or open chains. Each
@@ -1307,17 +1487,23 @@ function _record_migrate_nodes!(record::DiscreteEntity,child::DiscreteEntity,
                                 tags::Set{UInt64})
     keep=setdiff(Set{UInt64}(record.node_tags),tags)
     migrated=_record_extract_nodes!(record,keep)
-    for (tag,(coords,params)) in sort!(collect(migrated);by=first)
-        tag in tags || continue
-        _record_append_node!(child,tag,coords,params)
+    moved=UInt64[tag for tag in sort!(collect(keys(migrated))) if tag in tags]
+    coords=Matrix{Float64}(undef,3,length(moved))
+    params=Vector{Vector{Float64}}(undef,length(moved))
+    for (column,tag) in enumerate(moved)
+        coordinates,parameters=migrated[tag]
+        coords[:,column]=coordinates
+        params[column]=parameters
     end
+    _record_append_nodes!(child,moved,coords,params)
     return nothing
 end
 
 # Derive a boundary entity of dimension `dim-1` for `record` at `key`. Returns
 # the child entity tag or `nothing` when no boundary exists.
 function _record_derive_boundary!(m::GeoModel,dim::Int,tag::Int,
-                                  record::DiscreteEntity,caller::AbstractString)
+                                  record::DiscreteEntity,caller::AbstractString,
+                                  next_element=_model_element_tag_counter())
     cells=_record_dim_cells(record,dim)
     isempty(cells) && return nothing
     element_index=0
@@ -1348,7 +1534,7 @@ function _record_derive_boundary!(m::GeoModel,dim::Int,tag::Int,
         point_record=m.discrete[(0,point_tag)]
         _record_migrate_nodes!(record,point_record,Set{UInt64}([node]))
         _record_append_element!(point_record,15,
-            UInt64(_model_fresh_element_tag(m)),UInt64[node])
+            _model_take_element_tag!(next_element,m),UInt64[node])
         record.boundary=NTuple{2,Int}[(0,point_tag)]
         return nothing
     end
@@ -1366,7 +1552,7 @@ function _record_derive_boundary!(m::GeoModel,dim::Int,tag::Int,
             point_record=m.discrete[(0,point_tag)]
             _record_migrate_nodes!(record,point_record,Set{UInt64}([node]))
             _record_append_element!(point_record,15,
-                UInt64(_model_fresh_element_tag(m)),UInt64[node])
+                _model_take_element_tag!(next_element,m),UInt64[node])
             push!(point_tags,point_tag)
         end
         record.boundary=NTuple{2,Int}[(0,t) for t in point_tags]
@@ -1388,7 +1574,7 @@ function _record_derive_boundary!(m::GeoModel,dim::Int,tag::Int,
             _record_migrate_nodes!(record,curve_record,chain_nodes)
             for k in 1:length(chain)-1
                 _record_append_element!(curve_record,1,
-                    UInt64(_model_fresh_element_tag(m)),
+                    _model_take_element_tag!(next_element,m),
                     UInt64[chain[k],chain[k+1]])
             end
             point_tags=Int[]
@@ -1399,7 +1585,7 @@ function _record_derive_boundary!(m::GeoModel,dim::Int,tag::Int,
                 _record_migrate_nodes!(curve_record,point_record,
                                        Set{UInt64}([node]))
                 _record_append_element!(point_record,15,
-                    UInt64(_model_fresh_element_tag(m)),UInt64[node])
+                    _model_take_element_tag!(next_element,m),UInt64[node])
                 push!(point_tags,point_tag)
             end
             curve_record.boundary=NTuple{2,Int}[(0,t) for t in point_tags]
@@ -1425,7 +1611,7 @@ function _record_derive_boundary!(m::GeoModel,dim::Int,tag::Int,
             facet=facets[index]
             child_type=length(facet)==3 ? 2 : 3
             _record_append_element!(surface_record,child_type,
-                UInt64(_model_fresh_element_tag(m)),facet)
+                _model_take_element_tag!(next_element,m),facet)
         end
         push!(surface_tags,surface_tag)
     end
@@ -1456,12 +1642,13 @@ function create_topology!(m::GeoModel;make_simply_connected=true,
     # Gmsh's createTopologyFromMesh for first-order discrete meshes; other
     # element families keep the derivation below.
     _topo_supported(m) && return _create_topology_from_mesh!(m)
+    next_element=_model_element_tag_counter()
     for dim in (3,2,1)
         for key in sort!(collect(keys(m.discrete)))
             key[1]==dim || continue
             record=m.discrete[key]
             isempty(record.boundary) || continue
-            _record_derive_boundary!(m,dim,key[2],record,caller)
+            _record_derive_boundary!(m,dim,key[2],record,caller,next_element)
         end
     end
     return nothing
@@ -1720,6 +1907,7 @@ function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
     curve_nodes=Dict{Int,Vector{UInt64}}()
     curve_patches=Dict{Int,Set{Int}}()
     point_of=Dict{UInt64,Int}()
+    next_element=_model_element_tag_counter()
     if boundary
         graph_edges=collect(keys(edge_patches))
         chains,multivalent=_chain_boundary_graph(graph_edges)
@@ -1733,7 +1921,7 @@ function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
                 edge=a<b ? (a,b) : (b,a)
                 union!(involved,get(edge_patches,edge,Set{Int}()))
                 _record_append_element!(curve_record,1,
-                    UInt64(_model_fresh_element_tag(m)),UInt64[a,b])
+                    _model_take_element_tag!(next_element,m),UInt64[a,b])
             end
             interior=closed ? chain[1:end-1] : chain[2:end-1]
             curve_nodes[curve_tag]=UInt64[interior...]
@@ -1745,7 +1933,7 @@ function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
                     point_tag=add_discrete_entity!(m,0,0)
                     point_record=m.discrete[(0,point_tag)]
                     _record_append_element!(point_record,15,
-                        UInt64(_model_fresh_element_tag(m)),UInt64[node])
+                        _model_take_element_tag!(next_element,m),UInt64[node])
                     point_tag
                 end
                 push!(point_tags,tag)
@@ -1803,22 +1991,12 @@ function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
             union!(interior,_classify_corners(elements[i][3],elements[i][4]))
             union!(interior,elements[i][4])
         end
-        for node in interior
-            node in point_nodes && continue
-            haskey(curve_owner,node) && continue
-            _record_append_node!(record,node,
-                [coords[node][1],coords[node][2],coords[node][3]],
-                Float64[])
-        end
+        _record_append_coordinates!(record,UInt64[node for node in interior
+            if !(node in point_nodes) && !haskey(curve_owner,node)],coords)
     end
     for (curve_tag,nodes) in curve_nodes
-        record=m.discrete[(1,curve_tag)]
-        for node in nodes
-            haskey(curve_owner,node) || continue
-            _record_append_node!(record,node,
-                [coords[node][1],coords[node][2],coords[node][3]],
-                Float64[])
-        end
+        _record_append_coordinates!(m.discrete[(1,curve_tag)],
+            UInt64[node for node in nodes if haskey(curve_owner,node)],coords)
     end
     for (node,tag) in point_of
         record=m.discrete[(0,tag)]
@@ -2018,11 +2196,14 @@ function _record_referenced_nodes(record::DiscreteEntity,dim::Int)
 end
 
 # Store `params` for `node` on `target` — into `node_params` when the record
-# owns the node, into `aux_params` when a boundary entity owns it.
+# owns the node, into `aux_params` when a boundary entity owns it. `columns`
+# maps each owned node to its first column; without it the column is found
+# by a scan of the record's nodes.
 function _record_store_param!(m::GeoModel,target::DiscreteEntity,dim::Int,
                               node::UInt64,params::Vector{Float64},
-                              caller::AbstractString)
-    column=findfirst(==(node),target.node_tags)
+                              caller::AbstractString;columns=nothing)
+    column=columns===nothing ? findfirst(==(node),target.node_tags) :
+        get(columns,node,nothing)
     if column===nothing
         target.aux_params[node]=params
         return nothing
@@ -2066,13 +2247,18 @@ function _parametrize_discrete_surface!(m::GeoModel,record::DiscreteEntity,
     order=sortperm(factorization.values;rev=true)
     first_axis=factorization.vectors[:,order[1]]
     second_axis=factorization.vectors[:,order[2]]
+    # One column lookup per node: a scan per node was quadratic in the patch.
+    columns=Dict{UInt64,Int}()
+    for (column,node) in enumerate(record.node_tags)
+        haskey(columns,node) || (columns[node]=column)
+    end
     for node in tags
         point=coords[node]
         delta=(point[1]-centroid[1],point[2]-centroid[2],point[3]-centroid[3])
         u=delta[1]*first_axis[1]+delta[2]*first_axis[2]+delta[3]*first_axis[3]
         v=delta[1]*second_axis[1]+delta[2]*second_axis[2]+
           delta[3]*second_axis[3]
-        _record_store_param!(m,record,2,node,[u,v],caller)
+        _record_store_param!(m,record,2,node,[u,v],caller;columns)
     end
     record.geometry_parametrized=true
     return nothing
@@ -2364,24 +2550,116 @@ function _model_remesh_orientation(triangles,points,reference)
     isempty(reference) && return 1
     centers=NTuple{3,Float64}[]
     normals=NTuple{3,Float64}[]
+    sizehint!(centers,length(reference));sizehint!(normals,length(reference))
     for (a,b,c) in reference
         push!(centers,(a.+b.+c)./3)
         push!(normals,_model_cross3(b.-a,c.-a))
     end
+    grid=_model_remesh_center_grid(centers)
     score=0.0
     for tri in triangles
         p,q,r=points[tri[1]],points[tri[2]],points[tri[3]]
         normal=_model_cross3(q.-p,r.-p)
-        center=(p.+q.+r)./3
-        best=1;distance=Inf
-        for (index,rc) in enumerate(centers)
-            d=(rc[1]-center[1])^2+(rc[2]-center[2])^2+(rc[3]-center[3])^2
-            d<distance && (distance=d;best=index)
-        end
+        best=_model_remesh_nearest_center(grid,centers,(p.+q.+r)./3)
         score+=normal[1]*normals[best][1]+normal[2]*normals[best][2]+
                normal[3]*normals[best][3]
     end
     return score<0.0 ? -1 : 1
+end
+
+# Uniform buckets over the reference centres, about one per centre: the vote
+# above asked every centre for every produced triangle, quadratic in the
+# patch. A query visits rings of buckets around its own and stops once no
+# unvisited bucket can hold a centre as close as the best one, so it returns
+# the first nearest index, as the scan did.
+function _model_remesh_center_grid(centers::Vector{NTuple{3,Float64}})
+    lo=(Inf,Inf,Inf);hi=(-Inf,-Inf,-Inf)
+    for center in centers
+        lo=min.(lo,center);hi=max.(hi,center)
+    end
+    spans=hi.-lo
+    active=count(>(0.0),spans)
+    per_axis=active==0 ? 1 : max(1,round(Int,length(centers)^(1/active)))
+    dims=ntuple(axis->spans[axis]>0 ? per_axis : 1,3)
+    width=ntuple(axis->spans[axis]>0 ? spans[axis]/dims[axis] : 0.0,3)
+    # Coordinates and bucket bounds round differently: an unvisited centre
+    # may lie this much inside a bound.
+    slack=16*eps(Float64)*(maximum(abs,lo)+maximum(abs,hi))
+    grid=(lo=lo,width=width,dims=dims,slack=slack,start=Int[],items=Int32[])
+    cells=prod(dims)
+    start=zeros(Int,cells+1)
+    for center in centers
+        start[_model_remesh_grid_index(grid,_model_remesh_grid_cell(grid,center))+1]+=1
+    end
+    start[1]=1
+    for cell in 1:cells
+        start[cell+1]+=start[cell]
+    end
+    items=Vector{Int32}(undef,length(centers))
+    fill_at=start[1:cells]
+    for (index,center) in enumerate(centers)
+        cell=_model_remesh_grid_index(grid,_model_remesh_grid_cell(grid,center))
+        items[fill_at[cell]]=Int32(index);fill_at[cell]+=1
+    end
+    return (lo=lo,width=width,dims=dims,slack=slack,start=start,items=items)
+end
+
+@inline function _model_remesh_grid_cell(grid,point)
+    return ntuple(3) do axis
+        grid.width[axis]>0 ? clamp(floor(Int,(point[axis]-grid.lo[axis])/
+            grid.width[axis])+1,1,grid.dims[axis]) : 1
+    end
+end
+
+@inline _model_remesh_grid_index(grid,cell)=
+    cell[1]+(cell[2]-1)*grid.dims[1]+(cell[3]-1)*grid.dims[1]*grid.dims[2]
+
+function _model_remesh_nearest_center(grid,centers,query)
+    home=_model_remesh_grid_cell(grid,query)
+    slack=grid.slack+16*eps(Float64)*maximum(abs,query)
+    best=0;distance=Inf
+    work=0
+    for ring in 0:maximum(grid.dims)
+        lower=max.(home.-ring,1);upper=min.(home.+ring,grid.dims)
+        # Far from every centre the rings visit more buckets than there are
+        # centres: the scan is then the cheaper exact answer.
+        work+=prod(upper.-lower.+1)
+        work>length(centers) && return _model_remesh_scan_nearest(centers,query)
+        for k in lower[3]:upper[3],j in lower[2]:upper[2],i in lower[1]:upper[1]
+            max(abs(i-home[1]),abs(j-home[2]),abs(k-home[3]))==ring || continue
+            cell=_model_remesh_grid_index(grid,(i,j,k))
+            for slot in grid.start[cell]:grid.start[cell+1]-1
+                index=Int(grid.items[slot]);center=centers[index]
+                d=(center[1]-query[1])^2+(center[2]-query[2])^2+(center[3]-query[3])^2
+                (d<distance || (d==distance && index<best)) && (distance=d;best=index)
+            end
+        end
+        # A centre outside the visited block lies beyond one of its faces;
+        # a face on the grid boundary has none beyond it.
+        gap=Inf
+        for axis in 1:3
+            grid.width[axis]>0 || continue
+            lower[axis]>1 &&
+                (gap=min(gap,query[axis]-(grid.lo[axis]+(lower[axis]-1)*grid.width[axis])))
+            upper[axis]<grid.dims[axis] &&
+                (gap=min(gap,grid.lo[axis]+upper[axis]*grid.width[axis]-query[axis]))
+        end
+        gap==Inf && break
+        gap-=slack
+        best!=0 && gap>0 && distance<gap*gap && break
+    end
+    # The scan started from the first centre: no finite distance keeps it.
+    return best==0 ? 1 : best
+end
+
+# The first centre nearest to `query`, scanning all of them.
+function _model_remesh_scan_nearest(centers,query)
+    best=1;distance=Inf
+    for (index,center) in enumerate(centers)
+        d=(center[1]-query[1])^2+(center[2]-query[2])^2+(center[3]-query[3])^2
+        d<distance && (distance=d;best=index)
+    end
+    return best
 end
 
 # Tutte-style embedding for patches whose least-squares projection folds
@@ -2458,10 +2736,15 @@ function _model_polygon_domain_remesh(
             (return nothing)
     end
     # Free vertices land on the harmonic (Tutte) map of the retained
-    # incidence: each sits at the barycenter of its neighbors. Solve the
-    # sparse system directly — a Jacobi sweep count that converged for
-    # small patches leaves large patches crumpled, and a crumpled domain
-    # lifts to self-intersecting chords on the folded patch.
+    # incidence: each sits at the barycenter of its distinct neighbors. The
+    # incidence lists every interior edge once per triangle, so neighbours
+    # are deduplicated: with the repeats, free neighbours kept half their
+    # weight and every free vertex was drawn toward the origin, into the
+    # inner circles. Times its degree, the system is the graph Laplacian,
+    # solved sparse (a dense matrix is quadratic in memory and cubic in time)
+    # — a Jacobi sweep count that converged for small patches leaves large
+    # patches crumpled, and a crumpled domain lifts to self-intersecting
+    # chords on the folded patch.
     adjacency=Vector{Int32}[Int32[] for _ in eachindex(xs)]
     for (a,b) in interior_edges
         push!(adjacency[a],b);push!(adjacency[b],a)
@@ -2474,39 +2757,40 @@ function _model_polygon_domain_remesh(
     nfree=length(free)
     if nfree>0
         row_of=Dict{Int32,Int}(index=>row for (row,index) in enumerate(free))
-        system=zeros(Float64,nfree,nfree)
+        rows=Int[];columns=Int[];values=Float64[]
         rhs_x=zeros(Float64,nfree);rhs_y=zeros(Float64,nfree)
-        disconnected=Int[]
         for (row,index) in enumerate(free)
-            neighbors=adjacency[index]
-            system[row,row]=1.0
-            isempty(neighbors) && (push!(disconnected,row);continue)
-            weight=1.0/length(neighbors)
+            neighbors=unique!(sort!(adjacency[index]))
+            push!(rows,row);push!(columns,row)
+            # A free vertex with no retained-incidence neighbours cannot be
+            # placed by the map; pin it to the polygon centroid.
+            if isempty(neighbors)
+                push!(values,1.0)
+                rhs_x[row]=centroid[1];rhs_y[row]=centroid[2]
+                continue
+            end
+            push!(values,Float64(length(neighbors)))
             for neighbor in neighbors
                 neighbor_row=get(row_of,neighbor,0)
                 if neighbor_row==0
-                    rhs_x[row]+=weight*xs[neighbor]
-                    rhs_y[row]+=weight*ys[neighbor]
+                    rhs_x[row]+=xs[neighbor]
+                    rhs_y[row]+=ys[neighbor]
                 else
-                    system[row,neighbor_row]=-weight
+                    push!(rows,row);push!(columns,neighbor_row);push!(values,-1.0)
                 end
             end
         end
-        # A free vertex with no retained-incidence neighbours cannot be
-        # placed by the map; pin it to the polygon centroid.
-        for row in disconnected
-            rhs_x[row]=centroid[1];rhs_y[row]=centroid[2]
-        end
-        solved_x=try system\rhs_x catch error
-            error isa InterruptException && rethrow()
-            return nothing
-        end
-        solved_y=try system\rhs_y catch error
-            error isa InterruptException && rethrow()
+        # A free component without a fixed neighbour has no unique map: the
+        # Laplacian is singular and the patch cannot be embedded.
+        solved=try
+            (_fem_solve_spd(nfree,rows,columns,values,rhs_x),
+             _fem_solve_spd(nfree,rows,columns,values,rhs_y))
+        catch error
+            error isa ArgumentError || rethrow()
             return nothing
         end
         for (row,index) in enumerate(free)
-            xs[index]=solved_x[row];ys[index]=solved_y[row]
+            xs[index]=solved[1][row];ys[index]=solved[2][row]
         end
     end
     all(isfinite,xs) && all(isfinite,ys) ||
@@ -2949,10 +3233,12 @@ function _transfinite_parameters(m::GeoModel,num_nodes::Int,kind::Symbol,
     return _transfinite_uniform_parameters(num_nodes)
 end
 
-# Seed `forced` curve-parameter lists and the `(curve, parameter) => size`
-# override map from stored transfinite and size-at-parametric-point
-# attributes. `forced` also carries periodic synchronization entries, which
-# take precedence for curves already constrained.
+# Seed `forced` curve-parameter lists from stored transfinite attributes and
+# check that every list spans its Curve. `forced` also carries periodic
+# synchronization entries, which take precedence for curves already
+# constrained. Sizes at parametric points only shape a Curve's 1-D size field
+# (`_model_curve_l5`) and place no node, as upstream: the returned
+# `(curve, parameter) => size` override map stays empty.
 function _attribute_forced_parameters(m::GeoModel,t::Int,
                                       forced::Dict{Int,Vector{Float64}},
                                       caller::AbstractString;_mesh1d_options=nothing)
@@ -2984,21 +3270,6 @@ function _attribute_forced_parameters(m::GeoModel,t::Int,
         t0,t1=_model_curve_param_bounds(m,curve,caller)
         forced[curve]=_model_curve_transfinite_native_params(
             m,curve,t0,t1,spec,caller)
-    end
-    for ((edim,etag),entries) in m.meshing.size_at_params
-        edim==1 || continue
-        etag in boundary_curves || continue
-        etag in m.meshing.degenerated && continue
-        # `set_size_at_parametric_points!` stores normalized [0,1] positions;
-        # `forced` and `param_sizes` live in the curve's native frame.
-        s0,s1=_model_curve_param_bounds(m,etag,caller)
-        list=get!(forced,etag,Float64[])
-        for (param,size) in entries
-            p=s0+only(param)*(s1-s0)
-            p in list || push!(list,p)
-            param_sizes[(etag,p)]=size
-        end
-        sort!(list)
     end
     for (curve,list) in forced
         curve in boundary_curves || continue

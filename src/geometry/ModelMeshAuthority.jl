@@ -755,6 +755,15 @@ function _model_surface_cells_aligned(actual::MixedMesh,constructor::MixedMesh)
     return true
 end
 
+# Whether Surface receipt `constructor` is bound to `actual`, its Surface's
+# product: the same node UIDs with the same coordinates, owners and
+# parameters, and the same cell UIDs with the same family, owner, physical tag
+# and support (sorted node UIDs). Winding is not compared. A reversed cell
+# (`reverse_elements`, `reverse`) keeps its UID, support and place in the
+# receipt, as Gmsh's reverseElements reverses the MElement in place in its
+# face vector, and the hybrid Volume input reads each cell's winding from the
+# actual mesh: a reversed recombined box Face meshes as Gmsh meshes it.
+# Throws an ArgumentError naming the first difference.
 function _model_surface_constructor_binding(actual::MixedMesh,constructor::MixedMesh,
                                              caller::AbstractString)
     actual=_model_mesh_first_order_skeleton(actual,caller)
@@ -815,6 +824,56 @@ function _model_surface_constructor_binding(actual::MixedMesh,constructor::Mixed
     length(seen)==length(cells) || throw(ArgumentError(
         "$caller: Surface constructor input omits actual cells"))
     return nothing
+end
+
+# A receipt binds its producer's node and cell order to the actual product
+# through node and cell UIDs, and holds the producer's winding; the coordinates
+# and parameters it holds are those of its nodes when it was made. An edit that
+# moves nodes and keeps every identity (API `set_node`, like Gmsh's setNode on
+# the MVertex its GFace vectors hold) leaves that binding as it was: the
+# receipt follows its nodes, as `set_point_coordinates!` and a GEO coordinate
+# rebuild move the receipts they reach. The result is the receipt with the
+# `actual` coordinates and parameters of its moved nodes, in arrays of its own,
+# and everything else shared. `nothing` when no node moved or a node identity
+# (UID set, owner) differs; the caller's binding check of the result decides
+# the cells.
+function _model_surface_constructor_moved(actual::MixedMesh,constructor::MixedMesh,
+                                          caller::AbstractString)
+    actual=_model_mesh_first_order_skeleton(actual,caller)
+    data=actual.entity_data;receipt=constructor.entity_data
+    data!==nothing && receipt!==nothing || return nothing
+    count=nnodes(constructor)
+    count==nnodes(actual)==length(data.external_node_tags)==length(data.node_entities)==
+        length(data.node_parametric)==length(receipt.external_node_tags)==
+        length(receipt.node_entities)==length(receipt.node_parametric) || return nothing
+    rows=Dict{UInt64,Int32}();sizehint!(rows,count)
+    for (row,uid) in enumerate(data.external_node_tags)
+        rows[uid]=Int32(row)
+    end
+    length(rows)==count || return nothing
+    coords=copy(constructor.coords)
+    parameters=Elements._detached_mixed_parameters(receipt.node_parametric)
+    moved=false
+    for (row,uid) in enumerate(receipt.external_node_tags)
+        bound=get(rows,uid,Int32(0))
+        bound>0 && receipt.node_entities[row]==data.node_entities[bound] || return nothing
+        for axis in 1:3
+            value=actual.coords[axis,bound]
+            isequal(coords[axis,row],value) && continue
+            coords[axis,row]=value;moved=true
+        end
+        value=data.node_parametric[bound]
+        isequal(parameters[row],value) && continue
+        parameters[row]=value;moved=true
+    end
+    moved || return nothing
+    metadata=Elements.MixedEntityData(Elements._OWNED_MIXED_ENTITY_DATA,receipt.entities,
+        receipt.node_entities,parameters,receipt.external_node_tags,receipt.block_entities,
+        receipt.external_element_tags,receipt.native_mesh_tags)
+    return MixedMesh(Elements._OWNED_MIXED_MESH,coords,constructor.blocks,
+        constructor.physical_names,metadata,constructor.elementary_entities,
+        constructor.periodic_links,constructor.ancillary_sections,constructor.data_sections,
+        constructor.partition_data)
 end
 
 # `adopt=true`: `actual` is a shared cut made for this call and dropped after
@@ -1037,16 +1096,19 @@ end
 # of optimize()).
 const _ModelMeshPrimaryKey=Tuple{Symbol,NTuple{8,UInt64}}
 
+# Odd-even transposition: eight phases sort eight entries. Each phase is a
+# function of its own: a closure that captured the tuple the loop reassigns
+# boxed it, at tens of heap objects a key.
 @inline function _model_mesh_sort8(t::NTuple{8,UInt64})
-    # Odd-even transposition: eight phases sort eight entries.
     for phase in 1:8
-        odd=isodd(phase)
-        t=ntuple(8) do i
-            j=odd ? (isodd(i) ? i+1 : i-1) : (i==1 || i==8 ? i : (iseven(i) ? i+1 : i-1))
-            i==j ? t[i] : (i<j ? min(t[i],t[j]) : max(t[i],t[j]))
-        end
+        t=_model_mesh_sort8_phase(t,isodd(phase))
     end
     return t
+end
+
+@inline _model_mesh_sort8_phase(t::NTuple{8,UInt64},odd::Bool)=ntuple(Val(8)) do i
+    j=odd ? (isodd(i) ? i+1 : i-1) : (i==1 || i==8 ? i : (iseven(i) ? i+1 : i-1))
+    i==j ? t[i] : (i<j ? min(t[i],t[j]) : max(t[i],t[j]))
 end
 
 function _model_mesh_primary_key(family,tags)::_ModelMeshPrimaryKey
@@ -1102,6 +1164,58 @@ end
 _model_mesh_primary_catalog(mesh::MixedMesh;include_supports=false)=
     (_model_mesh_primary_cells(mesh;include_supports),_model_mesh_primary_identities(mesh))
 
+# Whether row `old_row` of `previous` and row `new_row` of `mesh` hold the
+# same node: the same owner, coordinates and parameters, compared as
+# `isequal` compares them. Nothing is sliced.
+@inline function _model_mesh_unchanged_node(previous::MixedMesh,old_row::Integer,
+        mesh::MixedMesh,new_row::Integer)
+    previous.entity_data.node_entities[old_row]==mesh.entity_data.node_entities[new_row] ||
+        return false
+    for axis in 1:3
+        isequal(previous.coords[axis,old_row],mesh.coords[axis,new_row]) || return false
+    end
+    return isequal(previous.entity_data.node_parametric[old_row],
+        mesh.entity_data.node_parametric[new_row])
+end
+
+# One carrier block of `_model_mesh_rebound_carrier`: its cells over the
+# carrier's rebound rows, or `nothing` when a cell loses its actual identity.
+# The cell of each label is found through a table from label to cell position
+# (`_model_mesh_cell_positions`) and read in place.
+function _model_mesh_rebound_carrier_block(previous::_ModelMeshAuthority,mesh::MixedMesh,
+        bi::Int,msh,cells::Matrix{Int32},old_cells,element_tag_map,table::Vector{UInt64},
+        sparse::Dict{UInt64,UInt64},dense::Bool,inverse::Vector{Int32},include_supports::Bool)
+    family=msh_family(msh);width=size(cells,1)
+    old_tags=previous.mesh.entity_data.external_node_tags
+    rebound=similar(cells)
+    for column in axes(cells,2)
+        old_tag=if old_cells!==nothing
+            width<=8 || throw(ArgumentError("primary cell with $width nodes"))
+            key=(family,_model_mesh_sort8(ntuple(i->i<=width ?
+                UInt64(old_tags[previous.carrier_rows[cells[i,column]]]) : typemax(UInt64),8)))
+            get(old_cells,key,nothing)
+        else
+            previous.carrier_cells[bi][column]
+        end
+        old_tag!==nothing || return nothing
+        tag=element_tag_map===nothing ? old_tag : get(element_tag_map,old_tag,nothing)
+        tag===nothing && return nothing
+        packed=dense ? (0<tag<=length(table) ? table[tag] : UInt64(0)) : get(sparse,tag,UInt64(0))
+        packed==0 && return nothing
+        block=mesh.blocks[Int(packed>>32)]::ElementBlock
+        msh_family(block.msh)===family || return nothing
+        current=Int(packed&0xffffffff)
+        (include_supports ? size(block.nodes,1) : _msh_primary_nodes(family))==width ||
+            return nothing
+        for slot in 1:width
+            node=inverse[block.nodes[slot,current]]
+            node>0 || return nothing
+            rebound[slot,column]=node
+        end
+    end
+    return rebound
+end
+
 function _model_mesh_rebound_carrier(previous::_ModelMeshAuthority,mesh::MixedMesh;
         node_tag_map=nothing,element_tag_map=nothing)
     carrier=previous.carrier
@@ -1114,60 +1228,44 @@ function _model_mesh_rebound_carrier(previous::_ModelMeshAuthority,mesh::MixedMe
     all(>(0),rows) && allunique(rows) || return nothing,Int32[]
     inverse=zeros(Int32,nnodes(mesh));inverse[rows]=Int32.(1:length(rows))
     # Only what is read: the old identities when the carrier has no cell
-    # labels, the new labels' cells always.
+    # labels, where each new label's cell sits always. A new cell is read in
+    # place: the table of every cell with a view of its nodes this used to
+    # build, and a node vector per cell, were most of a rebind's allocations.
     old_cells=isempty(previous.carrier_cells) ? _model_mesh_primary_identities(previous.mesh) : nothing
     include_supports=carrier isa MixedMesh && any(block->msh_spec(block.msh).order>1,carrier.blocks)
-    new_cells=_model_mesh_primary_cells(mesh;include_supports)
+    table,sparse,dense=_model_mesh_cell_positions(mesh)
     output=Matrix{Int32}[]
     for (bi,(msh,cells)) in enumerate(_model_mesh_carrier_blocks(carrier))
-        family=msh_family(msh)
-        rebound=similar(cells)
-        for column in axes(cells,2)
-            old_tag=if isempty(previous.carrier_cells)
-                key=_model_mesh_primary_key(family,old_tags[previous.carrier_rows[cells[:,column]]])
-                get(old_cells,key,nothing)
-            else
-                previous.carrier_cells[bi][column]
-            end
-            old_tag!==nothing || return nothing,Int32[]
-            tag=element_tag_map===nothing ? old_tag : get(element_tag_map,old_tag,nothing)
-            current=get(new_cells,tag,nothing)
-            current!==nothing && current[1]===family || return nothing,Int32[]
-            nodes=current[2]
-            length(nodes)==size(cells,1) || return nothing,Int32[]
-            all(node->inverse[node]>0,nodes) || return nothing,Int32[]
-            rebound[:,column]=inverse[nodes]
-        end
+        rebound=_model_mesh_rebound_carrier_block(previous,mesh,bi,msh,cells,old_cells,
+            element_tag_map,table,sparse,dense,inverse,include_supports)
+        rebound===nothing && return nothing,Int32[]
         push!(output,rebound)
     end
+    # A node the edit left as it was keeps the carrier's own coordinates (and
+    # parameters); any other takes the actual mesh's.
+    coords=mesh.coords[:,rows]
     rebound=if carrier isa Mesh
-        coords=copy(mesh.coords[:,rows])
         for (slot,(old_row,new_row)) in enumerate(zip(previous.carrier_rows,rows))
-            unchanged=previous.mesh.entity_data.node_entities[old_row]==mesh.entity_data.node_entities[new_row] &&
-                isequal(previous.mesh.coords[:,old_row],mesh.coords[:,new_row]) &&
-                isequal(previous.mesh.entity_data.node_parametric[old_row],
-                        mesh.entity_data.node_parametric[new_row])
-            unchanged && (coords[:,slot]=carrier.coords[:,slot])
+            _model_mesh_unchanged_node(previous.mesh,old_row,mesh,new_row) || continue
+            for axis in axes(coords,1)
+                coords[axis,slot]=carrier.coords[axis,slot]
+            end
         end
         Mesh(coords;segs=output[1],tris=output[2],tets=output[3],
              seg_tag=carrier.seg_tag,tri_tag=carrier.tri_tag,tet_tag=carrier.tet_tag)
     else
         blocks=ElementBlock[ElementBlock(block.msh,nodes,block.tags) for
             (block,nodes) in zip(carrier.blocks,output)]
-        coords=copy(mesh.coords[:,rows])
         old_data=carrier.entity_data
         data=nothing
         if old_data!==nothing
             parameters=deepcopy(mesh.entity_data.node_parametric[rows])
             for (slot,(old_row,new_row)) in enumerate(zip(previous.carrier_rows,rows))
-                unchanged=previous.mesh.entity_data.node_entities[old_row]==mesh.entity_data.node_entities[new_row] &&
-                    isequal(previous.mesh.coords[:,old_row],mesh.coords[:,new_row]) &&
-                    isequal(previous.mesh.entity_data.node_parametric[old_row],
-                            mesh.entity_data.node_parametric[new_row])
-                if unchanged
-                    coords[:,slot]=carrier.coords[:,slot]
-                    parameters[slot]=old_data.node_parametric[slot]
+                _model_mesh_unchanged_node(previous.mesh,old_row,mesh,new_row) || continue
+                for axis in axes(coords,1)
+                    coords[axis,slot]=carrier.coords[axis,slot]
                 end
+                parameters[slot]=old_data.node_parametric[slot]
             end
             data=Elements._native_mixed_entity_data(mesh.entity_data.entities;
                 node_entities=mesh.entity_data.node_entities[rows],node_parametric=parameters,
@@ -1353,22 +1451,46 @@ function _model_mesh_rebind_authority(previous::_ModelMeshAuthority,mesh::MixedM
     end
     result=_model_mesh_with_producer_rows(authority,produced)
     # Constructor receipts stay bound only while the rebound product keeps the
-    # same node/cell identities; retain each receipt that still validates and
-    # drop the ones the new mesh genuinely invalidated. Each receipt is checked
-    # on its own, and the table is bound once: binding replaces the whole
-    # receipt table, so binding them one after the other kept only the last.
+    # same node/cell identities; retain each receipt that still validates,
+    # move the ones whose bound nodes only moved, and drop the ones the new
+    # mesh genuinely invalidated. Each receipt is checked on its own, and the
+    # table is bound once: binding replaces the whole receipt table, so
+    # binding them one after the other kept only the last.
     retained=Dict{Tuple{Int,Int32},MixedMesh}()
     for (owner,receipt) in previous.surface_constructor_inputs
-        try
-            _model_mesh_with_surface_constructor_inputs(result,Dict(owner=>receipt))
-        catch err
-            err isa ArgumentError || rethrow()
-            continue
-        end
-        retained[owner]=receipt
+        bound=_model_mesh_rebound_surface_constructor(result,owner,receipt)
+        bound===nothing || (retained[owner]=bound)
     end
     isempty(retained) && return result
     return _model_mesh_with_surface_constructor_inputs(result,retained;trusted=keys(retained))
+end
+
+# The receipt of `owner` over a rebound authority: the receipt itself while
+# it still validates; else, when only bound node coordinates and parameters
+# changed, the receipt moved with its nodes (`_model_surface_constructor_moved`)
+# once it validates; else `nothing`.
+function _model_mesh_rebound_surface_constructor(authority::_ModelMeshAuthority,owner,receipt)
+    caller="Surface constructor input"
+    try
+        _model_mesh_with_surface_constructor_inputs(authority,Dict(owner=>receipt);caller)
+        return receipt
+    catch err
+        err isa ArgumentError || rethrow()
+    end
+    owner[1]==2 && haskey(authority.products,owner) || return nothing
+    try
+        # The view `_model_mesh_with_surface_constructor_inputs` validates
+        # against, read and dropped here: the moved receipt copies its values.
+        actual=_model_mesh_product(authority,2,Int(owner[2]);caller,
+            producer_order=true,first_order=true,shared=true)
+        moved=_model_surface_constructor_moved(actual,receipt,caller)
+        moved===nothing && return nothing
+        _model_surface_constructor_binding(actual,moved,caller)
+        return moved
+    catch err
+        err isa ArgumentError || rethrow()
+        return nothing
+    end
 end
 
 # Attached cells can survive a geometry edit or a merge. A single meshed

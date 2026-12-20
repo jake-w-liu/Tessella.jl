@@ -78,8 +78,18 @@ end
             ncells=get(fixture,:recombine,false) ? 10 : count==2 ? 1 : tri==1 ? 16 : 28
             @test sum(block->size(block.nodes,2),blocks(mesh))==ncells
             spec,signed,sides,_,_,_,_,_,_=M._transfinite_surface_sides(execution.model,1,"test")
-            tri==1 && isempty(spec.corners) &&
+            # Both triangle algorithms take the unsigned GEdgeLoop corner
+            # frame: the collapsed apex of `{-3,-2,-1}` is Point 3, the
+            # storage begin of its first Curve (Gmsh 4.15.2 corner degrees
+            # P1,P2,P3 = 2,1,4; `{1,2,3}` gives 4,2,1).
+            isempty(spec.corners) &&
                 ((_,sides)=M._transfinite_chained_tri(execution.model,signed,sides,1,"test"))
+            if tri==0 && count==5
+                corner_row(p)=findfirst(c->Tuple(c)==p,collect(eachcol(mesh.coords)))
+                degree=[sum(==(corner_row(p)),mesh.tris)
+                        for p in ((0.0,0.0,0.0),(1.0,0.0,0.0),(0.0,1.0,0.0))]
+                @test degree==(fixture.sign==1 ? [4,2,1] : [2,1,4])
+            end
             kernel=if tri==1
                 get(fixture,:recombine,false) ?
                     Tessella.TransfiniteTriangle.mesh_transfinite_triangle_patch(sides...;arrangement=spec.arrangement) :

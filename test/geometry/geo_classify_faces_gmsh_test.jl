@@ -179,4 +179,95 @@ end
     end
 end
 
+# A mesh with no triangle takes the element-record classifier: an n x n quad
+# grid gives one surface (its interior nodes), one closed boundary curve and
+# its seam point, with fresh element tags following the n^2 quads.
+@testset "quadrangle-only classification keeps every node and numbers its new cells" begin
+    M = Tessella.Model
+    n = 12
+    model = M.GeoModel()
+    M.add_discrete_entity!(model, 2, 1)
+    position(tag) = ((tag - 1) % (n + 1) / n, (tag - 1) ÷ (n + 1) / n, 0.0)
+    tags = collect(1:(n + 1)^2)
+    M.add_discrete_nodes!(model, 2, 1, tags, Float64[c for tag in tags for c in position(tag)])
+    conn = Int[]
+    for j in 0:n-1, i in 0:n-1
+        a = j * (n + 1) + i + 1
+        append!(conn, (a, a + 1, a + n + 2, a + n + 1))
+    end
+    M.add_discrete_elements!(model, 2, 1, [3], [collect(1:n^2)], [conn])
+    M.classify_surfaces!(model; angle = pi / 4)
+    records(dim) = [record for (key, record) in model.discrete if key[1] == dim]
+    surface = only(records(2)); curve = only(records(1)); point = only(records(0))
+    @test sort(surface.element_tags) == 1:n^2
+    @test curve.element_types == fill(Int32(1), 4n)
+    @test curve.element_tags == UInt64(n^2) .+ (1:4n)
+    @test point.element_tags == [UInt64(n^2 + 4n + 1)]
+    @test length(point.node_tags) == 1
+    @test length(curve.node_tags) == 4n - 1
+    @test length(surface.node_tags) == (n - 1)^2
+    @test sort!(vcat(point.node_tags, curve.node_tags, surface.node_tags)) == tags
+    for record in (point, curve, surface), (column, tag) in enumerate(record.node_tags)
+        @test Tuple(record.node_coords[:, column]) == position(Int(tag))
+    end
+end
+
+# The folded-patch fallback places free vertices at the barycentre of their
+# distinct neighbours (a Tutte map): on a short open cylinder every interior
+# vertex stays between the two boundary circles, so the remesh uses all of
+# them and has as many triangles as the retained patch.
+@testset "polygon-domain remesh of a folded patch keeps every vertex" begin
+    M = Tessella.Model
+    nt, nz = 24, 4
+    ring(k) = [(cos(2pi * i / nt), sin(2pi * i / nt), k / nz) for i in 0:nt-1]
+    boundary = vcat(ring(0), ring(nz))
+    interior = reduce(vcat, [ring(k) for k in 1:nz-1])
+    index(k, i) = Int32(k == 0 ? i + 1 : k == nz ? nt + i + 1 : 2nt + (k - 1) * nt + i + 1)
+    points = vcat(boundary, interior)
+    retained = NTuple{3,Int32}[]
+    for k in 0:nz-1, i in 0:nt-1
+        a = index(k, i); b = index(k, mod(i + 1, nt)); c = index(k + 1, mod(i + 1, nt)); d = index(k + 1, i)
+        push!(retained, (a, b, c), (a, c, d))
+    end
+    edges = NTuple{2,Int32}[]
+    for t in retained
+        push!(edges, (t[1], t[2]), (t[2], t[3]), (t[3], t[1]))
+    end
+    reference = [(points[t[1]], points[t[2]], points[t[3]]) for t in retained]
+    loops = [Int32.(1:nt), Int32.(nt+1:2nt)]
+    triangles = M._model_polygon_domain_remesh(boundary, loops, interior, edges,
+                                               p -> (p[1], p[2]), reference)
+    @test triangles !== nothing
+    @test length(triangles) == length(retained)
+    @test sort!(unique!(Int32[v for t in triangles for v in t])) == 1:length(points)
+    @test M._model_remesh_component_count(triangles) == 1
+    @test !M._model_remesh_self_intersects(triangles, points)
+end
+
+# The least-squares-plane parametrization stores each node's coordinates in
+# the patch's principal frame (here the x and y extents of a 2:1 grid).
+@testset "least-squares plane parameters of a discrete patch" begin
+    M = Tessella.Model
+    model = M.GeoModel()
+    M.add_discrete_entity!(model, 2, 1)
+    nx, ny = 8, 4
+    coordinates = Float64[c for j in 0:ny for i in 0:nx for c in (2i / nx, j / ny, 0.0)]
+    M.add_discrete_nodes!(model, 2, 1, collect(1:(nx + 1) * (ny + 1)), coordinates)
+    conn = Int[]
+    for j in 0:ny-1, i in 0:nx-1
+        a = j * (nx + 1) + i + 1
+        append!(conn, (a, a + 1, a + nx + 2, a, a + nx + 2, a + nx + 1))
+    end
+    M.add_discrete_elements!(model, 2, 1, [2], [collect(1:length(conn) ÷ 3)], [conn])
+    record = model.discrete[(2, 1)]
+    M._parametrize_discrete_surface!(model, record, M._model_record_node_coords(model), "test")
+    @test size(record.node_params) == (2, length(record.node_tags))
+    for (column, tag) in enumerate(record.node_tags)
+        x, y = coordinates[3tag - 2], coordinates[3tag - 1]
+        @test abs(record.node_params[1, column]) ≈ abs(x - 1.0) atol = 1e-12
+        @test abs(record.node_params[2, column]) ≈ abs(y - 0.5) atol = 1e-12
+    end
+    @test record.geometry_parametrized
+end
+
 end

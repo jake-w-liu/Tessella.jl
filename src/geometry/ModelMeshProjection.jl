@@ -8,22 +8,37 @@ function _model_mesh_projection_input(m::GeoModel,mesh,dimension::Int,tag::Int,c
     product=get(authority.products,owner,nothing)
     product!==nothing || throw(ArgumentError(
         "$caller: input does not identify a current actual entity product"))
-    actual=authority.mesh;stored=actual.entity_data;data=mesh.entity_data
-    positions=Dict(stored.external_node_tags[row]=>row for row in product.rows)
+    # Concrete from here on: the per-node checks below read these stores.
+    actual=authority.mesh::MixedMesh
+    stored=actual.entity_data::MixedEntityData
+    data=mesh.entity_data::MixedEntityData
+    positions=Dict{UInt64,Int32}()
+    sizehint!(positions,length(product.rows))
+    for row in product.rows
+        positions[stored.external_node_tags[row]]=row
+    end
     length(positions)==nnodes(mesh) || throw(ArgumentError(
         "$caller: input node set does not match the current actual entity product"))
     rows=Vector{Int32}(undef,nnodes(mesh))
+    size(mesh.coords,1)==size(actual.coords,1) || throw(ArgumentError(
+        "$caller: input coordinates do not match their current actual node labels"))
+    # Owners are few and nodes many: each owner's metadata is compared once.
+    # Compared per node, its untyped field reads boxed some 30 objects a node.
+    checked=Set{eltype(data.node_entities)}()
     for row in eachindex(rows)
         bound=get(positions,data.external_node_tags[row],Int32(0))
         bound>0 || throw(ArgumentError(
             "$caller: input node label is absent from the current actual entity product"))
-        mesh.coords[:,row]==actual.coords[:,bound] || throw(ArgumentError(
-            "$caller: input coordinates do not match their current actual node labels"))
+        for axis in axes(mesh.coords,1)
+            mesh.coords[axis,row]==actual.coords[axis,bound] || throw(ArgumentError(
+                "$caller: input coordinates do not match their current actual node labels"))
+        end
         data.node_entities[row]==stored.node_entities[bound] &&
             data.node_parametric[row]==stored.node_parametric[bound] || throw(ArgumentError(
             "$caller: input ownership or parameters do not match their current actual node labels"))
         rows[row]=bound
         node_owner=data.node_entities[row]
+        node_owner in checked && continue
         supplied=get(data.entities,node_owner,nothing)
         current=get(stored.entities,node_owner,nothing)
         supplied!==nothing && current!==nothing || throw(ArgumentError(
@@ -32,6 +47,7 @@ function _model_mesh_projection_input(m::GeoModel,mesh,dimension::Int,tag::Int,c
             getfield(supplied,field)==getfield(current,field) || throw(ArgumentError(
                 "$caller: input entity metadata does not match its current actual owner"))
         end
+        push!(checked,node_owner)
     end
     supplied=get(data.entities,owner,nothing);current=get(stored.entities,owner,nothing)
     supplied!==nothing && current!==nothing || throw(ArgumentError(
@@ -45,9 +61,11 @@ function _model_mesh_projection_input(m::GeoModel,mesh,dimension::Int,tag::Int,c
         slots[tags[column]]=(block_index,column)
     end
     seen=Set{UInt64}()
-    for (block_index,block) in enumerate(mesh.blocks)
-        block isa ElementBlock && msh_dimension(block.msh)==dimension || throw(ArgumentError(
+    for (block_index,mixed) in enumerate(mesh.blocks)
+        mixed isa ElementBlock && msh_dimension(mixed.msh)==dimension || throw(ArgumentError(
             "$caller: actual input must contain only the selected entity's cell dimension"))
+        # Narrowed once: read through the block union, every cell access boxed.
+        block=mixed::ElementBlock
         for column in axes(block.nodes,2)
             data.block_entities[block_index][column]==tag || throw(ArgumentError(
                 "$caller: input cell owner does not match the selected actual entity"))

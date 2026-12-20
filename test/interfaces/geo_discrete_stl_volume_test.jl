@@ -106,4 +106,33 @@ end
     end
 end
 
+# Mesh node tags are UInt64 (Gmsh's std::size_t): orienting a discrete Volume
+# whose nodes are numbered beyond typemax(Int32) keeps their labels. With a
+# tetrahedron in the Volume, Gmsh 4.15.2 reverses the four inward triangles
+# (1,2,3) -> (1,3,2) and so on, which makes them outward.
+@testset "outward orientation keeps node labels beyond Int32" begin
+    M = Tessella.Model
+    model = M.GeoModel()
+    M.add_discrete_entity!(model, 2, 1)
+    M.add_discrete_entity!(model, 3, 1, [(2, 1)])
+    labels = UInt64(3_000_000_000) .+ UInt64[1, 2, 3, 4]
+    points = Dict(zip(labels, ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))))
+    M.add_discrete_nodes!(model, 2, 1, labels, [0.0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1])
+    inward = ((1, 2, 3), (1, 4, 2), (2, 4, 3), (1, 3, 4))
+    M.add_discrete_elements!(model, 2, 1, [2], [UInt64[11, 12, 13, 14]],
+                             [UInt64[labels[i] for face in inward for i in face]])
+    M.add_discrete_elements!(model, 3, 1, [4], [UInt64[21]], [labels])
+    M.set_outward_orientation!(model, 1)
+    record = model.discrete[(2, 1)]
+    @test record.element_tags == UInt64[11, 12, 13, 14]
+    for (nodes, (i, j, k)) in zip(record.element_nodes, inward)
+        @test collect(nodes) == labels[[i, k, j]]
+        a, b, c = (points[node] for node in nodes)
+        u = b .- a; v = c .- a
+        normal = (u[2] * v[3] - u[3] * v[2], u[3] * v[1] - u[1] * v[3], u[1] * v[2] - u[2] * v[1])
+        outward = (a .+ b .+ c) ./ 3 .- 0.25
+        @test sum(normal .* outward) > 0
+    end
+end
+
 end

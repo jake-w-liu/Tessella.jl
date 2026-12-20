@@ -133,16 +133,43 @@ end
         end
     end
 end
+receipt()=get(A.CURRENT[].meshing.mesh_authority.surface_constructor_inputs,(2,Int32(101)),nothing)
 @testset "one reversed actual polygon Tri rejects atomically" begin
     session() do
         cube(first(POLYGONS));A.mesh.generate(2)
         tags=A.mesh.get_elements(2,101)[2][1]
         @test length(tags)==3
+        constructor=receipt()
+        @test constructor!==nothing
         A.mesh.reverse_elements([first(tags)]);A.option("Mesh.MeshOnlyEmpty",1)
+        # The reversed Tri keeps its UID, support and place, as Gmsh's
+        # reverseElements keeps the reversed element in its face vector: the
+        # sheet keeps its constructor receipt. The admission then rejects the
+        # sheet, whose two Tris now traverse their shared edge alike.
+        @test receipt()===constructor
         before=snapshot()
         failure=try;A.mesh.generate(3);nothing;catch error;error isa InterruptException && rethrow();error;end
-        @test failure isa ArgumentError && occursin("embedded Surface lacks its owned actual Surface constructor",sprint(showerror,failure))
+        @test failure isa ArgumentError && occursin("embedded Surface has incoherent or nonmanifold actual triangle edges",sprint(showerror,failure))
         @test snapshot()==before
+    end
+end
+# Reversing every Tri keeps the sheet coherent. Gmsh 4.15.2 meshes the Region
+# as without the reversal: 49 Tet4 and 6 Pyramid5.
+@testset "every reversed actual polygon Tri keeps a coherent sheet" begin
+    session() do
+        cube(first(POLYGONS));A.mesh.generate(2)
+        tags=A.mesh.get_elements(2,101)[2][1]
+        constructor=receipt()
+        A.mesh.reverse_elements(collect(tags));A.option("Mesh.MeshOnlyEmpty",1)
+        @test constructor!==nothing && receipt()===constructor
+        A.mesh.generate(3)
+        families,labels,_=A.mesh.get_elements(3,1)
+        counts=Dict(Int(family)=>length(uids) for (family,uids) in zip(families,labels))
+        @test Set(keys(counts))==Set([4,7]) && counts[7]==6
+        if Sys.iswindows() && Sys.ARCH===:x86_64
+            @test counts==Dict(4=>49,7=>6)
+        end
+        @test Tessella.validate(A.mesh.get()).ok
     end
 end
 end
