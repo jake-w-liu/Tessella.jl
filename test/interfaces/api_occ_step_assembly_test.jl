@@ -106,8 +106,8 @@ end
         # Placement origins use their own representation's length unit.
         # The parent is in centimetres, the part is still in millimetres.
         # The two representations can also share an origin placement.
-        extra=replace(extra,"#9017),#345"=>"#9017),#9051",
-                      "(#9013,#9015,#9017)"=>"(#11,#9013,#9015,#9017)") * """
+        extra=replace(extra,"(#9013,#9015,#9017),#345"=>
+                      "(#11,#9013,#9015,#9017),#9051") * """
             #9051 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#9052)) REPRESENTATION_CONTEXT('parent','3D') );
             #9052 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );
             """
