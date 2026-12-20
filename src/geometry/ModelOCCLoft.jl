@@ -1268,7 +1268,11 @@ function _pipe_min_rotation(a,b)
     return _occ_rotation_matrix((x,y,z),atan(s,c))
 end
 
-function _model_occ_add_pipe!(m::GeoModel,tag,profile,wire_tag)
+# The pipe binds its transported sections before the loft can refuse them.
+_model_occ_add_pipe!(m::GeoModel,tag,profile,wire_tag)=_model_occ_transaction(
+    ()->_model_occ_add_pipe_build!(m,tag,profile,wire_tag),m)
+
+function _model_occ_add_pipe_build!(m::GeoModel,tag,profile,wire_tag)
     caller="OCC.addPipe"
     kernel=m.occ_kernel
     make_solid=false
@@ -1280,6 +1284,10 @@ function _model_occ_add_pipe!(m::GeoModel,tag,profile,wire_tag)
         wires=kernel.shapes[fid].children
         isempty(wires) && throw(ArgumentError(
             "$caller: profile face has no boundary"))
+        # The sections loft the outer wire only: a hole would silently
+        # fill (an annulus 1/0.5 swept by 1 measured π, not 3π/4).
+        length(wires)==1 || throw(ArgumentError(
+            "$caller: pipes of faces with holes are not supported"))
         profile_uses=kernel.shapes[wires[1]].geometry.uses
         make_solid=true
     else
@@ -1821,7 +1829,12 @@ end
 #
 # Restricted to planar-faced solids — curved faces reject loudly (analytic
 # curved offsets remain with the 3-D fillet backlog).
-function _model_occ_thick_solid(m::GeoModel,tag,volume_tag,exclude_tags,
+# The offset solid's points, faces and shells bind before `add_volume`
+# can refuse the requested tag.
+_model_occ_thick_solid(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
+    ()->_model_occ_thick_solid_build(m,args...;kwargs...),m)
+
+function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
                                 offset;caller="OCC.addThickSolid")
     kernel=m.occ_kernel
     vt=abs(_model_occ_requested_tag(volume_tag,caller))
@@ -2089,7 +2102,11 @@ end
 # are published through the same shared-edge path `addThickSolid` uses;
 # kept faces are re-bound fresh from their polygons (half-space
 # membership can grow their extent past the original wire).
-function _model_occ_defeature(m::GeoModel,volume_tag,remove_tags;
+# The rebuilt faces bind before the closure check of the kept planes.
+_model_occ_defeature(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
+    ()->_model_occ_defeature_build(m,args...;kwargs...),m)
+
+function _model_occ_defeature_build(m::GeoModel,volume_tag,remove_tags;
                               caller="OCC.defeature")
     kernel=m.occ_kernel
     vt=abs(_model_occ_requested_tag(volume_tag,caller))
@@ -2349,7 +2366,13 @@ end
 # every curve, one per curve, or a pair per curve (on the given surface,
 # then on the other face of the edge). A surface tag 0 leaves the choice
 # to the first face that uses the edge.
-function _model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,
+_model_occ_chamfer(m::GeoModel,volume_tags,curve_tags,
+                   surface_tags::AbstractVector,distances::AbstractVector;
+                   kwargs...)=_model_occ_transaction(
+    ()->_model_occ_chamfer_build(m,volume_tags,curve_tags,surface_tags,
+                                 distances;kwargs...),m)
+
+function _model_occ_chamfer_build(m::GeoModel,volume_tags,curve_tags,
                             surface_tags::AbstractVector,
                             distances::AbstractVector;
                             caller="OCC.chamfer")
@@ -3968,7 +3991,12 @@ function _occ_fillet_sweep_rebuild!(m,kernel,specs,wires_of,frev_of,
     return nothing
 end
 
-function _model_occ_fillet(m::GeoModel,volume_tags,curve_tags,radii;
+# A fillet rebuilds faces and releases the old shell before its later
+# checks (mixed rim kinds, corner blends) can still refuse the request.
+_model_occ_fillet(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
+    ()->_model_occ_fillet_build(m,args...;kwargs...),m)
+
+function _model_occ_fillet_build(m::GeoModel,volume_tags,curve_tags,radii;
                            caller="OCC.fillet")
     kernel=m.occ_kernel
     rs=radii isa AbstractVector ? Float64[Float64(r) for r in radii] :

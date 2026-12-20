@@ -306,3 +306,52 @@ end
         A.finalize()
     end
 end
+
+@testset "A refused fillet or chamfer leaves the kernel unchanged" begin
+    # Gmsh validates before it edits OCC_Internals. Tessella's builders
+    # refuse some requests late (after rebuilding faces): the kernel and
+    # the entity list must still be the ones from before the call.
+    A.initialize(); occ=A.model.occ
+    try
+        A.option("General.Terminal",0)
+        b=occ.add_box(0,0,0,1,1,1); c=occ.add_cylinder(0.5,0.5,-0.1,0,0,1.2,0.2)
+        out,_=occ.cut([(3,b)],[(3,c)]); occ.synchronize(); v=out[1][2]
+        top=[t for (d,t) in occ.get_entities_in_bounding_box(
+                 -0.01,-0.01,0.99,1.01,0.01,1.01;dim=1)]
+        rim=[t for (d,t) in occ.get_entities_in_bounding_box(
+                 0.29,0.29,0.99,0.71,0.71,1.01;dim=1)]
+        m=A._with_model(identity); k0=deepcopy(m.occ_kernel); e0=occ.get_entities()
+        ok=try
+            occ.fillet([v],vcat(top,rim),[0.05]); true
+        catch err
+            err isa ArgumentError || rethrow(); false
+        end
+        if ok   # Gmsh 4.15.2 builds this one
+            occ.synchronize()
+            @test occ.get_mass(3,v)≈0.8730879495171546 rtol=1e-6
+        else
+            @test m.occ_kernel==k0
+            @test occ.get_entities()==e0
+        end
+        # a 1e-6 box chamfered at two edges by 1e-7 fails while building a
+        # face, after the old shell was released (Gmsh refuses the scale)
+        A.model.add("tiny"); s=1e-6
+        w=occ.add_box(0,0,0,s,s,s); occ.synchronize()
+        edges=[t for (d,t) in occ.get_entities(1)
+               if maximum(abs.(occ.get_bounding_box(1,t)[1:3]))<1e-12][1:2]
+        faces=[A.model.get_adjacencies(1,t)[1][1] for t in edges]
+        m=A._with_model(identity); k0=deepcopy(m.occ_kernel)
+        threw=try
+            occ.chamfer([w],edges,faces,[0.1s]); false
+        catch err
+            err isa ArgumentError || rethrow(); true
+        end
+        if threw
+            @test m.occ_kernel==k0
+            occ.synchronize()
+            @test occ.get_mass(3,w)≈s^3 rtol=1e-9
+        end
+    finally
+        A.finalize()
+    end
+end

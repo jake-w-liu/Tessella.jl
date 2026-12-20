@@ -85,3 +85,39 @@ end
         A.finalize()
     end
 end
+
+@testset "addPipe refuses holes and leaves no debris on failure" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        # an annulus 1/0.5 swept by 1 is 3π/4 (Gmsh 4.15.2 2.35619); the
+        # loft of the outer wire alone filled the hole and measured π
+        co=occ.add_curve_loop([occ.add_circle(0,0,0,1)])
+        ci=occ.add_curve_loop([occ.add_circle(0,0,0,0.5)])
+        f=occ.add_plane_surface([co,ci])
+        w=occ.add_wire([occ.add_line(occ.add_point(0,0,0),occ.add_point(0,0,1))])
+        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
+        @test_throws ArgumentError occ.add_pipe((2,f),w)
+        @test m.occ_kernel==k0
+        # a cylinder's lateral face has no planar section: the loft fails
+        # after the transported sections were bound
+        A.model.add("lateral")
+        occ.add_cylinder(0,0,0,0,0,1,0.5); occ.synchronize()
+        lat=only(t for (d,t) in A.model.get_entities(2)
+                 if A.model.get_type(2,t)=="Cylinder")
+        w=occ.add_wire([occ.add_line(occ.add_point(0,0,0),occ.add_point(2,0,0))])
+        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel); e0=occ.get_entities()
+        threw=try
+            occ.add_pipe((2,lat),w); false
+        catch err
+            err isa ArgumentError || rethrow(); true
+        end
+        if threw
+            @test m.occ_kernel==k0
+            @test occ.get_entities()==e0
+        end
+    finally
+        A.finalize()
+    end
+end
