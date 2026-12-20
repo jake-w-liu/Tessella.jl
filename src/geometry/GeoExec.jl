@@ -10788,16 +10788,19 @@ function _geo_exec_visibility!(m::GeoModel,line::AbstractString,
     head===nothing && throw(ArgumentError(
         "execute_geo: malformed visibility statement: $line"))
     visible=head.captures[1]=="Show"
-    s=String(strip(s[nextind(s,lastindex(head.captures[1])+1):end]))
+    s=String(strip(s[nextind(s,lastindex(head.match)):end]))
     caller="execute_geo: $(head.captures[1])"
-    # Deprecated string form: `Show "text"` shows every entity whose name
-    # matches — Tessella stores names but a wildcard match over all names is
-    # still faithful.
-    if (qm=match(r"^\"(.*)\"\s*;?$",s))!==nothing ||
-       (qm=match(r"^'(.*)'\s*;?$",s))!==nothing
-        needle=String(qm.captures[1])
-        for ((dim,tag),name) in m.entity_names
-            name==needle && (m.entity_visibility[(dim,tag)]=visible)
+    # `Show {:}`/`Hide {:}` (`tDOTS` is `:` or `...`) and the deprecated
+    # `Show "text"`/`Hide "text"` forms are `setVisibility(-1, visible)`:
+    # every model entity, whatever the string says. Neither has a
+    # `Recursive` production.
+    quoted=match(r"^(?:\"[^\"]*\"|'[^']*')\s*;?$",s)!==nothing
+    dots=match(r"^\{\s*(?::|\.\.\.)\s*\}\s*;?$",s)!==nothing
+    if quoted || dots
+        recursive && _geo_syntax_abort(quoted ? "\"" :
+            (occursin("...",s) ? "..." : ":"))
+        for key in Base.inferencebarrier(Model.model_entities)(m)
+            m.entity_visibility[key]=visible
         end
         return nothing
     end
