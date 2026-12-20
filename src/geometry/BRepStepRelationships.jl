@@ -197,6 +197,9 @@ function _step_representation_units(resolve,entities,representations,::Type{T}) 
         for reference in entity.args[2]
             item=_deref_entity(entities,reference)
             item===nothing && continue
+            # A placement is interpreted in its own representation's
+            # units. Different products may share the same origin frame.
+            item.kind=="AXIS2_PLACEMENT_3D" && continue
             previous=get(factors,item.id,nothing)
             previous===nothing || previous==factor || throw(ArgumentError(
                 "import_step: solid #$(item.id) is declared in incompatible unit contexts"))

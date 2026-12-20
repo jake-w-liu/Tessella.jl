@@ -105,7 +105,9 @@ end
         @test m.occ.get_mass(3, 2) ≈ 1 rtol=1e-12
         # Placement origins use their own representation's length unit.
         # The parent is in centimetres, the part is still in millimetres.
-        extra=replace(extra,"#9017),#345"=>"#9017),#9051") * """
+        # The two representations can also share an origin placement.
+        extra=replace(extra,"#9017),#345"=>"#9017),#9051",
+                      "(#9013,#9015,#9017)"=>"(#11,#9013,#9015,#9017)") * """
             #9051 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#9052)) REPRESENTATION_CONTEXT('parent','3D') );
             #9052 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );
             """
@@ -126,7 +128,7 @@ end
         parent=9020
         for n in 1:20
             rep=10000+10n
-            extra*="#$rep = SHAPE_REPRESENTATION('',(#9013,#9015),#345);\n"
+            extra*="#$rep = SHAPE_REPRESENTATION('',(#9013,#9015),#9051);\n"
             extra*="#$(rep+1) = ( REPRESENTATION_RELATIONSHIP('','',#$parent,#$rep) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#9023) SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
             for j in (2,3)
                 extra*="#$(rep+j) = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#$(rep+1),#9022);\n"
