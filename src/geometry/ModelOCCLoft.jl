@@ -2958,6 +2958,10 @@ function _occ_fillet_circle_rebuild!(m,kernel,circ_specs,wires_of,frev_of,
         pco=ispl ? nothing : copy(fg.pcurves)
         vuvo=hasproperty(fg,:vertex_uv) ? copy(fg.vertex_uv) : nothing
         new_wtags=Int[]; new_wids=UInt64[]
+        # A seam is used twice by its face's wire: both uses must take the
+        # same truncated edge, the one its pcurve moves to (a second copy
+        # had no pcurve, and get_mass of a rim-filleted cylinder threw).
+        truncated=Dict{UInt64,UInt64}()
         for wid in wires_of[fid]
             uses=kernel.shapes[wid].geometry.uses
             changed=false; nuses=Tuple{UInt64,Bool}[]
@@ -2974,6 +2978,9 @@ function _occ_fillet_circle_rebuild!(m,kernel,circ_specs,wires_of,frev_of,
                     push!(nuses,(u,rev)); continue
                 end
                 changed=true
+                if haskey(truncated,u)
+                    push!(nuses,(truncated[u],rev)); continue
+                end
                 g2=kernel.shapes[u].geometry.geometry
                 tA=_occ_2df_param(g2,kernel.shapes[c1].geometry.point)
                 tB=_occ_2df_param(g2,kernel.shapes[c2].geometry.point)
@@ -2990,6 +2997,7 @@ function _occ_fillet_circle_rebuild!(m,kernel,circ_specs,wires_of,frev_of,
                     _ModelOCCShape(1,(kind=kernel.shapes[u].geometry.kind,
                                     geometry=rec),UInt64[c1,c2]))
                 kernel.next_shape=neid+UInt64(1)
+                truncated[u]=neid
                 push!(nuses,(neid,rev))
                 if pco!==nothing
                     oldt=_model_occ_shape_tag(kernel,u,caller)

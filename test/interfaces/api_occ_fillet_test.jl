@@ -355,3 +355,38 @@ end
         A.finalize()
     end
 end
+
+@testset "Rim fillets keep one seam edge with its pcurve" begin
+    # The lateral face uses its seam twice; both uses must move to one
+    # truncated edge. A second copy without a pcurve made get_mass throw
+    # (KeyError) after any cylinder, hole or sphere-zone rim fillet.
+    # Gmsh 4.15.2: 5 / 7 curves, volumes 0.778957433419712 and
+    # 0.772516703441976; the hole rim 17 curves, 0.8736244541086609.
+    for (rims,ncurves,volume) in (([1],5,0.778957433419712),
+                                  ([3],5,0.778957433419712),
+                                  ([1,3],7,0.772516703441976))
+        A.initialize(); occ=A.model.occ
+        try
+            A.option("General.Terminal",0)
+            v=occ.add_cylinder(0,0,0,0,0,1,0.5); occ.synchronize()
+            r=occ.fillet([v],rims,[0.1]); occ.synchronize()
+            @test length(occ.get_entities(1))==ncurves
+            @test occ.get_mass(3,r[1][2])≈volume rtol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+    A.initialize(); occ=A.model.occ
+    try
+        A.option("General.Terminal",0)
+        b=occ.add_box(0,0,0,1,1,1); c=occ.add_cylinder(0.5,0.5,-0.1,0,0,1.2,0.2)
+        out,_=occ.cut([(3,b)],[(3,c)]); occ.synchronize(); v=out[1][2]
+        rim=[t for (d,t) in occ.get_entities_in_bounding_box(
+                 0.29,0.29,0.99,0.71,0.71,1.01;dim=1)]
+        r=occ.fillet([v],rim,[0.05]); occ.synchronize()
+        @test [length(occ.get_entities(d)) for d in 0:3]==[11,17,8,1]
+        @test occ.get_mass(3,r[1][2])≈0.8736244541086609 rtol=1e-10
+    finally
+        A.finalize()
+    end
+end
