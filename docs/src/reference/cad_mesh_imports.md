@@ -73,9 +73,10 @@ Multi-root IGES identities must be positive, odd, unique and consistent with
 the directory-entry type. Unsupported geometric entity types are rejected;
 supported type-406 property records can accompany the geometry. A single-face
 `MANIFOLD_SOLID_BREP` on an untrimmed `TOROIDAL_SURFACE` imports as a full
-torus; a single-face shell on a `SPHERICAL_SURFACE` whose boundary loops
-collapse onto the two placement poles imports as a full sphere (boundary
-vertices off either pole mean a genuine trim and reject). A three-face shell
+torus. A single `SPHERICAL_SURFACE` face imports as a full sphere when
+its edge loops collapse onto both placement poles. Tessella also accepts
+a single pole `VERTEX_LOOP` on the only face of a `MANIFOLD_SOLID_BREP`.
+Boundary vertices away from the poles fail the full-sphere check. A three-face shell
 of one `CYLINDRICAL_SURFACE` lateral face plus two `PLANE` caps imports as a
 full cylinder when the edge-curve inventory certifies it: lateral bounds hold
 only closed rim `CIRCLE`s centred on the axis with matching radius and axial

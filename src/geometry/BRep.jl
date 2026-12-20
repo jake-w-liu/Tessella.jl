@@ -7,8 +7,8 @@ torus are converted to Tessella surfaces and filled. Closed-shell
 `MANIFOLD_SOLID_BREP`/`FACETED_BREP`/`BREP_WITH_VOIDS` topology bounded by
 planar faces over straight edges imports as the exact polygonal boundary; a
 single unbounded `TOROIDAL_SURFACE` face imports as a parametric torus
-boundary, a single `SPHERICAL_SURFACE` face whose boundary loops collapse
-onto the two poles imports as a full sphere, a three-face shell whose
+boundary, a single `SPHERICAL_SURFACE` face with edge loops on both poles
+or one pole `VERTEX_LOOP` imports as a full sphere, a three-face shell whose
 `CYLINDRICAL_SURFACE` lateral face binds two certified rim circles with
 matching `PLANE` caps imports as a full cylinder, a `CONICAL_SURFACE`
 lateral face whose certified rim circles (and apex, for a full cone) are
@@ -370,8 +370,8 @@ block, `SPHERE`, `RIGHT_CIRCULAR_CYLINDER`, `RIGHT_CIRCULAR_CONE`,
 `TOROIDAL_SURFACE`, or a `MANIFOLD_SOLID_BREP`/`FACETED_BREP`/`BREP_WITH_VOIDS`
 closed shell bounded by planar faces over straight edges (a single unbounded
 `TOROIDAL_SURFACE` face imports as a full torus, a single
-`SPHERICAL_SURFACE` face whose boundary vertices are only the two poles
-imports as a full sphere, a three-face `CYLINDRICAL_SURFACE`-plus-caps
+`SPHERICAL_SURFACE` face with edge loops collapsed onto both poles or a
+single pole `VERTEX_LOOP` imports as a full sphere, a three-face `CYLINDRICAL_SURFACE`-plus-caps
 shell whose rim circles are certified closed imports as a full cylinder,
 and a `CONICAL_SURFACE`-plus-caps shell whose rims (and apex) are
 certified imports as a full cone or frustum; a `TOROIDAL_SURFACE`-plus-caps
@@ -857,7 +857,45 @@ function _step_sphere_params(entities,surf,caller)
     return center,_brep_vunit(z,caller),R
 end
 
-# A single SPHERICAL_SURFACE face covers the complete sphere only when every
+# OCC can serialize a whole sphere without any edge or seam. Its only
+# boundary is a VERTEX_LOOP at one placement pole. This certificate applies
+# only to the single-face solid, never to an EDGE_LOOP with missing edges.
+function _step_vertex_loop_sphere(entities,brep,caller;radius_scale=1.0)
+    brep.kind=="MANIFOLD_SOLID_BREP" && length(brep.args)==2 || return nothing
+    shell=_deref_entity(entities,brep.args[2])
+    shell!==nothing && shell.kind=="CLOSED_SHELL" && length(shell.args)==2 &&
+        shell.args[2] isa Vector && length(shell.args[2])==1 || return nothing
+    face=_deref_entity(entities,only(shell.args[2]))
+    face!==nothing && face.kind=="ADVANCED_FACE" && length(face.args)==4 &&
+        face.args[2] isa Vector && length(face.args[2])==1 || return nothing
+    surf=_deref_entity(entities,face.args[3])
+    surf!==nothing && surf.kind=="SPHERICAL_SURFACE" || return nothing
+    bound=_deref_entity(entities,only(face.args[2]))
+    bound!==nothing && bound.kind in _STEP_BREP_BOUND_KINDS &&
+        length(bound.args)==3 || return nothing
+    loop=_deref_entity(entities,bound.args[2])
+    loop!==nothing && loop.kind=="VERTEX_LOOP" || return nothing
+    _brep_enum(face.args[4])===true && _brep_enum(bound.args[3])!==nothing &&
+        length(loop.args)==2 || throw(ArgumentError(
+            "$caller: malformed spherical VERTEX_LOOP boundary on face #$(face.id)"))
+    vertex=_step_occurrence_entity(entities,loop.args[2],"VERTEX_POINT")
+    length(vertex.args)==2 || throw(ArgumentError(
+        "$caller: malformed VERTEX_POINT #$(vertex.id)"))
+    p=_step_occurrence_vector(
+        _step_occurrence_entity(entities,vertex.args[2],"CARTESIAN_POINT"),"pole")
+    length(surf.args)==3 && surf.args[3] isa Real && !(surf.args[3] isa Bool) ||
+        throw(ArgumentError("$caller: malformed SPHERICAL_SURFACE #$(surf.id)"))
+    r=Float64(surf.args[3])*radius_scale
+    isfinite(r) && r>0 || throw(ArgumentError(
+        "$caller: SPHERICAL_SURFACE #$(surf.id) radius must be finite and positive"))
+    center,frame=_step_occurrence_frame(entities,surf.args[2])
+    delta=_brep_vsub(p,center)
+    any(sign->hypot(ntuple(i->delta[i]-sign*r*frame[3][i],3)...)<=1e-9*r,(-1,1)) ||
+        throw(ArgumentError("$caller: VERTEX_LOOP #$(loop.id) is not at a sphere pole"))
+    return center,frame,r
+end
+
+# A single SPHERICAL_SURFACE face with edge loops covers the sphere when every
 # boundary vertex collapses onto the two poles and at least one ring traverses
 # both — the seam-plus-degenerate-poles closed-face layout. Any non-pole
 # vertex marks a genuine trim (cap, equator, wavy boundary) which stays
@@ -2614,6 +2652,12 @@ end
 
 function _step_brep_solid(brep::StepEntity,entities,fill;factor::Float64=1.0)
     caller="import_step"
+    sphere=_step_vertex_loop_sphere(entities,brep,caller)
+    if sphere!==nothing
+        center,_,r=sphere
+        surface=_step_unit_scaled(sphere_surface(center,r),factor)
+        return fill ? _filled(surface,caller) : surface
+    end
     length(brep.args)>=2 || throw(ArgumentError(
         "$caller: $(brep.kind) #$(brep.id) has no shell"))
     shells=Tuple{Int,StepEntity}[]

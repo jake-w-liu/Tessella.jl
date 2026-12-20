@@ -12,6 +12,61 @@ using Test, Tessella
 
 const A = Tessella.API
 
+@testset "STEP whole sphere bounded by one pole vertex" begin
+    # Gmsh 4.15.2 with OCC 7.8 writes a single pole, without seam edges.
+    source=replace(read(joinpath(@__DIR__,"..","fixtures","brep_occ_sphere.step"),String),
+        "FACE_OUTER_BOUND('',#19,.T.)"=>"FACE_BOUND('',#19,.T.)",
+        "EDGE_LOOP('',(#20,#49,#71,#72))"=>"VERTEX_LOOP('',#22)",
+        "#25 = CARTESIAN_POINT('',(0.,0.,-2.5))"=>"#25 = CARTESIAN_POINT('',(2.,3.,1.5))",
+        "#33 = CARTESIAN_POINT('',(0.,0.,0.))"=>"#33 = CARTESIAN_POINT('',(2.,3.,4.))")
+    occ=A.model.occ
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        mktempdir() do dir
+            path=joinpath(dir,"pole.step")
+            turned=replace(source,"(2.,3.,1.5)"=>"(2.,5.5,4.)",
+                "#34 = DIRECTION('',(0.,0.,1.))"=>"#34 = DIRECTION('',(0.,1.,0.))",
+                "SI_UNIT(.MILLI.,.METRE.)"=>"SI_UNIT(.CENTI.,.METRE.)")
+            for (data,scale,axis) in ((source,1.,[0.,0.,1.]),(turned,10.,[0.,1.,0.]))
+                A.clear()
+                write(path,data)
+                center=[2.,3.,4.].*scale
+                radius=2.5scale
+                mesh=import_step(path;fill=false)
+                @test validate(mesh).ok
+                @test all(p->sum(abs2,p-center)≈radius^2,eachcol(mesh.coords))
+                shape=only(occ.import_shapes(path))
+                occ.synchronize()
+                @test shape==(3,1)
+                @test occ.get_mass(shape...)≈4π*radius^3/3
+                @test collect(occ.get_center_of_mass(shape...))≈center
+                poles=[A.model.get_value(0,t,Float64[]) for (_,t) in A.model.get_entities(0)]
+                @test length(poles)==2
+                @test all(sign->any(p->p≈center+sign*radius*axis,poles),(-1,1))
+            end
+            before=occ.get_entities()
+            for replacement in ("(2.,3.,1.5)"=>"(2.,3.,1.6)",
+                                "(2.,3.,1.5)"=>"(2.,0.5,4.)",
+                                "VERTEX_LOOP('',#22)"=>"VERTEX_LOOP('',#25)",
+                                "VERTEX_LOOP('',#22)"=>"VERTEX_LOOP('',#9999)",
+                                "VERTEX_LOOP('',#22)"=>"VERTEX_LOOP('',#22,#23)",
+                                "SPHERICAL_SURFACE('',#32,2.5)"=>"SPHERICAL_SURFACE('',#32,-2.5)",
+                                "('',(#18),#31,.T.)"=>"('',(#18,#18),#31,.T.)",
+                                "CLOSED_SHELL('',(#17))"=>"CLOSED_SHELL('',(#17,#17))")
+                broken=replace(source,replacement)
+                @test broken!=source
+                write(path,broken)
+                @test_throws ArgumentError import_step(path;fill=false)
+                @test_throws ArgumentError occ.import_shapes(path)
+                @test occ.get_entities()==before
+            end
+        end
+    finally
+        A.finalize()
+    end
+end
+
 @testset "OCC imports STEP model lengths in millimetres" begin
     fixtures=joinpath(@__DIR__,"..","fixtures")
     occ=A.model.occ

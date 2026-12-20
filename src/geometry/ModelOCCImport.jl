@@ -1144,6 +1144,21 @@ end
 # loop; `BREP_WITH_VOIDS`-style later shells carry role −1 (cavities).
 function _occ_import_step_solid(m,brep,entities,caller)
     kernel=m.occ_kernel
+    # The unit view scales positions on access. Scale the analytic radius
+    # separately, then restore the placement of the sphere's seam and poles.
+    scale=entities isa _OCCStepGeometry ? entities.factor : 1.0
+    sphere=BRep._step_vertex_loop_sphere(entities,brep,caller;radius_scale=scale)
+    if sphere!==nothing
+        center,frame,r=sphere
+        if frame==BRep._STEP_OCCURRENCE_IDENTITY[1]
+            return [(3,_model_occ_add_sphere!(m,center...,r))]
+        end
+        solids=[(3,_model_occ_add_sphere!(m,0.,0.,0.,r))]
+        linear=ntuple(i->frame[mod1(i,3)][cld(i,3)],9)
+        t=_AffineTransform(linear,center,NTuple{16,Float64}[],(linear=linear,loc=center))
+        _model_occ_transform!(m,solids,t,caller)
+        return solids
+    end
     length(brep.args)>=2 || throw(ArgumentError(
         "$caller: $(brep.kind) #$(brep.id) has no shell"))
     d=_OCCImportDedupe(); st=_OCCImportStructural()
