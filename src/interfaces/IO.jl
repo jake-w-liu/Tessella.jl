@@ -16788,9 +16788,14 @@ const _DIFF_READ_TABLE=Dict{String,Tuple{Int,NTuple{N,Int} where N}}(
     "ElmT4n3D"=>(4,(1,2,3,4)),
     "ElmT10n3D"=>(11,(1,2,3,4,5,6,7,8,9,10)),
     "ElmB8n3D"=>(5,(5,6,1,2,8,7,4,3)),
-    "ElmB20n3D"=>(17,(5,6,1,2,8,7,4,3,17,9,20,14,16,13,15,18,19,10,12)),
     "ElmB27n3D"=>(12,(5,17,6,11,22,13,1,9,2,18,26,19,23,27,24,10,21,12,8,
         20,7,16,25,15,4,14,3)))
+
+# The pinned `readDIFF` table for `ElmB20n3D` initializes 19 of its 20
+# entries (the last one defaults to slot 0 and slot 11 is never filled), so
+# Gmsh 4.15.2 cannot read 20-node bricks. There is no upstream placement to
+# mirror; the reader refuses such records.
+const _DIFF_UNREADABLE_TYPES=("ElmB20n3D",)
 
 # Upstream scans each header marker with `strstr` (substring anywhere on the
 # line) and fails through a stale sscanf at end-of-file; this version reports
@@ -16936,6 +16941,10 @@ function _read_diff(io::Base.IO,caller::AbstractString,node_limit::Int,
         # The element-number column is a required integer but carries no
         # identity upstream — records are numbered by file order.
         _unv_int(fields[1],caller,".diff element number")
+        fields[2] in _DIFF_UNREADABLE_TYPES && throw(ArgumentError(
+            "$caller: .diff element $e uses $(fields[2]), whose Gmsh 4.15.2 " *
+            "readDIFF node table covers only 19 of its 20 slots; 20-node " *
+            "brick records cannot be read"))
         entry=get(_DIFF_READ_TABLE,fields[2],nothing)
         entry===nothing && throw(ArgumentError(
             "$caller: unsupported .diff element type '$(fields[2])' on " *
@@ -16993,7 +17002,9 @@ rows whose boundary-indicator lists are consumed but unused upstream, and a
 ten `Elm*` type names. Each type's arity comes from its own name (the
 declared maximum width is informational only) and node placement follows
 the pinned `readDIFF` `mapping` tables; the subdomain column becomes the
-elementary entity tag. Missing headers, malformed records, non-positive
+elementary entity tag. `ElmB20n3D` records are refused: the pinned table
+places only 19 of the 20 nodes, and Gmsh 4.15.2 cannot read them either.
+Missing headers, malformed records, non-positive
 node numbers, duplicate or dangling node references, unknown element types,
 negative counts and short lines are errors; duplicate nodes warn and keep
 the first coordinates.

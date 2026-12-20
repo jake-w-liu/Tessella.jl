@@ -191,6 +191,26 @@ end
             [" 1 ElmT3n2D 1 1 2"])))                         # short record
         @test_throws ArgumentError read_diff(_w(_diff_deck(3, nodes3,
             [" x ElmT3n2D 1 1 2 3"])))                       # bad element num
+        # Gmsh 4.15.2's readDIFF table for 20-node bricks lists only 19 of
+        # its 20 slots (and Gmsh cannot read such records). A record written
+        # by write_diff must be refused, not mapped through a short table.
+        hex20 = MixedMesh(rand(3, 20),
+            [ElementBlock(17, reshape(Int32(1):Int32(20), 20, 1), Int32[0])];
+            elementary_entities=[Int32[1]])
+        hex20path = joinpath(dir, "hex20.diff")
+        write_diff(hex20path, hex20)
+        err = try
+            read_diff(hex20path); nothing
+        catch caught
+            caught
+        end
+        @test err isa ArgumentError
+        @test occursin("ElmB20n3D", sprint(showerror, err))
+        # every remaining read mapping fills each Gmsh slot exactly once
+        for (name, (msh, rmap)) in Tessella.IO._DIFF_READ_TABLE
+            @test sort!(collect(rmap)) ==
+                  collect(1:Tessella.Elements.msh_num_nodes(msh))
+        end
         # truncated decks: banner stops early, no node rows, no element rows
         head = split(good, "0 Boundary indicators:")[1]
         @test_throws ArgumentError read_diff(_w(head))
