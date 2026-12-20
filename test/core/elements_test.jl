@@ -4007,7 +4007,8 @@ end
         "\$EndElementData",v4_dense_text)
 
     # An MSH2 export with explicit owners can copy each cell for both
-    # physical groups. Each source row follows its cell's first record.
+    # physical groups. Each source row follows its cell's first record, and
+    # reading the export merges the copies back into that record.
     grouped_in=joinpath(directory,"grouped-v4.msh")
     write(grouped_in,replace(v4_source,"9 0 0 0 1 1 0 0 0"=>
                                          "9 0 0 0 1 1 0 2 5 7 0"))
@@ -4017,9 +4018,13 @@ end
         out=joinpath(directory,"grouped-$binary-$preserve_numbering.msh")
         ElementsUnderTest.write_mixed_msh(out,grouped;version=2.2,binary,preserve_numbering)
         back=ElementsUnderTest.read_mixed_msh(out)
-        records=preserve_numbering ? Int32[1,2] : Int32[1,3]
-        @test only(back.blocks).tags==(preserve_numbering ? Int32[5,5] : Int32[5,7,5,7])
-        @test only(back.blocks).nodes[:,records]==only(grouped.blocks).nodes
+        records=Int32[1,2]
+        @test only(back.blocks).tags==Int32[5,5]
+        @test only(back.blocks).nodes==only(grouped.blocks).nodes
+        @test (back.entity_data===nothing ? Int32[5] :
+               back.entity_data.entities[(1,9)].physical_tags)==
+              (preserve_numbering ? Int32[5] : Int32[5,7])
+        @test ElementsUnderTest.validate(back).ok
         @test [(s.name,s.nodes,s.elements,s.row_nodes,s.implicit_nodes,s.values)
                for s in back.data_sections]==
               [(name,nodes,isempty(elements) ? elements : records,counts,implicit,values)

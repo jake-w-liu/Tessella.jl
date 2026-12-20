@@ -4281,11 +4281,37 @@ function _binary_data_header(io,name::AbstractString,lines::Vector{String})
     end
 end
 
+# A binary view section whose rows do not fit their header (text rows in a
+# binary file, a wrong count) can read past its own `$End<name>`: the marker
+# then starts inside the bytes already consumed, or the consumed bytes end in
+# a marker prefix that the stream completes. Scanning on from there for a
+# terminator found the next same-name section's and silently swallowed it.
+function _binary_terminator_overrun(io,buffer::Vector{UInt8},name::AbstractString)
+    marker=codeunits("\$End"*name); n=length(marker); len=length(buffer)
+    linestart(p)=p==1 || buffer[p-1]==UInt8('\n')
+    @inbounds for p in 1:len-n+1
+        linestart(p) && all(i->buffer[p+i-1]==marker[i],1:n) && return true
+    end
+    # The consumed bytes end inside a marker that the stream completes.
+    @inbounds for k in min(n-1,len):-1:1
+        (linestart(len-k+1) && all(i->buffer[len-k+i]==marker[i],1:k)) || continue
+        start=position(io)
+        rest=read(io,n-k)
+        seek(io,start)
+        rest==marker[k+1:n] && return true
+    end
+    return false
+end
+
 # Rebuild a verbatim payload for a view-data section whose binary framing did
 # not hold: the consumed ASCII header lines, the bytes captured so far, and
 # the remainder scanned up to the terminator.
 function _verbatim_binary_rest(io,name::AbstractString,lines::Vector{String},
                                buffer::Vector{UInt8})
+    _binary_terminator_overrun(io,buffer,name) && throw(ArgumentError(
+        "read_mixed_msh: the binary \$$name rows do not match their header " *
+        "and run into \$End$name (text rows in a binary file?); the section " *
+        "cannot be delimited"))
     rest=_capture_binary_section(io,name)
     out=IOBuffer()
     for line in lines
@@ -6585,6 +6611,249 @@ function _read_mixed_msh_with_identities(path::AbstractString;kwargs...)
     return mesh,receipt[]
 end
 
+# Gmsh's MSH 2.2 writer emits a cell once per physical group of its entity,
+# as consecutive records with the same type, nodes and elementary tag
+# (`writeElementMSH`); Tessella's writer does the same. Reading them back as
+# separate cells duplicated every such cell. A run of such exact copies is
+# merged into its first record, which then carries the run's physical tags as
+# the entity's membership list, the representation MSH 4.1 uses. The
+# memberships must then be a property of the entity: every cell of an
+# elementary entity carries the same set, point entities sit on one node, every
+# cell has a positive elementary tag and every node belongs to a cell (Gmsh
+# drops unused nodes). Otherwise nothing is merged and the copies stay
+# separate cells, which `validate` reports.
+#
+# Returns `nothing`, or the per-entity membership lists and, when a view
+# section may name a copy, the (copy tag => first-copy tag) aliases, after
+# compacting the buckets.
+function _msh2_merge_group_copies!(acc,ordered,coords::Matrix{Float64})
+    isempty(ordered) && return nothing
+    # Pass 1: mark the copies. A file without them costs a few comparisons
+    # per record and allocates nothing per cell.
+    keeps=Vector{Union{Nothing,BitVector}}(nothing,length(ordered))
+    run=Int32[]
+    any_copy=false
+    for (bi,(etype,bucket)) in pairs(ordered)
+        haskey(_MSH_CATALOG_LOOKUP,etype) || return nothing
+        ok,keep=_msh2_mark_copies(bucket,Int(msh_spec(etype).nnodes),run)
+        ok || return nothing
+        keeps[bi]=keep;any_copy|=keep!==nothing
+    end
+    any_copy || return nothing
+    viewed=any(entry->entry isa _PendingDataSection && entry.name!="NodeData",acc.preserved)
+    # A view section with rows on two copies of one cell tells the copies
+    # apart, and the merged cell could keep only one of them: such a file
+    # keeps its copies. Gmsh's own MSH 2.2 output has one row per cell, on
+    # its last copy.
+    if viewed
+        head_of=Dict{UInt64,UInt64}()
+        for (bi,(_,bucket)) in pairs(ordered)
+            keep=keeps[bi];keep===nothing && continue
+            head_tag=UInt64(0)
+            for j in eachindex(keep)
+                keep[j] ? (head_tag=bucket.external_tags[j]) :
+                    (head_of[bucket.external_tags[j]]=head_tag)
+            end
+        end
+        heads=Set{UInt64}(values(head_of))
+        for entry in acc.preserved
+            (entry isa _PendingDataSection && entry.name!="NodeData") || continue
+            uid=try
+                _msh_uid_decode(_pending_ancillary(entry);swap=entry.swap)
+            catch error
+                error isa InterruptException && rethrow()
+                return nothing
+            end
+            named=Set{UInt64}()
+            for tag in uid.tags
+                cell=get(head_of,tag,tag)
+                cell in heads || continue
+                cell in named && return nothing
+                push!(named,cell)
+            end
+        end
+    end
+    # Pass 2: the groups must be the entity's: one set per elementary entity,
+    # point entities on one node, every node in a cell.
+    memberships=Dict{Tuple{Int,Int},Vector{Int32}}()
+    referenced=falses(size(coords,2))
+    point_node=Dict{Int,Int32}()
+    for (bi,(etype,bucket)) in pairs(ordered)
+        spec=msh_spec(etype)
+        _msh2_check_memberships!(memberships,referenced,point_node,coords,bucket,
+            keeps[bi],Int(spec.dim),Int(spec.nnodes)) || return nothing
+    end
+    all(referenced) || return nothing
+    # Apply: compact each bucket to its first copies; every cell's legacy tag
+    # is its entity's first group, as for an MSH 4.1 read.
+    aliases=Tuple{UInt64,UInt64}[]
+    for (bi,(etype,bucket)) in pairs(ordered)
+        spec=msh_spec(etype)
+        keep=keeps[bi]
+        keep===nothing ||
+            _msh2_compact_copies!(bucket,keep,Int(spec.nnodes),viewed ? aliases : nothing)
+        _msh2_entity_tags!(bucket,memberships,Int(spec.dim))
+    end
+    return (;memberships,aliases)
+end
+
+# The copies in one bucket: records after a run's first one with its type,
+# nodes in the same order, elementary entity and partition and a physical tag
+# the run does not have yet. `(false, nothing)` when a cell has no elementary
+# entity (nothing can be merged then).
+function _msh2_mark_copies(bucket::_MixedReadBucket,width::Int,run::Vector{Int32})
+    tags=bucket.tags;entities=bucket.entities;partitions=bucket.partitions
+    nodes=bucket.nodes;count=length(tags)
+    keep=nothing;head=0
+    empty!(run)
+    @inbounds for j in 1:count
+        entities[j]>0 || return false,keep
+        tag=tags[j]
+        if head>0 && tag>0 && tags[head]>0 && entities[j]==entities[head] &&
+           partitions[j]==partitions[head] && !(tag in run)
+            same=true
+            for i in 1:width
+                nodes[(j-1)*width+i]==nodes[(head-1)*width+i] || (same=false;break)
+            end
+            if same
+                keep===nothing && (keep=trues(count))
+                keep[j]=false;push!(run,tag)
+                continue
+            end
+        end
+        head=j;empty!(run);tag>0 && push!(run,tag)
+    end
+    return true,keep
+end
+
+function _msh2_check_memberships!(memberships,referenced::BitVector,point_node,
+                                  coords::Matrix{Float64},bucket::_MixedReadBucket,
+                                  keep::Union{Nothing,BitVector},dim::Int,width::Int)
+    tags=bucket.tags;entities=bucket.entities;nodes=bucket.nodes;count=length(tags)
+    current=Int32(-1);list=Int32[]
+    j=1
+    @inbounds while j<=count
+        stop=j
+        if keep!==nothing
+            while stop<count && !keep[stop+1]
+                stop+=1
+            end
+        end
+        entity=entities[j]
+        if entity!=current
+            key=(dim,Int(entity))
+            known=get(memberships,key,nothing)
+            known===nothing &&
+                (known=memberships[key]=Int32[tags[r] for r in j:stop if tags[r]>0])
+            list=known;current=entity
+        end
+        # The run's tags are distinct, and only a lone record has tag 0.
+        members=0
+        for r in j:stop
+            tags[r]>0 || continue
+            members+=1
+            tags[r] in list || return false
+        end
+        members==length(list) || return false
+        for i in 1:width
+            referenced[nodes[(j-1)*width+i]]=true
+        end
+        if dim==0
+            node=nodes[(j-1)*width+1]
+            previous=get(point_node,Int(entity),node)
+            (coords[1,previous]==coords[1,node] && coords[2,previous]==coords[2,node] &&
+             coords[3,previous]==coords[3,node]) || return false
+            point_node[Int(entity)]=node
+        end
+        j=stop+1
+    end
+    return true
+end
+
+function _msh2_compact_copies!(bucket::_MixedReadBucket,keep::BitVector,width::Int,
+                               aliases::Union{Nothing,Vector{Tuple{UInt64,UInt64}}})
+    nodes=bucket.nodes;tags=bucket.tags;entities=bucket.entities
+    external=bucket.external_tags;partitions=bucket.partitions
+    head_tag=UInt64(0);out=0
+    @inbounds for j in eachindex(keep)
+        if !keep[j]
+            aliases===nothing || push!(aliases,(external[j],head_tag))
+            continue
+        end
+        head_tag=external[j];out+=1
+        for i in 1:width
+            nodes[(out-1)*width+i]=nodes[(j-1)*width+i]
+        end
+        tags[out]=tags[j];entities[out]=entities[j]
+        external[out]=external[j];partitions[out]=partitions[j]
+    end
+    resize!(nodes,out*width);resize!(tags,out);resize!(entities,out)
+    resize!(external,out);resize!(partitions,out)
+    return bucket
+end
+
+function _msh2_entity_tags!(bucket::_MixedReadBucket,memberships,dim::Int)
+    tags=bucket.tags;entities=bucket.entities
+    current=Int32(-1);first_tag=Int32(0)
+    @inbounds for j in eachindex(tags)
+        if entities[j]!=current
+            list=memberships[(dim,Int(entities[j]))]
+            first_tag=isempty(list) ? Int32(0) : first(list);current=entities[j]
+        end
+        tags[j]=first_tag
+    end
+    return bucket
+end
+
+# Entity metadata for an MSH 2.2 read whose group copies were merged: the
+# entities with their membership lists and the nodes' bounding boxes, and each
+# node on the referencing entity of lowest (dimension, tag), as Gmsh and the
+# model import classify MSH 2.2 nodes.
+function _msh2_merged_entity_data(acc,coords::Matrix{Float64},blocks,block_entities,
+                                  external_element_tags,memberships)
+    nn=size(coords,2)
+    owners=fill((typemax(Int),Int32(0)),nn)
+    boxes=Dict{Tuple{Int,Int},Vector{Float64}}()
+    for (block,entities) in zip(blocks,block_entities)
+        _msh2_entity_boxes!(boxes,owners,coords,block.nodes,entities,Int(msh_spec(block.msh).dim))
+    end
+    entities=Dict{Tuple{Int,Int},MixedEntity}()
+    for (key,box) in boxes
+        entities[key]=MixedEntity(key[1],key[2],Tuple(box);
+                                  physical_tags=memberships[key])
+    end
+    node_tags=Vector{UInt64}(undef,nn)
+    for (tag,row) in acc.node_map
+        node_tags[row]=tag
+    end
+    return MixedEntityData(entities;node_entities=owners,
+        node_parametric=NodeParameterColumn(fill(nothing,nn)),
+        external_node_tags=node_tags,block_entities=block_entities,
+        external_element_tags=external_element_tags)
+end
+
+function _msh2_entity_boxes!(boxes,owners::Vector{Tuple{Int,Int32}},coords::Matrix{Float64},
+                             nodes::AbstractMatrix{Int32},entities::Vector{Int32},dim::Int)
+    current=Int32(-1);box=Float64[]
+    @inbounds for j in axes(nodes,2)
+        entity=entities[j]
+        if entity!=current
+            box=get!(()->Float64[Inf,Inf,Inf,-Inf,-Inf,-Inf],boxes,(dim,Int(entity)))
+            current=entity
+        end
+        for i in axes(nodes,1)
+            row=nodes[i,j]
+            for axis in 1:3
+                value=coords[axis,row]
+                box[axis]=min(box[axis],value);box[axis+3]=max(box[axis+3],value)
+            end
+            owner=owners[row]
+            (dim<owner[1] || (dim==owner[1] && entity<owner[2])) && (owners[row]=(dim,entity))
+        end
+    end
+    return boxes
+end
+
 function _finish_mixed_read(acc,is_v4::Bool,source_identities=nothing;
                             element_lookup_primed::Bool=false,node_lookup_primed::Bool=false)
     nn=length(acc.x); coords=Matrix{Float64}(undef,3,nn)
@@ -6595,11 +6864,23 @@ function _finish_mixed_read(acc,is_v4::Bool,source_identities=nothing;
     block_entities=Vector{Int32}[]
     external_element_tags=Vector{UInt64}[]
     ordered=sort!(collect(acc.buckets);by=first)
+    # The model import (`API.open`, `API.merge`) keeps the copies: Gmsh's
+    # reader does, and GridapGmsh's model construction in ASCENT sees every
+    # record as an element (test/interfaces/ascent_gmsh_parity_test.jl).
+    merged=(!is_v4 && acc.factory===nothing && !acc.track_source_events &&
+            source_identities===nothing) ?
+        _msh2_merge_group_copies!(acc,ordered,coords) : nothing
     tag_to_ref=Dict{UInt64,ElementRef}()
     sizehint!(tag_to_ref,length(acc.element_tags))
     for (bi,(_,bucket)) in pairs(ordered)
         for (cell,tag) in pairs(bucket.external_tags)
             tag_to_ref[tag]=ElementRef(bi,cell)
+        end
+    end
+    # A data row or link naming a later copy refers to its merged cell.
+    if merged!==nothing
+        for (copy_tag,first_tag) in merged.aliases
+            tag_to_ref[copy_tag]=tag_to_ref[first_tag]
         end
     end
     resolve_ref(tag::UInt64,context::AbstractString)=begin
@@ -6700,13 +6981,20 @@ function _finish_mixed_read(acc,is_v4::Bool,source_identities=nothing;
         node_parametric=acc.node_parametric,
         external_node_tags=acc.external_node_tags,
         block_entities=block_entities,
-        external_element_tags=external_element_tags) : nothing
+        external_element_tags=external_element_tags) :
+        merged===nothing ? nothing :
+        _msh2_merged_entity_data(acc,coords,blocks,block_entities,
+                                 external_element_tags,merged.memberships)
     declared_elementary=!is_v4 && !isempty(acc.elementary_entity_keys)
     elementary=!is_v4 &&
-        (!isempty(acc.periodic_links) || declared_elementary) ?
+        (!isempty(acc.periodic_links) || declared_elementary || merged!==nothing) ?
         block_entities : nothing
+    # The model import gives the mesh entity metadata with the file's tags,
+    # so its rows keep those tags.
     data_sections,ancillary=_resolve_pending_data_sections(
-        acc,tag_to_ref,ordered)
+        acc,tag_to_ref,ordered;internal_numbering=data===nothing && source_identities===nothing,
+        aliases=merged===nothing ? Dict{UInt64,UInt64}() :
+            Dict{UInt64,UInt64}(merged.aliases))
     !isempty(acc.ghost_elements) && acc.num_partitions<0 && throw(ArgumentError(
         "read_mixed_msh: \$GhostElements requires a \$PartitionedEntities " *
         "section"))
@@ -6733,11 +7021,30 @@ function _finish_mixed_read(acc,is_v4::Bool,source_identities=nothing;
         elementary,acc.periodic_links,ancillary,data_sections,partition_data)
 end
 
+# The ASCII header lines and raw rows of a deferred section, as written.
+function _pending_ancillary(entry::_PendingDataSection)
+    out=IOBuffer()
+    for line in entry.lines
+        print(out,line,'\n')
+    end
+    entry.rows===nothing || write(out,entry.rows)
+    return MshAncillarySection(entry.name,entry.binary,take!(out),entry.anchor)
+end
+
 # View-data sections carry node/element tags in the source file's external tag
 # space. Resolve them to internal indices so write_mixed_msh can re-emit them
 # in whichever tag space the output format uses; anything that fails to parse
 # or resolve is preserved verbatim instead.
-function _resolve_pending_data_sections(acc,tag_to_ref,ordered)
+# `internal_numbering`: the mesh being read keeps no file tags (MSH 2.2 without
+# entity metadata), so its writers number nodes and cells by their storage
+# position. Rows kept as model data then hold those positions rather than the
+# file's tags, or a permuted or sparse source would bind every value to
+# another node on output. `aliases` maps the tag of a merged MSH 2.2 group
+# copy to its first copy's.
+function _resolve_pending_data_sections(acc,tag_to_ref,ordered;
+                                        internal_numbering::Bool=false,
+                                        aliases::AbstractDict{UInt64,UInt64}=
+                                            Dict{UInt64,UInt64}())
     sections=MshDataSection[]
     fallback=MshAncillarySection[]
     isempty(acc.preserved) && return sections,fallback
@@ -6745,6 +7052,12 @@ function _resolve_pending_data_sections(acc,tag_to_ref,ordered)
     for (bi,(_,bucket)) in pairs(ordered)
         starts[bi+1]=starts[bi]+length(bucket.external_tags)
     end
+    # Whether the file's tags already are those positions; then a section the
+    # dense parser could not bind stays verbatim as before.
+    positional=!internal_numbering || (
+        all(pair->pair.first==UInt64(pair.second),acc.node_map) &&
+        all(bi->all(cell->ordered[bi][2].external_tags[cell]==UInt64(starts[bi]+cell-1),
+                     eachindex(ordered[bi][2].external_tags)),eachindex(ordered)))
     for entry in acc.preserved
         entry isa _PendingDataSection ||
             (push!(fallback,entry); continue)
@@ -6758,20 +7071,25 @@ function _resolve_pending_data_sections(acc,tag_to_ref,ordered)
             allunique(rows) || (section=nothing; insertion_history=true)
         end
         if section===nothing
-            out=IOBuffer()
-            for line in entry.lines
-                print(out,line,'\n')
-            end
-            entry.rows===nothing || write(out,entry.rows)
-            preserved=MshAncillarySection(entry.name,entry.binary,take!(out),entry.anchor)
-            # Only the duplicate-UID history is re-encoded: rows the dense
-            # parser could not bind to a live node or cell stay opaque, so
-            # their payload is emitted verbatim and a later renumbering pass
-            # cannot silently drop them.
-            insertion_history && try
+            preserved=_pending_ancillary(entry)
+            # The duplicate-UID history is re-encoded. Rows the dense parser
+            # could not bind to a live node or cell stay opaque, so their
+            # payload is emitted verbatim and a later renumbering pass cannot
+            # silently drop them, unless the file's tags are not the storage
+            # positions the output will use: verbatim rows would then name
+            # other nodes, so they follow their nodes and orphans go, as in
+            # Gmsh's renumbering of model data. A row on a later MSH 2.2 copy
+            # names its merged cell by the first copy's tag; the merge left
+            # at most one row per cell.
+            (insertion_history || !positional || !isempty(aliases)) && try
                 initial=entry.name=="NodeData" ? length(acc.node_map) : starts[end]-1
                 uid=_msh_uid_decode(preserved;initial,swap=entry.swap)
-                preserved=_msh_uid_ancillary(uid;binary=entry.binary)
+                internal_numbering && (uid=_msh_uid_positional(
+                    uid,acc.node_map,tag_to_ref,starts))
+                named_copy=entry.name!="NodeData" && any(tag->haskey(aliases,tag),uid.tags)
+                named_copy && (uid=_msh_uid_first_copies(uid,aliases))
+                (insertion_history || !positional || named_copy) &&
+                    (preserved=_msh_uid_ancillary(uid;binary=entry.binary))
             catch error
                 error isa InterruptException && rethrow()
                 # Unparsed data stays opaque; it does not acquire a UID certificate.

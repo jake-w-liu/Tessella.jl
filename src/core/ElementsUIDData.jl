@@ -284,10 +284,41 @@ function _msh_uid_numbered_payload(mesh::MixedMesh,node_mapping,element_mapping;
 end
 
 
+# Rows of a mesh read without file tags (MSH 2.2 without entity metadata)
+# bound to the storage positions the writers number by: node rows to their
+# node index, cell rows to their position in block order. Rows naming no live
+# node or cell are dropped, as Gmsh's renumbering of model data drops them.
+function _msh_uid_positional(uid::MshUIDDataSection,node_map,tag_to_ref,starts)
+    uid.name=="ElementNodeData" && !uid.implicit_nodes && return uid
+    mapping=Dict{UInt64,UInt64}()
+    for tag in uid.tags
+        if uid.name=="NodeData"
+            row=get(node_map,tag,nothing)
+            row===nothing || (mapping[tag]=UInt64(row))
+        else
+            ref=get(tag_to_ref,tag,nothing)
+            ref===nothing || (mapping[tag]=UInt64(starts[ref.block]+ref.cell-1))
+        end
+    end
+    return _msh_uid_numbered(uid,mapping).section
+end
+
+# MSH 2.2 group copies merged on read: rows on a later copy move to the first
+# copy's tag, which the merged cell keeps.
+function _msh_uid_first_copies(uid::MshUIDDataSection,aliases)
+    tags=UInt64[get(aliases,tag,tag) for tag in uid.tags]
+    return MshUIDDataSection(uid.name,uid.strings,uid.reals,uid.header,tags,
+        uid.row_nodes,uid.nodes,uid.implicit_nodes,uid.values,uid.anchor;
+        logical_extent=uid.logical_extent)
+end
+
 # Model-data UIDs refer to current mesh objects. MSH2.2 writes dense node/cell
 # labels, so bind the live rows through exactly the geometry writer's maps.
 # A consumed cell table has no live map and retains its orphan rows. The mesh
 # and its owned logical storage context remain unchanged by serialization.
+# Without entity metadata the rows hold storage positions (see
+# `_msh_uid_positional`), which the writer's own numbering maps in either
+# version: MSH 4.1 numbers such cells by entity group, not by position.
 function _msh_uid_writer_section(section::MshAncillarySection,writer)
     uid=_msh_uid_decode(section)
     data=writer.mesh.entity_data
@@ -302,6 +333,13 @@ function _msh_uid_writer_section(section::MshAncillarySection,writer)
             mapping=Dict{UInt64,UInt64}(old=>new for (old,new) in zip(source,target))
             uid=_msh_uid_numbered(uid,mapping).section
         end
+    elseif data===nothing && !(uid.name=="ElementNodeData" && !uid.implicit_nodes)
+        target=uid.name=="NodeData" ? writer.node_tags : writer.element_tags
+        mapping=Dict{UInt64,UInt64}()
+        for tag in uid.tags
+            1<=tag<=length(target) && (mapping[tag]=target[tag])
+        end
+        uid=_msh_uid_numbered(uid,mapping).section
     end
     return _msh_uid_ancillary(uid;binary=writer.binary)
 end
