@@ -9635,6 +9635,14 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             "ShapeFromFile only available with OpenCASCADE geometry kernel")
         return
     elseif match(r"^HealShapes\b",line)!==nothing
+        # Under OpenCASCADE `healShapes` unbinds every entity and rebinds the
+        # healed compound with automatic tags (Box(5) and Box(9) come back as
+        # Volumes 1 and 2), even with every healing option off. That
+        # renumbering is not reproduced, so the statement is an explicit
+        # blocker rather than a silent no-op.
+        allocator_state!==nothing && allocator_state.factory===:opencascade &&
+            throw(ArgumentError("execute_geo: HealShapes is not implemented " *
+                "(Gmsh rebinds every OpenCASCADE entity with new tags)"))
         _geo_yyerror!(context,
             "HealShapes only available with OpenCASCADE geometry kernel")
         return

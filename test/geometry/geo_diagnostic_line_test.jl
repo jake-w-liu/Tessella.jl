@@ -356,3 +356,21 @@ end
         end
     end
 end
+
+@testset "HealShapes diagnostics" begin
+    # Built-in kernel: Gmsh 4.15.2's own `yymsg(0)` on line 2. Under
+    # OpenCASCADE Gmsh heals and rebinds every entity with new tags (Box(5)
+    # and Box(9) come back as Volumes 1 and 2) even with all healing options
+    # off. Tessella does not reproduce that, so it names the statement as not
+    # implemented instead of claiming OpenCASCADE is missing.
+    path,(result,err)=_execute_captured(
+        "Point(1)={0,0,0,1};\nHealShapes;\nPoint(2)={1,0,0,1};\n")
+    @test result===nothing
+    @test _err_lines(err)==["Error   : '$path', line 2: HealShapes only " *
+                            "available with OpenCASCADE geometry kernel"]
+    path,(result,err)=_execute_captured(
+        "SetFactory(\"OpenCASCADE\");\nBox(5)={0,0,0,1,1,1};\nHealShapes;\n")
+    @test result===nothing
+    @test _err_lines(err)==["Error   : '$path', line 3: HealShapes is not " *
+        "implemented (Gmsh rebinds every OpenCASCADE entity with new tags)"]
+end
