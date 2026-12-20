@@ -26,6 +26,16 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 
 ## Existing meshes and scripts
 
+- `API.mesh.get_duplicate_nodes` and `remove_duplicate_nodes` compare
+  boxes expanded in each coordinate by `Geometry.Tolerance` times the
+  model diagonal. Removal keeps the first representative of each group
+  and renumbers surviving nodes when `Mesh.Renumber` is enabled.
+- A curve with `setReverse` enabled reverses its current line elements on
+  each generation call, including surface and volume generation. Retained
+  CAD faces follow changes to the requested orientation.
+- [Model import](reference/model_import.md) now applies STEP length units
+  to OCC shapes and assembly placements. GEO scripts opened or merged
+  through the API stop at the first error with `General.AbortOnError >= 2`.
 - Repeated adaptation replaces the old elements in the session and retains
   the tags of surviving nodes and unchanged cells. Coarsening protects
   boundaries, embedded vertices and material interfaces. If rounding a

@@ -432,14 +432,15 @@ end
 function refine(mesh,node_uids,element_uids,triangles,background_size,caller;
                 minimize=false,extend=true,node_high_water=nothing,element_high_water=nothing,
                 region_background=false,seeds=nothing,protected_edges=Set{NTuple{2,Int32}}(),
-                protected_faces=Set{NTuple{3,Int32}}(),metric=nothing,metric_entity=nothing)
+                protected_faces=Set{NTuple{3,Int32}}(),metric=nothing,metric_entity=nothing,
+                max_iter_delaunay3d::Int=0)
     owned=positive_constructor(mesh)
     sizes=native_sizes(owned,node_uids,triangles,caller;minimize,seeds)
     return refine_owned(owned,background_size,sizes,caller;
         extend_boundary=extend,minimize_boundary=minimize,
         node_numbers=node_uids,node_high_water,element_numbers=element_uids,element_high_water,
         native_storage_order=true,return_numbers=true,region_background,protected_edges,
-        protected_faces,metric,metric_entity)
+        protected_faces,metric,metric_entity,max_iter_delaunay3d)
 end
 
 function smooth(product,initial_rows,passes,caller)
@@ -532,9 +533,9 @@ function refine_owned(mesh::M.Mesh,background_size,sizing,caller;
         element_numbers=nothing,element_high_water=nothing,
         node_numbers=nothing,node_high_water=nothing,
         native_storage_order::Bool=false,return_numbers::Bool=false,region_background::Bool=false,
-        metric=nothing,metric_entity=nothing,
+        metric=nothing,metric_entity=nothing,max_iter_delaunay3d::Int=0,
         max_nodes::Int=D.PIPELINE_DEFAULT_MAX_NODES,
-        max_tets::Int=D.PIPELINE_DEFAULT_MAX_TETS,max_iterations::Int=1_000_000)
+        max_tets::Int=D.PIPELINE_DEFAULT_MAX_TETS,max_iterations::Int=D._GMSH3_MAX_ITERATIONS)
     native_storage_order && return_numbers || throw(ArgumentError(
         "$caller: scoped native insertion requires explicit constructor and allocation receipts"))
     max_nodes=D._refine_limit3(max_nodes,"max_nodes";minimum=1)
@@ -585,7 +586,7 @@ function refine_owned(mesh::M.Mesh,background_size,sizing,caller;
         end
     end
     live=nt;iteration=0;newtets=Int32[]
-    while true
+    while max_iter_delaunay3d<=0 || iteration<max_iter_delaunay3d
         entry=D._gmsh3_pop!(queue)
         entry===nothing && break
         t=entry.tet

@@ -45,6 +45,7 @@ function _model_import_diagnostics(options)
 end
 
 function _model_import_execute_geo(path,dimension,options,diagnostics;legacy=false,
+        abort_on_error=false,
         initial_model=nothing,initial_mesh_context=nothing,initial_fields=nothing,
         view_receipt=nothing)
     # Socket clients and GEO scalar exchanges share a detached full store.
@@ -55,13 +56,15 @@ function _model_import_execute_geo(path,dimension,options,diagnostics;legacy=fal
     views=_geo_import_view_seed()
     view_receipt===nothing || (view_receipt[]=views)
     fields=initial_fields===nothing && legacy ? _model_merge_fields() : initial_fields
-    result=execute_geo(path;mesh_dim=dimension,
+    result=_model_import_run_geo(path,legacy ? "API.merge" : "API.open";
+        mesh_dim=dimension,_abort_on_error=abort_on_error,
         _initial_mesh_algorithms=(algorithm_2d=Int(options["Mesh.Algorithm"]),
             algorithm_3d=Int(options["Mesh.Algorithm3D"]),
             recombine_topology_passes=Int(options["Mesh.RecombineOptimizeTopology"]),
             recombine_node_repositioning=Int(options["Mesh.RecombineNodeRepositioning"]),
             recombine_minimum_quality=options["Mesh.RecombineMinimumQuality"],
             native_smoothing=Int(options["Mesh.Smoothing"]),
+            native_max_iter_delaunay3d=Int(options["Mesh.MaxIterDelaunay3D"]),
             second_order_linear=!iszero(options["Mesh.SecondOrderLinear"])),
         _initial_context_lc=NATIVE_CONTEXT_LC[],
         _initial_context_forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[],
@@ -222,7 +225,7 @@ function _model_import_kind(path)
     return ".geo"
 end
 
-function _model_import_prepare(path,dimension;legacy=false)
+function _model_import_prepare(path,dimension;legacy=false,abort_on_error=false)
     caller=legacy ? "API.open_geo!" : "API.open"
     options=copy(OPTIONS);diagnostics=_model_import_diagnostics(options)
     extension=_model_import_kind(path)
@@ -247,7 +250,7 @@ function _model_import_prepare(path,dimension;legacy=false)
         # A filename selects this parser at runtime. Keep GEO's meshing/plugin
         # graph out of inference when opening an unrelated mesh or CAD file.
         Base.invokelatest(_model_import_execute_geo,path,dimension,options,diagnostics;
-            legacy,view_receipt)
+            legacy,view_receipt,abort_on_error)
     end
     # A staged `.msh`, foreign-mesh or STL model is built fresh by
     # `_geo_stage_mesh_file` (the foreign readers stage through it too) and
@@ -292,7 +295,9 @@ function _model_import_prepare_result(result,path,options,diagnostics;legacy=fal
                 ("Mesh.RecombineOptimizeTopology",:recombine_topology_passes),
                 ("Mesh.RecombineNodeRepositioning",:recombine_node_repositioning),
                 ("Mesh.RecombineMinimumQuality",:recombine_minimum_quality),
-                ("Mesh.Smoothing",:native_smoothing),("Mesh.SecondOrderLinear",:second_order_linear))
+                ("Mesh.Smoothing",:native_smoothing),
+                ("Mesh.MaxIterDelaunay3D",:native_max_iter_delaunay3d),
+                ("Mesh.SecondOrderLinear",:second_order_linear))
             options[name]=Float64(getproperty(model.meshing,field))
         end
     end
@@ -473,26 +478,24 @@ readers. Other files execute as GEO scripts. With existing entities and
 `Geometry.MatchGeomAndMesh = 1`, MSH input replaces the mesh on matched
 entities in the current model and keeps its filename.
 
-Failed preparation leaves models, options and views unchanged. External
-actions such as GEO `Save` and `System` cannot be rolled back.
+Failed preparation leaves models, options and views unchanged. GEO stops
+at the first error for which `General.AbortOnError` is at least 2 (the default).
+Earlier external actions such as `Save` and `System` cannot be rolled back.
 """
 function open(filename)
     _open_with_exit(filename;abort_on_error=true)
     return nothing
 end
 
-# Upstream's API runs with `General.AbortOnError = 2`: an `Error   :` of an
-# opened or merged script throws instead of leaving a partial model (a
-# fragment whose section fit failed kept its operands whole, and the caller
-# counted 2 volumes for 3). A script may set the option to 0 to continue
-# past its statement errors; the batch driver keeps reporting them through
-# its exit status.
-function _model_import_abort_on_error(plan,caller)
-    result=plan.result
-    (hasproperty(result,:errors) && !isempty(result.errors)) || return nothing
-    hasproperty(result,:exit_code) && result.exit_code===0 && return nothing
-    get(plan.options,"General.AbortOnError",2.0)>=2 || return nothing
-    throw(ArgumentError("$caller: $(first(result.errors))"))
+# Convert the interpreter's stop to the public error only after unwinding
+# the script. Its final options cannot tell us which errors were fatal.
+function _model_import_run_geo(path,caller;kwargs...)
+    try
+        return execute_geo(path;kwargs...)
+    catch err
+        err isa IO._GeoImportAbort || rethrow()
+        throw(ArgumentError("$caller: $(err.message)"))
+    end
 end
 
 # Forward each script's own termination status to the batch driver without
@@ -522,8 +525,7 @@ function _open_with_exit(filename;abort_on_error::Bool=false)
             return nothing
         end
         GeoExec._IMPORT_MSH2_PARTITIONS[]=nothing
-        plan=_model_import_prepare(path,0)
-        abort_on_error && _model_import_abort_on_error(plan,"API.open")
+        plan=_model_import_prepare(path,0;abort_on_error)
         _model_import_publish!(plan)
         _model_import_msh2_partitions!()
         return hasproperty(plan.result,:exit_code) ? plan.result.exit_code : nothing

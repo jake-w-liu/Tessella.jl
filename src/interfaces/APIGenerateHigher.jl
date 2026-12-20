@@ -3122,7 +3122,8 @@ function _higher_hybrid_volume_input_classification(assembly,m,production,input,
     Model._model_native_hybrid_constructor_input(input,constructor.boundaries,
         constructor.node_uids,constructor.coordinates,caller;embedded_point=constructor.embedded_point,
         embedded_curve=constructor.embedded_curve,embedded_surface=constructor.embedded_surface,
-        embedded_constraints=constructor.embedded_constraints)
+        embedded_constraints=constructor.embedded_constraints,
+        orientation_flips=constructor.orientation_flips)
     Model._model_native_hybrid_volume_certificate(mesh,source_tags,constructor,caller;
         embedded_pool=production.embedded_pool)
     Model._model_native_hybrid_embedded_point_certificate(mesh,source_tags,constructor,caller)
@@ -5148,14 +5149,15 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
         union!(discarded,_dim01_curve_phase!(assembly,m,options,entities,first_nodes,high_order;
             done,geometry_birth,curve_births,surface_forward))
     else
-        # The legacy Surface/Volume projection omitted its completed Mesh0D
-        # products. Recover those once, just as skipped Curve products are
-        # recovered below; an actual cache never invents a skipped Point cell.
-        legacy_points=old!==nothing && old.mesh===nothing && cached!==nothing
+        # A legacy Surface/Volume projection omitted its Point and Line
+        # products. Only this projection needs them reconstructed. With an
+        # actual mesh, a completed Curve can be empty after remove_elements.
+        # Its old parameters must not recreate a deleted sheet boundary.
+        legacy_lower=old!==nothing && old.mesh===nothing && cached!==nothing
         first_nodes=_dim01_point_phase!(assembly,m,entities;
-                                       create_cells=legacy_points,create_nodes=legacy_points,
+                                       create_cells=legacy_lower,create_nodes=legacy_lower,
                                        options=options,size_field=size_field)
-        _higher_retained_curves!(assembly,m,entities,first_nodes,high_order,done)
+        legacy_lower && _higher_retained_curves!(assembly,m,entities,first_nodes,high_order,done)
     end
     periodic_pairs=Dict{Int,Tuple{Int,Vector{Tuple{UInt64,UInt64}}}}()
     surface_certificate=nothing
@@ -5191,6 +5193,7 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
             end
         end
     end
+    _orient_generated_cells!(assembly,m)
     if preserve_geometry && geometry_layout===:all
         # GEO's native carrier has the Surface/Volume products followed by
         # Point/Curve geometry. Reuse each actual emitted Surface vector and
@@ -6259,6 +6262,7 @@ const _HIGHER_NOOP_SHORTCUT=Ref(true)
 
 function _higher_noop_generate_locked!(m,previous,order::Int)
     _HIGHER_NOOP_SHORTCUT[] || return nothing
+    isempty(m.meshing.reverse) && isempty(m.meshing.applied_surface_reverse) || return nothing
     order==1 && !iszero(OPTIONS["Mesh.Renumber"]) &&
         iszero(OPTIONS["Mesh.SubdivisionAlgorithm"]) &&
         !(Int(OPTIONS["Mesh.Algorithm"]) in (9,11)) &&

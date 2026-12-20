@@ -121,6 +121,52 @@ end
     end
 end
 
+# The vertex-removal post-pass certified its retiling by the world area of the
+# star. A curved chart's flat facets change world area whenever a vertex leaves
+# the surface, so nothing was ever removed there: OCC sphere at h=1.5, 396
+# triangles; a half cylinder 126 where Gmsh 4.15.2's BAMG gives 64-68 (BAMG
+# fails on the closed faces). The removal now conserves the (u,v) footprint,
+# keeps the welded seam a manifold and the facets facing the surface. A flip
+# across three rows of one lattice latitude stood a cell into the sphere at
+# h=0.3 (cosine -0.96 against the outward normal).
+@testset "algorithm 7 coarsens curved charts without folds" begin
+    function coarse(kind,h;sector=false)
+        m=GeoModel()
+        if kind===:sphere
+            M._model_occ_add_sphere!(m,0.0,0.0,0.0,1.0;tag=1)
+        elseif kind===:torus
+            M._model_occ_add_torus!(m,0.0,0.0,0.0,2.0,0.5;tag=1)
+        else
+            M._model_occ_add_cylinder!(m,0.0,0.0,0.0,0.0,0.0,2.0,1.5;tag=1,
+                angle=sector ? pi : 2pi)
+        end
+        M._model_occ_synchronize!(m)
+        face=findfirst(==(kind),m.surface_types)
+        m.meshing.algorithm_2d=7
+        s=string(1/h^2)
+        mesh=M.mesh_model_surface(m,face;size_field=MathEvalAnisoField(m11=s,m22=s,m33=s))
+        X=mesh.coords
+        worst=minimum(axes(mesh.tris,2)) do c
+            a,b,d=(X[:,mesh.tris[k,c]] for k in 1:3)
+            n=cross(b-a,d-a);p=(a+b+d)/3
+            o=kind===:torus ? p-[2p[1],2p[2],0.0]/hypot(p[1],p[2]) :
+              kind===:sphere ? p : [p[1],p[2],0.0]
+            dot(n,o)/sqrt(dot(n,n)*dot(o,o))
+        end
+        return mesh,worst
+    end
+    mesh,worst=coarse(:sphere,1.5)
+    @test MT.validate(mesh).ok && MT.ntris(mesh)<=100 && worst>0.5
+    @test all(==(2),values(_edge_incidence(mesh)))
+    mesh,worst=coarse(:cylinder,1.5;sector=true)
+    @test MT.validate(mesh).ok && MT.ntris(mesh)<=85 && worst>0.5
+    for (kind,h) in ((:sphere,1.0),(:sphere,0.3),(:torus,1.5),(:torus,0.6))
+        mesh,worst=coarse(kind,h)
+        @test MT.validate(mesh).ok && worst>0
+        @test all(==(2),values(_edge_incidence(mesh)))
+    end
+end
+
 # Mesh.AnisoMax restricts the face metric to the tangent plane at each sample's
 # closest point. A chord through the cylinder's axis (a half-circle meshed with
 # one cell) has none: its sample keeps the input metric instead of throwing.

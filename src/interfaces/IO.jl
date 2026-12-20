@@ -2369,6 +2369,9 @@ mutable struct _GeoNumericContext
     scan_options::Union{Nothing,Dict{String,Float64}}
     # Signed scalar functions for AdaptMesh. Tags are independent of Field[i].
     levelsets::Dict{Int,Any}
+    # Session open/merge can abort a script immediately. Batch execution
+    # instead accumulates diagnostics for its exit status.
+    abort_on_error::Bool
 end
 _GeoNumericContext()=_GeoNumericContext(
     Dict{String,Float64}(),Dict{String,Vector{Float64}}(),Set{String}(),
@@ -2388,7 +2391,7 @@ _GeoNumericContext()=_GeoNumericContext(
     Union{Nothing,NodeParameter}[],UInt64(0),UInt64(0),
     Dict{Tuple{Int,Int},Vector{Int}}(),true,true,nothing,
     Dict{Int,Any}(),nothing,false,1.0,false,nothing,nothing,nothing,nothing,
-    nothing,nothing,nothing,nothing,Int[],Bool[],0,-1,nothing,"",nothing,Dict{Int,Any}())
+    nothing,nothing,nothing,nothing,Int[],Bool[],0,-1,nothing,"",nothing,Dict{Int,Any}(),false)
 
 # Thrown where the upstream grammar fails to reduce — a bison syntax error.
 # `execute_geo` catches it per statement, records `syntax error (<token>)`
@@ -2502,8 +2505,22 @@ _geo_diag_prefix(context::_GeoNumericContext)=
     (isempty(context.file_name) || context.exec_line<0) ? "" :
     "'$(context.file_name)', line $(context.exec_line): "
 
-# `yymsg(0, ...)` — record a parse error; the stream continues and `execute_geo`
-# throws the accumulated diagnostics at the end (or at `Exit`/`Abort`).
+# Use a distinct exception through the interpreter. Ordinary ArgumentErrors
+# can be converted to recoverable diagnostics by the statement evaluator.
+struct _GeoImportAbort <: Exception
+    message::String
+end
+
+function _geo_record_error!(context::_GeoNumericContext,message::AbstractString)
+    push!(context.error_log,String(message))
+    if context.abort_on_error &&
+            get(context.option_numbers,("General",0,"AbortOnError"),2.0)>=2
+        throw(_GeoImportAbort(String(message)))
+    end
+    return nothing
+end
+
+# `yymsg(0, ...)` also contributes to the parser's per-file error limit.
 function _geo_yyerror!(context::_GeoNumericContext,message::AbstractString)
     context.suppress_diagnostics && return nothing
     if context.stderr_diagnostics
@@ -2514,8 +2531,7 @@ function _geo_yyerror!(context::_GeoNumericContext,message::AbstractString)
         _msg_log_write("Error   : ",text)
     end
     push!(context.exec_errors,String(message))
-    push!(context.error_log,String(message))
-    return nothing
+    return _geo_record_error!(context,message)
 end
 
 # `yymsg(1, ...)` — a warning; printed like `Msg::Warning` but carrying the
@@ -2580,8 +2596,7 @@ function _geo_msg_error!(context::_GeoNumericContext,message::AbstractString)
         _msg_log_write("Error   : ",text)
     end
     context.msg_error_count+=1
-    push!(context.error_log,String(message))
-    return nothing
+    return _geo_record_error!(context,message)
 end
 
 # The lexer's `Msg::Error("Unexpected end of file")` (Gmsh.l skip/skipTest):

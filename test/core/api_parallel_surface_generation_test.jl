@@ -15,6 +15,37 @@ using Tessella.Elements: mixed_crc, write_mixed_msh
 
 A=Tessella.API
 
+@testset "parallel Surface producers share the lower Curve table" begin
+    M=Tessella.Model
+    E=Tessella.Elements
+    model=GeoModel()
+    n=128
+    for i in 1:n
+        model.curves[i]=(i,i+1)
+    end
+    coordinates=zeros(3,n+1)
+    coordinates[1,:].=0:n
+    lines=Int32[i+j-1 for i in 1:2,j in 1:n]
+    curves=Dict((1,i)=>E.MixedEntity(1,i,(i-1,0,0,i,0,0)) for i in 1:n)
+    data=E._native_mixed_entity_data(curves;
+        node_entities=[(0,Int32(i)) for i in 1:n+1],
+        node_parametric=fill(nothing,n+1),external_node_tags=UInt64.(1:n+1),
+        block_entities=[Int32.(1:n)],external_element_tags=[UInt64.(1:n)])
+    mesh=E.MixedMesh(coordinates,[E.ElementBlock(1,lines)];
+        entity_data=data,elementary_entities=[Int32.(1:n)])
+    authority=M._model_mesh_authority(mesh,[(1,i) for i in 1:n])
+    result=Vector{Bool}(undef,n*4)
+    Threads.@threads for i in eachindex(result)
+        curve=mod1(i,n)
+        chain=M._model_mesh_curve_births(authority,model,curve,"parallel Curve read")
+        result[i]=chain.mesh.entity_data.external_node_tags[chain.rows]==UInt64[curve,curve+1] &&
+            M._model_mesh_label_rows(authority)[UInt64(curve)]==curve &&
+            M._model_mesh_label_max(authority)==n+1
+    end
+    @test all(result)
+    @test length(authority.derived.births.table)==n
+end
+
 const BOX="""
 Point(1)={0,0,0,0.35};Point(2)={1,0,0,0.35};Point(3)={1,1,0,0.35};Point(4)={0,1,0,0.35};
 Point(5)={0,0,1,0.35};Point(6)={1,0,1,0.35};Point(7)={1,1,1,0.35};Point(8)={0,1,1,0.35};

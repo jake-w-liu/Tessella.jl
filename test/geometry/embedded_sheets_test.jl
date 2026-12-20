@@ -150,6 +150,37 @@ end
         diag=Tessella.Elements.validate(mesh)
         @test diag.ok
     end
+    @testset "direct sheet recovery far from the origin" begin
+        for o in (0.0,1e6,-1e6)
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                A.model.occ.add_box(o,o,o,1,1,1)
+                A.model.occ.add_rectangle(o+0.2,o+0.2,o+0.5,0.6,0.6;tag=100)
+                A.model.occ.synchronize()
+                A.mesh.embed(2,[100],3,1)
+                A.option("Mesh.MeshSizeMin",0.15)
+                A.option("Mesh.MeshSizeMax",0.15)
+                mesh=M.mesh_model_volume(A.CURRENT[],1)
+                faces,tets,volume,positive=tet_faces(mesh)
+                @test tets>0 && positive && Tessella.validate(mesh).ok
+                @test volume≈1.0 atol=1e-8
+                # Count each internal face once and integrate the sheet in
+                # local coordinates. The rectangle covers 0.6 by 0.6.
+                area=0.0
+                for (face,count) in faces
+                    all(v->abs(mesh.coords[3,v]-(o+0.5))<=1e-9 &&
+                        all(k->0.2-1e-9<=mesh.coords[k,v]-o<=0.8+1e-9,1:2),face) || continue
+                    @test count==2
+                    a,b,c=(mesh.coords[:,v] for v in face)
+                    area+=norm(cross(b-a,c-a))/2
+                end
+                @test area≈0.36 atol=1e-8
+            finally
+                A.finalize()
+            end
+        end
+    end
 end
 
 @testset "embed! API contract" begin

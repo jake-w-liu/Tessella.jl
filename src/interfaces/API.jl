@@ -308,6 +308,7 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     "Mesh.RecombineNodeRepositioning"=>1.0,
     "Mesh.RecombineMinimumQuality"=>0.01,
     "Mesh.Smoothing"=>1.0,
+    "Mesh.MaxIterDelaunay3D"=>0.0,
     "Mesh.MeshSizeExtendFromBoundary"=>1.0,
     "Mesh.TransfiniteTri"=>0.0,
     "Mesh.MeshSizeFromPoints"=>1.0,
@@ -460,8 +461,8 @@ const MODEL_SLOTS = _ModelSlot[]
 # or merged into the session, accumulated in statement order — the
 # session-level mirror of upstream's process-global `Msg::GetErrorCount` /
 # `_atLeastOneErrorInRun` channel for file inputs. Under General.AbortOnError
-# >= 2 (the API default) `API.open`/`API.merge` throw the first one instead
-# of publishing (`_model_import_abort_on_error`); the CLI batch driver keeps
+# >= 2 (the API default) `API.open`/`API.merge` stop on that diagnostic
+# before publishing the model. The CLI batch driver keeps
 # going and converts a nonempty accumulation into its nonzero-exit failure.
 # `initialize`/`finalize` reset it with the rest of the session state.
 const SESSION_INPUT_ERRORS=Ref{Vector{String}}(String[])
@@ -1006,6 +1007,7 @@ function option(name::AbstractString, value::Real)
                         "Mesh.Recombine3DAll","Mesh.Recombine3DLevel",
                         "Mesh.Recombine3DConformity",
                         "Mesh.RecombineNodeRepositioning","Mesh.Smoothing","General.AbortOnError",
+                        "Mesh.MaxIterDelaunay3D",
                         "Mesh.Optimize","Mesh.OptimizeNetgen",
                         "Mesh.PartitionCreateTopology","Mesh.PartitionCreateGhostCells",
                         "Mesh.PartitionCreatePhysicals","Mesh.NbPartitions",
@@ -3140,6 +3142,7 @@ function _generation_meshing_options(order::Int)
         recombine_node_repositioning=Int(OPTIONS["Mesh.RecombineNodeRepositioning"]),
         recombine_minimum_quality=OPTIONS["Mesh.RecombineMinimumQuality"],
         native_smoothing=Int(OPTIONS["Mesh.Smoothing"]),
+        native_max_iter_delaunay3d=Int(OPTIONS["Mesh.MaxIterDelaunay3D"]),
         optimize_pyramids=OPTIONS["Mesh.OptimizePyramids"],
         second_order_linear=!iszero(OPTIONS["Mesh.SecondOrderLinear"]),
         transfinite_tri=Int(OPTIONS["Mesh.TransfiniteTri"]),
@@ -3163,6 +3166,7 @@ function _apply_generation_meshing_options!(m::GeoModel,settings)
     m.meshing.recombine_node_repositioning=settings.recombine_node_repositioning
     m.meshing.recombine_minimum_quality=settings.recombine_minimum_quality
     m.meshing.native_smoothing=settings.native_smoothing
+    m.meshing.native_max_iter_delaunay3d=settings.native_max_iter_delaunay3d
     m.meshing.second_order_linear=settings.second_order_linear
     m.meshing.transfinite_tri=settings.transfinite_tri
     m.meshing.lc_extend_from_boundary=settings.lc_extend_from_boundary
@@ -7463,45 +7467,24 @@ function _reverse_elements_native_lookup_live(element_tags)
     end
 end
 
-# Merge record nodes sharing exact coordinates. `groups` maps a coordinate
-# key to the surviving tag — record members keep the lowest record tag, while
-# a coincident cache member always wins because record connectivity can store
-# any tag but dense cells only reference cache positions. `pairs` restricts
-# the scan to records on the listed entities.
-function _record_dedup_nodes!(records,pairs,cache_keepers)
+include("APIDuplicateNodes.jl")
+
+# Cache nodes are indexed first because dense cells cannot reference a
+# record-only node. Every record maps directly to a surviving tag.
+function _record_dedup_nodes!(records,pairs,keepers)
     selected=pairs===nothing ? nothing :
              Set{Tuple{Int,Int}}(pairs)
-    # coord key → (tag, is_cache)
-    keepers=Dict{NTuple{3,Float64},Tuple{UInt64,Bool}}()
-    cache_keepers===nothing || merge!(keepers,cache_keepers)
     remap=Dict{UInt64,UInt64}()
-    deleted=Set{UInt64}()
     for (edim,etag,record) in records
         (selected===nothing || (edim,etag) in selected) || continue
         for i in eachindex(record.node_tags)
-            key=(record.node_coords[1,i],record.node_coords[2,i],
-                 record.node_coords[3,i])
-            existing=get(keepers,key,nothing)
             tag=record.node_tags[i]
-            if existing===nothing
-                keepers[key]=(tag,false)
-            elseif existing[2]
-                # Cache member wins regardless of tag ordering.
-                remap[tag]=existing[1]
-                push!(deleted,tag)
-            else
-                if tag<existing[1]
-                    remap[existing[1]]=tag
-                    push!(deleted,existing[1])
-                    keepers[key]=(tag,false)
-                else
-                    remap[tag]=existing[1]
-                    push!(deleted,tag)
-                end
-            end
+            target=_node_representative!(keepers,_node_xyz(record.node_coords,i),tag)
+            target==tag || (remap[tag]=target)
         end
     end
-    isempty(deleted) && return false
+    isempty(remap) && return false
+    deleted=keys(remap)
     for (edim,etag,record) in records
         for connectivity in record.element_nodes
             for i in eachindex(connectivity)
@@ -7523,9 +7506,7 @@ function _record_dedup_nodes!(records,pairs,cache_keepers)
     return true
 end
 
-# Merge nodes sharing exact coordinates, keeping the lowest tag, then rebuild
-# the cache with compacted node numbering and remapped connectivity — matching
-# Gmsh 4.15.2's `removeDuplicateNodes`.
+# Rebuild the cache with compacted node positions and remapped connectivity.
 function _remove_duplicate_nodes(dim_tags=())
     caller="API.mesh.remove_duplicate_nodes"
     return lock(STATE_LOCK) do
@@ -7533,14 +7514,16 @@ function _remove_duplicate_nodes(dim_tags=())
         pairs=_mesh_parse_dim_tags(dim_tags,caller)
         cached=LAST_MESH[]
         records=_discrete_mesh_records(model;include_authoritative=true)
-        cached isa MixedMesh && return _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller)
+        tol=_duplicate_node_tolerance(model,cached,records)
+        cached isa MixedMesh && return _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller,tol)
         if cached===nothing
             isempty(records) && throw(ArgumentError(
                 "$caller: no mesh; call API.mesh.generate first"))
             record_pairs=isempty(pairs) ? nothing :
                           collect(Tuple{Int,Int},pairs)
-            _record_dedup_nodes!(records,record_pairs,nothing)
-            return nothing
+            count=isempty(pairs) ? sum(length(r.node_tags) for (_,_,r) in records) : 0
+            return _finish_duplicate_nodes!(_record_dedup_nodes!(records,record_pairs,
+                _NodeCoincidences(UInt64,tol,count)),records)
         end
         class=_cached_classification_locked(cached)
         (isempty(pairs) || class!==nothing ||
@@ -7559,18 +7542,15 @@ function _remove_duplicate_nodes(dim_tags=())
                       collect(Tuple{Int,Int},pairs)
         count=nnodes(cached)
         replacement=collect(Int32,1:count)
-        groups=Dict{NTuple{3,Float64},Int32}()
+        groups=_NodeCoincidences(Int32,tol)
         for node in 1:count
             (scan_cache && (selected===nothing ||
              class.node_entities[node] in selected)) || continue
-            key=NTuple{3,Float64}((cached.coords[1,node],
-                                   cached.coords[2,node],
-                                   cached.coords[3,node]))
-            replacement[node]=Int32(get!(groups,key,node))
+            replacement[node]=_node_representative!(groups,_node_xyz(cached.coords,node),Int32(node))
         end
         keep=Bool[replacement[node]==node for node in 1:count]
         _native_dedup_node_identity_check(_high_order_overlay(cached),replacement,
-            class,selected,scan_cache,caller)
+            class,selected,scan_cache,caller,tol)
         if !all(keep)
             old_to_new=Vector{Int32}(undef,count)
             index=0
@@ -7580,13 +7560,12 @@ function _remove_duplicate_nodes(dim_tags=())
             # Surviving cache nodes keep their new dense tags; coincident
             # record nodes merge onto them (dense positions cannot hold
             # caller-assigned tags, so the cache member must win).
-            cache_keepers=Dict{NTuple{3,Float64},Tuple{UInt64,Bool}}()
+            cache_keepers=_NodeCoincidences(UInt64,tol)
             for node in 1:count
-                keep[node] || continue
-                key=NTuple{3,Float64}((cached.coords[1,node],
-                                       cached.coords[2,node],
-                                       cached.coords[3,node]))
-                cache_keepers[key]=(_cache_node_tag(class===nothing ? nothing : class.public_tags,node),true)
+                keep[node] && (selected===nothing || class.node_entities[node] in selected) || continue
+                public=class===nothing ? nothing : class.public_tags
+                _node_representative!(cache_keepers,_node_xyz(cached.coords,node),
+                    public===nothing ? UInt64(old_to_new[node]) : _cache_node_tag(public,node))
             end
             coordinates=cached.coords[:,keep]
             blocks=Vector{Matrix{Int32}}(undef,3)
@@ -7626,9 +7605,9 @@ function _remove_duplicate_nodes(dim_tags=())
             public_remap=_native_public_node_remap(class,new_class,geometry;primary_map,source_mesh=cached)
             if geometry!==nothing
                 for node in nnodes(new_mesh)+1:nnodes(geometry)
-                    key=Tuple(geometry.coords[:,node])
-                    get!(cache_keepers,key,(_cache_node_tag(new_class===nothing ? nothing :
-                        new_class.public_tags,node),true))
+                    selected===nothing || prepared[2][node-nnodes(new_mesh)] in selected || continue
+                    _node_representative!(cache_keepers,_node_xyz(geometry.coords,node),
+                        _cache_node_tag(new_class===nothing ? nothing : new_class.public_tags,node))
                 end
             end
             for (_,_,record) in records
@@ -7642,31 +7621,28 @@ function _remove_duplicate_nodes(dim_tags=())
             _record_dedup_nodes!(records,record_pairs,cache_keepers)
             _replace_mesh_cache_with_overlay_locked!(new_mesh,new_class,caller;
                 prepared_overlay=prepared,preserve_visibility=class!==nothing && class.public_tags!==nothing)
-            return nothing
+            return _finish_duplicate_nodes!(true)
         end
         # No cache duplicates: still merge records against unchanged cache
         # coordinates when the selection admits both.
         isempty(records) && return nothing
-        cache_keepers=Dict{NTuple{3,Float64},Tuple{UInt64,Bool}}()
+        cache_keepers=_NodeCoincidences(UInt64,tol)
         for node in 1:count
             (scan_cache && (selected===nothing ||
              class.node_entities[node] in selected)) || continue
-            key=NTuple{3,Float64}((cached.coords[1,node],
-                                   cached.coords[2,node],
-                                   cached.coords[3,node]))
-            cache_keepers[key]=(_cache_node_tag(class===nothing ? nothing : class.public_tags,node),true)
+            _node_representative!(cache_keepers,_node_xyz(cached.coords,node),
+                _cache_node_tag(class===nothing ? nothing : class.public_tags,node))
         end
         overlay=_high_order_overlay(cached)
         if overlay!==nothing
             for node in count+1:nnodes(overlay)
                 owner=LAST_MESH_HIGH_ORDER_MIDS[][node-count]
                 (scan_cache && (selected===nothing || owner in selected)) || continue
-                get!(cache_keepers,Tuple(overlay.coords[:,node]),
-                    (_cache_node_tag(class===nothing ? nothing : class.public_tags,node),true))
+                _node_representative!(cache_keepers,_node_xyz(overlay.coords,node),
+                    _cache_node_tag(class===nothing ? nothing : class.public_tags,node))
             end
         end
-        _record_dedup_nodes!(records,record_pairs,cache_keepers)
-        return nothing
+        return _finish_duplicate_nodes!(_record_dedup_nodes!(records,record_pairs,cache_keepers))
     end
 end
 
@@ -7676,7 +7652,7 @@ end
 # the per-entity cache pass. `seed` optionally carries connectivity tuples of
 # cache cells already owned by the same entity (attached-record case).
 function _record_dedup_elements!(record,seed=nothing)
-    seen=Set{Vector{Int32}}()
+    seen=Set{Vector{UInt64}}()
     seed===nothing || union!(seen,seed)
     keep=trues(length(record.element_tags))
     changed=false
@@ -7711,7 +7687,7 @@ function _remove_duplicate_elements(dim_tags=())
                       Set{Tuple{Int,Int}}(pairs)
             for (edim,etag,record) in records
                 (selected===nothing || (edim,etag) in selected) || continue
-                _record_dedup_elements!(record)
+                _record_dedup_elements!(record) && _native_lookup_invalidate_locked!()
             end
             return nothing
         end
@@ -7773,7 +7749,7 @@ function _remove_duplicate_elements(dim_tags=())
              (edim,etag) in record_selected) || continue
             seed=nothing
             if !haskey(model.discrete,(edim,etag)) && class2!==nothing
-                seed=Vector{Int32}[]
+                seed=Vector{UInt64}[]
                 for (dimension,cells,owners) in (
                         (1,LAST_MESH[].segs,class2.seg_entities),
                         (2,LAST_MESH[].tris,class2.tri_entities),
@@ -7781,12 +7757,13 @@ function _remove_duplicate_elements(dim_tags=())
                     dimension==edim || continue
                     for column in axes(cells,2)
                         owners[column]==Int32(etag) && push!(
-                            seed,sort!(Int32.(_cache_node_tags(class2.public_tags,vec(cells[:,column])))))
+                            seed,sort!(_cache_node_tags(class2.public_tags,@view cells[:,column])))
                     end
                 end
             end
-            _record_dedup_elements!(record,seed)
+            changed |= _record_dedup_elements!(record,seed)
         end
+        changed && _native_lookup_invalidate_locked!()
         return nothing
     end
 end
@@ -7813,34 +7790,37 @@ function _get_duplicate_nodes(dim_tags=())
             selected_records=Set{Tuple{Int,Int}}(
                 pair for pair in pairs)
         end
-        groups=Dict{NTuple{3,Float64},Vector{UInt64}}()
+        records=_discrete_mesh_records(model)
+        count=isempty(pairs) ? (cached===nothing ? 0 : nnodes(cached)) +
+            sum((length(r.node_tags) for (_,_,r) in records);init=0) : 0
+        groups=_NodeCoincidences(UInt64,_duplicate_node_tolerance(model,cached,records),count)
+        duplicates=Set{UInt64}()
+        function visit(point,tag)
+            first=_node_representative!(groups,point,tag)
+            first==tag || push!(duplicates,first,tag)
+        end
         if cached!==nothing
             overlay=_high_order_overlay(cached)
             query_mesh=overlay===nothing ? cached : overlay
-            for node in axes(query_mesh.coords,2)
+            public=_mesh_public_tags(cached)
+            candidates=cached isa MixedMesh && public!==nothing ?
+                sortperm(class.node_entities;alg=Base.Sort.MergeSort) : axes(query_mesh.coords,2)
+            for node in candidates
                 owner=node<=nnodes(cached) ? (class===nothing ? nothing : class.node_entities[node]) :
                     LAST_MESH_HIGH_ORDER_MIDS[][node-nnodes(cached)]
                 (selected===nothing ||
                  owner in selected) || continue
-                push!(get!(groups,Tuple(query_mesh.coords[:,node]),UInt64[]),
-                      _cache_node_tag(_mesh_public_tags(cached),node))
+                visit(_node_xyz(query_mesh.coords,node),_cache_node_tag(public,node))
             end
         end
-        for (edim,etag,record) in _discrete_mesh_records(model)
+        for (edim,etag,record) in records
             (selected_records===nothing || (edim,etag) in selected_records) ||
                 continue
             for i in eachindex(record.node_tags)
-                push!(get!(groups,(
-                    record.node_coords[1,i],record.node_coords[2,i],
-                    record.node_coords[3,i]),UInt64[]),
-                      UInt64(record.node_tags[i]))
+                visit(_node_xyz(record.node_coords,i),record.node_tags[i])
             end
         end
-        duplicates=UInt64[]
-        for members in values(groups)
-            length(members)>1 && append!(duplicates,members)
-        end
-        return sort!(duplicates)
+        return sort!(collect(duplicates))
     end
 end
 
@@ -12872,21 +12852,20 @@ reverse_elements(element_tags)=_reverse_elements(element_tags)
 """
     get_duplicate_nodes(dim_tags=()) -> Vector{UInt64}
 
-Return the sorted detached tags of coincident nodes owned by the entities in
-`dim_tags` — or the complete cache when empty — matching Gmsh 4.15.2's
-`getDuplicateNodes`: every node sharing exact coordinates with another scanned
-node is reported. A nonempty selection requires classification metadata; an
-empty selection scans the cached coordinates directly.
+Return sorted tags of coincident nodes on the selected entities, or all
+entities when `dim_tags` is empty. As in Gmsh 4.15.2, two nodes match if
+their axis-aligned boxes overlap. Each box extends `Geometry.Tolerance`
+times the model diagonal on both sides of the node in each direction.
 """
 get_duplicate_nodes(dim_tags=())=_get_duplicate_nodes(dim_tags)
 
 """
     remove_duplicate_nodes(dim_tags=())
 
-Merge nodes sharing exact coordinates, keeping the lowest tag and remapping all
-connectivity, matching Gmsh 4.15.2's `removeDuplicateNodes`. An empty selection
-scans the complete cache; a nonempty selection merges only nodes owned by the
-listed entities and requires classification metadata.
+Merge coincident nodes using the tolerance of `get_duplicate_nodes`, keeping
+the first representative and remapping connectivity. An empty selection scans
+all entities. A nonempty selection merges only nodes owned by the listed
+entities. `Mesh.Renumber` controls renumbering after a merge.
 """
 remove_duplicate_nodes(dim_tags=())=_remove_duplicate_nodes(dim_tags)
 

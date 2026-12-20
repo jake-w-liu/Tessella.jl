@@ -348,6 +348,7 @@ function _model_removal_state(
         delete!(meshing.transfinite_surfaces,tag)
         delete!(meshing.orientation_stl,tag)
         delete!(meshing.orientation_geo_reverse,tag)
+        delete!(meshing.applied_surface_reverse,tag)
     end
     for tag in removed_tags[4]
         delete!(meshing.transfinite_volumes,tag)
@@ -418,6 +419,8 @@ function remove_entities!(m::GeoModel,dim_tags,recursive=false)
     m.surface_types=state.surface_types
     m.surface_geometry=state.surface_geometry
     m.surface_loops=state.surface_loops
+    intersect!(m.derived_loops,keys(m.loops))
+    intersect!(m.derived_surface_loops,keys(m.surface_loops))
     m.volumes=state.volumes
     m.entity_names=state.entity_names
     m.entity_visibility=state.entity_visibility
@@ -670,9 +673,11 @@ function _geo_reset_model_geometry!(m::GeoModel)
     empty!(m.points);empty!(m.point_size);empty!(m.point_w)
     empty!(m.curves);empty!(m.curve_control_points);empty!(m.curve_types)
     empty!(m.curve_geometry);empty!(m.curve_params)
-    empty!(m.loops)
+    empty!(m.loops);empty!(m.derived_loops)
+    m.loop_tag_cache=(0,0)
     empty!(m.surfaces);empty!(m.surface_types);empty!(m.surface_geometry)
-    empty!(m.surface_loops)
+    empty!(m.surface_loops);empty!(m.derived_surface_loops)
+    m.surface_loop_tag_cache=(0,0)
     empty!(m.volumes)
     # `GModel::destroy` frees the entities but does not touch
     # `_elementaryNames`/`_physicalNames` — the name tables survive
@@ -692,6 +697,7 @@ function _geo_reset_model_geometry!(m::GeoModel)
     empty!(meshing.transfinite_surfaces)
     empty!(meshing.orientation_stl)
     empty!(meshing.orientation_geo_reverse)
+    empty!(meshing.applied_surface_reverse)
     for store in (meshing.transfinite_volumes,meshing.outward_orientation,
                   meshing.quad_tri)
         empty!(store)

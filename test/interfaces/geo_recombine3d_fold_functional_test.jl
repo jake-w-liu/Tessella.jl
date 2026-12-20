@@ -111,6 +111,78 @@ end
     _check_tet_volume(mesh)
 end
 
+@testset "Recombine3D reserves all split labels before assigning them" begin
+    M=Tessella.Model
+    m=GeoModel()
+    m.volumes[1]=[1]
+    m.surface_loops[1]=[1]
+    m.meshing.recombine_3d_all=true
+    quad=MixedMesh([0. 1. 1. 0.;0. 0. 1. 1.;0. 0. 0. 0.],
+                   [E.ElementBlock(3,reshape(Int32[1,2,3,4],4,1))])
+    function split_at(high)
+        product=M._ModelSurfaceProduction(quad,UInt64[1,2,3,4],
+            fill((2,Int32(1)),4),E.NodeParameterColumn(fill(nothing,4)),
+            falses(4),UInt64(4),UInt64[1],high)
+        return M._recombine3d_fold_production(m,1,product)
+    end
+    # Even a single quad reserves four labels for its two possible diagonals.
+    last_split=split_at(typemax(UInt64)-4)
+    @test last_split.element_high_water==typemax(UInt64)
+    @test all(>(typemax(UInt64)-4),last_split.element_tags)
+    @test_throws ArgumentError split_at(typemax(UInt64)-3)
+end
+
+@testset "A retained carrier block can span flagged and unflagged faces" begin
+    M=Tessella.Model
+    m=GeoModel()
+    m.volumes[1]=[1]
+    m.surface_loops[1]=[1]
+    m.meshing.recombine_3d_all=true
+    coords=[0. 1. 1. 0. 2. 3. 3. 2.;0. 0. 1. 1. 0. 0. 1. 1.;0. 0. 0. 0. 0. 0. 0. 0.]
+    entities=Dict((2,i)=>E.MixedEntity(2,i,(2i-2,0,0,2i-1,1,0)) for i in 1:2)
+    data=E._native_mixed_entity_data(entities;
+        node_entities=[(2,Int32(cld(i,4))) for i in 1:8],
+        node_parametric=fill(nothing,8),external_node_tags=UInt64.(1:8),
+        block_entities=[Int32[1,2]],external_element_tags=[UInt64[7,8]])
+    mesh=MixedMesh(coords,[E.ElementBlock(3,reshape(Int32.(1:8),4,2))];
+        entity_data=data,elementary_entities=[Int32[1,2]])
+    for bound in (UInt64(7),nothing)
+        original=M._model_mesh_authority(mesh,[(2,1),(2,2)];carrier=deepcopy(mesh),
+            carrier_cells=[Union{Nothing,UInt64}[bound,8]])
+        @test_throws ArgumentError M._recombine3d_fold_authority(m,original;
+            above=typemax(UInt64)-1)
+        folded=M._recombine3d_fold_authority(m,original)
+        for geometry in (folded.mesh,folded.carrier)
+            @test [b.msh for b in geometry.blocks]==[2,3]
+            @test geometry.entity_data.block_entities==[Int32[1,1],Int32[2]]
+            @test geometry.elementary_entities==[Int32[1,1],Int32[2]]
+            @test geometry.entity_data.external_element_tags==[UInt64[9,10],UInt64[8]]
+            @test geometry.blocks[2].nodes==mesh.blocks[1].nodes[:,2:2]
+        end
+        @test folded.carrier_cells[1]==(bound===nothing ? [nothing,nothing] : UInt64[9,10])
+        @test folded.carrier_cells[2]==UInt64[8]
+    end
+end
+
+@testset "Recombine3D keeps a face already split by its quality threshold" begin
+    A=Tessella.API
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.model.occ.add_cylinder(0.,0.,0.,0.,0.,2.,1.;tag=1)
+        A.model.occ.synchronize()
+        A.option("Mesh.RecombineMinimumQuality",1.0)
+        A.option("Mesh.Recombine3DAll",1)
+        A.mesh.set_recombine(2,1)
+        @test Tessella.validate(A.mesh.generate(2)).ok
+        types,labels,_=A.mesh.get_elements(2,1)
+        @test types==[2] && !isempty(only(labels))
+        @test allunique(only(labels))
+    finally
+        A.finalize()
+    end
+end
+
 @testset "retained Mesh 2 products fold at Mesh 3 fill time" begin
     # Upstream `Mesh3D` splits the STORED boundary quadrangles of a
     # `recombine3D` Region before `MeshDelaunayVolume` — faces meshed before

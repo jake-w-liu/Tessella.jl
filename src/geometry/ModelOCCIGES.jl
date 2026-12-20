@@ -826,27 +826,38 @@ function _occ_iges_502_point(ctx::_OCCIgesCtx,vde::Int,idx::Int)
     return _occ_iges_pt(ctx,vde,(rec[base],rec[base+1],rec[base+2]))
 end
 
+# Expand nested composites once, in use order, before any edge construction.
+# Repeated uses are legal. Revisiting an active composite is a cycle.
 function _occ_iges_curve102_members(ctx::_OCCIgesCtx,de::Int)
-    push!(ctx.referenced,de)
-    rec=BRep._iges_rec(ctx.params,ctx.bad,de,ctx.caller)
-    n=BRep._iges_param_int(rec,2,ctx.caller,
-        "composite member count")
-    (n>=1 && length(rec)>=2+n) || throw(ArgumentError(
-        "$(ctx.caller): composite curve #$de is empty or truncated"))
-    return Int[BRep._iges_param_int(rec,2+k,ctx.caller,
-        "composite member") for k in 1:n]
-end
-
-# A curve's stored endpoints — nested composites resolve through their
-# first/last members.
-function _occ_iges_curve_member_ends(ctx::_OCCIgesCtx,de::Int)
-    get(ctx.types,de,0)==102 ||
-        return _occ_iges_curve_geom!(ctx,de)[2]
-    members=_occ_iges_curve102_members(ctx,de)
-    isempty(members) && throw(ArgumentError(
-        "$(ctx.caller): composite curve #$de is empty"))
-    return _occ_iges_curve_member_ends(ctx,first(members))[1],
-           _occ_iges_curve_member_ends(ctx,last(members))[2]
+    active=Set{Int}()
+    members=Int[]
+    visits=0
+    function expand(id)
+        visits+=1
+        visits<=BRep._BREP_MAX_SURFACE_NODES || throw(ArgumentError(
+            "$(ctx.caller): IGES composite expansion exceeds the import limit"))
+        if get(ctx.types,id,0)!=102
+            push!(members,id)
+            return
+        end
+        id in active && throw(ArgumentError(
+            "$(ctx.caller): cyclic IGES composite curve #$id"))
+        length(active)<128 || throw(ArgumentError(
+            "$(ctx.caller): IGES composite nesting exceeds 128"))
+        push!(active,id)
+        push!(ctx.referenced,id)
+        rec=BRep._iges_rec(ctx.params,ctx.bad,id,ctx.caller)
+        n=BRep._iges_param_int(rec,2,ctx.caller,"composite member count")
+        1<=n<=length(rec)-2 || throw(ArgumentError(
+            "$(ctx.caller): composite curve #$id is empty or truncated"))
+        for k in 1:n
+            expand(BRep._iges_param_int(rec,2+k,ctx.caller,"composite member"))
+        end
+        delete!(active,id)
+        return
+    end
+    expand(de)
+    return members
 end
 
 # A 504 edge-list member → uses (a composite member expands).
@@ -871,7 +882,7 @@ function _occ_iges_edge504_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
         members=_occ_iges_curve102_members(ctx,cde)
         prev=nothing
         for (mi,mde) in enumerate(members)
-            pa,pb=_occ_iges_curve_member_ends(ctx,mde)
+            pa,pb=_occ_iges_curve_geom!(ctx,mde)[2]
             pa=prev===nothing ? (mi==1 ? sv : pa) : prev
             pb=mi==length(members) ? tv : pb
             push!(uses,_occ_iges_edge_use!(ctx,synth,mde,pa,pb;
@@ -1666,16 +1677,6 @@ function _model_occ_import_iges(m::GeoModel,path;highest_dim_only=true,
         BRep._iges_entity_records(source;with_frame_context=true)
     isempty(types) && throw(ArgumentError(
         "$caller: $path has no IGES directory entries"))
-    kernel=m.occ_kernel
-    for d in 0:3
-        kernel.maxima[d+3]=max(kernel.maxima[d+3],m.next_tag[d+1])
-    end
-    isempty(m.loops) ||
-        (kernel.maxima[2]=max(kernel.maxima[2],
-                              maximum(keys(m.loops))))
-    isempty(m.surface_loops) ||
-        (kernel.maxima[1]=max(kernel.maxima[1],
-                              maximum(keys(m.surface_loops))))
     ctx=_OCCIgesCtx(types,params,bad,transforms,frame_context.forms,
         caller)
     out=Tuple{Int,Int,Int}[]   # (root de, dim, tag)

@@ -964,6 +964,7 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
                      _initial_context_lc::Float64=1.0,
                      _initial_context_forced_bbox::Bool=false,
                      _initial_abort_on_error=nothing,
+                     _abort_on_error::Bool=false,
                      _initial_mesh_error_callback=nothing,
                      _initial_mesh_begin_callback=nothing,
                      _initial_abort_option_callback=nothing,
@@ -1029,6 +1030,7 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
     context.native_mesh_error_callback=_initial_mesh_error_callback
     context.native_mesh_begin_callback=_initial_mesh_begin_callback
     context.native_abort_option_callback=_initial_abort_option_callback
+    context.abort_on_error=_abort_on_error
     context.native_numeric_option_callback=_initial_numeric_option_callback
     context.native_recombine_partial_callback=_initial_recombine_partial_callback
     context.native_recombine_diagnostics=_initial_recombine_diagnostics
@@ -1042,6 +1044,7 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
             ("RecombineNodeRepositioning",:recombine_node_repositioning,1.0),
             ("RecombineMinimumQuality",:recombine_minimum_quality,0.01),
             ("Smoothing",:native_smoothing,1.0),
+            ("MaxIterDelaunay3D",:native_max_iter_delaunay3d,0.0),
             ("SecondOrderLinear",:second_order_linear,0.0))
         context.option_numbers[("Mesh",0,name)]=hasproperty(_initial_mesh_algorithms,field) ?
             Float64(getproperty(_initial_mesh_algorithms,field)) : default
@@ -3415,7 +3418,7 @@ function _geo_check_surface_wires!(m::GeoModel,context::_GeoNumericContext,
     itag=trunc(Int,tag)
     for (i,wire) in enumerate(wires)
         loop=get(m.loops,abs(wire),nothing)
-        if loop===nothing
+        if loop===nothing || abs(wire) in m.derived_loops
             _geo_msg_error!(context,
                 "Unknown curve loop $wire in GEO surface $itag")
             return false
@@ -3441,7 +3444,7 @@ function _geo_check_volume_shells!(m::GeoModel,context::_GeoNumericContext,
     itag=trunc(Int,tag)
     for shell in shells
         loop=get(m.surface_loops,abs(shell),nothing)
-        if loop===nothing
+        if loop===nothing || abs(shell) in m.derived_surface_loops
             _geo_msg_error!(context,"Unknown surface loop $shell")
             return false
         end
@@ -3482,15 +3485,14 @@ function _geo_exec_entity_tags(raw::AbstractString,
     tags=Int[];sizehint!(tags,length(values))
     for numeric in values
         tag=_geo_signed_gmsh_int_value(numeric,"$caller entry")
-        # `.geo` references follow Gmsh's `(int)FExpr` cast: signed entries
-        # carry orientation in curve/surface loops (`signed`), while point
-        # references and wire/shell lists resolve through `abs` lookups
-        # (`CompareVertex`, `SetSurfaceGeneratrices`, `SetVolumeSurfaces`).
+        # References resolved by magnitude require an Int32-representable
+        # absolute tag. Built-in wires and shells retain their orientation
+        # until SetSurfaceGeneratrices and SetVolumeSurfaces consume it.
         # Literal tag 0 is referenceable whenever a tag-0 entity exists.
-        if !signed && abs_refs
+        if abs_refs
             tag==typemin(Int32) && throw(ArgumentError(
                 "$caller entry magnitude exceeds Int32"))
-            tag=abs(tag)
+            signed || (tag=abs(tag))
         end
         push!(tags,tag)
     end
@@ -8765,35 +8767,24 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         caller="execute_geo: Plane Surface"
         (tag,zero_literal)=_geo_exec_def_tag(
             mm.captures[1],context,"$caller tag")
-        # `SetSurfaceGeneratrices` resolves each wire through `abs(iLoop)`;
-        # the sign of the exterior wire orients the face (below).
+        # Built-in GEO uses the sign of each wire independently.
+        occ=allocator_state!==nothing && allocator_state.factory===:opencascade
         signed_loops=_geo_exec_entity_rhs_tags(
             mm.captures[2],context,"$caller loops";
-            signed=true,allow_empty=true)
-        loops=Int[abs(loop) for loop in signed_loops]
+            signed=!occ,abs_refs=true,allow_empty=true)
         _geo_dup_entity!(context,haskey(m.surfaces,trunc(Int,tag)),
                          :surface,"plane surface",tag,zero_literal,
                          allocator_state) && return
-        if isempty(loops)
+        if isempty(signed_loops)
             _geo_msg_error!(context,
                 "Plane surface requires at least one curve loop")
             _geo_yyerror!(context,"Could not add plane surface")
             return
         end
         t=Base.inferencebarrier(_geo_entity_tag)(m,2,tag,caller,zero_literal)
-        ok=Base.inferencebarrier(_geo_check_surface_wires!)(m,context,loops,t)
+        ok=Base.inferencebarrier(_geo_check_surface_wires!)(m,context,signed_loops,t)
+        loops=ok ? Model._geo_oriented_wires(m,signed_loops,t) : abs.(signed_loops)
         m.surfaces[t]=loops
-        occ=allocator_state!==nothing && allocator_state.factory===:opencascade
-        # Upstream `SetSurfaceGeneratrices` walks a negative exterior wire
-        # backwards with every curve negated, so the face (its normal, its
-        # mesh orientation and its oriented boundary) runs the other way.
-        # The reversed wire becomes a derived loop of the surface.
-        if ok && !occ && signed_loops[1]<0 && haskey(m.loops,loops[1])
-            lt=_geo_derived_loop_tag(m,t)
-            m.loops[lt]=Int[-curve for curve in Iterators.reverse(m.loops[loops[1]])]
-            push!(m.derived_loops,lt)
-            m.surfaces[t][1]=lt
-        end
         if ok && occ
             geometry=Base.inferencebarrier(_geo_occ_axis_plane_geometry)(m,loops)
             geometry===nothing || (m.surface_geometry[t]=geometry)
@@ -8811,8 +8802,9 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             mm.captures[2],context,"$caller tag")
         (group,rest)=_geo_balanced_group(
             String(strip(mm.captures[3])),caller)
+        occ=allocator_state!==nothing && allocator_state.factory===:opencascade
         wires=_geo_exec_entity_tags(group,context,"$caller loops";
-                                    abs_refs=true,allow_empty=true)
+                                    signed=!occ,abs_refs=true,allow_empty=true)
         sphere_center=_geo_surface_constraint(rest,context,caller)
         # `tRuled tSurface (...)` — upstream's action opens with `yymsg(2)`
         # after the operands have reduced.
@@ -8850,7 +8842,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
                 "Unknown sphere center point $sphere_center")
             ok=false
         end
-        m.surfaces[t]=wires
+        m.surfaces[t]=ok ? Model._geo_oriented_wires(m,wires,t) : abs.(wires)
         m.surface_types[t]=borders==4 ? :ruled : :tric
         (sphere_center!==nothing && sphere_center>=0 &&
          haskey(m.points,sphere_center)) &&
@@ -8868,7 +8860,8 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             signed=true,allow_empty=true)
         # `addSurfaceLoop` validates nothing: the raw list is stored
         # unconditionally (closure surfaces at `Volume` creation or later).
-        _geo_dup_entity!(context,haskey(m.surface_loops,trunc(Int,tag)),
+        _geo_dup_entity!(context,haskey(m.surface_loops,trunc(Int,tag)) &&
+                         !(trunc(Int,tag) in m.derived_surface_loops),
                          :surface_loop,"surface loop",tag,zero_literal,
                          allocator_state) && return
         t=Base.inferencebarrier(_alloc_surface_loop_tag)(m,Base.inferencebarrier(_tag)(tag,caller,2),caller;
@@ -8894,15 +8887,16 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         # `SetVolumeSurfaces` resolves each shell through `abs(il)`; Gmsh
         # checks shell and member-surface existence only (closure is deferred
         # to meshing).
+        occ=allocator_state!==nothing && allocator_state.factory===:opencascade
         shells=_geo_exec_entity_rhs_tags(
             mm.captures[2],context,"$caller surface loops";
-            abs_refs=true,allow_empty=true)
+            signed=!occ,abs_refs=true,allow_empty=true)
         _geo_dup_entity!(context,haskey(m.volumes,trunc(Int,tag)),
                          :volume,"volume",tag,zero_literal,
                          allocator_state) && return
         t=Base.inferencebarrier(_geo_entity_tag)(m,3,tag,caller,zero_literal)
         ok=Base.inferencebarrier(_geo_check_volume_shells!)(m,context,shells,t)
-        m.volumes[t]=copy(shells)
+        m.volumes[t]=ok ? Model._geo_oriented_shells(m,shells) : abs.(shells)
         ok || _geo_yyerror!(context,"Could not add volume")
         return
     elseif (mm=match(
@@ -10636,6 +10630,9 @@ function _geo_sync_native_surface_controls!(m::GeoModel,context::_GeoNumericCont
     m.meshing.native_smoothing=_geo_signed_gmsh_int_value(something(
         _geo_option_number(context,"Mesh",0,"Smoothing"),1.0),
         "execute_geo: Mesh.Smoothing")
+    m.meshing.native_max_iter_delaunay3d=_geo_signed_gmsh_int_value(something(
+        _geo_option_number(context,"Mesh",0,"MaxIterDelaunay3D"),0.0),
+        "execute_geo: Mesh.MaxIterDelaunay3D")
     m.meshing.second_order_linear=!iszero(something(
         _geo_option_number(context,"Mesh",0,"SecondOrderLinear"),0.0))
     return nothing

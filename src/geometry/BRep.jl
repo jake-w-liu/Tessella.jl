@@ -76,7 +76,8 @@ Parse the `DATA` section of an ISO-10303-21 STEP string into entities keyed by
 their positive STEP identifier. The bounded native parser accepts the scalar,
 reference, enum, string, nested-list, and complex-entity syntax needed by
 Tessella's classified primitive and NURBS import paths. Duplicate identifiers,
-nonfinite numbers, and malformed syntax raise `ArgumentError`.
+nonfinite numbers, malformed syntax and parameter lists nested more than
+128 levels deep raise `ArgumentError`.
 """
 function parse_step_entities(source::AbstractString)
     matched=match(r"(?s)\bDATA\s*;(.*)ENDSEC\s*;"i, source)
@@ -145,7 +146,8 @@ function _step_parse_complex(s, start, id)
     throw(ArgumentError("import_step: unterminated complex entity #$id"))
 end
 
-function _step_parse_list(s, start)
+function _step_parse_list(s, start, depth=1)
+    depth<=128 || throw(ArgumentError("import_step: STEP parameter nesting exceeds 128"))
     s[start]=='(' || throw(ArgumentError("import_step: expected list"))
     i=nextind(s,start); items=Any[]
     last=lastindex(s)
@@ -157,7 +159,7 @@ function _step_parse_list(s, start)
             return items, nextind(s,i)
         end
         if s[i]=='('
-            sub,i=_step_parse_list(s,i); push!(items,sub)
+            sub,i=_step_parse_list(s,i,depth+1); push!(items,sub)
         elseif s[i]=='\''
             j=nextind(s,i)
             while j<=last
@@ -200,7 +202,7 @@ function _step_parse_list(s, start)
             k=_step_skipws(s,k,last)
             k<=last && s[k]=='(' || throw(ArgumentError(
                 "import_step: expected '(' after typed parameter $kind"))
-            subargs,k=_step_parse_list(s,k)
+            subargs,k=_step_parse_list(s,k,depth+1)
             push!(items,StepEntity(0,kind,subargs)); i=k
         else
             j=i
@@ -268,15 +270,17 @@ function _deref_point(entities, arg)
     arg isa Tuple && arg[1]===:ref || return nothing
     ent=get(entities,arg[2],nothing)
     ent===nothing && return nothing
-    if ent.kind=="CARTESIAN_POINT"
+    if ent.kind=="AXIS2_PLACEMENT_3D"
+        # A placement's location must be a point, never a chain of
+        # placements. Resolving the slot once also bounds cyclic inputs.
+        ent=_deref_entity(entities,_step_axis2_refs(ent)[1])
+        ent!==nothing && ent.kind=="CARTESIAN_POINT" || throw(ArgumentError(
+            "import_step: placement requires a CARTESIAN_POINT location"))
+    end
+    if ent.kind=="CARTESIAN_POINT" && !isempty(ent.args)
         c=ent.args[end]
         c isa Vector && length(c)>=3 || return nothing
         return (Float64(c[1]),Float64(c[2]),Float64(c[3]))
-    elseif ent.kind=="AXIS2_PLACEMENT_3D"
-        for a in ent.args
-            p=_deref_point(entities,a)
-            p!==nothing && return p
-        end
     end
     return nothing
 end
@@ -285,12 +289,17 @@ function _deref_direction(entities, arg)
     arg isa Tuple && arg[1]===:ref || return nothing
     ent=get(entities,arg[2],nothing)
     ent===nothing && return nothing
-    if ent.kind=="DIRECTION"
+    if ent.kind=="AXIS2_PLACEMENT_3D"
+        ref=_step_axis2_refs(ent)[2]
+        ref===nothing && return nothing
+        ent=_deref_entity(entities,ref)
+        ent!==nothing && ent.kind=="DIRECTION" || throw(ArgumentError(
+            "import_step: placement axis requires a DIRECTION"))
+    end
+    if ent.kind=="DIRECTION" && !isempty(ent.args)
         d=ent.args[end]
         d isa Vector && length(d)>=3 || return nothing
         return (Float64(d[1]),Float64(d[2]),Float64(d[3]))
-    elseif ent.kind=="AXIS2_PLACEMENT_3D" && length(ent.args)>=3
-        return _deref_direction(entities, ent.args[3])
     end
     return nothing
 end

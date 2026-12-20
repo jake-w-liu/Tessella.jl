@@ -538,6 +538,40 @@ function _dim01_fully_discrete(m,entity)
     return true
 end
 
+# Gmsh applies the Curve constraint to the current connectivity on every
+# generate call, after the higher-dimensional producers have read it.
+# CAD faces, in contrast, are oriented relative to the surface normal.
+# Fresh surface products already have that orientation. For retained cells
+# only a change to the flag requires a flip. Fully discrete and periodic
+# slave faces have no normal-based reorientation step.
+function _orient_generated_cells!(assembly,m)
+    flags=m.meshing.reverse
+    applied=m.meshing.applied_surface_reverse
+    isempty(flags) && isempty(applied) && return
+    changed=copy(applied)
+    empty!(applied)
+    for ((dim,tag),reverse) in flags
+        dim==2 && reverse || continue
+        if haskey(m.periodic,(2,tag)) || _dim01_fully_discrete(m,(2,tag))
+            push!(changed,tag)
+        else
+            push!(applied,tag)
+            tag in changed ? delete!(changed,tag) : push!(changed,tag)
+        end
+    end
+    for cell in assembly.cells
+        dim,tag=cell.owner
+        if dim==1
+            get(flags,(1,Int(tag)),false) || continue
+        elseif dim==2
+            cell.source_tag!==nothing && Int(tag) in changed || continue
+        else
+            continue
+        end
+        cell.nodes=cell.nodes[_mixed_reverse_permutation(cell.msh)]
+    end
+end
+
 # A partition entity of PartitionMesh / Merge: never meshed by generate
 # (partitionFace/partitionRegion inherit discreteFace::mesh, which returns
 # without a parametrization).
@@ -2571,12 +2605,7 @@ function _generate_dim01_plan(source_model,cached,cached_class,dimension::Int,
             dim==1 && delete!(m.meshing.native_geo_kernel.retired_point_curves,Int(tag))
         end
     end
-    # orientMeshGEdge runs on every generation, including dimension zero and
-    # retained discrete lines. It reverses the current mesh when requested.
-    for cell in assembly.cells
-        cell.owner[1]==1 && get(m.meshing.reverse,(1,Int(cell.owner[2])),false) || continue
-        cell.nodes=cell.nodes[_mixed_reverse_permutation(cell.msh)]
-    end
+    _orient_generated_cells!(assembly,m)
     # The post-generation high-order pass does not run for a point-only mesh.
     # Retained cells above the requested order (or a serendipity request) take
     # the general order path — the same dispatch `set_order` uses — so a

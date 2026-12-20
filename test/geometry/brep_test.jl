@@ -199,6 +199,18 @@ END-ISO-10303-21;
     end
 
     @testset "strict parser, resource, and atomic-write contracts" begin
+        for opening in ("(","ITEM(")
+            nested="DATA; #1=LABEL("*repeat(opening,128)*"1."*repeat(")",128)*"); ENDSEC;"
+            @test_throws ArgumentError parse_step_entities(nested)
+        end
+        cylinder=read(joinpath(FIXTURES,"cylinder.step"),String)
+        for refs in ("#3,#2","#1,#3")
+            mktemp() do path,io
+                write(io,replace(cylinder,"#1,#2"=>refs))
+                close(io)
+                @test_throws ArgumentError import_step(path;fill=false)
+            end
+        end
         # ISO 10303-21 strings encode one apostrophe as two consecutive
         # apostrophes, including names preceding positional NURBS fields.
         for (encoded,decoded) in (("", ""), ("O''Brien", "O'Brien"),

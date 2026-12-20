@@ -121,10 +121,26 @@ function _gmsh_native_surface_curves(m::GeoModel,tag::Int)
     return curves
 end
 
+# `GEdge::point` as `computeMeanPlane` samples it. A built-in Circle, Ellipse
+# or spline is evaluated like the API's `getValue` and the 1-D node emission
+# (`_model_high_order_curve_point`): on Windows x86 that is MinGW's paired
+# FSINCOS of Gmsh's build, one ulp away from `_model_curve_point` on some
+# arguments. A unit quarter Circle at u=0.666 gave y=0.865501330253019 for
+# 0.8655013302530189, tilting the mean Plane's first axis to
+# (-0.0,0.9999999999999999,0.0) instead of (-0.0,1.0,0.0); the cocircular
+# boundary of a disk then broke its Delaunay ties otherwise (an extruded GEO
+# cylinder's base: 162 triangles, Gmsh 158). Elsewhere both are one formula.
 function _gmsh_native_curve_sample(m::GeoModel,curve::Int,parameter,caller)
-    if _curve_type(m,curve)===:line && _occ_geometry(m,curve)===nothing
-        a,b=m.curves[curve];first=m.points[a];last=m.points[b]
-        return ntuple(axis->first[axis]+parameter*(last[axis]-first[axis]),3)
+    if _occ_geometry(m,curve)===nothing
+        kind=_curve_type(m,curve)
+        if kind===:line
+            a,b=m.curves[curve];first=m.points[a];last=m.points[b]
+            return ntuple(axis->first[axis]+parameter*(last[axis]-first[axis]),3)
+        elseif kind in (:circle,:ellipse) || kind in _SPLINE_CURVE_TYPES
+            adapter=_model_high_order_curve_geometry(m,curve,caller)
+            adapter===nothing || adapter.kind in (:arc,:spline) &&
+                return _model_high_order_curve_point(adapter,Float64(parameter),caller)
+        end
     end
     return _model_curve_point(m,curve,parameter,caller)
 end

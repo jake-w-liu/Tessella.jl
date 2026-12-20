@@ -22,8 +22,7 @@ function _native_view_writer_mesh(slot,caller)
     assembly=_Dim01Assembly(_Dim01Node[],_Dim01Cell[],Dict{UInt64,Int32}(),
         UInt64(0),UInt64(0),Int(typemax(Int32)),Int(typemax(Int32)),String(caller))
     _dim01_ingest!(assembly,m,cached,class;preserve_source_order=true)
-    cells=sort!(collect(eachindex(assembly.cells));by=i->_dim01_cell_order(assembly.cells[i]),
-        alg=Base.Sort.MergeSort)
+    _dim01_sort_cells!(assembly.cells)
     rows=sort!(collect(eachindex(assembly.nodes));by=i->assembly.nodes[i].owner,
         alg=Base.Sort.MergeSort)
     inverse=zeros(Int32,length(rows))
@@ -37,16 +36,31 @@ function _native_view_writer_mesh(slot,caller)
     # Gmsh numbers MSH2 elements type by type (points, lines, triangles,
     # quadrangles, tetrahedra, hexahedra, prisms, pyramids) across all entities,
     # not entity by entity, so the block order follows the type rank.
-    families=sort!(unique(assembly.cells[i].msh for i in cells);
-        by=msh->(last(_dim01_cell_order((msh=msh,owner=(0,0)))),msh))
+    groups=Dict{Int,Vector{Int}}()
+    for (i,cell) in enumerate(assembly.cells)
+        push!(get!(()->Int[],groups,cell.msh),i)
+    end
+    families=sort!(collect(keys(groups));by=msh->(_dim01_family_rank(msh),msh))
     blocks=ElementBlock[];block_owners=Vector{Int32}[];element_tags=Vector{UInt64}[]
     for msh in families
-        selected=[i for i in cells if assembly.cells[i].msh==msh]
+        selected=groups[msh]
         nodes=Matrix{Int32}(undef,Elements.msh_num_nodes(msh),length(selected))
-        for (column,i) in enumerate(selected);nodes[:,column]=inverse[assembly.cells[i].nodes];end
-        push!(blocks,ElementBlock(msh,nodes,Int32[assembly.cells[i].physical for i in selected]))
-        push!(block_owners,Int32[assembly.cells[i].owner[2] for i in selected])
-        push!(element_tags,UInt64[assembly.cells[i].tag for i in selected])
+        physical=Vector{Int32}(undef,length(selected))
+        classified=similar(physical)
+        tags=Vector{UInt64}(undef,length(selected))
+        for (column,i) in enumerate(selected)
+            cell=assembly.cells[i]
+            connectivity=cell.nodes
+            for row in axes(nodes,1)
+                nodes[row,column]=inverse[connectivity[row]]
+            end
+            physical[column]=cell.physical
+            classified[column]=cell.owner[2]
+            tags[column]=cell.tag
+        end
+        push!(blocks,ElementBlock(msh,nodes,physical))
+        push!(block_owners,classified)
+        push!(element_tags,tags)
     end
     entities,_=_dim01_entities(m,model_entities(m),assembly,rows)
     partition=nothing
@@ -54,18 +68,32 @@ function _native_view_writer_mesh(slot,caller)
         source=cached.partition_data;actual=cached.entity_data
         actual!==nothing || throw(ArgumentError("$caller: partition UID authority is absent"))
         partition_entities=Dict{Tuple{Int,Int},Elements.MixedEntity}()
+        # Bound every partition in one pass over the classified nodes and
+        # cells. A boundary node can contribute to several partition boxes.
+        boxes=Dict{Tuple{Int,Int},NTuple{6,Float64}}()
+        for (row,owner) in enumerate(owners)
+            key=(owner[1],Int(owner[2]))
+            haskey(source.entities,key) || continue
+            boxes[key]=Model._model_bounds_include(get(boxes,key,Model._MODEL_EMPTY_BOUNDS),
+                                                   _node_xyz(coordinates,row))
+        end
+        for (bi,block) in enumerate(blocks)
+            dim=Elements.msh_dimension(block.msh)
+            for column in axes(block.nodes,2)
+                key=(dim,Int(block_owners[bi][column]))
+                haskey(source.entities,key) || continue
+                bounds=get(boxes,key,Model._MODEL_EMPTY_BOUNDS)
+                for slot in axes(block.nodes,1)
+                    bounds=Model._model_bounds_include(bounds,
+                        _node_xyz(coordinates,block.nodes[slot,column]))
+                end
+                boxes[key]=bounds
+            end
+        end
         for (key,previous) in source.entities
             current=get(entities,key,nothing)
             current!==nothing || throw(ArgumentError("$caller: partition entity $key is no longer present"))
-            referenced=Set{Int32}()
-            for (bi,block) in enumerate(blocks),column in axes(block.nodes,2)
-                (Elements.msh_dimension(block.msh),Int(block_owners[bi][column]))==key || continue
-                union!(referenced,block.nodes[:,column])
-            end
-            for row in eachindex(owners);owners[row]==(key[1],Int32(key[2])) && push!(referenced,Int32(row));end
-            bounds=isempty(referenced) ? current.bbox : ntuple(axis->axis<=3 ?
-                minimum(coordinates[axis,row] for row in referenced) :
-                maximum(coordinates[axis-3,row] for row in referenced),6)
+            bounds=get(boxes,key,current.bbox)
             partition_entities[key]=Elements.MixedEntity(key[1],key[2],bounds;
                 physical_tags=current.physical_tags,boundaries=current.boundaries,
                 embedded_curves=current.embedded_curves,

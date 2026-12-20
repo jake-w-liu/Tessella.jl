@@ -282,6 +282,60 @@ end
     end
 end
 
+# recombineIntoQuads runs RelocateVertices, the two-quad and diamond passes and
+# quadsToTriangles after the pairing; on curved OCC faces only the pairing ran,
+# so the OCC cylinder (r=1, height 2, MeshSizeMax 0.25) kept Gmsh's
+# RecombineOptimizeTopology=0 counts: 230/56/225 (quads/triangles/face nodes)
+# simple and 258/0/225 Blossom, where Gmsh 4.15.2 gives 228/56/223 and 256/0/223.
+@testset "OCC recombination runs the topological and relocation passes" begin
+    function cylinder(algo;topology=5,repositioning=1)
+        A=Tessella.API
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.model.occ.add_cylinder(0.,0.,0.,0.,0.,2.,1.;tag=1)
+            A.model.occ.synchronize()
+            A.option("Mesh.MeshSizeMax",0.25)
+            A.option("Mesh.RecombinationAlgorithm",algo)
+            A.option("Mesh.RecombineOptimizeTopology",topology)
+            A.option("Mesh.RecombineNodeRepositioning",repositioning)
+            A.mesh.set_recombine(2,1)
+            @test validate(A.mesh.generate(2)).ok
+            ids,xyz,uv=A.mesh.get_nodes(2,1)
+            @test A.model.get_value(2,1,uv) ≈ xyz atol=1e-12
+            @test all(p->abs(hypot(p[1],p[2])-1)<1e-12 && 0<=p[3]<=2,
+                      eachcol(reshape(xyz,3,:)))
+            types,tags,flat=A.mesh.get_elements(2,1)
+            counts=Dict(t=>length(v) for (t,v) in zip(types,tags))
+            seam=Set(first(A.mesh.get_nodes(1,2)))
+            fixed=Set{UInt64}()
+            for (t,v) in zip(types,flat),cell in eachcol(reshape(v,t+1,:))
+                isdisjoint(seam,cell) || union!(fixed,cell)
+            end
+            return (positions=Dict(i=>Tuple(x) for (i,x) in zip(ids,eachcol(reshape(xyz,3,:)))),
+                    fixed=fixed,counts=(counts[3],get(counts,2,0),length(ids)))
+        finally
+            A.finalize()
+        end
+    end
+    for algo in (0,1)
+        plain=cylinder(algo;topology=0,repositioning=0)
+        relocated=cylinder(algo;topology=0)
+        final=cylinder(algo)
+        # The topological passes remove face nodes; the relocations move them
+        # on the cylinder, but none next to a seam Curve node.
+        @test length(final.positions)<length(plain.positions)
+        @test keys(plain.positions)==keys(relocated.positions)
+        moved=[i for i in keys(plain.positions) if plain.positions[i]!=relocated.positions[i]]
+        @test !isempty(moved) && !isempty(relocated.fixed)
+        @test isdisjoint(moved,relocated.fixed)
+        if Sys.iswindows() && Sys.ARCH===:x86_64
+            @test final.counts==(algo==0 ? (228,56,223) : (256,0,223))
+            @test plain.counts==(algo==0 ? (230,56,225) : (258,0,225))
+        end
+    end
+end
+
 @testset "generated OCC quadrangles retain curve nodes and face UVs" begin
     A=Tessella.API
     try

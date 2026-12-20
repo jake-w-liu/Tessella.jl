@@ -750,12 +750,12 @@ end
         # the branch's part inside the main cylinder of radius R ≥ r
         common(R,r)=4*simpson(t->sqrt(R^2-r^2*sin(t)^2)*r^2*cos(t)^2,0,π/2)
         tee(r,R)=6r*π*R^2+3r*π*r^2-common(R,r)
-        function fuse(r,R)
+        function fuse(r,R,o=0.0)
             A.initialize()
             A.option("General.Terminal",0)
             occ=A.model.occ
-            a=occ.add_cylinder(0,-3r,0,0,6r,0,R)
-            b=occ.add_cylinder(0,0,0,0,0,3r,r)
+            a=occ.add_cylinder(o,o-3r,o,0,6r,0,R)
+            b=occ.add_cylinder(o,o,o,0,0,3r,r)
             return occ,a,b
         end
         try
@@ -782,6 +782,23 @@ end
                 occ.synchronize()
                 @test length(out)==1
                 @test occ.get_mass(only(out)...)≈tee(r,R) rtol=1e-8
+            finally
+                A.finalize()
+            end
+        end
+        # At offset 100 the fitted curve's roundoff allowance used to
+        # project the branch intersection onto the bottom cap.
+        for ratio in (1.001,1.01,1.1,1.5)
+            r=3e-6
+            R=r*ratio
+            try
+                occ,a,b=fuse(r,R,100.)
+                out,_=occ.fuse([(3,a)],[(3,b)])
+                occ.synchronize()
+                @test length(out)==1
+                @test occ.get_mass(only(out)...)≈tee(r,R) rtol=1e-7
+                faces=A.model.get_boundary(out,false,true,false)
+                @test isempty(A.model.get_boundary(faces,true,true,false))
             finally
                 A.finalize()
             end

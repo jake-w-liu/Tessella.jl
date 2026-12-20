@@ -727,15 +727,8 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
     end
     work[parsed.root.shape]<=capacity || throw(ArgumentError(
         "$caller: expanded BREP topology exceeds import capacity ($capacity occurrences)"))
-    scratch=GeoModel()
-    scratch.occ_kernel=deepcopy(m.occ_kernel)
+    scratch=_occ_import_staging(m)
     kernel=scratch.occ_kernel
-    for d in 0:3
-        kernel.maxima[d+3]=max(kernel.maxima[d+3],m.next_tag[d+1])
-    end
-    isempty(m.loops) || (kernel.maxima[2]=max(kernel.maxima[2],maximum(keys(m.loops))))
-    isempty(m.surface_loops) ||
-        (kernel.maxima[1]=max(kernel.maxima[1],maximum(keys(m.surface_loops))))
     identity=Matrix{Float64}(LinearAlgebra.I,4,4)
     cache=Dict{Tuple{Int,Tuple,Bool},UInt64}()
     sources=Dict{UInt64,Tuple{Int,Matrix{Float64},Tuple}}()

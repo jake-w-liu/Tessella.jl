@@ -1492,6 +1492,7 @@ function _drop_entity_state!(m::GeoModel, dim::Int, tag::Int)
         delete!(m.meshing.transfinite_surfaces,tag)
         delete!(m.meshing.orientation_stl,tag)
         delete!(m.meshing.orientation_geo_reverse,tag)
+        delete!(m.meshing.applied_surface_reverse,tag)
         delete!(m.surface_types,tag)
         delete!(m.surface_geometry,tag)
     elseif dim==3
@@ -1511,7 +1512,7 @@ function _geo_newreg_tag(m::GeoModel)
     mx=max(m.next_tag[2],m.next_tag[3],m.next_tag[4],m.physical_tag_max)
     for t in keys(m.loops); t in m.derived_loops || (mx=max(mx,t)); end
     for (d,t) in keys(m.discrete); d>0 && (mx=max(mx,t)); end
-    for t in keys(m.surface_loops); mx=max(mx,t); end
+    for t in keys(m.surface_loops); t in m.derived_surface_loops || (mx=max(mx,t)); end
     return mx+1
 end
 

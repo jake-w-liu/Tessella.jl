@@ -264,13 +264,13 @@ end
     end
 end
 
-# Gmsh 4.15.2 stores `(int)val` for these flags; their default 0 must remain
+# Gmsh 4.15.2 stores `(int)val` for these options; their default 0 must remain
 # settable after a nonzero value (the catch-all positivity check rejected it).
-@testset "flag options with a zero default can be reset" begin
+@testset "integer options with a zero default can be reset" begin
     A=_MESH_LIFECYCLE_API
     try
         A.initialize()
-        for name in ("Geometry.MatchGeomAndMesh","Mesh.PartitionTopologyFile")
+        for name in ("Geometry.MatchGeomAndMesh","Mesh.PartitionTopologyFile","Mesh.MaxIterDelaunay3D")
             @test A.option(name)==0.0
             @test A.option(name,1)==1.0
             @test A.option(name,0)==0.0
@@ -281,6 +281,85 @@ end
         end
     finally
         A.finalize()
+    end
+end
+
+@testset "GEO imports preserve the Delaunay insertion limit" begin
+    A=_MESH_LIFECYCLE_API
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        mktempdir() do directory
+            path=joinpath(directory,"limit.geo")
+            write(path,"Point(1)={0,0,0};\n")
+            A.option("Mesh.MaxIterDelaunay3D",17)
+            A.open(path)
+            @test A.option("Mesh.MaxIterDelaunay3D")==17
+            write(path,"Mesh.MaxIterDelaunay3D=42; Point(1)={0,0,0};\n")
+            @test execute_geo(path).model.meshing.native_max_iter_delaunay3d==42
+            A.open(path)
+            @test A.option("Mesh.MaxIterDelaunay3D")==42
+        end
+    finally
+        A.finalize()
+    end
+end
+
+@testset "GEO synchronization respects OCC point and line identities" begin
+    gm=Tessella.gmsh
+    for meshed in (false,true)
+        gm.initialize()
+        try
+            gm.option.setNumber("General.Terminal",0)
+            gm.model.occ.addRectangle(0,0,0,1,1)
+            gm.model.occ.synchronize()
+            meshed && gm.model.mesh.generate(2)
+            nodes=gm.model.mesh.getNodes()[1:2]
+            @test gm.model.geo.addPoint(5,5,0)==1
+            @test gm.model.geo.addPoint(7,7,0)==2
+            @test gm.model.geo.addLine(1,2)==1
+            gm.model.geo.synchronize()
+            @test gm.model.getValue(0,1,Float64[])==[0,0,0]
+            @test gm.model.getValue(1,1,[0.5])≈[0.5,0,0]
+            @test gm.model.mesh.getNodes()[1:2]==nodes
+        finally
+            gm.finalize()
+        end
+    end
+end
+
+@testset "OCC detached shells and shape lifetime" begin
+    A=_MESH_LIFECYCLE_API
+    occ=A.model.occ
+    for sync in (false,true)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ.add_box(0,0,0,1,1,1)
+            sync && occ.synchronize()
+            occ.remove([(2,1)],true)
+            @test (2,1) in occ.get_entities(2)
+            occ.remove([(3,1)])
+            sync && occ.synchronize()
+            occ.remove([(2,1)],true)
+            occ.synchronize()
+            @test A.model.get_entities(2)==[(2,i) for i in 2:6]
+            # Gmsh keeps the detached shell and rebinds its removed face.
+            occ.add_volume([1])
+            occ.synchronize()
+            @test Set(A.model.get_entities(2))==Set((2,i) for i in 2:7)
+            @test occ.get_mass(3,1)≈1
+            occ.remove([(3,1)],true)
+            for _ in 1:10
+                box=occ.add_box(0,0,0,1,1,1)
+                occ.remove([(3,box)],true)
+            end
+            kernel=A._with_model(m->m.occ_kernel)
+            @test isempty(kernel.shapes)
+            @test isempty(kernel.explorer)
+        finally
+            A.finalize()
+        end
     end
 end
 

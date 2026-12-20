@@ -12,6 +12,54 @@ using Test, Tessella
 
 const A = Tessella.API
 
+@testset "OCC imports STEP model lengths in millimetres" begin
+    fixtures=joinpath(@__DIR__,"..","fixtures")
+    occ=A.model.occ
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        for (name,side) in (("inch",25.4),("metre",1000.),("yard",914.4),
+                            ("angular_prefix",1.),("uncertainty_alias",1.))
+            box=only(occ.import_shapes(joinpath(fixtures,"brep_unit_$name.step")))
+            occ.synchronize()
+            @test collect(A.model.get_bounding_box(box...))≈[0,0,0,side,side,side]
+            @test occ.get_mass(box...)≈side^3
+        end
+        mktempdir() do dir
+            for (name,bounds,mass) in (("cylinder",[-10,-10,0,10,10,40],4000π),
+                                       ("surface_sheet",[2.5,2.5,5,7.5,7.5,5],25.))
+                path=joinpath(dir,"centimetres.step")
+                source=read(joinpath(fixtures,"brep_occ_$name.step"),String)
+                # The cylinder uses the default +z axis and an explicit X
+                # direction. Dropping the empty axis slot turned it onto X.
+                source=replace(source,"#38 = AXIS2_PLACEMENT_3D('',#12,#13,#14)"=>
+                    "#38 = AXIS2_PLACEMENT_3D('',#12,\$,#14)")
+                write(path,replace(source,"SI_UNIT(.MILLI.,.METRE.)"=>"SI_UNIT(.CENTI.,.METRE.)"))
+                shape=only(occ.import_shapes(path))
+                occ.synchronize()
+                @test collect(A.model.get_bounding_box(shape...))≈bounds
+                @test occ.get_mass(shape...)≈mass
+            end
+            # Lengths in centimetres and the semi-angle in milliradians.
+            # The two radii should still be exactly 20 and 10 millimetres.
+            path=joinpath(dir,"frustum.step")
+            source=read(joinpath(fixtures,"brep_occ_frustum.step"),String)
+            write(path,replace(source,
+                "SI_UNIT(.MILLI.,.METRE.)"=>"SI_UNIT(.CENTI.,.METRE.)",
+                "SI_UNIT(\$,.RADIAN.)"=>"SI_UNIT(.MILLI.,.RADIAN.)",
+                "-0.32175055439664219"=>"-321.75055439664219"))
+            shape=only(occ.import_shapes(path))
+            occ.synchronize()
+            faces=A.model.get_boundary([shape],false,false)
+            cone=A._with_model(m->only(g for (_,tag) in faces
+                for g in (m.surface_geometry[tag],) if g.occ===:cone))
+            @test [cone.r1,cone.r2,cone.height]≈[20.,10.,30.]
+        end
+    finally
+        A.finalize()
+    end
+end
+
 @testset "OCC STEP assembly instances (Gmsh 4.15.2)" begin
     box = read(joinpath(@__DIR__, "..", "fixtures", "brep_occ_box.step"), String)
     extra = """
@@ -55,6 +103,39 @@ const A = Tessella.API
         @test startswith(m.get_entity_name(3, 1), "Shapes/asm/BOX::1/")
         @test startswith(m.get_entity_name(3, 2), "Shapes/asm/BOX::2/")
         @test m.occ.get_mass(3, 2) ≈ 1 rtol=1e-12
+        # Placement origins use their own representation's length unit.
+        # The parent is in centimetres, the part is still in millimetres.
+        extra=replace(extra,"#9017),#345"=>"#9017),#9051") * """
+            #9051 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#9052)) REPRESENTATION_CONTEXT('parent','3D') );
+            #9052 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );
+            """
+        write(path,box[1:first(i)-1]*extra*box[first(i):end])
+        A.open(path)
+        @test collect(m.get_bounding_box(3,1))≈[50,0,0,51,1,1] atol=1e-6
+        @test collect(m.get_bounding_box(3,2))≈[-1,30,10,0,31,11] atol=1e-6
+        before=m.occ.get_entities()
+        for (reference,error) in (("#10,#10","cyclic STEP assembly"),
+                                  ("#10,\$","lacks a representation"))
+            damaged=replace(extra,"#10,#9020"=>reference)
+            write(path,box[1:first(i)-1]*damaged*box[first(i):end])
+            @test_throws error m.occ.import_shapes(path)
+            @test m.occ.get_entities()==before
+        end
+        # A chain of twenty subassemblies with two uses per level would
+        # materialize over two million occurrences from a small input.
+        parent=9020
+        for n in 1:20
+            rep=10000+10n
+            extra*="#$rep = SHAPE_REPRESENTATION('',(#9013,#9015),#345);\n"
+            extra*="#$(rep+1) = ( REPRESENTATION_RELATIONSHIP('','',#$parent,#$rep) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#9023) SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
+            for j in (2,3)
+                extra*="#$(rep+j) = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#$(rep+1),#9022);\n"
+            end
+            parent=rep
+        end
+        write(path,box[1:first(i)-1]*extra*box[first(i):end])
+        @test_throws "STEP assembly expansion" m.occ.import_shapes(path)
+        @test m.occ.get_entities()==before
     finally
         A.finalize(); rm(path; force=true)
     end

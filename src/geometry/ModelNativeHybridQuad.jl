@@ -187,7 +187,7 @@ end
 # Neither current public label order nor coincident coordinates select cells.
 function _model_native_hybrid_constructor_input(authority,boundaries,node_uids,
                                                 coordinates,caller;embedded_point=nothing,embedded_curve=nothing,embedded_surface=nothing,
-                                                embedded_constraints=nothing)
+                                                embedded_constraints=nothing,orientation_flips=Set{Int}())
     authority isa _ModelMeshAuthority && authority.mesh!==nothing &&
         authority.mesh.entity_data!==nothing || throw(ArgumentError(
         "$caller: hybrid recovery requires current actual mesh authority"))
@@ -211,6 +211,11 @@ function _model_native_hybrid_constructor_input(authority,boundaries,node_uids,
     _model_native_hybrid_constraints_source_certificate(embedded_constraints,authority,node_uids,coordinates,caller)
     quads=NamedTuple[];triangles=NamedTuple[];cell_uids=Set{UInt64}()
     for surface in sort!(abs.(collect(boundaries)))
+        # In generate(3) Gmsh builds the interior before orienting newly
+        # meshed surfaces. Previously generated faces already have their
+        # final winding. Undo just this pass's reversals, retaining the
+        # first vertex as MTriangle::reverse and MQuadrangle::reverse do.
+        flipped=surface in orientation_flips
         signed_surface=surface
         owner=(2,Int32(abs(signed_surface)))
         haskey(authority.products,owner) || throw(ArgumentError(
@@ -252,6 +257,10 @@ function _model_native_hybrid_constructor_input(authority,boundaries,node_uids,
                     entry!==nothing && entry[1]==family || throw(ArgumentError(
                         "$caller: hybrid constructor names a foreign actual Surface cell"))
                     ids=entry[2]
+                    if flipped
+                        ids=family==2 ? (ids[1],ids[3],ids[2],ids[4]) :
+                                       (ids[1],ids[4],ids[3],ids[2])
+                    end
                     if family==2
                         push!(triangles,(owner=owner,uid=uid,nodes=(ids[1],ids[2],ids[3]),
                             rows=ntuple(slot->positions[ids[slot]],3)))
@@ -276,5 +285,5 @@ function _model_native_hybrid_constructor_input(authority,boundaries,node_uids,
     return (input=authority,boundaries=copy(boundaries),node_uids=UInt64.(node_uids),
         coordinates=copy(coordinates),triangles=triangles,quads=quads,pyramid_order=pyramid_order,
         embedded_point=embedded_point,embedded_curve=embedded_curve,embedded_surface=embedded_surface,
-        embedded_constraints=embedded_constraints)
+        embedded_constraints=embedded_constraints,orientation_flips=orientation_flips)
 end

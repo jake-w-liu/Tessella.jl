@@ -1,5 +1,5 @@
 # Native mixed cache operations. Connectivity keeps its actual MSH family.
-function _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller)
+function _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller,tol)
     class=_cached_classification_locked(cached)
     (isempty(pairs) || class!==nothing ||
      all(pair->haskey(model.discrete,pair) || haskey(model.meshing.attached,pair),pairs)) ||
@@ -10,7 +10,7 @@ function _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller)
     record_pairs=isempty(pairs) ? nothing : collect(Tuple{Int,Int},pairs)
     count=nnodes(cached)
     replacement=collect(Int32,1:count)
-    groups=Dict{NTuple{3,Float64},Int32}()
+    groups=_NodeCoincidences(Int32,tol)
     public_tags=class===nothing ? nothing : class.public_tags
     # Gmsh visits classified entities in dimension/tag order. Public tag order
     # does not select the survivor of two coincident sparse-tag vertices.
@@ -19,7 +19,7 @@ function _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller)
     for node in candidates
         (scan_cache && (selected===nothing || class.node_entities[node] in selected)) || continue
         point=(cached.coords[1,node],cached.coords[2,node],cached.coords[3,node])
-        replacement[node]=get!(groups,point,Int32(node))
+        replacement[node]=_node_representative!(groups,point,Int32(node))
     end
     keep=BitVector([replacement[node]==node for node in 1:count])
     remap=zeros(Int32,count)
@@ -37,28 +37,29 @@ function _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller)
         mesh=_mixed_rebuild_metadata(cached,blocks;node_order=findall(keep),
                                      periodic_links=links)
         new_class=class===nothing ? nothing : _mixed_rebind_class(class,mesh;
-            node_entities=class.node_entities[keep],primary_map=remap)
+            node_entities=class.node_entities[keep],primary_map=remap,
+            public_node_tags=public_tags===nothing ? nothing : public_tags.node_tags[keep])
         for (_,_,record) in records,connectivity in record.element_nodes,i in eachindex(connectivity)
             tag=connectivity[i]
             dense=public_tags===nothing ? (1<=tag<=count ? Int(tag) : 0) :
                                           get(public_tags.node_indices,UInt64(tag),0)
-            dense!=0 && (connectivity[i]=public_tags===nothing ? remap[dense] :
-                         Int32(_cache_node_tag(public_tags,replacement[dense])))
+            dense!=0 && (connectivity[i]=public_tags===nothing ? UInt64(remap[dense]) :
+                         _cache_node_tag(public_tags,replacement[dense]))
         end
         _replace_mesh_cache_locked!(mesh,new_class;preserve_visibility=public_tags!==nothing)
         cached=mesh
     end
-    isempty(records) && return nothing
-    keepers=Dict{NTuple{3,Float64},Tuple{Int32,Bool}}()
+    isempty(records) && return _finish_duplicate_nodes!(!all(keep))
+    keepers=_NodeCoincidences(UInt64,tol)
     for node in 1:count
         keep[node] || continue
         (scan_cache && (selected===nothing || class.node_entities[node] in selected)) || continue
         point=(cached.coords[1,remap[node]],cached.coords[2,remap[node]],cached.coords[3,remap[node]])
-        keepers[point]=(public_tags===nothing ? remap[node] :
-                       Int32(_cache_node_tag(public_tags,node)),true)
+        _node_representative!(keepers,point,public_tags===nothing ? UInt64(remap[node]) :
+                             _cache_node_tag(public_tags,node))
     end
-    _record_dedup_nodes!(records,record_pairs,keepers)
-    return nothing
+    changed=_record_dedup_nodes!(records,record_pairs,keepers)
+    return _finish_duplicate_nodes!(changed || !all(keep))
 end
 
 function _mixed_remove_duplicate_elements!(model,cached,pairs,records,caller)
@@ -91,17 +92,18 @@ function _mixed_remove_duplicate_elements!(model,cached,pairs,records,caller)
         (record_selected===nothing || (dim,tag) in record_selected) || continue
         seed=nothing
         if !haskey(model.discrete,(dim,tag))
-            seed=Vector{Int32}[]
+            seed=Vector{UInt64}[]
             for (_,dimension,_,cells,cell_owners) in _cache_catalog(cached,class)
                 dimension==dim || continue
                 for column in axes(cells,2)
-                    cell_owners[column]==tag && push!(seed,sort!(Int32.(
-                        _cache_node_tags(class.public_tags,@view cells[:,column]))))
+                    cell_owners[column]==tag && push!(seed,sort!(
+                        _cache_node_tags(class.public_tags,@view cells[:,column])))
                 end
             end
         end
-        _record_dedup_elements!(record,seed)
+        changed |= _record_dedup_elements!(record,seed)
     end
+    changed && _native_lookup_invalidate_locked!()
     return nothing
 end
 

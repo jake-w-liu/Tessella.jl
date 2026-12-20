@@ -2457,7 +2457,11 @@ function _brep_sec_vertex(solids,oi,oj,esA,esB,sec,s,tol,mscale;
         # is 9e-4, and a section 3.4e-4 above its bottom circle was anchored
         # onto it and split it. Its point in space must lie within the same
         # slack of the edge as a fitted end's pierce may.
-        slack=analytic ? 50snap3 : 5e-3*mscale
+        # At large offsets the fit's roundoff allowance in mscale can
+        # exceed a cylinder's entire height. Scale the extra projection
+        # slack by the axial span, keeping the fit's own snap tolerance.
+        slack=analytic ? 50snap3 :
+            max(snap3,5e-3*min(mscale,get(f.sg,:height,mscale)))
         if res!==nothing && bestd<snap3
             recs[side]=res
         elseif proj!==nothing && projd<=uvtol && _b3dist(p3,proj[1])<=slack
@@ -2465,8 +2469,7 @@ function _brep_sec_vertex(solids,oi,oj,esA,esB,sec,s,tol,mscale;
             # within the section's 3-D slack of a registered pierce on
             # the same edge, the canonical pierce param keeps every
             # referencing face bitwise aligned
-            if res!==nothing && res[2]==proj[2] &&
-                    bestd<(analytic ? 50snap3 : 5e-3*mscale)
+            if res!==nothing && res[2]==proj[2] && bestd<slack
                 recs[side]=res
             else
                 recs[side]=proj[1:3]

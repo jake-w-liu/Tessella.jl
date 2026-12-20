@@ -539,15 +539,66 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
     for (index,point) in enumerate(coordinates);positions[point]=Int32(index);end
     quotient=local_adaptation && length(positions)<length(coordinates)
     aliases=Set{NTuple{3,Float64}}()
-    if quotient
-        counts=Dict{NTuple{3,Float64},Int}()
-        for p in coordinates;counts[p]=get(counts,p,0)+1;end
-        union!(aliases,(p for (p,count) in counts if count>1))
+    # Algorithm 7 runs no whole-sheet quotient certificate per operation, yet
+    # its sheet welds seam and pole rows too: a new sheet edge whose two world
+    # ends are those of another live edge gives the welded edge three or four
+    # cells, and the closing certificate then rejects the whole Surface (OCC
+    # torus and sphere at h=1.5 once vertex removal conserved the (u,v) area).
+    # Gmsh's parametric collapse refuses the same configuration (a neighbour's
+    # `_periodicCounterpart`, BDS.cpp). Every welded position's rows are fixed
+    # boundary rows, so the groups are built once.
+    alias_rows=Dict{NTuple{3,Float64},Vector{Int32}}()
+    # The table already holds one representative of each position. Only
+    # repeated rows need storage, even on a large sheet with a short seam.
+    if length(positions)<length(coordinates)
+        for (index,point) in enumerate(coordinates)
+            representative=positions[point]
+            index==representative && continue
+            if quotient
+                push!(aliases,point)
+            else
+                push!(get!(()->Int32[representative],alias_rows,point),Int32(index))
+            end
+        end
+    end
+    # Whether a new sheet edge (p,q) welds onto no other live edge: its ends
+    # are distinct world points and no other representative pair is an edge.
+    function seam_edge_ok(p,q)
+        gp=get(alias_rows,coordinates[p],nothing)
+        gq=get(alias_rows,coordinates[q],nothing)
+        gp===nothing && gq===nothing && return true
+        isequal(coordinates[p],coordinates[q]) && return false
+        if gp===nothing
+            for b in gq
+                b!=q && haskey(incidence,minmax(p,b)) && return false
+            end
+        elseif gq===nothing
+            for a in gp
+                a!=p && haskey(incidence,minmax(a,q)) && return false
+            end
+        else
+            for a in gp,b in gq
+                (a==p && b==q) && continue
+                haskey(incidence,minmax(a,b)) && return false
+            end
+        end
+        return true
     end
     # One method, all arguments positional: a local function with optional
     # or keyword arguments is captured as a `Core.Box`.
     function quotient_safe(removed,added,future)
-        quotient || return true
+        if !quotient
+            # Algorithm 7: every operation retriangulates a disk of the sheet,
+            # so only its new edges can weld onto another one. A placeholder
+            # row (a fan's future vertex) is a fresh, unwelded position.
+            isempty(alias_rows) && return true
+            for cell in added,(p,q) in _metric_surface_edges(cell)
+                (p>0 && q>0) || continue
+                haskey(incidence,minmax(p,q)) && continue
+                seam_edge_ok(p,q) || return false
+            end
+            return true
+        end
         any(column->any(row->coordinates[row] in aliases,cells[column]),removed) ||
             any(cell->any(row->row>0 && coordinates[row] in aliases,cell),added) ||
             return true
@@ -565,6 +616,62 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
     # Dissolved vertex positions stay reserved so a later split cannot birth a
     # vertex back onto the exact razor site the repair just removed.
     retired=Set{NTuple{3,Float64}}()
+    # On a curved chart the exact (u,v) winding certifies the side a cell's flat
+    # world facet faces only while the cell is well shaped in the chart. Three
+    # rows of one lattice latitude of a sphere — a (u,v) sliver whose `orient2`
+    # sign is rounding noise — span a chord of that parallel facing into the
+    # sphere (OCC sphere, h=0.3: one such cell, cosine -0.96 against the
+    # outward normal), and a cell hanging from a pole row whose other corners
+    # sit at different latitudes can turn over with a sound (u,v) triangle. A
+    # cell born on a curved chart must therefore face the chart's own normal
+    # du×dv, times the sheet winding `w`, at every corner where the chart is
+    # regular; a pole or apex row (du×dv = 0) carries no direction. A facet of
+    # zero area has no side to certify: the area certificates decide it.
+    curved=hasproperty(chart,:normal)
+    row_normals=NTuple{3,Float64}[]
+    function row_normal(row)
+        while length(row_normals)<row
+            push!(row_normals,(NaN,NaN,NaN))
+        end
+        n=row_normals[row]
+        isnan(n[1]) || return n
+        uv=parameters[row]
+        n=chart.normal(uv[1],uv[2])
+        row_normals[row]=n
+        return n
+    end
+    # The cosine between the facet normal and `w` times the chart normal at its
+    # worst regular corner; Inf when nothing is certifiable.
+    function facet_tilt(pa,pb,pc,na,nb,nc,w)
+        n=_b3cross(_b3(pb,pa),_b3(pc,pa))
+        area2=_b3dot(n,n)
+        area2>0 || return Inf
+        worst=Inf
+        for corner in (na,nb,nc)
+            size=_b3dot(corner,corner)
+            (isfinite(size) && size>0) || continue
+            worst=min(worst,w*_b3dot(n,corner)/sqrt(area2*size))
+        end
+        return worst
+    end
+    facet_faces(pa,pb,pc,na,nb,nc,w)=facet_tilt(pa,pb,pc,na,nb,nc,w)>0
+    cell_tilt(cell,w)=facet_tilt(coordinates[cell[1]],coordinates[cell[2]],
+        coordinates[cell[3]],row_normal(cell[1]),row_normal(cell[2]),
+        row_normal(cell[3]),w)
+    cell_faces(cell,w)=!curved || cell_tilt(cell,w)>0
+    # Coarsening may also stand a facet up on the surface without turning it
+    # over: a chord across a pole whose plane holds the axis, or three rows on
+    # one geodesic (OCC sphere, h=1.5: a cell at cosine 0.0, the sphere belt a
+    # sliver at 0.043). Such a facet covers no piece of the surface. The
+    # metric flips and vertex removals may not tilt a cell past 60° (cosine
+    # 0.5, an equilateral facet of side 1.5R on a sphere of radius R) unless a
+    # cell they replace already leaned further.
+    function coarsening_tilt_ok(old_columns,new_cells,w)
+        curved || return true
+        before=minimum(column->cell_tilt(cells[column],w),old_columns)
+        after=minimum(cell->cell_tilt(cell,w),new_cells)
+        return after>=min(0.5,before)
+    end
     # Pullback metric at a parametric point. In the affine plane coordinates
     # J'MJ gives exactly the `metric_edge_length` of any in-plane chord, so
     # circumcenter and in-circle computations in (u,v) are the world tests on
@@ -698,11 +805,15 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                 (0.02*target)^2 || (steiner_fail[:close]=get(steiner_fail,:close,0)+1;return false)
         end
         newcells=NTuple{3,Int32}[]
+        p_normal=curved ? chart.normal(p_uv[1],p_uv[2]) : (0.0,0.0,0.0)
         for index in 1:length(polygon)
             u=polygon[index];v=polygon[mod1(index+1,length(polygon))]
             orient2(parameters[u],parameters[v],p_uv)==w || (steiner_fail[:star]=get(steiner_fail,:star,0)+1;return false)
             area=triangle_area(coordinates[u],coordinates[v],p_world)
             (isfinite(area) && area>0) || (steiner_fail[:star]=get(steiner_fail,:star,0)+1;return false)
+            curved && !facet_faces(coordinates[u],coordinates[v],p_world,
+                row_normal(u),row_normal(v),p_normal,w) &&
+                (steiner_fail[:fold]=get(steiner_fail,:fold,0)+1;return false)
             push!(newcells,(u,v,Int32(-1)))
         end
         _metric_preserves_constraints(cells,cavity,newcells,constraints) || return false
@@ -892,6 +1003,10 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         # A split point is admissible when every incident cell keeps both
         # exact-orientation children and a representable physical area — the
         # certificate the canonical midpoint is checked against below.
+        # The children halve their parent in (u,v), so neither is a sliver of
+        # a sound parent: the facet certificate of `facet_faces` is not asked
+        # (a coarse cone cell spanning half the surface is as upright as its
+        # children, and refusing them left MeshAdapt no split point at all).
         function admissible(point,point_uv)
             for (first,last,other) in sides
                 winding=orient2(parameters[first],parameters[last],parameters[other])
@@ -966,6 +1081,8 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                     area2=triangle_area(coordinates[o2],coordinates[l1],coordinates[o1])
                     (isfinite(area1) && area1>0 &&
                      isfinite(area2) && area2>0) || return false
+                    cell_faces((f1,o2,o1),w1) && cell_faces((o2,l1,o1),w1) ||
+                        return false
                     _metric_preserves_constraints(cells,hits,
                         ((f1,o2,o1),(o2,l1,o1)),constraints) || return false
                     quotient_safe(hits,((f1,o2,o1),(o2,l1,o1)),nothing) || return false
@@ -1033,6 +1150,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                                 area=triangle_area(coordinates[child[1]],
                                     coordinates[child[2]],coordinates[child[3]])
                                 (isfinite(area) && area>0) || (ok=false;break)
+                                cell_faces(child,w0) || (ok=false;break)
                                 push!(newcells,child)
                             end
                             ok || break
@@ -1291,6 +1409,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                             area=triangle_area(coordinates[prev],
                                 coordinates[vtx],coordinates[nxtv])
                             (isfinite(area) && area>0) || continue
+                            cell_faces((prev,vtx,nxtv),w) || continue
                             any(k->k!=mod1(index-1,m) && k!=index &&
                                     k!=mod1(index+1,m) &&
                                     begin
@@ -1321,7 +1440,8 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                                            coordinates[nxtv])
                         ear_ok=orient2(parameters[prev],parameters[vtx],
                                        parameters[nxtv])==w &&
-                               isfinite(area) && area>0
+                               isfinite(area) && area>0 &&
+                               cell_faces((prev,vtx,nxtv),w)
                         ear_ok && push!(newcells,(prev,vtx,nxtv))
                     end
                     # When the zigzag perimeter admits no ear, fall back to a
@@ -1340,6 +1460,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                         (haskey(positions,cxyz) || cxyz in retired) &&
                             return false
                         fan=NTuple{3,Int32}[];fan_ok=true
+                        c_normal=curved ? chart.normal(cuv[1],cuv[2]) : (0.0,0.0,0.0)
                         for index in 1:nump
                             first=polygon[index]
                             last=polygon[mod1(index+1,nump)]
@@ -1348,6 +1469,9 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                             area=triangle_area(coordinates[first],
                                 coordinates[last],cxyz)
                             (isfinite(area) && area>0) || (fan_ok=false;break)
+                            curved && !facet_faces(coordinates[first],
+                                coordinates[last],cxyz,row_normal(first),
+                                row_normal(last),c_normal,w) && (fan_ok=false;break)
                             push!(fan,(first,last,Int32(-1)))
                         end
                         fan_ok || return false
@@ -1500,6 +1624,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                             area=triangle_area(coordinates[prev],coordinates[vtx],
                                                coordinates[nxtv])
                             (isfinite(area) && area>0) || continue
+                            cell_faces((prev,vtx,nxtv),w) || continue
                             any(k->k!=mod1(index-1,m) && k!=index &&
                                     k!=mod1(index+1,m) &&
                                     begin
@@ -1525,6 +1650,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                     area=triangle_area(coordinates[prev],coordinates[vtx],
                                        coordinates[nxtv])
                     (isfinite(area) && area>0) || return false
+                    cell_faces((prev,vtx,nxtv),w) || return false
                     push!(newcells,(prev,vtx,nxtv))
                     _metric_preserves_constraints(cells,starcells,newcells,constraints) || return false
                     quotient_safe(starcells,newcells,nothing) || return false
@@ -1737,6 +1863,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                 new_winding=orient2((parameters[row] for row in child)...)
                 if old_winding==0 || old_winding!=new_winding ||
                         !(triangle_area((coordinates[row] for row in child)...)>0) ||
+                        !cell_faces(child,old_winding) ||
                         any(new_edge->score(new_edge)>target,_metric_surface_edges(child))
                     valid=false;break
                 end
@@ -1801,6 +1928,9 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         area2=triangle_area(coordinates[o2],coordinates[l1],coordinates[o1])
         (isfinite(area1) && area1>0 && isfinite(area2) && area2>0) ||
             return false
+        cell_faces((f1,o2,o1),w1) && cell_faces((o2,l1,o1),w1) || return false
+        local_adaptation || coarsening_tilt_ok(hits,((f1,o2,o1),(o2,l1,o1)),w1) ||
+            return false
         # A diagonal swap on a curved patch changes the flat world facets'
         # area. The conserved domain is its parametric quad; on an affine
         # chart this is equivalent to the world-area certificate.
@@ -1859,6 +1989,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                 area=triangle_area(coordinates[prev],coordinates[vtx],
                                    coordinates[nxtv])
                 (isfinite(area) && area>0) || continue
+                cell_faces((prev,vtx,nxtv),w) || continue
                 any(k->k!=mod1(index-1,m) && k!=index &&
                         k!=mod1(index+1,m) &&
                         begin
@@ -1885,6 +2016,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         area=triangle_area(coordinates[prev],coordinates[vtx],
                            coordinates[nxtv])
         (isfinite(area) && area>0) || return false
+        cell_faces((prev,vtx,nxtv),w) || return false
         score((prev,nxtv))<=target || return false
         push!(newcells,(prev,vtx,nxtv))
         # Overlap certificates. The ear-clip above only inspects polygon
@@ -1925,19 +2057,33 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         end
         # The emitted ears must retile exactly the region the star covered:
         # any ear escaping a self-intersecting link polygon, or overlapping
-        # a neighbour, unbalances the world-area sum.
-        new_area=sum(triangle_area(coordinates[child[1]],
-                                   coordinates[child[2]],
-                                   coordinates[child[3]])
-                     for child in newcells)
-        star_area=sum(triangle_area(coordinates[cells[column][1]],
-                                    coordinates[cells[column][2]],
-                                    coordinates[cells[column][3]])
-                      for column in star)
+        # a neighbour, unbalances the area sum. On a plane that is the world
+        # area. A curved chart's flat facets change world area whenever a
+        # vertex leaves the surface, so the world sum almost never balanced
+        # there and the pass coarsened nothing (OCC sphere, h=1.5: 396
+        # triangles kept); the domain the sheet tiles is its (u,v) footprint,
+        # the quantity the flips and the closing certificate conserve.
+        new_area=curved ?
+            sum(_metric_uv_area(parameters[child[1]],parameters[child[2]],
+                                parameters[child[3]]) for child in newcells) :
+            sum(triangle_area(coordinates[child[1]],
+                              coordinates[child[2]],
+                              coordinates[child[3]])
+                for child in newcells)
+        star_area=curved ?
+            sum(_metric_uv_area(parameters[cells[column][1]],
+                                parameters[cells[column][2]],
+                                parameters[cells[column][3]]) for column in star) :
+            sum(triangle_area(coordinates[cells[column][1]],
+                              coordinates[cells[column][2]],
+                              coordinates[cells[column][3]])
+                for column in star)
         (isfinite(new_area) && isfinite(star_area) &&
          isapprox(new_area,star_area;rtol=1e-9,
                   atol=1024eps(Float64)*star_area)) || return false
+        coarsening_tilt_ok(star,newcells,w) || return false
         _metric_preserves_constraints(cells,star,newcells,constraints) || return false
+        quotient_safe(star,newcells,nothing) || return false
         _metric_surface_birth(counters.cell_max,length(newcells),caller,"cell")
         for column in star;drop_cell(column);end
         for child in newcells;add_cell(child);end
@@ -1948,6 +2094,8 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         return true
     end
     star_tried=fill(-1,length(coordinates))
+    welded=falses(length(coordinates))
+    for group in values(alias_rows),row in group;welded[row]=true;end
     for _ in 1:64
         moved=false
         for edge in sort!(collect(keys(incidence)));metric_flip(edge) && (moved=true);end
@@ -1978,13 +2126,16 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
             # star of the vertex or of one of its link vertices: everything
             # `remove_star` reads (the star, the chords between link rows,
             # the cells across the link) lives in those cells. Every round
-            # used to clip every star again, most of them unchanged.
+            # used to clip every star again, most of them unchanged. A welded
+            # link row's verdict also reads the edges of its other
+            # representatives (`seam_edge_ok`), outside those stars.
             if !quotient && star_tried[vertex]>=0
                 stale=false
                 for column in get(vertcells,vertex,Int[])
                     (alive[column] && vertex in cells[column]) || continue
                     for row in cells[column]
                         changed[row]>star_tried[vertex] && (stale=true)
+                        row<=length(welded) && welded[row] && (stale=true)
                     end
                 end
                 stale || continue
@@ -2139,9 +2290,15 @@ function _metric_occ_chart(sg,field,tag)
           2*(mm.m12*dv[1]*dv[2]+mm.m13*dv[1]*dv[3]+mm.m23*dv[2]*dv[3])
         return (a,b,d)
     end
+    # The chart's own orientation du×dv (zero at a pole or apex): the side the
+    # (u,v) winding lifts to. See `facet_faces` in the core.
+    function normal(u,v)
+        _,du,dv=_occ_surface_d1(sg,u,v)
+        return _b3cross(du,dv)
+    end
     helpers=_metric_parametric_split_helpers(lift)
     return (lift=lift,metric=metric,split=helpers.split,
-        candidates=helpers.candidates,fan=helpers.fan)
+        candidates=helpers.candidates,fan=helpers.fan,normal=normal)
 end
 
 # The built-in ruled patch's own chart: `_ruled_surface_point` evaluates the
@@ -2157,9 +2314,13 @@ function _metric_ruled_chart(m,tag,field,caller)
         mm=metric_at(field,p[1],p[2],p[3],(2,tag))
         return _ruled_metric_pullback(mm,du,dv)
     end
+    function normal(u,v)
+        du,dv=_ruled_jacobian(m,tag,u,v,caller)
+        return _b3cross(du,dv)
+    end
     helpers=_metric_parametric_split_helpers(lift)
     return (lift=lift,metric=metric,split=helpers.split,
-        candidates=helpers.candidates,fan=helpers.fan)
+        candidates=helpers.candidates,fan=helpers.fan,normal=normal)
 end
 
 # A single OCC chart can use the same retained Curve and embedded-edge

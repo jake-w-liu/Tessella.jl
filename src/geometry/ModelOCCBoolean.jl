@@ -276,20 +276,10 @@ function _model_occ_boolean_free_maxima(m::GeoModel,kernel,ids,
                                         kept::Set{UInt64})
     bindings=copy(kernel.bindings)
     gone=Set{Tuple{Int,Int}}()
-    function owned(id)
-        dimension=kernel.shapes[id].dimension
-        owner=dimension==0 ? 1 : dimension in (-1,1) ? 2 :
-              dimension==2 ? -2 : 3
-        for ((d,_),parent) in bindings
-            d==owner || continue
-            _model_occ_contains_shape(kernel,parent,id) && return true
-        end
-        return false
-    end
     function drop(id)
         entry=get(kernel.shape_tags,id,nothing)
         (entry===nothing || entry in gone || id in kept) && return nothing
-        owned(id) && return nothing
+        _model_occ_shape_is_owned(kernel,id,bindings) && return nothing
         push!(gone,entry);delete!(bindings,entry)
         foreach(drop,kernel.shapes[id].children)
         return nothing

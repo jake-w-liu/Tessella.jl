@@ -645,6 +645,9 @@ function _model_identity_meshing(
     migrated.orientation_geo_reverse=Dict(
         (dimension==2 && tag==old_tag ? new_tag : tag)=>flag
         for (tag,flag) in attributes.orientation_geo_reverse)
+    migrated.applied_surface_reverse=Set{Int}(
+        dimension==2 && tag==old_tag ? new_tag : tag
+        for tag in attributes.applied_surface_reverse)
     migrated.degenerated=degenerated
     migrated.quad_tri=quad_tri
     migrated.order=attributes.order
@@ -661,6 +664,7 @@ function _model_identity_meshing(
     migrated.recombine_node_repositioning=attributes.recombine_node_repositioning
     migrated.recombine_minimum_quality=attributes.recombine_minimum_quality
     migrated.native_smoothing=attributes.native_smoothing
+    migrated.native_max_iter_delaunay3d=attributes.native_max_iter_delaunay3d
     migrated.second_order_linear=attributes.second_order_linear
     migrated.lc_extend_from_boundary=attributes.lc_extend_from_boundary
     migrated.algorithm_2d=attributes.algorithm_2d

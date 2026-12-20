@@ -93,7 +93,14 @@ end
                 mesh = Tessella.read_mixed_msh(path)
                 section = only(mesh.data_sections)
                 if binary == 1
-                    @test only(mesh.blocks).tags == Int32[5, 7, 5, 7]
+                    # The model import sees all four emitted records. The
+                    # solver reader groups their physical memberships.
+                    raw, _ = Tessella.Elements._read_mixed_msh_with_identities(path)
+                    @test only(raw.blocks).tags == Int32[5, 7, 5, 7]
+                    @test only(raw.data_sections).elements == Int32[1, 3]
+                    @test only(mesh.blocks).tags == Int32[5, 5]
+                    @test mesh.entity_data.entities[(1, 9)].physical_tags == Int32[5, 7]
+                    @test section.elements == Int32[1, 2]
                 end
                 @test section.values == [42., 84.]
                 @test only(mesh.blocks).nodes[:, section.elements] == Int32[1 2; 2 3]

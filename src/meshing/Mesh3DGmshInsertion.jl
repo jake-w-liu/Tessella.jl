@@ -824,7 +824,7 @@ function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
         node_numbers=nothing,node_high_water=nothing,
         native_storage_order::Bool=false,return_numbers::Bool=false,
         audit::Bool=true,validated::Bool=false,model_face_sizes=nothing,
-        smoothing::Int=1,
+        smoothing::Int=1,max_iter_delaunay3d::Int=0,
         max_nodes::Int=PIPELINE_DEFAULT_MAX_NODES,
         max_tets::Int=PIPELINE_DEFAULT_MAX_TETS,max_iterations::Int=_GMSH3_MAX_ITERATIONS)
     caller="native 3-D Delaunay insertion"
@@ -864,7 +864,10 @@ function _refine_gmsh_delaunay3(mesh::Mesh,background_size;
     end
     live=nt;iteration=0;newtets=Int32[]
     gshell=Tuple{Int32,Int8}[];gwrong=Tuple{Int32,Int8}[]
-    while true
+    # Mesh.MaxIterDelaunay3D counts live candidates, including rejected
+    # insertions. On reaching it, finish the mesh and run relocation. The
+    # independent construction limits below still report errors.
+    while max_iter_delaunay3d<=0 || iteration<max_iter_delaunay3d
         entry=_gmsh3_pop_entry!(heap)
         entry===nothing && break
         t=entry.tet

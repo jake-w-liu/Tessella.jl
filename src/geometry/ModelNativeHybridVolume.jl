@@ -22,7 +22,8 @@ function _model_native_hybrid_registration_rows(constructor,plan,insertion,node_
         throw(ArgumentError("$caller: hybrid registration lacks its actual insertion/Quad birth trace"))
     current=_model_native_hybrid_constructor_input(constructor.input,constructor.boundaries,
         constructor.node_uids,constructor.coordinates,caller;embedded_point=constructor.embedded_point,embedded_curve=constructor.embedded_curve,
-        embedded_surface=constructor.embedded_surface,embedded_constraints=constructor.embedded_constraints)
+        embedded_surface=constructor.embedded_surface,embedded_constraints=constructor.embedded_constraints,
+        orientation_flips=constructor.orientation_flips)
     isequal(current,constructor) || throw(ArgumentError(
         "$caller: hybrid registration changes its restored Region constructor"))
     positions=Dict(uid=>Int32(row) for (row,uid) in enumerate(node_uids))
@@ -99,7 +100,9 @@ function _model_native_hybrid_volume_input(m,tag,input,caller;embedded_pool=noth
     all(uid->haskey(rows,uid),ids) || throw(ArgumentError(
         "$caller: hybrid Source cell UID has no current authoritative vertex"))
     coords=actual.coords[:,Int32[rows[uid] for uid in ids]]
-    constructor=_model_native_hybrid_constructor_input(input,boundaries,ids,coords,caller;embedded_point,embedded_curve,embedded_surface,embedded_constraints)
+    constructor=_model_native_hybrid_constructor_input(input,boundaries,ids,coords,caller;
+        embedded_point,embedded_curve,embedded_surface,embedded_constraints,
+        orientation_flips=_model_orientation_flip_set(m))
     _model_native_hybrid_point_containment_certificate(constructor,caller)
     _model_native_hybrid_curve_containment_certificate(constructor,caller)
     _model_native_hybrid_surface_containment_certificate(constructor,caller)
@@ -227,7 +230,7 @@ function _model_native_hybrid_volume_production(m,tag,constructor,options,births
     protected_edges=Set(minmax(edge...) for edge in vcat(curve_segments,sheet.edges,csheet.edges))
     protected_faces=Set(Tuple(sort!(collect(face))) for face in all_facets)
     interior=ModelNativeHybridInterior.recover(kernel[],facets;embedded_segments=kernel_segments,
-        embedded_facets=kernel_facets)
+        embedded_facets=kernel_facets,native_region=true)
     tets=reduce(hcat,Int32[order[row] for row in cell] for cell in interior.cells)
     mesh=Mesh(plan.coordinates;tets=tets)
     _model_native_volume_cell_births!(work,mesh)
@@ -236,6 +239,7 @@ function _model_native_hybrid_volume_production(m,tag,constructor,options,births
     seeds=_model_native_hybrid_global_size_seeds(m,constructor.input,caller;surface_witnesses)
     insertion=ModelNativeHybridInsertion.refine(mesh,work.node_tags,work.element_tags,
         triangles,_ModelAlgorithmBackgroundSize(m,3,tag,options,size_field,caller),caller;
+        max_iter_delaunay3d=m.meshing.native_max_iter_delaunay3d,
         minimize=_resolved_extend_from_boundary(m,3,tag)==2,
         extend=_resolved_extend_from_boundary(m,3,tag)>0,
         node_high_water=work.node_high_water,element_high_water=work.element_high_water,seeds,

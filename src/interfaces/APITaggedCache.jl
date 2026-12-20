@@ -334,7 +334,7 @@ function _native_public_node_remap(class,new_class,geometry;primary_map,source_m
     return remap
 end
 
-function _native_dedup_node_identity_check(overlay,primary_map,class,selected,scan_cache,caller)
+function _native_dedup_node_identity_check(overlay,primary_map,class,selected,scan_cache,caller,tol)
     (overlay===nothing || !scan_cache) && return nothing
     count=length(primary_map)
     identities=fill((0,Int32(0),Int32(0)),nnodes(overlay))
@@ -346,13 +346,13 @@ function _native_dedup_node_identity_check(overlay,primary_map,class,selected,sc
         a,b=minmax(primary_map[cells[i,column]],primary_map[cells[j,column]])
         identities[cells[slot,column]]=(1,a,b)
     end
-    seen=Dict{NTuple{3,Float64},Tuple{Int,Int32,Int32}}()
+    seen=_NodeCoincidences(Tuple{Int,Int32,Int32},tol)
     for node in axes(overlay.coords,2)
         owner=node<=count ? (class===nothing ? nothing : class.node_entities[node]) :
             LAST_MESH_HIGH_ORDER_MIDS[][node-count]
         (selected===nothing || owner in selected) || continue
-        key=Tuple(overlay.coords[:,node]);identity=identities[node]
-        previous=get!(seen,key,identity)
+        identity=identities[node]
+        previous=_node_representative!(seen,_node_xyz(overlay.coords,node),identity)
         previous==identity || throw(ArgumentError(
             "$caller: coincident actual quadratic nodes on distinct primary or " *
             "support identities cannot be compacted in the native overlay"))

@@ -21,9 +21,11 @@ mutable struct _ModelMeshDerived
     # Curve chains read from the products (`_model_mesh_curve_births`), for
     # the products and producer rows they were read from; see there.
     births::Any
+    # Detached Surface and Region producers read the same authority.
+    lock::ReentrantLock
 end
-_ModelMeshDerived()=_ModelMeshDerived(nothing,nothing,nothing)
-_ModelMeshDerived(label_rows,label_max)=_ModelMeshDerived(label_rows,label_max,nothing)
+_ModelMeshDerived()=_ModelMeshDerived(nothing,nothing)
+_ModelMeshDerived(label_rows,label_max)=_ModelMeshDerived(label_rows,label_max,nothing,ReentrantLock())
 
 # The Curve chains of one authority's products and producer rows. Authorities
 # that share a mesh share their derived tables, but not always their products
@@ -62,24 +64,24 @@ _ModelMeshAuthority(mesh,products,done,private_rank,native_inputs,carrier,carrie
 # everything that holds this authority.
 function _model_mesh_label_rows(authority::_ModelMeshAuthority)
     derived=authority.derived
-    rows=derived.label_rows
-    if rows===nothing
-        rows=Dict(tag=>row for (row,tag) in
-            enumerate(authority.mesh.entity_data.external_node_tags))
-        derived.label_rows=rows
+    @lock derived.lock begin
+        if derived.label_rows===nothing
+            derived.label_rows=Dict(tag=>row for (row,tag) in
+                enumerate(authority.mesh.entity_data.external_node_tags))
+        end
+        return derived.label_rows
     end
-    return rows
 end
 
 # The largest node label of the actual mesh, zero for an empty one.
 function _model_mesh_label_max(authority::_ModelMeshAuthority)
     derived=authority.derived
-    value=derived.label_max
-    if value===nothing
-        value=maximum(authority.mesh.entity_data.external_node_tags;init=UInt64(0))
-        derived.label_max=value
+    @lock derived.lock begin
+        if derived.label_max===nothing
+            derived.label_max=maximum(authority.mesh.entity_data.external_node_tags;init=UInt64(0))
+        end
+        return derived.label_max
     end
-    return value
 end
 
 # Every authority reconstruction invalidates the old emitted constructor receipt.
@@ -323,6 +325,7 @@ function _model_generation_settings(settings,order;optimize_pyramids=0.0)
         recombine_node_repositioning=settings.recombine_node_repositioning,
         recombine_minimum_quality=settings.recombine_minimum_quality,
         native_smoothing=settings.native_smoothing,optimize_pyramids,
+        native_max_iter_delaunay3d=settings.native_max_iter_delaunay3d,
         second_order_linear=settings.second_order_linear,
         transfinite_tri=settings.transfinite_tri,
         lc_extend_from_boundary=settings.lc_extend_from_boundary,
@@ -1543,15 +1546,19 @@ function _model_mesh_curve_births(authority,model,curve::Int,caller;used_only=fa
     # coordinates and parameters the authority's mesh holds now, which a
     # coordinate edit changes in place.
     derived=authority.derived
-    cache=derived.births
-    if !(cache isa _ModelMeshBirthCache && cache.mesh===authority.mesh &&
-            cache.products===authority.products && cache.producer_rows===authority.producer_rows)
-        cache=_ModelMeshBirthCache(authority.mesh,authority.products,authority.producer_rows,
-            Dict{Int,Any}())
-        derived.births=cache
-    end
     key=4*curve+(used_only ? 2 : 0)+(producer_order ? 1 : 0)
-    hit=get(cache.table,key,missing)
+    # Hold the lock only for table access. Building or checking a chain can
+    # run concurrently with other reads of this immutable mesh snapshot.
+    cache,hit=@lock derived.lock begin
+        current=derived.births
+        if !(current isa _ModelMeshBirthCache && current.mesh===authority.mesh &&
+                current.products===authority.products && current.producer_rows===authority.producer_rows)
+            current=_ModelMeshBirthCache(authority.mesh,authority.products,authority.producer_rows,
+                Dict{Int,Any}())
+            derived.births=current
+        end
+        (current,get(current.table,key,missing))
+    end
     if hit!==missing
         result,rows=hit
         (result===nothing || _model_mesh_births_current(authority,result.mesh,rows)) && return result
@@ -1562,7 +1569,7 @@ function _model_mesh_curve_births(authority,model,curve::Int,caller;used_only=fa
     product=get(authority.products,(1,Int32(curve)),nothing)
     produced=producer_order ? get(authority.producer_rows,(1,Int32(curve)),nothing) : nothing
     rows=product===nothing ? Int32[] : produced===nothing ? product.rows : produced
-    cache.table[key]=(result,rows)
+    @lock derived.lock cache.table[key]=(result,rows)
     return result
 end
 

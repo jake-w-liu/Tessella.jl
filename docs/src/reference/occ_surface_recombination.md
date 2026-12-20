@@ -6,8 +6,8 @@ OpenCASCADE face. `Mesh.Algorithm` chooses the triangular mesh generator.
 
 | Recombination | Ordinary curved faces |
 | --- | --- |
-| 0, simple | Pair eligible triangles while preserving the existing nodes. |
-| 1, Blossom | Match eligible triangles while preserving the existing nodes. |
+| 0, simple | Pair eligible triangles greedily. |
+| 1, Blossom | Use weighted matching to pair eligible triangles. |
 | 2, full-quad simple | Coarsen the boundary, pair triangles, subdivide and restore the boundary. |
 | 3, full-quad Blossom | Use Blossom matching in the same two-stage subdivision. |
 | 4, experimental | Rejected on curved faces. |
@@ -16,6 +16,12 @@ Modes 0 and 1 can leave triangles around a pole or along an unfavorable
 diagonal. Shared seam edges remain part of the mesh. Modes 2 and 3 require a
 nonperiodic B-spline or Bézier patch with a boundary wire. A cylindrical
 sector still has periodic support. Use mode 0 or 1 on such a face.
+
+Modes 0 and 1 keep the boundary and embedded curves fixed. The default
+optimization can move or remove interior face nodes after pairing. To keep
+all nodes at their original positions, set both
+`Mesh.RecombineNodeRepositioning` and `Mesh.RecombineOptimizeTopology` to
+zero. The quality check can still split a quadrangle into two triangles.
 
 The nonperiodic chart supports `Mesh.Algorithm` 1 (MeshAdapt), 2 (automatic,
 which selects MeshAdapt here), 3 (initial mesh), 5 (Delaunay), 6

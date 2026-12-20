@@ -118,7 +118,8 @@ function _model_native_hybrid_component_receipt(m,region_tags,input,caller)
     all(uid->haskey(positions,uid),ids) || throw(ArgumentError(
         "$caller: connected hybrid Face incidence omits an actual current node UID"))
     coordinates=actual.coords[:,Int32[positions[uid] for uid in ids]]
-    constructor=_model_native_hybrid_constructor_input(input,faces,ids,coordinates,caller)
+    constructor=_model_native_hybrid_constructor_input(input,faces,ids,coordinates,caller;
+        orientation_flips=_model_orientation_flip_set(m))
     embedded=_model_native_hybrid_embedded_component_input(m,tags,input,boundaries,
         face_regions,constructor,caller;witnesses=pool_witnesses)
     return _ModelNativeHybridComponentReceipt(input,tags,boundaries,face_regions,constructor,embedded)
@@ -231,7 +232,8 @@ function _model_native_hybrid_component_recovery_receipt(component,plan,order,ke
     # stored Face list or coordinate match alone cannot supply this provenance.
     current=_model_native_hybrid_constructor_input(component.input,
         sort!(collect(keys(component.face_regions))),component.constructor.node_uids,
-        component.constructor.coordinates,caller)
+        component.constructor.coordinates,caller;
+        orientation_flips=component.constructor.orientation_flips)
     isequal(current,component.constructor) || throw(ArgumentError(
         "$caller: hybrid recovery changes its actual current lower constructor"))
     length(order)==length(plan.node_uids)==kernel.count && allunique(order) &&
@@ -344,6 +346,7 @@ function _model_native_hybrid_connected_production(m,component,options,births,ca
         "$caller: hybrid connected production has inconsistent native global sizing policy"))
     insertion=ModelNativeHybridInsertion.refine(mesh,work.node_tags,work.element_tags,
         triangles,_ModelNativeHybridRegionBackground(fields),caller;
+        max_iter_delaunay3d=m.meshing.native_max_iter_delaunay3d,
         minimize=only(minimize),extend=only(extend),region_background=true,
         node_high_water=work.node_high_water,element_high_water=work.element_high_water,seeds,
         metric=_volume_metric_insertion_field(m,size_field,options,caller))

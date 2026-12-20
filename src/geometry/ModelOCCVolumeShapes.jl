@@ -442,6 +442,45 @@ function _model_occ_sew_surface_loop!(m::GeoModel,face_ids,allocated,caller)
     return allocated
 end
 
+# Reuse of a detached shell after removing some of its faces. The OCC
+# geometry graph still has the original subshapes. Restore only missing
+# public bindings, keeping all surviving neighbours at their current tags.
+function _model_occ_restore_shells!(kernel,shells,caller)
+    all(haskey(kernel.shape_tags,id) for s in shells for id in kernel.shapes[s].children) && return
+    # Check every allocation before restoring the first face. A second shell
+    # or a shared boundary can otherwise leave a partially rebound graph.
+    maxima=copy(kernel.maxima)
+    for id in _model_occ_closure(kernel,shells)
+        haskey(kernel.shape_tags,id) && continue
+        slot=kernel.shapes[id].dimension+3
+        (maxima[slot]+=1)<=typemax(Int32) || throw(ArgumentError(
+            "$caller: OCC entity tag allocation exceeds Int32"))
+    end
+    for shell in shells
+        rank=_model_occ_walk_rank(kernel,shell)
+        affected=Dict{UInt64,_ModelOCCShape}()
+        edge_tags=Dict{Int,Int}()
+        point_tags=Dict{Int,Int}()
+        for id in sort!(_model_occ_closure(kernel,[shell]);by=id->get(rank,id,typemax(Int)))
+            shape=kernel.shapes[id]
+            d=shape.dimension
+            if !haskey(kernel.shape_tags,id)
+                tag=_model_occ_next_tag(kernel,d,-1,caller)
+                _model_occ_bind_shape!(kernel,d,tag,id,shape)
+                affected[id]=shape
+            end
+            if haskey(kernel.former_tags,id)
+                (d==0 ? point_tags : edge_tags)[kernel.former_tags[id]]=
+                    _model_occ_shape_tag(kernel,id,caller)
+            end
+        end
+        isempty(edge_tags) && isempty(point_tags) && continue
+        _model_occ_rekey_pcurves!(kernel,affected,edge_tags;tagmap0=point_tags,caller)
+    end
+    filter!(pair->!haskey(kernel.shape_tags,first(pair)),kernel.former_tags)
+    return nothing
+end
+
 function _model_occ_add_volume!(m::GeoModel,shell_tags;tag=-1)
     caller="OCC.add_volume"
     kernel=m.occ_kernel
@@ -458,6 +497,7 @@ function _model_occ_add_volume!(m::GeoModel,shell_tags;tag=-1)
         push!(shell_ids,id)
     end
     id=only(_model_occ_reserve_shapes(kernel,1,caller))
+    _model_occ_restore_shells!(kernel,shell_ids,caller)
     _model_occ_bind_shape!(kernel,3,allocated,id,
         _ModelOCCShape(3,(kind=:solid,),shell_ids))
     kernel.next_shape=id+UInt64(1)

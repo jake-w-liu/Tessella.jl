@@ -266,7 +266,8 @@ function _model_occ_synchronize!(m::GeoModel)
     # the replacement claims the same tag until the shape GC sweeps it.
     shell_loops=kernel.shell_loops
     for (id,loop) in collect(shell_loops)
-        haskey(kernel.shapes,id) && continue
+        haskey(kernel.shapes,id) && haskey(m.surface_loops,loop) &&
+            all(fid->haskey(kernel.shape_tags,fid),kernel.shapes[id].children) && continue
         delete!(shell_loops,id)
         loop in values(shell_loops) || delete!(m.surface_loops,loop)
     end
@@ -274,6 +275,9 @@ function _model_occ_synchronize!(m::GeoModel)
         dimension==-2 || continue
         haskey(shell_loops,id) && continue
         shape=kernel.shapes[id]
+        # A shell can outlive its solid and one of its public faces. Keep
+        # the OCC shape available to add_volume, but publish no broken loop.
+        all(fid->haskey(kernel.shape_tags,fid),shape.children) || continue
         signed=Int[(reverse ? -1 : 1)*_model_occ_shape_tag(kernel,fid,caller)
                    for (fid,reverse) in shape.geometry.uses]
         loop=_alloc_surface_loop_tag(m,0,caller)
@@ -352,11 +356,12 @@ function _model_occ_contains_shape(kernel,parent,id)
     return false
 end
 
-function _model_occ_shape_is_owned(kernel,id)
+function _model_occ_shape_is_owned(kernel,id,bindings=kernel.bindings)
     dimension=kernel.shapes[id].dimension
-    owner_dimension=dimension==0 ? 1 : dimension in (-1,1) ? 2 :
-                    dimension==2 ? -2 : 3
-    for ((d,_),parent) in kernel.bindings
+    # A face is protected by a solid using it. A detached shell alone
+    # does not own a public face, just as a detached wire owns no edges.
+    owner_dimension=dimension==0 ? 1 : dimension in (-1,1) ? 2 : 3
+    for ((d,_),parent) in bindings
         d==owner_dimension || continue
         _model_occ_contains_shape(kernel,parent,id) && return true
     end
@@ -371,6 +376,7 @@ function _model_occ_unbind!(kernel,id,recursive)
     _model_occ_entity_map_unbind!(kernel.entity_maps[first(entry)+3],last(entry))
     delete!(kernel.bindings,entry);delete!(kernel.shape_tags,id)
     first(entry)==0 && delete!(kernel.mirrored_points,last(entry))
+    dimension in (0,1) && (kernel.former_tags[id]=tag)
     push!(kernel.removed,entry)
     kernel.maxima[dimension+3]=maximum((t for (d,t) in keys(kernel.bindings)
                                       if d==dimension);init=0)
@@ -409,6 +415,8 @@ function _model_occ_collect_shapes!(kernel)
         append!(stack,kernel.shapes[id].children)
     end
     filter!(pair->first(pair) in reachable,kernel.shapes)
+    filter!(pair->first(pair) in reachable,kernel.explorer)
+    filter!(pair->first(pair) in reachable,kernel.former_tags)
     return nothing
 end
 function _model_occ_geometry_equal(a,b)

@@ -180,19 +180,20 @@ function _step_relationship_context(entities,reference)
     return context.id,units,witnesses
 end
 
-# Every unit-bearing shape representation contributes its length factor to the
-# member solids it wraps. A solid shared by incompatible unit contexts is
-# ambiguous; unrepresented solids keep raw coordinates.
-function _step_member_unit_factors(entities)
-    factors=Dict{Int,Float64}()
+# Each reader selects the dimensions its geometry needs. A solid shared by
+# incompatible contexts is ambiguous. Unrepresented solids keep raw units.
+function _step_representation_units(resolve,entities,representations,::Type{T}) where T
+    factors=Dict{Int,T}()
+    representation_factors=Dict{Int,T}()
     for entity in values(entities)
-        entity.kind in _STEP_OCCURRENCE_REPRESENTATIONS || continue
+        entity.kind in representations || continue
         length(entity.args)>=3 && entity.args[2] isa AbstractVector || continue
         context=_deref_entity(entities,entity.args[end])
         context===nothing && continue
         haskey(_step_relationship_parts(context),"GLOBAL_UNIT_ASSIGNED_CONTEXT") || continue
         _,_,witnesses=_step_relationship_context(entities,entity.args[end])
-        factor=witnesses["LENGTH_UNIT"].factor
+        factor=resolve(witnesses)
+        representation_factors[entity.id]=factor
         for reference in entity.args[2]
             item=_deref_entity(entities,reference)
             item===nothing && continue
@@ -202,8 +203,11 @@ function _step_member_unit_factors(entities)
             factors[item.id]=factor
         end
     end
-    return factors
+    return factors,representation_factors
 end
+
+_step_member_unit_factors(entities)=first(_step_representation_units(
+    units->units["LENGTH_UNIT"].factor,entities,_STEP_OCCURRENCE_REPRESENTATIONS,Float64))
 
 function _step_relationship_transform(entities,source,target,child_units,parent_units)
     a,A=_step_occurrence_frame(entities,source)

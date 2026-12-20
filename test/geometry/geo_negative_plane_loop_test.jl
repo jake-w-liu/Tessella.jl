@@ -215,6 +215,62 @@ const EXPLICIT_CUBE = """
     Surface Loop(1)={1,2,3,4,5,6}; Volume(1)={1};
     """
 
+@testset "signed wires and shells are local to a built-in GEO use" begin
+    A=Tessella.API
+    mktempdir() do dir
+        path=joinpath(dir,"signed.geo")
+        # Both pairs below share the original loop. A later declaration
+        # claims the internal slot initially used by the reversed copy.
+        write(path,replace(EXPLICIT_CUBE,"Volume(1)={1};"=>"""
+            Volume(1)={-1}; Volume(2)={1}; Surface Loop(2)={1,2,3,4,5,6};
+            Point(9)={.2,.2,0}; Point(10)={.8,.2,0};
+            Point(11)={.8,.8,0}; Point(12)={.2,.8,0};
+            Line(13)={9,10}; Line(14)={10,11}; Line(15)={11,12}; Line(16)={12,9};
+            Curve Loop(7)={13,14,15,16};
+            Plane Surface(8)={1,-7}; Plane Surface(9)={1,7};
+            Surface(10)={-1}; Curve Loop(8)={1,2,3,4};
+            """))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.open(path)
+            boundary(d,t)=last.(A.model.get_boundary([(d,t)],false,true))
+            @test boundary(3,1)==-(1:6)
+            @test boundary(3,2)==1:6
+            @test boundary(2,8)==[1,2,3,4,13,14,15,16]
+            @test boundary(2,9)==[1,2,3,4,-16,-15,-14,-13]
+            @test boundary(2,10)==[-4,-3,-2,-1]
+        finally
+            A.finalize()
+        end
+    end
+    g=A.model.geo
+    for make_surface in (g.add_plane_surface,g.add_surface_filling)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            for p in ((0,0),(1,0),(1,1),(0,1))
+                g.add_point(p...,0)
+            end
+            for edge in ((1,2),(2,3),(3,4),(4,1))
+                g.add_line(edge...)
+            end
+            g.add_curve_loop([1,2,3,4])
+            make_surface([-1])
+            g.add_surface_loop([1])
+            g.add_volume([-1])
+            g.synchronize()
+            @test g.add_curve_loop([1,2,3,4])==2
+            @test g.add_surface_loop([1])==2
+            g.synchronize()
+            @test last.(A.model.get_boundary([(2,1)],false,true))==[-4,-3,-2,-1]
+            @test A.model.get_boundary([(3,1)],false,true)==[(2,-1)]
+        finally
+            A.finalize()
+        end
+    end
+end
+
 # The classified volume projection oriented each plane boundary face from the
 # winding of an anchor triple chosen for its projected area, and never read
 # `Reverse Surface`. Gmsh 4.15.2 (generate(3), summed cross products below)

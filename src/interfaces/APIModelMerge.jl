@@ -166,7 +166,7 @@ function _model_merge_fields()
         boundary_layer_fields=copy(BOUNDARY_LAYER_FIELDS[]))
 end
 
-function _model_merge_prepare(path,extension=_model_import_kind(path))
+function _model_merge_prepare(path,extension=_model_import_kind(path);abort_on_error=false)
     caller="API.merge";current=_model_locked();index=_current_slot_index_locked()
     index!=0 || throw(ArgumentError("$caller: current model has no session slot"))
     source=MODEL_SLOTS[index]
@@ -197,7 +197,8 @@ function _model_merge_prepare(path,extension=_model_import_kind(path))
         _model_import_stage_cad_file(path,options;model,seed,caller)
     else
         Base.invokelatest(_model_import_execute_geo,path,0,options,diagnostics;legacy=true,
-            initial_model=model,initial_mesh_context=seed,initial_fields=fields,view_receipt)
+            initial_model=model,initial_mesh_context=seed,initial_fields=fields,view_receipt,
+            abort_on_error)
     end
     final_authority=result.model.meshing.mesh_authority
     final_mesh=final_authority===nothing ? nothing : final_authority.mesh
@@ -243,7 +244,8 @@ The model keeps its associated filename and existing view bindings.
   mesh and fields. POS adds list views only.
 
 Failed preparation leaves the current model, options and views unchanged.
-External GEO actions such as `Save` or `System` cannot be rolled back.
+GEO stops at the first error for which `General.AbortOnError` is at least 2
+(the default). Earlier actions such as `Save` or `System` cannot be rolled back.
 """
 function merge(filename::AbstractString)
     _merge_with_exit(filename;abort_on_error=true)
@@ -259,8 +261,7 @@ function _merge_with_exit(filename::AbstractString;abort_on_error::Bool=false)
             return _list_model_merge!(path,"API.merge")
         end
         GeoExec._IMPORT_MSH2_PARTITIONS[]=nothing
-        plan=_model_merge_prepare(path,extension)
-        abort_on_error && _model_import_abort_on_error(plan,"API.merge")
+        plan=_model_merge_prepare(path,extension;abort_on_error)
         _model_import_publish!(plan;legacy=true)
         _model_import_msh2_partitions!()
         return hasproperty(plan.result,:exit_code) ? plan.result.exit_code : nothing

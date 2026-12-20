@@ -78,8 +78,34 @@ function quality!(a,hulls)
     return flips
 end
 
+# A single closed shell takes the same TetGen pass as a triangular Region.
+# The split-Quad plan owns every input vertex, so a fill with new rows must
+# use the arena path below. Check the same cell and panel incidence before
+# accepting the pool-order cells from this pass.
+function _single_region_cells(kernel,faces,exterior,seed)
+    result=try
+        A.BR.region(kernel,faces;seed)
+    catch err
+        err isa A.Unsupported || rethrow()
+        return nothing
+    end
+    isempty(result.steiner) || return nothing
+    counts=Dict{NTuple{3,Int32},Int}()
+    for cell in result.cells
+        all(row->0<row<=kernel.count,cell) && A.orient(kernel,cell...)<0 || return nothing
+        for (i,j,k) in ((1,2,3),(1,2,4),(1,3,4),(2,3,4))
+            face=A.facekey((cell[i],cell[j],cell[k]))
+            n=get(counts,face,0)+1
+            n<=2 || return nothing
+            counts[face]=n
+        end
+    end
+    Set(face for (face,count) in counts if count==1)==exterior || return nothing
+    return result.cells
+end
+
 function recover(kernel,facets;seed=1,component=nothing,embedded_segments=NTuple{2,Int32}[],
-                 embedded_facets=NTuple{3,Int32}[])
+                 embedded_facets=NTuple{3,Int32}[],native_region=false)
     all(segment->length(segment)==2 && allunique(segment) &&
         all(row->0<row<=kernel.count,segment),embedded_segments) || throw(A.Unsupported(
         "hybrid embedded segments contain missing or duplicate current rows"))
@@ -116,6 +142,10 @@ function recover(kernel,facets;seed=1,component=nothing,embedded_segments=NTuple
         multiplicities[key]=2
     end
     exterior=Set(face for (face,count) in multiplicities if count==1)
+    if native_region && component===nothing && isempty(interior_faces) && isempty(embedded_segments)
+        recovered=_single_region_cells(kernel,faces,exterior,seed)
+        recovered===nothing || return (cells=recovered,)
+    end
     a=A.Arena(kernel;seed)
     initial_hulls=C.initial_hulls!(a)
     protocol=R.recoverboundary!(a,faces;embedded_segments,embedded_facets=interior_faces)

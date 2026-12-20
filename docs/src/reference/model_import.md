@@ -59,6 +59,17 @@ binds entity names and physical groups to embedded or separately stored
 BREP topology. To obtain a mesh directly from supported STEP or IGES
 solids, see [independent solid mesh imports](cad_mesh_imports.md).
 
+For STEP solids and sheets, `API.model.occ.import_shapes`, `API.open` and
+`API.merge` convert declared SI and conversion-based lengths to millimetres.
+The importer scales geometry before joining coincident vertices and uses
+each assembly frame's own length unit for its origin. Cone semi-angles use
+the declared plane-angle unit. A shape without a declared length context
+keeps its file coordinates.
+
+An invalid STEP or IGES root leaves the existing OCC model unchanged.
+The importer rejects cycles in STEP assemblies and IGES composite curves
+before publishing any shapes.
+
 ## MSH files
 
 The reader accepts ASCII and binary MSH 2.x and 4.1 files. Later 4.x
@@ -95,8 +106,12 @@ does not support partitioned input.
 
 If file preparation fails, the session keeps its models, meshes, options,
 GEO variables and views. Opening an existing file resets the previous error
-count and last error before parsing. External GEO actions such as `Save`
-and `System` cannot be rolled back.
+count and last error before parsing. During `API.open` and `API.merge`,
+the value of `General.AbortOnError` at each GEO error determines whether
+execution continues. Values of 2 or greater stop the script immediately.
+Under a lower value, a later assignment cannot turn a logged diagnostic
+into an exception. External actions such as `Save` and `System` that have
+already run cannot be rolled back.
 
 To replace the current model's contents with a GEO script and retrieve
 the detached execution result, use `API.open_geo!(path; mesh_dim=0)`.

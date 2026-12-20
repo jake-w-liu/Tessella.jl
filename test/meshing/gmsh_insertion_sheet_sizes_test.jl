@@ -81,7 +81,7 @@ end
 # One embedded-line box run through the session at size 0.2: Gmsh 4.15.2
 # (same calls) has 236 nodes and 731 tetrahedra and relocates node 216 to
 # the point below; Tessella left it 0.03 away.
-function embedded_line_box(offset, h)
+function embedded_line_box(offset, h; smoothing=nothing)
     A = Tessella.API
     A.initialize()
     A.option("General.Terminal", 0)
@@ -92,8 +92,33 @@ function embedded_line_box(offset, h)
     A.model.occ.synchronize()
     A.mesh.embed(1, [100], 3, 1)
     A.option("Mesh.MeshSizeMin", h); A.option("Mesh.MeshSizeMax", h)
+    smoothing === nothing || A.option("Mesh.Smoothing", smoothing)
     A.mesh.generate(3)
     return A
+end
+
+# With zero passes the model driver must also disable the relocation in
+# insertVerticesInRegion. Previously it disabled surface smoothing alone.
+@testset "Mesh.Smoothing reaches volume insertion" begin
+    A = embedded_line_box(0.0, 0.2; smoothing=0)
+    try
+        tags, xyz, _ = A.mesh.get_nodes()
+        @test Tessella.validate(A.mesh.get()).ok
+        if Sys.iswindows() && Sys.ARCH === :x86_64
+            # Gmsh 4.15.2 with this same size and disabled smoothing. These
+            # three interior nodes moved when the volume pass still ran.
+            @test length(tags) == 235
+            for (tag, expected) in (
+                    (212, [0.5222620988659443, 0.4820750340726722, 0.7313224526450639]),
+                    (215, [0.4725752170440153, 0.239764508373807, 0.23976450837380703]),
+                    (225, [0.2187749646827536, 0.4947666445332737, 0.24653018436271662]))
+                k = only(findall(==(tag), tags))
+                @test xyz[3k-2:3k] ≈ expected atol=1e-9
+            end
+        end
+    finally
+        A.finalize()
+    end
 end
 
 @testset "a box with an embedded line has Gmsh's relocated vertex" begin

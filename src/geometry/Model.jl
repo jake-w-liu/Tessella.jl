@@ -443,6 +443,8 @@ mutable struct ModelMeshingAttributes
     orientation_stl::Dict{Int,Vector{_ModelMeshOrientationTriangle}}
     # GEO's source ReverseMesh flag survives changes to the live GFace flag.
     orientation_geo_reverse::Dict{Int,Bool}
+    # Reverse constraints already applied to retained CAD surface cells.
+    applied_surface_reverse::Set{Int}
     degenerated::Set{Int}
     quad_tri::Set{Int}
     order::Int
@@ -470,6 +472,7 @@ mutable struct ModelMeshingAttributes
     recombine_node_repositioning::Int
     recombine_minimum_quality::Float64
     native_smoothing::Int
+    native_max_iter_delaunay3d::Int
     second_order_linear::Bool
     # `Mesh.MeshSizeExtendFromBoundary` (upstream `lcExtendFromBoundary`):
     # the global mode per-entity records fall back to. 1 (default) extends
@@ -552,6 +555,7 @@ ModelMeshingAttributes() = ModelMeshingAttributes(
     Dict{Int,Bool}(),
     Set{Int}(),
     Set{Int}(),
+    Set{Int}(),
     1,
     0,
     false,
@@ -565,6 +569,7 @@ ModelMeshingAttributes() = ModelMeshingAttributes(
     true,
     0.01,
     1,
+    0,
     false,
     1,
     6,
@@ -672,6 +677,9 @@ mutable struct GeoModel
     # `_maxLineLoopNum` (`newll`/`NEWREG()`) and yield to a later explicit
     # `Curve Loop(t)` declaration.
     derived_loops::Set{Int}
+    # Reversed copies used by a built-in Volume with a negative shell.
+    # They occupy no user-visible Surface Loop tag, just like derived wires.
+    derived_surface_loops::Set{Int}
     # `Geometry.OldNewReg` as last synced by `.geo` execution (default 1):
     # with it, `Duplicata`/`Extrude` copies draw `NEWREG()` tags and a
     # coherence merge resets the per-dimension counters to the live maxima;
@@ -731,6 +739,7 @@ GeoModel() = GeoModel(Dict{Int,NTuple{3,Float64}}(), Dict{Int,Float64}(),
                       Int[0,0,0,0],
                       "",
                       _ModelNativeOCCKernel(),
+                      Set{Int}(),
                       Set{Int}(),
                       true,
                       (0,0),
@@ -845,17 +854,19 @@ end
 function _alloc_surface_loop_tag(m::GeoModel,requested::Int,caller;
                                  literal_zero::Bool=false)
     if requested!=0 || literal_zero
+        _yield_derived_surface_loop!(m,requested)
         _surface_loop_tag_reserved!(m,requested)
         return requested
     end
     current=_surface_loop_tag_max(m)
     # A loop at the next tag means the table changed behind the cache.
-    if haskey(m.surface_loops,current+1)
+    if haskey(m.surface_loops,current+1) && !(current+1 in m.derived_surface_loops)
         m.surface_loop_tag_cache=(0,-1)
         current=_surface_loop_tag_max(m)
     end
     current<typemax(Int32) || throw(ArgumentError(
         "$caller: no automatic Surface Loop tags remain"))
+    _yield_derived_surface_loop!(m,current+1)
     _surface_loop_tag_reserved!(m,current+1)
     return current+1
 end
@@ -863,7 +874,10 @@ end
 function _surface_loop_tag_max(m::GeoModel)
     cached,count=m.surface_loop_tag_cache
     count==length(m.surface_loops) && return cached
-    current=isempty(m.surface_loops) ? 0 : maximum(keys(m.surface_loops))
+    current=0
+    for t in keys(m.surface_loops)
+        t in m.derived_surface_loops || (current=max(current,t))
+    end
     m.surface_loop_tag_cache=(current,length(m.surface_loops))
     return current
 end
@@ -929,9 +943,52 @@ function _yield_derived_loop!(m::GeoModel,t::Int)
     delete!(m.derived_loops,t);push!(m.derived_loops,fresh)
     for (s,ls) in m.surfaces
         any(l->abs(l)==t,ls) || continue
-        m.surfaces[s]=Int[abs(l)==t ? sign(l)*fresh : l for l in ls]
+        m.surfaces[s]=Int[abs(l)==t ? (l<0 ? -fresh : fresh) : l for l in ls]
     end
     return nothing
+end
+
+function _yield_derived_surface_loop!(m::GeoModel,t::Int)
+    t in m.derived_surface_loops || return nothing
+    delete!(m.derived_surface_loops,t)
+    haskey(m.surface_loops,t) || return nothing
+    fresh=_geo_next_surface_loop_tag(m)
+    m.surface_loops[fresh]=pop!(m.surface_loops,t)
+    push!(m.derived_surface_loops,fresh)
+    for shells in values(m.volumes)
+        replace!(shells,t=>fresh)
+    end
+    return nothing
+end
+
+# SetSurfaceGeneratrices reverses both the traversal and the edge signs.
+# SetVolumeSurfaces negates the face uses without reordering them. Materialize
+# these local uses so other surfaces and volumes can still use the same loop
+# with its original orientation. Hole/cavity reversal is applied separately.
+function _geo_oriented_wires(m::GeoModel,wires,tag)
+    all(>=(0),wires) && return wires
+    result=copy(wires)
+    for (i,wire) in pairs(wires)
+        wire<0 || continue
+        loop=_geo_derived_loop_tag(m,tag)
+        m.loops[loop]=Int[-e for e in Iterators.reverse(m.loops[-wire])]
+        push!(m.derived_loops,loop)
+        result[i]=loop
+    end
+    return result
+end
+
+function _geo_oriented_shells(m::GeoModel,shells)
+    all(>=(0),shells) && return shells
+    result=copy(shells)
+    for (i,shell) in pairs(shells)
+        shell<0 || continue
+        loop=_geo_next_surface_loop_tag(m)
+        m.surface_loops[loop]=-m.surface_loops[-shell]
+        push!(m.derived_surface_loops,loop)
+        result[i]=loop
+    end
+    return result
 end
 
 function _finite3(x,y,z,caller)
@@ -9833,9 +9890,9 @@ end
 # `sqrt(Geometry.Tolerance)·lc` — upstream's absolute bound in the model's
 # characteristic length (GFace.cpp, `computeMeanPlane`), which does not
 # depend on where the model sits.
-# Returns `(anchor, normal)` with an unnormalized `normal`, or `nothing`
-# when every sample triple is collinear (a degenerate ribbon cannot
-# declare a plane).
+# Without such a triple the least-squares mean plane of the samples and the
+# vertices stands in, as upstream. Returns `(anchor, normal)` with an
+# unnormalized `normal`, or `nothing` for fewer than three samples.
 function _transfinite_declared_plane(m::GeoModel,signed_curves,
                                      caller::AbstractString)
     samples=NTuple{3,Float64}[]
@@ -9861,7 +9918,17 @@ function _transfinite_declared_plane(m::GeoModel,signed_curves,
         norm=sqrt(normal[1]^2+normal[2]^2+normal[3]^2)
         (isfinite(norm)&&norm>threshold) && return (anchor,normal)
     end
-    return nothing
+    # No triple clears the bound — a model whose extent is small against it:
+    # upstream then fits the least-squares mean plane of those samples and
+    # the surface's vertices (`computeMeanPlane(pts)`, its SVD branch), as
+    # the native Plane producer does (`_gmsh_native_plane_fit`).
+    points=copy(samples)
+    for point in sort!(unique!(Int[point for signed in signed_curves
+                                   for point in m.curves[abs(signed)]]))
+        push!(points,m.points[point])
+    end
+    frame=_gmsh_native_plane_small_svd_frame(points)
+    return (frame.origin,frame.normal)
 end
 
 # The audited boundary side chains of a transfinite surface: the loop's
@@ -12076,8 +12143,13 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             _model_explicit_volume_fill(surface,t,caller;
                 interior_points=isempty(extra) ? nothing : extra)
         else
-            group_fill=native_input ? _model_native_group_fill(m,t,caller;_mesh_input,options,
-                births=_native_initial_births,initial_geometry) : nothing
+            group_fill=if native_input
+                _model_native_group_fill(m,t,caller;_mesh_input,options,
+                    births=_native_initial_births,initial_geometry)
+            elseif _mesh_input===nothing && !isempty(sheets) && isempty(line_tags) &&
+                    _model_volume_embeds_only_faces(m,t)
+                _model_direct_sheet_fill(surface,extra,sheets)
+            end
             _model_native_initial_volume_fill(surface,t,caller;
                 interior_points=isempty(extra) ? nothing : extra,group_fill,
                 node_order=initial_geometry.native_order,initial_surface=initial_geometry.surface,
@@ -12163,10 +12235,13 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         # subdivision Steiner nodes that could land on sheet edges and split
         # them into degenerate stubs.
         for (sheet,a,b,c) in sheets
-            mesh=recover_triangle3(mesh,a,b,c)
-            mesh_covers_triangle3(mesh,a,b,c) || throw(ErrorException(
-                "$caller: embedded Surface[$sheet] is not a union of tetrahedron faces"))
-            covfaces,_,_=_mesh_covering_faces3(mesh,a,b,c)
+            covfaces,target,covered=_mesh_covering_faces3(mesh,a,b,c)
+            if !(target>0 && abs(covered-target)<=1e-6*target)
+                mesh=recover_triangle3(mesh,a,b,c)
+                mesh_covers_triangle3(mesh,a,b,c) || throw(ErrorException(
+                    "$caller: embedded Surface[$sheet] is not a union of tetrahedron faces"))
+                covfaces,_,_=_mesh_covering_faces3(mesh,a,b,c)
+            end
             for f in covfaces
                 push!(protected_faces,_sorted_face3(f...))
             end
@@ -12244,7 +12319,9 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
                     mode==2,caller))
         refined=m.meshing.algorithm_3d==4 ?
             _refine_frontal3(mesh,background;settings...) :
-            _refine_gmsh_delaunay3(mesh,background;settings...,native_storage_order=receipt!==nothing)
+            _refine_gmsh_delaunay3(mesh,background;settings...,native_storage_order=receipt!==nothing,
+                smoothing=max(0,m.meshing.native_smoothing),
+                max_iter_delaunay3d=m.meshing.native_max_iter_delaunay3d)
         if receipt===nothing
             mesh=refined
         else

@@ -23,10 +23,11 @@ function cube6(;side=1.0)
     return I.positive_constructor(M.Mesh(coords;tets=tets))
 end
 
-function run_refine(mesh;metric=nothing,bg=(x,y,z)->1.0,extend=false,minimize=false)
+function run_refine(mesh;metric=nothing,bg=(x,y,z)->1.0,extend=false,minimize=false,
+                    max_iter_delaunay3d=0)
     nn=M.nnodes(mesh);nt=M.ntets(mesh)
     return I.refine(mesh,UInt64.(1:nn),UInt64.(1:nt),NamedTuple[],bg,"test";
-        extend,minimize,metric)
+        extend,minimize,metric,max_iter_delaunay3d)
 end
 
 function signed_volumes(mesh)
@@ -143,6 +144,10 @@ end
     yfield=SF.MathEvalAnisoField(m11="1",m22="64",m33="1")
     xmesh=run_refine(mesh;metric=xfield,bg=(x,y,z)->0.125)
     ymesh=run_refine(mesh;metric=yfield,bg=(x,y,z)->0.125)
+    limited=run_refine(mesh;metric=xfield,bg=(x,y,z)->0.125,max_iter_delaunay3d=1)
+    @test M.validate(limited.mesh).ok
+    @test 8<=M.nnodes(limited.mesh)<=9<M.nnodes(xmesh.mesh)
+    @test sum(signed_volumes(limited.mesh))≈1.0 atol=1e-12
     @test M.validate(xmesh.mesh).ok && M.validate(ymesh.mesh).ok
     xv=signed_volumes(xmesh.mesh);yv=signed_volumes(ymesh.mesh)
     @test all(>(0),xv) && all(>(0),yv)

@@ -384,6 +384,53 @@ function _model_native_boundary_facets_match(surface,mesh)
     return found==nf
 end
 
+# A direct Volume request has no session mesh to supply shared node IDs.
+# Recover the boundary and the embedded sheet triangles in one complex,
+# binding only identical coordinates. Recovering successive sheet triangles
+# by intersecting segments instead can round their crossing points off the
+# plane when the model is far from the origin.
+function _model_direct_sheet_fill(surface,extra,sheets)
+    points=NTuple{3,Float64}[_model_mesh_coordinate(surface,i) for i in 1:nnodes(surface)]
+    rows=Dict(p=>Int32(i) for (i,p) in enumerate(points))
+    length(rows)==length(points) || return nothing
+    for p in extra
+        haskey(rows,p) && continue
+        length(points)<typemax(Int32)-8 || return nothing
+        push!(points,p)
+        rows[p]=Int32(length(points))
+    end
+    facets=NTuple{3,Int32}[Tuple(face) for face in eachcol(surface.tris)]
+    # Only the exterior (mark 1) separates regions. Both sides of every
+    # sheet (mark 2) belong to the same volume.
+    marks=fill(1,length(facets))
+    for (_,a,b,c) in sheets
+        push!(facets,(rows[a],rows[b],rows[c]))
+        push!(marks,2)
+    end
+    # Scale the Delaunay perturbation by the model extent. The certificate
+    # below and the final mesh use the original coordinates throughout.
+    origin=first(points)
+    kernel=ModelNativeInitialTet.Kernel([p.-origin for p in points])
+    result=try
+        ModelNativeInitialTet.run!(kernel)
+        ModelNativeTetgenArena.BR.region_group(kernel,facets,marks,Set([1]))
+    catch err
+        err isa ModelNativeTetgenArena.Unsupported || rethrow()
+        return nothing
+    end
+    isempty(result.steiner) && length(result.faces)==1 || return nothing
+    cells=Matrix{Int32}(undef,4,length(result.cells))
+    for (column,cell) in enumerate(result.cells),slot in 1:4
+        0<cell[slot]<=length(points) || return nothing
+        cells[slot,column]=cell[slot]
+    end
+    coords=Matrix{Float64}(undef,3,length(points))
+    for (row,p) in enumerate(points),axis in 1:3
+        coords[axis,row]=p[axis]
+    end
+    return Mesh(coords;tets=cells)
+end
+
 function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
                                            interior_points=nothing,
                                            node_order=nothing,initial_surface=surface,options=nothing,births=nothing,

@@ -301,7 +301,7 @@ end
     occ.synchronize()
     m=_current_model()
     @test haskey(m.volumes,v)
-    # A face inside the bound shell is owned: direct removal is a no-op and
+    # A face inside the bound solid is owned: direct removal is a no-op and
     # the face stays bound (matching the existing owned-shape convention).
     occ.remove([(2,1)])
     @test (2,1) in occ.get_entities()
@@ -311,6 +311,54 @@ end
     @test !haskey(m.volumes,v)
     # The recursive removal carries the shell's GModel loop away too.
     @test isempty(m.surface_loops)
+end
+
+@testset "occ.add_volume restores a detached shell in explorer order" begin
+    # Gmsh 4.15.2 assigns the same fresh face, edge and vertex tags whether
+    # or not the intermediate deletion has been synchronized.
+    for sync in (false,true)
+        occ=_occ_setup()
+        try
+            occ.add_box(0,0,0,1,1,1)
+            occ.synchronize()
+            occ.remove([(3,1)])
+            occ.remove([(2,1),(2,3),(2,5)],true)
+            sync && occ.synchronize()
+            occ.add_volume([1])
+            occ.synchronize()
+            @test last.(A.model.get_boundary([(3,1)],false,true))==[-7,2,-8,4,-9,6]
+            @test A.model.get_value(0,9,Float64[])==[0.,0.,0.]
+            for (tag,endpoint) in zip(13:15,(1,4,6))
+                @test last.(A.model.get_boundary([(1,tag)],false,true))==[9,endpoint]
+            end
+            @test occ.get_mass(3,1)≈1.0
+            @test isempty(_current_model().occ_kernel.former_tags)
+        finally
+            A.finalize()
+        end
+    end
+    occ=_occ_setup()
+    try
+        occ.add_cylinder(0,0,0,0,0,2,1)
+        occ.synchronize()
+        occ.remove([(3,1)])
+        occ.remove([(2,1),(2,2)],true)
+        occ.add_volume([1])
+        occ.synchronize()
+        @test last.(A.model.get_boundary([(3,1)],false,true))==[4,5,-3]
+        @test occ.get_mass(3,1)≈2π
+        @test Set(keys(_current_model().surface_geometry[4].pcurves))==Set(3:5)
+        # Exhausting the second edge allocation must leave the other
+        # dimensions and the detached shell intact.
+        occ.remove([(3,1)])
+        occ.remove([(2,4),(2,5)],true)
+        before=occ.get_entities()
+        occ.set_max_tag(1,typemax(Int32)-1)
+        @test_throws ArgumentError occ.add_volume([1])
+        @test occ.get_entities()==before
+    finally
+        A.finalize()
+    end
 end
 
 @testset "occ.add_box volume meshing" begin

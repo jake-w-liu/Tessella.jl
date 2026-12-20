@@ -103,6 +103,18 @@ connectivity from Netgen. The native Netgen optimizer operates on an
 existing mesh. The metric remesher also runs in Julia and can produce
 different meshes from MMG3D.
 
+For `rtree3d`, Tessella builds the same initial tetrahedral mesh as
+`del3d`. Use `Recombine Volume{tag};` or `Mesh.Recombine3DAll = 1;` to
+combine compatible tetrahedra into hexahedra. Gmsh's experimental
+`Filler3D` point placement and post-combination relocation are absent,
+so node and cell counts can differ.
+
+Set `Mesh.MaxIterDelaunay3D` in GEO to limit Delaunay refinement after
+the initial fill. A positive value counts insertion attempts, including
+rejected candidates. Tessella keeps the mesh when it reaches the limit
+and continues with the configured smoothing and optimization. The default
+value of `0` leaves the number of attempts unrestricted.
+
 ### Adapting a mesh in GEO
 
 The CLI flag `-4` adapts tetrahedral regions using the active size field.

@@ -726,12 +726,17 @@ function _native_recombine_golden!(s,node,target,original,incident,tolerance)
     final=_native_recombine_objective!(s,node,target,original,incident,a)
     return final<worst ? 0.0 : a
 end
-function _native_recombine_relocate!(s,iterations)
+# `seam` marks the rows of a periodic face's seam Curve: `relocateVertex`
+# leaves a vertex alone when a cell around it has one ("do not take any
+# chance"), since such a row has a parameter on each side of the seam.
+function _native_recombine_relocate!(s,iterations;seam=nothing)
     adjacency=_native_recombine_adjacency(s)
     order=_native_recombine_node_order(s)
     for _ in 1:iterations,node in order
         s.alive[node] && s.owners[node][1]==2 || continue
         incident=adjacency[node];isempty(incident) && continue
+        seam===nothing || !any(ref->any(row->seam[row],
+            _native_recombine_cell(s,ref)),incident) || continue
         u=0.0;v=0.0;count=0
         for ref in incident,neighbor in _native_recombine_cell(s,ref)
             u+=s.uv[1,neighbor];v+=s.uv[2,neighbor];count+=1
@@ -784,9 +789,10 @@ function _native_recombine_collapse!(s,adjacency,quad,first,second)
         s.uv[:,first].=midpoint;s.uv[:,second].=midpoint
         new_quality=min(new_quality,_native_recombine_eta(s,s.quads[cell]))
         s.world[:,first].=old1;s.world[:,second].=old2
-        s.uv[:,first].=uv1;s.uv[1,second]=uv2[1]
-        # Literal pinned restoration writes v1.v (meshGFaceOptimize.cpp728).
-        s.uv[2,first]=uv2[2]
+        s.uv[:,first].=uv1;s.uv[:,second].=uv2
+        # The planar compatibility path mirrors the upstream write to v1.v.
+        # A curved face needs the actual UVs at both endpoints for its lift.
+        s.lift isa _GmshOCCLift || (s.uv[2,first]=uv2[2];s.uv[2,second]=midpoint[2])
     end
     if new_quality>old_quality
         s.world[:,first].=point;s.uv[:,first].=midpoint
@@ -841,7 +847,7 @@ end
     return orient2(uv(t[1]),uv(t[2]),uv(t[3]))
 end
 
-function _native_recombine_split_if!(reject,s;winding=0)
+function _native_recombine_split_if!(reject,s;winding=0,admissible=nothing)
     keep=nothing
     for (cell,q) in enumerate(s.quads)
         first=(q[1],q[2],q[3]);second=(q[3],q[4],q[1])
@@ -852,6 +858,10 @@ function _native_recombine_split_if!(reject,s;winding=0)
                           _native_recombine_uv_turn(s,second)==winding)
         bd=winding==0 || (_native_recombine_uv_turn(s,third)==winding &&
                           _native_recombine_uv_turn(s,fourth)==winding)
+        if admissible!==nothing
+            ac &= admissible(first) && admissible(second)
+            bd &= admissible(third) && admissible(fourth)
+        end
         ac && bd && !reject(q) && continue
         ac || bd || throw(ArgumentError(
             "$(s.caller): recombined Surface quadrangle has no interior chart diagonal"))
@@ -875,14 +885,15 @@ function _native_recombine_split_if!(reject,s;winding=0)
     return nothing
 end
 function _native_recombine_process!(state,m,tag,protected;
-                                    minimum_quality=m.meshing.recombine_minimum_quality)
+                                    minimum_quality=m.meshing.recombine_minimum_quality,
+                                    seam=nothing,admissible=nothing)
     isempty(state.triangle_tags) && (state.triangle_tags=
         UInt64[_native_recombine_birth!(state) for _ in state.triangles])
     settings=m.meshing
     _native_recombine_initial!(state,state.node_tags,protected,
         settings.recombine_algo in (1,3),get(settings.recombine,(2,tag),45.0))
     !iszero(settings.recombine_node_repositioning) &&
-        _native_recombine_relocate!(state,settings.native_smoothing)
+        _native_recombine_relocate!(state,settings.native_smoothing;seam)
     owner=(2,Int32(tag))
     if settings.recombine_topology_passes>0 &&
        all(entity->entity[1]!=2 || entity==owner,state.owners)
@@ -891,18 +902,18 @@ function _native_recombine_process!(state,m,tag,protected;
             two=_native_recombine_two_quads!(state,owner)
             diamonds=_native_recombine_diamonds!(state,owner)
             !iszero(settings.recombine_node_repositioning) &&
-                _native_recombine_relocate!(state,settings.native_smoothing)
+                _native_recombine_relocate!(state,settings.native_smoothing;seam)
             iteration+=1
             (iteration>settings.recombine_topology_passes || two+diamonds==0) && break
         end
     end
     if minimum_quality>0
-        _native_recombine_split_if!(state) do q
+        _native_recombine_split_if!(state;admissible) do q
             _native_recombine_eta(state,q)<minimum_quality+1e-12
         end
     end
     !iszero(settings.recombine_node_repositioning) &&
-        _native_recombine_relocate!(state,settings.native_smoothing)
+        _native_recombine_relocate!(state,settings.native_smoothing;seam)
     return nothing
 end
 
@@ -948,27 +959,14 @@ function _gmsh_native_surface_recombine(m,tag,product,world,protected,frame,call
         state.world[:,findall(state.alive)]
 end
 
-# A welded OCC seam has two UV representatives, and the collapsed row of a
-# pole has no unique longitude. Choose the nearest period for each candidate
-# separately and leave the pole fans triangular. The corner signs certify
-# both diagonals of a quad, including on a reversed face.
-@inline function _occ_quad_chart_convex(uv,quad,period)
-    origin=uv[quad[1]]
-    points=ntuple(4) do k
-        p=uv[quad[k]]
-        ntuple(d->period[d]>0 ? p[d]+period[d]*round((origin[d]-p[d])/period[d]) :
-               p[d],2)
-    end
-    side=orient2(points[1],points[2],points[3])
-    return side!=0 && orient2(points[2],points[3],points[4])==side &&
-        orient2(points[3],points[4],points[1])==side &&
-        orient2(points[4],points[1],points[2])==side
-end
-
-function _occ_recombine_protected(m,tag,product,geometry,lc,caller)
+# The rows of a welded OCC face as Gmsh's recombination reads them
+# (`reparamMeshVertexOnFace`): a face node's own (u,v), a Curve node's
+# `reparamOnFace` on direction 1, a Point's on direction 1. `seam` marks the
+# nodes of a seam Curve (one met twice in the face's loops), `singular` the
+# collapsed Point of a pole or apex.
+function _occ_recombine_rows(m,tag,product,geometry,lc,caller)
     mesh=product.mesh
     owners=product.node_owners
-    period=(_brep_uperiod(geometry),_brep_vperiod(geometry))
     poles=Set{Int32}()
     curves=Set{Int}()
     seams=Int[]
@@ -981,36 +979,70 @@ function _occ_recombine_protected(m,tag,product,geometry,lc,caller)
         push!(poles,Int32(first(m.curves[curve])))
     end
     singular=falses(nnodes(mesh))
-    uv=Vector{NTuple{2,Float64}}(undef,nnodes(mesh))
+    seam=falses(nnodes(mesh))
+    uv=Matrix{Float64}(undef,2,nnodes(mesh))
     for i in eachindex(owners)
         dim,entity=owners[i]
         param=product.node_parameters[i]
-        if dim==0
+        seam[i]=dim==1 && Int(entity) in seams
+        point=if dim==0
             singular[i]=entity in poles
-            uv[i]=_occ_vertex_reparam_on_face(m,tag,geometry,Int(entity),1,lc)
+            # A pole's arbitrary longitude cannot enter a neighbouring
+            # relocation average. Doing so can turn its entire fan inside out.
+            seam[i]=singular[i]
+            _occ_vertex_reparam_on_face(m,tag,geometry,Int(entity),1,lc)
         elseif param===nothing || isempty(param)
             # Imported rows need not carry a parameter. Use their inverse
-            # only for pairing decisions and keep the source record intact.
+            # for the pairing and relocation; the source record stays intact.
             xyz=(mesh.coords[1,i],mesh.coords[2,i],mesh.coords[3,i])
             projected=_occ_surface_project(geometry,xyz)
             projected!==nothing && _b3dist(xyz,_occ_surface_point(geometry,
                 projected[1],projected[2]))<=max(_OCC_CONFUSION,128eps(maximum(abs,xyz))) ||
                 throw(ArgumentError("$caller: unparametrized node $(product.node_tags[i]) " *
                     "cannot be projected onto OCC Surface[$tag] for recombination"))
-            uv[i]=(projected[1],projected[2])
+            (projected[1],projected[2])
         elseif length(param)!=dim || !all(isfinite,param)
             throw(ArgumentError("$caller: invalid parameter for node $(product.node_tags[i]) " *
                 "on OCC Surface[$tag] during recombination"))
         elseif dim==1
-            uv[i]=_occ_edge_reparam_on_face(m,geometry,Int(entity),param[1],1,lc,caller)
+            _occ_edge_reparam_on_face(m,geometry,Int(entity),param[1],1,lc,caller)
         else
-            uv[i]=(param[1],param[2])
+            (param[1],param[2])
+        end
+        uv[1,i]=point[1];uv[2,i]=point[2]
+    end
+    return (uv=uv,seams=seams,seam=seam,singular=singular)
+end
+
+# Check each possible split in the chart local to that triangle. Boundary
+# vertices on the opposite copy of a seam differ by an entire period.
+function _occ_recombine_triangle_ok(state,tri,period,winding)
+    a,b,c=tri
+    origin=(state.uv[1,a],state.uv[2,a])
+    function closest(row)
+        ntuple(2) do d
+            p=state.uv[d,row]
+            period[d]>0 ? p+period[d]*round((origin[d]-p)/period[d]) : p
         end
     end
+    return orient2(origin,closest(b),closest(c))==winding
+end
+
+# The edges the pairing may not use. A seam Curve's Lines are boundary edges
+# of the face to `_recombineIntoQuads` even though they carry two cells after
+# welding. The collapsed row of a pole has no unique longitude, and its fan
+# stays triangular here (Gmsh 4.15.2 pairs it: 5 quads at the OCC sphere's
+# poles with simple pairing, 8 with Blossom). Quads that fold or fall below
+# Mesh.RecombineMinimumQuality are not refused at pairing: `quadsToTriangles`
+# splits them after the topological passes, as upstream does.
+function _occ_recombine_protected(m,tag,product,geometry,lc,caller;
+                                  rows=_occ_recombine_rows(m,tag,product,geometry,lc,caller))
+    mesh=product.mesh
+    owners=product.node_owners
+    singular=rows.singular
     protected=Set{NTuple{2,Int32}}()
     opposite=Dict{NTuple{2,Int32},Int32}()
     sizehint!(opposite,3*ntris(mesh)÷2)
-    minimum_quality=max(0.0,m.meshing.recombine_minimum_quality)
     on_seam(owner,c)=owner[1]==1 ? owner[2]==c :
                      owner[1]==0 && owner[2] in m.curves[c]
     for j in axes(mesh.tris,2),k in 1:3
@@ -1019,21 +1051,28 @@ function _occ_recombine_protected(m,tag,product,geometry,lc,caller)
         c=mesh.tris[mod1(k+2,3),j]
         d=get!(opposite,edge,c)
         d==c && continue # Only the second side can form a candidate.
-        # Seam edges are interior edges after welding. Other chords between
-        # lower-dimensional vertices can pair, e.g. an initial-only mesh.
         if owners[a][1]<2 && owners[b][1]<2 &&
-                any(s->on_seam(owners[a],s) && on_seam(owners[b],s),seams)
+                any(s->on_seam(owners[a],s) && on_seam(owners[b],s),rows.seams)
             push!(protected,edge)
             continue
         end
-        quad=(a,d,b,c)
-        if any(i->singular[i],quad) || !_occ_quad_chart_convex(uv,quad,period) ||
-                !_occ_quad_normals_agree((world=mesh.coords,),quad) ||
-                !(_native_recombine_eta((world=mesh.coords,),quad)>=minimum_quality+1e-12)
+        (singular[a] || singular[b] || singular[c] || singular[d]) &&
             push!(protected,edge)
-        end
     end
     return protected
+end
+
+# The native recombination state of a welded OCC product: world rows, the
+# rows' (u,v) of `_occ_recombine_rows`, and the face's own lift for the
+# relocations and diamond collapses.
+function _occ_native_recombine_state(product,uv,geometry,caller)
+    mesh=product.mesh
+    tris=mesh.tris
+    return _NativeSurfaceRecombine(copy(mesh.coords),uv,copy(product.node_owners),
+        copy(product.node_tags),
+        NTuple{3,Int32}[(tris[1,i],tris[2,i],tris[3,i]) for i in axes(tris,2)],
+        copy(product.element_tags),NTuple{4,Int32}[],UInt64[],trues(nnodes(mesh)),
+        product.element_high_water,_GmshOCCLift(geometry),String(caller))
 end
 
 # A full-quad chart must restore the actual lower-dimensional Curve chains.
@@ -1088,17 +1127,34 @@ function _finish_occ_surface(m,tag,product,options,caller,return_production)
     constrained=fullquad || !isempty(get(m.embeds,(2,tag),NTuple{2,Int}[])) ?
         _occ_constraint_edges(m,tag,product,fullquad,caller) : nothing
     if recombine && !fullquad
-        protected=_occ_recombine_protected(m,tag,product,m.surface_geometry[tag],
-            Float64(options.ctx_lc),caller)
+        # `recombineIntoQuads`: pairing, RelocateVertices, the two-quad and
+        # diamond passes, `quadsToTriangles` and a last relocation, on the
+        # welded rows (meshGFace.cpp; meshGFaceOptimize.cpp). Pairing alone
+        # left the OCC cylinder at Gmsh's RecombineOptimizeTopology=0 counts.
+        geometry=m.surface_geometry[tag]
+        rows=_occ_recombine_rows(m,tag,product,geometry,Float64(options.ctx_lc),caller)
+        protected=_occ_recombine_protected(m,tag,product,geometry,
+            Float64(options.ctx_lc),caller;rows)
         constrained===nothing || union!(protected,keys(constrained))
-        mesh=recombine_triangles(product.mesh;
-            algorithm=m.meshing.recombine_algo==0 ? :greedy : :blossom,
-            recombine_angle=get(m.meshing.recombine,(2,tag),45.0),
-            protected_edges=protected)
-        rec=_gmsh_native_surface_recombine_births(product,mesh,protected,caller)
-        product=_ModelSurfaceProduction(mesh,rec.node_tags,rec.node_owners,
-            rec.node_parameters,rec.retained_nodes,rec.node_high_water,
-            rec.element_tags,rec.element_high_water,product.birth_rows,
+        state=_occ_native_recombine_state(product,rows.uv,geometry,caller)
+        period=(_brep_uperiod(geometry),_brep_vperiod(geometry))
+        winding=xor(get(geometry,:reversed,false),get(m.meshing.reverse,(2,tag),false)) ? -1 : 1
+        admissible=tri->_occ_recombine_triangle_ok(state,tri,period,winding)
+        _native_recombine_process!(state,m,tag,protected;seam=rows.seam,admissible)
+        # Relocation follows the quality split. Certify the actual output,
+        # including when the caller disabled the quality threshold.
+        _native_recombine_split_if!(q->!_occ_quad_normals_agree(state,q),state;admissible)
+        rec=_native_recombine_export(product,state,tag,caller)
+        survivors=findall(state.alive)
+        index=zeros(Int32,length(state.alive))
+        index[survivors].=Int32.(eachindex(survivors))
+        if constrained!==nothing && length(survivors)!=length(index)
+            constrained=Dict(minmax(index[a],index[b])=>n for ((a,b),n) in constrained)
+        end
+        product=_ModelSurfaceProduction(MixedMesh(state.world[:,survivors],rec.mesh.blocks),
+            rec.node_tags,rec.node_owners,rec.node_parameters,rec.retained_nodes,
+            rec.node_high_water,rec.element_tags,rec.element_high_water,
+            Int32[index[row] for row in product.birth_rows if state.alive[row]],
             product.constructor_mesh,product.source_node_updates,
             product.native_recombine_events,product.curve_chains)
     end
@@ -1163,7 +1219,7 @@ end
 # triangles-first order upstream's appended `gf->triangles` produce.
 function _recombine3d_fold_mesh(mesh::MixedMesh)
     any(block->block isa ElementBlock && block.msh==3 && !isempty(block.nodes),
-        mesh.blocks) || return mesh
+        mesh.blocks) || return mesh,0,NTuple{2,Int}[]
     triangles=NTuple{3,Int32}[];triangle_tags=Int32[]
     offsets=Vector{NTuple{2,Int}}()
     for block in mesh.blocks
@@ -1225,7 +1281,7 @@ function _recombine3d_fold_production(m::GeoModel,surface::Int,production)
             if block isa ElementBlock && block.msh==2;init=0)
         length(element_tags)==tri_cells+nquads || throw(ArgumentError(
             "recombine3d fold: production element receipts do not cover its dim-2 cells"))
-        element_high_water+UInt64(4)*nquads<=typemax(UInt64) || throw(ArgumentError(
+        nquads<=(typemax(UInt64)-element_high_water)÷4 || throw(ArgumentError(
             "recombine3d fold: quad split births exhaust UInt64 labels"))
         base=element_high_water
         folded_tags=UInt64[]
@@ -1327,6 +1383,8 @@ function _recombine3d_fold_authority(m::GeoModel,authority;caller="recombine3D r
         for column in axes(block.nodes,2)
             if owners[column] in surfaces
                 pair,_=_recombine3d_fold_pair(mesh.coords,Tuple(block.nodes[:,column]))
+                next<=typemax(UInt64)-2 || throw(ArgumentError(
+                    "$caller: retained quad split exhausts UInt64 element labels"))
                 first_tag=next+UInt64(1);second_tag=next+UInt64(2);next=second_tag
                 tag_map[tags[column]]=(first_tag,second_tag)
                 uid_map[tags[column]]=(Tuple(data.external_node_tags[pair[1][k]]
@@ -1488,39 +1546,36 @@ function _recombine3d_fold_authority(m::GeoModel,authority;caller="recombine3D r
             end
             cnodes=Int32[];cphys=Int32[];co=Int32[];ct=UInt64[]
             cb=Union{Nothing,UInt64}[];ce=Int32[]
+            kept=Int[]
             for column in axes(block.nodes,2)
                 bound=bind_b[column]
-                if bound!==nothing && haskey(tag_map,bound)
-                    pair,_=_recombine3d_fold_pair(carrier.coords,
-                        Tuple(block.nodes[:,column]))
-                    mapped=tag_map[bound]
-                    for (conn,label) in zip(pair,mapped)
-                        append!(cnodes,conn)
-                        push!(cphys,block.tags[column]);push!(co,owners_b[column])
-                        cnext+=UInt64(1);push!(ct,cnext);push!(cb,label)
-                        elem_b===nothing || push!(ce,elem_b[column])
-                    end
-                elseif bound===nothing && owners_b[column] in surfaces
-                    # Stored face quad with no actual backing — upstream
-                    # still splits it; the children stay unbound.
-                    pair,_=_recombine3d_fold_pair(carrier.coords,
-                        Tuple(block.nodes[:,column]))
-                    for conn in pair
-                        append!(cnodes,conn)
-                        push!(cphys,block.tags[column]);push!(co,owners_b[column])
-                        cnext+=UInt64(1);push!(ct,cnext);push!(cb,nothing)
-                        elem_b===nothing || push!(ce,elem_b[column])
-                    end
-                else
-                    append!(cnodes,block.nodes[:,column])
+                # A carrier block can span flagged and unflagged faces.
+                # Keep the latter as four-node cells in a separate block.
+                if bound===nothing ? !(owners_b[column] in surfaces) : !haskey(tag_map,bound)
+                    push!(kept,column)
+                    continue
+                end
+                cnext<=typemax(UInt64)-2 || throw(ArgumentError(
+                    "$caller: carrier quad split exhausts UInt64 element labels"))
+                pair,_=_recombine3d_fold_pair(carrier.coords,Tuple(block.nodes[:,column]))
+                # Unbound quads split into two unbound triangles.
+                mapped=bound===nothing ? (nothing,nothing) : tag_map[bound]
+                for (conn,label) in zip(pair,mapped)
+                    append!(cnodes,conn)
                     push!(cphys,block.tags[column]);push!(co,owners_b[column])
-                    push!(ct,tags_b[column]);push!(cb,bound)
+                    cnext+=UInt64(1);push!(ct,cnext);push!(cb,label)
                     elem_b===nothing || push!(ce,elem_b[column])
                 end
             end
             push!(cblocks,ElementBlock(2,reshape(cnodes,3,:),cphys))
             push!(cowners,co);push!(ctags,ct);push!(cbind,cb)
             celem===nothing || push!(celem,ce)
+            if !isempty(kept)
+                push!(cblocks,ElementBlock(3,block.nodes[:,kept],block.tags[kept]))
+                push!(cowners,owners_b[kept]);push!(ctags,tags_b[kept])
+                push!(cbind,bind_b[kept])
+                celem===nothing || push!(celem,elem_b[kept])
+            end
         end
         new_data=cdata===nothing ? nothing :
             Elements._native_mixed_entity_data(cdata.entities;
