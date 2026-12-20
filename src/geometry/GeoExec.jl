@@ -603,6 +603,46 @@ function _geo_control_parse(line::AbstractString)
     return nothing
 end
 
+# Comment-free view of `text[from:end]` for control-header detection: `/* */`
+# and `//` comments (outside quotes) become spaces byte for byte, so indices
+# into the view are indices into `text`. `in_block` carries a block comment
+# still open from the previous line; returns `(view, in_block)`.
+function _geo_header_view(text::AbstractString,from::Int,in_block::Bool)
+    bytes=Vector{UInt8}(codeunits(text))
+    n=length(bytes);k=from;quote_byte=0x00
+    while k<=n
+        b=bytes[k]
+        if in_block
+            if b==UInt8('*') && k<n && bytes[k+1]==UInt8('/')
+                bytes[k]=0x20;bytes[k+1]=0x20;k+=2;in_block=false;continue
+            end
+            bytes[k]=0x20
+        elseif quote_byte!=0x00
+            b==quote_byte && (quote_byte=0x00)
+        elseif b==UInt8('"') || b==UInt8('\'')
+            quote_byte=b
+        elseif b==UInt8('/') && k<n && bytes[k+1]==UInt8('*')
+            bytes[k]=0x20;bytes[k+1]=0x20;k+=2;in_block=true;continue
+        elseif b==UInt8('/') && k<n && bytes[k+1]==UInt8('/')
+            fill!(view(bytes,k:n),0x20)
+            break
+        end
+        k+=1
+    end
+    return String(bytes),in_block
+end
+
+# `_geo_control_statement_open` on a header view, plus `:open` for a header
+# keyword whose bracket has not started yet (`If`, `For i In` at a line end)
+# while more lines follow.
+function _geo_header_control(view::AbstractString,i::Int,last::Int,more::Bool)
+    control=_geo_control_statement_open(view,i,last)
+    control===nothing && more && match(
+        r"^(?:If|ElseIf|For(?:\s+[A-Za-z_][A-Za-z0-9_]*(?:\s+In)?)?)\s*$",
+        SubString(view,i,last))!==nothing && return :open
+    return control
+end
+
 # Brace-aware statement split so BooleanDifference `{ Volume{1}; Delete; }{...};`
 # is one statement. Quoted strings and line/block comments are respected.
 # Control constructs (If/ElseIf/Else/EndIf, For/EndFor, While/EndWhile) carry no
@@ -700,18 +740,32 @@ function _geo_exec_statements(stream::Base.IO;eof_errors=nothing)
         while i<=last
             if !block_comment && quote_char=='\0' && !buf_has_content
                 control=_geo_control_statement_open(raw,i,last)
-                # The flex scanner has no line structure: an `If (a &&` header
-                # continues on the following lines (tutorials/t18.geo).
-                while control===:open && li<length(lines)
-                    li+=1;cur_line+=1
-                    next=lines[li]
-                    cur_lf=endswith(next,"\n") && !endswith(next,"\r\n")
-                    endswith(next,"\n") && (next=chop(next))
-                    endswith(next,"\r") && (next=chop(next))
-                    push!(line_lfs,cur_lf)
-                    raw=string(raw," ",_geo_strip_line_comment(next))
-                    last=lastindex(raw)
-                    control=_geo_control_statement_open(raw,i,last)
+                if control===:open || (control!==nothing && occursin('/',control[1])) ||
+                   (control===nothing && li<length(lines) &&
+                    match(r"^(?:If|ElseIf|For)\b",SubString(raw,i,last))!==nothing)
+                    # The flex scanner drops comments and has no line
+                    # structure: `If (a &&` continues on the following lines
+                    # (tutorials/t18.geo), `If (x /* c */)` and `For i In
+                    # {1:3 // c` read without their comments, and `For i In`
+                    # or `If` may take their bracket from a later line. Decide
+                    # on a comment-free view of the same byte length; `raw`
+                    # keeps the text the scan resumes in after the header.
+                    header_view,header_block=_geo_header_view(raw,i,false)
+                    control=_geo_header_control(header_view,i,last,li<length(lines))
+                    while control===:open && li<length(lines)
+                        li+=1;cur_line+=1
+                        next=lines[li]
+                        cur_lf=endswith(next,"\n") && !endswith(next,"\r\n")
+                        endswith(next,"\n") && (next=chop(next))
+                        endswith(next,"\r") && (next=chop(next))
+                        push!(line_lfs,cur_lf)
+                        next_view,header_block=_geo_header_view(
+                            next,firstindex(next),header_block)
+                        raw=string(raw," ",next)
+                        header_view=string(header_view," ",next_view)
+                        last=lastindex(raw)
+                        control=_geo_header_control(header_view,i,last,li<length(lines))
+                    end
                 end
                 if control===:open
                     # The header is still open at end of file.
