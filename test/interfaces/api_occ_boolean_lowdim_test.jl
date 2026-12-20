@@ -358,12 +358,13 @@ Physical Curve("feed_line", 2) = {100};
     end
 end
 
-@testset "Point and curve fragments refuse B-spline host faces they reach" begin
-    # The hit and piercing tests take analytic faces only: a line through a
-    # B-spline surface came back uncut and unembedded (Gmsh 4.15.2 splits
-    # it and embeds the piercing point), and a line through a cylinder
-    # converted to NURBS was embedded whole in the volume, which then failed
-    # to mesh. Refused now, unchanged; operands clear of the face still work.
+@testset "Point and curve fragments reach B-spline host faces" begin
+    # The hit and piercing tests once took analytic faces only: a line
+    # through a B-spline surface came back uncut and unembedded, and a line
+    # through a cylinder converted to NURBS was embedded whole in the
+    # volume, which then failed to mesh; a stopgap refused both. Gmsh
+    # 4.15.2 splits the lines (in 2 and 3 pieces); operands clear of the
+    # face are left alone.
     function bsurf(occ)
         tags=Int[]
         for j in 0:3, i in 0:3
@@ -378,21 +379,233 @@ end
         s=bsurf(occ)
         l=occ.add_line(occ.add_point(1.5,1.5,-1.0),occ.add_point(1.5,1.5,2.0))
         occ.synchronize()
-        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
-        @test_throws ArgumentError occ.fragment([(2,s)],[(1,l)])
-        @test m.occ_kernel==k0
+        out,mp=occ.fragment([(2,s)],[(1,l)])
+        @test mp==[[(2,1)],[(1,1),(1,2)]]
         far=occ.add_line(occ.add_point(10.0,10.0,-1.0),occ.add_point(10.0,10.0,2.0))
-        out,_=occ.fragment([(2,s)],[(1,far)])
-        @test (1,far) in out && (2,s) in out
+        out,mp=occ.fragment([(2,s)],[(1,far)])
+        @test (1,far) in out && (2,s) in out && mp==[[(2,s)],[(1,far)]]
         A.model.add("converted")
         v=occ.add_cylinder(0,0,0,0,0,2,1.0); occ.convert_to_nurbs([(3,v)])
         l=occ.add_line(occ.add_point(-2,0.3,1.0),occ.add_point(2,0.3,1.0))
         occ.synchronize()
-        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
-        @test_throws ArgumentError occ.fragment([(3,v)],[(1,l)])
-        @test m.occ_kernel==k0
+        out,mp=occ.fragment([(3,v)],[(1,l)])
+        @test mp==[[(3,1)],[(1,4),(1,5),(1,6)]]
     finally
         A.finalize()
+    end
+end
+
+@testset "Point and curve fragments with B-spline and natural host faces" begin
+    # Gmsh 4.15.2 (Python wheel) cuts and embeds on tensor patches as on
+    # analytic faces: the piercing point of a line splits it and is embedded
+    # in the face, whose boundary is renumbered after the pieces; a point on
+    # the patch is embedded, one 1e-3 off it stays free, one on a boundary
+    # edge splits that edge. A face without wires (a BREP natural face) is
+    # bounded by its surface's natural domain.
+    function bsurf(occ;z=(i,j)->0.3*sin(i)*cos(j))
+        ts=Int[]
+        for j in 0:3, i in 0:3
+            push!(ts,occ.add_point(Float64(i),Float64(j),z(i,j)))
+        end
+        return occ.add_bspline_surface(ts,4)
+    end
+    fixture(name)=joinpath(@__DIR__,"..","fixtures",name)
+    # boundary edge lengths of the patch, its sides x=0, y=0, x=3, y=3
+    sides=[3.0,3.029193265,3.001197183,3.028616796]
+    @testset "a line piercing a B-spline surface" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            s=bsurf(occ)
+            l=occ.add_line(occ.add_point(1.5,1.5,-1.0),occ.add_point(1.5,1.5,2.0);
+                           tag=100)
+            occ.synchronize()
+            out,mp=occ.fragment([(2,s)],[(1,l)])
+            occ.synchronize()
+            @test uniq(out)==[(2,1),(1,1),(1,2),(1,3),(1,4),(1,5),(1,6)]
+            @test mp==[[(2,1)],[(1,1),(1,2)]]
+            @test tags(0)==collect(1:23) && tags(1)==collect(1:6)
+            @test bnd(1,1)==[17,18] && bnd(1,2)==[18,19]
+            @test sort(abs.(bnd(2,1)))==[3,4,5,6]
+            @test sort([occ.get_mass(1,t) for t in 3:6])≈sort(sides) rtol=1e-9
+            @test A.mesh.get_embedded(2,1)==[(0,18)]
+            @test A.model.get_value(0,18,Float64[])≈
+                [1.5,1.5,0.0096695833514841567] atol=1e-12
+            @test occ.get_mass(1,1)+occ.get_mass(1,2)≈3.0 rtol=1e-14
+            # the face's parameters at its renumbered corners moved with
+            # them: the piercing vertex took the tag of an old corner
+            @test A.model.reparametrize_on_surface(0,18,Float64[],1)≈
+                [0.5,0.5] atol=1e-12
+            if Base.JLOptions().compile_enabled==1
+                A.option("Mesh.MeshSizeMax",0.3)
+                A.mesh.generate(2)
+                nn=length(A.mesh.get_nodes()[1])
+                ntri=sum(length,A.mesh.get_elements(2)[2])
+                # Gmsh 4.15.2: 176 nodes, 254 triangles
+                if Sys.ARCH===:x86_64
+                    @test (nn,ntri)==(176,254)
+                else
+                    @test abs(nn-176)<=10 && abs(ntri-254)<=20
+                end
+                _,_,enodes=A.mesh.get_elements(2,1)
+                @test only(A.mesh.get_nodes(0,18)[1]) in vcat(enodes...)
+            end
+        finally
+            A.finalize()
+        end
+    end
+    @testset "points on, off and on the boundary of a B-spline surface" begin
+        for (case,uv,dz) in ((:on,(0.4,0.6),0.0),(:off,(0.4,0.6),1e-3),
+                             (:edge,(0.3,0.0),0.0))
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                occ=A.model.occ
+                s=bsurf(occ)
+                occ.synchronize()
+                xyz=A.model.get_value(2,s,collect(uv))
+                p=occ.add_point(xyz[1],xyz[2],xyz[3]+dz;tag=100)
+                occ.synchronize()
+                out,mp=occ.fragment([(2,s)],[(0,p)])
+                occ.synchronize()
+                @test mp==[[(2,1)],[(0,100)]]
+                if case===:on
+                    @test uniq(out)==[(2,1),(1,1),(1,2),(1,3),(1,4),(0,100)]
+                    @test tags(0)==vcat(1:16,100:104)
+                    @test A.mesh.get_embedded(2,1)==[(0,100)]
+                    @test sort([occ.get_mass(1,t) for t in 1:4])≈sort(sides) rtol=1e-9
+                    if Base.JLOptions().compile_enabled==1
+                        A.option("Mesh.MeshSizeMax",0.3)
+                        A.mesh.generate(2)
+                        # Gmsh 4.15.2: 168 nodes, 260 triangles
+                        nn=length(A.mesh.get_nodes()[1])
+                        ntri=sum(length,A.mesh.get_elements(2)[2])
+                        @test Sys.ARCH===:x86_64 ? (nn,ntri)==(168,260) :
+                            abs(nn-168)<=10 && abs(ntri-260)<=20
+                    end
+                elseif case===:off
+                    @test uniq(out)==[(2,1),(0,100)]
+                    @test tags(0)==vcat(1:20,100)
+                    @test isempty(A.mesh.get_embedded(2,1))
+                else
+                    @test uniq(out)==[(2,1),(1,1),(1,2),(1,3),(1,4),(1,5),(0,100)]
+                    @test length(bnd(2,1))==5
+                    halves=[t for t in 1:5 if 100 in bnd(1,t)]
+                    @test sort([occ.get_mass(1,t) for t in halves])≈
+                        [0.9155339041,2.113659361] rtol=1e-9
+                    @test isempty(A.mesh.get_embedded(2,1))
+                end
+            finally
+                A.finalize()
+            end
+        end
+    end
+    @testset "a line through a cylinder converted to NURBS" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_cylinder(0,0,0,0,0,2,1.0;tag=1)
+            occ.convert_to_nurbs([(3,1)])
+            occ.add_point(-2,0.3,1.0;tag=100);occ.add_point(2,0.3,1.0;tag=101)
+            occ.add_line(100,101;tag=100)
+            out,mp=occ.fragment([(3,1)],[(1,100)])
+            occ.synchronize()
+            @test uniq(out)==[(3,1),(2,1),(2,2),(2,3),(1,4),(1,5),(1,6)]
+            @test mp==[[(3,1)],[(1,4),(1,5),(1,6)]]
+            @test bnd(1,4)==[3,4] && bnd(1,5)==[4,5] && bnd(1,6)==[5,6]
+            @test A.mesh.get_embedded(2,1)==[(0,4),(0,5)]
+            @test A.mesh.get_embedded(3,1)==[(1,5)]
+            x=sqrt(1-0.3^2)
+            @test A.model.get_value(0,4,Float64[])≈[-x,0.3,1.0] atol=1e-12
+            @test A.model.get_value(0,5,Float64[])≈[x,0.3,1.0] atol=1e-12
+            @test occ.get_mass(1,5)≈2x rtol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+    @testset "a line through a sphere converted to NURBS" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_sphere(0,0,0,1.0;tag=1)
+            occ.convert_to_nurbs([(3,1)])
+            occ.add_point(-2,0.2,0.1;tag=100);occ.add_point(2,0.2,0.1;tag=101)
+            occ.add_line(100,101;tag=100)
+            out,mp=occ.fragment([(3,1)],[(1,100)])
+            occ.synchronize()
+            @test uniq(out)==[(3,1),(2,1),(1,4),(1,5),(1,6)]
+            @test mp==[[(3,1)],[(1,4),(1,5),(1,6)]]
+            @test A.mesh.get_embedded(2,1)==[(0,4),(0,5)]
+            @test A.mesh.get_embedded(3,1)==[(1,5)]
+            @test occ.get_mass(1,5)≈2*sqrt(1-0.2^2-0.1^2) rtol=1e-9
+        finally
+            A.finalize()
+        end
+    end
+    @testset "a natural plane face is bounded by its domain" begin
+        for (xyz,inside) in (((0.3,0.4,0.0),true),((5.0,0.4,0.0),false),
+                             ((0.5,1.5,0.0),false),((1.0,0.5,0.0),true))
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                occ=A.model.occ
+                occ.import_shapes(fixture("brep_native_natural_plane.brep"))
+                occ.synchronize()
+                s=only(tags(2))
+                p=occ.add_point(xyz...;tag=100)
+                out,mp=occ.fragment([(2,s)],[(0,p)])
+                occ.synchronize()
+                @test uniq(out)==[(2,1),(0,100)] && mp==[[(2,1)],[(0,100)]]
+                @test A.mesh.get_embedded(2,1)==(inside ? [(0,100)] : Tuple{Int,Int}[])
+            finally
+                A.finalize()
+            end
+        end
+        for (x,pierce) in ((0.3,true),(3.3,false))
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                occ=A.model.occ
+                occ.import_shapes(fixture("brep_native_natural_plane.brep"))
+                occ.synchronize()
+                s=only(tags(2))
+                l=occ.add_line(occ.add_point(x,0.4,-1.0;tag=100),
+                               occ.add_point(x,0.4,1.0;tag=101);tag=100)
+                out,mp=occ.fragment([(2,s)],[(1,l)])
+                occ.synchronize()
+                if pierce
+                    @test uniq(out)==[(2,1),(1,1),(1,2)]
+                    @test mp==[[(2,1)],[(1,1),(1,2)]]
+                    @test bnd(1,1)==[1,2] && bnd(1,2)==[2,3]
+                    @test A.mesh.get_embedded(2,1)==[(0,2)]
+                    @test A.model.get_value(0,2,Float64[])≈[0.3,0.4,0.0] atol=1e-14
+                else
+                    @test uniq(out)==[(2,1),(1,100)] && mp==[[(2,1)],[(1,100)]]
+                    @test isempty(A.mesh.get_embedded(2,1))
+                end
+            finally
+                A.finalize()
+            end
+        end
+    end
+    @testset "a curve cutting a B-spline face apart is refused unchanged" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            s=bsurf(occ;z=(i,j)->0.0)
+            l=occ.add_line(occ.add_point(1,-1,0),occ.add_point(1,4,0))
+            occ.synchronize()
+            m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
+            # Gmsh splits the flat patch in two (areas 3 and 6)
+            @test_throws "non-planar" occ.fragment([(2,s)],[(1,l)])
+            @test m.occ_kernel==k0
+        finally
+            A.finalize()
+        end
     end
 end
 

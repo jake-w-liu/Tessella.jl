@@ -150,30 +150,97 @@ _ld_box_overlap(a,b)=a[1]<=b[4] && b[1]<=a[4] && a[2]<=b[5] && b[2]<=a[5] &&
                      a[3]<=b[6] && b[3]<=a[6]
 _ld_in_box(b,q)=b[1]<=q[1]<=b[4] && b[2]<=q[2]<=b[5] && b[3]<=q[3]<=b[6]
 
-function _ld_face_box(sm::GeoModel,f::Int,pad::Float64,caller)
-    kind=get(sm.surface_types,f,:plane)
-    kind in (:plane,:cylinder) || return (-Inf,-Inf,-Inf,Inf,Inf,Inf)
-    lo=(Inf,Inf,Inf);hi=(-Inf,-Inf,-Inf)
-    for l in sm.surfaces[f], sc in sm.loops[l]
-        b=_ld_curve_box(sm,abs(sc),pad,caller)
-        lo=(min(lo[1],b[1]),min(lo[2],b[2]),min(lo[3],b[3]))
-        hi=(max(hi[1],b[4]),max(hi[2],b[5]),max(hi[3],b[6]))
+# Surfaces the hit and piercing tests evaluate: an analytic record through
+# its own inversion, a tensor patch (a B-spline or Bezier surface, a quadric
+# converted to NURBS, a BREP surface of revolution or extrusion) through
+# the patch projection. Every OCC face producer makes one of the two.
+_ld_analytic(g)=g!==nothing && hasproperty(g,:occ) &&
+    !_model_nurbs_surface(g) && g.occ in (:plane,:cylinder,:sphere,:cone,:torus)
+_ld_evaluable(g)=_ld_analytic(g) || _model_nurbs_surface(g)
+
+# Box of host face `f` from its kernel shape, padded: exact for analytic
+# faces (a plane, cylinder or cone face reaches its extrema on its
+# boundary), the control hull of a tensor patch, the natural domain of a
+# face without wires.
+function _ld_face_box(kernel,kid::UInt64,pad::Float64)
+    b=_model_occ_shape_bbox(kernel,kid)
+    return (b[1]-pad,b[2]-pad,b[3]-pad,b[4]+pad,b[5]+pad,b[6]+pad)
+end
+
+# Parameter of the foot of `q` on the surface of record `g`, and the foot.
+function _ld_surface_foot(g,q::NTuple{3,Float64},lc::Float64)
+    if _model_nurbs_surface(g)
+        u,v,p=_model_nurbs_surface_project(g,q)
+        return Float64(u),Float64(v),p
     end
-    return (lo[1],lo[2],lo[3],hi[1],hi[2],hi[3])
+    u,v=_occ_surface_hit_uv(g,q,lc)
+    return u,v,_occ_surface_point(g,u,v)
+end
+
+# The Boolean engine's view of face `f` — its wires with the pcurve of
+# each edge use, as `_brep_extract` builds a solid's faces — for the uv
+# containment test of a trimmed tensor patch.
+function _ld_engine_face(sm::GeoModel,f::Int,caller)
+    sg=sm.surface_geometry[f]
+    edges=NamedTuple[];emap=Dict{Int,Int}()
+    wires=Vector{Tuple{Int,Int,NamedTuple}}[]
+    for l in sm.surfaces[f]
+        wire=Tuple{Int,Int,NamedTuple}[]
+        for sc in sm.loops[l]
+            ctag=abs(sc);sgn=sc>0 ? 1 : -1
+            eidx=get!(emap,ctag) do
+                curve,t0,t1=_brep_edge_curve(sm,ctag)
+                push!(edges,(curve=curve,t0=t0,t1=t1));length(edges)
+            end
+            ent=_brep_occ_face_pc(sm,sg,ctag,f,caller)
+            pc=(sgn<0 && ent.rev!==nothing) ? ent.rev : ent.fwd
+            pc===nothing && throw(ArgumentError(
+                "$caller: Surface[$f] lacks a pcurve for Curve[$ctag]"))
+            push!(wire,(eidx,sgn,pc))
+        end
+        push!(wires,wire)
+    end
+    return edges,(sg=sg,stag=f,orev=1,wires=wires)
+end
+
+# Whether the foot (u,v) of `q` on a face without wires lies in the natural
+# domain of its surface (a BREP natural face), within the tolerance in
+# space. Without stored bounds the face spans its whole surface, as
+# OpenCASCADE's classifier takes a face without wires.
+function _ld_natural_inside(g,u::Float64,v::Float64,q::NTuple{3,Float64},
+                            tol::Float64)
+    hasproperty(g,:natural_bounds) || return true
+    lo,hi=g.natural_bounds
+    uc=clamp(u,lo[1],hi[1]);vc=clamp(v,lo[2],hi[2])
+    (uc==u && vc==v) && return true
+    return _ld_dist(_occ_surface_point(g,uc,vc),q)<=tol
 end
 
 # :in when `q` lies on face `f` inside its trim, :on on its boundary, else
-# :off. Faces whose surface the projector does not take are never hit.
+# :off. Faces whose surface has no evaluator are never hit (operands that
+# can reach one are refused up front).
 function _ld_face_hit(sm::GeoModel,f::Int,q::NTuple{3,Float64},lc::Float64,
                       tol::Float64)
     g=get(sm.surface_geometry,f,nothing)
-    (g===nothing || !hasproperty(g,:occ)) && return :off
-    g.occ in (:plane,:cylinder,:sphere,:cone,:torus) || return :off
-    u,v=_occ_surface_hit_uv(g,q,lc)
-    _ld_dist(q,_occ_surface_point(g,u,v))<=tol || return :off
-    for l in sm.surfaces[f], sc in sm.loops[l]
+    _ld_evaluable(g) || return :off
+    u,v,p=_ld_surface_foot(g,q,lc)
+    _ld_dist(q,p)<=tol || return :off
+    loops=sm.surfaces[f]
+    for l in loops, sc in sm.loops[l]
         first(_dist_curve_project(sm,abs(sc),q,lc,"_ld_face_hit"))<=tol^2 &&
             return :on
+    end
+    isempty(loops) && return _ld_natural_inside(g,u,v,q,tol) ? :in : :off
+    if _model_nurbs_surface(g)
+        # the patch's trimmed domain: even-odd crossings of the face's
+        # pcurve wires, the foot wrapped into the wires' period on a closed
+        # patch (a converted cylinder)
+        edges,face=_ld_engine_face(sm,f,"_ld_face_hit")
+        uper=_brep_uperiod(g);vper=_brep_vperiod(g)
+        uv=(uper>0 || vper>0) ? _brep_wrap_uv((u,v),
+            _brep_face_ubase(edges,face),uper,
+            _brep_face_vbase(edges,face),vper) : (u,v)
+        return _brep_uv_in_face(edges,face,uv,_BREP_TOL) ? :in : :off
     end
     g.occ===:plane && return _ld_plane_inside(sm,f,q) ? :in : :off
     st=_occ_face_state(sm,f,g,(u,v),_OCC_CONFUSION)
@@ -405,8 +472,22 @@ function _ld_face_piercings(sm::GeoModel,c::Int,f::Int,lc::Float64,
                             tol::Float64,caller)
     out=NTuple{3,Float64}[]
     g=get(sm.surface_geometry,f,nothing)
-    (g===nothing || !hasproperty(g,:occ)) && return out
-    g.occ in (:plane,:cylinder,:sphere,:cone,:torus) || return out
+    _ld_evaluable(g) || return out
+    ca,cb=sm.curves[c]
+    if _model_nurbs_surface(g)
+        # sign changes of the signed normal offset from the patch along the
+        # curve, refined as the Boolean engine pierces edges through
+        # tensor faces
+        crv,a,b=_brep_edge_curve(sm,c)
+        for t in _brep_edge_pierce_tensor(g,crv,min(a,b),max(a,b),_BREP_TOL)
+            q=_ld_curve_point(sm,c,t,caller)
+            (_ld_dist(q,sm.points[ca])<=tol || _ld_dist(q,sm.points[cb])<=tol) &&
+                continue
+            _ld_face_hit(sm,f,q,lc,tol)===:in || continue
+            any(x->_ld_dist(x,q)<=tol,out) || push!(out,q)
+        end
+        return out
+    end
     t0,t1=_ld_curve_range(sm,c)
     K=64
     ts=Float64[t0+(t1-t0)*i/K for i in 0:K]
@@ -416,7 +497,6 @@ function _ld_face_piercings(sm::GeoModel,c::Int,f::Int,lc::Float64,
     end
     nrm(w)=sqrt(w[1]^2+w[2]^2+w[3]^2)
     all(w->nrm(w)<=tol,ws) && return out          # the curve lies in it
-    ca,cb=sm.curves[c]
     roots=Float64[]
     for i in 1:K
         wa=ws[i];wb=ws[i+1]
@@ -786,31 +866,23 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
     for e in hostE
         ebox[e]=_ld_curve_box(sm,e,tol,caller)
     end
+    # The hit and piercing tests evaluate analytic faces and tensor patches.
+    # A face of any other record (no OCC producer makes one) has no
+    # evaluator and nothing bounds its surface: an operand next to it could
+    # not be cut or embedded right, so the fragment is refused.
+    if !isempty(loV) || !isempty(curves)
+        for f in hostF
+            _ld_evaluable(get(sm.surface_geometry,f,nothing)) && continue
+            throw(ArgumentError("$caller: fragments of points or curves " *
+                "with a Surface of kind $(get(sm.surface_types,f,:unknown)) " *
+                "are not supported (Surface[$f] has no surface evaluator)"))
+        end
+    end
     fbox=Dict{Int,NTuple{6,Float64}}()
     for f in hostF
-        fbox[f]=_ld_face_box(sm,f,tol,caller)
-    end
-    # The hit and piercing tests take analytic faces only. A point or curve
-    # reaching a B-spline (or other) face was left uncut and unembedded on
-    # it (a line through a cylinder converted to NURBS was embedded whole
-    # in the volume, which then failed to mesh): refuse it instead.
-    for f in hostF
-        g=get(sm.surface_geometry,f,nothing)
-        # (a quadric converted to NURBS keeps its kind but evaluates
-        # through the patch, which the analytic projection does not invert)
-        (g!==nothing && hasproperty(g,:occ) && !hasproperty(g,:patch) &&
-         g.occ in (:plane,:cylinder,:sphere,:cone,:torus)) && continue
-        box=(g!==nothing && hasproperty(g,:patch)) ?
-            _model_occ_controls_box(g.patch.surface.controls) :
-            (-Inf,-Inf,-Inf,Inf,Inf,Inf)
-        box=(box[1]-tol,box[2]-tol,box[3]-tol,box[4]+tol,box[5]+tol,box[6]+tol)
-        (any(p->_ld_in_box(box,sm.points[p]),loV) ||
-         any(c->_ld_box_overlap(_ld_curve_box(sm,c.tag,tol,caller),box),
-             curves)) && throw(ArgumentError(
-            "$caller: fragments of points or curves with a " *
-            "$(g!==nothing && hasproperty(g,:patch) ? "B-spline" :
-               get(sm.surface_types,f,:unknown)) face are not supported " *
-            "yet (Surface[$f])"))
+        kid=get(matmap,(2,f),UInt64(0))
+        fbox[f]=kid==0 ? (-Inf,-Inf,-Inf,Inf,Inf,Inf) :
+            _ld_face_box(kernel,kid,tol)
     end
     touchedF=Set{Int}()          # host faces changed (scratch tags)
     touchedE=Set{Int}()          # host edges changed
@@ -818,6 +890,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
     fpts=Dict{Int,Vector{Int}}()
     vpts=Dict{Int,Vector{Int}}()
     lomerge=Dict{Int,Int}()      # later operand vertex -> earlier one
+    hostmerge=Dict{Int,Int}()    # host vertex -> the operand vertex taking it
     # 1. the operands' vertices against the hosts
     for p in loV
         q=sm.points[p]
@@ -834,6 +907,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
         if h!=0
             # the operand's vertex is that vertex: the host edges take it
             sm.points[p]=sm.points[h]
+            hostmerge[h]=p
             for e in hostE
                 a,b=sm.curves[e]
                 (a==h || b==h) || continue
@@ -1359,6 +1433,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
     end
     fresh_ids=Set{UInt64}(id for (_,_,id) in pub.planned
                           if !haskey(kernel.shapes,id))
+    _ld_restamp_vertex_uv!(pub,hostmerge)
     # 10. kernel: unbind, then bind the staged shapes
     for id in unbind
         _model_occ_unbind!(kernel,id,true)
@@ -1454,6 +1529,47 @@ end
 
 ebox_get(ebox,sm,e,tol,caller)=get!(()->_ld_curve_box(sm,e,tol,caller),ebox,e)
 
+# A tensor face's record keeps the parameters of its corner vertices
+# (`vertex_uv`) by vertex tag. A face published afresh has its vertices
+# renumbered: the parameters move to their new tags (a host vertex taken
+# by an operand vertex hands them over), and the vertices it no longer has
+# lose theirs. Kept stale, a new vertex reusing an old corner's tag read
+# that corner's parameters (`reparametrize_on_surface` of the piercing
+# vertex of a line through a B-spline surface returned (0,1), and the
+# surface mesher found the vertex off the face).
+function _ld_restamp_vertex_uv!(pub::_ModelOCCBooleanPub,
+                                hostmerge::Dict{Int,Int})
+    sm=pub.sm;kernel=pub.kernel
+    tagof=Dict{UInt64,Int}()
+    for (dim,ktag,id) in pub.planned
+        dim==0 && (tagof[id]=ktag)
+    end
+    for ((d,s),id) in pub.ids
+        (d==2 && haskey(pub.staged,id) && !haskey(kernel.shapes,id)) || continue
+        sh=pub.staged[id];g=sh.geometry.geometry
+        hasproperty(g,:vertex_uv) || continue
+        verts=Set{Int}()
+        for l in get(sm.surfaces,s,Int[]), sc in sm.loops[l]
+            a,b=sm.curves[abs(sc)];push!(verts,a);push!(verts,b)
+        end
+        vuv=empty(g.vertex_uv)
+        for (p,uv) in g.vertex_uv
+            q=get(hostmerge,p,p)
+            q in verts || continue
+            vid=get(pub.ids,(0,q),UInt64(0))
+            t=get(tagof,vid,0)
+            if t==0
+                entry=get(kernel.shape_tags,vid,nothing)
+                entry===nothing || (t=entry[2])
+            end
+            t==0 || (vuv[t]=uv)
+        end
+        pub.staged[id]=_ModelOCCShape(2,merge(sh.geometry,
+            (geometry=merge(g,(vertex_uv=vuv,)),)),sh.children)
+    end
+    return nothing
+end
+
 # Stage the edges of face `f` in the order a fresh binding numbers them, as
 # Gmsh 4.15.2 shows it: `:rev` (a solid's face, a piece of a split face) the
 # first edge then the rest backwards, `:zigzag` (a free face) the first, the
@@ -1514,8 +1630,49 @@ end
 
 function _ld_face!(pub::_ModelOCCBooleanPub,f::Int,group::Dict{Int,Vector{Int}},
                    mode::Symbol,caller)
+    isempty(pub.sm.surfaces[f]) && return _ld_natural_face!(pub,f,caller)
     _ld_prestage_face_edges!(pub,f,group,mode,caller)
     return _model_occ_boolean_face!(pub,f,caller;stored_rev=mode===:rev)
+end
+
+# A face without wires (a BREP natural face) staged with its record and its
+# internal vertices and edges. `_model_occ_boolean_face!` orients a plane
+# record by its outer wire, which such a face does not have.
+function _ld_natural_face!(pub::_ModelOCCBooleanPub,f::Int,caller)
+    key=(2,f)
+    haskey(pub.ids,key) && return pub.ids[key]
+    desired=get(pub.desired,key,0)
+    kid=desired<=0 ? _model_occ_boolean_reuse(pub,2,f) : UInt64(0)
+    if kid!=0
+        t=_model_occ_boolean_alias(pub,2,f)
+        _model_occ_boolean_keep!(pub,2,t,kid)
+        pub.ids[key]=kid;pub.ktags[key]=t
+        return kid
+    end
+    internal=UInt64[]
+    for (d,e) in get(pub.sm.embeds,key,())
+        d==0 && push!(internal,_model_occ_boolean_vertex!(pub,e,caller))
+        d==1 && push!(internal,_model_occ_boolean_edge!(pub,e,caller))
+    end
+    g=pub.sm.surface_geometry[f]
+    if haskey(g,:pcurves)
+        # the traces of its internal edges, keyed by their kernel tags
+        pcs=Dict{Int,NamedTuple}()
+        for (ct,pc) in g.pcurves
+            _model_occ_boolean_edge!(pub,ct,caller)
+            pcs[pub.ktags[(1,ct)]]=_model_occ_boolean_shift_pc(pub,ct,
+                _model_occ_boolean_pc_entry(pc))
+        end
+        g=merge(g,(pcurves=pcs,))
+    end
+    record=(kind=get(pub.sm.surface_types,f,:plane),geometry=g)
+    isempty(internal) || (record=merge(record,(internal=internal,)))
+    id=_model_occ_boolean_id!(pub)
+    tag=desired<=0 ? _model_occ_boolean_tag!(pub,2) : desired
+    pub.staged[id]=_ModelOCCShape(2,record,UInt64[])
+    push!(pub.planned,(2,tag,id))
+    pub.ids[key]=id;pub.ktags[key]=tag
+    return id
 end
 
 # A host solid published afresh at its own tag: its shells with the stored
