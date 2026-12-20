@@ -1270,9 +1270,7 @@ function write_msh(path, m::MixedMesh; version=4.1, binary=false,
                                  preserve_numbering=preserve_numbering)
         return path
     end
-    parent=dirname(path); isempty(parent) && (parent=".")
-    isdir(parent) || throw(ArgumentError(
-        "write_msh: output directory does not exist: $parent"))
+    target,parent=_foreign_target(path,"write_msh")
     tmp,tmpio=mktemp(parent;cleanup=false)
     close(tmpio)
     try
@@ -1282,7 +1280,9 @@ function write_msh(path, m::MixedMesh; version=4.1, binary=false,
         bytes=read(tmp)
         out=_msh2_transform(bytes;binary=binary,entities=entities,
                             parametric=records)
-        write(path,out)
+        # Replace the destination only with the complete spliced file.
+        write(tmp,out)
+        Base.rename(tmp,target)
     finally
         isfile(tmp) && rm(tmp;force=true)
     end
@@ -1570,9 +1570,12 @@ function _msh_rewrite_save_options(path;version,binary,
     end
     out=_msh2_transform(bytes;binary=binary,entities=entities,
                         parametric=records)
-    tmp=path*".rewrite.tmp"
-    write(tmp,out)
-    mv(tmp,path;force=true)
+    # A private sibling, removed on failure, so no existing file is touched
+    # before the complete rewrite replaces `path`.
+    mktemp(dirname(abspath(path))) do tmp,io
+        write(io,out);close(io)
+        Base.rename(tmp,path)
+    end
     return nothing
 end
 
