@@ -85,14 +85,26 @@ function _model_nurbs_projection_grid_matches(grid::_ModelNURBSProjectionGrid,su
         (grid.weights===surface.weights || grid.weights==surface.weights)
 end
 
-function _model_nurbs_projection_build_grid(cache)
-    surface=cache.patch.surface
-    lower=[surface.knots_u[surface.degree_u+1],surface.knots_v[surface.degree_v+1]]
-    upper=[surface.knots_u[end-surface.degree_u],surface.knots_v[end-surface.degree_v]]
+# The projector's search box: `box` (the face's uv bounds, the knot domain
+# when omitted) padded in each direction by max(|width|·1e-8, 1e-12), as
+# `OCCFace::_setup` pads its projector so that boundary points converge.
+function _model_nurbs_projection_box(surface,box=nothing)
+    lower=box===nothing ?
+        [surface.knots_u[surface.degree_u+1],surface.knots_v[surface.degree_v+1]] :
+        Float64[box[1][1],box[1][2]]
+    upper=box===nothing ?
+        [surface.knots_u[end-surface.degree_u],surface.knots_v[end-surface.degree_v]] :
+        Float64[box[2][1],box[2][2]]
     for i in 1:2
         allowance=max(abs(upper[i]-lower[i])*1e-8,1e-12)
         lower[i]-=allowance;upper[i]+=allowance
     end
+    return lower,upper
+end
+
+function _model_nurbs_projection_build_grid(cache,box=nothing)
+    surface=cache.patch.surface
+    lower,upper=_model_nurbs_projection_box(surface,box)
     us=_model_nurbs_projection_knot_axis(surface.knots_u,surface.degree_u,lower[1],upper[1],44)
     vs=_model_nurbs_projection_knot_axis(surface.knots_v,surface.degree_v,lower[2],upper[2],44)
     points=Matrix{NTuple{3,Float64}}(undef,length(us),length(vs))
@@ -109,6 +121,34 @@ function _model_nurbs_projection_grid(cache)
     grid!==nothing && _model_nurbs_projection_grid_matches(grid,surface) && return grid
     grid=_model_nurbs_projection_build_grid(cache)
     _MODEL_NURBS_PROJECTION_GRIDS[surface.controls]=grid
+    return grid
+end
+
+# Grids of trimmed faces, over each face's box: a patch can carry several
+# faces, so it keeps the last few boxes it was projected in.
+const _MODEL_NURBS_PROJECTION_BOX_GRIDS=
+    WeakKeyDict{Matrix{NTuple{3,Float64}},Vector{_ModelNURBSProjectionGrid}}()
+const _MODEL_NURBS_PROJECTION_BOX_LOCK=ReentrantLock()
+const _MODEL_NURBS_PROJECTION_BOX_GRID_LIMIT=8
+
+function _model_nurbs_projection_grid(cache,box)
+    surface=cache.patch.surface
+    lower,upper=_model_nurbs_projection_box(surface,box)
+    hit=lock(_MODEL_NURBS_PROJECTION_BOX_LOCK) do
+        for grid in get(_MODEL_NURBS_PROJECTION_BOX_GRIDS,surface.controls,())
+            grid.lower==lower && grid.upper==upper &&
+                _model_nurbs_projection_grid_matches(grid,surface) && return grid
+        end
+        return nothing
+    end
+    hit===nothing || return hit
+    grid=_model_nurbs_projection_build_grid(cache,box)
+    lock(_MODEL_NURBS_PROJECTION_BOX_LOCK) do
+        grids=get!(()->_ModelNURBSProjectionGrid[],_MODEL_NURBS_PROJECTION_BOX_GRIDS,
+                   surface.controls)
+        length(grids)>=_MODEL_NURBS_PROJECTION_BOX_GRID_LIMIT && popfirst!(grids)
+        push!(grids,grid)
+    end
     return grid
 end
 
@@ -211,9 +251,12 @@ function _model_nurbs_projection_seeds(cache,grid::_ModelNURBSProjectionGrid,tar
     return starts
 end
 
-function _model_nurbs_projection_cached(patch,target)
+# The closest point of the patch to `target` within the parameter box
+# `lower`-`upper` (a trimmed face's bounds), or within the knot domain.
+function _model_nurbs_projection_cached(patch,target,lower=nothing,upper=nothing)
     cache=_ModelNURBSProjectionCache(patch)
-    grid=_model_nurbs_projection_grid(cache)
+    grid=lower===nothing ? _model_nurbs_projection_grid(cache) :
+        _model_nurbs_projection_grid(cache,(lower,upper))
     lower,upper=grid.lower,grid.upper
     starts=_model_nurbs_projection_seeds(cache,grid,target)
     function_value=_ModelNURBSProjectionFunction(cache,target)

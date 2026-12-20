@@ -1439,11 +1439,12 @@ function _trim_uv_periods(face_g)
 end
 
 # Parameter-domain limits used to detect off-domain trim projections:
-# tensor patches are defined only over their knot domain; bounded OCC
-# faces carry `uvb`. Returns `(lo,hi)` or `nothing` when unknown.
+# tensor patches are defined only over their knot domain (a trimmed base
+# face's own box is not that limit); bounded OCC faces carry `uvb`.
+# Returns `(lo,hi)` or `nothing` when unknown.
 function _trim_domain_bounds(face_g)
     face_g.occ in (:tensor_bspline,:tensor_bezier) &&
-        return _model_nurbs_surface_bounds(face_g)
+        return _model_nurbs_patch_bounds(face_g)
     return get(face_g,:uvb,nothing)
 end
 
@@ -1747,6 +1748,10 @@ const _TRIM_UV_PLANE=(center=(0.0,0.0,0.0),X=(1.0,0.0,0.0),Y=(0.0,1.0,0.0))
 function _trim_on_surface!(m,allocated,wids,base,wire_3d,caller)
     kernel=m.occ_kernel
     g=base.geometry
+    # The wire bounds a face of the base's surface (`BRep_Tool::Surface`):
+    # a trimmed tensor base projects onto its whole patch, not into its box.
+    tensor=g.occ in (:tensor_bspline,:tensor_bezier)
+    tensor && (g=Base.structdiff(g,(uvb=nothing,)))
     pc=Dict{Int,NamedTuple}()
     vuv=Dict{Int,NTuple{2,Float64}}()
     displaced=Set{UInt64}()
@@ -1765,10 +1770,13 @@ function _trim_on_surface!(m,allocated,wids,base,wire_3d,caller)
         else
             pc[etag]=(fwd=_trim_project_pcurve(m,kernel,g,eid,caller;displaced),rev=nothing)
         end
-        if g.occ===:plane
-            lo,hi=_occ_pcurve_fillbndbox(pc[etag].fwd,eg.t0,eg.t1)
-            umin=min(umin,lo[1]); vmin=min(vmin,lo[2])
-            umax=max(umax,hi[1]); vmax=max(vmax,hi[2])
+        if g.occ===:plane || tensor
+            for pcurve in (pc[etag].fwd,pc[etag].rev)
+                pcurve===nothing && continue
+                lo,hi=_occ_pcurve_fillbndbox(pcurve,eg.t0,eg.t1)
+                umin=min(umin,lo[1]); vmin=min(vmin,lo[2])
+                umax=max(umax,hi[1]); vmax=max(vmax,hi[2])
+            end
         end
         for vid in edge.children
             vtag=_model_occ_shape_tag(kernel,vid,caller)
@@ -1781,7 +1789,10 @@ function _trim_on_surface!(m,allocated,wids,base,wire_3d,caller)
         end
     end
     geometry=merge(g,(pcurves=pc,vertex_uv=vuv,trimmed=true))
-    if g.occ===:plane
+    # `ShapeAnalysis::GetFaceUVBounds`, the box of the pcurves: a plane's
+    # sampling domain, and a tensor face's parametrization bounds and the
+    # box its projector searches (`OCCFace::_setup`).
+    if g.occ===:plane || tensor
         geometry=merge(geometry,(uvb=([umin,vmin],[umax,vmax]),))
     end
     face=_ModelOCCShape(2,merge(base,(geometry=geometry,)),wids)
