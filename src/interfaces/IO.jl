@@ -960,7 +960,7 @@ function write_msh(path, mesh; version=2.2,
             _write_msh_v4(io, mesh, names, gmsh_compatible)
         end
         flush(io); close(io)
-        mv(tmp,target;force=true)
+        Base.rename(tmp,target)
     end
     return path
 end
@@ -13648,7 +13648,7 @@ function write_unv(path,input_mesh)
         end
         println(io,"    -1")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -13733,7 +13733,7 @@ function write_mesh(path,input_mesh)
         end
         println(io," End")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -13852,7 +13852,7 @@ function write_meshb(path,input_mesh;version::Integer=0)
         end
         write(io,_MEDITB_END);write_pos(0)
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -14036,7 +14036,7 @@ function write_stl(path,input_mesh;binary=false)
         end
         binary || println(io,"endsolid tessella")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -14517,7 +14517,7 @@ function write_su2(path,input_mesh)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -15057,7 +15057,7 @@ function write_bdf(path,input_mesh)
         end
         println(io,"ENDDATA")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -15656,7 +15656,7 @@ function write_inp(path,input_mesh)
             _inp_write_id_list(io,[Int64(labels[row]) for row in sort!(collect(nodes))])
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -16184,7 +16184,7 @@ function write_neu(path,input_mesh)
             println(io,"ENDOFSECTION")
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -16586,7 +16586,7 @@ function write_mail(path,input_mesh)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -16916,7 +16916,7 @@ function write_ir3(path,input_mesh;element_tag_type::Integer=1)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -17401,7 +17401,7 @@ function write_diff(path,input_mesh;scaling_factor::Real=1.0)
         end
         print(io,"\n")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -17844,7 +17844,7 @@ function write_vtk(path,input_mesh;title::AbstractString="Tessella mesh")
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -18757,7 +18757,7 @@ function write_off(path,input_mesh;scaling_factor::Real=1.0)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -18794,7 +18794,7 @@ function write_obj(path,input_mesh;scaling_factor::Real=1.0)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -18834,7 +18834,7 @@ function write_ply2(path,input_mesh)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -19320,7 +19320,7 @@ function write_dat(path,input_mesh;save_groups_of_nodes::Bool=true,
         _write_tochnog_groups(io,m,labels;nodes=save_groups_of_nodes)
         println(io,"( +------------+---------Physical Groups Section----------+------------+")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -19425,7 +19425,7 @@ function write_m(path,input_mesh;scaling_factor::Real=1.0,model_name::AbstractSt
             println(io,"];")
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -19506,7 +19506,7 @@ function write_wrl(path,input_mesh;scaling_factor::Real=1.0)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -19658,7 +19658,7 @@ function write_key(path,input_mesh;scaling_factor::Real=1.0)
         end
         println(io,"*END")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -19776,7 +19776,7 @@ function write_rad(path,input_mesh;scaling_factor::Real=1.0)
         end
         println(io,"/END")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -19887,7 +19887,7 @@ function write_x3d(path,input_mesh;scaling_factor::Real=1.0,surfaces::Bool=true,
         println(io,"  </Scene>")
         println(io,"</X3D>")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     # Companion html launcher (upstream always writes it next to the x3d).
     open(htmlname,"w") do io
