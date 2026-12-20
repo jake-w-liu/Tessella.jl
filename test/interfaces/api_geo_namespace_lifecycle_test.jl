@@ -292,4 +292,91 @@ const _DISK_MSH="""
         @test counts[(0,1)][3]==[1.0,0.0,0.0]
     end
 end
+
+# Gmsh 4.15.2 mesh of a unit square whose points 1 to 4 sit at (1,0), (1,1),
+# (0,1) and (0,0): the same tags as the model, rotated by one corner.
+const _ROTATED_SQUARE_MSH="""
+    \$MeshFormat
+    4.1 0 8
+    \$EndMeshFormat
+    \$Entities
+    4 4 1 0
+    1 1 0 0 0
+    2 1 1 0 0
+    3 0 1 0 0
+    4 0 0 0 0
+    1 1 0 0 1 1 0 0 2 1 -2
+    2 0 1 0 1 1 0 0 2 2 -3
+    3 0 0 0 0 1 0 0 2 3 -4
+    4 0 0 0 1 0 0 0 2 4 -1
+    1 0 0 0 1 1 0 0 4 1 2 3 4
+    \$EndEntities
+    \$Nodes
+    9 5 1 5
+    0 1 0 1
+    1
+    1 0 0
+    0 2 0 1
+    2
+    1 1 0
+    0 3 0 1
+    3
+    0 1 0
+    0 4 0 1
+    4
+    0 0 0
+    1 1 0 0
+    1 2 0 0
+    1 3 0 0
+    1 4 0 0
+    2 1 0 1
+    5
+    0.5 0.5 0
+    \$EndNodes
+    \$Elements
+    9 12 1 12
+    0 1 15 1
+    1 1
+    0 2 15 1
+    2 2
+    0 3 15 1
+    3 3
+    0 4 15 1
+    4 4
+    1 1 1 1
+    5 1 2
+    1 2 1 1
+    6 2 3
+    1 3 1 1
+    7 3 4
+    1 4 1 1
+    8 4 1
+    2 1 2 4
+    9 1 2 5
+    10 4 1 5
+    11 2 3 5
+    12 3 4 5
+    \$EndElements
+    """
+
+# OpenFile tests `Geometry.MatchGeomAndMesh` before reading by tag (Gmsh
+# 4.15.2: Point 1 at the origin receives the node at the origin; moved by
+# 10 along x the square matches no point and keeps no mesh).
+@testset "MatchGeomAndMesh pairs entities by geometry, not by tag" begin
+    square(x)="""
+        Point(1)={$x,0,0}; Point(2)={$(x+1),0,0}; Point(3)={$(x+1),1,0}; Point(4)={$x,1,0};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Geometry.MatchGeomAndMesh=1;
+        Merge "square.msh";
+        """
+    mktempdir() do directory
+        files=("square.msh"=>_ROTATED_SQUARE_MSH,)
+        counts=_matched_counts(directory,square(0),files)
+        @test [counts[(0,t)][3] for t in 1:4]==[[0.,0.,0.],[1.,0.,0.],[1.,1.,0.],[0.,1.,0.]]
+        @test counts[(2,1)][2]==4
+        counts=_matched_counts(directory,square(10),files)
+        @test all(value->value[1]==0 && value[2]==0,values(counts))
+    end
+end
 end
