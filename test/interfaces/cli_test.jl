@@ -332,7 +332,8 @@ Physical Volume("domain", 72) = {1};
         @test embedded_volume.blocks[i].nodes[:,j]==[a,b]
         @test c ∉ embedded_volume.blocks[i].nodes
         sheet=only(block.nodes for block in embedded_volume.blocks if block.msh==2)
-        tets=only(block.nodes for block in embedded_volume.blocks if block.msh==4)
+        tet_block=only(findall(block->block.msh==4,embedded_volume.blocks))
+        tets=embedded_volume.blocks[tet_block].nodes
         for endpoint in (a,b)
             @test count(face->endpoint in face && c in face,eachcol(sheet))==2
             @test any(cell->endpoint in cell && c in cell,eachcol(tets))
@@ -344,8 +345,18 @@ Physical Volume("domain", 72) = {1};
             (Tuple(coords[:,n]) for n in cell)...) for cell in eachcol(tets)]
         @test all(>(0.0),volumes)
         @test sum(volumes)≈1.0 atol=1e-13
+        # Gmsh 4.15.2 relocates these interior nodes after Delaunay insertion.
+        # Skipping the pass kept the same cell counts but changed the
+        # coordinates and which tetrahedra received the final element tags.
+        for (tag,xyz) in ((296,[0.7823696060028089,0.5373626241914842,0.2421688666285861]),
+                          (302,[0.8070882243682,0.28814297008247436,0.20920247194433814]))
+            row=only(findall(==(tag),sheet_data.external_node_tags))
+            @test coords[:,row]≈xyz atol=1e-13
+        end
+        column=only(findall(==(951),sheet_data.external_element_tags[tet_block]))
+        @test sheet_data.external_node_tags[tets[:,column]]==[307,128,130,291]
         @test mixed_crc(embedded_volume).sha==
-              "4db92600c0c24d98bd4a2ea8c6efa973eeb03429c5c499ecc52421398abab6a9"
+              "73cebbbc62d09a720dc8e0436fc2c2b8533a659c6b3843c4d2ba8db50339fc8f"
 
         explicit_shell_input=joinpath(directory,"explicit-shell.geo")
         explicit_shell_output=joinpath(directory,"explicit-shell.msh")
