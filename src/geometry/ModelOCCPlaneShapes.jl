@@ -400,9 +400,12 @@ function _model_occ_add_rectangle!(m::GeoModel,x,y,z,dx,dy;
     (w!=0.0 && h!=0.0) || throw(ArgumentError(
         "$caller: Rectangle with zero width or height"))
     rr=_finite_scalar(rounded_radius,caller,"roundedRadius")
-    x1=w>0.0 ? ox : ox+w; x2=w>0.0 ? ox+w : ox
-    y1=h>0.0 ? oy : oy+h; y2=h>0.0 ? oy+h : oy
     rounded=rr>0.0
+    # `makeRectangle` sorts the corners only for the rounded outline. The
+    # sharp one starts at (x,y) and runs through (x+dx,y), so a negative dx
+    # or dy (not both) winds it clockwise and the face normal is -z.
+    x1=!rounded || w>0.0 ? ox : ox+w; x2=!rounded || w>0.0 ? ox+w : ox
+    y1=!rounded || h>0.0 ? oy : oy+h; y2=!rounded || h>0.0 ? oy+h : oy
     n_edges=rounded ? 8 : 4
     kernel.maxima[3]<=typemax(Int32)-n_edges || throw(ArgumentError(
         "$caller: OCC vertex tag allocation exceeds Int32"))
