@@ -1670,6 +1670,87 @@ curves/points as edges/points, and CSG primitives (150/156/158/160) as
 primitive volumes. `highest_dim_only` keeps only the top-dimensional
 products, matching OCC's `importShapes` contract.
 """
+# The Global section's parameters (columns 1-72 of the `G` lines), with
+# Hollerith strings (`nH...`) read verbatim; `nothing` for an empty one.
+function _occ_iges_global_params(source::AbstractString)
+    text=IOBuffer()
+    for line in eachline(IOBuffer(source))
+        line=rstrip(line,'\r')
+        if length(line)>=73 && line[73]=='G'
+            print(text,line[1:72])
+        else
+            # a short record still ends in its section letter and an
+            # eight-column sequence field
+            short=match(r"^(.{0,72})G[ 0-9]{7}$",line)
+            short===nothing || print(text,short.captures[1])
+        end
+    end
+    g=String(take!(text))
+    delim=',';record=';'
+    if startswith(g,"1H") && length(g)>=3
+        delim=g[3]; g=g[4:end]
+        startswith(g,string(delim)) && (g=g[2:end])
+    elseif startswith(g,",")
+        g=g[2:end]
+    end
+    if startswith(g,"1H") && length(g)>=3
+        record=g[3]; g=g[4:end]
+    end
+    params=Union{Nothing,String}[string(delim),string(record)]
+    i=firstindex(g)
+    startswith(g,string(delim)) && (i=nextind(g,i))
+    while i<=lastindex(g)
+        j=i
+        while j<=lastindex(g) && isspace(g[j]); j=nextind(g,j); end
+        k=j
+        while k<=lastindex(g) && isdigit(g[k]); k=nextind(g,k); end
+        if k>j && k<=lastindex(g) && g[k]=='H'
+            n=parse(Int,g[j:prevind(g,k)])
+            start=nextind(g,k)
+            stop=min(lastindex(g),start+n-1)
+            push!(params,start<=lastindex(g) ? g[start:stop] : "")
+            i=nextind(g,stop)
+            while i<=lastindex(g) && g[i]!=delim && g[i]!=record
+                i=nextind(g,i)
+            end
+        else
+            k=j
+            while k<=lastindex(g) && g[k]!=delim && g[k]!=record
+                k=nextind(g,k)
+            end
+            token=strip(g[j:prevind(g,k)])
+            push!(params,isempty(token) ? nothing : String(token))
+            i=k
+        end
+        i>lastindex(g) && break
+        g[i]==record && break
+        i=nextind(g,i)
+    end
+    return params
+end
+
+const _OCC_IGES_UNIT_MM=Dict(1=>25.4,2=>1.0,4=>304.8,5=>1609344.0,6=>1000.0,
+    7=>1.0e6,8=>0.0254,9=>0.001,10=>10.0,11=>2.54e-5)
+const _OCC_IGES_UNIT_NAMES=Dict("IN"=>1,"INCH"=>1,"MM"=>2,"FT"=>4,"MI"=>5,
+    "M"=>6,"KM"=>7,"MIL"=>8,"UM"=>9,"CM"=>10,"UIN"=>11)
+
+# Millimetres per model unit from Global parameters 14 (units flag) and 15
+# (units name), as OpenCASCADE's IGES reader converts them (Gmsh 4.15.2):
+# a flag other than 3 decides alone; otherwise the name does, an unknown
+# name reading as millimetres and a missing one as the inch default.
+function _occ_iges_length_factor(source::AbstractString)
+    params=_occ_iges_global_params(source)
+    flag=length(params)>=14 ? params[14] : nothing
+    code=flag===nothing ? nothing : tryparse(Float64,flag)
+    if code!==nothing && isinteger(code) && haskey(_OCC_IGES_UNIT_MM,Int(code))
+        return _OCC_IGES_UNIT_MM[Int(code)]
+    end
+    name=length(params)>=15 ? params[15] : nothing
+    (name===nothing || isempty(strip(name))) && return 25.4
+    unit=get(_OCC_IGES_UNIT_NAMES,uppercase(strip(name)),nothing)
+    return unit===nothing ? 1.0 : _OCC_IGES_UNIT_MM[unit]
+end
+
 function _model_occ_import_iges(m::GeoModel,path;highest_dim_only=true,
                                 caller="OCC.importShapes")
     isfile(path) || throw(ArgumentError("$caller: missing file $path"))
@@ -1680,6 +1761,11 @@ function _model_occ_import_iges(m::GeoModel,path;highest_dim_only=true,
         "$caller: $path has no IGES directory entries"))
     ctx=_OCCIgesCtx(types,params,bad,transforms,frame_context.forms,
         caller)
+    # Lengths convert from the file's unit to millimetres after the
+    # transfer (an inch box measured 1 instead of 25.4).
+    factor=_occ_iges_length_factor(source)
+    kernel=m.occ_kernel
+    before=Set{UInt64}(keys(kernel.shapes))
     out=Tuple{Int,Int,Int}[]   # (root de, dim, tag)
     des=sort!(collect(keys(types)))
     for de in des
@@ -1740,6 +1826,16 @@ function _model_occ_import_iges(m::GeoModel,path;highest_dim_only=true,
     isempty(out) && throw(ArgumentError(
         "$caller: no supported IGES geometry in $path (saw entity " *
         "types $(sort!(unique(collect(values(types))))))"))
+    if factor!=1.0
+        t=_affine_dilation((0.0,0.0,0.0),(factor,factor,factor),caller)
+        for id in collect(keys(kernel.shapes))
+            id in before && continue
+            shape=kernel.shapes[id]
+            kernel.shapes[id]=_ModelOCCShape(shape.dimension,
+                _model_occ_transform_geometry(m,shape,t,caller,"IGES shape"),
+                shape.children)
+        end
+    end
     result=Tuple{Int,Int}[(dim,tag) for (_,dim,tag) in
                           sort!(out;by=r->r[1])]
     if highest_dim_only
