@@ -642,6 +642,45 @@ MARKER_ELEMS= 1
             _SU2_BDF_API.finalize()
         end
     end
+
+    @testset "SU2 prisms use the VTK wedge order Gmsh 4.15.2 writes" begin
+        # Gmsh writes SU2 cells through getVertexVTK, which lists a prism's
+        # triangles reversed (0,2,1,3,5,4). Reading must undo it.
+        prism = Float64[0 1 0 0 1 0; 0 0 1 0 0 1; 0 0 0 1 1 1]
+        mktempdir() do dir
+            deck = joinpath(dir, "prism.su2")
+            Base.write(deck, "NDIME= 3\nNELEM= 1\n13 0 2 1 3 5 4 0\nNPOIN= 6\n" *
+                join(["$(prism[1,i]) $(prism[2,i]) $(prism[3,i]) $(i-1)" for i in 1:6], "\n") *
+                "\nNMARK= 0\n")
+            f = read_su2(deck)
+            block = only(f.mesh.blocks)
+            @test block.msh == 6
+            @test f.mesh.coords[:, block.nodes[:, 1]] == prism
+            out = joinpath(dir, "out.su2")
+            write_su2(out, MixedMesh(prism,
+                [ElementBlock(6, reshape(Int32[1:6;], 6, 1), Int32[0])]))
+            @test "13 0 2 1 3 5 4 0" in readlines(out)
+            # API.write (Gmsh's writer) then API.open keeps the prism.
+            _SU2_BDF_API.initialize()
+            try
+                _SU2_BDF_API.option("General.Terminal", 0)
+                _SU2_BDF_API.model.add("prism")
+                _SU2_BDF_API.model.add_discrete_entity(3, 1)
+                _SU2_BDF_API.mesh.add_nodes(3, 1, collect(1:6), vec(prism))
+                _SU2_BDF_API.mesh.add_elements_by_type(1, 6, [1], collect(1:6))
+                session = joinpath(dir, "session.su2")
+                _SU2_BDF_API.write(session)
+                _SU2_BDF_API.open(session)
+                types, _, nodes = _SU2_BDF_API.mesh.get_elements(3)
+                @test types == [6]
+                tags, xyz, _ = _SU2_BDF_API.mesh.get_nodes()
+                at = Dict(t => xyz[3i-2:3i] for (i, t) in enumerate(tags))
+                @test reduce(hcat, [at[n] for n in only(nodes)]) == prism
+            finally
+                _SU2_BDF_API.finalize()
+            end
+        end
+    end
 end
 
 end
