@@ -484,13 +484,17 @@ function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,caller)
     end
     # When the sweep runs against the profile normal the translated cap
     # must wind opposite so its Newell — hence `axis` — points along d̂.
+    # A conic-bounded profile keeps its conics' axis whatever the winding,
+    # so the cap's normal is prescribed rather than fitted: rewound, it
+    # pointed into the solid (a rounded 3x2 rectangle swept by -1 measured
+    # 1.928 instead of 5.785).
     cap_geometry=_model_occ_plane_face_geometry(
-        shape_of,tag_of,cap_uses,caller)
+        shape_of,tag_of,cap_uses,caller;orient=sw.d)
     if _dot3(cap_geometry.axis,sw.d)<0
         cap_uses=[Tuple{UInt64,Bool}[(e,!r) for (e,r) in
                     Iterators.reverse(cap)] for cap in cap_uses]
         cap_geometry=_model_occ_plane_face_geometry(
-            shape_of,tag_of,cap_uses,caller)
+            shape_of,tag_of,cap_uses,caller;orient=sw.d)
     end
     cap_wire_ids=UInt64[]
     for cap in cap_uses

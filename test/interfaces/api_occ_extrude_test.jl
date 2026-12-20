@@ -347,3 +347,44 @@ end
     element_types,_,_=A.mesh.get_elements(3,solid_tag)
     @test 6 in element_types
 end
+
+@testset "Conic-bounded faces swept against their normal keep an outward cap" begin
+    # BRepSweep_Prism's top face faces the sweep. The cap of a conic-
+    # bounded profile kept its conics' axis when rewound and pointed into
+    # the solid: a rounded 3x2 rectangle swept by -1 measured 1.928 with
+    # its centroid at z=0 (Gmsh 4.15.2: 5.785, z=-0.5) and cutting a box
+    # from it failed.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        rounded=6-(4-π)*0.25
+        for dz in (-1.0,1.0)
+            A.model.add("r$dz")
+            s=occ.add_rectangle(0,0,0,3,2;roundedRadius=0.5)
+            out=occ.extrude([(2,s)],0,0,dz)
+            occ.synchronize()
+            top=out[1][2]; v=out[2][2]
+            @test occ.get_mass(3,v)≈rounded rtol=1e-13
+            @test collect(occ.get_center_of_mass(3,v))≈[1.5,1.0,dz/2] atol=1e-12
+            lo,hi=A.model.get_parametrization_bounds(2,top)
+            @test A.model.get_normal(top,(lo.+hi)./2)≈[0.0,0.0,dz] atol=1e-15
+        end
+        A.model.add("plate")
+        r=occ.add_rectangle(-2,-2,0,4,4)
+        hole=occ.add_curve_loop([occ.add_circle(0,0,0,1)])
+        outer=only(occ.get_curve_loops(r)[1])
+        occ.remove([(2,r)])
+        s=occ.add_plane_surface([outer,hole])
+        out=occ.extrude([(2,s)],0,0,-1); occ.synchronize()
+        @test occ.get_mass(3,out[2][2])≈16-π rtol=1e-13
+        @test collect(occ.get_center_of_mass(3,out[2][2]))≈[0,0,-0.5] atol=1e-12
+        A.model.add("cut")
+        out=occ.extrude([(2,occ.add_rectangle(0,0,0,3,2;roundedRadius=0.5))],0,0,-1)
+        b=occ.add_box(1,0.5,-0.5,1,1,1)
+        res,_=occ.cut([(3,out[2][2])],[(3,b)]); occ.synchronize()
+        @test occ.get_mass(3,only(res)[2])≈rounded-0.5 rtol=1e-10
+    finally
+        A.finalize()
+    end
+end

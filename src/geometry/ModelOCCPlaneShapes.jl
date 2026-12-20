@@ -267,7 +267,8 @@ end
 # every boundary circle is oppositely wound so their `circ2d` projections
 # stay counterclockwise.
 function _model_occ_plane_face_geometry(shape_of,tag_of,uses_per_wire,caller;
-                                        find_surface::Bool=false)
+                                        find_surface::Bool=false,
+                                        orient=nothing)
     # BRepBuilderAPI_MakeFace requires each wire closed on its sewn ends.
     for uses in uses_per_wire
         first_edge=shape_of(first(uses)[1]); last_edge=shape_of(last(uses)[1])
@@ -314,8 +315,15 @@ function _model_occ_plane_face_geometry(shape_of,tag_of,uses_per_wire,caller;
     end
     # A unanimous disagreement flips the fit; a conic wound against the
     # face axis among others (the ellipse arcs of examples/boolean/
-    # twist.geo) traces its projection backwards: a `neg2d` pcurve.
-    !isempty(signs) && all(==(-1),signs) && (axis=(.-axis))
+    # twist.geo) traces its projection backwards: a `neg2d` pcurve. A face
+    # whose normal is prescribed (`orient`: a prism's translated cap faces
+    # the sweep, as BRepSweep_Prism's does) keeps the traversal's axis, its
+    # conics wound against it.
+    if orient===nothing
+        !isempty(signs) && all(==(-1),signs) && (axis=(.-axis))
+    else
+        _dot3(axis,orient)<0 && (axis=(.-axis))
+    end
     X,Y=_occ_ax2_frame(axis)
     pcurves=Dict{Int,NamedTuple}()
     umin=vmin=Inf; umax=vmax=-Inf
