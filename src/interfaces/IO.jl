@@ -223,6 +223,7 @@ function _read_msh(io::Base.IO,limits::_MshReadLimits,
     acc = _Accum()
     version = 0.0
     seen_format=false;seen_nodes=false;seen_elements=false
+    seen_entities=false;seen_partitioned=false
     while !eof(io)
         line = strip(readline(io))
         isempty(line) && continue
@@ -273,6 +274,18 @@ function _read_msh(io::Base.IO,limits::_MshReadLimits,
                     "IO: \$Entities is only valid in MSH v2/v4.1"))
                 _read_entities_v4!(acc, io, limits)
             end
+            seen_entities=true
+        elseif line == "\$PartitionedEntities"
+            version == 4.1 || throw(ArgumentError(
+                "IO: \$PartitionedEntities requires MSH v4.1"))
+            seen_entities || throw(ArgumentError(
+                "IO: \$PartitionedEntities must follow \$Entities"))
+            (seen_nodes || seen_elements) && throw(ArgumentError(
+                "IO: \$PartitionedEntities must precede \$Nodes and \$Elements"))
+            seen_partitioned && throw(ArgumentError(
+                "IO: duplicate \$PartitionedEntities section"))
+            seen_partitioned=true
+            _read_partitioned_entities_v4!(acc, io, limits)
         elseif startswith(line, "\$") && !startswith(line, "\$End")
             _skip_section(io, "\$End" * line[2:end])   # ignore unknown sections
         end
@@ -553,61 +566,123 @@ function _read_entities_v4!(acc, io, limits::_MshReadLimits)
 end
 
 function _read_entity_block!(acc, io, count, dim)
-    ep = acc.ep
     for _ in 1:count
-        p = split(strip(readline(io)))
-        idx = dim == 0 ? 5 : 8
-        length(p)>=idx || throw(ArgumentError("IO: malformed dimension-$dim entity record"))
-        tag = parse(Int, p[1])
-        tag > 0 || throw(ArgumentError("IO: entity tag must be positive (got $tag)"))
-        haskey(ep,(dim,tag)) && throw(ArgumentError("IO: duplicate dimension-$dim entity tag $tag"))
-        coordlast = dim == 0 ? 4 : 7
-        box = parse.(Float64,p[2:coordlast])
-        all(isfinite,box) || throw(ArgumentError("IO: entity ($dim,$tag) has non-finite bounds"))
-        if dim > 0
-            all(box[i] <= box[i+3] for i in 1:3) ||
-                throw(ArgumentError("IO: entity ($dim,$tag) has reversed bounding-box limits"))
-        end
-        # points: tag x y z numPhysicalTags [physicalTag...] (no max bbox)
-        # dim≥1: tag minX minY minZ maxX maxY maxZ numPhysicalTags [physicalTag...] ...
-        nphys = parse(Int, p[idx])
-        nphys>=0 || throw(ArgumentError("IO: negative physical-tag count on entity ($dim,$tag)"))
-        nphys<=1 || throw(ArgumentError(
-            "IO: entity ($dim,$tag) belongs to $nphys physical groups; Mesh supports one physical tag per cell"))
-        length(p)>=idx+nphys || throw(ArgumentError("IO: truncated physical-tag list on entity ($dim,$tag)"))
-        physlist = Int32[]
-        for j in 1:nphys
-            physj=parse(Int,p[idx+j])
-            physj>0 || throw(ArgumentError("IO: physical tag on entity ($dim,$tag) must be positive"))
-            _int32_tag(physj,"physical")
-            push!(physlist, Int32(physj))
-        end
-        if nphys >= 1
-            ep[(dim, tag)] = physlist[1]   # first physical group tag
-        else
-            ep[(dim,tag)]=0         # record existence, even without a physical group
-        end
-        bounds = Int32[]
-        if dim == 0
-            length(p)==idx+nphys ||
-                throw(ArgumentError("IO: unexpected trailing fields on point entity $tag"))
-        else
-            bidx=idx+nphys+1
-            length(p)>=bidx || throw(ArgumentError("IO: missing bounding-entity count on entity ($dim,$tag)"))
-            nb=parse(Int,p[bidx]);nb>=0 ||
-                throw(ArgumentError("IO: negative bounding-entity count on entity ($dim,$tag)"))
-            length(p)==bidx+nb ||
-                throw(ArgumentError("IO: bounding-entity count mismatch on entity ($dim,$tag)"))
-            for j in 1:nb
-                bt=parse(Int,p[bidx+j]);bt != 0 ||
-                    throw(ArgumentError("IO: bounding entity tag cannot be zero on entity ($dim,$tag)"))
-                haskey(ep,(dim-1,abs(bt))) || throw(ArgumentError(
-                    "IO: entity ($dim,$tag) references undeclared boundary entity ($(dim-1),$(abs(bt)))"))
-                push!(bounds, Int32(bt))
-            end
-        end
-        acc.topo_entities[(dim,tag)] = (bounds, physlist)
+        _read_entity_record!(acc, split(strip(readline(io))), dim, 2)
     end
+end
+
+# One `$Entities` record, or the shared tail of a `$PartitionedEntities`
+# record: `p[1]` is the tag and the bounds start at field `first`.
+function _read_entity_record!(acc, p, dim, first)
+    ep = acc.ep
+    idx = first + (dim == 0 ? 3 : 6)
+    length(p)>=idx || throw(ArgumentError("IO: malformed dimension-$dim entity record"))
+    tag = parse(Int, p[1])
+    tag > 0 || throw(ArgumentError("IO: entity tag must be positive (got $tag)"))
+    haskey(ep,(dim,tag)) && throw(ArgumentError("IO: duplicate dimension-$dim entity tag $tag"))
+    box = parse.(Float64,p[first:idx-1])
+    all(isfinite,box) || throw(ArgumentError("IO: entity ($dim,$tag) has non-finite bounds"))
+    if dim > 0
+        all(box[i] <= box[i+3] for i in 1:3) ||
+            throw(ArgumentError("IO: entity ($dim,$tag) has reversed bounding-box limits"))
+    end
+    # points: x y z numPhysicalTags [physicalTag...] (no max bbox)
+    # dim≥1: minX minY minZ maxX maxY maxZ numPhysicalTags [physicalTag...] ...
+    nphys = parse(Int, p[idx])
+    nphys>=0 || throw(ArgumentError("IO: negative physical-tag count on entity ($dim,$tag)"))
+    nphys<=1 || throw(ArgumentError(
+        "IO: entity ($dim,$tag) belongs to $nphys physical groups; Mesh supports one physical tag per cell"))
+    length(p)>=idx+nphys || throw(ArgumentError("IO: truncated physical-tag list on entity ($dim,$tag)"))
+    physlist = Int32[]
+    for j in 1:nphys
+        physj=parse(Int,p[idx+j])
+        physj>0 || throw(ArgumentError("IO: physical tag on entity ($dim,$tag) must be positive"))
+        _int32_tag(physj,"physical")
+        push!(physlist, Int32(physj))
+    end
+    if nphys >= 1
+        ep[(dim, tag)] = physlist[1]   # first physical group tag
+    else
+        ep[(dim,tag)]=0         # record existence, even without a physical group
+    end
+    bounds = Int32[]
+    if dim == 0
+        length(p)==idx+nphys ||
+            throw(ArgumentError("IO: unexpected trailing fields on point entity $tag"))
+    else
+        bidx=idx+nphys+1
+        length(p)>=bidx || throw(ArgumentError("IO: missing bounding-entity count on entity ($dim,$tag)"))
+        nb=parse(Int,p[bidx]);nb>=0 ||
+            throw(ArgumentError("IO: negative bounding-entity count on entity ($dim,$tag)"))
+        length(p)==bidx+nb ||
+            throw(ArgumentError("IO: bounding-entity count mismatch on entity ($dim,$tag)"))
+        for j in 1:nb
+            bt=parse(Int,p[bidx+j]);bt != 0 ||
+                throw(ArgumentError("IO: bounding entity tag cannot be zero on entity ($dim,$tag)"))
+            haskey(ep,(dim-1,abs(bt))) || throw(ArgumentError(
+                "IO: entity ($dim,$tag) references undeclared boundary entity ($(dim-1),$(abs(bt)))"))
+            push!(bounds, Int32(bt))
+        end
+    end
+    acc.topo_entities[(dim,tag)] = (bounds, physlist)
+end
+
+# MSH 4.1 `$PartitionedEntities`: the node and element blocks of a partitioned
+# file live on these entities, which carry their parents' physical tags.
+#   numPartitions
+#   numGhostEntities, then `ghostEntityTag partition` records
+#   numPoints numCurves numSurfaces numVolumes
+#   tag parentDim parentTag numPartitions partitionTag... <$Entities fields>
+function _read_partitioned_entities_v4!(acc, io, limits::_MshReadLimits)
+    npart = parse(Int, strip(readline(io)))
+    0 <= npart <= typemax(Int32) || throw(ArgumentError(
+        "IO: partition count $npart is outside 0:$(typemax(Int32))"))
+    nghost = parse(Int, strip(readline(io)))
+    0 <= nghost <= limits.entities || throw(ArgumentError(
+        "read_msh: ghost-entity count $nghost is outside 0:max_entities=$(limits.entities)"))
+    for _ in 1:nghost
+        p = split(strip(readline(io)))
+        length(p) == 2 || throw(ArgumentError("IO: malformed ghost-entity record"))
+        tag = parse(Int, p[1]); partition = parse(Int, p[2])
+        tag > 0 || throw(ArgumentError("IO: ghost entity tag must be positive (got $tag)"))
+        _int32_tag(tag, "ghost entity")
+        1 <= partition <= npart || throw(ArgumentError(
+            "IO: ghost entity partition $partition is outside 1:$npart"))
+    end
+    hdr = split(strip(readline(io)))
+    length(hdr)==4 || throw(ArgumentError("IO: malformed v4 partitioned-entity header"))
+    counts = parse.(Int, hdr)
+    all(>=(0),counts) || throw(ArgumentError("IO: negative v4 partitioned-entity count"))
+    total=try Base.checked_add(Base.checked_add(counts[1],counts[2]),
+                               Base.checked_add(counts[3],counts[4])) catch err
+        err isa InterruptException && rethrow()
+        throw(ArgumentError("IO: v4 partitioned-entity count overflows Int"))
+    end
+    total<=limits.entities-length(acc.ep) || throw(ArgumentError(
+        "read_msh: v4 entity count exceeds max_entities=$(limits.entities)"))
+    for dim in 0:3, _ in 1:counts[dim+1]
+        p = split(strip(readline(io)))
+        length(p) >= 4 || throw(ArgumentError(
+            "IO: malformed dimension-$dim partitioned entity record"))
+        parent_dim = parse(Int, p[2]); parent_tag = parse(Int, p[3])
+        0 <= parent_dim <= 3 || throw(ArgumentError(
+            "IO: partitioned entity parent dimension $parent_dim is outside 0:3"))
+        parent_tag > 0 || throw(ArgumentError(
+            "IO: partitioned entity parent tag must be positive (got $parent_tag)"))
+        _int32_tag(parent_tag, "partitioned entity parent")
+        nparts = parse(Int, p[4])
+        1 <= nparts <= npart || throw(ArgumentError(
+            "IO: partitioned entity partition count $nparts is outside 1:$npart"))
+        length(p) >= 4+nparts || throw(ArgumentError(
+            "IO: truncated partition list on dimension-$dim partitioned entity"))
+        for j in 1:nparts
+            partition = parse(Int, p[4+j])
+            1 <= partition <= npart || throw(ArgumentError(
+                "IO: partitioned entity partition $partition is outside 1:$npart"))
+        end
+        _read_entity_record!(acc, p, dim, 5+nparts)
+    end
+    _expect_end(io, "\$EndPartitionedEntities")
 end
 
 function _read_nodes_v4!(acc, io, limits::_MshReadLimits)

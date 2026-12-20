@@ -59,6 +59,103 @@ end
             @test size(mesh.coords, 2) == 5 && size(mesh.tris, 2) == 3
         end
 
+        @testset "MSH 4.1: partitioned file read by the simplex reader" begin
+            # Gmsh 4.15.2: unit square, Physical Curve 3 on its bottom line and
+            # Physical Surface 5, MeshSizeMax 2, mesh.partition(2). The blocks
+            # live on $PartitionedEntities entities, which carry the groups.
+            path = joinpath(dir, "part.msh")
+            write(path, """
+                \$MeshFormat
+                4.1 0 8
+                \$EndMeshFormat
+                \$PhysicalNames
+                2
+                1 3 "bottom"
+                2 5 "plate"
+                \$EndPhysicalNames
+                \$Entities
+                4 4 1 0
+                1 0 0 0 0
+                2 1 0 0 0
+                3 1 1 0 0
+                4 0 1 0 0
+                1 0 0 0 1 0 0 1 3 2 1 -2
+                2 1 0 0 1 1 0 0 2 2 -3
+                3 0 1 0 1 1 0 0 2 3 -4
+                4 0 0 0 0 1 0 0 2 4 -1
+                1 0 0 0 1 1 0 1 5 4 1 2 3 4
+                \$EndEntities
+                \$PartitionedEntities
+                2
+                0
+                6 5 2 0
+                5 0 1 1 2 0 0 0 0
+                6 0 2 1 2 1 0 0 0
+                7 0 3 1 2 1 1 0 0
+                8 0 4 1 1 0 1 0 0
+                9 1 3 2 1 2 0 0 0 0
+                10 1 4 2 1 2 0 0 0 0
+                5 1 1 1 2 0 0 0 1 0 0 1 3 2 10 -6
+                6 1 2 1 2 1 0 0 1 1 0 0 2 6 -9
+                7 1 3 1 1 0 1 0 1 1 0 0 2 9 -8
+                8 1 4 1 1 0 0 0 0 1 0 0 2 8 -10
+                9 2 1 2 1 2 0 0 0 1 1 0 0 2 10 -9
+                2 2 1 1 2 0 0 0 1 1 0 1 5 3 5 6 -9
+                3 2 1 1 1 0 0 0 1 1 0 1 5 3 7 8 9
+                \$EndPartitionedEntities
+                \$Nodes
+                13 5 1 5
+                0 5 0 1
+                1
+                0 0 0
+                0 6 0 1
+                2
+                1 0 0
+                0 7 0 1
+                3
+                1 1 0
+                0 8 0 1
+                4
+                0 1 0
+                0 9 0 0
+                0 10 0 0
+                1 5 0 0
+                1 6 0 0
+                1 7 0 0
+                1 8 0 0
+                1 9 0 1
+                5
+                0.5 0.5 0
+                2 2 0 0
+                2 3 0 0
+                \$EndNodes
+                \$Elements
+                3 5 1 5
+                1 5 1 1
+                1 1 2
+                2 2 2 2
+                2 1 2 5
+                4 2 3 5
+                2 3 2 2
+                3 4 1 5
+                5 3 4 5
+                \$EndElements
+                """)
+            f = IO.read_msh(path)
+            @test f.mesh.seg_tag == Int32[3]
+            @test f.mesh.tri_tag == fill(Int32(5), 4)
+            @test f.physical_names == Dict((1, 3) => "bottom", (2, 5) => "plate")
+            # Node owners name partitioned entities, which are declared too.
+            @test all(e -> haskey(f.entities, (e[1], Int(e[2]))), f.node_entities)
+            @test f.entities[(2, 3)] == (Int32[7, 8, 9], Int32[5])
+            # The section is v4.1-only and follows the model entities.
+            text = read(path, String)
+            write(path, replace(text, r"\$Entities.*\$EndEntities\n"s => ""))
+            @test_throws ArgumentError IO.read_msh(path)
+            write(path, replace(text, "9 2 1 2 1 2 0 0" => "9 2 1 2 1 3 0 0"))
+            @test_throws ArgumentError IO.read_msh(path)
+        end
+
         @testset "VTK: Gmsh's 14-node pyramid" begin
             path = joinpath(dir, "p.vtk")
             points = join(["$(i % 3) $(i % 5) $(i % 7)\n" for i in 1:14])
