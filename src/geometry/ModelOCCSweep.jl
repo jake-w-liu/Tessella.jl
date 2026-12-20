@@ -1451,9 +1451,11 @@ function _model_occ_revol_line!(sw,kernel,src_id,p,n,a,Ma,loca,spec,
     laterals=Int[]
     for vid in (a_id,b_id)
         eid=_model_occ_revol_rim!(sw,kernel,vid,p,n,a,Ma,loca,spec,caller)
-        # Gmsh also lists the collapsed parallel of a vertex on the axis
-        eid==0 && kind in (:spline,:conic) &&
-            (eid=get(sw.lmap,vid,zero(UInt64)))
+        # Gmsh also lists the collapsed parallel of a vertex on the axis,
+        # for line profiles too (a cone's line listed its rim alone); a
+        # radial line's plane face has none, unless an earlier input's
+        # face through the vertex made one
+        eid==0 && (eid=get(sw.lmap,vid,zero(UInt64)))
         eid!=0 && push!(laterals,
             _model_occ_sweep_tag_of(sw,kernel,eid,caller))
     end

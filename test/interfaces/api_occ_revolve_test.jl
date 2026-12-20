@@ -843,3 +843,48 @@ end
         A.finalize()
     end
 end
+
+@testset "A line revolved with an end on the axis lists its degenerate edge" begin
+    # Gmsh 4.15.2 lists the collapsed parallel of the on-axis vertex among
+    # the laterals of a cone's line profile, in vertex order; it was listed
+    # for spline and conic profiles only. A radial line's plane face has no
+    # degenerate edge, so a disk lists its rim alone.
+    for (p0,p1,angle,expected,types) in (
+            ((0,0,1),(1,0,0),2π,[(1,1),(2,1),(1,2),(1,3)],["Line","Unknown","Circle"]),
+            ((0,0,1),(1,0,0),π/3,[(1,4),(2,1),(1,2),(1,3)],["Line","Unknown","Circle","Line"]),
+            ((1,0,0),(0,0,1),2π,[(1,1),(2,1),(1,2),(1,3)],["Line","Circle","Unknown"]),
+            ((1,0,0),(0,0,1),π/3,[(1,4),(2,1),(1,2),(1,3)],["Line","Circle","Unknown","Line"]),
+            ((0,0,2),(1,0,1),2π,[(1,1),(2,1),(1,2),(1,3)],["Line","Unknown","Circle"]),
+            ((0,0,0),(1,0,0),2π,[(1,1),(2,1),(1,2)],["Line","Circle"]),
+            ((0,0,0),(1,0,0),π/3,[(1,3),(2,1),(1,2)],["Line","Circle","Line"]),
+            ((1,0,0),(0,0,0),2π,[(1,1),(2,1),(1,2)],["Line","Circle"]),
+            ((1,0,0),(0,0,0),π/3,[(1,3),(2,1),(1,2)],["Line","Circle","Line"]))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            o=A.model.occ
+            l=o.add_line(o.add_point(p0...),o.add_point(p1...))
+            @test o.revolve([(1,l)],0,0,0,0,0,1,angle)==expected
+            o.synchronize()
+            @test [A.model.get_type(1,t) for (_,t) in A.model.get_entities(1)]==types
+        finally
+            A.finalize()
+        end
+    end
+    # A disk sharing the apex of a cone lists the cone's degenerate edge
+    # (Gmsh 4.15.2 as well), its own face having none.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        apex=o.add_point(0,0,1)
+        cone=o.add_line(apex,o.add_point(1,0,0)); disk=o.add_line(apex,o.add_point(2,0,1))
+        @test o.revolve([(1,cone),(1,disk)],0,0,0,0,0,1,2π)==
+            [(1,1),(2,1),(1,3),(1,4),(1,2),(2,2),(1,3),(1,5)]
+        o.synchronize()
+        @test [A.model.get_type(1,t) for (_,t) in A.model.get_entities(1)]==
+            ["Line","Line","Unknown","Circle","Circle"]
+    finally
+        A.finalize()
+    end
+end
