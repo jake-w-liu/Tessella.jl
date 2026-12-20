@@ -8,6 +8,8 @@
 # Gmsh 4.15.2 option tables (src/common/DefaultOptions.h), generated
 # verbatim: option names are validated faithfully; literal defaults are
 # the compiled-in values a `.geo` program observes through `x.y` reads.
+# Defaults that DefaultOptions.h selects with `#if` (WIN32, __APPLE__) use
+# the running platform's branch; adjacent C string literals are joined.
 const _GEO_NUMBER_OPTION_TABLE=Dict{String,Dict{String,Float64}}(
     "General"=>Dict{String,Float64}(
         "AbortOnError"=>0.0,
@@ -160,6 +162,8 @@ const _GEO_NUMBER_OPTION_TABLE=Dict{String,Dict{String,Float64}}(
         "MouseHoverMeshes"=>0.0,
         "MouseInvertZoom"=>0.0,
         "MouseSelection"=>1.0,
+        # Platform-conditional defaults (`#if` blocks in DefaultOptions.h).
+        "NativeFileChooser"=>(Sys.isapple() || Sys.iswindows()) ? 1.0 : 0.0,
         "NoPopup"=>0.0,
         "NonModalWindows"=>1.0,
         "NumThreads"=>1.0,
@@ -172,6 +176,7 @@ const _GEO_NUMBER_OPTION_TABLE=Dict{String,Dict{String,Float64}}(
         "PluginWidth"=>420.0,
         "PointSize"=>3.0,
         "PolygonOffsetAlwaysOn"=>0.0,
+        "PolygonOffsetFactor"=>Sys.isapple() ? 0.5 : 1.0,
         "PolygonOffsetUnits"=>1.0,
         "ProgressMeterStep"=>10.0,
         "QuadricSubdivisions"=>6.0,
@@ -756,6 +761,8 @@ const _GEO_STRING_OPTION_TABLE=Dict{String,Dict{String,String}}(
         "BuildOptions"=>"",
         "DefaultFileName"=>"untitled.geo",
         "Display"=>"",
+        # Platform-conditional defaults (`#if` blocks in DefaultOptions.h).
+        "ErrorFileName"=>Sys.iswindows() ? "gmsh-errors" : ".gmsh-errors",
         "ExecutableFileName"=>"",
         "FileName"=>"",
         "FltkTheme"=>"",
@@ -764,6 +771,7 @@ const _GEO_STRING_OPTION_TABLE=Dict{String,Dict{String,String}}(
         "GraphicsFontTitle"=>"Helvetica",
         "LogFileName"=>"",
         "NumberFormat"=>"%.3g",
+        "OptionsFileName"=>Sys.iswindows() ? "gmsh-options" : ".gmsh-options",
         "RecentFile0"=>"untitled.geo",
         "RecentFile1"=>"untitled.geo",
         "RecentFile2"=>"untitled.geo",
@@ -775,6 +783,10 @@ const _GEO_STRING_OPTION_TABLE=Dict{String,Dict{String,String}}(
         "RecentFile8"=>"untitled.geo",
         "RecentFile9"=>"untitled.geo",
         "ScriptingLanguages"=>"geo",
+        "SessionFileName"=>Sys.iswindows() ? "gmshrc" : ".gmshrc",
+        "TextEditor"=>Sys.iswindows() ? "notepad.exe %s" :
+                      Sys.isapple() ? "open -t %s" : "gedit %s",
+        "TmpFileName"=>Sys.iswindows() ? "gmsh-tmp" : ".gmsh-tmp",
         "Version"=>"",
         "WatchFilePattern"=>""),
     "Geometry"=>Dict{String,String}(
@@ -872,7 +884,8 @@ const _GEO_STRING_OPTION_TABLE=Dict{String,Dict{String,String}}(
         "Stipple8"=>"2*0x087F",
         "Stipple9"=>"1*0xFFFF"),
     "Print"=>Dict{String,String}(
-        "ParameterCommand"=>"Mesh.Clip=1; View.Clip=1; General.ClipWholeElements=1; "),
+        "ParameterCommand"=>"Mesh.Clip=1; View.Clip=1; General.ClipWholeElements=1; " *
+            "General.Clip0D=Print.Parameter; SetChanged;"),
 )
 
 const _GEO_COLOR_OPTION_NAMES=Dict{String,Set{String}}(
@@ -935,6 +948,7 @@ const _GEO_NUMBER_OPTION_STORAGE=Dict{String,Any}(
     "General.MouseHoverMeshes"=>:int,
     "General.MouseInvertZoom"=>:int,
     "General.MouseSelection"=>:int,
+    "General.NativeFileChooser"=>:int,
     "General.NoPopup"=>:int,
     "General.NumThreads"=>:int,
     "General.Orthographic"=>:int,

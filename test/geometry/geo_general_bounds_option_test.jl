@@ -30,3 +30,46 @@ using Tessella
     @test ex.lists["d"]==[1.0,4.0,2.0,6.0,3.0,3.0]
     @test ex.lists["e"]==[-1.0,4.0,0.0,6.0,3.0,5.0]
 end
+
+# DefaultOptions.h chooses some defaults with `#if` blocks (WIN32, __APPLE__)
+# and spells Print.ParameterCommand as two adjacent C literals. The table
+# generator dropped every `#if` option, so reading General.PolygonOffsetFactor
+# or General.NativeFileChooser returned 0 with "Unknown number option", and it
+# kept only the first literal of ParameterCommand. Gmsh 4.15.2 on Windows:
+# 1, 1, 2 (int truncation), 0.25, "notepad.exe %s", "gmsh-tmp", "gmsh-errors",
+# "gmsh-options", "gmshrc", the full ParameterCommand and "vim %s".
+@testset "geo #if-conditional option defaults and joined literals" begin
+    path=joinpath(mktempdir(),"conditional.geo")
+    write(path,"""
+        x = General.PolygonOffsetFactor;
+        y = General.NativeFileChooser;
+        General.NativeFileChooser = 2.7;
+        y2 = General.NativeFileChooser;
+        General.PolygonOffsetFactor = 0.25;
+        x2 = General.PolygonOffsetFactor;
+        s1 = StrCat(General.TextEditor);
+        s2 = StrCat(General.TmpFileName);
+        s3 = StrCat(General.ErrorFileName);
+        s4 = StrCat(General.OptionsFileName);
+        s5 = StrCat(General.SessionFileName);
+        s6 = StrCat(Print.ParameterCommand);
+        General.TextEditor = "vim %s";
+        s7 = StrCat(General.TextEditor);
+        """)
+    ex=execute_geo(path)
+    @test isempty(ex.errors)
+    @test ex.values["x"]==(Sys.isapple() ? 0.5 : 1.0)
+    @test ex.values["y"]==((Sys.isapple() || Sys.iswindows()) ? 1.0 : 0.0)
+    @test ex.values["y2"]==2.0
+    @test ex.values["x2"]==0.25
+    dot=Sys.iswindows() ? "" : "."
+    @test ex.strings["s1"]==[Sys.iswindows() ? "notepad.exe %s" :
+                             Sys.isapple() ? "open -t %s" : "gedit %s"]
+    @test ex.strings["s2"]==[dot*"gmsh-tmp"]
+    @test ex.strings["s3"]==[dot*"gmsh-errors"]
+    @test ex.strings["s4"]==[dot*"gmsh-options"]
+    @test ex.strings["s5"]==[dot*"gmshrc"]
+    @test ex.strings["s6"]==["Mesh.Clip=1; View.Clip=1; General.ClipWholeElements=1; " *
+                             "General.Clip0D=Print.Parameter; SetChanged;"]
+    @test ex.strings["s7"]==["vim %s"]
+end
