@@ -2398,7 +2398,10 @@ function _model_occ_solid_moment2(kernel,id)
         _,_,Q=_occ_sector_stats(g.sector)
         return Q
     end
-    if haskey(g,:primitive)
+    # A revolved polygon's `:revolved` Pappus record carries only its volume
+    # and centroid: its second moments come from the swept boundary below,
+    # which `_model_occ_solid_measure` centres on that same Pappus centroid.
+    if haskey(g,:primitive) && g.primitive.occ!==:revolved
         r=g.primitive.record
         if g.primitive.occ===:cylinder
             n=_occ_dir(r.axis)

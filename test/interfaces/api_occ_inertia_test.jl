@@ -215,3 +215,47 @@ end
     occ.synchronize()
     @test occ.get_matrix_of_inertia(3,shifted)≈Ie atol=1e-9
 end
+
+@testset "occ.get_matrix_of_inertia — revolved polygon solids" begin
+    # A revolved straight-edged profile carries a `:revolved` Pappus record
+    # (volume and centroid only) and get_matrix_of_inertia threw "unsupported
+    # primitive kind revolved". Gmsh 4.15.2 returns the tensor: for the
+    # L-profile [1,3]x[0,1] ∪ [1,2]x[1,3] about z, diag(119.006521711,
+    # 119.006521711, 172.787595947) for the full turn. Closed forms from the
+    # profile integrals ∬r^a z^b dr dz, swept over u∈[0,φ].
+    occ=_occ_setup()
+    try
+        A.option("General.Terminal",0)
+        expected(φ)=begin
+            V=7φ; S3=27.5; S2=40/3; S2z=41/3; S1z2=43/3; S1z=8.0
+            Su,Cu=sin(φ),cos(φ)
+            Q=zeros(3,3)
+            Q[1,1]=S3*(φ/2+sin(2φ)/4); Q[2,2]=S3*(φ/2-sin(2φ)/4)
+            Q[1,2]=Q[2,1]=S3*Su^2/2
+            Q[1,3]=Q[3,1]=S2z*Su; Q[2,3]=Q[3,2]=S2z*(1-Cu)
+            Q[3,3]=S1z2*φ
+            c=[S2*Su,S2*(1-Cu),S1z*φ]./V
+            Qc=Q-V*c*c'
+            I=(Qc[1,1]+Qc[2,2]+Qc[3,3])*[i==j ? 1.0 : 0.0 for i in 1:3,j in 1:3]-Qc
+            vec(permutedims(I))
+        end
+        for (φ,tol) in ((2π,1e-12),(π/3,1e-12))
+            A.model.add("rev")
+            pts=[(1,0,0),(3,0,0),(3,0,1),(2,0,1),(2,0,3),(1,0,3)]
+            p=[occ.add_point(q...) for q in pts]
+            l=[occ.add_line(p[i],p[mod1(i+1,6)]) for i in 1:6]
+            s=occ.add_plane_surface([occ.add_curve_loop(l)])
+            out=occ.revolve([(2,s)],0,0,0,0,0,1,φ)
+            v=only(t for (d,t) in out if d==3)
+            @test occ.get_mass(3,v)≈7φ rtol=1e-14
+            I=occ.get_matrix_of_inertia(3,v)
+            @test _symmetric(I)
+            @test I≈expected(φ) rtol=tol atol=1e-12
+            # and after a rigid motion: translation invariant, rotated
+            occ.translate([(3,v)],5.0,-3.0,2.0)
+            @test occ.get_matrix_of_inertia(3,v)≈expected(φ) rtol=tol atol=1e-11
+        end
+    finally
+        A.finalize()
+    end
+end
