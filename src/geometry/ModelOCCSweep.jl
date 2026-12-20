@@ -1706,6 +1706,17 @@ function _model_occ_revol_planar!(sw,kernel,src_id,p,n,a,Ma,loca,spec,
         end
         push!(laterals,fid)
     end
+    if rhat===nothing
+        # every vertex on the axis (a crescent of two arcs): the side the
+        # curved edges take, which phase 1 found to be one
+        for (edge_id,_) in wire.geometry.uses
+            eg=kernel.shapes[edge_id].geometry
+            eg.kind===:line && continue
+            _,_,rd=_model_occ_revol_rh(
+                _model_occ_revol_edge_midpoint(eg.geometry),p,n)
+            rhat=_occ_dir(rd); break
+        end
+    end
     rhat===nothing && throw(ArgumentError(
         "$caller: revolve profile lies on the revolution axis"))
     top_tag=src_tag=
@@ -1829,6 +1840,35 @@ function _model_occ_revol_planar!(sw,kernel,src_id,p,n,a,Ma,loca,spec,
     return top_tag,solid_tag,lat_tags
 end
 
+# Side of an open circle or ellipse arc along u, a unit radial direction in
+# an axial plane holding the arc: its signed distance to the axis is
+# s(t)=(P(t)-p)·u = s_c + α cos t + β sin t = s_c + R cos(t-φ). Returns the
+# sign of s inside the arc, 0 when the arc reaches the axis (or beyond it)
+# between its ends; the ends themselves may lie on the axis.
+function _model_occ_revol_conic_side(g,p,u)
+    r1,r2=g.occ===:circle ? (g.r,g.r) : (g.rx,g.ry)
+    sc=_dot3(_arc_sub(g.center,p),u)
+    α=r1*_dot3(g.X,u); β=r2*_dot3(g.Y,u)
+    s(t)=(sn_cs=_gm_sincos(t); sc+α*sn_cs[2]+β*sn_cs[1])
+    sm=s((g.t0+g.t1)/2)
+    abs(sm)>_OCC_CONFUSION || return 0
+    σ=sm>0 ? 1 : -1
+    σ*s(g.t0)>=-_OCC_CONFUSION && σ*s(g.t1)>=-_OCC_CONFUSION || return 0
+    # σ·s is least where cos(t-φ)=-σ: inside the arc it must clear the axis
+    t=atan(β,α)+(σ>0 ? π : 0.0)
+    t=g.t0+mod(t-g.t0,_OCC_TWO_PI)
+    g.t0+1e-9<t<g.t1-1e-9 && σ*sc-hypot(α,β)<=_OCC_CONFUSION && return 0
+    return σ
+end
+
+# The point at the parameter middle of a curved (conic or spline) edge.
+function _model_occ_revol_edge_midpoint(g)
+    t=(g.t0+g.t1)/2
+    g.occ===:circle && return _occ_circle_point(g,t)
+    g.occ===:ellipse && return _occ_ellipse_point(g,t)
+    return first(_model_occ_curve_d2(g.curve,t))
+end
+
 # Phase-1 classifier for a line input: rejects non-:line records,
 # fully on-axis segments and segments whose endpoints sit in different
 # axial half-planes (profile crossing or leaving the revolution's
@@ -1860,10 +1900,16 @@ function _model_occ_revol_check_line(kernel,src_id,p,n,caller)
     end
     if g.kind in (:circle,:ellipse)
         # a conic arc in an axial plane: its exact tensor surface of
-        # revolution; it may end on the axis, not cross it
+        # revolution; it may end on the axis, not reach it in between
+        # (the swept face then self-intersects; Gmsh 4.15.2: "Could not
+        # revolve")
         geo=g.geometry
         abs(_dot3(geo.n,n))<=1.0e-10 || throw(ArgumentError(
             "$caller: revolve profile is not planar with the revolution axis"))
+        abs(_dot3(_arc_sub(geo.center,p),geo.n))<=_OCC_CONFUSION &&
+            _model_occ_revol_conic_side(geo,p,_occ_dir(_occ_cross(geo.n,n)))==0 &&
+            throw(ArgumentError("$caller: cannot revolve a conic arc that " *
+                                "meets the revolution axis between its ends"))
         return :conic
     end
     g.kind===:line || throw(ArgumentError(
@@ -1941,27 +1987,41 @@ function _model_occ_revol_check_face(kernel,face_id,p,n,caller)
     abs(_dot3(g.geometry.axis,n))<=1.0e-10 || throw(ArgumentError(
         "$caller: revolve profile plane does not contain the " *
         "revolution axis"))
+    # ... and the profile on one side of the axis along the plane's radial
+    # direction u: every vertex off the axis, and the inside of every curved
+    # edge. Comparing only the two ends of each edge passed a quad crossing
+    # the axis through two on-axis vertices (it revolved to a
+    # self-intersecting pi/4) and a lens of two arcs between such vertices.
+    u=_occ_dir(_occ_cross(g.geometry.axis,n))
+    positive=negative=false
     for (edge_id,_) in uses
         edge=kernel.shapes[edge_id]
-        a_id,b_id=edge.children
-        ra,_,rd_a=_model_occ_revol_rh(
-            kernel.shapes[a_id].geometry.point,p,n)
-        rb,_,rd_b=_model_occ_revol_rh(
-            kernel.shapes[b_id].geometry.point,p,n)
-        (ra>_OCC_CONFUSION ?
-            abs(_dot3(g.geometry.axis,_occ_dir(rd_a))) : 0.0)<=1.0e-10 &&
-        (rb>_OCC_CONFUSION ?
-            abs(_dot3(g.geometry.axis,_occ_dir(rd_b))) : 0.0)<=1.0e-10 ||
-            throw(ArgumentError(
-                "$caller: revolve profile is not planar with the " *
-                "revolution axis"))
-        if ra>_OCC_CONFUSION && rb>_OCC_CONFUSION
-            _dot3(_occ_dir(rd_a),_occ_dir(rd_b))>1.0-1.0e-10 ||
+        for vid in edge.children
+            rho,_,rd=_model_occ_revol_rh(kernel.shapes[vid].geometry.point,p,n)
+            rho>_OCC_CONFUSION || continue
+            abs(_dot3(g.geometry.axis,_occ_dir(rd)))<=1.0e-10 ||
                 throw(ArgumentError(
-                    "$caller: revolve profile crosses the " *
+                    "$caller: revolve profile is not planar with the " *
                     "revolution axis"))
+            _dot3(rd,u)>0.0 ? (positive=true) : (negative=true)
+        end
+        eg=edge.geometry.geometry
+        if eg.occ in (:circle,:ellipse)
+            side=_model_occ_revol_conic_side(eg,p,u)
+            side==0 && throw(ArgumentError(
+                "$caller: revolve profile crosses the revolution axis (a " *
+                "boundary arc meets it between its ends)"))
+            side>0 ? (positive=true) : (negative=true)
+        elseif edge.geometry.kind!==:line
+            # a spline, checked above to stay off the axis between its ends
+            _dot3(_arc_sub(_model_occ_revol_edge_midpoint(eg),p),u)>0.0 ?
+                (positive=true) : (negative=true)
         end
     end
+    positive && negative && throw(ArgumentError(
+        "$caller: revolve profile crosses the revolution axis"))
+    positive || negative || throw(ArgumentError(
+        "$caller: revolve profile lies on the revolution axis"))
     return :planar
 end
 

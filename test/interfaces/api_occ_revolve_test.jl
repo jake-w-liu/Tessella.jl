@@ -747,3 +747,99 @@ end
         A.finalize()
     end
 end
+
+@testset "Profiles crossing the revolution axis refuse; profiles touching it revolve" begin
+    # The face check compared only edges with both ends off the axis, so a
+    # quad crossing it through on-axis vertices revolved to pi/4, a self-
+    # intersecting solid (Gmsh 4.15.2 also measures pi/4 but drops the volume
+    # from its list; its lens of two arcs measures 2.8e-17), and arcs that
+    # cross it as line profiles revolved too (Gmsh: "Could not revolve").
+    function poly(o,pts)
+        p=[o.add_point(q...) for q in pts]
+        return o.add_plane_surface([o.add_curve_loop(
+            [o.add_line(p[i],p[mod1(i+1,length(p))]) for i in eachindex(p)])])
+    end
+    function half_disk(o,sx)
+        c=o.add_point(0,0,0); b=o.add_point(0,0,-1); t=o.add_point(0,0,1)
+        m=o.add_point(sx,0,0)
+        return o.add_plane_surface([o.add_curve_loop([o.add_circle_arc(b,c,m),
+            o.add_circle_arc(m,c,t),o.add_line(t,b)])])
+    end
+    function quarter_disk(o)
+        c=o.add_point(0,0,0); b=o.add_point(1,0,0); t=o.add_point(0,0,1)
+        return o.add_plane_surface([o.add_curve_loop([o.add_circle_arc(b,c,t),
+            o.add_line(t,c),o.add_line(c,b)])])
+    end
+    # two arcs between (0,0,0) and (0,0,1) bulging to +x, the second one
+    # to -x (a lens) or to +x (a crescent) for c2x=0.3 or -0.6
+    function lens(o,c2x)
+        c1=o.add_point(-0.3,0,0.5); c2=o.add_point(c2x,0,0.5)
+        b=o.add_point(0,0,0); t=o.add_point(0,0,1)
+        return o.add_plane_surface([o.add_curve_loop(
+            [o.add_circle_arc(b,c1,t),o.add_circle_arc(t,c2,b)])])
+    end
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        for (label,make) in (
+                ("quad",o->poly(o,[(0,0,0),(1,0,0),(0,0,1),(-0.5,0,0.5)])),
+                ("lens",o->lens(o,0.3)))
+            f=make(o)
+            for angle in (2π,π/2)
+                before=_occ_counts()
+                @test occursin("crosses the revolution axis",
+                    _errtext(()->o.revolve([(2,f)],0,0,0,0,0,1,angle)))
+                @test _occ_counts()==before
+            end
+        end
+        for make in (o->o.add_circle_arc(o.add_point(1,0,0),o.add_point(0,0,0),
+                                         o.add_point(-0.6,0,0.8)),
+                     o->o.add_ellipse_arc(o.add_point(2,0,0),o.add_point(0,0,0),
+                                          o.add_point(2,0,0),o.add_point(-1.2,0,0.48)))
+            e=make(o)
+            before=_occ_counts()
+            @test occursin("meets the revolution axis between its ends",
+                _errtext(()->o.revolve([(1,e)],0,0,0,0,0,1,2π)))
+            @test _occ_counts()==before
+        end
+    finally
+        A.finalize()
+    end
+    # Profiles on either side that only touch the axis: Gmsh 4.15.2 volumes
+    # for the full and the quarter turn (the crescent's vertices all lie on
+    # the axis: its arcs give the side; analytic 0.0890690072650066).
+    for (make,full,quarter) in (
+            (o->lens(o,-0.6),0.08906900726500505,0.022267251816251242),
+            (o->poly(o,[(0,0,0.5),(0.5,0,0),(1,0,0.5),(0.5,0,1)]),
+             1.5707963267948968,0.3926990816987242),
+            (o->poly(o,[(0,0,0),(-1,0,0.5),(0,0,1)]),
+             1.0471975511965979,0.2617993877991494),
+            (o->half_disk(o,1),4.188790204786391,1.0471975511965979),
+            (o->half_disk(o,-1),4.188790204786391,1.0471975511965979),
+            (quarter_disk,2.0943951023931957,0.5235987755982989))
+        for (angle,expected) in ((2π,full),(π/2,quarter))
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                o=A.model.occ
+                out=o.revolve([(2,make(o))],0,0,0,0,0,1,angle)
+                o.synchronize()
+                @test o.get_mass(3,only(t for (d,t) in out if d==3))≈expected rtol=1e-12
+            finally
+                A.finalize()
+            end
+        end
+    end
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        a=o.add_circle_arc(o.add_point(1,0,0),o.add_point(0,0,0),o.add_point(0,0,1))
+        out=o.revolve([(1,a)],0,0,0,0,0,1,2π)
+        o.synchronize()
+        @test o.get_mass(2,out[2][2])≈6.283185307179588 rtol=1e-12
+    finally
+        A.finalize()
+    end
+end
