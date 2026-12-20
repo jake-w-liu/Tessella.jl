@@ -10,10 +10,10 @@
 """
     Hxt
 
-Port of Gmsh's HXT tetrahedral mesher (`Mesh.Algorithm3D = 10`), one thread,
-step for step: the same vertex order (Moore/Hilbert curve, the same pseudo-random
-shuffle), the same Delaunay kernel with its cell recycling, so that every array
-is the one HXT builds. Indices follow HXT: vertices and cells are 0-based in the
+Single-threaded port of Gmsh's HXT tetrahedral mesher (`Mesh.Algorithm3D = 10`).
+It follows HXT's Moore/Hilbert ordering, pseudo-random shuffle and Delaunay
+cell recycling. Boundary recovery can retry blocked segments in a different
+order, which can change the resulting mesh. Vertices and cells are 0-based in the
 stored values (`node`, `neigh`), `neigh[4t+f]` is `4·(neighbour)+facet`.
 """
 module Hxt

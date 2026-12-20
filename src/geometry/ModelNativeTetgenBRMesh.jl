@@ -227,7 +227,43 @@ function _unifysegments!(m,ang_tol)
     return nothing
 end
 
-function _recoverboundary!(m)
+# A flip can prevent a later constraint from being recovered. In a thin
+# stack of surfaces, try blocked segments before their neighbours. If any
+# are still blocked, give the other surfaces precedence by visiting the
+# affected vertex stars last and in reverse order. The stack is LIFO.
+function _order_segment_retry!(m,stack,blocked,delayed)
+    endpoints=Set{Int32}()
+    for (a,b) in blocked
+        push!(endpoints,a,b)
+    end
+    ring=Set{Int32}()
+    if !isempty(delayed)
+        for slot in 1:m.tmax
+            tvert(m,slot,4)==0 && continue
+            cell=ntuple(i->tvert(m,slot,3+i),4)
+            any(in(delayed),cell) && union!(ring,cell)
+        end
+    end
+    first=Sh[];nearby=Sh[];last=Sh[]
+    filter!(stack) do s
+        a=sorg(m.subsegs,s);b=sdest(m.subsegs,s)
+        if a in ring || b in ring
+            push!(last,s)
+        elseif (a,b) in blocked
+            push!(first,s)
+        elseif a in endpoints || b in endpoints
+            push!(nearby,s)
+        else
+            return true
+        end
+        return false
+    end
+    prepend!(stack,reverse!(last))
+    append!(stack,nearby,first)
+    return nothing
+end
+
+function _recoverboundary!(m,blocked=nothing,delayed=nothing)
     m.checksubsegflag=true
     S=m.subsegs
     stack=m.subsegstack
@@ -239,6 +275,7 @@ function _recoverboundary!(m)
         stack[s+1]=seg
         i+=1
     end
+    blocked===nothing || isempty(blocked) || _order_segment_retry!(m,stack,blocked,delayed)
     ms=length(stack);nit=0
     m.autofliplinklevel=1
     misseglist=Sh[]
@@ -262,8 +299,10 @@ function _recoverboundary!(m)
         recoversegments!(m,misseglist,true)
         length(misseglist)<ms || break
     end
-    isempty(misseglist) ||
-        throw(Unsupported("segment recovery requires Steiner points"))
+    if !isempty(misseglist)
+        blocked===nothing && throw(Unsupported("segment recovery requires Steiner points"))
+        return [(sorg(S,s),sdest(S,s)) for s in misseglist]
+    end
     m.checksubfaceflag=true
     F=m.subfaces
     fstack=m.subfacstack
@@ -521,14 +560,35 @@ HXT's boundary recovery on one tetrahedralization in HXT's 0-based arrays
 (`node[4t+j]`, `neigh[4t+j] = 4u+f`, the ghost vertex `typemax(UInt32)`) with
 the boundary triangles and lines. `epsilon` and `facet_overlap` are the
 values of the `-T` and `-p/` switches (HXT passes its tolerance to both).
-Returns `(node, neigh, ntet)` of the recovered tetrahedralization. Recovery
-that needs Steiner points throws `Unsupported`.
+Returns `(node, neigh, ntet)` of the recovered tetrahedralization. If the
+first pass cannot recover all segments, try up to two other orders on the
+same input. Recovery that needs Steiner points throws `Unsupported`.
 """
 function hxt_recovery(xyz::Vector{NTuple{3,Float64}},node::AbstractVector{UInt32},
                       neigh::AbstractVector{UInt64},ntet::Int,tri_node::AbstractVector{UInt32},
                       tri_color::AbstractVector{UInt32},line_node::AbstractVector{UInt32},
                       line_color::AbstractVector{UInt32};epsilon::Float64=1e-12,
                       facet_overlap::Float64=1e-12)
+    # Keep the normal TetGen permutation on the first pass. A retry always
+    # starts from the original arrays, never a partially flipped mesh.
+    blocked=Set{Tuple{Int32,Int32}}();delayed=Set{Int32}()
+    for attempt in 1:3
+        m=_hxt_reconstruct(xyz,node,neigh,ntet,tri_node,tri_color,line_node,line_color,
+                           epsilon,facet_overlap)
+        missing=_recoverboundary!(m,blocked,delayed)
+        missing===nothing && return _hxt_recovered_mesh(m,length(xyz))
+        union!(blocked,missing)
+        if attempt==2
+            for (a,b) in missing
+                push!(delayed,a,b)
+            end
+        end
+    end
+    throw(Unsupported("segment recovery requires Steiner points"))
+end
+
+function _hxt_reconstruct(xyz,node,neigh,ntet,tri_node,tri_color,line_node,line_color,
+                          epsilon,facet_overlap)
     n=length(xyz)
     m=_emptytg(xyz,n,1,epsilon)
     # makepoint(&pointloop, UNUSEDVERTEX)
@@ -609,7 +669,10 @@ function hxt_recovery(xyz::Vector{NTuple{3,Float64}},node::AbstractVector{UInt32
         end
         S.mark[newseg.sh]=Int32(line_color[l+1])
     end
-    _recoverboundary!(m)
+    return m
+end
+
+function _hxt_recovered_mesh(m,n)
     isempty(m.subvertstack) || _suppresssteinerpoints!(m)
     _recoverdelaunay!(m)
     m.pitems>n && throw(Unsupported("hxt_recovery: Steiner points were inserted"))

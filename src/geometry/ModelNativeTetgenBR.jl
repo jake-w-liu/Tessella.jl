@@ -364,8 +364,11 @@ function maketetrahedron!(m)
         m.tdead=m.nb[4*(slot-1)+1]>>4
     else
         m.tmax+=1;slot=m.tmax
-        append!(m.nb,(0,0,0,0));append!(m.tv,(Int32(0),Int32(0),Int32(0),Int32(0)))
-        append!(m.tseg,(0,0,0,0,0,0));append!(m.tsub,(0,0,0,0));push!(m.tmark,Int32(0))
+        # Every entry in the slot is cleared below, fresh or recycled.
+        # Appending tuples of zeros here makes construction quadratic at
+        # Julia -O1, even when the vectors already have enough capacity.
+        resize!(m.nb,4slot);resize!(m.tv,4slot)
+        resize!(m.tseg,6slot);resize!(m.tsub,4slot);resize!(m.tmark,slot)
     end
     for i in 1:4
         m.nb[4*(slot-1)+i]=0;m.tv[4*(slot-1)+i]=0
