@@ -260,3 +260,37 @@ end
     end
 end
 
+@testset "addThruSections reads tag 0 as unset, like _multiBind" begin
+    # Gmsh 4.15.2: tag=0 lofts (3,1) and fresh faces 7-10; a bound tag 0 is
+    # refused ("entity of dimension 3 with tag 0 already exists"); one
+    # positive tag for four lateral faces is refused ("Cannot bind multiple
+    # surfaces to single tag 50"). Tessella bound Volume[0], Surface[0] and
+    # spread the four faces over 50 and fresh tags.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        sq(h,z)=begin
+            ps=[o.add_point(h*a,h*b,z) for (a,b) in ((1,1),(-1,1),(-1,-1),(1,-1))]
+            o.add_curve_loop([o.add_line(ps[i],ps[mod1(i+1,4)]) for i in 1:4])
+        end
+        @test o.add_thru_sections([sq(1,0),sq(0.5,1)];tag=0)==[(3,1)]
+        @test o.add_thru_sections([sq(1,2),sq(0.5,3)];tag=0,makeSolid=false)==
+            [(2,7),(2,8),(2,9),(2,10)]
+        w1=sq(1,4); w2=sq(0.5,5)
+        k0=deepcopy(A.CURRENT[].occ_kernel)
+        @test occursin("multiple surfaces",_errtext(()->
+            o.add_thru_sections([w1,w2];tag=50,makeSolid=false)))
+        @test A.CURRENT[].occ_kernel==k0
+        # one lateral face takes the tag
+        c1=o.add_curve_loop([o.add_circle(0,0,6,1)])
+        c2=o.add_curve_loop([o.add_circle(0,0,7,0.5)])
+        @test o.add_thru_sections([c1,c2];tag=50,makeSolid=false)==[(2,50)]
+        A.model.add("taken")
+        @test o.add_box(0,0,0,1,1,1;tag=0)==0
+        @test occursin("already exists",_errtext(()->
+            o.add_thru_sections([sq(1,0),sq(0.5,1)];tag=0)))
+    finally
+        A.finalize()
+    end
+end

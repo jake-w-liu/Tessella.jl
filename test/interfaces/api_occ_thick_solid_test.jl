@@ -118,3 +118,26 @@ end
         A.finalize()
     end
 end
+
+@testset "addThickSolid reads tag 0 as unset, like _multiBind" begin
+    # Gmsh 4.15.2: next to box 1, tag=0 gives (3,2) and tag=7 (3,7); a bound
+    # Volume[0] refuses tag 0 ("OpenCASCADE volume with tag 0 already
+    # exists"). Tessella bound Volume[0].
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        b=occ.add_box(5,0,0,1,1,1)
+        @test occ.add_thick_solid(b,Int[],-0.1;tag=0)==2
+        @test occ.add_thick_solid(b,Int[],-0.1;tag=7)==7
+        A.model.add("taken")
+        @test occ.add_box(0,0,0,1,1,1;tag=0)==0
+        b=occ.add_box(5,0,0,1,1,1)
+        k0=deepcopy(A.CURRENT[].occ_kernel)
+        @test occursin("already exists",_errtext(()->
+            occ.add_thick_solid(b,Int[],-0.1;tag=0)))
+        @test A.CURRENT[].occ_kernel==k0
+    finally
+        A.finalize()
+    end
+end

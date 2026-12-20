@@ -772,16 +772,18 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
     parametrization in ("","ChordLength","Centripetal","IsoParametric") ||
         throw(ArgumentError(
             "$caller: unknown parametrization '$parametrization'"))
+    # `OCC_Internals::addThruSections` refuses a bound tag ≥ 0; `_multiBind`
+    # then allocates for any tag ≤ 0, so tag 0 means "next free".
+    if requested>=0 && haskey(kernel.bindings,(dim,requested))
+        throw(ArgumentError("$caller: OCC $(dim==3 ? "Volume" : "Surface")" *
+            "[$requested] already exists"))
+    end
+    requested==0 && (requested=-1)
     allocated=dim==3 ?
         _model_occ_next_tag(kernel,3,requested,caller) :
         -1   # surface mode: every face gets its own tag; `tag` binds the first
-    if dim==3
-        haskey(kernel.bindings,(3,allocated)) && throw(ArgumentError(
-            "$caller: OCC Volume[$allocated] already exists"))
-    elseif requested>=0
-        haskey(kernel.bindings,(2,requested)) && throw(ArgumentError(
-            "$caller: OCC Surface[$requested] already exists"))
-    end
+    dim==3 && haskey(kernel.bindings,(3,allocated)) && throw(ArgumentError(
+        "$caller: OCC Volume[$allocated] already exists"))
 
     # ── Stage 1: resolve wires, read member uses (no mutation) ──
     uses_per_wire=Vector{Vector{Tuple{UInt64,Bool}}}(undef,nsec)
@@ -879,6 +881,12 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
     # Two sections always loft ruled (`BRepOffsetAPI_ThruSections::Build`);
     # maxDegree only bounds the smooth approximation, never below 2.
     ruled=make_ruled || nsec==2
+    # `_multiBind` binds one requested tag to the first face and refuses the
+    # second ("Cannot bind multiple surfaces to single tag"), so a surface
+    # loft with several faces takes no positive tag.
+    !make_solid && requested>0 && (ruled ? (nsec-1)*ne : ne)>1 &&
+        throw(ArgumentError(
+            "$caller: Cannot bind multiple surfaces to single tag $requested"))
     if ruled
         vbar=_loft_vparams(centers,parametrization,caller)
     else
@@ -2196,6 +2204,12 @@ _model_occ_thick_solid(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
 function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
                                 offset;caller="OCC.addThickSolid")
     kernel=m.occ_kernel
+    # Gmsh refuses a bound tag ≥ 0 before building; `_multiBind` allocates
+    # for any tag ≤ 0.
+    requested=_model_occ_requested_tag(tag,caller)
+    requested>=0 && haskey(kernel.bindings,(3,requested)) && throw(
+        ArgumentError("$caller: OCC Volume[$requested] already exists"))
+    requested==0 && (requested=-1)
     vt=abs(_model_occ_requested_tag(volume_tag,caller))
     vid=get(kernel.bindings,(3,vt),nothing)
     vid===nothing && throw(ArgumentError("$caller: unknown OCC Volume[$vt]"))
@@ -2423,7 +2437,7 @@ function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
             "$caller: thick shell has too few faces"))
         push!(shell_tags,_occ_shell_from_uses!(m,shell_uses,caller))
     end
-    _model_occ_add_volume!(m,shell_tags;tag)
+    _model_occ_add_volume!(m,shell_tags;tag=requested)
 end
 
 # Vertices of a half-space intersection {x : n̂ᵢ·x ≤ bᵢ} — triple-plane
