@@ -3499,12 +3499,30 @@ function _geo_occ_orient_loop(m::GeoModel,ids::Vector{Int})
     end
     s==e || return (Int[],false)
     first(ids)<0 && (chain=reverse!(-chain))
-    # `BRepTools_WireExplorer` walks the closed wire from its first edge,
-    # the first curve listed (Gmsh 4.15.2's loft of twist.geo's loop
-    # {1:4} meets its faces along curves 1, -4, 3, -2)
-    k=findfirst(c->abs(c)==t0,chain)
+    # `BRepTools_WireExplorer` walks the closed wire from its first stored
+    # edge: the first curve listed (Gmsh 4.15.2's loft of twist.geo's loop
+    # {1:4} meets its faces along curves 1, -4, 3, -2), or, once
+    # `ShapeExtend_WireData::Reverse` has reversed the edge sequence of a
+    # wire whose first curve was negative, the last curve listed (Gmsh
+    # 4.15.2: {-4,-3,-2,-1} bounds its face by -1,-4,-3,-2 and
+    # {-1,-4,-3,-2} by -2,-1,-4,-3).
+    start=first(ids)<0 ? abs(last(ids)) : t0
+    k=findfirst(c->abs(c)==start,chain)
     chain=vcat(chain[k:end],chain[1:k-1])
     return (chain,true)
+end
+
+# A `Curve Loop` record: under OpenCASCADE `addWire` chains the curves in
+# their listed order (`_geo_occ_orient_loop`); the built-in
+# `SortEdgesInLoop` stays the fallback for lists `MakeWire` cannot chain in
+# order (Gmsh rejects those with "Curve loop is not closed"; Tessella keeps
+# sorting them) and is the only rule under the built-in factory.
+function _geo_curve_loop_order(m::GeoModel,curves::Vector{Int},occ::Bool)
+    if occ
+        (ordered,ok)=_geo_occ_orient_loop(m,curves)
+        ok && return (ordered,true)
+    end
+    return _geo_sort_loop_partial(m,curves)
 end
 
 # `SortEdgesInLoop` (`reorient=false`) — chains signed curve tags by oriented
@@ -8995,15 +9013,11 @@ function _exec_line!(m::GeoModel,line::AbstractString,
                                 literal_zero=zero_literal)
         delete!(m.derived_loops,t)
         if all(id->haskey(m.curves,abs(id)),curves)
-            # `SortEdgesInLoop` stores the chained prefix even on a dead-end.
-            (ordered,ok)=Base.inferencebarrier(_geo_sort_loop_partial)(m,curves)
-            if !ok && allocator_state!==nothing &&
-               allocator_state.factory===:opencascade
-                # OCC `addWire` ignores the curve signs: `MakeWire` orients
-                # each connected edge itself (twist.geo's ellipse loop).
-                (occ_ordered,occ_ok)=_geo_occ_orient_loop(m,curves)
-                occ_ok && ((ordered,ok)=(occ_ordered,true))
-            end
+            # OCC `addWire` chains the listed curves (twist.geo's ellipse
+            # loop, reversed-wire starts); `SortEdgesInLoop` stores the
+            # chained prefix even on a dead-end.
+            (ordered,ok)=Base.inferencebarrier(_geo_curve_loop_order)(m,curves,
+                allocator_state!==nothing && allocator_state.factory===:opencascade)
             m.loops[t]=ordered
             ok || (_geo_msg_error!(context,"Curve loop $t is wrong");
                    _geo_yyerror!(context,"Could not add curve loop"))
