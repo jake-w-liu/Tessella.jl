@@ -2317,9 +2317,11 @@ end
 # scaled Jacobian measure sampled at the family's interpolation points —
 # det(J)/(|c1|·|c2|·|c3|) for volume families, |c1×c2|/(|c1|·|c2|) for
 # surface families (the unsigned scaled-Jacobian analogue of the 2-D map,
-# since a Gram bound cannot rank element orientation).  Elements failing
-# the certificate on entry are frozen: the pass improves certified-valid
-# meshes and never repairs (or further degrades) folded ones.
+# since a Gram bound cannot rank element orientation).  No accepted move
+# leaves an incident element uncertified, so the pass never folds an
+# element; one that enters folded is repaired when a single move certifies
+# every element around the node (a fan whose interior mid was pushed 0.12
+# off its edge goes from -0.089 to +0.19), as upstream untangles.
 
 # Interpolation-point sample sets per family.  The ten type-11 points are
 # the corners and edge midpoints of the reference tet; the surface
@@ -2850,9 +2852,9 @@ of its incident elements — `det J/(|c1|·|c2|·|c3|)` for volume families,
 interpolation points.  A candidate position is kept only when the exact
 Bernstein certificate stays positive on every touched element *and* the
 sampled minimum strictly improves; otherwise the node is restored
-bit-for-bit.  Elements entering the pass without a positive certificate
-can never accept a candidate, so the pass neither creates nor repairs
-inverted elements.  `itermax` bounds the per-node descent steps, `passes`
+bit-for-bit.  The pass therefore never creates an inverted element; an
+element entering it without a positive certificate is repaired when one
+move certifies all elements around the node.  `itermax` bounds the per-node descent steps, `passes`
 bounds global sweeps (a sweep without any accepted move stops early),
 `fraction` sets the initial step as a fraction of the supporting length,
 `hmin_fraction` stops the descent below that fraction, and `tolerance` is

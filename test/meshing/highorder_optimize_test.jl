@@ -6,8 +6,9 @@
 # Acceptance   : every relocation keeps the exact cubic-Bernstein positivity
 #                certificate on each incident element AND strictly improves
 #                the minimum scaled Jacobian sampled at the ten type-11
-#                interpolation points; a folded element can never accept a
-#                candidate (the pass neither creates nor repairs inversions).
+#                interpolation points; no move leaves an element folded, and
+#                a folded one is repaired only by a move that certifies all
+#                elements around the node.
 # Independence : quality is re-checked by an INDEPENDENT loop-form detJ
 #                sampler on the degree-6 barycentric lattice (distinct from
 #                the engine's 10-point scaled-Jacobian samples).
@@ -238,6 +239,16 @@ end
         @test p.coords == before                   # single-tet: all mids are
                                                  # boundary supports anyway
         @test p2_min_jacobian(p) < 0               # unchanged certificate
+    end
+
+    @testset "a move that certifies every incident element repairs a fold" begin
+        coords, tet10, _, _, _ =
+            _opt_fan10(moves=Dict((1,5)=>(0.12/sqrt(2),-0.12/sqrt(2),0.0)))
+        p = P2Mesh(coords, tet10; require_positive_tets=false)
+        @test p2_min_jacobian(p) < 0
+        moved = optimize_p2_tet_interior!(p.coords, p.tet10, trues(nnodes(p));
+                                          itermax=60, passes=10)
+        @test moved[1] >= 1 && p2_min_jacobian(p) > 0
     end
 
     @testset "already-good straight mesh is a no-op" begin
