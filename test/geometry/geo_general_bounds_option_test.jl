@@ -73,3 +73,32 @@ end
                              "General.Clip0D=Print.Parameter; SetChanged;"]
     @test ex.strings["s7"]==["vim %s"]
 end
+
+# The `tPoint` action multiplies a Point's coordinates and mesh size by
+# `Geometry.ScalingFactor`; the option used to be ignored. Gmsh 4.15.2 on this
+# script puts the Points at (2,0,0), (0,2,0) and (0,0,2), and the later
+# (unscaled) `MeshSize` 0.5 splits the 2√2-long Curve into 6 segments.
+@testset "geo Geometry.ScalingFactor scales Point" begin
+    dir=mktempdir()
+    path=joinpath(dir,"scaling.geo")
+    write(path,"""
+        Geometry.ScalingFactor = 2;
+        Point(1) = {1, 0, 0, 0.5}; Point(2) = {0, 1, 0, 0.5}; Line(1) = {1, 2};
+        Point(3) = {0, 0, 1};
+        MeshSize{1, 2} = 0.5;
+        Mesh 1;
+        """)
+    ex=execute_geo(path)
+    @test isempty(ex.errors)
+    @test [collect(ex.model.points[p]) for p in 1:3]==
+          [[2.0,0.0,0.0],[0.0,2.0,0.0],[0.0,0.0,2.0]]
+    Tessella.API.initialize()
+    try
+        Tessella.API.option("General.Terminal",0)
+        Tessella.API.open(path)
+        # 7 Curve nodes plus the free Point 3.
+        @test length(Tessella.API.mesh.get_nodes()[1])==8
+    finally
+        Tessella.API.finalize()
+    end
+end

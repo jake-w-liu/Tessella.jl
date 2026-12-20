@@ -8728,14 +8728,17 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         # FExpr-comma components, not a RecursiveListOfDouble: `a[]` splices
         # and `:` ranges are syntax errors upstream.
         values=_geo_exec_vexpr(mm.captures[2],4,context,"$caller coordinates")
-        lc=values[4]
+        # The `tPoint` action multiplies the coordinates and the mesh size by
+        # `Geometry.ScalingFactor` before adding the point in either kernel.
+        scale=something(_geo_option_number(context,"Geometry",0,"ScalingFactor"),1.0)
+        x,y,z,lc=scale*values[1],scale*values[2],scale*values[3],scale*values[4]
         # `AddToTemporaryBoundingBox` — every `Point` statement feeds the
         # parse-time `CTX::instance()->lc` (also on a failed add upstream).
-        _geo_exec_temp_bbox_add!(context,values[1],values[2],values[3])
+        _geo_exec_temp_bbox_add!(context,x,y,z)
         _geo_dup_entity!(context,haskey(m.points,trunc(Int,tag)),
                          :point,"point",tag,zero_literal,allocator_state) &&
             return
-        t=Base.inferencebarrier(add_point!)(m,values[1],values[2],values[3];
+        t=Base.inferencebarrier(add_point!)(m,x,y,z;
                    tag=tag,mesh_size=lc>0 ? lc : 1.0,
                    _zero_literal=zero_literal)
         # `gmshVertex` keeps the `lc` component verbatim — `lc <= 0` is the
