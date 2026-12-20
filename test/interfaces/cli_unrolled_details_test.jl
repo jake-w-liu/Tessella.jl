@@ -100,3 +100,38 @@ end
         @test occursin("Volume(1) = {1};\nTransfinite Volume {1};\n",read(out,String))
     end
 end
+
+# Reversed curve and surface meshes survive `-0` (Gmsh 4.15.2 writes this
+# exact text: `Reverse Line` after the curve, `Reverse Surface` after
+# `Recombine Surface`).
+@testset "CLI -0 writes reversed curve and surface meshes" begin
+    mktempdir() do dir
+        geo=joinpath(dir,"reverse.geo")
+        write(geo,"""
+            Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Point(3)={1,1,0,0.5}; Point(4)={0,1,0,0.5};
+            Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+            Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+            Recombine Surface{1};
+            Reverse Curve{1};
+            Reverse Surface{1};
+            """)
+        out=joinpath(dir,"reverse.geo_unrolled")
+        Tessella.CLI.main([geo,"-0","-o",out])
+        @test read(out,String)=="""
+            cl__1 = 0.5;
+            Point(1) = {0, 0, 0, cl__1};
+            Point(2) = {1, 0, 0, cl__1};
+            Point(3) = {1, 1, 0, cl__1};
+            Point(4) = {0, 1, 0, cl__1};
+            Line(1) = {1, 2};
+            Reverse Line {1};
+            Line(2) = {2, 3};
+            Line(3) = {3, 4};
+            Line(4) = {4, 1};
+            Curve Loop(1) = {1, 2, 3, 4};
+            Plane Surface(1) = {1};
+            Recombine Surface {1};
+            Reverse Surface {1};
+            """
+    end
+end

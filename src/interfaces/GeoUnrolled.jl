@@ -90,6 +90,8 @@ function write_geo_unrolled(io::IO,m::GeoModel)
             println(io,"Transfinite Curve {$signed} = $(tf.num_nodes) " *
                 "Using $kindname $(_gnum(tf.coef));")
         end
+        # `gmshEdge::writeGEO` spells a reversed curve mesh `Reverse Line`.
+        get(m.meshing.reverse,(1,tag),false) && println(io,"Reverse Line {$tag};")
     end
     emitted_loops=Set{Int}()
     for tag in sort!(collect(keys(m.surfaces)))
@@ -113,6 +115,7 @@ function write_geo_unrolled(io::IO,m::GeoModel)
            haskey(m.meshing.recombine,(3,tag))
             println(io,"Recombine Surface {$tag};")
         end
+        get(m.meshing.reverse,(2,tag),false) && println(io,"Reverse Surface {$tag};")
         for (edim,etag) in get(m.embeds,(2,tag),NTuple{2,Int}[])
             # `GFace::writeGEO` spells embedded curves `Line {..}`.
             println(io,"$(edim==1 ? "Line" : _DIM_NAMES[edim+1]) {$etag} In Surface {$tag};")
