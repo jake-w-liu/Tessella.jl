@@ -13975,7 +13975,8 @@ end
 #   `MARKER_TAG= name`/`MARKER_ELEMS= n` boundary-element lists. Element type
 #   identifiers are the VTK codes: 3=line, 5=triangle, 9=quadrilateral,
 #   10=tetrahedron, 12=hexahedron, 13=prism, 14=pyramid; connectivity is
-#   0-based and already in Gmsh vertex order. `%` starts a comment line.
+#   0-based in VTK vertex order, which is Gmsh's except that Gmsh's writer
+#   (getVertexVTK) lists a prism's triangles reversed. `%` starts a comment line.
 #   Marker *i* (1-based) becomes physical tag *i* and, on domain elements
 #   (NELEM), physical tag 0; elementary entity tags are 1 for NELEM records
 #   and *i* for marker records. Marker names are returned as
@@ -14003,10 +14004,14 @@ end
 
 # SU2 element-type identifier → (Gmsh type, file node count). Connectivity
 # follows VTK ordering, which coincides with the Gmsh vertex order for every
-# supported family, so no permutation is needed.
+# supported family except the prism: Gmsh 4.15.2 writes SU2 cells through
+# MPrism::getVertexVTK = (0,2,1,3,5,4), reversing both triangles.
 const _SU2_ELEMENT_TYPES=Dict{Int,Tuple{Int,Int}}(
     3=>(1,2),5=>(2,3),9=>(3,4),10=>(4,4),12=>(5,8),13=>(6,6),14=>(7,5))
 const _SU2_WRITE_TABLE=Dict{Int,Int}(1=>3,2=>5,3=>9,4=>10,5=>12,6=>13,7=>14)
+# File slot k ↔ Gmsh node perm[k]; the prism permutation is an involution,
+# so reading and writing share it.
+const _SU2_NODE_ORDER=Dict{Int,NTuple{6,Int}}(6=>(1,3,2,4,6,5))
 
 function _su2_next(io)
     # Next meaningful line: blank lines and `%` comments are skipped.
@@ -14055,6 +14060,8 @@ function _su2_element_row(line::AbstractString,caller::AbstractString,
     end
     index=length(fields)==arity+2 ?
         _unv_int(fields[end],caller,".su2 element index") : Int64(-1)
+    order=get(_SU2_NODE_ORDER,msh,nothing)
+    order===nothing || (nodes=nodes[collect(order)])
     return msh,nodes,index
 end
 
@@ -14323,10 +14330,11 @@ function write_su2(path,input_mesh)
         for block in m.blocks
             msh_dimension(block.msh)==ndime || continue
             su2type=_SU2_WRITE_TABLE[block.msh];arity=size(block.nodes,1)
+            order=get(_SU2_NODE_ORDER,block.msh,nothing)
             for j in 1:size(block.nodes,2)
                 print(io,su2type)
                 for k in 1:arity
-                    print(io," ",block.nodes[k,j]-1)
+                    print(io," ",block.nodes[order===nothing ? k : order[k],j]-1)
                 end
                 println(io," ",eidx);eidx+=1
             end
@@ -14346,9 +14354,10 @@ function write_su2(path,input_mesh)
             println(io,"MARKER_ELEMS= $(length(cells))")
             for (bi,j) in cells
                 block=m.blocks[bi];arity=size(block.nodes,1)
+                order=get(_SU2_NODE_ORDER,block.msh,nothing)
                 print(io,_SU2_WRITE_TABLE[block.msh])
                 for k in 1:arity
-                    print(io," ",block.nodes[k,j]-1)
+                    print(io," ",block.nodes[order===nothing ? k : order[k],j]-1)
                 end
                 println(io)
             end
