@@ -654,12 +654,14 @@ end
 # incident-vertex centroid with positions re-projected by
 # `model_closest_point`.
 #
-# Bounded-scope deviations from upstream, kept truthful: Tessella does not
-# track per-face boundary-layer column marks, so
-# `getAllBoundaryLayerVertices` is an empty set and every eligible
-# face-owned vertex participates; and periodic-seam vertices are not
-# detected, so the `isSeam` bail-out is omitted.  Both affect only which
-# vertices move, never the move semantics themselves.
+# On a periodic surface a neighbour on a seam curve (`GEdge::isSeam`) takes
+# the side of the seam next to the moving vertex (`reparamMeshEdgeOnFace`),
+# and Relocate2D leaves every vertex with a seam node in its cells where it
+# is (`relocateVertex` returns before moving) — the seam semantics of GEO
+# `OptimizeMesh`, through the same GeoExec helpers.  Bounded-scope
+# deviation from upstream, kept truthful: Tessella does not track per-face
+# boundary-layer column marks, so `getAllBoundaryLayerVertices` is an empty
+# set and every eligible face-owned vertex participates.
 # ══════════════════════════════════════════════════════════════════════════════
 
 # (u,v) of `node` on face `tag`: stored parameters when face-owned, else a
@@ -976,12 +978,34 @@ function _optimize_surface_mixed_linear!(cached::MixedMesh,class,model,pairs,
             push!(get!(Vector{Int},adjacency,slot),index)
         end
         uvmap=Dict{Int,Union{Nothing,NodeParameter}}()
+        seams=GeoExec._geo_seam_curves(model,Int(tag))
+        on_seam(node)=(owner=class.node_entities[node];
+            owner[1]==1 && Int(owner[2]) in seams)
+        # Every (u,v) a curve or point node has on this face: one per side of
+        # a seam, else one.
+        sides=Dict{Int,Vector{NodeParameter}}()
+        here=Ref{Union{Nothing,NodeParameter}}(nothing)
         # Per-face (u,v) lookup: stored parameters for face-owned nodes,
         # `model_parametrization` projections for edge/point-owned
-        # neighbours — `reparamMeshVertexOnFace` upstream.  Accepted moves
+        # neighbours — `reparamMeshVertexOnFace` upstream — and, for a node
+        # on a seam, its side next to the moving vertex.  Accepted moves
         # are written back so later vertices see the updated parametric
         # position just like upstream's setParameter.
         uv_for=function(node)
+            owner=class.node_entities[node]
+            if !isempty(seams) && owner[1] in (0,1)
+                images=get!(sides,node) do
+                    GeoExec._geo_surface_images(model,Int(tag),seams,owner,params[node],
+                        Base.view(coords,:,node);
+                        old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
+                end
+                if length(images)>1
+                    centre=here[]
+                    centre===nothing && return first(images)
+                    return argmin(side->abs2(side[1]-centre[1])+
+                        abs2(side[2]-centre[2]),images)
+                end
+            end
             get!(uvmap,node) do
                 _surface_optimize_uv(model,class,tag,node,coords,params)
             end
@@ -992,6 +1016,9 @@ function _optimize_surface_mixed_linear!(cached::MixedMesh,class,model,pairs,
             for vertex in sort!(collect(keys(adjacency)))
                 in_scope(class.node_entities[vertex]) || continue
                 incident=adjacency[vertex]
+                relocate && !isempty(seams) &&
+                    any(index->any(on_seam,cells[index][2]),incident) && continue
+                here[]=uv_for(vertex)
                 result=relocate ?
                     _surface_relocate_vertex!(coords,uv_for,vertex,incident,
                         cells,model,tag) :
