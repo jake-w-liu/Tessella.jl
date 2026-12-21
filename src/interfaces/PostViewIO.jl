@@ -11,7 +11,9 @@ using ..SizeField: PostViewField, PostViewAnisoField, AbstractField
 using ..Elements: lagrange_nodes
 using ..IO: _GEO_NUMBER_OPTION_TABLE, _msg_log_write
 using LinearAlgebra: inv
-using Printf: @sprintf
+using Printf: @printf, @sprintf
+using ..GmshLibm: _gm_acos,_gm_asin,_gm_atan,_gm_cosh,_gm_log10,_gm_pow,_gm_sinh,_gm_tan,
+                  _gm_tanh,_gm87_atan2,_gm87_cos,_gm87_exp,_gm87_log,_gm87_sin
 
 export PosElement, PosScheme, PosText, PosView, read_pos, write_pos,
        postview_field
@@ -977,21 +979,36 @@ _pos_token_desc(t::_PosToken)=
 # lookup the upstream parser performs — and otherwise rejects unknown
 # identifiers: standalone `.pos` views bind no user variables.
 
-const _POS_FUNCTIONS=Dict{String,Tuple{Int,Function}}(
-    "Exp"=>(1,exp),"Log"=>(1,log),"Log10"=>(1,log10),"Sqrt"=>(1,sqrt),
-    "Sin"=>(1,sin),"Cos"=>(1,cos),"Tan"=>(1,tan),
-    "ASin"=>(1,asin),"ACos"=>(1,acos),"ATan"=>(1,atan),
-    "Asin"=>(1,asin),"Acos"=>(1,acos),"Atan"=>(1,atan),
-    "SinH"=>(1,sinh),"CosH"=>(1,cosh),"TanH"=>(1,tanh),
-    "Sinh"=>(1,sinh),"Cosh"=>(1,cosh),"Tanh"=>(1,tanh),
-    "ASinH"=>(1,asinh),"ACosH"=>(1,acosh),"ATanH"=>(1,atanh),
-    "Asinh"=>(1,asinh),"Acosh"=>(1,acosh),"Atanh"=>(1,atanh),
-    "Fabs"=>(1,abs),"Abs"=>(1,abs),
-    "Floor"=>(1,floor),"Ceil"=>(1,ceil),"Sign"=>(1,sign),
-    "Round"=>(1,round),"Sqrt2"=>(1,x->sqrt(2)*x),
-    "ATan2"=>(2,atan),"Atan2"=>(2,atan),"Hypot"=>(2,hypot),
-    "Fmod"=>(2,rem),"Modulo"=>(2,rem),
-    "Min"=>(0,minimum),"Max"=>(0,maximum),"Rand"=>(1,x->x*rand()))
+# The functions of Gmsh's `FExpr` with its libm and its formulas (`Round`
+# rounds halves up, `Hypot` is `sqrt(a*a+b*b)`), then a few other spellings.
+const _POS_FUNCTIONS=let table=Dict{String,Tuple{Int,Function}}(
+        "Exp"=>(1,_gm87_exp),"Log"=>(1,_gm87_log),"Log10"=>(1,_gm_log10),"Sqrt"=>(1,sqrt),
+        "Sin"=>(1,_gm87_sin),"Cos"=>(1,_gm87_cos),"Tan"=>(1,_gm_tan),
+        "Asin"=>(1,_gm_asin),"Acos"=>(1,_gm_acos),"Atan"=>(1,_gm_atan),
+        "Sinh"=>(1,_gm_sinh),"Cosh"=>(1,_gm_cosh),"Tanh"=>(1,_gm_tanh),
+        "Asinh"=>(1,asinh),"Acosh"=>(1,acosh),"Atanh"=>(1,atanh),
+        "Fabs"=>(1,abs),"Abs"=>(1,abs),
+        "Floor"=>(1,floor),"Ceil"=>(1,ceil),"Sign"=>(1,sign),
+        "Round"=>(1,x->floor(x+0.5)),"Step"=>(1,x->x<0 ? 0.0 : 1.0),
+        "Sqrt2"=>(1,x->sqrt(2)*x),
+        "Atan2"=>(2,_gm87_atan2),"Hypot"=>(2,(a,b)->sqrt(a*a+b*b)),
+        "Fmod"=>(2,rem),"Modulo"=>(2,rem),
+        "Min"=>(0,minimum),"Max"=>(0,maximum),"Rand"=>(1,x->x*rand()))
+    for (alias,name) in ("ArcSin"=>"Asin","ArcCos"=>"Acos","ArcTan"=>"Atan","ArcTan2"=>"Atan2",
+            "ASin"=>"Asin","ACos"=>"Acos","ATan"=>"Atan","ATan2"=>"Atan2","SinH"=>"Sinh",
+            "CosH"=>"Cosh","TanH"=>"Tanh","ASinH"=>"Asinh","ACosH"=>"Acosh","ATanH"=>"Atanh")
+        table[alias]=table[name]
+    end
+    table
+end
+
+# C's libm returns NaN outside a function's domain.
+_pos_domain(f)=try
+    Float64(f())
+catch err
+    err isa DomainError || rethrow()
+    NaN
+end
 
 # `Family.Name[.Sub]` option read — `NumberOption(GMSH_GET)`: live session
 # overrides first, then the generated `DefaultOptions.h` table.
@@ -1046,7 +1063,7 @@ function _pos_atom!(r::_PosReader)::Float64
                 "$caller: unknown function '$(t.text)' at byte $(t.at)"))
             arity,f=spec
             args=Float64[]
-            _pos_peek!(r).kind==:rparen || while true
+            _pos_peek!(r).kind==:rparen ? _pos_take!(r) : while true
                 push!(args,_pos_expr!(r))
                 sep=_pos_take!(r)
                 sep.kind==:comma && continue
@@ -1055,14 +1072,13 @@ function _pos_atom!(r::_PosReader)::Float64
                     _pos_token_desc(sep)))
                 break
             end
-            _pos_peek!(r).kind==:rparen && _pos_take!(r)
             (arity==0 ? !isempty(args) : length(args)==arity) ||
                 throw(ArgumentError(
                     "$caller: function '$(t.text)' expects " *
                     "$(arity==0 ? "at least 1" : string(arity)) " *
                     "arguments (got $(length(args))) at byte $(t.at)"))
             # Variadic entries (Min/Max) take the argument vector itself.
-            return Float64(arity==0 ? f(args) : f(args...))
+            return _pos_domain(()->arity==0 ? f(args) : f(args...))
         end
         t.text=="Pi" && return Float64(pi)
         throw(ArgumentError(
@@ -1077,7 +1093,8 @@ function _pos_power!(r::_PosReader)::Float64
     base=_pos_atom!(r)
     _pos_peek!(r).kind==:caret || return base
     _pos_take!(r)
-    return base^_pos_unary!(r)
+    exponent=_pos_unary!(r)
+    return _pos_domain(()->_gm_pow(base,exponent))
 end
 
 function _pos_unary!(r::_PosReader)::Float64
@@ -1723,13 +1740,48 @@ end
 write_pos(io::IO,view::PosView)=write_pos(io,PosView[view])
 write_pos(io::IO,view::View)=write_pos(io,PosView[PosView(view)])
 function write_pos(path::AbstractString,views::AbstractVector)
-    open(path,"w") do io
-        write_pos(io,views)
+    # Write beside the destination and replace it only when complete, so an
+    # item that is no view leaves an existing file as it was. A file made in a
+    # staging directory has ordinary permissions; `mktemp` makes private ones.
+    target=abspath(path)
+    mktempdir(dirname(target)) do staging
+        temporary=joinpath(staging,"view.pos")
+        open(io->write_pos(io,views),temporary,"w")
+        Base.rename(temporary,target)
     end
     return nothing
 end
 write_pos(path::AbstractString,view::PosView)=write_pos(path,PosView[view])
 write_pos(path::AbstractString,view::View)=write_pos(path,PosView[PosView(view)])
+
+# `PViewData::writeSTL`: one facet per triangle and two per quadrangle of the
+# view, whatever its values. Returns false, leaving an empty file like Gmsh,
+# when the view has no such element.
+function write_view_stl(path::AbstractString,elements)
+    faces=[element.coords for element in elements if
+        element.kind in (:triangle,:quadrangle) && size(element.coords,2) in (3,4)]
+    text=sprint() do io
+        isempty(faces) && return nothing
+        println(io,"solid Created by Gmsh")
+        for x in faces
+            a=(x[1,2]-x[1,1],x[2,2]-x[2,1],x[3,2]-x[3,1])
+            b=(x[1,3]-x[1,1],x[2,3]-x[2,1],x[3,3]-x[3,1])
+            n=(a[2]*b[3]-a[3]*b[2],a[3]*b[1]-a[1]*b[3],a[1]*b[2]-a[2]*b[1])
+            length2=sqrt(n[1]^2+n[2]^2+n[3]^2)
+            length2>0 && (n=n./length2)
+            for corners in (size(x,2)==4 ? ((1,2,3),(1,3,4)) : ((1,2,3),))
+                @printf(io,"facet normal %g %g %g\n  outer loop\n",n...)
+                for k in corners
+                    @printf(io,"    vertex %g %g %g\n",x[1,k],x[2,k],x[3,k])
+                end
+                print(io,"  endloop\nendfacet\n")
+            end
+        end
+        println(io,"endsolid Created by Gmsh")
+    end
+    write(path,text)
+    return !isempty(faces)
+end
 
 """
     postview_field(view::PosView; kwargs...) -> AbstractField

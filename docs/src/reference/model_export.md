@@ -67,6 +67,9 @@ The filename extension is case insensitive. [Import](model_import.md) and
 | Legacy VTK | `.vtk` | ASCII unstructured grid with `CellEntityIds` when physical tags are present |
 | Surface formats | `.stl`, `.mail`, `.off`, `.obj`, `.ply2` | Explicit surface elements, with cell types depending on the format |
 | VRML and X3D | `.wrl`, `.vrml`, `.x3d` | VRML line and face sets or an X3D scene with a companion `*_x3d.html` file |
+| Mesh statistics | `.pos` | A post-processing view with one record per saved element |
+| Model script | `.geo_unrolled` | The built-in geometry, physical groups and size fields as an unrolled GEO script |
+| Options | `.opt` | The options that differ from their defaults, as GEO statements |
 
 PLOT3D (`.p3d`) needs structured grids and CELUM (`.celum`) needs surface
 normals and principal curvatures. The mesh available to `API.write` lacks
@@ -100,6 +103,23 @@ discard metadata or physical names. UNV and Abaqus support
 `Mesh.SaveGroupsOfElements` and `Mesh.SaveGroupsOfNodes` for group output.
 `Mesh.Binary` selects ASCII (0) or binary (1) for MSH and STL.
 
+## Save from a GEO file
+
+`Save "name.ext";` and `Print "name.ext";` write the model of the running
+script with the same writers and the options the script has set, so
+`Mesh.SaveAll`, `Mesh.Binary` and `Mesh.ScalingFactor` apply as above.
+A relative name is resolved against the script. A versioned extension such as
+`.msh2` also sets `Mesh.MshFileVersion` for later `.msh` files, as in Gmsh.
+
+The statistics view in a `.pos` file holds the elementary entity tag of each
+element. `Print.PostElement`, `Print.PostSICN`, `Print.PostSIGE`,
+`Print.PostGamma` and `Print.PostDisto` add the element number and quality
+measures; `Print.PostElementary = 0` removes the entity tag.
+
+`Save View[i] "name.ext";` exports a post-processing view instead: parsed text
+for `.pos`, an MSH 2.2 or 4.1 file for `.msh`, the surface elements for `.stl`
+and one row per element and step for `.txt` and any other extension.
+
 ## Choose an MSH version
 
 `.msh` uses `Mesh.MshFileVersion` (default 4.1). A versioned extension
@@ -122,6 +142,10 @@ export. `API.write` requires MSH 4.1 for a mesh with partition or ghost
 records. The CLI can also write [split MSH 2.2 files](partitioned_tets.md)
 with owner and ghost destination numbers in the element tags. These files
 omit the generated interface cells.
+
+Like Gmsh, the file holds no parametric node coordinates by default. The
+command-line flag `-save_parametric` or `Mesh.SaveParametric = 1` in a GEO file
+adds them for nodes on curves and surfaces.
 
 The MSH writer validates and writes a temporary file before replacing the
 destination. On a partitioned mesh, `Mesh.PartitionTopologyFile = 1` writes

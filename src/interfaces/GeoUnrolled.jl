@@ -7,8 +7,9 @@ action. Every model entity emits one `.geo` statement in a fixed order:
 followed by its `Transfinite Curve`, each surface preceded by its lazily
 emitted `Curve Loop`s and followed by `Transfinite Surface`/`Recombine
 Surface`/`In` embeds, each volume preceded by its `Surface Loop`s and
-followed by `Transfinite Volume`, then physical groups. `Nurbs` curves
-write their control points, knots and degree like `gmshEdge::writeGEO`.
+followed by `Transfinite Volume`, then physical groups, size fields and
+the background field. `Nurbs` curves write their control points, knots and
+degree like `gmshEdge::writeGEO`.
 Periodic constraints and `BSpline Surface`/`Nurbs Surface` records do not
 serialize into the unrolled format upstream and are dropped, matching the
 observed 4.15.2 output.
@@ -89,14 +90,32 @@ function _unrolled_physical_statement(dim,tag,name)
     return "Physical $(_DIM_NAMES[dim+1])$label = "
 end
 
+# `writeFieldGEO`: every field by tag, its options by name, then the
+# background field. Gmsh also lists the options left at their default; only
+# the ones the script set are written here, which reads back the same field.
+function _unrolled_fields(io::IO,fields,background::Integer)
+    for tag in sort!(collect(keys(fields)))
+        spec=fields[tag]
+        println(io,"Field[$tag] = $(spec.kind);")
+        for name in sort!(collect(keys(spec.options)))
+            println(io,"Field[$tag].$name = $(spec.options[name]);")
+        end
+    end
+    background>0 && println(io,"Background Field = $background;")
+    return nothing
+end
+
 """
-    write_geo_unrolled(io::IO, m::GeoModel)
-    write_geo_unrolled(path::AbstractString, m::GeoModel)
+    write_geo_unrolled(io::IO, m::GeoModel; fields=Dict(), background=0)
+    write_geo_unrolled(path::AbstractString, m::GeoModel; fields=Dict(), background=0)
 
 Serialize `m` as a `.geo_unrolled` script matching the Gmsh 4.15.2 `-0`
-output documented in the module header.
+output documented in the module header. `fields` maps field tags to records
+with a `kind` and an `options` dictionary of evaluated `.geo` values, such as
+`GeoExecution.params.fields`; `background` is the background field's tag, or
+0 for none.
 """
-function write_geo_unrolled(io::IO,m::GeoModel)
+function write_geo_unrolled(io::IO,m::GeoModel;fields=Dict{Int,Any}(),background::Integer=0)
     clmap=Dict{Float64,Int}();clnames=String[]
     point_lines=String[]
     for tag in sort!(collect(keys(m.points)))
@@ -227,6 +246,7 @@ function write_geo_unrolled(io::IO,m::GeoModel)
         println(io,_unrolled_physical_statement(dim,tag,name) *
             "{$(join(entities,", "))};")
     end
+    _unrolled_fields(io,fields,background)
     counts=length.(dropped)
     sum(counts)==0 || @warn "Exporting non 'built-in' CAD kernel entities in .geo " *
         "format is for debugging only: $(counts[1]) curves, $(counts[2]) surfaces " *
@@ -235,10 +255,10 @@ function write_geo_unrolled(io::IO,m::GeoModel)
     return nothing
 end
 
-function write_geo_unrolled(path::AbstractString,m::GeoModel)
-    open(path,"w") do io
-        write_geo_unrolled(io,m)
-    end
+function write_geo_unrolled(path::AbstractString,m::GeoModel;kwargs...)
+    # Serialize completely first: a failure must not truncate an older file.
+    text=sprint(io->write_geo_unrolled(io,m;kwargs...))
+    write(path,text)
     return path
 end
 

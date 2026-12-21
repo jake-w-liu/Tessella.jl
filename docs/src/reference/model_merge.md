@@ -32,8 +32,9 @@ how Tessella handles incoming tags.
   offset incoming node and element labels by the current tag maxima.
   This offset does not give every entity or physical group a new tag.
   Enable `Mesh.MedImportGroupsOfNodes` to import MED node groups as point
-  elements. STL welds incoming facets onto one discrete surface with the
-  lowest available positive surface tag.
+  elements. STL, OFF, OBJ, PLY and PLY2 files add one discrete surface,
+  tagged one past the largest surface tag of the model as in Gmsh. STL
+  welds its incoming facets on that surface.
 - **MSH data sections** add views for incoming data only. Existing data
   sections and views are retained without creating duplicate views.
   [POS files](session_pos_import.md) add list views only.

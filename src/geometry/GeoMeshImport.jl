@@ -649,10 +649,12 @@ function _geo_import_zero_groups!(m,groups,prior=nothing)
     return nothing
 end
 
-function _geo_import_mesh_file!(m,context,file,caller)
+function _geo_import_mesh_file!(m,context,file,caller;match::Bool=true)
     io_mod=getfield(parentmodule(@__MODULE__),:IO)
-    if lowercase(splitext(file)[2]) in io_mod._HDF_MESH_EXTENSIONS
-        _geo_match_active(m,context) && throw(ArgumentError(
+    extension=lowercase(splitext(file)[2])
+    if extension in io_mod._HDF_MESH_EXTENSIONS
+        # OpenFile matches a CGNS mesh to the model, and reads MED as it is.
+        extension==".cgns" && _geo_match_active(m,context) && throw(ArgumentError(
             "$caller: geometric matching requires MSH input"))
         node_groups=!iszero(_geo_option_number(context,"Mesh",0,"MedImportGroupsOfNodes"))
         mixed=io_mod._read_hdf_mesh(file;node_groups)
@@ -677,7 +679,7 @@ function _geo_import_mesh_file!(m,context,file,caller)
     # mesh onto the current model's entities instead of merging it. OpenFile
     # tests the option before any read, so matching pairs entities by geometry
     # even when the file reuses the model's tags.
-    _geo_match_active(m,context) &&
+    match && _geo_match_active(m,context) &&
         return _geo_match_mesh_file!(m,context,file,caller)
     _geo_import_cleared_native_factory!(m,context,file,caller) && return nothing
     switch_tags=_geo_mesh_switch_tags(context)

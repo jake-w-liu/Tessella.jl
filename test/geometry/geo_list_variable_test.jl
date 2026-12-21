@@ -84,7 +84,8 @@ end
             "Incompatible array dimensions in affectation",
         "a[] = {1,2}; a[] *= 2;"=>"Operators *= and /= not available for lists",
         "newp[] = {1};"=>"read-only",
-        "a[] = {1:65537};"=>"expanded list exceeds 65536 entries",
+        "a[] = {1:$(Tessella.IO._MAX_GEO_LIST_ITEMS+1)};"=>
+            "expanded list exceeds $(Tessella.IO._MAX_GEO_LIST_ITEMS) entries",
         "a[] = {}; Point(1)={0,0,0,1}; Line(1)=a[];"=>"Could not add line",
         "Point(1)={0,0,0,1}; Point(2)={1,0,0,1}; Line(1)=1,2;"=>
             "syntax error (,)",

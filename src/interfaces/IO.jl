@@ -1691,8 +1691,9 @@ binary solids, form one surface mesh. Coincident vertices within `merge_tol`
 (relative to the bounding-box diagonal) are merged across solids. As in
 Gmsh's `readSTL`, facet normals are not used, and a facet whose corners weld
 together is skipped with a warning (with the nodes only it used). Repeated
-triangles are rejected. File, total facet, and unique-node ceilings are
-checked before their corresponding bulk allocations.
+triangles are rejected. A solid without facets gives an empty mesh. File,
+total facet, and unique-node ceilings are checked before their corresponding
+bulk allocations.
 """
 read_stl(path; kwargs...)=first(_read_stl_welded(path; kwargs...))
 
@@ -1730,12 +1731,14 @@ function _read_stl_welded(path; merge_tol=1e-9,
             count=_stl_binary_facet_count(io,bytes)
             seekstart(io)
             count===nothing && return _read_stl_ascii(io,facet_limit)
-            count>0 || throw(ArgumentError("read_stl: binary STL contains no facets"))
+            count==0 && return NTuple{9,Float64}[]
             count<=typemax(Int32) || throw(ArgumentError("read_stl: binary facet count exceeds Int32"))
             count<=facet_limit || throw(ArgumentError(
                 "read_stl: binary facet count $count exceeds max_facets=$facet_limit"))
             return _read_stl_binary(io,Int(count))
         end
+        # What a writer leaves for a mesh without surface elements.
+        isempty(tris_xyz) && return Mesh(zeros(3,0)),Int64[]
         out,corners=_weld_stl_facets(tris_xyz, mtol, node_limit)
         # Welded STL soups routinely contain non-manifold edges and sliver
         # triangles (Gmsh keeps them); only invalid indices, non-finite
@@ -1788,7 +1791,7 @@ _stl_scanf_double(s::AbstractString)=_gm_scanf_double(s)
 function _read_stl_ascii(stream::Base.IO,facet_limit::Int=Int(typemax(Int32)))
     tris = NTuple{9,Float64}[]
     verts = NTuple{3,Float64}[]
-    infacet=false;inloop=false
+    infacet=false;inloop=false;solid=false
     for line in eachline(stream)
         s = split(strip(line))
         isempty(s) && continue
@@ -1824,12 +1827,13 @@ function _read_stl_ascii(stream::Base.IO,facet_limit::Int=Int(typemax(Int32)))
             push!(tris,(verts[1]...,verts[2]...,verts[3]...));empty!(verts);infacet=false
         elseif tok=="solid" || tok=="endsolid"
             (!infacet&&!inloop) || throw(ArgumentError("read_stl: $tok appeared inside a facet"))
+            solid=true
         else
             throw(ArgumentError("read_stl: unexpected ASCII STL record '$line'"))
         end
     end
     (!infacet&&!inloop&&isempty(verts)) || throw(ArgumentError("read_stl: incomplete ASCII facet"))
-    isempty(tris) && throw(ArgumentError("read_stl: ASCII STL contains no complete facets"))
+    solid || throw(ArgumentError("read_stl: file contains neither a solid nor a facet"))
     return tris
 end
 
@@ -2182,12 +2186,18 @@ GeoParams(mesh_size_min::Real, mesh_size_max::Real, random_seed::Integer,
 
 const _PHYS_DIM = Dict("Point"=>0, "Curve"=>1, "Line"=>1, "Surface"=>2, "Volume"=>3)
 
-const _MAX_GEO_STATEMENT_BYTES=1_000_000
+# One statement can list every entity of a group: 2 MiB hold some 300,000
+# tags. Longer text would run into PCRE's match limit.
+const _MAX_GEO_STATEMENT_BYTES=2_097_152
 const _MAX_GEO_EXPRESSION_BYTES=65_536
 const _MAX_GEO_EXPRESSION_TOKENS=4_096
 const _MAX_GEO_EXPRESSION_DEPTH=128
-const _MAX_GEO_LIST_ITEMS=65_536
-const _MAX_GEO_CONTEXT_LIST_ITEMS=1_000_000
+# Gmsh has no list limit. A script names a range by its ends alone, so a
+# mistyped one could ask for any amount of memory; these ceilings (32 MiB of
+# values in a list, 256 MiB in all variables) lie above real scripts, which
+# list every point or surface of a model in one group.
+const _MAX_GEO_LIST_ITEMS=4_194_304
+const _MAX_GEO_CONTEXT_LIST_ITEMS=33_554_432
 
 struct _GeoNumericListTerm
     first::Float64
@@ -2790,6 +2800,28 @@ function _geo_context_set_list!(context::_GeoNumericContext,name::String,
     end
     delete!(context.unavailable,name)
     delete!(context.unavailable_lists,name)
+    return nothing
+end
+
+# `x[] += list` on a stored list grows it in place, so a script that appends
+# one entity per statement stays linear in the number of entities.
+function _geo_context_append_list!(context::_GeoNumericContext,name::String,
+                                   rhs::Vector{Float64},caller::AbstractString)
+    values=haskey(context.unavailable_lists,name) ? nothing : get(context.lists,name,nothing)
+    if values===nothing || values===rhs
+        combined=append!(_geo_context_list(context,name,caller),rhs)
+        return _geo_context_set_list!(context,name,combined,caller)
+    end
+    length(values)+length(rhs)<=_MAX_GEO_LIST_ITEMS || throw(ArgumentError(
+        "$caller: $name exceeds $_MAX_GEO_LIST_ITEMS entries"))
+    stored=context.stored_list_items+length(rhs)
+    stored<=_MAX_GEO_CONTEXT_LIST_ITEMS || throw(ArgumentError(
+        "$caller: stored numeric lists exceed $_MAX_GEO_CONTEXT_LIST_ITEMS entries"))
+    append!(values,rhs)
+    context.stored_list_items=stored
+    push!(context.list_variables,name)
+    isempty(values) || (context.values[name]=values[1])
+    delete!(context.unavailable,name)
     return nothing
 end
 
@@ -6130,9 +6162,14 @@ function _geo_string_dispatch(name::String,rest::String,
             return joinpath(Sys.BINDIR,Base.julia_exename())
         name=="OnelabAction" && return context.native_onelab_action
         name=="CurrentFileName" && return basename(context.file_name)
-        (name=="CurrentDirectory" || name=="CurrentDir") &&
-            return isempty(context.file_name) ?
-                "" : dirname(abspath(context.file_name))*"/"
+        if name=="CurrentDirectory" || name=="CurrentDir"
+            # The directory part of `GetAbsolutePath`, with the platform's
+            # separators and a trailing one.
+            isempty(context.file_name) && return ""
+            directory=dirname(abspath(context.file_name))
+            return endswith(directory,Base.Filesystem.path_separator) ? directory :
+                directory*Base.Filesystem.path_separator
+        end
         name=="Empty" && return "" # tEmpty? — not a Gmsh token; leave to var
         if haskey(context.strings,name)
             values=context.strings[name]
@@ -7658,6 +7695,28 @@ function _geo_symbol_payload(context::_GeoNumericContext,name::String,
     return Float64[]
 end
 
+# The values of `{1, 2.5, -3e4}`, a braced list of plain decimal literals such
+# as a written-out group or view, or `nothing` for any other list. The
+# expression evaluator would look at every entry several times.
+function _geo_literal_list(source::String)
+    bytes=codeunits(source);last=length(bytes)
+    last>2 && bytes[1]==UInt8('{') && bytes[last]==UInt8('}') || return nothing
+    for k in 2:last-1
+        b=bytes[k]
+        UInt8('0')<=b<=UInt8('9') || b in (UInt8(','),UInt8('.'),UInt8('+'),UInt8('-'),
+            UInt8('e'),UInt8('E'),UInt8(' '),UInt8('\t'),UInt8('\n'),UInt8('\r')) ||
+            return nothing
+    end
+    values=Float64[]
+    for token in eachsplit(SubString(source,2,last-1),',')
+        value=tryparse(Float64,strip(token))
+        # Anything else keeps the evaluator's diagnostics and its limit.
+        (value===nothing || length(values)==_MAX_GEO_LIST_ITEMS) && return nothing
+        push!(values,value)
+    end
+    return values
+end
+
 function _geo_numeric_list_values(raw::AbstractString,
                                   context::_GeoNumericContext,
                                   caller::AbstractString;
@@ -7670,8 +7729,13 @@ function _geo_numeric_list_values(raw::AbstractString,
     source=String(strip(raw))
     isempty(source) && throw(ArgumentError(
         "$caller: numeric list expression must not be empty"))
-    ncodeunits(source)<=_MAX_GEO_EXPRESSION_BYTES || throw(ArgumentError(
-        "$caller: list expression exceeds $_MAX_GEO_EXPRESSION_BYTES bytes"))
+    ncodeunits(source)<=_MAX_GEO_STATEMENT_BYTES || throw(ArgumentError(
+        "$caller: list expression exceeds $_MAX_GEO_STATEMENT_BYTES bytes"))
+    literal=_geo_literal_list(source)
+    if literal!==nothing
+        _geo_stmt_eval_done!(context)
+        return literal
+    end
     referenced=_geo_list_reference_values(
         source,context,caller;depth=depth+1)
     if referenced!==nothing
@@ -7802,13 +7866,10 @@ function _geo_assign_bare!(context::_GeoNumericContext,name::String,
     end
     # List variable: `=` clears then appends; `+=` appends; `-=` erases the
     # first occurrence of each RHS element; `*=`/`/=` are errors.
-    if operation=="=" || operation=="+="
-        values=operation=="=" ? Float64[] :
-            copy(_geo_context_list(context,name,caller))
-        length(values)+length(rhs)<=_MAX_GEO_LIST_ITEMS || throw(ArgumentError(
-            "$caller: $name exceeds $_MAX_GEO_LIST_ITEMS entries"))
-        append!(values,rhs)
-        _geo_store_value!(context,name,values,true,caller)
+    if operation=="="
+        _geo_store_value!(context,name,rhs,true,caller)
+    elseif operation=="+="
+        _geo_context_append_list!(context,name,rhs,caller)
     elseif operation=="-="
         values=copy(_geo_context_list(context,name,caller))
         for value in rhs
@@ -7869,13 +7930,10 @@ function _geo_assign_list!(context::_GeoNumericContext,name::String,
         # `s.list = true` on a fresh symbol — even for `-=`/`*=`/`/=`.
         _geo_store_value!(context,name,Float64[],true,caller)
     end
-    if operation=="=" || operation=="+="
-        values=operation=="=" ? Float64[] :
-            copy(_geo_context_list(context,name,caller))
-        length(values)+length(rhs)<=_MAX_GEO_LIST_ITEMS || throw(ArgumentError(
-            "$caller: $name exceeds $_MAX_GEO_LIST_ITEMS entries"))
-        append!(values,rhs)
-        _geo_store_value!(context,name,values,true,caller)
+    if operation=="="
+        _geo_store_value!(context,name,rhs,true,caller)
+    elseif operation=="+="
+        _geo_context_append_list!(context,name,rhs,caller)
     elseif operation=="-="
         values=copy(_geo_context_list(context,name,caller))
         for value in rhs
@@ -8345,7 +8403,7 @@ function _geo_string_rhs(rhs::AbstractString)
     # reading only survives inside string contexts (`StrCat`, `Printf`,
     # member reads), which `_geo_string_expr` still owns.
     s in ("Today","CodeName","GmshExecutableName","OnelabAction",
-          "CurrentFileName","CurrentDirectory") && return true
+          "CurrentFileName","CurrentDirectory","CurrentDir") && return true
     return false
 end
 
@@ -8751,11 +8809,7 @@ function _geo_apply_list_assignment!(context::_GeoNumericContext,
         if operation=="="
             _geo_context_set_list!(context,name,rhs_values,caller)
         elseif operation=="+="
-            values=_geo_context_list(context,name,caller)
-            length(values)+length(rhs_values)<=_MAX_GEO_LIST_ITEMS || throw(ArgumentError(
-                "$caller: appending to $name exceeds $_MAX_GEO_LIST_ITEMS entries"))
-            append!(values,rhs_values)
-            _geo_context_set_list!(context,name,values,caller)
+            _geo_context_append_list!(context,name,rhs_values,caller)
         elseif operation=="-="
             values=_geo_context_list(context,name,caller)
             for value in rhs_values
@@ -11990,7 +12044,7 @@ function read_geo_params(path;max_file_bytes=typemax(Int),_onelab_action::Abstra
                  sm.captures[1] in _GEO_STRING_FUNCTIONS &&
                  !(sm.captures[1] in ("StringToName","S2N")) ||
                 srhs in ("Today","CodeName","GmshExecutableName",
-                         "OnelabAction","CurrentFileName","CurrentDirectory"))
+                         "OnelabAction","CurrentFileName","CurrentDirectory","CurrentDir"))
             if string_only &&
                !(sname in _GEO_LEXER_KEYWORDS) &&
                !(sname in _GEO_SIDE_EFFECT_SYMBOLS)
@@ -12486,9 +12540,7 @@ const _UNV_WRITE_TABLE=Dict{Int,Tuple{Int,Union{Nothing,NTuple{N,Int} where N}}}
     17=>(116,(1,9,2,12,3,14,4,10,11,13,15,16,5,17,6,19,7,20,8,18)),
     6=>(112,nothing),18=>(113,(1,7,2,10,3,8,9,11,12,4,13,5,15,6,14)),
     7=>(117,nothing),
-    # Point cells have no UNV descriptor; upstream emits them as descriptor-0
-    # records which readers then guess/warn-and-skip (a 1-node record is
-    # unguessable, so the cell is skipped with a warning on reimport).
+    # A point cell has no UNV descriptor: `MElement::writeUNV` leaves it out.
     15=>(0,nothing))
 
 function _unv_read_nodes!(io::Base.IO,caller::AbstractString,
@@ -12569,8 +12621,16 @@ function _unv_read_elements!(io::Base.IO,caller::AbstractString,
         if entry!==nothing
             msh,perm=entry
             arity=perm===nothing ? msh_num_nodes(msh) : length(perm)
-            count==arity || throw(ArgumentError(
+            count>=arity || throw(ArgumentError(
                 "$caller: UNV descriptor $descriptor expects $arity nodes, got $count"))
+            if count>arity && !(-descriptor in warned)
+                # Gmsh writes its other high-order elements under the
+                # descriptor of the class they inherit, all nodes included
+                # (a 9-node quadrangle as 94), and reads the leading ones.
+                push!(warned,-descriptor)
+                @warn "$caller: UNV element $label of descriptor $descriptor lists $count " *
+                    "nodes; only its first $arity are read"
+            end
         end
         if descriptor in _UNV_BEAM_DESCRIPTORS
             eof(io) && throw(ArgumentError(
@@ -12619,7 +12679,8 @@ function _unv_read_elements!(io::Base.IO,caller::AbstractString,
         0<=physical<=typemax(Int32) || throw(ArgumentError(
             "$caller: UNV physical tag $physical on element $label exceeds Int32"))
         push!(records,_TextMeshCell(label,msh,
-            perm===nothing ? rows : rows[collect(perm)],elementary,physical))
+            perm===nothing ? rows[1:msh_num_nodes(msh)] : rows[collect(perm)],
+            elementary,physical))
     end
     return nothing
 end
@@ -13287,6 +13348,63 @@ end
 # `%a` into the MSH writers' byte buffer (Printf's own formatter, so the text
 # is `@printf(io,"%a",x)`'s); 32 bytes cover any Float64.
 const _BRIDGE_HEX_FORMAT=Format("%a")
+# Formats that hold one triangulated surface. Gmsh's readers create it with
+# the next Surface tag; readOFF and readOBJ also classify on it the vertices
+# no face uses, which only the entity blocks of MSH 4.1 can carry.
+const _SURFACE_EXTENSIONS=(".off",".obj",".ply",".ply2")
+_foreign_surface(path)=lowercase(splitext(String(path))[2]) in _SURFACE_EXTENSIONS
+
+function _surface_bridge_temp(node_labels,coords,records,surface::Integer;
+                              node_offset::Integer=0,element_offset::Integer=0)
+    temporary=string(tempname(),".msh")
+    try
+        open(temporary,"w") do io
+            n=length(node_labels)
+            bounds=n==0 ? (0.0,0.0,0.0,0.0,0.0,0.0) :
+                (ntuple(k->minimum(@view coords[k:3:end]),3)...,
+                 ntuple(k->maximum(@view coords[k:3:end]),3)...)
+            println(io,"\$MeshFormat\n4.1 0 8\n\$EndMeshFormat\n\$Entities\n0 0 1 0\n",
+                surface,' ',join((@sprintf("%.17g",b) for b in bounds),' ')," 0 0\n\$EndEntities")
+            println(io,"\$Nodes\n1 ",n,' ',first(node_labels)+node_offset,' ',
+                last(node_labels)+node_offset,"\n2 ",surface," 0 ",n)
+            out=Elements._AsciiOut(io)
+            for label in node_labels
+                Elements._aint!(out,label+node_offset);Elements._aput!(out,'\n')
+            end
+            @inbounds for i in 1:n
+                for k in 2:-1:0
+                    k==2 || Elements._aput!(out,' ')
+                    _bridge_hex!(out,coords[3i-k])
+                end
+                Elements._aput!(out,'\n')
+            end
+            Elements._aflush!(out)
+            blocks=[[record for record in records if record.msh==msh] for msh in (2,3)]
+            filter!(!isempty,blocks)
+            low,high=isempty(records) ? (0,0) :
+                extrema(record.label+element_offset for record in records)
+            println(io,"\$EndNodes\n\$Elements\n",length(blocks),' ',length(records),' ',low,' ',high)
+            for block in blocks
+                println(io,"2 ",surface,' ',first(block).msh,' ',length(block))
+                for record in block
+                    Elements._aint!(out,record.label+element_offset)
+                    for row in record.nodes
+                        Elements._aput!(out,' ')
+                        Elements._aint!(out,node_labels[Int(row)]+node_offset)
+                    end
+                    Elements._aput!(out,'\n')
+                end
+                Elements._aflush!(out)
+            end
+            println(io,"\$EndElements")
+        end
+    catch
+        rm(temporary;force=true)
+        rethrow()
+    end
+    return temporary
+end
+
 @inline function _bridge_hex!(out::Elements._AsciiOut,x::Float64)
     out.n+32>length(out.buf) && Elements._aflush!(out)
     out.n=format(out.buf,out.n+1,_BRIDGE_HEX_FORMAT,x)-1
@@ -13297,8 +13415,12 @@ _records_without_physicals(records::Vector{_TextMeshCell})=
     _TextMeshCell[_TextMeshCell(r.label,r.msh,r.nodes,r.elementary,Int64(0)) for r in records]
 
 function _read_foreign_records(path,caller::AbstractString;unv_groups=nothing,read_unv_groups=true,
-                               switch_tags::Bool=false,entity_base::Integer=0)
+                               switch_tags::Bool=false,entity_base::Integer=0,surface::Integer=1)
     extension=lowercase(splitext(String(path))[2])
+    # OpenFile has nothing to read in an empty file, which is what Gmsh writes
+    # in some formats for a model without elements, and reports nothing.
+    filesize(path)==0 &&
+        return Int64[],Float64[],_TextMeshCell[],Dict{Tuple{Int,Int},String}()
     if extension==".unv"
         groups=Tuple{Int,String,Vector{Int64}}[]
         node_labels,coords,records=open(path,"r") do io
@@ -13469,16 +13591,16 @@ function _read_foreign_records(path,caller::AbstractString;unv_groups=nothing,re
         end
         return node_labels,coords,records,Dict{Tuple{Int,Int},String}()
     elseif extension==".off"
-        node_labels,coords,records=_read_off(path,caller)
+        node_labels,coords,records=_read_off(path,caller;surface)
         return node_labels,coords,records,Dict{Tuple{Int,Int},String}()
     elseif extension==".obj"
-        node_labels,coords,records=_read_obj(path,caller)
+        node_labels,coords,records=_read_obj(path,caller;surface)
         return node_labels,coords,records,Dict{Tuple{Int,Int},String}()
     elseif extension==".ply"
-        node_labels,coords,records=_read_ply(path,caller)
+        node_labels,coords,records=_read_ply(path,caller;surface)
         return node_labels,coords,records,Dict{Tuple{Int,Int},String}()
     elseif extension==".ply2"
-        node_labels,coords,records=_read_ply2(path,caller)
+        node_labels,coords,records=_read_ply2(path,caller;surface)
         return node_labels,coords,records,Dict{Tuple{Int,Int},String}()
     elseif extension in (".xao",".brep")
         # `.xao`/`.brep` carry an OCCT CASCADE BRep dump: publishing model
@@ -13576,8 +13698,9 @@ function _stage_foreign_mesh_file(path;context_lc=1.0,forced_bbox=false,read_unv
     unv_groups=_unv_extra_groups(path)
     node_labels,coords,records,pnames=_read_foreign_records(path,"API.open";unv_groups,
         read_unv_groups,switch_tags)
-    temporary=_foreign_bridge_temp(node_labels,coords,records;
-        physical_names=pnames)
+    temporary=_foreign_surface(path) && !isempty(node_labels) ?
+        _surface_bridge_temp(node_labels,coords,records,1) :
+        _foreign_bridge_temp(node_labels,coords,records;physical_names=pnames)
     geo=getfield(parentmodule(@__MODULE__),:GeoExec)
     try
         result=geo._geo_stage_mesh_file(temporary;
@@ -13593,14 +13716,15 @@ end
 function _stage_foreign_mesh_merge(path,model,seed;context_lc=1.0,forced_bbox=false,read_unv_groups=true,
                                    switch_tags::Bool=_foreign_switch_tags())
     unv_groups=_unv_extra_groups(path)
+    surface=_foreign_surface(path) ? _stl_merge_surface_tag(model) : 1
     node_labels,coords,records,pnames=_read_foreign_records(path,"API.merge";unv_groups,
-        read_unv_groups,switch_tags,entity_base=_model_max_entity_tag(model))
+        read_unv_groups,switch_tags,entity_base=_model_max_entity_tag(model),surface)
     # File-local labels are not session UIDs; shift them past the live
     # maxima so a merge never collides with existing nodes or elements.
-    temporary=_foreign_bridge_temp(node_labels,coords,records;
-        node_offset=Int64(seed.mesh_node_max),
-        element_offset=Int64(seed.mesh_element_max),
-        physical_names=pnames)
+    offsets=(node_offset=Int64(seed.mesh_node_max),element_offset=Int64(seed.mesh_element_max))
+    temporary=_foreign_surface(path) && !isempty(node_labels) ?
+        _surface_bridge_temp(node_labels,coords,records,surface;offsets...) :
+        _foreign_bridge_temp(node_labels,coords,records;offsets...,physical_names=pnames)
     geo=getfield(parentmodule(@__MODULE__),:GeoExec)
     try
         result=geo._geo_stage_mesh_merge(temporary,model,seed;
@@ -13639,18 +13763,21 @@ end
 end
 
 """
-    write_unv(path, mesh)
+    write_unv(path, mesh; strict_format=true)
 
 Write a `Mesh` or `MixedMesh` as an I-DEAS Universal file: dataset 2411 nodes
-(`label`, coordinate-system ids 1/1, color 11, `%25.16E` coordinates) and
+(`label`, coordinate-system ids 1/1, color 11, `%25.16E` coordinates with `D`
+exponents, or `E` with `strict_format=false`, like Gmsh's
+`Mesh.UnvStrictFormat`) and
 dataset 2412 elements (`label`, upstream descriptor, elementary tag, physical
 tag, color 7, node count, labels eight per line; beam records 21/24 carry a
-`0 0 0` orientation line). Element types with no upstream descriptor —
+`0 0 0` orientation line). Point cells are left out, as in Gmsh. Other
+element types with no upstream descriptor —
 including 2477 group output, which the pinned release uses for physical
 groups — are rejected; physical tags are emitted in field 4, which the
 upstream reader interprets as the physical tag.
 """
-function write_unv(path,input_mesh)
+function write_unv(path,input_mesh;strict_format::Bool=true)
     caller="write_unv"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
@@ -13672,13 +13799,18 @@ function write_unv(path,input_mesh)
         println(io,"    -1");println(io,"  2411")
         @inbounds for i in 1:nn
             print(io,@sprintf("%10d%10d%10d%10d\n",labels[i],1,1,11))
-            print(io,@sprintf("%25.16E%25.16E%25.16E\n",
-                m.coords[1,i],m.coords[2,i],m.coords[3,i]))
+            line=@sprintf("%25.16E%25.16E%25.16E\n",
+                m.coords[1,i],m.coords[2,i],m.coords[3,i])
+            print(io,strict_format ? replace(line,'E'=>'D') : line)
         end
         println(io,"    -1");println(io,"    -1");println(io,"  2412")
         counter=UInt64(0)
         for (bi,block) in enumerate(m.blocks)
             descriptor,perm=_UNV_WRITE_TABLE[block.msh]
+            if descriptor==0
+                counter+=UInt64(size(block.nodes,2))
+                continue
+            end
             arity=size(block.nodes,1)
             for j in 1:size(block.nodes,2)
                 counter+=UInt64(1)
@@ -13922,6 +14054,8 @@ _stl_session_tolerance()=Float64(get(
 
 function _stl_bridge_records(path,tag::Integer;
                              merge_tol::Real=_stl_session_tolerance())
+    # OpenFile has nothing to read in an empty file and reports nothing.
+    filesize(path)==0 && return Int64[],Float64[],_TextMeshCell[]
     # Gmsh's readSTL makes one MVertex per facet corner, numbered in file
     # order, keeps the first at each position and deletes the others, so a
     # node's number is the index of the first corner at its position.
@@ -13939,10 +14073,10 @@ function _stl_bridge_records(path,tag::Integer;
     return node_labels,coords,records
 end
 
-# Lowest free Surface tag across the native entity dictionaries, discrete
-# entities, imported mesh entities, and the live mesh authority — the
-# `API.mesh.import_stl` allocation rule applied to a merge target.
-function _stl_free_surface_tag(model)
+# `GModel::readSTL` numbers a merged surface `getMaxElementaryNumber(2) + 1`:
+# one past the largest Surface of the model, its discrete and imported
+# entities and the live mesh, so it never reuses the tag of an earlier one.
+function _stl_merge_surface_tag(model)
     mod=getfield(parentmodule(@__MODULE__),:Model)
     occupied=Set{Int}()
     for (dim,tag) in mod.model_entities(model)
@@ -13965,11 +14099,7 @@ function _stl_free_surface_tag(model)
             end
         end
     end
-    tag=1
-    while tag in occupied
-        tag+=1
-    end
-    return tag
+    return maximum(occupied;init=0)+1
 end
 
 # Temporary MSH 2.2 encoding of an STL file: every facet lands on the given
@@ -13996,9 +14126,9 @@ end
 function _stage_stl_mesh_merge(path,model,seed;
                                context_lc=1.0,forced_bbox=false)
     # File-local labels are not session UIDs; the bridge offsets them past the
-    # live maxima while the STL surface lands on the lowest free entity tag.
+    # live maxima while the STL surface takes the next entity tag.
     node_labels,coords,records=_stl_bridge_records(
-        path,_stl_free_surface_tag(model))
+        path,_stl_merge_surface_tag(model))
     temporary=_foreign_bridge_temp(node_labels,coords,records;
         node_offset=Int64(seed.mesh_node_max),
         element_offset=Int64(seed.mesh_element_max))
@@ -18199,6 +18329,9 @@ function _wrl_v1_sets(tokens::Vector{String},caller::AbstractString)
             i+=1;continue
         end
     end
+    # Gmsh writes a lone, empty Coordinate3 for a mesh without lines or faces.
+    isempty(sets) && points!==nothing && isempty(points) &&
+        push!(sets,_WrlGeometry(false,points,Vector{Int32}[],true))
     return sets
 end
 
@@ -18913,6 +19046,7 @@ end
 
 # Compact a flat xyz vertex table to the rows referenced by face index lists,
 # remapping those indices (upstream's "delete unused vertices" behaviour).
+# Also returns the file number of every kept vertex.
 function _drop_unref_vertices(flat::Vector{Float64},faces::Vector{Vector{Int}})
     used=sort!(unique!(reduce(vcat,faces;init=Int[])))
     remap=Dict{Int,Int}(old=>new for (new,old) in enumerate(used))
@@ -18920,7 +19054,7 @@ function _drop_unref_vertices(flat::Vector{Float64},faces::Vector{Vector{Int}})
     for old in used
         append!(out,@view flat[3old-2:3old])
     end
-    return out,[[remap[i] for i in f] for f in faces]
+    return out,[[remap[i] for i in f] for f in faces],Int64.(used)
 end
 
 function _foreign_surface_records(path,caller)
@@ -18951,7 +19085,7 @@ function _surface_face_indices(words,n::Int,nv::Int,caller::AbstractString,
     return indices
 end
 
-function _read_off(path,caller::AbstractString)
+function _read_off(path,caller::AbstractString;surface::Integer=1)
     _foreign_surface_records(path,caller)
     lines=_surface_text_lines(path)
     isempty(lines) && throw(ArgumentError("$caller: empty OFF file"))
@@ -19001,21 +19135,20 @@ function _read_off(path,caller::AbstractString)
                                               "OFF face $fi"))
         end
     end
-    # upstream `_storeVerticesInEntities` deletes vertices no face references.
+    # readOFF creates every vertex on the surface: the ones no face uses stay.
     flat=vec(coords)
-    flat,faces=_drop_unref_vertices(flat,faces)
-    node_labels=collect(Int64(1):Int64(div(length(flat),3)))
+    node_labels=collect(Int64(1):Int64(nv))
     records=_TextMeshCell[]
     eid=0
     for f in faces
         eid+=1
         push!(records,_TextMeshCell(Int64(eid),length(f)==3 ? 2 : 3,
-            Int32.(f),Int64(1),Int64(0)))
+            Int32.(f),Int64(surface),Int64(0)))
     end
     return node_labels,flat,records
 end
 
-function _read_obj(path,caller::AbstractString)
+function _read_obj(path,caller::AbstractString;surface::Integer=1)
     _foreign_surface_records(path,caller)
     col=Float64[]
     faces=Vector{Int}[]
@@ -19025,8 +19158,8 @@ function _read_obj(path,caller::AbstractString)
         t=split(s)
         if t[1]=="v" && length(t)>=4
             f=tryparse.(Float64,t[2:4])
-            any(x->x===nothing,f) && throw(ArgumentError(
-                "$caller: malformed OBJ vertex row"))
+            all(x->x!==nothing && isfinite(x),f) || throw(ArgumentError(
+                "$caller: malformed or non-finite OBJ vertex row '$s'"))
             append!(col,f)
         elseif t[1]=="f" && length(t)>=2
             idx=Int[]
@@ -19058,19 +19191,17 @@ function _read_obj(path,caller::AbstractString)
     isempty(col) && throw(ArgumentError("$caller: OBJ file has no vertices"))
     maximum(maximum(f) for f in faces;init=0)<=nn || throw(ArgumentError(
         "$caller: OBJ face references a missing vertex"))
-    # upstream drops vertices no face references.
-    col,faces=_drop_unref_vertices(col,faces)
-    nn=div(length(col),3)
+    # readOBJ creates every vertex on the surface: the ones no face uses stay.
     node_labels=collect(Int64(1):Int64(nn))
     records=_TextMeshCell[]
     for (eid,f) in enumerate(faces)
         push!(records,_TextMeshCell(Int64(eid),length(f)==3 ? 2 : 3,
-            Int32.(f),Int64(1),Int64(0)))
+            Int32.(f),Int64(surface),Int64(0)))
     end
     return node_labels,col,records
 end
 
-function _read_ply2(path,caller::AbstractString)
+function _read_ply2(path,caller::AbstractString;surface::Integer=1)
     _foreign_surface_records(path,caller)
     lines=_surface_text_lines(path)
     it=Iterators.Stateful(lines)
@@ -19088,8 +19219,8 @@ function _read_ply2(path,caller::AbstractString)
     for i in 1:nv
         isempty(it) && throw(ArgumentError("$caller: truncated ply2 vertices"))
         f=tryparse.(Float64,split(strip(popfirst!(it))))
-        (length(f)>=3 && !any(x->x===nothing,f[1:3])) || throw(ArgumentError(
-            "$caller: could not read ply2 vertex $i"))
+        (length(f)>=3 && all(x->x!==nothing && isfinite(x),f[1:3])) || throw(ArgumentError(
+            "$caller: could not read finite coordinates of ply2 vertex $i"))
         coords[1,i],coords[2,i],coords[3,i]=f[1],f[2],f[3]
     end
     faces=Vector{Int}[]
@@ -19101,13 +19232,11 @@ function _read_ply2(path,caller::AbstractString)
         push!(faces,_surface_face_indices(words[2:end],3,nv,caller,
                                           "ply2 face $i"))
     end
-    # upstream drops vertices no face references.
-    flat=vec(coords)
-    flat,faces=_drop_unref_vertices(flat,faces)
-    node_labels=collect(Int64(1):Int64(div(length(flat),3)))
+    # readPLY2 deletes the vertices no face uses; the others keep their number.
+    flat,faces,node_labels=_drop_unref_vertices(vec(coords),faces)
     records=_TextMeshCell[]
     for (i,f) in enumerate(faces)
-        push!(records,_TextMeshCell(Int64(i),2,Int32.(f),Int64(1),Int64(0)))
+        push!(records,_TextMeshCell(Int64(i),2,Int32.(f),Int64(surface),Int64(0)))
     end
     return node_labels,flat,records
 end
@@ -19144,7 +19273,7 @@ function _ply_read_scalar(io,T,swap)
     return swap ? bswap(v) : v
 end
 
-function _read_ply(path,caller::AbstractString)
+function _read_ply(path,caller::AbstractString;surface::Integer=1)
     _foreign_surface_records(path,caller)
     io=open(path,"r")
     try
@@ -19291,18 +19420,20 @@ function _read_ply(path,caller::AbstractString)
                 push!(faces,indices.+1)
             end
         end
+        bad=findfirst(!isfinite,coords)
+        bad===nothing || throw(ArgumentError(
+            "$caller: PLY vertex $(bad[2]) has a non-finite coordinate"))
         nv=size(coords,2)
         for (i,f) in enumerate(faces)
             all(j->1<=j<=nv,f) || throw(ArgumentError(
                 "$caller: PLY face $i references a missing vertex"))
         end
-        # upstream `_storeVerticesInEntities` deletes unreferenced vertices.
-        flat=vec(coords)
-        flat,faces=_drop_unref_vertices(flat,faces)
-        node_labels=collect(Int64(1):Int64(div(length(flat),3)))
+        # readPLY deletes the vertices no face uses; the others keep their
+        # number.
+        flat,faces,node_labels=_drop_unref_vertices(vec(coords),faces)
         records=_TextMeshCell[]
         for (i,f) in enumerate(faces)
-            push!(records,_TextMeshCell(Int64(i),2,Int32.(f),Int64(1),Int64(0)))
+            push!(records,_TextMeshCell(Int64(i),2,Int32.(f),Int64(surface),Int64(0)))
         end
         return node_labels,flat,records
     catch err

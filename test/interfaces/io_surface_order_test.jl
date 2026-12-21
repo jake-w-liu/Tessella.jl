@@ -112,7 +112,9 @@ end
                 path=joinpath(dir,"orders."*ext)
                 @test A.write(path)===nothing
                 @test A.open(path)===nothing
-                @test length(A.mesh.get_nodes()[1])==(ext=="off" ? 7 : 3)
+                # Gmsh's readOFF keeps the vertices no face uses, readPLY2
+                # deletes them.
+                @test length(A.mesh.get_nodes()[1])==(ext=="off" ? nn : 3)
                 types,tags,_=A.mesh.get_elements()
                 @test Set(types)==(ext=="off" ? Set([2,3]) : Set([2]))
                 @test sum(length,tags)==(ext=="off" ? 2 : 1)

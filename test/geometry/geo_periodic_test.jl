@@ -710,7 +710,7 @@ end
     end
     # A list-expansion resource bound still rejects outright.
     @test_throws ArgumentError _execute_geo_source(_periodic_geo_square(
-        "Periodic Curve {1:65537} = {4} Translate {1,0,0};"))
+        "Periodic Curve {1:$(Tessella.IO._MAX_GEO_LIST_ITEMS+1)} = {4} Translate {1,0,0};"))
     # `Msg::Error` diagnostics mark the run failed but return the model —
     # upstream's nonfatal `addPeriodicEdge`/`addPeriodicFace` contract.
     for statement in (

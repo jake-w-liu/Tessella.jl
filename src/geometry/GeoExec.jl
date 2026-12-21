@@ -39,12 +39,12 @@ reports an explicit error instead of an approximation.
 """
 module GeoExec
 # Runtime-selected CAD and meshing calls use inference barriers to bound parser compilation.
-using Printf: Format, format as _printf_format
+using Printf: @sprintf, Format, format as _printf_format
 
 import ..Model
 import ..StepExport
 import ..Elements
-using ..Elements: NodeParameter, NodeParameterColumn
+using ..Elements: MixedEntityData, NodeParameter, NodeParameterColumn
 
 using ..Model: GeoModel, add_point!, set_point_mesh_size!
 using ..Model: add_line!, add_curve_loop!, add_plane_surface!
@@ -90,9 +90,10 @@ using ..IO: _geo_onelab_changed!
 using ..IO: _geo_split_list, _geo_split_range, _geo_range_count
 using ..IO: _geo_numeric_list_terms, _geo_numeric_list_values
 using ..IO: _geo_signed_gmsh_int_value
-using ..IO: _geo_store_option_number!
+using ..IO: _geo_store_option_number!, _GEO_NUMBER_OPTION_TABLE, _GEO_STRING_OPTION_TABLE,
+            _GEO_COLOR_OPTION_NAMES
 using ..IO: _GEO_SIDE_EFFECT_SYMBOLS
-using ..IO: _MAX_GEO_LIST_ITEMS, _MAX_GEO_SCAN_NESTING
+using ..IO: _MAX_GEO_LIST_ITEMS, _MAX_GEO_SCAN_NESTING, _MAX_GEO_STATEMENT_BYTES
 using ..IO: _geo_context_set_scalar!, _geo_context_set_list!
 using ..IO: _geo_apply_list_assignment!, _geo_list_term_values
 using ..IO: _geo_brace_terminated_statement, _geo_extrude_shape_group,
@@ -155,15 +156,12 @@ using ..MeshTypes: nnodes, nsegs, ntris, ntets
 using ..Refine: refine_uniform
 import ..Refine
 using ..Recombine: recombine_triangles
-using ..IO: write_msh
-using ..Elements: read_mixed_msh, write_mixed_msh, MixedMesh, ElementBlock, msh_spec,
-                  SpecialElementBlock, MixedElementBlock, _scaled_mesh_copy,
-                  write_partitioned_topology,
+using ..Elements: read_mixed_msh, MixedMesh, ElementBlock, msh_spec,
+                  SpecialElementBlock, MixedElementBlock,
                   msh_dimension, msh_family, msh_num_nodes
 using ..Model: add_discrete_entity!, DiscreteEntity, _record_append_node!,
                _record_append_element!, _model_fresh_element_tag
 using ..MeshTypes: validate
-using ..Optimize: _laplacian_smooth_tri_cache
 using ..Mesh3D: adapt_mesh
 using ..IO: _geo_gmsh_number
 using ..Transform: _affine_coordinate, _periodic_affine_3x4
@@ -579,7 +577,7 @@ function geo_entity_mesh(execution::GeoExecution,dim::Integer,tag::Integer;geome
         "geo_entity_mesh: no ($dim, $tag) part in the execution mesh"))
 end
 
-const _MAX_GEO_EXEC_STATEMENT_BYTES=1_000_000
+const _MAX_GEO_EXEC_STATEMENT_BYTES=_MAX_GEO_STATEMENT_BYTES
 const _MAX_GEO_EXEC_STATEMENTS=1_000_000
 const _MAX_GEO_LOOP_ITERATIONS=1_000_000
 const _MAX_GEO_CALL_DEPTH=128
@@ -1296,6 +1294,7 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
         end
         params=GeoParams(values...)
     end
+    _geo_apply_view_names!(context)
     _execution_context_callback===nothing || _execution_context_callback(context,allocator_state)
     return GeoExecution(model,mesh,params,transfinite_tri,context.values,
                         context.lists,context.strings,
@@ -1694,6 +1693,7 @@ function _exec_geo_statements!(m::GeoModel,statements::Vector{String},
                 context,"Geometry",0,"OldNewReg"),1.0))
             # Live `PostProcessing.NbViews` for `View[PostProcessing.NbViews-1]`.
             nviews=length(get(_GEO_EXEC_VIEWS,context,()))
+            nviews>0 && _geo_apply_view_names!(context)
             get(context.option_numbers,("PostProcessing",0,"NbViews"),0.0)==nviews ||
                 _geo_sync_view_options!(context)
             # `_GeoSyntaxAbort` marks an upstream *syntax error* — the bison
@@ -8507,7 +8507,9 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
                 _geo_yyerror!(context,"Unknown view $index")
                 return nothing
             end
+            before=Int[view.tag for view in store]
             deleteat!(store,index+1)
+            _geo_move_view_options!(context,before)
             return nothing
         end
         _geo_yyerror!(context,"Unknown command 'Delete $base'")
@@ -8519,8 +8521,11 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
                  s))!==nothing
         if tm.captures[1]=="Empty" && tm.captures[2]=="Views"
             store=get(_GEO_EXEC_VIEWS,context,nothing)
-            store===nothing ||
+            if store!==nothing
+                before=Int[view.tag for view in store]
                 filter!(v->!_geo_view_empty(v),store)
+                _geo_move_view_options!(context,before)
+            end
             return nothing
         end
         _geo_yyerror!(context,
@@ -10930,7 +10935,8 @@ function _geo_parse_color_expr(s::AbstractString,context::_GeoNumericContext,
                 "Unknown color option category '$family'") :
                 _geo_msg_error!(context,
                     "Unknown color option '$family.$member'")
-            return (0,0,0,255),rest
+            # Gmsh leaves the packed value at 0: transparent black.
+            return (0,0,0,0),rest
         end
         # Known option, never written — `ColorOption(GMSH_GET)` returns the
         # packed default; the mirror stores the default only once observed.
@@ -11375,8 +11381,76 @@ function _geo_mesh_actual_higher(m,dim,context,caller)
     if dim==1 && order==1
         plan=_geo_dim01_generation_carrier!(plan,previous,caller)
     end
-    return _geo_publish_actual_plan!(m,context,plan,caller;
-        homology=true,carrier=plan.model.meshing.mesh_authority.carrier)
+    # `GenerateMesh` subdivides by the mesh status, the highest dimension that
+    # holds elements: a surface mesh into quadrangles (1), a volume mesh into
+    # hexahedra (2), either one at its barycenters (3). Homology and the
+    # element order follow on the subdivided mesh.
+    split=_geo_subdivision_algorithm(context,caller)
+    status=maximum((msh_dimension(block.msh) for block in plan.mesh.blocks if
+        block isa ElementBlock && !isempty(block.nodes));init=0)
+    subdivide=(split==1 && status==2) || (split==2 && status==3) || (split==3 && status>=2)
+    published=_geo_publish_actual_plan!(m,context,plan,caller;
+        homology=!subdivide,carrier=plan.model.meshing.mesh_authority.carrier)
+    subdivide || return published
+    split==3 && order>1 && _geo_operate_actual_mesh!(m,context,:order,caller;element_order=1)
+    _geo_subdivide_actual_mesh!(m,context,split,caller;homology=true)
+    order>1 && _geo_operate_actual_mesh!(m,context,:order,caller;element_order=order)
+    return context.mesh,context.mesh_node_owner
+end
+
+# `Mesh.SubdivisionAlgorithm`: 1 all quadrangles, 2 all hexahedra, 3
+# barycentric, 0 (and any other value) none.
+function _geo_subdivision_algorithm(context,caller)
+    value=_geo_signed_gmsh_int_value(something(
+        _geo_option_number(context,"Mesh",0,"SubdivisionAlgorithm"),0.0),caller)
+    return value in 1:3 ? Int(value) : 0
+end
+
+# One subdivision pass over the actual mesh, `RefineMesh(linear, quads,
+# hexahedra)` or `BarycentricRefineMesh`, with the detached operations of
+# `API.mesh.refine`. The result has no separate geometry carrier.
+function _geo_subdivide_actual_mesh!(m,context,split::Int,caller;homology=false)
+    api=getfield(parentmodule(@__MODULE__),:API)
+    source,actual,class=api._higher_frontend_input(_geo_mesh_working_model(m,context),
+        context.mesh,context.mesh_parts,context.mesh_part_rows,context.mesh_node_owner,caller;
+        initial_max_node_tag=context.mesh_node_max,
+        initial_max_element_tag=context.mesh_element_max)
+    actual===nothing && return nothing
+    renumber=!iszero(something(_geo_option_number(context,"Mesh",0,"Renumber"),1.0))
+    save_all=!iszero(something(_geo_option_number(context,"Mesh",0,"SaveAll"),0.0))
+    plan=if split==3
+        api._barycentric_refine_check(actual,caller)
+        refined=Elements.barycentric_refine(actual)
+        refined===actual && return nothing
+        _geo_bound_mesh_plan(api,source,refined,context,caller)
+    else
+        result=api._mixed_refine_detached(source,actual,class,typemax(Int32),typemax(Int32);
+            node_max=UInt64(context.mesh_node_max),element_max=UInt64(context.mesh_element_max),
+            renumber,save_all,split,linear_nodes=!iszero(something(
+                _geo_option_number(context,"Mesh",0,"SecondOrderLinear"),0.0)))
+        result.plan===nothing && error("$caller: actual refinement lost entity metadata")
+        api._higher_rebind_plan_authority!(result.plan,source.meshing.mesh_authority)
+    end
+    _geo_publish_actual_plan!(m,context,plan,caller;homology,carrier=plan.mesh)
+    context.native_element_lookup_receipt=nothing
+    if split==3 && renumber
+        _geo_operate_actual_mesh!(m,context,:geo_renumber_nodes,caller)
+        _geo_operate_actual_mesh!(m,context,:geo_renumber_elements,caller)
+    end
+    return nothing
+end
+
+# A plan that publishes `mesh`, which carries its own complete entity
+# metadata, as the actual mesh of `model`.
+function _geo_bound_mesh_plan(api,model,mesh,context,caller)
+    data=mesh.entity_data;previous=model.meshing.mesh_authority
+    model.meshing.mesh_authority=Model._model_mesh_authority(mesh,previous.done;caller)
+    api._dim01_reconcile_records!(model,model_entities(model),mesh,
+        Dict(tag=>tag for tag in data.external_node_tags))
+    return (;model,mesh,class=api._higher_classification_from_data(mesh,caller),
+        max_node_tag=maximum(data.external_node_tags;init=UInt64(context.mesh_node_max)),
+        max_element_tag=maximum((maximum(tags;init=UInt64(0)) for tags in
+            data.external_element_tags);init=UInt64(context.mesh_element_max)))
 end
 
 function _geo_actual_product_parts(authority,caller)
@@ -12910,11 +12984,16 @@ function _geo_exec_mesh_statement!(m::GeoModel,line::AbstractString,
         # `RefineMesh` syncs the internals first when changed.
         _geo_sync_physical_view_if_changed!(m,context)
         context.mesh===nothing && return nothing
+        split=_geo_subdivision_algorithm(context,caller)
         if !isempty(context.mesh_parts) ||
                 (context.mesh isa MixedMesh && context.mesh.entity_data!==nothing)
-            _geo_operate_actual_mesh!(m,context,:refine,"$caller: RefineMesh")
+            split==0 ? _geo_operate_actual_mesh!(m,context,:refine,"$caller: RefineMesh") :
+                _geo_subdivide_actual_mesh!(m,context,split,"$caller: RefineMesh")
             return nothing
         end
+        split==0 || throw(ArgumentError(
+            "$caller: RefineMesh with Mesh.SubdivisionAlgorithm=$split requires a mesh " *
+            "classified on the model"))
         context.mesh isa Mesh || throw(ArgumentError(
             "$caller: RefineMesh requires a simplex mesh — the current " *
             "mesh carries non-simplex elements"))
@@ -13286,29 +13365,52 @@ function _geo_mesh_coordinate_source(m,context)
     return context.mesh,context.mesh_node_owner,context.mesh_node_parametric
 end
 
-function _geo_coordinate_mesh(mesh,coordinates)
+function _geo_coordinate_mesh(mesh,coordinates;parameters=nothing)
     if mesh isa Mesh
         return Mesh(coordinates;segs=mesh.segs,tris=mesh.tris,tets=mesh.tets,
             seg_tag=mesh.seg_tag,tri_tag=mesh.tri_tag,tet_tag=mesh.tet_tag)
     end
+    data=mesh.entity_data
+    parameters===nothing || data===nothing || (data=MixedEntityData(data.entities;
+        node_entities=data.node_entities,node_parametric=parameters,
+        external_node_tags=data.external_node_tags,block_entities=data.block_entities,
+        external_element_tags=data.external_element_tags,
+        _native_mesh_tags=data.native_mesh_tags))
     return MixedMesh(coordinates,mesh.blocks;physical_names=mesh.physical_names,
-        entity_data=mesh.entity_data,elementary_entities=mesh.elementary_entities,
+        entity_data=data,elementary_entities=mesh.elementary_entities,
         periodic_links=mesh.periodic_links,ancillary_sections=mesh.ancillary_sections,
         data_sections=mesh.data_sections,partition_data=mesh.partition_data)
 end
 
-function _geo_publish_mesh_coordinates!(m,context,coordinates,caller)
+# Publishes new node coordinates of the actual mesh to every holder of them:
+# the authority and its products, the entity parts, the discrete records and
+# the geometry carrier. `moved` gives the new parameters of nodes that slid in
+# their entity's parameter space, by row of the actual mesh.
+function _geo_publish_mesh_coordinates!(m,context,coordinates,caller;
+                                        moved=Dict{Int,NodeParameter}())
     source,_,parameters=_geo_mesh_coordinate_source(m,context)
+    if !isempty(moved)
+        parameters=copy(parameters)
+        for (row,value) in moved;parameters[row]=value;end
+    end
     size(coordinates)==size(source.coords) && all(isfinite,coordinates) ||
         throw(ArgumentError("$caller: coordinates must be finite and align with actual nodes"))
     _geo_check_part_rows(context,source)
-    mesh=_geo_coordinate_mesh(source,coordinates)
+    stored=if isempty(moved) || !(source isa MixedMesh) || source.entity_data===nothing
+        nothing
+    else
+        values=copy(source.entity_data.node_parametric)
+        for (row,value) in moved;values[row]=value;end
+        values
+    end
+    mesh=_geo_coordinate_mesh(source,coordinates;parameters=stored)
     previous=m.meshing.mesh_authority
     bound=previous!==nothing && previous.mesh!==nothing && previous.carrier===context.mesh
     carrier=bound && context.mesh!==source ?
         _geo_coordinate_mesh(context.mesh,coordinates[:,previous.carrier_rows]) : mesh
     parts=Matrix{Float64}[coordinates[:,rows] for rows in context.mesh_part_rows]
     record_updates=Tuple{DiscreteEntity,Matrix{Float64}}[]
+    record_parameters=Tuple{DiscreteEntity,Int,NodeParameter}[]
     authority=nothing
     if bound
         authority=Model._model_mesh_authority(mesh,previous.done;caller,
@@ -13326,12 +13428,15 @@ function _geo_publish_mesh_coordinates!(m,context,coordinates,caller)
         constructors=Dict{Tuple{Int,Int32},MixedMesh}()
         for (owner,ctor) in previous.surface_constructor_inputs
             updated=copy(ctor.coords);ok=true
+            slid=copy(ctor.entity_data.node_parametric)
             for (column,tag) in enumerate(ctor.entity_data.external_node_tags)
                 row=get(positions,tag,0)
                 row==0 && (ok=false;break)
                 updated[:,column]=coordinates[:,row]
+                haskey(moved,row) && (slid[column]=moved[row])
             end
-            constructors[owner]= ok ? _geo_coordinate_mesh(ctor,updated) : ctor
+            constructors[owner]= ok ? _geo_coordinate_mesh(ctor,updated;
+                parameters=isempty(moved) ? nothing : slid) : ctor
         end
         authority=Model._ModelMeshAuthority(authority.mesh,authority.products,
             authority.done,authority.private_rank,inputs,carrier,authority.carrier_rows,
@@ -13342,6 +13447,7 @@ function _geo_publish_mesh_coordinates!(m,context,coordinates,caller)
                 row=get(positions,UInt64(tag),0)
                 row==0 && continue
                 updated[:,column]=coordinates[:,row];changed=true
+                haskey(moved,row) && push!(record_parameters,(record,column,moved[row]))
             end
             changed && push!(record_updates,(record,updated))
         end
@@ -13355,6 +13461,12 @@ function _geo_publish_mesh_coordinates!(m,context,coordinates,caller)
     end
     for (record,updated) in record_updates
         record.node_coords=updated
+    end
+    for (record,column,value) in record_parameters
+        haskey(record.node_native_params,record.node_tags[column]) &&
+            (record.node_native_params[record.node_tags[column]]=value)
+        size(record.node_params)==(length(value),length(record.node_tags)) &&
+            (record.node_params[:,column]=value)
     end
     bound && (m.meshing.mesh_authority=authority)
     context.mesh=carrier
@@ -13446,6 +13558,137 @@ function _geo_optimize_regions!(m,context,method,caller)
     return nothing
 end
 
+# Curves that bound `surface` from both sides (`GEdge::isSeam`): the parameter
+# domain of a cylinder or a sphere is cut open along them.
+function _geo_seam_curves(m,surface)
+    seen=Set{Int}();seams=Set{Int}()
+    for loop in get(m.surfaces,surface,()),curve in get(m.loops,abs(loop),())
+        tag=abs(curve)
+        push!(tag in seen ? seams : seen,tag)
+    end
+    return seams
+end
+
+# Every (u,v) a node on the boundary of `surface` has there
+# (`getAllParameters`): one, or one per side of a seam.
+function _geo_surface_images(m,surface,seams,owner,parameter,point;old_ruled_surface)
+    images=NodeParameter[]
+    dimension,tag=owner[1],Int(owner[2])
+    add(curve,t)=for which in (0,1)
+        value=model_reparametrize_on_surface(m,1,curve,Float64[t],surface,which;old_ruled_surface)
+        length(value)==2 && all(isfinite,value) && push!(images,NodeParameter(value))
+    end
+    try
+        if dimension==1 && tag in seams && parameter!==nothing
+            add(tag,parameter[1])
+        elseif dimension==0
+            for curve in seams
+                ends=get(m.curves,curve,(0,0));low,high=model_parametrization_bounds(m,1,curve)
+                tag==ends[1] && add(curve,low[1])
+                tag==ends[2] && add(curve,high[1])
+            end
+        end
+        if isempty(images)
+            value=model_parametrization(m,2,surface,collect(point);old_ruled_surface)
+            length(value)==2 && all(isfinite,value) && push!(images,NodeParameter(value))
+        end
+    catch err
+        # A node the surface cannot reparametrize takes no part.
+        err isa ArgumentError || rethrow()
+    end
+    return images
+end
+
+# `laplaceSmoothing` and `RelocateVertices` over every surface: vertices
+# classified on a surface move in its parameter space, with the vertex kernels
+# of `API.mesh.optimize`, and stay on the surface. A neighbour on a seam uses
+# the side next to the moving vertex; Relocate2D leaves the vertices next to a
+# seam where they are, as Gmsh does. Returns the new coordinates and the new
+# parameters of the moved vertices by row.
+function _geo_smooth_surfaces(api,m,mesh,parameters,relocate::Bool;old_ruled_surface)
+    data=mesh.entity_data
+    faces=Dict{Int,Vector{Tuple{Symbol,Vector{Int32}}}}()
+    for (bi,block) in enumerate(mesh.blocks)
+        block isa ElementBlock && msh_family(block.msh) in (:tri,:qua) || continue
+        for column in axes(block.nodes,2)
+            push!(get!(()->Tuple{Symbol,Vector{Int32}}[],faces,Int(data.block_entities[bi][column])),
+                (msh_family(block.msh),block.nodes[:,column]))
+        end
+    end
+    edges=Dict(:tri=>Elements._TRI_EDGES,:qua=>Elements._QUA_EDGES)
+    coordinates=copy(mesh.coords);parameters=copy(parameters);moved=Dict{Int,NodeParameter}()
+    # The model is fixed while vertices move: each plane frame is built once.
+    Model._model_frame_scope() do
+        for tag in sort!(collect(keys(faces)))
+            haskey(m.surfaces,tag) || continue
+            cells=faces[tag];seams=_geo_seam_curves(m,tag)
+            incident=Dict{Int,Vector{Int}}()
+            for (index,(_,nodes)) in enumerate(cells),node in nodes
+                push!(get!(()->Int[],incident,Int(node)),index)
+            end
+            images=Dict{Int,Vector{NodeParameter}}()
+            on_seam(node)=data.node_entities[node][1]==1 &&
+                Int(data.node_entities[node][2]) in seams
+            for vertex in sort!(collect(keys(incident)))
+                data.node_entities[vertex]==(2,Int32(tag)) || continue
+                relocate && any(index->any(on_seam,cells[index][2]),incident[vertex]) && continue
+                here=parameters[vertex]
+                parameter_of=node->begin
+                    (node==vertex || data.node_entities[node]==(2,Int32(tag))) &&
+                        return parameters[node]===nothing ? nothing : collect(parameters[node])
+                    sides=get!(images,Int(node)) do
+                        _geo_surface_images(m,tag,seams,data.node_entities[node],
+                            parameters[node],@view(coordinates[:,node]);old_ruled_surface)
+                    end
+                    isempty(sides) && return nothing
+                    here===nothing && return collect(first(sides))
+                    return collect(argmin(side->abs2(side[1]-here[1])+abs2(side[2]-here[2]),sides))
+                end
+                result=relocate ?
+                    api._surface_relocate_vertex!(coordinates,parameter_of,vertex,
+                        incident[vertex],cells,m,tag) :
+                    api._surface_laplace_vertex!(coordinates,parameter_of,vertex,
+                        incident[vertex],cells,edges,m,tag)
+                result isa Vector{Float64} &&
+                    (parameters[vertex]=moved[vertex]=NodeParameter(result))
+            end
+        end
+    end
+    return coordinates,moved
+end
+
+# `OptimizeMesh "Laplace2D"` and `"Relocate2D"`: nodes on points and curves
+# stay, moved nodes keep their identity and stay on their surface, and every
+# later statement reads the new coordinates.
+function _geo_optimize_surfaces!(m,context,method,caller)
+    _geo_sync_physical_view_if_changed!(m,context)
+    source,_,parameters=_geo_mesh_coordinate_source(m,context)
+    source isa MixedMesh && source.entity_data!==nothing || throw(ArgumentError(
+        "$caller: OptimizeMesh \"$method\" requires a mesh classified on the model"))
+    if any(block->block isa ElementBlock && msh_dimension(block.msh)==2 &&
+            msh_spec(block.msh).order>1,source.blocks)
+        throw(ArgumentError(method=="Laplace2D" ?
+            "Surface mesh smoothing only valid for first order mesh (use the high-order " *
+            "optimization tools for high-order meshes)" :
+            "$caller: OptimizeMesh \"$method\" on a high-order mesh is not implemented"))
+    end
+    api=getfield(parentmodule(@__MODULE__),:API)
+    old_ruled_surface=_geo_exec_old_ruled(context)
+    coordinates,moved=lock(api.STATE_LOCK) do
+        ruled=api.OPTIONS["Geometry.OldRuledSurface"]
+        try
+            # The kernels read the ruled-surface evaluator from the session.
+            api.OPTIONS["Geometry.OldRuledSurface"]=old_ruled_surface ? 1.0 : 0.0
+            _geo_smooth_surfaces(api,m,source,parameters,method=="Relocate2D";old_ruled_surface)
+        finally
+            api.OPTIONS["Geometry.OldRuledSurface"]=ruled
+        end
+    end
+    isequal(coordinates,source.coords) ||
+        _geo_publish_mesh_coordinates!(m,context,coordinates,caller;moved)
+    return nothing
+end
+
 # ======== `Word StringExpr;` command family ========
 
 function _geo_exec_command!(m::GeoModel,word::AbstractString,
@@ -13511,12 +13754,7 @@ function _geo_exec_command!(m::GeoModel,word::AbstractString,
             return Base.inferencebarrier(_geo_optimize_regions!)(m,context,arg,caller)
         else
             _geo_mesh_dim_cells(mesh,2)>0 || return nothing
-            mesh isa Mesh || throw(ArgumentError(
-                "$caller: OptimizeMesh \"$arg\" requires a simplex mesh — " *
-                "the current mesh carries non-simplex elements"))
-            replacement=_laplacian_smooth_tri_cache(mesh,1,nothing)
-            receipt=_geo_geometry_coordinate_receipt(context.mesh_geometry_parts,replacement,caller)
-            context.mesh=replacement;context.mesh_geometry_parts=receipt
+            return Base.inferencebarrier(_geo_optimize_surfaces!)(m,context,arg,caller)
         end
         return nothing
     elseif word=="SetBoundingBox"
@@ -13536,34 +13774,6 @@ function _geo_exec_command!(m::GeoModel,word::AbstractString,
 end
 
 include("GeoMeshImport.jl")
-
-# Surface tag for an imported STL discrete surface: `GModel::readSTL` takes
-# `getMaxElementaryNumber(2) + 1`, counted over model, imported and live
-# mesh entities so a merged STL never shadows one a previous `Include` or
-# `Merge` created.
-function _geo_stl_surface_tag(m::GeoModel)
-    occupied=Set{Int}()
-    for (dim,tag) in Model.model_entities(m)
-        dim==2 && push!(occupied,Int(tag))
-    end
-    for (dim,tag) in keys(m.discrete)
-        dim==2 && push!(occupied,Int(tag))
-    end
-    for (dim,tag) in keys(m.meshing.imported_entities)
-        dim==2 && push!(occupied,Int(tag))
-    end
-    authority=m.meshing.mesh_authority
-    if authority!==nothing
-        for mesh in (authority.mesh,authority.carrier)
-            if mesh isa MixedMesh && mesh.entity_data!==nothing
-                for (dim,tag) in keys(mesh.entity_data.entities)
-                    dim==2 && push!(occupied,Int(tag))
-                end
-            end
-        end
-    end
-    return maximum(occupied;init=0)+1
-end
 
 # Parsed `.pos` views for the running execution, keyed on the numeric context.
 # `Merge`/`Include "x.pos"` appends in file order (upstream `GModel._views`);
@@ -13608,10 +13818,23 @@ function _geo_next_view_tag!(context)
     return tag
 end
 
-function _geo_retag_view(view,tag)
+function _geo_retag_view(view,tag;name=view.name)
     post=getfield(parentmodule(@__MODULE__),:Post)
-    return post.PosView(view.name;tag,time=view.time,elements=view.elements,texts=view.texts,
+    return post.PosView(name;tag,time=view.time,elements=view.elements,texts=view.texts,
         interpolations=view.interpolations,scheme_positions=view.scheme_positions)
+end
+
+# `View[i].Name` is the view's own name (`PViewData::setName`/`getName`): the
+# option is filled from the view list, and an assignment renames the view.
+function _geo_apply_view_names!(context::_GeoNumericContext)
+    store=get(_GEO_EXEC_VIEWS,context,())
+    for (index,view) in enumerate(store)
+        name=get(context.option_strings,("View",index-1,"Name"),nothing)
+        (name===nothing || name==view.name) && continue
+        view isa _GeoSessionView ? (view.data.name=name) :
+            (store[index]=_geo_retag_view(view,view.tag;name))
+    end
+    return nothing
 end
 
 # The numbers of one `.pos` record inside a `.geo` View block. A list of
@@ -13711,6 +13934,7 @@ function _geo_sync_view_options!(context::_GeoNumericContext)
     store=get(_GEO_EXEC_VIEWS,context,())
     context.option_numbers[("PostProcessing",0,"NbViews")]=Float64(length(store))
     for (index,view) in enumerate(store)
+        context.option_strings[("View",index-1,"Name")]=String(view.name)
         lo=Inf;hi=-Inf;steps=1
         try
             steps=max(1,length(view.time))
@@ -13993,37 +14217,40 @@ function _geo_plugin_run!(api,name,m,context,caller)
     return nothing
 end
 
-# `Save View[i] "file";` — upstream `PView::write` exports one post-processing
-# view; the execution view list serializes the parsed `.pos` record table.
-# `Print` is not a view verb upstream ("Unknown operation 'Print' on view N").
-# Flat text view export — upstream `PViewData::writeTXT` emits one row per
-# node: `step time ent ele x y z v1 v2 ...`. List-parsed views carry a
-# single entity/step, so `step`/`ent` are 0 and `ele` is the flat element
-# index; `time` is the step time (0 here).
-function _geo_view_write_txt(file::AbstractString,view)
-    fmt(v)=isa(v,AbstractFloat) ?
-        _printf_format(Format("%.16g"),v) : v
-    open(file,"w") do io
-        nsteps=isempty(view.elements) ? 0 :
-            maximum(e->size(e.values,3),view.elements)
-        for step in 1:nsteps
-            for (ele,e) in enumerate(view.elements)
-                size(e.values,3)<step && continue
-                for node in axes(e.coords,2)
-                    print(io,step-1," ",fmt(0.0)," 0 ",ele-1," ",
-                          fmt(e.coords[1,node])," ",fmt(e.coords[2,node])," ",
-                          fmt(e.coords[3,node])," ")
-                    for comp in axes(e.values,1)
-                        print(io,fmt(e.values[comp,node,step])," ")
-                    end
-                    print(io,"\n")
-                end
+# `PostProcessing.Format` codes of `PView::write`; 10, the default, takes the
+# file name's extension.
+const _GEO_VIEW_FORMATS=Dict{Int,String}(0=>".pos",1=>".pos",2=>".pos",3=>".stl",
+    4=>".txt",5=>".msh",6=>".med",7=>".x3d")
+const _GEO_VIEW_WRITE_OPTIONS=("Mesh.MshFileVersion","PostProcessing.Binary",
+    "PostProcessing.SaveMesh","PostProcessing.SaveInterpolationMatrices")
+
+# Runs a read-only view operation of the API against the script's views, with
+# the script's values of the options the view writers read.
+function _geo_view_export(operation,context,caller)
+    api=getfield(parentmodule(@__MODULE__),:API)
+    store=get!(_GEO_EXEC_VIEWS,context,Any[])
+    maximum_tag=get(_GEO_EXEC_VIEW_MAX,context,maximum((view.tag for view in store);init=-1))
+    errors=lock(api.STATE_LOCK) do
+        saved=Dict(key=>api.OPTIONS[key] for key in _GEO_VIEW_WRITE_OPTIONS)
+        try
+            for key in _GEO_VIEW_WRITE_OPTIONS
+                family,member=split(key,'.';limit=2)
+                value=_geo_option_number(context,String(family),0,String(member))
+                value===nothing || (api.OPTIONS[key]=value)
             end
+            last(api._geo_view_operation!(()->operation(api),store,maximum_tag,caller))
+        finally
+            merge!(api.OPTIONS,saved)
         end
     end
+    for message in errors;_geo_msg_error!(context,message);end
     return nothing
 end
 
+# `Save View[i] "file";` — `PView::write` exports one post-processing view
+# with the writers of `API.view.write`. `.stl` holds the triangles and split
+# quadrangles of the view, and an extension without a view format takes the
+# flat text of `PViewData::writeTXT`.
 function _geo_exec_save_view!(kind::AbstractString,index_src::AbstractString,
                               file_src::AbstractString,
                               context::_GeoNumericContext)
@@ -14043,32 +14270,62 @@ function _geo_exec_save_view!(kind::AbstractString,index_src::AbstractString,
     end
     file=_geo_fix_relative_path(context.file_name,
         _geo_eval_string(file_src,context,caller))
-    extension=lowercase(splitext(file)[2])
-    post=getfield(parentmodule(@__MODULE__),:Post)
+    format=_geo_signed_gmsh_int_value(something(_geo_option_number(
+        context,"PostProcessing",0,"Format"),10.0),caller)
+    extension=format==10 ? lowercase(splitext(file)[2]) :
+        get(_GEO_VIEW_FORMATS,format,nothing)
+    extension===nothing &&
+        return _geo_msg_error!(context,"Unknown view format $format")
+    parent=dirname(abspath(file))
+    isdir(parent) || return _geo_msg_error!(context,"Unable to open file '$file'")
     view=store[index+1]
-    if view isa _GeoSessionView
-        api=getfield(parentmodule(@__MODULE__),:API)
-        _geo_view_operation!(context,caller) do
-            api.view.write(view.tag,file)
-        end
-        return nothing
+    api=getfield(parentmodule(@__MODULE__),:API)
+    model_based=view isa _GeoSessionView &&
+        api._view_data_owner(view.data).model_kind!==nothing
+    if extension==".med"
+        return _geo_msg_error!(context,model_based ?
+            "MED export of a post-processing view is not implemented" :
+            "MED export only available for mesh-based post-processing views")
+    elseif extension==".x3d"
+        return _geo_msg_error!(context,
+            "X3D export of a post-processing view is not implemented")
+    elseif extension==".pos" && !model_based && !isempty(view.interpolations)
+        # `PViewDataList::writePOS` refuses scheme-bound datasets.
+        return _geo_msg_error!(context,
+            "Cannot export datasets with interpolation matrices in " *
+            "old POS format: consider using the new mesh-based " *
+            "format instead, or select 'Adapt post-processing data' " *
+            "before exporting")
     end
-    if extension==".pos"
-        # Upstream refuses to serialize scheme-bound datasets to old POS
-        # format (its `PViewDataList::writePOS` guard) — a `Msg::Error`.
-        if !isempty(view.interpolations)
-            _geo_msg_error!(context,
-                "Cannot export datasets with interpolation matrices in " *
-                "old POS format: consider using the new mesh-based " *
-                "format instead, or select 'Adapt post-processing data' " *
-                "before exporting")
-            return nothing
+    post=getfield(parentmodule(@__MODULE__),:Post)
+    tag=Int(view.tag)
+    _geo_view_export(context,caller) do api
+        if extension==".stl"
+            elements=if model_based
+                # The records `writePOS` lists are the ones `writeSTL` visits.
+                mktempdir(parent) do staging
+                    records=joinpath(staging,"view.pos")
+                    api.view.write(tag,records)
+                    only(post.read_pos(records)).elements
+                end
+            else
+                api._native_list_view_records(api._session_view(tag,caller),caller)
+            end
+            post.write_view_stl(file,elements) ||
+                _geo_msg_error!(context,"No surface elements to save")
+        elseif extension in (".pos",".msh",".csv",".vtk",".txt") &&
+                lowercase(splitext(file)[2])==extension
+            api.view.write(tag,file)
+        else
+            # A format chosen by number, or the text of any other extension.
+            written=extension in (".pos",".msh",".csv",".vtk") ? extension : ".txt"
+            mktempdir(parent) do staging
+                output=joinpath(staging,"view"*written)
+                api.view.write(tag,output)
+                Base.rename(output,file)
+            end
         end
-        post.write_pos(file,view)
-        return nothing
     end
-    # Every other extension takes upstream's flat-text export.
-    _geo_view_write_txt(file,view)
     return nothing
 end
 
@@ -14093,114 +14350,71 @@ function _geo_exec_alias_view!(kind::AbstractString,index_src::AbstractString,
     return nothing
 end
 
-# `Combine ElementsFromAllViews|ElementsByViewName|TimeStepsByViewName` —
-# upstream `PView::combine`. Element rows concatenate into `all_Combine` or
-# per-name `{name}_Combine` views; the time-step mode instead zips aligned
-# element rows and appends one value step per source view.
-function _geo_combine_elements(views,combine_timesteps::Bool,caller,name)
-    if !combine_timesteps
-        elements=Any[]
-        for v in views
-            append!(elements,v.elements)
+# `View[i].X` options are stored by list index but belong to the view, so an
+# operation that removes or adds views moves them along. `before` holds the
+# view tags of the old list; a view made by the operation brings its options
+# with it (`PostProcessing.CombineCopyOptions`).
+function _geo_move_view_options!(context::_GeoNumericContext,before::Vector{Int})
+    store=get(_GEO_EXEC_VIEWS,context,())
+    Int[view.tag for view in store]==before && return nothing
+    position=Dict(Int(view.tag)=>index-1 for (index,view) in enumerate(store))
+    for table in (context.option_numbers,context.option_strings,context.option_colors)
+        entries=[(key,value) for (key,value) in table if key[1]=="View"]
+        for (key,_) in entries;delete!(table,key);end
+        for ((_,index,member),value) in entries
+            target=0<=index<length(before) ? get(position,before[index+1],-1) : -1
+            target>=0 && (table[("View",target,member)]=value)
         end
-        return elements,copy(views[1].time)
     end
-    n=length(views[1].elements)
-    all(v->length(v.elements)==n,views) || throw(ArgumentError(
-        "$caller: views named $(repr(name)) carry different element " *
-        "counts and cannot be combined as time steps"))
-    elements=Any[]
-    for j in 1:n
-        e0=views[1].elements[j]
-        vals=e0.values
-        for k in 2:length(views)
-            e=views[k].elements[j]
-            # Upstream zips rows by position — the first view's geometry is
-            # authoritative; only the record family must be compatible.
-            (e.kind==e0.kind && size(e.values,1)==size(e0.values,1) &&
-             size(e.values,2)==size(e0.values,2)) ||
-                throw(ArgumentError(
-                    "$caller: element row $j does not align across the " *
-                    "views named $(repr(name))"))
-            vals=cat(vals,e.values;dims=3)
+    for (index,view) in enumerate(store)
+        (Int(view.tag) in before || !(view isa _GeoSessionView)) && continue
+        for (member,value) in view.data.numbers
+            haskey(_GEO_NUMBER_OPTION_TABLE["View"],member) &&
+                (context.option_numbers[("View",index-1,member)]=value)
         end
-        push!(elements,typeof(e0)(e0.kind,e0.coords,vals;
-            suffix=e0.suffix,scheme=e0.scheme))
+        for (member,value) in view.data.strings
+            haskey(_GEO_STRING_OPTION_TABLE["View"],member) &&
+                (context.option_strings[("View",index-1,member)]=value)
+        end
     end
-    # Each source contributes one step per its own step count. A view with no
-    # explicit time table contributes its index (upstream emits implicit step
-    # numbers); explicit `TIME{...}` values pass through.
-    time=Float64[]
-    for (k,v) in enumerate(views)
-        append!(time,(isempty(v.time) || v.time==[0.0]) ?
-            Float64[k-1] : v.time)
-    end
-    return elements,time
+    return nothing
 end
 
-function _geo_combine_view(post,views,name,combine_timesteps::Bool,caller)
-    elements,time=_geo_combine_elements(views,combine_timesteps,caller,name)
-    texts=Any[];interpolations=Any[];scheme_positions=Int[]
-    for v in views
-        append!(texts,v.texts)
-        append!(interpolations,[copy(entry) for entry in v.interpolations])
-        append!(scheme_positions,v.scheme_positions)
-    end
-    return post.PosView(name;
-        time=time,elements=elements,texts=texts,
-        interpolations=interpolations,scheme_positions=scheme_positions)
-end
+# `Combine <mode>;` runs `PView::combine(time, how, remove, copyOptions)`:
+# groups of at least two views merge into `all_Combine`, `visible_Combine` or
+# `<name>_Combine`, appended to the list; the sources go away unless
+# `PostProcessing.CombineRemoveOriginal` is 0. A single view stays as it is.
+const _GEO_COMBINE_MODES=Dict{String,NTuple{2,String}}(
+    "ElementsFromAllViews"=>("elements","all"),"Views"=>("elements","all"),
+    "ElementsFromVisibleViews"=>("elements","visible"),
+    "ElementsByViewName"=>("elements","name"),
+    "TimeStepsFromAllViews"=>("steps","all"),
+    "TimeStepsFromVisibleViews"=>("steps","visible"),
+    "TimeStepsByViewName"=>("steps","name"),"TimeSteps"=>("steps","name"))
 
 function _geo_exec_combine!(mode_src::AbstractString,
                             context::_GeoNumericContext)
     caller="execute_geo: Combine"
-    mode=strip(mode_src)
-    mode=mode=="Views" ? "ElementsFromAllViews" :
-         mode=="TimeSteps" ? "TimeStepsByViewName" : mode
-    if !(mode in ("ElementsFromAllViews","ElementsByViewName",
-                  "TimeStepsByViewName","TimeStepsFromAllViews"))
-        # `yymsg(0, "Unknown 'Combine' command")` — recoverable.
-        _geo_yyerror!(context,"Unknown 'Combine' command")
-        return nothing
-    end
+    mode=get(_GEO_COMBINE_MODES,String(strip(mode_src)),nothing)
+    # `yymsg(0, "Unknown 'Combine' command")` — recoverable.
+    mode===nothing && return _geo_yyerror!(context,"Unknown 'Combine' command")
     store=get(_GEO_EXEC_VIEWS,context,nothing)
     (store===nothing || isempty(store)) && return nothing
-    if any(view->view isa _GeoSessionView,store)
-        api=getfield(parentmodule(@__MODULE__),:API)
-        _geo_view_operation!(context,caller) do
-            api.view.combine(mode in ("TimeStepsByViewName","TimeStepsFromAllViews") ? "steps" : "elements",
-                mode in ("ElementsFromAllViews","TimeStepsFromAllViews") ? "all" : "name")
+    api=getfield(parentmodule(@__MODULE__),:API)
+    option(name)=!iszero(something(
+        _geo_option_number(context,"PostProcessing",0,name),1.0))
+    before=Int[view.tag for view in store]
+    _geo_view_operation!(context,caller) do
+        # `Visible` selects the views, and a merged view copies the options
+        # of its first source.
+        for ((family,index,member),value) in context.option_numbers
+            family=="View" && 0<=index<length(before) &&
+                !(member in ("Min","Max","NbTimeStep")) || continue
+            api.SESSION_VIEWS[before[index+1]].numbers[member]=value
         end
-        return nothing
+        api.view.combine(mode...,option("CombineRemoveOriginal"),option("CombineCopyOptions"))
     end
-    post=getfield(parentmodule(@__MODULE__),:Post)
-    if mode in ("ElementsFromAllViews","TimeStepsFromAllViews")
-        combined=_geo_combine_view(post,store,"all_Combine",
-            mode=="TimeStepsFromAllViews",caller)
-        empty!(store);push!(store,combined)
-        return nothing
-    end
-    # By-name modes: single-name views stay in place; each multi-view name
-    # produces one appended `{name}_Combine` view in encounter order.
-    order=String[];groups=Dict{String,Vector{Any}}()
-    for v in store
-        if !haskey(groups,v.name)
-            groups[v.name]=Any[];push!(order,v.name)
-        end
-        push!(groups[v.name],v)
-    end
-    singles=Any[];combined_views=Any[]
-    for name in order
-        g=groups[name]
-        if length(g)==1
-            push!(singles,g[1])
-        else
-            push!(combined_views,_geo_combine_view(post,g,name*"_Combine",
-                mode=="TimeStepsByViewName",caller))
-        end
-    end
-    empty!(store)
-    append!(store,singles);append!(store,combined_views)
+    _geo_move_view_options!(context,before)
     return nothing
 end
 
@@ -14253,11 +14467,13 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
         # facet soup into a surface `Mesh`, a temporary MSH 2.2 bridge encodes
         # it under the next Surface tag, and the importer publishes it
         # as a discrete Surface — matching `GModel::readSTL`'s discreteFace.
+        # OpenFile matches only MSH and CGNS files to the model, so
+        # `Geometry.MatchGeomAndMesh` leaves an STL surface as it is.
         if ext==".stl"
             io_mod=getfield(parentmodule(@__MODULE__),:IO)
-            temporary=io_mod._stl_bridge_temp(file,_geo_stl_surface_tag(m))
+            temporary=io_mod._stl_bridge_temp(file,io_mod._stl_merge_surface_tag(m))
             try
-                _geo_import_mesh_file!(m,context,temporary,caller)
+                _geo_import_mesh_file!(m,context,temporary,caller;match=false)
             finally
                 rm(temporary;force=true)
             end
@@ -14658,158 +14874,100 @@ function _geo_merge_discrete!(m::GeoModel,mixed::MixedMesh,
     return nothing
 end
 
-# `Save`/`Print` select geometry or mesh output by extension. `.msh` keeps
-# its historical MSH 2.2 output; the versioned aliases `.msh2`/`.msh22` and
-# `.msh4`/`.msh41` select that dialect explicitly, while `.msh1`/`.msh3`/
-# `.msh40` reject (MSH 1.x/3.x never shipped writable support and 4.0 is not
-# a stable public dialect). `.stl` writes ASCII or binary surface facets through
-# `IO.write_stl`. `.x3d` honors the canonical Print.X3d selection options.
-# STEP writes synchronized planar solids before any mesh is requested.
+# Output formats that `Mesh.Format` (`Save`) and `Print.Format` (`Print`) name
+# by number (GmshDefines.h); 10, the default, takes the file name's extension.
+const _GEO_OUTPUT_FORMATS=Dict{Int,String}(1=>".msh",2=>".unv",8=>".geo_unrolled",
+    15=>".opt",16=>".vtk",19=>".wrl",21=>".mail",26=>".pos",27=>".stl",28=>".p3d",
+    30=>".mesh",31=>".bdf",32=>".cgns",33=>".med",34=>".diff",36=>".step",38=>".ir3",
+    39=>".inp",40=>".ply2",41=>".celum",42=>".su2",46=>".x3d",47=>".dat",49=>".neu",
+    50=>".m",51=>".key",53=>".off",55=>".rad",57=>".obj")
+
+# The actual mesh a GEO statement works on, with its classification: the
+# authority behind the running script's carrier, or its recorded parts.
+function _geo_actual_mesh(api,m,context,caller)
+    context.mesh===nothing && return nothing,nothing
+    authority=m.meshing.mesh_authority
+    if authority!==nothing && authority.mesh!==nothing && authority.carrier===context.mesh
+        return authority.mesh,api._higher_classification_from_data(authority.mesh,caller)
+    end
+    isempty(context.mesh_parts) && !(context.mesh isa MixedMesh &&
+        context.mesh.entity_data!==nothing) && return context.mesh,nothing
+    _,actual,class=api._higher_frontend_input(m,context.mesh,context.mesh_parts,
+        context.mesh_part_rows,context.mesh_node_owner,caller;
+        initial_max_node_tag=context.mesh_node_max,
+        initial_max_element_tag=context.mesh_element_max)
+    return actual,class
+end
+
+# `Save`/`Print` run `CreateOutputFile` on the running script's model, mesh
+# and options. The file itself comes from `API._model_export_file`, the
+# writer of `API.write`, so physical groups, `Mesh.SaveAll`, `Mesh.Binary`,
+# `Mesh.ScalingFactor` and every format behave the same on both routes.
 function _geo_exec_save!(m::GeoModel,path::AbstractString,
                          context::_GeoNumericContext,caller::AbstractString;
                          kind::String="Save")
+    api=getfield(parentmodule(@__MODULE__),:API)
     file=_geo_fix_relative_path(context.file_name,path)
-    extension=lowercase(splitext(file)[2])
-    if extension in StepExport.EXTENSIONS
-        _geo_sync_physical_view_if_changed!(m,context)
-        return Base.inferencebarrier(StepExport.write_step)(file,m)
-    end
-    extension in (".msh1",".msh3",".msh40") && throw(ArgumentError(
-        "$caller: unsupported MSH extension `$extension` (supported aliases: " *
-        ".msh, .msh2/.msh22 for MSH 2.2, .msh4/.msh41 for MSH 4.1)"))
-    version=if extension in (".msh",".msh2",".msh22")
-        2.2
-    elseif extension in (".msh4",".msh41")
-        4.1
-    else
-        -1.0
-    end
-    mesh_io=getfield(parentmodule(@__MODULE__),:IO)
-    if !(version>0 || extension in (".stl",".pos",".vtk",".x3d") ||
-            extension in mesh_io._HDF_MESH_EXTENSIONS)
+    format=_geo_signed_gmsh_int_value(something(_geo_option_number(context,
+        kind=="Print" ? "Print" : "Mesh",0,"Format"),10.0),caller)
+    extension=format==10 ? lowercase(splitext(file)[2]) : get(_GEO_OUTPUT_FORMATS,format,"")
+    api._model_export_reject_msh(extension,caller)
+    if !api._model_export_known(extension)
         # `CreateOutputFile` reports an unrecognized extension as a
         # `Msg::Error` and the stream continues.
-        _geo_msg_error!(context,"Unknown output file format")
+        cli=getfield(parentmodule(@__MODULE__),:CLI)
+        missing_writer=get(cli._UNIMPLEMENTED_EXTENSIONS,extension,nothing)
+        _geo_msg_error!(context,missing_writer===nothing ? "Unknown output file format" :
+            "Output format '$extension' is not implemented ($missing_writer)")
         return nothing
     end
     # `CreateOutputFile` writes the synced model — materialize the physical
     # view (and pending unknown-member warnings) first, when internals changed.
     _geo_sync_physical_view_if_changed!(m,context)
-    mesh=context.mesh
-    authority=m.meshing.mesh_authority
-    if authority!==nothing && authority.mesh!==nothing && authority.carrier===mesh
-        mesh=authority.mesh
+    # A versioned extension (`.msh2`, `.msh4`, …) stores `Mesh.MshFileVersion`,
+    # so it also selects the version of a later plain `.msh`.
+    version=format==10 ? get(api._MSH_EXTENSION_VERSIONS,extension,nothing) : nothing
+    version===nothing || _geo_store_option_number!(context,"Mesh",0,"MshFileVersion",
+        version,caller)
+    options=Dict{String,Float64}()
+    for key in keys(api._MODEL_EXPORT_OPTIONS)
+        family,member=split(key,'.';limit=2)
+        value=_geo_option_number(context,String(family),0,String(member))
+        value===nothing || (options[key]=value)
     end
-    if mesh===nothing
-        # `CreateOutputFile` writes whatever the (possibly empty) mesh is.
-        mesh=Mesh(zeros(3,0))
-    end
-    # `Mesh.ScalingFactor` scales serialized vertex coordinates at every
-    # upstream writer — apply once here for the whole in-file write path.
-    sf=Float64(something(
-        _geo_option_number(context,"Mesh",0,"ScalingFactor"),1.0))
-    sf!=1.0 && (mesh=_scaled_mesh_copy(mesh,sf))
-    if extension in mesh_io._HDF_MESH_EXTENSIONS
-        mesh_io._write_hdf_mesh(file,mesh)
-        return nothing
-    end
-    if extension==".stl"
-        io_mod=getfield(parentmodule(@__MODULE__),:IO)
-        binary=!iszero(something(_geo_option_number(context,"Mesh",0,"Binary"),0.0))
-        io_mod.write_stl(file,mesh;binary)
-        return nothing
-    end
-    if extension==".vtk"
-        io_mod=getfield(parentmodule(@__MODULE__),:IO)
-        io_mod.write_vtk(file,mesh)
-        return nothing
-    end
-    if extension==".x3d"
-        io_mod=getfield(parentmodule(@__MODULE__),:IO)
-        surfaces=!iszero(something(_geo_option_number(context,"Print",0,"X3dSurfaces"),1.0))
-        edges=!iszero(something(_geo_option_number(context,"Print",0,"X3dEdges"),0.0))
-        vertices=!iszero(something(_geo_option_number(context,"Print",0,"X3dVertices"),0.0))
-        io_mod.write_x3d(file,mesh;surfaces,edges,vertices)
-        return nothing
-    end
-    if extension==".pos"
-        # `CreateOutputFile` serializes the built-in mesh-statistics view
-        # (the only `.pos` payload a mesh-only model carries).
-        post=getfield(parentmodule(@__MODULE__),:Post)
-        post.write_pos(file,[post.PosView("Statistics";
-            time=Float64[0.0])])
-        return nothing
-    end
-    # `.msh` keeps MSH 2.2 for backward compatibility, but an explicit
-    # `Mesh.MshFileVersion` wins; partition and ghost metadata cannot be
-    # encoded before MSH 4.1, so a partitioned mesh always upgrades rather
-    # than silently dropping or rejecting its own metadata.
-    version==2.2 && haskey(context.option_numbers,("Mesh",0,"MshFileVersion")) &&
-        (version=Float64(_geo_option_number(context,"Mesh",0,"MshFileVersion")))
-    version<4.1 && mesh isa MixedMesh && mesh.partition_data!==nothing &&
-        (version=4.1)
-    # `Mesh.PartitionTopologyFile` emits `<name>_topology.pro` beside the
-    # MSH output for a partitioned mesh (CreateFile.cpp FORMAT_MSH hook).
-    topology=mesh isa MixedMesh && mesh.partition_data!==nothing &&
-        Int(mesh.partition_data.num_partitions)>0 &&
-        !iszero(something(
-            _geo_option_number(context,"Mesh",0,"PartitionTopologyFile"),0.0))
-    emit_topology=()->begin
-        topology && write_partitioned_topology(
-            joinpath(dirname(file),
-                splitext(basename(file))[1]*"_topology.pro"),mesh)
-        return nothing
-    end
-    if mesh isa MixedMesh && mesh.entity_data!==nothing
-        # The actual product already owns its Point cells and public labels.
-        # Serialize it directly instead of appending a second Point block or
-        # replacing its node/element identity tables with dense proxy labels.
-        write_mixed_msh(file,mesh;version)
-        emit_topology()
-        return nothing
-    end
-    # Upstream serializes an `MPoint` element per model vertex — the dim-0
-    # owners the merge recorded carry them, emitted in vertex-tag order.
-    point_elements=Tuple{Int,Int,Int}[]
-    owner=context.mesh_node_owner
-    dim0=sort!([(tag,node) for (node,(dim,tag)) in owner if dim==0])
-    for (tag,node) in dim0
-        physical=_model_projection_legacy_tag(
-            _model_projection_physical_tags(m,0,tag))
-        push!(point_elements,(node,Int(physical),tag))
-    end
-    if mesh isa MixedMesh
-        # `write_msh` is simplex-only — the recombined product serializes
-        # through `write_mixed_msh`, keeping each entity's blocks and its
-        # elementary tags. MPoint cells join as a trailing point block.
-        blocks=Vector{MixedElementBlock}(mesh.blocks)
-        elementary=mesh.elementary_entities===nothing ? nothing :
-            Vector{Int32}[copy(entities) for entities in
-                          mesh.elementary_entities]
-        if !isempty(point_elements)
-            npoints=length(point_elements)
-            pnodes=Matrix{Int32}(undef,1,npoints)
-            ptags=Vector{Int32}(undef,npoints)
-            pent=Vector{Int32}(undef,npoints)
-            for (i,(node,physical,etag)) in enumerate(point_elements)
-                pnodes[1,i]=Int32(node)
-                ptags[i]=Int32(physical)
-                pent[i]=Int32(etag)
-            end
-            push!(blocks,ElementBlock(15,pnodes,ptags))
-            elementary!==nothing && push!(elementary,pent)
-        end
-        out=MixedMesh(mesh.coords,blocks;
-                      physical_names=m.physical_names,
-                      elementary_entities=elementary)
-        write_mixed_msh(file,out;version)
-        emit_topology()
-    else
-        write_msh(file,mesh;version,physical_names=m.physical_names,
-                  point_elements=point_elements)
-        emit_topology()
-    end
+    actual,class=_geo_actual_mesh(api,m,context,caller)
+    state=api._ModelExportState(m,actual,class,options,
+        isempty(m.name) ? splitext(basename(context.file_name))[1] : m.name,
+        ()->(;fields=context.fields===nothing ? Dict{Int,GeoFieldSpec}() : context.fields,
+            background=something(context.background_field,0)),
+        ()->_geo_changed_option_lines(context))
+    api._model_export_file(file,state,caller;extension)
     return nothing
+end
+
+# The statements `PrintOptions(…, diff)` writes for `Save "x.opt"`: every
+# stored option that differs from its compiled-in default. Tessella stores no
+# window, graphics or build information, so those lines do not appear.
+function _geo_changed_option_lines(context::_GeoNumericContext)
+    prefix(family,index)=family=="View" ? "View[$index]." : family*"."
+    lines=Tuple{Int,Int,Int,String,String}[]
+    order=Dict(family=>i for (i,family) in enumerate(
+        ("General","Geometry","Mesh","Solver","PostProcessing","View","Print")))
+    add(family,index,kind,member,text)=haskey(order,family) &&
+        push!(lines,(order[family],index,kind,member,prefix(family,index)*text))
+    for ((family,index,member),value) in context.option_strings
+        default=get(get(_GEO_STRING_OPTION_TABLE,family,Dict{String,String}()),member,nothing)
+        value==default || add(family,index,1,member,"$member = \"$value\";")
+    end
+    for ((family,index,member),value) in context.option_numbers
+        default=get(get(_GEO_NUMBER_OPTION_TABLE,family,Dict{String,Float64}()),member,nothing)
+        (default===nothing || value==default) ||
+            add(family,index,2,member,"$member = $(@sprintf("%.16g",value));")
+    end
+    for ((family,index,member),(r,g,b,_)) in context.option_colors
+        add(family,index,3,member,"Color.$member = {$r,$g,$b};")
+    end
+    return String[last(line) for line in sort!(lines)]
 end
 
 # Upstream `SystemCallExe` drops the command's result (`CreateProcessW` on

@@ -52,6 +52,12 @@ single surface. Tessella welds matching vertices across solids and
 rejects repeated triangles. For overlapping physical groups, use MSH
 to preserve shared faces and their memberships.
 
+Like Gmsh, OFF and OBJ imports keep the vertices that no face uses on the
+surface, while PLY and PLY2 imports drop them. All four keep the vertex
+numbers of the file. A mesh file without content in a format other than
+MSH, an STL solid without facets, or the empty VRML point list that Gmsh
+writes for a mesh without faces opens as an empty model.
+
 The session skips MED node groups by default. Set
 `API.option("Mesh.MedImportGroupsOfNodes", 1)` before opening or merging
 to import grouped nodes as point elements. The standalone reader

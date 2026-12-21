@@ -222,10 +222,19 @@ Curve Loop(1) = {1,2,3,4}; Plane Surface(1) = {1};
             main([geo,"-2","-format","bogus"]); ""
         catch e;sprint(showerror,e);end
         @test occursin("unknown output format",err)
+        # Gmsh's mesh statistics view and changed-option list.
+        stats=joinpath(dir,"x.pos")
+        @test main([geo,"-2","-o",stats])==stats
+        @test startswith(read(stats,String),
+            "View \"Statistics\" {\nT2(1.e5,30,66560){\"Elementary Entity\"};\n")
+        @test occursin("\nST(",read(stats,String))
+        options=joinpath(dir,"x.opt")
+        @test main([geo,"-2","-clmax","0.5","-o",options])==options
+        @test "Mesh.MeshSizeMax = 0.5;" in readlines(options)
         err=try
-            main([geo,"-2","-o",joinpath(dir,"x.pos")]); ""
+            main([geo,"-2","-o",joinpath(dir,"x.brep")]); ""
         catch e;sprint(showerror,e);end
-        @test occursin("POS output is not implemented",err)
+        @test occursin("BREP geometry output",err)
         err=try
             main([geo,"-2","-o",joinpath(dir,"x.bogus")]); ""
         catch e;sprint(showerror,e);end

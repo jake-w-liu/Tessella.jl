@@ -68,3 +68,26 @@ end
     @test ex.model.entity_colors[(1,1)]==(0,0,0,255)
     @test ex.values["after"]==1.0
 end
+
+# `Color x.Color.y {...}` reads the option. An option that was never written
+# went through an unimported table and stopped the run with an UndefVarError;
+# Gmsh 4.15.2 reports an unknown one and uses its packed 0.
+@testset "geo Color from a color option" begin
+    dir=mktempdir()
+    path=joinpath(dir,"option_color.geo")
+    write(path,"""
+        Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Line(1)={1,2};
+        Geometry.Color.Points = {10,20,30};
+        Color Geometry.Color.Points{ Point{1}; }
+        Color Geometry.Color.Foo{ Point{2}; }
+        Color Nothing.Color.Foo{ Curve{1}; }
+        after = 1;
+        """)
+    ex=Tessella.GeoExec.execute_geo(path)
+    @test ex.errors==["Unknown color option 'Geometry.Foo'",
+        "Unknown color option category 'Nothing'"]
+    @test ex.model.entity_colors[(0,1)]==(10,20,30,255)
+    @test ex.model.entity_colors[(0,2)]==(0,0,0,0)
+    @test ex.model.entity_colors[(1,1)]==(0,0,0,0)
+    @test ex.values["after"]==1.0
+end

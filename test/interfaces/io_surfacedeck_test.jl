@@ -78,10 +78,9 @@ end
             _SD_API.model.add("reoff")
             @test _SD_API.open(joinpath(dir, "mesh.off")) === nothing
             re = _sd_counts()
-            # upstream `_storeVerticesInEntities` drops vertices no face
-            # references on read-back: the 7 surface nodes survive, the
-            # line/point nodes are dropped.
-            @test re.nnodes == 7
+            # Gmsh 4.15.2's readOFF classifies every vertex on the surface, so
+            # the line and point nodes no face uses stay too.
+            @test re.nnodes == counts.nnodes
             @test re.ntri == counts.ntri && re.nquad == counts.nquad
             obj = readlines(joinpath(dir, "mesh.obj"))
             @test obj[1] == "# Gmsh OBJ export"

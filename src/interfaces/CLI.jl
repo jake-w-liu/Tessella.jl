@@ -238,22 +238,20 @@ const _FORMAT_EXTENSIONS=Dict{String,String}(
     "dat"=>".dat","m"=>".m","wrl"=>".wrl","vrml"=>".wrl",
     "key"=>".key","rad"=>".rad","x3d"=>".x3d","celum"=>".celum",
     "med"=>".med","cgns"=>".cgns","geo_unrolled"=>".geo_unrolled",
-    "step"=>".step","stp"=>".stp")
+    "step"=>".step","stp"=>".stp","pos"=>".pos","opt"=>".opt")
 
 # Mesh output extensions. Geometry writers have their own dispatch.
 const _MESH_OUTPUT_EXTENSIONS=(".msh",".msh2",".msh22",".msh4",".msh41")
 const _FOREIGN_OUTPUT_EXTENSIONS=(".stl",".unv",".mesh",".meshb",".su2",
     ".bdf",".nas",".inp",".neu",".p3d",".mail",".ir3",".diff",".vtk",
     ".off",".obj",".ply2",".dat",".m",".wrl",".vrml",".key",".rad",
-    ".x3d",".celum",IO._HDF_MESH_EXTENSIONS...)
+    ".x3d",".celum",".pos",".opt",IO._HDF_MESH_EXTENSIONS...)
 
 # Upstream `-format` names (CreateFile.cpp `GetKnownFileFormats`) that exist
 # but have no Tessella writer — rejected as "not implemented" rather than
 # "unknown" so the diagnosis names the real gap.
 const _UNIMPLEMENTED_FORMATS=Dict{String,String}(
-    "pos"=>"statistics-view POS output",
     "pvtu"=>"parallel VTK view output",
-    "opt"=>"optimizer-report output",
     "vis"=>"visibility output",
     "txt"=>"GUI view text output",
     "rmed"=>"MED field output",
@@ -284,7 +282,6 @@ const _UNIMPLEMENTED_FORMATS=Dict{String,String}(
 # `-format` override can still win; reaching output with one rejects by name.
 const _UNIMPLEMENTED_EXTENSIONS=Dict{String,String}(
     ".pvtu"=>"parallel VTK view output",
-    ".opt"=>"optimizer-report output",
     ".vis"=>"visibility output",
     ".txt"=>"GUI view text output",
     ".rmed"=>"MED field output",
@@ -315,8 +312,6 @@ const _UNIMPLEMENTED_EXTENSIONS=Dict{String,String}(
 function _check_output_format(ext,geometry_only)
     ext===nothing && return
     (ext==".geo_unrolled" || ext in StepExport.EXTENSIONS) && return
-    ext==".pos" && throw(ArgumentError(
-        "tessella: statistics-view POS output is not implemented"))
     haskey(_UNIMPLEMENTED_EXTENSIONS,ext) && throw(ArgumentError(
         "tessella: output format '$ext' is not implemented ($(_UNIMPLEMENTED_EXTENSIONS[ext]))"))
     ext in _MESH_OUTPUT_EXTENSIONS || ext in _FOREIGN_OUTPUT_EXTENSIONS ||
@@ -1437,7 +1432,8 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             result=_execute_cli_geo(first(inputs),injected,0,numeric_options)
             result.exit_code===0 && return first(inputs)
             _check_output_format(effective_format,true)
-            write_geo_unrolled(destination,result.model)
+            write_geo_unrolled(destination,result.model;fields=result.params.fields,
+                background=result.params.background_field)
             failure=_cli_geo_batch_error(result)
             failure===nothing || throw(failure)
             return destination
@@ -1446,8 +1442,6 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             "tessella: -o requires -1, -2 or -3"))
         dim==0 && (format_seen || binary_seen) && throw(ArgumentError(
             "tessella: output format flags require -1, -2 or -3"))
-        dim>0 && effective_format==".pos" && throw(ArgumentError(
-            "tessella: statistics-view POS output is not implemented"))
         dim>0 && haskey(_UNIMPLEMENTED_EXTENSIONS,effective_format) &&
             throw(ArgumentError(
                 "tessella: output format '$effective_format' is not " *
@@ -1478,8 +1472,10 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
         # the run's products (stat report, `-o` output) have landed, exactly
         # like upstream's process completing its work and exiting nonzero.
         failure=_cli_geo_batch_error(result)
-        save_parametric=get(save_options,"SaveParametric",nothing)
-        save_topology=get(save_options,"SaveTopology",nothing)
+        # Off unless requested, like Gmsh's `Mesh.SaveParametric` and
+        # `Mesh.SaveTopology` defaults.
+        save_parametric=Float64(get(save_options,"SaveParametric",0.0))
+        save_topology=Float64(get(save_options,"SaveTopology",0.0))
         # `Mesh.PreserveNumberingMsh2` (`-preserve_numbering_msh2`/in-script
         # option) emits the stored element numbering on MSH 2.2 output.
         preserve_numbering=!iszero(Float64(get(save_options,
@@ -1514,13 +1510,14 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             # executed model script — the same artifact `-0` emits, reached
             # through the output name upstream (`FORMAT_GEO`).
             if geo_unrolled_output
-                write_geo_unrolled(destination,result.model)
+                write_geo_unrolled(destination,result.model;fields=result.params.fields,
+                    background=result.params.background_field)
                 failure===nothing || throw(failure)
                 return destination
             end
             # Upstream validates the output format inside `CreateOutputFile`
             # — after generation — so a foreign `-o` name reaches here before
-            # rejecting; `.pos`/unimplemented names already rejected above.
+            # rejecting; unimplemented names already rejected above.
             effective_format!==nothing &&
                 !(effective_format in _MESH_OUTPUT_EXTENSIONS) && throw(
                     ArgumentError(
@@ -1574,40 +1571,24 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                 # `result.mesh` may be a bare `Mesh` that would collapse
                 # every curve into a single entity without boundaries.
                 classified=_cli_classified_mesh(result)
-                if save_parametric!==nothing || save_topology!==nothing
-                    if classified isa MixedMesh
-                        classified_out=_cli_physical_selection(
-                            _scaled_mesh_copy(classified,scaling),save_all;version)
-                        write_msh(destination,classified_out;version,binary,
-                                  save_parametric,save_topology,
-                                  preserve_numbering)
-                        emit_topology(classified_out)
-                    else
-                        (version==2.2 &&
-                            (save_parametric==1.0 || save_topology==1.0)) &&
-                            throw(ArgumentError(
-                                "tessella: -save_parametric/-save_topology " *
-                                "requires a classified mesh (the run produced " *
-                                "no entity metadata)"))
-                        binary ?
-                            write_mixed_msh(destination,
-                                simplex_to_mixed(_scaled_mesh_copy(result.mesh,scaling));
-                                version,binary,preserve_numbering) :
-                            write_msh(destination,_scaled_mesh_copy(result.mesh,scaling);
-                                      version)
-                    end
-                elseif classified isa MixedMesh
+                if classified isa MixedMesh
                     mixed_out=_cli_physical_selection(
                         _scaled_mesh_copy(classified,scaling),save_all;version)
-                    write_mixed_msh(destination,mixed_out;version,binary,
-                        preserve_numbering)
+                    write_msh(destination,mixed_out;version,binary,
+                        save_parametric,save_topology,preserve_numbering)
                     emit_topology(mixed_out)
-                elseif binary
-                    write_mixed_msh(destination,
-                        simplex_to_mixed(_scaled_mesh_copy(result.mesh,scaling));
-                        version,binary,preserve_numbering)
                 else
-                    write_msh(destination,_scaled_mesh_copy(result.mesh,scaling);version)
+                    version==2.2 && (save_parametric==1.0 || save_topology==1.0) &&
+                        throw(ArgumentError(
+                            "tessella: -save_parametric/-save_topology " *
+                            "requires a classified mesh (the run produced " *
+                            "no entity metadata)"))
+                    binary ?
+                        write_mixed_msh(destination,
+                            simplex_to_mixed(_scaled_mesh_copy(result.mesh,scaling));
+                            version,binary,preserve_numbering) :
+                        write_msh(destination,_scaled_mesh_copy(result.mesh,scaling);
+                                  version)
                 end
             else
                 entity_name=dim==2 ? "surface" : "volume"
@@ -2186,7 +2167,6 @@ function _session_main(files,preludes,numeric_options;
     end
     save_parametric=get(save_option_values,"Mesh.SaveParametric",nothing)
     save_topology=get(save_option_values,"Mesh.SaveTopology",nothing)
-    save_flags_set=save_parametric!==nothing || save_topology!==nothing
     # Session-table options apply through `API.option`; options that live only
     # in the `.geo` table (`General.NoPopup`, `General.Terminal`) are injected
     # into a leading `.geo` file and are inert on non-.geo inputs.
@@ -2346,10 +2326,10 @@ function _session_main(files,preludes,numeric_options;
                 # input and the discrete-entity record on a mesh input —
                 # the same content `-0` produces.
                 if extension==".geo"
-                    model=lock(API.STATE_LOCK) do
-                        API._model_locked()
+                    lock(API.STATE_LOCK) do
+                        write_geo_unrolled(destination,API._model_locked();
+                            API._session_unrolled_fields()...)
                     end
-                    write_geo_unrolled(destination,model)
                 else
                     mesh=lock(API.STATE_LOCK) do
                         API.LAST_MESH[]
@@ -2363,58 +2343,17 @@ function _session_main(files,preludes,numeric_options;
                    out_extension!=output_format
                 # `-format` selects the payload format upstream — the `-o`
                 # name does not change it. Serialize through a sibling
-                # temporary carrying the format's canonical extension; the
-                # MSH path keeps the `-save_*` rewrite the matching-name arm
-                # runs.
+                # temporary carrying the format's canonical extension.
                 parent=dirname(destination)
                 isempty(parent) && (parent=".")
                 mktempdir(parent) do staging
                     tmpname=joinpath(staging,"mesh"*output_format)
-                    if output_format in _MESH_OUTPUT_EXTENSIONS &&
-                       save_flags_set
-                        write_version=output_format in (".msh2",".msh22") ?
-                            2.2 : version
-                        API.option("Mesh.MshFileVersion",write_version)
-                        API.write(tmpname)
-                        source=lock(API.STATE_LOCK) do
-                            API.LAST_MESH[]
-                        end
-                        _msh_rewrite_save_options(tmpname;
-                            version=write_version,binary=binary,
-                            save_parametric=save_parametric,
-                            save_topology=save_topology,
-                            source=source,
-                            scaling=API.option("Mesh.ScalingFactor"))
-                    else
-                        API.write(tmpname)
-                    end
+                    API.write(tmpname)
                     Base.rename(tmpname,destination)
                 end
             elseif part_split===true && part!==nothing
                 _write_partition_files(destination;version,binary,
                     save_parametric,save_topology,protected_paths)
-            elseif save_flags_set &&
-                   out_extension in (".msh",".msh2",".msh22",".msh4",".msh41")
-                write_version=out_extension in (".msh2",".msh22") ? 2.2 :
-                              out_extension in (".msh4",".msh41") ? 4.1 :
-                              version
-                API.option("Mesh.MshFileVersion",write_version)
-                parent=dirname(destination)
-                isempty(parent) && (parent=".")
-                mktempdir(parent) do staging
-                    tmpmsh=joinpath(staging,"mesh.msh")
-                    API.write(tmpmsh)
-                    source=lock(API.STATE_LOCK) do
-                        API.LAST_MESH[]
-                    end
-                    _msh_rewrite_save_options(tmpmsh;
-                        version=write_version,binary=binary,
-                        save_parametric=save_parametric,
-                        save_topology=save_topology,
-                        source=source,
-                        scaling=API.option("Mesh.ScalingFactor"))
-                    Base.rename(tmpmsh,destination)
-                end
             else
                 API.write(destination)
             end

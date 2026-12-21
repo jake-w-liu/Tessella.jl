@@ -2017,6 +2017,8 @@ end
     try
         periodic_prism_fixture!()
         # MSH round-trip imports an actual `$Periodic` link slave 32 -> master 31.
+        # The file keeps the surface parameters only with Mesh.SaveParametric.
+        A.OPTIONS["Mesh.SaveParametric"]=1.0
         path=joinpath(mktempdir(),"prism.msh");A.write(path)
         section=["\$Periodic","1","2 32 31","16",
             "1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0 -1.0 0.0 0.0 0.0 1.0",
