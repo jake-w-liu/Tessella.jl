@@ -313,3 +313,124 @@ end
         A.finalize()
     end
 end
+
+@testset "STEP free curves and points (GEOMETRIC_CURVE_SET, Gmsh 4.15.2)" begin
+    # Gmsh 4.15.2 writes free curves and points as wireframe products: each
+    # curve a TRIMMED_CURVE (here over a LINE, a CIRCLE and a B-spline) in a
+    # GEOMETRIC_CURVE_SET, the points one more set. They were never imported:
+    # a box with them read back as [8,12,6,1] for highestDimOnly=false and a
+    # file of curves alone was refused. Gmsh reads the box file as the box
+    # for true and as 92 dimtags with entities [18,15,6,1] for false (free
+    # curves and points unnamed), the curves-only file as [3,2,0,0] (true)
+    # and [4,2,0,0] (false).
+    A.initialize()
+    try
+        A.option("General.Terminal",0); occ=A.model.occ
+        value(d,t,u=Float64[])=collect(A.model.get_value(d,t,u))
+        path=joinpath(FIX,"occ_step_box_free_curves.step")
+        @test occ.import_shapes(path)==[(3,1)]
+        occ.synchronize()
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[8,12,6,1]
+        A.model.add("all")
+        out=occ.import_shapes(path;highestDimOnly=false)
+        @test length(out)==92 && out[1]==(3,1) && out[32:34]==[(1,13),(1,14),(1,15)]
+        @test out[end-9:end]==[(0,t) for t in 9:18]
+        occ.synchronize()
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[18,15,6,1]
+        @test [A.model.get_type(1,t) for t in 13:15]==["Line","Circle","BSpline"]
+        @test all(isempty(A.model.get_entity_name(1,t)) for t in 13:15)
+        @test occ.get_mass(1,13)≈sqrt(2) rtol=1e-11
+        @test occ.get_mass(1,14)≈0.85 rtol=1e-11
+        # the cubic (8,0,0),(9,1,0),(10,0,0.5),(11,1,1): 3.44744717067020
+        # by 30-digit quadrature (Gmsh 4.15.2 3.44745078, 1e-6 off)
+        @test occ.get_mass(1,15)≈3.4474471706702025 rtol=1e-12
+        lo,hi=A.model.get_parametrization_bounds(1,14)
+        @test lo[1]≈0.3 && hi[1]≈2.0
+        @test value(0,9)≈[3,0,0] && value(0,10)≈[4,1,0]
+        @test value(0,11)≈[6.477668245,0.147760103,0] atol=1e-9
+        @test value(0,13)≈[8,0,0] && value(0,14)≈[11,1,1]
+        @test value(0,15)≈[6,0,0] && value(0,18)≈[13,2,3]
+        A.model.add("wires")
+        wires=joinpath(FIX,"occ_step_free_curves_only.step")
+        @test occ.import_shapes(wires)==[(1,1),(1,2)]
+        occ.synchronize()
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[3,2,0,0]
+        @test occ.get_mass(1,1)≈sqrt(5) rtol=1e-11
+        @test occ.get_mass(1,2)≈2π rtol=1e-11
+        A.model.add("wires_all")
+        @test occ.import_shapes(wires;highestDimOnly=false)==
+            [(1,1),(1,2),(0,1),(0,2),(0,3),(0,3),(0,4)]
+        occ.synchronize()
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[4,2,0,0]
+    finally
+        A.finalize()
+    end
+    # Trims as OpenCASCADE's Geom_TrimmedCurve reads them: a line or a
+    # B-spline runs from the first trim to the second whatever the sense
+    # flag; a circle or an ellipse runs from the first to the second along
+    # (.T.) or against (.F.) its parametrization, the start brought into
+    # [0, 2π). Variants of the curves-only file: (curve, bounds, start, end,
+    # length) from Gmsh 4.15.2 (ellipse lengths by 25-digit quadrature;
+    # Gmsh's are 1.3e-3 and 1.4e-4 off).
+    # (a checkout may give the fixture CRLF line ends)
+    source=replace(read(joinpath(FIX,"occ_step_free_curves_only.step"),String),"\r\n"=>"\n")
+    line="#42 = TRIMMED_CURVE('',#43,(#47,PARAMETER_VALUE(0.)),(#48,\n    PARAMETER_VALUE(2.2360679775)),.T.,.PARAMETER.);"
+    circle="#69 = TRIMMED_CURVE('',#70,(#75,PARAMETER_VALUE(0.)),(#76,\n    PARAMETER_VALUE(6.28318530718)),.T.,.PARAMETER.);"
+    trim(t,a,b,s)="#$t = TRIMMED_CURVE('',#$(t+1),(PARAMETER_VALUE($a)),(PARAMETER_VALUE($b)),.$s.,.PARAMETER.);"
+    p05=[0.5,1.0,0.0]/sqrt(5)
+    cases=(
+        ([line=>trim(42,2.2360679775,0.5,"F")],
+         (1,(-2.2360679775,-0.5),[1,2,0],p05,1.7360679775)),
+        ([line=>trim(42,0.5,2.2360679775,"F")],
+         (1,(0.5,2.2360679775),p05,[1,2,0],1.7360679775)),
+        ([line=>trim(42,2.2360679775,0.5,"T")],
+         (1,(-2.2360679775,-0.5),[1,2,0],p05,1.7360679775)),
+        ([line=>"#42 = TRIMMED_CURVE('',#43,(#48),(#47),.F.,.CARTESIAN.);"],
+         (1,(-sqrt(5),0.0),[1,2,0],[0,0,0],sqrt(5))),
+        ([circle=>trim(69,0.0,1.5707963267949,"F")],
+         (2,(0.0,1.5π),[6,0,0],[5,1,0],1.5π)),
+        ([circle=>trim(69,1.5707963267949,0.0,"F")],
+         (2,(1.5π,2π),[5,1,0],[6,0,0],0.5π)),
+        ([circle=>trim(69,1.5707963267949,0.0,"T")],
+         (2,(0.5π,2π),[5,1,0],[6,0,0],1.5π)),
+        ([circle=>trim(69,-1.0,8.0,"T")],
+         (2,(2π-1,8.0),[5+cos(1),-sin(1),0],[5+cos(8),sin(8),0],9-2π)),
+        (["#70 = CIRCLE('',#71,1.);"=>"#70 = ELLIPSE('',#71,2.,1.);",
+          circle=>trim(69,5.5,1.0,"F")],
+         (2,(2π-5.5,2π-1),[5+2cos(5.5),sin(5.5),0],[5+2cos(1),sin(1),0],
+          7.400617787887468907)),
+        (["#70 = CIRCLE('',#71,1.);"=>"#70 = ELLIPSE('',#71,2.,1.);"],
+         (2,(0.0,2π),[7,0,0],[7,0,0],9.688448220547676198)),
+        ([line=>"#42 = POLYLINE('',(#47,#48,#200,#201));",
+          "ENDSEC;\nEND-ISO"=>"#200 = CARTESIAN_POINT('',(3.,1.,0.));\n" *
+              "#201 = CARTESIAN_POINT('',(1.,3.,0.5));\nENDSEC;\nEND-ISO"],
+         (1,(0.0,3.0),[0,0,0],[1,3,0.5],sqrt(5)+sqrt(5)+sqrt(8.25))),
+        (["SI_UNIT(.MILLI.,.METRE.)"=>"SI_UNIT(\$,.METRE.)"],
+         (2,(0.0,2π),[6000,0,0],[6000,0,0],2000π)),
+        (["GEOMETRIC_CURVE_SET"=>"GEOMETRIC_SET"],
+         (1,(0.0,sqrt(5)),[0,0,0],[1,2,0],sqrt(5))))
+    mktempdir() do dir
+        for (edits,(c,(lo,hi),a,b,len)) in cases
+            text=source
+            for (old,new) in edits
+                @test occursin(old,text)
+                text=replace(text,old=>new)
+            end
+            file=joinpath(dir,"variant.step"); write(file,text)
+            A.initialize()
+            try
+                A.option("General.Terminal",0); occ=A.model.occ
+                @test length(occ.import_shapes(file))==2
+                occ.synchronize()
+                l,h=A.model.get_parametrization_bounds(1,c)
+                @test l[1]≈lo atol=1e-9
+                @test h[1]≈hi atol=1e-9
+                @test collect(A.model.get_value(1,c,[l[1]]))≈a atol=1e-9
+                @test collect(A.model.get_value(1,c,[h[1]]))≈b atol=1e-9
+                @test occ.get_mass(1,c)≈len rtol=1e-12
+            finally
+                A.finalize()
+            end
+        end
+    end
+end
