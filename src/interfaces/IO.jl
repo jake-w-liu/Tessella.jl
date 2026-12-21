@@ -1905,6 +1905,26 @@ _weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
                 node_limit::Int=Int(typemax(Int32)))=
     first(_weld_stl_facets(tris_xyz,reltol,node_limit))
 
+# All coordinates are finite, but an opposite-sign span can exceed Float64:
+# these compute only that exceptional scale in high precision.
+_stl_big_diagonal(lo::NTuple{3,Float64},hi::NTuple{3,Float64})=
+    setprecision(BigFloat,256) do
+        dx=BigFloat(hi[1])-BigFloat(lo[1])
+        dy=BigFloat(hi[2])-BigFloat(lo[2])
+        dz=BigFloat(hi[3])-BigFloat(lo[3])
+        sqrt(dx*dx+dy*dy+dz*dz)
+    end
+_stl_big_tolerance(diagonal::BigFloat,reltol::Real)=
+    setprecision(()->Float64(diagonal*BigFloat(reltol)),BigFloat,256)
+function _stl_big_cells(diagonal::BigFloat,tol::Float64)
+    return setprecision(BigFloat,256) do
+        ratio=diagonal/BigFloat(tol)
+        ratio<=BigFloat(typemax(Int)-2) || throw(ArgumentError(
+            "read_stl: merge_tol is too small for Int bucket indices at this extent"))
+        Float64(ratio)
+    end
+end
+
 # Welded mesh and, per node, the 1-based corner-stream position of the first
 # corner welded into it. Facets whose corners weld together are skipped like
 # Gmsh's readSTL does (`Skipping degenerated triangle`), and the nodes only
@@ -1933,15 +1953,8 @@ function _weld_stl_facets(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
             # All coordinates are finite, but an opposite-sign span can exceed
             # Float64. Compute only this exceptional scale in high precision;
             # the resulting represented tolerance can still be finite.
-            robust_diagonal=setprecision(BigFloat,256) do
-                dx=BigFloat(hi[1])-BigFloat(lo[1])
-                dy=BigFloat(hi[2])-BigFloat(lo[2])
-                dz=BigFloat(hi[3])-BigFloat(lo[3])
-                sqrt(dx*dx+dy*dy+dz*dz)
-            end
-            tol=setprecision(BigFloat,256) do
-                Float64(robust_diagonal*BigFloat(reltol))
-            end
+            robust_diagonal=_stl_big_diagonal(lo,hi)
+            tol=_stl_big_tolerance(robust_diagonal,reltol)
         end
         isfinite(tol) || throw(ArgumentError(
             "read_stl: absolute welding tolerance is non-finite"))
@@ -1956,16 +1969,8 @@ function _weld_stl_facets(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
     inv = tol == 0 ? 0.0 : 1/tol
     exact_bucket=false
     if tol > 0
-        cells=if robust_diagonal===nothing
-            diag/tol
-        else
-            setprecision(BigFloat,256) do
-                ratio=robust_diagonal/BigFloat(tol)
-                ratio<=BigFloat(typemax(Int)-2) || throw(ArgumentError(
-                    "read_stl: merge_tol is too small for Int bucket indices at this extent"))
-                Float64(ratio)
-            end
-        end
+        cells=robust_diagonal===nothing ? diag/tol :
+            _stl_big_cells(robust_diagonal,tol)
         # Near typemax(Int), adjacent integers share one Float64 image. Leave
         # more than one ULP of headroom before adding neighbour offsets.
         safe_cell_limit=prevfloat(Float64(typemax(Int)))
@@ -1976,8 +1981,10 @@ function _weld_stl_facets(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
         # `value-origin` on the rare extreme-span path.
         exact_bucket=robust_diagonal!==nothing || cells>2.0^52 || !isfinite(inv)
     end
-    # single-assignment copies: closures over the accumulated `lo`, `tol`, and
-    # `exact_bucket` boxed them and allocated on every welded vertex
+    # Single-assignment copies for the closures below: capturing the
+    # reassigned `lo`, `tol` or `exact_bucket` would box them, and every
+    # welded vertex would then allocate. The 256-bit extent arithmetic lives
+    # in separate functions for the same reason.
     corner=lo; weld_tol=tol; exact_buckets=exact_bucket
     function bucket_component(value::Float64,origin::Float64)
         if exact_buckets
