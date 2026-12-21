@@ -13342,7 +13342,9 @@ function _read_foreign_records(path,caller::AbstractString;unv_groups=nothing,re
                 rethrow()
             end
         end
-        return node_labels,coords,records,Dict{Tuple{Int,Int},String}()
+        # The binary encoding of the same Medit records opens like `.mesh`:
+        # the ref is an elementary tag only, as Gmsh's readMESH makes it.
+        return node_labels,coords,_records_without_physicals(records),Dict{Tuple{Int,Int},String}()
     elseif extension==".su2"
         return open(path,"r") do io
             try

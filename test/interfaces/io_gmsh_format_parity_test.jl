@@ -153,6 +153,32 @@ end
             end
         end
 
+        @testset "Medit: .meshb opens like .mesh" begin
+            # Gmsh's readMESH makes a ref an elementary tag only (a ref-0
+            # triangle lands on entity 0); the binary encoding of the same
+            # records must not add physical groups, which would also drop
+            # the ref-0 cells from a later default MSH save.
+            coords = [0.0 1.0 0.0 1.0; 0.0 0.0 1.0 1.0; 0.0 0.0 0.0 0.0]
+            mesh = Tessella.MixedMesh(coords,
+                Any[Tessella.ElementBlock(2, Int32[1 2; 2 4; 3 3], Int32[0, 5])];
+                elementary_entities=[Int32[0, 5]])
+            gmsh = Tessella.gmsh
+            opened = map((".mesh", ".meshb")) do extension
+                path = joinpath(dir, "medit" * extension)
+                extension == ".mesh" ? IO.write_mesh(path, mesh) : IO.write_meshb(path, mesh)
+                gmsh.initialize()
+                try
+                    gmsh.open(path)
+                    (gmsh.model.getEntities(), gmsh.model.getPhysicalGroups(),
+                     gmsh.model.mesh.getElements(2)[3])
+                finally
+                    gmsh.finalize()
+                end
+            end
+            @test opened[1][1] == [(2, 0), (2, 5)] && isempty(opened[1][2])
+            @test opened[2] == opened[1]
+        end
+
         @testset "MSH 4.1: partitioned file read by the simplex reader" begin
             # Gmsh 4.15.2: unit square, Physical Curve 3 on its bottom line and
             # Physical Surface 5, MeshSizeMax 2, mesh.partition(2). The blocks
