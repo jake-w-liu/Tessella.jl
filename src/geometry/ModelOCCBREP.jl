@@ -943,8 +943,16 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
                 bounds[1][2]<=canonical[1][2]+1e-9 && bounds[2][2]>=canonical[2][2]-1e-9
             trimmed=length(wire_ids)>1 || !(full_u && full_v)
             geometry=merge(geometry,(trimmed=trimmed,))
-            geometry.occ==:plane && (geometry=merge(geometry,
-                (uvb=bounds,)))
+            # OCCFace reports the box of a face's pcurves
+            # (ShapeAnalysis::GetFaceUVBounds) as its parameter bounds and
+            # projects onto it. Planes keep that box as their sampling
+            # domain; a B-spline face trimmed by its wire keeps it as its
+            # bounds (its chart is the patch's parameters, as on the trim
+            # path). A swept tensor's conic chart (`reparam`) keeps the
+            # patch domain.
+            (geometry.occ==:plane || (trimmed && !natural &&
+                _model_nurbs_surface(geometry) && !hasproperty(geometry,:reparam))) &&
+                (geometry=merge(geometry,(uvb=bounds,)))
             vuv=Dict{Int,NTuple{2,Float64}}()
             for wid in wire_ids,(eid,rev) in kernel.shapes[wid].geometry.uses
                 eg=kernel.shapes[eid].geometry.geometry

@@ -1020,6 +1020,12 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
         end
         trimmed=length(wire_uses)>1 || !covers
         trimmed && (extra=merge(extra,(trimmed=true,)))
+        # OCCFace reports the box of a face's pcurves (ShapeAnalysis::
+        # GetFaceUVBounds) as its parameter bounds and projects onto it: a
+        # B-spline face trimmed by its wire keeps that box, as on the BREP
+        # and trim paths. (The square [1,2]^2 trimming the flat patch x=3u,
+        # y=3v reported [0,1]^2 and projected (0.5,0.5,1) off the face.)
+        (trimmed && nurbs) && (extra=merge(extra,(uvb=([umin,vmin],[umax,vmax]),)))
     end
     geometry=merge(base_g,(pcurves=pcurves,),extra)
     # `_occ_degenerate_point` reads the edge's `face` record for its
