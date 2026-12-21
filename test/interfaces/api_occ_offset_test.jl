@@ -1,10 +1,10 @@
 # `model.occ.offsetCurve` — `BRepOffsetAPI_MakeOffset` with `GeomAbs_Arc`
 # joins. A positive offset grows a closed planar wire (Gmsh 4.15.2, either
-# winding); an open wire's members move `offset` to the left of their travel
-# direction (the wire normal follows the right-hand winding); adjacent
-# offsets trim to a mutual intersection or bridge through a |offset|-radius
-# arc centered on the shared vertex. Upstream `_multiBind` returns only the
-# offset edges (dim-1 tags); the wire itself stays unbound.
+# winding); adjacent offsets trim to a mutual intersection or bridge through
+# a |offset|-radius arc centered on the shared vertex. An open wire is
+# refused: Gmsh builds the closed contour around it (both sides, round ends).
+# Upstream `_multiBind` returns only the offset edges (dim-1 tags); the wire
+# itself stays unbound.
 
 using Test
 using Tessella
@@ -104,19 +104,19 @@ end
 
 @testset "occ.offsetCurve open wire and mixed members" begin
     occ=_occ_setup()
-    # Open L: inward (+0.1) trims the corner — 2 lines, no arcs.
+    # Open L: Gmsh 4.15.2 offsets it into the closed contour around it, by
+    # +0.1 or -0.1 alike (9 edges, length 4.585398, box [-0.1,1.1]^2). Only
+    # one side was offset (two lines), another curve; refused now, with
+    # nothing bound.
     p1=occ.add_point(0.0,0.0,0.0); p2=occ.add_point(1.0,0.0,0.0)
     p3=occ.add_point(1.0,1.0,0.0)
     e1=occ.add_line(p1,p2); e2=occ.add_line(p2,p3)
     w=occ.add_wire([e1,e2])
-    out=occ.offset_curve(w,0.1)
-    @test length(out)==2
-    occ.synchronize(); m=_current_model()
-    g1,g2=m.curve_geometry[out[1][2]],m.curve_geometry[out[2][2]]
-    @test g1.occ===:line && collect(g1.origin)≈[0.0,0.1,0.0]
-    @test g1.t1≈0.9
-    @test g2.occ===:line && collect(g2.origin)≈[0.9,0.0,0.0]
-    @test g2.t0≈0.1
+    nb=length(occ.get_entities(1))
+    for o in (0.1,-0.1)
+        @test occursin("open wire",_errtext(()->occ.offset_curve(w,o)))
+    end
+    @test length(occ.get_entities(1))==nb
     # D-shape: line + semicircle (center origin, bulge +x), inward offset
     # trims the arc, outward (+0.1) adds quarter-round caps at both ends.
     occ=_occ_setup()
@@ -173,13 +173,16 @@ end
     n1=occ.add_line(a,b); n2=occ.add_line(b,c); n3=occ.add_line(c,d)
     nw=occ.add_wire([n1,n2,n3])
     @test occursin("not planar",_errtext(()->occ.offset_curve(nw,0.1)))
-    # Disconnected members (fillet separates their vertices afterward).
+    # A wire built before fillet_2d keeps its original curves (the fillet
+    # binds new trimmed curves under the old tags, as Gmsh does): Gmsh
+    # offsets the original open L into its 9-edge contour (4.585398);
+    # an open wire is refused here.
     x=occ.add_point(0.0,5.0,0.0); y=occ.add_point(1.0,5.0,0.0)
     z=occ.add_point(1.0,6.0,0.0)
     fa=occ.add_line(x,y); fb=occ.add_line(y,z)
     dw=occ.add_wire([fa,fb])
     occ.fillet_2d(fa,fb,0.2)
-    @test occursin("not connected",_errtext(()->occ.offset_curve(dw,0.1)))
+    @test occursin("open wire",_errtext(()->occ.offset_curve(dw,0.1)))
     # Offset swallowing a circle (a negative offset shrinks it).
     sc=occ.add_circle(0.0,0.0,0.0,0.05)
     sl=occ.add_curve_loop([sc])
@@ -217,4 +220,19 @@ end
     out=occ.offset_curve(occ.add_curve_loop([occ.add_circle(0,0,0,2.0)]),0.5)
     occ.synchronize()
     @test _current_model().curve_geometry[only(out)[2]].r≈2.5
+end
+
+@testset "occ.offsetCurve: a loop built before fillet_2d keeps its curves" begin
+    # Gmsh 4.15.2: the unit square's loop, after fillet_2d of two of its
+    # lines, still offsets as the square (by -0.1: 4 edges of length 3.2;
+    # by +0.1: 8 edges of length 4 + 0.2π). The fillet trimmed the loop's
+    # own curves in place before.
+    for (o,n,len) in ((-0.1,4,3.2),(0.1,8,4+0.2π))
+        occ=_occ_setup()
+        es,lp=_unit_square(occ)
+        occ.fillet_2d(es[1],es[2],0.2)
+        out=occ.offset_curve(lp,o)
+        @test length(out)==n
+        @test sum(occ.get_mass(1,t) for (_,t) in out)≈len rtol=1e-12
+    end
 end
