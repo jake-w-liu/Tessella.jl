@@ -31,12 +31,20 @@
 # `EndCurve`, so point moves, transforms, and coherence passes need no cache
 # invalidation.
 
-_curve_type(m::GeoModel, tag::Int) = get(m.curve_types, tag, :line)
+# A built-in `Line` with more than two control points is Gmsh's
+# `MSH_SEGM_LINE` polyline: it evaluates along its points, not along the chord
+# of its ends, so it takes the spline-family paths (`_polyline_point`).
+function _curve_type(m::GeoModel, tag::Int)
+    kind=get(m.curve_types, tag, :line)
+    kind===:line && !isempty(m.curve_control_points) || return kind
+    controls=get(m.curve_control_points,tag,nothing)
+    return controls!==nothing && length(controls)>2 ? :polyline : kind
+end
 _surface_type(m::GeoModel, tag::Int) = get(m.surface_types, tag, :plane)
 
 # `gmshEdge::geomType()` — all four spline-family records report `Nurb`.
 const _CURVE_TYPE_NAMES = Dict{Symbol,String}(
-    :line=>"Line", :circle=>"Circle", :ellipse=>"Ellipse",
+    :line=>"Line", :polyline=>"Line", :circle=>"Circle", :ellipse=>"Ellipse",
     :spline=>"Nurb", :bspline=>"Nurb", :bezier=>"Nurb", :nurbs=>"Nurb",
     :tensor_bezier=>"Bezier", :tensor_bspline=>"BSpline",
     :boundary_layer=>"BoundaryLayerCurve", :degenerate=>"Unknown")

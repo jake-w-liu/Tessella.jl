@@ -16,7 +16,7 @@ observed 4.15.2 output.
 module GeoUnrolled
 
 using Printf: @sprintf
-using ..Model: GeoModel
+using ..Model: GeoModel, _curve_type
 using ..Elements: MixedMesh
 
 export write_geo_unrolled
@@ -37,7 +37,7 @@ end
 function _unrolled_curve_statement(tag,kind,curves,control_points)
     kw=kind==:circle ? "Circle" : kind==:ellipse ? "Ellipse" :
        kind==:spline ? "Spline" : kind==:bspline ? "BSpline" :
-       kind==:bezier ? "Bezier" : kind==:polyline ? "Spline" : "Line"
+       kind==:bezier ? "Bezier" : "Line"
     verts=kind==:line ? collect(get(curves,tag,(0,0))) :
           get(control_points,tag,Int[])
     return "$kw($tag) = {$(join(verts,", "))};"
@@ -120,7 +120,9 @@ function write_geo_unrolled(io::IO,m::GeoModel)
     # reports them. Gmsh writes such models to `.xao` instead.
     dropped=(Set{Int}(),Set{Int}(),Set{Int}())
     for tag in sort!(collect(keys(m.curves)))
-        kind=get(m.curve_types,tag,:line)
+        # A `Line` of more than two points reads as :polyline and is written
+        # with all of them, as `gmshEdge::writeGEO` does.
+        kind=_curve_type(m,tag)
         # `GEdge::writeGEO` returns early for `MSH_SEGM_BND_LAYER` — a
         # boundary-layer chapeau has no `.geo` statement.
         kind===:boundary_layer && continue

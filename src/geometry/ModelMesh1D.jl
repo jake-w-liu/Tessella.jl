@@ -565,7 +565,7 @@ function _model_vertex_l2(m::GeoModel,point::Int,ne::Float64;
         a==point || b==point || continue
         # Lines have no curvature — and a coincident-endpoint `Line` cannot
         # be evaluated at all.
-        get(m.curve_types,curve,:line)===:line &&
+        _curve_type(m,Int(curve))===:line &&
             !haskey(m.curve_geometry,curve) && continue
         lo,hi=_model_curve_param_bounds(m,curve,
                                         "_model_vertex_l2")
@@ -603,7 +603,7 @@ function _model_curve_param_bounds(m::GeoModel,curve::Integer,
     occ=get(m.curve_geometry,curve,nothing)
     (occ!==nothing && hasproperty(occ,:t0)) &&
         return Float64(occ.t0),Float64(occ.t1)
-    get(m.curve_types,curve,:line)===:line && return 0.0,1.0
+    _curve_type(m,Int(curve))===:line && return 0.0,1.0
     lo,hi=model_parametrization_bounds(m,1,curve)
     return Float64(lo[1]),Float64(hi[1])
 end
@@ -932,7 +932,7 @@ end
 # oracle.
 function _model_curve_degenerate_kind(m::GeoModel,curve::Integer)
     curve in m.meshing.degenerated && return 1
-    get(m.curve_types,curve,:line)===:degenerate && return 1
+    _curve_type(m,Int(curve))===:degenerate && return 1
     return -1
 end
 
@@ -942,7 +942,7 @@ end
 function _model_minimum_curve_segments(m::GeoModel,curve::Integer,
                                        options::_ModelMesh1DOptions,
                                        caller::AbstractString)
-    kind=get(m.curve_types,curve,:line)
+    kind=_curve_type(m,Int(curve))
     occ=get(m.curve_geometry,curve,nothing)
     is_occ=occ!==nothing && hasproperty(occ,:occ)
     # an OCC edge Gmsh types otherwise than its geometry (a fillet's or
@@ -950,7 +950,7 @@ function _model_minimum_curve_segments(m::GeoModel,curve::Integer,
     native=is_occ && hasproperty(occ,:native_type) ? occ.native_type : nothing
     if native!==nothing && !(native in ("Line","Circle","Ellipse"))
         np=options.min_curve_nodes-1
-    elseif kind===:line || (is_occ && occ.occ===:line)
+    elseif kind in (:line,:polyline) || (is_occ && occ.occ===:line)
         np=options.min_line_nodes-1
     elseif kind in (:circle,:ellipse) ||
            (is_occ && occ.occ in (:circle,:ellipse))
@@ -2033,7 +2033,7 @@ function _model_mesh_curve!(m::GeoModel,curve::Integer,
             "Skipping curve $curve with no begin or end point")
         return :pending
     end
-    kind=get(m.curve_types,curve,:line)
+    kind=_curve_type(m,Int(curve))
     if kind===:line && a==b
         # A Line with coincident endpoints has no parametrization — upstream's
         # closed-`Line` shortcut evaluates `position(0.5)` to the vertex, so
