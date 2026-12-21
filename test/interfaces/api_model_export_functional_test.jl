@@ -216,13 +216,20 @@ end
                 write(path,bad)
                 @test_throws ArgumentError Tessella.IO.read_stl(path)
             end
-            # Corrupt only the second solid's normal, then its count.
-            for offset in (134+84,134+80)
-                bad=copy(bytes)
-                bad[offset+1:offset+4].=0xff
-                write(path,bad)
-                @test_throws ArgumentError Tessella.IO.read_stl(path)
-            end
+            # Gmsh's readSTL never reads normals: a NaN normal in the second
+            # solid leaves its facet as it is, while a corrupt facet count of
+            # that solid still breaks the binary framing.
+            write(path,bytes)
+            expected=Tessella.IO.read_stl(path)
+            bad=copy(bytes)
+            bad[134+84+1:134+84+4].=0xff
+            write(path,bad)
+            got=Tessella.IO.read_stl(path)
+            @test got.coords==expected.coords && got.tris==expected.tris
+            bad=copy(bytes)
+            bad[134+80+1:134+80+4].=0xff
+            write(path,bad)
+            @test_throws ArgumentError Tessella.IO.read_stl(path)
         end
     finally
         A.finalize()

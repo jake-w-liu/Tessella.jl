@@ -223,6 +223,7 @@ function _read_msh(io::Base.IO,limits::_MshReadLimits,
     acc = _Accum()
     version = 0.0
     seen_format=false;seen_nodes=false;seen_elements=false
+    seen_entities=false;seen_partitioned=false
     while !eof(io)
         line = strip(readline(io))
         isempty(line) && continue
@@ -273,6 +274,18 @@ function _read_msh(io::Base.IO,limits::_MshReadLimits,
                     "IO: \$Entities is only valid in MSH v2/v4.1"))
                 _read_entities_v4!(acc, io, limits)
             end
+            seen_entities=true
+        elseif line == "\$PartitionedEntities"
+            version == 4.1 || throw(ArgumentError(
+                "IO: \$PartitionedEntities requires MSH v4.1"))
+            seen_entities || throw(ArgumentError(
+                "IO: \$PartitionedEntities must follow \$Entities"))
+            (seen_nodes || seen_elements) && throw(ArgumentError(
+                "IO: \$PartitionedEntities must precede \$Nodes and \$Elements"))
+            seen_partitioned && throw(ArgumentError(
+                "IO: duplicate \$PartitionedEntities section"))
+            seen_partitioned=true
+            _read_partitioned_entities_v4!(acc, io, limits)
         elseif startswith(line, "\$") && !startswith(line, "\$End")
             _skip_section(io, "\$End" * line[2:end])   # ignore unknown sections
         end
@@ -553,61 +566,123 @@ function _read_entities_v4!(acc, io, limits::_MshReadLimits)
 end
 
 function _read_entity_block!(acc, io, count, dim)
-    ep = acc.ep
     for _ in 1:count
-        p = split(strip(readline(io)))
-        idx = dim == 0 ? 5 : 8
-        length(p)>=idx || throw(ArgumentError("IO: malformed dimension-$dim entity record"))
-        tag = parse(Int, p[1])
-        tag > 0 || throw(ArgumentError("IO: entity tag must be positive (got $tag)"))
-        haskey(ep,(dim,tag)) && throw(ArgumentError("IO: duplicate dimension-$dim entity tag $tag"))
-        coordlast = dim == 0 ? 4 : 7
-        box = parse.(Float64,p[2:coordlast])
-        all(isfinite,box) || throw(ArgumentError("IO: entity ($dim,$tag) has non-finite bounds"))
-        if dim > 0
-            all(box[i] <= box[i+3] for i in 1:3) ||
-                throw(ArgumentError("IO: entity ($dim,$tag) has reversed bounding-box limits"))
-        end
-        # points: tag x y z numPhysicalTags [physicalTag...] (no max bbox)
-        # dim≥1: tag minX minY minZ maxX maxY maxZ numPhysicalTags [physicalTag...] ...
-        nphys = parse(Int, p[idx])
-        nphys>=0 || throw(ArgumentError("IO: negative physical-tag count on entity ($dim,$tag)"))
-        nphys<=1 || throw(ArgumentError(
-            "IO: entity ($dim,$tag) belongs to $nphys physical groups; Mesh supports one physical tag per cell"))
-        length(p)>=idx+nphys || throw(ArgumentError("IO: truncated physical-tag list on entity ($dim,$tag)"))
-        physlist = Int32[]
-        for j in 1:nphys
-            physj=parse(Int,p[idx+j])
-            physj>0 || throw(ArgumentError("IO: physical tag on entity ($dim,$tag) must be positive"))
-            _int32_tag(physj,"physical")
-            push!(physlist, Int32(physj))
-        end
-        if nphys >= 1
-            ep[(dim, tag)] = physlist[1]   # first physical group tag
-        else
-            ep[(dim,tag)]=0         # record existence, even without a physical group
-        end
-        bounds = Int32[]
-        if dim == 0
-            length(p)==idx+nphys ||
-                throw(ArgumentError("IO: unexpected trailing fields on point entity $tag"))
-        else
-            bidx=idx+nphys+1
-            length(p)>=bidx || throw(ArgumentError("IO: missing bounding-entity count on entity ($dim,$tag)"))
-            nb=parse(Int,p[bidx]);nb>=0 ||
-                throw(ArgumentError("IO: negative bounding-entity count on entity ($dim,$tag)"))
-            length(p)==bidx+nb ||
-                throw(ArgumentError("IO: bounding-entity count mismatch on entity ($dim,$tag)"))
-            for j in 1:nb
-                bt=parse(Int,p[bidx+j]);bt != 0 ||
-                    throw(ArgumentError("IO: bounding entity tag cannot be zero on entity ($dim,$tag)"))
-                haskey(ep,(dim-1,abs(bt))) || throw(ArgumentError(
-                    "IO: entity ($dim,$tag) references undeclared boundary entity ($(dim-1),$(abs(bt)))"))
-                push!(bounds, Int32(bt))
-            end
-        end
-        acc.topo_entities[(dim,tag)] = (bounds, physlist)
+        _read_entity_record!(acc, split(strip(readline(io))), dim, 2)
     end
+end
+
+# One `$Entities` record, or the shared tail of a `$PartitionedEntities`
+# record: `p[1]` is the tag and the bounds start at field `first`.
+function _read_entity_record!(acc, p, dim, first)
+    ep = acc.ep
+    idx = first + (dim == 0 ? 3 : 6)
+    length(p)>=idx || throw(ArgumentError("IO: malformed dimension-$dim entity record"))
+    tag = parse(Int, p[1])
+    tag > 0 || throw(ArgumentError("IO: entity tag must be positive (got $tag)"))
+    haskey(ep,(dim,tag)) && throw(ArgumentError("IO: duplicate dimension-$dim entity tag $tag"))
+    box = parse.(Float64,p[first:idx-1])
+    all(isfinite,box) || throw(ArgumentError("IO: entity ($dim,$tag) has non-finite bounds"))
+    if dim > 0
+        all(box[i] <= box[i+3] for i in 1:3) ||
+            throw(ArgumentError("IO: entity ($dim,$tag) has reversed bounding-box limits"))
+    end
+    # points: x y z numPhysicalTags [physicalTag...] (no max bbox)
+    # dim≥1: minX minY minZ maxX maxY maxZ numPhysicalTags [physicalTag...] ...
+    nphys = parse(Int, p[idx])
+    nphys>=0 || throw(ArgumentError("IO: negative physical-tag count on entity ($dim,$tag)"))
+    nphys<=1 || throw(ArgumentError(
+        "IO: entity ($dim,$tag) belongs to $nphys physical groups; Mesh supports one physical tag per cell"))
+    length(p)>=idx+nphys || throw(ArgumentError("IO: truncated physical-tag list on entity ($dim,$tag)"))
+    physlist = Int32[]
+    for j in 1:nphys
+        physj=parse(Int,p[idx+j])
+        physj>0 || throw(ArgumentError("IO: physical tag on entity ($dim,$tag) must be positive"))
+        _int32_tag(physj,"physical")
+        push!(physlist, Int32(physj))
+    end
+    if nphys >= 1
+        ep[(dim, tag)] = physlist[1]   # first physical group tag
+    else
+        ep[(dim,tag)]=0         # record existence, even without a physical group
+    end
+    bounds = Int32[]
+    if dim == 0
+        length(p)==idx+nphys ||
+            throw(ArgumentError("IO: unexpected trailing fields on point entity $tag"))
+    else
+        bidx=idx+nphys+1
+        length(p)>=bidx || throw(ArgumentError("IO: missing bounding-entity count on entity ($dim,$tag)"))
+        nb=parse(Int,p[bidx]);nb>=0 ||
+            throw(ArgumentError("IO: negative bounding-entity count on entity ($dim,$tag)"))
+        length(p)==bidx+nb ||
+            throw(ArgumentError("IO: bounding-entity count mismatch on entity ($dim,$tag)"))
+        for j in 1:nb
+            bt=parse(Int,p[bidx+j]);bt != 0 ||
+                throw(ArgumentError("IO: bounding entity tag cannot be zero on entity ($dim,$tag)"))
+            haskey(ep,(dim-1,abs(bt))) || throw(ArgumentError(
+                "IO: entity ($dim,$tag) references undeclared boundary entity ($(dim-1),$(abs(bt)))"))
+            push!(bounds, Int32(bt))
+        end
+    end
+    acc.topo_entities[(dim,tag)] = (bounds, physlist)
+end
+
+# MSH 4.1 `$PartitionedEntities`: the node and element blocks of a partitioned
+# file live on these entities, which carry their parents' physical tags.
+#   numPartitions
+#   numGhostEntities, then `ghostEntityTag partition` records
+#   numPoints numCurves numSurfaces numVolumes
+#   tag parentDim parentTag numPartitions partitionTag... <$Entities fields>
+function _read_partitioned_entities_v4!(acc, io, limits::_MshReadLimits)
+    npart = parse(Int, strip(readline(io)))
+    0 <= npart <= typemax(Int32) || throw(ArgumentError(
+        "IO: partition count $npart is outside 0:$(typemax(Int32))"))
+    nghost = parse(Int, strip(readline(io)))
+    0 <= nghost <= limits.entities || throw(ArgumentError(
+        "read_msh: ghost-entity count $nghost is outside 0:max_entities=$(limits.entities)"))
+    for _ in 1:nghost
+        p = split(strip(readline(io)))
+        length(p) == 2 || throw(ArgumentError("IO: malformed ghost-entity record"))
+        tag = parse(Int, p[1]); partition = parse(Int, p[2])
+        tag > 0 || throw(ArgumentError("IO: ghost entity tag must be positive (got $tag)"))
+        _int32_tag(tag, "ghost entity")
+        1 <= partition <= npart || throw(ArgumentError(
+            "IO: ghost entity partition $partition is outside 1:$npart"))
+    end
+    hdr = split(strip(readline(io)))
+    length(hdr)==4 || throw(ArgumentError("IO: malformed v4 partitioned-entity header"))
+    counts = parse.(Int, hdr)
+    all(>=(0),counts) || throw(ArgumentError("IO: negative v4 partitioned-entity count"))
+    total=try Base.checked_add(Base.checked_add(counts[1],counts[2]),
+                               Base.checked_add(counts[3],counts[4])) catch err
+        err isa InterruptException && rethrow()
+        throw(ArgumentError("IO: v4 partitioned-entity count overflows Int"))
+    end
+    total<=limits.entities-length(acc.ep) || throw(ArgumentError(
+        "read_msh: v4 entity count exceeds max_entities=$(limits.entities)"))
+    for dim in 0:3, _ in 1:counts[dim+1]
+        p = split(strip(readline(io)))
+        length(p) >= 4 || throw(ArgumentError(
+            "IO: malformed dimension-$dim partitioned entity record"))
+        parent_dim = parse(Int, p[2]); parent_tag = parse(Int, p[3])
+        0 <= parent_dim <= 3 || throw(ArgumentError(
+            "IO: partitioned entity parent dimension $parent_dim is outside 0:3"))
+        parent_tag > 0 || throw(ArgumentError(
+            "IO: partitioned entity parent tag must be positive (got $parent_tag)"))
+        _int32_tag(parent_tag, "partitioned entity parent")
+        nparts = parse(Int, p[4])
+        1 <= nparts <= npart || throw(ArgumentError(
+            "IO: partitioned entity partition count $nparts is outside 1:$npart"))
+        length(p) >= 4+nparts || throw(ArgumentError(
+            "IO: truncated partition list on dimension-$dim partitioned entity"))
+        for j in 1:nparts
+            partition = parse(Int, p[4+j])
+            1 <= partition <= npart || throw(ArgumentError(
+                "IO: partitioned entity partition $partition is outside 1:$npart"))
+        end
+        _read_entity_record!(acc, p, dim, 5+nparts)
+    end
+    _expect_end(io, "\$EndPartitionedEntities")
 end
 
 function _read_nodes_v4!(acc, io, limits::_MshReadLimits)
@@ -885,7 +960,7 @@ function write_msh(path, mesh; version=2.2,
             _write_msh_v4(io, mesh, names, gmsh_compatible)
         end
         flush(io); close(io)
-        mv(tmp,target;force=true)
+        Base.rename(tmp,target)
     end
     return path
 end
@@ -1195,9 +1270,7 @@ function write_msh(path, m::MixedMesh; version=4.1, binary=false,
                                  preserve_numbering=preserve_numbering)
         return path
     end
-    parent=dirname(path); isempty(parent) && (parent=".")
-    isdir(parent) || throw(ArgumentError(
-        "write_msh: output directory does not exist: $parent"))
+    target,parent=_foreign_target(path,"write_msh")
     tmp,tmpio=mktemp(parent;cleanup=false)
     close(tmpio)
     try
@@ -1207,7 +1280,9 @@ function write_msh(path, m::MixedMesh; version=4.1, binary=false,
         bytes=read(tmp)
         out=_msh2_transform(bytes;binary=binary,entities=entities,
                             parametric=records)
-        write(path,out)
+        # Replace the destination only with the complete spliced file.
+        write(tmp,out)
+        Base.rename(tmp,target)
     finally
         isfile(tmp) && rm(tmp;force=true)
     end
@@ -1495,9 +1570,12 @@ function _msh_rewrite_save_options(path;version,binary,
     end
     out=_msh2_transform(bytes;binary=binary,entities=entities,
                         parametric=records)
-    tmp=path*".rewrite.tmp"
-    write(tmp,out)
-    mv(tmp,path;force=true)
+    # A private sibling, removed on failure, so no existing file is touched
+    # before the complete rewrite replaces `path`.
+    mktemp(dirname(abspath(path))) do tmp,io
+        write(io,out);close(io)
+        Base.rename(tmp,path)
+    end
     return nothing
 end
 
@@ -1610,11 +1688,17 @@ end
 
 Read an ASCII or binary STL. Multiple solids, including consecutive Gmsh
 binary solids, form one surface mesh. Coincident vertices within `merge_tol`
-(relative to the bounding-box diagonal) are merged across solids. Repeated
+(relative to the bounding-box diagonal) are merged across solids. As in
+Gmsh's `readSTL`, facet normals are not used, and a facet whose corners weld
+together is skipped with a warning (with the nodes only it used). Repeated
 triangles are rejected. File, total facet, and unique-node ceilings are
 checked before their corresponding bulk allocations.
 """
-function read_stl(path; merge_tol=1e-9,
+read_stl(path; kwargs...)=first(_read_stl_welded(path; kwargs...))
+
+# `read_stl` plus, per node, the position in the file's corner stream of the
+# first corner welded into it: the number Gmsh's readSTL gives that node.
+function _read_stl_welded(path; merge_tol=1e-9,
                   max_nodes=typemax(Int32),max_facets=typemax(Int32),
                   max_file_bytes=typemax(Int))
     caller="read_stl"
@@ -1652,14 +1736,14 @@ function read_stl(path; merge_tol=1e-9,
                 "read_stl: binary facet count $count exceeds max_facets=$facet_limit"))
             return _read_stl_binary(io,Int(count))
         end
-        out=_weld_triangles(tris_xyz, mtol, node_limit)
+        out,corners=_weld_stl_facets(tris_xyz, mtol, node_limit)
         # Welded STL soups routinely contain non-manifold edges and sliver
         # triangles (Gmsh keeps them); only invalid indices, non-finite
         # coordinates and repeated triangles are rejected.
         d=validate(out;require_manifold_tris=false,allow_degenerate_tris=true)
         d.ok || throw(ArgumentError(
             "read_stl: welded surface is invalid — "*join(d.messages,"; ")))
-        return out
+        return out,corners
     catch err
         err isa InterruptException && rethrow()
         err isa OutOfMemoryError && rethrow()
@@ -1710,10 +1794,11 @@ function _read_stl_ascii(stream::Base.IO,facet_limit::Int=Int(typemax(Int32)))
         isempty(s) && continue
         tok=lowercase(replace(s[1],'\ufeff'=>""))
         if tok=="facet"
+            # Gmsh's readSTL never reads the normal: writers emit `nan` or
+            # zero normals for degenerate facets, and the welded surface
+            # carries no normals.
             (!infacet&&!inloop&&length(s)==5&&lowercase(s[2])=="normal") ||
                 throw(ArgumentError("read_stl: malformed or nested ASCII facet"))
-            normal=(parse(Float64,s[3]),parse(Float64,s[4]),parse(Float64,s[5]))
-            all(isfinite,normal) || throw(ArgumentError("read_stl: ASCII facet has a non-finite normal"))
             infacet=true;empty!(verts)
         elseif tok=="outer"
             (infacet&&!inloop&&length(s)==2&&lowercase(s[2])=="loop") ||
@@ -1757,8 +1842,7 @@ function _read_stl_binary(io::Base.IO,total::Int)
         count<=total-t || throw(ArgumentError("read_stl: binary facet count changed during read"))
         for _ in 1:Int(count)
             t+=1
-            normal=ntuple(_ -> Float64(reinterpret(Float32,ltoh(read(io,UInt32)))),3)
-            all(isfinite,normal) || throw(ArgumentError("read_stl: binary facet $t has a non-finite normal"))
+            skip(io,12)        # the unused normal (see _read_stl_ascii)
             v = ntuple(_ -> Float64(reinterpret(Float32,ltoh(read(io,UInt32)))), 9)
             all(isfinite,v) || throw(ArgumentError("read_stl: binary facet $t has non-finite coordinates"))
             tris[t] = v
@@ -1817,9 +1901,37 @@ function _stl_bucket_index(value::Float64,origin::Float64,
     end
 end
 
-function _weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
-                         node_limit::Int=Int(typemax(Int32)))
-    isempty(tris_xyz) && return Mesh(Matrix{Float64}(undef, 3, 0))
+_weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
+                node_limit::Int=Int(typemax(Int32)))=
+    first(_weld_stl_facets(tris_xyz,reltol,node_limit))
+
+# All coordinates are finite, but an opposite-sign span can exceed Float64:
+# these compute only that exceptional scale in high precision.
+_stl_big_diagonal(lo::NTuple{3,Float64},hi::NTuple{3,Float64})=
+    setprecision(BigFloat,256) do
+        dx=BigFloat(hi[1])-BigFloat(lo[1])
+        dy=BigFloat(hi[2])-BigFloat(lo[2])
+        dz=BigFloat(hi[3])-BigFloat(lo[3])
+        sqrt(dx*dx+dy*dy+dz*dz)
+    end
+_stl_big_tolerance(diagonal::BigFloat,reltol::Real)=
+    setprecision(()->Float64(diagonal*BigFloat(reltol)),BigFloat,256)
+function _stl_big_cells(diagonal::BigFloat,tol::Float64)
+    return setprecision(BigFloat,256) do
+        ratio=diagonal/BigFloat(tol)
+        ratio<=BigFloat(typemax(Int)-2) || throw(ArgumentError(
+            "read_stl: merge_tol is too small for Int bucket indices at this extent"))
+        Float64(ratio)
+    end
+end
+
+# Welded mesh and, per node, the 1-based corner-stream position of the first
+# corner welded into it. Facets whose corners weld together are skipped like
+# Gmsh's readSTL does (`Skipping degenerated triangle`), and the nodes only
+# they used are dropped, as Gmsh deletes unused vertices.
+function _weld_stl_facets(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
+                          node_limit::Int=Int(typemax(Int32)))
+    isempty(tris_xyz) && return Mesh(Matrix{Float64}(undef, 3, 0)),Int64[]
     length(tris_xyz)<=typemax(Int32) || throw(ArgumentError("read_stl: facet count exceeds Int32"))
     # bbox diagonal → absolute tolerance for quantization
     lo = (Inf,Inf,Inf); hi = (-Inf,-Inf,-Inf)
@@ -1841,15 +1953,8 @@ function _weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
             # All coordinates are finite, but an opposite-sign span can exceed
             # Float64. Compute only this exceptional scale in high precision;
             # the resulting represented tolerance can still be finite.
-            robust_diagonal=setprecision(BigFloat,256) do
-                dx=BigFloat(hi[1])-BigFloat(lo[1])
-                dy=BigFloat(hi[2])-BigFloat(lo[2])
-                dz=BigFloat(hi[3])-BigFloat(lo[3])
-                sqrt(dx*dx+dy*dy+dz*dz)
-            end
-            tol=setprecision(BigFloat,256) do
-                Float64(robust_diagonal*BigFloat(reltol))
-            end
+            robust_diagonal=_stl_big_diagonal(lo,hi)
+            tol=_stl_big_tolerance(robust_diagonal,reltol)
         end
         isfinite(tol) || throw(ArgumentError(
             "read_stl: absolute welding tolerance is non-finite"))
@@ -1858,22 +1963,14 @@ function _weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
     # a constant per-axis bucket shift (does not change which vertices merge) that
     # bounds every key to [0, diag/tol] so far-from-origin coords can't overflow
     # Int64 in round(Int, ·) — an unshifted absolute coord ~1e11 does.
-    xs=Float64[]; ys=Float64[]; zs=Float64[]
+    xs=Float64[]; ys=Float64[]; zs=Float64[]; corners=Int64[]
     exactmap=Dict{NTuple{3,Float64},Int32}()
     buckets=Dict{NTuple{3,Int},Vector{Int32}}()
     inv = tol == 0 ? 0.0 : 1/tol
     exact_bucket=false
     if tol > 0
-        cells=if robust_diagonal===nothing
-            diag/tol
-        else
-            setprecision(BigFloat,256) do
-                ratio=robust_diagonal/BigFloat(tol)
-                ratio<=BigFloat(typemax(Int)-2) || throw(ArgumentError(
-                    "read_stl: merge_tol is too small for Int bucket indices at this extent"))
-                Float64(ratio)
-            end
-        end
+        cells=robust_diagonal===nothing ? diag/tol :
+            _stl_big_cells(robust_diagonal,tol)
         # Near typemax(Int), adjacent integers share one Float64 image. Leave
         # more than one ULP of headroom before adding neighbour offsets.
         safe_cell_limit=prevfloat(Float64(typemax(Int)))
@@ -1884,8 +1981,10 @@ function _weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
         # `value-origin` on the rare extreme-span path.
         exact_bucket=robust_diagonal!==nothing || cells>2.0^52 || !isfinite(inv)
     end
-    # single-assignment copies: closures over the accumulated `lo`, `tol`, and
-    # `exact_bucket` boxed them and allocated on every welded vertex
+    # Single-assignment copies for the closures below: capturing the
+    # reassigned `lo`, `tol` or `exact_bucket` would box them, and every
+    # welded vertex would then allocate. The 256-bit extent arithmetic lives
+    # in separate functions for the same reason.
     corner=lo; weld_tol=tol; exact_buckets=exact_bucket
     function bucket_component(value::Float64,origin::Float64)
         if exact_buckets
@@ -1895,13 +1994,14 @@ function _weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
     end
     keyof(p)=(bucket_component(p[1],corner[1]),bucket_component(p[2],corner[2]),
               bucket_component(p[3],corner[3]))
-    function getid(p)
+    function getid(p,position::Int64)
         if weld_tol == 0
             key=(p[1]==0 ? 0.0 : p[1],p[2]==0 ? 0.0 : p[2],p[3]==0 ? 0.0 : p[3])
             return get!(exactmap,key) do
                 length(xs)<node_limit || throw(ArgumentError(
                     "read_stl: unique vertex count exceeds max_nodes=$node_limit"))
-                push!(xs,p[1]);push!(ys,p[2]);push!(zs,p[3]);Int32(length(xs))
+                push!(xs,p[1]);push!(ys,p[2]);push!(zs,p[3]);push!(corners,position)
+                Int32(length(xs))
             end
         end
         key=keyof(p)
@@ -1914,15 +2014,18 @@ function _weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
         end
         length(xs)<node_limit || throw(ArgumentError(
             "read_stl: unique vertex count exceeds max_nodes=$node_limit"))
-        push!(xs,p[1]);push!(ys,p[2]);push!(zs,p[3]);id=Int32(length(xs))
+        push!(xs,p[1]);push!(ys,p[2]);push!(zs,p[3]);push!(corners,position)
+        id=Int32(length(xs))
         push!(get!(() -> Int32[],buckets,key),id)
         return id
     end
     tris = Matrix{Int32}(undef, 3, length(tris_xyz))
     ntri = 0
     ncollapsed = 0
-    for t in tris_xyz
-        a = getid((t[1],t[2],t[3])); b = getid((t[4],t[5],t[6])); c = getid((t[7],t[8],t[9]))
+    for (f,t) in enumerate(tris_xyz)
+        base=Int64(3*(f-1))
+        a = getid((t[1],t[2],t[3]),base+1); b = getid((t[4],t[5],t[6]),base+2)
+        c = getid((t[7],t[8],t[9]),base+3)
         if a==b || b==c || a==c
             ncollapsed += 1
             continue
@@ -1930,11 +2033,32 @@ function _weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
         ntri += 1
         tris[1,ntri]=a; tris[2,ntri]=b; tris[3,ntri]=c
     end
-    ncollapsed==0 ||
-        throw(ArgumentError("read_stl: $ncollapsed facet(s) collapsed under merge_tol=$reltol"))
-    coords = Matrix{Float64}(undef, 3, length(xs))
-    @inbounds for i in eachindex(xs); coords[1,i]=xs[i]; coords[2,i]=ys[i]; coords[3,i]=zs[i]; end
-    return Mesh(coords; tris=tris[:, 1:ntri])
+    keep=trues(length(xs))
+    if ncollapsed>0
+        @warn "read_stl: skipped $ncollapsed degenerate facet(s) whose corners " *
+            "weld together under merge_tol=$reltol"
+        fill!(keep,false)
+        @inbounds for j in 1:ntri, k in 1:3
+            keep[tris[k,j]]=true
+        end
+    end
+    rows=zeros(Int32,length(xs));n=0
+    for i in eachindex(keep)
+        keep[i] && (rows[i]=(n+=1))
+    end
+    coords = Matrix{Float64}(undef, 3, n)
+    labels = Vector{Int64}(undef, n)
+    @inbounds for i in eachindex(xs)
+        keep[i] || continue
+        r=rows[i]
+        coords[1,r]=xs[i]; coords[2,r]=ys[i]; coords[3,r]=zs[i]; labels[r]=corners[i]
+    end
+    if n<length(xs)
+        @inbounds for j in 1:ntri, k in 1:3
+            tris[k,j]=rows[tris[k,j]]
+        end
+    end
+    return Mesh(coords; tris=tris[:, 1:ntri]),labels
 end
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -13218,7 +13342,9 @@ function _read_foreign_records(path,caller::AbstractString;unv_groups=nothing,re
                 rethrow()
             end
         end
-        return node_labels,coords,records,Dict{Tuple{Int,Int},String}()
+        # The binary encoding of the same Medit records opens like `.mesh`:
+        # the ref is an elementary tag only, as Gmsh's readMESH makes it.
+        return node_labels,coords,_records_without_physicals(records),Dict{Tuple{Int,Int},String}()
     elseif extension==".su2"
         return open(path,"r") do io
             try
@@ -13573,7 +13699,7 @@ function write_unv(path,input_mesh)
         end
         println(io,"    -1")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -13658,7 +13784,7 @@ function write_mesh(path,input_mesh)
         end
         println(io," End")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -13777,7 +13903,7 @@ function write_meshb(path,input_mesh;version::Integer=0)
         end
         write(io,_MEDITB_END);write_pos(0)
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -13789,20 +13915,18 @@ end
 # publishes as a discrete Surface — the same ownership `API.mesh.import_stl`
 # produces for a session file.
 
-function _stl_bridge_records(path,tag::Integer)
-    mesh=read_stl(path)
-    nn=nnodes(mesh)
+# Gmsh's OpenFile hands readSTL `Geometry.Tolerance` (default 1e-8) as the
+# welding tolerance relative to the bounding-box diagonal.
+_stl_session_tolerance()=Float64(get(
+    getfield(parentmodule(@__MODULE__),:API).OPTIONS,"Geometry.Tolerance",1e-8))
+
+function _stl_bridge_records(path,tag::Integer;
+                             merge_tol::Real=_stl_session_tolerance())
     # Gmsh's readSTL makes one MVertex per facet corner, numbered in file
     # order, keeps the first at each position and deletes the others, so a
-    # node's number is the index of the first corner at its position. The
-    # welded nodes come in first-occurrence order and every facet is kept,
-    # so that index is the node's first appearance in `tris`.
-    node_labels=zeros(Int64,nn)
-    for i in axes(mesh.tris,2), k in 1:3
-        v=mesh.tris[k,i]
-        node_labels[v]==0 && (node_labels[v]=Int64(3*(i-1)+k))
-    end
-    any(iszero,node_labels) && (node_labels=collect(Int64(1):Int64(nn)))
+    # node's number is the index of the first corner at its position.
+    mesh,node_labels=_read_stl_welded(path;merge_tol)
+    nn=nnodes(mesh)
     coords=Vector{Float64}(undef,3*nn)
     @inbounds for i in 1:nn
         coords[3i-2]=mesh.coords[1,i]
@@ -13850,8 +13974,9 @@ end
 
 # Temporary MSH 2.2 encoding of an STL file: every facet lands on the given
 # elementary tag so the importer creates that discrete Surface.
-function _stl_bridge_temp(path,tag::Integer)
-    node_labels,coords,records=_stl_bridge_records(path,tag)
+function _stl_bridge_temp(path,tag::Integer;
+                          merge_tol::Real=_stl_session_tolerance())
+    node_labels,coords,records=_stl_bridge_records(path,tag;merge_tol)
     return _foreign_bridge_temp(node_labels,coords,records)
 end
 
@@ -13961,7 +14086,7 @@ function write_stl(path,input_mesh;binary=false)
         end
         binary || println(io,"endsolid tessella")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -14442,7 +14567,7 @@ function write_su2(path,input_mesh)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -14468,14 +14593,17 @@ const _BDF_ELEMENT_CARDS=Dict{String,Vector{Tuple{Int,Int,Vector{Int}}}}(
     "CQUAD8"=>[(16,8,collect(4:11)),(16,8,[4,5,6,7,10,11,12,13])],
     # Gmsh's second-order quadrangle card (not an MSC card).
     "CQUAD9"=>[(10,9,collect(4:12))],
-    "CTETRA"=>[(11,10,collect(4:13)),(11,10,[4,5,6,7,10,11,12,13,14,15]),
-               (4,4,[4,5,6,7])],
+    # Gmsh writes its cubic tetrahedron, 18-node prism and 27-node
+    # hexahedron under the generic solid cards with every node in Gmsh order
+    # (no getVertexBDF map), like the 13/14-node pyramids under CPYRAM.
+    "CTETRA"=>[(29,20,collect(4:23)),(11,10,collect(4:13)),
+               (11,10,[4,5,6,7,10,11,12,13,14,15]),(4,4,[4,5,6,7])],
     "CTETRA10"=>[(11,10,collect(4:13)),(11,10,[4,5,6,7,10,11,12,13,14,15])],
     "CTETRA4"=>[(4,4,[4,5,6,7])],
-    "CPENTA"=>[(18,15,collect(4:18)),(6,6,collect(4:9))],
+    "CPENTA"=>[(13,18,collect(4:21)),(18,15,collect(4:18)),(6,6,collect(4:9))],
     "CPENTA15"=>[(18,15,collect(4:18))],
     "CPENTA6"=>[(6,6,collect(4:9))],
-    "CHEXA"=>[(17,20,collect(4:23)),(5,8,collect(4:11)),
+    "CHEXA"=>[(12,27,collect(4:30)),(17,20,collect(4:23)),(5,8,collect(4:11)),
               (5,8,[4,5,6,7,10,11,12,13])],
     "CHEXA20"=>[(17,20,collect(4:23))],
     "CHEXA8"=>[(5,8,collect(4:11)),(5,8,[4,5,6,7,10,11,12,13])],
@@ -14733,11 +14861,22 @@ function _bdf_emit_element!(name::AbstractString,candidates,fields,
                     "$caller: malformed $name higher-order connectivity"))
             end
         end
-        chosen=(msh,nodes);break
+        chosen=(msh,nodes,positions);break
     end
     chosen===nothing && throw(ArgumentError(
         "$caller: malformed $name card — cannot resolve its connectivity"))
-    msh,nodes=chosen
+    msh,nodes,positions=chosen
+    # Every field after a solid card's property id is a grid id. A node past
+    # the chosen layout would otherwise be dropped while the earlier fields
+    # are read with another arity's midside order.
+    if any(prefix->startswith(name,prefix),("CTETRA","CPENTA","CHEXA","CPYRA"))
+        for p in maximum(positions)+1:length(fields)
+            token=strip(fields[p])
+            (isempty(token) || tryparse(Int,token)==0) && continue
+            throw(ArgumentError("$caller: $name element $eid lists node fields " *
+                "beyond its $(length(nodes))-node layout"))
+        end
+    end
     eid in element_labels && throw(ArgumentError(
         "$caller: duplicate element id $eid"))
     push!(element_labels,eid)
@@ -14825,7 +14964,10 @@ Read a Nastran bulk data file (`.bdf`/`.nas`). `GRID` cards supply nodes
 warning) and `CBAR`, `CBEAM`, `CROD`, `CTUBE`, `CTRIA3`, `CTRIA6`, `CQUAD4`,
 `CQUAD8`, `CTETRA[4|10]`, `CPENTA[6|15]`, `CHEXA[8|20]` and `CPYRA[5|13]`
 cards supply elements, with the property-id field becoming the elementary
-and physical tag. Fixed 8-column and comma-delimited free formats are
+and physical tag. The `CQUAD9` card and the 20-node `CTETRA`, 18-node
+`CPENTA`, 27-node `CHEXA` and 14-node `CPYRAM` records Gmsh writes (nodes in
+Gmsh order) are read too; a solid card listing more node fields than its
+layout rejects. Fixed 8-column and comma-delimited free formats are
 supported along with `*`-suffixed 16-column large fields, `+`/`*`
 continuation lines, `D`/`d` exponents and implied-exponent reals; `\$`
 comments are stripped. `INCLUDE` rejects loudly, `ENDDATA` ends the deck,
@@ -14982,7 +15124,7 @@ function write_bdf(path,input_mesh)
         end
         println(io,"ENDDATA")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -15581,7 +15723,7 @@ function write_inp(path,input_mesh)
             _inp_write_id_list(io,[Int64(labels[row]) for row in sort!(collect(nodes))])
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -16109,7 +16251,7 @@ function write_neu(path,input_mesh)
             println(io,"ENDOFSECTION")
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -16511,7 +16653,7 @@ function write_mail(path,input_mesh)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -16841,7 +16983,7 @@ function write_ir3(path,input_mesh;element_tag_type::Integer=1)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -17326,7 +17468,7 @@ function write_diff(path,input_mesh;scaling_factor::Real=1.0)
         end
         print(io,"\n")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -17412,11 +17554,11 @@ function _vtk_cell_layout(vtktype::Int64,nverts::Int,api,cache,info)
     cached=get(cache,key,nothing)
     cached===nothing || return cached
     msh=get(_VTK_READ_TYPES,vtktype,nothing)
-    # Gmsh writes its 14-node second-order pyramid under the 5-node VTK_PYRAMID
-    # code, with its own node order; a pyramid cell listing 14 nodes can only be
-    # that element.
-    if vtktype==14 && nverts==14
-        cache[key]=(14,collect(1:14))
+    # Gmsh writes its 13- and 14-node second-order pyramids under the 5-node
+    # VTK_PYRAMID code (MPyramidN inherits getTypeForVTK), with their own node
+    # order; a pyramid cell listing 13 or 14 nodes can only be such an element.
+    if vtktype==14 && (nverts==13 || nverts==14)
+        cache[key]=(nverts==14 ? 14 : 19,collect(1:nverts))
         return cache[key]
     end
     if msh===nothing
@@ -17769,7 +17911,7 @@ function write_vtk(path,input_mesh;title::AbstractString="Tessella mesh")
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -18682,7 +18824,7 @@ function write_off(path,input_mesh;scaling_factor::Real=1.0)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -18719,7 +18861,7 @@ function write_obj(path,input_mesh;scaling_factor::Real=1.0)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -18759,7 +18901,7 @@ function write_ply2(path,input_mesh)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -19245,7 +19387,7 @@ function write_dat(path,input_mesh;save_groups_of_nodes::Bool=true,
         _write_tochnog_groups(io,m,labels;nodes=save_groups_of_nodes)
         println(io,"( +------------+---------Physical Groups Section----------+------------+")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -19350,7 +19492,7 @@ function write_m(path,input_mesh;scaling_factor::Real=1.0,model_name::AbstractSt
             println(io,"];")
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -19431,7 +19573,7 @@ function write_wrl(path,input_mesh;scaling_factor::Real=1.0)
             end
         end
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -19583,7 +19725,7 @@ function write_key(path,input_mesh;scaling_factor::Real=1.0)
         end
         println(io,"*END")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -19701,7 +19843,7 @@ function write_rad(path,input_mesh;scaling_factor::Real=1.0)
         end
         println(io,"/END")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     return path
 end
@@ -19812,7 +19954,7 @@ function write_x3d(path,input_mesh;scaling_factor::Real=1.0,surfaces::Bool=true,
         println(io,"  </Scene>")
         println(io,"</X3D>")
         flush(io);close(io)
-        mv(temporary,target;force=true)
+        Base.rename(temporary,target)
     end
     # Companion html launcher (upstream always writes it next to the x3d).
     open(htmlname,"w") do io

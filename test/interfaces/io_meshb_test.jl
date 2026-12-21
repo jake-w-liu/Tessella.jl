@@ -393,7 +393,8 @@ end
                 # ref = physical (60) for the surfaced tri, entity tags else
                 @test (1,7) in entities && (2,60) in entities &&
                       (3,9) in entities
-                @test (2,60) in _MESHB_API.model.get_physical_groups()
+                # ...as an elementary tag only, like a `.mesh` ref.
+                @test !((2,60) in _MESHB_API.model.get_physical_groups())
                 types=_MESHB_API.mesh.get_elements()[1]
                 @test Int32(1) in types && Int32(2) in types &&
                       Int32(4) in types

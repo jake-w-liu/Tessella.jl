@@ -188,3 +188,80 @@ end
         @test_throws ArgumentError read_mixed_msh(truncated)
     end
 end
+
+@testset "MSH 2.2 save options replace the destination" begin
+    mktempdir() do directory
+        mixed = recombine_triangles(unit_square())
+        # The spliced MSH 2.2 stream goes to a sibling that is renamed over the
+        # destination: a hard link keeps the old bytes, and nothing is left.
+        path = joinpath(directory, "topology.msh")
+        write(path, "previous")
+        alias = joinpath(directory, "alias.msh")
+        hardlink(path, alias)
+        Tessella.IO.write_msh(path, mixed; version=2.2, save_topology=true)
+        @test read(alias, String) == "previous"
+        @test occursin("\$Entities", read(path, String))
+        @test sort(readdir(directory)) == ["alias.msh", "topology.msh"]
+        # The CLI rewrite of a written file must not touch a neighbour that
+        # happens to carry the old fixed temporary name.
+        rewritten = joinpath(directory, "rewrite.msh")
+        write_mixed_msh(rewritten, mixed; version=2.2)
+        bystander = rewritten * ".rewrite.tmp"
+        write(bystander, "user file")
+        Tessella.IO._msh_rewrite_save_options(rewritten; version=2.2,
+            binary=false, save_parametric=nothing, save_topology=true,
+            source=mixed)
+        @test read(bystander, String) == "user file"
+        @test occursin("\$Entities", read(rewritten, String))
+        @test length(readdir(directory)) == 4
+    end
+end
+
+if Sys.iswindows()
+    @testset "foreign writers keep a destination held open elsewhere" begin
+        # Another handle with read/write/delete sharing (as Explorer previews
+        # and many tools open files) makes the final same-directory rename
+        # fail. The previous file must survive: a forced `mv` would delete it
+        # before its copy fallback failed too.
+        hold(path) = ccall((:CreateFileW, "kernel32"), stdcall, Ptr{Cvoid},
+            (Cwstring, UInt32, UInt32, Ptr{Cvoid}, UInt32, UInt32, Ptr{Cvoid}),
+            path, 0x80000000, 0x00000007, C_NULL, 3, 0x80, C_NULL)
+        release(handle) = ccall((:CloseHandle, "kernel32"), stdcall, Cint,
+            (Ptr{Cvoid},), handle)
+        mktempdir() do directory
+            coords = [0.0 1.0 0.0 0.0; 0.0 0.0 1.0 0.0; 0.0 0.0 0.0 1.0]
+            triangle = ElementBlock(2, reshape(Int32[1, 2, 3], 3, 1), Int32[1])
+            mesh = MixedMesh(coords, Any[triangle,
+                ElementBlock(4, reshape(Int32[1, 2, 3, 4], 4, 1), Int32[1])])
+            surface = MixedMesh(coords, Any[triangle])
+            F = Tessella.IO
+            writers = Any[(".msh", p -> F.write_msh(p, unit_tetrahedron())),
+                (".stl", p -> F.write_stl(p, surface))]
+            for name in (:write_unv, :write_mesh, :write_meshb, :write_su2,
+                         :write_bdf, :write_inp, :write_neu, :write_mail,
+                         :write_ir3, :write_diff, :write_vtk, :write_off,
+                         :write_obj, :write_ply2, :write_dat, :write_m,
+                         :write_wrl, :write_key, :write_rad)
+                push!(writers, ("." * string(name), p -> getfield(F, name)(p, mesh)))
+            end
+            for (extension, writer) in writers
+                path = joinpath(directory, "held" * extension)
+                write(path, "previous")
+                handle = hold(path)
+                @test handle != Ptr{Cvoid}(typemax(UInt))
+                failed = try
+                    writer(path)
+                    false
+                catch err
+                    err isa Base.IOError || rethrow()
+                    true
+                end
+                release(handle)
+                @test isfile(path)
+                failed && @test read(path, String) == "previous"
+            end
+            @test sort(readdir(directory)) ==
+                  sort(["held" * extension for (extension, _) in writers])
+        end
+    end
+end
