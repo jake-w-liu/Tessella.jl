@@ -1553,6 +1553,20 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
                 push!(segs2,(i,j))
         end
     end
+    # Upstream `buildMeshGenerationDataStructures` raises each vertex size to
+    # half the length of every incident 1-D line of the face's own boundary
+    # curves (`gf->edges()`), not of the replacement boundary the re-run
+    # `meshGenerator` received: vertices on the layer's top polyline keep the
+    # shortest incident edge of the initial fill. Every wire vertex is
+    # already a fill vertex (seeded above), so these are the original lines.
+    floor_segs=Tuple{Int,Int}[]
+    for loop in wires
+        nloop=length(loop)
+        for k in 1:nloop
+            i,j=vertex_id!(loop[k]),vertex_id!(loop[mod1(k+1,nloop)])
+            i==j || push!(floor_segs,(i,j))
+        end
+    end
     # Embedded entities ride the same constraints the ordinary fill carries —
     # remap their PSLG ids through `vertex_id!`.
     embedded_vertex_remap=Dict{Int,Int}()
@@ -1616,7 +1630,7 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
                                (0,Int(new_owners[pid][2])) in embedded]
         bgm_size=_ModelSurfaceBackgroundSize(frame,
             _ModelAlgorithmBackgroundSize(m,2,t,options,size_field,caller))
-        _surface_algorithm_refine!(m,triangulation,fill_xs,fill_ys,segs2,
+        _surface_algorithm_refine!(m,triangulation,fill_xs,fill_ys,floor_segs,
             Base.fill(NaN,length(fill_xs)),Tuple{Int,Int}[(0,p) for p in embedded_points],
             Dict{Int,Int}((p,p) for p in embedded_points),bgm_size,algorithm,t,caller)
     else
