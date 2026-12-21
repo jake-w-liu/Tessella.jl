@@ -726,7 +726,9 @@ end
 Gmsh `Threshold` semantics: `size_min` below `dist_min`, `size_max` above
 `dist_max`, and linear (or Gmsh's logistic sigmoid) interpolation in between.
 With `stop_at_dist_max=true`, values at and beyond `dist_max` return
-[`GMSH_MAX_SIZE`](@ref).
+[`GMSH_MAX_SIZE`](@ref). Like Gmsh's ratio `(d-dist_min)/(dist_max-dist_min)`
+clamped to `[0,1]`, equal bounds give a step (`size_min` up to `dist_min`) and
+reversed bounds a ramp from `size_max` at `dist_max` to `size_min` at `dist_min`.
 """
 struct ThresholdField{F<:AbstractField} <: AbstractSizeField
     input::F
@@ -743,33 +745,48 @@ function ThresholdField(input::F; dist_min::Real=1.0, dist_max::Real=10.0,
                         sigmoid::Bool=false, stop_at_dist_max::Bool=false) where {F<:AbstractField}
     dmin=_float_value(dist_min,"ThresholdField","dist_min")
     dmax=_float_value(dist_max,"ThresholdField","dist_max")
-    dmax>dmin || throw(ArgumentError("ThresholdField: require dist_max > dist_min"))
     hmin=_float_value(size_min,"ThresholdField","size_min")
     hmax=_float_value(size_max,"ThresholdField","size_max")
     return ThresholdField{F}(input,dmin,dmax,hmin,hmax,sigmoid,stop_at_dist_max)
 end
 
-# The Threshold of a distance is constant from `dist_max` on (`size_max`, or
-# MAX_LC with `stop_at_dist_max`; the sigmoid ratio clamps at 1), so the
-# nearest-sample search only has to be exact below `dist_max`: it starts with
-# `dist_max` as its bound and prunes every box at least that far away. A query
-# with no sample closer than `dist_max` returns `dist_max` itself, which maps
-# to the same size as the true distance. Most queries of a boundary-layer
-# style field lie beyond `dist_max` and touch only the root box.
-@inline _threshold_input(input,x,y,z,entity,dist_max)=field_value(input,x,y,z,entity)
-@inline function _threshold_input(input::DistanceField,x,y,z,entity,dist_max)
+# The Threshold of a distance is constant from its reach on: `dist_max`
+# (`size_max`, or MAX_LC with `stop_at_dist_max`; the sigmoid ratio clamps at
+# 1), `dist_min` for reversed bounds, and just past the step of equal bounds.
+# The nearest-sample search therefore only has to be exact below the reach: it
+# starts with the reach as its bound and prunes every box at least that far
+# away. A query with no sample closer returns the reach itself, which maps to
+# the same size as the true distance. Most queries of a boundary-layer style
+# field lie beyond `dist_max` and touch only the root box.
+@inline _threshold_reach(field::ThresholdField)=
+    field.dist_max>field.dist_min ? field.dist_max :
+    field.dist_max==field.dist_min ? nextfloat(field.dist_min) : field.dist_min
+@inline _threshold_input(input,x,y,z,entity,reach)=field_value(input,x,y,z,entity)
+@inline function _threshold_input(input::DistanceField,x,y,z,entity,reach)
     p=(_float_value(x,"DistanceField","x"),_float_value(y,"DistanceField","y"),
        _float_value(z,"DistanceField","z"))
-    return _distance_bvh(input,1,p,min(dist_max,GMSH_MAX_SIZE))
+    return _distance_bvh(input,1,p,min(reach,GMSH_MAX_SIZE))
 end
 
 @inline function _threshold_value(field::ThresholdField, x, y, z, entity)
-    d=_checked_field_result(_threshold_input(field.input,x,y,z,entity,field.dist_max),
-        "ThresholdField input",x,y,z)
+    d=_checked_field_result(_threshold_input(field.input,x,y,z,entity,
+        _threshold_reach(field)),"ThresholdField input",x,y,z)
     field.stop_at_dist_max && d>=field.dist_max && return GMSH_MAX_SIZE
-    !field.sigmoid && return _field_interval_lerp(d,field.dist_min,field.dist_max,
-        field.size_min,field.size_max)
-    r=clamp(_field_interval_ratio(d,field.dist_min,field.dist_max),0.0,1.0)
+    lower=field.dist_min;upper=field.dist_max
+    if upper>lower
+        !field.sigmoid && return _field_interval_lerp(d,lower,upper,
+            field.size_min,field.size_max)
+        r=clamp(_field_interval_ratio(d,lower,upper),0.0,1.0)
+    elseif upper==lower
+        # Gmsh's ratio is ±Inf off the step and NaN on it; the documented
+        # `SizeMin` up to `DistMin` decides the tie.
+        r=d<=lower ? 0.0 : 1.0
+        !field.sigmoid && return iszero(r) ? field.size_min : field.size_max
+    else
+        !field.sigmoid && return _field_interval_lerp(d,upper,lower,
+            field.size_max,field.size_min)
+        r=clamp(_field_interval_ratio(d,lower,upper),0.0,1.0)
+    end
     e=exp(12r-6); r=e/(1+e)
     return _field_lerp(field.size_min,field.size_max,r)
 end

@@ -196,7 +196,22 @@ end
         @test size_at(bounded,0.0,0.0,0.0)==0.1
         @test size_at(bounded,10.0,0.0,0.0)==0.8
 
-        @test_throws ArgumentError ThresholdField(distance;dist_min=1.0,dist_max=1.0)
+        # Gmsh clamps (d-DistMin)/(DistMax-DistMin) for any bound order:
+        # equal bounds step at DistMin, reversed bounds ramp from SizeMax at
+        # DistMax down to SizeMin at DistMin (Gmsh 4.15.2 meshes both).
+        step=ThresholdField(distance;dist_min=1.0,dist_max=1.0,
+                            size_min=0.1,size_max=0.5)
+        @test [size_at(step,d,0.0,0.0) for d in (0.5,1.0,1.5)]==[0.1,0.1,0.5]
+        ramp=ThresholdField(distance;dist_min=3.0,dist_max=1.0,
+                            size_min=0.1,size_max=0.5)
+        @test size_at(ramp,0.5,0.0,0.0)==0.5 && size_at(ramp,4.0,0.0,0.0)==0.1
+        @test size_at(ramp,2.0,0.0,0.0)≈0.3
+        @test size_at(ThresholdField(distance;dist_min=3.0,dist_max=1.0,
+            size_min=0.1,size_max=0.5,sigmoid=true),2.0,0.0,0.0)≈0.3
+        stopped_ramp=ThresholdField(distance;dist_min=3.0,dist_max=1.0,
+            size_min=0.1,size_max=0.5,stop_at_dist_max=true)
+        @test size_at(stopped_ramp,0.5,0.0,0.0)==0.5
+        @test size_at(stopped_ramp,2.0,0.0,0.0)==Tessella.SizeField.GMSH_MAX_SIZE
         reversed=BoxField(1,0,0,1,0,1;vin=0.2,vout=1.0)
         @test field_value(reversed,0.5,0.5,0.5)==1.0
         reversed_layer=BoxField(1,0,0,1,0,1;vin=0.2,vout=1.0,thickness=0.5)
