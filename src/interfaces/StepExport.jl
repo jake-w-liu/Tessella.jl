@@ -5,6 +5,7 @@ Write a model's planar volumes as faceted STEP solids. The API, GEO
 and command-line writers share the same geometry checks and units.
 """
 module StepExport
+import ..FilePublish
 
 import ..Model, ..BRep
 using ..IO: _foreign_target
@@ -206,7 +207,7 @@ and mesh data are omitted. Validate all solids before replacing the file.
 """
 function write_step(path,m::Model.GeoModel)
     target,parent=_foreign_target(path,_caller)
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         _write(io,m)
         close(io)
         Base.Filesystem.rename(temporary,target)

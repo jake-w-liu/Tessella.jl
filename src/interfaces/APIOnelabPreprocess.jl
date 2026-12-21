@@ -138,6 +138,7 @@ function _onelab_preprocess!(store,payload,epoch=nothing;directory=pwd(),diagnos
     return _onelab_store_locked(store,epoch) do
         state=_OnelabTemplateState(store,client,false,0,0,Set{String}(),diagnostics)
         temporary,output=mktemp(dirname(destination))
+        FilePublish.default_mode!(temporary)
         try
             _onelab_template_file!(state,output,path)
             close(output)

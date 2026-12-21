@@ -18,6 +18,7 @@ module Tessella
 const TESSELLA_STAGE = 6
 
 # ── Submodules ────────────────────────────────────────────────────────────────
+include("core/FilePublish.jl")    # staged-output file modes
 include("core/GmshLibm.jl")       # platform-libm shims for Gmsh/OCCT bit parity
 include("core/Predicates.jl")     # adaptive exact orient/incircle/insphere + SoS
 include("core/MeshTypes.jl")      # compact SoA mesh, topology, quality, CRC checksum

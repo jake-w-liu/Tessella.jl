@@ -351,6 +351,7 @@ end
         "functional/cli_information.jl",
         "functional/cli_check_smoke.jl",
         "interfaces/io_stl_binary_test.jl",
+        "core/file_publish_mode_test.jl",
         "interfaces/io_obj_indices_test.jl",
         "interfaces/io_surface_order_test.jl",
         "interfaces/io_surface_records_test.jl",

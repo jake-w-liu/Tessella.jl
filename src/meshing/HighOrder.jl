@@ -34,6 +34,7 @@ triangle-degree-4 × line-degree-5 product-Bernstein bound of the same signed
 determinant).
 """
 module HighOrder
+import ..FilePublish
 
 using ..MeshTypes: Mesh, MeshDiagnostic, node, boundary_faces
 using ..MeshQuadrature: mesh_integration_points
@@ -797,7 +798,7 @@ function write_msh_p2(path, p::P2Mesh; tet_tag=p.tet_tag)
     isdir(parent) || throw(ArgumentError("write_msh_p2: parent directory does not exist: $parent"))
     isdir(target) && throw(ArgumentError(
         "write_msh_p2: destination is a directory: $target"))
-    mktemp(parent) do tmp,io
+    FilePublish.writer_mktemp(parent) do tmp,io
         println(io, "\$MeshFormat"); println(io, "2.2 0 8"); println(io, "\$EndMeshFormat")
         println(io, "\$Nodes"); println(io, nnodes(p))
         @inbounds for i in 1:nnodes(p)
@@ -1369,7 +1370,7 @@ function write_msh_p2(path, p::P2TriMesh; tri_tag=p.tri_tag)
     isdir(parent) || throw(ArgumentError("write_msh_p2: parent directory does not exist: $parent"))
     isdir(target) && throw(ArgumentError(
         "write_msh_p2: destination is a directory: $target"))
-    mktemp(parent) do tmp,io
+    FilePublish.writer_mktemp(parent) do tmp,io
         println(io, "\$MeshFormat"); println(io, "2.2 0 8"); println(io, "\$EndMeshFormat")
         println(io, "\$Nodes"); println(io, nnodes(p))
         @inbounds for i in 1:nnodes(p)
@@ -1862,7 +1863,7 @@ function write_msh_p2(path, p::P2SegMesh; seg_tag=p.seg_tag)
     isdir(parent) || throw(ArgumentError("write_msh_p2: parent directory does not exist: $parent"))
     isdir(target) && throw(ArgumentError(
         "write_msh_p2: destination is a directory: $target"))
-    mktemp(parent) do tmp,io
+    FilePublish.writer_mktemp(parent) do tmp,io
         println(io, "\$MeshFormat"); println(io, "2.2 0 8"); println(io, "\$EndMeshFormat")
         println(io, "\$Nodes"); println(io, nnodes(p))
         @inbounds for i in 1:nnodes(p)

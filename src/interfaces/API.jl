@@ -25,6 +25,7 @@ quadrature are available without a session. Production meshing is never delegate
 to Gmsh.
 """
 module API
+import ..FilePublish
 
 # Keep the session filename endpoint local; binary view writers still use
 # ordinary Base stream writes through this scoped forwarding method.

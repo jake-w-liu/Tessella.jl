@@ -21,6 +21,7 @@ is invariant under a consistent relabel) while preserving physical-group tags.
 background-field graph.
 """
 module IO
+import ..FilePublish
 
 using ..MeshTypes: Mesh, nnodes, nsegs, ntris, ntets, node, validate
 import ..Elements
@@ -950,7 +951,7 @@ function write_msh(path, mesh; version=2.2,
         "write_msh: destination is a directory: $target"))
     # Build beside the destination and atomically rename only after a complete,
     # flushed write. A formatter/error cannot truncate a previously valid mesh.
-    mktemp(parent) do tmp, io
+    FilePublish.writer_mktemp(parent) do tmp, io
         if ver == 2.2
             _write_msh_v2(io, mesh, names, gmsh_compatible, points)
         else
@@ -1272,6 +1273,7 @@ function write_msh(path, m::MixedMesh; version=4.1, binary=false,
     end
     target,parent=_foreign_target(path,"write_msh")
     tmp,tmpio=mktemp(parent;cleanup=false)
+    FilePublish.default_mode!(tmp)
     close(tmpio)
     try
         write_mixed_msh(tmp,m;version=ver,binary=binary,
@@ -1572,7 +1574,7 @@ function _msh_rewrite_save_options(path;version,binary,
                         parametric=records)
     # A private sibling, removed on failure, so no existing file is touched
     # before the complete rewrite replaces `path`.
-    mktemp(dirname(abspath(path))) do tmp,io
+    FilePublish.writer_mktemp(dirname(abspath(path))) do tmp,io
         write(io,out);close(io)
         Base.rename(tmp,path)
     end
@@ -13795,7 +13797,7 @@ function write_unv(path,input_mesh;strict_format::Bool=true)
     nn=size(m.coords,2)
     labels=data===nothing ? collect(UInt64(1):UInt64(nn)) : data.external_node_tags
     target,parent=_foreign_target(path,caller)
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"    -1");println(io,"  2411")
         @inbounds for i in 1:nn
             print(io,@sprintf("%10d%10d%10d%10d\n",labels[i],1,1,11))
@@ -13879,7 +13881,7 @@ function write_mesh(path,input_mesh)
     data=m.entity_data
     nn=size(m.coords,2)
     target,parent=_foreign_target(path,caller)
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io," MeshVersionFormatted 2")
         println(io," Dimension")
         println(io," 3")
@@ -13987,7 +13989,7 @@ function write_meshb(path,input_mesh;version::Integer=0)
     isize=Int64(sizeof(itype));psize=Int64(sizeof(ptype))
     target,parent=_foreign_target(path,caller)
     written_version=version
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         write_i(v)=write(io,itype(v))
         write_pos(v)=write(io,ptype(v))
         write_real(x)=written_version==1 ? write(io,Float32(x)) :
@@ -14193,7 +14195,7 @@ function write_stl(path,input_mesh;binary=false)
     binary && _stl_binary_count(facets)
     target,parent=_foreign_target(path,caller)
     written_facets=facets
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         if binary
             header=zeros(UInt8,80)
             label=codeunits("Tessella binary STL")
@@ -14643,7 +14645,7 @@ function write_su2(path,input_mesh)
         "$caller: .su2 export requires 2-D or 3-D elements"))
     nn=size(m.coords,2)
     target,parent=_foreign_target(path,caller)
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"NDIME= $ndime")
         println(io,"NPOIN= $nn")
         @inbounds for i in 1:nn
@@ -15219,7 +15221,7 @@ function write_bdf(path,input_mesh)
     nn=size(m.coords,2)
     labels=data===nothing ? collect(UInt64(1):UInt64(nn)) : data.external_node_tags
     target,parent=_foreign_target(path,caller)
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"\$ Nastran bulk data written by Tessella")
         println(io,"BEGIN BULK")
         @inbounds for i in 1:nn
@@ -15818,7 +15820,7 @@ function write_inp(path,input_mesh)
         end
     end
     target,parent=_foreign_target(path,caller)
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"*Heading")
         println(io," ",basename(String(path)))
         println(io,"*NODE")
@@ -16323,7 +16325,7 @@ function write_neu(path,input_mesh)
     end
     gdim=topdim;bdim=topdim-1
     target,parent=_foreign_target(path,caller)
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"        CONTROL INFO 2.0.0")
         println(io,"** GAMBIT NEUTRAL FILE")
         println(io,"Tessella mesh in GAMBIT neutral file format")
@@ -16762,7 +16764,7 @@ function write_mail(path,input_mesh)
     end
     target,parent=_foreign_target(path,caller)
     written_ntri=ntri
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io," ",nn," ",written_ntri)
         @inbounds for i in 1:nn
             println(io,@sprintf(" %19.10E %19.10E %19.10E",
@@ -17080,7 +17082,7 @@ function write_ir3(path,input_mesh;element_tag_type::Integer=1)
     end
     target,parent=_foreign_target(path,caller)
     written_num2,written_num3=num2,num3
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"33")
         if written_num2>0 && written_num3>0
             println(io,nn," ",written_num2," ",written_num3)
@@ -17531,7 +17533,7 @@ function write_diff(path,input_mesh;scaling_factor::Real=1.0)
     end
     target,parent=_foreign_target(path,caller)
     written_num_elements,written_min_arity,written_max_arity,written_dim=num_elements,min_arity,max_arity,dim
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         print(io,"\n\n")
         print(io," Finite element mesh (GridFE):\n\n")
         print(io," Number of space dim. =   3\n")
@@ -18002,7 +18004,7 @@ function write_vtk(path,input_mesh;title::AbstractString="Tessella mesh")
     nn=size(m.coords,2)
     target,parent=_foreign_target(path,caller)
     written_ncells,written_size_ints=ncells,size_ints
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"# vtk DataFile Version 2.0")
         println(io,title)
         println(io,"ASCII")
@@ -18940,7 +18942,7 @@ function write_off(path,input_mesh;scaling_factor::Real=1.0)
     nfaces=sum((size(block.nodes,2) for (block,n) in zip(m.blocks,corners)
                 if n>0);init=0)
     target,parent=_foreign_target(path,caller)
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"OFF ",size(m.coords,2)," ",nfaces," 0")
         for i in 1:size(m.coords,2)
             println(io,@sprintf("%g %g %g",m.coords[1,i]*scaling_factor,
@@ -18976,7 +18978,7 @@ function write_obj(path,input_mesh;scaling_factor::Real=1.0)
     m isa MixedMesh || throw(ArgumentError(
         "$caller: mesh must be a Mesh or MixedMesh"))
     target,parent=_foreign_target(path,caller)
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"# Gmsh OBJ export")
         for i in 1:size(m.coords,2)
             println(io,"v ",_format16(m.coords[1,i]*scaling_factor)," ",
@@ -19017,7 +19019,7 @@ function write_ply2(path,input_mesh)
     ntri=sum((size(block.nodes,2) for (block,n) in zip(m.blocks,corners)
               if n>0);init=0)
     target,parent=_foreign_target(path,caller)
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,size(m.coords,2));println(io,ntri)
         for i in 1:size(m.coords,2)
             println(io,_format16(m.coords[1,i])," ",_format16(m.coords[2,i]),
@@ -19470,7 +19472,7 @@ function write_dat(path,input_mesh;save_groups_of_nodes::Bool=true,
     target,parent=_foreign_target(path,caller)
     labels=_dense_labels(m)
     written_dim=dim
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"(----Tochnog Input File Created by Gmsh Version 2.13.1 ----)")
         println(io," ")
         print(io,"(**EDIT OR MODIFY THE ENTRIES BELOW AS REQUIRED**)\n",
@@ -19586,7 +19588,7 @@ function write_m(path,input_mesh;scaling_factor::Real=1.0,model_name::AbstractSt
         "$caller: mesh must be a Mesh or MixedMesh"))
     target,parent=_foreign_target(path,caller)
     labels=_dense_labels(m)
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"%% Matlab mesh")
         println(io,"%% ",isempty(model_name) ? splitext(basename(target))[1] :
             model_name,", Created by Gmsh")
@@ -19663,7 +19665,7 @@ function write_wrl(path,input_mesh;scaling_factor::Real=1.0)
     for i in 1:length(written)
         written[i] && (index[i]=(c+=1))
     end
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"#VRML V1.0 ascii")
         println(io,"#created by Gmsh")
         println(io,"Coordinate3 {")
@@ -19803,7 +19805,7 @@ function write_key(path,input_mesh;scaling_factor::Real=1.0)
     labels=_dense_labels(m)
     uids=_deck_cell_uids(m)
     sections=_deck_sections(m,false)
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"\$# LS-DYNA Keyword file created by Gmsh")
         println(io,"*KEYWORD")
         println(io,"*TITLE")
@@ -19921,7 +19923,7 @@ function write_rad(path,input_mesh;scaling_factor::Real=1.0)
         endswith(beginname,pat) && (beginname=beginname[1:end-length(pat)])
     end
     written_beginname=beginname
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"#RADIOSS STARTER")
         println(io,"#---1----|----2----|----3----|----4----|----5----|----6----|----7----|----8----|----9----|---10----|")
         println(io,"# Created by Gmsh, Radioss Mesh Interface by PaulAltair sharp@altair.com")
@@ -20007,7 +20009,7 @@ function write_x3d(path,input_mesh;scaling_factor::Real=1.0,surfaces::Bool=true,
         [_surface_deck_corners(block,caller,true) for block in m.blocks] : Int[]
     target,parent=_foreign_target(path,caller)
     htmlname,_=_foreign_target(string(splitext(target)[1],"_x3d.html"),caller)
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
         println(io,"<!DOCTYPE X3D PUBLIC \"ISO//Web3D//DTD X3D 3.3//EN\" " *
             "\"http://www.web3d.org/specifications/x3d-3.3.dtd\">")

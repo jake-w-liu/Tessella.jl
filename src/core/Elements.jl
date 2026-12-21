@@ -18,6 +18,7 @@ Standard MSH2/MSH4 periodic entity transforms and node correspondences are
 retained as owned metadata.
 """
 module Elements
+import ..FilePublish
 
 using ..MeshTypes: Mesh, MeshDiagnostic, nsegs, ntris, ntets
 import ..MeshTypes: validate, nnodes
@@ -7756,7 +7757,7 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,zero_groups;
         "write_mixed_msh: parent directory does not exist: $parent"))
     isdir(target) && throw(ArgumentError(
         "write_mixed_msh: destination is a directory: $target"))
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         if value==2.2
             binary ? _write_mixed_v2_binary(io,m,names,gmsh_compatible,preserved,v2;split) :
                      _write_mixed_v2(io,m,names,gmsh_compatible,preserved,v2;split)

@@ -25,6 +25,7 @@ trimmed plane surfaces over line edges
 silent empty mesh.
 """
 module BRep
+import ..FilePublish
 
 using ..Geometry: box_surface, cylinder_surface, sphere_surface, cone_surface
 using ..Mesh3D: tetrahedralize, tetrahedralize_conforming_exact
@@ -4134,7 +4135,7 @@ function _write_iges(path, records)
             "export_iges_nurbs: parameter line count exceeds seven digits"))
     end
     global_lines=_iges_global_lines()
-    mktemp(parent) do temporary,io
+    FilePublish.writer_mktemp(parent) do temporary,io
         println(io,_iges_section_line("Tessella.jl NURBS IGES export",'S',1))
         for line in global_lines
             println(io,line)
