@@ -275,3 +275,41 @@ end
         A.finalize()
     end
 end
+
+@testset "IGES highestDimOnly binds no lower-dimensional roots (Gmsh 4.15.2)" begin
+    # iges_occ_curves.igs holds three curves and a free 116 point. Gmsh
+    # 4.15.2 returns the curves for highestDimOnly=true and binds 4 points
+    # (the free point is not transferred); with false it returns the curves,
+    # their points and the free point, entities [5,3,0,0]. The STEP/IGES
+    # dispatch always imported IGES with highestDimOnly=false and filtered the
+    # result, leaving the free point bound.
+    # The file declares metres: Gmsh's points are (0,0,0), (3000,1000,0),
+    # (-500,500,0), (1500,500,0) and, for false only, the free (5000,5000,5000)
+    # mm; its all-tiers box is [-1000,0,0,5000,5000,5000]. (How many curve end
+    # points the reader shares is the IGES reader's business; here the free
+    # point must be bound only with false.)
+    A.initialize()
+    try
+        A.option("General.Terminal",0); occ=A.model.occ
+        path=joinpath(FIX,"iges_occ_curves.igs")
+        free(p)=isapprox(collect(p),[5000.0,5000.0,5000.0];atol=1e-9)
+        points()=[A.model.get_value(0,t,Float64[]) for (_,t) in A.model.get_entities(0)]
+        @test occ.import_shapes(path)==[(1,1),(1,2),(1,3)]
+        occ.synchronize()
+        @test length(A.model.get_entities(1))==3
+        top=points()
+        @test !any(free,top)
+        A.model.add("all")
+        out=occ.import_shapes(path;highestDimOnly=false)
+        @test out[1:3]==[(1,1),(1,2),(1,3)]
+        @test count(x->x[1]==0,out)==7
+        occ.synchronize()
+        @test length(A.model.get_entities(1))==3
+        all_points=points()
+        @test count(free,all_points)==1
+        @test length(all_points)==length(top)+1
+        @test collect(A.model.get_bounding_box(-1,-1))≈[-1000,0,0,5000,5000,5000] atol=1e-6
+    finally
+        A.finalize()
+    end
+end

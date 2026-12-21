@@ -1661,7 +1661,7 @@ function _model_occ_import_shapes(m::GeoModel,path;highest_dim_only=true,
     end
     scratch=_occ_import_staging(m)
     roots=selected=="iges" ?
-        _model_occ_import_iges(scratch,path;highest_dim_only=false,caller) :
+        _model_occ_import_iges(scratch,path;highest_dim_only,caller) :
         _model_occ_import_step(scratch,path,caller;highest_dim_only)
     result=_occ_import_results(scratch,roots,highest_dim_only,caller)
     m.occ_kernel=scratch.occ_kernel
