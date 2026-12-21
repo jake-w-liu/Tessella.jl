@@ -483,6 +483,53 @@ end
     end
 end
 
+@testset "MEDIT: Mesh.SaveElementTagType = 3 writes partition numbers" begin
+    # MElement::writeMESH writes `_partition`: the partition of a
+    # single-partition entity, 0 elsewhere (checked against Gmsh 4.15.2 on
+    # its own partitioned box).
+    API = Tessella.API
+    function last_column(path, title)
+        lines = readlines(path)
+        at = findfirst(==(" " * title), lines)
+        at === nothing && return Int[]
+        return [parse(Int, last(split(line))) for line in lines[at+2:at+1+parse(Int, lines[at+1])]]
+    end
+    mktempdir() do dir
+        expected = Dict{String,Vector{Int}}()
+        API.initialize()
+        try
+            API.option("General.Terminal", 0)
+            API.model.occ.add_box(0, 0, 0, 1, 1, 1); API.model.occ.synchronize()
+            API.option("Mesh.MeshSizeMax", 0.6); API.mesh.generate(3)
+            API.option("Mesh.SaveElementTagType", 3)
+            API.write(joinpath(dir, "plain.mesh"))
+            API.mesh.partition(3)
+            API.write(joinpath(dir, "part.mesh"))
+            for (dim, title) in ((1, "Edges"), (2, "Triangles"), (3, "Tetrahedra"))
+                tags = Int[]
+                for (d, tag) in sort(API.model.get_entities(dim))
+                    parts = API.model.get_partitions(d, tag)
+                    isempty(parts) && continue
+                    _, elements, _ = API.mesh.get_elements(d, tag)
+                    append!(tags, fill(length(parts) == 1 ? Int(only(parts)) : 0,
+                        sum(length, elements; init=0)))
+                end
+                expected[title] = tags
+            end
+        finally
+            API.finalize()
+        end
+        plain, part = joinpath(dir, "plain.mesh"), joinpath(dir, "part.mesh")
+        @test !isempty(last_column(plain, "Tetrahedra")) && all(iszero, last_column(plain, "Tetrahedra"))
+        @test all(iszero, last_column(plain, "Triangles"))
+        for title in ("Edges", "Triangles", "Tetrahedra")
+            @test last_column(part, title) == expected[title]
+        end
+        @test sort(unique(last_column(part, "Tetrahedra"))) == [1, 2, 3]
+        @test 0 in last_column(part, "Triangles")
+    end
+end
+
 @testset "GEO Save of a volume mesh to STL writes its surfaces" begin
     # `write_stl` rejected the tetrahedra; Gmsh writes the surface triangles
     # of the saved entities, so a volume group alone saves no facet.
