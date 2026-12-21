@@ -294,4 +294,159 @@ end
     end
 end
 
+# Two unit squares of two triangles each, with groups on the left one only.
+const SAVE_SQUARES = """
+    Point(1) = {0,0,0}; Point(2) = {1,0,0}; Point(3) = {1,1,0}; Point(4) = {0,1,0};
+    Point(5) = {2,0,0}; Point(6) = {2,1,0};
+    Line(1) = {1,2}; Line(2) = {2,3}; Line(3) = {3,4}; Line(4) = {4,1};
+    Line(5) = {2,5}; Line(6) = {5,6}; Line(7) = {6,3};
+    Curve Loop(1) = {1,2,3,4}; Plane Surface(1) = {1};
+    Curve Loop(2) = {5,6,7,-2}; Plane Surface(2) = {2};
+    Transfinite Curve "*" = 2; Transfinite Surface "*";
+    Physical Surface("left", 7) = {1};
+    Physical Curve(3) = {1,2};
+    Physical Point(9) = {1};
+    """
+
+@testset "GEO Save writes the files Gmsh writes" begin
+    # The texts are the files of `gmsh save.geo -parse_and_exit` (4.15.2).
+    mktempdir() do dir
+        geo = joinpath(dir, "save.geo")
+        write(geo, SAVE_SQUARES * """
+            Mesh 2;
+            Save "r.pos";
+            Print.PostElementary = 0; Print.PostElement = 1; Print.PostSICN = 1;
+            Print.PostSIGE = 1; Print.PostGamma = 1; Print.PostDisto = 1;
+            Mesh.ScalingFactor = 2; Save "q.pos"; Mesh.ScalingFactor = 1;
+            Print.PostElement = 0; Print.PostSICN = 0; Print.PostSIGE = 0;
+            Print.PostGamma = 0; Print.PostDisto = 0; Save "none.pos";
+            Save "r.stl"; Save "r.msh"; Save "r.msh2"; Save "after.msh";
+            version = Mesh.MshFileVersion;
+            Mesh.MshFileVersion = 4.1; Mesh.Binary = 1; Save "b.msh"; Save "b.stl";
+            Mesh.Binary = 0; Mesh.SaveAll = 1; Save "all.stl"; Save "all.msh2";
+            Mesh.SaveAll = 0; Mesh.Format = 27; Save "format.txt"; Mesh.Format = 10;
+            Save "r.geo_unrolled"; Save "r.opt";
+            Save "r.brep"; Save "r.bogus";
+            """)
+        run = Tessella.execute_geo(geo)
+        text(name) = read(joinpath(dir, name), String)
+        # The statistics view holds one record per saved element.
+        @test text("r.pos") == """
+            View "Statistics" {
+            T2(1.e5,30,66560){"Elementary Entity"};
+            SP(0,0,0){1};
+            SL(0,0,0,1,0,0){1,1};
+            SL(1,0,0,1,1,0){2,2};
+            ST(0,0,0,1,0,0,0,1,0){1,1,1};
+            ST(0,1,0,1,0,0,1,1,0){1,1,1};
+            };
+            """
+        # Gmsh prints uninitialized memory for the distortion of a point.
+        @test text("q.pos") == """
+            View "Statistics" {
+            T2(1.e5,30,66560){"Element Number","SICN","SIGE","Gamma","Disto"};
+            SP(0,0,0){1,1,1.79769e+308,0,1};
+            SL(0,0,0,2,0,0){2,2,0,0,1.79769e+308,1.79769e+308,0,0,1,1};
+            SL(2,0,0,2,2,0){3,3,0,0,1.79769e+308,1.79769e+308,0,0,1,1};
+            ST(0,0,0,2,0,0,0,2,0){4,4,4,0.866025,0.866025,0.866025,0.929231,0.929231,0.929231,0.828427,0.828427,0.828427,1,1,1};
+            ST(0,2,0,2,0,0,2,2,0){5,5,5,0.866025,0.866025,0.866025,0.929231,0.929231,0.929231,0.828427,0.828427,0.828427,1,1,1};
+            };
+            """
+        @test filesize(joinpath(dir, "none.pos")) == 0
+        # Physical groups select the elements unless Mesh.SaveAll is set.
+        @test count("facet normal", text("r.stl")) == 2
+        @test count("facet normal", text("all.stl")) == 4
+        @test text("format.txt") == text("r.stl")
+        @test filesize(joinpath(dir, "b.stl")) == 84 + 2 * 50
+        @test startswith(text("r.msh"), "\$MeshFormat\n4.1 0 8\n")
+        @test startswith(text("b.msh"), "\$MeshFormat\n4.1 1 8\n")
+        @test text("r.msh2") == """
+            \$MeshFormat
+            2.2 0 8
+            \$EndMeshFormat
+            \$PhysicalNames
+            1
+            2 7 "left"
+            \$EndPhysicalNames
+            \$Nodes
+            4
+            1 0 0 0
+            2 1 0 0
+            3 1 1 0
+            4 0 1 0
+            \$EndNodes
+            \$Elements
+            5
+            1 15 2 9 1 1
+            2 1 2 3 1 1 2
+            3 1 2 3 2 2 3
+            4 2 2 7 1 1 2 4
+            5 2 2 7 1 4 2 3
+            \$EndElements
+            """
+        # A versioned extension keeps its version for the next plain `.msh`.
+        @test text("after.msh") == text("r.msh2") && run.values["version"] == 2.2
+        @test occursin("\$Nodes\n6\n", text("all.msh2")) && occursin("\$Elements\n17\n", text("all.msh2"))
+        @test occursin("Physical Surface(\"left\") = {1};", text("r.geo_unrolled"))
+        # `.opt` lists the options that differ from their defaults.
+        @test "Print.PostElementary = 0;" in readlines(joinpath(dir, "r.opt"))
+        @test "Mesh.Binary = 0;" ∉ readlines(joinpath(dir, "r.opt"))
+        # Formats without a writer are reported and the script continues.
+        @test run.errors == ["Output format '.brep' is not implemented (BREP geometry output)",
+            "Unknown output file format"]
+        @test !isfile(joinpath(dir, "r.brep"))
+    end
+end
+
+@testset "GEO Save and API.write share one export" begin
+    extensions = (".msh", ".msh2", ".stl", ".vtk", ".unv", ".mesh", ".meshb", ".su2", ".bdf",
+        ".inp", ".neu", ".mail", ".ir3", ".diff", ".off", ".obj", ".ply2", ".dat", ".m",
+        ".wrl", ".key", ".rad", ".x3d", ".pos", ".geo_unrolled")
+    API = Tessella.API
+    for (setting, option) in (("", nothing), ("Mesh.SaveAll = 1;", "Mesh.SaveAll"),
+                              ("Mesh.Binary = 1;", "Mesh.Binary"))
+        mktempdir() do dir
+            geo = joinpath(dir, "both.geo"); mkdir(joinpath(dir, "saved")); mkdir(joinpath(dir, "api"))
+            write(geo, SAVE_SQUARES * "Mesh 2;\n$setting\n" * join(
+                "Save \"saved/x$extension\"; Mesh.MshFileVersion = 4.1;\n" for extension in extensions) *
+                "Mesh.SaveAll = 0; Mesh.Binary = 0;")
+            API.initialize()
+            try
+                API.option("General.Terminal", 0)
+                API.open(geo)
+                option === nothing || API.option(option, 1)
+                for extension in extensions
+                    out = joinpath(dir, "api", "x" * extension); API.write(out)
+                    saved, written = read(joinpath(dir, "saved", "x" * extension), String), read(out, String)
+                    # The INP heading is the path of the file.
+                    extension == ".inp" && (saved = replace(saved, r"^ .*x\.inp$"m => "");
+                                            written = replace(written, r"^ .*x\.inp$"m => ""))
+                    @test saved == written
+                end
+            finally
+                API.finalize()
+            end
+        end
+    end
+end
+
+@testset "GEO Save of a volume mesh to STL writes its surfaces" begin
+    # `write_stl` rejected the tetrahedra; Gmsh writes the surface triangles
+    # of the saved entities, so a volume group alone saves no facet.
+    mktempdir() do dir
+        geo = joinpath(dir, "box.geo")
+        write(geo, """
+            SetFactory("OpenCASCADE"); Box(1) = {0,0,0,1,1,1};
+            Mesh.MeshSizeMax = 1; Mesh 3; Save "box.stl"; Save "none.pos";
+            Physical Volume(4) = {1}; Save "volume.stl";
+            """)
+        run = Tessella.execute_geo(geo)
+        @test isempty(run.errors)
+        faces = sum(size(b.nodes, 2) for b in run.model.meshing.mesh_authority.mesh.blocks if b.msh == 2)
+        @test count("facet normal", read(joinpath(dir, "box.stl"), String)) == faces > 0
+        @test read(joinpath(dir, "volume.stl"), String) ==
+            "solid Created by Gmsh\nendsolid Created by Gmsh\n"
+    end
+end
+
 end # module

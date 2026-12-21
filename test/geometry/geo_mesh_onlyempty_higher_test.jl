@@ -74,7 +74,9 @@ end
     current=API.CURRENT[];cache=API.LAST_MESH[];classification=API.LAST_MESH_CLASS[]
     mktempdir() do directory
         source=joinpath(directory,"actual.geo")
+        # `Save` writes MSH 4.1 by default like Gmsh; `saved_payload` reads 2.2.
         write(source,SQUARE*"""
+        Mesh.MshFileVersion=2.2;
         Mesh 2; Save "first.msh";
         Mesh 2; Save "second.msh";
         RefineMesh; Save "refined.msh";
@@ -138,7 +140,7 @@ end
 @testset "GEO completed Curve authority survives higher and zero phases" begin
     mktempdir() do directory
         path=joinpath(directory,"curve_phase.geo")
-        write(path,SQUARE*"Mesh 1; Save \"curves.msh\"; Mesh 2; Mesh 0; Save \"all.msh\";\n")
+        write(path,SQUARE*"Mesh.MshFileVersion=2.2; Mesh 1; Save \"curves.msh\"; Mesh 2; Mesh 0; Save \"all.msh\";\n")
         execution=GEO.execute_geo(path)
         curves=saved_payload(joinpath(directory,"curves.msh"))
         actual=saved_payload(joinpath(directory,"all.msh"))

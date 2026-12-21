@@ -39,7 +39,7 @@ reports an explicit error instead of an approximation.
 """
 module GeoExec
 # Runtime-selected CAD and meshing calls use inference barriers to bound parser compilation.
-using Printf: Format, format as _printf_format
+using Printf: @sprintf, Format, format as _printf_format
 
 import ..Model
 import ..StepExport
@@ -156,10 +156,8 @@ using ..MeshTypes: nnodes, nsegs, ntris, ntets
 using ..Refine: refine_uniform
 import ..Refine
 using ..Recombine: recombine_triangles
-using ..IO: write_msh
-using ..Elements: read_mixed_msh, write_mixed_msh, MixedMesh, ElementBlock, msh_spec,
-                  SpecialElementBlock, MixedElementBlock, _scaled_mesh_copy,
-                  write_partitioned_topology,
+using ..Elements: read_mixed_msh, MixedMesh, ElementBlock, msh_spec,
+                  SpecialElementBlock, MixedElementBlock,
                   msh_dimension, msh_family, msh_num_nodes
 using ..Model: add_discrete_entity!, DiscreteEntity, _record_append_node!,
                _record_append_element!, _model_fresh_element_tag
@@ -14649,158 +14647,100 @@ function _geo_merge_discrete!(m::GeoModel,mixed::MixedMesh,
     return nothing
 end
 
-# `Save`/`Print` select geometry or mesh output by extension. `.msh` keeps
-# its historical MSH 2.2 output; the versioned aliases `.msh2`/`.msh22` and
-# `.msh4`/`.msh41` select that dialect explicitly, while `.msh1`/`.msh3`/
-# `.msh40` reject (MSH 1.x/3.x never shipped writable support and 4.0 is not
-# a stable public dialect). `.stl` writes ASCII or binary surface facets through
-# `IO.write_stl`. `.x3d` honors the canonical Print.X3d selection options.
-# STEP writes synchronized planar solids before any mesh is requested.
+# Output formats that `Mesh.Format` (`Save`) and `Print.Format` (`Print`) name
+# by number (GmshDefines.h); 10, the default, takes the file name's extension.
+const _GEO_OUTPUT_FORMATS=Dict{Int,String}(1=>".msh",2=>".unv",8=>".geo_unrolled",
+    15=>".opt",16=>".vtk",19=>".wrl",21=>".mail",26=>".pos",27=>".stl",28=>".p3d",
+    30=>".mesh",31=>".bdf",32=>".cgns",33=>".med",34=>".diff",36=>".step",38=>".ir3",
+    39=>".inp",40=>".ply2",41=>".celum",42=>".su2",46=>".x3d",47=>".dat",49=>".neu",
+    50=>".m",51=>".key",53=>".off",55=>".rad",57=>".obj")
+
+# The actual mesh a GEO statement works on, with its classification: the
+# authority behind the running script's carrier, or its recorded parts.
+function _geo_actual_mesh(api,m,context,caller)
+    context.mesh===nothing && return nothing,nothing
+    authority=m.meshing.mesh_authority
+    if authority!==nothing && authority.mesh!==nothing && authority.carrier===context.mesh
+        return authority.mesh,api._higher_classification_from_data(authority.mesh,caller)
+    end
+    isempty(context.mesh_parts) && !(context.mesh isa MixedMesh &&
+        context.mesh.entity_data!==nothing) && return context.mesh,nothing
+    _,actual,class=api._higher_frontend_input(m,context.mesh,context.mesh_parts,
+        context.mesh_part_rows,context.mesh_node_owner,caller;
+        initial_max_node_tag=context.mesh_node_max,
+        initial_max_element_tag=context.mesh_element_max)
+    return actual,class
+end
+
+# `Save`/`Print` run `CreateOutputFile` on the running script's model, mesh
+# and options. The file itself comes from `API._model_export_file`, the
+# writer of `API.write`, so physical groups, `Mesh.SaveAll`, `Mesh.Binary`,
+# `Mesh.ScalingFactor` and every format behave the same on both routes.
 function _geo_exec_save!(m::GeoModel,path::AbstractString,
                          context::_GeoNumericContext,caller::AbstractString;
                          kind::String="Save")
+    api=getfield(parentmodule(@__MODULE__),:API)
     file=_geo_fix_relative_path(context.file_name,path)
-    extension=lowercase(splitext(file)[2])
-    if extension in StepExport.EXTENSIONS
-        _geo_sync_physical_view_if_changed!(m,context)
-        return Base.inferencebarrier(StepExport.write_step)(file,m)
-    end
-    extension in (".msh1",".msh3",".msh40") && throw(ArgumentError(
-        "$caller: unsupported MSH extension `$extension` (supported aliases: " *
-        ".msh, .msh2/.msh22 for MSH 2.2, .msh4/.msh41 for MSH 4.1)"))
-    version=if extension in (".msh",".msh2",".msh22")
-        2.2
-    elseif extension in (".msh4",".msh41")
-        4.1
-    else
-        -1.0
-    end
-    mesh_io=getfield(parentmodule(@__MODULE__),:IO)
-    if !(version>0 || extension in (".stl",".pos",".vtk",".x3d") ||
-            extension in mesh_io._HDF_MESH_EXTENSIONS)
+    format=_geo_signed_gmsh_int_value(something(_geo_option_number(context,
+        kind=="Print" ? "Print" : "Mesh",0,"Format"),10.0),caller)
+    extension=format==10 ? lowercase(splitext(file)[2]) : get(_GEO_OUTPUT_FORMATS,format,"")
+    api._model_export_reject_msh(extension,caller)
+    if !api._model_export_known(extension)
         # `CreateOutputFile` reports an unrecognized extension as a
         # `Msg::Error` and the stream continues.
-        _geo_msg_error!(context,"Unknown output file format")
+        cli=getfield(parentmodule(@__MODULE__),:CLI)
+        missing_writer=get(cli._UNIMPLEMENTED_EXTENSIONS,extension,nothing)
+        _geo_msg_error!(context,missing_writer===nothing ? "Unknown output file format" :
+            "Output format '$extension' is not implemented ($missing_writer)")
         return nothing
     end
     # `CreateOutputFile` writes the synced model — materialize the physical
     # view (and pending unknown-member warnings) first, when internals changed.
     _geo_sync_physical_view_if_changed!(m,context)
-    mesh=context.mesh
-    authority=m.meshing.mesh_authority
-    if authority!==nothing && authority.mesh!==nothing && authority.carrier===mesh
-        mesh=authority.mesh
+    # A versioned extension (`.msh2`, `.msh4`, …) stores `Mesh.MshFileVersion`,
+    # so it also selects the version of a later plain `.msh`.
+    version=format==10 ? get(api._MSH_EXTENSION_VERSIONS,extension,nothing) : nothing
+    version===nothing || _geo_store_option_number!(context,"Mesh",0,"MshFileVersion",
+        version,caller)
+    options=Dict{String,Float64}()
+    for key in keys(api._MODEL_EXPORT_OPTIONS)
+        family,member=split(key,'.';limit=2)
+        value=_geo_option_number(context,String(family),0,String(member))
+        value===nothing || (options[key]=value)
     end
-    if mesh===nothing
-        # `CreateOutputFile` writes whatever the (possibly empty) mesh is.
-        mesh=Mesh(zeros(3,0))
-    end
-    # `Mesh.ScalingFactor` scales serialized vertex coordinates at every
-    # upstream writer — apply once here for the whole in-file write path.
-    sf=Float64(something(
-        _geo_option_number(context,"Mesh",0,"ScalingFactor"),1.0))
-    sf!=1.0 && (mesh=_scaled_mesh_copy(mesh,sf))
-    if extension in mesh_io._HDF_MESH_EXTENSIONS
-        mesh_io._write_hdf_mesh(file,mesh)
-        return nothing
-    end
-    if extension==".stl"
-        io_mod=getfield(parentmodule(@__MODULE__),:IO)
-        binary=!iszero(something(_geo_option_number(context,"Mesh",0,"Binary"),0.0))
-        io_mod.write_stl(file,mesh;binary)
-        return nothing
-    end
-    if extension==".vtk"
-        io_mod=getfield(parentmodule(@__MODULE__),:IO)
-        io_mod.write_vtk(file,mesh)
-        return nothing
-    end
-    if extension==".x3d"
-        io_mod=getfield(parentmodule(@__MODULE__),:IO)
-        surfaces=!iszero(something(_geo_option_number(context,"Print",0,"X3dSurfaces"),1.0))
-        edges=!iszero(something(_geo_option_number(context,"Print",0,"X3dEdges"),0.0))
-        vertices=!iszero(something(_geo_option_number(context,"Print",0,"X3dVertices"),0.0))
-        io_mod.write_x3d(file,mesh;surfaces,edges,vertices)
-        return nothing
-    end
-    if extension==".pos"
-        # `CreateOutputFile` serializes the built-in mesh-statistics view
-        # (the only `.pos` payload a mesh-only model carries).
-        post=getfield(parentmodule(@__MODULE__),:Post)
-        post.write_pos(file,[post.PosView("Statistics";
-            time=Float64[0.0])])
-        return nothing
-    end
-    # `.msh` keeps MSH 2.2 for backward compatibility, but an explicit
-    # `Mesh.MshFileVersion` wins; partition and ghost metadata cannot be
-    # encoded before MSH 4.1, so a partitioned mesh always upgrades rather
-    # than silently dropping or rejecting its own metadata.
-    version==2.2 && haskey(context.option_numbers,("Mesh",0,"MshFileVersion")) &&
-        (version=Float64(_geo_option_number(context,"Mesh",0,"MshFileVersion")))
-    version<4.1 && mesh isa MixedMesh && mesh.partition_data!==nothing &&
-        (version=4.1)
-    # `Mesh.PartitionTopologyFile` emits `<name>_topology.pro` beside the
-    # MSH output for a partitioned mesh (CreateFile.cpp FORMAT_MSH hook).
-    topology=mesh isa MixedMesh && mesh.partition_data!==nothing &&
-        Int(mesh.partition_data.num_partitions)>0 &&
-        !iszero(something(
-            _geo_option_number(context,"Mesh",0,"PartitionTopologyFile"),0.0))
-    emit_topology=()->begin
-        topology && write_partitioned_topology(
-            joinpath(dirname(file),
-                splitext(basename(file))[1]*"_topology.pro"),mesh)
-        return nothing
-    end
-    if mesh isa MixedMesh && mesh.entity_data!==nothing
-        # The actual product already owns its Point cells and public labels.
-        # Serialize it directly instead of appending a second Point block or
-        # replacing its node/element identity tables with dense proxy labels.
-        write_mixed_msh(file,mesh;version)
-        emit_topology()
-        return nothing
-    end
-    # Upstream serializes an `MPoint` element per model vertex — the dim-0
-    # owners the merge recorded carry them, emitted in vertex-tag order.
-    point_elements=Tuple{Int,Int,Int}[]
-    owner=context.mesh_node_owner
-    dim0=sort!([(tag,node) for (node,(dim,tag)) in owner if dim==0])
-    for (tag,node) in dim0
-        physical=_model_projection_legacy_tag(
-            _model_projection_physical_tags(m,0,tag))
-        push!(point_elements,(node,Int(physical),tag))
-    end
-    if mesh isa MixedMesh
-        # `write_msh` is simplex-only — the recombined product serializes
-        # through `write_mixed_msh`, keeping each entity's blocks and its
-        # elementary tags. MPoint cells join as a trailing point block.
-        blocks=Vector{MixedElementBlock}(mesh.blocks)
-        elementary=mesh.elementary_entities===nothing ? nothing :
-            Vector{Int32}[copy(entities) for entities in
-                          mesh.elementary_entities]
-        if !isempty(point_elements)
-            npoints=length(point_elements)
-            pnodes=Matrix{Int32}(undef,1,npoints)
-            ptags=Vector{Int32}(undef,npoints)
-            pent=Vector{Int32}(undef,npoints)
-            for (i,(node,physical,etag)) in enumerate(point_elements)
-                pnodes[1,i]=Int32(node)
-                ptags[i]=Int32(physical)
-                pent[i]=Int32(etag)
-            end
-            push!(blocks,ElementBlock(15,pnodes,ptags))
-            elementary!==nothing && push!(elementary,pent)
-        end
-        out=MixedMesh(mesh.coords,blocks;
-                      physical_names=m.physical_names,
-                      elementary_entities=elementary)
-        write_mixed_msh(file,out;version)
-        emit_topology()
-    else
-        write_msh(file,mesh;version,physical_names=m.physical_names,
-                  point_elements=point_elements)
-        emit_topology()
-    end
+    actual,class=_geo_actual_mesh(api,m,context,caller)
+    state=api._ModelExportState(m,actual,class,options,
+        isempty(m.name) ? splitext(basename(context.file_name))[1] : m.name,
+        ()->(;fields=context.fields===nothing ? Dict{Int,GeoFieldSpec}() : context.fields,
+            background=something(context.background_field,0)),
+        ()->_geo_changed_option_lines(context))
+    api._model_export_file(file,state,caller;extension)
     return nothing
+end
+
+# The statements `PrintOptions(…, diff)` writes for `Save "x.opt"`: every
+# stored option that differs from its compiled-in default. Tessella stores no
+# window, graphics or build information, so those lines do not appear.
+function _geo_changed_option_lines(context::_GeoNumericContext)
+    prefix(family,index)=family=="View" ? "View[$index]." : family*"."
+    lines=Tuple{Int,Int,Int,String,String}[]
+    order=Dict(family=>i for (i,family) in enumerate(
+        ("General","Geometry","Mesh","Solver","PostProcessing","View","Print")))
+    add(family,index,kind,member,text)=haskey(order,family) &&
+        push!(lines,(order[family],index,kind,member,prefix(family,index)*text))
+    for ((family,index,member),value) in context.option_strings
+        default=get(get(_GEO_STRING_OPTION_TABLE,family,Dict{String,String}()),member,nothing)
+        value==default || add(family,index,1,member,"$member = \"$value\";")
+    end
+    for ((family,index,member),value) in context.option_numbers
+        default=get(get(_GEO_NUMBER_OPTION_TABLE,family,Dict{String,Float64}()),member,nothing)
+        (default===nothing || value==default) ||
+            add(family,index,2,member,"$member = $(@sprintf("%.16g",value));")
+    end
+    for ((family,index,member),(r,g,b,_)) in context.option_colors
+        add(family,index,3,member,"Color.$member = {$r,$g,$b};")
+    end
+    return String[last(line) for line in sort!(lines)]
 end
 
 # Upstream `SystemCallExe` drops the command's result (`CreateProcessW` on

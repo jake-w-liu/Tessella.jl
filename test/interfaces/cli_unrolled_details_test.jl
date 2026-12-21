@@ -211,3 +211,42 @@ end
         @test !occursin(r"\nVolume\(",text)
     end
 end
+
+@testset "CLI -0 writes size fields" begin
+    # Gmsh also lists the options left at their default. Without the field
+    # definitions the script read back with another mesh size.
+    dir=mktempdir()
+    geo=joinpath(dir,"fields.geo")
+    write(geo,"""
+        lc = 0.03;
+        Point(1) = {0,0,0,0.5}; Point(2) = {1,0,0,0.5}; Line(1) = {1,2};
+        Field[1] = Distance; Field[1].CurvesList = {1};
+        Field[2] = Threshold; Field[2].InField = 1; Field[2].SizeMin = lc/3; Field[2].SizeMax = 0.1;
+        Field[4] = MathEval; Field[4].F = Sprintf("0.1 + F%g", 2);
+        Background Field = 2;
+        """)
+    out=joinpath(dir,"fields.geo_unrolled")
+    Tessella.CLI.main([geo,"-0","-o",out])
+    @test endswith(read(out,String),"""
+        Line(1) = {1, 2};
+        Field[1] = Distance;
+        Field[1].CurvesList = {1};
+        Field[2] = Threshold;
+        Field[2].InField = 1;
+        Field[2].SizeMax = 0.1;
+        Field[2].SizeMin = 0.01;
+        Field[4] = MathEval;
+        Field[4].F = "0.1 + F2";
+        Background Field = 2;
+        """)
+    # The script the session writes and the one that is read back agree.
+    session=joinpath(dir,"session.geo_unrolled")
+    Tessella.CLI.main([geo,"-0","-format","geo_unrolled","-o",session])
+    @test read(session,String)==read(out,String)
+    again=joinpath(dir,"again.geo_unrolled")
+    copied=joinpath(dir,"copy.geo");cp(out,copied)
+    Tessella.CLI.main([copied,"-0","-o",again])
+    @test read(again,String)==read(out,String)
+    @test Tessella.execute_geo(copied;mesh_dim=1).mesh.coords ==
+        Tessella.execute_geo(geo;mesh_dim=1).mesh.coords
+end

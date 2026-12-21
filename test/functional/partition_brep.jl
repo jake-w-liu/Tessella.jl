@@ -399,6 +399,8 @@ end
         A.mesh.add_elements_by_type(11,4,[501,502,503],
             [11,12,13,16, 11,12,16,15, 11,14,15,16])
         A.mesh.generate(3);A.option("Mesh.PartitionCreateTopology",1)
+        # The file keeps the surface parameters only with Mesh.SaveParametric.
+        A.OPTIONS["Mesh.SaveParametric"]=1.0
         path=joinpath(mktempdir(),"prism.msh");A.write(path)
         lines=readlines(path)
         append!(lines,["\$Periodic","1","2 32 31","16",
