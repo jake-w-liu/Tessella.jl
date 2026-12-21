@@ -259,3 +259,40 @@ end
         A.finalize()
     end
 end
+
+@testset "occ.get_matrix_of_inertia — a line piece far along its parametrization" begin
+    # OpenCASCADE keeps a split line's parent parametrization: Gmsh 4.15.2
+    # writes the piece (1e-3,0,0)-(0,0,0) of the line from (1e6,0,0) to the
+    # origin as LINE (1e6,0,0)+t(-1,0,0) over t∈[999999.999, 1e6] and reads
+    # it back with I_yy = I_zz = 8.33334e-11 = L³/12. The tensor expanded
+    # about the line's own origin cancelled terms of order L·t² and measured
+    # -31.9 there. (Tessella's own fragment re-parametrizes the piece over
+    # [0, L]; its inertia is checked as well.)
+    occ=_occ_setup()
+    try
+        A.option("General.Terminal",0)
+        occ.import_shapes(joinpath(@__DIR__,"..","fixtures","occ_brep_line_far_parameter.brep"))
+        occ.synchronize()
+        c=only(t for (_,t) in A.model.get_entities(1))
+        @test A.model.get_parametrization_bounds(1,c)==([999999.999],[1e6])
+        L=occ.get_mass(1,c)
+        I=occ.get_matrix_of_inertia(1,c)
+        @test I[5]≈L^3/12 rtol=1e-6
+        @test I[9]≈L^3/12 rtol=1e-6
+        @test abs(I[1])<=1e-20
+        @test maximum(abs,I[[2,3,4,6,7,8]])<=1e-20
+        A.model.add("fragment")
+        p1=occ.add_point(1e6,0,0); p2=occ.add_point(0,0,0); l=occ.add_line(p1,p2)
+        occ.fragment([(1,l)],[(0,occ.add_point(1e-3,0,0))])
+        occ.synchronize()
+        short=only(t for (_,t) in A.model.get_entities(1) if occ.get_mass(1,t)<1)
+        L=occ.get_mass(1,short)
+        @test L≈1e-3 rtol=1e-6
+        I=occ.get_matrix_of_inertia(1,short)
+        @test I[5]≈L^3/12 rtol=1e-9
+        @test I[9]≈L^3/12 rtol=1e-9
+        @test abs(I[1])<=1e-24
+    finally
+        A.finalize()
+    end
+end

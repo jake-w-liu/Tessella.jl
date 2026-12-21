@@ -2075,12 +2075,18 @@ function _model_occ_curve_moment2(kernel,id)
     m=zeros(3,3)
     _,centroid=_model_occ_curve_measure(kernel,id)
     if rec.occ===:line
-        o=_occ3_sub(rec.origin,centroid);d=rec.dir
-        md=_occ_modulus(d)
-        lo,hi=minmax(rec.t0,rec.t1)
-        a=md*(hi-lo); b=md*(hi*hi-lo*lo)/2; c=md*(hi*hi*hi-lo*lo*lo)/3
+        # About the parameter midpoint tm the odd moment vanishes:
+        # ∫(e+(t−tm)d)⊗(e+(t−tm)d)|d|dt = |d|L·e⊗e + |d|L³/12·d⊗d, with
+        # e = origin + tm·d − centroid (rounding only). Expanded about the
+        # line's own origin the terms grow like |d|L·t²: a BREP piece of a
+        # long line keeps its parent's t∈[999999.999,1e6] and measured −31.9
+        # for L³/12 = 8.3e-11 (Gmsh 4.15.2 8.33334e-11).
+        d=rec.dir; md=_occ_modulus(d)
+        lo,hi=minmax(rec.t0,rec.t1); L=hi-lo; tm=(lo+hi)/2
+        e=_occ3_sub(_occ3_add(rec.origin,_occ3_scale(d,tm)),centroid)
+        a=md*L; c=md*L*L*L/12
         for i in 1:3,j in 1:3
-            m[i,j]=a*o[i]*o[j]+b*(o[i]*d[j]+d[i]*o[j])+c*d[i]*d[j]
+            m[i,j]=a*e[i]*e[j]+c*d[i]*d[j]
         end
         return m
     elseif rec.occ===:circle
