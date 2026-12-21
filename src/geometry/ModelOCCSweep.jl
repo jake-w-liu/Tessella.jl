@@ -181,11 +181,13 @@ end
 # increasing), the swept edge at u = 1, the
 # translated copy reversed, the swept edge at u = 0 reversed; a closed edge
 # uses its one swept edge on both sides. The wall's outward direction is the
-# traversal tangent times the profile normal; the record's `reversed` flag
-# and the shell use carry the flip, as the loft's tensor laterals do.
+# traversal tangent times the profile normal (the material on the
+# traversal's left; `material_right` for a hole wire wound like the outer
+# one); the record's `reversed` flag and the shell use carry the flip, as the
+# loft's tensor laterals do.
 function _model_occ_extrude_curved_lateral!(sw::_ModelOCCSweep,kernel,edge_id,
-                                            la,lb,top,traversal_rev,hole,
-                                            outer_normal,caller)
+                                            la,lb,top,traversal_rev,
+                                            material_right,outer_normal,caller)
     g=kernel.shapes[edge_id].geometry.geometry
     nc,um=_loft_edge_nc(g,false,caller)
     nu=length(nc.controls)
@@ -217,9 +219,10 @@ function _model_occ_extrude_curved_lateral!(sw::_ModelOCCSweep,kernel,edge_id,
         haskey(vuv,tag_of(vid)) || (vuv[tag_of(vid)]=uv)
     end
     _,du,dv=_occ_surface_d1((patch=patch,),0.5,0.5)
-    # traversal tangent at the middle; hole walls face into the hole
+    # traversal tangent at the middle, turned where the material lies on
+    # the traversal's right
     tangent=traversal_rev ? (.-du) : du
-    hole && (tangent=(.-tangent))
+    material_right && (tangent=(.-tangent))
     wall=_occ_cross(tangent,outer_normal)
     reversed=_dot3(_occ_cross(du,dv),wall)<0
     uses=Tuple{UInt64,Bool}[(edge_id,false),(lb,false),(top,true),(la,true)]
@@ -435,7 +438,17 @@ function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,caller)
     cap_uses=Vector{Tuple{UInt64,Bool}}[]
     for (windex,wire_id) in enumerate(source.children)
         wire=kernel.shapes[wire_id]
-        hole=windex>1
+        # The material lies left of the outer wire's traversal about its
+        # normal, and left of a hole wire's when the hole winds against it
+        # (OpenCASCADE's orientation, which occ.cut leaves); a hole wound
+        # like the outer wire (add_plane_surface stores them so) has it on
+        # the right. Every hole was taken for the latter, which turned the
+        # walls of a cut face's hole into the material (a 4x4 square less a
+        # 2x2 hole swept by 1 measured 17.33, Gmsh 4.15.2: 12).
+        material_right=windex>1 && _dot3(_model_occ_wire_axis(
+            _model_occ_wire_samples(shape_of,wire.geometry.uses,caller),
+            "$caller: face boundary has no consistent normal"),
+            outer_normal)>0
         cap_wire=Tuple{UInt64,Bool}[]
         for (edge_id,rev) in wire.geometry.uses
             a_id,b_id=kernel.shapes[edge_id].children
@@ -460,16 +473,17 @@ function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,caller)
             end
             if kernel.shapes[edge_id].geometry.kind!==:line
                 lface_id,lface_tag,lrev=_model_occ_extrude_curved_lateral!(
-                    sw,kernel,edge_id,la,lb,top,rev,hole,outer_normal,caller)
+                    sw,kernel,edge_id,la,lb,top,rev,material_right,
+                    outer_normal,caller)
                 push!(laterals,(lface_id,lface_tag))
                 curved_rev[lface_id]=lrev
                 continue
             end
-            # The quad traversal is built on the wire's traversal flag;
-            # hole walls traverse opposite so their Newell lands on the
-            # cavity's outward (into-material) side directly — `axis`
-            # carries the effective normal for every solid consumer.
-            f=hole ? !rev : rev
+            # The quad traversal is built on the wire's traversal flag,
+            # opposite where the material lies on its right, so its Newell
+            # lands on the wall's outward side directly — `axis` carries the
+            # effective normal for every solid consumer.
+            f=material_right ? !rev : rev
             luses=f ? Tuple{UInt64,Bool}[(edge_id,true),(la,false),
                                          (top,false),(lb,true)] :
                       Tuple{UInt64,Bool}[(edge_id,false),(lb,false),

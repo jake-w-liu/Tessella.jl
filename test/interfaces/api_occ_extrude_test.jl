@@ -452,3 +452,30 @@ end
         end
     end
 end
+
+@testset "A face whose hole wire winds against its outer wire extrudes its true volume" begin
+    # occ.cut leaves the hole wire wound against the outer one, as OpenCASCADE
+    # orients holes; the prism took every hole wire to wind like the outer
+    # one (as add_plane_surface stores them) and turned the hole walls into
+    # the material: a 4x4 square less a 2x2 hole swept by 1 measured 17.33
+    # with its centroid at y=2.077. Gmsh 4.15.2 volumes and centroids.
+    for (tool,dz,volume,centroid) in (
+            (o->o.add_rectangle(1,1,0,2,2),1,12.0,[2.0,2.0,0.5]),
+            (o->o.add_rectangle(1,1,0,2,2),-1,12.0,[2.0,2.0,-0.5]),
+            (o->o.add_disk(2,2,0,1,1),1,16-π,[2.0,2.0,0.5]),
+            (o->o.add_disk(2,2,0,1,1),-1,16-π,[2.0,2.0,-0.5]),
+            (o->o.add_rectangle(0.5,1,0,1,2),1,14.0,[30/14,2.0,0.5]))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            res,_=occ.cut([(2,occ.add_rectangle(0,0,0,4,4))],[(2,tool(occ))])
+            out=occ.extrude([(2,only(res)[2])],0,0,dz)
+            occ.synchronize()
+            @test occ.get_mass(3,out[2][2])≈volume rtol=1e-12
+            @test collect(occ.get_center_of_mass(3,out[2][2]))≈centroid atol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+end
