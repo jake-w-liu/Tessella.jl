@@ -204,13 +204,13 @@ end
             @test_throws ArgumentError Tessella.IO.read_stl(path;max_file_bytes=length(bytes)-1)
             A.open(path)
             @test sum(length,A.mesh.get_elements(2)[2])==2
-            # An unmeshed face may have an empty solid. The whole file
-            # must still contain at least one facet.
+            # An unmeshed face may have an empty solid. A file of empty
+            # solids is an empty mesh, as Gmsh 4.15.2 reads it.
             empty_solid=zeros(UInt8,84)
             write(path,vcat(empty_solid,bytes,empty_solid))
             @test size(Tessella.IO.read_stl(path;max_facets=2).tris,2)==2
             write(path,empty_solid)
-            @test_throws ArgumentError Tessella.IO.read_stl(path)
+            @test size(Tessella.IO.read_stl(path).coords)==(3,0)
             # Truncated second header, truncated payload, and extra bytes.
             for bad in (bytes[1:134+83],bytes[1:end-1],vcat(bytes,0x00))
                 write(path,bad)
