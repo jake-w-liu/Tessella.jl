@@ -44,7 +44,7 @@ using Printf: @sprintf, Format, format as _printf_format
 import ..Model
 import ..StepExport
 import ..Elements
-using ..Elements: NodeParameter, NodeParameterColumn
+using ..Elements: MixedEntityData, NodeParameter, NodeParameterColumn
 
 using ..Model: GeoModel, add_point!, set_point_mesh_size!
 using ..Model: add_line!, add_curve_loop!, add_plane_surface!
@@ -162,7 +162,6 @@ using ..Elements: read_mixed_msh, MixedMesh, ElementBlock, msh_spec,
 using ..Model: add_discrete_entity!, DiscreteEntity, _record_append_node!,
                _record_append_element!, _model_fresh_element_tag
 using ..MeshTypes: validate
-using ..Optimize: _laplacian_smooth_tri_cache
 using ..Mesh3D: adapt_mesh
 using ..IO: _geo_gmsh_number
 using ..Transform: _affine_coordinate, _periodic_affine_3x4
@@ -11371,8 +11370,76 @@ function _geo_mesh_actual_higher(m,dim,context,caller)
     if dim==1 && order==1
         plan=_geo_dim01_generation_carrier!(plan,previous,caller)
     end
-    return _geo_publish_actual_plan!(m,context,plan,caller;
-        homology=true,carrier=plan.model.meshing.mesh_authority.carrier)
+    # `GenerateMesh` subdivides by the mesh status, the highest dimension that
+    # holds elements: a surface mesh into quadrangles (1), a volume mesh into
+    # hexahedra (2), either one at its barycenters (3). Homology and the
+    # element order follow on the subdivided mesh.
+    split=_geo_subdivision_algorithm(context,caller)
+    status=maximum((msh_dimension(block.msh) for block in plan.mesh.blocks if
+        block isa ElementBlock && !isempty(block.nodes));init=0)
+    subdivide=(split==1 && status==2) || (split==2 && status==3) || (split==3 && status>=2)
+    published=_geo_publish_actual_plan!(m,context,plan,caller;
+        homology=!subdivide,carrier=plan.model.meshing.mesh_authority.carrier)
+    subdivide || return published
+    split==3 && order>1 && _geo_operate_actual_mesh!(m,context,:order,caller;element_order=1)
+    _geo_subdivide_actual_mesh!(m,context,split,caller;homology=true)
+    order>1 && _geo_operate_actual_mesh!(m,context,:order,caller;element_order=order)
+    return context.mesh,context.mesh_node_owner
+end
+
+# `Mesh.SubdivisionAlgorithm`: 1 all quadrangles, 2 all hexahedra, 3
+# barycentric, 0 (and any other value) none.
+function _geo_subdivision_algorithm(context,caller)
+    value=_geo_signed_gmsh_int_value(something(
+        _geo_option_number(context,"Mesh",0,"SubdivisionAlgorithm"),0.0),caller)
+    return value in 1:3 ? Int(value) : 0
+end
+
+# One subdivision pass over the actual mesh, `RefineMesh(linear, quads,
+# hexahedra)` or `BarycentricRefineMesh`, with the detached operations of
+# `API.mesh.refine`. The result has no separate geometry carrier.
+function _geo_subdivide_actual_mesh!(m,context,split::Int,caller;homology=false)
+    api=getfield(parentmodule(@__MODULE__),:API)
+    source,actual,class=api._higher_frontend_input(_geo_mesh_working_model(m,context),
+        context.mesh,context.mesh_parts,context.mesh_part_rows,context.mesh_node_owner,caller;
+        initial_max_node_tag=context.mesh_node_max,
+        initial_max_element_tag=context.mesh_element_max)
+    actual===nothing && return nothing
+    renumber=!iszero(something(_geo_option_number(context,"Mesh",0,"Renumber"),1.0))
+    save_all=!iszero(something(_geo_option_number(context,"Mesh",0,"SaveAll"),0.0))
+    plan=if split==3
+        api._barycentric_refine_check(actual,caller)
+        refined=Elements.barycentric_refine(actual)
+        refined===actual && return nothing
+        _geo_bound_mesh_plan(api,source,refined,context,caller)
+    else
+        result=api._mixed_refine_detached(source,actual,class,typemax(Int32),typemax(Int32);
+            node_max=UInt64(context.mesh_node_max),element_max=UInt64(context.mesh_element_max),
+            renumber,save_all,split,linear_nodes=!iszero(something(
+                _geo_option_number(context,"Mesh",0,"SecondOrderLinear"),0.0)))
+        result.plan===nothing && error("$caller: actual refinement lost entity metadata")
+        api._higher_rebind_plan_authority!(result.plan,source.meshing.mesh_authority)
+    end
+    _geo_publish_actual_plan!(m,context,plan,caller;homology,carrier=plan.mesh)
+    context.native_element_lookup_receipt=nothing
+    if split==3 && renumber
+        _geo_operate_actual_mesh!(m,context,:geo_renumber_nodes,caller)
+        _geo_operate_actual_mesh!(m,context,:geo_renumber_elements,caller)
+    end
+    return nothing
+end
+
+# A plan that publishes `mesh`, which carries its own complete entity
+# metadata, as the actual mesh of `model`.
+function _geo_bound_mesh_plan(api,model,mesh,context,caller)
+    data=mesh.entity_data;previous=model.meshing.mesh_authority
+    model.meshing.mesh_authority=Model._model_mesh_authority(mesh,previous.done;caller)
+    api._dim01_reconcile_records!(model,model_entities(model),mesh,
+        Dict(tag=>tag for tag in data.external_node_tags))
+    return (;model,mesh,class=api._higher_classification_from_data(mesh,caller),
+        max_node_tag=maximum(data.external_node_tags;init=UInt64(context.mesh_node_max)),
+        max_element_tag=maximum((maximum(tags;init=UInt64(0)) for tags in
+            data.external_element_tags);init=UInt64(context.mesh_element_max)))
 end
 
 function _geo_actual_product_parts(authority,caller)
@@ -13282,29 +13349,52 @@ function _geo_mesh_coordinate_source(m,context)
     return context.mesh,context.mesh_node_owner,context.mesh_node_parametric
 end
 
-function _geo_coordinate_mesh(mesh,coordinates)
+function _geo_coordinate_mesh(mesh,coordinates;parameters=nothing)
     if mesh isa Mesh
         return Mesh(coordinates;segs=mesh.segs,tris=mesh.tris,tets=mesh.tets,
             seg_tag=mesh.seg_tag,tri_tag=mesh.tri_tag,tet_tag=mesh.tet_tag)
     end
+    data=mesh.entity_data
+    parameters===nothing || data===nothing || (data=MixedEntityData(data.entities;
+        node_entities=data.node_entities,node_parametric=parameters,
+        external_node_tags=data.external_node_tags,block_entities=data.block_entities,
+        external_element_tags=data.external_element_tags,
+        _native_mesh_tags=data.native_mesh_tags))
     return MixedMesh(coordinates,mesh.blocks;physical_names=mesh.physical_names,
-        entity_data=mesh.entity_data,elementary_entities=mesh.elementary_entities,
+        entity_data=data,elementary_entities=mesh.elementary_entities,
         periodic_links=mesh.periodic_links,ancillary_sections=mesh.ancillary_sections,
         data_sections=mesh.data_sections,partition_data=mesh.partition_data)
 end
 
-function _geo_publish_mesh_coordinates!(m,context,coordinates,caller)
+# Publishes new node coordinates of the actual mesh to every holder of them:
+# the authority and its products, the entity parts, the discrete records and
+# the geometry carrier. `moved` gives the new parameters of nodes that slid in
+# their entity's parameter space, by row of the actual mesh.
+function _geo_publish_mesh_coordinates!(m,context,coordinates,caller;
+                                        moved=Dict{Int,NodeParameter}())
     source,_,parameters=_geo_mesh_coordinate_source(m,context)
+    if !isempty(moved)
+        parameters=copy(parameters)
+        for (row,value) in moved;parameters[row]=value;end
+    end
     size(coordinates)==size(source.coords) && all(isfinite,coordinates) ||
         throw(ArgumentError("$caller: coordinates must be finite and align with actual nodes"))
     _geo_check_part_rows(context,source)
-    mesh=_geo_coordinate_mesh(source,coordinates)
+    stored=if isempty(moved) || !(source isa MixedMesh) || source.entity_data===nothing
+        nothing
+    else
+        values=copy(source.entity_data.node_parametric)
+        for (row,value) in moved;values[row]=value;end
+        values
+    end
+    mesh=_geo_coordinate_mesh(source,coordinates;parameters=stored)
     previous=m.meshing.mesh_authority
     bound=previous!==nothing && previous.mesh!==nothing && previous.carrier===context.mesh
     carrier=bound && context.mesh!==source ?
         _geo_coordinate_mesh(context.mesh,coordinates[:,previous.carrier_rows]) : mesh
     parts=Matrix{Float64}[coordinates[:,rows] for rows in context.mesh_part_rows]
     record_updates=Tuple{DiscreteEntity,Matrix{Float64}}[]
+    record_parameters=Tuple{DiscreteEntity,Int,NodeParameter}[]
     authority=nothing
     if bound
         authority=Model._model_mesh_authority(mesh,previous.done;caller,
@@ -13322,12 +13412,15 @@ function _geo_publish_mesh_coordinates!(m,context,coordinates,caller)
         constructors=Dict{Tuple{Int,Int32},MixedMesh}()
         for (owner,ctor) in previous.surface_constructor_inputs
             updated=copy(ctor.coords);ok=true
+            slid=copy(ctor.entity_data.node_parametric)
             for (column,tag) in enumerate(ctor.entity_data.external_node_tags)
                 row=get(positions,tag,0)
                 row==0 && (ok=false;break)
                 updated[:,column]=coordinates[:,row]
+                haskey(moved,row) && (slid[column]=moved[row])
             end
-            constructors[owner]= ok ? _geo_coordinate_mesh(ctor,updated) : ctor
+            constructors[owner]= ok ? _geo_coordinate_mesh(ctor,updated;
+                parameters=isempty(moved) ? nothing : slid) : ctor
         end
         authority=Model._ModelMeshAuthority(authority.mesh,authority.products,
             authority.done,authority.private_rank,inputs,carrier,authority.carrier_rows,
@@ -13338,6 +13431,7 @@ function _geo_publish_mesh_coordinates!(m,context,coordinates,caller)
                 row=get(positions,UInt64(tag),0)
                 row==0 && continue
                 updated[:,column]=coordinates[:,row];changed=true
+                haskey(moved,row) && push!(record_parameters,(record,column,moved[row]))
             end
             changed && push!(record_updates,(record,updated))
         end
@@ -13351,6 +13445,12 @@ function _geo_publish_mesh_coordinates!(m,context,coordinates,caller)
     end
     for (record,updated) in record_updates
         record.node_coords=updated
+    end
+    for (record,column,value) in record_parameters
+        haskey(record.node_native_params,record.node_tags[column]) &&
+            (record.node_native_params[record.node_tags[column]]=value)
+        size(record.node_params)==(length(value),length(record.node_tags)) &&
+            (record.node_params[:,column]=value)
     end
     bound && (m.meshing.mesh_authority=authority)
     context.mesh=carrier
@@ -13442,6 +13542,137 @@ function _geo_optimize_regions!(m,context,method,caller)
     return nothing
 end
 
+# Curves that bound `surface` from both sides (`GEdge::isSeam`): the parameter
+# domain of a cylinder or a sphere is cut open along them.
+function _geo_seam_curves(m,surface)
+    seen=Set{Int}();seams=Set{Int}()
+    for loop in get(m.surfaces,surface,()),curve in get(m.loops,abs(loop),())
+        tag=abs(curve)
+        push!(tag in seen ? seams : seen,tag)
+    end
+    return seams
+end
+
+# Every (u,v) a node on the boundary of `surface` has there
+# (`getAllParameters`): one, or one per side of a seam.
+function _geo_surface_images(m,surface,seams,owner,parameter,point;old_ruled_surface)
+    images=NodeParameter[]
+    dimension,tag=owner[1],Int(owner[2])
+    add(curve,t)=for which in (0,1)
+        value=model_reparametrize_on_surface(m,1,curve,Float64[t],surface,which;old_ruled_surface)
+        length(value)==2 && all(isfinite,value) && push!(images,NodeParameter(value))
+    end
+    try
+        if dimension==1 && tag in seams && parameter!==nothing
+            add(tag,parameter[1])
+        elseif dimension==0
+            for curve in seams
+                ends=get(m.curves,curve,(0,0));low,high=model_parametrization_bounds(m,1,curve)
+                tag==ends[1] && add(curve,low[1])
+                tag==ends[2] && add(curve,high[1])
+            end
+        end
+        if isempty(images)
+            value=model_parametrization(m,2,surface,collect(point);old_ruled_surface)
+            length(value)==2 && all(isfinite,value) && push!(images,NodeParameter(value))
+        end
+    catch err
+        # A node the surface cannot reparametrize takes no part.
+        err isa ArgumentError || rethrow()
+    end
+    return images
+end
+
+# `laplaceSmoothing` and `RelocateVertices` over every surface: vertices
+# classified on a surface move in its parameter space, with the vertex kernels
+# of `API.mesh.optimize`, and stay on the surface. A neighbour on a seam uses
+# the side next to the moving vertex; Relocate2D leaves the vertices next to a
+# seam where they are, as Gmsh does. Returns the new coordinates and the new
+# parameters of the moved vertices by row.
+function _geo_smooth_surfaces(api,m,mesh,parameters,relocate::Bool;old_ruled_surface)
+    data=mesh.entity_data
+    faces=Dict{Int,Vector{Tuple{Symbol,Vector{Int32}}}}()
+    for (bi,block) in enumerate(mesh.blocks)
+        block isa ElementBlock && msh_family(block.msh) in (:tri,:qua) || continue
+        for column in axes(block.nodes,2)
+            push!(get!(()->Tuple{Symbol,Vector{Int32}}[],faces,Int(data.block_entities[bi][column])),
+                (msh_family(block.msh),block.nodes[:,column]))
+        end
+    end
+    edges=Dict(:tri=>Elements._TRI_EDGES,:qua=>Elements._QUA_EDGES)
+    coordinates=copy(mesh.coords);parameters=copy(parameters);moved=Dict{Int,NodeParameter}()
+    # The model is fixed while vertices move: each plane frame is built once.
+    Model._model_frame_scope() do
+        for tag in sort!(collect(keys(faces)))
+            haskey(m.surfaces,tag) || continue
+            cells=faces[tag];seams=_geo_seam_curves(m,tag)
+            incident=Dict{Int,Vector{Int}}()
+            for (index,(_,nodes)) in enumerate(cells),node in nodes
+                push!(get!(()->Int[],incident,Int(node)),index)
+            end
+            images=Dict{Int,Vector{NodeParameter}}()
+            on_seam(node)=data.node_entities[node][1]==1 &&
+                Int(data.node_entities[node][2]) in seams
+            for vertex in sort!(collect(keys(incident)))
+                data.node_entities[vertex]==(2,Int32(tag)) || continue
+                relocate && any(index->any(on_seam,cells[index][2]),incident[vertex]) && continue
+                here=parameters[vertex]
+                parameter_of=node->begin
+                    (node==vertex || data.node_entities[node]==(2,Int32(tag))) &&
+                        return parameters[node]===nothing ? nothing : collect(parameters[node])
+                    sides=get!(images,Int(node)) do
+                        _geo_surface_images(m,tag,seams,data.node_entities[node],
+                            parameters[node],@view(coordinates[:,node]);old_ruled_surface)
+                    end
+                    isempty(sides) && return nothing
+                    here===nothing && return collect(first(sides))
+                    return collect(argmin(side->abs2(side[1]-here[1])+abs2(side[2]-here[2]),sides))
+                end
+                result=relocate ?
+                    api._surface_relocate_vertex!(coordinates,parameter_of,vertex,
+                        incident[vertex],cells,m,tag) :
+                    api._surface_laplace_vertex!(coordinates,parameter_of,vertex,
+                        incident[vertex],cells,edges,m,tag)
+                result isa Vector{Float64} &&
+                    (parameters[vertex]=moved[vertex]=NodeParameter(result))
+            end
+        end
+    end
+    return coordinates,moved
+end
+
+# `OptimizeMesh "Laplace2D"` and `"Relocate2D"`: nodes on points and curves
+# stay, moved nodes keep their identity and stay on their surface, and every
+# later statement reads the new coordinates.
+function _geo_optimize_surfaces!(m,context,method,caller)
+    _geo_sync_physical_view_if_changed!(m,context)
+    source,_,parameters=_geo_mesh_coordinate_source(m,context)
+    source isa MixedMesh && source.entity_data!==nothing || throw(ArgumentError(
+        "$caller: OptimizeMesh \"$method\" requires a mesh classified on the model"))
+    if any(block->block isa ElementBlock && msh_dimension(block.msh)==2 &&
+            msh_spec(block.msh).order>1,source.blocks)
+        throw(ArgumentError(method=="Laplace2D" ?
+            "Surface mesh smoothing only valid for first order mesh (use the high-order " *
+            "optimization tools for high-order meshes)" :
+            "$caller: OptimizeMesh \"$method\" on a high-order mesh is not implemented"))
+    end
+    api=getfield(parentmodule(@__MODULE__),:API)
+    old_ruled_surface=_geo_exec_old_ruled(context)
+    coordinates,moved=lock(api.STATE_LOCK) do
+        ruled=api.OPTIONS["Geometry.OldRuledSurface"]
+        try
+            # The kernels read the ruled-surface evaluator from the session.
+            api.OPTIONS["Geometry.OldRuledSurface"]=old_ruled_surface ? 1.0 : 0.0
+            _geo_smooth_surfaces(api,m,source,parameters,method=="Relocate2D";old_ruled_surface)
+        finally
+            api.OPTIONS["Geometry.OldRuledSurface"]=ruled
+        end
+    end
+    isequal(coordinates,source.coords) ||
+        _geo_publish_mesh_coordinates!(m,context,coordinates,caller;moved)
+    return nothing
+end
+
 # ======== `Word StringExpr;` command family ========
 
 function _geo_exec_command!(m::GeoModel,word::AbstractString,
@@ -13507,12 +13738,7 @@ function _geo_exec_command!(m::GeoModel,word::AbstractString,
             return Base.inferencebarrier(_geo_optimize_regions!)(m,context,arg,caller)
         else
             _geo_mesh_dim_cells(mesh,2)>0 || return nothing
-            mesh isa Mesh || throw(ArgumentError(
-                "$caller: OptimizeMesh \"$arg\" requires a simplex mesh — " *
-                "the current mesh carries non-simplex elements"))
-            replacement=_laplacian_smooth_tri_cache(mesh,1,nothing)
-            receipt=_geo_geometry_coordinate_receipt(context.mesh_geometry_parts,replacement,caller)
-            context.mesh=replacement;context.mesh_geometry_parts=receipt
+            return Base.inferencebarrier(_geo_optimize_surfaces!)(m,context,arg,caller)
         end
         return nothing
     elseif word=="SetBoundingBox"
