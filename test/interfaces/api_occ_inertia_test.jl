@@ -296,3 +296,27 @@ end
         A.finalize()
     end
 end
+
+@testset "occ.get_matrix_of_inertia — curved plane piece far from its plane origin" begin
+    # A unit disk cut from a large square keeps the square's plane record,
+    # whose uv origin is the square's centre. The curved-wire moments were
+    # taken about that origin and centred afterwards, cancelling terms that
+    # grow like the offset to the fourth power: 1e-9 off at an offset of 141,
+    # (1.21, -0.14, 1.07) for (π/4, π/4, π/2) at 1.3e5.
+    for (c,big) in ((100.0,2000.0),(1e4,2e5),(900.0,2000.0))
+        occ=_occ_setup()
+        try
+            A.option("General.Terminal",0)
+            out,_=occ.intersect([(2,occ.add_rectangle(0,0,0,big,big))],
+                                [(2,occ.add_disk(c,c,0,1,1))])
+            f=out[1][2]
+            @test occ.get_mass(2,f)≈π rtol=1e-13
+            @test collect(occ.get_center_of_mass(2,f))≈[c,c,0] atol=1e-9
+            I=occ.get_matrix_of_inertia(2,f)
+            @test I[[1,5,9]]≈[π/4,π/4,π/2] rtol=1e-11
+            @test maximum(abs,I[[2,3,4,6,7,8]])<=1e-11
+        finally
+            A.finalize()
+        end
+    end
+end

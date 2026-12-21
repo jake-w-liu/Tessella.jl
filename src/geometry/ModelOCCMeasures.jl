@@ -260,7 +260,11 @@ end
 const _OCC_PLANE_MOMENT_KEYS=((0,0),(1,0),(0,1),(2,0),(1,1),(0,2),
     (3,0),(2,1),(1,2),(0,3))
 
-function _model_occ_plane_wire_moments(kernel,rec,uses)
+# The moments are taken about `ref` in uv: about the plane record's own
+# origin they grow like the face's distance from it to the fourth power and
+# the centring cancelled them (a unit disk cut from a 2e5 square whose
+# record sits at its centre had the inertia (1.21, -0.14, 1.07)).
+function _model_occ_plane_wire_moments(kernel,rec,uses;ref=(0.0,0.0))
     m=Dict{Tuple{Int,Int},Float64}(key=>0.0 for key in _OCC_PLANE_MOMENT_KEYS)
     for (eid,rev) in uses
         etag=kernel.shape_tags[eid][2]
@@ -288,6 +292,7 @@ function _model_occ_plane_wire_moments(kernel,rec,uses)
             for i in 1:4,s in (-1,1)
                 t=mid+s*h*_OCC_GL_T[i];w=_OCC_GL_W[i]*h
                 (u,v),(du,dv)=_occ_pcurve_d1(pc,t)
+                u-=ref[1]; v-=ref[2]
                 m[(0,0)]+=w*u*dv
                 m[(1,0)]+=w*(u*u/2)*dv
                 m[(0,1)]+=w*(-v*v/2)*du
@@ -304,11 +309,11 @@ function _model_occ_plane_wire_moments(kernel,rec,uses)
     return m
 end
 
-function _model_occ_plane_boundary_moments(kernel,rec,wires)
+function _model_occ_plane_boundary_moments(kernel,rec,wires;ref=(0.0,0.0))
     A=0.0
     total=Dict{Tuple{Int,Int},Float64}(key=>0.0 for key in _OCC_PLANE_MOMENT_KEYS)
     for (index,uses) in enumerate(wires)
-        raw=_model_occ_plane_wire_moments(kernel,rec,uses)
+        raw=_model_occ_plane_wire_moments(kernel,rec,uses;ref)
         area=raw[(0,0)]
         abs(area)<=_OCC_EPS_DIM && continue
         sgn=area>=0 ? 1.0 : -1.0
@@ -416,7 +421,8 @@ function _model_occ_plane_stats(kernel,id;want_tensor=false,
     curved=_model_occ_plane_curved(kernel,shape,rec)
     if curved
         wires=[wire.uses for wire in raw_per_wire]
-        _,raw=_model_occ_plane_boundary_moments(kernel,rec,wires)
+        # about the shoelace centroid (taken about a point of each wire)
+        _,raw=_model_occ_plane_boundary_moments(kernel,rec,wires;ref=(cu,cv))
         raw[(0,0)]>_OCC_EPS_DIM || throw(ErrorException(
             "OCC.get_mass: plane face has zero area"))
         cu_b=raw[(1,0)]/raw[(0,0)];cv_b=raw[(0,1)]/raw[(0,0)]
@@ -424,7 +430,7 @@ function _model_occ_plane_stats(kernel,id;want_tensor=false,
             mc=_model_occ_centered_plane_moments(raw,cu_b,cv_b)
             T=_model_occ_plane_tensor((0.0,0.0,0.0),rec.X,rec.Y,mc)
         else
-            T=_model_occ_plane_tensor(_model_occ_plane_eval(rec,cu_b,cv_b),
+            T=_model_occ_plane_tensor(_model_occ_plane_eval(rec,cu,cv),
                 rec.X,rec.Y,raw)
         end
         return A*J,c3,T.*J
@@ -2425,12 +2431,12 @@ function _model_occ_plane_moment3(kernel,id;center=(0.0,0.0,0.0))
     c2=(cu,cv); a3=_occ3_sub(_model_occ_plane_eval(rec,cu,cv),center)
     if _model_occ_plane_curved(kernel,shape,rec)
         wires=[kernel.shapes[w].geometry.uses for w in shape.children]
-        _,raw=_model_occ_plane_boundary_moments(kernel,rec,wires)
+        _,raw=_model_occ_plane_boundary_moments(kernel,rec,wires;ref=c2)
         raw[(0,0)]>_OCC_EPS_DIM || throw(ErrorException(
             "OCC.get_matrix_of_inertia: plane face has zero area"))
         cu_b=raw[(1,0)]/raw[(0,0)];cv_b=raw[(0,1)]/raw[(0,0)]
         mc=_model_occ_centered_plane_moments(raw,cu_b,cv_b)
-        base=_occ3_sub(_model_occ_plane_eval(rec,cu_b,cv_b),center)
+        base=_occ3_sub(_model_occ_plane_eval(rec,cu+cu_b,cv+cv_b),center)
         return _model_occ_plane_cubic(base,rec.X,rec.Y,mc).*
             _occ_plane_metric(rec)[1]
     end
