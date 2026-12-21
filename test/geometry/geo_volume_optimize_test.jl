@@ -169,4 +169,56 @@ end
         @test run.values["after"] == 1
     end
 end
+
+@testset ".geo RefineMesh and Mesh honour Mesh.SubdivisionAlgorithm" begin
+    square = raw"""
+        Point(1) = {0,0,0,0.25}; Point(2) = {1,0,0,0.25}; Point(3) = {1,1,0,0.25};
+        Point(4) = {0,1,0,0.25};
+        Line(1) = {1,2}; Line(2) = {2,3}; Line(3) = {3,4}; Line(4) = {4,1};
+        Curve Loop(1) = {1,2,3,4}; Plane Surface(1) = {1}; Physical Surface(7) = {1};
+        """
+    box = raw"""
+        SetFactory("OpenCASCADE"); Box(1) = {0,0,0,1,1,1};
+        Mesh.MeshSizeMin = 0.5; Mesh.MeshSizeMax = 0.5;
+        """
+    cells(mesh) = Dict(block.msh => size(block.nodes, 2) for block in mesh.blocks if block.msh != 15)
+    counts(source) = mktempdir() do dir
+        path = joinpath(dir, "subdivide.geo"); write(path, source)
+        run = execute_geo(path)
+        @test isempty(run.errors)
+        mesh = actual(run)
+        @test validate(mesh; reject_duplicate_point_cells=false).ok
+        (nnodes(mesh), cells(mesh))
+    end
+    # Node and element counts are Gmsh 4.15.2's for the same scripts. The
+    # option was ignored: every pass was the plain fourfold triangle split.
+    refine(algorithm) = "Mesh.SubdivisionAlgorithm = $algorithm; RefineMesh;\n"
+    generate(algorithm) = "Mesh.SubdivisionAlgorithm = $algorithm;\n"
+    plain = (101, Dict(1 => 32, 2 => 168))
+    quads = (143, Dict(1 => 32, 3 => 126))
+    centers = (72, Dict(1 => 16, 2 => 126))
+    @test counts(square * "Mesh 2;\n" * refine(0)) == plain
+    @test counts(square * "Mesh 2;\n" * refine(1)) == quads
+    @test counts(square * "Mesh 2;\n" * refine(2)) == quads
+    @test counts(square * "Mesh 2;\n" * refine(3)) == centers
+    @test counts(generate(1) * square * "Mesh 2;\n") == quads
+    @test counts(generate(3) * square * "Mesh 2;\n") == centers
+    # Hexahedra need a volume mesh; order 2 is raised after the subdivision.
+    @test counts(generate(2) * square * "Mesh 2;\n") == (30, Dict(1 => 16, 2 => 42))
+    @test counts(generate(1) * "Mesh.ElementOrder = 2;\n" * square * "Mesh 2;\n") ==
+        (537, Dict(8 => 32, 10 => 126))
+    @test counts(generate(3) * "Mesh.ElementOrder = 2;\n" * square * "Mesh 2;\n") ==
+        (269, Dict(8 => 16, 9 => 126))
+    @test counts(generate(2) * box * "Mesh 3;\n") == (573, Dict(1 => 48, 3 => 252, 5 => 400))
+    @test counts(box * "Mesh 3;\n" * refine(3)) == (145, Dict(1 => 24, 2 => 84, 4 => 400))
+    # `mesh_dim` (the command line's -2) generates through the same route.
+    mktempdir() do dir
+        path = joinpath(dir, "cli.geo"); write(path, generate(1) * square)
+        run = execute_geo(path; mesh_dim=2)
+        @test (nnodes(actual(run)), cells(actual(run))) == quads
+        out = joinpath(dir, "cli.msh")
+        Tessella.CLI.main([path, "-2", "-o", out])
+        @test cells(Tessella.Elements.read_mixed_msh(out)) == Dict(3 => 126)
+    end
+end
 end

@@ -12973,11 +12973,16 @@ function _geo_exec_mesh_statement!(m::GeoModel,line::AbstractString,
         # `RefineMesh` syncs the internals first when changed.
         _geo_sync_physical_view_if_changed!(m,context)
         context.mesh===nothing && return nothing
+        split=_geo_subdivision_algorithm(context,caller)
         if !isempty(context.mesh_parts) ||
                 (context.mesh isa MixedMesh && context.mesh.entity_data!==nothing)
-            _geo_operate_actual_mesh!(m,context,:refine,"$caller: RefineMesh")
+            split==0 ? _geo_operate_actual_mesh!(m,context,:refine,"$caller: RefineMesh") :
+                _geo_subdivide_actual_mesh!(m,context,split,"$caller: RefineMesh")
             return nothing
         end
+        split==0 || throw(ArgumentError(
+            "$caller: RefineMesh with Mesh.SubdivisionAlgorithm=$split requires a mesh " *
+            "classified on the model"))
         context.mesh isa Mesh || throw(ArgumentError(
             "$caller: RefineMesh requires a simplex mesh — the current " *
             "mesh carries non-simplex elements"))
