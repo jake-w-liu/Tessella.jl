@@ -477,10 +477,12 @@ end
 
 # ── BGM_MeshSize for dim 0/1 entities ────────────────────────────────────────
 # `prescribedMeshSizeAtVertex`: stored 0 means unsized → MAX_LC upstream
-# (`addVertex` maps `!lc` to MAX_LC); negative values propagate like upstream.
+# (`addVertex` maps `!lc` to MAX_LC); negative values propagate like upstream,
+# and so does an explicit zero (`MeshSize {..} = 0`), stored as -0.0: the size
+# evaluation then reports the wrong size and takes the model size.
 function _model_vertex_lc(m::GeoModel,point::Int)
     lc=get(m.point_size,point,0.0)
-    return lc==0.0 ? GMSH_MAX_SIZE : lc
+    return lc===0.0 ? GMSH_MAX_SIZE : Float64(lc)
 end
 
 # `LC_MVertex_PNTS` for a vertex: its prescribed size, or `CTX::lc/10` when

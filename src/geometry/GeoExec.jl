@@ -9835,10 +9835,18 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         isempty(point_tags) && return
         mesh_size=_geo_eval_numeric(
             mm.captures[3],context,"$caller value")
-        # A nonpositive size parses and stores like any other number, but every
-        # `lc <= 0` vertex behaves as unconstrained downstream — silently
-        # skipping produces the observable-equivalent model.
-        mesh_size<=0 && return
+        # `GModel::setMeshSize` stores a nonpositive size as it is: the mesher
+        # then reports "Wrong mesh element size" and takes the model size.
+        # -0.0 marks an explicit zero (0.0 is an unsized Point).
+        if mesh_size<=0
+            stored=mesh_size==0 ? -0.0 : Float64(mesh_size)
+            for point in point_tags
+                m.point_size[point]=stored
+                Base.inferencebarrier(Model._native_geo_kernel_update_point!)(m,point)
+            end
+            Base.inferencebarrier(Model._model_occ_set_vertex_sizes!)(m,point_tags,stored)
+            return
+        end
         Base.inferencebarrier(set_point_mesh_size!)(m,point_tags,mesh_size)
         # Gmsh also sets the size on the OpenCASCADE vertex, so it stays
         # with the vertex through later Booleans (baffles.geo sizes its
