@@ -10972,6 +10972,9 @@ function _geo_sync_mesh_algorithms!(m::GeoModel,context::_GeoNumericContext)
         _geo_option_number(context,"Mesh",0,"Algorithm3D"),1.0),
         "execute_geo: Mesh.Algorithm3D")
     m.meshing.algorithm_3d=algorithm_3d==2 ? 1 : algorithm_3d
+    m.meshing.algorithm_switch_on_failure=!iszero(_geo_signed_gmsh_int_value(something(
+        _geo_option_number(context,"Mesh",0,"AlgorithmSwitchOnFailure"),1.0),
+        "execute_geo: Mesh.AlgorithmSwitchOnFailure"))
     return nothing
 end
 

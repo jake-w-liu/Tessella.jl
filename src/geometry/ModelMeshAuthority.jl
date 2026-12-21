@@ -315,7 +315,8 @@ end
 # Detached GEO and direct Model callers carry their own options and view
 # store. The higher-dimensional generator must not read a live API session.
 function _model_generation_settings(settings,order;optimize_pyramids=0.0)
-    return (;algorithm_2d=settings.algorithm_2d,algorithm_3d=settings.algorithm_3d,
+    return (;algorithm_switch_on_failure=settings.algorithm_switch_on_failure,
+        algorithm_2d=settings.algorithm_2d,algorithm_3d=settings.algorithm_3d,
         flexible_transfinite=settings.flexible_transfinite,
         lc_factor=settings.lc_factor,recombine_all=settings.recombine_all,
         recombine_algo=settings.recombine_algo,recombine_3d_all=settings.recombine_3d_all,

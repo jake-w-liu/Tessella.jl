@@ -255,6 +255,7 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     "General.NumThreads"=>1.0,
     "Mesh.Algorithm"=>6.0,
     "Mesh.Algorithm3D"=>1.0,
+    "Mesh.AlgorithmSwitchOnFailure"=>1.0,
     "Mesh.Optimize"=>1.0,
     "Mesh.OptimizeThreshold"=>0.3,
     "Mesh.OptimizeNetgen"=>0.0,
@@ -1010,6 +1011,7 @@ function option(name::AbstractString, value::Real)
                         "Mesh.ReadGroupsOfElements","Mesh.SaveGroupsOfElements",
                         "Mesh.SaveGroupsOfNodes","Mesh.StlOneSolidPerSurface",
                         "Mesh.Algorithm","Mesh.Algorithm3D","Mesh.SecondOrderLinear",
+                        "Mesh.AlgorithmSwitchOnFailure",
                         "Mesh.SubdivisionAlgorithm",
                         "Mesh.SecondOrderIncomplete","Mesh.RecombineOptimizeTopology",
                         "Mesh.Recombine3DAll","Mesh.Recombine3DLevel",
@@ -3139,6 +3141,7 @@ end
 function _generation_meshing_options(order::Int)
     return (algorithm_2d=Int(OPTIONS["Mesh.Algorithm"]),
         algorithm_3d=Int(OPTIONS["Mesh.Algorithm3D"]),
+        algorithm_switch_on_failure=!iszero(OPTIONS["Mesh.AlgorithmSwitchOnFailure"]),
         flexible_transfinite=!iszero(OPTIONS["Mesh.FlexibleTransfinite"]),
         lc_factor=OPTIONS["Mesh.MeshSizeFactor"],
         recombine_all=!iszero(OPTIONS["Mesh.RecombineAll"]),
@@ -3163,6 +3166,7 @@ end
 function _apply_generation_meshing_options!(m::GeoModel,settings)
     m.meshing.algorithm_2d=settings.algorithm_2d
     m.meshing.algorithm_3d=settings.algorithm_3d
+    m.meshing.algorithm_switch_on_failure=settings.algorithm_switch_on_failure
     m.meshing.flexible_transfinite=settings.flexible_transfinite
     m.meshing.lc_factor=settings.lc_factor
     m.meshing.recombine_all=settings.recombine_all

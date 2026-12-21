@@ -882,6 +882,37 @@ function _discrete_face_orientation(P::_DiscreteFaceParam,mesh,owners,parameters
     return 0
 end
 
+# `isMeshValid`: the nodes' normals, each at `parFromPoint` of its position,
+# against every triangle's; valid when no triangle or all of them disagree.
+function _discrete_face_mesh_valid(P::_DiscreteFaceParam,mesh)
+    points=[(mesh.coords[1,row],mesh.coords[2,row],mesh.coords[3,row]) for row in 1:nnodes(mesh)]
+    normals=[_discrete_face_normal(P,_discrete_face_par_from_point(P,p)...) for p in points]
+    invalid=0
+    for (a,b,c) in eachcol(mesh.tris)
+        n=Mesh2D._gmsh_normalize3(normals[a].+normals[b].+normals[c])
+        p1=points[a];p2=points[b];p3=points[c]
+        Mesh2D._gmsh_dot3(n,Mesh2D._gmsh_cross3(Mesh2D._gmsh_sub3(p2,p1),
+            Mesh2D._gmsh_sub3(p3,p1)))<0 && (invalid+=1)
+    end
+    return invalid==0 || invalid==ntris(mesh)
+end
+
+# `discreteFace::closestPoint(p, guess)`: (u, v, x, y, z).
+struct _DiscreteFaceProjection
+    param::_DiscreteFaceParam
+end
+function (projection::_DiscreteFaceProjection)(x)
+    # The centroid of a ring without area: no place, the point stays.
+    all(isfinite,x) || return (NaN,NaN,x...)
+    xyz,uv,_=_discrete_face_closest_point(projection.param,x,1e-1)
+    return (uv[1],uv[2],xyz[1],xyz[2],xyz[3])
+end
+
+_discrete_face_meshadapt(m,tag,P,source,chart,limit,options,caller;size_field,element_high_water)=
+    _gmsh_meshadapt_production(m,tag,source,limit,options,caller;lift=chart.lift,
+        form=chart.form,plane=false,projection=_DiscreteFaceProjection(P),
+        size_field,element_high_water)
+
 # `discreteFace::mesh` → `GFace::mesh` → `meshGenerator` on the stored
 # parametrization: the ruled-chart producer with the discrete lift, metric,
 # boundary reparametrization and frontal point.
@@ -890,15 +921,20 @@ function _discrete_face_surface_production(m::GeoModel,tag::Int,options,input,
     P=_discrete_face_param(m,tag)
     P===nothing && throw(ArgumentError(
         "$caller: discrete Surface[$tag] has no parametrization"))
-    algorithm in (3,5,6) || throw(ArgumentError(
+    algorithm in (1,3,5,6) || throw(ArgumentError(
         "$caller: mesh algorithm $algorithm on parametrized discrete Surface[$tag] " *
-        "is not implemented; supported: 3 (initial mesh only), 5 (Delaunay), " *
-        "6 (Frontal-Delaunay)"))
+        "is not implemented; supported: 1 (MeshAdapt), 3 (initial mesh only), " *
+        "5 (Delaunay), 6 (Frontal-Delaunay)"))
     authority,limit=_gmsh_native_surface_lower_input(m,options,input,high_water,caller)
     chart=_discrete_face_chart(m,tag,P)
     source=_discrete_face_source(m,tag,authority,chart,caller)
     isempty(source.tags) && throw(ArgumentError(
         "$caller: discrete Surface[$tag] has no boundary mesh"))
+    if algorithm==1
+        product=_discrete_face_meshadapt(m,tag,P,source,chart,limit,options,caller;
+            size_field,element_high_water)
+        return _discrete_face_finish(m,tag,P,product,product.curve_chains,caller)
+    end
     ground=chart.form
     T,inside,initial=_gmsh_native_ruled_initial(source,tag,ground)
     curve_chains=_gmsh_native_surface_curve_chains(source)
@@ -951,8 +987,21 @@ function _discrete_face_surface_production(m::GeoModel,tag::Int,options,input,
         mesh.coords[1,row]=physical[1,row];mesh.coords[2,row]=physical[2,row]
         mesh.coords[3,row]=physical[3,row]
     end
-    # Not ported: meshGFace::operator() re-meshes a face whose Delaunay mesh
-    # fails `isMeshValid` with MeshAdapt (Mesh.AlgorithmSwitchOnFailure).
+    # meshGFace::operator() re-meshes a face whose Delaunay mesh fails
+    # `isMeshValid` with MeshAdapt.
+    if algorithm!=3 && m.meshing.algorithm_switch_on_failure &&
+            !_discrete_face_mesh_valid(P,mesh)
+        product=_discrete_face_meshadapt(m,tag,P,source,chart,product.node_high_water,
+            options,caller;size_field,element_high_water=product.element_high_water)
+        curve_chains=product.curve_chains
+    end
+    return _discrete_face_finish(m,tag,P,product,curve_chains,caller)
+end
+
+# `orientMeshGFace`, the Reverse constraint and the certificate of a finished
+# discrete-face mesh.
+function _discrete_face_finish(m,tag,P,product,curve_chains,caller)
+    mesh=product.mesh
     _discrete_face_orientation(P,mesh,product.node_owners,product.node_parameters,tag)<0 &&
         (mesh=_reversed_surface_mesh(mesh,caller,tag))
     get(m.meshing.reverse,(2,tag),false) &&

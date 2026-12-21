@@ -117,4 +117,78 @@ end
     end
 end
 
+# `discreteFace::mesh` with Mesh.Algorithm=1, and the meshGFace switch to it
+# when the Delaunay-family mesh of a parametrized patch fails isMeshValid
+# (Mesh.AlgorithmSwitchOnFailure, 1 by default). Neither was ported: the
+# algorithm was refused and the invalid patch kept.
+@testset "MeshAdapt on parametrized discrete faces" begin
+    M=Tessella.Model
+    function patches(stl,h,algorithm,switch)
+        path=joinpath(dirname(stl),"patches.geo")
+        write(path,"""Merge "$(basename(stl))";
+            ClassifySurfaces{40*Pi/180, 1, 1, Pi};
+            CreateGeometry;
+            Mesh.MeshSizeMin=$h; Mesh.MeshSizeMax=$h;
+            Mesh.MeshSizeExtendFromBoundary=0;
+            Mesh.Algorithm=$algorithm; Mesh.AlgorithmSwitchOnFailure=$switch;
+            Mesh 2;
+            """)
+        API.initialize()
+        try
+            API.option("General.Terminal",0);API.open(path)
+            tags,xyz,_=API.mesh.get_nodes()
+            row=Dict(tag=>k for (k,tag) in enumerate(tags))
+            coords=reshape(xyz,3,:)
+            return map(API.model.get_entities(2)) do (_,tag)
+                cells=reshape([Int32(row[n]) for n in API.mesh.get_elements(2,tag)[3][1]],3,:)
+                used=sort!(unique(cells));local_row=Dict(r=>Int32(k) for (k,r) in enumerate(used))
+                mesh=Tessella.Mesh(coords[:,used];tris=map(r->local_row[r],cells))
+                P=M._discrete_face_param(API.CURRENT[],Int(tag))
+                (size(cells,2),M._discrete_face_mesh_valid(P,mesh))
+            end
+        finally
+            API.finalize()
+        end
+    end
+    mktempdir() do directory
+        # The unit octahedron subdivided three times onto the sphere.
+        corners=[(1.,0.,0.),(-1.,0.,0.),(0.,1.,0.),(0.,-1.,0.),(0.,0.,1.),(0.,0.,-1.)]
+        facets=[corners[[a,b,c]] for (a,b,c) in ((1,3,5),(3,2,5),(2,4,5),(4,1,5),
+                                                  (3,1,6),(2,3,6),(4,2,6),(1,4,6))]
+        middle(a,b)=(m=(a.+b)./2;m./sqrt(sum(abs2,m)))
+        for _ in 1:3
+            facets=[t for (a,b,c) in facets for (ab,bc,ca) in ((middle(a,b),middle(b,c),middle(c,a)),)
+                    for t in ([a,ab,ca],[ab,b,bc],[ca,bc,c],[ab,bc,ca])]
+        end
+        sphere=joinpath(directory,"sphere.stl")
+        open(sphere,"w") do io
+            println(io,"solid s")
+            for facet in facets
+                println(io,"facet normal 0 0 0\nouter loop")
+                foreach(p->println(io,"vertex ",join(p,' ')),facet)
+                println(io,"endloop\nendfacet")
+            end
+            println(io,"endsolid s")
+        end
+        # Gmsh 4.15.2: 137 and 131 triangles on the two halves.
+        halves=patches(sphere,0.35,1,1)
+        @test length(halves)==2 && all(last,halves)
+        @test all(half->abs(first(half)-134)<=10,halves)
+        # A coarse torus whose patches are not disks for the frontal mesher.
+        torus=joinpath(directory,"torus.stl")
+        API.initialize()
+        try
+            API.option("General.Terminal",0)
+            API.model.occ.add_torus(0,0,0,1,0.2);API.model.occ.synchronize()
+            API.option("Mesh.MeshSizeMax",0.3);API.mesh.generate(2);API.write(torus)
+        finally
+            API.finalize()
+        end
+        kept=patches(torus,0.35,6,0);switched=patches(torus,0.35,6,1)
+        @test !all(last,kept)
+        @test count(last,switched)>count(last,kept)
+        @test all(k->!last(kept[k]) || kept[k]==switched[k],eachindex(kept))
+    end
+end
+
 end # module
