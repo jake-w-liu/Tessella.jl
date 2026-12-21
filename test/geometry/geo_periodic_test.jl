@@ -1824,4 +1824,31 @@ Base.getindex(c::_CountedCoordinates,i::Int,j::Int)=(c.reads[]+=1;c.data[i,j])
     end
 end
 
+@testset "a direct Volume welds a periodic face to its slave Curves" begin
+    # Gmsh 4.15.2: 45 nodes and 100 tetrahedra. The 1-D pass places the nodes
+    # of a slave Curve at the inverse of the transformed master nodes, a
+    # rounding away from the master's parameters; the copied face took the
+    # transformed master coordinates and no longer met its neighbours.
+    path=tempname()*".geo"
+    write(path,"""
+        Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Point(3)={1,1,0,0.5}; Point(4)={0,1,0,0.5};
+        Point(5)={0,0,1,0.5}; Point(6)={1,0,1,0.5}; Point(7)={1,1,1,0.5}; Point(8)={0,1,1,0.5};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+        Line(9)={1,5}; Line(10)={2,6}; Line(11)={3,7}; Line(12)={4,8};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+        Curve Loop(3)={1,10,-5,-9}; Plane Surface(3)={3};
+        Curve Loop(4)={2,11,-6,-10}; Plane Surface(4)={4};
+        Curve Loop(5)={3,12,-7,-11}; Plane Surface(5)={5};
+        Curve Loop(6)={4,9,-8,-12}; Plane Surface(6)={6};
+        Surface Loop(1)={1,2,3,4,5,6}; Volume(1)={1};
+        Periodic Surface {4} = {6} Translate {1,0,0};
+        """)
+    model=execute_geo(path).model
+    volume=mesh_model_volume(model,1)
+    @test nnodes(volume)==45
+    @test size(volume.tets,2)==100
+end
+
 end

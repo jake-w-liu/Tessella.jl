@@ -6712,9 +6712,24 @@ function _extend_context_field(m::GeoModel,spec,config,params,
         String(caller),mesh1d,nothing,collect(Int,config.surfaces),nothing)
 end
 
+# A Curve node as the native 1-D producer places it: the Curve's own point at
+# its stored parameter (upstream copyMesh, `gp = to->point(newu)`), without the
+# master-chain routing of `_periodic_curve_point`.
+function _model_native_curve_node(m::GeoModel,curve::Int,parameter::Float64,
+                                  caller::AbstractString)
+    if _curve_type(m,curve)===:line && _occ_geometry(m,curve)===nothing
+        a,b=m.curves[curve]
+        return _model_native_line_point(m.points[a],m.points[b],parameter)
+    end
+    return _model_curve_point(m,curve,parameter,caller)
+end
+
+# `neighbours` are the meshes of the other faces around the slave Surface:
+# a slave Curve node takes the coordinates they carry, so the copy welds to
+# them.
 function _model_periodic_surface_mesh(
     m::GeoModel,master_mesh,constraint::ModelPeriodicConstraint,
-    caller::AbstractString)
+    caller::AbstractString;neighbours=())
     constraint.dim==2 || throw(ErrorException(
         "$caller: internal periodic surface mesh received dimension " *
         "$(constraint.dim)"))
@@ -6743,6 +6758,13 @@ function _model_periodic_surface_mesh(
     # periodic relation (`_periodic_curve_point` routes a slave through its
     # master chain), reproducing `ge->mesh_vertices[is]` verbatim.
     boundary_overrides=Dict{NTuple{3,Float64},NTuple{3,Float64}}()
+    coordinate_key(point)=ntuple(axis->_model_projection_coordinate_key(point[axis]),3)
+    welded=Set{NTuple{3,Float64}}()
+    for mesh in neighbours
+        for node in 1:nnodes(mesh)
+            push!(welded,coordinate_key(@view mesh.coords[:,node]))
+        end
+    end
     for (pair_index,(slave_curve,master_curve)) in enumerate(pairs)
         haskey(m.curves,slave_curve) || continue
         master_params=get(m.curve_params,master_curve,nothing)
@@ -6750,14 +6772,25 @@ function _model_periodic_surface_mesh(
         t0,t1=_model_curve_param_bounds(m,slave_curve,caller)
         m0,m1=_model_curve_param_bounds(m,master_curve,caller)
         reversed=pair_reversed[pair_index]
-        for parameter in master_params
+        # The slave's own stored parameters pair with the master's in order:
+        # the 1-D pass inverts each transformed master node on the slave, and
+        # its result can differ from the master's parameter by rounding.
+        slave_params=get(m.curve_params,slave_curve,nothing)
+        paired=slave_params!==nothing && length(slave_params)==length(master_params)
+        for (index,parameter) in enumerate(master_params)
             (parameter==m0 || parameter==m1) && continue
-            slave_parameter=reversed ? m1-(parameter-t0) : parameter-m0+t0
-            point=_periodic_curve_point(m,master_curve,parameter,caller)
-            key=ntuple(
-                axis->_model_projection_coordinate_key(point[axis]),3)
-            boundary_overrides[key]=_periodic_curve_point(
-                m,slave_curve,slave_parameter,caller)
+            mapped=reversed ? m1-(parameter-t0) : parameter-m0+t0
+            slave_parameter=paired ? Float64(slave_params[reversed ? end+1-index : index]) :
+                Float64(mapped)
+            slave_node=_periodic_curve_point(m,slave_curve,mapped,caller)
+            if !isempty(welded) && !(coordinate_key(slave_node) in welded)
+                native=_model_native_curve_node(m,slave_curve,slave_parameter,caller)
+                coordinate_key(native) in welded && (slave_node=native)
+            end
+            boundary_overrides[coordinate_key(
+                _periodic_curve_point(m,master_curve,parameter,caller))]=slave_node
+            boundary_overrides[coordinate_key(
+                _model_native_curve_node(m,master_curve,Float64(parameter),caller))]=slave_node
         end
     end
     coefficients,translation=_periodic_affine_3x4(constraint.affine)
@@ -11497,8 +11530,11 @@ function _model_explicit_volume_geometry(
         # retains its own born vertex identities.
         local_meshes[slave] isa MixedMesh &&
             local_meshes[slave].entity_data!==nothing && continue
+        master_mesh=fetch_surface!(master)
         local_meshes[slave]=_model_periodic_surface_mesh(
-            m,fetch_surface!(master),constraint,caller)
+            m,master_mesh,constraint,caller;
+            neighbours=[local_meshes[abs(signed)] for signed in boundaries
+                        if abs(signed)!=slave])
     end
     coordinates=NTuple{3,Float64}[]
     node_index=Dict{NTuple{3,Float64},Int32}()
