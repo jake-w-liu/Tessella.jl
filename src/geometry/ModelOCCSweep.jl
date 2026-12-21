@@ -419,8 +419,10 @@ end
 # join the same shell since the swept void is open at the caps). Each
 # new face record bakes its intended outward normal into `reversed`
 # like `add_box`, so the shell enumerates all-forward uses except the
-# shared source cap.
-function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,caller)
+# shared source cap. `lateral_of` maps a profile edge to the lateral face it
+# swept in this call, for profiles sharing it.
+function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,
+                                    lateral_of,caller)
     source=kernel.shapes[src_id]
     g=source.geometry.geometry
     # Solid consumers read `σ·axis` from the shell use flag, so the
@@ -462,8 +464,9 @@ function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,caller)
             top=_model_occ_sweep_top_edge!(sw,kernel,edge_id,caller)
             push!(cap_wire,(top,rev))
             # An edge two input faces share sweeps one lateral face (one
-            # compound, as upstream): the second solid uses it reversed.
-            shared=findfirst(==(edge_id),sw.smap)
+            # compound, as upstream): the second solid uses it reversed. (A
+            # scan of `smap` per edge made the call quadratic in the faces.)
+            shared=get(lateral_of,edge_id,nothing)
             if shared!==nothing
                 srec=sw.shapes[shared].geometry.geometry
                 first_rev=srec.occ===:tensor_bspline ? srec.reversed : false
@@ -475,6 +478,7 @@ function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,caller)
                 lface_id,lface_tag,lrev=_model_occ_extrude_curved_lateral!(
                     sw,kernel,edge_id,la,lb,top,rev,material_right,
                     outer_normal,caller)
+                lateral_of[edge_id]=lface_id
                 push!(laterals,(lface_id,lface_tag))
                 curved_rev[lface_id]=lrev
                 continue
@@ -520,6 +524,7 @@ function _model_occ_extrude_planar!(sw::_ModelOCCSweep,kernel,src_id,caller)
                 _ModelOCCShape(2,(kind=:plane,geometry=lgeo),
                               UInt64[lwire_id]))
             sw.smap[lface_id]=edge_id
+            lateral_of[edge_id]=lface_id
             push!(laterals,(lface_id,lface_tag))
         end
         push!(cap_uses,cap_wire)
@@ -803,6 +808,7 @@ function _model_occ_extrude(m::GeoModel,dim_tags,dx,dy,dz;
     # and its results are listed again (a second sweep of the same face
     # made a coincident solid of volume -2 next to the true one).
     swept=Dict{UInt64,UnitRange{Int}}()
+    lateral_of=Dict{UInt64,UInt64}()
     for dim in (0,1,2)
         for (edim,id,kind) in classified
             edim==dim || continue
@@ -823,7 +829,7 @@ function _model_occ_extrude(m::GeoModel,dim_tags,dx,dy,dz;
             else
                 top,body,laterals=kind===:disk ?
                     _model_occ_extrude_disk!(m,kernel,sw,id,d,caller) :
-                    _model_occ_extrude_planar!(sw,kernel,id,caller)
+                    _model_occ_extrude_planar!(sw,kernel,id,lateral_of,caller)
                 push!(out,(2,top));push!(out,(3,body))
                 for tag in laterals
                     push!(out,(2,tag))
