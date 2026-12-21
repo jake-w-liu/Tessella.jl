@@ -3267,7 +3267,7 @@ function _occ_chamfer_solid!(m::GeoModel,planes,bs,verts,patches,tol,caller)
         a=pts[ks[j]]; b=pts[ks[mod1(j+1,length(ks))]]
         _occ_modulus(_occ3_sub(a,b))>_OCC_CONFUSION || throw(ArgumentError(
             "$caller: the chamfer makes an edge shorter than " *
-            "Precision::Confusion (1e-7) ¡X scale the model up"))
+            "Precision::Confusion (1e-7) â€” scale the model up"))
     end
     ptags=Dict{Int,Int}()
     for k in eachindex(pts)
@@ -3587,6 +3587,15 @@ function _occ_fillet_overrun(kernel,fid,rim_eid,p,rim,nother,leg,extra_ms,
         u==rim_eid && continue
         get(counts,u,0)>=2 && continue
         g2=kernel.shapes[u].geometry.geometry
+        if get(g2,:occ,nothing)===:degenerate
+            # a pole: the face's boundary there is its single point (a
+            # hemisphere's equator was refused: "needs line or circle
+            # boundary edges (got degenerate)")
+            d=_arc_sub(kernel.shapes[first(kernel.shapes[u].children)].geometry.point,o)
+            check((_occ_modulus(_arc_sub(d,_occ3_scale(axis,_dot3(d,axis)))),
+                   _dot3(d,axis)))
+            continue
+        end
         coaxial=get(g2,:occ,nothing)===:circle &&
             abs(_dot3(g2.n,axis))>1-1e-9 && begin
             dc=_arc_sub(g2.center,o)

@@ -560,3 +560,34 @@ end
         A.finalize()
     end
 end
+
+@testset "The equator of a hemisphere fillets past its pole" begin
+    # The strip-overrun check sampled every other boundary curve of the
+    # sphere face and refused its pole's degenerate curve ("fillet strip
+    # sampling needs line or circle boundary edges (got degenerate)"); the
+    # pole is a point of the face's boundary and is checked as one. Gmsh
+    # 4.15.2: [(3,1)] with entities [3,5,3,1]; radius 0.5 or more fails
+    # there (the tube centre reaches the axis) and is refused here. Volumes
+    # are the exact ones (Pappus on the meridian; Gmsh 2.078829720859517 and
+    # 1.889004074059049, 1.6e-7 and 3.8e-7 off).
+    occ=A.model.occ
+    for (r,vol) in ((0.1,2.0788300620159791),(0.3,1.8890047898598308),(0.5,0.0))
+        A.initialize(); A.option("General.Terminal",0)
+        try
+            v=occ.add_sphere(0,0,0,1;angle1=0); occ.synchronize()
+            eq=[t for (d,t) in occ.get_entities(1)
+                if (b=occ.get_bounding_box(1,t); b[6]-b[3]<1e-6 && b[4]-b[1]>1.9)]
+            @test length(eq)==1
+            if vol>0
+                out=occ.fillet([v],eq,[r]); occ.synchronize()
+                @test out==[(3,1)]
+                @test occ.get_mass(3,1)≈vol rtol=1e-12
+                @test [length(occ.get_entities(d)) for d in 0:3]==[3,5,3,1]
+            else
+                @test occursin("axis",_errtext(()->occ.fillet([v],eq,[r])))
+            end
+        finally
+            A.finalize()
+        end
+    end
+end
