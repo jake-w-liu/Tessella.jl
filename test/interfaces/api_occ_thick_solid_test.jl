@@ -23,16 +23,16 @@ end
 @testset "occ.add_thick_solid" begin
     occ=_occ_setup()
     try
-        # ── inward shell of a box, all faces kept → closed hollow box ─
-        # Box [0,2]³, offset −0.2: inner body [0.2,1.8]³, wall volume
-        # = 8 − 1.6³.
+        # ── no face excluded: MakeThickSolidByJoin offsets the solid ─
+        # Box [0,2]³, offset −0.2: the offset solid [0.2,1.8]³ (Gmsh
+        # 4.15.2 4.096; the hollow box 8 − 1.6³ was Tessella's reading).
         b=occ.add_box(0.,0.,0.,2.,2.,2.)
         t=occ.add_thick_solid(b,Int[],-0.2)
         @test t>0
-        @test occ.get_mass(3,t)≈8.0-1.6^3 atol=1e-6
+        @test occ.get_mass(3,t)≈1.6^3 rtol=1e-12
         xmin,ymin,zmin,xmax,ymax,zmax=occ.get_bounding_box(3,t)
-        @test xmin≈0.0 atol=1e-6
-        @test xmax≈2.0 atol=1e-6
+        @test xmin≈0.2 atol=1e-6
+        @test xmax≈1.8 atol=1e-6
 
         # ── open-top box: exclude the +z face ───────────────────────
         gmsh_faces=[t for (d,t) in occ.get_entities(2)]
@@ -49,11 +49,12 @@ end
         # the cavity running to z=2 → inner volume = 1.6·1.6·1.8 = 4.608
         @test occ.get_mass(3,t2)≈8.0-1.6*1.6*1.8 atol=1e-6
 
-        # ── outward offset: wall grows outside the original ─────────
-        t3=occ.add_thick_solid(b,Int[],0.2)
-        @test t3>0
-        # dilated body [−0.2,2.2]³ minus original [0,2]³
-        @test occ.get_mass(3,t3)≈2.4^3-8.0 atol=1e-6
+        # ── outward offsets round every convex edge and corner ──────
+        # (GeomAbs_Arc joins: cylinders and spheres). Gmsh 4.15.2: open top
+        # +0.2 4.51941 (Tessella's sharp walls 4.672); no face excluded,
+        # its rounded solid comes out inside-out (−13.5875). Both refuse.
+        @test occursin("outward",_errtext(()->occ.add_thick_solid(b,[top],0.2)))
+        @test occursin("outward",_errtext(()->occ.add_thick_solid(b,Int[],0.2)))
 
         # ── non-box planar solid: triangular prism wedge ────────────
         # Wedge: right triangle base (legs 3 along x, 2 along y),
@@ -80,9 +81,11 @@ end
         @test occ.get_mass(3,wv)≈3.0 atol=1e-6     # V = ½·3·2·1
         wt2=occ.add_thick_solid(wv,Int[],-0.2)
         @test wt2>0
-        inner_mass=occ.get_mass(3,wv)-occ.get_mass(3,wt2)
-        # inner body = same-shape prism shrunk by 0.2 on every face
-        @test inner_mass>0.0 && inner_mass<3.0
+        # the prism shrunk by 0.2 on every face: the triangle scales about
+        # its incentre by 1 − 0.2/r (inradius r = (3+2−√13)/2), the height
+        # loses 0.4 (Gmsh 4.15.2 0.9154448725)
+        r=(5-sqrt(13))/2
+        @test occ.get_mass(3,wt2)≈3*(1-0.2/r)^2*0.6 rtol=1e-12
 
         # ── curved solid rejects loudly ─────────────────────────────
         cyl=occ.add_cylinder(0.,0.,0.,0.,0.,2.,1.)
@@ -137,6 +140,57 @@ end
         @test occursin("already exists",_errtext(()->
             occ.add_thick_solid(b,Int[],-0.1;tag=0)))
         @test A.CURRENT[].occ_kernel==k0
+    finally
+        A.finalize()
+    end
+end
+
+@testset "addThickSolid follows MakeThickSolidByJoin (Gmsh 4.15.2)" begin
+    # No face excluded: the offset solid itself, 4.096 for a 2-box offset by
+    # -0.2 (Tessella built the hollow box, 3.904, two shells); one face
+    # excluded: the open shell, 3.392. Both leave [16,24,12,2] entities.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        for (excluded,mass,nshell) in ((false,4.096,1),(true,3.392,1))
+            A.model.add("thick$excluded")
+            b=occ.add_box(0,0,0,2,2,2); occ.synchronize()
+            top=[t for (d,t) in A.model.get_entities(2)
+                 if abs(occ.get_center_of_mass(2,t)[3]-2)<1e-9]
+            v=occ.add_thick_solid(b,excluded ? top : Int[],-0.2)
+            occ.synchronize()
+            @test v==2
+            @test occ.get_mass(3,v)≈mass rtol=1e-12
+            @test [length(A.model.get_entities(d)) for d in 0:3]==[16,24,12,2]
+            @test length(A.CURRENT[].occ_kernel.shapes[
+                A.CURRENT[].occ_kernel.bindings[(3,v)]].children)==nshell
+        end
+    finally
+        A.finalize()
+    end
+end
+
+@testset "An open thick solid orients its rim like the excluded face" begin
+    # The rim on the excluded face's plane reuses that face's outer wire and
+    # always entered the shell unreversed: excluding a box face whose own
+    # use is reversed (face 1, x = min) turned the rim inwards and measured
+    # 4.35417 instead of Gmsh 4.15.2's 8.6875 (2x3x4 box, offset -0.25),
+    # rotated and moved or not. The top face (6) was right: 9.9375.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        for (moved,face,mass) in ((false,1,8.6875),(true,1,8.6875),
+                                  (false,6,9.9375),(true,6,9.9375))
+            A.model.add("rim$moved$face")
+            org=moved ? (1000.0,-500.0,200.0) : (0.0,0.0,0.0)
+            b=occ.add_box(org...,2,3,4)
+            moved && occ.rotate([(3,b)],org...,1,1,0,0.7)
+            occ.synchronize()
+            v=occ.add_thick_solid(b,[face],-0.25)
+            @test occ.get_mass(3,v)≈mass rtol=1e-11
+        end
     finally
         A.finalize()
     end

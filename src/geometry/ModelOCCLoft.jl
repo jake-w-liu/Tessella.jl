@@ -2275,23 +2275,24 @@ end
 
 # ── `addThickSolid` ───────────────────────────────────────────────────────────
 #
-# `BRepOffsetAPI_MakeThickSolid`: hollows a planar-faced solid by offsetting
-# every non-excluded face by `offset` (positive = outward, negative =
-# inward) and capping the excluded faces' openings. The result is built
-# directly as boundary shells — no boolean is needed once the two parallel
-# bodies are known:
+# `BRepOffsetAPI_MakeThickSolid::MakeThickSolidByJoin` (GeomAbs_Arc joins,
+# as Gmsh calls it) on convex planar-faced solids, built directly as
+# boundary shells from the half-space bodies:
 #
-#   offset < 0  outer wall = original kept faces, inner wall = offset-body
-#               faces wound CW about n̂ (wall outward = −n̂), rim = original
-#               excluded wire + offset-body polygon as hole
-#   offset > 0  outer wall = offset-body faces (+n̂), inner wall = original
-#               kept faces consumed with flipped shell rev, rim = offset
-#               polygon as outer wire + reversed original wire as hole
+#   no face excluded  the offset solid itself (Gmsh 4.15.2: a 2-box offset
+#                     by −0.2 is the 1.6-box, 4.096)
+#   offset < 0        outer wall = original kept faces, inner wall =
+#                     offset-body faces wound CW about n̂ (wall outward =
+#                     −n̂), rim = original excluded wire + offset-body
+#                     polygon as hole
 #
-# Restricted to planar-faced solids — curved faces reject loudly (analytic
-# curved offsets remain with the 3-D fillet backlog).
-# The offset solid's points, faces and shells bind before `add_volume`
-# can refuse the requested tag.
+# An outward offset opens every convex edge and corner of the kept faces,
+# which the arc joins close with cylinders and spheres (an open 2-box offset
+# by +0.2 is 4.51941 in Gmsh, not the sharp walls' 4.672; with no face
+# excluded Gmsh's rounded solid comes out inside-out, −13.5875): refused.
+# Curved faces reject loudly too (analytic curved offsets remain with the
+# 3-D fillet backlog). The offset solid's points, faces and shells bind
+# before `add_volume` can refuse the requested tag.
 _model_occ_thick_solid(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
     ()->_model_occ_thick_solid_build(m,args...;kwargs...),m)
 
@@ -2336,6 +2337,10 @@ function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
         t in in_volume || throw(ArgumentError(
             "$caller: Surface[$t] is not a face of Volume[$vt]"))
     end
+    offset>0 && throw(ArgumentError(
+        "$caller: an outward offset rounds the convex edges and corners of " *
+        "the kept faces (MakeThickSolidByJoin's arc joins: cylinders and " *
+        "spheres), which is not implemented"))
     # Offset half-spaces: kept planes shift outward by `offset`; excluded
     # planes stay and bound the opening.
     bb=Float64[kept[i] ? bs[i]+offset : bs[i] for i in eachindex(bs)]
@@ -2381,17 +2386,14 @@ function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
             ArgumentError("$caller: needs a convex planar solid — " *
                           "nonconvex offsets are not supported"))
     end
-    if offset<0
-        for x in verts, q in 1:P
-            _dot3(planes[q],x)>bs[q]+1e-6 && throw(ArgumentError(
-                "$caller: Volume[$vt] is not oriented outward"))
-        end
-    else
-        for x in orig_verts, q in 1:P
-            kept[q] || continue
-            _dot3(planes[q],x)>bb[q]+1e-6 && throw(ArgumentError(
-                "$caller: Volume[$vt] is not oriented outward"))
-        end
+    for x in verts, q in 1:P
+        _dot3(planes[q],x)>bs[q]+1e-6 && throw(ArgumentError(
+            "$caller: Volume[$vt] is not oriented outward"))
+    end
+    # No face excluded: the thick solid is the offset solid itself.
+    if isempty(excl)
+        shell=_occ_solid_from_planes!(m,planes,bb,verts,caller)
+        return _model_occ_add_volume!(m,[shell];tag=requested)
     end
     # Per-plane polygon (member vertices sorted CCW about n̂); shared
     # points/lines publish once so every curve lands on two surfaces.
@@ -2445,92 +2447,55 @@ function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
     for i in 1:P
         length(polys[i])<3 && continue
         kept[i] || continue
-        w=poly_wire(polys[i],cw(offset<0 ? -1 : 1))
+        w=poly_wire(polys[i],cw(-1))
         off_face[i]=_model_occ_add_plane_surface!(m,[w])
     end
-    # Rim faces on excluded planes: outer wire + hole wire on the same
-    # plane, wound oppositely. `wires` come from the *outer* side of the
-    # wall (offset>0 → offset polygon, offset<0 → the original wire).
-    rim_face=Int[]
+    # Rim faces on excluded planes: the reused original outer wire and the
+    # offset-body polygon as its hole. The plane takes its axis from the
+    # reused wire, which winds about the excluded face's own record axis:
+    # when that face's use was reversed (a box's x-min face) the rim axis
+    # points into the wall, so the rim is reversed to face sgn·n̂ like the
+    # rest of the shell (unreversed, an open 2x3x4 box offset by -0.25
+    # measured 4.35417 for Gmsh's 8.6875).
+    rim_face=Tuple{Int,Int}[]
     for i in 1:P
         kept[i] && continue
         fid,_=fuses[i]
         outer0=kernel.shapes[fid].children[1]          # original outer wire
-        outer0_uses=kernel.shapes[outer0].geometry.uses
-        if offset<0
-            length(polys[i])>=3 || throw(ArgumentError(
-                "$caller: excluded Surface[$(ftags[i])] does not meet " *
-                "the offset body"))
-            # hole wound opposite the (reused) original outer wire —
-            # CW about n̂ normally, CCW when the source read inside-out
-            w=poly_wire(polys[i],!flipped)
-            face=_model_occ_add_plane_surface!(m,
-                [_model_occ_shape_tag(kernel,outer0,caller),w])
-        else
-            length(polys[i])>=3 || throw(ArgumentError(
-                "$caller: excluded Surface[$(ftags[i])] does not meet " *
-                "the offset body"))
-            wo=poly_wire(polys[i],cw(1))               # outer wire
-            wh=_occ_wire_from_uses!(m,
-                flipped ? collect(outer0_uses) :
-                    [(id,!r) for (id,r) in reverse(outer0_uses)],caller)
-            face=_model_occ_add_plane_surface!(m,[wo,wh])
+        length(polys[i])>=3 || throw(ArgumentError(
+            "$caller: excluded Surface[$(ftags[i])] does not meet " *
+            "the offset body"))
+        # hole wound opposite the (reused) original outer wire — CW about
+        # n̂ normally, CCW when the source read inside-out
+        w=poly_wire(polys[i],!flipped)
+        ft=_model_occ_add_plane_surface!(m,
+            [_model_occ_shape_tag(kernel,outer0,caller),w])
+        rid=kernel.bindings[(2,ft)]; rim=kernel.shapes[rid]
+        if _dot3(rim.geometry.geometry.axis,_occ3_scale(planes[i],sgn))<0
+            kernel.shapes[rid]=_ModelOCCShape(2,merge(rim.geometry,
+                (geometry=merge(rim.geometry.geometry,(reversed=true,)),)),
+                rim.children)
         end
-        push!(rim_face,face)
+        push!(rim_face,(i,ft))
     end
-    # Shell assembly. `add_surface_loop` bakes rev=false, so records are
-    # bound directly wherever flipped uses are needed. With no opening the
-    # result is two disconnected shells (outer wall + cavity); an opening
-    # joins everything into one shell through the rim faces.
-    shell_tags=Int[]
-    if isempty(excl)
-        # outer shell: offset>0 → offset faces (+n̂); offset<0 → original
-        outer_uses=Tuple{UInt64,Bool}[]
-        if offset>0
-            for (_,ft) in off_face
-                push!(outer_uses,(kernel.bindings[(2,ft)],false))
-            end
-        else
-            append!(outer_uses,fuses)
-        end
-        # cavity shell: offset>0 → original faces flipped (−n̂ into the
-        # void); offset<0 → offset faces (axis already −n̂).
-        inner_uses=Tuple{UInt64,Bool}[]
-        if offset>0
-            for (fid,rev) in fuses
-                push!(inner_uses,(fid,!rev))
-            end
-        else
-            for (_,ft) in off_face
-                push!(inner_uses,(kernel.bindings[(2,ft)],false))
-            end
-        end
-        push!(shell_tags,_occ_shell_from_uses!(m,outer_uses,caller))
-        push!(shell_tags,_occ_shell_from_uses!(m,inner_uses,caller))
-    else
-        shell_uses=Tuple{UInt64,Bool}[]
-        if offset<0
-            for i in 1:P
-                kept[i] && push!(shell_uses,fuses[i])
-            end
-            for (_,ft) in off_face
-                push!(shell_uses,(kernel.bindings[(2,ft)],false))
-            end
-        else
-            for (_,ft) in off_face
-                push!(shell_uses,(kernel.bindings[(2,ft)],false))
-            end
-            for i in 1:P                        # cavity walls: original
-                kept[i] && push!(shell_uses,(fuses[i][1],!fuses[i][2]))
-            end
-        end
-        for ft in rim_face
-            push!(shell_uses,(kernel.bindings[(2,ft)],false))
-        end
-        length(shell_uses)<4 && throw(ArgumentError(
-            "$caller: thick shell has too few faces"))
-        push!(shell_tags,_occ_shell_from_uses!(m,shell_uses,caller))
+    # Shell assembly: the kept original faces, the offset faces (axis
+    # already −n̂) and the rims form one shell. `add_surface_loop` bakes
+    # rev=false, so the uses are bound directly.
+    shell_uses=Tuple{UInt64,Bool}[]
+    for i in 1:P
+        kept[i] && push!(shell_uses,fuses[i])
     end
+    for (_,ft) in off_face
+        push!(shell_uses,(kernel.bindings[(2,ft)],false))
+    end
+    for (_,ft) in rim_face
+        rid=kernel.bindings[(2,ft)]
+        push!(shell_uses,(rid,get(kernel.shapes[rid].geometry.geometry,
+                                  :reversed,false)))
+    end
+    length(shell_uses)<4 && throw(ArgumentError(
+        "$caller: thick shell has too few faces"))
+    shell_tags=Int[_occ_shell_from_uses!(m,shell_uses,caller)]
     _model_occ_add_volume!(m,shell_tags;tag=requested)
 end
 
