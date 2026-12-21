@@ -869,8 +869,12 @@ end
         @test exec.errors==["syntax error (;)"]
     end
     mktemp() do path,io
-        write(io,"/* unterminated\n"); close(io)
-        @test_throws ArgumentError execute_geo(path)
+        # Gmsh 4.15.2 reports the open comment and keeps the statements
+        # before it (`gmsh -0`); the API raises it under AbortOnError = 2.
+        write(io,"Point(1) = {0, 0, 0, 1};\n/* unterminated\nPoint(2) = {1, 0, 0, 1};\n"); close(io)
+        exec=execute_geo(path)
+        @test exec.errors==["End of file in commented region"]
+        @test sort!(collect(keys(exec.model.points)))==[1]
     end
     mktemp() do path,io
         write(io,"Point(1) = {0, 0, 0, 1}};\nPoint(2) = {1, 0, 0, 1};\n")
