@@ -185,6 +185,7 @@ const _COMPILED_REGRESSIONS = (
     "structured/transfinite_ordinary_curves_test.jl",
     "structured/transfinite_volume_gmsh_corners_test.jl",
     "core/msh_ascii_scan_test.jl",
+    "interfaces/io_stl_binary_test.jl",
 )
 
 function _run_functional_files(paths)
