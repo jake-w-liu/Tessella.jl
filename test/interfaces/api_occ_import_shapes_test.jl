@@ -249,3 +249,29 @@ end
         A.finalize()
     end
 end
+
+@testset "Plane faces take the exact pcurve of a hole circle wound against them" begin
+    # Gmsh 4.15.2 writes cut(box 2x2x1, cylinder r=0.4) to IGES with every
+    # hole circle's normal opposite to its face's plane axis. Only circles
+    # agreeing with the axis got the exact 2-D circle; the others got a
+    # 17-sample fitted projection and the holed faces measured 3.4979419
+    # instead of 4-0.16π = 3.4973452 (Gmsh 3.4973452). Wound against the
+    # plane, the trace is the clockwise circle neg2d(circ2d).
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        occ.import_shapes(joinpath(FIX,"occ_iges_gmsh_holed_box.igs"))
+        occ.synchronize()
+        holed=[t for (_,t) in A.model.get_entities(2)
+               if A.model.get_type(2,t)=="Plane" && 3<occ.get_mass(2,t)<3.9]
+        @test length(holed)==2
+        for t in holed
+            @test occ.get_mass(2,t)≈4-0.16π rtol=1e-12
+            c=occ.get_center_of_mass(2,t)
+            @test c[1]≈1 && c[2]≈1
+        end
+    finally
+        A.finalize()
+    end
+end

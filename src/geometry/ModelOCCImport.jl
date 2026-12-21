@@ -713,15 +713,18 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
         haskey(base_pc,eid) && continue
         eg=kernel.shapes[eid].geometry.geometry
         eg.occ===:degenerate && continue
-        # On a plane the exact pcurve of a line, an agreeing conic or a
-        # B-spline (its projected poles) is known; a fitted projection
-        # of a B-spline hole put a plate's area off by 1.3e-4.
+        # On a plane the exact pcurve of a line, a conic or a B-spline (its
+        # projected poles) is known; a fitted projection of a B-spline hole
+        # put a plate's area off by 1.3e-4. A conic wound against the plane
+        # axis traces its 2-D image clockwise — the same circle with its
+        # parameter reversed, `neg2d` as the BREP reader writes it: Gmsh
+        # 4.15.2 writes every hole of an IGES box that way, and the fitted
+        # projection measured its holed faces 3.4979419 for 4-0.16π.
+        side=eg.occ in (:circle,:ellipse) ? BRep._brep_vdot(eg.n,base_g.axis) : 0.0
         base_pc[eid]=if fkind===:plane &&
-            (eg.occ===:line ||
-             (eg.occ in (:circle,:ellipse) &&
-              BRep._brep_vdot(eg.n,base_g.axis)>0.0) ||
-             _model_occ_plane_nurbs_edge(eg))
-            _model_occ_plane_pcurve(eg,base_g.center,base_g.X,base_g.Y)
+            (eg.occ===:line || side!=0.0 || _model_occ_plane_nurbs_edge(eg))
+            pc=_model_occ_plane_pcurve(eg,base_g.center,base_g.X,base_g.Y)
+            side<0.0 ? (neg2d=(pc,),) : pc
         else
             _trim_project_pcurve(m,kernel,base_g,eid,caller)
         end
