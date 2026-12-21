@@ -662,7 +662,16 @@ function _model_occ_add_volume!(m::GeoModel,shell_tags;tag=-1,autofix=true)
     end
     id=only(_model_occ_reserve_shapes(kernel,1,caller))
     _model_occ_restore_shells!(kernel,shell_ids,caller)
-    autofix && _model_occ_fix_solid_orientation!(kernel,shell_ids)
+    if autofix
+        for sid in _model_occ_fix_solid_orientation!(kernel,shell_ids)
+            # a surface loop published before keeps its GModel loop's tag
+            # with the turned signs
+            loop=get(kernel.shell_loops,sid,nothing)
+            (loop===nothing || !haskey(m.surface_loops,loop)) && continue
+            m.surface_loops[loop]=Int[(r ? -1 : 1)*_model_occ_shape_tag(kernel,f,caller)
+                                      for (f,r) in kernel.shapes[sid].geometry.uses]
+        end
+    end
     _model_occ_bind_shape!(kernel,3,allocated,id,
         _ModelOCCShape(3,(kind=:solid,),shell_ids))
     kernel.next_shape=id+UInt64(1)
@@ -672,8 +681,9 @@ end
 # `ShapeFix_Solid` ("make sure the volume is finite"): the first shell
 # bounds the solid from outside, the others are cavities — a shell whose
 # signed volume says otherwise is used the other way round. A shell the
-# measures cannot integrate keeps its orientation.
+# measures cannot integrate keeps its orientation. Returns the turned shells.
 function _model_occ_fix_solid_orientation!(kernel,shell_ids)
+    turned=UInt64[]
     for (k,sid) in enumerate(shell_ids)
         shell=kernel.shapes[sid]
         V=try
@@ -687,8 +697,9 @@ function _model_occ_fix_solid_orientation!(kernel,shell_ids)
         kernel.shapes[sid]=_ModelOCCShape(-2,merge(shell.geometry,
             (uses=Tuple{UInt64,Bool}[(f,!r) for (f,r) in shell.geometry.uses],)),
             shell.children)
+        push!(turned,sid)
     end
-    return nothing
+    return turned
 end
 
 function _model_occ_add_box!(m::GeoModel,x,y,z,dx,dy,dz;tag=-1)

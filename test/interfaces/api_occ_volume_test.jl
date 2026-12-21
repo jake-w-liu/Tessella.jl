@@ -409,6 +409,20 @@ end
             A.finalize()
         end
     end
+    # a loop synchronized before its volume turns it keeps its GModel loop,
+    # with the turned signs
+    occ=_occ_setup()
+    try
+        occ.add_box(0,0,0,4,4,4); occ.add_sphere(2,2,2,1); occ.synchronize()
+        l1=occ.add_surface_loop([1,2,3,4,5,6]); l2=occ.add_surface_loop([7])
+        occ.synchronize()
+        v=occ.add_volume([l1,l2]); occ.synchronize()
+        @test [t for (_,t) in A.model.get_boundary([(3,v)],false,true)]==[-1,-3,2,4,-5,6,-7]
+        loops=A._with_model(m->[m.surface_loops[l] for l in m.volumes[v]])
+        @test loops==[[-1,-3,2,4,-5,6],[-7]]
+    finally
+        A.finalize()
+    end
     # the cut box with a hole: Gmsh 4.15.2 27.9787614034, [-1,-2,+,4,-,6,-7]
     # (its ShapeFix_Shell re-binds faces 3 and 5 as 8 and 9); then meshes
     occ=_occ_setup()
