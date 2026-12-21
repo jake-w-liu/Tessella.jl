@@ -32,3 +32,33 @@ using Tessella
     @test ex.values["l5"]≈1.211056 atol=1e-6
     @test ex.lists["b"]==[6.0,7.0]
 end
+
+@testset "geo OCC curve loops chain in listed order" begin
+    # `addWire` builds the wire in listed order and reverses it when the
+    # first curve is negative; its face boundary then starts at the last
+    # listed curve. The built-in `SortEdgesInLoop` order used to win
+    # whenever it succeeded. Gmsh 4.15.2 Boundary/OrientedBoundary values.
+    dir=mktempdir()
+    path=joinpath(dir,"occloops.geo")
+    write(path,"""
+        SetFactory("OpenCASCADE");
+        Point(1)={0,0,0}; Point(2)={1,0,0}; Point(3)={1,1,0}; Point(4)={0,1,0};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Curve Loop(11) = {1,2,3,4}; Plane Surface(1) = {11};
+        Curve Loop(21) = {-4,-3,-2,-1}; Plane Surface(2) = {21};
+        Curve Loop(31) = {2,3,4,1}; Plane Surface(3) = {31};
+        Curve Loop(41) = {-1,-4,-3,-2}; Plane Surface(4) = {41};
+        Curve Loop(51) = {1,-4,3,-2}; Plane Surface(5) = {51};
+        b1() = Boundary{ Surface{1}; }; o1() = OrientedBoundary{ Surface{1}; };
+        b2() = Boundary{ Surface{2}; }; o2() = OrientedBoundary{ Surface{2}; };
+        b3() = Boundary{ Surface{3}; }; o3() = OrientedBoundary{ Surface{3}; };
+        b4() = Boundary{ Surface{4}; }; o4() = OrientedBoundary{ Surface{4}; };
+        b5() = Boundary{ Surface{5}; }; o5() = OrientedBoundary{ Surface{5}; };
+        """)
+    ex=execute_geo(path)
+    @test isempty(ex.errors)
+    @test [ex.lists["b$s"] for s in 1:5]==
+        [[1,2,3,4],[1,4,3,2],[2,3,4,1],[2,1,4,3],[1,2,3,4]]
+    @test [ex.lists["o$s"] for s in 1:5]==
+        [[1,2,3,4],[-1,-4,-3,-2],[2,3,4,1],[-2,-1,-4,-3],[1,2,3,4]]
+end

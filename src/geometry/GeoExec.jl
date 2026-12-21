@@ -32,8 +32,10 @@ selection, and checked mutation; entity lists can expand whole variables. Mesh 2
 runs through the native [`Model`](@ref) kernel. Boolean results own operation-time
 operand geometry. `Delete` also removes the operand's native encoding, target
 embeddings, and Physical memberships; a group and its name are removed when no
-members remain. Macros, extrusions, fillets, and general OCC
-BREP remain explicit blockers.
+members remain. Macros (`Macro`/`Function` with `Call`), extrusions and
+OpenCASCADE fillets execute natively; a statement without a native
+implementation, such as `HealShapes` or a periodic OpenCASCADE `BSpline`,
+reports an explicit error instead of an approximation.
 """
 module GeoExec
 # Runtime-selected CAD and meshing calls use inference barriers to bound parser compilation.
@@ -531,9 +533,10 @@ struct GeoExecution
     views::Vector
     # Statement-level diagnostics (`Error   : ...`) that Gmsh reports and
     # continues past — `yymsg(0)` parse diagnostics and recoverable
-    # statement failures. Empty for a clean run; `execute_geo` still
-    # throws for fatal input (unterminated statements, unmatched braces,
-    # resource bounds) exactly like upstream's parser aborts.
+    # statement failures, including a malformed end of file (unterminated
+    # statement, string, comment or brace), after which the complete
+    # statements still stand as in Gmsh. Empty for a clean run;
+    # `execute_geo` still throws for resource bounds.
     errors::Vector{String}
 end
 
@@ -602,6 +605,46 @@ function _geo_control_parse(line::AbstractString)
     return nothing
 end
 
+# Comment-free view of `text[from:end]` for control-header detection: `/* */`
+# and `//` comments (outside quotes) become spaces byte for byte, so indices
+# into the view are indices into `text`. `in_block` carries a block comment
+# still open from the previous line; returns `(view, in_block)`.
+function _geo_header_view(text::AbstractString,from::Int,in_block::Bool)
+    bytes=Vector{UInt8}(codeunits(text))
+    n=length(bytes);k=from;quote_byte=0x00
+    while k<=n
+        b=bytes[k]
+        if in_block
+            if b==UInt8('*') && k<n && bytes[k+1]==UInt8('/')
+                bytes[k]=0x20;bytes[k+1]=0x20;k+=2;in_block=false;continue
+            end
+            bytes[k]=0x20
+        elseif quote_byte!=0x00
+            b==quote_byte && (quote_byte=0x00)
+        elseif b==UInt8('"') || b==UInt8('\'')
+            quote_byte=b
+        elseif b==UInt8('/') && k<n && bytes[k+1]==UInt8('*')
+            bytes[k]=0x20;bytes[k+1]=0x20;k+=2;in_block=true;continue
+        elseif b==UInt8('/') && k<n && bytes[k+1]==UInt8('/')
+            fill!(view(bytes,k:n),0x20)
+            break
+        end
+        k+=1
+    end
+    return String(bytes),in_block
+end
+
+# `_geo_control_statement_open` on a header view, plus `:open` for a header
+# keyword whose bracket has not started yet (`If`, `For i In` at a line end)
+# while more lines follow.
+function _geo_header_control(view::AbstractString,i::Int,last::Int,more::Bool)
+    control=_geo_control_statement_open(view,i,last)
+    control===nothing && more && match(
+        r"^(?:If|ElseIf|For(?:\s+[A-Za-z_][A-Za-z0-9_]*(?:\s+In)?)?)\s*$",
+        SubString(view,i,last))!==nothing && return :open
+    return control
+end
+
 # Brace-aware statement split so BooleanDifference `{ Volume{1}; Delete; }{...};`
 # is one statement. Quoted strings and line/block comments are respected.
 # Control constructs (If/ElseIf/Else/EndIf, For/EndFor, While/EndWhile) carry no
@@ -615,9 +658,17 @@ end
 # line feeds stand (the scanner writes one `' '` per crossed line boundary —
 # `'\n'` inside quoted text — so each recorded offset marks one consumed
 # line, exactly like the flex scanner's `yylineno++`).
-function _geo_exec_statements(path::AbstractString)
+#
+# Input that ends inside a statement, a quoted string, a block comment or an
+# open brace throws by default. With `eof_errors` (a vector) the scan instead
+# drops that malformed tail and records `(kind, line, pending)` — the
+# condition (`:statement`, `:string`, `:comment`, `:brace`), the
+# `gmsh_yylineno - 1` value at end of file (the number of line feeds), and
+# whether a statement was still open — so the caller can report it like
+# Gmsh's lexer and parser do after the complete statements ran.
+function _geo_exec_statements(path::AbstractString;eof_errors=nothing)
     open(path,"r") do stream
-        _geo_exec_statements(stream)
+        _geo_exec_statements(stream;eof_errors=eof_errors)
     end
 end
 
@@ -643,7 +694,7 @@ function _geo_emit_statement!(statements,locs,buf,buf_nl,buf_line0,cur_line,line
     return nothing
 end
 
-function _geo_exec_statements(stream::Base.IO)
+function _geo_exec_statements(stream::Base.IO;eof_errors=nothing)
     statements=String[]
     locs=Tuple{Int,Vector{Int},Vector{Bool}}[]
     buf=IOBuffer()
@@ -691,20 +742,42 @@ function _geo_exec_statements(stream::Base.IO)
         while i<=last
             if !block_comment && quote_char=='\0' && !buf_has_content
                 control=_geo_control_statement_open(raw,i,last)
-                # The flex scanner has no line structure: an `If (a &&` header
-                # continues on the following lines (tutorials/t18.geo).
-                while control===:open && li<length(lines)
-                    li+=1;cur_line+=1
-                    next=lines[li]
-                    cur_lf=endswith(next,"\n") && !endswith(next,"\r\n")
-                    endswith(next,"\n") && (next=chop(next))
-                    endswith(next,"\r") && (next=chop(next))
-                    push!(line_lfs,cur_lf)
-                    raw=string(raw," ",_geo_strip_line_comment(next))
-                    last=lastindex(raw)
-                    control=_geo_control_statement_open(raw,i,last)
+                if control===:open || (control!==nothing && occursin('/',control[1])) ||
+                   (control===nothing && li<length(lines) &&
+                    match(r"^(?:If|ElseIf|For)\b",SubString(raw,i,last))!==nothing)
+                    # The flex scanner drops comments and has no line
+                    # structure: `If (a &&` continues on the following lines
+                    # (tutorials/t18.geo), `If (x /* c */)` and `For i In
+                    # {1:3 // c` read without their comments, and `For i In`
+                    # or `If` may take their bracket from a later line. Decide
+                    # on a comment-free view of the same byte length; `raw`
+                    # keeps the text the scan resumes in after the header.
+                    header_view,header_block=_geo_header_view(raw,i,false)
+                    control=_geo_header_control(header_view,i,last,li<length(lines))
+                    while control===:open && li<length(lines)
+                        li+=1;cur_line+=1
+                        next=lines[li]
+                        cur_lf=endswith(next,"\n") && !endswith(next,"\r\n")
+                        endswith(next,"\n") && (next=chop(next))
+                        endswith(next,"\r") && (next=chop(next))
+                        push!(line_lfs,cur_lf)
+                        next_view,header_block=_geo_header_view(
+                            next,firstindex(next),header_block)
+                        raw=string(raw," ",next)
+                        header_view=string(header_view," ",next_view)
+                        last=lastindex(raw)
+                        control=_geo_header_control(header_view,i,last,li<length(lines))
+                    end
                 end
-                control===:open && (control=_geo_control_statement(raw,i,last))
+                if control===:open
+                    # The header is still open at end of file.
+                    if eof_errors!==nothing
+                        push!(eof_errors,(kind=:statement,
+                            line=count(l->endswith(l,"\n"),lines),pending=true))
+                        return statements,locs
+                    end
+                    control=_geo_control_statement(raw,i,last)
+                end
                 if control!==nothing
                     take!(buf)
                     empty!(buf_nl)
@@ -813,6 +886,16 @@ function _geo_exec_statements(stream::Base.IO)
             push!(buf_nl,position(buf))
         end
     end
+    if eof_errors!==nothing && (quote_char!='\0' || block_comment || depth!=0)
+        # `parsestring`/`skipcomments` hit end of file (their own
+        # `Msg::Error`) and the parser then meets `$end` inside the open
+        # statement, which bison cannot recover: the tail is dropped.
+        pending=!isempty(strip(String(take!(buf))))
+        push!(eof_errors,(kind=quote_char!='\0' ? :string :
+                               block_comment ? :comment : :brace,
+                          line=count(l->endswith(l,"\n"),lines),pending=pending))
+        return statements,locs
+    end
     quote_char=='\0' || throw(ArgumentError("execute_geo: unterminated quoted string"))
     block_comment && throw(ArgumentError("execute_geo: unterminated block comment"))
     depth==0 || throw(ArgumentError("execute_geo: unmatched opening brace"))
@@ -852,10 +935,16 @@ function _geo_exec_statements(stream::Base.IO)
     elseif !isempty(tail)
         # Control keywords need no `;` upstream — a trailing `EndFor`,
         # `EndIf` or `Return` still takes its action at EOF. Ordinary
-        # unterminated text stays a hard error.
+        # unterminated text is an error: thrown, or collected in `eof_errors`.
         control=_geo_control_statement(tail,firstindex(tail),lastindex(tail))
-        control===nothing && throw(ArgumentError(
-            "execute_geo: unterminated statement: $tail"))
+        if control===nothing
+            eof_errors===nothing && throw(ArgumentError(
+                "execute_geo: unterminated statement: $tail"))
+            # `syntax error ()` at `$end`; the statement never runs.
+            push!(eof_errors,(kind=:statement,
+                              line=count(l->endswith(l,"\n"),lines),pending=true))
+            return statements,locs
+        end
         length(statements)<_MAX_GEO_EXEC_STATEMENTS || throw(ArgumentError(
             "execute_geo: input exceeds $_MAX_GEO_EXEC_STATEMENTS statements"))
         push!(statements,control[1])
@@ -890,7 +979,9 @@ Use `mesh_dim=1`, `2` or `3` to mesh curves, surfaces or volumes — multiple
 entities merge on bitwise coordinates like a `Mesh n` statement; `mesh_dim=0`
 only builds the model. Geometry statements outside the bounded
 subset and malformed input raise `ArgumentError` instead of being partially
-accepted. Every numeric parameter, entity tag, and numeric entity-list entry in a
+accepted, except a malformed end of file (unterminated statement, string,
+comment or brace): like Gmsh, it is reported after the complete statements
+ran, and those statements stand. Every numeric parameter, entity tag, and numeric entity-list entry in a
 supported statement accepts finite arithmetic, prior scalar bindings, pure
 numeric functions, and Gmsh's comparison, logical, and ternary operators.
 `If (expr) ... ElseIf (expr) ... Else ... EndIf` and
@@ -1102,12 +1193,29 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
     end
     context.exec_hook=src->Base.inferencebarrier(_geo_exec_value_term)(
         model,src,context,allocator_state)
-    statements,stmt_locs=_geo_exec_statements(path)
+    eof_errors=NamedTuple{(:kind,:line,:pending),Tuple{Symbol,Int,Bool}}[]
+    statements,stmt_locs=_geo_exec_statements(path;eof_errors=eof_errors)
     context.scan_options=Dict{String,Float64}()
     executed=Ref(0)
     transfinite_tri=Base.inferencebarrier(_exec_geo_statements!)(
         model,statements,stmt_locs,firstindex(statements),
         lastindex(statements),context,allocator_state,executed)
+    # A malformed end of file reports once every complete statement ran,
+    # where Gmsh's lexer and parser meet it: `End of file in string` /
+    # `End of file in commented region` (`Msg::Error`), then `syntax error
+    # ()` at `$end` for the open statement, on line `gmsh_yylineno - 1`.
+    # A file stopped by `Exit`, `Abort` or too many errors never got there.
+    # An unclosed brace reports at `$end` too; upstream would already
+    # resynchronize at the first `;` that cannot continue the list.
+    if !isempty(eof_errors) && context.stop===:run
+        record=only(eof_errors)
+        context.exec_line=record.line
+        record.kind===:string && _geo_msg_error!(context,"End of file in string")
+        record.kind===:comment &&
+            _geo_msg_error!(context,"End of file in commented region")
+        (record.kind!==:comment || record.pending) &&
+            _geo_yyerror!(context,"syntax error ()")
+    end
     # End-of-parse `synchronize` — the raw physical-group records materialize
     # into the observable view (`m.physical`), forwarding-declared members
     # resolve, and unknown members warn once.
@@ -1131,10 +1239,11 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
     # Statement-level diagnostics (`Error   : ...`) do not fail the run —
     # upstream reports them and continues; they surface on
     # `GeoExecution.errors`/`msg_error_count` like the Gmsh batch exit
-    # status. A `:toomany` stop is upstream's parser abort (>20 errors in
-    # one file), which does reject.
-    context.stop===:toomany && throw(ArgumentError(
-        "execute_geo: Too many errors: aborting parser..."))
+    # status. A `:toomany` stop (>20 errors in one file) is `ParseFile`
+    # breaking out of its loop after `Msg::Error("Too many errors: aborting
+    # parser...")`: the file stops there and the open still returns its
+    # model, as Gmsh 4.15.2 does at General.AbortOnError 0 and 1. (At 2 and
+    # above the first error already aborted through `_GeoImportAbort`.)
     # `Msg::Error` diagnostics (option writes, `Error(...)`) do not fail the
     # parse — they surface through `GeoExecution.msg_error_count`/`errors`
     # like the Gmsh batch exit code.
@@ -1642,9 +1751,26 @@ function _exec_geo_statements!(m::GeoModel,statements::Vector{String},
             end
             assigned===nothing || (transfinite_tri=assigned)
             # `Delete`-family statements already drove the allocator update
-            # inside `_geo_exec_delete!`; the observer skips them.
-            syntax_aborted || _geo_allocator_observe_statement!(
-                allocator_state,line,context,"execute_geo")
+            # inside `_geo_exec_delete!`; the observer skips them. It re-reads
+            # the statement's tag expressions: when that re-read fails (the
+            # statement already reported its own diagnostic, e.g. a tag
+            # outside Int32), the failure stays inside this statement and the
+            # allocator falls back to the model, its source of truth.
+            if !syntax_aborted
+                try
+                    _geo_allocator_observe_statement!(
+                        allocator_state,line,context,"execute_geo")
+                catch err
+                    err isa InterruptException && rethrow()
+                    (err isa ArgumentError || err isa _GeoSyntaxAbort) || rethrow()
+                    _geo_argerror_fatal(err) && rethrow()
+                    if allocator_state.factory===:opencascade
+                        Base.inferencebarrier(_geo_occ_allocator_resync!)(allocator_state,m)
+                    else
+                        _geo_allocator_resync_builtin_model!(allocator_state,m)
+                    end
+                end
+            end
             occ_sig!==nothing &&
                 (m.occ_kernel.next_shape,length(m.occ_kernel.bindings),
                  m.occ_kernel.maxima)!=occ_sig &&
@@ -2206,21 +2332,17 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
     # geometric edit, including when the tools are points or curves.
     isempty(operands.objects.dimtags) && return Float64[]
     # A captured Boolean result requires the upstream ordered image list.
-    # The orthogonal arrangement numbers fresh entities for spatial selection.
-    # Captures and diagonal lines use the BREP kernel after preflight.
-    declined=nothing
+    # The orthogonal arrangement keeps input tags like Gmsh's preserved
+    # numbering; it rebuilds the model destructively, so it applies only when
+    # both operands are deleted and no mesh size Field exists. Captures,
+    # diagonal lines and every other model use the BREP kernel.
     mixed=op===:fragments && any(e->e[1]<2,
         Iterators.flatten((operands.objects.dimtags,operands.tools.dimtags)))
-    if mixed
-        # A single fragment list uses an empty tool block. There is no
-        # tool to preserve in that form, even when Delete is omitted.
-        declined=!(operands.objects.delete &&
-                   (isempty(operands.tools.dimtags) || operands.tools.delete)) ?
-                "both operands need the Delete flag" :
-            !(context.fields===nothing || isempty(context.fields)) ?
-                "define mesh size Fields after the fragment" : nothing
-    end
-    if mixed && declined===nothing
+    # A single fragment list uses an empty tool block. There is no
+    # tool to preserve in that form, even when Delete is omitted.
+    if mixed && operands.objects.delete &&
+            (isempty(operands.tools.dimtags) || operands.tools.delete) &&
+            (context.fields===nothing || isempty(context.fields))
         plan=try
             Base.inferencebarrier(_geo_orthogonal_fragments)(
                 m,operands.objects.dimtags,operands.tools.dimtags;capture=!standalone)
@@ -2229,7 +2351,6 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
             _geo_occ_fail!(context,err,"Could not apply boolean operator")
             return Float64[]
         end
-        plan isa AbstractString && (declined=plan)
         if plan isa GeoModel
             _geo_occ_prepare_kernel!(plan,allocator_state)
             for name in fieldnames(GeoModel)
@@ -2239,11 +2360,6 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
             context.geo_changed=true
             return Float64[]
         end
-    end
-    if declined!==nothing
-        _geo_occ_fail!(context,ArgumentError("$caller: $declined"),
-                       "Could not apply boolean operator")
-        return Float64[]
     end
     out=Base.inferencebarrier(_geo_boolean_apply!)(m,op,operands.objects,operands.tools;
         context=context,allocator_state=allocator_state,caller=caller)
@@ -2992,9 +3108,60 @@ function _geo_exec_selector_term(m::GeoModel,raw::AbstractString,
         m,head[1],head[2],head[3],context,caller)
 end
 
+# Leading names that some value-term hook below takes (Extrude, Boolean*,
+# ShapeFromFile, the transform and OCC keywords of `_geo_exec_transform_term`,
+# the keyword selectors and the entity heads). Any other identifier is a
+# hook term only when `{` follows it (a `tSTRING '{' MultipleShape '}'`
+# action).
+const _GEO_VALUE_TERM_NAMES=Set{String}(("Extrude","BooleanDifference",
+    "BooleanUnion","BooleanIntersection","BooleanFragments","BooleanSection",
+    "BooleanFuse","BooleanCoherence","BooleanCommon","BooleanCut",
+    "ShapeFromFile","Split","Intersect","Ruled","Translate","Rotate","Dilate",
+    "Symmetry","Affine","Closest","Fillet","Chamfer","ThruSections",
+    "Physical","Parent","BoundingBox","Mass","CenterOfMass","MatrixOfInertia",
+    "Normal","Parametric","Color","Point","Curve","Line","Surface","Volume",
+    "GeoEntity"))
+
+@inline _geo_value_term_space(c::UInt8)=c==0x20 || 0x09<=c<=0x0d
+@inline _geo_value_term_head(c::UInt8)=
+    UInt8('A')<=c<=UInt8('Z') || UInt8('a')<=c<=UInt8('z') || c==UInt8('_')
+@inline _geo_value_term_word(c::UInt8)=
+    _geo_value_term_head(c) || UInt8('0')<=c<=UInt8('9')
+
+# True when no hook can take `raw`, decided on its bytes without copying:
+# the term starts with something other than an identifier, or with an
+# identifier outside `_GEO_VALUE_TERM_NAMES` that no `{` follows. A non-ASCII
+# byte where it could matter (Unicode spaces are stripped by the hooks)
+# leaves the decision to the hooks.
+function _geo_value_term_plain(raw::AbstractString)
+    raw isa Union{String,SubString{String}} || return false
+    n=ncodeunits(raw);i=1
+    @inbounds while i<=n && _geo_value_term_space(codeunit(raw,i))
+        i+=1
+    end
+    i>n && return true
+    @inbounds c=codeunit(raw,i)
+    c>=0x80 && return false
+    _geo_value_term_head(c) || return true
+    j=i+1
+    @inbounds while j<=n && _geo_value_term_word(codeunit(raw,j))
+        j+=1
+    end
+    SubString(raw,i,j-1) in _GEO_VALUE_TERM_NAMES && return false
+    @inbounds while j<=n && _geo_value_term_space(codeunit(raw,j))
+        j+=1
+    end
+    j>n && return true
+    @inbounds c=codeunit(raw,j)
+    return !(c==UInt8('{') || c>=0x80)
+end
+
 function _geo_exec_value_term(m::GeoModel,raw::AbstractString,
                               context::_GeoNumericContext,
                               allocator_state=nothing)
+    # Plain numeric terms (most terms of a loop body) skip the hooks' copies
+    # and regular-expression matches.
+    _geo_value_term_plain(raw) && return nothing
     extruded=Base.inferencebarrier(_geo_exec_extrude_term)(m,raw,context,allocator_state)
     extruded!==nothing && return extruded
     boolean=Base.inferencebarrier(_geo_exec_boolean_term)(m,raw,context,allocator_state)
@@ -3375,12 +3542,30 @@ function _geo_occ_orient_loop(m::GeoModel,ids::Vector{Int})
     end
     s==e || return (Int[],false)
     first(ids)<0 && (chain=reverse!(-chain))
-    # `BRepTools_WireExplorer` walks the closed wire from its first edge,
-    # the first curve listed (Gmsh 4.15.2's loft of twist.geo's loop
-    # {1:4} meets its faces along curves 1, -4, 3, -2)
-    k=findfirst(c->abs(c)==t0,chain)
+    # `BRepTools_WireExplorer` walks the closed wire from its first stored
+    # edge: the first curve listed (Gmsh 4.15.2's loft of twist.geo's loop
+    # {1:4} meets its faces along curves 1, -4, 3, -2), or, once
+    # `ShapeExtend_WireData::Reverse` has reversed the edge sequence of a
+    # wire whose first curve was negative, the last curve listed (Gmsh
+    # 4.15.2: {-4,-3,-2,-1} bounds its face by -1,-4,-3,-2 and
+    # {-1,-4,-3,-2} by -2,-1,-4,-3).
+    start=first(ids)<0 ? abs(last(ids)) : t0
+    k=findfirst(c->abs(c)==start,chain)
     chain=vcat(chain[k:end],chain[1:k-1])
     return (chain,true)
+end
+
+# A `Curve Loop` record: under OpenCASCADE `addWire` chains the curves in
+# their listed order (`_geo_occ_orient_loop`); the built-in
+# `SortEdgesInLoop` stays the fallback for lists `MakeWire` cannot chain in
+# order (Gmsh rejects those with "Curve loop is not closed"; Tessella keeps
+# sorting them) and is the only rule under the built-in factory.
+function _geo_curve_loop_order(m::GeoModel,curves::Vector{Int},occ::Bool)
+    if occ
+        (ordered,ok)=_geo_occ_orient_loop(m,curves)
+        ok && return (ordered,true)
+    end
+    return _geo_sort_loop_partial(m,curves)
 end
 
 # `SortEdgesInLoop` (`reorient=false`) — chains signed curve tags by oriented
@@ -3748,11 +3933,12 @@ end
 _gmsh_sign(x::Integer)=sign(x)
 
 # `GEO_Internals::synchronize` — the physical pass rebuilds entity physicals
-# from the raw group records (`orientedPhysicals` on): member `num` resolves
-# the entity `abs(num)` and stores the signed entity-level physical
-# `gmsh_sign(num) * Num` (`gmsh_sign(0) == 0`, so member `0` lands in physical
-# group `0`); the observable group view is then keyed by `abs` of those stored
-# values. Unresolvable members are skipped with Gmsh's sync-time warning; a
+# from the raw group records. With `orientedPhysicals` on (the default)
+# member `num` resolves the entity `abs(num)` and stores the signed
+# entity-level physical `gmsh_sign(num) * Num` (`gmsh_sign(0) == 0`, so member
+# `0` lands in physical group `0`); with it off, `num` itself and `Num`. The
+# observable group view is then keyed by `abs` of those stored values.
+# Unresolvable members are skipped with Gmsh's sync-time warning; a
 # duplicated entity appears once in each view list (its last entity-level
 # physical wins the position).
 # `GModel::getNumMeshElements()` for a `.geo` execution — elements merged by a
@@ -3809,13 +3995,19 @@ function _geo_sync_physical_view!(m::GeoModel,context::_GeoNumericContext)
                   Int64(2)^Int64(32))+Int64(typemin(Int32))
             return d<0
         end)
+    # `Geometry.OrientedPhysicals` is read at each sync, like upstream's
+    # `CTX::instance()->geom.orientedPhysicals`. When it is 0 a member resolves
+    # its raw signed tag (so `-1` is an unknown entity, skipped with the
+    # warning) and the entity stores the unsigned group tag.
+    oriented=something(_geo_option_number(context,"Geometry",0,
+                                          "OrientedPhysicals"),1.0)!=0
     for (dim,tag) in group_keys
         word=("point","curve","surface","volume")[dim+1]
         for member in raw[(dim,tag)]
-            entity=abs(member)
+            entity=oriented ? abs(member) : member
             if Base.inferencebarrier(_has_entity)(m,dim,entity)
                 ep=get!(m.entity_physicals,(dim,entity),Int[])
-                p=_gmsh_sign(member)*tag
+                p=oriented ? _gmsh_sign(member)*tag : tag
                 p in ep || push!(ep,p)
             else
                 _geo_msg_warn!(context,
@@ -3893,12 +4085,15 @@ function _geo_exec_physical_modify!(m::GeoModel,dim::Int,op::AbstractString,
             delete!(context.raw_physicals,(dim,tag))
             # `DeletePhysicalX` routes through `GModel::removePhysicalGroup`
             # with the raw tag: it erases the `(dim, tag)` name binding and
-            # strips stored entity memberships whose `abs` equals the tag.
-            # For a negative raw tag `abs(p) == tag` can never hold, so a `-=`
-            # that empties group `-4` leaves the `-4` memberships on the
-            # entities — they only disappear on the next clearing sync.
+            # strips stored memberships whose `abs` equals the tag from the
+            # entities of that dimension only (`getEntities(entities, dim)`),
+            # so a merged mesh's same-numbered group of another dimension
+            # survives. For a negative raw tag `abs(p) == tag` can never hold,
+            # so a `-=` that empties group `-4` leaves the `-4` memberships on
+            # the entities — they only disappear on the next clearing sync.
             delete!(m.physical_names,(dim,tag))
             for (ekey,pnums) in m.entity_physicals
+                ekey[1]==dim || continue
                 filter!(p->abs(p)!=tag,pnums)
             end
         end
@@ -4477,8 +4672,11 @@ function _geo_multiple_shape_element!(m::GeoModel, s0::AbstractString,
         return (Base.inferencebarrier(_geo_shape_action!)(m,name,inner,context,caller;
                                    allocator_state=allocator_state),s,true)
     end
+    # Other definitions (`Box(10) = {..};`, `Plane Surface(1) = {..};`) run
+    # under the statement's factory like the entity-keyword ones above.
     (startswith(s,"(") || match(r"^[A-Za-z_]",s)!==nothing) &&
-        return Base.inferencebarrier(_geo_shape_definition_element!)(m,s0,context,caller)
+        return Base.inferencebarrier(_geo_shape_definition_element!)(m,s0,context,caller,
+                                              allocator_state)
     _geo_selector_abort(s)
 end
 
@@ -4593,48 +4791,70 @@ function _geo_shape_action!(m::GeoModel, name::AbstractString,
         dropped && _geo_yyerror!(context,"Could not apply operation on shapes")
         return out===nothing ? NTuple{2,Int}[] : out
     elseif name in ("Boundary","CombinedBoundary","OrientedBoundary",
-                    "OrientedCombinedBoundary")
+                    "OrientedCombinedBoundary","PointsOf")
+        # `GModel::getBoundaryTags`: the inputs are walked in their own order
+        # (dimensions are not regrouped) and each one appends its boundary:
+        # a Volume its faces and a Surface its curves in the face's own order
+        # (signed only for the Oriented forms; the input sign is ignored), a
+        # Curve its begin and end Points (swapped for a negative tag, also
+        # under PointsOf), a Point nothing (itself under PointsOf). PointsOf
+        # appends each Surface/Volume's own sorted vertex set, so Points
+        # shared by several inputs repeat. The Combined forms cancel even
+        # incidences per dimension and emit Points, Curves, then Surfaces,
+        # each by absolute tag, the surviving entry keeping its sign.
         combined=occursin("Combined",name)
         oriented=occursin("Oriented",name)
+        recursive=name=="PointsOf"
         entries=NTuple{2,Int}[];failed=false
-        for d in sort!(unique!(first.(inner));rev=true)
-            d==0 && continue   # Points have no boundary (Gmsh returns none)
-            # Unknown entities are upstream `Msg::Error`s ("Unknown model
-            # <kind> with tag <n>") — skipped while the boundary still
-            # applies to the rest; any drop ends in the recoverable
-            # `yymsg(0)` "Could not apply operation on shapes".
-            group=NTuple{2,Int}[]
-            for (ed,t) in inner
-                ed==d || continue
-                if Base.inferencebarrier(_geo_geo_entity_known)(m,d,abs(t))
-                    push!(group,(d,t))
-                else
-                    failed=true
-                    _geo_msg_error!(context,"Unknown model " *
-                        "$(_GEO_MODEL_NOUNS[d+1]) with tag $(abs(t))")
-                end
+        function add_entry!(entry::NTuple{2,Int})
+            length(entries)<_MAX_GEO_LIST_ITEMS || throw(ArgumentError(
+                "$caller: $name expands beyond $_MAX_GEO_LIST_ITEMS entities"))
+            push!(entries,entry)
+            return nothing
+        end
+        for (d,signed_tag) in inner
+            tag=abs(signed_tag)
+            if d==0
+                # GModel has no diagnostic for an unknown vertex here.
+                recursive && Base.inferencebarrier(_geo_geo_entity_known)(m,0,tag) &&
+                    add_entry!((0,tag))
+                continue
             end
-            isempty(group) && continue
-            if oriented
-                for (_,signed_tag) in Iterators.flatten(
-                        Base.inferencebarrier(_model_direct_boundary)(
-                            m,d,t,caller;canonical_orientation=false)
-                        for (_,t) in group)
-                    push!(entries,(d-1,abs(signed_tag)))
+            # Unknown entities are upstream `Msg::Error`s ("Unknown model
+            # curve/face/region with tag <n>") — skipped while the query still
+            # applies to the rest; any drop ends in the recoverable `yymsg(0)`
+            # "Could not apply operation on shapes".
+            if !(1<=d<=3 && Base.inferencebarrier(_geo_geo_entity_known)(m,d,tag))
+                failed=true
+                _geo_msg_error!(context,"Unknown model " *
+                    "$(("curve","face","region")[clamp(d,1,3)]) with tag $tag")
+                continue
+            end
+            if d==1
+                for (_,point) in Base.inferencebarrier(_model_direct_boundary)(
+                        m,1,signed_tag,caller;canonical_orientation=true)
+                    add_entry!((0,abs(point)))
+                end
+            elseif recursive
+                points=Int[abs(point) for (_,point) in
+                    Base.inferencebarrier(Model._model_recursive_boundary)(m,d,tag,caller)]
+                for point in sort!(unique!(points))
+                    add_entry!((0,point))
                 end
             else
-                for tag in Base.inferencebarrier(_model_boundary)(
-                        m,group,caller;
-                        combined=combined,max_entities=_MAX_GEO_LIST_ITEMS)
-                    push!(entries,(d-1,tag))
+                for (child_dim,child) in Base.inferencebarrier(_model_direct_boundary)(
+                        m,d,tag,caller;canonical_orientation=true)
+                    add_entry!((child_dim,oriented ? child : abs(child)))
                 end
             end
         end
+        if combined
+            entries=NTuple{2,Int}[entry for entry in
+                Base.inferencebarrier(Model._model_combined_boundary)(
+                    Tuple{Int,Int}[entry for entry in entries])]
+        end
         failed && _geo_yyerror!(context,"Could not apply operation on shapes")
         return entries
-    elseif name=="PointsOf"
-        return NTuple{2,Int}[(0,t) for t in Base.inferencebarrier(_model_points_of)(
-            m,inner,"$caller: PointsOf")]
     end
     # `yymsg(0, "Unknown action on multiple shapes '%s'")` — recoverable, the
     # action contributes nothing.
@@ -5681,11 +5901,11 @@ function _geo_exec_extrude_run!(m::GeoModel,entities,params,blmeta,delta,
         # Under `SetFactory("OpenCASCADE")` upstream's parser action calls
         # `OCC_Internals::extrude`/`revolve`: the sweep runs in the OCC kernel
         # with OCC numbering (no GEO chapeau points or axis centres), and the
-        # created shapes are published by the synchronization. A profile the
-        # OCC sweep does not cover yet keeps the built-in sweep.
-        tags=_geo_exec_occ_extrude_run!(m,entities,params,delta,revolve,
-                                        context,caller,allocator_state)
-        tags===nothing || return tags
+        # created shapes are published by the synchronization. A sweep the
+        # OCC kernel cannot build is a recoverable failure; the built-in sweep
+        # is no stand-in (other tags, geometry types and surfaces).
+        return _geo_exec_occ_extrude_run!(m,entities,params,delta,revolve,
+                                          context,caller,allocator_state)
     end
     tags=revolve===nothing ?
         extrude_entities!(m,entities,delta;params=params,
@@ -5711,13 +5931,14 @@ end
 # free tag in exploration order — a rectangle's prism has laterals 2–5 and
 # top 6, where the built-in kernel's shared `newreg` counter gives 13…26 —
 # and the parsed `Layers` record goes to the sweep verbatim. The OCC sweep
-# rejects the profiles it does not cover before it touches the registry;
-# `nothing` then leaves the statement to the built-in sweep.
+# rejects the profiles it does not cover before it touches the registry; the
+# statement then reports upstream's `Could not extrude shapes` and its value
+# is the empty list (`$$` holds the failed sweep's empty `outDimTags`).
 function _geo_exec_occ_extrude_run!(m::GeoModel,entities,params,delta,revolve,
                                     context::_GeoNumericContext,
                                     caller::AbstractString,allocator_state)
     shapes=NTuple{2,Int}[(dim,abs(tag)) for (dim,tag) in entities]
-    isempty(shapes) && return nothing
+    isempty(shapes) && return Float64[]
     kernel=_geo_occ_prepare_kernel!(m,allocator_state)
     # a statement without `Layers` carries an empty record: no mesh transport
     layered=params!==nothing && !isempty(params.layers) ? params : nothing
@@ -5731,8 +5952,11 @@ function _geo_exec_occ_extrude_run!(m::GeoModel,entities,params,delta,revolve,
                 revolve.axis...,revolve.angle;params_override=layered)
         end
     catch err
+        err isa InterruptException && rethrow()
         err isa ArgumentError || rethrow()
-        return nothing
+        _geo_argerror_fatal(err) && rethrow()
+        _geo_occ_fail!(context,err,"Could not extrude shapes")
+        return Float64[]
     end
     _geo_occ_finish!(m,context)
     return Float64[Float64(t) for (_,t) in out]
@@ -6163,6 +6387,60 @@ end
 # a positive tag binds verbatim.
 _geo_occ_requested_tag(tag::Int,zero_literal::Bool)=tag>0 ? tag : -1
 
+# `Spline`/`BSpline`/`Bezier`/`Nurbs` under `SetFactory("OpenCASCADE")` run
+# `OCC_Internals::addSpline`/`addBSpline`/`addBezier` (Gmsh.y), not the
+# built-in curve records: a Spline is OCC's C2 interpolation with chord-length
+# parameters (the built-in Catmull-Rom curve is a different shape), BSpline
+# and Bezier keep OCC's knot parametrization, and an end that misses its end
+# pole gets a new vertex. `_addBSpline` checks the tag, the pole count and
+# then each pole, with these messages; kernel failures are the recoverable
+# "Could not add <what>" after the kernel's own error.
+function _geo_occ_curve_statement!(m::GeoModel,context::_GeoNumericContext,
+        family::Symbol,tag::Int,zero_literal::Bool,points::Vector{Int},
+        what::AbstractString,caller::AbstractString,allocator_state;
+        degree::Union{Nothing,Int}=nothing,knots::Vector{Float64}=Float64[],
+        multiplicities::Vector{Int}=Int[])
+    kernel=_geo_occ_prepare_kernel!(m)
+    _geo_dup_entity!(context,haskey(m.curves,tag) || haskey(kernel.bindings,(1,tag)),
+                     :curve,what,tag,zero_literal,allocator_state) && return nothing
+    if length(points)<2
+        _geo_msg_error!(context,"Number of control points should be at least 2")
+        _geo_yyerror!(context,"Could not add $what")
+        return nothing
+    end
+    for point in points
+        (haskey(m.points,point) || haskey(kernel.bindings,(0,point))) && continue
+        _geo_msg_error!(context,"Unknown OpenCASCADE point with tag $point")
+        _geo_yyerror!(context,"Could not add $what")
+        return nothing
+    end
+    tolerance=something(_geo_option_number(context,"Geometry",0,"Tolerance"),1e-8)
+    requested=_geo_occ_requested_tag(tag,zero_literal)
+    try
+        _geo_occ_bind_entities!(m,[(0,point) for point in points],kernel,caller)
+        if family===:spline
+            Base.inferencebarrier(Model._model_occ_add_spline!)(m,points;
+                tag=requested,tolerance=tolerance)
+        elseif family===:bezier
+            Base.inferencebarrier(Model._model_occ_add_bezier!)(m,points;tag=requested)
+        elseif degree===nothing
+            Base.inferencebarrier(Model._model_occ_add_bspline!)(m,points;
+                tag=requested,tolerance=tolerance)
+        else
+            Base.inferencebarrier(Model._model_occ_add_bspline!)(m,points;
+                tag=requested,tolerance=tolerance,degree=degree,knots=knots,
+                multiplicities=multiplicities)
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        err isa ArgumentError || rethrow()
+        _geo_occ_fail!(context,err,"Could not add $what")
+        return nothing
+    end
+    Base.inferencebarrier(_geo_occ_finish!)(m,context)
+    return nothing
+end
+
 # After statements the text observer cannot model (OCC-only creates and the
 # topology rewrites below), rebuild live sets and counters from the synced
 # model and carry the kernel loop maxima across — upstream `newcl`/`newsl`
@@ -6420,56 +6698,65 @@ function _geo_exec_occ_shape_def!(m::GeoModel,s::AbstractString,
     end
     if (mm=match(
             r"^(BSpline|Bezier)\s+Surface\s*\(\s*(.*?)\s*\)\s*=\s*(.*?)\s*;$",s))!==nothing
-        family=mm.captures[1]=="BSpline" ? :bspline : :bezier
-        caller="execute_geo: $(mm.captures[1]) Surface"
+        family=String(mm.captures[1])
+        caller="execute_geo: $family Surface"
+        word="$family surface"
         (tag,zero_literal)=_geo_exec_def_tag(
             mm.captures[2],context,"$caller tag")
-        # `{{row},{row},...}` — upstream accepts a `ListOfLists` of control
-        # point rows (each row a `{tags}` group) as well as a flat list.
-        raw=String(strip(mm.captures[3]))
-        points=Int[]
-        if startswith(raw,"{") && startswith(strip(raw[2:end]),"{")
-            inner=String(strip(raw[2:prevind(raw,end)]))
-            while !isempty(inner)
-                startswith(inner,"{") || _geo_selector_abort(inner)
-                (row,inner)=_geo_balanced_group(inner,caller)
-                append!(points,_geo_exec_entity_rhs_tags(
-                    "{"*row*"}",context,"$caller control points";
-                    abs_refs=true,allow_empty=true))
-                inner=String(strip(inner))
-                startswith(inner,",") &&
-                    (inner=String(strip(inner[2:end])))
-            end
-        else
-            append!(points,_geo_exec_entity_rhs_tags(
-                raw,context,"$caller control points";
-                abs_refs=true,allow_empty=true))
+        # `tBSpline|tBezier tSurface '(' FExpr ')' tAFFECT ListOfDouble` lists
+        # curve loops, not control points: upstream fills exactly one of them
+        # with `addBSplineFilling`/`addBezierFilling(num, wires[0])` (Gmsh.y;
+        # both rules print the BSpline wording for a wrong loop count).
+        wires=_geo_exec_entity_rhs_tags(
+            mm.captures[3],context,"$caller curve loops";
+            signed=true,allow_empty=true)
+        if length(wires)!=1
+            _geo_yyerror!(context,
+                "OpenCASCADE BSpline filling requires a single curve loop")
+            return
         end
         _geo_dup_entity!(context,
             haskey(m.surfaces,tag)||haskey(kernel.bindings,(2,tag)),
-            :surface,"$(family) surface",tag,zero_literal,allocator_state) && return
-        # `addBSplineSurface(tag, pointTags)` derives the u count as
-        # `sqrt(|points|)` — a non-square grid is an upstream addX failure.
-        nu=isqrt(length(points))
-        if nu*nu!=length(points)
+            :surface,word,tag,zero_literal,allocator_state) && return
+        wire=only(wires)
+        if !(wire>0 && (haskey(m.loops,wire) || haskey(kernel.bindings,(-1,wire))))
             _geo_msg_error!(context,
-                "Number of control points $(length(points)) is not a square")
-            _geo_yyerror!(context,"Could not add $(family) surface")
+                "Unknown OpenCASCADE curve loop with tag $wire")
+            _geo_yyerror!(context,"Could not add $word")
             return
         end
         try
-            for p in points
-                Base.inferencebarrier(_geo_occ_pipe_vertex!)(m,p,kernel,caller)
+            Base.inferencebarrier(_geo_occ_wire_tag!)(m,wire,kernel,caller)
+            uses=kernel.shapes[kernel.bindings[(-1,wire)]].geometry.uses
+            # `GeomFill_BSplineCurves` converts every edge to a B-spline; the
+            # Bezier filling keeps only `Geom_BezierCurve` edges and reports
+            # each other one. Both accept two to four boundary curves.
+            curves=length(uses)
+            if family=="Bezier"
+                curves=0
+                for (edge,_) in uses
+                    kind=get(kernel.shapes[edge].geometry,:kind,nothing)
+                    if kind===:bezier || kind===:tensor_bezier
+                        curves+=1
+                    else
+                        _geo_msg_error!(context,
+                            "Bounding curve for Bezier filling should be a Bezier curve")
+                    end
+                end
             end
-            family===:bspline ?
-                Base.inferencebarrier(Model._model_occ_add_bspline_surface!)(m,points,nu;
-                    tag=_geo_occ_requested_tag(tag,zero_literal)) :
-                Base.inferencebarrier(Model._model_occ_add_bezier_surface!)(m,points,nu;
-                    tag=_geo_occ_requested_tag(tag,zero_literal))
+            if !(2<=curves<=4)
+                _geo_msg_error!(context,
+                    "$family filling requires between 2 and 4 boundary $family curves")
+                _geo_yyerror!(context,"Could not add $word")
+                return
+            end
+            Base.inferencebarrier(Model._model_occ_surface_filling)(m,
+                _geo_occ_requested_tag(tag,zero_literal),wire;
+                caller="OCC.add$(family)Filling")
         catch err
             err isa InterruptException && rethrow()
             err isa ArgumentError || rethrow()
-            _geo_occ_fail!(context,err,"Could not add $(family) surface")
+            _geo_occ_fail!(context,err,"Could not add $word")
             return
         end
         Base.inferencebarrier(_geo_occ_finish!)(m,context)
@@ -7656,10 +7943,15 @@ function _geo_exec_transfinite_curve!(m::GeoModel,list_raw::AbstractString,
                  String(strip(using_tail)))
         um===nothing && throw(ArgumentError(
             "$caller: expected `Using <law> <coefficient>`"))
-        kind=get(_GEO_TRANSFINITE_CURVE_LAWS,um.captures[1],nothing)
-        kind===nothing && throw(ArgumentError(
-            "$caller: unknown transfinite mesh type $(repr(um.captures[1]))"))
         coef=_geo_eval_numeric(um.captures[2],context,"$caller coefficient")
+        kind=get(_GEO_TRANSFINITE_CURVE_LAWS,um.captures[1],nothing)
+        if kind===nothing
+            # `TransfiniteType` reports the name with `yymsg(0)` once the
+            # coefficient has reduced and falls back to Progression; the
+            # constraint still applies with the given coefficient.
+            _geo_yyerror!(context,"Unknown transfinite mesh type")
+            kind=:progression
+        end
     end
     isfinite(coef) || throw(ArgumentError(
         "$caller: coefficient must be finite"))
@@ -7751,17 +8043,33 @@ function _geo_exec_transfinite_surface!(m::GeoModel,body::AbstractString,
                     for v in values]
     end
     list=_geo_constraint_list(list_raw,context,caller;allow_all=true)
+    # `GEO_Internals::setTransfiniteSurface` always sets the method and the
+    # arrangement: a corner count other than 3 or 4 is a `Msg::Error` that
+    # leaves the corners automatic, and an unknown corner Point is a
+    # `Msg::Error` that skips only that Point. An OpenCASCADE surface reaches
+    # only the grammar's `GFace` branch, which reports both cases through
+    # `yymsg(0)`.
     function apply(tag::Int,corner_tags::Vector{Int})
-        if !isempty(corner_tags)
-            length(corner_tags) in (3,4) || throw(ArgumentError(
-                "$caller: Transfinite surface requires 3 or 4 corner points"))
+        occ=haskey(m.occ_kernel.bindings,(2,tag))
+        kept=Int[]
+        if length(corner_tags) in (0,3,4)
             for point_tag in corner_tags
-                haskey(m.points,point_tag) || throw(ArgumentError(
-                    "$caller: unknown corner Point[$point_tag]"))
+                if haskey(m.points,point_tag)
+                    push!(kept,point_tag)
+                elseif occ
+                    _geo_yyerror!(context,"Unknown model point with tag $point_tag")
+                else
+                    _geo_msg_error!(context,"Unknown GEO point $point_tag")
+                end
             end
+        elseif occ
+            _geo_yyerror!(context,
+                "Transfinite surface requires 3 or 4 corners vertices")
+        else
+            _geo_msg_error!(context,
+                "Transfinite surface requires 3 or 4 corner points")
         end
-        m.meshing.transfinite_surfaces[tag]=(
-            arrangement=mode,corners=copy(corner_tags))
+        m.meshing.transfinite_surfaces[tag]=(arrangement=mode,corners=kept)
         return nothing
     end
     list===nothing && return (foreach(
@@ -7799,12 +8107,22 @@ function _geo_exec_transfinite_volume!(m::GeoModel,body::AbstractString,
         length(corner_tags) in (6,8) && (corners=corner_tags)
     end
     list=_geo_constraint_list(list_raw,context,caller;allow_all=true)
+    # `GEO_Internals::setTransfiniteVolume` sets the method first; an unknown
+    # corner Point is a `Msg::Error` that skips only that Point (`yymsg(0)` on
+    # the grammar's `GRegion` branch for an OpenCASCADE volume).
     function apply(tag::Int,corner_tags::Vector{Int})
+        occ=haskey(m.occ_kernel.bindings,(3,tag))
+        kept=Int[]
         for point_tag in corner_tags
-            haskey(m.points,point_tag) || throw(ArgumentError(
-                "$caller: unknown corner Point[$point_tag]"))
+            if haskey(m.points,point_tag)
+                push!(kept,point_tag)
+            elseif occ
+                _geo_yyerror!(context,"Unknown model point with tag $point_tag")
+            else
+                _geo_msg_error!(context,"Unknown GEO point $point_tag")
+            end
         end
-        m.meshing.transfinite_volumes[tag]=copy(corner_tags)
+        m.meshing.transfinite_volumes[tag]=kept
         return nothing
     end
     list===nothing && return (foreach(
@@ -7957,8 +8275,11 @@ function _geo_split_curve_impl!(m::GeoModel,curve_tag::Int,
             "Cannot split curve $curve_tag with type $type_id")
         return nothing
     end
-    controls=kind==:line ? collect(m.curves[curve_tag]) :
-             copy(m.curve_control_points[curve_tag])
+    # `c->Control_Points` for every type: a multi-point `Line` is a polyline
+    # whose interior points are break candidates; a two-point Line stores
+    # only its end points.
+    controls=haskey(m.curve_control_points,curve_tag) ?
+        copy(m.curve_control_points[curve_tag]) : collect(m.curves[curve_tag])
     breaks=Set(point_tags)
     a,b=m.curves[curve_tag]
     periodic=a==b
@@ -7992,9 +8313,11 @@ function _geo_split_curve_impl!(m::GeoModel,curve_tag::Int,
     for nodes in runs
         tag=old_new_reg ? _geo_newreg_alloc!(m,1,caller) :
             _alloc_tag!(m,1,0,caller)
+        # A `Line` run of more than two points stays a polyline, stored like
+        # the `Line` statement stores one.
         _geo_store_curve!(m,tag,nodes;
             kind=kind==:line ? nothing : kind,
-            control_points=kind!=:line)
+            control_points=kind!=:line || length(nodes)>2)
         push!(new_tags,tag)
     end
     for (loop,signed_curves) in m.loops
@@ -8088,14 +8411,18 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         entities=Base.inferencebarrier(_geo_shape_list_entities!)(
             m,inner,context,caller;signed_tags=true,
             allocator_state=allocator_state)
-        # `GModel::remove` reports each unresolved entity as a
-        # `Msg::Error` and still removes the rest — the deletion itself
-        # skips missing tags like upstream's best-effort removal.
-        for (d,t) in entities
-            (0<=d<=3 && Base.inferencebarrier(_geo_geo_entity_known)(m,d,abs(t))) &&
-                continue
-            _geo_msg_error!(context,"Unknown model " *
-                "$(_GEO_MODEL_NOUNS[clamp(d,0,3)+1]) with tag $(abs(t))")
+        # A missing entity is no error upstream: `GEO_Internals::remove`
+        # skips unknown tags silently and marks the internals changed, so the
+        # grammar never reaches `GModel::remove`; `OCC_Internals::remove`
+        # issues `Msg::Warning` for each entity it does not bind. The
+        # deletion itself removes the rest.
+        if allocator_state!==nothing && allocator_state.factory===:opencascade
+            for (d,t) in entities
+                (0<=d<=3 && Base.inferencebarrier(_geo_geo_entity_known)(m,d,abs(t))) &&
+                    continue
+                _geo_msg_warn!(context,
+                    "Unknown OpenCASCADE entity of dimension $d with tag $t")
+            end
         end
         removed=Base.inferencebarrier(_geo_delete_entities!)(m,entities;recursive=recursive)
         # `GModel::remove` unbinds every OCC-resident entity it deletes —
@@ -8403,14 +8730,17 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         # FExpr-comma components, not a RecursiveListOfDouble: `a[]` splices
         # and `:` ranges are syntax errors upstream.
         values=_geo_exec_vexpr(mm.captures[2],4,context,"$caller coordinates")
-        lc=values[4]
+        # The `tPoint` action multiplies the coordinates and the mesh size by
+        # `Geometry.ScalingFactor` before adding the point in either kernel.
+        scale=something(_geo_option_number(context,"Geometry",0,"ScalingFactor"),1.0)
+        x,y,z,lc=scale*values[1],scale*values[2],scale*values[3],scale*values[4]
         # `AddToTemporaryBoundingBox` — every `Point` statement feeds the
         # parse-time `CTX::instance()->lc` (also on a failed add upstream).
-        _geo_exec_temp_bbox_add!(context,values[1],values[2],values[3])
+        _geo_exec_temp_bbox_add!(context,x,y,z)
         _geo_dup_entity!(context,haskey(m.points,trunc(Int,tag)),
                          :point,"point",tag,zero_literal,allocator_state) &&
             return
-        t=Base.inferencebarrier(add_point!)(m,values[1],values[2],values[3];
+        t=Base.inferencebarrier(add_point!)(m,x,y,z;
                    tag=tag,mesh_size=lc>0 ? lc : 1.0,
                    _zero_literal=zero_literal)
         # `gmshVertex` keeps the `lc` component verbatim — `lc <= 0` is the
@@ -8620,6 +8950,11 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         points=_geo_exec_entity_rhs_tags(
             mm.captures[2],context,"$caller control points";
             abs_refs=true,allow_empty=true)
+        if allocator_state!==nothing && allocator_state.factory===:opencascade
+            _geo_occ_curve_statement!(m,context,:spline,tag,zero_literal,points,
+                                      "spline",caller,allocator_state)
+            return
+        end
         _geo_dup_entity!(context,haskey(m.curves,trunc(Int,tag)),
                          :curve,"spline",tag,zero_literal,allocator_state) &&
             return
@@ -8643,6 +8978,11 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         points=_geo_exec_entity_rhs_tags(
             mm.captures[2],context,"$caller control points";
             abs_refs=true,allow_empty=true)
+        if allocator_state!==nothing && allocator_state.factory===:opencascade
+            _geo_occ_curve_statement!(m,context,:bspline,tag,zero_literal,points,
+                                      "BSpline",caller,allocator_state)
+            return
+        end
         _geo_dup_entity!(context,haskey(m.curves,trunc(Int,tag)),
                          :curve,"BSpline",tag,zero_literal,allocator_state) &&
             return
@@ -8666,6 +9006,11 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         points=_geo_exec_entity_rhs_tags(
             mm.captures[2],context,"$caller control points";
             abs_refs=true,allow_empty=true)
+        if allocator_state!==nothing && allocator_state.factory===:opencascade
+            _geo_occ_curve_statement!(m,context,:bezier,tag,zero_literal,points,
+                                      "Bezier",caller,allocator_state)
+            return
+        end
         _geo_dup_entity!(context,haskey(m.curves,trunc(Int,tag)),
                          :curve,"Bezier",tag,zero_literal,allocator_state) &&
             return
@@ -8705,7 +9050,24 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         isempty(order_raw) && throw(ArgumentError(
             "$caller: Nurbs requires an `Order` expression"))
         knots=_geo_numeric_list_values(knots_raw,context,"$caller knots")
-        _geo_eval_numeric(order_raw,context,"$caller Order")
+        order=_geo_eval_numeric(order_raw,context,"$caller Order")
+        if allocator_state!==nothing && allocator_state.factory===:opencascade
+            # `degree = (int)Order`; consecutive knots within 1e-12 merge into
+            # one knot with a multiplicity; the weights stay unit.
+            occ_knots=Float64[];occ_multiplicities=Int[]
+            for (i,knot) in enumerate(knots)
+                if i==1 || abs(knot-knots[i-1])>1e-12
+                    push!(occ_knots,knot);push!(occ_multiplicities,1)
+                else
+                    occ_multiplicities[end]+=1
+                end
+            end
+            _geo_occ_curve_statement!(m,context,:bspline,tag,zero_literal,points,
+                "nurbs",caller,allocator_state;
+                degree=Int(_geo_signed_gmsh_int_value(order,"$caller Order")),
+                knots=occ_knots,multiplicities=occ_multiplicities)
+            return
+        end
         _geo_dup_entity!(context,haskey(m.curves,trunc(Int,tag)),
                          :curve,"nurbs",tag,zero_literal,allocator_state) &&
             return
@@ -8750,15 +9112,11 @@ function _exec_line!(m::GeoModel,line::AbstractString,
                                 literal_zero=zero_literal)
         delete!(m.derived_loops,t)
         if all(id->haskey(m.curves,abs(id)),curves)
-            # `SortEdgesInLoop` stores the chained prefix even on a dead-end.
-            (ordered,ok)=Base.inferencebarrier(_geo_sort_loop_partial)(m,curves)
-            if !ok && allocator_state!==nothing &&
-               allocator_state.factory===:opencascade
-                # OCC `addWire` ignores the curve signs: `MakeWire` orients
-                # each connected edge itself (twist.geo's ellipse loop).
-                (occ_ordered,occ_ok)=_geo_occ_orient_loop(m,curves)
-                occ_ok && ((ordered,ok)=(occ_ordered,true))
-            end
+            # OCC `addWire` chains the listed curves (twist.geo's ellipse
+            # loop, reversed-wire starts); `SortEdgesInLoop` stores the
+            # chained prefix even on a dead-end.
+            (ordered,ok)=Base.inferencebarrier(_geo_curve_loop_order)(m,curves,
+                allocator_state!==nothing && allocator_state.factory===:opencascade)
             m.loops[t]=ordered
             ok || (_geo_msg_error!(context,"Curve loop $t is wrong");
                    _geo_yyerror!(context,"Could not add curve loop"))
@@ -9149,8 +9507,11 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         t=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
         (found,ok)=Base.inferencebarrier(_geo_curve_found_points!)(m,context,points,t)
         Base.inferencebarrier(_geo_line_tolerance_warn!)(m,context,found,t)
+        # The same `addLine` as `Line(n)`: under OpenCASCADE the edge carries
+        # its arc-length line parametrization.
+        occ=allocator_state!==nothing && allocator_state.factory===:opencascade
         Base.inferencebarrier(_geo_store_curve!)(m,t,found;control_points=length(found)>2,
-            native_geo=allocator_state===nothing || allocator_state.factory!==:opencascade)
+            geometry=occ ? Base.inferencebarrier(_geo_occ_line_geometry)(m,found) : nothing,native_geo=!occ)
         ok || _geo_yyerror!(context,"Could not add line")
         return
     elseif (mm=match(
@@ -9276,6 +9637,14 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             "ShapeFromFile only available with OpenCASCADE geometry kernel")
         return
     elseif match(r"^HealShapes\b",line)!==nothing
+        # Under OpenCASCADE `healShapes` unbinds every entity and rebinds the
+        # healed compound with automatic tags (Box(5) and Box(9) come back as
+        # Volumes 1 and 2), even with every healing option off. That
+        # renumbering is not reproduced, so the statement is an explicit
+        # blocker rather than a silent no-op.
+        allocator_state!==nothing && allocator_state.factory===:opencascade &&
+            throw(ArgumentError("execute_geo: HealShapes is not implemented " *
+                "(Gmsh rebinds every OpenCASCADE entity with new tags)"))
         _geo_yyerror!(context,
             "HealShapes only available with OpenCASCADE geometry kernel")
         return
@@ -9664,12 +10033,15 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         return
     elseif (mm=match(
             r"^Mesh\.TransfiniteTri\s*=\s*(.*?)\s*;$",line)) !== nothing
-        value=_geo_eval_numeric(mm.captures[1],context,
-                                "execute_geo: Mesh.TransfiniteTri")
-        isinteger(value) || throw(ArgumentError(
-            "execute_geo: Mesh.TransfiniteTri must be 0 or 1 (got $value)"))
-        Base.inferencebarrier(set_transfinite_tri!)(m,Int(value))
-        return Int(value)
+        caller="execute_geo: Mesh.TransfiniteTri"
+        value=_geo_eval_numeric(mm.captures[1],context,caller)
+        # `opt_mesh_transfinite_tri` stores `(int)val`, which reads back
+        # verbatim; the three-sided algorithm runs for any nonzero value.
+        _geo_store_option_number!(context,"Mesh",0,"TransfiniteTri",value,caller)
+        flag=iszero(something(
+            _geo_option_number(context,"Mesh",0,"TransfiniteTri"),0.0)) ? 0 : 1
+        Base.inferencebarrier(set_transfinite_tri!)(m,flag)
+        return flag
     elseif startswith(line,"Coherence")
         throw(ArgumentError(
             "execute_geo: unknown coherence command: $line"))
@@ -9682,7 +10054,13 @@ function _exec_line!(m::GeoModel,line::AbstractString,
                                       "Geometry.ExtrudeReturnLateralEntities")
         length(vals)==1 || throw(ArgumentError(
             "Geometry.ExtrudeReturnLateralEntities expects a scalar value"))
-        context.extrude_return_lateral=!iszero(vals[1])
+        # `opt_geometry_extrude_return_lateral` stores `(int)val`, which reads
+        # back verbatim and gates the lateral entities of `Extrude` lists.
+        _geo_store_option_number!(context,"Geometry",0,
+            "ExtrudeReturnLateralEntities",vals[1],
+            "execute_geo: Geometry.ExtrudeReturnLateralEntities")
+        context.extrude_return_lateral=!iszero(something(_geo_option_number(
+            context,"Geometry",0,"ExtrudeReturnLateralEntities"),1.0))
         return
     elseif (fm=match(r"^Field\s*\[\s*(.*?)\s*\]\s*=\s*([A-Za-z][A-Za-z0-9_]*)\s*;?$",
                      line))!==nothing
@@ -10019,7 +10397,7 @@ function _geo_exec_field_declare!(context::_GeoNumericContext,tag_src,kind::Stri
     end
     curvature=_geo_option_number(context,"Mesh",0,"MeshSizeFromCurvature")
     fields[tag]=GeoFieldSpec(tag,kind,Dict{String,String}(),String[],
-        curvature===nothing ? 0 : Int(curvature))
+        curvature===nothing ? 0 : _geo_signed_gmsh_int_value(curvature,caller))
     return nothing
 end
 
@@ -10044,7 +10422,7 @@ function _geo_exec_background_mesh_view!(index_src,
     curvature=_geo_option_number(context,"Mesh",0,"MeshSizeFromCurvature")
     fields[tag]=GeoFieldSpec(tag,"PostView",
         Dict{String,String}("ViewIndex"=>string(index)),String[],
-        curvature===nothing ? 0 : Int(curvature))
+        curvature===nothing ? 0 : _geo_signed_gmsh_int_value(curvature,caller))
     context.background_field=tag
     if allocator_state!==nothing
         push!(allocator_state.live_fields,tag)
@@ -10412,16 +10790,19 @@ function _geo_exec_visibility!(m::GeoModel,line::AbstractString,
     head===nothing && throw(ArgumentError(
         "execute_geo: malformed visibility statement: $line"))
     visible=head.captures[1]=="Show"
-    s=String(strip(s[nextind(s,lastindex(head.captures[1])+1):end]))
+    s=String(strip(s[nextind(s,lastindex(head.match)):end]))
     caller="execute_geo: $(head.captures[1])"
-    # Deprecated string form: `Show "text"` shows every entity whose name
-    # matches — Tessella stores names but a wildcard match over all names is
-    # still faithful.
-    if (qm=match(r"^\"(.*)\"\s*;?$",s))!==nothing ||
-       (qm=match(r"^'(.*)'\s*;?$",s))!==nothing
-        needle=String(qm.captures[1])
-        for ((dim,tag),name) in m.entity_names
-            name==needle && (m.entity_visibility[(dim,tag)]=visible)
+    # `Show {:}`/`Hide {:}` (`tDOTS` is `:` or `...`) and the deprecated
+    # `Show "text"`/`Hide "text"` forms are `setVisibility(-1, visible)`:
+    # every model entity, whatever the string says. Neither has a
+    # `Recursive` production.
+    quoted=match(r"^(?:\"[^\"]*\"|'[^']*')\s*;?$",s)!==nothing
+    dots=match(r"^\{\s*(?::|\.\.\.)\s*\}\s*;?$",s)!==nothing
+    if quoted || dots
+        recursive && _geo_syntax_abort(quoted ? "\"" :
+            (occursin("...",s) ? "..." : ":"))
+        for key in Base.inferencebarrier(Model.model_entities)(m)
+            m.entity_visibility[key]=visible
         end
         return nothing
     end
@@ -10565,6 +10946,12 @@ function _geo_parse_color_expr(s::AbstractString,context::_GeoNumericContext,
         end
         haskey(_GEO_COLOR_NAMES,word) &&
             return _GEO_COLOR_NAMES[word],rest
+        # `GetColorForString` misses: the recoverable `Unknown color` and the
+        # table's terminating entry (opaque black) as the color.
+        if !occursin('.',word)
+            _geo_yyerror!(context,"Unknown color '$word'")
+            return (0,0,0,255),rest
+        end
     end
     throw(ArgumentError("$caller: unrecognized color expression: $src"))
 end
@@ -10830,9 +11217,10 @@ function _geo_mesh_1d_options(m::GeoModel,context::_GeoNumericContext,
         msg->_geo_msg_error!(context,msg),
         Ref(Model._model_native_random_seed(Int(something(opt("RandomSeed"),1.0)))),
         something(opt("RandomFactor3D"),1e-12),
-        Int(something(opt("Optimize"),1.0)),
+        # `opt_mesh_optimize`/`opt_mesh_optimize_netgen` store `(int)val`.
+        iopt("Optimize",1.0),
         something(opt("OptimizeThreshold"),0.3),
-        Int(something(opt("OptimizeNetgen"),0.0)),
+        iopt("OptimizeNetgen",0.0),
         m.meshing.aniso_max)
 end
 
@@ -13138,10 +13526,10 @@ end
 
 include("GeoMeshImport.jl")
 
-# Lowest free Surface tag for an imported STL discrete surface — the same
-# `API.mesh.import_stl` allocation rule, extended over imported mesh entities
-# and the live mesh authority so a merged STL can never shadow an entity a
-# previous `Include`/`Merge` created.
+# Surface tag for an imported STL discrete surface: `GModel::readSTL` takes
+# `getMaxElementaryNumber(2) + 1`, counted over model, imported and live
+# mesh entities so a merged STL never shadows one a previous `Include` or
+# `Merge` created.
 function _geo_stl_surface_tag(m::GeoModel)
     occupied=Set{Int}()
     for (dim,tag) in Model.model_entities(m)
@@ -13163,11 +13551,7 @@ function _geo_stl_surface_tag(m::GeoModel)
             end
         end
     end
-    tag=1
-    while tag in occupied
-        tag+=1
-    end
-    return tag
+    return maximum(occupied;init=0)+1
 end
 
 # Parsed `.pos` views for the running execution, keyed on the numeric context.
@@ -13856,7 +14240,7 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
         # MSH2 elementary / MSH4 entity classification the simplex `read_msh`
         # folds away. `.stl` takes the same channel: `read_stl` welds the
         # facet soup into a surface `Mesh`, a temporary MSH 2.2 bridge encodes
-        # it under the lowest free Surface tag, and the importer publishes it
+        # it under the next Surface tag, and the importer publishes it
         # as a discrete Surface — matching `GModel::readSTL`'s discreteFace.
         if ext==".stl"
             io_mod=getfield(parentmodule(@__MODULE__),:IO)
@@ -13868,6 +14252,10 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
             end
             return nothing
         end
+        # OpenFile resets Geometry.MatchMeshScaleFactor to 1 whenever it
+        # reads an MSH file without matching it to the model.
+        _geo_match_active(m,context) ||
+            (context.option_numbers[("Geometry",0,"MatchMeshScaleFactor")]=1.0)
         _geo_import_mesh_file!(m,context,file,caller)
         return nothing
     end
@@ -14413,11 +14801,22 @@ function _geo_exec_save!(m::GeoModel,path::AbstractString,
     return nothing
 end
 
+# Upstream `SystemCallExe` drops the command's result (`CreateProcessW` on
+# Windows, `system` elsewhere), so a command that exits with a nonzero status
+# leaves the script running without a diagnostic. Only a failure to launch
+# the command is reported, as a recoverable statement error. The message
+# omits the command text, which must not be read as an executor bound.
 function _geo_system_call(command::AbstractString,caller::AbstractString;
                           wait::Bool=true)
     isempty(strip(command)) && return nothing
-    cmd=Sys.iswindows() ? `cmd /c $command` : `sh -c $command`
-    wait ? run(cmd) : run(cmd;wait=false)
+    cmd=ignorestatus(Sys.iswindows() ? `cmd /c $command` : `sh -c $command`)
+    try
+        wait ? run(cmd) : run(cmd;wait=false)
+    catch err
+        err isa InterruptException && rethrow()
+        throw(ArgumentError("$caller: could not launch the command " *
+            "($(nameof(typeof(err))))"))
+    end
     return nothing
 end
 

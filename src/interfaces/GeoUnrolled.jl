@@ -7,8 +7,9 @@ action. Every model entity emits one `.geo` statement in a fixed order:
 followed by its `Transfinite Curve`, each surface preceded by its lazily
 emitted `Curve Loop`s and followed by `Transfinite Surface`/`Recombine
 Surface`/`In` embeds, each volume preceded by its `Surface Loop`s and
-followed by `Transfinite Volume`, then physical groups. Periodic
-constraints and `Nurbs`/`BSpline Surface`/`Nurbs Surface` records do not
+followed by `Transfinite Volume`, then physical groups. `Nurbs` curves
+write their control points, knots and degree like `gmshEdge::writeGEO`.
+Periodic constraints and `BSpline Surface`/`Nurbs Surface` records do not
 serialize into the unrolled format upstream and are dropped, matching the
 observed 4.15.2 output.
 """
@@ -40,6 +41,45 @@ function _unrolled_curve_statement(tag,kind,curves,control_points)
     verts=kind==:line ? collect(get(curves,tag,(0,0))) :
           get(control_points,tag,Int[])
     return "$kw($tag) = {$(join(verts,", "))};"
+end
+
+# `gmshEdge::writeGEO` for `MSH_SEGM_NURBS`: control points with a line
+# break after every eighth, the stored (float) knots with one after every
+# fifth, then the inferred degree.
+function _unrolled_nurbs_statement(tag,points,record)
+    io=IOBuffer()
+    print(io,"Nurbs($tag) = {")
+    for (i,point) in enumerate(points)
+        i>1 && print(io,", ")
+        print(io,point)
+        i%8==0 && i!=length(points) && print(io,"\n")
+    end
+    print(io,"}\n  Knots {")
+    for (j,knot) in enumerate(record.knots)
+        j>1 && print(io,", ")
+        print(io,_gnum(knot))
+        j%5==0 && j!=length(record.knots) && print(io,"\n        ")
+    end
+    print(io,"}\n  Order $(record.deg);")
+    return String(take!(io))
+end
+
+# A curve has a `.geo` statement when its kind has one and its record keeps
+# the point list that statement needs. OpenCASCADE curves keep analytic
+# geometry instead (a circle without its centre point) and have none.
+function _unrolled_curve_writable(m,tag,kind)
+    kind===:line && return true
+    points=get(m.curve_control_points,tag,nothing)
+    points===nothing && return false
+    all(point->haskey(m.points,point),points) || return false
+    kind===:circle && return length(points)==3
+    kind===:ellipse && return length(points)==4
+    kind in (:spline,:bspline,:bezier,:polyline) && return length(points)>=2
+    if kind===:nurbs
+        record=get(m.curve_geometry,tag,nothing)
+        return record!==nothing && hasproperty(record,:knots) && hasproperty(record,:deg)
+    end
+    return false
 end
 
 # `Physical Dim = {…}` with an auto-assigned tag does not serialize
@@ -75,11 +115,22 @@ function write_geo_unrolled(io::IO,m::GeoModel)
     for line in point_lines
         println(io,line)
     end
+    # Entities without a `.geo` statement are omitted together with every
+    # loop, shell, embedding and group member that uses them; a warning
+    # reports them. Gmsh writes such models to `.xao` instead.
+    dropped=(Set{Int}(),Set{Int}(),Set{Int}())
     for tag in sort!(collect(keys(m.curves)))
         kind=get(m.curve_types,tag,:line)
         # `GEdge::writeGEO` returns early for `MSH_SEGM_BND_LAYER` — a
         # boundary-layer chapeau has no `.geo` statement.
-        kind in (:nurbs,:boundary_layer) && continue
+        kind===:boundary_layer && continue
+        _unrolled_curve_writable(m,tag,kind) || (push!(dropped[1],tag);continue)
+        if kind===:nurbs
+            # `gmshEdge::writeGEO` returns right after a Nurbs statement.
+            println(io,_unrolled_nurbs_statement(tag,m.curve_control_points[tag],
+                m.curve_geometry[tag]))
+            continue
+        end
         println(io,_unrolled_curve_statement(
             tag,kind,m.curves,m.curve_control_points))
         tf=get(m.meshing.transfinite_curves,tag,nothing)
@@ -90,11 +141,23 @@ function write_geo_unrolled(io::IO,m::GeoModel)
             println(io,"Transfinite Curve {$signed} = $(tf.num_nodes) " *
                 "Using $kindname $(_gnum(tf.coef));")
         end
+        # `gmshEdge::writeGEO` spells a reversed curve mesh `Reverse Line`.
+        get(m.meshing.reverse,(1,tag),false) && println(io,"Reverse Line {$tag};")
     end
     emitted_loops=Set{Int}()
+    loop_written(loop)=haskey(m.loops,loop) &&
+        !any(curve->abs(curve) in dropped[1],m.loops[loop])
     for tag in sort!(collect(keys(m.surfaces)))
         stype=get(m.surface_types,tag,:plane)
         stype in (:nurbs,:bspline_surface,:nurbs_surface) && continue
+        loops=m.surfaces[tag]
+        # `GFace::writeGEO` writes a non-planar surface only as a 3- or
+        # 4-sided `Surface`, the one form that reads back.
+        if !all(lp->loop_written(abs(lp)),loops) || (stype!==:plane &&
+                !(length(loops)==1 && length(m.loops[abs(only(loops))]) in (3,4)))
+            push!(dropped[2],tag)
+            continue
+        end
         for lp in m.surfaces[tag]
             loop=abs(lp)
             loop in emitted_loops && continue
@@ -113,17 +176,24 @@ function write_geo_unrolled(io::IO,m::GeoModel)
            haskey(m.meshing.recombine,(3,tag))
             println(io,"Recombine Surface {$tag};")
         end
+        get(m.meshing.reverse,(2,tag),false) && println(io,"Reverse Surface {$tag};")
         for (edim,etag) in get(m.embeds,(2,tag),NTuple{2,Int}[])
+            edim==1 && etag in dropped[1] && continue
             # `GFace::writeGEO` spells embedded curves `Line {..}`.
             println(io,"$(edim==1 ? "Line" : _DIM_NAMES[edim+1]) {$etag} In Surface {$tag};")
         end
     end
     for tag in sort!(collect(keys(m.loops)))
         tag in emitted_loops && continue
+        loop_written(tag) || continue
         println(io,"Curve Loop($tag) = {$(join(m.loops[tag],", "))};")
     end
     emitted_surface_loops=Set{Int}()
+    shell_written(loop)=haskey(m.surface_loops,loop) &&
+        !any(surface->abs(surface) in dropped[2],m.surface_loops[loop])
     for tag in sort!(collect(keys(m.volumes)))
+        all(lp->shell_written(abs(lp)),m.volumes[tag]) ||
+            (push!(dropped[3],tag);continue)
         for lp in m.volumes[tag]
             loop=abs(lp)
             loop in emitted_surface_loops && continue
@@ -132,24 +202,34 @@ function write_geo_unrolled(io::IO,m::GeoModel)
         end
         println(io,"Volume($tag) = {$(join(m.volumes[tag],", "))};")
         corners=get(m.meshing.transfinite_volumes,tag,nothing)
-        corners===nothing || isempty(corners) ||
-            println(io,"Transfinite Volume {$tag} = {$(join(corners,","))};")
+        # `GRegion::writeGEO` writes a transfinite volume without corners too.
+        corners===nothing || println(io,isempty(corners) ?
+            "Transfinite Volume {$tag};" :
+            "Transfinite Volume {$tag} = {$(join(corners,","))};")
         for (edim,etag) in get(m.embeds,(3,tag),NTuple{2,Int}[])
+            1<=edim<=2 && etag in dropped[edim] && continue
             println(io,"$(edim==1 ? "Line" : _DIM_NAMES[edim+1]) {$etag} In Volume {$tag};")
         end
     end
     for tag in sort!(collect(keys(m.surface_loops)))
         tag in emitted_surface_loops && continue
+        shell_written(tag) || continue
         println(io,"Surface Loop($tag) = {$(join(m.surface_loops[tag],", "))};")
     end
     for key in sort!(collect(keys(m.physical)))
         dim,tag=key
-        entities=m.physical[key]
+        entities=dim==0 ? m.physical[key] :
+            [entity for entity in m.physical[key] if !(abs(entity) in dropped[dim])]
         isempty(entities) && continue
         name=get(m.physical_names,key,nothing)
         println(io,_unrolled_physical_statement(dim,tag,name) *
             "{$(join(entities,", "))};")
     end
+    counts=length.(dropped)
+    sum(counts)==0 || @warn "Exporting non 'built-in' CAD kernel entities in .geo " *
+        "format is for debugging only: $(counts[1]) curves, $(counts[2]) surfaces " *
+        "and $(counts[3]) volumes have no .geo statement and are omitted with the " *
+        "entities that use them"
     return nothing
 end
 

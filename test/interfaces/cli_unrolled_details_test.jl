@@ -74,3 +74,114 @@ end
         @test line.msh==1 && size(line.nodes,2)==1
     end
 end
+
+# `GRegion::writeGEO` writes `Transfinite Volume {t};` for a transfinite
+# volume declared without corners (Gmsh 4.15.2 `-0` output).
+@testset "CLI -0 writes a transfinite volume without corners" begin
+    mktempdir() do dir
+        geo=joinpath(dir,"cube.geo")
+        write(geo,"""
+            Point(1)={0,0,0}; Point(2)={1,0,0}; Point(3)={1,1,0}; Point(4)={0,1,0};
+            Point(5)={0,0,1}; Point(6)={1,0,1}; Point(7)={1,1,1}; Point(8)={0,1,1};
+            Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+            Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+            Line(9)={1,5}; Line(10)={2,6}; Line(11)={3,7}; Line(12)={4,8};
+            Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+            Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+            Curve Loop(3)={1,10,-5,-9}; Plane Surface(3)={3};
+            Curve Loop(4)={2,11,-6,-10}; Plane Surface(4)={4};
+            Curve Loop(5)={3,12,-7,-11}; Plane Surface(5)={5};
+            Curve Loop(6)={4,9,-8,-12}; Plane Surface(6)={6};
+            Surface Loop(1)={1,2,3,4,5,6}; Volume(1)={1};
+            Transfinite Curve{:} = 3; Transfinite Surface{:}; Transfinite Volume{1};
+            """)
+        out=joinpath(dir,"cube.geo_unrolled")
+        Tessella.CLI.main([geo,"-0","-o",out])
+        @test occursin("Volume(1) = {1};\nTransfinite Volume {1};\n",read(out,String))
+    end
+end
+
+# Reversed curve and surface meshes survive `-0` (Gmsh 4.15.2 writes this
+# exact text: `Reverse Line` after the curve, `Reverse Surface` after
+# `Recombine Surface`).
+@testset "CLI -0 writes reversed curve and surface meshes" begin
+    mktempdir() do dir
+        geo=joinpath(dir,"reverse.geo")
+        write(geo,"""
+            Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Point(3)={1,1,0,0.5}; Point(4)={0,1,0,0.5};
+            Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+            Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+            Recombine Surface{1};
+            Reverse Curve{1};
+            Reverse Surface{1};
+            """)
+        out=joinpath(dir,"reverse.geo_unrolled")
+        Tessella.CLI.main([geo,"-0","-o",out])
+        @test read(out,String)=="""
+            cl__1 = 0.5;
+            Point(1) = {0, 0, 0, cl__1};
+            Point(2) = {1, 0, 0, cl__1};
+            Point(3) = {1, 1, 0, cl__1};
+            Point(4) = {0, 1, 0, cl__1};
+            Line(1) = {1, 2};
+            Reverse Line {1};
+            Line(2) = {2, 3};
+            Line(3) = {3, 4};
+            Line(4) = {4, 1};
+            Curve Loop(1) = {1, 2, 3, 4};
+            Plane Surface(1) = {1};
+            Recombine Surface {1};
+            Reverse Surface {1};
+            """
+    end
+end
+
+# `gmshEdge::writeGEO` writes a Nurbs curve with its float knots and
+# inferred degree and returns before any `Transfinite Curve` (Gmsh 4.15.2
+# writes this exact text).
+@testset "CLI -0 writes Nurbs curves" begin
+    mktempdir() do dir
+        geo=joinpath(dir,"nurbs.geo")
+        write(geo,"""
+            Point(1)={0,0,0,0.1}; Point(2)={1,1,0,0.1}; Point(3)={2,-1,0,0.1}; Point(4)={3,0,0,0.1};
+            Nurbs(1) = {1,2,3,4} Knots {0,0,0,0.1,1,1,1} Order 2;
+            Transfinite Curve{1} = 5;
+            """)
+        out=joinpath(dir,"nurbs.geo_unrolled")
+        Tessella.CLI.main([geo,"-0","-o",out])
+        @test read(out,String)=="""
+            cl__1 = 0.1;
+            Point(1) = {0, 0, 0, cl__1};
+            Point(2) = {1, 1, 0, cl__1};
+            Point(3) = {2, -1, 0, cl__1};
+            Point(4) = {3, 0, 0, cl__1};
+            Nurbs(1) = {1, 2, 3, 4}
+              Knots {0, 0, 0, 0.1000000014901161, 1
+                    , 1, 1}
+              Order 2;
+            """
+    end
+end
+
+# OpenCASCADE circles keep analytic geometry and have no `.geo` statement.
+# The writer omits them with the loops, faces, shells and volumes that use
+# them and warns, instead of writing `Circle(14) = {};`, which Gmsh 4.15.2
+# rejects ("Circle requires 3 points"); Gmsh exports such models to `.xao`.
+@testset "-0 output omits curves without a .geo statement" begin
+    mktempdir() do dir
+        geo=joinpath(dir,"cut.geo")
+        write(geo,"""
+            SetFactory("OpenCASCADE");
+            Box(1) = {0,0,0,1,1,1};
+            Sphere(2) = {0,0,0,0.35};
+            BooleanDifference(3) = { Volume{1}; Delete; }{ Volume{2}; Delete; };
+            """)
+        model=Tessella.GeoExec.execute_geo(geo).model
+        io=IOBuffer()
+        @test_logs (:warn,r"have no \.geo statement") match_mode=:any Tessella.GeoUnrolled.write_geo_unrolled(io,model)
+        text=String(take!(io))
+        @test !occursin("= {};",text)
+        @test occursin(r"\nLine\(\d+\) = \{\d+, \d+\};\n",text)
+        @test !occursin(r"\nVolume\(",text)
+    end
+end

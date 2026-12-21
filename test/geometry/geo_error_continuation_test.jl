@@ -110,7 +110,8 @@ end
         Point(1)={0,0,0};Point(2)={1,0,0};Line(1)={1,2};
         Delete { Point{9}; Curve{1}; }
         Point(3)={0,1,0};""")
-    @test "Unknown model vertex with tag 9" in ex.errors
+    # Gmsh 4.15.2: the built-in kernel skips the missing Point silently.
+    @test isempty(ex.errors)
     @test !haskey(ex.model.curves,1)
     @test haskey(ex.model.points,3)
     ex=_execute_geo_source("Delete View[5];\nPoint(1)={0,0,0};")
@@ -267,14 +268,22 @@ end
     @test haskey(ex.model.points,20)
 end
 
-@testset "fatal input still rejects" begin
-    @test_throws ArgumentError _execute_geo_source("/* unterminated\n")
-    @test_throws ArgumentError _execute_geo_source(
-        "Point(1)={0,0,0\n")
-    @test_throws ArgumentError _execute_geo_source(
-        "Point(1)={0,0,0}; stray text")
-    @test_throws ArgumentError _execute_geo_source(
-        "Point(1)={0,0,0}; \"unterminated")
+# Malformed text at the end of the file is a parse error, not a fatal one:
+# Gmsh 4.15.2 at General.AbortOnError 0 (the CLI default) reports it and
+# keeps the statements before it (API.open still fails at its default 2).
+@testset "malformed input at end of file keeps the parsed statements" begin
+    ex=_execute_geo_source("/* unterminated\n")
+    @test any(e->occursin("End of file in commented region",e),ex.errors)
+    @test isempty(ex.model.points)
+    ex=_execute_geo_source("Point(1)={0,0,0\n")
+    @test any(e->occursin("syntax error",e),ex.errors)
+    @test isempty(ex.model.points)
+    # Gmsh keeps Point 1 here and reports nothing for the unterminated tail
+    # on the last line.
+    ex=_execute_geo_source("Point(1)={0,0,0}; stray text")
+    @test haskey(ex.model.points,1)
+    ex=_execute_geo_source("Point(1)={0,0,0}; \"unterminated")
+    @test haskey(ex.model.points,1)
 end
 
 @testset "Abort stops the stream without an error" begin
