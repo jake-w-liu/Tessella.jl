@@ -11117,18 +11117,30 @@ end
 # actual corner: origin-based products lose local volume under translation,
 # and a rounded centroid can lie on a face of a thin represented cell. This
 # signed sum is not a whole-domain Jacobian certificate for a warped cell.
+# `_VOLUME_CELL_FACES` with every face as four slots (0 for the fourth corner
+# of a triangle): one concrete element type, so a pass over the cells of a mesh
+# reads them without a boxed tuple per face.
+const _VOLUME_CELL_FACE_SLOTS=Dict{Int,Vector{NTuple{4,Int}}}(msh=>
+    NTuple{4,Int}[length(f)==3 ? (f[1],f[2],f[3],0) : f for f in faces]
+    for (msh,faces) in _VOLUME_CELL_FACES)
+
+# The two faces of each volume cell that `_VOLUME_CELL_FACES` stores as
+# incidence cycles winding into the cell.
+@inline _volume_cell_face_reversed(msh::Int,face_index::Int)=
+    msh==4 ? (face_index==1 || face_index==3) :
+             ((msh==5 || msh==6) && face_index==1)
+
 function _volume_cell_signed_volume(coords::AbstractMatrix{Float64},
                                     nodes::AbstractMatrix{Int32},
                                     cell::Int,msh::Int)
     @inbounds first_node=nodes[1,cell]
     @inbounds anchor=(coords[1,first_node],coords[2,first_node],coords[3,first_node])
     total=0.0;correction=0.0
-    @inbounds for (face_index,f) in pairs(_VOLUME_CELL_FACES[msh])
-        reverse_face=msh==4 ? (face_index==1 || face_index==3) :
-                     ((msh==5 || msh==6) && face_index==1)
+    @inbounds for (face_index,f) in pairs(_VOLUME_CELL_FACE_SLOTS[msh])
+        reverse_face=_volume_cell_face_reversed(msh,face_index)
         a1=nodes[f[1],cell]
         pa=(coords[1,a1],coords[2,a1],coords[3,a1])
-        for k in 2:length(f)-1
+        for k in 2:(f[4]==0 ? 2 : 3)
             a2=nodes[f[k],cell];a3=nodes[f[k+1],cell]
             pb=(coords[1,a2],coords[2,a2],coords[3,a2])
             pc=(coords[1,a3],coords[2,a3],coords[3,a3])
@@ -11144,6 +11156,69 @@ function _volume_cell_signed_volume(coords::AbstractMatrix{Float64},
     return total
 end
 
+# The outward corners of face `f` (slots of `_VOLUME_CELL_FACE_SLOTS`) of cell
+# `cell`; the fourth is 0 for a triangle.
+@inline function _volume_cell_face_corners(nodes,cell,f,reversed::Bool)
+    a=nodes[f[1],cell];b=nodes[f[2],cell];c=nodes[f[3],cell]
+    f[4]==0 && return reversed ? (a,c,b,Int32(0)) : (a,b,c,Int32(0))
+    d=nodes[f[4],cell]
+    return reversed ? (a,d,c,b) : (a,b,c,d)
+end
+
+function _count_volume_cell_faces!(triangles::Dict{NTuple{3,Int32},Int32},
+        quads::Dict{NTuple{4,Int32},Int32},coords::Matrix{Float64},
+        nodes::Matrix{Int32},msh::Int,caller::AbstractString)
+    faces=_VOLUME_CELL_FACE_SLOTS[msh]
+    sizehint!(any(f->f[4]==0,faces) ? triangles : quads,
+              length(triangles)+3*size(nodes,2))
+    @inbounds for cell in axes(nodes,2)
+        value=_volume_cell_signed_volume(coords,nodes,cell,msh)
+        isfinite(value) || throw(ArgumentError(
+            "$caller: MSH $msh cell $cell has non-finite volume"))
+        for (face_index,f) in pairs(faces)
+            corners=_volume_cell_face_corners(nodes,cell,f,
+                _volume_cell_face_reversed(msh,face_index))
+            if corners[4]==0
+                key=_model_projection_face_key((corners[1],corners[2],corners[3]))
+                triangles[key]=get(triangles,key,Int32(0))+Int32(1)
+            else
+                key=_model_projection_face_key(corners)
+                quads[key]=get(quads,key,Int32(0))+Int32(1)
+            end
+        end
+    end
+    return nothing
+end
+
+function _boundary_volume_sum(triangles,quads,coords::Matrix{Float64},
+        nodes::Matrix{Int32},msh::Int,anchor,total::Float64,correction::Float64,
+        caller::AbstractString)
+    faces=_VOLUME_CELL_FACE_SLOTS[msh]
+    @inbounds for cell in axes(nodes,2)
+        for (face_index,f) in pairs(faces)
+            corners=_volume_cell_face_corners(nodes,cell,f,
+                _volume_cell_face_reversed(msh,face_index))
+            count=corners[4]==0 ? triangles[_model_projection_face_key(
+                    (corners[1],corners[2],corners[3]))] :
+                quads[_model_projection_face_key(corners)]
+            count==1 || continue
+            pa=(coords[1,corners[1]],coords[2,corners[1]],coords[3,corners[1]])
+            anchor===nothing && (anchor=pa)
+            for k in 2:(corners[4]==0 ? 2 : 3)
+                b=corners[k];c=corners[k+1]
+                pb=(coords[1,b],coords[2,b],coords[3,b])
+                pc=(coords[1,c],coords[2,c],coords[3,c])
+                value=tet_signed_volume(anchor,pa,pb,pc)
+                isfinite(value) || throw(ArgumentError(
+                    "$caller: boundary mesh face $(corners[1:(corners[4]==0 ? 3 : 4)]) " *
+                    "has non-finite volume"))
+                total,correction=_model_compensated_add(total,correction,value)
+            end
+        end
+    end
+    return anchor,total,correction
+end
+
 function _model_mesh_volume(mesh::MixedMesh,caller::AbstractString)
     # The represented volume is the divergence sum over the cell complex's
     # boundary. A per-cell corner fan is not a valid substitute: two cells
@@ -11151,54 +11226,24 @@ function _model_mesh_volume(mesh::MixedMesh,caller::AbstractString)
     # so those interior contributions never cancel. Boundary faces are
     # stored once each in their outward cyclic order, which also reproduces
     # the emitted surface winding's own diagonal split.
-    incidence=Dict{NTuple{N,Int32} where N,Int}()
-    orders=Dict{NTuple{N,Int32} where N,NTuple{N,Int32} where N}()
+    triangles=Dict{NTuple{3,Int32},Int32}()
+    quads=Dict{NTuple{4,Int32},Int32}()
     for block in mesh.blocks
         block isa ElementBlock || continue
-        haskey(_VOLUME_CELL_FACES,Int(block.msh)) || continue
-        @inbounds for cell in axes(block.nodes,2)
-            value=_volume_cell_signed_volume(
-                mesh.coords,block.nodes,cell,Int(block.msh))
-            isfinite(value) || throw(ArgumentError(
-                "$caller: MSH $(block.msh) cell $cell has non-finite volume"))
-            for (face_index,f) in pairs(_VOLUME_CELL_FACES[Int(block.msh)])
-                # `_VOLUME_CELL_FACES` stores incidence cycles, not outward
-                # windings: `_volume_cell_signed_volume` negates the slots
-                # that wind into the cell. Reverse exactly those slots so
-                # every boundary face is summed in its outward orientation —
-                # the divergence total is anchor-invariant only for a
-                # consistently oriented shell.
-                reverse_face=Int(block.msh)==4 ?
-                    (face_index==1 || face_index==3) :
-                    ((Int(block.msh)==5 || Int(block.msh)==6) &&
-                     face_index==1)
-                face=ntuple(k->block.nodes[f[k],cell],length(f))
-                reverse_face && (face=ntuple(
-                    k->k==1 ? face[1] : face[end+2-k],length(f)))
-                key=_model_projection_face_key(face)
-                incidence[key]=get(incidence,key,0)+1
-                haskey(orders,key) || (orders[key]=face)
-            end
-        end
+        msh=Int(block.msh)
+        haskey(_VOLUME_CELL_FACE_SLOTS,msh) || continue
+        _count_volume_cell_faces!(triangles,quads,mesh.coords,
+            block.nodes,msh,caller)
     end
-    isempty(orders) && throw(ArgumentError(
+    isempty(triangles) && isempty(quads) && throw(ArgumentError(
         "$caller: volume mesh has no finite positive volume"))
     anchor=nothing;total=0.0;correction=0.0
-    for (key,count) in pairs(incidence)
-        count==1 || continue
-        face=orders[key]
-        anchor===nothing &&
-            (anchor=_model_mesh_coordinate(mesh,face[1]))
-        pa=_model_mesh_coordinate(mesh,face[1])
-        for k in 2:length(face)-1
-            pb=_model_mesh_coordinate(mesh,face[k])
-            pc=_model_mesh_coordinate(mesh,face[k+1])
-            value=tet_signed_volume(anchor,pa,pb,pc)
-            isfinite(value) || throw(ArgumentError(
-                "$caller: boundary mesh face $key has non-finite volume"))
-            total,correction=_model_compensated_add(
-                total,correction,value)
-        end
+    for block in mesh.blocks
+        block isa ElementBlock || continue
+        msh=Int(block.msh)
+        haskey(_VOLUME_CELL_FACE_SLOTS,msh) || continue
+        anchor,total,correction=_boundary_volume_sum(triangles,quads,mesh.coords,
+            block.nodes,msh,anchor,total,correction,caller)
     end
     (isfinite(total) && total!=0) || throw(ArgumentError(
         "$caller: volume mesh has no finite positive volume"))
@@ -11932,6 +11977,26 @@ end
 # as the last-resort covering for a facet the patch cavity cannot carry.
 # One graft can disturb a neighbour's patch, so pass until every facet is
 # an interior face or a pass changes nothing.
+# The sorted corners of tetrahedron `cell`'s face opposite its slot `skip`.
+@inline function _tet_face_key(tets,cell,skip::Int)
+    @inbounds skip==1 && return _sorted_face3(tets[2,cell],tets[3,cell],tets[4,cell])
+    @inbounds skip==2 && return _sorted_face3(tets[1,cell],tets[3,cell],tets[4,cell])
+    @inbounds skip==3 && return _sorted_face3(tets[1,cell],tets[2,cell],tets[4,cell])
+    return @inbounds _sorted_face3(tets[1,cell],tets[2,cell],tets[3,cell])
+end
+
+# How many tetrahedra have each of `faces` as a face (2 for a realized
+# interior face); only those faces are kept, not every face of the mesh.
+function _tet_face_incidence(tets,faces)
+    counts=Dict{NTuple{3,Int32},Int}(face=>0 for face in faces)
+    for cell in axes(tets,2),skip in 1:4
+        key=_tet_face_key(tets,cell,skip)
+        count=get(counts,key,-1)
+        count<0 || (counts[key]=count+1)
+    end
+    return counts
+end
+
 function _model_native_embedded_face_graft(mesh,native_constraints,
                                            initial_geometry)
     isempty(native_constraints.embedded_faces) && return mesh
@@ -11942,21 +12007,19 @@ function _model_native_embedded_face_graft(mesh,native_constraints,
     # sheets) otherwise trade pockets across iterations and exhaust the pass
     # bound. `recover_triangle3` does the same for its coverage loop.
     protected_faces,protected_edges=_protected_cells!()
+    keys_of=[_sorted_face3(face...) for (_,_,face) in native_constraints.embedded_faces]
     for _pass in 1:6
-        counts=Dict{NTuple{3,Int32},Int}()
-        for tet in eachcol(mesh.tets),skip in 1:4
-            key=_sorted_face3((tet[i] for i in 1:4 if i!=skip)...)
-            counts[key]=get(counts,key,0)+1
-        end
+        counts=_tet_face_incidence(mesh.tets,keys_of)
         changed=false; complete=true
-        edges=_tet_edge_set(mesh)
-        for (_,label,face) in native_constraints.embedded_faces
-            key=_sorted_face3(face...)
-            if get(counts,key,0)==2
+        edges=nothing
+        for (index,(_,label,face)) in enumerate(native_constraints.embedded_faces)
+            key=keys_of[index]
+            if counts[key]==2
                 push!(protected_faces,key)
                 continue
             end
             complete=false
+            edges===nothing && (edges=_tet_edge_set(mesh))
             for (u,v,x) in ((face[1],face[2],face[3]),
                             (face[2],face[3],face[1]),
                             (face[3],face[1],face[2]))
@@ -11984,9 +12047,9 @@ function _model_native_embedded_face_graft(mesh,native_constraints,
             # The pass-opening count is stale after any splice — recount this
             # face and protect whatever interior realization now exists.
             incidence=0
-            for tet in eachcol(mesh.tets),skip in 1:4
-                _sorted_face3((tet[i] for i in 1:4 if i!=skip)...)==key &&
-                    (incidence+=1)
+            tets=mesh.tets
+            for cell in axes(tets,2),skip in 1:4
+                _tet_face_key(tets,cell,skip)==key && (incidence+=1)
             end
             incidence==2 && push!(protected_faces,key)
         end
