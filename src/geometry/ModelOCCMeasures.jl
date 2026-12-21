@@ -2064,6 +2064,13 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
             push!(uses,(face_id,rev))
         end
     end
+    return _model_occ_shell_uses_measure(kernel,uses;want_centroid)
+end
+
+# Signed volume and centroid of the closed boundary `uses` (face id, used
+# reversed): the face uses of a solid's shells, or of one shell alone
+# (`ShapeFix_Solid` in `add_volume` orients a shell by its sign).
+function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true)
     isempty(uses) && return 0.0,(0.0,0.0,0.0)
     if all(use->hasproperty(kernel.shapes[use[1]].geometry.geometry,:natural_bounds),uses)
         stats=_model_occ_natural_solid_stats(kernel,uses;want_centroid)

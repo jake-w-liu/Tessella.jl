@@ -2409,7 +2409,7 @@ function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
     # No face excluded: the thick solid is the offset solid itself.
     if isempty(excl)
         shell=_occ_solid_from_planes!(m,planes,bb,verts,caller)
-        return _model_occ_add_volume!(m,[shell];tag=requested)
+        return _model_occ_add_volume!(m,[shell];tag=requested,autofix=false)
     end
     # Per-plane polygon (member vertices sorted CCW about n̂); shared
     # points/lines publish once so every curve lands on two surfaces.
@@ -2512,7 +2512,7 @@ function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
     length(shell_uses)<4 && throw(ArgumentError(
         "$caller: thick shell has too few faces"))
     shell_tags=Int[_occ_shell_from_uses!(m,shell_uses,caller)]
-    _model_occ_add_volume!(m,shell_tags;tag=requested)
+    _model_occ_add_volume!(m,shell_tags;tag=requested,autofix=false)
 end
 
 # Vertices of a half-space intersection {x : n̂ᵢ·x ≤ bᵢ} — triple-plane
@@ -2614,7 +2614,7 @@ function _model_occ_defeature_build(m::GeoModel,volume_tag,remove_tags;
     _occ_unbind_orphans!(kernel,Set(old_ids))
     _occ_invalidate_volume_tables!(m,vt)
     shell=_occ_solid_from_planes!(m,planes,bs,verts,caller)
-    return _model_occ_add_volume!(m,[shell])
+    return _model_occ_add_volume!(m,[shell];autofix=false)
 end
 
 # A volume whose shell was rebuilt in place keeps its kernel binding
@@ -2775,7 +2775,7 @@ function _occ_solid_from_planes!(m::GeoModel,planes,bs,verts,caller)
     end
     length(face_tags)<4 && throw(ArgumentError(
         "$caller: kept faces do not close a solid"))
-    return _model_occ_add_surface_loop!(m,face_tags)
+    return _model_occ_add_surface_loop!(m,face_tags;autofix=false)
 end
 
 # Bind a surface loop from precomputed `(face id, rev)` uses — parallel to

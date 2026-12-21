@@ -378,3 +378,51 @@ end
     @test element_types==Int32[4]
     @test length(element_tags[1])>0
 end
+
+@testset "occ.add_surface_loop/add_volume orient the shell (Geometry.OCCAutoFix)" begin
+    # Gmsh 4.15.2 runs ShapeFix_Shell on a surface loop and ShapeFix_Solid on
+    # a volume: faces join in shell order (the first listed face sharing an
+    # edge with those placed), oriented consistently, the outer shell
+    # outward and cavities inward. The faces stayed FORWARD here: the box
+    # rebuilt from [6..1] measured -2, the box with a spherical cavity 4.19
+    # (inertia -18064) and failed to mesh, the cylinder's inertia was
+    # (2.094, 2.094, 2.513). Gmsh's boundaries, volumes and inertias:
+    cases=(
+        (o->o.add_box(0,0,0,1,2,3),[[1,2,3,4,5,6]],[-1,-3,2,4,-5,6],6.0,[6.5,5.0,2.5]),
+        (o->o.add_box(0,0,0,1,2,3),[[6,5,4,3,2,1]],[6,4,-5,-3,2,-1],6.0,[6.5,5.0,2.5]),
+        (o->o.add_box(0,0,0,1,2,3),[[3,5,1,6,2,4]],[-3,-5,-1,6,2,4],6.0,[6.5,5.0,2.5]),
+        (o->o.add_cylinder(0,0,0,0,0,2,1.0),[[3,2,1]],[-3,1,2],2π,[3.66519143,3.66519143,π]),
+        (o->o.add_cylinder(0,0,5,0,0,2,1.0),[[1,2,3]],[1,2,-3],2π,[3.66519143,3.66519143,π]),
+        (o->(o.add_box(0,0,0,4,4,4); o.add_sphere(2,2,2,1)),[[1,2,3,4,5,6],[7]],
+         [-1,-3,2,4,-5,6,-7],64-4π/3,[168.99115058,168.99115058,168.99115058]),
+        (o->(o.add_box(0,0,0,4,4,4); o.add_sphere(2,2,2,1)),[[6,5,4,3,2,1],[7]],
+         [6,4,-5,-3,2,-1,-7],64-4π/3,[168.99115058,168.99115058,168.99115058]))
+    for (build,loops,boundary,V,I) in cases
+        occ=_occ_setup()
+        try
+            build(occ); occ.synchronize()
+            v=occ.add_volume([occ.add_surface_loop(l) for l in loops]); occ.synchronize()
+            @test [t for (_,t) in A.model.get_boundary([(3,v)],false,true)]==boundary
+            @test occ.get_mass(3,v)≈V rtol=1e-12
+            @test occ.get_matrix_of_inertia(3,v)[[1,5,9]]≈I rtol=1e-8
+        finally
+            A.finalize()
+        end
+    end
+    # the cut box with a hole: Gmsh 4.15.2 27.9787614034, [-1,-2,+,4,-,6,-7]
+    # (its ShapeFix_Shell re-binds faces 3 and 5 as 8 and 9); then meshes
+    occ=_occ_setup()
+    try
+        b=occ.add_box(0,0,0,4,4,2); c=occ.add_cylinder(2,2,-1,0,0,4,0.8)
+        occ.cut([(3,b)],[(3,c)]); occ.synchronize()
+        v=occ.add_volume([occ.add_surface_loop([7,6,5,4,3,2,1])]); occ.synchronize()
+        @test [t for (_,t) in A.model.get_boundary([(3,v)],false,true)]==[-7,-5,6,4,3,-2,-1]
+        @test occ.get_mass(3,v)≈27.9787614034 rtol=1e-10
+        @test collect(occ.get_center_of_mass(3,v))≈[2,2,1] atol=1e-10
+        A.model.remove_entities([(3,1)])
+        A.option("Mesh.MeshSizeMax",0.6); A.mesh.generate(3)
+        @test !isempty(A.mesh.get_elements(3,v)[2][1])
+    finally
+        A.finalize()
+    end
+end

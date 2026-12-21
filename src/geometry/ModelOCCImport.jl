@@ -1341,7 +1341,7 @@ function _occ_import_step_solid(m,brep,entities,caller)
     end
     isempty(shell_tags) && throw(ArgumentError(
         "$caller: $(brep.kind) #$(brep.id) has no shells"))
-    return [(3,_model_occ_add_volume!(m,shell_tags))]
+    return [(3,_model_occ_add_volume!(m,shell_tags;autofix=false))]
 end
 
 # One shell entity (`OPEN_SHELL`/`CLOSED_SHELL`) of a surface root → the
