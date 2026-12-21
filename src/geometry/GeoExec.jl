@@ -90,7 +90,8 @@ using ..IO: _geo_onelab_changed!
 using ..IO: _geo_split_list, _geo_split_range, _geo_range_count
 using ..IO: _geo_numeric_list_terms, _geo_numeric_list_values
 using ..IO: _geo_signed_gmsh_int_value
-using ..IO: _geo_store_option_number!
+using ..IO: _geo_store_option_number!, _GEO_NUMBER_OPTION_TABLE, _GEO_STRING_OPTION_TABLE,
+            _GEO_COLOR_OPTION_NAMES
 using ..IO: _GEO_SIDE_EFFECT_SYMBOLS
 using ..IO: _MAX_GEO_LIST_ITEMS, _MAX_GEO_SCAN_NESTING
 using ..IO: _geo_context_set_scalar!, _geo_context_set_list!
@@ -10922,7 +10923,8 @@ function _geo_parse_color_expr(s::AbstractString,context::_GeoNumericContext,
                 "Unknown color option category '$family'") :
                 _geo_msg_error!(context,
                     "Unknown color option '$family.$member'")
-            return (0,0,0,255),rest
+            # Gmsh leaves the packed value at 0: transparent black.
+            return (0,0,0,0),rest
         end
         # Known option, never written — `ColorOption(GMSH_GET)` returns the
         # packed default; the mirror stores the default only once observed.
