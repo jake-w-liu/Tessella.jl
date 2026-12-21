@@ -59,6 +59,43 @@ end
             @test size(mesh.coords, 2) == 5 && size(mesh.tris, 2) == 3
         end
 
+        @testset "STL: unused normals and welded-degenerate facets" begin
+            # Gmsh 4.15.2 never reads facet normals and skips a facet whose
+            # corners weld together, deleting the vertices only it used;
+            # nodes keep the number of their first corner in the file.
+            path = joinpath(dir, "degenerate.stl")
+            facet(n, a, b, c) = "facet normal $n\nouter loop\n" *
+                join(["vertex $(join(v, ' '))\n" for v in (a, b, c)]) * "endloop\nendfacet\n"
+            write(path, "solid d\n" *
+                facet("0 0 0", (5, 5, 0), (0, 0, 0), (0, 0, 0)) *
+                facet("0 0 1", (0, 0, 0), (1, 0, 0), (0, 1, 0)) *
+                facet("nan nan nan", (1, 0, 0), (1, 1, 0), (0, 1, 0)) * "endsolid d\n")
+            mesh = @test_logs (:warn, r"skipped 1 degenerate facet") IO.read_stl(path)
+            @test mesh.coords == [0.0 1.0 0.0 1.0; 0.0 0.0 1.0 1.0; 0.0 0.0 0.0 0.0]
+            @test mesh.tris == Int32[1 2; 2 4; 3 3]
+            gmsh = Tessella.gmsh
+            gmsh.initialize()
+            try
+                @test_logs (:warn, r"skipped 1 degenerate facet") match_mode=:any gmsh.open(path)
+                tags, _, _ = gmsh.model.mesh.getNodes()
+                @test Int.(tags) == [2, 5, 6, 8]
+                _, _, nodes = gmsh.model.mesh.getElements(2)
+                @test Int.(only(nodes)) == [2, 5, 6, 5, 8, 6]
+            finally
+                gmsh.finalize()
+            end
+            # Binary facets with NaN and Inf normals.
+            binary = joinpath(dir, "normals.stl")
+            open(binary, "w") do io
+                write(io, rpad("binary", 80), UInt32(2))
+                for (n, a, b, c) in (((NaN, NaN, NaN), (0, 0, 0), (1, 0, 0), (0, 1, 0)),
+                                     ((Inf, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)))
+                    write(io, Float32.([n..., a..., b..., c...]), UInt16(0))
+                end
+            end
+            @test IO.read_stl(binary).tris == Int32[1 2; 2 4; 3 3]
+        end
+
         @testset "MSH 4.1: partitioned file read by the simplex reader" begin
             # Gmsh 4.15.2: unit square, Physical Curve 3 on its bottom line and
             # Physical Surface 5, MeshSizeMax 2, mesh.partition(2). The blocks

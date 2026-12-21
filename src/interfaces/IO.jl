@@ -1688,11 +1688,17 @@ end
 
 Read an ASCII or binary STL. Multiple solids, including consecutive Gmsh
 binary solids, form one surface mesh. Coincident vertices within `merge_tol`
-(relative to the bounding-box diagonal) are merged across solids. Repeated
+(relative to the bounding-box diagonal) are merged across solids. As in
+Gmsh's `readSTL`, facet normals are not used, and a facet whose corners weld
+together is skipped with a warning (with the nodes only it used). Repeated
 triangles are rejected. File, total facet, and unique-node ceilings are
 checked before their corresponding bulk allocations.
 """
-function read_stl(path; merge_tol=1e-9,
+read_stl(path; kwargs...)=first(_read_stl_welded(path; kwargs...))
+
+# `read_stl` plus, per node, the position in the file's corner stream of the
+# first corner welded into it: the number Gmsh's readSTL gives that node.
+function _read_stl_welded(path; merge_tol=1e-9,
                   max_nodes=typemax(Int32),max_facets=typemax(Int32),
                   max_file_bytes=typemax(Int))
     caller="read_stl"
@@ -1730,14 +1736,14 @@ function read_stl(path; merge_tol=1e-9,
                 "read_stl: binary facet count $count exceeds max_facets=$facet_limit"))
             return _read_stl_binary(io,Int(count))
         end
-        out=_weld_triangles(tris_xyz, mtol, node_limit)
+        out,corners=_weld_stl_facets(tris_xyz, mtol, node_limit)
         # Welded STL soups routinely contain non-manifold edges and sliver
         # triangles (Gmsh keeps them); only invalid indices, non-finite
         # coordinates and repeated triangles are rejected.
         d=validate(out;require_manifold_tris=false,allow_degenerate_tris=true)
         d.ok || throw(ArgumentError(
             "read_stl: welded surface is invalid — "*join(d.messages,"; ")))
-        return out
+        return out,corners
     catch err
         err isa InterruptException && rethrow()
         err isa OutOfMemoryError && rethrow()
@@ -1788,10 +1794,11 @@ function _read_stl_ascii(stream::Base.IO,facet_limit::Int=Int(typemax(Int32)))
         isempty(s) && continue
         tok=lowercase(replace(s[1],'\ufeff'=>""))
         if tok=="facet"
+            # Gmsh's readSTL never reads the normal: writers emit `nan` or
+            # zero normals for degenerate facets, and the welded surface
+            # carries no normals.
             (!infacet&&!inloop&&length(s)==5&&lowercase(s[2])=="normal") ||
                 throw(ArgumentError("read_stl: malformed or nested ASCII facet"))
-            normal=(parse(Float64,s[3]),parse(Float64,s[4]),parse(Float64,s[5]))
-            all(isfinite,normal) || throw(ArgumentError("read_stl: ASCII facet has a non-finite normal"))
             infacet=true;empty!(verts)
         elseif tok=="outer"
             (infacet&&!inloop&&length(s)==2&&lowercase(s[2])=="loop") ||
@@ -1835,8 +1842,7 @@ function _read_stl_binary(io::Base.IO,total::Int)
         count<=total-t || throw(ArgumentError("read_stl: binary facet count changed during read"))
         for _ in 1:Int(count)
             t+=1
-            normal=ntuple(_ -> Float64(reinterpret(Float32,ltoh(read(io,UInt32)))),3)
-            all(isfinite,normal) || throw(ArgumentError("read_stl: binary facet $t has a non-finite normal"))
+            skip(io,12)        # the unused normal (see _read_stl_ascii)
             v = ntuple(_ -> Float64(reinterpret(Float32,ltoh(read(io,UInt32)))), 9)
             all(isfinite,v) || throw(ArgumentError("read_stl: binary facet $t has non-finite coordinates"))
             tris[t] = v
@@ -1895,9 +1901,17 @@ function _stl_bucket_index(value::Float64,origin::Float64,
     end
 end
 
-function _weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
-                         node_limit::Int=Int(typemax(Int32)))
-    isempty(tris_xyz) && return Mesh(Matrix{Float64}(undef, 3, 0))
+_weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
+                node_limit::Int=Int(typemax(Int32)))=
+    first(_weld_stl_facets(tris_xyz,reltol,node_limit))
+
+# Welded mesh and, per node, the 1-based corner-stream position of the first
+# corner welded into it. Facets whose corners weld together are skipped like
+# Gmsh's readSTL does (`Skipping degenerated triangle`), and the nodes only
+# they used are dropped, as Gmsh deletes unused vertices.
+function _weld_stl_facets(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
+                          node_limit::Int=Int(typemax(Int32)))
+    isempty(tris_xyz) && return Mesh(Matrix{Float64}(undef, 3, 0)),Int64[]
     length(tris_xyz)<=typemax(Int32) || throw(ArgumentError("read_stl: facet count exceeds Int32"))
     # bbox diagonal → absolute tolerance for quantization
     lo = (Inf,Inf,Inf); hi = (-Inf,-Inf,-Inf)
@@ -1936,7 +1950,7 @@ function _weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
     # a constant per-axis bucket shift (does not change which vertices merge) that
     # bounds every key to [0, diag/tol] so far-from-origin coords can't overflow
     # Int64 in round(Int, ·) — an unshifted absolute coord ~1e11 does.
-    xs=Float64[]; ys=Float64[]; zs=Float64[]
+    xs=Float64[]; ys=Float64[]; zs=Float64[]; corners=Int64[]
     exactmap=Dict{NTuple{3,Float64},Int32}()
     buckets=Dict{NTuple{3,Int},Vector{Int32}}()
     inv = tol == 0 ? 0.0 : 1/tol
@@ -1973,13 +1987,14 @@ function _weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
     end
     keyof(p)=(bucket_component(p[1],corner[1]),bucket_component(p[2],corner[2]),
               bucket_component(p[3],corner[3]))
-    function getid(p)
+    function getid(p,position::Int64)
         if weld_tol == 0
             key=(p[1]==0 ? 0.0 : p[1],p[2]==0 ? 0.0 : p[2],p[3]==0 ? 0.0 : p[3])
             return get!(exactmap,key) do
                 length(xs)<node_limit || throw(ArgumentError(
                     "read_stl: unique vertex count exceeds max_nodes=$node_limit"))
-                push!(xs,p[1]);push!(ys,p[2]);push!(zs,p[3]);Int32(length(xs))
+                push!(xs,p[1]);push!(ys,p[2]);push!(zs,p[3]);push!(corners,position)
+                Int32(length(xs))
             end
         end
         key=keyof(p)
@@ -1992,15 +2007,18 @@ function _weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
         end
         length(xs)<node_limit || throw(ArgumentError(
             "read_stl: unique vertex count exceeds max_nodes=$node_limit"))
-        push!(xs,p[1]);push!(ys,p[2]);push!(zs,p[3]);id=Int32(length(xs))
+        push!(xs,p[1]);push!(ys,p[2]);push!(zs,p[3]);push!(corners,position)
+        id=Int32(length(xs))
         push!(get!(() -> Int32[],buckets,key),id)
         return id
     end
     tris = Matrix{Int32}(undef, 3, length(tris_xyz))
     ntri = 0
     ncollapsed = 0
-    for t in tris_xyz
-        a = getid((t[1],t[2],t[3])); b = getid((t[4],t[5],t[6])); c = getid((t[7],t[8],t[9]))
+    for (f,t) in enumerate(tris_xyz)
+        base=Int64(3*(f-1))
+        a = getid((t[1],t[2],t[3]),base+1); b = getid((t[4],t[5],t[6]),base+2)
+        c = getid((t[7],t[8],t[9]),base+3)
         if a==b || b==c || a==c
             ncollapsed += 1
             continue
@@ -2008,11 +2026,32 @@ function _weld_triangles(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
         ntri += 1
         tris[1,ntri]=a; tris[2,ntri]=b; tris[3,ntri]=c
     end
-    ncollapsed==0 ||
-        throw(ArgumentError("read_stl: $ncollapsed facet(s) collapsed under merge_tol=$reltol"))
-    coords = Matrix{Float64}(undef, 3, length(xs))
-    @inbounds for i in eachindex(xs); coords[1,i]=xs[i]; coords[2,i]=ys[i]; coords[3,i]=zs[i]; end
-    return Mesh(coords; tris=tris[:, 1:ntri])
+    keep=trues(length(xs))
+    if ncollapsed>0
+        @warn "read_stl: skipped $ncollapsed degenerate facet(s) whose corners " *
+            "weld together under merge_tol=$reltol"
+        fill!(keep,false)
+        @inbounds for j in 1:ntri, k in 1:3
+            keep[tris[k,j]]=true
+        end
+    end
+    rows=zeros(Int32,length(xs));n=0
+    for i in eachindex(keep)
+        keep[i] && (rows[i]=(n+=1))
+    end
+    coords = Matrix{Float64}(undef, 3, n)
+    labels = Vector{Int64}(undef, n)
+    @inbounds for i in eachindex(xs)
+        keep[i] || continue
+        r=rows[i]
+        coords[1,r]=xs[i]; coords[2,r]=ys[i]; coords[3,r]=zs[i]; labels[r]=corners[i]
+    end
+    if n<length(xs)
+        @inbounds for j in 1:ntri, k in 1:3
+            tris[k,j]=rows[tris[k,j]]
+        end
+    end
+    return Mesh(coords; tris=tris[:, 1:ntri]),labels
 end
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -13868,19 +13907,11 @@ end
 # produces for a session file.
 
 function _stl_bridge_records(path,tag::Integer)
-    mesh=read_stl(path)
-    nn=nnodes(mesh)
     # Gmsh's readSTL makes one MVertex per facet corner, numbered in file
     # order, keeps the first at each position and deletes the others, so a
-    # node's number is the index of the first corner at its position. The
-    # welded nodes come in first-occurrence order and every facet is kept,
-    # so that index is the node's first appearance in `tris`.
-    node_labels=zeros(Int64,nn)
-    for i in axes(mesh.tris,2), k in 1:3
-        v=mesh.tris[k,i]
-        node_labels[v]==0 && (node_labels[v]=Int64(3*(i-1)+k))
-    end
-    any(iszero,node_labels) && (node_labels=collect(Int64(1):Int64(nn)))
+    # node's number is the index of the first corner at its position.
+    mesh,node_labels=_read_stl_welded(path)
+    nn=nnodes(mesh)
     coords=Vector{Float64}(undef,3*nn)
     @inbounds for i in 1:nn
         coords[3i-2]=mesh.coords[1,i]
