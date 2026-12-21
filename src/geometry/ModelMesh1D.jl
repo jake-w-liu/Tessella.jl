@@ -1263,8 +1263,9 @@ function _model_curve_grade_params_general(m::GeoModel,curve::Integer,t0::Float6
     count_primitive=odd_nodes && native_line ?
         points->_model_native_line_recombination_mass(
             m.points[a],m.points[b],points) : nothing
-    # `Integration` precision upstream is `lcIntegrationPrecision * lc`.
-    precision=options.integration_precision*options.ctx_lc
+    # `F_Lc`'s `Integration` takes `lcIntegrationPrecision` itself; only the
+    # length pre-pass (`F_One`) scales it with the model size.
+    precision=options.integration_precision
     size_context=_model_curve_size_context(m,curve)
     runopts=seeded===nothing ? options : _mesh1d_options_with_inner_field(options,seeded)
     scale=1.0
