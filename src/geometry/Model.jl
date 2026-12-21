@@ -483,6 +483,10 @@ mutable struct ModelMeshingAttributes
     lc_extend_from_boundary::Int
     # Global Gmsh algorithm selections; nonzero per-Surface `algorithm`
     # attributes override `algorithm_2d`. Algorithm3D id2 aliases id1.
+    # `algorithm_switch_on_failure` is `Mesh.AlgorithmSwitchOnFailure`: a
+    # curved face whose Delaunay-family mesh fails isMeshValid is remeshed
+    # with MeshAdapt.
+    algorithm_switch_on_failure::Bool
     algorithm_2d::Int
     algorithm_3d::Int
     attached::Dict{Tuple{Int,Int},DiscreteEntity}
@@ -572,6 +576,7 @@ ModelMeshingAttributes() = ModelMeshingAttributes(
     0,
     false,
     1,
+    true,
     6,
     1,
     Dict{Tuple{Int,Int},DiscreteEntity}(),

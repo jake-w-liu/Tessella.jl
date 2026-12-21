@@ -667,6 +667,7 @@ function _model_identity_meshing(
     migrated.native_max_iter_delaunay3d=attributes.native_max_iter_delaunay3d
     migrated.second_order_linear=attributes.second_order_linear
     migrated.lc_extend_from_boundary=attributes.lc_extend_from_boundary
+    migrated.algorithm_switch_on_failure=attributes.algorithm_switch_on_failure
     migrated.algorithm_2d=attributes.algorithm_2d
     migrated.algorithm_3d=attributes.algorithm_3d
     migrated.attached=_model_identity_discrete_map(

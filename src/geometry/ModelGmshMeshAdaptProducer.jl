@@ -55,10 +55,40 @@ function _gmsh_native_meshadapt_surface(m::GeoModel,tag::Int,options,input,
     next_tag=Ref{UInt64}(limit)
     source=_gmsh_native_surface_source(m,tag,authority,frame,caller;
         ctx_lc=options.ctx_lc,forced,next_tag,_periodic_positions)
-    limit=next_tag[]
+    metric=(Mesh2D._gmsh_dot3(frame.first,frame.first),
+            Mesh2D._gmsh_dot3(frame.second,frame.first),
+            Mesh2D._gmsh_dot3(frame.second,frame.second))
+    product=_gmsh_meshadapt_production(m,tag,source,next_tag[],options,caller;
+        lift=_GmshNativeSurfaceLift(frame),form=(u,v)->metric,plane=true,
+        projection=_GmshPlaneProjection(frame),size_field,element_high_water)
+    # orientMeshGFace applies the Reverse constraint after Mesh3D: record it,
+    # as the other native producers do, so a Volume meshed in the same
+    # generate() sees the cells as the mesher left them. The caller's
+    # `_gmsh_native_builtin_plane_orientation` records the normal's flip.
+    _model_clear_orientation_flip!(m,tag)
+    mesh=product.mesh
+    if get(m.meshing.reverse,(2,tag),false)
+        mesh=_reversed_surface_mesh(mesh,caller,tag)
+        _model_record_orientation_flip!(m,tag)
+    end
+    diagnostic=validate(mesh)
+    diagnostic.ok || throw(ErrorException(
+        "$caller: invalid MeshAdapt Surface[$tag] — "*join(diagnostic.messages,"; ")))
+    return _ModelSurfaceProduction(mesh,product.node_tags,product.node_owners,
+        product.node_parameters,product.retained_nodes,product.node_high_water,
+        product.element_tags,product.element_high_water,product.birth_rows,nothing,
+        product.source_node_updates,product.native_recombine_events,product.curve_chains)
+end
+
+# The MeshAdapt branch of `meshGenerator` on a face given by its boundary
+# `source`, its `lift`, first fundamental `form` and `closestPoint`
+# projection: PolyMesh initial mesh, delaunayizeBDS, refineMeshBDS twice and
+# BDS2GMSH. The cells keep the mesher's orientation.
+function _gmsh_meshadapt_production(m::GeoModel,tag::Int,source,limit::UInt64,
+                                    options,caller;lift,form,plane::Bool,projection,
+                                    size_field=nothing,element_high_water=UInt64(0))
     (;inside,p,row_of,ids,interior_faces,constrained,owners)=
         _gmsh_native_bds_input(source,tag)
-    lift=_GmshNativeSurfaceLift(frame)
     bds=Mesh2D._gmsh_bds_build(p,ids,interior_faces,constrained;lift,owners)
     temporary=count(!,bds.face_deleted)
     background=_ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller)
@@ -73,18 +103,14 @@ function _gmsh_native_meshadapt_surface(m::GeoModel,tag::Int,options,input,
             options,size_field,caller)(world...)
         bds.lcbgm[v]=value;bds.lc[v]=value
     end
-    plane_metric=(Mesh2D._gmsh_dot3(frame.first,frame.first),
-                  Mesh2D._gmsh_dot3(frame.second,frame.first),
-                  Mesh2D._gmsh_dot3(frame.second,frame.second))
-    Mesh2D._gmsh_bds_delaunayize!(bds,(u,v)->plane_metric)
+    Mesh2D._gmsh_bds_delaunayize!(bds,form)
     for v in eachindex(p.x)
         ids[v]>=0 && Int(row_of[v]) in embedded_rows || continue
         bds.pdeg[v]=2;bds.ptag[v]=-1
     end
     extend=_resolved_extend_from_boundary(m,2,tag)
-    face=Mesh2D._GmshMeshAdaptFace(lift,_GmshMeshAdaptBackground(background),true,
+    face=Mesh2D._GmshMeshAdaptFace(lift,_GmshMeshAdaptBackground(background),plane,
         extend>0 || extend==-2)
-    projection=_GmshPlaneProjection(frame)
     steps=10
     Mesh2D._gmsh_bds_refine!(bds,face,steps,true,projection)
     Mesh2D._gmsh_bds_refine!(bds,face,steps,false,projection)
@@ -132,20 +158,7 @@ function _gmsh_native_meshadapt_surface(m::GeoModel,tag::Int,options,input,
     end
     births_start=element_high_water+UInt64(temporary)
     births=UInt64[births_start+UInt64(k) for k in 1:length(cells)]
-    mesh=Mesh(matrix;tris=triangles)
-    # orientMeshGFace applies the Reverse constraint after Mesh3D: record it,
-    # as the other native producers do, so a Volume meshed in the same
-    # generate() sees the cells as the mesher left them. The caller's
-    # `_gmsh_native_builtin_plane_orientation` records the normal's flip.
-    _model_clear_orientation_flip!(m,tag)
-    if get(m.meshing.reverse,(2,tag),false)
-        mesh=_reversed_surface_mesh(mesh,caller,tag)
-        _model_record_orientation_flip!(m,tag)
-    end
-    diagnostic=validate(mesh)
-    diagnostic.ok || throw(ErrorException(
-        "$caller: invalid MeshAdapt Surface[$tag] — "*join(diagnostic.messages,"; ")))
-    return _ModelSurfaceProduction(mesh,tags[keep],node_owners[keep],parameters[keep],
+    return _ModelSurfaceProduction(Mesh(matrix;tris=triangles),tags[keep],node_owners[keep],parameters[keep],
         BitVector(retained[keep]),limit,births,births_start+UInt64(length(cells)),
         Int32.(1:length(keep)),nothing,Dict{UInt64,NTuple{3,Float64}}(),
         Tuple{Symbol,String}[],_gmsh_native_surface_curve_chains(source))

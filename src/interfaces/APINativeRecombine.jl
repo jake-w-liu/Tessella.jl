@@ -217,6 +217,28 @@ function _api_native_recombine_surface_projection(model,surface,caller)
     end
 end
 
+# The rows upstream's `relocateVertex` never moves next to: nodes on a seam
+# of an OpenCASCADE face (a Curve its loops meet twice) and on a collapsed
+# pole edge, whose parameters on the face are not unique.
+function _api_native_recombine_seam_rows(m,surface::Int,owners)
+    seam=falses(length(owners))
+    geometry=get(m.surface_geometry,surface,nothing)
+    geometry!==nothing && hasproperty(geometry,:occ) && haskey(m.surfaces,surface) || return seam
+    met=Set{Int}();seams=Set{Int}();poles=Set{Int}()
+    for loop in m.surfaces[surface],signed in m.loops[loop]
+        curve=abs(signed)
+        curve in met && push!(seams,curve)
+        push!(met,curve)
+        record=get(m.curve_geometry,curve,nothing)
+        record!==nothing && get(record,:occ,nothing)===:degenerate &&
+            push!(poles,Int(first(m.curves[curve])))
+    end
+    for (row,(dimension,entity)) in enumerate(owners)
+        seam[row]=dimension==1 && Int(entity) in seams || dimension==0 && Int(entity) in poles
+    end
+    return seam
+end
+
 function _api_native_recombine_surface_context(m,source,owner,rows,settings,
         topology_admitted,boundary_layer_context,caller)
     data=source.mesh.entity_data
@@ -305,7 +327,8 @@ function _api_native_recombine_surface_context(m,source,owner,rows,settings,
     end
     return _PrimarySurfaceContext(owner,owners,tags,parameters,evaluate;
         reposition=settings.reposition,topology_passes=settings.topology_passes,
-        smoothing=settings.smoothing,topology_admitted,parameter_present,project)
+        smoothing=settings.smoothing,topology_admitted,parameter_present,project,
+        seam=_api_native_recombine_seam_rows(m,Int(owner),owners))
 end
 
 function _api_native_recombine_surface_signature(mesh,owner)

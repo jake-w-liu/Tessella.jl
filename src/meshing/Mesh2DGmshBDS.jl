@@ -419,7 +419,9 @@ end
 
 function _gmsh_bds_linear_length(m::_GmshBDS,face,a::Int32,b::Int32)
     face.plane && return _gmsh_bds_length(m,a,b)
-    g=face.lift(0.5*(m.u[a]+m.u[b]),0.5*(m.v[a]+m.v[b]))
+    U=0.5*(m.u[a]+m.u[b]);V=0.5*(m.v[a]+m.v[b])
+    _gmsh_surface_point_succeeded(face.lift,U,V) || return _gmsh_bds_length(m,a,b)
+    g=face.lift(U,V)
     dx1=m.X[a]-g[1];dy1=m.Y[a]-g[2];dz1=m.Z[a]-g[3]
     dx2=m.X[b]-g[1];dy2=m.Y[b]-g[2];dz2=m.Z[b]-g[3]
     return sqrt(dx1*dx1+dy1*dy1+dz1*dz1)+sqrt(dx2*dx2+dy2*dy2+dz2*dz2)
@@ -490,6 +492,29 @@ function _gmsh_bds_split_edge!(m::_GmshBDS,e::Int32,mid::Int32)
     return true
 end
 
+# `middlePoint` of a curved (discrete) face: the parameter midpoint, bisected
+# toward the farther end while the two halves differ by more than 1.2 in
+# length; `nothing` after five halvings, and the edge is not split.
+function _gmsh_bds_middle_point(m::_GmshBDS,face,a::Int32,b::Int32)
+    u1=m.u[a];v1=m.v[a];u2=m.u[b];v2=m.v[b]
+    for _ in 0:5
+        U=0.5*(u1+u2);V=0.5*(v1+v2)
+        face.plane && return (U,V)
+        _gmsh_surface_point_succeeded(face.lift,U,V) || continue
+        g=face.lift(U,V)
+        l1=sqrt((g[1]-m.X[a])*(g[1]-m.X[a])+(g[2]-m.Y[a])*(g[2]-m.Y[a])+(g[3]-m.Z[a])*(g[3]-m.Z[a]))
+        l2=sqrt((g[1]-m.X[b])*(g[1]-m.X[b])+(g[2]-m.Y[b])*(g[2]-m.Y[b])+(g[3]-m.Z[b])*(g[3]-m.Z[b]))
+        if l1>1.2*l2
+            u2=U;v2=V
+        elseif l2>1.2*l1
+            u1=U;v1=V
+        else
+            return (U,V)
+        end
+    end
+    return nothing
+end
+
 function _gmsh_bds_split_pass!(m::_GmshBDS,face,MAXE)
     list=Tuple{Float64,Int32}[]
     for e in m.edges
@@ -502,7 +527,10 @@ function _gmsh_bds_split_pass!(m::_GmshBDS,face,MAXE)
     for (i,(_,e)) in enumerate(list)
         m.edge_deleted[e] && continue
         a=m.edge_p1[e];b=m.edge_p2[e]
-        U=0.5*(m.u[a]+m.u[b]);V=0.5*(m.v[a]+m.v[b])
+        middle=_gmsh_bds_middle_point(m,face,a,b)
+        middle===nothing && continue
+        U,V=middle
+        _gmsh_surface_point_succeeded(face.lift,U,V) || continue
         g=face.lift(U,V)
         mid=_gmsh_bds_add_point!(m,m.maxpoint+1,U,V,g[1],g[2],g[3])
         m.lc[mid]=0.5*(m.lc[a]+m.lc[b])
@@ -748,10 +776,13 @@ function _gmsh_bds_smooth!(m::_GmshBDS,face,p::Int32,threshold,project)
     if sum!=0
         U/=sum;V/=sum;LC/=sum
     end
-    g=face.lift(U,V)
-    m.X[p]=g[1];m.Y[p]=g[2];m.Z[p]=g[3]
-    E_moved,ratio2=_gmsh_bds_tutte(m,p,ring)
     param=false
+    E_moved=Inf;ratio2=0.0
+    if _gmsh_surface_point_succeeded(face.lift,U,V)
+        g=face.lift(U,V)
+        m.X[p]=g[1];m.Y[p]=g[2];m.Z[p]=g[3]
+        E_moved,ratio2=_gmsh_bds_tutte(m,p,ring)
+    end
     if E_moved<E_unmoved
         m.u[p]=U;m.v[p]=V
         if _gmsh_bds_cavity_valid(m,p,ring)
@@ -788,9 +819,12 @@ function _gmsh_bds_project!(m::_GmshBDS,p::Int32,ring,E_unmoved,project)
         total+=nrm
     end
     x=(x[1]/total,x[2]/total,x[3]/total)
-    uv=project(x)
-    m.u[p]=uv[1];m.v[p]=uv[2]
+    # A plane's projection gives (u,v) alone, `x` being on it; a curved face's
+    # `closestPoint` gives (u,v) and the point.
+    place=project(x)
+    m.u[p]=place[1];m.v[p]=place[2]
     if _gmsh_bds_cavity_valid(m,p,ring)
+        length(place)==5 && (x=(place[3],place[4],place[5]))
         m.X[p]=x[1];m.Y[p]=x[2];m.Z[p]=x[3]
         E_moved,_=_gmsh_bds_tutte(m,p,ring)
         E_moved<E_unmoved && return true

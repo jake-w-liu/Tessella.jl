@@ -125,6 +125,159 @@ function _metric_surface_quotient_ok(cells,coordinates,boundary)
     return !isempty(seen)
 end
 
+# The certificate above, answered per operation. An operation replaces the
+# cells of a small disk, so on a valid complex the certificate of the result
+# can only fail at the vertices of the replaced and the new cells: their
+# stars decide it. Rebuilding the whole quotient for each collapse and flip
+# made MeshAdapt quadratic (a cone of top radius 1e-5: 31 s, 12.4 GiB).
+mutable struct _MetricQuotientState
+    canon::Dict{NTuple{3,Float64},Int32}    # world position -> quotient vertex
+    row::Vector{Int32}                      # sheet row -> quotient vertex
+    star::Dict{Int32,Vector{Int}}           # quotient vertex -> its cells, dead ones included
+    rim::Dict{Int32,Vector{Int32}}          # ends of the wanted boundary edges at a vertex
+    announced::Vector{NTuple{3,Int32}}      # cells of the last accepted operation
+    synced::Int                             # cells entered in `star`
+    mode::Int                               # 0 not certified yet, 1 valid, 2 whole complex only
+end
+
+function _MetricQuotientState(coordinates,boundary)
+    q=_MetricQuotientState(Dict{NTuple{3,Float64},Int32}(),Int32[],
+        Dict{Int32,Vector{Int}}(),Dict{Int32,Vector{Int32}}(),NTuple{3,Int32}[],0,0)
+    _metric_quotient_rows!(q,coordinates)
+    counts=Dict{NTuple{2,Int32},Int}()
+    for (a,b) in boundary
+        q.row[a]==q.row[b] && continue
+        edge=minmax(q.row[a],q.row[b])
+        counts[edge]=get(counts,edge,0)+1
+    end
+    for ((a,b),count) in counts
+        count<=2 || (q.mode=2)
+        count==1 || continue
+        push!(get!(()->Int32[],q.rim,a),b);push!(get!(()->Int32[],q.rim,b),a)
+    end
+    return q
+end
+
+# Enter the rows born since the last call; false when one of them landed on a
+# position that already had a vertex.
+function _metric_quotient_rows!(q::_MetricQuotientState,coordinates)
+    distinct=true
+    for row in length(q.row)+1:length(coordinates)
+        known=length(q.canon)
+        push!(q.row,get!(()->Int32(known+1),q.canon,coordinates[row]))
+        distinct&=length(q.canon)>known
+    end
+    return distinct
+end
+
+@inline _metric_quotient_cell(q::_MetricQuotientState,cell)=
+    (q.row[cell[1]],q.row[cell[2]],q.row[cell[3]])
+@inline _metric_flat_cell(t)=t[1]==t[2] || t[2]==t[3] || t[3]==t[1]
+@inline function _metric_cell_key(t)
+    low,high=minmax(t[1],t[2])
+    return t[3]<low ? (t[3],low,high) : t[3]<high ? (low,t[3],high) : (low,high,t[3])
+end
+
+# The certificate's conditions at vertex `v`, whose cells are `star`: no cell
+# twice, one cell on a boundary edge and two on every other, and a link that
+# is one cycle (one path between two boundary edges on the rim).
+function _metric_quotient_star_ok(q::_MetricQuotientState,v::Int32,star)
+    ends=get(q.rim,v,nothing)
+    ends===nothing || length(ends)==2 || return false
+    isempty(star) && return ends===nothing
+    link=NTuple{2,Int32}[]
+    for (a,b,c) in star
+        pair=v==a ? minmax(b,c) : v==b ? minmax(c,a) : minmax(a,b)
+        pair in link && return false
+        push!(link,pair)
+    end
+    for pair in link,w in pair
+        hits=count(other->w==other[1] || w==other[2],link)
+        hits==(ends!==nothing && w in ends ? 1 : 2) || return false
+    end
+    ends===nothing || all(w->any(pair->w in pair,link),ends) || return false
+    # Every link vertex has the degree of a cycle or a path, so the walk from
+    # one pair visits all pairs exactly when the link is connected.
+    reached=falses(length(link));reached[1]=true;todo=[1]
+    while !isempty(todo)
+        x,y=link[pop!(todo)]
+        for (k,pair) in enumerate(link)
+            (reached[k] || !(x in pair || y in pair)) && continue
+            reached[k]=true;push!(todo,k)
+        end
+    end
+    return all(reached)
+end
+
+function _metric_quotient_star(q::_MetricQuotientState,cells,alive,v,removed,added)
+    star=NTuple{3,Int32}[]
+    for column in get(q.star,v,Int[])
+        alive[column] && !(column in removed) &&
+            push!(star,_metric_quotient_cell(q,cells[column]))
+    end
+    for t in added
+        _metric_flat_cell(t) || v in t && push!(star,t)
+    end
+    return star
+end
+
+# Whether replacing the live cells `removed` by `added` (a negative row is the
+# vertex `future` the operation would create) keeps the welded sheet a
+# manifold with its boundary: the answer of `_metric_surface_quotient_ok` for
+# the whole result. Some operations (a split, a Steiner commit) never ask.
+# Their cells at a welded row were not announced by an accepted operation, so
+# the stars they touched are certified before the next answer; a complex that
+# fails there keeps the whole-complex test.
+function _metric_quotient_answer!(q::_MetricQuotientState,cells,alive,coordinates,
+                                  aliases,boundary,removed,added,future)
+    distinct=_metric_quotient_rows!(q,coordinates)
+    touched=Int32[]
+    for column in q.synced+1:length(cells)
+        t=_metric_quotient_cell(q,cells[column])
+        _metric_flat_cell(t) && continue
+        for v in t;push!(get!(()->Int[],q.star,v),column);end
+        any(row->coordinates[row] in aliases,cells[column]) || continue
+        _metric_cell_key(t) in q.announced || append!(touched,t)
+    end
+    q.synced=length(cells);empty!(q.announced)
+    if q.mode==0 || (q.mode==1 && !distinct)
+        q.mode=_metric_surface_quotient_ok(
+            (cells[column] for column in eachindex(cells) if alive[column]),
+            coordinates,boundary) ? 1 : 2
+    elseif q.mode==1 && !all(v->_metric_quotient_star_ok(q,v,
+            _metric_quotient_star(q,cells,alive,v,(),())),unique!(touched))
+        q.mode=2
+    end
+    if q.mode==2
+        row=Int32(length(coordinates)+1)
+        whole=NTuple{3,Int32}[cells[column] for column in eachindex(cells)
+            if alive[column] && !(column in removed)]
+        append!(whole,(ntuple(i->cell[i]<0 ? row : Int32(cell[i]),3) for cell in added))
+        return _metric_surface_quotient_ok(whole,
+            future===nothing ? coordinates : vcat(coordinates,[future]),boundary)
+    end
+    born=future===nothing ? Int32(0) :
+        get(q.canon,future,Int32(length(q.canon)+1))
+    new=NTuple{3,Int32}[ntuple(i->cell[i]<0 ? born : q.row[cell[i]],3) for cell in added]
+    empty!(touched)
+    for column in removed
+        t=_metric_quotient_cell(q,cells[column])
+        _metric_flat_cell(t) || append!(touched,t)
+    end
+    for t in new;_metric_flat_cell(t) || append!(touched,t);end
+    kept=false
+    for v in unique!(touched)
+        star=_metric_quotient_star(q,cells,alive,v,removed,new)
+        kept|=!isempty(star)
+        _metric_quotient_star_ok(q,v,star) || return false
+    end
+    kept || any(column->alive[column] && !(column in removed) &&
+        !_metric_flat_cell(_metric_quotient_cell(q,cells[column])),eachindex(cells)) ||
+        return false
+    for t in new;_metric_flat_cell(t) || push!(q.announced,_metric_cell_key(t));end
+    return true
+end
+
 function _metric_surface_birth(high,count,caller,label)
     UInt64(count)<=typemax(UInt64)-high || throw(ArgumentError(
         "$caller: $label births exhaust UInt64 labels"))
@@ -584,6 +737,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         end
         return true
     end
+    quotient_state=quotient ? _MetricQuotientState(coordinates,boundary) : nothing
     # One method, all arguments positional: a local function with optional
     # or keyword arguments is captured as a `Core.Box`.
     function quotient_safe(removed,added,future)
@@ -602,16 +756,8 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         any(column->any(row->coordinates[row] in aliases,cells[column]),removed) ||
             any(cell->any(row->row>0 && coordinates[row] in aliases,cell),added) ||
             return true
-        old=Set(removed)
-        proposed=NTuple{3,Int32}[cells[column] for column in eachindex(cells)
-            if alive[column] && !(column in old)]
-        if future===nothing
-            append!(proposed,added)
-            return _metric_surface_quotient_ok(proposed,coordinates,boundary)
-        end
-        row=Int32(length(coordinates)+1)
-        append!(proposed,(ntuple(i->cell[i]<0 ? row : cell[i],3) for cell in added))
-        return _metric_surface_quotient_ok(proposed,vcat(coordinates,[future]),boundary)
+        return _metric_quotient_answer!(quotient_state::_MetricQuotientState,cells,
+            alive,coordinates,aliases,boundary,removed,added,future)
     end
     # Dissolved vertex positions stay reserved so a later split cannot birth a
     # vertex back onto the exact razor site the repair just removed.

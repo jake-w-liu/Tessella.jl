@@ -137,4 +137,35 @@ end
         A.finalize()
     end
 end
+
+# Mesh.AlgorithmSwitchOnFailure=0 keeps the Frontal-Delaunay mesh of that
+# cone face: 654 triangles in Gmsh 4.15.2, some facing inward.
+@testset "Mesh.AlgorithmSwitchOnFailure=0 keeps the frontal cone face" begin
+    function face_triangles(open!)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            open!()
+            return sum(length,A.mesh.get_elements(2,1)[2])
+        finally
+            A.finalize()
+        end
+    end
+    api=face_triangles() do
+        A.model.occ.add_cone(0,0,0,0,0,1,1,1e-3);A.model.occ.synchronize()
+        A.option("Mesh.MeshSizeMax",0.3);A.option("Mesh.AlgorithmSwitchOnFailure",0)
+        A.mesh.generate(2)
+    end
+    geo=face_triangles() do
+        path=joinpath(mktempdir(),"cone.geo")
+        write(path,"""SetFactory("OpenCASCADE");
+            Cone(1)={0,0,0, 0,0,1, 1, 0.001};
+            Mesh.MeshSizeMax=0.3; Mesh.AlgorithmSwitchOnFailure=0;
+            Mesh 2;
+            """)
+        A.open(path)
+        @test A.option("Mesh.AlgorithmSwitchOnFailure")==0
+    end
+    @test EXACT ? api==geo==654 : api==geo && abs(api-654)<=20
+end
 end

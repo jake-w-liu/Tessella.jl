@@ -2,12 +2,13 @@
 # Mesh.HighOrderOptimize — bounded interior high-order-node relocation
 # (OPT01 slice).
 #
-# Upstream semantics (gmsh 4.15.2): 0 disables high-order optimization,
-# -1 applies elastic smoothing only, 1 optimizes (relocates interior
-# high-order nodes to improve the minimum scaled Jacobian while keeping
-# boundary/geometry supports fixed), 2 applies both.  The optimization
-# stage honors `Mesh.HighOrderThresholdMin/Max` — only nodes whose
-# incident minimum lies inside the band are relocation candidates.
+# Upstream semantics (gmsh 4.15.2, GenerateMesh): 1 optimizes (relocates
+# interior high-order nodes to improve the minimum scaled Jacobian while
+# keeping boundary/geometry supports fixed), 2 smooths elastically and then
+# optimizes, 3 smooths elastically only, 4 runs fast curving, which is not
+# implemented here; every other value does nothing.  The optimization stage
+# works on the elements whose Jacobian over the straight element's leaves
+# [Mesh.HighOrderThresholdMin, Mesh.HighOrderThresholdMax].
 #
 # Elastic smoothing solves the isotropic Navier finite-element equations on
 # a straight-sided reference mesh with the curved boundary as its Dirichlet
@@ -26,11 +27,11 @@ _high_order_optimize_level() = begin
     return clamp(round(Int, v), typemin(Int32), typemax(Int32))
 end
 
-# Stage gates: the Navier FEM elastic stage runs for upstream
-# modes -1 (elastic only) and 2 (elastic then optimize); the banded
-# optimization stage runs for modes 1 and 2.
+# Stage gates: the Navier FEM elastic stage runs for upstream modes 2
+# (elastic then optimize) and 3 (elastic only); the banded optimization
+# stage runs for modes 1 and 2.
 _high_order_optimize_elastic() =
-    (l = _high_order_optimize_level(); l == -1 || l == 2)
+    (l = _high_order_optimize_level(); l == 2 || l == 3)
 _high_order_optimize_optimize() =
     (l = _high_order_optimize_level(); l == 1 || l == 2)
 _high_order_optimize_relocation() =
@@ -294,7 +295,7 @@ end
 # every certified family present in the cache — and slide curve-owned
 # parametric mids along their owning curve.  `elastic`/`banded` select the
 # two stages explicitly: `Mesh.HighOrderOptimize` derives them from its level
-# (-1/1/2) while `API.mesh.optimize("HighOrderElastic")`/(`"HighOrder"`)
+# (1/2/3) while `API.mesh.optimize("HighOrderElastic")`/(`"HighOrder"`)
 # request exactly one.  Returns `(stats, slid)` where `slid` maps node index
 # to the accepted parameter vector, or nothing when no stage is enabled or
 # the mesh carries no certified P2 block.
@@ -306,12 +307,15 @@ function _high_order_optimize_mixed_stages!(mesh::MixedMesh, class, model,
         (msh, cells) for (msh, _, _, cells, _) in catalog]
     any(blk -> HighOrder._p2opt_family(blk[1]) !== nothing, blocks) ||
         return nothing
+    band = (_high_order_optimize_num_option("Mesh.HighOrderThresholdMin", 0.1),
+            _high_order_optimize_num_option("Mesh.HighOrderThresholdMax", 2.0))
+    !elastic && HighOrder._p2_blocks_in_band(mesh.coords, blocks, band...) && return nothing
     fixed_edges, fixed_facets = _high_order_optimize_fixed_supports(mesh, class)
     sliders = _high_order_optimize_sliders(mesh, class, model, caller)
     movable = _high_order_optimize_movable(mesh, class)
     itermax = _high_order_optimize_int_option("Mesh.HighOrderIterMax", 100)
     passes = _high_order_optimize_int_option("Mesh.HighOrderPassMax", 25)
-    # Stage order follows upstream: elastic smoothing first (mode -1 and the
+    # Stage order follows upstream: elastic smoothing first (mode 3 and the
     # first half of mode 2, no threshold band), then the banded optimization
     # stage (modes 1 and 2 honoring Mesh.HighOrderThresholdMin/Max).
     moved = 0
@@ -336,11 +340,7 @@ function _high_order_optimize_mixed_stages!(mesh::MixedMesh, class, model,
         s = HighOrder.optimize_p2_interior!(mesh.coords, blocks, movable;
             itermax=itermax, passes=passes,
             fixed_edges=fixed_edges, fixed_facets=fixed_facets,
-            sliders=sliders,
-            threshold_min=_high_order_optimize_num_option(
-                "Mesh.HighOrderThresholdMin", 0.1),
-            threshold_max=_high_order_optimize_num_option(
-                "Mesh.HighOrderThresholdMax", 2.0))
+            sliders=sliders, threshold_min=band[1], threshold_max=band[2])
         base = isnan(stats[2]) ? s[2] : stats[2]
         moved += s[1]
         stats = (moved, base, s[3], stats[4] + s[4], stats[5] + s[5])
@@ -610,7 +610,7 @@ function _optimize_relocate2d_mixed!(cached::MixedMesh, class, model, pairs,
     stats = HighOrder.optimize_p2_interior!(coords, blocks, movable;
         itermax=_high_order_optimize_int_option("Mesh.HighOrderIterMax", 100),
         passes=iterations, sliders=sliders,
-        threshold_min=-Inf, threshold_max=Inf)
+        threshold_min=Inf, threshold_max=Inf)
     stats[1] == 0 && return nothing
     slid = Dict{Int,Vector{Float64}}()
     if sliders !== nothing
@@ -1066,7 +1066,7 @@ function _optimize_relocate2d_overlay!(cached::Mesh, class, overlay, pairs,
         ((_p2_etype(overlay), cells),), falses(nnodes(overlay));
         itermax=_high_order_optimize_int_option("Mesh.HighOrderIterMax", 100),
         passes=iterations, sliders=sliders,
-        threshold_min=-Inf, threshold_max=Inf)
+        threshold_min=Inf, threshold_max=Inf)
     stats[1] == 0 && return nothing
     updated_mids = class === nothing ? nothing : copy(class.mid_parametric)
     if updated_mids !== nothing

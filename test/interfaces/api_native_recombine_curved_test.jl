@@ -170,4 +170,40 @@ const CIRCLE_CONTROL=Dict(
         end
     end
 end
+# recombine() on an OpenCASCADE cylinder with the default Mesh.Smoothing=1:
+# the relocation moved nodes beside the seam, where a node has two sets of
+# face parameters, and refused the folded result ("native optimized
+# quadrangle is outside the supported convex geometry certificate"). Gmsh's
+# relocateVertex skips every node whose cells touch a seam node: none of the
+# 21 beside this seam moves there.
+@testset "recombine() leaves the nodes beside an OCC seam in place" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.model.occ.add_cylinder(0,0,0,0,0,1,0.5);A.model.occ.synchronize()
+        A.option("Mesh.MeshSizeMax",0.12);A.option("Mesh.RecombinationAlgorithm",0)
+        A.option("Mesh.RecombineOptimizeTopology",0);A.option("Mesh.RecombineMinimumQuality",0)
+        A.mesh.generate(2)
+        side=only(t for (d,t) in A.model.get_entities(2) if A.model.get_type(d,t)=="Cylinder")
+        seam=only(unique(abs(t) for (_,t) in A.model.get_boundary([(2,side)],false,false)
+                         if A.model.get_type(1,abs(t))=="Line"))
+        on_seam=Set(A.mesh.get_nodes(1,seam,false)[1])
+        positions()=(n=A.mesh.get_nodes(2,side);Dict(t=>n[2][3k-2:3k] for (k,t) in enumerate(n[1])))
+        before=positions()
+        A.mesh.recombine()
+        after=positions()
+        types,_,nodes=A.mesh.get_elements(2,side)
+        @test 3 in types
+        beside=Set{UInt64}()
+        for (type,list) in zip(types,nodes),cell in Iterators.partition(list,type==3 ? 4 : 3)
+            any(in(on_seam),cell) && union!(beside,Iterators.filter(n->haskey(before,n),cell))
+        end
+        @test length(beside)>10
+        @test all(n->after[n]==before[n],beside)
+        @test any(n->after[n]!=before[n],setdiff(keys(before),beside))
+    finally
+        A.finalize()
+    end
+end
+
 end

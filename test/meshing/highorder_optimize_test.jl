@@ -275,6 +275,67 @@ end
         @test (@allocated straight_pass()) < 2^20
     end
 
+    # Gmsh 4.15.2 `mesh.optimize("HighOrder")` on this fan (the mid of edge
+    # (1,5) shifted): an element is optimized when its Jacobian over the
+    # straight element's leaves [ThresholdMin, ThresholdMax], whatever the
+    # order of the two, and ThresholdMax <= 0 sets no upper bound.
+    @testset "the band selects the elements outside it" begin
+        optimize(shift, lo, hi) = begin
+            coords, tet10, _, _, _ = _opt_fan10(moves=Dict((1,5)=>(shift,-shift,0.0)))
+            before = copy(coords)
+            result = optimize_p2_tet_interior!(coords, tet10, trues(size(coords,2));
+                                               threshold_min=lo, threshold_max=hi)
+            moved = [v for v in axes(coords,2) if coords[:,v] != before[:,v]]
+            @test result[1] == length(moved)
+            result
+        end
+        mild = 0.05/sqrt(2); strong = 0.08/sqrt(2); fold = 0.12
+        # Smallest scaled Jacobian as Gmsh reports it, then who moves.
+        for (shift, lowest, lo, hi, moves, reached) in (
+                (mild, 0.4343, 0.1, 2.0, false, 0.4343), (mild, 0.4343, 0.5, 2.0, true, 0.5),
+                (mild, 0.4343, -10.0, 2.0, false, 0.4343), (mild, 0.4343, 0.1, 0.0, false, 0.4343),
+                (mild, 0.4343, 0.1, 1.0, true, 0.95), (mild, 0.4343, 3.0, 2.0, true, 0.95),
+                (strong, 0.0949, 0.1, 2.0, true, 0.1), (strong, 0.0949, -10.0, 2.0, false, 0.0949),
+                (fold, -0.92, 0.1, 2.0, true, 0.1), (fold, -0.92, 0.1, 0.0, true, 0.1))
+            result = optimize(shift, lo, hi)
+            @test (result[1] > 0) == moves
+            @test isapprox(result[2], lowest; atol=1e-3)
+            @test result[3] >= reached - 1e-3
+        end
+        @test_throws ArgumentError optimize(mild, NaN, 2.0)
+    end
+
+    # The Float64 Bernstein coefficients decide the exact certificate unless
+    # rounding could change a sign. Compare them on random elements, sheared,
+    # scaled, moved off the origin, and driven to a vanishing coefficient.
+    @testset "the floating-point certificate never contradicts the exact one" begin
+        H = Tessella.HighOrder
+        seed = UInt64(41)
+        noise() = (seed = seed*0x5851f42d4c957f2d + 0x14057b7ef767814f; (seed >> 11)/2.0^53 - 0.5)
+        for msh in (9, 10, 11, 12, 13)
+            reference = Tessella.Elements.lagrange_nodes(msh); n = size(reference, 2)
+            kind = H._p2opt_family(Int32(msh)).kind; conn = reshape(Int32.(1:n), n, 1)
+            decided = signs = 0
+            for trial in 1:(msh == 12 ? 12 : 40)
+                shear = [1 0.3 0.1; 0 1 0.2; 0.1 0 1] .* 10.0^(trial%7 - 3)
+                base = shear*vcat(Float64.(reference), zeros(3-size(reference,1), n)) .+
+                       (trial%3 == 0 ? 1e4 : 0.0)
+                direction = shear*[noise() for _ in 1:3, _ in 1:n]
+                # Bisect the distortion to where the exact answer changes.
+                inside, outside = 0.0, 4.0
+                for step in 1:(msh == 12 ? 12 : 50)
+                    middle = (inside + outside)/2; coords = base + middle*direction
+                    exact = H._p2_exact_positive(kind, coords, conn, 1)
+                    quick = H._p2_bezier_positive(kind, coords, conn, 1)
+                    @test quick === nothing || quick == exact
+                    decided += quick !== nothing; signs += exact
+                    exact ? (inside = middle) : (outside = middle)
+                end
+            end
+            @test decided > 0 && signs > 0
+        end
+    end
+
     @testset "itermax=0 bounds the pass to zero work" begin
         coords, tet10, _, _, _ =
             _opt_fan10(moves=Dict((1,5)=>(_OPT_SHIFT,-_OPT_SHIFT,0.0)))
@@ -301,6 +362,14 @@ end
             api.mesh.add_elements_by_type(7, 11,
                 UInt64.(collect(axes(tet10,2))), UInt64.(vec(tet10)))
             api.mesh.generate(0)
+            # The smallest scaled Jacobian here is 0.434: inside Gmsh's
+            # default band [0.1, 2], outside [0.5, 2].
+            api.mesh.set_order(2)
+            for mid in axes(coords,2)
+                @test api.mesh.get_node(UInt64(mid))[1] == coords[:,mid]
+            end
+            api.option("Mesh.HighOrderThresholdMin", 0.5)
+            api.mesh.generate(0)
             api.mesh.set_order(2)
             for mid in boundary_mids
                 p,_,_,_ = api.mesh.get_node(UInt64(mid))
@@ -313,12 +382,12 @@ end
                 target = 0.5 .* (coords[:,Int(a)] .+ coords[:,Int(b)])
                 if (Int(a),Int(b)) == (1,5)
                     @test norm(p .- target) < norm(coords[:,mid] .- target)
-                else
-                    @test p == coords[:,mid]
                 end
             end
+            @test minimum(api.mesh.get_element_qualities(UInt64.(axes(tet10,2)),"minSJ")) >= 0.5
         finally
             api.option("Mesh.HighOrderOptimize", 0)
+            api.option("Mesh.HighOrderThresholdMin", 0.1)
             api.finalize()
         end
     end
@@ -340,6 +409,7 @@ end
         api.initialize()
         try
             api.option("Mesh.HighOrderOptimize", 1)
+            api.option("Mesh.HighOrderThresholdMin", 0.5)
             optimized = Tessella.API._high_order_optimize_overlay(p, mids; fresh=false)
             @test optimized !== p
             @test p.coords == before          # live object untouched
@@ -381,16 +451,16 @@ end
         end
     end
 
-    @testset "set_order(2) with =-1 runs the elastic stage" begin
-        # Mode -1: elastic smoothing only — the same certificate-gated
-        # bounded ascent, without the Mesh.HighOrderThreshold* band.  The
+    @testset "set_order(2) with =3 runs the elastic stage" begin
+        # Gmsh's GenerateMesh: 3 (and the first half of 2) smooths
+        # elastically, without the Mesh.HighOrderThreshold* band. The
         # perturbed interior mid must relocate; boundary supports stay put.
         coords, tet10, boundary_mids, interior_mids, _ =
             _opt_fan10(moves=Dict((1,5)=>(_OPT_SHIFT,-_OPT_SHIFT,0.0)))
         api = API
         api.initialize()
         try
-            api.option("Mesh.HighOrderOptimize", -1)
+            api.option("Mesh.HighOrderOptimize", 3)
             api.model.add_discrete_entity(3, 7)
             api.mesh.add_nodes(3, 7,
                 UInt64.(collect(axes(coords,2))), vec(coords))
@@ -418,11 +488,10 @@ end
     end
 
     @testset "elastic stage ignores the threshold band; =2 runs both" begin
-        # Raise the band floor above the perturbed element's post-smoothing
-        # minimum so the optimization stage is a guaranteed no-op: mode 1
-        # then performs no relocation while mode -1 still does (the elastic
-        # stage has no band).  Mode 2 must relocate too — its elastic half
-        # runs first and already improves the element.
+        # A band floor of -10 holds every element, so the optimization stage
+        # is a no-op, as in Gmsh: mode 1 relocates nothing while mode 3
+        # still does (the elastic stage has no band), and mode 2 does by its
+        # elastic half. -1 is no Gmsh mode and does nothing.
         coords, tet10, boundary_mids, interior_mids, _ =
             _opt_fan10(moves=Dict((1,5)=>(_OPT_SHIFT,-_OPT_SHIFT,0.0)))
         api = API
@@ -433,20 +502,18 @@ end
                 UInt64.(collect(axes(coords,2))), vec(coords))
             api.mesh.add_elements_by_type(7, 11,
                 UInt64.(collect(axes(tet10,2))), UInt64.(vec(tet10)))
-            # Band [0.99, 2.0]: the perturbed element's incident minimum is
-            # well below 0.99, so no node is an optimization candidate.
-            api.option("Mesh.HighOrderThresholdMin", 0.99)
-            api.option("Mesh.HighOrderThresholdMax", 2.0)
-
-            api.option("Mesh.HighOrderOptimize", 1)
-            api.mesh.generate(0)
-            api.mesh.set_order(2)
-            for mid in keys(interior_mids)
-                p,_,_,_ = api.mesh.get_node(UInt64(mid))
-                @test p == coords[:,mid]     # banded stage: nothing in band
+            api.option("Mesh.HighOrderThresholdMin", -10)
+            for mode in (1, -1)
+                api.option("Mesh.HighOrderOptimize", mode)
+                api.mesh.generate(0)
+                api.mesh.set_order(2)
+                for mid in keys(interior_mids)
+                    p,_,_,_ = api.mesh.get_node(UInt64(mid))
+                    @test p == coords[:,mid]
+                end
             end
 
-            api.option("Mesh.HighOrderOptimize", -1)
+            api.option("Mesh.HighOrderOptimize", 3)
             api.mesh.generate(0)
             api.mesh.set_order(2)
             moved = false
@@ -926,7 +993,10 @@ end
         api = API
         api.initialize()
         try
+            # The scaled Jacobian falls to 0.52: Gmsh moves the centre with a
+            # floor of 0.9 and leaves it with the default 0.1.
             api.option("Mesh.HighOrderOptimize", 1)
+            api.option("Mesh.HighOrderThresholdMin", 0.9)
             api.model.add_discrete_entity(2, 7)
             api.mesh.add_nodes(2, 7,
                 UInt64.(collect(axes(coords,2))), vec(coords))

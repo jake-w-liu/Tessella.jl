@@ -615,8 +615,10 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
     product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,smoothing_chart,caller)
     # meshGFace's isMeshValid: Gmsh remeshes the face with MeshAdapt when some,
     # but not all, triangles face against the surface normal (a torus at a
-    # size above its tube, a cone with a small top radius).
-    _gmsh_periodic_mesh_valid(geometry,product.mesh,physical) || return :invalid
+    # size above its tube, a cone with a small top radius). Without
+    # Mesh.AlgorithmSwitchOnFailure it keeps the mesh.
+    m.meshing.algorithm_switch_on_failure &&
+        !_gmsh_periodic_mesh_valid(geometry,product.mesh,physical) && return :invalid
     # The record holds the parity of every reversal orientMeshGFace applies
     # after Mesh3D — the normal's flip and the Reverse constraint — for this
     # production of the face only.

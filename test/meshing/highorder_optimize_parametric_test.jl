@@ -541,7 +541,10 @@ end
 
                 # Re-running set_order(2) re-plans through the optimizer:
                 # the mid slides inside the (u,v) box and the incident
-                # minimum scaled Jacobian must recover strictly.
+                # minimum scaled Jacobian must recover strictly. The shift
+                # leaves Jacobians inside Gmsh's default band, so raise its
+                # floor to 0.95 to make the two cells bad.
+                api.option("Mesh.HighOrderThresholdMin", 0.95)
                 api.mesh.set_order(2)
                 p2v, uv2, dim2, own2 = api.mesh.get_node(tag)
                 @test dim2 == 2 && own2 == 6
@@ -555,6 +558,7 @@ end
                 @test _slide_incident_min(api, cells) > q_distorted
             finally
                 api.option("Mesh.HighOrderOptimize", 0)
+                api.option("Mesh.HighOrderThresholdMin", 0.1)
                 api.finalize()
             end
         end
