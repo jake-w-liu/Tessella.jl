@@ -25,7 +25,7 @@ function _face(m,tag)
         ids=Int[]
         for signed in m.loops[loop]
             edge=abs(signed)
-            get(m.curve_types,edge,:line)===:line &&
+            Model._curve_type(m,edge)===:line &&
                 get(get(m.curve_geometry,edge,(;)),:occ,:line)===:line ||
                 throw(ArgumentError("$_caller: Curve[$edge] is not straight"))
             a,b=m.curves[edge]

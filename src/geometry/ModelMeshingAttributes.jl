@@ -3208,6 +3208,36 @@ function _model_curve_faces(m::GeoModel,curve::Int)
     return get(_model_curve_face_index(m).faces,curve,_MODEL_NO_CURVE_FACES)
 end
 
+# The Curves of each Point, kept like the Curve-to-Surface index above: the
+# curvature size of a Point scanned every Curve of the model, so sizing one
+# Point per Curve was quadratic in the Curve count.
+struct _ModelPointCurveIndex
+    curves::Dict{Int,NTuple{2,Int}}
+    age::UInt
+    of::Dict{Int,Vector{Int}}
+end
+
+const _MODEL_POINT_CURVE_INDEX=WeakKeyDict{GeoModel,_ModelPointCurveIndex}()
+
+function _model_point_curves(m::GeoModel,point::Int)
+    _MODEL_DICT_COUNTS_EDITS || return Int[curve for (curve,(a,b)) in m.curves
+        if a==point || b==point]
+    curves=m.curves
+    age=getfield(curves,:age)::UInt
+    index=get(_MODEL_POINT_CURVE_INDEX,m,nothing)
+    if index===nothing || index.curves!==curves || index.age!=age
+        of=Dict{Int,Vector{Int}}()
+        # In the store's own order, a closed Curve once.
+        for (curve,(a,b)) in curves
+            push!(get!(()->Int[],of,a),curve)
+            a==b || push!(get!(()->Int[],of,b),curve)
+        end
+        index=_ModelPointCurveIndex(curves,age,of)
+        _MODEL_POINT_CURVE_INDEX[m]=index
+    end
+    return get(index.of,point,_MODEL_NO_CURVE_FACES)
+end
+
 function _transfinite_parameters(m::GeoModel,num_nodes::Int,kind::Symbol,
                                  coef::Float64,caller::AbstractString,curve::Int;
                                  reversed::Bool=false)

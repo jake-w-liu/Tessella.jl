@@ -83,3 +83,28 @@ end
 end
 
 end # module
+
+@testset "chord targets keep Mesh.LcIntegrationPrecision at any model size" begin
+    # Gmsh 4.15.2: 84 and 62 interior nodes on the long and short sides at
+    # every scale. The size integral ran at LcIntegrationPrecision times the
+    # model size, and 82 were counted for a model of 3e6.
+    A=Tessella.API
+    for scale in (1e-3,1.0,1e6)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.model.occ.add_rectangle(0,0,0,3scale,scale);A.model.occ.synchronize()
+            A.mesh.field.add("MathEval",1)
+            A.mesh.field.set_string(1,"F","$(repr(scale))*(0.01+0.3*abs(sin(7*x/"*
+                "$(repr(scale))))*abs(cos(5*y/$(repr(scale)))))")
+            A.mesh.field.set_as_background_mesh(1)
+            A.option("Mesh.MeshSizeFromPoints",0)
+            A.mesh.set_transfinite_automatic()
+            A.mesh.generate(1)
+            @test [length(A.mesh.get_nodes(1,c)[1]) for (_,c) in A.model.get_entities(1)]==
+                [84,62,84,62]
+        finally
+            A.finalize()
+        end
+    end
+end

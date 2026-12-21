@@ -155,6 +155,23 @@ end
 # upstream bounds() includes generated mesh vertices), discrete record nodes
 # the stored primitive extents and the own bounds of OpenCASCADE edges and
 # faces; empty models use upstream's [-1,1]^3 placeholder box.
+# Whether `_model_curve_part_point` evaluates the Curve's own geometry: not the
+# copy of a relation's master or of an extrusion's source, nor a record.
+function _model_curve_places_itself(m::GeoModel,curve::Int)
+    haskey(m.meshing.extrude_sources,(1,curve)) && return false
+    haskey(m.discrete,(1,curve)) && return false
+    _curve_type(m,curve)===:boundary_layer && return false
+    constraint=get(m.periodic,(1,curve),nothing)
+    return constraint===nothing || constraint.affine===nothing
+end
+
+function _model_grow_curve_samples!(grow!::G,evaluate::F,params) where {G,F}
+    for u in params
+        grow!(evaluate(Float64(u)))
+    end
+    return nothing
+end
+
 function _model_mesh_bbox(m::GeoModel, caller::AbstractString)
     lo=fill(Inf,3); hi=fill(-Inf,3)
     function grow!(p)
@@ -181,15 +198,28 @@ function _model_mesh_bbox(m::GeoModel, caller::AbstractString)
                 continue
             end
         end
+        # The emitting evaluator — `copyMesh` positions each extruded node's
+        # vertex through the source record, so a boundary-layer chapeau's
+        # extent is its displaced top row, not the copied curve record
+        # (upstream's `GEdge::bounds` unions mesh vertices for
+        # `BoundaryLayerCurve` the same way). Curves placed by their own
+        # geometry read it once for all of their nodes.
+        # A bounds scan must not infer every CAD evaluator when a model has no
+        # sampled Curves: each one runs through its runtime dispatch only when
+        # this loop consumes one.
+        if _model_curve_places_itself(m,curve)
+            if _curve_type(m,curve)===:line && _occ_geometry(m,curve)===nothing
+                p,q=m.points[m.curves[curve][1]],m.points[m.curves[curve][2]]
+                for u in params
+                    grow!(_model_line_mesh_node(p,q,Float64(u),caller,curve))
+                end
+            else
+                Base.inferencebarrier(_model_grow_curve_samples!)(grow!,
+                    _model_curve_point_evaluator(m,curve,caller),params)
+            end
+            continue
+        end
         for u in params
-            # The emitting evaluator — `copyMesh` positions each extruded
-            # node's vertex through the source record, so a boundary-layer
-            # chapeau's extent is its displaced top row, not the copied
-            # curve record (upstream's `GEdge::bounds` unions mesh vertices
-            # for `BoundaryLayerCurve` the same way).
-            # A bounds scan must not infer every CAD evaluator when a model
-            # has no sampled Curves. Evaluate an actual sample through its
-            # runtime dispatch only when this loop consumes one.
             grow!(Base.inferencebarrier(_model_curve_part_point)(m,curve,u,caller))
         end
     end
@@ -477,10 +507,12 @@ end
 
 # ── BGM_MeshSize for dim 0/1 entities ────────────────────────────────────────
 # `prescribedMeshSizeAtVertex`: stored 0 means unsized → MAX_LC upstream
-# (`addVertex` maps `!lc` to MAX_LC); negative values propagate like upstream.
+# (`addVertex` maps `!lc` to MAX_LC); negative values propagate like upstream,
+# and so does an explicit zero (`MeshSize {..} = 0`), stored as -0.0: the size
+# evaluation then reports the wrong size and takes the model size.
 function _model_vertex_lc(m::GeoModel,point::Int)
     lc=get(m.point_size,point,0.0)
-    return lc==0.0 ? GMSH_MAX_SIZE : lc
+    return lc===0.0 ? GMSH_MAX_SIZE : Float64(lc)
 end
 
 # `LC_MVertex_PNTS` for a vertex: its prescribed size, or `CTX::lc/10` when
@@ -559,11 +591,11 @@ function _model_vertex_l2(m::GeoModel,point::Int,ne::Float64;
     ne>0 || return GMSH_MAX_SIZE
     ne<1 && (ne=1.0)
     curvature=0.0
-    for (curve,(a,b)) in m.curves
-        a==point || b==point || continue
+    for curve in _model_point_curves(m,point)
+        a,b=m.curves[curve]
         # Lines have no curvature — and a coincident-endpoint `Line` cannot
         # be evaluated at all.
-        get(m.curve_types,curve,:line)===:line &&
+        _curve_type(m,Int(curve))===:line &&
             !haskey(m.curve_geometry,curve) && continue
         lo,hi=_model_curve_param_bounds(m,curve,
                                         "_model_vertex_l2")
@@ -601,7 +633,7 @@ function _model_curve_param_bounds(m::GeoModel,curve::Integer,
     occ=get(m.curve_geometry,curve,nothing)
     (occ!==nothing && hasproperty(occ,:t0)) &&
         return Float64(occ.t0),Float64(occ.t1)
-    get(m.curve_types,curve,:line)===:line && return 0.0,1.0
+    _curve_type(m,Int(curve))===:line && return 0.0,1.0
     lo,hi=model_parametrization_bounds(m,1,curve)
     return Float64(lo[1]),Float64(hi[1])
 end
@@ -930,7 +962,7 @@ end
 # oracle.
 function _model_curve_degenerate_kind(m::GeoModel,curve::Integer)
     curve in m.meshing.degenerated && return 1
-    get(m.curve_types,curve,:line)===:degenerate && return 1
+    _curve_type(m,Int(curve))===:degenerate && return 1
     return -1
 end
 
@@ -940,7 +972,7 @@ end
 function _model_minimum_curve_segments(m::GeoModel,curve::Integer,
                                        options::_ModelMesh1DOptions,
                                        caller::AbstractString)
-    kind=get(m.curve_types,curve,:line)
+    kind=_curve_type(m,Int(curve))
     occ=get(m.curve_geometry,curve,nothing)
     is_occ=occ!==nothing && hasproperty(occ,:occ)
     # an OCC edge Gmsh types otherwise than its geometry (a fillet's or
@@ -948,7 +980,7 @@ function _model_minimum_curve_segments(m::GeoModel,curve::Integer,
     native=is_occ && hasproperty(occ,:native_type) ? occ.native_type : nothing
     if native!==nothing && !(native in ("Line","Circle","Ellipse"))
         np=options.min_curve_nodes-1
-    elseif kind===:line || (is_occ && occ.occ===:line)
+    elseif kind in (:line,:polyline) || (is_occ && occ.occ===:line)
         np=options.min_line_nodes-1
     elseif kind in (:circle,:ellipse) ||
            (is_occ && occ.occ in (:circle,:ellipse))
@@ -1231,8 +1263,9 @@ function _model_curve_grade_params_general(m::GeoModel,curve::Integer,t0::Float6
     count_primitive=odd_nodes && native_line ?
         points->_model_native_line_recombination_mass(
             m.points[a],m.points[b],points) : nothing
-    # `Integration` precision upstream is `lcIntegrationPrecision * lc`.
-    precision=options.integration_precision*options.ctx_lc
+    # `F_Lc`'s `Integration` takes `lcIntegrationPrecision` itself; only the
+    # length pre-pass (`F_One`) scales it with the model size.
+    precision=options.integration_precision
     size_context=_model_curve_size_context(m,curve)
     runopts=seeded===nothing ? options : _mesh1d_options_with_inner_field(options,seeded)
     scale=1.0
@@ -2031,7 +2064,7 @@ function _model_mesh_curve!(m::GeoModel,curve::Integer,
             "Skipping curve $curve with no begin or end point")
         return :pending
     end
-    kind=get(m.curve_types,curve,:line)
+    kind=_curve_type(m,Int(curve))
     if kind===:line && a==b
         # A Line with coincident endpoints has no parametrization — upstream's
         # closed-`Line` shortcut evaluates `position(0.5)` to the vertex, so

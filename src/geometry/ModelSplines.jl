@@ -18,8 +18,11 @@
 # A curve is closed (Gmsh's `beg == end` periodic branch) exactly when its first
 # and last control-point tags coincide. Curved curves remain excluded from the
 # straight-line meshing paths via `_model_require_line_curve`.
+#
+# `:polyline` is a `Line` of more than two control points (`MSH_SEGM_LINE`;
+# geomType "Line"), derived by `_curve_type` and never stored in `curve_types`.
 
-const _SPLINE_CURVE_TYPES = (:spline, :bspline, :bezier, :nurbs)
+const _SPLINE_CURVE_TYPES = (:spline, :bspline, :bezier, :nurbs, :polyline)
 
 # `CreateCurve(tag, Typ, Order, Liste, Knots, -1, -1, 0., 1.)` — beg/end are the
 # first/last control-point vertices, and unknown tags are construction errors.
@@ -378,10 +381,35 @@ function _nurbs_point(g,u::Float64)
     return (x,y,z)
 end
 
+# `InterpolateCurve` for `MSH_SEGM_LINE`: the control points split [0,1] into
+# equal parts, linear in each.
+function _polyline_span(cps::Vector{NTuple{3,Float64}},u::Float64)
+    n=length(cps)
+    i=trunc(Int,(n-1)*u)
+    i>=n-1 && (i=n-2)
+    i<0 && (i=0)
+    inverse=1.0/(n-1)
+    t1=i*inverse
+    t2=(i+1)*inverse
+    return cps[i+1],cps[i+2],(u-t1)/(t2-t1),n-1
+end
+
+function _polyline_point(cps::Vector{NTuple{3,Float64}},u::Float64)
+    p,q,t,_=_polyline_span(cps,u)
+    return (p[1]+t*(q[1]-p[1]),p[2]+t*(q[2]-p[2]),p[3]+t*(q[3]-p[3]))
+end
+
+function _polyline_d1(cps::Vector{NTuple{3,Float64}},u::Float64)
+    p,q,_,parts=_polyline_span(cps,u)
+    return (parts*(q[1]-p[1]),parts*(q[2]-p[2]),parts*(q[3]-p[3]))
+end
+
 # `InterpolateCurve` dispatch on `c->Typ` for the spline family.
 function _spline_point(g,u::Float64)
     kind=g.kind
-    if kind===:spline
+    if kind===:polyline
+        return _polyline_point(g.cps,u)
+    elseif kind===:spline
         return _catmull_rom_point(g.cps,g.closed,u)
     elseif kind===:bezier
         return _bezier_point(g.cps,u)
@@ -586,7 +614,9 @@ end
 
 function _spline_d1(g,u::Float64)
     kind=g.kind
-    if kind===:spline
+    if kind===:polyline
+        return _polyline_d1(g.cps,u)
+    elseif kind===:spline
         return _catmull_rom_d1(g.cps,g.closed,u)
     elseif kind===:bezier
         return _bezier_d1(g.cps,u)
@@ -598,7 +628,9 @@ end
 
 function _spline_d2(g,u::Float64)
     kind=g.kind
-    if kind===:spline
+    if kind===:polyline
+        return (0.0,0.0,0.0)
+    elseif kind===:spline
         return _catmull_rom_d2(g.cps,g.closed,u)
     elseif kind===:bezier
         return _bezier_d2(g.cps,u)
@@ -611,6 +643,7 @@ end
 # `|C' × C''| / |C'|³` on the analytic derivatives — the smooth curvature
 # the size field needs.
 function _spline_curvature_exact(g,u::Float64)
+    g.kind===:polyline && return 0.0
     d1=_spline_d1(g,u)
     d2=_spline_d2(g,u)
     cr=_occ_cross(d1,d2)
@@ -620,8 +653,11 @@ end
 # `InterpolateCurve(der=1/2)` — finite differences with the hardcoded [0,1]
 # bound checks (`eps1 = u<eps ? 0 : eps`), which apply verbatim even when a
 # Nurbs parameter range is not [0,1].
+# `InterpolateCurve`'s derivative step: 1e-5 for `MSH_SEGM_LINE`, `fd_eps` else.
+@inline _interpolate_curve_step(g)=g.kind===:polyline ? 1e-5 : 1e-8
+
 function _spline_first_derivative_fd(g,u::Float64)
-    eps=1e-8
+    eps=_interpolate_curve_step(g)
     eps1=u<eps ? 0.0 : eps
     eps2=u>1.0-eps ? 0.0 : eps
     p0=_spline_point(g,u-eps1)
@@ -631,7 +667,7 @@ function _spline_first_derivative_fd(g,u::Float64)
 end
 
 function _spline_second_derivative_fd(g,u::Float64)
-    eps=1e-8
+    eps=_interpolate_curve_step(g)
     eps1=u<eps ? 0.0 : eps
     eps2=u>1.0-eps ? 0.0 : eps
     d0=_spline_first_derivative_fd(g,u-eps1)
@@ -709,6 +745,7 @@ end
 # `GEdge::closestPoint` on a spline: 100-sample scan over [ubeg,uend] for the
 # bracket, then the recursive golden-section search. Returns (t, point).
 function _spline_closest(g,q::NTuple{3,Float64})
+    g.kind===:polyline && return _polyline_closest(g.cps,q)
     tmin=g.ubeg;tmax=g.uend
     dt=(tmax-tmin)/99.0
     dmin=1e22; topt=tmin
@@ -723,6 +760,20 @@ function _spline_closest(g,q::NTuple{3,Float64})
         _spline_golden_section(g,q,topt-dt,topt-dt/2.0,topt,1e-9) :
         _spline_golden_section(g,q,topt-dt,topt,topt+dt,1e-9)
     return t,_spline_point(g,t)
+end
+
+# The foot on each segment is exact, unlike the sampled search.
+function _polyline_closest(cps::Vector{NTuple{3,Float64}},q::NTuple{3,Float64})
+    best=Inf;parameter=0.0;point=cps[1]
+    parts=length(cps)-1
+    for part in 1:parts
+        a=cps[part];b=cps[part+1]
+        t,distance=_segment_closest(q,a,b)
+        distance<best || continue
+        best=distance;parameter=(part-1+t)/parts
+        point=(a[1]+t*(b[1]-a[1]),a[2]+t*(b[2]-a[2]),a[3]+t*(b[3]-a[3]))
+    end
+    return parameter,point
 end
 
 # `GEdge::bounds(fast=false)` — a 10-sample scan of `point(t)` over

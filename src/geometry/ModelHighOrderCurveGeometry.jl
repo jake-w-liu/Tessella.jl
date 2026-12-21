@@ -24,6 +24,10 @@ function _model_high_order_curve_geometry(m::GeoModel,tag::Int,caller)
         first,last=m.curves[tag]
         frame=(first=m.points[first],last=m.points[last])
         return _ModelHighOrderCurveGeometry(tag,:line,frame,0.0,1.0)
+    elseif kind===:polyline
+        # a `Line` through more than two points keeps the Line's derivative step
+        controls=_spline_geometry(m,tag,caller).cps
+        return _ModelHighOrderCurveGeometry(tag,:line,(controls=controls,),0.0,1.0)
     elseif kind in _SPLINE_CURVE_TYPES
         frame=_spline_geometry(m,tag,caller)
         return _ModelHighOrderCurveGeometry(tag,:spline,frame,frame.ubeg,frame.uend)
@@ -96,6 +100,7 @@ end
 function _model_high_order_curve_point(adapter::_ModelHighOrderCurveGeometry,u,caller)
     frame=adapter.geometry;kind=adapter.kind
     kind===:discrete && return _discrete_curve_point(frame.frames,u,caller)
+    kind===:line && hasproperty(frame,:controls) && return _polyline_point(frame.controls,u)
     kind===:line && return ntuple(axis->frame.first[axis]+u*(frame.last[axis]-frame.first[axis]),3)
     if kind===:spline
         @static if Sys.iswindows()
@@ -296,7 +301,7 @@ function _model_native_curve_parametrization(m::GeoModel,dim,tag,coordinates)
     caller="model_parametrization"
     _,entity=_model_evaluation_entity(m,dim,tag,(1,),caller)
     haskey(m.discrete,(1,entity)) && return nothing
-    _curve_type(m,entity)===:line || return nothing
+    _curve_type(m,entity) in (:line,:polyline) || return nothing
     adapter=_model_high_order_curve_geometry(m,entity,caller)
     adapter===nothing && return nothing
     adapter.kind===:line || return nothing
@@ -323,6 +328,8 @@ function _model_high_order_curve_inverse(m,tag,adapter,point,caller)
     kind===:discrete && return _model_discrete_curve_xyz_to_u(frame,point,_model_lc(m),caller)[2]
     kind===:arc && return _arc_xyz_to_u(frame,point,_model_lc(m))[2]
     kind===:spline && return _spline_xyz_to_u(frame,point,_model_lc(m))[2]
+    kind===:line && hasproperty(frame,:controls) && return _spline_xyz_to_u(
+        _spline_geometry(m,tag,caller),point,_model_lc(m))[2]
     if kind===:line
         line=_model_line_geometry(m,tag,caller)
         parameter,_=_model_line_parameter_exact(line,point)

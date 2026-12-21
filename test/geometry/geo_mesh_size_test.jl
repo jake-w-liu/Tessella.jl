@@ -332,14 +332,15 @@ end
     @test expressions.model.point_size==Dict(
         1=>0.7,2=>0.5,3=>0.6,4=>0.5,5=>0.8)
 
-    # `GModel::setMeshSize` silently skips unknown tags, nonpositive sizes,
-    # empty selectors, and topology queries it does not consume — the `.geo`
-    # statement records no diagnostic and applies to the resolvable subset.
+    # `GModel::setMeshSize` silently skips unknown tags, empty selectors, and
+    # topology queries it does not consume — the `.geo` statement records no
+    # diagnostic and applies to the resolvable subset. A nonpositive size is
+    # stored: the mesher reports it (below).
     silent_sources=(
         ("Point(1)={0,0,0,1}; MeshSize {1,99}=0.5;",Dict(1=>0.5)),
         ("MeshSize {1}=0.5; Point(1)={0,0,0,1};",Dict(1=>1.0)),
-        ("Point(1)={0,0,0,1}; MeshSize {1}=0;",Dict(1=>1.0)),
-        ("Point(1)={0,0,0,1}; MeshSize {1}=-0.1;",Dict(1=>1.0)),
+        ("Point(1)={0,0,0,1}; MeshSize {1}=0;",Dict(1=>-0.0)),
+        ("Point(1)={0,0,0,1}; MeshSize {1}=-0.1;",Dict(1=>-0.1)),
         ("Point(1)={0,0,0,1}; MeshSize {}=0.5;",Dict(1=>1.0)),
         ("MeshSize {:}=0.5;",Dict{Int,Float64}()),
         ("Point(1)={0,0,0,1}; MeshSize{PointsOf{}}=0.5;",Dict(1=>1.0)),
@@ -350,7 +351,31 @@ end
         silent=_execute_point_mesh_size_source(source)
         @test isempty(silent.errors)
         @test silent.model.point_size==expected
+        # an explicit zero is not the unsized 0.0 of a Point without a size
+        @test all(((tag,size),)->silent.model.point_size[tag]===size,expected)
     end
+    # Gmsh 4.15.2 meshes with a nonpositive prescribed size as an error at
+    # each evaluation, taking the model size there: 2 nodes for a unit Line
+    # sized 0 or -1 at both ends (189 at one end), 6 without any size.
+    line="Point(1)={0,0,0,0.1}; Point(2)={1,0,0,0.1}; Line(1)={1,2};"
+    for (setting,nodes) in (("MeshSize {1,2}=0;",2),("MeshSize {1,2}=-1;",2),
+                            ("MeshSize {2}=0;",189))
+        meshed=redirect_stdout(devnull) do
+            redirect_stderr(devnull) do
+                _execute_point_mesh_size_source(line*setting;mesh_dim=1)
+            end
+        end
+        @test any(contains("Wrong mesh element size lc = 0"),meshed.errors)
+        if Sys.ARCH===:x86_64 || nodes==2
+            @test size(meshed.mesh.coords,2)==nodes
+        else
+            @test 150<size(meshed.mesh.coords,2)<230
+        end
+    end
+    unsized=_execute_point_mesh_size_source(
+        "Point(1)={0,0,0}; Point(2)={1,0,0}; Line(1)={1,2};";mesh_dim=1)
+    @test isempty(unsized.errors)
+    @test size(unsized.mesh.coords,2)==6
 
     invalid_sources=(
         "Point(1)={0,0,0,1}; MeshSize{PointsOf{Surface{99};}}=0.5;"=>

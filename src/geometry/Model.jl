@@ -3413,6 +3413,17 @@ end
     return mesh_size
 end
 
+# A node of a built-in `Line` at chord fraction `parameter`.
+@inline function _model_line_mesh_node(p::NTuple{3,Float64},q::NTuple{3,Float64},
+                                       parameter::Float64,caller,curve)
+    return (_affine_coordinate(p[1],0.0,parameter,0.0,0.0,q[1],0.0,0.0,
+                p[1],0.0,0.0,caller,curve),
+            _affine_coordinate(p[2],0.0,parameter,0.0,0.0,q[2],0.0,0.0,
+                p[2],0.0,0.0,caller,curve),
+            _affine_coordinate(p[3],0.0,parameter,0.0,0.0,q[3],0.0,0.0,
+                p[3],0.0,0.0,caller,curve))
+end
+
 function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
                                caller::AbstractString;_native_producer::Bool=false,
                                _parameter_source=m.curve_params)
@@ -3487,15 +3498,8 @@ function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
     # `_model_curve_point`'s dispatch orders OCC kinds ahead of `:line`.
     if _curve_type(m,curve)===:line && _occ_geometry(m,curve)===nothing
         a,b=m.curves[curve];p=m.points[a];q=m.points[b]
-        point=if _native_producer
-            _model_native_line_point(p,q,parameter)
-        else
-            ntuple(3) do axis
-                _affine_coordinate(
-                    p[axis],0.0,parameter,0.0,0.0,q[axis],0.0,0.0,
-                    p[axis],0.0,0.0,caller,curve)
-            end
-        end
+        point=_native_producer ? _model_native_line_point(p,q,parameter) :
+            _model_line_mesh_node(p,q,parameter,caller,curve)
     else
         point=_model_curve_point(m,curve,parameter,caller)
     end
@@ -5599,6 +5603,40 @@ endpoint does not belong to any projected surface is rejected like the
 single-entity projection, and a surface relation covering only one projected
 surface fails.
 """
+@inline _model_projection_bits(point)=
+    (reinterpret(Int,Float64(point[1])),reinterpret(Int,Float64(point[2])),
+     reinterpret(Int,Float64(point[3])))
+
+# Interior nodes of slave Curves that the parts carry twice: at the Curve's own
+# point and at the transformed master node (`_periodic_curve_point`). Keys and
+# values are coordinate bits; the transformed node stands for both.
+function _model_projection_slave_curve_aliases(m::GeoModel,relations,parts,
+                                               caller::AbstractString)
+    aliases=Dict{NTuple{3,Int},NTuple{3,Int}}()
+    present=Set{NTuple{3,Int}}()
+    for relation in relations
+        relation.affine===nothing && continue
+        curve=Int(relation.slave_entity)
+        params=get(m.curve_params,curve,nothing)
+        (params===nothing || !haskey(m.curves,curve)) && continue
+        if isempty(present)
+            for (_,mesh) in parts,node in 1:nnodes(mesh)
+                push!(present,_model_projection_bits(@view mesh.coords[:,node]))
+            end
+        end
+        for index in 2:length(params)-1
+            parameter=Float64(params[index])
+            own=_model_projection_bits(
+                _model_native_curve_node(m,curve,parameter,caller))
+            copied=_model_projection_bits(
+                _periodic_curve_point(m,curve,parameter,caller))
+            own!=copied && own in present && copied in present &&
+                (aliases[own]=copied)
+        end
+    end
+    return aliases
+end
+
 function model_to_mixed(m::GeoModel,parts::AbstractVector)
     caller="model_to_mixed"
     surface_parts=Tuple{Int,Union{Mesh,MixedMesh}}[]
@@ -5658,20 +5696,24 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
 
     # Nodes shared across surfaces are bitwise-identical (the surface mesher
     # produces the same coordinates for common geometry), like upstream's
-    # shared-node model.
+    # shared-node model. A periodic copy is the exception: it places a slave
+    # Curve's nodes at the transformed master's, the Curve's other faces at
+    # the Curve's own (a rounding apart); those are one node.
+    slave_nodes=_model_projection_slave_curve_aliases(
+        m,curve_relations,surface_parts,caller)
     lookup=Dict{NTuple{3,Int},Int32}()
     coordinates=NTuple{3,Float64}[]
     remaps=Vector{Vector{Int32}}(undef,length(surface_parts))
     for (index,(tag,mesh)) in enumerate(surface_parts)
         remap=Vector{Int32}(undef,nnodes(mesh))
         for node in 1:nnodes(mesh)
-            x=mesh.coords[1,node];y=mesh.coords[2,node];z=mesh.coords[3,node]
-            key=(reinterpret(Int,x),reinterpret(Int,y),reinterpret(Int,z))
+            key=_model_projection_bits(@view mesh.coords[:,node])
+            key=get(slave_nodes,key,key)
             mapped=get(lookup,key,Int32(0))
             if mapped==0
                 mapped=Int32(length(coordinates)+1)
                 lookup[key]=mapped
-                push!(coordinates,(x,y,z))
+                push!(coordinates,reinterpret.(Float64,key))
             end
             remap[node]=mapped
         end
@@ -6717,9 +6759,24 @@ function _extend_context_field(m::GeoModel,spec,config,params,
         String(caller),mesh1d,nothing,collect(Int,config.surfaces),nothing)
 end
 
+# A Curve node as the native 1-D producer places it: the Curve's own point at
+# its stored parameter (upstream copyMesh, `gp = to->point(newu)`), without the
+# master-chain routing of `_periodic_curve_point`.
+function _model_native_curve_node(m::GeoModel,curve::Int,parameter::Float64,
+                                  caller::AbstractString)
+    if _curve_type(m,curve)===:line && _occ_geometry(m,curve)===nothing
+        a,b=m.curves[curve]
+        return _model_native_line_point(m.points[a],m.points[b],parameter)
+    end
+    return _model_curve_point(m,curve,parameter,caller)
+end
+
+# `neighbours` are the meshes of the other faces around the slave Surface:
+# a slave Curve node takes the coordinates they carry, so the copy welds to
+# them.
 function _model_periodic_surface_mesh(
     m::GeoModel,master_mesh,constraint::ModelPeriodicConstraint,
-    caller::AbstractString)
+    caller::AbstractString;neighbours=())
     constraint.dim==2 || throw(ErrorException(
         "$caller: internal periodic surface mesh received dimension " *
         "$(constraint.dim)"))
@@ -6748,6 +6805,13 @@ function _model_periodic_surface_mesh(
     # periodic relation (`_periodic_curve_point` routes a slave through its
     # master chain), reproducing `ge->mesh_vertices[is]` verbatim.
     boundary_overrides=Dict{NTuple{3,Float64},NTuple{3,Float64}}()
+    coordinate_key(point)=ntuple(axis->_model_projection_coordinate_key(point[axis]),3)
+    welded=Set{NTuple{3,Float64}}()
+    for mesh in neighbours
+        for node in 1:nnodes(mesh)
+            push!(welded,coordinate_key(@view mesh.coords[:,node]))
+        end
+    end
     for (pair_index,(slave_curve,master_curve)) in enumerate(pairs)
         haskey(m.curves,slave_curve) || continue
         master_params=get(m.curve_params,master_curve,nothing)
@@ -6755,14 +6819,25 @@ function _model_periodic_surface_mesh(
         t0,t1=_model_curve_param_bounds(m,slave_curve,caller)
         m0,m1=_model_curve_param_bounds(m,master_curve,caller)
         reversed=pair_reversed[pair_index]
-        for parameter in master_params
+        # The slave's own stored parameters pair with the master's in order:
+        # the 1-D pass inverts each transformed master node on the slave, and
+        # its result can differ from the master's parameter by rounding.
+        slave_params=get(m.curve_params,slave_curve,nothing)
+        paired=slave_params!==nothing && length(slave_params)==length(master_params)
+        for (index,parameter) in enumerate(master_params)
             (parameter==m0 || parameter==m1) && continue
-            slave_parameter=reversed ? m1-(parameter-t0) : parameter-m0+t0
-            point=_periodic_curve_point(m,master_curve,parameter,caller)
-            key=ntuple(
-                axis->_model_projection_coordinate_key(point[axis]),3)
-            boundary_overrides[key]=_periodic_curve_point(
-                m,slave_curve,slave_parameter,caller)
+            mapped=reversed ? m1-(parameter-t0) : parameter-m0+t0
+            slave_parameter=paired ? Float64(slave_params[reversed ? end+1-index : index]) :
+                Float64(mapped)
+            slave_node=_periodic_curve_point(m,slave_curve,mapped,caller)
+            if !isempty(welded) && !(coordinate_key(slave_node) in welded)
+                native=_model_native_curve_node(m,slave_curve,slave_parameter,caller)
+                coordinate_key(native) in welded && (slave_node=native)
+            end
+            boundary_overrides[coordinate_key(
+                _periodic_curve_point(m,master_curve,parameter,caller))]=slave_node
+            boundary_overrides[coordinate_key(
+                _model_native_curve_node(m,master_curve,Float64(parameter),caller))]=slave_node
         end
     end
     coefficients,translation=_periodic_affine_3x4(constraint.affine)
@@ -7235,13 +7310,26 @@ function _model_projection_boundary_surface_faces!(
     return output
 end
 
+# The coordinate axis along which `nodes` spread the most.
+function _model_longest_node_axis(coords,nodes)
+    isempty(nodes) && return 1
+    best=1;longest=-Inf
+    for axis in 1:3
+        low=Inf;high=-Inf
+        for node in nodes
+            value=Float64(coords[axis,node])
+            low=min(low,value);high=max(high,value)
+        end
+        high-low>longest && (longest=high-low;best=axis)
+    end
+    return best
+end
+
 function _model_affine_node_pairs(
     m::GeoModel,mesh,constraint::ModelPeriodicConstraint,master_nodes_raw,
     slave_nodes_raw,caller::AbstractString)
     master_nodes=sort!(unique!(Int[Int(node) for node in master_nodes_raw]))
-    slave_nodes=sort!(unique!(Int[Int(node) for node in slave_nodes_raw]);
-        by=node->(mesh.coords[1,node],mesh.coords[2,node],
-                  mesh.coords[3,node],node))
+    slave_nodes=unique!(sort!(Int[Int(node) for node in slave_nodes_raw]))
     length(master_nodes)==length(slave_nodes) || throw(ArgumentError(
         "$caller: periodic $(_model_periodic_entity_label(constraint.dim))" *
         "[$(constraint.slave_entity)] and " *
@@ -7251,8 +7339,14 @@ function _model_affine_node_pairs(
     # Native slave copies reparametrize on their own geometry — pair within
     # the projection residual, not the declaring `atol` alone.
     tolerance=_periodic_coordinate_tolerance(m,constraint.atol)
-    slave_x=Float64[mesh.coords[1,node] for node in slave_nodes]
-    used=Set{Int}()
+    # Search along the slave nodes' longest extent: a face normal to x has
+    # one x for all of its nodes, and searching there compared every master
+    # with every slave.
+    axis=_model_longest_node_axis(mesh.coords,slave_nodes)
+    sort!(slave_nodes;by=node->(mesh.coords[axis,node],node))
+    slave_x=Float64[mesh.coords[axis,node] for node in slave_nodes]
+    used=falses(length(slave_nodes))
+    matched=0
     mapped_slaves=Vector{Int32}(undef,length(master_nodes))
     mapped_masters=Vector{Int32}(undef,length(master_nodes))
     for (index,master_node) in pairs(master_nodes)
@@ -7260,27 +7354,24 @@ function _model_affine_node_pairs(
         expected=_model_affine_point(
             coefficients,translation,master,caller,master_node)
         first_candidate=searchsortedfirst(
-            slave_x,expected[1]-tolerance)
+            slave_x,expected[axis]-tolerance)
         last_candidate=searchsortedlast(
-            slave_x,expected[1]+tolerance)
-        matches=Int[]
-        for position in first_candidate:last_candidate
-            position in eachindex(slave_nodes) || continue
-            slave_node=slave_nodes[position]
-            slave_node in used && continue
+            slave_x,expected[axis]+tolerance)
+        found=0;count=0
+        for position in max(first_candidate,1):min(last_candidate,length(slave_nodes))
+            used[position] && continue
             _model_point_distance(
-                _model_mesh_coordinate(mesh,slave_node),expected)<=
-                tolerance && push!(matches,slave_node)
+                _model_mesh_coordinate(mesh,slave_nodes[position]),expected)<=
+                tolerance && (found=position;count+=1)
         end
-        length(matches)==1 || throw(ArgumentError(
+        count==1 || throw(ArgumentError(
             "$caller: affine image of master node $master_node matches " *
-            "$(length(matches)) unused slave nodes; expected one"))
-        slave_node=only(matches)
-        push!(used,slave_node)
+            "$count unused slave nodes; expected one"))
+        used[found]=true;matched+=1
         mapped_masters[index]=Int32(master_node)
-        mapped_slaves[index]=Int32(slave_node)
+        mapped_slaves[index]=Int32(slave_nodes[found])
     end
-    length(used)==length(slave_nodes) || throw(ErrorException(
+    matched==length(slave_nodes) || throw(ErrorException(
         "$caller: internal periodic node matching was incomplete"))
     return (master_entity=Int(constraint.master_entity),
             slave_nodes=mapped_slaves,master_nodes=mapped_masters,
@@ -11073,18 +11164,30 @@ end
 # actual corner: origin-based products lose local volume under translation,
 # and a rounded centroid can lie on a face of a thin represented cell. This
 # signed sum is not a whole-domain Jacobian certificate for a warped cell.
+# `_VOLUME_CELL_FACES` with every face as four slots (0 for the fourth corner
+# of a triangle): one concrete element type, so a pass over the cells of a mesh
+# reads them without a boxed tuple per face.
+const _VOLUME_CELL_FACE_SLOTS=Dict{Int,Vector{NTuple{4,Int}}}(msh=>
+    NTuple{4,Int}[length(f)==3 ? (f[1],f[2],f[3],0) : f for f in faces]
+    for (msh,faces) in _VOLUME_CELL_FACES)
+
+# The two faces of each volume cell that `_VOLUME_CELL_FACES` stores as
+# incidence cycles winding into the cell.
+@inline _volume_cell_face_reversed(msh::Int,face_index::Int)=
+    msh==4 ? (face_index==1 || face_index==3) :
+             ((msh==5 || msh==6) && face_index==1)
+
 function _volume_cell_signed_volume(coords::AbstractMatrix{Float64},
                                     nodes::AbstractMatrix{Int32},
                                     cell::Int,msh::Int)
     @inbounds first_node=nodes[1,cell]
     @inbounds anchor=(coords[1,first_node],coords[2,first_node],coords[3,first_node])
     total=0.0;correction=0.0
-    @inbounds for (face_index,f) in pairs(_VOLUME_CELL_FACES[msh])
-        reverse_face=msh==4 ? (face_index==1 || face_index==3) :
-                     ((msh==5 || msh==6) && face_index==1)
+    @inbounds for (face_index,f) in pairs(_VOLUME_CELL_FACE_SLOTS[msh])
+        reverse_face=_volume_cell_face_reversed(msh,face_index)
         a1=nodes[f[1],cell]
         pa=(coords[1,a1],coords[2,a1],coords[3,a1])
-        for k in 2:length(f)-1
+        for k in 2:(f[4]==0 ? 2 : 3)
             a2=nodes[f[k],cell];a3=nodes[f[k+1],cell]
             pb=(coords[1,a2],coords[2,a2],coords[3,a2])
             pc=(coords[1,a3],coords[2,a3],coords[3,a3])
@@ -11100,6 +11203,69 @@ function _volume_cell_signed_volume(coords::AbstractMatrix{Float64},
     return total
 end
 
+# The outward corners of face `f` (slots of `_VOLUME_CELL_FACE_SLOTS`) of cell
+# `cell`; the fourth is 0 for a triangle.
+@inline function _volume_cell_face_corners(nodes,cell,f,reversed::Bool)
+    a=nodes[f[1],cell];b=nodes[f[2],cell];c=nodes[f[3],cell]
+    f[4]==0 && return reversed ? (a,c,b,Int32(0)) : (a,b,c,Int32(0))
+    d=nodes[f[4],cell]
+    return reversed ? (a,d,c,b) : (a,b,c,d)
+end
+
+function _count_volume_cell_faces!(triangles::Dict{NTuple{3,Int32},Int32},
+        quads::Dict{NTuple{4,Int32},Int32},coords::Matrix{Float64},
+        nodes::Matrix{Int32},msh::Int,caller::AbstractString)
+    faces=_VOLUME_CELL_FACE_SLOTS[msh]
+    sizehint!(any(f->f[4]==0,faces) ? triangles : quads,
+              length(triangles)+3*size(nodes,2))
+    @inbounds for cell in axes(nodes,2)
+        value=_volume_cell_signed_volume(coords,nodes,cell,msh)
+        isfinite(value) || throw(ArgumentError(
+            "$caller: MSH $msh cell $cell has non-finite volume"))
+        for (face_index,f) in pairs(faces)
+            corners=_volume_cell_face_corners(nodes,cell,f,
+                _volume_cell_face_reversed(msh,face_index))
+            if corners[4]==0
+                key=_model_projection_face_key((corners[1],corners[2],corners[3]))
+                triangles[key]=get(triangles,key,Int32(0))+Int32(1)
+            else
+                key=_model_projection_face_key(corners)
+                quads[key]=get(quads,key,Int32(0))+Int32(1)
+            end
+        end
+    end
+    return nothing
+end
+
+function _boundary_volume_sum(triangles,quads,coords::Matrix{Float64},
+        nodes::Matrix{Int32},msh::Int,anchor,total::Float64,correction::Float64,
+        caller::AbstractString)
+    faces=_VOLUME_CELL_FACE_SLOTS[msh]
+    @inbounds for cell in axes(nodes,2)
+        for (face_index,f) in pairs(faces)
+            corners=_volume_cell_face_corners(nodes,cell,f,
+                _volume_cell_face_reversed(msh,face_index))
+            count=corners[4]==0 ? triangles[_model_projection_face_key(
+                    (corners[1],corners[2],corners[3]))] :
+                quads[_model_projection_face_key(corners)]
+            count==1 || continue
+            pa=(coords[1,corners[1]],coords[2,corners[1]],coords[3,corners[1]])
+            anchor===nothing && (anchor=pa)
+            for k in 2:(corners[4]==0 ? 2 : 3)
+                b=corners[k];c=corners[k+1]
+                pb=(coords[1,b],coords[2,b],coords[3,b])
+                pc=(coords[1,c],coords[2,c],coords[3,c])
+                value=tet_signed_volume(anchor,pa,pb,pc)
+                isfinite(value) || throw(ArgumentError(
+                    "$caller: boundary mesh face $(corners[1:(corners[4]==0 ? 3 : 4)]) " *
+                    "has non-finite volume"))
+                total,correction=_model_compensated_add(total,correction,value)
+            end
+        end
+    end
+    return anchor,total,correction
+end
+
 function _model_mesh_volume(mesh::MixedMesh,caller::AbstractString)
     # The represented volume is the divergence sum over the cell complex's
     # boundary. A per-cell corner fan is not a valid substitute: two cells
@@ -11107,54 +11273,24 @@ function _model_mesh_volume(mesh::MixedMesh,caller::AbstractString)
     # so those interior contributions never cancel. Boundary faces are
     # stored once each in their outward cyclic order, which also reproduces
     # the emitted surface winding's own diagonal split.
-    incidence=Dict{NTuple{N,Int32} where N,Int}()
-    orders=Dict{NTuple{N,Int32} where N,NTuple{N,Int32} where N}()
+    triangles=Dict{NTuple{3,Int32},Int32}()
+    quads=Dict{NTuple{4,Int32},Int32}()
     for block in mesh.blocks
         block isa ElementBlock || continue
-        haskey(_VOLUME_CELL_FACES,Int(block.msh)) || continue
-        @inbounds for cell in axes(block.nodes,2)
-            value=_volume_cell_signed_volume(
-                mesh.coords,block.nodes,cell,Int(block.msh))
-            isfinite(value) || throw(ArgumentError(
-                "$caller: MSH $(block.msh) cell $cell has non-finite volume"))
-            for (face_index,f) in pairs(_VOLUME_CELL_FACES[Int(block.msh)])
-                # `_VOLUME_CELL_FACES` stores incidence cycles, not outward
-                # windings: `_volume_cell_signed_volume` negates the slots
-                # that wind into the cell. Reverse exactly those slots so
-                # every boundary face is summed in its outward orientation —
-                # the divergence total is anchor-invariant only for a
-                # consistently oriented shell.
-                reverse_face=Int(block.msh)==4 ?
-                    (face_index==1 || face_index==3) :
-                    ((Int(block.msh)==5 || Int(block.msh)==6) &&
-                     face_index==1)
-                face=ntuple(k->block.nodes[f[k],cell],length(f))
-                reverse_face && (face=ntuple(
-                    k->k==1 ? face[1] : face[end+2-k],length(f)))
-                key=_model_projection_face_key(face)
-                incidence[key]=get(incidence,key,0)+1
-                haskey(orders,key) || (orders[key]=face)
-            end
-        end
+        msh=Int(block.msh)
+        haskey(_VOLUME_CELL_FACE_SLOTS,msh) || continue
+        _count_volume_cell_faces!(triangles,quads,mesh.coords,
+            block.nodes,msh,caller)
     end
-    isempty(orders) && throw(ArgumentError(
+    isempty(triangles) && isempty(quads) && throw(ArgumentError(
         "$caller: volume mesh has no finite positive volume"))
     anchor=nothing;total=0.0;correction=0.0
-    for (key,count) in pairs(incidence)
-        count==1 || continue
-        face=orders[key]
-        anchor===nothing &&
-            (anchor=_model_mesh_coordinate(mesh,face[1]))
-        pa=_model_mesh_coordinate(mesh,face[1])
-        for k in 2:length(face)-1
-            pb=_model_mesh_coordinate(mesh,face[k])
-            pc=_model_mesh_coordinate(mesh,face[k+1])
-            value=tet_signed_volume(anchor,pa,pb,pc)
-            isfinite(value) || throw(ArgumentError(
-                "$caller: boundary mesh face $key has non-finite volume"))
-            total,correction=_model_compensated_add(
-                total,correction,value)
-        end
+    for block in mesh.blocks
+        block isa ElementBlock || continue
+        msh=Int(block.msh)
+        haskey(_VOLUME_CELL_FACE_SLOTS,msh) || continue
+        anchor,total,correction=_boundary_volume_sum(triangles,quads,mesh.coords,
+            block.nodes,msh,anchor,total,correction,caller)
     end
     (isfinite(total) && total!=0) || throw(ArgumentError(
         "$caller: volume mesh has no finite positive volume"))
@@ -11486,8 +11622,11 @@ function _model_explicit_volume_geometry(
         # retains its own born vertex identities.
         local_meshes[slave] isa MixedMesh &&
             local_meshes[slave].entity_data!==nothing && continue
+        master_mesh=fetch_surface!(master)
         local_meshes[slave]=_model_periodic_surface_mesh(
-            m,fetch_surface!(master),constraint,caller)
+            m,master_mesh,constraint,caller;
+            neighbours=[local_meshes[abs(signed)] for signed in boundaries
+                        if abs(signed)!=slave])
     end
     coordinates=NTuple{3,Float64}[]
     node_index=Dict{NTuple{3,Float64},Int32}()
@@ -11885,6 +12024,26 @@ end
 # as the last-resort covering for a facet the patch cavity cannot carry.
 # One graft can disturb a neighbour's patch, so pass until every facet is
 # an interior face or a pass changes nothing.
+# The sorted corners of tetrahedron `cell`'s face opposite its slot `skip`.
+@inline function _tet_face_key(tets,cell,skip::Int)
+    @inbounds skip==1 && return _sorted_face3(tets[2,cell],tets[3,cell],tets[4,cell])
+    @inbounds skip==2 && return _sorted_face3(tets[1,cell],tets[3,cell],tets[4,cell])
+    @inbounds skip==3 && return _sorted_face3(tets[1,cell],tets[2,cell],tets[4,cell])
+    return @inbounds _sorted_face3(tets[1,cell],tets[2,cell],tets[3,cell])
+end
+
+# How many tetrahedra have each of `faces` as a face (2 for a realized
+# interior face); only those faces are kept, not every face of the mesh.
+function _tet_face_incidence(tets,faces)
+    counts=Dict{NTuple{3,Int32},Int}(face=>0 for face in faces)
+    for cell in axes(tets,2),skip in 1:4
+        key=_tet_face_key(tets,cell,skip)
+        count=get(counts,key,-1)
+        count<0 || (counts[key]=count+1)
+    end
+    return counts
+end
+
 function _model_native_embedded_face_graft(mesh,native_constraints,
                                            initial_geometry)
     isempty(native_constraints.embedded_faces) && return mesh
@@ -11895,21 +12054,19 @@ function _model_native_embedded_face_graft(mesh,native_constraints,
     # sheets) otherwise trade pockets across iterations and exhaust the pass
     # bound. `recover_triangle3` does the same for its coverage loop.
     protected_faces,protected_edges=_protected_cells!()
+    keys_of=[_sorted_face3(face...) for (_,_,face) in native_constraints.embedded_faces]
     for _pass in 1:6
-        counts=Dict{NTuple{3,Int32},Int}()
-        for tet in eachcol(mesh.tets),skip in 1:4
-            key=_sorted_face3((tet[i] for i in 1:4 if i!=skip)...)
-            counts[key]=get(counts,key,0)+1
-        end
+        counts=_tet_face_incidence(mesh.tets,keys_of)
         changed=false; complete=true
-        edges=_tet_edge_set(mesh)
-        for (_,label,face) in native_constraints.embedded_faces
-            key=_sorted_face3(face...)
-            if get(counts,key,0)==2
+        edges=nothing
+        for (index,(_,label,face)) in enumerate(native_constraints.embedded_faces)
+            key=keys_of[index]
+            if counts[key]==2
                 push!(protected_faces,key)
                 continue
             end
             complete=false
+            edges===nothing && (edges=_tet_edge_set(mesh))
             for (u,v,x) in ((face[1],face[2],face[3]),
                             (face[2],face[3],face[1]),
                             (face[3],face[1],face[2]))
@@ -11937,9 +12094,9 @@ function _model_native_embedded_face_graft(mesh,native_constraints,
             # The pass-opening count is stale after any splice — recount this
             # face and protect whatever interior realization now exists.
             incidence=0
-            for tet in eachcol(mesh.tets),skip in 1:4
-                _sorted_face3((tet[i] for i in 1:4 if i!=skip)...)==key &&
-                    (incidence+=1)
+            tets=mesh.tets
+            for cell in axes(tets,2),skip in 1:4
+                _tet_face_key(tets,cell,skip)==key && (incidence+=1)
             end
             incidence==2 && push!(protected_faces,key)
         end
@@ -12566,7 +12723,12 @@ function _compound_surface_meshes(m::GeoModel,members::Vector{Int},
     canonical=Dict{Tuple{Float64,Float64},NTuple{3,Float64}}()
     member_polygons=Dict{Int,Vector{Vector{Int}}}()
     # Compound members must share one plane; the first member's plane is the
-    # reference every other point is checked against.
+    # reference every other point is checked against. Upstream remeshes any
+    # other compound on a parametrization of the members' union mesh.
+    _model_surface_plane_admission(m,first(members),caller)===nothing &&
+        throw(ArgumentError(
+            "$caller: Compound Surface $members: Surface[$(first(members))] " *
+            "is not planar; only coplanar members are meshed as a compound"))
     plane=_model_surface_plane(m,first(members),caller;allow_ruled=true)
     for tag in members
         member_polygons[tag]=Vector{Int}[]
@@ -12720,17 +12882,12 @@ function _compound_surface_meshes(m::GeoModel,members::Vector{Int},
             referenced[node] || continue
             coordinates[:,remap[node]].=@view world_coordinates[:,node]
         end
-        part=Mesh(coordinates;tris=tris)
-        # The member's boundary — including the shared compound seams — is
-        # recomputed from its own triangles so downstream classification sees
-        # the member's full boundary chain.
-        _,member_edges=_surface_boundary_topology(part,caller)
-        segs=Matrix{Int32}(undef,2,length(member_edges))
-        for (seg,(a,b)) in enumerate(sort!(collect(member_edges)))
-            segs[1,seg]=a;segs[2,seg]=b
-        end
-        part=Mesh(coordinates;segs=segs,tris=part.tris)
-        push!(parts,(tag,part))
+        # A pure triangle part, as every other Surface producer returns: the
+        # merge classifies it from the member's Curves, and segment cells
+        # made that classification fail ("no ownership metadata"). Each member
+        # winds by its own Curve Loops and Reverse, as it does alone.
+        push!(parts,(tag,_gmsh_native_builtin_plane_orientation(m,tag,
+            Mesh(coordinates;tris=tris),caller)))
     end
     return parts
 end
