@@ -403,4 +403,39 @@ end
         @test ex.values["y"]==3.0
     end
 end
+# OpenFile matches only MSH and CGNS files to the model. With
+# Geometry.MatchGeomAndMesh the STL facets of a CAD square went to the matcher
+# instead of a new discrete surface (Gmsh 4.15.2: Surfaces 7 and 8, two
+# triangles on 8), and `API.merge` numbered an STL by the lowest free tag
+# where Gmsh takes the largest one plus one.
+@testset "A merged STL is its own surface, numbered after the largest" begin
+    mktempdir() do directory
+        stl=joinpath(directory,"square.stl")
+        write(stl,"solid s\n"*join("facet normal 0 0 1\nouter loop\n"*
+            join("vertex $x $y 0\n" for (x,y) in corners)*"endloop\nendfacet\n"
+            for corners in (((0,0),(1,0),(1,1)),((0,0),(1,1),(0,1))))*"endsolid s\n")
+        path=joinpath(directory,"stl.geo")
+        write(path,"""
+            Point(1)={0,0,0}; Point(2)={1,0,0}; Point(3)={1,1,0}; Point(4)={0,1,0};
+            Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+            Curve Loop(1)={1:4}; Plane Surface(7)={1};
+            Geometry.MatchGeomAndMesh=1;
+            Merge "square.stl";
+            """)
+        ex=Tessella.GeoExec.execute_geo(path)
+        @test isempty(ex.errors)
+        data=ex.model.meshing.mesh_authority.mesh.entity_data
+        @test only(unique(reduce(vcat,data.block_entities)))==8
+        A=Tessella.API
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.model.add_discrete_entity(2,2);A.model.add_discrete_entity(2,5)
+            A.merge(stl)
+            @test A.model.get_entities(2)==[(2,2),(2,5),(2,6)]
+        finally
+            A.finalize()
+        end
+    end
+end
 end

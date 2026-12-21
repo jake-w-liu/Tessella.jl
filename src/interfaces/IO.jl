@@ -13984,10 +13984,10 @@ function _stl_bridge_records(path,tag::Integer;
     return node_labels,coords,records
 end
 
-# Lowest free Surface tag across the native entity dictionaries, discrete
-# entities, imported mesh entities, and the live mesh authority — the
-# `API.mesh.import_stl` allocation rule applied to a merge target.
-function _stl_free_surface_tag(model)
+# `GModel::readSTL` numbers a merged surface `getMaxElementaryNumber(2) + 1`:
+# one past the largest Surface of the model, its discrete and imported
+# entities and the live mesh, so it never reuses the tag of an earlier one.
+function _stl_merge_surface_tag(model)
     mod=getfield(parentmodule(@__MODULE__),:Model)
     occupied=Set{Int}()
     for (dim,tag) in mod.model_entities(model)
@@ -14010,11 +14010,7 @@ function _stl_free_surface_tag(model)
             end
         end
     end
-    tag=1
-    while tag in occupied
-        tag+=1
-    end
-    return tag
+    return maximum(occupied;init=0)+1
 end
 
 # Temporary MSH 2.2 encoding of an STL file: every facet lands on the given
@@ -14041,9 +14037,9 @@ end
 function _stage_stl_mesh_merge(path,model,seed;
                                context_lc=1.0,forced_bbox=false)
     # File-local labels are not session UIDs; the bridge offsets them past the
-    # live maxima while the STL surface lands on the lowest free entity tag.
+    # live maxima while the STL surface takes the next entity tag.
     node_labels,coords,records=_stl_bridge_records(
-        path,_stl_free_surface_tag(model))
+        path,_stl_merge_surface_tag(model))
     temporary=_foreign_bridge_temp(node_labels,coords,records;
         node_offset=Int64(seed.mesh_node_max),
         element_offset=Int64(seed.mesh_element_max))

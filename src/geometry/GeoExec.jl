@@ -13764,34 +13764,6 @@ end
 
 include("GeoMeshImport.jl")
 
-# Surface tag for an imported STL discrete surface: `GModel::readSTL` takes
-# `getMaxElementaryNumber(2) + 1`, counted over model, imported and live
-# mesh entities so a merged STL never shadows one a previous `Include` or
-# `Merge` created.
-function _geo_stl_surface_tag(m::GeoModel)
-    occupied=Set{Int}()
-    for (dim,tag) in Model.model_entities(m)
-        dim==2 && push!(occupied,Int(tag))
-    end
-    for (dim,tag) in keys(m.discrete)
-        dim==2 && push!(occupied,Int(tag))
-    end
-    for (dim,tag) in keys(m.meshing.imported_entities)
-        dim==2 && push!(occupied,Int(tag))
-    end
-    authority=m.meshing.mesh_authority
-    if authority!==nothing
-        for mesh in (authority.mesh,authority.carrier)
-            if mesh isa MixedMesh && mesh.entity_data!==nothing
-                for (dim,tag) in keys(mesh.entity_data.entities)
-                    dim==2 && push!(occupied,Int(tag))
-                end
-            end
-        end
-    end
-    return maximum(occupied;init=0)+1
-end
-
 # Parsed `.pos` views for the running execution, keyed on the numeric context.
 # `Merge`/`Include "x.pos"` appends in file order (upstream `GModel._views`);
 # `Background Mesh View[i]` and `Field[i] = "PostView"` resolve into it.
@@ -14484,11 +14456,13 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
         # facet soup into a surface `Mesh`, a temporary MSH 2.2 bridge encodes
         # it under the next Surface tag, and the importer publishes it
         # as a discrete Surface — matching `GModel::readSTL`'s discreteFace.
+        # OpenFile matches only MSH and CGNS files to the model, so
+        # `Geometry.MatchGeomAndMesh` leaves an STL surface as it is.
         if ext==".stl"
             io_mod=getfield(parentmodule(@__MODULE__),:IO)
-            temporary=io_mod._stl_bridge_temp(file,_geo_stl_surface_tag(m))
+            temporary=io_mod._stl_bridge_temp(file,io_mod._stl_merge_surface_tag(m))
             try
-                _geo_import_mesh_file!(m,context,temporary,caller)
+                _geo_import_mesh_file!(m,context,temporary,caller;match=false)
             finally
                 rm(temporary;force=true)
             end
