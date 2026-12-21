@@ -430,6 +430,59 @@ end
     end
 end
 
+@testset "API.option takes the export options GEO Save reads" begin
+    API = Tessella.API
+    API.initialize()
+    try
+        # Gmsh 4.15.2's defaults; SaveParametric/SaveTopology store `val ? 1 : 0`,
+        # the others `(int)val`.
+        @test [API.option(name) for name in ("Mesh.SaveParametric", "Mesh.SaveTopology",
+            "Mesh.SaveElementTagType", "Mesh.UnvStrictFormat", "Print.PostElementary",
+            "Print.PostElement", "Print.PostSICN", "Print.PostSIGE", "Print.PostGamma",
+            "Print.PostDisto")] == [0, 0, 1, 1, 1, 0, 0, 0, 0, 0]
+        @test [API.option("Mesh.SaveParametric", v) for v in (2.7, -1.5, 0.4, 0)] == [1, 1, 1, 0]
+        @test [API.option("Mesh.SaveElementTagType", v) for v in (2.7, -1.5, 0.4, 0)] == [2, -1, 0, 0]
+    finally
+        API.finalize()
+    end
+    cases = (("par.msh", ("Mesh.SaveParametric" => 1,)),
+             ("par.msh2", ("Mesh.SaveParametric" => 1, "Mesh.SaveTopology" => 1)),
+             ("tag.mesh", ("Mesh.SaveElementTagType" => 2,)),
+             ("loose.unv", ("Mesh.UnvStrictFormat" => 0,)),
+             ("q.pos", ("Print.PostElementary" => 0, "Print.PostElement" => 1, "Print.PostSICN" => 1,
+                        "Print.PostSIGE" => 1, "Print.PostGamma" => 1, "Print.PostDisto" => 1)))
+    # Three nodes per curve: the curve and surface nodes have parameters.
+    squares = SAVE_SQUARES * "Transfinite Curve \"*\" = 3;\nMesh 2;\n"
+    mktempdir() do dir
+        base = joinpath(dir, "base.geo"); write(base, squares)
+        for (name, options) in cases
+            geo = joinpath(dir, "save.geo")
+            write(geo, squares * join("$k = $v; " for (k, v) in options) *
+                "Save \"saved_$name\";\n")
+            @test isempty(Tessella.execute_geo(geo).errors)
+            API.initialize()
+            try
+                API.option("General.Terminal", 0)
+                API.open(base)
+                API.write(joinpath(dir, "default_$name"))
+                for (k, v) in options
+                    API.option(k, v)
+                end
+                API.write(joinpath(dir, "api_$name"))
+            finally
+                API.finalize()
+            end
+            written = read(joinpath(dir, "api_$name"), String)
+            @test written == read(joinpath(dir, "saved_$name"), String)
+            @test written != read(joinpath(dir, "default_$name"), String)
+        end
+        text(name) = read(joinpath(dir, "api_$name"), String)
+        @test occursin("\$ParametricNodes", text("par.msh2")) && occursin("\$Entities", text("par.msh2"))
+        @test occursin("E+00", text("loose.unv")) && !occursin("D+00", text("loose.unv"))
+        @test occursin("{\"Element Number\",\"SICN\",\"SIGE\",\"Gamma\",\"Disto\"}", text("q.pos"))
+    end
+end
+
 @testset "GEO Save of a volume mesh to STL writes its surfaces" begin
     # `write_stl` rejected the tetrahedra; Gmsh writes the surface triangles
     # of the saved entities, so a volume group alone saves no facet.
