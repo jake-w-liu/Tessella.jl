@@ -537,24 +537,75 @@ function _occ_dir2d(x::Float64,y::Float64)
     return (x/norm,y/norm)
 end
 
-# The location BRepLib_FindSurface gives the plane of a wire of straight
-# edges: each edge (in wire order) contributes its curve's values at both
-# ends, each weighted by the distance between them, and the location is the
+# `fillParams` of BRepLib_FindSurface: `degree` equal steps across every knot
+# span inside [t0,t1] (a circle or ellipse: one span of 3), both ends kept, a
+# parameter within `Precision::PConfusion` of the previous one skipped.
+function _model_occ_find_surface_params!(params,knots,degree,t0,t1)
+    eps=1e-9
+    empty!(params); push!(params,t0); prev=t0
+    steps=max(degree,1)
+    for i in 1:length(knots)-1
+        knots[i]<t1-eps || break
+        knots[i+1]<t0+eps && continue
+        step=(knots[i+1]-knots[i])/steps
+        for k in 1:steps
+            t=knots[i]+k*step
+            t>t1-eps && break
+            if t>prev+eps
+                push!(params,t); prev=t
+            end
+        end
+    end
+    push!(params,t1)
+    return params
+end
+
+# A point of a plane-face boundary edge, as `BRepAdaptor_Curve::Value`.
+_model_occ_find_surface_point(g,t)=
+    g.occ===:line ? (g.origin[1]+t*g.dir[1],g.origin[2]+t*g.dir[2],
+                     g.origin[3]+t*g.dir[3]) :
+    g.occ===:circle ? _occ_circle_point(g,t) :
+    g.occ===:ellipse ? _occ_ellipse_point(g,t) :
+    first(_model_occ_curve_d2(g.curve,t))
+
+# The location BRepLib_FindSurface gives the plane of a wire: each edge, in
+# the wire's stored order, contributes points of its curve — the ends of a
+# line, 4 equally spaced parameters of a circle or ellipse, `degree` per
+# knot span of a B-spline or Bezier curve — each weighted by the chords to
+# its neighbours on that edge (`fillPoints`), and the location is the
 # weighted mean (`aBaryCenter += dfW*P`, then `/= dfSumWeight`). A rectangle
-# at x = -0.2 of width 0.3 is located at x = -0.05000000000000001, not at the
-# mean of its corners. `nothing` when an edge is not a line.
+# at x = -0.2 of width 0.3 is located at x = -0.05000000000000001, a quarter
+# disk of radius 1 at 0.4125981418727756, not at the mean of boundary
+# samples. `nothing` when an edge is of another kind.
 function _model_occ_find_surface_center(shape_of,uses)
     bx=by=bz=0.0;sw=0.0
+    params=Float64[]
     for (id,_) in uses
         g=shape_of(id).geometry.geometry
-        get(g,:occ,nothing)===:line || return nothing
-        o=g.origin;d=g.dir
-        p0=(o[1]+g.t0*d[1],o[2]+g.t0*d[2],o[3]+g.t0*d[3])
-        p1=(o[1]+g.t1*d[1],o[2]+g.t1*d[2],o[3]+g.t1*d[3])
-        dx=p1[1]-p0[1];dy=p1[2]-p0[2];dz=p1[3]-p0[3]
-        w=sqrt(dx*dx+dy*dy+dz*dz)
-        for p in (p0,p1)
-            bx+=w*p[1];by+=w*p[2];bz+=w*p[3];sw+=w
+        kind=get(g,:occ,nothing)
+        if kind===:line
+            empty!(params); push!(params,g.t0,g.t1)
+        elseif kind===:circle || kind===:ellipse
+            _model_occ_find_surface_params!(params,(g.t0,g.t1),3,g.t0,g.t1)
+        elseif _model_occ_plane_nurbs_edge(g)
+            nc=g.curve.curve
+            _model_occ_find_surface_params!(params,nc.knots,nc.degree,g.t0,g.t1)
+        else
+            return nothing
+        end
+        g.t0==g.t1 && continue
+        prev=_model_occ_find_surface_point(g,params[1]); dprev=0.0
+        for k in eachindex(params)
+            if k<length(params)
+                next=_model_occ_find_surface_point(g,params[k+1])
+                dx=prev[1]-next[1]; dy=prev[2]-next[2]; dz=prev[3]-next[3]
+                dnext=sqrt(dx*dx+dy*dy+dz*dz)
+            else
+                next=prev; dnext=0.0
+            end
+            w=dprev+dnext
+            bx+=w*prev[1]; by+=w*prev[2]; bz+=w*prev[3]; sw+=w
+            dprev=dnext; prev=next
         end
     end
     sw>0.0 || return nothing

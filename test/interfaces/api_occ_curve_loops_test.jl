@@ -451,3 +451,64 @@ end
         A.finalize()
     end
 end
+
+# BRepLib_FindSurface locates a wire's plane at the chord-weighted mean of
+# points sampled on each edge — both ends of a line, 4 equally spaced
+# parameters of a circle or ellipse, `degree` per knot span of a B-spline or
+# Bezier curve — not at the mean of boundary samples. The plane origin is the
+# face's (u,v) = (0,0); values printed by Gmsh 4.15.2.
+@testset "occ.add_plane_surface plane origin (BRepLib_FindSurface)" begin
+    function origin(f)
+        A.initialize()
+        occ=A.model.occ
+        try
+            s=f(occ)
+            occ.synchronize()
+            return (A.model.get_value(2,s,[0.0,0.0]),
+                    A.model.get_parametrization_bounds(2,s)...,occ.get_mass(2,s))
+        finally
+            A.finalize()
+        end
+    end
+    quarter=origin() do occ
+        c=occ.add_point(0.0,0.0,0.0); a=occ.add_point(1.0,0.0,0.0); b=occ.add_point(0.0,1.0,0.0)
+        occ.add_plane_surface([occ.add_curve_loop([occ.add_circle_arc(a,c,b),
+                                                   occ.add_line(b,c),occ.add_line(c,a)])])
+    end
+    @test quarter[1]≈[0.4125981418727756,0.41259814187277555,0.0] atol=1e-15
+    @test quarter[2]≈[-0.4125981418727756,-0.41259814187277566] atol=1e-15
+    @test quarter[3]≈[0.5874018581272245,0.5874018581272245] atol=1e-15
+    @test quarter[4]≈pi/4 atol=1e-14
+    half=origin() do occ
+        a=occ.add_point(1.0,0.0,0.0); m=occ.add_point(0.0,1.0,0.0); b=occ.add_point(-1.0,0.0,0.0)
+        occ.add_plane_surface([occ.add_curve_loop([occ.add_circle_arc(a,m,b;center=false),
+                                                   occ.add_line(b,a)])])
+    end
+    @test half[1]≈[0.0,0.34641016151377546,0.0] atol=1e-15
+    sector=origin() do occ
+        c=occ.add_point(0.0,0.0,0.0)
+        e=occ.add_ellipse(0.0,0.0,0.0,2.0,1.0;angle1=0.0,angle2=pi/2)
+        occ.synchronize()
+        v=[abs(t) for (_,t) in A.model.get_boundary([(1,e)],false,false)]
+        occ.add_plane_surface([occ.add_curve_loop([e,occ.add_line(v[2],c),occ.add_line(c,v[1])])])
+    end
+    @test sector[1]≈[0.8677174913591706,0.39709309422876893,0.0] atol=1e-15
+    bezier=origin() do occ
+        p=[occ.add_point(x,y,0.0) for (x,y) in ((0.0,5.0),(0.5,6.0),(1.0,5.0))]
+        occ.add_plane_surface([occ.add_wire([occ.add_bezier(p),occ.add_line(p[3],p[1])])])
+    end
+    @test bezier[1]≈[0.5,5.146446609406726,0.0] atol=1e-14
+    @test bezier[4]≈1/3 atol=1e-12
+    bspline=origin() do occ
+        q=[occ.add_point(x,y,0.0) for (x,y) in ((0,0),(0.3,0.8),(1.0,1.0),(1.6,0.6),(2,0))]
+        occ.add_plane_surface([occ.add_curve_loop([occ.add_bspline(q;degree=2),
+                                                   occ.add_line(q[end],q[1])])])
+    end
+    @test bspline[1]≈[0.9762099567786504,0.32670926642006015,0.0] atol=1e-14
+    rounded=origin(occ->occ.add_rectangle(-0.3,0.2,0.1,3.0,1.5;roundedRadius=0.4))
+    @test rounded[1]≈[1.2,0.9500000000000001,0.10000000000000002] atol=1e-15
+    disk=origin() do occ
+        occ.add_plane_surface([occ.add_curve_loop([occ.add_circle(0.3,0.2,0.0,1.5)])])
+    end
+    @test disk[1]≈[0.3,0.19999999999999996,0.0] atol=1e-15
+end
