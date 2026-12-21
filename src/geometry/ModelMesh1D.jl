@@ -155,6 +155,23 @@ end
 # upstream bounds() includes generated mesh vertices), discrete record nodes
 # the stored primitive extents and the own bounds of OpenCASCADE edges and
 # faces; empty models use upstream's [-1,1]^3 placeholder box.
+# Whether `_model_curve_part_point` evaluates the Curve's own geometry: not the
+# copy of a relation's master or of an extrusion's source, nor a record.
+function _model_curve_places_itself(m::GeoModel,curve::Int)
+    haskey(m.meshing.extrude_sources,(1,curve)) && return false
+    haskey(m.discrete,(1,curve)) && return false
+    _curve_type(m,curve)===:boundary_layer && return false
+    constraint=get(m.periodic,(1,curve),nothing)
+    return constraint===nothing || constraint.affine===nothing
+end
+
+function _model_grow_curve_samples!(grow!::G,evaluate::F,params) where {G,F}
+    for u in params
+        grow!(evaluate(Float64(u)))
+    end
+    return nothing
+end
+
 function _model_mesh_bbox(m::GeoModel, caller::AbstractString)
     lo=fill(Inf,3); hi=fill(-Inf,3)
     function grow!(p)
@@ -181,15 +198,28 @@ function _model_mesh_bbox(m::GeoModel, caller::AbstractString)
                 continue
             end
         end
+        # The emitting evaluator — `copyMesh` positions each extruded node's
+        # vertex through the source record, so a boundary-layer chapeau's
+        # extent is its displaced top row, not the copied curve record
+        # (upstream's `GEdge::bounds` unions mesh vertices for
+        # `BoundaryLayerCurve` the same way). Curves placed by their own
+        # geometry read it once for all of their nodes.
+        # A bounds scan must not infer every CAD evaluator when a model has no
+        # sampled Curves: each one runs through its runtime dispatch only when
+        # this loop consumes one.
+        if _model_curve_places_itself(m,curve)
+            if _curve_type(m,curve)===:line && _occ_geometry(m,curve)===nothing
+                p,q=m.points[m.curves[curve][1]],m.points[m.curves[curve][2]]
+                for u in params
+                    grow!(_model_line_mesh_node(p,q,Float64(u),caller,curve))
+                end
+            else
+                Base.inferencebarrier(_model_grow_curve_samples!)(grow!,
+                    _model_curve_point_evaluator(m,curve,caller),params)
+            end
+            continue
+        end
         for u in params
-            # The emitting evaluator — `copyMesh` positions each extruded
-            # node's vertex through the source record, so a boundary-layer
-            # chapeau's extent is its displaced top row, not the copied
-            # curve record (upstream's `GEdge::bounds` unions mesh vertices
-            # for `BoundaryLayerCurve` the same way).
-            # A bounds scan must not infer every CAD evaluator when a model
-            # has no sampled Curves. Evaluate an actual sample through its
-            # runtime dispatch only when this loop consumes one.
             grow!(Base.inferencebarrier(_model_curve_part_point)(m,curve,u,caller))
         end
     end
@@ -561,8 +591,8 @@ function _model_vertex_l2(m::GeoModel,point::Int,ne::Float64;
     ne>0 || return GMSH_MAX_SIZE
     ne<1 && (ne=1.0)
     curvature=0.0
-    for (curve,(a,b)) in m.curves
-        a==point || b==point || continue
+    for curve in _model_point_curves(m,point)
+        a,b=m.curves[curve]
         # Lines have no curvature — and a coincident-endpoint `Line` cannot
         # be evaluated at all.
         _curve_type(m,Int(curve))===:line &&

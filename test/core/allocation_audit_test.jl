@@ -101,3 +101,41 @@ end
     @test M._model_native_embedded_face_graft(mesh,constraints,nothing)===mesh
     @test (@allocations M._model_native_embedded_face_graft(mesh,constraints,nothing))<200
 end
+
+@testset "Model bounds read each Curve's geometry once" begin
+    M=Tessella.Model
+    model=GeoModel()
+    for (tag,xyz) in enumerate(((0,0,0),(1,0,0),(0,0,1),(0,-0.6,0.8)))
+        add_point!(model,xyz...;tag=tag,mesh_size=1.0)
+    end
+    add_line!(model,1,2;tag=1)
+    M.add_circle_arc!(model,2,1,4;tag=2)
+    counts=map((11,2001)) do count
+        for curve in (1,2)
+            model.curve_params[curve]=collect(range(0.0,1.0;length=count))
+        end
+        M._model_mesh_bbox(model,"warm")
+        @allocations M._model_mesh_bbox(model,"count")
+    end
+    @test counts[2]<=counts[1]+10
+    # It is the box of the Points and of every stored node.
+    nodes=reshape(vcat(M.model_value(model,1,1,model.curve_params[1]),
+                       M.model_value(model,1,2,model.curve_params[2])),3,:)
+    points=[collect(p) for p in values(model.points)]
+    low=min.(minimum(nodes;dims=2)[:],reduce((a,b)->min.(a,b),points))
+    high=max.(maximum(nodes;dims=2)[:],reduce((a,b)->max.(a,b),points))
+    @test M._model_mesh_bbox(model,"box")==(low[1],high[1],low[2],high[2],low[3],high[3])
+end
+
+@testset "Curves of a Point follow the model's edits" begin
+    M=Tessella.Model
+    model=GeoModel()
+    for tag in 1:4;add_point!(model,tag,tag^2,0;tag=tag,mesh_size=1.0);end
+    add_line!(model,1,2;tag=1);add_line!(model,2,3;tag=2)
+    @test sort(M._model_point_curves(model,2))==[1,2]
+    add_line!(model,4,2;tag=3)
+    @test sort(M._model_point_curves(model,2))==[1,2,3]
+    delete!(model.curves,1)
+    @test sort(M._model_point_curves(model,2))==[2,3]
+    @test isempty(M._model_point_curves(model,1))
+end

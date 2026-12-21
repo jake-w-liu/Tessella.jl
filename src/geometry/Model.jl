@@ -3408,6 +3408,17 @@ end
     return mesh_size
 end
 
+# A node of a built-in `Line` at chord fraction `parameter`.
+@inline function _model_line_mesh_node(p::NTuple{3,Float64},q::NTuple{3,Float64},
+                                       parameter::Float64,caller,curve)
+    return (_affine_coordinate(p[1],0.0,parameter,0.0,0.0,q[1],0.0,0.0,
+                p[1],0.0,0.0,caller,curve),
+            _affine_coordinate(p[2],0.0,parameter,0.0,0.0,q[2],0.0,0.0,
+                p[2],0.0,0.0,caller,curve),
+            _affine_coordinate(p[3],0.0,parameter,0.0,0.0,q[3],0.0,0.0,
+                p[3],0.0,0.0,caller,curve))
+end
+
 function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
                                caller::AbstractString;_native_producer::Bool=false,
                                _parameter_source=m.curve_params)
@@ -3482,15 +3493,8 @@ function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
     # `_model_curve_point`'s dispatch orders OCC kinds ahead of `:line`.
     if _curve_type(m,curve)===:line && _occ_geometry(m,curve)===nothing
         a,b=m.curves[curve];p=m.points[a];q=m.points[b]
-        point=if _native_producer
-            _model_native_line_point(p,q,parameter)
-        else
-            ntuple(3) do axis
-                _affine_coordinate(
-                    p[axis],0.0,parameter,0.0,0.0,q[axis],0.0,0.0,
-                    p[axis],0.0,0.0,caller,curve)
-            end
-        end
+        point=_native_producer ? _model_native_line_point(p,q,parameter) :
+            _model_line_mesh_node(p,q,parameter,caller,curve)
     else
         point=_model_curve_point(m,curve,parameter,caller)
     end
