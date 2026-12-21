@@ -1,7 +1,146 @@
-# Operation-owned OCCT-style polynomial cache for a copied nonperiodic tensor
-# patch. This evaluator is private to projection; public CAD evaluation retains
-# its existing de Boor path and the mesh producer's numeric policy is unchanged.
-mutable struct _ModelNURBSProjectionCache
+# OCCT-style polynomial cache for projection onto a copied nonperiodic tensor
+# patch (BSplSLib's span cache): the patch is evaluated through the Taylor
+# polynomial of the knot span at hand. Public CAD evaluation keeps its de Boor
+# path; the mesh producer's numeric policy is unchanged.
+
+# The polynomial of one knot span: its centre, half widths, which parameter
+# carries the longer degree, and the coefficient rows (one per power of that
+# parameter, each the shorter-degree coefficients of `width` numbers).
+struct _ModelNURBSSpanPolynomial
+    index::Int
+    centers::NTuple{2,Float64}
+    half_spans::NTuple{2,Float64}
+    swapped::Bool
+    coefficients::Vector{Vector{Float64}}
+end
+
+# The sample grid of one patch over one parameter box: its parameters and the
+# surface's points there. `Extrema_GenExtPS` builds this grid when it is
+# handed the surface (`Initialize` -> `BuildGrid`) and only measures it for
+# each point (`Perform`). Building it for every projection was 1,936 or more
+# surface evaluations per point: opening Gmsh's tutorials/t20.geo, which
+# slices an imported STEP solid, projected 32,000 points and spent 90% of a
+# minute and 105 GB of allocation on it.
+struct _ModelNURBSProjectionGrid
+    # What the grid was built from besides the control net.
+    degrees::NTuple{2,Int}
+    knots_u::Vector{Float64}
+    knots_v::Vector{Float64}
+    weights::Matrix{Float64}
+    lower::Vector{Float64}
+    upper::Vector{Float64}
+    us::Vector{Float64}
+    vs::Vector{Float64}
+    points::Matrix{NTuple{3,Float64}}
+end
+
+# Everything projections onto one patch reuse, held while the patch lives:
+# the polynomial of each knot span a projection has evaluated in and the
+# sample grids of the parameter boxes projected in. A projection used to
+# build its own span polynomials, again whenever a seed or a Newton step
+# changed span (9.5 kB and 3 μs each, a few hundred times per point on an
+# 8×8-span patch). The spans sit in a direct-mapped table of at most
+# `_MODEL_NURBS_SPAN_SLOTS` entries: every span of a patch up to that size,
+# bounded memory beyond it. Entries are immutable once stored; `lock` guards
+# the table and the grid list. The tables do not reference the control net,
+# which keys them weakly.
+mutable struct _ModelNURBSProjectionTables
+    net::WeakRef
+    degrees::NTuple{2,Int}
+    knots_u::Vector{Float64}
+    knots_v::Vector{Float64}
+    weights::Matrix{Float64}
+    global_rational::Bool
+    columns::Int
+    lock::ReentrantLock
+    spans::Vector{Union{Nothing,_ModelNURBSSpanPolynomial}}
+    grids::Vector{_ModelNURBSProjectionGrid}
+end
+
+const _MODEL_NURBS_SPAN_SLOTS=4096
+
+function _ModelNURBSProjectionTables(surface::NURBS.NURBSSurface)
+    weights=surface.weights
+    first_weight=weights[1,1]
+    rational=any(weight->weight!=first_weight,weights)
+    pu,pv=surface.degree_u,surface.degree_v
+    rows=length(surface.knots_u)-2pu-1;columns=length(surface.knots_v)-2pv-1
+    slots=min(rows*columns,_MODEL_NURBS_SPAN_SLOTS)
+    return _ModelNURBSProjectionTables(WeakRef(surface.controls),(pu,pv),
+        surface.knots_u,surface.knots_v,weights,rational,columns,ReentrantLock(),
+        Union{Nothing,_ModelNURBSSpanPolynomial}[nothing for _ in 1:slots],
+        _ModelNURBSProjectionGrid[])
+end
+
+_model_nurbs_tables_match(tables::_ModelNURBSProjectionTables,surface)=
+    tables.degrees==(surface.degree_u,surface.degree_v) &&
+    tables.knots_u===surface.knots_u && tables.knots_v===surface.knots_v &&
+    tables.weights===surface.weights
+
+# The tables of each patch projected onto, found by the identity of its
+# control net (a content hash of a 100×100 net costs 67 μs) and held weakly:
+# whenever the map has doubled since the last sweep, a sweep drops the tables
+# whose net was collected.
+const _MODEL_NURBS_PROJECTION_TABLES=Dict{UInt,Vector{_ModelNURBSProjectionTables}}()
+const _MODEL_NURBS_PROJECTION_TABLES_LOCK=ReentrantLock()
+const _MODEL_NURBS_PROJECTION_TABLES_COUNT=Ref(0)
+const _MODEL_NURBS_PROJECTION_TABLES_SWEEP=Ref(64)
+
+function _model_nurbs_projection_tables(patch::_ModelNURBSSurface)
+    surface=patch.surface
+    net=surface.controls
+    key=objectid(net)
+    lock(_MODEL_NURBS_PROJECTION_TABLES_LOCK)
+    try
+        bucket=get(_MODEL_NURBS_PROJECTION_TABLES,key,nothing)
+        if bucket!==nothing
+            for tables in bucket
+                tables.net.value===net && _model_nurbs_tables_match(tables,surface) &&
+                    return tables
+            end
+            filter!(tables->tables.net.value!==nothing,bucket)
+        end
+        tables=_ModelNURBSProjectionTables(surface)
+        bucket===nothing ?
+            (_MODEL_NURBS_PROJECTION_TABLES[key]=_ModelNURBSProjectionTables[tables]) :
+            push!(bucket,tables)
+        count=_MODEL_NURBS_PROJECTION_TABLES_COUNT[]+=1
+        if count>=_MODEL_NURBS_PROJECTION_TABLES_SWEEP[]
+            live=0
+            for (other,entries) in collect(_MODEL_NURBS_PROJECTION_TABLES)
+                filter!(entry->entry.net.value!==nothing,entries)
+                isempty(entries) ? delete!(_MODEL_NURBS_PROJECTION_TABLES,other) :
+                    (live+=length(entries))
+            end
+            _MODEL_NURBS_PROJECTION_TABLES_COUNT[]=live
+            _MODEL_NURBS_PROJECTION_TABLES_SWEEP[]=max(64,2live)
+        end
+        return tables
+    finally
+        unlock(_MODEL_NURBS_PROJECTION_TABLES_LOCK)
+    end
+end
+
+# Drop the tables of a patch (tests rebuild them from scratch).
+function _model_nurbs_projection_forget!(patch::_ModelNURBSSurface)
+    net=patch.surface.controls
+    lock(_MODEL_NURBS_PROJECTION_TABLES_LOCK)
+    try
+        bucket=get(_MODEL_NURBS_PROJECTION_TABLES,objectid(net),nothing)
+        bucket===nothing || filter!(tables->tables.net.value!==net,bucket)
+    finally
+        unlock(_MODEL_NURBS_PROJECTION_TABLES_LOCK)
+    end
+    return nothing
+end
+
+# The span evaluator of a projection: the current span's polynomial and the
+# work space of one evaluation (the value and derivative rows in the
+# longer-degree parameter, the homogeneous derivatives `(a,b)` and the
+# Cartesian ones). An evaluation used to build each of them as new lists and
+# dictionaries, 5.5 kB at a time.
+mutable struct _ModelNURBSProjectionEvaluator
+    tables::_ModelNURBSProjectionTables
     patch::_ModelNURBSSurface
     spans::NTuple{2,Int}
     centers::NTuple{2,Float64}
@@ -9,22 +148,49 @@ mutable struct _ModelNURBSProjectionCache
     swapped::Bool
     global_rational::Bool
     coefficients::Vector{Vector{Float64}}
-    # Work space of one evaluation: the value and derivative rows in the
-    # longer-degree parameter, the homogeneous derivatives `(a,b)` and the
-    # Cartesian ones. An evaluation used to build each of them as new lists
-    # and dictionaries, 5.5 kB at a time.
     rows::Vector{Float64}
     homogeneous::Vector{Float64}
     cartesian::Vector{NTuple{3,Float64}}
 end
 
-function _ModelNURBSProjectionCache(patch::_ModelNURBSSurface)
-    weights=patch.surface.weights
-    first_weight=weights[1,1]
-    rational=any(weight->weight!=first_weight,weights)
-    return _ModelNURBSProjectionCache(patch,(0,0),(0.0,0.0),(0.0,0.0),
-        false,rational,Vector{Float64}[],Float64[],zeros(36),
+# The normal equations of one projection: the target point and the last
+# state evaluated (Extrema records it even when the solver stops early).
+mutable struct _ModelNURBSProjectionTarget
+    cache::_ModelNURBSProjectionEvaluator
+    target::NTuple{3,Float64}
+    last_uv::NTuple{2,Float64}
+    last_xyz::NTuple{3,Float64}
+end
+
+# A line search of the root solver: the normal equations along
+# `origin + t·direction`.
+struct _ModelNURBSProjectionRay
+    function_value::_ModelNURBSProjectionTarget
+    origin::NTuple{2,Float64}
+    direction::NTuple{2,Float64}
+end
+
+_ModelNURBSProjectionEvaluator(patch::_ModelNURBSSurface,
+        tables::_ModelNURBSProjectionTables=_model_nurbs_projection_tables(patch))=
+    _ModelNURBSProjectionEvaluator(tables,patch,(0,0),(0.0,0.0),(0.0,0.0),false,
+        tables.global_rational,Vector{Float64}[],Float64[],zeros(36),
         fill((0.0,0.0,0.0),9))
+
+# One evaluator per task, pointed at each projection's patch in turn.
+const _MODEL_NURBS_PROJECTION_EVALUATOR_KEY=:_tessella_nurbs_projection_evaluator
+
+function _model_nurbs_projection_evaluator(patch::_ModelNURBSSurface,
+                                           tables::_ModelNURBSProjectionTables)
+    evaluator=get(task_local_storage(),_MODEL_NURBS_PROJECTION_EVALUATOR_KEY,nothing)
+    if evaluator===nothing
+        evaluator=_ModelNURBSProjectionEvaluator(patch,tables)
+        task_local_storage(_MODEL_NURBS_PROJECTION_EVALUATOR_KEY,evaluator)
+        return evaluator
+    end
+    evaluator=evaluator::_ModelNURBSProjectionEvaluator
+    evaluator.tables=tables;evaluator.patch=patch
+    evaluator.spans=(0,0);evaluator.global_rational=tables.global_rational
+    return evaluator
 end
 
 function _model_nurbs_cache_bohm(poles::Vector{Vector{Float64}},degree::Int,
@@ -82,13 +248,19 @@ function _model_nurbs_cache_polynomial(coefficients,parameter::Float64,derivativ
     return out
 end
 
-function _model_nurbs_cache_prepare!(cache::_ModelNURBSProjectionCache,u::Float64,v::Float64)
-    surface=cache.patch.surface
+# The span (knot indices) of `(u,v)`, as BSplSLib locates it.
+@inline function _model_nurbs_cache_spans(surface,u::Float64,v::Float64)
     pu,pv=surface.degree_u,surface.degree_v
     U,V=surface.knots_u,surface.knots_v
-    spans=(clamp(searchsortedlast(U,u),pu+1,length(U)-pu-1),
-           clamp(searchsortedlast(V,v),pv+1,length(V)-pv-1))
-    spans==cache.spans && return cache
+    return (clamp(searchsortedlast(U,u),pu+1,length(U)-pu-1),
+            clamp(searchsortedlast(V,v),pv+1,length(V)-pv-1))
+end
+
+# The Taylor polynomial of span `spans` (BSplSLib::BuildCache).
+function _model_nurbs_span_polynomial(surface,global_rational::Bool,spans::NTuple{2,Int},
+                                      index::Int)
+    pu,pv=surface.degree_u,surface.degree_v
+    U,V=surface.knots_u,surface.knots_v
     centers=(U[spans[1]]+0.5*(U[spans[1]+1]-U[spans[1]]),
              V[spans[2]]+0.5*(V[spans[2]+1]-V[spans[2]]))
     half_spans=(0.5*(U[spans[1]+1]-U[spans[1]]),
@@ -143,7 +315,7 @@ function _model_nurbs_cache_prepare!(cache::_ModelNURBSProjectionCache,u::Float6
             for component in 1:width
                 push!(row,transformed[a+1][b*width+component]*factor)
             end
-            if cache.global_rational && !local_rational
+            if global_rational && !local_rational
                 push!(row,a==0 && b==0 ? 1.0 : 0.0)
             end
             min_factor*=half_spans[min_axis]/(a+1)
@@ -151,11 +323,33 @@ function _model_nurbs_cache_prepare!(cache::_ModelNURBSProjectionCache,u::Float6
         push!(coefficients,row)
         max_factor*=half_spans[max_axis]/(b+1)
     end
+    return _ModelNURBSSpanPolynomial(index,centers,half_spans,swapped,coefficients)
+end
+
+# Make `(u,v)`'s span current, from the patch's table or built into it.
+function _model_nurbs_cache_prepare!(cache::_ModelNURBSProjectionEvaluator,u::Float64,v::Float64)
+    surface=cache.patch.surface
+    spans=_model_nurbs_cache_spans(surface,u,v)
+    spans==cache.spans && return cache
+    tables=cache.tables
+    index=(spans[1]-surface.degree_u-1)*tables.columns+spans[2]-surface.degree_v
+    slot=mod1(index,length(tables.spans))
+    lock(tables.lock)
+    entry=try
+        stored=tables.spans[slot]
+        if stored===nothing || stored.index!=index
+            stored=_model_nurbs_span_polynomial(surface,cache.global_rational,spans,index)
+            tables.spans[slot]=stored
+        end
+        stored
+    finally
+        unlock(tables.lock)
+    end
     cache.spans=spans
-    cache.centers=centers
-    cache.half_spans=half_spans
-    cache.swapped=swapped
-    cache.coefficients=coefficients
+    cache.centers=entry.centers
+    cache.half_spans=entry.half_spans
+    cache.swapped=entry.swapped
+    cache.coefficients=entry.coefficients
     return cache
 end
 
@@ -164,7 +358,7 @@ end
 # for operation (PLib's Horner scheme, which updates the second derivative
 # before the first and the value), in fixed work space instead of new lists:
 # the results are the same to the last bit.
-function _model_nurbs_cache_evaluate(cache::_ModelNURBSProjectionCache,
+function _model_nurbs_cache_evaluate(cache::_ModelNURBSProjectionEvaluator,
                                       u::Float64,v::Float64,order::Int)
     0<=order<=2 || throw(ArgumentError("NURBS projection cache: derivative order must be 0, 1 or 2"))
     _model_nurbs_cache_prepare!(cache,u,v)

@@ -52,39 +52,6 @@ end
 _model_nurbs_projection_same_sample(a,b)=
     a.kind==b.kind && a.i==b.i && a.j==b.j
 
-# The sample grid of one patch: its parameters and the surface's points there.
-# `Extrema_GenExtPS` builds this grid when it is handed the surface
-# (`Initialize` -> `BuildGrid`) and only measures it for each point
-# (`Perform`). Building it for every projection was 1,936 or more surface
-# evaluations per point: opening Gmsh's tutorials/t20.geo, which slices an
-# imported STEP solid, projected 32,000 points and spent 90% of a minute and
-# 105 GB of allocation on it.
-struct _ModelNURBSProjectionGrid
-    # What the grid was built from besides the control net that keys it.
-    degrees::NTuple{2,Int}
-    knots_u::Vector{Float64}
-    knots_v::Vector{Float64}
-    weights::Matrix{Float64}
-    lower::Vector{Float64}
-    upper::Vector{Float64}
-    us::Vector{Float64}
-    vs::Vector{Float64}
-    points::Matrix{NTuple{3,Float64}}
-end
-
-# Keyed weakly by the control net, which a grid does not reference: a grid
-# lives as long as its surface does. Arrays compare by content, so a hit is
-# checked against the rest of the surface before it is used.
-const _MODEL_NURBS_PROJECTION_GRIDS=
-    WeakKeyDict{Matrix{NTuple{3,Float64}},_ModelNURBSProjectionGrid}()
-
-function _model_nurbs_projection_grid_matches(grid::_ModelNURBSProjectionGrid,surface)
-    return grid.degrees==(surface.degree_u,surface.degree_v) &&
-        (grid.knots_u===surface.knots_u || grid.knots_u==surface.knots_u) &&
-        (grid.knots_v===surface.knots_v || grid.knots_v==surface.knots_v) &&
-        (grid.weights===surface.weights || grid.weights==surface.weights)
-end
-
 # The projector's search box: `box` (the face's uv bounds, the knot domain
 # when omitted) padded in each direction by max(|width|·1e-8, 1e-12), as
 # `OCCFace::_setup` pads its projector so that boundary points converge.
@@ -115,39 +82,38 @@ function _model_nurbs_projection_build_grid(cache,box=nothing)
         surface.knots_u,surface.knots_v,surface.weights,lower,upper,us,vs,points)
 end
 
-function _model_nurbs_projection_grid(cache)
-    surface=cache.patch.surface
-    grid=get(_MODEL_NURBS_PROJECTION_GRIDS,surface.controls,nothing)
-    grid!==nothing && _model_nurbs_projection_grid_matches(grid,surface) && return grid
-    grid=_model_nurbs_projection_build_grid(cache)
-    _MODEL_NURBS_PROJECTION_GRIDS[surface.controls]=grid
-    return grid
-end
+# The grid of the knot domain (`box` omitted) or of a trimmed face's box, from
+# the patch's tables or built into them. A patch can carry several faces: it
+# keeps its domain's grid and the last eight boxes projected in.
+const _MODEL_NURBS_PROJECTION_GRID_LIMIT=9
 
-# Grids of trimmed faces, over each face's box: a patch can carry several
-# faces, so it keeps the last few boxes it was projected in.
-const _MODEL_NURBS_PROJECTION_BOX_GRIDS=
-    WeakKeyDict{Matrix{NTuple{3,Float64}},Vector{_ModelNURBSProjectionGrid}}()
-const _MODEL_NURBS_PROJECTION_BOX_LOCK=ReentrantLock()
-const _MODEL_NURBS_PROJECTION_BOX_GRID_LIMIT=8
-
-function _model_nurbs_projection_grid(cache,box)
+function _model_nurbs_projection_grid(cache,box=nothing)
     surface=cache.patch.surface
+    tables=cache.tables
     lower,upper=_model_nurbs_projection_box(surface,box)
-    hit=lock(_MODEL_NURBS_PROJECTION_BOX_LOCK) do
-        for grid in get(_MODEL_NURBS_PROJECTION_BOX_GRIDS,surface.controls,())
-            grid.lower==lower && grid.upper==upper &&
-                _model_nurbs_projection_grid_matches(grid,surface) && return grid
+    lock(tables.lock)
+    try
+        for grid in tables.grids
+            grid.lower==lower && grid.upper==upper && return grid
         end
-        return nothing
+    finally
+        unlock(tables.lock)
     end
-    hit===nothing || return hit
     grid=_model_nurbs_projection_build_grid(cache,box)
-    lock(_MODEL_NURBS_PROJECTION_BOX_LOCK) do
-        grids=get!(()->_ModelNURBSProjectionGrid[],_MODEL_NURBS_PROJECTION_BOX_GRIDS,
-                   surface.controls)
-        length(grids)>=_MODEL_NURBS_PROJECTION_BOX_GRID_LIMIT && popfirst!(grids)
-        push!(grids,grid)
+    lock(tables.lock)
+    try
+        for other in tables.grids
+            other.lower==lower && other.upper==upper && return other
+        end
+        if length(tables.grids)>=_MODEL_NURBS_PROJECTION_GRID_LIMIT
+            # The knot domain's grid stays; the oldest box goes.
+            domain=_model_nurbs_projection_box(surface)
+            drop=findfirst(old->old.lower!=domain[1] || old.upper!=domain[2],tables.grids)
+            deleteat!(tables.grids,something(drop,1))
+        end
+        push!(tables.grids,grid)
+    finally
+        unlock(tables.lock)
     end
     return grid
 end
@@ -209,7 +175,7 @@ function _model_nurbs_projection_seeds(cache,grid::_ModelNURBSProjectionGrid,tar
             faces[face(i,j)]=_model_nurbs_projection_sample(cache,target,uv,:face,i,j)
         end
     end
-    starts=Vector{Float64}[]
+    starts=NTuple{2,Float64}[]
     @inbounds for i in 1:nu-1,j in 1:nv-1
         sample=faces[face(i,j)];kind,iu,iv=sample.kind,sample.i,sample.j
         admit=kind==:face
@@ -234,7 +200,7 @@ function _model_nurbs_projection_seeds(cache,grid::_ModelNURBSProjectionGrid,tar
                 end
             end
         end
-        admit && push!(starts,[sample.uv[1],sample.uv[2]])
+        admit && push!(starts,sample.uv)
     end
     neighbors=((-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1))
     @inbounds for i in 1:nu,j in 1:nv
@@ -246,7 +212,7 @@ function _model_nurbs_projection_seeds(cache,grid::_ModelNURBSProjectionGrid,tar
                 admit=false;break
             end
         end
-        admit && push!(starts,[us[i],vs[j]])
+        admit && push!(starts,(us[i],vs[j]))
     end
     return starts
 end
@@ -254,24 +220,27 @@ end
 # The closest point of the patch to `target` within the parameter box
 # `lower`-`upper` (a trimmed face's bounds), or within the knot domain.
 function _model_nurbs_projection_cached(patch,target,lower=nothing,upper=nothing)
-    cache=_ModelNURBSProjectionCache(patch)
+    tables=_model_nurbs_projection_tables(patch)
+    cache=_model_nurbs_projection_evaluator(patch,tables)
     grid=lower===nothing ? _model_nurbs_projection_grid(cache) :
         _model_nurbs_projection_grid(cache,(lower,upper))
-    lower,upper=grid.lower,grid.upper
-    starts=_model_nurbs_projection_seeds(cache,grid,target)
-    function_value=_ModelNURBSProjectionFunction(cache,target)
-    states=Tuple{Vector{Float64},NTuple{3,Float64}}[]
+    lower,upper=(grid.lower[1],grid.lower[2]),(grid.upper[1],grid.upper[2])
+    point=(Float64(target[1]),Float64(target[2]),Float64(target[3]))
+    starts=_model_nurbs_projection_seeds(cache,grid,point)
+    function_value=_ModelNURBSProjectionTarget(cache,point)
+    states=Tuple{NTuple{2,Float64},NTuple{3,Float64}}[]
     for start in starts
         root=_model_nurbs_projection_root!(function_value,start,lower,upper)
         root===nothing && continue
-        recorded_uv=copy(root.last_uv)
+        recorded_uv=root.last_uv
         any(state->_model_nurbs_root_distance(state[1],recorded_uv)<=1e-18,states) && continue
         push!(states,(recorded_uv,root.last_xyz))
     end
     isempty(states) && throw(ArgumentError("NURBS projection: no normal-equation state was recorded"))
     best=states[1]
-    for state in states[2:end]
-        if _model_nurbs_root_distance(state[2],target)<_model_nurbs_root_distance(best[2],target)
+    for index in 2:length(states)
+        state=states[index]
+        if _model_nurbs_root_distance(state[2],point)<_model_nurbs_root_distance(best[2],point)
             best=state
         end
     end

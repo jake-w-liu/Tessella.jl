@@ -100,7 +100,7 @@ const _CASES = ((3, 3, 7, 6, :plain), (2, 3, 6, 7, :plain), (3, 2, 7, 5, :plain)
     seen = Set{Tuple{Bool,Bool}}()
     for (pu, pv, nu, nv, mode) in _CASES
         patch = M._ModelNURBSSurface(:bspline, _random_surface(next, pu, pv, nu, nv, mode))
-        cache = M._ModelNURBSProjectionCache(patch); reference = M._ModelNURBSProjectionCache(patch)
+        cache = M._ModelNURBSProjectionEvaluator(patch); reference = M._ModelNURBSProjectionEvaluator(patch)
         push!(seen, (cache.global_rational, pu > pv))
         same = true
         for _ in 1:60, order in 0:2
@@ -122,7 +122,7 @@ const _CASES = ((3, 3, 7, 6, :plain), (2, 3, 6, 7, :plain), (3, 2, 7, 5, :plain)
     end
     @test seen == Set([(false, false), (false, true), (true, false), (true, true)])
     @test_throws ArgumentError M._model_nurbs_cache_evaluate(
-        M._ModelNURBSProjectionCache(M._ModelNURBSSurface(:bspline, _random_surface(next, 2, 2, 4, 4, :plain))), 0.5, 0.5, 3)
+        M._ModelNURBSProjectionEvaluator(M._ModelNURBSSurface(:bspline, _random_surface(next, 2, 2, 4, 4, :plain))), 0.5, 0.5, 3)
 end
 
 @testset "A patch's sample grid is built once and read for every point" begin
@@ -130,22 +130,22 @@ end
     surface = _random_surface(next, 3, 3, 7, 6, :rational)
     patch = M._ModelNURBSSurface(:bspline, surface)
     target(k) = (2.0 + 0.5k, 3.0 - 0.3k, 0.4 + 0.1k)
-    delete!(M._MODEL_NURBS_PROJECTION_GRIDS, surface.controls)
+    M._model_nurbs_projection_forget!(patch)
     first_results = [M._model_nurbs_projection_cached(patch, target(k)) for k in 0:4]
-    grid = M._MODEL_NURBS_PROJECTION_GRIDS[surface.controls]
+    grid = only(M._model_nurbs_projection_tables(patch).grids)
     @test size(grid.points) == (length(grid.us), length(grid.vs))
     @test length(grid.us) >= 44 && length(grid.vs) >= 44
-    @test all(grid.points[i, j] === M._model_nurbs_cache_evaluate(M._ModelNURBSProjectionCache(patch), grid.us[i], grid.vs[j], 0)
+    @test all(grid.points[i, j] === M._model_nurbs_cache_evaluate(M._ModelNURBSProjectionEvaluator(patch), grid.us[i], grid.vs[j], 0)
               for i in (1, 7, length(grid.us)), j in (1, 5, length(grid.vs)))
     # The same answers from the stored grid, and from a grid built again.
     again = [M._model_nurbs_projection_cached(patch, target(k)) for k in 0:4]
-    @test M._MODEL_NURBS_PROJECTION_GRIDS[surface.controls] === grid
+    @test only(M._model_nurbs_projection_tables(patch).grids) === grid
     @test again == first_results
-    delete!(M._MODEL_NURBS_PROJECTION_GRIDS, surface.controls)
+    M._model_nurbs_projection_forget!(patch)
     @test [M._model_nurbs_projection_cached(patch, target(k)) for k in 0:4] == first_results
     # The projection is a foot: the residual is normal to the patch there.
     for (k, result) in enumerate(first_results)
-        point, du, dv = M._model_nurbs_cache_evaluate(M._ModelNURBSProjectionCache(patch), result.uv[1], result.uv[2], 1)
+        point, du, dv = M._model_nurbs_cache_evaluate(M._ModelNURBSProjectionEvaluator(patch), result.uv[1], result.uv[2], 1)
         residual = target(k - 1) .- point
         inside = 1e-6 < result.uv[1] < 1 - 1e-6 && 1e-6 < result.uv[2] < 1 - 1e-6
         inside && @test abs(sum(residual .* du)) <= 1e-7 * sqrt(sum(abs2, du)) * (1 + sqrt(sum(abs2, residual)))
@@ -157,7 +157,7 @@ end
                            copy(surface.controls), copy(surface.weights))
     other_patch = M._ModelNURBSSurface(:bspline, other)
     mixed = M._model_nurbs_projection_cached(other_patch, target(1))
-    delete!(M._MODEL_NURBS_PROJECTION_GRIDS, other.controls)
+    M._model_nurbs_projection_forget!(other_patch)
     @test M._model_nurbs_projection_cached(other_patch, target(1)) == mixed
     @test mixed != first_results[2]
     # Candidates are kept in one work space per task: a smaller grid after a
@@ -213,5 +213,57 @@ end
         @test all(all(lower .- 1e-12 .<= M._brep_curve_eval(curve, lo + k * (hi - lo) / 64) .<= upper .+ 1e-12) for k in 0:64)
     end
     @test M._brep_curve_box((kind=:ellipse,), 0.0, 1.0) === nothing
+end
+
+# Each patch keeps the polynomials of the knot spans projections evaluated in,
+# found by the identity of its control net: a projection used to build its own,
+# again whenever a seed or a Newton step changed span, and to solve with
+# two-element lists (93 kB to 3.5 MB per point). The answers are the same.
+@testset "Projections reuse the patch's span polynomials and allocate little" begin
+    next = _lcg(0x3243f6a8885a308d)
+    surface = _random_surface(next, 3, 3, 11, 11, :rational)
+    patch = M._ModelNURBSSurface(:bspline, surface)
+    targets = [(12 * next() - 1, 12 * next() - 1, 2 * next() - 1) for _ in 1:20]
+    M._model_nurbs_projection_forget!(patch)
+    first_results = [M._model_nurbs_projection_cached(patch, t) for t in targets]
+    tables = M._model_nurbs_projection_tables(patch)
+    @test M._model_nurbs_projection_tables(patch) === tables
+    columns = length(surface.knots_v) - 2 * 3 - 1
+    @test length(tables.spans) == 8 * 8 && tables.columns == columns
+    stored = [entry for entry in tables.spans if entry !== nothing]
+    @test !isempty(stored)
+    same = true
+    for entry in stored
+        spans = (div(entry.index - 1, columns) + 4, mod1(entry.index, columns) + 3)
+        fresh = M._model_nurbs_span_polynomial(surface, tables.global_rational, spans, entry.index)
+        same &= fresh.coefficients == entry.coefficients && fresh.centers === entry.centers &&
+                fresh.half_spans === entry.half_spans && fresh.swapped == entry.swapped
+    end
+    @test same
+    @test [M._model_nurbs_projection_cached(patch, t) for t in targets] == first_results
+    # Tasks projecting at once onto a patch without tables build them once.
+    M._model_nurbs_projection_forget!(patch)
+    tasks = [Threads.@spawn [M._model_nurbs_projection_cached(patch, t) for t in targets] for _ in 1:4]
+    @test all(fetch(task) == first_results for task in tasks)
+    @test length(M._model_nurbs_projection_tables(patch).grids) == 1
+    if Base.JLOptions().compile_enabled == 1
+        probe(p, t) = @allocated M._model_nurbs_projection_cached(p, t)
+        probe(patch, targets[1])
+        @test maximum(probe(patch, t) for t in targets) <= 4096
+    end
+    # A patch with more spans than the table's slots keeps a bounded table and
+    # reads the right polynomial wherever two spans share a slot.
+    big_surface = _random_surface(next, 1, 1, 80, 80, :plain)
+    big = M._ModelNURBSSurface(:bspline, big_surface)
+    evaluator = M._ModelNURBSProjectionEvaluator(big)
+    @test length(evaluator.tables.spans) == M._MODEL_NURBS_SPAN_SLOTS < 79 * 79
+    same = true
+    for _ in 1:400
+        u = next(); v = next()
+        M._model_nurbs_cache_prepare!(evaluator, u, v)
+        fresh = M._model_nurbs_span_polynomial(big_surface, false, evaluator.spans, 0)
+        same &= evaluator.coefficients == fresh.coefficients && evaluator.centers === fresh.centers
+    end
+    @test same
 end
 end

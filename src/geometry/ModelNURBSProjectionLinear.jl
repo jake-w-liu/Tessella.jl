@@ -13,72 +13,49 @@ function _model_nurbs_root_pythag(a,b)
     return 0.0
 end
 
-function _model_nurbs_root_gauss(matrix,rhs,minimum_pivot)
-    a=copy(matrix);b=copy(rhs);n=length(b)
-    scales=zeros(n);indices=zeros(Int,n)
-    for i in 1:n
-        biggest=0.0
-        for j in 1:n
-            temp=abs(a[i,j])
-            temp>biggest && (biggest=temp)
-        end
-        biggest<=minimum_pivot && return nothing
-        scales[i]=1.0/biggest
+# math_Gauss (LU_Decompose with implicit row scaling, then LU_Solve) on the
+# 2×2 system the projection solves, unrolled from the n×n routine with its
+# operations in their order; `matrix` holds (a11, a21, a12, a22). It used to
+# copy the matrix, the right-hand side and two index lists per Newton step.
+function _model_nurbs_root_gauss(matrix::NTuple{4,Float64},rhs::NTuple{2,Float64},minimum_pivot)
+    a11,a21,a12,a22=matrix
+    biggest=0.0
+    temp=abs(a11);temp>biggest && (biggest=temp)
+    temp=abs(a12);temp>biggest && (biggest=temp)
+    biggest<=minimum_pivot && return nothing
+    scale1=1.0/biggest
+    biggest=0.0
+    temp=abs(a21);temp>biggest && (biggest=temp)
+    temp=abs(a22);temp>biggest && (biggest=temp)
+    biggest<=minimum_pivot && return nothing
+    scale2=1.0/biggest
+    # Column 1: the pivot row is the larger scaled entry (the later on a tie).
+    biggest=0.0;pivot1=0
+    value=scale1*abs(a11)
+    value<biggest || (biggest=value;pivot1=1)
+    value=scale2*abs(a21)
+    value<biggest || (biggest=value;pivot1=2)
+    if pivot1!=1
+        a11,a21=a21,a11;a12,a22=a22,a12
+        scale2=scale1
     end
-    for j in 1:n
-        for i in 1:j-1
-            total=a[i,j]
-            for k in 1:i-1
-                total-=a[i,k]*a[k,j]
-            end
-            a[i,j]=total
-        end
-        biggest=0.0;maximum_row=0
-        for i in j:n
-            total=a[i,j]
-            for k in 1:j-1
-                total-=a[i,k]*a[k,j]
-            end
-            a[i,j]=total
-            value=scales[i]*abs(total)
-            value<biggest && continue
-            biggest=value;maximum_row=i
-        end
-        if j!=maximum_row
-            for k in 1:n
-                a[maximum_row,k],a[j,k]=a[j,k],a[maximum_row,k]
-            end
-            scales[maximum_row]=scales[j]
-        end
-        indices[j]=maximum_row
-        abs(a[j,j])<=minimum_pivot && return nothing
-        if j!=n
-            reciprocal=1.0/a[j,j]
-            for i in j+1:n
-                a[i,j]*=reciprocal
-            end
-        end
-    end
-    first_nonzero=0
-    for i in 1:n
-        pivot=indices[i];total=b[pivot];b[pivot]=b[i]
-        if first_nonzero!=0
-            for j in first_nonzero:i-1
-                total-=a[i,j]*b[j]
-            end
-        elseif !iszero(total)
-            first_nonzero=i
-        end
-        b[i]=total
-    end
-    for i in n:-1:1
-        total=b[i]
-        for j in i+1:n
-            total-=a[i,j]*b[j]
-        end
-        b[i]=total/a[i,i]
-    end
-    return b
+    abs(a11)<=minimum_pivot && return nothing
+    reciprocal=1.0/a11
+    a21*=reciprocal
+    # Column 2: the one remaining row.
+    a22=a22-a21*a12
+    abs(a22)<=minimum_pivot && return nothing
+    # Forward substitution with the row permutation, then back substitution.
+    b1,b2=rhs
+    total=pivot1==1 ? b1 : (b2=b1;rhs[2])
+    first_nonzero=iszero(total) ? 0 : 1
+    b1=total
+    total=b2
+    first_nonzero!=0 && (total-=a21*b1)
+    b2=total
+    b2=b2/a22
+    b1=(b1-a12*b2)/a11
+    return (b1,b2)
 end
 
 function _model_nurbs_root_svd(matrix,rhs)
