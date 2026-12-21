@@ -97,17 +97,20 @@ function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
             normal=_occ_cross(du,dv)
             weight=weights[i]*weights[j]*hu*hv
             wa=weight*_occ_modulus(normal);rn=weight*_dot3(p,normal)
+            # p·n rounds relative to |p||n|, not to its own value: a face
+            # in a plane through the origin has p·n = 0 up to that noise.
+            rm=wa*_occ_modulus(p)
             area+=wa;volume+=rn/3
             first=_occ3_add(first,_occ3_scale(p,wa))
             div_first=_occ3_add(div_first,_occ3_scale(p,rn))
-            absolute_volume+=abs(rn/3)
+            absolute_volume+=rm/3
             absolute_first=_occ3_add(absolute_first,abs.(_occ3_scale(p,wa)))
-            absolute_div_first=_occ3_add(absolute_div_first,abs.(_occ3_scale(p,rn)))
+            absolute_div_first=_occ3_add(absolute_div_first,abs.(_occ3_scale(p,rm)))
             for a in 1:3,b in 1:3
                 surface_term=wa*p[a]*p[b];volume_term=rn*p[a]*p[b]/5
                 second[a,b]+=surface_term;div_second[a,b]+=volume_term
                 absolute_second[a,b]+=abs(surface_term)
-                absolute_div_second[a,b]+=abs(volume_term)
+                absolute_div_second[a,b]+=abs(rm*p[a]*p[b]/5)
             end
         end
     end
@@ -128,13 +131,13 @@ function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
                 weight=weights[i]*weights[j]*hu*hv
                 normal=_occ_cross(du,dv)
                 d=_occ3_sub(p,c);wa=weight*_occ_modulus(normal)
-                rn=weight*_dot3(d,normal)
+                rn=weight*_dot3(d,normal);rm=wa*_occ_modulus(d)
                 for a in 1:3,b in 1:3
                     surface_term=wa*d[a]*d[b];volume_term=rn*d[a]*d[b]/5
                     centered_second[a,b]+=surface_term
                     centered_div_second[a,b]+=volume_term
                     absolute_centered_second[a,b]+=abs(surface_term)
-                    absolute_centered_div_second[a,b]+=abs(volume_term)
+                    absolute_centered_div_second[a,b]+=abs(rm*d[a]*d[b]/5)
                 end
             end
         end
@@ -164,8 +167,10 @@ function _occ_natural_integrals_converged(previous,current,fields)
             isfinite(x) && isfinite(y) || return false
             isfinite(ba) && isfinite(bb) || return false
             # Absolute quadrature contributions supply a component's own
-            # cancellation scale. A diameter power can overflow or swamp the
-            # finite volume of a long, thin solid.
+            # cancellation scale (for the p·n terms the |p||n| magnitude
+            # their rounding follows, so an identically zero volume
+            # integrand converges). A diameter power can overflow or swamp
+            # the finite volume of a long, thin solid.
             tolerance=1e-12*max(ba,bb)+1e-11*max(abs(x),abs(y))
             abs(x-y)<=tolerance || return false
         end
