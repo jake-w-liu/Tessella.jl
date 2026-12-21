@@ -22,7 +22,7 @@
 # of a box's edges (78 cases each) plus the three- and four-edge chains of
 # its faces: face, curve and point tags all equal.
 
-_occ_xp_close(a,b)=_occ_modulus(_occ3_sub(a,b))<=1e-7
+_occ_xp_close(a,b,tol)=_occ_modulus(_occ3_sub(a,b))<=tol
 
 function _occ_xp_faces(kernel,vid)
     out=UInt64[]
@@ -61,9 +61,9 @@ function _occ_xp_plane(kernel,fid)
     return (n,_dot3(n,g.geometry.center))
 end
 
-_occ_xp_same_plane(p,q)=p!==nothing && q!==nothing &&
-    ((_dot3(p[1],q[1])>1-1e-9 && abs(p[2]-q[2])<=1e-7) ||
-     (_dot3(p[1],q[1])< -1+1e-9 && abs(p[2]+q[2])<=1e-7))
+_occ_xp_same_plane(p,q,tol)=p!==nothing && q!==nothing &&
+    ((_dot3(p[1],q[1])>1-1e-9 && abs(p[2]-q[2])<=tol) ||
+     (_dot3(p[1],q[1])< -1+1e-9 && abs(p[2]+q[2])<=tol))
 
 # What the rebuild needs of the solid before the blend: its explorer orders,
 # its planes and its vertex positions (the old shapes may be released).
@@ -135,6 +135,12 @@ end
 # rebuilt wire at its face's first edge, and returns the shapes in the order
 # `_multiBind` numbers them (for `_occ_retag_result!`).
 function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
+    # coincidence on the solid's own scale (Confusion relative to its size)
+    c0=_occ3_scale(reduce(_occ3_add,values(old.vpos)),1.0/length(old.vpos))
+    L=maximum(p->_occ_modulus(_occ3_sub(p,c0)),values(old.vpos))
+    tol=1e-7*L
+    # rounding unit for coordinate ties: a power of two, 1 for L in [0.5,1)
+    Lr=ldexp(1.0,exponent(L)+1)
     faces=_occ_xp_faces(kernel,vid)
     oldset=Set(old.faces)
     fmatch=Dict{UInt64,Union{Nothing,UInt64}}()
@@ -144,7 +150,7 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
         else
             p=_occ_xp_plane(kernel,f)
             fmatch[f]=p===nothing ? nothing :
-                _occ_xp_find(g->_occ_xp_same_plane(p,old.plane[g]),
+                _occ_xp_find(g->_occ_xp_same_plane(p,old.plane[g],tol),
                                      old.faces)
         end
     end
@@ -179,14 +185,14 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
             for v in verts(e)
                 q=_occ3_sub(pos(v),a); t=_dot3(q,d)/L2
                 (-1e-9<=t<=1+1e-9 &&
-                    _occ_modulus(_occ3_sub(q,_occ3_scale(d,t)))<=1e-7) ||
+                    _occ_modulus(_occ3_sub(q,_occ3_scale(d,t)))<=tol) ||
                     (ok=false; break)
             end
             ok && (ematch[e]=oe; break)
         end
     end
     isold(e,v)=(oe=ematch[e]; oe!==nothing &&
-        any(w->_occ_xp_close(pos(v),old.vpos[w]),old.everts[oe]))
+        any(w->_occ_xp_close(pos(v),old.vpos[w],tol),old.everts[oe]))
     unsplit(e)=(oe=ematch[e]; oe!==nothing &&
         length(verts(e))==length(old.everts[oe]) && all(v->isold(e,v),verts(e)))
     vorder=Dict{UInt64,Vector{UInt64}}()
@@ -198,7 +204,7 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
             for w in old.everts[oe]
                 hit=UInt64[]
                 for v in vs
-                    _occ_xp_close(pos(v),old.vpos[w]) && push!(hit,v)
+                    _occ_xp_close(pos(v),old.vpos[w],tol) && push!(hit,v)
                 end
                 push!(vo,only(hit))
             end
@@ -229,8 +235,8 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
             end
             nb[e]=gs
         end
-        src=_occ_xp_find(oe->haskey(old.efaces,oe) &&
-            all(g->g in near,old.efaces[oe]),blended)
+        src=_occ_xp_find(oe->_occ_xp_blend_of(kernel,old,oe,wedges[f],nb,near),
+                         blended)
         if src===nothing
             forder[f]=wedges[f]; continue
         end
@@ -301,7 +307,7 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
             # between two blends: the lower point first (fits every
             # two-blend corner of the box checked)
             blend_end(e) && (vorder[e]=sort(verts(e),
-                by=v->map(x->round(x;digits=6)+0.0,pos(v))); continue)
+                by=v->map(x->round(x/Lr;digits=6)+0.0,pos(v))); continue)
             vorder[e]=sort(verts(e),by=v->v in s1v ? 0 : 1)
         end
     end
@@ -512,15 +518,21 @@ function _occ_xp_orient!(kernel,old::_OCCExplorerSnapshot,faces,oldset,fmatch,
             center=_occ3_scale(_occ3_add(A0,B0),0.5)
             X=U; Y=_occ_dir(_occ3_sub(B0,A0))
             axis=_occ_cross(X,Y)
+            # the frame must carry the face's own boundary (a blend source
+            # taken from the wrong edge gave a chamfer face another one's
+            # plane, and a wrong volume)
+            _occ_xp_carries(kernel,sh,center,axis) || throw(ArgumentError(
+                "OCC.chamfer/fillet: the plane of a blend face misses its " *
+                "own boundary (internal error)"))
             r=_dot3(axis,_occ3_sub(s,center))<0; rv=r
-        elseif _occ_xp_corner_face(kernel,efaces,f,fmatch)
-            # a chamfer's corner triangle keeps its frame; its traces follow
-            # the edges turned above
+        else
+            # any other added plane (a chamfer's corner triangle or
+            # quadrilateral) keeps its frame; its traces follow the edges
+            # turned above (a corner quadrilateral against an old face kept
+            # the traces of edges turned since, and the wrong area)
             og=fg.geometry
             center,axis,X,Y=og.center,og.axis,og.X,og.Y
             rv=get(og,:reversed,false); r=nothing
-        else
-            continue
         end
         pcurves=Dict{Int,NamedTuple}()
         umin=vmin=Inf; umax=vmax=-Inf
@@ -589,21 +601,6 @@ function _occ_xp_on_sphere(kernel,fs)
     return false
 end
 
-# A plane face the blend added that meets only other added faces (the corner
-# triangle of three chamfers).
-function _occ_xp_corner_face(kernel,efaces,f,fmatch)
-    fmatch[f]===nothing || return false
-    for w in kernel.shapes[f].children
-        g=kernel.shapes[w].geometry
-        hasproperty(g,:uses) || continue
-        for (e,_) in g.uses, h in efaces[e]
-            h==f && continue
-            fmatch[h]===nothing || return false
-        end
-    end
-    return true
-end
-
 # Line parametrizations as `ChFi3d` leaves them, on edges between planes: a
 # line on an edge of the old solid keeps that edge's parameter (origin at
 # its start vertex, so a cut-back edge runs over [d, L]); a line along a blend
@@ -657,6 +654,46 @@ function _occ_xp_parallel(old::_OCCExplorerSnapshot,oe,d)
     length(vs)==2 || return false
     sd=_occ_dir(_occ3_sub(old.vpos[vs[2]],old.vpos[vs[1]]))
     return abs(_dot3(sd,d))>1-1e-9
+end
+
+# Whether the new face with edges `es` (`nb`: the old faces each edge
+# borders; `near`: all of them) is the blend of the old edge `oe`: both
+# faces of `oe` border it and, for a straight edge, it runs along each of
+# them on a line parallel to `oe` (the chamfer or tangent lines). At a
+# corner that is not a right angle the blend of another edge can border
+# both faces of `oe` as well.
+function _occ_xp_blend_of(kernel,old::_OCCExplorerSnapshot,oe,es,nb,near)
+    haskey(old.efaces,oe) || return false
+    all(g->g in near,old.efaces[oe]) || return false
+    length(old.everts[oe])==2 || return true
+    for g in old.efaces[oe]
+        hit=false
+        for e in es
+            g in nb[e] || continue
+            ge=kernel.shapes[e].geometry.geometry
+            get(ge,:occ,nothing)===:line || continue
+            _occ_xp_parallel(old,oe,_occ_dir(ge.dir)) && (hit=true; break)
+        end
+        hit || return false
+    end
+    return true
+end
+
+# Whether the plane through `c` with normal `n` holds every vertex of the
+# face shape `sh`, within 1e-9 of the face's size.
+function _occ_xp_carries(kernel,sh,c,n)
+    nn=_occ_dir(n)
+    ext=0.0
+    for w in sh.children, (u,_) in kernel.shapes[w].geometry.uses,
+            v in kernel.shapes[u].children
+        ext=max(ext,_occ_modulus(_occ3_sub(kernel.shapes[v].geometry.point,c)))
+    end
+    for w in sh.children, (u,_) in kernel.shapes[w].geometry.uses,
+            v in kernel.shapes[u].children
+        abs(_dot3(_occ3_sub(kernel.shapes[v].geometry.point,c),nn))<=1e-9*ext ||
+            return false
+    end
+    return true
 end
 
 # Whether `src` is the first of the blended edges (in request order) at the

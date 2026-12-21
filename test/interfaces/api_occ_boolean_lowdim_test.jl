@@ -358,12 +358,13 @@ Physical Curve("feed_line", 2) = {100};
     end
 end
 
-@testset "Point and curve fragments refuse B-spline host faces they reach" begin
-    # The hit and piercing tests take analytic faces only: a line through a
-    # B-spline surface came back uncut and unembedded (Gmsh 4.15.2 splits
-    # it and embeds the piercing point), and a line through a cylinder
-    # converted to NURBS was embedded whole in the volume, which then failed
-    # to mesh. Refused now, unchanged; operands clear of the face still work.
+@testset "Point and curve fragments reach B-spline host faces" begin
+    # The hit and piercing tests once took analytic faces only: a line
+    # through a B-spline surface came back uncut and unembedded, and a line
+    # through a cylinder converted to NURBS was embedded whole in the
+    # volume, which then failed to mesh; a stopgap refused both. Gmsh
+    # 4.15.2 splits the lines (in 2 and 3 pieces); operands clear of the
+    # face are left alone.
     function bsurf(occ)
         tags=Int[]
         for j in 0:3, i in 0:3
@@ -378,21 +379,531 @@ end
         s=bsurf(occ)
         l=occ.add_line(occ.add_point(1.5,1.5,-1.0),occ.add_point(1.5,1.5,2.0))
         occ.synchronize()
-        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
-        @test_throws ArgumentError occ.fragment([(2,s)],[(1,l)])
-        @test m.occ_kernel==k0
+        out,mp=occ.fragment([(2,s)],[(1,l)])
+        @test mp==[[(2,1)],[(1,1),(1,2)]]
         far=occ.add_line(occ.add_point(10.0,10.0,-1.0),occ.add_point(10.0,10.0,2.0))
-        out,_=occ.fragment([(2,s)],[(1,far)])
-        @test (1,far) in out && (2,s) in out
+        out,mp=occ.fragment([(2,s)],[(1,far)])
+        @test (1,far) in out && (2,s) in out && mp==[[(2,s)],[(1,far)]]
         A.model.add("converted")
         v=occ.add_cylinder(0,0,0,0,0,2,1.0); occ.convert_to_nurbs([(3,v)])
         l=occ.add_line(occ.add_point(-2,0.3,1.0),occ.add_point(2,0.3,1.0))
         occ.synchronize()
-        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
-        @test_throws ArgumentError occ.fragment([(3,v)],[(1,l)])
-        @test m.occ_kernel==k0
+        out,mp=occ.fragment([(3,v)],[(1,l)])
+        @test mp==[[(3,1)],[(1,4),(1,5),(1,6)]]
     finally
         A.finalize()
+    end
+end
+
+@testset "Point and curve fragments with B-spline and natural host faces" begin
+    # Gmsh 4.15.2 (Python wheel) cuts and embeds on tensor patches as on
+    # analytic faces: the piercing point of a line splits it and is embedded
+    # in the face, whose boundary is renumbered after the pieces; a point on
+    # the patch is embedded, one 1e-3 off it stays free, one on a boundary
+    # edge splits that edge. A face without wires (a BREP natural face) is
+    # bounded by its surface's natural domain.
+    function bsurf(occ;z=(i,j)->0.3*sin(i)*cos(j))
+        ts=Int[]
+        for j in 0:3, i in 0:3
+            push!(ts,occ.add_point(Float64(i),Float64(j),z(i,j)))
+        end
+        return occ.add_bspline_surface(ts,4)
+    end
+    fixture(name)=joinpath(@__DIR__,"..","fixtures",name)
+    # boundary edge lengths of the patch, its sides x=0, y=0, x=3, y=3
+    sides=[3.0,3.029193265,3.001197183,3.028616796]
+    @testset "a line piercing a B-spline surface" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            s=bsurf(occ)
+            l=occ.add_line(occ.add_point(1.5,1.5,-1.0),occ.add_point(1.5,1.5,2.0);
+                           tag=100)
+            occ.synchronize()
+            out,mp=occ.fragment([(2,s)],[(1,l)])
+            occ.synchronize()
+            @test uniq(out)==[(2,1),(1,1),(1,2),(1,3),(1,4),(1,5),(1,6)]
+            @test mp==[[(2,1)],[(1,1),(1,2)]]
+            @test tags(0)==collect(1:23) && tags(1)==collect(1:6)
+            @test bnd(1,1)==[17,18] && bnd(1,2)==[18,19]
+            @test sort(abs.(bnd(2,1)))==[3,4,5,6]
+            @test sort([occ.get_mass(1,t) for t in 3:6])≈sort(sides) rtol=1e-9
+            @test A.mesh.get_embedded(2,1)==[(0,18)]
+            @test A.model.get_value(0,18,Float64[])≈
+                [1.5,1.5,0.0096695833514841567] atol=1e-12
+            @test occ.get_mass(1,1)+occ.get_mass(1,2)≈3.0 rtol=1e-14
+            # the face's parameters at its renumbered corners moved with
+            # them: the piercing vertex took the tag of an old corner
+            @test A.model.reparametrize_on_surface(0,18,Float64[],1)≈
+                [0.5,0.5] atol=1e-12
+            if Base.JLOptions().compile_enabled==1
+                A.option("Mesh.MeshSizeMax",0.3)
+                A.mesh.generate(2)
+                nn=length(A.mesh.get_nodes()[1])
+                ntri=sum(length,A.mesh.get_elements(2)[2])
+                # Gmsh 4.15.2: 176 nodes, 254 triangles
+                if Sys.ARCH===:x86_64
+                    @test (nn,ntri)==(176,254)
+                else
+                    @test abs(nn-176)<=10 && abs(ntri-254)<=20
+                end
+                _,_,enodes=A.mesh.get_elements(2,1)
+                @test only(A.mesh.get_nodes(0,18)[1]) in vcat(enodes...)
+            end
+        finally
+            A.finalize()
+        end
+    end
+    @testset "points on, off and on the boundary of a B-spline surface" begin
+        for (case,uv,dz) in ((:on,(0.4,0.6),0.0),(:off,(0.4,0.6),1e-3),
+                             (:edge,(0.3,0.0),0.0))
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                occ=A.model.occ
+                s=bsurf(occ)
+                occ.synchronize()
+                xyz=A.model.get_value(2,s,collect(uv))
+                p=occ.add_point(xyz[1],xyz[2],xyz[3]+dz;tag=100)
+                occ.synchronize()
+                out,mp=occ.fragment([(2,s)],[(0,p)])
+                occ.synchronize()
+                @test mp==[[(2,1)],[(0,100)]]
+                if case===:on
+                    @test uniq(out)==[(2,1),(1,1),(1,2),(1,3),(1,4),(0,100)]
+                    @test tags(0)==vcat(1:16,100:104)
+                    @test A.mesh.get_embedded(2,1)==[(0,100)]
+                    @test sort([occ.get_mass(1,t) for t in 1:4])≈sort(sides) rtol=1e-9
+                    if Base.JLOptions().compile_enabled==1
+                        A.option("Mesh.MeshSizeMax",0.3)
+                        A.mesh.generate(2)
+                        # Gmsh 4.15.2: 168 nodes, 260 triangles
+                        nn=length(A.mesh.get_nodes()[1])
+                        ntri=sum(length,A.mesh.get_elements(2)[2])
+                        @test Sys.ARCH===:x86_64 ? (nn,ntri)==(168,260) :
+                            abs(nn-168)<=10 && abs(ntri-260)<=20
+                    end
+                elseif case===:off
+                    @test uniq(out)==[(2,1),(0,100)]
+                    @test tags(0)==vcat(1:20,100)
+                    @test isempty(A.mesh.get_embedded(2,1))
+                else
+                    @test uniq(out)==[(2,1),(1,1),(1,2),(1,3),(1,4),(1,5),(0,100)]
+                    @test length(bnd(2,1))==5
+                    halves=[t for t in 1:5 if 100 in bnd(1,t)]
+                    @test sort([occ.get_mass(1,t) for t in halves])≈
+                        [0.9155339041,2.113659361] rtol=1e-9
+                    @test isempty(A.mesh.get_embedded(2,1))
+                end
+            finally
+                A.finalize()
+            end
+        end
+    end
+    @testset "a line through a cylinder converted to NURBS" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_cylinder(0,0,0,0,0,2,1.0;tag=1)
+            occ.convert_to_nurbs([(3,1)])
+            occ.add_point(-2,0.3,1.0;tag=100);occ.add_point(2,0.3,1.0;tag=101)
+            occ.add_line(100,101;tag=100)
+            out,mp=occ.fragment([(3,1)],[(1,100)])
+            occ.synchronize()
+            @test uniq(out)==[(3,1),(2,1),(2,2),(2,3),(1,4),(1,5),(1,6)]
+            @test mp==[[(3,1)],[(1,4),(1,5),(1,6)]]
+            @test bnd(1,4)==[3,4] && bnd(1,5)==[4,5] && bnd(1,6)==[5,6]
+            @test A.mesh.get_embedded(2,1)==[(0,4),(0,5)]
+            @test A.mesh.get_embedded(3,1)==[(1,5)]
+            x=sqrt(1-0.3^2)
+            @test A.model.get_value(0,4,Float64[])≈[-x,0.3,1.0] atol=1e-12
+            @test A.model.get_value(0,5,Float64[])≈[x,0.3,1.0] atol=1e-12
+            @test occ.get_mass(1,5)≈2x rtol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+    @testset "a line through a sphere converted to NURBS" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_sphere(0,0,0,1.0;tag=1)
+            occ.convert_to_nurbs([(3,1)])
+            occ.add_point(-2,0.2,0.1;tag=100);occ.add_point(2,0.2,0.1;tag=101)
+            occ.add_line(100,101;tag=100)
+            out,mp=occ.fragment([(3,1)],[(1,100)])
+            occ.synchronize()
+            @test uniq(out)==[(3,1),(2,1),(1,4),(1,5),(1,6)]
+            @test mp==[[(3,1)],[(1,4),(1,5),(1,6)]]
+            @test A.mesh.get_embedded(2,1)==[(0,4),(0,5)]
+            @test A.mesh.get_embedded(3,1)==[(1,5)]
+            @test occ.get_mass(1,5)≈2*sqrt(1-0.2^2-0.1^2) rtol=1e-9
+        finally
+            A.finalize()
+        end
+    end
+    @testset "a natural plane face is bounded by its domain" begin
+        for (xyz,inside) in (((0.3,0.4,0.0),true),((5.0,0.4,0.0),false),
+                             ((0.5,1.5,0.0),false),((1.0,0.5,0.0),true))
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                occ=A.model.occ
+                occ.import_shapes(fixture("brep_native_natural_plane.brep"))
+                occ.synchronize()
+                s=only(tags(2))
+                p=occ.add_point(xyz...;tag=100)
+                out,mp=occ.fragment([(2,s)],[(0,p)])
+                occ.synchronize()
+                @test uniq(out)==[(2,1),(0,100)] && mp==[[(2,1)],[(0,100)]]
+                @test A.mesh.get_embedded(2,1)==(inside ? [(0,100)] : Tuple{Int,Int}[])
+            finally
+                A.finalize()
+            end
+        end
+        for (x,pierce) in ((0.3,true),(3.3,false))
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                occ=A.model.occ
+                occ.import_shapes(fixture("brep_native_natural_plane.brep"))
+                occ.synchronize()
+                s=only(tags(2))
+                l=occ.add_line(occ.add_point(x,0.4,-1.0;tag=100),
+                               occ.add_point(x,0.4,1.0;tag=101);tag=100)
+                out,mp=occ.fragment([(2,s)],[(1,l)])
+                occ.synchronize()
+                if pierce
+                    @test uniq(out)==[(2,1),(1,1),(1,2)]
+                    @test mp==[[(2,1)],[(1,1),(1,2)]]
+                    @test bnd(1,1)==[1,2] && bnd(1,2)==[2,3]
+                    @test A.mesh.get_embedded(2,1)==[(0,2)]
+                    @test A.model.get_value(0,2,Float64[])≈[0.3,0.4,0.0] atol=1e-14
+                else
+                    @test uniq(out)==[(2,1),(1,100)] && mp==[[(2,1)],[(1,100)]]
+                    @test isempty(A.mesh.get_embedded(2,1))
+                end
+            finally
+                A.finalize()
+            end
+        end
+    end
+    @testset "a curve cutting a B-spline face apart is refused unchanged" begin
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            s=bsurf(occ;z=(i,j)->0.0)
+            l=occ.add_line(occ.add_point(1,-1,0),occ.add_point(1,4,0))
+            occ.synchronize()
+            m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
+            # Gmsh splits the flat patch in two (areas 3 and 6)
+            @test_throws "non-planar" occ.fragment([(2,s)],[(1,l)])
+            @test m.occ_kernel==k0
+        finally
+            A.finalize()
+        end
+    end
+end
+
+@testset "Curve-curve crossings the sampled search missed" begin
+    # Gmsh 4.15.2 splits both curves at every crossing. The search sampled
+    # one curve 64 times against the other and refined interior local
+    # minima of the distance closer than twice the first sample's chord: a
+    # crossing in the first or last sample interval, a B-spline whose
+    # parameter speed varies along it, a small loop crossed twice between
+    # two samples of a long line, and the extreme of a rotated ellipse
+    # outside its sampled box were left uncut. Where Gmsh's numbers are off
+    # the exact ones, the exact ones are pinned.
+    P(occ,x,y)=occ.add_point(x,y,0.0)
+    L(occ,a,b)=occ.add_line(P(occ,a...),P(occ,b...))
+    function fragged(build)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            a,b=build(occ)
+            occ.synchronize()
+            out,mp=occ.fragment([(1,a)],[(1,b)])
+            occ.synchronize()
+            # the vertices the two curves' pieces share
+            shared=sort(collect(intersect(
+                Set(v for (_,t) in mp[1] for v in bnd(1,t)),
+                Set(v for (_,t) in mp[2] for v in bnd(1,t)))))
+            pts=[A.model.get_value(0,v,Float64[]) for v in shared]
+            return uniq(out),mp,pts,
+                [occ.get_mass(1,t) for (_,t) in vcat(mp...)]
+        finally
+            A.finalize()
+        end
+    end
+    two=[[(1,1),(1,2)],[(1,3),(1,4)]]
+    three=[[(1,1),(1,2),(1,3)],[(1,4),(1,5),(1,6)]]
+    @testset "a crossing 0.005 rad from an arc's start or end" begin
+        out,mp,pts,_=fragged(occ->(occ.add_circle_arc(P(occ,1,0),P(occ,0,0),
+            P(occ,0,1)),L(occ,(cos(0.005),-0.5),(cos(0.005),0.5))))
+        @test mp==two && length(out)==4
+        # on the line x=x0: y=sqrt((1-x0)(1+x0)) (Gmsh's y is 3.7e-14 off it)
+        x0=cos(0.005)
+        @test only(pts)≈[x0,sqrt((1-x0)*(1+x0)),0.0] atol=1e-13
+        out,mp,pts,_=fragged(occ->(occ.add_circle_arc(P(occ,1,0),P(occ,0,0),
+            P(occ,0,1)),L(occ,(-0.5,cos(0.005)),(0.5,cos(0.005)))))
+        @test mp==two
+        @test only(pts)≈[sin(0.005),cos(0.005),0.0] atol=1e-14
+        # an arc crossing a line 0.003 from the line's end
+        out,mp,pts,_=fragged(occ->(L(occ,(0.0,0.0),(1.0,0.0)),
+            occ.add_circle(1.497,0,0,0.5;angle1=2.0,angle2=4.0)))
+        @test mp==two
+        @test only(pts)≈[0.997,0.0,0.0] atol=1e-14
+        # an ellipse arc crossed near both of its ends by one line
+        out,mp,pts,_=fragged(occ->(occ.add_ellipse(0,0,0,2.0,1.0;angle1=0.0,
+            angle2=pi),L(occ,(-2.2,0.01),(2.2,0.01))))
+        @test mp==three && length(pts)==2
+        @test all(p->abs(p[2]-0.01)<=1e-14 && abs(p[1]^2/4+p[2]^2-1)<=1e-13,pts)
+    end
+    @testset "a B-spline with uneven parameter speed" begin
+        out,mp,pts,m=fragged(occ->(occ.add_bspline([occ.add_point(p...) for p in
+            ((0,0,0),(0.01,0.01,0),(0.02,0,0),(3,0.5,0),(3.01,0.51,0),(3.02,0.5,0))]),
+            L(occ,(1.5,-1),(1.5,2))))
+        @test mp==two
+        @test only(pts)≈[1.5,0.24895010786692884,0.0] atol=1e-12
+        # the pieces' lengths by 16-point Gauss-Legendre on 3000 panels:
+        # 1.52126349601186 and 1.54245109524419 (Gmsh's getMass reads
+        # 1.521263479656485 and 1.5424509575905883)
+        @test m[1:2]≈[1.52126349601186,1.54245109524419] rtol=1e-12
+    end
+    @testset "a small circle crossed twice between two samples of a line" begin
+        out,mp,pts,m=fragged(occ->(L(occ,(-5,0.003),(5,0.003)),
+            occ.add_circle(0.37,0,0,0.01)))
+        @test mp==three
+        x=sqrt(1e-4-0.003^2)
+        @test sort(pts)≈[[0.37-x,0.003,0.0],[0.37+x,0.003,0.0]] atol=1e-14
+        @test sum(m[4:6])≈2pi*0.01 rtol=1e-12
+    end
+    @testset "a line across a rotated ellipse's extreme" begin
+        out,mp,pts,_=fragged(occ->begin
+            e=occ.add_ellipse(0,0,0,2.0,1.0)
+            occ.rotate([(1,e)],0,0,0,0,0,1,deg2rad(10))
+            xm=sqrt((2cos(deg2rad(10)))^2+sin(deg2rad(10))^2)
+            (e,L(occ,(xm-0.001,-0.3),(xm-0.001,0.6)))
+        end)
+        @test mp==three && length(pts)==2
+    end
+    @testset "B-spline crossings polished to the intersection" begin
+        out,mp,pts,m=fragged(occ->(
+            occ.add_bspline([P(occ,x,y) for (x,y) in ((0,0),(1,1),(2,-0.5),(3,0.5))]),
+            occ.add_bspline([P(occ,x,y) for (x,y) in ((0.2,1),(1,-1),(2.2,1.2),(2.8,-0.6))])))
+        @test mp==[[(1,1),(1,2),(1,3),(1,4)],[(1,5),(1,6),(1,7),(1,8)]]
+        # the intersections of the two cubic Bezier curves by Newton in
+        # 200-bit arithmetic (Gmsh's points are up to 4.0e-8 off them)
+        @test sort(pts)≈[[0.59942107479887707,0.33988404734664979,0.0],
+                         [1.8730619091230576,0.16634951556223901,0.0],
+                         [2.2208899469299905,0.13915413491608139,0.0]] atol=1e-13
+    end
+    @testset "tangency, near miss and overlap" begin
+        # a line tangent to a circle touches it at one vertex
+        out,mp,pts,_=fragged(occ->(occ.add_circle(0,0,0,1.0),L(occ,(-2,1),(2,1))))
+        @test mp==two
+        @test only(pts)≈[0.0,1.0,0.0] atol=1e-7
+        out,mp,pts,_=fragged(occ->(occ.add_circle(0,0,0,1.0),
+            L(occ,(-2,1+1e-6),(2,1+1e-6))))
+        @test mp==[[(1,1)],[(1,2)]] && isempty(pts)
+        # a line tangent to a circle at the circle's own vertex: that vertex
+        # splits the line and leaves the circle whole (the tangency stays
+        # within the tolerance 4.5e-4 along the circle, and a contact
+        # refined 1.0e-7 off the vertex once split off a 1e-7 edge)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_circle(0,0,0,1.0;tag=10)
+            occ.add_line(occ.add_point(1,-1,0;tag=100),occ.add_point(1,1,0;tag=101);
+                         tag=20)
+            out,mp=occ.fragment([(1,10)],[(1,20)])
+            occ.synchronize()
+            @test out==[(1,10),(1,11),(1,12)]
+            @test mp==[[(1,10)],[(1,11),(1,12)]]
+            @test occ.get_mass(1,10)≈2pi rtol=1e-14
+            @test occ.get_mass(1,11)≈1.0 && occ.get_mass(1,12)≈1.0
+            @test bnd(1,11)==[2,1] && bnd(1,12)==[1,3]
+        finally
+            A.finalize()
+        end
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            a=occ.add_circle(0,0,0,1.0;angle1=0.0,angle2=1.5)
+            b=occ.add_circle(0,0,0,1.0;angle1=1.0,angle2=2.5)
+            occ.synchronize()
+            before=sort(occ.get_entities())
+            # Gmsh shares the common arc; not supported here
+            @test_throws "overlapping" occ.fragment([(1,a)],[(1,b)])
+            @test sort(occ.get_entities())==before
+        finally
+            A.finalize()
+        end
+    end
+end
+
+@testset "Split closed curves and rebuilt sheets numbered like Gmsh" begin
+    # Gmsh 4.15.2 numbers the pieces of a split closed curve in parameter
+    # order from the curve's own vertex (OpenCASCADE's pave blocks): a point
+    # at angle 4.0 on a unit circle makes [0,4] Curve 1. A sheet that only
+    # gains vertices or split boundary edges keeps its wire (the draft face):
+    # its fresh edges number in that order, each split edge's pieces in
+    # parameter order, each edge's vertices in its own direction. The pieces
+    # were numbered from the first cut, and such sheets first, last,
+    # second, ... over the wire.
+    function frag(build)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            out,mp=build(occ)
+            occ.synchronize()
+            return uniq(out),mp,
+                Dict(t=>occ.get_mass(1,t) for t in tags(1)),
+                Dict(t=>bnd(2,t) for t in tags(2)),
+                Dict(t=>bnd(1,t) for t in tags(1))
+        finally
+            A.finalize()
+        end
+    end
+    @testset "free circles and ellipses" begin
+        out,mp,m,_,b=frag(occ->begin
+            occ.add_circle(0,0,0,1.0;tag=10)
+            occ.add_point(cos(4.0),sin(4.0),0;tag=100)
+            occ.fragment([(1,10)],[(0,100)])
+        end)
+        @test mp==[[(1,1),(1,2)],[(0,100)]]
+        @test [m[1],m[2]]≈[4.0,2pi-4] rtol=1e-12
+        @test b[1]==[101,100] && b[2]==[100,101]
+        for order in ((1.0,4.0),(4.0,1.0))
+            out,mp,m,_,_=frag(occ->begin
+                occ.add_circle(0,0,0,1.0;tag=10)
+                occ.add_point(cos(order[1]),sin(order[1]),0;tag=100)
+                occ.add_point(cos(order[2]),sin(order[2]),0;tag=101)
+                occ.fragment([(1,10)],[(0,100),(0,101)])
+            end)
+            @test mp==[[(1,1),(1,2),(1,3)],[(0,100)],[(0,101)]]
+            @test [m[1],m[2],m[3]]≈[1.0,3.0,2pi-4] rtol=1e-12
+        end
+        # the circle's own vertex is the first one bound
+        out,mp,m,_,b=frag(occ->begin
+            occ.add_circle(0,0,0,1.0;tag=10)
+            occ.add_point(-2,0.5,0;tag=100);occ.add_point(2,0.5,0;tag=101)
+            occ.add_line(100,101;tag=20)
+            occ.fragment([(1,10)],[(1,20)])
+        end)
+        @test mp==[[(1,1),(1,2),(1,3)],[(1,4),(1,5),(1,6)]]
+        @test [m[1],m[2],m[3]]≈[pi/6,2pi/3,7pi/6] rtol=1e-12
+        @test b[1]==[1,2] && b[2]==[2,3] && b[3]==[3,1]
+        @test b[4]==[4,3] && b[5]==[3,2] && b[6]==[2,5]
+        out,mp,m,_,_=frag(occ->begin
+            occ.add_ellipse(0,0,0,2.0,1.0;tag=10)
+            occ.add_point(2cos(2.5),sin(2.5),0;tag=100)
+            occ.fragment([(1,10)],[(0,100)])
+        end)
+        @test mp==[[(1,1),(1,2)],[(0,100)]]
+        # Gmsh 4.095897993 and 5.592596576: its ellipse lengths are 1e-8
+        # and 8e-6 relative long; 9.688448220547675 is the perimeter
+        @test m[1]≈4.0958979355 rtol=1e-9
+        @test m[1]+m[2]≈9.688448220547675 rtol=1e-12
+        # a point object and a circle tool; a line ending on the circle
+        out,mp,m,_,_=frag(occ->begin
+            occ.add_circle(0,0,0,1.0;tag=10,angle1=0.0,angle2=2pi)
+            occ.add_point(cos(2.0),sin(2.0),0;tag=100)
+            occ.fragment([(0,100)],[(1,10)])
+        end)
+        @test mp==[[(0,100)],[(1,1),(1,2)]]
+        @test m[1]≈2.0 rtol=1e-12
+        out,mp,m,_,b=frag(occ->begin
+            occ.add_circle(0,0,0,1.0;tag=10)
+            occ.add_point(cos(1.0),sin(1.0),0;tag=100);occ.add_point(0.0,0.0,0;tag=101)
+            occ.add_line(100,101;tag=20)
+            occ.fragment([(1,10)],[(1,20)])
+        end)
+        @test out==[(1,21),(1,22),(1,20)] && mp==[[(1,21),(1,22)],[(1,20)]]
+        @test m[21]≈1.0 rtol=1e-12
+        @test b[21]==[102,100]
+        # two crossing circles, and two circles crossed by one line
+        out,mp,m,_,_=frag(occ->begin
+            occ.add_circle(0,0,0,1.0;tag=10);occ.add_circle(1.2,0.4,0,0.9;tag=11)
+            occ.fragment([(1,10)],[(1,11)])
+        end)
+        @test [m[t] for t in 1:6]≈[1.106508093,4.713670231,0.4630069838,
+                                   2.304334312,1.62534915,1.725183314] rtol=1e-8
+        out,mp,m,_,_=frag(occ->begin
+            occ.add_circle(0,0,0,1.0;tag=10);occ.add_circle(3,0,0,1.0;tag=11)
+            occ.add_line(occ.add_point(-2,0.3,0;tag=100),
+                         occ.add_point(5,0.3,0;tag=101);tag=20)
+            occ.fragment([(1,10),(1,11)],[(1,20)])
+        end)
+        @test [m[t] for t in 1:6]≈[0.304692654,2.532207346,3.446285308,
+                                   0.304692654,2.532207346,3.446285308] rtol=1e-8
+    end
+    @testset "sheets that only gain vertices or split boundary edges" begin
+        out,mp,m,s,_=frag(occ->begin
+            occ.add_disk(0,0,0,1,1;tag=1)
+            occ.add_point(cos(2.0),sin(2.0),0;tag=100)
+            occ.fragment([(2,1)],[(0,100)])
+        end)
+        @test mp==[[(2,1)],[(0,100)]]
+        @test [m[1],m[2]]≈[2.0,2pi-2] rtol=1e-12
+        # the disk's wire runs from the circle's vertex: [0,2] then [2,2pi]
+        @test s[1]==[1,2]
+        out,mp,m,s,_=frag(occ->begin
+            occ.add_disk(0,0,0,1,1;tag=1)
+            occ.add_point(cos(4.0),sin(4.0),0;tag=100)
+            occ.add_point(cos(1.0),sin(1.0),0;tag=101)
+            occ.fragment([(2,1)],[(0,100),(0,101)])
+        end)
+        @test [m[1],m[2],m[3]]≈[1.0,3.0,2pi-4] rtol=1e-12
+        @test s[1]==[1,2,3]
+        # a hole circle split at angle 1: [0,1] first, its wire from the cut
+        out,mp,m,s,_=frag(occ->begin
+            occ.add_disk(0,0,0,2,2;tag=1);occ.add_disk(0,0,0,1,1;tag=2)
+            occ.cut([(2,1)],[(2,2)])
+            occ.add_point(cos(1.0),sin(1.0),0;tag=100)
+            occ.fragment([(2,1)],[(0,100)])
+        end)
+        @test mp==[[(2,1)],[(0,100)]] && s[1]==[1,-2,-3]
+        @test [m[2],m[3]]≈[1.0,2pi-1] rtol=1e-12
+        out,mp,m,s,b=frag(occ->begin
+            occ.add_rectangle(0,0,0,3,2;tag=1)
+            occ.add_point(3.0,1.2,0;tag=100);occ.add_point(1.0,0,0;tag=101)
+            occ.fragment([(2,1)],[(0,100),(0,101)])
+        end)
+        @test s[1]==[1,2,3,4,5,6]
+        @test [m[t] for t in 1:6]≈[1,2,1.2,0.8,3,2] rtol=1e-12
+        @test b[1]==[102,101] && b[3]==[103,100]
+        # a B-spline patch: its sides keep their wire order and direction
+        out,mp,m,s,b=frag(occ->begin
+            ts=Int[]
+            for j in 0:3, i in 0:3
+                push!(ts,occ.add_point(Float64(i),Float64(j),0.3*sin(i)*cos(j)))
+            end
+            f=occ.add_bspline_surface(ts,4)
+            occ.synchronize()
+            xyz=A.model.get_value(2,f,[0.45,0.55])
+            occ.fragment([(2,f)],[(0,occ.add_point(xyz...;tag=100))])
+        end)
+        @test s[1]==[-1,2,3,-4] && b[1]==[101,102] && b[4]==[102,104]
+        @test [m[t] for t in 1:4]≈[3.0,3.029193265,3.001197183,3.028616796] rtol=1e-9
+    end
+    @testset "a chord cutting a disk" begin
+        out,mp,_,s,_=frag(occ->begin
+            occ.add_disk(0,0,0,1,1;tag=1)
+            occ.add_point(-2,0.5,0;tag=100);occ.add_point(2,0.5,0;tag=101)
+            occ.add_line(100,101;tag=100)
+            occ.fragment([(2,1)],[(1,100)])
+        end)
+        @test mp==[[(2,1),(2,2)],[(1,5),(1,2),(1,6)]]
+        @test s[1]==[1,3,-2]
     end
 end
 

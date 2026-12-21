@@ -1,8 +1,13 @@
 # `gmsh.model.occ.fillet2D`/`chamfer2D` — `ChFi2d_FilletAPI`/`ChFi2d_ChamferAPI`:
 # two edges connected at a coincident corner vertex in one plane are trimmed
 # back to the fillet tangency/chamfer points and a fresh joining edge is bound.
-# Upstream replaces the two edge objects in place (their tags are rebound) and
-# binds the joining edge under `tag`; vertices orphaned by the trim stay bound.
+# As `OCC_Internals::fillet2D` does, both edges are unbound with their points
+# (a point another curve still uses keeps its tag), the trimmed edges — new
+# shapes, each keeping its stored direction — are bound under the old tags
+# with fresh points, and the joining edge under `tag` with two more of its
+# own (Gmsh 4.15.2: six points for an isolated corner, the corner point
+# gone). Curves bounding a surface are refused: Gmsh leaves the surface on
+# the untrimmed curves while their tags move to the trimmed ones.
 
 # Unit tangent at an edge endpoint pointing INTO the edge interior (`at_end`
 # picks the t1 side). ChFi2d's analytic scope is lines and circles.
@@ -143,13 +148,21 @@ end
 # corner sides AND the center sits in the corner wedge — the same side of each
 # edge's corner tangent as the other edge's inward direction (`mi = ûi×n̂`
 # is the in-plane normal of edge i's tangent, `u_j·mi` marks the side holding
-# the wedge; `side` flips to the reflex sector like upstream's `reverse`).
-# Nearest to the corner point wins (upstream iSolution = -1).
-function _occ_2df_solve_fillet(g1,g2,u1,u2,n,V,corner,r,side,tol,caller)
+# the wedge). Nearest to the corner point wins.
+#
+# This is the fillet `ChFi2d_AnaFilletAlgo` builds wherever it builds one:
+# two segments take it on the bisector of the corner whatever the plane
+# normal, so `reverse` (which only flips that normal) changes nothing; an arc
+# is taken as running counterclockwise about the normal (its `isCW` is always
+# false for an edge's own circle), and the normal for which that is false
+# lengthens the arc past the corner into a cusp (Gmsh 4.15.2, line to the
+# arc (1,0)→(2,1) about (2,0): arc 1.738 > π/2 by default, the corner fillet
+# with `reverse=true`) or fails. So `reverse` selects nothing here either.
+function _occ_2df_solve_fillet(g1,g2,u1,u2,n,V,corner,r,tol,caller)
     (isfinite(r) && r>0) || throw(ArgumentError(
         "$caller: radius must be positive"))
     m1=_occ_2df_norm(_occ_cross(u1,n)); m2=_occ_2df_norm(_occ_cross(u2,n))
-    s1=side*_dot3(u2,m1); s2=side*_dot3(u1,m2)
+    s1=_dot3(u2,m1); s2=_dot3(u1,m2)
     candidates=NTuple{3,Float64}[]
     isline1=g1.occ===:line; isline2=g2.occ===:line
     if isline1 && isline2
@@ -214,15 +227,17 @@ function _occ_2df_solve_fillet(g1,g2,u1,u2,n,V,corner,r,side,tol,caller)
     return (T1=T1,T2=T2,tT1=tT1,tT2=tT2,edge=arc,kind=:circle)
 end
 
-# Chamfer solve: the cut point sits `dist` along the edge from the corner —
-# arc length for lines, angle·R for circles.
+# Chamfer solve: the cut point sits `dist` from the corner in the curve's own
+# parameter, as `ChFi2d_ChamferAPI` measures it — length along a line, the
+# angle in radians along an arc (Gmsh 4.15.2, distance 0.3 on a radius-2
+# arc: the arc keeps 2·(π/2−0.3) = 2.541593).
 function _occ_2df_solve_chamfer(g1,g2,V,corner,d1,d2,tol,caller)
     (d1 isa Real && isfinite(d1) && d1>0) || throw(ArgumentError(
         "$caller: chamfer distances must be positive"))
     (d2 isa Real && isfinite(d2) && d2>0) || throw(ArgumentError(
         "$caller: chamfer distances must be positive"))
     cut(g,at_end,d)=begin
-        step=g.occ===:line ? d/_occ_modulus(g.dir) : d/g.r
+        step=g.occ===:line ? d/_occ_modulus(g.dir) : d
         at_end ? g.t1-step : g.t0+step
     end
     tT1=cut(g1,corner.end1,Float64(d1)); tT2=cut(g2,corner.end2,Float64(d2))
@@ -237,23 +252,16 @@ function _occ_2df_solve_chamfer(g1,g2,V,corner,d1,d2,tol,caller)
     return (T1=T1,T2=T2,tT1=tT1,tT2=tT2,edge=line,kind=:line)
 end
 
-# Publish the plan: bind the two fresh tangency vertices, replace the two
-# trimmed edge records in place under their tags (record fields otherwise
-# preserved), then the joining edge under `allocated` sharing the tangency
-# vertices — upstream's `unbind`+`bind(…, recursive)` collapse.
-function _occ_2df_apply!(kernel,id1,id2,g1,g2,corner,allocated,sol,caller)
-    vT1,vT2,eid=_model_occ_reserve_shapes(kernel,3,caller)
-    kernel.maxima[3]<=typemax(Int32)-2 || throw(ArgumentError(
-        "$caller: OCC vertex tag allocation exceeds Int32"))
-    # Capture both tags up front — each bind bumps the vertex maximum.
-    vtag1,vtag2=kernel.maxima[3]+1,kernel.maxima[3]+2
-    _model_occ_bind_shape!(kernel,0,vtag1,vT1,
-        _ModelOCCShape(0,(point=sol.T1,mesh_size=0.0),UInt64[]))
-    _model_occ_bind_shape!(kernel,0,vtag2,vT2,
-        _ModelOCCShape(0,(point=sol.T2,mesh_size=0.0),UInt64[]))
-    for (id,g,at_end,tT,vnew) in
-        ((id1,g1,corner.end1,sol.tT1,vT1),
-         (id2,g2,corner.end2,sol.tT2,vT2))
+# Publish the plan as `OCC_Internals::fillet2D` does: unbind both edges with
+# their points (`_unbind(…, recursive)`: a point another bound curve uses
+# keeps its tag), bind each trimmed record — its stored direction kept, the
+# far piece of the edge — under its old tag with two fresh points, then the
+# joining edge under `allocated` with two more, the first one on the first
+# edge. The fresh points take the next tags in that order.
+function _occ_2df_apply!(kernel,id1,id2,t1,t2,g1,g2,corner,allocated,sol,caller)
+    recs=NamedTuple[]; ends=NTuple{3,Float64}[]; kinds=Symbol[]
+    for (id,g,at_end,tT,T) in ((id1,g1,corner.end1,sol.tT1,sol.T1),
+                               (id2,g2,corner.end2,sol.tT2,sol.T2))
         a,b=kernel.shapes[id].children
         rec=at_end ? merge(g,(t1=tT,)) : merge(g,(t0=tT,))
         # Trim the nested native frame's bounds too so evaluators reading it
@@ -262,13 +270,28 @@ function _occ_2df_apply!(kernel,id1,id2,g1,g2,corner,allocated,sol,caller)
             rec=merge(rec,(native_geometry=at_end ?
                 merge(rec.native_geometry,(t1=tT,)) :
                 merge(rec.native_geometry,(t0=tT,)),)))
-        kids=at_end ? UInt64[a,vnew] : UInt64[vnew,b]
-        kernel.shapes[id]=_ModelOCCShape(1,
-            (kind=kernel.shapes[id].geometry.kind,geometry=rec),kids)
+        push!(recs,rec); push!(kinds,kernel.shapes[id].geometry.kind)
+        push!(ends,at_end ? kernel.shapes[a].geometry.point : T,
+                   at_end ? T : kernel.shapes[b].geometry.point)
     end
-    _model_occ_bind_shape!(kernel,1,allocated,eid,
-        _ModelOCCShape(1,(kind=sol.kind,geometry=sol.edge),UInt64[vT1,vT2]))
-    kernel.next_shape=eid+UInt64(1)
+    push!(ends,sol.T1,sol.T2)
+    _model_occ_unbind!(kernel,id1,true)
+    _model_occ_unbind!(kernel,id2,true)
+    kernel.maxima[3]<=typemax(Int32)-6 || throw(ArgumentError(
+        "$caller: OCC vertex tag allocation exceeds Int32"))
+    ids=_model_occ_reserve_shapes(kernel,9,caller)
+    vt=kernel.maxima[3]
+    for k in 1:6
+        _model_occ_bind_shape!(kernel,0,vt+k,ids[k],
+            _ModelOCCShape(0,(point=ends[k],mesh_size=0.0),UInt64[]))
+    end
+    _model_occ_bind_shape!(kernel,1,t1,ids[7],
+        _ModelOCCShape(1,(kind=kinds[1],geometry=recs[1]),UInt64[ids[1],ids[2]]))
+    _model_occ_bind_shape!(kernel,1,t2,ids[8],
+        _ModelOCCShape(1,(kind=kinds[2],geometry=recs[2]),UInt64[ids[3],ids[4]]))
+    _model_occ_bind_shape!(kernel,1,allocated,ids[9],
+        _ModelOCCShape(1,(kind=sol.kind,geometry=sol.edge),UInt64[ids[5],ids[6]]))
+    kernel.next_shape=ids[9]+UInt64(1)
     return nothing
 end
 
@@ -289,6 +312,12 @@ function _model_occ_corner_op!(m::GeoModel,e1t,e2t;tag,point_tag,reverse,
         "$caller: Unknown OpenCASCADE curve with tag $t1"))
     id2===nothing && throw(ArgumentError(
         "$caller: Unknown OpenCASCADE curve with tag $t2"))
+    for (t,id) in ((t1,id1),(t2,id2))
+        _model_occ_shape_is_owned(kernel,id) && throw(ArgumentError(
+            "$caller: Curve[$t] bounds a surface — trim free curves, then " *
+            "build the surface (Gmsh keeps the surface on the untrimmed " *
+            "curve while the tag moves to the trimmed one)"))
+    end
     g1=shapes[id1].geometry.geometry; g2=shapes[id2].geometry.geometry
     g1.occ in (:line,:circle) || throw(ArgumentError(
         "$caller: only line and circle edges are supported — got $(g1.occ)"))
@@ -317,6 +346,20 @@ function _model_occ_corner_op!(m::GeoModel,e1t,e2t;tag,point_tag,reverse,
     sol=nothing; corner=nothing; lasterr=nothing
     for c in corners
         V=c.point
+        if radius===nothing
+            # `chamfer2D` builds no temporary wire or face: two curves
+            # meeting tangentially or out of a plane still take the segment
+            # between their cut points
+            try
+                sol=_occ_2df_solve_chamfer(g1,g2,V,c,dist1,dist2,tol,caller)
+                corner=c
+                break
+            catch err
+                err isa ArgumentError || rethrow()
+                lasterr=err.msg
+                continue
+            end
+        end
         u1=_occ_2df_inward(g1,c.end1,caller)
         u2=_occ_2df_inward(g2,c.end2,caller)
         cr=_occ_cross(u1,u2)
@@ -330,10 +373,10 @@ function _model_occ_corner_op!(m::GeoModel,e1t,e2t;tag,point_tag,reverse,
             (lasterr="$caller: Could not create temporary face from given " *
                 "edges. Are edges planar?"; continue)
         try
-            sol=radius===nothing ?
-                _occ_2df_solve_chamfer(g1,g2,V,c,dist1,dist2,tol,caller) :
-                _occ_2df_solve_fillet(g1,g2,u1,u2,n,V,c,Float64(radius),
-                    reverse ? -1.0 : 1.0,tol,caller)
+            # `reverse` flips upstream's plane normal only, which selects
+            # nothing (see `_occ_2df_solve_fillet`)
+            sol=_occ_2df_solve_fillet(g1,g2,u1,u2,n,V,c,Float64(radius),
+                                      tol,caller)
             corner=c
             break
         catch err
@@ -343,14 +386,7 @@ function _model_occ_corner_op!(m::GeoModel,e1t,e2t;tag,point_tag,reverse,
     end
     sol===nothing && throw(ArgumentError(lasterr===nothing ?
         "$caller: Could not compute the corner operation" : lasterr))
-    _occ_2df_apply!(kernel,id1,id2,g1,g2,corner,allocated,sol,caller)
-    # The trimmed edges keep their tags with new geometry and children —
-    # upstream rebinds them, so drop any previously synchronized model
-    # entries to force re-import (untouched keys are no-ops).
-    for t in (t1,t2)
-        delete!(m.curves,t); delete!(m.curve_types,t)
-        delete!(m.curve_geometry,t)
-    end
+    _occ_2df_apply!(kernel,id1,id2,t1,t2,g1,g2,corner,allocated,sol,caller)
     return allocated
 end
 
@@ -377,16 +413,19 @@ function _model_occ_chamfer_2d!(m::GeoModel,e1t,e2t,d1,d2;
 end
 
 # --- occ.offsetCurve (upstream OCC_Internals::offsetCurve) -------------------
-# BRepOffsetAPI_MakeOffset(wire, GeomAbs_Arc): every member edge of a planar
-# wire is offset by `offset` away from a closed wire's interior (along the
-# right-of-travel normal of its counterclockwise winding; an open wire's
-# members along their left-of-travel normal n̂×t̂) and
+# BRepOffsetAPI_MakeOffset(wire, GeomAbs_Arc): every member edge of a closed
+# planar wire is offset by `offset` away from its interior (along the
+# right-of-travel normal of its counterclockwise winding) and
 # consecutive offsets are re-joined — trimmed to a mutual intersection when
 # the offset curves meet inside their spans, otherwise bridged by a
 # vertex-centered arc of radius |offset| (the offset image of each original
 # endpoint is at distance |o| from its vertex, so that arc is tangent to both
 # neighbors). Upstream `_multiBind` publishes the result's edges and vertices
 # recursively — the wire itself stays unbound — and returns the (1,tag) pairs.
+# An open wire is refused: upstream builds the closed contour around it at
+# that distance on both sides with round ends (Gmsh 4.15.2, an L of two unit
+# lines by ±0.1: 9 edges of total length 4.585398); offsetting one side only
+# returned another curve.
 
 # Map a member edge to its traversal-directed record — reversal folds the
 # original end-to-start evaluation into a same-span record running forward.
@@ -489,8 +528,10 @@ function _occ_off_join(gA,gB,V,n,o,tol,caller)
         return (tA=tA,tB=tB,arc=nothing,pa=Aprev,pb=Bnext)
     end
     # Tangent-continuous members: the offsets already meet — shared vertex.
-    _sqdist(Aprev,Bnext)<=(10tol)^2 && return
-        (tA=gA.t1,tB=gB.t0,arc=nothing,pa=Aprev,pb=Bnext)
+    # (A `&& return` ending the line returned nothing here.)
+    if _sqdist(Aprev,Bnext)<=(10tol)^2
+        return (tA=gA.t1,tB=gB.t0,arc=nothing,pa=Aprev,pb=Bnext)
+    end
     # Arc join centered at the corner vertex.
     r=abs(o)
     r<=tol && throw(ArgumentError("$caller: degenerate offset join"))
@@ -555,18 +596,20 @@ function _model_occ_offset_wire!(m::GeoModel,loop_tag,offset;caller)
     end
     h1=shapes[uses[1][1]].children[uses[1][2] ? 2 : 1]
     tN=shapes[uses[N][1]].children[uses[N][2] ? 1 : 2]
-    closed=_model_occ_vertices_coincide(
-        shapes[h1].geometry.point,shapes[tN].geometry.point)
-    # The members shift to the left of travel about the winding normal n,
-    # into a closed wire. Upstream a positive offset grows a closed wire
-    # whatever its winding (Gmsh 4.15.2: a unit square by +0.1 is the
-    # 8-edge rounded square of length 4.628, a circle of radius 2 by +0.5
-    # has radius 2.5), so it shifts to the right.
-    closed && (o=-o)
+    _model_occ_vertices_coincide(shapes[h1].geometry.point,
+        shapes[tN].geometry.point) || throw(ArgumentError(
+        "$caller: Could not compute offset curve of an open wire — Gmsh " *
+        "builds the closed contour around it (both sides and round ends), " *
+        "which is not supported; offset a closed curve loop"))
+    # The members shift to the left of travel about the winding normal n.
+    # Upstream a positive offset grows a closed wire whatever its winding
+    # (Gmsh 4.15.2: a unit square by +0.1 is the 8-edge rounded square of
+    # length 4.628, a circle of radius 2 by +0.5 has radius 2.5), so it
+    # shifts to the right.
+    o=-o
     offs=[_occ_off_shift(g,o,n,caller) for g in gs]
     joins=Vector{Any}(undef,N)
-    npairs=closed ? N : N-1
-    for i in 1:npairs
+    for i in 1:N
         j=mod1(i+1,N)
         ai=uses[i][1]; aj=uses[j][1]
         Vi=shapes[ai].children[uses[i][2] ? 1 : 2]
@@ -581,10 +624,9 @@ function _model_occ_offset_wire!(m::GeoModel,loop_tag,offset;caller)
     t0s=Vector{Float64}(undef,N); t1s=Vector{Float64}(undef,N)
     emitted=falses(N)
     for i in 1:N
-        jp=closed ? joins[mod1(i-1,N)] : (i>1 ? joins[i-1] : nothing)
-        jn=i<=npairs ? joins[i] : nothing
-        t0s[i]=jp===nothing ? offs[i].t0 : jp.tB
-        t1s[i]=jn===nothing ? offs[i].t1 : jn.tA
+        jp=joins[mod1(i-1,N)]; jn=joins[i]
+        t0s[i]=jp.tB
+        t1s[i]=jn.tA
         t1s[i]-t0s[i]<=tol && throw(ArgumentError(
             "$caller: offset consumes an edge (self-intersecting result " *
             "not supported)"))
@@ -597,8 +639,8 @@ function _model_occ_offset_wire!(m::GeoModel,loop_tag,offset;caller)
         rec=merge(offs[i],(t0=t0s[i],t1=t1s[i]))
         push!(items,(rec,offs[i].occ,_occ_2df_eval(offs[i],t0s[i]),
             _occ_2df_eval(offs[i],t1s[i])))
-        jn=i<=npairs ? joins[i] : nothing
-        if jn!==nothing && jn.arc!==nothing && emitted[mod1(i+1,N)]
+        jn=joins[i]
+        if jn.arc!==nothing && emitted[mod1(i+1,N)]
             push!(items,(jn.arc,:circle,jn.pa,jn.pb))
         end
     end
@@ -608,7 +650,7 @@ function _model_occ_offset_wire!(m::GeoModel,loop_tag,offset;caller)
     # arising loops; report loudly.
     for a in 1:length(items), b in a+1:length(items)
         b==a+1 && continue
-        closed && a==1 && b==length(items) && continue
+        a==1 && b==length(items) && continue
         for (_,tA,tB) in _occ_off_intersections(items[a][1],items[b][1],n)
             gA=items[a][1]; gB=items[b][1]
             gA.t0+tol<tA<gA.t1-tol && gB.t0+tol<tB<gB.t1-tol &&
@@ -625,11 +667,9 @@ function _model_occ_offset_wire!(m::GeoModel,loop_tag,offset;caller)
         end
         push!(verts,pe); push!(spans,(a,length(verts)))
     end
-    if closed
-        _sqdist(verts[end],verts[1])<=(10tol)^2 || throw(ArgumentError(
-            "$caller: offset result is not closed"))
-        pop!(verts); spans[end]=(spans[end][1],1)
-    end
+    _sqdist(verts[end],verts[1])<=(10tol)^2 || throw(ArgumentError(
+        "$caller: offset result is not closed"))
+    pop!(verts); spans[end]=(spans[end][1],1)
     nv=length(verts); ne=length(items)
     kernel.maxima[3]+nv<=typemax(Int32) || throw(ArgumentError(
         "$caller: OCC vertex tag allocation exceeds Int32"))

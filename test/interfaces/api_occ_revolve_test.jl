@@ -652,3 +652,430 @@ end
         end
     end
 end
+
+@testset "Small revolve profiles keep their swept volume; a refused revolve leaves the kernel as it was" begin
+    # The zero-volume guard held the Pappus volume (a cube of the profile
+    # size) against the length tolerance 1e-7, so a (s..2s)x(0..s) rectangle
+    # revolved by 2pi was refused from s=1e-3 on. Gmsh 4.15.2: 9.42477796e-9
+    # (s=1e-3) and 9.42477796e-18 (s=1e-6), a quarter of it by pi/2; the
+    # double cone of the triangle (0,0),(s,s/2),(0,s): 1.0471975512e-9/-18.
+    function rect(o,r0,r1,h0,h1)
+        p=[o.add_point(r,0,h) for (r,h) in ((r0,h0),(r1,h0),(r1,h1),(r0,h1))]
+        return o.add_plane_surface([o.add_curve_loop(
+            [o.add_line(p[i],p[mod1(i+1,4)]) for i in 1:4])])
+    end
+    function triangle(o,s)
+        p=[o.add_point(r,0,h) for (r,h) in ((0,0),(s,s/2),(0,s))]
+        return o.add_plane_surface([o.add_curve_loop(
+            [o.add_line(p[i],p[mod1(i+1,3)]) for i in 1:3])])
+    end
+    for (s,full,quarter,double_cone) in (
+            (1e-3,9.424777960769382e-9,2.3561944901923454e-9,1.0471975511965977e-9),
+            (1e-6,9.42477796076938e-18,2.356194490192344e-18,1.0471975511965976e-18))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            o=A.model.occ
+            out=o.revolve([(2,rect(o,s,2s,0,s))],0,0,0,0,0,1,2π)
+            o.synchronize()
+            @test o.get_mass(3,out[2][2])≈full rtol=1e-12
+            @test collect(o.get_center_of_mass(3,out[2][2]))≈[0,0,s/2] atol=1e-12*s
+            A.model.add("quarter")
+            out=o.revolve([(2,rect(o,s,2s,0,s))],0,0,0,0,0,1,π/2)
+            o.synchronize()
+            @test o.get_mass(3,out[2][2])≈quarter rtol=1e-12
+            # Gmsh 4.15.2: (0.99029742368e-3, 0.99029742368e-3, 0.5e-3)*s/1e-3
+            @test collect(o.get_center_of_mass(3,out[2][2]))≈
+                [0.9902974236829045,0.9902974236829045,0.5].*s atol=1e-12*s
+            A.model.add("double cone")
+            out=o.revolve([(2,triangle(o,s))],0,0,0,0,0,1,2π)
+            o.synchronize()
+            @test o.get_mass(3,out[2][2])≈double_cone rtol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+    # The needle triangle (0,0),(w,1/2),(0,1) has its centroid at w/3: at
+    # w=1e-6 it sweeps the double cone pi*w^2/3 (Gmsh 4.15.2 measures
+    # 1.5628e-12, 49% over); at w=1.5e-7 its centroid lies within
+    # Precision::Confusion of the axis, which refuses (Gmsh: 3.01e-14 for
+    # 2.36e-14, no laterals listed).
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        for (w,expected) in ((1e-6,π*1e-12/3),(1.5e-7,nothing))
+            p=[o.add_point(r,0,h) for (r,h) in ((0,0),(w,0.5),(0,1))]
+            f=o.add_plane_surface([o.add_curve_loop(
+                [o.add_line(p[i],p[mod1(i+1,3)]) for i in 1:3])])
+            if expected===nothing
+                before=_occ_counts()
+                @test occursin("zero swept volume",_errtext(
+                    ()->o.revolve([(2,f)],0,0,0,0,0,1,2π)))
+                @test _occ_counts()==before
+            else
+                out=o.revolve([(2,f)],0,0,0,0,0,1,2π)
+                @test o.get_mass(3,out[2][2])≈expected rtol=1e-12
+            end
+        end
+    finally
+        A.finalize()
+    end
+    # A refusal while sweeping a later input (here the solid tag would
+    # pass Int32) left the explorer order recorded for an earlier full-turn
+    # line's face: the kernel had changed, and the next new line took that
+    # face's shape id, so copying it threw KeyError.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        l=o.add_line(o.add_point(2,0,0),o.add_point(2,0,1))
+        f=rect(o,1,2,0,1)
+        o.add_box(10,10,10,1,1,1;tag=typemax(Int32))
+        kernel=_kernel()
+        before=deepcopy(kernel)
+        @test occursin("exceeds Int32",
+            _errtext(()->o.revolve([(1,l),(2,f)],0,0,0,0,0,1,2π)))
+        @test kernel==before
+        q=[o.add_point(10+i,0,0) for i in 1:3]
+        e=o.add_line(q[1],q[2])
+        @test only(o.copy([(1,e)]))[1]==1
+        o.translate([(1,e)],0,0,1)
+        o.synchronize()
+        @test A.model.get_value(1,e,[0.0])≈[11.0,0.0,1.0] atol=1e-14
+    finally
+        A.finalize()
+    end
+end
+
+@testset "Profiles crossing the revolution axis refuse; profiles touching it revolve" begin
+    # The face check compared only edges with both ends off the axis, so a
+    # quad crossing it through on-axis vertices revolved to pi/4, a self-
+    # intersecting solid (Gmsh 4.15.2 also measures pi/4 but drops the volume
+    # from its list; its lens of two arcs measures 2.8e-17), and arcs that
+    # cross it as line profiles revolved too (Gmsh: "Could not revolve").
+    function poly(o,pts)
+        p=[o.add_point(q...) for q in pts]
+        return o.add_plane_surface([o.add_curve_loop(
+            [o.add_line(p[i],p[mod1(i+1,length(p))]) for i in eachindex(p)])])
+    end
+    function half_disk(o,sx)
+        c=o.add_point(0,0,0); b=o.add_point(0,0,-1); t=o.add_point(0,0,1)
+        m=o.add_point(sx,0,0)
+        return o.add_plane_surface([o.add_curve_loop([o.add_circle_arc(b,c,m),
+            o.add_circle_arc(m,c,t),o.add_line(t,b)])])
+    end
+    function quarter_disk(o)
+        c=o.add_point(0,0,0); b=o.add_point(1,0,0); t=o.add_point(0,0,1)
+        return o.add_plane_surface([o.add_curve_loop([o.add_circle_arc(b,c,t),
+            o.add_line(t,c),o.add_line(c,b)])])
+    end
+    # two arcs between (0,0,0) and (0,0,1) bulging to +x, the second one
+    # to -x (a lens) or to +x (a crescent) for c2x=0.3 or -0.6
+    function lens(o,c2x)
+        c1=o.add_point(-0.3,0,0.5); c2=o.add_point(c2x,0,0.5)
+        b=o.add_point(0,0,0); t=o.add_point(0,0,1)
+        return o.add_plane_surface([o.add_curve_loop(
+            [o.add_circle_arc(b,c1,t),o.add_circle_arc(t,c2,b)])])
+    end
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        for (label,make) in (
+                ("quad",o->poly(o,[(0,0,0),(1,0,0),(0,0,1),(-0.5,0,0.5)])),
+                ("lens",o->lens(o,0.3)))
+            f=make(o)
+            for angle in (2π,π/2)
+                before=_occ_counts()
+                @test occursin("crosses the revolution axis",
+                    _errtext(()->o.revolve([(2,f)],0,0,0,0,0,1,angle)))
+                @test _occ_counts()==before
+            end
+        end
+        for make in (o->o.add_circle_arc(o.add_point(1,0,0),o.add_point(0,0,0),
+                                         o.add_point(-0.6,0,0.8)),
+                     o->o.add_ellipse_arc(o.add_point(2,0,0),o.add_point(0,0,0),
+                                          o.add_point(2,0,0),o.add_point(-1.2,0,0.48)))
+            e=make(o)
+            before=_occ_counts()
+            @test occursin("meets the revolution axis between its ends",
+                _errtext(()->o.revolve([(1,e)],0,0,0,0,0,1,2π)))
+            @test _occ_counts()==before
+        end
+    finally
+        A.finalize()
+    end
+    # Profiles on either side that only touch the axis: Gmsh 4.15.2 volumes
+    # for the full and the quarter turn (the crescent's vertices all lie on
+    # the axis: its arcs give the side; analytic 0.0890690072650066).
+    for (make,full,quarter) in (
+            (o->lens(o,-0.6),0.08906900726500505,0.022267251816251242),
+            (o->poly(o,[(0,0,0.5),(0.5,0,0),(1,0,0.5),(0.5,0,1)]),
+             1.5707963267948968,0.3926990816987242),
+            (o->poly(o,[(0,0,0),(-1,0,0.5),(0,0,1)]),
+             1.0471975511965979,0.2617993877991494),
+            (o->half_disk(o,1),4.188790204786391,1.0471975511965979),
+            (o->half_disk(o,-1),4.188790204786391,1.0471975511965979),
+            (quarter_disk,2.0943951023931957,0.5235987755982989))
+        for (angle,expected) in ((2π,full),(π/2,quarter))
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                o=A.model.occ
+                out=o.revolve([(2,make(o))],0,0,0,0,0,1,angle)
+                o.synchronize()
+                @test o.get_mass(3,only(t for (d,t) in out if d==3))≈expected rtol=1e-12
+            finally
+                A.finalize()
+            end
+        end
+    end
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        a=o.add_circle_arc(o.add_point(1,0,0),o.add_point(0,0,0),o.add_point(0,0,1))
+        out=o.revolve([(1,a)],0,0,0,0,0,1,2π)
+        o.synchronize()
+        @test o.get_mass(2,out[2][2])≈6.283185307179588 rtol=1e-12
+    finally
+        A.finalize()
+    end
+end
+
+@testset "A line revolved with an end on the axis lists its degenerate edge" begin
+    # Gmsh 4.15.2 lists the collapsed parallel of the on-axis vertex among
+    # the laterals of a cone's line profile, in vertex order; it was listed
+    # for spline and conic profiles only. A radial line's plane face has no
+    # degenerate edge, so a disk lists its rim alone.
+    for (p0,p1,angle,expected,types) in (
+            ((0,0,1),(1,0,0),2π,[(1,1),(2,1),(1,2),(1,3)],["Line","Unknown","Circle"]),
+            ((0,0,1),(1,0,0),π/3,[(1,4),(2,1),(1,2),(1,3)],["Line","Unknown","Circle","Line"]),
+            ((1,0,0),(0,0,1),2π,[(1,1),(2,1),(1,2),(1,3)],["Line","Circle","Unknown"]),
+            ((1,0,0),(0,0,1),π/3,[(1,4),(2,1),(1,2),(1,3)],["Line","Circle","Unknown","Line"]),
+            ((0,0,2),(1,0,1),2π,[(1,1),(2,1),(1,2),(1,3)],["Line","Unknown","Circle"]),
+            ((0,0,0),(1,0,0),2π,[(1,1),(2,1),(1,2)],["Line","Circle"]),
+            ((0,0,0),(1,0,0),π/3,[(1,3),(2,1),(1,2)],["Line","Circle","Line"]),
+            ((1,0,0),(0,0,0),2π,[(1,1),(2,1),(1,2)],["Line","Circle"]),
+            ((1,0,0),(0,0,0),π/3,[(1,3),(2,1),(1,2)],["Line","Circle","Line"]))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            o=A.model.occ
+            l=o.add_line(o.add_point(p0...),o.add_point(p1...))
+            @test o.revolve([(1,l)],0,0,0,0,0,1,angle)==expected
+            o.synchronize()
+            @test [A.model.get_type(1,t) for (_,t) in A.model.get_entities(1)]==types
+        finally
+            A.finalize()
+        end
+    end
+    # A disk sharing the apex of a cone lists the cone's degenerate edge
+    # (Gmsh 4.15.2 as well), its own face having none.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        apex=o.add_point(0,0,1)
+        cone=o.add_line(apex,o.add_point(1,0,0)); disk=o.add_line(apex,o.add_point(2,0,1))
+        @test o.revolve([(1,cone),(1,disk)],0,0,0,0,0,1,2π)==
+            [(1,1),(2,1),(1,3),(1,4),(1,2),(2,2),(1,3),(1,5)]
+        o.synchronize()
+        @test [A.model.get_type(1,t) for (_,t) in A.model.get_entities(1)]==
+            ["Line","Line","Unknown","Circle","Circle"]
+    finally
+        A.finalize()
+    end
+end
+
+@testset "Revolved faces take Gmsh's normals and mesh orientation" begin
+    # OpenCASCADE gives the face a profile edge sweeps the natural normal
+    # dtheta x dE of the edge as stored, and Gmsh binds the faces of a
+    # revolved solid outward, through the solid. Full-turn annulus and disk
+    # faces always faced +n (the plane fit's conic flip undid the requested
+    # side): the radial line r 1->4 swept an annulus facing +z (Gmsh -z), a
+    # rectangle on the axis a bottom disk facing +z used with sign -2 and
+    # meshed inward (Gmsh -z, +2, summed (u x v)_z -24.9). Expected normals at
+    # the parameter middle, and signs, are Gmsh 4.15.2's; a canonical
+    # cylinder or cone record keeps its normal away from the axis, so where
+    # OpenCASCADE's points inward (edge stored descending) the face is bound
+    # reversed and only its sign in the solid differs (not checked).
+    mid(f)=(b=A.model.get_parametrization_bounds(2,f); (b[1].+b[2])./2)
+    function meshsum(f)
+        _,_,enodes=A.mesh.get_elements(2,f)
+        s=[0.0,0.0,0.0]
+        nodes=first(enodes)
+        for k in 1:3:length(nodes)
+            P=[A.mesh.get_node(Int(t))[1] for t in nodes[k:k+2]]
+            u=P[2].-P[1]; v=P[3].-P[1]
+            s.+=[u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],u[1]*v[2]-u[2]*v[1]]
+        end
+        return s
+    end
+    line(p0,p1)=o->(1,o.add_line(o.add_point(p0...),o.add_point(p1...)))
+    function poly(pts)
+        return o->begin
+            p=[o.add_point(q...) for q in pts]
+            (2,o.add_plane_surface([o.add_curve_loop(
+                [o.add_line(p[i],p[mod1(i+1,length(p))]) for i in eachindex(p)])]))
+        end
+    end
+    function quarter_disk(cw)
+        return o->begin
+            c=o.add_point(0,0,0); b=o.add_point(1,0,0); t=o.add_point(0,0,1)
+            (2,o.add_plane_surface([o.add_curve_loop(cw ?
+                [o.add_line(b,c),o.add_line(c,t),o.add_circle_arc(t,c,b)] :
+                [o.add_circle_arc(b,c,t),o.add_line(t,c),o.add_line(c,b)])]))
+        end
+    end
+    function arc_ring_cw(o)
+        c=o.add_point(2,0,0); b=o.add_point(3,0,0); t=o.add_point(2,0,1)
+        return (2,o.add_plane_surface([o.add_curve_loop(
+            [o.add_line(b,c),o.add_line(c,t),o.add_circle_arc(t,c,b)])]))
+    end
+    s=sqrt(0.5); c=0.5; h=sqrt(0.5)
+    # (profile, angle, [(face, normal, sign or nothing)], [(face, mesh direction)])
+    cases=(
+        (line((1,0,0),(4,0,0)),2π,[(1,(0,0,-1),nothing)],[(1,(0,0,-1))]),
+        (line((1,0,0),(4,0,0)),π/2,[(1,(0,0,-1),nothing)],[(1,(0,0,-1))]),
+        (line((4,0,0),(1,0,0)),2π,[(1,(0,0,1),nothing)],[]),
+        (line((0,0,0),(1,0,0)),2π,[(1,(0,0,-1),nothing)],[(1,(0,0,-1))]),
+        (line((2,0,0),(2,0,3)),2π,[(1,(-1,0,0),nothing)],[]),
+        (line((2,0,3),(2,0,0)),2π,[(1,(1,0,0),nothing)],[]),
+        (line((2,0,3),(2,0,0)),π/2,[(1,(-s,-s,0),nothing)],[(1,(-s,-s,0))]),
+        (line((3,0,2),(1,0,0)),2π,[(1,(s,0,s),nothing)],[]),
+        (line((0,0,1),(1,0,0)),π/2,[(1,(-c,-c,-h),nothing)],[]),
+        (poly([(0,0,0),(2,0,0),(2,0,5),(0,0,5)]),2π,
+         [(2,(0,0,-1),1),(3,(-1,0,0),1),(4,(0,0,1),1)],[(2,(0,0,-1)),(4,(0,0,1))]),
+        (poly([(0,0,0),(2,0,0),(2,0,5),(0,0,5)]),π/2,
+         [(2,(0,0,-1),1),(3,(s,s,0),1),(4,(0,0,1),1),(5,(-1,0,0),-1)],[(5,(-1,0,0))]),
+        (poly([(0,0,0),(0,0,5),(2,0,5),(2,0,0)]),2π,
+         [(2,(0,0,1),-1),(3,(-1,0,0),nothing),(4,(0,0,-1),-1)],[(2,(0,0,1)),(4,(0,0,-1))]),
+        (poly([(1,0,0),(2,0,0),(2,0,1),(1,0,1)]),2π,
+         [(2,(0,0,-1),1),(3,(-1,0,0),1),(4,(0,0,1),1),(5,(1,0,0),nothing)],[]),
+        (poly([(1,0,0),(1,0,1),(2,0,1),(2,0,0)]),π/2,
+         [(2,(-s,-s,0),-1),(3,(0,0,1),-1),(4,(s,s,0),nothing),(5,(0,0,-1),-1),
+          (6,(-1,0,0),1)],[(2,(-s,-s,0)),(6,(-1,0,0))]),
+        (quarter_disk(false),π/2,[(2,(c,c,h),1),(3,(0,0,-1),1),(4,(-1,0,0),-1)],[]),
+        (quarter_disk(true),2π,[(2,(0,0,-1),-1),(3,(-h,0,h),-1)],[(2,(0,0,-1))]),
+        (arc_ring_cw,π/2,[(2,(0,0,-1),-1),(3,(-s,-s,0),-1),(4,(c,c,h),-1),
+                          (5,(-1,0,0),1)],[(4,(c,c,h))]))
+    for (make,angle,normals,meshes) in cases
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            o=A.model.occ
+            out=o.revolve([make(o)],0,0,0,0,0,1,angle)
+            o.synchronize()
+            volumes=[t for (d,t) in out if d==3]
+            signs=Dict{Int,Int}()
+            for v in volumes, (_,t) in A.model.get_boundary([(3,v)],false,true)
+                signs[abs(t)]=sign(t)
+            end
+            for (f,normal,sgn) in normals
+                @test A.model.get_normal(f,mid(f))≈collect(Float64.(normal)) atol=1e-12
+                sgn===nothing || @test signs[f]==sgn
+            end
+            for v in volumes
+                @test o.get_mass(3,v)>0
+            end
+            if !isempty(meshes)
+                A.option("Mesh.MeshSizeMax",0.5)
+                A.mesh.generate(2)
+                for (f,direction) in meshes
+                    total=meshsum(f)
+                    @test total'*collect(Float64.(direction))>0.9*sqrt(total'*total)
+                end
+            end
+        finally
+            A.finalize()
+        end
+    end
+end
+
+@testset "Revolved and extruded conics report Gmsh's surface types" begin
+    # OpenCASCADE canonizes the face a circle sweeps: a circle coplanar with
+    # the axis revolves to a Sphere (centre on the axis line within
+    # Precision::Confusion) or a Torus (centre farther from it than the
+    # radius), else a Surface of Revolution, as an ellipse always does;
+    # addDisk bounds its disk by an ellipse. Gmsh 4.15.2 types; Tessella
+    # reported Surface of Revolution for every arc and Torus for addDisk.
+    types(dim)=[A.model.get_type(dim,t) for (_,t) in A.model.get_entities(dim)]
+    arc(o,a,c,b)=o.add_circle_arc(o.add_point(a...),o.add_point(c...),o.add_point(b...))
+    for (a,c,b,expected) in (((1,0,0),(0,0,0),(0,0,1),"Sphere"),
+                             ((1,0,5),(0,0,5),(0,0,6),"Sphere"),
+                             ((0.6,0,5.8),(0,0,5),(1,0,5),"Sphere"),
+                             ((1+5e-8,0,0),(5e-8,0,0),(5e-8,0,1),"Sphere"),
+                             ((1+2e-7,0,0),(2e-7,0,0),(2e-7,0,1),"Surface of Revolution"),
+                             ((3,0,0),(2,0,0),(2,0,1),"Torus"),
+                             ((2+1e-9,0,0),(1+1e-9,0,0),(1+1e-9,0,1),"Torus"),
+                             ((2,0,0),(1,0,0),(1,0,1),"Surface of Revolution"),
+                             ((1.5,0,0),(0.5,0,0),(0.5,0,1),"Surface of Revolution"),
+                             ((3,1,0),(2,1,0),(2,1,1),"Surface of Revolution"))
+        # (an end 5e-8 off the axis is on it for the sweep; its rotated copy
+        # misses the unmoved vertex by more than the 1e-9 endpoint check, so
+        # that arc is revolved fully only)
+        for angle in (c[1]==5e-8 ? (2π,) : (2π,π/3))
+            A.initialize()
+            try
+                A.option("General.Terminal",0)
+                o=A.model.occ
+                o.revolve([(1,arc(o,a,c,b))],0,0,0,0,0,1,angle)
+                o.synchronize()
+                @test types(2)==[expected]
+            finally
+                A.finalize()
+            end
+        end
+    end
+    for (make,surfaces,curves) in (
+            (o->o.revolve([(1,o.add_ellipse_arc(o.add_point(3,0,0),o.add_point(2,0,0),
+                o.add_point(3,0,0),o.add_point(2,0,0.5)))],0,0,0,0,0,1,2π),
+             ["Surface of Revolution"],["Ellipse","Circle","Circle"]),
+            (o->o.revolve([(2,o.add_disk(5,0,0,1,1;zAxis=[0,1,0]))],0,0,0,0,0,1,2π),
+             ["Plane","Surface of Revolution"],["Ellipse","Circle"]),
+            (o->o.revolve([(2,o.add_disk(5,0,0,1,1;zAxis=[0,1,0]))],0,0,0,0,0,1,π/2),
+             ["Plane","Surface of Revolution","Plane"],["Ellipse","Circle","Ellipse"]),
+            (o->o.revolve([(2,o.add_plane_surface([o.add_curve_loop(
+                [o.add_circle(5,0,0,1;zAxis=[0,1,0])])]))],0,0,0,0,0,1,2π),
+             ["Plane","Torus"],["Circle","Circle"]),
+            (o->begin
+                 c=o.add_point(0,0,0); b=o.add_point(0,0,-1); t=o.add_point(0,0,1)
+                 m=o.add_point(1,0,0)
+                 o.revolve([(2,o.add_plane_surface([o.add_curve_loop([o.add_circle_arc(b,c,m),
+                     o.add_circle_arc(m,c,t),o.add_line(t,b)])]))],0,0,0,0,0,1,2π)
+             end,["Plane","Sphere","Sphere"],nothing),
+            (o->begin
+                 c=o.add_point(2,0,0); b=o.add_point(3,0,0); t=o.add_point(2,0,1)
+                 o.revolve([(2,o.add_plane_surface([o.add_curve_loop([o.add_circle_arc(b,c,t),
+                     o.add_line(t,c),o.add_line(c,b)])]))],0,0,0,0,0,1,2π)
+             end,["Plane","Torus","Cylinder","Plane"],nothing),
+            (o->o.extrude([(2,o.add_rectangle(0,0,0,3,2;roundedRadius=0.5))],0,0,1),
+             ["Plane","Plane","Cylinder","Plane","Cylinder","Plane","Cylinder","Plane",
+              "Cylinder","Plane"],nothing),
+            (o->o.extrude([(2,o.add_rectangle(0,0,0,3,2;roundedRadius=0.5))],1,0,1),
+             ["Plane","Plane","Unknown","Plane","Unknown","Plane","Unknown","Plane",
+              "Unknown","Plane"],nothing),
+            (o->o.extrude([(2,o.add_disk(0,0,0,2,2))],0,0,1),
+             ["Plane","Unknown","Plane"],["Ellipse","Line","Ellipse"]),
+            (o->o.extrude([(2,o.add_disk(0,0,0,2,2))],1,0,1),
+             ["Plane","Unknown","Plane"],["Ellipse","Line","Ellipse"]),
+            (o->o.extrude([(2,o.add_plane_surface([o.add_curve_loop(
+                [o.add_circle(0,0,0,2)])]))],0,0,1),
+             ["Plane","Cylinder","Plane"],["Circle","Line","Circle"]),
+            (o->o.extrude([(2,o.add_disk(0,0,0,2,1))],0,0,1),
+             ["Plane","Unknown","Plane"],["Ellipse","Line","Ellipse"]))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            o=A.model.occ
+            make(o)
+            o.synchronize()
+            @test types(2)==surfaces
+            curves===nothing || @test types(1)==curves
+        finally
+            A.finalize()
+        end
+    end
+end

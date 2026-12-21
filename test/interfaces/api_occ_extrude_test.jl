@@ -75,12 +75,12 @@ end
     @test collect(la.geometry.geometry.dir)≈collect((0.0,0.0,1.0))
     lb=kernel.shapes[kernel.bindings[1,lb_tag]]
     @test collect(lb.geometry.geometry.origin)≈collect((2.0,0.0,0.0))
-    # The swept face is a plane through the four corners whose axis
-    # points to the exterior of the profile direction (here +y or -y
-    # depending on traversal: the quad a→b→b'→a'→a yields -y).
+    # The swept face is a plane through the four corners facing d×dE, as
+    # OpenCASCADE's (Gmsh 4.15.2: +y for this +x line swept by +z; its wire
+    # a→a'→b'→b→a, the line used reversed).
     fs=kernel.shapes[kernel.bindings[2,face_tag]]
     @test fs.geometry.kind===:plane
-    @test collect(fs.geometry.geometry.axis)≈collect((0.0,-1.0,0.0))
+    @test collect(fs.geometry.geometry.axis)≈collect((0.0,1.0,0.0))
     @test occ.get_mass(2,face_tag)≈8.0
     @test collect(occ.get_center_of_mass(2,face_tag))≈collect((1.0,0.0,2.0))
 end
@@ -417,5 +417,143 @@ end
         @test occ.get_mass(3,out[2][2])≈3π/4 rtol=1e-13
     finally
         A.finalize()
+    end
+end
+
+@testset "A swept line's face takes Gmsh's normal, wire and mesh orientation" begin
+    # OpenCASCADE's face of a line swept by d faces d×dE of the line as
+    # stored, with the wire [lateral at a, top, lateral at b reversed, the
+    # line reversed]; the face faced dE×d. Gmsh 4.15.2 normals and oriented
+    # boundaries.
+    for (p0,p1,d,normal) in (((0,0,0),(2,0,0),(0,0,4),(0,1,0)),
+                             ((2,0,0),(0,0,0),(0,0,4),(0,-1,0)),
+                             ((0,0,0),(2,0,0),(0,0,-4),(0,-1,0)))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            out=occ.extrude([(1,occ.add_line(occ.add_point(p0...),occ.add_point(p1...)))],d...)
+            occ.synchronize()
+            face=out[2][2]
+            lo,hi=A.model.get_parametrization_bounds(2,face)
+            @test A.model.get_normal(face,(lo.+hi)./2)≈collect(Float64.(normal)) atol=1e-15
+            @test [t for (_,t) in A.model.get_boundary([(2,face)],false,true)]==[2,4,-3,-1]
+            A.mesh.generate(2)
+            _,_,enodes=A.mesh.get_elements(2,face)
+            total=[0.0,0.0,0.0]
+            for k in 1:3:length(first(enodes))
+                P=[A.mesh.get_node(Int(t))[1] for t in first(enodes)[k:k+2]]
+                u=P[2].-P[1]; v=P[3].-P[1]
+                total.+=[u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],u[1]*v[2]-u[2]*v[1]]
+            end
+            @test total≈16.0.*collect(Float64.(normal)) atol=1e-9   # Gmsh: 16 = 2·area
+        finally
+            A.finalize()
+        end
+    end
+end
+
+@testset "A face whose hole wire winds against its outer wire extrudes its true volume" begin
+    # occ.cut leaves the hole wire wound against the outer one, as OpenCASCADE
+    # orients holes; the prism took every hole wire to wind like the outer
+    # one (as add_plane_surface stores them) and turned the hole walls into
+    # the material: a 4x4 square less a 2x2 hole swept by 1 measured 17.33
+    # with its centroid at y=2.077. Gmsh 4.15.2 volumes and centroids.
+    for (tool,dz,volume,centroid) in (
+            (o->o.add_rectangle(1,1,0,2,2),1,12.0,[2.0,2.0,0.5]),
+            (o->o.add_rectangle(1,1,0,2,2),-1,12.0,[2.0,2.0,-0.5]),
+            (o->o.add_disk(2,2,0,1,1),1,16-π,[2.0,2.0,0.5]),
+            (o->o.add_disk(2,2,0,1,1),-1,16-π,[2.0,2.0,-0.5]),
+            (o->o.add_rectangle(0.5,1,0,1,2),1,14.0,[30/14,2.0,0.5]))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            res,_=occ.cut([(2,occ.add_rectangle(0,0,0,4,4))],[(2,tool(occ))])
+            out=occ.extrude([(2,only(res)[2])],0,0,dz)
+            occ.synchronize()
+            @test occ.get_mass(3,out[2][2])≈volume rtol=1e-12
+            @test collect(occ.get_center_of_mass(3,out[2][2]))≈centroid atol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+end
+
+@testset "Swept shapes are numbered in OpenCASCADE's explorer order" begin
+    # A sweep allocated the tags of a profile's laterals in its stored wire
+    # order and recorded no explorer order for the new shapes, so sweeping a
+    # box face (which explores its edges against its wire) put Surface 8 of
+    # extrude([(2,1)],-1,0,0) at z=0 (Gmsh z=1), a revolve of it reserved
+    # degenerate-edge tags for the edge on the axis (Curves 13 and 14 never
+    # bound), and copy, fillet and chamfer of an extruded solid numbered its
+    # shapes differently. Every entity's centre (points: coordinates) by tag,
+    # as Gmsh 4.15.2 numbers them (rounded to 1e-3 there).
+    centres(s)=[(Base.parse(Int,split(t,'@')[1]),
+                 Base.parse.(Float64,split(split(t,'@')[2],',')))
+              for t in split(s)]
+    cases=(
+        (o->(o.add_box(0,0,0,1,1,1); o.extrude([(2,1)],-1,0,0)),
+         [(2,11),(3,2),(2,7),(2,8),(2,9),(2,10)],
+         ("1@0,0,1 2@0,0,0 3@0,1,1 4@0,1,0 5@1,0,1 6@1,0,0 7@1,1,1 8@1,1,0 9@-1,0,1 10@-1,0,0 11@-1,1,1 12@-1,1,0",
+          "1@0,0,0.5 2@0,0.5,1 3@0,1,0.5 4@0,0.5,0 5@1,0,0.5 6@1,0.5,1 7@1,1,0.5 8@1,0.5,0 9@0.5,0,0 10@0.5,0,1 11@0.5,1,0 12@0.5,1,1 13@-0.5,0,1 14@-0.5,0,0 15@-1,0,0.5 16@-0.5,1,1 17@-1,0.5,1 18@-0.5,1,0 19@-1,1,0.5 20@-1,0.5,0",
+          "1@0,0.5,0.5 2@1,0.5,0.5 3@0.5,0,0.5 4@0.5,1,0.5 5@0.5,0.5,0 6@0.5,0.5,1 7@-0.5,0,0.5 8@-0.5,0.5,1 9@-0.5,1,0.5 10@-0.5,0.5,0 11@-1,0.5,0.5",
+          "1@0.5,0.5,0.5 2@-0.5,0.5,0.5")),
+        (o->(o.add_box(0,0,0,1,1,1); o.revolve([(2,1)],0,0,0,0,0,1,π/2)),
+         [(2,10),(3,2),(2,7),(2,8),(2,9)],
+         ("1@0,0,1 2@0,0,0 3@0,1,1 4@0,1,0 5@1,0,1 6@1,0,0 7@1,1,1 8@1,1,0 9@-1,0,1 10@-1,0,0",
+          "1@0,0,0.5 2@0,0.5,1 3@0,1,0.5 4@0,0.5,0 5@1,0,0.5 6@1,0.5,1 7@1,1,0.5 8@1,0.5,0 9@0.5,0,0 10@0.5,0,1 11@0.5,1,0 12@0.5,1,1 13@-0.637,0.637,1 14@-0.5,0,1 15@-0.637,0.637,0 16@-1,0,0.5 17@-0.5,0,0",
+          "1@0,0.5,0.5 2@1,0.5,0.5 3@0.5,0,0.5 4@0.5,1,0.5 5@0.5,0.5,0 6@0.5,0.5,1 7@-0.424,0.424,1 8@-0.637,0.637,0.5 9@-0.424,0.424,0 10@-0.5,0,0.5",
+          "1@0.5,0.5,0.5 2@-0.424,0.424,0.5")),
+        (o->(o.extrude([(2,o.add_rectangle(0,0,0,3,2))],0,0,1); o.copy([(3,1)])),
+         [(3,2)],
+         ("1@0,0,0 2@3,0,0 3@3,2,0 4@0,2,0 5@0,0,1 6@3,0,1 7@3,2,1 8@0,2,1 9@0,0,0 10@0,0,1 11@3,0,0 12@3,0,1 13@3,2,0 14@3,2,1 15@0,2,0 16@0,2,1",
+          "1@1.5,0,0 2@3,1,0 3@1.5,2,0 4@0,1,0 5@0,0,0.5 6@3,0,0.5 7@1.5,0,1 8@3,2,0.5 9@3,1,1 10@0,2,0.5 11@1.5,2,1 12@0,1,1 13@0,0,0.5 14@3,0,0.5 15@1.5,0,0 16@1.5,0,1 17@3,2,0.5 18@3,1,0 19@3,1,1 20@0,2,0.5 21@1.5,2,0 22@1.5,2,1 23@0,1,0 24@0,1,1",
+          "1@1.5,1,0 2@1.5,0,0.5 3@3,1,0.5 4@1.5,2,0.5 5@0,1,0.5 6@1.5,1,1 7@1.5,0,0.5 8@3,1,0.5 9@1.5,2,0.5 10@0,1,0.5 11@1.5,1,0 12@1.5,1,1",
+          "1@1.5,1,0.5 2@1.5,1,0.5")),
+        (o->(o.extrude([(2,o.add_rectangle(0,0,0,1,1))],0,0,1); o.fillet([1],[2],[0.2])),
+         [(3,1)],
+         ("1@1,0,0.2 2@1,0,1 3@0.8,0,0 4@0,0,1 5@0,0,0 6@1,1,0.2 7@1,1,1 8@0.8,1,0 9@0,1,1 10@0,1,0",
+          "1@1,0,0.6 2@0.927,0,0.073 3@0.5,0,1 4@0.4,0,0 5@0,0,0.5 6@1,0.5,0.2 7@1,0.5,1 8@1,1,0.6 9@0.8,0.5,0 10@0.927,1,0.073 11@0.5,1,1 12@0,0.5,1 13@0,0.5,0 14@0.4,1,0 15@0,1,0.5",
+          "1@0.496,0,0.504 2@1,0.5,0.6 3@0.927,0.5,0.073 4@0.5,0.5,1 5@0.4,0.5,0 6@0,0.5,0.5 7@0.496,1,0.504",
+          "1@0.496,0.5,0.504")),
+        (o->(o.extrude([(2,o.add_rectangle(0,0,0,3,2))],0,0,1); o.chamfer([1],[2],[3],[0.2])),
+         [(3,1)],
+         ("1@3,0,0.2 2@3,0,1 3@2.8,0,0 4@0,0,1 5@0,0,0 6@3,2,0.2 7@3,2,1 8@2.8,2,0 9@0,2,1 10@0,2,0",
+          "1@3,0,0.6 2@2.9,0,0.1 3@1.5,0,1 4@1.4,0,0 5@0,0,0.5 6@3,1,0.2 7@3,1,1 8@3,2,0.6 9@2.8,1,0 10@2.9,2,0.1 11@1.5,2,1 12@0,1,1 13@0,1,0 14@1.4,2,0 15@0,2,0.5",
+          "1@1.49,0,0.503 2@3,1,0.6 3@2.9,1,0.1 4@1.5,1,1 5@1.4,1,0 6@0,1,0.5 7@1.49,2,0.503",
+          "1@1.49,1,0.503")),
+        (o->(o.extrude([(2,o.add_disk(0,0,0,1,1))],0,0,1); o.copy([(3,1)])),
+         [(3,2)],
+         ("1@1,0,0 2@1,0,1 3@1,0,0 4@1,0,1",
+          "1@0,0,0 2@1,0,0.5 3@0,0,1 4@1,0,0.5 5@0,0,0 6@0,0,1",
+          "1@0,0,0 2@0,0,0.5 3@0,0,1 4@0,0,0.5 5@0,0,0 6@0,0,1",
+          "1@0,0,0.5 2@0,0,0.5")),
+        (o->(o.extrude([(1,o.add_line(o.add_point(0,0,0),o.add_point(2,0,0)))],0,0,1); o.copy([(2,1)])),
+         [(2,2)],
+         ("1@0,0,0 2@2,0,0 3@0,0,1 4@2,0,1 5@0,0,0 6@0,0,1 7@2,0,0 8@2,0,1",
+          "1@1,0,0 2@0,0,0.5 3@2,0,0.5 4@1,0,1 5@0,0,0.5 6@2,0,0.5 7@1,0,0 8@1,0,1",
+          "1@1,0,0.5 2@1,0,0.5",
+          "")),
+    )
+    for (make,expected_out,dims) in cases
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            o=A.model.occ
+            @test make(o)==expected_out
+            o.synchronize()
+            for (d,s) in zip(0:3,dims)
+                expected=centres(s)
+                @test [t for (_,t) in A.model.get_entities(d)]==first.(expected)
+                for (t,c) in expected
+                    x=d==0 ? A.model.get_value(0,t,Float64[]) :
+                        collect(o.get_center_of_mass(d,t))
+                    @test x≈c atol=2e-3
+                end
+            end
+        finally
+            A.finalize()
+        end
     end
 end

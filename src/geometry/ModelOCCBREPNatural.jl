@@ -97,17 +97,20 @@ function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
             normal=_occ_cross(du,dv)
             weight=weights[i]*weights[j]*hu*hv
             wa=weight*_occ_modulus(normal);rn=weight*_dot3(p,normal)
+            # p·n rounds relative to |p||n|, not to its own value: a face
+            # in a plane through the origin has p·n = 0 up to that noise.
+            rm=wa*_occ_modulus(p)
             area+=wa;volume+=rn/3
             first=_occ3_add(first,_occ3_scale(p,wa))
             div_first=_occ3_add(div_first,_occ3_scale(p,rn))
-            absolute_volume+=abs(rn/3)
+            absolute_volume+=rm/3
             absolute_first=_occ3_add(absolute_first,abs.(_occ3_scale(p,wa)))
-            absolute_div_first=_occ3_add(absolute_div_first,abs.(_occ3_scale(p,rn)))
+            absolute_div_first=_occ3_add(absolute_div_first,abs.(_occ3_scale(p,rm)))
             for a in 1:3,b in 1:3
                 surface_term=wa*p[a]*p[b];volume_term=rn*p[a]*p[b]/5
                 second[a,b]+=surface_term;div_second[a,b]+=volume_term
                 absolute_second[a,b]+=abs(surface_term)
-                absolute_div_second[a,b]+=abs(volume_term)
+                absolute_div_second[a,b]+=abs(rm*p[a]*p[b]/5)
             end
         end
     end
@@ -128,13 +131,13 @@ function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
                 weight=weights[i]*weights[j]*hu*hv
                 normal=_occ_cross(du,dv)
                 d=_occ3_sub(p,c);wa=weight*_occ_modulus(normal)
-                rn=weight*_dot3(d,normal)
+                rn=weight*_dot3(d,normal);rm=wa*_occ_modulus(d)
                 for a in 1:3,b in 1:3
                     surface_term=wa*d[a]*d[b];volume_term=rn*d[a]*d[b]/5
                     centered_second[a,b]+=surface_term
                     centered_div_second[a,b]+=volume_term
                     absolute_centered_second[a,b]+=abs(surface_term)
-                    absolute_centered_div_second[a,b]+=abs(volume_term)
+                    absolute_centered_div_second[a,b]+=abs(rm*d[a]*d[b]/5)
                 end
             end
         end
@@ -164,8 +167,10 @@ function _occ_natural_integrals_converged(previous,current,fields)
             isfinite(x) && isfinite(y) || return false
             isfinite(ba) && isfinite(bb) || return false
             # Absolute quadrature contributions supply a component's own
-            # cancellation scale. A diameter power can overflow or swamp the
-            # finite volume of a long, thin solid.
+            # cancellation scale (for the p·n terms the |p||n| magnitude
+            # their rounding follows, so an identically zero volume
+            # integrand converges). A diameter power can overflow or swamp
+            # the finite volume of a long, thin solid.
             tolerance=1e-12*max(ba,bb)+1e-11*max(abs(x),abs(y))
             abs(x-y)<=tolerance || return false
         end
@@ -218,9 +223,139 @@ function _occ_natural_surface_integrals(g;centered=false,center=nothing,fields=n
     throw(ArgumentError("OCC natural face: quadrature did not converge"))
 end
 
+# The Bézier pieces of NURBS curves sharing one knot vector over [a,b] ⊆
+# their domain: every knot inside and both ends at multiplicity p (Boehm
+# insertion keeps the locus), each piece's poles as an index range.
+function _occ_bezier_segments(curves,p,a,b)
+    targets=unique!(Float64[a;[k for k in curves[1].knots if a<k<b];b])
+    for u in targets,_ in count(==(u),curves[1].knots)+1:p
+        curves=[_loft_nc_insert(c,u) for c in curves]
+    end
+    U=curves[1].knots
+    ranges=[(findlast(==(targets[i]),U)-p):(findfirst(==(targets[i+1]),U)-1)
+            for i in 1:length(targets)-1]
+    return curves,ranges
+end
+
+# A tensor patch over the parameter box [lo,hi] as homogeneous Bézier nets.
+function _occ_tensor_bezier_pieces(s::NURBS.NURBSSurface,lo,hi)
+    nv=size(s.controls,2)
+    rows=[NURBS.NURBSCurve(s.degree_u,s.knots_u,s.controls[:,j],s.weights[:,j])
+          for j in 1:nv]
+    rows,uranges=_occ_bezier_segments(rows,s.degree_u,lo[1],hi[1])
+    cols=[NURBS.NURBSCurve(s.degree_v,s.knots_v,
+              [rows[j].controls[i] for j in 1:nv],[rows[j].weights[i] for j in 1:nv])
+          for i in eachindex(rows[1].controls)]
+    cols,vranges=_occ_bezier_segments(cols,s.degree_v,lo[2],hi[2])
+    pieces=Matrix{NTuple{4,Float64}}[]
+    for ur in uranges,vr in vranges
+        push!(pieces,[(cols[i].weights[j]*cols[i].controls[j][1],
+                       cols[i].weights[j]*cols[i].controls[j][2],
+                       cols[i].weights[j]*cols[i].controls[j][3],
+                       cols[i].weights[j]) for i in ur,j in vr])
+    end
+    return pieces
+end
+
+# de Casteljau halves of a homogeneous Bézier net across direction `dim`
+# (1: u, 2: v), written into `left` and `right`; `work` holds one row.
+function _occ_bezier_halves!(left,right,P,dim,work)
+    n=size(P,dim)
+    for line in axes(P,3-dim)
+        for i in 1:n
+            work[i]=dim==1 ? P[i,line] : P[line,i]
+        end
+        for level in 0:n-1
+            if level>0
+                for i in 1:n-level
+                    a=work[i];b=work[i+1]
+                    work[i]=((a[1]+b[1])/2,(a[2]+b[2])/2,(a[3]+b[3])/2,
+                             (a[4]+b[4])/2)
+                end
+            end
+            if dim==1
+                left[level+1,line]=work[1];right[n-level,line]=work[n-level]
+            else
+                left[line,level+1]=work[1];right[line,n-level]=work[n-level]
+            end
+        end
+    end
+    return left,right
+end
+
+_occ_bezier_coordinate(q,k,s)=s*q[k]/q[4]
+
+# The largest change of coordinate k between neighbouring poles across `dim`.
+function _occ_bezier_spread(P,k,dim)
+    spread=0.0
+    for line in axes(P,3-dim),i in 1:size(P,dim)-1
+        a=dim==1 ? P[i,line] : P[line,i];b=dim==1 ? P[i+1,line] : P[line,i+1]
+        spread=max(spread,abs(a[k]/a[4]-b[k]/b[4]))
+    end
+    return spread
+end
+
+function _occ_bezier_enqueue!(queue,P,k,s)
+    bound=maximum(q->_occ_bezier_coordinate(q,k,s),P)
+    insert!(queue,searchsortedfirst(queue,(bound,P);by=first),(bound,P))
+    return maximum(q->_occ_bezier_coordinate(q,k,s),
+                   (P[1,1],P[end,1],P[1,end],P[end,end]))
+end
+
+# A certified box of a rational tensor patch over the parameter box
+# [lo,hi]. Each coordinate extreme lies between the hull of a Bézier
+# piece's poles (a bound, the weights being positive) and its corner poles
+# (points on the surface). The piece holding the leading bound is halved
+# across the direction in which that coordinate varies more, until the
+# two agree within `tol` or `splits` halvings are spent; the remaining
+# hulls still bound the patch.
+function _occ_tensor_certified_bbox(surface::NURBS.NURBSSurface,lo,hi,tol;
+                                    splits::Int=512)
+    pieces=_occ_tensor_bezier_pieces(surface,lo,hi)
+    all(piece->all(q->q[4]>0,piece),pieces) ||
+        return _model_occ_box_points(surface.controls)
+    work=Vector{NTuple{4,Float64}}(undef,maximum(P->maximum(size(P)),pieces))
+    queue=Tuple{Float64,Matrix{NTuple{4,Float64}}}[]
+    box=zeros(6)
+    for k in 1:3,s in (1.0,-1.0)
+        empty!(queue)
+        best=-Inf
+        for P in pieces
+            best=max(best,_occ_bezier_enqueue!(queue,P,k,s))
+        end
+        for _ in 1:splits
+            last(queue)[1]-best<=tol && break
+            _,P=pop!(queue)
+            dim=_occ_bezier_spread(P,k,1)>=_occ_bezier_spread(P,k,2) ? 1 : 2
+            L,R=_occ_bezier_halves!(similar(P),similar(P),P,dim,work)
+            best=max(best,_occ_bezier_enqueue!(queue,L,k,s),
+                     _occ_bezier_enqueue!(queue,R,k,s))
+        end
+        bound=last(queue)[1]
+        s>0 ? (box[3+k]=bound) : (box[k]=-bound)
+    end
+    return Tuple(box)
+end
+
 function _occ_natural_surface_bbox(g)
     if _model_nurbs_surface(g)
-        return _model_occ_controls_box(g.patch.surface.controls)
+        # An OCC analytic or swept surface carried as a tensor (its chart
+        # `reparam`: a natural revolution, a conic extrusion) is boxed by its
+        # true extent, as OpenCASCADE boxes those surface types; a genuine
+        # B-spline patch keeps its pole hull (OCC's BndLib box). The hull of
+        # brep_native_natural_revolution.brep reached x=2.5 (Gmsh 1.25).
+        reparam=get(g,:reparam,nothing)
+        reparam===nothing && return _model_occ_controls_box(g.patch.surface.controls)
+        lo,hi=g.natural_bounds
+        dlo,dhi=_model_nurbs_patch_bounds(g)
+        chart(mapping,t,axis)=clamp(mapping===nothing ? t :
+            first(_occ_conic_reparam(mapping,t)),dlo[axis],dhi[axis])
+        plo=(chart(reparam.u,lo[1],1),chart(reparam.v,lo[2],2))
+        phi=(chart(reparam.u,hi[1],1),chart(reparam.v,hi[2],2))
+        hull=_model_occ_box_points(g.patch.surface.controls)
+        tol=1e-9*max(1.0,hull[4]-hull[1],hull[5]-hull[2],hull[6]-hull[3])
+        return _model_occ_pad_box(_occ_tensor_certified_bbox(
+            g.patch.surface,plo,phi,tol))
     elseif g.occ===:sphere
         return (g.center[1]-g.radius,g.center[2]-g.radius,g.center[3]-g.radius,
                 g.center[1]+g.radius,g.center[2]+g.radius,g.center[3]+g.radius)

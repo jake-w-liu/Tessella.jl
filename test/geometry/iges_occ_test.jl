@@ -106,25 +106,42 @@ end
     @test bb[4]≈500.0 atol=1e-9
     @test bb[2]≈-2500.0 atol=1e-9
     @test bb[5]≈2500.0 atol=1e-9
-    # 122 arc generatrix → quarter-cylinder tensor extrusion.
+    # 122 quarter-arc directrix swept from its start (1,3,0) to L=(0,0,2):
+    # Gmsh 4.15.2 box [-1000,0,0,1000,4000,2000], area 5133272.390934
+    # (the integral of sqrt(4+(3sin t+cos t)^2) over [0,pi/2], in mm^2).
     bb=model_bounding_box(m,2,2)
-    @test bb[2]≈3000.0 atol=1e-6
-    @test bb[6]≈2000.0 atol=1e-6
-    # 122 line generatrix → swept strip face.
+    @test collect(bb)≈[-1000.0,0.0,0.0,1000.0,4000.0,2000.0] atol=1e-6
+    @test Tessella.Model._model_occ_get_mass(m,2,2)≈5133272.390933933 rtol=1e-9
+    # 122 line directrix (3,3,0)-(5,3,0) swept to L=(0,0,1.5): a planar
+    # strip |(2,0,0)x(-3,-3,1.5)| = sqrt(45) m^2 (Gmsh 6708203.932499).
     bb=model_bounding_box(m,2,3)
-    @test bb[1]≈3000.0 atol=1e-6
-    @test bb[4]≈5000.0 atol=1e-6
+    @test collect(bb)≈[0.0,0.0,0.0,5000.0,3000.0,1500.0] atol=1e-6
+    @test Tessella.Model._model_occ_get_mass(m,2,3)≈sqrt(45)*1e6 rtol=1e-12
 end
 
 @testset "IGES standalone curves and points" begin
     m,roots=_iges_import("iges_occ_curves.igs")
-    # 110 line, 100 arc, 126 spline, 102 composite → 5 dim-1 roots.
-    @test roots==[(1,1),(1,2),(1,3),(1,4),(1,5)]
+    # The 110 line and 100 arc are members of the 102 composite, so the
+    # roots are the 126 spline and the composite's two edges (Gmsh 4.15.2:
+    # three curves of 3624.00168, 2000 and 3141.593 mm; the spline's length
+    # is 3624.0017021473 by an 800-point Gauss rule).
+    @test roots==[(1,1),(1,2),(1,3)]
+    @test [Tessella.Model._model_occ_get_mass(m,dt...) for dt in roots]≈
+        [3624.001702147257,2000.0,1000pi] rtol=1e-9
     m,roots=_iges_import("iges_occ_curves.igs";highest_dim_only=false)
-    @test count(d->d[1]==1,roots)==5
+    @test count(d->d[1]==1,roots)==3
     # Every curve contributes both endpoint occurrences, plus the file's
-    # independent type-116 point. Shared endpoints remain repeated.
-    @test count(d->d[1]==0,roots)==11
+    # independent type-116 point (Gmsh: 7 point occurrences).
+    @test count(d->d[1]==0,roots)==7
+    # Asked for the top tier only, the importer binds the curves and
+    # leaves the free point out of the model, as Gmsh's _multiBind does.
+    m=GeoModel()
+    roots=Tessella.Model._model_occ_import_iges(m,
+        joinpath(FIXTURES,"iges_occ_curves.igs");highest_dim_only=true)
+    _model_occ_synchronize!(m)
+    @test roots==[(1,1),(1,2),(1,3)]
+    @test count(e->e[1]==0,model_entities(m))==6
+    @test model_bounding_box(m,-1,-1)[6]<2000
 end
 
 @testset "IGES Merge through GEO" begin
@@ -212,6 +229,187 @@ end
         @test err isa ArgumentError
         @test m.occ_kernel==k0
     end
+end
+
+@testset "IGES 120/122 apply their own transform; 122 L ends the generatrix" begin
+    mass(m,dt)=Tessella.Model._model_occ_get_mass(m,dt...)
+    # Gmsh 4.15.2 writes occ.addCone(0,0,0, 0,0,3, 1,0.25) with a 120
+    # lateral surface under diag(1,-1,-1): the stored axis and generatrix
+    # map onto z in [0,3]. Ignoring the matrix measured 22.816 instead of
+    # pi*(1+0.25)*sqrt(9+0.75^2) (Gmsh 12.1435484).
+    m,roots=_iges_import("iges_gmsh_cone.igs")
+    @test first.(roots)==[2,2,2]
+    @test mass(m,roots[1])≈pi*1.25*sqrt(9.5625) rtol=1e-9
+    @test mass(m,roots[2])≈pi*0.25^2 rtol=1e-9
+    @test mass(m,roots[3])≈pi rtol=1e-9
+    bb=model_bounding_box(m,roots[1]...)
+    @test bb[3]≈0.0 atol=1e-9
+    @test bb[6]≈3.0 atol=1e-9
+    # IGES 5.3 section 4.19: the generatrix runs from the directrix start
+    # to L=(LX,LY,LZ). Reading L as a displacement gave 4.472, 5.607,
+    # 6.675 and 0.0 (Gmsh 4.0, 4.712389, 6.5496079, 6.5365765). The spline
+    # strips are twice their directrix length (1024-point Gauss rule).
+    for (name,area,box) in (
+            ("iges_tabulated_line.igs",4.0,[1.,1.,0.,3.,1.,2.]),
+            ("iges_tabulated_arc.igs",1.5pi,[1.,1.,0.,2.,2.,3.]),
+            ("iges_tabulated_spline.igs",6.549607918863766,nothing),
+            ("iges_gmsh_extruded_spline.igs",6.53657647934894,nothing),
+            # 122 and 120 under their own DE-7 translation: z+5 and x+10.
+            ("iges_tabulated_transform.igs",4.0,[0.,0.,5.,2.,0.,7.]),
+            ("iges_revolution_transform.igs",1.5pi*sqrt(2),[8.,0.,0.,12.,2.,1.]),
+            # A 270-degree arc generatrix (bare tensor roots): its sweep was
+            # wrapped to 180 degrees (6.659 and 14.804; Gmsh 9.424778 and
+            # 20.6358136, Pappus (9pi/2-1)*pi/2).
+            ("iges_tabulated_arc270.igs",3pi,[-1.,-1.,0.,1.,1.,2.]),
+            ("iges_revolution_arc270.igs",(9pi/2-1)*pi/2,[0.,-1.,-4.,4.,1.,0.]))
+        m,roots=_iges_import(name)
+        face=only(dt for dt in roots if first(dt)==2)
+        @test mass(m,face)≈area rtol=1e-9
+        bb=model_bounding_box(m,face...)
+        box===nothing || @test collect(bb)≈box atol=1e-6
+        # every strip spans the generatrix in z
+        name in ("iges_tabulated_spline.igs","iges_gmsh_extruded_spline.igs") &&
+            @test [bb[3],bb[6]]≈[0.0,2.0] atol=1e-6
+    end
+    # A directrix B-spline restricted to V0=0.25, V1=0.75 sweeps only that
+    # part (Gmsh 3.2197099; twice the arc length over [0.25,0.75]).
+    m,roots=_iges_import("iges_tabulated_spline_range.igs")
+    @test mass(m,roots[1])≈3.219709880967226 rtol=1e-9
+    bb=model_bounding_box(m,roots[1]...)
+    @test [bb[1],bb[3],bb[4],bb[6]]≈[1.75,0.0,3.25,2.0] atol=1e-6
+end
+
+@testset "IGES seam copies weld by geometry and direction" begin
+    mass(m,dt)=Tessella.Model._model_occ_get_mass(m,dt...)
+    # Gmsh 4.15.2 writes a closed face's seam as two coincident curves
+    # running opposite ways, each under its own matrix, so their
+    # coordinates differ in the last bits. Bitwise keys kept a sphere's
+    # two meridians apart (get_mass threw in insert_segment!), lines keyed
+    # by their unordered ends reused a hole's seam in the same direction
+    # ("do not form an ordered closed chain"), and two semicircles with
+    # the same ends collided into one edge.
+    m,roots=_iges_import("iges_gmsh_sphere.igs")
+    @test mass(m,only(roots))≈4pi rtol=1e-9
+    # a sphere of radius 0.75 at (1,2,3): its 120 lies under a translation
+    m,roots=_iges_import("iges_gmsh_sphere_offset.igs")
+    @test mass(m,only(roots))≈4pi*0.75^2 rtol=1e-9
+    @test collect(Tessella.Model._model_occ_get_center_of_mass(m,only(roots)...))≈
+        [1.0,2.0,3.0] atol=1e-9
+    m,roots=_iges_import("iges_disk_semicircles.igs")
+    @test mass(m,only(roots))≈pi rtol=1e-9
+    m,roots=_iges_import("iges_gmsh_box_hole.igs")
+    @test first.(roots)==fill(2,7)
+    masses=sort([mass(m,dt) for dt in roots])
+    @test masses[1:5]≈[2.,2.,2.,2.,2pi*0.4] rtol=1e-9
+    # The hole circles run against their plane's normal; their exact
+    # pcurve is the reversed circle (a fitted one measured 3.4979419).
+    hole=4-pi*0.4^2
+    @test masses[6:7]≈[hole,hole] rtol=1e-9
+    # The welded seam meshes conformally: the IGES sphere's surface mesh is
+    # closed (Gmsh 4.15.2 leaves 22 open mesh edges and 10 doubled nodes
+    # along its two seam copies).
+    A=Tessella.API
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.model.occ.import_shapes(joinpath(FIXTURES,"iges_gmsh_sphere.igs"))
+        A.model.occ.synchronize()
+        A.option("Mesh.MeshSizeMax",0.3)
+        A.mesh.generate(2)
+        _,_,cells=A.mesh.get_elements(2)
+        incidence=Dict{Tuple{UInt64,UInt64},Int}()
+        for group in cells,i in 1:3:length(group),(a,b) in ((0,1),(1,2),(2,0))
+            edge=minmax(group[i+a],group[i+b])
+            incidence[edge]=get(incidence,edge,0)+1
+        end
+        @test !isempty(incidence) && all(==(2),values(incidence))
+    finally
+        A.finalize()
+    end
+end
+
+@testset "IGES roots are the entities no other record references" begin
+    # OpenCASCADE transfers only unshared entities; binding whatever a
+    # binder did not visit bound a 142's parameter-space curves, a
+    # revolve's generatrix and a composite's members as free geometry.
+    # Gmsh 4.15.2 counts (points, curves, surfaces) are given beside each
+    # case; a welded seam pair is one curve here where Gmsh keeps two.
+    counts(m)=Tuple(count(e->e[1]==d,model_entities(m)) for d in 0:2)
+    for (name,expected) in (
+            ("brep_curve142_dual_space_box.igs",(24,24,6)),  # Gmsh 24,24,6
+            ("iges_occ_revolve_tabulated.igs",(9,10,3)),     # Gmsh 9,10,3
+            ("iges_gmsh_cylinder.igs",(4,5,3)),              # Gmsh 4,6,3
+            ("iges_gmsh_cone.igs",(4,5,3)),                  # Gmsh 4,6,3
+            ("iges_gmsh_torus.igs",(1,2,1)),                 # Gmsh 1,4,1
+            ("iges_gmsh_sphere.igs",(2,3,1)),                # Gmsh 2,4,1
+            ("iges_gmsh_box_hole.igs",(28,29,7)))            # Gmsh 28,30,7
+        m,roots=_iges_import(name)
+        @test counts(m)==expected
+        @test first.(roots)==fill(2,expected[3])
+    end
+    # The 402 group of a Gmsh-written file is the root: its members bind
+    # in the group's order.
+    m,roots=_iges_import("iges_gmsh_cylinder.igs")
+    @test [Tessella.Model._model_occ_get_mass(m,dt...) for dt in roots]≈
+        [2pi,pi/4,pi/4] rtol=1e-9
+    # A pointer cycle is rejected before anything binds.
+    mktempdir() do dir
+        curves=read(joinpath(FIXTURES,"iges_occ_curves.igs"),String)
+        path=joinpath(dir,"cycle.igs")
+        write(path,replace(curves,"102,2,1,3;"=>"102,2,1,7;"))
+        m=GeoModel();k0=deepcopy(m.occ_kernel)
+        @test_throws "cyclic IGES reference" _model_occ_import_shapes(m,path)
+        @test m.occ_kernel==k0
+    end
+end
+
+@testset "IGES 124 matrices apply as OpenCASCADE applies them" begin
+    # OpenCASCADE applies only the matrix an entity references, not that
+    # matrix's own DE-7 pointer: Gmsh 4.15.2 places the line under
+    # rotate(90 deg z) then translate(10,0,0) at (0,0,0)-(0,1,0), where
+    # IGES 5.3 composes the chain to (10,0,0)-(10,1,0), and the chained
+    # 190 box where its first matrix alone puts it.
+    m,roots=_iges_import("iges_transform_chain.igs")
+    @test collect(model_bounding_box(m,only(roots)...))≈
+        [0.0,0.0,0.0,0.0,1.0,0.0] atol=1e-6
+    # The chained 190 boxes sit where their first matrix alone puts them,
+    # also when the 142 prefers its parameter curve over the model curve
+    # written at the chain's position; a single composed matrix moves the
+    # box there (Gmsh 4.15.2 boxes).
+    for (name,box) in (
+            ("brep_plane190_chain_box.igs",[-0.5,-0.25,1.0,0.5,0.75,2.0]),
+            ("brep_plane190_chain_three_box.igs",[-0.5,-0.25,1.0,0.5,0.75,2.0]),
+            ("brep_plane190_chain_model_box.igs",[-0.5,-0.25,1.0,0.5,0.75,2.0]),
+            ("brep_plane190_chain_collapsed_box.igs",[1.81,-2.95,3.4,3.45,-1.23,4.8]))
+        m,roots=_iges_import(name)
+        @test collect(model_bounding_box(m,-1,-1))≈box atol=1e-6
+        @test [Tessella.Model._model_occ_get_mass(m,dt...) for dt in roots]≈
+            ones(6) rtol=1e-12
+    end
+end
+
+@testset "IGES 150 blocks follow their local axes" begin
+    # IGES 5.3 section 4.29: the block spans L, W, H along its local X axis
+    # (I1,J1,K1), Z x X and its Z axis (I2,J2,K2); the axes were ignored.
+    mass(m,dt)=Tessella.Model._model_occ_get_mass(m,dt...)
+    m,roots=_iges_import("iges_block_axes.igs")    # X=(0,1,0): 2 along +y
+    @test roots==[(3,1)]
+    @test mass(m,(3,1))≈2.0 rtol=1e-12
+    @test collect(model_bounding_box(m,3,1))≈[-1.,0.,0.,0.,2.,1.] atol=1e-6
+    m,roots=_iges_import("iges_block_rotated.igs") # X=(1,1,0)/sqrt2 at (1,2,3)
+    @test roots==[(3,1)]
+    @test mass(m,(3,1))≈2.0 rtol=1e-12
+    @test collect(model_bounding_box(m,3,1))≈
+        [1-sqrt(0.5),2.0,3.0,1+sqrt(2),2+1.5sqrt(2),4.0] atol=1e-6
+end
+
+@testset "IGES 128 iso-curves weld only on a certified seam" begin
+    # The patch's u=0 and u=1 curves agree at the nine samples v=j/8 but
+    # are 30.93 apart at v=1/16; welding them broke the face (get_mass
+    # threw in constrained_delaunay). Gmsh 4.15.2 keeps 2 points, 4 curves.
+    m,roots=_iges_import("iges_seam_gap_bspline.igs")
+    @test roots==[(2,1)]
+    @test Tuple(count(e->e[1]==d,model_entities(m)) for d in 0:2)==(2,4,1)
 end
 
 @testset "IGES unsupported-entity blockers" begin

@@ -988,6 +988,24 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
         return id
     end
     roots=Tuple{Int,Int}[]
+    # Gmsh's _multiBind with highestDimOnly binds only the top tier of the
+    # root compound (solids, else faces, else edges, else vertices) and
+    # stops there: the free curves and points next to a face stayed bound
+    # (brep_native_spline.brep: 6 curves and 20 points, Gmsh 4 and 4). An
+    # XAO receipt numbers every sub-shape, so it realizes them all, as
+    # Gmsh's XAO reader imports the BREP with highestDimOnly=false.
+    leaf_dimension=Dict("So"=>3,"Fa"=>2,"Ed"=>1,"Ve"=>0)
+    top=-1
+    if highest_dim_only && topology_receipt===nothing
+        tiers=fill(-1,length(parsed.shapes))
+        for index in length(parsed.shapes):-1:1
+            shape=parsed.shapes[index]
+            tiers[index]=get(leaf_dimension,shape.kind) do
+                maximum((tiers[child.shape] for child in shape.children);init=-1)
+            end
+        end
+        top=tiers[parsed.root.shape]
+    end
     function visit(ref,matrix,location_key=(),parent_reversed=false,depth=0)
         depth<256 || throw(ArgumentError("$caller: BREP compound nesting exceeds 256"))
         consume()
@@ -997,7 +1015,7 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
         shape=parsed.shapes[ref.shape]
         if shape.kind in ("Co","CS","Sh","Wi")
             for sub in shape.children; visit(sub,matrix,location_key,reversed,depth+1); end
-        else
+        elseif top<0 || leaf_dimension[shape.kind]==top
             id=realize(ref.shape,matrix,location_key,reversed)
             push!(roots,kernel.shape_tags[id])
         end

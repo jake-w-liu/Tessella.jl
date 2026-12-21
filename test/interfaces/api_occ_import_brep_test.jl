@@ -183,8 +183,12 @@ end
 
 @testset "BREP rational and periodic geometry retains its parameters" begin
     session() do occ
-        out=occ.import_shapes(joinpath(FIXTURES,"brep_native_spline.brep"))
-        @test length(out)==1 && first(out[1])==2
+        # The free rational and periodic curves next to the face are bound
+        # only with highestDimOnly=false (Gmsh's _multiBind).
+        out=occ.import_shapes(joinpath(FIXTURES,"brep_native_spline.brep");
+            highestDimOnly=false)
+        @test first(out[1])==2 && count(dt->first(dt)==2,out)==1
+        out=out[1:1]
         occ.synchronize()
         face=out[1][2]
         @test A.model.get_value(2,face,[.5,.5])≈[1.,1.,1.1025641025641026]
@@ -307,6 +311,24 @@ Co
         end
     finally
         rm(path;force=true)
+    end
+end
+
+@testset "BREP highestDimOnly binds only the top tier of the compound" begin
+    # Gmsh 4.15.2's _multiBind stops after the first tier that has shapes:
+    # with a face present the compound's free curves and points are not
+    # bound (Gmsh 4 points, 4 curves, 1 surface for both files; the reader
+    # bound 20 points and 6 curves, and 5 points). All of them come back
+    # with highestDimOnly=false (Gmsh 20/6/1 and 5/4/1).
+    for (name,top,all) in (("brep_native_spline.brep",(4,4,1,0),(20,6,1,0)),
+                           ("brep_native_extrusion.brep",(4,4,1,0),(5,4,1,0)))
+        for (flag,counts) in ((true,top),(false,all))
+            session() do occ
+                out=occ.import_shapes(joinpath(FIXTURES,name);highestDimOnly=flag)
+                flag && @test out==[(2,1)]
+                @test Tuple(length(occ.get_entities(d)) for d in 0:3)==counts
+            end
+        end
     end
 end
 

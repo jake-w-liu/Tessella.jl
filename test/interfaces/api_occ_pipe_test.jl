@@ -121,3 +121,69 @@ end
         A.finalize()
     end
 end
+
+@testset "addPipe binds the pipe and nothing else (Gmsh 4.15.2)" begin
+    # BRepOffsetAPI_MakePipe binds the swept solid or shell only. Tessella
+    # left every transported station section bound: a disk swept along a
+    # quarter circle gave 13 points and 14 curves where Gmsh has 6 and 5.
+    # New wires and shells follow the old maxima without gaps.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        arc()=begin
+            c0=occ.add_point(0,0,0); s1=occ.add_point(1,0,0); s2=occ.add_point(0,1,0)
+            occ.add_wire([occ.add_circle_arc(s1,c0,s2)])
+        end
+        line(z0,z1)=occ.add_wire([occ.add_line(occ.add_point(0,0,z0),
+                                               occ.add_point(0,0,z1))])
+        # (profile, spine, Gmsh counts, result dimension, mass, rtol,
+        #  new wires, new shells)
+        cases=[
+            (()->((2,occ.add_disk(1,0,0,0.2,0.2;zAxis=[0,1,0])),arc()),
+             [6,5,4,1],3,π*0.04*π/2,1e-5,3,1),
+            (()->(occ.add_wire([occ.add_circle(1,0,0,0.3;zAxis=[0,1,0])]),arc()),
+             [6,5,1,0],2,2.96088132,3e-2,1,0),
+            (()->(occ.add_wire([occ.add_circle(0,0,0,0.5)]),line(0,1)),
+             [5,5,1,0],2,π,1e-12,1,0),
+            (()->((2,occ.add_disk(0,0,2,0.5,0.5)),line(2,3)),
+             [5,5,4,1],3,π*0.25,1e-12,3,1)]
+        for (i,(build,counts,dim,mass,rtol,nw,ns)) in enumerate(cases)
+            A.model.add("pipe$i")
+            profile,spine=build()
+            w0=occ.get_max_tag(-1); s0=occ.get_max_tag(-2)
+            out=occ.add_pipe(profile,spine)
+            occ.synchronize()
+            @test [length(A.model.get_entities(d)) for d in 0:3]==counts
+            @test [d for (d,_) in out]==[dim]
+            @test occ.get_mass(dim,out[1][2])≈mass rtol=rtol
+            @test (occ.get_max_tag(-1),occ.get_max_tag(-2))==(w0+nw,s0+ns)
+        end
+    finally
+        A.finalize()
+    end
+end
+
+@testset "addPipe sweeps a curve given as (1, tag), as Gmsh does" begin
+    # Gmsh's addPipe dimTags name entities: (1,t) is curve t. Tessella read
+    # t as a wire tag. Gmsh 4.15.2: circle r=0.5 along z from 0 to 1 is one
+    # face of area π, [5,5,1,0] entities, one new wire.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        c=occ.add_circle(0,0,0,0.5)
+        w=occ.add_wire([occ.add_line(occ.add_point(0,0,0),occ.add_point(0,0,1))])
+        w0=occ.get_max_tag(-1)
+        out=occ.add_pipe((1,c),w)
+        occ.synchronize()
+        @test [d for (d,_) in out]==[2]
+        @test occ.get_mass(2,out[1][2])≈π rtol=1e-12
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[5,5,1,0]
+        @test occ.get_max_tag(-1)==w0+1
+        @test occursin("unknown",_errtext(()->occ.add_pipe((1,999),w)))
+        @test occursin("dimension",_errtext(()->occ.add_pipe((0,1),w)))
+    finally
+        A.finalize()
+    end
+end

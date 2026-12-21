@@ -464,3 +464,185 @@ end
         end
     end
 end
+
+@testset "Fillet several volumes at once, numbered as Gmsh numbers them" begin
+    # Gmsh 4.15.2 fillets the compound of every listed volume: each edge
+    # goes to the volume that owns it, all inputs are released first, the
+    # blended solids come back first (in the order of their first edge),
+    # then the untouched ones in the order listed; an edge of no listed
+    # volume is ignored (OCC adds nothing for it). Every curve had to be
+    # an edge of every volume, so two boxes with one edge each were
+    # refused. Expected tags, centres and masses are Gmsh's.
+    occ=A.model.occ
+    f1=1-0.01*(1-π/4)
+    xmid(t)=(b=occ.get_bounding_box(3,t); (b[1]+b[4])/2)
+    xedge(k)=only(t for (d,t) in occ.get_entities_in_bounding_box(
+        3k-0.01,-0.01,-0.01,3k+1.01,0.01,0.01;dim=1))
+    zedge(k)=only(t for (d,t) in occ.get_entities_in_bounding_box(
+        3k+0.99,0.99,-0.01,3k+1.01,1.01,1.01;dim=1))
+    function boxes(n)
+        A.initialize(); A.option("General.Terminal",0)
+        vs=[occ.add_box(3i,0,0,1,1,1) for i in 0:n-1]
+        occ.synchronize()
+        return vs
+    end
+    # (box count, volumes, edges as (box, :x/:z)) => (x centre, mass) of
+    # (3,1), (3,2), ...
+    for (n,vols,edges,want) in (
+            (2,[1,2],[(0,:x),(1,:x)],[(0.5,f1),(3.5,f1)]),
+            (2,[1,2],[(0,:x)],[(0.5,f1),(3.5,1.0)]),
+            (2,[1,2],[(1,:x)],[(3.5,f1),(0.5,1.0)]),
+            (2,[2,1],[(0,:x)],[(0.5,f1),(3.5,1.0)]),
+            (2,[2,1],[(0,:x),(1,:x)],[(0.5,f1),(3.5,f1)]),
+            (2,[1,2],[(1,:x),(0,:x)],[(3.5,f1),(0.5,f1)]),
+            (2,[1,2],[(0,:x),(0,:z),(1,:z)],[(0.5,1-0.02*(1-π/4)),(3.5,f1)]),
+            (3,[1,2,3],[(1,:x)],[(3.5,f1),(0.5,1.0),(6.5,1.0)]),
+            (3,[3,2,1],[(1,:x)],[(3.5,f1),(6.5,1.0),(0.5,1.0)]),
+            (3,[1,2,3],[(2,:x),(0,:x)],[(6.5,f1),(0.5,f1),(3.5,1.0)]),
+            (3,[2,3,1],[(0,:z),(2,:x)],[(0.5,f1),(6.5,f1),(3.5,1.0)]))
+        boxes(n)
+        try
+            es=[k==:x ? xedge(b) : zedge(b) for (b,k) in edges]
+            r=occ.fillet(vols,es,[0.1]); occ.synchronize()
+            @test r==[(3,i) for i in 1:n]
+            got=Float64[]
+            for (_,t) in r
+                push!(got,xmid(t),occ.get_mass(3,t))
+            end
+            @test got≈collect(Iterators.flatten(want)) rtol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+    # Full numbering of fillet([v1,v2],[edge of v2]) against Gmsh: the
+    # blended box takes the first tags, the untouched one follows in its
+    # own explorer order.
+    boxes(2)
+    try
+        r=occ.fillet([1,2],[xedge(1)],[0.1]); occ.synchronize()
+        @test r==[(3,1),(3,2)]
+        @test [length(occ.get_entities(d)) for d in 0:3]==[18,27,13,2]
+        bnd(d,t)=Int.(collect(A.model.get_adjacencies(d,t)[2]))
+        @test bnd(2,1)==[1,2,4,5,3]
+        @test bnd(2,3)==[2,9,10,7]
+        @test bnd(2,7)==[6,10,14,15,12]
+        @test bnd(2,8)==[16,19,18,17]
+        @test bnd(2,13)==[17,25,21,27]
+        @test bnd(1,16)==[12,11]
+        @test bnd(1,27)==[13,17]
+        @test collect(occ.get_bounding_box(0,11))[1:3]≈[0,0,1] atol=1e-12
+        @test collect(occ.get_bounding_box(0,18))[1:3]≈[1,1,0] atol=1e-12
+        @test collect(occ.get_bounding_box(0,1))[1:3]≈[3,0,0.1] atol=1e-12
+    finally
+        A.finalize()
+    end
+    # Other entities keep their tags; an edge of an unlisted volume is
+    # ignored (Gmsh: v2 stays (3,2), the result is (3,3)).
+    boxes(2)
+    try
+        r=occ.fillet([1],[xedge(0),xedge(1)],[0.1]); occ.synchronize()
+        @test r==[(3,3)]
+        @test occ.get_mass(3,2)≈1.0 rtol=1e-14
+        @test occ.get_mass(3,3)≈f1 rtol=1e-12
+        @test [length(occ.get_entities(d)) for d in 0:3]==[18,27,13,2]
+    finally
+        A.finalize()
+    end
+    # No edge of a listed volume, a volume listed twice: refused and the
+    # model left as it was (Gmsh errors too).
+    boxes(2)
+    try
+        m=A.CURRENT[]; k0=deepcopy(m.occ_kernel)
+        @test occursin("not an edge shared",_errtext(()->occ.fillet([1],[xedge(1)],[0.1])))
+        @test occursin("listed twice",_errtext(()->occ.fillet([1,1],[xedge(0)],[0.1])))
+        @test m.occ_kernel==k0
+    finally
+        A.finalize()
+    end
+end
+
+@testset "The equator of a hemisphere fillets past its pole" begin
+    # The strip-overrun check sampled every other boundary curve of the
+    # sphere face and refused its pole's degenerate curve ("fillet strip
+    # sampling needs line or circle boundary edges (got degenerate)"); the
+    # pole is a point of the face's boundary and is checked as one. Gmsh
+    # 4.15.2: [(3,1)] with entities [3,5,3,1]; radius 0.5 or more fails
+    # there (the tube centre reaches the axis) and is refused here. Volumes
+    # are the exact ones (Pappus on the meridian; Gmsh 2.078829720859517 and
+    # 1.889004074059049, 1.6e-7 and 3.8e-7 off).
+    occ=A.model.occ
+    for (r,vol) in ((0.1,2.0788300620159791),(0.3,1.8890047898598308),(0.5,0.0))
+        A.initialize(); A.option("General.Terminal",0)
+        try
+            v=occ.add_sphere(0,0,0,1;angle1=0); occ.synchronize()
+            eq=[t for (d,t) in occ.get_entities(1)
+                if (b=occ.get_bounding_box(1,t); b[6]-b[3]<1e-6 && b[4]-b[1]>1.9)]
+            @test length(eq)==1
+            if vol>0
+                out=occ.fillet([v],eq,[r]); occ.synchronize()
+                @test out==[(3,1)]
+                @test occ.get_mass(3,1)≈vol rtol=1e-12
+                @test [length(occ.get_entities(d)) for d in 0:3]==[3,5,3,1]
+            else
+                @test occursin("axis",_errtext(()->occ.fillet([v],eq,[r])))
+            end
+        finally
+            A.finalize()
+        end
+    end
+end
+
+@testset "Swept loft-rim fillets leave no gap between faces" begin
+    # Each tangent curve of a swept fillet is a periodic cubic through the
+    # station points; its trace on the kept face was a pchip through the
+    # station uv values, 2.4e-3 off the curve on the planar caps of the t19
+    # loft (1e-4 on the lateral), and the seam arcs' linear v ran up to
+    # 3e-3 along them. The traces now use the curve's own knots (exact on a
+    # plane), the station count doubles until the lateral trace is within
+    # 1e-7 of the rim, and the seam pcurves follow the arcs' rational
+    # parameter.
+    occ=A.model.occ
+    A.initialize(); A.option("General.Terminal",0)
+    try
+        c1=occ.add_circle(0,0,0,0.5); l1=occ.add_curve_loop([c1])
+        c2=occ.add_circle(0.1,0.05,1,0.1); l2=occ.add_curve_loop([c2])
+        c3=occ.add_circle(-0.1,-0.1,2,0.3); l3=occ.add_curve_loop([c3])
+        occ.add_thru_sections([l1,l2,l3]); occ.synchronize()
+        m0=occ.get_mass(3,1)
+        f=A.model.get_boundary([(3,1)],true,false,false)
+        e=sort!(unique!(abs.([t for (d,t) in A.model.get_boundary(f,false,false,false)])))
+        occ.fillet([1],e,fill(0.1,length(e))); occ.synchronize()
+        k=A.CURRENT[].occ_kernel
+        worst=0.0; nchecked=0
+        for ((d,ft),fid) in k.bindings
+            d==2 || continue
+            fg=k.shapes[fid].geometry.geometry
+            hasproperty(fg,:pcurves) || continue
+            for wid in k.shapes[fid].children, (u,_) in k.shapes[wid].geometry.uses
+                g=k.shapes[u].geometry.geometry
+                get(g,:occ,nothing)===:degenerate && continue
+                ent=get(fg.pcurves,k.shape_tags[u][2],nothing)
+                ent===nothing && continue
+                for pc in (ent.fwd,ent.rev)
+                    pc===nothing && continue
+                    for i in 0:200
+                        t=g.t0+(g.t1-g.t0)*i/200
+                        uv=M._occ_pcurve_d0(pc,t)
+                        P=M._occ_surface_point(fg,uv[1],uv[2])
+                        C=get(g,:occ,nothing)===:circle ? M._occ_circle_point(g,t) :
+                            M._occ_fillet_edge_point(g,t)
+                        worst=max(worst,M._occ_modulus(M._occ3_sub(P,C)))
+                    end
+                    nchecked+=1
+                end
+            end
+        end
+        @test nchecked>=10
+        @test worst<2e-7
+        @test 0.28<occ.get_mass(3,1)<m0
+        A.mesh.generate(2)
+        @test !isempty(A.mesh.get_nodes()[1])
+    finally
+        A.finalize()
+    end
+end

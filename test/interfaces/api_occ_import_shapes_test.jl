@@ -128,3 +128,150 @@ end
         A.finalize()
     end
 end
+
+@testset "STEP BREP_WITH_VOIDS cavity shells (Gmsh 4.15.2)" begin
+    # Gmsh 4.15.2 writes a box with a spherical cavity (`cut(box, sphere)`)
+    # as BREP_WITH_VOIDS whose void is ORIENTED_CLOSED_SHELL(.F.) over a
+    # one-face CLOSED_SHELL: a whole SPHERICAL_SURFACE bounded by a single
+    # VERTEX_LOOP at a pole. The import rejected the oriented shell outright.
+    # Gmsh reads it back as [(3,1)] with 10 points, 15 curves (meridian 13,
+    # degenerate poles 14 and 15), 7 surfaces, the sphere used reversed,
+    # volume 8-π/6 = 7.476401224402, centre (1,1,1), inertia diag
+    # 5.2809734558 (= 8·8/12 - (2/5)(π/6)(1/4)).
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        out=occ.import_shapes(joinpath(FIX,"occ_step_box_spherical_void.step"))
+        @test out==[(3,1)]
+        occ.synchronize()
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[10,15,7,1]
+        @test occ.get_mass(3,1)≈8-π/6 rtol=1e-12
+        @test all(isapprox.(occ.get_center_of_mass(3,1),(1.0,1.0,1.0);atol=1e-12))
+        # the same tensor as the native `cut(box, sphere)` (Gmsh
+        # 5.280973455774 for both)
+        I=occ.get_matrix_of_inertia(3,1)
+        Iexact=64/12-0.4*(π/6)*0.25
+        @test I[1]≈Iexact rtol=1e-8
+        @test I[5]≈Iexact rtol=1e-8
+        @test I[9]≈Iexact rtol=1e-8
+        @test maximum(abs,I[[2,3,4,6,7,8]])<=1e-8
+        @test occ.get_mass(2,7)≈π rtol=1e-12
+        @test all(isapprox.(occ.get_center_of_mass(2,7),(1.0,1.0,1.0);atol=1e-12))
+        @test A.model.get_type(2,7)=="Sphere"
+        loops,faces=occ.get_surface_loops(1)
+        @test length(loops)==2
+        @test [sort(collect(f)) for f in faces]==[[1,2,3,4,5,6],[7]]
+        # the cavity face is used reversed, as in Gmsh's (2,-7)
+        @test last(A.model.get_boundary([(3,1)],false,true))==(2,-7)
+        @test sort(A.model.get_boundary([(2,7)],false,false))==
+            [(1,13),(1,13),(1,14),(1,15)]
+        poles=sort([collect(A.model.get_value(0,t,Float64[])) for t in (9,10)])
+        @test isapprox(poles[1],[1.0,1.0,0.5];atol=1e-12)
+        @test isapprox(poles[2],[1.0,1.0,1.5];atol=1e-12)
+        @test occ.get_mass(1,13)≈π/2 rtol=1e-12
+        @test A.model.get_parametrization_bounds(1,13)==([-π/2],[π/2])
+        # meshes like Gmsh (514 nodes at MeshSizeMax 0.3 there)
+        A.option("Mesh.MeshSizeMax",0.3)
+        A.mesh.generate(3)
+        @test length(A.mesh.get_nodes()[1])>100
+        # highestDimOnly=false returns the cavity's sub-entities as well
+        A.model.add("all")
+        all_out=occ.import_shapes(joinpath(FIX,"occ_step_box_spherical_void.step");
+                                  highestDimOnly=false)
+        @test all_out[1]==(3,1)
+        @test count(x->x[1]==2,all_out)==7
+        occ.synchronize()
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[10,15,7,1]
+        # malformed cavity shells fail cleanly and leave the model untouched
+        src=read(joinpath(FIX,"occ_step_box_spherical_void.step"),String)
+        dir=mktempdir()
+        A.model.add("bad")
+        occ.add_box(0,0,0,1,1,1)
+        before=occ.get_entities()
+        for (label,from,to,msg) in (
+                ("missing","#345 = ORIENTED_CLOSED_SHELL('',*,#346,.F.);",
+                 "#345 = ORIENTED_CLOSED_SHELL('',*,#999,.F.);",
+                 "references a missing shell"),
+                ("noflag","#345 = ORIENTED_CLOSED_SHELL('',*,#346,.F.);",
+                 "#345 = ORIENTED_CLOSED_SHELL('',*,#346,\$);",
+                 "has no orientation flag"),
+                ("open","#346 = CLOSED_SHELL('',(#347));",
+                 "#346 = OPEN_SHELL('',(#347));","references OPEN_SHELL"),
+                ("offpole","#351 = CARTESIAN_POINT('',(1.,1.,0.5));",
+                 "#351 = CARTESIAN_POINT('',(1.5,1.,1.));",
+                 "is not at a sphere pole"))
+            @test occursin(from,src)
+            path=joinpath(dir,label*".step")
+            write(path,replace(src,from=>to))
+            @test occursin(msg,_errtext(()->occ.import_shapes(path)))
+            @test occ.get_entities()==before
+        end
+        @test occ.add_point(5,5,5)==9
+        # the same pole-vertex sphere as a free surface (a sphere whose volume
+        # Gmsh removed): [(2,1)], 2 points, 3 curves, area 4π·0.7², centre
+        # (1,2,3) in Gmsh 4.15.2; it was refused as a non-EDGE_LOOP bound
+        A.model.add("free")
+        @test occ.import_shapes(joinpath(FIX,"occ_step_sphere_surface.step"))==[(2,1)]
+        occ.synchronize()
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[2,3,1,0]
+        @test occ.get_mass(2,1)≈4π*0.49 rtol=1e-12
+        @test all(isapprox.(occ.get_center_of_mass(2,1),(1.0,2.0,3.0);atol=1e-12))
+    finally
+        A.finalize()
+    end
+end
+
+@testset "STEP highestDimOnly binds no lower-dimensional roots (Gmsh 4.15.2)" begin
+    # Gmsh 4.15.2's `_multiBind` stops after the solids when highestDimOnly
+    # is set: a box written next to a free rectangle imports as the box alone
+    # (8 points, 12 curves, 6 surfaces); the rectangle was still bound as a
+    # seventh surface. With highestDimOnly=false both come back (12, 16, 7, 1).
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        path=joinpath(FIX,"occ_step_box_free_face.step")
+        @test occ.import_shapes(path)==[(3,1)]
+        occ.synchronize()
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[8,12,6,1]
+        @test occ.get_entities(2)==[(2,t) for t in 1:6]
+        # later entities number like Gmsh: no hidden tags were consumed
+        @test occ.add_point(9,9,9)==9
+        A.model.add("all")
+        out=occ.import_shapes(path;highestDimOnly=false)
+        @test out[1:8]==[(3,1),(2,1),(2,2),(2,3),(2,4),(2,5),(2,6),(2,7)]
+        @test length(out)==92
+        occ.synchronize()
+        @test [length(A.model.get_entities(d)) for d in 0:3]==[12,16,7,1]
+        @test occ.get_mass(2,7)≈2.0 rtol=1e-12
+    finally
+        A.finalize()
+    end
+end
+
+@testset "Plane faces take the exact pcurve of a hole circle wound against them" begin
+    # Gmsh 4.15.2 writes cut(box 2x2x1, cylinder r=0.4) to IGES with every
+    # hole circle's normal opposite to its face's plane axis. Only circles
+    # agreeing with the axis got the exact 2-D circle; the others got a
+    # 17-sample fitted projection and the holed faces measured 3.4979419
+    # instead of 4-0.16π = 3.4973452 (Gmsh 3.4973452). Wound against the
+    # plane, the trace is the clockwise circle neg2d(circ2d).
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        occ.import_shapes(joinpath(FIX,"occ_iges_gmsh_holed_box.igs"))
+        occ.synchronize()
+        holed=[t for (_,t) in A.model.get_entities(2)
+               if A.model.get_type(2,t)=="Plane" && 3<occ.get_mass(2,t)<3.9]
+        @test length(holed)==2
+        for t in holed
+            @test occ.get_mass(2,t)≈4-0.16π rtol=1e-12
+            c=occ.get_center_of_mass(2,t)
+            @test c[1]≈1 && c[2]≈1
+        end
+    finally
+        A.finalize()
+    end
+end

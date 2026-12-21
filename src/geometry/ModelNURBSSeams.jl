@@ -136,7 +136,8 @@ end
 
 function _model_nurbs_certified_seam_period(g,axis)
     surface=g.patch.surface
-    lo,hi=_model_nurbs_surface_bounds(g)
+    # The seam is a property of the patch: a trimmed face's bounds are not it.
+    lo,hi=_model_nurbs_patch_bounds(g)
     width=hi[axis]-lo[axis]
     isfinite(width) && width>0 || return 0.0
     tolerance=Float64(get(g,:seam_tolerance,1e-7))

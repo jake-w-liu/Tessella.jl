@@ -9,10 +9,13 @@
 
 include("ModelOCCChartTransport.jl")
 
-# Rational-quadratic image of a circle/ellipse arc: equal spans of at most
-# 2π/3, interior poles on the tangent intersections `C + sec(Δ/2)·(p(m)−C)`,
-# weights cos(Δ/2). `frame` resolves the eval-consistent record so
-# native-backed circles convert through the frame evaluators actually use.
+# Rational-quadratic image of a circle/ellipse arc: floor(1.2Δ/π)+1 equal
+# spans, each under 150° (`Convert_ConicToBSplineCurve`, TgtThetaOver2 —
+# Gmsh 4.15.2's converted arcs agree to 1e-15), interior poles on the
+# tangent intersections `C + sec(Δ/2)·(p(m)−C)`, weights cos(Δ/2). `frame`
+# resolves the eval-consistent record so native-backed circles convert
+# through the frame evaluators actually use. `_model_occ_conic_chart`
+# keeps the same spans.
 function _model_occ_nurbs_conic(geometry,caller)
     frame=_occ_2df_frame(geometry)
     C=frame.center
@@ -20,7 +23,7 @@ function _model_occ_nurbs_conic(geometry,caller)
     t0,t1=geometry.t0,geometry.t1
     span=t1-t0
     span>0.0 || throw(ArgumentError("$caller: degenerate conic range"))
-    n=max(1,ceil(Int,span/(2π/3)))
+    n=_occ_conic_span_count(span)
     δ=span/n
     weight=_gm_cos(δ/2)
     secant=1/weight

@@ -119,43 +119,21 @@ function _occ_iges_vert!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
     return ent.id
 end
 
-# ── type-124 transform chains ─────────────────────────────────────────
+# ── type-124 transforms ───────────────────────────────────────────────
 
-# An entity's DE field-7 transform applies first; the 124's own
-# transform field composes outward (IGES 5.3 §4.21) — the same order
-# `BRep._iges_plane_uv_transform` uses for the UV-chart path.
+# An entity's DE field-7 transform. OpenCASCADE's IGES reader applies the
+# directly referenced matrix only and ignores that matrix's own DE-7
+# pointer: Gmsh 4.15.2 places a line under rotate(90deg z) -> translate(10,0,0)
+# at the rotation alone, (0,0,0)-(0,1,0), and the same holds for points,
+# B-splines and surfaces of revolution, although IGES 5.3 section 4.21
+# composes the chain. Gmsh parity is this reader's contract (the mesh
+# path's UV-chart transform composes per the standard).
 function _occ_iges_xf(ctx::_OCCIgesCtx,de::Int)
     haskey(ctx.xf_cache,de) && return ctx.xf_cache[de]
-    matrix=get(ctx.transforms,de,0)
-    matrix==0 && (ctx.xf_cache[de]=nothing;return nothing)
-    combined=nothing;owner=de;visited=Set{Int}()
-    while matrix!=0
-        matrix in visited && throw(ArgumentError(
-            "$(ctx.caller): IGES transformation matrices contain a " *
-            "cycle at #$matrix"))
-        push!(visited,matrix);push!(ctx.referenced,matrix)
-        transform=BRep._iges_de_transform(ctx.types,ctx.params,ctx.bad,
-            ctx.transforms,owner,ctx.caller)
-        if combined===nothing
-            combined=transform
-        else
-            rotation,_=transform
-            child_rotation,child_translation=combined
-            composed_rotation=ntuple(row->ntuple(col->sum(
-                rotation[row][k]*child_rotation[k][col] for k in 1:3),
-                3),3)
-            composed_translation=BRep._iges_xf_apply(transform,
-                child_translation,true)
-            all(isfinite,(composed_rotation[1]...,composed_rotation[2]...,
-                          composed_rotation[3]...,
-                          composed_translation...)) || throw(ArgumentError(
-                "$(ctx.caller): IGES transform composition is non-finite"))
-            combined=(composed_rotation,composed_translation)
-        end
-        owner=matrix;matrix=get(ctx.transforms,matrix,0)
-    end
-    ctx.xf_cache[de]=combined
-    return combined
+    xf=BRep._iges_de_transform(ctx.types,ctx.params,ctx.bad,ctx.transforms,
+        de,ctx.caller)
+    ctx.xf_cache[de]=xf
+    return xf
 end
 
 _occ_iges_pt(ctx,de,p)=BRep._iges_xf_apply(_occ_iges_xf(ctx,de),p,true)
@@ -255,12 +233,69 @@ function _occ_iges_arc_nurbs(C,X,n,r::Float64,ta::Float64,tb::Float64)
     return NURBS.NURBSCurve(2,knots,controls,weights)
 end
 
+# A 126 record → (curve under its DE-7 transform, V0, V1). V0/V1 follow
+# the control block, before the unit normal; they default to the curve's
+# domain [u_(p+1), u_(m-p)], also for an unclamped knot vector.
+function _occ_iges_bspline126(ctx::_OCCIgesCtx,de::Int)
+    caller=ctx.caller
+    rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
+    nc=BRep._iges_nurbs_curve(rec)
+    nc===nothing && throw(ArgumentError(
+        "$caller: IGES entity #$de is not a rational B-spline curve"))
+    xf=_occ_iges_xf(ctx,de)
+    if xf!==nothing
+        controls=NTuple{3,Float64}[
+            BRep._iges_xf_apply(xf,p,true) for p in nc.controls]
+        nc=NURBS.NURBSCurve(nc.degree,nc.knots,controls,nc.weights)
+    end
+    n=length(nc.controls);nknots=length(nc.knots)
+    i=8+nknots+n+3n
+    lo,hi=nc.knots[nc.degree+1],nc.knots[end-nc.degree]
+    v0=length(rec)>=i+1 ? rec[i] : lo
+    v1=length(rec)>=i+1 ? rec[i+1] : hi
+    (isfinite(v0) && isfinite(v1)) || throw(ArgumentError(
+        "$caller: IGES B-spline curve #$de has a non-finite range"))
+    v0=clamp(v0,lo,hi);v1=clamp(v1,lo,hi)
+    v1>v0 || throw(ArgumentError(
+        "$caller: IGES B-spline curve #$de has an empty range"))
+    return nc,v0,v1
+end
+
+# A rigid DE-7 transform applied to a tensor surface's control net (exact:
+# rational B-splines are affine invariant).
+function _occ_iges_xf_surface(xf,ns::NURBS.NURBSSurface)
+    xf===nothing && return ns
+    controls=Matrix{NTuple{3,Float64}}(undef,size(ns.controls))
+    for idx in eachindex(ns.controls)
+        controls[idx]=BRep._iges_xf_apply(xf,ns.controls[idx],true)
+    end
+    return NURBS.NURBSSurface(ns.degree_u,ns.degree_v,ns.knots_u,ns.knots_v,
+                              controls,ns.weights)
+end
+
+# The start point of a directrix/generatrix curve, under its own DE-7
+# transform: a line's first point, an arc's start, a B-spline at V0.
+function _occ_iges_curve_start(ctx::_OCCIgesCtx,de::Int)
+    t=get(ctx.types,de,0);caller=ctx.caller
+    t==110 && return first(_occ_iges_line_ends(ctx,de))
+    if t==100
+        rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
+        length(rec)>=8 || throw(ArgumentError(
+            "$caller: IGES arc #$de is truncated"))
+        return _occ_iges_pt(ctx,de,(rec[5],rec[6],rec[2]))
+    elseif t==126
+        nc,v0,_=_occ_iges_bspline126(ctx,de)
+        return NURBS.nurbs_eval(nc,v0)
+    end
+    throw(ArgumentError(
+        "$caller: IGES generatrix entity #$de has unsupported type $t"))
+end
+
 # Simple curve de → (geometry entity id, transformed stored endpoints).
 # 102 expands at the edge layer so it is rejected here.
 function _occ_iges_curve_geom!(ctx::_OCCIgesCtx,de::Int)
     id=get(ctx.geom,de,nothing)
     id!==nothing && return id,ctx.geom_ends[de]
-    push!(ctx.referenced,de)
     t=get(ctx.types,de,0);caller=ctx.caller
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     if t==110
@@ -295,25 +330,7 @@ function _occ_iges_curve_geom!(ctx::_OCCIgesCtx,de::Int)
         ent=_occ_iges_ent!(ctx,"CIRCLE",("",(:ref,plc),r))
         ends=(S,E)
     elseif t==126
-        nc=BRep._iges_nurbs_curve(rec)
-        xf=_occ_iges_xf(ctx,de)
-        if xf!==nothing
-            controls=NTuple{3,Float64}[
-                BRep._iges_xf_apply(xf,p,true) for p in nc.controls]
-            nc=NURBS.NURBSCurve(nc.degree,nc.knots,controls,nc.weights)
-        end
-        # V0/V1 follow the control block, before the unit normal.
-        n=length(nc.controls);nknots=length(nc.knots)
-        i=8+nknots+n+3n
-        # the curve's domain, also for an unclamped knot vector
-        lo,hi=nc.knots[nc.degree+1],nc.knots[end-nc.degree]
-        v0=length(rec)>=i+1 ? rec[i] : lo
-        v1=length(rec)>=i+1 ? rec[i+1] : hi
-        (isfinite(v0) && isfinite(v1)) || throw(ArgumentError(
-            "$caller: IGES B-spline curve #$de has a non-finite range"))
-        v0=clamp(v0,lo,hi);v1=clamp(v1,lo,hi)
-        v1>v0 || throw(ArgumentError(
-            "$caller: IGES B-spline curve #$de has an empty range"))
+        nc,v0,v1=_occ_iges_bspline126(ctx,de)
         ends=(NURBS.nurbs_eval(nc,v0),NURBS.nurbs_eval(nc,v1))
         id=_occ_iges_bspline_curve_ent!(ctx,nc)
         ctx.geom[de]=id;ctx.geom_ends[de]=ends
@@ -326,37 +343,44 @@ function _occ_iges_curve_geom!(ctx::_OCCIgesCtx,de::Int)
     return ent.id,ends
 end
 
-# A generatrix de → NURBSCurve for the 120/122 tensor fallback.
+# The part of a NURBS curve over [a,b] ⊆ its domain as a clamped curve:
+# Boehm insertion brings both ends to multiplicity p, after which the
+# poles between them span exactly [a,b] (the same locus and parameter).
+function _occ_iges_nurbs_segment(nc::NURBS.NURBSCurve,a::Float64,b::Float64)
+    p=nc.degree
+    c=nc
+    for u in (a,b),_ in count(==(u),c.knots)+1:p
+        c=_loft_nc_insert(c,u)
+    end
+    U=c.knots
+    e=findlast(==(a),U);s2=findfirst(==(b),U)
+    first_pole,last_pole=e-p,s2-1
+    (first_pole==1 && last_pole==length(c.controls) &&
+     e==p+1 && s2==length(U)-p) && return c
+    knots=Float64[fill(a,p+1);U[e+1:s2-1];fill(b,p+1)]
+    return NURBS.NURBSCurve(p,knots,c.controls[first_pole:last_pole],
+                            c.weights[first_pole:last_pole])
+end
+
+# A generatrix de → NURBSCurve for the 120/122 tensor fallback, under the
+# curve's own DE-7 transform and over its IGES range (a B-spline's
+# [V0,V1], an arc from its start counterclockwise to its end).
 function _occ_iges_generatrix_nurbs(ctx::_OCCIgesCtx,de::Int)
     t=get(ctx.types,de,0);caller=ctx.caller
-    if t==110 || t==126
-        t==126 || begin
-            rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
-            length(rec)>=7 || throw(ArgumentError(
-                "$caller: IGES line #$de is truncated"))
-            push!(ctx.referenced,de)
-            p1=_occ_iges_pt(ctx,de,(rec[2],rec[3],rec[4]))
-            p2=_occ_iges_pt(ctx,de,(rec[5],rec[6],rec[7]))
-            d=BRep._brep_vsub(p2,p1)
-            len=sqrt(BRep._brep_vdot(d,d))
-            len>0 || throw(ArgumentError(
-                "$caller: IGES line #$de has zero length"))
-            return NURBS.NURBSCurve(1,[0.0,0.0,len,len],
-                [p1,p2],[1.0,1.0])
-        end
-        rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
-        push!(ctx.referenced,de)
-        nc=BRep._iges_nurbs_curve(rec)
-        xf=_occ_iges_xf(ctx,de)
-        xf===nothing && return nc
-        controls=NTuple{3,Float64}[
-            BRep._iges_xf_apply(xf,p,true) for p in nc.controls]
-        return NURBS.NURBSCurve(nc.degree,nc.knots,controls,nc.weights)
+    if t==110
+        p1,p2=_occ_iges_line_ends(ctx,de)
+        d=BRep._brep_vsub(p2,p1)
+        len=sqrt(BRep._brep_vdot(d,d))
+        len>0 || throw(ArgumentError(
+            "$caller: IGES line #$de has zero length"))
+        return NURBS.NURBSCurve(1,[0.0,0.0,len,len],[p1,p2],[1.0,1.0])
+    elseif t==126
+        nc,v0,v1=_occ_iges_bspline126(ctx,de)
+        return _occ_iges_nurbs_segment(nc,v0,v1)
     elseif t==100
         rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
         length(rec)>=8 || throw(ArgumentError(
             "$caller: IGES arc #$de is truncated"))
-        push!(ctx.referenced,de)
         zl,xc,yc,xs,ys,xe,ye=rec[2],rec[3],rec[4],
             rec[5],rec[6],rec[7],rec[8]
         C=_occ_iges_pt(ctx,de,(xc,yc,zl))
@@ -371,10 +395,11 @@ function _occ_iges_generatrix_nurbs(ctx::_OCCIgesCtx,de::Int)
         re=BRep._brep_vsub(E,C)
         closed=sqrt(BRep._brep_vdot(BRep._brep_vsub(E,S),
                     BRep._brep_vsub(E,S)))<=1e-9*max(1.0,r)
-        ta=0.0
-        tb=atan(BRep._brep_vdot(re,Y),BRep._brep_vdot(re,X))
-        tb<=ta && (tb+= closed ? 2π : 2π-mod(ta-tb,2π))
-        return _occ_iges_arc_nurbs(C,X,n,r,ta,tb)
+        # Counterclockwise from S (angle 0) to E: atan2 lies in (-pi,pi],
+        # so a sweep beyond pi wraps once (it was shortened to 2pi+2tb).
+        tb=closed ? 2π : atan(BRep._brep_vdot(re,Y),BRep._brep_vdot(re,X))
+        tb<=0 && (tb+=2π)
+        return _occ_iges_arc_nurbs(C,X,n,r,0.0,tb)
     end
     throw(ArgumentError(
         "$caller: IGES generatrix entity #$de has unsupported type $t"))
@@ -447,13 +472,22 @@ function _occ_iges_plane_ent!(ctx::_OCCIgesCtx,loc,axis,x)
     return _occ_iges_ent!(ctx,"PLANE",("",(:ref,plc))).id
 end
 
+# A placement (location, axis, reference direction) given in an entity's
+# definition space, mapped to model space by its rigid DE-7 transform.
+function _occ_iges_xf_plc!(ctx::_OCCIgesCtx,xf,loc,axis,x)
+    xf===nothing && return _occ_iges_plc!(ctx,loc,axis,x)
+    caller=ctx.caller
+    n=BRep._brep_vunit(BRep._iges_xf_apply(xf,axis,false),caller)
+    return _occ_iges_plc!(ctx,BRep._iges_xf_apply(xf,loc,true),n,
+        BRep._brep_ortho(BRep._iges_xf_apply(xf,x,false),n,caller))
+end
+
 # Point (116) / direction (123) readers — each record's own DE
 # transform applies to its stored data.
 function _occ_iges_point116(ctx::_OCCIgesCtx,de::Int)
     get(ctx.types,de,0)==116 || throw(ArgumentError(
         "$(ctx.caller): referenced entity #$de is not a Point " *
         "(type 116)"))
-    push!(ctx.referenced,de)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,ctx.caller)
     length(rec)>=4 || throw(ArgumentError(
         "$(ctx.caller): IGES point #$de is truncated"))
@@ -464,7 +498,6 @@ function _occ_iges_dir123(ctx::_OCCIgesCtx,de::Int)
     get(ctx.types,de,0)==123 || throw(ArgumentError(
         "$(ctx.caller): referenced entity #$de is not a Direction " *
         "(type 123)"))
-    push!(ctx.referenced,de)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,ctx.caller)
     length(rec)>=4 || throw(ArgumentError(
         "$(ctx.caller): IGES direction #$de is truncated"))
@@ -477,7 +510,6 @@ function _occ_iges_line_ends(ctx::_OCCIgesCtx,de::Int)
     get(ctx.types,de,0)==110 || throw(ArgumentError(
         "$(ctx.caller): referenced entity #$de is not a Line " *
         "(type 110)"))
-    push!(ctx.referenced,de)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,ctx.caller)
     length(rec)>=7 || throw(ArgumentError(
         "$(ctx.caller): IGES line #$de is truncated"))
@@ -488,7 +520,6 @@ end
 function _occ_iges_surface_ent!(ctx::_OCCIgesCtx,de::Int;
                                 bounded_root::Bool=false)
     id=get(ctx.surf,de,nothing);id!==nothing && return id
-    push!(ctx.referenced,de)
     t=get(ctx.types,de,0);caller=ctx.caller
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     if t==108
@@ -518,11 +549,8 @@ function _occ_iges_surface_ent!(ctx::_OCCIgesCtx,de::Int;
                 BRep._iges_param_int(rec,4,caller,
                     "plane surface reference direction")),n,caller) :
             BRep._brep_default_x(n,caller)
-        xf=_occ_iges_xf(ctx,de)
-        loc=BRep._iges_xf_apply(xf,loc,true)
-        n=BRep._brep_vunit(BRep._iges_xf_apply(xf,n,false),caller)
-        x=BRep._brep_ortho(BRep._iges_xf_apply(xf,x,false),n,caller)
-        id=_occ_iges_plane_ent!(ctx,loc,n,x)
+        id=_occ_iges_ent!(ctx,"PLANE",
+            ("",(:ref,_occ_iges_xf_plc!(ctx,_occ_iges_xf(ctx,de),loc,n,x)))).id
     elseif t==198
         length(rec)>=5 || throw(ArgumentError(
             "$caller: IGES toroidal surface #$de is truncated"))
@@ -540,11 +568,7 @@ function _occ_iges_surface_ent!(ctx::_OCCIgesCtx,de::Int;
                 BRep._iges_param_int(rec,6,caller,
                     "torus reference direction")),n,caller) :
             BRep._brep_default_x(n,caller)
-        xf=_occ_iges_xf(ctx,de)
-        C=BRep._iges_xf_apply(xf,C,true)
-        n=BRep._brep_vunit(BRep._iges_xf_apply(xf,n,false),caller)
-        x=BRep._brep_ortho(BRep._iges_xf_apply(xf,x,false),n,caller)
-        plc=_occ_iges_plc!(ctx,C,n,x)
+        plc=_occ_iges_xf_plc!(ctx,_occ_iges_xf(ctx,de),C,n,x)
         id=_occ_iges_ent!(ctx,"TOROIDAL_SURFACE",
             ("",(:ref,plc),R,r)).id
     elseif t==120
@@ -552,18 +576,8 @@ function _occ_iges_surface_ent!(ctx::_OCCIgesCtx,de::Int;
     elseif t==122
         id=_occ_iges_surf122!(ctx,de,rec;bounded_root=bounded_root)
     elseif t==128
-        ns=BRep._iges_nurbs_surface(rec)
-        xf=_occ_iges_xf(ctx,de)
-        if xf!==nothing
-            controls=Matrix{NTuple{3,Float64}}(undef,
-                size(ns.controls,1),size(ns.controls,2))
-            for idx in eachindex(ns.controls)
-                controls[idx]=BRep._iges_xf_apply(xf,
-                    ns.controls[idx],true)
-            end
-            ns=NURBS.NURBSSurface(ns.degree_u,ns.degree_v,
-                ns.knots_u,ns.knots_v,controls,ns.weights)
-        end
+        ns=_occ_iges_xf_surface(_occ_iges_xf(ctx,de),
+            BRep._iges_nurbs_surface(rec))
         id=_occ_iges_bspline_surf_ent!(ctx,ns)
     else
         throw(ArgumentError(
@@ -582,6 +596,11 @@ end
 # the analytic record only when it is closed in both directions (a
 # torus); every other generatrix takes the tensor revolve whose
 # natural domain is the (sweep × generatrix) box.
+#
+# The axis and generatrix are read in the 120's definition space (each
+# under its own DE-7 transform); the 120's own transform then maps the
+# surface to model space, as OpenCASCADE moves the revolved face by it
+# (a Gmsh-written cone lies under diag(1,-1,-1)).
 function _occ_iges_surf120!(ctx::_OCCIgesCtx,de::Int,rec;
                             bounded_root::Bool=false)
     caller=ctx.caller
@@ -592,6 +611,7 @@ function _occ_iges_surf120!(ctx::_OCCIgesCtx,de::Int,rec;
     sa,ea=rec[4],rec[5]
     (isfinite(sa) && isfinite(ea) && ea>sa) || throw(ArgumentError(
         "$caller: surface of revolution #$de has an invalid sweep"))
+    xf=_occ_iges_xf(ctx,de)
     p1,p2=_occ_iges_line_ends(ctx,lde)
     axis=BRep._brep_vunit(BRep._brep_vsub(p2,p1),caller)
     A0=p1
@@ -619,7 +639,7 @@ function _occ_iges_surf120!(ctx::_OCCIgesCtx,de::Int,rec;
             loc=(A0[1]+axis[1]*axial,A0[2]+axis[2]*axial,
                  A0[3]+axis[3]*axial)
             X=BRep._brep_vunit(rad,caller)
-            plc=_occ_iges_plc!(ctx,loc,axis,X)
+            plc=_occ_iges_xf_plc!(ctx,xf,loc,axis,X)
             return _occ_iges_ent!(ctx,"CYLINDRICAL_SURFACE",
                 ("",(:ref,plc),rho)).id
         end
@@ -643,7 +663,7 @@ function _occ_iges_surf120!(ctx::_OCCIgesCtx,de::Int,rec;
                     ((g1[1]+g2[1])/2,(g1[2]+g2[2])/2,(g1[3]+g2[3])/2),
                     apex)
                 X=BRep._brep_ortho(mid,ax,caller)
-                plc=_occ_iges_plc!(ctx,apex,ax,X)
+                plc=_occ_iges_xf_plc!(ctx,xf,apex,ax,X)
                 return _occ_iges_ent!(ctx,"CONICAL_SURFACE",
                     ("",(:ref,plc),0.0,alpha)).id
             end
@@ -680,7 +700,7 @@ function _occ_iges_surf120!(ctx::_OCCIgesCtx,de::Int,rec;
                 center=(A0[1]+axis[1]*axial,A0[2]+axis[2]*axial,
                         A0[3]+axis[3]*axial)
                 X=BRep._brep_vunit(radial,caller)
-                plc=_occ_iges_plc!(ctx,center,axis,X)
+                plc=_occ_iges_xf_plc!(ctx,xf,center,axis,X)
                 return _occ_iges_ent!(ctx,"TOROIDAL_SURFACE",
                     ("",(:ref,plc),R,rl)).id
             end
@@ -688,7 +708,7 @@ function _occ_iges_surf120!(ctx::_OCCIgesCtx,de::Int,rec;
     end
     gen=_occ_iges_generatrix_nurbs(ctx,gde)
     ns=_occ_iges_revolve_surface(gen,A0,axis,sa,ea,caller)
-    return _occ_iges_bspline_surf_ent!(ctx,ns)
+    return _occ_iges_bspline_surf_ent!(ctx,_occ_iges_xf_surface(xf,ns))
 end
 
 # Type 122 tabulated cylinder: a line generatrix gives a plane strip,
@@ -696,6 +716,11 @@ end
 # else is the exact NURBS extrusion of the generatrix. A bare root
 # always binds the extruded tensor — its natural domain is bounded
 # where the analytic plane/cylinder records are not.
+#
+# IGES 5.3 §4.19: the generatrix runs from the directrix's start point to
+# L=(LX,LY,LZ), both in the 122's definition space (the directrix under
+# its own DE-7 transform); the 122's own transform then maps the surface
+# to model space. L read as the displacement itself tilted every strip.
 function _occ_iges_surf122!(ctx::_OCCIgesCtx,de::Int,rec;
                             bounded_root::Bool=false)
     caller=ctx.caller
@@ -703,12 +728,15 @@ function _occ_iges_surf122!(ctx::_OCCIgesCtx,de::Int,rec;
         "$caller: tabulated cylinder #$de is truncated"))
     gde=BRep._iges_param_int(rec,2,caller,
         "tabulated cylinder generatrix")
-    disp=(rec[3],rec[4],rec[5])
-    all(isfinite,disp) || throw(ArgumentError(
-        "$caller: tabulated cylinder #$de has a non-finite direction"))
+    L=(rec[3],rec[4],rec[5])
+    all(isfinite,L) || throw(ArgumentError(
+        "$caller: tabulated cylinder #$de has a non-finite generatrix " *
+        "end point"))
+    xf=_occ_iges_xf(ctx,de)
+    disp=BRep._brep_vsub(L,_occ_iges_curve_start(ctx,gde))
     dlen=sqrt(BRep._brep_vdot(disp,disp))
-    dlen>0 || throw(ArgumentError(
-        "$caller: tabulated cylinder #$de has a zero direction"))
+    (isfinite(dlen) && dlen>0) || throw(ArgumentError(
+        "$caller: tabulated cylinder #$de has a zero-length generatrix"))
     dhat=(disp[1]/dlen,disp[2]/dlen,disp[3]/dlen)
     gt=get(ctx.types,gde,0)
     tol=1e-9
@@ -726,7 +754,8 @@ function _occ_iges_surf122!(ctx::_OCCIgesCtx,de::Int,rec;
             "$caller: tabulated cylinder #$de sweeps along its own " *
             "generatrix — degenerate surface"))
         n=(n[1]/nn,n[2]/nn,n[3]/nn)
-        return _occ_iges_plane_ent!(ctx,g1,n,ghat)
+        return _occ_iges_ent!(ctx,"PLANE",
+            ("",(:ref,_occ_iges_xf_plc!(ctx,xf,g1,n,ghat)))).id
     elseif !bounded_root && gt==100
         grec=BRep._iges_rec(ctx.params,ctx.bad,gde,caller)
         length(grec)>=8 || throw(ArgumentError(
@@ -742,54 +771,138 @@ function _occ_iges_surf122!(ctx::_OCCIgesCtx,de::Int,rec;
             sgn=BRep._brep_vdot(dhat,an)>0 ? 1.0 : -1.0
             ax=(sgn*dhat[1],sgn*dhat[2],sgn*dhat[3])
             X=BRep._brep_vunit(rad,caller)
-            plc=_occ_iges_plc!(ctx,C,ax,X)
+            plc=_occ_iges_xf_plc!(ctx,xf,C,ax,X)
             return _occ_iges_ent!(ctx,"CYLINDRICAL_SURFACE",
                 ("",(:ref,plc),rl)).id
         end
     end
     gen=_occ_iges_generatrix_nurbs(ctx,gde)
     ns=_occ_iges_extrude_surface(gen,disp)
-    return _occ_iges_bspline_surf_ent!(ctx,ns)
+    return _occ_iges_bspline_surf_ent!(ctx,_occ_iges_xf_surface(xf,ns))
 end
 
 # ── edges and boundary loops ──────────────────────────────────────────
 
-# Canonical coincidence signature so a boundary's duplicated seam
-# curves weld into one EDGE_CURVE (STEP's shared-edge semantics).
-# Splines key on their entity id only — coincident NURBS pairs are not
-# hashed.
-function _occ_iges_edge_signature(ctx::_OCCIgesCtx,de::Int,pa,pb)
-    t=get(ctx.types,de,0)
-    lo,hi=pa<pb ? (pa,pb) : (pb,pa)
-    if t==110
-        return (:line,lo,hi)
-    elseif t==100
-        ent=ctx.entities[ctx.geom[de]]
+# Geometric identity of a line or arc segment traversed pa→pb, for the
+# seam weld: its kind, ends, the point halfway along it (complementary
+# semicircles share their ends but not this point) and, for an arc, its
+# circle. `nothing` for B-splines, which weld by entity only.
+function _occ_iges_segment_probe(ctx::_OCCIgesCtx,cent::Int,pa,pb)
+    ent=ctx.entities[cent]
+    if ent.kind=="LINE"
+        mid=((pa[1]+pb[1])/2,(pa[2]+pb[2])/2,(pa[3]+pb[3])/2)
+        return (kind=:line,pa=pa,pb=pb,mid=mid,center=mid,r=0.0,
+                n=(0.0,0.0,0.0))
+    elseif ent.kind=="CIRCLE"
         plc=BRep._deref_entity(ctx.entities,ent.args[2])
         C=BRep._deref_point(ctx.entities,plc.args[2])
         n=BRep._deref_direction(ctx.entities,plc.args[3])
-        r=ent.args[3]
-        return (:circle,C,r,abs(n[1]),abs(n[2]),abs(n[3]),lo,hi)
+        X=BRep._deref_direction(ctx.entities,plc.args[4])
+        Y=BRep._brep_vcross(n,X)
+        r=Float64(ent.args[3])
+        angle(p)=(d=BRep._brep_vsub(p,C);
+            atan(BRep._brep_vdot(d,Y),BRep._brep_vdot(d,X)))
+        # an IGES arc runs counterclockwise about n from its start
+        ta=angle(pa)
+        sweep=_model_occ_vertices_coincide(pa,pb) ? 2π :
+            mod(angle(pb)-ta,2π)
+        sm,cm=sincos(ta+sweep/2)
+        mid=(C[1]+r*(cm*X[1]+sm*Y[1]),C[2]+r*(cm*X[2]+sm*Y[2]),
+             C[3]+r*(cm*X[3]+sm*Y[3]))
+        return (kind=:circle,pa=pa,pb=pb,mid=mid,center=C,r=r,n=n)
     end
-    return (:entity,de)
+    return nothing
+end
+
+function _occ_iges_edge_probe(ctx::_OCCIgesCtx,ecid::Int)
+    ec=ctx.entities[ecid]
+    return _occ_iges_segment_probe(ctx,ec.args[4][2],
+        BRep._step_vertex_point(ctx.entities,ec.args[2]),
+        BRep._step_vertex_point(ctx.entities,ec.args[3]))
+end
+
+# Weld cells: the line/arc EDGE_CURVEs of one binding unit are filed in
+# `synth.ecmap` under (:weld, cell, k) by the cell of their halfway point
+# ((:weld, cell, 0) holds the count), so a probe compares only the edges of
+# the 27 neighbouring cells — coincident points lie within one cell.
+_occ_iges_weld_cell(p)=(floor(p[1]/1e-5),floor(p[2]/1e-5),floor(p[3]/1e-5))
+
+function _occ_iges_weld_file!(synth::_OCCIgesSynth,ecid::Int,probe)
+    cell=_occ_iges_weld_cell(probe.mid)
+    k=get(synth.ecmap,(:weld,cell,0),0)+1
+    synth.ecmap[(:weld,cell,0)]=k
+    synth.ecmap[(:weld,cell,k)]=ecid
+    return nothing
+end
+
+# The existing edge this segment duplicates, as (ecid, rev), or nothing:
+# the same kind and circle, the same halfway point and both ends (either
+# order) within Precision::Confusion — the kernel's vertex-weld rule.
+# `rev` follows the traversal: an open copy is reversed when it starts at
+# the edge's end, a closed one when its circle turns the other way.
+function _occ_iges_weld_find(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,probe)
+    near=_model_occ_vertices_coincide
+    c=_occ_iges_weld_cell(probe.mid)
+    for dx in -1.0:1.0,dy in -1.0:1.0,dz in -1.0:1.0
+        cell=(c[1]+dx,c[2]+dy,c[3]+dz)
+        for k in 1:get(synth.ecmap,(:weld,cell,0),0)
+            ecid=synth.ecmap[(:weld,cell,k)]
+            rec=_occ_iges_edge_probe(ctx,ecid)
+            (rec.kind===probe.kind && near(rec.mid,probe.mid)) || continue
+            if rec.kind===:circle
+                (near(rec.center,probe.center) &&
+                 abs(rec.r-probe.r)<=_OCC_CONFUSION &&
+                 _occ_modulus(BRep._brep_vcross(rec.n,probe.n))<=1e-9) ||
+                    continue
+            end
+            if near(probe.pa,probe.pb)
+                near(rec.pa,probe.pa) || continue
+                return ecid,BRep._brep_vdot(rec.n,probe.n)<0
+            elseif near(rec.pa,probe.pa) && near(rec.pb,probe.pb)
+                return ecid,false
+            elseif near(rec.pa,probe.pb) && near(rec.pb,probe.pa)
+                return ecid,true
+            end
+        end
+    end
+    return nothing
 end
 
 # One (edge_curve_id, rev) use for a simple curve de bounded by pa→pb
-# (transformed positions). `key` overrides signature dedupe.
+# (transformed positions). `key` names an explicit shared edge (an edge
+# list entry, a UV segment); otherwise a line or arc that duplicates an
+# earlier edge of this binding unit — the coincident seam copies OCC
+# writes for a closed face — reuses that edge in its own direction, and a
+# B-spline reuses the edge of its own entity.
 function _occ_iges_edge_use!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                             de::Int,pa,pb;key=nothing,rev::Bool=false,
                             snappable::Bool=true)
-    ekey=key===nothing ?
-        _occ_iges_edge_signature(ctx,de,pa,pb) : key
-    ecid=get(synth.ecmap,ekey,nothing)
-    if ecid===nothing
-        cent,_=_occ_iges_curve_geom!(ctx,de)
-        ec=_occ_iges_ent!(ctx,"EDGE_CURVE",
-            ("",(:ref,_occ_iges_vert!(ctx,synth,pa)),
-             (:ref,_occ_iges_vert!(ctx,synth,pb)),(:ref,cent),".T."))
-        ecid=ec.id;synth.ecmap[ekey]=ecid
-        snappable && push!(synth.snappable,ecid)
+    newedge(cent)=_occ_iges_ent!(ctx,"EDGE_CURVE",
+        ("",(:ref,_occ_iges_vert!(ctx,synth,pa)),
+         (:ref,_occ_iges_vert!(ctx,synth,pb)),(:ref,cent),".T.")).id
+    if key!==nothing
+        ecid=get(synth.ecmap,key,nothing)
+        if ecid===nothing
+            cent,_=_occ_iges_curve_geom!(ctx,de)
+            ecid=newedge(cent);synth.ecmap[key]=ecid
+            snappable && push!(synth.snappable,ecid)
+        end
+        return (ecid,rev)
     end
+    cent,_=_occ_iges_curve_geom!(ctx,de)
+    probe=_occ_iges_segment_probe(ctx,cent,pa,pb)
+    hit=probe===nothing ? get(synth.ecmap,(:entity,de),nothing) :
+        _occ_iges_weld_find(ctx,synth,probe)
+    if hit!==nothing
+        ecid,reused_rev=hit isa Int ? (hit,false) : hit
+        # a shared edge keeps its vertices (no closing-junction rewrite)
+        delete!(synth.snappable,ecid)
+        return (ecid,reused_rev)
+    end
+    ecid=newedge(cent)
+    probe===nothing ? (synth.ecmap[(:entity,de)]=ecid) :
+        _occ_iges_weld_file!(synth,ecid,probe)
+    snappable && push!(synth.snappable,ecid)
     return (ecid,rev)
 end
 
@@ -819,7 +932,6 @@ function _occ_iges_502_point(ctx::_OCCIgesCtx,vde::Int,idx::Int)
     get(ctx.types,vde,0)==502 || throw(ArgumentError(
         "$(ctx.caller): edge references #$vde which is not a Vertex " *
         "List (type 502)"))
-    push!(ctx.referenced,vde)
     rec=BRep._iges_rec(ctx.params,ctx.bad,vde,ctx.caller)
     # compare the index, not 3idx (a huge index wrapped negative and read
     # the record out of bounds)
@@ -848,7 +960,6 @@ function _occ_iges_curve102_members(ctx::_OCCIgesCtx,de::Int)
         length(active)<128 || throw(ArgumentError(
             "$(ctx.caller): IGES composite nesting exceeds 128"))
         push!(active,id)
-        push!(ctx.referenced,id)
         rec=BRep._iges_rec(ctx.params,ctx.bad,id,ctx.caller)
         n=BRep._iges_param_int(rec,2,ctx.caller,"composite member count")
         1<=n<=length(rec)-2 || throw(ArgumentError(
@@ -866,7 +977,6 @@ end
 # A 504 edge-list member → uses (a composite member expands).
 function _occ_iges_edge504_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                 ede::Int,ndx::Int)
-    push!(ctx.referenced,ede)
     erec=BRep._iges_rec(ctx.params,ctx.bad,ede,ctx.caller)
     (1<=ndx<=(length(erec)-2)÷5) || throw(ArgumentError(
         "$(ctx.caller): edge list #$ede is truncated at edge $ndx"))
@@ -898,6 +1008,15 @@ function _occ_iges_edge504_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
         key=(:e504,ede,ndx),snappable=false)]
 end
 
+# Whether a parameter-space curve is lines only (110, or composites of
+# them), the curves a 190 chart wire carries.
+function _occ_iges_uv_lines(ctx::_OCCIgesCtx,de::Int)
+    t=get(ctx.types,de,0)
+    t==110 && return true
+    t==102 || return false
+    return all(m->get(ctx.types,m,0)==110,_occ_iges_curve102_members(ctx,de))
+end
+
 # UV-only boundary (a 142 with no model curve) → straight model-space
 # edges through a Form-1 190 chart — the `_iges_plane_uv_*` semantics of
 # the mesh path, mapped to EDGE_CURVEs instead of a vertex ring.
@@ -908,7 +1027,11 @@ function _occ_iges_uv_wire_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
     st==190 || throw(ArgumentError(
         "$caller: UV-only boundary #$bde needs a Form-1 plane surface " *
         "base — entity #$surf_de has type $st"))
-    context=(;forms=ctx.forms,transforms=ctx.transforms)
+    # The chart frame takes the plane's own matrix only, as `_occ_iges_xf`
+    # places the plane (a 124's DE-7 pointer does not chain in OCC).
+    transforms=Dict(de=>xf for (de,xf) in ctx.transforms
+                    if get(ctx.types,de,0)!=124)
+    context=(;forms=ctx.forms,transforms)
     origin,x,y=BRep._iges_plane_uv_frame(ctx.types,ctx.params,ctx.bad,
         surf_de,caller,context)
     segments=BRep._iges_plane_uv_segments(ctx.types,ctx.params,ctx.bad,
@@ -991,7 +1114,6 @@ end
 function _occ_iges_boundary_step!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                   de::Int,expected_surface::Int,prev_end,
                                   active::Set{Int})
-    push!(ctx.referenced,de)
     t=get(ctx.types,de,0);caller=ctx.caller
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     if t==142
@@ -1005,6 +1127,14 @@ function _occ_iges_boundary_step!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
             "expected #$expected_surface"))
         pde=BRep._iges_param_int(rec,4,caller,"parametric curve")
         cde=BRep._iges_param_int(rec,5,caller,"model-space curve")
+        # PREF=1 names the parameter-space curve as the one to use, and
+        # OpenCASCADE's reader takes it (read.surfacecurve.mode 0): on a
+        # 190 Form-1 plane its chart carries it, under the plane's own
+        # matrix (the model curves of brep_plane190_chain_model_box.igs lie
+        # where the chain would put them, Gmsh 4.15.2 uses the chart).
+        (rec[6]==1 && pde!=0 && get(ctx.types,surf,0)==190 &&
+         get(ctx.forms,surf,0)==1 && _occ_iges_uv_lines(ctx,pde)) &&
+            return _occ_iges_uv_wire_uses!(ctx,synth,de,pde,surf)
         cde!=0 && return _occ_iges_boundary_uses!(ctx,synth,cde;
             prev_end=prev_end,active=active)
         pde!=0 || throw(ArgumentError(
@@ -1141,6 +1271,69 @@ function _occ_iges_loop_bound!(ctx::_OCCIgesCtx,uses;outer::Bool)
         ("",(:ref,loop.id),".T.")).id
 end
 
+# The points where a surface collapses a whole parameter line — the pole
+# of a revolve whose generatrix touches its axis (a sphere, an apex cone)
+# or a cone's apex.
+function _occ_iges_surface_poles(ctx::_OCCIgesCtx,surf_ent::Int)
+    ent=ctx.entities[surf_ent]
+    poles=NTuple{3,Float64}[]
+    if ent.kind=="CONICAL_SURFACE" && Float64(ent.args[3])==0.0
+        plc=BRep._deref_entity(ctx.entities,ent.args[2])
+        push!(poles,BRep._deref_point(ctx.entities,plc.args[2]))
+    elseif ent.kind in ("B_SPLINE_SURFACE_WITH_KNOTS","COMPLEX")
+        ns=BRep._step_nurbs_surface(ent,ctx.entities)
+        ns===nothing && return poles
+        for (fixed,knots,p) in ((:u,ns.knots_u,ns.degree_u),
+                                (:v,ns.knots_v,ns.degree_v)),
+                value in (knots[p+1],knots[end-p])
+            side=_occ_iges_iso_curve(ns,fixed,value).controls
+            all(q->_model_occ_vertices_coincide(q,side[1]),side) &&
+                push!(poles,side[1])
+        end
+    end
+    return poles
+end
+
+# A wire through a pole meets it at two different chart points, so
+# OpenCASCADE's reader adds a degenerate edge there (Gmsh 4.15.2 reads a
+# Gmsh-written sphere's seam pair with one at each pole); without it the
+# sphere's chart wire did not close and meshing threw in insert_segment!.
+# The degenerate use is a closed LINE edge at the junction vertex, which
+# the STEP importer binds as its pole connector.
+function _occ_iges_pole_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
+                              uses::Vector{Tuple{Int,Bool}},poles)
+    isempty(poles) && return uses
+    # a use that is itself a pole edge: a closed LINE (a degenerate edge)
+    # or a B-spline whose poles all coincide (a natural chart's collapsed
+    # side)
+    collapsed(use)=begin
+        a,b=_occ_iges_use_ends(ctx,use)
+        _model_occ_vertices_coincide(a,b) || return false
+        curve=ctx.entities[ctx.entities[use[1]].args[4][2]]
+        curve.kind=="LINE" && return true
+        nc=BRep._step_nurbs_curve(curve,ctx.entities)
+        nc!==nothing &&
+            all(q->_model_occ_vertices_coincide(q,a),nc.controls)
+    end
+    out=Tuple{Int,Bool}[]
+    n=length(uses)
+    for (i,use) in enumerate(uses)
+        push!(out,use)
+        next=uses[mod1(i+1,n)]
+        q=_occ_iges_use_end(ctx,use)
+        any(p->_model_occ_vertices_coincide(q,p),poles) || continue
+        (collapsed(use) || collapsed(next)) && continue
+        vid=_occ_iges_vert!(ctx,synth,q)
+        vec=_occ_iges_ent!(ctx,"VECTOR",
+            ("",(:ref,_occ_iges_dir!(ctx,(1.0,0.0,0.0))),1.0))
+        line=_occ_iges_ent!(ctx,"LINE",
+            ("",(:ref,_occ_iges_cp!(ctx,q)),(:ref,vec.id)))
+        push!(out,(_occ_iges_ent!(ctx,"EDGE_CURVE",
+            ("",(:ref,vid),(:ref,vid),(:ref,line.id),".T.")).id,false))
+    end
+    return out
+end
+
 # Synthesize one ADVANCED_FACE over `surf_ent` from per-loop uses
 # lists; `outer` is the designated outer loop index (0 → resolve by
 # containment). `sense` is the ADVANCED_FACE same_sense flag.
@@ -1156,6 +1349,9 @@ function _occ_iges_synth_face!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
         idx=findfirst(==(first(ordered)),rings)
         outer=idx===nothing ? 1 : idx
     end
+    poles=_occ_iges_surface_poles(ctx,surf_ent)
+    loop_uses=[_occ_iges_pole_uses!(ctx,synth,uses,poles)
+               for uses in loop_uses]
     bounds=Any[]
     for (i,uses) in enumerate(loop_uses)
         isempty(uses) && throw(ArgumentError(
@@ -1216,21 +1412,6 @@ function _occ_iges_iso_curve(ns::NURBS.NURBSSurface,fixed::Symbol,
     end
 end
 
-# Two NURBS curves coincide geometrically when sampled positions agree
-# — welds a periodic patch's iso-curve pair into one seam edge.
-function _occ_iges_curves_coincide(a::NURBS.NURBSCurve,b::NURBS.NURBSCurve)
-    tol=1e-9*max(1.0,
-        maximum(sqrt(BRep._brep_vdot(p,p)) for p in a.controls))
-    for k in 0:8
-        ta=a.knots[1]+(a.knots[end]-a.knots[1])*k/8
-        tb=b.knots[1]+(b.knots[end]-b.knots[1])*k/8
-        d=BRep._brep_vsub(NURBS.nurbs_eval(a,ta),
-                          NURBS.nurbs_eval(b,tb))
-        BRep._brep_vdot(d,d)<=tol*tol || return false
-    end
-    return true
-end
-
 # Natural (u,v)-box boundary of a tensor_bspline surface entity —
 # four iso-curves wound CCW in parameter space.
 function _occ_iges_natural_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
@@ -1240,8 +1421,9 @@ function _occ_iges_natural_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
     ns===nothing && throw(ArgumentError(
         "$(ctx.caller): natural-boundary synthesis needs a B-spline " *
         "surface (saw $(ent.kind) #$surf_ent_id)"))
-    u0,u1=ns.knots_u[1],ns.knots_u[end]
-    v0,v1=ns.knots_v[1],ns.knots_v[end]
+    # the patch's domain [u_(p+1), u_(m-p)], also for unclamped knots
+    u0,u1=ns.knots_u[ns.degree_u+1],ns.knots_u[end-ns.degree_u]
+    v0,v1=ns.knots_v[ns.degree_v+1],ns.knots_v[end-ns.degree_v]
     function viso(value,pa,pb)
         nc=_occ_iges_iso_curve(ns,:v,value)
         cid=_occ_iges_bspline_curve_ent!(ctx,nc)
@@ -1263,15 +1445,14 @@ function _occ_iges_natural_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
     e_v1=viso(v1,p(u0,v1),p(u1,v1))
     e_u0=uiso(u0,p(u0,v0),p(u0,v1))
     e_u1=uiso(u1,p(u1,v0),p(u1,v1))
-    # Periodic seam welding — coincident iso-curve pairs collapse to
-    # one shared edge used in both directions.
-    ncv(id)=BRep._step_nurbs_curve(
-        ctx.entities[ctx.entities[id].args[4][2]],ctx.entities)
-    cv0,cv1,cu0,cu1=ncv(e_v0),ncv(e_v1),ncv(e_u0),ncv(e_u1)
-    cu0!==nothing && cu1!==nothing &&
-        _occ_iges_curves_coincide(cu0,cu1) && (e_u1=e_u0)
-    cv0!==nothing && cv1!==nothing &&
-        _occ_iges_curves_coincide(cv0,cv1) && (e_v1=e_v0)
+    # Periodic seam welding: an iso-curve pair collapses to one edge used
+    # in both directions only when the exact seam certificate (Bernstein
+    # bounds over the whole domain, as for BREP natural faces) closes it.
+    # Nine samples welded u=0 and u=1 of seam_gap128.igs although they are
+    # 30.93 apart at v=1/16 (Gmsh 4.15.2 keeps 4 curves).
+    patch=(patch=_ModelNURBSSurface(:bspline,ns),)
+    _model_nurbs_patch_seam_period(patch,1)>0 && (e_u1=e_u0)
+    _model_nurbs_patch_seam_period(patch,2)>0 && (e_v1=e_v0)
     # CCW in (u,v): v0 forward, u1 forward, v1 reversed, u0 reversed.
     return Tuple{Int,Bool}[(e_v0,false),(e_u1,false),
                             (e_v1,true),(e_u0,true)]
@@ -1318,7 +1499,6 @@ end
 function _occ_iges_face144_loops!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                  de::Int)
     caller=ctx.caller
-    push!(ctx.referenced,de)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     length(rec)>=5 || throw(ArgumentError(
         "$caller: trimmed surface #$de is truncated"))
@@ -1361,7 +1541,6 @@ end
 function _occ_iges_bounded_loops!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                  de::Int)
     caller=ctx.caller
-    push!(ctx.referenced,de)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     length(rec)>=4 || throw(ArgumentError(
         "$caller: bounded surface #$de is truncated"))
@@ -1387,7 +1566,6 @@ end
 function _occ_iges_face510_loops!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                  de::Int)
     caller=ctx.caller
-    push!(ctx.referenced,de)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     length(rec)>=4 || throw(ArgumentError(
         "$caller: face #$de is truncated"))
@@ -1413,11 +1591,10 @@ function _occ_iges_face510_loops!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
     return surf_de,loops,outer
 end
 
-# Bind one IGES face through a synthesized ADVANCED_FACE.
-function _occ_iges_bind_face!(m,ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
-                            d::_OCCImportDedupe,st::_OCCImportStructural,
-                            surf_de::Int,loops,outer::Int,sense::Bool,
-                            curvekinds)
+# The ADVANCED_FACE id of one IGES face over `surf_de`: its loops' uses,
+# or the surface's natural wire (`loops === :natural`).
+function _occ_iges_face_entity!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
+                                surf_de::Int,loops,outer::Int,sense::Bool)
     caller=ctx.caller
     surf_ent=_occ_iges_surface_ent!(ctx,surf_de)
     if loops===:natural
@@ -1433,19 +1610,44 @@ function _occ_iges_bind_face!(m,ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
         end
         loops=[uses];outer=1
     end
-    fe=_occ_iges_synth_face!(ctx,synth,surf_ent,loops;outer=outer,
-        sense=sense)
-    ftag,_=_occ_import_step_face(m,d,st,m.occ_kernel,ctx.entities,
-        ctx.entities[fe.id],curvekinds,caller)
-    return ftag
+    return _occ_iges_synth_face!(ctx,synth,surf_ent,loops;outer=outer,
+        sense=sense).id
 end
 
-# One MSBO (186) → synthesized BREP → `_occ_import_step_solid` →
-# [(3,tag)]. All shells/faces share one synth table so coincident
-# vertices and edge-list members weld like shared STEP topology.
-function _occ_iges_bind_msbo!(m,ctx::_OCCIgesCtx,de::Int)
+# The ADVANCED_FACE ids of a 514 shell's faces, synthesized in `synth`
+# (one binding unit: its edge-list members and vertices weld). `sflag` is
+# the shell's orientation flag (1 for a free shell).
+function _occ_iges_shell_faces!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
+                                sde::Int,sflag::Int)
     caller=ctx.caller
-    push!(ctx.referenced,de)
+    srec=BRep._iges_rec(ctx.params,ctx.bad,sde,caller)
+    nf=BRep._iges_param_int(srec,2,caller,"shell face count")
+    (nf>=1 && length(srec)>=2+2nf) || throw(ArgumentError(
+        "$caller: shell #$sde is empty or truncated"))
+    faces=Int[]
+    for k in 1:nf
+        fde=BRep._iges_param_int(srec,2+2k-1,caller,"shell face")
+        fof=BRep._iges_param_int(srec,2+2k,caller,
+            "shell face orientation")
+        get(ctx.types,fde,0)==510 || throw(ArgumentError(
+            "$caller: shell #$sde member #$fde is not a Face " *
+            "(type 510)"))
+        fof in (0,1) || throw(ArgumentError(
+            "$caller: shell #$sde uses face orientation $fof"))
+        flip=xor(fof==1,sflag==1)
+        surf_de,loops,outer=_occ_iges_face510_loops!(ctx,synth,fde)
+        push!(faces,_occ_iges_face_entity!(ctx,synth,surf_de,loops,outer,
+                                           !flip))
+    end
+    return faces
+end
+
+# One MSBO (186) → the id of its synthesized MANIFOLD_SOLID_BREP (or
+# BREP_WITH_VOIDS). All shells and faces share one synth table so
+# coincident vertices and edge-list members weld like shared STEP
+# topology.
+function _occ_iges_msbo_entity!(ctx::_OCCIgesCtx,de::Int)
+    caller=ctx.caller
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     nv=BRep._iges_param_int(rec,4,caller,"MSBO void-shell count")
     (nv>=0 && length(rec)>=4+2nv) || throw(ArgumentError(
@@ -1463,70 +1665,38 @@ function _occ_iges_bind_msbo!(m,ctx::_OCCIgesCtx,de::Int)
     end
     shell_ents=Int[]
     for (sde,sflag) in shells
-        push!(ctx.referenced,sde)
         get(ctx.types,sde,0)==514 || throw(ArgumentError(
             "$caller: MSBO #$de references #$sde which is not a " *
             "Shell (type 514)"))
         sflag in (0,1) || throw(ArgumentError(
             "$caller: MSBO #$de uses shell orientation $sflag"))
-        srec=BRep._iges_rec(ctx.params,ctx.bad,sde,caller)
-        nf=BRep._iges_param_int(srec,2,caller,"shell face count")
-        (nf>=1 && length(srec)>=2+2nf) || throw(ArgumentError(
-            "$caller: shell #$sde is empty or truncated"))
-        face_refs=Any[]
-        for k in 1:nf
-            fde=BRep._iges_param_int(srec,2+2k-1,caller,"shell face")
-            fof=BRep._iges_param_int(srec,2+2k,caller,
-                "shell face orientation")
-            get(ctx.types,fde,0)==510 || throw(ArgumentError(
-                "$caller: shell #$sde member #$fde is not a Face " *
-                "(type 510)"))
-            fof in (0,1) || throw(ArgumentError(
-                "$caller: shell #$sde uses face orientation $fof"))
-            flip=xor(fof==1,sflag==1)
-            surf_de,loops,outer=_occ_iges_face510_loops!(ctx,synth,fde)
-            surf_ent=_occ_iges_surface_ent!(ctx,surf_de)
-            fe=_occ_iges_synth_face!(ctx,synth,surf_ent,loops;
-                outer=outer,sense=!flip)
-            push!(face_refs,(:ref,fe.id))
-        end
-        se=_occ_iges_ent!(ctx,"CLOSED_SHELL",("",face_refs))
-        push!(shell_ents,se.id)
+        faces=_occ_iges_shell_faces!(ctx,synth,sde,sflag)
+        push!(shell_ents,_occ_iges_ent!(ctx,"CLOSED_SHELL",
+            ("",Any[(:ref,f) for f in faces])).id)
     end
-    brep=length(shell_ents)==1 ?
-        _occ_iges_ent!(ctx,"MANIFOLD_SOLID_BREP",
-            ("",(:ref,shell_ents[1]))) :
-        _occ_iges_ent!(ctx,"BREP_WITH_VOIDS",
-            ("",(:ref,shell_ents[1]),
-             Any[(:ref,i) for i in shell_ents[2:end]]))
-    return _occ_import_step_solid(m,brep,ctx.entities,caller)
+    length(shell_ents)==1 && return _occ_iges_ent!(ctx,
+        "MANIFOLD_SOLID_BREP",("",(:ref,shell_ents[1]))).id
+    return _occ_iges_ent!(ctx,"BREP_WITH_VOIDS",
+        ("",(:ref,shell_ents[1]),
+         Any[(:ref,i) for i in shell_ents[2:end]])).id
 end
 
-# One standalone IGES face (144/143/114 or unreferenced 510) →
-# [(2,tag)] — an independent binding unit matching OCC's
+# One standalone IGES face (144/143/114 or a free 510) → its
+# ADVANCED_FACE id, an independent binding unit matching OCC's
 # one-face-per-FACE transfer.
-function _occ_iges_bind_face_root!(m,ctx::_OCCIgesCtx,de::Int)
+function _occ_iges_face_root_entity!(ctx::_OCCIgesCtx,de::Int)
     t=get(ctx.types,de,0)
     synth=_OCCIgesSynth()
-    if t==144
-        surf_de,loops,outer=_occ_iges_face144_loops!(ctx,synth,de)
-    elseif t==510
-        surf_de,loops,outer=_occ_iges_face510_loops!(ctx,synth,de)
-    else
-        surf_de,loops,outer=_occ_iges_bounded_loops!(ctx,synth,de)
-    end
-    d=_OCCImportDedupe();st=_OCCImportStructural()
-    curvekinds=Set{String}()
-    ftag=_occ_iges_bind_face!(m,ctx,synth,d,st,surf_de,loops,outer,
-        true,curvekinds)
-    return [(2,ftag)]
+    surf_de,loops,outer=t==144 ? _occ_iges_face144_loops!(ctx,synth,de) :
+        t==510 ? _occ_iges_face510_loops!(ctx,synth,de) :
+        _occ_iges_bounded_loops!(ctx,synth,de)
+    return _occ_iges_face_entity!(ctx,synth,surf_de,loops,outer,true)
 end
 
-# A bare surface root (120/122/128/190/198 not consumed by any face)
-# → its natural-domain face where bounded. Unbounded surfaces (bare
-# planes, cylinders/cones without a bounded domain) are explicit
-# blockers.
-function _occ_iges_bind_surface_root!(m,ctx::_OCCIgesCtx,de::Int)
+# A bare surface root (120/122/128/190/198) → the ADVANCED_FACE id of its
+# natural-domain face where bounded. Unbounded surfaces (bare planes,
+# cylinders/cones without a bounded domain) are explicit blockers.
+function _occ_iges_surface_root_entity!(ctx::_OCCIgesCtx,de::Int)
     caller=ctx.caller
     t=get(ctx.types,de,0)
     surf_ent=_occ_iges_surface_ent!(ctx,de;bounded_root=true)
@@ -1542,87 +1712,135 @@ function _occ_iges_bind_surface_root!(m,ctx::_OCCIgesCtx,de::Int)
             "bounded natural domain — only B-spline and toroidal " *
             "surfaces bind without a bounded-face wrapper"))
     end
-    fe=_occ_iges_synth_face!(ctx,synth,surf_ent,[uses];outer=1,
-        sense=true)
-    d=_OCCImportDedupe();st=_OCCImportStructural()
-    curvekinds=Set{String}()
-    ftag,_=_occ_import_step_face(m,d,st,m.occ_kernel,ctx.entities,
-        ctx.entities[fe.id],curvekinds,caller)
-    return [(2,ftag)]
+    return _occ_iges_synth_face!(ctx,synth,surf_ent,[uses];outer=1,
+        sense=true).id
 end
 
-# Standalone curve roots (110/100/126/102 not referenced by any face
-# or surface) → one edge each; composites bind member-by-member.
-function _occ_iges_bind_curve_root!(m,ctx::_OCCIgesCtx,de::Int)
+# A free curve root → the EDGE_CURVE ids of its edges, appended to `out`
+# in one binding unit (a composite's members share their junction
+# vertices, as in OCC's wire). A free 142 binds its model-space curve and
+# a free 141 its member curves.
+function _occ_iges_curve_root_edges!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
+                                     de::Int,out::Vector{Int})
+    caller=ctx.caller
     t=get(ctx.types,de,0)
     if t==102
-        out=Tuple{Int,Int}[]
         for mde in _occ_iges_curve102_members(ctx,de)
-            append!(out,_occ_iges_bind_curve_root!(m,ctx,mde))
+            _occ_iges_curve_root_edges!(ctx,synth,mde,out)
         end
-        return out
+    elseif t in (110,100,126)
+        _,(pa,pb)=_occ_iges_curve_geom!(ctx,de)
+        push!(out,first(_occ_iges_edge_use!(ctx,synth,de,pa,pb)))
+    elseif t in (141,142)
+        rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
+        members=Int[]
+        if t==142
+            length(rec)>=6 || throw(ArgumentError(
+                "$caller: curve-on-surface #$de is truncated"))
+            cde=BRep._iges_param_int(rec,5,caller,"model-space curve")
+            cde!=0 || throw(ArgumentError(
+                "$caller: free IGES curve-on-surface #$de has no " *
+                "model-space curve"))
+            push!(members,cde)
+        else
+            length(rec)>=5 || throw(ArgumentError(
+                "$caller: boundary #$de is truncated"))
+            i=6
+            for _ in 1:BRep._iges_param_int(rec,5,caller,
+                                            "boundary curve count")
+                length(rec)>=i+2 || throw(ArgumentError(
+                    "$caller: boundary #$de is truncated"))
+                push!(members,BRep._iges_param_int(rec,i,caller,
+                    "boundary curve"))
+                npc=BRep._iges_param_int(rec,i+2,caller,
+                    "boundary parameter-curve count")
+                npc>=0 || throw(ArgumentError(
+                    "$caller: boundary #$de has a negative parameter " *
+                    "count"))
+                i+=3+npc
+            end
+        end
+        for mde in members
+            mt=get(ctx.types,mde,0)
+            mt in (102,110,100,126) || throw(ArgumentError(
+                "$caller: IGES curve #$de references entity #$mde — " *
+                "only Line (110), Arc (100), B-spline (126) and " *
+                "Composite (102) curves bind as OCC edges (saw type $mt)"))
+            _occ_iges_curve_root_edges!(ctx,synth,mde,out)
+        end
+    else
+        throw(ArgumentError(
+            "$caller: IGES curve root #$de has unsupported type $t"))
     end
-    synth=_OCCIgesSynth()
-    d=_OCCImportDedupe();st=_OCCImportStructural()
-    curvekinds=Set{String}()
-    _,(pa,pb)=_occ_iges_curve_geom!(ctx,de)
-    (ecid,_)=_occ_iges_edge_use!(ctx,synth,de,pa,pb)
-    eid,=_occ_import_step_edge!(m,d,st,ctx.entities,(:ref,ecid),
-        curvekinds,ctx.caller)
-    tag=_model_occ_shape_tag(m.occ_kernel,eid,ctx.caller)
-    return [(1,tag)]
+    return out
 end
 
-# Standalone vertex root (unreferenced 116) → one point.
-function _occ_iges_bind_point_root!(m,ctx::_OCCIgesCtx,de::Int)
-    p=_occ_iges_point116(ctx,de)
-    return [(0,_model_occ_add_point!(m,p[1],p[2],p[3]))]
+# Bind one transferred root: (dim, tag) results.
+function _occ_iges_bind_plan!(m,ctx::_OCCIgesCtx,kind::Symbol,payload)
+    caller=ctx.caller
+    kind===:solid && return _occ_import_step_solid(m,ctx.entities[payload],
+        ctx.entities,caller)
+    kind===:primitive && return _occ_iges_bind_primitive_root!(m,ctx,payload)
+    kind===:point && return [(0,_model_occ_add_point!(m,payload...))]
+    d=_OCCImportDedupe();st=_OCCImportStructural()
+    curvekinds=Set{String}()
+    if kind===:faces
+        return Tuple{Int,Int}[(2,first(_occ_import_step_face(m,d,st,
+            m.occ_kernel,ctx.entities,ctx.entities[fe],curvekinds,caller)))
+            for fe in payload]
+    end
+    return Tuple{Int,Int}[(1,_model_occ_shape_tag(m.occ_kernel,
+        first(_occ_import_step_edge!(m,d,st,ctx.entities,(:ref,ecid),
+              curvekinds,caller)),caller)) for ecid in payload]
 end
 
 # CSG primitive roots → OCC volume primitives.
 function _occ_iges_bind_primitive_root!(m,ctx::_OCCIgesCtx,de::Int)
     caller=ctx.caller
-    push!(ctx.referenced,de)
     t=get(ctx.types,de,0)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     if t==150
         length(rec)>=7 || throw(ArgumentError(
             "$caller: IGES block #$de is truncated"))
         L,W,H=rec[2],rec[3],rec[4]
-        x,y,z=rec[5],rec[6],rec[7]
         (L>0 && W>0 && H>0) || throw(ArgumentError(
             "$caller: block #$de extents must be positive"))
-        corner=_occ_iges_pt(ctx,de,(x,y,z))
+        # IGES 5.3 section 4.29: the block spans [0,L]x[0,W]x[0,H] in the
+        # frame at the corner (X1,Y1,Z1) whose local X and Z axes are
+        # (I1,J1,K1) and (I2,J2,K2), by default (1,0,0) and (0,0,1); the
+        # axes were ignored.
+        xa=length(rec)>=10 ? (rec[8],rec[9],rec[10]) : (1.0,0.0,0.0)
+        za=length(rec)>=13 ? (rec[11],rec[12],rec[13]) : (0.0,0.0,1.0)
+        X=BRep._brep_vunit(xa,caller);Z=BRep._brep_vunit(za,caller)
+        abs(BRep._brep_vdot(X,Z))<=1e-9 || throw(ArgumentError(
+            "$caller: block #$de axes are not orthogonal"))
+        corner=_occ_iges_pt(ctx,de,(rec[5],rec[6],rec[7]))
+        axes=(_occ_iges_dv(ctx,de,X),_occ_iges_dv(ctx,de,
+            BRep._brep_vcross(Z,X)),_occ_iges_dv(ctx,de,Z))
         ext=(L,W,H)
-        xf=_occ_iges_xf(ctx,de)
-        if xf!==nothing
-            R,_=xf
-            # An axis-aligned OCC box survives only signed-permutation
-            # rotations: local axis i maps to model axis perm[i] with
-            # sign s_i; extents permute, and negative images shift the
-            # stored min corner along that model axis.
-            perm=zeros(Int,3);sgn=zeros(Int,3)
-            for i in 1:3
-                col=(R[1][i],R[2][i],R[3][i])
-                nz=[j for j in 1:3 if abs(col[j])>0.5]
-                (length(nz)==1 &&
-                 abs(abs(col[nz[1]])-1.0)<=1e-9) || throw(ArgumentError(
-                    "$caller: block #$de rotation is not " *
-                    "axis-aligned"))
-                perm[i]=nz[1];sgn[i]=col[nz[1]]>0 ? 1 : -1
-            end
-            sort(perm)==[1,2,3] || throw(ArgumentError(
-                "$caller: block #$de rotation is not axis-aligned"))
-            new_ext=ntuple(j->ext[findfirst(==(j),perm)],3)
+        # An axis-aligned frame (local axis i along model axis perm[i] with
+        # sign sgn[i]) is an OCC box with permuted extents whose min corner
+        # moves along every negative image; any other frame places the box
+        # by its rigid motion.
+        perm=zeros(Int,3);sgn=zeros(Int,3)
+        for i in 1:3
+            nz=[j for j in 1:3 if abs(axes[i][j])>0.5]
+            length(nz)==1 && abs(abs(axes[i][nz[1]])-1.0)<=1e-9 || continue
+            perm[i]=nz[1];sgn[i]=axes[i][nz[1]]>0 ? 1 : -1
+        end
+        if sort(perm)==[1,2,3]
             for i in 1:3
                 sgn[i]<0 || continue
-                corner=ntuple(k->corner[k]-
-                    (k==perm[i] ? ext[i] : 0.0),3)
+                corner=ntuple(k->corner[k]-(k==perm[i] ? ext[i] : 0.0),3)
             end
-            ext=new_ext
+            ext=ntuple(j->ext[findfirst(==(j),perm)],3)
+            return [(3,_model_occ_add_box!(m,corner[1],corner[2],corner[3],
+                ext[1],ext[2],ext[3]))]
         end
-        tag=_model_occ_add_box!(m,corner[1],corner[2],corner[3],
-            ext[1],ext[2],ext[3])
+        tag=_model_occ_add_box!(m,0.0,0.0,0.0,L,W,H)
+        linear=ntuple(i->axes[mod1(i,3)][cld(i,3)],9)
+        _model_occ_transform!(m,[(3,tag)],_AffineTransform(linear,corner,
+            NTuple{16,Float64}[],(linear=linear,loc=corner)),caller)
         return [(3,tag)]
     elseif t==158
         length(rec)>=5 || throw(ArgumentError(
@@ -1674,6 +1892,163 @@ function _occ_iges_bind_primitive_root!(m,ctx::_OCCIgesCtx,de::Int)
         "$caller: IGES primitive entity #$de has unsupported type $t"))
 end
 
+# ── root detection ────────────────────────────────────────────────────
+
+# The entities one IGES record points to through its parameter data
+# (IGES 5.3 field layouts). Trailing associativity/property pointers and
+# directory-entry fields are not references here, as for OpenCASCADE's
+# root rule. A count or pointer that is not a positive integer within the
+# record is skipped; the binder reports such records when it reads them.
+function _occ_iges_pointers(t::Int,rec::Vector{Float64},form::Int)
+    ptrs=Int[]
+    n=length(rec)
+    value(i)=i<=n ? rec[i] : 0.0
+    add(i)=(v=value(i); isinteger(v) && 0<v<=typemax(Int32) &&
+                        push!(ptrs,Int(v)); nothing)
+    cnt(i)=(v=value(i); isinteger(v) && 0<=v<=n ? Int(v) : 0)
+    if t==102 || (t==402 && form in (1,7,14,15))
+        for j in 1:cnt(2); add(2+j); end
+    elseif t==402 && form==9
+        add(4); for j in 1:cnt(3); add(4+j); end
+    elseif t==108
+        add(6)
+    elseif t==116
+        add(5)
+    elseif t in (118,120)
+        add(2); add(3)
+    elseif t in (122,162,164,182,408,430)
+        add(2)
+    elseif t==130
+        add(2); add(4)
+    elseif t==140
+        add(6)
+    elseif t==141
+        i=6
+        for _ in 1:cnt(5)
+            i<=n || break
+            add(i); k=cnt(i+2)
+            for j in 1:k; add(i+2+j); end
+            i+=3+k
+        end
+    elseif t==142
+        add(3); add(4); add(5)
+    elseif t==143
+        add(3); for j in 1:cnt(4); add(4+j); end
+    elseif t==144
+        add(2); add(5); for j in 1:cnt(4); add(5+j); end
+    elseif t==180
+        for j in 1:cnt(2)
+            v=value(2+j)
+            isinteger(v) && v<0 && -v<=typemax(Int32) && push!(ptrs,Int(-v))
+        end
+    elseif t==184
+        for j in 1:2cnt(2); add(2+j); end
+    elseif t==186
+        add(2); for j in 1:cnt(4); add(4+2j-1); end
+    elseif t==190
+        add(2); add(3); add(4)
+    elseif t==192
+        add(2); add(3); add(5)
+    elseif t==194
+        add(2); add(3); add(6)
+    elseif t==196
+        add(2); add(4); add(5)
+    elseif t==198
+        add(2); add(3); add(6)
+    elseif t==504
+        for j in 1:cnt(2)
+            base=3+5*(j-1); add(base); add(base+1); add(base+3)
+        end
+    elseif t==508
+        i=3
+        for _ in 1:cnt(2)
+            i<=n || break
+            add(i+1); k=cnt(i+4)
+            for m in 1:k; add(i+4+2m); end
+            i+=5+2k
+        end
+    elseif t==510
+        add(2); for j in 1:cnt(3); add(4+j); end
+    elseif t==514
+        for j in 1:cnt(2); add(2+2j-1); end
+    end
+    return ptrs
+end
+
+# Mark every entity another record points to (`ctx.referenced`) and reject
+# a pointer cycle — a composite, boundary or group reaching itself again,
+# which no traversal could resolve. OpenCASCADE's IGESControl_Reader
+# transfers only the entities nobody shares; binding every entity a
+# binder happened not to visit made a 142's parameter-space curves, a
+# composite's members and a revolve's generatrix extra free geometry
+# (brep_curve142_dual_space_box.igs: 120 points and 72 curves for a box,
+# Gmsh 24 and 24).
+function _occ_iges_reference_graph!(ctx::_OCCIgesCtx)
+    children=Dict{Int,Vector{Int}}()
+    for (de,t) in ctx.types
+        de in ctx.bad && continue
+        rec=get(ctx.params,de,nothing)
+        rec===nothing && continue
+        ptrs=filter!(p->haskey(ctx.types,p),
+                     _occ_iges_pointers(t,rec,get(ctx.forms,de,0)))
+        isempty(ptrs) && continue
+        children[de]=ptrs
+        union!(ctx.referenced,ptrs)
+    end
+    state=Dict{Int,Bool}()             # false: on the search path; true: done
+    stack=Tuple{Int,Int}[]
+    for start in sort!(collect(keys(children)))
+        haskey(state,start) && continue
+        state[start]=false;push!(stack,(start,1))
+        while !isempty(stack)
+            node,i=stack[end]
+            kids=get(children,node,Int[])
+            if i>length(kids)
+                state[node]=true;pop!(stack)
+                continue
+            end
+            stack[end]=(node,i+1)
+            kid=kids[i]
+            seen=get(state,kid,nothing)
+            seen===false && throw(ArgumentError(
+                "$(ctx.caller): cyclic IGES reference — entity #$kid " *
+                "is reached again through #$node"))
+            seen===nothing && (state[kid]=false;push!(stack,(kid,1)))
+        end
+    end
+    return ctx.referenced
+end
+
+# The transfer roots in file order: every unreferenced entity, a group
+# (402 forms 1/7/14/15, which OpenCASCADE transfers as a compound of its
+# members) replaced by its members in their listed order, each entity once.
+function _occ_iges_root_order(ctx::_OCCIgesCtx)
+    out=Int[];seen=Set{Int}();pending=Int[]
+    for de in sort!(collect(keys(ctx.types)))
+        de in ctx.referenced && continue
+        push!(pending,de)
+        while !isempty(pending)
+            cur=pop!(pending)
+            cur in seen && continue
+            push!(seen,cur)
+            form=get(ctx.forms,cur,0)
+            if get(ctx.types,cur,0)==402 && form in (1,7,14,15)
+                members=_occ_iges_pointers(402,
+                    BRep._iges_rec(ctx.params,ctx.bad,cur,ctx.caller),form)
+                for member in members
+                    haskey(ctx.types,member) || throw(ArgumentError(
+                        "$(ctx.caller): IGES group #$cur lists missing " *
+                        "entity #$member"))
+                end
+                append!(pending,Iterators.reverse(members))
+            else
+                push!(out,cur)
+            end
+        end
+    end
+    return out
+end
+
 # ── entry ─────────────────────────────────────────────────────────────
 
 const _OCC_IGES_FACE_TYPES=(144,143,114)
@@ -1681,15 +2056,6 @@ const _OCC_IGES_SURFACE_ROOTS=(128,120,122,190,198)
 const _OCC_IGES_CURVE_ROOTS=(110,100,126,102)
 const _OCC_IGES_PRIMITIVE_ROOTS=(150,156,158,160)
 
-"""
-Import an IGES file's topology into the OCC kernel — the `.igs`/`.iges`
-counterpart of `_model_occ_import_shapes` STEP import. MSBO
-(186) solids bind as volumes, bounded faces (143/144/114/510) as
-surfaces, bare supported surfaces as natural-domain faces, unreferenced
-curves/points as edges/points, and CSG primitives (150/156/158/160) as
-primitive volumes. `highest_dim_only` keeps only the top-dimensional
-products, matching OCC's `importShapes` contract.
-"""
 # The Global section's parameters (columns 1-72 of the `G` lines), with
 # Hollerith strings (`nH...`) read verbatim; `nothing` for an empty one.
 function _occ_iges_global_params(source::AbstractString)
@@ -1771,6 +2137,15 @@ function _occ_iges_length_factor(source::AbstractString)
     return unit===nothing ? 1.0 : _OCC_IGES_UNIT_MM[unit]
 end
 
+"""
+Import an IGES file's topology into the OCC kernel — the `.igs`/`.iges`
+counterpart of `_model_occ_import_shapes` STEP import. MSBO
+(186) solids bind as volumes, bounded faces (143/144/114/510) as
+surfaces, bare supported surfaces as natural-domain faces, unreferenced
+curves/points as edges/points, and CSG primitives (150/156/158/160) as
+primitive volumes. `highest_dim_only` keeps only the top-dimensional
+products, matching OCC's `importShapes` contract.
+"""
 function _model_occ_import_iges(m::GeoModel,path;highest_dim_only=true,
                                 caller="OCC.importShapes")
     isfile(path) || throw(ArgumentError("$caller: missing file $path"))
@@ -1781,71 +2156,56 @@ function _model_occ_import_iges(m::GeoModel,path;highest_dim_only=true,
         "$caller: $path has no IGES directory entries"))
     ctx=_OCCIgesCtx(types,params,bad,transforms,frame_context.forms,
         caller)
+    _occ_iges_reference_graph!(ctx)
     # Lengths convert from the file's unit to millimetres after the
     # transfer (an inch box measured 1 instead of 25.4).
     factor=_occ_iges_length_factor(source)
     kernel=m.occ_kernel
     before=Set{UInt64}(keys(kernel.shapes))
-    out=Tuple{Int,Int,Int}[]   # (root de, dim, tag)
-    des=sort!(collect(keys(types)))
-    for de in des
-        get(types,de,0)==186 || continue
-        for (dim,tag) in _occ_iges_bind_msbo!(m,ctx,de)
-            push!(out,(de,dim,tag))
-        end
-    end
-    # 510 faces consumed by an MSBO-referenced shell are not roots.
-    consumed510=Set{Int}()
-    for de in ctx.referenced
-        get(types,de,0)==514 || continue
-        srec=get(params,de,nothing)
-        srec===nothing && continue
-        nf=Int(srec[2])
-        for k in 1:nf
-            push!(consumed510,Int(srec[2+2k-1]))
-        end
-    end
-    for de in des
+    # Every root is transferred first — its records read and synthesized
+    # as STEP entities — and then bound tier by tier (solids, faces,
+    # curves, points, each in root order), as Gmsh's _multiBind walks the
+    # compound OpenCASCADE's reader transferred. With highestDimOnly only
+    # the top tier is bound: the free 116 point of iges_occ_curves.igs
+    # was bound next to its curves.
+    plans=Tuple{Int,Symbol,Any}[]          # (dimension, kind, payload)
+    for de in _occ_iges_root_order(ctx)
         t=get(types,de,0)
-        (t in _OCC_IGES_FACE_TYPES ||
-         (t==510 && !(de in consumed510))) || continue
-        for (dim,tag) in _occ_iges_bind_face_root!(m,ctx,de)
-            push!(out,(de,dim,tag))
+        if t==186
+            push!(plans,(3,:solid,_occ_iges_msbo_entity!(ctx,de)))
+        elseif t in _OCC_IGES_PRIMITIVE_ROOTS
+            push!(plans,(3,:primitive,de))
+        elseif t in _OCC_IGES_FACE_TYPES || t==510
+            push!(plans,(2,:faces,[_occ_iges_face_root_entity!(ctx,de)]))
+        elseif t==514
+            push!(plans,(2,:faces,
+                _occ_iges_shell_faces!(ctx,_OCCIgesSynth(),de,1)))
+        elseif t in _OCC_IGES_SURFACE_ROOTS
+            push!(plans,(2,:faces,[_occ_iges_surface_root_entity!(ctx,de)]))
+        elseif t in _OCC_IGES_CURVE_ROOTS || t in (141,142)
+            push!(plans,(1,:edges,
+                _occ_iges_curve_root_edges!(ctx,_OCCIgesSynth(),de,Int[])))
+        elseif t==116
+            push!(plans,(0,:point,_occ_iges_point116(ctx,de)))
+        elseif t in (180,184,308,408,430)
+            # Their members are not roots, so skipping them would drop
+            # the geometry they place.
+            throw(ArgumentError(
+                "$caller: IGES entity #$de of type $t (a CSG tree, solid " *
+                "assembly, subfigure or instance) is not supported"))
         end
     end
-    for de in des
-        t=get(types,de,0)
-        (t in _OCC_IGES_SURFACE_ROOTS && !(de in ctx.referenced)) ||
-            continue
-        for (dim,tag) in _occ_iges_bind_surface_root!(m,ctx,de)
-            push!(out,(de,dim,tag))
-        end
-    end
-    for de in des
-        t=get(types,de,0)
-        (t in _OCC_IGES_CURVE_ROOTS && !(de in ctx.referenced)) ||
-            continue
-        for (dim,tag) in _occ_iges_bind_curve_root!(m,ctx,de)
-            push!(out,(de,dim,tag))
-        end
-    end
-    for de in des
-        t=get(types,de,0)
-        (t in _OCC_IGES_PRIMITIVE_ROOTS && !(de in ctx.referenced)) ||
-            continue
-        for (dim,tag) in _occ_iges_bind_primitive_root!(m,ctx,de)
-            push!(out,(de,dim,tag))
-        end
-    end
-    for de in des
-        get(types,de,0)==116 && !(de in ctx.referenced) || continue
-        for (dim,tag) in _occ_iges_bind_point_root!(m,ctx,de)
-            push!(out,(de,dim,tag))
-        end
-    end
-    isempty(out) && throw(ArgumentError(
+    isempty(plans) && throw(ArgumentError(
         "$caller: no supported IGES geometry in $path (saw entity " *
         "types $(sort!(unique(collect(values(types))))))"))
+    top=highest_dim_only ? maximum(first,plans) : -1
+    result=Tuple{Int,Int}[]
+    for tier in 3:-1:0
+        (top<0 || tier==top) || continue
+        for (dim,kind,payload) in plans
+            dim==tier && append!(result,_occ_iges_bind_plan!(m,ctx,kind,payload))
+        end
+    end
     if factor!=1.0
         t=_affine_dilation((0.0,0.0,0.0),(factor,factor,factor),caller)
         for id in collect(keys(kernel.shapes))
@@ -1855,13 +2215,6 @@ function _model_occ_import_iges(m::GeoModel,path;highest_dim_only=true,
                 _model_occ_transform_geometry(m,shape,t,caller,"IGES shape"),
                 shape.children)
         end
-    end
-    result=Tuple{Int,Int}[(dim,tag) for (_,dim,tag) in
-                          sort!(out;by=r->r[1])]
-    if highest_dim_only
-        top=maximum(dim for (dim,_) in result)
-        result=Tuple{Int,Int}[(dim,tag) for (dim,tag) in result
-                              if dim==top]
     end
     return result
 end

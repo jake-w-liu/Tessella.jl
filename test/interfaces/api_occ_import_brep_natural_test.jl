@@ -225,4 +225,42 @@ end
         @test A.model.get_value(2,1,snapshot.parameters)≈snapshot.xyz atol=2e-12
     end
 end
+
+@testset "Natural quadrature converges on an identically zero volume integrand" begin
+    # A patch in the plane y=0.1z through the origin has p·n = 0 up to
+    # rounding of order eps|p||n|. The convergence test scaled its
+    # tolerance by the sum of those rounded terms themselves (about 1e-16
+    # of the patch), so it refined until "quadrature did not converge"; a
+    # loft lateral in such a plane spent 5.5 s before get_mass threw.
+    controls=[(x,0.1z,z) for x in (0.,0.4,1.1,1.5,2.),z in (0.,0.7,1.3,2.)]
+    surface=Tessella.NURBS.NURBSSurface(3,3,[0.,0,0,0,.5,1,1,1,1],
+        [0.,0,0,0,1,1,1,1],controls,ones(5,4))
+    g=(occ=:tensor_bspline,patch=M._ModelNURBSSurface(:bspline,surface),
+       natural_bounds=((0.,0.),(1.,1.)))
+    r=M._occ_natural_surface_integrals(g;fields=(:area,:volume,:div_first))
+    # x(u) and z(v) are monotone, so the planar patch spans 2 by 2 in x, z
+    @test r.area≈4sqrt(1.01) rtol=1e-12
+    @test abs(r.volume)<=1e-13
+    @test all(x->abs(x)<=1e-13,r.div_first)
+end
+
+@testset "A natural revolution is boxed by its true extent" begin
+    # Its tensor carries the revolution's conic chart, and OpenCASCADE boxes
+    # a surface of revolution by its extent (Gmsh 4.15.2: [-1.25,-1.25,
+    # -0.25,1.25,1.25,0.25]); the pole hull reached 2.5, so a +-1.3 box
+    # query missed the face. A genuine B-spline face keeps its pole hull.
+    session() do occ
+        occ.import_shapes(joinpath(FIXTURES,"brep_native_natural_revolution.brep"))
+        occ.synchronize()
+        @test collect(A.model.get_bounding_box(2,1))≈
+            [-1.25,-1.25,-0.25,1.25,1.25,0.25] atol=1e-6
+        @test A.model.get_entities_in_bounding_box(-1.3,-1.3,-0.3,1.3,1.3,0.3,2)==
+            [(2,1)]
+    end
+    session() do occ
+        occ.import_shapes(joinpath(FIXTURES,"brep_native_natural_bspline.brep"))
+        occ.synchronize()
+        @test A.model.get_bounding_box(2,1)[6]≈0.3 atol=1e-6
+    end
+end
 end

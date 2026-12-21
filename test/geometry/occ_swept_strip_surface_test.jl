@@ -39,7 +39,7 @@ _count(dim) = (blocks = A.mesh.get_elements(dim)[2]; isempty(blocks) ? 0 : sum(l
             A.mesh.generate(2)
             # Gmsh 4.15.2: 173, 178, 142 and 138 triangles on the four strips of
             # the swept rectangle (its surfaces 7, 9, 11, 13).
-            strips = [_count(2, tag) for tag in (6, 8, 10, 12)]
+            strips = [_count(2, tag) for tag in (7, 9, 11, 13)]
             @test all(abs.(strips .- [173, 178, 142, 138]) .<= 8)
             # Before, the strips' cells crossed and the volume stopped here.
             A.mesh.generate(3)

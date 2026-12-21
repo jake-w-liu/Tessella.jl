@@ -1,8 +1,13 @@
+# Spans of a converted conic arc: `Convert_ConicToBSplineCurve` with
+# TgtThetaOver2 takes IntegerPart(1.2·Δ/π)+1 — one up to 150°, two up to
+# 300°, three for a full turn.
+_occ_conic_span_count(span)=trunc(Int,1.2*span/π)+1
+
 # A converted conic's B-spline parameter is affine on each rational
 # quadratic span; it is not the source angle. These maps are used by
 # boundary traces and analytic measure formulas, never by patch evaluation.
 function _model_occ_conic_chart(lower,upper)
-    count=max(1,ceil(Int,(upper-lower)/(2π/3)))
+    count=_occ_conic_span_count(upper-lower)
     width=(upper-lower)/count
     return _ModelOCCConicReparam(
         Float64[lower+i*width for i in 0:count],fill(_gm_tan(width/4),count))

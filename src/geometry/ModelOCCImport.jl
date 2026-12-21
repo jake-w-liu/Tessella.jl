@@ -713,15 +713,18 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
         haskey(base_pc,eid) && continue
         eg=kernel.shapes[eid].geometry.geometry
         eg.occ===:degenerate && continue
-        # On a plane the exact pcurve of a line, an agreeing conic or a
-        # B-spline (its projected poles) is known; a fitted projection
-        # of a B-spline hole put a plate's area off by 1.3e-4.
+        # On a plane the exact pcurve of a line, a conic or a B-spline (its
+        # projected poles) is known; a fitted projection of a B-spline hole
+        # put a plate's area off by 1.3e-4. A conic wound against the plane
+        # axis traces its 2-D image clockwise — the same circle with its
+        # parameter reversed, `neg2d` as the BREP reader writes it: Gmsh
+        # 4.15.2 writes every hole of an IGES box that way, and the fitted
+        # projection measured its holed faces 3.4979419 for 4-0.16π.
+        side=eg.occ in (:circle,:ellipse) ? BRep._brep_vdot(eg.n,base_g.axis) : 0.0
         base_pc[eid]=if fkind===:plane &&
-            (eg.occ===:line ||
-             (eg.occ in (:circle,:ellipse) &&
-              BRep._brep_vdot(eg.n,base_g.axis)>0.0) ||
-             _model_occ_plane_nurbs_edge(eg))
-            _model_occ_plane_pcurve(eg,base_g.center,base_g.X,base_g.Y)
+            (eg.occ===:line || side!=0.0 || _model_occ_plane_nurbs_edge(eg))
+            pc=_model_occ_plane_pcurve(eg,base_g.center,base_g.X,base_g.Y)
+            side<0.0 ? (neg2d=(pc,),) : pc
         else
             _trim_project_pcurve(m,kernel,base_g,eid,caller)
         end
@@ -1115,11 +1118,98 @@ function _occ_import_face_all_straight(entities,bounds,curvekinds,caller)
     return true
 end
 
+# A face whose only bound is a VERTEX_LOOP: OpenCASCADE's STEP writer gives
+# a closed sphere face (a BREP_WITH_VOIDS cavity, a free sphere) no edges at
+# all, just one pole vertex. Returns that bound's VERTEX_POINT reference, or
+# `nothing` for faces bounded by edge or poly loops.
+function _occ_import_vertex_loop_bound(entities,bounds,caller)
+    length(bounds)==1 || return nothing
+    be=BRep._deref_entity(entities,only(bounds))
+    (be!==nothing && be.kind in BRep._STEP_BREP_BOUND_KINDS &&
+     length(be.args)>=2) || return nothing
+    loop=BRep._deref_entity(entities,be.args[2])
+    (loop!==nothing && loop.kind=="VERTEX_LOOP") || return nothing
+    i=BRep._skip_name(loop.args)
+    length(loop.args)==i || throw(ArgumentError(
+        "$caller: VERTEX_LOOP #$(loop.id) is malformed"))
+    return loop.args[i]
+end
+
+# The whole sphere behind a pole VERTEX_LOOP, rebuilt as OpenCASCADE's
+# reader rebuilds it (the surface's natural restriction): both poles, the
+# seam meridian at u=0 and a degenerate edge at each pole, in the STEP
+# placement's own frame. Gmsh 4.15.2 numbers them south pole, north pole,
+# meridian (a circle on [-π/2, π/2] from the south pole), south and north
+# degenerate edges, and wires the face as meridian reversed, south pole,
+# meridian, north pole reversed (`getBoundary` -13, 14, 13, -15).
+function _occ_import_whole_sphere_face!(m,entities,surf,vref,caller)
+    kernel=m.occ_kernel
+    C,n,X,Y,R=_occ_import_conic(entities,surf,caller)
+    (isfinite(R) && R>0) || throw(ArgumentError(
+        "$caller: SPHERICAL_SURFACE #$(surf.id) radius must be finite and positive"))
+    p=BRep._step_vertex_point(entities,vref)
+    p===nothing && throw(ArgumentError(
+        "$caller: the VERTEX_LOOP of SPHERICAL_SURFACE #$(surf.id) has " *
+        "unresolvable geometry"))
+    delta=BRep._brep_vsub(p,C)
+    any(s->hypot(ntuple(i->delta[i]-s*R*n[i],3)...)<=1e-9*R,(-1,1)) ||
+        throw(ArgumentError("$caller: the VERTEX_LOOP of SPHERICAL_SURFACE " *
+                            "#$(surf.id) is not at a sphere pole"))
+    for (slot,count) in ((3,2),(4,3),(2,1),(5,1))
+        kernel.maxima[slot]<=typemax(Int32)-count || throw(ArgumentError(
+            "$caller: OCC entity tag allocation exceeds Int32"))
+    end
+    t_mer=kernel.maxima[4]+1; t_s=t_mer+1; t_n=t_mer+2
+    face=(occ=:sphere,center=C,radius=R,axis=n,X=X,Y=Y,
+          pcurves=Dict{Int,NamedTuple}(
+              t_mer=>(fwd=(lin2d=((_OCC_TWO_PI,0.0),(0.0,1.0)),),
+                      rev=(lin2d=((0.0,0.0),(0.0,1.0)),)),
+              t_s=>(fwd=(lin2d=((0.0,-π/2),(1.0,0.0)),),rev=nothing),
+              t_n=>(fwd=(lin2d=((0.0,π/2),(1.0,0.0)),),rev=nothing)))
+    ids=_model_occ_reserve_shapes(kernel,5,caller)
+    vid_s,vid_n,cid_mer,cid_s,cid_n=ids
+    v_s=kernel.maxima[3]+1
+    # The meridian p(t) = C + R(cos t·X + sin t·n) is the chart's u=0 line,
+    # so its pcurve is (u, t) and both poles are the chart's own points.
+    meridian=(occ=:circle,center=C,n=_occ_cross(X,n),X=X,Y=n,r=R,
+              t0=-π/2,t1=π/2)
+    pending=(
+        (0,v_s,vid_s,_ModelOCCShape(0,(point=_occ_surface_point(face,0.0,-π/2),
+                                       mesh_size=0.0),UInt64[])),
+        (0,v_s+1,vid_n,_ModelOCCShape(0,(point=_occ_surface_point(face,0.0,π/2),
+                                         mesh_size=0.0),UInt64[])),
+        (1,t_mer,cid_mer,_ModelOCCShape(1,(kind=:circle,geometry=meridian),
+                                        UInt64[vid_s,vid_n])),
+        (1,t_s,cid_s,_ModelOCCShape(1,(kind=:degenerate,
+            geometry=(occ=:degenerate,t0=0.0,t1=_OCC_TWO_PI,face=face)),
+            UInt64[vid_s,vid_s])),
+        (1,t_n,cid_n,_ModelOCCShape(1,(kind=:degenerate,
+            geometry=(occ=:degenerate,t0=0.0,t1=_OCC_TWO_PI,face=face)),
+            UInt64[vid_n,vid_n])))
+    for (dimension,tag,id,shape) in pending
+        _model_occ_bind_shape!(kernel,dimension,tag,id,shape)
+    end
+    kernel.next_shape=ids[end]+UInt64(1)
+    wire=_occ_wire_from_uses!(m,Tuple{UInt64,Bool}[(cid_mer,true),
+        (cid_s,false),(cid_mer,false),(cid_n,true)],caller)
+    ftag=_model_occ_next_tag(kernel,2,-1,caller)
+    fid=only(_model_occ_reserve_shapes(kernel,1,caller))
+    _model_occ_bind_shape!(kernel,2,ftag,fid,_ModelOCCShape(2,
+        (kind=:sphere,geometry=face),UInt64[kernel.bindings[(-1,wire)]]))
+    kernel.next_shape=fid+UInt64(1)
+    return ftag
+end
+
 # One STEP face → (ftag, shell_rev). Straight-edged planar faces keep
 # the ring path (identical to earlier revisions); everything else walks
 # the structural conversion.
 function _occ_import_step_face(m,d,st,kernel,entities,fe,curvekinds,caller)
     bounds,surf,sense=_occ_import_face_bounds(entities,fe,caller)
+    if surf!==nothing && surf.kind=="SPHERICAL_SURFACE"
+        vref=_occ_import_vertex_loop_bound(entities,bounds,caller)
+        vref===nothing ||
+            return _occ_import_whole_sphere_face!(m,entities,surf,vref,caller),!sense
+    end
     if (surf===nothing || surf.kind=="PLANE") &&
         _occ_import_face_all_straight(entities,bounds,curvekinds,caller)
         rings,_,_,_=BRep._step_face_parts(entities,fe,curvekinds,caller)
@@ -1146,8 +1236,38 @@ function _occ_import_bind_shell!(m,uses,caller)
     return allocated
 end
 
-# One solid root → [(3, tag)]. Each CLOSED_SHELL becomes a surface
-# loop; `BREP_WITH_VOIDS`-style later shells carry role −1 (cavities).
+# ORIENTED_CLOSED_SHELL / ORIENTED_OPEN_SHELL (name, *, element,
+# orientation) → (the underlying shell entity, whether its faces are used
+# reversed): ISO 10303-42 derives the faces as `conditional_reverse(
+# orientation, element.faces)`. OpenCASCADE's STEP writer emits every cavity
+# of a BREP_WITH_VOIDS this way (orientation .F.). Plain shells pass through.
+function _occ_import_resolve_shell(entities,se,caller)
+    flip=false
+    for _ in 1:64
+        se.kind in ("ORIENTED_CLOSED_SHELL","ORIENTED_OPEN_SHELL") ||
+            return se,flip
+        length(se.args)==4 || throw(ArgumentError(
+            "$caller: $(se.kind) #$(se.id) is truncated"))
+        orientation=BRep._brep_enum(se.args[4])
+        orientation===nothing && throw(ArgumentError(
+            "$caller: $(se.kind) #$(se.id) has no orientation flag"))
+        element=BRep._deref_entity(entities,se.args[3])
+        element===nothing && throw(ArgumentError(
+            "$caller: $(se.kind) #$(se.id) references a missing shell"))
+        closed=se.kind=="ORIENTED_CLOSED_SHELL"
+        element.kind in (closed ? ("CLOSED_SHELL","ORIENTED_CLOSED_SHELL") :
+                                  ("OPEN_SHELL","ORIENTED_OPEN_SHELL")) ||
+            throw(ArgumentError("$caller: $(se.kind) #$(se.id) references " *
+                                "$(element.kind) #$(element.id)"))
+        flip=xor(flip,!orientation)
+        se=element
+    end
+    throw(ArgumentError("$caller: oriented STEP shell nesting exceeds 64"))
+end
+
+# One solid root → [(3, tag)]. Each CLOSED_SHELL becomes a surface loop;
+# `BREP_WITH_VOIDS` cavities (ORIENTED_CLOSED_SHELL voids) become later
+# shells whose face uses carry the void's orientation.
 function _occ_import_step_solid(m,brep,entities,caller)
     kernel=m.occ_kernel
     # The unit view scales positions on access. Scale the analytic radius
@@ -1170,16 +1290,23 @@ function _occ_import_step_solid(m,brep,entities,caller)
     d=_OCCImportDedupe(); st=_OCCImportStructural()
     curvekinds=Set{String}()
     shell_tags=Int[]
+    # A face bounds a solid once: a shell listing it twice (or two shells
+    # sharing it) describes no solid — each copy would be a separate face.
+    faces_seen=Set{Int}()
     for (si,sarg) in enumerate(brep.args[2:end])
         items=sarg isa Vector ? sarg : Any[sarg]
         for item in items
             se=BRep._deref_entity(entities,item)
             se===nothing && throw(ArgumentError(
                 "$caller: $(brep.kind) #$(brep.id) references a missing shell"))
-            se.kind=="CLOSED_SHELL" || throw(ArgumentError(
+            se.kind in ("CLOSED_SHELL","ORIENTED_CLOSED_SHELL") || throw(
+                ArgumentError(
                 "$caller: $(brep.kind) #$(brep.id) references $(se.kind) " *
                 "#$(se.id) where a CLOSED_SHELL was expected"))
+            se,flip=_occ_import_resolve_shell(entities,se,caller)
             i=BRep._skip_name(se.args)
+            i<=length(se.args) || throw(ArgumentError(
+                "$caller: CLOSED_SHELL #$(se.id) has no face list"))
             flist=se.args[i]
             flist isa Vector || throw(ArgumentError(
                 "$caller: CLOSED_SHELL #$(se.id) face list is malformed"))
@@ -1190,12 +1317,16 @@ function _occ_import_step_solid(m,brep,entities,caller)
                  fe.kind in BRep._STEP_BREP_FACE_KINDS) || throw(
                     ArgumentError(
                         "$caller: CLOSED_SHELL #$(se.id) member is not a face"))
+                fe.id in faces_seen && throw(ArgumentError(
+                    "$caller: $(brep.kind) #$(brep.id) uses $(fe.kind) " *
+                    "#$(fe.id) more than once"))
+                push!(faces_seen,fe.id)
                 ftag,rev=_occ_import_step_face(m,d,st,kernel,entities,fe,
                                                curvekinds,caller)
                 fid=get(kernel.bindings,(2,ftag),nothing)
                 fid===nothing && throw(ArgumentError(
                     "$caller: internal — face tag $ftag unbound"))
-                push!(uses,(fid,rev))
+                push!(uses,(fid,xor(rev,flip)))
             end
             isempty(uses) && throw(ArgumentError(
                 "$caller: CLOSED_SHELL #$(se.id) is empty"))
@@ -1255,6 +1386,10 @@ function _occ_import_step_surfaces!(m,entities,out,caller,factors)
                 for item in items
                     se=BRep._deref_entity(entities,item)
                     se===nothing && continue
+                    # a cavity's ORIENTED_CLOSED_SHELL owns its element
+                    # shell: that shell is no orphan surface root
+                    se.kind in ("ORIENTED_OPEN_SHELL","ORIENTED_CLOSED_SHELL") &&
+                        (se=first(_occ_import_resolve_shell(entities,se,caller)))
                     se.kind in ("OPEN_SHELL","CLOSED_SHELL") ||
                         continue
                     push!(shells,se.id)
@@ -1284,6 +1419,7 @@ function _occ_import_step_surfaces!(m,entities,out,caller,factors)
                 se===nothing && throw(ArgumentError(
                     "$caller: SHELL_BASED_SURFACE_MODEL #$(e.id) " *
                     "references a missing shell"))
+                se=first(_occ_import_resolve_shell(entities,se,caller))
                 se.kind in ("OPEN_SHELL","CLOSED_SHELL") ||
                     throw(ArgumentError(
                         "$caller: SHELL_BASED_SURFACE_MODEL #$(e.id) " *
@@ -1526,14 +1662,14 @@ function _model_occ_import_shapes(m::GeoModel,path;highest_dim_only=true,
     scratch=_occ_import_staging(m)
     roots=selected=="iges" ?
         _model_occ_import_iges(scratch,path;highest_dim_only=false,caller) :
-        _model_occ_import_step(scratch,path,caller)
+        _model_occ_import_step(scratch,path,caller;highest_dim_only)
     result=_occ_import_results(scratch,roots,highest_dim_only,caller)
     m.occ_kernel=scratch.occ_kernel
     merge!(m.entity_names,scratch.entity_names)
     return result
 end
 
-function _model_occ_import_step(m::GeoModel,path,caller)
+function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false)
     source=read(path,String)
     occursin("ISO-10303-21",source) || throw(ArgumentError(
         "$caller: $path is not an ISO-10303-21 STEP file"))
@@ -1578,8 +1714,12 @@ function _model_occ_import_step(m::GeoModel,path,caller)
     # `SHELL_BASED_SURFACE_MODEL`/`OPEN_SHELL`/loose-face roots bind their
     # member faces as dim-2 entities — upstream `_multiBind` reaches the
     # surface tier when no transferable solid is present, and the same
-    # faces stay usable as Boolean operands.
-    _occ_import_step_surfaces!(m,entities,out,caller,factors)
+    # faces stay usable as Boolean operands. With `highestDimOnly` it stops
+    # after the solids: a free face next to a solid is never bound (Gmsh
+    # 4.15.2 imports a box and a free rectangle as the box alone), so no tag
+    # is consumed for it either.
+    (highest_dim_only && !isempty(out)) ||
+        _occ_import_step_surfaces!(m,entities,out,caller,factors)
     isempty(out) && throw(ArgumentError(
         "$caller: no MANIFOLD_SOLID_BREP/FACETED_BREP/BREP_WITH_VOIDS " *
         "or SHELL_BASED_SURFACE_MODEL/OPEN_SHELL/face roots found " *

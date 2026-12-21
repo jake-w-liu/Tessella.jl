@@ -267,10 +267,52 @@ function _model_nurbs_surface_point(g,u,v)
     return _model_nurbs_patch_point(g.patch,Float64(su),Float64(sv))
 end
 
-function _model_nurbs_surface_bounds(g)
+# The knot domain: where the patch is defined, whatever part of it a face
+# covers.
+function _model_nurbs_patch_bounds(g)
     s=g.patch.surface
     return [s.knots_u[s.degree_u+1],s.knots_v[s.degree_v+1]],
            [s.knots_u[end-s.degree_u],s.knots_v[end-s.degree_v]]
+end
+
+# The face's parameter bounds, `OCCFace::parBounds`: the box of its boundary
+# pcurves (`ShapeAnalysis::GetFaceUVBounds`). A face trimmed by a wire stores
+# that box as `uvb`; a face over its whole patch has the knot domain. The
+# trimmed square [1,2]² on the patch x=3u, y=3v reported [0,1]², where Gmsh
+# reports [1/3,2/3]².
+function _model_nurbs_surface_bounds(g)
+    hasproperty(g,:uvb) || return _model_nurbs_patch_bounds(g)
+    lo,hi=g.uvb
+    return Float64[lo[1],lo[2]],Float64[hi[1],hi[2]]
+end
+
+# The parameter box a projection onto the face searches, in patch parameters,
+# before the projector's padding: `OCCFace` initializes its projector on the
+# face's bounds, so a point beside a trimmed face projects onto the face's
+# box, not onto the patch around it. `nothing` for a face over its whole
+# patch. A direction in which the stored box leaves the knot domain (a trim
+# unwrapped across the seam of a closed patch, whose pcurves run past the
+# domain end) keeps the knot interval: the projector evaluates the patch, not
+# its periodic continuation.
+function _model_nurbs_projection_domain(g)
+    hasproperty(g,:uvb) || return nothing
+    lo,hi=g.uvb
+    plower,pupper=_model_nurbs_patch_bounds(g)
+    lower=copy(plower);upper=copy(pupper)
+    reparam=_model_nurbs_reparametrized(g) ? g.reparam : nothing
+    for axis in 1:2
+        a,b=Float64(lo[axis]),Float64(hi[axis])
+        mapping=reparam===nothing ? nothing : axis==1 ? reparam.u : reparam.v
+        if mapping!==nothing
+            a=first(_occ_conic_reparam(mapping,a));b=first(_occ_conic_reparam(mapping,b))
+        end
+        tolerance=1e-9*(pupper[axis]-plower[axis])
+        (isfinite(a) && isfinite(b) && a<b &&
+         plower[axis]-tolerance<=a && b<=pupper[axis]+tolerance) || continue
+        lower[axis]=a;upper[axis]=b
+    end
+    lower==plower && upper==pupper && return nothing
+    return lower,upper
 end
 
 # Complete-domain seam certificate for trim/Boolean unwrap support. The
@@ -473,7 +515,9 @@ function _model_surface_iso_d2(g,u)
 end
 
 function _model_nurbs_surface_project(g,point)
-    result=_model_nurbs_projection_cached(g.patch,point)
+    domain=_model_nurbs_projection_domain(g)
+    result=domain===nothing ? _model_nurbs_projection_cached(g.patch,point) :
+        _model_nurbs_projection_cached(g.patch,point,domain...)
     u,v=result.uv[1],result.uv[2]
     if hasproperty(g,:reparam) && g.reparam!==nothing
         ru,rv=g.reparam.u,g.reparam.v
