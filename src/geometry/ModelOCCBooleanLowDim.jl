@@ -127,23 +127,47 @@ function _ld_curve_param(sm::GeoModel,c::Int,q::NTuple{3,Float64},caller)
     return Float64(t),_ld_dist(q,pt)
 end
 
-# Axis-aligned box of a curve from samples, padded.
+# Axis-aligned box of curve `c`, padded: exact for a line, a circle or an
+# ellipse arc, the control hull of a B-spline record with positive weights;
+# any other curve takes the box of its samples widened by the longest chord
+# between two of them (a smooth arc between neighbouring samples stays
+# within half its length of one of them). A sampled box missed the extreme
+# of an ellipse turned off its axes, and with it the crossings there.
 function _ld_curve_box(sm::GeoModel,c::Int,pad::Float64,caller)
-    t0,t1=_ld_curve_range(sm,c)
-    lo=[Inf,Inf,Inf];hi=[-Inf,-Inf,-Inf]
-    kind=get(sm.curve_types,c,:line)
-    n=kind===:line ? 1 : 32
-    for i in 0:n
-        p=_ld_curve_point(sm,c,t0+(t1-t0)*i/n,caller)
-        for k in 1:3
-            lo[k]=min(lo[k],p[k]);hi[k]=max(hi[k],p[k])
+    rec=get(sm.curve_geometry,c,nothing)
+    b=nothing
+    if rec!==nothing && hasproperty(rec,:occ)
+        if rec.occ===:line
+            b=_model_occ_box_points((_occ_line_point(rec,rec.t0),
+                                     _occ_line_point(rec,rec.t1)))
+        elseif rec.occ===:circle
+            b=_occ_circle_bounding_box(rec)
+        elseif rec.occ===:ellipse
+            b=_occ_ellipse_bounding_box(rec)
+        elseif rec.occ===:degenerate
+            b=_model_occ_box_point(sm.points[first(sm.curves[c])])
+        elseif rec.occ===:copied_curve && hasproperty(rec,:curve) &&
+                rec.curve isa _ModelOCCNURBSCurve &&
+                all(>(0.0),rec.curve.curve.weights)
+            b=_model_occ_box_points(rec.curve.curve.controls)
         end
     end
-    # a circle arc between samples bulges by at most r(1-cos(π/n))
-    g=get(sm.curve_geometry,c,nothing)
-    bulge=(g!==nothing && hasproperty(g,:r)) ? Float64(g.r)*0.01 : 0.0
-    return (lo[1]-pad-bulge,lo[2]-pad-bulge,lo[3]-pad-bulge,
-            hi[1]+pad+bulge,hi[2]+pad+bulge,hi[3]+pad+bulge)
+    if b===nothing
+        t0,t1=_ld_curve_range(sm,c)
+        n=64
+        lo=[Inf,Inf,Inf];hi=[-Inf,-Inf,-Inf]
+        prev=_ld_curve_point(sm,c,t0,caller);reach=0.0
+        for i in 0:n
+            p=i==0 ? prev : _ld_curve_point(sm,c,t0+(t1-t0)*i/n,caller)
+            reach=max(reach,_ld_dist(p,prev));prev=p
+            for k in 1:3
+                lo[k]=min(lo[k],p[k]);hi[k]=max(hi[k],p[k])
+            end
+        end
+        b=(lo[1]-reach,lo[2]-reach,lo[3]-reach,
+           hi[1]+reach,hi[2]+reach,hi[3]+reach)
+    end
+    return (b[1]-pad,b[2]-pad,b[3]-pad,b[4]+pad,b[5]+pad,b[6]+pad)
 end
 
 _ld_box_overlap(a,b)=a[1]<=b[4] && b[1]<=a[4] && a[2]<=b[5] && b[2]<=a[5] &&
@@ -410,12 +434,11 @@ function _ld_refine_crossing(sm::GeoModel,c::Int,e::Int,ta::Float64,tb::Float64,
     return t,f(t)
 end
 
-# Points where curve `c` comes within the tolerance of curve `e` away from
-# their ends: (parameter on c, point on e). Raises on an overlap.
+# Points on curve `e` where curve `c` crosses or touches it away from the
+# ends of both: Gmsh splits both curves there. Raises on an overlap.
 function _ld_curve_crossings(sm::GeoModel,c::Int,e::Int,lc::Float64,
                              tol::Float64,caller)
-    out=Tuple{Float64,NTuple{3,Float64}}[]
-    t0,t1=_ld_curve_range(sm,c)
+    out=NTuple{3,Float64}[]
     # A crossing close to an endpoint need not produce an interior minimum
     # in the sample grid. For straight edges use the two finite segments,
     # checking their common interval before selecting one closest pair.
@@ -438,33 +461,107 @@ function _ld_curve_crossings(sm::GeoModel,c::Int,e::Int,lc::Float64,
         # The vertex pass handles endpoint contacts, including T junctions.
         min(_sqdist(pc,a),_sqdist(pc,b),_sqdist(pe,u),_sqdist(pe,v))>tol^2 ||
             return out
-        push!(out,(t0+(t1-t0)*(_ld_dist(a,pc)/len),pe))
+        push!(out,pe)
         return out
     end
+    # Each curve is sampled against the other: a small loop crossed twice
+    # between two samples of a long curve dips twice on its own samples.
+    _ld_crossing_scan!(out,sm,c,e,e,lc,tol,caller)
+    _ld_crossing_scan!(out,sm,e,c,e,lc,tol,caller)
+    return out
+end
+
+# Crossings found sampling curve `p` against curve `q`, pushed into `out`
+# as points on `e` (one of the two). A sample nearest a crossing is a local
+# minimum of the distance to `q`, an end sample included (a crossing in the
+# first or last sample interval), and lies within twice the chords next to
+# it (the distance changes no faster than the arc length; a curve whose
+# parameter speed varies has chords of every length).
+function _ld_crossing_scan!(out::Vector{NTuple{3,Float64}},sm::GeoModel,p::Int,
+                            q::Int,e::Int,lc::Float64,tol::Float64,caller)
     K=64
+    t0,t1=_ld_curve_range(sm,p)
     ts=Float64[t0+(t1-t0)*i/K for i in 0:K]
-    ds=Float64[]
-    for t in ts
-        push!(ds,sqrt(first(_dist_curve_project(sm,e,
-            _ld_curve_point(sm,c,t,caller),lc,caller))))
-    end
-    count(<=(tol),ds)>=3 && throw(ErrorException("$caller: a curve " *
-        "overlapping Curve[$e] in a Boolean of curves is not yet supported"))
-    h=_ld_dist(_ld_curve_point(sm,c,ts[1],caller),
-               _ld_curve_point(sm,c,ts[2],caller))
-    ca,cb=sm.curves[c];ea,eb=sm.curves[e]
-    for i in 2:K
-        (ds[i]<=ds[i-1] && ds[i]<=ds[i+1] && ds[i]<=2h+tol) || continue
-        t,d=_ld_refine_crossing(sm,c,e,ts[i-1],ts[i+1],lc,caller)
+    xs=NTuple{3,Float64}[_ld_curve_point(sm,p,t,caller) for t in ts]
+    dist(x)=sqrt(first(_dist_curve_project(sm,q,x,lc,caller)))
+    ds=Float64[dist(x) for x in xs]
+    overlap()=throw(ErrorException("$caller: a curve overlapping Curve[$q] " *
+        "in a Boolean of curves is not yet supported"))
+    count(<=(tol),ds)>=3 && overlap()
+    hs=Float64[_ld_dist(xs[i],xs[i+1]) for i in 1:K]
+    pa,pb=sm.curves[p];qa,qb=sm.curves[q]
+    ends=(sm.points[pa],sm.points[pb],sm.points[qa],sm.points[qb])
+    for i in 1:K+1
+        lo=max(i-1,1);hi=min(i+1,K+1)
+        (ds[i]<=ds[lo] && ds[i]<=ds[hi]) || continue
+        ds[i]<=2*max(i>1 ? hs[i-1] : 0.0,i<=K ? hs[i] : 0.0)+tol || continue
+        t,d=_ld_refine_crossing(sm,p,q,ts[lo],ts[hi],lc,caller)
         d<=tol || continue
-        q=_ld_curve_point(sm,c,t,caller)
-        _,pe=_dist_curve_project(sm,e,q,lc,caller)
-        (_ld_dist(q,sm.points[ca])<=tol || _ld_dist(q,sm.points[cb])<=tol ||
-         _ld_dist(pe,sm.points[ea])<=tol || _ld_dist(pe,sm.points[eb])<=tol) &&
-            continue
-        any(x->_ld_dist(x[2],pe)<=tol,out) || push!(out,(t,pe))
+        s,_=_ld_curve_param(sm,q,_ld_curve_point(sm,p,t,caller),caller)
+        t,s,y=_ld_polish_crossing(sm,p,q,t,s,caller)
+        x=_ld_curve_point(sm,p,t,caller)
+        _ld_dist(x,y)<=tol || continue
+        any(z->_ld_dist(x,z)<=tol || _ld_dist(y,z)<=tol,ends) && continue
+        (_ld_end_contact(sm,p,q,t,lc,tol,caller) ||
+         _ld_end_contact(sm,q,p,s,lc,tol,caller)) && continue
+        # curves that stay together on both sides of the contact overlap
+        # (a tangency parts from the other curve quadratically)
+        δ=(ts[hi]-ts[lo])/4
+        probes=Float64[t+σ*δ for σ in (-1,1) if min(t0,t1)<=t+σ*δ<=max(t0,t1)]
+        (!isempty(probes) &&
+         all(u->dist(_ld_curve_point(sm,p,u,caller))<=tol,probes)) && overlap()
+        pe=p==e ? x : y
+        any(z->_ld_dist(z,pe)<=tol,out) || push!(out,pe)
     end
     return out
+end
+
+# Whether the contact at parameter `u` of curve `r` runs along curve `o` to
+# an end of `r` that touches `o`: then it is that end's contact, which the
+# vertex pass owns. A tangency stays within the tolerance over a stretch
+# (±4.5e-4 on a unit circle): a line tangent to a circle at the circle's
+# vertex refined to a contact 1.0e-7 off it and split off a 1e-7 edge.
+function _ld_end_contact(sm::GeoModel,r::Int,o::Int,u::Float64,lc::Float64,
+                         tol::Float64,caller)
+    r0,r1=_ld_curve_range(sm,r)
+    near(x)=first(_dist_curve_project(sm,o,x,lc,caller))<=tol^2
+    for (te,ve) in ((r0,first(sm.curves[r])),(r1,last(sm.curves[r])))
+        near(sm.points[ve]) &&
+            near(_ld_curve_point(sm,r,(u+te)/2,caller)) && return true
+    end
+    return false
+end
+
+# Gauss-Newton on c(t)=e(s) from a refined closest pair: where the curves
+# meet at an angle it reaches the crossing to rounding (the golden-section
+# minimum of the distance sits as far off it as the projection is accurate,
+# 4e-8 on a B-spline). Near tangency the normal equations are singular and
+# the pair is kept.
+function _ld_polish_crossing(sm::GeoModel,c::Int,e::Int,t::Float64,s::Float64,
+                             caller)
+    gc=get(sm.curve_geometry,c,nothing);ge=get(sm.curve_geometry,e,nothing)
+    P=_ld_curve_point(sm,c,t,caller);Q=_ld_curve_point(sm,e,s,caller)
+    (gc!==nothing && hasproperty(gc,:occ) && ge!==nothing &&
+     hasproperty(ge,:occ)) || return t,s,Q
+    c0,c1=_ld_curve_range(sm,c);e0,e1=_ld_curve_range(sm,e)
+    best=_ld_dist(P,Q)
+    for _ in 1:12
+        best==0.0 && break
+        a=_occ_curve_first_der(sm,gc,c,t,caller)
+        b=_occ_curve_first_der(sm,ge,e,s,caller)
+        F=_arc_sub(P,Q)
+        aa=_dot3(a,a);bb=_dot3(b,b);ab=_dot3(a,b)
+        det=aa*bb-ab*ab
+        det>1e-12*aa*bb || break
+        ra=-_dot3(a,F);rb=_dot3(b,F)
+        tn=clamp(t+(bb*ra+ab*rb)/det,min(c0,c1),max(c0,c1))
+        sn=clamp(s+(ab*ra+aa*rb)/det,min(e0,e1),max(e0,e1))
+        Pn=_ld_curve_point(sm,c,tn,caller);Qn=_ld_curve_point(sm,e,sn,caller)
+        dn=_ld_dist(Pn,Qn)
+        dn<best || break
+        t,s,P,Q,best=tn,sn,Pn,Qn,dn
+    end
+    return t,s,Q
 end
 
 # Points where curve `c` pierces the surface of face `f` inside its trim.
@@ -979,7 +1076,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
         cb=_ld_curve_box(sm,c.tag,tol,caller)
         for e in hostE
             _ld_box_overlap(cb,ebox[e]) || continue
-            for (_,pe) in _ld_curve_crossings(sm,c.tag,e,lc,tol,caller)
+            for pe in _ld_curve_crossings(sm,c.tag,e,lc,tol,caller)
                 x=_ld_vertex!(sm,pe,tol)
                 a,b=sm.curves[e]
                 if x!=a && x!=b
@@ -995,7 +1092,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
         ci=curves[i].tag;cj=curves[j].tag
         _ld_box_overlap(_ld_curve_box(sm,ci,tol,caller),
                         _ld_curve_box(sm,cj,tol,caller)) || continue
-        for (_,pe) in _ld_curve_crossings(sm,ci,cj,lc,tol,caller)
+        for pe in _ld_curve_crossings(sm,ci,cj,lc,tol,caller)
             x=_ld_vertex!(sm,pe,tol)
             push!(get!(Vector{Int},lcross,ci),x)
             push!(get!(Vector{Int},lcross,cj),x)

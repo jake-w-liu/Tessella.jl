@@ -609,4 +609,144 @@ end
     end
 end
 
+@testset "Curve-curve crossings the sampled search missed" begin
+    # Gmsh 4.15.2 splits both curves at every crossing. The search sampled
+    # one curve 64 times against the other and refined interior local
+    # minima of the distance closer than twice the first sample's chord: a
+    # crossing in the first or last sample interval, a B-spline whose
+    # parameter speed varies along it, a small loop crossed twice between
+    # two samples of a long line, and the extreme of a rotated ellipse
+    # outside its sampled box were left uncut. Where Gmsh's numbers are off
+    # the exact ones, the exact ones are pinned.
+    P(occ,x,y)=occ.add_point(x,y,0.0)
+    L(occ,a,b)=occ.add_line(P(occ,a...),P(occ,b...))
+    function fragged(build)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            a,b=build(occ)
+            occ.synchronize()
+            out,mp=occ.fragment([(1,a)],[(1,b)])
+            occ.synchronize()
+            # the vertices the two curves' pieces share
+            shared=sort(collect(intersect(
+                Set(v for (_,t) in mp[1] for v in bnd(1,t)),
+                Set(v for (_,t) in mp[2] for v in bnd(1,t)))))
+            pts=[A.model.get_value(0,v,Float64[]) for v in shared]
+            return uniq(out),mp,pts,
+                [occ.get_mass(1,t) for (_,t) in vcat(mp...)]
+        finally
+            A.finalize()
+        end
+    end
+    two=[[(1,1),(1,2)],[(1,3),(1,4)]]
+    three=[[(1,1),(1,2),(1,3)],[(1,4),(1,5),(1,6)]]
+    @testset "a crossing 0.005 rad from an arc's start or end" begin
+        out,mp,pts,_=fragged(occ->(occ.add_circle_arc(P(occ,1,0),P(occ,0,0),
+            P(occ,0,1)),L(occ,(cos(0.005),-0.5),(cos(0.005),0.5))))
+        @test mp==two && length(out)==4
+        # on the line x=x0: y=sqrt((1-x0)(1+x0)) (Gmsh's y is 3.7e-14 off it)
+        x0=cos(0.005)
+        @test only(pts)≈[x0,sqrt((1-x0)*(1+x0)),0.0] atol=1e-13
+        out,mp,pts,_=fragged(occ->(occ.add_circle_arc(P(occ,1,0),P(occ,0,0),
+            P(occ,0,1)),L(occ,(-0.5,cos(0.005)),(0.5,cos(0.005)))))
+        @test mp==two
+        @test only(pts)≈[sin(0.005),cos(0.005),0.0] atol=1e-14
+        # an arc crossing a line 0.003 from the line's end
+        out,mp,pts,_=fragged(occ->(L(occ,(0.0,0.0),(1.0,0.0)),
+            occ.add_circle(1.497,0,0,0.5;angle1=2.0,angle2=4.0)))
+        @test mp==two
+        @test only(pts)≈[0.997,0.0,0.0] atol=1e-14
+        # an ellipse arc crossed near both of its ends by one line
+        out,mp,pts,_=fragged(occ->(occ.add_ellipse(0,0,0,2.0,1.0;angle1=0.0,
+            angle2=pi),L(occ,(-2.2,0.01),(2.2,0.01))))
+        @test mp==three && length(pts)==2
+        @test all(p->abs(p[2]-0.01)<=1e-14 && abs(p[1]^2/4+p[2]^2-1)<=1e-13,pts)
+    end
+    @testset "a B-spline with uneven parameter speed" begin
+        out,mp,pts,m=fragged(occ->(occ.add_bspline([occ.add_point(p...) for p in
+            ((0,0,0),(0.01,0.01,0),(0.02,0,0),(3,0.5,0),(3.01,0.51,0),(3.02,0.5,0))]),
+            L(occ,(1.5,-1),(1.5,2))))
+        @test mp==two
+        @test only(pts)≈[1.5,0.24895010786692884,0.0] atol=1e-12
+        # the pieces' lengths by 16-point Gauss-Legendre on 3000 panels:
+        # 1.52126349601186 and 1.54245109524419 (Gmsh's getMass reads
+        # 1.521263479656485 and 1.5424509575905883)
+        @test m[1:2]≈[1.52126349601186,1.54245109524419] rtol=1e-12
+    end
+    @testset "a small circle crossed twice between two samples of a line" begin
+        out,mp,pts,m=fragged(occ->(L(occ,(-5,0.003),(5,0.003)),
+            occ.add_circle(0.37,0,0,0.01)))
+        @test mp==three
+        x=sqrt(1e-4-0.003^2)
+        @test sort(pts)≈[[0.37-x,0.003,0.0],[0.37+x,0.003,0.0]] atol=1e-14
+        @test sum(m[4:6])≈2pi*0.01 rtol=1e-12
+    end
+    @testset "a line across a rotated ellipse's extreme" begin
+        out,mp,pts,_=fragged(occ->begin
+            e=occ.add_ellipse(0,0,0,2.0,1.0)
+            occ.rotate([(1,e)],0,0,0,0,0,1,deg2rad(10))
+            xm=sqrt((2cos(deg2rad(10)))^2+sin(deg2rad(10))^2)
+            (e,L(occ,(xm-0.001,-0.3),(xm-0.001,0.6)))
+        end)
+        @test mp==three && length(pts)==2
+    end
+    @testset "B-spline crossings polished to the intersection" begin
+        out,mp,pts,m=fragged(occ->(
+            occ.add_bspline([P(occ,x,y) for (x,y) in ((0,0),(1,1),(2,-0.5),(3,0.5))]),
+            occ.add_bspline([P(occ,x,y) for (x,y) in ((0.2,1),(1,-1),(2.2,1.2),(2.8,-0.6))])))
+        @test mp==[[(1,1),(1,2),(1,3),(1,4)],[(1,5),(1,6),(1,7),(1,8)]]
+        # the intersections of the two cubic Bezier curves by Newton in
+        # 200-bit arithmetic (Gmsh's points are up to 4.0e-8 off them)
+        @test sort(pts)≈[[0.59942107479887707,0.33988404734664979,0.0],
+                         [1.8730619091230576,0.16634951556223901,0.0],
+                         [2.2208899469299905,0.13915413491608139,0.0]] atol=1e-13
+    end
+    @testset "tangency, near miss and overlap" begin
+        # a line tangent to a circle touches it at one vertex
+        out,mp,pts,_=fragged(occ->(occ.add_circle(0,0,0,1.0),L(occ,(-2,1),(2,1))))
+        @test mp==two
+        @test only(pts)≈[0.0,1.0,0.0] atol=1e-7
+        out,mp,pts,_=fragged(occ->(occ.add_circle(0,0,0,1.0),
+            L(occ,(-2,1+1e-6),(2,1+1e-6))))
+        @test mp==[[(1,1)],[(1,2)]] && isempty(pts)
+        # a line tangent to a circle at the circle's own vertex: that vertex
+        # splits the line and leaves the circle whole (the tangency stays
+        # within the tolerance 4.5e-4 along the circle, and a contact
+        # refined 1.0e-7 off the vertex once split off a 1e-7 edge)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_circle(0,0,0,1.0;tag=10)
+            occ.add_line(occ.add_point(1,-1,0;tag=100),occ.add_point(1,1,0;tag=101);
+                         tag=20)
+            out,mp=occ.fragment([(1,10)],[(1,20)])
+            occ.synchronize()
+            @test out==[(1,10),(1,11),(1,12)]
+            @test mp==[[(1,10)],[(1,11),(1,12)]]
+            @test occ.get_mass(1,10)≈2pi rtol=1e-14
+            @test occ.get_mass(1,11)≈1.0 && occ.get_mass(1,12)≈1.0
+            @test bnd(1,11)==[2,1] && bnd(1,12)==[1,3]
+        finally
+            A.finalize()
+        end
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            a=occ.add_circle(0,0,0,1.0;angle1=0.0,angle2=1.5)
+            b=occ.add_circle(0,0,0,1.0;angle1=1.0,angle2=2.5)
+            occ.synchronize()
+            before=sort(occ.get_entities())
+            # Gmsh shares the common arc; not supported here
+            @test_throws "overlapping" occ.fragment([(1,a)],[(1,b)])
+            @test sort(occ.get_entities())==before
+        finally
+            A.finalize()
+        end
+    end
+end
+
 end
