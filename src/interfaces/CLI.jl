@@ -533,35 +533,49 @@ function _option_name(token::String)
 end
 
 function _inject_geo(path::String,preludes)
-    # Materialize the input with the injected statements prepended, in the
+    # Materialize the input with the injected statements in front, in the
     # input's own directory so relative `Merge`/`Include` and file outputs
     # keep resolving against the same location. `(name, value)` option
     # preludes become ordinary option assignments — the `.geo` option setter
-    # applies its usual coercion and alias mirroring.
+    # applies its usual coercion and alias mirroring. The statements go to a
+    # file of their own that an `Include` on the input's first line reads,
+    # so the script keeps its line numbers in diagnostics. Returns the
+    # script to execute and the statement file; the caller removes both.
     directory=dirname(abspath(path))
+    statements=tempname(directory;cleanup=false)*".geo"
     temporary=tempname(directory;cleanup=false)*".geo"
-    created=false
-    # The caller only acquires the temporary path once this copy succeeds.
+    created=String[]
+    # The caller only acquires the temporary paths once both copies succeed.
     try
+        open(statements,"w") do io
+            push!(created,statements)
+            for prelude in preludes
+                prelude isa String && (println(io,prelude);continue)
+                println(io,"$(prelude[1]) = $(prelude[2]);")
+            end
+        end
         open(path) do input
             open(temporary,"w") do io
-                created=true
-                for prelude in preludes
-                    prelude isa String && (println(io,prelude);continue)
-                    println(io,"$(prelude[1]) = $(prelude[2]);")
-                end
+                push!(created,temporary)
+                print(io,"Include \"",basename(statements),"\"; ")
                 write(io,input)
             end
         end
     catch
-        created && rm(temporary;force=true)
+        foreach(file->rm(file;force=true),created)
         rethrow()
     end
-    return temporary
+    return temporary,statements
 end
 
 function _execute_cli_geo(path,injected,dim,numeric_options,recorder=nothing;kwargs...)
     temporary=isempty(injected) ? nothing : _inject_geo(path,injected)
+    # The injected copy still runs as the user's file: `CurrentFileName`,
+    # `CurrentDirectory`, relative paths and diagnostics name `path`.
+    named=temporary===nothing ? nothing : context->begin
+        context.file_name=String(path)
+        return IO._GeoTagAllocatorState()
+    end
     try
         # The option setter sees both -nt and subsequent script assignments,
         # including changes between explicit Mesh commands.
@@ -575,12 +589,13 @@ function _execute_cli_geo(path,injected,dim,numeric_options,recorder=nothing;kwa
             return nothing
         end
         return Base.ScopedValues.with(API._CLI_THREAD_OPTIONS=>threads) do
-            execute_geo(something(temporary,path);mesh_dim=dim,
+            execute_geo(temporary===nothing ? path : first(temporary);mesh_dim=dim,
                 _forced_numeric_options=numeric_options,
-                _initial_numeric_option_callback=record,kwargs...)
+                _initial_numeric_option_callback=record,
+                _initial_parser_context_callback=named,kwargs...)
         end
     finally
-        temporary===nothing || rm(temporary;force=true)
+        temporary===nothing || foreach(file->rm(file;force=true),temporary)
     end
 end
 
@@ -2231,7 +2246,7 @@ function _session_main(files,preludes,numeric_options;
             injected=vcat(lines,geo_numeric_preludes)
             if index==1 && first_is_geo && !isempty(injected)
                 temporary=_inject_geo(file,injected)
-                source=temporary
+                source=first(temporary)
             end
             # `-new` creates a fresh current model before its file merges —
             # merging into an empty model is an open. `-open` opens; the
@@ -2405,7 +2420,7 @@ function _session_main(files,preludes,numeric_options;
             end
         end
     finally
-        temporary===nothing || rm(temporary;force=true)
+        temporary===nothing || foreach(file->rm(file;force=true),temporary)
         _reuse_session || API.finalize()
     end
     isempty(input_errors) || throw(ArgumentError(join(input_errors,"\n")))

@@ -74,3 +74,29 @@ end
         @test line.msh==1 && size(line.nodes,2)==1
     end
 end
+
+@testset "CLI parser input keeps the script's name and line numbers" begin
+    # Gmsh 4.15.2 with -setnumber prints `file=input.geo` here and reports
+    # `Error   : 'input.geo', line 3: Could not add line`: the injected
+    # statements must not rename the script or shift its lines.
+    mktempdir() do dir
+        geo=joinpath(dir,"input.geo")
+        write(geo,"""
+            Printf(StrCat("file=", CurrentFileName));
+            Point(1) = {x,0,0,1};
+            Line(1) = {1,9};
+            """)
+        log=joinpath(dir,"log.txt")
+        open(log,"w") do io
+            redirect_stdout(io) do
+                redirect_stderr(io) do
+                    @test_throws ArgumentError Tessella.CLI.main([geo,"-setnumber","x","7","-0"])
+                end
+            end
+        end
+        text=read(log,String)
+        @test occursin("file=input.geo",text)
+        @test occursin("'$geo', line 3: Could not add line",text)
+        @test !any(name->startswith(name,"jl_"),readdir(dir))
+    end
+end

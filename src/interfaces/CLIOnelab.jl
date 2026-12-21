@@ -3,36 +3,30 @@
 # same owned process/socket engine as OnelabRun and API.onelab.run.
 function _run_onelab_geo(path,preludes,numeric_options)
     runner=API._onelab_geo_runner()
-    temporary=isempty(preludes) ? nothing : _inject_geo(path,preludes)
-    source=temporary===nothing ? path : temporary
     solver_options=Dict{String,Float64}()
     recorder=(family,member,value)->begin
         family=="Solver" && (solver_options[member]=Float64(value))
         return nothing
     end
     database=splitext(path)[1]*".db"
-    try
-        for action in ("","check")
-            if action=="check" && !iszero(get(solver_options,"AutoLoadDatabase",0.)) && isfile(database)
-                API._onelab_database_load!(runner.store,database)
-                API._onelab_geo_refresh!(runner)
-            end
-            result=Base.invokelatest(_execute_cli_geo,source,(),0,numeric_options,recorder;
-                _initial_onelab_numbers=runner.numbers,
-                _initial_onelab_strings=runner.strings,
-                _initial_onelab_runner=runner,_initial_onelab_action=action)
-            API._onelab_geo_sync!(runner)
-            runner.remote===nothing || API._onelab_remote_model_info!(runner.remote;path,source=result.model)
-            failure=_cli_geo_batch_error(result)
-            failure===nothing || throw(failure)
-            result.exit_code===nothing || return path
+    for action in ("","check")
+        if action=="check" && !iszero(get(solver_options,"AutoLoadDatabase",0.)) && isfile(database)
+            API._onelab_database_load!(runner.store,database)
             API._onelab_geo_refresh!(runner)
         end
-        iszero(get(solver_options,"AutoSaveDatabase",1.)) ||
-            API._onelab_database_write(runner.store,database)
-    finally
-        temporary===nothing || rm(temporary;force=true)
+        result=Base.invokelatest(_execute_cli_geo,path,preludes,0,numeric_options,recorder;
+            _initial_onelab_numbers=runner.numbers,
+            _initial_onelab_strings=runner.strings,
+            _initial_onelab_runner=runner,_initial_onelab_action=action)
+        API._onelab_geo_sync!(runner)
+        runner.remote===nothing || API._onelab_remote_model_info!(runner.remote;path,source=result.model)
+        failure=_cli_geo_batch_error(result)
+        failure===nothing || throw(failure)
+        result.exit_code===nothing || return path
+        API._onelab_geo_refresh!(runner)
     end
+    iszero(get(solver_options,"AutoSaveDatabase",1.)) ||
+        API._onelab_database_write(runner.store,database)
     return path
 end
 
