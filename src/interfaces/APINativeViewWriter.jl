@@ -31,37 +31,38 @@ function _native_view_writer_mesh(slot,caller)
     for (i,row) in enumerate(rows),axis in 1:3;coordinates[axis,i]=assembly.nodes[row].point[axis];end
     node_tags=UInt64[assembly.nodes[row].tag for row in rows]
     owners=[assembly.nodes[row].owner for row in rows]
-    parameters=[Model._model_mesh_projected_parameter(assembly.nodes[row].owner,
-        assembly.nodes[row].parameter) for row in rows]
+    parameters=Elements.NodeParameterColumn(undef,length(rows))
+    for (i,row) in enumerate(rows)
+        node=assembly.nodes[row]
+        parameters[i]=Model._model_mesh_projected_parameter(node.owner,node.parameter)
+    end
     # Gmsh numbers MSH2 elements type by type (points, lines, triangles,
     # quadrangles, tetrahedra, hexahedra, prisms, pyramids) across all entities,
-    # not entity by entity, so the block order follows the type rank.
-    groups=Dict{Int,Vector{Int}}()
-    for (i,cell) in enumerate(assembly.cells)
-        push!(get!(()->Int[],groups,cell.msh),i)
+    # not entity by entity, so the block order follows the type rank. Each
+    # type's columns are sized from a count and filled in cell order.
+    counts=Dict{Int,Int}()
+    for cell in assembly.cells
+        msh=cell.msh;counts[msh]=get(counts,msh,0)+1
     end
-    families=sort!(collect(keys(groups));by=msh->(_dim01_family_rank(msh),msh))
-    blocks=ElementBlock[];block_owners=Vector{Int32}[];element_tags=Vector{UInt64}[]
-    for msh in families
-        selected=groups[msh]
-        nodes=Matrix{Int32}(undef,Elements.msh_num_nodes(msh),length(selected))
-        physical=Vector{Int32}(undef,length(selected))
-        classified=similar(physical)
-        tags=Vector{UInt64}(undef,length(selected))
-        for (column,i) in enumerate(selected)
-            cell=assembly.cells[i]
-            connectivity=cell.nodes
-            for row in axes(nodes,1)
-                nodes[row,column]=inverse[connectivity[row]]
-            end
-            physical[column]=cell.physical
-            classified[column]=cell.owner[2]
-            tags[column]=cell.tag
+    families=sort!(collect(keys(counts));by=msh->(_dim01_family_rank(msh),msh))
+    position=Dict(msh=>index for (index,msh) in enumerate(families))
+    block_nodes=Matrix{Int32}[Matrix{Int32}(undef,Elements.msh_num_nodes(msh),counts[msh]) for msh in families]
+    block_physical=Vector{Int32}[Vector{Int32}(undef,counts[msh]) for msh in families]
+    block_owners=Vector{Int32}[Vector{Int32}(undef,counts[msh]) for msh in families]
+    element_tags=Vector{UInt64}[Vector{UInt64}(undef,counts[msh]) for msh in families]
+    filled=zeros(Int,length(families))
+    for cell in assembly.cells
+        index=position[cell.msh];column=filled[index]+=1
+        nodes=block_nodes[index];connectivity=cell.nodes
+        for row in axes(nodes,1)
+            nodes[row,column]=inverse[connectivity[row]]
         end
-        push!(blocks,ElementBlock(msh,nodes,physical))
-        push!(block_owners,classified)
-        push!(element_tags,tags)
+        block_physical[index][column]=cell.physical
+        block_owners[index][column]=cell.owner[2]
+        element_tags[index][column]=cell.tag
     end
+    blocks=ElementBlock[ElementBlock(msh,block_nodes[index],block_physical[index])
+                        for (index,msh) in enumerate(families)]
     entities,_=_dim01_entities(m,model_entities(m),assembly,rows)
     partition=nothing
     if cached isa MixedMesh && cached.partition_data!==nothing
