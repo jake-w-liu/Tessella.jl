@@ -1046,8 +1046,9 @@ function option(name::AbstractString, value::Real)
         elseif key=="Solver.AlwaysListen"
             v=_geo_option_store_value("Solver","AlwaysListen",v,"API.option")
         elseif key=="Mesh.HighOrderOptimize"
-            # Upstream signed-int semantics: -1 elastic smoothing, 0 off,
-            # 1 relocation optimization, 2 both (truncation like other ints).
+            # Upstream signed-int semantics: 1 optimization, 2 elastic
+            # smoothing then optimization, 3 elastic smoothing, 4 fast
+            # curving (not implemented), anything else off.
             v=Float64(_geo_signed_gmsh_int_value(v,"API.option"))
         elseif key in ("Mesh.HighOrderIterMax","Mesh.HighOrderPassMax")
             v=Float64(max(0,_geo_signed_gmsh_int_value(v,"API.option")))

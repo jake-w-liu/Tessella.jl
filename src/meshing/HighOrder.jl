@@ -386,7 +386,7 @@ end
 #   corner i : Li(2Li-1)  ->  grad = (4Li-1)·grad(Li)
 #   edge(a,b): 4·La·Lb    ->  grad = 4·(La·grad(Lb) + Lb·grad(La))
 # with grad(L1)=(-1,-1,-1), grad(L2)=(1,0,0), grad(L3)=(0,1,0), grad(L4)=(0,0,1).
-@inline function _p2_grads(r::Float64, s::Float64, t::Float64)
+@inline function _p2_grads(r::Real, s::Real, t::Real)
     L1=1.0-r-s-t; L2=r; L3=s; L4=t
     g1=(-(4L1-1), -(4L1-1), -(4L1-1))
     g2=(4L2-1, 0.0, 0.0)
@@ -1172,7 +1172,7 @@ function p2_tri_min_jacobian(p::P2TriMesh)
     return mn
 end
 
-@inline function _p2tri_grads(r::Float64, s::Float64)
+@inline function _p2tri_grads(r::Real, s::Real)
     L1=1.0-r-s; L2=r; L3=s
     dr=(1-4L1, 4L2-1, 0.0, 4(L1-L2), 4L3, -4L3)
     ds=(1-4L1, 0.0, 4L3-1, -4L2, 4L2, 4(L1-L3))
@@ -2434,18 +2434,23 @@ end
     end
 end
 
+include("HighOrderBezier.jl")
+
 # The family's exact Bernstein positivity certificate — the relocation gate.
-@inline _p2opt_certify(::Val{9},  coords, conn, t) =
-    _p2tri_bernstein_bound(coords, conn, t)[1]
-@inline _p2opt_certify(::Val{10}, coords, conn, t) =
-    _p2quad_bernstein_bound(coords, conn, t)[1]
-@inline _p2opt_certify(::Val{11}, coords, conn, t) =
-    _p2_bernstein_bound(coords, conn, t)[1]
-@inline _p2opt_certify(::Val{12}, coords, conn, t) =
-    _p2hex_bernstein_bound(coords, conn, t)[1]
-@inline _p2opt_certify(::Val{13}, coords, conn, t) =
-    _p2pri_bernstein_bound(coords, conn, t)[1]
+# The Float64 coefficients decide it unless rounding could change a sign;
+# only then is it evaluated exactly.
+function _p2opt_certify(kind::Union{Val{9},Val{10},Val{11},Val{12},Val{13}},
+                        coords, conn, t)
+    positive = _p2_bezier_positive(kind, coords, conn, t)
+    return positive === nothing ? _p2_exact_positive(kind, coords, conn, t) : positive
+end
 _p2opt_certify(::Val, coords, conn, t) = false
+
+_p2_exact_positive(::Val{9},  coords, conn, t) = _p2tri_bernstein_bound(coords, conn, t)[1]
+_p2_exact_positive(::Val{10}, coords, conn, t) = _p2quad_bernstein_bound(coords, conn, t)[1]
+_p2_exact_positive(::Val{11}, coords, conn, t) = _p2_bernstein_bound(coords, conn, t)[1]
+_p2_exact_positive(::Val{12}, coords, conn, t) = _p2hex_bernstein_bound(coords, conn, t)[1]
+_p2_exact_positive(::Val{13}, coords, conn, t) = _p2pri_bernstein_bound(coords, conn, t)[1]
 
 # Every element of the incident list `inc` certified.
 function _p2opt_certified(coords, fams, conns, inc)
@@ -2610,8 +2615,9 @@ end
 function _p2_opt_relocate!(coords, fams, conns, inc_v, v::Integer,
                            h::Float64, hmin::Float64,
                            itermax::Int, tolerance::Float64,
-                           normal::Union{Nothing,NTuple{3,Float64}}=nothing)
-    f_old = _p2opt_node_jac(coords, fams, conns, inc_v)
+                           normal::Union{Nothing,NTuple{3,Float64}}=nothing,
+                           measure::F=_p2opt_node_jac) where {F}
+    f_old = measure(coords, fams, conns, inc_v)
     moved = false
     evals = 1
     iters = 0
@@ -2623,13 +2629,13 @@ function _p2_opt_relocate!(coords, fams, conns, inc_v, v::Integer,
         @inbounds begin
             ox = coords[1,v]; oy = coords[2,v]; oz = coords[3,v]
             coords[1,v] = ox + h
-            gx = _p2opt_node_jac(coords, fams, conns, inc_v) - f_old
+            gx = measure(coords, fams, conns, inc_v) - f_old
             coords[1,v] = ox
             coords[2,v] = oy + h
-            gy = _p2opt_node_jac(coords, fams, conns, inc_v) - f_old
+            gy = measure(coords, fams, conns, inc_v) - f_old
             coords[2,v] = oy
             coords[3,v] = oz + h
-            gz = _p2opt_node_jac(coords, fams, conns, inc_v) - f_old
+            gz = measure(coords, fams, conns, inc_v) - f_old
             coords[3,v] = oz
         end
         evals += 3
@@ -2648,7 +2654,7 @@ function _p2_opt_relocate!(coords, fams, conns, inc_v, v::Integer,
                 # The sampled measure decides first; only an improving step
                 # pays for the exact certificates. The accepted steps are
                 # those of certifying first: both tests must pass.
-                f_new = _p2opt_node_jac(coords, fams, conns, inc_v)
+                f_new = measure(coords, fams, conns, inc_v)
                 evals += 1
                 if f_new > f_old + tolerance &&
                         _p2opt_certified(coords, fams, conns, inc_v)
@@ -2723,8 +2729,9 @@ end
 # failure both the coordinates and `support.u` are left untouched.
 function _p2_opt_slide!(coords, fams, conns, inc_v, v::Integer,
                         support::_P2ParametricSupport, h::Float64,
-                        hmin::Float64, itermax::Int, tolerance::Float64)
-    f_old = _p2opt_node_jac(coords, fams, conns, inc_v)
+                        hmin::Float64, itermax::Int, tolerance::Float64,
+                        measure::F=_p2opt_node_jac) where {F}
+    f_old = measure(coords, fams, conns, inc_v)
     moved = false
     evals = 1
     iters = 0
@@ -2746,7 +2753,7 @@ function _p2_opt_slide!(coords, fams, conns, inc_v, v::Integer,
                 if p !== nothing
                     ox = coords[1,v]; oy = coords[2,v]; oz = coords[3,v]
                     coords[1,v] = p[1]; coords[2,v] = p[2]; coords[3,v] = p[3]
-                    grad[i] = _p2opt_node_jac(coords, fams, conns, inc_v) - f_old
+                    grad[i] = measure(coords, fams, conns, inc_v) - f_old
                     coords[1,v] = ox; coords[2,v] = oy; coords[3,v] = oz
                     evals += 1
                     continue
@@ -2762,7 +2769,7 @@ function _p2_opt_slide!(coords, fams, conns, inc_v, v::Integer,
                     # Backward difference: negate so positive grad still
                     # means the +u direction improves.
                     grad[i] = f_old -
-                        _p2opt_node_jac(coords, fams, conns, inc_v)
+                        measure(coords, fams, conns, inc_v)
                     coords[1,v] = ox; coords[2,v] = oy; coords[3,v] = oz
                     evals += 1
                 end
@@ -2788,7 +2795,7 @@ function _p2_opt_slide!(coords, fams, conns, inc_v, v::Integer,
                 if p !== nothing
                     ox = coords[1,v]; oy = coords[2,v]; oz = coords[3,v]
                     coords[1,v] = p[1]; coords[2,v] = p[2]; coords[3,v] = p[3]
-                    f_new = _p2opt_node_jac(coords, fams, conns, inc_v)
+                    f_new = measure(coords, fams, conns, inc_v)
                     evals += 1
                     if f_new > f_old + tolerance &&
                             _p2opt_certified(coords, fams, conns, inc_v)
@@ -2811,7 +2818,7 @@ end
     optimize_p2_interior!(coords, blocks, movable;
         itermax=100, passes=25, fraction=0.2, hmin_fraction=1e-3,
         tolerance=1e-10, fixed_edges=nothing, fixed_facets=nothing,
-        sliders=nothing, threshold_min=-Inf, threshold_max=Inf)
+        sliders=nothing, threshold_min=Inf, threshold_max=Inf)
         -> (moved, min_before, min_after, sweeps, evals)
 
 Bounded relocation pass for the interior high-order nodes of the certified
@@ -2847,9 +2854,11 @@ same owning curve shares the node's parameter state rather than conflicting
 with it).  An accepted move replaces `support.u`; a rejected one restores
 the stored coordinates bit-for-bit and leaves `support.u` untouched.
 
-Each node performs a bounded ascent on the minimum scaled Jacobian measure
-of its incident elements — `det J/(|c1|·|c2|·|c3|)` for volume families,
-`|c1×c2|/(|c1|·|c2|)` for surface families — sampled at the family's
+Each node performs a bounded ascent on a measure of its incident elements:
+under a band, the smallest lower end of the Jacobian's range over the
+straight element's (Gmsh's scaled Jacobian), or `threshold_max/high` for an
+upper end `high` beyond the band; otherwise the minimum of `det J/(|c1|·|c2|·|c3|)` for volume families and
+`|c1×c2|/(|c1|·|c2|)` for surface families, sampled at the family's
 interpolation points.  A candidate position is kept only when the exact
 Bernstein certificate stays positive on every touched element *and* the
 sampled minimum strictly improves; otherwise the node is restored
@@ -2859,13 +2868,14 @@ move certifies all elements around the node.  `itermax` bounds the per-node desc
 bounds global sweeps (a sweep without any accepted move stops early),
 `fraction` sets the initial step as a fraction of the supporting length,
 `hmin_fraction` stops the descent below that fraction, and `tolerance` is
-the strict improvement threshold.  `threshold_min`/`threshold_max` bound
-the optimization band: a node is only a candidate when its incident
-minimum lies inside `[threshold_min, threshold_max)`.  (Upstream Gmsh's
-`Mesh.HighOrderThresholdMin/Max` select the opposite set: elements whose
-scaled Jacobian falls outside the band.)  Returns the number of accepted
-node relocations summed over the sweeps (a node moved in two sweeps counts
-twice), the global sampled minimum before/after over all certified blocks,
+the strict improvement threshold.  `threshold_min`/`threshold_max` are
+upstream's `Mesh.HighOrderThresholdMin/Max`: only the nodes of elements
+whose Jacobian over the straight element's leaves
+`[threshold_min, threshold_max]` (elements of the highest dimension
+present) and of their neighbours are candidates, sweep by sweep.
+`threshold_max <= 0` sets no upper bound and `threshold_min = Inf`
+optimizes every element.  Returns the number of distinct nodes moved, the
+global minimum of the scaled Jacobian (or sampled measure) before/after,
 the number of sweeps performed, and the count of candidate evaluations.
 """
 function optimize_p2_interior!(coords::AbstractMatrix{Float64},
@@ -2880,7 +2890,7 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
                                fixed_facets::Union{Nothing,Set{Tuple{Vararg{Int32}}}}=nothing,
                                sliders::Union{Nothing,
                                    AbstractDict{Int32,_P2ParametricSupport}}=nothing,
-                               threshold_min::Real=-Inf,
+                               threshold_min::Real=Inf,
                                threshold_max::Real=Inf)
     caller = "optimize_p2_interior!"
     blocks isa Tuple && length(blocks) == 2 &&
@@ -2909,10 +2919,11 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
         throw(ArgumentError("$caller: tolerance must be finite and nonnegative"))
     band_lo = _input_float(threshold_min, "$caller: threshold_min")
     band_hi = _input_float(threshold_max, "$caller: threshold_max")
-    (!isnan(band_lo) && !isnan(band_hi) && band_lo < band_hi) ||
-        throw(ArgumentError(
-            "$caller: require threshold_min < threshold_max " *
-            "(got $threshold_min, $threshold_max)"))
+    (isnan(band_lo) || isnan(band_hi)) && throw(ArgumentError(
+        "$caller: threshold_min and threshold_max must not be NaN"))
+    band_hi > 0 || (band_hi = Inf)
+    measure = band_lo == Inf ? _p2opt_node_jac :
+        (at, families, cells, inc) -> _p2opt_node_range(at, families, cells, inc, band_hi)
     if sliders !== nothing
         for (v, support) in sliders
             support isa _P2ParametricSupport || throw(ArgumentError(
@@ -2964,6 +2975,11 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
     total == 0 && return (0, Inf, Inf, 0, 0)
     for (fam, conn) in zip(fams, conns)
         _p2_element_check(coords, conn, "msh $(fam.msh)", caller)
+    end
+    bad = _p2opt_bad_elements(coords, fams, conns, band_lo, band_hi)
+    if !any(any, bad)
+        value = _p2opt_minimum(coords, fams, conns, band_lo)
+        return (0, value, value, 0, 0)
     end
 
     # Node bookkeeping: mid-slot references, mid→support identity, and
@@ -3060,23 +3076,23 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
             f = facetof[mid]
             (f in bfacets[fmsh] || f in ffacet) && continue
         end
-        value = _p2opt_node_jac(coords, fams, conns, incident[mid])
-        (band_lo <= value < band_hi) || continue
-        push!(candidates, (mid, value))
+        push!(candidates, (mid, measure(coords, fams, conns, incident[mid])))
     end
-    min_before = minimum(_p2opt_elem_jac(coords, fams[b], c, t)
-                         for (b, c) in pairs(conns) for t in axes(c, 2); init=Inf)
+    min_before = _p2opt_minimum(coords, fams, conns, band_lo)
+    patch = _p2opt_patches(bad, conns, nn)
+    filter!(candidate -> _p2opt_touches(patch, incident[candidate[1]]), candidates)
     isempty(candidates) &&
         return (0, min_before, min_before, 0, 0)
     sort!(candidates; by = last, alg = Base.Sort.MergeSort)
 
-    moved = 0
+    moved = falses(nn)
     evals = 0
     sweeps = 0
     for pass in 1:npass
-        moved_pass = 0
+        moved_pass = false
         for (mid, _) in candidates
             inc_v = incident[mid]
+            _p2opt_touches(patch, inc_v) || continue
             slide = sliders === nothing ? nothing : get(sliders, mid, nothing)
             if slide !== nothing && !_p2opt_support_usable(slide)
                 slide = nothing
@@ -3098,7 +3114,7 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
                 normal === false && continue
                 node_moved, node_evals = _p2_opt_relocate!(
                     coords, fams, conns, inc_v, mid,
-                    frac*elen, hfrac*elen, iters, tol, normal)
+                    frac*elen, hfrac*elen, iters, tol, normal, measure)
             else
                 # Parameter-space step scale: the entity's parameter range
                 # (the widest coordinate bound) plays the role `elen` plays
@@ -3111,18 +3127,84 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
                 (isfinite(pscale) && pscale > 0) || continue
                 node_moved, node_evals = _p2_opt_slide!(
                     coords, fams, conns, inc_v, mid, slide,
-                    frac*pscale, hfrac*pscale, iters, tol)
+                    frac*pscale, hfrac*pscale, iters, tol, measure)
             end
             evals += node_evals
-            node_moved && (moved_pass += 1)
+            node_moved || continue
+            moved_pass = moved[mid] = true
+            _p2opt_update_bad!(bad, coords, fams, conns, inc_v, band_lo, band_hi)
         end
         sweeps = pass
-        moved += moved_pass
-        moved_pass == 0 && break
+        moved_pass && any(any, bad) || break
+        patch = _p2opt_patches(bad, conns, nn)
     end
-    min_after = minimum(_p2opt_elem_jac(coords, fams[b], c, t)
-                        for (b, c) in pairs(conns) for t in axes(c, 2); init=Inf)
-    return (moved, min_before, min_after, sweeps, evals)
+    min_after = _p2opt_minimum(coords, fams, conns, band_lo)
+    return (count(moved), min_before, min_after, sweeps, evals)
+end
+
+# The band's objective at a node: the smallest lower end of its elements'
+# scaled Jacobian ranges, and `hi/high` for an upper end beyond the band.
+function _p2opt_node_range(coords, fams, conns, inc, hi)
+    worst = Inf
+    for (b, t) in inc
+        low, high = _p2_scaled_range(fams[b], coords, conns[b], t)
+        worst = min(worst, low, high > hi ? hi / high : Inf)
+    end
+    return worst
+end
+
+# The reported minimum: upstream's scaled Jacobian over the elements of the
+# highest dimension under a band, the sampled measure otherwise.
+function _p2opt_minimum(coords, fams, conns, lo)
+    volume = any(fam -> fam.volume, fams)
+    return minimum(lo == Inf ? _p2opt_elem_jac(coords, fam, conn, t) :
+                   fam.volume == volume ? _p2_scaled_range(fam, coords, conn, t)[1] : Inf
+                   for (fam, conn) in zip(fams, conns) for t in axes(conn, 2); init=Inf)
+end
+
+# Upstream's badness: an element is optimized when its Jacobian over the
+# straight element's leaves [lo, hi]. The mesh's dimension decides: a
+# surface element beside volume elements is none of the optimizer's patches.
+_p2opt_bad(coords, fam, conn, t, lo, hi) = lo == Inf || begin
+    low, high = _p2_scaled_range(fam, coords, conn, t)
+    low < lo || high > hi
+end
+
+function _p2opt_bad_elements(coords, fams, conns, lo, hi)
+    volume = any(fam -> fam.volume, fams)
+    return [BitVector(fam.volume == volume && _p2opt_bad(coords, fam, conn, t, lo, hi)
+                      for t in axes(conn, 2)) for (fam, conn) in zip(fams, conns)]
+end
+
+# The bad elements and their neighbours through a shared node: upstream's
+# patches hold at least that layer, whose nodes give a folded element the
+# room no single move of its own does.
+function _p2opt_patches(bad, conns, nn)
+    reached = falses(nn)
+    for (flags, conn) in zip(bad, conns), t in findall(flags), node in axes(conn, 1)
+        reached[conn[node, t]] = true
+    end
+    return [BitVector(any(node -> reached[conn[node, t]], axes(conn, 1))
+                      for t in axes(conn, 2)) for conn in conns]
+end
+
+# Whether every element of `blocks` is inside the band already.
+function _p2_blocks_in_band(coords, blocks, lo, hi)
+    hi > 0 || (hi = Inf)
+    known = [(_p2opt_family(msh), conn) for (msh, conn) in blocks if _p2opt_family(msh) !== nothing]
+    return !any(any, _p2opt_bad_elements(coords, first.(known), last.(known), lo, hi))
+end
+
+_p2opt_touches(patch, inc) = any(((b, t),) -> patch[b][t], inc)
+
+function _p2opt_update_bad!(bad, coords, fams, conns, inc, lo, hi)
+    lo == Inf && return bad
+    volume = any(fam -> fam.volume, fams)
+    for (b, t) in inc
+        fams[b].volume == volume &&
+            (bad[b][t] = _p2opt_bad(coords, fams[b], conns[b], t, lo, hi))
+    end
+    return bad
 end
 
 """
