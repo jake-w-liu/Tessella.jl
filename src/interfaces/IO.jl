@@ -6161,9 +6161,14 @@ function _geo_string_dispatch(name::String,rest::String,
             return joinpath(Sys.BINDIR,Base.julia_exename())
         name=="OnelabAction" && return context.native_onelab_action
         name=="CurrentFileName" && return basename(context.file_name)
-        (name=="CurrentDirectory" || name=="CurrentDir") &&
-            return isempty(context.file_name) ?
-                "" : dirname(abspath(context.file_name))*"/"
+        if name=="CurrentDirectory" || name=="CurrentDir"
+            # The directory part of `GetAbsolutePath`, with the platform's
+            # separators and a trailing one.
+            isempty(context.file_name) && return ""
+            directory=dirname(abspath(context.file_name))
+            return endswith(directory,Base.Filesystem.path_separator) ? directory :
+                directory*Base.Filesystem.path_separator
+        end
         name=="Empty" && return "" # tEmpty? — not a Gmsh token; leave to var
         if haskey(context.strings,name)
             values=context.strings[name]
@@ -8397,7 +8402,7 @@ function _geo_string_rhs(rhs::AbstractString)
     # reading only survives inside string contexts (`StrCat`, `Printf`,
     # member reads), which `_geo_string_expr` still owns.
     s in ("Today","CodeName","GmshExecutableName","OnelabAction",
-          "CurrentFileName","CurrentDirectory") && return true
+          "CurrentFileName","CurrentDirectory","CurrentDir") && return true
     return false
 end
 
@@ -12038,7 +12043,7 @@ function read_geo_params(path;max_file_bytes=typemax(Int),_onelab_action::Abstra
                  sm.captures[1] in _GEO_STRING_FUNCTIONS &&
                  !(sm.captures[1] in ("StringToName","S2N")) ||
                 srhs in ("Today","CodeName","GmshExecutableName",
-                         "OnelabAction","CurrentFileName","CurrentDirectory"))
+                         "OnelabAction","CurrentFileName","CurrentDirectory","CurrentDir"))
             if string_only &&
                !(sname in _GEO_LEXER_KEYWORDS) &&
                !(sname in _GEO_SIDE_EFFECT_SYMBOLS)

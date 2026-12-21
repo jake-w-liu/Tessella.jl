@@ -29,3 +29,29 @@ end
     @test ex.values["x"]==1
     @test ex.values["y"]==2
 end
+
+# `CurrentDirectory` is the directory of the file being read, absolute, with
+# the platform's separators and a trailing one, as Gmsh 4.15.2 prints it for
+# all three spellings of the path. Tessella ended it with '/' on Windows.
+@testset "geo CurrentDirectory" begin
+    mktempdir() do dir
+        mkdir(joinpath(dir,"sub"))
+        write(joinpath(dir,"main.geo"),"""
+            here = CurrentDirectory;
+            Include "sub/part.geo";
+            back = CurrentDir;
+            """)
+        write(joinpath(dir,"sub","part.geo"),"there = CurrentDirectory;\n")
+        cd(dir) do
+            separator=Base.Filesystem.path_separator
+            for path in ("main.geo",joinpath(pwd(),"main.geo"),
+                         replace(joinpath(pwd(),"main.geo"),'\\'=>'/'))
+                ex=execute_geo(path)
+                @test isempty(ex.errors)
+                @test only(ex.strings["here"])==pwd()*separator
+                @test only(ex.strings["there"])==joinpath(pwd(),"sub")*separator
+                @test only(ex.strings["back"])==pwd()*separator
+            end
+        end
+    end
+end
