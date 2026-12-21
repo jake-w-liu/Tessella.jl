@@ -1686,6 +1686,11 @@ field_value(field::MathEvalAnisoField,x,y,z,entity::Tuple{T,U}) where
 
 # ── Finite-difference operators ───────────────────────────────────────────────
 
+# Gmsh's `BGM_MeshSize` reads the scalar operator of whatever field is the
+# background field, so the operators, coordinate maps, Octree, Structured and
+# PostView fields are size fields like MathEval: `size_at` enforces the finite,
+# positive size at each query. Only Distance stays a generic scalar field.
+
 function _fd_delta(delta,caller)
     d=_float_value(delta,caller,"delta")
     d>0 || throw(ArgumentError("$caller: delta must be positive"))
@@ -1723,7 +1728,7 @@ end
 end
 
 """Gmsh `Gradient`: component 0/1/2 = ∂/∂x,∂/∂y,∂/∂z; 3 = Euclidean norm."""
-struct GradientField{F<:AbstractField} <: AbstractField
+struct GradientField{F<:AbstractField} <: AbstractSizeField
     input::F; kind::Int; delta::Float64
 end
 function GradientField(input::AbstractField; kind::Integer=3, delta::Real=1e-4)
@@ -1748,7 +1753,7 @@ field_value(field::GradientField,x,y,z,entity::Tuple{T,U}) where
         {T<:Integer,U<:Integer}=_gradient_value(field,x,y,z,entity)
 
 """Gmsh `Laplacian` of the input field."""
-struct LaplacianField{F<:AbstractField} <: AbstractField
+struct LaplacianField{F<:AbstractField} <: AbstractSizeField
     input::F; delta::Float64
 end
 LaplacianField(input::AbstractField; delta::Real=1e-4) =
@@ -1767,7 +1772,7 @@ field_value(field::LaplacianField,x,y,z,entity::Tuple{T,U}) where
         {T<:Integer,U<:Integer}=_laplacian_value(field,x,y,z,entity)
 
 """Gmsh `Mean` of seven samples of the input field."""
-struct MeanField{F<:AbstractField} <: AbstractField
+struct MeanField{F<:AbstractField} <: AbstractSizeField
     input::F; delta::Float64
 end
 MeanField(input::AbstractField; delta::Real=1e-4) =
@@ -1786,7 +1791,7 @@ field_value(field::MeanField,x,y,z,entity::Tuple{T,U}) where
         {T<:Integer,U<:Integer}=_mean_value(field,x,y,z,entity)
 
 """Gmsh `Curvature`: `div(grad(F)/|grad(F)|)` by finite differences."""
-struct CurvatureOpField{F<:AbstractField} <: AbstractField
+struct CurvatureOpField{F<:AbstractField} <: AbstractSizeField
     input::F; delta::Float64
 end
 CurvatureOpField(input::AbstractField; delta::Real=1e-4) =
@@ -1833,7 +1838,7 @@ field_value(field::CurvatureOpField,x,y,z,entity::Tuple{T,U}) where
         {T<:Integer,U<:Integer}=_curvature_value(field,x,y,z,entity)
 
 """Gmsh `MaxEigenHessian`: largest eigenvalue of the Hessian of the input."""
-struct MaxEigenHessianField{F<:AbstractField} <: AbstractField
+struct MaxEigenHessianField{F<:AbstractField} <: AbstractSizeField
     input::F; delta::Float64
 end
 MaxEigenHessianField(input::AbstractField; delta::Real=1e-4) =
@@ -1890,7 +1895,7 @@ field_value(field::MaxEigenHessianField,x,y,z,entity::Tuple{T,U}) where
 # ── Coordinate maps ───────────────────────────────────────────────────────────
 
 """Gmsh `LonLat`: evaluate the input in geographic coordinates."""
-struct LonLatField{F<:AbstractField} <: AbstractField
+struct LonLatField{F<:AbstractField} <: AbstractSizeField
     input::F; from_stereo::Bool; radius::Float64
 end
 function LonLatField(input::AbstractField; from_stereo::Bool=false, radius::Real=6371e3)
@@ -1921,7 +1926,7 @@ field_value(field::LonLatField,x,y,z,entity::Tuple{T,U}) where
         {T<:Integer,U<:Integer}=_lonlat_value(field,x,y,z,entity)
 
 """Gmsh `Param`: evaluate the input at `(FX(x,y,z), FY, FZ)`."""
-struct ParametricField{F<:AbstractField,B<:Tuple} <: AbstractField
+struct ParametricField{F<:AbstractField,B<:Tuple} <: AbstractSizeField
     input::F; fx::_MEProgram; fy::_MEProgram; fz::_MEProgram
     fields::B
 end
@@ -1953,7 +1958,7 @@ field_value(field::ParametricField,x,y,z,entity::Tuple{T,U}) where
 # ── Structured grid ───────────────────────────────────────────────────────────
 
 """Gmsh `Structured`: trilinear interpolation on a regular 3-D grid."""
-struct StructuredField <: AbstractField
+struct StructuredField <: AbstractSizeField
     origin::NTuple{3,Float64}
     delta::NTuple{3,Float64}
     nx::Int; ny::Int; nz::Int
@@ -2472,7 +2477,7 @@ function _oct_eval(cell::_OctCell,x,y,z)
 end
 
 """Gmsh `Octree`: precompute another field on an adaptive octree over `bbox`."""
-struct OctreeField{F<:AbstractField} <: AbstractField
+struct OctreeField{F<:AbstractField} <: AbstractSizeField
     input::F
     origin::NTuple{3,Float64}
     length::Float64
@@ -2706,7 +2711,7 @@ and non-planar first-order quadrangles are still rejected.
 Vector norms use overflow-safe arithmetic; results that are not representable
 as finite `Float64` values are rejected by the field-result contract.
 """
-struct PostViewField <: AbstractField
+struct PostViewField <: AbstractSizeField
     coords::Matrix{Float64}
     values::Vector{Float64}
     num_components::UInt8

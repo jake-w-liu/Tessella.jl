@@ -70,4 +70,40 @@ away_query(field)=F.field_value(field,.3,.4,.5)
         @test @allocated(away_query(hessian))==0
     end
 end
+
+# `BGM_MeshSize` reads the scalar operator of any background field. These
+# roots reached the mesher as plain scalar fields and failed with a TypeError
+# on its `size_field::Union{Nothing,AbstractSizeField}` keyword.
+@testset "Operator fields are usable background fields" begin
+    for field in (F.MeanField(F.ConstantSize(1.)),F.GradientField(F.MathEvalField("x")),
+                  F.LonLatField(F.ConstantSize(1.)),
+                  F.ParametricField(F.ConstantSize(1.);fx="x",fy="y",fz="z"))
+        @test field isa F.AbstractSizeField
+    end
+    base="""
+        Point(1)={0,0,0,0.25}; Point(2)={1,0,0,0.25}; Point(3)={1,1,0,0.25};
+        Point(4)={0,1,0,0.25}; Point(5)={0.4,0.6,0,0.25};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1}; Point{5} In Surface{1};
+        """
+    cases=(  # Gmsh 4.15.2 node and triangle counts
+        ("Field[1]=MathEval; Field[1].F=\"0.03 + 0.2*x*x\"; Field[2]=Mean; " *
+         "Field[2].InField=1; Field[2].Delta=0.05;",(451,829)),
+        ("Field[1]=MathEval; Field[1].F=\"0.03 + 0.2*x*y\"; Field[2]=Octree; " *
+         "Field[2].InField=1;",(464,842)),
+        ("Field[1]=MathEval; Field[1].F=\"0.03 + 0.2*x\"; Field[2]=Param; " *
+         "Field[2].InField=1; Field[2].FX=\"y\"; Field[2].FY=\"x\"; Field[2].FZ=\"0\";",(238,413)),
+        ("Field[1]=MathEval; Field[1].F=\"0.03 + 0.2*x*x + 0.1*y\"; Field[2]=Gradient; " *
+         "Field[2].InField=1; Field[2].Kind=3; Field[2].Delta=0.01;",(66,104)),
+        ("Field[1]=MathEval; Field[1].F=\"0.03 + 0.05*Fabs(x)\"; Field[2]=LonLat; " *
+         "Field[2].InField=1;",(416,752)))
+    for (fields,expected) in cases
+        path=joinpath(mktempdir(),"operator.geo")
+        write(path,base*fields*"\nBackground Field=2;\n")
+        mesh=execute_geo(path;mesh_dim=2).mesh
+        counts=(size(mesh.coords,2),size(mesh.tris,2))
+        Sys.iswindows() && Sys.ARCH === :x86_64 && @test counts==expected
+        @test abs(counts[1]-expected[1])<=0.1*expected[1]
+    end
+end
 end
