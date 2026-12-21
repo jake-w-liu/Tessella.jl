@@ -761,16 +761,22 @@ function _model_occ_add_plane_surface!(m::GeoModel,wire_tags;tag=-1)
     ids=_model_occ_reserve_shapes(kernel,nrebuilt+1,caller)
     children=copy(wire_ids)
     wires=Tuple{Int,UInt64,_ModelOCCShape}[]
+    # A rebuilt hole is held FORWARD, its curves in hole direction
+    # (`hole_forward`); the other holes BRepBuilderAPI_MakeFace holds
+    # REVERSED (`holes_reversed`): getCurveLoops walks them so.
     for k in eachindex(records)
         rebuilt[k] || continue
         u=uses_per_wire[k]
         wid=ids[length(wires)+1]
+        record=k>1 ? (uses=u,hole_forward=true) : (uses=u,)
         push!(wires,(kernel.maxima[2]+length(wires)+1,wid,
-                     _ModelOCCShape(-1,(uses=u,),UInt64[e for (e,_) in u])))
+                     _ModelOCCShape(-1,record,UInt64[e for (e,_) in u])))
         children[k]=wid
     end
     id=last(ids)
-    shape=_ModelOCCShape(2,(kind=:plane,geometry=geometry),children)
+    shape=_ModelOCCShape(2,length(children)>1 ?
+        (kind=:plane,geometry=geometry,holes_reversed=true) :
+        (kind=:plane,geometry=geometry),children)
     for (t,wid,wire) in wires
         _model_occ_bind_shape!(kernel,-1,t,wid,wire)
     end

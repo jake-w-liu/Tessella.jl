@@ -136,7 +136,9 @@ end
     loops,curves=occ.get_curve_loops(f)
     @test loops==[w1,w2]
     @test curves[1]==outer_e
-    @test curves[2]==hole_e
+    # The face holds the hole REVERSED: BRepTools_WireExplorer starts at its
+    # first stored curve and walks backwards (Gmsh 4.15.2: [5,8,7,6]).
+    @test curves[2]==hole_e[[1,4,3,2]]
     # The query is read-only — repeated calls return the same bound tags.
     loops2,curves2=occ.get_curve_loops(f)
     @test loops2==loops && curves2==curves
@@ -187,4 +189,76 @@ end
     @test m.point_size[p]≈0.5
     @test m.point_size[q]==0.0
     @test occursin("finite",_errtext(()->occ.mesh.set_size([(0,p)],NaN)))
+end
+
+# Hole loops as Gmsh 4.15.2 lists them: BRepTools_WireExplorer walks each
+# wire as its face holds it, from its first stored curve. addPlaneSurface
+# holds a hole REVERSED (also one given reversed, or with a reversed outer
+# wire); a hole whose stored order did not chain is rebuilt by ShapeFix_Face
+# and held forward in hole direction; cut, fragment and extrusion holes
+# follow their own storage. Expected values printed by Gmsh on the same
+# models (outer loops of Boolean results are left out: their curve numbering
+# is the Booleans' own).
+@testset "occ.get_curve_loops hole order" begin
+    function squares(occ)
+        for (x0,y0,a) in ((0.0,0.0,6.0),(1.0,1.0,1.5),(3.5,3.5,1.5))
+            p=[occ.add_point(x0+x,y0+y,0.0) for (x,y) in ((0,0),(a,0),(a,a),(0,a))]
+            [occ.add_line(p[i],p[mod1(i+1,4)]) for i in 1:4]
+        end
+    end
+    for (outer,holes,loops,curves) in (
+            ([1,2,3,4],[[5,6,7,8]],[1,2],[[1,2,3,4],[5,8,7,6]]),
+            ([1,2,3,4],[[-5,-6,-7,-8]],[1,2],[[1,2,3,4],[8,5,6,7]]),
+            ([1,2,3,4],[[7,8,5,6]],[1,2],[[1,2,3,4],[7,6,5,8]]),
+            ([1,2,3,4],[[6,5,8,7]],[1,3],[[1,2,3,4],[7,6,5,8]]),
+            ([-1,-2,-3,-4],[[5,6,7,8]],[1,2],[[4,3,2,1],[5,8,7,6]]),
+            ([4,3,2,1],[[5,6,7,8]],[3,2],[[4,1,2,3],[5,8,7,6]]),
+            ([1,2,3,4],[[5,6,7,8],[9,10,11,12]],[1,2,3],
+             [[1,2,3,4],[5,8,7,6],[9,12,11,10]]),
+            ([1,2,3,4],[[-5,-6,-7,-8],[10,9,12,11]],[1,2,4],
+             [[1,2,3,4],[8,5,6,7],[11,10,9,12]]))
+        occ=_occ_setup()
+        try
+            squares(occ)
+            w=vcat(occ.add_curve_loop(outer),[occ.add_curve_loop(h) for h in holes])
+            @test occ.get_curve_loops(occ.add_plane_surface(w))==(loops,curves)
+        finally
+            A.finalize()
+        end
+    end
+    occ=_occ_setup()
+    try
+        squares(occ)
+        c1=occ.add_circle(2.0,2.0,0.0,0.5); c2=occ.add_circle(4.0,4.0,0.0,0.7)
+        s=occ.add_plane_surface([occ.add_curve_loop([1,2,3,4]),
+                                 occ.add_curve_loop([c1]),occ.add_curve_loop([-c2])])
+        @test last(occ.get_curve_loops(s))==[[1,2,3,4],[c1],[c2]]
+    finally
+        A.finalize()
+    end
+    # (operation, surface, hole loops) where the operation numbers the hole
+    # curves as Gmsh does (a rectangle cut by a rectangle renumbers them:
+    # the Booleans' own numbering, not this query's)
+    for (build,s,holes) in (
+            (occ->occ.cut([(2,occ.add_rectangle(0,0,0,4,3))],
+                          [(2,occ.add_disk(2,1.5,0,0.6,0.6))]),1,[[5]]),
+            (occ->occ.fragment([(2,occ.add_rectangle(0,0,0,4,3))],
+                               [(2,occ.add_rectangle(1,1,0,1.5,1))]),3,[[5,8,7,6]]),
+            (occ->(p=[occ.add_point(x,y,0.0) for (x,y) in
+                      ((0,0),(6,0),(6,6),(0,6),(1,1),(2.5,1),(2.5,2.5),(1,2.5))];
+                   l=[occ.add_line(p[a],p[b]) for (a,b) in
+                      ((1,2),(2,3),(3,4),(4,1),(5,6),(6,7),(7,8),(8,5))];
+                   f=occ.add_plane_surface([occ.add_curve_loop(l[1:4]),
+                                            occ.add_curve_loop(l[5:8])]);
+                   occ.extrude([(2,f)],0,0,2)),10,[[19,24,23,21]]),
+            (occ->occ.cut([(3,occ.add_box(0,0,0,4,4,2))],
+                          [(3,occ.add_cylinder(2,2,-1,0,0,4,0.8))]),3,[[10]]))
+        occ=_occ_setup()
+        try
+            build(occ)
+            @test last(occ.get_curve_loops(s))[2:end]==holes
+        finally
+            A.finalize()
+        end
+    end
 end
