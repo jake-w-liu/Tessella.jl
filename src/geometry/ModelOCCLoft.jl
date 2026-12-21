@@ -3905,8 +3905,8 @@ end
 # interpolated exactly (they are the shared edges), and the interior
 # approximates the true canal surface like OCC's own B-spline fillet.
 
-# Number of azimuth stations for the swept fillet net (retried doubled
-# when the mid-station accuracy certificate fails).
+# Number of azimuth stations for the swept fillet net (doubled, up to 384,
+# while `_occ_fillet_sweep_gap` exceeds its tolerance).
 const _OCC_FILLET_SWEEP_N = 24
 
 # Periodic cubic B-spline interpolation: solve the circulant system
@@ -4345,7 +4345,7 @@ end
 # crossing and the raw rebuild data.  Everything stays a pure
 # computation until the caller's rebuild phase mutates the kernel.
 function _occ_fillet_sweep_plan(kernel,eg,eid,fids,frev_of,vert_pos,
-                                wires_of,et,r,caller)
+                                wires_of,et,r,caller;N=_OCC_FILLET_SWEEP_N)
     abs(eg.t1-eg.t0-_OCC_TWO_PI)<1e-6 || throw(ArgumentError(
         "$caller: fillet Curve[$et] must be a full 2π circle edge — " *
         "partial rims are unsupported"))
@@ -4360,7 +4360,6 @@ function _occ_fillet_sweep_plan(kernel,eg,eid,fids,frev_of,vert_pos,
                                  fB,σB,et,wires_of,caller)
     # Detection pass: stations over the rim period, seam-crossing
     # azimuths per face, and the unwrapped tangent traces.
-    N=_OCC_FILLET_SWEEP_N
     phis=ntuple(i->(i-1)*_OCC_TWO_PI/N,N)
     sts=_occ_fillet_sweep_stations(kernel,o,axis,X,Y,eg,R,r,
                                    infoA,infoB,phis,et,caller)
@@ -4476,6 +4475,122 @@ function _occ_fillet_sweep_plan(kernel,eg,eid,fids,frev_of,vert_pos,
             rimvid=rimvid,rim_vpos=vert_pos[rimvid],
             fA=fA,fB=fB,infoA=infoA,infoB=infoB,phs=φs,
             sts=sts2,tan_uv=tan_uv,rim_uv=rim_uv)
+end
+
+# One knot insertion (Boehm) into a degree-p B-spline: knots `U`, 2-D poles
+# `P`; returns the refined knots and poles of the same curve.
+function _fillet_insert_knot(U,p,P,u)
+    k=searchsortedlast(U,u)
+    # at the domain's right end take the span to its left (same curve)
+    k>length(P) && (k=searchsortedfirst(U,u)-1)
+    Q=Vector{NTuple{2,Float64}}(undef,length(P)+1)
+    for i in eachindex(Q)
+        Q[i]=if i<=k-p
+            P[i]
+        elseif i>=k+1
+            P[i-1]
+        else
+            α=(u-U[i])/(U[i+p]-U[i])
+            ((1-α)*P[i-1][1]+α*P[i][1],(1-α)*P[i-1][2]+α*P[i][2])
+        end
+    end
+    return vcat(U[1:k],u,U[k+1:end]),Q
+end
+
+# The trace of a swept fillet's tangent curve on its kept face `fid`: the
+# periodic cubic through the station uv values on the knots of the tangent
+# curve itself (`_occ_fillet_sweep_edge`), so on a plane (affine chart) its
+# image is that curve exactly. On a periodic face the trace winds once: the
+# wind is carried linearly (cubic B-splines reproduce it from its values at
+# the Greville abscissae (k−2)·h) and only the periodic remainder is
+# interpolated. The curve is clamped at 0 and 2π by knot insertion, its end
+# poles set to the trace's end values (the start on the domain bound the
+# winding leaves from, one period further at the end), so the wire's
+# corners on the face stay exact. (A pchip through the same values left the
+# caps of the t19 loft 2.4e-3 off the tangent curves.)
+function _occ_fillet_sweep_trace(s,fid,caller)
+    info=fid==s.fA ? s.infoA : s.infoB
+    N=length(s.sts)
+    ser=NTuple{2,Float64}[fid==s.fA ? st.uvA : st.uvB for st in s.sts]
+    h=_OCC_TWO_PI/N; d=info.perdim; wind=0.0
+    qe=ser[1]
+    if d!=0
+        sgn=sign(ser[end][d]-ser[1][d])
+        u0=sgn>=0 ? info.lo[d] : info.hi[d]
+        q0=ser[1][d]
+        ser=[d==1 ? (u0+q[1]-q0,q[2]) : (q[1],u0+q[2]-q0) for q in ser]
+        qe=d==1 ? (ser[1][1]+sgn*info.period,ser[1][2]) :
+                  (ser[1][1],ser[1][2]+sgn*info.period)
+        wind=sgn*info.period/_OCC_TWO_PI
+    else
+        qe=ser[1]
+    end
+    base=d==0 ? 0.0 : ser[1][d]
+    lin(t)=d==1 ? (base+wind*t,0.0) : d==2 ? (0.0,base+wind*t) : (0.0,0.0)
+    res=NTuple{4,Float64}[]
+    for (i,q) in enumerate(ser)
+        L=lin((i-1)*h)
+        push!(res,(q[1]-L[1],q[2]-L[2],0.0,0.0))
+    end
+    poles=_fillet_periodic_poles(res,caller)
+    cps=NTuple{2,Float64}[]
+    for k in 1:N+3
+        q=poles[mod(k-2,N)+1]; L=lin((k-2)*h)
+        push!(cps,(q[1]+L[1],q[2]+L[2]))
+    end
+    U=_fillet_periodic_knots(N)
+    a,b=U[4],U[N+4]               # the domain ends, 0 and N·(2π/N)
+    for u in (a,a,a,b,b,b)
+        U,cps=_fillet_insert_knot(U,3,cps,u)
+    end
+    # keep the clamped part: knots a⁴ … b⁴, poles 4 … N+6
+    i0=findfirst(==(a),U); i1=findlast(==(b),U)
+    U=U[i0:i1]; cps=cps[4:N+6]
+    length(U)==length(cps)+4 || throw(ArgumentError(
+        "$caller: fillet trace clamping failed"))
+    cps[1]=ser[1]; cps[end]=qe
+    return (spl2d=(U,3,cps),)
+end
+
+# Largest distance between a swept fillet's tangent curves and their traces
+# on the kept faces, sampled at quarter steps between the stations.
+function _occ_fillet_sweep_gap(s,caller)
+    gap=0.0
+    for (fid,key,info) in ((s.fA,:TA,s.infoA),(s.fB,:TB,s.infoB))
+        curve=_occ_fillet_sweep_edge(NTuple{3,Float64}[getproperty(st,key)
+                                     for st in s.sts]).curve
+        pc=_occ_fillet_sweep_trace(s,fid,caller)
+        N=length(s.sts)
+        for i in 1:N, f in (0.25,0.5,0.75)
+            t=(i-1+f)*_OCC_TWO_PI/N
+            uv=_occ_pcurve_d0(pc,t)
+            P=_occ_surface_point(info.sg,uv[1],uv[2])
+            gap=max(gap,_occ_modulus(_occ3_sub(P,first(_model_occ_curve_d2(curve,t)))))
+        end
+    end
+    return gap
+end
+
+# `_occ_fillet_sweep_plan` with the accuracy certificate: each tangent curve
+# must lie on its trace within 1e-7 of the rim's size. The gap falls as N⁻⁴
+# (cubic interpolation of a smooth trace: t19 rim of radius 0.5, 1.2e-5 at
+# 24 stations, 4.5e-8 at 96), so the station count goes straight to the one
+# that should reach the tolerance, at most 384; beyond, the fillet is
+# refused (a gapped solid is never returned).
+function _occ_fillet_sweep_certified(kernel,eg,eid,fids,frev_of,vert_pos,
+                                     wires_of,et,r,caller)
+    tol=1e-7*max(eg.r,r)
+    N=_OCC_FILLET_SWEEP_N; Nmax=16*_OCC_FILLET_SWEEP_N
+    while true
+        spec=_occ_fillet_sweep_plan(kernel,eg,eid,fids,frev_of,vert_pos,
+                                    wires_of,et,r,caller;N)
+        gap=_occ_fillet_sweep_gap(spec,caller)
+        gap<=tol && return spec
+        N>=Nmax && throw(ArgumentError(
+            "$caller: fillet on Curve[$et]: its tangent curves stay $gap " *
+            "off their faces with $N stations (tolerance $tol) — refused"))
+        N=min(Nmax,N*2^max(1,ceil(Int,log2(gap/tol)/4)))
+    end
 end
 
 # A loft seam is affine in one parameter and has two traces on the
@@ -4611,48 +4726,12 @@ function _occ_fillet_sweep_rebuild!(m,kernel,specs,wires_of,frev_of,
                 push!(new_wids,wid)
             end
         end
-        # Tangent-edge pcurves: spl2d through the station uv trace —
-        # pchip keeps the trace inside the sampled window.
+        # Tangent-edge pcurves: the periodic trace on the tangent curve's
+        # own knots (`_occ_fillet_sweep_trace`).
         for ((ffid,ueid),repl) in sweep_faces
             ffid===fid || continue
             s=specs[ueid]
-            info=fid==s.fA ? s.infoA : s.infoB
-            ser=NTuple{2,Float64}[]
-            n=length(s.sts)
-            for (i,st) in enumerate(s.sts)
-                uv=fid==s.fA ? st.uvA : st.uvB
-                push!(ser,uv)
-            end
-            # Periodic faces: remap the unwrapped trace so the seam
-            # vertex starts on the domain bound matching the winding
-            # direction, then runs one full period — the same layout as
-            # the rim's own tan2d/lin2d pcurve on the face.  The trace
-            # itself carries the winding sign, so the map is a pure
-            # translation `ud = u_start + (uw − uw_0)`.
-            if info.perdim!=0
-                d=info.perdim
-                sgn=sign(ser[end][d]-ser[1][d])
-                u0=sgn>=0 ? info.lo[d] : info.hi[d]
-                q0=ser[1][d]
-                ser=[d==1 ? (u0+q[1]-q0,q[2]) : (q[1],u0+q[2]-q0)
-                     for q in ser]
-            end
-            ts=[s.sts[i].θ-s.phs for i in 1:n]
-            # Closing sample at t=2π: the same vertex as t=0 but on the
-            # far side of the periodic trace — continue the wind rather
-            # than snapping back to the first sample.
-            if info.perdim!=0
-                d=info.perdim
-                sgn=sign(ser[end][d]-ser[1][d])
-                qe=ser[1]
-                qe=d==1 ? (qe[1]+sgn*info.period,qe[2]) :
-                          (qe[1],qe[2]+sgn*info.period)
-                push!(ser,qe)
-            else
-                push!(ser,ser[1])
-            end
-            push!(ts,2π)
-            pc=(spl2d=_pchip_bspline_2d(ts,ser),)
+            pc=_occ_fillet_sweep_trace(s,fid,caller)
             delete!(pco,_model_occ_shape_tag(kernel,ueid,caller))
             pco[repl.etag]=(fwd=pc,rev=nothing)
             ovt=_model_occ_shape_tag(kernel,
@@ -4765,11 +4844,16 @@ function _occ_fillet_sweep_rebuild!(m,kernel,specs,wires_of,frev_of,
                            UInt64[rA.vid,rB.vid]))
         kernel.next_shape=seid+UInt64(1)
         etagA=rA.etag; etagB=rB.etag
+        seam_map=_ModelOCCConicReparam(Float64[0.0,dphi0],
+                                       Float64[tan(dphi0/4)])
         pc=Dict{Int,NamedTuple}(
             etagA=>(fwd=(lin2d=((0.0,0.0),(1.0,0.0)),),rev=nothing),
             etagB=>(fwd=(lin2d=((0.0,1.0),(1.0,0.0)),),rev=nothing),
-            setag=>(fwd=(lin2d=((_OCC_TWO_PI,0.0),(0.0,1.0/dphi0)),),
-                    rev=(lin2d=((0.0,0.0),(0.0,1.0/dphi0)),)))
+            # the seam is the station arc, whose rational parameter is
+            # the tangent half-angle map of its angle (a linear v was up
+            # to 3e-3 off along the arc)
+            setag=>(fwd=(tan2dv=(seam_map,_OCC_TWO_PI,0.0,1.0/dphi0),),
+                    rev=(tan2dv=(seam_map,0.0,0.0,1.0/dphi0),)))
         wuses=Tuple{UInt64,Bool}[(rB.eid_new,true),(seid,true),
                                  (rA.eid_new,false),(seid,false)]
         wt=_occ_wire_from_uses!(m,wuses,caller)
@@ -4966,7 +5050,7 @@ function _occ_fillet_plan(kernel,vid,vt,curve_tags,rs,ranks,caller)
                     kernel,eg,eid,fids,frev_of,vert_pos,et,r,
                     caller)
             else
-                sweep_specs[eid]=_occ_fillet_sweep_plan(
+                sweep_specs[eid]=_occ_fillet_sweep_certified(
                     kernel,eg,eid,fids,frev_of,vert_pos,
                     wires_of,et,r,caller)
             end

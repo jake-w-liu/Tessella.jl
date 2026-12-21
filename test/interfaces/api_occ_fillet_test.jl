@@ -591,3 +591,58 @@ end
         end
     end
 end
+
+@testset "Swept loft-rim fillets leave no gap between faces" begin
+    # Each tangent curve of a swept fillet is a periodic cubic through the
+    # station points; its trace on the kept face was a pchip through the
+    # station uv values, 2.4e-3 off the curve on the planar caps of the t19
+    # loft (1e-4 on the lateral), and the seam arcs' linear v ran up to
+    # 3e-3 along them. The traces now use the curve's own knots (exact on a
+    # plane), the station count doubles until the lateral trace is within
+    # 1e-7 of the rim, and the seam pcurves follow the arcs' rational
+    # parameter.
+    occ=A.model.occ
+    A.initialize(); A.option("General.Terminal",0)
+    try
+        c1=occ.add_circle(0,0,0,0.5); l1=occ.add_curve_loop([c1])
+        c2=occ.add_circle(0.1,0.05,1,0.1); l2=occ.add_curve_loop([c2])
+        c3=occ.add_circle(-0.1,-0.1,2,0.3); l3=occ.add_curve_loop([c3])
+        occ.add_thru_sections([l1,l2,l3]); occ.synchronize()
+        m0=occ.get_mass(3,1)
+        f=A.model.get_boundary([(3,1)],true,false,false)
+        e=sort!(unique!(abs.([t for (d,t) in A.model.get_boundary(f,false,false,false)])))
+        occ.fillet([1],e,fill(0.1,length(e))); occ.synchronize()
+        k=A.CURRENT[].occ_kernel
+        worst=0.0; nchecked=0
+        for ((d,ft),fid) in k.bindings
+            d==2 || continue
+            fg=k.shapes[fid].geometry.geometry
+            hasproperty(fg,:pcurves) || continue
+            for wid in k.shapes[fid].children, (u,_) in k.shapes[wid].geometry.uses
+                g=k.shapes[u].geometry.geometry
+                get(g,:occ,nothing)===:degenerate && continue
+                ent=get(fg.pcurves,k.shape_tags[u][2],nothing)
+                ent===nothing && continue
+                for pc in (ent.fwd,ent.rev)
+                    pc===nothing && continue
+                    for i in 0:200
+                        t=g.t0+(g.t1-g.t0)*i/200
+                        uv=M._occ_pcurve_d0(pc,t)
+                        P=M._occ_surface_point(fg,uv[1],uv[2])
+                        C=get(g,:occ,nothing)===:circle ? M._occ_circle_point(g,t) :
+                            M._occ_fillet_edge_point(g,t)
+                        worst=max(worst,M._occ_modulus(M._occ3_sub(P,C)))
+                    end
+                    nchecked+=1
+                end
+            end
+        end
+        @test nchecked>=10
+        @test worst<2e-7
+        @test 0.28<occ.get_mass(3,1)<m0
+        A.mesh.generate(2)
+        @test !isempty(A.mesh.get_nodes()[1])
+    finally
+        A.finalize()
+    end
+end
