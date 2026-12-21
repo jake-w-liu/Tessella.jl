@@ -13913,11 +13913,17 @@ end
 # publishes as a discrete Surface — the same ownership `API.mesh.import_stl`
 # produces for a session file.
 
-function _stl_bridge_records(path,tag::Integer)
+# Gmsh's OpenFile hands readSTL `Geometry.Tolerance` (default 1e-8) as the
+# welding tolerance relative to the bounding-box diagonal.
+_stl_session_tolerance()=Float64(get(
+    getfield(parentmodule(@__MODULE__),:API).OPTIONS,"Geometry.Tolerance",1e-8))
+
+function _stl_bridge_records(path,tag::Integer;
+                             merge_tol::Real=_stl_session_tolerance())
     # Gmsh's readSTL makes one MVertex per facet corner, numbered in file
     # order, keeps the first at each position and deletes the others, so a
     # node's number is the index of the first corner at its position.
-    mesh,node_labels=_read_stl_welded(path)
+    mesh,node_labels=_read_stl_welded(path;merge_tol)
     nn=nnodes(mesh)
     coords=Vector{Float64}(undef,3*nn)
     @inbounds for i in 1:nn
@@ -13966,8 +13972,9 @@ end
 
 # Temporary MSH 2.2 encoding of an STL file: every facet lands on the given
 # elementary tag so the importer creates that discrete Surface.
-function _stl_bridge_temp(path,tag::Integer)
-    node_labels,coords,records=_stl_bridge_records(path,tag)
+function _stl_bridge_temp(path,tag::Integer;
+                          merge_tol::Real=_stl_session_tolerance())
+    node_labels,coords,records=_stl_bridge_records(path,tag;merge_tol)
     return _foreign_bridge_temp(node_labels,coords,records)
 end
 

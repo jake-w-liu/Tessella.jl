@@ -700,7 +700,6 @@ end
 # pipeline upstream runs for foreign formats.
 const _CONVERT_MESH_READERS=Dict{String,Function}(
     (ext=>IO._read_hdf_mesh for ext in IO._HDF_MESH_EXTENSIONS)...,
-    ".stl"=>p->IO.read_stl(p),
     ".unv"=>p->IO.read_unv(p).mesh,
     ".mesh"=>p->IO.read_mesh(p).mesh,
     ".meshb"=>p->IO.read_meshb(p).mesh,
@@ -744,7 +743,7 @@ function _check_conversion_outputs(paths,auxiliary)
     return nothing
 end
 
-function _convert_file(path::String)
+function _convert_file(path::String;stl_tolerance::Float64=1e-8)
     isfile(path) || throw(ArgumentError(
         "tessella: -convert input file $path does not exist"))
     extension=lowercase(splitext(path)[2])
@@ -777,6 +776,9 @@ function _convert_file(path::String)
         failure===nothing || throw(failure)
         return destination
     end
+    # Upstream's OpenProject welds STL corners with Geometry.Tolerance.
+    extension==".stl" && return _convert_write_mesh(destination,
+        IO.read_stl(path;merge_tol=stl_tolerance))
     reader=get(_CONVERT_MESH_READERS,extension,nothing)
     reader===nothing && throw(ArgumentError(
         "tessella: -convert supports .geo, .pos and mesh-format inputs, " *
@@ -969,7 +971,8 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             end
             destination=nothing
             for path in paths
-                destination=_convert_file(path)
+                destination=_convert_file(path;stl_tolerance=Float64(
+                    get(numeric_options,"Geometry.Tolerance",1e-8)))
                 destination==path && return path # successful GEO Exit
             end
             return something(destination)

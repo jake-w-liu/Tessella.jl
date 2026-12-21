@@ -96,6 +96,33 @@ end
             @test IO.read_stl(binary).tris == Int32[1 2; 2 4; 3 3]
         end
 
+        @testset "STL: welding follows Geometry.Tolerance" begin
+            # Gmsh's OpenFile passes Geometry.Tolerance (default 1e-8) to
+            # readSTL: the second copy of (1,0,0) is 5e-9 or 5e-7 away
+            # (diagonal ~1.414), merging at the default and at 1e-6.
+            gmsh = Tessella.gmsh
+            for (offset, tolerance, nodes) in ((5e-9, nothing, 4), (5e-7, nothing, 5),
+                                               (5e-7, 1e-6, 4))
+                path = joinpath(dir, "weld.stl")
+                write(path, "solid t\nfacet normal 0 0 1\nouter loop\n" *
+                    "vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\n" *
+                    "facet normal 0 0 1\nouter loop\nvertex $(1 + offset) 0 0\n" *
+                    "vertex 1 1 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n")
+                gmsh.initialize()
+                try
+                    tolerance === nothing || gmsh.option.setNumber("Geometry.Tolerance", tolerance)
+                    gmsh.open(path)
+                    @test length(gmsh.model.mesh.getNodes()[1]) == nodes
+                finally
+                    gmsh.finalize()
+                end
+                args = tolerance === nothing ? ["-convert", path] :
+                       ["-tol", string(tolerance), "-convert", path]
+                Tessella.CLI.main(args)
+                @test size(Tessella.read_mixed_msh(path * "_new").coords, 2) == nodes
+            end
+        end
+
         @testset "MSH 4.1: partitioned file read by the simplex reader" begin
             # Gmsh 4.15.2: unit square, Physical Curve 3 on its bottom line and
             # Physical Surface 5, MeshSizeMax 2, mesh.partition(2). The blocks
