@@ -133,7 +133,7 @@ function _occ_iges_xf(ctx::_OCCIgesCtx,de::Int)
         matrix in visited && throw(ArgumentError(
             "$(ctx.caller): IGES transformation matrices contain a " *
             "cycle at #$matrix"))
-        push!(visited,matrix);push!(ctx.referenced,matrix)
+        push!(visited,matrix)
         transform=BRep._iges_de_transform(ctx.types,ctx.params,ctx.bad,
             ctx.transforms,owner,ctx.caller)
         if combined===nothing
@@ -260,7 +260,6 @@ end
 # domain [u_(p+1), u_(m-p)], also for an unclamped knot vector.
 function _occ_iges_bspline126(ctx::_OCCIgesCtx,de::Int)
     caller=ctx.caller
-    push!(ctx.referenced,de)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     nc=BRep._iges_nurbs_curve(rec)
     nc===nothing && throw(ArgumentError(
@@ -319,7 +318,6 @@ end
 function _occ_iges_curve_geom!(ctx::_OCCIgesCtx,de::Int)
     id=get(ctx.geom,de,nothing)
     id!==nothing && return id,ctx.geom_ends[de]
-    push!(ctx.referenced,de)
     t=get(ctx.types,de,0);caller=ctx.caller
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     if t==110
@@ -405,7 +403,6 @@ function _occ_iges_generatrix_nurbs(ctx::_OCCIgesCtx,de::Int)
         rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
         length(rec)>=8 || throw(ArgumentError(
             "$caller: IGES arc #$de is truncated"))
-        push!(ctx.referenced,de)
         zl,xc,yc,xs,ys,xe,ye=rec[2],rec[3],rec[4],
             rec[5],rec[6],rec[7],rec[8]
         C=_occ_iges_pt(ctx,de,(xc,yc,zl))
@@ -513,7 +510,6 @@ function _occ_iges_point116(ctx::_OCCIgesCtx,de::Int)
     get(ctx.types,de,0)==116 || throw(ArgumentError(
         "$(ctx.caller): referenced entity #$de is not a Point " *
         "(type 116)"))
-    push!(ctx.referenced,de)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,ctx.caller)
     length(rec)>=4 || throw(ArgumentError(
         "$(ctx.caller): IGES point #$de is truncated"))
@@ -524,7 +520,6 @@ function _occ_iges_dir123(ctx::_OCCIgesCtx,de::Int)
     get(ctx.types,de,0)==123 || throw(ArgumentError(
         "$(ctx.caller): referenced entity #$de is not a Direction " *
         "(type 123)"))
-    push!(ctx.referenced,de)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,ctx.caller)
     length(rec)>=4 || throw(ArgumentError(
         "$(ctx.caller): IGES direction #$de is truncated"))
@@ -537,7 +532,6 @@ function _occ_iges_line_ends(ctx::_OCCIgesCtx,de::Int)
     get(ctx.types,de,0)==110 || throw(ArgumentError(
         "$(ctx.caller): referenced entity #$de is not a Line " *
         "(type 110)"))
-    push!(ctx.referenced,de)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,ctx.caller)
     length(rec)>=7 || throw(ArgumentError(
         "$(ctx.caller): IGES line #$de is truncated"))
@@ -548,7 +542,6 @@ end
 function _occ_iges_surface_ent!(ctx::_OCCIgesCtx,de::Int;
                                 bounded_root::Bool=false)
     id=get(ctx.surf,de,nothing);id!==nothing && return id
-    push!(ctx.referenced,de)
     t=get(ctx.types,de,0);caller=ctx.caller
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     if t==108
@@ -961,7 +954,6 @@ function _occ_iges_502_point(ctx::_OCCIgesCtx,vde::Int,idx::Int)
     get(ctx.types,vde,0)==502 || throw(ArgumentError(
         "$(ctx.caller): edge references #$vde which is not a Vertex " *
         "List (type 502)"))
-    push!(ctx.referenced,vde)
     rec=BRep._iges_rec(ctx.params,ctx.bad,vde,ctx.caller)
     # compare the index, not 3idx (a huge index wrapped negative and read
     # the record out of bounds)
@@ -990,7 +982,6 @@ function _occ_iges_curve102_members(ctx::_OCCIgesCtx,de::Int)
         length(active)<128 || throw(ArgumentError(
             "$(ctx.caller): IGES composite nesting exceeds 128"))
         push!(active,id)
-        push!(ctx.referenced,id)
         rec=BRep._iges_rec(ctx.params,ctx.bad,id,ctx.caller)
         n=BRep._iges_param_int(rec,2,ctx.caller,"composite member count")
         1<=n<=length(rec)-2 || throw(ArgumentError(
@@ -1008,7 +999,6 @@ end
 # A 504 edge-list member → uses (a composite member expands).
 function _occ_iges_edge504_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                 ede::Int,ndx::Int)
-    push!(ctx.referenced,ede)
     erec=BRep._iges_rec(ctx.params,ctx.bad,ede,ctx.caller)
     (1<=ndx<=(length(erec)-2)÷5) || throw(ArgumentError(
         "$(ctx.caller): edge list #$ede is truncated at edge $ndx"))
@@ -1133,7 +1123,6 @@ end
 function _occ_iges_boundary_step!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                   de::Int,expected_surface::Int,prev_end,
                                   active::Set{Int})
-    push!(ctx.referenced,de)
     t=get(ctx.types,de,0);caller=ctx.caller
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     if t==142
@@ -1526,7 +1515,6 @@ end
 function _occ_iges_face144_loops!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                  de::Int)
     caller=ctx.caller
-    push!(ctx.referenced,de)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     length(rec)>=5 || throw(ArgumentError(
         "$caller: trimmed surface #$de is truncated"))
@@ -1569,7 +1557,6 @@ end
 function _occ_iges_bounded_loops!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                  de::Int)
     caller=ctx.caller
-    push!(ctx.referenced,de)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     length(rec)>=4 || throw(ArgumentError(
         "$caller: bounded surface #$de is truncated"))
@@ -1595,7 +1582,6 @@ end
 function _occ_iges_face510_loops!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                  de::Int)
     caller=ctx.caller
-    push!(ctx.referenced,de)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     length(rec)>=4 || throw(ArgumentError(
         "$caller: face #$de is truncated"))
@@ -1621,11 +1607,10 @@ function _occ_iges_face510_loops!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
     return surf_de,loops,outer
 end
 
-# Bind one IGES face through a synthesized ADVANCED_FACE.
-function _occ_iges_bind_face!(m,ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
-                            d::_OCCImportDedupe,st::_OCCImportStructural,
-                            surf_de::Int,loops,outer::Int,sense::Bool,
-                            curvekinds)
+# The ADVANCED_FACE id of one IGES face over `surf_de`: its loops' uses,
+# or the surface's natural wire (`loops === :natural`).
+function _occ_iges_face_entity!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
+                                surf_de::Int,loops,outer::Int,sense::Bool)
     caller=ctx.caller
     surf_ent=_occ_iges_surface_ent!(ctx,surf_de)
     if loops===:natural
@@ -1641,19 +1626,44 @@ function _occ_iges_bind_face!(m,ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
         end
         loops=[uses];outer=1
     end
-    fe=_occ_iges_synth_face!(ctx,synth,surf_ent,loops;outer=outer,
-        sense=sense)
-    ftag,_=_occ_import_step_face(m,d,st,m.occ_kernel,ctx.entities,
-        ctx.entities[fe.id],curvekinds,caller)
-    return ftag
+    return _occ_iges_synth_face!(ctx,synth,surf_ent,loops;outer=outer,
+        sense=sense).id
 end
 
-# One MSBO (186) → synthesized BREP → `_occ_import_step_solid` →
-# [(3,tag)]. All shells/faces share one synth table so coincident
-# vertices and edge-list members weld like shared STEP topology.
-function _occ_iges_bind_msbo!(m,ctx::_OCCIgesCtx,de::Int)
+# The ADVANCED_FACE ids of a 514 shell's faces, synthesized in `synth`
+# (one binding unit: its edge-list members and vertices weld). `sflag` is
+# the shell's orientation flag (1 for a free shell).
+function _occ_iges_shell_faces!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
+                                sde::Int,sflag::Int)
     caller=ctx.caller
-    push!(ctx.referenced,de)
+    srec=BRep._iges_rec(ctx.params,ctx.bad,sde,caller)
+    nf=BRep._iges_param_int(srec,2,caller,"shell face count")
+    (nf>=1 && length(srec)>=2+2nf) || throw(ArgumentError(
+        "$caller: shell #$sde is empty or truncated"))
+    faces=Int[]
+    for k in 1:nf
+        fde=BRep._iges_param_int(srec,2+2k-1,caller,"shell face")
+        fof=BRep._iges_param_int(srec,2+2k,caller,
+            "shell face orientation")
+        get(ctx.types,fde,0)==510 || throw(ArgumentError(
+            "$caller: shell #$sde member #$fde is not a Face " *
+            "(type 510)"))
+        fof in (0,1) || throw(ArgumentError(
+            "$caller: shell #$sde uses face orientation $fof"))
+        flip=xor(fof==1,sflag==1)
+        surf_de,loops,outer=_occ_iges_face510_loops!(ctx,synth,fde)
+        push!(faces,_occ_iges_face_entity!(ctx,synth,surf_de,loops,outer,
+                                           !flip))
+    end
+    return faces
+end
+
+# One MSBO (186) → the id of its synthesized MANIFOLD_SOLID_BREP (or
+# BREP_WITH_VOIDS). All shells and faces share one synth table so
+# coincident vertices and edge-list members weld like shared STEP
+# topology.
+function _occ_iges_msbo_entity!(ctx::_OCCIgesCtx,de::Int)
+    caller=ctx.caller
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     nv=BRep._iges_param_int(rec,4,caller,"MSBO void-shell count")
     (nv>=0 && length(rec)>=4+2nv) || throw(ArgumentError(
@@ -1671,70 +1681,38 @@ function _occ_iges_bind_msbo!(m,ctx::_OCCIgesCtx,de::Int)
     end
     shell_ents=Int[]
     for (sde,sflag) in shells
-        push!(ctx.referenced,sde)
         get(ctx.types,sde,0)==514 || throw(ArgumentError(
             "$caller: MSBO #$de references #$sde which is not a " *
             "Shell (type 514)"))
         sflag in (0,1) || throw(ArgumentError(
             "$caller: MSBO #$de uses shell orientation $sflag"))
-        srec=BRep._iges_rec(ctx.params,ctx.bad,sde,caller)
-        nf=BRep._iges_param_int(srec,2,caller,"shell face count")
-        (nf>=1 && length(srec)>=2+2nf) || throw(ArgumentError(
-            "$caller: shell #$sde is empty or truncated"))
-        face_refs=Any[]
-        for k in 1:nf
-            fde=BRep._iges_param_int(srec,2+2k-1,caller,"shell face")
-            fof=BRep._iges_param_int(srec,2+2k,caller,
-                "shell face orientation")
-            get(ctx.types,fde,0)==510 || throw(ArgumentError(
-                "$caller: shell #$sde member #$fde is not a Face " *
-                "(type 510)"))
-            fof in (0,1) || throw(ArgumentError(
-                "$caller: shell #$sde uses face orientation $fof"))
-            flip=xor(fof==1,sflag==1)
-            surf_de,loops,outer=_occ_iges_face510_loops!(ctx,synth,fde)
-            surf_ent=_occ_iges_surface_ent!(ctx,surf_de)
-            fe=_occ_iges_synth_face!(ctx,synth,surf_ent,loops;
-                outer=outer,sense=!flip)
-            push!(face_refs,(:ref,fe.id))
-        end
-        se=_occ_iges_ent!(ctx,"CLOSED_SHELL",("",face_refs))
-        push!(shell_ents,se.id)
+        faces=_occ_iges_shell_faces!(ctx,synth,sde,sflag)
+        push!(shell_ents,_occ_iges_ent!(ctx,"CLOSED_SHELL",
+            ("",Any[(:ref,f) for f in faces])).id)
     end
-    brep=length(shell_ents)==1 ?
-        _occ_iges_ent!(ctx,"MANIFOLD_SOLID_BREP",
-            ("",(:ref,shell_ents[1]))) :
-        _occ_iges_ent!(ctx,"BREP_WITH_VOIDS",
-            ("",(:ref,shell_ents[1]),
-             Any[(:ref,i) for i in shell_ents[2:end]]))
-    return _occ_import_step_solid(m,brep,ctx.entities,caller)
+    length(shell_ents)==1 && return _occ_iges_ent!(ctx,
+        "MANIFOLD_SOLID_BREP",("",(:ref,shell_ents[1]))).id
+    return _occ_iges_ent!(ctx,"BREP_WITH_VOIDS",
+        ("",(:ref,shell_ents[1]),
+         Any[(:ref,i) for i in shell_ents[2:end]])).id
 end
 
-# One standalone IGES face (144/143/114 or unreferenced 510) →
-# [(2,tag)] — an independent binding unit matching OCC's
+# One standalone IGES face (144/143/114 or a free 510) → its
+# ADVANCED_FACE id, an independent binding unit matching OCC's
 # one-face-per-FACE transfer.
-function _occ_iges_bind_face_root!(m,ctx::_OCCIgesCtx,de::Int)
+function _occ_iges_face_root_entity!(ctx::_OCCIgesCtx,de::Int)
     t=get(ctx.types,de,0)
     synth=_OCCIgesSynth()
-    if t==144
-        surf_de,loops,outer=_occ_iges_face144_loops!(ctx,synth,de)
-    elseif t==510
-        surf_de,loops,outer=_occ_iges_face510_loops!(ctx,synth,de)
-    else
-        surf_de,loops,outer=_occ_iges_bounded_loops!(ctx,synth,de)
-    end
-    d=_OCCImportDedupe();st=_OCCImportStructural()
-    curvekinds=Set{String}()
-    ftag=_occ_iges_bind_face!(m,ctx,synth,d,st,surf_de,loops,outer,
-        true,curvekinds)
-    return [(2,ftag)]
+    surf_de,loops,outer=t==144 ? _occ_iges_face144_loops!(ctx,synth,de) :
+        t==510 ? _occ_iges_face510_loops!(ctx,synth,de) :
+        _occ_iges_bounded_loops!(ctx,synth,de)
+    return _occ_iges_face_entity!(ctx,synth,surf_de,loops,outer,true)
 end
 
-# A bare surface root (120/122/128/190/198 not consumed by any face)
-# → its natural-domain face where bounded. Unbounded surfaces (bare
-# planes, cylinders/cones without a bounded domain) are explicit
-# blockers.
-function _occ_iges_bind_surface_root!(m,ctx::_OCCIgesCtx,de::Int)
+# A bare surface root (120/122/128/190/198) → the ADVANCED_FACE id of its
+# natural-domain face where bounded. Unbounded surfaces (bare planes,
+# cylinders/cones without a bounded domain) are explicit blockers.
+function _occ_iges_surface_root_entity!(ctx::_OCCIgesCtx,de::Int)
     caller=ctx.caller
     t=get(ctx.types,de,0)
     surf_ent=_occ_iges_surface_ent!(ctx,de;bounded_root=true)
@@ -1750,47 +1728,91 @@ function _occ_iges_bind_surface_root!(m,ctx::_OCCIgesCtx,de::Int)
             "bounded natural domain — only B-spline and toroidal " *
             "surfaces bind without a bounded-face wrapper"))
     end
-    fe=_occ_iges_synth_face!(ctx,synth,surf_ent,[uses];outer=1,
-        sense=true)
-    d=_OCCImportDedupe();st=_OCCImportStructural()
-    curvekinds=Set{String}()
-    ftag,_=_occ_import_step_face(m,d,st,m.occ_kernel,ctx.entities,
-        ctx.entities[fe.id],curvekinds,caller)
-    return [(2,ftag)]
+    return _occ_iges_synth_face!(ctx,synth,surf_ent,[uses];outer=1,
+        sense=true).id
 end
 
-# Standalone curve roots (110/100/126/102 not referenced by any face
-# or surface) → one edge each; composites bind member-by-member.
-function _occ_iges_bind_curve_root!(m,ctx::_OCCIgesCtx,de::Int)
+# A free curve root → the EDGE_CURVE ids of its edges, appended to `out`
+# in one binding unit (a composite's members share their junction
+# vertices, as in OCC's wire). A free 142 binds its model-space curve and
+# a free 141 its member curves.
+function _occ_iges_curve_root_edges!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
+                                     de::Int,out::Vector{Int})
+    caller=ctx.caller
     t=get(ctx.types,de,0)
     if t==102
-        out=Tuple{Int,Int}[]
         for mde in _occ_iges_curve102_members(ctx,de)
-            append!(out,_occ_iges_bind_curve_root!(m,ctx,mde))
+            _occ_iges_curve_root_edges!(ctx,synth,mde,out)
         end
-        return out
+    elseif t in (110,100,126)
+        _,(pa,pb)=_occ_iges_curve_geom!(ctx,de)
+        push!(out,first(_occ_iges_edge_use!(ctx,synth,de,pa,pb)))
+    elseif t in (141,142)
+        rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
+        members=Int[]
+        if t==142
+            length(rec)>=6 || throw(ArgumentError(
+                "$caller: curve-on-surface #$de is truncated"))
+            cde=BRep._iges_param_int(rec,5,caller,"model-space curve")
+            cde!=0 || throw(ArgumentError(
+                "$caller: free IGES curve-on-surface #$de has no " *
+                "model-space curve"))
+            push!(members,cde)
+        else
+            length(rec)>=5 || throw(ArgumentError(
+                "$caller: boundary #$de is truncated"))
+            i=6
+            for _ in 1:BRep._iges_param_int(rec,5,caller,
+                                            "boundary curve count")
+                length(rec)>=i+2 || throw(ArgumentError(
+                    "$caller: boundary #$de is truncated"))
+                push!(members,BRep._iges_param_int(rec,i,caller,
+                    "boundary curve"))
+                npc=BRep._iges_param_int(rec,i+2,caller,
+                    "boundary parameter-curve count")
+                npc>=0 || throw(ArgumentError(
+                    "$caller: boundary #$de has a negative parameter " *
+                    "count"))
+                i+=3+npc
+            end
+        end
+        for mde in members
+            mt=get(ctx.types,mde,0)
+            mt in (102,110,100,126) || throw(ArgumentError(
+                "$caller: IGES curve #$de references entity #$mde — " *
+                "only Line (110), Arc (100), B-spline (126) and " *
+                "Composite (102) curves bind as OCC edges (saw type $mt)"))
+            _occ_iges_curve_root_edges!(ctx,synth,mde,out)
+        end
+    else
+        throw(ArgumentError(
+            "$caller: IGES curve root #$de has unsupported type $t"))
     end
-    synth=_OCCIgesSynth()
-    d=_OCCImportDedupe();st=_OCCImportStructural()
-    curvekinds=Set{String}()
-    _,(pa,pb)=_occ_iges_curve_geom!(ctx,de)
-    (ecid,_)=_occ_iges_edge_use!(ctx,synth,de,pa,pb)
-    eid,=_occ_import_step_edge!(m,d,st,ctx.entities,(:ref,ecid),
-        curvekinds,ctx.caller)
-    tag=_model_occ_shape_tag(m.occ_kernel,eid,ctx.caller)
-    return [(1,tag)]
+    return out
 end
 
-# Standalone vertex root (unreferenced 116) → one point.
-function _occ_iges_bind_point_root!(m,ctx::_OCCIgesCtx,de::Int)
-    p=_occ_iges_point116(ctx,de)
-    return [(0,_model_occ_add_point!(m,p[1],p[2],p[3]))]
+# Bind one transferred root: (dim, tag) results.
+function _occ_iges_bind_plan!(m,ctx::_OCCIgesCtx,kind::Symbol,payload)
+    caller=ctx.caller
+    kind===:solid && return _occ_import_step_solid(m,ctx.entities[payload],
+        ctx.entities,caller)
+    kind===:primitive && return _occ_iges_bind_primitive_root!(m,ctx,payload)
+    kind===:point && return [(0,_model_occ_add_point!(m,payload...))]
+    d=_OCCImportDedupe();st=_OCCImportStructural()
+    curvekinds=Set{String}()
+    if kind===:faces
+        return Tuple{Int,Int}[(2,first(_occ_import_step_face(m,d,st,
+            m.occ_kernel,ctx.entities,ctx.entities[fe],curvekinds,caller)))
+            for fe in payload]
+    end
+    return Tuple{Int,Int}[(1,_model_occ_shape_tag(m.occ_kernel,
+        first(_occ_import_step_edge!(m,d,st,ctx.entities,(:ref,ecid),
+              curvekinds,caller)),caller)) for ecid in payload]
 end
 
 # CSG primitive roots → OCC volume primitives.
 function _occ_iges_bind_primitive_root!(m,ctx::_OCCIgesCtx,de::Int)
     caller=ctx.caller
-    push!(ctx.referenced,de)
     t=get(ctx.types,de,0)
     rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
     if t==150
@@ -1882,6 +1904,163 @@ function _occ_iges_bind_primitive_root!(m,ctx::_OCCIgesCtx,de::Int)
         "$caller: IGES primitive entity #$de has unsupported type $t"))
 end
 
+# ── root detection ────────────────────────────────────────────────────
+
+# The entities one IGES record points to through its parameter data
+# (IGES 5.3 field layouts). Trailing associativity/property pointers and
+# directory-entry fields are not references here, as for OpenCASCADE's
+# root rule. A count or pointer that is not a positive integer within the
+# record is skipped; the binder reports such records when it reads them.
+function _occ_iges_pointers(t::Int,rec::Vector{Float64},form::Int)
+    ptrs=Int[]
+    n=length(rec)
+    value(i)=i<=n ? rec[i] : 0.0
+    add(i)=(v=value(i); isinteger(v) && 0<v<=typemax(Int32) &&
+                        push!(ptrs,Int(v)); nothing)
+    cnt(i)=(v=value(i); isinteger(v) && 0<=v<=n ? Int(v) : 0)
+    if t==102 || (t==402 && form in (1,7,14,15))
+        for j in 1:cnt(2); add(2+j); end
+    elseif t==402 && form==9
+        add(4); for j in 1:cnt(3); add(4+j); end
+    elseif t==108
+        add(6)
+    elseif t==116
+        add(5)
+    elseif t in (118,120)
+        add(2); add(3)
+    elseif t in (122,162,164,182,408,430)
+        add(2)
+    elseif t==130
+        add(2); add(4)
+    elseif t==140
+        add(6)
+    elseif t==141
+        i=6
+        for _ in 1:cnt(5)
+            i<=n || break
+            add(i); k=cnt(i+2)
+            for j in 1:k; add(i+2+j); end
+            i+=3+k
+        end
+    elseif t==142
+        add(3); add(4); add(5)
+    elseif t==143
+        add(3); for j in 1:cnt(4); add(4+j); end
+    elseif t==144
+        add(2); add(5); for j in 1:cnt(4); add(5+j); end
+    elseif t==180
+        for j in 1:cnt(2)
+            v=value(2+j)
+            isinteger(v) && v<0 && -v<=typemax(Int32) && push!(ptrs,Int(-v))
+        end
+    elseif t==184
+        for j in 1:2cnt(2); add(2+j); end
+    elseif t==186
+        add(2); for j in 1:cnt(4); add(4+2j-1); end
+    elseif t==190
+        add(2); add(3); add(4)
+    elseif t==192
+        add(2); add(3); add(5)
+    elseif t==194
+        add(2); add(3); add(6)
+    elseif t==196
+        add(2); add(4); add(5)
+    elseif t==198
+        add(2); add(3); add(6)
+    elseif t==504
+        for j in 1:cnt(2)
+            base=3+5*(j-1); add(base); add(base+1); add(base+3)
+        end
+    elseif t==508
+        i=3
+        for _ in 1:cnt(2)
+            i<=n || break
+            add(i+1); k=cnt(i+4)
+            for m in 1:k; add(i+4+2m); end
+            i+=5+2k
+        end
+    elseif t==510
+        add(2); for j in 1:cnt(3); add(4+j); end
+    elseif t==514
+        for j in 1:cnt(2); add(2+2j-1); end
+    end
+    return ptrs
+end
+
+# Mark every entity another record points to (`ctx.referenced`) and reject
+# a pointer cycle — a composite, boundary or group reaching itself again,
+# which no traversal could resolve. OpenCASCADE's IGESControl_Reader
+# transfers only the entities nobody shares; binding every entity a
+# binder happened not to visit made a 142's parameter-space curves, a
+# composite's members and a revolve's generatrix extra free geometry
+# (brep_curve142_dual_space_box.igs: 120 points and 72 curves for a box,
+# Gmsh 24 and 24).
+function _occ_iges_reference_graph!(ctx::_OCCIgesCtx)
+    children=Dict{Int,Vector{Int}}()
+    for (de,t) in ctx.types
+        de in ctx.bad && continue
+        rec=get(ctx.params,de,nothing)
+        rec===nothing && continue
+        ptrs=filter!(p->haskey(ctx.types,p),
+                     _occ_iges_pointers(t,rec,get(ctx.forms,de,0)))
+        isempty(ptrs) && continue
+        children[de]=ptrs
+        union!(ctx.referenced,ptrs)
+    end
+    state=Dict{Int,Bool}()             # false: on the search path; true: done
+    stack=Tuple{Int,Int}[]
+    for start in sort!(collect(keys(children)))
+        haskey(state,start) && continue
+        state[start]=false;push!(stack,(start,1))
+        while !isempty(stack)
+            node,i=stack[end]
+            kids=get(children,node,Int[])
+            if i>length(kids)
+                state[node]=true;pop!(stack)
+                continue
+            end
+            stack[end]=(node,i+1)
+            kid=kids[i]
+            seen=get(state,kid,nothing)
+            seen===false && throw(ArgumentError(
+                "$(ctx.caller): cyclic IGES reference — entity #$kid " *
+                "is reached again through #$node"))
+            seen===nothing && (state[kid]=false;push!(stack,(kid,1)))
+        end
+    end
+    return ctx.referenced
+end
+
+# The transfer roots in file order: every unreferenced entity, a group
+# (402 forms 1/7/14/15, which OpenCASCADE transfers as a compound of its
+# members) replaced by its members in their listed order, each entity once.
+function _occ_iges_root_order(ctx::_OCCIgesCtx)
+    out=Int[];seen=Set{Int}();pending=Int[]
+    for de in sort!(collect(keys(ctx.types)))
+        de in ctx.referenced && continue
+        push!(pending,de)
+        while !isempty(pending)
+            cur=pop!(pending)
+            cur in seen && continue
+            push!(seen,cur)
+            form=get(ctx.forms,cur,0)
+            if get(ctx.types,cur,0)==402 && form in (1,7,14,15)
+                members=_occ_iges_pointers(402,
+                    BRep._iges_rec(ctx.params,ctx.bad,cur,ctx.caller),form)
+                for member in members
+                    haskey(ctx.types,member) || throw(ArgumentError(
+                        "$(ctx.caller): IGES group #$cur lists missing " *
+                        "entity #$member"))
+                end
+                append!(pending,Iterators.reverse(members))
+            else
+                push!(out,cur)
+            end
+        end
+    end
+    return out
+end
+
 # ── entry ─────────────────────────────────────────────────────────────
 
 const _OCC_IGES_FACE_TYPES=(144,143,114)
@@ -1889,15 +2068,6 @@ const _OCC_IGES_SURFACE_ROOTS=(128,120,122,190,198)
 const _OCC_IGES_CURVE_ROOTS=(110,100,126,102)
 const _OCC_IGES_PRIMITIVE_ROOTS=(150,156,158,160)
 
-"""
-Import an IGES file's topology into the OCC kernel — the `.igs`/`.iges`
-counterpart of `_model_occ_import_shapes` STEP import. MSBO
-(186) solids bind as volumes, bounded faces (143/144/114/510) as
-surfaces, bare supported surfaces as natural-domain faces, unreferenced
-curves/points as edges/points, and CSG primitives (150/156/158/160) as
-primitive volumes. `highest_dim_only` keeps only the top-dimensional
-products, matching OCC's `importShapes` contract.
-"""
 # The Global section's parameters (columns 1-72 of the `G` lines), with
 # Hollerith strings (`nH...`) read verbatim; `nothing` for an empty one.
 function _occ_iges_global_params(source::AbstractString)
@@ -1979,6 +2149,15 @@ function _occ_iges_length_factor(source::AbstractString)
     return unit===nothing ? 1.0 : _OCC_IGES_UNIT_MM[unit]
 end
 
+"""
+Import an IGES file's topology into the OCC kernel — the `.igs`/`.iges`
+counterpart of `_model_occ_import_shapes` STEP import. MSBO
+(186) solids bind as volumes, bounded faces (143/144/114/510) as
+surfaces, bare supported surfaces as natural-domain faces, unreferenced
+curves/points as edges/points, and CSG primitives (150/156/158/160) as
+primitive volumes. `highest_dim_only` keeps only the top-dimensional
+products, matching OCC's `importShapes` contract.
+"""
 function _model_occ_import_iges(m::GeoModel,path;highest_dim_only=true,
                                 caller="OCC.importShapes")
     isfile(path) || throw(ArgumentError("$caller: missing file $path"))
@@ -1989,71 +2168,56 @@ function _model_occ_import_iges(m::GeoModel,path;highest_dim_only=true,
         "$caller: $path has no IGES directory entries"))
     ctx=_OCCIgesCtx(types,params,bad,transforms,frame_context.forms,
         caller)
+    _occ_iges_reference_graph!(ctx)
     # Lengths convert from the file's unit to millimetres after the
     # transfer (an inch box measured 1 instead of 25.4).
     factor=_occ_iges_length_factor(source)
     kernel=m.occ_kernel
     before=Set{UInt64}(keys(kernel.shapes))
-    out=Tuple{Int,Int,Int}[]   # (root de, dim, tag)
-    des=sort!(collect(keys(types)))
-    for de in des
-        get(types,de,0)==186 || continue
-        for (dim,tag) in _occ_iges_bind_msbo!(m,ctx,de)
-            push!(out,(de,dim,tag))
-        end
-    end
-    # 510 faces consumed by an MSBO-referenced shell are not roots.
-    consumed510=Set{Int}()
-    for de in ctx.referenced
-        get(types,de,0)==514 || continue
-        srec=get(params,de,nothing)
-        srec===nothing && continue
-        nf=Int(srec[2])
-        for k in 1:nf
-            push!(consumed510,Int(srec[2+2k-1]))
-        end
-    end
-    for de in des
+    # Every root is transferred first — its records read and synthesized
+    # as STEP entities — and then bound tier by tier (solids, faces,
+    # curves, points, each in root order), as Gmsh's _multiBind walks the
+    # compound OpenCASCADE's reader transferred. With highestDimOnly only
+    # the top tier is bound: the free 116 point of iges_occ_curves.igs
+    # was bound next to its curves.
+    plans=Tuple{Int,Symbol,Any}[]          # (dimension, kind, payload)
+    for de in _occ_iges_root_order(ctx)
         t=get(types,de,0)
-        (t in _OCC_IGES_FACE_TYPES ||
-         (t==510 && !(de in consumed510))) || continue
-        for (dim,tag) in _occ_iges_bind_face_root!(m,ctx,de)
-            push!(out,(de,dim,tag))
+        if t==186
+            push!(plans,(3,:solid,_occ_iges_msbo_entity!(ctx,de)))
+        elseif t in _OCC_IGES_PRIMITIVE_ROOTS
+            push!(plans,(3,:primitive,de))
+        elseif t in _OCC_IGES_FACE_TYPES || t==510
+            push!(plans,(2,:faces,[_occ_iges_face_root_entity!(ctx,de)]))
+        elseif t==514
+            push!(plans,(2,:faces,
+                _occ_iges_shell_faces!(ctx,_OCCIgesSynth(),de,1)))
+        elseif t in _OCC_IGES_SURFACE_ROOTS
+            push!(plans,(2,:faces,[_occ_iges_surface_root_entity!(ctx,de)]))
+        elseif t in _OCC_IGES_CURVE_ROOTS || t in (141,142)
+            push!(plans,(1,:edges,
+                _occ_iges_curve_root_edges!(ctx,_OCCIgesSynth(),de,Int[])))
+        elseif t==116
+            push!(plans,(0,:point,_occ_iges_point116(ctx,de)))
+        elseif t in (180,184,308,408,430)
+            # Their members are not roots, so skipping them would drop
+            # the geometry they place.
+            throw(ArgumentError(
+                "$caller: IGES entity #$de of type $t (a CSG tree, solid " *
+                "assembly, subfigure or instance) is not supported"))
         end
     end
-    for de in des
-        t=get(types,de,0)
-        (t in _OCC_IGES_SURFACE_ROOTS && !(de in ctx.referenced)) ||
-            continue
-        for (dim,tag) in _occ_iges_bind_surface_root!(m,ctx,de)
-            push!(out,(de,dim,tag))
-        end
-    end
-    for de in des
-        t=get(types,de,0)
-        (t in _OCC_IGES_CURVE_ROOTS && !(de in ctx.referenced)) ||
-            continue
-        for (dim,tag) in _occ_iges_bind_curve_root!(m,ctx,de)
-            push!(out,(de,dim,tag))
-        end
-    end
-    for de in des
-        t=get(types,de,0)
-        (t in _OCC_IGES_PRIMITIVE_ROOTS && !(de in ctx.referenced)) ||
-            continue
-        for (dim,tag) in _occ_iges_bind_primitive_root!(m,ctx,de)
-            push!(out,(de,dim,tag))
-        end
-    end
-    for de in des
-        get(types,de,0)==116 && !(de in ctx.referenced) || continue
-        for (dim,tag) in _occ_iges_bind_point_root!(m,ctx,de)
-            push!(out,(de,dim,tag))
-        end
-    end
-    isempty(out) && throw(ArgumentError(
+    isempty(plans) && throw(ArgumentError(
         "$caller: no supported IGES geometry in $path (saw entity " *
         "types $(sort!(unique(collect(values(types))))))"))
+    top=highest_dim_only ? maximum(first,plans) : -1
+    result=Tuple{Int,Int}[]
+    for tier in 3:-1:0
+        (top<0 || tier==top) || continue
+        for (dim,kind,payload) in plans
+            dim==tier && append!(result,_occ_iges_bind_plan!(m,ctx,kind,payload))
+        end
+    end
     if factor!=1.0
         t=_affine_dilation((0.0,0.0,0.0),(factor,factor,factor),caller)
         for id in collect(keys(kernel.shapes))
@@ -2063,13 +2227,6 @@ function _model_occ_import_iges(m::GeoModel,path;highest_dim_only=true,
                 _model_occ_transform_geometry(m,shape,t,caller,"IGES shape"),
                 shape.children)
         end
-    end
-    result=Tuple{Int,Int}[(dim,tag) for (_,dim,tag) in
-                          sort!(out;by=r->r[1])]
-    if highest_dim_only
-        top=maximum(dim for (dim,_) in result)
-        result=Tuple{Int,Int}[(dim,tag) for (dim,tag) in result
-                              if dim==top]
     end
     return result
 end

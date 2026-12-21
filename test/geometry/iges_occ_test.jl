@@ -121,13 +121,18 @@ end
 
 @testset "IGES standalone curves and points" begin
     m,roots=_iges_import("iges_occ_curves.igs")
-    # 110 line, 100 arc, 126 spline, 102 composite → 5 dim-1 roots.
-    @test roots==[(1,1),(1,2),(1,3),(1,4),(1,5)]
+    # The 110 line and 100 arc are members of the 102 composite, so the
+    # roots are the 126 spline and the composite's two edges (Gmsh 4.15.2:
+    # three curves of 3624.00168, 2000 and 3141.593 mm; the spline's length
+    # is 3624.0017021473 by an 800-point Gauss rule).
+    @test roots==[(1,1),(1,2),(1,3)]
+    @test [Tessella.Model._model_occ_get_mass(m,dt...) for dt in roots]≈
+        [3624.001702147257,2000.0,1000pi] rtol=1e-9
     m,roots=_iges_import("iges_occ_curves.igs";highest_dim_only=false)
-    @test count(d->d[1]==1,roots)==5
+    @test count(d->d[1]==1,roots)==3
     # Every curve contributes both endpoint occurrences, plus the file's
-    # independent type-116 point. Shared endpoints remain repeated.
-    @test count(d->d[1]==0,roots)==11
+    # independent type-116 point (Gmsh: 7 point occurrences).
+    @test count(d->d[1]==0,roots)==7
 end
 
 @testset "IGES Merge through GEO" begin
@@ -287,12 +292,10 @@ end
     @test first.(roots)==fill(2,7)
     masses=sort([mass(m,dt) for dt in roots])
     @test masses[1:5]≈[2.,2.,2.,2.,2pi*0.4] rtol=1e-9
-    # The hole circles run against their plane's normal, and the STEP
-    # face importer fits such a circle's pcurve instead of taking the
-    # exact reversed circle: 3.4979419 against 4-0.16pi (Gmsh 3.4973452).
+    # The hole circles run against their plane's normal; their exact
+    # pcurve is the reversed circle (a fitted one measured 3.4979419).
     hole=4-pi*0.4^2
-    @test masses[6:7]≈[hole,hole] rtol=2e-4
-    @test_broken masses[6:7]≈[hole,hole] rtol=1e-9
+    @test masses[6:7]≈[hole,hole] rtol=1e-9
     # The welded seam meshes conformally: the IGES sphere's surface mesh is
     # closed (Gmsh 4.15.2 leaves 22 open mesh edges and 10 doubled nodes
     # along its two seam copies).
@@ -313,6 +316,41 @@ end
         @test !isempty(incidence) && all(==(2),values(incidence))
     finally
         A.finalize()
+    end
+end
+
+@testset "IGES roots are the entities no other record references" begin
+    # OpenCASCADE transfers only unshared entities; binding whatever a
+    # binder did not visit bound a 142's parameter-space curves, a
+    # revolve's generatrix and a composite's members as free geometry.
+    # Gmsh 4.15.2 counts (points, curves, surfaces) are given beside each
+    # case; a welded seam pair is one curve here where Gmsh keeps two.
+    counts(m)=Tuple(count(e->e[1]==d,model_entities(m)) for d in 0:2)
+    for (name,expected) in (
+            ("brep_curve142_dual_space_box.igs",(24,24,6)),  # Gmsh 24,24,6
+            ("iges_occ_revolve_tabulated.igs",(9,10,3)),     # Gmsh 9,10,3
+            ("iges_gmsh_cylinder.igs",(4,5,3)),              # Gmsh 4,6,3
+            ("iges_gmsh_cone.igs",(4,5,3)),                  # Gmsh 4,6,3
+            ("iges_gmsh_torus.igs",(1,2,1)),                 # Gmsh 1,4,1
+            ("iges_gmsh_sphere.igs",(2,3,1)),                # Gmsh 2,4,1
+            ("iges_gmsh_box_hole.igs",(28,29,7)))            # Gmsh 28,30,7
+        m,roots=_iges_import(name)
+        @test counts(m)==expected
+        @test first.(roots)==fill(2,expected[3])
+    end
+    # The 402 group of a Gmsh-written file is the root: its members bind
+    # in the group's order.
+    m,roots=_iges_import("iges_gmsh_cylinder.igs")
+    @test [Tessella.Model._model_occ_get_mass(m,dt...) for dt in roots]≈
+        [2pi,pi/4,pi/4] rtol=1e-9
+    # A pointer cycle is rejected before anything binds.
+    mktempdir() do dir
+        curves=read(joinpath(FIXTURES,"iges_occ_curves.igs"),String)
+        path=joinpath(dir,"cycle.igs")
+        write(path,replace(curves,"102,2,1,3;"=>"102,2,1,7;"))
+        m=GeoModel();k0=deepcopy(m.occ_kernel)
+        @test_throws "cyclic IGES reference" _model_occ_import_shapes(m,path)
+        @test m.occ_kernel==k0
     end
 end
 
