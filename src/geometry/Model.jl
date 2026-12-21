@@ -12680,7 +12680,12 @@ function _compound_surface_meshes(m::GeoModel,members::Vector{Int},
     canonical=Dict{Tuple{Float64,Float64},NTuple{3,Float64}}()
     member_polygons=Dict{Int,Vector{Vector{Int}}}()
     # Compound members must share one plane; the first member's plane is the
-    # reference every other point is checked against.
+    # reference every other point is checked against. Upstream remeshes any
+    # other compound on a parametrization of the members' union mesh.
+    _model_surface_plane_admission(m,first(members),caller)===nothing &&
+        throw(ArgumentError(
+            "$caller: Compound Surface $members: Surface[$(first(members))] " *
+            "is not planar; only coplanar members are meshed as a compound"))
     plane=_model_surface_plane(m,first(members),caller;allow_ruled=true)
     for tag in members
         member_polygons[tag]=Vector{Int}[]
