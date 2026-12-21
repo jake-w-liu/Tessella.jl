@@ -98,9 +98,10 @@ end
         one=A.onelab.get("Geo/lc")
         @test occursin("\"Geo/lc\"",one) && !occursin("Geo/name",one)
         @test A.onelab.get("absent")=="[]"
-        # Typed set replaces the record's optional members (upstream assign).
+        # Typed set replaces only the values: gmsh::onelab::setNumber starts
+        # from the stored parameter (Gmsh 4.15.2 keeps min, max and labels).
         A.onelab.set_number("Geo/lc",9.0)
-        @test !occursin("\"min\"",A.onelab.get("Geo/lc"))
+        @test occursin("\"min\": 0",A.onelab.get("Geo/lc")) && A.onelab.get_number("Geo/lc")==[9.0]
         # set validates the payload and the format.
         @test_throws ArgumentError A.onelab.set("not json")
         @test_throws ArgumentError A.onelab.set("""[{"type":"number"}]""")
@@ -112,6 +113,33 @@ end
         A.onelab.set("""[{"type":"string","name":"u\\u00e9","values":["a\\nb"]}]""")
         @test A.onelab.get_string("u\u00e9")==["a\nb"]
         @test occursin("u\u00e9",A.onelab.get("u\u00e9"))
+    finally
+        A.finalize()
+    end
+end
+
+@testset "set_number and set_string keep the parameter's metadata" begin
+    # gmsh::onelab::setNumber/setString replace only the values of the stored
+    # parameter (Gmsh 4.15.2 keeps label, range, choices, attributes, flags).
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.onelab.set("""[{"type":"number","name":"P/a","values":[1],"min":0,"max":10,
+            "step":1,"label":"A label","attributes":{"Highlight":"Red"},"choices":[0,1,2],
+            "readOnly":true},{"type":"string","name":"P/s","values":["x"],
+            "choices":["x","y"],"visible":false}]""")
+        A.onelab.set_number("P/a",5)
+        Tessella.gmsh.onelab.setString("P/s",["y"])
+        number=A.onelab.get("P/a")
+        @test A.onelab.get_number("P/a")==[5.0]
+        @test all(occursin(number),("\"min\": 0","\"max\": 10","\"step\": 1","\"label\": \"A label\"",
+            "\"Highlight\": \"Red\"","\"choices\": [0, 1, 2]","\"readOnly\": true"))
+        string=A.onelab.get("P/s")
+        @test A.onelab.get_string("P/s")==["y"]
+        @test occursin("\"choices\": [\"x\", \"y\"]",string) && occursin("\"visible\": false",string)
+        # A new name still starts from an empty record.
+        A.onelab.set_number("P/new",[2,3])
+        @test !occursin("label",A.onelab.get("P/new")) && A.onelab.get_number("P/new")==[2.0,3.0]
     finally
         A.finalize()
     end

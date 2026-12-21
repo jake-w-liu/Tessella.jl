@@ -94,7 +94,9 @@ end
                 @test A.onelab.client_get_number(client,"Input/seed")==[6.]
                 A.onelab.set_number("Output/λ",[4.,5.])
                 replacement=A.onelab.client_get_parameter(client,:number,"Output/λ")
-                @test isempty(replacement.attributes) && isempty(replacement.value_labels)
+                # set_number replaces only the values (gmsh::onelab::setNumber).
+                @test replacement.attributes==Dict("Highlight"=>"Blue") &&
+                    replacement.value_labels==Dict(1.0=>"one") && replacement.values_f==[4.,5.]
                 @test A.onelab.client_define_number(client,"Input/new";values=[1.,2.],min=0.,max=8.)==[1.,2.]
                 A.onelab.client_set_number(client,"Input/new",[3.,4.])
                 @test A.onelab.client_get_number(client,"Input/new")==[3.,4.]

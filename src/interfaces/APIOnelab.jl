@@ -534,10 +534,21 @@ function _onelab_param_from_json(obj,caller::AbstractString)
     return p
 end
 
-_onelab_number_record(name::String,values::Vector{Float64})=
-    (p=_OnelabParameter(name,:number);p.values_f=values;p)
-_onelab_string_record(name::String,values::Vector{String})=
-    (p=_OnelabParameter(name,:string);p.values_s=values;p)
+# `gmsh::onelab::setNumber`/`setString` start from the stored parameter of
+# that type, when there is one, and replace only its values: label, range,
+# choices, attributes and flags stay.
+function _onelab_number_record(name::String,values::Vector{Float64})
+    old=get(SESSION_ONELAB,(:number,name),nothing)
+    p=old===nothing ? _OnelabParameter(name,:number) : deepcopy(old)
+    p.values_f=values
+    return p
+end
+function _onelab_string_record(name::String,values::Vector{String})
+    old=get(SESSION_ONELAB,(:string,name),nothing)
+    p=old===nothing ? _OnelabParameter(name,:string) : deepcopy(old)
+    p.values_s=values
+    return p
+end
 
 # ---- glob matching ---------------------------------------------------------------
 
