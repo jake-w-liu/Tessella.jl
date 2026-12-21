@@ -243,4 +243,24 @@ end
     @test abs(r.volume)<=1e-13
     @test all(x->abs(x)<=1e-13,r.div_first)
 end
+
+@testset "A natural revolution is boxed by its true extent" begin
+    # Its tensor carries the revolution's conic chart, and OpenCASCADE boxes
+    # a surface of revolution by its extent (Gmsh 4.15.2: [-1.25,-1.25,
+    # -0.25,1.25,1.25,0.25]); the pole hull reached 2.5, so a +-1.3 box
+    # query missed the face. A genuine B-spline face keeps its pole hull.
+    session() do occ
+        occ.import_shapes(joinpath(FIXTURES,"brep_native_natural_revolution.brep"))
+        occ.synchronize()
+        @test collect(A.model.get_bounding_box(2,1))≈
+            [-1.25,-1.25,-0.25,1.25,1.25,0.25] atol=1e-6
+        @test A.model.get_entities_in_bounding_box(-1.3,-1.3,-0.3,1.3,1.3,0.3,2)==
+            [(2,1)]
+    end
+    session() do occ
+        occ.import_shapes(joinpath(FIXTURES,"brep_native_natural_bspline.brep"))
+        occ.synchronize()
+        @test A.model.get_bounding_box(2,1)[6]≈0.3 atol=1e-6
+    end
+end
 end
