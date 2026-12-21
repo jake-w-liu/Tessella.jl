@@ -142,4 +142,17 @@ end
         @test read(ascii)==source
     end
 end
+@testset "STL welding allocates per facet, not per arithmetic step" begin
+    # The 256-bit extent branch once captured the reassigned bounding box and
+    # tolerance in closures; every coordinate comparison then went through
+    # boxed values (about 1.5 kB per facet instead of about 0.2 kB).
+    grid(n)=NTuple{9,Float64}[t for i in 0:n-1 for j in 0:n-1 for t in
+        ((i,j,0.0,i+1,j,0.0,i+1,j+1,0.0),(i,j,0.0,i+1,j+1,0.0,i,j+1,0.0))]
+    facets=grid(100)
+    for tolerance in (1e-9,0.0)
+        F._weld_triangles(facets,tolerance)
+        @test (@allocated F._weld_triangles(facets,tolerance))<400*length(facets)
+    end
+end
+
 end
