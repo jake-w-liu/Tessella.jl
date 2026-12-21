@@ -367,20 +367,27 @@ function _ld_split_curve!(sm::GeoModel,c::Int,cuts::Vector{Tuple{Float64,Int}},
         end
         push!(pieces,nt)
     end
-    # a closed edge's pieces run from its first cut (OpenCASCADE's pave
-    # blocks): the piece ending on the old vertex comes first
+    # The pieces run in parameter order from the edge's own vertex, as
+    # OpenCASCADE's pave blocks and Gmsh 4.15.2's numbering of a split
+    # free circle or ellipse do (a point at 4.0 on a unit circle makes
+    # [0,4] Curve 1 and [4,2pi] Curve 2), and a wire walks them so.
     closed=a==b && length(pieces)>1
-    closed && (pieces=vcat(pieces[2:end],pieces[1:1]))
     rseq=Int[-pieces[k] for k in length(pieces):-1:1]
-    closed && (rseq=vcat(rseq[end:end],rseq[1:end-1]))
+    # A wire of the closed edge alone (a disk's, a hole's) starts at the
+    # first cut, as the face builder rebuilds it; the pieces of a closed
+    # edge sharing its wire with other edges keep that wire connected.
+    rot=closed ? vcat(pieces[2:end],pieces[1:1]) : pieces
+    rrot=Int[-rot[k] for k in length(rot):-1:1]
+    closed && (rrot=vcat(rrot[end:end],rrot[1:end-1]))
     for (l,seq) in sm.loops
         any(x->abs(x)==c,seq) || continue
+        alone=length(seq)==1
         out=Int[]
         for x in seq
             if x==c
-                append!(out,pieces)
+                append!(out,alone ? rot : pieces)
             elseif x==-c
-                append!(out,rseq)
+                append!(out,alone ? rrot : rseq)
             else
                 push!(out,x)
             end
@@ -981,6 +988,10 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
         fbox[f]=kid==0 ? (-Inf,-Inf,-Inf,Inf,Inf,Inf) :
             _ld_face_box(kernel,kid,tol)
     end
+    # faces holding internal edges before the operation: rebuilt by the
+    # face builder, like those new edges go into
+    built=Set{Int}(f for f in hostF
+                   if any(x->x[1]==1,get(sm.embeds,(2,f),())))
     touchedF=Set{Int}()          # host faces changed (scratch tags)
     touchedE=Set{Int}()          # host edges changed
     esplit=Dict{Int,Vector{Tuple{Float64,Int}}}()
@@ -1464,9 +1475,13 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
         (v in touchedV && !rebound_v(v)) || continue
         _ld_stage_solid!(pub,v,group,!(v in boundary_changed),caller)
     end
+    for v in keys(fedges)
+        push!(built,v)
+    end
+    fmode(f)=f in splitpieces ? :revsplit : f in built ? :zigzag : :chain
     for f in hf
         (f in touchedF && !haskey(pub.desired,(2,f))) || continue
-        _ld_face!(pub,f,group,f in splitpieces ? :rev : :zigzag,caller)
+        _ld_face!(pub,f,group,fmode(f),caller)
     end
     for v in hv
         (v in touchedV && rebound_v(v)) || continue
@@ -1490,7 +1505,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
     edge_sweep=length(pub.planned)+1
     for f in hf
         (f in touchedF && haskey(pub.desired,(2,f))) &&
-            _ld_face!(pub,f,group,f in splitpieces ? :rev : :zigzag,caller)
+            _ld_face!(pub,f,group,fmode(f),caller)
     end
     for f in internal_rebind
         _ld_face!(pub,f,group,:zigzag,caller)
@@ -1668,10 +1683,15 @@ function _ld_restamp_vertex_uv!(pub::_ModelOCCBooleanPub,
 end
 
 # Stage the edges of face `f` in the order a fresh binding numbers them, as
-# Gmsh 4.15.2 shows it: `:rev` (a solid's face, a piece of a split face) the
-# first edge then the rest backwards, `:zigzag` (a free face) the first, the
-# last, the second, the one before the last, ...; over the original edges,
-# the pieces of a split edge together in parameter order. `group` maps a
+# Gmsh 4.15.2 shows it. A face that only gains vertices or split boundary
+# edges is OpenCASCADE's draft face: its wires keep their stored order with
+# each split edge's pieces together in parameter order, `:rev` for a
+# solid's face (the first edge, then the rest backwards) and `:chain` for
+# a sheet (the wire as it runs, each edge numbering its vertices in its own
+# direction). A face the builder rebuilds around new edges walks its new
+# wires: `:revsplit` for a piece of a split face (`:rev` without the
+# groups), `:zigzag` for a free face holding new internal edges (the first,
+# the last, the second, the one before the last, ...). `group` maps a
 # piece to its siblings.
 function _ld_prestage_face_edges!(pub::_ModelOCCBooleanPub,f::Int,
                                   group::Dict{Int,Vector{Int}},
@@ -1683,8 +1703,9 @@ function _ld_prestage_face_edges!(pub::_ModelOCCBooleanPub,f::Int,
         signed=sm.loops[l]
         seq=index>1 ? Int[-s for s in Iterators.reverse(signed)] : signed
         units=Vector{Vector{Int}}()
+        grouped=mode===:rev || mode===:chain
         for x in seq
-            g=mode===:zigzag ? nothing : get(group,abs(x),nothing)
+            g=grouped ? get(group,abs(x),nothing) : nothing
             if g!==nothing && !isempty(units) && abs(units[end][1]) in g
                 push!(units[end],x)
             else
@@ -1692,14 +1713,14 @@ function _ld_prestage_face_edges!(pub::_ModelOCCBooleanPub,f::Int,
             end
         end
         # a group split across the wire's start joins its tail
-        if length(units)>1 && mode!==:zigzag
+        if length(units)>1 && grouped
             g=get(group,abs(units[1][1]),nothing)
             if g!==nothing && abs(units[end][1]) in g
                 prepend!(units[1],units[end]);pop!(units)
             end
         end
         order=units
-        if mode===:rev && length(units)>2
+        if (mode===:rev || mode===:revsplit) && length(units)>2
             order=vcat(units[1:1],reverse(units[2:end]))
         elseif mode===:zigzag && length(units)>2
             order=Vector{Vector{Int}}()
@@ -1709,15 +1730,17 @@ function _ld_prestage_face_edges!(pub::_ModelOCCBooleanPub,f::Int,
                 i+=1;j-=1
             end
         end
+        own=mode===:chain
         for u in order
-            g=mode===:zigzag ? nothing : get(group,abs(u[1]),nothing)
+            g=grouped ? get(group,abs(u[1]),nothing) : nothing
             if g===nothing
-                _model_occ_boolean_edge!(pub,abs(u[1]),caller;rev=u[1]<0)
+                _model_occ_boolean_edge!(pub,abs(u[1]),caller;
+                                         rev=!own && u[1]<0)
             else
                 sgn=Dict{Int,Bool}(abs(x)=>x<0 for x in u)
                 for p in g
                     haskey(sgn,p) &&
-                        _model_occ_boolean_edge!(pub,p,caller;rev=sgn[p])
+                        _model_occ_boolean_edge!(pub,p,caller;rev=!own && sgn[p])
                 end
             end
         end
@@ -1728,8 +1751,28 @@ end
 function _ld_face!(pub::_ModelOCCBooleanPub,f::Int,group::Dict{Int,Vector{Int}},
                    mode::Symbol,caller)
     isempty(pub.sm.surfaces[f]) && return _ld_natural_face!(pub,f,caller)
+    mode===:chain && _ld_draft_wire_start!(pub.sm,f,group)
     _ld_prestage_face_edges!(pub,f,group,mode,caller)
-    return _model_occ_boolean_face!(pub,f,caller;stored_rev=mode===:rev)
+    return _model_occ_boolean_face!(pub,f,caller;
+        stored_rev=mode===:rev || mode===:revsplit)
+end
+
+# A draft face's outer wire made of one split closed edge runs from the
+# edge's own vertex, as the draft face rebuilds it from the pieces in
+# order: Gmsh lists a disk split at angle 2 as [0,2] then [2,2pi]. (The
+# face builder's wire starts at the first cut; `_ld_split_curve!` lays it
+# out so. A hole keeps that start: Gmsh lists an annulus whose hole circle
+# is split at angle 1 as 1, -[0,1], -[1,2pi].)
+function _ld_draft_wire_start!(sm::GeoModel,f::Int,group::Dict{Int,Vector{Int}})
+    for l in sm.surfaces[f][1:min(1,end)]
+        seq=sm.loops[l]
+        g=get(group,abs(seq[1]),nothing)
+        (g!==nothing && length(seq)==length(g) &&
+         all(x->x>0 && x in g,seq)) || continue
+        k=findfirst(==(g[1]),seq)
+        k==1 || (sm.loops[l]=vcat(seq[k:end],seq[1:k-1]))
+    end
+    return nothing
 end
 
 # A face without wires (a BREP natural face) staged with its record and its

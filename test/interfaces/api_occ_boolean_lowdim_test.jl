@@ -749,4 +749,162 @@ end
     end
 end
 
+@testset "Split closed curves and rebuilt sheets numbered like Gmsh" begin
+    # Gmsh 4.15.2 numbers the pieces of a split closed curve in parameter
+    # order from the curve's own vertex (OpenCASCADE's pave blocks): a point
+    # at angle 4.0 on a unit circle makes [0,4] Curve 1. A sheet that only
+    # gains vertices or split boundary edges keeps its wire (the draft face):
+    # its fresh edges number in that order, each split edge's pieces in
+    # parameter order, each edge's vertices in its own direction. The pieces
+    # were numbered from the first cut, and such sheets first, last,
+    # second, ... over the wire.
+    function frag(build)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            out,mp=build(occ)
+            occ.synchronize()
+            return uniq(out),mp,
+                Dict(t=>occ.get_mass(1,t) for t in tags(1)),
+                Dict(t=>bnd(2,t) for t in tags(2)),
+                Dict(t=>bnd(1,t) for t in tags(1))
+        finally
+            A.finalize()
+        end
+    end
+    @testset "free circles and ellipses" begin
+        out,mp,m,_,b=frag(occ->begin
+            occ.add_circle(0,0,0,1.0;tag=10)
+            occ.add_point(cos(4.0),sin(4.0),0;tag=100)
+            occ.fragment([(1,10)],[(0,100)])
+        end)
+        @test mp==[[(1,1),(1,2)],[(0,100)]]
+        @test [m[1],m[2]]≈[4.0,2pi-4] rtol=1e-12
+        @test b[1]==[101,100] && b[2]==[100,101]
+        for order in ((1.0,4.0),(4.0,1.0))
+            out,mp,m,_,_=frag(occ->begin
+                occ.add_circle(0,0,0,1.0;tag=10)
+                occ.add_point(cos(order[1]),sin(order[1]),0;tag=100)
+                occ.add_point(cos(order[2]),sin(order[2]),0;tag=101)
+                occ.fragment([(1,10)],[(0,100),(0,101)])
+            end)
+            @test mp==[[(1,1),(1,2),(1,3)],[(0,100)],[(0,101)]]
+            @test [m[1],m[2],m[3]]≈[1.0,3.0,2pi-4] rtol=1e-12
+        end
+        # the circle's own vertex is the first one bound
+        out,mp,m,_,b=frag(occ->begin
+            occ.add_circle(0,0,0,1.0;tag=10)
+            occ.add_point(-2,0.5,0;tag=100);occ.add_point(2,0.5,0;tag=101)
+            occ.add_line(100,101;tag=20)
+            occ.fragment([(1,10)],[(1,20)])
+        end)
+        @test mp==[[(1,1),(1,2),(1,3)],[(1,4),(1,5),(1,6)]]
+        @test [m[1],m[2],m[3]]≈[pi/6,2pi/3,7pi/6] rtol=1e-12
+        @test b[1]==[1,2] && b[2]==[2,3] && b[3]==[3,1]
+        @test b[4]==[4,3] && b[5]==[3,2] && b[6]==[2,5]
+        out,mp,m,_,_=frag(occ->begin
+            occ.add_ellipse(0,0,0,2.0,1.0;tag=10)
+            occ.add_point(2cos(2.5),sin(2.5),0;tag=100)
+            occ.fragment([(1,10)],[(0,100)])
+        end)
+        @test mp==[[(1,1),(1,2)],[(0,100)]]
+        # Gmsh 4.095897993 and 5.592596576: its ellipse lengths are 1e-8
+        # and 8e-6 relative long; 9.688448220547675 is the perimeter
+        @test m[1]≈4.0958979355 rtol=1e-9
+        @test m[1]+m[2]≈9.688448220547675 rtol=1e-12
+        # a point object and a circle tool; a line ending on the circle
+        out,mp,m,_,_=frag(occ->begin
+            occ.add_circle(0,0,0,1.0;tag=10,angle1=0.0,angle2=2pi)
+            occ.add_point(cos(2.0),sin(2.0),0;tag=100)
+            occ.fragment([(0,100)],[(1,10)])
+        end)
+        @test mp==[[(0,100)],[(1,1),(1,2)]]
+        @test m[1]≈2.0 rtol=1e-12
+        out,mp,m,_,b=frag(occ->begin
+            occ.add_circle(0,0,0,1.0;tag=10)
+            occ.add_point(cos(1.0),sin(1.0),0;tag=100);occ.add_point(0.0,0.0,0;tag=101)
+            occ.add_line(100,101;tag=20)
+            occ.fragment([(1,10)],[(1,20)])
+        end)
+        @test out==[(1,21),(1,22),(1,20)] && mp==[[(1,21),(1,22)],[(1,20)]]
+        @test m[21]≈1.0 rtol=1e-12
+        @test b[21]==[102,100]
+        # two crossing circles, and two circles crossed by one line
+        out,mp,m,_,_=frag(occ->begin
+            occ.add_circle(0,0,0,1.0;tag=10);occ.add_circle(1.2,0.4,0,0.9;tag=11)
+            occ.fragment([(1,10)],[(1,11)])
+        end)
+        @test [m[t] for t in 1:6]≈[1.106508093,4.713670231,0.4630069838,
+                                   2.304334312,1.62534915,1.725183314] rtol=1e-8
+        out,mp,m,_,_=frag(occ->begin
+            occ.add_circle(0,0,0,1.0;tag=10);occ.add_circle(3,0,0,1.0;tag=11)
+            occ.add_line(occ.add_point(-2,0.3,0;tag=100),
+                         occ.add_point(5,0.3,0;tag=101);tag=20)
+            occ.fragment([(1,10),(1,11)],[(1,20)])
+        end)
+        @test [m[t] for t in 1:6]≈[0.304692654,2.532207346,3.446285308,
+                                   0.304692654,2.532207346,3.446285308] rtol=1e-8
+    end
+    @testset "sheets that only gain vertices or split boundary edges" begin
+        out,mp,m,s,_=frag(occ->begin
+            occ.add_disk(0,0,0,1,1;tag=1)
+            occ.add_point(cos(2.0),sin(2.0),0;tag=100)
+            occ.fragment([(2,1)],[(0,100)])
+        end)
+        @test mp==[[(2,1)],[(0,100)]]
+        @test [m[1],m[2]]≈[2.0,2pi-2] rtol=1e-12
+        # the disk's wire runs from the circle's vertex: [0,2] then [2,2pi]
+        @test s[1]==[1,2]
+        out,mp,m,s,_=frag(occ->begin
+            occ.add_disk(0,0,0,1,1;tag=1)
+            occ.add_point(cos(4.0),sin(4.0),0;tag=100)
+            occ.add_point(cos(1.0),sin(1.0),0;tag=101)
+            occ.fragment([(2,1)],[(0,100),(0,101)])
+        end)
+        @test [m[1],m[2],m[3]]≈[1.0,3.0,2pi-4] rtol=1e-12
+        @test s[1]==[1,2,3]
+        # a hole circle split at angle 1: [0,1] first, its wire from the cut
+        out,mp,m,s,_=frag(occ->begin
+            occ.add_disk(0,0,0,2,2;tag=1);occ.add_disk(0,0,0,1,1;tag=2)
+            occ.cut([(2,1)],[(2,2)])
+            occ.add_point(cos(1.0),sin(1.0),0;tag=100)
+            occ.fragment([(2,1)],[(0,100)])
+        end)
+        @test mp==[[(2,1)],[(0,100)]] && s[1]==[1,-2,-3]
+        @test [m[2],m[3]]≈[1.0,2pi-1] rtol=1e-12
+        out,mp,m,s,b=frag(occ->begin
+            occ.add_rectangle(0,0,0,3,2;tag=1)
+            occ.add_point(3.0,1.2,0;tag=100);occ.add_point(1.0,0,0;tag=101)
+            occ.fragment([(2,1)],[(0,100),(0,101)])
+        end)
+        @test s[1]==[1,2,3,4,5,6]
+        @test [m[t] for t in 1:6]≈[1,2,1.2,0.8,3,2] rtol=1e-12
+        @test b[1]==[102,101] && b[3]==[103,100]
+        # a B-spline patch: its sides keep their wire order and direction
+        out,mp,m,s,b=frag(occ->begin
+            ts=Int[]
+            for j in 0:3, i in 0:3
+                push!(ts,occ.add_point(Float64(i),Float64(j),0.3*sin(i)*cos(j)))
+            end
+            f=occ.add_bspline_surface(ts,4)
+            occ.synchronize()
+            xyz=A.model.get_value(2,f,[0.45,0.55])
+            occ.fragment([(2,f)],[(0,occ.add_point(xyz...;tag=100))])
+        end)
+        @test s[1]==[-1,2,3,-4] && b[1]==[101,102] && b[4]==[102,104]
+        @test [m[t] for t in 1:4]≈[3.0,3.029193265,3.001197183,3.028616796] rtol=1e-9
+    end
+    @testset "a chord cutting a disk" begin
+        out,mp,_,s,_=frag(occ->begin
+            occ.add_disk(0,0,0,1,1;tag=1)
+            occ.add_point(-2,0.5,0;tag=100);occ.add_point(2,0.5,0;tag=101)
+            occ.add_line(100,101;tag=100)
+            occ.fragment([(2,1)],[(1,100)])
+        end)
+        @test mp==[[(2,1),(2,2)],[(1,5),(1,2),(1,6)]]
+        @test s[1]==[1,3,-2]
+    end
+end
+
 end
