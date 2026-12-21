@@ -79,6 +79,9 @@ end
 @inline _occ_quadrature_d1(g,u,v,::Nothing)=_occ_surface_d1(g,u,v)
 @inline _occ_quadrature_d1(g,u,v,scratch)=_model_nurbs_surface_d1(g,u,v,scratch)
 
+# Magnitude Σ|a_k b_k| that bounds the rounding of `_dot3(a,b)`.
+@inline _occ_dot_magnitude(a,b)=abs(a[1]*b[1])+abs(a[2]*b[2])+abs(a[3]*b[3])
+
 function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
         centered=false,center=nothing)
     length(upanels)<=div(65536,max(1,length(vpanels))) || throw(ArgumentError(
@@ -97,9 +100,11 @@ function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
             normal=_occ_cross(du,dv)
             weight=weights[i]*weights[j]*hu*hv
             wa=weight*_occ_modulus(normal);rn=weight*_dot3(p,normal)
-            # p·n rounds relative to |p||n|, not to its own value: a face
-            # in a plane through the origin has p·n = 0 up to that noise.
-            rm=wa*_occ_modulus(p)
+            # p·n rounds within a few ulps of Σ|p_k n_k|, not of its own
+            # value: a face in a plane through the origin has p·n = 0 up to
+            # that noise. |p||n| also bounds it but overflows for a solid
+            # stretched along one axis whose own p·n stays of order one.
+            rm=weight*_occ_dot_magnitude(p,normal)
             area+=wa;volume+=rn/3
             first=_occ3_add(first,_occ3_scale(p,wa))
             div_first=_occ3_add(div_first,_occ3_scale(p,rn))
@@ -131,7 +136,7 @@ function _occ_natural_surface_integrals_rule(g,upanels,vpanels,nodes,weights;
                 weight=weights[i]*weights[j]*hu*hv
                 normal=_occ_cross(du,dv)
                 d=_occ3_sub(p,c);wa=weight*_occ_modulus(normal)
-                rn=weight*_dot3(d,normal);rm=wa*_occ_modulus(d)
+                rn=weight*_dot3(d,normal);rm=weight*_occ_dot_magnitude(d,normal)
                 for a in 1:3,b in 1:3
                     surface_term=wa*d[a]*d[b];volume_term=rn*d[a]*d[b]/5
                     centered_second[a,b]+=surface_term
@@ -167,7 +172,7 @@ function _occ_natural_integrals_converged(previous,current,fields)
             isfinite(x) && isfinite(y) || return false
             isfinite(ba) && isfinite(bb) || return false
             # Absolute quadrature contributions supply a component's own
-            # cancellation scale (for the p·n terms the |p||n| magnitude
+            # cancellation scale (for the p·n terms the Σ|p_k n_k| magnitude
             # their rounding follows, so an identically zero volume
             # integrand converges). A diameter power can overflow or swamp
             # the finite volume of a long, thin solid.
