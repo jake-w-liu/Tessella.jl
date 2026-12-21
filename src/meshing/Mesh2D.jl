@@ -1649,6 +1649,19 @@ function _encroaches(pa,pb,p)
     return diametral_sign(pa,pb,p)<0
 end
 
+# Diametral-disk index of the subsegments for `_encroached_by_point` (see
+# there); built per legacy refinement and kept by `_split_subsegment!`.
+mutable struct _DiskIndex
+    origin::NTuple{2,Float64}
+    inv::Float64
+    n::Int
+    cells::Vector{Vector{NTuple{2,Int32}}}
+    extra::Vector{NTuple{2,Int32}}
+end
+
+const _DISKIDX_GRID_MAX=128
+const _DISKIDX_CELL_MAXSPAN=64
+
 # encroaching vertex for subsegment (a,b), or 0 — the apex of the triangle on
 # each side suffices to detect any encroachment in a CDT.
 function _subseg_encroacher(T::Triangulation, a, b)
@@ -1674,7 +1687,8 @@ end
 # split subsegment (a,b) at its midpoint; update constraints and interior flags
 function _split_subsegment!(T::Triangulation, a::Int32, b::Int32, interior::Vector{Bool},pointids,
                             encpending::Union{Nothing,Vector{NTuple{2,Int32}}}=nothing,
-                            workspace=nothing,newt::Vector{Int32}=Int32[])
+                            workspace=nothing,newt::Vector{Int32}=Int32[],
+                            diskidx::Union{Nothing,_DiskIndex}=nothing)
     pa = _pt(T,a); pb = _pt(T,b)
     mx=_midpoint2(pa[1],pb[1]);my=_midpoint2(pa[2],pb[2])
     mp=(mx==0 ? 0.0 : mx,my==0 ? 0.0 : my)
@@ -1695,6 +1709,10 @@ function _split_subsegment!(T::Triangulation, a::Int32, b::Int32, interior::Vect
     end
     _segidx_delete!(T,key)
     _segidx_insert!(T,_skey(a,mid)); _segidx_insert!(T,_skey(mid,b))
+    if diskidx!==nothing
+        _diskidx_delete!(diskidx,T,key)
+        _diskidx_insert!(diskidx,T,_skey(a,mid)); _diskidx_insert!(diskidx,T,_skey(mid,b))
+    end
     # `_insert_point!(T,mid;constrained=true)`, keeping the cavity and the new
     # cells in hand for the interior update below.
     px,py=_pt(T,mid)
@@ -2001,6 +2019,7 @@ function refine!(T::Triangulation; min_angle_deg::Real=25.0, max_area::Real=Inf,
         _gmsh_surface_trace,circle_test,interior,skipped,onmodel,pointids,
         gmsh_algorithm,gmsh_extend_boundary,nsteps,return_vertex_numbers)
     encpending=gmsh_insertion ? nothing : _enc_candidates(T)
+    diskidx=gmsh_insertion ? nothing : _DiskIndex(T)
     workspace=(cavity=Int32[],incav=Set{Int32}(),
         boundary=Tuple{Int32,Int32,Int32}[],stack=Int32[],
         spoke=Dict{Int32,Tuple{Int32,Int32}}())
@@ -2011,7 +2030,7 @@ function refine!(T::Triangulation; min_angle_deg::Real=25.0, max_area::Real=Inf,
         enc = encpending===nothing ? nothing : _find_encroached!(T,encpending)
         if enc !== nothing
             _split_subsegment!(T, enc[1], enc[2], interior,pointids,
-                encpending,workspace,steiner_cells)
+                encpending,workspace,steiner_cells,diskidx)
             continue
         end
         # (2) pick a triangle that violates the angle/area/size criteria
@@ -2161,10 +2180,10 @@ function refine!(T::Triangulation; min_angle_deg::Real=25.0, max_area::Real=Inf,
             continue
         end
         # (3) if the circumcenter encroaches subsegments, split those instead
-        sp = _encroached_by_point(T, cc)
+        sp = _encroached_by_point(T, cc, diskidx)
         if sp !== nothing
             _split_subsegment!(T, sp[1], sp[2], interior,pointids,
-                encpending,workspace,steiner_cells)
+                encpending,workspace,steiner_cells,diskidx)
             continue
         end
         # (4) insert the circumcenter (constrained); skip if it falls outside the domain
@@ -2599,6 +2618,103 @@ function _encroached_by_point(T::Triangulation, p)
         _encroaches(_pt(T,a), _pt(T,b), p) && return (a, b)
     end
     return nothing
+end
+
+# ── Diametral-disk index of the subsegments ─────────────────────────────────
+# `_encroached_by_point` scanned every subsegment for every circumcenter,
+# about half of a refinement with 1,600 boundary segments. A point can only
+# encroach a subsegment whose diametral disk contains it, so each subsegment
+# is rasterized over the padded box of its disk; a query tests the subsegments
+# of its cell and of `extra` (disks spanning too many cells) and returns the
+# smallest encroached key — the first one `_sorted_segs` order would reach.
+# The clamped cell map is monotone, so a point outside the grid still meets
+# every disk that contains it in its boundary cell.
+function _DiskIndex(T::Triangulation)
+    lo_x=Inf;lo_y=Inf;hi_x=-Inf;hi_y=-Inf
+    @inbounds for i in 1:T.nreal
+        x=T.x[i];y=T.y[i]
+        x<lo_x&&(lo_x=x);x>hi_x&&(hi_x=x)
+        y<lo_y&&(lo_y=y);y>hi_y&&(hi_y=y)
+    end
+    keys=_sorted_segs(T)
+    span=max(hi_x-lo_x,hi_y-lo_y)
+    n=clamp(ceil(Int,sqrt(max(length(keys),1))),1,_DISKIDX_GRID_MAX)
+    inv=(isfinite(span) && span>0) ? n/span : 0.0
+    isfinite(inv) || (inv=0.0)
+    inv==0.0 && (n=1)
+    index=_DiskIndex((lo_x,lo_y),inv,n,[NTuple{2,Int32}[] for _ in 1:n*n],NTuple{2,Int32}[])
+    for key in keys
+        _diskidx_insert!(index,T,key)
+    end
+    return index
+end
+
+# Padded box of the diametral disk of (a,b): centre and radius carry a few
+# ulps of rounding, the padding many times that.
+@inline function _diskidx_box(T::Triangulation,a,b)
+    ax,ay=_pt(T,a);bx,by=_pt(T,b)
+    cx=ax/2+bx/2;cy=ay/2+by/2
+    r=hypot(bx-ax,by-ay)/2
+    pad=r*1e-12+16*(eps(max(abs(cx),abs(cy),r)))
+    return (cx-r-pad,cy-r-pad,cx+r+pad,cy+r+pad)
+end
+
+@inline function _diskidx_range(index::_DiskIndex,box)
+    n=index.n
+    i0=_segidx_c(box[1],index.origin[1],index.inv,n)
+    i1=_segidx_c(box[3],index.origin[1],index.inv,n)
+    j0=_segidx_c(box[2],index.origin[2],index.inv,n)
+    j1=_segidx_c(box[4],index.origin[2],index.inv,n)
+    return i0,i1,j0,j1
+end
+
+function _diskidx_insert!(index::_DiskIndex,T::Triangulation,key::NTuple{2,Int32})
+    box=_diskidx_box(T,key[1],key[2])
+    if index.inv==0.0 || !all(isfinite,box)
+        push!(index.extra,key);return
+    end
+    i0,i1,j0,j1=_diskidx_range(index,box)
+    if (i1-i0+1)*(j1-j0+1)>_DISKIDX_CELL_MAXSPAN
+        push!(index.extra,key);return
+    end
+    @inbounds for j in j0:j1, i in i0:i1
+        push!(index.cells[j*index.n+i+1],key)
+    end
+    return
+end
+
+function _diskidx_delete!(index::_DiskIndex,T::Triangulation,key::NTuple{2,Int32})
+    k=findfirst(==(key),index.extra)
+    if k!==nothing
+        deleteat!(index.extra,k);return
+    end
+    box=_diskidx_box(T,key[1],key[2])
+    i0,i1,j0,j1=_diskidx_range(index,box)
+    @inbounds for j in j0:j1, i in i0:i1
+        cell=index.cells[j*index.n+i+1]
+        k=findfirst(==(key),cell)
+        k===nothing || deleteat!(cell,k)
+    end
+    return
+end
+
+function _encroached_by_point(T::Triangulation, p, index::_DiskIndex)
+    (isfinite(p[1]) && isfinite(p[2])) || return nothing
+    best=nothing
+    if index.inv!=0.0
+        n=index.n
+        i=_segidx_c(p[1],index.origin[1],index.inv,n)
+        j=_segidx_c(p[2],index.origin[2],index.inv,n)
+        @inbounds for key in index.cells[j*n+i+1]
+            (best===nothing || key<best) || continue
+            _encroaches(_pt(T,key[1]),_pt(T,key[2]),p) && (best=key)
+        end
+    end
+    @inbounds for key in index.extra
+        (best===nothing || key<best) || continue
+        _encroaches(_pt(T,key[1]),_pt(T,key[2]),p) && (best=key)
+    end
+    return best
 end
 
 # insert Steiner point p (a coordinate) if it lands in an interior triangle.

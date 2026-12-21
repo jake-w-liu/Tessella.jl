@@ -354,7 +354,9 @@ end
 
 `meshGeneratorPeriodic` with Frontal-Delaunay (or Delaunay) on the OCC face
 `tag`; `nothing` when its boundary cannot be walked or recovered here (the
-caller then keeps its previous producer).
+caller then keeps its previous producer), and `:invalid` when the mesh fails
+`isMeshValid` (the caller then remeshes the face with MeshAdapt, as
+`meshGFace` does under Mesh.AlgorithmSwitchOnFailure).
 """
 function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_water,
                                        caller;algorithm=6,size_field=nothing,
@@ -613,9 +615,8 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
     product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,smoothing_chart,caller)
     # meshGFace's isMeshValid: Gmsh remeshes the face with MeshAdapt when some,
     # but not all, triangles face against the surface normal (a torus at a
-    # size above its tube); that path is not ported, so the previous producer
-    # keeps such a face.
-    _gmsh_periodic_mesh_valid(geometry,product.mesh,physical) || return nothing
+    # size above its tube, a cone with a small top radius).
+    _gmsh_periodic_mesh_valid(geometry,product.mesh,physical) || return :invalid
     # The record holds the parity of every reversal orientMeshGFace applies
     # after Mesh3D — the normal's flip and the Reverse constraint — for this
     # production of the face only.

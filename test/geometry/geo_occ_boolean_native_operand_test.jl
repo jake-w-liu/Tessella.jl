@@ -84,4 +84,23 @@ end
         @test mass(4) ≈ 0.0253726666666667 rtol=1e-12
     end
 end
+
+# An inline `Box(10) = {..};` in a tool group runs under the statement's
+# OpenCASCADE factory. It used to execute without the allocator state and
+# reported "Box only available with OpenCASCADE geometry kernel", so the
+# intersection had no tool and Volume 20 was never created. Gmsh 4.15.2:
+# volumes [20], 6 surfaces, 8 points, Mass Volume{20} = 0.421875.
+@testset "Inline Box definition in a Boolean tool group" begin
+    opened("""
+        SetFactory("OpenCASCADE");
+        Box(1) = {0,0,0, 1,1,1};
+        BooleanIntersection(20) = { Volume{1}; Delete; }{ Box(10) = {0,0,0, 0.75,0.75,0.75}; Delete; };
+        m[] = Mass Volume{20};
+        """) do
+        @test volumes()==[20]
+        @test length(A.model.get_entities(2))==6
+        @test length(A.model.get_entities(0))==8
+        @test A.parser.get_number("m") ≈ [0.421875] rtol=1e-12
+    end
+end
 end

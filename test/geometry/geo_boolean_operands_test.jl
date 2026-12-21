@@ -478,33 +478,61 @@ end
     end
 end
 
-# A declined edit names its reason and leaves the original model usable.
-@testset "declined mixed-dimensional fragments explain themselves" begin
+# Mixed fragments outside the orthogonal arrangement run through the BREP
+# kernel like any other OCC Boolean; Gmsh 4.15.2 applies every one of these
+# without an error. 300 points beyond the arrangement's 256-interval lattice
+# limit, a Field defined before the fragment, a second box that is not an
+# object, a cylinder and a sphere all leave the probe embedded in its volume
+# (entity counts from Gmsh). Without Delete on an operand the BREP kernel
+# does not yet build mixed fragments: the statement reports it, where Gmsh
+# keeps the object as Volume 1 beside a new Volume 2 holding the probe
+# (10/13/8/2), or embeds the probe in Volume 1 for kept tools (10/13/6/1).
+@testset "mixed-dimensional fragments outside the arrangement use the BREP kernel" begin
     box="""
         SetFactory("OpenCASCADE");
         Box(1)={0,0,0,1,1,1};
         """
     probe="Point(50)={0.5,0.5,0};Point(51)={0.5,0.5,1};Line(55)={50,51};\n"
-    cases=(
-        ("v()=BooleanFragments{Volume{1};}{Curve{55};Point{50,51};Delete;};",
-         probe,"both operands need the Delete flag"),
-        ("BooleanFragments{Volume{1};}{Curve{55};Point{50,51};}",
-         probe,"both operands need the Delete flag"),
-        ("BooleanFragments{Volume{1};Delete;}{Curve{55};Point{50,51};}",
-         "Point(50)={0.2,0.2,0};Point(51)={0.8,0.7,1};Line(55)={50,51};\n",
-         "both operands need the Delete flag"),
-        ("BooleanFragments{Volume{1};Delete;}{Point{101:400};Delete;}",
-         join(("Point($(100+i))={$(i/301),0.5,0.5};" for i in 1:300),"\n")*"\n",
-         "the limits are 256 per axis"),
-        ("Field[1]=MathEval;Field[1].F=\"0.3\";\n" *
-         "BooleanFragments{Volume{1};Delete;}{Curve{55};Point{50,51};Delete;}",
-         probe,"define mesh size Fields after the fragment"))
-    for (statement,setup,reason) in cases
+    counts(model)=[count(e->first(e)==d,Tessella.Model.model_entities(model)) for d in 0:3]
+    embedded(model,volume)=haskey(model.embeds,(3,volume)) && (1,55) in model.embeds[(3,volume)]
+    for statement in ("v()=BooleanFragments{Volume{1};}{Curve{55};Point{50,51};Delete;};",
+                      "BooleanFragments{Volume{1};}{Curve{55};Point{50,51};}")
+        ex=_execute_geo_source(box*probe*statement*"\n")
+        @test any(e->occursin("Could not apply boolean operator",e),ex.errors)
+        @test_broken counts(ex.model)==[10,13,8,2]
+        @test_broken embedded(ex.model,2)
+    end
+    ex=_execute_geo_source(box*"Point(50)={0.2,0.2,0};Point(51)={0.8,0.7,1};Line(55)={50,51};\n"*
+        "BooleanFragments{Volume{1};Delete;}{Curve{55};Point{50,51};}\n")
+    @test any(e->occursin("Could not apply boolean operator",e),ex.errors)
+    @test_broken embedded(ex.model,1)
+    for (setup,statement) in (
+            (probe*"Field[1]=MathEval;Field[1].F=\"0.3\";\n",
+             "BooleanFragments{Volume{1};Delete;}{Curve{55};Point{50,51};Delete;}"),)
         ex=_execute_geo_source(box*setup*statement*"\n";mesh_dim=3)
-        @test "Could not apply boolean operator" in ex.errors
-        @test any(e->occursin(reason,e),ex.errors)
-        # The failed edit leaves the original box usable for meshing.
-        @test length(ex.model.volumes)==1
+        @test isempty(ex.errors)
+        @test counts(ex.model)==[10,13,6,1]
+        @test (1,55) in ex.model.embeds[(3,1)]
         @test validate(ex.mesh).ok && size(ex.mesh.tets,2)>0
+    end
+    points=join(("Point($(100+i))={$(i/301),0.5,0.5};" for i in 1:300),"\n")*"\n"
+    ex=_execute_geo_source(box*points*
+        "BooleanFragments{Volume{1};Delete;}{Point{101:400};Delete;}\n";mesh_dim=3)
+    @test isempty(ex.errors)
+    @test counts(ex.model)==[308,12,6,1]
+    @test count(e->first(e)==0,ex.model.embeds[(3,1)])==300
+    @test validate(ex.mesh).ok && size(ex.mesh.tets,2)>0
+    for (setup,objects,counted) in (
+            ("Box(1)={0,0,0,1,1,1};\nBox(2)={3,0,0,1,1,1};\nPoint(50)={0.5,0.5,0.5};\n",
+             "Volume{1}",[17,24,12,2]),
+            ("Cylinder(1)={0,0,0,0,0,1,0.5};\nPoint(50)={0,0,0.5};\n",
+             "Volume{1}",[3,3,3,1]),
+            ("Box(1)={0,0,0,1,1,1};\nSphere(2)={3,0,0,0.5};\nPoint(50)={0.5,0.5,0.5};\n",
+             "Volume{1,2}",[11,15,7,2]))
+        ex=_execute_geo_source("SetFactory(\"OpenCASCADE\");\n"*setup*
+            "BooleanFragments{$objects;Delete;}{Point{50};Delete;}\n")
+        @test isempty(ex.errors)
+        @test counts(ex.model)==counted
+        @test (0,50) in ex.model.embeds[(3,1)]
     end
 end

@@ -1982,7 +1982,7 @@ function _p2_element_conn(conn, rows::Int, what::AbstractString,
     return T
 end
 
-function _p2_element_check(coords::Matrix{Float64}, conn::Matrix{Int32},
+function _p2_element_check(coords::AbstractMatrix{Float64}, conn::Matrix{Int32},
                            what::AbstractString, caller::AbstractString)
     nn = size(coords, 2)
     @inbounds for t in axes(conn, 2), k in axes(conn, 1)
@@ -2293,11 +2293,10 @@ end
 # degree-4 Gram bound), type 10 (Quad9, degree-(6,6) Gram bound), type 11
 # (Tet10, degree-3 determinant bound), type 12 (Hex27, degree-(5,5,5)
 # determinant bound) and type 13 (Prism18, product triangle-degree-4 ×
-# line-degree-5 determinant bound).  Type 14 (Pyr14) carries only the
-# throw-based interval/Bernstein sign certificate of HighOrderPyramid.jl —
-# no boolean bound here, and its collapsed apex is a degenerate sample
-# point — so pyramid blocks stay unoptimized, and every node referenced
-# by an uncertified block is excluded as a candidate.
+# line-degree-5 determinant bound).  Type 14 (Pyr14) is admitted by
+# HighOrderPyramid.jl, which wraps its throw-based interval/Bernstein sign
+# certificate as the gate (an inconclusive bound freezes the element).
+# Every node referenced by an uncertified block is excluded as a candidate.
 #
 # A node moves only when it is strictly interior to ONE certified family:
 #   * a mid-edge node whose supporting primary edge touches no boundary
@@ -2317,9 +2316,11 @@ end
 # scaled Jacobian measure sampled at the family's interpolation points —
 # det(J)/(|c1|·|c2|·|c3|) for volume families, |c1×c2|/(|c1|·|c2|) for
 # surface families (the unsigned scaled-Jacobian analogue of the 2-D map,
-# since a Gram bound cannot rank element orientation).  Elements failing
-# the certificate on entry are frozen: the pass improves certified-valid
-# meshes and never repairs (or further degrades) folded ones.
+# since a Gram bound cannot rank element orientation).  No accepted move
+# leaves an incident element uncertified, so the pass never folds an
+# element; one that enters folded is repaired when a single move certifies
+# every element around the node (a fan whose interior mid was pushed 0.12
+# off its edge goes from -0.089 to +0.19), as upstream untangles.
 
 # Interpolation-point sample sets per family.  The ten type-11 points are
 # the corners and edge midpoints of the reference tet; the surface
@@ -2379,8 +2380,9 @@ const _P2OPT_FAMILIES = (
      samples=_P2OPT_PRI18_SAMPLES, volume=true))
 
 # The certified relocation families by gmsh type; `nothing` for every other
-# block type (Pyr14, linear cells, points), whose nodes are only tracked as
-# exclusions.
+# block type (linear cells, points), whose nodes are only tracked as
+# exclusions. HighOrderPyramid.jl adds Pyr14 (type 14) through methods on
+# the concrete integer types.
 function _p2opt_family(msh::Integer)
     for fam in _P2OPT_FAMILIES
         fam.msh == msh && return fam
@@ -2444,6 +2446,14 @@ end
 @inline _p2opt_certify(::Val{13}, coords, conn, t) =
     _p2pri_bernstein_bound(coords, conn, t)[1]
 _p2opt_certify(::Val, coords, conn, t) = false
+
+# Every element of the incident list `inc` certified.
+function _p2opt_certified(coords, fams, conns, inc)
+    @inbounds for (b, t) in inc
+        _p2opt_certify(fams[b].kind, coords, conns[b], t) || return false
+    end
+    return true
+end
 
 # Scaled Jacobian measure of the isoparametric map at reference point
 # (r,s,u): detJ/(|c1|·|c2|·|c3|) for volume families, |c1×c2|/(|c1|·|c2|)
@@ -2565,12 +2575,42 @@ end
     return nothing
 end
 
+# Unit normal of the surface an interior node of a surface family lies on —
+# the Newell normal of its elements' primary corners — or `nothing` for
+# nodes free in space, and `false` when the surface has no normal.
+function _p2opt_support_normal(coords, fams, conns, inc_v, v, interiors)
+    v in interiors || return nothing
+    nx = ny = nz = 0.0
+    for (b, t) in inc_v
+        fam = fams[b]
+        fam.volume && return nothing
+        conn = conns[b]
+        o = conn[1, t]
+        @inbounds for k in 1:fam.primary
+            p = conn[k, t]; q = conn[k == fam.primary ? 1 : k + 1, t]
+            px = coords[1,p]-coords[1,o]; py = coords[2,p]-coords[2,o]; pz = coords[3,p]-coords[3,o]
+            qx = coords[1,q]-coords[1,o]; qy = coords[2,q]-coords[2,o]; qz = coords[3,q]-coords[3,o]
+            nx += (py - qy) * (pz + qz)
+            ny += (pz - qz) * (px + qx)
+            nz += (px - qx) * (py + qy)
+        end
+    end
+    length_n = hypot(nx, ny, nz)
+    (isfinite(length_n) && length_n > 0) || return false
+    return (nx/length_n, ny/length_n, nz/length_n)
+end
+
 # One bounded descent for node `v` with incident list `inc_v` and initial
 # step `h`.  Mutates `coords` in place; returns `(moved, evals)` where
 # `evals` counts incident-minimum scaled-Jacobian evaluations performed.
+# `normal` confines the steps to the plane orthogonal to it: a surface
+# family's interior node (the Quad9 centre) is a surface support, and the
+# measure rises when it leaves the surface, so unconfined steps drifted a
+# planar Quad9 centre 0.028 off its plane.
 function _p2_opt_relocate!(coords, fams, conns, inc_v, v::Integer,
                            h::Float64, hmin::Float64,
-                           itermax::Int, tolerance::Float64)
+                           itermax::Int, tolerance::Float64,
+                           normal::Union{Nothing,NTuple{3,Float64}}=nothing)
     f_old = _p2opt_node_jac(coords, fams, conns, inc_v)
     moved = false
     evals = 1
@@ -2593,6 +2633,10 @@ function _p2_opt_relocate!(coords, fams, conns, inc_v, v::Integer,
             coords[3,v] = oz
         end
         evals += 3
+        if normal !== nothing
+            along = gx*normal[1] + gy*normal[2] + gz*normal[3]
+            gx -= along*normal[1]; gy -= along*normal[2]; gz -= along*normal[3]
+        end
         gn = hypot(gx, gy, gz)
         if gn > 0 && isfinite(gn)
             inv = h / gn
@@ -2601,15 +2645,13 @@ function _p2_opt_relocate!(coords, fams, conns, inc_v, v::Integer,
                 @inbounds begin
                     coords[1,v] = cx; coords[2,v] = cy; coords[3,v] = cz
                 end
-                certified = true
-                @inbounds for (b, t) in inc_v
-                    _p2opt_certify(fams[b].kind, coords, conns[b], t) ||
-                        (certified = false; break)
-                end
-                f_new = certified ?
-                    _p2opt_node_jac(coords, fams, conns, inc_v) : -Inf
+                # The sampled measure decides first; only an improving step
+                # pays for the exact certificates. The accepted steps are
+                # those of certifying first: both tests must pass.
+                f_new = _p2opt_node_jac(coords, fams, conns, inc_v)
                 evals += 1
-                if f_new > f_old + tolerance
+                if f_new > f_old + tolerance &&
+                        _p2opt_certified(coords, fams, conns, inc_v)
                     f_old = f_new
                     moved = true
                 else
@@ -2746,15 +2788,10 @@ function _p2_opt_slide!(coords, fams, conns, inc_v, v::Integer,
                 if p !== nothing
                     ox = coords[1,v]; oy = coords[2,v]; oz = coords[3,v]
                     coords[1,v] = p[1]; coords[2,v] = p[2]; coords[3,v] = p[3]
-                    certified = true
-                    for (b, t) in inc_v
-                        _p2opt_certify(fams[b].kind, coords, conns[b], t) ||
-                            (certified = false; break)
-                    end
-                    f_new = certified ?
-                        _p2opt_node_jac(coords, fams, conns, inc_v) : -Inf
+                    f_new = _p2opt_node_jac(coords, fams, conns, inc_v)
                     evals += 1
-                    if f_new > f_old + tolerance
+                    if f_new > f_old + tolerance &&
+                            _p2opt_certified(coords, fams, conns, inc_v)
                         f_old = f_new
                         copyto!(u, cand)
                         moved = true
@@ -2778,7 +2815,7 @@ end
         -> (moved, min_before, min_after, sweeps, evals)
 
 Bounded relocation pass for the interior high-order nodes of the certified
-quadratic families (gmsh types 9, 10, 11, 12, 13) — the
+quadratic families (gmsh types 9, 10, 11, 12, 13 and 14) — the
 `Mesh.HighOrderOptimize=1` engine.  `coords` is the shared `3 × nnodes`
 Float64 matrix updated in place; `blocks` is an iterable of
 `(msh_type, connectivity)` pairs covering the blocks that share `coords`
@@ -2816,18 +2853,20 @@ of its incident elements — `det J/(|c1|·|c2|·|c3|)` for volume families,
 interpolation points.  A candidate position is kept only when the exact
 Bernstein certificate stays positive on every touched element *and* the
 sampled minimum strictly improves; otherwise the node is restored
-bit-for-bit.  Elements entering the pass without a positive certificate
-can never accept a candidate, so the pass neither creates nor repairs
-inverted elements.  `itermax` bounds the per-node descent steps, `passes`
+bit-for-bit.  The pass therefore never creates an inverted element; an
+element entering it without a positive certificate is repaired when one
+move certifies all elements around the node.  `itermax` bounds the per-node descent steps, `passes`
 bounds global sweeps (a sweep without any accepted move stops early),
 `fraction` sets the initial step as a fraction of the supporting length,
 `hmin_fraction` stops the descent below that fraction, and `tolerance` is
 the strict improvement threshold.  `threshold_min`/`threshold_max` bound
 the optimization band: a node is only a candidate when its incident
-minimum lies inside `[threshold_min, threshold_max)` — mirroring upstream
-`Mesh.HighOrderThresholdMin/Max`.  Returns the number of moved nodes, the
-global sampled minimum before/after over all certified blocks, the number
-of sweeps performed, and the count of candidate evaluations.
+minimum lies inside `[threshold_min, threshold_max)`.  (Upstream Gmsh's
+`Mesh.HighOrderThresholdMin/Max` select the opposite set: elements whose
+scaled Jacobian falls outside the band.)  Returns the number of accepted
+node relocations summed over the sweeps (a node moved in two sweeps counts
+twice), the global sampled minimum before/after over all certified blocks,
+the number of sweeps performed, and the count of candidate evaluations.
 """
 function optimize_p2_interior!(coords::AbstractMatrix{Float64},
                                blocks,
@@ -3054,9 +3093,12 @@ function optimize_p2_interior!(coords::AbstractMatrix{Float64},
                     elen = _p2opt_incident_diameter(coords, fams, conns, inc_v)
                 end
                 (isfinite(elen) && elen > 0) || continue
+                normal = _p2opt_support_normal(coords, fams, conns, inc_v, mid,
+                                               interiors)
+                normal === false && continue
                 node_moved, node_evals = _p2_opt_relocate!(
                     coords, fams, conns, inc_v, mid,
-                    frac*elen, hfrac*elen, iters, tol)
+                    frac*elen, hfrac*elen, iters, tol, normal)
             else
                 # Parameter-space step scale: the entity's parameter range
                 # (the widest coordinate bound) plays the role `elen` plays

@@ -309,7 +309,10 @@ function _validate_plane(points,normal,caller)
             maximum_node=index
         end
     end
-    tolerance=8192eps(Float64)*max(scale,1.0)
+    # The coordinates themselves are rounded by up to half an ulp of their
+    # magnitude, which far from the origin exceeds the span-relative bound.
+    magnitude=maximum(point->max(abs(point[1]),abs(point[2]),abs(point[3])),points)
+    tolerance=8192eps(Float64)*max(scale,1.0)+64eps(magnitude)
     maximum_distance<=tolerance || throw(ArgumentError(
         "$caller: node $maximum_node is outside plane_normal's plane "*
         "(distance $maximum_distance exceeds $tolerance)"))
@@ -563,7 +566,11 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
         (scale_over!==nothing && off>scale_prev) || return off
         return scale_prev+(off-scale_prev)*get(scale_over,v,1.0)
     end
-    nfan=_bounded_int(fan_elements,caller,"fan_elements";minimum=2)
+    # Only plain `fans` take their wedge count from `fan_elements`; the field
+    # path's per-point sizes come in through `vertex_fans`, where Gmsh's
+    # Mesh.BoundaryLayerFanElements may be 0 or 1. The two-wedge minimum is
+    # checked where a plain fan uses it.
+    nfan=_bounded_int(fan_elements,caller,"fan_elements";minimum=0)
     normal=_plane_unit_normal(plane_normal,caller)
     cell_limit=_bounded_int(max_cells,caller,"max_cells")
     nv=nnodes(curve)
@@ -813,12 +820,19 @@ function _bl_2d_offsets(curve::Mesh, offsets::AbstractVector{<:Real};
         elseif haskey(vfans,v)
             # Upstream `treat2Connections` always sweeps the short arc —
             # the AMIN→AMAX wrap normalizes the sector below π — and the
-            # wedge count follows `round(frac·fanSize)` with `frac=|θ|/π`.
-            fanw[i]=max(1, floor(Int, abs(θ)/π*vfans[v]+0.5)+1)
+            # wedge count follows `round(frac·fanSize)`. `frac` is taken
+            # from the two atan2 angles as upstream forms it: a right-angle
+            # corner at the default size 5 puts frac·5 on the 2.5 rounding
+            # tie, where |θ| from one atan(cross,dot) rounded the other way.
+            α1=_gm_atan2(nin[2],nin[1]); α2=_gm_atan2(nout[2],nout[1])
+            amax=max(α1,α2); amin=min(α1,α2)
+            amax-amin>=π && ((amin,amax)=(amax,amin+2π))
+            fanw[i]=max(1, floor(Int, abs(amax-amin)/π*vfans[v]+0.5)+1)
             fansweep[i]=θ
         else
             θ>0 || throw(ArgumentError(
                 "$caller: fan vertex $v does not have a positive CCW sector"))
+            nfan>=2 || throw(ArgumentError("$caller: fan_elements must be ≥ 2"))
             fanw[i]=nfan
             fansweep[i]=θ
         end
@@ -1533,12 +1547,19 @@ function _wall_components(surface::Mesh, caller)
 end
 
 # Signed enclosed volume by the divergence theorem over triangles as wound.
+# Enclosed volume of a closed triangle surface by the divergence theorem. The
+# sum is taken about a point of the surface: about the origin every term grows
+# with |x|³ and cancels, which at an offset of 300 already broke the 1e-9
+# volume identities and at 1e6 lost the winding sign itself.
 function _div_volume(coords, faces)
     total=0.0
+    isempty(faces) && return total
+    o=first(first(faces))
+    ox,oy,oz=coords[1,o],coords[2,o],coords[3,o]
     @inbounds for (i,j,k) in faces
-        ax,ay,az=coords[1,i],coords[2,i],coords[3,i]
-        bx,by,bz=coords[1,j],coords[2,j],coords[3,j]
-        cx,cy,cz=coords[1,k],coords[2,k],coords[3,k]
+        ax,ay,az=coords[1,i]-ox,coords[2,i]-oy,coords[3,i]-oz
+        bx,by,bz=coords[1,j]-ox,coords[2,j]-oy,coords[3,j]-oz
+        cx,cy,cz=coords[1,k]-ox,coords[2,k]-oy,coords[3,k]-oz
         total += (ax*(by*cz-bz*cy)+ay*(bz*cx-bx*cz)+az*(bx*cy-by*cx))/6.0
     end
     return total
@@ -1556,8 +1577,9 @@ end
 function _prism_volume6(coords, v::NTuple{6,Int})
     pts=NTuple{3,Float64}[(coords[1,v[i]],coords[2,v[i]],coords[3,v[i]]) for i in 1:6]
     cen=(sum(p[1] for p in pts)/6.0,sum(p[2] for p in pts)/6.0,sum(p[3] for p in pts)/6.0)
+    o=pts[1]   # divergence terms about a vertex, not the origin (see _div_volume)
     vol_face(a,b,c)=begin
-        s=_dot3(a,_cross3(b,c))/6.0
+        s=_dot3(a.-o,_cross3(b.-o,c.-o))/6.0
         # Tessella's orient3 is negative on the right-hand side of (a,b,c), so an
         # outward-facing winding (centroid on the opposite side) reads positive.
         orient3(a,b,c,cen)>0 ? s : -s
@@ -1575,6 +1597,37 @@ function _prism_volume6(coords, v::NTuple{6,Int})
     return total
 end
 
+# Volume of a prism wedge oriented by its node order, as Gmsh's MPrism reads
+# it: positive when the bottom triangle (1,2,3) winds toward the top (4,5,6).
+# Offsets from the first node keep the divergence sum translation-robust.
+function _prism_signed_volume(coords, v)
+    o=(coords[1,v[1]],coords[2,v[1]],coords[3,v[1]])
+    q(i)=(coords[1,v[i]]-o[1],coords[2,v[i]]-o[2],coords[3,v[i]]-o[3])
+    f(a,b,c)=_dot3(q(a),_cross3(q(b),q(c)))
+    total=f(1,3,2)+f(4,5,6)
+    for (i,j) in ((1,2),(2,3),(3,1))
+        total+=v[i]<v[j] ? f(i,j,j+3)+f(i,j+3,i+3) : f(i,j,i+3)+f(j,j+3,i+3)
+    end
+    return total/6
+end
+
+# Put every prism in right-handed node order. A layer grown against its wall's
+# winding (every solid wall wound outward) reverses the stored order, and the
+# centroid-oriented volume certificates cannot tell; tetrahedra are already
+# oriented where they are emitted.
+function _orient_prisms!(coords, prisms::AbstractMatrix{Int32}, caller)
+    @inbounds for p in axes(prisms,2)
+        v=ntuple(i->Int(prisms[i,p]),6)
+        volume=_prism_signed_volume(coords,v)
+        if volume<0
+            prisms[2,p],prisms[3,p]=prisms[3,p],prisms[2,p]
+            prisms[5,p],prisms[6,p]=prisms[6,p],prisms[5,p]
+        end
+        volume!=0 || throw(ErrorException("$caller: prism $p has no orientation"))
+    end
+    return prisms
+end
+
 _norm_key(x,y,z)=((x==0 ? 0.0 : x),(y==0 ? 0.0 : y),(z==0 ? 0.0 : z))
 
 # Ray-parity point-in-closed-surface test along one fixed direction.
@@ -1588,7 +1641,11 @@ function _ray_inside(p, dir, coords, faces)
         e2=(pc[1]-pa[1],pc[2]-pa[2],pc[3]-pa[3])
         pv=_cross3(dir,e2)
         det=_dot3(e1,pv)
-        abs(det)>1e-14 || continue
+        # Thresholds relative to the facet: det scales with its two edges and
+        # t (a distance along the unit ray) with their length. Absolute 1e-14
+        # and 1e-10 skipped every facet of a wall 1e-7 across.
+        edge=max(hypot(e1...),hypot(e2...))
+        abs(det)>1e-14*edge*edge || continue
         inv=1.0/det
         s=(p[1]-pa[1],p[2]-pa[2],p[3]-pa[3])
         u=_dot3(s,pv)*inv
@@ -1597,7 +1654,7 @@ function _ray_inside(p, dir, coords, faces)
         v=_dot3(dir,q)*inv
         (v<-1e-12 || u+v>1+1e-12) && continue
         t=_dot3(e2,q)*inv
-        t>1e-10 && (crossings+=1)
+        t>1e-10*edge && (crossings+=1)
     end
     return isodd(crossings)
 end
@@ -1884,6 +1941,7 @@ function mesh_boundary_layer_filled(surface::Mesh; hwall::Real, ratio::Real,
         "(reduce hwall/nlayers or coarsen the wall). Attempts: "*join(errors," | ")))
 
     all_coords,tets=result
+    _orient_prisms!(all_coords,prisms,caller)
     blocks=[ElementBlock(6,prisms),ElementBlock(4,tets)]
     mesh=MixedMesh(all_coords,blocks)
     diag=validate(mesh)
@@ -2435,8 +2493,9 @@ end
 function _fan_prism_volume(coords, v::NTuple{6,<:Integer})
     pts=NTuple{3,Float64}[(coords[1,v[i]],coords[2,v[i]],coords[3,v[i]]) for i in 1:6]
     cen=(sum(p[1] for p in pts)/6.0,sum(p[2] for p in pts)/6.0,sum(p[3] for p in pts)/6.0)
+    o=pts[1]   # divergence terms about a vertex, not the origin (see _div_volume)
     function vf(a,b,c)
-        s=_dot3(a,_cross3(b,c))/6.0
+        s=_dot3(a.-o,_cross3(b.-o,c.-o))/6.0
         return orient3(a,b,c,cen)>0 ? s : -s
     end
     total=vf(pts[1],pts[2],pts[3])+vf(pts[4],pts[5],pts[6])
@@ -3197,6 +3256,7 @@ function mesh_boundary_layer_fan(surface::Mesh; regions, hwall::Real,
         "(reduce hwall/nlayers or coarsen the wall). Attempts: "*join(errors," | ")))
 
     all_coords,all_tets=result
+    _orient_prisms!(all_coords,prisms,caller)
     blocks=ElementBlock[]
     npr>0 && push!(blocks,ElementBlock(6,prisms))
     push!(blocks,ElementBlock(4,all_tets))
@@ -3335,6 +3395,10 @@ function _fan_assemble_certify(remap,newpts,total,fm,points,prisms,pw,stets,tw,
         apex[_sort3i(a,b,d)]=c; apex[_sort3i(a,b,c)]=d
     end
     cap_signed=zeros(Float64,nc)
+    # Divergence terms about one cap node: every cap is closed, so any common
+    # point gives its volume, and one near the caps keeps the terms small.
+    r=isempty(cap_faces) ? 1 : Int(first(first(cap_faces)))
+    ref=(all_coords[1,r],all_coords[2,r],all_coords[3,r])
     @inbounds for (i,f) in enumerate(cap_faces)
         skey=_sort3i(f[1],f[2],f[3])
         ap=get(apex,skey,Int32(0))
@@ -3344,7 +3408,7 @@ function _fan_assemble_certify(remap,newpts,total,fm,points,prisms,pw,stets,tw,
         pb=(all_coords[1,f[2]],all_coords[2,f[2]],all_coords[3,f[2]])
         pc2=(all_coords[1,f[3]],all_coords[2,f[3]],all_coords[3,f[3]])
         pd=(all_coords[1,ap],all_coords[2,ap],all_coords[3,ap])
-        q=_dot3(pa,_cross3(pb,pc2))/6.0
+        q=_dot3(pa.-ref,_cross3(pb.-ref,pc2.-ref))/6.0
         cap_signed[Int(cap_walls[i])]+= orient3(pa,pb,pc2,pd)>0 ? q : -q
     end
     @inbounds for c in 1:nc

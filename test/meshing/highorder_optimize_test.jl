@@ -6,8 +6,9 @@
 # Acceptance   : every relocation keeps the exact cubic-Bernstein positivity
 #                certificate on each incident element AND strictly improves
 #                the minimum scaled Jacobian sampled at the ten type-11
-#                interpolation points; a folded element can never accept a
-#                candidate (the pass neither creates nor repairs inversions).
+#                interpolation points; no move leaves an element folded, and
+#                a folded one is repaired only by a move that certifies all
+#                elements around the node.
 # Independence : quality is re-checked by an INDEPENDENT loop-form detJ
 #                sampler on the degree-6 barycentric lattice (distinct from
 #                the engine's 10-point scaled-Jacobian samples).
@@ -174,6 +175,22 @@ end
         @test bad_mid in boundary_mids
     end
 
+    @testset "coordinate views relocate like matrices" begin
+        # The engine accepts any AbstractMatrix{Float64}; a view used to stop
+        # at a Matrix-only element check with a MethodError.
+        coords, tet10, _, _, _ =
+            _opt_fan10(moves=Dict((1,5)=>(_OPT_SHIFT,-_OPT_SHIFT,0.0)))
+        dense = copy(coords)
+        padded = hcat(copy(coords), zeros(3,2))
+        shared = view(padded, :, 1:size(coords,2))
+        a = optimize_p2_tet_interior!(dense, tet10, trues(size(coords,2));
+                                      itermax=60, passes=10)
+        b = optimize_p2_tet_interior!(shared, tet10, trues(size(coords,2));
+                                      itermax=60, passes=10)
+        @test a == b && a[1] >= 1
+        @test shared == dense
+    end
+
     @testset "corners never move" begin
         coords, tet10, _, _, _ =
             _opt_fan10(moves=Dict((1,5)=>(_OPT_SHIFT,-_OPT_SHIFT,0.0)))
@@ -224,6 +241,16 @@ end
         @test p2_min_jacobian(p) < 0               # unchanged certificate
     end
 
+    @testset "a move that certifies every incident element repairs a fold" begin
+        coords, tet10, _, _, _ =
+            _opt_fan10(moves=Dict((1,5)=>(0.12/sqrt(2),-0.12/sqrt(2),0.0)))
+        p = P2Mesh(coords, tet10; require_positive_tets=false)
+        @test p2_min_jacobian(p) < 0
+        moved = optimize_p2_tet_interior!(p.coords, p.tet10, trues(nnodes(p));
+                                          itermax=60, passes=10)
+        @test moved[1] >= 1 && p2_min_jacobian(p) > 0
+    end
+
     @testset "already-good straight mesh is a no-op" begin
         coords, tet10, _, interior_mids, _ = _opt_fan10()
         p = P2Mesh(coords, tet10; require_positive_tets=false)
@@ -232,6 +259,20 @@ end
                                           itermax=60, passes=10)
         @test moved[1] == 0
         @test p.coords == before
+    end
+
+    # Every step on a straight mesh lowers the sampled measure, so no exact
+    # certificate is needed: they cost tens of kilobytes of BigInt each and
+    # once ran first on every step (7.1 MiB for this fan; a 657-tet sphere
+    # at Mesh.HighOrderOptimize=1 grew past 16 GB before the change).
+    @testset "a straight mesh pays for no exact certificate" begin
+        straight_pass() = begin
+            coords, tet10, _, _, _ = _opt_fan10()
+            optimize_p2_tet_interior!(coords, tet10, trues(size(coords, 2));
+                                      itermax=60, passes=10)
+        end
+        @test straight_pass()[1] == 0
+        @test (@allocated straight_pass()) < 2^20
     end
 
     @testset "itermax=0 bounds the pass to zero work" begin
@@ -685,6 +726,9 @@ end
         @test _opt_oracle_min_scaled(coords, q9, Val(9)) > min0
         # center moved toward the square centroid; all other nodes bitwise
         @test norm(coords[:,center] .- target) < norm(warped .- target)
+        # The centre is a surface support: steps stay in the quad's plane
+        # (unconfined, the measure pulled it to z=0.028).
+        @test coords[3,center] == 0.0
         for v in axes(coords,2)
             v == center && continue
             @test coords[:,v] == before[:,v]
@@ -894,6 +938,7 @@ end
                 p,_,_,_ = api.mesh.get_node(UInt64(v))
                 if v == center
                     @test norm(p .- target) < norm(warped .- target)
+                    @test p[3] == 0.0
                 else
                     @test p == coords[:,v]
                 end

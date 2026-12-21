@@ -222,4 +222,20 @@ end
     # Determinism is preserved: the unpermuted run and its clone agree.
     @test O.ordered_perfect_matching(26,Tuple(edges)).selected==result.selected
 end
+# The seeded scan descends a long alternating chain between two odd triangles
+# (each a half-integral cycle of the relaxation). It used native recursion,
+# one level per pair, and a 40,006-vertex chain ended in StackOverflowError.
+@testset "seeded descent along a long alternating chain" begin
+    for k in (2_000, 20_000)
+        a1,a2,a3=2k+1,2k+2,2k+3;b1,b2,b3=2k+4,2k+5,2k+6
+        edges=Tuple{Int,Int,Int64}[(a1,1,1),(b1,2k,1)]
+        append!(edges,[(i,i+1,1) for i in 1:2k-1])
+        append!(edges,[(a1,a2,1),(a2,a3,1),(a1,a3,1),(b1,b2,1),(b2,b3,1),(b1,b3,1)])
+        result=O.ordered_perfect_matching(2k+6,edges)
+        @test result!==nothing
+        mate=result.mate
+        @test all(v->mate[v]!=0 && mate[mate[v]]==v,1:2k+6)
+        @test length(result.selected)==k+3
+    end
+end
 end

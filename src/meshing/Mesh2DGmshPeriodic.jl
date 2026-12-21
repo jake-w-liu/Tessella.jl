@@ -148,10 +148,46 @@ function _gmsh_periodic_initial_bds(u::Vector{Float64},v::Vector{Float64},
         end
     end
     _gmsh_bds_cleanup!(m)
+    _gmsh_bds_swap_flat_faces!(m)
     for ip in 1:4
         m.pdeleted[n+ip]=true
     end
     return m
+end
+
+# The DocRecord points carry a perturbation of 1e-9 times the chart diagonal
+# while the BDS points keep their exact parameters. On a small cylinder
+# (radius 5e-5) that perturbation is large next to the seam spacing, and the
+# perturbed Delaunay triangulation joins three consecutive seam points: a
+# face of exactly zero area in the parameter plane, which the insertion
+# kernel's orientation invariant refuses ("real triangle 1 not CCW"). Gmsh
+# keeps such a face until a cavity removes it. Each one is swapped here
+# across its long edge, the edge whose opposite point lies between its ends,
+# when the swap gives two strictly convex halves. Collinear seam runs make
+# fans of such faces whose long edges border one another, so the sweep
+# repeats while a swap succeeds.
+function _gmsh_bds_swap_flat_faces!(m::_GmshBDS)
+    swapped=false
+    for _ in 1:length(m.triangles)
+        changed=false
+        for f in copy(m.triangles)
+            m.face_deleted[f] && continue
+            a,b,c=_gmsh_bds_nodes(m,f)
+            pa=(m.u[a],m.v[a]);pb=(m.u[b],m.v[b]);pc=(m.u[c],m.v[c])
+            Predicates.orient2(pa,pb,pc)==0 || continue
+            for (p,q,r) in ((a,b,c),(b,c,a),(c,a,b))
+                _strictly_between((m.u[p],m.v[p]),(m.u[q],m.v[q]),(m.u[r],m.v[r])) || continue
+                e=_gmsh_bds_find_edge(m,p,q)
+                e!=0 && m.edge_deg[e]!=1 && _gmsh_bds_swap!(m,e,false;recover=true) &&
+                    (changed=true)
+                break
+            end
+        end
+        changed || break
+        swapped=true
+        _gmsh_bds_cleanup!(m)
+    end
+    return swapped
 end
 
 # `pointInsideParametricDomain(true_boundary, p, FAR)`: odd crossings of the

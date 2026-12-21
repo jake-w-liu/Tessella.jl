@@ -624,6 +624,50 @@ end
     @test ntriangles_live(T)>100
 end
 
+@testset "Mesh2D diametral-disk index answers like the full encroachment scan" begin
+    # Refinement queries the smallest encroached subsegment through a grid of
+    # diametral-disk boxes kept up to date by `_split_subsegment!`; a full scan
+    # of the sorted constraints is the oracle at every step and for probes in
+    # and around the domain (including points outside the grid).
+    using Tessella.Mesh2D: constrained_delaunay, classify_interior, _DiskIndex
+    using Tessella.Mesh2D: _find_bad, _find_encroached, _split_subsegment!
+    using Tessella.Mesh2D: _circumcenter2, _encroached_by_point, _insert_steiner!
+    xs=[0.0,3.0,3.0,0.0,1.0,1.4,1.4,1.0];ys=[0.0,0.0,2.0,2.0,0.5,0.5,1.2,1.2]
+    T=constrained_delaunay(xs,ys,[(1,2),(2,3),(3,4),(4,1),(5,8),(8,7),(7,6),(6,5)])
+    interior=Vector{Bool}(collect(classify_interior(T)))
+    pointids=Dict{NTuple{2,Float64},Int32}((T.x[i],T.y[i])=>Int32(i) for i in 1:T.nreal)
+    index=_DiskIndex(T)
+    r=_RNG(0x9E3779B97F4A7C15)
+    B=1/(2*sind(25.0));area=0.01
+    T.bad_scan_from=Int32(1)
+    steps=0;agree=true
+    while steps<3000
+        steps+=1
+        for _ in 1:4
+            probe=(4.0*_nf(r)-0.5,3.0*_nf(r)-0.5)
+            agree&=_encroached_by_point(T,probe)==_encroached_by_point(T,probe,index)
+        end
+        enc=_find_encroached(T)
+        if enc!==nothing
+            _split_subsegment!(T,enc[1],enc[2],interior,pointids,nothing,nothing,Int32[],index)
+            continue
+        end
+        bad=_find_bad(T,interior,B,area,nothing,nothing,nothing)
+        bad==0 && break
+        a,b,c=(Tessella.Mesh2D._pt(T,Tessella.Mesh2D._vert(T,bad,k)) for k in 1:3)
+        cc=_circumcenter2(a,b,c)
+        sp=_encroached_by_point(T,cc)
+        agree&=sp==_encroached_by_point(T,cc,index)
+        if sp!==nothing
+            _split_subsegment!(T,sp[1],sp[2],interior,pointids,nothing,nothing,Int32[],index)
+            continue
+        end
+        _insert_steiner!(T,cc,interior,pointids;fallback=((a[1]+b[1]+c[1])/3,(a[2]+b[2]+c[2])/3))
+    end
+    @test agree
+    @test steps<3000 && length(T.seg)>8
+end
+
 @testset "Mesh2D deterministic CRC" begin
     square=triangulate(Float64[0,1,1,0],Float64[0,0,1,1];rng_seed=9)
     @test mesh_crc(square).sha=="850fe31fb8b9c7946d716633cfabdfaf13850456a1b53474d21edfcfa9f194f4"

@@ -131,6 +131,10 @@ end
     end
 
     @testset "OCC BSpline/Bezier surfaces" begin
+        # `BSpline|Bezier Surface(t) = {loop};` fills one curve loop
+        # (Gmsh.y `addBSplineFilling`/`addBezierFilling`). A nested grid of
+        # control points is not Gmsh syntax: Gmsh 4.15.2 reports
+        # `syntax error ({)` on both statements below and makes no surface.
         r = _occ_geo("""
             SetFactory("OpenCASCADE");
             Point(1) = {0, 0, 0};
@@ -140,9 +144,19 @@ end
             BSpline Surface(1) = {{1, 2}, {3, 4}};
             Bezier Surface(2) = {{1, 2}, {3, 4}};
             """)
-        @test r.msg_error_count == 0
+        @test length(r.errors) >= 2
+        @test !haskey(r.model.surfaces, 1)
+        @test !haskey(r.model.surfaces, 2)
+        r = _occ_geo("""
+            SetFactory("OpenCASCADE");
+            Point(1) = {0, 0, 0}; Point(2) = {1, 0, 0};
+            Point(3) = {1, 1, 0}; Point(4) = {0, 1, 0};
+            Line(1) = {1, 2}; Line(2) = {2, 3}; Line(3) = {3, 4}; Line(4) = {4, 1};
+            Curve Loop(1) = {1, 2, 3, 4};
+            BSpline Surface(1) = {1};
+            """)
+        @test isempty(r.errors)
         @test haskey(r.model.surfaces, 1)
-        @test haskey(r.model.surfaces, 2)
     end
 
     @testset "OCC transforms and shape ops" begin

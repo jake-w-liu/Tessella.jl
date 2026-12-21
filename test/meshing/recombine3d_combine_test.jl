@@ -196,6 +196,29 @@ end
     @test res===nothing
 end
 
+# hxt_quality.cpp: the nine derivative knots of `subdivideAndHexQuality`
+# (corners, then the midpoints of sides 1-2, 2-3, 3-4, 4-1, then the centre)
+# and the 19th Bezier denominator coefficient (upstream coeff[18]). Sides
+# 3-4 and 4-1 were swapped, which also moved the centre, and coeff[18] read
+# the third Jacobian column of the second direction for its second.
+@testset "hex quality bound follows the HXT knots and coefficients" begin
+    dx=reshape(collect(1.0:36.0),3,3,4)
+    knots=R3._dxdxi_fill9!(Array{Float64,3}(undef,3,3,9),dx)
+    for i in 1:3, j in 1:3
+        c=dx[i,j,:]
+        @test knots[i,j,1:4]==c
+        @test knots[i,j,5:8]==[(c[1]+c[2])/2,(c[2]+c[3])/2,(c[3]+c[4])/2,(c[4]+c[1])/2]
+        @test knots[i,j,9]==((c[1]+c[2])/2+(c[3]+c[4])/2)/2
+    end
+    @test knots[1,1,7]==23.5 && knots[1,1,9]==14.5
+    vectors=reshape([0.3,1.1,-0.4, 0.9,0.2,0.5, -0.7,0.6,1.3, 0.4,-1.2,0.8,
+                     1.5,0.1,0.2, 0.6,0.9,-0.3, 0.2,0.4,1.1, -0.5,0.3,0.7,
+                     0.8,-0.6,0.9, 1.0,0.5,0.4, 0.3,1.4,-0.2, 0.7,0.2,1.2],3,3,4)
+    den=R3._hex_bezier_denominator!(Vector{Float64}(undef,27),vectors)
+    v=[sqrt(vectors[1,i,j]^2+vectors[2,i,j]^2+vectors[3,i,j]^2) for i in 1:3, j in 1:4]
+    @test den[19]≈0.5*(v[1,3]*v[2,2]*v[3,3]+v[1,3]*v[2,3]*v[3,4]) rtol=1e-15
+end
+
 @testset "unconsumed tets carry over untouched" begin
     # Hex star plus a disjoint stray tet the census cannot fold.
     coords=hcat(_CUBE,Float64[2 0 0; 3 0 0; 3 1 0; 2 0 1]')

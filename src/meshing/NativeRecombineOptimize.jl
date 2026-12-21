@@ -13,11 +13,18 @@ struct _PrimarySurfaceContext{F,P}
     topology_passes::Int
     smoothing::Int
     topology_admitted::Bool
+    # Rows on a seam Curve of a periodic face (met twice in its loops) and
+    # collapsed pole Points. Their one stored parameter sits on one side of
+    # the seam, so upstream `relocateVertex` leaves every vertex whose cells
+    # touch one alone ("do not take any chance"); averaging across it moved
+    # cylinder nodes to the far side of the chart.
+    seam::BitVector
 end
 
 function _PrimarySurfaceContext(entity,node_entities,node_tags,parameters,evaluate;
         reposition=true,topology_passes=5,smoothing=1,topology_admitted=true,
-        parameter_present=trues(length(node_tags)),project=nothing)
+        parameter_present=trues(length(node_tags)),project=nothing,
+        seam=falses(length(node_tags)))
     length(node_entities)==length(node_tags)==size(parameters,2) ||
         throw(ArgumentError("native Surface context rows do not align"))
     size(parameters,1)==2 || throw(ArgumentError("native Surface context requires two parameter rows"))
@@ -30,9 +37,11 @@ function _PrimarySurfaceContext(entity,node_entities,node_tags,parameters,evalua
     topology_passes isa Integer && !(topology_passes isa Bool) &&
         smoothing isa Integer && !(smoothing isa Bool) ||
         throw(ArgumentError("native optimization pass counts must be integers"))
+    length(seam)==length(node_tags) && all(value->value isa Bool,seam) ||
+        throw(ArgumentError("native Surface context seam rows do not bind input rows"))
     return _PrimarySurfaceContext(Int32(entity),Tuple{Int,Int32}[(Int(d),Int32(t)) for (d,t) in node_entities],
         UInt64.(node_tags),copy(parameters),evaluate,BitVector(parameter_present),project,Bool(reposition),Int(topology_passes),
-        Int(smoothing),Bool(topology_admitted))
+        Int(smoothing),Bool(topology_admitted),BitVector(seam))
 end
 
 # This is the affine Plane operation order used by native public evaluation
@@ -175,6 +184,8 @@ function _primary_relocate!(coords,triangles,quadrangles,context::_PrimarySurfac
     for _ in 1:context.smoothing,vertex in order
         context.node_entities[vertex][1]==2 || continue
         isempty(triangles_at[vertex]) && isempty(quads_at[vertex]) && continue
+        (any(column->any(node->context.seam[node],triangles[column]),triangles_at[vertex]) ||
+         any(column->any(node->context.seam[node],quadrangles[column]),quads_at[vertex])) && continue
         if context.parameter_present[vertex]
             _primary_relocate_vertex!(coords,context.parameters,triangles,quadrangles,vertex,
                 context.evaluate,triangles_at[vertex],quads_at[vertex])
@@ -268,69 +279,95 @@ function _primary_collapse_diamonds!(coords,triangles,quadrangles,tags,births,
     for (column,cell) in enumerate(quadrangles),node in cell
         push!(adjacency[node],column)
     end
-    triangle_nodes=Set{Int32}(node for cell in triangles for node in cell)
-    touched=falses(length(quadrangles));consumed=falses(length(quadrangles))
+    # Upstream's `touched` vertices: every triangle vertex, then the four
+    # corners of each contracted quadrangle. A quadrangle with a touched
+    # corner waits for the next sweep.
+    touched=Set{Int32}(node for cell in triangles for node in cell)
+    patched=falses(length(quadrangles));consumed=falses(length(quadrangles))
     keys=Set(Tuple(sort(collect(cell))) for cell in quadrangles)
     for (column,cell) in enumerate(quadrangles)
-        touched[column] && continue
-        any(node->node in triangle_nodes,cell) && continue
+        patched[column] && continue
+        any(node->node in touched,cell) && continue
         all(node->context.node_entities[node]==(2,context.entity),cell) || continue
-        first_pair=length(adjacency[cell[1]])==length(adjacency[cell[3]])==3 &&
-            length(adjacency[cell[2]])>3 && length(adjacency[cell[4]])>3
-        second_pair=length(adjacency[cell[2]])==length(adjacency[cell[4]])==3 &&
-            length(adjacency[cell[1]])>3 && length(adjacency[cell[3]])>3
-        (first_pair || second_pair) || continue
-        keep,drop=first_pair ? (cell[1],cell[3]) : (cell[2],cell[4])
-        intersect(adjacency[keep],adjacency[drop])==[column] || continue
-        patch=sort!(union(adjacency[keep],adjacency[drop]))
-        any(index->touched[index],patch) && continue
-        all(index->tags[index]==tags[column],patch) || continue
-        old_cells=quadrangles[patch]
-        boundary=_primary_patch_boundary(old_cells)
-        boundary===nothing && continue
-        any(edge->keep in edge || drop in edge,boundary) && continue
-        neighbors=filter(!=(column),patch)
-        old_neighbors=quadrangles[neighbors]
-        replacements=[ntuple(i->nodes[i]==drop ? keep : nodes[i],4) for nodes in old_neighbors]
-        all(allunique,replacements) || continue
-        _primary_patch_boundary(replacements)==boundary || continue
-        certificates=[_primary_quad_projection(coords,nodes) for nodes in old_neighbors]
-        any(isnothing,certificates) && continue
-        old_keys=[Tuple(sort(collect(nodes))) for nodes in old_neighbors]
-        new_keys=[Tuple(sort(collect(nodes))) for nodes in replacements]
-        allunique(new_keys) || continue
-        any(key->key in keys && !(key in old_keys),new_keys) && continue
-        # UV averaging is lifted through the actual surface; divide before adding so
-        # opposite finite coordinates cannot overflow the midpoint.
-        u=context.parameters[1,keep]*0.5+context.parameters[1,drop]*0.5
-        v=context.parameters[2,keep]*0.5+context.parameters[2,drop]*0.5
-        point=context.evaluate(u,v)
-        all(isfinite,point) || continue
-        before=ntuple(axis->coords[axis,keep],3)
-        for axis in 1:3;coords[axis,keep]=point[axis];end
-        valid=all(zip(replacements,certificates)) do (nodes,certificate)
-            axes,reference=certificate
-            all(i->orient2(_projected_point(coords,nodes[i],axes),
-                _projected_point(coords,nodes[mod1(i+1,4)],axes),
-                _projected_point(coords,nodes[mod1(i+2,4)],axes))==reference,1:4) &&
-                last(_quad_quality_range_result(coords,nodes))
+        # Upstream `_removeDiamonds`: the corners 1 and 3 when both carry three
+        # quadrangles, otherwise -- or when that contraction is refused --
+        # corners 2 and 4.
+        for (keep,drop) in ((cell[1],cell[3]),(cell[2],cell[4]))
+            length(adjacency[keep])==length(adjacency[drop])==3 || continue
+            _primary_try_diamond!(coords,quadrangles,tags,context,sources,keys,
+                adjacency,column,cell,keep,drop,patched) || continue
+            consumed[column]=true
+            union!(touched,cell)
+            removed[drop]=true;moved[keep]=true;changes+=1
+            break
         end
-        if !valid
-            for axis in 1:3;coords[axis,keep]=before[axis];end
-            continue
-        end
-        lineage=[get(sources,key,key) for key in old_keys]
-        for key in old_keys;delete!(sources,key);delete!(keys,key);end
-        delete!(keys,Tuple(sort(collect(cell))))
-        for (index,nodes,key,source) in zip(neighbors,replacements,new_keys,lineage)
-            quadrangles[index]=nodes;sources[key]=source;push!(keys,key)
-        end
-        context.parameters[1,keep]=u;context.parameters[2,keep]=v
-        consumed[column]=true;touched[patch].=true
-        removed[drop]=true;moved[keep]=true;changes+=1
     end
     return (quadrangles=quadrangles[.!consumed],tags=tags[.!consumed],
         births=births[.!consumed],removed,moved,changes)
+end
+
+# One diamond contraction of `drop` into `keep` at their parametric midpoint,
+# committed only when it raises the worst shape measure of the neighbouring
+# quadrangles (upstream `_tryToCollapseThatVertex`: worst_quality_new >
+# worst_quality_old, with qmQuadrangle::eta) and every replacement stays a
+# certified strictly convex quadrangle.
+function _primary_try_diamond!(coords,quadrangles,tags,context,sources,keys,
+                               adjacency,column,cell,keep,drop,touched)
+    intersect(adjacency[keep],adjacency[drop])==[column] || return false
+    patch=sort!(union(adjacency[keep],adjacency[drop]))
+    any(index->touched[index],patch) && return false
+    all(index->tags[index]==tags[column],patch) || return false
+    old_cells=quadrangles[patch]
+    boundary=_primary_patch_boundary(old_cells)
+    boundary===nothing && return false
+    any(edge->keep in edge || drop in edge,boundary) && return false
+    neighbors=filter(!=(column),patch)
+    old_neighbors=quadrangles[neighbors]
+    replacements=[ntuple(i->nodes[i]==drop ? keep : nodes[i],4) for nodes in old_neighbors]
+    all(allunique,replacements) || return false
+    _primary_patch_boundary(replacements)==boundary || return false
+    certificates=[_primary_quad_projection(coords,nodes) for nodes in old_neighbors]
+    any(isnothing,certificates) && return false
+    old_keys=[Tuple(sort(collect(nodes))) for nodes in old_neighbors]
+    new_keys=[Tuple(sort(collect(nodes))) for nodes in replacements]
+    allunique(new_keys) || return false
+    any(key->key in keys && !(key in old_keys),new_keys) && return false
+    # UV averaging is lifted through the actual surface; divide before adding so
+    # opposite finite coordinates cannot overflow the midpoint.
+    u=context.parameters[1,keep]*0.5+context.parameters[1,drop]*0.5
+    v=context.parameters[2,keep]*0.5+context.parameters[2,drop]*0.5
+    point=context.evaluate(u,v)
+    all(isfinite,point) || return false
+    worst_old=1.0
+    for nodes in old_neighbors
+        worst_old=min(worst_old,_gmsh_recombine_pair_measure(coords,nodes))
+    end
+    before=ntuple(axis->coords[axis,keep],3)
+    for axis in 1:3;coords[axis,keep]=point[axis];end
+    worst_new=1.0
+    for nodes in replacements
+        worst_new=min(worst_new,_gmsh_recombine_pair_measure(coords,nodes))
+    end
+    valid=worst_new>worst_old && all(zip(replacements,certificates)) do (nodes,certificate)
+        axes,reference=certificate
+        all(i->orient2(_projected_point(coords,nodes[i],axes),
+            _projected_point(coords,nodes[mod1(i+1,4)],axes),
+            _projected_point(coords,nodes[mod1(i+2,4)],axes))==reference,1:4) &&
+            last(_quad_quality_range_result(coords,nodes))
+    end
+    if !valid
+        for axis in 1:3;coords[axis,keep]=before[axis];end
+        return false
+    end
+    lineage=[get(sources,key,key) for key in old_keys]
+    for key in old_keys;delete!(sources,key);delete!(keys,key);end
+    delete!(keys,Tuple(sort(collect(cell))))
+    for (index,nodes,key,source) in zip(neighbors,replacements,new_keys,lineage)
+        quadrangles[index]=nodes;sources[key]=source;push!(keys,key)
+    end
+    context.parameters[1,keep]=u;context.parameters[2,keep]=v
+    touched[patch].=true
+    return true
 end
 
 function _primary_optimized_emission(coords,source_triangles,source_tags,
@@ -359,10 +396,14 @@ function _primary_optimized_emission(coords,source_triangles,source_tags,
                 counter=pass.counter;removed .|= pass.removed;changes+=pass.changes
                 pass.changes==0 && break
             end
-            diamonds=_primary_collapse_diamonds!(coords,triangles,quadrangles,
-                quad_tags,quad_births,context,quad_sources)
-            quadrangles=diamonds.quadrangles;quad_tags=diamonds.tags;quad_births=diamonds.births
-            removed .|= diamonds.removed;topology_moved .|= diamonds.moved;changes+=diamonds.changes
+            # Upstream `removeDiamonds` repeats its sweep until none is left.
+            while true
+                diamonds=_primary_collapse_diamonds!(coords,triangles,quadrangles,
+                    quad_tags,quad_births,context,quad_sources)
+                quadrangles=diamonds.quadrangles;quad_tags=diamonds.tags;quad_births=diamonds.births
+                removed .|= diamonds.removed;topology_moved .|= diamonds.moved;changes+=diamonds.changes
+                diamonds.changes==0 && break
+            end
             _primary_relocate!(coords,triangles,quadrangles,context)
             changes==0 && break
         end

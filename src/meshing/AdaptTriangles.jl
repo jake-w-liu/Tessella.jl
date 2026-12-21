@@ -192,16 +192,35 @@ using ..MeshElementQuality: _triangle_quality
 
 # Collapse is a planar operation. Refinement still works on faceted surfaces
 # but removing a vertex on a fold would change the represented geometry.
+# The normal spans the mesh: the vertex farthest from the first one, then the
+# vertex farthest from that line. A normal of one small triangle tilts by the
+# coordinate rounding over its edge length, which a tilted plane far from the
+# origin or a tiny first triangle turned into a reported fold. The tolerance
+# bounds that rounding, of the normal and of every coordinate.
 function _adapt_plane_axes(m)
-    a,b,c=ntuple(i->_adapt_point(m,m.tris[i,1]),3)
-    u=b.-a;v=c.-a
-    w=(u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],u[1]*v[2]-u[2]*v[1])
-    mag=hypot(w...)
+    a=_adapt_point(m,m.tris[1,1])
+    b=a;far=0.0;scale=maximum(abs,a)
+    for node in m.tris
+        x=_adapt_point(m,node)
+        scale=max(scale,maximum(abs,x))
+        d=hypot((x.-a)...)
+        d>far && (far=d;b=x)
+    end
+    u=b.-a;w=(0.0,0.0,0.0);mag=0.0
+    for node in m.tris
+        v=_adapt_point(m,node).-a
+        z=(u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],u[1]*v[2]-u[2]*v[1])
+        s=hypot(z...)
+        s>mag && (mag=s;w=z)
+    end
     0<mag<Inf || return nothing
     n=w./mag
+    width=mag/far                       # distance of the third vertex from the line
+    slope=128*(eps(scale)+eps(far))/width
     for node in m.tris
         p=_adapt_point(m,node).-a
-        abs(n[1]*p[1]+n[2]*p[2]+n[3]*p[3])<=128eps(maximum(abs,p)) || return nothing
+        abs(n[1]*p[1]+n[2]*p[2]+n[3]*p[3])<=128eps(scale)+slope*hypot(p...) ||
+            return nothing
     end
     k=argmax(abs.(n))
     return mod1(k+1,3),mod1(k+2,3)

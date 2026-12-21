@@ -183,3 +183,194 @@ end
         end
     end
 end
+
+@testset "a failing tag re-read stays inside its statement" begin
+    # The statement reports the Int32 tag overflow; the allocator observer's
+    # re-read of the same tag used to throw out of execute_geo and drop the
+    # rest of the file. Gmsh 4.15.2 keeps executing (x = 1; its x86 cast
+    # auto-tags the point, which Tessella rejects with this diagnostic).
+    dir=mktempdir();path=joinpath(dir,"script.geo")
+    write(path,"Point(1) = {0, 0, 0, 1};\nPoint(3e9) = {2, 0, 0, 1};\n"*
+               "x = 1;\nPoint(newp) = {3, 0, 0, 1};\n")
+    ex=nothing
+    (result,err)=_capture_stderr(()->(ex=execute_geo(path)))
+    @test result===nothing
+    @test _err_lines(err)==["Error   : '$path', line 2: Point tag is outside " *
+                            "Gmsh's signed 32-bit integer range"]
+    @test ex.values["x"]==1.0
+    # `newp` reads the model-resynchronized allocator: Point 2.
+    @test sort!(collect(keys(ex.model.points)))==[1,2]
+end
+
+@testset "more than 20 errors stop the file without failing the open" begin
+    # `ParseFile` breaks out after the 21st yymsg(0) with an unprefixed
+    # `Msg::Error`; Gmsh 4.15.2 (AbortOnError 0) keeps x1..x21 = 0 and never
+    # reaches x22 or y.
+    dir=mktempdir();path=joinpath(dir,"script.geo")
+    write(path,join(("x$i = u$i;" for i in 1:25),"\n")*"\ny = 1;\n")
+    ex=nothing
+    (result,err)=_capture_stderr(()->(ex=execute_geo(path)))
+    @test result===nothing
+    @test _err_lines(err)==vcat(
+        ["Error   : '$path', line $i: Unknown variable 'u$i'" for i in 1:21],
+        ["Error   : Too many errors: aborting parser..."])
+    @test all(ex.values["x$i"]==0.0 for i in 1:21)
+    @test !haskey(ex.values,"x22") && !haskey(ex.values,"y")
+    for mode in (0,1)
+        Tessella.API.initialize()
+        try
+            Tessella.API.option("General.AbortOnError",mode)
+            result,err=_capture_stderr(()->Tessella.API.open(path))
+            @test result===nothing
+            defined=Tessella.API.parser.get_names("")
+            @test "x21" in defined
+            @test !("x22" in defined) && !("y" in defined)
+        finally
+            Tessella.API.finalize()
+        end
+    end
+end
+
+@testset "a malformed end of file keeps the complete statements" begin
+    # Gmsh 4.15.2 (AbortOnError 0, the CLI default) reports these and keeps
+    # Point 1; `gmsh f.geo -1` still meshes it. The line is the number of
+    # line feeds the lexer consumed by end of file.
+    cases=[
+        ("Point(1) = {0,0,0};\nx = 1",
+         ["Error   : '%PATH%', line 1: syntax error ()"]),
+        ("Point(1) = {0,0,0};\ns = \"abc;\ny = 2;\n",
+         ["Error   : End of file in string",
+          "Error   : '%PATH%', line 3: syntax error ()"]),
+        ("Point(1) = {0,0,0};\n/* open comment\nv = 4;\n",
+         ["Error   : End of file in commented region"])]
+    for (source,expected) in cases
+        dir=mktempdir();path=joinpath(dir,"script.geo")
+        write(path,source)
+        ex=nothing
+        (result,err)=_capture_stderr(()->(ex=execute_geo(path)))
+        @test result===nothing
+        @test _err_lines(err)==[replace(line,"%PATH%"=>path) for line in expected]
+        @test sort!(collect(keys(ex.model.points)))==[1]
+        @test isempty(intersect(keys(ex.values),("x","y","v")))
+    end
+    # An unclosed brace also leaves Point 1 standing (Gmsh resynchronizes at
+    # the `;` inside the list instead of at end of file).
+    dir=mktempdir();path=joinpath(dir,"script.geo")
+    write(path,"Point(1) = {0,0,0};\nz[] = {1,2;\nw = 3;\n")
+    ex=nothing
+    (result,err)=_capture_stderr(()->(ex=execute_geo(path)))
+    @test result===nothing
+    @test length(_err_lines(err))==1
+    @test sort!(collect(keys(ex.model.points)))==[1]
+    # Through the API the default AbortOnError 2 still rejects the file.
+    write(path,"Point(1) = {0,0,0};\nx = 1")
+    for mode in (0,2)
+        Tessella.API.initialize()
+        try
+            mode==2 || Tessella.API.option("General.AbortOnError",mode)
+            result,err=_capture_stderr(()->Tessella.API.open(path))
+            if mode==2
+                @test result isa ArgumentError
+                @test isempty(Tessella.API.model.get_entities(0))
+            else
+                @test result===nothing
+                @test Tessella.API.model.get_entities(0)==[(0,1)]
+            end
+        finally
+            Tessella.API.finalize()
+        end
+    end
+end
+
+@testset "Delete of a missing entity: silent built-in, OCC warning" begin
+    # Gmsh 4.15.2 on these scripts: no message with the built-in kernel
+    # (`GEO_Internals::remove` skips unknown tags), two `Msg::Warning`s with
+    # OpenCASCADE, and `gmsh.open` succeeds at General.AbortOnError 2 with
+    # Points 1, 2 and Curve 1 left (Point 1 is still used by Curve 1).
+    # A spurious `Unknown model vertex` error used to make `API.open` throw.
+    dir=mktempdir()
+    body="Point(1) = {0, 0, 0, 1};\nPoint(2) = {1, 0, 0, 1};\nLine(1) = {1, 2};\n"*
+         "Delete {Point{99};}\nDelete {Curve{77};}\nDelete {Point{1};}\n"
+    for (name,source,warnings) in (
+            ("builtin.geo",body,String[]),
+            ("occ.geo","SetFactory(\"OpenCASCADE\");\n"*body,
+             ["Unknown OpenCASCADE entity of dimension 0 with tag 99",
+              "Unknown OpenCASCADE entity of dimension 1 with tag 77"]))
+        path=joinpath(dir,name)
+        write(path,source)
+        (result,err)=_capture_stderr(()->begin
+            ex=execute_geo(path)
+            @test isempty(ex.errors)
+            @test ex.msg_error_count==0
+            @test ex.warnings==warnings
+            @test sort!(collect(keys(ex.model.points)))==[1,2]
+            @test sort!(collect(keys(ex.model.curves)))==[1]
+        end)
+        @test result===nothing
+        @test isempty(_err_lines(err))
+        Tessella.API.initialize()
+        try
+            # The API default AbortOnError (2) opens the model like Gmsh.
+            (result,err)=_capture_stderr(()->Tessella.API.open(path))
+            @test result===nothing
+            @test Tessella.API.model.get_entities(0)==[(0,1),(0,2)]
+            @test Tessella.API.model.get_entities(1)==[(1,1)]
+        finally
+            Tessella.API.finalize()
+        end
+    end
+end
+
+@testset "Transfinite diagnostics still apply the constraint" begin
+    # Gmsh 4.15.2: an unknown `Using` law is a `yymsg(0)` that falls back to
+    # Progression, and a corner list of 5 is a `Msg::Error` that leaves the
+    # corners automatic. Both scripts still mesh the unit square as a 5 x 5
+    # transfinite grid: 32 triangles on 25 nodes (26 with the free Point 5).
+    # Tessella used to drop both statements and mesh 4 and 31 nodes.
+    dir=mktempdir()
+    square="Point(1)={0,0,0,1}; Point(2)={1,0,0,1}; Point(3)={1,1,0,1}; Point(4)={0,1,0,1};\n"*
+           "Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};\n"*
+           "Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};\n"
+    for (name,source,message,nodes) in (
+            ("law.geo",
+             square*"Transfinite Curve{1,2,3,4} = 5 Using Foo 1.0;\n"*
+             "Transfinite Surface{1};\nMesh 2;\n",
+             path->"Error   : '$path', line 4: Unknown transfinite mesh type",25),
+            ("corners.geo",
+             square*"Point(5)={2,2,0,1};\nTransfinite Curve{1,2,3,4} = 5;\n"*
+             "Transfinite Surface{1} = {1,2,3,4,5};\nMesh 2;\n",
+             path->"Error   : Transfinite surface requires 3 or 4 corner points",26))
+        path=joinpath(dir,name)
+        write(path,source)
+        Tessella.API.initialize()
+        try
+            Tessella.API.option("General.AbortOnError",0)
+            (result,err)=_capture_stderr(()->Tessella.API.open(path))
+            @test result===nothing
+            @test _err_lines(err)==[message(path)]
+            @test length(Tessella.API.mesh.get_nodes()[1])==nodes
+            types,_,cells=Tessella.API.mesh.get_elements(2)
+            @test types==[2] && length(only(cells))==3*32
+        finally
+            Tessella.API.finalize()
+        end
+    end
+end
+
+@testset "HealShapes diagnostics" begin
+    # Built-in kernel: Gmsh 4.15.2's own `yymsg(0)` on line 2. Under
+    # OpenCASCADE Gmsh heals and rebinds every entity with new tags (Box(5)
+    # and Box(9) come back as Volumes 1 and 2) even with all healing options
+    # off. Tessella does not reproduce that, so it names the statement as not
+    # implemented instead of claiming OpenCASCADE is missing.
+    path,(result,err)=_execute_captured(
+        "Point(1)={0,0,0,1};\nHealShapes;\nPoint(2)={1,0,0,1};\n")
+    @test result===nothing
+    @test _err_lines(err)==["Error   : '$path', line 2: HealShapes only " *
+                            "available with OpenCASCADE geometry kernel"]
+    path,(result,err)=_execute_captured(
+        "SetFactory(\"OpenCASCADE\");\nBox(5)={0,0,0,1,1,1};\nHealShapes;\n")
+    @test result===nothing
+    @test _err_lines(err)==["Error   : '$path', line 3: HealShapes is not " *
+        "implemented (Gmsh rebinds every OpenCASCADE entity with new tags)"]
+end

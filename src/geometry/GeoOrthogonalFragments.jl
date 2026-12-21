@@ -46,6 +46,8 @@ end
 
 function _ortho_regions(dims,m,panels,solids,sheets)
     signatures=Dict{Tuple{Int,Int},Int}()
+    # The solids enclosing the cells of each membership signature.
+    members=Dict{Int,Vector{Int}}()
     mask=zeros(Int,dims)
     for tag in solids
         faces=Int[abs(t) for l in m.volumes[tag] for t in m.surface_loops[l]
@@ -59,8 +61,12 @@ function _ortho_regions(dims,m,panels,solids,sheets)
                 panel[2]>q[1] && _ortho_covers(panel,q) && (inside=!inside)
             end
             if inside
-                key=(mask[I],tag)
-                mask[I]=get!(signatures,key,length(signatures)+1)
+                previous=mask[I]
+                mask[I]=get!(signatures,(previous,tag)) do
+                    id=length(signatures)+1
+                    members[id]=vcat(get(members,previous,Int[]),tag)
+                    id
+                end
             end
         end
     end
@@ -94,7 +100,13 @@ function _ortho_regions(dims,m,panels,solids,sheets)
             end
         end
     end
-    return labels,n,walls
+    # A flooded region never crosses a membership change.
+    region_members=[Int[] for _ in 1:n]
+    for I in CartesianIndices(labels)
+        r=labels[I]
+        r>0 && isempty(region_members[r]) && (region_members[r]=members[mask[I]])
+    end
+    return labels,n,walls,region_members
 end
 
 # Rectangle coalescing is local to one plane, pair of regions and sheet
@@ -151,7 +163,7 @@ function _ortho_rectangles(labels,walls,lines)
     return faces
 end
 
-function _ortho_shells!(out,sides)
+function _ortho_shells!(out,sides;tag::Int=0)
     # Each shell is stored oriented out of its own solid. The signs here
     # already point out of the region, so cavity shells need reversing.
     incidence=Dict{Int,Vector{Int}}()
@@ -189,18 +201,30 @@ function _ortho_shells!(out,sides)
             push!(shells,add_surface_loop!(out,-faces))
         end
     end
-    return add_volume!(out,shells)
+    return add_volume!(out,shells;tag=tag)
 end
 
-function _ortho_model(m,coords,xyz,labels,n,walls,lines,points)
+function _ortho_model(m,coords,xyz,labels,n,walls,lines,points,panels,
+                      region_members,solids,sheets,curves)
     out=GeoModel()
     out.name=m.name
     out.old_newreg=m.old_newreg
     out.meshing=m.meshing
+    # Group names, the global physical tag counter and model attributes are
+    # model state, not geometry this edit replaces. Groups declared before
+    # the fragment synchronize onto the kept tags afterwards.
+    out.physical_names=copy(m.physical_names)
+    out.physical_tag_max=m.physical_tag_max
+    out.attributes=Dict(key=>copy(value) for (key,value) in m.attributes)
     rects=_ortho_rectangles(labels,walls,lines)
     node=Dict{_OrthoIndex,Int}()
     edges=Dict{Tuple{Int,Int},Int}()
-    for p in sort!(points)
+    # `OCC_Internals::booleanOperator` with Geometry.OCCBooleanPreserveNumbering
+    # keeps the tag of an input that is unchanged or replaced by one piece;
+    # a split input releases its tag and new pieces take the largest kept
+    # tag plus one. Every kept entity of a dimension is created before any
+    # numbered automatically: tool operands first, then the other inputs.
+    for p in Iterators.flatten((sort(points),sort!(collect(keys(m.points)))))
         q=xyz[p]
         haskey(node,q) && continue
         node[q]=add_point!(out,ntuple(d->coords[d][q[d]],3)...;tag=p)
@@ -219,7 +243,8 @@ function _ortho_model(m,coords,xyz,labels,n,walls,lines,points)
         id=get!(edges,minmax(i,j)) do
             add_line!(out,minmax(i,j)...)
         end
-        i<j ? id : -id
+        # A kept input curve retains its own orientation.
+        return first(out.curves[id])==i ? id : -id
     end
     # Split each long edge at every incident corner before creating loops.
     corners=NTuple{4,_OrthoIndex}[]
@@ -248,23 +273,77 @@ function _ortho_model(m,coords,xyz,labels,n,walls,lines,points)
             all(j->lo[j]<=q[j]<=hi[j],1:3) && push!(candidates,q)
         end
     end
-    sides=[Int[] for _ in 1:n]
-    embedded=Tuple{Int,Int}[]
-    for (ring,(_,_,_,lo,hi)) in zip(corners,rects)
-        loop=Int[]
-        for j in 1:4
-            a,b=ring[j],ring[mod1(j+1,4)]
-            k=only(d for d in 1:3 if a[d]!=b[d])
-            step=sign(b[k]-a[k])
-            from=a
-            for t in a[k]+step:step:b[k]
-                q=Base.setindex(a,t,k)
-                q in candidates || continue
-                push!(loop,segment(from,q))
-                from=q
+    # Every output curve is one lattice run between consecutive candidates.
+    function runs(a,b)
+        pieces=Tuple{_OrthoIndex,_OrthoIndex}[]
+        k=only(d for d in 1:3 if a[d]!=b[d])
+        step=sign(b[k]-a[k])
+        from=a
+        for t in a[k]+step:step:b[k]
+            q=Base.setindex(a,t,k)
+            q in candidates || continue
+            push!(pieces,(from,q))
+            from=q
+        end
+        return pieces
+    end
+    rect_runs=[collect(Iterators.flatten(runs(ring[j],ring[mod1(j+1,4)]) for j in 1:4))
+               for ring in corners]
+    line_runs=[runs(a,b) for (a,b) in lines]
+    # An input curve that is exactly one run is unchanged and keeps its tag.
+    used=Set(minmax(from,q) for pieces in Iterators.flatten((rect_runs,line_runs))
+             for (from,q) in pieces)
+    for c in Iterators.flatten((curves,sort!(collect(keys(m.curves)))))
+        a,b=m.curves[c]
+        minmax(xyz[a],xyz[b]) in used || continue
+        i,j=node[xyz[a]],node[xyz[b]]
+        haskey(edges,minmax(i,j)) && continue
+        edges[minmax(i,j)]=add_line!(out,i,j;tag=c)
+    end
+    loops=[Int[segment(from,q) for (from,q) in pieces] for pieces in rect_runs]
+    rect_edges=Set{Int}(abs(e) for loop in loops for e in loop)
+    # An input face keeps its tag when exactly one rectangle tiles it.
+    dims=size(labels)
+    tiles=Dict{Int,Int}()
+    function tile_count(t)
+        get!(tiles,t) do
+            panel=panels[t]
+            u,v=_ortho_axes(panel[1])
+            count(Iterators.product(1:dims[u],1:dims[v])) do (i,j)
+                _ortho_covers(panel,Base.setindex(Base.setindex((1,1,1),i,u),j,v))
             end
         end
-        tag=add_plane_surface!(out,[add_curve_loop!(out,loop)])
+    end
+    face_tags=zeros(Int,length(rects))
+    claimed=Set{Int}()
+    face_order=collect(Iterators.flatten((sheets,sort!(collect(keys(m.surfaces))))))
+    for (index,(d,low,high,_,_)) in enumerate(rects)
+        u,v=_ortho_axes(d)
+        area=(high[u]-low[u])*(high[v]-low[v])
+        for t in face_order
+            t in claimed && continue
+            panel=panels[t]
+            panel[1]==d && panel[2]==low[d] || continue
+            tile_count(t)==area || continue
+            covered=all(Iterators.product(low[u]:high[u]-1,low[v]:high[v]-1)) do (i,j)
+                _ortho_covers(panel,Base.setindex(Base.setindex(low,i,u),j,v))
+            end
+            covered || continue
+            face_tags[index]=t
+            push!(claimed,t)
+            break
+        end
+    end
+    faces=zeros(Int,length(rects))
+    for keep in (true,false),index in eachindex(rects)
+        (face_tags[index]!=0)==keep || continue
+        faces[index]=add_plane_surface!(out,[add_curve_loop!(out,loops[index])];
+            tag=face_tags[index])
+    end
+    sides=[Int[] for _ in 1:n]
+    embedded=Tuple{Int,Int}[]
+    for (index,(_,_,_,lo,hi)) in enumerate(rects)
+        tag=faces[index]
         if lo==hi
             lo>0 && push!(embedded,(lo,tag))
         else
@@ -272,7 +351,19 @@ function _ortho_model(m,coords,xyz,labels,n,walls,lines,points)
             hi>0 && push!(sides[hi],-tag)
         end
     end
-    volumes=[_ortho_shells!(out,s) for s in sides]
+    # A solid inside exactly one region keeps its tag, in operand order.
+    # Regions shared by several solids and pieces of split solids are new.
+    volume_tags=zeros(Int,n)
+    for s in solids
+        regions=[r for r in 1:n if s in region_members[r]]
+        length(regions)==1 && volume_tags[only(regions)]==0 &&
+            (volume_tags[only(regions)]=s)
+    end
+    volumes=zeros(Int,n)
+    for keep in (true,false),r in 1:n
+        (volume_tags[r]!=0)==keep || continue
+        volumes[r]=_ortho_shells!(out,sides[r];tag=volume_tags[r])
+    end
     for (i,t) in embedded
         embed!(out,2,[t],3,volumes[i])
     end
@@ -280,14 +371,14 @@ function _ortho_model(m,coords,xyz,labels,n,walls,lines,points)
     # vertex identity both on the surface and in any crossing tool lines.
     function container(q)
         for (i,(_,lo,hi,_,_)) in enumerate(rects)
-            all(d->lo[d]<=q[d]<=hi[d],1:3) && return (2,i)
+            all(d->lo[d]<=q[d]<=hi[d],1:3) && return (2,faces[i])
         end
         cell=ntuple(d->min(size(labels,d),floor(Int,q[d])),3)
         checkbounds(Bool,labels,cell...) || return (0,0)
         region=labels[cell...]
         return region==0 ? (0,0) : (3,volumes[region])
     end
-    boundary=Set(Iterators.flatten(keys(edges)))
+    boundary=Set(Iterators.flatten(out.curves[e] for e in rect_edges))
     for q in sort!(collect(candidates))
         id=vertex(q)
         id in boundary && continue
@@ -299,20 +390,14 @@ function _ortho_model(m,coords,xyz,labels,n,walls,lines,points)
             embed!(out,0,[id],d,t)
         end
     end
-    for (a,b) in lines
-        k=only(d for d in 1:3 if a[d]!=b[d])
-        step=sign(b[k]-a[k])
-        from=a
-        for t in a[k]+step:step:b[k]
-            q=Base.setindex(a,t,k)
-            q in candidates || continue
-            if !haskey(edges,minmax(node[from],node[q]))
-                tag=abs(segment(from,q))
-                d,owner=container(ntuple(j->(q[j]+from[j])/2,3))
-                d>0 && embed!(out,1,[tag],d,owner)
-            end
-            from=q
-        end
+    # Tool line pieces off every rectangle are embedded in their container.
+    placed=Set{Int}()
+    for pieces in line_runs,(from,q) in pieces
+        tag=abs(segment(from,q))
+        (tag in rect_edges || tag in placed) && continue
+        push!(placed,tag)
+        d,owner=container(ntuple(j->(q[j]+from[j])/2,3))
+        d>0 && embed!(out,1,[tag],d,owner)
     end
     # Preserve positive size constraints on surviving and welded points.
     for (p,h) in m.point_size
@@ -324,50 +409,52 @@ function _ortho_model(m,coords,xyz,labels,n,walls,lines,points)
 end
 
 function _geo_orthogonal_fragments(m,objects,tools;capture=false)
-    # All solids and their topology must be accounted for. Leave partially
-    # selected models, classified meshes and other geometry to the BREP path.
-    # A declined arrangement returns the reason, for a precise diagnostic.
-    allunique(objects) && allunique(tools) || return "an operand lists an entity twice"
-    m.meshing.mesh_authority===nothing || return "the model is already meshed"
+    # The arrangement applies only when it accounts for every solid and its
+    # whole topology. It returns `nothing` otherwise, and the operation runs
+    # through the BREP kernel like any other OCC Boolean: partially selected
+    # models, meshed models, existing constraints, curved or diagonal
+    # geometry and inputs beyond the work limits are all valid there.
+    allunique(objects) && allunique(tools) || return nothing
+    m.meshing.mesh_authority===nothing || return nothing
+    # Physical groups, embeddings, periodicity and entity attributes.
     isempty(m.physical) && isempty(m.embeds) && isempty(m.discrete) &&
         isempty(m.periodic) && isempty(m.entity_names) && isempty(m.entity_colors) &&
-        isempty(m.entity_visibility) || return "physical groups, embedded entities, " *
-        "periodicity, discrete entities and entity attributes must be applied afterwards"
+        isempty(m.entity_visibility) || return nothing
     for key in (:transfinite_curves,:transfinite_surfaces,:transfinite_volumes,
                 :recombine,:extrude,:smoothing,:reverse,:algorithm,:size_at_params,
                 :size_from_boundary,:compounds,:outward_orientation,:orientation_stl,
                 :orientation_geo_reverse,:degenerated,:quad_tri,:point_bl)
-        isempty(getproperty(m.meshing,key)) ||
-            return "mesh constraints must be applied afterwards"
+        isempty(getproperty(m.meshing,key)) || return nothing
     end
     # Curves can be objects as well as tools. Point, curve and surface
     # hosts use the CAD kernel directly, without a volume arrangement.
     ncurves=count(e->first(e)==1,Iterators.flatten((objects,tools)))
-    ncurves<=512 || return "there are $ncurves fragment curves; the limit is 512"
+    ncurves<=512 || return nothing
     all(e->first(e)==3,objects) && all(e->0<=first(e)<=2,tools) || return nothing
     solids=last.(objects)
-    Set(solids)==keys(m.volumes) || return "every volume of the model must be an object"
+    Set(solids)==keys(m.volumes) || return nothing
     sheets=Int[t for (d,t) in tools if d==2]
     curves=Int[t for (d,t) in tools if d==1]
     points=Int[t for (d,t) in tools if d==0]
-    all(p->haskey(m.points,p) && p>0,points) || return "a tool point does not exist"
+    # The kernel reports Gmsh's unknown-entity diagnostic.
+    all(p->haskey(m.points,p) && p>0,points) || return nothing
     faces=Set(sheets)
     for v in solids, l in m.volumes[v]
         shell=m.surface_loops[l]
         Model._validate_surface_loop(m,shell,"BooleanFragments")
         union!(faces,abs.(shell))
     end
-    faces==keys(m.surfaces) ||
-        return "every surface must bound an object volume or be a tool sheet"
+    # Every surface bounds an object volume or is a tool sheet, every curve
+    # bounds a face or is a tool curve, and all of them are straight lines.
+    faces==keys(m.surfaces) || return nothing
     edges=Set(curves)
     for f in faces, l in m.surfaces[f], c in m.loops[l]
         push!(edges,abs(c))
     end
-    edges==keys(m.curves) || return "every curve must bound a face or be a tool curve"
-    all(t->Model._curve_type(m,t)===:line,edges) ||
-        return "curves must be straight lines; arcs and splines need the BREP kernel"
+    edges==keys(m.curves) || return nothing
+    all(t->Model._curve_type(m,t)===:line,edges) || return nothing
     union(Set(points),Set(Iterators.flatten(values(m.curves))))==keys(m.points) ||
-        return "every point must be a curve endpoint or a tool point"
+        return nothing
     coords=ntuple(3) do d
         axis=sort!([x[d] for x in values(m.points)])
         keep=Float64[]
@@ -378,23 +465,26 @@ function _geo_orthogonal_fragments(m,objects,tools;capture=false)
         keep
     end
     dims=length.(coords).-1
-    all(>(0),dims) || return "the solids have no extent along an axis"
-    maximum(dims)<=256 && prod(dims)<=100000 || return "the coordinates form " *
-        "$(join(dims,"×")) intervals; the limits are 256 per axis and 100,000 cells"
+    # The solids need an extent along every axis; the lattice is bounded by
+    # 256 intervals per axis, 100,000 cells and 10,000,000 cell-entity checks.
+    all(>(0),dims) || return nothing
+    maximum(dims)<=256 && prod(dims)<=100000 || return nothing
     prod(dims)*(length(edges)+length(faces)+length(solids))<=10_000_000 ||
-        return "the arrangement exceeds the work limit of 10,000,000 cell-entity checks"
+        return nothing
     xyz=Dict(k=>ntuple(d->searchsortedlast(coords[d],v[d]),3) for (k,v) in m.points)
     # A captured expression needs the OCC shape map. A diagonal line
-    # also needs the BREP path. Both still respect the work limits above.
+    # also needs the BREP path.
     capture && return nothing
     all(p->count(d->xyz[p[1]][d]!=xyz[p[2]][d],1:3)==1,values(m.curves)) ||
         return nothing
+    # Plane polygons normal to an axis, solids with faces normal to x.
     panels=_ortho_panels(m,xyz)
-    panels===nothing && return "every surface must be a plane polygon normal to an axis"
+    panels===nothing && return nothing
     result=_ortho_regions(dims,m,panels,solids,sheets)
-    result===nothing && return "every solid must have faces normal to the x axis"
-    labels,n,walls=result
-    n>0 || return "the solids enclose no volume"
+    result===nothing && return nothing
+    labels,n,walls,region_members=result
+    n>0 || return nothing
     lines=[(xyz[a],xyz[b]) for t in curves for (a,b) in (m.curves[t],)]
-    return _ortho_model(m,coords,xyz,labels,n,walls,lines,points)
+    return _ortho_model(m,coords,xyz,labels,n,walls,lines,points,panels,
+                        region_members,solids,sheets,curves)
 end

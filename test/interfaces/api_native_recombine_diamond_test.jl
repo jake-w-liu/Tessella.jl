@@ -240,4 +240,58 @@ end
         call(A.finalize)
     end
 end
+# Upstream `_tryToCollapseThatVertex` contracts a diamond only when the worst
+# eta of the neighbouring quadrangles improves. Gmsh 4.15.2 on the inner
+# diamond (-a,0),(0,-b),(a,0),(0,b) with parameters: these thin diamonds
+# keep all seven quadrangles, which the convexity rule alone contracted.
+@testset "A diamond contraction must raise the worst neighbour quality" begin
+    for (a,b,collapsed) in ((.05,.3,false),(.1,.2,false),(.1,.3,false),(.2,.5,false),
+                            (.1,.1,true),(.2,.4,true),(.3,.6,true))
+        setup(;inner=[(-a,0.,0.),(0.,-b,0.),(a,0.,0.),(0.,b,0.)],parameters=true)
+        try
+            call(A.mesh.recombine)
+            types,tags,_=call(A.mesh.get_elements,2,1)
+            nodes,_,_=call(A.mesh.get_nodes)
+            @test types==[3] && length(only(tags))==(collapsed ? 6 : 7)
+            @test (UInt64(11) in nodes)==!collapsed
+        finally
+            call(A.finalize)
+        end
+    end
+end
+
+# The triangles beside existing quadrangles meet only at the face node 5.
+# Gmsh 4.15.2 recombines them into four quadrangles under both algorithms;
+# the vertex-link audit of the triangle subset refused the call.
+@testset "recombine pairs a triangle subset pinched at a vertex" begin
+    for algorithm in (0,1)
+        call(A.initialize)
+        try
+            call(A.option,"General.Terminal",0)
+            call(A.option,"Mesh.Renumber",0)
+            call(A.model.add,"p")
+            P=Dict(1=>(0,0),2=>(1,0),3=>(2,0),4=>(0,1),5=>(1,1),6=>(2,1),7=>(0,2),8=>(1,2),9=>(2,2))
+            for (t,k) in ((1,1),(2,3),(3,9),(4,7));call(A.model.geo.add_point,P[k]...,0,1;tag=t);end
+            for (t,(a,b)) in enumerate(((1,2),(2,3),(3,4),(4,1)));call(A.model.geo.add_line,a,b;tag=t);end
+            call(A.model.geo.add_curve_loop,[1,2,3,4];tag=1)
+            call(A.model.geo.add_plane_surface,[1];tag=1)
+            call(A.model.geo.synchronize)
+            for (node,point) in ((1,1),(3,2),(9,3),(7,4))
+                call(A.mesh.add_nodes,0,point,[node],[P[node]...,0.0])
+            end
+            for (node,curve) in ((2,1),(6,2),(8,3),(4,4))
+                call(A.mesh.add_nodes,1,curve,[node],[P[node]...,0.0],[0.5])
+            end
+            call(A.mesh.add_nodes,2,1,[5],[P[5]...,0.0])
+            call(A.mesh.add_elements_by_type,1,3,[1,2],[1,2,5,4,5,6,9,8])
+            call(A.mesh.add_elements_by_type,1,2,[3,4,5,6],[2,3,6,2,6,5,4,5,8,4,8,7])
+            call(A.option,"Mesh.RecombinationAlgorithm",algorithm)
+            call(A.mesh.recombine)
+            types,tags,_=call(A.mesh.get_elements,2,1)
+            @test Int.(types)==[3] && length.(tags)==[4]
+        finally
+            call(A.finalize)
+        end
+    end
+end
 end
