@@ -4,6 +4,7 @@ const F=Tessella.IO
 const A=Tessella.API
 const PREFIX="v 100 100 100\nv 0 0 0\nv 1 0 0\nv 0 1 0\n"
 const FACE=((0.,0.,0.),(1.,0.,0.),(0.,1.,0.))
+const VERTICES=[(100.,100.,100.),FACE...]
 
 function face_points(path)
     _,flat,records=F._read_obj(path,"OBJ index regression")
@@ -39,11 +40,14 @@ end
         try
             A.option("General.Terminal",0)
             A.open(path)
-            _,xyz,_=A.mesh.get_nodes()
-            @test Set(Tuple(p) for p in eachcol(reshape(xyz,3,:)))==Set(FACE)
+            # Gmsh 4.15.2's readOBJ puts every vertex on the surface, also the
+            # one no face uses, with its number in the file.
+            tags,xyz,_=A.mesh.get_nodes()
+            @test [Tuple(p) for p in eachcol(reshape(xyz,3,:))]==VERTICES && tags==1:4
             @test sum(length,A.mesh.get_elements()[2])==1
             A.merge(path)
-            @test length(A.mesh.get_nodes()[1])==6
+            @test length(A.mesh.get_nodes()[1])==8
+            @test A.model.get_entities(2)==[(2,1),(2,2)]
             @test sum(length,A.mesh.get_elements()[2])==2
             held=(name=A.model.get_current(),names=A.model.list(),
                 nodes=A.mesh.get_nodes(),elements=A.mesh.get_elements())

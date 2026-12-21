@@ -10,7 +10,7 @@ using ..GeoUnrolled: write_geo_unrolled
 const _MODEL_EXPORT_OPTIONS=Dict{String,Float64}(
     "Mesh.SaveAll"=>0.0,"Mesh.MshFileVersion"=>4.1,"Mesh.Binary"=>0.0,
     "Mesh.ScalingFactor"=>1.0,"Mesh.PreserveNumberingMsh2"=>0.0,
-    "Mesh.SaveParametric"=>0.0,"Mesh.SaveTopology"=>0.0,
+    "Mesh.SaveParametric"=>0.0,"Mesh.SaveTopology"=>0.0,"Mesh.UnvStrictFormat"=>1.0,
     "Mesh.PartitionTopologyFile"=>0.0,"Mesh.StlOneSolidPerSurface"=>0.0,
     "Mesh.SaveElementTagType"=>1.0,"Mesh.SaveGroupsOfElements"=>1.0,
     "Mesh.SaveGroupsOfNodes"=>0.0,"Print.X3dSurfaces"=>1.0,
@@ -408,6 +408,18 @@ function _model_export_pos(path,state::_ModelExportState,caller)
     end
 end
 
+# `Mesh.UnvStrictFormat = 0` writes the node coordinates (dataset 2411, the
+# file's first) with `E` exponents instead of Fortran's `D`.
+function _model_export_unv(filename,target,model;strict_format,kwargs...)
+    _gmsh_write_unv(filename,target,model.physical_names;
+        physical_groups=model.physical,kwargs...)
+    strict_format && return nothing
+    text=read(filename,String)
+    stop=first(findnext("\n    -1\n",text,2))
+    return _gw_open(io->print(io,replace(SubString(text,1,stop),'D'=>'E'),
+        SubString(text,nextind(text,stop))),filename,"API.write")
+end
+
 # Writes one file in the format `extension` names, from the state alone:
 # `API.write` and GEO `Save`/`Print` differ only in the state they pass.
 function _model_export_file(filename,state::_ModelExportState,caller;
@@ -492,12 +504,13 @@ function _model_export_file(filename,state::_ModelExportState,caller;
         tag_type=_model_export_int(state,"Mesh.SaveElementTagType")
         groups_of_elements=_model_export_int(state,"Mesh.SaveGroupsOfElements")
         groups_of_nodes=_model_export_int(state,"Mesh.SaveGroupsOfNodes")
+        strict_format=_model_export_flag(state,"Mesh.UnvStrictFormat")
         if _gmsh_writer_supported(target;unv=extension==".unv") &&
                 (extension in (".su2",".bdf",".nas",".unv",".mesh",".inp") ||
                  (extension==".vtk" && !binary))
             extension==".su2" ? _gmsh_write_su2(filename,target,model.physical_names) :
-            extension==".unv" ? _gmsh_write_unv(filename,target,model.physical_names;
-                physical_groups=model.physical,groups_of_elements,groups_of_nodes) :
+            extension==".unv" ? _model_export_unv(filename,target,model;
+                groups_of_elements,groups_of_nodes,strict_format) :
             extension==".mesh" ? _gmsh_write_mesh(filename,target;element_tag_type=tag_type) :
             extension==".vtk" ? _gmsh_write_vtk(filename,target,state.name) :
             extension==".inp" ? _gmsh_write_inp(filename,target,model.physical_names;
@@ -505,7 +518,7 @@ function _model_export_file(filename,state::_ModelExportState,caller;
                 _gmsh_write_bdf(filename,target)
             return nothing
         end
-        extension==".unv" ? IO.write_unv(filename,target) :
+        extension==".unv" ? IO.write_unv(filename,target;strict_format) :
             extension==".mesh" ? IO.write_mesh(filename,target) :
             extension==".meshb" ? IO.write_meshb(filename,target) :
             extension==".su2" ? IO.write_su2(filename,target) :

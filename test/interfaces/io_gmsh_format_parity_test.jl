@@ -449,4 +449,158 @@ end
     end
 end
 
+# Opened files of the formats below were compared with Gmsh 4.15.2: entities,
+# node tags and coordinates, elements and errors.
+function opened(path)
+    API = Tessella.API
+    API.initialize()
+    try
+        API.option("General.Terminal", 0)
+        API.open(path)
+        tags, coordinates, _ = API.mesh.get_nodes()
+        types, elements, nodes = API.mesh.get_elements()
+        return (entities=API.model.get_entities(), tags=Int.(tags), points=coordinates,
+            elements=[(Int(t), Int.(e), Int.(n)) for (t, e, n) in zip(types, elements, nodes)])
+    finally
+        API.finalize()
+    end
+end
+
+@testset "Empty mesh files open as an empty model" begin
+    mktempdir() do dir
+        empties = ("a.stl" => "solid Created by Gmsh\nendsolid Created by Gmsh\n",
+            "b.stl" => "Created by Gmsh" * "\0"^69, "c.stl" => "",
+            "a.wrl" => "#VRML V1.0 ascii\n#created by Gmsh\nCoordinate3 {\n  point [\n  ]\n}\n",
+            "a.neu" => "")
+        for (name, text) in empties
+            path = joinpath(dir, name); write(path, text)
+            result = opened(path)
+            @test isempty(result.entities) && isempty(result.tags) && isempty(result.elements)
+        end
+        @test size(IO.read_stl(joinpath(dir, "a.stl")).coords) == (3, 0)
+        @test size(IO.read_stl(joinpath(dir, "b.stl")).coords) == (3, 0)
+        # Neither a solid nor a facet, or geometry without coordinates.
+        write(joinpath(dir, "bad.stl"), "\n\n")
+        @test_throws ArgumentError IO.read_stl(joinpath(dir, "bad.stl"))
+        write(joinpath(dir, "cube.wrl"), "#VRML V1.0 ascii\nCube { width 2 }\n")
+        @test_throws ArgumentError IO.read_wrl(joinpath(dir, "cube.wrl"))
+    end
+end
+
+@testset "OFF, OBJ, PLY and PLY2 keep Gmsh's vertices and numbers" begin
+    mktempdir() do dir
+        # Vertices 1 and 4 belong to no face.
+        rows = ["9 9 9", "0 0 0", "1 0 0", "5 5 5", "0 1 0"]
+        ply(rows) = "ply\nformat ascii 1.0\nelement vertex 5\n" *
+            join("property float $c\n" for c in "xyz") *
+            "element face 1\nproperty list uchar int vertex_indices\nend_header\n" *
+            join(rows, "\n") * "\n3 1 2 4\n"
+        files(rows) = ("s.off" => "OFF\n5 1 0\n" * join(rows, "\n") * "\n3 1 2 4\n",
+            "s.obj" => join("v $row\n" for row in rows) * "f 2 3 5\n",
+            "s.ply" => ply(rows), "s.ply2" => "5\n1\n" * join(rows, "\n") * "\n3 1 2 4\n")
+        for (name, text) in files(rows)
+            path = joinpath(dir, name); write(path, text)
+            result = opened(path)
+            # readOFF and readOBJ classify every vertex on the surface.
+            kept = splitext(name)[2] in (".off", ".obj") ? (1:5) : [2, 3, 5]
+            @test result.entities == [(2, 1)] && result.tags == kept
+            @test result.points == reduce(vcat, [parse.(Float64, split(rows[k])) for k in kept])
+            @test result.elements == [(2, [1], [2, 3, 5])]
+            # A merge adds the next surface instead of filling Surface 1.
+            API = Tessella.API
+            API.initialize()
+            try
+                API.option("General.Terminal", 0)
+                API.model.add_discrete_entity(2, 1); API.model.add_discrete_entity(2, 4)
+                API.mesh.add_nodes(2, 1, [1, 2, 3], [0.0, 0, 7, 1, 0, 7, 0, 1, 7])
+                API.mesh.add_elements_by_type(1, 2, [1], [1, 2, 3])
+                API.merge(path)
+                @test API.model.get_entities() == [(2, 1), (2, 4), (2, 5)]
+                @test Int.(API.mesh.get_nodes(2, 1)[1]) == 1:3
+                @test Int.(API.mesh.get_nodes(2, 5)[1]) == 3 .+ kept
+                @test only(API.mesh.get_elements(2, 5)[2]) == [2]
+            finally
+                API.finalize()
+            end
+        end
+        for bad in ("nan 1 0", "0 1e999 0")
+            for (name, text) in files([rows[1:4]; bad])
+                path = joinpath(dir, name); write(path, text)
+                error = try opened(path); "" catch err; sprint(showerror, err) end
+                # The message names the format, not the bridge file behind it.
+                @test occursin(r"OFF|OBJ|PLY|ply2", error) && !occursin("read_mixed_msh", error)
+            end
+        end
+    end
+end
+
+@testset "UNV: strict exponents, point cells and inherited descriptors" begin
+    mktempdir() do dir
+        path = joinpath(dir, "a.unv")
+        nodes = "    -1\n  2411\n" * join("$(lpad(i, 10))         1         1        11\n" *
+            "   $(i % 3).0D+00   $(i % 5).0D+00   0.0D+00\n" for i in 1:9) * "    -1\n    -1\n  2412\n"
+        record(label, descriptor, n) = join(lpad(x, 10) for x in (label, descriptor, 1, 0, 7, n)) *
+            "\n" * join(lpad(i, 10) * (i % 8 == 0 ? "\n" : "") for i in 1:n) * "\n"
+        # Gmsh writes its 9-node quadrangle under descriptor 94, a 4-node one.
+        write(path, nodes * record(1, 94, 9) * "    -1\n")
+        f = @test_logs (:warn, r"lists 9 nodes; only its first 4 are read") IO.read_unv(path)
+        @test blocks_of(f) == [(3, Int32[1:4;])]
+        write(path, nodes * record(1, 94, 3) * "    -1\n")
+        @test_throws ArgumentError IO.read_unv(path)
+        # Mesh.UnvStrictFormat (default 1) writes D exponents.
+        mesh = Tessella.MixedMesh([0.0 1.0 0.0; 0.0 0.0 1.5; 0.0 0.0 0.0],
+            [Tessella.ElementBlock(15, reshape(Int32[1], 1, 1)),
+             Tessella.ElementBlock(2, reshape(Int32[1, 2, 3], 3, 1))])
+        IO.write_unv(path, mesh); strict = read(path, String)
+        IO.write_unv(path, mesh; strict_format=false); loose = read(path, String)
+        @test occursin("1.5000000000000000D+00", strict) && !occursin("E+", strict)
+        @test occursin("1.5000000000000000E+00", loose) && !occursin("D+", loose)
+        @test blocks_of(IO.read_unv(path)) == [(2, Int32[1, 2, 3])]
+        geo = joinpath(dir, "strict.geo")
+        write(geo, SAVE_SQUARES * "Mesh 2; Save \"d.unv\"; Mesh.UnvStrictFormat = 0; Save \"e.unv\";")
+        Tessella.execute_geo(geo)
+        d, e = read(joinpath(dir, "d.unv"), String), read(joinpath(dir, "e.unv"), String)
+        @test occursin("D+00", d) && !occursin("E+00", d) && occursin("E+00", e) && !occursin("D+00", e)
+        @test replace(d, "D+00" => "E+00") == e
+    end
+end
+
+@testset ".pos expressions and output" begin
+    mktempdir() do dir
+        path = joinpath(dir, "f.pos")
+        write(path, """
+            View "f" {
+              SP((Sin(1)),Max(1,(Min(2,3))),0){Round(2.5),Round(-2.5),Round(0.5),Round(-0.5)};
+              SP(Hypot(3,4),0,Step(-1)+Step(0)){ArcSin(0.5),ArcCos(0.5),ArcTan(1),ArcTan2(1,2)};
+              SP(Fmod(7,3),Modulo(-7,3),2^0.5){Atan2(1,-1),Exp(1),Log10(1000),Tan(1)};
+            };
+            """)
+        views = Tessella.Post.read_pos(path)
+        Tessella.Post.write_pos(path, views)
+        # What Gmsh saves for the same view.
+        text = replace(read(path, String), "\r\n" => "\n")
+        expected = """
+            View "f" {
+            TIME{0,1,2,3};
+            SP(0.8414709848078965,2,0){3,-2,1,0};
+            SP(5,0,1){0.5235987755982989,1.047197551196598,0.7853981633974483,0.4636476090008061};
+            SP(1,-1,1.414213562373095){2.356194490192345,2.718281828459045,3,1.557407724654902};
+            };
+            """
+        if Sys.iswindows() && Sys.ARCH === :x86_64
+            @test text == expected
+        else
+            numbers(s) = parse.(Float64, [m.match for m in eachmatch(r"-?[0-9.]+", s)])
+            @test isapprox(numbers(text), numbers(expected); rtol=1e-14)
+        end
+        for bad in ("SP(Sqrt(-1),0,0){1};", "SP(0,0,0){Sin(1};", "SP(0,0,0){Sin()};")
+            @test_throws ArgumentError Tessella.Post.read_pos(IOBuffer("View \"a\" {\n$bad\n};\n"))
+        end
+        # An item that is no view fails the write and leaves the file alone.
+        before = read(path)
+        @test_throws ArgumentError Tessella.Post.write_pos(path, Any[views[1], 5])
+        @test read(path) == before && readdir(dir) == ["f.pos"]
+    end
+end
+
 end # module

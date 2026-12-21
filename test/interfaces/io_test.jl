@@ -1059,13 +1059,14 @@ end
             @test "Only 1 field can be set as a background field." in
                   multi_background_params.scan_errors
             @test multi_background_params.background_field==0
+            limit=Tessella.IO._MAX_GEO_LIST_ITEMS
             for source in (
-                "Field[1] = Distance; Field[1].PointsList = {1:65537};\n",
-                "Field[1] = Distance; Field[1].PointsList = {point_group[], 1:65536};\n",
-                "Physical Point(\"too large\", 1) = {1:65537};\n")
+                "Field[1] = Distance; Field[1].PointsList = {1:$(limit+1)};\n",
+                "Field[1] = Distance; Field[1].PointsList = {point_group[], 1:$limit};\n",
+                "Physical Point(\"too large\", 1) = {1:$(limit+1)};\n")
                 err=range_error(source)
                 @test err isa ArgumentError
-                @test occursin("65536 entries",sprint(showerror,err))
+                @test occursin("$limit entries",sprint(showerror,err))
             end
             huge_range=
                 "Field[1] = Distance; Field[1].PointsList = {1:1000000000};\n"
@@ -1189,8 +1190,8 @@ end
                 @test any(e->occursin(message,e),params.scan_errors)
             end
             invalid_lists=(
-                "v[] = {1:65537}; Mesh.MeshSizeMin = #v[];\n"=>
-                    "expanded list exceeds 65536 entries",
+                "v[] = {1:$(Tessella.IO._MAX_GEO_LIST_ITEMS+1)}; Mesh.MeshSizeMin = #v[];\n"=>
+                    "expanded list exceeds $(Tessella.IO._MAX_GEO_LIST_ITEMS) entries",
                 "Field[1] = BoundaryLayer; Field[1].SizesList = missing[];\n"=>
                     "expected a brace-delimited list",
             )
@@ -1434,8 +1435,14 @@ end
             err=geo_error("Mesh.MeshSizeMin = $too_long;\n")
             @test err isa ArgumentError
             @test occursin("bytes",sprint(showerror,err))
-            too_many_items=join(fill("1",Tessella.IO._MAX_GEO_LIST_ITEMS+1),",")
-            err=geo_error("Field[1] = Min; Field[1].FieldsList = {$too_many_items};\n")
+            # A written-out list ends at the statement's text limit, a range at
+            # the number of entries.
+            too_long_list=join(fill("1",Tessella.IO._MAX_GEO_STATEMENT_BYTES÷2+1),",")
+            err=geo_error("Field[1] = Min; Field[1].FieldsList = {$too_long_list};\n")
+            @test err isa ArgumentError
+            @test occursin("statement exceeds",sprint(showerror,err))
+            err=geo_error("Field[1] = Min; Field[1].FieldsList = " *
+                "{1:$(Tessella.IO._MAX_GEO_LIST_ITEMS+1)};\n")
             @test err isa ArgumentError
             @test occursin("entries",sprint(showerror,err))
         end
