@@ -1741,11 +1741,12 @@ write_pos(io::IO,view::PosView)=write_pos(io,PosView[view])
 write_pos(io::IO,view::View)=write_pos(io,PosView[PosView(view)])
 function write_pos(path::AbstractString,views::AbstractVector)
     # Write beside the destination and replace it only when complete, so an
-    # item that is no view leaves an existing file as it was.
+    # item that is no view leaves an existing file as it was. A file made in a
+    # staging directory has ordinary permissions; `mktemp` makes private ones.
     target=abspath(path)
-    mktemp(dirname(target)) do temporary,io
-        write_pos(io,views)
-        close(io)
+    mktempdir(dirname(target)) do staging
+        temporary=joinpath(staging,"view.pos")
+        open(io->write_pos(io,views),temporary,"w")
         Base.rename(temporary,target)
     end
     return nothing

@@ -1691,8 +1691,9 @@ binary solids, form one surface mesh. Coincident vertices within `merge_tol`
 (relative to the bounding-box diagonal) are merged across solids. As in
 Gmsh's `readSTL`, facet normals are not used, and a facet whose corners weld
 together is skipped with a warning (with the nodes only it used). Repeated
-triangles are rejected. A solid without facets gives an empty mesh. File, total facet, and unique-node ceilings are
-checked before their corresponding bulk allocations.
+triangles are rejected. A solid without facets gives an empty mesh. File,
+total facet, and unique-node ceilings are checked before their corresponding
+bulk allocations.
 """
 read_stl(path; kwargs...)=first(_read_stl_welded(path; kwargs...))
 
