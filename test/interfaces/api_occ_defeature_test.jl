@@ -73,3 +73,36 @@ end
         A.finalize()
     end
 end
+
+@testset "defeature releases the volume before binding the healed solid" begin
+    # OCC_Internals::defeature unbinds the volume with its sub-shapes, then
+    # _multiBind binds the result above the remaining maxima. Gmsh 4.15.2:
+    # the healed box has max tags [1,6,8,12,6,1] (shells, wires, points,
+    # curves, faces, volumes) where Tessella numbered it [2,18,24,36,17,1]
+    # around the still-bound originals; next to a second box it becomes
+    # Volume 3 ([3,24,32,48,23,3]), Tessella kept Volume 1.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        for (extra,maxima,counts,vol) in (
+                (false,[1,6,8,12,6,1],[8,12,6,1],1),
+                (true,[3,24,32,48,23,3],[16,24,12,2],3))
+            A.model.add("defeature$extra")
+            b=occ.add_box(0,0,0,1,1,1); boss=occ.add_box(.3,.3,1,.4,.4,.4)
+            fused,_=occ.fuse([(3,b)],[(3,boss)])
+            v=only(t for (d,t) in fused if d==3)
+            extra && occ.add_box(5,0,0,1,1,1)
+            occ.synchronize()
+            bf=[t for (d,t) in A.model.get_entities(2)
+                if occ.get_center_of_mass(2,t)[3]>1.0001]
+            @test occ._defeature_volumes([v],bf)==[(3,vol)]
+            occ.synchronize()
+            @test [occ.get_max_tag(d) for d in -2:3]==maxima
+            @test [length(A.model.get_entities(d)) for d in 0:3]==counts
+            @test occ.get_mass(3,vol)≈1.0 rtol=1e-12
+        end
+    finally
+        A.finalize()
+    end
+end

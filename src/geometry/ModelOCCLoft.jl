@@ -2474,8 +2474,10 @@ end
 # the plain box; the pocket case likewise). Newly intersected corners
 # are published through the same shared-edge path `addThickSolid` uses;
 # kept faces are re-bound fresh from their polygons (half-space
-# membership can grow their extent past the original wire).
-# The rebuilt faces bind before the closure check of the kept planes.
+# membership can grow their extent past the original wire), numbered
+# after the source volume is released, and the healed solid takes the
+# next free volume tag. The transaction restores the source volume when
+# the kept planes close no solid.
 _model_occ_defeature(m::GeoModel,args...;kwargs...)=_model_occ_transaction(
     ()->_model_occ_defeature_build(m,args...;kwargs...),m)
 
@@ -2520,8 +2522,12 @@ function _model_occ_defeature_build(m::GeoModel,volume_tag,remove_tags;
         isempty(verts) && throw(ArgumentError(
             "$caller: kept faces bound an empty body"))
     end
-    # Old sub-shape ids become orphans once the volume rebinds.
-    old_ids=UInt64[]
+    # `OCC_Internals::defeature` unbinds the volume with its sub-shapes
+    # (removeVolume) before `_multiBind` binds the healed solid above the
+    # maxima that remain: Gmsh 4.15.2 numbers a healed box 1-6 in faces and,
+    # next to a second box, makes it Volume 3. Shapes another bound shape
+    # still uses keep their tags.
+    old_ids=UInt64[vid]
     stack=copy(kernel.shapes[vid].children)
     while !isempty(stack)
         x=pop!(stack); x in old_ids && continue
@@ -2530,14 +2536,10 @@ function _model_occ_defeature_build(m::GeoModel,volume_tag,remove_tags;
             append!(stack,(u for (u,_) in
                            kernel.shapes[x].geometry.uses))
     end
-    shell=_occ_solid_from_planes!(m,planes,bs,verts,caller)
-    # `OCC_Internals::defeature` mutates the volume in place — rebind the
-    # same tag to the healed shell rather than allocating a new volume.
-    sid=kernel.bindings[(-2,shell)]
-    kernel.shapes[vid]=_ModelOCCShape(3,(kind=:solid,),UInt64[sid])
     _occ_unbind_orphans!(kernel,Set(old_ids))
     _occ_invalidate_volume_tables!(m,vt)
-    return vt
+    shell=_occ_solid_from_planes!(m,planes,bs,verts,caller)
+    return _model_occ_add_volume!(m,[shell])
 end
 
 # A volume whose shell was rebuilt in place keeps its kernel binding
