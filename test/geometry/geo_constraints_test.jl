@@ -171,7 +171,13 @@ end
         Transfinite Curve{1} = 6 Using Nonsense 1;
         """)
     @test err isa ArgumentError
-    @test occursin("unknown transfinite mesh type",string(err))
+    @test occursin("Unknown transfinite mesh type",string(err))
+    # Gmsh 4.15.2 still applies the constraint with the Progression law.
+    execution=_execute_constraint_source(_GEO_SQUARE * raw"""
+        Transfinite Curve{1} = 6 Using Nonsense 1.5;
+        """)
+    @test execution.model.meshing.transfinite_curves[1]==
+          (num_nodes=6,kind=:progression,coef=1.5,reversed=false)
 end
 
 @testset ".geo Transfinite Surface/Volume + TransfQuadTri" begin
@@ -215,17 +221,29 @@ end
         """)
     @test err isa ArgumentError
     @test occursin("3 or 4 corner",string(err))
+    # ... and the surface still becomes transfinite with automatic corners.
+    execution=_execute_constraint_source(_GEO_SQUARE * raw"""
+        Transfinite Surface{1} = {1,2};
+        """)
+    @test execution.model.meshing.transfinite_surfaces[1]==
+          (arrangement=:left,corners=Int[])
     execution=_execute_constraint_source(_GEO_SQUARE * raw"""
         Transfinite Surface{99} = {1,2};
         """)
     @test !haskey(execution.model.meshing.transfinite_surfaces,99)
 
-    # An unknown corner point on a live surface is a Gmsh error.
+    # An unknown corner point on a live surface is a Gmsh error that skips
+    # only that Point (`GEO_Internals::setTransfiniteSurface`).
     err=_constraint_error(_GEO_SQUARE * raw"""
         Transfinite Surface{1} = {1,2,3,99};
         """)
     @test err isa ArgumentError
-    @test occursin("unknown corner Point[99]",string(err))
+    @test occursin("Unknown GEO point 99",string(err))
+    execution=_execute_constraint_source(_GEO_SQUARE * raw"""
+        Transfinite Surface{1} = {1,2,3,99};
+        """)
+    @test execution.model.meshing.transfinite_surfaces[1]==
+          (arrangement=:left,corners=[1,2,3])
 
     execution=_execute_constraint_source(_GEO_BOX * raw"""
         Transfinite Volume{1} = {1,2,3,4,5,6,7,8};

@@ -135,4 +135,36 @@ end
     end
 end
 
+# `GModel::readSTL` numbers a merged surface `getMaxElementaryNumber(2) + 1`
+# (Gmsh 4.15.2: after Plane Surface(5) the STL becomes Surface 6).
+@testset "GEO Merge of an STL takes the next Surface tag" begin
+    mktempdir() do dir
+        write(joinpath(dir, "tri.stl"), """
+            solid t
+            facet normal 0 0 1
+            outer loop
+            vertex 5 0 0
+            vertex 6 0 0
+            vertex 5 1 0
+            endloop
+            endfacet
+            endsolid t
+            """)
+        geo = joinpath(dir, "merge.geo")
+        write(geo, """
+            Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Point(3)={1,1,0,0.5};
+            Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,1};
+            Curve Loop(1)={1,2,3}; Plane Surface(5)={1};
+            Merge "tri.stl";
+            """)
+        API.initialize()
+        try
+            API.option("General.Terminal", 0)
+            API.open(geo)
+            @test API.model.get_entities(2) == [(2, 5), (2, 6)]
+        finally
+            API.finalize()
+        end
+    end
+end
 end

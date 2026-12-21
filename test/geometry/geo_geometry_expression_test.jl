@@ -211,9 +211,12 @@ end
         "k = 0; Mesh.TransfiniteTri = k + 0;")
     @test expr.model.meshing.transfinite_tri==0
     @test expr.transfinite_tri==0
-    for source in ("Mesh.TransfiniteTri = 2;",
-                   "Mesh.TransfiniteTri = 0.5;",
-                   "Mesh.TransfiniteTri = -1;")
-        @test _geometry_expression_error(source) isa ArgumentError
+    # Gmsh 4.15.2 stores `(int)val`; any nonzero value enables the algorithm.
+    for (source,flag) in (("Mesh.TransfiniteTri = 2;",1),
+                          ("Mesh.TransfiniteTri = 0.5;",0),
+                          ("Mesh.TransfiniteTri = -1;",1))
+        ex=_execute_geometry_expression_source(source)
+        @test ex.model.meshing.transfinite_tri==flag
+        @test ex.transfinite_tri==flag
     end
 end

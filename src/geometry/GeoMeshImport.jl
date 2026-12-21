@@ -673,11 +673,13 @@ function _geo_import_mesh_file!(m,context,file,caller)
             node_lookup_primed=false)
         return _geo_publish_import_mesh!(m,context,mixed,identities,caller)
     end
-    _geo_import_cleared_native_factory!(m,context,file,caller) && return nothing
     # `Geometry.MatchGeomAndMesh` — `GeomMeshMatcher::match` grafts the file's
-    # mesh onto the current model's entities instead of merging it.
+    # mesh onto the current model's entities instead of merging it. OpenFile
+    # tests the option before any read, so matching pairs entities by geometry
+    # even when the file reuses the model's tags.
     _geo_match_active(m,context) &&
         return _geo_match_mesh_file!(m,context,file,caller)
+    _geo_import_cleared_native_factory!(m,context,file,caller) && return nothing
     switch_tags=_geo_mesh_switch_tags(context)
     mixed,identities=Elements._read_mixed_msh_with_identities(file;switch_tags,
         ignore_periodicity_msh2=_geo_mesh_ignore_periodicity(context))

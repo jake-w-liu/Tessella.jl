@@ -64,4 +64,77 @@ end
         end
     end
 end
+
+# Mixed fragments of axis-aligned solids take the orthogonal arrangement.
+# Like `OCC_Internals::booleanOperator` under OCCBooleanPreserveNumbering, an
+# input that is unchanged or replaced by one piece keeps its tag, and group
+# names and the physical tag counter survive the edit. Gmsh 4.15.2: Box(5)
+# stays Volume 5; of two boxes Volume 1 stays the one at x = 3 (centre 3.5)
+# and the point lies in Volume 2; "second" and "s" take physical tags 2 and
+# 3; an interior sheet keeps Surface 7 with 13/16/7/1 entities.
+@testset ".geo mixed fragments keep their input tags" begin
+    function execute(source)
+        mktempdir() do directory
+            path=joinpath(directory,"fragment.geo")
+            write(path,source)
+            Tessella.GeoExec.execute_geo(path)
+        end
+    end
+    ex=execute("""
+        SetFactory("OpenCASCADE");
+        Box(5)={0,0,0,1,1,1};
+        Point(50)={0.5,0.5,0.5};
+        BooleanFragments{Volume{5};Delete;}{Point{50};Delete;}
+        Physical Volume("air",1)={5};
+        vols[]=Volume{:};
+        """)
+    @test isempty(ex.errors)
+    @test ex.lists["vols"]==[5.0]
+    @test ex.model.physical[(3,1)]==[5]
+    @test ex.model.physical_names[(3,1)]=="air"
+    @test (0,50) in ex.model.embeds[(3,5)]
+    ex=execute("""
+        SetFactory("OpenCASCADE");
+        Box(1)={3,0,0,1,1,1};
+        Box(2)={0,0,0,1,1,1};
+        Physical Volume("right",7)={1};
+        Point(50)={0.5,0.5,0.5};
+        BooleanFragments{Volume{1,2};Delete;}{Point{50};Delete;}
+        Physical Volume("after",8)={1};
+        c()=CenterOfMass Volume{1};
+        """)
+    @test isempty(ex.errors)
+    @test ex.lists["c"]≈[3.5,0.5,0.5] atol=1e-12
+    @test ex.model.physical[(3,7)]==[1]
+    @test ex.model.physical[(3,8)]==[1]
+    @test ex.model.physical_names[(3,7)]=="right"
+    @test (0,50) in ex.model.embeds[(3,2)]
+    ex=execute("""
+        SetFactory("OpenCASCADE");
+        Box(1)={0,0,0,1,1,1};
+        Physical Volume("air",1)={1};
+        Point(50)={0.5,0.5,0.5};
+        BooleanFragments{Volume{1};Delete;}{Point{50};Delete;}
+        Physical Volume("second")={1};
+        Physical Surface("s")={1};
+        """)
+    @test isempty(ex.errors)
+    @test ex.model.physical_names[(3,1)]=="air"
+    @test ex.model.physical_names[(3,2)]=="second"
+    @test ex.model.physical_names[(2,3)]=="s"
+    @test ex.model.physical[(3,2)]==[1]
+    @test ex.model.physical[(2,3)]==[1]
+    ex=execute("""
+        SetFactory("OpenCASCADE");
+        Box(1)={0,0,0,1,1,1};
+        Rectangle(7)={0.25,0.25,0.5,0.5,0.5};
+        Point(50)={0.5,0.5,0.25};
+        BooleanFragments{Volume{1};Delete;}{Surface{7};Point{50};Delete;}
+        """)
+    @test isempty(ex.errors)
+    @test [length(ex.model.points),length(ex.model.curves),length(ex.model.surfaces),
+           length(ex.model.volumes)]==[13,16,7,1]
+    @test (2,7) in ex.model.embeds[(3,1)]
+    @test (0,50) in ex.model.embeds[(3,1)]
+end
 end
