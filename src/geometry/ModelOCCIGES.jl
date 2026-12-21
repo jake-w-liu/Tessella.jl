@@ -119,43 +119,21 @@ function _occ_iges_vert!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
     return ent.id
 end
 
-# ── type-124 transform chains ─────────────────────────────────────────
+# ── type-124 transforms ───────────────────────────────────────────────
 
-# An entity's DE field-7 transform applies first; the 124's own
-# transform field composes outward (IGES 5.3 §4.21) — the same order
-# `BRep._iges_plane_uv_transform` uses for the UV-chart path.
+# An entity's DE field-7 transform. OpenCASCADE's IGES reader applies the
+# directly referenced matrix only and ignores that matrix's own DE-7
+# pointer: Gmsh 4.15.2 places a line under rotate(90deg z) -> translate(10,0,0)
+# at the rotation alone, (0,0,0)-(0,1,0), and the same holds for points,
+# B-splines and surfaces of revolution, although IGES 5.3 section 4.21
+# composes the chain. Gmsh parity is this reader's contract (the mesh
+# path's UV-chart transform composes per the standard).
 function _occ_iges_xf(ctx::_OCCIgesCtx,de::Int)
     haskey(ctx.xf_cache,de) && return ctx.xf_cache[de]
-    matrix=get(ctx.transforms,de,0)
-    matrix==0 && (ctx.xf_cache[de]=nothing;return nothing)
-    combined=nothing;owner=de;visited=Set{Int}()
-    while matrix!=0
-        matrix in visited && throw(ArgumentError(
-            "$(ctx.caller): IGES transformation matrices contain a " *
-            "cycle at #$matrix"))
-        push!(visited,matrix)
-        transform=BRep._iges_de_transform(ctx.types,ctx.params,ctx.bad,
-            ctx.transforms,owner,ctx.caller)
-        if combined===nothing
-            combined=transform
-        else
-            rotation,_=transform
-            child_rotation,child_translation=combined
-            composed_rotation=ntuple(row->ntuple(col->sum(
-                rotation[row][k]*child_rotation[k][col] for k in 1:3),
-                3),3)
-            composed_translation=BRep._iges_xf_apply(transform,
-                child_translation,true)
-            all(isfinite,(composed_rotation[1]...,composed_rotation[2]...,
-                          composed_rotation[3]...,
-                          composed_translation...)) || throw(ArgumentError(
-                "$(ctx.caller): IGES transform composition is non-finite"))
-            combined=(composed_rotation,composed_translation)
-        end
-        owner=matrix;matrix=get(ctx.transforms,matrix,0)
-    end
-    ctx.xf_cache[de]=combined
-    return combined
+    xf=BRep._iges_de_transform(ctx.types,ctx.params,ctx.bad,ctx.transforms,
+        de,ctx.caller)
+    ctx.xf_cache[de]=xf
+    return xf
 end
 
 _occ_iges_pt(ctx,de,p)=BRep._iges_xf_apply(_occ_iges_xf(ctx,de),p,true)
@@ -1030,6 +1008,15 @@ function _occ_iges_edge504_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
         key=(:e504,ede,ndx),snappable=false)]
 end
 
+# Whether a parameter-space curve is lines only (110, or composites of
+# them), the curves a 190 chart wire carries.
+function _occ_iges_uv_lines(ctx::_OCCIgesCtx,de::Int)
+    t=get(ctx.types,de,0)
+    t==110 && return true
+    t==102 || return false
+    return all(m->get(ctx.types,m,0)==110,_occ_iges_curve102_members(ctx,de))
+end
+
 # UV-only boundary (a 142 with no model curve) → straight model-space
 # edges through a Form-1 190 chart — the `_iges_plane_uv_*` semantics of
 # the mesh path, mapped to EDGE_CURVEs instead of a vertex ring.
@@ -1040,7 +1027,11 @@ function _occ_iges_uv_wire_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
     st==190 || throw(ArgumentError(
         "$caller: UV-only boundary #$bde needs a Form-1 plane surface " *
         "base — entity #$surf_de has type $st"))
-    context=(;forms=ctx.forms,transforms=ctx.transforms)
+    # The chart frame takes the plane's own matrix only, as `_occ_iges_xf`
+    # places the plane (a 124's DE-7 pointer does not chain in OCC).
+    transforms=Dict(de=>xf for (de,xf) in ctx.transforms
+                    if get(ctx.types,de,0)!=124)
+    context=(;forms=ctx.forms,transforms)
     origin,x,y=BRep._iges_plane_uv_frame(ctx.types,ctx.params,ctx.bad,
         surf_de,caller,context)
     segments=BRep._iges_plane_uv_segments(ctx.types,ctx.params,ctx.bad,
@@ -1136,6 +1127,14 @@ function _occ_iges_boundary_step!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
             "expected #$expected_surface"))
         pde=BRep._iges_param_int(rec,4,caller,"parametric curve")
         cde=BRep._iges_param_int(rec,5,caller,"model-space curve")
+        # PREF=1 names the parameter-space curve as the one to use, and
+        # OpenCASCADE's reader takes it (read.surfacecurve.mode 0): on a
+        # 190 Form-1 plane its chart carries it, under the plane's own
+        # matrix (the model curves of brep_plane190_chain_model_box.igs lie
+        # where the chain would put them, Gmsh 4.15.2 uses the chart).
+        (rec[6]==1 && pde!=0 && get(ctx.types,surf,0)==190 &&
+         get(ctx.forms,surf,0)==1 && _occ_iges_uv_lines(ctx,pde)) &&
+            return _occ_iges_uv_wire_uses!(ctx,synth,de,pde,surf)
         cde!=0 && return _occ_iges_boundary_uses!(ctx,synth,cde;
             prev_end=prev_end,active=active)
         pde!=0 || throw(ArgumentError(
@@ -1413,21 +1412,6 @@ function _occ_iges_iso_curve(ns::NURBS.NURBSSurface,fixed::Symbol,
     end
 end
 
-# Two NURBS curves coincide geometrically when sampled positions agree
-# — welds a periodic patch's iso-curve pair into one seam edge.
-function _occ_iges_curves_coincide(a::NURBS.NURBSCurve,b::NURBS.NURBSCurve)
-    tol=1e-9*max(1.0,
-        maximum(sqrt(BRep._brep_vdot(p,p)) for p in a.controls))
-    for k in 0:8
-        ta=a.knots[1]+(a.knots[end]-a.knots[1])*k/8
-        tb=b.knots[1]+(b.knots[end]-b.knots[1])*k/8
-        d=BRep._brep_vsub(NURBS.nurbs_eval(a,ta),
-                          NURBS.nurbs_eval(b,tb))
-        BRep._brep_vdot(d,d)<=tol*tol || return false
-    end
-    return true
-end
-
 # Natural (u,v)-box boundary of a tensor_bspline surface entity —
 # four iso-curves wound CCW in parameter space.
 function _occ_iges_natural_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
@@ -1437,8 +1421,9 @@ function _occ_iges_natural_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
     ns===nothing && throw(ArgumentError(
         "$(ctx.caller): natural-boundary synthesis needs a B-spline " *
         "surface (saw $(ent.kind) #$surf_ent_id)"))
-    u0,u1=ns.knots_u[1],ns.knots_u[end]
-    v0,v1=ns.knots_v[1],ns.knots_v[end]
+    # the patch's domain [u_(p+1), u_(m-p)], also for unclamped knots
+    u0,u1=ns.knots_u[ns.degree_u+1],ns.knots_u[end-ns.degree_u]
+    v0,v1=ns.knots_v[ns.degree_v+1],ns.knots_v[end-ns.degree_v]
     function viso(value,pa,pb)
         nc=_occ_iges_iso_curve(ns,:v,value)
         cid=_occ_iges_bspline_curve_ent!(ctx,nc)
@@ -1460,15 +1445,14 @@ function _occ_iges_natural_uses!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
     e_v1=viso(v1,p(u0,v1),p(u1,v1))
     e_u0=uiso(u0,p(u0,v0),p(u0,v1))
     e_u1=uiso(u1,p(u1,v0),p(u1,v1))
-    # Periodic seam welding — coincident iso-curve pairs collapse to
-    # one shared edge used in both directions.
-    ncv(id)=BRep._step_nurbs_curve(
-        ctx.entities[ctx.entities[id].args[4][2]],ctx.entities)
-    cv0,cv1,cu0,cu1=ncv(e_v0),ncv(e_v1),ncv(e_u0),ncv(e_u1)
-    cu0!==nothing && cu1!==nothing &&
-        _occ_iges_curves_coincide(cu0,cu1) && (e_u1=e_u0)
-    cv0!==nothing && cv1!==nothing &&
-        _occ_iges_curves_coincide(cv0,cv1) && (e_v1=e_v0)
+    # Periodic seam welding: an iso-curve pair collapses to one edge used
+    # in both directions only when the exact seam certificate (Bernstein
+    # bounds over the whole domain, as for BREP natural faces) closes it.
+    # Nine samples welded u=0 and u=1 of seam_gap128.igs although they are
+    # 30.93 apart at v=1/16 (Gmsh 4.15.2 keeps 4 curves).
+    patch=(patch=_ModelNURBSSurface(:bspline,ns),)
+    _model_nurbs_patch_seam_period(patch,1)>0 && (e_u1=e_u0)
+    _model_nurbs_patch_seam_period(patch,2)>0 && (e_v1=e_v0)
     # CCW in (u,v): v0 forward, u1 forward, v1 reversed, u0 reversed.
     return Tuple{Int,Bool}[(e_v0,false),(e_u1,false),
                             (e_v1,true),(e_u0,true)]
@@ -1819,40 +1803,44 @@ function _occ_iges_bind_primitive_root!(m,ctx::_OCCIgesCtx,de::Int)
         length(rec)>=7 || throw(ArgumentError(
             "$caller: IGES block #$de is truncated"))
         L,W,H=rec[2],rec[3],rec[4]
-        x,y,z=rec[5],rec[6],rec[7]
         (L>0 && W>0 && H>0) || throw(ArgumentError(
             "$caller: block #$de extents must be positive"))
-        corner=_occ_iges_pt(ctx,de,(x,y,z))
+        # IGES 5.3 section 4.29: the block spans [0,L]x[0,W]x[0,H] in the
+        # frame at the corner (X1,Y1,Z1) whose local X and Z axes are
+        # (I1,J1,K1) and (I2,J2,K2), by default (1,0,0) and (0,0,1); the
+        # axes were ignored.
+        xa=length(rec)>=10 ? (rec[8],rec[9],rec[10]) : (1.0,0.0,0.0)
+        za=length(rec)>=13 ? (rec[11],rec[12],rec[13]) : (0.0,0.0,1.0)
+        X=BRep._brep_vunit(xa,caller);Z=BRep._brep_vunit(za,caller)
+        abs(BRep._brep_vdot(X,Z))<=1e-9 || throw(ArgumentError(
+            "$caller: block #$de axes are not orthogonal"))
+        corner=_occ_iges_pt(ctx,de,(rec[5],rec[6],rec[7]))
+        axes=(_occ_iges_dv(ctx,de,X),_occ_iges_dv(ctx,de,
+            BRep._brep_vcross(Z,X)),_occ_iges_dv(ctx,de,Z))
         ext=(L,W,H)
-        xf=_occ_iges_xf(ctx,de)
-        if xf!==nothing
-            R,_=xf
-            # An axis-aligned OCC box survives only signed-permutation
-            # rotations: local axis i maps to model axis perm[i] with
-            # sign s_i; extents permute, and negative images shift the
-            # stored min corner along that model axis.
-            perm=zeros(Int,3);sgn=zeros(Int,3)
-            for i in 1:3
-                col=(R[1][i],R[2][i],R[3][i])
-                nz=[j for j in 1:3 if abs(col[j])>0.5]
-                (length(nz)==1 &&
-                 abs(abs(col[nz[1]])-1.0)<=1e-9) || throw(ArgumentError(
-                    "$caller: block #$de rotation is not " *
-                    "axis-aligned"))
-                perm[i]=nz[1];sgn[i]=col[nz[1]]>0 ? 1 : -1
-            end
-            sort(perm)==[1,2,3] || throw(ArgumentError(
-                "$caller: block #$de rotation is not axis-aligned"))
-            new_ext=ntuple(j->ext[findfirst(==(j),perm)],3)
+        # An axis-aligned frame (local axis i along model axis perm[i] with
+        # sign sgn[i]) is an OCC box with permuted extents whose min corner
+        # moves along every negative image; any other frame places the box
+        # by its rigid motion.
+        perm=zeros(Int,3);sgn=zeros(Int,3)
+        for i in 1:3
+            nz=[j for j in 1:3 if abs(axes[i][j])>0.5]
+            length(nz)==1 && abs(abs(axes[i][nz[1]])-1.0)<=1e-9 || continue
+            perm[i]=nz[1];sgn[i]=axes[i][nz[1]]>0 ? 1 : -1
+        end
+        if sort(perm)==[1,2,3]
             for i in 1:3
                 sgn[i]<0 || continue
-                corner=ntuple(k->corner[k]-
-                    (k==perm[i] ? ext[i] : 0.0),3)
+                corner=ntuple(k->corner[k]-(k==perm[i] ? ext[i] : 0.0),3)
             end
-            ext=new_ext
+            ext=ntuple(j->ext[findfirst(==(j),perm)],3)
+            return [(3,_model_occ_add_box!(m,corner[1],corner[2],corner[3],
+                ext[1],ext[2],ext[3]))]
         end
-        tag=_model_occ_add_box!(m,corner[1],corner[2],corner[3],
-            ext[1],ext[2],ext[3])
+        tag=_model_occ_add_box!(m,0.0,0.0,0.0,L,W,H)
+        linear=ntuple(i->axes[mod1(i,3)][cld(i,3)],9)
+        _model_occ_transform!(m,[(3,tag)],_AffineTransform(linear,corner,
+            NTuple{16,Float64}[],(linear=linear,loc=corner)),caller)
         return [(3,tag)]
     elseif t==158
         length(rec)>=5 || throw(ArgumentError(

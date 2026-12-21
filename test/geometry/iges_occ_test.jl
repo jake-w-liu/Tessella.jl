@@ -133,6 +133,15 @@ end
     # Every curve contributes both endpoint occurrences, plus the file's
     # independent type-116 point (Gmsh: 7 point occurrences).
     @test count(d->d[1]==0,roots)==7
+    # Asked for the top tier only, the importer binds the curves and
+    # leaves the free point out of the model, as Gmsh's _multiBind does.
+    m=GeoModel()
+    roots=Tessella.Model._model_occ_import_iges(m,
+        joinpath(FIXTURES,"iges_occ_curves.igs");highest_dim_only=true)
+    _model_occ_synchronize!(m)
+    @test roots==[(1,1),(1,2),(1,3)]
+    @test count(e->e[1]==0,model_entities(m))==6
+    @test model_bounding_box(m,-1,-1)[6]<2000
 end
 
 @testset "IGES Merge through GEO" begin
@@ -352,6 +361,55 @@ end
         @test_throws "cyclic IGES reference" _model_occ_import_shapes(m,path)
         @test m.occ_kernel==k0
     end
+end
+
+@testset "IGES 124 matrices apply as OpenCASCADE applies them" begin
+    # OpenCASCADE applies only the matrix an entity references, not that
+    # matrix's own DE-7 pointer: Gmsh 4.15.2 places the line under
+    # rotate(90 deg z) then translate(10,0,0) at (0,0,0)-(0,1,0), where
+    # IGES 5.3 composes the chain to (10,0,0)-(10,1,0), and the chained
+    # 190 box where its first matrix alone puts it.
+    m,roots=_iges_import("iges_transform_chain.igs")
+    @test collect(model_bounding_box(m,only(roots)...))≈
+        [0.0,0.0,0.0,0.0,1.0,0.0] atol=1e-6
+    # The chained 190 boxes sit where their first matrix alone puts them,
+    # also when the 142 prefers its parameter curve over the model curve
+    # written at the chain's position; a single composed matrix moves the
+    # box there (Gmsh 4.15.2 boxes).
+    for (name,box) in (
+            ("brep_plane190_chain_box.igs",[-0.5,-0.25,1.0,0.5,0.75,2.0]),
+            ("brep_plane190_chain_three_box.igs",[-0.5,-0.25,1.0,0.5,0.75,2.0]),
+            ("brep_plane190_chain_model_box.igs",[-0.5,-0.25,1.0,0.5,0.75,2.0]),
+            ("brep_plane190_chain_collapsed_box.igs",[1.81,-2.95,3.4,3.45,-1.23,4.8]))
+        m,roots=_iges_import(name)
+        @test collect(model_bounding_box(m,-1,-1))≈box atol=1e-6
+        @test [Tessella.Model._model_occ_get_mass(m,dt...) for dt in roots]≈
+            ones(6) rtol=1e-12
+    end
+end
+
+@testset "IGES 150 blocks follow their local axes" begin
+    # IGES 5.3 section 4.29: the block spans L, W, H along its local X axis
+    # (I1,J1,K1), Z x X and its Z axis (I2,J2,K2); the axes were ignored.
+    mass(m,dt)=Tessella.Model._model_occ_get_mass(m,dt...)
+    m,roots=_iges_import("iges_block_axes.igs")    # X=(0,1,0): 2 along +y
+    @test roots==[(3,1)]
+    @test mass(m,(3,1))≈2.0 rtol=1e-12
+    @test collect(model_bounding_box(m,3,1))≈[-1.,0.,0.,0.,2.,1.] atol=1e-6
+    m,roots=_iges_import("iges_block_rotated.igs") # X=(1,1,0)/sqrt2 at (1,2,3)
+    @test roots==[(3,1)]
+    @test mass(m,(3,1))≈2.0 rtol=1e-12
+    @test collect(model_bounding_box(m,3,1))≈
+        [1-sqrt(0.5),2.0,3.0,1+sqrt(2),2+1.5sqrt(2),4.0] atol=1e-6
+end
+
+@testset "IGES 128 iso-curves weld only on a certified seam" begin
+    # The patch's u=0 and u=1 curves agree at the nine samples v=j/8 but
+    # are 30.93 apart at v=1/16; welding them broke the face (get_mass
+    # threw in constrained_delaunay). Gmsh 4.15.2 keeps 2 points, 4 curves.
+    m,roots=_iges_import("iges_seam_gap_bspline.igs")
+    @test roots==[(2,1)]
+    @test Tuple(count(e->e[1]==d,model_entities(m)) for d in 0:2)==(2,4,1)
 end
 
 @testset "IGES unsupported-entity blockers" begin
