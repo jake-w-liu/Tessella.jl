@@ -53,6 +53,17 @@ function _validate_knots(U::Vector{Float64}, p::Int, ncontrols::Int, caller, nam
     issorted(U) || throw(ArgumentError("$caller: $name knots must be nondecreasing"))
     U[p+1]<U[end-p] || throw(ArgumentError(
         "$caller: $name active knot interval must have positive width"))
+    # A knot repeated more than degree+1 times leaves a span of zero width at
+    # an end of the domain (U=[0,0,1,1,1] with p=1 could not be evaluated at
+    # u=1) or a control without influence. OpenCASCADE rejects such a vector,
+    # as Gmsh's addBSpline does; multiplicity degree+1 inside is a break of
+    # the curve and evaluates on both sides.
+    run=1
+    for k in 2:length(U)
+        run=U[k]==U[k-1] ? run+1 : 1
+        run>p+1 && throw(ArgumentError(
+            "$caller: $name knot $(U[k]) has multiplicity above degree+1 ($(p+1))"))
+    end
     return nothing
 end
 

@@ -194,3 +194,34 @@ end
         end
     end
 end
+
+# A knot repeated more than degree+1 times leaves a span of zero width at an
+# end of the domain or a control without influence: U=[0,0,1,1,1] with p=1
+# was accepted and its evaluation threw at u=1. OpenCASCADE rejects such a
+# vector, as Gmsh's addBSpline does ("BSpline end knot multiplicities should
+# be <= degree + 1"). An interior knot of multiplicity p+1, a break in the
+# curve, still evaluates on both of its sides.
+@testset "NURBS knot multiplicities stop at degree+1" begin
+    points(n)=[(Float64(i),0.0,0.0) for i in 1:n]
+    for (p,U,n) in ((1,[0,0,1,1,1],3),(1,[0,0,0,1,1],3),(2,[0,0,0,1,1,1,1],4),
+                    (2,[0,0,0,0,1,1,1],4),(2,[0,0,0,0.5,0.5,0.5,0.5,1,1,1],7),
+                    (3,[-1,-1,-1,-1,-1,2,2,2,2],5))
+        @test_throws ArgumentError NURBSCurve(p,U,points(n))
+    end
+    message=try
+        NURBSCurve(1,[0,0,1,1,1],points(3));""
+    catch err
+        sprint(showerror,err)
+    end
+    @test occursin("multiplicity",message) && occursin("degree+1",message)
+    controls=[(Float64(i),Float64(j),0.0) for i in 1:3, j in 1:2]
+    @test_throws ArgumentError NURBSSurface(1,1,[0,0,1,1,1],[0,0,1,1],controls)
+    @test_throws ArgumentError NURBSSurface(1,1,[0,0,0.5,1,1],[0,0,0,1],controls)
+    @test_throws ArgumentError bspline_basis(1,1,[0,0,1,1,1],0.5)
+    # Multiplicity degree+1 stays valid, at the ends and inside.
+    broken=NURBSCurve(1,[0,0,0.5,0.5,1,1],[(0.0,0.0,0.0),(1.0,0.0,0.0),(2.0,1.0,0.0),(3.0,1.0,0.0)])
+    @test nurbs_eval(broken,0.25)==(0.5,0.0,0.0)
+    @test nurbs_eval(broken,0.75)==(2.5,1.0,0.0)
+    @test nurbs_eval(broken,1.0)==(3.0,1.0,0.0)
+    @test nurbs_eval(NURBSCurve(2,[0,0,0,1,1,1],points(3)),1.0)==(3.0,0.0,0.0)
+end
