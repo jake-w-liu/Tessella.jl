@@ -870,7 +870,9 @@ end
     end
     mktemp() do path,io
         write(io,"/* unterminated\n"); close(io)
-        @test_throws ArgumentError execute_geo(path)
+        # Gmsh reports the comment left open and keeps what it read.
+        exec=execute_geo(path)
+        @test exec.errors==["End of file in commented region"]
     end
     mktemp() do path,io
         write(io,"Point(1) = {0, 0, 0, 1}};\nPoint(2) = {1, 0, 0, 1};\n")
