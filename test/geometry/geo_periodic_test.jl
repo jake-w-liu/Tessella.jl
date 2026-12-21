@@ -1788,4 +1788,40 @@ end
         G.finalize()
     end
 end
+
+# Counts coordinate reads: the pairing of a periodic face's nodes searched
+# along x only, so a face normal to x compared every master with every slave.
+struct _CountedCoordinates <: AbstractMatrix{Float64}
+    data::Matrix{Float64}
+    reads::Base.RefValue{Int}
+end
+Base.size(c::_CountedCoordinates)=size(c.data)
+Base.getindex(c::_CountedCoordinates,i::Int,j::Int)=(c.reads[]+=1;c.data[i,j])
+
+@testset "periodic node pairing searches along the face, not its normal" begin
+    n=2000
+    for axis in 1:3
+        coordinates=zeros(3,2n)
+        for index in 1:n
+            # a deterministic scatter over the face, no two points alike
+            first_value=mod(index*0.6180339887498949,1.0)
+            second_value=mod(index*0.4142135623730951,1.0)
+            others=[k for k in 1:3 if k!=axis]
+            coordinates[others[1],index]=first_value
+            coordinates[others[2],index]=second_value
+            coordinates[:,n+index]=coordinates[:,index]
+            coordinates[axis,n+index]+=1.0
+        end
+        shift=ntuple(k->k==axis ? 1.0 : 0.0,3)
+        affine=(1.0,0.0,0.0,shift[1],0.0,1.0,0.0,shift[2],
+                0.0,0.0,1.0,shift[3],0.0,0.0,0.0,1.0)
+        constraint=ModelPeriodicConstraint(2,Int32(2),Int32(1),affine,false,1e-12)
+        mesh=(coords=_CountedCoordinates(coordinates,Ref(0)),)
+        pairs=Tessella.Model._model_affine_node_pairs(GeoModel(),mesh,constraint,
+            1:n,n+1:2n,"test")
+        @test pairs.slave_nodes==pairs.master_nodes.+n
+        @test mesh.coords.reads[]<=100n
+    end
+end
+
 end

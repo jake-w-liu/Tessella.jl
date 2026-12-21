@@ -7230,13 +7230,26 @@ function _model_projection_boundary_surface_faces!(
     return output
 end
 
+# The coordinate axis along which `nodes` spread the most.
+function _model_longest_node_axis(coords,nodes)
+    isempty(nodes) && return 1
+    best=1;longest=-Inf
+    for axis in 1:3
+        low=Inf;high=-Inf
+        for node in nodes
+            value=Float64(coords[axis,node])
+            low=min(low,value);high=max(high,value)
+        end
+        high-low>longest && (longest=high-low;best=axis)
+    end
+    return best
+end
+
 function _model_affine_node_pairs(
     m::GeoModel,mesh,constraint::ModelPeriodicConstraint,master_nodes_raw,
     slave_nodes_raw,caller::AbstractString)
     master_nodes=sort!(unique!(Int[Int(node) for node in master_nodes_raw]))
-    slave_nodes=sort!(unique!(Int[Int(node) for node in slave_nodes_raw]);
-        by=node->(mesh.coords[1,node],mesh.coords[2,node],
-                  mesh.coords[3,node],node))
+    slave_nodes=unique!(sort!(Int[Int(node) for node in slave_nodes_raw]))
     length(master_nodes)==length(slave_nodes) || throw(ArgumentError(
         "$caller: periodic $(_model_periodic_entity_label(constraint.dim))" *
         "[$(constraint.slave_entity)] and " *
@@ -7246,8 +7259,14 @@ function _model_affine_node_pairs(
     # Native slave copies reparametrize on their own geometry — pair within
     # the projection residual, not the declaring `atol` alone.
     tolerance=_periodic_coordinate_tolerance(m,constraint.atol)
-    slave_x=Float64[mesh.coords[1,node] for node in slave_nodes]
-    used=Set{Int}()
+    # Search along the slave nodes' longest extent: a face normal to x has
+    # one x for all of its nodes, and searching there compared every master
+    # with every slave.
+    axis=_model_longest_node_axis(mesh.coords,slave_nodes)
+    sort!(slave_nodes;by=node->(mesh.coords[axis,node],node))
+    slave_x=Float64[mesh.coords[axis,node] for node in slave_nodes]
+    used=falses(length(slave_nodes))
+    matched=0
     mapped_slaves=Vector{Int32}(undef,length(master_nodes))
     mapped_masters=Vector{Int32}(undef,length(master_nodes))
     for (index,master_node) in pairs(master_nodes)
@@ -7255,27 +7274,24 @@ function _model_affine_node_pairs(
         expected=_model_affine_point(
             coefficients,translation,master,caller,master_node)
         first_candidate=searchsortedfirst(
-            slave_x,expected[1]-tolerance)
+            slave_x,expected[axis]-tolerance)
         last_candidate=searchsortedlast(
-            slave_x,expected[1]+tolerance)
-        matches=Int[]
-        for position in first_candidate:last_candidate
-            position in eachindex(slave_nodes) || continue
-            slave_node=slave_nodes[position]
-            slave_node in used && continue
+            slave_x,expected[axis]+tolerance)
+        found=0;count=0
+        for position in max(first_candidate,1):min(last_candidate,length(slave_nodes))
+            used[position] && continue
             _model_point_distance(
-                _model_mesh_coordinate(mesh,slave_node),expected)<=
-                tolerance && push!(matches,slave_node)
+                _model_mesh_coordinate(mesh,slave_nodes[position]),expected)<=
+                tolerance && (found=position;count+=1)
         end
-        length(matches)==1 || throw(ArgumentError(
+        count==1 || throw(ArgumentError(
             "$caller: affine image of master node $master_node matches " *
-            "$(length(matches)) unused slave nodes; expected one"))
-        slave_node=only(matches)
-        push!(used,slave_node)
+            "$count unused slave nodes; expected one"))
+        used[found]=true;matched+=1
         mapped_masters[index]=Int32(master_node)
-        mapped_slaves[index]=Int32(slave_node)
+        mapped_slaves[index]=Int32(slave_nodes[found])
     end
-    length(used)==length(slave_nodes) || throw(ErrorException(
+    matched==length(slave_nodes) || throw(ErrorException(
         "$caller: internal periodic node matching was incomplete"))
     return (master_entity=Int(constraint.master_entity),
             slave_nodes=mapped_slaves,master_nodes=mapped_masters,
