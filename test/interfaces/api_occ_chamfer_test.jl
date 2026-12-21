@@ -263,3 +263,52 @@ end
         A.finalize()
     end
 end
+
+@testset "Chamfers keep their shape and numbering on any scale" begin
+    # The chamfer's tolerances were an absolute 1e-7: a 1e-6 cube chamfered
+    # by 1e-7 lost nothing (volume ratio 1.0 for 0.995), two edges failed
+    # and three gave 0.998631 with V-E+F = -1. They are relative to the
+    # solid now. Ratios are the unit cube's (Gmsh 4.15.2: 0.995, 0.990333,
+    # 0.985667; Gmsh crashes on parts below 1e-4).
+    occ=A.model.occ
+    topo()=[(c,Int.(collect(A.model.get_adjacencies(1,c)[2]))) for (_,c) in A.model.get_entities(1)]
+    for (n,ratio,counts) in ((1,0.995,[10,15,7,1]),(2,0.9903333333333333,[11,17,8,1]),
+                             (3,0.9856666666666667,[13,21,10,1]))
+        ref=nothing
+        for (s,off) in ((1.0,0.0),(1e-6,0.0),(1e-3,0.0),(1e3,0.0),(1.0,1e6),(1e-3,1.0))
+            A.initialize(); A.option("General.Terminal",0)
+            try
+                v=occ.add_box(off,off,off,s,s,s); occ.synchronize()
+                e=[1,4,9][1:n]; f=[A.model.get_adjacencies(1,t)[1][1] for t in e]
+                r=occ.chamfer([v],e,f,[0.1s]); occ.synchronize()
+                @test occ.get_mass(3,r[1][2])/s^3≈ratio rtol=(off==0 ? 1e-12 : 1e-9)
+                @test [length(occ.get_entities(d)) for d in 0:3]==counts
+                ref===nothing && (ref=topo())
+                @test topo()==ref
+            finally
+                A.finalize()
+            end
+        end
+    end
+    # a bilinear corner patch on a 1e-5 wedge; on a 1e-6 one it needs an
+    # edge of 7.7e-8, below Precision::Confusion: refused, model unchanged
+    for (s,ok) in ((1e-5,true),(1e-6,false))
+        A.initialize(); A.option("General.Terminal",0)
+        try
+            v=occ.add_wedge(0,0,0,s,s,s); occ.synchronize()
+            es=[5,7,8]; f=[A.model.get_adjacencies(1,t)[1][1] for t in es]
+            if ok
+                r=occ.chamfer([v],es,f,[0.1s]); occ.synchronize()
+                @test occ.get_mass(3,r[1][2])/s^3≈0.485517171730055 rtol=1e-10
+                @test [length(occ.get_entities(d)) for d in 0:3]==[12,19,9,1]
+            else
+                k0=deepcopy(A.CURRENT[].occ_kernel)
+                @test occursin("shorter than Precision::Confusion",
+                               _errtext(()->occ.chamfer([v],es,f,[0.1s])))
+                @test A.CURRENT[].occ_kernel==k0
+            end
+        finally
+            A.finalize()
+        end
+    end
+end

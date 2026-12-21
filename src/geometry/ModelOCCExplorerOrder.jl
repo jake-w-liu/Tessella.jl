@@ -22,7 +22,7 @@
 # of a box's edges (78 cases each) plus the three- and four-edge chains of
 # its faces: face, curve and point tags all equal.
 
-_occ_xp_close(a,b)=_occ_modulus(_occ3_sub(a,b))<=1e-7
+_occ_xp_close(a,b,tol)=_occ_modulus(_occ3_sub(a,b))<=tol
 
 function _occ_xp_faces(kernel,vid)
     out=UInt64[]
@@ -61,9 +61,9 @@ function _occ_xp_plane(kernel,fid)
     return (n,_dot3(n,g.geometry.center))
 end
 
-_occ_xp_same_plane(p,q)=p!==nothing && q!==nothing &&
-    ((_dot3(p[1],q[1])>1-1e-9 && abs(p[2]-q[2])<=1e-7) ||
-     (_dot3(p[1],q[1])< -1+1e-9 && abs(p[2]+q[2])<=1e-7))
+_occ_xp_same_plane(p,q,tol)=p!==nothing && q!==nothing &&
+    ((_dot3(p[1],q[1])>1-1e-9 && abs(p[2]-q[2])<=tol) ||
+     (_dot3(p[1],q[1])< -1+1e-9 && abs(p[2]+q[2])<=tol))
 
 # What the rebuild needs of the solid before the blend: its explorer orders,
 # its planes and its vertex positions (the old shapes may be released).
@@ -135,6 +135,12 @@ end
 # rebuilt wire at its face's first edge, and returns the shapes in the order
 # `_multiBind` numbers them (for `_occ_retag_result!`).
 function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
+    # coincidence on the solid's own scale (Confusion relative to its size)
+    c0=_occ3_scale(reduce(_occ3_add,values(old.vpos)),1.0/length(old.vpos))
+    L=maximum(p->_occ_modulus(_occ3_sub(p,c0)),values(old.vpos))
+    tol=1e-7*L
+    # rounding unit for coordinate ties: a power of two, 1 for L in [0.5,1)
+    Lr=ldexp(1.0,exponent(L)+1)
     faces=_occ_xp_faces(kernel,vid)
     oldset=Set(old.faces)
     fmatch=Dict{UInt64,Union{Nothing,UInt64}}()
@@ -144,7 +150,7 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
         else
             p=_occ_xp_plane(kernel,f)
             fmatch[f]=p===nothing ? nothing :
-                _occ_xp_find(g->_occ_xp_same_plane(p,old.plane[g]),
+                _occ_xp_find(g->_occ_xp_same_plane(p,old.plane[g],tol),
                                      old.faces)
         end
     end
@@ -179,14 +185,14 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
             for v in verts(e)
                 q=_occ3_sub(pos(v),a); t=_dot3(q,d)/L2
                 (-1e-9<=t<=1+1e-9 &&
-                    _occ_modulus(_occ3_sub(q,_occ3_scale(d,t)))<=1e-7) ||
+                    _occ_modulus(_occ3_sub(q,_occ3_scale(d,t)))<=tol) ||
                     (ok=false; break)
             end
             ok && (ematch[e]=oe; break)
         end
     end
     isold(e,v)=(oe=ematch[e]; oe!==nothing &&
-        any(w->_occ_xp_close(pos(v),old.vpos[w]),old.everts[oe]))
+        any(w->_occ_xp_close(pos(v),old.vpos[w],tol),old.everts[oe]))
     unsplit(e)=(oe=ematch[e]; oe!==nothing &&
         length(verts(e))==length(old.everts[oe]) && all(v->isold(e,v),verts(e)))
     vorder=Dict{UInt64,Vector{UInt64}}()
@@ -198,7 +204,7 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
             for w in old.everts[oe]
                 hit=UInt64[]
                 for v in vs
-                    _occ_xp_close(pos(v),old.vpos[w]) && push!(hit,v)
+                    _occ_xp_close(pos(v),old.vpos[w],tol) && push!(hit,v)
                 end
                 push!(vo,only(hit))
             end
@@ -301,7 +307,7 @@ function _occ_explorer_rebuild!(kernel,old::_OCCExplorerSnapshot,vid,blended)
             # between two blends: the lower point first (fits every
             # two-blend corner of the box checked)
             blend_end(e) && (vorder[e]=sort(verts(e),
-                by=v->map(x->round(x;digits=6)+0.0,pos(v))); continue)
+                by=v->map(x->round(x/Lr;digits=6)+0.0,pos(v))); continue)
             vorder[e]=sort(verts(e),by=v->v in s1v ? 0 : 1)
         end
     end

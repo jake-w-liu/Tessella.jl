@@ -3063,7 +3063,7 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
         fnormals[fid]=n
         push!(planes,n); push!(bs,b)
     end
-    overs=_occ_chamfer_verts(planes,bs,c0,L)
+    overs=_occ_chamfer_verts(planes,bs,L)
     isempty(overs) && throw(ArgumentError(
         "$caller: Volume[$vt] faces bound an empty body"))
     # Chamfer half-space per requested edge.
@@ -3139,7 +3139,7 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
     end
     patches=_occ_chamfer_corners!(kernel,vchamfers,face_plane,vert_degree,
                                   nplanes,nbs,caller)
-    verts=_occ_chamfer_verts(nplanes,nbs,c0,L)
+    verts=_occ_chamfer_verts(nplanes,nbs,L)
     isempty(verts) && throw(ArgumentError(
         "$caller: chamfer leaves an empty body"))
     snap=_occ_explorer_snapshot(kernel,vid)
@@ -3158,12 +3158,15 @@ function _occ_chamfer_plan(kernel,vid,vt,curve_tags,surface_tags,pairs,caller)
             blended=blended,patches=patches,tol=tol)
 end
 
-# `_occ_halfspace_verts` on the solid's own scale: the planes are expressed
-# about `c0` in units of `L`, so its 1e-7 tolerances are relative.
-function _occ_chamfer_verts(planes,bs,c0,L)
-    rbs=Float64[(b-_dot3(n,c0))/L for (n,b) in zip(planes,bs)]
-    return NTuple{3,Float64}[_occ3_add(c0,_occ3_scale(y,L))
-                             for y in _occ_halfspace_verts(planes,rbs)]
+# `_occ_halfspace_verts` on the solid's own scale: the plane offsets are
+# divided by the power of two S at or below the solid's size, so its 1e-7
+# tolerances are relative to the solid while every vertex stays bitwise the
+# one the unscaled enumeration gives (scaling by a power of two is exact; a
+# shift to the centroid moved the vertices' last bits and changed meshes).
+function _occ_chamfer_verts(planes,bs,L)
+    S=ldexp(1.0,exponent(L))
+    return NTuple{3,Float64}[_occ3_scale(y,S) for y in
+                             _occ_halfspace_verts(planes,Float64[b/S for b in bs])]
 end
 
 # Rebuild one planned chamfer: the solid is replaced by the half-space
@@ -3258,6 +3261,14 @@ function _occ_chamfer_solid!(m::GeoModel,planes,bs,verts,patches,tol,caller)
     end
     all(n->n==0 || n>=3,nface) || throw(ArgumentError(
         "$caller: chamfer corner patch does not close the solid"))
+    # an edge below Precision::Confusion cannot be built (OpenCASCADE's
+    # vertices coincide there; Gmsh crashes on such parts)
+    for ks in polys, j in eachindex(ks)
+        a=pts[ks[j]]; b=pts[ks[mod1(j+1,length(ks))]]
+        _occ_modulus(_occ3_sub(a,b))>_OCC_CONFUSION || throw(ArgumentError(
+            "$caller: the chamfer makes an edge shorter than " *
+            "Precision::Confusion (1e-7) ¡X scale the model up"))
+    end
     ptags=Dict{Int,Int}()
     for k in eachindex(pts)
         nface[k]>0 && (ptags[k]=_model_occ_add_point!(m,pts[k]...))
