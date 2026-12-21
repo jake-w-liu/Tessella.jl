@@ -1295,6 +1295,7 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
         end
         params=GeoParams(values...)
     end
+    _geo_apply_view_names!(context)
     _execution_context_callback===nothing || _execution_context_callback(context,allocator_state)
     return GeoExecution(model,mesh,params,transfinite_tri,context.values,
                         context.lists,context.strings,
@@ -1693,6 +1694,7 @@ function _exec_geo_statements!(m::GeoModel,statements::Vector{String},
                 context,"Geometry",0,"OldNewReg"),1.0))
             # Live `PostProcessing.NbViews` for `View[PostProcessing.NbViews-1]`.
             nviews=length(get(_GEO_EXEC_VIEWS,context,()))
+            nviews>0 && _geo_apply_view_names!(context)
             get(context.option_numbers,("PostProcessing",0,"NbViews"),0.0)==nviews ||
                 _geo_sync_view_options!(context)
             # `_GeoSyntaxAbort` marks an upstream *syntax error* — the bison
@@ -8506,7 +8508,9 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
                 _geo_yyerror!(context,"Unknown view $index")
                 return nothing
             end
+            before=Int[view.tag for view in store]
             deleteat!(store,index+1)
+            _geo_move_view_options!(context,before)
             return nothing
         end
         _geo_yyerror!(context,"Unknown command 'Delete $base'")
@@ -8518,8 +8522,11 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
                  s))!==nothing
         if tm.captures[1]=="Empty" && tm.captures[2]=="Views"
             store=get(_GEO_EXEC_VIEWS,context,nothing)
-            store===nothing ||
+            if store!==nothing
+                before=Int[view.tag for view in store]
                 filter!(v->!_geo_view_empty(v),store)
+                _geo_move_view_options!(context,before)
+            end
             return nothing
         end
         _geo_yyerror!(context,
@@ -13597,10 +13604,23 @@ function _geo_next_view_tag!(context)
     return tag
 end
 
-function _geo_retag_view(view,tag)
+function _geo_retag_view(view,tag;name=view.name)
     post=getfield(parentmodule(@__MODULE__),:Post)
-    return post.PosView(view.name;tag,time=view.time,elements=view.elements,texts=view.texts,
+    return post.PosView(name;tag,time=view.time,elements=view.elements,texts=view.texts,
         interpolations=view.interpolations,scheme_positions=view.scheme_positions)
+end
+
+# `View[i].Name` is the view's own name (`PViewData::setName`/`getName`): the
+# option is filled from the view list, and an assignment renames the view.
+function _geo_apply_view_names!(context::_GeoNumericContext)
+    store=get(_GEO_EXEC_VIEWS,context,())
+    for (index,view) in enumerate(store)
+        name=get(context.option_strings,("View",index-1,"Name"),nothing)
+        (name===nothing || name==view.name) && continue
+        view isa _GeoSessionView ? (view.data.name=name) :
+            (store[index]=_geo_retag_view(view,view.tag;name))
+    end
+    return nothing
 end
 
 # The numbers of one `.pos` record inside a `.geo` View block. A list of
@@ -13700,6 +13720,7 @@ function _geo_sync_view_options!(context::_GeoNumericContext)
     store=get(_GEO_EXEC_VIEWS,context,())
     context.option_numbers[("PostProcessing",0,"NbViews")]=Float64(length(store))
     for (index,view) in enumerate(store)
+        context.option_strings[("View",index-1,"Name")]=String(view.name)
         lo=Inf;hi=-Inf;steps=1
         try
             steps=max(1,length(view.time))
@@ -13982,37 +14003,40 @@ function _geo_plugin_run!(api,name,m,context,caller)
     return nothing
 end
 
-# `Save View[i] "file";` — upstream `PView::write` exports one post-processing
-# view; the execution view list serializes the parsed `.pos` record table.
-# `Print` is not a view verb upstream ("Unknown operation 'Print' on view N").
-# Flat text view export — upstream `PViewData::writeTXT` emits one row per
-# node: `step time ent ele x y z v1 v2 ...`. List-parsed views carry a
-# single entity/step, so `step`/`ent` are 0 and `ele` is the flat element
-# index; `time` is the step time (0 here).
-function _geo_view_write_txt(file::AbstractString,view)
-    fmt(v)=isa(v,AbstractFloat) ?
-        _printf_format(Format("%.16g"),v) : v
-    open(file,"w") do io
-        nsteps=isempty(view.elements) ? 0 :
-            maximum(e->size(e.values,3),view.elements)
-        for step in 1:nsteps
-            for (ele,e) in enumerate(view.elements)
-                size(e.values,3)<step && continue
-                for node in axes(e.coords,2)
-                    print(io,step-1," ",fmt(0.0)," 0 ",ele-1," ",
-                          fmt(e.coords[1,node])," ",fmt(e.coords[2,node])," ",
-                          fmt(e.coords[3,node])," ")
-                    for comp in axes(e.values,1)
-                        print(io,fmt(e.values[comp,node,step])," ")
-                    end
-                    print(io,"\n")
-                end
+# `PostProcessing.Format` codes of `PView::write`; 10, the default, takes the
+# file name's extension.
+const _GEO_VIEW_FORMATS=Dict{Int,String}(0=>".pos",1=>".pos",2=>".pos",3=>".stl",
+    4=>".txt",5=>".msh",6=>".med",7=>".x3d")
+const _GEO_VIEW_WRITE_OPTIONS=("Mesh.MshFileVersion","PostProcessing.Binary",
+    "PostProcessing.SaveMesh","PostProcessing.SaveInterpolationMatrices")
+
+# Runs a read-only view operation of the API against the script's views, with
+# the script's values of the options the view writers read.
+function _geo_view_export(operation,context,caller)
+    api=getfield(parentmodule(@__MODULE__),:API)
+    store=get!(_GEO_EXEC_VIEWS,context,Any[])
+    maximum_tag=get(_GEO_EXEC_VIEW_MAX,context,maximum((view.tag for view in store);init=-1))
+    errors=lock(api.STATE_LOCK) do
+        saved=Dict(key=>api.OPTIONS[key] for key in _GEO_VIEW_WRITE_OPTIONS)
+        try
+            for key in _GEO_VIEW_WRITE_OPTIONS
+                family,member=split(key,'.';limit=2)
+                value=_geo_option_number(context,String(family),0,String(member))
+                value===nothing || (api.OPTIONS[key]=value)
             end
+            last(api._geo_view_operation!(()->operation(api),store,maximum_tag,caller))
+        finally
+            merge!(api.OPTIONS,saved)
         end
     end
+    for message in errors;_geo_msg_error!(context,message);end
     return nothing
 end
 
+# `Save View[i] "file";` — `PView::write` exports one post-processing view
+# with the writers of `API.view.write`. `.stl` holds the triangles and split
+# quadrangles of the view, and an extension without a view format takes the
+# flat text of `PViewData::writeTXT`.
 function _geo_exec_save_view!(kind::AbstractString,index_src::AbstractString,
                               file_src::AbstractString,
                               context::_GeoNumericContext)
@@ -14032,32 +14056,62 @@ function _geo_exec_save_view!(kind::AbstractString,index_src::AbstractString,
     end
     file=_geo_fix_relative_path(context.file_name,
         _geo_eval_string(file_src,context,caller))
-    extension=lowercase(splitext(file)[2])
-    post=getfield(parentmodule(@__MODULE__),:Post)
+    format=_geo_signed_gmsh_int_value(something(_geo_option_number(
+        context,"PostProcessing",0,"Format"),10.0),caller)
+    extension=format==10 ? lowercase(splitext(file)[2]) :
+        get(_GEO_VIEW_FORMATS,format,nothing)
+    extension===nothing &&
+        return _geo_msg_error!(context,"Unknown view format $format")
+    parent=dirname(abspath(file))
+    isdir(parent) || return _geo_msg_error!(context,"Unable to open file '$file'")
     view=store[index+1]
-    if view isa _GeoSessionView
-        api=getfield(parentmodule(@__MODULE__),:API)
-        _geo_view_operation!(context,caller) do
-            api.view.write(view.tag,file)
-        end
-        return nothing
+    api=getfield(parentmodule(@__MODULE__),:API)
+    model_based=view isa _GeoSessionView &&
+        api._view_data_owner(view.data).model_kind!==nothing
+    if extension==".med"
+        return _geo_msg_error!(context,model_based ?
+            "MED export of a post-processing view is not implemented" :
+            "MED export only available for mesh-based post-processing views")
+    elseif extension==".x3d"
+        return _geo_msg_error!(context,
+            "X3D export of a post-processing view is not implemented")
+    elseif extension==".pos" && !model_based && !isempty(view.interpolations)
+        # `PViewDataList::writePOS` refuses scheme-bound datasets.
+        return _geo_msg_error!(context,
+            "Cannot export datasets with interpolation matrices in " *
+            "old POS format: consider using the new mesh-based " *
+            "format instead, or select 'Adapt post-processing data' " *
+            "before exporting")
     end
-    if extension==".pos"
-        # Upstream refuses to serialize scheme-bound datasets to old POS
-        # format (its `PViewDataList::writePOS` guard) — a `Msg::Error`.
-        if !isempty(view.interpolations)
-            _geo_msg_error!(context,
-                "Cannot export datasets with interpolation matrices in " *
-                "old POS format: consider using the new mesh-based " *
-                "format instead, or select 'Adapt post-processing data' " *
-                "before exporting")
-            return nothing
+    post=getfield(parentmodule(@__MODULE__),:Post)
+    tag=Int(view.tag)
+    _geo_view_export(context,caller) do api
+        if extension==".stl"
+            elements=if model_based
+                # The records `writePOS` lists are the ones `writeSTL` visits.
+                mktempdir(parent) do staging
+                    records=joinpath(staging,"view.pos")
+                    api.view.write(tag,records)
+                    only(post.read_pos(records)).elements
+                end
+            else
+                api._native_list_view_records(api._session_view(tag,caller),caller)
+            end
+            post.write_view_stl(file,elements) ||
+                _geo_msg_error!(context,"No surface elements to save")
+        elseif extension in (".pos",".msh",".csv",".vtk",".txt") &&
+                lowercase(splitext(file)[2])==extension
+            api.view.write(tag,file)
+        else
+            # A format chosen by number, or the text of any other extension.
+            written=extension in (".pos",".msh",".csv",".vtk") ? extension : ".txt"
+            mktempdir(parent) do staging
+                output=joinpath(staging,"view"*written)
+                api.view.write(tag,output)
+                Base.rename(output,file)
+            end
         end
-        post.write_pos(file,view)
-        return nothing
     end
-    # Every other extension takes upstream's flat-text export.
-    _geo_view_write_txt(file,view)
     return nothing
 end
 
@@ -14082,114 +14136,71 @@ function _geo_exec_alias_view!(kind::AbstractString,index_src::AbstractString,
     return nothing
 end
 
-# `Combine ElementsFromAllViews|ElementsByViewName|TimeStepsByViewName` —
-# upstream `PView::combine`. Element rows concatenate into `all_Combine` or
-# per-name `{name}_Combine` views; the time-step mode instead zips aligned
-# element rows and appends one value step per source view.
-function _geo_combine_elements(views,combine_timesteps::Bool,caller,name)
-    if !combine_timesteps
-        elements=Any[]
-        for v in views
-            append!(elements,v.elements)
+# `View[i].X` options are stored by list index but belong to the view, so an
+# operation that removes or adds views moves them along. `before` holds the
+# view tags of the old list; a view made by the operation brings its options
+# with it (`PostProcessing.CombineCopyOptions`).
+function _geo_move_view_options!(context::_GeoNumericContext,before::Vector{Int})
+    store=get(_GEO_EXEC_VIEWS,context,())
+    Int[view.tag for view in store]==before && return nothing
+    position=Dict(Int(view.tag)=>index-1 for (index,view) in enumerate(store))
+    for table in (context.option_numbers,context.option_strings,context.option_colors)
+        entries=[(key,value) for (key,value) in table if key[1]=="View"]
+        for (key,_) in entries;delete!(table,key);end
+        for ((_,index,member),value) in entries
+            target=0<=index<length(before) ? get(position,before[index+1],-1) : -1
+            target>=0 && (table[("View",target,member)]=value)
         end
-        return elements,copy(views[1].time)
     end
-    n=length(views[1].elements)
-    all(v->length(v.elements)==n,views) || throw(ArgumentError(
-        "$caller: views named $(repr(name)) carry different element " *
-        "counts and cannot be combined as time steps"))
-    elements=Any[]
-    for j in 1:n
-        e0=views[1].elements[j]
-        vals=e0.values
-        for k in 2:length(views)
-            e=views[k].elements[j]
-            # Upstream zips rows by position — the first view's geometry is
-            # authoritative; only the record family must be compatible.
-            (e.kind==e0.kind && size(e.values,1)==size(e0.values,1) &&
-             size(e.values,2)==size(e0.values,2)) ||
-                throw(ArgumentError(
-                    "$caller: element row $j does not align across the " *
-                    "views named $(repr(name))"))
-            vals=cat(vals,e.values;dims=3)
+    for (index,view) in enumerate(store)
+        (Int(view.tag) in before || !(view isa _GeoSessionView)) && continue
+        for (member,value) in view.data.numbers
+            haskey(_GEO_NUMBER_OPTION_TABLE["View"],member) &&
+                (context.option_numbers[("View",index-1,member)]=value)
         end
-        push!(elements,typeof(e0)(e0.kind,e0.coords,vals;
-            suffix=e0.suffix,scheme=e0.scheme))
+        for (member,value) in view.data.strings
+            haskey(_GEO_STRING_OPTION_TABLE["View"],member) &&
+                (context.option_strings[("View",index-1,member)]=value)
+        end
     end
-    # Each source contributes one step per its own step count. A view with no
-    # explicit time table contributes its index (upstream emits implicit step
-    # numbers); explicit `TIME{...}` values pass through.
-    time=Float64[]
-    for (k,v) in enumerate(views)
-        append!(time,(isempty(v.time) || v.time==[0.0]) ?
-            Float64[k-1] : v.time)
-    end
-    return elements,time
+    return nothing
 end
 
-function _geo_combine_view(post,views,name,combine_timesteps::Bool,caller)
-    elements,time=_geo_combine_elements(views,combine_timesteps,caller,name)
-    texts=Any[];interpolations=Any[];scheme_positions=Int[]
-    for v in views
-        append!(texts,v.texts)
-        append!(interpolations,[copy(entry) for entry in v.interpolations])
-        append!(scheme_positions,v.scheme_positions)
-    end
-    return post.PosView(name;
-        time=time,elements=elements,texts=texts,
-        interpolations=interpolations,scheme_positions=scheme_positions)
-end
+# `Combine <mode>;` runs `PView::combine(time, how, remove, copyOptions)`:
+# groups of at least two views merge into `all_Combine`, `visible_Combine` or
+# `<name>_Combine`, appended to the list; the sources go away unless
+# `PostProcessing.CombineRemoveOriginal` is 0. A single view stays as it is.
+const _GEO_COMBINE_MODES=Dict{String,NTuple{2,String}}(
+    "ElementsFromAllViews"=>("elements","all"),"Views"=>("elements","all"),
+    "ElementsFromVisibleViews"=>("elements","visible"),
+    "ElementsByViewName"=>("elements","name"),
+    "TimeStepsFromAllViews"=>("steps","all"),
+    "TimeStepsFromVisibleViews"=>("steps","visible"),
+    "TimeStepsByViewName"=>("steps","name"),"TimeSteps"=>("steps","name"))
 
 function _geo_exec_combine!(mode_src::AbstractString,
                             context::_GeoNumericContext)
     caller="execute_geo: Combine"
-    mode=strip(mode_src)
-    mode=mode=="Views" ? "ElementsFromAllViews" :
-         mode=="TimeSteps" ? "TimeStepsByViewName" : mode
-    if !(mode in ("ElementsFromAllViews","ElementsByViewName",
-                  "TimeStepsByViewName","TimeStepsFromAllViews"))
-        # `yymsg(0, "Unknown 'Combine' command")` — recoverable.
-        _geo_yyerror!(context,"Unknown 'Combine' command")
-        return nothing
-    end
+    mode=get(_GEO_COMBINE_MODES,String(strip(mode_src)),nothing)
+    # `yymsg(0, "Unknown 'Combine' command")` — recoverable.
+    mode===nothing && return _geo_yyerror!(context,"Unknown 'Combine' command")
     store=get(_GEO_EXEC_VIEWS,context,nothing)
     (store===nothing || isempty(store)) && return nothing
-    if any(view->view isa _GeoSessionView,store)
-        api=getfield(parentmodule(@__MODULE__),:API)
-        _geo_view_operation!(context,caller) do
-            api.view.combine(mode in ("TimeStepsByViewName","TimeStepsFromAllViews") ? "steps" : "elements",
-                mode in ("ElementsFromAllViews","TimeStepsFromAllViews") ? "all" : "name")
+    api=getfield(parentmodule(@__MODULE__),:API)
+    option(name)=!iszero(something(
+        _geo_option_number(context,"PostProcessing",0,name),1.0))
+    before=Int[view.tag for view in store]
+    _geo_view_operation!(context,caller) do
+        # `Visible` selects the views, and a merged view copies the options
+        # of its first source.
+        for ((family,index,member),value) in context.option_numbers
+            family=="View" && 0<=index<length(before) &&
+                !(member in ("Min","Max","NbTimeStep")) || continue
+            api.SESSION_VIEWS[before[index+1]].numbers[member]=value
         end
-        return nothing
+        api.view.combine(mode...,option("CombineRemoveOriginal"),option("CombineCopyOptions"))
     end
-    post=getfield(parentmodule(@__MODULE__),:Post)
-    if mode in ("ElementsFromAllViews","TimeStepsFromAllViews")
-        combined=_geo_combine_view(post,store,"all_Combine",
-            mode=="TimeStepsFromAllViews",caller)
-        empty!(store);push!(store,combined)
-        return nothing
-    end
-    # By-name modes: single-name views stay in place; each multi-view name
-    # produces one appended `{name}_Combine` view in encounter order.
-    order=String[];groups=Dict{String,Vector{Any}}()
-    for v in store
-        if !haskey(groups,v.name)
-            groups[v.name]=Any[];push!(order,v.name)
-        end
-        push!(groups[v.name],v)
-    end
-    singles=Any[];combined_views=Any[]
-    for name in order
-        g=groups[name]
-        if length(g)==1
-            push!(singles,g[1])
-        else
-            push!(combined_views,_geo_combine_view(post,g,name*"_Combine",
-                mode=="TimeStepsByViewName",caller))
-        end
-    end
-    empty!(store)
-    append!(store,singles);append!(store,combined_views)
+    _geo_move_view_options!(context,before)
     return nothing
 end
 

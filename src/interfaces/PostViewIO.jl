@@ -11,7 +11,7 @@ using ..SizeField: PostViewField, PostViewAnisoField, AbstractField
 using ..Elements: lagrange_nodes
 using ..IO: _GEO_NUMBER_OPTION_TABLE, _msg_log_write
 using LinearAlgebra: inv
-using Printf: @sprintf
+using Printf: @printf, @sprintf
 
 export PosElement, PosScheme, PosText, PosView, read_pos, write_pos,
        postview_field
@@ -1730,6 +1730,35 @@ function write_pos(path::AbstractString,views::AbstractVector)
 end
 write_pos(path::AbstractString,view::PosView)=write_pos(path,PosView[view])
 write_pos(path::AbstractString,view::View)=write_pos(path,PosView[PosView(view)])
+
+# `PViewData::writeSTL`: one facet per triangle and two per quadrangle of the
+# view, whatever its values. Returns false, leaving an empty file like Gmsh,
+# when the view has no such element.
+function write_view_stl(path::AbstractString,elements)
+    faces=[element.coords for element in elements if
+        element.kind in (:triangle,:quadrangle) && size(element.coords,2) in (3,4)]
+    text=sprint() do io
+        isempty(faces) && return nothing
+        println(io,"solid Created by Gmsh")
+        for x in faces
+            a=(x[1,2]-x[1,1],x[2,2]-x[2,1],x[3,2]-x[3,1])
+            b=(x[1,3]-x[1,1],x[2,3]-x[2,1],x[3,3]-x[3,1])
+            n=(a[2]*b[3]-a[3]*b[2],a[3]*b[1]-a[1]*b[3],a[1]*b[2]-a[2]*b[1])
+            length2=sqrt(n[1]^2+n[2]^2+n[3]^2)
+            length2>0 && (n=n./length2)
+            for corners in (size(x,2)==4 ? ((1,2,3),(1,3,4)) : ((1,2,3),))
+                @printf(io,"facet normal %g %g %g\n  outer loop\n",n...)
+                for k in corners
+                    @printf(io,"    vertex %g %g %g\n",x[1,k],x[2,k],x[3,k])
+                end
+                print(io,"  endloop\nendfacet\n")
+            end
+        end
+        println(io,"endsolid Created by Gmsh")
+    end
+    write(path,text)
+    return !isempty(faces)
+end
 
 """
     postview_field(view::PosView; kwargs...) -> AbstractField

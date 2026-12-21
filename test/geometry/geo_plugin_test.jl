@@ -280,3 +280,116 @@ end
     @test isempty(ex0.views)
 end
 end
+
+# The expected files are those of Gmsh 4.15.2 for the same scripts.
+@testset ".geo Save View formats" begin
+    dir=mktempdir()
+    geo=joinpath(dir,"formats.geo")
+    write(geo,"""
+        View "a" {
+          ST(0,0,0,1,0,0,0,1,0){1,2,3,4,5,6};
+          SP(2,0,0){7,8};
+          VQ(0,0,1,1,0,1,1,1,1,0,1,1){1,0,0, 0,1,0, 0,0,1, 1,1,1, 2,0,0, 0,2,0, 0,0,2, 2,2,2};
+          SL(0,0,0,1,1,0){0.5,0.25,1,2};
+        };
+        View "pts" { SP(2,0,0){7}; };
+        Save View[0] "a.txt"; Save View[0] "a.foo"; Save View[0] "a.pos";
+        Save View[0] "a.msh"; Save View[0] "a.stl";
+        PostProcessing.Format = 3; Save View[0] "a.out"; PostProcessing.Format = 10;
+        Save View[1] "pts.stl"; Save View[0] "a.med"; Save View[0] "a.x3d";
+        Save View[0] "missing/a.pos";
+        """)
+    ex=execute_geo(geo)
+    text(name)=replace(read(joinpath(dir,name),String),"\r\n"=>"\n")
+    # One row per element and step (`PViewData::writeTXT`), element types in
+    # Gmsh's order; the step index stands for a missing time.
+    @test text("a.txt")=="0 0 0 0 2 0 0 7 \n"*
+        "0 0 0 1 0 0 0 0.5 0 0 0 1 1 1 0 0.25 \n"*
+        "0 0 0 2 0 0 0 1 0 0 0 2 1 0 0 2 0 0 0 2 0 1 0 3 \n"*
+        "0 0 0 3 0 0 1 1 0 0 0 0 0 3 1 0 1 0 1 0 0 0 0 3 1 1 1 0 0 1 0 0 0 3 0 1 1 1 1 1 \n"*
+        "1 1 0 0 2 0 0 8 \n"*
+        "1 1 0 1 0 0 0 1 1 1 0 1 1 1 0 2 \n"*
+        "1 1 0 2 0 0 0 4 1 1 0 2 1 0 0 5 1 1 0 2 0 1 0 6 \n"*
+        "1 1 0 3 0 0 1 2 0 0 1 1 0 3 1 0 1 0 2 0 1 1 0 3 1 1 1 0 0 2 1 1 0 3 0 1 1 2 2 2 \n"
+    @test text("a.foo")==text("a.txt")
+    @test text("a.pos")=="View \"a\" {\nTIME{0,1};\nSP(2,0,0){7,8};\n"*
+        "SL(0,0,0,1,1,0){0.5,0.25,1,2};\nST(0,0,0,1,0,0,0,1,0){1,2,3,4,5,6};\n"*
+        "VQ(0,0,1,1,0,1,1,1,1,0,1,1){1,0,0,0,1,0,0,0,1,1,1,1,2,0,0,0,2,0,0,0,2,2,2,2};\n};\n"
+    @test startswith(text("a.msh"),"\$MeshFormat\n2.2 0 8\n\$EndMeshFormat\n\$Nodes\n9\n")
+    @test count("\$ElementNodeData\n1\n\"a\"\n",text("a.msh"))==2
+    @test text("a.stl")=="""
+        solid Created by Gmsh
+        facet normal 0 0 1
+          outer loop
+            vertex 0 0 0
+            vertex 1 0 0
+            vertex 0 1 0
+          endloop
+        endfacet
+        facet normal 0 0 1
+          outer loop
+            vertex 0 0 1
+            vertex 1 0 1
+            vertex 1 1 1
+          endloop
+        endfacet
+        facet normal 0 0 1
+          outer loop
+            vertex 0 0 1
+            vertex 1 1 1
+            vertex 0 1 1
+          endloop
+        endfacet
+        endsolid Created by Gmsh
+        """
+    @test text("a.out")==text("a.stl")
+    @test filesize(joinpath(dir,"pts.stl"))==0
+    @test !ispath(joinpath(dir,"a.med")) && !ispath(joinpath(dir,"a.x3d"))
+    @test ex.errors[1:3]==["No surface elements to save",
+        "MED export only available for mesh-based post-processing views",
+        "X3D export of a post-processing view is not implemented"]
+    @test startswith(ex.errors[4],"Unable to open file ") && length(ex.errors)==4
+    # The export reads the views; the script keeps them as they are.
+    @test [view.name for view in ex.views]==["a","pts"]
+end
+
+@testset ".geo Combine follows PView::combine" begin
+    dir=mktempdir()
+    nl=Sys.iswindows() ? "\r\n" : "\n"
+    run(source)=(geo=joinpath(dir,"combine.geo");write(geo,source);execute_geo(geo))
+    names(ex)=[view.name for view in ex.views]
+    # A group of one view is not combined.
+    single=run("View \"alpha\" { SP(0,0,0){1}; SP(1,0,0){2}; };\nCombine ElementsFromAllViews;")
+    @test names(single)==["alpha"] && isempty(single.errors)
+    pair="View \"alpha\" { SP(0,0,0){1}; };\nView \"beta\" { SP(1,0,0){2}; };\n"
+    keep=run(pair*"PostProcessing.CombineRemoveOriginal = 0;\nCombine ElementsFromAllViews;")
+    @test names(keep)==["alpha","beta","all_Combine"]
+    @test names(run(pair*"Combine Views;"))==["all_Combine"]
+    # Only visible views take part, and a view keeps its options when its
+    # index changes.
+    visible=run(pair*"""
+        View "gamma" { SP(2,0,0){3}; };
+        View[1].Visible = 0;
+        Combine ElementsFromVisibleViews;
+        first = View[0].Visible; second = View[1].Visible;
+        Save View[1] "visible.pos";
+        """)
+    @test names(visible)==["beta","visible_Combine"] && isempty(visible.errors)
+    @test visible.values["first"]==0.0 && visible.values["second"]==1.0
+    @test read(joinpath(dir,"visible.pos"),String)==
+        "View \"visible_Combine\" {"*nl*"SP(0,0,0){1};"*nl*"SP(2,0,0){3};"*nl*"};"*nl
+    steps=run(pair*"Combine TimeStepsFromVisibleViews; Save View[0] \"steps.pos\";")
+    @test names(steps)==["visible_Combine"]
+    @test occursin("SP(0,0,0){1,2};",read(joinpath(dir,"steps.pos"),String))
+    # `TimeSteps` is the by-name form; `View[i].Name` is the name it groups by.
+    renamed=run(pair*"""
+        View[1].Name = "alpha"; before = StrCmp(View[1].Name, "alpha");
+        Combine TimeSteps;
+        after = StrCmp(View[0].Name, "alpha_Combine");
+        """)
+    @test names(renamed)==["alpha_Combine"]
+    @test renamed.values["before"]==0.0 && renamed.values["after"]==0.0
+    # Deleting a view moves the options of the later ones down.
+    moved=run(pair*"View[1].Visible = 0; Delete View[0]; v = View[0].Visible;")
+    @test names(moved)==["beta"] && moved.values["v"]==0.0
+end
