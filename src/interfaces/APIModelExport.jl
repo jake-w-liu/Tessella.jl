@@ -568,8 +568,8 @@ Physical groups select mesh elements unless there are no memberships or
 `Mesh.SaveAll` is enabled. `Mesh.ScalingFactor` scales mesh coordinates.
 MSH 4.1 preserves public tags, group zero, unused nodes on selected entities
 and supported periodic, partition, ghost and mesh data records. Like Gmsh, it
-leaves out the parametric coordinates of the nodes unless
-`Mesh.SaveParametric` is set. MSH 2.2
+leaves out the parametric coordinates of the nodes; `Mesh.SaveParametric = 1`
+in a GEO file and the command-line flag `-save_parametric` add them. MSH 2.2
 writes referenced nodes only and clears element memberships with
 `Mesh.SaveAll = 1`. It rejects partition metadata. To keep stored element
 tags in place of dense numbering, set `Mesh.PreserveNumberingMsh2 = 1`.
