@@ -279,3 +279,54 @@ end
         A.finalize()
     end
 end
+
+@testset "Volumes from NURBS-converted faces integrate their trimmed caps" begin
+    # A cylinder converted to NURBS and rebuilt with add_volume from its three
+    # faces: the volume integrated a trimmed cap patch over its whole square
+    # and gave 6.855457 instead of 2π (Gmsh 4.15.2 6.337, off by its own
+    # conversion). The face's trim bounds the integration, as on the area path.
+    occ=_occ_setup()
+    try
+        A.option("General.Terminal",0)
+        occ.add_cylinder(0,0,0,0,0,2,1.0;tag=1); occ.convert_to_nurbs([(3,1)])
+        occ.synchronize()
+        sl=occ.add_surface_loop([1,2,3]); v=occ.add_volume([sl])
+        occ.synchronize()
+        @test occ.get_mass(3,v)≈2π rtol=1e-9
+        c=occ.get_center_of_mass(3,v)
+        @test maximum(abs.(collect(c).-[0.0,0.0,1.0]))<=1e-9
+    finally
+        A.finalize()
+    end
+end
+
+@testset "NURBS-converted Boolean pieces keep their measures" begin
+    # convert_to_nurbs keeps a face's trimming wire; the converted pieces of a
+    # cylinder, cone, sphere and torus cut by a box were integrated over their
+    # whole patch instead (the cylinder piece measured 8.8986 for 2.3470, face
+    # areas off by up to 30). The converted record keeps its analytic chart
+    # maps, so it measures as the analytic face it represents.
+    for (label,make) in (("cylinder",occ->occ.add_cylinder(0,0,0,0,0,2,1)),
+                         ("cone",occ->occ.add_cone(0,0,0,0,0,2,1,0.3)),
+                         ("sphere",occ->occ.add_sphere(0,0,0,1)),
+                         ("torus",occ->occ.add_torus(0,0,0,2,0.5)))
+        occ=_occ_setup()
+        try
+            A.option("General.Terminal",0)
+            a=make(occ); b=occ.add_box(0.2,-3,-1,4,6,4)
+            out,_=occ.intersect([(3,a)],[(3,b)])
+            v=only(t for (d,t) in out if d==3)
+            occ.synchronize()
+            V=occ.get_mass(3,v); c=occ.get_center_of_mass(3,v)
+            faces=sort([abs(t) for (_,t) in A.model.get_boundary([(3,v)],false,false)])
+            areas=sort([occ.get_mass(2,f) for f in faces])
+            occ.convert_to_nurbs([(3,v)]); occ.synchronize()
+            @test occ.get_mass(3,v)≈V rtol=1e-7
+            @test maximum(abs.(collect(occ.get_center_of_mass(3,v)).-collect(c)))<=1e-6
+            faces2=sort([abs(t) for (_,t) in A.model.get_boundary([(3,v)],false,false)])
+            @test sort([occ.get_mass(2,f) for f in faces2])≈areas rtol=1e-7
+        finally
+            A.finalize()
+        end
+    end
+end
