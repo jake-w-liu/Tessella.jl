@@ -58,7 +58,8 @@ function _model_occ_dist_materialize!(sm::GeoModel,kernel,dim,id,
                                       seen::Set{UInt64},caller;
                                       snap::Union{Nothing,
                                           Vector{NTuple{3,Float64}}}=nothing,
-                                      untyped_defaults::Bool=false)
+                                      untyped_defaults::Bool=false,
+                                      wound_holes::Bool=false)
     dim==0 && begin
         tag=_model_occ_shape_tag(kernel,id,caller)
         id in seen || begin
@@ -86,9 +87,9 @@ function _model_occ_dist_materialize!(sm::GeoModel,kernel,dim,id,
                 sm.curve_geometry[tag]=shape.geometry.geometry
             end
             _model_occ_dist_materialize!(sm,kernel,0,a,seen,caller;
-                snap=snap,untyped_defaults=untyped_defaults)
+                snap=snap,untyped_defaults=untyped_defaults,wound_holes=wound_holes)
             _model_occ_dist_materialize!(sm,kernel,0,b,seen,caller;
-                snap=snap,untyped_defaults=untyped_defaults)
+                snap=snap,untyped_defaults=untyped_defaults,wound_holes=wound_holes)
         end
         return [(1,tag)]
     end
@@ -97,7 +98,7 @@ function _model_occ_dist_materialize!(sm::GeoModel,kernel,dim,id,
         for (edge_id,_) in kernel.shapes[id].geometry.uses
             append!(units,_model_occ_dist_materialize!(
                 sm,kernel,1,edge_id,seen,caller;
-                snap=snap,untyped_defaults=untyped_defaults))
+                snap=snap,untyped_defaults=untyped_defaults,wound_holes=wound_holes))
         end
         push!(seen,id)
         return units
@@ -112,7 +113,7 @@ function _model_occ_dist_materialize!(sm::GeoModel,kernel,dim,id,
             for wire_id in shape.children, (edge_id,_) in
                 kernel.shapes[wire_id].geometry.uses
                 _model_occ_dist_materialize!(sm,kernel,1,edge_id,seen,
-                    caller;snap=snap,untyped_defaults=untyped_defaults)
+                    caller;snap=snap,untyped_defaults=untyped_defaults,wound_holes=wound_holes)
             end
             loops=Int[]
             for (index,wire_id) in enumerate(shape.children)
@@ -120,7 +121,14 @@ function _model_occ_dist_materialize!(sm::GeoModel,kernel,dim,id,
                 signed=Int[(reverse ? -1 : 1)*_model_occ_shape_tag(
                                kernel,edge,caller)
                            for (edge,reverse) in wire.geometry.uses]
-                index>1 && (signed=[-s for s in Iterators.reverse(signed)])
+                # a hole loop runs against the outer one; with `wound_holes`
+                # a hole the producer stored in hole direction (a Boolean's)
+                # keeps its traversal — reversing it wound the hole like the
+                # outer wire, so a point above a cut face's hole projected
+                # into the hole (distance 0.5 for Gmsh's 0.7071)
+                index>1 && (!wound_holes ||
+                    _model_occ_hole_stored_outer_like(kernel,id,wire_id)) &&
+                    (signed=[-s for s in Iterators.reverse(signed)])
                 ordered=_sort_curve_loop(sm,signed,caller)
                 loop=_alloc_curve_loop_tag(sm,0,caller)
                 sm.loops[loop]=ordered
@@ -173,7 +181,7 @@ function _model_occ_dist_materialize!(sm::GeoModel,kernel,dim,id,
         for (face_id,_) in kernel.shapes[id].geometry.uses
             append!(units,_model_occ_dist_materialize!(
                 sm,kernel,2,face_id,seen,caller;
-                snap=snap,untyped_defaults=untyped_defaults))
+                snap=snap,untyped_defaults=untyped_defaults,wound_holes=wound_holes))
         end
         push!(seen,id)
         return units
@@ -191,7 +199,7 @@ function _model_occ_dist_materialize!(sm::GeoModel,kernel,dim,id,
                            kernel.shapes[shell_id].geometry.uses]
             for (fid,_) in kernel.shapes[shell_id].geometry.uses
                 _model_occ_dist_materialize!(sm,kernel,2,fid,seen,caller;
-                    snap=snap,untyped_defaults=untyped_defaults)
+                    snap=snap,untyped_defaults=untyped_defaults,wound_holes=wound_holes)
             end
             loop=_alloc_surface_loop_tag(sm,0,caller)
             sm.surface_loops[loop]=signed
@@ -260,7 +268,7 @@ function _model_occ_get_closest_entities(m::GeoModel,x,y,z,dim_tags,n)
     units=Vector{Tuple{Int,Int}}[]
     for (d,_,id) in entries
         push!(units,_model_occ_dist_materialize!(
-            sm,kernel,d,id,seen,caller))
+            sm,kernel,d,id,seen,caller;wound_holes=true))
     end
     lc=_model_lc(sm)
     results=Set{Tuple{Float64,Tuple{Int,Int,Float64,Float64,Float64}}}()
@@ -340,8 +348,8 @@ function _model_occ_get_distance(m::GeoModel,dim1,tag1,dim2,tag2)
     id2===nothing && throw(ArgumentError(
         "$caller: Unknown OpenCASCADE entity of dimension $d2 with tag $t2"))
     sm=GeoModel();seen=Set{UInt64}()
-    ua=_model_occ_dist_materialize!(sm,kernel,d1,id1,seen,caller)
-    ub=_model_occ_dist_materialize!(sm,kernel,d2,id2,seen,caller)
+    ua=_model_occ_dist_materialize!(sm,kernel,d1,id1,seen,caller;wound_holes=true)
+    ub=_model_occ_dist_materialize!(sm,kernel,d2,id2,seen,caller;wound_holes=true)
     lc=_model_lc(sm)
     best=Inf;pa=pb=(0.0,0.0,0.0)
     for a in ua, b in ub

@@ -250,3 +250,40 @@ end
     @test occursin("tag must be an integer",
         _errtext(()->occ.get_closest_entities(0.0,0.0,0.0,[(3,1.5)])))
 end
+
+@testset "occ distances respect a face's holes however the hole is stored" begin
+    # A cut stores its result face's hole in hole direction; the distance
+    # materializer reversed every hole wire, which wound that hole like the
+    # outer wire: a point above the hole of a rectangle cut by a rectangle
+    # projected into the hole (distance 0.5, Gmsh 4.15.2 0.7071). The same
+    # face built by add_plane_surface, with the hole given either way, and
+    # the cut face agree with Gmsh (the hole edge y=1 is the closest).
+    function holed(occ,how)
+        if how===:cut
+            occ.cut([(2,occ.add_rectangle(0,0,0,4,3))],[(2,occ.add_rectangle(1,1,0,1.5,1))])
+            return 1
+        end
+        p=[occ.add_point(x,y,0) for (x,y) in ((0,0),(4,0),(4,3),(0,3),(1,1),(2.5,1),(2.5,2),(1,2))]
+        l=[occ.add_line(p[a],p[b]) for (a,b) in ((1,2),(2,3),(3,4),(4,1),(5,6),(6,7),(7,8),(8,5))]
+        hole=how===:ccw ? l[5:8] : -reverse(l[5:8])
+        return occ.add_plane_surface([occ.add_curve_loop(l[1:4]),occ.add_curve_loop(hole)])
+    end
+    for how in (:cut,:ccw,:cw)
+        A.initialize()
+        try
+            A.option("General.Terminal",0); occ=A.model.occ
+            s=holed(occ,how)
+            q=occ.add_point(1.75,1.4,0.5)
+            d=occ.get_distance(0,q,2,s)
+            @test d[1]≈sqrt(0.41) atol=1e-12
+            @test collect(d[5:7])≈[1.75,1.0,0.0] atol=1e-12
+            tags,dist,coord=occ.get_closest_entities(1.75,1.4,0.5,[(2,s)])
+            @test dist[1]≈sqrt(0.41) atol=1e-12
+            @test coord≈[1.75,1.0,0.0] atol=1e-12
+            # beside the hole, over the face itself
+            @test occ.get_distance(0,occ.add_point(3.5,2.5,0.5),2,s)[1]≈0.5 atol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+end

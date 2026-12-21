@@ -73,7 +73,8 @@ end
 
 # Signed uv area of a wire's stored traversal (shoelace over its sampled
 # pcurves, each continued across the chart's periods from the previous
-# end), or `nothing` for a wire without pcurves.
+# end), or `nothing` for a wire without pcurves or one that closes only
+# through the chart's identification (a band's rim, which bounds no area).
 function _model_occ_wire_uv_area(kernel,rec,uses)
     pcurves=get(rec,:pcurves,nothing)
     (pcurves===nothing || isempty(uses)) && return nothing
@@ -105,7 +106,22 @@ function _model_occ_wire_uv_area(kernel,rec,uses)
         b=_occ_pcurve_d0(pc,t1)
         previous=(b[1]+su,b[2]+sv)
     end
+    gap=max(abs(previous[1]-origin[1]),abs(previous[2]-origin[2]))
+    gap<=1e-7*max(1.0,abs(origin[1]),abs(origin[2])) || return nothing
     return area
+end
+
+# Whether hole wire `wid` of face `fid` is stored wound like the face's
+# outer wire (`true`: the hole runs the other way round on the face) or
+# already in hole direction (`false`), by their uv windings; producers store
+# holes either way (add_plane_surface as given, the Booleans in hole
+# direction). Without a decidable winding, wound like the outer wire.
+function _model_occ_hole_stored_outer_like(kernel,fid,wid)
+    shape=kernel.shapes[fid]; rec=shape.geometry.geometry
+    outer=_model_occ_wire_uv_area(kernel,rec,kernel.shapes[first(shape.children)].geometry.uses)
+    area=_model_occ_wire_uv_area(kernel,rec,kernel.shapes[wid].geometry.uses)
+    (outer===nothing || area===nothing) && return true
+    return (area>=0.0)==(outer>=0.0)
 end
 
 # The edges a face's boundary runs, each with its sense (`true`: against
