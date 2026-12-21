@@ -1633,21 +1633,33 @@ function _model_occ_add_pipe_build!(m::GeoModel,tag,profile,wire_tag)
     kernel=m.occ_kernel
     make_solid=false
     profile_uses=Vector{Tuple{UInt64,Bool}}()
-    if profile isa Tuple && profile[1]==2
-        fid=get(kernel.bindings,(2,profile[2]),nothing)
-        fid===nothing && throw(ArgumentError(
-            "$caller: unknown OCC Surface[$(profile[2])]"))
-        wires=kernel.shapes[fid].children
-        isempty(wires) && throw(ArgumentError(
-            "$caller: profile face has no boundary"))
-        # The sections loft the outer wire only: a hole would silently
-        # fill (an annulus 1/0.5 swept by 1 measured π, not 3π/4).
-        length(wires)==1 || throw(ArgumentError(
-            "$caller: pipes of faces with holes are not supported"))
-        profile_uses=kernel.shapes[wires[1]].geometry.uses
-        make_solid=true
+    # A (dim, tag) profile names an entity as in Gmsh's addPipe (a face or
+    # a curve); a bare tag is a wire, a Tessella extension.
+    if profile isa Tuple
+        length(profile)==2 || throw(ArgumentError(
+            "$caller: a profile is a (dim, tag) pair"))
+        pd=_model_occ_requested_tag(profile[1],caller)
+        pt=abs(_model_occ_requested_tag(profile[2],caller))
+        pd in (1,2) || throw(ArgumentError(
+            "$caller: cannot sweep an entity of dimension $pd along a pipe"))
+        pid=get(kernel.bindings,(pd,pt),nothing)
+        pid===nothing && throw(ArgumentError(
+            "$caller: unknown OCC $(pd==2 ? "Surface" : "Curve")[$pt]"))
+        if pd==2
+            wires=kernel.shapes[pid].children
+            isempty(wires) && throw(ArgumentError(
+                "$caller: profile face has no boundary"))
+            # The sections loft the outer wire only: a hole would silently
+            # fill (an annulus 1/0.5 swept by 1 measured π, not 3π/4).
+            length(wires)==1 || throw(ArgumentError(
+                "$caller: pipes of faces with holes are not supported"))
+            profile_uses=kernel.shapes[wires[1]].geometry.uses
+            make_solid=true
+        else
+            push!(profile_uses,(pid,false))
+        end
     else
-        wt=profile isa Tuple ? abs(Int(profile[2])) : abs(Int(profile))
+        wt=abs(Int(profile))
         wid=get(kernel.bindings,(-1,wt),nothing)
         wid===nothing && throw(ArgumentError(
             "$caller: unknown OCC Wire[$wt]"))
@@ -1701,6 +1713,7 @@ function _model_occ_add_pipe_build!(m::GeoModel,tag,profile,wire_tag)
     # closed case.
     nverts=length(Set{UInt64}(vid for (peid,_) in profile_uses
                             for vid in kernel.shapes[peid].children))
+    base=copy(kernel.maxima)   # the pipe numbers from here
     ids=_model_occ_reserve_shapes(kernel,nsec*(nverts+ne+1),caller)
     next=1
     section_tags=Int[]
@@ -1744,8 +1757,89 @@ function _model_occ_add_pipe_build!(m::GeoModel,tag,profile,wire_tag)
         push!(section_tags,wtag)
     end
     kernel.next_shape=ids[next-1]+UInt64(1)
-    return _model_occ_thru_sections!(m,tag,section_tags;
+    out=_model_occ_thru_sections!(m,tag,section_tags;
         make_solid=make_solid,make_ruled=false)
+    return _occ_pipe_number!(kernel,out,base,
+                             _model_occ_requested_tag(tag,caller),caller)
+end
+
+# `BRepOffsetAPI_MakePipe` binds the pipe alone, in `BRepFill_Pipe`'s order:
+# the start cap, the laterals in profile order and the end cap (a face
+# profile; a wire profile has the laterals only), each face's wire, then the
+# face's new edges — a lateral's seams at its start and end vertex, its
+# start and its end section edge — each with its vertices. Gmsh 4.15.2: a
+# disk swept along a quarter circle adds points 5,6, curves 3-5 and faces
+# 2-4 to the profile's and spine's. The stations only staged the loft (the
+# smooth one keeps the end vertices and nothing else of them): release
+# every shape the pipe created — none was synchronized — and bind what the
+# result uses back in that order above the maxima the pipe started from.
+# Returns the result's dimTags.
+function _occ_pipe_number!(kernel,out,base,requested,caller)
+    solid=first(first(out))==3
+    faces=UInt64[]; shell=UInt64(0)
+    if solid
+        vid=kernel.bindings[first(out)]
+        shell=only(kernel.shapes[vid].children)
+        uses=kernel.shapes[shell].geometry.uses
+        # the loft's shell lists its two caps first
+        push!(faces,uses[1][1])
+        for u in @view uses[3:end]
+            push!(faces,u[1])
+        end
+        push!(faces,uses[2][1])
+    else
+        for dt in out
+            push!(faces,kernel.bindings[dt])
+        end
+    end
+    order=UInt64[]; seen=Set{UInt64}()
+    visit(id)=(id in seen || (push!(seen,id); push!(order,id)); nothing)
+    solid && visit(shell)
+    for (i,fid) in enumerate(faces)
+        visit(fid)
+        wid=only(kernel.shapes[fid].children)
+        visit(wid)
+        uses=kernel.shapes[wid].geometry.uses
+        # a lateral's wire runs start edge, end-side seam, end edge,
+        # start-side seam
+        edges=solid && (i==1 || i==length(faces)) ? first.(uses) :
+            UInt64[uses[4][1],uses[2][1],uses[1][1],uses[3][1]]
+        for e in edges
+            visit(e)
+            foreach(visit,kernel.shapes[e].children)
+        end
+    end
+    released(d,t)=-2<=d<=2 && t>base[d+3] && !(d==2 && t==requested)
+    old=Dict{UInt64,Int}()
+    for ((d,t),id) in collect(kernel.bindings)
+        released(d,t) || continue
+        old[id]=t
+        _model_occ_entity_map_unbind!(kernel.entity_maps[d+3],t)
+        delete!(kernel.bindings,(d,t)); delete!(kernel.shape_tags,id)
+    end
+    for d in -2:2
+        kernel.maxima[d+3]=maximum((t for (dd,t) in keys(kernel.bindings)
+                                    if dd==d);init=base[d+3])
+    end
+    tagmap=Dict{Int,Int}(); tagmap0=Dict{Int,Int}()
+    for id in order
+        haskey(old,id) || continue
+        sh=kernel.shapes[id]; d=sh.dimension
+        t=_model_occ_next_tag(kernel,d,-1,caller)
+        _model_occ_bind_shape!(kernel,d,t,id,sh)
+        d==1 && (tagmap[old[id]]=t)
+        d==0 && (tagmap0[old[id]]=t)
+    end
+    _model_occ_rekey_pcurves!(kernel,Dict{UInt64,_ModelOCCShape}(id=>kernel.shapes[id]
+        for id in order if kernel.shapes[id].dimension in (1,2)),tagmap;
+        tagmap0,caller)
+    # nothing references the unused stations; left behind they would count
+    # as users of the pipe's end vertices when it is later released
+    for id in keys(old)
+        haskey(kernel.shape_tags,id) || delete!(kernel.shapes,id)
+    end
+    kernel.changed=true
+    return solid ? out : Tuple{Int,Int}[(2,kernel.shape_tags[f][2]) for f in faces]
 end
 
 # ── `addTrimmedSurface` ───────────────────────────────────────────────────────
