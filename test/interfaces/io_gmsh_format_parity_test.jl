@@ -32,6 +32,36 @@ end
             @test blocks_of(IO.read_bdf(path)) == [(14, Int32[1:14;])]
         end
 
+        @testset "BDF: Gmsh's cubic tetrahedron, 18-node prism and 27-node hexahedron" begin
+            # Gmsh writes these under CTETRA/CPENTA/CHEXA with every node in
+            # Gmsh order and +E1/+F1/+G1 continuations. Read as a tet10,
+            # prism15 or hex20 they took the wrong midside nodes.
+            grids = join(["GRID    $(rpad(i, 8))0       $(i % 3).0     $(i % 5).0     $(i % 7).0\n"
+                          for i in 1:28])
+            function card(name, nodes)
+                field(x) = rpad(string(x), 8)
+                lines = String[]; line = field(name) * field(1) * field(1); free = 6
+                for (k, node) in enumerate(nodes)
+                    line *= field(node); free -= 1
+                    if free == 0 && k < length(nodes)
+                        mark = "+" * "EFGH"[length(lines) + 1] * "1"
+                        push!(lines, line * field(mark)); line = field(mark); free = 8
+                    end
+                end
+                return join(push!(lines, line), "\n") * "\n"
+            end
+            path = joinpath(dir, "high.bdf")
+            for (name, msh, n) in (("CTETRA", 29, 20), ("CPENTA", 13, 18), ("CHEXA", 12, 27))
+                write(path, grids * card(name, 1:n) * "ENDDATA\n")
+                @test blocks_of(IO.read_bdf(path)) == [(msh, Int32[1:n;])]
+            end
+            # Node fields beyond the largest layout are not dropped silently.
+            for (name, n) in (("CTETRA", 12), ("CHEXA", 28))
+                write(path, grids * card(name, 1:n) * "ENDDATA\n")
+                @test_throws ArgumentError IO.read_bdf(path)
+            end
+        end
+
         @testset "BDF writer layouts Gmsh can read" begin
             coords = [Float64(i % 3) + 0.1 * i for _ in 1:3, i in 1:6]
             mesh = Tessella.MixedMesh(coords,

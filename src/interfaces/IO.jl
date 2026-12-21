@@ -14591,14 +14591,17 @@ const _BDF_ELEMENT_CARDS=Dict{String,Vector{Tuple{Int,Int,Vector{Int}}}}(
     "CQUAD8"=>[(16,8,collect(4:11)),(16,8,[4,5,6,7,10,11,12,13])],
     # Gmsh's second-order quadrangle card (not an MSC card).
     "CQUAD9"=>[(10,9,collect(4:12))],
-    "CTETRA"=>[(11,10,collect(4:13)),(11,10,[4,5,6,7,10,11,12,13,14,15]),
-               (4,4,[4,5,6,7])],
+    # Gmsh writes its cubic tetrahedron, 18-node prism and 27-node
+    # hexahedron under the generic solid cards with every node in Gmsh order
+    # (no getVertexBDF map), like the 13/14-node pyramids under CPYRAM.
+    "CTETRA"=>[(29,20,collect(4:23)),(11,10,collect(4:13)),
+               (11,10,[4,5,6,7,10,11,12,13,14,15]),(4,4,[4,5,6,7])],
     "CTETRA10"=>[(11,10,collect(4:13)),(11,10,[4,5,6,7,10,11,12,13,14,15])],
     "CTETRA4"=>[(4,4,[4,5,6,7])],
-    "CPENTA"=>[(18,15,collect(4:18)),(6,6,collect(4:9))],
+    "CPENTA"=>[(13,18,collect(4:21)),(18,15,collect(4:18)),(6,6,collect(4:9))],
     "CPENTA15"=>[(18,15,collect(4:18))],
     "CPENTA6"=>[(6,6,collect(4:9))],
-    "CHEXA"=>[(17,20,collect(4:23)),(5,8,collect(4:11)),
+    "CHEXA"=>[(12,27,collect(4:30)),(17,20,collect(4:23)),(5,8,collect(4:11)),
               (5,8,[4,5,6,7,10,11,12,13])],
     "CHEXA20"=>[(17,20,collect(4:23))],
     "CHEXA8"=>[(5,8,collect(4:11)),(5,8,[4,5,6,7,10,11,12,13])],
@@ -14856,11 +14859,22 @@ function _bdf_emit_element!(name::AbstractString,candidates,fields,
                     "$caller: malformed $name higher-order connectivity"))
             end
         end
-        chosen=(msh,nodes);break
+        chosen=(msh,nodes,positions);break
     end
     chosen===nothing && throw(ArgumentError(
         "$caller: malformed $name card — cannot resolve its connectivity"))
-    msh,nodes=chosen
+    msh,nodes,positions=chosen
+    # Every field after a solid card's property id is a grid id. A node past
+    # the chosen layout would otherwise be dropped while the earlier fields
+    # are read with another arity's midside order.
+    if any(prefix->startswith(name,prefix),("CTETRA","CPENTA","CHEXA","CPYRA"))
+        for p in maximum(positions)+1:length(fields)
+            token=strip(fields[p])
+            (isempty(token) || tryparse(Int,token)==0) && continue
+            throw(ArgumentError("$caller: $name element $eid lists node fields " *
+                "beyond its $(length(nodes))-node layout"))
+        end
+    end
     eid in element_labels && throw(ArgumentError(
         "$caller: duplicate element id $eid"))
     push!(element_labels,eid)
@@ -14948,7 +14962,10 @@ Read a Nastran bulk data file (`.bdf`/`.nas`). `GRID` cards supply nodes
 warning) and `CBAR`, `CBEAM`, `CROD`, `CTUBE`, `CTRIA3`, `CTRIA6`, `CQUAD4`,
 `CQUAD8`, `CTETRA[4|10]`, `CPENTA[6|15]`, `CHEXA[8|20]` and `CPYRA[5|13]`
 cards supply elements, with the property-id field becoming the elementary
-and physical tag. Fixed 8-column and comma-delimited free formats are
+and physical tag. The `CQUAD9` card and the 20-node `CTETRA`, 18-node
+`CPENTA`, 27-node `CHEXA` and 14-node `CPYRAM` records Gmsh writes (nodes in
+Gmsh order) are read too; a solid card listing more node fields than its
+layout rejects. Fixed 8-column and comma-delimited free formats are
 supported along with `*`-suffixed 16-column large fields, `+`/`*`
 continuation lines, `D`/`d` exponents and implied-exponent reals; `\$`
 comments are stripped. `INCLUDE` rejects loudly, `ENDDATA` ends the deck,
