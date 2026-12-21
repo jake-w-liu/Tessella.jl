@@ -289,6 +289,24 @@ end
             @test filtered_params ≈ gmsh_params atol=2e-11 rtol=0
         end
 
+        # smoothPrimitive on a curve whose speed varies: the backward sweep
+        # grows the size from the later point by that point's own speed.
+        # Gmsh 4.15.2 GEO ellipse arc x=2cos, y=sin over a quarter turn,
+        # background MathEval 0.01+0.5x, Mesh.MeshSizeFrom{Points,Curvature}
+        # and MeshSizeExtendFromBoundary 0 (angles of its nodes). The earlier
+        # sweep used the earlier point's speed and missed by 5.8e-5.
+        quarter(u) = (2cos(u*π/2),sin(u*π/2),0.0)
+        quarter_speed(u) = (-π*sin(u*π/2),π/2*cos(u*π/2),0.0)
+        _,ellipse_params = mesh_curve(quarter,FunctionSize((x,y,z)->0.01+0.5x);
+            t0=0.0,t1=1.0,derivative=quarter_speed)
+        gmsh_ellipse = [0.0,0.6130709335671455,0.9341587485692661,
+            1.134027444751753,1.268176101833649,1.3610492682811608,
+            1.4262590620492375,1.4723539109162358,1.5050436009740784,
+            1.5282636559724148,1.5447701061660402,1.5565084508343077,
+            1.5648574920582938,1.5707963267948966]
+        @test length(ellipse_params) == length(gmsh_ellipse)
+        @test ellipse_params .* (π/2) ≈ gmsh_ellipse atol=1e-7 rtol=0
+
         anisotropic = MathEvalAnisoField(m11="25",m22="4",m33="4")
         scalar_nodes,_ = mesh_segment((0,0,0),(10,0,0),anisotropic;
                                       anisotropic_metric=false)

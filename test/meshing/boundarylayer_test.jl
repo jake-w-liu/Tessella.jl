@@ -47,6 +47,25 @@ function _bl_mixed_volumes(m)
     return vp,vt
 end
 
+# The six corner Jacobian determinants of every type-6 prism (Gmsh's
+# MPrism orientation: the bottom triangle winds toward the top).
+function _bl_prism_corner_dets(m)
+    dets=Float64[]
+    for block in m.blocks
+        block.msh==6 || continue
+        for c in axes(block.nodes,2)
+            p(i)=_bl_pt(m,block.nodes[i,c])
+            for (a,b,d) in ((1,2,3),(2,3,1),(3,1,2)), top in (false,true)
+                o=top ? a+3 : a
+                u=p(top ? b+3 : b).-p(o);v=p(top ? d+3 : d).-p(o);w=p(a+3).-p(a)
+                push!(dets,u[1]*(v[2]*w[3]-v[3]*w[2])-u[2]*(v[1]*w[3]-v[3]*w[1])+
+                           u[3]*(v[1]*w[2]-v[2]*w[1]))
+            end
+        end
+    end
+    return dets
+end
+
 function _bl_interface_faces(m,nt)
     prisms=only(b.nodes for b in m.blocks if b.msh==6)
     tets=only(b.nodes for b in m.blocks if b.msh==4)
@@ -176,6 +195,18 @@ end
     isolated=Mesh(Float64[0 1 2;0 0 0;0 0 0];segs=Int32[1;2;;])
     @test_throws ArgumentError mesh_boundary_layer_2d(isolated;hwall=hw,ratio=ra,
                                                       nlayers=1)
+end
+
+# The plane test admits the rounding of the coordinates themselves: a tilted
+# segment at x=1e5 or 1e6 sits 4e-12 to 1.6e-11 off its plane, beyond the
+# span-relative 1.8e-12 that was the whole tolerance.
+@testset "2-D boundary layer on a tilted plane far from the origin" begin
+    for x0 in (0.0,1e5,1e6)
+        curve=Mesh([x0 x0+0.1;0 0;0 0.1];segs=Int32[1;2;;])
+        bl=mesh_boundary_layer_2d(curve;hwall=0.01,ratio=1.2,nlayers=2,plane_normal=(1,0,-1))
+        @test validate(bl).ok
+        @test _bl_quad_area(bl)≈sqrt(0.02)*0.01*(1+1.2) rtol=1e-9
+    end
 end
 
 @testset "2-D boundary layers on general planes" begin
@@ -401,6 +432,22 @@ end
     @test size(tets.nodes,2)>0
     vp,vt=_bl_mixed_volumes(m)
     @test vp+vt≈1.0 rtol=1e-12
+    # Layers grow against an outward winding: the prisms were emitted with
+    # every corner Jacobian negative. Both windings give right-handed prisms.
+    @test all(>(0),_bl_prism_corner_dets(m))
+    inward=Mesh(cube.coords;tris=cube.tris[[1,3,2],:])
+    @test all(>(0),_bl_prism_corner_dets(
+        mesh_boundary_layer_filled(inward; hwall=0.1, ratio=1.2, nlayers=2)))
+    # Volumes are summed about a point of each surface: about the origin the
+    # divergence terms grew as |x|^3 and broke the 1e-9 identities from an
+    # offset of 300 (and the winding sign itself near 1e6).
+    for offset in (1e3,1e6)
+        shifted=Tessella.Geometry.box_surface(offset,offset+1,offset,offset+1,offset,offset+1)
+        far=mesh_boundary_layer_filled(shifted; hwall=0.1, ratio=1.2, nlayers=2)
+        @test validate(far).ok
+        @test all(>(0),_bl_prism_corner_dets(far))
+        @test sum(_bl_mixed_volumes(far))≈1.0 rtol=1e-9
+    end
     # Interface conformity: every last-layer node is shared with the tet block.
     capids=Set(2nv+1:3nv)
     tetnodes=Set(Int(tets.nodes[i,c]) for c in axes(tets.nodes,2), i in 1:4)
@@ -453,6 +500,16 @@ end
     # The vertex-normal offset eats more than an ideal offset, so the filled
     # core must sit strictly between zero and the analytic annulus volume.
     @test 0 < at < (Vout-Vin)
+    # Wall nesting is classified with facet-relative ray thresholds: with the
+    # absolute ones every facet of the 1e-7 annulus was skipped and the walls
+    # were refused as approaching within the layer depth.
+    tiny=1e-7
+    small_shell=Mesh(tiny.*hcat(outer.coords,inner.coords);
+                     tris=hcat(outer.tris, inner.tris .+ Int32(n1)))
+    small_ann=mesh_boundary_layer_filled(small_shell; hwall=0.04tiny, ratio=1.25,
+                                         nlayers=2, cavities=(2,))
+    @test validate(small_ann).ok
+    @test _bl_mixed_volumes(small_ann)[2]≈at*tiny^3 rtol=1e-6
 
     # Blockers: oversized layers fold the shell and violate its identity.
     @test_throws ErrorException mesh_boundary_layer_filled(cube; hwall=0.6,

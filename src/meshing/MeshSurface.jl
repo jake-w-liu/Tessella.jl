@@ -199,22 +199,41 @@ function _loop_points(loop,caller::AbstractString,max_points::Integer=typemax(In
     return points
 end
 
-function _normalized_points(points,caller::AbstractString)
-    coordinate_scale=maximum(abs,(point[dimension] for point in points for dimension in 1:3))
+# Offsets of `points` from `origin` over their largest component, and the
+# rounding of the coordinates themselves in those units. Differences of
+# nearby Float64 values are exact, so the subtraction comes first: dividing
+# by the coordinate magnitude first left an error of eps·|x|/span, which
+# rejected exactly coplanar loops far from the origin. Opposite-signed
+# extreme coordinates whose differences overflow are scaled first.
+function _normalized_offsets(points,origin,caller::AbstractString)
+    coordinate_scale=max(maximum(abs,origin),
+        maximum(abs,(point[dimension] for point in points for dimension in 1:3)))
     coordinate_scale>0 || throw(ArgumentError("$caller: loop is geometrically degenerate"))
-    scaled=map(point->ntuple(d->point[d]/coordinate_scale,3),points)
-    origin=scaled[1];span=0.0
-    @inbounds for point in scaled,dimension in 1:3
-        span=max(span,abs(point[dimension]-origin[dimension]))
+    offsets=map(point->ntuple(d->point[d]-origin[d],3),points)
+    unit=1.0                 # the coordinates' magnitude in the offsets' units
+    if !all(point->all(isfinite,point),offsets)
+        scale=coordinate_scale
+        scaled_origin=ntuple(d->origin[d]/scale,3)
+        offsets=map(point->ntuple(d->point[d]/scale-scaled_origin[d],3),points)
+    else
+        unit=coordinate_scale
+    end
+    span=0.0
+    @inbounds for point in offsets,dimension in 1:3
+        span=max(span,abs(point[dimension]))
     end
     (isfinite(span)&&span>0) || throw(ArgumentError(
         "$caller: loop has no representable coordinate span"))
     final_span=span # single-assignment copy: closures over `span` would box it
-    normalized=map(point->ntuple(d->(point[d]-origin[d])/final_span,3),scaled)
+    normalized=map(point->ntuple(d->point[d]/final_span,3),offsets)
     all(point->all(isfinite,point),normalized) || throw(ArgumentError(
         "$caller: normalized loop coordinates are not finite"))
-    return normalized
+    return normalized,eps(unit)/final_span
 end
+
+# A plane distance in normalized units that the arithmetic and the rounding
+# of the coordinates explain.
+@inline _coplanar_tolerance(rounding)=256*(eps(Float64)+rounding)
 
 function _exact_plane_normal(points)
     R=Rational{BigInt};origin=ntuple(d->R(points[1][d]),3)
@@ -248,7 +267,7 @@ function _frame_from_normal(origin,normal)
 end
 
 function _plane_frame(points,caller::AbstractString)
-    normalized=_normalized_points(points,caller);m=length(points)
+    normalized,rounding=_normalized_offsets(points,points[1],caller);m=length(points)
     nx=ny=nz=0.0;permanent_x=permanent_y=permanent_z=0.0
     @inbounds for i in 1:m
         p=normalized[i];q=normalized[mod1(i+1,m)]
@@ -264,7 +283,8 @@ function _plane_frame(points,caller::AbstractString)
              abs(nz)>64eps(Float64)*permanent_z
     if reliable&&isfinite(length_normal)&&length_normal>0
         fast_normal=(nx/length_normal,ny/length_normal,nz/length_normal)
-        if all(point->abs(_dot(point,fast_normal))<=256eps(Float64),normalized)
+        tolerance=_coplanar_tolerance(rounding)
+        if all(point->abs(_dot(point,fast_normal))<=tolerance,normalized)
             return _frame_from_normal(points[1],fast_normal)
         end
     end
@@ -275,21 +295,13 @@ function _plane_frame(points,caller::AbstractString)
 end
 
 function _validate_coplanar_loops(loops,fr::PlaneFrame)
-    coordinate_scale=max(abs(fr.o[1]),abs(fr.o[2]),abs(fr.o[3]),
-        maximum(abs,(point[dimension] for loop in loops for point in loop for dimension in 1:3)))
-    coordinate_scale>0 || throw(ArgumentError(
-        "mesh_planar_face: boundary is geometrically degenerate"))
-    scaled_origin=ntuple(d->fr.o[d]/coordinate_scale,3);span=0.0
-    @inbounds for loop in loops,point in loop,dimension in 1:3
-        span=max(span,abs(point[dimension]/coordinate_scale-scaled_origin[dimension]))
-    end
-    (isfinite(span)&&span>0) || throw(ArgumentError(
-        "mesh_planar_face: boundary has no representable coordinate span"))
-    tolerance=256eps(Float64)
-    final_span=span # single-assignment copy: a closure over `span` would box it
-    @inbounds for (loop_index,loop) in pairs(loops),(point_index,point) in pairs(loop)
-        offset=ntuple(d->(point[d]/coordinate_scale-scaled_origin[d])/final_span,3)
-        distance=abs(_dot(offset,fr.n))
+    points=reduce(vcat,loops)
+    offsets,rounding=_normalized_offsets(points,fr.o,"mesh_planar_face")
+    tolerance=_coplanar_tolerance(rounding)
+    index=0
+    @inbounds for (loop_index,loop) in pairs(loops),point_index in eachindex(loop)
+        index+=1
+        distance=abs(_dot(offsets[index],fr.n))
         (isfinite(distance)&&distance<=tolerance) || throw(ArgumentError(
             "mesh_planar_face: loop $loop_index point $point_index is not coplanar " *
             "(normalized plane distance $distance exceeds $tolerance)"))

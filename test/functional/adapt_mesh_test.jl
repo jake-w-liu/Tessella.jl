@@ -401,6 +401,44 @@ end
     end
 end
 
+# A tilted plane away from the origin is still a plane. The normal of the
+# first triangle tilted by the coordinate rounding over its edge length, so
+# these grids were reported folded and kept all their triangles.
+@testset "AdaptMesh coarsens tilted planes away from the origin" begin
+    m3=Tessella.Mesh3D
+    n=20;h=1/n
+    id(i,j)=(j-1)*(n+1)+i
+    grid=zeros(3,(n+1)^2)
+    for j in 1:n+1, i in 1:n+1
+        grid[1,id(i,j)]=(i-1)*h;grid[2,id(i,j)]=(j-1)*h
+    end
+    cells=Int32[]
+    for j in 1:n, i in 1:n
+        append!(cells,(id(i,j),id(i+1,j),id(i+1,j+1),id(i,j),id(i+1,j+1),id(i,j+1)))
+    end
+    tris=reshape(cells,3,:)
+    R=[cos(0.3) 0 sin(0.3);0 1 0;-sin(0.3) 0 cos(0.3)]*
+      [1 0 0;0 cos(0.7) -sin(0.7);0 sin(0.7) cos(0.7)]
+    # A first triangle 1e-5 of a cell wide, from a point near its corner.
+    a,b,c=tris[:,1]
+    q=grid[:,a]+1e-5*(grid[:,b]-grid[:,a])+1e-5*(grid[:,c]-grid[:,a])
+    small=hcat(grid,q);s=Int32(size(small,2))
+    fan=hcat(Int32[a,b,s],Int32[b,c,s],Int32[c,a,s],tris[:,2:end])
+    for (coords,cells) in ((R*grid,tris),(R*grid.+[1e3,0,0],tris),
+                           (R*grid.+[1e6,-2e6,3e6],tris),(R*small.+[0.3,0.7,0.2],fan))
+        m=Tessella.Mesh(coords;tris=cells,tri_tag=ones(Int32,size(cells,2)))
+        out,stats=m3.adapt_mesh(m,Tessella.ConstantSize(0.3);niter=4)
+        @test Tessella.validate(out).ok
+        @test stats.collapses>0 && size(out.tris,2)<size(cells,2)÷4
+    end
+    # A fold one hundredth of a cell high still stops the collapse.
+    folded=R*grid.+[1e6,-2e6,3e6]
+    folded[:,id(11,11)]+=R*[0,0,h/100]
+    m=Tessella.Mesh(folded;tris,tri_tag=ones(Int32,size(tris,2)))
+    out,stats=m3.adapt_mesh(m,Tessella.ConstantSize(0.3);niter=4)
+    @test stats.collapses==0 && out.tris==tris
+end
+
 # A narrow stretched band is approached by bisection and metric edge flips.
 # Bisection alone cascaded needles across the band: 90,576 triangles with
 # quality 5e-16 and 1,846 rejected splits for this input. Gmsh's BAMG gives
