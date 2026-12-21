@@ -1893,25 +1893,61 @@ function _trim_domain_bounds(face_g)
     return get(face_g,:uvb,nothing)
 end
 
+# The point and tangent of trim edge `g` at `t`.
+function _trim_edge_d1(m,g,etag,t)
+    point=_pipe_edge_point(m,g,etag,t)
+    g.occ===:line && return point,g.dir
+    g.occ===:circle && return point,_occ_circle_derivative(g,t)
+    g.occ===:ellipse && return point,_occ_ellipse_derivative(g,t)
+    g.occ===:copied_curve && return point,_model_occ_curve_d2(g.curve,t)[2]
+    g.occ===:surface_iso && return point,_model_surface_iso_d1(g,t)
+    throw(ArgumentError("OCC.addTrimmedSurface: unsupported trim edge kind $(g.occ)"))
+end
+
+# The tangent (du/dt, dv/dt) of the projected trace at its foot `uv` of the
+# edge point `P` with tangent `dP`: the normal equations (S-P)·Su = (S-P)·Sv
+# = 0 differentiated along the edge. On the surface (S = P) this is the
+# first fundamental form solve. `nothing` where the system is singular (a
+# pole of the parametrization).
+function _trim_trace_tangent(face_g,uv,P,dP)
+    S,Su,Sv,Suu,Svv,Suv=_occ_surface_d2(face_g,uv[1],uv[2])
+    r=_arc_sub(S,P)
+    a=_dot3(Su,Su)+_dot3(r,Suu); b=_dot3(Su,Sv)+_dot3(r,Suv)
+    c=_dot3(Sv,Sv)+_dot3(r,Svv)
+    e1=_dot3(dP,Su); e2=_dot3(dP,Sv)
+    det=a*c-b*b
+    (isfinite(det) && abs(det)>1e-12*abs(a*c)) || return nothing
+    tangent=((c*e1-b*e2)/det,(a*e2-b*e1)/det)
+    all(isfinite,tangent) || return nothing
+    return tangent
+end
+
 # Project edge `eid` onto base record `face_g`; returns a lin2d or spl2d
-# pcurve over the edge's own parameter range.
+# pcurve over the edge's own parameter range. A trace that is not linear in
+# the edge parameter becomes a cubic Hermite spline through projected
+# samples with the trace's own tangents, each span refined until the lifted
+# pcurve stays within 1e-7 of the edge's size from the edge (from its
+# projection where the edge leaves the surface). A monotone fit through 17
+# fixed samples was 1.8e-4 off on an elliptic trim of a cylinder and 5.7e-3
+# on a tilted circle of a sphere (OpenCASCADE's projection in Gmsh: 2.6e-6
+# and 5.8e-4).
 function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
     g=kernel.shapes[eid].geometry.geometry
     etag=_model_occ_shape_tag(kernel,eid,caller)
     t0,t1=g.t0,g.t1
-    ns=17
-    ts=Float64[t0+(t1-t0)*i/(ns-1) for i in 0:ns-1]
-    uvs=Vector{NTuple{2,Float64}}(undef,ns)
     period,period_v=_trim_uv_periods(face_g)
-    prev=nothing
-    for (i,u) in enumerate(ts)
+    off_surface=false
+    # One projected sample: the foot's uv, continued across a periodic seam
+    # from `near`, the edge point and the foot point.
+    function project(u,near)
         P=_pipe_edge_point(m,g,etag,u)
         pr=_occ_surface_closest(face_g,P,1.0)
         pr===nothing && throw(ArgumentError(
             "$caller: Curve[$etag] does not project onto the surface"))
         uv=(pr[1],pr[2])
-        if displaced!==nothing && _b3dist(pr[3],P)>max(1e-10,64eps(maximum(abs,P)))
-            push!(displaced,eid)
+        if _b3dist(pr[3],P)>max(1e-10,64eps(maximum(abs,P)))
+            off_surface=true
+            displaced!==nothing && push!(displaced,eid)
         end
         # Off-surface edges legitimately project (3-D chords between
         # on-surface points become spl2d traces), but a wire whose
@@ -1934,13 +1970,33 @@ function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
                 end
             end
         end
-        if prev!==nothing
-            period>0.0 && (uv=(uv[1]+period*round((prev[1]-uv[1])/period),
+        if near!==nothing
+            period>0.0 && (uv=(uv[1]+period*round((near[1]-uv[1])/period),
                                uv[2]))
             period_v>0.0 && (uv=(uv[1],
-                uv[2]+period_v*round((prev[2]-uv[2])/period_v)))
+                uv[2]+period_v*round((near[2]-uv[2])/period_v)))
         end
+        return uv,P,pr[3]
+    end
+    ns=17
+    ts=Float64[t0+(t1-t0)*i/(ns-1) for i in 0:ns-1]
+    uvs=Vector{NTuple{2,Float64}}(undef,ns)
+    lo=(Inf,Inf,Inf);hi=(-Inf,-Inf,-Inf)
+    prev=nothing
+    for (i,u) in enumerate(ts)
+        uv,P,_=project(u,prev)
+        lo=min.(lo,P);hi=max.(hi,P)
         prev=uv; uvs[i]=uv
+    end
+    tolerance=max(1e-7*_b3dist(lo,hi),64eps(max(maximum(abs,lo),maximum(abs,hi))))
+    # The distance of the lifted pcurve value `uv` from the edge's trace at `t`.
+    function deviation(t,uv)
+        point=_occ_surface_point(face_g,uv[1],uv[2])
+        P=_pipe_edge_point(m,g,etag,t)
+        off_surface || return _b3dist(point,P)
+        pr=_occ_surface_closest(face_g,P,1.0)
+        pr===nothing && return Inf
+        return _b3dist(point,pr[3])
     end
     # Exact linear reduction: every sample must sit on the t-interpolated
     # chord — a straight uv trace needs d·t linear in the edge parameter.
@@ -1954,10 +2010,54 @@ function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
         (abs(uvs[i][1]-pu)>1e-9*scale || abs(uvs[i][2]-pv)>1e-9*scale) &&
             (lin=false; break)
     end
+    # Between the samples too.
+    if lin
+        for i in 1:ns-1
+            t=0.5*(ts[i]+ts[i+1])
+            deviation(t,(u0[1]+du[1]*(t-t0),u0[2]+du[2]*(t-t0)))<=tolerance ||
+                (lin=false; break)
+        end
+    end
     # `lin2d` evaluates `o+d·t` at the ABSOLUTE edge parameter — store
     # the uv at t=0, not at t0 (imported edges can start at t0<0).
     lin && return (lin2d=((u0[1]-du[1]*t0,u0[2]-du[2]*t0),du),)
-    return (spl2d=_pchip_bspline_2d(ts,uvs),)
+    # The trace's tangent at each sample; at a pole of the parametrization
+    # the centred secant of the samples beside it.
+    function tangent(i,t,uv)
+        P,dP=_trim_edge_d1(m,g,etag,t)
+        d=_trim_trace_tangent(face_g,uv,P,dP)
+        d===nothing || return d
+        a=max(i-1,1);b=min(i+1,length(ts))
+        h=ts[b]-ts[a]
+        return ((uvs[b][1]-uvs[a][1])/h,(uvs[b][2]-uvs[a][2])/h)
+    end
+    tangents=NTuple{2,Float64}[tangent(i,ts[i],uvs[i]) for i in eachindex(ts)]
+    # The cubic of span `k` at fraction `s`: the Bezier form
+    # `_hermite_bspline_layout` stores.
+    function cubic(k,s)
+        h=ts[k+1]-ts[k]
+        p0=uvs[k];p3=uvs[k+1];m0=tangents[k];m3=tangents[k+1]
+        p1=(p0[1]+m0[1]*h/3,p0[2]+m0[2]*h/3);p2=(p3[1]-m3[1]*h/3,p3[2]-m3[2]*h/3)
+        r=1-s
+        return ntuple(i->r^3*p0[i]+3r*s*(r*p1[i]+s*p2[i])+s^3*p3[i],2)
+    end
+    accurate(k)=all(s->deviation(ts[k]+s*(ts[k+1]-ts[k]),cubic(k,s))<=tolerance,
+                    (0.25,0.5,0.75))
+    k=1
+    while k<length(ts)
+        if accurate(k)
+            k+=1
+            continue
+        end
+        length(ts)<4097 && ts[k]<0.5*(ts[k]+ts[k+1])<ts[k+1] || throw(ArgumentError(
+            "$caller: the projection of Curve[$etag] has no pcurve within $(tolerance) of it"))
+        t=0.5*(ts[k]+ts[k+1])
+        uv,_,_=project(t,uvs[k])
+        insert!(ts,k+1,t);insert!(uvs,k+1,uv)
+        insert!(tangents,k+1,(NaN,NaN))
+        tangents[k+1]=tangent(k+1,t,uv)
+    end
+    return (spl2d=_hermite_bspline_2d(ts,uvs,tangents),)
 end
 
 # Monotone (Fritsch–Carlson) piecewise-cubic Hermite interpolant through

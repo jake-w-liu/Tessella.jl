@@ -214,3 +214,107 @@ end
         A.finalize()
     end
 end
+
+# A trim edge's pcurve follows its edge: lifted onto the support it stays
+# within 1e-7 of the edge's size from the edge, or from the edge's projection
+# where the edge leaves the surface. The 17-sample monotone fit it replaced
+# was 1.8e-4 off on an elliptic trim of a cylinder, 5.7e-3 on a tilted
+# circle of a sphere and 9.9e-4 from the projection of a spline (Gmsh 4.15.2:
+# 2.6e-6, 5.8e-4 and 5.6e-6).
+@testset "occ trimmed faces carry pcurves that follow their edges" begin
+    occ=_occ_setup()
+    try
+        A.option("General.Terminal",0)
+        Model=Tessella.Model
+        ends(c)=(b=A.model.get_boundary([(1,c)],false,false);(b[1][2],b[2][2]))
+        function quarter_cylinder()
+            w=sqrt(0.5)
+            pts=[occ.add_point(1,0,0),occ.add_point(1,1,0),occ.add_point(0,1,0),
+                 occ.add_point(1,0,2),occ.add_point(1,1,2),occ.add_point(0,1,2)]
+            return occ.add_bspline_surface(pts,3;degree_u=2,degree_v=1,weights=[1,w,1,1,w,1],
+                knots_u=[0.0,1.0],multiplicities_u=[3,3],knots_v=[0.0,1.0],multiplicities_v=[2,2])
+        end
+        function barrel()
+            v=occ.add_cylinder(0,0,0,0,0,2,1.0);occ.synchronize()
+            faces=[t for (_,t) in A.model.get_boundary([(3,v)],false,false)]
+            return faces[argmax([occ.get_mass(2,t) for t in faces])]
+        end
+        # The plane z = 1 + x/2 meets the cylinder in an ellipse; a horizontal
+        # circle and two generators close the quarter.
+        function ellipse_wire()
+            e=occ.add_ellipse(0,0,1,sqrt(1.25),1.0;angle1=0.0,angle2=pi/2,
+                              zAxis=[-0.5,0,1],xAxis=[1,0,0.5])
+            c=occ.add_circle(0,0,0.3,1.0;angle1=0.0,angle2=pi/2)
+            occ.synchronize()
+            e0,e1=ends(e);c0,c1=ends(c)
+            return occ.add_wire([e,occ.add_line(e1,c1),c,occ.add_line(c0,e0)]),Int[]
+        end
+        # A spline through points of the cylinder leaves it between them.
+        function spline_wire()
+            th=[0.1+1.3*k/6 for k in 0:6]
+            pts=[occ.add_point(cos(t),sin(t),1.2+0.3*sin(3t)) for t in th]
+            s=occ.add_spline(pts)
+            c=occ.add_circle(0,0,0.3,1.0;angle1=th[1],angle2=th[end])
+            occ.synchronize()
+            c0,c1=ends(c)
+            return occ.add_wire([s,occ.add_line(pts[end],c1),c,occ.add_line(c0,pts[1])]),[s]
+        end
+        function sphere_cap()
+            v=occ.add_sphere(0,0,0,1.0);occ.synchronize()
+            base=only(t for (_,t) in A.model.get_boundary([(3,v)],false,false))
+            n=(0.0,sin(pi/3),cos(pi/3))
+            c=occ.add_circle(0.8n[1],0.8n[2],0.8n[3],0.6;zAxis=collect(n),xAxis=[1.0,0,0])
+            return base,occ.add_wire([c])
+        end
+        cases=((:barrel,ellipse_wire,0.35*pi+0.5),(:quarter,ellipse_wire,0.35*pi+0.5),
+               (:barrel,spline_wire,nothing),(:quarter,spline_wire,nothing),(:sphere,nothing,0.4*pi))
+        for (support,build,area) in cases
+            if support===:sphere
+                base,wire=sphere_cap();originals=Int[]
+            else
+                base=support===:barrel ? barrel() : quarter_cylinder()
+                occ.synchronize()
+                wire,originals=build()
+            end
+            occ.synchronize()
+            face=occ.add_trimmed_surface(wire,base;wire_3d=true)
+            occ.synchronize()
+            # The pcurves follow their edges to 1e-7 of their size; so does the area.
+            area===nothing || @test occ.get_mass(2,face)≈area rtol=1e-7
+            A._with_model() do m
+                g=m.surface_geometry[face];support_g=m.surface_geometry[base]
+                for (_,signed) in A.model.get_boundary([(2,face)],false,false,false)
+                    e=abs(signed);rec=m.curve_geometry[e];pc=g.pcurves[e].fwd
+                    lo,hi=A.model.get_bounding_box(1,e)[1:3],A.model.get_bounding_box(1,e)[4:6]
+                    tolerance=1e-7*sqrt(sum(abs2,collect(hi).-collect(lo)))
+                    # a lifted edge keeps the parameter of the curve it was projected from
+                    source=something(findfirst(o->begin
+                        r=m.curve_geometry[o]
+                        r.t0==rec.t0 && r.t1==rec.t1 && maximum(abs.(A.model.get_value(1,o,[rec.t0]).-
+                            A.model.get_value(1,e,[rec.t0])))<1e-9
+                    end,originals),0)
+                    worst=0.0
+                    for k in 0:200
+                        t=rec.t0+(rec.t1-rec.t0)*k/200
+                        uv=Model._occ_pcurve_d0(pc,t)
+                        point=A.model.get_value(2,face,[uv[1],uv[2]])
+                        target=if source==0
+                            A.model.get_value(1,e,[t])
+                        else
+                            collect(Model._occ_surface_closest(support_g,
+                                Tuple(A.model.get_value(1,originals[source],[t])),1.0)[3])
+                        end
+                        worst=max(worst,sqrt(sum(abs2,point.-target)))
+                    end
+                    @test worst<=tolerance
+                end
+            end
+            A.option("Mesh.MeshSizeMax",0.08)
+            A.mesh.generate(2)
+            @test length(A.mesh.get_nodes(2,face,true)[1])>100
+            A.model.remove(); A.model.add("next")
+        end
+    finally
+        A.finalize()
+    end
+end
