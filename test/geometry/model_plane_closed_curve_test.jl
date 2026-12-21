@@ -95,4 +95,45 @@ out[]=Extrude {0,0,1} { Surface{1}; };
         rm(path;force=true)
     end
 end
+
+@testset "coplanar Compound Surface members mesh as one patch, each by its loop" begin
+    # Two unit squares sharing Curve 2; Surface 2's loop runs clockwise. The
+    # merge rejected the parts ("has no ownership metadata"); Gmsh 4.15.2
+    # orients the members like the same surfaces without the Compound: 1 up,
+    # 2 down.
+    path=tempname()*".geo"
+    write(path,"""
+        Point(1)={0,0,0,0.25}; Point(2)={1,0,0,0.25}; Point(3)={1,1,0,0.25}; Point(4)={0,1,0,0.25};
+        Point(5)={2,0,0,0.25}; Point(6)={2,1,0,0.25};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Line(5)={2,5}; Line(6)={5,6}; Line(7)={6,3};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Curve Loop(2)={2,-7,-6,-5}; Plane Surface(2)={2};
+        Compound Surface{1,2};
+        """)
+    A=Tessella.API
+    A.initialize()
+    try
+        A.option("General.Terminal",0);A.open(path);A.mesh.generate(2)
+        tags,xyz,_=A.mesh.get_nodes()
+        point=Dict(tag=>(xyz[3i-2],xyz[3i-1]) for (i,tag) in enumerate(tags))
+        area=0.0
+        for (surface,sign) in ((1,1),(2,-1))
+            types,_,nodes=A.mesh.get_elements(2,surface)
+            @test types==[2]
+            for i in 1:3:length(only(nodes))
+                a,b,c=(point[node] for node in only(nodes)[i:i+2])
+                twice=(b[1]-a[1])*(c[2]-a[2])-(b[2]-a[2])*(c[1]-a[1])
+                @test sign*twice>0
+                area+=abs(twice)/2
+            end
+        end
+        @test area≈2 atol=1e-12
+        # The shared Curve stays an edge chain of both members.
+        @test validate(A.mesh.get()).ok
+    finally
+        A.finalize()
+    end
+end
+
 end

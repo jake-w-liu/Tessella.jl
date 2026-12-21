@@ -12834,17 +12834,12 @@ function _compound_surface_meshes(m::GeoModel,members::Vector{Int},
             referenced[node] || continue
             coordinates[:,remap[node]].=@view world_coordinates[:,node]
         end
-        part=Mesh(coordinates;tris=tris)
-        # The member's boundary — including the shared compound seams — is
-        # recomputed from its own triangles so downstream classification sees
-        # the member's full boundary chain.
-        _,member_edges=_surface_boundary_topology(part,caller)
-        segs=Matrix{Int32}(undef,2,length(member_edges))
-        for (seg,(a,b)) in enumerate(sort!(collect(member_edges)))
-            segs[1,seg]=a;segs[2,seg]=b
-        end
-        part=Mesh(coordinates;segs=segs,tris=part.tris)
-        push!(parts,(tag,part))
+        # A pure triangle part, as every other Surface producer returns: the
+        # merge classifies it from the member's Curves, and segment cells
+        # made that classification fail ("no ownership metadata"). Each member
+        # winds by its own Curve Loops and Reverse, as it does alone.
+        push!(parts,(tag,_gmsh_native_builtin_plane_orientation(m,tag,
+            Mesh(coordinates;tris=tris),caller)))
     end
     return parts
 end
