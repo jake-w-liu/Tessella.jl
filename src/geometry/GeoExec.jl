@@ -93,7 +93,7 @@ using ..IO: _geo_signed_gmsh_int_value
 using ..IO: _geo_store_option_number!, _GEO_NUMBER_OPTION_TABLE, _GEO_STRING_OPTION_TABLE,
             _GEO_COLOR_OPTION_NAMES
 using ..IO: _GEO_SIDE_EFFECT_SYMBOLS
-using ..IO: _MAX_GEO_LIST_ITEMS, _MAX_GEO_SCAN_NESTING
+using ..IO: _MAX_GEO_LIST_ITEMS, _MAX_GEO_SCAN_NESTING, _MAX_GEO_STATEMENT_BYTES
 using ..IO: _geo_context_set_scalar!, _geo_context_set_list!
 using ..IO: _geo_apply_list_assignment!, _geo_list_term_values
 using ..IO: _geo_brace_terminated_statement, _geo_extrude_shape_group,
@@ -577,7 +577,7 @@ function geo_entity_mesh(execution::GeoExecution,dim::Integer,tag::Integer;geome
         "geo_entity_mesh: no ($dim, $tag) part in the execution mesh"))
 end
 
-const _MAX_GEO_EXEC_STATEMENT_BYTES=1_000_000
+const _MAX_GEO_EXEC_STATEMENT_BYTES=_MAX_GEO_STATEMENT_BYTES
 const _MAX_GEO_EXEC_STATEMENTS=1_000_000
 const _MAX_GEO_LOOP_ITERATIONS=1_000_000
 const _MAX_GEO_CALL_DEPTH=128

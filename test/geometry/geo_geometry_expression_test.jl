@@ -154,8 +154,8 @@ end
     @test occursin("Boolean operands must be distinct entities",
                    sprint(showerror,boolean_count_error))
     range_error=_geometry_expression_error(
-        "Point(1)={0,0,0,1}; Line(1)={1:65537};")
-    @test occursin("expanded list exceeds 65536 entries",
+        "Point(1)={0,0,0,1}; Line(1)={1:$(Tessella.IO._MAX_GEO_LIST_ITEMS+1)};")
+    @test occursin("expanded list exceeds $(Tessella.IO._MAX_GEO_LIST_ITEMS) entries",
                    sprint(showerror,range_error))
 
     # A top-level `*` inside a ternary arm is not an `FExpr '*' FExpr_Multi`

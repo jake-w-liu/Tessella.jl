@@ -2182,12 +2182,18 @@ GeoParams(mesh_size_min::Real, mesh_size_max::Real, random_seed::Integer,
 
 const _PHYS_DIM = Dict("Point"=>0, "Curve"=>1, "Line"=>1, "Surface"=>2, "Volume"=>3)
 
-const _MAX_GEO_STATEMENT_BYTES=1_000_000
+# One statement can list every entity of a group: 2 MiB hold some 300,000
+# tags. Longer text would run into PCRE's match limit.
+const _MAX_GEO_STATEMENT_BYTES=2_097_152
 const _MAX_GEO_EXPRESSION_BYTES=65_536
 const _MAX_GEO_EXPRESSION_TOKENS=4_096
 const _MAX_GEO_EXPRESSION_DEPTH=128
-const _MAX_GEO_LIST_ITEMS=65_536
-const _MAX_GEO_CONTEXT_LIST_ITEMS=1_000_000
+# Gmsh has no list limit. A script names a range by its ends alone, so a
+# mistyped one could ask for any amount of memory; these ceilings (32 MiB of
+# values in a list, 256 MiB in all variables) lie above real scripts, which
+# list every point or surface of a model in one group.
+const _MAX_GEO_LIST_ITEMS=4_194_304
+const _MAX_GEO_CONTEXT_LIST_ITEMS=33_554_432
 
 struct _GeoNumericListTerm
     first::Float64
@@ -2790,6 +2796,28 @@ function _geo_context_set_list!(context::_GeoNumericContext,name::String,
     end
     delete!(context.unavailable,name)
     delete!(context.unavailable_lists,name)
+    return nothing
+end
+
+# `x[] += list` on a stored list grows it in place, so a script that appends
+# one entity per statement stays linear in the number of entities.
+function _geo_context_append_list!(context::_GeoNumericContext,name::String,
+                                   rhs::Vector{Float64},caller::AbstractString)
+    values=haskey(context.unavailable_lists,name) ? nothing : get(context.lists,name,nothing)
+    if values===nothing || values===rhs
+        combined=append!(_geo_context_list(context,name,caller),rhs)
+        return _geo_context_set_list!(context,name,combined,caller)
+    end
+    length(values)+length(rhs)<=_MAX_GEO_LIST_ITEMS || throw(ArgumentError(
+        "$caller: $name exceeds $_MAX_GEO_LIST_ITEMS entries"))
+    stored=context.stored_list_items+length(rhs)
+    stored<=_MAX_GEO_CONTEXT_LIST_ITEMS || throw(ArgumentError(
+        "$caller: stored numeric lists exceed $_MAX_GEO_CONTEXT_LIST_ITEMS entries"))
+    append!(values,rhs)
+    context.stored_list_items=stored
+    push!(context.list_variables,name)
+    isempty(values) || (context.values[name]=values[1])
+    delete!(context.unavailable,name)
     return nothing
 end
 
@@ -7658,6 +7686,28 @@ function _geo_symbol_payload(context::_GeoNumericContext,name::String,
     return Float64[]
 end
 
+# The values of `{1, 2.5, -3e4}`, a braced list of plain decimal literals such
+# as a written-out group or view, or `nothing` for any other list. The
+# expression evaluator would look at every entry several times.
+function _geo_literal_list(source::String)
+    bytes=codeunits(source);last=length(bytes)
+    last>2 && bytes[1]==UInt8('{') && bytes[last]==UInt8('}') || return nothing
+    for k in 2:last-1
+        b=bytes[k]
+        UInt8('0')<=b<=UInt8('9') || b in (UInt8(','),UInt8('.'),UInt8('+'),UInt8('-'),
+            UInt8('e'),UInt8('E'),UInt8(' '),UInt8('\t'),UInt8('\n'),UInt8('\r')) ||
+            return nothing
+    end
+    values=Float64[]
+    for token in eachsplit(SubString(source,2,last-1),',')
+        value=tryparse(Float64,strip(token))
+        # Anything else keeps the evaluator's diagnostics and its limit.
+        (value===nothing || length(values)==_MAX_GEO_LIST_ITEMS) && return nothing
+        push!(values,value)
+    end
+    return values
+end
+
 function _geo_numeric_list_values(raw::AbstractString,
                                   context::_GeoNumericContext,
                                   caller::AbstractString;
@@ -7670,8 +7720,13 @@ function _geo_numeric_list_values(raw::AbstractString,
     source=String(strip(raw))
     isempty(source) && throw(ArgumentError(
         "$caller: numeric list expression must not be empty"))
-    ncodeunits(source)<=_MAX_GEO_EXPRESSION_BYTES || throw(ArgumentError(
-        "$caller: list expression exceeds $_MAX_GEO_EXPRESSION_BYTES bytes"))
+    ncodeunits(source)<=_MAX_GEO_STATEMENT_BYTES || throw(ArgumentError(
+        "$caller: list expression exceeds $_MAX_GEO_STATEMENT_BYTES bytes"))
+    literal=_geo_literal_list(source)
+    if literal!==nothing
+        _geo_stmt_eval_done!(context)
+        return literal
+    end
     referenced=_geo_list_reference_values(
         source,context,caller;depth=depth+1)
     if referenced!==nothing
@@ -7802,13 +7857,10 @@ function _geo_assign_bare!(context::_GeoNumericContext,name::String,
     end
     # List variable: `=` clears then appends; `+=` appends; `-=` erases the
     # first occurrence of each RHS element; `*=`/`/=` are errors.
-    if operation=="=" || operation=="+="
-        values=operation=="=" ? Float64[] :
-            copy(_geo_context_list(context,name,caller))
-        length(values)+length(rhs)<=_MAX_GEO_LIST_ITEMS || throw(ArgumentError(
-            "$caller: $name exceeds $_MAX_GEO_LIST_ITEMS entries"))
-        append!(values,rhs)
-        _geo_store_value!(context,name,values,true,caller)
+    if operation=="="
+        _geo_store_value!(context,name,rhs,true,caller)
+    elseif operation=="+="
+        _geo_context_append_list!(context,name,rhs,caller)
     elseif operation=="-="
         values=copy(_geo_context_list(context,name,caller))
         for value in rhs
@@ -7869,13 +7921,10 @@ function _geo_assign_list!(context::_GeoNumericContext,name::String,
         # `s.list = true` on a fresh symbol — even for `-=`/`*=`/`/=`.
         _geo_store_value!(context,name,Float64[],true,caller)
     end
-    if operation=="=" || operation=="+="
-        values=operation=="=" ? Float64[] :
-            copy(_geo_context_list(context,name,caller))
-        length(values)+length(rhs)<=_MAX_GEO_LIST_ITEMS || throw(ArgumentError(
-            "$caller: $name exceeds $_MAX_GEO_LIST_ITEMS entries"))
-        append!(values,rhs)
-        _geo_store_value!(context,name,values,true,caller)
+    if operation=="="
+        _geo_store_value!(context,name,rhs,true,caller)
+    elseif operation=="+="
+        _geo_context_append_list!(context,name,rhs,caller)
     elseif operation=="-="
         values=copy(_geo_context_list(context,name,caller))
         for value in rhs
@@ -8751,11 +8800,7 @@ function _geo_apply_list_assignment!(context::_GeoNumericContext,
         if operation=="="
             _geo_context_set_list!(context,name,rhs_values,caller)
         elseif operation=="+="
-            values=_geo_context_list(context,name,caller)
-            length(values)+length(rhs_values)<=_MAX_GEO_LIST_ITEMS || throw(ArgumentError(
-                "$caller: appending to $name exceeds $_MAX_GEO_LIST_ITEMS entries"))
-            append!(values,rhs_values)
-            _geo_context_set_list!(context,name,values,caller)
+            _geo_context_append_list!(context,name,rhs_values,caller)
         elseif operation=="-="
             values=_geo_context_list(context,name,caller)
             for value in rhs_values

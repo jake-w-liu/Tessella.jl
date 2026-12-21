@@ -352,6 +352,7 @@ end
         @test silent.model.point_size==expected
     end
 
+    limit=Tessella.IO._MAX_GEO_LIST_ITEMS;half=limit÷2+1
     invalid_sources=(
         "Point(1)={0,0,0,1}; MeshSize{PointsOf{Surface{99};}}=0.5;"=>
             "unknown Surface[99]",
@@ -363,8 +364,8 @@ end
             "entity list is empty",
         "Point(1)={0,0,0,1}; MeshSize{PointsOf{Surface{-2147483648};}}=0.5;"=>
             "magnitude exceeds Int32",
-        "Point(1)={0,0,0,1}; MeshSize{PointsOf{Point{1:40000}; Point{1:40000};}}=0.5;"=>
-            "PointsOf expands beyond 65536 entities",
+        "Point(1)={0,0,0,1}; MeshSize{PointsOf{Point{1:$half}; Point{1:$half};}}=0.5;"=>
+            "PointsOf expands beyond $limit entities",
         "Point(1)={0,0,0,1}; MeshSize{PointsOf{Curve Loop{1};}}=0.5;"=>
             "supports Point, Curve/Line, Surface, and Volume blocks",
         "Physical Curve(\"bad\",1)=Boundary{Surface{99};};"=>
@@ -385,8 +386,8 @@ end
             "Boundary must contain at least one entity block",
         "Physical Curve(\"bad\",1)=Boundary{Surface{-2147483648};};"=>
             "magnitude exceeds Int32",
-        "Physical Point(\"bad\",1)=Boundary{Curve{1:40000}; Curve{1:40000};};"=>
-            "Boundary expands beyond 65536 entities",
+        "Physical Point(\"bad\",1)=Boundary{Curve{1:$half}; Curve{1:$half};};"=>
+            "Boundary expands beyond $limit entities",
         "Physical Point(\"bad\",1)=Boundary{Point{1};};"=>
             "requires Curve/Line blocks",
         "Physical Surface(\"bad\",1)=Closest{0,0,0}{Surface{1};};"=>
@@ -425,18 +426,21 @@ end
         "Physical Surface(\"shell\",1)=CombinedBoundary{Volume{1};};")
     @test cylinder_boundary.model.physical[(2,1)]==[1,2,3]
 
-    repeated_surface_tags=join(
-        fill("1",Tessella.IO._MAX_GEO_LIST_ITEMS÷4+1),",")
+    # 2^21 copies of a square's surface bound more curves than a list holds.
     boundary_expansion_error=_point_mesh_size_error("""
+        s[]={1};
+        For i In {1:21}
+            s[]+=s[];
+        EndFor
         Point(1)={0,0,0,1}; Point(2)={1,0,0,1};
         Point(3)={1,1,0,1}; Point(4)={0,1,0,1};
         Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
         Curve Loop(1)={1:4}; Plane Surface(1)={1};
-        Physical Curve("bounded",1)=Boundary{Surface{$repeated_surface_tags};};
+        Physical Curve("bounded",1)=Boundary{Surface{s[]};};
         """)
     @test boundary_expansion_error isa ArgumentError
     @test occursin(
-        "Boundary expands beyond 65536 entities",
+        "Boundary expands beyond $limit entities",
         sprint(showerror,boundary_expansion_error))
 
 end
