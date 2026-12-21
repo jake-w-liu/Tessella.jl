@@ -6,7 +6,8 @@ const M=Tessella.Model
 # Independent inverse tangent-half-angle chart; opaque gmsh 4.15.2 SDK
 # controls agree at identical public parameters for circles and quadrics.
 function chart(parameter,lower,upper)
-    count=max(1,ceil(Int,(upper-lower)/(2π/3)))
+    # Convert_ConicToBSplineCurve (TgtThetaOver2): IntegerPart(1.2Δ/π)+1 spans
+    count=trunc(Int,1.2*(upper-lower)/π)+1
     width=(upper-lower)/count
     span=clamp(floor(Int,(parameter-lower)/width),0,count-1)
     start=lower+span*width
@@ -69,7 +70,7 @@ end
                 @test collect(public)≈collect(expected) atol=1e-12
             end
             # Interior rational knots are valid public query points.
-            count=max(1,ceil(Int,(upper-lower)/(2π/3)))
+            count=trunc(Int,1.2*(upper-lower)/π)+1
             if count>1
                 parameter=lower+(upper-lower)/count
                 eps=1e-3
@@ -229,6 +230,56 @@ end
         @test collect(A.model.get_value(2,moved,uv))≈
             [-before[1],before[2],before[3]] atol=2e-12
         @test A.model.occ.get_mass(2,moved)≈mass rtol=2e-12
+    finally
+        A.finalize()
+    end
+end
+# Convert_ConicToBSplineCurve (TgtThetaOver2) cuts an arc into
+# IntegerPart(1.2Δ/π)+1 rational-quadratic spans: one up to 150°, two up to
+# 300°, three for a full turn. Tessella took ceil(Δ/(2π/3)): two for 120-150°
+# and three for 240-300°, so the converted arc's public parameter ran
+# differently (the 149° ellipse below was off by 0.205 at 23%). Values are
+# Gmsh 4.15.2's getValue after convertToNURBS.
+@testset "Converted conic arcs take OpenCASCADE's span count" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        cases=[
+            # (circle?, rx, ry, angle1, angle2, spans, [(fraction, (x, y))])
+            (false,3.0,1.0,-1.7,0.9,1,[(0.1,(0.23374896499101908,-0.996959902312226)),
+                (0.23,(1.1453587272126622,-0.9242506505872018)),
+                (0.4,(2.2911009415326573,-0.6455709338517661)),
+                (0.77,(2.7870296110081196,0.37005494297227604)),
+                (0.9,(2.3083802471310046,0.6386949049650996))]),
+            (true,1.0,1.0,0.2,0.2+deg2rad(130),1,[(0.1,(0.9242313898670166,0.38183286655876414)),
+                (0.23,(0.7827071974460745,0.6223901052122469)),
+                (0.4,(0.4704447414366906,0.8824294562482404)),
+                (0.77,(-0.4135403402397268,0.9104857972502431)),
+                (0.9,(-0.6490637646256049,0.7607340070287626))]),
+            (false,2.0,1.0,0.3,0.3+deg2rad(250),2,[(0.1,(1.5393179934951027,0.6384551892854758)),
+                (0.23,(0.5469035614018704,0.9618857123543774)),
+                (0.4,(-0.9909399148684891,0.8686250752080026)),
+                (0.77,(-1.72771955472636,-0.5037323545833012)),
+                (0.9,(-0.854692227146351,-0.9040881036790067))]),
+            (true,1.5,1.5,0.0,2π,3,[(0.1,(1.2436708860759491,0.8386195365760702)),
+                (0.23,(0.13729169316880818,1.4937037828789355)),
+                (0.4,(-1.1785714285714282,0.9278843611976126)),
+                (0.77,(0.13729169316880768,-1.4937037828789355)),
+                (0.9,(1.243670886075949,-0.8386195365760702))])]
+        for (i,(circle,rx,ry,a1,a2,spans,points)) in enumerate(cases)
+            A.model.add("arc$i")
+            occ=A.model.occ
+            tag=circle ? occ.add_circle(0,0,0,rx;angle1=a1,angle2=a2) :
+                occ.add_ellipse(0,0,0,rx,ry;angle1=a1,angle2=a2)
+            occ.synchronize()
+            occ.convert_to_nurbs([(1,tag)]); occ.synchronize()
+            curve=A.CURRENT[].curve_geometry[tag].curve.curve
+            @test length(curve.controls)==2spans+1
+            lo,hi=A.model.get_parametrization_bounds(1,tag)
+            for (f,(x,y)) in points
+                @test A.model.get_value(1,tag,[lo[1]+f*(hi[1]-lo[1])])≈[x,y,0.0] atol=5e-15
+            end
+        end
     finally
         A.finalize()
     end
