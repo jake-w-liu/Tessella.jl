@@ -646,3 +646,41 @@ end
         A.finalize()
     end
 end
+
+@testset "Blends renumber the solid's wires and shells as Gmsh does" begin
+    # `_multiBind` rebinds the result's shells and wires too (face by face):
+    # after a box fillet Gmsh's next curve loop is 8 and its next surface
+    # loop 2, each face's curve loop has the face's tag; wires and shells
+    # kept their old tags here (next curve loop 12).
+    occ=A.model.occ
+    function nexttags()
+        f=first(t for (_,t) in occ.get_entities(2))
+        p=[occ.add_point(50+x,50+y,0) for (x,y) in ((0,0),(1,0),(0,1))]
+        l=[occ.add_line(p[i],p[mod1(i+1,3)]) for i in 1:3]
+        return occ.add_curve_loop(l),occ.add_surface_loop([f])
+    end
+    for (label,nb,vols,edges,op,nc,ns) in (("fillet",1,[1],[1],:fillet,8,2),
+            ("chamfer",1,[1],[1],:chamfer,8,2),
+            ("two-box fillet",2,[1,2],[1,13],:fillet,15,3),
+            ("two-box fillet of one",2,[1,2],[13],:fillet,14,3))
+        A.initialize(); A.option("General.Terminal",0)
+        try
+            for i in 0:nb-1
+                occ.add_box(3i,0,0,1,1,1)
+            end
+            occ.synchronize()
+            r=op===:fillet ? occ.fillet(vols,edges,[0.1]) :
+                occ.chamfer(vols,edges,[A.model.get_adjacencies(1,e)[1][1] for e in edges],[0.1])
+            occ.synchronize()
+            for (_,v) in r
+                @test occ.get_surface_loops(v)[1]==[v]
+            end
+            for (_,f) in occ.get_entities(2)
+                @test occ.get_curve_loops(f)[1]==[f]
+            end
+            @test nexttags()==(nc,ns)
+        finally
+            A.finalize()
+        end
+    end
+end

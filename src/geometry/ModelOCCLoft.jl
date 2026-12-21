@@ -2806,32 +2806,56 @@ function _occ_retag_result!(kernel,vid,caller;order=nothing)
             push!(used_outside,x)
         end
     end
+    keep(id)=id!=vid && haskey(kernel.shape_tags,id) && !(id in used_outside)
     tagmap=Dict{Int,Int}(); tagmap0=Dict{Int,Int}()
     for d in (2,1,0)
-        shapes=UInt64[id for id in order if id!=vid &&
-            kernel.shapes[id].dimension==d && haskey(kernel.shape_tags,id) &&
-            !(id in used_outside)]
-        isempty(shapes) && continue
-        olds=Int[kernel.shape_tags[id][2] for id in shapes]
-        for (id,t) in zip(shapes,olds)
-            _model_occ_entity_map_unbind!(kernel.entity_maps[d+3],t)
-            delete!(kernel.bindings,(d,t)); delete!(kernel.shape_tags,id)
-            push!(kernel.removed,(d,t))
-            d==0 && delete!(kernel.mirrored_points,t)
-        end
-        base=maximum((t for (dd,t) in keys(kernel.bindings) if dd==d);init=0)
-        kernel.maxima[d+3]=base
-        for (i,(id,t)) in enumerate(zip(shapes,olds))
-            _model_occ_bind_shape!(kernel,d,base+i,id,kernel.shapes[id])
-            d==1 && (tagmap[t]=base+i)
-            d==0 && (tagmap0[t]=base+i)
-        end
+        moved=_occ_rebind_in_order!(kernel,d,UInt64[id for id in order
+            if kernel.shapes[id].dimension==d && keep(id)])
+        d==1 && (tagmap=moved); d==0 && (tagmap0=moved)
     end
+    # its shells and wires as well, as `_bind` meets them: the solid's
+    # shells, then each face's wires in face order (a box fillet's next
+    # curve loop was 12 where Gmsh gives 8)
+    _occ_rebind_in_order!(kernel,-2,UInt64[s for s in kernel.shapes[vid].children
+                                           if keep(s)])
+    _occ_rebind_in_order!(kernel,-1,_occ_face_wires(kernel,UInt64[id for id in order
+        if kernel.shapes[id].dimension==2],keep))
     faces=Dict{UInt64,_ModelOCCShape}(id=>kernel.shapes[id] for id in closure
         if kernel.shapes[id].dimension in (1,2))
     _model_occ_rekey_pcurves!(kernel,faces,tagmap;tagmap0,caller)
     kernel.changed=true
     return nvt
+end
+
+# Release the tags of `shapes` (all of dimension `d`) and bind the shapes
+# again in that order above the highest tag of that dimension left (Gmsh's
+# `_bind` after `_unbind`). Returns old tag => new tag.
+function _occ_rebind_in_order!(kernel,d,shapes)
+    moved=Dict{Int,Int}()
+    isempty(shapes) && return moved
+    olds=Int[kernel.shape_tags[id][2] for id in shapes]
+    for (id,t) in zip(shapes,olds)
+        _model_occ_entity_map_unbind!(kernel.entity_maps[d+3],t)
+        delete!(kernel.bindings,(d,t)); delete!(kernel.shape_tags,id)
+        push!(kernel.removed,(d,t))
+        d==0 && delete!(kernel.mirrored_points,t)
+    end
+    base=maximum((t for (dd,t) in keys(kernel.bindings) if dd==d);init=0)
+    kernel.maxima[d+3]=base
+    for (i,(id,t)) in enumerate(zip(shapes,olds))
+        _model_occ_bind_shape!(kernel,d,base+i,id,kernel.shapes[id])
+        moved[t]=base+i
+    end
+    return moved
+end
+
+# The wires of `faces`, in face order, that `keep` accepts (each once).
+function _occ_face_wires(kernel,faces,keep)
+    out=UInt64[]
+    for f in faces, w in kernel.shapes[f].children
+        kernel.shapes[w].dimension==-1 && keep(w) && !(w in out) && push!(out,w)
+    end
+    return out
 end
 
 # Build a closed solid from an outward half-space set: per-plane
@@ -3010,31 +3034,22 @@ function _occ_retag_results!(kernel,vids,orders,caller)
     end
     seqs=[o===nothing ? c : vcat(o,UInt64[x for x in c if !(x in o)])
           for (o,c) in zip(orders,closures)]
+    keep(id)=!(id in vids) && haskey(kernel.shape_tags,id) && !(id in used_outside)
     tagmap=Dict{Int,Int}(); tagmap0=Dict{Int,Int}()
     for d in (2,1,0)
         shapes=UInt64[]; taken=Set{UInt64}()
-        for (k,seq) in enumerate(seqs), id in seq
-            (id==vids[k] || id in taken || id in used_outside) && continue
-            kernel.shapes[id].dimension==d || continue
-            haskey(kernel.shape_tags,id) || continue
+        for seq in seqs, id in seq
+            (id in taken || kernel.shapes[id].dimension!=d || !keep(id)) && continue
             push!(taken,id); push!(shapes,id)
         end
-        isempty(shapes) && continue
-        olds=Int[kernel.shape_tags[id][2] for id in shapes]
-        for (id,t) in zip(shapes,olds)
-            _model_occ_entity_map_unbind!(kernel.entity_maps[d+3],t)
-            delete!(kernel.bindings,(d,t)); delete!(kernel.shape_tags,id)
-            push!(kernel.removed,(d,t))
-            d==0 && delete!(kernel.mirrored_points,t)
-        end
-        base=maximum((t for (dd,t) in keys(kernel.bindings) if dd==d);init=0)
-        kernel.maxima[d+3]=base
-        for (i,(id,t)) in enumerate(zip(shapes,olds))
-            _model_occ_bind_shape!(kernel,d,base+i,id,kernel.shapes[id])
-            d==1 && (tagmap[t]=base+i)
-            d==0 && (tagmap0[t]=base+i)
-        end
+        moved=_occ_rebind_in_order!(kernel,d,shapes)
+        d==1 && (tagmap=moved); d==0 && (tagmap0=moved)
     end
+    # shells and wires, solid by solid as `_multiBind` binds them
+    _occ_rebind_in_order!(kernel,-2,UInt64[s for vid in vids
+        for s in kernel.shapes[vid].children if keep(s)])
+    _occ_rebind_in_order!(kernel,-1,_occ_face_wires(kernel,UInt64[id for seq in seqs
+        for id in seq if kernel.shapes[id].dimension==2],keep))
     nvt=maximum((t for (d,t) in keys(kernel.bindings) if d==3);init=0)
     kernel.maxima[6]=nvt
     tags=Int[]
