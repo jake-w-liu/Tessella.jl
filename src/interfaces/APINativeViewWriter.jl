@@ -745,12 +745,13 @@ end
 
 # Mesh-based MSH 2.2 export of a list view, matching upstream's
 # PViewDataList::writeMSH path: first-seen node table sharing, per-record
-# element connectivity in stored node order, an $InterpolationScheme section
+# element connectivity in stored node order (both left out under
+# `PostProcessing.SaveMesh = 0`), an $InterpolationScheme section
 # when the view binds family matrices, and one $ElementNodeData section per
 # step (the section's component count comes from the first populated type in
 # canonical order; rows emit the element's flat per-step value prefix).
 function _native_list_view_msh_payload(view,elements,times,caller;
-        name=view.name,scheme::Bool=true)
+        name=view.name,scheme::Bool=true,save_mesh::Bool=true)
     view=_view_data_owner(view)
     interp=scheme ? view.interp : Dict{Int32,Vector{Matrix{Float64}}}()
     io=IOBuffer()
@@ -768,22 +769,23 @@ function _native_list_view_msh_payload(view,elements,times,caller;
         end
         push!(connectivity,ids)
     end
-    println(io,"\$Nodes");println(io,length(nodes))
+    save_mesh && println(io,"\$Nodes\n",length(nodes))
     for (tag,(x,y,z)) in enumerate(nodes)
-        @printf(io,"%d %.16g %.16g %.16g\n",tag,x,y,z)
+        save_mesh && @printf(io,"%d %.16g %.16g %.16g\n",tag,x,y,z)
     end
-    println(io,"\$EndNodes\n\$Elements");println(io,length(elements))
+    save_mesh && println(io,"\$EndNodes\n\$Elements\n",length(elements))
     for (tag,(element,ids)) in enumerate(zip(elements,connectivity))
         family=_LIST_MSH_FAMILY[element.kind]
         msh=get(_LIST_MSH_TYPE_TABLE,(family,size(element.coords,2)),0)
         msh==0 && throw(ArgumentError(
             "$caller: no supported MSH element type for a $(element.kind) " *
             "record with $(size(element.coords,2)) geometry nodes"))
+        save_mesh || continue
         print(io,tag,' ',msh," 2 1 1")
         for node in ids;print(io,' ',node);end
         println(io)
     end
-    println(io,"\$EndElements")
+    save_mesh && println(io,"\$EndElements")
     if !isempty(interp)
         println(io,"\$InterpolationScheme\n\"INTERPOLATION_SCHEME\"")
         println(io,length(interp))
@@ -856,8 +858,9 @@ function _native_list_view_payload(view,extension,caller;name=view.name)
     extension==".vtk" && return _native_list_view_vtk_payload(elements,times,caller)
     extension==".msh" || throw(ArgumentError("$caller: unsupported list export format"))
     scheme=!iszero(get(OPTIONS,"PostProcessing.SaveInterpolationMatrices",1.0))
+    save_mesh=!iszero(get(OPTIONS,"PostProcessing.SaveMesh",1.0))
     return _native_list_view_msh_payload(view,elements,times,caller;
-        name,scheme)
+        name,scheme,save_mesh)
 end
 
 include("APINativeModelViewFormats.jl")
