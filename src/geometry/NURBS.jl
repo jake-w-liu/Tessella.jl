@@ -126,8 +126,7 @@ function _span(p, U, u)
     return mid
 end
 
-function _deboor(p, U, Pw, u)
-    h=_deboor_h(p,U,Pw,u)
+function _deboor_point(h, u)
     (isfinite(h[4]) && h[4]>0) || throw(ArgumentError(
         "nurbs_eval: non-positive or unrepresentable weight at parameter $u"))
     result=(h[1]/h[4], h[2]/h[4], h[3]/h[4])
@@ -136,12 +135,9 @@ function _deboor(p, U, Pw, u)
     return result
 end
 
-function _deboor_h(p, U, Pw, u)
-    i=_span(p,U,u)
-    d=Vector{NTuple{4,Float64}}(undef,p+1)
-    @inbounds for j in 0:p
-        d[j+1]=Pw[i-p+j+1]
-    end
+# De Boor's triangle, in place, on the p+1 homogeneous controls of span `i`
+# (0-based, from `_span`) stored at `d[offset+1:offset+p+1]`.
+function _deboor_levels!(d::Vector{NTuple{4,Float64}}, offset::Int, p::Int, U, u, i::Int)
     @inbounds for r in 1:p, j in p:-1:r
         ulo=U[i-p+j+1]; uhi=U[i+j-r+2]
         den=uhi-ulo
@@ -150,14 +146,42 @@ function _deboor_h(p, U, Pw, u)
         α=(u-ulo)/den
         isfinite(α) || throw(ArgumentError(
             "nurbs_eval: knot interpolation factor is not Float64-representable"))
-        a=d[j]; b=d[j+1]
+        a=d[offset+j]; b=d[offset+j+1]
         blended=((1-α)*a[1]+α*b[1], (1-α)*a[2]+α*b[2],
                  (1-α)*a[3]+α*b[3], (1-α)*a[4]+α*b[4])
         all(isfinite,blended) || throw(ArgumentError(
             "nurbs_eval: homogeneous coordinates are not Float64-representable"))
-        d[j+1]=blended
+        d[offset+j+1]=blended
     end
-    return d[p+1]
+    return @inbounds d[offset+p+1]
+end
+
+# The work list of an evaluation: p+1 controls for de Boor and, on a
+# surface, its degree_u+1 row values beside them. One list per task, grown
+# to the largest need met, so that an evaluation allocates nothing. It used
+# to build every control row's homogeneous list: 44.6 kB and 101 μs per point
+# on a 33×33 net, where only the 4×4 controls of the point's span count.
+const _NURBS_WORK_KEY=:_tessella_nurbs_eval_work
+
+function _nurbs_work(n::Int)
+    work=get!(()->NTuple{4,Float64}[],task_local_storage(),
+              _NURBS_WORK_KEY)::Vector{NTuple{4,Float64}}
+    length(work)<n && resize!(work,n)
+    return work
+end
+
+# A control scaled by its weight over the largest weight of the controls in
+# use. The rational form is invariant under a common scale of the weights;
+# normalizing them before the multiplication keeps a finite result finite at
+# the Float64 limits. Normalizing by the span's own largest weight, not the
+# net's, keeps the evaluation independent of the net's size: the results
+# differ from a global normalization only by rounding (equal weights give the
+# same numbers to the last bit).
+@inline function _homogeneous(point, weight, scale)
+    w=weight/scale
+    w>0 || throw(ArgumentError(
+        "nurbs_eval: relative control weight is not Float64-representable"))
+    return (w*point[1],w*point[2],w*point[3],w)
 end
 
 """
@@ -171,17 +195,20 @@ cannot be represented by finite `Float64` coordinates.
 """
 function nurbs_eval(c::NURBSCurve, u)
     uu=_finite(u,"nurbs_eval","u")
-    U=c.knots
-    uu<U[c.degree+1] && (uu=U[c.degree+1])
-    uu>U[end-c.degree] && (uu=U[end-c.degree])
-    scale=maximum(c.weights)
-    Pw=map(eachindex(c.controls)) do i
-        w=c.weights[i]/scale
-        w>0 || throw(ArgumentError(
-            "nurbs_eval: relative control weight is not Float64-representable"))
-        (w*c.controls[i][1],w*c.controls[i][2],w*c.controls[i][3],w)
+    p,U=c.degree,c.knots
+    uu<U[p+1] && (uu=U[p+1])
+    uu>U[end-p] && (uu=U[end-p])
+    i=_span(p,U,uu)
+    scale=0.0
+    @inbounds for k in i-p+1:i+1
+        scale=max(scale,c.weights[k])
     end
-    return _deboor(c.degree,c.knots,Pw,uu)
+    d=_nurbs_work(p+1)
+    @inbounds for j in 0:p
+        k=i-p+j+1
+        d[j+1]=_homogeneous(c.controls[k],c.weights[k],scale)
+    end
+    return _deboor_point(_deboor_levels!(d,0,p,U,uu,i),uu)
 end
 
 function nurbs_eval(s::NURBSSurface, u, v)
@@ -189,25 +216,28 @@ function nurbs_eval(s::NURBSSurface, u, v)
     return _nurbs_surface_eval(s,uu,vv)
 end
 
+# The rows of the point's span, each de Boor'd in v, then those rows in u.
 function _nurbs_surface_eval(s::NURBSSurface, u, v)
     pu,pv=s.degree_u,s.degree_v
-    uu=clamp(u,s.knots_u[pu+1],s.knots_u[end-pu])
-    vv=clamp(v,s.knots_v[pv+1],s.knots_v[end-pv])
-    nu=size(s.controls,1)
-    tmp=Vector{NTuple{4,Float64}}(undef,nu)
-    scale=maximum(s.weights)
-    @inbounds for i in 1:nu
-        Pw=map(1:size(s.controls,2)) do j
-            w=s.weights[i,j]/scale
-            w>0 || throw(ArgumentError(
-                "nurbs_eval: relative control weight is not Float64-representable"))
-            (w*s.controls[i,j][1],w*s.controls[i,j][2],w*s.controls[i,j][3],w)
-        end
-        # deboor returns cartesian; keep homogeneous by evaluating as a curve of 4D
-        tmp[i]=_deboor_h(pv,s.knots_v,Pw,vv)
+    U,V=s.knots_u,s.knots_v
+    uu=clamp(u,U[pu+1],U[end-pu])
+    vv=clamp(v,V[pv+1],V[end-pv])
+    iu=_span(pu,U,uu); iv=_span(pv,V,vv)
+    scale=0.0
+    @inbounds for column in iv-pv+1:iv+1, row in iu-pu+1:iu+1
+        scale=max(scale,s.weights[row,column])
     end
-    p=_deboor(pu,s.knots_u,tmp,uu)
-    return p
+    # work[1:pu+1] holds the rows' values, work[pu+2:pu+pv+2] one row's controls.
+    work=_nurbs_work(pu+pv+2)
+    @inbounds for a in 0:pu
+        row=iu-pu+a+1
+        for j in 0:pv
+            column=iv-pv+j+1
+            work[pu+j+2]=_homogeneous(s.controls[row,column],s.weights[row,column],scale)
+        end
+        work[a+1]=_deboor_levels!(work,pu+1,pv,V,vv,iv)
+    end
+    return _deboor_point(_deboor_levels!(work,0,pu,U,uu,iu),uu)
 end
 
 """
