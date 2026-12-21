@@ -740,6 +740,19 @@ function _loft_seam_pcurve(u_side,t0,t1,v_lo,Δv)
     return _loft_lin2d((u_side,v_lo-t0*scale),(0.0,scale))
 end
 
+# A ruled face's iso at `u_side` is its straight seam run at a rational pace
+# when the ruling's end weights a (at v_lo) and b (at v_hi) differ: at seam
+# fraction s the face's v-fraction is s·a/((1−s)·b + s·a), the rational
+# degree-1 Bézier from (u_side, v_lo) to (u_side, v_hi) with weights (b, a).
+# A linear pcurve put the midpoint of a seam between weights 2 and 1 a sixth
+# of its length off the surface.
+function _loft_ruled_seam_pcurve(u_side,t0,t1,v_lo,v_hi,a,b)
+    a==b && return _loft_seam_pcurve(u_side,t0,t1,v_lo,v_hi-v_lo)
+    nc=NURBS.NURBSCurve(1,Float64[t0,t0,t1,t1],
+        NTuple{3,Float64}[(u_side,v_lo,0.0),(u_side,v_hi,0.0)],Float64[b,a])
+    return (brep_nurbs2d=_ModelOCCNURBSCurve(:bspline,nc),)
+end
+
 # ── driver ──────────────────────────────────────────────────────────────────
 #
 # `_model_occ_thru_sections!(m, tag, wire_tags; make_solid, make_ruled,
@@ -1222,7 +1235,10 @@ function _model_occ_thru_sections!(m::GeoModel,tag,wire_tags;
             for (sidx,u_side,reversed_use) in
                     ((seamL,0.0,true),(seamR,1.0,false))
                 rec=sw.shapes[seam_ids[sidx]].geometry.geometry
-                pcv=_loft_seam_pcurve(u_side,rec.t0,rec.t1,ulo,ulo2-ulo)
+                iu=u_side==0.0 ? 1 : size(patch.controls,1)
+                pcv=ruled ? _loft_ruled_seam_pcurve(u_side,rec.t0,rec.t1,
+                        ulo,ulo2,patch.weights[iu,1],patch.weights[iu,2]) :
+                    _loft_seam_pcurve(u_side,rec.t0,rec.t1,ulo,ulo2-ulo)
                 stag=seam_tags[sidx]
                 # Closed sections reuse one seam edge on both uv columns —
                 # `fwd`/`rev` are selected by the use sign, like the swept

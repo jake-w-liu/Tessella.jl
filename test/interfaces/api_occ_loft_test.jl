@@ -294,3 +294,49 @@ end
         A.finalize()
     end
 end
+
+@testset "Ruled seams follow their faces' rational rulings" begin
+    # A ruling between a rational section (end weights 2) and a line is a
+    # straight segment run at a rational pace: the seam's linear pcurve put
+    # the seam's midpoint (0,0.25,0.5) at the surface point (0,0.1667,0.3333).
+    # Every seam point must be the surface point at its pcurve.
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        o=A.model.occ
+        pts=[o.add_point(x,y,0) for (x,y) in ((0,0),(1,1),(2,-1),(3,0))]
+        e1=o.add_bspline(pts;degree=3,weights=[2.0,1.0,1.0,2.0])
+        top=o.add_line(o.add_point(0,0.5,1),o.add_point(3,0.5,1))
+        squares=[begin
+            ps=[o.add_point(h*a,h*b,z) for (a,b) in ((1,1),(-1,1),(-1,-1),(1,-1))]
+            o.add_curve_loop([o.add_line(ps[i],ps[mod1(i+1,4)]) for i in 1:4])
+        end for (h,z) in ((1.0,3.0),(0.5,4.0))]
+        lofts=[only(o.add_thru_sections([o.add_wire([e1]),o.add_wire([top])];
+                    makeSolid=false,makeRuled=true))[2],
+               only(o.add_thru_sections(squares;makeRuled=true))[2]]
+        o.synchronize()
+        kernel=A.CURRENT[].occ_kernel
+        faces=[lofts[1]; [t for (_,t) in A.model.get_boundary([(3,lofts[2])],false,false)]]
+        checked=0
+        for f in faces
+            g=kernel.shapes[kernel.bindings[(2,f)]].geometry.geometry
+            haskey(g,:pcurves) || continue
+            for (etag,entry) in g.pcurves
+                lo,hi=A.model.get_parametrization_bounds(1,etag)
+                for pc in (entry.fwd,entry.rev)
+                    pc===nothing && continue
+                    for s in (0.1,0.25,0.5,0.75,0.9)
+                        t=lo[1]+s*(hi[1]-lo[1])
+                        uv=Tessella.Model._occ_pcurve_d0(pc,t)
+                        p=Tessella.Model._occ_surface_point(g,uv...)
+                        @test collect(p)≈A.model.get_value(1,etag,[t]) atol=1e-12
+                        checked+=1
+                    end
+                end
+            end
+        end
+        @test checked>=20
+    finally
+        A.finalize()
+    end
+end
