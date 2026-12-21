@@ -258,6 +258,12 @@ end
                 "CELLS 1 15\n14 $(join(0:13, ' '))\nCELL_TYPES 1\n14\n")
             f = IO.read_vtk(path)
             @test blocks_of(f) == [(14, Int32[1:14;])]
+            # ...and its 13-node pyramid under the same code (MPyramidN keeps
+            # VTK type 14 for both), also in Gmsh order.
+            write(path, "# vtk DataFile Version 2.0\nt\nASCII\nDATASET UNSTRUCTURED_GRID\n" *
+                "POINTS 13 double\n" * join(["$(i % 3) $(i % 5) $(i % 7)\n" for i in 1:13]) *
+                "CELLS 1 14\n13 $(join(0:12, ' '))\nCELL_TYPES 1\n14\n")
+            @test blocks_of(IO.read_vtk(path)) == [(19, Int32[1:13;])]
         end
     end
 end

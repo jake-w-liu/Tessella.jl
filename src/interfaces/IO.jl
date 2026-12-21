@@ -17552,11 +17552,11 @@ function _vtk_cell_layout(vtktype::Int64,nverts::Int,api,cache,info)
     cached=get(cache,key,nothing)
     cached===nothing || return cached
     msh=get(_VTK_READ_TYPES,vtktype,nothing)
-    # Gmsh writes its 14-node second-order pyramid under the 5-node VTK_PYRAMID
-    # code, with its own node order; a pyramid cell listing 14 nodes can only be
-    # that element.
-    if vtktype==14 && nverts==14
-        cache[key]=(14,collect(1:14))
+    # Gmsh writes its 13- and 14-node second-order pyramids under the 5-node
+    # VTK_PYRAMID code (MPyramidN inherits getTypeForVTK), with their own node
+    # order; a pyramid cell listing 13 or 14 nodes can only be such an element.
+    if vtktype==14 && (nverts==13 || nverts==14)
+        cache[key]=(nverts==14 ? 14 : 19,collect(1:nverts))
         return cache[key]
     end
     if msh===nothing
