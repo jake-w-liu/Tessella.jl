@@ -5598,6 +5598,40 @@ endpoint does not belong to any projected surface is rejected like the
 single-entity projection, and a surface relation covering only one projected
 surface fails.
 """
+@inline _model_projection_bits(point)=
+    (reinterpret(Int,Float64(point[1])),reinterpret(Int,Float64(point[2])),
+     reinterpret(Int,Float64(point[3])))
+
+# Interior nodes of slave Curves that the parts carry twice: at the Curve's own
+# point and at the transformed master node (`_periodic_curve_point`). Keys and
+# values are coordinate bits; the transformed node stands for both.
+function _model_projection_slave_curve_aliases(m::GeoModel,relations,parts,
+                                               caller::AbstractString)
+    aliases=Dict{NTuple{3,Int},NTuple{3,Int}}()
+    present=Set{NTuple{3,Int}}()
+    for relation in relations
+        relation.affine===nothing && continue
+        curve=Int(relation.slave_entity)
+        params=get(m.curve_params,curve,nothing)
+        (params===nothing || !haskey(m.curves,curve)) && continue
+        if isempty(present)
+            for (_,mesh) in parts,node in 1:nnodes(mesh)
+                push!(present,_model_projection_bits(@view mesh.coords[:,node]))
+            end
+        end
+        for index in 2:length(params)-1
+            parameter=Float64(params[index])
+            own=_model_projection_bits(
+                _model_native_curve_node(m,curve,parameter,caller))
+            copied=_model_projection_bits(
+                _periodic_curve_point(m,curve,parameter,caller))
+            own!=copied && own in present && copied in present &&
+                (aliases[own]=copied)
+        end
+    end
+    return aliases
+end
+
 function model_to_mixed(m::GeoModel,parts::AbstractVector)
     caller="model_to_mixed"
     surface_parts=Tuple{Int,Union{Mesh,MixedMesh}}[]
@@ -5657,20 +5691,24 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
 
     # Nodes shared across surfaces are bitwise-identical (the surface mesher
     # produces the same coordinates for common geometry), like upstream's
-    # shared-node model.
+    # shared-node model. A periodic copy is the exception: it places a slave
+    # Curve's nodes at the transformed master's, the Curve's other faces at
+    # the Curve's own (a rounding apart); those are one node.
+    slave_nodes=_model_projection_slave_curve_aliases(
+        m,curve_relations,surface_parts,caller)
     lookup=Dict{NTuple{3,Int},Int32}()
     coordinates=NTuple{3,Float64}[]
     remaps=Vector{Vector{Int32}}(undef,length(surface_parts))
     for (index,(tag,mesh)) in enumerate(surface_parts)
         remap=Vector{Int32}(undef,nnodes(mesh))
         for node in 1:nnodes(mesh)
-            x=mesh.coords[1,node];y=mesh.coords[2,node];z=mesh.coords[3,node]
-            key=(reinterpret(Int,x),reinterpret(Int,y),reinterpret(Int,z))
+            key=_model_projection_bits(@view mesh.coords[:,node])
+            key=get(slave_nodes,key,key)
             mapped=get(lookup,key,Int32(0))
             if mapped==0
                 mapped=Int32(length(coordinates)+1)
                 lookup[key]=mapped
-                push!(coordinates,(x,y,z))
+                push!(coordinates,reinterpret.(Float64,key))
             end
             remap[node]=mapped
         end

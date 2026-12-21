@@ -1851,4 +1851,65 @@ end
     @test size(volume.tets,2)==100
 end
 
+@testset "merged faces of a periodic shell share the slave Curves' nodes" begin
+    # The faces around periodic Surface 4 carry the nodes of its Curves at the
+    # Curves' own points, the copy at the transformed master nodes: the merge
+    # kept both (47 nodes for this cube) and left the shell open along them.
+    source="""
+        Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Point(3)={1,1,0,0.5}; Point(4)={0,1,0,0.5};
+        Point(5)={0,0,1,0.5}; Point(6)={1,0,1,0.5}; Point(7)={1,1,1,0.5}; Point(8)={0,1,1,0.5};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+        Line(9)={1,5}; Line(10)={2,6}; Line(11)={3,7}; Line(12)={4,8};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+        Curve Loop(3)={1,10,-5,-9}; Plane Surface(3)={3};
+        Curve Loop(4)={2,11,-6,-10}; Plane Surface(4)={4};
+        Curve Loop(5)={3,12,-7,-11}; Plane Surface(5)={5};
+        Curve Loop(6)={4,9,-8,-12}; Plane Surface(6)={6};
+        """
+    for (periodic,order) in ("Periodic Surface {4} = {6} Translate {1,0,0};"=>1:6,
+                             "Periodic Surface {4} = {6} Translate {1,0,0};"=>[4,3,5,2,1,6],
+                             "Periodic Surface {2} = {1} Translate {0,0,1};"=>1:6)
+        path=tempname()*".geo";write(path,source*periodic)
+        model=execute_geo(path).model
+        mixed=model_to_mixed(model,[(s,mesh_model_surface(model,s)) for s in order])
+        @test validate(mixed).ok
+        edges=Dict{NTuple{2,Int32},Int}()
+        triangles=reduce(hcat,[b.nodes for b in mixed.blocks if b.msh==2])
+        for column in axes(triangles,2), (a,b) in ((1,2),(2,3),(3,1))
+            edge=minmax(triangles[a,column],triangles[b,column])
+            edges[edge]=get(edges,edge,0)+1
+        end
+        @test nnodes(mixed)==44
+        @test all(==(2),values(edges))
+    end
+end
+
+@testset "the periodic faces of a shell mesh in any call order" begin
+    # Meshing one of the two periodic faces of a fresh model first stopped
+    # with "retained periodic master has ambiguous vertex identity": the
+    # Curve pass reached a slave Curve before its master's stored nodes were
+    # in the plan.
+    source="""
+        Point(1)={0,0,0,0.5}; Point(2)={1,0,0,0.5}; Point(3)={1,1,0,0.5}; Point(4)={0,1,0,0.5};
+        Point(5)={0,0,1,0.5}; Point(6)={1,0,1,0.5}; Point(7)={1,1,1,0.5}; Point(8)={0,1,1,0.5};
+        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+        Line(5)={5,6}; Line(6)={6,7}; Line(7)={7,8}; Line(8)={8,5};
+        Line(9)={1,5}; Line(10)={2,6}; Line(11)={3,7}; Line(12)={4,8};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Curve Loop(2)={5,6,7,8}; Plane Surface(2)={2};
+        Curve Loop(3)={1,10,-5,-9}; Plane Surface(3)={3};
+        Curve Loop(4)={2,11,-6,-10}; Plane Surface(4)={4};
+        Curve Loop(5)={3,12,-7,-11}; Plane Surface(5)={5};
+        Curve Loop(6)={4,9,-8,-12}; Plane Surface(6)={6};
+        Periodic Surface {4} = {6} Translate {1,0,0};
+        """
+    path=tempname()*".geo";write(path,source)
+    for order in ([1,2,3,4,5,6],[4,3,5,2,1,6],[6,4,5,1,2,3],[5,4,3,6,2,1])
+        model=execute_geo(path).model
+        @test all(surface->ntris(mesh_model_surface(model,surface))==14,order)
+    end
+end
+
 end

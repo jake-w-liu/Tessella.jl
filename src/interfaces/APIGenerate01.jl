@@ -1213,6 +1213,15 @@ function _dim01_curve_phase!(assembly,m,options,entities,first_nodes,high_order;
                 scan_surface_spawns!()
                 continue
             end
+            # copyMesh reads the master's vertices: a slave waits while its
+            # master's stored discretization is still to be emitted (a direct
+            # Surface producer meshes the boundary of its face first, and a
+            # slave can precede its master in the pass).
+            relation=get(m.periodic,(1,curve),nothing)
+            if relation!==nothing && relation.affine!==nothing
+                master=Int(abs(relation.master_entity))
+                master in pending && haskey(m.curve_params,master) && continue
+            end
             work=prepared===nothing ? nothing : prepared[index]
             if work!==nothing && parallel_results[index]===nothing
                 vend=index
