@@ -166,13 +166,7 @@ end
 # Declared Float64: the field and callback arms below are inferred `Any`, and
 # without the declaration the constant fast path returned a boxed Float64 —
 # one heap object per inserted surface point.
-(background::_ModelAlgorithmBackgroundSize)(x,y,z)=
-    _model_algorithm_size(background,x,y,z,-1.0)
-
-# `curvature` is the largest principal curvature of the Surface at the point,
-# negative when the caller does not have it.
-function _model_algorithm_size(background::_ModelAlgorithmBackgroundSize,
-                               x,y,z,curvature::Float64)::Float64
+function (background::_ModelAlgorithmBackgroundSize)(x,y,z)::Float64
     m=background.model
     options=background.options
     dimension=background.dimension;tag=background.tag
@@ -198,10 +192,8 @@ function _model_algorithm_size(background::_ModelAlgorithmBackgroundSize,
         GMSH_MAX_SIZE
     end
     if dimension==2 && options.from_curvature>0
-        if curvature<0
-            parameters=model_parametrization(m,2,tag,[x,y,z])
-            curvature=Float64(only(model_curvature(m,2,tag,parameters)))
-        end
+        parameters=model_parametrization(m,2,tag,[x,y,z])
+        curvature=only(model_curvature(m,2,tag,parameters))
         curvature>0 &&
             (value=min(value,2π/curvature/options.from_curvature))
     end

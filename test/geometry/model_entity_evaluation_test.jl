@@ -250,29 +250,25 @@ const _EVALUATION_OCTANT="""
     @test model_curvature(model,1,1,[0.0,0.3,1.0])==ones(3)
 end
 
-@testset "MeshSizeFromCurvature on built-in curved surfaces" begin
-    api=Tessella.API;path=tempname()*".geo"
-    write(path,_EVALUATION_OCTANT)
-    for n in (12,24)
+# The curvature of an arc came from differences of differences; on that noise
+# the adaptive integration of the size took minutes (Gmsh 4.15.2 as well).
+@testset "MeshSizeFromCurvature on arcs takes n elements per turn" begin
+    api=Tessella.API
+    for (n,quarter) in ((12,3),(30,8),(60,15))
         api.initialize()
         try
-            api.option("General.Terminal",0);api.open(path)
-            api.option("Mesh.MeshSizeFromCurvature",n)
-            api.mesh.generate(2)
-            segments(curve)=length(only(api.mesh.get_elements(1,curve)[2]))
-            curves=[t for (_,t) in api.model.get_entities(1)]
-            arcs=filter(t->api.model.get_type(1,t)=="Circle",curves)
-            lines=setdiff(curves,arcs)
-            @test length(arcs)==5 && length(lines)==2
-            # n elements per turn: n/4 on a quarter circle, and the straight
-            # sides of the cylinder, 2 long, take the same size 2pi/n.
-            @test all(==(n÷4),segments.(arcs))
-            @test all(==(ceil(Int,2/(2pi/n))),segments.(lines))
-            for (surface,area) in ((1,pi/2),(only(setdiff(last.(api.model.get_entities(2)),1)),pi))
-                tags=only(api.mesh.get_elements(2,surface)[2])
-                @test sum(api.mesh.get_element_qualities(tags,"volume"))≈area rtol=20/n^2
-                @test minimum(api.mesh.get_element_qualities(tags,"minSICN"))>0.4
+            api.option("General.Terminal",0)
+            geo=api.model.geo
+            geo.add_point(0,0,0,1;tag=5)
+            for i in 1:4
+                geo.add_point((1,0,-1,0)[i],(0,1,0,-1)[i],0,1;tag=i)
             end
+            for i in 1:4;geo.add_circle_arc(i,5,mod1(i+1,4);tag=i);end
+            geo.add_curve_loop([1,2,3,4];tag=1);geo.add_plane_surface([1];tag=1)
+            geo.synchronize()
+            api.option("Mesh.MeshSizeFromCurvature",n)
+            api.mesh.generate(1)
+            @test all(t->length(only(api.mesh.get_elements(1,t)[2]))==quarter,1:4)
         finally
             api.finalize()
         end

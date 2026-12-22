@@ -101,30 +101,17 @@ function _gmsh_native_ruled_initial(source::_ModelSurfaceSource,tag::Int,ground)
     return T,inside,initial
 end
 
-# `BGM_MeshSize` at the lifted point of `(u,v)`. `triangle` says over which
-# domain a built-in patch's curvature is read there for MeshSizeFromCurvature
-# (`_ruled_principal_curvatures`); `nothing` leaves it to the background,
-# which would project the lifted point back first.
-struct _GmshRuledSurfaceBackground{C,B,T}
+# `BGM_MeshSize` at the lifted point of `(u,v)`.
+struct _GmshRuledSurfaceBackground{C,B}
     chart::C
     background::B
-    triangle::T
 end
-_GmshRuledSurfaceBackground(chart,background)=
-    _GmshRuledSurfaceBackground(chart,background,nothing)
 (background::_GmshRuledSurfaceBackground)(u,v)=
     background.background(_surface_metric_lift(background.chart,u,v)...)
-function (background::_GmshRuledSurfaceBackground{C,B,Bool})(u,v) where {C,B}
-    _,curvature,_,_,_=_ruled_principal_curvatures(background.chart.lift,
-        Float64(u),Float64(v),background.triangle)
-    return _model_algorithm_size(background.background,
-        _surface_metric_lift(background.chart,u,v)...,curvature)
-end
 
 _gmsh_chart_background(chart::_GmshRuledChart,m,tag,options,size_field,caller)=
     _GmshRuledSurfaceBackground(chart,
-        _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller),
-        options.from_curvature>0 ? _ruled_triangle_domain(m,tag,caller) : nothing)
+        _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller))
 
 # ── OpenCASCADE parametric face without seam or period ─────────────────────
 # `meshGenerator` (not `meshGeneratorPeriodic`) serves an OCC face that is
