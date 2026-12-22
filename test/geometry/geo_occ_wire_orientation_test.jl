@@ -62,3 +62,24 @@ end
     @test [ex.lists["o$s"] for s in 1:5]==
         [[1,2,3,4],[-1,-4,-3,-2],[2,3,4,1],[-2,-1,-4,-3],[1,2,3,4]]
 end
+
+@testset "an extrusion numbers a hole's sides against the outer loop" begin
+    path=joinpath(mktempdir(),"holes.geo")
+    write(path,"""
+        SetFactory("OpenCASCADE");
+        Point(1)={0,0,0};Point(2)={4,0,0};Point(3)={4,4,0};Point(4)={0,4,0};
+        Point(5)={1,1,0};Point(6)={2,1,0};Point(7)={2,2,0};Point(8)={1,2,0};
+        Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};
+        Line(5)={5,6};Line(6)={6,7};Line(7)={7,8};Line(8)={8,5};
+        Curve Loop(1)={1,2,3,4};Curve Loop(2)={5,6,7,8};
+        Plane Surface(1)={1,2};
+        Rectangle(2)={10,0,0,1,1};Rectangle(3)={10.5,0,0,1,1};
+        BooleanUnion(4)={Surface{2};Delete;}{Surface{3};Delete;};
+        e()=Extrude{0,0,1}{Surface{1};};
+        top()=Boundary{Surface{e(0)};};
+        first()=Boundary{Surface{e(6)};};
+        """)
+    lists=execute_geo(path).lists
+    @test lists["top"]==[15,17,19,20,28,27,25,23]
+    @test sort(lists["first"])==[5,21,22,23]
+end

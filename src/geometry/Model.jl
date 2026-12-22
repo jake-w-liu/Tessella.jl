@@ -935,6 +935,8 @@ function _curve_loop_tag_reserved!(m::GeoModel,t::Int)
     current=_declared_loop_max(m)
     count=length(m.loops)+(haskey(m.loops,t) ? 0 : 1)
     m.loop_tag_cache=(max(current,t),count)
+    # The tag of a removed OpenCASCADE face's loop can be taken again.
+    delete!(m.occ_kernel.face_loops,t)
     return nothing
 end
 
