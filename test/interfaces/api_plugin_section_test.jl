@@ -76,14 +76,18 @@ end
         @test data[1][10:18]≈[1.,0.,0., 1.,0.,0., 1.,0.,0.]
         @test data[1][19:27]≈[0.,2.,0., 0.,2.,0., 0.,2.,0.]
 
-        # Non-scalar records and degenerate/point elements are skipped.
+        # Vector fields have tensor gradients, d(component)/d(axis) row by
+        # row; points have zero gradients; elements without a tangent space
+        # are skipped.
         vec=A.view.add("gvec")
         A.view.add_list_data(vec,"VT",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 1.,0.,0., 0.,1.,0., 0.,0.,1.])
         A.plugin.set_number("Gradient","View",A.view.get_index(vec))
         A.plugin.run("Gradient")
-        types,_=A.view.get_list_data(latest())
-        @test isempty(types)
+        types,data=A.view.get_list_data(latest())
+        @test types==["TT"]
+        @test data[1]≈[0.,1.,0., 0.,0.,1., 0.,0.,0.,
+            repeat([-1.,-1.,0., 1.,0.,0., 0.,1.,0.],3)...]
         flat=A.view.add("gflat")
         A.view.add_list_data(flat,"ST",1,
             [0.,2.,1., 0.,0.,0., 0.,0.,0., 1.,2.,3.])
@@ -95,8 +99,9 @@ end
         A.view.add_list_data(pnt,"SP",1,[0.5,0.5,0.5, 7.0])
         A.plugin.set_number("Gradient","View",A.view.get_index(pnt))
         A.plugin.run("Gradient")
-        types,_=A.view.get_list_data(latest())
-        @test isempty(types)
+        types,data=A.view.get_list_data(latest())
+        @test types==["VP"]
+        @test data[1]==[.5,.5,.5, 0.,0.,0.]
 
         # Registry plumbing: unknown options and missing views are errors.
         @test_throws ArgumentError A.plugin.set_number("Gradient","Bogus",1.0)
@@ -214,8 +219,9 @@ end
         @test types==["SL"]
         @test data[1]≈[0.,1., 0.,0., 0.,0., 4.,5.]
 
-        # ExtractVolume keeps whole elements on the selected side: the
-        # straddling tetrahedron goes to neither side, the low one to -1.
+        # ExtractVolume keeps the part of the elements on the selected side:
+        # the straddling tetrahedron is cut into a prism below and a
+        # tetrahedron above, the low one goes to -1 (records of Gmsh 4.15.2).
         pair=A.view.add("cpair")
         A.view.add_list_data(pair,"SS",2,
             [0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1., 1.,2.,3.,4.,
@@ -226,12 +232,16 @@ end
         end
         A.plugin.run("CutPlane")
         types,data=A.view.get_list_data(latest())
-        @test types==["SS"]
-        @test data[1]≈[0.,1.,0.,0., 0.,0.,1.,0., -2.,-2.,-2.,-1., 1.,2.,3.,4.]
+        @test sort(types)==["SI","SS"]
+        block=Dict(zip(types,data))
+        @test block["SS"]≈[0.,1.,0.,0., 0.,0.,1.,0., -2.,-2.,-2.,-1., 1.,2.,3.,4.]
+        @test block["SI"]≈[0.,.5,0.,0.,1.,0., 0.,0.,.5,0.,0.,1., .5,.5,.5,0.,0.,0.,
+            2.5,3.,3.5,1.,2.,3.]
         A.plugin.set_number("CutPlane","ExtractVolume",1.0)
         A.plugin.run("CutPlane")
-        types,_=A.view.get_list_data(latest())
-        @test isempty(types)
+        types,data=A.view.get_list_data(latest())
+        @test types==["SS"]
+        @test data[1]≈[0.,.5,0.,0., 0.,0.,.5,0., .5,.5,.5,1., 2.5,3.,3.5,4.]
         A.plugin.set_number("CutPlane","ExtractVolume",0.0)
 
         # Two-step data interpolates each step independently.
@@ -278,15 +288,16 @@ end
 
         # NodeData u = x: the gradient is the orthogonal projection of x̂
         # onto each element's tangent space — (1,0,0) on y/z-normal faces and
-        # edges along x, zero on x-normal faces and y/z edges.
+        # edges along x, zero on x-normal faces, y/z edges and points.
         field=A.view.add("xcoord")
         rows=[[node_xyz[3(i-1)+1]] for (i,_) in enumerate(node_ids)]
         A.view.add_model_data(field,0,"box","NodeData",node_ids,rows)
         A.plugin.set_number("Gradient","View",A.view.get_index(field))
         A.plugin.run("Gradient")
         types,data=A.view.get_list_data(latest())
-        @test sort(types)==["VL","VT"]
+        @test sort(types)==["VL","VP","VT"]
         block=Dict(type=>data[i] for (i,type) in enumerate(types))
+        @test length(block["VP"])==6*8 && iszero(reshape(block["VP"],6,:)[4:6,:])
         let vec=block["VL"],arity=2
             for element in 0:(length(vec)÷(3arity+3arity))-1
                 base=element*(3arity+3arity)

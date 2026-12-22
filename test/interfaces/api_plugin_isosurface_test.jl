@@ -151,8 +151,8 @@ end
         @test types==["SP"]
         @test data[1]≈[1.,0.,0.,0.5]
 
-        # Off-levelset data emits nothing; an element lying entirely on the
-        # level set re-emits verbatim.
+        # Off-levelset data emits nothing; a triangle lying entirely on the
+        # level set gives its first edge, as in Gmsh 4.15.2.
         flat=A.view.add("iflat")
         A.view.add_list_data(flat,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 4.,5.,6.])
@@ -167,12 +167,13 @@ end
         A.plugin.set_number("Isosurface","View",A.view.get_index(flat2))
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
-        @test types==["ST"]
-        @test data[1]≈[0.,1.,0., 0.,0.,1., 0.,0.,0., 0.,0.,0.]
+        @test types==["SL"]
+        @test data[1]≈[0.,1., 0.,0., 0.,0., 0.,0.]
 
-        # ExtractVolume keeps whole elements on the selected side: the
-        # straddling tet goes to neither, the all-above one to +1, the
-        # all-below one to -1 — verbatim.
+        # ExtractVolume keeps the part of the elements on the selected side:
+        # the all-above tet goes to +1 and the all-below one to -1, verbatim,
+        # and the straddling one is cut into a prism above and a tet below
+        # (records of Gmsh 4.15.2).
         pair=A.view.add("ipair")
         A.view.add_list_data(pair,"SS",3,
             [0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1., 0.,1.,1.,1.,   # straddle
@@ -183,13 +184,17 @@ end
         A.plugin.set_number("Isosurface","View",A.view.get_index(pair))
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
-        @test types==["SS"]
-        @test data[1]≈[0.,1.,0.,0., 0.,0.,1.,0., 1.,1.,1.,2., 1.,1.,1.,1.]
+        @test sort(types)==["SI","SS"]
+        block=Dict(zip(types,data))
+        @test block["SS"]≈[0.,1.,0.,0., 0.,0.,1.,0., 1.,1.,1.,2., 1.,1.,1.,1.]
+        @test block["SI"]≈[.5,0.,0.,1.,0.,0., 0.,.5,0.,0.,1.,0., 0.,0.,.5,0.,0.,1.,
+            .5,.5,.5,1.,1.,1.]
         A.plugin.set_number("Isosurface","ExtractVolume",-1.0)
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
         @test types==["SS"]
-        @test data[1]≈[0.,1.,0.,0., 0.,0.,1.,0., -2.,-2.,-2.,-1., 0.,0.,0.,-1.]
+        @test data[1]≈[0.,0.,0.,.5, 0.,0.,.5,0., 0.,.5,0.,0., 0.,.5,.5,.5,
+            0.,1.,0.,0., 0.,0.,1.,0., -2.,-2.,-2.,-1., 0.,0.,0.,-1.]
         A.plugin.set_number("Isosurface","ExtractVolume",0.0)
 
         # Two-step data emits one `*_Isosurface_<step>` view per step: the

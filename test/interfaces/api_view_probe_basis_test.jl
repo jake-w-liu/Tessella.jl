@@ -358,4 +358,86 @@ end
   @test first(A.view.probe(v,.5magnitude,0.,0.;gradient=true))≈[1.,0.,0.]
  end
 end
+@testset "Points of warped quadrangles and at pyramid apexes are found" begin
+ session() do dir
+  # Points computed on a warped quadrangle are off it by a rounding error.
+  x=[0.,1.,1.,0.];y=[0.,0.,1.,1.];z=[0.,.1,0.,.1]
+  for (xi,eta) in ((.3,.7),(.2,.6),(.55,.15),(.9,.35),(.01,.99))
+   weights=[(1-xi)*(1-eta),xi*(1-eta),xi*eta,(1-xi)*eta];p=(xi,eta,sum(weights.*z))
+   v=A.view.add("warped");A.view.add_list_data(v,"SQ",1,[x;y;z;x.-xi;x.+2 .*y.-z])
+   values,distance=A.view.probe(v,p...)
+   @test distance==0 && isapprox(values,[0.,p[1]+2p[2]-p[3]];atol=4eps())
+   gradient=first(A.view.probe(v,p...;gradient=true))
+   for tangent in ([1.,0.,.1-.2eta],[0.,1.,.1-.2xi])
+    @test sum(gradient[1:3].*tangent)≈tangent[1] atol=1e-14
+    @test sum(gradient[4:6].*tangent)≈tangent[1]+2tangent[2]-tangent[3] atol=1e-14
+   end
+  end
+  # The map of a pyramid is singular at its apex. The gradient there is the
+  # one on the axis, as in Gmsh 4.15.2, at every step.
+  v=A.view.add("pyramid")
+  A.view.add_list_data(v,"SY",1,[-.1,.9,1.,.1,.4, -.1,0.,1.1,1.,.5, .1,-.1,.1,0.,1.,
+      1.,2.,3.,4.,5., 2.,4.,6.,8.,10.])
+  @test A.view.probe(v,.4,.5,1.)==([5.,10.],0.)
+  apex=[-.04501125281320332,1.7079269817454365,2.5606401600400104]
+  @test first(A.view.probe(v,.4,.5,1.;gradient=true))≈[apex;2apex] rtol=1e-8
+  @test A.view.probe(v,.4,.5,3.;distanceMax=-1.)==([5.,10.],2.)
+ end
+end
+@testset "First-order simplices are sampled to rounding error" begin
+ # The barycentric interpolant of the stored binary coordinates.
+ function exact(nodes,values,p)
+  R=Rational{BigInt};edges=[R.(n).-R.(nodes[1]) for n in nodes[2:end]];offset=R.(p).-R.(nodes[1])
+  weights=[sum(a.*b) for a in edges,b in edges]\[sum(a.*offset) for a in edges]
+  return Float64(R(values[1])+sum(w*(R(v)-R(values[1])) for (w,v) in zip(weights,values[2:end])))
+ end
+ session() do dir
+  # Translated, thin and strongly graded cells; dyadic interior points.
+  for shift in (0.,1e3,2.0^30),thin in (1.,2.0^-20,1e-7),values in ([1.,2.,3.,5.],[1e9,1e9+1,1e9-1,1e9+3])
+   nodes=[[shift,0.,0.],[shift+1,.25,thin],[shift+.5,1.,0.],[shift,.125,1.]]
+   for (type,arity,weights) in (("SL",2,(.375,.625)),("ST",3,(.25,.5,.25)),("SS",4,(.25,.25,.375,.125)))
+    v=A.view.add(type);cell=nodes[1:arity]
+    A.view.add_list_data(v,type,1,[[n[axis] for axis in 1:3 for n in cell];values[1:arity]])
+    p=Tuple(sum(w.*n for (w,n) in zip(weights,cell)));sampled,distance=A.view.probe(v,p...)
+    @test distance==0 && isapprox(only(sampled),exact(cell,values,collect(p));rtol=2eps())
+    A.view.remove(v)
+   end
+  end
+ end
+end
+@testset "Probes follow edits of the geometry and of the data" begin
+ session() do dir
+  # List data: a plugin moves the coordinates in place, later data of the same
+  # type replace them.
+  v=A.view.add("list");A.view.add_list_data(v,"SL",1,[0.,1.,0.,0.,0.,0.,1.,2.])
+  @test A.view.probe(v,.25,0.,0.)==([1.25],0.)
+  for (option,value) in ("Tx"=>3.,"View"=>A.view.get_index(v));A.plugin.set_number("Transform",option,value);end
+  A.plugin.run("Transform")
+  @test A.view.probe(v,.25,0.,0.)==(Float64[],2.75)
+  @test A.view.probe(v,3.25,0.,0.)==([1.25],0.)
+  A.view.add_list_data(v,"SL",1,[0.,1.,0.,0.,0.,0.,7.,8.])
+  @test A.view.probe(v,.25,0.,0.)==([7.25],0.)
+  @test A.view.probe(v,3.25,0.,0.)==(Float64[],2.25)
+  # Nodes of an imported and of a discrete mesh move after a probe.
+  name,ids=mesh!(dir,"moved",2,[(0.,0.,0.),(1.,0.,0.),(0.,1.,0.)])
+  A.model.add("discrete");A.model.add_discrete_entity(2,1)
+  A.mesh.add_nodes(2,1,[1,2,3],[0.,0.,0.,1.,0.,0.,0.,1.,0.])
+  A.mesh.add_elements(2,1,[2],[[1]],[[1,2,3]])
+  for (model,nodes) in ((name,ids),("discrete",[1,2,3]))
+   A.model.set_current(model)
+   w=A.view.add(model);A.view.add_model_data(w,0,model,"NodeData",nodes,[[1.],[2.],[3.]])
+   alias=A.view.add_alias(w)
+   @test first(A.view.probe(w,.25,.25,0.))≈[1.75]
+   @test first(A.view.probe(alias,.25,.25,0.))≈[1.75]
+   A.mesh.set_node(nodes[2],[-1.,0.,0.])
+   for view in (w,alias)
+    @test A.view.probe(view,.25,.25,0.)[1]==Float64[]
+    @test first(A.view.probe(view,-.25,.25,0.))≈[1.75]
+   end
+   # New values of the same step replace the old ones.
+   A.view.add_model_data(w,0,model,"NodeData",nodes,[[5.],[5.],[9.]])
+   @test first(A.view.probe(w,-.25,.25,0.))≈[6.]
+  end
+ end
+end
 end

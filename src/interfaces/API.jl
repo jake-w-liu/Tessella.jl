@@ -924,10 +924,16 @@ function clear()
     end
 end
 
+# Every call that uses the current model counts here. What is kept between two
+# calls and depends on the model is compared with it again when others came
+# in between.
+const MODEL_ACCESSES=Ref(0)
+
 function _model_locked()
     _session_generation_check_locked("API")
     CURRENT[]===nothing && throw(ArgumentError(
         "API: no current model; call initialize() or model.add(name) first"))
+    MODEL_ACCESSES[]+=1
     return CURRENT[]
 end
 
@@ -10651,6 +10657,7 @@ mutable struct _SessionView
     list_string_counts::Dict{String,Int}
     interp::Dict{Int32,Vector{Matrix{Float64}}}
     alias_of::Union{Nothing,_SessionView}
+    probe_cache::Any    # see `_ViewProbeCache` in APIViewProbe.jl
 end
 
 _SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,model_contexts,
@@ -10659,7 +10666,7 @@ _SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,mo
         model_contexts,model_kind,model_step_ranges,list_time,
         String[],Dict{String,Vector{String}}(),
         Dict{String,Vector{Float64}}(),Dict{String,Int}(),
-        Dict{Int32,Vector{Matrix{Float64}}}(),nothing)
+        Dict{Int32,Vector{Matrix{Float64}}}(),nothing,nothing)
 
 _SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,model_contexts,
         model_kind,model_step_ranges)=

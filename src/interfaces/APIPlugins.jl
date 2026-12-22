@@ -33,8 +33,8 @@
 #                   vector records,
 #   CutPlane        `A x + B y + C z + D = 0` levelset sections into
 #                   `*_Levelset` point/line/triangle/quadrangle records
-#                   (ExtractVolume keeps the whole elements on the selected
-#                   side),
+#                   (`ExtractVolume` keeps instead the part of the elements
+#                   on the selected side, clipped at the plane),
 #   CutSphere       `(X-Xc)^2 + (Y-Yc)^2 + (Z-Zc)^2 = R^2` levelset sections
 #                   into `*_Levelset` records through the same linear-edge
 #                   levelset interpolation (sections oriented by the
@@ -46,7 +46,7 @@
 #                   section geometry is value-dependent; non-simplex
 #                   elements cut through upstream's simplex decomposition
 #                   (2 tris / 6 tets / 3 tets / 2 tets) and `ExtractVolume`
-#                   keeps the whole elements on the selected side,
+#                   keeps the clipped part on the selected side,
 #   Warp            in-place coordinate displacement: `Factor` times the
 #                   `TimeStep` vector field of `OtherView`, or (when both
 #                   `View` and `OtherView` are < 0) smoothed element normals
@@ -115,10 +115,9 @@
 # rewrites model payloads — its stored rows are per tag, so the upstream
 # NodeData double-application guard is unnecessary. Gradient differentiates
 # the primary-node primitive data exposed by the native model-view plugin
-# interface, including higher-order source meshes. Non-scalar components and
-# point elements are skipped like the upstream scalar-record scan. CutPlane
-# interpolates section values from the primary corner values; elements fully
-# in the plane are re-emitted verbatim when they fit a list record type.
+# interface, including higher-order source meshes: scalar fields give vector
+# views, vector fields tensor views. CutPlane interpolates section values from
+# the primary corner values.
 # Upstream's `RecurLevel`/`TargetError` options exist for the generic
 # levelset subdivision of curved elements; linear sections are exact without
 # them, so they are not registered.
@@ -217,6 +216,8 @@ function _plugin_run_fn(pname::String,entry,spec,caller::AbstractString)
         catch err
             err isa ErrorException || rethrow()
             _native_mesh_input_error_locked("Unknown plugin or plugin action")
+        finally
+            VIEW_LIST_REVISION[]+=1
         end
     end
     _native_diagnostic_emit_locked(:info,"Done running Plugin($pname)")
@@ -506,67 +507,47 @@ end
     return det/6
 end
 
-# Face fans about the corner barycentre give an exact signed polyhedral volume
-# for hexes, prisms and pyramids without family-specific tetrahedral splits.
-const _PLUGIN_POLY_FACES=(hexahedron=((1,2,3,4),(5,6,7,8),(1,2,6,5),
-                                     (2,3,7,6),(3,4,8,7),(4,1,5,8)),
-                        prism=((1,2,3),(4,5,6),(1,2,5,4),(2,3,6,5),(1,3,6,4)),
-                        pyramid=((1,2,3,4),(1,2,5),(2,3,5),(3,4,5),(4,1,5)))
-
-function _plugin_poly_volume(coords,faces)
-    n=size(coords,2)
-    c=(sum(@view(coords[1,:])),sum(@view(coords[2,:])),
-       sum(@view(coords[3,:])))./n
-    volume=0.0
-    for face in faces
-        a=_plugin_col(coords,face[1])
-        for k in 2:length(face)-1
-            b=_plugin_col(coords,face[k]);d=_plugin_col(coords,face[k+1])
-            volume+=_plugin_tet_volume(c,a,b,d)
-        end
+# Quadrature of the elements whose first-order map is not affine:
+# `(weight, shape values, shape gradients)` per point. The rules integrate the
+# interpolated field times the Jacobian of planar quadrangles, hexahedra,
+# prisms and pyramids exactly. (Gmsh's own 6-point prism rule has 1/3 where 2/3
+# belongs and misses linear fields.)
+const _PLUGIN_SHAPE_RULES=(quadrangle=(3,"Gauss3"),hexahedron=(5,"Gauss3"),
+                           prism=(6,"Gauss2"),pyramid=(7,"Gauss3"))
+function _plugin_shape_rule(kind::Symbol)
+    msh,rule=_PLUGIN_SHAPE_RULES[kind];family=Val(_PLUGIN_KIND_FAMILY[kind])
+    caller="API.plugin quadrature"
+    points,weights=mesh_integration_points(msh,rule;caller,gmsh_tables=false)
+    return map(eachindex(weights)) do q
+        u,v,w=points[3q-2],points[3q-1],points[3q]
+        (weights[q],MeshFunctionSpaces._first_order_values(family,u,v,w,caller,q),
+         MeshFunctionSpaces._first_order_gradients(family,u,v,w,caller,q))
     end
-    return abs(volume)
 end
 
-# Element measure for the scalar integral: the nodal mean over a linear element
-# equals the interpolated field integral (exact for simplex and straight-sided
-# prism/hex geometries; the standard nodal-average elsewhere).
-function _plugin_element_measure(coords,kind::Symbol)
-    kind===:point && return 1.0
+# The integral of each corner's shape function over the element: their sum is
+# the measure, and with the nodal values they give the integral of the
+# interpolated field. `rules` keeps the quadratures of one plugin run.
+function _plugin_node_measures(coords,kind::Symbol,rules)
+    kind===:point && return [1.0]
     if kind===:line
-        return _plugin_norm3(_plugin_sub3(_plugin_col(coords,2),
-                                          _plugin_col(coords,1)))
+        half=0.5*_plugin_norm3(_plugin_sub3(_plugin_col(coords,2),_plugin_col(coords,1)))
+        return [half,half]
     elseif kind===:triangle
-        return _plugin_norm3(_plugin_tri_area_vec(_plugin_col(coords,1),
-            _plugin_col(coords,2),_plugin_col(coords,3)))
-    elseif kind===:quadrangle
-        n1=_plugin_tri_area_vec(_plugin_col(coords,1),_plugin_col(coords,2),
-                                _plugin_col(coords,3))
-        n2=_plugin_tri_area_vec(_plugin_col(coords,1),_plugin_col(coords,3),
-                                _plugin_col(coords,4))
-        return _plugin_norm3((n1[1]+n2[1],n1[2]+n2[2],n1[3]+n2[3]))
+        return fill(_plugin_norm3(_plugin_tri_area_vec(_plugin_col(coords,1),
+            _plugin_col(coords,2),_plugin_col(coords,3)))/3,3)
     elseif kind===:tetrahedron
-        return abs(_plugin_tet_volume(_plugin_col(coords,1),_plugin_col(coords,2),
-                                      _plugin_col(coords,3),_plugin_col(coords,4)))
+        return fill(abs(_plugin_tet_volume(_plugin_col(coords,1),_plugin_col(coords,2),
+            _plugin_col(coords,3),_plugin_col(coords,4)))/4,4)
     end
-    faces=get(_PLUGIN_POLY_FACES,kind,nothing)
-    faces===nothing && return 0.0
-    return _plugin_poly_volume(coords,faces)
-end
-
-# Area vector (measure times unit normal) for the flux of a 3-component field
-# through a 2-D element.
-function _plugin_area_vector(coords,kind::Symbol)
-    kind===:triangle && return _plugin_tri_area_vec(_plugin_col(coords,1),
-        _plugin_col(coords,2),_plugin_col(coords,3))
-    if kind===:quadrangle
-        n1=_plugin_tri_area_vec(_plugin_col(coords,1),_plugin_col(coords,2),
-                                _plugin_col(coords,3))
-        n2=_plugin_tri_area_vec(_plugin_col(coords,1),_plugin_col(coords,3),
-                                _plugin_col(coords,4))
-        return (n1[1]+n2[1],n1[2]+n2[2],n1[3]+n2[3])
+    nodes=length(_PLUGIN_REFERENCE_NODES[kind]);out=zeros(nodes)
+    for (weight,values,gradients) in get!(()->_plugin_shape_rule(kind),rules,kind)
+        tangent(k)=ntuple(a->sum(coords[a,i]*gradients[i][k] for i in 1:nodes),3)
+        normal=_plugin_cross3(tangent(1),tangent(2))
+        jacobian=kind===:quadrangle ? _plugin_norm3(normal) : abs(_plugin_dot3(normal,tangent(3)))
+        for i in 1:nodes;out[i]+=weight*jacobian*values[i];end
     end
-    return (0.0,0.0,0.0)
+    return out
 end
 
 # ---- view outputs ---------------------------------------------------------------
@@ -613,12 +594,12 @@ end
 
 # ---- Integrate ------------------------------------------------------------------
 
-# Per-element contribution to the step integral: scalar fields use
-# measure * nodal mean (the linear interpolant integral), 1-node records a
-# plain sum (upstream `simpleSum`), 3-component line elements the circulation
-# `v̄ · Δx` and 3-component triangle/quadrangle elements the flux `v̄ · n dA`;
-# all other component/dimension pairs contribute nothing upstream.
-function _plugin_integrate_spatial(elements,step::Int,dimension::Int)
+# Per-element contribution to the step integral: the integral of a scalar
+# field, of 1-node records a plain sum (upstream `simpleSum`), the circulation
+# of a 3-component field along line elements and its flux through triangles and
+# quadrangles, with the normal of their first three nodes; all other
+# component/dimension pairs contribute nothing upstream.
+function _plugin_integrate_spatial(elements,step::Int,dimension::Int,rules=Dict{Symbol,Any}())
     res=0.0
     for element in elements
         (dimension>0 && element.dim!=dimension) && continue
@@ -627,31 +608,20 @@ function _plugin_integrate_spatial(elements,step::Int,dimension::Int)
             res+=element.vals[(step-1)*nc+1]
             continue
         end
+        flux=nc==3 && element.dim==2;circulation=nc==3 && element.kind===:line
+        nc==1 || flux || circulation || continue
+        weights=_plugin_node_measures(element.geo,element.kind,rules)
+        total(comp)=sum(weights[node]*element.vals[(step-1)*arity*nc+(node-1)*nc+comp]
+                        for node in 1:arity)
         if nc==1
-            measure=_plugin_element_measure(element.geo,element.kind)
-            measure==0.0 && continue
-            total=0.0
-            for node in 1:arity
-                total+=element.vals[(step-1)*arity+node]
-            end
-            res+=measure*total/arity
-        elseif nc==3 && element.dim==1 && element.kind===:line
-            measure=_plugin_element_measure(element.geo,element.kind)
-            measure==0.0 && continue
-            meanv=zeros(3)
-            for node in 1:arity,comp in 1:3
-                meanv[comp]+=element.vals[(step-1)*arity*3+(node-1)*3+comp]
-            end
-            edge=_plugin_sub3(_plugin_col(element.geo,2),_plugin_col(element.geo,1))
-            res+=_plugin_dot3((meanv[1]/arity,meanv[2]/arity,meanv[3]/arity),edge)
-        elseif nc==3 && element.dim==2 && element.kind in (:triangle,:quadrangle)
-            meanv=zeros(3)
-            for node in 1:arity,comp in 1:3
-                meanv[comp]+=element.vals[(step-1)*arity*3+(node-1)*3+comp]
-            end
-            normal=_plugin_area_vector(element.geo,element.kind)
-            res+=_plugin_dot3((meanv[1]/arity,meanv[2]/arity,meanv[3]/arity),normal)
+            res+=total(1)
+            continue
         end
+        direction=_plugin_sub3(_plugin_col(element.geo,2),_plugin_col(element.geo,1))
+        flux && (direction=_plugin_cross3(direction,
+            _plugin_sub3(_plugin_col(element.geo,3),_plugin_col(element.geo,1))))
+        len=_plugin_norm3(direction)
+        len>0 && (res+=_plugin_dot3((total(1),total(2),total(3)),direction)/len)
     end
     return res
 end
@@ -664,81 +634,60 @@ function _plugin_exec_integrate(spec::_PluginSpec,caller::AbstractString)
     -1<=dimension<=3 || throw(ArgumentError(
         "$caller: Dimension must be -1 or in 0:3"))
     name=view.name*"_Integrate"
+    overtime>=0 && return _plugin_integrate_over_time(view,name,Int(overtime),Int(dimension),caller)
+    rules=Dict{Symbol,Any}()
     if view.model_kind===nothing
         elements,steps=_plugin_list_elements(view,caller)
-        if overtime<0
-            cx,cy,cz=_plugin_bbox_center(elements)
-            data=[cx,cy,cz]
-            for step in 1:steps
-                res=_plugin_integrate_spatial(elements,step,dimension)
-                _native_diagnostic_emit_locked(:info,
-                    "Step $(step-1): integral = $res")
-                push!(data,res)
-            end
-            times=[_plugin_step_time(view,s) for s in 0:steps-1]
-            _plugin_publish_list_view!(name,["SP"],Dict("SP"=>1),
-                                       Dict("SP"=>data),times;caller)
-            return nothing
+        cx,cy,cz=_plugin_bbox_center(elements)
+        data=[cx,cy,cz]
+        for step in 1:steps
+            res=_plugin_integrate_spatial(elements,step,dimension,rules)
+            _native_diagnostic_emit_locked(:info,
+                "Step $(step-1): integral = $res")
+            push!(data,res)
         end
-        # Over-time path (upstream `OverTime = i > -1`): per-node ∫v dt over
-        # steps overTime..last with the rectangular rule, scalar payloads only.
-        start=Int(overtime)
-        start<steps || (start=steps)
-        for element in elements
-            element.ncomp==1 || throw(ArgumentError(
-                "$caller: can only integrate scalar views over time"))
-        end
-        by_type=Dict{String,Vector{_PluginElement}}();order=String[]
-        for element in elements
-            type=_plugin_record_type(element.kind,element.ncomp)
-            type===nothing && continue
-            haskey(by_type,type) || (by_type[type]=_PluginElement[];push!(order,type))
-            push!(by_type[type],element)
-        end
-        types=String[];counts=Dict{String,Int}();datas=Dict{String,Vector{Float64}}()
-        for type in order
-            members=by_type[type];flat=Float64[]
-            time_prev=overtime>0 && start>0 ? _plugin_step_time(view,start-1) : 0.0
-            dts=Float64[]
-            for s in start:steps-1
-                t=_plugin_step_time(view,s)
-                push!(dts,t-time_prev);time_prev=t
-            end
-            for element in members
-                arity=size(element.vcoords,2)
-                for axis in 1:3,node in 1:arity
-                    push!(flat,element.geo[axis,node])
-                end
-                for node in 1:arity
-                    acc=0.0
-                    for (i,s) in enumerate(start:steps-1)
-                        acc+=element.vals[s*arity+node]*dts[i]
-                    end
-                    push!(flat,acc)
-                end
-            end
-            push!(types,type);counts[type]=length(members);datas[type]=flat
-        end
-        _plugin_publish_list_view!(name,types,counts,datas,Float64[];caller)
+        times=[_plugin_step_time(view,s) for s in 0:steps-1]
+        _plugin_publish_list_view!(name,["SP"],Dict("SP"=>1),
+                                   Dict("SP"=>data),times;caller)
         return nothing
     end
     # Model-based view path.
     keys=_plugin_model_keys(view)
     isempty(keys) && throw(ArgumentError(
         "$caller: view $tag holds no populated model data steps"))
-    overtime>=0 && throw(ArgumentError(
-        "$caller: Integrate OverTime is only implemented for list-based views"))
     all_elements=_PluginElement[];res_per=Float64[]
     for key in keys
         elements,_=_plugin_model_elements(view,key,caller)
         append!(all_elements,elements)
-        push!(res_per,_plugin_integrate_spatial(elements,1,dimension))
+        push!(res_per,_plugin_integrate_spatial(elements,1,dimension,rules))
     end
     cx,cy,cz=_plugin_bbox_center(all_elements)
     data=[cx,cy,cz];append!(data,res_per)
     times=[_plugin_step_time(view,key[1]) for key in keys]
     _plugin_publish_list_view!(name,["SP"],Dict("SP"=>1),
                                Dict("SP"=>data),times;caller)
+    return nothing
+end
+
+# `OverTime = i > -1`: the integral of each nodal value over time by the
+# trapezoidal rule, from step i to the last one. (Gmsh 4.15.2 documents this
+# but its loop stops one step early and leaves out the last interval.)
+function _plugin_integrate_over_time(view,name,start::Int,dimension::Int,caller)
+    elements,steps,times=_plugin_elements_all_steps(view,caller)
+    all(element->element.ncomp==1,elements) || throw(ArgumentError(
+        "$caller: can only integrate scalar views over time"))
+    out=_PluginElement[]
+    for element in elements
+        dimension>0 && element.dim!=dimension && continue
+        arity=size(element.vcoords,2);vals=zeros(arity)
+        for step in start+1:steps-1,node in 1:arity
+            vals[node]+=0.5*(times[step+1]-times[step])*
+                (element.vals[(step-1)*arity+node]+element.vals[step*arity+node])
+        end
+        push!(out,_PluginElement(element.kind,element.dim,element.geo,element.vcoords,
+                                 vals,1,element.etag))
+    end
+    _plugin_extract_emit(name,out,-1,1,Float64[],caller)
     return nothing
 end
 
@@ -1012,44 +961,30 @@ function _plugin_probe_model(view,p,caller::AbstractString;dimension::Int=-1)
                 node_uids=public.node_tags[rec.node_tags],weights=cell_weights)
         end
         sample===nothing && continue
-        entity_tags,values,nc=view.model_data[key]
-        nc>0 || throw(ArgumentError("$caller: malformed model data component count"))
-        counts=get(ctx,:counts,Int32[])
-        offsets=Vector{Int}(undef,length(entity_tags)+1);offsets[1]=1
-        for row in eachindex(entity_tags)
-            width=row<=length(counts) ? Int(counts[row]) :
-                length(values)÷length(entity_tags)
-            offsets[row+1]=Base.checked_add(offsets[row],width)
-        end
-        offsets[end]-1==length(values) || throw(ArgumentError(
-            "$caller: malformed model data row extents"))
+        table=_view_probe_table(view,key[1]);nc=table.components
         N=sample.weights
         acc=nothing
         if kind=="ElementData" || kind=="ElementNodeData"
-            row=findfirst(==(sample.element_uid),entity_tags)
+            row=_view_probe_row(table,sample.element_uid)
             if row!==nothing
-                base=offsets[row]
                 if kind=="ElementData"
-                    acc=collect(Float64,@view(values[base:base+nc-1]))
+                    acc=collect(Float64,@view(row[1:nc]))
                 else
-                    width=offsets[row+1]-base
-                    width%nc==0 || throw(ArgumentError("$caller: incomplete model nodal components"))
-                    nn=width÷nc
+                    length(row)%nc==0 || throw(ArgumentError("$caller: incomplete model nodal components"))
                     acc=zeros(nc)
-                    for node in 1:min(nn,length(N)),comp in 1:nc
-                        acc[comp]+=N[node]*values[base+(node-1)*nc+comp-1]
+                    for node in 1:min(length(row)÷nc,length(N)),comp in 1:nc
+                        acc[comp]+=N[node]*row[(node-1)*nc+comp]
                     end
                 end
             end
         elseif kind=="NodeData"
-            row_of=Dict{UInt64,Int}(tag=>row for (row,tag) in enumerate(entity_tags))
             trial=zeros(nc)
             for node in eachindex(sample.node_uids)
-                row=get(row_of,sample.node_uids[node],0)
-                row==0 && continue
+                row=_view_probe_row(table,sample.node_uids[node])
+                row===nothing && continue
                 acc===nothing && (acc=trial)
                 for comp in 1:nc
-                    trial[comp]+=N[node]*values[offsets[row]+comp-1]
+                    trial[comp]+=N[node]*row[comp]
                 end
             end
         end
@@ -1174,9 +1109,8 @@ function _plugin_exec_skin(spec::_PluginSpec,caller::AbstractString)
     numbers=spec.numbers
     iszero(numbers["FromMesh"]) || return _plugin_skin_from_mesh!(numbers,caller)
     tag,view=_plugin_view(numbers,caller)
-    view.model_kind===nothing || throw(ArgumentError(
-        "$caller: Skin requires a list-based view"))
-    elements,steps=_plugin_list_elements(view,caller)
+    _plugin_check_single_mesh(view,"Skin") || return nothing
+    elements,steps,times=_plugin_elements_all_steps(view,caller)
     # Symmetric-difference bookkeeping like the upstream `std::set<ElmData>`
     # insert-or-erase scan: a facet seen an even number of times cancels.
     held=Dict{Vector{NTuple{3,Float64}},
@@ -1219,7 +1153,6 @@ function _plugin_exec_skin(spec::_PluginSpec,caller::AbstractString)
         end
         push!(types,type);counts[type]=length(members);datas[type]=flat
     end
-    times=[_plugin_step_time(view,s) for s in 0:steps-1]
     _plugin_publish_list_view!(view.name*"_Skin",types,counts,datas,times;caller)
     return nothing
 end
@@ -1293,8 +1226,6 @@ function _plugin_exec_extract_elements(spec::_PluginSpec,caller::AbstractString)
                              times,caller)
         return nothing
     end
-    view.model_kind=="NodeData" && throw(ArgumentError(
-        "$caller: ExtractElements requires element-valued model data"))
     keys=_plugin_model_keys(view)
     isempty(keys) && throw(ArgumentError(
         "$caller: view $tag holds no populated model data steps"))
@@ -1663,81 +1594,53 @@ const _PLUGIN_KIND_FAMILY=(point=:pnt,line=:lin,triangle=:tri,
                            quadrangle=:qua,tetrahedron=:tet,hexahedron=:hex,
                            prism=:pri,pyramid=:pyr)
 
-# Solve `(JᵀJ) h = r` for the assembled Jacobian columns `jcol` (`jcol[a][k]`
-# holds ∂x_a/∂ξ_k). Returns the dim-tuple `h`, or `nothing` when the linear
-# map is degenerate — the Gram determinant vanishes relative to its trace,
-# which is dimensionally consistent for every dim.
-function _plugin_metric_solve(jcol::NTuple{3,Vector{Float64}},
-                              r::Vector{Float64},dim::Int)
+# The vector `g` in the span of the first `dim` tangents `a`, `b`, `c` with
+# `g·a = r[1]`, `g·b = r[2]`, `g·c = r[3]`: the spatial gradient of a field
+# with reference derivatives `r`. Dual basis from cross products; the normal
+# equations `JᵀJ` would square the condition number of stretched cells.
+# `nothing` for a degenerate map.
+function _plugin_tangent_gradient(dim::Int,a,b,c,r)
     if dim==1
-        g11=0.0
-        for a in 1:3;g11=muladd(jcol[a][1],jcol[a][1],g11);end
-        g11>0 || return nothing
-        return (r[1]/g11,)
-    elseif dim==2
-        g11=g12=g22=0.0
-        for a in 1:3
-            g11=muladd(jcol[a][1],jcol[a][1],g11)
-            g12=muladd(jcol[a][1],jcol[a][2],g12)
-            g22=muladd(jcol[a][2],jcol[a][2],g22)
-        end
-        det=g11*g22-g12*g12;scale=g11+g22
-        det>eps(Float64)*scale*scale || return nothing
-        return (muladd(g22,r[1],-g12*r[2])/det,
-                muladd(g11,r[2],-g12*r[1])/det)
+        aa=_plugin_dot3(a,a)
+        return aa>0 ? a.*(r[1]/aa) : nothing
     end
-    g11=g12=g13=g22=g23=g33=0.0
-    for a in 1:3
-        ja=jcol[a]
-        g11=muladd(ja[1],ja[1],g11);g12=muladd(ja[1],ja[2],g12)
-        g13=muladd(ja[1],ja[3],g13);g22=muladd(ja[2],ja[2],g22)
-        g23=muladd(ja[2],ja[3],g23);g33=muladd(ja[3],ja[3],g33)
+    size=_plugin_norm3(a)*_plugin_norm3(b)
+    if dim==2
+        c=_plugin_cross3(a,b)
+        _plugin_norm3(c)>eps(Float64)*size || return nothing
+        det=_plugin_dot3(c,c)
+        return (r[1].*_plugin_cross3(b,c).+r[2].*_plugin_cross3(c,a))./det
     end
-    c11=g22*g33-g23*g23;c12=g13*g23-g12*g33;c13=g12*g23-g13*g22
-    det=muladd(g11,c11,muladd(g12,c12,g13*c13))
-    tr=g11+g22+g33
-    det>eps(Float64)*tr*tr*tr || return nothing
-    c22=g11*g33-g13*g13;c23=g12*g13-g11*g23;c33=g11*g22-g12*g12
-    return (muladd(c11,r[1],muladd(c12,r[2],c13*r[3]))/det,
-            muladd(c12,r[1],muladd(c22,r[2],c23*r[3]))/det,
-            muladd(c13,r[1],muladd(c23,r[2],c33*r[3]))/det)
+    n=_plugin_cross3(b,c);det=_plugin_dot3(a,n)
+    abs(det)>eps(Float64)*size*_plugin_norm3(c) || return nothing
+    return (r[1].*n.+r[2].*_plugin_cross3(c,a).+r[3].*_plugin_cross3(a,b))./det
 end
 
-# Spatial gradient of one scalar step at every value node,
-# `∇u = J (JᵀJ)⁻¹ ∇ξu` evaluated at the node's reference location: the exact
-# tangential gradient for dim<3 elements and the full gradient for volume
-# elements. `nothing` when the element has no linear gradient — non-scalar
-# data, value nodes not matching the primitive map, or a
-# degenerate map.
+# Spatial gradients at the corner nodes of a scalar or 3-component element
+# field for one step (upstream `element::interpolateGrad`): the entry
+# `(node-1)*3ncomp+3(comp-1)+axis` holds ∂v_comp/∂x_axis. Lines and surface
+# elements give the tangential gradient, points zero. `nothing` for other
+# component counts, missing corner values or a degenerate map.
 function _plugin_element_gradient(element::_PluginElement,step::Int)
-    nodes=get(_PLUGIN_REFERENCE_NODES,element.kind,nothing)
-    nodes===nothing && return nothing
-    element.ncomp==1 || return nothing
-    arity=size(element.geo,2)
-    size(element.vcoords,2)==arity || return nothing
-    family=_PLUGIN_KIND_FAMILY[element.kind];dim=element.dim
-    out=Vector{Float64}(undef,3arity)
-    for node in 1:arity
-        u,v,w=nodes[node]
+    nc=element.ncomp;ga=size(element.geo,2);va=size(element.vcoords,2)
+    (nc==1 || nc==3) && va>=ga && length(element.vals)>=step*va*nc || return nothing
+    out=zeros(3nc*ga)
+    element.kind===:point && return out
+    nodes=_PLUGIN_REFERENCE_NODES[element.kind];dim=element.dim
+    family=Val(_PLUGIN_KIND_FAMILY[element.kind])
+    for node in 1:ga
         dN=MeshFunctionSpaces._first_order_gradients(
-            Val(family),u,v,w,"API.plugin Gradient",node)
-        jcols=ntuple(_->zeros(dim),3)
-        r=zeros(dim)
-        for i in 1:arity
-            gi=dN[i];vi=element.vals[(step-1)*arity+i]
-            for k in 1:dim
-                r[k]=muladd(vi,gi[k],r[k])
-                for a in 1:3
-                    jcols[a][k]=muladd(element.geo[a,i],gi[k],jcols[a][k])
-                end
-            end
+            family,nodes[node]...,"API.plugin gradient",node)
+        a,b,c=ntuple(3) do k
+            k>dim ? (0.0,0.0,0.0) :
+                ntuple(axis->sum(element.geo[axis,i]*dN[i][k] for i in 1:ga),3)
         end
-        h=_plugin_metric_solve(jcols,r,dim)
-        h===nothing && return nothing
-        for a in 1:3
-            g=0.0
-            for k in 1:dim;g=muladd(jcols[a][k],h[k],g);end
-            out[(node-1)*3+a]=g
+        for comp in 1:nc
+            base=(step-1)*va*nc+comp-nc
+            r=ntuple(k->k>dim ? 0.0 : sum(element.vals[base+i*nc]*dN[i][k] for i in 1:ga),3)
+            g=_plugin_tangent_gradient(dim,a,b,c,r)
+            g===nothing && return nothing
+            for axis in 1:3;out[(node-1)*3nc+3(comp-1)+axis]=g[axis];end
         end
     end
     return out
@@ -1746,20 +1649,22 @@ end
 function _plugin_exec_gradient(spec::_PluginSpec,caller::AbstractString)
     numbers=spec.numbers
     tag,view=_plugin_view(numbers,caller)
+    _plugin_check_single_mesh(view,"Gradient") || return nothing
     elements,steps,times=_plugin_elements_all_steps(view,caller)
     out=_PluginElement[]
     for element in elements
-        arity=size(element.geo,2)
-        values=Vector{Float64}(undef,3arity*steps)
+        # A scalar field gives a vector view, a vector field a tensor view.
+        width=3element.ncomp*size(element.geo,2)
+        values=Vector{Float64}(undef,width*steps)
         ok=true
         for step in 1:steps
             part=_plugin_element_gradient(element,step)
             part===nothing && (ok=false;break)
-            copyto!(values,(step-1)*3arity+1,part,1,3arity)
+            copyto!(values,(step-1)*width+1,part,1,width)
         end
         ok || continue
         push!(out,_PluginElement(element.kind,element.dim,element.geo,
-                                 element.geo,values,3,element.etag))
+                                 element.geo,values,3element.ncomp,element.etag))
     end
     _plugin_extract_emit(view.name*"_Gradient",out,-1,steps,times,caller)
     return nothing
@@ -1801,41 +1706,10 @@ function _plugin_exec_cutplane(spec::_PluginSpec,caller::AbstractString)
         # differently (observable as `-0.0` on on-plane vertices).
         ls=ntuple(i->element.geo[1,i]*pa + element.geo[2,i]*pb +
                      element.geo[3,i]*pc + pd,ga)
-        if !iszero(volume)
-            # Whole-element extraction keeps elements whose corner levelset
-            # values all lie on the selected side; upstream re-emits them
-            # through the iso-simplex decomposition (a kept quadrangle is two
-            # `ST` records, a kept hexahedron six `SS`) — only linear records
-            # round-trip.
-            if (volume>0 ? all(l->l>=0.0,ls) : all(l->l<=0.0,ls)) && va==ga
-                _plugin_push_subsimplices!(out,element,steps)
-            end
-            continue
-        end
-        # The levelset section machinery (sub-simplex edge scan, `1e-12`
-        # dedup, dimension gates, butterfly reorder, MAP orientation) is
-        # shared with `Isosurface` — upstream emits the same records for an
-        # all-on-plane element (a line gives `SP` at its first node, a
-        # triangle `SL` on its first edge, a tet `ST` on its first face),
-        # not the element verbatim.
-        for (kind,points,weights) in _plugin_levelset_sections(element,ls)
-            _plugin_record_type(kind,nc)===nothing && continue
-            arity=length(points)
-            geo=Matrix{Float64}(undef,3,arity)
-            for i in 1:arity,axis in 1:3
-                geo[axis,i]=points[i][axis]
-            end
-            vals=Vector{Float64}(undef,arity*nc*steps)
-            for step in 1:steps,i in 1:arity,comp in 1:nc
-                # Upstream value interpolation: v0 + c*(v1-v0).
-                a=weights[i][1][1];b=weights[i][2][1];c=weights[i][2][2]
-                v0=element.vals[(step-1)*va*nc+(a-1)*nc+comp]
-                vals[(step-1)*arity*nc+(i-1)*nc+comp]=
-                    v0+c*(element.vals[(step-1)*va*nc+(b-1)*nc+comp]-v0)
-            end
-            push!(out,_PluginElement(kind,_PLUGIN_KIND_DIM[kind],geo,geo,
-                                     vals,nc,element.etag))
-        end
+        # Upstream emits the same records for an all-on-plane element (a line
+        # gives `SP` at its first node, a triangle `SL` on its first edge, a
+        # tet `ST` on its first face), not the element verbatim.
+        _plugin_levelset_records!(out,element,ls,0:steps-1,steps;volume)
     end
     _plugin_extract_emit(view.name*"_Levelset",out,-1,steps,times,caller)
     return nothing
@@ -1875,19 +1749,7 @@ function _plugin_exec_cutsphere(spec::_PluginSpec,caller::AbstractString)
             dz=element.geo[3,i]-zc
             return dx*dx+dy*dy+dz*dz-r*r
         end
-        if !iszero(volume)
-            # Whole-element extraction: `ExtractVolume > 0` keeps elements
-            # fully outside the sphere (all ls >= 0), `< 0` fully inside —
-            # same convention as CutPlane. Kept elements re-emit through
-            # the iso-simplex decomposition like upstream.
-            if (volume>0 ? all(l->l>=0.0,ls) : all(l->l<=0.0,ls)) && va==ga
-                _plugin_push_subsimplices!(out,element,steps)
-            end
-            continue
-        end
-        # Shared levelset section machinery (see `_plugin_levelset_sections`)
-        # with the sphere's analytic field gradient — the emitted facet's
-        # geometric normal follows the outward radial direction
+        # The section's normal follows the outward radial direction
         # `centroid - centre` (the gradient of `|x-c|²-R²` at the section),
         # not the per-simplex affine fit.
         radial(points)=begin
@@ -1896,24 +1758,7 @@ function _plugin_exec_cutsphere(spec::_PluginSpec,caller::AbstractString)
              sum(p->p[2],points)/n-yc,
              sum(p->p[3],points)/n-zc)
         end
-        for (kind,spoints,weights) in _plugin_levelset_sections(element,ls;
-                                                              orient=radial)
-            _plugin_record_type(kind,nc)===nothing && continue
-            arity=length(spoints)
-            geo=Matrix{Float64}(undef,3,arity)
-            for i in 1:arity,axis in 1:3
-                geo[axis,i]=spoints[i][axis]
-            end
-            vals=Vector{Float64}(undef,arity*nc*steps)
-            for step in 1:steps,i in 1:arity,comp in 1:nc
-                a=weights[i][1][1];b=weights[i][2][1];c=weights[i][2][2]
-                v0=element.vals[(step-1)*va*nc+(a-1)*nc+comp]
-                vals[(step-1)*arity*nc+(i-1)*nc+comp]=
-                    v0+c*(element.vals[(step-1)*va*nc+(b-1)*nc+comp]-v0)
-            end
-            push!(out,_PluginElement(kind,_PLUGIN_KIND_DIM[kind],geo,geo,
-                                     vals,nc,element.etag))
-        end
+        _plugin_levelset_records!(out,element,ls,0:steps-1,steps;volume,orient=radial)
     end
     _plugin_extract_emit(view.name*"_Levelset",out,-1,steps,times,caller)
     return nothing
@@ -1939,9 +1784,8 @@ end
 # a simple quad like upstream `reorderQuad` — with values linearly
 # interpolated from the corner values, and section normals oppose the
 # element's scalar gradient (upstream `MAP` orientation). `ExtractVolume`
-# keeps the whole elements on the selected side verbatim — the
-# CutPlane/CutSphere session convention — and elements lying entirely on the
-# level set re-emit verbatim when they fit a list record type.
+# keeps the part of every sub-simplex on the selected side, clipped at the
+# level set, like `CutPlane` and `CutSphere`.
 # `RecurLevel`/`TargetError` steer upstream's adaptive subdivision of curved
 # elements; linear sections are exact without them, so they are stored
 # without effect. Upstream's `OtherView`/`OtherTimeStep` second-source
@@ -1987,129 +1831,153 @@ function _plugin_grad_simplex(coords,vals)
     return (g1,g2,g3)
 end
 
-# `ExtractVolume`-style verbatim emission: upstream re-emits a kept element
-# through the same `_PLUGIN_ISO_SIMPLICES` decomposition it cuts with, so a
-# quadrangle publishes two `ST` records and a hexahedron six `SS` records —
-# geometry and values are gathered, never interpolated.
-const _PLUGIN_SIMPLEX_KIND=(:point,:line,:triangle,:tetrahedron)
-function _plugin_push_subsimplices!(out,element,steps)
-    va=size(element.vcoords,2);nc=element.ncomp
-    for map in _PLUGIN_ISO_SIMPLICES[element.kind]
-        kind=_PLUGIN_SIMPLEX_KIND[length(map)]
-        _plugin_record_type(kind,nc)===nothing && continue
-        arity=length(map)
-        geo=Matrix{Float64}(undef,3,arity)
-        for i in 1:arity,axis in 1:3
-            geo[axis,i]=element.geo[axis,map[i]]
-        end
-        vals=Vector{Float64}(undef,arity*nc*steps)
-        for step in 1:steps,i in 1:arity,comp in 1:nc
-            vals[(step-1)*arity*nc+(i-1)*nc+comp]=
-                element.vals[(step-1)*va*nc+(map[i]-1)*nc+comp]
-        end
-        push!(out,_PluginElement(kind,_PLUGIN_KIND_DIM[kind],geo,geo,
-                                 vals,nc,element.etag))
-    end
-    return out
+# Record kind by vertex count: sections and clipped parts of a sub-simplex.
+# Four vertices are a quadrangle, except for a clipped volume element.
+function _plugin_levelset_kind(np::Int,volume::Int,numedges::Int)
+    np==4 && return volume==0 || numedges<=4 ? :quadrangle : :tetrahedron
+    return np==1 ? :point : np==2 ? :line : np==3 ? :triangle :
+        np==5 ? :pyramid : np==6 ? :prism : np==8 ? :hexahedron : nothing
 end
 
-# One element's levelset section records as `(kind, points, weights)`:
-# every sub-simplex (`_PLUGIN_ISO_SIMPLICES`) scans its edges for
-# `levels[a]*levels[b] <= 0` crossings — the `la==lb` degenerate arm emits
-# the edge's first vertex — and upstream `removeIdenticalNodes` keeps the
-# first crossing within a per-coordinate `1e-12` box. `levels` holds the
-# element-node levelset values (scalar representation minus the level);
-# the constant level shift leaves the orientation gradient unchanged.
-function _plugin_levelset_sections(element,levels;orient=nothing)
+# One element's levelset records as `(kind, points, weights)`, upstream's
+# `_cutAndAddElements`: every sub-simplex (`_PLUGIN_ISO_SIMPLICES`) scans its
+# edges for `levels[a]*levels[b] <= 0` crossings — the `la==lb` degenerate arm
+# emits the edge's first vertex — and `removeIdenticalNodes` keeps the first
+# crossing within a per-coordinate `1e-12` box. `levels` holds the
+# element-node levelset values (scalar representation minus the level); the
+# constant level shift leaves the orientation gradient unchanged. With
+# `volume` the record is the part of the sub-simplex where the levels have
+# that sign: the crossings followed by the vertices on that side.
+function _plugin_levelset_sections(element,levels;orient=nothing,volume::Int=0)
     kind=element.kind;geo=element.geo
     numedges=length(_PLUGIN_CUT_EDGES[kind])
     out=Tuple{Symbol,Vector{NTuple{3,Float64}},
               Vector{Vector{Tuple{Int,Float64}}}}[]
     for simplex in _PLUGIN_ISO_SIMPLICES[kind]
         points=NTuple{3,Float64}[];weights=Vector{Tuple{Int,Float64}}[]
+        origin=NTuple{2,Int}[]          # cut edge, or (vertex, 0)
+        function add(point,weight,from)
+            for seen in points
+                abs(seen[1]-point[1])<1e-12 && abs(seen[2]-point[2])<1e-12 &&
+                    abs(seen[3]-point[3])<1e-12 && return nothing
+            end
+            push!(points,point);push!(weights,weight);push!(origin,from)
+            return nothing
+        end
+        vertex(k)=add((geo[1,simplex[k]],geo[2,simplex[k]],geo[3,simplex[k]]),
+                      [(simplex[k],1.0),(simplex[k],0.0)],(k,0))
+        reorder!(order)=(permute!(points,order);permute!(weights,order);permute!(origin,order))
         for (ea,eb) in _PLUGIN_ISO_SUBEDGES[length(simplex)]
             a=simplex[ea];b=simplex[eb]
             la=levels[a];lb=levels[b]
             la*lb<=0.0 || continue
             c=la==lb ? 0.0 : la/(la-lb)
             # Upstream `InterpolateIso`: coef*(b-a)+a (no fused ops).
-            point=(c*(geo[1,b]-geo[1,a])+geo[1,a],
-                   c*(geo[2,b]-geo[2,a])+geo[2,a],
-                   c*(geo[3,b]-geo[3,a])+geo[3,a])
-            # Upstream `removeIdenticalNodes`: the first-seen crossing wins.
-            found=false
-            for seen in points
-                if abs(seen[1]-point[1])<1e-12 &&
-                    abs(seen[2]-point[2])<1e-12 &&
-                    abs(seen[3]-point[3])<1e-12
-                    found=true;break
-                end
-            end
-            found && continue
-            push!(points,point);push!(weights,[(a,1.0-c),(b,c)])
+            add((c*(geo[1,b]-geo[1,a])+geo[1,a],
+                 c*(geo[2,b]-geo[2,a])+geo[2,a],
+                 c*(geo[3,b]-geo[3,a])+geo[3,a]),[(a,1.0-c),(b,c)],(ea,eb))
         end
         np=length(points)
+        if np<=1 && volume!=0
+            # Not cut: keep the whole sub-simplex if it is on that side.
+            all(k->volume>0 ? !(levels[k]<0.0) : !(levels[k]>0.0),simplex) || continue
+            empty!(points);empty!(weights);empty!(origin)
+            for k in eachindex(simplex)
+                push!(points,(geo[1,simplex[k]],geo[2,simplex[k]],geo[3,simplex[k]]))
+                push!(weights,[(simplex[k],1.0),(simplex[k],0.0)])
+            end
+            whole=_plugin_levelset_kind(length(points),volume,
+                length(_PLUGIN_ISO_SUBEDGES[length(simplex)]))
+            push!(out,(whole,points,weights))
+            continue
+        end
         # Upstream validity gates: 3-D elements emit only surface sections,
         # 2-D only lines, and more than four crossings cannot order into a
         # record (linear cases never exceed four after deduplication).
         numedges>4 && np<3 && continue
         numedges>1 && np<2 && continue
         (np<1 || np>4) && continue
-        if np==4
-            # Upstream `reorderQuad`: the edge-scan order reads a
-            # butterfly; swapping the last two vertices orders the quad.
-            points[3],points[4]=points[4],points[3]
-            weights[3],weights[4]=weights[4],weights[3]
+        # Upstream `reorderQuad`: the edge-scan order reads a butterfly;
+        # swapping the last two vertices orders the quad.
+        np==4 && reorder!([1,2,4,3])
+        if volume==0
+            if np==3 || np==4
+                # MAP orientation: the emitted section's normal opposes the
+                # scalar gradient — upstream flips the polygon when the
+                # (p3-p1)x(p2-p1) normal already points along it. The gradient
+                # is the linear solve on THIS sub-simplex's four nodes (only a
+                # tetrahedron simplex can reach np >= 3), not the parent's
+                # first four — for a decomposed hex those can be coplanar. An
+                # `orient` callback overrides the gradient for fields whose
+                # orientation direction is not the affine fit (CutSphere's
+                # radial normal).
+                normal=_plugin_cross3(_plugin_sub3(points[3],points[1]),
+                                      _plugin_sub3(points[2],points[1]))
+                grad=orient!==nothing ? orient(points) :
+                    length(simplex)==4 ?
+                    _plugin_grad_simplex(
+                        [geo[axis,simplex[i]] for axis in 1:3,i in 1:4],
+                        (levels[simplex[1]],levels[simplex[2]],
+                         levels[simplex[3]],levels[simplex[4]])) :
+                    (0.0,0.0,0.0)
+                _plugin_dot3(grad,normal)>0.0 &&
+                    (reverse!(points);reverse!(weights))
+            end
+        else
+            cuts=np
+            for k in eachindex(simplex)
+                (volume<0 ? levels[simplex[k]]<0.0 : levels[simplex[k]]>0.0) && vertex(k)
+            end
+            np=length(points)
+            np==4 && numedges<=4 && reorder!([1,2,4,3])
+            np==6 && reorder!(_plugin_prism_order(origin,cuts))
+            # Upstream's flip of 2-D parts to the element's orientation (it
+            # also reverses clipped tetrahedra, which keep their volume sign).
+            side=length(simplex)>=3 ? levels[simplex[1]]*levels[simplex[3]] : 0.0
+            (np==3 && side>0.0 || np==4 && side<0.0) && (reverse!(points);reverse!(weights))
         end
-        if np==3 || np==4
-            # MAP orientation: the emitted section's normal opposes the
-            # scalar gradient — upstream flips the polygon when the
-            # (p3-p1)x(p2-p1) normal already points along it. The gradient
-            # is the linear solve on THIS sub-simplex's four nodes (only a
-            # tetrahedron simplex can reach np >= 3), not the parent's
-            # first four — for a decomposed hex those can be coplanar. An
-            # `orient` callback overrides the gradient for fields whose
-            # orientation direction is not the affine fit (CutSphere's
-            # radial normal).
-            normal=_plugin_cross3(_plugin_sub3(points[3],points[1]),
-                                  _plugin_sub3(points[2],points[1]))
-            grad=orient!==nothing ? orient(points) :
-                length(simplex)==4 ?
-                _plugin_grad_simplex(
-                    [geo[axis,simplex[i]] for axis in 1:3,i in 1:4],
-                    (levels[simplex[1]],levels[simplex[2]],
-                     levels[simplex[3]],levels[simplex[4]])) :
-                (0.0,0.0,0.0)
-            _plugin_dot3(grad,normal)>0.0 &&
-                (reverse!(points);reverse!(weights))
-        end
-        push!(out,(np==1 ? :point : np==2 ? :line :
-                   np==3 ? :triangle : :quadrangle,points,weights))
+        record=_plugin_levelset_kind(np,volume,numedges)
+        record===nothing || push!(out,(record,points,weights))
     end
     return out
 end
 
-# Append one element's single-step levelset section records to `out`.
-function _plugin_iso_sections!(out,element,levels,step,nsteps)
-    nc=element.ncomp;va=size(element.vcoords,2)
-    for (outkind,points,weights) in _plugin_levelset_sections(element,levels)
-        _plugin_record_type(outkind,nc)===nothing && continue
-        np=length(points)
-        section=Matrix{Float64}(undef,3,np)
-        for i in 1:np,axis in 1:3
-            section[axis,i]=points[i][axis]
+# Upstream `reorderPrism`: the vertex order of the prism between the crossings
+# of a tetrahedron and its vertices on one side. Three crossings are one end;
+# the vertex joined to each by a cut edge gives the other. With four crossings
+# each of the two vertices and its two crossings are an end.
+function _plugin_prism_order(origin::Vector{NTuple{2,Int}},cuts::Int)
+    if cuts==3
+        partner(i)=something(findfirst(k->origin[k][1] in origin[i],4:6),i)+3
+        return Int[1,2,3,partner(1),partner(2),partner(3)]
+    end
+    vertex=origin[5][1]
+    first_end,second_end=vertex in origin[1] ? (5,6) : (6,5)
+    near,far=vertex in origin[2] ? (2,4) : (4,2)
+    return Int[1,first_end,near,far,second_end,3]
+end
+
+# Append one element's levelset records to `out`, with the values of the listed
+# steps (0-based) interpolated along the cut edges.
+function _plugin_levelset_records!(out,element,levels,range,steps;orient=nothing,volume=0)
+    va=size(element.vcoords,2);nc=element.ncomp
+    for (kind,points,weights) in _plugin_levelset_sections(element,levels;orient,volume=Int(volume))
+        _plugin_record_type(kind,nc)===nothing && continue
+        arity=length(points)
+        geo=Matrix{Float64}(undef,3,arity)
+        for i in 1:arity,axis in 1:3
+            geo[axis,i]=points[i][axis]
         end
-        vals=zeros(Float64,np*nc*nsteps)
-        for i in 1:np,comp in 1:nc
-            # Upstream value interpolation: v0 + c*(v1-v0) with the edge
-            # coefficient — weights[i] is [(a,1-c),(b,c)] by construction.
+        vals=zeros(Float64,arity*nc*steps)
+        for step in range,i in 1:arity,comp in 1:nc
+            # Upstream value interpolation: v0 + c*(v1-v0).
             a=weights[i][1][1];b=weights[i][2][1];c=weights[i][2][2]
             v0=element.vals[step*va*nc+(a-1)*nc+comp]
-            vals[step*np*nc+(i-1)*nc+comp]=
+            vals[step*arity*nc+(i-1)*nc+comp]=
                 v0+c*(element.vals[step*va*nc+(b-1)*nc+comp]-v0)
         end
-        push!(out,_PluginElement(outkind,_PLUGIN_KIND_DIM[outkind],section,
-                                 section,vals,nc,element.etag))
+        push!(out,_PluginElement(kind,_PLUGIN_KIND_DIM[kind],geo,geo,
+                                 vals,nc,element.etag))
     end
     return out
 end
@@ -2129,19 +1997,7 @@ function _plugin_exec_isosurface(spec::_PluginSpec,caller::AbstractString)
                 _plugin_scalar_rep(element.vals,step*va*nc+(node-1)*nc,nc)-
                     value
             end
-            verbatim=va==ga && _plugin_record_type(element.kind,nc)!==nothing
-            if !iszero(volume)
-                # Whole-element extraction like CutPlane: the element is
-                # kept verbatim when every corner levelset value lies on
-                # the selected side.
-                (volume>0 ? all(l->l>=0.0,levels) :
-                            all(l->l<=0.0,levels)) && verbatim &&
-                    push!(out,element)
-                continue
-            end
-            all(l->l==0.0,levels) &&
-                (verbatim && push!(out,element);continue)
-            _plugin_iso_sections!(out,element,levels,step,steps)
+            _plugin_levelset_records!(out,element,levels,step:step,steps;volume)
         end
         name=view.name*"_Levelset_"*string(step)
         _plugin_extract_emit(name,out,step,steps,times,caller)
@@ -2209,24 +2065,67 @@ function _plugin_facet_normal(data,base::Int,arity::Int)
     return (n[1]/s,n[2]/s,n[3]/s)
 end
 
+# Displacements `position => vector` of the nodes of the surface elements of a
+# NodeData view: the smoothed unit normal times the scalar value of the first
+# populated step. (Gmsh also visits the boundary lines first, which pins the
+# nodes they share with the surfaces.)
+function _plugin_warp_normal_moves(view,mesh,positions,tol,caller)
+    view.model_kind=="NodeData" || throw(ArgumentError(
+        "$caller: Warp along the surface normals requires NodeData"))
+    keys=_plugin_model_keys(view)
+    isempty(keys) && throw(ArgumentError(
+        "$caller: Warp needs a view with populated model data steps"))
+    tags,values,nc=view.model_data[first(keys)]
+    row_of=Dict(get(positions,UInt64(tag),0)=>row for (row,tag) in enumerate(tags))
+    facets=Tuple{Vector{Int},NTuple{3,Float64}}[]
+    clusters=Dict{NTuple{3,Float64},Vector{_PluginNormalCluster}}()
+    for index in 1:last(_mesh_element_offsets(mesh))
+        rec=mesh_element_record(mesh,index)
+        Int(msh_spec(Int(rec.element_type)).dim)==2 || continue
+        nodes=Int[Int(node) for node in rec.node_tags]
+        all(node->haskey(row_of,node),nodes) || continue
+        n=_plugin_facet_normal(vec(permutedims(mesh.coords[:,nodes[1:3]])),0,3)
+        n===nothing && continue
+        push!(facets,(nodes,n))
+        for node in nodes
+            _plugin_normals_add!(clusters,_plugin_col(mesh.coords,node),n,tol)
+        end
+    end
+    moves=Dict{Int,NTuple{3,Float64}}()
+    for (nodes,seed) in facets,node in nodes
+        haskey(moves,node) && continue
+        n=_plugin_normals_get(clusters,_plugin_col(mesh.coords,node),seed,tol)
+        moves[node]=_plugin_scalar_rep(values,(row_of[node]-1)*nc,nc).*n
+    end
+    return moves
+end
+
 # Model-view Warp: a vector NodeData OtherView displaces the current mesh
-# nodes by Factor times its three components. Upstream ignores the target
-# model view's scalar values in this mode; with no OtherView it is a no-op.
+# nodes by Factor times its three components. As in Gmsh the view itself is
+# the vector field when only `View` is given (a scalar one moves nothing), and
+# without either index the surfaces move along their normals.
 function _plugin_warp_model!(numbers,tag,view,caller)
     factor=_mesh_query_coordinate(numbers["Factor"],caller,"Factor")
     raw_step=numbers["TimeStep"]
     (isfinite(raw_step) && raw_step==floor(raw_step)) || throw(ArgumentError(
         "$caller: TimeStep must be an integer"))
     timestep=Int(raw_step)
-    raw_other=numbers["OtherView"]
-    raw_other<0 && return nothing
-    otag=_plugin_view_index(raw_other,"OtherView",caller)
-    other=_session_view_data(otag,caller)
-    other.model_kind=="NodeData" || throw(ArgumentError(
-        "$caller: model Warp requires a NodeData vector OtherView"))
-    timestep>=0 || throw(ArgumentError(
-        "$caller: Invalid TimeStep ($timestep) in View[$otag]"))
-    key=(timestep,"NodeData")
+    raw_other=numbers["OtherView"];own=raw_other<0
+    own && (raw_other=numbers["View"])
+    normals=raw_other<0
+    if normals
+        otag=tag;other=view;key=first(vcat(_plugin_model_keys(view),(0,"NodeData")))
+    else
+        otag=_plugin_view_index(raw_other,"OtherView",caller)
+        other=_session_view_data(otag,caller)
+        own && other.model_kind!="NodeData" && !any(data->data[3]==3,
+            Base.values(other.model_data)) && return nothing
+        other.model_kind=="NodeData" || throw(ArgumentError(
+            "$caller: model Warp requires a NodeData vector OtherView"))
+        timestep>=0 || throw(ArgumentError(
+            "$caller: Invalid TimeStep ($timestep) in View[$otag]"))
+        key=(timestep,"NodeData")
+    end
     haskey(other.model_data,key) || throw(ArgumentError(
         "$caller: Invalid TimeStep ($timestep) in View[$otag]"))
     _slot_capture_locked!()
@@ -2237,7 +2136,8 @@ function _plugin_warp_model!(numbers,tag,view,caller)
     context.model_slot===slot || throw(ArgumentError(
         "$caller: OtherView step $timestep belongs to a different model"))
     tags,values,nc=other.model_data[key]
-    nc==3 || throw(ArgumentError(
+    own && !normals && nc!=3 && return nothing
+    normals || nc==3 || throw(ArgumentError(
         "$caller: model Warp OtherView must have three components"))
     cached=slot.mesh
     if cached isa MixedMesh && cached.entity_data===nothing &&
@@ -2254,16 +2154,25 @@ function _plugin_warp_model!(numbers,tag,view,caller)
     public=_cache_public_tags(mixed;caller="model Warp")
     positions=public.node_indices
     coordinates=copy(mixed.coords)
-    for (row,tag_uid) in enumerate(tags)
-        position=get(positions,UInt64(tag_uid),0)
-        position==0 && throw(ArgumentError(
-            "$caller: OtherView references unknown node $tag_uid"))
+    function displace!(position,move)
         for axis in 1:3
-            value=coordinates[axis,position]+
-                factor*values[3(row-1)+axis]
+            value=coordinates[axis,position]+factor*move[axis]
             isfinite(value) || throw(ArgumentError(
                 "$caller: Warp displacement exceeds the finite range"))
             coordinates[axis,position]=value
+        end
+    end
+    if normals
+        tol=_mesh_query_coordinate(numbers["SmoothingAngle"],caller,"SmoothingAngle")
+        for (position,move) in _plugin_warp_normal_moves(view,mixed,positions,tol,caller)
+            displace!(position,move)
+        end
+    else
+        for (row,tag_uid) in enumerate(tags)
+            position=get(positions,UInt64(tag_uid),0)
+            position==0 && throw(ArgumentError(
+                "$caller: OtherView references unknown node $tag_uid"))
+            displace!(position,@view(values[3row-2:3row]))
         end
     end
     replacement=_mixed_with_coordinates(mixed,coordinates)
@@ -2355,36 +2264,31 @@ function _plugin_exec_warp(spec::_PluginSpec,caller::AbstractString)
         width=3arity+arity*ncomp*steps
         base=element*width
         oe=normals_mode ? nothing : oelements[pos]
-        for step in 1:steps
-            # The facet-normal seed reads possibly-already-warped coordinates
-            # like the upstream per-step element scan.
-            nseed=normals_mode ? _plugin_facet_normal(data,base,arity) :
-                nothing
-            for node in 1:arity
-                mult=1.0
-                if normals_mode
-                    kind in (:triangle,:quadrangle) || continue
-                    nseed===nothing && continue
-                    p=(data[base+node],data[base+arity+node],
-                       data[base+2arity+node])
-                    val=_plugin_normals_get(clusters,p,nseed,tol)
-                    mult=_plugin_scalar_rep(data,
-                        base+3arity+(step-1)*arity*ncomp+(node-1)*ncomp,
-                        ncomp)
-                else
-                    # The same flattened (element, node) slot of `OtherView`
-                    # at `TimeStep`; only matching-arity 3-component records
-                    # displace (upstream's `getNumComponents`/`getNumNodes`
-                    # guards leave `val` at zero otherwise).
-                    oa=size(oe.vcoords,2);onc=oe.ncomp
-                    (oa==arity && onc==3) || continue
-                    val=(oe.vals[timestep*oa*onc+(node-1)*onc+1],
-                         oe.vals[timestep*oa*onc+(node-1)*onc+2],
-                         oe.vals[timestep*oa*onc+(node-1)*onc+3])
-                end
-                for axis in 1:3
-                    data[base+(axis-1)*arity+node]+=factor*mult*val[axis]
-                end
+        # A list element has one set of coordinates for all its steps: they
+        # move once, by the first step (`PViewDataList::setNode`).
+        nseed=normals_mode && kind in (:triangle,:quadrangle) ?
+            _plugin_facet_normal(data,base,arity) : nothing
+        for node in 1:arity
+            mult=1.0
+            if normals_mode
+                nseed===nothing && continue
+                p=(data[base+node],data[base+arity+node],
+                   data[base+2arity+node])
+                val=_plugin_normals_get(clusters,p,nseed,tol)
+                mult=_plugin_scalar_rep(data,base+3arity+(node-1)*ncomp,ncomp)
+            else
+                # The same flattened (element, node) slot of `OtherView`
+                # at `TimeStep`; only matching-arity 3-component records
+                # displace (upstream's `getNumComponents`/`getNumNodes`
+                # guards leave `val` at zero otherwise).
+                oa=size(oe.vcoords,2);onc=oe.ncomp
+                (oa==arity && onc==3) || continue
+                val=(oe.vals[timestep*oa*onc+(node-1)*onc+1],
+                     oe.vals[timestep*oa*onc+(node-1)*onc+2],
+                     oe.vals[timestep*oa*onc+(node-1)*onc+3])
+            end
+            for axis in 1:3
+                data[base+(axis-1)*arity+node]+=factor*mult*val[axis]
             end
         end
     end
@@ -2474,37 +2378,59 @@ function _plugin_matheval_rewrite(expr::AbstractString,caller::AbstractString;
     return String(take!(out))
 end
 
-# Component values of `view` at `stepnum` (0-based step index) evaluated at
-# point `p` through the containing element's barycentric weights — the
-# `OctreePost::search*` interpolation upstream uses for off-grid `w` values.
-# `dimension > 0` restricts the searched element dimension like the upstream
-# `search*(..., dimension)` argument. `nothing` when `p` lies outside or the
-# step is unpopulated.
-function _plugin_probe_at(view,p,stepnum::Int,caller::AbstractString;
+# A view prepared for sampling at many points, as upstream's `OctreePost`:
+# list data with their elements and spatial index. Model views keep the mesh
+# they are sampled on with the plugin run (`_plugin_probe_model`).
+function _plugin_sampler(view,caller)
+    view.model_kind===nothing || return (;view,elements=_PluginElement[],steps=0,index=nothing)
+    elements,steps=_plugin_list_elements(view,caller)
+    return (;view,elements,steps,index=_view_probe_index(view,0,caller))
+end
+
+# The first element of list data in search order that holds `p`, with its shape
+# function values there: tetrahedra, hexahedra, prisms, pyramids, triangles,
+# quadrangles, lines, points, of `ncomp` components and of `dimension`.
+function _plugin_locate(sampler,p,ncomp::Int,dimension::Int=-1)
+    for position in _view_probe_candidates(sampler.index,p)
+        element=sampler.elements[position]
+        element.ncomp==ncomp && (dimension<=0 || element.dim==dimension) || continue
+        weights=_plugin_local_weights(element.geo,element.kind,p)
+        weights===nothing || return element,weights
+    end
+    return nothing
+end
+
+# Component values of the sampled view at `stepnum` (0-based step index)
+# evaluated at point `p` through the containing element's barycentric weights —
+# the `OctreePost::search*` interpolation upstream uses for off-grid `w`
+# values, scalars before vectors before tensors. `dimension > 0` restricts the
+# searched element dimension like the upstream `search*(..., dimension)`
+# argument. `nothing` when `p` lies outside or the step is unpopulated.
+function _plugin_probe_at(sampler,p,stepnum::Int,caller::AbstractString;
                           dimension::Int=-1)
-    if view.model_kind===nothing
-        elements,osteps=_plugin_list_elements(view,caller)
-        0<=stepnum<osteps || return nothing
-        pos=stepnum+1
-        for element in elements
-            element.dim<1 && continue
-            dimension>0 && element.dim!=dimension && continue
-            N=_plugin_local_weights(element.geo,element.kind,p)
-            N===nothing && continue
-            oa=size(element.vcoords,2);onc=element.ncomp
-            acc=zeros(onc)
-            for node in 1:min(oa,length(N)),comp in 1:onc
-                acc[comp]+=N[node]*
-                    element.vals[(pos-1)*oa*onc+(node-1)*onc+comp]
-            end
-            return acc
+    if sampler.view.model_kind===nothing
+        0<=stepnum<sampler.steps || return nothing
+        for ncomp in (1,3,9)
+            located=_plugin_locate(sampler,p,ncomp,dimension)
+            located===nothing || return _plugin_interpolate!(zeros(ncomp),located...,stepnum)
         end
         return nothing
     end
-    values,stepnums=_plugin_probe_model(view,p,caller;dimension)
+    values,stepnums=_plugin_probe_model(sampler.view,p,caller;dimension)
     pos=findfirst(==(stepnum),stepnums)
     pos===nothing && return nothing
     return values[pos]
+end
+
+# Add the values of `element` at the 0-based `step` for the shape function
+# values `weights` to `out`.
+function _plugin_interpolate!(out,element,weights,step)
+    arity=size(element.vcoords,2);ncomp=element.ncomp
+    for node in 1:min(arity,length(weights)),comp in 1:ncomp
+        out[comp]=muladd(weights[node],
+            element.vals[step*arity*ncomp+(node-1)*ncomp+comp],out[comp])
+    end
+    return out
 end
 
 # Owning entity `(dim, tag)` of dense element `index` from the mesh
@@ -2662,6 +2588,7 @@ function _plugin_exec_matheval(spec::_PluginSpec,caller::AbstractString)
         same_grid && (oelements=merged_o)
     end
     interpolate=!same_grid || forcerep
+    sampler=interpolate ? _plugin_sampler(oview,caller) : nothing
     interpolate && _native_diagnostic_emit_locked(:info,
         "Other view based on different grid: interpolating...")
     # `PhysicalGroup > 0` filters by the owning entity's physical tags like
@@ -2720,7 +2647,7 @@ function _plugin_exec_matheval(spec::_PluginSpec,caller::AbstractString)
                 x=element.vcoords[1,node];y=element.vcoords[2,node]
                 z=element.vcoords[3,node]
                 if interpolate
-                    acc=_plugin_probe_at(oview,(x,y,z),step2num,caller;
+                    acc=_plugin_probe_at(sampler,(x,y,z),step2num,caller;
                                          dimension=dimension)
                     acc===nothing || copyto!(vars.w,1,acc,1,
                                              min(9,length(acc)))
@@ -2816,68 +2743,6 @@ end
 
 # ---- corner component gradients ------------------------------------------------
 
-# Spatial gradient of scalar component `comp` (1-based) at every *corner*
-# node of `element`, evaluated at that node's reference location — the
-# upstream `element::interpolateGrad` backing the Divergence/Curl/Lambda2
-# plugins. Like upstream `getNumCornerNodes`/`getValues`, only the first
-# `ga` value nodes (the MSH-order corners) are read, so high-order layouts
-# differentiate their corner map. Returns a node-major `3*ga` vector, or
-# `nothing` for a point element (no reference frame), a component out of
-# range, missing corner value coverage, or a degenerate geometric map.
-function _plugin_element_component_gradient(element::_PluginElement,step::Int,
-                                            comp::Int)
-    nodes=get(_PLUGIN_REFERENCE_NODES,element.kind,nothing)
-    nodes===nothing && return nothing
-    nc=element.ncomp
-    1<=comp<=nc || return nothing
-    ga=size(element.geo,2);va=size(element.vcoords,2)
-    va>=ga || return nothing
-    length(element.vals)>=step*va*nc || return nothing
-    family=_PLUGIN_KIND_FAMILY[element.kind];dim=element.dim
-    out=Vector{Float64}(undef,3ga)
-    for node in 1:ga
-        u,v,w=nodes[node]
-        dN=MeshFunctionSpaces._first_order_gradients(
-            Val(family),u,v,w,"API.plugin",node)
-        jcols=ntuple(_->zeros(dim),3)
-        r=zeros(dim)
-        for i in 1:ga
-            gi=dN[i];vi=element.vals[(step-1)*va*nc+(i-1)*nc+comp]
-            for k in 1:dim
-                r[k]=muladd(vi,gi[k],r[k])
-                for a in 1:3
-                    jcols[a][k]=muladd(element.geo[a,i],gi[k],jcols[a][k])
-                end
-            end
-        end
-        h=_plugin_metric_solve(jcols,r,dim)
-        h===nothing && return nothing
-        for a in 1:3
-            g=0.0
-            for k in 1:dim;g=muladd(jcols[a][k],h[k],g);end
-            out[(node-1)*3+a]=g
-        end
-    end
-    return out
-end
-
-# All three component gradients of a 3-component element field for one step:
-# `(∇v_x, ∇v_y, ∇v_z)` as node-major 3*ga vectors, `nothing` when the
-# element is not vector-valued or a corner gradient fails. Point records
-# yield the upstream zero gradient (a point's `getJacobian` is the identity
-# and its shape gradients vanish), matching `interpolateGrad` on `element`.
-function _plugin_vector_gradients(element::_PluginElement,step::Int)
-    element.ncomp==3 || return nothing
-    element.kind===:point && return (zeros(3),zeros(3),zeros(3))
-    gx=_plugin_element_component_gradient(element,step,1)
-    gx===nothing && return nothing
-    gy=_plugin_element_component_gradient(element,step,2)
-    gy===nothing && return nothing
-    gz=_plugin_element_component_gradient(element,step,3)
-    gz===nothing && return nothing
-    return (gx,gy,gz)
-end
-
 # Upstream `hasMultipleMeshes` for a model view: every populated step's
 # context must live in a single mesh slot. Returns false after emitting the
 # upstream-style error diagnostic when the steps span multiple meshes.
@@ -2910,12 +2775,10 @@ function _plugin_exec_divergence(spec::_PluginSpec,caller::AbstractString)
         vals=Vector{Float64}(undef,ga*steps)
         ok=true
         for step in 1:steps
-            grads=_plugin_vector_gradients(element,step)
-            if grads===nothing;ok=false;break;end
-            gx,gy,gz=grads
+            grad=_plugin_element_gradient(element,step)
+            if grad===nothing;ok=false;break;end
             for node in 1:ga
-                vals[(step-1)*ga+node]=
-                    gx[(node-1)*3+1]+gy[(node-1)*3+2]+gz[(node-1)*3+3]
+                vals[(step-1)*ga+node]=grad[9node-8]+grad[9node-4]+grad[9node]
             end
         end
         ok || continue
@@ -2943,18 +2806,16 @@ function _plugin_curl_scan(view,caller,plugin_name::AbstractString)
         vals=Vector{Float64}(undef,ga*3*steps)
         ok=true
         for step in 1:steps
-            grads=_plugin_vector_gradients(element,step)
-            if grads===nothing;ok=false;break;end
-            gx,gy,gz=grads
+            grad=_plugin_element_gradient(element,step)
+            if grad===nothing;ok=false;break;end
             for node in 1:ga
+                gx,gy,gz=(@view(grad[9node-9+3comp-2:9node-9+3comp]) for comp in 1:3)
                 # curl = (∂v_z/∂y - ∂v_y/∂z, ∂v_x/∂z - ∂v_z/∂x,
                 #         ∂v_y/∂x - ∂v_x/∂y)
-                vals[(step-1)*ga*3+(node-1)*3+1]=
-                    gz[(node-1)*3+2]-gy[(node-1)*3+3]
-                vals[(step-1)*ga*3+(node-1)*3+2]=
-                    gx[(node-1)*3+3]-gz[(node-1)*3+1]
-                vals[(step-1)*ga*3+(node-1)*3+3]=
-                    gy[(node-1)*3+1]-gx[(node-1)*3+2]
+                base=(step-1)*ga*3+(node-1)*3
+                vals[base+1]=gz[2]-gy[3]
+                vals[base+2]=gx[3]-gz[1]
+                vals[base+3]=gy[1]-gx[2]
             end
         end
         ok || continue
@@ -3047,7 +2908,7 @@ function _plugin_exec_lambda2(spec::_PluginSpec,caller::AbstractString)
         vals=Vector{Float64}(undef,ga*steps)
         ok=true
         for step in 1:steps
-            grads=nc==3 ? _plugin_vector_gradients(element,step) : nothing
+            grads=nc==3 ? _plugin_element_gradient(element,step) : nothing
             nc==3 && grads===nothing && (ok=false;break)
             for node in 1:ga
                 # The velocity gradient g[i][j] = ∂v_i/∂x_j, read straight
@@ -3060,7 +2921,7 @@ function _plugin_exec_lambda2(spec::_PluginSpec,caller::AbstractString)
                     end
                 else
                     for i in 1:3,j in 1:3
-                        g[i,j]=grads[i][(node-1)*3+j]
+                        g[i,j]=grads[(node-1)*9+3(i-1)+j]
                     end
                 end
                 # A[m][n] = Σ_l sym[m][l]·sym[l][n] + asym[m][l]·asym[l][n]
@@ -3584,6 +3445,7 @@ function _plugin_exec_modifycomponents(spec::_PluginSpec,caller::AbstractString)
         end
     end
     interpolate=!same_grid || forcerep
+    sampler=interpolate ? _plugin_sampler(oview,caller) : nothing
     interpolate && _native_diagnostic_emit_locked(:info,
         "Other view based on different grid: interpolating...")
     vars=_PluginEvalVars(zeros(9),zeros(9))
@@ -3631,7 +3493,7 @@ function _plugin_exec_modifycomponents(spec::_PluginSpec,caller::AbstractString)
                             vars.v[comp]=data[vbase+(node-1)*nc+comp]
                         end
                         if interpolate
-                            acc=_plugin_probe_at(oview,(x,y,z),step2,caller)
+                            acc=_plugin_probe_at(sampler,(x,y,z),step2,caller)
                             acc===nothing || copyto!(vars.w,1,acc,1,
                                                      min(9,length(acc)))
                         elseif odata!==nothing && 0<=step2<osteps
@@ -3698,7 +3560,7 @@ function _plugin_exec_modifycomponents(spec::_PluginSpec,caller::AbstractString)
                     x=mesh.coords[1,idx];y=mesh.coords[2,idx]
                     z=mesh.coords[3,idx]
                     if interpolate
-                        acc=_plugin_probe_at(oview,(x,y,z),step2,caller)
+                        acc=_plugin_probe_at(sampler,(x,y,z),step2,caller)
                         acc===nothing || copyto!(vars.w,1,acc,1,
                                                  min(9,length(acc)))
                     elseif oblock!==nothing
@@ -3732,7 +3594,7 @@ function _plugin_exec_modifycomponents(spec::_PluginSpec,caller::AbstractString)
                         vars.v[comp]=values[pos]
                     end
                     if interpolate
-                        acc=_plugin_probe_at(oview,(x,y,z),step2,caller)
+                        acc=_plugin_probe_at(sampler,(x,y,z),step2,caller)
                         acc===nothing || copyto!(vars.w,1,acc,1,
                                                  min(9,length(acc)))
                     elseif oblock!==nothing
@@ -3764,8 +3626,8 @@ end
 # Scalar-only octree probe: upstream `searchScalar` zero-fills the slot on a
 # miss and only reads scalar (1-component) element lists — non-scalar probes
 # therefore contribute 0 here as well.
-function _plugin_scalar_probe(view,p,stepnum::Int,caller::AbstractString)
-    acc=_plugin_probe_at(view,p,stepnum,caller)
+function _plugin_scalar_probe(sampler,p,stepnum::Int,caller::AbstractString)
+    acc=_plugin_probe_at(sampler,p,stepnum,caller)
     (acc===nothing || length(acc)!=1) && return 0.0
     return acc[1]
 end
@@ -3830,11 +3692,12 @@ function _plugin_exec_field_from_amplitude_phase(spec::_PluginSpec,
     end
     dataR=Vector{Float64}(undef,length(order))
     dataI=Vector{Float64}(undef,length(order))
+    phase=_plugin_sampler(pview,caller);amplitude=_plugin_sampler(aview,caller)
     for (i,idx) in enumerate(order)
         x=mixed.coords[1,idx];y=mixed.coords[2,idx];z=mixed.coords[3,idx]
-        phi=_plugin_scalar_probe(pview,(x,y,z),0,caller)
-        ar=_plugin_scalar_probe(aview,(x,y,z),0,caller)
-        ai=_plugin_scalar_probe(aview,(x,y,z),1,caller)
+        phi=_plugin_scalar_probe(phase,(x,y,z),0,caller)
+        ar=_plugin_scalar_probe(amplitude,(x,y,z),0,caller)
+        ai=_plugin_scalar_probe(amplitude,(x,y,z),1,caller)
         dataR[i]=ar*cos(k*phi)-ai*sin(k*phi)
         dataI[i]=ar*sin(k*phi)+ai*cos(k*phi)
     end
@@ -3966,8 +3829,7 @@ end
 # component class (scalar/vector/tensor), searching tets, hexes, prisms,
 # pyramids, triangles, quadrangles, lines then points — the highest-dimension
 # match wins and only elements whose component count matches the probed class
-# can supply values. `_plugin_probe_class` reproduces that contract over the
-# session view element list: descending search rank with stable record order.
+# can supply values. `_plugin_class_sample` reproduces that contract.
 
 # Upstream `OctreePost::search{Scalar,Vector,Tensor}` probes one octree per
 # record family in fixed order — tets, hexes, prisms, pyramids, triangles,
@@ -3976,40 +3838,24 @@ end
 const _PLUGIN_SEARCH_RANK=(tetrahedron=8,hexahedron=7,prism=6,pyramid=5,
                            triangle=4,quadrangle=3,line=2,point=1)
 
-function _plugin_sorted_elements(elements)
-    return sort(elements;by=e->_PLUGIN_SEARCH_RANK[e.kind],rev=true,
-                alg=Base.Sort.DEFAULT_STABLE)
-end
-
 # Sample `ncomp`-component data at `p` for `steps` steps. Missing coverage and
 # wrong-class hits contribute zeros like the upstream searchScalar/Vector/
 # Tensor zero-filled arrays.
-function _plugin_class_sample(view,elements,ncomp::Int,p,steps::Int,caller)
+function _plugin_class_sample(sampler,ncomp::Int,p,steps::Int,caller)
     vals=zeros(ncomp*steps)
-    if view.model_kind===nothing
-        for element in elements
-            element.ncomp==ncomp || continue
-            N=_plugin_local_weights(element.geo,element.kind,p)
-            N===nothing && continue
-            va=size(element.vcoords,2)
-            for s in 1:steps,node in 1:min(va,length(N)),comp in 1:ncomp
-                vals[(s-1)*ncomp+comp]=muladd(N[node],
-                    element.vals[(s-1)*va*ncomp+(node-1)*ncomp+comp],
-                    vals[(s-1)*ncomp+comp])
-            end
-            return vals
+    if sampler.view.model_kind===nothing
+        located=_plugin_locate(sampler,p,ncomp)
+        located===nothing && return vals
+        for step in 1:steps
+            _plugin_interpolate!(@view(vals[(step-1)*ncomp+1:step*ncomp]),located...,step-1)
         end
         return vals
     end
     # Model views carry one component width; only the matching class probes.
-    isempty(elements) && return vals
-    first(elements).ncomp==ncomp || return vals
-    accs,_=_plugin_probe_model(view,p,caller)
+    accs,_=_plugin_probe_model(sampler.view,p,caller)
     for (i,acc) in enumerate(accs)
         i>steps && break
-        for comp in 1:min(ncomp,length(acc))
-            vals[(i-1)*ncomp+comp]=acc[comp]
-        end
+        length(acc)==ncomp && copyto!(vals,(i-1)*ncomp+1,acc,1,ncomp)
     end
     return vals
 end
@@ -4201,13 +4047,12 @@ function _plugin_exec_cutbox(spec::_PluginSpec,caller::AbstractString)
                                w*(p3[a]-p0[a]),3)
     end
     elements,nsteps,times=_plugin_elements_all_steps(view,caller)
-    sorted=_plugin_sorted_elements(elements)
+    sampler=_plugin_sampler(view,caller)
     acc=_plugin_grid_blocks()
     for ncomp in _plugin_view_classes(elements)
         vals=Array{Vector{Float64}}(undef,nu,nv,nw)
         for idx in eachindex(vals)
-            vals[idx]=_plugin_class_sample(view,sorted,ncomp,pnts[idx],
-                                           nsteps,caller)
+            vals[idx]=_plugin_class_sample(sampler,ncomp,pnts[idx],nsteps,caller)
         end
         _plugin_cutbox_addinview!(acc,connect,boundary,nu,nv,nw,
                                   pnts,vals,ncomp,nsteps)
@@ -4240,13 +4085,12 @@ function _plugin_exec_cutgrid(spec::_PluginSpec,caller::AbstractString)
         pnts[i,j]=ntuple(a->p0[a]+u*(p1[a]-p0[a])+v*(p2[a]-p0[a]),3)
     end
     elements,nsteps,times=_plugin_elements_all_steps(view,caller)
-    sorted=_plugin_sorted_elements(elements)
+    sampler=_plugin_sampler(view,caller)
     acc=_plugin_grid_blocks()
     for ncomp in _plugin_view_classes(elements)
         vals=Matrix{Vector{Float64}}(undef,nu,nv)
         for idx in eachindex(vals)
-            vals[idx]=_plugin_class_sample(view,sorted,ncomp,pnts[idx],
-                                           nsteps,caller)
+            vals[idx]=_plugin_class_sample(sampler,ncomp,pnts[idx],nsteps,caller)
         end
         if !connect || (nu==1 && nv==1)
             for i in 1:nu,j in 1:nv
@@ -4342,13 +4186,12 @@ function _plugin_exec_cutparametric(spec::_PluginSpec,caller::AbstractString)
         end
     end
     elements,nsteps,times=_plugin_elements_all_steps(view,caller)
-    sorted=_plugin_sorted_elements(elements)
+    sampler=_plugin_sampler(view,caller)
     acc=_plugin_grid_blocks()
     for ncomp in _plugin_view_classes(elements)
         vals=Matrix{Vector{Float64}}(undef,nu,nv)
         for idx in eachindex(vals)
-            vals[idx]=_plugin_class_sample(view,sorted,ncomp,pnts[idx],
-                                           nsteps,caller)
+            vals[idx]=_plugin_class_sample(sampler,ncomp,pnts[idx],nsteps,caller)
         end
         if nu==1 || nv==1 || !connect
             for i in 1:nu,j in 1:nv
@@ -4404,33 +4247,20 @@ function _plugin_seed_point(numbers,i,j,nu,nv)
     return ntuple(a->p0[a]+u*(p1[a]-p0[a])+v*(p2[a]-p0[a]),3)
 end
 
-# Vector-field sample of `view` at `p` restricted to 3-component elements at
-# 0-based step index `stepnum` (the upstream `searchVector(..., step)` scan).
-function _plugin_vector_sample(view,elements,p,stepnum,caller)
-    if view.model_kind===nothing
-        for element in elements
-            element.ncomp==3 || continue
-            N=_plugin_local_weights(element.geo,element.kind,p)
-            N===nothing && continue
-            va=size(element.vcoords,2)
-            acc=(0.0,0.0,0.0)
-            for node in 1:min(va,length(N)),comp in 1:3
-                acc=Base.setindex(acc,
-                    muladd(N[node],
-                        element.vals[stepnum*va*3+(node-1)*3+comp],
-                        acc[comp]),comp)
-            end
-            return acc
-        end
-        return (0.0,0.0,0.0)
+# Vector-field sample at `p` restricted to 3-component elements at 0-based step
+# index `stepnum` (the upstream `searchVector(..., step)` scan).
+function _plugin_vector_sample(sampler,p,stepnum,caller)
+    none=(0.0,0.0,0.0)
+    if sampler.view.model_kind===nothing
+        located=_plugin_locate(sampler,p,3)
+        located===nothing && return none
+        return Tuple(_plugin_interpolate!(zeros(3),located...,stepnum))::NTuple{3,Float64}
     end
-    isempty(elements) && return (0.0,0.0,0.0)
-    first(elements).ncomp==3 || return (0.0,0.0,0.0)
-    accs,step_nums=_plugin_probe_model(view,p,caller)
+    accs,step_nums=_plugin_probe_model(sampler.view,p,caller)
     i=findfirst(==(stepnum),step_nums)
-    i===nothing && return (0.0,0.0,0.0)
+    i===nothing && return none
     acc=accs[i]
-    return (acc[1],acc[2],acc[3])
+    return length(acc)==3 ? (acc[1],acc[2],acc[3]) : none
 end
 
 function _plugin_exec_streamlines(spec::_PluginSpec,caller::AbstractString)
@@ -4448,7 +4278,7 @@ function _plugin_exec_streamlines(spec::_PluginSpec,caller::AbstractString)
         throw(ArgumentError(
             "$caller: Invalid time step ($timestep) in view $tag"))
     end
-    sorted=_plugin_sorted_elements(elements)
+    sampler=_plugin_sampler(view,caller)
     # Optional scalar `OtherView` probes its own per-step time table.
     oview=nothing;osteps=0
     if numbers["OtherView"]>=0
@@ -4477,13 +4307,13 @@ function _plugin_exec_streamlines(spec::_PluginSpec,caller::AbstractString)
                     end
                     s
                 end : timestep
-                v=_plugin_vector_sample(view,sorted,(x[1],x[2],x[3]),cur,caller)
+                v=_plugin_vector_sample(sampler,(x[1],x[2],x[3]),cur,caller)
                 x1=x.+dt.*a1.*collect(v)
-                v=_plugin_vector_sample(view,sorted,(x1[1],x1[2],x1[3]),cur,caller)
+                v=_plugin_vector_sample(sampler,(x1[1],x1[2],x1[3]),cur,caller)
                 x2=x.+dt.*a2.*collect(v)
-                v=_plugin_vector_sample(view,sorted,(x2[1],x2[2],x2[3]),cur,caller)
+                v=_plugin_vector_sample(sampler,(x2[1],x2[2],x2[3]),cur,caller)
                 x3=x.+dt.*a3.*collect(v)
-                v=_plugin_vector_sample(view,sorted,(x3[1],x3[2],x3[3]),cur,caller)
+                v=_plugin_vector_sample(sampler,(x3[1],x3[2],x3[3]),cur,caller)
                 x4=x.+dt.*a4.*collect(v)
                 x.+=b1.*(x1.-x).+b2.*(x2.-x).+b3.*(x3.-x).+b4.*(x4.-x)
                 append!(payload,x.-xinit)
@@ -4504,12 +4334,10 @@ function _plugin_exec_streamlines(spec::_PluginSpec,caller::AbstractString)
             Dict("VP"=>length(records)),Dict("VP"=>flat),outtimes;caller)
         return nothing
     end
-    oelements=_plugin_sorted_elements(
-        _plugin_elements_all_steps(oview,caller)[1])
+    osampler=_plugin_sampler(oview,caller)
     for i in 1:nu,j in 1:nv
         x=collect(_plugin_seed_point(numbers,i,j,nu,nv))
-        val2=_plugin_class_sample(oview,oelements,1,
-                                  (x[1],x[2],x[3]),osteps,caller)
+        val2=_plugin_class_sample(osampler,1,(x[1],x[2],x[3]),osteps,caller)
         for iter in 1:maxiter
             xprev=copy(x)
             cur=timestep<0 ? let
@@ -4522,21 +4350,20 @@ function _plugin_exec_streamlines(spec::_PluginSpec,caller::AbstractString)
                 end
                 s
             end : timestep
-            v=_plugin_vector_sample(view,sorted,(x[1],x[2],x[3]),cur,caller)
+            v=_plugin_vector_sample(sampler,(x[1],x[2],x[3]),cur,caller)
             x1=x.+dt.*a1.*collect(v)
-            v=_plugin_vector_sample(view,sorted,(x1[1],x1[2],x1[3]),cur,caller)
+            v=_plugin_vector_sample(sampler,(x1[1],x1[2],x1[3]),cur,caller)
             x2=x.+dt.*a2.*collect(v)
-            v=_plugin_vector_sample(view,sorted,(x2[1],x2[2],x2[3]),cur,caller)
+            v=_plugin_vector_sample(sampler,(x2[1],x2[2],x2[3]),cur,caller)
             x3=x.+dt.*a3.*collect(v)
-            v=_plugin_vector_sample(view,sorted,(x3[1],x3[2],x3[3]),cur,caller)
+            v=_plugin_vector_sample(sampler,(x3[1],x3[2],x3[3]),cur,caller)
             x4=x.+dt.*a4.*collect(v)
             x.+=b1.*(x1.-x).+b2.*(x2.-x).+b3.*(x3.-x).+b4.*(x4.-x)
             # SL record: x-block y-block z-block, then ALL steps of the
             # scalar at the previous point followed by ALL steps at the new
             # point (the upstream `for k` / `for k` push order).
             append!(flat,(xprev[1],x[1],xprev[2],x[2],xprev[3],x[3]))
-            valnew=_plugin_class_sample(oview,oelements,1,
-                                        (x[1],x[2],x[3]),osteps,caller)
+            valnew=_plugin_class_sample(osampler,1,(x[1],x[2],x[3]),osteps,caller)
             append!(flat,val2)
             append!(flat,valnew)
             val2=valnew
@@ -4569,7 +4396,7 @@ function _plugin_exec_particles(spec::_PluginSpec,caller::AbstractString)
             "Invalid time step ($timestep) in view[$tag]: using 0")
         timestep=0
     end
-    sorted=_plugin_sorted_elements(elements)
+    sampler=_plugin_sampler(view,caller)
     # Constant-acceleration Newmark coefficients (γ=1/2, β=1/4).
     γ=0.5;β=0.25
     c1=a2+γ*dt*a1+β*dt*dt*a0
@@ -4586,7 +4413,7 @@ function _plugin_exec_particles(spec::_PluginSpec,caller::AbstractString)
         # `MaxIter` displacement vectors (X - XINIT).
         push!(flat,xinit[1],xinit[2],xinit[3]);nrec+=1
         for iter in 1:maxiter
-            f=_plugin_vector_sample(view,sorted,(x1[1],x1[2],x1[3]),
+            f=_plugin_vector_sample(sampler,(x1[1],x1[2],x1[3]),
                                     timestep,caller)
             x=(c2.*x1.+c3.*x0.+c4.*collect(f))./c1
             append!(flat,(x[1]-xinit[1],x[2]-xinit[2],x[3]-xinit[3]))
@@ -5032,7 +4859,7 @@ function _plugin_exec_meshvolume(spec::_PluginSpec,caller::AbstractString)
     mesh=mesh_context.mesh
     _,_,total=_mesh_element_offsets(mesh)
     total>0 || throw(ArgumentError("$caller: Plugin(MeshVolume) needs a mesh"))
-    vol=0.0;nelem=0
+    selected=Int[]
     for index in 1:total
         rec=mesh_element_record(mesh,index)
         # Upstream `getEntities(entities, dim)` with dim=-1 returns entities
@@ -5044,19 +4871,13 @@ function _plugin_exec_meshvolume(spec::_PluginSpec,caller::AbstractString)
             entity===nothing && continue
             entity[2] in get(slot.model.physical,(entity[1],physical),Int[]) || continue
         end
-        spec_rec=msh_spec(Int(rec.element_type))
-        kind=get(_PLUGIN_FAMILY_KIND,spec_rec.family,nothing)
-        kind===nothing && continue
-        ga=length(rec.node_tags)
-        geo=Matrix{Float64}(undef,3,ga)
-        for axis in 1:3,node in 1:ga
-            geo[axis,node]=mesh.coords[axis,Int(rec.node_tags[node])]
-        end
-        vol+=_plugin_element_measure(geo,kind)
-        nelem+=1
+        haskey(_PLUGIN_FAMILY_KIND,msh_spec(Int(rec.element_type)).family) &&
+            push!(selected,index)
     end
+    # `MElement::getVolume`: length, area or volume, of curved cells too.
+    vol=isempty(selected) ? 0.0 : sum(mesh_element_qualities(mesh,selected,"volume"))
     # Upstream warns but still publishes the (zero-volume) view.
-    nelem==0 && _native_diagnostic_emit_locked(:warning,
+    isempty(selected) && _native_diagnostic_emit_locked(:warning,
         "The specified domain is empty")
     _native_diagnostic_emit_locked(:info,
         "Mesh volume (physical $physical | dimension $dim): $vol")

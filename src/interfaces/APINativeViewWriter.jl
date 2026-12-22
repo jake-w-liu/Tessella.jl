@@ -428,12 +428,10 @@ function _native_view_text_table(view,key;name=view.name)
         time=section.reals[1],rows)
 end
 
-function _native_view_text_cells(mesh;primary_only=true)
+# Block and column of every cell of a writer mesh in upstream's entity order.
+function _native_view_cell_order(mesh)
     data=mesh.entity_data
     data!==nothing || throw(ArgumentError("model view writer: actual mesh identity is absent"))
-    owners=sort!(collect(keys(data.entities)))
-    ordinals=Dict(owner=>index-1 for (index,owner) in enumerate(owners))
-    per_owner=Dict{Tuple{Int,Int32},Int}();cells=NamedTuple[]
     refs,_=Elements._mixed_v2_order(mesh)
     # Entity order precedes family vectors. Preserve their current column
     # order; numeric element UIDs do not define constructor chronology.
@@ -444,7 +442,14 @@ function _native_view_text_cells(mesh;primary_only=true)
             family===:pri ? 6 : family===:pyr ? 7 : 8
         return ((Elements.msh_dimension(block.msh),data.block_entities[ref.block][ref.cell]),rank)
     end
-    sort!(refs;by=order,alg=Base.Sort.MergeSort)
+    return sort!(refs;by=order,alg=Base.Sort.MergeSort)
+end
+
+function _native_view_text_cells(mesh;primary_only=true)
+    refs=_native_view_cell_order(mesh);data=mesh.entity_data
+    owners=sort!(collect(keys(data.entities)))
+    ordinals=Dict(owner=>index-1 for (index,owner) in enumerate(owners))
+    per_owner=Dict{Tuple{Int,Int32},Int}();cells=NamedTuple[]
     for ref in refs
         block=mesh.blocks[ref.block];column=ref.cell;spec=msh_spec(block.msh)
         owner=(Elements.msh_dimension(block.msh),data.block_entities[ref.block][column])
