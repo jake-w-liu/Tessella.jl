@@ -79,7 +79,7 @@ function _extrude_nonew_surface_projection(m::GeoModel,mesh,surface::Int,
                 adjacent || _extrude_nonew_shared_planner_error(caller,surface)
         end
     end
-    working=deepcopy(m)
+    working=_extrude_nonew_stage(m)
     owner=regions[1]
     completed=if scope===nothing
         # Tagged actual products have already taken the UID-bound projection
@@ -214,7 +214,7 @@ end
 function _extrude_nonew_projection_context(m::GeoModel,mesh,volume::Int,
                                             caller::AbstractString;
                                             scope=nothing)
-    working=deepcopy(m)
+    working=_extrude_nonew_stage(m)
     completed=if scope===nothing
         # Current native UID products are admitted before this geometric path.
         # Rebuild the naked mesh's geometric Source with the same inputs as its

@@ -350,7 +350,7 @@ function _extrude_nonew_complete_plan(m::GeoModel,t::Int,
                                       _shared_parts=nothing,
                                       _union_us=nothing,
                                       _wall_us=nothing)
-    working=_working_model ? m : deepcopy(m)
+    working=_working_model ? m : _extrude_nonew_stage(m)
     _extrude_nonew_scope_contract(working,t,caller)
     plan=_extrude_nonew_plan(working,t,caller;min_angle_deg=min_angle_deg,
         max_periodic_passes=max_periodic_passes,size_field=size_field,_mesh_input=_mesh_input,
@@ -1300,7 +1300,7 @@ function _extrude_nonew_scope_selected(m::GeoModel,caller::AbstractString,
                                _working_model::Bool=false,_mesh_input=nothing,
                                _trace_columns::Bool=false)
     sort!(selected)
-    working=_working_model ? m : deepcopy(m)
+    working=_working_model ? m : _extrude_nonew_stage(m)
     # Discover every certified shared Surface before any planning, so
     # admission failures stay atomic. `shared_of` is Region => (surface =>
     # complete sorted owner set) over all its shared walls and stacked
