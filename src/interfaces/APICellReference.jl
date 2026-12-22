@@ -47,7 +47,7 @@ function _native_cell_face_patterns(spec,face_type,caller)
 end
 
 function _native_cell_reference_nodes(spec)
-    points=getfield(Elements,Symbol("_",spec.family,"_monomials"))(spec.order,spec.serendipity)
+    points=Elements._CELL_MONOMIALS[spec.family](spec.order,spec.serendipity)
     result=zeros(Float64,3,length(points))
     p=spec.order
     if spec.family===:pyr
@@ -456,7 +456,7 @@ function _native_cell_polynomial(msh,caller)
         throw(ArgumentError("$caller: type $msh has no native polynomial cell evaluator"))
     points=_native_cell_reference_nodes(spec)
     raw=spec.serendipity ? MeshFunctionSpaces._serendipity_exponents(spec.family,spec.order) :
-        getfield(Elements,Symbol("_",spec.family,"_monomials"))(spec.order,false)
+        Elements._CELL_MONOMIALS[spec.family](spec.order,false)
     exponents=NTuple{3,Int}[ntuple(axis->axis<=length(point) ? point[axis] : 0,3) for point in raw]
     count=length(exponents)
     matrix=Matrix{Float64}(undef,count,count)

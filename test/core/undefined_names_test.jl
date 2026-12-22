@@ -1,5 +1,6 @@
 # Every global name that a method of Tessella refers to must exist. Julia finds a
-# missing one only when the line runs.
+# missing one only when the line runs. A name built at run time cannot be checked
+# and hides the use of a function, so such lookups are reported too.
 module UndefinedNamesTest
 using Test, Tessella
 
@@ -21,7 +22,18 @@ function missing_names(root::Module)
     scan(x::GlobalRef, at) = isdefined(x.mod, x.name) || startswith(string(x.name), "##") ||
         push!(found, "$(x.mod).$(x.name) in $at")
     scan(x::Expr, at) = foreach(y -> scan(y, at), x.args)
-    scan(x::Core.CodeInfo, at) = foreach(y -> scan(y, at), x.code)
+    value(x, code) = x isa Core.SSAValue ? value(code[x.id], code) :
+        x isa GlobalRef && isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : x
+    function scan(x::Core.CodeInfo, at)
+        for y in x.code
+            scan(y, at)
+            Meta.isexpr(y, :(=)) && (y = y.args[2])
+            Meta.isexpr(y, :call) && length(y.args) >= 3 || continue
+            f, m, name = (value(y.args[i], x.code) for i in 1:3)
+            (f === getfield || f === getglobal || f === getproperty) && m isa Module &&
+                !(name isa QuoteNode) && push!(found, "name built at run time in $at")
+        end
+    end
     scan(x::Core.ReturnNode, at) = isdefined(x, :val) && scan(x.val, at)
     scan(x::Core.GotoIfNot, at) = scan(x.cond, at)
     for m in modules, s in names(m)
@@ -44,12 +56,14 @@ module Broken
     export works, gone
     works(x) = x + 1
     fails(x) = x > 0 ? works(x) : not_there(x)
+    hides(x) = getfield(@__MODULE__, Symbol("wor", x))(1)
 end
 
 @testset "every global name exists" begin
     found, count = missing_names(Broken)
-    @test count == 2 && length(found) == 2
-    @test any(contains("not_there"), found) && any(endswith("exports gone"), found)
+    @test count == 3 && length(found) == 3
+    @test any(contains("not_there"), found) && any(endswith("exports gone"), found) &&
+          any(startswith("name built"), found)
     found, count = missing_names(Tessella)
     @test isempty(found)
     @test count > 10_000

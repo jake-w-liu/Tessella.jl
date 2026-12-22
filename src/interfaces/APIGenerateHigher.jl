@@ -6212,7 +6212,7 @@ function _higher_mixed_geometry_view(authority,caller;model=nothing)
         spec=msh_spec(target)
         reference=Elements.lagrange_nodes(target)
         lattice=family===:pnt ? [(0,)] : family===:lin ? Elements._line_monomials(spec.order) :
-            getfield(Elements,Symbol("_",family,"_monomials"))(spec.order,spec.serendipity)
+            Elements._CELL_MONOMIALS[family](spec.order,spec.serendipity)
         nodes=Matrix{Int32}(undef,length(lattice),length(tags))
         supports=Vector{Dict{Tuple,Int32}}(undef,length(tags))
         for (column,tag) in enumerate(tags)

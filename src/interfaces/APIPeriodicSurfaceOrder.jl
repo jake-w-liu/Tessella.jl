@@ -23,8 +23,7 @@ function _periodic_surface_catalog(mesh,class,surface,caller)
         any(==(surface),owners) || continue
         spec.family in (:tri,:qua) || throw(ArgumentError(
             "$caller: periodic Surface[$surface] has unsupported cell topology"))
-        coordinates=getfield(Elements,Symbol("_",spec.family,"_monomials"))(
-            spec.order,spec.serendipity)
+        coordinates=Elements._CELL_MONOMIALS[spec.family](spec.order,spec.serendipity)
         length(coordinates)==size(cells,1) || throw(ArgumentError(
             "$caller: periodic Surface[$surface] has invalid interpolation slots"))
         nprimary=Elements._msh_primary_nodes(spec.family)
@@ -113,8 +112,7 @@ function _periodic_surface_lift(mesh,class,link,seeds,caller;
         reflected=all(i->positions[i]==mod1(positions[1]-i+1,n),1:n)
         forward || reflected || throw(ArgumentError(
             "$caller: periodic cell primary map has no cyclic orientation"))
-        coordinates=getfield(Elements,Symbol("_",cell.family,"_monomials"))(
-            cell.order,cell.serendipity)
+        coordinates=Elements._CELL_MONOMIALS[cell.family](cell.order,cell.serendipity)
         # The native periodic HighOrder map keeps its independent primary
         # pairs. New interpolation slots use local ordinal order, with the
         # reference u/v reflection when the matched cell is reversed.
