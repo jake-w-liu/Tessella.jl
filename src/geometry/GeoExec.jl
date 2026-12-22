@@ -11379,7 +11379,6 @@ function _geo_exec_partition_mesh!(m::GeoModel,args::AbstractString,
         _geo_msg_warn!(context,"No mesh nodes were found")
         return nothing
     end
-    _geo_check_part_rows(context)
     topology=!iszero(something(
         _geo_option_number(context,"Mesh",0,"PartitionCreateTopology"),1.0))
     ghosts=!iszero(something(
@@ -11397,6 +11396,17 @@ function _geo_exec_partition_mesh!(m::GeoModel,args::AbstractString,
     if total==0
         _geo_msg_warn!(context,"No mesh elements were found")
         return nothing
+    end
+    # The stored rows are those of the actual mesh, which `context.mesh`
+    # carries as a linear one when Mesh.ElementOrder is 2.
+    _geo_check_part_rows(context,actual)
+    # The parts of an earlier PartitionMesh are put together first.
+    joined=source.meshing.imported_num_partitions>0 ?
+        api._imported_unpartition_plan(source,actual,class,caller) : nothing
+    if joined!==nothing
+        source=joined.model;actual=joined.mesh
+        class=api._classification_with_public_tags(joined.class,
+            api._cache_public_tags(actual;authority=joined.authority))
     end
     # `Mesh.Metis*`/`Mesh.Partition*Weight` assignments inside the script
     # scope the partition solver for this call (session options untouched).
