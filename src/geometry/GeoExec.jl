@@ -1184,9 +1184,7 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
         _geo_allocator_resync_model!(allocator_state,model)
         allocator_state.physical_group_max=model.physical_tag_max
         allocator_state.live_fields=Set(Int(tag) for tag in keys(context.fields))
-        for ((dimension,entity),physicals) in model.entity_physicals,physical in physicals
-            push!(get!(() -> Int[],context.raw_physicals,(dimension,physical)),entity)
-        end
+        _geo_declare_model_groups!(model)
     end
     context.exec_hook=src->Base.inferencebarrier(_geo_exec_value_term)(
         model,src,context,allocator_state)
@@ -3818,6 +3816,16 @@ function _geo_model_has_mesh_elements(m::GeoModel,context::_GeoNumericContext)
     return false
 end
 
+# The groups that a script finds in its model, as if the script had declared
+# them.
+function _geo_declare_model_groups!(m::GeoModel)
+    empty!(m.raw_physicals)
+    for ((dim,entity),groups) in m.entity_physicals,group in groups
+        push!(get!(() -> Int[],m.raw_physicals,(dim,group)),entity)
+    end
+    return nothing
+end
+
 function _geo_sync_physical_view!(m::GeoModel,context::_GeoNumericContext)
     # Upstream runs `OCC_Internals::synchronize` before the GEO internals
     # sync at every physical-resolution point (`getElementaryTagsForPhysicalGroups`,
@@ -3826,7 +3834,7 @@ function _geo_sync_physical_view!(m::GeoModel,context::_GeoNumericContext)
     # binding counts as an existing physical member.
     m.occ_kernel.changed && Base.inferencebarrier(Model._model_occ_synchronize!)(m)
     Base.inferencebarrier(_geo_restore_orientation_constraints!)(m)
-    raw=context.raw_physicals
+    raw=m.raw_physicals
     # `synchronize` clears the entity-level memberships only when the model
     # carries no mesh elements and raw physical groups exist — otherwise
     # previously assigned memberships persist (a `-=` that emptied the last
@@ -3909,7 +3917,7 @@ function _geo_exec_physical_modify!(m::GeoModel,dim::Int,op::AbstractString,
     # The caller-side `yymsg` uses "line" for dim 1 (Gmsh's own strings).
     caller_word=("point","line","surface","volume")[dim+1]
     fail()=_geo_yyerror!(context,"Could not modify physical $caller_word")
-    members=get(context.raw_physicals,(dim,tag),nothing)
+    members=get(m.raw_physicals,(dim,tag),nothing)
     if members===nothing
         op=="-=" && return nothing # `removePhysicalGroup` is not an error
         _geo_msg_error!(context,"Physical $word $tag does not exist")
@@ -3934,7 +3942,7 @@ function _geo_exec_physical_modify!(m::GeoModel,dim::Int,op::AbstractString,
             end
         end
         if isempty(members)
-            delete!(context.raw_physicals,(dim,tag))
+            delete!(m.raw_physicals,(dim,tag))
             # `DeletePhysicalX` routes through `GModel::removePhysicalGroup`
             # with the raw tag: it erases the `(dim, tag)` name binding and
             # strips stored memberships whose `abs` equals the tag from the
@@ -3969,12 +3977,12 @@ function _geo_exec_physical_create!(m::GeoModel,dim::Int,tag::Int,
                                     allocator_state)
     word=("point","curve","surface","volume")[dim+1]
     caller_word=("point","line","surface","volume")[dim+1]
-    if haskey(context.raw_physicals,(dim,tag))
+    if haskey(m.raw_physicals,(dim,tag))
         _geo_msg_error!(context,"Physical $word $tag already exists")
         _geo_yyerror!(context,"Could not modify physical $caller_word")
         return nothing
     end
-    context.raw_physicals[(dim,tag)]=copy(ids)
+    m.raw_physicals[(dim,tag)]=copy(ids)
     _geo_physical_observe_tag!(m,allocator_state,tag)
     # `modifyPhysicalGroup` op 0 reaches `_changed = true` on success.
     context.geo_changed=true
@@ -8181,15 +8189,17 @@ function _geo_split_curve_impl!(m::GeoModel,curve_tag::Int,
     # raw records are the canonical store here, and the derived view follows
     # at the next sync (memberships stay immediately visible either way).
     carried=get(m.entity_physicals,(1,curve_tag),Int[])
-    for ((dim,ptag),members) in context.raw_physicals
+    for ((dim,ptag),members) in m.raw_physicals
         dim==1 || continue
-        any(==(curve_tag),members) || continue
+        any(member->abs(member)==curve_tag,members) || continue
         rebuilt=Int[]
         for member in members
+            # Gmsh 4.15.2 loses the pieces of a reversed member.
             member==curve_tag ? append!(rebuilt,new_tags) :
+                member==-curve_tag ? append!(rebuilt,.-reverse(new_tags)) :
                 push!(rebuilt,member)
         end
-        context.raw_physicals[(dim,ptag)]=rebuilt
+        m.raw_physicals[(dim,ptag)]=rebuilt
     end
     for ((dim,ptag),members) in m.physical
         dim==1 || continue
@@ -8420,7 +8430,6 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         empty!(context.structs);empty!(context.struct_maxtag)
         empty!(context.list_variables)
         empty!(context.unavailable);empty!(context.unavailable_lists)
-        empty!(context.raw_physicals)
         context.stored_list_items=0
         context.mesh=nothing
         context.mesh_node_owner=empty(context.mesh_node_owner)
@@ -8443,7 +8452,6 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         context.mesh_parts=empty(context.mesh_parts)
         context.mesh_geometry_parts=nothing
         Base.inferencebarrier(_geo_forget_mesh_products!)(m,context;reset_tags=true)
-        empty!(context.raw_physicals)
         empty!(context.parametric_surfaces)
         context.parametric_surface=nothing
         context.geo_changed=true
@@ -8454,7 +8462,7 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         # `resetPhysicalGroups` + `removePhysicalGroups` drop the raw group
         # records, the entity-level memberships and the derived view, but
         # neither the names nor the physical tag counter.
-        empty!(context.raw_physicals);empty!(m.physical)
+        empty!(m.raw_physicals);empty!(m.physical)
         empty!(m.entity_physicals)
         context.geo_changed=true
         return nothing
@@ -10037,7 +10045,6 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         Base.inferencebarrier(_geo_reset_model_geometry!)(m)
         Base.inferencebarrier(_geo_reset_geometry_counters!)(m,context)
         empty!(m.physical_names);empty!(m.entity_names)
-        empty!(context.raw_physicals)
         empty!(m.meshing.compounds);context.mesh=nothing
         empty!(context.parametric_surfaces)
         context.parametric_surface=nothing
@@ -12938,12 +12945,7 @@ end
 # registry is rebuilt from the entities' current physical memberships.
 function _geo_export_discrete_internals!(m::GeoModel,
                                        context::_GeoNumericContext)
-    empty!(context.raw_physicals)
-    for ((dim,entity),pnums) in m.entity_physicals
-        for p in pnums
-            push!(get!(() -> Int[],context.raw_physicals,(dim,p)),entity)
-        end
-    end
+    _geo_declare_model_groups!(m)
     # The derived `m.physical` view is stale until the next sync point.
     context.geo_changed=true
     return nothing

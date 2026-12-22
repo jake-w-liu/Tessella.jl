@@ -237,9 +237,7 @@ function _onelab_live_parse_string!(source;filename=nothing)
     context.background_field=fields.background_field;context.boundary_layer_fields=fields.boundary_layer_fields
     allocator.live_fields=Set(Int(tag) for tag in keys(context.fields))
     allocator.physical_group_max=model.physical_tag_max
-    for ((dimension,entity),physicals) in model.entity_physicals,physical in physicals
-        push!(get!(() -> Int[],context.raw_physicals,(dimension,physical)),entity)
-    end
+    GeoExec._geo_declare_model_groups!(model)
     context.file_name=filename===nothing ?
         (isempty(MODEL_FILE_NAME[]) ? joinpath(pwd(),"onelab.geo") : MODEL_FILE_NAME[]) : filename
     runner=_onelab_geo_runner(;session=true)

@@ -651,6 +651,14 @@ mutable struct GeoModel
     # `add_physical_group!` appends `(t>0 ? tag : -tag)`, and the observable
     # `m.physical` group view derives from its `abs` values.
     entity_physicals::Dict{Tuple{Int,Int},Vector{Int}}
+    # `GEO_Internals::PhysicalGroups` — the groups as a running `.geo` script
+    # declares them: `(dim, raw_signed_tag)` → the raw signed member tags,
+    # which need not exist. `Physical X(n)` looks up `n` here verbatim, so
+    # groups `-4` and `4` coexist. The two views above are derived from these
+    # records at each sync point: member `num` resolves entity `abs(num)` and
+    # lands in group `num == 0 ? 0 : abs(tag)` (`orientedPhysicals`). A script
+    # starts from the groups that its model has.
+    raw_physicals::Dict{Tuple{Int,Int},Vector{Int}}
     physical_tag_max::Int
     box_extents::Dict{Int,NTuple{6,Float64}}
     cylinders::Dict{Int,NamedTuple{(:center,:axis,:radius,:height),
@@ -725,6 +733,7 @@ GeoModel() = GeoModel(Dict{Int,NTuple{3,Float64}}(), Dict{Int,Float64}(),
                       Dict{String,Vector{String}}(),
                       Dict{Tuple{Int,Int},Vector{Int}}(),
                       Dict{Tuple{Int,Int},String}(),
+                      Dict{Tuple{Int,Int},Vector{Int}}(),
                       Dict{Tuple{Int,Int},Vector{Int}}(),
                       0,
                       Dict{Int,NTuple{6,Float64}}(),

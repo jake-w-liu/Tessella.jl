@@ -255,7 +255,7 @@ function _model_removal_state(
     physical_names=copy(m.physical_names)
     # The destroyed entities' signed physical tags die with them; surviving
     # entities keep theirs (`.geo` resurrects membership only at a resync of
-    # the raw records, which `context.raw_physicals` retains).
+    # the raw records, which `m.raw_physicals` retains).
     entity_physicals=Dict{Tuple{Int,Int},Vector{Int}}()
     for (entity_key,pnums) in m.entity_physicals
         entity_key in removed && continue
@@ -685,7 +685,7 @@ function _geo_reset_model_geometry!(m::GeoModel)
     # `Delete Model`. `NewModel`/`Delete All` clear them at their call sites
     # (a fresh `GModel` starts with empty tables).
     empty!(m.entity_visibility);empty!(m.entity_colors)
-    empty!(m.physical);empty!(m.entity_physicals)
+    empty!(m.physical);empty!(m.entity_physicals);empty!(m.raw_physicals)
     empty!(m.box_extents);empty!(m.cylinders);empty!(m.spheres);empty!(m.cones)
     empty!(m.booleans);empty!(m.boolean_operands);empty!(m.boolean_components)
     empty!(m.periodic);empty!(m.embeds);empty!(m.discrete)

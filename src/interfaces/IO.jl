@@ -2420,13 +2420,6 @@ mutable struct _GeoNumericContext
     mesh_node_parametric::NodeParameterColumn
     mesh_node_max::UInt64
     mesh_element_max::UInt64
-    # `GEO_Internals::PhysicalGroups` — the raw physical-group records as the
-    # `.geo` parser keeps them: `(dim, raw_signed_tag)` → the raw signed member
-    # tags. `Physical X(n)` looks up `n` here verbatim, so groups `-4` and `4`
-    # coexist. The observable view (`m.physical`) is derived from these records
-    # at each sync point: member `num` resolves entity `abs(num)` and lands in
-    # group `num == 0 ? 0 : abs(tag)` (`orientedPhysicals`).
-    raw_physicals::Dict{Tuple{Int,Int},Vector{Int}}
     # `GEO_Internals::_changed` — set by every geometry/physical mutation,
     # cleared at the end of each synchronize. `SyncModel` syncs
     # unconditionally; `BoundingBox`, `Save`, `Print`, `Merge`, `Delete {..}`
@@ -2520,7 +2513,7 @@ _GeoNumericContext()=_GeoNumericContext(
     String[],String[],String[],0,false,:run,0,Dict{Int,Tuple{Int,Int}}(),
     Tuple{Int,Int,Union{Mesh,MixedMesh}}[],Vector{Int32}[],nothing,
     Union{Nothing,NodeParameter}[],UInt64(0),UInt64(0),
-    Dict{Tuple{Int,Int},Vector{Int}}(),true,true,nothing,
+    true,true,nothing,
     Dict{Int,Any}(),nothing,false,1.0,false,nothing,nothing,nothing,nothing,
     nothing,nothing,nothing,nothing,Int[],Bool[],0,-1,nothing,"",nothing,Dict{Int,Any}(),false)
 
