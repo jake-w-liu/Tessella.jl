@@ -143,6 +143,27 @@ function _precompile_meshing_workload()
                 API.finalize()
             end
         end
+        # A Background Field, scalar and tensor: the kernels run on the opaque
+        # field types, so these two serve every Field graph.
+        for (kind, options) in (("MathEval", ("F" => "0.3+0.1*x",)),
+                ("MathEvalAniso", ("M11" => "9", "M22" => "16", "M33" => "9",
+                    "M12" => "0", "M13" => "0", "M23" => "0")))
+            try
+                API.initialize()
+                API.option("General.Terminal", 0)
+                API.model.occ.add_box(0, 0, 0, 1, 1, 1)
+                API.model.occ.synchronize()
+                field = API.mesh.field.add(kind)
+                for (name, value) in options
+                    API.mesh.field.set_string(field, name, value)
+                end
+                API.mesh.field.set_as_background_mesh(field)
+                API.mesh.generate(3)
+            catch
+            finally
+                API.finalize()
+            end
+        end
         mktempdir() do directory
             path = joinpath(directory, "queries.msh")
             try

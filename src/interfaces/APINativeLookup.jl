@@ -356,7 +356,7 @@ function _generate(dim::Integer)
         0<=dim<=3 || throw(ArgumentError("API.mesh.generate: dim must be in 0:3"))
         # Generator.cpp resets Msg errors before its meshing work begins.
         _native_mesh_generation_begin_locked()
-        result=_generate_native_lookup_live(dim)
+        result=Model._model_mesh_lc_scope(()->_generate_native_lookup_live(dim))
         _native_lookup_invalidate_locked!()
         return result
     end

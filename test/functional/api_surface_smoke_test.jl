@@ -7,8 +7,8 @@ import Sockets
 # occ.add_bezier_surface, occ.set_max_tag, mesh.import_stl,
 # mesh.set_transfinite_automatic, mesh.set_size_at_parametric_points,
 # mesh.set_compound, mesh.add_elements, field.set_numbers/get_numbers,
-# field.set_as_boundary_layer, onelab.client_warning/client_define_string/
-# client_preprocess, and the top-level rec_dimension_max.
+# field.set_as_boundary_layer, onelab.client_warning/client_define_string
+# and client_preprocess.
 let api=Tessella.API
     api.initialize()
     try
@@ -91,8 +91,6 @@ let api=Tessella.API
         api.mesh.set_size([(0,t1),(0,t2),(0,t3),(0,t4)],0.25)
         api.mesh.set_transfinite_automatic()
         api.mesh.generate(2)
-        mesh=api.mesh.get()
-        @test api.rec_dimension_max(mesh)==2
         ttags,_,_=api.mesh.get_nodes()
         @test length(ttags)==36
         types,elements,nodes=api.mesh.get_elements()

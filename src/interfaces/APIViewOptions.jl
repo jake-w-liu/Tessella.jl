@@ -184,6 +184,15 @@ function _view_scalar(values,offset,nc,tensor)
     return (tensor===:largest ? maximum : minimum)(real,eigenvalues)
 end
 
+# Whether a model has neither geometry nor elements, and so no bounds.
+function _view_model_is_empty(model)
+    boxes=isempty(model.discrete) ? nothing : Model._model_discrete_boxes(model)
+    return all(model_entities(model)) do (dim,tag)
+        haskey(model.discrete,(dim,tag)) && !haskey(boxes,(dim,tag)) &&
+            !haskey(Model._model_entity_dictionary(model,dim),tag)
+    end
+end
+
 # Bounds of the list elements and 3D texts, or of the models of a model view.
 # Gmsh gives an empty view the reversed largest numbers.
 function _view_extents(view,caller)
@@ -211,7 +220,7 @@ function _view_extents(view,caller)
     else
         _slot_capture_locked!()
         for slot in unique(context.model_slot for context in values(view.model_contexts))
-            isempty(model_entities(slot.model)) && continue
+            _view_model_is_empty(slot.model) && continue
             box=model_bounding_box(slot.model,-1,-1)
             extend!(box[1:3]);extend!(box[4:6])
         end

@@ -66,7 +66,7 @@ function _model_post_view_field(view,tag::Int;
     slot=context.model_slot
     slot===nothing && throw(ArgumentError("$caller: model view has no source model"))
     mesh=_native_view_writer_mesh(slot,caller)
-    cells=_native_view_text_cells(mesh;primary_only=false)
+    cells=_native_view_text_cells(mesh)
     identities=kind=="NodeData" ? Set(mesh.entity_data.external_node_tags) :
         Set(cell.uid for cell in cells)
     for uid in keys(table.rows)

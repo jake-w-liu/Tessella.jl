@@ -660,7 +660,7 @@ function _model_occ_restore_shells!(kernel,shells,caller)
             end
         end
         isempty(edge_tags) && isempty(point_tags) && continue
-        _model_occ_rekey_pcurves!(kernel,affected,edge_tags;tagmap0=point_tags,caller)
+        _model_occ_rekey_pcurves!(kernel,affected,edge_tags;tagmap0=point_tags)
     end
     filter!(pair->!haskey(kernel.shape_tags,first(pair)),kernel.former_tags)
     return nothing

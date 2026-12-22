@@ -135,7 +135,7 @@ end
         plain_options!()
         built=built_field();raw=built_field(;raw=true)
         @test built isa F.AbstractAnisoField
-        @test raw isa F.PostViewAnisoField
+        @test raw isa F.AbstractAnisoField
         metric=F.metric_at(built,0.5,0.5,0.0)
         @test metric isa F.Metric3
         # The background wrapper intersects with the isotropic model-lc cap;

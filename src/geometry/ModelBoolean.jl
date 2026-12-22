@@ -1213,15 +1213,20 @@ function _brep_pc_circ_on_plane(sg,c,n,x,r)
     return _b3dot(n,_b3cross(sg.X,sg.Y))>=0 ? pc : (neg2d=(pc,),)
 end
 
+# Start angle and direction (±1) in u of the circle with normal n and start
+# direction x about the axis of sg: u runs from X to Y, clockwise about the axis
+# in the left-handed frame of a mirrored surface. A circle running against u
+# goes down from its start, on the seam from 2π.
+function _brep_circle_u(sg,n,x)
+    sgn=_b3dot(n,_b3cross(sg.X,sg.Y))>=0 ? 1.0 : -1.0
+    u0=atan(_b3dot(x,sg.Y),_b3dot(x,sg.X));u0<0 && (u0+=_OCC_TWO_PI)
+    sgn<0 && u0==0 && (u0=_OCC_TWO_PI)
+    return u0,sgn
+end
+
 # circle at constant height on a cylinder/cone-like uv domain (u=angle,v=z).
 function _brep_pc_circ_on_cylinder(sg,center,n,x,r)
-    sgn=_b3dot(n,sg.axis)>=0 ? 1.0 : -1.0
-    ca=_b3dot(x,sg.X);cb=_b3dot(x,sg.Y)
-    u0=atan(cb,ca);u0<0 && (u0+=_OCC_TWO_PI)
-    # an anti-parallel circle runs against u from x's own angle: u=u0−t.
-    # (2π−u0 is that angle only when x lies on the seam — the lift kept
-    # for it there runs the trace down from 2π.)
-    sgn<0 && u0==0 && (u0=_OCC_TWO_PI)
+    u0,sgn=_brep_circle_u(sg,n,x)
     v=_b3dot(_b3(center,sg.center),sg.axis)
     if sg.occ===:cone
         # cone v is slant length along the generatrix, not axial height
@@ -1249,9 +1254,7 @@ function _brep_sphere_section_pcs(sg,c,n,x,y,r,caller)
     z=_b3dot(dc,sg.axis)
     rho=_b3norm(_b3(dc,_b3mul(sg.axis,z)))
     if abs(abs(axn)-1.0)<=_BREP_TOL && rho<=_BREP_TOL
-        sgn=axn>=0 ? 1.0 : -1.0
-        u0=_brep_surface_uv(sg,_b3add(c,_b3mul(x,r)))[1]
-        sgn<0 && (u0=_OCC_TWO_PI-u0)
+        u0,sgn=_brep_circle_u(sg,n,x)
         v=atan(z,r)
         return NamedTuple[(lin2d=((u0,v),(sgn,0.0)),)]
     end
@@ -8671,13 +8674,13 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
         push!(get!(Vector{Tuple{Int,Int}},coinc_by_face[j],fj),(i,fi))
     end
     kept=NamedTuple[]
-    for i in 1:N
-        S=solids[i];es=esplits[i]
+    extra_arcs=map(1:N) do i
+        S=solids[i]
         # imprint arcs settle only after every split does — the pieces are
         # indexed by the partner operands' own split tables; degenerate-
         # section arcs come first so covered imprints drop instead of
         # duplicating a carrier
-        extras=[begin
+        [begin
                     f=S.faces[fidx]
                     ea=NamedTuple[]
                     by_winner=Dict{Int,Vector{NamedTuple}}()
@@ -8698,6 +8701,16 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
                     end
                     arcs
                 end for fidx in eachindex(S.faces)]
+    end
+    # Fragments keep an operand whose every face, edge and vertex comes through
+    # whole (`_brep_uncut_faces`): `rebuilt` collects the others.
+    uncut=op===:fragments ?
+        _brep_uncut_faces(solids,esplits,secs_pf,extra_arcs,tol) : nothing
+    rebuilt=falses(N)
+    # (operand, carrier, point, rank) of walls another operand's face stands for
+    replaced=Tuple{Int,Int,Any,NTuple{3,Float64},Float64}[]
+    for i in 1:N
+        S=solids[i];es=esplits[i];extras=extra_arcs[i]
         for (fidx,f) in enumerate(S.faces)
             # an operand is geometrically modified when a face carries
             # interior imprint/section arcs or loses a region — a coincident
@@ -8732,10 +8745,12 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
                 # solids' boundary — point-in-solid cannot classify them; the
                 # partners join the membership labels by normal direction
                 same_p=Int[];opp_p=Int[]
+                whole_p=uncut!==nothing && uncut[i][fidx] ? i : N+1
                 for (oj,ofidx) in cofaces
                     of=solids[oj].faces[ofidx]
                     _brep_point_in_face(solids[oj].edges,of,P,tol) || continue
                     push!(_brep_coinc_sameside(f,of) ? same_p : opp_p,oj)
+                    uncut!==nothing && uncut[oj][ofidx] && (whole_p=min(whole_p,oj))
                 end
                 coincident=!isempty(same_p)||!isempty(opp_p)
                 lin=_brep_bit(i);lout=UInt64(0)
@@ -8755,23 +8770,14 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
                 keep_out=_brep_label_keep(op,lout,nobj)
                 uses=Tuple{UInt64,Int}[]
                 if coincident
-                    # the lowest-indexed coincident copy carries the wall —
+                    # the lowest-indexed coincident copy carries the wall,
+                    # an uncut face before a piece of a cut one —
                     # the same computation on that operand's own face emits
                     # the identical uses, so non-owners emit nothing
-                    owner=minimum(vcat(i,same_p,opp_p))
+                    owner=whole_p<=N ? whole_p : minimum(vcat(i,same_p,opp_p))
                     if owner!=i
-                        touched[i]=true
-                        # the owner's piece of this wall stands in for
-                        # operand i's face here when i's image is ordered
-                        for (fo,ks) in enumerate(kept)
-                            get(ks,:oi,0)==owner || continue
-                            _brep_faces_coincident(ks.sg,f.sg) || continue
-                            _brep_spec_has_point(ks,P,tol) || continue
-                            also=vcat(get(ks,:also,Tuple{Int,Float64}[]),
-                                      [(i,length(kept)+0.5)])
-                            kept[fo]=merge(ks,(also=also,))
-                            break
-                        end
+                        touched[i]=rebuilt[i]=true
+                        push!(replaced,(i,owner,f.sg,P,length(kept)+0.5))
                         continue
                     end
                     if !isempty(opp_p) &&
@@ -8797,7 +8803,7 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
                     end
                     empty!(uses)
                 end
-                isempty(uses) && (touched[i]=true;continue)
+                isempty(uses) && (touched[i]=rebuilt[i]=true;continue)
                 # a face bounding a cell that another operand occupies is a
                 # foreign wall inside that operand's solid — e.g. a tool fully
                 # contained in the object bounds a cavity of the object's
@@ -8807,7 +8813,7 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
                 for (mask,_) in uses, k in 1:N
                     (k==i || (mask&_brep_bit(k))==0) && continue
                     (k in same_p || k in opp_p) && continue
-                    touched[k]=true
+                    touched[k]=rebuilt[k]=true
                 end
                 wires=[ [ (key=arcs[k].key,fwd=fwd,pc=arcs[k].pc,
                            t0=arcs[k].t0,t1=arcs[k].t1,crv=arcs[k].crv,
@@ -8823,6 +8829,14 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
                 push!(kept,spec)
             end
         end
+    end
+    # the owner's piece of a wall stands in for operand i's face there when
+    # i's image is ordered
+    for (i,owner,sg,P,rank) in replaced
+        fo=findfirst(ks->get(ks,:oi,0)==owner && _brep_faces_coincident(ks.sg,sg) &&
+                         _brep_spec_has_point(ks,P,tol),kept)
+        fo===nothing || (kept[fo]=merge(kept[fo],
+            (also=vcat(get(kept[fo],:also,Tuple{Int,Float64}[]),[(i,rank)]),)))
     end
     # fuse glues same-domain pieces on one carrier into single faces;
     # fragments/difference keep their imprint splits. Common glues only
@@ -8840,13 +8854,20 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
         for (k,s) in enumerate(kept)
             all(ar->ar.key in before[k],(ar for w in s.wires for ar in w)) &&
                 continue
-            touched[s.oi]=true
+            touched[s.oi]=rebuilt[s.oi]=true
             for w in s.wires, ar in w
                 ar.key in before[k] && continue
                 for (k2,s2) in enumerate(kept)
-                    ar.key in before[k2] && (touched[s2.oi]=true)
+                    ar.key in before[k2] && (touched[s2.oi]=rebuilt[s2.oi]=true)
                 end
             end
+        end
+        # Contact alone modifies no solid (Gmsh 4.15.2: a rod standing on a
+        # box, or filling a hole of it, keeps its Volume, Surface, Curve and
+        # Point tags; the box is rebuilt around the rod's face).
+        for i in 1:N
+            rebuilt[i] || !all(uncut[i]) || any(key->key[1]==i,keys(contacts)) ||
+                (touched[i]=false)
         end
     end
     op===:union && (kept=_brep_unify_union(kept,tol,caller))
@@ -9478,6 +9499,33 @@ function _brep_regions_sheet_order(S,f,regions,arcs,cycles,
         add(ri)
     end
     return regions[order]
+end
+
+# The faces of each operand that no other one cuts: nothing is drawn on them, no
+# edge of theirs is split, and no vertex coincides with another operand's (two
+# coinciding vertices make a new one, and with it new edges and faces). Such a
+# face stands for all that coincide with it (BOPAlgo_Builder prefers the original
+# face over a piece of a split one).
+function _brep_uncut_faces(solids,esplits,secs_pf,extras,tol)
+    return map(eachindex(solids)) do i
+        S=solids[i]
+        whole=map(enumerate(S.edges)) do (eidx,e)
+            ends=(_brep_vertex_eval(e.curve,e.t0),_brep_vertex_eval(e.curve,e.t1))
+            lo,hi=minmax(e.t0,e.t1)
+            for t in get(esplits[i],eidx,())
+                lo<t<hi || continue
+                q=_brep_vertex_eval(e.curve,t)
+                all(p->_b3dist(q,p)>_OCC_CONFUSION,ends) && return false
+            end
+            return !any(eachindex(solids)) do j
+                j!=i && any(enumerate(solids[j].pts)) do (b,q)
+                    any(p->_b3dist(p,q)<=tol,ends) && !(solids[j].ptags[b] in S.ptags)
+                end
+            end
+        end
+        [isempty(extras[i][k]) && isempty(secs_pf[i][k]) &&
+             all(use->whole[use[1]],Iterators.flatten(f.wires)) for (k,f) in enumerate(S.faces)]
+    end
 end
 
 # Operands whose distinct vertices coincide (two boxes touching at a corner)
@@ -10279,6 +10327,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
     for (fi,spec) in enumerate(kept)
         emit[fi] || continue
         for wire in spec.wires, ar in wire
+            haskey(reuse_ctag,ar.key) && continue
             ei=get!(emap,ar.key) do
                 push!(res_edges,(curve=ar.crv,t0=ar.vt0,t1=ar.vt1))
                 length(res_edges)
@@ -10325,8 +10374,15 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
     points=Int[];curves=Int[];loops=Int[];surfaces=Int[];shells=Int[]
     pieces_out=Vector{NamedTuple}(undef,length(pieces))
     try
+        # a new curve that ends at a vertex of a preserved operand ends in its Point
+        kept_points=sort!(unique!(Int[p for c in values(reuse_ctag) for p in m.curves[c]]))
         ptag=Vector{Int}(undef,length(res_verts))
         for (i,p) in enumerate(res_verts)
+            own=findfirst(q->_b3dist(m.points[q],p)<tol3,kept_points)
+            if own!==nothing
+                ptag[i]=kept_points[own]
+                continue
+            end
             ptag[i]=_add_occ_point!(m,p)
             push!(points,ptag[i])
         end

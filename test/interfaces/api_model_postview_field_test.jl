@@ -84,7 +84,7 @@ end
         metric=[16.,0.,0.,0.,4.,0.,0.,0.,1.]
         A.view.add_model_data(tensor,0,"data","ElementNodeData",[1301],[repeat(metric,4)],0.,9)
         field=background(tensor)
-        @test field isa F.PostViewAnisoField
+        @test field isa F.AbstractAnisoField
         actual=F.metric_at(field,p...)
         @test [actual.m11,actual.m22,actual.m33]≈[16.,4.,1.]
         @test (actual.m12,actual.m13,actual.m23)==(0.,0.,0.)
