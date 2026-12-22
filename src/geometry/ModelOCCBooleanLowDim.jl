@@ -1800,7 +1800,7 @@ function _ld_natural_face!(pub::_ModelOCCBooleanPub,f::Int,caller)
         for (ct,pc) in g.pcurves
             _model_occ_boolean_edge!(pub,ct,caller)
             pcs[pub.ktags[(1,ct)]]=_model_occ_boolean_shift_pc(pub,ct,
-                _model_occ_boolean_pc_entry(pc))
+                _brep_pc_slot(pc))
         end
         g=merge(g,(pcurves=pcs,))
     end

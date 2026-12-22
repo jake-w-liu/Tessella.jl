@@ -47,7 +47,14 @@ mutable struct _GmshBDS
     maxpoint::Int
     # `_periodicCounterpart`: the other BDS point of the same seam node, or 0.
     counterpart::Vector{Int32}
+    # `degenerated`: a point that is a whole side of the parameter plane, along
+    # u (1) or v (2): the pole of a sphere or the apex of a cone. 0 otherwise.
+    degenerated::Vector{Int8}
 end
+_GmshBDS()=_GmshBDS(Float64[],Float64[],Float64[],Float64[],Float64[],Float64[],
+    Float64[],Int[],Int8[],Int[],Vector{Int32}[],falses(0),Int32[],Int32[],
+    Vector{Int32}[],falses(0),Int8[],NTuple{3,Int32}[],falses(0),falses(0),
+    Int32[],Int32[],Dict{Int,Int32}(),typemin(Int),Int32[],Int8[])
 
 struct _GmshBDSResult
     faces::Vector{NTuple{3,Int32}}
@@ -56,9 +63,10 @@ end
 
 function _gmsh_bds_add_point!(m::_GmshBDS,id::Int,u,v,X,Y,Z;deg=Int8(-1),tag=0)
     push!(m.u,u);push!(m.v,v);push!(m.X,X);push!(m.Y,Y);push!(m.Z,Z)
-    push!(m.lc,0.0);push!(m.lcbgm,0.0);push!(m.id,id)
+    push!(m.lc,_GMSH_BDS_MAX_LC);push!(m.lcbgm,_GMSH_BDS_MAX_LC);push!(m.id,id)
     push!(m.pdeg,Int8(deg));push!(m.ptag,tag);push!(m.pedges,Int32[])
     push!(m.pdeleted,false);push!(m.counterpart,Int32(0))
+    push!(m.degenerated,Int8(0))
     p=Int32(length(m.u));m.by_id[id]=p
     m.maxpoint=max(m.maxpoint,id)
     return p
@@ -175,8 +183,16 @@ end
 _gmsh_bds_cleanup!(m::_GmshBDS)=(_gmsh_bds_partition!(m.triangles,m.face_deleted);
     _gmsh_bds_partition!(m.edges,m.edge_deleted);nothing)
 
-# `surface_triangle_param` without degenerated points.
+# `surface_triangle_param`: a triangle with a degenerated corner is the
+# quadrangle between its opposite side and that corner's side of the plane.
 @inline function _gmsh_bds_area(m::_GmshBDS,a::Int32,b::Int32,c::Int32)
+    da=m.degenerated[a];db=m.degenerated[b];dc=m.degenerated[c]
+    if da!=0 || db!=0 || dc!=0
+        (da!=0)+(db!=0)+(dc!=0)>1 && return 0.0
+        p,q,r=da!=0 ? (a,b,c) : db!=0 ? (b,a,c) : (c,a,b)
+        x,y=m.degenerated[p]==1 ? (m.u,m.v) : (m.v,m.u)
+        return 0.5*(2*abs(0.5*(y[r]+y[q])-y[p])*abs(x[r]-x[q]))
+    end
     x1=m.u[a]-m.u[b];y1=m.v[a]-m.v[b]
     x2=m.u[a]-m.u[c];y2=m.v[a]-m.v[c]
     return 0.5*(x1*y2-y1*x2)
@@ -250,7 +266,9 @@ function _gmsh_bds_swap!(m::_GmshBDS,e::Int32,quality::Bool;recover::Bool=false)
             d==2 && n<=4 && return false
             0<=d<2 && n<=3 && return false
         end
-        # BDS_SwapEdgeTestQuality: the new edge may not join two seam points.
+        # BDS_SwapEdgeTestQuality: the new edge may not join two seam points
+        # or two degenerated ones.
+        (m.degenerated[op0]!=0 && m.degenerated[op1]!=0) && return false
         (m.counterpart[op0]!=0 && m.counterpart[op1]!=0) && return false
         s1=abs(_gmsh_bds_area(m,p1,p2,op0));s2=abs(_gmsh_bds_area(m,p1,p2,op1))
         s3=abs(_gmsh_bds_area(m,p1,op0,op1));s4=abs(_gmsh_bds_area(m,p2,op0,op1))
@@ -299,10 +317,7 @@ entity of each non-box vertex.
 function _gmsh_bds_build(p,ids::AbstractVector{<:Integer},
                          interior_faces::AbstractVector{Bool},constrained;
                          lift=nothing,owners=nothing)
-    m=_GmshBDS(Float64[],Float64[],Float64[],Float64[],Float64[],Float64[],
-        Float64[],Int[],Int8[],Int[],Vector{Int32}[],falses(0),Int32[],Int32[],
-        Vector{Int32}[],falses(0),Int8[],NTuple{3,Int32}[],falses(0),falses(0),
-        Int32[],Int32[],Dict{Int,Int32}(),typemin(Int),Int32[])
+    m=_GmshBDS()
     for v in eachindex(p.x)
         X,Y,Z=lift===nothing || ids[v]<0 ? (0.0,0.0,0.0) : lift(p.x[v],p.y[v])
         owner=owners===nothing || ids[v]<0 ? (2,0) : owners[v]
@@ -399,15 +414,26 @@ end
 
 # ── MeshAdapt: refineMeshBDS ────────────────────────────────────────────────
 
-# The face `refineMeshBDS` works on: `lift(u,v)`, `bgm(u,v,x,y,z)` (BGM_MeshSize),
-# whether it is a plane (edge lengths are chords) and `extend` (Mesh.
-# MeshSizeExtendFromBoundary).
-struct _GmshMeshAdaptFace{L,B}
+# The face `refineMeshBDS` works on: `lift(u,v)`, `bgm(u,v,x,y,z)`
+# (BGM_MeshSize), its `closestPoint` as `project(x,guess)` (a
+# `_GmshKernelProjection` where Gmsh samples the ring instead), whether it is a
+# plane (edge lengths are chords) or discrete, Mesh.MeshSizeExtendFromBoundary,
+# whether Mesh.MeshSizeFromCurvature is on, and Mesh.MeshSizeFromPoints. A face
+# with a period or a seam also has its sampled boundary `domain` (segment ends)
+# and a point `far` outside it.
+Base.@kwdef struct _GmshMeshAdaptFace{L,B,P}
     lift::L
     bgm::B
-    plane::Bool
+    project::P
+    plane::Bool=false
+    discrete::Bool=false
     extend::Bool
+    curvature::Bool=false
+    from_points::Bool=true
+    domain::Vector{NTuple{2,Float64}}=NTuple{2,Float64}[]
+    far::NTuple{2,Float64}=(0.0,0.0)
 end
+struct _GmshKernelProjection end
 
 @inline _gmsh_bds_point_lc(m::_GmshBDS,face,p::Int32)=
     face.extend ? min(m.lc[p],m.lcbgm[p]) : m.lcbgm[p]
@@ -434,6 +460,10 @@ function _gmsh_bds_edge_size(m::_GmshBDS,face,a::Int32,b::Int32)
     U=0.5*m.u[a]+(1-0.5)*m.u[b];V=0.5*m.v[a]+(1-0.5)*m.v[b]
     g=face.lift(U,V)
     l=min(l,face.bgm(U,V,g[1],g[2],g[3]))
+    if face.curvature
+        least=1.2*min(l1,l2,l)
+        l=(min(least,l1)+min(least,l2)+min(least,l))/3.0
+    end
     return _gmsh_bds_linear_length(m,face,a,b)/l
 end
 
@@ -449,12 +479,20 @@ function _gmsh_bds_edges_sort!(list::Vector{Tuple{Float64,Int32}},m::_GmshBDS)
     return list
 end
 
-function _gmsh_bds_split_edge!(m::_GmshBDS,e::Int32,mid::Int32)
+# `split_edge`; `check` refuses a split that changes the area of the two
+# triangles in the parameter plane by more than a tenth.
+function _gmsh_bds_split_edge!(m::_GmshBDS,e::Int32,mid::Int32;check::Bool=false)
     p1=m.edge_p1[e];p2=m.edge_p2[e]
     faces=m.edge_faces[e]
     length(faces)==2 || return false
     f0=faces[1];f1=faces[2]
     op0=_gmsh_bds_opposite(m,f0,p1,p2);op1=_gmsh_bds_opposite(m,f1,p1,p2)
+    if check
+        before=abs(_gmsh_bds_area(m,p2,p1,op0))+abs(_gmsh_bds_area(m,p2,p1,op1))
+        after=abs(_gmsh_bds_area(m,mid,p1,op1))+abs(_gmsh_bds_area(m,mid,op1,p2))+
+            abs(_gmsh_bds_area(m,mid,p2,op0))+abs(_gmsh_bds_area(m,mid,op0,p1))
+        (after>1.1*before || after<0.9*before) && return false
+    end
     pts1=_gmsh_bds_nodes(m,f0)
     orientation=0
     for i in 1:3
@@ -492,14 +530,18 @@ function _gmsh_bds_split_edge!(m::_GmshBDS,e::Int32,mid::Int32)
     return true
 end
 
-# `middlePoint` of a curved (discrete) face: the parameter midpoint, bisected
-# toward the farther end while the two halves differ by more than 1.2 in
-# length; `nothing` after five halvings, and the edge is not split.
+# Where `splitEdgePass` cuts an edge: the parameter midpoint, on the line
+# through the other end when one end is degenerated. On a discrete face
+# (`middlePoint`) it is bisected toward the farther end while the two halves
+# differ by more than 1.2 in length; `nothing` after five halvings, and the
+# edge is not split.
 function _gmsh_bds_middle_point(m::_GmshBDS,face,a::Int32,b::Int32)
     u1=m.u[a];v1=m.v[a];u2=m.u[b];v2=m.v[b]
+    m.degenerated[a]==1 && (u1=u2);m.degenerated[b]==1 && (u2=u1)
+    m.degenerated[a]==2 && (v1=v2);m.degenerated[b]==2 && (v2=v1)
     for _ in 0:5
         U=0.5*(u1+u2);V=0.5*(v1+v2)
-        face.plane && return (U,V)
+        face.discrete || return (U,V)
         _gmsh_surface_point_succeeded(face.lift,U,V) || continue
         g=face.lift(U,V)
         l1=sqrt((g[1]-m.X[a])*(g[1]-m.X[a])+(g[2]-m.Y[a])*(g[2]-m.Y[a])+(g[3]-m.Z[a])*(g[3]-m.Z[a]))
@@ -515,8 +557,27 @@ function _gmsh_bds_middle_point(m::_GmshBDS,face,a::Int32,b::Int32)
     return nothing
 end
 
+# The pairs of edges from an interior point to both copies of a seam point:
+# folding the copies would leave the point with one doubled edge.
+function _gmsh_bds_seam_pairs!(list,m::_GmshBDS)
+    for p in eachindex(m.id)
+        (m.pdeleted[p] || m.counterpart[p]!=0 || m.pdeg[p]!=2) && continue
+        for (i,e1) in enumerate(m.pedges[p])
+            p1=_gmsh_bds_other(m,e1,Int32(p))
+            (m.degenerated[p1]!=0 || m.counterpart[p1]==0) && continue
+            for j in 1:i-1
+                e2=m.pedges[p][j];p2=_gmsh_bds_other(m,e2,Int32(p))
+                m.degenerated[p2]==0 && m.counterpart[p1]==p2 || continue
+                push!(list,(-10.0,e1),(-10.0,e2))
+            end
+        end
+    end
+    return list
+end
+
 function _gmsh_bds_split_pass!(m::_GmshBDS,face,MAXE)
     list=Tuple{Float64,Int32}[]
+    isempty(face.domain) || _gmsh_bds_seam_pairs!(list,m)
     for e in m.edges
         (!m.edge_deleted[e] && length(m.edge_faces[e])==2 && m.edge_deg[e]==2) || continue
         lone=_gmsh_bds_edge_size(m,face,m.edge_p1[e],m.edge_p2[e])
@@ -530,6 +591,8 @@ function _gmsh_bds_split_pass!(m::_GmshBDS,face,MAXE)
         middle=_gmsh_bds_middle_point(m,face,a,b)
         middle===nothing && continue
         U,V=middle
+        isempty(face.domain) ||
+            _gmsh_point_inside_parametric_domain(face.domain,(U,V),face.far) || continue
         _gmsh_surface_point_succeeded(face.lift,U,V) || continue
         g=face.lift(U,V)
         mid=_gmsh_bds_add_point!(m,m.maxpoint+1,U,V,g[1],g[2],g[3])
@@ -586,20 +649,29 @@ function _gmsh_bds_collapse_max_size(m::_GmshBDS,face,e::Int32,p::Int32)
     return largest
 end
 
-function _gmsh_bds_collapse!(m::_GmshBDS,e::Int32,p::Int32)
-    length(m.edge_faces[e])==2 || return false
-    (m.pdeg[p]==0 || m.pdeg[p]==1) && return false
-    m.edge_deg[e]==2 && (m.pdeg[p]!=2 || m.ptag[p]!=1) && return false
-    f0,f1=m.edge_faces[e]
+# `collapse_edge_parametric`: `e` closes onto its end other than `p`; `force`
+# leaves out every test (`modifyInitialMeshToRemoveDegeneracies`).
+function _gmsh_bds_collapse!(m::_GmshBDS,e::Int32,p::Int32;force::Bool=false)
     a=m.edge_p1[e];b=m.edge_p2[e]
-    o0=_gmsh_bds_opposite(m,f0,a,b);o1=_gmsh_bds_opposite(m,f1,a,b)
-    for edge in m.pedges[o0]
-        _gmsh_bds_other(m,edge,o0)==o1 && return false
-    end
-    for q in (o0,o1)
-        d=m.pdeg[q];n=length(m.pedges[q])
-        d==2 && n<=4 && return false
-        0<=d<2 && n<=3 && return false
+    if !force
+        length(m.edge_faces[e])==2 || return false
+        (m.pdeg[p]==0 || m.pdeg[p]==1) && return false
+        m.edge_deg[e]==2 && (m.pdeg[p]!=2 || m.ptag[p]!=1) && return false
+        for e1 in m.pedges[a]
+            twin=m.counterpart[_gmsh_bds_other(m,e1,a)]
+            twin==0 && continue
+            any(e2->_gmsh_bds_other(m,e2,b)==twin,m.pedges[b]) && return false
+        end
+        f0,f1=m.edge_faces[e]
+        o0=_gmsh_bds_opposite(m,f0,a,b);o1=_gmsh_bds_opposite(m,f1,a,b)
+        for edge in m.pedges[o0]
+            _gmsh_bds_other(m,edge,o0)==o1 && return false
+        end
+        for q in (o0,o1)
+            d=m.pdeg[q];n=length(m.pedges[q])
+            d==2 && n<=4 && return false
+            0<=d<2 && n<=3 && return false
+        end
     end
     faces=_gmsh_bds_point_faces(m,p)
     o=_gmsh_bds_other(m,e,p)
@@ -612,11 +684,11 @@ function _gmsh_bds_collapse!(m::_GmshBDS,e::Int32,p::Int32)
         e in m.face_edges[f] && continue
         moved=map(q->q==p ? o : q,pts)
         snew=abs(_gmsh_bds_area(m,moved...))
-        snew<0.02*sold && return false
+        !force && snew<0.02*sold && return false
         area_new+=snew
         push!(kept,moved);push!(kept_g,m.face_g[f])
     end
-    abs(area_old-area_new)>1e-12*(area_old+area_new) && return false
+    !force && abs(area_old-area_new)>1e-12*(area_old+area_new) && return false
     for f in faces
         _gmsh_bds_del_face!(m,f)
     end
@@ -717,21 +789,39 @@ function _gmsh_bds_tutte(m::_GmshBDS,p::Int32,ring)
 end
 
 function _gmsh_bds_cavity_valid(m::_GmshBDS,p::Int32,ring)
-    here=(m.u[p],m.v[p])
-    sign=orient2(here,(m.u[ring[1]],m.v[ring[1]]),(m.u[ring[2]],m.v[ring[2]]))
-    n=length(ring)
+    here=(m.u[p],m.v[p]);n=length(ring)
+    # A degenerated ring point stands at the other point's u or v.
+    at(q,r)=(m.u[m.degenerated[q]==1 ? r : q],m.v[m.degenerated[q]==2 ? r : q])
+    side(i)=(q=ring[i];r=ring[mod1(i+1,n)];orient2(here,at(q,r),at(r,q)))
+    sign=side(1)
     for i in 2:n
-        q0=ring[i];q1=ring[mod1(i+1,n)]
-        s=orient2(here,(m.u[q0],m.v[q0]),(m.u[q1],m.v[q1]))
-        sign*s<=0 && return false
+        sign*side(i)<=0 && return false
     end
     return true
 end
 
 function _gmsh_bds_kernel(m::_GmshBDS,p::Int32,ring)
     pp=(m.u[p],m.v[p]);ll=m.lc[p]
-    kernel=NTuple{2,Float64}[(m.u[q],m.v[q]) for q in ring]
-    sizes=Float64[m.lc[q] for q in ring]
+    kernel=NTuple{2,Float64}[];sizes=Float64[]
+    # A degenerated ring point is the side between its two neighbours' lines.
+    for (i,q) in enumerate(ring)
+        r=ring[mod1(i+1,length(ring))]
+        dq=m.degenerated[q];dr=m.degenerated[r]
+        here=(m.u[q],m.v[q])
+        if dq==1
+            push!(kernel,(pp[1],here[2]),(m.u[r],here[2]))
+        elseif dq==2
+            push!(kernel,(here[1],pp[2]),(here[1],m.v[r]))
+        elseif dr==1
+            push!(kernel,here,(here[1],m.v[r]))
+        elseif dr==2
+            push!(kernel,here,(m.u[r],here[2]))
+        else
+            push!(kernel,here);push!(sizes,m.lc[q])
+            continue
+        end
+        push!(sizes,m.lc[q],m.lc[q])
+    end
     n=length(kernel)
     for i in 1:n
         now=kernel[i];lc_now=sizes[i]
@@ -750,10 +840,10 @@ function _gmsh_bds_kernel(m::_GmshBDS,p::Int32,ring)
     return kernel,sizes
 end
 
-# `smooth_point_centroid` with `minimizeTutteEnergyParam` and, on a plane,
-# `minimizeTutteEnergyProj` through the plane's projection.
-function _gmsh_bds_smooth!(m::_GmshBDS,face,p::Int32,threshold,project)
-    m.pdeg[p]<=1 && return false
+# `smooth_point_centroid`: `minimizeTutteEnergyParam`, then
+# `minimizeTutteEnergyProj` through the face's projection.
+function _gmsh_bds_smooth!(m::_GmshBDS,face,p::Int32,threshold)
+    (m.degenerated[p]!=0 || m.pdeg[p]<=1) && return false
     m.ptag[p]<0 && return true
     faces=_gmsh_bds_point_faces(m,p)
     ring=_gmsh_bds_ring(m,p,faces)
@@ -795,15 +885,31 @@ function _gmsh_bds_smooth!(m::_GmshBDS,face,p::Int32,threshold,project)
         m.X[p]=oldX;m.Y[p]=oldY;m.Z[p]=oldZ
     end
     param && return true
-    project===nothing && return false
     # minimizeTutteEnergyProj, from wherever the Param step left the point.
-    _gmsh_bds_project!(m,p,ring,E_unmoved,project) || return false
+    _gmsh_bds_project!(m,face,p,ring,kernel,E_unmoved) || return false
     E_unmoved,_=_gmsh_bds_tutte(m,p,ring)
-    _gmsh_bds_project!(m,p,ring,E_unmoved,project)
+    _gmsh_bds_project!(m,face,p,ring,kernel,E_unmoved)
     return true
 end
 
-function _gmsh_bds_project!(m::_GmshBDS,p::Int32,ring,E_unmoved,project)
+# `closestPoint`, or for a face Gmsh samples (`_closestPoint`) the nearest
+# image of the lattice points around `p` in its kernel.
+_gmsh_bds_closest(project,m,face,p,kernel,x)=
+    project(x,(sum(first,kernel)/length(kernel),sum(last,kernel)/length(kernel)))
+function _gmsh_bds_closest(::_GmshKernelProjection,m,face,p,kernel,x)
+    here=(m.u[p],m.v[p]);best=here;least=1e22
+    n=length(kernel);N=5
+    for i in 1:n, j in 1:N-1, k in 1:N-j-1
+        xi=j/(2*N);eta=k/(2*N)
+        q=here.*(1-xi-eta).+kernel[i].*xi.+kernel[mod1(i+1,n)].*eta
+        g=face.lift(q[1],q[2])
+        d=(x[1]-g[1])*(x[1]-g[1])+(x[2]-g[2])*(x[2]-g[2])+(x[3]-g[3])*(x[3]-g[3])
+        d<least && (best=q;least=d)
+    end
+    return (best...,face.lift(best[1],best[2])...)
+end
+
+function _gmsh_bds_project!(m::_GmshBDS,face,p::Int32,ring,kernel,E_unmoved)
     oldX=m.X[p];oldY=m.Y[p];oldZ=m.Z[p];oldU=m.u[p];oldV=m.v[p]
     x=(0.0,0.0,0.0);total=0.0
     n=length(ring)
@@ -821,7 +927,7 @@ function _gmsh_bds_project!(m::_GmshBDS,p::Int32,ring,E_unmoved,project)
     x=(x[1]/total,x[2]/total,x[3]/total)
     # A plane's projection gives (u,v) alone, `x` being on it; a curved face's
     # `closestPoint` gives (u,v) and the point.
-    place=project(x)
+    place=_gmsh_bds_closest(face.project,m,face,p,kernel,x)
     m.u[p]=place[1];m.v[p]=place[2]
     if _gmsh_bds_cavity_valid(m,p,ring)
         length(place)==5 && (x=(place[3],place[4],place[5]))
@@ -833,15 +939,15 @@ function _gmsh_bds_project!(m::_GmshBDS,p::Int32,ring,E_unmoved,project)
     return false
 end
 
-function _gmsh_bds_smooth_pass!(m::_GmshBDS,face,project)
+function _gmsh_bds_smooth_pass!(m::_GmshBDS,face)
     for p in sort!(Int32[q for q in eachindex(m.id) if !m.pdeleted[q]];by=q->m.id[q])
-        _gmsh_bds_smooth!(m,face,p,0.5,project)
+        _gmsh_bds_smooth!(m,face,p,0.5)
     end
     return nothing
 end
 
 # `computeNodalSizes`: a model point's size is its longest model edge.
-function _gmsh_bds_nodal_sizes!(m::_GmshBDS)
+function _gmsh_bds_nodal_sizes!(m::_GmshBDS,face)
     for p in eachindex(m.id)
         m.pdeleted[p] && continue
         L=0.0;ne=0
@@ -854,30 +960,74 @@ function _gmsh_bds_nodal_sizes!(m::_GmshBDS)
         end
         if m.pdeg[p]>=0 && m.ptag[p]>0
             ne==0 && (L=_GMSH_BDS_MAX_LC)
-            m.lc[p]=L;m.lcbgm[p]=L
+            face.from_points && (m.lc[p]=L)
+            m.lcbgm[p]=L
         end
     end
     return nothing
 end
 
-function _gmsh_bds_refine!(m::_GmshBDS,face,NIT::Int,nodal::Bool,project)
+# `modifyInitialMeshToRemoveDegeneracies`: a boundary edge whose ends are one
+# model node (`node` of each point) is a side of the parameter plane that the
+# surface contracts to a point. It is closed onto its second end, which then
+# stands for the whole side.
+function _gmsh_bds_remove_degeneracies!(m::_GmshBDS,node::Vector{Int})
+    closing=Int32[e for e in m.edges if !m.edge_deleted[e] &&
+        length(m.edge_faces[e])==1 && node[m.edge_p1[e]]==node[m.edge_p2[e]]]
+    for e in closing
+        a=m.edge_p1[e];b=m.edge_p2[e]
+        side=abs(m.u[a]-m.u[b])<1e-12 ? Int8(2) : Int8(1)
+        m.degenerated[a]=side;m.degenerated[b]=side
+    end
+    for e in closing
+        _gmsh_bds_collapse!(m,e,m.edge_p1[e];force=true)
+    end
+    # refineMeshBDS gives all of them the direction of the first.
+    marked=sort!(findall(!=(0),m.degenerated);by=p->m.id[p])
+    isempty(marked) || (m.degenerated[marked].=m.degenerated[marked[1]])
+    return m
+end
+
+# `splitAllEdgesConnectedToSingularity`.
+function _gmsh_bds_split_degenerated!(m::_GmshBDS,face)
+    list=Int32[e for e in m.edges if !m.edge_deleted[e] &&
+        (m.degenerated[m.edge_p1[e]]!=0) != (m.degenerated[m.edge_p2[e]]!=0)]
+    for e in list
+        (m.edge_deleted[e] || length(m.edge_faces[e])!=2) && continue
+        a=m.edge_p1[e];b=m.edge_p2[e]
+        U=0.5*(m.u[a]+m.u[b]);V=0.5*(m.v[a]+m.v[b])
+        g=face.lift(U,V)
+        mid=_gmsh_bds_add_point!(m,m.maxpoint+1,U,V,g[1],g[2],g[3])
+        m.lc[mid]=0.5*(m.lc[a]+m.lc[b])
+        if !_gmsh_bds_split_edge!(m,e,mid;check=true)
+            m.pdeleted[mid]=true;delete!(m.by_id,m.id[mid])
+            return m
+        end
+    end
+    return m
+end
+
+function _gmsh_bds_refine!(m::_GmshBDS,face,NIT::Int,nodal::Bool)
     MAXNP=m.maxpoint
-    nodal && _gmsh_bds_nodal_sizes!(m)
+    if nodal
+        _gmsh_bds_nodal_sizes!(m,face)
+        _gmsh_bds_split_degenerated!(m,face)
+    end
     MINE=0.7;MAXE=1.4
     IT=0
     while true
         nb_split=_gmsh_bds_split_pass!(m,face,MAXE)
         IT==0 && (nb_split+=_gmsh_bds_split_pass!(m,face,MAXE))
-        _gmsh_bds_smooth_pass!(m,face,project)
+        _gmsh_bds_smooth_pass!(m,face)
         _gmsh_bds_swap_pass!(m,face)
-        _gmsh_bds_smooth_pass!(m,face,project)
+        _gmsh_bds_smooth_pass!(m,face)
         nb_collapse=_gmsh_bds_collapse_pass!(m,face,MINE,MAXNP)
-        _gmsh_bds_smooth_pass!(m,face,project)
+        _gmsh_bds_smooth_pass!(m,face)
         _gmsh_bds_swap_pass!(m,face)
-        _gmsh_bds_smooth_pass!(m,face,project)
+        _gmsh_bds_smooth_pass!(m,face)
         if IT==abs(NIT)
             nb_collapse+=_gmsh_bds_collapse_pass!(m,face,0.45,MAXNP)
-            _gmsh_bds_smooth_pass!(m,face,project)
+            _gmsh_bds_smooth_pass!(m,face)
         end
         _gmsh_bds_cleanup!(m)
         minL=1e22;maxL=0.0

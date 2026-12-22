@@ -84,10 +84,7 @@ function _gmsh_periodic_initial_bds(u::Vector{Float64},v::Vector{Float64},
         loops::Vector{Vector{Int32}},counterpart::Vector{Int32},
         doc_h::Vector{Float64},doc_v::Vector{Float64},doc_data::Vector{Int},
         box::NTuple{4,NTuple{2,Float64}})
-    m=_GmshBDS(Float64[],Float64[],Float64[],Float64[],Float64[],Float64[],
-        Float64[],Int[],Int8[],Int[],Vector{Int32}[],falses(0),Int32[],Int32[],
-        Vector{Int32}[],falses(0),Int8[],NTuple{3,Int32}[],falses(0),falses(0),
-        Int32[],Int32[],Dict{Int,Int32}(),typemin(Int),Int32[])
+    m=_GmshBDS()
     n=length(u)
     for p in 1:n
         _gmsh_bds_add_point!(m,ids[p],u[p],v[p],0.0,0.0,0.0;deg=deg[p],tag=tag[p])

@@ -5989,7 +5989,7 @@ function _geo_occ_pipe_face!(m::GeoModel,tag::Int,kernel,caller)
     # `BooleanUnion` threw a MethodError).
     if hasproperty(g,:pcurves)
         g=merge(g,(pcurves=Dict{Int,NamedTuple}(
-            c=>Model._model_occ_boolean_pc_entry(entry)
+            c=>Model._brep_pc_slot(entry)
             for (c,entry) in g.pcurves),))
     end
     fid=only(Model._model_occ_reserve_shapes(kernel,1,caller))

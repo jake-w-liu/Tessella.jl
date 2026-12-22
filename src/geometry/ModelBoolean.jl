@@ -11626,14 +11626,12 @@ function _brep_shell_bounds(S::NamedTuple)
     return (lo[1],lo[2],lo[3],hi[1],hi[2],hi[3])
 end
 
-# `CurveOnSurface` slots of an emitted face: `fwd` holds the edge's pcurve
-# and is always present, `rev` only for a seam used both ways. The emitters
-# fill a slot per use, so an edge used only reversed (a sphere's pole edge
-# on the piece below it) moves its pcurve to `fwd` — the kernel publication
-# does the same (`_model_occ_boolean_pc_entry`), and degenerate-edge
-# evaluation reads `fwd`.
-_brep_pc_slots(pcdict)=Dict{Int,NamedTuple}(
-    c=>(e.fwd===nothing ? (fwd=e.rev,rev=nothing) : e) for (c,e) in pcdict)
+# `CurveOnSurface` slots of a face record: `fwd` holds the edge's pcurve and
+# is always present, `rev` only for a seam used both ways. The builders fill a
+# slot per use, so an edge used only reversed (the first side of an extruded
+# arc, a sphere's pole edge on the piece below it) moves its pcurve to `fwd`.
+_brep_pc_slot(e)=e.fwd===nothing ? (fwd=e.rev,rev=nothing) : e
+_brep_pc_slots(pcdict)=Dict{Int,NamedTuple}(c=>_brep_pc_slot(e) for (c,e) in pcdict)
 
 # The surface record of a rebuilt face. A piece of a patch that covered its
 # whole knot domain (an untrimmed STEP face) is bounded by a section or an

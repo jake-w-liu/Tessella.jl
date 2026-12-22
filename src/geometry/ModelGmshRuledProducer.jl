@@ -197,7 +197,7 @@ end
 # (algorithm 3), without the recombination and periodic paths the plane
 # producer has and this one has not been given.
 function _gmsh_native_ruled_admitted(m::GeoModel,tag::Int,algorithm)
-    algorithm in (3,5,6) || return false
+    algorithm in (1,3,5,6) || return false
     _model_surface_recombined(m,tag) && return false
     any(pair->first(pair)[1]==2 && (first(pair)[2]==tag ||
         abs(Int(last(pair).master_entity))==tag),m.periodic) && return false
@@ -286,14 +286,19 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
         _occ_chart_validate_embeds(m,chart,source,embedded_points,embedded_curves,
             Float64(options.ctx_lc),caller)
     end
-    T,inside,initial=_gmsh_native_ruled_initial(source,tag,ground)
+    adapt=algorithm==1 && length(source.tags)!=3
+    if adapt
+        _gmsh_native_surface_split_constraints!(source)
+    else
+        T,inside,initial=_gmsh_native_ruled_initial(source,tag,ground)
+    end
     curve_chains=_gmsh_native_surface_curve_chains(source)
     if quad_input!==nothing
         curve_chains=_gmsh_fullquad_restored_chains(m,source,curve_chains,quad_input,caller)
     end
     numbers=source.tags
     trace=nothing
-    if algorithm!=3 && length(source.tags)!=3
+    if algorithm in (5,6) && length(source.tags)!=3
         sizes=_gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded_points)
         background=_gmsh_chart_background(chart,m,tag,options,size_field,caller)
         background_sizes=copy(sizes)
@@ -319,28 +324,37 @@ function _gmsh_native_chart_surface(m::GeoModel,tag::Int,chart,options,input,
         inside=insertion.interior;numbers=insertion.vertex_numbers
         limit=insertion.vertex_high_water
     end
-    product=_gmsh_native_surface_export(T,inside,numbers,source,chart,tag,limit;
-        projected=true,trace,initial=algorithm==3 ? initial : nothing)
-    if trace===nothing
-        # Initial-only builds the temporary and final BDS cells. The
-        # three-vertex shortcut constructs just one public triangle.
-        cells=ntris(product.mesh)
-        temporary=length(source.tags)==3 ? 0 : cells
-        UInt64(temporary)+UInt64(cells)<=typemax(UInt64)-element_high_water ||
-            throw(ArgumentError("$caller: initial Surface element births exhaust UInt64 labels"))
-        element_high_water+=UInt64(temporary)
-        births=UInt64[element_high_water+UInt64(column) for column in 1:cells]
-        product=_ModelSurfaceProduction(product.mesh,product.node_tags,
-            product.node_owners,product.node_parameters,product.retained_nodes,
-            product.node_high_water,births,element_high_water+UInt64(cells),
-            product.birth_rows)
-    end
-    mesh=product.mesh
-    physical=Matrix{Float64}(undef,3,nnodes(mesh))
-    for row in axes(physical,2)
-        original=get(source.positions,product.node_tags[row],0)
-        physical[:,row].=original>0 ? source.world[original] :
-            _surface_metric_lift(chart,mesh.coords[1,row],mesh.coords[2,row])
+    if adapt
+        product,physical=_gmsh_meshadapt_production(m,tag,source,limit,options,caller;
+            lift=chart.lift,form=ground,plane=false,size_field,element_high_water,
+            background=_GmshMeshAdaptChartBackground(
+                _gmsh_chart_background(chart,m,tag,options,size_field,caller)),
+            projection=_gmsh_meshadapt_projection(chart,m,tag,Float64(options.ctx_lc),caller))
+        mesh=product.mesh
+    else
+        product=_gmsh_native_surface_export(T,inside,numbers,source,chart,tag,limit;
+            projected=true,trace,initial=algorithm==3 ? initial : nothing)
+        if trace===nothing
+            # Initial-only builds the temporary and final BDS cells. The
+            # three-vertex shortcut constructs just one public triangle.
+            cells=ntris(product.mesh)
+            temporary=length(source.tags)==3 ? 0 : cells
+            UInt64(temporary)+UInt64(cells)<=typemax(UInt64)-element_high_water ||
+                throw(ArgumentError("$caller: initial Surface element births exhaust UInt64 labels"))
+            element_high_water+=UInt64(temporary)
+            births=UInt64[element_high_water+UInt64(column) for column in 1:cells]
+            product=_ModelSurfaceProduction(product.mesh,product.node_tags,
+                product.node_owners,product.node_parameters,product.retained_nodes,
+                product.node_high_water,births,element_high_water+UInt64(cells),
+                product.birth_rows)
+        end
+        mesh=product.mesh
+        physical=Matrix{Float64}(undef,3,nnodes(mesh))
+        for row in axes(physical,2)
+            original=get(source.positions,product.node_tags[row],0)
+            physical[:,row].=original>0 ? source.world[original] :
+                _surface_metric_lift(chart,mesh.coords[1,row],mesh.coords[2,row])
+        end
     end
     if trace!==nothing
         product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,chart,caller)

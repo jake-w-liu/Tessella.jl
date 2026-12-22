@@ -903,17 +903,23 @@ end
 struct _DiscreteFaceProjection
     param::_DiscreteFaceParam
 end
-function (projection::_DiscreteFaceProjection)(x)
+function (projection::_DiscreteFaceProjection)(x,_)
     # The centroid of a ring without area: no place, the point stays.
     all(isfinite,x) || return (NaN,NaN,x...)
     xyz,uv,_=_discrete_face_closest_point(projection.param,x,1e-1)
     return (uv[1],uv[2],xyz[1],xyz[2],xyz[3])
 end
 
-_discrete_face_meshadapt(m,tag,P,source,chart,limit,options,caller;size_field,element_high_water)=
-    _gmsh_meshadapt_production(m,tag,source,limit,options,caller;lift=chart.lift,
-        form=chart.form,plane=false,projection=_DiscreteFaceProjection(P),
-        size_field,element_high_water)
+function _discrete_face_meshadapt(m,tag,P,source,chart,limit,options,caller;
+                                  size_field,element_high_water)
+    product,physical=_gmsh_meshadapt_production(m,tag,source,limit,options,caller;
+        lift=chart.lift,form=chart.form,plane=false,discrete=true,
+        background=_GmshMeshAdaptBackground(
+            _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller)),
+        projection=_DiscreteFaceProjection(P),size_field,element_high_water)
+    copyto!(product.mesh.coords,physical)
+    return product
+end
 
 # `discreteFace::mesh` → `GFace::mesh` → `meshGenerator` on the stored
 # parametrization: the ruled-chart producer with the discrete lift, metric,
@@ -935,7 +941,8 @@ function _discrete_face_surface_production(m::GeoModel,tag::Int,options,input,
     if algorithm==1
         product=_discrete_face_meshadapt(m,tag,P,source,chart,limit,options,caller;
             size_field,element_high_water)
-        return _discrete_face_finish(m,tag,P,product,product.curve_chains,caller)
+        return _discrete_face_finish(m,tag,P,product,
+            _gmsh_native_surface_curve_chains(source),caller)
     end
     ground=chart.form
     T,inside,initial=_gmsh_native_ruled_initial(source,tag,ground)

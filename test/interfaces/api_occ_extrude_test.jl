@@ -144,8 +144,9 @@ wave() = [point(x...) for x in ((0, 0, 0), (1, 1, 0), (2, 0, 0.5), (3, 1, 0))]
         ("closed spline", () -> (p = [point(x...) for x in ((0, 0, 0), (1, 1, 0), (2, 0, 0))]; occ.add_spline([p; p[1]])),
             96, 66, (33.63633, 4.80427, 15), (-0.311067, -0.847516, 0, 2.305313, 1.275285, 0)))
     closed = name in ("circle", "closed spline")
-    areas = map((Int[], [3])) do layers
-        fresh(); A.option("Mesh.MeshSizeMax", 0.4)
+    # MeshAdapt (1) and BAMG (7) read the traces of the sides on the surface
+    areas = map(((Int[], 6), (Int[], 1), (Int[], 7), ([3], 6))) do (layers, algorithm)
+        fresh(); A.option("Mesh.MeshSizeMax", 0.4); A.option("Mesh.Algorithm", algorithm)
         c = build()
         @test occ.extrude([(1, c)], 0.2, 0, 1; numElements=layers) ==
             (closed ? [(1, 3), (2, 1), (1, 2), (1, 2)] : [(1, 4), (2, 1), (1, 2), (1, 3)])
@@ -162,7 +163,7 @@ wave() = [point(x...) for x in ((0, 0, 0), (1, 1, 0), (2, 0, 0.5), (3, 1, 0))]
         end
         sum(A.mesh.get_element_qualities(triangles, "volume"))
     end
-    @test areas[1] ≈ areas[2] rtol = 0.02
+    @test all(isapprox(areas[end]; rtol=0.02), areas)
 end
 
 @testset "rejected extrusions change nothing" begin

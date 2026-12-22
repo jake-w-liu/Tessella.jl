@@ -652,14 +652,6 @@ function _model_occ_boolean_vertex_finalize!(pub::_ModelOCCBooleanPub,s::Int)
     return id
 end
 
-# `CurveOnSurface` slot convention: `fwd` is the edge's native-parameter
-# pcurve and is always present; `rev` is the second (PCurve2) curve that
-# only closed-surface seam edges carry. The boolean engine stores per-use
-# slots instead — an edge used only reversed leaves `fwd` empty — so its
-# lone entry normalizes back into `fwd` on publication.
-_model_occ_boolean_pc_entry(e)=
-    e.fwd===nothing ? (fwd=e.rev,rev=nothing) : e
-
 # Remap a face record's `pcurves` keys from scratch curve tags to kernel
 # edge tags (degenerate edges embed the record in their `face` field).
 function _model_occ_boolean_remap_face(pub::_ModelOCCBooleanPub,face,caller)
@@ -668,7 +660,7 @@ function _model_occ_boolean_remap_face(pub::_ModelOCCBooleanPub,face,caller)
     for (ct,pc) in face.pcurves
         _model_occ_boolean_edge!(pub,ct,caller)
         pcs[pub.ktags[(1,ct)]]=_model_occ_boolean_shift_pc(pub,ct,
-            _model_occ_boolean_pc_entry(pc))
+            _brep_pc_slot(pc))
     end
     return merge(face,(pcurves=pcs,))
 end
@@ -1015,14 +1007,14 @@ function _model_occ_boolean_face!(pub::_ModelOCCBooleanPub,s::Int,caller;
         pcs=Dict{Int,NamedTuple}()
         linear=source_plane && get(g,:occ,nothing)===:plane && haskey(g,:uvb) &&
             !isempty(g.pcurves) && all(values(g.pcurves)) do pc
-                entry=_model_occ_boolean_pc_entry(pc)
+                entry=_brep_pc_slot(pc)
                 hasproperty(entry.fwd,:lin2d) && entry.rev===nothing
             end
         umin=vmin=Inf;umax=vmax=-Inf
         for (ct,pc) in g.pcurves
             eid=_model_occ_boolean_edge!(pub,ct,caller)
             entry=_model_occ_boolean_shift_pc(pub,ct,
-                _model_occ_boolean_pc_entry(pc))
+                _brep_pc_slot(pc))
             if get(g,:occ,nothing)===:plane
                 edge=haskey(pub.staged,eid) ? pub.staged[eid] : pub.kernel.shapes[eid]
                 eg=edge.geometry.geometry

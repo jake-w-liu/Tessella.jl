@@ -1130,11 +1130,14 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
         quad_input===nothing
     occ_geometry=occ_chart ? m.surface_geometry[tag] : nothing
     initial=nothing
+    adapt=algorithm==1 && length(source.tags)!=3
     free_points=_retain_constraint_splits ? nothing :
         _gmsh_free_surface_point_tags(source,m,tag,caller)
     if occ_chart
         T,inside,initial=_gmsh_native_ruled_initial(source,tag,
             _GmshOCCFirstForm(occ_geometry))
+    elseif adapt
+        _gmsh_native_surface_split_constraints!(source)
     else
         T=_gmsh_native_surface_initial(source,tag;cleanup_faces=algorithm==3)
     end
@@ -1158,7 +1161,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
     quad_input!==nothing && quad_input.admitted &&
         (curve_chains=_gmsh_fullquad_restored_chains(m,source,curve_chains,
             quad_input,caller))
-    occ_chart || (inside=classify_interior(T))
+    occ_chart || adapt || (inside=classify_interior(T))
     numbers=source.tags
     trace=nothing
     if algorithm in (5,6) && length(source.tags)!=3
@@ -1201,8 +1204,22 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
         inside=insertion.interior;numbers=insertion.vertex_numbers
         limit=insertion.vertex_high_water
     end
-    product=_gmsh_native_surface_export(T,inside,numbers,source,frame,tag,limit;
-        projected=true,trace)
+    if adapt
+        metric=(Mesh2D._gmsh_dot3(frame.first,frame.first),
+                Mesh2D._gmsh_dot3(frame.second,frame.first),
+                Mesh2D._gmsh_dot3(frame.second,frame.second))
+        lift,form=frame.occ ? (_GmshOCCLift(m.surface_geometry[tag]),
+            _GmshOCCFirstForm(m.surface_geometry[tag])) :
+            (_GmshNativeSurfaceLift(frame),(u,v)->metric)
+        product,physical=_gmsh_meshadapt_production(m,tag,source,limit,options,caller;
+            lift,form,plane=true,size_field,element_high_water,
+            background=_GmshMeshAdaptBackground(
+                _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller)),
+            projection=_gmsh_meshadapt_projection(frame,m,tag,Float64(options.ctx_lc),caller))
+    else
+        product=_gmsh_native_surface_export(T,inside,numbers,source,frame,tag,limit;
+            projected=true,trace)
+    end
     if algorithm==3 || length(source.tags)==3
         # meshGenerator first constructs the recovered MTriangles, deletes
         # that temporary GFace mesh, then BDS2GMSH constructs the public cells.
@@ -1227,7 +1244,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
             mesh.tris[slot,1]=nodes[mod1(first_slot+slot-1,3)]
         end
     end
-    physical=_gmsh_native_surface_world_rows(product,source,frame)
+    adapt || (physical=_gmsh_native_surface_world_rows(product,source,frame))
     if algorithm in (5,6)
         product,physical=_gmsh_native_surface_smooth(m,tag,product,physical,frame,caller)
         mesh=product.mesh
@@ -1238,7 +1255,8 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
     # follow their winding (unit square, Transfinite 4, Mesh.Algorithm=3,
     # simple recombination: Gmsh 4.15.2 forms the quad (10,12,6,8) and splits
     # its rejected pairs into (5,6,12),(12,1,5),...). Pair the CW cells.
-    pair_reversed=trace===nothing && _allow_recombine &&
+    initial_cells=trace===nothing && !adapt
+    pair_reversed=initial_cells && _allow_recombine &&
         _model_surface_recombined(m,tag) && quad_input===nothing &&
         m.meshing.recombine_algo in (0,1)
     if pair_reversed
@@ -1250,7 +1268,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
     end
     # Whether the published coordinates are `physical` rather than a lift of
     # each row's UV.
-    world_rows=quad_input!==nothing && quad_input.admitted
+    world_rows=adapt || quad_input!==nothing && quad_input.admitted
     if _allow_recombine && _model_surface_recombined(m,tag)
         recombine_algorithm=m.meshing.recombine_algo
         recombine_algorithm in (0,1,2,3,4) || throw(ArgumentError(
@@ -1268,7 +1286,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
             world_rows=true
         elseif quad_input.admitted
             product,physical=_gmsh_native_surface_fullquad(m,tag,product,physical,protected,
-                frame,quad_input,caller;reverse_initial=trace===nothing)
+                frame,quad_input,caller;reverse_initial=initial_cells)
         end
         mesh=product.mesh
     end
@@ -1278,7 +1296,7 @@ function _gmsh_native_initial_surface(m::GeoModel,tag::Int,options,input,
     # are CW. OCC subsequently orients these cells against its CAD normal in
     # world coordinates, while the built-in mean Plane basis is opposite its
     # declared normal.
-    trace===nothing && !(quad_input!==nothing && quad_input.admitted) && !pair_reversed &&
+    initial_cells && !(quad_input!==nothing && quad_input.admitted) && !pair_reversed &&
         (mesh=_reversed_surface_mesh(mesh,caller,tag))
     constructor_mesh=if any(pair->first(pair)[1]==2 &&
             abs(Int(last(pair).master_entity))==tag,m.periodic)

@@ -256,7 +256,7 @@ function _model_occ_extrude_curved_face!(faces_back,sw::_ModelOCCSweep,kernel,ed
         "Cylinder" : "Unknown"
     _model_occ_sweep_bind!(sw,2,face_tag,face_id,
         _ModelOCCShape(2,(kind=:tensor_bspline,geometry=(occ=:tensor_bspline,
-            patch=patch,pcurves=pc,vertex_uv=vuv,reversed=reversed,
+            patch=patch,pcurves=_brep_pc_slots(pc),vertex_uv=vuv,reversed=reversed,
             native_type=native,ruled_bounds=true)),
             UInt64[wire_id]))
     sw.smap[face_id]=edge_id

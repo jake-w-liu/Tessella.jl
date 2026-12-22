@@ -8235,21 +8235,6 @@ function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_ang
     algorithm=_normal_surface_mesh_algorithm(m,t,caller;metric=true)
     # Every built-in Plane producer below emits its mean-plane frame's
     # winding; `_gmsh_native_builtin_plane_orientation` is orientMeshGFace.
-    if algorithm==1 && (_return_surface_production || _mesh_input!==nothing) &&
-       _gmsh_native_meshadapt_admitted(m,t)
-        options=_model_algorithm_size_options(m,_mesh1d_options,caller)
-        production=_gmsh_native_meshadapt_surface(m,t,options,_mesh_input,
-            _mesh_node_high_water,caller;size_field,
-            element_high_water=_mesh_element_high_water,forced,
-            _periodic_positions)
-        return _gmsh_native_builtin_plane_orientation(m,t,production,caller),
-            get(m.embeds,(2,t),NTuple{2,Int}[])
-    end
-    algorithm==1 && return _gmsh_native_builtin_plane_orientation(m,t,
-        ((Base.inferencebarrier(_meshadapt_surface_algorithm_mesh)(m,t,caller;
-        size_field,_mesh_input,_mesh1d_options,_mesh_node_high_water,
-        _mesh_element_high_water))::_ModelSurfaceProduction),caller),
-        get(m.embeds,(2,t),NTuple{2,Int}[])
     # Upstream's algorithm 7 (BAMG) selects the native metric-driven surface
     # construction: the conforming tensor-bisection producer, fed by the
     # selected tensor background field or the isotropic scalar-context metric.
@@ -10616,23 +10601,21 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
                 "embedded entities") * " on curved Surface[$t] require a nonperiodic " *
                 "B-spline or Bezier patch with a boundary wire"))
         end
-        if _return_surface_production && _gmsh_native_periodic_admitted(m,t,algorithm)
-            production=_gmsh_native_periodic_surface(m,t,options,_mesh_input,
+        if (_return_surface_production || algorithm==1) &&
+                _gmsh_native_periodic_admitted(m,t,algorithm)
+            produce(algorithm)=_gmsh_native_periodic_surface(m,t,options,_mesh_input,
                 _mesh_node_high_water,caller;algorithm,size_field,
                 element_high_water=_mesh_element_high_water)
+            production=produce(algorithm)
             # meshGFace (Mesh.AlgorithmSwitchOnFailure): a non-planar OCC face
             # whose Delaunay-family mesh fails isMeshValid is remeshed with
-            # MeshAdapt. The previous producer folded such faces (a cone with
-            # top radius 1e-3: 11 triangles reversed, then a failed volume).
-            if production===:invalid
-                algorithm=1
-            elseif production!==nothing
-                return _finish_occ_surface(m,t,production,options,caller,true)
-            end
+            # MeshAdapt (a cone with top radius 1e-3: 11 triangles reversed).
+            production===:invalid && (production=produce(1))
+            production===nothing ||
+                return _finish_occ_surface(m,t,production,options,caller,_return_surface_production)
         end
-        if algorithm in (1,7)
-            producer=algorithm==1 ? _model_occ_meshadapt_surface_mesh : _model_occ_metric_surface_mesh
-            production=((Base.inferencebarrier(producer)(m,t,caller;
+        if algorithm==7
+            production=((Base.inferencebarrier(_model_occ_metric_surface_mesh)(m,t,caller;
                 size_field=size_field,_mesh_input=_mesh_input,
                 _constrained_chart=constrained_chart,
                 _mesh1d_options=options,
@@ -10657,7 +10640,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
             return _finish_occ_surface(m,t,production,options,caller,
                 _return_surface_production)
         end
-        if constrained_chart || (_return_surface_production && algorithm!=3 &&
+        if constrained_chart || ((_return_surface_production || algorithm==1) && algorithm!=3 &&
                 _gmsh_native_occ_admitted(m,t,algorithm))
             production=_gmsh_native_occ_surface(m,t,options,_mesh_input,
                 _mesh_node_high_water,caller;algorithm,size_field,
@@ -10673,7 +10656,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
                 _gmsh_native_surface_lower_input(m,options,_mesh_input,
                     _mesh_node_high_water,caller) : (nothing,UInt64(0))
             mesh,owners,params,_=((Base.inferencebarrier(_model_occ_curved_surface_mesh_tracked)(
-                m,t,caller;initial_only=algorithm==3,sized_algorithm=algorithm,
+                m,t,caller;initial_only=algorithm==3,sized_algorithm=algorithm==1 ? 6 : algorithm,
                 size_field,_mesh1d_options=options))::Tuple{Mesh, Vector{Tuple{Int, Int32}}, NodeParameterColumn, NamedTuple})
             diag=validate(mesh)
             diag.ok || throw(ErrorException(
@@ -10688,7 +10671,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
                 _return_surface_production)
         end
         mesh=((Base.inferencebarrier(_model_occ_curved_surface_mesh)(m,t,caller;
-            initial_only=algorithm==3,sized_algorithm=algorithm,size_field,
+            initial_only=algorithm==3,sized_algorithm=algorithm==1 ? 6 : algorithm,size_field,
             _mesh1d_options=options))::Mesh)
         diag=validate(mesh)
         diag.ok || throw(ErrorException(
@@ -11376,20 +11359,20 @@ function _model_volume_surface_mesh(m::GeoModel,surface::Int,
         # construction. The kernel is the supported native producer for the
         # Delaunay-family policies 3/5/6 — initial-only suppresses its
         # interior (u,v) lattice seeds below, matching upstream's
-        # boundary-vertices-only initial mesh. Algorithm 1 and off-plane
-        # AUTO use the local-adaptation chart; 8/9/10/11 keep the loud
-        # not-implemented rejection. `metric=true` additionally admits
-        # upstream's BAMG selector: `_model_occ_metric_surface_mesh` runs the
-        # certified parametric refinement on the face's own (u,v) chart and
-        # returns a production record, of which the PLC consumes the mesh.
+        # boundary-vertices-only initial mesh. MeshAdapt (1, and AUTO off a
+        # plane) and BAMG (7) have producers of their own; 8/9/10/11 keep the
+        # loud not-implemented rejection.
         algorithm=_normal_surface_mesh_algorithm(m,surface,caller;metric=true)
-        producer=algorithm==1 ? _model_occ_meshadapt_surface_mesh : _model_occ_metric_surface_mesh
-        algorithm in (1,7) && return producer(m,surface,
+        algorithm==1 && return mesh_model_surface(m,surface;
+            size_field=get(kwargs,:size_field,nothing),
+            _mesh_input=get(kwargs,:_mesh_input,nothing),
+            _mesh1d_options=get(kwargs,:_mesh1d_options,nothing))
+        algorithm==7 && return _model_occ_metric_surface_mesh(m,surface,
             caller;size_field=get(kwargs,:size_field,nothing),
             _mesh_input=get(kwargs,:_mesh_input,nothing),
             _mesh1d_options=get(kwargs,:_mesh1d_options,nothing)).mesh
         return _model_occ_curved_surface_mesh(m,surface,caller;
-            initial_only=algorithm==3,sized_algorithm=algorithm,
+            initial_only=algorithm==3,sized_algorithm=algorithm==1 ? 6 : algorithm,
             size_field=get(kwargs,:size_field,nothing),
             _mesh1d_options=get(kwargs,:_mesh1d_options,nothing))
     end
