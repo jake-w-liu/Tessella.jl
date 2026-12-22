@@ -915,12 +915,16 @@ function _dim01_point_phase!(assembly,m,entities;create_cells=true,create_nodes=
         push!(get!(()->Int32[],owned,node.owner),Int32(position))
     end
     have_cells=_dim01_cell_owners(assembly.cells)
+    # A Point embedded after the mesh was made has no node yet, and the
+    # Surfaces and Volumes made again now need it.
+    embedded=Set{Int}(tag for list in values(m.embeds) for (dim,tag) in list if dim==0)
     for (dim,tag) in entities
         dim==0 || continue
         owner=(0,Int32(tag))
         nodes=get(owned,owner,Int32[])
+        late=isempty(nodes) && !create_nodes && tag in embedded
         if isempty(nodes)
-            create_nodes || continue
+            create_nodes || late || continue
             point=get(m.points,tag,nothing)
             point===nothing && haskey(m.discrete,(0,tag)) &&
                 (point=(0.0,0.0,0.0))
@@ -929,7 +933,7 @@ function _dim01_point_phase!(assembly,m,entities;create_cells=true,create_nodes=
             push!(nodes,node)
         end
         first_nodes[tag]=nodes[1]
-        create_cells || continue
+        create_cells || late || continue
         owner in have_cells && continue
         _dim01_add_cell!(assembly,15,owner,Int32[nodes[end]],
             _dim01_next_tag!(assembly,false);source_tag=nothing,

@@ -53,7 +53,7 @@ const _METADATA_API=Tessella.API
         end
 
         _METADATA_API.model.set_tag(3,1,10)
-        @test _METADATA_API.LAST_MESH[]===nothing
+        @test _METADATA_API.mesh.get_elements(3,10)[1]==[4]
         @test _METADATA_API.model.get_entity_type(3,10)=="Volume"
         @test_throws ArgumentError _METADATA_API.model.get_entity_type(3,1)
         @test _METADATA_API.model.remove_entities([(3,10)])===nothing

@@ -18,10 +18,15 @@ end
 function _synchronize_native_context()
     return lock(STATE_LOCK) do
         model=_model_locked()
+        before=LAST_MESH[]===nothing ? nothing : _geometry_state(model)
         Model._native_geo_kernel_synchronize!(model;
             context_lc=NATIVE_CONTEXT_LC[],geometry_tolerance=OPTIONS["Geometry.Tolerance"])
         _synchronize_native_context_locked!(model)
-        _replace_mesh_cache_locked!(nothing;preserve_source_inputs=true)
+        # A mesh of an unchanged geometry stays. The groups that were waiting
+        # for this call are now part of the model.
+        before===nothing || isequal(before,_geometry_state(model)) ? _renew_mesh_groups_locked!() :
+            _replace_mesh_cache_locked!(nothing;preserve_source_inputs=true)
+        nothing
     end
 end
 

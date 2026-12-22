@@ -987,6 +987,13 @@ function _with_model(f::Function;invalidate::Bool=false,preserve_source_inputs::
         result
     end
 end
+# A change of the physical groups, which the mesh keeps copies of.
+_with_groups(f::Function)=_with_model() do current
+    result=f(current)
+    _renew_mesh_groups_locked!()
+    result
+end
+
 
 function _copy_mesh(mesh::Mesh)
     return Mesh(mesh.coords;segs=mesh.segs,tris=mesh.tris,tets=mesh.tets,
@@ -1629,9 +1636,7 @@ function _set_entity_name(dim,tag,name)
         "API.model.set_entity_name: name must be a string"))
     return lock(STATE_LOCK) do
         current=_model_locked()
-        before=model_entity_name(current,dim,tag)
-        after=set_entity_name!(current,dim,tag,name)
-        after==before || _replace_mesh_cache_locked!(nothing;preserve_source_inputs=true)
+        set_entity_name!(current,dim,tag,name)
         nothing
     end
 end
@@ -1641,21 +1646,22 @@ function _remove_entity_name(name)
         "API.model.remove_entity_name: name must be a string"))
     return lock(STATE_LOCK) do
         current=_model_locked()
-        remove_entity_name!(current,name)>0 && _replace_mesh_cache_locked!(nothing;preserve_source_inputs=true)
+        remove_entity_name!(current,name)
         nothing
     end
 end
 
-_set_tag(dim,tag,new_tag)=_with_model(invalidate=true,preserve_source_inputs=true) do current
-    model_set_tag!(current,dim,tag,new_tag)
+_set_tag(dim,tag,new_tag)=_with_model() do current
+    before=current.meshing.mesh_authority
+    renamed=model_set_tag!(current,dim,tag,new_tag)
+    _rename_mesh_entity_locked!(before,Int(dim),Int(tag),Int(renamed))
     nothing
 end
 
 function _remove_entities(dim_tags,recursive=false)
     return lock(STATE_LOCK) do
         current=_model_locked()
-        remove_entities!(current,dim_tags,recursive)>0 &&
-            _replace_mesh_cache_locked!(nothing)
+        remove_entities!(current,dim_tags,recursive)>0 && _drop_removed_entities_locked!()
         nothing
     end
 end
@@ -1689,7 +1695,7 @@ function _set_physical_name(dim,tag,name)
         current=_model_locked()
         before=model_physical_name(current,dim,tag)
         after=set_physical_name!(current,dim,tag,name)
-        after==before || _replace_mesh_cache_locked!(nothing)
+        after==before || _renew_mesh_groups_locked!()
         nothing
     end
 end
@@ -1699,8 +1705,7 @@ function _remove_physical_name(name)
         "API.model.remove_physical_name: name must be a string"))
     return lock(STATE_LOCK) do
         current=_model_locked()
-        remove_physical_name!(current,name)>0 &&
-            _replace_mesh_cache_locked!(nothing)
+        remove_physical_name!(current,name)>0 && _renew_mesh_groups_locked!()
         nothing
     end
 end
@@ -1723,8 +1728,7 @@ function _remove_physical_groups(dim_tags=();geo=false)
                 delete!(kernel.cleared_physicals,key)
             end
         end
-        remove_physical_groups!(current,dim_tags)>0 &&
-            _replace_mesh_cache_locked!(nothing)
+        remove_physical_groups!(current,dim_tags)>0 && _renew_mesh_groups_locked!()
         nothing
     end
 end
@@ -1732,7 +1736,7 @@ end
 """Gmsh-style geometry-model, topology, and Physical-group operations for the active [`Tessella.API`](@ref) session."""
 module model
 import ...Model
-using ..API: _with_model, add_point!, add_line!, add_curve_loop!, add_plane_surface!
+using ..API: _with_model, _with_groups, add_point!, add_line!, add_curve_loop!, add_plane_surface!
 using ..API: add_bezier_surface!, add_bspline_surface!
 using ..API: add_surface_loop!, add_volume!
 using ..API: add_box!, add_cylinder!, add_sphere!, add_cone!, boolean_volumes!, embed!, add_physical_group!
@@ -1824,7 +1828,7 @@ end
 add_cone(x,y,z,dx,dy,dz,r1,r2;tag=0)=_with_model(invalidate=true,synchronize_geometry=true) do m
     add_cone!(m,x,y,z,dx,dy,dz,r1,r2;tag=tag)
 end
-embed(dim,tags,target_dim,target_tag)=_with_model(invalidate=true) do m
+embed(dim,tags,target_dim,target_tag)=_with_model() do m
     embed!(m,dim,tags,target_dim,target_tag)
 end
 function _boolean(op,a,b; tag=0)
@@ -1886,7 +1890,7 @@ add_physical_group(dim,tags;tag=0,name="")=_add_physical_group(dim,tags,tag,name
 _gmsh_add_physical_group(dim,tags;tag=-1,name="")=_add_physical_group(dim,tags,tag,name,true)
 
 function _add_physical_group(dim,tags,tag,name,zero_literal)
-    return _with_model(invalidate=true) do m
+    return _with_groups() do m
         automatic=tag isa Integer && !(tag isa Bool) && (tag<0 || (!zero_literal && tag==0))
         !automatic && haskey(m.meshing.native_geo_kernel.pending_physicals,(dim,tag)) &&
             throw(ArgumentError("API.model.add_physical_group: Physical($dim,$tag) already exists"))
@@ -8653,7 +8657,7 @@ function _remove_embedded(dim_tags,dim=-1)
     caller="API.mesh.remove_embedded"
     (dim_tags isa AbstractVector || dim_tags isa Tuple) || throw(ArgumentError(
         "$caller: dim_tags must be a vector or tuple of (dimension, tag) pairs"))
-    return _with_model(invalidate=true) do current
+    return _with_model() do current
         remove_embedded!(current,dim_tags,dim)
     end
 end
@@ -8766,7 +8770,7 @@ function _embed(dim,tags,in_dim,in_tag)
     (tags isa AbstractVector || tags isa Tuple) || throw(ArgumentError(
         "$caller: tags must be a vector of entity tags"))
     entity_tags=[_mesh_query_integer(entry,caller,"tags") for entry in tags]
-    return _with_model(invalidate=true) do current
+    return _with_model() do current
         embed!(current,dimension,entity_tags,target_dim,target)
     end
 end
@@ -9939,24 +9943,27 @@ function _set_size(dim_tags,size)
 end
 
 function _set_periodic(dim,slave_entities,master_entities,affine;atol=nothing)
-    return _with_model(invalidate=true) do current
+    caller="API.mesh.set_periodic"
+    return _with_model() do current
+        parameters=copy(current.curve_params)
         # `GEdge::setMeshMaster` matches the transformed endpoints within
         # Geometry.Tolerance times the characteristic length (CTX::lc); an
         # absolute 1e-12 rejected rotations of curves far from the origin.
         atol===nothing && (atol=OPTIONS["Geometry.Tolerance"]*NATIVE_CONTEXT_LC[])
         if dim==2
-            _mesh_query_integer(dim,"API.mesh.set_periodic","dim")
+            _mesh_query_integer(dim,caller,"dim")
             staged=Model._model_periodic_surface_native_declaration(
-                current,slave_entities,master_entities,affine,atol,"API.mesh.set_periodic")
+                current,slave_entities,master_entities,affine,atol,caller)
             staged.meshing.size_callback=current.meshing.size_callback
             index=_current_slot_index_locked()
             index!=0 && (MODEL_SLOTS[index].model=staged)
             CURRENT[]=staged
-            return nothing
+        else
+            # A slave declared again replaces its relation, as setMeshMaster does.
+            set_periodic!(current,dim,slave_entities,master_entities,affine;atol=atol,overwrite=true)
         end
-        # A slave declared again replaces its relation, as setMeshMaster does.
-        set_periodic!(
-            current,dim,slave_entities,master_entities,affine;atol=atol,overwrite=true)
+        _link_periodic_mesh_locked!(parameters,caller)
+        nothing
     end
 end
 
@@ -10126,6 +10133,7 @@ function _get_periodic_nodes(dim,slave_entity,include_high_order_nodes=false)
                 master_nodes=_cache_node_tags(public,mapping.master_nodes),
                 affine=mapping.affine===nothing ? Float64[] : collect(mapping.affine))
         end
+include("APIMeshAttributes.jl")
         let caller="API.mesh.get_periodic_nodes"
             # An entity that is its own mesh master answers `(tag, [], [], [])`
             # in Gmsh, whatever its dimension or element order.

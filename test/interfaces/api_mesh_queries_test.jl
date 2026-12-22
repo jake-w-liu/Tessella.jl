@@ -117,7 +117,7 @@ end
             @test measure(dim) ≈ size atol = 1e-15
         end
         @test Set(G.get_elements_by_coordinates(2.25, 3.0, 4.0, -1, true)) ⊆ Set(1:14)
-        A.model.add_point(9, 9, 9; tag=1)       # a changed model has no mesh
+        A.model.add_point(9, 9, 9; tag=1)       # new geometry removes the mesh
         @test G.get_nodes() == NO_NODES
         install(tetrahedron())                  # entities of the CAD do not own its nodes
         @test wrong(Any[(G.get_nodes, a, four) for a in ((), (-1, -2, true, false), (-1, 1, true, true))]) == []

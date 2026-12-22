@@ -78,7 +78,7 @@ end
     # mesh unchanged.
     @test _run(_SQUARE*"Mesh.ElementOrder=2;\n",2,3)==(93,Dict(8=>8,9=>42,15=>4))
     @test_throws ArgumentError _run(_SQUARE*"Mesh.ElementOrder=2;\n",2,3;refine=true)
-    # After a built-in synchronize only the entity records hold the mesh;
+    # After a synchronize with new geometry only the entity records hold the mesh;
     # refine() under algorithm 3 used the red refinement there (Gmsh: the
     # 42 barycentric triangles split again into 126).
     let gm=Tessella.gmsh
@@ -92,7 +92,7 @@ end
             gm.option.setNumber("Mesh.SubdivisionAlgorithm",3)
             gm.model.mesh.generate(2)
             @test _counts()==(26,Dict(1=>8,2=>42,15=>4))
-            geo.synchronize()
+            geo.addPoint(9,9,0); geo.synchronize()
             @test _A.LAST_MESH[]===nothing
             gm.model.mesh.refine()
             @test validate(_A.mesh.get()).ok

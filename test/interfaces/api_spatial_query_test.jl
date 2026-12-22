@@ -50,7 +50,7 @@ const _SPATIAL_API=Tessella.API
         end
 
         _SPATIAL_API.model.set_tag(3,1,10)
-        @test _SPATIAL_API.LAST_MESH[]===nothing
+        @test _SPATIAL_API.mesh.get_elements(3,10)[1]==[4]
         @test _SPATIAL_API.model.get_bounding_box(3,10)==
               (-2.0,1.0,3.0,2.0,6.0,9.0)
         @test_throws ArgumentError _SPATIAL_API.model.get_bounding_box(3,1)

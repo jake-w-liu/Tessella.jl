@@ -143,10 +143,12 @@ function _emitted_mix(state::_EmittedMix,value::Union{AbstractDict,AbstractSet})
     end
     return _emitted_mix(_emitted_mix(_emitted_mix(state,UInt64(length(value))),first),second)
 end
-# The two record types of a mesh's native state, field by field.
+# The two record types of a mesh's native state, field by field. The physical
+# groups of an entity can change after the mesh was made; they identify no node
+# or cell.
 function _emitted_mix(state::_EmittedMix,entity::MixedEntity)
     state=_emitted_mix(state,entity.dim);state=_emitted_mix(state,entity.tag)
-    state=_emitted_mix(state,entity.bbox);state=_emitted_mix(state,entity.physical_tags)
+    state=_emitted_mix(state,entity.bbox)
     state=_emitted_mix(state,entity.boundaries);state=_emitted_mix(state,entity.embedded_curves)
     state=_emitted_mix(state,entity.partitions)
     return _emitted_mix(state,entity.parent)
@@ -266,7 +268,6 @@ function _model_mesh_emitted_state(mesh)
         state=_emitted_mix(state,Int(block.msh))
         state=_emitted_mix(state,UInt64(size(block.nodes,1)))
         state=_emitted_mix(state,block.nodes)
-        state=_emitted_mix(state,block.tags)
         state=_emitted_mix(state,owners)
         state=_emitted_mix(state,tags)
     end

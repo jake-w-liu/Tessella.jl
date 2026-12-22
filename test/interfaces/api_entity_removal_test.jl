@@ -45,7 +45,8 @@ end
         @test _REMOVAL_API.CURRENT[].entity_names==stable.entity_names
 
         @test _REMOVAL_API.model.remove_entities([(3,1)])===nothing
-        @test _REMOVAL_API.LAST_MESH[]===nothing
+        # The mesh of the entities that stay is kept.
+        @test Set(_REMOVAL_API.mesh.get_elements()[1])==Set([1,2,15])
         # Non-recursive removal deletes only the Volume; its materialized Box
         # boundary entities stay, matching Gmsh `removeEntities` semantics.
         @test sort!(_REMOVAL_API.model.get_entities())==vcat(
