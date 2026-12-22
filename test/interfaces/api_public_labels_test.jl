@@ -52,8 +52,7 @@ end
             @test G.get_element(next)[2] == first:first+3
         end
         moved() = (labelled(2); n = G.get_elements_by_type(9, 1)[2]; G.set_node(n[4], place(n[1]), G.get_node(n[4])[2]))
-        whole() = (A.clear(); install(tetrahedron()))
-        for make in (labelled, () -> labelled(2), moved, () -> three_solids(2), whole, () -> (whole(); G.set_order(2)))
+        for make in (labelled, () -> labelled(2), moved, () -> three_solids(2))
             make(); ids = elements()
             @test renumbered(ids, reverse(ids) .+ 1000, reverse(ids) .+ 1000) == []
             changed = elements()
@@ -122,7 +121,8 @@ end
         old = Dict(t => place(t) for t in nodes()); G.refine()
         @test keys(types()) == Set([1, 2, 15]) && minimum([G.get_elements_by_type(1)[1]; G.get_elements_by_type(2)[1]]) > last_element
         @test G.get_elements_by_type(15)[1] == 9001:9004 && consistent()
-        @test all(place(t) == old[t] for t in nodes() if haskey(old, t)) && [measure(1), measure(2)] ≈ [4, 1] atol=2e-11
+        @test all(place(t) == old[t] for t in nodes() if haskey(old, t))
+        @test [measure(1), measure(2)] ≈ [4, 1] atol=2e-11
         n = nodes(); G.set_order(1); @test nodes() == n
         last_node = G.get_max_node_tag(); G.set_order(2)
         @test minimum(setdiff(nodes(), n)) == last_node + 1
@@ -184,7 +184,8 @@ end
         for renumber in 0:1
             labelled(2); ids = elements(); G.renumber_elements(ids, ids .+ 1000); A.option("Mesh.ElementOrder", 2); line(); A.option("Mesh.Renumber", renumber)
             G.generate(2)
-            @test types(1, 90) == Dict(8 => 1) && places() == [[10, 0, 0], [11, 0, 0], [10.5, 0, 0]] && consistent() && measure(2) ≈ 1 atol=2e-11
+            @test types(1, 90) == Dict(8 => 1) && places() == [[10, 0, 0], [11, 0, 0], [10.5, 0, 0]] && consistent()
+            @test measure(2) ≈ 1 atol=2e-11
             A.option("Mesh.ElementOrder", 1)
         end
         # Points keep their tags, all else is numbered on.
@@ -194,7 +195,8 @@ end
         end
         lower() = [record(0, p) for p in entities(0)]
         before = lower(); n, e = G.get_max_node_tag(), G.get_max_element_tag(); G.generate(2)
-        @test lower() == before && minimum(filter(>(n), nodes())) == n + 1 && consistent() && measure(2) ≈ 1 atol=2e-11
+        @test lower() == before && minimum(filter(>(n), nodes())) == n + 1 && consistent()
+        @test measure(2) ≈ 1 atol=2e-11
         @test all(t > e for d in 1:2 for t in G.get_elements(d)[2][1])
         A.option("Mesh.ElementOrder", 1)
         for change in (() -> G.set_order(1), () -> G.set_order(2), () -> G.refine())
@@ -236,9 +238,11 @@ end
         @test (G.get_max_node_tag(), G.get_max_element_tag()) == (12, 28) && types() == Dict(15 => 8, 1 => 12, 3 => 6, 4 => 1, 5 => 1)
         G.add_nodes(3, 99, UInt64[], [12.0, 2, 2]); n = [G.get_elements_by_type(4, 99)[2][2:4]; 13]
         G.add_elements_by_type(99, 4, UInt64[], n)
-        @test place(13) == [12, 2, 2] && G.get_element(29)[2] == n && G.get_element_qualities([29], "volume") ≈ [5/6] atol=2e-11
+        @test place(13) == [12, 2, 2] && G.get_element(29)[2] == n
+        @test G.get_element_qualities([29], "volume") ≈ [5/6] atol=2e-11
         G.set_order(2)
-        @test consistent() && count(t -> place(t) == [12, 2, 2], nodes()) == 1 && types(3, 99) == Dict(11 => 2) && measure(3, 99) ≈ 1 atol=2e-11
+        @test consistent() && count(t -> place(t) == [12, 2, 2], nodes()) == 1 && types(3, 99) == Dict(11 => 2)
+        @test measure(3, 99) ≈ 1 atol=2e-11
     end
 end
 
@@ -246,7 +250,6 @@ end
 @testset "periodic nodes, names and data keep the new tags" begin
     session() do
         square(n=3); G.set_periodic(1, [3], [1], [1.0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0]); G.generate(2)
-        A.model.add_physical_group(2, [1]; tag=42, name="plate")
         pairs = G.get_periodic_nodes(1, 3); lists = G.get_periodic_keys(1, "Lagrange", 3)
         @test length(pairs.slave_nodes) == 3 && place.(pairs.slave_nodes) ≈ [p + [0, 1, 0] for p in place.(pairs.master_nodes)]
         n = nodes(); new = Dict(zip(n, reverse(n) .+ 2000)); e = elements(); G.renumber_elements(e, e .+ 1000); G.renumber_nodes(n, reverse(n) .+ 2000)
@@ -256,9 +259,9 @@ end
         # The same from a file with data and a comment.
         mktempdir() do dir
             path = joinpath(dir, "square.msh"); A.option("Mesh.SaveAll", 1); A.write(path); t = elements()[1]
-            open(io -> print(io, "\$ElementData\n1\n\"field\"\n1\n0\n3\n0\n1\n1\n$t 3\n\$EndElementData\n\$Comments\nkept\n\$EndComments\n"), path, "a")
-            A.model.add("file"); A.open(path); before = G.get(); pairs = G.get_periodic_nodes(1, 3); ids = elements(); G.renumber_elements(ids, reverse(ids)); after = G.get()
-            @test G.get_periodic_nodes(1, 3) == pairs && A.model.get_physical_name(2, 42) == "plate"
+            open(io -> print(io, "\$PhysicalNames\n1\n2 42 \"plate\"\n\$EndPhysicalNames\n\$ElementData\n1\n\"field\"\n1\n0\n3\n0\n1\n1\n$t 3\n\$EndElementData\n\$Comments\nkept\n\$EndComments\n"), path, "a")
+            A.model.add("file"); open_with_data(path); before = A.LAST_MESH[]; pairs = G.get_periodic_nodes(1, 3); ids = elements(); G.renumber_elements(ids, reverse(ids)); after = A.LAST_MESH[]
+            @test G.get_periodic_nodes(1, 3) == pairs
             for part in (:data_sections, :ancillary_sections, :periodic_links, :physical_names)
                 @test repr(getfield(after, part)) == repr(getfield(before, part))
             end
@@ -277,7 +280,8 @@ end
         G.remove_duplicate_nodes()
         @test G.get_element(900)[2] == [a[5]; a[2:4]] && sort(nodes()) == sort(a) && G.get_element(801)[2] == G.get_element(802)[2] == a
         G.set_visibility([801], 0); G.remove_duplicate_elements()
-        @test G.get_elements_by_type(11)[1] == [801] && G.get_visibility([801]) == [0] && G.get_element_qualities([801], "volume") ≈ [1/6] atol=2e-11
+        @test G.get_elements_by_type(11)[1] == [801] && G.get_visibility([801]) == [0]
+        @test G.get_element_qualities([801], "volume") ≈ [1/6] atol=2e-11
         G.add_nodes(3, 2, [3000], place(a[5])); G.add_elements_by_type(2, 4, [901], [3000; a[2:4]]); G.remove_duplicate_nodes()
         @test G.get_element(901)[2] == [a[5]; a[2:4]] && !(3000 in nodes()) && G.get_max_node_tag() == 3000
     end

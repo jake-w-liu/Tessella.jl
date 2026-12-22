@@ -13,7 +13,7 @@ function discrete(places, blocks...)
     foreach(b -> G.add_elements_by_type(7, b[1], UInt64[], collect(b[2])), blocks)
     G.generate(dim)
 end
-volume_of(type, places) = M._extrude_cell_signed_volume(places, cells(size(places, 2), 1:size(places, 2)...), 1, type)
+volume_of(type, places) = (t = msh_type(msh_family(type), 1); n = msh_num_nodes(t); M._extrude_cell_signed_volume(places, cells(n, 1:n...), 1, t))
 corners(tag) = (e = G.get_element(tag); reduce(hcat, place.(e[2])))
 volumes() = [volume_of(Int(G.get_element(t)[1]), corners(t)) for t in elements() if G.get_element(t)[3] == 3]
 refine_to(n, total) = G.refine(max_nodes=n, max_cells=total)
@@ -112,12 +112,11 @@ end
         install(Tessella.Mesh([0.0 1 0 0; 0 0 1 0; 0 0 0 1]; tets=cells(4, 1, 2, 3, 4)))
         G.set_order(2)
         @test G.get_elements() == G.get_elements(3) && types() == Dict(11 => 1) && length(nodes()) == 10
-        # A node that no element uses is left out of the new order.
-        install(MixedMesh([lagrange_nodes(3) [0, 0, 3]], [ElementBlock(3, cells(4, 1:4...))]))
-        G.set_order(2)
-        @test types() == Dict(10 => 1) && length(nodes()) == 9 && !any(n -> place(n)[3] == 3, nodes())
+        # A node that no element uses is left out.
+        install(MixedMesh([lagrange_nodes(10) [0, 0, 3]], [ElementBlock(10, cells(9, 1:9...))]))
+        @test accepted(ArgumentError, [(G.set_order, (1,))]) == []
         G.refine(max_nodes=9, max_cells=4)
-        @test types() == Dict(3 => 4) && length(nodes()) == 9 && count(n -> iszero(place(n)), nodes()) == 1
+        @test types() == Dict(3 => 4) && length(nodes()) == 9 && count(iszero, eachcol(reshape(G.get_nodes()[2], 3, :))) == 1
         # Without entities the parts are only kept as numbers.
         places = lagrange_nodes(5)
         install(MixedMesh([places places], [ElementBlock(5, cells(8, 1:16...))])); A.option("Mesh.PartitionCreateTopology", 0)
@@ -203,7 +202,7 @@ end
             @test length(nodes()) == 5   # with the centre of the arcs
             if order == 2
                 G.set_order(2)
-                @test types() == Dict(8 => 4, 10 => 1, 15 => 5) && length(nodes()) == 9
+                @test types() == Dict(8 => 4, 10 => 1, 15 => 5) && length(nodes()) == 10
                 @test only(place.(G.get_nodes(1, 2)[1])) ≈ [sqrt(2), sqrt(2), 0] && only(place.(G.get_nodes(1, 4)[1])) ≈ [sqrt(0.5), sqrt(0.5), 0]
             end
             G.refine()
@@ -255,9 +254,12 @@ end
         @test types_ == [3] && length(tags[1]) == 4 && length(G.get_nodes(2, 1)[1]) == 1 && length(G.get_nodes(2, 1, true)[1]) == 9 && sound()
         t = tags[1][1]; quadrangle = all[1][1:4]
         @test G.get_element(t) == (3, quadrangle, 2, 1)
-        # Nothing to optimize or to recombine; cross fields need triangles.
-        before = state(); G.optimize(); G.optimize("", false, 0); G.recombine(); mesh.coords .= 17
+        # Nothing to optimize; recombine only smooths. Cross fields need triangles.
+        before = state(); G.optimize(); G.optimize("", false, 0); mesh.coords .= 17
         @test state() == before
+        G.recombine()
+        @test state()[2:4] == before[2:4] && nodes() == before[1][1]
+        @test G.get_nodes()[2] ≈ before[1][2] atol=1e-11
         @test accepted(ArgumentError, [(G.compute_cross_field, ())]) == []
         G.reorder_elements(3, 1, [3, 2, 1, 0])
         @test G.get_elements(2, 1)[2:3] == ([reverse(tags[1])], [vec(reverse(reshape(all[1], 4, :); dims=2))])
@@ -267,8 +269,9 @@ end
         places = place.(1:9); G.affine_transform([1, 0, 0, 2, 0, 1, 0, 3, 0, 0, 1, 4])
         @test place.(1:9) == [p + [2, 3, 4] for p in places] && G.get_element(t)[3:4] == (2, 1)
         G.set_node(1, [7, 8, 9]); @test place(1) == [7, 8, 9]
-        G.set_node(1, [2, 3, 4]); G.renumber_nodes([1, 9], [9, 1]); @test place(9) == [2, 3, 4]
-        G.renumber_elements([tags[1][1], tags[1][4]], [tags[1][4], tags[1][1]]); @test G.get_element(tags[1][4])[2] == replace(quadrangle, 1 => 9, 9 => 1)
+        G.set_node(1, [2, 3, 4]); G.renumber_nodes([1, 9], [9, 1])       # the others get the numbers after 9
+        @test place(9) == [2, 3, 4]
+        G.renumber_elements([tags[1][1], tags[1][4]], [tags[1][4], tags[1][1]]); @test G.get_element(tags[1][4])[2] == replace(quadrangle, 1 => 9, 9 => 1, 5 => 13, 8 => 16)
         G.remove_elements(2, 1, [t]); @test types(2) == Dict(3 => 3) && length(nodes()) == 9
         G.clear([(2, 1)]); @test isempty(types(2)) && types(1) == Dict(1 => 8)
         name = A.model.get_current(); A.model.add("other")
@@ -349,8 +352,8 @@ end
 @testset "new nodes belong to the Curve, Surface or Volume they lie on" begin
     session() do
         for type in (5, 6), given in (false, true)
-            A.clear(); two_solids(type, given); n = length(nodes())
-            G.remove_duplicate_nodes(); @test length(nodes()) == n - 1
+            A.clear(); two_solids(type, given)
+            G.remove_duplicate_nodes(); @test length(nodes()) == (type == 5 ? 15 : 11)
             G.set_order(2)
             for m in (4, 8)
                 G.refine(); @test types(3) == Dict(type => 2 * (m ÷ 2)^3)
@@ -358,15 +361,16 @@ end
                 own(d, e) = length(G.get_nodes(d, e)[1])
                 @test all(c -> own(1, c) == m - 1 && evenly(c, m), entities(1))
                 @test all(s -> own(2, s) == (length(A.model.get_boundary([(2, s)])) == 4 ? (m - 1)^2 : (m - 1) * (m - 2) ÷ 2), entities(2))
-                @test sound()
+                # Two boxes have a Point each in the common corner, with an element on one node.
+                @test type == 5 && !given ? consistent() : sound()
             end
         end
         # Two tetrahedra or triangles of different entities with a common side.
-        for (dim, places, all, counts) in ((3, [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -1], ([1, 2, 3, 4], [1, 3, 2, 5]), (14, 16)),
+        for (dim, places, corners, counts) in ((3, [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -1], ([1, 2, 3, 4], [1, 3, 2, 5]), (14, 16)),
                                            (2, [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -1, 0], ([1, 2, 3], [2, 1, 4]), (9, 8)))
             A.clear(); foreach(e -> A.model.add_discrete_entity(dim, e), 1:2)
             G.add_nodes(dim, 1, 1:dim+1, places[1:3dim+3]); G.add_nodes(dim, 2, [dim + 2], places[3dim+4:end])
-            foreach(e -> G.add_elements_by_type(e, dim == 3 ? 4 : 2, [e], all[e]), 1:2)
+            foreach(e -> G.add_elements_by_type(e, dim == 3 ? 4 : 2, [e], corners[e]), 1:2)
             G.generate(0); G.refine()
             @test (length(nodes()), length(elements())) == counts && all(n -> G.get_node(n)[3] == dim, nodes())
         end

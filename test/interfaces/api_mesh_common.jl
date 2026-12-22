@@ -25,6 +25,14 @@ function session(@nospecialize(action), options...)
     end
 end
 
+# Opens a mesh file and keeps its data and comments with the mesh; otherwise they become views.
+function open_with_data(path)
+    A.open(path); mesh = Tessella.read_mixed_msh(path)
+    lock(A.STATE_LOCK) do
+        A._replace_mesh_cache_locked!(mesh, A._higher_classification_from_data(mesh, "test"))
+    end
+end
+
 function open_source(text)
     mktempdir() do directory
         path = joinpath(directory, "model.geo")

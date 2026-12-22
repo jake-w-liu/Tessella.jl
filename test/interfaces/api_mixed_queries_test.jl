@@ -26,7 +26,8 @@ found(p, dim=-1) = G.get_element_by_coordinates(p..., dim, true)
             single(type, places)
             @testset "type $type" begin
                 hit = found(p)
-                @test hit[1:3] == (1, type, 1:n) && collect(hit[4:6]) ≈ uvw atol=tolerance
+                @test hit[1:3] == (1, type, 1:n)
+                @test collect(hit[4:6]) ≈ uvw atol=tolerance
                 hit[3][1] = 999
                 @test found(p)[3][1] == 1 && G.get_elements_by_coordinates(p..., -1, true) == [1]
                 @test local_place(p) ≈ uvw atol=tolerance
@@ -64,7 +65,7 @@ found(p, dim=-1) = G.get_element_by_coordinates(p..., dim, true)
         single(11, lagrange_nodes(11)); @test G.get_element_face_nodes(11, 3)[1:6] == [1, 3, 2, 7, 6, 5]
         single(12, lagrange_nodes(12)); @test G.get_element_face_nodes(12, 4)[1:9] == [1, 4, 3, 2, 10, 14, 12, 9, 21]
         # The tip of a pyramid, where its map has no inverse.
-        single(7, MAP * lagrange_nodes(7) .+ ORIGIN); tip = place(5)
+        single(7, MAP * lagrange_nodes(7) .+ ORIGIN); tip = G.get_nodes()[2][13:15]
         @test local_place(tip) ≈ [0, 0, 1] atol=1e-15
         @test found(tip)[2] == 7
         @test accepted(ArgumentError, [(G.get_jacobian, (1, [NaN, 0, 0])), (G.get_element_by_coordinates, (Inf, 0, 0)),

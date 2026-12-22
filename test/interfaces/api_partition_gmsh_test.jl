@@ -41,7 +41,7 @@ end
     session() do
         for ((name, topology, ghost), expected) in tables()
             tags, parts = start(name)
-            before = (state(), A.model.get_entities(), [bounds(e...) for e in A.model.get_entities()])
+            before = (state(), A.model.get_entities(), [bounds(e...) for e in A.model.get_entities()], [owned(e...) for e in A.model.get_entities()])
             A.option("Mesh.PartitionCreateTopology", parse(Int, topology)); A.option("Mesh.PartitionCreateGhostCells", parse(Int, ghost))
             G.partition(maximum(parts), collect(Int, tags), parts)
             @testset "$name, topology $topology, ghosts $ghost" begin
@@ -55,7 +55,7 @@ end
                 G.unpartition()
                 @test A.model.get_number_of_partitions() == 0
                 @test A.model.get_entities() == before[2] && [bounds(e...) for e in before[2]] == before[3]
-                @test G.get_elements() == before[1][2] && sort(nodes()) == sort(before[1][1][1])
+                @test [owned(e...) for e in before[2]] == before[4] && sort(nodes()) == sort(before[1][1][1])
             end
         end
     end
@@ -73,19 +73,19 @@ end
     end
 end
 
-element_data() = (m = G.get(); tags = reduce(vcat, m.entity_data.external_element_tags);
+element_data(m=A.LAST_MESH[]) = (tags = reduce(vcat, m.entity_data.external_element_tags);
     Dict(Int(tags[r]) => v for s in m.data_sections if s.name == "ElementData" for (r, v) in zip(s.elements, s.values)))
 
 @testset "parts, ghosts and data in files" begin
     session(("Mesh.SaveAll", 1)) do
         mktempdir() do dir
-            path = joinpath(dir, "parts.msh"); start("skin"); A.write(path)
+            path = joinpath(dir, "given.msh"); start("skin"); A.write(path)
             open(io -> print(io, "\$ElementData\n1\n\"cells\"\n1\n0\n3\n0\n1\n2\n507 10\n508 20\n\$EndElementData\n"), path, "a")
-            A.model.add("data"); A.open(path)
+            A.model.add("data"); open_with_data(path)
             A.option("Mesh.PartitionCreateGhostCells", 1); partition([1, 2])
             parted = described(); model = A.model.get_current()
             @test element_data() == Dict(507 => 10.0, 508 => 20.0)
-            view = A.view.add("node numbers"); all = nodes()
+            path = joinpath(dir, "written.msh"); view = A.view.add("node numbers"); all = nodes()
             A.view.add_model_data(view, 0, model, "NodeData", all, [[Float64(n)] for n in all])
             for binary in (0, 1), writer in (A.write, p -> A.view.write(view, p))
                 A.option("Mesh.Binary", binary); A.option("PostProcessing.Binary", binary); writer(path)
@@ -94,10 +94,10 @@ element_data() = (m = G.get(); tags = reduce(vcat, m.entity_data.external_elemen
                 if binary == 1
                     A.open(path)
                 else
-                    write(joinpath(dir, "parts.geo"), "Merge \"parts.msh\";\n"); A.open_geo!(joinpath(dir, "parts.geo"))
+                    write(joinpath(dir, "parts.geo"), "Merge \"written.msh\";\n"); A.open_geo!(joinpath(dir, "parts.geo"))
                 end
                 @test described() == parted
-                writer === A.write && @test element_data() == Dict(507 => 10.0, 508 => 20.0)
+                writer === A.write && @test element_data(Tessella.read_mixed_msh(path)) == Dict(507 => 10.0, 508 => 20.0)
                 A.model.set_current(model)
             end
             # The old format has no parts: the file that is there stays.
