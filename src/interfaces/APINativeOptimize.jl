@@ -289,11 +289,13 @@ function _merge_mesh_records_locked!(caller)
 end
 
 # A change of the whole mesh, with the elements added to it. If the change fails,
-# the mesh and the added elements are as before. With `need_cache`, a mesh that
-# only consists of added elements is left to the change itself.
+# the mesh and the added elements are as before. A mesh without entities cannot
+# take them. With `need_cache`, a mesh that only consists of added elements is
+# left to the change itself.
 function _joined_mesh_change(change::F,caller;need_cache::Bool=false) where {F}
     return lock(STATE_LOCK) do
-        need_cache && LAST_MESH[]===nothing && return change()
+        cached=LAST_MESH[]
+        (cached===nothing ? need_cache : _cached_classification_locked(cached)===nothing) && return change()
         return _mesh_change_locked() do
             _merge_mesh_records_locked!(caller)
             change()
