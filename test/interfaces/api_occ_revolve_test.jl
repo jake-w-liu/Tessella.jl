@@ -16,8 +16,7 @@
 # Layers machinery (the upstream `ExtrudeMesh` attachment). Partial
 # angles sweep sector topology: rim arcs, rotated "top" copies and the
 # two meridian caps bound the wedge. An axial circle sweeps a torus.
-# Partial turns with Layers reject an axis-touching profile before
-# binding any shape. A full turn drops the layer specification.
+# A full turn drops the layer specification.
 
 using Test
 using Tessella
@@ -485,12 +484,6 @@ end
         occ.add_line(pi_[3],pi_[4]),occ.add_line(pi_[4],pi_[1])]
     fh2=occ.add_plane_surface([occ.add_wire(eo),occ.add_wire(ei)])
     check(()->occ.revolve([(2,fh2)],0.0,0.0,0.0,0.0,0.0,1.0,2pi))
-    # Under Layers an axis-touching profile collapses the column
-    # machinery and rejects before any bind; a full turn has no Layers
-    # (see above), so only a partial one reaches that check.
-    _,_,fax=_meridian_rect(occ,0.0,2.0,0.0,1.0)
-    check(()->occ.revolve([(2,fax)],0.0,0.0,0.0,0.0,0.0,1.0,pi;
-        numElements=[4]))
     # Spindle disk and axis-parallel disk reject.
     dbad=occ.add_disk(0.5,0.0,0.0,1.0,1.0;zAxis=[0.0,1.0,0.0])
     check(()->occ.revolve([(2,dbad)],0.0,0.0,0.0,0.0,0.0,1.0,2pi))
@@ -591,6 +584,41 @@ end
     element_types,_,_=A.mesh.get_elements(3,solid_tag)
     @test 6 in element_types
     @test !(4 in element_types)
+end
+
+# A Point on the axis stays where it is: the cells beside it lose an edge or
+# a face. Cells by type and nodes of Gmsh 4.15.2, and the volume or area of
+# the turned profile with flat layers.
+@testset "Layers of a $name on the axis, recombined $recombine" for
+        (name,corners,lc,angle,layers,recombine,cells,nodes,size) in (
+        ("square with a side",[(0,0),(1,0),(1,1),(0,1)],0.25,pi/2,6,false,Dict(4=>708),187,3sin(pi/12)),
+        ("square with a side",[(0,0),(1,0),(1,1),(0,1)],0.25,pi/2,6,true,Dict(4=>24,6=>204,7=>36),187,3sin(pi/12)),
+        ("triangle with a side",[(0,0),(1,0),(0,1)],0.3,pi/2,5,false,Dict(4=>285),89,5sin(pi/10)/6),
+        ("triangle with a side",[(0,0),(1,0),(0,1)],0.3,pi/2,5,true,Dict(4=>20,6=>75,7=>20),89,5sin(pi/10)/6),
+        ("triangle with a corner",[(0,0),(1,-0.5),(1,0.5)],0.3,pi/3,3,true,Dict(6=>45,7=>3),57,sin(pi/9)),
+        ("radius with an end",[(0,0),(1,0)],0.2,pi/2,4,false,Dict(2=>36),26,2sin(pi/8)),
+        ("radius with an end",[(0,0),(1,0)],0.2,pi/2,4,true,Dict(2=>4,3=>16),26,2sin(pi/8)),
+        ("slanted line with an end",[(0,0),(1,1)],0.2,pi/2,4,false,Dict(2=>60),41,
+            2hypot(sin(pi/8),sin(pi/8),1-cos(pi/8))))
+    occ=_occ_setup()
+    try
+        A.option("General.Terminal",0)
+        points=[occ.add_point(x,y,0;meshSize=lc) for (x,y) in corners]
+        dim=length(points)==2 ? 1 : 2
+        curves=[occ.add_line(points[k],points[mod1(k+1,end)]) for k in 1:(dim==1 ? 1 : length(points))]
+        profile=dim==2 ? occ.add_plane_surface([occ.add_curve_loop(curves)]) : only(curves)
+        occ.revolve([(dim,profile)],0,0,0,0,1,0,angle;numElements=[layers],recombine)
+        occ.synchronize()
+        A.mesh.generate(dim+1)
+        types,tags,_=A.mesh.get_elements(dim+1)
+        @test Dict(type=>length(list) for (type,list) in zip(types,tags))==cells
+        @test length(A.mesh.get_nodes()[1])==nodes
+        qualities=A.mesh.get_element_qualities(reduce(vcat,tags),"volume")
+        @test all(>(0),qualities)
+        @test sum(qualities)≈size rtol=1e-9
+    finally
+        A.finalize()
+    end
 end
 
 @testset "A center-form arc revolved by a partial turn rotates its native record" begin

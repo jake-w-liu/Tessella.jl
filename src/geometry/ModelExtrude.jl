@@ -2051,7 +2051,7 @@ function _extrude_top_mesh(m::GeoModel,t::Int,params::_GeoExtrudeParams,
         for (i,(x,y,z)) in enumerate(coords)
             out[1,i]=x;out[2,i]=y;out[3,i]=z
         end
-        mesh=Mesh(out;tris=nodes)
+        mesh=_extrude_orient_top(m,t,src,Mesh(out;tris=nodes),caller)
         source_tags=srcmesh isa MixedMesh && srcmesh.entity_data!==nothing ?
             srcmesh.entity_data.external_node_tags : UInt64[]
         return _return_production ? _ExtrudeMeshProduction(mesh,lookup,source_tags,reshape(remap,1,:)) : mesh
@@ -2075,9 +2075,20 @@ function _extrude_top_mesh(m::GeoModel,t::Int,params::_GeoExtrudeParams,
     for (i,(x,y,z)) in enumerate(coords)
         out[1,i]=x;out[2,i]=y;out[3,i]=z
     end
-    mesh=MixedMesh(out,blocks)
+    mesh=_extrude_orient_top(m,t,src,MixedMesh(out,blocks),caller)
     source_tags=srcmesh.entity_data===nothing ? UInt64[] : srcmesh.entity_data.external_node_tags
     return _return_production ? _ExtrudeMeshProduction(mesh,lookup,source_tags,reshape(remap,1,:)) : mesh
+end
+
+# Turns the copy of Surface `src` to the normal of its own OpenCASCADE Surface
+# `t`: the end face of a revolution faces out of the solid. A Volume of the same
+# pass takes `t` as Gmsh copied it, in the winding `src` had before Gmsh
+# oriented it.
+function _extrude_orient_top(m::GeoModel,t::Int,src::Int,copied,caller::AbstractString)
+    mesh=_model_orientation_canonical_occ(m,t,copied,caller)
+    _model_clear_orientation_flip!(m,t)
+    _model_orientation_flipped(m,src)==(mesh===copied) && _model_record_orientation_flip!(m,t)
+    return mesh
 end
 
 # Per-source-node level columns for the volume sweep — upstream's
@@ -2260,6 +2271,12 @@ function _extrude_volume_sweep(m::GeoModel,t::Int,params::_GeoExtrudeParams,
                 end
             end
         end
+    end
+    if _model_orientation_flipped(m,src)
+        # Gmsh sweeps the source before it turns the cells to the normal of
+        # the Surface; which diagonals the subdivision takes depends on it.
+        map!(((a,b,c),)->(a,c,b),tricells,tricells)
+        map!(((a,b,c,d),)->(a,d,c,b),quadcells,quadcells)
     end
     recombine=params.recombine
     for cell in tricells,l in 1:nlev-1
