@@ -1060,11 +1060,14 @@ end
 # `BRep_Tool::CurveOnSurface(E, F)` as stored on `face_g`: `which=1` reads the
 # FORWARD-orientation pcurve (`PCurve`), `which=0` the REVERSED one
 # (`PCurve2` on a closed-surface record, otherwise the same single pcurve).
+# Gmsh keeps the edge as OpenCASCADE first meets it, so for an entry marked
+# `first=:reversed` (a torus's equator) the two are exchanged.
 # `nothing` when the edge carries no pcurve on this face.
 function _occ_edge_pcurve_on_face(face_g, edge_tag::Int, which::Int)
     e=get(face_g.pcurves,edge_tag,nothing)
     e===nothing && return nothing
-    return which==1 ? e.fwd : (e.rev===nothing ? e.fwd : e.rev)
+    forward=(which==1)!=(get(e,:first,:forward)===:reversed)
+    return forward || e.rev===nothing ? e.fwd : e.rev
 end
 
 # `OCCEdge::reparamOnFace`: the edge's face pcurve evaluated at the edge
