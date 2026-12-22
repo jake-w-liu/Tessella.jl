@@ -97,10 +97,16 @@ end
 @testset "GEO PartitionMesh option combinations" begin
     seen = Dict{Tuple{Int,Int},NamedTuple}()
     for (topo,ghost) in ((0,0),(0,1),(1,0),(1,1))
-        ex = _pm_execute("Mesh.PartitionCreateTopology=$topo;\n" *
-                         "Mesh.PartitionCreateGhostCells=$ghost;\n" *
-                         "PartitionMesh(3);\n")
-        mesh = ex.mesh
+        saved = mktempdir() do directory
+            out = replace(joinpath(directory,"out.msh"),"\\"=>"/")
+            ex = _pm_execute("Mesh.PartitionCreateTopology=$topo;\n" *
+                             "Mesh.PartitionCreateGhostCells=$ghost;\n" *
+                             "PartitionMesh(3);\nSave \"$out\";\n")
+            (ex.mesh,read(out,String))
+        end
+        mesh,text = saved
+        # Ghost entities are declared in $PartitionedEntities only.
+        @test occursin("\$Entities\n8 12 6 1\n",text)
         @test mesh.partition_data.num_partitions == 3
         n_interface = count(keys(mesh.partition_data.entities)) do key
             key[1]==2 && length(mesh.partition_data.entities[key].partitions)>1

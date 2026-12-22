@@ -2743,6 +2743,85 @@ end
     @test ElementsUnderTest.validate(plain).ok
 end
 
+# Part 1 of two tetrahedra, as Gmsh 4.15.2 writes it with
+# Mesh.PartitionCreateGhostCells and Mesh.PartitionSplitMeshFiles. Volume 4 holds
+# the ghost tetrahedron. Only $PartitionedEntities declares it: Gmsh loses the
+# ghost elements of an entity that $Entities lists too.
+const GMSH_GHOST_PART="""
+\$MeshFormat
+4.1 0 8
+\$EndMeshFormat
+\$Entities
+0 0 0 1
+1 0 0 0 0 0 0 0 0
+\$EndEntities
+\$PartitionedEntities
+2
+2
+4 1
+5 2
+0 0 1 2
+1 3 1 2 1 2 0 0 0 1 1 1 0 0
+2 3 1 1 2 0 0 0 1 1 1 0 1 -1
+3 3 1 1 1 0 0 0 1 1 1 0 1 1
+\$EndPartitionedEntities
+\$Nodes
+4 5 1 5
+2 1 0 3
+2
+4
+3
+1 0 0
+0 0 1
+0 1 0
+3 2 0 1
+1
+0 0 0
+3 3 0 1
+5
+1 1 1
+3 4 0 0
+\$EndNodes
+\$Elements
+3 3 1 3
+2 1 2 1
+3 2 4 3
+3 3 4 1
+2 2 3 4 5
+3 4 4 1
+1 1 2 3 4
+\$EndElements
+\$GhostElements
+1
+1 2 1 1
+\$EndGhostElements
+"""
+
+@testset "MSH4 ghost entities have no record in Entities" begin
+    mktempdir() do directory
+        path=joinpath(directory,"gmsh.msh");write(path,GMSH_GHOST_PART)
+        part=ElementsUnderTest.read_mixed_msh(path)
+        @test ElementsUnderTest.validate(part).ok
+        @test part.partition_data.ghost_entities==[(4,1),(5,2)]
+        @test part.entity_data.entities[(3,4)].bbox==(0,0,0,1,1,1)
+        for binary in (false,true)
+            out=joinpath(directory,"written-$binary.msh")
+            ElementsUnderTest.write_mixed_msh(out,part;binary)
+            counts=open(out) do io
+                readuntil(io,"\$Entities\n")
+                binary ? [read(io,UInt64) for _ in 1:4] : parse.(Int,split(readline(io)))
+            end
+            @test counts==[0,0,0,1]
+            again=ElementsUnderTest.read_mixed_msh(out)
+            @test again.partition_data.ghost_entities==[(4,1),(5,2)]
+            @test again.entity_data.block_entities==part.entity_data.block_entities
+            ghost=only(again.partition_data.ghost_elements)
+            @test (ghost.partition,ghost.ghost_partitions)==(2,[1])
+            @test reduce(vcat,again.entity_data.external_element_tags)[ghost.element]==1
+        end
+    end
+end
+
 @testset "MSH4 partition metadata rejects malformed input" begin
     directory=mktempdir()
     path=joinpath(directory,"ghost-without-partitions.msh")

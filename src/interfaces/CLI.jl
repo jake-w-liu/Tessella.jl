@@ -2412,19 +2412,14 @@ function _partition_view(mesh::MixedMesh,partition::Int)
     count=Int(pdata.num_partitions)
     1<=partition<=count || throw(ArgumentError(
         "$caller: partition $partition is outside 1:$count"))
-    # Ghost entities live at the mesh's top dimension; their declared entity
-    # rows carry the `(dim, tag)` placement upstream keeps in ghost records.
+    # Ghost entities have the dimension of the mesh. An entity of a lower
+    # dimension can carry the same tag.
     topdim=maximum((_partition_dim(block) for block in mesh.blocks);init=0)
     ghost_owner=Dict{Tuple{Int,Int},Int}()    # (dim,tag) -> receiving partition
     ghost_key=Dict{Int,Tuple{Int,Int}}()      # partition -> (dim,tag)
     for (tag,part) in pdata.ghost_entities
-        dim=topdim
-        for d in 0:3
-            (haskey(data.entities,(d,Int(tag))) ||
-             haskey(pdata.entities,(d,Int(tag)))) && (dim=d;break)
-        end
-        ghost_owner[(dim,Int(tag))]=Int(part)
-        ghost_key[Int(part)]=(dim,Int(tag))
+        ghost_owner[(topdim,Int(tag))]=Int(part)
+        ghost_key[Int(part)]=(topdim,Int(tag))
     end
     starts=Vector{Int}(undef,length(mesh.blocks)+1);starts[1]=1
     for (bi,block) in pairs(mesh.blocks)
@@ -2516,8 +2511,7 @@ function _partition_view(mesh::MixedMesh,partition::Int)
     end
     # The view's entity table holds the source's global entities — upstream
     # keeps the original `$Entities` section — plus the ghost entity the
-    # partition's ghost copies land on (Tessella declares ghost entities
-    # there; a Gmsh file that omitted it gets a synthesized record).
+    # partition's ghost copies land on, which a mesh read from a file lacks.
     entities=copy(data.entities)
     if !isempty(ghost_cells)
         key=get(ghost_key,partition,nothing)

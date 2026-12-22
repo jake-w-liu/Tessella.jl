@@ -226,4 +226,149 @@ end
     end
 end
 
+# Ghost entities with their elements and the parts these belong to.
+function ghost_entities()
+    model = Tessella.gmsh.model
+    return Dict(e => Dict(zip(model.mesh.getGhostElements(e...)...)) for e in model.getEntities()
+                if startswith(model.getType(e...), "Ghost"))
+end
+
+@testset "ghost cells of a $(dim)-D mesh are kept in a file" for dim in (2, 3)
+    gmsh = Tessella.gmsh
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("b"); gmsh.model.occ.addBox(0, 0, 0, 1, 1, 1); gmsh.model.occ.synchronize()
+        foreach(e -> gmsh.model.mesh.setTransfiniteCurve(e[2], 4), gmsh.model.getEntities(1))
+        foreach(e -> gmsh.model.mesh.setTransfiniteSurface(e[2]), gmsh.model.getEntities(2))
+        gmsh.model.mesh.setTransfiniteVolume(1); gmsh.model.mesh.generate(dim)
+        gmsh.option.setNumber("Mesh.PartitionCreateGhostCells", 1); gmsh.model.mesh.partition(3)
+        ghosts = ghost_entities()
+        @test length(ghosts) == 3 && all(e -> e[1] == dim, keys(ghosts))
+        @test all(!isempty, values(ghosts))
+        mktempdir() do dir
+            for binary in (0, 1)
+                path = joinpath(dir, "ghosts$binary.msh")
+                gmsh.option.setNumber("Mesh.Binary", binary); gmsh.write(path)
+                counts = open(path) do io
+                    readuntil(io, "\$Entities\n")
+                    binary == 1 ? [read(io, UInt64) for _ in 1:4] : parse.(Int, split(readline(io)))
+                end
+                @test counts == [8, 12, 6, 1]    # as in Gmsh's file: no part and no ghost entity
+                gmsh.open(path)
+                @test ghost_entities() == ghosts
+            end
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
+# Data rows and ghost cells of a written file: name => (tags, values), and
+# (element, its part, parts where it is a ghost).
+function file_rows(path)
+    file = Tessella.Elements.read_mixed_msh(path)
+    nodes = file.entity_data.external_node_tags
+    elements = reduce(vcat, file.entity_data.external_element_tags)
+    tetrahedra = elements[[Tessella.Elements.msh_dimension(b.msh) == 3 for b in file.blocks for _ in b.tags]]
+    rows = Dict(s.name => (s.name == "NodeData" ? nodes[s.nodes] : elements[s.elements], s.values)
+                for s in file.data_sections)
+    ghosts = Set((elements[g.element], g.partition, g.ghost_partitions) for g in file.partition_data.ghost_elements)
+    return nodes, tetrahedra, rows, ghosts
+end
+
+@testset "data and ghost cells of a file follow their elements" begin
+    gmsh = Tessella.gmsh
+    gmsh.initialize()
+    mktempdir() do dir
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.option.setNumber("Mesh.PartitionCreateGhostCells", 1)
+        mesh = parted_box()
+        path = joinpath(dir, "box.msh"); gmsh.write(path)
+        nodes = mesh.getNodes()[1]; tetrahedra = unique(mesh.getElementsByType(4)[1])
+        # Every value is the tag of its node or element.
+        open(path, "a") do io
+            for (name, tags, width) in (("NodeData", nodes, 1), ("ElementData", tetrahedra, 1),
+                                        ("ElementNodeData", tetrahedra, 4))
+                println(io, "\$$name\n1\n\"$name\"\n1\n0\n3\n0\n1\n", length(tags))
+                foreach(t -> println(io, t, name == "ElementNodeData" ? " 4" : "", " $t"^width), tags)
+                println(io, "\$End$name")
+            end
+        end
+        ghosts = file_rows(path)[4]
+        element = first(first(ghosts))
+        part = minimum(t for (_, t) in gmsh.model.getEntities(3) if gmsh.model.getType(3, t) == "Partition volume")
+        surface = minimum(t for (_, t) in gmsh.model.getEntities(2) if startswith(gmsh.model.getType(2, t), "Partition"))
+        for (change, left) in ((() -> nothing, 162),
+                (() -> mesh.removeElements(mesh.getElement(element)[3:4]..., [element]), 161),
+                (() -> mesh.removeElements(2, surface), 162),
+                (() -> mesh.removeElements(3, part), 108),
+                (() -> mesh.clear([(3, part)]), 108),
+                (() -> mesh.reorderElements(4, part, 53:-1:0), 162))
+            gmsh.open(path); change()
+            written = joinpath(dir, "written.msh"); gmsh.write(written)
+            points, cells, rows, kept = file_rows(written)
+            @test length(cells) == left
+            for (name, tags, width) in (("NodeData", points, 1), ("ElementData", cells, 1),
+                                        ("ElementNodeData", cells, 4))
+                @test rows[name][2] == repeat(rows[name][1]; inner=width)
+                @test Set(rows[name][1]) == intersect(Set(tags), Set(name == "NodeData" ? nodes : tetrahedra))
+            end
+            @test !isempty(kept) && kept == filter(g -> g[1] in cells, ghosts)
+        end
+    end
+    gmsh.finalize()
+end
+
+# Type, parent, partitions, elements and their nodes of every part.
+function part_table()
+    model = Tessella.gmsh.model
+    return Dict(e => (model.getType(e...), model.getParent(e...), model.getPartitions(e...),
+                      (reduce(vcat, rows; init=UInt64[]) for rows in model.mesh.getElements(e...)[2:3])...)
+                for e in model.getEntities() if startswith(model.getType(e...), "Partition"))
+end
+
+# Ghost cells by the sum of their corners, with the part each one belongs to.
+function ghost_places()
+    mesh = Tessella.gmsh.model.mesh
+    tags, x, _ = mesh.getNodes()
+    node = Dict(t => x[3i-2:3i] for (i, t) in enumerate(tags))
+    return Dict(e => Dict(round.(sum(node[n] for n in mesh.getElement(t)[2][1:4]); digits=6) => p for (t, p) in cells)
+                for (e, cells) in ghost_entities())
+end
+
+@testset "a changed mesh keeps its parts, in memory and in a file" begin
+    gmsh = Tessella.gmsh
+    gmsh.initialize()
+    mktempdir() do dir
+        gmsh.option.setNumber("General.Terminal", 0)
+        path = joinpath(dir, "parts.msh"); mesh = gmsh.model.mesh
+        part() = minimum(e for e in gmsh.model.getEntities(3) if gmsh.model.getType(e...) == "Partition volume")
+        # Nodes, and cells of the parts by dimension, are Gmsh 4.15.2's.
+        for (change, nodes, cells) in ((() -> mesh.setOrder(2), 343, [17, 60, 140, 162]),
+                (() -> mesh.setOrder(4), 2197, [17, 60, 140, 162]),
+                (() -> mesh.refine(), 343, [17, 120, 560, 1296]),
+                (() -> mesh.generate(1), 46, [17, 60, 0, 0]),
+                (() -> mesh.reclassifyNodes(), 64, [17, 60, 140, 162]),
+                (() -> gmsh.model.removeEntities([part()]), 64, [17, 60, 140, 108]))
+            parted_box(); change()
+            table = part_table()
+            @test [sum(length(r[4]) for ((d, _), r) in table if d == dim) for dim in 0:3] == cells
+            @test length(union((r[5] for r in values(table))...)) == nodes
+            gmsh.write(path); gmsh.open(path)
+            @test part_table() == table
+        end
+        # A cell of another order is the same ghost.
+        gmsh.option.setNumber("Mesh.PartitionCreateGhostCells", 1)
+        parted_box(); ghosts = ghost_places()
+        for order in (2, 3, 1)
+            mesh.setOrder(order)
+            @test ghost_places() == ghosts
+        end
+        gmsh.write(path); gmsh.open(path)
+        @test ghost_places() == ghosts
+    end
+    gmsh.finalize()
+end
+
 end

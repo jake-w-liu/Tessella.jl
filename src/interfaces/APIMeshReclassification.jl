@@ -26,7 +26,10 @@ function _reclassify_row_maps(source,target,plan)
     return node_map,cell_map
 end
 
-function _reclassify_remap_sections(source,node_map,cell_map,caller)
+# The maps give the new row of each node and cell of `source`, 0 for a removed
+# one. `merged_nodes` is the node map for the nodes listed with an element, which
+# differs where a node was joined with another one.
+function _reclassify_remap_sections(source,node_map,cell_map,caller;merged_nodes=node_map)
     sections=Elements.MshDataSection[]
     for section in source.data_sections
         nodes=Int32[];cells=Int32[];widths=Int32[];values=Float64[]
@@ -46,7 +49,7 @@ function _reclassify_remap_sections(source,node_map,cell_map,caller)
                         push!(widths,Int32(width))
                         if !section.implicit_nodes
                             for position in node_offset+1:node_offset+width
-                                mapped=node_map[section.nodes[position]]
+                                mapped=merged_nodes[section.nodes[position]]
                                 mapped!=0 || throw(ArgumentError(
                                     "$caller: retained ElementNodeData references a removed node"))
                                 push!(nodes,mapped)
@@ -77,17 +80,20 @@ function _reclassify_data_sections(source,target,plan,caller)
 end
 
 function _reclassify_partition_data(source,target,plan,caller)
-    previous=source.partition_data
-    previous===nothing && return nothing
+    source.partition_data===nothing && return nothing
     _,cell_map=_reclassify_row_maps(source,target,plan)
+    return _reclassify_remap_ghosts(source.partition_data,cell_map)
+end
+
+function _reclassify_remap_ghosts(partition,cell_map)
     ghosts=Elements.MixedGhostElement[]
-    for ghost in previous.ghost_elements
+    for ghost in partition.ghost_elements
         mapped=cell_map[ghost.element]
         mapped==0 && continue
         push!(ghosts,Elements.MixedGhostElement(mapped,ghost.partition,ghost.ghost_partitions))
     end
-    return Elements.MixedPartitionData(previous.num_partitions;
-        entities=previous.entities,ghost_entities=previous.ghost_entities,ghost_elements=ghosts)
+    return Elements.MixedPartitionData(partition.num_partitions;
+        entities=partition.entities,ghost_entities=partition.ghost_entities,ghost_elements=ghosts)
 end
 
 # A plan lists every live entity. The entities of the parts belong to the
@@ -180,11 +186,17 @@ function _reclassify_nodes_plan(model,cached,class,caller;node_max,element_max,
         # Preserve imported names while including new physical groups from
         # the detached model (e.g. freshly stored homology chains).
         physical_names=merge(actual.physical_names,mesh.physical_names)
+        partition_data=_reclassify_partition_data(actual,mesh,plan,caller)
+        data=mesh.entity_data
+        entity_data=partition_data===nothing ? data : Elements._native_mixed_entity_data(
+            _reclassify_global_entities(data.entities,partition_data);
+            node_entities=data.node_entities,node_parametric=data.node_parametric,
+            external_node_tags=data.external_node_tags,block_entities=data.block_entities,
+            external_element_tags=data.external_element_tags)
         preserved=MixedMesh(mesh.coords,mesh.blocks;physical_names,
-            entity_data=mesh.entity_data,elementary_entities=mesh.elementary_entities,
+            entity_data,elementary_entities=mesh.elementary_entities,
             periodic_links=mesh.periodic_links,ancillary_sections=actual.ancillary_sections,
-            data_sections=_reclassify_data_sections(actual,mesh,plan,caller),
-            partition_data=_reclassify_partition_data(actual,mesh,plan,caller))
+            data_sections=_reclassify_data_sections(actual,mesh,plan,caller),partition_data)
         plan=merge(plan,(mesh=preserved,class=_mixed_rebind_class(plan.class,preserved),))
     end
     previous=staged.meshing.mesh_authority

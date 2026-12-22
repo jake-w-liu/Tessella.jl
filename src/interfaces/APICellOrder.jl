@@ -191,6 +191,14 @@ function _native_order_surface_value(m,tag::Int,parameter)
     return Float64[point[1],point[2],point[3]]
 end
 
+# New nodes are placed on the geometry of a surface. A discrete surface without
+# parametrization and a part of a surface have none, so their cells stay straight.
+function _native_order_on_surface(m,owner)
+    owner[1]==2 || return false
+    surface=(2,Int(owner[2]))
+    return !_dim01_fully_discrete(m,surface) && !_dim01_partition_entity(m,surface)
+end
+
 function _native_order_edge_supports!(edges,coefficients,assembly,m,cell,order,linear)
     spec=msh_spec(cell.msh)
     primary=Elements.msh_num_nodes(msh_type(spec.family,1))
@@ -211,8 +219,7 @@ function _native_order_edge_supports!(edges,coefficients,assembly,m,cell,order,l
         coefficient=get!(coefficients,spec.order) do
             _dim01_native_line_coefficients(spec.order)
         end
-        geometric=!linear && cell.owner[1]==2 &&
-            !_dim01_fully_discrete(m,(2,Int(cell.owner[2])))
+        geometric=!linear && _native_order_on_surface(m,cell.owner)
         first_uv=geometric ? _native_order_surface_uv(m,assembly,first,cell.owner[2]) : nothing
         last_uv=geometric ? _native_order_surface_uv(m,assembly,last,cell.owner[2]) : nothing
         local_supports=Int32[]
@@ -299,7 +306,7 @@ function _native_order_face_supports!(faces,edges,placement,assembly,m,cell,corn
     rows=get!(placement,(family,order)) do
         _native_inner_rows(family,order)
     end
-    geometric=!linear && cell.owner[1]==2 && !_dim01_fully_discrete(m,(2,Int(cell.owner[2])))
+    geometric=!linear && _native_order_on_surface(m,cell.owner)
     supports=_native_order_inner_nodes!(assembly,m,cell.owner,boundary,rows,geometric)
     slots=Dict{_NativeOrderSlotKey,Int32}()
     for (q,node) in zip(coordinates,supports)

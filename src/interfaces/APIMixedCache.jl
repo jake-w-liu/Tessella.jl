@@ -1022,21 +1022,54 @@ function _mixed_with_coordinates(mesh,coords;blocks=mesh.blocks)
         data_sections=mesh.data_sections,partition_data=mesh.partition_data)
 end
 
+# New row of each old one, 0 for a row that is not in `kept`.
+function _mixed_row_map(count,kept)
+    rows=zeros(Int32,count)
+    for (new,old) in enumerate(kept)
+        rows[old]=Int32(new)
+    end
+    return rows
+end
+
+# Data sections and ghost cells name nodes and cells by row. They follow their
+# rows and are removed with them.
+function _mixed_remap_file_rows(mesh,node_order,selections,cell_map,merged_nodes)
+    sections=mesh.data_sections;partition=mesh.partition_data
+    ghosts=partition!==nothing && !isempty(partition.ghost_elements)
+    unchanged=node_order===nothing && selections===nothing && cell_map===nothing
+    (unchanged || (isempty(sections) && !ghosts)) && return sections,partition
+    if cell_map===nothing
+        cells=[size(block.nodes,2) for block in mesh.blocks]
+        kept=selections===nothing ? (1:sum(cells;init=0)) :
+            [first+column for (first,columns) in zip(cumsum(cells).-cells,selections)
+             for column in columns]
+        cell_map=_mixed_row_map(sum(cells;init=0),kept)
+    end
+    if !isempty(sections)
+        node_map=_mixed_row_map(nnodes(mesh),node_order===nothing ? (1:nnodes(mesh)) : node_order)
+        sections=_reclassify_remap_sections(mesh,node_map,cell_map,"API mesh update";
+            merged_nodes=merged_nodes===nothing ? node_map : merged_nodes)
+    end
+    ghosts && (partition=_reclassify_remap_ghosts(partition,cell_map))
+    return sections,partition
+end
+
+# `node_order` lists the nodes that stay and `selections` the columns that stay in
+# each block, both in their new order. `cell_map` gives the new row of every cell
+# if cells move between blocks, and `merged_nodes` that of every node if nodes are
+# joined.
 function _mixed_rebuild_metadata(mesh,blocks;node_order=nothing,selections=nothing,
         node_entities=nothing,node_parametric=nothing,external_node_tags=nothing,
         external_element_tags=nothing,block_entities=nothing,coords=nothing,
-        periodic_links=nothing,keep_empty_blocks::Bool=false)
+        periodic_links=nothing,keep_empty_blocks::Bool=false,cell_map=nothing,
+        merged_nodes=nothing)
     order=node_order===nothing ? collect(1:nnodes(mesh)) : node_order
     coordinates=coords===nothing ? mesh.coords[:,order] : coords
     if periodic_links===nothing
         if node_order===nothing || isempty(mesh.periodic_links)
             periodic_links=mesh.periodic_links
         else
-            remap=zeros(Int32,nnodes(mesh))
-            for (new,old) in enumerate(order)
-                remap[old]=Int32(new)
-            end
-            periodic_links=_mixed_remap_periodic_nodes(mesh,remap,
+            periodic_links=_mixed_remap_periodic_nodes(mesh,_mixed_row_map(nnodes(mesh),order),
                 "API mesh node selection";drop_removed=true)
         end
     end
@@ -1058,10 +1091,11 @@ function _mixed_rebuild_metadata(mesh,blocks;node_order=nothing,selections=nothi
             block_entities=owners[kept_blocks],external_element_tags=cells[kept_blocks])
     end
     elementary=data===nothing ? nothing : data.block_entities
+    data_sections,partition_data=_mixed_remap_file_rows(mesh,node_order,selections,cell_map,merged_nodes)
     return MixedMesh(coordinates,blocks[kept_blocks];physical_names=mesh.physical_names,
         entity_data=data,elementary_entities=elementary,
         periodic_links=periodic_links,ancillary_sections=mesh.ancillary_sections,
-        data_sections=mesh.data_sections,partition_data=mesh.partition_data)
+        data_sections,partition_data)
 end
 
 function _mixed_affine_cache(mesh,class,matrix,translation,mask=nothing;orientation)
@@ -1134,15 +1168,17 @@ function _mixed_reorder(mesh,class,msh,entity,ordering,caller)
     weights=[copy(block.tags) for block in mesh.blocks]
     public=class.public_tags
     labels=[_cache_element_tags(public,offset .+ axes(cells,2)) for (_,_,offset,cells,_) in catalog]
+    cell_map=collect(Int32,1:sum(length,labels;init=0))
     for (destination,source) in zip(positions,positions[permutation.+1])
         target_block,target_column=destination
         source_block,source_column=source
         nodes[target_block][:,target_column]=mesh.blocks[source_block].nodes[:,source_column]
         weights[target_block][target_column]=mesh.blocks[source_block].tags[source_column]
         labels[target_block][target_column]=_cache_element_tag(public,catalog[source_block][3]+source_column)
+        cell_map[catalog[source_block][3]+source_column]=catalog[target_block][3]+target_column
     end
     blocks=ElementBlock[ElementBlock(block.msh,nodes[bi],weights[bi]) for (bi,block) in enumerate(mesh.blocks)]
-    replacement=_mixed_rebuild_metadata(mesh,blocks;external_element_tags=labels)
+    replacement=_mixed_rebuild_metadata(mesh,blocks;external_element_tags=labels,cell_map)
     new_class=_mixed_rebind_class(class,replacement)
     if replacement.entity_data===nothing && public!==nothing
         new_class=_classification_with_public_tags(new_class,_cache_public_tags(replacement;
