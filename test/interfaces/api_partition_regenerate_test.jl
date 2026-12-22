@@ -264,4 +264,60 @@ end
     end
 end
 
+# Data rows and ghost cells of a written file: name => (tags, values), and
+# (element, its part, parts where it is a ghost).
+function file_rows(path)
+    file = Tessella.Elements.read_mixed_msh(path)
+    nodes = file.entity_data.external_node_tags
+    elements = reduce(vcat, file.entity_data.external_element_tags)
+    tetrahedra = elements[[Tessella.Elements.msh_dimension(b.msh) == 3 for b in file.blocks for _ in b.tags]]
+    rows = Dict(s.name => (s.name == "NodeData" ? nodes[s.nodes] : elements[s.elements], s.values)
+                for s in file.data_sections)
+    ghosts = Set((elements[g.element], g.partition, g.ghost_partitions) for g in file.partition_data.ghost_elements)
+    return nodes, tetrahedra, rows, ghosts
+end
+
+@testset "data and ghost cells of a file follow their elements" begin
+    gmsh = Tessella.gmsh
+    gmsh.initialize()
+    mktempdir() do dir
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.option.setNumber("Mesh.PartitionCreateGhostCells", 1)
+        mesh = parted_box()
+        path = joinpath(dir, "box.msh"); gmsh.write(path)
+        nodes = mesh.getNodes()[1]; tetrahedra = unique(mesh.getElementsByType(4)[1])
+        # Every value is the tag of its node or element.
+        open(path, "a") do io
+            for (name, tags, width) in (("NodeData", nodes, 1), ("ElementData", tetrahedra, 1),
+                                        ("ElementNodeData", tetrahedra, 4))
+                println(io, "\$$name\n1\n\"$name\"\n1\n0\n3\n0\n1\n", length(tags))
+                foreach(t -> println(io, t, name == "ElementNodeData" ? " 4" : "", " $t"^width), tags)
+                println(io, "\$End$name")
+            end
+        end
+        ghosts = file_rows(path)[4]
+        element = first(first(ghosts))
+        part = minimum(t for (_, t) in gmsh.model.getEntities(3) if gmsh.model.getType(3, t) == "Partition volume")
+        surface = minimum(t for (_, t) in gmsh.model.getEntities(2) if startswith(gmsh.model.getType(2, t), "Partition"))
+        for (change, left) in ((() -> nothing, 162),
+                (() -> mesh.removeElements(mesh.getElement(element)[3:4]..., [element]), 161),
+                (() -> mesh.removeElements(2, surface), 162),
+                (() -> mesh.removeElements(3, part), 108),
+                (() -> mesh.clear([(3, part)]), 108),
+                (() -> mesh.reorderElements(4, part, 53:-1:0), 162))
+            gmsh.open(path); change()
+            written = joinpath(dir, "written.msh"); gmsh.write(written)
+            points, cells, rows, kept = file_rows(written)
+            @test length(cells) == left
+            for (name, tags, width) in (("NodeData", points, 1), ("ElementData", cells, 1),
+                                        ("ElementNodeData", cells, 4))
+                @test rows[name][2] == repeat(rows[name][1]; inner=width)
+                @test Set(rows[name][1]) == intersect(Set(tags), Set(name == "NodeData" ? nodes : tetrahedra))
+            end
+            @test !isempty(kept) && kept == filter(g -> g[1] in cells, ghosts)
+        end
+    end
+    gmsh.finalize()
+end
+
 end

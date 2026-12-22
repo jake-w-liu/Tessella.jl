@@ -34,7 +34,7 @@ function _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller,tol)
                             for block in cached.blocks]
         links=_mixed_remap_periodic_nodes(cached,remap,caller)
         mesh=_mixed_rebuild_metadata(cached,blocks;node_order=findall(keep),
-                                     periodic_links=links)
+                                     merged_nodes=remap,periodic_links=links)
         new_class=class===nothing ? nothing : _mixed_rebind_class(class,mesh;
             node_entities=class.node_entities[keep],primary_map=remap,
             public_node_tags=public_tags===nothing ? nothing : public_tags.node_tags[keep])
