@@ -186,6 +186,30 @@ const _COMPILED_REGRESSIONS = (
     "structured/transfinite_volume_gmsh_corners_test.jl",
     "core/msh_ascii_scan_test.jl",
     "interfaces/io_stl_binary_test.jl",
+    # Their allocation, timing and compiled-only checks are guarded by
+    # `Base.JLOptions().compile_enabled` and never run with --compile=min.
+    "core/mesh_coordinate_cancellation_test.jl",
+    "core/predicates_expansion_incircle_test.jl",
+    "core/predicates_sos_minors_test.jl",
+    "fields/threshold_interval_precision_test.jl",
+    "geometry/geo_exact_extrusion_parametrization_test.jl",
+    "geometry/metric_area_sign_test.jl",
+    "geometry/model_high_order_arc_midpoint_test.jl",
+    "geometry/model_volume_boundary_cache_test.jl",
+    "geometry/native_smoothing_star_test.jl",
+    "geometry/native_surface_source_test.jl",
+    "interfaces/api_cell_cache_sizes_test.jl",
+    "interfaces/api_generate_noop_test.jl",
+    "interfaces/api_mesh_higher_incremental_authority_test.jl",
+    "interfaces/api_occ_affine_shapes_test.jl",
+    "interfaces/api_occ_boolean_nurbs_slice_test.jl",
+    "interfaces/api_occ_boolean_plane_sections_test.jl",
+    "interfaces/api_occ_nurbs_periodic_patch_test.jl",
+    "interfaces/api_occ_revolve_spline_test.jl",
+    "interfaces/api_occ_tensor_surface_mesh_test.jl",
+    "interfaces/api_plugin_distance_range_test.jl",
+    "interfaces/api_view_nearest_resource_test.jl",
+    "meshing/mesh2d_refine_incremental_test.jl",
 )
 
 function _run_functional_files(paths)

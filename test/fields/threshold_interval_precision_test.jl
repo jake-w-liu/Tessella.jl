@@ -108,4 +108,43 @@ end
         end
     end
 end
+
+# Gmsh clamps r=(d-DistMin)/(DistMax-DistMin) for any bound order and meshes
+# both scripts below; the constructor used to reject them. Equal bounds step
+# at DistMin (the documented SizeMin-up-to-DistMin decides the tie), reversed
+# bounds ramp from SizeMax at DistMax down to SizeMin at DistMin.
+@testset "Threshold accepts equal and reversed distance bounds" begin
+    input=F.FunctionSize((x,y,z)->x)
+    step=F.ThresholdField(input;dist_min=.5,dist_max=.5,size_min=.1,size_max=.3)
+    @test [F.size_at(step,d,0.,0.) for d in (.25,.5,nextfloat(.5),1.)]==[.1,.1,.3,.3]
+    ramp=F.ThresholdField(input;dist_min=.9,dist_max=.1,size_min=.1,size_max=.3)
+    @test F.size_at(ramp,.05,0.,0.)==.3 && F.size_at(ramp,1.,0.,0.)==.1
+    @test F.size_at(ramp,.5,0.,0.)≈.2
+    # A pruned Distance search must not report the step's tie for farther points.
+    distance=F.DistanceField(points=[(0.,0.,0.)])
+    pruned=F.ThresholdField(distance;dist_min=.5,dist_max=.5,size_min=.1,size_max=.3)
+    @test F.size_at(pruned,.5,0.,0.)==.1 && F.size_at(pruned,.75,0.,0.)==.3
+    function geo_counts(bounds)
+        path=joinpath(mktempdir(),"threshold.geo")
+        write(path,"""
+            Point(1)={0,0,0,0.25}; Point(2)={1,0,0,0.25}; Point(3)={1,1,0,0.25};
+            Point(4)={0,1,0,0.25}; Point(5)={0.4,0.6,0,0.25};
+            Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
+            Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1}; Point{5} In Surface{1};
+            Field[1]=Distance; Field[1].PointsList={5};
+            Field[2]=Threshold; Field[2].InField=1; $bounds
+            Field[2].SizeMin=0.03; Field[2].SizeMax=0.25;
+            Background Field=2;
+            """)
+        mesh=execute_geo(path;mesh_dim=2).mesh
+        return size(mesh.coords,2),size(mesh.tris,2)
+    end
+    # Gmsh 4.15.2: 47 nodes/76 triangles and 894 nodes/1650 triangles.
+    equal=geo_counts("Field[2].DistMin=0.2; Field[2].DistMax=0.2;")
+    reversed=geo_counts("Field[2].DistMin=0.4; Field[2].DistMax=0.1;")
+    if Sys.iswindows() && Sys.ARCH === :x86_64
+        @test equal==(47,76) && reversed==(894,1650)
+    end
+    @test 40<=equal[1]<=55 && 850<=reversed[1]<=940
+end
 end
