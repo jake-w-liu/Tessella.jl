@@ -332,7 +332,7 @@ end
     end
 
     periodic_embedded=_embedded_periodic_model()
-    @test_throws ArgumentError model_to_mixed(periodic_embedded,mesh,1)
+    @test_throws "Curve[6] is not represented" model_to_mixed(periodic_embedded,mesh,1)
     @test_throws ArgumentError mesh_model_surface(
         periodic_embedded,1;max_periodic_passes=0)
     # Point 7 is embedded on the face. The first triangulation recovers it

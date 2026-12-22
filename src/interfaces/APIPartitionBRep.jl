@@ -41,8 +41,6 @@ function _partition_surface_shape(msh)
     corners=spec.family==:tri ? 3 : spec.family==:qua ? 4 : 0
     return corners,spec.order-1
 end
-# Reverse a linear corner cycle, preserving the first corner.
-_partition_reversed_corners(b)=ntuple(i->i==1 ? b[1] : b[length(b)+2-i],length(b))
 # Source-index permutation `src` for a corner map σ (new slot σ(k) holds old
 # vertex k) on a Tri/Quad cell of order p, so `transformed[i]=u[src[i]]`.
 # Every admitted surface node sits on the integer monomial lattice that the

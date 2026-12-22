@@ -1702,10 +1702,6 @@ function _model_occ_patch_face_div(kernel,id;want_centroid=true)
     return integrals.volume,integrals.div_first
 end
 
-# ∬_F r⊗r dA · n contraction for one plane face: T·n̂ accumulated during
-# the tensor pass is what the divergence centroid needs.
-_occ_tensor_apply(T,n)=ntuple(i->T[i,1]*n[1]+T[i,2]*n[2]+T[i,3]*n[3],3)
-
 # ---- sector solids ----------------------------------------------------
 #
 # Partial primitive sweeps carry a `sector` record instead of a compact

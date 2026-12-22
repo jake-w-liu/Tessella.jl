@@ -433,7 +433,7 @@ function _dim01_native_source_model(m,cached,class,caller)
             for (node,owner) in enumerate(class.node_entities)])
         any(eligible) || continue
         entries,_=Model._curve_parameter_nodes(source,cached,Int(curve),
-                                               eligible,edges,1e-12,caller)
+                                               eligible,edges,0.0,caller)
         params=Float64[entry[1] for entry in entries]
         source.curve_params[Int(curve)]=params
         attribute=get(source.meshing.transfinite_curves,Int(curve),nothing)

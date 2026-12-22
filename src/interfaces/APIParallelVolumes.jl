@@ -238,9 +238,7 @@ end
 # native-initial fill (`native_input` — every boundary Surface resolving to
 # an actual entity-data product through `_model_mesh_product`, modulo
 # factory carve-outs) and the per-Region native hybrid path; analytic
-# factory surfaces through `tetrahedralize` and the `perturb=false`
-# `delaunay3d`/`recover_boundary` fallbacks use local seeds and are
-# order-independent.  A positive count = `3*count+1`, the native kernel's
+# factory surfaces through `tetrahedralize` draw no numbers.  A positive count = `3*count+1`, the native kernel's
 # three perturbation draws per input row (row count = the born-UID union of
 # the boundary and embedded products the fill joins) plus the first
 # `random_cell!` seed — a LOWER bound, since dead-pick/walk retries inside

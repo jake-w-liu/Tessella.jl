@@ -426,62 +426,6 @@ function _merge_mixed_entity_meshes(parts,caller;node_entities=nothing,node_iden
     return bindings===nothing ? (merged,remaps,keeps) : (merged,remaps,keeps,output_bindings)
 end
 
-function _merge_classified_parts(parts,remaps,keeps,merged::MixedMesh,caller)
-    entities=Tuple{Int,Int32}[]
-    node_entities=fill((0,Int32(0)),nnodes(merged))
-    boundaries=Dict{Tuple{Int,Int32},Vector{Int32}}()
-    owners=Dict{Int,Vector{Int32}}()
-    faces=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
-    quads=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}()
-    face_conflicts=Set{NTuple{3,Int32}}()
-    quad_conflicts=Set{NTuple{4,Int32}}()
-    face_capacity=0;quad_capacity=0
-    edge_tables=Any[];edge_remaps=Any[]
-    for (i,part) in enumerate(parts)
-        record=part[3]
-        record===nothing && throw(ErrorException(
-            "$caller: mixed generation requires entity classification"))
-        push!(edge_tables,record.edge_entities);push!(edge_remaps,remaps[i])
-        face_capacity+=length(record.face_entities)
-        quad_capacity+=length(record.quad_entities)
-    end
-    edges=_merged_edge_supports(edge_tables,edge_remaps)
-    sizehint!(faces,face_capacity)
-    sizehint!(quads,quad_capacity)
-    for (i,(tag,part,class)) in enumerate(parts)
-        class===nothing && throw(ErrorException(
-            "$caller: mixed generation requires entity classification"))
-        push!(entities,class.entity)
-        for node in eachindex(class.node_entities)
-            slot=remaps[i][node]
-            node_entities[slot]=_merged_node_owner(node_entities[slot],class.node_entities[node])
-        end
-        for (key,value) in class.boundaries
-            append!(get!(()->Int32[],boundaries,key),value)
-            unique!(boundaries[key])
-        end
-        for (bi,(msh,_,_,cells,cell_owners)) in enumerate(_cache_catalog(part,class))
-            append!(get!(()->Int32[],owners,Int(msh)),cell_owners[keeps[i][bi]])
-        end
-        # Every part's top-dimensional cells survive generation. A duplicate
-        # Line cell still has an identical retained support, so no repeated
-        # scan of the entire merged graph is needed to filter these catalogs.
-        mapping=remaps[i]
-        for (support,owner) in class.face_entities
-            _api_support_insert!(faces,face_conflicts,
-                _api_support_face(mapping[support[1]],mapping[support[2]],mapping[support[3]]),owner)
-        end
-        for (support,owner) in class.quad_entities
-            _api_support_insert!(quads,quad_conflicts,
-                _api_support_quad(mapping[support[1]],mapping[support[2]],mapping[support[3]],mapping[support[4]]),owner)
-        end
-    end
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
-    return _mixed_classification(merged,entities[1],entities,node_entities,boundaries,owners;
-        edge_entities=edges,face_entities=faces,quad_entities=quads)
-end
-
 function _apply_mesh_order(m::GeoModel,cached::MixedMesh,class,caller)
     order=m.meshing.order
     order in (1,2) || throw(ArgumentError(

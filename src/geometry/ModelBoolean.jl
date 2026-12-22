@@ -1958,24 +1958,6 @@ function _brep_partner_lvl(sg,sgB,seeds_uv,seeds_pt,ulo,uhi,vlo,vhi,x,y)
     return g,(_b3dot(bu,n),_b3dot(bv,n))
 end
 
-# Newton-refine a partner-uv point onto the zero level of
-# `_brep_partner_lvl` — the partner-domain analog of `_brep_level_refine`.
-function _brep_partner_lvl_refine(sg,sgB,seeds_uv,seeds_pt,ulo,uhi,vlo,vhi,
-                                  x,y,ftol)
-    for _ in 1:50
-        g,(gx,gy)=_brep_partner_lvl(sg,sgB,seeds_uv,seeds_pt,
-                                    ulo,uhi,vlo,vhi,x,y)
-        abs(g)<=ftol && return (x,y,true)
-        g2=gx*gx+gy*gy
-        g2<=0.0 && break
-        λ=g/g2
-        x-=λ*gx;y-=λ*gy
-        abs(λ)*hypot(gx,gy)<=1e-14*max(1.0,hypot(x,y)) && break
-    end
-    g,_=_brep_partner_lvl(sg,sgB,seeds_uv,seeds_pt,ulo,uhi,vlo,vhi,x,y)
-    return (x,y,abs(g)<=ftol)
-end
-
 # Shift each uv's first coordinate by whole `uper` periods so consecutive
 # samples stay within half a period — the partner-side pcurve of a
 # contour crossing the u-seam is then a continuous spline in the
@@ -4587,76 +4569,6 @@ function _brep_pc_vrange(pc,t0,t1)
     return vmin,vmax
 end
 
-# Split a pcurve segment at u=u_seam0+k·period crossings (periodic cut-domain
-# seam). Returns (t_ranges) covering [t0,t1] with no interior seam crossing.
-function _brep_pc_split_at_useam(pc,t0,t1,u_seam0,period,tol)
-    if hasproperty(pc,:neg2d)
-        inner=_brep_pc_split_at_useam(
-            pc.neg2d[1],-t1,-t0,u_seam0,period,tol)
-        return Tuple{Float64,Float64}[(-b,-a) for (a,b) in reverse(inner)]
-    end
-    cuts=Float64[]
-    if hasproperty(pc,:lin2d)
-        o,d=pc.lin2d
-        if abs(d[1])>tol
-            ua=o[1]+d[1]*t0;ub=o[1]+d[1]*t1
-            kmin=ceil(Int,(min(ua,ub)-u_seam0)/period)-1
-            kmax=floor(Int,(max(ua,ub)-u_seam0)/period)+1
-            for k in kmin:kmax
-                t=(u_seam0+k*period-o[1])/d[1]
-                (t>t0+tol && t<t1-tol) && push!(cuts,t)
-            end
-        end
-    elseif hasproperty(pc,:circ2d) || hasproperty(pc,:ellips2d)
-        # u(t)=A·cos+B·sin+C=u_seam0+k·period for both conic kinds
-        if hasproperty(pc,:circ2d)
-            c,x,r=pc.circ2d
-            A=r*x[1];B=-r*x[2];C=c[1]
-        else
-            o,x,a,b=pc.ellips2d
-            A=a*x[1];B=-b*x[2];C=o[1]
-        end
-        amp=hypot(A,B)
-        amp<tol && return [(t0,t1)]
-        φ=atan(B,A)
-        lo,hi=minmax(t0,t1)
-        kmin=floor(Int,(C-amp-u_seam0)/period)-1
-        kmax=ceil(Int,(C+amp-u_seam0)/period)+1
-        for k in kmin:kmax
-            du=(u_seam0+k*period-C)/amp
-            abs(du)<=1.0 || continue
-            δ=acos(clamp(du,-1.0,1.0))
-            for γ in (φ-δ,φ+δ)
-                for j in -2:2
-                    tk=γ+j*_OCC_TWO_PI
-                    (tk>t0+tol && tk<t1-tol) && push!(cuts,tk)
-                end
-            end
-        end
-    else
-        # generic records — u(t)=u_seam0+k·period roots on the knot grid
-        umin,umax=_brep_pc_urange(pc,t0,t1)
-        kmin=ceil(Int,(umin-u_seam0)/period)-1
-        kmax=floor(Int,(umax-u_seam0)/period)+1
-        lo,hi=minmax(t0,t1)
-        for k in kmin:kmax
-            append!(cuts,_brep_spl_linear_roots(
-                t->_brep_pc_eval(pc,t)[1]-u_seam0-k*period,pc,0,
-                1.0,0.0,-(u_seam0+k*period),lo,hi,tol;tangents=false))
-        end
-        filter!(t->t>t0+tol && t<t1-tol,cuts)
-    end
-    sort!(cuts)
-    unique!(cuts)
-    out=Tuple{Float64,Float64}[]
-    a=t0
-    for t in cuts
-        push!(out,(a,t));a=t
-    end
-    push!(out,(a,t1))
-    return out
-end
-
 # Directed half-edge traversal. `arcs` is a Vector of NamedTuples
 # (a,b,pc,t0,t1,key,eidx). Returns cycles: each a Vector of (arc_idx,fwd).
 function _brep_uv_arrange(arcs,nnodes::Int,tol,caller)
@@ -5302,21 +5214,6 @@ end
 # Point-in-solid by ray parity: intersect a ray from P with every face
 # surface, keep hits whose uv lands inside the trimmed face, count. Ambiguous
 # (grazing/boundary) directions fall through to the next candidate.
-
-# u-coordinate of a face wire's period image center — the mean of its
-# arc midpoints' u. Union-merged faces on periodic carriers live on an
-# unwrapped chart (u off the canonical [0,2π) window), so containment
-# tests must first re-center the probe uv onto the wire's period image.
-function _brep_face_wire_ucenter(solid,face)
-    s=0.0;n=0
-    for wire in face.wires,(eidx,_,pc) in wire
-        e=solid.edges[eidx]
-        e.curve.kind===:degenerate && continue
-        s+=_brep_pc_eval(pc,(e.t0+e.t1)/2)[1];n+=1
-    end
-    n==0 && return 0.0
-    return s/n
-end
 
 # Ray parameters where a ray pierces a tensor patch (untrimmed). The ray is
 # clipped to the box of the patch's control points (positive weights keep

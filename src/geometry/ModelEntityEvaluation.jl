@@ -2717,19 +2717,6 @@ function _discrete_curve_point(frames,t::Float64,caller::AbstractString)
     return (a[1]+local_t*(b[1]-a[1]),a[2]+local_t*(b[2]-a[2]),a[3]+local_t*(b[3]-a[3]))
 end
 
-# Inverse map: closest point on the discrete curve → its stored parameter.
-function _discrete_curve_param(frames,point)
-    best=0.0;best_distance=Inf
-    for (params,points) in frames
-        t,dist=_segment_closest(point,points[1],points[2])
-        if dist<best_distance
-            best_distance=dist
-            best=params[1][1]+t*(params[2][1]-params[1][1])
-        end
-    end
-    return best
-end
-
 # Segment direction d(xyz)/dt of the discrete-curve frame containing `t`.
 function _discrete_curve_derivative(frames,t::Float64,caller::AbstractString)
     index=_discrete_curve_frame_index(frames,t)

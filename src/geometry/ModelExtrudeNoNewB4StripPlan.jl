@@ -15,9 +15,6 @@ end
     throw(ArgumentError("$caller: QuadTriNoNewVerts all-boundary quadrangle strip $reason"))
 end
 
-@inline _extrude_nonew_b4_strip_face_capacity(catalog::_ExtrudeNoNewB4StripCatalog)=
-    catalog.face_capacity
-
 # Original actual source-column ordinal is one global logical rank. Raw Gmsh
 # pointers and public mesh tags are deliberately not used as rank surrogates.
 @inline function _extrude_nonew_b4_strip_top_state(cell::NTuple{4,Int32})

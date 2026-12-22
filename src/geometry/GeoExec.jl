@@ -132,8 +132,7 @@ using ..SizeField: _build_geo_field, AbstractField, AbstractSizeField,
                    BoundedSize, ConstantSize, opaque_field
 import ..SizeField: field_value
 using ..Model: _ModelMesh1DOptions, _model_mesh_lc, _model_mesh_bbox,
-               _model_mesh_dim01!, _model_mesh_dim01_grade!,
-               _model_mesh_dim01_parts!, _model_point_mesh_parts,
+               _model_point_mesh_parts,
                _model_curve_mesh_parts,
                _model_field_entity_mesh,
                _model_curve_param_bounds,
@@ -1877,20 +1876,6 @@ function _exec_geo_statements!(m::GeoModel,statements::Vector{String},
     # `While` extension mirrors `For`). Only an EOF reached *while a skip
     # scan was mid-flight* reports `Unexpected end of file`.
     return transfinite_tri
-end
-
-# A `.geo` Function/Call name is a bare identifier or a quoted string literal
-# in the bounded subset (Gmsh accepts general string expressions; Tessella
-# has no string variables, so anything else is an explicit blocker).
-function _geo_function_name(raw::AbstractString)
-    name=strip(raw)
-    match(r"^[A-Za-z_][A-Za-z0-9_]*$",name)!==nothing && return String(name)
-    quoted=match(r"^\"(.*)\"$",name)
-    quoted===nothing && (quoted=match(r"^'(.*)'$",name))
-    quoted!==nothing && return String(quoted.captures[1])
-    throw(ArgumentError(
-        "execute_geo: Function/Call name must be an identifier or a " *
-        "quoted string literal"))
 end
 
 # `Function`/`Macro` names are `tSTRING` (identifier or quoted literal) or a
@@ -6988,19 +6973,6 @@ function _geo_surface_constraint(rest::AbstractString,
         "`In Sphere{..}` or `Using Point{..}`"))
 end
 
-function _geo_exec_scalar!(context::_GeoNumericContext,name::AbstractString,
-                           raw::AbstractString)
-    variable=String(name)
-    variable=="Pi" && throw(ArgumentError(
-        "execute_geo: Pi is a reserved numeric constant; use a different scalar name"))
-    variable in _GEO_SIDE_EFFECT_SYMBOLS && throw(ArgumentError(
-        "execute_geo: dynamic tag allocator $variable is read-only"))
-    caller="execute_geo: scalar variable $variable"
-    value=_geo_eval_numeric(raw,context,caller)
-    _geo_context_set_scalar!(context,variable,value,caller)
-    return nothing
-end
-
 function _geo_periodic_rotation(axis,origin,angle::Float64,
                                 caller::AbstractString)
     # Upstream's `computeAffineTransformation` plugs the raw axis components
@@ -11919,46 +11891,6 @@ function _geo_recombined_mixed_carrier!(plan,previous,original,caller)
     return carrier
 end
 
-function _geo_rebind_product_coordinates!(m,context)
-    mesh=context.mesh
-    previous=m.meshing.mesh_authority
-    if (mesh isa Mesh || mesh isa MixedMesh && mesh.entity_data===nothing) &&
-            previous!==nothing && previous.mesh!==nothing && previous.carrier===mesh
-        source=previous.mesh;coords=copy(source.coords)
-        coords[:,previous.carrier_rows]=mesh.coords
-        mesh=MixedMesh(coords,source.blocks;physical_names=source.physical_names,
-            entity_data=source.entity_data,elementary_entities=source.elementary_entities,
-            periodic_links=source.periodic_links,ancillary_sections=source.ancillary_sections,
-            data_sections=source.data_sections,partition_data=source.partition_data)
-    end
-    for ((_,_,part),rows) in zip(context.mesh_parts,context.mesh_part_rows)
-        length(rows)==nnodes(part) || throw(ArgumentError(
-            "execute_geo: stored entity rows do not align with their actual product"))
-        part.coords[:,:]=mesh.coords[:,rows]
-    end
-    if mesh isa MixedMesh && mesh.entity_data!==nothing
-        data=mesh.entity_data
-        positions=Dict(tag=>row for (row,tag) in enumerate(data.external_node_tags))
-        for (_,record) in Model._discrete_mesh_records_model(m),column in eachindex(record.node_tags)
-            row=get(positions,UInt64(record.node_tags[column]),0)
-            row==0 || (record.node_coords[:,column]=mesh.coords[:,row])
-        end
-        ranks=previous!==nothing && length(previous.private_rank)==nnodes(mesh) ?
-              previous.private_rank : collect(UInt64,1:nnodes(mesh))
-        done=previous===nothing ? Set{Tuple{Int,Int32}}() : previous.done
-        authority=Model._model_mesh_authority(mesh,done;private_rank=ranks,
-            carrier=context.mesh,carrier_rows=previous!==nothing && previous.carrier===context.mesh ?
-                previous.carrier_rows : collect(Int32,1:nnodes(mesh)),
-            carrier_cells=previous!==nothing && previous.carrier===context.mesh ?
-                previous.carrier_cells : nothing)
-        if previous!==nothing && previous.mesh!==nothing
-            authority=Model._model_mesh_with_producer_rows(authority,previous.producer_rows)
-        end
-        m.meshing.mesh_authority=authority
-    end
-    return nothing
-end
-
 # `GModel::deleteMesh` — drops the mid-file mesh and its ownership. Shared
 # by `Delete Meshes` and the complete regeneration of `AdaptMesh` with a
 # nonzero `meshAll`, which de-meshes every entity before generating again.
@@ -11991,24 +11923,6 @@ function _geo_forget_mesh_products!(m,context;reset_tags=false)
     if reset_tags
         context.mesh_node_max=UInt64(0);context.mesh_element_max=UInt64(0)
     end
-    return nothing
-end
-
-# Run the queued `Homology`/`Cohomology`/`Betti` requests — upstream calls
-# `GModel::computeHomology` at the end of `GModel::mesh`, once every entity's
-# mesh vertices exist. The generated mesh is preserved and each surviving
-# generator is stored as a discrete entity under a named physical group;
-# pinned Gmsh 4.15.2's `.msh` output drops the mesh and serializes only the
-# chains, which Tessella deliberately does not mirror.
-function _geo_run_homology!(m::GeoModel,mesh,
-                          parts::Vector{Tuple{Int,Int,Union{Mesh,MixedMesh}}},
-                          caller::AbstractString;node_owner=nothing,part_node_entities=nothing,
-                          error_callback=nothing)
-    isempty(m.meshing.homology_requests) && return nothing
-    coordinates=Dict{Int32,NTuple{3,Float64}}()
-    cells=_geo_homology_cells(m,mesh,parts,caller;node_owner,part_node_entities,
-                              homology_coordinates=coordinates)
-    compute_homology!(m,cells;requests=m.meshing.homology_requests,coordinates,error_callback)
     return nothing
 end
 
@@ -13190,37 +13104,12 @@ function _geo_remesh_owner!(context::_GeoNumericContext)
     return nothing
 end
 
-function _geo_mesh_stored_parameters(m,mesh,owners,context)
-    parameters=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(mesh)]
-    if mesh isa MixedMesh && mesh.entity_data!==nothing
-        return Model._model_mesh_runtime_parameters(m,mesh)
-    end
-    old_ruled_surface=_geo_exec_old_ruled(context)
-    for (node,(dimension,tag)) in owners
-        dimension in (1,2) || continue
-        haskey(_model_entity_dictionary(m,dimension),tag) || continue
-        parameters[node]=model_parametrization(m,dimension,tag,
-            collect(@view mesh.coords[:,node]);old_ruled_surface)
-    end
-    return parameters
-end
-
 function _geo_check_part_rows(context,mesh=context.mesh)
     length(context.mesh_parts)==length(context.mesh_part_rows) || throw(ArgumentError(
         "execute_geo: entity products do not align with their stored node rows"))
     for ((_,_,part),rows) in zip(context.mesh_parts,context.mesh_part_rows)
         length(rows)==nnodes(part) && all(row->1<=row<=nnodes(mesh),rows) ||
             throw(ArgumentError("execute_geo: invalid stored entity node rows"))
-    end
-    return nothing
-end
-
-function _geo_publish_part_coordinates!(context,mesh=context.mesh)
-    _geo_check_part_rows(context,mesh)
-    for ((_,_,part),rows) in zip(context.mesh_parts,context.mesh_part_rows)
-        for (column,row) in enumerate(rows),axis in 1:3
-            part.coords[axis,column]=mesh.coords[axis,row]
-        end
     end
     return nothing
 end

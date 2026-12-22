@@ -171,15 +171,6 @@ function _native_recombine_matching(count,pairs,periodic,caller)
                           for index in result.selected]
 end
 
-# Keep the established private cost-test entrypoint, backed by the single
-# shared BSD engine instead of defining a second weighted implementation.
-function _native_weighted_perfect_matching(count,input)
-    mate=WeightedMatching.minimum_weight_matching(count,input)
-    any(iszero,mate) && return nothing
-    return Tuple{Int,Int}[(vertex,mate[vertex]) for vertex in 1:count
-                          if mate[vertex]>vertex]
-end
-
 @inline _native_recombine_pair_less(a,b)=a.quality<b.quality
 
 function _native_recombine_heap_adjust!(pairs,first,hole,count,value)

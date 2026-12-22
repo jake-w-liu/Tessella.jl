@@ -45,8 +45,7 @@ _sdet(pts,q) = _det3(_rsub3(pts[q[2]],pts[q[1]]),
     @test any(q -> _sdet(fpts,q) > 0 && _sdet(pts,q) < 0, candidates)
 
     limits = RC._recovery_limits("recover_partition_cdt")
-    for exact_first in (true, false)
-        etets = RC._partition_tets_float(pts, limits; exact_first=exact_first)
+    let etets = RC._delaunay_tets(pts, limits, "test")
         @test !isempty(etets)
         used = falses(length(pts))
         for q in etets

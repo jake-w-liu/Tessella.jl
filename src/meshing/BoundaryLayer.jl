@@ -406,11 +406,6 @@ function _polyline_vertices(curve::Mesh, caller)
     return verts, closed
 end
 
-@inline function _positive_quad(a,b,c,d)
-    return orient2(a,b,c)>0 && orient2(b,c,d)>0 &&
-           orient2(c,d,a)>0 && orient2(d,a,b)>0
-end
-
 function _id_layer(id_of, v, layer, ray, fan)
     return layer==0 ? id_of[(v,0,0)] : id_of[(v,layer, fan ? ray : 0)]
 end

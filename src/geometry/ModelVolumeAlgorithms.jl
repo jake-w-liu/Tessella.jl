@@ -335,37 +335,6 @@ function _model_face_size_fold!(fold::Vector{Float64},coords::Matrix{Float64},
     return fold
 end
 
-# Native boundary vertices are immutable. A numeric perturbation used by the
-# initial tetrahedralizer must not leak into the emitted PLC or trigger a
-# centroid fan before constrained boundary recovery has been attempted.
-function _model_native_quality_volume_fill(surface,order,kernel,caller)
-    work=ModelNativeTetgenArena.QualityWorkspace()
-    ModelNativeTetgenArena.has_bad_quality(kernel,work) || return nothing
-    inverse=Vector{Int32}(undef,length(order))
-    for (native,row) in enumerate(order);inverse[row]=Int32(native);end
-    facets=NTuple{3,Int32}[(inverse[surface.tris[1,column]],
-        inverse[surface.tris[2,column]],inverse[surface.tris[3,column]])
-        for column in axes(surface.tris,2)]
-    segments=Set{Tuple{Int32,Int32}}()
-    for face in facets,index in 1:3
-        push!(segments,ModelNativeTetgenArena.edgekey(face[index],face[mod1(index+1,3)]))
-    end
-    arena=ModelNativeTetgenArena.Arena(kernel;facets,segments)
-    ModelNativeTetgenArena.improve_quality32!(arena,work)>0 || return nothing
-    ModelNativeTetgenArena.consistency(arena) || throw(ArgumentError(
-        "$caller: native initial quality flips lost reciprocal face bonds"))
-    cells,_=ModelNativeTetgenArena.real_cells(arena)
-    mapped=Matrix{Int32}(undef,4,length(cells))
-    for (column,cell) in enumerate(cells)
-        vertices=ntuple(slot->Int32(order[cell[slot]]),4)
-        sign=ModelNativeInitialTet.orient3(
-            (_model_mesh_coordinate(surface,row) for row in vertices)...)
-        sign>0 && (vertices=(vertices[2],vertices[1],vertices[3],vertices[4]))
-        for slot in 1:4;mapped[slot,column]=vertices[slot];end
-    end
-    return Mesh(surface.coords;tets=mapped)
-end
-
 # Whether the first rows of `mesh` are the rows of `source`, coordinate for
 # coordinate: a row index then names the same vertex in both.
 function _model_mesh_rows_prefix(mesh,source)
@@ -482,7 +451,7 @@ function _model_embedded_volume_fill(surface::Mesh,input::Mesh,embedded::_Volume
     end
     kernel=Ref{ModelNativeInitialTet.Kernel}()
     _model_native_initial_delaunay_fill(input,order,options,caller;
-        births,kernel_output=kernel,build_mesh=false)
+        births,kernel_output=kernel)
     fill=_model_native_tetgen_br_fill(input,order,kernel[],caller;cover,tetgen_flip,tetgen_surface)
     if fill!==nothing && fits(fill)
         births===nothing || (nnodes(fill)>nnodes(input) ?
@@ -498,165 +467,45 @@ function _model_embedded_volume_fill(surface::Mesh,input::Mesh,embedded::_Volume
     return exact.mesh,_VolumeCover((exact.segments,exact.facets))
 end
 
+# The initial cells of a Volume. Gmsh's TetGen step makes them, for the whole connected
+# group (`group_fill`) or for this Volume. An input that the step declines goes through
+# the flip recovery, which keeps the triangles of the surface as well, and only if they
+# cannot be kept through the exact recovery, which divides them.
 function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
                                            node_order=nothing,initial_surface=surface,options=nothing,births=nothing,
                                            tetgen_flip=nothing,validated=nothing,
                                            tetgen_surface=nothing,group_fill=nothing)
     # `validated[]` is set when the returned fill passed `validate` with its
-    # default options (every return below except the exact-CDT fallback, which
-    # carries its own certificate instead).
-    validated===nothing || (validated[]=false)
-    function certified(mesh)
-        validated===nothing || (validated[]=true)
-        return mesh
-    end
-    failures=String[]
-    function certify(mesh)
-        # Actual constructor facets must be the boundary cell for cell. That
-        # is a property of the incidence alone, so it is settled first: a
-        # fill that fails it (the hull of a non-convex Region, say) is
-        # refused without the geometric gate, whose cost grows with the
-        # square of the surface size.
-        if node_order!==nothing && !_fill_boundary_is_surface(surface,mesh) &&
-                !_model_native_boundary_facets_match(surface,mesh)
-            return false,"actual PLC constructor facet incidence differs"
-        end
-        return _certify_surface_fill(surface,mesh)
-    end
-    # General boundaries: recover the surface inside a tetrahedralization of
-    # its own vertices. The result has exactly the surface triangles as its
-    # boundary, so it is tried before the fallbacks below, which either rely
-    # on the Delaunay tetrahedralization happening to conform or subdivide
-    # the boundary.
-    function recover()
-        recovered,reason,_=recover_boundary_flips(initial_surface.coords,surface.tris)
-        recovered===nothing && (push!(failures,reason);return nothing)
-        valid,why=certify(recovered)
-        valid || (push!(failures,why);return nothing)
-        return certified(recovered)
-    end
-    # The Region's cells of its connected group's single TetGen/BR pass
-    # (`_model_native_group_fill`); the Region's own pass is the fallback.
-    if group_fill!==nothing
-        valid,reason=certify(group_fill)
-        if valid
-            births===nothing || _model_native_volume_cell_births!(births,group_fill)
-            return certified(group_fill)
-        end
-        push!(failures,reason)
+    # default options (the exact recovery has its own certificate instead).
+    validated===nothing || (validated[]=true)
+    # The incidence of the facets is settled first: the geometric gate costs more.
+    fits(mesh)=(node_order===nothing || _fill_boundary_is_surface(surface,mesh) ||
+        _model_native_boundary_facets_match(surface,mesh)) && first(_certify_surface_fill(surface,mesh))
+    if group_fill!==nothing && fits(group_fill)
+        births===nothing || _model_native_volume_cell_births!(births,group_fill)
+        return group_fill
     end
     if node_order!==nothing
-        native_kernel=Ref{ModelNativeInitialTet.Kernel}()
-        mesh=_model_native_initial_delaunay_fill(initial_surface,node_order,options,caller;
-            births,kernel_output=native_kernel,build_mesh=!_MODEL_NATIVE_TETGEN_BR[])
-        br=_model_native_tetgen_br_fill(initial_surface,node_order,native_kernel[],caller;
+        kernel=Ref{ModelNativeInitialTet.Kernel}()
+        _model_native_initial_delaunay_fill(initial_surface,node_order,options,caller;
+            births,kernel_output=kernel)
+        fill=_model_native_tetgen_br_fill(initial_surface,node_order,kernel[],caller;
             tetgen_flip,tetgen_surface)
-        if br!==nothing
-            valid,reason=certify(br)
-            if valid
-                births===nothing || (nnodes(br)>nnodes(initial_surface) ?
-                    _model_native_volume_rebind!(births,br) :
-                    _model_native_volume_cell_births!(births,br))
-                return certified(br)
-            end
-            push!(failures,reason)
-        end
-        if mesh===nothing
-            kernel=native_kernel[]
-            live=[cell.vertices for cell in kernel.cells if cell.vertices[1]!=0 &&
-                  all(v->v<=kernel.count,cell.vertices)]
-            cells=Matrix{Int32}(undef,4,length(live))
-            for (column,v) in enumerate(live),k in 1:4;cells[k,column]=v[k];end
-            mesh=_model_native_kernel_mesh(initial_surface,node_order,cells)
-        end
-        valid,reason=certify(mesh)
-        if valid
-            # Tetgen's -Y reconstruction optimizer runs even when the later
-            # Gmsh optimizer is disabled. These flips precede final cell births.
-            quality=_model_native_quality_volume_fill(initial_surface,node_order,native_kernel[],caller)
-            if quality!==nothing
-                valid,reason=certify(quality)
-                valid || throw(ArgumentError(
-                    "$caller: native initial quality fill broke its PLC: $reason"))
-                mesh=quality
-            end
-            _model_native_volume_cell_births!(births,mesh)
-            return certified(mesh)
-        end
-        push!(failures,reason)
-        try
-            recovered=_model_native_recovered_volume_fill(initial_surface,node_order,native_kernel[],caller)
-            valid,reason=certify(recovered)
-            if valid
-                _model_native_volume_cell_births!(births,recovered)
-                return certified(recovered)
-            end
-            push!(failures,reason)
-        catch error
-            error isa ModelNativeTetgenArena.Unsupported || rethrow()
-            push!(failures,sprint(showerror,error))
+        if fill!==nothing && fits(fill)
+            births===nothing || (nnodes(fill)>nnodes(initial_surface) ?
+                _model_native_volume_rebind!(births,fill) :
+                _model_native_volume_cell_births!(births,fill))
+            return fill
         end
     end
-    finished=recover()
-    finished===nothing || return finished
+    fill,=recover_boundary_flips(initial_surface.coords,surface.tris)
+    fill!==nothing && fits(fill) && return fill
+    validated===nothing || (validated[]=false)
     try
-        # Constrained recovery must retain every actual initial vertex,
-        # including embedded inputs already present before the cube births.
-        T=delaunay3d(vec(copy(initial_surface.coords[1,:])),vec(copy(initial_surface.coords[2,:])),
-                     vec(copy(initial_surface.coords[3,:]));perturb=false,
-                     preserve_input_rows=node_order!==nothing)
-        selected=_classify_by_centroid(T,surface)
-        for drop_flat in (false,true)
-            keep=drop_flat ? _rb_drop_flats(T,selected) : selected
-            mesh=to_mesh3(T;keep,preserve_input_rows=node_order!==nothing)
-            valid,reason=certify(mesh)
-            valid && return certified(mesh)
-            push!(failures,reason)
-        end
+        return _recover_boundary_exact(surface)
     catch error
-        error isa InterruptException && rethrow()
         (error isa ArgumentError || error isa ErrorException) || rethrow()
-        push!(failures,sprint(showerror,error))
+        throw(ArgumentError("$caller: native Volume[$volume] boundary recovery failed — "*
+                            sprint(showerror,error)))
     end
-    try
-        # Float Steiner recovery is the cheaper general path and must run
-        # before the exact-CDT fallback: the Rational{BigInt} kernel can burn
-        # through its predicate budget (or the process heap) on benign
-        # near-cospherical boundaries the float kernel certifies quickly.
-        mesh=recover_boundary(surface;max_seeds=8,steiner=true)
-        valid,reason=certify(mesh)
-        valid && return certified(mesh)
-        push!(failures,reason)
-    catch error
-        error isa InterruptException && rethrow()
-        (error isa ArgumentError || error isa ErrorException) || rethrow()
-        push!(failures,sprint(showerror,error))
-    end
-    if applicable(_recover_boundary_exact,surface)
-        try
-            # The exact-CDT backend only returns a mesh after its own
-            # `certify_exact` — a Rational{BigInt} audit strictly stronger than
-            # the Float64 `_certify_surface_fill` gate above: same crease-chain,
-            # pierce, boundary-membership and per-region-area predicates, all in
-            # exact arithmetic. Re-running the float gate here can only produce
-            # false negatives on its output: exact Steiner vertices split crease
-            # and facet chains at rational parameters whose Float64 images land
-            # ~1 ulp off the supporting line, so `_rb_onseg`'s exact-zero
-            # collinearity probe finds no covering chain and reports "crease
-            # segment not recovered" for a segment the exact certificate proved
-            # conforming. `_model_native_boundary_facets_match` is likewise
-            # unsatisfiable by construction for any Steiner-subdivided boundary —
-            # its literal-incidence check guards against `oriented_surface_
-            # constructor` diagonal flips, and the exact backend never consumes
-            # the constructor mesh. `tetrahedralize` already trusts this same
-            # certificate; match it.
-            return _recover_boundary_exact(surface)
-        catch error
-            error isa InterruptException && rethrow()
-            (error isa ArgumentError || error isa ErrorException) || rethrow()
-            push!(failures,sprint(showerror,error))
-        end
-    end
-    throw(ArgumentError("$caller: native Volume[$volume] boundary recovery failed — "*
-                        join(failures,"; ")))
 end

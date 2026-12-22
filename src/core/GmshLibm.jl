@@ -79,9 +79,6 @@ end
 _gm_resolve_libm!()
 __init__() = (_gm_resolve_libm!(); _x87_init_consts!())
 
-# Whether the platform C math library resolved (bit-parity available).
-_gm_libm_available() = _GM_LIBM.sin[] != C_NULL
-
 # ---------------------------------------------------------------------------
 # Windows: the shipped `gmsh.exe` is pure MinGW — its only CRT import is
 # `msvcrt.dll`. The import table shows `acos, asin, atan, cosh, log10, sinh,

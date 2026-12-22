@@ -802,12 +802,6 @@ function _high_order_overlay_is_straight(overlay)
     return true
 end
 
-function _rebind_high_order!(cache::Mesh,class,caller::AbstractString)
-    prepared=_prepare_high_order_overlay(cache,class,caller)
-    prepared===nothing || _set_high_order_overlay(prepared[1],cache,prepared[2])
-    return nothing
-end
-
 # Prepare rejecting geometry before replacing the cache or model. Pure cell/
 # label permutations and exact selections retain the actual quadratic map,
 # including user-edited midpoints, without requiring a new Jacobian proof.
@@ -2687,83 +2681,6 @@ function _classification_skeleton(mesh::Mesh,reversed::Bool)
                 seg_tag=mesh.seg_tag,tri_tag=mesh.tri_tag,tet_tag=mesh.tet_tag)
 end
 
-# Merge per-entity classified meshes into one shared-node mesh plus a merged
-# `_MeshClassification`, matching Gmsh's `generate(dim)` semantics of meshing
-# every remaining top-level entity into a single node-addressable mesh.
-# `parts` holds `(entity_tag, part_mesh, part_class)` triples in sorted tag
-# order. Nodes shared across parts (boundary nodes on common curves/points)
-# unify by entity ownership and exact coordinates; on conflicting ownership the
-# lower-dimension owner wins, matching `model_to_mixed`'s classification rule.
-function _merge_classified_parts(parts,remaps,seg_keeps,merged::Mesh,
-                                 caller::AbstractString)
-    entities=Tuple{Int,Int32}[]
-    node_entities=fill((0,Int32(0)),nnodes(merged))
-    node_parametric=Union{Nothing,NodeParameter}[nothing for _ in 1:nnodes(merged)]
-    boundaries=Dict{Tuple{Int,Int32},Vector{Int32}}()
-    seg_entities=Int32[];tri_entities=Int32[];tet_entities=Int32[]
-    face_entities=Dict{NTuple{3,Int32},Tuple{Int,Int32}}()
-    quad_entities=Dict{NTuple{4,Int32},Tuple{Int,Int32}}()
-    edge_conflicts=Set{NTuple{2,Int32}}()
-    face_conflicts=Set{NTuple{3,Int32}}()
-    quad_conflicts=Set{NTuple{4,Int32}}()
-    dim=nothing
-    for (tag,_,class) in parts
-        class===nothing && return nothing
-        dim===nothing && (dim=class.entity[1])
-        class.entity[1]==dim || return nothing
-        push!(entities,(dim,Int32(tag)))
-    end
-    face_capacity=0;quad_capacity=0
-    edge_tables=Any[];edge_remaps=Any[]
-    for (part,(_,_,class)) in enumerate(parts)
-        push!(edge_tables,class.edge_entities);push!(edge_remaps,remaps[part])
-        face_capacity=Base.checked_add(face_capacity,length(class.face_entities))
-        quad_capacity=Base.checked_add(quad_capacity,length(class.quad_entities))
-    end
-    edge_entities=_merged_edge_supports(edge_tables,edge_remaps)
-    sizehint!(face_entities,face_capacity)
-    sizehint!(quad_entities,quad_capacity)
-    sizehint!(seg_entities,nsegs(merged))
-    sizehint!(tri_entities,ntris(merged))
-    sizehint!(tet_entities,ntets(merged))
-    for (part,(_,part_mesh,class)) in enumerate(parts)
-        remap=remaps[part]
-        for (key,owner) in class.face_entities
-            _api_support_insert!(face_entities,face_conflicts,
-                _api_support_face(remap[key[1]],remap[key[2]],remap[key[3]]),owner)
-        end
-        for (key,owner) in class.quad_entities
-            _api_support_insert!(quad_entities,quad_conflicts,
-                _api_support_quad(remap[key[1]],remap[key[2]],remap[key[3]],remap[key[4]]),owner)
-        end
-        for (column,entity) in enumerate(class.node_entities)
-            owner=_merged_node_owner(node_entities[remap[column]],entity)
-            if owner==entity
-                node_parametric[remap[column]]=class.node_parametric[column]
-            end
-            node_entities[remap[column]]=owner
-        end
-        for (key,tags) in class.boundaries
-            merged_tags=get!(()->Int32[],boundaries,key)
-            for boundary in tags
-                boundary in merged_tags || push!(merged_tags,boundary)
-            end
-        end
-        append!(seg_entities,
-                length(class.seg_entities)==length(seg_keeps[part]) ?
-                    class.seg_entities[seg_keeps[part]] :
-                    class.seg_entities)
-        append!(tri_entities,class.tri_entities)
-        append!(tet_entities,class.tet_entities)
-    end
-    _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
-    return _MeshClassification(
-        merged,entities[1],entities,node_entities,boundaries,
-        seg_entities,tri_entities,tet_entities,
-        Dict{Int,Vector{Int32}}(1=>seg_entities,2=>tri_entities,4=>tet_entities),
-        nothing,edge_entities,face_entities,quad_entities,node_parametric)
-end
-
 @inline function _merged_node_owner(current,next)
     current==(0,Int32(0)) && return next
     next==(0,Int32(0)) && return current
@@ -3256,40 +3173,6 @@ function _apply_generation_meshing_options!(m::GeoModel,settings)
     return nothing
 end
 
-# Higher-dimensional generation replaces non-Point attachments on its actual
-# CAD closure. Point identities are bound first and survive in their records;
-# independent discrete and unrelated native records remain available.
-function _reconcile_generated_records!(m::GeoModel,cache,class,dimension::Int,
-                                       node_count::Int,caller;validate::Bool=true)
-    isempty(m.meshing.attached) && isempty(m.discrete) && return Dict{UInt64,Tuple{Int,Int}}()
-    class===nothing && throw(ArgumentError(
-        "$caller: attached mesh records require generated ownership metadata"))
-    covered=Set{Tuple{Int,Int}}((dim,Int(tag)) for (dim,tag) in class.entities)
-    for (dim,tag) in class.node_entities
-        push!(covered,(dim,Int(tag)))
-    end
-    for ((dim,tag),children) in class.boundaries
-        push!(covered,(dim,Int(tag)))
-        for child in children
-            push!(covered,(dim-1,Int(child)))
-        end
-    end
-    removed_nodes=Dict{UInt64,Tuple{Int,Int}}()
-    for (entity,record) in m.meshing.attached
-        entity[1]==0 && continue
-        (entity in covered || entity[1]>dimension) || continue
-        for tag in record.node_tags
-            removed_nodes[tag]=entity
-        end
-    end
-    for entity in collect(keys(m.meshing.attached))
-        entity[1]==0 && continue
-        (entity in covered || entity[1]>dimension) && delete!(m.meshing.attached,entity)
-    end
-    validate && _validate_record_cache_labels(m,cache,class,node_count,caller,removed_nodes)
-    return removed_nodes
-end
-
 # Validate an uncommitted native cache against independent record identities.
 # This is also used by immediate order changes, which must never delete records
 # or publish a newly allocated support under an unrelated external node label.
@@ -3490,16 +3373,6 @@ function _cached_mesh_locked(caller::AbstractString)
     cached===nothing && throw(ArgumentError(
         "$caller: no mesh; call API.mesh.generate first"))
     return cached
-end
-
-function _cached_mesh_locator_locked(mesh::Mesh)
-    locator=LAST_MESH_LOCATOR[]
-    if locator===nothing || locator.mesh!==mesh
-        replacement=SimplexLocator(mesh)
-        LAST_MESH_LOCATOR[]=replacement
-        return replacement
-    end
-    return locator
 end
 
 function _get_mesh()
@@ -10559,41 +10432,6 @@ function _mesh_public_node_coords(model,cached,tag::Integer)
     return _mesh_node_coords(model,cached,tag)
 end
 
-# The pinned GFace pair filter uses actual MLine edge identities, not
-# carrier ownership alone: an empty embedded curve excludes no pair.
-function _recombine_excluded_edges(model,cached,class,dim::Int,tag::Int;
-                                   embedded_only::Bool=false)
-    curves=Set{Int32}()
-    if !embedded_only
-        for (bdim,child) in model_boundary(model,[(dim,tag)],false,false,false)
-            bdim==1 && push!(curves,Int32(abs(child)))
-        end
-    end
-    for (bdim,child) in get(model.embeds,(dim,tag),Tuple{Int,Int}[])
-        bdim==1 && push!(curves,Int32(abs(child)))
-    end
-    excluded=Set{NTuple{2,UInt64}}()
-    if cached isa Mesh && class!==nothing
-        for column in axes(cached.segs,2)
-            class.seg_entities[column] in curves || continue
-            nodes=_cache_node_tags(class.public_tags,@view cached.segs[:,column])
-            push!(excluded,minmax(nodes[1],nodes[2]))
-        end
-    end
-    for curve in sort!(collect(curves))
-        record=_entity_record(model,1,Int(curve))
-        record===nothing && continue
-        for index in eachindex(record.element_types)
-            Int(msh_spec(record.element_types[index]).dim)==1 || continue
-            nodes=record.element_nodes[index]
-            length(nodes)>=2 || throw(ArgumentError(
-                "API.mesh.recombine: malformed boundary curve element"))
-            push!(excluded,minmax(nodes[1],nodes[2]))
-        end
-    end
-    return excluded
-end
-
 function _recombine()
     caller="API.mesh.recombine"
     return lock(STATE_LOCK) do
@@ -10639,16 +10477,6 @@ function _recombine()
             _native_lookup_invalidate_locked!()
         return nothing
     end
-end
-
-# Lowest fresh node tag above the dense cache range and every record tag.
-function _model_fresh_node_tag(m::GeoModel,cached)
-    result=cached===nothing ? 0 : size(cached.coords,2)
-    for (_,_,record) in _discrete_mesh_records(m)
-        isempty(record.node_tags) ||
-            (result=max(result,maximum(record.node_tags)))
-    end
-    return _native_mesh_next_uid(UInt64(result),"API node allocator")
 end
 
 # Corner-angle quality of a quadrangle in [0,1]: 1 for a rectangle, 0 when a

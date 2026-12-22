@@ -403,17 +403,6 @@ end
     return (g1,g2,g3,g4,g5,g6,g7,g8,g9,g10)
 end
 
-@inline function _detJ(coords, tet10, t::Integer, grads)
-    j11=0.0;j12=0.0;j13=0.0;j21=0.0;j22=0.0;j23=0.0;j31=0.0;j32=0.0;j33=0.0
-    @inbounds for k in 1:10
-        v=tet10[k,t]; x=coords[1,v]; y=coords[2,v]; z=coords[3,v]; g=grads[k]
-        j11+=x*g[1]; j12+=x*g[2]; j13+=x*g[3]
-        j21+=y*g[1]; j22+=y*g[2]; j23+=y*g[3]
-        j31+=z*g[1]; j32+=z*g[2]; j33+=z*g[3]
-    end
-    return j11*(j22*j33-j23*j32) - j12*(j21*j33-j23*j31) + j13*(j21*j32-j22*j31)
-end
-
 # At the four reference vertices J is affine.  Expanding
 # det(ΣλᵢJᵢ) by its three columns groups the 4³ mixed determinants into the
 # 20 degree-3 tetrahedral Bernstein coefficients.  Positivity of every exact

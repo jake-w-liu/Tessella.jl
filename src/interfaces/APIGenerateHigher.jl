@@ -4688,14 +4688,6 @@ function _higher_surface_geometry_input(authority,owner,caller)
         element_tags=[copy(tags) for tags in product.element_tags])
 end
 
-function _higher_primal_surface_geometry(mesh)
-    any(block->!isempty(block.nodes),mesh.blocks) || return nothing
-    all(block->block isa ElementBlock && block.msh==2,mesh.blocks) || return nothing
-    triangles=hcat((block.nodes for block in mesh.blocks)...)
-    tags=Int32[tag for block in mesh.blocks for tag in block.tags]
-    return Mesh(mesh.coords;tris=triangles,tri_tag=tags)
-end
-
 function _higher_referenced_rows(assembly)
     referenced=falses(length(assembly.nodes))
     for cell in assembly.cells,row in cell.nodes

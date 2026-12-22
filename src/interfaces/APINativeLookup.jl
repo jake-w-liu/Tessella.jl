@@ -67,33 +67,6 @@ function _native_lookup_invalidate_locked!()
     return nothing
 end
 
-function _native_lookup_import_receipt_locked!(receipt)
-    if receipt!==nothing && hasproperty(receipt,:factory_owner)
-        authority=_model_locked().meshing.mesh_authority
-        authority!==nothing && authority.mesh!==nothing || throw(ArgumentError(
-            "API: imported lookup lacks its current actual authority"))
-        Model._model_mesh_factory_lookup_binding(receipt,authority.mesh,"API imported lookup")
-    end
-    _native_lookup_invalidate_locked!()
-    receipt===nothing && return nothing
-    catalogue=_native_lookup_catalogue_locked()
-    # Native getMeshElementByTag consults its vector whenever it is present,
-    # even if later sparse imports also populated a separate map.
-    bindings=receipt.vector_max===nothing ? receipt.map : receipt.vector
-    for (uid,(family,dimension,owner)) in bindings
-        catalogue.elements[uid]=_NativeElementLookupBinding(family,dimension,owner)
-    end
-    catalogue.element_dense_max=receipt.vector_max
-    catalogue.elements_primed=receipt.vector_max!==nothing || !isempty(bindings)
-    nodes=receipt.node_vector_max===nothing ? receipt.node_map : receipt.node_vector
-    merge!(catalogue.nodes,nodes)
-    catalogue.node_dense_max=receipt.node_vector_max
-    catalogue.nodes_primed=receipt.node_vector_max!==nothing || !isempty(nodes)
-    hasproperty(receipt,:node_targets) && merge!(catalogue.node_targets,receipt.node_targets)
-    hasproperty(receipt,:element_targets) && merge!(catalogue.element_targets,receipt.element_targets)
-    return nothing
-end
-
 function _native_lookup_node_tags_locked()
     m=_model_locked();tags=Set{UInt64}()
     cached=LAST_MESH[]

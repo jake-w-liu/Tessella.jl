@@ -614,8 +614,6 @@ function _occ_xform_ax2(M,loc,ax2)
     n=_occ_crossed(X,Y)
     return (loc=l,axis=n,X=X,Y=Y)
 end
-_occ_adapt_ax2(ax2) = _occ_xform_ax2(
-    ((1.0,0.0,0.0),(0.0,1.0,0.0),(0.0,0.0,1.0)),(0.0,0.0,0.0),ax2)
 
 # `gp_Ax2::Rotate(Ax1, ang)` — the location rotates like `gp_Pnt::Rotate`
 # (matvec + translation, same arithmetic as `Transform`), but X/Y use
@@ -664,10 +662,6 @@ end
     A1,A2=a*c,b*s
     return (_occ_fma(A1,x[1],-(A2*x[2]))+o[1],_occ_fma(A1,x[2],A2*x[1])+o[2])
 end
-
-# The reference direction OCC assigns to `gp_Ax2(origin, axis)` — the
-# XDirection of `_occ_ax2_frame`.
-_occ_reference_direction(axis) = _occ_ax2_frame(axis)[1]
 
 # Second in-plane direction of an OCC circle record — stored explicitly
 # (`gp_Ax2` frames need not satisfy Y = n×X after transforms).
@@ -752,14 +746,6 @@ end
 @inline _occ_line_point(g,t::Float64) =
     (_occ_fma(t,g.dir[1],g.origin[1]), _occ_fma(t,g.dir[2],g.origin[2]),
      _occ_fma(t,g.dir[3],g.origin[3]))
-
-# `ElCLib2d` pcurve eval — the `Geom2d_Line`/`Geom2d_Circle` `D0`/`D1`
-# bodies used by `Adaptor2d_Curve2d` on a stored face pcurve.
-# `neg2d` pcurve wrapper — a left-handed uv trace (e.g. a boundary circle
-# whose axis opposes the synthesized face's) stored as its right-handed
-# record evaluated at −t. Every parametric result mirrors back.
-_occ_pcurve_unneg(pc)=
-    hasproperty(pc,:neg2d) ? (pc.neg2d[1],true) : (pc,false)
 
 # Affine reparametrization of a stored pcurve: the returned trace satisfies
 # `pc'(s) = pc(α+β·s)` — used to move a `lin2d` trace between an edge's
@@ -2642,20 +2628,12 @@ _idom_per(d,e0,ep)=(fpt=d.fpt,fpar=d.fpar,ftol=d.ftol,hasf=d.hasf,
 # gp_Circ2d — (loc, xdir, r) with derived ydir = (−x.y, x.x) (always direct).
 @inline _circ2d_axis(pc)=let (o,x,r)=pc; ((o,x,(-x[2],x[1])),r) end
 @inline _circ2d_value(ax,r,t)=_occ_circ2d_eval(ax[1],ax[2],r,t)
-@inline _circ2d_d1(ax,r,t)=let (A2_,A1_)=_gm87_sincos(t),A1=r*A1_,A2=r*A2_,x=ax[2],y=ax[3]
-    (_occ_circ2d_eval(ax[1],x,r,t),
-     (_occ_fma(-A2,x[1],A1*y[1]),_occ_fma(-A2,x[2],A1*y[2])))
-end
 @inline _circ2d_d2(ax,r,t)=let (A2_,A1_)=_gm87_sincos(t),A1=r*A1_,A2=r*A2_,x=ax[2],y=ax[3]
     (_occ_circ2d_eval(ax[1],x,r,t),
      (_occ_fma(-A2,x[1],A1*y[1]),_occ_fma(-A2,x[2],A1*y[2])),
      (-_occ_fma(A1,x[1],A2*y[1]),-_occ_fma(A1,x[2],A2*y[2])))
 end
 
-# gp_Elips2d — (loc, xdir, a, b): major radius a along xdir, minor b along
-# the derived ydir (−x.y, x.x), always direct.
-@inline _ellips2d_axis(pc)=let (o,x,a,b)=pc; ((o,x,(-x[2],x[1])),a,b) end
-@inline _ellips2d_value(ax,a,b,t)=_occ_ellips2d_eval(ax[1],ax[2],a,b,t)
 @inline _ellips2d_d2(ax,a,b,t)=let (A2_,A1_)=_gm87_sincos(t),x=ax[2],y=ax[3],
         A1=a*A1_,A2=b*A2_,B1=b*A1_,B2=a*A2_
     # D0: a·cos·x + b·sin·y; D1: −a·sin·x + b·cos·y; D2: −a·cos·x − b·sin·y.
@@ -2734,10 +2712,6 @@ function _occ_pcurve_resolution(pc,ruv)
     return r>ruv/2.0 ? 2.0*_gm_asin(ruv/(2.0*r)) : _OCC_TWO_PI
 end
 @inline _occ_pcurve_value(pc,t)=_occ_pcurve_d0(pc,t)
-function _occ_pcurve_d2eval(pc,t)
-    p,d1,d2=_occ_pcurve_d2(pc,t)
-    return p,d1,d2
-end
 
 # `BRep_Tool::CurveOnSurface(E,F)` — `PCurve2` only when the edge is reversed
 # AND carries two pcurves on the face (`IsCurveOnClosedSurface`); otherwise
@@ -2846,7 +2820,6 @@ function _pint_complement(p)
     end
     return (binf=binf,bsup=bsup,isnull=false)
 end
-_pint_set(a,b)=_pint(a,b)
 # `PeriodicInterval(Domain)` — first/last params or the (−1, 20) defaults.
 function _pint(D)
     binf=D.hasf ? D.fpar : -1.0
@@ -2857,7 +2830,6 @@ end
 # `Interval` (bounded-domain interval) — (binf,bsup,hf,hl,isnull).
 _ivl()=(binf=0.0,bsup=0.0,hf=false,hl=false,isnull=true)
 _ivl(a,b)=(binf=min(a,b),bsup=max(a,b),hf=true,hl=true,isnull=false)
-_ivl_raw(a,hf,b,hl)=(binf=a,bsup=b,hf=hf,hl=hl,isnull=false)
 function _ivl(D)
     hf,hl=D.hasf,D.hasl
     binf=hf ? D.fpar-D.ftol : 0.0

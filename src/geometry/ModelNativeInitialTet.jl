@@ -412,8 +412,7 @@ function _model_volume_geometry_production(mesh,births,caller)
 end
 
 function _model_native_initial_delaunay_fill(surface::Mesh,order,options,caller;
-                                             births=nothing,kernel_output=nothing,
-                                             build_mesh::Bool=true)
+                                             births=nothing,kernel_output=nothing)
     length(order)==nnodes(surface) && sort(collect(order))==collect(1:nnodes(surface)) ||
         throw(ArgumentError("$caller: native initial boundary order is not a complete row permutation"))
     points=NTuple{3,Float64}[_model_mesh_coordinate(surface,row) for row in order]
@@ -434,24 +433,7 @@ function _model_native_initial_delaunay_fill(surface::Mesh,order,options,caller;
         births.element_high_water=Base.checked_add(births.element_high_water,temporary)
     end
     kernel_output===nothing || (kernel_output[]=kernel)
-    build_mesh || return nothing
-    return _model_native_kernel_mesh(surface,order,cells)
-end
-
-# The kernel's real cells as a Mesh on the surface rows, each cell oriented
-# positively. Only needed when the TetGen pass refuses the Region.
-function _model_native_kernel_mesh(surface::Mesh,order,cells::AbstractMatrix)
-    mapped=Matrix{Int32}(undef,4,size(cells,2))
-    for column in axes(cells,2)
-        vertices=ntuple(slot->Int32(order[cells[slot,column]]),4)
-        sign=ModelNativeInitialTet.orient3(
-            (_model_mesh_coordinate(surface,row) for row in vertices)...)
-        sign>0 && (vertices=(vertices[2],vertices[1],vertices[3],vertices[4]))
-        for slot in 1:4
-            mapped[slot,column]=vertices[slot]
-        end
-    end
-    return Mesh(surface.coords;tets=mapped)
+    return nothing
 end
 
 # Gmsh's initial set includes actual embedded GVertex/GEdge/GFace products.
@@ -557,17 +539,13 @@ function _model_apply_orientation_flips!(m,changes)
 end
 
 # Gmsh's TetGen/BR region pass (reconstruct, recover, carve, recoverdelaunay,
-# optimizemesh) on the native Delaunay kernel. The switch exists for
-# comparisons against the earlier fill; the pass is Gmsh's and is on.
-const _MODEL_NATIVE_TETGEN_BR=Ref(true)
+# optimizemesh) on the native Delaunay kernel.
 _model_native_tetgen_br_region(kernel,facets;kwargs...)=ModelNativeTetgenArena.BR.region(kernel,facets;kwargs...)
 
-# The pass on the kernel's own rows; `nothing` when the switch is off or when an
-# input needs Steiner points. `cover` are the embedded segments and facets.
+# The pass on the kernel's own rows; `nothing` when an input needs Steiner points. `cover` are the embedded segments and facets.
 # Steiner points are appended after the surface rows in TetGen's point order.
 function _model_native_tetgen_br_fill(surface,order,kernel,caller;cover=nothing,
                                       tetgen_flip=nothing,tetgen_surface=nothing)
-    _MODEL_NATIVE_TETGEN_BR[] || return nothing
     inverse=Vector{Int32}(undef,length(order))
     for (native,row) in enumerate(order);inverse[row]=Int32(native);end
     flip=tetgen_flip!==nothing && length(tetgen_flip)==size(surface.tris,2)
@@ -782,7 +760,7 @@ function _model_native_group_cells(m,group::Vector{Int},caller;_mesh_input,optio
     end
     kernel_ref=Ref{ModelNativeInitialTet.Kernel}()
     _model_native_initial_delaunay_fill(Mesh(coords),collect(1:length(uids)),options,caller;
-        births,kernel_output=kernel_ref,build_mesh=false)
+        births,kernel_output=kernel_ref)
     facets=Vector{NTuple{3,Int32}}(undef,length(faces))
     for (i,f) in enumerate(faces)
         facets[i]=(native[f[1]],native[f[2]],native[f[3]])
@@ -811,28 +789,6 @@ function _model_native_group_cells(m,group::Vector{Int},caller;_mesh_input,optio
         push!(cells[r],(uids[cell[1]],uids[cell[2]],uids[cell[3]],uids[cell[4]]))
     end
     return cells
-end
-
-function _model_native_recovered_volume_fill(surface,order,kernel,caller)
-    inverse=Vector{Int32}(undef,length(order))
-    for (native,row) in enumerate(order);inverse[row]=Int32(native);end
-    facets=NTuple{3,Int32}[(inverse[surface.tris[1,column]],
-        inverse[surface.tris[2,column]],inverse[surface.tris[3,column]])
-        for column in axes(surface.tris,2)]
-    recovered=ModelNativeTetgenArena.recover_convex(kernel,facets)
-    ModelNativeTetgenArena.improve_quality32!(recovered.arena)
-    ModelNativeTetgenArena.consistency(recovered.arena) || throw(ArgumentError(
-        "$caller: native recovered quality flips lost reciprocal face bonds"))
-    ordered_cells,_=ModelNativeTetgenArena.real_cells(recovered.arena)
-    cells=Matrix{Int32}(undef,4,length(ordered_cells))
-    for (column,cell) in enumerate(ordered_cells)
-        vertices=ntuple(slot->Int32(order[cell[slot]]),4)
-        sign=ModelNativeInitialTet.orient3(
-            (_model_mesh_coordinate(surface,row) for row in vertices)...)
-        sign>0 && (vertices=(vertices[2],vertices[1],vertices[3],vertices[4]))
-        for slot in 1:4;cells[slot,column]=vertices[slot];end
-    end
-    return Mesh(surface.coords;tets=cells)
 end
 
 # Actual lower cell labels bind their vertices through UID, independently of

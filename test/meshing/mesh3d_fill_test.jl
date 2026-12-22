@@ -3,6 +3,7 @@ module Mesh3DFillTest
 # recovery of the surface with and without new points, and interior sizes.
 include("mesh3d_common.jl")
 using Tessella.RecoverCDT: recover_constrained_cdt
+using Tessella.BoundaryRecovery: recover_boundary_flips
 using Tessella.Mesh3D: _rb_dedup_surface, _rb_build_regions, _rb_side_float, _rb_edge_pierces,
     _rb_centroid_in_triangle_closed, _rb_onseg, _rb_point_tree, _rb_centroid_orient2
 
@@ -40,7 +41,7 @@ end
     @test nnodes(more) == nnodes(m) + 1
     @test mesh_crc(tetrahedralize(CUBE; interior_points=[(0.0, 0.0, 0.0)])) == mesh_crc(m)      # already a corner
     for options in ((interior_points=[(2.0, 2.0, 2.0)],), (interior_points=1,), (interior_points=[(0.2, 0.2)],),
-            (interior_points=[(true, 0.2, 0.2)],), (interior_points=[(Inf, 0.2, 0.2)],), (rng_seed=true,),
+            (interior_points=[(true, 0.2, 0.2)],), (interior_points=[(Inf, 0.2, 0.2)],),
             (interior_points=[(0.2, 0.2, 0.2)], max_interior_points=0), (max_interior_points=true,),
             (interior_points=Iterators.repeated((0.2, 0.2, 0.2)), max_interior_points=1),
             (max_interior_points=-1,), (max_interior_points=big(typemax(Int)) + 1,))
@@ -58,9 +59,7 @@ end
             "a needle that starts after it" => box_surface(1.0, 1.1, 1.0, 1.1, -1, 5),
             "a smaller face on a face" => box_surface(1, 2, 1, 2, 3, 4),
             "two bars that lie across each other" => box_surface(-1, 4, 1, 2, 3, 4))
-        for f in (tetrahedralize, recover_boundary)
-            @test_throws r"improperly intersect" f(merged(block, other))
-        end
+        @test_throws r"improperly intersect" tetrahedralize(merged(block, other))
     end
 end
 
@@ -81,7 +80,7 @@ end
 @testset "size $size: the same as at size 1" for size in (2.0^-100, 2.0^-30, 2.0^30, 2.0^300)
     sized(s) = Mesh(s.coords .* size; tris=s.tris)
     other = box_surface(0.5, 1.5, 0.5, 1.5, 0.5, 1.5)
-    for (f, surfaces) in ((tetrahedralize, (TWISTED,)), (recover_boundary, (prism(COMB),)), (recover_boundary_cdt, (TWISTED,)),
+    for (f, surfaces) in ((tetrahedralize, (TWISTED,)), (tetrahedralize, (prism(COMB),)), (recover_boundary_cdt, (TWISTED,)),
             ((a, b) -> mesh_boolean(a, b, :union), (CUBE, other)))
         one, scaled = f(surfaces...), f(sized.(surfaces)...)
         @test (scaled.tets, scaled.tris) == (one.tets, one.tris)
@@ -122,12 +121,10 @@ end
     @test [volume(m, tag) for tag in 1:3] ≈ enclosed.([pin, case, gap]) rtol=1e-6
 
     # One mesh of all: the first surface around a tetrahedron gives its region.
-    for method in (tetrahedralize_conforming, tetrahedralize_conforming_exact)
-        boxes = [box_surface(x, x + 1.0, y, y + 1.0, z, z + 1.0) for x in 0:1 for y in 0:1 for z in 0:1]
-        m = check(method(boxes), 8)
-        @test [volume(m, tag) for tag in 1:8] ≈ ones(8)
-        @test length(interfaces(m)) == 12
-    end
+    boxes = [box_surface(x, x + 1.0, y, y + 1.0, z, z + 1.0) for x in 0:1 for y in 0:1 for z in 0:1]
+    m = check(tetrahedralize_conforming(boxes), 8)
+    @test [volume(m, tag) for tag in 1:8] ≈ ones(8)
+    @test length(interfaces(m)) == 12
     inner = box_surface(1, 2, 1, 2, 1, 2)
     m = check(tetrahedralize_conforming([inner, box_shell_surface(0, 3, 0, 3, 0, 3, 1, 2, 1, 2, 1, 2)]), 27)
     @test volume(m, 1) ≈ 1
@@ -153,7 +150,7 @@ end
     x, y, z, a, b, c, radius = solids["sm_coax_pin"]
     pin = cylinder_surface((x, y, z), (a, b, c), radius, hypot(a, b, c); nθ=8, nz=2)
     air = limits("sm_air_inside")
-    m = tetrahedralize_conforming_exact([pin, box_surface(limits("sm_slot")...), box_surface(air...),
+    m = tetrahedralize_conforming([pin, box_surface(limits("sm_slot")...), box_surface(air...),
         box_shell_surface(limits("sm_case_outer")..., air...)])
     @test validate(m).ok
     @test is_closed_manifold(m)
@@ -161,19 +158,33 @@ end
     @test all(>(0), volume(m, tag) for tag in 2:4)
 end
 
-@testset "recover_boundary" begin
+@testset "the surface is kept triangle for triangle" begin
+    ring = [(r * cospi(k / 8), r * sinpi(k / 8), z) for k in 0:15 for (r, z) in ((2.0, -0.5), (3.0, -0.5), (3.0, 0.5), (2.0, 0.5))]
+    id(k, j) = 4 * mod(k, 16) + mod1(j, 4)
+    torus = Mesh(stack(ring); tris=stack(Int32.(t) for k in 0:15 for j in 1:4 for t in
+        ((id(k, j), id(k + 1, j + 1), id(k, j + 1)), (id(k, j), id(k + 1, j), id(k + 1, j + 1)))))
     for surface in (CUBE, TUNNEL, SHELL, prism(L_SHAPE), prism([(cospi(k / 4), sinpi(k / 4)) for k in 0:7]; height=3),
-            prism(U_SHAPE), prism(COMB), prism(STAR))
-        fills(recover_boundary(surface), surface)
+            prism(U_SHAPE), prism(COMB), prism(STAR), torus)
+        # Here the Delaunay cells of the vertices are a mesh.
+        @test nnodes(fills(tetrahedralize(surface), surface)) == nnodes(surface)
+        m = fills(first(recover_boundary_flips(surface)), surface)
+        @test Set(Set.(first(boundary_faces(m.tets)))) == Set(Set.(eachcol(surface.tris)))
     end
-    @test_throws ErrorException recover_boundary(schoenhardt())
-    m = fills(recover_boundary(schoenhardt(); steiner=true), schoenhardt())
-    @test ntets(m) == ntris(schoenhardt())      # all around one new point
-    for steiner in (false, true)
-        @test_throws ErrorException recover_boundary(TWISTED; max_seeds=12, steiner)
+    # A twisted prism has no mesh without another vertex.
+    for surface in (schoenhardt(), TWISTED)
+        m, reason, _ = recover_boundary_flips(surface; steiner=false)
+        @test m === nothing && occursin("could not be recovered", reason)
+        @test nnodes(check(tetrahedralize(surface), enclosed(surface))) > nnodes(surface)
     end
-    @test_throws ArgumentError recover_boundary(Mesh(Float64[0 1 0; 0 0 1; 0 0 0]; tris=reshape(Int32[1, 2, 3], 3, 1)))
-    @test_throws ArgumentError recover_boundary(CUBE; max_seeds=0)
+    # Rotated prisms with holes: the walls are not exactly flat, and stay as they are.
+    for (name, inside) in (("brep_plane190_transform_hole", 0.75), ("brep_plane190_transform_exact_hole", 0.75),
+            ("brep_plane190_transform_box", 1.0))
+        path = joinpath(@__DIR__, "..", "fixtures", name * ".igs")
+        surface = import_iges(path; fill=false)
+        m = fills(import_iges(path), surface)
+        @test volume(m) ≈ inside && nnodes(m) == nnodes(surface)
+    end
+    @test_throws ArgumentError tetrahedralize(Mesh(Float64[0 1 0; 0 0 1; 0 0 0]; tris=reshape(Int32[1, 2, 3], 3, 1)))
 end
 
 @testset "recover_boundary_cdt" begin
@@ -182,7 +193,7 @@ end
     end
     check(recover_partition_cdt(Any[CUBE]), 1)
     for options in ((maxiter=true,), (maxiter=1.0,), (max_facets=11,), (max_tets=5,), (max_work_tets=1,),
-            (max_predicate_tests=0,), (max_recovery_tests=true,), (max_recovery_tests=1,))
+            (max_recovery_tests=true,), (max_recovery_tests=1,))
         @test_throws ArgumentError recover_boundary_cdt(CUBE; options...)
     end
     @test_throws ArgumentError recover_boundary_cdt(1)
@@ -212,22 +223,17 @@ end
 end
 
 @testset "embedded entities by the exact recovery" begin
-    # Without the TetGen step, which would add no points: every entity must still be
-    # a chain of edges or a set of faces, and the write-back must certify them.
+    # The TetGen step adds no points here. The exact recovery adds some: every entity
+    # must still be a chain of edges or a set of faces, and the write-back certify them.
     M = Tessella.Model
     line = [(0.2, 0.3, 0.4), (0.7, 0.6, 0.5)]
     sheet = [(0.2, 0.2, 0.7), (0.8, 0.2, 0.7), (0.5, 0.8, 0.9)]
     input = Mesh(hcat(CUBE.coords, collect.(line)..., collect.(sheet)...); tris=CUBE.tris)
     embedded = M._VolumeEmbedded(Int32.(9:13), [Int32.((9, 10))], [Int32.((11, 12, 13))])
-    old = M._MODEL_NATIVE_TETGEN_BR[]
     options = M._model_default_mesh1d_options(M.GeoModel(), "test")
-    for native in (true, false)
-        M._MODEL_NATIVE_TETGEN_BR[] = native
-        m, cover = try
-            M._model_embedded_volume_fill(CUBE, input, embedded, collect(1:13), options, "test")
-        finally
-            M._MODEL_NATIVE_TETGEN_BR[] = old
-        end
+    exact = Mesh3D._recover_constrained_exact(CUBE, [line; sheet], [Tuple(line)], [Tuple(sheet)])
+    for (native, (m, cover)) in (true => M._model_embedded_volume_fill(CUBE, input, embedded, collect(1:13), options, "test"),
+            false => (exact.mesh, M._VolumeCover((exact.segments, exact.facets))))
         check(m, 1.0)
         @test m.coords[:, 1:13] == input.coords
         native && @test nnodes(m) == 13 && length.(cover.segments) == length.(cover.facets) == [1]
@@ -269,7 +275,7 @@ end
         return maximum((hypot((m.coords[:, a] - m.coords[:, b])...) for t in eachcol(m.tets) for a in t for b in t
             if !(a in outside || b in outside)); init=0.0)
     end
-    for (surface, method, coarse, hmax) in ((sphere(2), mesh_sized_conforming, recover_boundary, 1.5),
+    for (surface, method, coarse, hmax) in ((sphere(2), mesh_sized_conforming, tetrahedralize, 1.5),
             (sphere(1), mesh_sized_cdt, recover_boundary_cdt, 2.5))
         m = fills(method(surface; hmax), surface)
         @test inner(m) <= hmax + 1e-9
@@ -280,11 +286,11 @@ end
     # Inner points keep their distance from the faces, not from the corners.
     added(m, surface) = setdiff(Tuple.(eachcol(m.coords)), Tuple.(eachcol(surface.coords)))
     box = box_surface(0, 1.7, 0, 1.3, 0, 1.1)
-    points = added(fills(mesh_sized_conforming(box; hmax=0.7, inset=0.35, max_seeds=2), box), box)
+    points = added(fills(mesh_sized_conforming(box; hmax=0.7, inset=0.35), box), box)
     @test length(points) == 4       # of the 24 inside
     @test all(p -> minimum(min.(p, (1.7, 1.3, 1.1) .- p)) >= 0.35, points)
     for inset in (0.0, 0.5)
-        @test added(fills(mesh_sized_conforming(CUBE; hmax=0.9, inset, max_seeds=2), CUBE), CUBE) == [(0.5, 0.5, 0.5)]
+        @test added(fills(mesh_sized_conforming(CUBE; hmax=0.9, inset), CUBE), CUBE) == [(0.5, 0.5, 0.5)]
     end
     @test_throws ArgumentError mesh_sized_conforming(CUBE; hmax=0.0)
     @test_throws ArgumentError mesh_sized_conforming(CUBE; hmax=1.0, inset=-1.0)

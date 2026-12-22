@@ -1131,7 +1131,7 @@ function _model_curve_extrude_params(m::GeoModel,curve::Integer,
         heights=params.heights;layers=params.layers
         length(heights)==length(layers) || throw(ArgumentError(
             "$caller: Curve[$curve] extrusion layers/heights length mismatch"))
-        values=Float64[t0]
+        values=sizehint!(Float64[t0],_extrude_layer_total(params,caller)+1)
         for j in eachindex(layers)
             h0=j==1 ? 0.0 : heights[j-1]
             h1=heights[j]
@@ -2258,25 +2258,6 @@ function _model_mesh_curves!(m::GeoModel,options::_ModelMesh1DOptions,
     return nothing
 end
 
-# The `old < 1` arm of `GModel::mesh(ask>1)`: re-run `Mesh1D` when the stored
-# 1-D state is incomplete — any native curve without stored parameters that
-# is not a DONE-at-entry degenerate keep (`.geo Degenerated` or an OCC
-# geometric collapse), or any non-parametrized discrete curve (upstream
-# leaves it PENDING forever, so `meshDone1D` never holds).
-function _model_mesh_needs_dim1(m::GeoModel)
-    for curve in keys(m.curves)
-        haskey(m.curve_params,curve) && continue
-        _model_curve_degenerate_kind(m,curve)==1 && continue
-        return true
-    end
-    for ((dim,tag),record) in _discrete_mesh_records_model(m)
-        dim==1 || continue
-        haskey(m.curve_params,tag) && continue
-        _model_discrete_curve_parametrized(record) || return true
-    end
-    return false
-end
-
 # ── Parts for `_geo_merge_entity_meshes` ─────────────────────────────────────
 function _model_require_point_mesh_geometry(m::GeoModel,caller::AbstractString)
     displaced=Set{Int}()
@@ -2505,7 +2486,7 @@ function _model_curve_part_point(m::GeoModel,curve::Integer,u::Float64,
                         _native_producer,_parameter_source)
                     return _extrude_bl_row_eval(spec,p,usrc,caller)
                 end
-                u_top=_extrude_level_us(params)[end]
+                u_top=last(params.heights)
                 return _extrude_at(spec,
                     _periodic_curve_point(m,gen,usrc,caller;_native_producer,_parameter_source),u_top,caller)
             end
@@ -2650,41 +2631,6 @@ function _model_curve_mesh_parts(m::GeoModel,caller::AbstractString)
 end
 
 # ── `GModel::mesh` dim-1 entry ───────────────────────────────────────────────
-# `Mesh0D` classifies a mesh vertex on every model vertex and `Mesh1D` fills
-# `m.curve_params` through `meshGEdge`. Returns the `(dim, tag, Mesh)` parts
-# the merge step consumes — upstream `Mesh 1` also deletes face/volume
-# meshes, which the caller mirrors by replacing the stored merged mesh.
-# `Mesh 0` is an upstream no-op and never reaches here.
-function _model_mesh_dim01!(m::GeoModel,options::_ModelMesh1DOptions,
-                          caller::AbstractString)
-    _model_mesh_curves!(m,options,caller)
-    parts=_model_point_mesh_parts(m,caller;_mesh1d_options=options)
-    append!(parts,_model_curve_mesh_parts(m,caller))
-    return parts
-end
-
-# Dim-0/dim-1 parts without re-grading — `Mesh 2`/`Mesh 3` reuse the stored
-# discretizations (`meshDone1D` upstream), re-running `Mesh1D` only when a
-# curve's parameters are missing (the `old < 1` arm). Grading is split from
-# part emission so `_geo_mesh_model` can interleave surface meshing between
-# them: upstream `meshGFace` writes refined boundary subdivisions back onto
-# each `GEdge`'s mesh, so the emitted line elements must come from the
-# post-surface `curve_params`, not the pre-refinement ones.
-function _model_mesh_dim01_grade!(m::GeoModel,
-                                  options::_ModelMesh1DOptions,
-                                  caller::AbstractString)
-    _model_mesh_needs_dim1(m) && _model_mesh_curves!(m,options,caller)
-    return nothing
-end
-
-function _model_mesh_dim01_parts!(m::GeoModel,
-                                options::_ModelMesh1DOptions,
-                                caller::AbstractString)
-    _model_mesh_dim01_grade!(m,options,caller)
-    parts=_model_point_mesh_parts(m,caller;_mesh1d_options=options)
-    append!(parts,_model_curve_mesh_parts(m,caller))
-    return parts
-end
 
 # Edges incident to exactly one triangle are the domain boundary; their
 # endpoints are the only nodes a boundary curve's chain can visit. Restricting

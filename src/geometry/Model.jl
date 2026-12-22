@@ -53,9 +53,9 @@ using ..Mesh3D:
                 _mesh_covering_faces3, _certify_surface_fill, _fill_boundary_is_surface,
                 _sorted_tet_faces, _tet_face_count, _single_tet_faces,
                 _sorted_face3,
-                _on_segment3, _pt3, _segment_chain3, _rounding_tolerance,
-                delaunay3d, to_mesh3, _classify_by_centroid, _rb_drop_flats,
-                _recover_boundary_exact, recover_boundary,
+                _node_at3, _on_segment3, _pt3, _segment_chain3, _rounding_tolerance,
+                delaunay3d, to_mesh3, _classify_by_centroid,
+                _recover_boundary_exact,
                 _plc_self_intersection3
 using ..BoundaryRecovery: recover_boundary_flips
 using ..Periodic: periodic_identify_affine
@@ -3334,8 +3334,7 @@ function _add_surface_point!(xs,ys,mesh_sizes,index,canonical,m::GeoModel,
     haskey(index, pid) && return index[pid]
     haskey(m.points,pid) || throw(ArgumentError("$caller: unknown Point[$pid]"))
     p=m.points[pid]
-    scale=max(1.0,hypot(p...))
-    abs(_plane_offset(plane,p))<=1e-12*scale || throw(ArgumentError(
+    _on_plane(plane,p) || throw(ArgumentError(
         "$caller: Point[$pid] is not coplanar with the surface " *
         "(off-plane distance $(_plane_offset(plane,p)))"))
     ax=plane.axes
@@ -3477,7 +3476,7 @@ function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
                 # temporary per node (a slave sweep was quadratic in bytes).
                 _,index=findmin(value->abs(value-parameter),slave_params)
                 if abs(slave_params[index]-parameter)<=
-                        1e-9*max(1.0,abs(t1-t0))
+                        1e-9*abs(t1-t0)
                     u=constraint.reversed ? master_params[end+1-index] :
                                             master_params[index]
                 end
@@ -3533,7 +3532,7 @@ function _periodic_forced_curve_point(m::GeoModel,curve::Int,
             point=get(curve_positions,parameter,nothing)
             point===nothing || return point
             t0,t1=_model_curve_param_bounds(m,curve,caller)
-            tolerance=1e-9*max(1.0,abs(t1-t0))
+            tolerance=1e-9*abs(t1-t0)
             best=nothing;distance=Inf
             for (stored,point) in curve_positions
                 delta=abs(stored-parameter)
@@ -3615,8 +3614,7 @@ function _surface_pslg(m::GeoModel,t::Int,forced,caller::AbstractString;
                 else
                     point=_periodic_forced_curve_point(
                         m,curve,parameter,_periodic_positions,caller)
-                    scale=max(1.0,hypot(point...))
-                    abs(_plane_offset(plane,point))<=1e-12*scale ||
+                    _on_plane(plane,point) ||
                         throw(ArgumentError(
                             "$caller: Curve[$curve] subdivision is not " *
                             "coplanar with Surface[$t]"))
@@ -3681,8 +3679,7 @@ function _surface_pslg(m::GeoModel,t::Int,forced,caller::AbstractString;
                 else
                     point=_periodic_forced_curve_point(
                         m,etag,parameter,_periodic_positions,caller)
-                    scale=max(1.0,hypot(point...))
-                    abs(_plane_offset(plane,point))<=1e-12*scale ||
+                    _on_plane(plane,point) ||
                         throw(ArgumentError(
                             "$caller: embedded Curve[$etag] subdivision is " *
                             "not coplanar with Surface[$t]"))
@@ -3838,6 +3835,31 @@ function _surface_boundary_topology(mesh::MixedMesh,caller::AbstractString)
     return _surface_boundary_from_counts(edge_counts,nnodes(mesh),caller)
 end
 
+# The mesh nodes of a curve in order: `entries` are (parameter, node) of the nodes at
+# the curve, sorted by parameter. A node of another entity can be at the curve too, so
+# the result is the longest ascending path of mesh edges from the first to the last
+# entry, or for a closed curve from the first entry back to it. `nothing` without one.
+function _curve_edge_path(entries,edges,closed::Bool)
+    n=length(entries)
+    linked(i,j)=minmax(Int32(entries[i][2]),Int32(entries[j][2])) in edges
+    all(i->linked(i,i+1),1:n-1) && (!closed || linked(n,1)) && return entries
+    at=Dict{Int32,Int}(Int32(entry[2])=>i for (i,entry) in enumerate(entries))
+    before=[Int[] for _ in 1:n]
+    for (u,v) in edges
+        i=get(at,u,0);j=get(at,v,0)
+        i==0 || j==0 || push!(before[max(i,j)],min(i,j))
+    end
+    count=zeros(Int,n);count[1]=1;from=zeros(Int,n)
+    for i in 2:n,j in before[i]
+        count[j]>0 && count[j]+1>count[i] && ((count[i],from[i])=(count[j]+1,j))
+    end
+    last=closed ? argmax(i->i>2 && linked(i,1) ? count[i] : 0,1:n) : n
+    count[last]>1 && (!closed || linked(last,1)) || return nothing
+    path=similar(entries,0)
+    while last!=0;push!(path,entries[last]);last=from[last];end
+    return reverse!(path)
+end
+
 function _curve_parameter_nodes(m::GeoModel,mesh,curve::Int,eligible_nodes,
                                 eligible_edges,atol::Float64,
                                 caller::AbstractString)
@@ -3874,7 +3896,7 @@ function _curve_parameter_nodes(m::GeoModel,mesh,curve::Int,eligible_nodes,
     # node is admitted only as one of the curve's own stored samples, bitwise,
     # with that sample's native parameter — the identity the curved
     # classifier uses — so no neighboring vertex of a translated patch joins.
-    magnitude=max(1.0,hypot(p[1],p[2],p[3]),hypot(q[1],q[2],q[3]))
+    magnitude=max(hypot(p...),hypot(q...))
     sample_bound=(max(geometric_tolerance,128eps(Float64)*magnitude)*length1)^2
     stored=get(m.curve_params,curve,nothing)
     samples=nothing
@@ -3926,16 +3948,9 @@ function _curve_parameter_nodes(m::GeoModel,mesh,curve::Int,eligible_nodes,
     first(entries)[1]-t0<=admittance_tolerance &&
         t1-last(entries)[1]<=admittance_tolerance || throw(ErrorException(
             "$caller: Curve[$curve] mesh chain does not reach both endpoints"))
-    for index in 1:(length(entries)-1)
-        first_node=Int32(entries[index][2])
-        second_node=Int32(entries[index+1][2])
-        first_node!=second_node || throw(ErrorException(
-            "$caller: Curve[$curve] repeats a mesh node"))
-        key=first_node<second_node ? (first_node,second_node) :
-                                     (second_node,first_node)
-        key in eligible_edges || throw(ErrorException(
-            "$caller: Curve[$curve] nodes do not form a mesh-edge chain"))
-    end
+    entries=_curve_edge_path(entries,eligible_edges,false)
+    entries===nothing && throw(ErrorException(
+        "$caller: Curve[$curve] nodes do not form a mesh-edge chain"))
     return entries,parameter_tolerance
 end
 
@@ -4068,24 +4083,9 @@ function _curve_parameter_nodes_curved(m::GeoModel,mesh,curve::Int,
             t1-last(entries)[1]<=admittance_tolerance || throw(ErrorException(
                 "$caller: Curve[$curve] mesh chain does not reach both endpoints"))
     end
-    for index in 1:(length(entries)-1)
-        first_node=Int32(entries[index][2])
-        second_node=Int32(entries[index+1][2])
-        first_node!=second_node || throw(ErrorException(
-            "$caller: Curve[$curve] repeats a mesh node"))
-        key=first_node<second_node ? (first_node,second_node) :
-                                     (second_node,first_node)
-        key in eligible_edges || throw(ErrorException(
-            "$caller: Curve[$curve] nodes do not form a mesh-edge chain"))
-    end
-    if a==b
-        first_node=Int32(entries[end][2])
-        second_node=Int32(entries[1][2])
-        key=first_node<second_node ? (first_node,second_node) :
-                                     (second_node,first_node)
-        key in eligible_edges || throw(ErrorException(
-            "$caller: Curve[$curve] nodes do not form a mesh-edge chain"))
-    end
+    entries=_curve_edge_path(entries,eligible_edges,a==b)
+    entries===nothing && throw(ErrorException(
+        "$caller: Curve[$curve] nodes do not form a mesh-edge chain"))
     return entries,parameter_tolerance
 end
 
@@ -4108,7 +4108,7 @@ end
 
 # Parameters closer than this cannot produce distinct boundary nodes: a
 # periodic slave's forced parameter resolves to the paired MASTER entry in
-# `_periodic_curve_point` whenever it lands within `1e-9*max(1,|t1-t0|)` of a
+# `_periodic_curve_point` whenever it lands within `1e-9*|t1-t0|` of a
 # stored `curve_params` entry (native frame), so two candidates inside that
 # resolution evaluate to bitwise-identical coordinates and the segment
 # between them collapses to zero length. Propagated/extracted candidates are
@@ -4118,7 +4118,7 @@ function _periodic_parameter_merge_tolerance(m::GeoModel,curve::Int,
                                              caller::AbstractString)
     t0,t1=_model_curve_param_bounds(m,curve,caller)
     span=abs(t1-t0)
-    return max(tolerance,1e-9*max(1.0,span))
+    return max(tolerance,1e-9*span)
 end
 
 function _surface_periodic_constraints(m::GeoModel,t::Int,
@@ -4165,32 +4165,6 @@ function _surface_periodic_constraints(m::GeoModel,t::Int,
         slave_present && push!(constraints,constraint)
     end
     return constraints
-end
-
-# A point entity that is not one of the curve's endpoints is a separate
-# vertex — its node may still sit exactly on the curve (a spline's
-# interpolation points project at ~0 residual) and be admitted as a bogus
-# chain link that cannot form a mesh edge. Recovery therefore runs the
-# unrestricted classification first — an embedded point wired into the
-# curve's edge chain is a legitimate member — and only retries with foreign
-# point entities masked out when that classification fails.
-function _periodic_curve_eligible_nodes(m::GeoModel,mesh,curve::Int)
-    a,b=m.curves[curve]
-    start,stop=m.points[a],m.points[b]
-    eligible=trues(nnodes(mesh))
-    masked=false
-    for (_,point) in m.points
-        point==start && continue
-        point==stop && continue
-        masked=true
-        for node in 1:nnodes(mesh)
-            mesh.coords[1,node]==point[1] &&
-                mesh.coords[2,node]==point[2] &&
-                mesh.coords[3,node]==point[3] &&
-                (eligible[node]=false)
-        end
-    end
-    return eligible,masked
 end
 
 # Every coordinate a curve owns outright — its model endpoints plus the
@@ -4248,23 +4222,9 @@ function _periodic_curve_parameter_nodes(m::GeoModel,mesh,curve::Int,
                                          owned::Union{Nothing,
                                              Dict{NTuple{3,Float64},Set{Int}}}=
                                              nothing)
-    first_pass=owned===nothing ? trues(nnodes(mesh)) :
-        _curve_chain_eligible(mesh,trues(nnodes(mesh)),owned,curve)
-    try
-        return _curve_parameter_nodes(
-            m,mesh,curve,first_pass,mesh_edges,atol,caller)
-    catch err
-        err isa InterruptException && rethrow()
-        # Only the audit's own argument/error failures justify a masked
-        # retry — an unrelated internal error must surface unchanged.
-        (err isa ArgumentError || err isa ErrorException) || rethrow()
-        eligible,masked=_periodic_curve_eligible_nodes(m,mesh,curve)
-        masked || rethrow()
-        owned===nothing ||
-            (eligible=_curve_chain_eligible(mesh,eligible,owned,curve))
-        return _curve_parameter_nodes(
-            m,mesh,curve,eligible,mesh_edges,atol,caller)
-    end
+    eligible=trues(nnodes(mesh))
+    owned===nothing || (eligible=_curve_chain_eligible(mesh,eligible,owned,curve))
+    return _curve_parameter_nodes(m,mesh,curve,eligible,mesh_edges,atol,caller)
 end
 
 # `positions` accumulates the emitted-coordinate source for every synced
@@ -4470,17 +4430,18 @@ end
 # converges a ~`1e-8·lc` coordinate residual of `affine(master)`, which maps
 # back through a chord-`c`, span-`Δu` curve as a `1e-8·lc·Δu/c` parameter
 # drift — the window `_model_periodic_curve_nodes` adds to its positional
-# pairing on each side of a relation. A degenerate (zero-chord) curve keeps
-# the raw residual as a floor.
+# pairing on each side of a relation. For a closed curve `c` is its largest
+# distance from the start at a quarter, half and three quarters of its range.
 function _periodic_pair_parameter_window(m::GeoModel,curve::Int,
                                          bounds::NTuple{2,Float64})
     endpoints=get(m.curves,curve,nothing)
     endpoints===nothing && return 0.0
-    chord=_model_point_distance(m.points[endpoints[1]],
-                                m.points[endpoints[2]])
+    start=m.points[endpoints[1]]
+    chord=_model_point_distance(start,m.points[endpoints[2]])
     span=abs(bounds[2]-bounds[1])
-    return chord>0 ? 1e-8*_model_lc(m)*max(1.0,span)/chord :
-        1e-8*_model_lc(m)*max(1.0,span)
+    chord>0 || (chord=maximum(s->_model_point_distance(start,_model_curve_point(
+        m,curve,bounds[1]+s*span,"model_periodic_nodes")),(0.25,0.5,0.75)))
+    return 1e-8*_model_lc(m)*span/chord
 end
 
 # The coordinate-space counterpart: native periodic copies reparametrize on
@@ -4848,78 +4809,8 @@ function _model_projection_embedded_curve_nodes(
     m::GeoModel,mesh,curve::Int,mesh_edges,
     atol::Float64,caller::AbstractString;
     owned::Union{Nothing,Dict{NTuple{3,Float64},Set{Int}}}=nothing)
-    # Non-`Line` embedded curves classify through the same stored-parameter
-    # chain audit boundary curves use — emitting paths evaluate the shared
-    # native discretization, so the lookup recovers each node exactly.
-    if _curve_type(m,curve)!==:line
-        entries,_=_periodic_curve_parameter_nodes(
-            m,mesh,curve,mesh_edges,atol,caller;owned=owned)
-        return entries
-    end
-    eligible=owned===nothing ? trues(nnodes(mesh)) :
-        _curve_chain_eligible(mesh,trues(nnodes(mesh)),owned,curve)
-    return _embedded_line_curve_nodes(
-        m,mesh,curve,mesh_edges,atol,caller;eligible_nodes=eligible)
-end
-
-function _embedded_line_curve_nodes(
-    m::GeoModel,mesh,curve::Int,mesh_edges,
-    atol::Float64,caller::AbstractString;
-    eligible_nodes=trues(nnodes(mesh)))
-    start_point,stop_point=m.curves[curve]
-    first_coordinate=m.points[start_point]
-    last_coordinate=m.points[stop_point]
-    vx=last_coordinate[1]-first_coordinate[1]
-    vy=last_coordinate[2]-first_coordinate[2]
-    vz=last_coordinate[3]-first_coordinate[3]
-    length2=muladd(vx,vx,muladd(vy,vy,vz*vz))
-    (isfinite(length2) && length2>0) || throw(ArgumentError(
-        "$caller: embedded Curve[$curve] has an unusable planar length"))
-    length1=sqrt(length2)
-    scale=max(1.0,hypot(first_coordinate...),hypot(last_coordinate...))
-    geometric_tolerance=max(atol,128eps(Float64)*scale)
-    cross_bound=(geometric_tolerance*length1)^2
-    fraction_tolerance=max(128eps(Float64),geometric_tolerance/length1)
-    # Same native-frame contract as `_curve_parameter_nodes`: an OCC `gp_Lin`
-    # keeps its own `t0..t1`, so the chord fraction scales onto the bounds.
-    t0,t1=_model_curve_param_bounds(m,curve,caller)
-    span=t1-t0
-    (isfinite(span) && span>0) || throw(ArgumentError(
-        "$caller: embedded Curve[$curve] has an unusable parameter range"))
-    parameter_tolerance=fraction_tolerance*span
-    entries=Tuple{Float64,Int}[]
-    @inbounds for node in 1:nnodes(mesh)
-        eligible_nodes[node] || continue
-        wx=mesh.coords[1,node]-first_coordinate[1]
-        wy=mesh.coords[2,node]-first_coordinate[2]
-        wz=mesh.coords[3,node]-first_coordinate[3]
-        cx=vy*wz-vz*wy;cy=vz*wx-vx*wz;cz=vx*wy-vy*wx
-        muladd(cx,cx,muladd(cy,cy,cz*cz))<=cross_bound || continue
-        fraction=muladd(wx,vx,muladd(wy,vy,wz*vz))/length2
-        -fraction_tolerance<=fraction<=1+fraction_tolerance || continue
-        fraction=clamp(fraction,0.0,1.0)
-        parameter=fraction==0.0 ? t0 : fraction==1.0 ? t1 :
-                  t0+fraction*span
-        push!(entries,(parameter,node))
-    end
-    sort!(entries;by=entry->(entry[1],entry[2]))
-    length(entries)>=2 || throw(ArgumentError(
-        "$caller: embedded Curve[$curve] is not represented by two mesh nodes"))
-    first(entries)[1]-t0<=parameter_tolerance &&
-        t1-last(entries)[1]<=parameter_tolerance || throw(ArgumentError(
-        "$caller: embedded Curve[$curve] mesh chain does not reach both endpoints"))
-    for index in 1:(length(entries)-1)
-        first_parameter,first_raw=entries[index]
-        second_parameter,second_raw=entries[index+1]
-        second_parameter-first_parameter>parameter_tolerance || throw(ArgumentError(
-            "$caller: embedded Curve[$curve] maps multiple mesh nodes to one parameter"))
-        first_node=Int32(first_raw);second_node=Int32(second_raw)
-        edge=first_node<second_node ? (first_node,second_node) :
-                                      (second_node,first_node)
-        edge in mesh_edges || throw(ArgumentError(
-            "$caller: embedded Curve[$curve] nodes do not form a mesh-edge chain"))
-    end
-    return entries
+    return first(_periodic_curve_parameter_nodes(
+        m,mesh,curve,mesh_edges,atol,caller;owned=owned))
 end
 
 function _model_projection_embedded_point_node(
@@ -5205,8 +5096,7 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
     plane=_model_surface_plane_admission(m,surface,caller)
     constraints=_surface_periodic_constraints(
         m,surface,caller;external_curves=external_curves,reject_one_sided=true)
-    geometric_tolerance=max(1e-12,
-        isempty(constraints) ? 0.0 : maximum(c.atol for c in constraints))
+    geometric_tolerance=maximum(c->c.atol,constraints;init=0.0)
     if plane===nothing
         # A genuinely warped declared ruled patch: `parFromPoint`
         # (`XYZtoUV`) round-trips each coordinate through the patch
@@ -5260,15 +5150,9 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
             coordinate=(mesh.coords[1,node],mesh.coords[2,node],
                         mesh.coords[3,node])
             offset=_plane_offset(plane,coordinate)
-            # The plane offset of a lifted node rounds with its coordinate
-            # magnitude, like the Point audits below (`1e-12*scale`): an
-            # oblique face near x = 1e5 places its own nodes ~5e-12 off.
-            tolerance=max(geometric_tolerance,
-                          1e-12*max(1.0,hypot(coordinate...)))
-            abs(offset)<=tolerance || throw(ArgumentError(
+            _on_plane(plane,coordinate;atol=geometric_tolerance) || throw(ArgumentError(
                 "$caller: input node $node is $offset off the " *
-                "Surface[$surface] plane, outside the tolerance " *
-                "$tolerance"))
+                "Surface[$surface] plane, outside the tolerance"))
         end
     end
     curve_tags=_model_projection_surface_curves(m,surface)
@@ -5329,15 +5213,13 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
             point in Iterators.flatten(
                 (m.curves[curve],get(m.curve_control_points,curve,Int[])))
             p=m.points[point]
-            scale=max(1.0,hypot(p...))
-            abs(_plane_offset(plane,p))<=1e-12*scale || throw(ArgumentError(
+            _on_plane(plane,p) || throw(ArgumentError(
                 "$caller: Point[$point] is not coplanar with " *
                 "Surface[$surface]"))
         end
         for point in embedded_points
             p=m.points[point]
-            scale=max(1.0,hypot(p...))
-            abs(_plane_offset(plane,p))<=1e-12*scale || throw(ArgumentError(
+            _on_plane(plane,p) || throw(ArgumentError(
                 "$caller: embedded Point[$point] is not coplanar with " *
                 "Surface[$surface]"))
         end
@@ -5868,9 +5750,8 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
             surface_cells[tag]=(triangles,quadrangles);surface_nodes[tag]=nodes
         end
         merged_mesh=Mesh(merged_coords)
-        tolerance=max(1e-12,maximum(
-            (constraint.atol for constraint in Iterators.flatten(
-                (surface_constraints,curve_relations))),init=0.0))
+        tolerance=maximum(constraint->constraint.atol,Iterators.flatten(
+            (surface_constraints,curve_relations));init=0.0)
         point_nodes=Dict{Int,Int32}()
         curve_entries=Dict{Int,Vector{Tuple{Float64,Int}}}()
         # Classification runs on each part's own mesh — identical inputs to the
@@ -5945,14 +5826,12 @@ end
 # adjacent, so foreign nodes admitted by tolerance surface immediately.
 function _model_projection_tet_curve_nodes_curved(
         m::GeoModel,mesh,curve::Int,tet_edges,eligible,
-        atol::Float64,caller::AbstractString;
-        edges=tet_edges)
+        caller::AbstractString;edges=tet_edges)
     a,b=m.curves[curve];p=m.points[a];q=m.points[b]
     t0,t1=_model_curve_param_bounds(m,curve,caller)
     span=t1-t0
     (isfinite(span) && span>0) || throw(ArgumentError(
         "$caller: Curve[$curve] has an unusable parameter range"))
-    scale=max(1.0,hypot(p[1],p[2],p[3]),hypot(q[1],q[2],q[3]))
     points=NTuple{3,Float64}[]
     link_params=Float64[]
     params=get(m.curve_params,curve,nothing)
@@ -5964,7 +5843,6 @@ function _model_projection_tet_curve_nodes_curved(
         all(isfinite,point) || throw(ArgumentError(
             "$caller: Curve[$curve] evaluation is not " *
             "Float64-representable"))
-        scale=max(scale,abs(point[1]),abs(point[2]),abs(point[3]))
         push!(points,point);push!(link_params,u)
     end
     closed=a==b
@@ -5978,8 +5856,6 @@ function _model_projection_tet_curve_nodes_curved(
     # through a wraparound link back to the shared vertex.
     points[1]=p
     closed || (points[end]=q)
-    geometric_tolerance=max(atol,128eps(Float64)*scale)
-    link_tolerance=max(1e-9,geometric_tolerance)
     nlinks=closed ? length(points) : length(points)-1
     # Each stored link is realized as a straight-chord edge chain. The BFS
     # corridor path is the chain itself — vertices seeded off the corridor
@@ -5993,8 +5869,7 @@ function _model_projection_tet_curve_nodes_curved(
         L2=muladd(vx,vx,muladd(vy,vy,vz*vz))
         L2>0 || continue
         u_i=link_params[i];u_j=j==1 ? t1 : link_params[j]
-        chain=_segment_chain3(mesh,P,Q,edges;
-                              atol=link_tolerance,eligible=eligible)
+        chain=_segment_chain3(mesh,P,Q,edges;eligible=eligible)
         chain===nothing && throw(ErrorException(
             "$caller: Curve[$curve] nodes do not form a mesh-edge chain"))
         isempty(entries) && push!(entries,(u_i,Int(chain[1])))
@@ -6023,21 +5898,10 @@ function _model_projection_tet_curve_nodes(
     owned::Union{Nothing,Dict{NTuple{3,Float64},Set{Int}}}=nothing,
     edges=tet_edges)
     if _curve_type(m,curve)!==:line
-        first_pass=owned===nothing ? trues(nnodes(mesh)) :
+        eligible=owned===nothing ? trues(nnodes(mesh)) :
             _curve_chain_eligible(mesh,trues(nnodes(mesh)),owned,curve)
-        try
-            return _model_projection_tet_curve_nodes_curved(
-                m,mesh,curve,tet_edges,first_pass,1e-12,caller;edges=edges)
-        catch err
-            err isa InterruptException && rethrow()
-            (err isa ArgumentError || err isa ErrorException) || rethrow()
-            eligible,masked=_periodic_curve_eligible_nodes(m,mesh,curve)
-            masked || rethrow()
-            owned===nothing ||
-                (eligible=_curve_chain_eligible(mesh,eligible,owned,curve))
-            return _model_projection_tet_curve_nodes_curved(
-                m,mesh,curve,tet_edges,eligible,1e-12,caller;edges=edges)
-        end
+        return _model_projection_tet_curve_nodes_curved(
+            m,mesh,curve,tet_edges,eligible,caller;edges=edges)
     end
     start_point,stop_point=m.curves[curve]
     first_coordinate=m.points[start_point]
@@ -6049,15 +5913,12 @@ function _model_projection_tet_curve_nodes(
     (isfinite(length2) && length2>0) || throw(ArgumentError(
         "$caller: Curve[$curve] has an unusable length"))
     length1=sqrt(length2)
-    scale=max(1.0,hypot(first_coordinate...),hypot(last_coordinate...))
-    geometric_tolerance=max(1e-12,128eps(Float64)*scale)
     # The chord's realized tet-edge path is the chain — corridor vertices
     # that are not on it (near-duplicate Steiner nodes, foreign strays) are
     # simply skipped, matching upstream's per-element chord constraint.
     eligible=owned===nothing ? nothing :
         _curve_chain_eligible(mesh,trues(nnodes(mesh)),owned,curve)
     chain=_segment_chain3(mesh,first_coordinate,last_coordinate,edges;
-                          atol=max(geometric_tolerance,1e-9),
                           eligible=eligible)
     chain===nothing && throw(ArgumentError(
         "$caller: Curve[$curve] nodes do not form a tetrahedron-edge chain"))
@@ -6329,6 +6190,9 @@ end
 # Signed distance from `point` to `plane`, in absolute units. On an axis plane
 # this reduces to the single dropped-coordinate difference the historical z=0
 # checks measured.
+# Whether a point is on a plane but for the rounding of its coordinates.
+_on_plane(plane,point;atol=0.0)=abs(_plane_offset(plane,point))<=
+    max(atol,1e-12*max(hypot(point...),hypot(plane.anchor...)))
 @inline function _plane_offset(plane,point::NTuple{3,Float64})
     n=plane.normal;a=plane.anchor
     return (n[1]*(point[1]-a[1])+n[2]*(point[2]-a[2])+
@@ -8274,56 +8138,6 @@ function model_to_mixed(
                     _model_volume_to_mixed(m,mesh,tag;_extrude_scope=_extrude_scope,_mesh_input)
 end
 
-function _node_at(mesh, p; atol=1e-12)
-    @inbounds for i in 1:nnodes(mesh)
-        hypot(mesh.coords[1,i]-p[1],mesh.coords[2,i]-p[2],mesh.coords[3,i]-p[3])<=atol && return i
-    end
-    return 0
-end
-
-# Full-3D point-to-segment test: the squared cross-product magnitude measures
-# the off-line distance, so no projection-axis choice is needed and the check is
-# correct on any coordinate plane or embedded chord.
-function _on_segment(x, p, q; atol=1e-12)
-    vx=q[1]-p[1];vy=q[2]-p[2];vz=q[3]-p[3]
-    wx=x[1]-p[1];wy=x[2]-p[2];wz=x[3]-p[3]
-    L2=muladd(vx,vx,muladd(vy,vy,vz*vz))
-    L2>0 || return hypot(wx,wy,wz)<=atol
-    cx=vy*wz-vz*wy;cy=vz*wx-vx*wz;cz=vx*wy-vy*wx
-    muladd(cx,cx,muladd(cy,cy,cz*cz))<=(atol*sqrt(L2))^2 || return false
-    t=muladd(wx,vx,muladd(wy,vy,wz*vz))/L2
-    return -atol<=t<=1+atol
-end
-
-function _mesh_covers_segment(mesh::Union{Mesh,MixedMesh}, p, q; atol=1e-12)
-    a=_node_at(mesh,p; atol=atol); b=_node_at(mesh,q; atol=atol)
-    a==0 && return false; b==0 && return false
-    a==b && return true
-    adj=Dict{Int,Vector{Int}}()
-    # Recombined Surfaces contain triangle and quadrangle blocks. Only the
-    # actual cell perimeters certify an embedded chain: a quad's absorbed
-    # diagonal cannot stand in for a retained Curve cell.
-    @inbounds for (first,last) in _model_projection_triangle_edges(mesh)
-        i=Int(first); j=Int(last)
-        pi=(mesh.coords[1,i],mesh.coords[2,i],mesh.coords[3,i])
-        pj=(mesh.coords[1,j],mesh.coords[2,j],mesh.coords[3,j])
-        (_on_segment(pi,p,q; atol=atol) &&
-         _on_segment(pj,p,q; atol=atol)) || continue
-        push!(get!(Vector{Int}, adj, i), j)
-        push!(get!(Vector{Int}, adj, j), i)
-    end
-    seen=falses(nnodes(mesh)); qn=Int[a]; seen[a]=true; head=1
-    while head<=length(qn)
-        v=qn[head]; head+=1
-        v==b && return true
-        for u in get(adj, v, Int[])
-            seen[u] && continue
-            seen[u]=true; push!(qn,u)
-        end
-    end
-    return false
-end
-
 include("ModelMesh1D.jl")
 include("ModelGmshCurvePointStorage.jl")
 include("ModelGmshCurveIntegration.jl")
@@ -10193,8 +10007,7 @@ function _transfinite_surface_sides(m::GeoModel,t::Int,
         coplanar=plane!==nothing
         if coplanar
             for p in Iterators.flatten(curve_points)
-                scale=max(1.0,hypot(p...))
-                abs(_plane_offset(plane,p))<=1e-12*scale ||
+                _on_plane(plane,p) ||
                     (coplanar=false;break)
             end
         end
@@ -10213,8 +10026,9 @@ function _transfinite_surface_sides(m::GeoModel,t::Int,
     # require bitwise-identical shared corners, while `_periodic_curve_point`
     # may differ from the vertex coordinate by an ulp at parameter 1
     # (`p + (q - p)` need not equal `q` exactly) — weld after auditing.
-    tolerance=1e-9*max(1.0,maximum(
-        p->maximum(abs,p),Iterators.flatten(curve_points)))
+    corners=NTuple{3,Float64}[p for points in curve_points for p in points]
+    extent=maximum(k->-(reverse(extrema(p->p[k],corners))...),1:3)
+    tolerance=1e-9*extent+_rounding_tolerance(corners)
     for position in 1:nside
         _points_close(curve_points[position][end],
                       curve_points[mod1(position+1,nside)][1],
@@ -10611,12 +10425,13 @@ function _validate_surface_embeddings_owned(m::GeoModel,mesh,embedded,
     for (edim,etag) in embedded
         if edim==0
             p=m.points[etag]
-            _node_at(mesh,p)==0 && throw(ErrorException(
+            _node_at3(mesh,p;atol=_rounding_tolerance(mesh))==0 && throw(ErrorException(
                 "$caller: embedded Point[$etag] at $p is not a mesh node"))
         elseif edim==1
             if _curve_type(m,etag)===:line
                 a,b=m.curves[etag]
-                _mesh_covers_segment(mesh, m.points[a], m.points[b]) ||
+                _segment_chain3(mesh,m.points[a],m.points[b],
+                        _model_projection_triangle_edges(mesh))===nothing &&
                     throw(ErrorException(
                         "$caller: embedded Curve[$etag] is not a chain of " *
                         "mesh edges"))
@@ -12540,8 +12355,7 @@ function _compound_surface_meshes(m::GeoModel,members::Vector{Int},
                     else
                         point=_periodic_curve_point(
                             m,curve,parameter,caller)
-                        scale=max(1.0,hypot(point...))
-                        abs(_plane_offset(plane,point))<=1e-12*scale ||
+                        _on_plane(plane,point) ||
                             throw(ArgumentError(
                                 "$caller: compound Curve[$curve] subdivision " *
                                 "is not coplanar with Surface[" *

@@ -78,8 +78,7 @@ nine paired repetitions in a fixed randomized order. TOML results retain every
 timing, quartiles, execution order, versions, build details, source hashes, and
 host notes. Gmsh's default random factors are retained; additional small rows
 disable both factors explicitly. The seed option is equal, but the two programs
-do not share a random-number generator. Tessella 3D uses `perturb=false` to
-retain supplied coordinates.
+do not share a random-number generator.
 
 The ordinary families are uniform box clouds and random interior points inside
 a fixed enclosing simplex, at 16, 64, 256, and 1024 points with three input seeds.

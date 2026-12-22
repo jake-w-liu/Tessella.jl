@@ -60,11 +60,6 @@ end
             a[3]+center[1]*vx[3]+center[2]*vy[3])
 end
 
-@inline function _gmsh_circumcenter_xyz_parameters(a,b,c)
-    _,_,pb,pc,center=_gmsh_circumcenter_frame(a,b,c)
-    return _gmsh_sys2x2(pb[1],pc[1],pb[2],pc[2],center...)
-end
-
 @inline function _gmsh_circumcenter_metric(pa,pb,pc,metric)
     a,b,d=metric
     m11=2.0*a*(pa[1]-pb[1])+2.0*b*(pa[2]-pb[2])

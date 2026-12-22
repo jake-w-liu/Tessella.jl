@@ -14,27 +14,6 @@ function _native_mesh_generation_begin_locked()
     return nothing
 end
 
-function _native_geo_abort_option_locked(value)
-    OPTIONS["General.AbortOnError"]=value
-    return nothing
-end
-
-function _native_geo_numeric_option_locked(family,member,value)
-    name=string(family,'.',member)
-    key=name=="Mesh.MinimumCirclePoints" ? "Mesh.MinCircleNodes" :
-        name=="Mesh.MinimumCurvePoints" ? "Mesh.MinCurveNodes" :
-        get(_OPTION_ALIASES,name,name)
-    haskey(OPTIONS,key) || return nothing
-    # GEO's option callback has already applied the native coercion. Publish
-    # it at the assignment, including assignments preceding an aborted open.
-    OPTIONS[key]=value
-    if key in ("Mesh.MeshSizeFactor","Mesh.CharacteristicLengthFactor")
-        OPTIONS[key=="Mesh.MeshSizeFactor" ?
-            "Mesh.CharacteristicLengthFactor" : "Mesh.MeshSizeFactor"]=value
-    end
-    return nothing
-end
-
 function _native_mesh_input_error_locked(message::String,
                                          abort=OPTIONS["General.AbortOnError"])
     NATIVE_LOOKUP_QUERY_ERRORS[]+=1
@@ -92,9 +71,6 @@ function _native_record_renumber_plan(records,old_tags,new_tags,node::Bool,calle
     return (;mapping,events)
 end
 
-
-_native_record_renumber_mapping(records,old_tags,new_tags,node::Bool,caller;model=nothing)=
-    _native_record_renumber_plan(records,old_tags,new_tags,node,caller;model).mapping
 
 # Validate view rows and prepare every detached replacement before sparse
 # records change. The unchanged record mutation owns its parameter/connectivity

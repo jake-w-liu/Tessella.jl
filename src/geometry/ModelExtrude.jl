@@ -15,11 +15,21 @@
 # `SubdivideExtrudedMesh` computes.
 # ═══════════════════════════════════════════════════════════════════════════
 
+# The number of element layers. It is checked before anything of that length is
+# made: every layer has at least one node, and a mesh has at most this many.
+const _EXTRUDE_MAX_LAYERS=10_000_000
+function _extrude_layer_total(params::_GeoExtrudeParams,caller::AbstractString)
+    total=sum(big,params.layers;init=big(0))
+    total<=_EXTRUDE_MAX_LAYERS || throw(ArgumentError(
+        "$caller: $total layers exceed the limit of $_EXTRUDE_MAX_LAYERS"))
+    return Int(total)
+end
+
 # `ExtrudeParams::u(iLayer, iElemLayer)` flattened — the normalized sweep
 # parameter at every level boundary. Length `sum(layers)+1`, starting at 0
 # and ending at `heights[end]` (upstream does not force it to 1 either).
 function _extrude_level_us(params::_GeoExtrudeParams)
-    us=Float64[0.0]
+    us=sizehint!(Float64[0.0],_extrude_layer_total(params,"extrusion")+1)
     h0=0.0
     for j in eachindex(params.layers)
         n=params.layers[j]
@@ -2028,7 +2038,7 @@ function _extrude_top_mesh(m::GeoModel,t::Int,params::_GeoExtrudeParams,
         source_mesh
     ensured=_extrude_bl_ensure_srcmesh!(m,2,t,caller,srcmesh)
     ensured===nothing || (spec=ensured)
-    u_top=_extrude_level_us(params)[end]
+    u_top=last(params.heights)
     transforms=_extrude_level_transforms(spec,(u_top,),caller)
     scoords=srcmesh.coords
     lookup=Dict{NTuple{3,Float64},Int32}()

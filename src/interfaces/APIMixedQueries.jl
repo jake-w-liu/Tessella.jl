@@ -311,15 +311,6 @@ end
 
 const LAST_MIXED_MESH_LOCATOR=Ref{Union{Nothing,_MixedMeshLocator}}(nothing)
 
-function _cached_mesh_locator_locked(mesh::MixedMesh)
-    locator=LAST_MIXED_MESH_LOCATOR[]
-    if locator===nothing || locator.mesh!==mesh
-        locator=_MixedMeshLocator(mesh)
-        LAST_MIXED_MESH_LOCATOR[]=locator
-    end
-    return locator
-end
-
 function _mixed_candidate_tags!(tags,locator::_MixedMeshLocator,tree_node::Int,p)
     tree_node==0 && return tags
     MeshPointLocation._bounds_contain(

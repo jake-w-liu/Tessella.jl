@@ -1808,7 +1808,10 @@ function recover_boundary_flips(coords::AbstractMatrix{Float64}, tris::AbstractM
         return nothing, "a closed surface needs at least four vertices and facets", report()
     count <= typemax(Int32) ÷ 8 || return nothing, "too many vertices", report()
     all(isfinite, coords) || return nothing, "nonfinite coordinates", report()
-    T = Triangulation(coords, count)
+    # A power of two brings the coordinates to size 1, without rounding: products of
+    # them neither overflow nor vanish, and the result does not depend on the size.
+    power = -exponent(max(maximum(abs, coords), floatmin(Float64)))
+    T = Triangulation(ldexp.(coords, power), count)
     R = Recovery(T)
     facets = Vector{NTuple{3,Int32}}(undef, nfaces)
     sizehint!(R.faces, nfaces); sizehint!(R.edges, 2 * nfaces)
@@ -1931,7 +1934,9 @@ function recover_boundary_flips(coords::AbstractMatrix{Float64}, tris::AbstractM
         out[1, i] = coords[1, i]; out[2, i] = coords[2, i]; out[3, i] = coords[3, i]
     end
     for (k, vertex) in enumerate(extra)
-        out[1, count+k] = T.x[vertex]; out[2, count+k] = T.y[vertex]; out[3, count+k] = T.z[vertex]
+        out[1, count+k] = ldexp(T.x[vertex], -power)
+        out[2, count+k] = ldexp(T.y[vertex], -power)
+        out[3, count+k] = ldexp(T.z[vertex], -power)
     end
     tets = Matrix{Int32}(undef, 4, ncells)
     column = 0

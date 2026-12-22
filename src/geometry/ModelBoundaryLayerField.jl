@@ -481,8 +481,7 @@ function _bl_surface_pslg(m::GeoModel,t::Int,forced,caller::AbstractString;
                     point=_periodic_forced_curve_point(
                         m,curve,parameter,_periodic_positions,caller)
                     uv || begin
-                        scale=max(1.0,hypot(point...))
-                        abs(_plane_offset(plane,point))<=1e-12*scale ||
+                        _on_plane(plane,point) ||
                             throw(ArgumentError(
                                 "$caller: Curve[$curve] subdivision is not " *
                                 "coplanar with Surface[$t]"))
@@ -553,8 +552,7 @@ function _bl_surface_pslg(m::GeoModel,t::Int,forced,caller::AbstractString;
                     point=_periodic_forced_curve_point(
                         m,etag,parameter,_periodic_positions,caller)
                     uv || begin
-                        scale=max(1.0,hypot(point...))
-                        abs(_plane_offset(plane,point))<=1e-12*scale ||
+                        _on_plane(plane,point) ||
                             throw(ArgumentError(
                                 "$caller: embedded Curve[$etag] subdivision " *
                                 "is not coplanar with Surface[$t]"))

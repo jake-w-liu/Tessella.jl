@@ -27,53 +27,6 @@ const _DISCRETE_CURVE_GL10_WEIGHTS = (
     2.692667193099962e-01,2.190863625159822e-01,1.494513491505805e-01,
     6.667134430868774e-02)
 
-function _model_discrete_curve_length10(geometry,u0,u1,caller)
-    length=0.0
-    jacobian=(u1-u0)*0.5
-    for index in 1:10
-        abscissa=_DISCRETE_CURVE_GL10_POINTS[index]
-        parameter=u0*0.5*(1.0-abscissa)+u1*0.5*(1.0+abscissa)
-        derivative=_discrete_curve_derivative(geometry.frames,parameter,caller)
-        norm=sqrt(derivative[1]*derivative[1]+derivative[2]*derivative[2]+
-                  derivative[3]*derivative[3])
-        length+=norm*_DISCRETE_CURVE_GL10_WEIGHTS[index]*jacobian
-    end
-    return length
-end
-
-function _model_discrete_curve_equidistant(geometry,u0,u1,relaxation,caller)
-    increment=(u1-u0)/2.0
-    parameter=u0+increment
-    upper=parameter+increment
-    epsilon=(u1-u0)*1e-5
-    for iteration in 2:50
-        residual=_model_discrete_curve_length10(geometry,parameter,upper,caller)-
-                 _model_discrete_curve_length10(geometry,u0,parameter,caller)
-        parameter+=epsilon
-        perturbed=_model_discrete_curve_length10(geometry,parameter,upper,caller)-
-                  _model_discrete_curve_length10(geometry,u0,parameter,caller)
-        jacobian=(perturbed-residual)/epsilon
-        parameter-=epsilon
-        correction=residual/jacobian
-        parameter-=relaxation*correction
-        (parameter<u0 || parameter>u1) && break
-        abs(correction)<1e-6 && return true,parameter
-    end
-    return false,parameter
-end
-
-function _model_discrete_curve_p2_parameter(geometry,first,last,caller)
-    lower,upper=minmax(first,last)
-    relaxation=1.0
-    while relaxation>1e-2
-        converged,parameter=_model_discrete_curve_equidistant(
-            geometry,lower,upper,relaxation,caller)
-        converged && return parameter
-        relaxation*=0.5
-    end
-    return lower+(upper-lower)/2.0
-end
-
 function _model_discrete_curve_segment_middle(points,index)
     first,last=points[index],points[index+1]
     return ((first[1]+last[1])*0.5,(first[2]+last[2])*0.5,(first[3]+last[3])*0.5)

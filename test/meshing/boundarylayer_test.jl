@@ -479,13 +479,6 @@ end
     @test rejected===nothing
     @test reason[]=="core boundary does not match the prism cap facets"
 
-    # A through-hole cap has no single interior kernel: the fallback must not
-    # fill its hole with a convex fan when exact interface recovery fails.
-    tunnel=Tessella.Geometry.box_tunnel_surface(0.,3.,0.,3.,0.,1.,1.,2.,1.,2.)
-    facets=NTuple{3,Int32}[Tuple(f) for f in eachcol(tunnel.tris)]
-    @test Tessella.Mesh3D._rb_fan_steiner(tunnel.coords[1,:],tunnel.coords[2,:],
-                                      tunnel.coords[3,:],facets)===nothing
-
     # Annulus: outer solid wall + inner cavity wall.
     outer=Tessella.Geometry.sphere_surface((0.0,0.0,0.0),1.0)
     inner=Tessella.Geometry.sphere_surface((0.0,0.0,0.0),0.4)

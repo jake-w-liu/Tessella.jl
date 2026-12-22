@@ -107,10 +107,8 @@ function _extrude_nonew_multi_cells(source_mesh,caller)
     return cells
 end
 
-# The emitted dim-2 cells of a bound wall part, as position tuples — the
-# same read `_extrude_nonew_wall_diagonals` performs for its single-
-# segment contract, factored so a multi-segment wall resolves each segment
-# quadrangle independently.
+# The emitted dim-2 cells of a bound wall part, as positions, and the cells at each
+# position.
 function _extrude_nonew_wall_part_cells(part,s::Int,caller::AbstractString)
     cells=Vector{NTuple{3,Float64}}[]
     if part isa Mesh
@@ -131,14 +129,20 @@ function _extrude_nonew_wall_part_cells(part,s::Int,caller::AbstractString)
             end
         end
     end
-    return cells
+    at=Dict{NTuple{3,Float64},Vector{Int}}()
+    for (i,cell) in enumerate(cells),p in cell
+        push!(get!(Vector{Int},at,p),i)
+    end
+    return cells,at
 end
 
 # One wall quadrangle's bound emission: `nothing` for a whole quadrangle,
 # the shared diagonal position pair for a split pair, else the loud
 # diagnostic — a bound wall decomposes each of its quadrangles into
 # exactly one quad or two triangles sharing its diagonal.
-function _extrude_nonew_wall_quad_state(member,s::Int,caller::AbstractString)
+function _extrude_nonew_wall_quad_state((cells,at),quad,s::Int,caller::AbstractString)
+    near=sort!(unique!(reduce(vcat,(get(at,p,Int[]) for p in quad))))
+    member=[cells[i] for i in near if all(in(quad),cells[i])]
     if length(member)==1 && length(member[1])==4
         return nothing
     end
@@ -272,7 +276,7 @@ function _extrude_nonew_multi_cell_finish(m::GeoModel,t::Int,
     edge_state=Dict{NTuple{2,Int32},
         Vector{Union{Nothing,NTuple{2,NTuple{3,Float64}}}}}()
     edge_forced=Set{NTuple{2,Int32}}()
-    part_cells=Dict{Int,Vector{Vector{NTuple{3,Float64}}}}()
+    part_cells=Dict{Int,Tuple{Vector{Vector{NTuple{3,Float64}}},Dict{NTuple{3,Float64},Vector{Int}}}}()
     for e in sort!(collect(keys(edge_inc)))
         count=edge_inc[e]
         diag=Vector{Union{Nothing,NTuple{2,NTuple{3,Float64}}}}(
@@ -313,14 +317,11 @@ function _extrude_nonew_multi_cell_finish(m::GeoModel,t::Int,
         part=haskey(shared,s) && _shared_parts!==nothing ?
             get(_shared_parts,s,nothing) : nothing
         if part!==nothing
-            member_cells=get!(part_cells,s,
-                _extrude_nonew_wall_part_cells(part,s,caller))
+            wall=get!(()->_extrude_nonew_wall_part_cells(part,s,caller),part_cells,s)
             for layer in 1:intervals
-                quad=Set((cols[layer,e[1]],cols[layer,e[2]],
-                          cols[layer+1,e[1]],cols[layer+1,e[2]]))
-                member=[cell for cell in member_cells
-                        if all(p->p in quad,cell)]
-                diag[layer]=_extrude_nonew_wall_quad_state(member,s,caller)
+                quad=(cols[layer,e[1]],cols[layer,e[2]],
+                      cols[layer+1,e[1]],cols[layer+1,e[2]])
+                diag[layer]=_extrude_nonew_wall_quad_state(wall,quad,s,caller)
             end
             push!(edge_forced,e)
         elseif params.recomb_laterals ||

@@ -322,8 +322,6 @@ end
 # Coarsening (coarsen.c)
 # ---------------------------------------------------------------------------
 
-@inline _mg_deg(g::_MGGraph,v::Int)=@inbounds g.xadj[v+1]-g.xadj[v]
-
 function _mg_coarsen(ctrl::_MGCtrl,graph::_MGGraph)
     eqewgts=true
     @inbounds for i in 2:graph.nedges

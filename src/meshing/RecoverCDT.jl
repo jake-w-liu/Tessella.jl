@@ -2,8 +2,7 @@
     RecoverCDT
 
 General robust boundary recovery by **conforming-Delaunay refinement on the exact
-kernel** — the piece that closes the one class `Mesh3D.recover_boundary` could not
-mesh: a **non-star + reflex** polyhedron (the twisted prism).
+kernel**: it also meshes a polyhedron that has no mesh without points on its surface.
 
 `recover_boundary_cdt(surface)` recovers an arbitrary closed PLC surface as a
 **conforming** interior tetrahedral mesh (every input facet a union of tet faces, by
@@ -14,7 +13,7 @@ Algorithm (conforming Delaunay by Gabriel encroachment, Shewchuk — driven dire
 the exact 3-D Delaunay rather than a conservative diametral proxy, which is what makes it
 *converge* on thin small-angle features instead of diverging):
 
- 1. exact-Delaunay the current rational vertex set (`ExactMesh3D.delaunay3d_exact`);
+ 1. Delaunay tetrahedra of the current vertices ([`Tessella.Mesh3D.delaunay3d`](@ref));
  2. any crease **subsegment** that is not a Delaunay edge is encroached → split at its
     exact rational **midpoint**;
  3. once all creases are present, any Delaunay **edge that pierces a coplanar region's
@@ -37,8 +36,7 @@ shell, faceted cylinder, and the **twisted (non-star+reflex) prism**.
 """
 module RecoverCDT
 
-using ..ExactMesh3D: delaunay3d_exact,DEFAULT_MAX_TETS,
-                     DEFAULT_MAX_WORK_TETS,DEFAULT_MAX_PREDICATE_TESTS
+using ..ExactMesh3D: DEFAULT_MAX_TETS,DEFAULT_MAX_WORK_TETS
 using ..MeshTypes: Mesh, validate, is_closed_manifold, boundary_faces, triangle_area,
                    node, ntris, ntets, nnodes, tet_volume
 using ..PipelineSupport: PIPELINE_DEFAULT_MAX_NODES
@@ -68,7 +66,6 @@ struct _RecoveryLimits
     facets::Int
     tets::Int
     work_tets::Int
-    predicate_tests::Int
     recovery_tests::Int
 end
 
@@ -77,7 +74,7 @@ end
 function _resolve_recovery_limits(limits::_RecoveryLimits, n0::Int)
     limits.points != 0 && return limits
     return _RecoveryLimits(limits.iterations, _auto_maxpts(n0), limits.facets,
-        limits.tets, limits.work_tets, limits.predicate_tests,
+        limits.tets, limits.work_tets,
         limits.recovery_tests)
 end
 
@@ -110,7 +107,6 @@ function _recovery_limits(caller::AbstractString;
                           max_facets=_DEFAULT_MAX_FACETS,
                           max_tets=DEFAULT_MAX_TETS,
                           max_work_tets=DEFAULT_MAX_WORK_TETS,
-                          max_predicate_tests=DEFAULT_MAX_PREDICATE_TESTS,
                           max_recovery_tests=_DEFAULT_MAX_RECOVERY_TESTS)
     iterations=_recovery_limit(maxiter,caller,"maxiter";minimum=1)
     points=maxpts==0 ? 0 : _recovery_limit(maxpts,caller,"maxpts";minimum=4,
@@ -121,12 +117,10 @@ function _recovery_limits(caller::AbstractString;
                          maximum=Int(typemax(Int32)))
     work_tets=_recovery_limit(max_work_tets,caller,"max_work_tets";minimum=1,
                               maximum=Int(typemax(Int32)))
-    predicate_tests=_recovery_limit(max_predicate_tests,caller,
-                                    "max_predicate_tests";minimum=1)
     recovery_tests=_recovery_limit(max_recovery_tests,caller,
                                    "max_recovery_tests";minimum=1)
     return _RecoveryLimits(iterations,points,facets,tets,work_tets,
-                           predicate_tests,recovery_tests)
+                           recovery_tests)
 end
 
 function _partition_facet_count(surfaces,limit::Int,caller::AbstractString)
@@ -651,113 +645,22 @@ function _float_coords(pts,caller::AbstractString)
     coords
 end
 
-function _partition_tets_float(pts,limits::_RecoveryLimits;seed::Int=1,
-                               exact_first::Bool=true)
-    caller="recover_partition_cdt"
+# The tetrahedra of the points, positive on their Float64 coordinates, as rows of `pts`.
+# Those coordinates are what the result is made of; the recovery and its certificate
+# compare the exact points.
+function _delaunay_tets(pts,limits::_RecoveryLimits,caller::AbstractString)
     coords=_float_coords(pts,caller)
-    # Exact rational images of the Float64 coordinates actually emitted.  The
-    # returned topology is certified by `validate` on those Float64 rows (its
-    # sign comes from the exact `orient3` predicate), so each tet's orientation
-    # and flatness must be judged on `fpts` — the exact determinant of the
-    # output coordinates — and not on the arbitrary-rational preimage `pts`.
-    # Recovery Steiner vertices sit ~1 ulp off their Float64 images; on a
-    # near-flat tet the two determinants can disagree in sign (and exact-flat
-    # preimages can image nonzero), so orienting by `pts` both manufactured
-    # negatively-oriented output cells and voided attempts on tets that are
-    # positive in the coordinate system the certificate checks.
-    fpts=RBv[(RB(coords[1,i]),RB(coords[2,i]),RB(coords[3,i])) for i in axes(coords,2)]
-    lastreason="no triangulation attempted"
-    # First use the exact kernel on the bounded-size dyadic Float64 images.  Unlike
-    # repeatedly feeding it arbitrary intersection rationals, operand sizes cannot
-    # grow from one recovery iteration to the next; its completeness gate also avoids
-    # the physically flat cells possible in the ghost-based Float kernel.  On highly
-    # cospherical inputs the exact insphere degeneracies can still exhaust memory,
-    # so recovery loops whose own certificates stay exact may pass exact_first=false
-    # and let the Float trials below (all verified on the exact preimage) choose the
-    # topology directly.
-    function dyadic_attempt()
-        try
-            candidate=delaunay3d_exact(
-                fpts;max_points=limits.points==0 ? _auto_maxpts(length(pts)) :
-                    limits.points,max_tets=limits.work_tets,
-                max_work_tets=limits.work_tets,
-                max_predicate_tests=limits.predicate_tests)
-            etets=NTuple{4,Int}[];used=falses(length(pts));flat=false
-            for q0 in candidate
-                q=q0;s=det3(rsub(fpts[q[2]],fpts[q[1]]),rsub(fpts[q[3]],fpts[q[1]]),rsub(fpts[q[4]],fpts[q[1]]))
-                if s==0;flat=true;break;end
-                s<0&&(q=(q[1],q[2],q[4],q[3]))
-                push!(etets,q);for v in q;used[v]=true;end
-            end
-            if !flat&&!isempty(etets)&&all(used)
-                tm=Matrix{Int32}(undef,4,length(etets))
-                for (j,t) in enumerate(etets),i in 1:4;tm[i,j]=Int32(t[i]);end
-                diag=validate(Mesh(coords;tets=tm))
-                diag.ok&&return etets
-                lastreason="dyadic-exact topology was invalid — "*join(diag.messages,"; ")
-            elseif flat
-                lastreason="dyadic-exact topology contained a tetrahedron flat in the exact preimage"
-            else
-                lastreason="dyadic-exact topology was empty or incomplete"
-            end
-        catch err
-            err isa InterruptException&&rethrow()
-            err isa ArgumentError&&rethrow()
-            # A GMP/bignum allocation failure inside the exact kernel must not
-            # kill the run — degrade to the bounded Float insertion trials.
-            (err isa ErrorException || err isa ReadOnlyMemoryError ||
-             err isa OutOfMemoryError)||rethrow()
-            try
-                lastreason="dyadic-exact topology failed — "*sprint(showerror,err)
-            catch
-                lastreason="dyadic-exact topology failed"
-            end
-        end
-        return nothing
+    T=Mesh3D.delaunay3d(coords[1,:],coords[2,:],coords[3,:])
+    tets=NTuple{4,Int}[]
+    for t in eachindex(T.alive)
+        (T.alive[t] && !Mesh3D._is_ghost_tet(T,t)) || continue
+        length(tets)<limits.work_tets || throw(ArgumentError(
+            "$caller: topology tetrahedra exceed max_work_tets=$(limits.work_tets)"))
+        a,b,c,d=(Int(Mesh3D._vert(T,t,k)) for k in 1:4)
+        push!(tets,(a,b,d,c))
     end
-    if exact_first
-        r=dyadic_attempt();r!==nothing&&return r
-    end
-    # The unperturbed topology is preferred.  Cospherical/coplanar Float inputs can
-    # make its SoS connectivity physically flat, so bounded deterministic insertion-
-    # order trials use the kernel's coordinate perturbation only to choose a topology;
-    # all vertices and every acceptance predicate remain the unperturbed exact points.
-    for attempt in 0:16
-        perturb=attempt!=0;trialseed=attempt==0 ? seed : seed+attempt-1
-        try
-            T=Mesh3D.delaunay3d(collect(coords[1,:]),collect(coords[2,:]),collect(coords[3,:]);
-                                rng_seed=trialseed,perturb=perturb)
-            etets=NTuple{4,Int}[];used=falses(length(pts));flat=false
-            for ti in eachindex(T.alive)
-                (T.alive[ti]&&!Mesh3D._is_ghost_tet(T,ti))||continue
-                q=(Int(Mesh3D._vert(T,ti,1)),Int(Mesh3D._vert(T,ti,2)),
-                   Int(Mesh3D._vert(T,ti,3)),Int(Mesh3D._vert(T,ti,4)))
-                s=det3(rsub(fpts[q[2]],fpts[q[1]]),rsub(fpts[q[3]],fpts[q[1]]),rsub(fpts[q[4]],fpts[q[1]]))
-                if s==0;flat=true;break;end
-                s<0&&(q=(q[1],q[2],q[4],q[3]))
-                length(etets)<limits.work_tets || throw(ArgumentError(
-                    "$caller: topology tetrahedra exceed max_work_tets=$(limits.work_tets)"))
-                push!(etets,q);for v in q;used[v]=true;end
-            end
-            flat&&(lastreason="attempt $attempt contained an exactly flat tetrahedron";continue)
-            isempty(etets)&&(lastreason="attempt $attempt produced no tetrahedra";continue)
-            all(used)||(lastreason="attempt $attempt omitted $(count(!,used)) exact points";continue)
-            tm=Matrix{Int32}(undef,4,length(etets))
-            for (j,t) in enumerate(etets),i in 1:4;tm[i,j]=Int32(t[i]);end
-            diag=validate(Mesh(coords;tets=tm))
-            if diag.ok;return etets;end
-            lastreason="attempt $attempt was invalid — "*join(diag.messages,"; ")
-        catch err
-            err isa InterruptException&&rethrow()
-            err isa ArgumentError&&rethrow()
-            err isa ErrorException||rethrow()
-            lastreason="attempt $attempt failed — "*sprint(showerror,err)
-        end
-    end
-    if !exact_first
-        r=dyadic_attempt();r!==nothing&&return r
-    end
-    throw(ErrorException("$caller: no valid Float-assisted topology in 17 deterministic attempts; $lastreason"))
+    isempty(tets) && throw(ErrorException("$caller: all points are on one plane"))
+    return tets
 end
 
 # Exact closed-segment containment: `p` collinear with segment (a,b) and
@@ -1131,19 +1034,16 @@ end
     recover_boundary_cdt(surface; maxiter=2000, maxpts=0,
                          max_facets=1_000_000, max_tets=10_000_000,
                          max_work_tets=20_000_000,
-                         max_predicate_tests=500_000_000,
                          max_recovery_tests=100_000_000) -> Mesh
 
 Conforming tetrahedralization of a closed PLC `surface` by exact-kernel conforming-
 Delaunay refinement (see the module docstring). Returns a validated, closed-manifold,
 **exactly-conforming** tet mesh, or throws an explicit blocker (never a silent
-non-conforming mesh). Closes the non-star+reflex class the Float64 `recover_boundary`
-cannot; also recovers the supported classes (box / genus-1 tunnel / hollow shell /
-faceted cylinder) with 0 Steiner points where they are already Delaunay-conforming.
+non-conforming mesh). No points are added to a surface that is already a union of
+Delaunay faces.
 `maxiter` bounds recovery rounds, `maxpts` bounds exact PLC/Steiner points,
 `max_facets` bounds input triangles, and `max_tets` bounds the returned volume mesh.
-`max_work_tets` and `max_predicate_tests` bound each exact triangulation's retained
-work cells and exact predicate evaluations. `max_recovery_tests` bounds exact
+`max_work_tets` bounds the cells of each tetrahedralization. `max_recovery_tests` bounds exact
 edge/region and certification tests across the complete recovery call. The default
 `maxpts=0` resolves to `max(6000, 8·input vertices)` — dense curved PLCs
 legitimately need several Steiner points per input vertex; explicit values are
@@ -1154,11 +1054,10 @@ function recover_boundary_cdt(surface;
                               max_facets=_DEFAULT_MAX_FACETS,
                               max_tets=DEFAULT_MAX_TETS,
                               max_work_tets=DEFAULT_MAX_WORK_TETS,
-                              max_predicate_tests=DEFAULT_MAX_PREDICATE_TESTS,
                               max_recovery_tests=_DEFAULT_MAX_RECOVERY_TESTS)
     limits=_recovery_limits(
         "recover_boundary_cdt";maxiter,maxpts,max_facets,max_tets,
-        max_work_tets,max_predicate_tests,max_recovery_tests)
+        max_work_tets,max_recovery_tests)
     surface isa Mesh || throw(ArgumentError(
         "recover_boundary_cdt: surface must be a Mesh"))
     ntris(surface)<=limits.facets || throw(ArgumentError(
@@ -1188,11 +1087,10 @@ function recover_constrained_cdt(surface;points=(),segments=(),facets=(),
                                  max_facets=_DEFAULT_MAX_FACETS,
                                  max_tets=DEFAULT_MAX_TETS,
                                  max_work_tets=DEFAULT_MAX_WORK_TETS,
-                                 max_predicate_tests=DEFAULT_MAX_PREDICATE_TESTS,
                                  max_recovery_tests=_DEFAULT_MAX_RECOVERY_TESTS)
     caller="recover_constrained_cdt"
     limits=_recovery_limits(caller;maxiter,maxpts,max_facets,max_tets,max_work_tets,
-                            max_predicate_tests,max_recovery_tests)
+                            max_recovery_tests)
     surface isa Mesh || throw(ArgumentError("$caller: surface must be a Mesh"))
     ntris(surface)+length(facets)<=limits.facets || throw(ArgumentError(
         "$caller: $(ntris(surface)+length(facets)) facets exceed max_facets=$(limits.facets)"))
@@ -1286,14 +1184,13 @@ end
     recover_partition_cdt(surfaces; maxiter=2000, maxpts=0,
                           max_facets=1_000_000, max_tets=10_000_000,
                           max_work_tets=20_000_000,
-                          max_predicate_tests=500_000_000,
                           max_recovery_tests=100_000_000) -> Mesh
 
 Recover every piecewise-linear interface in an ordered collection of closed surfaces,
 then classify each tetrahedron by the first surface containing its centroid. Co-axial
 prismatic PLCs use an exact planar arrangement and globally conforming extrusion;
 other PLCs use exact-preimage conforming-Delaunay refinement. This implements the same
-priority semantics as `tetrahedralize_conforming[_exact]`, including overlapping solids,
+priority semantics as `tetrahedralize_conforming`, including overlapping solids,
 and adds exact Steiner points wherever the joint vertex-only Delaunay lacks an interface.
 Every effective material region is certified as a tetrahedral manifold whose boundary
 is a subcomplex of the input PLC collection; otherwise the function throws.
@@ -1305,11 +1202,10 @@ function recover_partition_cdt(surfaces;
                                max_facets=_DEFAULT_MAX_FACETS,
                                max_tets=DEFAULT_MAX_TETS,
                                max_work_tets=DEFAULT_MAX_WORK_TETS,
-                               max_predicate_tests=DEFAULT_MAX_PREDICATE_TESTS,
                                max_recovery_tests=_DEFAULT_MAX_RECOVERY_TESTS)
     limits=_recovery_limits(
         "recover_partition_cdt";maxiter,maxpts,max_facets,max_tets,
-        max_work_tets,max_predicate_tests,max_recovery_tests)
+        max_work_tets,max_recovery_tests)
     surfaces isa AbstractVector || throw(ArgumentError(
         "recover_partition_cdt: surfaces must be an AbstractVector of Mesh values"))
     isempty(surfaces) && throw(ArgumentError("recover_partition_cdt: no surfaces"))
@@ -1367,14 +1263,7 @@ function recover_partition_cdt(surfaces;
     end
 
     for _ in 1:nit
-        # Connectivity is built with the production Float64 kernel for bounded
-        # memory, while every recovery and acceptance decision below uses the exact
-        # Rational preimages.  The conversion gate rejects point collisions, and the
-        # exact certificate—not the approximate Delaunay property—is authoritative.
-        # Float trials run first: the dyadic-exact attempt is retained only as a
-        # last resort inside `_partition_tets_float` because highly cospherical
-        # inputs can exhaust memory in the exact insphere predicate.
-        etets=_partition_tets_float(pts,limits;exact_first=false)
+        etets=_delaunay_tets(pts,limits,"recover_partition_cdt")
         E=Set{NTuple{2,Int}}()
         for t in etets,i in 1:4,j in i+1:4;push!(E,ekey(t[i],t[j]));end
 
@@ -1505,13 +1394,7 @@ function _recover(surface::Mesh,limits::_RecoveryLimits,caller::AbstractString;
         length(pts) <= nmax || throw(ArgumentError(
             "$caller: maxpts=$nmax exceeded during refinement; " *
             "increase maxpts or simplify the PLC"))
-        # Working complex: float-assisted topology (`_partition_tets_float`)
-        # instead of `delaunay3d_exact` on the raw rationals — crease/Steiner
-        # midpoint operands grow in bit size each round and unbounded exact
-        # Bowyer-Watson can exhaust memory on cospherical inputs.  Every
-        # acceptance predicate and the certificate remain exact on `pts`, so
-        # the advisory connectivity does not change correctness.
-        etets = _partition_tets_float(pts,limits;seed=it,exact_first=false)
+        etets = _delaunay_tets(pts,limits,caller)
         E=Set{NTuple{2,Int}}()
         for t in etets; for i in 1:4,j in i+1:4; push!(E,ekey(t[i],t[j])); end; end
         # 1) missing crease subsegments -> midpoint split
@@ -1715,7 +1598,6 @@ end
     mesh_sized_cdt(surface; hmax, maxiter=2000, maxpts=0,
                    max_nodes=10_000_000, max_facets=1_000_000,
                    max_tets=10_000_000, max_work_tets=20_000_000,
-                   max_predicate_tests=500_000_000,
                    max_recovery_tests=100_000_000) -> Mesh
 
 Uniform size control on an **arbitrary** (curved / non-star) domain, on top of the
@@ -1735,11 +1617,10 @@ function mesh_sized_cdt(surface;hmax,
                         max_facets=_DEFAULT_MAX_FACETS,
                         max_tets=DEFAULT_MAX_TETS,
                         max_work_tets=DEFAULT_MAX_WORK_TETS,
-                        max_predicate_tests=DEFAULT_MAX_PREDICATE_TESTS,
                         max_recovery_tests=_DEFAULT_MAX_RECOVERY_TESTS)
     limits=_recovery_limits(
         "mesh_sized_cdt";maxiter,maxpts,max_facets,max_tets,
-        max_work_tets,max_predicate_tests,max_recovery_tests)
+        max_work_tets,max_recovery_tests)
     node_limit=_recovery_limit(max_nodes,"mesh_sized_cdt","max_nodes";
                                minimum=4,maximum=Int(typemax(Int32)))
     surface isa Mesh || throw(ArgumentError("mesh_sized_cdt: surface must be a Mesh"))
@@ -1757,7 +1638,7 @@ function mesh_sized_cdt(surface;hmax,
                                    limits.points
     effective_limits=_RecoveryLimits(
         limits.iterations,min(point_bound,node_limit),limits.facets,limits.tets,
-        limits.work_tets,limits.predicate_tests,limits.recovery_tests)
+        limits.work_tets,limits.recovery_tests)
     m0,_,_,_,_=_recover(surface,effective_limits,"mesh_sized_cdt")
     m=Mesh3D.refine_to_size(
         m0,hm;max_nodes=node_limit,max_tets=limits.tets,

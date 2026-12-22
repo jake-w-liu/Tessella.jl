@@ -9,7 +9,7 @@ Foundation, mirroring the robust 2-D kernel:
 
 * Incremental Bowyer–Watson with a single `GHOST` vertex at infinity closing the
   convex hull (ghost tetrahedra), not a finite bounding simplex.
-* All decisions use the exact `orient3_sos` / `insphere_sos` predicates.
+* All decisions use the exact `orient3` / `insphere` predicates.
 * A ghost tet's in-sphere test degenerates to an orientation test on its real
   hull face; the coplanar case (pervasive for box geometry) is resolved by an
   in-plane in-circle test — the 3-D analogue of the collinear-hull rule that made
@@ -20,22 +20,22 @@ neighbours/tet, one opposite each vertex) plus a free list.
 """
 module Mesh3D
 
-using ..Predicates: orient3, orient3_sos, insphere_sos, incircle3_sos, orient2,
+using ..Predicates: orient3, insphere, orient2,
                     _ThreadSlots, _thread_slot
 using ..MeshTypes: nnodes, Mesh, tet_dihedral_extrema, validate, is_closed_manifold, boundary_edges, boundary_faces, tet_signed_volume, _pinch_link_chi,
                    _tet_tables, _tet_tables_faces!, _sort_face_bucket!
+using ..BoundaryRecovery: recover_boundary_flips
 using ..Elements: MixedMesh, ElementBlock,
                   _VOLUME_CELL_EDGES, _VOLUME_CELL_FACES
 using ..MeshPointLocation: BoxTree, any_box_hit
 using ..Mesh2D: constrained_delaunay, to_mesh
-using ..ExactMesh3D: delaunay3d_exact
 using ..SizeField: AbstractSizeField, opaque_field, ConstantSize, metric_edge_length,
                    directional_size, DistanceField, field_value
 using ..PipelineSupport: PIPELINE_DEFAULT_MAX_NODES, PIPELINE_DEFAULT_MAX_TETS
 
 export Triangulation3, delaunay3d, tetrahedralize, tetrahedralize_multi,
-       tetrahedralize_conforming, tetrahedralize_conforming_exact, tets_per_region, mesh_box, mesh_box_regions, BoxRegion,
-       recover_boundary, mesh_boolean, mesh_sized_conforming, mesh_cylinder
+       tetrahedralize_conforming, tets_per_region, mesh_box, mesh_box_regions, BoxRegion,
+       mesh_boolean, mesh_sized_conforming, mesh_cylinder
 export check_consistency3, is_delaunay3, to_mesh3, ntets_live, present_faces
 export flip23!, flip32!, tets_around_edge, optimize_flips!, refine_to_size
 export insert_steiner3
@@ -341,48 +341,43 @@ end
     return 0
 end
 
-# ── in-sphere (ghost-aware, coplanar-aware) ─────────────────────────────────────
-# Is real vertex vid inside tet t's circumsphere?
-@inline function _in_sphere(T::Triangulation3, t, vid)
-    gs = _ghost_slot(T, t)
-    if gs == 0
-        a=_vert(T,t,1); b=_vert(T,t,2); c=_vert(T,t,3); d=_vert(T,t,4)
-        return insphere_sos(_pt(T,a),_pt(T,b),_pt(T,c),_pt(T,d),_pt(T,vid), a,b,c,d,Int32(vid)) > 0
-    else
-        # ghost tet: real face = the 3 non-GHOST vertices (= _face opposite GHOST),
-        # oriented so the SOLID interior is on its POSITIVE side. A point outside
-        # the hull is therefore on the NEGATIVE side ⇒ in the ghost's (half-space)
-        # circumsphere. Coplanar ⇒ resolve with the in-plane in-circle.
-        f = _face(T, t, gs)
-        u,v,w = f[1],f[2],f[3]
-        o = orient3(_pt(T,u), _pt(T,v), _pt(T,w), _pt(T,vid))
-        o < 0 && return true            # strictly outside the hull face → in ghost sphere
-        o > 0 && return false
-        return _in_face_circle(T, u, v, w, vid)   # coplanar: in-plane in-circle
+# ── in-sphere ───────────────────────────────────────────────────────────────────
+# Whether vertex v is inside the circumsphere of the positive tetrahedron (a,b,c,d).
+# Ties are broken as if the paraboloid height of each vertex were raised by its own
+# infinitesimal amount, the higher index by far the more. The points stay where they
+# are: the result is the regular triangulation of the raised heights, which is unique
+# and has no flat cells. Raising v puts it outside; raising another vertex puts v
+# inside if its barycentric weight is positive. The weight of a vertex is the
+# orientation of the tetrahedron with v in its place.
+@inline function _inside_sphere(T::Triangulation3, a, b, c, d, v)
+    pa, pb, pc, pd, p = _pt(T, a), _pt(T, b), _pt(T, c), _pt(T, d), _pt(T, v)
+    s = insphere(pa, pb, pc, pd, p)
+    s != 0 && return s > 0
+    raised = typemax(Int32)
+    while true
+        next = Int32(0)
+        for w in (a, b, c, d, Int32(v))
+            next < w < raised && (next = w)
+        end
+        raised = next
+        raised == v && return false
+        s = orient3(raised == a ? p : pa, raised == b ? p : pb, raised == c ? p : pc, raised == d ? p : pd)
+        s != 0 && return s > 0
     end
 end
 
-# p coplanar with (u,v,w): is it inside their circumcircle (in the shared plane)?
-function _in_face_circle(T::Triangulation3, u, v, w, p)
-    pu=_pt(T,u); pv=_pt(T,v); pw=_pt(T,w)
-    # Pick a non-degenerate coordinate projection for the orientation sign.  The
-    # circle predicate itself retains the full 3-D Euclidean metric exactly; a raw
-    # affine projection would turn an oblique circle into an ellipse.
-    proj=if orient2((pu[1],pu[2]),(pv[1],pv[2]),(pw[1],pw[2]))!=0
-        (1,2)
-    elseif orient2((pu[2],pu[3]),(pv[2],pv[3]),(pw[2],pw[3]))!=0
-        (2,3)
-    elseif orient2((pu[3],pu[1]),(pv[3],pv[1]),(pw[3],pw[1]))!=0
-        (3,1)
-    else
-        return false
+# Whether vertex vid is inside the circumsphere of tetrahedron t. That of a ghost is
+# the half-space outside its hull face. On the plane of the face, the circle of the
+# face decides: the sphere of the tetrahedron behind it meets the plane in that circle.
+@inline function _in_sphere(T::Triangulation3, t, vid)
+    gs = _ghost_slot(T, t)
+    if gs != 0
+        u, v, w = _face(T, t, gs)
+        o = orient3(_pt(T,u), _pt(T,v), _pt(T,w), _pt(T,vid))
+        o != 0 && return o < 0
+        t = _nbr(T, t, gs)
     end
-    pr(q)=(q[proj[1]],q[proj[2]])
-    a2=pr(pu); b2=pr(pv); c2=pr(pw)
-    ic = incircle3_sos(pu,pv,pw,_pt(T,p),u,v,w,Int32(p))
-    o2 = orient2(a2,b2,c2)                            # face triangle orientation in-plane
-    # inside ⇔ in-circle sign matches the CCW/CW orientation of (u,v,w)
-    return (ic > 0) == (o2 > 0)
+    return _inside_sphere(T, _vert(T,t,1), _vert(T,t,2), _vert(T,t,3), _vert(T,t,4), vid)
 end
 
 @inline _subn(a,b) = (a[1]-b[1], a[2]-b[2], a[3]-b[3])
@@ -495,16 +490,8 @@ end
     hypot(dx,dy,dz)
 end
 
-# Pick a walk-start tet by jump-and-walk (Mücke–Saias–Zhu): sample ~∛n already-
-# inserted landmark vertices and start from the live incident tet of whichever is
-# nearest the query. This keeps the subsequent walk short (O(∛n) expected) and —
-# the point of it — prevents the walk from wandering the whole mesh (then falling
-# to the O(n) exhaustive `_locate_scan`) when the query is far from `T.last`, the
-# pathology that made the exact-coordinate (perturb=false) Delaunay O(n²) on
-# maximally-cospherical input (e.g. a fine cylinder's ~500 hull vertices).
-# Output-identical: the walk's terminal tet is a member of the query's unique
-# Bowyer–Watson cavity regardless of start, so the mesh is unchanged — only faster.
-# Deterministic: the landmark sample stream is keyed by `vid`.
+# A tetrahedron to start a walk from, by jump-and-walk (Mücke, Saias, Zhu): of about
+# ∛n inserted vertices, sampled by `vid`, the nearest to the point gives it.
 function _pick_start3(T::Triangulation3, px, py, pz, vid)
     start = T.last
     (start==0 || start>length(T.alive) || !T.alive[start]) && (start=_first_alive3(T))
@@ -531,26 +518,16 @@ function _pick_start3(T::Triangulation3, px, py, pz, vid)
     return start
 end
 
+# A tetrahedron that contains the point, on its boundary or not, or a ghost whose hull
+# face has the point strictly outside. Every step crosses a face with the point strictly
+# on its other side. In a regular triangulation such a walk cannot come back.
 function locate3(T::Triangulation3, px, py, pz, vid; start::Integer=0)
     t = start == 0 ? _pick_start3(T, px, py, pz, vid) : Int32(start)
     (t==0 || t>length(T.alive) || !T.alive[t]) && (t=_first_alive3(T))
     gs = _ghost_slot(T, t); gs != 0 && (t = _nbr(T, t, gs))
     prev = Int32(0)
     rs = UInt64(vid)*0x9E3779B97F4A7C15 + 0xD1B54A32D192ED03
-    # Guard for the walk. With the jump-and-walk near start, a walk on a valid
-    # Delaunay mesh converges in O(∛n) steps (measured ≤100 even at n=20 000). A
-    # walk that exceeds a generous multiple of that is NOT converging — the
-    # perturb=false complex is degenerate on maximally-cospherical input (flat
-    # tets), where a visibility walk has no termination guarantee — so cut the
-    # losses and locate by exhaustive scan rather than wander the whole mesh
-    # (16·ntets steps, the old bound, was ~28 000 wasted steps × expensive exact
-    # predicates per hard point, the O(n²) cliff on the fine cylinder). Purely a
-    # performance knob: the scan returns the same uniquely-determined tet, so the
-    # mesh is unchanged (CRC-identical) — only faster.
-    guard = 0; maxstep = max(1000, 48*round(Int, cbrt(length(T.alive))))
     @inbounds while true
-        guard += 1
-        guard > maxstep && return _locate_scan(T, px, py, pz, vid)
         rs ⊻= rs<<13; rs ⊻= rs>>7; rs ⊻= rs<<17
         r = Int(rs % UInt64(4))
         moved = false
@@ -558,41 +535,14 @@ function locate3(T::Triangulation3, px, py, pz, vid; start::Integer=0)
             k = (r+i)%4 + 1
             nb = _nbr(T, t, k)
             (nb == prev || nb == 0) && continue
-            if _is_ghost_tet(T, nb)
-                _in_sphere(T, nb, vid) && return nb
-                continue
-            end
             f = _face(T, t, k)
-            if orient3_sos(_pt(T,f[1]),_pt(T,f[2]),_pt(T,f[3]),(px,py,pz), f[1],f[2],f[3],Int32(vid)) > 0
-                prev = Int32(t); t = nb; moved = true; break
-            end
+            orient3(_pt(T,f[1]),_pt(T,f[2]),_pt(T,f[3]),(px,py,pz)) > 0 || continue
+            _is_ghost_tet(T, nb) && return nb
+            prev = Int32(t); t = nb; moved = true
+            break
         end
         moved || return t
     end
-end
-
-# Walk start from a nearby inserted vertex `hint` (delaunay3d keeps a bucket grid
-# of inserted vertices).  For a point strictly inside the current hull the SoS
-# walk result is the unique containing tet whatever the start; any other point
-# (outside the hull, or on a face plane of the found tet, where ghost and SoS
-# decisions are path dependent) repeats the default location, so the
-# triangulation and its storage order are unchanged.
-function _locate3_hinted(T::Triangulation3, px, py, pz, vid, hint::Integer)
-    s = @inbounds T.vtet[hint]
-    ok = s != 0 && s <= length(T.alive) && T.alive[s]
-    ok && (ok = _vert(T,s,1)==hint || _vert(T,s,2)==hint || _vert(T,s,3)==hint || _vert(T,s,4)==hint)
-    ok || return locate3(T, px, py, pz, vid)
-    t = locate3(T, px, py, pz, vid; start=s)
-    _is_ghost_tet(T, t) && return locate3(T, px, py, pz, vid)
-    # Only a point STRICTLY inside a real tet is certainly strictly inside the
-    # hull; anything on a face, edge or vertex plane takes the default walk.
-    p = (px, py, pz)
-    @inbounds for k in 1:4
-        f = _face(T, t, k)
-        orient3(_pt(T,f[1]), _pt(T,f[2]), _pt(T,f[3]), p) == 0 &&
-            return locate3(T, px, py, pz, vid)
-    end
-    return t
 end
 
 # Uniform bucket grid remembering the last inserted vertex per cell.
@@ -641,28 +591,6 @@ function _first_alive3(T::Triangulation3)
     error("Mesh3D: no live tets")
 end
 
-# Exhaustive location fallback (guaranteed correct): return a real tet containing
-# p (all faces test interior), else a ghost tet whose half-space circumsphere
-# contains p (p outside the hull). Uses SoS to break the on-face/on-hull ties.
-function _locate_scan(T::Triangulation3, px, py, pz, vid)
-    @inbounds for t in eachindex(T.alive)
-        (T.alive[t] && !_is_ghost_tet(T, t)) || continue
-        inside = true
-        for k in 1:4
-            f = _face(T, t, k)
-            if orient3_sos(_pt(T,f[1]),_pt(T,f[2]),_pt(T,f[3]),(px,py,pz), f[1],f[2],f[3],Int32(vid)) > 0
-                inside = false; break
-            end
-        end
-        inside && return Int32(t)
-    end
-    @inbounds for t in eachindex(T.alive)
-        (T.alive[t] && _is_ghost_tet(T, t)) || continue
-        _in_sphere(T, t, vid) && return Int32(t)
-    end
-    error("Mesh3D._locate_scan: point not located (corrupt triangulation?)")
-end
-
 # ── Bowyer–Watson insertion ─────────────────────────────────────────────────────
 function insert_point3!(T::Triangulation3, vid::Integer; newtets::Union{Nothing,Vector{Int32}}=nothing,
                         hint::Integer=0)
@@ -670,7 +598,13 @@ function insert_point3!(T::Triangulation3, vid::Integer; newtets::Union{Nothing,
         throw(ArgumentError("insert_point3!: vertex $vid is outside 1:$(T.nreal)"))
     T.vtet[vid] == 0 || throw(ArgumentError("insert_point3!: vertex $vid is already inserted"))
     px,py,pz = _pt(T, vid)
-    t0 = hint == 0 ? locate3(T, px, py, pz, vid) : _locate3_hinted(T, px, py, pz, vid, hint)
+    # `hint` is a vertex near the new one: the walk starts beside it.
+    t0 = locate3(T, px, py, pz, vid; start=hint == 0 ? 0 : T.vtet[hint])
+    @inbounds for k in 1:4
+        v = _vert(T, t0, k)
+        !_is_ghost_v(v) && _pt(T, v) == (px, py, pz) && throw(ArgumentError(
+            "insert_point3!: vertices $v and $vid have the same coordinates"))
+    end
     # Epoch-stamped marks replace a per-insertion Set: a slot is in the cavity
     # iff its mark equals the current epoch.  Marks grow with tet storage and
     # are cleared only when the epoch counter wraps.
@@ -822,21 +756,15 @@ end
 
 # ── driver + export ─────────────────────────────────────────────────────────────
 """
-    delaunay3d(xs, ys, zs; rng_seed=1, perturb=true,
-               preserve_input_rows=false) -> Triangulation3
+    delaunay3d(xs, ys, zs; rng_seed=1) -> Triangulation3
 
-3-D Delaunay tetrahedralization of the (deduplicated) points.
-By default, deterministic numerical jitter uses a scale of `1e-8` times the
-point-cloud bounding-box diagonal (or a unit scale if all points coincide) to
-reduce degeneracies. Use `perturb=false` to retain the coordinates; maximally
-cospherical inputs can then produce flat cells with this kernel. For such
-inputs, `ExactMesh3D.delaunay3d_exact` provides exact-coordinate construction.
-With `preserve_input_rows=true`, retain the original input rows and distinct
-vertex identities instead of merging coincident coordinates.
+3-D Delaunay tetrahedralization of the points, without duplicates. All decisions are
+exact. Points on a common sphere have several Delaunay tetrahedralizations; a fixed rule
+selects one of them, with no flat cells, so the tetrahedra do not depend on `rng_seed`,
+which only sets the order of insertion. Points on one plane give no tetrahedra.
 """
 function delaunay3d(xs::Vector{Float64}, ys::Vector{Float64}, zs::Vector{Float64};
-                    rng_seed::Integer=1, perturb::Bool=true,
-                    preserve_input_rows::Bool=false)
+                    rng_seed::Integer=1)
     seed = _seed3(rng_seed, "delaunay3d")
     (length(ys)==length(xs) && length(zs)==length(xs)) ||
         throw(ArgumentError("delaunay3d: coordinate lengths differ ($(length(xs)), $(length(ys)), $(length(zs)))"))
@@ -846,15 +774,7 @@ function delaunay3d(xs::Vector{Float64}, ys::Vector{Float64}, zs::Vector{Float64
         (isfinite(xs[i]) && isfinite(ys[i]) && isfinite(zs[i])) ||
             throw(ArgumentError("delaunay3d: point $i has a non-finite coordinate"))
     end
-    # Actual model vertices carry distinct born identities. This explicit path
-    # keeps their row indices even when coordinates happen to coincide.
-    ux,uy,uz = if preserve_input_rows
-        copy(xs),copy(ys),copy(zs)
-    else
-        unique_x,unique_y,unique_z,_ = _dedup3(xs,ys,zs)
-        unique_x,unique_y,unique_z
-    end
-    perturb && _perturb3!(ux,uy,uz)
+    ux,uy,uz,_ = _dedup3(xs,ys,zs)
     T = Triangulation3(ux,uy,uz)
     placed = _init3!(T)
     isempty(placed) && return T
@@ -868,32 +788,6 @@ function delaunay3d(xs::Vector{Float64}, ys::Vector{Float64}, zs::Vector{Float64
         _grid3_insert!(grid, T.x[v], T.y[v], T.z[v], v)
     end
     return T
-end
-
-# Deterministic numerical jitter reduces coplanar/cospherical degeneracies.
-# It changes coordinates; the exact-coordinate path skips this step.
-function _perturb3!(x::Vector{Float64}, y::Vector{Float64}, z::Vector{Float64})
-    n = length(x); n == 0 && return
-    xmin,xmax = extrema(x); ymin,ymax = extrema(y); zmin,zmax = extrema(z)
-    diag = hypot(xmax-xmin, ymax-ymin, zmax-zmin)
-    isfinite(diag) || throw(ArgumentError(
-        "delaunay3d: point-cloud extent is too large for finite Float64 perturbation; use perturb=false"))
-    diag == 0 && (diag = 1.0)
-    eps = 1e-8 * diag
-    @inbounds for i in 1:n
-        s = UInt64(i)*0x9E3779B97F4A7C15 + 0xD1B54A32D192ED03
-        # xorshift64 steps written out: a closure mutating `s` boxed it and
-        # allocated on every draw.
-        s ⊻= s<<13; s ⊻= s>>7; s ⊻= s<<17
-        x[i] += eps*((Float64(s >> 11)/Float64(1<<53)) - 0.5)
-        s ⊻= s<<13; s ⊻= s>>7; s ⊻= s<<17
-        y[i] += eps*((Float64(s >> 11)/Float64(1<<53)) - 0.5)
-        s ⊻= s<<13; s ⊻= s>>7; s ⊻= s<<17
-        z[i] += eps*((Float64(s >> 11)/Float64(1<<53)) - 0.5)
-        (isfinite(x[i]) && isfinite(y[i]) && isfinite(z[i])) ||
-            throw(ArgumentError("delaunay3d: deterministic perturbation overflowed at point $i"))
-    end
-    return
 end
 
 function _dedup3(xs,ys,zs)
@@ -924,12 +818,9 @@ end
 Export live real tets (ghosts dropped), nodes compacted canonically by coordinate.
 If `keep` (a per-tet `Bool` mask indexed by tet id) is given, only kept tets are
 exported — used to drop exterior tets after domain classification.
-With `preserve_input_rows=true`, export every input vertex in its original row
-order, including vertices unused by the selected cells.
 """
 function to_mesh3(T::Triangulation3;
-                  keep::Union{Nothing,AbstractVector{Bool}}=nothing,
-                  preserve_input_rows::Bool=false)
+                  keep::Union{Nothing,AbstractVector{Bool}}=nothing)
     keep === nothing || length(keep) == length(T.alive) ||
         throw(ArgumentError("to_mesh3: keep length $(length(keep)) does not match tet storage length $(length(T.alive))"))
     # internal orientation is orient3(v1,v2,v3,v4) > 0, which is tet_signed_volume
@@ -942,10 +833,7 @@ function to_mesh3(T::Triangulation3;
         push!(tets, (_vert(T,t,1),_vert(T,t,2),_vert(T,t,4),_vert(T,t,3)))
     end
     used = Set{Int32}(); for te in tets, v in te; push!(used, v); end
-    # The model authority path preserves input rows, including vertices not
-    # referenced by a selected cell. Connectivity is mapped by row index.
-    order = preserve_input_rows ? Int32.(1:T.nreal) :
-            sort(collect(used); by=v->(T.x[v],T.y[v],T.z[v]))
+    order = sort(collect(used); by=v->(T.x[v],T.y[v],T.z[v]))
     nid = Dict{Int32,Int32}(); for (k,v) in enumerate(order); nid[v]=Int32(k); end
     coords = Matrix{Float64}(undef,3,length(order))
     @inbounds for (k,v) in enumerate(order); coords[1,k]=T.x[v]; coords[2,k]=T.y[v]; coords[3,k]=T.z[v]; end
@@ -2246,16 +2134,6 @@ function _split_at_point!(points,tets,tags,p,t::Int,mask,caller)
     return new
 end
 
-function _finish_interior(mesh::Mesh, extra)
-    isempty(extra) && return mesh
-    m=insert_interior_points(mesh, extra)
-    diag=validate(m)
-    diag.ok || throw(ErrorException(
-        "tetrahedralize: interior-point insertion produced an invalid mesh — "*
-        join(diag.messages,"; ")))
-    return m
-end
-
 function insert_interior_points(mesh::Mesh, extra;caller="insert_interior_points")
     isempty(extra) && return mesh
     points=[_pt3(mesh,i) for i in 1:nnodes(mesh)]
@@ -2481,7 +2359,7 @@ end
 # recovery can never conform, and exact recovery would refine forever against
 # the impossible constraint. `validate` only checks topology, so the geometric
 # gate lives here, inside `_require_surface3`, where every public boundary input
-# (tetrahedralize, recover_boundary, mesh_boolean, …) is already gated.
+# (tetrahedralize, mesh_boolean, …) is already gated.
 @inline _orient2(a,b,c)=(b[1]-a[1])*(c[2]-a[2])-(b[2]-a[2])*(c[1]-a[1])
 
 # Intersection of open segment (p,q) with the line through (a,b), in 2-D.
@@ -2793,20 +2671,18 @@ function _tet_volume_sum3(mesh::Mesh,caller::AbstractString)
 end
 
 """
-    tetrahedralize(surface; rng_seed=1, optimize=false, check=true,
-                   interior_points=nothing,
+    tetrahedralize(surface; check=true, interior_points=nothing,
                    max_interior_points=1_000_000) -> Mesh
 
 Fill the volume enclosed by a triangulated `surface` with tetrahedra. The input
 must be a structurally valid triangle surface with no unreferenced nodes or
-tetrahedra. Before a checked result can escape, the PLC gate used by boundary
-recovery certifies positive volume, manifold vertex links, creases, and the
-complete input boundary. The candidates are tried in this order: a one-point fan
-when the surface is star-shaped from a simple kernel point, a rigid-prism fill,
-the Delaunay tetrahedralization of the vertices on their exact coordinates
-restricted to the tets whose centroids lie inside, the exact conforming-Delaunay
-backend, and bounded multi-seed [`recover_boundary`](@ref) as a final
-alternative. If none succeeds, an explicit blocker is thrown.
+tetrahedra. The Delaunay tetrahedralization of the vertices is the result if its cells
+inside the surface have the surface as their boundary; flat parts can then have other
+triangles between the same vertices. Otherwise the triangles are recovered with flips
+and, where needed, points strictly inside
+([`Tessella.BoundaryRecovery.recover_boundary_flips`](@ref)). When a triangle cannot be
+kept, [`recover_boundary_cdt`](@ref) divides it. The result has positive cells,
+manifold vertex links, and the complete input boundary.
 
 `interior_points`, when supplied, must be an iterable of finite three-component
 real tuples or vectors. Points are inserted after the certified fill, without
@@ -2815,13 +2691,10 @@ bounded by `max_interior_points` and the Int32 mesh-indexing limit.
 
 `check=false` is an expert bypass for the closed-PLC certificate and recovery;
 basic input structure and all interior-point/output safety checks still apply.
-It returns the restriction of the jittered Delaunay tetrahedralization
-([`delaunay3d`](@ref) with its default perturbation), whose vertices are the input
-vertices moved by up to `1e-8` of the bounding-box diagonal. The caller owns the
-resulting boundary-conformity assessment.
+It returns the cells of the Delaunay tetrahedralization of the vertices whose centroid
+is inside the surface; the caller checks their boundary.
 """
-function tetrahedralize(surface::Mesh; rng_seed::Integer=1, optimize::Bool=false,
-                        check::Bool=true, interior_points=nothing,
+function tetrahedralize(surface::Mesh; check::Bool=true, interior_points=nothing,
                         max_interior_points::Integer=1_000_000)
     check ? _require_surface3(surface,"tetrahedralize") :
             _require_surface_input3(surface,"tetrahedralize")
@@ -2829,68 +2702,29 @@ function tetrahedralize(surface::Mesh; rng_seed::Integer=1, optimize::Bool=false
                                    "max_interior_points")
     nn = size(surface.coords, 2)
     extra=_interior_points3(interior_points,interior_limit,nn,"tetrahedralize")
-    seed=_seed3(rng_seed,"tetrahedralize")
-    xs = Vector{Float64}(undef, nn); ys = similar(xs); zs = similar(xs)
-    @inbounds for i in 1:nn; xs[i]=surface.coords[1,i]; ys[i]=surface.coords[2,i]; zs[i]=surface.coords[3,i]; end
-    # Restriction of the Delaunay tetrahedralization of the surface vertices.
-    function restricted(perturb::Bool)
-        T = delaunay3d(xs, ys, zs; rng_seed=seed, perturb=perturb)
-        optimize && optimize_flips!(T; passes=4)     # sliver-reducing flips (safe, volume-preserving)
-        return to_mesh3(T; keep=_classify_by_centroid(T, surface))
-    end
-    # The expert bypass keeps the jittered restriction, which avoids the flat
-    # cells of cospherical inputs.
-    check || return insert_interior_points(restricted(true), extra)
-    # A kernel fan is the cheapest conforming repair for star-shaped PLCs and avoids
-    # repeating equivalent cospherical Delaunay builds (notably polygonal cylinders).
-    # It is accepted only through the full PLC certificate; non-star-shaped inputs
-    # fall through to general boundary recovery.
-    Px, Py, Pz, facets = _rb_dedup_surface(surface)
-    if length(Px) >= 4 && !isempty(facets)
-        fan = _rb_fan_steiner(Px, Py, Pz, facets)
-        if fan !== nothing
-            fanok, _ = _certify_surface_fill(surface, fan)
-            fanok && return _finish_interior(fan, extra)
-        end
-    end
-    prismatic=_try_prismatic_surface_fill(surface)
-    prismatic===nothing || return _finish_interior(prismatic,extra)
-    # The PLC gate compares a fill with the exact input coordinates, so the
-    # restriction is built on them, unperturbed (SoS breaks the ties). The
-    # jittered one this used to try first moves every vertex by up to 1e-8 of
-    # the diagonal and never passed the gate: every checked call paid for it
-    # and for its certificate before the fallbacks, and a surface the exact
-    # restriction already conforms to went on to the exact backend.
-    m = restricted(false)
-    ok, reason = _certify_surface_fill(surface, m)
-    ok && return _finish_interior(m, extra)
-    exact_reason = ""
-    if applicable(_recover_boundary_exact, surface)
-        try
-            return _finish_interior(_recover_boundary_exact(surface), extra)
-        catch err
-            err isa InterruptException && rethrow()
-            (err isa ArgumentError || err isa ErrorException) || rethrow()
-            exact_reason = sprint(showerror, err)
-        end
-    else
-        exact_reason = "exact recovery backend is unavailable"
-    end
-    # The exact engine is deterministic and normally settles hard non-star-shaped
-    # PLCs directly.  Bound the alternative randomized search here so one public
-    # call cannot spend its full 64-seed expert-API budget after exact recovery has
-    # already reported a blocker.
-    recovery_reason = ""
-    try
-        return _finish_interior(recover_boundary(surface; rng_seed=seed, max_seeds=8), extra)
-    catch err
-        err isa InterruptException && rethrow()
-        (err isa ArgumentError || err isa ErrorException) || rethrow()
-        recovery_reason = sprint(showerror, err)
-    end
-    throw(ErrorException("tetrahedralize: restricted Delaunay failed the PLC gate ($reason); " *
-                         "exact conforming-Delaunay recovery also failed: $exact_reason; " *
-                         "boundary recovery also failed: $recovery_reason"))
+    fill = check ? _surface_fill(surface) : _delaunay_fill(surface)
+    return insert_interior_points(fill, extra; caller="tetrahedralize")
+end
+
+# The Delaunay cells of the surface vertices and the `points` with centroid inside.
+function _delaunay_fill(surface::Mesh, points=NTuple{3,Float64}[])
+    T = delaunay3d(([surface.coords[k,:]; getindex.(points, k)] for k in 1:3)...)
+    return to_mesh3(T; keep=_classify_by_centroid(T, surface))
+end
+
+# The volume inside a closed surface, with the interior `points` as vertices. The
+# Delaunay tetrahedralization of all vertices has the best cells; it is the answer if
+# its cells inside have the surface as boundary (flat parts may have other diagonals).
+# The flip recovery keeps every triangle of the surface. Where that is impossible, the
+# exact recovery divides triangles.
+function _surface_fill(surface::Mesh, points=NTuple{3,Float64}[])
+    fill = _delaunay_fill(surface, points)
+    first(_certify_surface_fill(surface, fill)) && return fill
+    coords = hcat(surface.coords, Float64[p[k] for k in 1:3, p in points])
+    fill, = recover_boundary_flips(coords, surface.tris)
+    fill !== nothing && first(_certify_surface_fill(surface, fill)) && return fill
+    return isempty(points) ? _recover_boundary_exact(surface) :
+        _recover_constrained_exact(surface, points, (), ()).mesh
 end
 
 """
@@ -3202,7 +3036,7 @@ function mesh_cylinder(center, axis, radius::Real, height::Real; hmax::Real)
 end
 
 """
-    tetrahedralize_multi(surfaces; rng_seed=1) -> Mesh
+    tetrahedralize_multi(surfaces) -> Mesh
 
 Fill each closed boundary surface in `surfaces` independently and combine the
 results into a single multi-region tet [`Mesh`](@ref), tagging each region's tets
@@ -3211,15 +3045,14 @@ conforming across regions — that needs constrained interface recovery), but ev
 volume is genuinely filled: the standing anti-false-positive check is that *each*
 region contributes a positive tet count (see `tets_per_region`).
 """
-function tetrahedralize_multi(surfaces::AbstractVector{Mesh}; rng_seed::Integer=1)
-    seed=_seed3(rng_seed,"tetrahedralize_multi")
+function tetrahedralize_multi(surfaces::AbstractVector{Mesh})
     length(surfaces)<=typemax(Int32) ||
         throw(ArgumentError("tetrahedralize_multi: region count exceeds Int32 tags"))
     coords_cols = Vector{NTuple{3,Float64}}()
     tetcols = Vector{NTuple{4,Int32}}()
     tags = Int32[]
     for (r, surf) in enumerate(surfaces)
-        m = tetrahedralize(surf; rng_seed=seed)
+        m = tetrahedralize(surf)
         length(coords_cols) <= typemax(Int32)-size(m.coords,2) ||
             throw(ArgumentError("tetrahedralize_multi: combined node count exceeds Int32"))
         off = Int32(length(coords_cols))
@@ -3239,192 +3072,53 @@ function tetrahedralize_multi(surfaces::AbstractVector{Mesh}; rng_seed::Integer=
 end
 
 """
-    tetrahedralize_conforming(surfaces; rng_seed=1) -> Mesh
+    tetrahedralize_conforming(surfaces) -> Mesh
 
-Mesh several region boundary `surfaces` into ONE **conforming** partition. All region
-vertices are Delaunay-tetrahedralized *together* on **exact coordinates** — the SoS
-predicates break coplanar/cospherical degeneracies symbolically, with **no coordinate
-jitter** — then each tet is tagged (`tet_tag`, 1-based) by the region whose surface
-contains its centroid (ray-cast point-in-polyhedron). Because it is a single
-triangulation, an interface between two regions is a shared set of tet faces —
-**conforming across regions**, unlike [`tetrahedralize_multi`](@ref) which fills each
-region independently and leaves interfaces non-matching. Tets outside every region
-(convex-hull filler) are dropped; it errors if any region receives no tet (the
-anti-false-positive contract — a valid partition fills every region).
+Mesh several region boundary `surfaces` into ONE **conforming** partition: an interface
+between two regions is a shared set of faces, unlike [`tetrahedralize_multi`](@ref),
+which fills each region independently. A cell has the tag (`tet_tag`, 1-based) of the
+first region that contains it, so an enclosed region comes before the one around it.
 
-This is the piece the coordinate-jitter of [`delaunay3d`](@ref)`(perturb=true)` made
-impossible: jitter of ~1e-8 moves shared interface vertices off their plane, so no tet
-face lies on the interface. Exact coordinates + correct SoS keep the interface a union
-of Delaunay faces. Suited to partitions with planar/axis-aligned interfaces (the
-enclosure air/case pattern); an interface that is *not* a union of Delaunay faces would
-still need constrained boundary recovery.
+The Delaunay tetrahedralization of all region vertices is used when every region is a
+union of its cells. Otherwise [`recover_partition_cdt`](@ref) adds the points that the
+interfaces need. The result is checked: every region has cells, is a tetrahedral
+manifold, and has its boundary on the input surfaces.
 """
-function tetrahedralize_conforming(surfaces::AbstractVector{Mesh}; rng_seed::Integer=1)
+function tetrahedralize_conforming(surfaces::AbstractVector{Mesh})
     isempty(surfaces) && return Mesh(Matrix{Float64}(undef, 3, 0))
-    seed=_seed3(rng_seed,"tetrahedralize_conforming")
     length(surfaces)<=typemax(Int32) ||
         throw(ArgumentError("tetrahedralize_conforming: region count exceeds Int32 tags"))
     for (r,s) in enumerate(surfaces);_require_surface3(s,"tetrahedralize_conforming region $r");end
-    # collect every region vertex once (shared interface vertices are deduplicated)
-    seen = Set{NTuple{3,Float64}}(); V = NTuple{3,Float64}[]
-    for s in surfaces
-        @inbounds for i in 1:size(s.coords, 2)
-            p = (s.coords[1,i]==0 ? 0.0 : s.coords[1,i],
-                 s.coords[2,i]==0 ? 0.0 : s.coords[2,i],
-                 s.coords[3,i]==0 ? 0.0 : s.coords[3,i])
-            (p in seen) || (push!(seen, p); push!(V, p))
-        end
-    end
-    n = length(V)
-    n<=typemax(Int32) || throw(ArgumentError("tetrahedralize_conforming: $n distinct nodes exceed Int32"))
-    xs = Vector{Float64}(undef, n); ys = similar(xs); zs = similar(xs)
-    @inbounds for i in 1:n; xs[i]=V[i][1]; ys[i]=V[i][2]; zs[i]=V[i][3]; end
-    T = delaunay3d(xs, ys, zs; rng_seed=seed, perturb=false)   # EXACT coords ⇒ conforming
-    m0 = to_mesh3(T)
-    # per-surface bounding boxes: a centroid OUTSIDE a surface's bbox is definitively
-    # outside that surface, so skip its ray-cast — the small coax pin's box excludes
-    # almost every air/case tet. The grid index then makes each remaining ray-cast
-    # O(1) in the surface's face count (see `_raygrid`), turning O(tets·Σtris) into
-    # ~O(tets) with a small constant.
-    grids = [_raygrid(s) for s in surfaces]
-    bboxes = [begin
-        lo=(Inf,Inf,Inf); hi=(-Inf,-Inf,-Inf)
-        @inbounds for i in 1:size(s.coords,2)
-            lo=(min(lo[1],s.coords[1,i]),min(lo[2],s.coords[2,i]),min(lo[3],s.coords[3,i]))
-            hi=(max(hi[1],s.coords[1,i]),max(hi[2],s.coords[2,i]),max(hi[3],s.coords[3,i]))
-        end; (lo,hi)
-    end for s in surfaces]
-    keep = Int32[]; tags = Int32[]
-    @inbounds for t in 1:size(m0.tets, 2)
-        a=m0.tets[1,t]; b=m0.tets[2,t]; c=m0.tets[3,t]; d=m0.tets[4,t]
-        cx=(m0.coords[1,a]+m0.coords[1,b]+m0.coords[1,c]+m0.coords[1,d])/4
-        cy=(m0.coords[2,a]+m0.coords[2,b]+m0.coords[2,c]+m0.coords[2,d])/4
-        cz=(m0.coords[3,a]+m0.coords[3,b]+m0.coords[3,c]+m0.coords[3,d])/4
-        for r in 1:length(surfaces)
-            lo, hi = bboxes[r]
-            (lo[1] <= cx <= hi[1] && lo[2] <= cy <= hi[2] && lo[3] <= cz <= hi[3]) || continue
-            if _inside_grid((cx,cy,cz), grids[r])
-                push!(keep, Int32(t)); push!(tags, Int32(r)); break
-            end
-        end
-    end
-    tets = Matrix{Int32}(undef, 4, length(keep))
-    @inbounds for (j, t) in enumerate(keep), i in 1:4; tets[i,j] = m0.tets[i,t]; end
-    mm = Mesh(m0.coords; tets=tets, tet_tag=tags)
-    # A region missed by centroid tagging (a thin interior cell carrying no
-    # Delaunay tet) is caught inside the try by _certify_regions3, which then
-    # falls back to the exact partition recovery rather than blocking outright.
-    # Always-valid-or-explicit-blocker (PLAN principle #4): the single perturb=false
-    # Delaunay can leave exact zero-volume/non-manifold tets on cospherical inputs (e.g.
-    # an axis-aligned box assembly with shared corners). Validate before returning —
-    # never hand back a silently invalid/non-conforming mesh.
-    diag = validate(mm)
-    diag.ok || throw(ErrorException("tetrahedralize_conforming: the joint Delaunay of the region " *
-        "vertices is not a valid conforming mesh (" * join(diag.messages, "; ") * ") — a cospherical/" *
-        "coplanar degeneracy the exact kernel cannot break into positive-volume tets. Use " *
-        "mesh_box_regions for axis-aligned box unions, or recover_boundary per region."))
-    try
-        _certify_regions3(surfaces,mm,"tetrahedralize_conforming")
-        return mm
-    catch err
-        err isa InterruptException && rethrow()
-        (err isa ArgumentError || err isa ErrorException) || rethrow()
-        if all(_bool_is_axis_aligned,surfaces)
-            fallback=_axis_partition3(surfaces,"tetrahedralize_conforming")
-            _certify_regions3(surfaces,fallback,"tetrahedralize_conforming")
-            return fallback
-        end
-        if applicable(_recover_partition_exact,surfaces)
-            return _recover_partition_exact(surfaces)
-        end
-        rethrow()
-    end
+    joint=_joint_delaunay(surfaces)
+    joint===nothing || return joint
+    return _recover_partition_exact(surfaces)
 end
 
-"""
-    tetrahedralize_conforming_exact(surfaces; rng_seed=1) -> Mesh
-
-Like [`tetrahedralize_conforming`](@ref) but tetrahedralizes the shared region-vertex
-set with the **exact-coordinate** Delaunay kernel ([`Tessella.ExactMesh3D.delaunay3d_exact`](@ref))
-instead of the Float64 `perturb=false` kernel. The exact kernel breaks the cospherical/
-coplanar degeneracies *deterministically and validly* (no jitter, no degenerate tets),
-so it **conformingly meshes multi-region assemblies the Float64 path cannot** — e.g. a
-2×2×2 assembly of unit boxes (27 cospherical shared corners), where
-`tetrahedralize_conforming` correctly raises its blocker. Each tet is region-tagged by
-centroid ray-cast (same shared-Delaunay-face ⇒ conforming interfaces); the result is
-validated and every region is checked non-empty, else an explicit blocker — never a
-silent bad mesh. Costs exact `Rational{BigInt}` arithmetic (heavier than Float64), so
-it is the robust fallback for degenerate inputs, not the default path.
-"""
-function tetrahedralize_conforming_exact(surfaces::AbstractVector{Mesh}; rng_seed::Integer=1)
-    isempty(surfaces) && throw(ArgumentError("tetrahedralize_conforming_exact: no surfaces"))
-    _seed3(rng_seed,"tetrahedralize_conforming_exact") # reserved for API parity/determinism
-    length(surfaces)<=typemax(Int32) ||
-        throw(ArgumentError("tetrahedralize_conforming_exact: region count exceeds Int32 tags"))
-    for (r,s) in enumerate(surfaces);_require_surface3(s,"tetrahedralize_conforming_exact region $r");end
-    seen = Dict{NTuple{3,Float64},Int32}()
-    pts = NTuple{3,Rational{BigInt}}[]; xf = Float64[]; yf = Float64[]; zf = Float64[]
-    @inbounds for s in surfaces, i in 1:size(s.coords, 2)
-        k = (s.coords[1,i]==0 ? 0.0 : s.coords[1,i],
-             s.coords[2,i]==0 ? 0.0 : s.coords[2,i],
-             s.coords[3,i]==0 ? 0.0 : s.coords[3,i])
-        if !haskey(seen, k)
-            seen[k] = Int32(length(pts) + 1)
-            push!(pts, (Rational{BigInt}(k[1]), Rational{BigInt}(k[2]), Rational{BigInt}(k[3])))
-            push!(xf, k[1]); push!(yf, k[2]); push!(zf, k[3])
+# The cells of the Delaunay tetrahedralization of all region vertices with the region
+# that each belongs to, or `nothing` when the regions are not unions of its cells.
+function _joint_delaunay(surfaces::AbstractVector{Mesh})
+    points=_combined_surface3(surfaces).coords
+    T=delaunay3d(points[1,:],points[2,:],points[3,:])
+    m=to_mesh3(T)
+    grids=[_raygrid(s) for s in surfaces]
+    boxes=[(minimum(s.coords;dims=2),maximum(s.coords;dims=2)) for s in surfaces]
+    keep=Int[];tags=Int32[]
+    for t in axes(m.tets,2)
+        c=ntuple(k->sum(m.coords[k,m.tets[i,t]] for i in 1:4)/4,3)
+        r=findfirst(eachindex(surfaces)) do r
+            all(k->boxes[r][1][k]<=c[k]<=boxes[r][2][k],1:3) && _inside_grid(c,grids[r])
         end
+        r===nothing || (push!(keep,t);push!(tags,Int32(r)))
     end
-    length(pts) >= 4 || throw(ArgumentError("tetrahedralize_conforming_exact: need ≥ 4 distinct vertices"))
-    length(pts)<=typemax(Int32) ||
-        throw(ArgumentError("tetrahedralize_conforming_exact: distinct node count exceeds Int32"))
-    etets = delaunay3d_exact(pts)
-    np = length(pts)
-    coords = Matrix{Float64}(undef, 3, np)
-    @inbounds for i in 1:np; coords[1,i]=xf[i]; coords[2,i]=yf[i]; coords[3,i]=zf[i]; end
-    grids = [_raygrid(s) for s in surfaces]
-    bboxes = [begin
-        lo=(Inf,Inf,Inf); hi=(-Inf,-Inf,-Inf)
-        @inbounds for i in 1:size(s.coords,2)
-            lo=(min(lo[1],s.coords[1,i]),min(lo[2],s.coords[2,i]),min(lo[3],s.coords[3,i]))
-            hi=(max(hi[1],s.coords[1,i]),max(hi[2],s.coords[2,i]),max(hi[3],s.coords[3,i]))
-        end; (lo,hi)
-    end for s in surfaces]
-    keep = NTuple{4,Int32}[]; tags = Int32[]
-    @inbounds for t in etets
-        cx=(xf[t[1]]+xf[t[2]]+xf[t[3]]+xf[t[4]])/4
-        cy=(yf[t[1]]+yf[t[2]]+yf[t[3]]+yf[t[4]])/4
-        cz=(zf[t[1]]+zf[t[2]]+zf[t[3]]+zf[t[4]])/4
-        for r in 1:length(surfaces)
-            lo,hi = bboxes[r]
-            (lo[1] <= cx <= hi[1] && lo[2] <= cy <= hi[2] && lo[3] <= cz <= hi[3]) || continue
-            if _inside_grid((cx,cy,cz), grids[r])
-                push!(keep, (Int32(t[1]),Int32(t[2]),Int32(t[3]),Int32(t[4]))); push!(tags, Int32(r)); break
-            end
-        end
-    end
-    tets = Matrix{Int32}(undef, 4, length(keep))
-    @inbounds for (j,t) in enumerate(keep); tets[1,j]=t[1]; tets[2,j]=t[2]; tets[3,j]=t[3]; tets[4,j]=t[4]; end
-    mm = Mesh(coords; tets=tets, tet_tag=tags)
-    # A region missed by centroid tagging (a thin interior cell carrying no
-    # Delaunay tet) is caught inside the try by _certify_regions3, which then
-    # falls back to the exact partition recovery rather than blocking outright.
-    diag = validate(mm)
-    diag.ok || throw(ErrorException("tetrahedralize_conforming_exact: produced an invalid mesh (" *
-        join(diag.messages, "; ") * ")"))
+    out=Mesh(m.coords;tets=m.tets[:,keep],tet_tag=tags)
+    validate(out).ok || return nothing
     try
-        _certify_regions3(surfaces,mm,"tetrahedralize_conforming_exact")
-        return mm
+        _certify_regions3(surfaces,out,"tetrahedralize_conforming")
     catch err
-        err isa InterruptException && rethrow()
-        (err isa ArgumentError || err isa ErrorException) || rethrow()
-        if all(_bool_is_axis_aligned,surfaces)
-            fallback=_axis_partition3(surfaces,"tetrahedralize_conforming_exact")
-            _certify_regions3(surfaces,fallback,"tetrahedralize_conforming_exact")
-            return fallback
-        end
-        applicable(_recover_partition_exact,surfaces) && return _recover_partition_exact(surfaces)
-        rethrow()
+        err isa ErrorException || rethrow()
+        return nothing
     end
+    return out
 end
 
 function _certify_regions3(surfaces::AbstractVector{Mesh},m::Mesh,caller::AbstractString)
@@ -3484,57 +3178,6 @@ function _combined_surface3(surfaces::AbstractVector{Mesh})
     @inbounds for (i,p) in enumerate(pts);C[1,i]=p[1];C[2,i]=p[2];C[3,i]=p[3];end
     @inbounds for (j,q) in enumerate(values(faces));F[1,j]=q[1];F[2,j]=q[2];F[3,j]=q[3];end
     return Mesh(C;tris=F)
-end
-
-# Deterministic structured fallback for purely axis-aligned PLC partitions.  It
-# uses every input face coordinate as a shared grid plane, classifies each open
-# cell by the same first-containing-region rule, and applies one global Kuhn split.
-# Thus shell/cavity partitions cannot acquire the tag-pinches possible when a
-# degenerate joint Delaunay is classified only by tet centroids.
-function _axis_partition3(surfaces::AbstractVector{Mesh},caller::AbstractString)
-    canon(v)=v==0 ? 0.0 : v
-    X=sort!(unique(canon.(vcat([collect(s.coords[1,:]) for s in surfaces]...))))
-    Y=sort!(unique(canon.(vcat([collect(s.coords[2,:]) for s in surfaces]...))))
-    Z=sort!(unique(canon.(vcat([collect(s.coords[3,:]) for s in surfaces]...))))
-    nx=length(X)-1;ny=length(Y)-1;nz=length(Z)-1
-    _checked_mul3(caller,"axis partition cell",nx,ny,nz)
-    LX=length(X);LY=length(Y);LZ=length(Z)
-    ng=_checked_mul3(caller,"axis partition node",LX,LY,LZ)
-    ng<=typemax(Int32) || throw(ArgumentError("$caller: axis-partition grid exceeds Int32 nodes"))
-    ntmax=_checked_mul3(caller,"axis partition tetrahedron",6,nx,ny,nz)
-    ntmax<=typemax(Int32) || throw(ArgumentError("$caller: axis-partition tetrahedra exceed Int32"))
-    gid(i,j,k)=((k*LY+j)*LX+i)+1
-    grids=[_raygrid(s) for s in surfaces]
-    tv=NTuple{4,Int32}[];tags=Int32[];used=Set{Int32}()
-    paths=(((1,0,0),(1,1,0)),((1,0,0),(1,0,1)),((0,1,0),(1,1,0)),
-           ((0,1,0),(0,1,1)),((0,0,1),(1,0,1)),((0,0,1),(0,1,1)))
-    @inbounds for k in 0:nz-1,j in 0:ny-1,i in 0:nx-1
-        p=(_midpoint3(X[i+1],X[i+2]),_midpoint3(Y[j+1],Y[j+2]),_midpoint3(Z[k+1],Z[k+2]))
-        (X[i+1]<p[1]<X[i+2]&&Y[j+1]<p[2]<Y[j+2]&&Z[k+1]<p[3]<Z[k+2]) ||
-            throw(ArgumentError("$caller: adjacent axis planes are below Float64 midpoint resolution"))
-        tag=0
-        for r in eachindex(grids);_inside_grid(p,grids[r])&&(tag=r;break);end
-        tag==0&&continue
-        cn(a,b,c)=Int32(gid(i+a,j+b,k+c));pc(a,b,c)=(X[i+a+1],Y[j+b+1],Z[k+c+1])
-        v0=cn(0,0,0);v7=cn(1,1,1);p0=pc(0,0,0);p7=pc(1,1,1)
-        for (s1,s2) in paths
-            v1=cn(s1...);v2=cn(s2...);p1=pc(s1...);p2=pc(s2...)
-            q=_signed_vol6(p0,p1,p2,p7)>=0 ? (v0,v1,v2,v7) : (v0,v1,v7,v2)
-            push!(tv,q);push!(tags,Int32(tag));union!(used,q)
-        end
-    end
-    isempty(tv)&&throw(ErrorException("$caller: axis partition is empty"))
-    uv=sort!(collect(used));nid=Dict{Int32,Int32}(v=>Int32(i) for (i,v) in enumerate(uv))
-    C=Matrix{Float64}(undef,3,length(uv))
-    @inbounds for (n,v) in enumerate(uv)
-        q=Int(v)-1;i=q%LX;j=(q÷LX)%LY;k=q÷(LX*LY)
-        C[1,n]=X[i+1];C[2,n]=Y[j+1];C[3,n]=Z[k+1]
-    end
-    T=Matrix{Int32}(undef,4,length(tv))
-    @inbounds for (t,q) in enumerate(tv),i in 1:4;T[i,t]=nid[q[i]];end
-    out=Mesh(C;tets=T,tet_tag=tags);d=validate(out)
-    d.ok||throw(ErrorException("$caller: structured fallback invalid — "*join(d.messages,"; ")))
-    return out
 end
 
 """
@@ -3783,7 +3426,7 @@ end
     is_delaunay3(T) -> (ok, nviol)
 
 Exact empty-circumsphere oracle: no real vertex is strictly inside any real tet's
-circumsphere (`insphere_sos`). This *defines* 3-D Delaunay.
+circumsphere. This *defines* 3-D Delaunay.
 """
 function is_delaunay3(T::Triangulation3)
     nviol = 0
@@ -3792,7 +3435,7 @@ function is_delaunay3(T::Triangulation3)
         a=_vert(T,t,1);b=_vert(T,t,2);c=_vert(T,t,3);d=_vert(T,t,4)
         for v in 1:T.nreal
             (v==a||v==b||v==c||v==d) && continue
-            if insphere_sos(_pt(T,a),_pt(T,b),_pt(T,c),_pt(T,d),_pt(T,v), a,b,c,d,Int32(v)) > 0
+            if _inside_sphere(T, a, b, c, d, v)
                 nviol += 1
             end
         end
@@ -3801,30 +3444,7 @@ function is_delaunay3(T::Triangulation3)
 end
 
 
-# ════════════════════════════════════════════════════════════════════════════════
-# Boundary recovery — add to `module Mesh3D`.
-#
-# REQUIRED IMPORT ADDITION (module top): extend the existing MeshTypes import to
-#     using ..MeshTypes: Mesh, tet_dihedral_extrema, validate, is_closed_manifold
-# Everything else below uses ONLY existing Mesh3D internals (delaunay3d,
-# _classify_by_centroid, to_mesh3, _is_ghost_tet, _vert, _pt, _sort3t) and the
-# already-imported exact predicate `orient3`. No real src was modified during
-# development; this block was verified by Core.eval-ing it (unqualified) into the
-# live module and running the cases in the tests field.
-#
-# STRATEGY (grounded on measurement — see notes): on EXACT coordinates
-# (perturb=false) the base incremental Delaunay of the surface vertices already
-# yields a *geometrically conforming* boundary for closed axis-aligned/faceted PLCs
-# (0 crease-segments missing, 0 tet edges piercing any coplanar region) — the only
-# obstruction is rare zero-volume tets from cospherical degeneracy. So recovery =
-# retry insertion orders (rng_seed), optionally drop kept zero-volume tets, and
-# accept ONLY when an exact geometric-conformity + validity gate passes; otherwise
-# throw naming the first unrecovered input facet. perturb=true is unusable (jitter
-# moves facet vertices off-plane -> boundary shatters). The gate is triangulation-
-# INDEPENDENT (a coplanar region re-triangulated with the SAME vertices still
-# conforms), so it does not false-fail the box's opposite-diagonal faces, and it is
-# SOUND (a genuinely missing facet — e.g. Schönhardt — is always rejected).
-# ════════════════════════════════════════════════════════════════════════════════
+# ── the exact check that a mesh fills a surface ─────────────────────────────────
 
 # ---- exact rational geometry helpers ----
 @inline _rbrat(x::Float64) = Rational{BigInt}(x)
@@ -4047,19 +3667,6 @@ function _rb_present_edges(m::MixedMesh, coord2pid::Dict{NTuple{3,Float64},Int32
         end
     end
     return E, mid
-end
-
-# drop kept flats -> new keep mask (zero-volume tets contribute 0 volume; dropping a
-# boundary-plane flat just re-triangulates that facet with the opposite diagonal — the
-# gate rejects any drop that removes real coverage).
-function _rb_drop_flats(T, keep)
-    kk=copy(keep)
-    for t in eachindex(T.alive)
-        (T.alive[t] && !_is_ghost_tet(T,t) && t<=length(kk) && kk[t]) || continue
-        a=_vert(T,t,1);b=_vert(T,t,2);c=_vert(T,t,3);d=_vert(T,t,4)
-        orient3(_pt(T,a),_pt(T,b),_pt(T,c),_pt(T,d))==0 && (kk[t]=false)
-    end
-    kk
 end
 
 # Is the Float64 triangle with P-id vertices (u,v,w) inside some closed input
@@ -4350,191 +3957,6 @@ function _certify_surface_fill(surface::Mesh, m)
                     Px, Py, Pz, facets)
     return (gate[1], gate[3])
 end
-
-# Consistently orient one connected closed triangle surface without trusting input
-# winding.  Adjacent faces must traverse their shared edge in opposite directions.
-# Returns a copy with the necessary flips, or `nothing` for an open, non-manifold,
-# disconnected, or non-orientable facet complex.  The fan fallback intentionally
-# handles one boundary component only; cavities are not star-shaped fan domains.
-function _rb_orient_facets(facets::Vector{NTuple{3,Int32}})
-    nf = length(facets)
-    nf == 0 && return nothing
-    incid = Dict{NTuple{2,Int32},Vector{Tuple{Int32,Bool}}}()
-    sizehint!(incid, 3nf ÷ 2)
-    @inbounds for (fi, (a,b,c)) in enumerate(facets)
-        for (u,v) in ((a,b),(b,c),(c,a))
-            key = _rbekey(u,v)
-            push!(get!(() -> Tuple{Int32,Bool}[], incid, key),
-                  (Int32(fi), u < v))
-        end
-    end
-    adjacency = [Tuple{Int32,Bool}[] for _ in 1:nf] # neighbour, same original direction
-    for entries in values(incid)
-        length(entries) == 2 || return nothing
-        (f1,d1), (f2,d2) = entries
-        same = d1 == d2
-        push!(adjacency[f1], (f2,same)); push!(adjacency[f2], (f1,same))
-    end
-    seen = falses(nf); flipped = falses(nf)
-    stack = Int32[1]; seen[1] = true; nseen = 0
-    while !isempty(stack)
-        f = pop!(stack); nseen += 1
-        @inbounds for (g,same) in adjacency[f]
-            want = xor(flipped[f], same)
-            if seen[g]
-                flipped[g] == want || return nothing
-            else
-                seen[g] = true; flipped[g] = want; push!(stack, g)
-            end
-        end
-    end
-    nseen == nf || return nothing
-    oriented = copy(facets)
-    @inbounds for i in 1:nf
-        if flipped[i]
-            a,b,c = oriented[i]; oriented[i] = (a,c,b)
-        end
-    end
-    return oriented
-end
-
-# Steiner fallback for a STAR-SHAPED polyhedron (e.g. Schönhardt — not tetrahedraliz-
-# able without a Steiner point): orient the closed surface, find an interior kernel
-# point that sees every facet (exact orient3 shares one sign across all consistently
-# oriented faces), then fan-tetrahedralize — one tet {facet ∪ p} per facet.
-# Conforming by construction and all-positive. Returns the fan Mesh, or `nothing` if
-# no simple candidate kernel point works. Quality is fan-poor; a caller wanting
-# quality should run `optimize_flips!` after.
-function _rb_fan_steiner(Px,Py,Pz, facets::Vector{NTuple{3,Int32}})
-    oriented = _rb_orient_facets(facets)
-    oriented === nothing && return nothing
-    nn = length(Px); nf = length(oriented)
-    vt(i) = (Px[i], Py[i], Pz[i])
-    # Base.sum reassociates (SIMD/pairwise) differently across Julia
-    # versions; the sequential loop keeps the result byte-identical on every
-    # supported runtime.
-    sx=0.0; sy=0.0; sz=0.0
-    @inbounds for i in 1:nn
-        sx += Px[i]; sy += Py[i]; sz += Pz[i]
-    end
-    vc = (sx/nn, sy/nn, sz/nn)
-    fcx=0.0; fcy=0.0; fcz=0.0
-    @inbounds for (a,b,c) in oriented
-        fcx += (Px[a]+Px[b]+Px[c])/3; fcy += (Py[a]+Py[b]+Py[c])/3; fcz += (Pz[a]+Pz[b]+Pz[c])/3
-    end
-    fca = (fcx/nf, fcy/nf, fcz/nf)
-    function kernel(p)                                   # p strictly interior to every face plane?
-        s0 = 0
-        @inbounds for (a,b,c) in oriented
-            o = orient3(vt(a),vt(b),vt(c),p); o == 0 && return false
-            sg = o > 0 ? 1 : -1
-            s0 == 0 ? (s0 = sg) : (sg == s0 || return false)
-        end
-        return true
-    end
-    p = kernel(vc) ? vc : (kernel(fca) ? fca : nothing)
-    p === nothing && return nothing
-    C = Matrix{Float64}(undef, 3, nn+1)
-    @inbounds for i in 1:nn; C[1,i]=Px[i]; C[2,i]=Py[i]; C[3,i]=Pz[i]; end
-    C[1,nn+1]=p[1]; C[2,nn+1]=p[2]; C[3,nn+1]=p[3]; pv=Int32(nn+1)
-    tets = Matrix{Int32}(undef, 4, nf)
-    @inbounds for (t,(a,b,c)) in enumerate(oriented)
-        d0=(C[1,a],C[2,a],C[3,a]); d1=(C[1,b],C[2,b],C[3,b]); d2=(C[1,c],C[2,c],C[3,c]); dp=(p[1],p[2],p[3])
-        if _signed_vol6(d0,d1,d2,dp) >= 0
-            tets[1,t]=a; tets[2,t]=b; tets[3,t]=c; tets[4,t]=pv
-        else
-            tets[1,t]=a; tets[2,t]=c; tets[3,t]=b; tets[4,t]=pv
-        end
-    end
-    return Mesh(C; tets=tets)
-end
-
-"""
-    recover_boundary(surface::Mesh; rng_seed=1, max_seeds=64, steiner=false) -> Mesh
-
-Recover the closed, watertight, manifold PLC `surface` (vertices + triangular
-facets, possibly NON-CONVEX) as a CONFORMING interior tet mesh: every input facet
-appears — by vertex identity, a coplanar region re-triangulated with the SAME
-vertices still conforms — as a face of the tet mesh; the mesh is valid (all tets
-positive, no zero-volume, manifold <=2 faces/edge); interior/exterior is correctly
-classified (ray-cast, orientation-independent). Returns the interior tet [`Mesh`],
-or THROWS an explicit blocker naming the first unrecovered input facet (never a
-silently non-conforming mesh).
-
-The candidate is the Delaunay tetrahedralization of the exact vertices, which is
-unique: the predicates break every tie symbolically by vertex index, and the seed
-only orders the insertion. A candidate that fails the gate is therefore not
-rebuilt with another seed; `rng_seed`, `rng_seed + 1`, … up to `max_seeds` seeds
-are used only while the construction itself fails.
-
-`steiner=true` enables a **Steiner-point fallback** for genuinely non-tetrahedral-
-izable but STAR-SHAPED inputs (e.g. the Schönhardt polyhedron): when Delaunay
-recovery cannot conform, fan-tetrahedralize from an interior kernel point (one
-Steiner vertex, one tet per facet — conforming and valid, but fan-quality; run
-`optimize_flips!` for quality). If the input is not star-shaped from a simple
-kernel candidate, it still throws the explicit blocker.
-"""
-function recover_boundary(surface::Mesh; rng_seed::Integer=1, max_seeds::Integer=64,
-                          steiner::Bool=false)
-    _require_surface3(surface,"recover_boundary")
-    base=_seed3(rng_seed,"recover_boundary")
-    (1 <= max_seeds <= typemax(Int)) ||
-        throw(ArgumentError("recover_boundary: max_seeds must be in 1:$(typemax(Int)) (got $max_seeds)"))
-    nseeds=Int(max_seeds)
-    base <= typemax(Int)-(nseeds-1) ||
-        throw(ArgumentError("recover_boundary: rng_seed + max_seeds overflows Int"))
-    Px,Py,Pz,facets = _rb_dedup_surface(surface)
-    length(Px) >= 4 || throw(ArgumentError("recover_boundary: need >= 4 distinct surface vertices"))
-    isempty(facets) && throw(ArgumentError("recover_boundary: surface has no facets"))
-    regions = _rb_build_regions(Px,Py,Pz,facets)
-    S = _rb_crease_segments(regions)
-    lastreason = "no seed produced a conforming valid mesh"
-    lastnrec = 0
-    attempts = 0
-    for k in 0:nseeds-1
-        seed = base + k
-        attempts += 1
-        try
-            T = delaunay3d(copy(Px),copy(Py),copy(Pz); perturb=false, rng_seed=seed)
-            keep = _classify_by_centroid(T, surface)
-            for drop in (false, true)
-                kk = drop ? _rb_drop_flats(T, keep) : keep
-                any(kk) || continue
-                m = to_mesh3(T; keep=kk)
-                ok, nrec, reason = _rb_gate(surface, m, regions, S, Px,Py,Pz, facets)
-                ok && return m
-                nrec >= lastnrec && (lastnrec = nrec; lastreason = reason)
-            end
-            # The predicates break every tie symbolically by vertex index, so
-            # this is the unique Delaunay tetrahedralization of the vertices:
-            # a seed only reorders the insertion, and every later seed would
-            # rebuild these cells and fail the same gate. Only an internal
-            # failure moves on to the next seed.
-            break
-        catch err
-            err isa InterruptException && rethrow()
-            (err isa ArgumentError || err isa ErrorException) || rethrow()
-            lastnrec == 0 &&
-                (lastreason = "seed $seed failed internally: $(sprint(showerror, err))")
-        end
-    end
-    # Steiner fallback for star-shaped non-tetrahedralizable inputs (e.g. Schönhardt):
-    # fan-tetrahedralize from an interior kernel point. Conforming by construction
-    # (each input facet is a literal tet face); accept only if valid + closed-manifold.
-    if steiner
-        fm = _rb_fan_steiner(Px,Py,Pz, facets)
-        if fm !== nothing && validate(fm).ok && is_closed_manifold(fm)
-            return fm
-        end
-    end
-    throw(ErrorException("recover_boundary: recovery FAILED after $attempts seed$(attempts == 1 ? "" : "s") " *
-        "($(lastnrec)/$(length(facets)) facets recovered)" *
-        (steiner ? " and the Steiner fan fallback did not apply (input not star-shaped from a simple kernel point)" : "") *
-        ". First blocker: $lastreason" *
-        (steiner ? "" : " (try steiner=true for star-shaped non-tetrahedralizable inputs)")))
-end
-
-
 
 # ═══════════════════════════════════════════════════════════════════════════════════
 # mesh_boolean — native mesh-Boolean CSG for module Mesh3D (no OpenCASCADE).
@@ -5050,7 +4472,7 @@ end
 Native mesh-Boolean CSG of two closed, watertight, manifold triangulated solids
 `A`, `B`. `op` ∈ (`:union`, `:intersection`, `:difference` = A∖B). Returns the
 closed, watertight, outward-oriented surface `Mesh` of the result (fillable by
-[`recover_boundary`](@ref)), or THROWS an explicit blocker naming an unsupported
+[`tetrahedralize`](@ref)), or THROWS an explicit blocker naming an unsupported
 degeneracy — never a silently wrong surface. Axis-aligned inputs (boxes / box-unions,
 including every coplanar shared-face case) take an exact plane-arrangement path whose
 volume is the exact sum of grid-cell volumes; general-position inputs (e.g.
@@ -5072,46 +4494,25 @@ end
 
 
 """
-    mesh_sized_conforming(surface::Mesh; hmax, inset=hmax, rng_seed=1, max_seeds=32) -> Mesh
+    mesh_sized_conforming(surface::Mesh; hmax, inset=hmax) -> Mesh
 
-CONFORMING tet mesh of the closed PLC `surface` **with interior size control**: a
-background lattice of interior Steiner points (spacing `hmax/√3`, kept strictly
-inside and inset ≥ `inset` from the boundary so the input facets stay recoverable)
-is added, then Delaunay-filled, and accepted only if the exact `Rational{BigInt}`
-conformity + validity gate passes — every input facet a tet face, all-positive,
-closed-manifold. **Interior** edges are then `≤ hmax`; a boundary transition layer
-of thickness ~`inset` stays at the input-surface resolution (pass a finely-
-triangulated surface — e.g. from `MeshSurface` — for a fine boundary).
+CONFORMING tet mesh of the closed PLC `surface` **with interior size control**: the
+points of a lattice (spacing `hmax/√3`) that are inside and at least `inset` from the
+boundary become vertices of the mesh ([`tetrahedralize`](@ref) describes how the
+surface is kept). **Interior** edges are then about `hmax` long; a boundary transition layer of
+thickness ~`inset` stays at the input-surface resolution (pass a finely-triangulated
+surface — e.g. from `MeshSurface` — for a fine boundary).
 
-Robust for well-conditioned curved domains (spheres, generic surfaces). For
-**maximally-cospherical** inputs (e.g. a fine axis-aligned cylinder's exact rings)
-the lattice can break validity — the gate then **throws an explicit blocker**
-rather than return an invalid mesh (never silent). For axis-aligned box assemblies
-prefer [`mesh_box_regions`](@ref) (uniform `maxedge ≤ hmax`, exact).
-
-The Delaunay tetrahedralization of the points is unique (the predicates break
-every tie symbolically by vertex index); `rng_seed` only orders the insertion and
-another seed cannot change the result, so `max_seeds` is validated but one
-tetrahedralization is built.
+For axis-aligned box assemblies prefer [`mesh_box_regions`](@ref) (uniform
+`maxedge ≤ hmax`, exact).
 """
-function mesh_sized_conforming(surface::Mesh; hmax::Real, inset::Real=hmax,
-                               rng_seed::Integer=1, max_seeds::Integer=32)
+function mesh_sized_conforming(surface::Mesh; hmax::Real, inset::Real=hmax)
     hm=_finite3(hmax,"mesh_sized_conforming","hmax")
     ins=_finite3(inset,"mesh_sized_conforming","inset")
     hm > 0 || throw(ArgumentError("mesh_sized_conforming: hmax must be positive (got $hmax)"))
     ins >= 0 || throw(ArgumentError("mesh_sized_conforming: inset must be non-negative (got $inset)"))
     _require_surface3(surface,"mesh_sized_conforming")
-    base=_seed3(rng_seed,"mesh_sized_conforming")
-    (1 <= max_seeds <= typemax(Int)) ||
-        throw(ArgumentError("mesh_sized_conforming: max_seeds must be positive and fit Int (got $max_seeds)"))
-    nseeds=Int(max_seeds)
-    base <= typemax(Int)-(nseeds-1) ||
-        throw(ArgumentError("mesh_sized_conforming: rng_seed + max_seeds overflows Int"))
-    Px,Py,Pz,facets = _rb_dedup_surface(surface)
-    length(Px) >= 4 || throw(ArgumentError("mesh_sized_conforming: need >= 4 distinct surface vertices"))
-    isempty(facets) && throw(ArgumentError("mesh_sized_conforming: surface has no facets"))
-    regions = _rb_build_regions(Px,Py,Pz,facets)
-    S = _rb_crease_segments(regions)
+    Px,Py,Pz=(surface.coords[k,:] for k in 1:3)
     xlo=minimum(Px); xhi=maximum(Px); ylo=minimum(Py); yhi=maximum(Py); zlo=minimum(Pz); zhi=maximum(Pz)
     a = hm/sqrt(3.0)
     (isfinite(a)&&a>0) || throw(ArgumentError("mesh_sized_conforming: hmax is below Float64 spacing resolution"))
@@ -5126,32 +4527,15 @@ function mesh_sized_conforming(surface::Mesh; hmax::Real, inset::Real=hmax,
                              _checked_add3("mesh_sized_conforming","z lattice",nz,1))
     candidates <= typemax(Int32)-length(Px) ||
         throw(ArgumentError("mesh_sized_conforming: lattice candidate count exceeds Int32 capacity"))
-    nn=length(Px); Ix=Float64[]; Iy=Float64[]; Iz=Float64[]
+    lattice=NTuple{3,Float64}[]
     @inbounds for i in 0:nx, j in 0:ny, k in 0:nz
         px=xlo+i*(xhi-xlo)/nx; py=ylo+j*(yhi-ylo)/ny; pz=zlo+k*(zhi-zlo)/nz
         _inside_grid((px,py,pz),sg) || continue
         clearance=field_value(boundary_distance,px,py,pz)
         (clearance>0 && clearance>=ins) || continue
-        push!(Ix,px); push!(Iy,py); push!(Iz,pz)
+        push!(lattice,(px,py,pz))
     end
-    lastreason="no seed produced a conforming valid sized mesh"; lastnrec=0
-    # The predicates break every tie symbolically by vertex index, so this is
-    # the unique Delaunay tetrahedralization of the points: a seed only
-    # reorders the insertion, and each further seed rebuilt the same cells and
-    # failed the same gate.
-    T=delaunay3d(vcat(Px,Ix), vcat(Py,Iy), vcat(Pz,Iz); perturb=false, rng_seed=base)
-    keep=_classify_by_centroid(T,surface)
-    for drop in (false,true)
-        k2 = drop ? _rb_drop_flats(T,keep) : keep
-        any(k2) || continue
-        m=to_mesh3(T; keep=k2)
-        ok,nrec,reason=_rb_gate(surface,m,regions,S,Px,Py,Pz,facets)
-        ok && return m
-        nrec>=lastnrec && (lastnrec=nrec; lastreason=reason)
-    end
-    throw(ErrorException("mesh_sized_conforming: no conforming valid sized mesh " *
-        "($(lastnrec)/$(length(facets)) facets recovered — likely a cospherical-degenerate input; use " *
-        "recover_boundary without interior size control, or mesh_box_regions for boxes). Blocker: $lastreason"))
+    return _surface_fill(surface,lattice)
 end
 
 include("Mesh3DGmshInsertion.jl")
@@ -5159,7 +4543,6 @@ include("Mesh3DFrontal.jl")
 include("Mesh3DGmshOptimize.jl")
 include("Mesh3DNetgenOptimize.jl")
 include("Mesh3DMetricBox.jl")
-include("Mesh3DPrismaticFill.jl")
 include("AdaptMesh.jl")
 include("Mesh3DMetricAdapt.jl")
 

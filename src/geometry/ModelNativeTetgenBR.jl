@@ -236,7 +236,6 @@ end
     @inbounds m.nb[_nbi(t2)]=(t1.tet<<4)|BONDTBL[t2.ver+1,t1.ver+1]
     return nothing
 end
-@inline dissolve!(m,t)=(m.nb[_nbi(t)]=0)
 @inline function fsym(m,t)
     x=@inbounds m.nb[_nbi(t)]
     n=tdec(x)
@@ -289,7 +288,6 @@ end
     return nothing
 end
 @inline tssbond1!(m,t,s)=(m.tseg[_segi(t)]=senc(s))
-@inline tsdissolve!(m,t)=(m.tsub[_subi(t)]=0)
 @inline function _cleartetattachments!(m,slot)
     for i in 1:4;m.tsub[4*(slot-1)+i]=0;end
     for i in 1:6;m.tseg[6*(slot-1)+i]=0;end
@@ -402,13 +400,6 @@ function makepoint!(m,vtype)
     setpointtype!(m,p,vtype)
     return Int32(p)
 end
-function pointdealloc!(m,p)
-    setpointtype!(m,p,DEADVERTEX)
-    m.p2tet[p]=m.pdead
-    m.pdead=Int(p)
-    m.pitems-=1
-    return nothing
-end
 @inline setpoint2tet!(m,p,t::Tri)=(p==DUMMY || (m.p2tet[p]=tenc(t)))
 function point2tetorg(m,p)
     t=tdec(m.p2tet[p])
@@ -420,9 +411,6 @@ function point2tetorg(m,p)
     return Tri(s,0)
 end
 
-# ---------------------------------------------------------------------------
-# Predicates on point ids.
-@inline _xyz(m,p)=m.xyz[p]
 @inline orient3d(m,a,b,c,d)=Float64(orient3(m.xyz[a],m.xyz[b],m.xyz[c],m.xyz[d]))
 @inline function orient3d(m,a,b,c,d::NTuple{3,Float64})
     Float64(orient3(m.xyz[a],m.xyz[b],m.xyz[c],d))

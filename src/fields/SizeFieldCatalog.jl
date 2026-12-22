@@ -489,23 +489,6 @@ end
     return _metric_interval_dominates(a,b)
 end
 
-@inline function _metric_residual_sdd_guarded(a::Metric3,b::Metric3)
-    d1=a.m11-b.m11; d2=a.m22-b.m22; d3=a.m33-b.m33
-    u=a.m12-b.m12; v=a.m13-b.m13; w=a.m23-b.m23
-    all(isfinite,(d1,d2,d3,u,v,w)) || return false
-    factor=1+64sqrt(eps(Float64))
-    return _metric_sdd_row(d1,u,v,factor) && _metric_sdd_row(d2,u,w,factor) &&
-           _metric_sdd_row(d3,v,w,factor)
-end
-
-@inline function _metric_sdd_row(diagonal,x,y,factor)
-    diagonal>=0 || return false
-    off=abs(x)+abs(y)
-    isfinite(off) || return false
-    off==0 && return true
-    return diagonal>=factor*off
-end
-
 function _metric_generalized_min(a::Metric3,b::Metric3)
     l11,l21,l22,l31,l32,l33=_metric_cholesky_components(
         b.m11,b.m22,b.m33,b.m12,b.m13,b.m23)::NTuple{6,Float64}
