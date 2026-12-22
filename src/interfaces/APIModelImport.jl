@@ -139,6 +139,8 @@ function _model_import_views(slot,caller;sections=nothing)
     # No data section, no view: skip the per-cell tables (a vector per cell).
     isempty(sections===nothing ? mesh.data_sections : sections) && return views
     element_tags=reduce(vcat,mesh.entity_data.external_element_tags;init=UInt64[])
+    # The same for all steps of the mesh.
+    model_counts=Dict{String,Int}();interpolation=nothing
     cell_nodes=[copy(block.nodes[:,column]) for block in mesh.blocks for column in axes(block.nodes,2)]
     for section in (sections===nothing ? mesh.data_sections : sections)
         name=_model_import_view_name(section,caller);kind=section.name
@@ -170,11 +172,13 @@ function _model_import_views(slot,caller;sections=nothing)
         partition=length(section.header)>=4 ? Int(section.header[4]) : 0
         partitions=_native_view_partition_plan(previous===nothing ? Set{Int}() : previous.partitions,
             partition;reset=false)
-        extent=_native_model_view_extent(tags,_native_view_model_count(slot,kind);
+        extent=_native_model_view_extent(tags,
+            get!(()->_native_view_model_count(slot,kind),model_counts,kind);
             previous=previous===nothing ? UInt64(0) : previous.extent)
+        interpolation===nothing && (interpolation=_native_view_interpolation_types(view,slot))
         storage.contexts[context_key]=(model_slot=slot,
             time=isempty(section.reals) ? 0.0 : first(section.reals),counts=rows.counts,
-            extent=extent,partitions=partitions,interpolation_msh=_native_view_interpolation_types(slot))
+            extent=extent,partitions=partitions,interpolation_msh=interpolation)
         view.model_data=storage.data;view.model_contexts=storage.contexts
         view.model_step_ranges=storage.ranges;view.model_kind=kind
     end

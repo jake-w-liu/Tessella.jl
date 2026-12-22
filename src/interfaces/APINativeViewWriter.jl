@@ -445,98 +445,143 @@ function _native_view_cell_order(mesh)
     return sort!(refs;by=order,alg=Base.Sort.MergeSort)
 end
 
-function _native_view_text_cells(mesh;primary_only=true)
+# The cells of a writer mesh in that order: block, column, ordinal of the
+# owning entity and of the cell in it.
+function _native_view_text_order(mesh)
     refs=_native_view_cell_order(mesh);data=mesh.entity_data
-    owners=sort!(collect(keys(data.entities)))
-    ordinals=Dict(owner=>index-1 for (index,owner) in enumerate(owners))
-    per_owner=Dict{Tuple{Int,Int32},Int}();cells=NamedTuple[]
-    for ref in refs
-        block=mesh.blocks[ref.block];column=ref.cell;spec=msh_spec(block.msh)
-        owner=(Elements.msh_dimension(block.msh),data.block_entities[ref.block][column])
-        haskey(ordinals,owner) || throw(ArgumentError("model view writer: cell owner is absent"))
-        ordinal=get(per_owner,owner,0);per_owner[owner]=ordinal+1
-        primary=Elements._msh_primary_nodes(spec.family)
-        nodes=copy(@view block.nodes[1:(primary_only ? primary : size(block.nodes,1)),column])
-        push!(cells,(uid=data.external_element_tags[ref.block][column],family=spec.family,
-            msh=Int(block.msh),owner,physical=block.tags[column],
-            nodes,node_uids=data.external_node_tags[nodes],entity=ordinals[owner],element=ordinal))
+    ordinals=Dict{Tuple{Int,Int32},Int32}(owner=>index-1 for (index,owner) in
+        enumerate(sort!(collect(keys(data.entities)))))
+    order=Vector{NTuple{4,Int32}}(undef,length(refs));previous=(-1,Int32(0));count=0
+    for (i,ref) in enumerate(refs)
+        owner=(Int(Elements.msh_dimension(mesh.blocks[ref.block].msh)),
+               data.block_entities[ref.block][ref.cell])
+        owner==previous || haskey(ordinals,owner) ||
+            throw(ArgumentError("model view writer: cell owner is absent"))
+        count=owner==previous ? count+1 : 0;previous=owner
+        order[i]=(ref.block,ref.cell,ordinals[owner],count)
     end
-    return cells
+    return order
 end
 
-function _native_view_text_values(table,cell)
-    components=table.components
-    if table.kind=="NodeData"
-        all(uid->haskey(table.rows,uid),cell.node_uids) || return nothing
-        return [copy(@view table.rows[uid][1:components]) for uid in cell.node_uids]
+function _native_view_text_cells(mesh)
+    data=mesh.entity_data
+    return map(_native_view_text_order(mesh)) do (bi,column,entity,element)
+        block=mesh.blocks[bi];nodes=block.nodes[:,column]
+        (uid=data.external_element_tags[bi][column],family=msh_spec(block.msh).family,
+            msh=Int(block.msh),
+            owner=(Elements.msh_dimension(block.msh),data.block_entities[bi][column]),
+            physical=block.tags[column],nodes,node_uids=data.external_node_tags[nodes],
+            entity=Int(entity),element=Int(element))
     end
-    haskey(table.rows,cell.uid) || return nothing
-    values=table.rows[cell.uid]
-    if table.kind=="ElementData"
-        return [copy(@view values[1:components]) for _ in cell.nodes]
-    end
-    length(values)>=length(cell.nodes)*components || return nothing
-    return [copy(@view values[components*(i-1)+1:components*i]) for i in eachindex(cell.nodes)]
 end
 
+# The values of one step of a view for the cells of `mesh`: the rows of the
+# mesh nodes (nodal data) or of the cells of each block, zero without data, and
+# the place before the first value of each row.
+function _native_view_text_step(view,key,mesh,slot;name)
+    section=_native_view_writer_section(view,key;scheme=false,name)
+    Elements._msh_uid_validate(section)
+    counts=view.model_contexts[key].counts;offsets=Vector{Int}(undef,length(counts));last=0
+    for (row,count) in enumerate(counts);offsets[row]=last;last+=Int(count);end
+    rows=Dict{UInt64,Int}(uid=>row for (row,uid) in enumerate(section.tags))
+    find(uids)=Int[get(rows,uid,0) for uid in uids]
+    data=mesh.entity_data;nodal=key[2]=="NodeData"
+    return (;step=key[1],time=Float64(section.reals[1]),components=Int(section.header[2]),
+        nodal,nodewise=key[2]=="ElementNodeData",values=section.values,counts,offsets,
+        node_rows=nodal ? find(data.external_node_tags) : Int[],
+        cell_rows=nodal ? Vector{Int}[] : map(find,data.external_element_tags),mesh,slot)
+end
+
+# Place before the first value at node `slot` of the `primary` nodes of a cell,
+# or -1 if the step has none there.
+function _native_view_text_place(step,block,column,node,slot,primary)
+    row=step.nodal ? step.node_rows[node] : step.cell_rows[block][column]
+    row==0 && return -1
+    step.nodewise || return step.offsets[row]
+    return step.counts[row]>=primary*step.components ? step.offsets[row]+(slot-1)*step.components : -1
+end
+
+function _native_view_text_values!(io,step,place,separator,first_value)
+    for component in 1:step.components
+        first_value || Base.write(io,separator)
+        _gw_number(io,step.values[place+component]);first_value=false
+    end
+    return first_value
+end
+
+const _NATIVE_VIEW_POS_SHAPES=(pnt='P',lin='L',tri='T',qua='Q',tet='S',hex='H',pri='I',pyr='Y')
+
+# One record of each cell that has values in every step.
+function _native_view_pos_records!(io,mesh,order,steps)
+    components=first(steps).components
+    head=components==3 ? 'V' : components==9 ? 'T' : 'S'
+    for (bi,column,_,_) in order
+        block=mesh.blocks[bi];family=msh_spec(block.msh).family
+        primary=Elements._msh_primary_nodes(family)
+        place(step,slot)=_native_view_text_place(step,bi,column,block.nodes[slot,column],slot,primary)
+        all(step->all(slot->place(step,slot)>=0,1:primary),steps) || continue
+        haskey(_NATIVE_VIEW_POS_SHAPES,family) || throw(ArgumentError(
+            "model view writer: unknown POS cell family"))
+        print(io,head,_NATIVE_VIEW_POS_SHAPES[family],'(')
+        for slot in 1:primary,axis in 1:3
+            slot==1 && axis==1 || Base.write(io,UInt8(','))
+            _gw_number(io,mesh.coords[axis,block.nodes[slot,column]])
+        end
+        print(io,"){");first_value=true
+        for step in steps,slot in 1:primary
+            first_value=_native_view_text_values!(io,step,place(step,slot),UInt8(','),first_value)
+        end
+        print(io,"};\n")
+    end
+    return nothing
+end
+
+# One line for each cell with values: step, time, entity, element, point and
+# values of each of its nodes.
+function _native_view_text_records!(io,order,step)
+    mesh=step.mesh;blank=UInt8(' ')
+    for (bi,column,entity,element) in order
+        block=mesh.blocks[bi];primary=Elements._msh_primary_nodes(msh_spec(block.msh).family)
+        place(slot)=_native_view_text_place(step,bi,column,block.nodes[slot,column],slot,primary)
+        all(slot->place(slot)>=0,1:primary) || continue
+        for slot in 1:primary
+            _gw_int(io,step.step);Base.write(io,blank);_gw_number(io,step.time);Base.write(io,blank)
+            _gw_int(io,entity);Base.write(io,blank);_gw_int(io,element);Base.write(io,blank)
+            for axis in 1:3
+                _gw_number(io,mesh.coords[axis,block.nodes[slot,column]]);Base.write(io,blank)
+            end
+            _native_view_text_values!(io,step,place(slot),blank,true);Base.write(io,blank)
+        end
+        println(io)
+    end
+    return nothing
+end
 
 function _native_view_writer_text_payload(view,plans;extension::AbstractString,
         name=view.name)
     extension in (".pos",".txt",".csv",".vtk") || throw(ArgumentError(
         "model view writer: this text format is not implemented"))
     meshes=IdDict{Any,Any}(plan.group.slot=>plan.mesh for plan in plans)
-    tables=NamedTuple[]
-    for key in sort!(collect(keys(view.model_contexts)))
-        context=view.model_contexts[key]
-        mesh=get(meshes,context.model_slot,nothing)
+    steps=map(sort!(collect(keys(view.model_contexts)))) do key
+        slot=view.model_contexts[key].model_slot;mesh=get(meshes,slot,nothing)
         mesh===nothing && throw(ArgumentError("model view writer: owned model is absent"))
-        push!(tables,merge(_native_view_text_table(view,key;name),
-            (mesh=mesh,cells=_native_view_text_cells(mesh),slot=context.model_slot)))
+        _native_view_text_step(view,key,mesh,slot;name)
     end
-    io=IOBuffer()
+    orders=IdDict{Any,Vector{NTuple{4,Int32}}}(plan.mesh=>_native_view_text_order(plan.mesh)
+        for plan in plans)
+    io=_GwIO()
     if extension==".pos"
-        if !isempty(tables) && any(table->table.slot!==first(tables).slot,tables)
+        if !isempty(steps) && any(step->step.slot!==first(steps).slot,steps)
             return (bytes=UInt8[],error="Cannot export multi-mesh datasets in .pos format")
         end
         println(io,"View \"",name,"\" {")
-        if !isempty(tables)
-            mesh=first(tables).mesh
-            for cell in first(tables).cells
-                values=[_native_view_text_values(table,cell) for table in tables]
-                any(isnothing,values) && continue
-                family=cell.family
-                shape=family===:pnt ? 'P' : family===:lin ? 'L' : family===:tri ? 'T' :
-                    family===:qua ? 'Q' : family===:tet ? 'S' : family===:hex ? 'H' :
-                    family===:pri ? 'I' : family===:pyr ? 'Y' : nothing
-                shape===nothing && throw(ArgumentError("model view writer: unknown POS cell family"))
-                components=first(tables).components
-                print(io,components==3 ? 'V' : components==9 ? 'T' : 'S',shape,'(')
-                for (i,node) in enumerate(cell.nodes),axis in 1:3
-                    (i!=1 || axis!=1) && print(io,',')
-                    @printf(io,"%.16g",mesh.coords[axis,node])
-                end
-                print(io,"){");first_value=true
-                for step_values in values,row_values in step_values,value in row_values
-                    first_value || print(io,',')
-                    @printf(io,"%.16g",value);first_value=false
-                end
-                println(io,"};")
-            end
-        end
+        isempty(steps) || (mesh=first(steps).mesh;
+            _native_view_pos_records!(io,mesh,orders[mesh],steps))
         println(io,"};")
     else
-        for table in tables,cell in table.cells
-            values=_native_view_text_values(table,cell);values===nothing && continue
-            for (node,row_values) in zip(cell.nodes,values)
-                print(io,table.step,' ');@printf(io,"%.16g ",table.time)
-                print(io,cell.entity,' ',cell.element,' ')
-                for axis in 1:3;@printf(io,"%.16g ",table.mesh.coords[axis,node]);end
-                for value in row_values;@printf(io,"%.16g ",value);end
-            end
-            println(io)
-        end
+        for step in steps;_native_view_text_records!(io,orders[step.mesh],step);end
     end
-    return (bytes=take!(io),error=nothing)
+    return (bytes=take!(io.io),error=nothing)
 end
 
 function _native_view_writer_text_payload(view,group,mesh;extension::AbstractString,
@@ -628,7 +673,7 @@ _native_list_view_times(view)=Float64[_view_time_at(view,step) for step in 0:_vi
 # same fields with commas. A row is one element/time pair, with the step, time,
 # list entity (0), element ordinal, XYZ and components repeated per corner.
 function _native_list_view_text_payload(elements,times,separator::Char)
-    io=IOBuffer()
+    io=_GwIO()
     for step in eachindex(times),(ordinal,element) in enumerate(elements)
         first_value=true
         # Rows pair each node coordinate with its node value; value-only
@@ -636,26 +681,26 @@ function _native_list_view_text_payload(elements,times,separator::Char)
         for node in 1:min(size(element.coords,2),size(element.values,2))
             for value in (step-1,times[step],0,ordinal-1)
                 first_value || print(io,separator)
-                @printf(io,"%.17g",value);first_value=false
+                _gw_number(io,value,17);first_value=false
             end
             for axis in 1:3
-                print(io,separator);@printf(io,"%.17g",element.coords[axis,node])
+                print(io,separator);_gw_number(io,element.coords[axis,node],17)
             end
             for component in axes(element.values,1)
-                print(io,separator);@printf(io,"%.17g",element.values[component,node,step])
+                print(io,separator);_gw_number(io,element.values[component,node,step],17)
             end
         end
         separator==' ' && print(io,' ')
         println(io)
     end
-    return take!(io)
+    return take!(io.io)
 end
 
 function _native_list_view_vtk_values(io,elements,step)
     for element in elements,node in axes(element.values,2)
         for component in axes(element.values,1)
             component==1 || print(io,' ')
-            @printf(io,"%.17g",element.values[component,node,step])
+            _gw_number(io,element.values[component,node,step],17)
         end
         println(io)
     end
@@ -673,13 +718,13 @@ function _native_list_view_vtk_payload(elements,times,caller)
         "tetrahedron, hexahedron, prism and pyramid cells"))
     points=foldl((count,element)->Base.checked_add(count,size(element.coords,2)),elements;init=0)
     cell_size=Base.checked_add(points,length(elements))
-    io=IOBuffer()
+    io=_GwIO()
     println(io,"# vtk DataFile Version 2.0\nTessella list view\nASCII\nDATASET UNSTRUCTURED_GRID")
     println(io,"POINTS ",points," double")
     # A list element owns its corner values. Coincident coordinates cannot
     # identify shared points: adjacent elements may carry discontinuous data.
     for element in elements,node in axes(element.coords,2)
-        @printf(io,"%.17g %.17g %.17g\n",element.coords[1,node],element.coords[2,node],element.coords[3,node])
+        for axis in 1:3;_gw_number(io,element.coords[axis,node],17);print(io,axis==3 ? '\n' : ' ');end
     end
     println(io,"CELLS ",length(elements),' ',cell_size)
     offset=0
@@ -692,7 +737,7 @@ function _native_list_view_vtk_payload(elements,times,caller)
     for element in elements;println(io,getproperty(cell_types,element.kind));end
     println(io,"FIELD FieldData 1\nTIME 1 ",length(times)," double")
     for (step,time) in enumerate(times)
-        step==1 || print(io,' ');@printf(io,"%.17g",time)
+        step==1 || print(io,' ');_gw_number(io,time,17)
     end
     println(io)
     println(io,"POINT_DATA ",points)
@@ -714,7 +759,7 @@ function _native_list_view_vtk_payload(elements,times,caller)
             _native_list_view_vtk_values(io,elements,step)
         end
     end
-    return take!(io)
+    return take!(io.io)
 end
 
 # Record family → MSH catalog family for list-view mesh export.
@@ -1007,10 +1052,10 @@ function _native_view_interpolation_history(contexts)
     return history
 end
 
-function _native_view_interpolation_types(slot)
+function _native_view_interpolation_types(view,slot)
     slot===nothing && throw(ArgumentError("model view: interpolation birth has no current model"))
-    mesh=_native_view_writer_mesh(slot,"model view interpolation birth")
-    return Tuple(Int(block.msh) for block in mesh.blocks if !isempty(block.nodes))
+    context=_plugin_view_mesh_context(view,slot,"model view interpolation birth")
+    return _plugin_mesh_msh_types(context.mesh)
 end
 
 # Rational pyramid space: u^i v^j w^k/(1-w)^min(i,j),

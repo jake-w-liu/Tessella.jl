@@ -3,7 +3,7 @@
 # existing visualization contract. All payloads are assembled before opening.
 function _native_model_view_export_plan(view,plan,caller;vtk=false)
     mesh=plan.mesh;data=mesh.entity_data
-    cells=_native_view_text_cells(mesh;primary_only=false)
+    cells=_native_view_text_cells(mesh)
     nodes=Dict(uid=>row for (row,uid) in enumerate(data.external_node_tags))
     cell_rows=Dict(cell.uid=>cell for cell in cells)
     tables=[_native_view_text_table(view,key) for key in plan.group.keys]

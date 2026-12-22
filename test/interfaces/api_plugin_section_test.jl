@@ -361,4 +361,36 @@ end
     end
 end
 
+@testset "Plugins read the current mesh of a model view" begin
+    gmsh=Tessella.gmsh;gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal",0)
+        gmsh.model.add("box");gmsh.model.occ.addBox(0,0,0,1,1,1);gmsh.model.occ.synchronize()
+        mesh=gmsh.model.mesh;mesh.setSize(gmsh.model.getEntities(0),.125);mesh.generate(3)
+        nodes,points,_=mesh.getNodes();count=length(mesh.getElements(3)[2][1])
+        view=gmsh.view.add("x")
+        gmsh.view.addHomogeneousModelData(view,0,"box","NodeData",nodes,points[1:3:end],0,1)
+        function run(name;options...)
+            for (key,value) in pairs((;View=0,options...));gmsh.plugin.setNumber(name,String(key),value);end
+            gmsh.plugin.run(name);result=last(gmsh.view.getTags())
+            data=gmsh.view.getListData(result)[3];gmsh.view.remove(result)
+            return data
+        end
+        integral()=run("Integrate";Dimension=3)[1][end]
+        cut()=run("CutPlane";A=1,B=0,C=0,D=-.31)
+        @test integral()≈.5
+        # Each run directly follows the change of the mesh.
+        mesh.affineTransform([2.,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);@test integral()≈1
+        mesh.affineTransform([1.,0,0,0, 0,3,0,0, 0,0,1,0, 0,0,0,1]);@test integral()≈3
+        inner,places,_=mesh.getNodes(3,1);near=argmin(abs.(places[1:3:end].-.31))
+        place=places[3near-2:3near];before=cut()
+        mesh.setNode(inner[near],place.+[.01,0,0],Float64[]);@test cut()!=before
+        mesh.setNode(inner[near],place,Float64[]);@test cut()==before
+        # The elements of a view share their arrays.
+        @test count>2000 && (@allocated cut())<3000count
+    finally
+        gmsh.finalize()
+    end
+end
+
 end # module PluginSectionChecks

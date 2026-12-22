@@ -259,6 +259,9 @@ function _gw_g(o::_GwIO,x::Float64,p::Int=16,width::Int=0;upper::Bool=false)
 end
 _gw_g16(o::_GwIO,x::Float64)=_gw_g(o,x)
 
+# `%.<p>g` of any number; `NaN` and `Inf` as Julia prints them.
+_gw_number(o::_GwIO,x,p::Int=16)=(y=Float64(x);isfinite(y) ? _gw_g(o,y,p) : print(o,y))
+
 # C's printf("%<width>.<p>E", x) with `exponent` as the exponent character.
 function _gw_e(o::_GwIO,x::Float64,p::Int,width::Int=0;exponent::Char='E')
     stop=Base.Ryu.writeexp(o.text,1,x,p,false,false,false,UInt8(exponent))-1

@@ -79,16 +79,18 @@ mutable struct _ViewProbeIndex
 end
 
 # What the probes of one view keep: the index probed last, the counters when
-# its source was compared, and the rows of its steps by tag.
+# its source was compared, and the rows of its steps by tag. Plugins keep the
+# mesh they used last.
 mutable struct _ViewProbeCache
     index::Union{Nothing,_ViewProbeIndex}
     accesses::NTuple{2,Int}
     tables::Dict{Int,NamedTuple}
+    mesh::Union{Nothing,_PluginMeshContext}
 end
 
 function _view_probe_cache(view)
     view.probe_cache isa _ViewProbeCache || (view.probe_cache=
-        _ViewProbeCache(nothing,(-1,-1),Dict{Int,NamedTuple}()))
+        _ViewProbeCache(nothing,(-1,-1),Dict{Int,NamedTuple}(),nothing))
     return view.probe_cache::_ViewProbeCache
 end
 
@@ -259,8 +261,8 @@ function _view_probe_list_index(view,source,caller)
     return _view_probe_build(source,nothing,Elements._MixedCellRef[],blocks,kinds)
 end
 
-function _view_probe_model_index(slot,source,caller)
-    mesh=_native_view_writer_mesh(slot,caller)
+function _view_probe_model_index(view,slot,source,caller)
+    mesh=_plugin_view_mesh_context(view,slot,caller).mesh
     shapes=map(mesh.blocks) do block
         family=Elements.msh_family(block.msh);shape=get(_PLUGIN_FAMILY_KIND,family,nothing)
         shape===nothing && throw(ArgumentError(
@@ -297,7 +299,7 @@ function _view_probe_index(view,step,caller)
     source=_view_probe_model_source(slot)
     if !current(cache.index,source)
         shared=LAST_VIEW_PROBE_INDEX[].value
-        current(shared,source) || (shared=_view_probe_model_index(slot,source,caller);
+        current(shared,source) || (shared=_view_probe_model_index(view,slot,source,caller);
             LAST_VIEW_PROBE_INDEX[]=WeakRef(shared))
         cache.index=shared
     end
