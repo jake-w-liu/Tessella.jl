@@ -49,11 +49,32 @@ end
     loose = Mesh(hcat(CUBE.coords, [0.5, 0.5, 0.5]); tris=CUBE.tris)
     @test_throws ArgumentError tetrahedralize(loose)
     @test_throws ArgumentError tetrahedralize(loose; check=false)
-    # Faces that cross, and faces that overlap in their plane.
-    crossed = merged(box_surface(0.5, 2.5, 0.5, 2.5, 0.5, 2.5), box_surface(1.5, 3.5, 1.5, 3.5, 1.5, 3.5))
-    @test_throws ArgumentError tetrahedralize(crossed)
-    @test_throws ArgumentError recover_boundary(crossed)
-    @test_throws ArgumentError tetrahedralize(merged(box_surface(0, 2, 0, 2, 0, 2), box_surface(0, 1, 0, 1, 2, 4)))
+end
+
+@testset "surfaces that cross" begin
+    block = box_surface(0, 3, 0, 3, 0, 3)
+    for (name, other) in ("a corner inside" => box_surface(1, 4, 1, 4, 1, 4),
+            "a needle that starts before the block" => box_surface(-1, 5, 1.0, 1.1, 1.0, 1.1),
+            "a needle that starts after it" => box_surface(1.0, 1.1, 1.0, 1.1, -1, 5),
+            "a smaller face on a face" => box_surface(1, 2, 1, 2, 3, 4),
+            "two bars that lie across each other" => box_surface(-1, 4, 1, 2, 3, 4))
+        for f in (tetrahedralize, recover_boundary)
+            @test_throws r"improperly intersect" f(merged(block, other))
+        end
+    end
+end
+
+@testset "edges and faces brought into a mesh at size $size" for size in (2.0^-30, 1.0, 2.0^30)
+    m = mesh_box(0, size, 0, size, 0, size; hmax=0.6size)
+    a, b, c = size .* (0.21, 0.13, 0.32), size .* (0.83, 0.42, 0.57), size .* (0.37, 0.88, 0.71)
+    @test !mesh_covers_segment3(m, a, b)
+    @test !mesh_covers_triangle3(m, a, b, c)
+    with_edge = check(recover_segment3(m, a, b), size^3)
+    @test mesh_covers_segment3(with_edge, a, b)
+    @test !mesh_covers_segment3(with_edge, a, c)
+    with_face = check(recover_triangle3(m, a, b, c), size^3)
+    @test mesh_covers_triangle3(with_face, a, b, c)
+    @test all(ends -> mesh_covers_segment3(with_face, ends...), ((a, b), (b, c), (c, a)))
 end
 
 @testset "size $size: the same as at size 1" for size in (2.0^-100, 2.0^-30, 2.0^30, 2.0^300)
@@ -242,9 +263,9 @@ end
     # Inner points keep their distance from the faces, not from the corners.
     added(m, surface) = setdiff(Tuple.(eachcol(m.coords)), Tuple.(eachcol(surface.coords)))
     box = box_surface(0, 1.7, 0, 1.3, 0, 1.1)
-    points = added(fills(mesh_sized_conforming(box; hmax=0.7, inset=0.3, max_seeds=2), box), box)
-    @test !isempty(points)
-    @test all(p -> minimum(min.(p, (1.7, 1.3, 1.1) .- p)) >= 0.3, points)
+    points = added(fills(mesh_sized_conforming(box; hmax=0.7, inset=0.35, max_seeds=2), box), box)
+    @test length(points) == 4       # of the 24 inside
+    @test all(p -> minimum(min.(p, (1.7, 1.3, 1.1) .- p)) >= 0.35, points)
     for inset in (0.0, 0.5)
         @test added(fills(mesh_sized_conforming(CUBE; hmax=0.9, inset, max_seeds=2), CUBE), CUBE) == [(0.5, 0.5, 0.5)]
     end
@@ -288,7 +309,7 @@ end
         X, Y, Z, facets = _rb_dedup_surface(surface)
         regions = _rb_build_regions(X, Y, Z, facets)
         corner = collect(zip(X, Y, Z))
-        points = [corner; [(corner[i] .+ corner[mod1(i + 1, end)]) ./ 2 for i in eachindex(corner)];
+        points = [corner; [corner[i] .+ s .* (corner[mod1(i + 1, end)] .- corner[i]) for i in eachindex(corner) for s in (0.75, 0.5, 0.25)];
             [place((3next(), 2next(), 2next()) .- 0.5 .+ shift) for _ in 1:30]]
         x, y, z = (getindex.(points, k) for k in 1:3)
         pick(list) = list[1+floor(Int, next() * length(list))]
@@ -307,8 +328,8 @@ end
             end
         end
         # The points on a segment, in order.
-        @test all(1:60) do _
-            u, v = pick(rows), pick(rows)
+        several = 0
+        @test all([[(rows[i], rows[mod1(i + 1, length(corner))]) for i in eachindex(corner)]; [(pick(rows), pick(rows)) for _ in 1:40]]) do (u, v)
             u == v && return true
             d = R.(points[v]) .- R.(points[u])
             on = Tuple{R,Int32}[]
@@ -317,8 +338,10 @@ end
                 s = sum(e .* d) // sum(d .* d)
                 w != u && w != v && e == s .* d && 0 < s < 1 && push!(on, (s, w))
             end
+            several += length(on) > 1
             _rb_onseg(x, y, z, u, v, length(points)) == last.(sort!(on; by=first))
         end
+        @test several > 0
     end
 end
 

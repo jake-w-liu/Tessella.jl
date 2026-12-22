@@ -45,9 +45,9 @@ end
     # The volume is that of the prism inside. Near the axis of a small cylinder
     # tetrahedra were once dropped for their size.
     for (axis, radius, height, hmax) in (((0, 0, 1), 2.0, 4.0, 2.0), ((0, 0, 1), 2.0, 4.0, 0.6), ((1, 1, 1), 1.5, 3.0, 1.0),
-            ((0, 0, 1), 5e-4, 9e-5, 5.2e-5))
+            ((0, 0, 1), 5e-7, 9e-8, 5.2e-8))
         n = max(3, ceil(Int, 2π * radius / (hmax / sqrt(3))))
-        m = check(mesh_cylinder((1.0, 2.0, 3.0), Float64.(axis), radius, height; hmax),
+        m = check(mesh_cylinder(radius .* (1.0, 2.0, 3.0), Float64.(axis), radius, height; hmax),
             n / 2 * radius^2 * sin(2π / n) * height; edge=hmax)
         @test boundary_euler(m) == 2
     end
