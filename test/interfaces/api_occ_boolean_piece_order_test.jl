@@ -17,7 +17,7 @@ end
 # list follows the lowest operand's pieces, and each operand's image lists
 # its own pieces in the same way. Values are Gmsh 4.15.2's. (A box with two
 # spheres over its corners, out 2..6 and images [[2,3,4],[5,2],[4,6]] as in
-# Gmsh, is checked outside the suite for time; geo_occ_boolean_piece_bounds
+# Gmsh, is checked outside the suite for time; api_occ_boolean_solids
 # covers the box∩sphere-first order.)
 @testset "OCC fragment piece and image order" begin
     session() do occ
