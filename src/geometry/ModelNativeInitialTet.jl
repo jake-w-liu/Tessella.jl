@@ -562,15 +562,12 @@ end
 const _MODEL_NATIVE_TETGEN_BR=Ref(true)
 _model_native_tetgen_br_region(kernel,facets;kwargs...)=ModelNativeTetgenArena.BR.region(kernel,facets;kwargs...)
 
-# The pass on the kernel's own rows; `nothing` when the switch is off, when the
-# Region has extra interior points, or when an input needs flips or Steiner
-# points to be recovered. `cover` are the embedded segments and facets.
+# The pass on the kernel's own rows; `nothing` when the switch is off or when an
+# input needs Steiner points. `cover` are the embedded segments and facets.
 # Steiner points are appended after the surface rows in TetGen's point order.
 function _model_native_tetgen_br_fill(surface,order,kernel,caller;cover=nothing,
-                                      interior_points=nothing,tetgen_flip=nothing,
-                                      tetgen_surface=nothing)
+                                      tetgen_flip=nothing,tetgen_surface=nothing)
     _MODEL_NATIVE_TETGEN_BR[] || return nothing
-    interior_points===nothing || isempty(interior_points) || return nothing
     inverse=Vector{Int32}(undef,length(order))
     for (native,row) in enumerate(order);inverse[row]=Int32(native);end
     flip=tetgen_flip!==nothing && length(tetgen_flip)==size(surface.tris,2)

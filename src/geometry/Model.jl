@@ -53,9 +53,9 @@ using ..Mesh3D:
                 _mesh_covering_faces3, _certify_surface_fill, _fill_boundary_is_surface,
                 _sorted_tet_faces, _tet_face_count, _single_tet_faces,
                 _sorted_face3,
-                _on_segment3, _pt3, _segment_chain3,
+                _on_segment3, _pt3, _segment_chain3, _rounding_tolerance,
                 delaunay3d, to_mesh3, _classify_by_centroid, _rb_drop_flats,
-                _finish_interior, _recover_boundary_exact, recover_boundary,
+                _recover_boundary_exact, recover_boundary,
                 _plc_self_intersection3
 using ..BoundaryRecovery: recover_boundary_flips
 using ..Periodic: periodic_identify_affine
@@ -4921,9 +4921,6 @@ function _embedded_line_curve_nodes(
     end
     return entries
 end
-
-# How far rounding can move a coordinate that a few operations produced.
-_rounding_tolerance(mesh)=128eps(Float64)*maximum(abs,mesh.coords;init=0.0)
 
 function _model_projection_embedded_point_node(
     m::GeoModel,mesh,point::Int,caller::AbstractString;atol::Float64=0.0)
@@ -11318,12 +11315,9 @@ function _model_certify_explicit_volume_semantics(
     return nothing
 end
 
-function _model_explicit_volume_fill(
-    surface::Mesh,volume::Int,caller::AbstractString;
-    interior_points=nothing)
+function _model_explicit_volume_fill(surface::Mesh,volume::Int,caller::AbstractString)
     try
-        return interior_points===nothing ? tetrahedralize(surface) :
-               tetrahedralize(surface;interior_points=interior_points)
+        return tetrahedralize(surface)
     catch err
         err isa InterruptException && rethrow()
         (err isa ArgumentError || err isa ErrorException) || rethrow()
@@ -11968,20 +11962,39 @@ end
 
 # The embedded entities of a Volume that has no session mesh: the input vertices, the
 # entities on their rows, the Curve of each segment and the Surface of each facet.
+# Two evaluations of one model point can differ by rounding; they are one vertex.
 function _model_direct_embedded_input(m,surface::Mesh,points,curves,sheets,caller)
     coordinates=NTuple{3,Float64}[_model_mesh_coordinate(surface,i) for i in 1:nnodes(surface)]
     rows=Dict(p.+0.0=>Int32(i) for (i,p) in enumerate(coordinates))
-    row(p)=get!(()->(push!(coordinates,p);Int32(length(coordinates))),rows,p.+0.0)
-    for p in points;row(p);end
+    function row(p)
+        found=get(rows,p.+0.0,Int32(0))
+        found==0 || return found
+        tolerance=_rounding_tolerance(coordinates)
+        near=findfirst(q->all(abs.(q.-p).<=tolerance),coordinates)
+        near===nothing || return Int32(near)
+        push!(coordinates,p)
+        return rows[p.+0.0]=Int32(length(coordinates))
+    end
+    # The sheets come first: their triangles must keep their own vertices.
     facets=NTuple{3,Int32}[];facet_owner=Int[]
     for (sheet,a,b,c) in sheets
         push!(facets,(row(a),row(b),row(c)));push!(facet_owner,sheet)
     end
+    for p in points;row(p);end
+    # The mesh of a sheet has the curves of the sheet as edges already.
+    in_sheets=Set{Int}()
+    for sheet in unique(facet_owner)
+        union!(in_sheets,_model_projection_surface_curves(m,sheet))
+        union!(in_sheets,(tag for (d,tag) in get(m.embeds,(2,sheet),NTuple{2,Int}[]) if d==1))
+    end
+    sides=Set(minmax(f[i],f[mod1(i+1,3)]) for f in facets for i in 1:3)
     segments=NTuple{2,Int32}[];segment_owner=Int[]
     for curve in curves
         chain=row.(_volume_embedded_curve_chain(m,curve,caller))
         for i in 1:length(chain)-1
-            push!(segments,(chain[i],chain[i+1]));push!(segment_owner,curve)
+            link=(chain[i],chain[i+1])
+            curve in in_sheets && !(minmax(link...) in sides) && continue
+            push!(segments,link);push!(segment_owner,curve)
         end
     end
     length(coordinates)<typemax(Int32) || throw(ArgumentError(

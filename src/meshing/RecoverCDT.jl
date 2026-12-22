@@ -1258,8 +1258,8 @@ function _inner_constraints!(pts,surface::Mesh,surface_facets,points,segments,fa
         return get!(()->(push!(pts,q);length(pts)),row,q)
     end
     needed=Set{Int}(id(p) for p in points)
-    triangles=unique(sort(collect(id.(f))) for f in facets)
-    ends=unique(ekey(id(a),id(b)) for (a,b) in segments)
+    triangles=unique!(Vector{Int}[sort!(collect(Int,id.(f))) for f in facets])
+    ends=unique!(NTuple{2,Int}[ekey(id(a),id(b)) for (a,b) in segments])
     for t in triangles;union!(needed,t);end
     for e in ends;union!(needed,e);end
     known=Set(Tuple(sort(collect(f))) for f in surface_facets)

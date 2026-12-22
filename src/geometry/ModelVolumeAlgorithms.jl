@@ -499,7 +499,6 @@ function _model_embedded_volume_fill(surface::Mesh,input::Mesh,embedded::_Volume
 end
 
 function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
-                                           interior_points=nothing,
                                            node_order=nothing,initial_surface=surface,options=nothing,births=nothing,
                                            tetgen_flip=nothing,validated=nothing,
                                            tetgen_surface=nothing,group_fill=nothing)
@@ -511,7 +510,6 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
         validated===nothing || (validated[]=true)
         return mesh
     end
-    extra=interior_points===nothing ? NTuple{3,Float64}[] : interior_points
     failures=String[]
     function certify(mesh)
         # Actual constructor facets must be the boundary cell for cell. That
@@ -535,7 +533,7 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
         recovered===nothing && (push!(failures,reason);return nothing)
         valid,why=certify(recovered)
         valid || (push!(failures,why);return nothing)
-        return certified(_finish_interior(recovered,extra))
+        return certified(recovered)
     end
     # The Region's cells of its connected group's single TetGen/BR pass
     # (`_model_native_group_fill`); the Region's own pass is the fallback.
@@ -552,7 +550,7 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
         mesh=_model_native_initial_delaunay_fill(initial_surface,node_order,options,caller;
             births,kernel_output=native_kernel,build_mesh=!_MODEL_NATIVE_TETGEN_BR[])
         br=_model_native_tetgen_br_fill(initial_surface,node_order,native_kernel[],caller;
-            interior_points,tetgen_flip,tetgen_surface)
+            tetgen_flip,tetgen_surface)
         if br!==nothing
             valid,reason=certify(br)
             if valid
@@ -582,20 +580,16 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
                     "$caller: native initial quality fill broke its PLC: $reason"))
                 mesh=quality
             end
-            finished=_finish_interior(mesh,extra)
-            finished.tets==mesh.tets && finished.coords==mesh.coords &&
-                _model_native_volume_cell_births!(births,finished)
-            return certified(finished)
+            _model_native_volume_cell_births!(births,mesh)
+            return certified(mesh)
         end
         push!(failures,reason)
         try
             recovered=_model_native_recovered_volume_fill(initial_surface,node_order,native_kernel[],caller)
             valid,reason=certify(recovered)
             if valid
-                finished=_finish_interior(recovered,extra)
-                finished.tets==recovered.tets && finished.coords==recovered.coords &&
-                    _model_native_volume_cell_births!(births,finished)
-                return certified(finished)
+                _model_native_volume_cell_births!(births,recovered)
+                return certified(recovered)
             end
             push!(failures,reason)
         catch error
@@ -616,7 +610,7 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
             keep=drop_flat ? _rb_drop_flats(T,selected) : selected
             mesh=to_mesh3(T;keep,preserve_input_rows=node_order!==nothing)
             valid,reason=certify(mesh)
-            valid && return certified(_finish_interior(mesh,extra))
+            valid && return certified(mesh)
             push!(failures,reason)
         end
     catch error
@@ -631,7 +625,7 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
         # near-cospherical boundaries the float kernel certifies quickly.
         mesh=recover_boundary(surface;max_seeds=8,steiner=true)
         valid,reason=certify(mesh)
-        valid && return certified(_finish_interior(mesh,extra))
+        valid && return certified(mesh)
         push!(failures,reason)
     catch error
         error isa InterruptException && rethrow()
@@ -656,7 +650,7 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
             # constructor` diagonal flips, and the exact backend never consumes
             # the constructor mesh. `tetrahedralize` already trusts this same
             # certificate; match it.
-            return _finish_interior(_recover_boundary_exact(surface),extra)
+            return _recover_boundary_exact(surface)
         catch error
             error isa InterruptException && rethrow()
             (error isa ArgumentError || error isa ErrorException) || rethrow()

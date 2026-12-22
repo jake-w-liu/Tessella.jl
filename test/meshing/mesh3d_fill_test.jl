@@ -2,6 +2,7 @@ module Mesh3DFillTest
 # Tetrahedra inside given surfaces: one body, several bodies with common faces,
 # recovery of the surface with and without new points, and interior sizes.
 include("mesh3d_common.jl")
+using Tessella.RecoverCDT: recover_constrained_cdt
 using Tessella.Mesh3D: _rb_dedup_surface, _rb_build_regions, _rb_side_float, _rb_edge_pierces,
     _rb_centroid_in_triangle_closed, _rb_onseg, _rb_point_tree, _rb_centroid_orient2
 
@@ -68,10 +69,11 @@ end
     a, b, c = size .* (0.21, 0.13, 0.32), size .* (0.83, 0.42, 0.57), size .* (0.37, 0.88, 0.71)
     @test !mesh_covers_segment3(m, a, b)
     @test !mesh_covers_triangle3(m, a, b, c)
-    with_edge = check(recover_segment3(m, a, b), size^3)
+    box = Mesh(CUBE.coords .* size; tris=CUBE.tris)
+    with_edge = check(recover_constrained_cdt(box; segments=[(a, b)]), size^3)
     @test mesh_covers_segment3(with_edge, a, b)
     @test !mesh_covers_segment3(with_edge, a, c)
-    with_face = check(recover_triangle3(m, a, b, c), size^3)
+    with_face = check(recover_constrained_cdt(box; facets=[(a, b, c)]), size^3)
     @test mesh_covers_triangle3(with_face, a, b, c)
     @test all(ends -> mesh_covers_segment3(with_face, ends...), ((a, b), (b, c), (c, a)))
 end
@@ -209,19 +211,35 @@ end
     @test all(((row, owner),) -> row > nnodes(TWISTED) && owner[1] in (1, 2), receipt.nodes)
 end
 
-@testset "a fill gets back the points of an embedded sheet" begin
-    base = Mesh(ONE_TET.coords; tets=reshape(Int32[1, 2, 3, 4], 4, 1), tet_tag=Int32[7])
-    faces = first(boundary_faces(base.tets))
-    source = Mesh(hcat(base.coords, [0.125, 0.125, 0.125]); tris=ONE_TET.tris)
-    constraints = (outer_faces=[(1, UInt64(i), f) for (i, f) in enumerate(faces)],
-        embedded_faces=[(2, UInt64(5), Int32.((1, 2, 5)))], edges=[(3, UInt64(6), Int32.((2, 5)))])
-    # Row 5 is missing in the first fill and another point in the second.
-    for fill in (base, first(insert_steiner3(base, (0.25, 0.25, 0.25))))
-        m = check(Tessella.Model._model_restore_embedded_rows(fill, ONE_TET, source, "test"), 1 / 6)
-        @test m.coords == hcat(source.coords, fill.coords[:, 5:end])
-        @test all(==(7), m.tet_tag)
-        @test Tessella.Model._model_certify_native_volume_constraints(m, constraints, 1, "test") === nothing
-        @test Tessella.Model._model_restore_embedded_rows(m, ONE_TET, source, "test") === m
+@testset "embedded entities by the exact recovery" begin
+    # Without the TetGen step, which would add no points: every entity must still be
+    # a chain of edges or a set of faces, and the write-back must certify them.
+    M = Tessella.Model
+    line = [(0.2, 0.3, 0.4), (0.7, 0.6, 0.5)]
+    sheet = [(0.2, 0.2, 0.7), (0.8, 0.2, 0.7), (0.5, 0.8, 0.9)]
+    input = Mesh(hcat(CUBE.coords, collect.(line)..., collect.(sheet)...); tris=CUBE.tris)
+    embedded = M._VolumeEmbedded(Int32.(9:13), [Int32.((9, 10))], [Int32.((11, 12, 13))])
+    old = M._MODEL_NATIVE_TETGEN_BR[]
+    options = M._model_default_mesh1d_options(M.GeoModel(), "test")
+    for native in (true, false)
+        M._MODEL_NATIVE_TETGEN_BR[] = native
+        m, cover = try
+            M._model_embedded_volume_fill(CUBE, input, embedded, collect(1:13), options, "test")
+        finally
+            M._MODEL_NATIVE_TETGEN_BR[] = old
+        end
+        check(m, 1.0)
+        @test m.coords[:, 1:13] == input.coords
+        native && @test nnodes(m) == 13 && length.(cover.segments) == length.(cover.facets) == [1]
+        @test M._model_fill_has_embedded(m, embedded.points, cover)
+        @test mesh_covers_segment3(m, line...) && mesh_covers_triangle3(m, sheet...)
+        constraints = (outer_faces=[(1, UInt64(i), Tuple(f)) for (i, f) in enumerate(eachcol(CUBE.tris))],
+            embedded_faces=[(2, UInt64(20), Int32.((11, 12, 13)))], edges=[(3, UInt64(21), Int32.((9, 10)))])
+        split, _ = M._model_native_volume_boundary_writeback!(nothing, 1, m, constraints,
+            (surface=input, native_node_tags=nothing), nothing, nothing, "test"; persist=false, cover)
+        @test M._model_certify_native_volume_constraints(m, split, 1, "test") === nothing
+        @test length(split.embedded_faces) == length(only(cover.facets))
+        @test length(split.edges) == length(only(cover.segments))
     end
 end
 
