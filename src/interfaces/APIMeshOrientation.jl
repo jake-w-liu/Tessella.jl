@@ -108,6 +108,38 @@ function _orientation_replacement(cached,class,overlay,changes,caller)
     return replacement,rebound,prepared
 end
 
+# The record of a meshed Surface mirrors its cached elements, and a later
+# generation compares the two: a turned element turns in both.
+function _orientation_mirrored_records!(model,cached,class,input,changes)
+    public=class===nothing ? nothing : class.public_tags
+    (public===nothing || isempty(changes)) && return nothing
+    count=last(_mesh_element_offsets(cached))
+    turned=Dict{UInt64,Vector{UInt64}}(public.element_tags[key]=>UInt64[input.node_tags[row] for row in nodes]
+                                       for (key,nodes) in changes if key<=count)
+    for (owner,record) in Model._discrete_mesh_records_model(model)
+        owner[1]==2 || continue
+        for (index,element) in enumerate(record.element_tags)
+            nodes=get(turned,UInt64(element),nothing)
+            nodes===nothing || (record.element_nodes[index]=nodes)
+        end
+    end
+    return nothing
+end
+
+# A later generation turns the retained cells of a Surface whose reverse flag
+# differs from the one they carry (`_orient_generated_cells!`). The plan has
+# already turned them, unless a face without STL made it skip the Region.
+function _orientation_applied_flags!(model,region,plan)
+    surfaces,_=Model._model_orientation_entities(model,[region])
+    all(tag->haskey(plan.stl,tag),surfaces) || return nothing
+    applied=model.meshing.applied_surface_reverse
+    for tag in surfaces
+        Model._model_orientation_surface_mode(model,tag)===:cad || continue
+        get(plan.reverse,(2,tag),false) ? push!(applied,tag) : delete!(applied,tag)
+    end
+    return nothing
+end
+
 function _orient_mesh_outward(tag)
     caller="API.mesh.set_outward_orientation"
     return lock(STATE_LOCK) do
@@ -128,6 +160,7 @@ function _orient_mesh_outward(tag)
             nodes=get(plan.cells,key,nothing)
             nodes===nothing || (record.element_nodes[index]=UInt64[inverse[row] for row in nodes])
         end
+        _orientation_mirrored_records!(staged,cached,class,input,plan.cells)
         replacement,rebound,prepared=_orientation_replacement(cached,class,overlay,
                                                                plan.cells,caller)
         mid_parameters=prepared===nothing ? nothing :
@@ -148,6 +181,7 @@ function _orient_mesh_outward(tag)
             end
         end
         Model._model_publish_mesh_orientation!(staged,plan)
+        cached===nothing || _orientation_applied_flags!(staged,region,plan)
         # Geometry evaluation, record resolution, cache construction and stored
         # parameter preparation all finish before the following assignments.
         index=_current_slot_index_locked()

@@ -59,6 +59,35 @@ end
     end
 end
 
+# '+': all triangles of the Surface point outward, '-': all point inward, '0': no
+# mesh. Surface 1 of the cube has an inward normal. Results of Gmsh 4.15.2.
+@testset "Turned Surfaces stay turned in later generations" begin
+    function sides()
+        tags,coords,_=_MBO.mesh.get_nodes()
+        points=Dict(tag=>coords[3i-2:3i].-.5 for (i,tag) in enumerate(tags))
+        return join(map(1:6) do surface
+            types,_,nodes=_MBO.mesh.get_elements(2,surface);isempty(types) && return '0'
+            triangles=Iterators.partition(only(nodes),only(types)==2 ? 3 : 6)
+            outward=[(a=points[t[1]];b=points[t[2]];c=points[t[3]];
+                a[1]*(b[2]c[3]-b[3]c[2])-a[2]*(b[1]c[3]-b[3]c[1])+a[3]*(b[1]c[2]-b[2]c[1])>0) for t in triangles]
+            all(outward) ? '+' : any(outward) ? '?' : '-'
+        end)
+    end
+    calls=Dict('2'=>()->_MBO.mesh.generate(2),'3'=>()->_MBO.mesh.generate(3),'o'=>()->_MBO.mesh.set_outward_orientation(1),
+        'q'=>()->_MBO.mesh.set_order(2),'r'=>()->_MBO.mesh.set_reverse(2,2,true),'v'=>()->_MBO.mesh.reverse([(2,3)]))
+    for (sequence,expected) in ("3o3"=>["-+++++","++++++","++++++"],"2o3"=>["-+++++","++++++","++++++"],
+            "3o23"=>["-+++++","++++++","++++++","++++++"],"o3"=>["000000","-+++++"],
+            "3qo3"=>["-+++++","-+++++","++++++","++++++"],"3or3"=>["-+++++","++++++","++++++","+-++++"],
+            "3ro3"=>["-+++++","-+++++","++++++","++++++"],"3ov3"=>["-+++++","++++++","++-+++","++++++"])
+        try
+            _mbo_cube(extra=false)
+            @test [(calls[call]();sides()) for call in sequence]==expected
+        finally
+            _MBO.finalize()
+        end
+    end
+end
+
 @testset "Edited native P2 support row preservation" begin
     try
         _mbo_cube(;extra=false)
