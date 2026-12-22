@@ -13,6 +13,7 @@ using ..MeshTypes: Mesh, node, nsegs, ntris, ntets, triangle_area, tet_volume
 
 export SimplexLocator, mesh_element_offsets, mesh_element_block
 export mesh_element_record, mesh_local_coordinates, locate_elements
+export BoxTree, any_box_hit
 
 const STRICT_REFERENCE_TOLERANCE=1.0e-6
 const RELAXED_REFERENCE_TOLERANCES=(1.0e-5,1.0e-4,1.0e-3,1.0e-2,
@@ -597,6 +598,65 @@ end
     return lower[1]<=p[1]<=upper[1] &&
            lower[2]<=p[2]<=upper[2] &&
            lower[3]<=p[3]<=upper[3]
+end
+
+"""
+    BoxTree(lower, upper)
+
+A balanced tree over the closed axis-parallel boxes `lower[i] … upper[i]`. It
+halves the number of boxes at each level, so long, graded and very small bodies
+cost the same as a cube.
+"""
+struct BoxTree
+    item_lower::Vector{NTuple{3,Float64}}
+    item_upper::Vector{NTuple{3,Float64}}
+    order::Vector{Int}
+    lower::Vector{NTuple{3,Float64}}
+    upper::Vector{NTuple{3,Float64}}
+    left::Vector{Int}
+    right::Vector{Int}
+    first::Vector{Int}
+    count::Vector{Int}
+
+    function BoxTree(item_lower::Vector{NTuple{3,Float64}},item_upper::Vector{NTuple{3,Float64}})
+        length(item_lower)==length(item_upper) || throw(DimensionMismatch(
+            "BoxTree: $(length(item_lower)) lower and $(length(item_upper)) upper corners"))
+        total=length(item_lower);order=collect(1:total)
+        lower=NTuple{3,Float64}[];upper=NTuple{3,Float64}[]
+        left=Int[];right=Int[];first=Int[];count=Int[]
+        if total>0
+            centers=map((lo,hi)->lo./2 .+hi./2,item_lower,item_upper)
+            _locator_build!(_LocatorBuilder(order,lower,upper,left,right,first,count,
+                                            item_lower,item_upper,centers),1,total)
+        end
+        return new(item_lower,item_upper,order,lower,upper,left,right,first,count)
+    end
+end
+
+@inline _boxes_touch(alo,ahi,blo,bhi)=
+    alo[1]<=bhi[1] && blo[1]<=ahi[1] && alo[2]<=bhi[2] && blo[2]<=ahi[2] &&
+    alo[3]<=bhi[3] && blo[3]<=ahi[3]
+
+"""
+    any_box_hit(hit, tree, lo, hi) -> Bool
+
+Whether `hit(i)` holds for a box `i` that touches the closed box `lo … hi`. Stops
+at the first one; a `hit` that always returns `false` visits them all.
+"""
+any_box_hit(hit::F,tree::BoxTree,lo::NTuple{3,Float64},hi::NTuple{3,Float64}) where F=
+    !isempty(tree.order) && _any_box_hit(hit,tree,1,lo,hi)
+
+function _any_box_hit(hit::F,tree::BoxTree,at::Int,lo::NTuple{3,Float64},
+                      hi::NTuple{3,Float64}) where F
+    _boxes_touch(tree.lower[at],tree.upper[at],lo,hi) || return false
+    count=tree.count[at]
+    count==0 && return _any_box_hit(hit,tree,tree.left[at],lo,hi) ||
+                       _any_box_hit(hit,tree,tree.right[at],lo,hi)
+    for position in tree.first[at]:tree.first[at]+count-1
+        item=tree.order[position]
+        _boxes_touch(tree.item_lower[item],tree.item_upper[item],lo,hi) && hit(item) && return true
+    end
+    return false
 end
 
 function _candidate_tags!(tags::Vector{Int},locator::SimplexLocator,

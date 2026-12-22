@@ -2,9 +2,8 @@ module Mesh3DFillTest
 # Tetrahedra inside given surfaces: one body, several bodies with common faces,
 # recovery of the surface with and without new points, and interior sizes.
 include("mesh3d_common.jl")
-using Tessella.Mesh3D: _rb_dedup_surface, _rb_build_regions, _rbside, _rb_side_float, _rb_edge_pierces,
-    _rb_edge_pierces_rational, _rb_point_in_region_closed, _rb_face_centroid_in_region_closed, _rb_onseg,
-    _rb_centroid_orient2
+using Tessella.Mesh3D: _rb_dedup_surface, _rb_build_regions, _rb_side_float, _rb_edge_pierces,
+    _rb_centroid_in_triangle_closed, _rb_onseg, _rb_point_tree, _rb_centroid_orient2
 
 const CUBE = box_surface(0, 1, 0, 1, 0, 1)
 const TUNNEL = box_tunnel_surface(0, 6, 0, 6, 0, 6, 2, 4, 2, 4)
@@ -298,6 +297,32 @@ end
     end
 end
 
+# The same decisions in rational numbers.
+rational(p) = Rational{BigInt}.(p)
+turn((a, b, c), drop) = ((i, j) = ((2, 3), (1, 3), (1, 2))[drop];
+    sign((b[i] - a[i]) * (c[j] - a[j]) - (b[j] - a[j]) * (c[i] - a[i])))
+function side(plane, p)
+    a, b, c = rational.((plane.a, plane.b, plane.c))
+    return Int(sign(sum((p .- a) .* cross(b .- a, c .- a))))
+end
+cross(u, v) = (u[2] * v[3] - u[3] * v[2], u[3] * v[1] - u[1] * v[3], u[1] * v[2] - u[2] * v[1])
+turns(triangle, y, drop) = [turn((triangle[k], triangle[mod1(k + 1, 3)], y), drop) for k in 1:3]
+in_triangle(triangle, y, drop) = !issubset((-1, 1), turns(triangle, y, drop))
+function pierces(region, corners, p, q)
+    sp, sq = side(region.plane, p), side(region.plane, q)
+    sp * sq == -1 || return false
+    a, b, c = rational.((region.plane.a, region.plane.b, region.plane.c))
+    n = cross(b .- a, c .- a)
+    y = p .+ (sum((a .- p) .* n) // sum((q .- p) .* n)) .* (q .- p)
+    return any(region.tris) do t
+        s = turns(rational.(getindex.(Ref(corners), t)), y, region.plane.drop)
+        allequal(s) && s[1] != 0 && return true
+        k = findfirst(iszero, s)
+        k !== nothing && count(iszero, s) == 1 && s[mod1(k + 1, 3)] == s[mod1(k + 2, 3)] &&
+            minmax(t[k], t[mod1(k + 1, 3)]) in region.int_edges
+    end
+end
+
 @testset "the exact decisions of the recovery at scale $scale" for scale in (1.0, 1e-150, 1e150)
     R = Rational{BigInt}
     next = uniform(0x9e3779b97f4a7c15)
@@ -315,20 +340,23 @@ end
         pick(list) = list[1+floor(Int, next() * length(list))]
         rows = Int32.(eachindex(points))
         for region in regions
-            @test all(p -> _rb_side_float(region.plane, p) == _rbside(region.plane, R.(p)), points)
+            @test all(p -> _rb_side_float(region.plane, p) == side(region.plane, rational(p)), points)
             @test all(1:100) do _
                 p, q = pick(rows), pick(rows)
-                p == q || _rb_edge_pierces(region, x, y, z, p, q) == _rb_edge_pierces_rational(region, x, y, z, p, q)
+                p == q || any(t -> _rb_edge_pierces(region, t, x, y, z, p, q), region.tris) ==
+                    pierces(region, points, rational(points[p]), rational(points[q]))
             end
             plane = filter(p -> _rb_side_float(region.plane, p) == 0, points)
             faces = [[Tuple(corner[v] for v in t) for t in region.tris]; [(pick(plane), pick(plane), pick(plane)) for _ in 1:40]]
             @test all(faces) do (a, b, c)
-                _rb_face_centroid_in_region_closed(region, X, Y, Z, a, b, c) ==
-                    _rb_point_in_region_closed(region, X, Y, Z, (R.(a) .+ R.(b) .+ R.(c)) .// 3)
+                all(region.tris) do t
+                    _rb_centroid_in_triangle_closed(region.plane, t, X, Y, Z, a, b, c) ==
+                        in_triangle(rational.(getindex.(Ref(corner), t)), (R.(a) .+ R.(b) .+ R.(c)) .// 3, region.plane.drop)
+                end
             end
         end
         # The points on a segment, in order.
-        several = 0
+        several = 0; tree = _rb_point_tree(x, y, z)
         @test all([[(rows[i], rows[mod1(i + 1, length(corner))]) for i in eachindex(corner)]; [(pick(rows), pick(rows)) for _ in 1:40]]) do (u, v)
             u == v && return true
             d = R.(points[v]) .- R.(points[u])
@@ -339,7 +367,7 @@ end
                 w != u && w != v && e == s .* d && 0 < s < 1 && push!(on, (s, w))
             end
             several += length(on) > 1
-            _rb_onseg(x, y, z, u, v, length(points)) == last.(sort!(on; by=first))
+            _rb_onseg(tree, x, y, z, u, v) == last.(sort!(on; by=first))
         end
         @test several > 0
     end
@@ -364,11 +392,9 @@ end
     region = first(_rb_build_regions(X, Y, Z, facets))
     x, y, z = [X; 0.5; 0.7], [Y; 0.5; 0.2], [Z; -0.5; 0.4]
     p, q = Int32(length(x) - 1), Int32(length(x))
-    side(plane, p) = @allocated _rb_side_float(plane, p)
-    pierces(args...) = @allocated _rb_edge_pierces(args...)
-    side(region.plane, (0.3, 0.4, 0.6)); pierces(region, x, y, z, p, q)
-    @test side(region.plane, (0.3, 0.4, 0.6)) == 0
-    @test pierces(region, x, y, z, p, q) == 0
+    bytes(f, args...) = (f(args...); @allocated f(args...))
+    @test bytes(_rb_side_float, region.plane, (0.3, 0.4, 0.6)) == 0
+    @test bytes(_rb_edge_pierces, region, region.tris[1], x, y, z, p, q) == 0
 end
 
 end

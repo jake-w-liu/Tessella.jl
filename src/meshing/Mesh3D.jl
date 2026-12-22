@@ -26,6 +26,7 @@ using ..MeshTypes: Mesh, tet_dihedral_extrema, validate, is_closed_manifold, bou
                    _tet_tables, _tet_tables_faces!, _sort_face_bucket!
 using ..Elements: MixedMesh, ElementBlock,
                   _VOLUME_CELL_EDGES, _VOLUME_CELL_FACES
+using ..MeshPointLocation: BoxTree, any_box_hit
 using ..Mesh2D: constrained_delaunay, to_mesh
 using ..ExactMesh3D: delaunay3d_exact
 using ..SizeField: AbstractSizeField, opaque_field, ConstantSize, metric_edge_length,
@@ -5939,7 +5940,7 @@ end
 function _certify_regions3(surfaces::AbstractVector{Mesh},m::Mesh,caller::AbstractString)
     combined=_combined_surface3(surfaces)
     Px,Py,Pz,facets=_rb_dedup_surface(combined)
-    regions=_rb_build_regions(Px,Py,Pz,facets)
+    regions=_rb_build_regions(Px,Py,Pz,facets);triangles=RBTriangles(regions,Px,Py,Pz)
     @inbounds for r in eachindex(surfaces)
         count_r=count(==(Int32(r)),m.tet_tag)
         count_r>0 || throw(ErrorException("$caller: effective region $r received no tetrahedra"))
@@ -5964,7 +5965,7 @@ function _certify_regions3(surfaces::AbstractVector{Mesh},m::Mesh,caller::Abstra
             end
         end
         _,mid=_rb_present_edges(part,coord2pid)
-        ok,bad=_rb_boundary_in_surface(mid,part,regions,Px2,Py2,Pz2)
+        ok,bad=_rb_boundary_in_surface(mid,part,regions,triangles,Px2,Py2,Pz2)
         ok || throw(ErrorException("$caller: effective region $r has boundary face $bad outside every input PLC"))
     end
     return nothing
@@ -6338,20 +6339,18 @@ end
 # ---- exact rational geometry helpers ----
 @inline _rbrat(x::Float64) = Rational{BigInt}(x)
 @inline _rbsub(a,b) = (a[1]-b[1], a[2]-b[2], a[3]-b[3])
-@inline _rbcross(a,b) = (a[2]*b[3]-a[3]*b[2], a[3]*b[1]-a[1]*b[3], a[1]*b[2]-a[2]*b[1])
 @inline _rbdot(a,b) = a[1]*b[1]+a[2]*b[2]+a[3]*b[3]
 @inline _rbekey(a,b) = a<=b ? (Int32(a),Int32(b)) : (Int32(b),Int32(a))
 @inline function _rbproj2(p, drop::Int)
     drop == 1 && return (p[2], p[3]); drop == 2 && return (p[1], p[3]); return (p[1], p[2])
 end
-@inline function _rborient2(a,b,c)::Int
-    d = (b[1]-a[1])*(c[2]-a[2]) - (b[2]-a[2])*(c[1]-a[1]); d>0 ? 1 : (d<0 ? -1 : 0)
-end
+# The axis to leave out, so that the triangle (a,b,c) keeps an area.
+_rb_drop(a,b,c)=orient2((a[2],a[3]),(b[2],b[3]),(c[2],c[3]))!=0 ? 1 :
+    orient2((a[1],a[3]),(b[1],b[3]),(c[1],c[3]))!=0 ? 2 : 3
 
+# The plane through three points: `orient3` decides exactly on which side a point is.
 struct RBPlane
-    A0::NTuple{3,Rational{BigInt}}; N::NTuple{3,Rational{BigInt}}; drop::Int
-    # Float64 copies of the three defining vertices: `orient3` decides plane sides
-    # exactly through the adaptive predicate without BigInt allocation.
+    drop::Int
     a::NTuple{3,Float64}; b::NTuple{3,Float64}; c::NTuple{3,Float64}
 end
 struct RBRegion
@@ -6414,32 +6413,41 @@ function _rb_build_regions(Px,Py,Pz, facets::Vector{NTuple{3,Int32}})
     for (_,fis) in comp
         tris=[facets[fi] for fi in fis]
         a,b,c = tris[1]
-        A0=_rbratP(Px,Py,Pz,a); Br=_rbratP(Px,Py,Pz,b); Cr=_rbratP(Px,Py,Pz,c)
-        N=_rbcross(_rbsub(Br,A0),_rbsub(Cr,A0))
-        an=abs.(N); drop = an[1]>=an[2] ? (an[1]>=an[3] ? 1 : 3) : (an[2]>=an[3] ? 2 : 3)
         inc=Dict{NTuple{2,Int32},Int}()
         for (x,y,z) in tris, e in (_rbekey(x,y),_rbekey(y,z),_rbekey(x,z)); inc[e]=get(inc,e,0)+1; end
         bnd=Set{NTuple{2,Int32}}(); intl=Set{NTuple{2,Int32}}()
         for (e,ci) in inc; (ci==1 ? push!(bnd,e) : push!(intl,e)); end
-        plane=RBPlane(A0,N,drop,_rbptP(Px,Py,Pz,a),_rbptP(Px,Py,Pz,b),
-                      _rbptP(Px,Py,Pz,c))
+        pa=_rbptP(Px,Py,Pz,a);pb=_rbptP(Px,Py,Pz,b);pc=_rbptP(Px,Py,Pz,c)
+        plane=RBPlane(_rb_drop(pa,pb,pc),pa,pb,pc)
         push!(regions, RBRegion(fis,tris,plane,bnd,intl))
     end
     return regions
+end
+
+# The triangles of all regions in one box tree. Triangle `i` is `tris[i]` and lies
+# in region `region[i]`. The checks below are exact; the tree only leaves out
+# triangles whose box does not touch the box of the edge or face that is checked,
+# and two closed sets with a common point have boxes that touch.
+struct RBTriangles
+    tris::Vector{NTuple{3,Int32}}
+    region::Vector{Int}
+    tree::BoxTree
+    keys::Set{NTuple{3,Int32}}      # the same triangles, with sorted corners
+end
+function RBTriangles(regions::Vector{RBRegion},Px,Py,Pz)
+    tris=NTuple{3,Int32}[];region=Int[]
+    for (ri,r) in enumerate(regions), tri in r.tris; push!(tris,tri); push!(region,ri); end
+    corners=[map(i->_rbptP(Px,Py,Pz,i),tri) for tri in tris]
+    return RBTriangles(tris,region,BoxTree([min.(c...) for c in corners],[max.(c...) for c in corners]),
+                       Set(_sort3t(tri...) for tri in tris))
 end
 
 function _rb_crease_segments(regions::Vector{RBRegion})
     S=Set{NTuple{2,Int32}}(); for r in regions, e in r.bnd_edges; push!(S,e); end; S
 end
 
-@inline function _rbside(pl::RBPlane, x)::Int
-    d=_rbdot(pl.N,_rbsub(x,pl.A0)); d>0 ? 1 : (d<0 ? -1 : 0)
-end
-
-# Exact plane side of a Float64 point with the same sign convention as `_rbside`
-# (positive on the side `N` points to): `orient3(a,b,c,x)` is the sign of
-# `det[a-x, b-x, c-x] = -(x-a)·((b-a)×(c-a))`, hence the negation.  Zero
-# allocation in the common case; the adaptive predicate supplies exactness.
+# On which side of the plane a Float64 point is, exact: 1 on the side that the
+# normal (b-a)x(c-a) points to, which is where `orient3(a,b,c,x)` is negative.
 @inline _rb_side_float(pl::RBPlane, x::NTuple{3,Float64})::Int =
     -orient3(pl.a,pl.b,pl.c,x)
 
@@ -6475,103 +6483,49 @@ end
     drop == 1 && return (p[2], p[3]); drop == 2 && return (p[1], p[3]); return (p[1], p[2])
 end
 
-# is rational in-plane point y strictly interior to region (sound pierce test)?
-function _rb_pierces_region(reg::RBRegion, Px,Py,Pz, y)
-    drop=reg.plane.drop; y2=_rbproj2(y,drop)
-    for (a,b,c) in reg.tris
-        pa=_rbproj2(_rbratP(Px,Py,Pz,a),drop); pb=_rbproj2(_rbratP(Px,Py,Pz,b),drop); pc=_rbproj2(_rbratP(Px,Py,Pz,c),drop)
-        s1=_rborient2(pa,pb,y2); s2=_rborient2(pb,pc,y2); s3=_rborient2(pc,pa,y2)
-        if s1!=0 && s2!=0 && s3!=0 && s1==s2 && s2==s3
-            return true
-        end
-        zc=(s1==0)+(s2==0)+(s3==0)
-        if zc==1
-            nz=filter(!=(0),(s1,s2,s3))
-            if length(nz)==2 && nz[1]==nz[2]
-                e = s1==0 ? _rbekey(a,b) : (s2==0 ? _rbekey(b,c) : _rbekey(c,a))
-                e in reg.int_edges && return true
-            end
-        end
-    end
-    return false
-end
-
-# Rational reference implementation of `_rb_edge_pierces` (kept as the test
-# oracle for the allocation-free predicate form below).
-function _rb_edge_pierces_rational(reg::RBRegion, Px,Py,Pz, p::Int32, q::Int32)
-    pp=_rbratP(Px,Py,Pz,p); qq=_rbratP(Px,Py,Pz,q)
-    sp=_rbside(reg.plane,pp); sq=_rbside(reg.plane,qq)
-    (sp!=0 && sq!=0 && sp!=sq) || return false
-    num=_rbdot(reg.plane.N,_rbsub(reg.plane.A0,pp)); den=_rbdot(reg.plane.N,_rbsub(qq,pp))
-    den==0 && return false
-    t=num//den
-    y=(pp[1]+t*(qq[1]-pp[1]), pp[2]+t*(qq[2]-pp[2]), pp[3]+t*(qq[3]-pp[3]))
-    return _rb_pierces_region(reg,Px,Py,Pz,y)
-end
-
-# Does tet edge (p,q) pierce the region interior?  Exact through adaptive
-# predicates: once p and q lie strictly on opposite sides, the crossing point y
-# of the segment with the plane satisfies
-# `det[q-p, a-p, b-p] = (q-p)·((a-y)×(b-y))`, i.e. the sign of
-# `orient3(p,q,a,b)` equals the projected in-plane orientation of y against edge
-# (a,b) times one factor shared by all three edges of a triangle, so the
-# equality/zero tests of `_rb_pierces_region` transfer verbatim without forming y.
-function _rb_edge_pierces(reg::RBRegion, Px,Py,Pz, p::Int32, q::Int32)
+# Does tet edge (p,q) pierce the region interior in the triangle (a,b,c)?  Exact through adaptive
+# predicates: once p and q lie strictly on opposite sides, the point y where the
+# segment crosses the plane satisfies `det[q-p, a-p, b-p] = (q-p).((a-y)x(b-y))`.
+# So the signs of `orient3(p,q,...)` for the three sides tell where y lies in the
+# triangle, and y itself is not formed.
+function _rb_edge_pierces(reg::RBRegion, (a,b,c)::NTuple{3,Int32}, Px,Py,Pz, p::Int32, q::Int32)
     pp=_rbptP(Px,Py,Pz,p); qq=_rbptP(Px,Py,Pz,q)
     sp=_rb_side_float(reg.plane,pp); sq=_rb_side_float(reg.plane,qq)
     (sp!=0 && sq!=0 && sp!=sq) || return false
-    for (a,b,c) in reg.tris
-        pa=_rbptP(Px,Py,Pz,a); pb=_rbptP(Px,Py,Pz,b); pc=_rbptP(Px,Py,Pz,c)
-        s1=orient3(pp,qq,pa,pb); s2=orient3(pp,qq,pb,pc); s3=orient3(pp,qq,pc,pa)
-        if s1!=0 && s2!=0 && s3!=0 && s1==s2 && s2==s3
-            return true
-        end
-        zc=(s1==0)+(s2==0)+(s3==0)
-        if zc==1
-            same = s1==0 ? s2==s3 : (s2==0 ? s1==s3 : s1==s2)
-            if same
-                e = s1==0 ? _rbekey(a,b) : (s2==0 ? _rbekey(b,c) : _rbekey(c,a))
-                e in reg.int_edges && return true
-            end
-        end
-    end
-    return false
+    pa=_rbptP(Px,Py,Pz,a); pb=_rbptP(Px,Py,Pz,b); pc=_rbptP(Px,Py,Pz,c)
+    s1=orient3(pp,qq,pa,pb); s2=orient3(pp,qq,pb,pc); s3=orient3(pp,qq,pc,pa)
+    (s1!=0 && s1==s2 && s2==s3) && return true
+    (s1==0)+(s2==0)+(s3==0)==1 || return false
+    # Through one side: inside the region if two of its triangles share the side.
+    (s1==0 ? s2==s3 : (s2==0 ? s1==s3 : s1==s2)) || return false
+    return (s1==0 ? _rbekey(a,b) : (s2==0 ? _rbekey(b,c) : _rbekey(c,a))) in reg.int_edges
 end
 
-# on-segment vertices sorted along u->v (exact)
-function _rb_onseg(Px,Py,Pz,u::Int32,v::Int32,nreal::Int)
+# The points strictly between u and v on their segment, sorted from u to v (exact).
+# `points` is the tree of all points, each a box without extent.
+function _rb_onseg(points::BoxTree,Px,Py,Pz,u::Int32,v::Int32)
     fu=_rbptP(Px,Py,Pz,u); fv=_rbptP(Px,Py,Pz,v)
-    lo=(min(fu[1],fv[1]),min(fu[2],fv[2]),min(fu[3],fv[3]))
-    hi=(max(fu[1],fv[1]),max(fu[2],fv[2]),max(fu[3],fv[3]))
-    # Rational endpoint data is formed lazily: most segments have no interior
-    # vertex and never need it.
-    R=Rational{BigInt}
-    pu=(zero(R),zero(R),zero(R));d=pu;dd=zero(R);have_rational=false
     out=Tuple{Rational{BigInt},Int32}[]
-    for w in 1:nreal
-        (w==u||w==v) && continue
+    any_box_hit(points,min.(fu,fv),max.(fu,fv)) do w
+        (w==u||w==v) && return false
+        # The point is in the box of the segment. It is on the segment if all three
+        # projections of (u,w,v) are degenerate, which the adaptive `orient2`
+        # decides exactly; the rational parameter is formed for true hits only.
         fw=_rbptP(Px,Py,Pz,w)
-        # A strictly interior segment point lies in the closed endpoint box, and
-        # collinearity with (u,v) means every axis projection of (u,w,v) is
-        # degenerate; both tests are exact in Float64 through the adaptive
-        # `orient2`, so the rational parameter is formed only for true hits.
-        (lo[1]<=fw[1]<=hi[1] && lo[2]<=fw[2]<=hi[2] && lo[3]<=fw[3]<=hi[3]) || continue
         (orient2((fu[2],fu[3]),(fw[2],fw[3]),(fv[2],fv[3]))==0 &&
          orient2((fu[1],fu[3]),(fw[1],fw[3]),(fv[1],fv[3]))==0 &&
-         orient2((fu[1],fu[2]),(fw[1],fw[2]),(fv[1],fv[2]))==0) || continue
-        if !have_rational
-            pu=_rbratP(Px,Py,Pz,u); pv=_rbratP(Px,Py,Pz,v)
-            d=_rbsub(pv,pu); dd=_rbdot(d,d); have_rational=true
-        end
-        pw=_rbratP(Px,Py,Pz,w)
-        s=_rbdot(_rbsub(pw,pu),d); (s>0&&s<dd)||continue
-        push!(out,(s//dd,Int32(w)))
+         orient2((fu[1],fu[2]),(fw[1],fw[2]),(fv[1],fv[2]))==0) || return false
+        pu=_rbratP(Px,Py,Pz,u); d=_rbsub(_rbratP(Px,Py,Pz,v),pu); dd=_rbdot(d,d)
+        s=_rbdot(_rbsub(_rbratP(Px,Py,Pz,w),pu),d)
+        s>0 && s<dd && push!(out,(s//dd,Int32(w)))
+        return false
     end
-    sort!(out,by=x->x[1]); [w for (_,w) in out]
+    sort!(out,by=first); return last.(out)
 end
-function _rb_subsegments(Px,Py,Pz,u::Int32,v::Int32,nreal::Int)
-    mids=_rb_onseg(Px,Py,Pz,u,v,nreal); chain=vcat(Int32[u],mids,Int32[v])
-    [(chain[i],chain[i+1]) for i in 1:length(chain)-1]
+_rb_point_tree(Px,Py,Pz)=(p=collect(NTuple{3,Float64},zip(Px,Py,Pz)); BoxTree(p,p))
+function _rb_subsegments(points::BoxTree,Px,Py,Pz,u::Int32,v::Int32)
+    chain=[u;_rb_onseg(points,Px,Py,Pz,u,v);v]
+    return [(chain[i],chain[i+1]) for i in 1:length(chain)-1]
 end
 
 # present undirected edges of a Mesh's tets, mapped to P ids (coord match)
@@ -6618,36 +6572,22 @@ function _rb_drop_flats(T, keep)
     kk
 end
 
-# closed point-in-region: rational in-plane point y is inside the closed region
-# (inside or on the boundary of some region triangle). Certifies a tet-mesh boundary
-# face actually lies on the input surface (guards against exterior bulges).
-function _rb_point_in_region_closed(reg::RBRegion, Px,Py,Pz, y)
-    drop=reg.plane.drop; y2=_rbproj2(y,drop)
-    for (a,b,c) in reg.tris
-        pa=_rbproj2(_rbratP(Px,Py,Pz,a),drop); pb=_rbproj2(_rbratP(Px,Py,Pz,b),drop); pc=_rbproj2(_rbratP(Px,Py,Pz,c),drop)
-        s1=_rborient2(pa,pb,y2); s2=_rborient2(pb,pc,y2); s3=_rborient2(pc,pa,y2)
-        haspos = (s1>0)||(s2>0)||(s3>0); hasneg=(s1<0)||(s2<0)||(s3<0)
-        (haspos && hasneg) || return true
-    end
-    return false
-end
-
 # Is the Float64 triangle with P-id vertices (u,v,w) inside some closed input
 # region (on-plane + centroid inside)?
-function _rb_tri_in_regions(regions::Vector{RBRegion}, Px,Py,Pz, u,v,w)
+function _rb_tri_in_regions(regions::Vector{RBRegion}, triangles::RBTriangles, Px,Py,Pz, u,v,w)
+    _sort3t(u,v,w) in triangles.keys && return true
     fa=_rbptP(Px,Py,Pz,u); fb=_rbptP(Px,Py,Pz,v); fc=_rbptP(Px,Py,Pz,w)
-    for r in regions
-        (_rb_side_float(r.plane,fa)==0 && _rb_side_float(r.plane,fb)==0 &&
-         _rb_side_float(r.plane,fc)==0) || continue
-        _rb_face_centroid_in_region_closed(r,Px,Py,Pz,fa,fb,fc) &&
-            return true
+    return any_box_hit(triangles.tree,min.(fa,fb,fc),max.(fa,fb,fc)) do i
+        plane=regions[triangles.region[i]].plane
+        _rb_side_float(plane,fa)==0 && _rb_side_float(plane,fb)==0 &&
+            _rb_side_float(plane,fc)==0 &&
+            _rb_centroid_in_triangle_closed(plane,triangles.tris[i],Px,Py,Pz,fa,fb,fc)
     end
-    return false
 end
 
 # every boundary face of the kept tet mesh must lie in some input region (on-plane +
 # inside): certifies tet-mesh boundary ⊆ input surface (no exterior bulge). P ids.
-function _rb_boundary_in_surface(mid, m::Mesh, regions::Vector{RBRegion}, Px,Py,Pz)
+function _rb_boundary_in_surface(mid, m::Mesh, regions::Vector{RBRegion}, triangles::RBTriangles, Px,Py,Pz)
     inc=Dict{NTuple{3,Int32},Int}()
     for t in 1:size(m.tets,2)
         v1=mid[m.tets[1,t]];v2=mid[m.tets[2,t]];v3=mid[m.tets[3,t]];v4=mid[m.tets[4,t]]
@@ -6658,7 +6598,7 @@ function _rb_boundary_in_surface(mid, m::Mesh, regions::Vector{RBRegion}, Px,Py,
     for (f,c) in inc
         c==1 || continue
         a,b,cc=f
-        _rb_tri_in_regions(regions,Px,Py,Pz,a,b,cc) || return (false, f)
+        _rb_tri_in_regions(regions,triangles,Px,Py,Pz,a,b,cc) || return (false, f)
     end
     return (true, (Int32(0),Int32(0),Int32(0)))
 end
@@ -6666,7 +6606,7 @@ end
 # Mixed-element variant: tet faces and the tri ends of prisms check directly;
 # a boundary quad certifies through both halves of its first-vertex fan (a
 # folded quad is planar only inside a single region).
-function _rb_boundary_in_surface(mid, m::MixedMesh, regions::Vector{RBRegion}, Px,Py,Pz)
+function _rb_boundary_in_surface(mid, m::MixedMesh, regions::Vector{RBRegion}, triangles::RBTriangles, Px,Py,Pz)
     tri_inc=Dict{NTuple{3,Int32},Int}()
     quad_inc=Dict{NTuple{4,Int32},Int}()
     quad_order=Dict{NTuple{4,Int32},NTuple{4,Int32}}()
@@ -6691,37 +6631,32 @@ function _rb_boundary_in_surface(mid, m::MixedMesh, regions::Vector{RBRegion}, P
     end
     for (f,c) in tri_inc
         c==1 || continue
-        _rb_tri_in_regions(regions,Px,Py,Pz,f[1],f[2],f[3]) ||
+        _rb_tri_in_regions(regions,triangles,Px,Py,Pz,f[1],f[2],f[3]) ||
             return (false, f)
     end
     for (f,c) in quad_inc
         c==1 || continue
         a,b,cc,d=quad_order[f]
-        _rb_tri_in_regions(regions,Px,Py,Pz,a,b,cc) || return (false, f)
-        _rb_tri_in_regions(regions,Px,Py,Pz,a,cc,d) || return (false, f)
+        _rb_tri_in_regions(regions,triangles,Px,Py,Pz,a,b,cc) || return (false, f)
+        _rb_tri_in_regions(regions,triangles,Px,Py,Pz,a,cc,d) || return (false, f)
     end
     return (true, (Int32(0),Int32(0),Int32(0)))
 end
 
-# Closed point-in-region test for the centroid of the Float64 triangle (fa,fb,fc)
-# lying in the region plane, evaluated through `_rb_centroid_orient2` (Float64
-# filter with exact rational fallback); equivalent to
-# `_rb_point_in_region_closed` on the rational centroid.
-function _rb_face_centroid_in_region_closed(reg::RBRegion, Px,Py,Pz,
-                                            fa::NTuple{3,Float64},
-                                            fb::NTuple{3,Float64},
-                                            fc::NTuple{3,Float64})
-    drop=reg.plane.drop
+# Is the centroid of the Float64 triangle (fa,fb,fc), which lies in `plane`, in the
+# closed input triangle (x,y,z)?  Exact through `_rb_centroid_orient2`.
+function _rb_centroid_in_triangle_closed(plane::RBPlane, (x,y,z)::NTuple{3,Int32}, Px,Py,Pz,
+                                         fa::NTuple{3,Float64},
+                                         fb::NTuple{3,Float64},
+                                         fc::NTuple{3,Float64})
+    drop=plane.drop
     a2=_rbproj2f(fa,drop); b2=_rbproj2f(fb,drop); c2=_rbproj2f(fc,drop)
-    for (x,y,z) in reg.tris
-        px=_rbproj2f(_rbptP(Px,Py,Pz,x),drop); py=_rbproj2f(_rbptP(Px,Py,Pz,y),drop)
-        pz=_rbproj2f(_rbptP(Px,Py,Pz,z),drop)
-        s1=_rb_centroid_orient2(px,py,a2,b2,c2); s2=_rb_centroid_orient2(py,pz,a2,b2,c2)
-        s3=_rb_centroid_orient2(pz,px,a2,b2,c2)
-        haspos = (s1>0)||(s2>0)||(s3>0); hasneg=(s1<0)||(s2<0)||(s3<0)
-        (haspos && hasneg) || return true
-    end
-    return false
+    px=_rbproj2f(_rbptP(Px,Py,Pz,x),drop); py=_rbproj2f(_rbptP(Px,Py,Pz,y),drop)
+    pz=_rbproj2f(_rbptP(Px,Py,Pz,z),drop)
+    s1=_rb_centroid_orient2(px,py,a2,b2,c2); s2=_rb_centroid_orient2(py,pz,a2,b2,c2)
+    s3=_rb_centroid_orient2(pz,px,a2,b2,c2)
+    haspos = (s1>0)||(s2>0)||(s3>0); hasneg=(s1<0)||(s2<0)||(s3<0)
+    return !(haspos && hasneg)
 end
 
 # ---- the exact geometric conformity + validity gate ----
@@ -6740,7 +6675,7 @@ function _rb_gate(surface::Mesh, m, regions::Vector{RBRegion}, S, Px,Py,Pz, face
         haskey(coord2pid,k) || (push!(Px2,k[1]);push!(Py2,k[2]);push!(Pz2,k[3]);coord2pid[k]=Int32(length(Px2)))
     end
     E,mid = _rb_present_edges(m, coord2pid)
-    nreal=length(Px2)
+    points=_rb_point_tree(Px2,Py2,Pz2); triangles=RBTriangles(regions,Px,Py,Pz)
     # A singly-incident quad face's 1-3 fold diagonal is a PLC triangulation
     # artifact, not a real surface edge — the exact-coplanarity region union
     # can split on ulp-level interpolation noise there, minting a phantom
@@ -6755,45 +6690,33 @@ function _rb_gate(surface::Mesh, m, regions::Vector{RBRegion}, S, Px,Py,Pz, face
             push!(phantom,_rbekey(mid[a],mid[c]))
         end
     end
-    facet_ok = trues(length(facets))
-    reg_of = Dict{Int,Int}()
-    for (ri,r) in enumerate(regions), fi in r.facets; reg_of[fi]=ri; end
-    bad_region_reason = ""
-    region_bad = falses(length(regions))
-    for (ri,r) in enumerate(regions)
-        for (u,v2) in r.bnd_edges
-            (u,v2) in phantom && continue
-            present=true
-            for (a,b) in _rb_subsegments(Px2,Py2,Pz2,u,v2,nreal)
-                (_rbekey(a,b) in E) || (present=false; break)
-            end
-            if !present
-                region_bad[ri]=true
-                bad_region_reason=="" && (bad_region_reason="crease segment ($(u),$(v2)) not recovered")
-                break
-            end
-        end
-        if !region_bad[ri]
-            for (p,q) in E
-                if _rb_edge_pierces(r,Px2,Py2,Pz2,p,q)
-                    region_bad[ri]=true
-                    bad_region_reason=="" && (bad_region_reason="tet edge ($(p),$(q)) pierces region interior")
-                    break
-                end
-            end
+    # Why a region does not conform; empty for one that does.
+    reasons=fill("",length(regions))
+    for (ri,r) in enumerate(regions), (u,v2) in r.bnd_edges
+        (u,v2) in phantom && continue
+        if !all(s->_rbekey(s...) in E,_rb_subsegments(points,Px2,Py2,Pz2,u,v2))
+            reasons[ri]="crease segment ($(u),$(v2)) not recovered"
+            break
         end
     end
-    nrec=0
-    for fi in 1:length(facets)
-        ri=reg_of[fi]
-        if region_bad[ri]; facet_ok[fi]=false; else; nrec+=1; end
+    for (p,q) in E
+        pp=_rbptP(Px2,Py2,Pz2,p); qq=_rbptP(Px2,Py2,Pz2,q)
+        any_box_hit(triangles.tree,min.(pp,qq),max.(pp,qq)) do i
+            ri=triangles.region[i];tri=triangles.tris[i]
+            # An edge that ends at a corner of the triangle has an end in its plane.
+            (p in tri || q in tri) && return false
+            if isempty(reasons[ri]) && _rb_edge_pierces(regions[ri],tri,Px2,Py2,Pz2,p,q)
+                reasons[ri]="tet edge ($(p),$(q)) pierces region interior"
+            end
+            return false
+        end
     end
+    nrec=sum(ri->isempty(reasons[ri]) ? length(regions[ri].facets) : 0,eachindex(regions);init=0)
     if nrec < length(facets)
-        fi = findfirst(==(false), facet_ok)
-        f = facets[fi]
-        return (false, nrec, "facet $(f) (region $(reg_of[fi])) not conforming: $(bad_region_reason)")
+        ri=findfirst(!isempty,reasons)
+        return (false, nrec, "facet $(facets[first(regions[ri].facets)]) (region $(ri)) not conforming: $(reasons[ri])")
     end
-    binok, badface = _rb_boundary_in_surface(mid, m, regions, Px2,Py2,Pz2)
+    binok, badface = _rb_boundary_in_surface(mid, m, regions, triangles, Px2,Py2,Pz2)
     binok || return (false, nrec, "tet-mesh boundary face $(badface) lies outside the input surface")
     return (true, nrec, "ok")
 end

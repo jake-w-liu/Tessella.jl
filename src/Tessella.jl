@@ -702,24 +702,22 @@ function _classification_overlap2(face,source)
     return _classification_area2(polygon)
 end
 
-function _classified_boundary_face(volume,surface,face,caller)
+using .MeshPointLocation: BoxTree, any_box_hit
+function _surface_triangle_tree(surface)
+    corners=[ntuple(i->MeshTypes.node(surface,surface.tris[i,t]),3) for t in axes(surface.tris,2)]
+    return BoxTree([min.(c...) for c in corners],[max.(c...) for c in corners])
+end
+
+function _classified_boundary_face(volume,surface,face,caller;triangles=_surface_triangle_tree(surface))
     points=ntuple(i->MeshTypes.node(volume,face[i]),3)
-    drop=if Predicates.orient2(((p[2],p[3]) for p in points)...)!=0
-        1
-    elseif Predicates.orient2(((p[1],p[3]) for p in points)...)!=0
-        2
-    else
-        3
-    end
+    drop=Mesh3D._rb_drop(points...)
     projected=ntuple(i->Mesh3D._rbproj2(Rational{BigInt}.(points[i]),drop),3)
     target=_classification_area2(projected)
     covered=zero(target);owner=nothing;winding=0
-    lo=ntuple(d->minimum(p[d] for p in points),3)
-    hi=ntuple(d->maximum(p[d] for p in points),3)
-    for t in axes(surface.tris,2)
+    near=Int[]
+    any_box_hit(t->(push!(near,t);false),triangles,min.(points...),max.(points...))
+    for t in sort!(near)
         source=ntuple(i->MeshTypes.node(surface,surface.tris[i,t]),3)
-        any(d->maximum(p[d] for p in source)<lo[d] ||
-               minimum(p[d] for p in source)>hi[d],1:3) && continue
         all(p->Predicates.orient3(points...,p)==0,source) || continue
         projected_source=ntuple(i->Mesh3D._rbproj2(Rational{BigInt}.(source[i]),drop),3)
         overlap=_classification_overlap2(projected,projected_source)
@@ -760,9 +758,10 @@ function _attach_surface_classification(volume::Mesh,surface::Mesh,
     if size(surface.segs,2)>0
         edges=MeshTypes.unique_edges(Matrix{Int32}(undef,3,0),volume.tets)
         xs=volume.coords[1,:];ys=volume.coords[2,:];zs=volume.coords[3,:]
+        points=Mesh3D._rb_point_tree(xs,ys,zs)
         for s in axes(surface.segs,2)
             a=mapping[surface.segs[1,s]];b=mapping[surface.segs[2,s]]
-            chain=Mesh3D._rb_subsegments(xs,ys,zs,a,b,size(volume.coords,2))
+            chain=Mesh3D._rb_subsegments(points,xs,ys,zs,a,b)
             for edge in chain
                 MeshTypes._sort2(edge...) in edges || throw(ErrorException(
                     "$caller: surface segment $s is not represented by tetrahedron edges"))
@@ -784,8 +783,9 @@ function _attach_surface_classification(volume::Mesh,surface::Mesh,
             delete!(boundary,key)
         end
     end
+    triangles=_surface_triangle_tree(surface)
     for face in sort!(collect(boundary))
-        oriented,tag=_classified_boundary_face(volume,surface,face,caller)
+        oriented,tag=_classified_boundary_face(volume,surface,face,caller;triangles)
         push!(faces,oriented);push!(face_tags,tag)
     end
     F=Matrix{Int32}(undef,3,length(faces))
