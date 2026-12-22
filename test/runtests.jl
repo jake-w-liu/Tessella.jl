@@ -4,6 +4,7 @@
 #
 #     julia --project=. test/runtests.jl [filter...]      # filters match paths
 #     TESSELLA_TEST_WORKERS=4                             # default: by CPU and memory
+#     TESSELLA_TEST_PART=2/4                              # the second quarter of the files
 using Test
 
 const ROOT = @__DIR__
@@ -88,6 +89,14 @@ function discover(filters)
     return sort!(files; by=f -> (something(findfirst(s -> occursin(s, f), SUBJECTS), typemax(Int)), f))
 end
 
+# One part of the queue, so that files on the same subject stay together.
+function part_of(files, part)
+    isempty(part) && return files
+    k, n = parse.(Int, split(part, '/'))
+    1 <= k <= n || error("TESSELLA_TEST_PART=$part is not a part")
+    return files[(k-1)*length(files)÷n+1:k*length(files)÷n]
+end
+
 # A worker needs one core and about 2.5 GB (measured peaks: 1.6 to 2.4 GB).
 function worker_count(nfiles)
     n = tryparse(Int, get(ENV, "TESSELLA_TEST_WORKERS", ""))
@@ -155,6 +164,7 @@ if length(ARGS) == 4 && ARGS[1] == "--worker"
 else
     files = isfile(get(ENV, "TESSELLA_TEST_FILES", "")) ?
         readlines(ENV["TESSELLA_TEST_FILES"]) : discover(ARGS)
+    files = part_of(files, get(ENV, "TESSELLA_TEST_PART", ""))
     bad = report(files, run_pool(files)...)
     bad == 0 || error("$bad test files failed")
 end
