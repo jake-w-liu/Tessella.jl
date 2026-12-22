@@ -71,7 +71,7 @@ function _gmsh_native_meshadapt_surface(m::GeoModel,tag::Int,options,input,
         mesh=_reversed_surface_mesh(mesh,caller,tag)
         _model_record_orientation_flip!(m,tag)
     end
-    diagnostic=validate(mesh)
+    diagnostic=_model_validate_surface(m,tag,mesh,product.node_owners)
     diagnostic.ok || throw(ErrorException(
         "$caller: invalid MeshAdapt Surface[$tag] — "*join(diagnostic.messages,"; ")))
     return _ModelSurfaceProduction(mesh,product.node_tags,product.node_owners,
