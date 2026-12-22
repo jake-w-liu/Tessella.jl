@@ -397,6 +397,41 @@ end
     end
 end
 
+# The curvature of both surfaces is 1. Gmsh 4.15.2 reads rounding noise there,
+# from 0 to 6, and refines at random; the triangles and nodes are those it
+# makes with the size 2pi/n everywhere.
+@testset "MeshSizeFromCurvature on built-in curved surfaces" begin
+    api=Tessella.API;path=tempname()*".geo"
+    write(path,_EVALUATION_OCTANT)
+    for (n,triangles,nodes) in ((12,[15,34],41),(24,[58,126],120))
+        api.initialize()
+        try
+            api.option("General.Terminal",0);api.open(path)
+            api.option("Mesh.MeshSizeFromCurvature",n)
+            api.mesh.generate(2)
+            segments(curve)=length(only(api.mesh.get_elements(1,curve)[2]))
+            curves=[t for (_,t) in api.model.get_entities(1)]
+            arcs=filter(t->api.model.get_type(1,t)=="Circle",curves)
+            lines=setdiff(curves,arcs)
+            @test length(arcs)==5 && length(lines)==2
+            # n elements per turn: n/4 on a quarter circle, and the straight
+            # sides of the cylinder, 2 long, take the same size 2pi/n.
+            @test all(==(n÷4),segments.(arcs))
+            @test all(==(ceil(Int,2/(2pi/n))),segments.(lines))
+            found=[length(only(api.mesh.get_elements(2,t)[2])) for (_,t) in api.model.get_entities(2)]
+            exact=Sys.iswindows() && Sys.ARCH===:x86_64
+            @test all(isapprox.([found;length(api.mesh.get_nodes()[1])],[triangles;nodes];rtol=exact ? 0 : 0.1))
+            for (surface,area) in ((1,pi/2),(only(setdiff(last.(api.model.get_entities(2)),1)),pi))
+                tags=only(api.mesh.get_elements(2,surface)[2])
+                @test sum(api.mesh.get_element_qualities(tags,"volume"))≈area rtol=20/n^2
+                @test minimum(api.mesh.get_element_qualities(tags,"minSICN"))>0.4
+            end
+        finally
+            api.finalize()
+        end
+    end
+end
+
 # The two parameter lines of its equator were exchanged, so that no point of
 # the face was inside. Values from Gmsh 4.15.2.
 @testset "points of a whole torus are inside its face" begin
