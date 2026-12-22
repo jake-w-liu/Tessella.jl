@@ -1,7 +1,7 @@
 # QuadTriNoNewVerts sweeps of every source shape through the public API: exact
 # volume, owners of the order-two nodes, order changes and refinement. Tag
 # permutations, clearing, files and metadata do not depend on the shape; they
-# are tested in api_nonew_b4_free_strip_boundary_test.jl.
+# are tested in api_mesh_records_test.jl.
 module NoNewShapeTests
 using Test, Tessella
 for name in ("two_tri", "quad_strip", "long_strip", "quad_patch", "rect_grid", "b4_rec_strip", "b4_free_strip")
