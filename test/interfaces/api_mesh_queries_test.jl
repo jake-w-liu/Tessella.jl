@@ -206,18 +206,17 @@ end
 end
 
 @testset "memory follows the size of the answer" begin
-    bytes(f, args...) = (f(args...); GC.gc(); @allocated f(args...))
     session() do
         install(chain(5_000))
-        few = [bytes(G.get_element_types), bytes(G.get_element_by_coordinates, 0.5, 0.0, 0.0, 1, true)]
-        many = [bytes(G.get_elements), bytes(G.get_nodes_by_element_type, 1)]
+        few = [bytes_of(G.get_element_types), bytes_of(G.get_element_by_coordinates, 0.5, 0.0, 0.0, 1, true)]
+        many = [bytes_of(G.get_elements), bytes_of(G.get_nodes_by_element_type, 1)]
         install(chain(10_000))
-        @test all([bytes(G.get_element_types), bytes(G.get_element_by_coordinates, 0.5, 0.0, 0.0, 1, true)] .<= few .+ [1024, 4096])
-        @test all([bytes(G.get_elements), bytes(G.get_nodes_by_element_type, 1)] .<= 2.2 .* many .+ 65_536)
+        @test all([bytes_of(G.get_element_types), bytes_of(G.get_element_by_coordinates, 0.5, 0.0, 0.0, 1, true)] .<= few .+ [1024, 4096])
+        @test all([bytes_of(G.get_elements), bytes_of(G.get_nodes_by_element_type, 1)] .<= 2.2 .* many .+ 65_536)
         # A task does not compute the whole answer first.
         for (f, args) in Any[(G.get_elements_by_type, (1, -1)), (G.get_barycenters, (1, -1, false, false)),
                 (G.get_element_edge_nodes, (1, -1, false)), (G.get_element_qualities, (N.(1:10_000), "volume"))]
-            @test 0 < 4bytes(f, args..., 1, 2) <= 3bytes(f, args..., 0, 1)
+            @test 0 < 4 * bytes_of(f, args..., 1, 2) <= 3 * bytes_of(f, args..., 0, 1)
         end
     end
 end
@@ -240,7 +239,7 @@ end
             @test isempty(uv) || isapprox(A.model.get_value(dim, tag, parameters), xyz; atol=2e-11)
         end
         @test [G.get_nodes(d, -1, true)[1] for d in 0:2] == [1:4, [5, 1, 2, 6, 2, 3, 7, 3, 4, 8, 4, 1], closed]
-        @test isempty(G.get_nodes(-1, -1, false, true)[3])
+        @test G.get_nodes(-1, -1, true)[1] == [1:4; 5; 1; 2; 6; 2; 3; 7; 3; 4; 8; 4; 1; closed] && isempty(G.get_nodes(-1, -1, false, true)[3])
         owner = [[(0, t) for t in 1:4]; [(1, t) for t in 1:4]; (2, 1)]
         for n in 1:9
             p, uv, dim, tag = G.get_node(n)

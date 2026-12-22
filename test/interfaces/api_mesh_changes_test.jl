@@ -92,6 +92,11 @@ end
             G.remove_duplicate_nodes()      # the first of them stays
             @test nodes() == 1:3 && connection(4) == [1, 2, 3, 1] && G.get_duplicate_nodes() == []
         end
+        # Nodes are one within 2e-8 of the size of the model, here √2, as in Gmsh.
+        for (gap, kept) in ((2.7e-8, 1:3), (2.9e-8, 1:4))
+            install(Tessella.Mesh([0.0 1 0 gap; 0 0 1 0; 0 0 0 0]; tets=cells(4, 1, 2, 3, 4))); G.remove_duplicate_nodes()
+            @test nodes() == kept
+        end
         G.clear(); A.model.add_discrete_entity(1, 1); A.model.add_discrete_entity(2, 1)
         G.add_nodes(2, 1, 1:3, [0, 0, 0, 1, 0, 0, 0, 1, 0])
         G.add_elements_by_type(1, 1, [7, 8, 9], [1, 2, 1, 2, 2, 1])

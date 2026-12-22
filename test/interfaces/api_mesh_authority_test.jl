@@ -133,9 +133,8 @@ end
     @test M._model_mesh_product_rows(AUTHORITY, 1, 10_000) === M._model_mesh_product(AUTHORITY, 1, 10_000; shared=true) === nothing
     rows(a) = M._model_mesh_product_rows(a, 1, 1)
     cut(a, shared) = M._model_mesh_product(a, 1, 1; shared)
-    rows(AUTHORITY); cut(AUTHORITY, true); cut(AUTHORITY, false)
-    @test (@allocated rows(AUTHORITY)) <= 256
-    @test 2 * (@allocated cut(AUTHORITY, true)) < (@allocated cut(AUTHORITY, false))
+    @test bytes_of(M._model_mesh_product_rows, AUTHORITY, 1, 1) <= 256
+    @test 2 * bytes_of(cut, AUTHORITY, true) < bytes_of(cut, AUTHORITY, false)
 end
 
 @testset "the input of a Surface against its product" begin
@@ -231,7 +230,7 @@ end
     @test A._dim01_cell_publication_order(order(sorted...)) === nothing
     @test A._dim01_cell_publication_order(order([sorted[1]; 2], [sorted[2]; (2, 1)])) == [1, 2, 3, 4, 7, 5, 6]
     long = order(fill(2, 4096), fill((2, Int32(1)), 4096))
-    @test A._dim01_cell_publication_order(long) === nothing && (@allocated A._dim01_cell_publication_order(long)) <= 256
+    @test A._dim01_cell_publication_order(long) === nothing && bytes_of(A._dim01_cell_publication_order, long) <= 256
     for renumber in (true, false), p2_pass in (false, true)
         (single, objects), (blocks, none) = finished(false, renumber, p2_pass), finished(true, renumber, p2_pass)
         @test isempty(none.cells) && all(same(getfield(single, k), getfield(blocks, k)) for k in
@@ -267,7 +266,7 @@ end
     @test copy !== model && copy.meshing !== model.meshing && copy.points !== model.points && copy.meshing.size_callback === callback
     copy.meshing.size_callback(0, 1, 0.0, 0.0, 0.0, 1.0)
     @test bytes[1] == 1
-    @test (@allocated M._model_mesh_transaction_copy(model)) < length(bytes) ÷ 2
+    @test bytes_of(M._model_mesh_transaction_copy, model) < length(bytes) ÷ 2
 end
 
 @testset "a trusted refinement skips the checks only" begin

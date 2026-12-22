@@ -86,6 +86,10 @@ turned() = Tessella.Mesh([0.0 2 0 0; 0 0 3 0; 0 0 0 4]; segs=cells(2, 2, 1), tri
         @test G.get_keys_for_element(3, "HcurlLegendre0")[2] == 1:6
         @test G.get_all_edges() == (1:6, [4, 2, 2, 1, 1, 4, 3, 4, 3, 1, 3, 2])
         @test G.get_keys_for_element(3, "HcurlLegendre0", false) == (ones(6), 1:6, []) && G.get_keys(2, "HcurlLegendre0")[2] == [5, 2, 6]
+        # Spaces of order three number the faces too.
+        install(turned())
+        @test G.get_keys(4, "H1Legendre3")[1:2] == ([0, 0, 0, 0, repeat([1, 2], 6)..., 3, 3, 3, 3], [4, 2, 1, 3, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 1, 2, 3, 4])
+        @test G.get_all_faces(3) == (1:4, [4, 2, 1, 4, 2, 3, 4, 1, 3, 2, 1, 3])
         # The caller's edge numbers are kept.
         install(turned())
         G.add_edges([99], [4, 2])
@@ -189,6 +193,11 @@ end
         G.create_edges([(1, t) for t in 1:4]); G.create_faces([(1, 1), (0, 1)]); G.create_edges()        # nothing new
         @test topology()[1:3] == (edges, faces, NONE)
         @test accepted(ArgumentError, Any[(G.create_edges, ([(1, 99)],)), (G.create_edges, ([(2, 99)],)), (G.create_faces, ([(2, 99)],))]; kept=topology) == []
+    end
+    session() do                                        # numbers stay when elements change places
+        square(n=3); G.set_recombine(2, 1); G.generate(2); G.create_edges(); G.create_faces(); before = topology()[1:3]
+        G.reorder_elements(3, 1, 3:-1:0)
+        @test topology()[1:3] == before && length(before[1][1]) == 12 && length(before[3][1]) == 4
     end
 end
 end

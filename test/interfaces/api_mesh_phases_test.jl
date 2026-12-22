@@ -72,6 +72,8 @@ end
         square(n=3)
         A.model.add_physical_group(2, [1]; tag=99)
         G.generate(2); G.set_order(2)
+        # A type stands for its family: both give the six nodes of the eight triangles.
+        @test G.get_nodes_by_element_type(2) == G.get_nodes_by_element_type(9) && length(G.get_nodes_by_element_type(2)[1]) == 48
         G.renumber_elements(elements(), elements() .+ 1000)
         A.option("Mesh.ElementOrder", 2)
         A.model.add_discrete_entity(1, 90)

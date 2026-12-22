@@ -307,7 +307,7 @@ end
 end
 
 @testset "a sweep that is too large changes nothing" begin
-    swept(sweep(layers="900000")) do sweep
+    swept(sweep(100, 100; layers="1100")) do sweep   # 11 million nodes, few of them on the sides
         G.generate(0)
         refuses(r"QuadTriNoNewVerts.*(resource|node|bound|large)"s, G.generate, 3)
     end

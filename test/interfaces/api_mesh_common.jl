@@ -1,11 +1,18 @@
 # Shared by the api_mesh_*_test.jl files: sessions, small models and meshes, and
 # checks that run over a table of calls `(function, arguments, ...)`. A table needs
 # no closure for each call, which would be compiled one by one.
+# The bodies of these tests run once: interpreting them costs less than compiling them.
+Base.Experimental.@compiler_options compile=min optimize=0 infer=false
 const A = Tessella.API
 const G = A.mesh
 const M = Tessella.Model
 const NO_NODES = (UInt64[], Float64[], Float64[])
 const NO_ELEMENTS = (Int32[], Vector{UInt64}[], Vector{UInt64}[])
+
+# Bytes of a call that has run before. Its module is not part of this one, so it is compiled.
+const COMPILED = Module(:Compiled)
+Core.eval(COMPILED, :(measured(f, args...) = @allocated f(args...)))
+bytes_of(f, args...) = (COMPILED.measured(f, args...); COMPILED.measured(f, args...))
 
 function session(@nospecialize(action), options...)
     A.finalize(); A.initialize()
