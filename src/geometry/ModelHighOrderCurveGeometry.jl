@@ -194,6 +194,7 @@ function _model_native_curve_curvature(m::GeoModel,adapter::_ModelHighOrderCurve
         return _occ_curve_curvature(m,adapter.geometry,adapter.tag,u,caller)
     end
     kind===:arc && return _arc_exact_curvature(adapter.geometry,Float64(u))
+    kind===:spline && return _spline_curvature_exact(adapter.geometry,Float64(u))
     return _model_curve_difference_curvature(adapter,u,caller)
 end
 
@@ -234,9 +235,9 @@ function _model_native_curve_evaluate_adapter(m,adapter,values,operation,caller)
     sizehint!(output,(operation===:curvature ? 1 : 3)*length(values))
     for parameter in values
         if operation===:curvature
-            # A query on an arc returns Gmsh's value, not the exact one that
-            # sizes its elements.
-            push!(output,adapter.kind===:arc ?
+            # A query on an arc or a spline returns Gmsh's value, not the
+            # exact one that sizes its elements.
+            push!(output,adapter.kind in (:arc,:spline) ?
                 _model_curve_difference_curvature(adapter,parameter,caller) :
                 _model_native_curve_curvature(m,adapter,parameter,caller))
         elseif operation===:value
