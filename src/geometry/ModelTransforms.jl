@@ -1243,16 +1243,18 @@ function _merge_points!(m::GeoModel,eps;keep_points=nothing)
         end
     end
     isempty(mapping) && return mapping
-    for (drop,keep) in sort!(collect(mapping))
-        _rewire_entity_refs!(m,0,drop,keep)
-        for (c,(a,b)) in collect(m.curves)
-            (a==drop || b==drop) &&
-                (m.curves[c]=(a==drop ? keep : a, b==drop ? keep : b))
-        end
-        for (c,cps) in collect(m.curve_control_points)
-            rewired=[p==drop ? keep : p for p in cps]
-            rewired==cps || (m.curve_control_points[c]=rewired)
-        end
+    # Every dropped tag maps to a survivor, so one pass over each store
+    # rewires them all; a pass per dropped entity made this quadratic.
+    _rewire_entity_refs!(m,0,mapping)
+    for (c,(a,b)) in collect(m.curves)
+        (haskey(mapping,a) || haskey(mapping,b)) &&
+            (m.curves[c]=(get(mapping,a,a),get(mapping,b,b)))
+    end
+    for (c,cps) in collect(m.curve_control_points)
+        any(p->haskey(mapping,p),cps) &&
+            (m.curve_control_points[c]=[get(mapping,p,p) for p in cps])
+    end
+    for drop in sort!(collect(keys(mapping)))
         delete!(m.points,drop); delete!(m.point_size,drop)
         # The merge survivor keeps its own w; the dropped vertex's dies with it.
         delete!(m.point_w,drop)
@@ -1322,12 +1324,9 @@ function _merge_curves!(m::GeoModel)
         end
     end
     isempty(mapping) && return mapping
-    for (drop,keep) in sort!(collect(mapping))
-        _rewire_entity_refs!(m,1,drop,abs(keep))
-        for l in keys(m.loops)
-            m.loops[l]=[v==drop ? keep : (v==-drop ? -keep : v)
-                        for v in m.loops[l]]
-        end
+    _rewire_entity_refs!(m,1,mapping)
+    _rewire_signed_members!(m.loops,mapping)
+    for drop in sort!(collect(keys(mapping)))
         delete!(m.curves,drop)
         # The dropped curve's control points stay behind as unreferenced
         # vertices, matching Gmsh's destroyed-copy behavior.
@@ -1368,38 +1367,49 @@ function _merge_surfaces!(m::GeoModel)
         haskey(seen,skey) ? (mapping[tag]=seen[skey]) : (seen[skey]=tag)
     end
     isempty(mapping) && return mapping
-    for (drop,keep) in sort!(collect(mapping))
-        _rewire_entity_refs!(m,2,drop,keep)
-        for sl in keys(m.surface_loops)
-            m.surface_loops[sl]=[v==drop ? keep : (v==-drop ? -keep : v)
-                                 for v in m.surface_loops[sl]]
-        end
-        orphan_loops=m.surfaces[drop]
+    _rewire_entity_refs!(m,2,mapping)
+    _rewire_signed_members!(m.surface_loops,mapping)
+    orphan_loops=Set{Int}()
+    for drop in sort!(collect(keys(mapping)))
+        union!(orphan_loops,m.surfaces[drop])
         delete!(m.surfaces,drop)
         _drop_entity_state!(m,2,drop)
-        referenced=Set{Int}()
-        for loops in values(m.surfaces); union!(referenced,loops); end
-        for l in orphan_loops
-            l in referenced || delete!(m.loops,l)
-        end
     end
+    for loops in values(m.surfaces); setdiff!(orphan_loops,loops); end
+    for l in orphan_loops; delete!(m.loops,l); end
     m.old_newreg &&
         (m.next_tag[3]=isempty(m.surfaces) ? 0 : maximum(keys(m.surfaces)))
     return mapping
 end
 
-# Replace references to the dropped entity in every `(dim, tag)`-indexed or
-# member-list store. Signed topology memberships (curve loops, surface loops)
-# are rewired by the dedicated merge passes above.
-function _rewire_entity_refs!(m::GeoModel, dim::Int, drop::Int, keep::Int)
-    for (key,members) in m.physical
-        key[1]==dim && drop in members &&
-            (m.physical[key]=unique!([v==drop ? keep : v for v in members]))
+# Curve loops and surface loops hold signed tags, and a dropped Curve can map
+# to the reversed record of its survivor.
+function _rewire_signed_members!(loops,mapping::Dict{Int,Int})
+    for (loop,members) in collect(loops)
+        any(v->haskey(mapping,abs(v)),members) || continue
+        loops[loop]=[haskey(mapping,abs(v)) ? sign(v)*mapping[abs(v)] : v
+                     for v in members]
+    end
+    return nothing
+end
+
+# Replace references to the dropped entities (the keys of `mapping`) in every
+# `(dim, tag)`-indexed or member-list store. Signed topology memberships
+# (curve loops, surface loops) are rewired by the dedicated merge passes
+# above. Homology requests name physical groups and chain dimensions, so an
+# entity merge leaves them alone.
+function _rewire_entity_refs!(m::GeoModel, dim::Int, mapping::Dict{Int,Int})
+    dropped(tag)=haskey(mapping,tag)
+    survivor(tag)=haskey(mapping,tag) ? abs(mapping[tag]) : tag
+    moved(key)=key[1]==dim && dropped(key[2]) ? (dim,survivor(key[2])) : key
+    for (key,members) in collect(m.physical)
+        key[1]==dim && any(dropped,members) &&
+            (m.physical[key]=unique!(map(survivor,members)))
     end
     embeds=Dict{Tuple{Int,Int},Vector{NTuple{2,Int}}}()
     for (key,entities) in m.embeds
-        new_key=key==(dim,drop) ? (dim,keep) : key
-        merged=unique!([e==(dim,drop) ? (dim,keep) : e for e in entities])
+        new_key=moved(key)
+        merged=unique!([moved(e) for e in entities])
         if haskey(embeds,new_key)
             append!(embeds[new_key],merged); unique!(embeds[new_key])
         else
@@ -1410,57 +1420,43 @@ function _rewire_entity_refs!(m::GeoModel, dim::Int, drop::Int, keep::Int)
     periodic=Dict{Tuple{Int,Int},ModelPeriodicConstraint}()
     for (key,c) in m.periodic
         c.dim==dim || (periodic[key]=c; continue)
-        Int(c.slave_entity)==drop && continue   # slave entity is gone
-        master=Int(c.master_entity)==drop ? keep : Int(c.master_entity)
+        dropped(Int(c.slave_entity)) && continue   # slave entity is gone
         periodic[key]=ModelPeriodicConstraint(c.dim,c.slave_entity,
-                                              Int32(master),c.affine,
-                                              c.reversed,c.atol,c.derived)
+                                              Int32(survivor(Int(c.master_entity))),
+                                              c.affine,c.reversed,c.atol,c.derived)
     end
     m.periodic=periodic
-    discrete=Dict{Tuple{Int,Int},DiscreteEntity}()
-    for (key,ent) in m.discrete
-        new_key=key==(dim,drop) ? (dim,keep) : key
-        ent.boundary=unique!([b[1]==dim && abs(b[2])==drop ?
-                              (dim,sign(b[2])*keep) : b
-                              for b in ent.boundary])
-        discrete[new_key]=ent
-    end
-    m.discrete=discrete
-    attached=Dict{Tuple{Int,Int},DiscreteEntity}()
-    for (key,ent) in m.meshing.attached
-        new_key=key==(dim,drop) ? (dim,keep) : key
-        ent.boundary=unique!([b[1]==dim && abs(b[2])==drop ?
-                              (dim,sign(b[2])*keep) : b
-                              for b in ent.boundary])
-        attached[new_key]=ent
-    end
-    m.meshing.attached=attached
+    m.discrete=_rewire_discrete_refs(m.discrete,dim,dropped,survivor,moved)
+    m.meshing.attached=
+        _rewire_discrete_refs(m.meshing.attached,dim,dropped,survivor,moved)
     m.meshing.compounds=Pair{Int,Vector{Int}}[
-        cdim==dim ? cdim=>unique!([t==drop ? keep : t for t in ctags]) :
-                    cdim=>copy(ctags)
+        cdim==dim ? cdim=>unique!(map(survivor,ctags)) : cdim=>copy(ctags)
         for (cdim,ctags) in m.meshing.compounds]
     if dim==0
-        for (s,a) in m.meshing.transfinite_surfaces
-            drop in a.corners && (m.meshing.transfinite_surfaces[s]=
-                (arrangement=a.arrangement,
-                 corners=[c==drop ? keep : c for c in a.corners]))
+        for (s,a) in collect(m.meshing.transfinite_surfaces)
+            any(dropped,a.corners) && (m.meshing.transfinite_surfaces[s]=
+                (arrangement=a.arrangement,corners=map(survivor,a.corners)))
         end
-        for v in keys(m.meshing.transfinite_volumes)
-            corners=m.meshing.transfinite_volumes[v]
-            drop in corners && (m.meshing.transfinite_volumes[v]=
-                [c==drop ? keep : c for c in corners])
+        for (v,corners) in collect(m.meshing.transfinite_volumes)
+            any(dropped,corners) &&
+                (m.meshing.transfinite_volumes[v]=map(survivor,corners))
         end
-    end
-    for i in eachindex(m.meshing.homology_requests)
-        r=m.meshing.homology_requests[i]
-        (drop in r.domain || drop in r.subdomain || drop in r.dims) &&
-            (m.meshing.homology_requests[i]=
-                (kind=r.kind,
-                 domain=[t==drop ? keep : t for t in r.domain],
-                 subdomain=[t==drop ? keep : t for t in r.subdomain],
-                 dims=[t==drop ? keep : t for t in r.dims]))
     end
     return nothing
+end
+
+# Only an entity bounded by a dropped one changes: a closed discrete Curve
+# names its Point twice and must keep both ends.
+function _rewire_discrete_refs(source,dim::Int,dropped,survivor,moved)
+    result=Dict{Tuple{Int,Int},DiscreteEntity}()
+    for (key,ent) in source
+        if any(b->b[1]==dim && dropped(abs(b[2])),ent.boundary)
+            ent.boundary=unique!([b[1]==dim ?
+                (dim,sign(b[2])*survivor(abs(b[2]))) : b for b in ent.boundary])
+        end
+        result[moved(key)]=ent
+    end
+    return result
 end
 
 function _drop_entity_state!(m::GeoModel, dim::Int, tag::Int)

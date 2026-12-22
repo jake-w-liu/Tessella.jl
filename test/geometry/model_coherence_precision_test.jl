@@ -134,3 +134,49 @@ end
         end
     end
 end
+
+# A homology request names physical groups and chain dimensions. Merging
+# Point 2 into Point 1 renamed physical group 2 and dimension 2 in it, and
+# the computation silently ran on another pair of groups.
+@testset "coherence leaves homology requests alone" begin
+    result=_mcp_execute("""
+        Point(1)={0,0,0,0.4}; Point(2)={0,0,0,0.4}; Point(3)={1,0,0,0.4};
+        Point(4)={1,1,0,0.4}; Point(5)={0,1,0,0.4};
+        Line(1)={1,3}; Line(2)={3,4}; Line(3)={4,5}; Line(4)={5,2};
+        Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
+        Physical Surface(1)={1}; Physical Curve(2)={1,2,3,4};
+        Homology(2){{1},{2}};
+        Coherence;
+        """;dim=2)
+    @test length(result.model.points)==4
+    # The square relative to its boundary: one class of dimension 2.
+    @test [name for (key,name) in result.model.physical_names if key[1]==2]==["H_2{1},{2}1"]
+end
+
+# Two copies of an n x n board of separate squares. Rebuilding every store
+# once per dropped entity took 388 MiB at n = 20 and 6.2 GiB at n = 40.
+@testset "coherence merges many duplicates in one pass" begin
+    model_module=Tessella.Model
+    function board(n)
+        model=model_module.GeoModel()
+        point=curve=0
+        for copy in 1:2,i in 0:n-1,j in 0:n-1
+            for (x,y) in ((i,j),(i+1,j),(i+1,j+1),(i,j+1))
+                model_module.add_point!(model,x,y,0;tag=point+=1)
+            end
+            for side in 0:3
+                model_module.add_line!(model,point-3+side,point-3+mod(side+1,4);tag=curve+=1)
+            end
+            loop=model_module.add_curve_loop!(model,collect(curve-3:curve))
+            model_module.add_plane_surface!(model,[loop])
+        end
+        return model
+    end
+    model_module.coherence!(board(2))
+    model=board(20)
+    allocated=@allocated model_module.coherence!(model)
+    @test (length(model.points),length(model.curves),length(model.surfaces))==(441,840,400)
+    @test length(model.loops)==400
+    @test all(loop->all(c->haskey(model.curves,abs(c)),loop),values(model.loops))
+    @test allocated<20*2^20
+end
