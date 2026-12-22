@@ -935,6 +935,8 @@ function _curve_loop_tag_reserved!(m::GeoModel,t::Int)
     current=_declared_loop_max(m)
     count=length(m.loops)+(haskey(m.loops,t) ? 0 : 1)
     m.loop_tag_cache=(max(current,t),count)
+    # The tag of a removed OpenCASCADE face's loop can be taken again.
+    delete!(m.occ_kernel.face_loops,t)
     return nothing
 end
 
@@ -7878,7 +7880,7 @@ function _model_volume_to_mixed(m::GeoModel,mesh,volume::Int;
         (_implicit_volume_surface(m,volume) &&
          !_model_volume_uses_meshadapt(m,volume,caller))) ? nothing :
         _model_explicit_volume_geometry(m,volume,caller;_mesh_input,
-            _boundary_regrade=false)
+            _boundary_regrade=false,_extrude_scope)
     if nonew===nothing
         domain_surface=explicit_geometry===nothing ?
             _volume_surface(m,volume,caller) : explicit_geometry.surface
@@ -11590,7 +11592,8 @@ end
 function _model_explicit_volume_geometry(
     m::GeoModel,t::Int,caller::AbstractString;
     size_field::Union{Nothing,AbstractSizeField}=nothing,
-    _mesh_input=nothing,_mesh1d_options=nothing,_boundary_regrade::Bool=true)
+    _mesh_input=nothing,_mesh1d_options=nothing,_boundary_regrade::Bool=true,
+    _extrude_scope=nothing)
     boundaries=_model_volume_boundary_surfaces(m,t,caller)
     isempty(boundaries) && throw(ArgumentError(
         "$caller: Volume[$t] has no explicit boundary surfaces"))
@@ -11606,6 +11609,9 @@ function _model_explicit_volume_geometry(
         get!(local_meshes,surface) do
             produced=_mesh_input isa _ModelMeshAuthority ?
                 _model_mesh_product(_mesh_input,2,surface;caller,producer_order=true,shared=true) : nothing
+            # A lateral planned with a NoNewVerts Region is in the plan of this pass.
+            produced===nothing && _extrude_scope!==nothing &&
+                (produced=get(_extrude_scope.surfaces,surface,nothing))
             produced===nothing ?
                 _model_volume_surface_mesh(m,surface,caller;size_field=size_field,
                     _mesh_input,_mesh1d_options,

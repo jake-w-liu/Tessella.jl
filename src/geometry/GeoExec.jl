@@ -5907,9 +5907,10 @@ end
 # Bind a `.geo` `Curve Loop` into the kernel as a wire. The stored loop is the
 # source of truth for traversal order and signs (the `Curve Loop` sorter
 # already ordered the chain); a negative curve tag walks the edge in reverse.
-# Outer wires bind at the loop's own tag so `Using Wire {n}` references them;
-# a hole use binds a fresh-tagged wire carrying the reversed traversal, the
-# same shape convention `_model_occ_synchronize!` round-trips.
+# Wires bind at the loop's own tag so `Using Wire {n}` references them. A hole
+# binds as declared, held reversed by its face, like `_model_occ_add_plane_
+# surface!`; a loop `synchronize` published runs as its face held it and binds
+# back to the declared traversal (`reversed`) under a fresh tag.
 function _geo_occ_wire_matches(kernel,wid,signed)
     uses=kernel.shapes[wid].geometry.uses
     length(uses)==length(signed) || return false
@@ -5972,7 +5973,7 @@ function _geo_occ_pipe_face!(m::GeoModel,tag::Int,kernel,caller)
     wire_ids=UInt64[]
     for (i,lt) in enumerate(loops)
         push!(wire_ids,_geo_occ_pipe_wire!(m,Int(lt),kernel,caller;
-            reversed=i>1))
+            reversed=i>1 && lt in kernel.face_loops))
     end
     kind=get(m.surface_types,tag,:plane)
     g=get(m.surface_geometry,tag,nothing)
@@ -6009,7 +6010,9 @@ function _geo_occ_pipe_face!(m::GeoModel,tag::Int,kernel,caller)
     end
     fid=only(Model._model_occ_reserve_shapes(kernel,1,caller))
     Model._model_occ_bind_shape!(kernel,2,tag,fid,
-        Model._ModelOCCShape(2,(kind=kind,geometry=g),wire_ids))
+        Model._ModelOCCShape(2,length(wire_ids)>1 ?
+            (kind=kind,geometry=g,holes_reversed=true) :
+            (kind=kind,geometry=g),wire_ids))
     kernel.next_shape=fid+UInt64(1)
     return fid
 end

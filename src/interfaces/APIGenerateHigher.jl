@@ -3712,15 +3712,17 @@ function _higher_ordinary_lateral_plans(assembly,m,input,extruded,caller)
 end
 
 function _higher_ordinary_lateral_plans_extruded(assembly, m, input, extruded, caller, plans)
-    for tag in sort!(collect(extruded.remesh))
+    for tag in sort!(union!(collect(keys(extruded.recopied)),extruded.remesh))
         entry=Model._extrude_entity_params(m,2,tag,caller)
         entry===nothing && throw(ArgumentError(
             "$caller: lateral subdivision plan lost its extrusion recipe"))
         params,spec,link=entry
         params.quad_to_tri===:none || continue
-        link[1]==1 || throw(ArgumentError(
+        copied=get(extruded.recopied,tag,nothing)
+        copied===nothing && link[1]!=1 && throw(ArgumentError(
             "$caller: lateral subdivision must consume an actual Curve Source"))
-        production=Model._extrude_lateral_mesh(m,tag,params,spec,link[2],caller;
+        production=copied!==nothing ? copied :
+            Model._extrude_lateral_mesh(m,tag,params,spec,link[2],caller;
             edges=extruded.edges,_mesh_input=input,_return_production=true,_register_orphans=false)
         # The constrained native remesh deletes cells and preserves the whole
         # Surface vertex vector. It does not create new Curve-orphan children.
@@ -4363,7 +4365,8 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
         refs===nothing || _parallel_volume_mark_dirty!(parallel_dirty,m,refs;
             boundary_writeback=wb_receipt)
     end
-    laterals=extruded===nothing ? Set{Int}() : copy(extruded.remesh)
+    laterals=extruded===nothing ? Set{Int}() :
+        union(extruded.remesh,keys(extruded.recopied))
     if scope!==nothing
         for surface in keys(scope.surfaces)
             link=get(m.meshing.extrude_sources,(2,surface),nothing)

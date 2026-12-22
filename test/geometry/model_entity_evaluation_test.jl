@@ -374,3 +374,22 @@ end
         api.finalize()
     end
 end
+
+# The two parameter lines of its equator were exchanged, so that no point of
+# the face was inside. Values from Gmsh 4.15.2.
+@testset "points of a whole torus are inside its face" begin
+    api=Tessella.API
+    api.initialize()
+    try
+        api.model.occ.add_torus(0,0,0,2,0.5);api.model.occ.synchronize()
+        uv=[3.1,3.1,0.4,5.0,6.2,0.1]
+        @test api.model.is_inside(2,1,uv,true)==3
+        @test api.model.is_inside(2,1,api.model.get_value(2,1,uv))==3
+        @test api.model.is_inside(2,1,[0.0,0.0,0.0,2.0,0.0,0.0])==0
+        for (curve,which,expected) in ((1,0,[1.5,0]),(1,1,[1.5,2pi]),(2,0,[0,1.5]),(2,1,[2pi,1.5]))
+            @test api.model.reparametrize_on_surface(1,curve,[1.5],1,which)≈expected
+        end
+    finally
+        api.finalize()
+    end
+end
