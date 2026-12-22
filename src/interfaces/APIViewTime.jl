@@ -48,6 +48,10 @@ function _view_list_time_plan(view,type,count,values;reset_model=false)
     return (;types,counts,data,steps,time)
 end
 
+# The steps of a view without elements: the longest sequence of a text record.
+_view_text_steps(view)=maximum((count(==('\0'),text)+1 for key in ("T2","T3")
+                                for text in get(view.list_strings,key,String[]));init=0)
+
 function _view_data_steps(view)
     view=_view_data_owner(view)
     if !isempty(view.model_step_ranges)
@@ -55,7 +59,10 @@ function _view_data_steps(view)
     end
     steps=_view_plain_list_steps(view.list_types,view.list_counts,view.list_data;
         interp=view.interp)
-    steps===nothing && return Int(get(view.numbers,"NbTimeStep",0.0))
+    if steps===nothing
+        steps=all(iszero,values(view.list_counts)) ? _view_text_steps(view) : 0
+        steps==0 && return Int(get(view.numbers,"NbTimeStep",0.0))
+    end
     view.numbers["NbTimeStep"]=Float64(steps)
     return steps
 end

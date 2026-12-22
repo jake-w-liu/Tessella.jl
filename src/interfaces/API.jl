@@ -11241,9 +11241,6 @@ function _view_append_text(tag,coord,data,style)
         push!(view.list_strings[key],text)
         append!(coords,xyz)
         view.list_string_counts[key]=count+1
-        if isempty(view.list_types)
-            view.numbers["NbTimeStep"]=max(get(view.numbers,"NbTimeStep",0.0),length(data))
-        end
         return nothing
     end
 end
@@ -11425,10 +11422,15 @@ end
 # combineTime: keep the first view's element geometry and append every
 # contributing view's per-element value payload — the combined view's step
 # count is the sum of the contributing steps. A view only contributes to a
-# type when its element count matches the reference's.
+# type when its element count matches the reference's. Each step keeps the time
+# of its view; Gmsh 4.15.2 also lists the times of views that contribute
+# nothing, which gives the later steps the time of another view.
 function _view_combine_list_time(owners,label)
     reference=first(owners)
     view=_SessionView(label*"_Combine")
+    times(sources)=Float64[_view_time_at(owner,step) for owner in sources
+                           for step in 0:_view_data_steps(owner)-1]
+    time=nothing
     for type_key in _view_combined_types(owners;reference_only=true)
         layout=get(Post._POS_RECORD_TYPES,type_key,nothing)
         layout===nothing && return _view_combine_error(
@@ -11440,11 +11442,11 @@ function _view_combine_list_time(owners,label)
             "Cannot combine views: list data do not align with numEle")
         reference_width=count>0 ? div(length(reference_data),count) : 0
         data=Float64[]
+        sources=count>0 ? filter(owner->get(owner.list_counts,type_key,0)==count,owners) : ()
         for element in 0:count-1
             base=element*reference_width
             append!(data,@view(reference_data[base+1:base+3nodes]))
-            for owner in owners
-                get(owner.list_counts,type_key,0)==count || continue
+            for owner in sources
                 owner_data=owner.list_data[type_key]
                 length(owner_data)%count==0 || return _view_combine_error(
                     "Cannot combine views: list data do not align with numEle")
@@ -11457,27 +11459,24 @@ function _view_combine_list_time(owners,label)
         push!(view.list_types,type_key)
         view.list_counts[type_key]=count
         view.list_data[type_key]=data
+        if count>0 # the type with the fewest steps determines those of the view
+            type_time=times(sources)
+            (time===nothing || length(type_time)<length(time)) && (time=type_time)
+        end
     end
-    time=Float64[]
-    for owner in owners;append!(time,owner.list_time);end
-    (!isempty(time) && allequal(time)) && empty!(time)
-    total_steps=_view_plain_list_steps(view.list_types,view.list_counts,
-                                       view.list_data)
-    if total_steps!==nothing && length(time)<total_steps
-        append!(time,Float64(index) for index in length(time):total_steps-1)
-    end
-    view.list_time=time
     for type_key in reference.list_string_types
         count0=reference.list_string_counts[type_key]
+        sources=filter(owner->get(owner.list_string_counts,type_key,0)==count0,owners)
         push!(view.list_string_types,type_key)
         view.list_string_coords[type_key]=copy(reference.list_string_coords[type_key])
         view.list_string_counts[type_key]=count0
         view.list_strings[type_key]=String[
-            join(String[owner.list_strings[type_key][index]
-                        for owner in owners
-                        if get(owner.list_string_counts,type_key,0)==count0])
+            join((owner.list_strings[type_key][index] for owner in sources),'\0')
             for index in 1:count0]
+        time===nothing && (time=times(sources))
     end
+    # Equal times mean, as in Gmsh, that the views had none: use the step index.
+    time===nothing || length(time)>1 && allequal(time) || (view.list_time=time)
     for (code,matrices) in reference.interp
         view.interp[code]=[copy(matrix) for matrix in matrices]
     end
@@ -11489,6 +11488,8 @@ end
 # step range, so multi-mesh combinations remain addressable.
 function _view_combine_model_time(owners,label)
     reference=first(owners)
+    all(owner->owner.model_kind==reference.model_kind,owners) || return _view_combine_error(
+        "Cannot combine views with different types of model data")
     view=_SessionView(label*"_Combine")
     view.model_kind=reference.model_kind
     step=0

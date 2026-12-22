@@ -671,7 +671,18 @@ module gmsh
         const set_interpolation_matrices = setInterpolationMatrices
         addAlias(args...; kwargs...) = API.view.add_alias(args...; kwargs...)
         const add_alias = addAlias
-        combine(args...; kwargs...) = API.view.combine(args...; kwargs...)
+        # `API.view.combine` reports a group that cannot be combined and goes
+        # on; Gmsh's API raises the error (General.AbortOnError 2, the default).
+        function combine(args...; kwargs...)
+            return lock(API.STATE_LOCK) do
+                errors = API.NATIVE_LOOKUP_QUERY_ERRORS[]
+                API.view.combine(args...; kwargs...)
+                API.NATIVE_LOOKUP_QUERY_ERRORS[] > errors &&
+                    API.OPTIONS["General.AbortOnError"] in (2, 3) &&
+                    throw(ErrorException(API.NATIVE_MSG_LAST_ERROR[]))
+                return nothing
+            end
+        end
         probe(args...; kwargs...) = API.view.probe(args...; kwargs...)
         write(args...; kwargs...) = API.view.write(args...; kwargs...)
         setVisibilityPerWindow(args...; kwargs...) = API.view.set_visibility_per_window(args...; kwargs...)
