@@ -168,6 +168,30 @@ end
 
 end
 
+@testset "points evaluated on slanted built-in entities are inside" begin
+    model=GeoModel()
+    for (tag,p) in enumerate(((1.0,2.0,3.0),(2.0,2.0,3.5),(2.2,3.0,3.6),(1.2,3.0,3.1)))
+        add_point!(model,p...;tag)
+    end
+    for i in 1:4;add_line!(model,i,mod1(i+1,4);tag=i);end
+    add_plane_surface!(model,[add_curve_loop!(model,[1,2,3,4])];tag=1)
+    u=collect(0.0:0.1:1.0)
+    for line in 1:4
+        x=model_value(model,1,line,u)
+        @test model_is_inside(model,1,line,x)==length(u)
+        # Off the Line, and on its extension.
+        @test model_is_inside(model,1,line,x.+1e-6)==0
+        @test model_is_inside(model,1,line,model_value(model,1,line,[-0.01,1.01]))==0
+    end
+    # Gmsh 4.15.2 takes the shifted points too: it only looks along the normal.
+    inner=Float64[]
+    for (a,b) in ((0.5,0.5),(0.3,0.4),(0.7,0.2))
+        append!(inner,(1-a)*(1-b)*[1,2,3]+a*(1-b)*[2,2,3.5]+a*b*[2.2,3,3.6]+(1-a)*b*[1.2,3,3.1])
+    end
+    @test model_is_inside(model,2,1,inner)==3
+    @test model_is_inside(model,2,1,inner.+repeat([0.0,0.0,1e-6],3))==0
+end
+
 @testset "bounds of revolved and inclined arcs hold their extrema" begin
     path=tempname()*".geo"
     write(path,"""
@@ -191,6 +215,39 @@ end
             @test box[axis+3]≈maximum(x[axis,:]) atol=1e-6
         end
     end
+end
+
+const _EVALUATION_OCTANT="""
+    lc=1; Point(1)={0,0,0,lc}; Point(2)={1,0,0,lc}; Point(3)={0,1,0,lc}; Point(4)={0,0,1,lc};
+    Circle(1)={2,1,3}; Circle(2)={3,1,4}; Circle(3)={4,1,2};
+    Curve Loop(1)={1,2,3}; Surface(1)={1};
+    Point(5)={3,0,0,lc}; Point(6)={4,0,0,lc}; Point(7)={3,1,0,lc}; Circle(4)={6,5,7};
+    side()=Extrude{0,0,2}{Curve{4};};
+    """
+
+@testset "closest point and curvature of built-in curved surfaces" begin
+    path=tempname()*".geo";write(path,_EVALUATION_OCTANT)
+    result=execute_geo(path);model=result.model;cylinder=Int(result.lists["side"][2])
+    uv=[0.5,0.3,0.9,0.2,0.7,0.65,0.35,0.1]
+    x=model_value(model,2,1,uv)
+    # Off the unit sphere the closest point is the normalized one. Gmsh
+    # 4.15.2 is up to 0.014 away from it.
+    q=x.*repeat([1.05,0.98,1.1,1.02];inner=3)
+    closest,parameters=model_closest_point(model,2,1,q)
+    @test closest≈x atol=1e-7
+    @test parameters≈uv atol=1e-6
+    @test model_is_inside(model,2,1,x)==4
+    @test model_is_inside(model,2,1,q)==0
+    @test model_is_inside(model,2,1,[0.5,0.3,1.2,0.3],true)==1
+    # Gmsh differentiates 1e-8 differences twice: 0.06 to 4.7 on this sphere.
+    @test model_curvature(model,2,1,uv)≈ones(4) rtol=1e-4
+    @test model_curvature(model,2,cylinder,uv)≈ones(4) rtol=1e-4
+    largest,smallest,first_direction,second_direction=
+        model_principal_curvatures(model,cylinder,[0.5,0.5])
+    @test largest≈[1] rtol=1e-4
+    @test smallest≈[0] atol=1e-6
+    @test abs(first_direction[3])<1e-6 && abs(second_direction[3])≈1
+    @test model_curvature(model,1,1,[0.0,0.3,1.0])==ones(3)
 end
 
 # Its equator had the parameter lines v=0 and v=2pi exchanged, so no point of

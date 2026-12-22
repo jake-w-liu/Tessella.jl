@@ -260,14 +260,16 @@ function _arc_second_derivative_fd(g,u::Float64)
     return ((d1[1]-d0[1])*inv,(d1[2]-d0[2])*inv,(d1[3]-d0[3])*inv)
 end
 
-# `GEdge::curvature`: norm(d1 × secondDer)·pow(1/norm(d1),3) on the
-# InterpolateCurve finite differences (`norm` = sqrt of the summed squares,
-# `crossprod` the SVector3 contraction — same association as `gp_XYZ::Cross`).
+# The curvature f1 f2/(f1² sin²θ + f2² cos²θ)^(3/2) of the ellipse at its own
+# angle θ, 1/r on a circle. `GEdge::curvature` divides differences of
+# differences with a 1e-8 step instead: rounding noise of the order of the
+# curvature, on which the adaptive integration of `MeshSizeFromCurvature` never
+# settles (minutes for a disk of four arcs, in Gmsh 4.15.2 as well).
 function _arc_curvature(g, u::Float64)
-    d1=_arc_first_derivative_fd(g,u)
-    d2=_arc_second_derivative_fd(g,u)
-    cr=_occ_cross(d1,d2)
-    return sqrt(_sqlen(cr))*_gm_pow(1.0/sqrt(_sqlen(d1)),3.0)
+    θ=fma(-(g.t1-g.t2),u,g.t1)-g.incl
+    s,c=_gm_sincos(θ)
+    speed=hypot(g.f1*s,g.f2*c)
+    return g.f1*g.f2/(speed*speed*speed)
 end
 
 # Exact arc bounding box: endpoints plus each coordinate-axis extremum. On the
