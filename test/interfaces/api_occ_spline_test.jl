@@ -228,3 +228,15 @@ end
     @test zmax==5.0000001
     @test (xmin,ymin,xmax,ymax)==(-1e-7,-1e-7,2.0000001,1e-7)
 end
+
+# The evaluator copied the knots of the whole spline for each point.
+@testset "a point costs the same on a long spline" begin
+    function bytes(n)
+        knots=[zeros(3);range(0,1,n-2);ones(3)]
+        curve=Tessella.NURBS.NURBSCurve(3,knots,[(Float64(k),sin(k),0.0) for k in 1:n])
+        geometry=M._ModelOCCNURBSCurve(:bspline,curve)
+        M._model_occ_curve_d2(geometry,0.4)
+        return @allocated M._model_occ_curve_d2(geometry,0.4)
+    end
+    @test bytes(2000)<=2bytes(10)
+end

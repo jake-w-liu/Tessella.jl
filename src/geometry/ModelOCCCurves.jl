@@ -38,7 +38,8 @@ end
 function _model_occ_curve_homogeneous(geometry,order,parameter)
     net=geometry.nets[order+1]
     net===nothing && return (0.0,0.0,0.0,0.0)
-    knots=geometry.curve.knots[1+order:end-order]
+    # A copy here made each point of a long spline cost its whole knot vector.
+    knots=@view geometry.curve.knots[1+order:end-order]
     return _model_nurbs_deboor_h(net,geometry.curve.degree-order,knots,parameter)
 end
 

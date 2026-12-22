@@ -72,7 +72,7 @@ function _model_nurbs_deboor_h!(buffer::Vector{NTuple{4,Float64}},points,degree:
 end
 
 function _model_nurbs_deboor_h(points,degree,knots,u)
-    return _model_nurbs_deboor_h!(Vector{NTuple{4,Float64}}(undef,degree+1),
+    return _model_nurbs_deboor_h!(NURBS._nurbs_work(degree+1),
         points,Int(degree),knots,Float64(u))
 end
 
