@@ -221,8 +221,10 @@ function _primary_collapse_degree_two(coords,triangles,quadrangles,tags,births,
         a=first_cell[mod1(position+1,4)];b=first_cell[mod1(position+2,4)]
         c=first_cell[mod1(position+3,4)]
         remaining=Int32[node for node in second_cell if node!=vertex && node!=a && node!=c]
-        length(remaining)==1 && a in second_cell && c in second_cell || throw(ArgumentError(
-            "native degree-two topology has unsupported incidence"))
+        # On the edge of a Surface without boundary Curves the two cells share
+        # only one neighbour of the vertex. Gmsh merges them, too, and so loses
+        # most of such a mesh.
+        length(remaining)==1 && a in second_cell && c in second_cell || continue
         tags[first_quad]==tags[second_quad] || throw(ArgumentError(
             "native degree-two topology crosses a physical-tag boundary"))
         merged=(a,b,c,only(remaining))

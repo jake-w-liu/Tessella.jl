@@ -159,7 +159,8 @@ function _api_native_recombine_source(m,cached,class,caller;
         end
     end
     payload=_api_native_recombine_source_payload(cached,class,row_inverse[cache_rows],old_cells,caller)
-    metadata=Elements._native_mixed_entity_data(entities;node_entities=owners,node_parametric=projected,
+    metadata=Elements._native_mixed_entity_data(
+        _reclassify_global_entities(entities,payload.partition_data);node_entities=owners,node_parametric=projected,
         external_node_tags=node_tags,block_entities=block_owners,external_element_tags=external)
     mesh=MixedMesh(coordinates,blocks;entity_data=metadata,elementary_entities=block_owners,
         physical_names=names,periodic_links=payload.periodic_links,

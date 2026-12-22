@@ -362,4 +362,25 @@ end
         end
     end
 end
+
+# The nodes at the edge of a Surface without Curves have two cells as well, but
+# not the same two neighbours. Gmsh 4.15.2 merges these cells, and 2 of the 12
+# triangles are all that is left.
+@testset "An open Surface without boundary Curves keeps its area" begin
+    for triangles in (12,11)
+        call(A.initialize)
+        try
+            call(A.model.add_discrete_entity,2,1)
+            call(A.mesh.add_nodes,2,1,collect(1:12),[Float64(c) for y in 0:2 for x in 0:3 for c in (x,y,0)])
+            cells=[[a a+1 a+5 a a+5 a+4] for y in 0:1 for a in 4y+1:4y+3]
+            call(A.mesh.add_elements_by_type,1,2,collect(1:triangles),vec(reduce(hcat,cells))[1:3triangles])
+            call(A.mesh.recombine)
+            types,tags,_=call(A.mesh.get_elements,2,1)
+            @test Dict(zip(types,length.(tags)))==(triangles==12 ? Dict(3=>6) : Dict(2=>1,3=>5))
+            @test sum(sum(call(A.mesh.get_element_qualities,t,"volume")) for t in tags)≈triangles/2
+        finally
+            call(A.finalize)
+        end
+    end
+end
 end # module

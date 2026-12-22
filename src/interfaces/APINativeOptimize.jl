@@ -14,6 +14,9 @@ function _native_optimize_selection(dim_tags,caller)
 end
 
 function _native_optimize_fully_discrete(m,region)
+    # A part of a Volume is of the type "Partition volume" and is optimized.
+    receipt=get(m.meshing.imported_entities,(3,region),nothing)
+    receipt!==nothing && startswith(receipt.kind,"Partition ") && return false
     record=get(m.discrete,(3,region),nothing)
     record!==nothing && !record.geometry_parametrized || return false
     for (dimension,face) in record.boundary

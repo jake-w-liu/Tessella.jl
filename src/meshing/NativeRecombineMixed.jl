@@ -23,6 +23,8 @@ function _primary_recombine_mixed(mesh::Elements.MixedMesh;algorithm=:blossom,an
     maximum_tag=max(UInt64(initial_max_element_tag),
         maximum((maximum(tags;init=UInt64(0)) for tags in data.external_element_tags);init=UInt64(0)))
     limit=UInt64(maximum_element_tag)
+    entities=mesh.partition_data===nothing ? data.entities :
+        merge(data.entities,mesh.partition_data.entities)
     groups=Dict{Int32,Vector{Tuple{Int,Int}}}()
     lines=Dict{Int32,Set{Tuple{Int32,Int32}}}()
     for (bi,block) in enumerate(mesh.blocks)
@@ -41,7 +43,7 @@ function _primary_recombine_mixed(mesh::Elements.MixedMesh;algorithm=:blossom,an
             spec.order==1 || continue
             for column in axes(block.nodes,2)
                 owner=data.block_entities[bi][column]
-                haskey(data.entities,(2,Int(owner))) || throw(ArgumentError("missing actual Surface entity"))
+                haskey(entities,(2,Int(owner))) || throw(ArgumentError("missing actual Surface entity"))
                 push!(get!(()->Tuple{Int,Int}[],groups,owner),(bi,column))
             end
         end
@@ -85,7 +87,7 @@ function _primary_recombine_mixed(mesh::Elements.MixedMesh;algorithm=:blossom,an
             push!(quad_physical,source.tags[source_column])
             push!(get!(()->UInt64[],previous_quad,Tuple(sort(nodes))),data.external_element_tags[bi][source_column])
         end
-        entity=data.entities[(2,Int(owner))]
+        entity=entities[(2,Int(owner))]
         boundary=boundary_curves===nothing ? entity.boundaries : get(boundary_curves,Int(owner),Int32[])
         embedded=embedded_curves===nothing ? entity.embedded_curves : get(embedded_curves,Int(owner),Int32[])
         protected=Set{Tuple{Int32,Int32}}();embedded_edges=Set{Tuple{Int32,Int32}}()
