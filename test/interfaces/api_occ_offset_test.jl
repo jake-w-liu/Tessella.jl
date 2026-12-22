@@ -1,238 +1,138 @@
-# `model.occ.offsetCurve` — `BRepOffsetAPI_MakeOffset` with `GeomAbs_Arc`
-# joins. A positive offset grows a closed planar wire (Gmsh 4.15.2, either
-# winding); adjacent offsets trim to a mutual intersection or bridge through
-# a |offset|-radius arc centered on the shared vertex. An open wire is
-# refused: Gmsh builds the closed contour around it (both sides, round ends).
-# Upstream `_multiBind` returns only the offset edges (dim-1 tags); the wire
-# itself stays unbound.
+# `model.occ.offset_curve`, `add_thick_solid` and `defeature` against Gmsh
+# 4.15.2 (`BRepOffsetAPI_MakeOffset`, `MakeThickSolid`, `BRepAlgoAPI_Defeature`).
+const A = Tessella.API
+const occ = A.model.occ
 
-using Test
-using Tessella
-const A=Tessella.API
-const M=Tessella.Model
-
-function _occ_setup()
-    A.initialize()
-    return A.model.occ
+fresh() = (A.initialize(); A.option("General.Terminal", 0))
+points(P) = [occ.add_point(p...) for p in P]
+closed(p) = [occ.add_line(p[i], p[mod1(i + 1, end)]) for i in eachindex(p)]
+polygon(P...) = occ.add_curve_loop(closed(points([(x, y, 0) for (x, y) in P])))
+mass(d, t) = occ.get_mass(d, t)
+counts() = (occ.synchronize(); [length(A.model.get_entities(d)) for d in 0:3])
+function unchanged(message, call)
+    kernel = A._with_model(m -> m.occ_kernel); before = deepcopy(kernel)
+    @test_throws message call()
+    @test kernel == before
 end
 
-_current_model()=A._with_model(identity)
-
-function _errtext(f)
-    try
-        f()
-    catch err
-        return sprint(showerror,err)
+const SQUARE = ((0, 0), (1, 0), (1, 1), (0, 1))
+function filleted_square()               # a loop keeps the curves it was built from
+    l = closed(points([(x, y, 0) for (x, y) in SQUARE]))
+    w = occ.add_curve_loop(l)
+    occ.fillet_2d(l[1], l[2], 0.2)
+    return w
+end
+function half_disk()
+    a, c, b = points(((0, -1, 0), (0, 0, 0), (0, 1, 0)))
+    return occ.add_curve_loop([occ.add_line(a, b), occ.add_circle_arc(b, c, a)])
+end
+circle(r) = occ.add_curve_loop([occ.add_circle(0, 0, 0, r)])
+# A positive offset grows a loop, wound either way, with arcs about its corners.
+@testset "$name offset by $offset" for (name, build, offset, kinds, len, box, centers) in (
+        ("square", () -> polygon(SQUARE...), -0.1, "LLLL", 3.2, (0.1, 0.1, 0.9, 0.9), []),
+        ("square", () -> polygon(SQUARE...), 0.1, "LCLCLCLC", 4 + 0.2π, (-0.1, -0.1, 1.1, 1.1), [(1, 0), (1, 1), (0, 1), (0, 0)]),
+        ("clockwise square", () -> polygon(reverse(SQUARE)...), 0.1, "LCLCLCLC", 4 + 0.2π, (-0.1, -0.1, 1.1, 1.1), nothing),
+        ("filleted square", filleted_square, -0.1, "LLLL", 3.2, (0.1, 0.1, 0.9, 0.9), []),
+        ("filleted square", filleted_square, 0.1, "LCLCLCLC", 4 + 0.2π, (-0.1, -0.1, 1.1, 1.1), nothing),
+        ("circle", () -> circle(2), -0.5, "C", 3π, (-1.5, -1.5, 1.5, 1.5), [(0, 0)]),
+        ("circle", () -> circle(2), 0.5, "C", 5π, (-2.5, -2.5, 2.5, 2.5), [(0, 0)]),
+        ("half disk", half_disk, 0.1, "LCCC", 2 + 1.1π + 0.1π, (-0.1, -1.1, 1.1, 1.1), [(0, 1), (0, 0), (0, -1)]),
+        # the inner corner at (1/2, 1/2) is rounded inwards
+        ("L", () -> polygon((0, 0), (1, 0), (1, 1), (0.5, 1), (0.5, 0.5), (0, 0.5)), -0.1, nothing, 3 + 0.05π,
+            (0.1, 0.1, 0.9, 0.9), [(0.5, 0.5)]))
+    fresh()
+    out = occ.offset_curve(build(), offset); occ.synchronize()
+    @test all(first.(out) .== 1)
+    c = last.(out)
+    types = [A.model.get_type(1, t) for t in c]
+    kinds === nothing || @test join(first.(types)) == kinds
+    @test sum(mass(1, t) for t in c) ≈ len rtol = 1e-12
+    ends = [last.(A.model.get_boundary([(1, t)], false, true)) for t in c]
+    @test all(ends[i][2] == ends[mod1(i + 1, end)][1] for i in eachindex(ends))
+    boxes = reduce(hcat, [collect(occ.get_bounding_box(1, t)) for t in c])
+    @test [minimum(boxes[1:2, :]; dims=2); maximum(boxes[4:5, :]; dims=2)] ≈ collect(box) atol = 1e-12
+    centers === nothing && continue
+    found = map(c[types.=="Circle"]) do t       # x + ρ n
+        s = sum(A.model.get_parametrization_bounds(1, t)) / 2
+        r = 1 / only(A.model.get_curvature(1, t, s))
+        A.model.get_value(1, t, s) + r^2 * A.model.get_second_derivative(1, t, s) / norm(A.model.get_derivative(1, t, s))^2
     end
-    return ""
+    @test length(found) == length(centers)
+    @test all(isapprox(p, [q..., 0]; atol=1e-6) for (p, q) in zip(found, centers))
 end
 
-function _unit_square(occ)
-    p1=occ.add_point(0.0,0.0,0.0); p2=occ.add_point(1.0,0.0,0.0)
-    p3=occ.add_point(1.0,1.0,0.0); p4=occ.add_point(0.0,1.0,0.0)
-    es=[occ.add_line(p1,p2),occ.add_line(p2,p3),
-        occ.add_line(p3,p4),occ.add_line(p4,p1)]
-    return es,occ.add_curve_loop(es)
-end
-
-@testset "occ.offsetCurve closed polygon (trim joins)" begin
-    occ=_occ_setup()
-    es,lp=_unit_square(occ)
-    out=occ.offset_curve(lp,-0.1)
-    # A negative offset shrinks a closed wire — inner square [0.1,0.9]^2.
-    @test length(out)==4
-    @test all(d==1 for (d,_) in out)
-    occ.synchronize(); m=_current_model()
-    spans=[(t0=m.curve_geometry[t].t0,t1=m.curve_geometry[t].t1)
-        for (_,t) in out]
-    @test all(s.t1-s.t0≈0.8 for s in spans)
-    # Inward corners: (0.1,0.1) (0.9,0.1) (0.9,0.9) (0.1,0.9)
-    g=m.curve_geometry[out[1][2]]
-    @test g.occ===:line && collect(g.dir)≈[1.0,0.0,0.0]
-    @test collect(g.origin)≈[0.0,0.1,0.0]
-    # Edges chain head-to-tail through shared fresh vertices.
-    for k in 1:4
-        t=out[k][2]; tn=out[mod1(k+1,4)][2]
-        @test m.curves[t][2]==m.curves[tn][1]
-    end
-    # All four new vertices are the inner corners.
-    pts=[m.points[m.curves[t][1]] for (_,t) in out]
-    for c in ((0.1,0.1,0.0),(0.9,0.1,0.0),(0.9,0.9,0.0),(0.1,0.9,0.0))
-        @test any(p->isapprox(collect(p),collect(c);atol=1e-12),pts)
-    end
-end
-
-@testset "occ.offsetCurve outward polygon (arc joins)" begin
-    occ=_occ_setup()
-    es,lp=_unit_square(occ)
-    out=occ.offset_curve(lp,0.1)
-    @test length(out)==8                     # 4 lines + 4 corner arcs
-    occ.synchronize(); m=_current_model()
-    kinds=[m.curve_geometry[t].occ for (_,t) in out]
-    @test kinds==[:line,:circle,:line,:circle,:line,:circle,:line,:circle]
-    # Arc joins are centered on the original corners, radius |o|, quarter.
-    for (_,t) in out[2:2:8]
-        g=m.curve_geometry[t]
-        @test g.r≈0.1 atol=1e-12
-        @test g.t1-g.t0≈pi/2 atol=1e-12
-    end
-    @test collect(m.curve_geometry[out[2][2]].center)≈[1.0,0.0,0.0]
-    @test collect(m.curve_geometry[out[8][2]].center)≈[0.0,0.0,0.0]
-    # Tangent continuity: line end tangent == arc start tangent.
-    for k in (2,4,6,8)
-        ga=m.curve_geometry[out[k][2]]; gl=m.curve_geometry[out[k-1][2]]
-        tl=M._occ_circle_derivative(ga,ga.t0)
-        @test abs(tl[3])<1e-12 && abs(abs(tl[1])+abs(tl[2])-0.1)<1e-9
-        @test gl.occ===:line
+@testset "rejected offsets change nothing" begin
+    fresh()
+    l = closed(points(((5, 0, 0), (6, 0, 0), (6, 1, 0))))
+    # Gmsh returns the closed contour around an open wire
+    open = occ.add_wire(l[1:2])
+    a, m, b = points(((-2, 0, 0), (0, 0, 0), (0, 1, 0)))
+    oval = occ.add_wire([occ.add_ellipse_arc(a, m, a, b)])
+    p = points(((0, 0, 0), (1, 0, 0), (1, 0, 1), (1, 1, 1)))
+    bent = occ.add_wire([occ.add_line(p[i], p[i+1]) for i in 1:3])
+    for (message, w, offset) in (("Unknown OpenCASCADE curve loop", 999, 0.1), ("open wire", open, 0.1), ("open wire", open, -0.1),
+            ("only line and circle", oval, 0.1), ("not planar", bent, 0.1), ("offset swallows", circle(0.05), -0.1))
+        unchanged(message, () -> occ.offset_curve(w, offset))
     end
 end
 
-@testset "occ.offsetCurve closed circle" begin
-    occ=_occ_setup()
-    c=occ.add_circle(0.0,0.0,0.0,2.0)
-    lp=occ.add_curve_loop([c])
-    out=occ.offset_curve(lp,-0.5)
-    @test length(out)==1
-    occ.synchronize(); m=_current_model()
-    g=m.curve_geometry[out[1][2]]
-    @test g.occ===:circle
-    @test g.r≈1.5
-    @test g.t1-g.t0≈2pi
-    # Vertices of a closed result coincide (single vertex both ends).
-    @test m.curves[out[1][2]][1]==m.curves[out[1][2]][2]
-end
-
-@testset "occ.offsetCurve open wire and mixed members" begin
-    occ=_occ_setup()
-    # Open L: Gmsh 4.15.2 offsets it into the closed contour around it, by
-    # +0.1 or -0.1 alike (9 edges, length 4.585398, box [-0.1,1.1]^2). Only
-    # one side was offset (two lines), another curve; refused now, with
-    # nothing bound.
-    p1=occ.add_point(0.0,0.0,0.0); p2=occ.add_point(1.0,0.0,0.0)
-    p3=occ.add_point(1.0,1.0,0.0)
-    e1=occ.add_line(p1,p2); e2=occ.add_line(p2,p3)
-    w=occ.add_wire([e1,e2])
-    nb=length(occ.get_entities(1))
-    for o in (0.1,-0.1)
-        @test occursin("open wire",_errtext(()->occ.offset_curve(w,o)))
+# No face excluded offsets the solid itself (it was made a hollow box). The
+# rim of an open shell faces like the excluded face; for a box face used
+# reversed it was turned inwards.
+@testset "thick solids of boxes" begin
+    for (size, faces, d, volume, moved) in (((2, 2, 2), Int[], -0.2, 1.6^3, false), ((2, 2, 2), [6], -0.2, 8 - 1.6^2 * 1.8, false),
+            ((2, 3, 4), [1], -0.25, 8.6875, false), ((2, 3, 4), [1], -0.25, 8.6875, true), ((2, 3, 4), [6], -0.25, 9.9375, true))
+        fresh()
+        o = moved ? (1000, -500, 200) : (0, 0, 0)
+        occ.add_box(o..., size...)
+        moved && occ.rotate([(3, 1)], o..., 1, 1, 0, 0.7)
+        @test occ.add_thick_solid(1, faces, d) == 2
+        @test mass(3, 2) ≈ volume rtol = 1e-11
+        @test counts() == [16, 24, 12, 2]
+        @test length(occ.get_surface_loops(2)[1]) == 1
+        isempty(faces) && @test collect(occ.get_bounding_box(3, 2)) ≈ [0.2, 0.2, 0.2, 1.8, 1.8, 1.8] atol = 1e-6
     end
-    @test length(occ.get_entities(1))==nb
-    # D-shape: line + semicircle (center origin, bulge +x), inward offset
-    # trims the arc, outward (+0.1) adds quarter-round caps at both ends.
-    occ=_occ_setup()
-    q1=occ.add_point(0.0,-1.0,0.0); q2=occ.add_point(0.0,1.0,0.0)
-    qC=occ.add_point(0.0,0.0,0.0)
-    ln=occ.add_line(q1,q2)
-    arc=occ.add_circle_arc(q2,qC,q1)
-    lp=occ.add_curve_loop([ln,arc])
-    out=occ.offset_curve(lp,0.1)
-    @test length(out)==4
-    occ.synchronize(); m=_current_model()
-    kinds=[m.curve_geometry[t].occ for (_,t) in out]
-    @test kinds==[:line,:circle,:circle,:circle]
-    gm=m.curve_geometry[out[3][2]]
-    @test gm.r≈1.1
-    @test collect(m.curve_geometry[out[2][2]].center)≈[0.0,1.0,0.0]
-    @test collect(m.curve_geometry[out[4][2]].center)≈[0.0,-1.0,0.0]
 end
 
-@testset "occ.offsetCurve reflex corner" begin
-    occ=_occ_setup()
-    # CCW L-shape with a reflex vertex at (0.5,0.5): inward offset rounds
-    # the notch with a vertex-centered arc instead of a trim.
-    ps=[(0.0,0.0,0.0),(1.0,0.0,0.0),(1.0,1.0,0.0),
-        (0.5,1.0,0.0),(0.5,0.5,0.0),(0.0,0.5,0.0)]
-    pt=[occ.add_point(p...) for p in ps]
-    es=[occ.add_line(pt[i],pt[mod1(i+1,6)]) for i in 1:6]
-    lp=occ.add_curve_loop(es)
-    out=occ.offset_curve(lp,-0.1)
-    @test length(out)==7
-    occ.synchronize(); m=_current_model()
-    kinds=[m.curve_geometry[t].occ for (_,t) in out]
-    @test count(==(:circle),kinds)==1
-    gi=findfirst(==(:circle),kinds)
-    g=m.curve_geometry[out[gi][2]]
-    @test collect(g.center)≈[0.5,0.5,0.0]
-    @test g.r≈0.1
-    @test g.t1-g.t0≈pi/2 atol=1e-12
-end
-
-@testset "occ.offsetCurve guards and atomicity" begin
-    occ=_occ_setup()
-    @test occursin("Unknown OpenCASCADE curve loop",
-        _errtext(()->occ.offset_curve(999,0.1)))
-    # Unsupported member kind.
-    p1=occ.add_point(-2.0,0.0,0.0); p2=occ.add_point(0.0,0.0,0.0)
-    pm=occ.add_point(2.0,0.0,0.0); p3=occ.add_point(0.0,1.0,0.0)
-    el=occ.add_ellipse_arc(p1,p2,pm,p3)
-    w=occ.add_wire([el])
-    @test occursin("only line and circle",_errtext(()->occ.offset_curve(w,0.1)))
-    # Non-planar wire.
-    a=occ.add_point(0.0,0.0,0.0); b=occ.add_point(1.0,0.0,0.0)
-    c=occ.add_point(1.0,0.0,1.0); d=occ.add_point(1.0,1.0,1.0)
-    n1=occ.add_line(a,b); n2=occ.add_line(b,c); n3=occ.add_line(c,d)
-    nw=occ.add_wire([n1,n2,n3])
-    @test occursin("not planar",_errtext(()->occ.offset_curve(nw,0.1)))
-    # A wire built before fillet_2d keeps its original curves (the fillet
-    # binds new trimmed curves under the old tags, as Gmsh does): Gmsh
-    # offsets the original open L into its 9-edge contour (4.585398);
-    # an open wire is refused here.
-    x=occ.add_point(0.0,5.0,0.0); y=occ.add_point(1.0,5.0,0.0)
-    z=occ.add_point(1.0,6.0,0.0)
-    fa=occ.add_line(x,y); fb=occ.add_line(y,z)
-    dw=occ.add_wire([fa,fb])
-    occ.fillet_2d(fa,fb,0.2)
-    @test occursin("open wire",_errtext(()->occ.offset_curve(dw,0.1)))
-    # Offset swallowing a circle (a negative offset shrinks it).
-    sc=occ.add_circle(0.0,0.0,0.0,0.05)
-    sl=occ.add_curve_loop([sc])
-    @test occursin("offset swallows",_errtext(()->occ.offset_curve(sl,-0.1)))
-    # Failed calls bind nothing.
-    occ.synchronize(); m=_current_model()
-    kernel=m.occ_kernel
-    @test !isempty(m.curves)
-    nb=length(kernel.bindings)
-    _errtext(()->occ.offset_curve(999,0.1))
-    _errtext(()->occ.offset_curve(w,0.1))
-    @test length(kernel.bindings)==nb
-end
-
-@testset "occ.offsetCurve: a positive offset grows a closed wire like Gmsh" begin
-    # Gmsh 4.15.2: a unit square by +0.1, wound either way, is the 8-edge
-    # rounded square of length 4 + 0.2π spanning [-0.1,1.1]; by -0.1 the
-    # inner square of length 3.2; a radius-2 circle by +0.5 has radius 2.5.
-    for (cw,o,n,len,lo,hi) in ((false,0.1,8,4+0.2π,-0.1,1.1),
-                               (true,0.1,8,4+0.2π,-0.1,1.1),
-                               (false,-0.1,4,3.2,0.1,0.9))
-        occ=_occ_setup()
-        P=[(0.0,0.0),(1.0,0.0),(1.0,1.0),(0.0,1.0)]
-        cw && reverse!(P)
-        p=[occ.add_point(x,y,0.0) for (x,y) in P]
-        lp=occ.add_curve_loop([occ.add_line(p[i],p[mod1(i+1,4)]) for i in 1:4])
-        out=occ.offset_curve(lp,o); occ.synchronize()
-        @test length(out)==n
-        @test sum(occ.get_mass(1,t) for (_,t) in out)≈len rtol=1e-12
-        boxes=[occ.get_bounding_box(1,t) for (_,t) in out]
-        @test minimum(b[1] for b in boxes)≈lo atol=1e-12
-        @test maximum(b[4] for b in boxes)≈hi atol=1e-12
+@testset "thick solids: a prism, tags and errors" begin
+    # a right triangle shrinks about its incentre by 1 - d/r
+    fresh()
+    s = occ.add_plane_surface([polygon((0, 0), (3, 0), (0, 2))])
+    v = occ.extrude([(2, s)], 0, 0, 1)[2][2]
+    r = (5 - sqrt(13)) / 2
+    @test mass(3, occ.add_thick_solid(v, Int[], -0.2)) ≈ 3 * (1 - 0.2 / r)^2 * 0.6 rtol = 1e-12
+    fresh()
+    occ.add_box(5, 0, 0, 1, 1, 1)
+    @test occ.add_thick_solid(1, Int[], -0.1; tag=0) == 2       # unset, like _multiBind
+    @test occ.add_thick_solid(1, Int[], -0.1; tag=7) == 7
+    @test occ.add_box(0, 0, 0, 1, 1, 1; tag=0) == 0
+    rod = occ.add_cylinder(0, 0, 0, 0, 0, 2, 1)
+    # Gmsh rounds outward offsets with cylinders and spheres
+    for (message, volume, faces, d, options) in (
+            ("already exists", 1, Int[], -0.1, (; tag=0)), ("already exists", 1, [6], -0.1, (; tag=1)),
+            ("outward", 1, [6], 0.2, (;)), ("outward", 1, Int[], 0.2, (;)), ("planar", rod, Int[], -0.1, (;)),
+            ("unknown", 99, Int[], -0.1, (;)), (ArgumentError, 1, Int[], 0.0, (;)), ("not a face", 1, [99], -0.1, (;)))
+        unchanged(message, () -> occ.add_thick_solid(volume, faces, d; options...))
     end
-    occ=_occ_setup()
-    out=occ.offset_curve(occ.add_curve_loop([occ.add_circle(0,0,0,2.0)]),0.5)
-    occ.synchronize()
-    @test _current_model().curve_geometry[only(out)[2]].r≈2.5
 end
 
-@testset "occ.offsetCurve: a loop built before fillet_2d keeps its curves" begin
-    # Gmsh 4.15.2: the unit square's loop, after fillet_2d of two of its
-    # lines, still offsets as the square (by -0.1: 4 edges of length 3.2;
-    # by +0.1: 8 edges of length 4 + 0.2π). The fillet trimmed the loop's
-    # own curves in place before.
-    for (o,n,len) in ((-0.1,4,3.2),(0.1,8,4+0.2π))
-        occ=_occ_setup()
-        es,lp=_unit_square(occ)
-        occ.fillet_2d(es[1],es[2],0.2)
-        out=occ.offset_curve(lp,o)
-        @test length(out)==n
-        @test sum(occ.get_mass(1,t) for (_,t) in out)≈len rtol=1e-12
+# The volume is released before the healed solid is bound above the remaining
+# maxima, listed for shells, wires, points, curves, faces and volumes.
+@testset "defeature" begin
+    for (extra, maxima, n, v) in ((false, [1, 6, 8, 12, 6, 1], [8, 12, 6, 1], 1), (true, [3, 24, 32, 48, 23, 3], [16, 24, 12, 2], 3))
+        fresh()
+        occ.fuse([(3, occ.add_box(0, 0, 0, 1, 1, 1))], [(3, occ.add_box(0.3, 0.3, 1, 0.4, 0.4, 0.4))])
+        extra && occ.add_box(5, 0, 0, 1, 1, 1)
+        @test mass(3, 1) ≈ 1.064
+        boss = [f for (_, f) in occ.get_entities(2) if occ.get_center_of_mass(2, f)[3] > 1.0001]
+        @test occ._defeature_volumes([1], boss) == [(3, v)]
+        @test counts() == n && [occ.get_max_tag(d) for d in -2:3] == maxima
+        @test mass(3, v) ≈ 1 rtol = 1e-12
+    end
+    fresh()
+    occ.add_box(0, 0, 0, 1, 1, 1)
+    for (message, volumes, faces) in (("unknown", [(3, 99)], [1]), ("not a face", [(3, 1)], [99]), ("no faces", [(3, 1)], Int[]),
+            (ArgumentError, [(3, 1)], [6]))         # the other planes close no solid
+        unchanged(message, () -> occ.defeature(volumes, faces))
     end
 end
