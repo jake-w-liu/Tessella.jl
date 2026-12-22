@@ -637,7 +637,7 @@ function _model_transfinite_volume_production(m,t,mesh,bindings,input,geometry_p
         # this mesh bit for bit: copy it instead of meshing the block twice.
         geometry=_model_transfinite_geometry_repeat(m,t,mesh,actual_faces,caller)
         geometry===nothing && (geometry=_mesh_model_volume(m,t;_mesh_input=nothing,
-            _geometry_points=nothing,_boundary_regrade=false))
+            _geometry_points=nothing))
         nnodes(geometry)==nnodes(mesh) &&
             _model_transfinite_volume_cells(geometry)==_model_transfinite_volume_cells(mesh) ||
             throw(ArgumentError("$caller: geometry volume does not share actual emitter events"))

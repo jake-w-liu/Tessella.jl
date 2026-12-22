@@ -533,8 +533,7 @@ function _extrude_bl_srcmesh(m::GeoModel,stag::Int;
                              size_field=nothing,_mesh_input=nothing,
                              _mesh1d_options=nothing)
     mesh=mesh_model_surface(m,stag;
-        size_field=size_field,_mesh_input=_mesh_input,
-        _boundary_regrade=false,_mesh1d_options=_mesh1d_options,
+        size_field=size_field,_mesh_input=_mesh_input,_mesh1d_options=_mesh1d_options,
         _return_surface_production=true)
     return mesh isa Mesh || mesh isa MixedMesh ? mesh : mesh.mesh
 end
@@ -2033,8 +2032,7 @@ function _extrude_top_mesh(m::GeoModel,t::Int,params::_GeoExtrudeParams,
                 _mesh_input=_mesh_input) :
             mesh_model_surface(m,src;min_angle_deg=min_angle_deg,
                 max_periodic_passes=max_periodic_passes,
-                size_field=size_field,_mesh_input,
-                _boundary_regrade=false)) :
+                size_field=size_field,_mesh_input)) :
         source_mesh
     ensured=_extrude_bl_ensure_srcmesh!(m,2,t,caller,srcmesh)
     ensured===nothing || (spec=ensured)
@@ -2238,7 +2236,7 @@ function _extrude_volume_sweep(m::GeoModel,t::Int,params::_GeoExtrudeParams,
     srcmesh=source_mesh!==nothing ? source_mesh :
         spec isa NamedTuple && get(spec,:bl3d,false) ?
         _extrude_bl_srcmesh(m,src;_mesh_input=input) :
-        mesh_model_surface(m,src;_mesh_input=input,_boundary_regrade=false)
+        mesh_model_surface(m,src;_mesh_input=input)
     ensured=_extrude_bl_ensure_srcmesh!(m,3,t,caller,srcmesh)
     ensured===nothing || (spec=ensured)
     us=_extrude_level_us(params)

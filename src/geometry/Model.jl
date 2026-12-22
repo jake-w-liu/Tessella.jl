@@ -6855,7 +6855,7 @@ const _CURVED_BOUNDARY_QUAD_HALVES=(
 function _model_curved_boundary_surface_faces!(
         claimed_faces,mesh_boundary_faces,
         m::GeoModel,mesh,surface::Int,caller::AbstractString)
-    generated=mesh_model_surface(m,surface;_boundary_regrade=false)
+    generated=mesh_model_surface(m,surface)
     # Generated rows and the volume's boundary faces share producer
     # arithmetic; snap keys to the same fifteen-digit store canonicalization
     # so only genuine evaluation noise welds.
@@ -7295,7 +7295,7 @@ function _model_projection_volume_surface_faces!(
         # `mesh_model_volume` passes the recovered triangles explicitly.
         # In-assembly produce: boundary Curve products are live transport
         # sources, so the metric producer may not regrade them here.
-        generated=mesh_model_surface(m,surface;_boundary_regrade=false)
+        generated=mesh_model_surface(m,surface)
         targets=[ntuple(slot->_model_mesh_coordinate(
                      generated,generated.tris[slot,cell]),3)
                  for cell in 1:ntris(generated)]
@@ -7747,8 +7747,7 @@ function _model_volume_to_mixed(m::GeoModel,mesh,volume::Int;
     explicit_geometry=(nonew!==nothing || isempty(m.volumes[volume]) ||
         (_implicit_volume_surface(m,volume) &&
          !_model_volume_uses_meshadapt(m,volume,caller))) ? nothing :
-        _model_explicit_volume_geometry(m,volume,caller;_mesh_input,
-            _boundary_regrade=false,_extrude_scope)
+        _model_explicit_volume_geometry(m,volume,caller;_mesh_input,_extrude_scope)
     if nonew===nothing
         domain_surface=explicit_geometry===nothing ?
             _volume_surface(m,volume,caller) : explicit_geometry.surface
@@ -8203,7 +8202,6 @@ function _mesh_model_surface_once(m::GeoModel,t::Int,forced,min_angle_deg,
                                   _mesh_element_high_water=UInt64(0),
                                   _return_surface_production=false,
                                   _geometry_points=nothing,
-                                  _boundary_regrade::Bool=true,
                                   param_sizes::Dict{Tuple{Int,Float64},
                                                    Float64}=
                                       Dict{Tuple{Int,Float64},Float64}(),
@@ -8217,7 +8215,7 @@ function _mesh_model_surface_once(m::GeoModel,t::Int,forced,min_angle_deg,
     # Compile an unstructured producer only after transfinite admission fails.
     (Base.inferencebarrier(_mesh_model_surface_unstructured_once)(m,t,forced,min_angle_deg,caller;
         size_field,_mesh1d_options,_mesh_input,_mesh_node_high_water,_mesh_element_high_water,
-        _return_surface_production,_geometry_points,_boundary_regrade,param_sizes,_periodic_positions))::Tuple{Union{Mesh,MixedMesh,_ModelSurfaceProduction},Vector{NTuple{2,Int}}}
+        _return_surface_production,_geometry_points,param_sizes,_periodic_positions))::Tuple{Union{Mesh,MixedMesh,_ModelSurfaceProduction},Vector{NTuple{2,Int}}}
 end
 
 function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_angle_deg,
@@ -8230,7 +8228,6 @@ function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_ang
                                   _mesh_element_high_water=UInt64(0),
                                   _return_surface_production=false,
                                   _geometry_points=nothing,
-                                  _boundary_regrade::Bool=true,
                                   param_sizes::Dict{Tuple{Int,Float64},
                                                    Float64}=
                                       Dict{Tuple{Int,Float64},Float64}(),
@@ -8251,7 +8248,7 @@ function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_ang
     algorithm==1 && return _gmsh_native_builtin_plane_orientation(m,t,
         ((Base.inferencebarrier(_meshadapt_surface_algorithm_mesh)(m,t,caller;
         size_field,_mesh_input,_mesh1d_options,_mesh_node_high_water,
-        _mesh_element_high_water,_boundary_regrade))::_ModelSurfaceProduction),caller),
+        _mesh_element_high_water))::_ModelSurfaceProduction),caller),
         get(m.embeds,(2,t),NTuple{2,Int}[])
     # Upstream's algorithm 7 (BAMG) selects the native metric-driven surface
     # construction: the conforming tensor-bisection producer, fed by the
@@ -8263,8 +8260,7 @@ function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_ang
         size_field=size_field,_mesh_input=_mesh_input,
         _mesh1d_options=_mesh1d_options,
         _mesh_node_high_water=_mesh_node_high_water,
-        _mesh_element_high_water=_mesh_element_high_water,
-        _boundary_regrade=_boundary_regrade))::_ModelSurfaceProduction),caller),
+        _mesh_element_high_water=_mesh_element_high_water))::_ModelSurfaceProduction),caller),
         get(m.embeds,(2,t),NTuple{2,Int}[])
     geometry=get(m.surface_geometry,t,nothing)
     builtin_plane=_surface_type(m,t)===:plane &&
@@ -9131,8 +9127,7 @@ end
 # preserves those faces exactly instead of selecting a volume-local diagonal.
 function _model_transfinite_quadtri(m::GeoModel,t::Int,mesh::MixedMesh,
                                     boundaries,caller::AbstractString;_mesh_input=nothing)
-    parts=[(abs(s),mesh_model_surface(m,abs(s);_mesh_input,
-        _boundary_regrade=false)) for s in boundaries]
+    parts=[(abs(s),mesh_model_surface(m,abs(s);_mesh_input)) for s in boundaries]
     return _transfinite_quadtri(mesh,parts;caller="$caller: TransfQuadTri Volume[$t]")
 end
 
@@ -10483,7 +10478,6 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
                             _mesh_element_high_water=UInt64(0),
                             _return_surface_production=false,
                             _geometry_points=nothing,
-                            _boundary_regrade::Bool=true,
                             _mesh1d_options::Union{Nothing,_ModelMesh1DOptions}=nothing)
     caller="mesh_model_surface"
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
@@ -10580,8 +10574,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
             m,Int(surface_constraint.master_entity);
             min_angle_deg=min_angle_deg,
             max_periodic_passes=max_periodic_passes,size_field=size_field,
-            _extrude_scope=_extrude_scope,_mesh1d_options=options,
-            _boundary_regrade=_boundary_regrade)
+            _extrude_scope=_extrude_scope,_mesh1d_options=options)
         output=_model_periodic_surface_mesh(
             m,master_mesh,surface_constraint,caller)
         return _recombine3d_fold_surface_part(m,t,
@@ -10644,8 +10637,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
                 _constrained_chart=constrained_chart,
                 _mesh1d_options=options,
                 _mesh_node_high_water=_mesh_node_high_water,
-                _mesh_element_high_water=_mesh_element_high_water,
-                _boundary_regrade=_boundary_regrade))::_ModelSurfaceProduction)
+                _mesh_element_high_water=_mesh_element_high_water))::_ModelSurfaceProduction)
             mesh=production.mesh
             diag=validate(mesh)
             diag.ok || throw(ErrorException(
@@ -10807,7 +10799,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
             param_sizes=param_sizes,_mesh1d_options=options,_mesh_input,
             _mesh_node_high_water,_mesh_element_high_water,
             _return_surface_production,_geometry_points,
-            _boundary_regrade,_periodic_positions=periodic_positions)
+            _periodic_positions=periodic_positions)
         if mesh isa _ModelSurfaceGeometryProduction
             production=mesh;mesh=production.production.mesh
         elseif mesh isa _ModelSurfaceProduction
@@ -11395,8 +11387,7 @@ function _model_volume_surface_mesh(m::GeoModel,surface::Int,
         algorithm in (1,7) && return producer(m,surface,
             caller;size_field=get(kwargs,:size_field,nothing),
             _mesh_input=get(kwargs,:_mesh_input,nothing),
-            _mesh1d_options=get(kwargs,:_mesh1d_options,nothing),
-            _boundary_regrade=get(kwargs,:_boundary_regrade,true)).mesh
+            _mesh1d_options=get(kwargs,:_mesh1d_options,nothing)).mesh
         return _model_occ_curved_surface_mesh(m,surface,caller;
             initial_only=algorithm==3,sized_algorithm=algorithm,
             size_field=get(kwargs,:size_field,nothing),
@@ -11408,7 +11399,7 @@ end
 function _model_explicit_volume_geometry(
     m::GeoModel,t::Int,caller::AbstractString;
     size_field::Union{Nothing,AbstractSizeField}=nothing,
-    _mesh_input=nothing,_mesh1d_options=nothing,_boundary_regrade::Bool=true,
+    _mesh_input=nothing,_mesh1d_options=nothing,
     _extrude_scope=nothing)
     boundaries=_model_volume_boundary_surfaces(m,t,caller)
     isempty(boundaries) && throw(ArgumentError(
@@ -11430,8 +11421,7 @@ function _model_explicit_volume_geometry(
                 (produced=get(_extrude_scope.surfaces,surface,nothing))
             produced===nothing ?
                 _model_volume_surface_mesh(m,surface,caller;size_field=size_field,
-                    _mesh_input,_mesh1d_options,
-                    _boundary_regrade=_boundary_regrade) : produced
+                    _mesh_input,_mesh1d_options) : produced
         end
     end
     for signed_surface in boundaries
@@ -11640,8 +11630,7 @@ function _volume_surface(m::GeoModel,t::Int,caller::AbstractString="mesh_model_v
             "recreate the Boolean in a fresh GeoModel"))
         return _boolean_result_surface(m,t,caller)
     elseif !isempty(m.volumes[t])
-        geometry=_model_explicit_volume_geometry(m,t,caller;
-            _boundary_regrade=false)
+        geometry=_model_explicit_volume_geometry(m,t,caller)
         probe=_model_explicit_volume_fill(geometry.surface,t,caller)
         _model_certify_explicit_volume_semantics(
             probe,t,geometry.expected_volume,geometry.comparison_scale,caller)
@@ -11683,8 +11672,7 @@ function mesh_model_volume(m::GeoModel, tag::Integer;
                            _mesh_element_high_water::UInt64=UInt64(0),
                            _periodic_surface_pairs=nothing,
                            _optimize_pyramids::Float64=0.0,
-                           _geometry_points=nothing,
-                           _boundary_regrade::Bool=true)
+                           _geometry_points=nothing)
     # The surface product of this pass, for size fields that read the
     # boundary mesh of the volume being meshed (Extend's SurfacesList). It is
     # the record of this pass only: the caller's own (none at the top) comes
@@ -11702,7 +11690,6 @@ function mesh_model_volume(m::GeoModel, tag::Integer;
                                   _extrude_working_model=_extrude_working_model,_mesh_input,
                                   _native_initial_births=births,_geometry_points,
                                   _periodic_surface_pairs,_optimize_pyramids,
-                                  _boundary_regrade=_boundary_regrade,
                                   _mesh1d_options=_model_algorithm_size_options(
                                       m,_mesh1d_options,"mesh_model_volume"))
         return _return_volume_production ?
@@ -11826,7 +11813,6 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
                             _mesh_input=nothing,_mesh1d_options=nothing,
                             _periodic_surface_pairs=nothing,
                             _optimize_pyramids::Float64=0.0,
-                            _boundary_regrade::Bool=true,
                             _native_initial_births=nothing,_geometry_points=nothing)
     caller="mesh_model_volume"
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
@@ -11914,8 +11900,7 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         (_implicit_volume_surface(m,t) &&
          !_model_volume_uses_meshadapt(m,t,caller))) ? nothing :
         _model_explicit_volume_geometry(m,t,caller;size_field=size_field,
-                                       _mesh_input,_mesh1d_options=options,
-                                       _boundary_regrade=_boundary_regrade)
+                                       _mesh_input,_mesh1d_options=options)
     periodic_surfaces=explicit_geometry===nothing ? ModelPeriodicConstraint[] :
         _model_volume_periodic_surface_constraints(m,t,caller)
     surface=explicit_geometry===nothing ? _volume_surface(m,t) :
@@ -11946,8 +11931,7 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             # (`allEmbeddedFaces`) — every sheet triangle is a face triangle,
             # so the volume keeps the embedded surface's full triangulation.
             sheet_mesh=mesh_model_surface(m,etag;size_field=size_field,
-                                         _mesh_input,_mesh1d_options=options,
-                                         _boundary_regrade=false)
+                                         _mesh_input,_mesh1d_options=options)
             # A recombined sheet carries quadrangles — face recovery needs
             # the folded triangles, the same 1-3 split the PLC boundary
             # sees.

@@ -97,7 +97,7 @@ function _extrude_quadtri_seam_index(m::GeoModel,r::Int,
     # through), not a fresh remesh that need not reproduce an unstructured
     # face.
     input=_mesh_input===nothing ? m.meshing.mesh_authority : _mesh_input
-    mesh=mesh_model_surface(m,root;_mesh_input=input,_boundary_regrade=false)
+    mesh=mesh_model_surface(m,root;_mesh_input=input)
     tolerance=_coherence_eps(m)
     origin=nnodes(mesh)==0 ? (0.0,0.0,0.0) :
         (mesh.coords[1,1],mesh.coords[2,1],mesh.coords[3,1])
@@ -270,7 +270,7 @@ function _extrude_quadtri_boundary_edges(m::GeoModel,t::Int,
         # A lateral of a NoNewVerts Region is read from the plan of this pass.
         surface=scope===nothing ? nothing : get(scope.surfaces,abs(signed),nothing)
         surface===nothing && (surface=mesh_model_surface(m,abs(signed);
-            _extrude_edges=edges,_boundary_regrade=false))
+            _extrude_edges=edges))
         coords=surface.coords
         if surface isa Mesh
             cells=surface.tris

@@ -68,69 +68,9 @@ function _mesh1d_options_with_inner_field(o::_ModelMesh1DOptions,field)
         o.optimize_threshold,o.optimize_netgen,o.aniso_max)
 end
 
-# meshGEdge's `F_Lc_aniso` dispatch: upstream reads the global
-# `CTX::mesh.algo2d == ALGO_2D_BAMG`. Tessella's metric producer additionally
-# requires every retained boundary edge of an algorithm-7 Surface to satisfy
-# a strict metric certificate, so a Curve also grades anisotropically when an
-# incident Surface resolves to algorithm 7 — the producer's requirement is
-# transported into the grading instead of relaxing the certificate.
-# Embedded Curves consume their host Surface's metric too. Keep this separate
-# from `_model_curve_faces`: boundary-only rules such as recombination parity
-# and minimum boundary counts must not gain synthetic topological adjacencies.
-function _model_curve_metric_faces(m::GeoModel,curve::Integer)
-    faces=_model_curve_faces(m,Int(curve))
-    isempty(m.embeds) && return faces
-    embedded_faces=Int[]
-    for ((dim,tag),items) in m.embeds
-        dim==2 && (1,Int(curve)) in items && push!(embedded_faces,tag)
-    end
-    isempty(embedded_faces) && return faces
-    # `_model_curve_faces` hands out the index's own list.
-    faces=copy(faces)
-    for face in sort!(unique!(embedded_faces))
-        face in faces || push!(faces,face)
-    end
-    return faces
-end
-
-function _model_curve_aniso_grading(m::GeoModel,curve::Integer)
-    m.meshing.algorithm_2d==7 && return true
-    return any(face->_model_curve_metric_algorithm(m,face) in (1,7),
-               _model_curve_metric_faces(m,curve))
-end
-
-# A Surface meshed by the native MeshAdapt port (a built-in plane) takes
-# Gmsh's own 1-D mesh: meshGEdge picks `F_Lc_aniso` only for a global
-# `Mesh.Algorithm = 7`, never for a per-Surface MeshAdapt (t5.geo's
-# `MeshAlgorithm Surface {31, 35} = 1` left Line 5 on the directional
-# primitive, its first node at 0.1 instead of Gmsh's 0.10000000000041645),
-# and no boundary certificate regrades it. It reports algorithm 0.
-function _model_curve_metric_algorithm(m,face)
-    algorithm=_surface_mesh_algorithm(m,face)
-    algorithm=algorithm==2 ? (_surface_type(m,face)===:plane ? 5 : 1) : algorithm
-    algorithm==1 && _gmsh_native_meshadapt_admitted(m,Int(face)) && return 0
-    return algorithm
-end
-
-function _model_curve_certificate_fields(m,curve,options,caller)
-    fields=Tuple{Int,Any}[]
-    inner=options.inner_field
-    inner isa _MetricScaledAniso && return fields
-    for face in _model_curve_metric_faces(m,curve)
-        algorithm=_model_curve_metric_algorithm(m,face)
-        if algorithm==1
-            field=_MetricIsotropicSize(_ModelAlgorithmBackgroundSize(m,2,
-                Int(face),options,nothing,caller))
-            push!(fields,(Int(face),field))
-        elseif algorithm==7
-            # A scalar background reaches the producer as its isotropic
-            # metric, which certifies these cells just as a tensor does.
-            push!(fields,(Int(face),
-                _metric_surface_algorithm_field(m,face,options,nothing,caller)))
-        end
-    end
-    return fields
-end
+# meshGEdge's `F_Lc_aniso` dispatch, `CTX::mesh.algo2d == ALGO_2D_BAMG`: the
+# model's algorithm decides, never one set on a single Surface.
+_model_curve_aniso_grading(m::GeoModel)=m.meshing.algorithm_2d==7
 
 _model_native_random_seed(seed::Integer) = UInt32(mod(seed,Int64(1)<<32))
 
@@ -1210,7 +1150,7 @@ function _model_curve_grade_params(m::GeoModel,curve::Integer,t0::Float64,
             hasproperty(occ,:dir) && t0==occ.t0 && t1==occ.t1 && t1>t0 &&
             first(m.curves[curve])!=last(m.curves[curve]) &&
             _point_store===nothing && _l1_bounds===nothing && !_skip_filter &&
-            !_model_curve_aniso_grading(m,curve)
+            !_model_curve_aniso_grading(m)
         return _model_occ_line_grade_params(m,Int(curve),occ,options,caller;
             _native_producer,_birth_rows=_native_producer)
     end
@@ -1257,27 +1197,7 @@ function _model_curve_grade_params_general(m::GeoModel,curve::Integer,t0::Float6
     # carries the parameter `u` (vertex-size interpolation and curvature), so
     # it reaches the kernel through `metric_function` rather than
     # `metric_at` — and unlike the scalar `F_Lc`, no `size_function` applies.
-    aniso=_model_curve_aniso_grading(m,curve)
-    inner=options.inner_field
-    # An incident Surface resolving to algorithm 7 certifies every retained
-    # boundary edge by its world-chord `metric_edge_length` (<=1.0, the BAMG
-    # unit bound). `mesh_curve` places nodes by metric integral, which can
-    # leave a chord remnant over the bound on strongly varying tensor fields
-    # — and once this phase has emitted the Curve products the certificate
-    # cannot be repaired without desynchronizing them. So when a tensor
-    # `inner_field` feeds an algorithm-7 face, measure the emitted
-    # parameters against the producer's own certificate field and re-place
-    # under a progressively tightened grading metric while a remnant
-    # persists — the same tightening the standalone producer applies, moved
-    # upstream of emission where regrading is still legal.
-    cert_fields=_model_curve_certificate_fields(m,curve,options,caller)
-    # Mesh.AnisoMax: grade under the bounded face metrics themselves.
-    seeded=_model_curve_bounded_grading(cert_fields,options.lc_factor)
-    seeded===nothing || (inner=seeded)
-    # A `_MetricScaledAniso` inner_field is the standalone producer's own
-    # regrade in flight — it owns the tightening, and measuring the emitted
-    # parameters against a cert built from the scaled field would scale the
-    # bound up with the grading and never converge.
+    aniso=_model_curve_aniso_grading(m)
     minimum=_model_minimum_curve_segments(m,curve,options,caller)
     endpoints=((0,a),(0,b))
     # Recombination odd-N forcing (upstream counts N = elements + 1):
@@ -1303,67 +1223,43 @@ function _model_curve_grade_params_general(m::GeoModel,curve::Integer,t0::Float6
     # length pre-pass (`F_One`) scales it with the model size.
     precision=options.integration_precision
     size_context=_model_curve_size_context(m,curve)
-    runopts=seeded===nothing ? options : _mesh1d_options_with_inner_field(options,seeded)
-    scale=1.0
-    local parameters
-    for _attempt in 1:8
-        _point_store===nothing || empty!(_point_store)
-        runfield=_ModelCurveEntityField(m,runopts,String(caller))
-        # `F_Lc`'s vertex-size interpolation reads `ge->parBounds` — the
-        # *original* bounds — even when the integration window was reduced
-        # by `addBoundaryLayerPoints`; `_l1_bounds` carries them through.
-        vb0,vb1=_l1_bounds===nothing ? (t0,t1) : _l1_bounds
-        parameters=if aniso
-            (Base.inferencebarrier(_model_curve_metric_grade_params)(γ,runfield,m,curve,
-                t0,t1,closed,endpoints,runopts,caller,vb0,vb1,precision,minimum,force_odd,
-                odd_nodes,count_primitive,_point_store,_skip_filter;_native_producer))::Vector{Float64}
-        else
-            # `runopts` is reassigned below: capture this attempt's value, not
-            # the variable, or every sample dispatches through a box.
-            run_size_function=let current_runopts=runopts,lower=vb0,upper=vb1
-                u->_model_curve_bgm(size_context,m,curve,u,γ(u),lower,upper,
-                    current_runopts,caller)
-            end
-            _,result=mesh_curve(
-                γ,_ModelScalarCurveEntityField(runfield);t0=t0,t1=t1,closed=closed,
-                entity=(1,curve),endpoint_entities=endpoints,
-                anisotropic_metric=false,
-                size_function=run_size_function,
-                metric_function=nothing,
-                integration_precision=precision,
-                minimum_segments=minimum,force_odd=force_odd,
-                _recombine_odd_nodes=odd_nodes,
-                _recombination_primitive=count_primitive,
-                max_integration_points=_point_store===nothing ? _DEFAULT_MAX_INTEGRATION_POINTS :
-                    _GMSH_CURVE_INTEGRATION_CAPACITY,
-                _point_store,_skip_filter)
-            result
+    _point_store===nothing || empty!(_point_store)
+    runfield=_ModelCurveEntityField(m,options,String(caller))
+    # `F_Lc`'s vertex-size interpolation reads `ge->parBounds` — the
+    # *original* bounds — even when the integration window was reduced
+    # by `addBoundaryLayerPoints`; `_l1_bounds` carries them through.
+    vb0,vb1=_l1_bounds===nothing ? (t0,t1) : _l1_bounds
+    parameters=if aniso
+        (Base.inferencebarrier(_model_curve_metric_grade_params)(γ,runfield,m,curve,
+            t0,t1,closed,endpoints,options,caller,vb0,vb1,precision,minimum,force_odd,
+            odd_nodes,count_primitive,_point_store,_skip_filter;_native_producer))::Vector{Float64}
+    else
+        run_size_function=let lower=vb0,upper=vb1
+            u->_model_curve_bgm(size_context,m,curve,u,γ(u),lower,upper,
+                options,caller)
         end
-        # `mesh_curve(closed=true)` returns the nedge station list — the
-        # closing `t1` stays implicit — while every `curve_params` consumer
-        # holds the open-style `[t0,…,t1]` contract (`_dim01_emit_curve!`,
-        # `_surface_curve_parameters`, write-back span certificates, the
-        # stale-parameter audits). Restore the pinned endpoint so a stored
-        # closed discretization re-emits its full cell set verbatim; the
-        # certificate below then measures the closing edge along with the
-        # rest of the emitted chain.
-        closed && parameters[end]!=t1 && push!(parameters,t1)
-        isempty(cert_fields) && return parameters
-        worst=0.0
-        for (face,cert) in cert_fields
-            previous=γ(first(parameters))
-            for u in Iterators.drop(parameters,1)
-                point=γ(u)
-                worst=max(worst,metric_edge_length(cert,previous,point;
-                                                 entity=(2,face)))
-                previous=point
-            end
-        end
-        worst<=1.0 && return parameters
-        scale*=max(worst*worst,1.05)
-        runopts=_mesh1d_options_with_inner_field(options,
-            _model_curve_tightened_grading(inner,cert_fields,scale,options.lc_factor))
+        _,result=mesh_curve(
+            γ,_ModelScalarCurveEntityField(runfield);t0=t0,t1=t1,closed=closed,
+            entity=(1,curve),endpoint_entities=endpoints,
+            anisotropic_metric=false,
+            size_function=run_size_function,
+            metric_function=nothing,
+            integration_precision=precision,
+            minimum_segments=minimum,force_odd=force_odd,
+            _recombine_odd_nodes=odd_nodes,
+            _recombination_primitive=count_primitive,
+            max_integration_points=_point_store===nothing ? _DEFAULT_MAX_INTEGRATION_POINTS :
+                _GMSH_CURVE_INTEGRATION_CAPACITY,
+            _point_store,_skip_filter)
+        result
     end
+    # `mesh_curve(closed=true)` returns the nedge station list — the
+    # closing `t1` stays implicit — while every `curve_params` consumer
+    # holds the open-style `[t0,…,t1]` contract (`_dim01_emit_curve!`,
+    # `_surface_curve_parameters`, write-back span certificates, the
+    # stale-parameter audits). Restore the pinned endpoint so a stored
+    # closed discretization re-emits its full cell set verbatim.
+    closed && parameters[end]!=t1 && push!(parameters,t1)
     return parameters
 end
 

@@ -24,6 +24,9 @@ function missing_names(root::Module)
     scan(x::Core.CodeInfo, at) = foreach(y -> scan(y, at), x.code)
     scan(x::Core.ReturnNode, at) = isdefined(x, :val) && scan(x.val, at)
     scan(x::Core.GotoIfNot, at) = scan(x.cond, at)
+    for m in modules, s in names(m)
+        isdefined(m, s) || push!(found, "$m exports $s")
+    end
     for m in modules, s in names(m; all=true)
         isdefined(m, s) || continue
         v = getfield(m, s)
@@ -38,13 +41,15 @@ function missing_names(root::Module)
 end
 
 module Broken
+    export works, gone
     works(x) = x + 1
     fails(x) = x > 0 ? works(x) : not_there(x)
 end
 
 @testset "every global name exists" begin
     found, count = missing_names(Broken)
-    @test count == 2 && length(found) == 1 && occursin("not_there", only(found))
+    @test count == 2 && length(found) == 2
+    @test any(contains("not_there"), found) && any(endswith("exports gone"), found)
     found, count = missing_names(Tessella)
     @test isempty(found)
     @test count > 10_000
