@@ -37,8 +37,10 @@ end
 # evaluation noise (a section circle in the plane x=1 integrates |x-x0| to
 # ~1e-8), so its tolerance drops below the rounding of the other components
 # and the rule can never satisfy it. Admit a rounding floor relative to the
-# field's largest absolute component.
-function _model_occ_curve_converged(previous,current,fields)
+# field's largest absolute component: that of the curve's points, whose
+# coordinates have the magnitude `reach`, against the curve's length.
+function _model_occ_curve_converged(previous,current,fields,reach)
+    noise=current.area>0 ? max(eps(Float64),eps(reach)/current.area) : eps(Float64)
     _occ_natural_integrals_converged(previous,current,fields) && return true
     for field in fields
         a=getproperty(previous,field);b=getproperty(current,field)
@@ -49,7 +51,7 @@ function _model_occ_curve_converged(previous,current,fields)
         for (x,y,p,q) in zip(a,b,ba,bb)
             (isfinite(x) && isfinite(y)) || return false
             abs(x-y)<=1e-12*max(p,q)+1e-11*max(abs(x),abs(y))+
-                64*eps(Float64)*scale || return false
+                64*noise*scale || return false
         end
     end
     return true
@@ -69,7 +71,8 @@ function _model_occ_curve_integrals(visit,panels,origin,order;center=nothing,
             "OCC curve: adaptive quadrature capacity exceeded"))
         work+=length(panels)*order
         current=_model_occ_curve_integrals_rule(visit,panels,nodes,weights,origin,center)
-        _model_occ_curve_converged(previous,current,fields) && return current
+        _model_occ_curve_converged(previous,current,fields,maximum(abs,origin)) &&
+            return current
         refinement<8 || break
         previous=current
         refined=Tuple{Float64,Float64}[]

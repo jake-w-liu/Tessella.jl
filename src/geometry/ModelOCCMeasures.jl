@@ -168,7 +168,7 @@ function _model_occ_wire_shoelace(kernel,face_rec,uses)
             # panels end at the knots in either direction of traversal: a
             # wire running the edge backwards (t0 > t1) got one panel
             # across every knot, which left its area good to five digits
-            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1)
+            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1,eg,(false,false))
             for k in 1:length(cuts)-1
                 a0=cuts[k]; h=(cuts[k+1]-a0)/2; mid=a0+h
                 for i in 1:4,s in (-1,1)
@@ -277,7 +277,7 @@ function _model_occ_plane_wire_moments(kernel,rec,uses;ref=(0.0,0.0))
         cuts=if haskey(pc,:lin2d)
             Float64[t0,t1]
         else
-            base=_model_occ_pcurve_measure_panels(pc,t0,t1)
+            base=_model_occ_pcurve_measure_panels(pc,t0,t1,eg,(false,false))
             refined=Float64[base[1]]
             for i in 1:length(base)-1
                 a,b=base[i],base[i+1]
@@ -475,6 +475,32 @@ function _model_occ_plane_stats(kernel,id;want_tensor=false,
     return A*J,c3,T.*J
 end
 
+# The angle a trace turns through between two edge parameters: that of its
+# conic edge, otherwise the change of those chart coordinates that are angles
+# (`angular`, for u and v), or in a chart of two lengths the turn of its
+# tangent. The parameter itself is no measure of it. A
+# straight edge's is its length, and one panel per π/2 of the seam of a
+# cylinder 3·2^30 high were 2·10^9 panels, 16 GB, that never finished.
+function _model_occ_pcurve_turn(pc,t0,t1,eg,angular)
+    inner=_brep_pc_unneg(pc)[1]
+    change(a,b)=max(angular[1] ? abs(b[1]-a[1]) : 0.0,
+                    angular[2] ? abs(b[2]-a[2]) : 0.0)
+    if hasproperty(inner,:lin2d)
+        return change((0.0,0.0),inner.lin2d[2])*abs(t1-t0)
+    elseif get(eg,:occ,nothing) in (:circle,:ellipse)
+        return abs(t1-t0)
+    end
+    points=hasproperty(inner,:spl2d) ? inner.spl2d[3] :
+        [_occ_pcurve_d0(pc,fma(t1-t0,i/32,t0)) for i in 0:32]
+    if !any(angular)
+        legs=[(b[1]-a[1],b[2]-a[2]) for (a,b) in
+              zip(points,Iterators.drop(points,1)) if (a[1],a[2])!=(b[1],b[2])]
+        return sum(abs(atan(a[1]*b[2]-a[2]*b[1],a[1]*b[1]+a[2]*b[2]))
+                   for (a,b) in zip(legs,Iterators.drop(legs,1));init=0.0)
+    end
+    return sum(i->change(points[i],points[i+1]),1:length(points)-1;init=0.0)
+end
+
 # ---- cylinder patches ------------------------------------------------
 #
 # A trimmed cylinder face p(u,v)=C+R·u_r+v·Z has surface element
@@ -487,8 +513,8 @@ end
 # Each wire's signed integral is normalized by its raw shoelace sign so
 # the outer wire counts positive and holes negative, matching the
 # plane-face convention.
-function _model_occ_pcurve_measure_panels(pc,t0,t1)
-    panels=max(1,ceil(Int,abs(t1-t0)/(π/2)))
+function _model_occ_pcurve_measure_panels(pc,t0,t1,eg,angular)
+    panels=max(1,ceil(Int,_model_occ_pcurve_turn(pc,t0,t1,eg,angular)/(π/2)))
     cuts=Float64[t0+(t1-t0)*i/panels for i in 0:panels]
     lo,hi=minmax(t0,t1)
     sub=_model_occ_pcurve_breaks!(cuts,pc,lo,hi,identity)
@@ -568,7 +594,7 @@ function _model_occ_cyl_face_div(kernel,fid;want_vmoment=false)
             uv_first===nothing && (uv_first=(us+shift,vs0))
             # A fitted spline is smooth within each knot span; a single
             # angular panel can cross many derivative discontinuities.
-            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1)
+            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1,eg,(true,false))
             for k in 1:length(cuts)-1
                 a=cuts[k];h=(cuts[k+1]-a)/2;mid=a+h
                 for i in 1:4, s in (-1,1)
@@ -671,7 +697,7 @@ function _model_occ_cyl_face_integrals(kernel,fid)
             shift=u_prev===nothing ? 0.0 :
                 _OCC_TWO_PI*round((u_prev-us)/_OCC_TWO_PI)
             uv_first===nothing && (uv_first=(us+shift,vs0))
-            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1)
+            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1,eg,(true,false))
             for k in 1:length(cuts)-1
                 a=cuts[k];h=(cuts[k+1]-a)/2;mid=a+h
                 for i in 1:4, s in (-1,1)
@@ -869,7 +895,7 @@ function _model_occ_cone_face_integrals(kernel,fid;origin=(0.0,0.0,0.0))
             pc=rev && entry.rev!==nothing ? entry.rev : entry.fwd
             pc===nothing && return nothing
             t0,t1=rev ? (eg.t1,eg.t0) : (eg.t0,eg.t1)
-            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1)
+            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1,eg,(true,false))
             for j in 1:length(cuts)-1
                 lo=cuts[j];h=(cuts[j+1]-lo)/2;mid=lo+h
                 for i in 1:4, sgn in (-1,1)
@@ -950,7 +976,7 @@ function _model_occ_sphere_face_integrals(kernel,fid)
             exact=hasproperty(_brep_pc_unneg(pc)[1],:spl2d) &&
                 get(eg,:occ,nothing) in (:circle,:ellipse)
             cuts=exact ? _occ_sphere_conic_panels(t0,t1) :
-                _model_occ_pcurve_measure_panels(pc,t0,t1)
+                _model_occ_pcurve_measure_panels(pc,t0,t1,eg,(true,true))
             for k in 1:length(cuts)-1
                 a=cuts[k];h=(cuts[k+1]-a)/2;mid=a+h
                 for i in 1:4, sgn in (-1,1)
@@ -1307,7 +1333,7 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
             pc===nothing && return nothing
             eg=kernel.shapes[eid].geometry.geometry
             t0,t1=rev ? (eg.t1,eg.t0) : (eg.t0,eg.t1)
-            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1)
+            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1,eg,(false,false))
             for c in 1:length(cuts)-1
                 a,b=cuts[c],cuts[c+1]
                 total.+=adapt(eg,pc,a,b,panel(eg,pc,a,b),0)
@@ -1513,7 +1539,8 @@ function _model_occ_chart_green_integrals(kernel,id;origin=nothing,center=nothin
             elseif abs(va-last_uv[2])>1e-9*scale
                 leg!(acc,last_uv,(ua,va))
             end
-            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1)
+            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1,eg,
+                (true,vperiod>0.0 || rec.occ===:sphere))
             for c in 1:length(cuts)-1
                 panel!(acc,eg,pc,su,sv,cuts[c],cuts[c+1])
             end
@@ -1879,7 +1906,7 @@ function _model_occ_torus_face_div(kernel,id;origin=(0.0,0.0,0.0))
             # panels end at the trace's knots: a fitted section trace is
             # only C1 there, and quarter-turn panels across hundreds of
             # knots left the volume of a torus piece good to five digits
-            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1)
+            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1,eg,(true,true))
             for k in 1:length(cuts)-1
                 a=cuts[k]; h=(cuts[k+1]-a)/2; mid=a+h
                 for i in 1:4, s in (-1,1)
