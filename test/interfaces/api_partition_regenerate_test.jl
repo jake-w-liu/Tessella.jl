@@ -320,4 +320,55 @@ end
     gmsh.finalize()
 end
 
+# Type, parent, partitions, elements and their nodes of every part.
+function part_table()
+    model = Tessella.gmsh.model
+    return Dict(e => (model.getType(e...), model.getParent(e...), model.getPartitions(e...),
+                      (reduce(vcat, rows; init=UInt64[]) for rows in model.mesh.getElements(e...)[2:3])...)
+                for e in model.getEntities() if startswith(model.getType(e...), "Partition"))
+end
+
+# Ghost cells by the sum of their corners, with the part each one belongs to.
+function ghost_places()
+    mesh = Tessella.gmsh.model.mesh
+    tags, x, _ = mesh.getNodes()
+    node = Dict(t => x[3i-2:3i] for (i, t) in enumerate(tags))
+    return Dict(e => Dict(round.(sum(node[n] for n in mesh.getElement(t)[2][1:4]); digits=6) => p for (t, p) in cells)
+                for (e, cells) in ghost_entities())
+end
+
+@testset "a changed mesh keeps its parts, in memory and in a file" begin
+    gmsh = Tessella.gmsh
+    gmsh.initialize()
+    mktempdir() do dir
+        gmsh.option.setNumber("General.Terminal", 0)
+        path = joinpath(dir, "parts.msh"); mesh = gmsh.model.mesh
+        part() = minimum(e for e in gmsh.model.getEntities(3) if gmsh.model.getType(e...) == "Partition volume")
+        # Nodes, and cells of the parts by dimension, are Gmsh 4.15.2's.
+        for (change, nodes, cells) in ((() -> mesh.setOrder(2), 343, [17, 60, 140, 162]),
+                (() -> mesh.setOrder(4), 2197, [17, 60, 140, 162]),
+                (() -> mesh.refine(), 343, [17, 120, 560, 1296]),
+                (() -> mesh.generate(1), 46, [17, 60, 0, 0]),
+                (() -> mesh.reclassifyNodes(), 64, [17, 60, 140, 162]),
+                (() -> gmsh.model.removeEntities([part()]), 64, [17, 60, 140, 108]))
+            parted_box(); change()
+            table = part_table()
+            @test [sum(length(r[4]) for ((d, _), r) in table if d == dim) for dim in 0:3] == cells
+            @test length(union((r[5] for r in values(table))...)) == nodes
+            gmsh.write(path); gmsh.open(path)
+            @test part_table() == table
+        end
+        # A cell of another order is the same ghost.
+        gmsh.option.setNumber("Mesh.PartitionCreateGhostCells", 1)
+        parted_box(); ghosts = ghost_places()
+        for order in (2, 3, 1)
+            mesh.setOrder(order)
+            @test ghost_places() == ghosts
+        end
+        gmsh.write(path); gmsh.open(path)
+        @test ghost_places() == ghosts
+    end
+    gmsh.finalize()
+end
+
 end

@@ -186,11 +186,17 @@ function _reclassify_nodes_plan(model,cached,class,caller;node_max,element_max,
         # Preserve imported names while including new physical groups from
         # the detached model (e.g. freshly stored homology chains).
         physical_names=merge(actual.physical_names,mesh.physical_names)
+        partition_data=_reclassify_partition_data(actual,mesh,plan,caller)
+        data=mesh.entity_data
+        entity_data=partition_data===nothing ? data : Elements._native_mixed_entity_data(
+            _reclassify_global_entities(data.entities,partition_data);
+            node_entities=data.node_entities,node_parametric=data.node_parametric,
+            external_node_tags=data.external_node_tags,block_entities=data.block_entities,
+            external_element_tags=data.external_element_tags)
         preserved=MixedMesh(mesh.coords,mesh.blocks;physical_names,
-            entity_data=mesh.entity_data,elementary_entities=mesh.elementary_entities,
+            entity_data,elementary_entities=mesh.elementary_entities,
             periodic_links=mesh.periodic_links,ancillary_sections=actual.ancillary_sections,
-            data_sections=_reclassify_data_sections(actual,mesh,plan,caller),
-            partition_data=_reclassify_partition_data(actual,mesh,plan,caller))
+            data_sections=_reclassify_data_sections(actual,mesh,plan,caller),partition_data)
         plan=merge(plan,(mesh=preserved,class=_mixed_rebind_class(plan.class,preserved),))
     end
     previous=staged.meshing.mesh_authority
