@@ -279,6 +279,30 @@ _pri_pts(tstep,wstep)=((r,s,w) for (r,s) in _tri_pts(tstep) for w in -1.0:wstep:
         @test verdict.upper>=smax-1e-9*max(1.0,abs(smax))
     end
 
+    # On a coarse sphere or torus no component of a cell's normal keeps one
+    # sign, though the cell turns less than a right angle from its mean normal.
+    @testset "surface cells that face no axis" begin
+        unit(p)=p./hypot(p...)
+        normal(p...)=((a,b)=_oracle_jac(p...);
+            (a[2]*b[3]-a[3]*b[2],a[3]*b[1]-a[1]*b[3],a[1]*b[2]-a[2]*b[1]))
+        corners=((1.0,-0.1,-0.1),(-0.1,1.0,-0.1),(-0.1,-0.1,1.0))
+        angle=acos(-0.19/1.02)
+        triangle=[unit(sin(angle*(1-r-s)).*corners[1].+sin(angle*r).*corners[2].+
+            sin(angle*s).*corners[3]) for (r,s,_) in _vertices(21)]
+        quadrangle=[unit((1,1,1)./sqrt(3).+tand(50u).*(-1,1,0)./sqrt(2).+
+            tand(50v).*(-1,-1,2)./sqrt(6)) for (u,v,_) in _vertices(36)]
+        for (cell,msh,points) in ((triangle,21,_tri_pts(1/12)),(quadrangle,36,_qua_pts(0.125)))
+            normals=[normal(cell,msh,p) for p in points]
+            @test all(axis->minimum(n->n[axis],normals)<0<maximum(n->n[axis],normals),1:3)
+            verdict=_verdict(cell,msh)
+            @test verdict.status==:certified
+            @test 0<verdict.lower<=minimum(n->hypot(n...),normals)
+            # An inner node pulled over the first corner folds the cell.
+            folded=copy(cell);folded[end]=folded[end].+3 .*(folded[1].-folded[end])
+            @test _verdict(folded,msh).status==:invalid
+        end
+    end
+
     @testset "folded, mirrored and degenerate cells" begin
         # Each folded fixture is verified genuinely folded by the independent
         # oracle: sampled min < 0 < sampled max — the refused certificate is a

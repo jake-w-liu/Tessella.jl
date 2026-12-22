@@ -561,6 +561,55 @@ end
     end
 end
 
+@testset "Gmsh GEO removal, duplicates and reversed group members" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        m = gmsh.model
+        geo = m.geo
+        function square(x)
+            p = [geo.addPoint(x+a,b,0,0.5) for (a,b) in ((0,0),(1,0),(1,1),(0,1))]
+            c = [geo.addLine(p[i],p[mod1(i+1,4)]) for i in 1:4]
+            return geo.addPlaneSurface([geo.addCurveLoop(c)])
+        end
+        square(0)
+        # A negative member is the reversed Curve.
+        @test geo.addPhysicalGroup(1,[-1,2],7) == 7
+        geo.synchronize()
+        @test m.addPhysicalGroup(1,[-3,4]) == 8
+        @test m.getEntitiesForPhysicalGroup(1,7) == [1,2]
+        @test [m.getPhysicalGroupsForEntity(1,t) for t in 1:4] == [[-7],[7],[-8],[8]]
+        geo.remove([(1,1)])                      # bounds the Surface
+        geo.synchronize()
+        @test length(m.getEntities()) == 9
+        geo.remove([(2,1)])
+        geo.remove([(1,1)],true)                 # its Points bound other Curves
+        geo.synchronize()
+        @test m.getEntities() == [[(0,t) for t in 1:4];[(1,t) for t in 2:4]]
+        gmsh.clear()
+        square(0)
+        geo.remove([(2,1)],true)
+        geo.synchronize()
+        @test isempty(m.getEntities())
+        gmsh.clear()
+        square(0);square(1)
+        geo.addPhysicalGroup(1,[8],3)
+        geo.removeAllDuplicates()
+        geo.synchronize()
+        @test m.getEntities(0) == [(0,t) for t in (1,2,3,4,6,7)]
+        @test m.getBoundary([(2,2)],false,true) == [(1,5),(1,6),(1,7),(1,-2)]
+        @test m.getEntitiesForPhysicalGroup(1,3) == [2]
+        gmsh.clear()
+        square(0);square(1)
+        geo.extrude([(2,1)],0,0,1)               # merges the shared Line too
+        geo.synchronize()
+        @test [length(m.getEntities(d)) for d in 0:3] == [10,15,7,1]
+        @test m.getBoundary([(2,2)],false,true) == [(1,5),(1,6),(1,7),(1,-2)]
+    finally
+        gmsh.finalize()
+    end
+end
+
 @testset "Gmsh OCC positional arguments and retained solids" begin
     gmsh.initialize()
     try

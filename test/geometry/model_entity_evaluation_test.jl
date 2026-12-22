@@ -249,8 +249,9 @@ const _EVALUATION_OCTANT="""
     @test abs(first_direction[3])<1e-6 && abs(second_direction[3])≈1
 end
 
-# The curvature of an arc came from differences of differences; on that noise
-# the adaptive integration of the size took minutes (Gmsh 4.15.2 as well).
+# The curvature of an arc or a spline came from differences of differences; on
+# that noise the adaptive integration of the size took minutes (Gmsh 4.15.2 as
+# well).
 @testset "MeshSizeFromCurvature on arcs takes n elements per turn" begin
     api=Tessella.API
     for (n,quarter) in ((12,3),(30,8),(60,15))
@@ -372,6 +373,62 @@ end
         @test distances[2]≈hypot(hypot(51,0.4)-50,0.7) rtol=1e-3
     finally
         api.finalize()
+    end
+end
+
+# Segments of the mesher of Gmsh 4.15.2 when a size callback gives it the exact
+# curvature.
+@testset "MeshSizeFromCurvature on splines" begin
+    api=Tessella.API;path=tempname()*".geo"
+    write(path,"""
+        Point(1)={0,0,0,1};Point(2)={1,0.5,0.1,1};Point(3)={2,-0.3,0.3,1};Point(4)={3,0.2,0,1};Point(5)={3.5,1.5,0.5,1};
+        Spline(1)={1:4};BSpline(2)={1:5};Bezier(3)={1:4};Nurbs(4)={1:5} Knots{0,0,0,0.5,1,2,2,2} Order 2;
+        """)
+    for (n,segments) in ((12,[13,7,4,10]),(24,[18,12,7,16]))
+        api.initialize()
+        try
+            api.option("General.Terminal",0);api.open(path)
+            api.option("Mesh.MeshSizeFromCurvature",n)
+            api.mesh.generate(1)
+            @test [length(only(api.mesh.get_elements(1,t)[2])) for t in 1:4]==segments
+        finally
+            api.finalize()
+        end
+    end
+end
+
+# The curvature of both surfaces is 1. Gmsh 4.15.2 reads rounding noise there,
+# from 0 to 6, and refines at random; the triangles and nodes are those it
+# makes with the size 2pi/n everywhere.
+@testset "MeshSizeFromCurvature on built-in curved surfaces" begin
+    api=Tessella.API;path=tempname()*".geo"
+    write(path,_EVALUATION_OCTANT)
+    for (n,triangles,nodes) in ((12,[15,34],41),(24,[58,126],120))
+        api.initialize()
+        try
+            api.option("General.Terminal",0);api.open(path)
+            api.option("Mesh.MeshSizeFromCurvature",n)
+            api.mesh.generate(2)
+            segments(curve)=length(only(api.mesh.get_elements(1,curve)[2]))
+            curves=[t for (_,t) in api.model.get_entities(1)]
+            arcs=filter(t->api.model.get_type(1,t)=="Circle",curves)
+            lines=setdiff(curves,arcs)
+            @test length(arcs)==5 && length(lines)==2
+            # n elements per turn: n/4 on a quarter circle, and the straight
+            # sides of the cylinder, 2 long, take the same size 2pi/n.
+            @test all(==(n÷4),segments.(arcs))
+            @test all(==(ceil(Int,2/(2pi/n))),segments.(lines))
+            found=[length(only(api.mesh.get_elements(2,t)[2])) for (_,t) in api.model.get_entities(2)]
+            exact=Sys.iswindows() && Sys.ARCH===:x86_64
+            @test all(isapprox.([found;length(api.mesh.get_nodes()[1])],[triangles;nodes];rtol=exact ? 0 : 0.1))
+            for (surface,area) in ((1,pi/2),(only(setdiff(last.(api.model.get_entities(2)),1)),pi))
+                tags=only(api.mesh.get_elements(2,surface)[2])
+                @test sum(api.mesh.get_element_qualities(tags,"volume"))≈area rtol=20/n^2
+                @test minimum(api.mesh.get_element_qualities(tags,"minSICN"))>0.4
+            end
+        finally
+            api.finalize()
+        end
     end
 end
 
