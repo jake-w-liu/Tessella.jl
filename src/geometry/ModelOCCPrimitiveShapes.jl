@@ -1281,12 +1281,15 @@ function _model_occ_add_torus!(m::GeoModel,x,y,z,r1,r2;
                     geometry=(occ=:torus,center=center,axis=n,X=X,Y=Y,
                               r1=ra,r2=rb,angle=a,
                               pcurves=Dict{Int,NamedTuple}(
-                                  # BRep_Tool::CurveOnSurface of the
-                                  # FORWARD equator is the v = 2π line
-                                  # (Gmsh 4.15.2 reparamOnFace(.., 1)).
-                                  t_eq=>(fwd=(lin2d=((0.0,_OCC_TWO_PI),
+                                  # The FORWARD equator is the v = 0 line and
+                                  # the REVERSED one v = 2π (OpenCASCADE's
+                                  # BREP record), so the wire runs round the
+                                  # square. The wire starts REVERSED:
+                                  # Gmsh's edge has that orientation.
+                                  t_eq=>(fwd=(lin2d=((0.0,0.0),(1.0,0.0)),),
+                                         rev=(lin2d=((0.0,_OCC_TWO_PI),
                                                      (1.0,0.0)),),
-                                         rev=(lin2d=((0.0,0.0),(1.0,0.0)),)),
+                                         first=:reversed),
                                   t_mer=>(fwd=(lin2d=((_OCC_TWO_PI,-0.0),
                                                       (0.0,1.0)),),
                                           rev=(lin2d=((0.0,-0.0),
