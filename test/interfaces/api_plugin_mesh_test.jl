@@ -225,6 +225,11 @@ end
                 @test length(collect(eachmatch(r"Physical Surface\(\d+\) = ", t))) == 2 && contains(t, r"Plane Surface\(\d+\) = \{1, \d+:\d+\};")
             end
             wide(t) = maximum(p -> hypot(p[1] - 0.5, p[2] - 0.5), [parse.(Float64, split(m[1], ",")[1:2]) for m in eachmatch(r"^Point\(\d+\) = \{(.*), lc\};"m, t)][5:end]); @test wide(texts[2]) < wide(texts[1])
+            # A group given after the mesh, and the mesh read from a file.
+            again(name) = (run_plugin("Bubbles", "OutputFile" => joinpath(directory, name), "ShrinkFactor" => 0); text(joinpath(directory, name)))
+            A.model.add_physical_group(0, [1]; tag=9); @test again("c.geo") == texts[1]
+            read = joinpath(directory, "read.msh"); A.option("Mesh.SaveAll", 1); A.write(read); A.clear(); A.open(read); t = again("d.geo")
+            points = r"^Point\(\d+\) = (.*);"m; @test sort([m[1] for m in eachmatch(points, t)]) == sort([m[1] for m in eachmatch(points, texts[1])]) && count("BSpline", t) == 7
             A.clear(); A.open_geo!(joinpath(directory, "a.geo")); @test length(entities(2)) == 8
         end
     end
