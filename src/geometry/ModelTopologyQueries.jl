@@ -110,6 +110,9 @@ function _model_topology_dim_tags(dim_tags,caller::AbstractString,
     return normalized
 end
 
+# `orient_holes` runs each hole against the outer loop, as Gmsh's faces do. A
+# hole of a built-in surface is stored as declared and runs the other way; the
+# loops OpenCASCADE's `synchronize` published already run as the face holds them.
 function _model_surface_boundary_curves(
     m::GeoModel,surface::Int,caller::AbstractString;
     orient_holes::Bool)
@@ -125,7 +128,7 @@ function _model_surface_boundary_curves(
             haskey(m.curves,curve) || throw(ArgumentError(
                 "$caller: Loop[$loop] references unknown Curve[$curve]"))
         end
-        if orient_holes && loop_index>1
+        if orient_holes && loop_index>1 && !(loop in m.occ_kernel.face_loops)
             for signed_curve in Iterators.reverse(curves)
                 push!(boundaries,-signed_curve)
             end
@@ -181,8 +184,12 @@ function _model_direct_boundary(
     # coherence leaves coincident copies. Meshing retains shell certification.
     # An OpenCASCADE solid's shells already carry each face's use in the
     # solid (a cavity's face is used reversed), which is what Gmsh's
-    # OCCRegion reports: only built-in volumes flip their inner shells.
-    occ=haskey(m.occ_kernel.bindings,(3,tag))
+    # OCCRegion reports: only built-in volumes flip their inner shells. The
+    # shells identify the solid: `set_tag` renames the volume alone.
+    shells=m.volumes[tag]
+    occ=length(shells)>1 && let published=values(m.occ_kernel.shell_loops)
+        all(k->shells[k] in published,2:length(shells))
+    end
     surfaces=_model_volume_boundary_surfaces(
         m,tag,caller;orient_cavities=canonical_orientation && !occ,
         certify_shells=false)

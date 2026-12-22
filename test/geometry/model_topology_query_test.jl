@@ -400,3 +400,112 @@ end
     @test length(Tessella.Model._model_volume_boundary_surfaces(
         crossed,3,"crossed cylinder result"))==6
 end
+
+# Gmsh 4.15.2 lists a face's wires as the face holds them: every hole runs
+# against the outer loop, whichever way its producer stored it.
+@testset "OpenCASCADE hole loops run against the outer loop" begin
+    api=Tessella.API;occ=api.model.occ
+    signed(dimension,tag)=[t for (_,t) in
+        api.model.get_boundary([(dimension,tag)],false,true,false)]
+    function square(corners)
+        p=[occ.add_point(x,y,0.0) for (x,y) in corners]
+        return occ.add_curve_loop([occ.add_line(p[i],p[mod1(i+1,4)]) for i in 1:4])
+    end
+    outer=[(0,0),(4,0),(4,4),(0,4)];hole=[(1,1),(2,1),(2,2),(1,2)]
+    # Twice the signed xy area each closed chain of the boundary encloses.
+    function windings(tag)
+        areas=Float64[];area=0.0;start=0
+        for curve in signed(2,tag)
+            ends=[t for (_,t) in api.model.get_boundary([(1,abs(curve))],false,false,false)]
+            a,b=curve>0 ? (ends[1],ends[end]) : (ends[end],ends[1])
+            start==0 && (start=a)
+            lo,hi=api.model.get_parametrization_bounds(1,abs(curve))
+            t=range(lo[1],hi[1];length=33)
+            xyz=reshape(api.model.get_value(1,abs(curve),
+                collect(curve>0 ? t : reverse(t))),3,:)
+            area+=sum(xyz[1,k]*xyz[2,k+1]-xyz[1,k+1]*xyz[2,k] for k in 1:32)
+            b==start && (push!(areas,area);area=0.0;start=0)
+        end
+        return areas
+    end
+    api.initialize()
+    try
+        # add_plane_surface: Gmsh lists 1,2,3,4,-8,-7,-6,-5.
+        face=occ.add_plane_surface([square(outer),square(hole)])
+        occ.extrude([(2,face)],0,0,1)
+        occ.synchronize()
+        @test signed(2,face)==[1,2,3,4,-8,-7,-6,-5]
+        # The copy at the top of the prism holds its wires the same way.
+        @test signed(2,10)==[11,13,15,16,-24,-23,-21,-19]
+        @test [t for (_,t) in Tessella.Model.model_boundary(
+            api._with_model(identity),[(2,face)],false,true)]==[1,2,3,4,-8,-7,-6,-5]
+        # `set_tag` renames the face, not its wires.
+        api.model.set_tag(2,face,60)
+        @test signed(2,60)==[1,2,3,4,-8,-7,-6,-5]
+
+        # Boolean faces store their holes in hole direction already.
+        api.model.add("cut")
+        rectangle=occ.add_rectangle(0,0,0,4,4)
+        occ.cut([(2,rectangle)],[(2,occ.add_disk(2,2,0,1,1)),
+                                 (2,occ.add_rectangle(0.2,0.2,0,0.5,0.5))])
+        occ.synchronize()
+        area=windings(only(api.model.get_entities(2))[2])
+        @test area[1]≈32
+        @test sort(area[2:end])≈[-2pi,-0.5] rtol=1e-2
+        # The loops the model keeps are the ones the query returns.
+        model=api._with_model(identity);tag=only(keys(model.surfaces))
+        @test reduce(vcat,model.loops[l] for l in model.surfaces[tag])==signed(2,tag)
+
+        # A cavity's faces keep their use in the solid after a rename.
+        api.model.add("cavity")
+        box=occ.add_box(0,0,0,4,4,4)
+        occ.cut([(3,box)],[(3,occ.add_box(1,1,1,1,1,1))])
+        occ.synchronize()
+        volume=only(api.model.get_entities(3))[2];faces=signed(3,volume)
+        @test faces==[-13,-14,15,16,-17,18,7,9,-12,-10,11,-8]
+        api.model.set_tag(3,volume,50)
+        @test signed(3,50)==faces
+
+        # A built-in hole is stored as declared and turned by the query. It
+        # may take the tags of a removed OpenCASCADE face's loops.
+        api.model.add("reuse")
+        rectangle=occ.add_rectangle(0,0,0,4,4)
+        occ.cut([(2,rectangle)],[(2,occ.add_rectangle(1,1,0,1,1))])
+        occ.synchronize()
+        model=api._with_model(identity)
+        published=copy(only(values(model.surfaces)))
+        api.model.remove_entities(api.model.get_entities(2),true)
+        @test isempty(model.occ_kernel.face_loops)
+        geo=api.model.geo
+        ring(corners,tag)=(p=[geo.add_point(x,y,0.0) for (x,y) in corners];
+            geo.add_curve_loop([geo.add_line(p[i],p[mod1(i+1,4)]) for i in 1:4],tag))
+        a=ring(outer,published[1]);b=ring(hole,published[2])
+        plane=geo.add_plane_surface([a,b])
+        geo.synchronize()
+        curves=signed(2,plane)
+        @test all(>(0),curves[1:4]) && all(<(0),curves[5:8])
+    finally
+        api.finalize()
+    end
+end
+
+@testset "OpenCASCADE factory extrusion numbers a hole's sides as Gmsh" begin
+    path=tempname()*".geo"
+    write(path,"""
+        SetFactory("OpenCASCADE");
+        Point(1)={0,0,0};Point(2)={4,0,0};Point(3)={4,4,0};Point(4)={0,4,0};
+        Point(5)={1,1,0};Point(6)={2,1,0};Point(7)={2,2,0};Point(8)={1,2,0};
+        Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};
+        Line(5)={5,6};Line(6)={6,7};Line(7)={7,8};Line(8)={8,5};
+        Curve Loop(1)={1,2,3,4};Curve Loop(2)={5,6,7,8};
+        Plane Surface(1)={1,2};
+        Rectangle(2)={10,0,0,1,1};Rectangle(3)={10.5,0,0,1,1};
+        BooleanUnion(4)={Surface{2};Delete;}{Surface{3};Delete;};
+        e()=Extrude{0,0,1}{Surface{1};};
+        top()=Boundary{Surface{e(0)};};
+        first()=Boundary{Surface{e(6)};};
+        """)
+    lists=execute_geo(path).lists
+    @test lists["top"]==[15,17,19,20,28,27,25,23]
+    @test sort(lists["first"])==[5,21,22,23]
+end
