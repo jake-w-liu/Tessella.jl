@@ -77,9 +77,11 @@ jobs:
           free -g
       - name: Instantiate dependencies
         run: julia --project=. --startup-file=no -e 'using Pkg; Pkg.instantiate(;allow_autoprecomp=false)'
+      # Without a package image: building one for these flags took 25 to 45
+      # minutes, compiling only what the nine files use takes a few.
       - name: Run optimized numerical and public contract tests
         run: >-
-          julia --project=. --startup-file=no --check-bounds=yes -O2
+          julia --project=. --startup-file=no --compiled-modules=no --check-bounds=yes -O2
           -e 'foreach(include,ARGS)'
           test/meshing/highorder_elastic_kernel_test.jl
           test/core/gmsh_libm_test.jl test/core/gmsh_windows_power_test.jl
@@ -87,8 +89,12 @@ jobs:
           test/fields/finite_difference_range_test.jl test/fields/metric_spectrum_certificate_test.jl
           test/fields/postview_compact_tolerance_test.jl test/fields/postview_nonpartition_geometry_test.jl
           test/fields/structured_extend_lonlat_range_test.jl
+      # The runner builds the image that its workers use; Pkg would build a
+      # second one with other flags before it.
       - name: Run functional package tests
         shell: julia --project=. --startup-file=no --check-bounds=yes {0}
+        env:
+          JULIA_PKG_PRECOMPILE_AUTO: '0'
         run: |
           using Pkg
           Pkg.test()
