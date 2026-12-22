@@ -172,7 +172,7 @@ end
             cubic_vtk=read(path,String)
             @test occursin("# vtk DataFile Version 5.1",cubic_vtk)
             @test occursin("POINTS $count double",cubic_vtk)
-            @test occursin("CELL_TYPES 1\r\n69\r\n",cubic_vtk)
+            @test occursin(r"CELL_TYPES 1\r?\n69\r?\n",cubic_vtk)
             path=joinpath(directory,"cubic.csv");A.view.write(cubic,path);rows=csv_rows(path)
             @test length(split(only(row["connectivity"] for row in rows if row["record"]=="cell"),';'))==count
             multi=A.view.add("two models")

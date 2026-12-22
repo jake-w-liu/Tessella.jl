@@ -1,5 +1,5 @@
 module ModelMetricDelaunayArmChecks
-using Test,Tessella,LinearAlgebra,Statistics
+using Test,Tessella,LinearAlgebra
 const K=Tessella.Model
 const N=Tessella.MeshTypes
 
@@ -33,7 +33,7 @@ function edge_anisotropy(mesh)
         pa,pb=mesh.coords[:,key[1]],mesh.coords[:,key[2]]
         push!(dx,abs(pa[1]-pb[1]));push!(dy,abs(pa[2]-pb[2]))
     end
-    return mean(dx)/mean(dy)
+    return (sum(dx)/length(dx))/(sum(dy)/length(dy))
 end
 
 function sized_square(algorithm,field;counts=6)
