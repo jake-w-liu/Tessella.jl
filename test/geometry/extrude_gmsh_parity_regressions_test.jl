@@ -159,8 +159,9 @@ end
 end
 
 # Every Region and Surface was planned and classified on a full copy of the
-# model and its mesh: 13 MiB a Region for 32 of them, 35 MiB for 96.
-@testset "the cost of a NoNewVerts Region does not grow with the model" begin
+# model and its mesh: 13 MiB a Region for 32 of them, 35 MiB for 96. In a ring
+# of AddVerts Regions each shared lateral planned the whole group again.
+@testset "the cost of a NoNewVerts Region does not grow with the model" for ring in (:whole, :add)
     function bytes_per_region(n)
         inside(c) = all(x -> 1 <= x <= n, c)
         corners = [(i, j) for j in 0:n+1 for i in 0:n+1 if i in 1:n || j in 1:n]
@@ -168,7 +169,7 @@ end
         _XA.initialize()
         try
             _XA.option("General.Terminal", 0)
-            _XA.open(_xsquares(corners, [inside(c) ? :new : :whole for c in corners]))
+            _XA.open(_xsquares(corners, [inside(c) ? :new : ring for c in corners]))
             _XA.mesh.generate(2)
             return (@allocated _XA.mesh.generate(3)) / length(corners)
         finally
