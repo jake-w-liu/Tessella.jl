@@ -121,8 +121,7 @@ function faults(before, groups, part; topology)
             rule("no boundary without topology", isempty(bounds(e...)), e)
         elseif dim == 1
             ends = [p for n in chain_ends(tag) for p in with_cells(0) if n in used[(0, p)]]
-            # Between two Surfaces the Points come by tag.
-            rule("a Curve goes from Point to Point", bounds(e...) == (top_dim == 2 && parent[1] == 2 ? sort(ends) : ends), e)
+            rule("a Curve goes from Point to Point", bounds(e...) == ends, e)
         elseif dim >= 2
             edge = border(e...)
             facing(test) = Set((s == 1 ? 1 : -1) * t for s in 1:2, t in with_cells(dim - 1)
@@ -243,6 +242,9 @@ end
         build(squares()); partition([1, 2, 1, 2]; strict=true)
         lines = [only(values(owned(1, t)))[2] for t in entities(1) if kind((1, t)) == "Partition" && A.model.get_parent(1, t)[1] == 2]
         @test sort(lines) == [[14, 11], [16, 12]]
+        # The Curve starts at its first Point.
+        starts = [Int(only(only(G.get_elements(0, p)[3]))) for t in entities(1) if kind((1, t)) == "Partition" && A.model.get_parent(1, t)[1] == 2 for p in bounds(1, t)[1:1]]
+        @test sort(starts) == [14, 16]
     end
 end
 
@@ -347,6 +349,11 @@ end
             seen() = (G.get_periodic_nodes(2, 32), Dict(n => G.get_node(n)[1:2] for n in 11:16))
             before = seen()
             @test before[1].slave_nodes == 14:16 && before[1].master_nodes == 11:13 && before[2][15][2] == [1.0, 0.0]
+            # Gmsh's own parts: nodes on an interface Curve have the first parameter there.
+            partition([1, 2, 1])
+            @test isequal(seen(), before) && filter(!isempty, [G.get_nodes(1, t)[3] for t in entities(1)]) == [[0, 1], [0, 1]]
+            G.unpartition()
+            @test isequal(seen(), before)
             partition([1, 2, 1]; strict=true)
             @test isequal(seen(), before)
             @test [A.model.get_parent(G.get_node(n)[3:4]...) for n in 11:16] == [(2, n < 14 ? 31 : 32) for n in 11:16]

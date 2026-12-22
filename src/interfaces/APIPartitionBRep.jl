@@ -622,9 +622,10 @@ function _partition_brep_chains(edges,caller)
         push!(get!(()->Int[],adjacent,uid),index)
     end
     manifold(uid)=length(get(adjacent,uid,Int[]))==2
-    # Edge directions are arbitrary — a junction arc can mix carrier and
-    # interface-derived orientations — so each chain also records whether an
-    # edge is traversed against its literal direction.
+    # Edge directions are arbitrary: a junction arc can mix carrier and
+    # interface-derived orientations. So each chain also records whether an
+    # edge is traversed against its literal direction. The chain as a whole
+    # follows the direction of the edge it was started from.
     starts=[index for (index,edge) in enumerate(edges)
         if !manifold(edge.uids[1]) || !manifold(edge.uids[2])]
     seen=falses(length(edges));chains=NamedTuple[]
@@ -649,9 +650,26 @@ function _partition_brep_chains(edges,caller)
         end
         closed=vertex==entry
         closed && length(indices)<3 && throw(ArgumentError("$caller: partition seam is not a closed polygon"))
-        push!(chains,(indices=indices,flips=flips,closed=closed))
+        flips[1] && (reverse!(indices);flips=.!reverse(flips))
+        push!(chains,(indices=indices,flips=flips))
     end
     return chains
+end
+
+# The edges of a chain one after the other, each from its start to its end.
+_partition_brep_chain_edges(edges,chain)=map(zip(chain.indices,chain.flips)) do (index,flip)
+    edge=edges[index]
+    flip ? (uids=(edge.uids[2],edge.uids[1]),rows=(edge.rows[2],edge.rows[1]),
+        mid=edge.mid===nothing ? nothing : reverse(edge.mid)) :
+        (uids=edge.uids,rows=edge.rows,mid=edge.mid)
+end
+
+# The Points at the start (+) and at the end (-) of a chain; a closed one has none.
+function _partition_brep_chain_ends(chain,junctions)
+    first(chain).uids[1]==last(chain).uids[2] && return Int32[]
+    start=get(junctions,first(chain).uids[1],Int32(0))
+    stop=get(junctions,last(chain).uids[2],Int32(0))
+    return Int32[tag for tag in (start,-stop) if tag!=0]
 end
 
 # Face-adjacency links for one partition-interface pair. Manifold edges
@@ -1023,12 +1041,7 @@ function _partition_brep_production_plan(model,cached,class,count,assignment,cal
         for group in seam_order
             edges=seams[group]
             for chain in _partition_brep_chains(edges,caller)
-                oriented=map(zip(chain.indices,chain.flips)) do (index,flip)
-                    edge=edges[index]
-                    flip ? (uids=(edge.uids[2],edge.uids[1]),
-                            rows=(edge.rows[2],edge.rows[1]),
-                            mid=edge.mid===nothing ? nothing : reverse(edge.mid)) : edge
-                end
+                oriented=_partition_brep_chain_edges(edges,chain)
                 cell_count<=typemax(Int32)-length(oriented) || throw(ArgumentError("$caller: seam cell capacity exceeded"))
                 cell_count+=length(oriented)
                 arity=all(edge->edge.mid===nothing,oriented) ? 2 :
@@ -1046,14 +1059,7 @@ function _partition_brep_production_plan(model,cached,class,count,assignment,cal
                 end
                 part_entities[(1,Int(tag))]=Elements.MixedEntity(1,tag,_partition_bounds(cached.coords,unique(vec(nodes)));
                     partitions=collect(group[2]),parent=group[1])
-                bounds=Int32[]
-                if !chain.closed
-                    start=get(junctions,oriented[1].uids[1],Int32(0))
-                    stop=get(junctions,oriented[end].uids[2],Int32(0))
-                    start!=0 && push!(bounds,start)
-                    stop!=0 && push!(bounds,-stop)
-                end
-                boundaries[(1,Int(tag))]=bounds
+                boundaries[(1,Int(tag))]=_partition_brep_chain_ends(oriented,junctions)
                 curves[tag]=oriented
                 line_type=Elements._msh_type_exact(:lin,arity-1,false,caller)
                 push!(blocks,ElementBlock(line_type,nodes));push!(owners,fill(tag,length(ids)));push!(labels,ids)
@@ -1551,7 +1557,7 @@ function _partition_surface_production_plan(model,cached,class,count,assignment,
                 for part in part_entities[(2,Int(child))].partitions]))
             parent=part_entities[(2,Int(edges[1].child))].parent
             for chain in _partition_brep_chains(edges,caller)
-                oriented=[edges[index] for index in chain.indices]
+                oriented=_partition_brep_chain_edges(edges,chain)
                 cell_count<=typemax(Int32)-length(oriented) || throw(ArgumentError(
                     "$caller: interface cell capacity exceeded"))
                 cell_count+=length(oriented)
@@ -1642,21 +1648,7 @@ function _partition_surface_production_plan(model,cached,class,count,assignment,
             push!(owners,[tag]);push!(labels,[maximum_uid])
         end
         for tag in interface_tags
-            # Each interface Curve's bounds are its junction endpoints with
-            # the sign of the stored traversal: an edge leaving a vertex
-            # starts it (+), an edge arriving ends it (−).
-            nets=Dict{UInt64,Int}()
-            for edge in curves[tag]
-                nets[edge.uids[1]]=get(nets,edge.uids[1],0)+1
-                nets[edge.uids[2]]=get(nets,edge.uids[2],0)-1
-            end
-            bounds=Int32[]
-            for uid in sort!(collect(keys(nets)))
-                net=nets[uid];net==0 && continue
-                junction=get(junctions,uid,Int32(0));junction==Int32(0) && continue
-                push!(bounds,net>0 ? junction : -junction)
-            end
-            boundaries[(1,Int(tag))]=bounds
+            boundaries[(1,Int(tag))]=_partition_brep_chain_ends(curves[tag],junctions)
         end
         for ((dim,tag),_) in part_entities
             dim==2 || continue
