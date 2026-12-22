@@ -89,8 +89,8 @@ function _model_occ_scale_pcurves(pcurves,vscale)
     vscale==1.0 && return pcurves
     result=Dict{Int,NamedTuple}()
     for (tag,e) in pcurves
-        result[tag]=merge(e,(fwd=_model_occ_scale_pcurve(e.fwd,vscale),
-                             rev=_model_occ_scale_pcurve(e.rev,vscale)))
+        result[tag]=(fwd=_model_occ_scale_pcurve(e.fwd,vscale),
+                     rev=_model_occ_scale_pcurve(e.rev,vscale))
     end
     return result
 end
