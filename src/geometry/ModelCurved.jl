@@ -270,22 +270,25 @@ function _arc_curvature(g, u::Float64)
     return sqrt(_sqlen(cr))*_gm_pow(1.0/sqrt(_sqlen(d1)),3.0)
 end
 
-# Exact arc bounding box: endpoints plus each coordinate-axis extremum, where
-# d/dθ'(f1 u_j cosθ' + f2 v_j sinθ') = 0 → tanθ' = f2 v_j / (f1 u_j).
+# Exact arc bounding box: endpoints plus each coordinate-axis extremum. On the
+# ellipse inclined by `incl` in the frame (u,v), axis j is A cosθ' + B sinθ'
+# with A = f1(cos(incl)u_j + sin(incl)v_j), B = f2(cos(incl)v_j - sin(incl)u_j)
+# and θ' = θ - incl, so its extrema lie at atan(B,A) + kπ. θ runs from t1 to
+# t2 in either direction: a revolved Point's circle increases.
 function _arc_bounding_box(g)
     p0=_arc_point(g,0.0); p1=_arc_point(g,1.0)
     lo=[min(p0[i],p1[i]) for i in 1:3]
     hi=[max(p0[i],p1[i]) for i in 1:3]
+    si,ci=_gm_sincos(g.incl)
+    start=g.t1-g.incl;sweep=g.t2-g.t1
+    sweep==0.0 && return (lo[1],lo[2],lo[3],hi[1],hi[2],hi[3])
+    first_angle,last_angle=minmax(start,start+sweep)
     for axis in 1:3
-        a1=g.f1*g.u[axis]; a2=g.f2*g.v[axis]
+        a1=g.f1*(ci*g.u[axis]+si*g.v[axis]);a2=g.f2*(ci*g.v[axis]-si*g.u[axis])
         (a1==0.0 && a2==0.0) && continue
         base=_gm_atan2(a2,a1)
-        for k in -2:4
-            θp=base+k*π
-            (g.t2-1e-13<=θp<=g.t1+1e-13) || continue
-            u=(g.t1-θp)/(g.t1-g.t2)
-            (0.0-1e-12<=u<=1.0+1e-12) || continue
-            p=_arc_point(g,clamp(u,0.0,1.0))
+        for k in ceil(Int,(first_angle-1e-13-base)/π):floor(Int,(last_angle+1e-13-base)/π)
+            p=_arc_point(g,clamp((base+k*π-start)/sweep,0.0,1.0))
             for i in 1:3
                 lo[i]=min(lo[i],p[i]); hi[i]=max(hi[i],p[i])
             end

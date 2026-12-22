@@ -4,7 +4,8 @@ using Tessella.Model: model_value, model_derivative, model_second_derivative,
                       model_curvature, model_principal_curvatures, model_normal,
                       model_parametrization, model_parametrization_bounds,
                       model_is_inside, model_closest_point,
-                      model_reparametrize_on_surface, model_set_tag!
+                      model_reparametrize_on_surface, model_set_tag!,
+                      model_bounding_box
 
 function _evaluation_plane_with_hole()
     model=GeoModel()
@@ -165,4 +166,29 @@ end
     @test model_value(wide,1,1,[0.5])==[0.0,0.0,0.0]
     @test_throws ArgumentError model_derivative(wide,1,1,[0.5])
 
+end
+
+@testset "bounds of revolved and inclined arcs hold their extrema" begin
+    path=tempname()*".geo"
+    write(path,"""
+        Point(1)={1,2,3.1}; Point(2)={1.2,3,3.1};
+        Extrude{{0,0,1},{1,2,0},Pi/5}{Point{2};}
+        Extrude{{0,0,1},{1,2,0},-Pi/5}{Point{2};}
+        Extrude{{1,1,1},{1,2,0},2.9}{Point{2};}
+        Point(10)={0,0,0}; Point(11)={2*Cos(0.4),2*Sin(0.4),0};
+        Point(12)={1,0.1,0}; Point(13)={-0.3,0.9,0};
+        Ellipse(20)={12,10,11,13};
+        """)
+    model=execute_geo(path).model
+    # The top of the circle of radius sqrt(1.04) about (1,2).
+    @test model_bounding_box(model,1,1)[5]≈2+sqrt(1.04)
+    for curve in sort!(collect(keys(model.curves)))
+        lower,upper=model_parametrization_bounds(model,1,curve)
+        x=reshape(model_value(model,1,curve,collect(range(lower[1],upper[1];length=4001))),3,:)
+        box=model_bounding_box(model,1,curve)
+        for axis in 1:3
+            @test box[axis]≈minimum(x[axis,:]) atol=1e-6
+            @test box[axis+3]≈maximum(x[axis,:]) atol=1e-6
+        end
+    end
 end
