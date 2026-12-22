@@ -5,29 +5,14 @@ struct _NativeOrderFace
     nodes::Dict{Tuple,Int32}
 end
 
-# Reference tables per (family, order), built once: each lookup below
-# otherwise assembles a Symbol from strings and rebuilds the monomial list,
-# a seventh of set_order(3) on t5.
-const _NATIVE_ORDER_TABLES=Dict{Tuple{Symbol,Symbol,Int},Any}()
-const _NATIVE_ORDER_TABLES_LOCK=ReentrantLock()
+# The inner nodes of a face per (family, order), built once: building them for
+# every face takes a seventh of set_order(3) on t5.
+const _NATIVE_ORDER_FACE_COORDINATES=Dict{Tuple{Symbol,Int},Vector{NTuple{2,Int}}}()
+const _NATIVE_ORDER_FACE_COORDINATES_LOCK=ReentrantLock()
 
-_native_order_table(builder,kind,family,order=0)=
-    lock(()->get!(builder,_NATIVE_ORDER_TABLES,(kind,family,order)),_NATIVE_ORDER_TABLES_LOCK)
-
-function _native_order_edges(family)
-    family===:lin && return ((0,1),)
-    return _native_order_table(:edges,family) do
-        getfield(Elements,Symbol("_",uppercase(string(family)),"_EDGES"))
-    end
-end
-
-function _native_order_faces(family)
-    family===:tri && return ((0,1,2,-1),)
-    family===:qua && return ((0,1,2,3),)
-    return _native_order_table(:faces,family) do
-        getfield(Elements,Symbol("_",uppercase(string(family)),"_FACES"))
-    end
-end
+# Read-only: callers only iterate the shared tables.
+_native_order_edges(family)=Elements._CELL_EDGES[family]
+_native_order_faces(family)=Elements._CELL_FACES[family]
 
 @inline function _native_order_edge_key(assembly,first,last)
     return minmax(assembly.nodes[first].tag,assembly.nodes[last].tag)
@@ -65,11 +50,12 @@ struct _NativeOrderFaceSlots
     nodes::Dict{_NativeOrderSlotKey,Int32}
 end
 
-# Read-only: callers only iterate the shared table.
 function _native_order_face_coordinates(family,order)
-    return _native_order_table(:face_coordinates,family,order) do
-        coordinates=getfield(Elements,Symbol("_",family,"_monomials"))(order,false)
-        coordinates[_native_inner_boundary_count(family,order,length(coordinates))+1:end]
+    return lock(_NATIVE_ORDER_FACE_COORDINATES_LOCK) do
+        get!(_NATIVE_ORDER_FACE_COORDINATES,(family,order)) do
+            coordinates=Elements._CELL_MONOMIALS[family](order,false)
+            coordinates[_native_inner_boundary_count(family,order,length(coordinates))+1:end]
+        end
     end
 end
 

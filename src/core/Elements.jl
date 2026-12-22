@@ -3193,6 +3193,17 @@ function _pyr_monomials(p::Int, serendipity::Bool=false)
     return points
 end
 
+# The lattice, edges and faces of each family of cells. Look a family up here and
+# not by a name built from it, which hides the use of a function.
+const _CELL_MONOMIALS = (tri=_tri_monomials, qua=_qua_monomials, tet=_tet_monomials,
+                         hex=_hex_monomials, pri=_pri_monomials, pyr=_pyr_monomials)
+const _CELL_EDGES = map(collect,
+    (lin=((0,1),), tri=_TRI_EDGES, qua=_QUA_EDGES, tet=_TET_EDGES,
+     hex=_HEX_EDGES, pri=_PRI_EDGES, pyr=_PYR_EDGES))
+const _CELL_FACES = map(collect,
+    (tri=((0,1,2,-1),), qua=((0,1,2,3),), tet=_TET_FACES,
+     hex=_HEX_FACES, pri=_PRI_FACES, pyr=_PYR_FACES))
+
 const _MSH_BY_SHAPE = let by_shape = Dict{Tuple{Symbol,Int,Bool},Int}()
     for (tag, spec) in MSH_CATALOG
         key = (spec.family, spec.order, spec.serendipity)
