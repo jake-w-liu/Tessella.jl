@@ -2671,7 +2671,10 @@ end
 
 _geo_exec_lc(context::_GeoNumericContext)=context.native_context_lc
 
-function _geo_sync_native_context!(m::GeoModel,context::_GeoNumericContext)
+# A mesh file of any extent opens: one with a diagonal beyond Float64 gets the
+# largest size there is.
+function _geo_sync_native_context!(m::GeoModel,context::_GeoNumericContext;
+                                   imported::Bool=false)
     bbox=Base.inferencebarrier(Model._model_mesh_bbox)(m,"execute_geo: synchronize")
     # `General.MinX`…`General.MaxZ` read `GModel::current()->bounds()` — the
     # synchronized model's box, 0 when it is empty — whatever `BoundingBox`
@@ -2684,7 +2687,9 @@ function _geo_sync_native_context!(m::GeoModel,context::_GeoNumericContext)
     end
     context.native_context_forced_bbox && return nothing
     tolerance=something(_geo_option_number(context,"Geometry",0,"Tolerance"),1e-8)
-    context.native_context_lc=Model._gmsh_bbox_characteristic_length(bbox,tolerance)
+    huge=imported && !isfinite(3hypot(bbox[2]-bbox[1],bbox[4]-bbox[3],bbox[6]-bbox[5]))
+    context.native_context_lc=huge ? floatmax(Float64) :
+        Model._gmsh_bbox_characteristic_length(bbox,tolerance)
     return nothing
 end
 
