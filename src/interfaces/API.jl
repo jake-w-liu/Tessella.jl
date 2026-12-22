@@ -355,6 +355,7 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     "Mesh.SaveParametric"=>0.0,
     "Mesh.SaveTopology"=>0.0,
     "Mesh.SaveElementTagType"=>1.0,
+    "Mesh.BdfFieldFormat"=>1.0,
     "Mesh.UnvStrictFormat"=>1.0,
     "Print.PostElementary"=>1.0,
     "Print.PostElement"=>0.0,
@@ -1059,10 +1060,11 @@ function option(name::AbstractString, value::Real)
         elseif key=="Solver.AlwaysListen"
             v=_geo_option_store_value("Solver","AlwaysListen",v,"API.option")
         elseif key in ("Mesh.SaveParametric","Mesh.SaveTopology",
-                       "Mesh.SaveElementTagType","Mesh.UnvStrictFormat",
+                       "Mesh.SaveElementTagType","Mesh.BdfFieldFormat","Mesh.UnvStrictFormat",
                        "Print.PostElementary","Print.PostElement","Print.PostSICN",
                        "Print.PostSIGE","Print.PostGamma","Print.PostDisto")
-            # `val ? 1 : 0` for SaveParametric/SaveTopology, `(int)val` for the rest.
+            # `val ? 1 : 0` for SaveParametric/SaveTopology, `(int)val` for the
+            # rest; BdfFieldFormat returns to 1 outside 0:2.
             family,member=split(key,'.';limit=2)
             v=_geo_option_store_value(String(family),String(member),v,"API.option")
         elseif key=="Mesh.HighOrderOptimize"
