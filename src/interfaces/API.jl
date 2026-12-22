@@ -9364,6 +9364,7 @@ function _commit_tagged_plan_locked!(plan;authority=plan.authority,
     class=_classification_with_public_tags(plan.class,
         _cache_public_tags(plan.mesh;authority))
     _validate_retained_cache_references(plan.model,LAST_MESH[],class,"API.mesh tagged mutation")
+    views=_native_renumbered_views_plan(plan)
     index=_current_slot_index_locked()
     if preserve_visibility && element_tag_map!==nothing
         function remap_flags!(flags)
@@ -9394,6 +9395,7 @@ function _commit_tagged_plan_locked!(plan;authority=plan.authority,
     elseif !ELEMENT_COUNTER_WRAPPED[]
         ELEMENT_TAG_MAX[]=max(ELEMENT_TAG_MAX[],plan.max_element_tag)
     end
+    _native_recombine_views_publish!(views)
     return nothing
 end
 

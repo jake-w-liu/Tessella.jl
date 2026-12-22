@@ -206,10 +206,47 @@ function _native_recombine_views_plan(plan;renumber::Bool,kind=nothing)
             updated_context=merge(context,(counts=result.counts,extent=result.extent))
             push!(updates,(view=view,key=key,data=(result.tags,result.values,components),
                 context=updated_context))
-            result.warning===nothing || push!(events,(:warning,result.warning))
         end
     end
     return (;updates,events)
+end
+
+# The data of a view on the current model stay with their nodes and elements
+# when the mesh of `plan` gives these new tags; the rows of deleted ones go.
+function _native_renumbered_views_plan(plan)
+    updates=NamedTuple[];result=(updates=updates,events=Tuple{Symbol,String}[])
+    # Recombination moves the data itself.
+    get(plan,:renumbered,false) && !haskey(plan,:native_recombine_finished) || return result
+    index=_current_slot_index_locked()
+    index==0 && return result
+    slot=MODEL_SLOTS[index];previous=NODE_TAG_MAX[];seen=Set{_SessionView}()
+    # Without a mesh, the tags of the new nodes are the only ones there are.
+    LAST_MESH[]===nothing && all(((_,record),)->isempty(record.node_tags),
+        Model._discrete_mesh_records_model(_model_locked())) && return result
+    for view_tag in SESSION_VIEWS.order
+        view=_view_data_owner(SESSION_VIEWS[view_tag])
+        view in seen && continue
+        push!(seen,view)
+        nodal=view.model_kind=="NodeData"
+        nodal || view.model_kind in ("ElementData","ElementNodeData") || continue
+        steps=_native_view_model_steps(view,slot)
+        steps>0 || continue
+        push!(result.events,(:info,"Renumbering $(nodal ? "nodal" : "element") model data " *
+            "($steps $(steps==1 ? "step" : "steps"))"))
+        labels=nodal ? plan.node_tag_map : plan.visibility_tag_map
+        extent=maximum(values(labels);init=UInt64(0))+UInt64(1)
+        for key in sort!(collect(keys(view.model_contexts)))
+            context=view.model_contexts[key]
+            context.model_slot===slot || continue
+            tags,values_,components=view.model_data[key]
+            mapping=Dict{UInt64,UInt64}(tag=>labels[tag] for tag in tags
+                if haskey(labels,tag) && (!nodal || tag<=previous))
+            rows=_native_model_view_rows(tags,context.counts,values_,mapping;extent=context.extent,renumber=true)
+            push!(updates,(view=view,key=key,data=(rows.tags,rows.values,components),
+                context=merge(context,(counts=rows.counts,extent=extent))))
+        end
+    end
+    return result
 end
 
 function _native_recombine_views_publish!(plan)
@@ -223,9 +260,9 @@ function _native_recombine_views_publish!(plan)
     return nothing
 end
 
-# Renumbering is a detached operation over complete view rows. A source UID
-# outside the logical storage extent leaves the original table untouched;
-# otherwise the new table contains only rows referenced by the live map.
+# Renumbering is a detached operation over complete view rows. The new table
+# contains only rows referenced by the live map. Gmsh leaves the whole table as
+# it is, and its rows on other nodes, when the mesh has a tag beyond it.
 # This also preserves rows referring to consumed cells when numbering is off.
 function _native_model_view_rows(tags,counts,values,mapping;
         extent::UInt64,renumber::Bool)
@@ -240,14 +277,7 @@ function _native_model_view_rows(tags,counts,values,mapping;
     end
     offsets[end]-1==length(values) || throw(ArgumentError(
         "model view: values must align with complete rows"))
-    original()=(tags=UInt64.(tags),counts=Int32.(counts),values=Float64.(values),
-        extent=extent,warning=nothing)
-    renumber || return original()
-    outside=UInt64[old for old in keys(mapping) if UInt64(old)>=extent]
-    if !isempty(outside)
-        first_uid=minimum(outside)
-        return merge(original(),(warning="Wrong source index $first_uid in step data renumbering",))
-    end
+    renumber || return (tags=UInt64.(tags),counts=Int32.(counts),values=Float64.(values),extent=extent)
     selected=Int[row for row in eachindex(tags) if haskey(mapping,tags[row])]
     sort!(selected;by=row->mapping[tags[row]],alg=MergeSort)
     result_tags=UInt64[mapping[tags[row]] for row in selected]
@@ -260,6 +290,5 @@ function _native_model_view_rows(tags,counts,values,mapping;
     end
     result_extent=isempty(mapping) ? UInt64(1) :
         Base.checked_add(maximum(UInt64(value) for value in Base.values(mapping)),UInt64(1))
-    return (tags=result_tags,counts=result_counts,values=result_values,
-        extent=result_extent,warning=nothing)
+    return (tags=result_tags,counts=result_counts,values=result_values,extent=result_extent)
 end
