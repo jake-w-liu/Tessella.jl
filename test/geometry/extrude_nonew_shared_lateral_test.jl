@@ -842,31 +842,29 @@ end
         @test _sl_dim2_faces_on(merged,1,1.0)==wall
     end
 
-    @testset "ordinary and AddVerts partners keep the whole-quad wall" begin
-        # Gmsh 4.15.2 welds the literal lateral and keeps whole quadrangles
-        # on it whenever a partner cannot emit the NoNewVerts split — an
-        # ordinary `Layers+Recombine` sweep and a `QuadTriAddVerts` sweep
-        # alike — while the NoNewVerts owner fans its layers so its own
-        # boundary arrives on the same quads (pyramid bases), in either
-        # extrusion order.
+    @testset "ordinary and AddVerts partners give the owner no vertex" begin
+        # Gmsh 4.15.2 meshes the wall in quadrangles and the NoNewVerts Region
+        # adds no vertex. Beside an ordinary `Layers+Recombine` sweep they stay
+        # whole, in either extrusion order. Beside a later `QuadTriAddVerts`
+        # sweep they may be divided: 15 of 30 runs keep both, by vertex address.
         cases=(
             # NoNewVerts first, ordinary Layers+Recombine second.
             ("""
             a[]=Extrude{0,0,1}{Surface{1};Layers{2};Recombine;QuadTriNoNewVerts;};
             b[]=Extrude{0,0,1}{Surface{2};Layers{2};Recombine;};
-            """,("a","b"),1),
+            """,("a","b"),1,18,true),
             # Ordinary partner extruded first — same welded whole-quad wall.
             ("""
             b[]=Extrude{0,0,1}{Surface{2};Layers{2};Recombine;};
             a[]=Extrude{0,0,1}{Surface{1};Layers{2};Recombine;QuadTriNoNewVerts;};
-            """,("a","b"),2),
-            # A QuadTriAddVerts partner also keeps its whole-quad wall.
+            """,("a","b"),2,18,true),
+            # The two inner vertices of a QuadTriAddVerts partner are its own.
             ("""
             a[]=Extrude{0,0,1}{Surface{1};Layers{2};Recombine;QuadTriNoNewVerts;};
             b[]=Extrude{0,0,1}{Surface{2};Layers{2};Recombine;QuadTriAddVerts;};
-            """,("a","b"),1),
+            """,("a","b"),1,20,false),
         )
-        for (body,(nonew_tag,other_tag),nonew) in cases
+        for (body,(nonew_tag,other_tag),nonew,nodes,whole) in cases
             execution=_sl_model(_sl_squares()*body;mesh_dim=3)
             model=execution.model
             merged=execution.mesh
@@ -878,14 +876,14 @@ end
             bound=scope.surfaces[s]
             @test validate(bound).ok
             wall=_sl_surface_faces(bound)
-            @test !isempty(wall)
-            # The welded wall stays in whole quads — upstream's outcome.
-            @test all(length(key)==4 for key in wall)
+            @test nnodes(merged)==nodes
+            @test whole ? all(length(key)==4 for key in wall) : length(wall) in 2:4
             @test _sl_dim2_faces_on(merged,1,1.0)==wall
-            # The NoNewVerts owner's boundary arrives on the identical
-            # whole-quad facets.
-            @test Set(keys(_sl_wall_cycles(pass.parts[nonew],1.0)))==wall
-            _sl_positive(pass.parts[nonew])
+            # Both Regions arrive on the identical facets.
+            for region in (1,2)
+                @test Set(keys(_sl_wall_cycles(pass.parts[region],1.0)))==wall
+                _sl_positive(pass.parts[region])
+            end
         end
     end
 
@@ -1135,12 +1133,10 @@ end
             @test Set(keys(_sl_wall_cycles(pass.parts[tag],2.0)))==wall
             _sl_positive(pass.parts[tag])
         end
-        # A strip Source whose wall must stay whole — the partner is an
-        # ordinary `Layers+Recombine` sweep — cannot fan inside the retained
-        # catalog. The oracle welds that wall in whole quads (its strip
-        # boundary cells adapt); the bounded catalog keeps the loud
-        # retained-policy diagnostic instead.
-        @test_throws r"policy differs from its retained catalog" _sl_model("""
+        # A strip Source whose wall must stay whole, beside an ordinary
+        # `Layers+Recombine` sweep: Gmsh keeps two quads and 24 nodes in 26 of
+        # 30 runs (25 nodes in the others).
+        execution=_sl_model("""
         Point(1)={0,0,0,1}; Point(2)={2,0,0,1};
         Point(3)={2,1,0,1}; Point(4)={0,1,0,1};
         Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};
@@ -1155,6 +1151,11 @@ end
         left[]=Extrude{0,0,1}{Surface{1};Layers{2};Recombine;QuadTriNoNewVerts;};
         right[]=Extrude{0,0,1}{Surface{2};Layers{2};Recombine;};
         """;mesh_dim=3)
+        @test validate(execution.mesh).ok && nnodes(execution.mesh)==24
+        pass=_extrude_volume_pass(execution.model,_SL_CALLER)
+        wall=_sl_surface_faces(pass.scope.surfaces[_sl_shared_tag(execution)])
+        @test length(wall)==2 && all(length(key)==4 for key in wall)
+        @test all(Set(keys(_sl_wall_cycles(pass.parts[tag],2.0)))==wall for tag in (1,2))
         # Two strip Sources welded on one wall: Gmsh 4.15.2 fails in 20 of
         # 20 runs ("Could not find extruded node ... in surface 3"); Tessella
         # refuses too, earlier, with its own diagnostic.

@@ -78,4 +78,77 @@ Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
     @test rev.counts[5] == 108
 end
 
+
+# QuadTriNoNewVerts beside Regions whose laterals stay in quadrangles, on unit
+# squares with two layers. Nodes, and the vertices inside each Region: a
+# NoNewVerts one has some only where Gmsh 4.15.2 has them (10 or more runs each).
+@testset "a NoNewVerts sweep beside recombined ones: $name" for (name, corners, records, nodes, inner) in (
+        ("one", ((0, 0), (1, 0)), (:new, :whole), 18, (0, 0)),
+        ("one made first", ((0, 0), (1, 0)), (:whole, :new), 18, (0, 0)),
+        ("one with AddVerts", ((0, 0), (1, 0)), (:new, :add), 20, (0, 2)),
+        ("one with AddVerts made first", ((0, 0), (1, 0)), (:add, :new), 20, (2, 0)),
+        ("whole laterals", ((0, 0), (1, 0)), (:rec, :whole), 19, (1, 0)),
+        ("two opposite", ((0, 0), (1, 0), (2, 0)), (:whole, :new, :whole), 25, (0, 1, 0)),
+        ("two opposite with AddVerts", ((0, 0), (1, 0), (2, 0)), (:add, :new, :add), 28, (2, 0, 2)),
+        ("one of each", ((0, 0), (1, 0), (2, 0)), (:whole, :new, :add), 26, (0, 0, 2)),
+        ("two adjacent", ((0, 0), (1, 0), (0, 1)), (:new, :whole, :whole), 24, (0, 0, 0)),
+        ("a chain", ((0, 0), (1, 0), (2, 0)), (:new, :new, :whole), 25, (0, 1, 0)),
+        ("a chain with AddVerts", ((0, 0), (1, 0), (2, 0)), (:new, :new, :add), 26, (0, 0, 2)),
+        ("all four sides", ((1, 1), (0, 1), (2, 1), (1, 0), (1, 2)), (:new, :whole, :whole, :whole, :whole), 37, (1, 0, 0, 0, 0)),
+        ("all four sides with AddVerts", ((1, 1), (0, 1), (2, 1), (1, 0), (1, 2)), (:new, :add, :add, :add, :add), 44, (0, 2, 2, 2, 2)))
+    text = ""
+    points = Dict{NTuple{2,Int},Int}()
+    curves = Dict{NTuple{2,Int},Int}()
+    for (k, (a, b)) in enumerate(corners)
+        ring = map(((a, b), (a + 1, b), (a + 1, b + 1), (a, b + 1))) do p
+            haskey(points, p) || (text *= "Point($(length(points) + 1))={$(p[1]),$(p[2]),0,1};")
+            get!(points, p, length(points) + 1)
+        end
+        loop = map(1:4) do i
+            from, to = ring[i], ring[mod1(i + 1, 4)]
+            haskey(curves, (to, from)) && return -curves[(to, from)]
+            text *= "Line($(length(curves) + 1))={$from,$to};"
+            curves[(from, to)] = length(curves) + 1
+        end
+        text *= "Curve Loop($k)={$(join(loop, ","))};Plane Surface($k)={$k};\n"
+    end
+    text *= "Transfinite Curve{:}=2;Transfinite Surface{:};Recombine Surface{:};\n"
+    kinds = (new="QuadTriNoNewVerts;", rec="QuadTriNoNewVerts RecombLaterals;", add="QuadTriAddVerts;", whole="")
+    for (k, record) in enumerate(records)
+        text *= "Extrude{0,0,1}{Surface{$k};Layers{2};Recombine;$(kinds[record])}\n"
+    end
+    path = joinpath(mktempdir(), "case.geo")
+    write(path, text)
+    _XA.initialize()
+    try
+        _XA.option("General.Terminal", 0)
+        _XA.open(path)
+        _XA.mesh.generate(3)
+        @test length(_XA.mesh.get_nodes()[1]) == nodes
+        @test Tuple(length(_XA.mesh.get_nodes(3, k)[1]) for k in eachindex(records)) == inner
+        # Every facet is met by two cells, or by one and lies on a Surface.
+        faces = Dict(4 => ((1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 4)),
+            5 => ((1, 2, 3, 4), (5, 6, 7, 8), (1, 2, 6, 5), (2, 3, 7, 6), (3, 4, 8, 7), (4, 1, 5, 8)),
+            6 => ((1, 2, 3), (4, 5, 6), (1, 2, 5, 4), (2, 3, 6, 5), (3, 1, 4, 6)),
+            7 => ((1, 2, 3, 4), (1, 2, 5), (2, 3, 5), (3, 4, 5), (4, 1, 5)),
+            2 => ((1, 2, 3),), 3 => ((1, 2, 3, 4),))
+        width = Dict(2 => 3, 3 => 4, 4 => 4, 5 => 8, 6 => 6, 7 => 5)
+        met = Dict(d => Dict{Tuple,Int}() for d in 2:3)
+        for d in 2:3
+            for (kind, ids, vertices) in zip(_XA.mesh.get_elements(d)...)
+                @test all(>(0), _XA.mesh.get_element_qualities(ids, "minSJ"))
+                for cell in eachcol(reshape(vertices, width[kind], :)), face in faces[kind]
+                    key = Tuple(sort(cell[collect(face)]))
+                    met[d][key] = get(met[d], key, 0) + 1
+                end
+            end
+        end
+        @test all(==(1), values(met[2])) && all(<=(2), values(met[3]))
+        @test keys(met[2]) ⊆ keys(met[3])
+        @test Set(f for (f, n) in met[3] if n == 1) ⊆ keys(met[2])
+    finally
+        _XA.finalize()
+    end
+end
+
 end # module
