@@ -131,4 +131,52 @@ end
     end
 end
 
+# All a call could change: the entities with their mesh, parts and ghosts, the
+# whole mesh in its order, the largest tags, and the elements shown.
+function session_state()
+    model = Tessella.gmsh.model; mesh = model.mesh
+    entities = model.getEntities(); tags = mesh.getElements()[2]
+    stored = try typeof(API.mesh.get()) catch err typeof(err) end
+    return (entities, [(model.getType(e...), model.getPartitions(e...), mesh.getNodes(e...),
+                        mesh.getElements(e...), mesh.getGhostElements(e...)) for e in entities],
+            mesh.getNodes(), mesh.getElements(), mesh.getMaxNodeTag(), mesh.getMaxElementTag(),
+            mesh.getVisibility(reduce(vcat, tags)), model.getNumberOfPartitions(), stored)
+end
+
+@testset "a rejected call leaves the mesh and its parts as they were" begin
+    gmsh = Tessella.gmsh
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.option.setNumber("Mesh.PartitionCreateGhostCells", 1)
+        cells = [101:104; 201:204; 311:314; 4001]
+        parts = [isodd(i) ? 1 : 2 for i in eachindex(cells)]
+        for parted in (false, true)
+            mesh = added_square()
+            parted && mesh.partition(3)
+            added_triangle(mesh); mesh.setVisibility([311, 4001], 0)
+            before = session_state()
+            for (count, tags, owners) in ((2, [99], [1]), (2, cells[2:end], parts[2:end]),
+                    (2, [cells; 101], [parts; 1]), (2, cells, [0; parts[2:end]]),
+                    (2, cells, [3; parts[2:end]]), (0, Int[], Int[]))
+                @test_throws ArgumentError mesh.partition(count, tags, owners)
+                @test isequal(session_state(), before)
+            end
+            for method in ("Laplace2D", "Relocate2D")
+                @test_throws ArgumentError mesh.optimize(method, false, 1, [(2, 55)])
+                @test isequal(session_state(), before)
+            end
+            mesh.partition(2, cells, parts)
+            @test partition_state() == (2, 31, 19, 2, 8, 25)   # as Gmsh 4.15.2
+            @test mesh.getVisibility([311, 312, 4001]) == [0, 1, 0]
+        end
+        mesh = added_square(); mesh.setOrder(2); added_triangle(mesh)
+        before = session_state()
+        @test_throws ArgumentError mesh.optimize("Laplace2D")
+        @test isequal(session_state(), before)
+    finally
+        gmsh.finalize()
+    end
+end
+
 end
