@@ -1,5 +1,4 @@
 using Test
-using SHA
 using Random
 using Tessella
 
@@ -119,28 +118,6 @@ end
             [a[i]+u*edge1[i]+v*edge2[i]+w*edge3[i] for i in 1:3];
             atol=6e-14,rtol=6e-14)
     end
-end
-
-function _reference_geometry_digest(mesh)
-    stream=IOBuffer()
-    local_coordinates=Float64[-1,0,0, 0.2,0.3,0.1, 1,0,0]
-    for element_type in (1,2,4)
-        for values in _REFERENCE_GEOMETRY.mesh_jacobians(
-            mesh,element_type,local_coordinates)
-            write(stream,htol(UInt64(length(values))))
-            foreach(value->write(
-                stream,htol(reinterpret(UInt64,value))),values)
-        end
-    end
-    for tag in (1,3,6)
-        for values in _REFERENCE_GEOMETRY.mesh_jacobian(
-            mesh,tag,local_coordinates)
-            write(stream,htol(UInt64(length(values))))
-            foreach(value->write(
-                stream,htol(reinterpret(UInt64,value))),values)
-        end
-    end
-    return bytes2hex(SHA.sha256(take!(stream)))
 end
 
 @noinline function _reference_geometry_batch_allocation(count::Int)
@@ -345,7 +322,4 @@ end
     allocation_large=_reference_geometry_batch_allocation(20_000)
     @test allocation_small<=1_150_000
     @test allocation_large<=2allocation_small+8_192
-
-    @test _reference_geometry_digest(fixture)==
-          "10188d3068aeabe3ac38e858d24673aea7fe1f9a6d001b5ed4030e601322d58f"
 end

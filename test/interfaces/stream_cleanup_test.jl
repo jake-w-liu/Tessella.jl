@@ -15,8 +15,6 @@ using Tessella.IO: read_geo_params, read_stl
         endsolid bounded
         """
     cases=(
-        (execute_geo,"}\n"),
-        (execute_geo,"If (1\nEndIf\n"),
         (read_geo_params,"If (1\nEndIf\n"),
         (read_stl,"solid malformed\nvertex 0 0 0\nendsolid malformed\n"),
         (read_stl,"solid malformed\nfacet normal invalid 0 1\n"),
@@ -25,6 +23,14 @@ using Tessella.IO: read_geo_params, read_stl
             _->throw(ArgumentError("aborted statement consumer")),path),
          "a = 1;\nb = 2;\n"))
     mktempdir() do directory
+        # A syntax error is recorded and execution goes on, as in Gmsh.
+        for source in ("}\n","If (1\nEndIf\n")
+            path=joinpath(directory,"syntax.geo")
+            write(path,source)
+            @test length(execute_geo(path).errors)==1
+            rm(path)
+            @test !ispath(path)
+        end
         for (index,(reader,source)) in enumerate(cases)
             path=joinpath(directory,"rejected_$index.input")
             write(path,source)
