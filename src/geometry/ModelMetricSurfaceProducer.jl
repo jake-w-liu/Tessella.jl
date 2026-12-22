@@ -3087,7 +3087,7 @@ function _model_occ_metric_surface_mesh(m::GeoModel,tag::Int,
     (raw isa AbstractAnisoField || natural_plane) || throw(ArgumentError(
         "$caller: Mesh.Algorithm=7 on curved Surface[$tag] requires an " *
         "anisotropic (tensor) background size field"))
-    field=_metric_surface_algorithm_field(m,tag,options,size_field,caller)
+    field=opaque_field(_metric_surface_algorithm_field(m,tag,options,size_field,caller))
     return _occ_metric_surface_refine(m,tag,field,1.0,
         PIPELINE_DEFAULT_MAX_NODES,20_000_000,_mesh_input,options,
         _mesh_node_high_water,_mesh_element_high_water,caller;
@@ -3100,8 +3100,8 @@ function _model_occ_meshadapt_surface_mesh(m::GeoModel,tag::Int,
         _mesh_element_high_water=UInt64(0),_boundary_regrade::Bool=true,
         _constrained_chart::Bool=false)
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
-    field=_MetricIsotropicSize(_ModelAlgorithmBackgroundSize(m,2,tag,
-        options,size_field,caller))
+    field=opaque_field(_MetricIsotropicSize(_ModelAlgorithmBackgroundSize(m,2,tag,
+        options,size_field,caller)))
     product=_occ_metric_surface_refine(m,tag,field,1.0,
         PIPELINE_DEFAULT_MAX_NODES,20_000_000,_mesh_input,options,
         _mesh_node_high_water,_mesh_element_high_water,caller;
@@ -3523,7 +3523,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer,field::AbstractAnisoField;
     t=_tag(tag,caller,2);_metric_surface_admit(m,t,caller)
     working=_model_mesh_transaction_copy(m)
     options=_model_algorithm_size_options(working,_mesh1d_options,caller)
-    product=_metric_surface_refine(working,t,field,target,node_limit,triangle_limit,
+    product=_metric_surface_refine(working,t,opaque_field(field),target,node_limit,triangle_limit,
         _mesh_input,options,_mesh_node_high_water,_mesh_element_high_water,caller;
         allow_regrade=_boundary_regrade)
     product=_metric_surface_bind_constructor(working,t,product)
@@ -3780,7 +3780,7 @@ function _metric_surface_algorithm_mesh(m::GeoModel,tag::Int,caller::AbstractStr
         _boundary_regrade::Bool=true)
     _metric_surface_admit(m,tag,caller;ruled=true)
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
-    field=_metric_surface_algorithm_field(m,tag,options,size_field,caller)
+    field=opaque_field(_metric_surface_algorithm_field(m,tag,options,size_field,caller))
     # A declared ruled/tric patch meshes its own parameter domain — the same
     # certified tensor-bisection construction on the blend's (u,v) chart
     # rather than the planar frame.
@@ -3807,8 +3807,8 @@ function _meshadapt_surface_algorithm_mesh(m::GeoModel,tag::Int,caller::Abstract
         _boundary_regrade::Bool=true)
     _metric_surface_admit(m,tag,caller;ruled=true)
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
-    field=_MetricIsotropicSize(_ModelAlgorithmBackgroundSize(m,2,tag,
-        options,size_field,caller))
+    field=opaque_field(_MetricIsotropicSize(_ModelAlgorithmBackgroundSize(m,2,tag,
+        options,size_field,caller)))
     product=if _surface_type(m,tag) in (:ruled,:tric)
         _ruled_metric_surface_refine(m,tag,field,1.0,
             PIPELINE_DEFAULT_MAX_NODES,20_000_000,_mesh_input,options,
