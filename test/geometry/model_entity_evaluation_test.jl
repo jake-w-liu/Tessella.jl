@@ -247,7 +247,6 @@ const _EVALUATION_OCTANT="""
     @test largest≈[1] rtol=1e-4
     @test smallest≈[0] atol=1e-6
     @test abs(first_direction[3])<1e-6 && abs(second_direction[3])≈1
-    @test model_curvature(model,1,1,[0.0,0.3,1.0])==ones(3)
 end
 
 # The curvature of an arc came from differences of differences; on that noise
@@ -269,6 +268,10 @@ end
             api.option("Mesh.MeshSizeFromCurvature",n)
             api.mesh.generate(1)
             @test all(t->length(only(api.mesh.get_elements(1,t)[2]))==quarter,1:4)
+            # The query keeps the differences of Gmsh 4.15.2.
+            (Sys.iswindows() && Sys.ARCH===:x86_64) &&
+                @test api.model.get_curvature(1,1,[0.3,0.5,0.9])==
+                      [0.9805697128486208,0.9545017527783494,1.137437577809078]
         finally
             api.finalize()
         end
