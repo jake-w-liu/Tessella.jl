@@ -1,8 +1,11 @@
 # A ruled transfinite Surface interpolates boundary parameters before its CAD
 # evaluation. Its logical grid order is separate from public node birth order.
+# `occ` is the record of a curved OpenCASCADE face, which is gridded in its own
+# parameters in the same way, or `nothing` for a built-in ruled Surface.
 struct _ModelTransfiniteRuledGrid
     model::GeoModel
     surface::Int
+    occ::Any
     sides::NTuple{4,Vector{NTuple{2,Float64}}}
     parameters::Dict{Tuple{Int,Int},NTuple{2,Float64}}
     # The surface point each interior (u,v) was evaluated to: the binding of
@@ -33,11 +36,82 @@ function _model_transfinite_ruled_chords(first,opposite,caller)
     return result
 end
 
+function _model_transfinite_grid_point(grid::_ModelTransfiniteRuledGrid,uv)
+    point=grid.occ===nothing ?
+        _ruled_surface_point(grid.model,grid.surface,uv[1],uv[2],grid.caller) :
+        _occ_surface_point(grid.occ,uv[1],uv[2])
+    return (Float64(point[1]),Float64(point[2]),Float64(point[3]))
+end
+
+# The record of a curved OpenCASCADE face or spline patch, else `nothing`.
+function _model_transfinite_occ_record(m,t)
+    _surface_type(m,t)===:plane && return nothing
+    record=get(m.surface_geometry,t,nothing)
+    return record!==nothing && hasproperty(record,:occ) ? record : nothing
+end
+
+# (u,v) of a boundary Curve's nodes on an OpenCASCADE face, in the Curve's
+# direction: its parameter curve on the face at the nodes' own parameters.
+function _model_transfinite_occ_side(m,t,record,curve,input,caller)
+    t0,t1=_model_curve_param_bounds(m,curve,caller)
+    source=_model_mesh_curve_births(input,m,curve,caller)
+    parameters=if source!==nothing
+        data=source.mesh.entity_data
+        map(eachindex(source.rows)) do index
+            index==1 && return t0
+            index==length(source.rows) && return t1
+            raw=data.node_parametric[source.rows[index]]
+            return raw!==nothing && length(raw)==1 ? Float64(only(raw)) :
+                only(model_parametrization(m,1,curve,source.mesh.coords[:,source.rows[index]]))
+        end
+    elseif haskey(m.curve_params,curve)
+        Float64.(m.curve_params[curve])
+    else
+        _model_curve_transfinite_native_params(m,curve,t0,t1,
+            get(m.meshing.transfinite_curves,curve,nothing),caller)
+    end
+    entry=hasproperty(record,:pcurves) ? get(record.pcurves,curve,nothing) : nothing
+    pcurve=entry===nothing ? nothing : entry.fwd===nothing ? entry.rev : entry.fwd
+    pcurve===nothing || return NTuple{2,Float64}[_occ_pcurve_d0(pcurve,p) for p in parameters]
+    uv=model_reparametrize_on_surface(m,1,curve,parameters,t)
+    return NTuple{2,Float64}[(uv[2k-1],uv[2k]) for k in eachindex(parameters)]
+end
+
+function _model_transfinite_occ_grid(m,t,record,side_curves,points,input,caller)
+    sides=ntuple(4) do side
+        chain=NTuple{2,Float64}[]
+        for signed in side_curves[side]
+            uv=_model_transfinite_occ_side(m,t,record,abs(signed),input,caller)
+            signed<0 && reverse!(uv)
+            append!(chain,isempty(chain) ? uv : @view uv[2:end])
+        end
+        length(chain)==length(points[side]) || throw(ArgumentError(
+            "$caller: transfinite Surface[$t] side parameters disagree with its nodes"))
+        chain
+    end
+    for side in 1:4, axis in 1:2
+        last_uv=sides[side][end][axis];next_uv=sides[mod1(side+1,4)][1][axis]
+        abs(last_uv-next_uv)<=1e-6*max(1.0,abs(last_uv)) || throw(ArgumentError(
+            "$caller: the boundary of transfinite Surface[$t] is not closed in the " *
+            "parameters of its OpenCASCADE surface"))
+    end
+    u=_model_transfinite_ruled_chords(points[1],reverse(points[3]),caller)
+    v=_model_transfinite_ruled_chords(points[2],reverse(points[4]),caller)
+    return _ModelTransfiniteRuledGrid(m,t,record,sides,
+        Dict{Tuple{Int,Int},NTuple{2,Float64}}(),Dict{Tuple{Int,Int},NTuple{3,Float64}}(),
+        u,v,String(caller))
+end
+
 # Whatever its sides are: blending the side points in space instead leaves the
 # grid off the Surface as soon as two opposite arcs are divided differently
 # (up to 1.4 % of the radius inside a quarter cylinder). `curved` names a
 # spherical patch; every patch is evaluated alike.
-function _model_transfinite_ruled_grid(m,t,curves,frame,points,input,caller;curved::Bool=false)
+function _model_transfinite_ruled_grid(m,t,curves,frame,points,input,caller;
+                                       curved::Bool=false,composite=nothing)
+    record=_model_transfinite_occ_record(m,t)
+    record===nothing || return _model_transfinite_occ_grid(m,t,record,
+        composite===nothing ? map(tuple,_model_transfinite_side_keys(m,curves,frame,caller)) :
+        composite.curves,points,input,caller)
     _surface_type(m,t)===:ruled && !_occ_surface_entity(m,t) || return nothing
     length(curves)==4 || return nothing
     gens=m.loops[only(m.surfaces[t])]
@@ -81,7 +155,7 @@ function _model_transfinite_ruled_grid(m,t,curves,frame,points,input,caller;curv
     end
     u=_model_transfinite_ruled_chords(points[1],reverse(points[3]),caller)
     v=_model_transfinite_ruled_chords(points[2],reverse(points[4]),caller)
-    return _ModelTransfiniteRuledGrid(m,t,sides,
+    return _ModelTransfiniteRuledGrid(m,t,nothing,sides,
         Dict{Tuple{Int,Int},NTuple{2,Float64}}(),Dict{Tuple{Int,Int},NTuple{3,Float64}}(),
         u,v,String(caller))
 end
@@ -100,9 +174,7 @@ function Transfinite._interpolate_point(grid::_ModelTransfiniteRuledGrid,u,v,i::
          u*v*s3[axis]+(1.0-u)*v*s4[axis])
     end
     grid.parameters[(i,j)]=uv
-    point=_ruled_surface_point(grid.model,grid.surface,uv[1],uv[2],grid.caller)
-    grid.points[(i,j)]=(Float64(point[1]),Float64(point[2]),Float64(point[3]))
-    return point
+    return grid.points[(i,j)]=_model_transfinite_grid_point(grid,uv)
 end
 
 # Upstream smooths a ruled transfinite face in its (u,v) chart: boundary
@@ -125,8 +197,7 @@ function Transfinite._smooth_interpolated!(grid::_ModelTransfiniteRuledGrid,coor
     for j in 1:H-1,i in 1:L-1
         row=i+1+j*width
         grid.parameters[(i,j)]=(uv[1,row],uv[2,row])
-        point=_ruled_surface_point(grid.model,grid.surface,uv[1,row],uv[2,row],grid.caller)
-        grid.points[(i,j)]=(Float64(point[1]),Float64(point[2]),Float64(point[3]))
+        point=grid.points[(i,j)]=_model_transfinite_grid_point(grid,(uv[1,row],uv[2,row]))
         coords[1,row]=point[1];coords[2,row]=point[2];coords[3,row]=point[3]
     end
     return true

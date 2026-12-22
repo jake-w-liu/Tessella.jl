@@ -188,8 +188,30 @@ end
 function _model_occ_extrude_curved_lateral!(sw::_ModelOCCSweep,kernel,edge_id,
                                             la,lb,top,traversal_rev,
                                             material_right,outer_normal,caller)
+    uses=Tuple{UInt64,Bool}[(edge_id,false),(lb,false),(top,true),(la,true)]
+    return _model_occ_extrude_curved_face!(sw,kernel,edge_id,la,lb,top,uses,caller) do du,dv
+        # traversal tangent at the middle, turned where the material lies on
+        # the traversal's right
+        tangent=traversal_rev ? (.-du) : du
+        material_right && (tangent=(.-tangent))
+        _dot3(_occ_cross(du,dv),_occ_cross(tangent,outer_normal))<0
+    end
+end
+
+# The face a curved edge sweeps, with the wire `uses`; `faces_back(du,dv)` says
+# from the patch derivatives at its middle whether the face is reversed.
+function _model_occ_extrude_curved_face!(faces_back,sw::_ModelOCCSweep,kernel,edge_id,
+                                         la,lb,top,uses,caller)
     g=kernel.shapes[edge_id].geometry.geometry
     nc,um=_loft_edge_nc(g,false,caller)
+    # The part of the curve under the edge: the knots of a closed spline run
+    # past both ends.
+    u0,u1=map((g.t0,g.t1)) do t
+        u=first(_occ_pcurve_d0(_loft_umap_pcurve(um,0.0),t))
+        knot=argmin(k->abs(k-u),nc.knots)
+        abs(knot-u)<=1e-12 ? knot : u
+    end
+    nc=_occ_iges_nurbs_segment(nc,u0,u1)
     nu=length(nc.controls)
     ctrl=Matrix{NTuple{3,Float64}}(undef,nu,2)
     wts=Matrix{Float64}(undef,nu,2)
@@ -204,7 +226,7 @@ function _model_occ_extrude_curved_lateral!(sw::_ModelOCCSweep,kernel,edge_id,
     pc=Dict{Int,NamedTuple}()
     pc[tag_of(edge_id)]=(fwd=_loft_umap_pcurve(um,0.0),rev=nothing)
     pc[tag_of(top)]=(fwd=_loft_umap_pcurve(um,1.0),rev=nothing)
-    for (sid,u_side,reversed_use) in ((la,0.0,true),(lb,1.0,false))
+    for (sid,u_side,reversed_use) in ((la,u0,true),(lb,u1,false))
         rec=sw.shapes[sid].geometry.geometry
         pcv=_loft_seam_pcurve(u_side,rec.t0,rec.t1,0.0,1.0)
         ent=get(pc,tag_of(sid),(fwd=nothing,rev=nothing))
@@ -214,18 +236,12 @@ function _model_occ_extrude_curved_lateral!(sw::_ModelOCCSweep,kernel,edge_id,
     a_id,b_id=kernel.shapes[edge_id].children
     ta_id,tb_id=sw.shapes[top].children
     vuv=Dict{Int,NTuple{2,Float64}}()
-    for (vid,uv) in ((a_id,(0.0,0.0)),(b_id,(1.0,0.0)),
-                     (ta_id,(0.0,1.0)),(tb_id,(1.0,1.0)))
+    for (vid,uv) in ((a_id,(u0,0.0)),(b_id,(u1,0.0)),
+                     (ta_id,(u0,1.0)),(tb_id,(u1,1.0)))
         haskey(vuv,tag_of(vid)) || (vuv[tag_of(vid)]=uv)
     end
-    _,du,dv=_occ_surface_d1((patch=patch,),0.5,0.5)
-    # traversal tangent at the middle, turned where the material lies on
-    # the traversal's right
-    tangent=traversal_rev ? (.-du) : du
-    material_right && (tangent=(.-tangent))
-    wall=_occ_cross(tangent,outer_normal)
-    reversed=_dot3(_occ_cross(du,dv),wall)<0
-    uses=Tuple{UInt64,Bool}[(edge_id,false),(lb,false),(top,true),(la,true)]
+    _,du,dv=_occ_surface_d1((patch=patch,),(u0+u1)/2,0.5)
+    reversed=faces_back(du,dv)
     wire_id=_model_occ_sweep_id!(sw,kernel)
     wire_tag=_model_occ_sweep_tag!(sw,kernel,-1)
     _model_occ_sweep_bind!(sw,-1,wire_tag,wire_id,
@@ -241,7 +257,7 @@ function _model_occ_extrude_curved_lateral!(sw::_ModelOCCSweep,kernel,edge_id,
     _model_occ_sweep_bind!(sw,2,face_tag,face_id,
         _ModelOCCShape(2,(kind=:tensor_bspline,geometry=(occ=:tensor_bspline,
             patch=patch,pcurves=pc,vertex_uv=vuv,reversed=reversed,
-            native_type=native)),
+            native_type=native,ruled_bounds=true)),
             UInt64[wire_id]))
     sw.smap[face_id]=edge_id
     return face_id,face_tag,reversed
@@ -287,10 +303,10 @@ function _model_occ_sweep_prism_order!(sw,kernel,edge_id,caller)
     return _model_occ_sweep_top_edge!(sw,kernel,edge_id,caller)
 end
 
-# dim-1 input: swept parallelogram face sharing the source edge as its
-# bottom boundary, the translated copy as top, and two swept lateral
-# edges. Reports (top edge, face, laterals) in profile order.
-function _model_occ_extrude_line!(sw::_ModelOCCSweep,kernel,src_id,xp,caller)
+# dim-1 input: the face sharing the source edge as its bottom boundary (a
+# parallelogram under a line), the translated copy as top, and two swept
+# lateral edges. Reports (top edge, face, laterals) in profile order.
+function _model_occ_extrude_curve!(sw::_ModelOCCSweep,kernel,src_id,xp,caller)
     source=kernel.shapes[src_id]
     a_id,b_id=source.children
     # tag order of the swept face's new edges is OCC's exploration order:
@@ -305,6 +321,13 @@ function _model_occ_extrude_line!(sw::_ModelOCCSweep,kernel,src_id,xp,caller)
     # face faced dE×d)
     uses=Tuple{UInt64,Bool}[(la,false),(top,false),
                            (lb,true),(src_id,true)]
+    if source.geometry.kind!==:line
+        # the patch of a curve runs along it and then along d: d×dE is its back
+        face_id,face_tag,_=_model_occ_extrude_curved_face!(Returns(true),sw,kernel,
+            src_id,la,lb,top,uses,caller)
+        _model_occ_sweep_prism_explorer!(xp,sw,kernel,face_id,src_id,top)
+        return sw.tags[top],face_tag,[sw.tags[la],sw.tags[lb]]
+    end
     shape_of=id->_model_occ_sweep_shape_of(sw,kernel,id)
     tag_of=id->_model_occ_sweep_tag_of(sw,kernel,id,caller)
     geometry=_model_occ_plane_face_geometry(shape_of,tag_of,[uses],caller)
@@ -764,18 +787,21 @@ function _model_occ_extrude(m::GeoModel,dim_tags,dx,dy,dz;
             :point
         elseif dim==1
             g=kernel.shapes[id].geometry
-            g.kind===:line || throw(ArgumentError(
-                "$caller: extrusion of OCC curve kind $(g.kind) is " *
-                "not yet supported"))
-            a_id,b_id=kernel.shapes[id].children
-            tangent=_arc_sub(
-                kernel.shapes[b_id].geometry.point,
-                kernel.shapes[a_id].geometry.point)
-            cross=_occ_cross(tangent,d)
-            _occ_modulus(cross)>_OCC_CONFUSION*_occ_modulus(tangent)*
-                _occ_modulus(d) || throw(ArgumentError(
-                "$caller: extrusion direction is parallel to the curve"))
-            :line
+            if g.kind===:line
+                a_id,b_id=kernel.shapes[id].children
+                tangent=_arc_sub(
+                    kernel.shapes[b_id].geometry.point,
+                    kernel.shapes[a_id].geometry.point)
+                cross=_occ_cross(tangent,d)
+                _occ_modulus(cross)>_OCC_CONFUSION*_occ_modulus(tangent)*
+                    _occ_modulus(d) || throw(ArgumentError(
+                    "$caller: extrusion direction is parallel to the curve"))
+            elseif g.geometry.occ in (:circle,:ellipse)
+                abs(_dot3(g.geometry.n,d))>_OCC_CONFUSION*_occ_modulus(d) || throw(
+                    ArgumentError("$caller: extrusion of a circle or an ellipse " *
+                                  "within its own plane is not yet supported"))
+            end
+            :curve
         elseif dim==2
             g=kernel.shapes[id].geometry
             g.kind===:plane || throw(ArgumentError(
@@ -863,7 +889,7 @@ function _model_occ_extrude(m::GeoModel,dim_tags,dx,dy,dz;
                 top,body=_model_occ_extrude_point!(sw,kernel,id)
                 push!(out,(0,top));push!(out,(1,body))
             elseif dim==1
-                top,body,laterals=_model_occ_extrude_line!(
+                top,body,laterals=_model_occ_extrude_curve!(
                     sw,kernel,id,xp,caller)
                 push!(out,(1,top));push!(out,(2,body))
                 for tag in laterals

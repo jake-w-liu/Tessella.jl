@@ -6555,8 +6555,7 @@ function _geo_exec_occ_shape_def!(m::GeoModel,s::AbstractString,
             mm.captures[3],context,"$caller wires";
             abs_refs=true,allow_empty=true)
         _geo_dup_entity!(context,
-            haskey(m.volumes,tag)||haskey(m.surfaces,tag)||
-            haskey(kernel.bindings,(3,tag))||haskey(kernel.bindings,(2,tag)),
+            haskey(m.volumes,tag)||haskey(kernel.bindings,(3,tag)),
             :volume,"thru sections",tag,zero_literal,allocator_state) && return
         try
             wire_tags=Int[Base.inferencebarrier(_geo_occ_wire_tag!)(m,wt,kernel,caller) for wt in wires]

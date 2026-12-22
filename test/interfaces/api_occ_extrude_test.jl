@@ -1,9 +1,10 @@
 # `model.occ.extrude` — `OCC_Internals::extrude` translation sweeps
 # (`BRepPrimAPI_MakePrism`) on the pending-shape kernel. Bounded
 # coverage: points sweep to line edges, line edges to ruled
-# parallelogram faces, line-bounded plane faces (with holes) to prism
-# solids, and a full-circle disk along its normal to the compact
-# cylinder. Output ordering follows upstream's `getReturnedShapes`
+# parallelogram faces, curved edges to B-spline faces, line-bounded
+# plane faces (with holes) to prism solids, and a full-circle disk
+# along its normal to the compact cylinder. Output ordering follows
+# upstream's `getReturnedShapes`
 # reorder — per input `[top (dim-1), body (dim), laterals …]` —
 # grouped by ascending dimension; dim-0 inputs emit just the swept
 # edge. Swept vertices/lateral edges/top edges deduplicate across
@@ -37,6 +38,8 @@ function _rect_face(occ,x0,y0,dx,dy)
         occ.add_line(p[3],p[4]),occ.add_line(p[4],p[1])]
     return p,es,occ.add_plane_surface([occ.add_wire(es)])
 end
+
+_wave(o)=[o.add_point(x...) for x in ((0,0,0),(1,1,0),(2,0,0.5),(3,1,0))]
 
 @testset "occ.extrude point and line inputs" begin
     occ=_occ_setup()
@@ -208,8 +211,8 @@ end
          "extrusion direction is parallel to the curve"),
         (()->occ.extrude([(2,f)],1.0,1.0,0.0),
          "coplanar with the surface"),
-        (()->occ.extrude([(1,c)],0.0,0.0,1.0),
-         "extrusion of OCC curve kind circle is not yet supported"),
+        (()->occ.extrude([(1,c)],1.0,1.0,0.0),
+         "extrusion of a circle or an ellipse within its own plane is not yet supported"),
         (()->occ.extrude([(2,disk)],1.0,0.0,0.0),
          "coplanar with the surface"),
         (()->occ.extrude([(2,ell)],0.0,1.0,0.0),
@@ -451,6 +454,48 @@ end
             A.finalize()
         end
     end
+end
+
+# Every Curve sweeps a Surface along a vector. Per Curve the type of the
+# Surface, the cells and nodes of three layers, the sum of the Surface's own
+# nodes and the box of the Curve; values of Gmsh 4.15.2.
+@testset "A swept $name" for (name,sweep,type,cells,nodes,sums,box) in (
+        ("arc",o->o.add_circle(0,0,0,1;angle2=pi/2),"Unknown",54,40,(12.03005,10.43005,8),(0,0,0,1,1,0)),
+        ("circle",o->o.add_circle(0,0,0,1),"Unknown",126,84,(2,0,20),(-1,-1,0,1,1,0)),
+        ("ellipse",o->o.add_ellipse(0,0,0,2,1;angle2=pi),"Unknown",78,56,(2.4,18.22171,12),(-2,0,0,2,1,0)),
+        ("spline",o->o.add_spline(_wave(o)),"Unknown",78,58,(39.28725,11.83536,16.37561),
+            (0,-0.220487,-0.224403,3,1.188433,0.651934)),
+        ("B-spline",o->o.add_bspline(_wave(o)),"Unknown",60,46,(28.96652,9.04635,11.36254),(0,0,0,3,1,0.413447)),
+        ("Bezier curve",o->o.add_bezier(_wave(o)),"Unknown",60,46,(28.96652,9.04635,11.36254),(0,0,0,3,1,0.413447)),
+        ("closed spline",o->(p=[o.add_point(x...) for x in ((0,0,0),(1,1,0),(2,0,0))];o.add_spline([p;p[1]])),
+            "Unknown",96,66,(33.63633,4.80427,15),(-0.311067,-0.847516,0,2.305313,1.275285,0)))
+    areas=map((Int[],[3])) do layers
+        A.initialize()
+        try
+            A.option("General.Terminal",0);A.option("Mesh.MeshSizeMax",0.4)
+            o=A.model.occ
+            curve=sweep(o)
+            closed=name in ("circle","closed spline")
+            @test o.extrude([(1,curve)],0.2,0,1;numElements=layers)==
+                (closed ? [(1,3),(2,1),(1,2),(1,2)] : [(1,4),(2,1),(1,2),(1,3)])
+            o.synchronize()
+            @test A.model.get_boundary([(2,1)],false,true)==
+                (closed ? [(1,2),(1,3),(1,-2),(1,-1)] : [(1,2),(1,4),(1,-3),(1,-1)])
+            @test A.model.get_type(2,1)==type
+            @test all(isapprox.(A.model.get_bounding_box(1,curve),box;atol=2e-6))
+            A.mesh.generate(2)
+            tags=only(A.mesh.get_elements(2)[2])
+            if !isempty(layers)
+                @test (length(tags),length(A.mesh.get_nodes()[1]))==(cells,nodes)
+                own=reshape(A.mesh.get_nodes(2,1)[2],3,:)
+                @test all(isapprox.(vec(sum(own;dims=2)),sums;atol=1e-5))
+            end
+            sum(A.mesh.get_element_qualities(tags,"volume"))
+        finally
+            A.finalize()
+        end
+    end
+    @test areas[1]≈areas[2] rtol=0.02
 end
 
 @testset "A face whose hole wire winds against its outer wire extrudes its true volume" begin
