@@ -2796,9 +2796,9 @@ function _brep_sec_plane_cone(pl,cn,plane_is_a,caller)
     if abs(abs(dot)-1.0)<_BREP_TOL
         v=_b3dot(_b3(pl.center,cn.center),cn.axis)
         rv=cn.r1+v*(cn.r2-cn.r1)/cn.height
-        rv<-_BREP_TOL && return NamedTuple[]
-        rv<=_BREP_TOL && throw(ArgumentError(
-            "$caller: plane×cone apex contact is unsupported"))
+        # Beyond the apex, or in it: one point at most and no section curve,
+        # as for a sphere touching a plane.
+        rv<=_BREP_TOL && return NamedTuple[]
         axpt=_b3add(cn.center,_b3mul(cn.axis,v))
         c=_b3(axpt,_b3mul(pl.axis,_b3dot(_b3(axpt,pl.center),pl.axis)))
         n=dot>0 ? pl.axis : (.-pl.axis)
@@ -9737,7 +9737,9 @@ function _brep_volume_groups(inside,inside_count,caller)
 end
 
 _brep_materialize_boolean!(m::GeoModel,t::Int,op::Symbol,ta::Int,tb::Int,caller)=
-    _brep_with_span_layouts(()->_brep_materialize_boolean_impl!(m,t,op,ta,tb,caller))
+    _native_in_boolean_frame(m,(ta,tb)) do
+        _brep_with_span_layouts(()->_brep_materialize_boolean_impl!(m,t,op,ta,tb,caller))
+    end
 function _brep_materialize_boolean_impl!(m::GeoModel,t::Int,op::Symbol,
                                          ta::Int,tb::Int,caller)
     kept=_brep_collect_faces(m,op,ta,tb,caller)

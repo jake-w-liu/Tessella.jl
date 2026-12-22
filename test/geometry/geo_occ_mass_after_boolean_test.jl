@@ -1,6 +1,7 @@
 module GeoOCCMassAfterBooleanChecks
 using Test,Tessella
 box(occ, s, o) = occ.addBox(o, o, o, s, s, s, 1)
+s_cubed(e) = 2.0^(3e)
 
 # `Mass Volume{…}` after a `.geo` Boolean threw
 # `MethodError: no method matching haskey(::Nothing, ::Symbol)`
@@ -52,6 +53,28 @@ end
     @test sort([g.model.occ.getMass(t...) / s^3 for t in g.model.getEntities(3)]) ≈ sort(volumes)
     # curves far away too: the quadrature stops at the rounding of their points
     @test all(t -> 0 < g.model.occ.getMass(t...) / s < 5, g.model.getEntities(1))
+    g.finalize()
+end
+
+# A volume with a face of no given type, here the wall over a closed spline, takes
+# the same way at every size. Such a wall was open at 2^30, and its area was the
+# one of a triangulation; the volume is half the area right of the cut.
+@testset "extruded spline, cut, size 2^$e, at $k sizes" for (e, k) in ((0, 0), (30, 0), (-20, 0), (20, 1000))
+    path = joinpath(mktempdir(), "spline.geo")
+    write(path, """
+        SetFactory("OpenCASCADE"); s = 2^($e); o = $k*s;
+        Point(1) = {o+.2*s,o+.2*s,o}; Point(2) = {o+.8*s,o+.3*s,o}; Point(3) = {o+.7*s,o+.8*s,o}; Point(4) = {o+.3*s,o+.7*s,o};
+        Spline(1) = {1,2,3,4,1}; Curve Loop(1) = {1}; Plane Surface(1) = {1};
+        e[] = Extrude{0,0,.5*s}{ Surface{1}; };
+        Box(5) = {o+.4*s,o,o-.2*s,s,s,s};
+        BooleanDifference{ Volume{e[1]}; Delete; }{ Volume{5}; Delete; }
+        """)
+    g = Tessella.gmsh
+    g.initialize(); g.clear()
+    g.option.setNumber("General.Terminal", 0)
+    g.open(path)
+    @test [length(g.model.getEntities(d)) for d in 0:3] == [9, 9, 5, 1]
+    @test only(g.model.occ.getMass(t...) for t in g.model.getEntities(3)) / s_cubed(e) ≈ 0.07697535793526 rtol = 1e-11
     g.finalize()
 end
 

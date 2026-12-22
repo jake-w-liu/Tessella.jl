@@ -1278,20 +1278,18 @@ end
 # size: `_occ_confusion` gives it in the frame.
 
 # A 1e-9 of the frame is 1e-9 of the smallest operand, but at least 4096 times
-# the rounding error of the operands' coordinates.
-function _occ_boolean_frame(kernel,in_dt)
+# the rounding error of the operands' coordinates. `operands` holds the points
+# and the curve records of each.
+function _occ_boolean_frame(operands)
     least=Inf
     all_lo=[Inf,Inf,Inf];all_hi=[-Inf,-Inf,-Inf]
-    for entry in in_dt
+    for (points,curves) in operands
         lo=[Inf,Inf,Inf];hi=[-Inf,-Inf,-Inf]
         add(p,r=0.0)=for i in 1:3
             lo[i]=min(lo[i],p[i]-r);hi[i]=max(hi[i],p[i]+r)
         end
-        for id in _model_occ_closure(kernel,UInt64[kernel.bindings[entry]])
-            sh=kernel.shapes[id]
-            sh.dimension==0 && add(sh.geometry.point)
-            sh.dimension==1 || continue
-            g=sh.geometry.geometry
+        foreach(add,points)
+        for g in curves
             haskey(g,:center) && (haskey(g,:r) || haskey(g,:rx)) &&
                 add(g.center,get(g,:r,max(get(g,:rx,0.0),get(g,:ry,0.0))))
             haskey(g,:curve) && foreach(add,g.curve.curve.controls)
@@ -1318,6 +1316,29 @@ end
 _occ_frame_map(s,loc)=_AffineTransform((s,0.0,0.0,0.0,s,0.0,0.0,0.0,s),loc,
     [(s,0.0,0.0,loc[1],0.0,s,0.0,loc[2],0.0,0.0,s,loc[3],0.0,0.0,0.0,1.0)],
     (linear=(s,0.0,0.0,0.0,s,0.0,0.0,0.0,s),loc=loc))
+
+# One such change of the records. `rates` holds the parameter rate of every edge
+# tag that is not 1, `knots` the factors that take the knots of a free-form
+# curve or surface of the frame back to the model's.
+struct _OCCFrameChange
+    s::Float64
+    t::_AffineTransform
+    back::Bool
+    knots::IdDict{Any,NTuple{2,Float64}}
+    rates::Dict{Int,Float64}
+    memo::IdDict{Any,Any}
+end
+_OCCFrameChange(s,loc;back=nothing)=_OCCFrameChange(s,_occ_frame_map(s,loc),
+    back!==nothing,back===nothing ? IdDict{Any,NTuple{2,Float64}}() : back.knots,
+    Dict{Int,Float64}(),IdDict{Any,Any}())
+
+# Whether the frame changes nothing in operands with these records.
+function _occ_frame_trivial(frame,records)
+    ch=_OCCFrameChange(1.0,(0.0,0.0,0.0))
+    return frame.unit==1.0 && iszero(collect(frame.origin)) &&
+        all(g->!(g isa NamedTuple) ||
+            _occ_frame_rate(g,ch)==1.0 && _occ_frame_uv(g,ch)==(1.0,1.0),records)
+end
 
 # `level` of a fitted pcurve after the change of frame.
 struct _OCCFrameLevel{F}
@@ -1373,8 +1394,6 @@ _occ_frame_linear(g)=g isa NamedTuple &&
 # unit vectors: a box dilated by 2 and drilled had a volume of 324. In the
 # frame the factor goes into the parameters.
 _occ_stretch(v)=(n=_b3norm(v);abs(n-1.0)<=1e-12 ? 1.0 : n)
-_occ_frame_rate(g,s)=_occ_frame_linear(g) ?
-    s*(haskey(g,:dir) ? _occ_stretch(g.dir) : 1.0) : 1.0
 function _occ_plane_stretch(g)
     (get(g,:occ,nothing)===:plane && haskey(g,:X) && haskey(g,:Y)) || return 1.0
     a,b=_b3norm(g.X),_b3norm(g.Y)
@@ -1382,25 +1401,50 @@ function _occ_plane_stretch(g)
         _occ_stretch(g.X) : 1.0
 end
 
-# What one unit of a face's u and v becomes: knots and angles stay.
-function _occ_frame_uv(g,s)
-    kind=get(g,:occ,nothing)
-    kind===:plane && return (s,s).*_occ_plane_stretch(g)
-    return !haskey(g,:patch) && kind in (:cylinder,:cone) ? (1.0,s) : (1.0,1.0)
+# The parameters of a free-form curve or surface may be lengths (those of a
+# spline through points) or not (0 to 1). Their knots get the power of two that
+# takes their range into [1,2), the same at every size of the body.
+function _occ_frame_knots(ch::_OCCFrameChange,object,knots...)
+    ch.back && return get(ch.knots,object,(1.0,1.0))
+    return ntuple(i->(r=last(knots[min(i,end)])-first(knots[min(i,end)]);
+        r>0 ? ldexp(1.0,-exponent(r)) : 1.0),2)
 end
 
-# A curve or face record under the map `t`, which multiplies lengths by `s`.
-# `rates` holds the parameter rate of every edge tag that is not 1.
-function _occ_frame_record(g,s::Float64,rates,t::_AffineTransform,memo)
+# What one unit of an edge's parameter becomes; angles stay.
+function _occ_frame_rate(g,ch::_OCCFrameChange)
+    g isa NamedTuple || return 1.0
+    _occ_frame_linear(g) &&
+        return ch.s*(haskey(g,:dir) ? _occ_stretch(g.dir) : 1.0)
+    get(g,:occ,nothing)===:surface_iso && return _occ_frame_uv(g.face,ch)[g.axis]
+    (get(g,:curve,nothing) isa _ModelOCCNURBSCurve && !haskey(g,:converted_from) &&
+        !haskey(g,:approx_of)) || return 1.0
+    return first(_occ_frame_knots(ch,g.curve.curve,g.curve.curve.knots))
+end
+
+# What one unit of a face's u and v becomes; angles stay.
+function _occ_frame_uv(g,ch::_OCCFrameChange)
+    kind=get(g,:occ,nothing)
+    kind===:plane && return (ch.s,ch.s).*_occ_plane_stretch(g)
+    kind in (:cylinder,:cone) && return (1.0,ch.s)
+    kind in (:tensor_bspline,:tensor_bezier) && haskey(g,:patch) || return (1.0,1.0)
+    f=g.patch.surface
+    return _occ_frame_knots(ch,f,f.knots_u,f.knots_v)
+end
+
+# A curve or face record after the change `ch`.
+function _occ_frame_record(g,ch::_OCCFrameChange)
     g isa NamedTuple || return g
+    s,t,memo=ch.s,ch.t,ch.memo
     haskey(memo,g) && return memo[g]
-    caller="OCC Boolean"
-    again(x)=_occ_frame_record(x,s,rates,t,memo)
     linear=_occ_frame_linear(g)
     kind=get(g,:occ,nothing)
-    uv=_occ_frame_uv(g,s)
-    rate=_occ_frame_rate(g,s)
+    uv=_occ_frame_uv(g,ch)
+    rate=_occ_frame_rate(g,ch)
     pair(q)=map((x,k)->x*k,Tuple(q),uv)
+    traces(x)=Dict{Int,NamedTuple}(c=>merge(e,
+        (fwd=_occ_frame_pcurve(e.fwd,uv,get(ch.rates,c,1.0),s),
+         rev=_occ_frame_pcurve(get(e,:rev,nothing),uv,get(ch.rates,c,1.0),s)))
+        for (c,e) in x)
     out=g
     for name in keys(g)
         x=g[name]
@@ -1408,33 +1452,34 @@ function _occ_frame_record(g,s::Float64,rates,t::_AffineTransform,memo)
             _occ_trsf_apply(t,x)
         elseif name in (:r,:rx,:ry,:radius,:r1,:r2,:height,:section_gap)
             x*s
-        elseif linear && name in (:t0,:t1)
+        elseif name in (:t0,:t1)
             x*rate
+        elseif name===:fixed
+            x*_occ_frame_uv(g.face,ch)[3-g.axis]
         elseif linear && name===:dir
             x./_occ_stretch(x)
         elseif name in (:X,:Y,:axis) && _occ_plane_stretch(g)!=1.0
             x./_occ_plane_stretch(g)
         elseif name in (:face,:native_geometry,:approx_of)
-            again(x)
+            _occ_frame_record(x,ch)
         elseif name===:plane_rec
-            _transform_occ_surface_record(x,t,caller,"cap")
+            # the plane under this face's own u and v
+            cap=_transform_occ_surface_record(x,t,"OCC Boolean","cap")
+            merge(cap,(X=cap.X./uv[1],Y=cap.Y./uv[2]),
+                haskey(x,:pcurves) ? (pcurves=traces(x.pcurves),) : (;))
         elseif name===:patch
             get!(memo,x) do
                 f=x.surface
-                _ModelNURBSSurface(x.family,NURBS.NURBSSurface(f.degree_u,
-                    f.degree_v,f.knots_u.*uv[1],f.knots_v.*uv[2],
-                    map(p->_occ_trsf_apply(t,p),f.controls),f.weights))
+                y=NURBS.NURBSSurface(f.degree_u,f.degree_v,f.knots_u.*uv[1],
+                    f.knots_v.*uv[2],map(p->_occ_trsf_apply(t,p),f.controls),
+                    f.weights)
+                ch.back || (ch.knots[y]=1 ./uv)
+                _ModelNURBSSurface(x.family,y)
             end
-        elseif name===:analytic_chart
-            kind in (:cylinder,:cone) ?
-                (u=x.u,v=_ModelOCCScaledReparam(x.v,s)) : x
         elseif name===:curve
-            _occ_frame_curve(x,rate,s,rates,t,memo)
+            _occ_frame_curve(x,rate,ch)
         elseif name===:pcurves
-            Dict{Int,NamedTuple}(c=>merge(e,
-                (fwd=_occ_frame_pcurve(e.fwd,uv,get(rates,c,1.0),s),
-                 rev=_occ_frame_pcurve(get(e,:rev,nothing),uv,get(rates,c,1.0),s)))
-                for (c,e) in x)
+            traces(x)
         elseif name===:vertex_uv
             Dict{Int,NTuple{2,Float64}}(p=>pair(q) for (p,q) in x)
         elseif name===:uvb
@@ -1451,30 +1496,32 @@ function _occ_frame_record(g,s::Float64,rates,t::_AffineTransform,memo)
     return memo[g]=out
 end
 
-function _occ_frame_curve(c,rate,s,rates,t,memo)
+function _occ_frame_curve(c,rate,ch::_OCCFrameChange)
+    t=ch.t
     if c isa _ModelOCCSectionCurve
         q=c.curve
-        face=_occ_frame_record(c.face,s,rates,t,memo)
-        return _ModelOCCSectionCurve(c.family,face,
-            _occ_frame_pcurve(c.pc,_occ_frame_uv(c.face,s),1.0,s),
+        return _ModelOCCSectionCurve(c.family,_occ_frame_record(c.face,ch),
+            _occ_frame_pcurve(c.pc,_occ_frame_uv(c.face,ch),1.0,ch.s),
             NURBS.NURBSCurve(q.degree,q.knots,
                 map(p->_occ_trsf_apply(t,p),q.controls),q.weights))
     elseif c isa _ModelOCCNURBSCurve
         q=c.curve
-        return _ModelOCCNURBSCurve(c.family,NURBS.NURBSCurve(q.degree,
-            rate==1.0 ? q.knots : q.knots.*rate,
-            map(p->_occ_trsf_apply(t,p),q.controls),q.weights))
+        y=NURBS.NURBSCurve(q.degree,rate==1.0 ? q.knots : q.knots.*rate,
+            map(p->_occ_trsf_apply(t,p),q.controls),q.weights)
+        ch.back || (ch.knots[y]=(1/rate,1/rate))
+        return _ModelOCCNURBSCurve(c.family,y)
     end
     return _model_occ_transform_nurbs_curve(c,t,"OCC Boolean")
 end
 
-function _occ_frame_shape(sh::_ModelOCCShape,s,rates,t,memo)
+function _occ_frame_shape(sh::_ModelOCCShape,ch::_OCCFrameChange)
     g=sh.geometry
+    t=ch.t
     caller="OCC Boolean"
     if sh.dimension==0
         g=merge(g,(point=_occ_trsf_apply(t,g.point),))
     elseif sh.dimension in (1,2)
-        g=merge(g,(geometry=_occ_frame_record(g.geometry,s,rates,t,memo),))
+        g=merge(g,(geometry=_occ_frame_record(g.geometry,ch),))
     elseif sh.dimension==3
         haskey(g,:primitive) && (g=merge(g,(primitive=merge(g.primitive,
             (record=_model_occ_transform_primitive(g.primitive.record,t,
@@ -1487,24 +1534,22 @@ function _occ_frame_shape(sh::_ModelOCCShape,s,rates,t,memo)
     return _ModelOCCShape(sh.dimension,g,sh.children)
 end
 
-# Replace the shapes `ids` of a kernel by their images under x -> s*x+loc;
+# Replace the shapes `ids` of a kernel by their images after the change `ch`;
 # `edges` are the shapes their pcurves can refer to, `known` the change of an
 # edge's parameter where the edge's record does not tell it. Returns the
 # change for every edge.
-function _occ_frame_shapes!(kernel,ids,s,loc;edges=ids,known=Dict{UInt64,Float64}())
+function _occ_frame_shapes!(kernel,ids,ch::_OCCFrameChange;edges=ids,
+                            known=Dict{UInt64,Float64}())
     changes=Dict{UInt64,Float64}()
-    rates=Dict{Int,Float64}()
     # a tag freed by a removed edge may belong to another one now
     for tags in (kernel.former_tags,kernel.shape_tags), id in edges
         sh=kernel.shapes[id]
         entry=sh.dimension==1 ? get(tags,id,nothing) : nothing
-        entry===nothing || (rates[last(entry)]=changes[id]=
-            get(()->_occ_frame_rate(sh.geometry.geometry,s),known,id))
+        entry===nothing || (ch.rates[last(entry)]=changes[id]=
+            get(()->_occ_frame_rate(sh.geometry.geometry,ch),known,id))
     end
-    t=_occ_frame_map(s,loc)
-    memo=IdDict{Any,Any}()
     for id in ids
-        kernel.shapes[id]=_occ_frame_shape(kernel.shapes[id],s,rates,t,memo)
+        kernel.shapes[id]=_occ_frame_shape(kernel.shapes[id],ch)
     end
     return changes
 end
@@ -1515,14 +1560,15 @@ function _occ_in_boolean_frame(f,m::GeoModel,in_dt)
     kernel=m.occ_kernel
     # a fragment of curves fragments its solids first, in the same frame
     _OCC_BOOLEAN_FRAME[]===nothing && all(e->haskey(kernel.bindings,e),in_dt) || return f()
-    frame=_occ_boolean_frame(kernel,in_dt)
+    shapes(e)=[kernel.shapes[id] for id in
+               _model_occ_closure(kernel,UInt64[kernel.bindings[e]])]
+    frame=_occ_boolean_frame(((sh.geometry.point for sh in parts if sh.dimension==0),
+        (sh.geometry.geometry for sh in parts if sh.dimension==1))
+        for parts in (shapes(e) for e in in_dt))
     s=frame.unit;o=frame.origin
     framed_f()=Base.ScopedValues.with(f,_OCC_BOOLEAN_FRAME=>frame)
-    stretched(sh)=(g=get(sh.geometry,:geometry,nothing);g isa NamedTuple &&
-        (_occ_frame_rate(g,1.0)!=1.0 || _occ_plane_stretch(g)!=1.0))
-    s==1.0 && iszero(collect(o)) && !any(id->stretched(kernel.shapes[id]),
-        _model_occ_closure(kernel,UInt64[kernel.bindings[e] for e in in_dt])) &&
-        return framed_f()
+    _occ_frame_trivial(frame,(get(sh.geometry,:geometry,nothing)
+        for e in in_dt for sh in shapes(e))) && return framed_f()
     work=_model_occ_kernel_copy(kernel)
     # every vertex: the result is matched to those of other shapes too
     ids=Set{UInt64}(_model_occ_closure(kernel,UInt64[kernel.bindings[e] for e in in_dt]))
@@ -1533,7 +1579,8 @@ function _occ_in_boolean_frame(f,m::GeoModel,in_dt)
     for (id,sh) in kernel.shapes
         sh.dimension==0 && push!(ids,id)
     end
-    changes=_occ_frame_shapes!(work,ids,s,(-s).*o)
+    to=_OCCFrameChange(s,(-s).*o)
+    changes=_occ_frame_shapes!(work,ids,to)
     framed=Dict{UInt64,_ModelOCCShape}(id=>work.shapes[id] for id in ids)
     m.occ_kernel=work
     result=try
@@ -1551,10 +1598,59 @@ function _occ_in_boolean_frame(f,m::GeoModel,in_dt)
             push!(fresh,id)
         end
     end
-    _occ_frame_shapes!(work,fresh,1/s,o;
+    _occ_frame_shapes!(work,fresh,_OCCFrameChange(1/s,o;back=to);
         edges=filter(id->haskey(work.shapes,id),union(ids,fresh)),known=known)
     for name in fieldnames(_ModelNativeOCCKernel)
         setfield!(kernel,name,getfield(work,name))
+    end
+    return result
+end
+
+# The same for a Boolean `f` of the volumes `tags` that works on the model
+# itself: it reads and writes the points and the curve and face records.
+function _native_in_boolean_frame(f,m::GeoModel,tags)
+    _OCC_BOOLEAN_FRAME[]===nothing || return f()
+    faces(t)=(abs(s) for sh in m.volumes[t] for s in m.surface_loops[sh])
+    curves(t)=(abs(c) for s in faces(t) for l in m.surfaces[s] for c in m.loops[l])
+    records(table,ids)=(table[i] for i in ids if haskey(get(table,i,(;)),:occ))
+    frame=_occ_boolean_frame(((m.points[p] for c in curves(t) for p in m.curves[c]),
+        records(m.curve_geometry,curves(t))) for t in tags)
+    s=frame.unit;o=frame.origin
+    framed_f()=Base.ScopedValues.with(f,_OCC_BOOLEAN_FRAME=>frame)
+    _occ_frame_trivial(frame,(g for t in tags for ids in ((m.curve_geometry,curves(t)),
+        (m.surface_geometry,faces(t))) for g in records(ids...))) && return framed_f()
+    points,edges,surfaces=m.points,m.curve_geometry,m.surface_geometry
+    to=_OCCFrameChange(s,(-s).*o)
+    for t in tags, c in curves(t)
+        to.rates[c]=_occ_frame_rate(get(edges,c,nothing),to)
+    end
+    mapped(table,ids)=merge(table,Dict{Int,NamedTuple}(
+        i=>_occ_frame_record(table[i],to)
+        for t in tags for i in ids(t) if haskey(get(table,i,(;)),:occ)))
+    work=(Dict(p=>_occ_trsf_apply(to.t,x) for (p,x) in points),
+          mapped(edges,curves),mapped(surfaces,faces))
+    framed=copy.(work)
+    m.points,m.curve_geometry,m.surface_geometry=work
+    result=try
+        framed_f()
+    finally
+        m.points,m.curve_geometry,m.surface_geometry=points,edges,surfaces
+    end
+    fresh=[Dict(i=>x for (i,x) in now if get(was,i,nothing)!==x)
+           for (now,was) in zip(work,framed)]
+    back=_OCCFrameChange(1/s,o;back=to)
+    for (c,r) in to.rates
+        back.rates[c]=1/r
+    end
+    for (c,g) in fresh[2]
+        back.rates[c]=_occ_frame_rate(g,back)
+    end
+    for (table,now,new) in zip((points,edges,surfaces),work,fresh)
+        filter!(e->haskey(now,first(e)),table)
+        for (i,x) in new
+            table[i]=x isa NamedTuple ?
+                _occ_frame_record(x,back) : _occ_trsf_apply(back.t,x)
+        end
     end
     return result
 end

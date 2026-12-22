@@ -1,6 +1,7 @@
 # Certify a tensor seam over its complete knot domain. Coordinate samples
 # cannot establish a polynomial identity, and a world-position-dependent
-# tolerance would change topology when a model is translated.
+# tolerance would change topology when a model is translated; only the
+# rounding of the coordinates themselves is allowed for.
 const _NURBSSeamRational=Rational{BigInt}
 const _NURBSSeamInterpolation=Dict{Int,Matrix{_NURBSSeamRational}}()
 const _NURBSSeamInterpolationLock=ReentrantLock()
@@ -142,6 +143,9 @@ function _model_nurbs_certified_seam_period(g,axis)
     isfinite(width) && width>0 || return 0.0
     tolerance=Float64(get(g,:seam_tolerance,1e-7))
     isfinite(tolerance) && tolerance>=0 || return 0.0
+    # Two poles meant to be one differ by the rounding of their coordinates:
+    # at a size of 2^30 a closed spline's ends were 2.4e-7 apart.
+    tolerance=max(tolerance,16eps(maximum(p->maximum(abs,p),surface.controls)))
     tolerance_squared=_NURBSSeamRational(tolerance)^2
     first=_model_nurbs_seam_iso(surface,axis,lo[axis])
     last=_model_nurbs_seam_iso(surface,axis,hi[axis])

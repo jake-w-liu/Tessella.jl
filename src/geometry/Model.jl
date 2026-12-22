@@ -2666,8 +2666,14 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
     meshes=Any[snapshots ? _boolean_operand_snapshot(m,t,caller) :
                _BooleanSnapshotFailure("no snapshot taken by the OCC kernel")
                for t in tags]
-    kept,touched=_brep_collect_faces_n(m,op,tags,nobj,caller)
-    if isempty(kept)
+    # the OCC bridge publishes faces in OpenCASCADE's orientation and edge
+    # order (`snapshots=false` is its scratch model)
+    arranged=_native_in_boolean_frame(m,tags) do
+        kept,touched=_brep_collect_faces_n(m,op,tags,nobj,caller)
+        isempty(kept) ? nothing : _brep_materialize_multi!(
+            m,op,tags,kept,touched,N,nobj,caller;natural=!snapshots)
+    end
+    if arranged===nothing
         # empty result — OCC binds nothing; operands still get removed per
         # their group's Delete flag (nothing of them remains in the result)
         for i in 1:N
@@ -2682,10 +2688,7 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
         end
         return Int[]
     end
-    # the OCC bridge publishes faces in OpenCASCADE's orientation and edge
-    # order (`snapshots=false` is its scratch model)
-    pieces,image,created=_brep_materialize_multi!(
-        m,op,tags,kept,touched,N,nobj,caller;natural=!snapshots)
+    pieces,image,created=arranged
     # operand dispositions (OCC preserve-numbering):
     #   image empty → the operand is deleted from the result — removed when
     #   its group carries Delete
