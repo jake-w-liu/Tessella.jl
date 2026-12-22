@@ -45,6 +45,31 @@ end
     @test isapprox(sum(volumes),exact;rtol=0.1)
 end
 
+# Gmsh 4.15.2 with OCC 7.8 writes a sphere's one pole, without seam edges.
+@testset "sphere bounded by one pole vertex" begin
+    base=("FACE_OUTER_BOUND('',#19,.T.)"=>"FACE_BOUND('',#19,.T.)",
+        "EDGE_LOOP('',(#20,#49,#71,#72))"=>"VERTEX_LOOP('',#22)",
+        "#25 = CARTESIAN_POINT('',(0.,0.,-2.5))"=>"#25 = CARTESIAN_POINT('',(2.,3.,1.5))",
+        "#33 = CARTESIAN_POINT('',(0.,0.,0.))"=>"#33 = CARTESIAN_POINT('',(2.,3.,4.))")
+    turned=("(2.,3.,1.5)"=>"(2.,5.5,4.)","#34 = DIRECTION('',(0.,0.,1.))"=>"#34 = DIRECTION('',(0.,1.,0.))",
+        "SI_UNIT(.MILLI.,.METRE.)"=>"SI_UNIT(.CENTI.,.METRE.)")
+    for (edits,scale) in (((),1.),(turned,10.))
+        _with_source("brep_occ_sphere.step",base...,edits...) do path
+            surface=import_step(path;fill=false)
+            @test validate(surface).ok
+            @test all(p->norm(p-scale.*[2,3,4])≈2.5scale,eachcol(surface.coords))
+        end
+    end
+    loop="VERTEX_LOOP('',#22)"
+    for edit in ("(2.,3.,1.5)"=>"(2.,3.,1.6)","(2.,3.,1.5)"=>"(2.,0.5,4.)",loop=>"VERTEX_LOOP('',#25)",
+            loop=>"VERTEX_LOOP('',#9999)",loop=>"VERTEX_LOOP('',#22,#23)",
+            "SPHERICAL_SURFACE('',#32,2.5)"=>"SPHERICAL_SURFACE('',#32,-2.5)",
+            "('',(#18),#31,.T.)"=>"('',(#18,#18),#31,.T.)","CLOSED_SHELL('',(#17))"=>"CLOSED_SHELL('',(#17,#17))")
+        _with_source(path->(@test_throws ArgumentError import_step(path;fill=false)),
+            "brep_occ_sphere.step",base...,edit)
+    end
+end
+
 @testset "sphere cover certificate honours placement axis and unit context" begin
     # Flipping the placement axis swaps the computed poles; the vertex set is
     # unchanged so the same boundary must still certify.
