@@ -249,8 +249,9 @@ const _EVALUATION_OCTANT="""
     @test abs(first_direction[3])<1e-6 && abs(second_direction[3])≈1
 end
 
-# The curvature of an arc came from differences of differences; on that noise
-# the adaptive integration of the size took minutes (Gmsh 4.15.2 as well).
+# The curvature of an arc or a spline came from differences of differences; on
+# that noise the adaptive integration of the size took minutes (Gmsh 4.15.2 as
+# well).
 @testset "MeshSizeFromCurvature on arcs takes n elements per turn" begin
     api=Tessella.API
     for (n,quarter) in ((12,3),(30,8),(60,15))
@@ -372,6 +373,27 @@ end
         @test distances[2]≈hypot(hypot(51,0.4)-50,0.7) rtol=1e-3
     finally
         api.finalize()
+    end
+end
+
+# Segments of the mesher of Gmsh 4.15.2 when a size callback gives it the exact
+# curvature.
+@testset "MeshSizeFromCurvature on splines" begin
+    api=Tessella.API;path=tempname()*".geo"
+    write(path,"""
+        Point(1)={0,0,0,1};Point(2)={1,0.5,0.1,1};Point(3)={2,-0.3,0.3,1};Point(4)={3,0.2,0,1};Point(5)={3.5,1.5,0.5,1};
+        Spline(1)={1:4};BSpline(2)={1:5};Bezier(3)={1:4};Nurbs(4)={1:5} Knots{0,0,0,0.5,1,2,2,2} Order 2;
+        """)
+    for (n,segments) in ((12,[13,7,4,10]),(24,[18,12,7,16]))
+        api.initialize()
+        try
+            api.option("General.Terminal",0);api.open(path)
+            api.option("Mesh.MeshSizeFromCurvature",n)
+            api.mesh.generate(1)
+            @test [length(only(api.mesh.get_elements(1,t)[2])) for t in 1:4]==segments
+        finally
+            api.finalize()
+        end
     end
 end
 
