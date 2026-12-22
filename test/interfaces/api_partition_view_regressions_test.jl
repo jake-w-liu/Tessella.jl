@@ -195,4 +195,79 @@ Transfinite Curve{:}=2;
     end
 end
 
+@testset "createGeometry on surfaces that have no parametrization" begin
+    closed="Surface 1: Invalid exterior boundary mesh for parametrization"
+    corners=Float64[0,0,0, 1,0,0, 0,1,0, 0,0,1]
+    tetrahedron=[1,3,2,1,2,4,2,3,4,3,1,4]
+    function failure(f)
+        try
+            f()
+        catch err
+            err isa ArgumentError || rethrow()
+            return err.msg
+        end
+        return ""
+    end
+    # The error of createGeometry for one surface. Its elements must stay.
+    function refused(coords,type,nodes)
+        session() do
+            g.model.addDiscreteEntity(2,1)
+            g.model.mesh.addNodes(2,1,1:length(coords)÷3,coords)
+            g.model.mesh.addElementsByType(1,type,[],nodes)
+            before=elements((2,1))
+            message=failure(g.model.mesh.createGeometry)
+            @test elements((2,1))==before
+            return message
+        end
+    end
+    @test occursin(closed,refused(corners,2,tetrahedron))
+    @test occursin("one edge is incident to 3 triangles",
+        refused(Float64[0,0,0, 1,0,0, 0,1,0, 0,-1,0, 0,0,1],2,[1,2,3,2,1,4,1,2,5]))
+    @test occursin("Wrong topology of boundary mesh for parametrization",
+        refused(Float64[0,0,0, 1,0,0, 0,1,0, -1,0,0, 0,-1,0],2,[1,2,3,1,4,5]))
+    # Second-order triangles count with their corners.
+    middle=Float64[0,.5,0, .5,.5,0, .5,0,0, .5,0,.5, 0,0,.5, 0,.5,.5]
+    @test occursin(closed,refused([corners;middle],9,
+        [1,3,2,5,6,7, 1,2,4,7,8,9, 2,3,4,6,10,8, 3,1,4,5,9,10]))
+    # Gmsh gives surfaces of quadrangles no geometry and does not say so.
+    # Here they have the parameters of their plane, unless they would overlap.
+    @test refused(Float64[0,0,0, 1,0,0, 2,0,.5, 0,1,0, 1,1,.2, 2,1,0],3,[1,2,5,4,2,3,6,5])==""
+    @test occursin("do not project one to one",refused(
+        Float64[0,0,0, 1,0,0, 1,1,0, 0,1,0, 0,0,1, 1,0,1, 1,1,1, 0,1,1],3,
+        [1,4,3,2,5,6,7,8,1,2,6,5,2,3,7,6,3,4,8,7,4,1,5,8]))
+    # A closed surface next to a patch: the patch still gets its geometry.
+    function two()
+        g.model.addDiscreteEntity(2,1)
+        g.model.mesh.addNodes(2,1,1:4,corners)
+        g.model.mesh.addElementsByType(1,2,[],tetrahedron)
+        g.model.addDiscreteEntity(2,2)
+        g.model.mesh.addNodes(2,2,5:8,Float64[5,0,0, 6,0,0, 6,1,0, 5,1,0])
+        g.model.mesh.addElementsByType(2,2,[],[5,6,7,5,7,8])
+    end
+    patch()=[round.(bound;digits=6) for bound in g.model.getParametrizationBounds(2,2)]
+    session() do
+        two()
+        message=failure(g.model.mesh.createGeometry)
+        @test occursin(closed,message) && !occursin("Surface 2",message)
+        @test patch()==[[0,5],[1,6]]
+    end
+    mktempdir() do dir
+        path(name)=replace(joinpath(dir,name),'\\'=>'/')
+        session() do
+            two()
+            g.write(path("two.msh"))
+        end
+        write(path("two.geo"),"Merge \"two.msh\";\nCreateGeometry;\nPoint(77)={0,0,0};\n")
+        session() do
+            g.option.setNumber("General.AbortOnError",0)
+            g.logger.start()
+            g.open(path("two.geo"))
+            @test any(line->occursin("Error",line) && occursin(closed,line),g.logger.get())
+            g.logger.stop()
+            @test patch()==[[0,5],[1,6]]
+            @test (0,77) in g.model.getEntities(0)
+        end
+    end
+end
+
 end
