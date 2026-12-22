@@ -453,4 +453,53 @@ end
     end
 end
 
+@testset "a discrete Point without a node keeps its place" begin
+    model=g.model
+    corners=[[0,0,0],[1,0,0],[1,1,0],[0,1,0]]
+    places()=[model.getValue(0,tag,Float64[]) for (_,tag) in model.getEntities(0)]
+    mktempdir() do dir
+        file=joinpath(dir,"points.msh")
+        # The places of the Points in `\$Entities`.
+        function written()
+            g.write(file)
+            lines=readlines(file)
+            first=findfirst(==("\$Entities"),lines)+1
+            return [parse.(Float64,split(line)[2:4]) for line in lines[first .+ (1:parse(Int,split(lines[first])[1]))]]
+        end
+        session() do
+            g.option.setNumber("Mesh.SaveAll",1)
+            write(file,REVERSED_MSH)
+            g.open(file)
+            # The nodes of the Points go to the entities of the partition.
+            model.mesh.partition(2)
+            @test places()[1:4]==corners && written()==corners
+            g.clear()
+            g.open(file)
+            @test places()[1:4]==corners && written()==corners
+            @test [collect(model.getBoundingBox(0,tag)) for tag in 1:4]==[[p;p] for p in corners]
+            @test (0,2) in model.getEntitiesInBoundingBox(.9,-.1,-.1,1.1,.1,.1,0)
+            model.mesh.unpartition()
+            model.mesh.clear()
+            @test places()==corners && written()==corners
+            model.setCoordinates(3,7,8,9)
+            @test places()[3]==[7,8,9]
+            # The Points move with their nodes. Gmsh 4.15.2 writes the old places.
+            write(file,REVERSED_MSH)
+            g.clear()
+            g.open(file)
+            model.mesh.affineTransform([1,0,0,5, 0,1,0,0, 0,0,1,0])
+            model.mesh.partition(2)
+            @test written()==[p+[5,0,0] for p in corners]
+        end
+        session() do
+            model.addDiscreteEntity(0,1)
+            @test places()==[[0,0,0]]
+            model.setCoordinates(1,1,2,3)
+            @test places()==[[1,2,3]] && written()==[[1,2,3]]
+            model.mesh.generate(1)
+            @test model.mesh.getNodes()[2]==[1,2,3]
+        end
+    end
+end
+
 end

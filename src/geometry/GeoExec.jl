@@ -158,7 +158,7 @@ using ..Recombine: recombine_triangles
 using ..Elements: read_mixed_msh, MixedMesh, ElementBlock, msh_spec,
                   SpecialElementBlock, MixedElementBlock,
                   msh_dimension, msh_family, msh_num_nodes
-using ..Model: add_discrete_entity!, DiscreteEntity, _record_append_node!,
+using ..Model: add_discrete_entity!, DiscreteEntity, _discrete_place, _record_append_node!,
                _record_append_element!, _model_fresh_element_tag
 using ..MeshTypes: validate
 using ..Mesh3D: adapt_mesh
@@ -2844,11 +2844,8 @@ function _geo_selector_entity_term(m::GeoModel,dim::Int,rest::String,
     # point 1 — then the model-level `getVertexByTag` fallback matches the
     # exact tag (including discrete vertices).
     point=get(m.points,tag,get(m.points,abs(tag),nothing))
-    point===nothing && haskey(m.discrete,(0,tag)) && begin
-        record=m.discrete[(0,tag)]
-        isempty(record.node_coords) ||
-            (point=Tuple(record.node_coords[1:3,1]))
-    end
+    point===nothing && haskey(m.discrete,(0,tag)) &&
+        (point=_discrete_place(m.discrete[(0,tag)]))
     if point===nothing
         _geo_yyerror!(context,"Unknown model point with tag $tag")
         return [0.0,0.0,0.0]
@@ -7056,9 +7053,8 @@ function _geo_periodic_lc(m::GeoModel,context::_GeoNumericContext)
         bounds=_geo_periodic_bounds_add(bounds,point)
     end
     for ((dimension,_),record) in m.discrete
-        dimension==0 && !isempty(record.node_coords) &&
-            (bounds=_geo_periodic_bounds_add(
-                bounds,record.node_coords[1:3,1]))
+        dimension==0 &&
+            (bounds=_geo_periodic_bounds_add(bounds,_discrete_place(record)))
     end
     # Upstream's `bounds()` uses `entities[i]->bounds()` only for
     # OpenCascadeModel natives; built-in entities contribute their (empty)
@@ -14501,10 +14497,8 @@ function _geo_merge_discrete!(m::GeoModel,mixed::MixedMesh,caller::AbstractStrin
             m.discrete[key]
         elseif _has_entity(m,dim,tag)
             nothing
-        elseif tag==0
-            m.discrete[key]=DiscreteEntity()
         else
-            m.discrete[(dim,add_discrete_entity!(m,dim,tag))]
+            _geo_import_entity!(m,key,entity_records)
         end
     end
     node_tag=i->data!==nothing ? data.external_node_tags[i] : UInt64(i)

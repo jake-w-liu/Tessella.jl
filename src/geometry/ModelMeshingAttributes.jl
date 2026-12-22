@@ -2120,13 +2120,12 @@ function _record_element_bbox(record::DiscreteEntity,dim::Int,coordinates)
     return (low[1],low[2],low[3],high[1],high[2],high[3])
 end
 
-# Bounding box of a record's owned nodes; empty records keep a degenerate box.
+# Bounding box of a record's owned nodes, zero without a node; that of a Point is
+# its place.
 function _record_entity_bbox(record::DiscreteEntity,dim::Int)
     if dim==0 || isempty(record.node_tags)
-        point=isempty(record.node_tags) ? (0.0,0.0,0.0) :
-            (record.node_coords[1,1],record.node_coords[2,1],
-             record.node_coords[3,1])
-        return ntuple(i->point[mod1(i,3)],6)
+        point=dim==0 ? _discrete_place(record) : (0.0,0.0,0.0)
+        return (point...,point...)
     end
     return ntuple(6) do i
         axis=mod1(i,3)

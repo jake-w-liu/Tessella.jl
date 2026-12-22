@@ -86,7 +86,7 @@ using ..Model: _model_entity_known, _model_fresh_element_tag,
               set_outward_orientation!, set_order!, remove_constraints!,
               add_discrete_entity!, add_discrete_nodes!, add_discrete_elements!,
               add_homology_request!, clear_homology_requests!,
-              model_discrete_entity, model_discrete_entities, DiscreteEntity,
+              model_discrete_entity, model_discrete_entities, DiscreteEntity, _discrete_place,
               classify_surfaces!, compute_homology!, create_geometry!,
               create_topology!
 using ..MeshTypes: Mesh, _tet_topology, node, nnodes, nsegs, ntris, ntets, validate,
@@ -4835,7 +4835,7 @@ function _record_uncovered_view(public::_CachePublicTags,record::DiscreteEntity,
         record.element_nodes[element_positions],
         Dict{UInt64,Vector{Float64}}(tag=>params for (tag,params) in record.aux_params if tag in kept),
         Dict{UInt64,NodeParameter}(tag=>params for (tag,params) in record.node_native_params if tag in kept),
-        record.geometry_parametrized)
+        record.geometry_parametrized,_discrete_place(record))
     return filtered
 end
 

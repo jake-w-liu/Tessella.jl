@@ -14,9 +14,16 @@ using Tessella.Model: add_discrete_entity!, add_discrete_nodes!,
     before=deepcopy(model.discrete)
     @test_throws ArgumentError Tessella.Model.set_point_coordinates!(model,tag,NaN,0,0)
     @test model.discrete==before
+    # Without a node the Point has a place of its own, at first 0 0 0.
     empty_tag=add_discrete_entity!(model,0,2)
+    place()=Tessella.Model.model_value(model,0,empty_tag,Float64[])
+    @test place()==[0.,0.,0.]
+    @test Tessella.Model.set_point_coordinates!(model,empty_tag,4.,5.,6.)===nothing
+    @test place()==[4.,5.,6.]
+    @test isempty(model.discrete[(0,empty_tag)].node_tags)
     before=deepcopy(model.discrete)
-    @test_throws ArgumentError Tessella.Model.set_point_coordinates!(model,empty_tag,0,0,0)
+    @test_throws ArgumentError Tessella.Model.set_point_coordinates!(model,empty_tag,NaN,0,0)
+    @test_throws ArgumentError Tessella.Model.set_point_coordinates!(model,3,0,0,0)
     @test model.discrete==before
     @test isempty(model.points)
 end

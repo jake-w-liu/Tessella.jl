@@ -190,15 +190,12 @@ function _geo_match_model_boundary(m::GeoModel,dim::Int,tag::Int)
     end
 end
 
-# Model point position — native points store their coordinate; discrete
-# points store their first node.
+# Model point position.
 function _geo_match_point_pos(m::GeoModel,tag::Int)
     haskey(m.points,tag) &&
         return (m.points[tag][1],m.points[tag][2],m.points[tag][3])
     rec=get(m.discrete,(0,tag),nothing)
-    rec===nothing || size(rec.node_coords,2)>=1 || return nothing
-    rec===nothing && return nothing
-    return (rec.node_coords[1,1],rec.node_coords[2,1],rec.node_coords[3,1])
+    return rec===nothing ? nothing : _discrete_place(rec)
 end
 
 # Lowest-scoring candidate, or the lowest tag on a score tie — deterministic
