@@ -13,7 +13,7 @@
 # bitwise; no boundary writeback is needed (or possible — a seam-welded
 # patch has no conventional edge chain). Ordinary smoothing acts in UV
 # before lifting the surface. A background size field drives the sized fill (see
-# `api_occ_curved_sized_fill_test.jl`). Faces bounded by degenerate pole/apex
+# `api_occ_meshing_test.jl`). Faces bounded by degenerate pole/apex
 # edges mesh through a collapsed-row pole fan — see
 # `model_occ_pole_fan_test.jl`.
 
