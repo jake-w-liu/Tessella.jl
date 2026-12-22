@@ -270,4 +270,40 @@ end
     @test record.geometry_parametrized
 end
 
+# Gmsh rejects a chart with a triangle flattened to nothing, as the inner half
+# of a torus has around its hole, and splits the patch again. The torus was
+# left in 2 patches on which no mesh could be made.
+@testset "a torus splits in Gmsh's patches" begin
+    n, m = 16, 6
+    nodes = Float64[]
+    for i in 0:n-1, j in 0:m-1
+        s = 1 + 0.3cos(2pi * j / m)
+        append!(nodes, (s * cos(2pi * i / n), s * sin(2pi * i / n), 0.3sin(2pi * j / m)))
+    end
+    at(i, j) = mod(i, n) * m + mod(j, m) + 1
+    conn = Int[]
+    for i in 0:n-1, j in 0:m-1
+        append!(conn, (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j), at(i + 1, j + 1), at(i, j + 1)))
+    end
+    API.initialize()
+    try
+        API.option("General.Terminal", 0)
+        API.model.add_discrete_entity(2, 1)
+        API.mesh.add_nodes(2, 1, collect(1:n*m), nodes)
+        API.mesh.add_elements(2, 1, [2], [collect(1:2n*m)], [conn])
+        API.mesh.classify_surfaces(40 * pi / 180, true, true, pi)
+        surfaces = [t for (_, t) in API.model.get_entities(2)]
+        @test length(surfaces) == 12
+        @test length(API.model.get_entities(1)) == 24
+        @test sum(t -> length(only(API.mesh.get_elements(2, t)[2])), surfaces) == 2n * m
+        API.mesh.create_geometry()
+        # Every patch has a chart that keeps the side of its triangles.
+        @test all(surfaces) do t
+            first(API.model.get_parametrization_bounds(2, t)) isa Vector{Float64}
+        end
+    finally
+        API.finalize()
+    end
+end
+
 end

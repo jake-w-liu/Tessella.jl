@@ -265,13 +265,15 @@ function _discrete_face_compute_parametrization(
             left=point(third(edge_tris[slot][1],v0,v1))
             a=(left[1]-p0[1],left[2]-p0[2],left[3]-p0[3])
             na=sqrt(a[1]*a[1]+a[2]*a[2]+a[3]*a[3])
-            thetaL=acos((a[1]*e[1]+a[2]*e[2]+a[3]*e[3])/(na*ne))
+            # The quotient can pass 1 by rounding in a needle triangle, where
+            # C++'s acos gives NaN and Julia's throws.
+            thetaL=acos(clamp((a[1]*e[1]+a[2]*e[2]+a[3]*e[3])/(na*ne),-1.0,1.0))
             thetaR=0.0
             if length(edge_tris[slot])==2
                 right=point(third(edge_tris[slot][2],v0,v1))
                 b=(right[1]-p0[1],right[2]-p0[2],right[3]-p0[3])
                 nb=sqrt(b[1]*b[1]+b[2]*b[2]+b[3]*b[3])
-                thetaR=acos((b[1]*e[1]+b[2]*e[2]+b[3]*e[3])/(nb*ne))
+                thetaR=acos(clamp((b[1]*e[1]+b[2]*e[2]+b[3]*e[3])/(nb*ne),-1.0,1.0))
             end
             c=(tan(0.5*thetaL)+tan(0.5*thetaR))/ne
             push!(rows,index0);push!(columns,index1);push!(values,-c)
