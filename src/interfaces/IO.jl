@@ -2297,6 +2297,16 @@ function Base.getproperty(geometry::_GeoGeometryParts,name::Symbol)
     return getfield(geometry,name)
 end
 
+# The options of one post-processing view. A color is a packed number under
+# the name "Color.<member>".
+struct _GeoViewOptions
+    numbers::Dict{String,Float64}
+    strings::Dict{String,String}
+end
+_GeoViewOptions()=_GeoViewOptions(Dict{String,Float64}(),Dict{String,String}())
+Base.copy(options::_GeoViewOptions)=
+    _GeoViewOptions(copy(options.numbers),copy(options.strings))
+
 mutable struct _GeoNumericContext
     values::Dict{String,Float64}
     lists::Dict{String,Vector{Float64}}
@@ -2368,6 +2378,10 @@ mutable struct _GeoNumericContext
     option_numbers::Dict{Tuple{String,Int,String},Float64}
     # `ColorOption` mirror for `x.Color.f = {r,g,b[,a]}` writes.
     option_colors::Dict{Tuple{String,Int,String},NTuple{4,Int}}
+    # The options of the views that the script has read from lists, by tag,
+    # and those that a new view starts with (`PViewOptions::reference`).
+    view_options::Dict{Int,_GeoViewOptions}
+    view_reference::_GeoViewOptions
     # `Msg::Error`-path diagnostics (option tables, plugin/field actions) —
     # unlike `yymsg(0)` they do not count toward the >20 parser abort cap;
     # they only mark the run as having errors.
@@ -2509,7 +2523,8 @@ _GeoNumericContext()=_GeoNumericContext(
     _GeoLoopLevel[],_GeoWhileLevel[],
     Dict{Tuple{String,Int,String},String}(),
     Dict{Tuple{String,Int,String},Float64}(),
-    Dict{Tuple{String,Int,String},NTuple{4,Int}}(),0,nothing,0,Int[],nothing,
+    Dict{Tuple{String,Int,String},NTuple{4,Int}}(),
+    Dict{Int,_GeoViewOptions}(),_GeoViewOptions(),0,nothing,0,Int[],nothing,
     String[],String[],String[],0,false,:run,0,Dict{Int,Tuple{Int,Int}}(),
     Tuple{Int,Int,Union{Mesh,MixedMesh}}[],Vector{Int32}[],nothing,
     Union{Nothing,NodeParameter}[],UInt64(0),UInt64(0),
@@ -6333,8 +6348,8 @@ function _geo_set_option_string!(context::_GeoNumericContext,family::String,
         return _geo_msg_error!(context,
             "Unknown string option '$family.$member'")
     end
-    family=="View" && member=="Name" &&
-        _geo_view_option(:_geo_rename_view!,context,index,value)::Bool && return nothing
+    family=="View" &&
+        return _geo_view_option(:_geo_store_view_string!,context,index,member,value)
     context.option_strings[(family,index,member)]=value
     return nothing
 end
@@ -8246,10 +8261,17 @@ function _geo_assign_color_option!(context::_GeoNumericContext,family::String,
         return _geo_msg_error!(context,
             "Unknown color option '$family.$member'")
     end
-    context.option_colors[(family,index,member)]=
-        _geo_color_expr_value(rhs,context,caller)
+    color=_geo_color_expr_value(rhs,context,caller)
+    family=="View" &&
+        return _geo_view_option(:_geo_store_view_color!,context,index,member,color)
+    context.option_colors[(family,index,member)]=color
     return nothing
 end
+
+# `ColorOption(GMSH_GET)` of a known option.
+_geo_option_color(context::_GeoNumericContext,family::String,index::Int,member::String)=
+    family=="View" ? _geo_view_option(:_geo_view_color,context,index,member)::NTuple{4,Int} :
+    get(context.option_colors,(family,index,member),(0,0,0,255))
 
 # `x.ColorTable = {colors}` — Gmsh writes the color table of `View[i]` where
 # `i` is the bracket index (the family name is ignored). `GetColorTable`
@@ -8286,8 +8308,6 @@ function _geo_color_expr_value(rhs::AbstractString,
     if (cm=match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*Color\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)$",
                  s))!==nothing
         family=String(cm.captures[1]);member=String(cm.captures[2])
-        key=(family,0,member)
-        haskey(context.option_colors,key) && return context.option_colors[key]
         names=get(_GEO_COLOR_OPTION_NAMES,family,nothing)
         if names===nothing || !(member in names)
             context.soft_unknown_reads || throw(ArgumentError(
@@ -8295,8 +8315,9 @@ function _geo_color_expr_value(rhs::AbstractString,
             _geo_msg_error!(context,names===nothing ?
                 "Unknown color option category '$family'" :
                 "Unknown color option '$family.$member'")
+            return (0,0,0,255)
         end
-        return (0,0,0,255)
+        return _geo_option_color(context,family,0,member)
     end
     name=String(strip(s,'"'))
     haskey(_GEO_COLOR_NAMES,name) && return _GEO_COLOR_NAMES[name]
@@ -8454,8 +8475,8 @@ function _geo_store_option_number!(context::_GeoNumericContext,
                                    member::String,value::Float64,
                                    caller::AbstractString)
     v=_geo_option_store_value(family,member,value,caller)
-    family=="View" && _geo_view_option(:_geo_store_view_number!,
-        context,index,member,v,caller)::Bool && return nothing
+    family=="View" && return _geo_view_option(:_geo_store_view_number!,
+        context,index,member,v,caller)
     if family=="Mesh" && index==0
         alias=if member=="MeshSizeFactor" || member=="CharacteristicLengthFactor"
             v>0 || return nothing

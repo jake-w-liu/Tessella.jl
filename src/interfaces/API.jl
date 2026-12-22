@@ -10710,10 +10710,7 @@ function _view_add_alias(ref_tag,copy_options=false,tag=-1)
         source=_session_view(ref_tag,caller)
         view=_SessionView(source.name)
         view.alias_of=_view_data_owner(source)
-        if copy_options_value
-            view.numbers=copy(source.numbers)
-            view.strings=copy(source.strings)
-        end
+        copy_options_value && _view_take_options!(view,source)
         return _register_view!(view,value,caller)
     end
 end
@@ -11142,8 +11139,7 @@ function _view_copy_options(ref_tag,tag)
     return lock(STATE_LOCK) do
         source=_session_view(ref_tag,caller)
         target=_session_view(tag,caller)
-        target.numbers=copy(source.numbers)
-        target.strings=copy(source.strings)
+        _view_take_options!(target,source)
         return nothing
     end
 end
@@ -11431,11 +11427,8 @@ function _view_combine(what,how,remove=true,copy_options=true)
             merged_tag=_fresh_view_tag()
             SESSION_VIEWS[merged_tag]=merged
             VIEW_TAG_MAX[]=max(VIEW_TAG_MAX[],merged_tag)
-            if copy_options_value
-                first_options=SESSION_VIEWS[first(tags)]
-                merged.numbers=copy(first_options.numbers)
-                merged.strings=copy(first_options.strings)
-            end
+            copy_options_value &&
+                _view_take_options!(merged,SESSION_VIEWS[first(tags)])
             if remove_value
                 for tag in tags;delete!(SESSION_VIEWS,tag);end
             end

@@ -85,7 +85,7 @@ function _model_import_execute_geo(path,dimension,options,diagnostics;legacy=fal
         _initial_onelab_runner=onelab,
         _initial_onelab_action=onelab.remote===nothing ? "" : onelab.remote.action,
         _initial_parser_context_callback=initial_model===nothing ?
-            _onelab_geo_seed_views! : _onelab_geo_seed_namespace!,
+            nothing : _onelab_geo_seed_namespace!,
         _execution_context_callback=(context,allocator)->
             (namespace[]=_onelab_geo_namespace_stage(context,allocator);
              _geo_import_view_options!(views,context)))

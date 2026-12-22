@@ -337,6 +337,34 @@ end
     @test printed(replace(steps,"\"a\""=>"\"b\"")*steps*
         "View[0].Name=\"x\";\nView[1].Name=\"x\";\nCombine ElementsByViewName;\n"*
         "Printf(\"%g\",PostProcessing.NbViews);\nPrintf(View[0].Name);\n")==["1","x_Combine"]
+    # Options belong to their view. An alias with options, a merged view and
+    # `CopyOptions` copy them, a new view starts with those set without a view.
+    list(name,count)="Printf(\""*join(fill("%g",count)," ")*"\","*
+        join(("View[$i].$name" for i in 0:count-1),",")*");\n"
+    types(count)=list("IntervalsType",count)
+    a="View \"a\" { SP(0,0,0){1}; };\n"
+    @test printed("View.IntervalsType=3;\n"*a*"View[0].IntervalsType=1;\n"*a*a*types(3)*
+        "Delete View[0];\n"*types(2)*"Alias View[0];\n"*types(3)*
+        "View[0].IntervalsType=4;\nAliasWithOptions View[0];\n"*types(4)*
+        "CopyOptions View[0,1];\nView[0].IntervalsType=1;\n"*types(4)*
+        "Delete View[0];\n"^4*a*types(1)*"Delete Options;\n"*types(1)*a*types(2))==
+        ["1 3 3","3 3","3 3 3","4 3 3 4","1 4 3 4","3","2","2 2"]
+    @test printed(steps*"View[0].TimeStep=2;\nView[0].Visible=0;\nView[0].Format=\"f\";\n"*
+        "View[0].Color.Text3D={1,2,3};\nAliasWithOptions View[0];\n"*a*"CopyOptions View[1,2];\n"*
+        list("TimeStep",3)*list("Visible",3)*list("MinVisible",3)*
+        "Printf(StrCat(View[1].Format,View[2].Format));\n";
+        after=()->[g.view.option.getColor(tag,"Text3D") for tag in g.view.getTags()])==
+        (["2 2 2","0 0 0","4 4 1","ff"],fill((1,2,3,255),3))
+    @test printed(a*a*"View[0].IntervalsType=3;\nView[1].IntervalsType=1;\n"*
+        "Plugin(MathEval).View=0;\nPlugin(MathEval).Run;\n"*types(3)*
+        "View[0].Visible=0;\nCombine ElementsFromVisibleViews;\n"*types(2))==["3 1 2","3 1"]
+    @test printed(a*"View \"e\" { };\nView[1].IntervalsType=3;\n"*a*
+        "View[2].IntervalsType=1;\nDelete Empty Views;\n"*types(2))==["2 1"]
+    # A view that does not exist has no options.
+    @test printed(steps*"Printf(\"%g %g\",View[4].IntervalsType,View[4].Max);\nView[4].Visible=0;\n"*
+        "Printf(StrCat(\"name \",View[4].Name));\n")==["0 0","name "]
+    @test printed("Printf(\"%g %g %g\",View.IntervalsType,View[3].NbTimeStep,View.Time);\n"*
+        "View[3].TimeStep=1;\n"*steps*list("TimeStep",1)*list("MinVisible",1))==["2 1 0","1","5"]
     # A merged script reads and changes the views of the session.
     function view()
         tag=g.view.add("s")

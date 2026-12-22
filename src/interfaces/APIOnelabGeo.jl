@@ -171,12 +171,6 @@ function _onelab_geo_run!(model,context,name,command,allocator)
     return nothing
 end
 
-# A script that starts a new model sees the views of the session with their
-# options, but not its names.
-function _onelab_geo_seed_views!(context)
-    GeoExec._geo_move_view_options!(context,Int[])
-    return GeoExec._GeoTagAllocatorState()
-end
 
 function _onelab_geo_seed_namespace!(context)
     allocator=GeoExec._GeoTagAllocatorState()
@@ -208,7 +202,6 @@ function _onelab_geo_seed_namespace!(context)
         haskey(_PARSER_STRINGS,name) || delete!(context.strings,name)
     end
     merge!(context.strings,deepcopy(_PARSER_STRINGS))
-    GeoExec._geo_move_view_options!(context,Int[])
     return allocator
 end
 
@@ -248,7 +241,6 @@ function _onelab_live_parse_string!(source;filename=nothing)
     GeoExec._GEO_EXEC_VIEWS[context]=copy(views.views)
     GeoExec._GEO_EXEC_VIEW_MAX[context]=views.maximum
     GeoExec._GEO_EXEC_VIEW_CALLBACK[context]=tag->(views.next[]=max(views.next[],tag);nothing)
-    GeoExec._geo_move_view_options!(context,Int[])
     transfinite=_native_logged_run(diagnostics.last_error) do
         Base.invokelatest(_onelab_geo_source!,model,context,allocator,source;filename)
     end

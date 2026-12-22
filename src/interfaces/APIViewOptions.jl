@@ -228,9 +228,20 @@ function _view_extents(view,caller)
     return (low...,high...)
 end
 
-# The option table of a script holds the options that its statements set. The
-# name of a view and the options that describe its data are read from the view
-# itself, because any statement may have changed it.
+# Give a view the options of another one. `NbTimeStep` is kept with the options
+# but counts the steps of the data.
+function _view_take_options!(target,source)
+    target===source && return target
+    steps=get(target.numbers,"NbTimeStep",nothing)
+    merge!(empty!(target.numbers),source.numbers)
+    merge!(empty!(target.strings),source.strings)
+    steps===nothing ? delete!(target.numbers,"NbTimeStep") :
+        (target.numbers["NbTimeStep"]=steps)
+    return target
+end
+
+# The options that describe the data of a view are computed on each read,
+# because any statement of a script may have changed the data.
 const _GEO_VIEW_DATA_OPTIONS=("NbTimeStep",_VIEW_RANGE_OPTIONS...,_VIEW_EXTENT_OPTIONS...)
 
 # A view of a script as session data, and the values computed from it so far.
@@ -243,9 +254,34 @@ struct _GeoViewValues
 end
 const _GEO_VIEW_VALUES=WeakKeyDict()
 
+# The options of a view of a script stay with the view when the list of views
+# changes: a session view keeps them with its data, and a view read from a
+# list keeps them under its tag.
+_geo_view_options(context,source)=source isa GeoExec._GeoSessionView ? source.data :
+    get!(()->copy(context.view_reference),context.view_options,Int(source.tag))
+
+# View `index` of a script and its options. A script without a view reads and
+# sets the options that new views start with. Both are `nothing` for a view
+# that does not exist.
 function _geo_script_view(context,index)
     views=get(GeoExec._GEO_EXEC_VIEWS,context,())
-    return 0<=index<length(views) ? views[index+1] : nothing
+    isempty(views) && return nothing,context.view_reference
+    if 0<=index<length(views)
+        source=views[index+1]
+        return source,_geo_view_options(context,source)
+    end
+    IO._geo_msg_warn!(context,"View[$index] does not exist")
+    return nothing,nothing
+end
+
+# `Delete Options` resets the options of every view and of new views.
+function _geo_reset_view_options!(context)
+    for options in Any[context.view_reference;
+            [_geo_view_options(context,source) for source in
+                get(GeoExec._GEO_EXEC_VIEWS,context,())]]
+        filter!(option->first(option)=="NbTimeStep",options.numbers);empty!(options.strings)
+    end
+    return nothing
 end
 
 function _geo_view_values(context,index,source,caller)
@@ -253,7 +289,8 @@ function _geo_view_values(context,index,source,caller)
     accesses=(MODEL_ACCESSES[],VIEW_LIST_REVISION[])
     values=get(kept,index,nothing)
     values!==nothing && values.source===source && values.accesses==accesses && return values
-    return kept[index]=_GeoViewValues(source,accesses,_geo_session_view(source,caller),
+    return kept[index]=_GeoViewValues(source,accesses,
+        _geo_session_view(_geo_view_options(context,source),source,caller),
         Dict{Any,Float64}())
 end
 
@@ -270,58 +307,72 @@ function _geo_view_data_number(context,index,source,member)
     end
 end
 
-# The value of an option that a script reads, or nothing where its option
-# table or the default holds.
+# The value of a `View` option that a script reads: the default of an option
+# that nobody has set, zero of a view that does not exist, and nothing for an
+# unknown name.
 function _geo_view_number(context,family,index,member)
     family=="PostProcessing" &&
         return Float64(length(get(GeoExec._GEO_EXEC_VIEWS,context,())))
-    source=_geo_script_view(context,index)
-    source===nothing && return nothing
-    member in _GEO_VIEW_DATA_OPTIONS && return lock(STATE_LOCK) do
-        _geo_view_data_number(context,index,source,member)
+    default=get(IO._GEO_NUMBER_OPTION_TABLE["View"],member,nothing)
+    default===nothing && return nothing
+    source,options=_geo_script_view(context,index)
+    options===nothing && return 0.0
+    if source!==nothing && member in _GEO_VIEW_DATA_OPTIONS
+        return lock(()->_geo_view_data_number(context,index,source,member),STATE_LOCK)
     end
-    haskey(context.option_numbers,("View",index,member)) && return nothing
-    value=source isa GeoExec._GeoSessionView ? get(source.data.numbers,member,nothing) : nothing
-    return value===nothing && member=="Time" ? 0.0 : value
+    return get(options.numbers,member,member=="Time" ? 0.0 : Float64(default))
 end
 
 function _geo_view_string(context,index,member)
-    source=_geo_script_view(context,index)
-    source===nothing && return nothing
-    member=="Name" && return String(source.name)
-    haskey(context.option_strings,("View",index,member)) && return nothing
-    return source isa GeoExec._GeoSessionView ? get(source.data.strings,member,nothing) : nothing
+    default=get(IO._GEO_STRING_OPTION_TABLE["View"],member,nothing)
+    default===nothing && return nothing
+    source,options=_geo_script_view(context,index)
+    options===nothing && return ""
+    member=="Name" && return source===nothing ? "" : String(source.name)
+    return get(options.strings,member,default)
 end
 
-# Handles a write to an option that the table does not take as it is given,
-# and returns false for the others. The step and the time select each other,
-# and the options that describe the data cannot be written.
+function _geo_view_color(context,index,member)
+    _,options=_geo_script_view(context,index)
+    return options===nothing ? (0,0,0,0) : _view_option_color(options,member)
+end
+
+_geo_changed_view_colors(context,index)=Pair{String,NTuple{4,Int}}[member=>color
+    for member in IO._GEO_COLOR_OPTION_NAMES["View"] for color in (_geo_view_color(context,index,member),)
+    if color!=_view_option_color(IO._GeoViewOptions(),member)]
+
+# The step and the time select each other. The options that describe the data
+# cannot be written.
 function _geo_store_view_number!(context,index,member,value,caller)
-    source=_geo_script_view(context,index)
-    source===nothing && return false
-    member in _GEO_VIEW_DATA_OPTIONS && return true
-    member in ("TimeStep","Time") || return false
-    lock(STATE_LOCK) do
-        view=_geo_view_values(context,index,source,caller).view
-        for name in ("TimeStep","Time")
-            view.numbers[name]=something(IO._geo_option_number(context,"View",index,name),0.0)
+    source,options=_geo_script_view(context,index)
+    (options===nothing || member in _GEO_VIEW_DATA_OPTIONS) && return nothing
+    if source!==nothing && member in ("TimeStep","Time")
+        lock(STATE_LOCK) do
+            _view_set_time_option!(_geo_view_values(context,index,source,caller).view,
+                                   member,value,caller)
         end
-        _view_set_time_option!(view,member,value,caller)
-        for name in ("TimeStep","Time")
-            context.option_numbers[("View",index,name)]=view.numbers[name]
-        end
+    elseif member!="Time"
+        options.numbers[member]=value
     end
-    return true
+    return nothing
 end
 
-function _geo_rename_view!(context,index,name)
-    source=_geo_script_view(context,index)
-    source===nothing && return false
-    if source isa GeoExec._GeoSessionView
-        source.data.name=name
-    else
+function _geo_store_view_string!(context,index,member,value)
+    source,options=_geo_script_view(context,index)
+    options===nothing && return nothing
+    if member!="Name"
+        options.strings[member]=value
+    elseif source isa GeoExec._GeoSessionView
+        source.data.name=value
+    elseif source!==nothing
         GeoExec._GEO_EXEC_VIEWS[context][index+1]=
-            GeoExec._geo_retag_view(source,source.tag;name)
+            GeoExec._geo_retag_view(source,source.tag;name=value)
     end
-    return true
+    return nothing
+end
+
+function _geo_store_view_color!(context,index,member,color)
+    _,options=_geo_script_view(context,index)
+    options===nothing || (options.numbers["Color."*member]=_view_packed_color(color...))
+    return nothing
 end
