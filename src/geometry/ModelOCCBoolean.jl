@@ -380,6 +380,17 @@ function _occ_volume_face_sigs(sm::GeoModel,v::Int)
     return out
 end
 
+# Whether a vertex of operand j's face coincides with another operand's own: the
+# two become a new vertex, and the face around it a new face.
+_occ_face_shares_vertices(o,j,osigs)=any(enumerate(osigs)) do (i,faces)
+    i!=j && any(faces) do other
+        any(enumerate(other.coords)) do (q,p)
+            r=findfirst(==(p),o.coords)
+            r!==nothing && o.points[r]!=other.points[q]
+        end
+    end
+end
+
 # Operand faces OpenCASCADE hands to the result unchanged and Gmsh never
 # unbinds. booleanOperator walks the operands in order: one replaced by a
 # single solid is unbound and that solid bound at its tag at once, so a
@@ -394,7 +405,7 @@ function _occ_kept_operand_faces(sm::GeoModel,op::Symbol,in_tags::Vector{Int},
                                  removeTool::Bool)
     alias=Dict{Tuple{Int,Int},Int}()
     union_kept=op===:union && !(removeObject && removeTool)
-    (op===:difference || union_kept) || return alias
+    (op===:difference || op===:fragments || union_kept) || return alias
     # A union can be published above both inputs. Only retained operands
     # contribute existing shapes, regardless of the result's volume tag.
     for (i,ti) in enumerate(union_kept ? keys(sm.booleans) : in_tags)
@@ -414,6 +425,7 @@ function _occ_kept_operand_faces(sm::GeoModel,op::Symbol,in_tags::Vector{Int},
                 k=findfirst(o->o.kind===fs.kind && o.key==fs.key,osigs[j])
                 k===nothing && continue
                 o=osigs[j][k]
+                op===:fragments && _occ_face_shares_vertices(o,j,osigs) && continue
                 if union_kept
                     # Rounded signatures alone can merge distinct nearby
                     # walls. Require a planar polygon with the same actual
@@ -664,7 +676,9 @@ end
 # Whether the edge from scratch Point `a` to `b` is an operand box's edge kept
 # whole — a `primitive=:box` kernel line with the same two end points — and
 # traversed in the box's own direction; the engine rebuilds every result edge,
-# so the match is by the end points.
+# so the match is by the end points. An end point that two operands' vertices
+# share is a new vertex, and the edge a new one (Gmsh 4.15.2: the points of the
+# wall between two touching boxes are numbered 5 at its bottom, 6 at its top).
 function _model_occ_boolean_box_edge(pub::_ModelOCCBooleanPub,a::Int,b::Int)
     pa=pub.sm.points[a];pb=pub.sm.points[b]
     for ((d,_),kid) in pub.matmap
@@ -681,7 +695,11 @@ function _model_occ_boolean_box_edge(pub::_ModelOCCBooleanPub,a::Int,b::Int)
         (get(g,:primitive,nothing)===:box || seam) || continue
         p1=pub.kernel.shapes[shape.children[1]].geometry.point
         p2=pub.kernel.shapes[shape.children[2]].geometry.point
-        p1==pa && p2==pb && return true
+        p1==pa && p2==pb || continue
+        return !any(pub.matmap) do ((d0,_),vertex)
+            d0==0 && !(vertex in shape.children) &&
+                any(q->_b3dist(pub.kernel.shapes[vertex].geometry.point,q)<=_OCC_CONFUSION,(pa,pb))
+        end
     end
     return false
 end
@@ -1128,28 +1146,37 @@ function _model_occ_boolean_face_rev(pub::_ModelOCCBooleanPub,stag::Int,
     return sm_rev
 end
 
-# Set a freshly staged plane face's `reversed` so its normal (X×Y, negated
-# when reversed) points out of the solid whose shell uses it: `axis` is the
-# wire's winding normal and `rev` this use's reversal against it. The axis,
-# and with it every measure, is untouched.
+# Set a freshly staged face's `reversed` so its normal points out of the solid
+# whose shell uses it. On a plane (normal X×Y, negated when reversed) `axis` is
+# the wire's winding normal and `rev` this use's reversal against it; the axis,
+# and with it every measure, is untouched. On a curved face `rev` refers to the
+# natural normal, such as the one of a drilled hole's wall into the material.
 function _model_occ_boolean_orient_face!(pub::_ModelOCCBooleanPub,fid,
                                          rev::Bool)
     shape=pub.staged[fid]
     rec=shape.geometry
     g=rec.geometry
-    (get(g,:occ,nothing)===:plane && hasproperty(g,:axis) &&
-     hasproperty(g,:X) && hasproperty(g,:Y)) || return nothing
-    c=_occ_cross(g.X,g.Y)
-    out=rev ? (.-g.axis) : g.axis
-    want=_dot3(c,out)<0
+    kind=get(g,:occ,nothing)
+    want=if kind===:plane
+        hasproperty(g,:axis) && hasproperty(g,:X) && hasproperty(g,:Y) || return nothing
+        out=rev ? (.-g.axis) : g.axis
+        _dot3(_occ_cross(g.X,g.Y),out)<0
+    elseif kind===nothing
+        return nothing
+    else
+        rev
+    end
     get(g,:reversed,false)==want && return nothing
     pub.staged[fid]=_ModelOCCShape(shape.dimension,
         merge(rec,(geometry=merge(g,(reversed=want,)),)),shape.children)
     return nothing
 end
 
+# `whole` is given for a solid that is an operand's only image, and collects the
+# faces such solids have oriented: they go before the solids published earlier
+# (Gmsh 4.15.2: a ball fragmented with the box around it keeps its normal).
 function _model_occ_boolean_shell!(pub::_ModelOCCBooleanPub,sl::Int,
-                                   sv::NamedTuple,diag::Float64,caller)
+                                   sv::NamedTuple,diag::Float64,caller;whole=nothing)
     uses=Tuple{UInt64,Bool}[]
     for sf in pub.sm.surface_loops[sl]
         stag=abs(sf)
@@ -1160,11 +1187,15 @@ function _model_occ_boolean_shell!(pub::_ModelOCCBooleanPub,sl::Int,
         kept=_model_occ_boolean_alias(pub,2,stag)
         wire_face=haskey(pub.sm.surfaces,kept) ? kept : stag
         rev=_model_occ_boolean_face_rev(pub,wire_face,sv,diag,sf<0,caller)
-        # A new plane face takes its orientation from the first solid using it
+        # A new face takes its orientation from the first solid using it
         # (Gmsh 4.15.2: frag_boxes' inner wall, box 2's x = 0.5 face,
         # points out of the left region, +x)
-        fresh && kept==stag && haskey(pub.staged,fid) &&
+        # A face that existed before is its operand's, normal included.
+        settles=!haskey(pub.kernel.shapes,fid) &&
+            (fresh || (whole!==nothing && !(fid in whole)))
+        settles && kept==stag && haskey(pub.staged,fid) &&
             _model_occ_boolean_orient_face!(pub,fid,rev)
+        whole===nothing || push!(whole,fid)
         push!(uses,(fid,rev))
     end
     id=_model_occ_boolean_id!(pub)
@@ -1177,7 +1208,7 @@ end
 
 # Publish one scratch volume's shape tree at kernel tag `ktag`.
 function _model_occ_boolean_solid!(pub::_ModelOCCBooleanPub,v::Int,
-                                   ktag::Int,caller)
+                                   ktag::Int,caller;whole=nothing)
     children=UInt64[]
     sv=_brep_extract(pub.sm,v,caller)
     lo=ntuple(i->minimum(p[i] for p in sv.pts),3)
@@ -1185,7 +1216,7 @@ function _model_occ_boolean_solid!(pub::_ModelOCCBooleanPub,v::Int,
     diag=sqrt((hi[1]-lo[1])^2+(hi[2]-lo[2])^2+(hi[3]-lo[3])^2)
     diag==0.0 && (diag=1.0)
     for sl in pub.sm.volumes[v]
-        push!(children,_model_occ_boolean_shell!(pub,sl,sv,diag,caller))
+        push!(children,_model_occ_boolean_shell!(pub,sl,sv,diag,caller;whole))
     end
     prim=nothing
     rec=get(pub.sm.cylinders,v,nothing)
@@ -4073,12 +4104,13 @@ function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,odt,tdt,requested,
                                      stored_rev=get(fe,:srev,false))
             ktag2[st]=pub.ktags[(2,st)]
         end
+        whole=Set{UInt64}()
         for p in pieces
             p.pseudo==0 || continue
             claimed_piece(p) || continue
             ktag=tags[claim[(3,p.vtag)]]
             ktag3[p.vtag]=ktag
-            _model_occ_boolean_solid!(pub,p.vtag,ktag,caller)
+            _model_occ_boolean_solid!(pub,p.vtag,ktag,caller;whole)
         end
         return pub,ktag3,ktag2
     end
