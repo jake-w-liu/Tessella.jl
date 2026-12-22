@@ -2,7 +2,8 @@ if !isdefined(@__MODULE__, :QuadTriNoNewQuadStripCertificates)
     include("quadtri_nonew_quad_strip_certificates.jl")
 end
 
-module QuadTriNoNewThreeQuadStripCertificates
+# Strips of three or four quadrangles (`quads`) between two sampled long sides.
+module QuadTriNoNewLongStripCertificates
 
 using Tessella
 using Tessella.Elements: MixedMesh,ElementBlock,msh_dimension,msh_spec
@@ -31,37 +32,38 @@ const map_positive=Strip.map_positive
 const cell_volume=Strip.cell_volume
 const separated=Strip.separated
 const macro_boundary=Strip.macro_boundary
-require(ok,message)=ok || throw(ArgumentError("Three-Quad strip certificate: "*message))
+require(ok,message)=ok || throw(ArgumentError("Long quad strip certificate: "*message))
 
 function fixture(name;plane=:XY,shape=:unit,winding=1,height=1.,laterals=false,
                  layers=:three,pins=:auto,curve_reverse=0,tags=:dense,
-                 offset=(0.,0.,0.),scale=1.,arrangement="Left",progression=1.,long_pair=(1,3))
+                 offset=(0.,0.,0.),scale=1.,arrangement="Left",progression=1.,long_pair=(1,3),quads=4)
     f=Strip.fixture(name;plane,shape,winding,height,laterals,layers,pins,curve_reverse,
                     tags,offset,scale,arrangement,progression,long_pair)
     long_tags=[f.curve_tags[i] for i in long_pair]
     grading=progression==1. ? "" : " Using Progression $progression"
     from="Transfinite Curve{$(join(long_tags,','))}=3$grading;"
-    to="Transfinite Curve{$(join(long_tags,','))}=4$grading;"
+    to="Transfinite Curve{$(join(long_tags,','))}=$(quads+1)$grading;"
     require(occursin(from,f.source),"fixture source grading declaration missing")
     # The declared second group interpolates from represented .2 to 1.
     # Its midpoint is one ULP above the decimal literal .6.
     represented_levels=layers===:nonbinary ? [0.,.2,.2+(1.0-.2)/2,1.] : f.levels
-    return merge(f,(;source=replace(f.source,from=>to),levels=represented_levels,intervals=length(f.levels)-1,
+    return merge(f,(;quads,source=replace(f.source,from=>to),levels=represented_levels,intervals=length(f.levels)-1,
         translation=ntuple(k->k==f.axes[3] ? Float64(height) : 0.,3),
         base=(curves=f.curve_tags,surface=f.surface)))
 end
 
 function source_complex(source,f)
-    require(nnodes(source)==8 && all(isfinite,source.coords),"source must have eight finite nodes")
-    require(length(Set(point(source,i) for i in 1:8))==8,"source coordinates coincide")
+    q=f.quads;nv=2q+2
+    require(nnodes(source)==nv && all(isfinite,source.coords),"source must have two finite nodes per rung")
+    require(length(Set(point(source,i) for i in 1:nv))==nv,"source coordinates coincide")
     cells=Tuple(Tuple(Int.(cell)) for b in blocks(source) for cell in eachcol(b.nodes) if b.msh==3)
-    require(length(cells)==3 && sum(size(b.nodes,2) for b in blocks(source))==3,
-            "source must contain exactly three Quad4")
+    require(length(cells)==q && sum(size(b.nodes,2) for b in blocks(source))==q,
+            "source must contain exactly the declared Quad4")
     require(all(source.coords[f.axes[3],:].==source.coords[f.axes[3],1]),"source is not exactly axis planar")
-    xy=Tuple(Tuple(Q(source.coords[a,i]) for a in f.axes[1:2]) for i in 1:8)
+    xy=Tuple(Tuple(Q(source.coords[a,i]) for a in f.axes[1:2]) for i in 1:nv)
     incidence=Dict{Tuple,Vector{Tuple}}();parents=Dict{Tuple,Vector{Int}}();areas=Q[];used=Set{Int}()
     for (parent,cell) in enumerate(cells)
-        require(allunique(cell) && all(i->1<=i<=8,cell),"foreign or repeated source node")
+        require(allunique(cell) && all(i->1<=i<=nv,cell),"foreign or repeated source node")
         union!(used,cell)
         require(all(sign(orient(xy[cell[i]],xy[cell[mod1(i+1,4)]],xy[cell[mod1(i+2,4)]]))==f.winding for i in 1:4),
                 "actual Quad4 is not strictly convex with CAD winding")
@@ -72,8 +74,8 @@ function source_complex(source,f)
             push!(get!(parents,support,Int[]),parent)
         end
     end
-    require(used==Set(1:8) && length(incidence)==10,"source is not V8/E10/F3")
-    boundary=Set{Tuple}();shared=Tuple[];adjacency=[Int[] for _ in 1:3]
+    require(used==Set(1:nv) && length(incidence)==3q+1,"source is not a V/E/F strip")
+    boundary=Set{Tuple}();shared=Tuple[];adjacency=[Int[] for _ in 1:q]
     for (edge,uses) in incidence
         require(length(uses) in (1,2),"source edge has excess incidence")
         if length(uses)==1;push!(boundary,only(uses))
@@ -83,17 +85,17 @@ function source_complex(source,f)
             push!(adjacency[left],right);push!(adjacency[right],left)
         end
     end
-    require(length(boundary)==8 && length(shared)==2,"wrong source shared/exterior edge count")
-    require(sort(length.(adjacency))==[1,1,2] && all(allunique,adjacency),"source dual is not a three-cell path")
+    require(length(boundary)==nv && length(shared)==q-1,"wrong source shared/exterior edge count")
+    require(sort(length.(adjacency))==[1,1,fill(2,q-2)...] && all(allunique,adjacency),"source dual is not one path")
     border=Set(v for edge in boundary for v in edge)
-    require(border==Set(1:8),"source has a nonboundary node")
+    require(border==Set(1:nv),"source has a nonboundary node")
     next=Dict(a=>b for (a,b) in boundary)
-    require(length(next)==8 && length(Set(values(next)))==8,"source boundary branches")
+    require(length(next)==nv && length(Set(values(next)))==nv,"source boundary branches")
     start=minimum(keys(next));walk=Int[start]
-    for _ in 1:7;push!(walk,next[last(walk)]);end
-    require(allunique(walk) && next[last(walk)]==start,"source boundary is not one eight-node cycle")
-    for i in 1:8,j in i+1:8
-        a,b=walk[i],walk[mod1(i+1,8)];c,d=walk[j],walk[mod1(j+1,8)]
+    for _ in 1:nv-1;push!(walk,next[last(walk)]);end
+    require(allunique(walk) && next[last(walk)]==start,"source boundary is not one cycle")
+    for i in 1:nv,j in i+1:nv
+        a,b=walk[i],walk[mod1(i+1,nv)];c,d=walk[j],walk[mod1(j+1,nv)]
         isempty(intersect((a,b),(c,d))) || continue
         require(!crosses(xy[a],xy[b],xy[c],xy[d]),"actual sampled boundary crosses")
     end
@@ -104,16 +106,20 @@ function source_complex(source,f)
                 "adjacent actual Quads do not have disjoint interiors")
     end
     # A path graph alone does not exclude overlapping nonneighbor cells.
-    for i in 1:3,j in i+1:3
-        require(any(all(f.winding*orient(xy[a],xy[b],xy[v])<=0 for v in other)
+    for i in 1:q,j in i+1:q
+        shared_ids=intersect(cells[i],cells[j])
+        require(any(all(begin
+                side=f.winding*orient(xy[a],xy[b],xy[v])
+                isempty(shared_ids) ? side<0 : side<=0
+            end for v in other)
             for (own,other) in ((cells[i],cells[j]),(cells[j],cells[i]))
             for (a,b) in ((own[k],own[mod1(k+1,4)]) for k in 1:4)),
             "source Quad interiors overlap")
     end
     polygon=abs(sum(xy[a][1]*xy[b][2]-xy[b][1]*xy[a][2] for (a,b) in boundary))/2
     require(sum(areas)==polygon,"source cells do not cover the actual boundary")
-    cad=Tuple(only(i for i in 1:8 if point(source,i)==position(p)) for p in f.corners)
-    neighbors=Dict(i=>Int[] for i in 1:8)
+    cad=Tuple(only(i for i in 1:nv if point(source,i)==position(p)) for p in f.corners)
+    neighbors=Dict(i=>Int[] for i in 1:nv)
     for (a,b) in boundary;push!(neighbors[a],b);push!(neighbors[b],a);end
     chains=Tuple(begin
         first,last=cad[i],cad[mod1(i+1,4)];paths=Tuple[]
@@ -121,26 +127,26 @@ function source_complex(source,f)
             path=Int[first,neighbor]
             while path[end]!=last && !(path[end] in cad)
                 push!(path,only(v for v in neighbors[path[end]] if v!=path[end-1]))
-                length(path)<=8 || error("source boundary walk did not terminate")
+                length(path)<=nv || error("source boundary walk did not terminate")
             end
             path[end]==last && push!(paths,Tuple(path))
         end
         require(length(paths)==1,"CAD corner pair lacks one actual boundary chain")
         only(paths)
     end for i in 1:4)
-    require(sort(length.(collect(chains)))==[2,2,4,4],"native chain widths differ")
-    require(all(length(chains[i])==(i in f.long_pair ? 4 : 2) for i in 1:4),"long-chain CAD identity differs")
+    require(sort(length.(collect(chains)))==[2,2,q+1,q+1],"native chain widths differ")
+    require(all(length(chains[i])==(i in f.long_pair ? q+1 : 2) for i in 1:4),"long-chain CAD identity differs")
     return (;cells,boundary,shared=Tuple(sort(shared)),boundary_cycle=Tuple(walk),chains,
             xy,areas,area=polygon,adjacency=Tuple(Tuple(row) for row in adjacency),incidence)
 end
 
 function certify(mesh,f,source;oracle=false,native_top=!oracle,check_separation=true)
-    src=source_complex(source,f);n=length(f.levels)-1
-    expected_nodes=8(n+1)+(f.laterals ? 3 : 0)
+    src=source_complex(source,f);q=f.quads;nv=2q+2;n=length(f.levels)-1
+    expected_nodes=nv*(n+1)+(f.laterals ? q : 0)
     require(nnodes(mesh)==expected_nodes && all(isfinite,mesh.coords),"wrong primary/centroid node count")
     intended=[source.coords[f.axes[3],1]+Float64(t)*f.height for t in f.levels]
     planes=if oracle
-        columns=Set(Tuple(source.coords[a,v] for a in f.axes[1:2]) for v in 1:8)
+        columns=Set(Tuple(source.coords[a,v] for a in f.axes[1:2]) for v in 1:nv)
         sort!(unique(mesh.coords[f.axes[3],v] for v in 1:nnodes(mesh) if
             Tuple(mesh.coords[a,v] for a in f.axes[1:2]) in columns);rev=f.height<0)
     else
@@ -151,9 +157,9 @@ function certify(mesh,f,source;oracle=false,native_top=!oracle,check_separation=
     lookup=Dict(point(mesh,v)=>v for v in 1:nnodes(mesh))
     require(length(lookup)==nnodes(mesh),"actual output contains coincident node coordinates")
     grid=[lookup[ntuple(k->k==f.axes[3] ? planes[row] : source.coords[k,col],3)]
-        for row in 1:n+1,col in 1:8]
+        for row in 1:n+1,col in 1:nv]
     primary=Set(vec(grid));centers=sort!(collect(setdiff(Set(1:nnodes(mesh)),primary)))
-    require(length(primary)==8(n+1) && length(centers)==(f.laterals ? 3 : 0),"column bijection differs")
+    require(length(primary)==nv*(n+1) && length(centers)==(f.laterals ? q : 0),"column bijection differs")
     center_parent=Dict{Int,Int}()
     for center in centers
         p=exact(point(mesh,center));xy=Tuple(p[a] for a in f.axes[1:2])
@@ -163,8 +169,8 @@ function certify(mesh,f,source;oracle=false,native_top=!oracle,check_separation=
         require(length(parents)==1,"actual terminal centroid lacks one strict macro owner")
         center_parent[center]=only(parents)
     end
-    require(Set(values(center_parent))==Set(f.laterals ? (1,2,3) : ()) ,"terminal centroids do not occupy distinct macros")
-    location=Dict(grid[row,col]=>(row,col) for row in 1:n+1,col in 1:8)
+    require(Set(values(center_parent))==Set(f.laterals ? (1:q) : ()) ,"terminal centroids do not occupy distinct macros")
+    location=Dict(grid[row,col]=>(row,col) for row in 1:n+1,col in 1:nv)
     domains=Dict{Tuple,Vector{NamedTuple}}();faces=Dict{Tuple,Vector{Tuple}}();edges=Set{Tuple}()
     used=Set{Int}();families=Dict{Int,Int}();total=zero(Q)
     for block in blocks(mesh),cell in eachcol(block.nodes)
@@ -176,7 +182,7 @@ function certify(mesh,f,source;oracle=false,native_top=!oracle,check_separation=
         layer=isempty(body) ? minimum(levels) : n
         require(isempty(body) ? maximum(levels)==layer+1 :
             all(row->row in (n,n+1),levels),"cell crosses nonadjacent planes")
-        parents=[i for i in 1:3 if Set(column_ids)⊆Set(src.cells[i]) && all(center_parent[v]==i for v in body)]
+        parents=[i for i in 1:q if Set(column_ids)⊆Set(src.cells[i]) && all(center_parent[v]==i for v in body)]
         require(length(parents)==1,"actual cell has ambiguous or foreign macro membership")
         parent=only(parents)
         require(isempty(body) || (layer==n && length(body)==1),"body centroid escaped its terminal macro")
@@ -192,11 +198,11 @@ function certify(mesh,f,source;oracle=false,native_top=!oracle,check_separation=
     end
     require(used==Set(1:nnodes(mesh)),"unused actual primary/centroid node")
     if f.laterals
-        expected=Dict(4=>6,7=>15);n>1 && (expected[5]=3(n-1))
+        expected=Dict(4=>2q,7=>5q);n>1 && (expected[5]=q*(n-1))
         require(families==expected,"wrong recombined terminal-fan families")
     end
     separated_pairs=0
-    for parent in 1:3,layer in 1:n
+    for parent in 1:q,layer in 1:n
         cells=domains[(parent,layer)]
         require(sum(c.volume for c in cells)==src.areas[parent]*abs(Q(planes[layer+1])-Q(planes[layer])),"actual reference maps do not exactly partition the macro")
         vertices=Tuple(grid[row,col] for row in (layer,layer+1) for col in src.cells[parent])
@@ -221,7 +227,7 @@ function certify(mesh,f,source;oracle=false,native_top=!oracle,check_separation=
         else;boundary[face]=only(uses)
         end
     end
-    require(length(boundary)==(f.laterals ? 8n+9 : 16n+9),"wrong exterior typed face count")
+    require(length(boundary)==(f.laterals ? nv*n+3q : 2nv*n+3q),"wrong exterior typed face count")
     ncell=sum(values(families));require(length(used)-length(edges)+length(faces)-ncell==1,"actual complex is not a ball")
     remaining=Set(keys(boundary))
     function subfaces(nodes)
@@ -250,6 +256,5 @@ function certify(mesh,f,source;oracle=false,native_top=!oracle,check_separation=
     require(total==src.area*abs(Q(last(planes))-Q(first(planes))),"represented swept volume differs")
     return (;source=src,grid,heights=planes,centers,boundary,internal,total,ncell,families,domains,separated_pairs)
 end
-
 
 end

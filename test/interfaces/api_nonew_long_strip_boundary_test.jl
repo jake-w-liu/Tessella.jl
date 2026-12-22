@@ -1,16 +1,15 @@
-if !isdefined(@__MODULE__,:QuadTriNoNewFourQuadStripCertificates)
-    include("../geometry/quadtri_nonew_four_quad_strip_certificates.jl")
+if !isdefined(@__MODULE__,:QuadTriNoNewLongStripCertificates)
+    include("../geometry/quadtri_nonew_long_strip_certificates.jl")
 end
 
-module NoNewFourQuadStripBoundaryTests
+module NoNewLongStripBoundaryTests
 using Test,Tessella
-using ..QuadTriNoNewFourQuadStripCertificates
+using ..QuadTriNoNewLongStripCertificates
 const API=Tessella.API
-const Cert=QuadTriNoNewFourQuadStripCertificates
+const Cert=QuadTriNoNewLongStripCertificates
 
-function run_tests()
-@testset "Four-Quad strip public construction and P2 ownership" begin
-    f=Cert.fixture("golden";laterals=false,layers=:one,pins=(1,2,3,4))
+@testset "$quads-Quad strip public construction and P2 ownership" for quads in (3,4)
+    f=Cert.fixture("golden";quads,laterals=false,layers=:one,pins=(1,2,3,4))
     for coherence in (0,1)
         API.initialize()
         try
@@ -25,7 +24,7 @@ function run_tests()
                     API.mesh.generate(3)
                     types,labels,connectivity=API.mesh.get_elements(3,volume)
                     @test all(msh->msh in (4,5,6,7),types)
-                    @test length(unique(vcat(connectivity...)))==20
+                    @test length(unique(vcat(connectivity...)))==4quads+4
                     @test Tessella.Elements.validate(Cert.public_volume(API,volume)).ok
                     volumes=API.mesh.get_element_qualities(vcat(labels...),"volume")
                     @test all(>(0),volumes)
@@ -59,7 +58,4 @@ function run_tests()
         end
     end
 end
-end
-
-get(ENV,"TESSELLA_FOUR_STRIP_DEFINE_ONLY","")=="1" || run_tests()
 end

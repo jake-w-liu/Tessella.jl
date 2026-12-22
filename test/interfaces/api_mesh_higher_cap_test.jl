@@ -286,8 +286,7 @@ end
         ("two_tri",:QuadTriNoNewTwoTriCertificates),
         ("quad_patch",:QuadTriNoNewQuadPatchCertificates),
         ("quad_strip",:QuadTriNoNewQuadStripCertificates),
-        ("three_quad_strip",:QuadTriNoNewThreeQuadStripCertificates),
-        ("four_quad_strip",:QuadTriNoNewFourQuadStripCertificates),
+        ("long_strip",:QuadTriNoNewLongStripCertificates),
         ("rect_grid",:QuadTriNoNewRectGridCertificates),
         ("b4_rec_strip",:QuadTriNoNewB4RecStripCertificates),
         ("b4_free_strip",:QuadTriNoNewB4FreeStripCertificates))
@@ -331,7 +330,7 @@ end
                     certificate_source=name=="two_tri" ? Tessella.MeshTypes.Mesh(
                         source_mesh.coords;tris=only(source_mesh.blocks).nodes,
                         tri_tag=only(source_mesh.blocks).tags) : source_mesh
-                    certificate=name in ("quad_strip","three_quad_strip","four_quad_strip",
+                    certificate=name in ("quad_strip","long_strip",
                         "rect_grid","b4_rec_strip","b4_free_strip") ?
                         certificate_module.certify(volume,fixture,certificate_source;native_top=false) :
                         certificate_module.certify(volume,fixture,certificate_source)
