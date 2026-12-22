@@ -10129,10 +10129,13 @@ function _transfinite_surface_sides(m::GeoModel,t::Int,
         junctions=collect(Int,spec.corners)
     end
     kind=_surface_type(m,t)
-    tensor_surface=_model_nurbs_surface(get(m.surface_geometry,t,nothing))
-    (nside!=4 || kind in (:plane,:ruled) || tensor_surface) || throw(ArgumentError(
+    occ_curved=_model_transfinite_occ_record(m,t)!==nothing
+    (nside!=4 || kind in (:plane,:ruled) || occ_curved) || throw(ArgumentError(
         "$caller: transfinite Surface[$t] requires a planar or ruled " *
         "surface-filling kind"))
+    nside==3 && occ_curved && throw(ArgumentError(
+        "$caller: a three-sided transfinite grid on the curved OpenCASCADE " *
+        "Surface[$t] is not yet supported"))
     # A three-sided `Surface` (Gmsh `MSH_SURF_TRIC` — geomType RuledSurface)
     # interpolates its interior in real space (`TRAN_TRI` on the boundary
     # nodes) and projects the result back through `XYZtoUV -> point(Up,Vp)`
@@ -10167,7 +10170,7 @@ function _transfinite_surface_sides(m::GeoModel,t::Int,
     # warped transfinite patch (3-D Coons interpolation). Surfaces carrying
     # auxiliary filling geometry — `Surface … In Sphere` — keep their own
     # parameterization and cannot use the Coons analogue.
-    allow_warped=tensor_surface || (nside==4 && kind==:ruled && sphere_center===nothing &&
+    allow_warped=occ_curved || (nside==4 && kind==:ruled && sphere_center===nothing &&
                  !haskey(m.surface_geometry,t))
     project_plane=nothing
     if !allow_warped && sphere_center===nothing && !ruled_tri
@@ -10432,11 +10435,6 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
                                     _mesh_node_high_water=nothing,
                                     _return_surface_production=false,
                                     _geometry_points=nothing)
-    if _model_nurbs_surface(get(m.surface_geometry,t,nothing))
-        return _model_nurbs_transfinite_surface_mesh(m,t,param_sizes,caller;
-            size_field,_mesh_input,_mesh_node_high_water,_return_surface_production,
-            _geometry_points)
-    end
     spec,signed_curves,curve_points,nside,allow_warped,junctions,project_plane,
         sphere_center,ruled_tri,composite=_transfinite_surface_sides(m,t,caller;_mesh_input,
             _geometry_points=_return_surface_production ? nothing : _geometry_points)
@@ -10501,7 +10499,7 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
             (mesh=_reversed_surface_mesh(mesh,caller,t))
         # Compact triangles have already been smoothed in lattice order;
         # upstream smooths no collapsed grid.
-        mesh=_consume_surface_attributes(m,t,mesh,caller)
+        mesh=_consume_surface_attributes(m,t,_model_orientation_canonical_occ(m,t,mesh,caller),caller)
         return _return_surface_production && _mesh_input!==nothing ?
             _model_transfinite_surface_production(m,t,kernel,mesh,_mesh_input,
                 _mesh_node_high_water,param_sizes,caller;size_field,_geometry_points,
@@ -10515,7 +10513,7 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
             m,signed_curves,curve_points,t,caller)
     end
     interpolate=_model_transfinite_ruled_grid(m,t,signed_curves,junctions,curve_points,_mesh_input,caller;
-        curved=sphere_center!==nothing)
+        curved=sphere_center!==nothing,composite)
     interpolate===nothing && sphere_center!==nothing &&
         (interpolate=_transfinite_quad_sphere_eval(m,t,signed_curves,junctions,sphere_center,caller))
     bottom,right,top,left=curve_points
@@ -10543,7 +10541,7 @@ function _transfinite_surface_mesh(m::GeoModel,t::Int,
         Mesh(kernel.coords;tris=kernel.tris)
     (composite===nothing ? _transfinite_quad_frame_reversed(m,signed_curves,junctions,caller,t) : composite.reversed) &&
         (mesh=_reversed_surface_mesh(mesh,caller,t))
-    mesh=_consume_surface_attributes(m,t,mesh,caller)
+    mesh=_consume_surface_attributes(m,t,_model_orientation_canonical_occ(m,t,mesh,caller),caller)
     L=length(bottom)-1;H=length(right)-1
     birth_rows=Int32[i+1+j*(L+1) for i in 0:L for j in 0:H]
     producer_parameters=_model_transfinite_ruled_parameters(interpolate,mesh,L,H,caller)
@@ -10783,9 +10781,10 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
     # outside a volume, so a standalone curved face must not fall through to
     # the planar gate. As in meshGFace, ordinary Delaunay and Frontal
     # producers smooth in UV with Mesh.Smoothing before the final CAD lift.
-    # The per-face Smoother attribute belongs to transfinite construction.
-    if !haskey(m.meshing.transfinite_surfaces,t) &&
-            _model_occ_curved_surface(m,t)
+    # The per-face Smoother attribute belongs to transfinite construction. A
+    # `Transfinite Surface` whose sides do not match is meshed here as well.
+    if _model_occ_curved_surface(m,t) && !(haskey(m.meshing.transfinite_surfaces,t) &&
+            _model_transfinite_source_admitted(m,t,_mesh_input,caller))
         embeds=get(m.embeds,(2,t),NTuple{2,Int}[])
         recombine=_model_surface_recombined(m,t)
         fullquad=recombine && m.meshing.recombine_algo in (2,3)

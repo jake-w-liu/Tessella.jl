@@ -6,7 +6,15 @@ struct _ModelSurfaceGeometryProduction{P,G}
     geometry::G
 end
 
+# Nor does it mesh a face with a collapsed side (the pole of a sphere, the tip
+# of a cone) whose corners it has to find itself: it counts the collapsed side.
 function _model_transfinite_source_admitted(m,t,input,caller)
+    isempty(m.meshing.transfinite_surfaces[t].corners) && any(m.surfaces[t]) do loop
+        any(m.loops[loop]) do signed
+            curve=get(m.curve_geometry,abs(signed),nothing)
+            curve!==nothing && hasproperty(curve,:occ) && curve.occ===:degenerate
+        end
+    end && return false
     input===nothing && return _model_transfinite_declared_counts_match(m,t,caller)
     loops=m.surfaces[t]
     length(loops)==1 || return true # The regular TF dispatcher owns this diagnostic.
