@@ -1252,10 +1252,14 @@ end
 function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
     shape=kernel.shapes[id]; rec=shape.geometry.geometry
     (hasproperty(rec,:patch) && hasproperty(rec,:pcurves)) || return nothing
-    (_brep_uperiod(rec)>0.0 || _brep_vperiod(rec)>0.0) && return nothing
     surface=rec.patch.surface
     ku=surface.knots_u; pu=surface.degree_u
     ulo=ku[pu+1]; uhi=ku[end-pu]
+    kv=surface.knots_v; pv=surface.degree_v
+    vlo=kv[pv+1]; vhi=kv[end-pv]
+    # A closed patch does as well while the wires stay inside its domain.
+    closed=_brep_uperiod(rec)>0.0 || _brep_vperiod(rec)>0.0
+    inside(range,lo,hi)=range[1]>=lo-1e-9*(hi-lo) && range[2]<=hi+1e-9*(hi-lo)
     ubreaks=unique!(Float64[k for k in ku if ulo<=k<=uhi])
     nodes,weights=_occ_natural_gauss_rule(_OCC_GREEN_INNER)
     function inner(u,v)
@@ -1296,14 +1300,13 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
         end
         return acc
     end
-    function adapt(eg,pc,a,b,whole,depth)
+    function adapt(eg,pc,a,b,whole,tol,depth)
         m=(a+b)/2
         left=panel(eg,pc,a,m); right=panel(eg,pc,m,b)
         both=left.+right
-        scale=max(abs(both[1]),1e-300)
-        (depth>=10 || abs(both[1]-whole[1])<=1e-14*max(scale,1.0)) &&
-            return both
-        return adapt(eg,pc,a,m,left,depth+1).+adapt(eg,pc,m,b,right,depth+1)
+        (depth>=10 || abs(both[1]-whole[1])<=tol) && return both
+        return adapt(eg,pc,a,m,left,tol,depth+1).+
+            adapt(eg,pc,m,b,right,tol,depth+1)
     end
     # The straight uv segment from one use's end to the next use's start.
     # Each edge is taken back onto the patch from its own 3-D curve, and two
@@ -1321,7 +1324,9 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
         return acc
     end
     total=zeros(8)
-    uvscale=max(1.0,abs(ulo),abs(uhi))
+    panels=NamedTuple[]
+    apart(a,b)=abs(a-b)>1e-9*(vhi-vlo)
+    jumps(p,q)=closed && (abs(p[1]-q[1])>(uhi-ulo)/2 || abs(p[2]-q[2])>(vhi-vlo)/2)
     for wire_id in shape.children
         first_uv=(NaN,NaN);last_uv=(NaN,NaN)
         for (eid,rev) in kernel.shapes[wire_id].geometry.uses
@@ -1333,22 +1338,32 @@ function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
             pc===nothing && return nothing
             eg=kernel.shapes[eid].geometry.geometry
             t0,t1=rev ? (eg.t1,eg.t0) : (eg.t0,eg.t1)
+            closed && !(inside(_brep_pc_urange(pc,t0,t1),ulo,uhi) &&
+                inside(_brep_pc_vrange(pc,t0,t1),vlo,vhi)) && return nothing
             cuts=_model_occ_pcurve_measure_panels(pc,t0,t1,eg,(false,false))
             for c in 1:length(cuts)-1
                 a,b=cuts[c],cuts[c+1]
-                total.+=adapt(eg,pc,a,b,panel(eg,pc,a,b),0)
+                push!(panels,(;eg,pc,a,b,whole=panel(eg,pc,a,b)))
             end
             ua,va,_=boundary_uv(eg,pc,t0)
             ub,vb,_=boundary_uv(eg,pc,t1)
             if isnan(first_uv[1])
                 first_uv=(ua,va)
-            elseif abs(va-last_uv[2])>1e-9*uvscale
+            elseif jumps(last_uv,(ua,va))
+                return nothing
+            elseif apart(va,last_uv[2])
                 total.+=gap(last_uv,(ua,va))
             end
             last_uv=(ub,vb)
         end
-        isnan(first_uv[1]) || abs(first_uv[2]-last_uv[2])<=1e-9*uvscale ||
+        jumps(last_uv,first_uv) && return nothing
+        !isnan(first_uv[1]) && apart(first_uv[2],last_uv[2]) &&
             (total.+=gap(last_uv,first_uv))
+    end
+    # what the panels add up to without sign is the scale of their rounding
+    tol=1e-14*sum(p->abs(p.whole[1]),panels;init=0.0)
+    for p in panels
+        total.+=adapt(p.eg,p.pc,p.a,p.b,p.whole,tol,0)
     end
     s=total[1]>=0.0 ? 1.0 : -1.0
     total.*=s
