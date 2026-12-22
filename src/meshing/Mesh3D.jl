@@ -28,7 +28,7 @@ using ..Elements: MixedMesh, ElementBlock,
                   _VOLUME_CELL_EDGES, _VOLUME_CELL_FACES
 using ..Mesh2D: constrained_delaunay, to_mesh
 using ..ExactMesh3D: delaunay3d_exact
-using ..SizeField: AbstractSizeField, ConstantSize, metric_edge_length,
+using ..SizeField: AbstractSizeField, opaque_field, ConstantSize, metric_edge_length,
                    directional_size, DistanceField, field_value
 using ..PipelineSupport: PIPELINE_DEFAULT_MAX_NODES, PIPELINE_DEFAULT_MAX_TETS
 
@@ -1376,7 +1376,9 @@ function refine_to_size(m::Mesh,field::AbstractSizeField;entity=nothing,
                         max_segments=_DEFAULT_REFINE_MAX_SEGMENTS,
                         max_triangles=_DEFAULT_REFINE_MAX_TRIANGLES,
                         best_effort::Bool=false)
-    return _refine_to_size(m,field;target_description=string(nameof(typeof(field))),
+    # One specialization for constant sizes and one for all other fields.
+    kernel_field=field isa ConstantSize ? field : opaque_field(field)
+    return _refine_to_size(m,kernel_field;target_description=string(nameof(typeof(field))),
                            entity=entity,entity_resolver=entity_resolver,
                            vertex_entities=vertex_entities,max_nodes,max_tets,
                            max_work_tets,max_segments,max_triangles,best_effort)

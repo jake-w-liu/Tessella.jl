@@ -244,7 +244,10 @@ rather than throwing; `strict=true` propagates the `refine_to_size` diagnostic.
 `collapse_quality_floor` bounds how much a collapse may degrade the local worst
 quality (`sliverLimit`-style).
 """
-function adapt_mesh(m::Mesh,field::AbstractSizeField;
+adapt_mesh(m::Mesh,field::AbstractSizeField;kwargs...)=
+    _adapt_mesh(m,opaque_field(field);kwargs...)
+
+function _adapt_mesh(m::Mesh,field::AbstractSizeField;
         entity_resolver=nothing,vertex_entities=nothing,
         niter::Integer=10,collapse_ratio::Real=0.4,
         quality_threshold::Real=0.3,collapse_quality_floor::Real=0.2,

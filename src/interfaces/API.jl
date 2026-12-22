@@ -12139,12 +12139,13 @@ function _session_size_field_locked(m::GeoModel;raw::Bool=false,root::Int=BACKGR
     entities=(d,name)->_field_entity_mesh(m,d,name)
     # Restrict/Constant IncludeBoundary/IncludeEmbedded need the CAD links.
     entity_boundaries,entity_embedded=Model._model_field_entity_topology(m)
-    return raw ? _build_geo_field(params,entities,root;
+    field=raw ? _build_geo_field(params,entities,root;
         model_bbox=bbox,context_fields=context_fields,
         entity_boundaries,entity_embedded) :
         build_geo_size_field(params,entities;
             model_bbox=bbox,context_fields=context_fields,
             entity_boundaries,entity_embedded)
+    return SizeField.opaque_field(field)
 end
 
 function _session_mesh1d_options(m::GeoModel,caller::AbstractString)

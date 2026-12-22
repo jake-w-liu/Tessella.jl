@@ -129,7 +129,7 @@ using ..IO: _geo_string_index_offender, _GEO_STRING_FUNCTIONS,
 using ..IO: GeoFieldSpec, GeoParams, _GEO_FIELD_KINDS,
             _geo_expression_field_tags
 using ..SizeField: _build_geo_field, AbstractField, AbstractSizeField,
-                   BoundedSize, ConstantSize
+                   BoundedSize, ConstantSize, opaque_field
 import ..SizeField: field_value
 using ..Model: _ModelMesh1DOptions, _model_mesh_lc, _model_mesh_bbox,
                _model_mesh_dim01!, _model_mesh_dim01_grade!,
@@ -11022,7 +11022,7 @@ function _geo_mesh_background_field(m::GeoModel,
     # background field while it regenerates the mesh (upstream resets the
     # field manager first). The override is scoped to that generation.
     override=_GEO_ADAPT_BACKGROUND[]
-    override===nothing || return override
+    override===nothing || return opaque_field(override)
     tag=context.background_field
     tag<=0 && return nothing
     fields=context.fields
@@ -11044,12 +11044,12 @@ function _geo_mesh_background_field(m::GeoModel,
         nothing
     end
     entity_boundaries,entity_embedded=Model._model_field_entity_topology(m)
-    return _build_geo_field(
+    return opaque_field(_build_geo_field(
         params,(d,name)->_model_field_entity_mesh(m,d,name,caller),tag;
         model_bbox=bbox,geometry_tolerance=geometry_tolerance,
         entity_boundaries,entity_embedded,
         context_fields=(spec,config,entities,params)->
-            _geo_mesh_context_fields(m,context,spec,config,entities,params))
+            _geo_mesh_context_fields(m,context,spec,config,entities,params)))
 end
 
 # Mesh-time `_ModelMesh1DOptions` — upstream reads global `CTX` state inside

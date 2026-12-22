@@ -2476,4 +2476,6 @@ end
     return size_at(field,q[1],q[2],q[3])
 end
 
+include("OpaqueField.jl")
+
 end # module SizeField
