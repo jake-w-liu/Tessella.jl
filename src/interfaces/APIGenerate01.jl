@@ -2307,7 +2307,7 @@ function _dim01_finish!(assembly,m,entities,discarded,high_order,renumber,p2_pas
     if record_view
         return (model=m,mesh=mesh,class=class,authority=Set(entities),
             node_tag_map=node_tag_map,element_tag_map=element_tag_map,
-            visibility_tag_map=visibility_tag_map,
+            visibility_tag_map=visibility_tag_map,renumbered=renumber,
             max_node_tag=assembly.node_max,max_element_tag=assembly.cell_max,
             node_counter_wrapped=assembly.node_counter_wrapped,
             element_counter_wrapped=assembly.cell_counter_wrapped)
@@ -2407,7 +2407,7 @@ function _dim01_finish!(assembly,m,entities,discarded,high_order,renumber,p2_pas
     # reconciled with: a commit of this very mesh need not derive them again.
     return (model=m,mesh=mesh,class=class,authority=Set(entities),
         node_tag_map=node_tag_map,element_tag_map=element_tag_map,
-        visibility_tag_map=visibility_tag_map,
+        visibility_tag_map=visibility_tag_map,renumbered=renumber,
         max_node_tag=assembly.node_max,max_element_tag=assembly.cell_max,
             node_counter_wrapped=assembly.node_counter_wrapped,
             element_counter_wrapped=assembly.cell_counter_wrapped,
