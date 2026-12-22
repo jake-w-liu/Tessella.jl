@@ -364,15 +364,16 @@ const _MODEL_OCC_TXN_TABLES=(:volumes,:cylinders,:spheres,:cones,:box_extents,
     :booleans,:boolean_operands,:boolean_components,:curves,:curve_types,
     :curve_geometry,:curve_params,:surfaces,:surface_types,:surface_geometry)
 
+_model_occ_kernel_copy(kernel)=_ModelNativeOCCKernel(copy(kernel.bindings),
+    copy(kernel.shape_tags),copy(kernel.shapes),
+    map(e->_ModelOCCEntityMap(copy(e.heads),copy(e.links)),kernel.entity_maps),
+    copy(kernel.maxima),kernel.next_shape,copy(kernel.removed),
+    kernel.changed,copy(kernel.shell_loops),copy(kernel.mirrored_points),
+    copy(kernel.former_tags),copy(kernel.explorer),copy(kernel.face_loops))
+
 function _model_occ_transaction(f,m::GeoModel)
     kernel=m.occ_kernel
-    saved=_ModelNativeOCCKernel(copy(kernel.bindings),copy(kernel.shape_tags),
-        copy(kernel.shapes),
-        map(e->_ModelOCCEntityMap(copy(e.heads),copy(e.links)),
-            kernel.entity_maps),
-        copy(kernel.maxima),kernel.next_shape,copy(kernel.removed),
-        kernel.changed,copy(kernel.shell_loops),copy(kernel.mirrored_points),
-        copy(kernel.former_tags),copy(kernel.explorer),copy(kernel.face_loops))
+    saved=_model_occ_kernel_copy(kernel)
     tables=map(name->copy(getfield(m,name)),_MODEL_OCC_TXN_TABLES)
     try
         return f()

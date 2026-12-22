@@ -1,5 +1,6 @@
 module GeoOCCMassAfterBooleanChecks
 using Test,Tessella
+box(occ, s, o) = occ.addBox(o, o, o, s, s, s, 1)
 
 # `Mass Volume{…}` after a `.geo` Boolean threw
 # `MethodError: no method matching haskey(::Nothing, ::Symbol)`
@@ -22,6 +23,36 @@ using Test,Tessella
     @test isempty(ex.errors)
     @test ex.values["v"]≈7.0 rtol=1e-12
     @test ex.lists["c"]≈fill((8-1.5)/7,3) rtol=1e-12
+end
+
+# The same body s times as large and o away from the origin along every axis is
+# cut alike. Entity counts and volumes are those of Gmsh 4.15.2, which gives them
+# at 1 and 2^30 too, but its 1e-7 tolerance is a tenth of a body of size 2^-20.
+# At 2^30 the drilled box asked for 16 GB: one quadrature panel per π/2 of length
+# along the cylinder's seam.
+@testset "$name, size 2^$e, at $k sizes" for (name, build, counts, volumes) in (
+        ("drilled box", (occ, s, o) -> (box(occ, s, o); occ.addCylinder(o + s / 2, o + s / 2, o - s, 0, 0, 3s, 0.3s, 2);
+            occ.cut([(3, 1)], [(3, 2)])), [10, 15, 7, 1], [1 - 0.09pi]),
+        ("two boxes", (occ, s, o) -> (box(occ, s, o); occ.addBox(o + s / 2, o + s / 2, o + s / 2, s, s, s, 2);
+            occ.fuse([(3, 1)], [(3, 2)])), [20, 30, 12, 1], [1.875]),
+        ("box and ball", (occ, s, o) -> (box(occ, s, o); occ.addSphere(o + s, o + s, o + s, s / 2, 2);
+            occ.fragment([(3, 1)], [(3, 2)])), [12, 23, 11, 3], [1 - pi / 48, pi / 48, 7pi / 48]),
+        # A dilation leaves its factor in the axes of planes and lines.
+        ("dilated box, drilled", (occ, s, o) -> (occ.addBox(o, o, o, s / 2, s / 2, s / 2, 1); occ.dilate([(3, 1)], o, o, o, 2, 2, 2);
+            occ.addCylinder(o + s / 2, o + s / 2, o - s, 0, 0, 3s, 0.3s, 2);
+            occ.cut([(3, 1)], [(3, 2)])), [10, 15, 7, 1], [1 - 0.09pi])),
+        (e, k) in ((0, 0), (30, 0), (-20, 0), (30, 1000), (0, 1000))
+    g = Tessella.gmsh
+    g.initialize(); g.clear()
+    g.option.setNumber("General.Terminal", 0)
+    s = 2.0^e
+    build(g.model.occ, s, k * s)
+    g.model.occ.synchronize()
+    @test [length(g.model.getEntities(d)) for d in 0:3] == counts
+    @test sort([g.model.occ.getMass(t...) / s^3 for t in g.model.getEntities(3)]) ≈ sort(volumes)
+    # curves far away too: the quadrature stops at the rounding of their points
+    @test all(t -> 0 < g.model.occ.getMass(t...) / s < 5, g.model.getEntities(1))
+    g.finalize()
 end
 
 # Gmsh's own 1e-7 around a body of size 2^-20 makes its default element size a

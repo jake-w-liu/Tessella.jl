@@ -91,18 +91,18 @@ tee_volume(R, r) = 6r * π * R^2 + 3r * π * r^2 - common(R, r) / 2
     @test collect(occ.get_center_of_mass(3, 1)) ≈ [o, o, c] atol = max(1e-9r, 16eps(Float64(o)))
 end
 @testset "a tee of radii $R and $r at $o" for (R, r, o, tol) in ((3e-4 * 1.5, 3e-4, 0, 1e-8), (3e-6 * 1.01, 3e-6, 0, 1e-8),
-        (3e-6 * 1.001, 3e-6, 100, 1e-7), (3e-6 * 1.01, 3e-6, 100, 1e-7), (3e-6 * 1.1, 3e-6, 100, 1e-7), (3e-6 * 1.5, 3e-6, 100, 1e-7),
+        (3e-6 * (1 + 1e-7), 3e-6, 0, 1e-8), (3e-6 * (1 + 1e-7), 3e-6, 100, 5e-7), (3e-6 * 1.001, 3e-6, 100, 1e-7), (3e-6 * 1.01, 3e-6, 100, 1e-7), (3e-6 * 1.1, 3e-6, 100, 1e-7), (3e-6 * 1.5, 3e-6, 100, 1e-7),
         (3e-3 * (1 + 1e-12), 3e-3, 0, 1e-9), (3e-3 * (1 + 1e-7), 3e-3, 0, 1e-8), (3e-3 * (1 + 1e-7), 3e-3, 100, 1e-8),
         (3e-3 * (1 + 1e-4), 3e-3, 0, 1e-8), (3e-3 * (1 + 1e-4), 3e-3, 100, 1e-8))
     out, _ = tee(R, r, o)
     @test length(out) == 1 && closed(out[1])
     @test masses(out) ≈ [tee_volume(R, r)] rtol = tol
 end
-@testset "nearly touching sections are refused" for (R, r, o) in ((3e-3 * (1 + 1e-8), 3e-3, 0), (3e-6 * (1 + 1e-7), 3e-6, 0), (3e-6 * (1 + 1e-7), 3e-6, 100))
+@testset "nearly touching sections are refused" for (R, r, o) in ((3e-3 * (1 + 1e-8), 3e-3, 0), (3e-6 * (1 + 1e-8), 3e-6, 0), (3e-6 * (1 + 1e-8), 3e-6, 1))
     fresh()
     body, branch = cylinder(o, o - 3r, o, 0, 6r, 0, R), cylinder(o, o, o, 0, 0, 3r, r)
     before = deepcopy(A._with_model(m -> m.occ_kernel))
-    @test_throws "nearly touch" occ.fuse([body], [branch])
+    @test_throws ["radii $R and $r cross", "nearly touch"] occ.fuse([body], [branch])
     @test A._with_model(m -> m.occ_kernel) == before
 end
 

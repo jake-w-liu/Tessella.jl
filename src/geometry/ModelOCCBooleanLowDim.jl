@@ -29,7 +29,6 @@
 # dimension-2/3 fragment binds its result before the curves go in, so its
 # fresh tags can differ from Gmsh's single pass (the entities are the same).
 
-const _LD_TOL=1e-7          # Precision::Confusion
 # `pub.desired` key that makes wires number an edge's vertices from the
 # start of its use (republished kernel faces)
 const _LD_USE_ORDER=(-9,0)
@@ -267,7 +266,7 @@ function _ld_face_hit(sm::GeoModel,f::Int,q::NTuple{3,Float64},lc::Float64,
         return _brep_uv_in_face(edges,face,uv,_BREP_TOL) ? :in : :off
     end
     g.occ===:plane && return _ld_plane_inside(sm,f,q) ? :in : :off
-    st=_occ_face_state(sm,f,g,(u,v),_OCC_CONFUSION)
+    st=_occ_face_state(sm,f,g,(u,v),_occ_confusion())
     return st===:in ? :in : st===:on ? :on : :off
 end
 
@@ -849,7 +848,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
                                   rebuilt::Set{Tuple{Int,Int}},
                                   caller::String)
     kernel=m.occ_kernel
-    tol=_LD_TOL
+    tol=_occ_confusion()
     # host volumes, then the faces that bound or lie in none of them
     hv=Int[];hf=Int[]
     for (d,t) in hosts

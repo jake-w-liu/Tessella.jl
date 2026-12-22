@@ -32,7 +32,7 @@ function _brep_tube_chain(solids,cylinders,balls)
         push!(centres,f.sg.center)
     end
     adjacency=[Tuple{Int,Int}[] for _ in balls]
-    tol=128eps(max(r,maximum(_b3norm,centres)))
+    tol=128*_brep_position_eps(max(r,maximum(_b3norm,centres)))
     isfinite(tol) && tol<r*1e-6 || return nothing
     for i in cylinders
         s=solids[i]
