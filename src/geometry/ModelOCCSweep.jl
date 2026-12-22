@@ -686,9 +686,10 @@ function _model_occ_sweep_transport!(m::GeoModel,kernel,
         cid==0 && continue
         attach(1,sw.tags[cid],(0,tag_of(vid)))
     end
-    # Translated top-edge copies take the copyMesh link on the source edge.
+    # Translated top-edge copies take the copyMesh link on the source edge; an
+    # edge on the axis of a revolution is its own copy.
     for (eid,teid) in sw.emap
-        attach(1,sw.tags[teid],(1,tag_of(eid)))
+        teid==eid || attach(1,sw.tags[teid],(1,tag_of(eid)))
     end
     # Swept surfaces take the EXTRUDED_ENTITY link on their generatrix
     # edge — `smap` keys the face id to its generatrix edge id.
@@ -2210,20 +2211,6 @@ function _model_occ_revol_check_face(kernel,face_id,p,n,caller)
     return :planar
 end
 
-# Descendant vertex ids of a sweep input (dim 0..2) — used by the Layers
-# transport gate: an on-axis profile vertex collapses its swept column,
-# which the shared prism-collapse emission does not yet support.
-function _model_occ_sweep_vertex_ids(kernel,id,dim)
-    dim==0 && return UInt64[id]
-    dim==1 && return collect(kernel.shapes[id].children)
-    out=UInt64[]
-    for wire_id in kernel.shapes[id].children,
-        (edge_id,_) in kernel.shapes[wire_id].geometry.uses
-        append!(out,kernel.shapes[edge_id].children)
-    end
-    return unique!(out)
-end
-
 function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
                             num_elements=Int[],heights=Float64[],
                             recombine=false,params_override=nothing)
@@ -2288,15 +2275,6 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
                 "$caller: revolution of OCC volumes is not yet supported"))
         end
         full || dim==0 || _model_occ_revol_check_near_axis(kernel,id,dim,p,n,a,caller)
-        if params!==nothing && dim>0
-            for vid in _model_occ_sweep_vertex_ids(kernel,id,dim)
-                rho,_,_=_model_occ_revol_rh(
-                    kernel.shapes[vid].geometry.point,p,n)
-                rho>_OCC_CONFUSION || throw(ArgumentError(
-                    "$caller: extrusion meshing of axis-touching " *
-                    "profiles is not yet supported"))
-            end
-        end
         push!(classified,(dim,id,kind))
     end
     # A full-turn strip whose last level welds onto the source row needs

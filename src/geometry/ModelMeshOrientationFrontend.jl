@@ -32,6 +32,37 @@ function _model_box_plane_geometry(m,tag,origin,extents,face::Int)
     return geometry
 end
 
+# Whether the cells of `mesh` face against the normal of Surface `tag`: the
+# first cell with an area is compared with the normal at its middle. `nothing`
+# without such a cell.
+function _model_orientation_opposed(m::GeoModel,tag::Int,mesh)
+    blocks=mesh isa Mesh ? (mesh.tris,) :
+        Tuple(block.nodes for block in mesh.blocks
+            if block isa ElementBlock && msh_dimension(block.msh)==2)
+    point(row)=ntuple(axis->mesh.coords[axis,row],3)
+    for cells in blocks,column in axes(cells,2)
+        a=point(cells[1,column]);b=point(cells[2,column]);c=point(cells[3,column])
+        winding=_model_orientation_cross(_model_orientation_sub(b,a),
+            _model_orientation_sub(c,a))
+        winding==(0.0,0.0,0.0) && continue
+        middle=[(a[axis]+b[axis]+c[axis])/3 for axis in 1:3]
+        normal=model_normal(m,tag,model_parametrization(m,2,tag,middle))
+        product=_model_orientation_dot(winding,(normal[1],normal[2],normal[3]))
+        product==0.0 || return product<0.0
+    end
+    return nothing
+end
+
+# orientMeshGFace on an OpenCASCADE Surface whose mesh was built on a grid or
+# copied from another Surface.
+function _model_orientation_canonical_occ(m,tag,mesh,caller)
+    geometry=get(m.surface_geometry,tag,nothing)
+    geometry!==nothing && hasproperty(geometry,:occ) || return mesh
+    geometry.occ===:plane && return _model_orientation_canonical_plane(m,tag,mesh,caller)
+    return _model_orientation_opposed(m,tag,mesh)===true ?
+        _reversed_surface_mesh(mesh,caller,tag) : mesh
+end
+
 function _model_orientation_canonical_plane(m,tag,mesh,caller)
     geometry=get(m.surface_geometry,tag,nothing)
     geometry!==nothing && hasproperty(geometry,:occ) && geometry.occ===:plane || return mesh
