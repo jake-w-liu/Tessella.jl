@@ -55,4 +55,80 @@ end
     end
 end
 
+# A mesh given node by node on the CAD square: four triangles around a node.
+function added_square()
+    gmsh = Tessella.gmsh
+    gmsh.clear(); gmsh.model.add("r")
+    gmsh.model.occ.addRectangle(0, 0, 0, 1, 1); gmsh.model.occ.synchronize()
+    mesh = gmsh.model.mesh
+    for (tag, x) in ((10, [0, 0, 0]), (20, [1, 0, 0]), (30, [1, 1, 0]), (40, [0, 1, 0]))
+        mesh.addNodes(0, tag ÷ 10, [tag], x)
+    end
+    mesh.addNodes(2, 1, [50], [0.7, 0.6, 0], [0.7, 0.6])
+    for t in 1:4
+        mesh.addElements(0, t, [15], [[100 + t]], [[10t]])
+        mesh.addElements(1, t, [1], [[200 + t]], [[10t, 10mod1(t + 1, 4)]])
+    end
+    mesh.addElements(2, 1, [2], [[311, 312, 313, 314]],
+                     [[10, 20, 50, 20, 30, 50, 30, 40, 50, 40, 10, 50]])
+    return mesh
+end
+
+# A discrete triangle beside it, given after the mesh of the square.
+function added_triangle(mesh)
+    Tessella.gmsh.model.addDiscreteEntity(2, 9)
+    mesh.addNodes(2, 9, [1001, 1002, 1003], [2, 0, 0, 3, 0, 0, 2, 1, 0])
+    mesh.addElements(2, 9, [2], [[4001]], [[1001, 1002, 1003]])
+end
+
+# Parts, entities, partition and ghost entities, nodes and elements.
+function partition_state()
+    model = Tessella.gmsh.model
+    entities = model.getEntities()
+    kinds = [first(split(model.getType(e...))) for e in entities]
+    return (model.getNumberOfPartitions(), length(entities), count(==("Partition"), kinds),
+            count(==("Ghost"), kinds), length(model.mesh.getNodes()[1]),
+            sum(length, model.mesh.getElements()[2]; init=0))
+end
+
+@testset "a mesh with added elements is partitioned, and partitioned again" begin
+    gmsh = Tessella.gmsh
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.option.setNumber("Mesh.PartitionCreateGhostCells", 1)
+        # The counts are Gmsh 4.15.2's.
+        mesh = added_square()
+        mesh.partition(2)
+        @test partition_state() == (2, 24, 13, 2, 5, 20)
+        mesh.partition(3)
+        @test partition_state() == (3, 30, 18, 3, 5, 27)
+        mesh.unpartition()
+        @test partition_state() == (0, 9, 0, 0, 5, 12)
+        mesh = added_square(); added_triangle(mesh)
+        mesh.partition(3)
+        @test partition_state() == (3, 27, 14, 3, 8, 21)
+        # Elements added to a generated mesh get a part too; every tag stays.
+        mesh = added_square(); mesh.clear()
+        mesh.setSize(gmsh.model.getEntities(0), 0.25); mesh.generate(2)
+        added_triangle(mesh)
+        cells() = (tags = mesh.getElements(2)[2]; sort(reduce(vcat, tags)))
+        before = (sort(mesh.getNodes()[1]), cells())
+        for parts in (3, 2)
+            mesh.partition(parts)
+            @test gmsh.model.getNumberOfPartitions() == parts
+            @test sort(mesh.getNodes()[1]) == before[1]
+            owned = [e for e in gmsh.model.getEntities(2) if startswith(gmsh.model.getType(e...), "Partition")]
+            tags = reduce(vcat, [reduce(vcat, mesh.getElements(e...)[2]) for e in owned])
+            @test sort(tags) == before[2]
+            @test count(e -> gmsh.model.getParent(e...) == (2, 9), owned) == 1
+        end
+        mesh.unpartition()
+        @test (sort(mesh.getNodes()[1]), cells()) == before
+        @test mesh.getElements(2, 9)[2] == [[4001]]
+    finally
+        gmsh.finalize()
+    end
+end
+
 end

@@ -120,7 +120,7 @@ using ..Elements: msh_spec, msh_type, msh_properties, MixedMesh,
                   msh_dimension, MSH_CATALOG, _tri_monomials, _qua_monomials
 using ..Refine: Refine, refine_uniform
 using ..Transform: affine_transform, _transform_gmsh_affine, _determinant_sign
-using ..Optimize: smooth_optimize, _laplacian_smooth_tri_cache
+using ..Optimize: _laplacian_smooth_tri_cache
 using ..HighOrder: HighOrder, P2Mesh, P2TriMesh, p2_trimesh, p2_tetmesh
 using ..Model: _compound_surface_meshes
 import ..GeoExec
@@ -8773,54 +8773,53 @@ function _optimize_mesh(method="",force=false,niter=1,dim_tags=())
         native_default && return _native_default_optimize_locked!(force,pairs,caller)
         native_netgen && return _native_default_optimize_locked!(force,pairs,caller;netgen=true)
         native_relocate3d && return _native_relocate3d_locked!(iterations,pairs,caller)
-        native_high_order && return _optimize_high_order_locked!(method,pairs,caller)
-        model=_model_locked()
-        cached=_cached_mesh_locked(caller)
-        class=_cached_classification_locked(cached)
-        order2=_optimize_order2_surface(cached)
-        if method=="Laplace2D" && order2
-            # Upstream Msg::Error text — the order gate precedes laplaceSmoothing's
-            # `if(!niter) return`, so this fires even at niter=0.
-            throw(ArgumentError(
-                "$caller: Surface mesh smoothing only valid for first order " *
-                "mesh (use the high-order optimization tools for high-order " *
-                "meshes)"))
-        end
-        iterations==0 && return nothing
-        for (edim,etag) in pairs
-            _model_entity_known(model,edim,etag) || throw(ArgumentError(
-                "$caller: unknown " *
-                "$(_MESH_ENTITY_LABELS[edim+1])[$etag]"))
-        end
-        if cached isa MixedMesh
-            order2 && return _optimize_relocate2d_mixed!(cached,class,model,
-                pairs,iterations,caller)
-            return _optimize_surface_mixed_linear!(cached,class,model,
-                pairs,iterations,caller,method=="Relocate2D")
-        end
-        overlay=_high_order_overlay(cached)
-        if overlay!==nothing && !_high_order_overlay_is_straight(overlay)
-            # `RelocateVertices` has no order gate upstream — the retained
-            # quadratic map relocates its face-owned mids parametrically.
-            return _optimize_relocate2d_overlay!(cached,class,overlay,pairs,
-                                                 iterations,caller)
-        end
-        movable=_optimize_movable_mask(cached,class,pairs)
-        smoothed=if method in ("Laplace2D","Relocate2D")
-            _laplacian_smooth_tri_cache(cached,iterations,movable)
-        else
-            # `reverse` may legitimately leave inverted tets; the smoother's
-            # per-star positivity guard already rejects every move there, so
-            # bypass only the entry orientation check (structure is still
-            # validated) — matching Gmsh, which optimizes without error.
-            smooth_optimize(cached;iters=iterations,
-                            require_positive_tets=false,movable=movable)
-        end
-        overlay=_high_order_overlay(cached)
-        new_class=class===nothing ? nothing : _api_rebind_class(class,smoothed)
-        _replace_mesh_cache_with_overlay_locked!(smoothed,new_class,caller;overlay)
+        _merge_mesh_records_locked!(caller)
+        native_high_order ? _optimize_high_order_locked!(method,pairs,caller) :
+            _optimize_surfaces_locked!(method,pairs,iterations,caller)
+        (iszero(iterations) && !native_high_order) || iszero(OPTIONS["Mesh.Renumber"]) ||
+            (_renumber_nodes();_renumber_elements())
         return nothing
     end
+end
+
+function _optimize_surfaces_locked!(method,pairs,iterations,caller)
+    model=_model_locked()
+    cached=_cached_mesh_locked(caller)
+    class=_cached_classification_locked(cached)
+    order2=_optimize_order2_surface(cached)
+    if method=="Laplace2D" && order2
+        # Upstream Msg::Error text — the order gate precedes laplaceSmoothing's
+        # `if(!niter) return`, so this fires even at niter=0.
+        throw(ArgumentError(
+            "$caller: Surface mesh smoothing only valid for first order " *
+            "mesh (use the high-order optimization tools for high-order " *
+            "meshes)"))
+    end
+    iterations==0 && return nothing
+    for (edim,etag) in pairs
+        _model_entity_known(model,edim,etag) || throw(ArgumentError(
+            "$caller: unknown " *
+            "$(_MESH_ENTITY_LABELS[edim+1])[$etag]"))
+    end
+    if cached isa MixedMesh
+        order2 && return _optimize_relocate2d_mixed!(cached,class,model,
+            pairs,iterations,caller)
+        return _optimize_surface_mixed_linear!(cached,class,model,
+            pairs,iterations,caller,method=="Relocate2D")
+    end
+    overlay=_high_order_overlay(cached)
+    if overlay!==nothing && !_high_order_overlay_is_straight(overlay)
+        # `RelocateVertices` has no order gate upstream — the retained
+        # quadratic map relocates its face-owned mids parametrically.
+        return _optimize_relocate2d_overlay!(cached,class,overlay,pairs,
+                                             iterations,caller)
+    end
+    movable=_optimize_movable_mask(cached,class,pairs)
+    smoothed=_laplacian_smooth_tri_cache(cached,iterations,movable)
+    overlay=_high_order_overlay(cached)
+    new_class=class===nothing ? nothing : _api_rebind_class(class,smoothed)
+    _replace_mesh_cache_with_overlay_locked!(smoothed,new_class,caller;overlay)
+    return nothing
 end
 
 # A node is movable under an entity-scoped `optimize` only when every top-dim
@@ -9734,7 +9733,9 @@ function _partition(num_part,element_tags=(),partitions=();strict_brep::Bool=fal
     length(element_tags)==length(partitions) || throw(ArgumentError(
         "$caller: element_tags and partitions must have matching lengths"))
     return lock(STATE_LOCK) do
-        _model_locked()
+        _merge_mesh_records_locked!(caller)
+        # The parts of an earlier partition are put together first.
+        count>0 && _model_locked().meshing.imported_num_partitions>0 && _unpartition()
         cached=_cached_mesh_locked(caller)
         _,_,total=_mesh_element_offsets(cached)
         total>0 || throw(ArgumentError("$caller: the mesh has no elements"))

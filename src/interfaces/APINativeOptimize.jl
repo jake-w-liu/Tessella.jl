@@ -259,6 +259,23 @@ function _native_default_optimize_locked!(force,pairs,caller;netgen=false)
     return nothing
 end
 
+# Nodes and elements added through the API stay in the records of their
+# entities. An operation on the whole mesh first joins them with the generated
+# mesh; tags, coordinates, owners and visibility stay the same.
+function _merge_mesh_records_locked!(caller)
+    model=_model_locked();cached=LAST_MESH[]
+    added=_discrete_mesh_records(model)
+    all(((_,_,record),)->isempty(record.node_tags) && isempty(record.element_tags),added) && return cached
+    class=cached===nothing ? nothing : _cached_classification_locked(cached)
+    actual,actual_class=_dim01_actual_cache(cached,class;physical_names=model.physical_names)
+    plan=_native_volume_optimize_plan(Model._model_mesh_transaction_copy(model),actual,actual_class,caller;
+        cached,admitted=false,renumber=false,save_all=!iszero(OPTIONS["Mesh.SaveAll"]),
+        node_max=NODE_TAG_MAX[],element_max=ELEMENT_TAG_MAX[])
+    plan===nothing && return cached
+    _commit_tagged_plan_locked!(plan;preserve_visibility=true,element_tag_map=plan.visibility_tag_map)
+    return LAST_MESH[]
+end
+
 # Detached so a .geo OptimizeMesh can use its own model, options and tag
 # counters without publishing anything to the live API session.
 function _native_volume_optimize_plan(source,actual,actual_class,caller;
