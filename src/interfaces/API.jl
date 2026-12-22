@@ -10950,7 +10950,7 @@ function _view_add_model_data(tag,step,model_name,data_type,tags,data,
             _native_view_nodal_row_warning(slot,old_tags,entity_tags,counts,Int(row_components)) : nothing
         storage.data[key]=(merged.tags,merged.values,Int(row_components))
         interpolation=_native_view_interpolation_history(storage.contexts)
-        interpolation===nothing && (interpolation=_native_view_interpolation_types(range.model_slot))
+        interpolation===nothing && (interpolation=_native_view_interpolation_types(view,range.model_slot))
         storage.contexts[key]=(model_slot=range.model_slot,time=Float64(time),counts=merged.counts,extent=extent,partitions=partitions,interpolation_msh=interpolation)
         list_types=String[];list_counts=empty(view.list_counts)
         list_data=empty(view.list_data);list_time=Float64[]

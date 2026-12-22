@@ -213,6 +213,8 @@ end
 # wrapped action failure.
 function _plugin_run_fn(pname::String,entry,spec,caller::AbstractString)
     _native_diagnostic_emit_locked(:info,"Running Plugin($pname)...")
+    # Views refer to the current model through its slot.
+    _slot_capture_locked!()
     task_local_storage(_PLUGIN_MODEL_PROBE_CONTEXT_KEY,IdDict{Any,Any}()) do
         try
             entry.run_fn(spec,caller)
@@ -296,6 +298,35 @@ function _plugin_scalar_rep(vals,base::Int,ncomp::Int)
     return 0.0
 end
 
+# Columns of a coordinate matrix and a stretch of a value vector. The elements
+# of a view are such ranges of shared arrays.
+const _PluginColumns=SubArray{Float64,2,Matrix{Float64},
+    Tuple{Base.Slice{Base.OneTo{Int}},UnitRange{Int}},true}
+const _PluginValues=SubArray{Float64,1,Vector{Float64},Tuple{UnitRange{Int}},true}
+_plugin_columns(coords,first::Int,count::Int)=@view coords[:,first+1:first+count]
+_plugin_columns(coords::Matrix{Float64})=_plugin_columns(coords,0,size(coords,2))
+_plugin_columns(coords::_PluginColumns)=coords
+_plugin_values(vals,first::Int,count::Int)=@view vals[first+1:first+count]
+_plugin_values(vals::Vector{Float64})=_plugin_values(vals,0,length(vals))
+_plugin_values(vals::_PluginValues)=vals
+
+# Append `count` values to `pool` and return them.
+function _plugin_values!(pool::Vector{Float64},count::Int)
+    first=length(pool);resize!(pool,first+count)
+    return _plugin_values(pool,first,count)
+end
+
+# Zero values for each of the `counts`, in one array.
+function _plugin_zero_values(counts)
+    pool=zeros(sum(counts;init=0))
+    return [_plugin_values(pool,last-count,count) for (last,count) in zip(cumsum(counts),counts)]
+end
+
+# Empty lists for the elements a scan gives and for their values, with room for
+# as many elements and `factor` times the values of `elements`.
+_plugin_results(elements,factor)=(sizehint!(_PluginElement[],length(elements)),
+    sizehint!(Float64[],ceil(Int,factor*sum(element->length(element.vals),elements;init=0))))
+
 # One geometric element resolved for plugin scans. `geo` holds the primary-node
 # coordinates used for measures and point location; `vcoords` marks the value
 # sites scanned for min/max and interpolation (the corner set for linear data).
@@ -305,16 +336,16 @@ end
 struct _PluginElement
     kind::Symbol
     dim::Int
-    geo::Matrix{Float64}
-    vcoords::Matrix{Float64}
-    vals::Vector{Float64}
+    geo::_PluginColumns
+    vcoords::_PluginColumns
+    vals::_PluginValues
     ncomp::Int
     etag::UInt64
-    bounds_coords::Matrix{Float64}
+    bounds_coords::_PluginColumns
+    _PluginElement(kind,dim,geo,vcoords,vals,ncomp,etag,bounds_coords=vcoords)=
+        new(kind,dim,_plugin_columns(geo),_plugin_columns(vcoords),
+            _plugin_values(vals),ncomp,etag,_plugin_columns(bounds_coords))
 end
-
-_PluginElement(kind,dim,geo,vcoords,vals,ncomp,etag)=
-    _PluginElement(kind,dim,geo,vcoords,vals,ncomp,etag,vcoords)
 
 function _plugin_list_steps(view,caller::AbstractString)
     steps=_view_plain_list_steps(view.list_types,view.list_counts,view.list_data)
@@ -337,19 +368,25 @@ function _plugin_list_elements(view,caller::AbstractString)
         width=3arity+Base.checked_mul(arity,Base.checked_mul(ncomp,steps))
         length(data)==Base.checked_mul(count,width) || throw(ArgumentError(
             "$caller: list data payload does not align with numEle"))
-        for element in 0:count-1
-            base=element*width
-            geo=Matrix{Float64}(undef,3,arity)
-            for axis in 1:3,node in 1:arity
-                geo[axis,node]=data[base+(axis-1)*arity+node]
-            end
-            vals=Vector{Float64}(undef,arity*ncomp*steps)
-            copyto!(vals,1,data,base+3arity+1,length(vals))
-            push!(elements,_PluginElement(kind,_PLUGIN_KIND_DIM[kind],
-                                          geo,copy(geo),vals,ncomp,UInt64(0)))
-        end
+        _plugin_list_records!(elements,data,kind,arity,ncomp,count,width)
     end
     return elements,steps
+end
+
+function _plugin_list_records!(elements,data,kind,arity,ncomp,count,width)
+    nodes=Matrix{Float64}(undef,3,count*arity);stored=width-3arity
+    vals=Vector{Float64}(undef,count*stored)
+    for element in 0:count-1
+        base=element*width
+        for node in 1:arity,axis in 1:3
+            nodes[axis,element*arity+node]=data[base+(axis-1)*arity+node]
+        end
+        copyto!(vals,element*stored+1,data,base+3arity+1,stored)
+        geo=_plugin_columns(nodes,element*arity,arity)
+        push!(elements,_PluginElement(kind,_PLUGIN_KIND_DIM[kind],geo,geo,
+            _plugin_values(vals,element*stored,stored),ncomp,UInt64(0)))
+    end
+    return elements
 end
 
 # Populated `(step, data_type)` keys in step order for a model-based view.
@@ -392,94 +429,74 @@ end
 # their bounding boxes still include the complete source geometry. `etag`
 # retains the source tag.
 function _plugin_model_elements(view,key,caller::AbstractString)
-    ctx=view.model_contexts[key];entity_tags,values,nc=view.model_data[key]
+    slot=view.model_contexts[key].model_slot;tags,values,nc=view.model_data[key]
     nc>0 || throw(ArgumentError("$caller: malformed model data component count"))
-    mesh_context=_plugin_model_mesh_context(ctx.model_slot,_plugin_model_contexts(),caller)
-    mesh=mesh_context.mesh;public=mesh_context.public
     kind=view.model_kind
-    counts=get(ctx,:counts,Int32[])
-    offsets=Vector{Int}(undef,length(entity_tags)+1);offsets[1]=1
-    for row in eachindex(entity_tags)
-        width=row<=length(counts) ? Int(counts[row]) :
-            length(values)÷length(entity_tags)
-        offsets[row+1]=Base.checked_add(offsets[row],width)
-    end
-    offsets[end]-1==length(values) || throw(ArgumentError(
-        "$caller: malformed model data row extents"))
-    elements=_PluginElement[]
-    if kind=="ElementData" || kind=="ElementNodeData"
-        for (row,tag) in enumerate(entity_tags)
-            index=_plugin_element_index(mesh,public,tag)
-            index==0 && continue
-            rec=mesh_element_record(mesh,index)
-            spec=msh_spec(Int(rec.element_type))
-            spec.family===:trih && continue
-            ga=min(Elements._msh_primary_nodes(spec.family),length(rec.node_tags))
-            geo=Matrix{Float64}(undef,3,ga)
-            for axis in 1:3,node in 1:ga
-                geo[axis,node]=mesh.coords[axis,Int(rec.node_tags[node])]
+    kind in ("NodeData","ElementData","ElementNodeData") || throw(ArgumentError(
+        "$caller: unsupported model data type '$kind'"))
+    offsets=_plugin_model_row_offsets(view,key,tags,values,caller)
+    context=_plugin_view_mesh_context(view,slot,caller)
+    elements=_plugin_read_elements(kind,context.mesh.coords,_cache_catalog(context.mesh),
+                                   context.public,tags,values,offsets,Int(nc))
+    return elements,nc
+end
+
+# `blocks` is the catalog of the mesh and `offsets` the place of each row's
+# first value. Nodal data give elements in mesh order, the others in row order.
+function _plugin_read_elements(type,coords,blocks,public,tags,values,offsets,nc::Int)
+    nodal=type=="NodeData";nodewise=type=="ElementNodeData"
+    shapes=Tuple{Union{Nothing,Symbol},Int}[(get(_PLUGIN_FAMILY_KIND,family,nothing),
+        Elements._msh_primary_nodes(family)) for family in
+        (msh_spec(Int(block[1])).family for block in blocks)]
+    row_of=Dict{UInt64,Int32}(tag=>row for (row,tag) in enumerate(nodal ? tags : ()))
+    node_rows=Int32[get(row_of,tag,Int32(0)) for tag in (nodal ? public.node_tags : ())]
+    # Nodes of a cell with values: the data of an element may have fewer.
+    sites(corners,row)=nodewise ? min((offsets[row+1]-offsets[row])÷nc,corners) : corners
+    cells=NTuple{3,Int32}[];nodes=0;stored=0     # block, column and row
+    if nodal
+        for (block,(kind,corners)) in enumerate(shapes)
+            kind===nothing && continue
+            connectivity=blocks[block][4]
+            for column in axes(connectivity,2)
+                all(slot->node_rows[connectivity[slot,column]]!=0,1:corners) || continue
+                push!(cells,(block,column,0))
             end
-            bounds_coords=mesh.coords[:,Int.(rec.node_tags)]
-            base=offsets[row]
-            if kind=="ElementData"
-                vals=Vector{Float64}(undef,ga*nc)
-                for node in 1:ga,comp in 1:nc
-                    vals[(node-1)*nc+comp]=values[base+comp-1]
-                end
-                push!(elements,_PluginElement(_PLUGIN_FAMILY_KIND[spec.family],
-                    Int(spec.dim),geo,geo,vals,nc,UInt64(tag),bounds_coords))
-            else
-                nn=(offsets[row+1]-base)÷nc
-                va=min(nn,ga)
-                vcoords=Matrix{Float64}(undef,3,va)
-                for axis in 1:3,node in 1:va
-                    vcoords[axis,node]=mesh.coords[axis,Int(rec.node_tags[node])]
-                end
-                vals=collect(Float64,@view(values[base:base+va*nc-1]))
-                push!(elements,_PluginElement(_PLUGIN_FAMILY_KIND[spec.family],
-                    Int(spec.dim),geo,vcoords,vals,nc,UInt64(tag),bounds_coords))
-            end
-        end
-    elseif kind=="NodeData"
-        row_of=Dict{UInt64,Int}(tag=>row for (row,tag) in enumerate(entity_tags))
-        _,_,total=_mesh_element_offsets(mesh)
-        for index in 1:total
-            rec=mesh_element_record(mesh,index)
-            spec=msh_spec(Int(rec.element_type))
-            spec.family===:trih && continue
-            nn=min(Elements._msh_primary_nodes(spec.family),length(rec.node_tags))
-            rows=Vector{Int}(undef,nn)
-            covered=true
-            for node in 1:nn
-                tag=_cache_node_tag(public,Int(rec.node_tags[node]))
-                row=get(row_of,tag,0)
-                row==0 && (covered=false;break)
-                rows[node]=row
-            end
-            covered || continue
-            ga=min(Elements._msh_primary_nodes(spec.family),nn)
-            geo=Matrix{Float64}(undef,3,ga)
-            for axis in 1:3,node in 1:ga
-                geo[axis,node]=mesh.coords[axis,Int(rec.node_tags[node])]
-            end
-            vcoords=Matrix{Float64}(undef,3,nn)
-            for axis in 1:3,node in 1:nn
-                vcoords[axis,node]=mesh.coords[axis,Int(rec.node_tags[node])]
-            end
-            vals=Vector{Float64}(undef,nn*nc)
-            for node in 1:nn,comp in 1:nc
-                vals[(node-1)*nc+comp]=values[offsets[rows[node]]+comp-1]
-            end
-            etag=public===nothing ? UInt64(index) :
-                get(public.element_tags,index,UInt64(index))
-            push!(elements,_PluginElement(_PLUGIN_FAMILY_KIND[spec.family],
-                Int(spec.dim),geo,vcoords,vals,nc,etag,
-                mesh.coords[:,Int.(rec.node_tags)]))
         end
     else
-        throw(ArgumentError("$caller: unsupported model data type '$kind'"))
+        block=0;range=1:0
+        for (row,tag) in enumerate(tags)
+            index=get(public.element_indices,tag,0)
+            index==0 && continue
+            if !(index in range)
+                block=findlast(entry->entry[3]<index,blocks)::Int
+                range=blocks[block][3]+1:blocks[block][3]+size(blocks[block][4],2)
+            end
+            shapes[block][1]===nothing || push!(cells,(block,index-first(range)+1,row))
+        end
     end
-    return elements,nc
+    for (block,_,row) in cells
+        nodes+=size(blocks[block][4],1);stored+=sites(shapes[block][2],row)*nc
+    end
+    points=Matrix{Float64}(undef,3,nodes);vals=Vector{Float64}(undef,stored)
+    elements=Vector{_PluginElement}(undef,length(cells));node=0;value=0
+    for (position,(block,column,row)) in enumerate(cells)
+        _,dim,first_element,connectivity,_=blocks[block];kind,corners=shapes[block]
+        width=size(connectivity,1);count=sites(corners,row)
+        for slot in 1:width,axis in 1:3
+            points[axis,node+slot]=coords[axis,connectivity[slot,column]]
+        end
+        for slot in 1:count
+            source=nodal ? offsets[node_rows[connectivity[slot,column]]] :
+                offsets[row]+(nodewise ? (slot-1)*nc : 0)
+            for comp in 1:nc;vals[value+(slot-1)*nc+comp]=values[source+comp-1];end
+        end
+        elements[position]=_PluginElement(kind::Symbol,dim,_plugin_columns(points,node,corners),
+            _plugin_columns(points,node,count),_plugin_values(vals,value,count*nc),nc,
+            nodal ? public.element_tags[first_element+column] : tags[row],
+            _plugin_columns(points,node,width))
+        node+=width;value+=count*nc
+    end
+    return elements
 end
 
 # Physical time attached to step `s` (0-based), reusing the session view's own
@@ -534,19 +551,19 @@ end
 # The integral of each corner's shape function over the element: their sum is
 # the measure, and with the nodal values they give the integral of the
 # interpolated field. `rules` keeps the quadratures of one plugin run.
-function _plugin_node_measures(coords,kind::Symbol,rules)
-    kind===:point && return [1.0]
+function _plugin_node_measures!(out,coords,kind::Symbol,rules)
+    kind===:point && return fill!(resize!(out,1),1.0)
     if kind===:line
-        half=0.5*_plugin_norm3(_plugin_sub3(_plugin_col(coords,2),_plugin_col(coords,1)))
-        return [half,half]
+        return fill!(resize!(out,2),
+            0.5*_plugin_norm3(_plugin_sub3(_plugin_col(coords,2),_plugin_col(coords,1))))
     elseif kind===:triangle
-        return fill(_plugin_norm3(_plugin_tri_area_vec(_plugin_col(coords,1),
-            _plugin_col(coords,2),_plugin_col(coords,3)))/3,3)
+        return fill!(resize!(out,3),_plugin_norm3(_plugin_tri_area_vec(_plugin_col(coords,1),
+            _plugin_col(coords,2),_plugin_col(coords,3)))/3)
     elseif kind===:tetrahedron
-        return fill(abs(_plugin_tet_volume(_plugin_col(coords,1),_plugin_col(coords,2),
-            _plugin_col(coords,3),_plugin_col(coords,4)))/4,4)
+        return fill!(resize!(out,4),abs(_plugin_tet_volume(_plugin_col(coords,1),
+            _plugin_col(coords,2),_plugin_col(coords,3),_plugin_col(coords,4)))/4)
     end
-    nodes=length(_PLUGIN_REFERENCE_NODES[kind]);out=zeros(nodes)
+    nodes=length(_PLUGIN_REFERENCE_NODES[kind]);fill!(resize!(out,nodes),0.0)
     for (weight,values,gradients) in get!(()->_plugin_shape_rule(kind),rules,kind)
         tangent(k)=ntuple(a->sum(coords[a,i]*gradients[i][k] for i in 1:nodes),3)
         normal=_plugin_cross3(tangent(1),tangent(2))
@@ -606,7 +623,7 @@ end
 # quadrangles, with the normal of their first three nodes; all other
 # component/dimension pairs contribute nothing upstream.
 function _plugin_integrate_spatial(elements,step::Int,dimension::Int,rules=Dict{Symbol,Any}())
-    res=0.0
+    res=0.0;weights=Float64[]
     for element in elements
         (dimension>0 && element.dim!=dimension) && continue
         arity=size(element.vcoords,2);nc=element.ncomp
@@ -616,7 +633,7 @@ function _plugin_integrate_spatial(elements,step::Int,dimension::Int,rules=Dict{
         end
         flux=nc==3 && element.dim==2;circulation=nc==3 && element.kind===:line
         nc==1 || flux || circulation || continue
-        weights=_plugin_node_measures(element.geo,element.kind,rules)
+        _plugin_node_measures!(weights,element.geo,element.kind,rules)
         total(comp)=sum(weights[node]*element.vals[(step-1)*arity*nc+(node-1)*nc+comp]
                         for node in 1:arity)
         if nc==1
@@ -682,10 +699,10 @@ function _plugin_integrate_over_time(view,name,start::Int,dimension::Int,caller)
     elements,steps,times=_plugin_elements_all_steps(view,caller)
     all(element->element.ncomp==1,elements) || throw(ArgumentError(
         "$caller: can only integrate scalar views over time"))
-    out=_PluginElement[]
+    out=_PluginElement[];pool=Float64[]
     for element in elements
         dimension>0 && element.dim!=dimension && continue
-        arity=size(element.vcoords,2);vals=zeros(arity)
+        arity=size(element.vcoords,2);vals=fill!(_plugin_values!(pool,arity),0.0)
         for step in start+1:steps-1,node in 1:arity
             vals[node]+=0.5*(times[step+1]-times[step])*
                 (element.vals[(step-1)*arity+node]+element.vals[step*arity+node])
@@ -760,16 +777,15 @@ function _plugin_exec_minmax(spec::_PluginSpec,caller::AbstractString)
                                        Dict("SP"=>maxs),Float64[];caller)
         else
             lo=fill(Inf,3);hi=fill(-Inf,3)
+            mins=zeros(3);maxs=zeros(3)
             for step in 1:steps
-                _plugin_bbox_bounds!(lo,hi,step_elements(step))
-            end
-            center=any(!isfinite,lo) ? (0.0,0.0,0.0) : Tuple((lo.+hi)./2)
-            mins=[center...];maxs=[center...]
-            for step in 1:steps
+                elements=step_elements(step)
+                _plugin_bbox_bounds!(lo,hi,elements)
                 vmin,vmax,_,_=_plugin_minmax_scan(
-                    step_elements(step),view.model_kind===nothing ? step : 1)
+                    elements,view.model_kind===nothing ? step : 1)
                 push!(mins,vmin);push!(maxs,vmax)
             end
+            any(!isfinite,lo) || (mins[1:3]=maxs[1:3]=(lo.+hi)./2)
             _plugin_publish_list_view!(name*"_Min",["SP"],Dict("SP"=>1),
                                        Dict("SP"=>mins),times;caller)
             _plugin_publish_list_view!(name*"_Max",["SP"],Dict("SP"=>1),
@@ -819,7 +835,7 @@ function _plugin_newton_weights(coords,kind::Symbol,p)
     empty_matrix=zeros(Float64,0,0);empty_exponents=NTuple{3,Float64}[]
     code=SizeField._POSTVIEW_SCHEME_KIND[kind]
     cell=SizeField._PVSchemeCell(code,true,kind===:pyramid,empty_matrix,
-        empty_exponents,empty_matrix,empty_exponents,coords,empty_matrix)
+        empty_exponents,empty_matrix,empty_exponents,Matrix{Float64}(coords),empty_matrix)
     scale=SizeField._pv_scheme_scale(cell)
     scale>0 || return nothing
     base=SizeField._pv_scheme_base(cell)
@@ -906,30 +922,52 @@ function _plugin_model_contexts()
     return contexts===nothing ? IdDict{Any,Any}() : contexts
 end
 
-@inline function _plugin_model_context_matches(previous,slot)
-    return previous!==nothing && previous.source_model===slot.model &&
-        previous.source_mesh===slot.mesh && previous.source_class===slot.class &&
-        previous.source_high_order===slot.high_order
+# The writer mesh of a model and its public tags. `source` tells whether the
+# model still has this mesh.
+mutable struct _PluginMeshContext
+    source::Vector{Any}
+    high_order::Any
+    mesh::MixedMesh
+    public::_CachePublicTags
+    locator::Any
 end
+
+# Views of one mesh share the context built last, which lives as long as one of
+# them or the plugin run.
+const LAST_PLUGIN_MESH_CONTEXT=Ref(WeakRef(nothing))
+
+@inline _plugin_model_context_matches(previous,slot)=previous.source[1]===slot.model &&
+    previous.source[2]===slot.mesh && previous.source[3]===slot.class &&
+    previous.high_order===slot.high_order
 
 function _plugin_model_mesh_context(slot,contexts,caller)
     slot===nothing && throw(ArgumentError("$caller: model view has no model"))
     previous=get(contexts,slot,nothing)
-    _plugin_model_context_matches(previous,slot) && return previous
-    mesh=_native_view_writer_mesh(slot,caller)
-    public=_cache_public_tags(mesh;caller)
-    context=(mesh=mesh,public=public,source_model=slot.model,
-        source_mesh=slot.mesh,source_class=slot.class,source_high_order=slot.high_order)
+    previous!==nothing && _plugin_model_context_matches(previous,slot) &&
+        return previous::_PluginMeshContext
+    source=_view_probe_model_source(slot)
+    context=LAST_PLUGIN_MESH_CONTEXT[].value
+    if context===nothing || !_view_probe_same_source(context.source,source)
+        mesh=_native_view_writer_mesh(slot,caller)
+        context=_PluginMeshContext(source,slot.high_order,mesh,
+                                   _cache_public_tags(mesh;caller),nothing)
+        LAST_PLUGIN_MESH_CONTEXT[]=WeakRef(context)
+    end
     contexts[slot]=context
+    return context::_PluginMeshContext
+end
+
+# The mesh that carries data of `view`, which keeps it for the next reader.
+function _plugin_view_mesh_context(view,slot,caller)
+    context=_plugin_model_mesh_context(slot,_plugin_model_contexts(),caller)
+    _view_probe_cache(view).mesh=context
     return context
 end
 
 function _plugin_model_probe_context(slot,contexts,caller)
     context=_plugin_model_mesh_context(slot,contexts,caller)
-    haskey(context,:locator) && return context
-    located=merge(context,(locator=_MixedMeshLocator(context.mesh),))
-    contexts[slot]=located
-    return located
+    context.locator===nothing && (context.locator=_MixedMeshLocator(context.mesh))
+    return context
 end
 
 # Probe each populated step on its own actual model. Reference inversion and
@@ -1119,48 +1157,36 @@ function _plugin_exec_skin(spec::_PluginSpec,caller::AbstractString)
     elements,steps,times=_plugin_elements_all_steps(view,caller)
     # Symmetric-difference bookkeeping like the upstream `std::set<ElmData>`
     # insert-or-erase scan: a facet seen an even number of times cancels.
-    held=Dict{Vector{NTuple{3,Float64}},
-              Tuple{_PluginElement,Tuple{Vararg{Int}}}}()
-    for element in elements
-        for facet in get(_PLUGIN_SKIN_FACETS,element.kind,())
-            key=sort!(NTuple{3,Float64}[_plugin_col(element.geo,node)
-                                        for node in facet])
-            if haskey(held,key)
-                delete!(held,key)
-            else
-                held[key]=(element,facet)
-            end
-        end
+    held=Dict{NTuple{4,NTuple{3,Float64}},Tuple{Int,Int}}()   # element, facet
+    for (position,element) in enumerate(elements)
+        _plugin_toggle_facets!(held,element.geo,position,
+                               get(_PLUGIN_SKIN_FACETS,element.kind,()))
     end
-    grouped=Dict{String,Vector{Tuple{_PluginElement,Tuple{Vararg{Int}}}}}()
-    order=String[]
+    out=_PluginElement[];pool=Float64[]
     for key in sort!(collect(keys(held)))
-        element,facet=held[key]
-        kind=length(facet)==2 ? :line : length(facet)==3 ? :triangle : :quadrangle
-        record_type=_plugin_record_type(kind,element.ncomp)
-        record_type===nothing && continue
-        if !haskey(grouped,record_type)
-            grouped[record_type]=Tuple{_PluginElement,Tuple{Vararg{Int}}}[]
-            push!(order,record_type)
+        position,number=held[key];element=elements[position]
+        facet=_PLUGIN_SKIN_FACETS[element.kind][number]
+        nc=element.ncomp;va=size(element.vcoords,2);corners=length(facet)
+        geo=element.geo[:,collect(facet)];vals=_plugin_values!(pool,corners*nc*steps)
+        for step in 0:steps-1,(slot,node) in enumerate(facet),comp in 1:nc
+            vals[(step*corners+slot-1)*nc+comp]=element.vals[(step*va+node-1)*nc+comp]
         end
-        push!(grouped[record_type],(element,facet))
+        push!(out,_PluginElement(corners==2 ? :line : corners==3 ? :triangle : :quadrangle,
+                                 element.dim-1,geo,geo,vals,nc,element.etag))
     end
-    types=String[];counts=Dict{String,Int}();datas=Dict{String,Vector{Float64}}()
-    for type in order
-        members=grouped[type];flat=Float64[]
-        for (element,facet) in members
-            nc=element.ncomp;va=size(element.vcoords,2)
-            for axis in 1:3,node in facet
-                push!(flat,element.geo[axis,node])
-            end
-            for step in 1:steps,node in facet,comp in 1:nc
-                push!(flat,element.vals[(step-1)*va*nc+(node-1)*nc+comp])
-            end
-        end
-        push!(types,type);counts[type]=length(members);datas[type]=flat
-    end
-    _plugin_publish_list_view!(view.name*"_Skin",types,counts,datas,times;caller)
+    _plugin_extract_emit(view.name*"_Skin",out,-1,steps,times,caller)
     return nothing
+end
+
+# The corner points of a facet in ascending order identify it.
+function _plugin_toggle_facets!(held,geo,position,facets)
+    for (number,facet) in enumerate(facets)
+        a,b,c,d=ntuple(k->k<=length(facet) ? _plugin_col(geo,facet[k]) : (-Inf,-Inf,-Inf),4)
+        a,b=minmax(a,b);c,d=minmax(c,d);a,c=minmax(a,c);b,d=minmax(b,d);b,c=minmax(b,c)
+        key=(a,b,c,d)
+        haskey(held,key) ? delete!(held,key) : (held[key]=(position,number))
+    end
+    return held
 end
 
 # ---- ExtractElements ------------------------------------------------------------------
@@ -1168,30 +1194,42 @@ end
 # Emit one list record per kept element, restricted to `emit_step` when it is
 # non-negative (0-based source index) or covering every populated step.
 function _plugin_extract_emit(name,elements,emit_step,nsteps,times,caller)
-    by_type=Dict{String,Vector{_PluginElement}}();order=String[]
-    for element in elements
-        type=_plugin_record_type(element.kind,element.ncomp)
-        type===nothing && continue
-        haskey(by_type,type) || (by_type[type]=_PluginElement[];push!(order,type))
-        push!(by_type[type],element)
+    steps=emit_step<0 ? (1:nsteps) : (emit_step+1:emit_step+1)
+    shapes=Tuple{Symbol,Int}[];members=Vector{Int}[];group=0
+    for (position,element) in enumerate(elements)
+        shape=(element.kind,element.ncomp)
+        if group==0 || shapes[group]!=shape
+            group=something(findfirst(==(shape),shapes),0)
+            group==0 && (push!(shapes,shape);push!(members,Int[]);group=length(shapes))
+        end
+        push!(members[group],position)
     end
     types=String[];counts=Dict{String,Int}();datas=Dict{String,Vector{Float64}}()
-    sel=emit_step<0 ? collect(1:nsteps) : [emit_step+1]
-    for type in order
-        members=by_type[type];flat=Float64[]
-        for element in members
-            arity=size(element.vcoords,2);nc=element.ncomp
-            for axis in 1:3,node in 1:arity
-                push!(flat,element.geo[axis,node])
-            end
-            for step in sel,node in 1:arity,comp in 1:nc
-                push!(flat,element.vals[(step-1)*arity*nc+(node-1)*nc+comp])
-            end
-        end
-        push!(types,type);counts[type]=length(members);datas[type]=flat
+    for ((kind,ncomp),positions) in zip(shapes,members)
+        type=_plugin_record_type(kind,ncomp)
+        type===nothing && continue
+        push!(types,type);counts[type]=length(positions)
+        datas[type]=_plugin_flat_records(elements,positions,steps)
     end
     out_times=emit_step<0 ? times : Float64[times[emit_step+1]]
     _plugin_publish_list_view!(name,types,counts,datas,out_times;caller)
+end
+
+function _plugin_flat_records(elements,positions,steps)
+    flat=Vector{Float64}(undef,sum(positions;init=0) do position
+        element=elements[position]
+        size(element.vcoords,2)*(3+element.ncomp*length(steps))
+    end)
+    k=0
+    for position in positions
+        element=elements[position];geo=element.geo
+        arity=size(element.vcoords,2);width=arity*element.ncomp
+        for axis in 1:3,node in 1:arity;flat[k+=1]=geo[axis,node];end
+        for step in steps
+            copyto!(flat,k+1,element.vals,(step-1)*width+1,width);k+=width
+        end
+    end
+    return flat
 end
 
 function _plugin_exec_extract_elements(spec::_PluginSpec,caller::AbstractString)
@@ -1250,53 +1288,19 @@ function _plugin_exec_extract_elements(spec::_PluginSpec,caller::AbstractString)
         _plugin_extract_emit(name,_PluginElement[],0,1,[_plugin_step_time(view,this_step)],caller)
         return nothing
     end
-    eval_elements,eval_nc=_plugin_model_elements(view,keys[eval_index],caller)
-    kept_tags=Set{UInt64}()
-    for element in eval_elements
-        (dimension>0 && element.dim!=dimension) && continue
-        if check
-            arity=size(element.vcoords,2)
-            d=0.0
-            for node in 1:arity
-                d+=_plugin_scalar_rep(element.vals,(node-1)*eval_nc,eval_nc)
-            end
-            d/=arity
-            (d<minval || d>=maxval) && continue
-        end
-        push!(kept_tags,element.etag)
-    end
+    # The first emitted step decides. It has the first elements of the merged list.
     emit_keys=this_step<0 ? keys : [keys[eval_index]]
-    # Merge the kept elements across the emitted steps into single records
-    # (unpopulated steps contribute zeros for a tag that lacks a row there).
-    ordered=UInt64[element.etag for element in eval_elements
-                   if element.etag in kept_tags]
-    per_step=Vector{Dict{UInt64,_PluginElement}}(undef,length(emit_keys))
-    for (i,key) in enumerate(emit_keys)
-        step_elements,_=_plugin_model_elements(view,key,caller)
-        per_step[i]=Dict{UInt64,_PluginElement}(e.etag=>e for e in step_elements)
+    elements,count=_plugin_merged_elements(view,emit_keys,caller)
+    kept=map(@view elements[1:count]) do element
+        (dimension>0 && element.dim!=dimension) && return false
+        check || return true
+        arity=size(element.vcoords,2);nc=element.ncomp
+        d=0.0
+        for node in 1:arity;d+=_plugin_scalar_rep(element.vals,(node-1)*nc,nc);end
+        d/=arity
+        return !(d<minval || d>=maxval)
     end
-    merged=_PluginElement[]
-    for etag in ordered
-        first_element=nothing
-        for table in per_step
-            first_element=get(table,etag,nothing)
-            first_element===nothing || break
-        end
-        first_element===nothing && continue
-        nc=first_element.ncomp;arity=size(first_element.vcoords,2)
-        vals=Vector{Float64}(undef,arity*nc*length(emit_keys))
-        for (i,table) in enumerate(per_step)
-            element=get(table,etag,nothing)
-            for node in 1:arity,comp in 1:nc
-                vals[(i-1)*arity*nc+(node-1)*nc+comp]=
-                    element===nothing ? 0.0 :
-                    element.vals[(node-1)*nc+comp]
-            end
-        end
-        push!(merged,_PluginElement(first_element.kind,first_element.dim,
-            first_element.geo,first_element.vcoords,vals,nc,etag))
-    end
-    _plugin_extract_emit(name,merged,
+    _plugin_extract_emit(name,elements[findall(kept)],
         this_step<0 ? -1 : 0,length(emit_keys),
         [_plugin_step_time(view,key[1]) for key in emit_keys],caller)
     return nothing
@@ -1491,7 +1495,8 @@ function _plugin_exec_new_view(spec::_PluginSpec,caller::AbstractString)
     index=_current_slot_index_locked()
     index==0 && throw(ArgumentError("$caller: no current model"))
     slot=MODEL_SLOTS[index]
-    mesh=_native_view_writer_mesh(slot,caller)
+    view=_SessionView("New view")
+    mesh=_plugin_view_mesh_context(view,slot,caller).mesh
     nnodes(mesh)>0 || throw(ArgumentError(
         "$caller: no mesh available to create the view: please mesh your model"))
     tags=if type=="NodeData"
@@ -1502,7 +1507,6 @@ function _plugin_exec_new_view(spec::_PluginSpec,caller::AbstractString)
             throw(ArgumentError("$caller: PhysicalGroup must be an Int32"))
         _plugin_new_element_tags(mesh,slot.model,Int(group))
     end
-    view=_SessionView("New view")
     view.model_kind=type
     if isempty(tags)
         # An empty selection creates a view with no populated step.
@@ -1541,43 +1545,50 @@ function _plugin_elements_all_steps(view,caller::AbstractString)
     keys=_plugin_model_keys(view)
     isempty(keys) && throw(ArgumentError(
         "$caller: view holds no populated model data steps"))
-    per_step=Vector{Dict{UInt64,_PluginElement}}(undef,length(keys))
-    firsts=Dict{UInt64,_PluginElement}();ordered=UInt64[]
-    nc=nothing
-    for (i,key) in enumerate(keys)
-        elements,key_nc=_plugin_model_elements(view,key,caller)
-        if nc===nothing
-            nc=key_nc
-        else
-            key_nc==nc || throw(ArgumentError(
+    return first(_plugin_merged_elements(view,keys,caller)),length(keys),
+        [_plugin_step_time(view,key[1]) for key in keys]
+end
+
+# The elements of the steps `keys` of a model view in the order of their first
+# appearance, with the values of all these steps (zeros where a step has no
+# data), and the number of elements of the first step.
+function _plugin_merged_elements(view,keys,caller)
+    elements,ncomp=_plugin_model_elements(view,keys[1],caller)
+    count=length(elements);steps=length(keys)
+    steps==1 && return elements,count
+    merged=_PluginElement[];pool=Float64[];place=Dict{UInt64,Int}()
+    sizehint!(pool,steps*sum(element->length(element.vals),elements;init=0))
+    for (step,key) in enumerate(keys)
+        if step>1
+            elements,nc=_plugin_model_elements(view,key,caller)
+            nc==ncomp || throw(ArgumentError(
                 "$caller: model data component count changes across steps"))
         end
-        table=Dict{UInt64,_PluginElement}()
-        for element in elements
-            table[element.etag]=element
-            haskey(firsts,element.etag) && continue
-            firsts[element.etag]=element
-            push!(ordered,element.etag)
-        end
-        per_step[i]=table
+        _plugin_merge_step!(merged,pool,place,elements,step,steps)
     end
-    merged=_PluginElement[]
-    for etag in ordered
-        proto=firsts[etag]
-        arity=size(proto.vcoords,2)
-        vals=Vector{Float64}(undef,arity*nc*length(keys))
-        for i in 1:length(keys)
-            element=get(per_step[i],etag,nothing)
-            covered=element!==nothing && size(element.vcoords,2)==arity
-            for node in 1:arity,comp in 1:nc
-                vals[(i-1)*arity*nc+(node-1)*nc+comp]=
-                    covered ? element.vals[(node-1)*nc+comp] : 0.0
-            end
-        end
-        push!(merged,_PluginElement(proto.kind,proto.dim,proto.geo,
-                                    proto.vcoords,vals,nc,etag,proto.bounds_coords))
+    return merged,count
+end
+
+# Store the values of one step in the merged elements and append the elements
+# it has first. `place` finds elements by tag; it stays empty while all steps
+# have the same elements.
+function _plugin_merge_step!(merged,pool,place,elements,step,steps)
+    aligned=length(elements)==length(merged) &&
+        all(i->elements[i].etag==merged[i].etag,eachindex(merged))
+    if !aligned && isempty(place)
+        for (i,element) in enumerate(merged);place[element.etag]=i;end
     end
-    return merged,length(keys),[_plugin_step_time(view,key[1]) for key in keys]
+    for (i,element) in enumerate(elements)
+        width=length(element.vals)
+        k=aligned ? i : isempty(place) ? length(merged)+1 :
+            get!(place,element.etag,length(merged)+1)
+        k>length(merged) && push!(merged,_PluginElement(element.kind,element.dim,
+            element.geo,element.vcoords,fill!(_plugin_values!(pool,steps*width),0.0),
+            element.ncomp,element.etag,element.bounds_coords))
+        target=merged[k].vals
+        length(target)==steps*width && copyto!(target,(step-1)*width+1,element.vals,1,width)
+    end
+    return merged
 end
 
 # The number of every step in the values of `_plugin_elements_all_steps`.
@@ -1596,7 +1607,8 @@ _plugin_view_models(view)=unique(get(view.model_contexts[key],:model_slot,nothin
 function _plugin_paired_elements(view,elements,other,others)
     models=(view.model_kind!==nothing)+(other.model_kind!==nothing)
     pairs=others
-    if models==2
+    if models==2 && !(length(others)==length(elements) &&
+            all(i->elements[i].etag==others[i].etag,eachindex(others)))
         place=Dict(element.etag=>element for element in others)
         pairs=[get(place,element.etag,nothing) for element in elements]
         any(isnothing,pairs) && _plugin_view_models(view)!=_plugin_view_models(other) &&
@@ -1654,33 +1666,54 @@ function _plugin_tangent_gradient(dim::Int,a,b,c,r)
 end
 
 # Spatial gradients at the corner nodes of a scalar or 3-component element
-# field for one step (upstream `element::interpolateGrad`): the entry
-# `(node-1)*3ncomp+3(comp-1)+axis` holds ∂v_comp/∂x_axis. Lines and surface
-# elements give the tangential gradient, points zero. `nothing` for other
-# component counts, missing corner values or a degenerate map.
-function _plugin_element_gradient(element::_PluginElement,step::Int)
-    nc=element.ncomp;ga=size(element.geo,2);va=size(element.vcoords,2)
-    (nc==1 || nc==3) && va>=ga && length(element.vals)>=step*va*nc || return nothing
-    out=zeros(3nc*ga)
-    element.kind===:point && return out
-    nodes=_PLUGIN_REFERENCE_NODES[element.kind];dim=element.dim
-    family=Val(_PLUGIN_KIND_FAMILY[element.kind])
-    for node in 1:ga
+# field for one step (upstream `element::interpolateGrad`), written to `out`
+# from `offset` on: the entry `(node-1)*3ncomp+3(comp-1)+axis` holds
+# ∂v_comp/∂x_axis. Lines and surface elements give the tangential gradient,
+# points zero. False for other component counts, missing corner values or a
+# degenerate map.
+function _plugin_element_gradient!(out,offset::Int,element::_PluginElement,step::Int)
+    nc=element.ncomp;kind=element.kind;nodes=size(element.geo,2)
+    sites=size(element.vcoords,2)
+    (nc==1 || nc==3) && sites>=nodes && length(element.vals)>=step*sites*nc || return false
+    kind===:tetrahedron && return _plugin_gradient_kernel!(out,offset,element,step,
+        _PLUGIN_REFERENCE_NODES.tetrahedron,Val(:tet),Val(3))
+    kind===:triangle && return _plugin_gradient_kernel!(out,offset,element,step,
+        _PLUGIN_REFERENCE_NODES.triangle,Val(:tri),Val(2))
+    kind===:line && return _plugin_gradient_kernel!(out,offset,element,step,
+        _PLUGIN_REFERENCE_NODES.line,Val(:lin),Val(1))
+    kind===:quadrangle && return _plugin_gradient_kernel!(out,offset,element,step,
+        _PLUGIN_REFERENCE_NODES.quadrangle,Val(:qua),Val(2))
+    kind===:hexahedron && return _plugin_gradient_kernel!(out,offset,element,step,
+        _PLUGIN_REFERENCE_NODES.hexahedron,Val(:hex),Val(3))
+    kind===:prism && return _plugin_gradient_kernel!(out,offset,element,step,
+        _PLUGIN_REFERENCE_NODES.prism,Val(:pri),Val(3))
+    kind===:pyramid && return _plugin_gradient_kernel!(out,offset,element,step,
+        _PLUGIN_REFERENCE_NODES.pyramid,Val(:pyr),Val(3))
+    fill!(@view(out[offset+1:offset+3nc*nodes]),0.0)
+    return true
+end
+
+function _plugin_gradient_kernel!(out,offset,element,step,nodes::NTuple{N},
+        family::Val{F},::Val{D}) where {N,F,D}
+    nc=element.ncomp;geo=element.geo;vals=element.vals
+    base=(step-1)*size(element.vcoords,2)*nc
+    # The gradient of an affine map is the same at every node.
+    for node in 1:(F in (:lin,:tri,:tet) ? 1 : N)
         dN=MeshFunctionSpaces._first_order_gradients(
             family,nodes[node]...,"API.plugin gradient",node)
-        a,b,c=ntuple(3) do k
-            k>dim ? (0.0,0.0,0.0) :
-                ntuple(axis->sum(element.geo[axis,i]*dN[i][k] for i in 1:ga),3)
-        end
+        derivative(value,k)=k>D ? 0.0 : sum(ntuple(i->value(i)*dN[i][k],Val(N)))
+        a,b,c=ntuple(k->ntuple(axis->derivative(i->geo[axis,i],k),Val(3)),Val(3))
         for comp in 1:nc
-            base=(step-1)*va*nc+comp-nc
-            r=ntuple(k->k>dim ? 0.0 : sum(element.vals[base+i*nc]*dN[i][k] for i in 1:ga),3)
-            g=_plugin_tangent_gradient(dim,a,b,c,r)
-            g===nothing && return nothing
-            for axis in 1:3;out[(node-1)*3nc+3(comp-1)+axis]=g[axis];end
+            r=ntuple(k->derivative(i->vals[base+(i-1)*nc+comp],k),Val(3))
+            g=_plugin_tangent_gradient(D,a,b,c,r)
+            g===nothing && return false
+            for axis in 1:3;out[offset+(node-1)*3nc+3(comp-1)+axis]=g[axis];end
         end
     end
-    return out
+    F in (:lin,:tri,:tet) && for node in 2:N
+        copyto!(out,offset+(node-1)*3nc+1,out,offset+1,3nc)
+    end
+    return true
 end
 
 function _plugin_exec_gradient(spec::_PluginSpec,caller::AbstractString)
@@ -1688,18 +1721,13 @@ function _plugin_exec_gradient(spec::_PluginSpec,caller::AbstractString)
     tag,view=_plugin_view(numbers,caller)
     _plugin_check_single_mesh(view,"Gradient") || return nothing
     elements,steps,times=_plugin_elements_all_steps(view,caller)
-    out=_PluginElement[]
+    out,pool=_plugin_results(elements,3)
     for element in elements
         # A scalar field gives a vector view, a vector field a tensor view.
         width=3element.ncomp*size(element.geo,2)
-        values=Vector{Float64}(undef,width*steps)
-        ok=true
-        for step in 1:steps
-            part=_plugin_element_gradient(element,step)
-            part===nothing && (ok=false;break)
-            copyto!(values,(step-1)*width+1,part,1,width)
-        end
-        ok || continue
+        values=_plugin_values!(pool,width*steps)
+        all(step->_plugin_element_gradient!(values,(step-1)*width,element,step),1:steps) ||
+            continue
         push!(out,_PluginElement(element.kind,element.dim,element.geo,
                                  element.geo,values,3element.ncomp,element.etag))
     end
@@ -1814,13 +1842,13 @@ const _PLUGIN_ISO_SUBEDGES=(NTuple{2,Int}[],
                           NTuple{2,Int}[(1,2),(1,3),(1,4),
                                         (2,3),(2,4),(3,4)])
 
-# Upstream `gradSimplex`: the exact gradient of the linear field defined by
-# the first four element nodes (Cramer solve; the zero vector on a
-# degenerate configuration).
-function _plugin_grad_simplex(coords,vals)
-    j11=coords[1,2]-coords[1,1];j12=coords[2,2]-coords[2,1];j13=coords[3,2]-coords[3,1]
-    j21=coords[1,3]-coords[1,1];j22=coords[2,3]-coords[2,1];j23=coords[3,3]-coords[3,1]
-    j31=coords[1,4]-coords[1,1];j32=coords[2,4]-coords[2,1];j33=coords[3,4]-coords[3,1]
+# Upstream `gradSimplex`: the exact gradient of the linear field with values
+# `vals` at the four `points` (Cramer solve; the zero vector on a degenerate
+# configuration).
+function _plugin_grad_simplex(points,vals)
+    j11,j12,j13=_plugin_sub3(points[2],points[1])
+    j21,j22,j23=_plugin_sub3(points[3],points[1])
+    j31,j32,j33=_plugin_sub3(points[4],points[1])
     det=j11*(j22*j33-j23*j32)-j12*(j21*j33-j23*j31)+j13*(j21*j32-j22*j31)
     det==0.0 && return (0.0,0.0,0.0)
     b1=vals[2]-vals[1];b2=vals[3]-vals[1];b3=vals[4]-vals[1]
@@ -1838,107 +1866,106 @@ function _plugin_levelset_kind(np::Int,volume::Int,numedges::Int)
         np==5 ? :pyramid : np==6 ? :prism : np==8 ? :hexahedron : nothing
 end
 
-# One element's levelset records as `(kind, points, weights)`, upstream's
-# `_cutAndAddElements`: every sub-simplex (`_PLUGIN_ISO_SIMPLICES`) scans its
-# edges for `levels[a]*levels[b] <= 0` crossings — the `la==lb` degenerate arm
-# emits the edge's first vertex — and `removeIdenticalNodes` keeps the first
-# crossing within a per-coordinate `1e-12` box. `levels` holds the
-# element-node levelset values (scalar representation minus the level); the
-# constant level shift leaves the orientation gradient unchanged. With
-# `volume` the record is the part of the sub-simplex where the levels have
-# that sign: the crossings followed by the vertices on that side.
-function _plugin_levelset_sections(element,levels;orient=nothing,volume::Int=0)
-    kind=element.kind;geo=element.geo
-    numedges=length(_PLUGIN_CUT_EDGES[kind])
-    out=Tuple{Symbol,Vector{NTuple{3,Float64}},
-              Vector{Vector{Tuple{Int,Float64}}}}[]
-    for simplex in _PLUGIN_ISO_SIMPLICES[kind]
-        points=NTuple{3,Float64}[];weights=Vector{Tuple{Int,Float64}}[]
-        origin=NTuple{2,Int}[]          # cut edge, or (vertex, 0)
-        function add(point,weight,from)
-            for seen in points
-                abs(seen[1]-point[1])<1e-12 && abs(seen[2]-point[2])<1e-12 &&
-                    abs(seen[3]-point[3])<1e-12 && return nothing
-            end
-            push!(points,point);push!(weights,weight);push!(origin,from)
-            return nothing
-        end
-        vertex(k)=add((geo[1,simplex[k]],geo[2,simplex[k]],geo[3,simplex[k]]),
-                      [(simplex[k],1.0),(simplex[k],0.0)],(k,0))
-        reorder!(order)=(permute!(points,order);permute!(weights,order);permute!(origin,order))
-        for (ea,eb) in _PLUGIN_ISO_SUBEDGES[length(simplex)]
-            a=simplex[ea];b=simplex[eb]
-            la=levels[a];lb=levels[b]
-            la*lb<=0.0 || continue
-            c=la==lb ? 0.0 : la/(la-lb)
-            # Upstream `InterpolateIso`: coef*(b-a)+a (no fused ops).
-            add((c*(geo[1,b]-geo[1,a])+geo[1,a],
-                 c*(geo[2,b]-geo[2,a])+geo[2,a],
-                 c*(geo[3,b]-geo[3,a])+geo[3,a]),[(a,1.0-c),(b,c)],(ea,eb))
-        end
-        np=length(points)
-        if np<=1 && volume!=0
-            # Not cut: keep the whole sub-simplex if it is on that side.
-            all(k->volume>0 ? !(levels[k]<0.0) : !(levels[k]>0.0),simplex) || continue
-            empty!(points);empty!(weights);empty!(origin)
-            for k in eachindex(simplex)
-                push!(points,(geo[1,simplex[k]],geo[2,simplex[k]],geo[3,simplex[k]]))
-                push!(weights,[(simplex[k],1.0),(simplex[k],0.0)])
-            end
-            whole=_plugin_levelset_kind(length(points),volume,
-                length(_PLUGIN_ISO_SUBEDGES[length(simplex)]))
-            push!(out,(whole,points,weights))
-            continue
-        end
-        # Upstream validity gates: 3-D elements emit only surface sections,
-        # 2-D only lines, and more than four crossings cannot order into a
-        # record (linear cases never exceed four after deduplication).
-        numedges>4 && np<3 && continue
-        numedges>1 && np<2 && continue
-        (np<1 || np>4) && continue
-        # Upstream `reorderQuad`: the edge-scan order reads a butterfly;
-        # swapping the last two vertices orders the quad.
-        np==4 && reorder!([1,2,4,3])
-        if volume==0
-            if np==3 || np==4
-                # MAP orientation: the emitted section's normal opposes the
-                # scalar gradient — upstream flips the polygon when the
-                # (p3-p1)x(p2-p1) normal already points along it. The gradient
-                # is the linear solve on THIS sub-simplex's four nodes (only a
-                # tetrahedron simplex can reach np >= 3), not the parent's
-                # first four — for a decomposed hex those can be coplanar. An
-                # `orient` callback overrides the gradient for fields whose
-                # orientation direction is not the affine fit (CutSphere's
-                # radial normal).
-                normal=_plugin_cross3(_plugin_sub3(points[3],points[1]),
-                                      _plugin_sub3(points[2],points[1]))
-                grad=orient!==nothing ? orient(points) :
-                    length(simplex)==4 ?
-                    _plugin_grad_simplex(
-                        [geo[axis,simplex[i]] for axis in 1:3,i in 1:4],
-                        (levels[simplex[1]],levels[simplex[2]],
-                         levels[simplex[3]],levels[simplex[4]])) :
-                    (0.0,0.0,0.0)
-                _plugin_dot3(grad,normal)>0.0 &&
-                    (reverse!(points);reverse!(weights))
-            end
-        else
-            cuts=np
-            for k in eachindex(simplex)
-                (volume<0 ? levels[simplex[k]]<0.0 : levels[simplex[k]]>0.0) && vertex(k)
-            end
-            np=length(points)
-            np==4 && numedges<=4 && reorder!([1,2,4,3])
-            np==6 && reorder!(_plugin_prism_order(origin,cuts))
-            # Upstream's flip of 2-D parts to the element's orientation (it
-            # also reverses clipped tetrahedra, which keep their volume sign).
-            side=length(simplex)>=3 ? levels[simplex[1]]*levels[simplex[3]] : 0.0
-            (np==3 && side>0.0 || np==4 && side<0.0) && (reverse!(points);reverse!(weights))
-        end
-        record=_plugin_levelset_kind(np,volume,numedges)
-        record===nothing || push!(out,(record,points,weights))
+# One level set record under construction: its points, the two nodes with their
+# weights that give the values at each, and the place of each in the
+# sub-simplex: the cut edge, or (vertex, 0).
+struct _PluginSection
+    points::Vector{NTuple{3,Float64}}
+    weights::Vector{NTuple{2,Tuple{Int,Float64}}}
+    origin::Vector{NTuple{2,Int}}
+end
+_PluginSection()=_PluginSection([],[],[])
+_plugin_clear!(s::_PluginSection)=foreach(empty!,(s.points,s.weights,s.origin))
+_plugin_reorder!(s::_PluginSection,order::Int...)=
+    foreach(v->permute!(v,collect(order)),(s.points,s.weights,s.origin))
+
+# Upstream `removeIdenticalNodes`: the first of points within a per-coordinate
+# `1e-12` box stays.
+function _plugin_add_cut!(s::_PluginSection,point,weight,from)
+    for seen in s.points
+        abs(seen[1]-point[1])<1e-12 && abs(seen[2]-point[2])<1e-12 &&
+            abs(seen[3]-point[3])<1e-12 && return s
     end
-    return out
+    push!(s.points,point);push!(s.weights,weight);push!(s.origin,from)
+    return s
+end
+
+# The levelset record of one sub-simplex (`_PLUGIN_ISO_SIMPLICES`) of an
+# element, upstream's `_cutAndAddElements`: the edges are scanned for
+# `levels[a]*levels[b] <= 0` crossings — the `la==lb` degenerate arm emits the
+# edge's first vertex. `levels` holds the element-node levelset values (scalar
+# representation minus the level); the constant level shift leaves the
+# orientation gradient unchanged. With `volume` the record is the part of the
+# sub-simplex where the levels have that sign: the crossings followed by the
+# vertices on that side. Returns the kind of the record in `s`, or `nothing`.
+function _plugin_levelset_section!(s::_PluginSection,geo,levels,simplex,numedges::Int,
+        orient,volume::Int)
+    _plugin_clear!(s)
+    for (ea,eb) in _PLUGIN_ISO_SUBEDGES[length(simplex)]
+        a=simplex[ea];b=simplex[eb]
+        la=levels[a];lb=levels[b]
+        la*lb<=0.0 || continue
+        c=la==lb ? 0.0 : la/(la-lb)
+        # Upstream `InterpolateIso`: coef*(b-a)+a (no fused ops).
+        _plugin_add_cut!(s,(c*(geo[1,b]-geo[1,a])+geo[1,a],
+             c*(geo[2,b]-geo[2,a])+geo[2,a],
+             c*(geo[3,b]-geo[3,a])+geo[3,a]),((a,1.0-c),(b,c)),(ea,eb))
+    end
+    np=length(s.points)
+    if np<=1 && volume!=0
+        # Not cut: keep the whole sub-simplex if it is on that side.
+        all(k->volume>0 ? !(levels[k]<0.0) : !(levels[k]>0.0),simplex) || return nothing
+        _plugin_clear!(s)
+        for k in simplex
+            push!(s.points,_plugin_col(geo,k));push!(s.weights,((k,1.0),(k,0.0)))
+        end
+        return _plugin_levelset_kind(length(simplex),volume,
+            length(_PLUGIN_ISO_SUBEDGES[length(simplex)]))
+    end
+    # Upstream validity gates: 3-D elements emit only surface sections,
+    # 2-D only lines, and more than four crossings cannot order into a
+    # record (linear cases never exceed four after deduplication).
+    numedges>4 && np<3 && return nothing
+    numedges>1 && np<2 && return nothing
+    (np<1 || np>4) && return nothing
+    # Upstream `reorderQuad`: the edge-scan order reads a butterfly;
+    # swapping the last two vertices orders the quad.
+    np==4 && _plugin_reorder!(s,1,2,4,3)
+    if volume==0
+        if np==3 || np==4
+            # MAP orientation: the emitted section's normal opposes the
+            # scalar gradient — upstream flips the polygon when the
+            # (p3-p1)x(p2-p1) normal already points along it. The gradient
+            # is the linear solve on THIS sub-simplex's four nodes (only a
+            # tetrahedron simplex can reach np >= 3), not the parent's
+            # first four — for a decomposed hex those can be coplanar. An
+            # `orient` callback overrides the gradient for fields whose
+            # orientation direction is not the affine fit (CutSphere's
+            # radial normal).
+            normal=_plugin_cross3(_plugin_sub3(s.points[3],s.points[1]),
+                                  _plugin_sub3(s.points[2],s.points[1]))
+            grad=orient!==nothing ? orient(s.points) :
+                length(simplex)==4 ?
+                _plugin_grad_simplex(map(k->_plugin_col(geo,k),simplex),map(k->levels[k],simplex)) :
+                (0.0,0.0,0.0)
+            _plugin_dot3(grad,normal)>0.0 && (reverse!(s.points);reverse!(s.weights))
+        end
+    else
+        cuts=np
+        for (k,node) in enumerate(simplex)
+            (volume<0 ? levels[node]<0.0 : levels[node]>0.0) &&
+                _plugin_add_cut!(s,_plugin_col(geo,node),((node,1.0),(node,0.0)),(k,0))
+        end
+        np=length(s.points)
+        np==4 && numedges<=4 && _plugin_reorder!(s,1,2,4,3)
+        np==6 && _plugin_reorder!(s,_plugin_prism_order(s.origin,cuts)...)
+        # Upstream's flip of 2-D parts to the element's orientation (it
+        # also reverses clipped tetrahedra, which keep their volume sign).
+        side=length(simplex)>=3 ? levels[simplex[1]]*levels[simplex[3]] : 0.0
+        (np==3 && side>0.0 || np==4 && side<0.0) &&
+            (reverse!(s.points);reverse!(s.weights))
+    end
+    return _plugin_levelset_kind(np,volume,numedges)
 end
 
 # Upstream `reorderPrism`: the vertex order of the prism between the crossings
@@ -1948,37 +1975,42 @@ end
 function _plugin_prism_order(origin::Vector{NTuple{2,Int}},cuts::Int)
     if cuts==3
         partner(i)=something(findfirst(k->origin[k][1] in origin[i],4:6),i)+3
-        return Int[1,2,3,partner(1),partner(2),partner(3)]
+        return 1,2,3,partner(1),partner(2),partner(3)
     end
     vertex=origin[5][1]
     first_end,second_end=vertex in origin[1] ? (5,6) : (6,5)
     near,far=vertex in origin[2] ? (2,4) : (4,2)
-    return Int[1,first_end,near,far,second_end,3]
+    return 1,first_end,near,far,second_end,3
 end
 
 # Append one element's levelset records to `out`, with the values of `source` at
 # the listed steps (0-based positions) interpolated along the cut edges.
-function _plugin_levelset_records!(out,element,levels,steps;source=element,orient=nothing,volume=0)
-    va=size(source.vcoords,2);nc=source.ncomp
-    for (kind,points,weights) in _plugin_levelset_sections(element,levels;orient,volume=Int(volume))
-        _plugin_record_type(kind,nc)===nothing && continue
-        arity=length(points)
-        geo=Matrix{Float64}(undef,3,arity)
-        for i in 1:arity,axis in 1:3
-            geo[axis,i]=points[i][axis]
-        end
-        vals=Vector{Float64}(undef,arity*nc*length(steps))
-        for (k,step) in enumerate(steps),i in 1:arity,comp in 1:nc
-            # Upstream value interpolation: v0 + c*(v1-v0).
-            a=weights[i][1][1];b=weights[i][2][1];c=weights[i][2][2]
-            v0=source.vals[step*va*nc+(a-1)*nc+comp]
-            vals[(k-1)*arity*nc+(i-1)*nc+comp]=
-                v0+c*(source.vals[step*va*nc+(b-1)*nc+comp]-v0)
-        end
-        push!(out,_PluginElement(kind,_PLUGIN_KIND_DIM[kind],geo,geo,
-                                 vals,nc,element.etag))
+function _plugin_levelset_records!(out,section,element,levels,steps;source=element,
+        orient=nothing,volume=0)
+    numedges=length(_PLUGIN_CUT_EDGES[element.kind])
+    for simplex in _PLUGIN_ISO_SIMPLICES[element.kind]
+        kind=_plugin_levelset_section!(section,element.geo,levels,simplex,numedges,orient,volume)
+        kind===nothing || _plugin_record_type(kind,source.ncomp)===nothing ||
+            push!(out,_plugin_levelset_element(kind,section,element,source,steps))
     end
     return out
+end
+
+function _plugin_levelset_element(kind,section,element,source,steps)
+    va=size(source.vcoords,2);nc=source.ncomp;arity=length(section.points)
+    geo=Matrix{Float64}(undef,3,arity)
+    for i in 1:arity,axis in 1:3
+        geo[axis,i]=section.points[i][axis]
+    end
+    vals=Vector{Float64}(undef,arity*nc*length(steps))
+    for (k,step) in enumerate(steps),i in 1:arity,comp in 1:nc
+        # Upstream value interpolation: v0 + c*(v1-v0).
+        (a,_),(b,c)=section.weights[i]
+        v0=source.vals[step*va*nc+(a-1)*nc+comp]
+        vals[(k-1)*arity*nc+(i-1)*nc+comp]=
+            v0+c*(source.vals[step*va*nc+(b-1)*nc+comp]-v0)
+    end
+    return _PluginElement(kind,_PLUGIN_KIND_DIM[kind],geo,geo,vals,nc,element.etag)
 end
 
 # Access to a view by step, each step on its own mesh: the numbers of the
@@ -1996,6 +2028,19 @@ function _plugin_step_reader(view,caller::AbstractString)
         (first(_plugin_model_elements(view,(step,view.model_kind),caller)),0) : nothing
 end
 
+# The values of `level` at the nodes of an element, or `nothing` if they show
+# that the element gives no record: they have one sign, which is not that of
+# `volume`. The square of the smallest guards against products that underflow.
+function _plugin_levels!(buffer,level::F,element,step,volume) where {F}
+    resize!(buffer,size(element.geo,2));low=Inf;high=-Inf
+    for node in eachindex(buffer)
+        value=Float64(level(element,node,step));buffer[node]=value
+        low=min(low,value);high=max(high,value)
+    end
+    nearest=low>0 ? low : high<0 ? high : 0.0
+    return nearest*nearest>0 && volume*nearest<=0 ? nothing : buffer
+end
+
 # Common part of CutPlane, CutSphere and Isosurface: publish the sections where
 # `level(element,node,step)` is zero. One view `*_Levelset` holds every step.
 # If the level set moves with the values, or the steps lie on different meshes,
@@ -2004,12 +2049,14 @@ function _plugin_levelset!(level::F,numbers,caller;orient=nothing,moving::Bool=f
     volume=_mesh_query_integer(Int(numbers["ExtractVolume"]),caller,"ExtractVolume")
     _,view=_plugin_view(numbers,caller)
     name=view.name*"_Levelset"
-    levels(element,step)=[level(element,node,step) for node in axes(element.geo,2)]
+    buffer=Float64[];section=_PluginSection()
     if !moving && length(_plugin_view_models(view))<=1
         elements,steps,times=_plugin_elements_all_steps(view,caller)
         out=_PluginElement[]
         for element in elements
-            _plugin_levelset_records!(out,element,levels(element,0),0:steps-1;orient,volume)
+            levels=_plugin_levels!(buffer,level,element,0,volume)
+            levels===nothing ||
+                _plugin_levelset_records!(out,section,element,levels,0:steps-1;orient,volume)
         end
         _plugin_extract_emit(name,out,-1,steps,times,caller)
         return nothing
@@ -2043,8 +2090,9 @@ function _plugin_levelset!(level::F,numbers,caller;orient=nothing,moving::Bool=f
         out=_PluginElement[]
         for (element,source) in zip(elements,sources)
             source===nothing && continue
-            _plugin_levelset_records!(out,element,levels(element,position),at:at;
-                                      source,orient,volume)
+            levels=_plugin_levels!(buffer,level,element,position,volume)
+            levels===nothing ||
+                _plugin_levelset_records!(out,section,element,levels,at:at;source,orient,volume)
         end
         _plugin_extract_emit(name*"_$step",out,-1,1,[_plugin_step_time(view,step)],caller)
     end
@@ -2617,14 +2665,10 @@ function _plugin_exec_matheval(spec::_PluginSpec,caller::AbstractString)
     # `PhysicalGroup > 0` filters by the owning entity's physical tags like
     # the upstream `ge->physicals` scan; list views carry no entity records
     # (the upstream `ge == nullptr` branch), so the filter drops everything.
-    entity_lookup=nothing
-    if pgroup>0 && view.model_kind!==nothing
-        keys=_plugin_model_keys(view)
-        slot=view.model_contexts[first(keys)].model_slot
-        mesh_context=_plugin_model_mesh_context(slot,_plugin_model_contexts(),caller)
-        entity_lookup=(mesh_context.mesh,nothing,mesh_context.public,slot.model)
-    end
-    drop_all=pgroup>0 && entity_lookup===nothing
+    slot=view.model_kind===nothing || pgroup<=0 ? nothing :
+        view.model_contexts[first(_plugin_model_keys(view))].model_slot
+    lookup=slot===nothing ? nothing :
+        _plugin_model_mesh_context(slot,_plugin_model_contexts(),caller)
     vars=_PluginEvalVars(zeros(9),zeros(9))
     # Union of every referenced `F<tag>` across all component expressions;
     # each tag binds the matching `v`/`w` component buffer.
@@ -2633,75 +2677,73 @@ function _plugin_exec_matheval(spec::_PluginSpec,caller::AbstractString)
     bindings=Tuple(SizeField._MEFieldBinding(
         tag,_PluginEvalField(tag<16 ? tag+1 : tag-15,tag>=16))
         for tag in tagset)
-    out=_PluginElement[]
-    for (eindex,element) in enumerate(elements)
-        va=size(element.vcoords,2);ga=size(element.geo,2);nc=element.ncomp
-        # The emitted record repeats the element's own shape; only primary
-        # node layouts fit our list record catalog.
-        va==ga || continue
-        type=_plugin_record_type(element.kind,ncomp2)
-        type===nothing && continue
-        drop_all && continue
-        if entity_lookup!==nothing
-            mesh,class,public,model=entity_lookup
-            index=_plugin_element_index(mesh,public,element.etag)
-            entity=index==0 ? nothing :
-                _plugin_element_entity(mesh,class,index)
-            phys=Int[]
-            entity!==nothing && (phys=try
-                model_physical_groups_for_entity(model,entity[1],entity[2])
-            catch err
-                err isa InterruptException && rethrow()
-                Int[]
-            end)
-            pgroup in phys || continue
+    function in_group(element)
+        pgroup>0 || return true
+        lookup===nothing && return false
+        index=_plugin_element_index(lookup.mesh,lookup.public,element.etag)
+        entity=index==0 ? nothing : _plugin_element_entity(lookup.mesh,nothing,index)
+        entity===nothing && return false
+        return pgroup in try
+            model_physical_groups_for_entity(slot.model,entity[1],entity[2])
+        catch err
+            err isa InterruptException && rethrow()
+            Int[]
         end
-        vals=Vector{Float64}(undef,va*ncomp2*length(emit_positions))
-        for (ei,pos) in enumerate(emit_positions)
-            stepnum=stepnums[pos]
-            step2num=ots<0 ? stepnum : ots
-            step2pos=findfirst(==(step2num),ostepnums)
-            for node in 1:va
-                fill!(vars.v,0.0);fill!(vars.w,0.0)
-                for comp in 1:nc
-                    vars.v[comp]=element.vals[
-                        (pos-1)*va*nc+(node-1)*nc+comp]
-                end
-                x=element.vcoords[1,node];y=element.vcoords[2,node]
-                z=element.vcoords[3,node]
-                if interpolate
-                    acc=_plugin_probe_at(sampler,(x,y,z),step2num,caller;
-                                         dimension=dimension)
-                    acc===nothing || copyto!(vars.w,1,acc,1,
-                                             min(9,length(acc)))
-                elseif step2pos!==nothing && pairs[eindex]!==nothing
-                    oe=pairs[eindex]
-                    oa=size(oe.vcoords,2);onc=oe.ncomp
-                    for comp in 1:onc
-                        vars.w[comp]=oe.vals[
-                            (step2pos-1)*oa*onc+(node-1)*onc+comp]
-                    end
-                end
-                for (c,prog) in enumerate(progs)
-                    vals[(ei-1)*va*ncomp2+(node-1)*ncomp2+c]=try
-                        SizeField._eval_matheval_entity(
-                            prog,x,y,z,bindings,vars)
-                    catch err
-                        err isa InterruptException && rethrow()
-                        throw(ArgumentError(
-                            "$caller: cannot evaluate $(exprs[c]) at " *
-                            "($x,$y,$z): $err"))
-                    end
-                end
-            end
-        end
-        push!(out,_PluginElement(element.kind,element.dim,element.vcoords,
-                                 element.vcoords,vals,ncomp2,element.etag))
     end
+    # The emitted record repeats the element's own shape; only primary
+    # node layouts fit our list record catalog.
+    kept=findall(element->size(element.vcoords,2)==size(element.geo,2) &&
+        _plugin_record_type(element.kind,ncomp2)!==nothing && in_group(element),elements)
+    sources=[(pos,findfirst(==(ots<0 ? stepnums[pos] : ots),ostepnums)) for pos in emit_positions]
+    probe=interpolate ? ((p,pos)->_plugin_probe_at(sampler,p,ots<0 ? stepnums[pos] : ots,caller;
+                                                    dimension)) : nothing
+    out=_plugin_matheval_records(elements,kept,pairs,probe,sources,progs,exprs,bindings,vars,caller)
     emit_times=[times[pos] for pos in emit_positions]
     _plugin_extract_emit(view.name*"_MathEval",out,-1,
                          length(emit_positions),emit_times,caller)
     return nothing
+end
+
+# The elements `kept` with the values of `progs` at their nodes. `sources` lists
+# the position of each emitted step and that of the step that gives `w`, which
+# comes from the element of `pairs` or, if set, from `probe(point, position)`.
+function _plugin_matheval_records(elements,kept,pairs,probe,sources,progs,exprs,bindings,vars,caller)
+    ncomp=length(progs);out=sizehint!(_PluginElement[],length(kept))
+    pool=sizehint!(Float64[],ncomp*length(sources)*
+        sum(index->size(elements[index].vcoords,2),kept;init=0))
+    for index in kept
+        element=elements[index];sites=size(element.vcoords,2);nc=element.ncomp
+        vals=_plugin_values!(pool,sites*ncomp*length(sources))
+        for (emitted,(position,otherposition)) in enumerate(sources),node in 1:sites
+            fill!(vars.v,0.0);fill!(vars.w,0.0)
+            for comp in 1:nc
+                vars.v[comp]=element.vals[((position-1)*sites+node-1)*nc+comp]
+            end
+            x,y,z=_plugin_col(element.vcoords,node)
+            if probe!==nothing
+                found=probe((x,y,z),position)
+                found===nothing || copyto!(vars.w,1,found,1,min(9,length(found)))
+            elseif otherposition!==nothing
+                other=pairs[index]
+                other===nothing || for comp in 1:other.ncomp
+                    vars.w[comp]=other.vals[((otherposition-1)*size(other.vcoords,2)+node-1)*
+                                            other.ncomp+comp]
+                end
+            end
+            for (comp,prog) in enumerate(progs)
+                vals[((emitted-1)*sites+node-1)*ncomp+comp]=try
+                    SizeField._eval_matheval_entity(prog,x,y,z,bindings,vars)
+                catch err
+                    err isa InterruptException && rethrow()
+                    throw(ArgumentError(
+                        "$caller: cannot evaluate $(exprs[comp]) at ($x,$y,$z): $err"))
+                end
+            end
+        end
+        push!(out,_PluginElement(element.kind,element.dim,element.vcoords,
+                                 element.vcoords,vals,ncomp,element.etag))
+    end
+    return out
 end
 
 # ---- Scal2Vec -----------------------------------------------------------------------------
@@ -2723,7 +2765,7 @@ function _plugin_pack_components!(spec,options,plugin,caller)
     reference=views[first_set][2];ncomp=length(options)
     elements,steps,times=_plugin_elements_all_steps(reference,caller)
     stepnums=_plugin_step_numbers(reference,steps)
-    packed=[zeros(size(element.vcoords,2)*ncomp*steps) for element in elements]
+    packed=_plugin_zero_values([size(element.vcoords,2)*ncomp*steps for element in elements])
     for (comp,(tag,view)) in enumerate(views)
         view===nothing && continue
         others,osteps,_=view===reference ? (elements,steps,times) :
@@ -2739,13 +2781,7 @@ function _plugin_pack_components!(spec,options,plugin,caller)
             position===nothing && view.model_kind===nothing && osteps>0 && (position=1)
             position===nothing && throw(ArgumentError(
                 "$caller: view tag $tag has no time step $step"))
-            for (element,other,vals) in zip(elements,pairs,packed)
-                va=size(element.vcoords,2);oa=size(other.vcoords,2);onc=other.ncomp
-                for node in 1:va
-                    vals[((s-1)*va+node-1)*ncomp+comp]=
-                        other.vals[((position-1)*oa+node-1)*onc+1]
-                end
-            end
+            _plugin_store_component!(packed,elements,pairs,comp,ncomp,s,position)
         end
     end
     out=[_PluginElement(element.kind,element.dim,element.vcoords,element.vcoords,
@@ -2753,6 +2789,19 @@ function _plugin_pack_components!(spec,options,plugin,caller)
          if size(element.vcoords,2)==size(element.geo,2)]
     _plugin_extract_emit(spec.strings["NameNewView"],out,-1,steps,times,caller)
     return nothing
+end
+
+# Component 0 of the elements `sources` at step `position` becomes component
+# `comp` of `ncomp` at step `step` of `packed`.
+function _plugin_store_component!(packed,elements,sources,comp,ncomp,step,position)
+    for (i,vals) in enumerate(packed)
+        sites=size(elements[i].vcoords,2);source=sources[i]::_PluginElement
+        for node in 1:sites
+            vals[((step-1)*sites+node-1)*ncomp+comp]=
+                source.vals[((position-1)*size(source.vcoords,2)+node-1)*source.ncomp+1]
+        end
+    end
+    return packed
 end
 
 # ---- corner component gradients ------------------------------------------------
@@ -2774,18 +2823,18 @@ function _plugin_exec_divergence(spec::_PluginSpec,caller::AbstractString)
     tag,view=_plugin_view(numbers,caller)
     _plugin_check_single_mesh(view,"Divergence") || return nothing
     elements,steps,times=_plugin_elements_all_steps(view,caller)
-    out=_PluginElement[]
+    out,pool=_plugin_results(elements,1/3);grad=zeros(72)
     for element in elements
         # Upstream `numComp` gate: only 3-component elements are processed.
         element.ncomp==3 || continue
         _plugin_record_type(element.kind,1)===nothing && continue
         ga=size(element.geo,2)
         size(element.vcoords,2)>=ga || continue
-        vals=Vector{Float64}(undef,ga*steps)
+        vals=_plugin_values!(pool,ga*steps)
         ok=true
         for step in 1:steps
-            grad=_plugin_element_gradient(element,step)
-            if grad===nothing;ok=false;break;end
+            ok=_plugin_element_gradient!(grad,0,element,step)
+            ok || break
             for node in 1:ga
                 vals[(step-1)*ga+node]=grad[9node-8]+grad[9node-4]+grad[9node]
             end
@@ -2806,25 +2855,24 @@ end
 function _plugin_curl_scan(view,caller,plugin_name::AbstractString)
     _plugin_check_single_mesh(view,plugin_name) || return nothing
     elements,steps,times=_plugin_elements_all_steps(view,caller)
-    out=_PluginElement[]
+    out,pool=_plugin_results(elements,1);grad=zeros(72)
     for element in elements
         element.ncomp==3 || continue
         _plugin_record_type(element.kind,3)===nothing && continue
         ga=size(element.geo,2)
         size(element.vcoords,2)>=ga || continue
-        vals=Vector{Float64}(undef,ga*3*steps)
+        vals=_plugin_values!(pool,ga*3*steps)
         ok=true
         for step in 1:steps
-            grad=_plugin_element_gradient(element,step)
-            if grad===nothing;ok=false;break;end
+            ok=_plugin_element_gradient!(grad,0,element,step)
+            ok || break
             for node in 1:ga
-                gx,gy,gz=(@view(grad[9node-9+3comp-2:9node-9+3comp]) for comp in 1:3)
-                # curl = (∂v_z/∂y - ∂v_y/∂z, ∂v_x/∂z - ∂v_z/∂x,
-                #         ∂v_y/∂x - ∂v_x/∂y)
+                # ∂v_comp/∂x_axis
+                g(comp,axis)=grad[9(node-1)+3(comp-1)+axis]
                 base=(step-1)*ga*3+(node-1)*3
-                vals[base+1]=gz[2]-gy[3]
-                vals[base+2]=gx[3]-gz[1]
-                vals[base+3]=gy[1]-gx[2]
+                vals[base+1]=g(3,2)-g(2,3)
+                vals[base+2]=g(1,3)-g(3,1)
+                vals[base+3]=g(2,1)-g(1,2)
             end
         end
         ok || continue
@@ -2907,22 +2955,22 @@ function _plugin_exec_lambda2(spec::_PluginSpec,caller::AbstractString)
     # cannot identify same-numbered elements across meshes.
     _plugin_check_single_mesh(view,"Lambda2") || return nothing
     elements,steps,times=_plugin_elements_all_steps(view,caller)
-    out=_PluginElement[]
+    out,pool=_plugin_results(elements,1/3);grads=zeros(72)
+    g=zeros(3,3);a=zeros(3,3)
     for element in elements
         nc=element.ncomp
         nc in (3,9) || continue
         _plugin_record_type(element.kind,1)===nothing && continue
         ga=size(element.geo,2);va=size(element.vcoords,2)
         va>=ga || continue
-        vals=Vector{Float64}(undef,ga*steps)
+        vals=_plugin_values!(pool,ga*steps)
         ok=true
         for step in 1:steps
-            grads=nc==3 ? _plugin_element_gradient(element,step) : nothing
-            nc==3 && grads===nothing && (ok=false;break)
+            nc==3 && (ok=_plugin_element_gradient!(grads,0,element,step))
+            ok || break
             for node in 1:ga
                 # The velocity gradient g[i][j] = ∂v_i/∂x_j, read straight
                 # from the stored tensor for 9-component records.
-                g=Matrix{Float64}(undef,3,3)
                 if nc==9
                     for i in 1:3,j in 1:3
                         g[i,j]=element.vals[
@@ -2935,7 +2983,6 @@ function _plugin_exec_lambda2(spec::_PluginSpec,caller::AbstractString)
                 end
                 # A[m][n] = Σ_l sym[m][l]·sym[l][n] + asym[m][l]·asym[l][n]
                 # over the symmetric/antisymmetric halves of g.
-                a=zeros(3,3)
                 for m in 1:3,n in 1:3
                     acc=0.0
                     for l in 1:3
@@ -3077,15 +3124,14 @@ function _plugin_exec_eigenvalues(spec::_PluginSpec,caller::AbstractString)
     _plugin_check_single_mesh(view,"Eigenvalues") || return nothing
     elements,steps,times=_plugin_elements_all_steps(view,caller)
     out=(_PluginElement[],_PluginElement[],_PluginElement[])
+    pool=Float64[];a=zeros(3,3)
     for element in elements
         element.ncomp==9 || continue
         _plugin_record_type(element.kind,1)===nothing && continue
         ga=size(element.geo,2);va=size(element.vcoords,2)
         va>=ga || continue
-        vals=(Vector{Float64}(undef,ga*steps),Vector{Float64}(undef,ga*steps),
-              Vector{Float64}(undef,ga*steps))
+        vals=ntuple(_->_plugin_values!(pool,ga*steps),3)
         for step in 1:steps,node in 1:ga
-            a=Matrix{Float64}(undef,3,3)
             base=(step-1)*va*9+(node-1)*9
             for i in 1:3,j in 1:3
                 a[i,j]=element.vals[base+3(i-1)+j]
@@ -3225,13 +3271,13 @@ function _plugin_exec_harmonic_to_time(spec::_PluginSpec,caller::AbstractString)
         _native_mesh_input_error_locked("nSteps should be > 0")
         return nothing
     end
-    out=_PluginElement[]
+    out=_PluginElement[];pool=Float64[]
     for element in elements
         nc=element.ncomp
         _plugin_record_type(element.kind,nc)===nothing && continue
         ga=size(element.geo,2);va=size(element.vcoords,2)
         va>=ga || continue
-        vals=Vector{Float64}(undef,ga*nc*nsteps)
+        vals=_plugin_values!(pool,ga*nc*nsteps)
         for k in 0:nsteps-1
             p=iszero(frequency) ? 0.0 : 2.0*pi*nperiods*k/nsteps
             cp=cos(p);sp=tsign*sin(p)
@@ -4776,7 +4822,7 @@ function _plugin_exec_summation(spec::_PluginSpec,caller::AbstractString)
         views[k][4][findfirst(==(step),stepnums[k])]
     end for step in allsteps]
     nsteps=length(allsteps)
-    sums=[zeros(size(element.vcoords,2)*element.ncomp*nsteps) for element in elements]
+    sums=_plugin_zero_values([size(element.vcoords,2)*element.ncomp*nsteps for element in elements])
     for ((view,others,_,_),ostepnums) in zip(views,stepnums)
         pairs=_plugin_paired_elements(rview,elements,view,others)
         if pairs===nothing
@@ -6507,7 +6553,7 @@ function _n2ff_dshape(kind::Symbol,u::Float64,v::Float64)
 end
 
 # `element::getJacobian` — |∂x/∂u| for lines, |∂x/∂u × ∂x/∂v| for surfaces.
-function _n2ff_jac(kind::Symbol,geo::Matrix{Float64},u::Float64,v::Float64)
+function _n2ff_jac(kind::Symbol,geo::AbstractMatrix{Float64},u::Float64,v::Float64)
     du,dv=_n2ff_dshape(kind,u,v)
     jx=0.0;jy=0.0;jz=0.0;kx=0.0;ky=0.0;kz=0.0
     for i in 1:length(du)
@@ -6521,7 +6567,7 @@ end
 
 # `element::integrate(&vals[comp], 3)`: nodal field interpolated by the linear
 # shape functions and summed over the element's fixed Gauss points.
-function _n2ff_integrate(kind::Symbol,geo::Matrix{Float64},
+function _n2ff_integrate(kind::Symbol,geo::AbstractMatrix{Float64},
                          vals::AbstractVector{Float64},comp::Int)
     sum=0.0
     if kind===:line
@@ -6548,7 +6594,7 @@ function _n2ff_integrate(kind::Symbol,geo::Matrix{Float64},
 end
 
 # `normal3points`/`normal2points` (Numeric.cpp) — unit normals.
-function _n2ff_normal(coords::Matrix{Float64},numnodes::Int)
+function _n2ff_normal(coords::AbstractMatrix{Float64},numnodes::Int)
     if numnodes>2
         t1=(coords[1,2]-coords[1,1],coords[2,2]-coords[2,1],coords[3,2]-coords[3,1])
         t2=(coords[1,3]-coords[1,1],coords[2,3]-coords[2,1],coords[3,3]-coords[3,1])

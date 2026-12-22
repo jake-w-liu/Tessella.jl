@@ -164,6 +164,8 @@ end
         option.setNumber(tensor,"TensorType",1);option.setNumber(tensor,"ForceNumComponents",3)
         for (i,component) in enumerate((0,4,8));option.setNumber(tensor,"ComponentMap$(i-1)",component);end
         @test read_all(tensor)[3:4] ≈ [5.0990195,10.34408] rtol=1e-7
+        mesh.clear() # a model without elements has no extent
+        @test read_all(nodal)[5:10] == [fill(floatmax(),3);fill(-floatmax(),3)]
     finally
         gmsh.finalize()
     end
