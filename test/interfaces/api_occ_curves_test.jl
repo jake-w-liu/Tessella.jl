@@ -63,6 +63,32 @@ end
     quarters === nothing || @test mass(1, ellipse) ≈ quarters * quarter rtol = 1e-12
 end
 
+# A B-spline whose last point is its first is periodic and has one vertex of its
+# own. Points of Gmsh 4.15.2, whose lengths are up to 2e-4 off the exact ones here.
+@testset "closed B-spline of $n points, $o" for (n, o, hi, start, inside, length_) in (
+        (5, (;), 5, [0.9, 0.15, 0], [0.7698666666666667, 1.2443333333333333, 0.17705], 4.112265285195904),
+        (3, (; degree=4), 3, [0.9, 0.15, 0], [0.5491, 0.31335, 0], 2.054647125924889),
+        (5, (; weights=[1, 2, 1, 1, 3, 1]), 5, [0.94, 0.09, 0], [0.6614628333085059, 1.1939222404290184, 0.15824519588857439], 4.030804017423897),
+        (5, (; degree=3, knots=[0, 1, 3, 4], multiplicities=[2, 1, 2, 2]), 4, [0.5, 0, 0], [0.9141861111111111, 1.046225, 0.12946666666666667], 3.9642605087531497))
+    fresh()
+    p = [occ.add_point(x...) for x in ((0, 0, 0), (1, 0, 0), (1.4, 0.9, 0), (0.5, 1.5, 0.3), (-0.3, 0.8, 0))[1:n]]
+    c = occ.add_bspline([p; p[1]]; o...)
+    occ.synchronize()
+    @test collect(bounds(c)) == [0, hi]
+    @test value(c, 0) ≈ value(c, hi) ≈ start && value(c, 1.7) ≈ inside
+    @test mass(1, c) ≈ length_ rtol = 1e-11
+    @test length(A.model.get_entities(0)) == n + 1 && isempty(A.model.get_boundary([(1, c)]))
+    @test_throws "multiplicity" occ.add_bspline([p; p[1]]; knots=[0, 1, 3, 4], multiplicities=[2, 1, 1, 1])
+end
+@testset "a face within a closed B-spline is cut" begin
+    fresh()
+    p = [occ.add_point(x...) for x in ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0))]
+    face = occ.add_plane_surface([occ.add_wire([occ.add_bspline([p; p[1]])])])
+    whole = mass(2, face)
+    out, _ = occ.cut([(2, face)], [(2, occ.add_rectangle(0.5, -1, 0, 3, 3))])
+    @test only(mass(e...) for e in out) ≈ whole / 2 rtol = 1e-8
+end
+
 @testset "ellipse: values, curvature, box, projection" begin
     fresh()
     e = occ.add_ellipse(1, 2, 3, 4, 2)

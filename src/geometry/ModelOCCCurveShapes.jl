@@ -17,9 +17,8 @@ function _model_occ_add_curve!(m::GeoModel,points,family;tag=-1,degree=3,
         push!(point_ids,id)
         push!(poles,kernel.shapes[id].geometry.point)
     end
-    family===:bspline && first(tags)==last(tags) && throw(ArgumentError(
-        "$caller: periodic copied OCC Curve construction is not implemented"))
-    curve=_model_occ_curve_geometry(family,poles;degree,weights,knots,multiplicities,caller)
+    curve=_model_occ_curve_geometry(family,poles;degree,weights,knots,multiplicities,caller,
+        periodic=family===:bspline && first(tags)==last(tags))
     endpoint_tolerance=_finite_scalar(tolerance,caller,"geometric tolerance")
     endpoint_tolerance>=0.0 || throw(ArgumentError("$caller: geometric tolerance must be nonnegative"))
     lower,upper=_model_occ_curve_bounds(curve)
@@ -28,7 +27,10 @@ function _model_occ_add_curve!(m::GeoModel,points,family;tag=-1,degree=3,
         (sqrt(sum((first(_model_occ_curve_d2(curve,lower))[axis]-first(poles)[axis])^2 for axis in 1:3))<=endpoint_tolerance &&
          sqrt(sum((first(_model_occ_curve_d2(curve,upper))[axis]-last(poles)[axis])^2 for axis in 1:3))<=endpoint_tolerance &&
          sqrt(sum((first(poles)[axis]-last(poles)[axis])^2 for axis in 1:3))>endpoint_tolerance)
-    shape_ids=_model_occ_reserve_shapes(kernel,reuse ? 1 : 3,caller)
+    # the two ends of a closed curve are one vertex
+    ends=reuse ? () : _occ_modulus(_arc_sub(first(_model_occ_curve_d2(curve,lower)),
+        first(_model_occ_curve_d2(curve,upper))))<=_OCC_CONFUSION ? (lower,) : (lower,upper)
+    shape_ids=_model_occ_reserve_shapes(kernel,length(ends)+1,caller)
     pending=Tuple{Int,Int,UInt64,_ModelOCCShape}[]
     endpoints=if reuse
         UInt64[first(point_ids),last(point_ids)]
@@ -37,12 +39,12 @@ function _model_occ_add_curve!(m::GeoModel,points,family;tag=-1,degree=3,
         maximum<=typemax(Int32)-2 || throw(ArgumentError(
             "$caller: OCC endpoint tag allocation exceeds Int32"))
         size=kernel.shapes[first(point_ids)].geometry.mesh_size
-        for (ordinal,parameter) in enumerate((lower,upper))
+        for (ordinal,parameter) in enumerate(ends)
             point=first(_model_occ_curve_d2(curve,parameter))
             push!(pending,(0,maximum+ordinal,shape_ids[ordinal],
                 _ModelOCCShape(0,(point=point,mesh_size=size),UInt64[])))
         end
-        UInt64[shape_ids[1],shape_ids[2]]
+        UInt64[shape_ids[1],shape_ids[length(ends)]]
     end
     kind=family===:bezier ? :tensor_bezier : :tensor_bspline
     push!(pending,(1,allocated,shape_ids[end],
