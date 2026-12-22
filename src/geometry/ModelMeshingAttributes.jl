@@ -18,9 +18,14 @@ using ..FEMLinearSolvers: _fem_solve_spd
 
 function _mesh_attr_entity!(m::GeoModel,dim::Int,tag::Int,caller::AbstractString;
                             allow_discrete::Bool=false)
-    haskey(m.discrete,(dim,tag)) && return allow_discrete ? nothing :
+    record=get(m.discrete,(dim,tag),nothing)
+    if record!==nothing
+        # Once `create_geometry!` gave it a geometry, a discrete entity is
+        # meshed like any other.
+        (allow_discrete || record.geometry_parametrized) && return nothing
         throw(ArgumentError(
             "$caller: ($dim,$tag) is a discrete entity with no parametrization"))
+    end
     entities=_model_entity_dictionary(m,dim)
     haskey(entities,tag) || throw(ArgumentError(
         "$caller: unknown entity ($dim,$tag)"))
@@ -116,6 +121,8 @@ function set_transfinite_surface!(m::GeoModel,tag,arrangement="Left",
     caller="set_transfinite_surface!"
     t=_tag(tag,caller,2)
     _mesh_attr_entity!(m,2,t,caller)
+    haskey(m.discrete,(2,t)) && throw(ArgumentError(
+        "$caller: transfinite meshing of discrete Surface[$t] is not supported"))
     arrangement isa AbstractString || throw(ArgumentError(
         "$caller: arrangement must be a string"))
     mode=get(_TRANSFINITE_ARRANGEMENTS,String(arrangement),:left)

@@ -306,4 +306,45 @@ end
     end
 end
 
+# A merged STL sets the default size, 0.1 of the model's diagonal. Each curve
+# made from it has at least MinimumCurveNodes segments and takes a transfinite
+# constraint. Segments of the edges of an open cone of n facets, from Gmsh 4.15.2
+# (a closed one is cut in two along another line than Gmsh's).
+@testset "curves of a merged STL take Gmsh's sizes: $n, $min_size, $transfinite" for (n, min_size, transfinite, segments) in (
+        (12, 0, 0, [18]), (12, 100, 0, [3]), (12, 0, 7, [6]), (8, 100, 0, fill(3, 16)),
+        (8, 0, 0, [fill(3, 8); fill(7, 8)]), (6, 0, 0, [fill(4, 6); fill(7, 6)]))
+    path = joinpath(mktempdir(), "cone.stl")
+    base(i) = (cospi(2mod(i, n) / n), sinpi(2mod(i, n) / n), 0.0)
+    open(path, "w") do io
+        println(io, "solid cone")
+        for i in 1:n
+            println(io, "facet normal 0 0 0\nouter loop")
+            foreach(p -> println(io, "vertex ", join(p, " ")), (base(i), base(i + 1), (0.0, 0.0, 2.0)))
+            println(io, "endloop\nendfacet")
+        end
+        println(io, "endsolid cone")
+    end
+    API.initialize()
+    try
+        API.option("General.Terminal", 0)
+        API.merge(path)
+        API.mesh.classify_surfaces(40 * pi / 180, true, true, pi)
+        API.mesh.create_geometry()
+        API.option("Mesh.MeshSizeMin", min_size)
+        curves = [t for (_, t) in API.model.get_entities(1)]
+        transfinite > 0 && foreach(t -> API.mesh.set_transfinite_curve(t, transfinite), curves)
+        API.mesh.generate(2)
+        @test sort([length(only(API.mesh.get_elements(1, t)[2])) for t in curves]) == segments
+        # The triangles leave only the base open.
+        edges = Dict{NTuple{2,UInt},Int}()
+        for (a, b, c) in eachcol(reshape(only(API.mesh.get_elements(2)[3]), 3, :)), e in ((a, b), (b, c), (c, a))
+            edges[minmax(e...)] = get(edges, minmax(e...), 0) + 1
+        end
+        @test count(==(1), values(edges)) == (length(segments) == 1 ? only(segments) : n * minimum(segments))
+        @test maximum(values(edges)) <= 2
+    finally
+        API.finalize()
+    end
+end
+
 end

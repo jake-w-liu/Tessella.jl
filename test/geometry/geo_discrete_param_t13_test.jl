@@ -174,17 +174,17 @@ end
         halves=patches(sphere,0.35,1,1)
         @test length(halves)==2 && all(last,halves)
         @test all(half->abs(first(half)-134)<=10,halves)
-        # A coarse torus whose patches are not disks for the frontal mesher.
+        # A coarse torus: Algorithm 6 leaves two of its 18 patches invalid.
         torus=joinpath(directory,"torus.stl")
         API.initialize()
         try
             API.option("General.Terminal",0)
-            API.model.occ.add_torus(0,0,0,1,0.2);API.model.occ.synchronize()
+            API.model.occ.add_torus(0,0,0,1,0.25);API.model.occ.synchronize()
             API.option("Mesh.MeshSizeMax",0.3);API.mesh.generate(2);API.write(torus)
         finally
             API.finalize()
         end
-        kept=patches(torus,0.35,6,0);switched=patches(torus,0.35,6,1)
+        kept=patches(torus,0.45,6,0);switched=patches(torus,0.45,6,1)
         @test !all(last,kept)
         @test count(last,switched)>count(last,kept)
         @test all(k->!last(kept[k]) || kept[k]==switched[k],eachindex(kept))

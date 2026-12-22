@@ -972,6 +972,9 @@ end
 function _model_minimum_curve_segments(m::GeoModel,curve::Integer,
                                        options::_ModelMesh1DOptions,
                                        caller::AbstractString)
+    # `discreteEdge::minimumMeshSegments` is `MinCurveNodes` itself, whatever
+    # the polyline: a closed one still makes a triangle.
+    haskey(m.discrete,(1,Int(curve))) && return options.min_curve_nodes
     kind=_curve_type(m,Int(curve))
     occ=get(m.curve_geometry,curve,nothing)
     is_occ=occ!==nothing && hasproperty(occ,:occ)
@@ -1903,6 +1906,36 @@ function _model_discrete_curve_bgm(m::GeoModel,curve::Integer,u::Float64,xyz,
     return lc*options.lc_factor
 end
 
+# A transfinite discrete Curve: the positions its law gives a straight Line of
+# the same length, measured along the polyline.
+function _model_discrete_curve_transfinite_params(m::GeoModel,curve::Int,geometry,spec,
+                                                  options,caller::AbstractString)
+    points=geometry.points;parameters=geometry.parameters
+    arc=zeros(length(points))
+    for i in 2:length(points)
+        arc[i]=arc[i-1]+_model_point_distance(points[i-1],points[i])
+    end
+    total=arc[end]
+    (isfinite(total) && total>0.0) || throw(ArgumentError(
+        "$caller: Curve[$curve] has nonpositive or nonfinite geometric length"))
+    line=GeoModel()
+    line.points[1]=(0.0,0.0,0.0);line.points[2]=(total,0.0,0.0)
+    line.curves[curve]=(1,2);line.meshing=m.meshing
+    fractions=_model_curve_transfinite_native_params(line,curve,0.0,1.0,spec,caller,options)
+    segment=1
+    result=map(fractions) do fraction
+        s=fraction*total
+        while segment<length(points)-1 && arc[segment+1]<s
+            segment+=1
+        end
+        span=arc[segment+1]-arc[segment]
+        along=span>0.0 ? clamp((s-arc[segment])/span,0.0,1.0) : 0.0
+        parameters[segment]+along*(parameters[segment+1]-parameters[segment])
+    end
+    result[1]=geometry.t0;result[end]=geometry.t1
+    return result
+end
+
 # Discrete-curve re-meshing (`discreteEdge::mesh` when `_discretization` is
 # non-empty): grade through the stored frame parametrization. Closed
 # discrete loops (a single boundary vertex) mesh `closed` like upstream.
@@ -1910,6 +1943,10 @@ function _model_discrete_curve_grade_params(m::GeoModel,curve::Integer,
                                             record::DiscreteEntity,
                                             options::_ModelMesh1DOptions,
                                             caller::AbstractString)
+    spec=get(m.meshing.transfinite_curves,Int(curve),nothing)
+    geometry=spec===nothing ? nothing : _model_discrete_curve_geometry(m,curve)
+    geometry===nothing || return _model_discrete_curve_transfinite_params(
+        m,Int(curve),geometry,spec,options,caller)
     _,frames=_discrete_eval_setup(m,1,curve,caller)
     t0,t1=_model_curve_param_bounds(m,curve,caller)
     γ=u->_discrete_curve_point(frames,u,caller)
