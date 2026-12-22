@@ -270,4 +270,101 @@ end
     end
 end
 
+@testset "scripts read the data options of their views" begin
+    names=["Min","Max","MinVisible","MaxVisible","MinX","MinY","MinZ","MaxX","MaxY","MaxZ",
+        "NbTimeStep","Time","TimeStep"]
+    show(i)="Printf(\""*join(fill("%g",13)," ")*"\","*join(("View[$i].$name" for name in names),",")*");\n"
+    steps="View \"a\" { TIME{0,.5,2}; SP(0,0,0){1,5,9}; SP(1,2,3){-2,7,4}; };\n"
+    # What a script prints, and what `after` finds when it has run.
+    function printed(text;before=()->nothing,after=nothing,read=g.open)
+        session() do
+            mktempdir() do dir
+                before()
+                write(joinpath(dir,"view.geo"),text)
+                g.logger.start()
+                read(joinpath(dir,"view.geo"))
+                lines=[chopprefix(line,"Direct: ") for line in g.logger.get() if startswith(line,"Direct: ")]
+                g.logger.stop()
+                return after===nothing ? lines : (lines,after())
+            end
+        end
+    end
+    numbers(names...)=[g.view.option.getNumber(first(g.view.getTags()),name) for name in names]
+    # The step and the time select each other, and the extrema follow.
+    changes=[""=>"-2 9 -2 1 0 0 0 1 2 3 3 0 0",
+        "View[0].TimeStep=1;"=>"-2 9 5 7 0 0 0 1 2 3 3 0.5 1",
+        "View[0].TimeStep=5;"=>"-2 9 -2 1 0 0 0 1 2 3 3 0 0",
+        "View[0].TimeStep=-1;"=>"-2 9 4 9 0 0 0 1 2 3 3 2 2",
+        "View[0].Time=.6;"=>"-2 9 5 7 0 0 0 1 2 3 3 0.5 1",
+        "View[0].Time=-3;"=>"-2 9 5 7 0 0 0 1 2 3 3 0.5 1",
+        "View[0].TimeStep+=1;"=>"-2 9 4 9 0 0 0 1 2 3 3 2 2",
+        "View[0].NbTimeStep=7;View[0].Min=3;View[0].MaxX=7;View[0].MinVisible=8;"=>
+            "-2 9 4 9 0 0 0 1 2 3 3 2 2"]
+    @test printed(steps*join(change*"\n"*show(0) for (change,_) in changes);
+        after=()->numbers("TimeStep","Time","MinVisible","MaxVisible"))==(last.(changes),[2,2,4,9])
+    # Two steps have time 0: setting it selects the first, though it is set.
+    @test printed(replace(steps,"0,.5,2"=>"0,0,1")*
+        "View[0].TimeStep=1;\n"*show(0)*"View[0].Time=0;\n"*show(0))==
+        ["-2 9 5 7 0 0 0 1 2 3 3 0 1","-2 9 -2 1 0 0 0 1 2 3 3 0 0"]
+    # Loops and conditions right after the view.
+    @test printed(steps*"If(View[0].Max>3)\nPrintf(\"max\");\nEndIf\n")==["max"]
+    @test printed(steps*"If(PostProcessing.NbViews==1)\nPrintf(\"one\");\nEndIf\n")==["one"]
+    @test printed(steps*"If(StrCmp(View[0].Name,\"a\")==0)\nPrintf(\"a\");\nEndIf\n")==["a"]
+    @test printed(steps*"For k In {1:View[0].NbTimeStep}\nPrintf(\"%g\",k);\nEndFor\n")==["1","2","3"]
+    # Vectors count with their norm and tensors with their von Mises value.
+    # `ForceNumComponents` and `TensorType` change what is visible.
+    kinds=["View \"v\" { VP(0,0,0){3,4,0}; VP(1,0,0){0,1,-7}; };"=>"5 7.07107 5 7.07107 0 0 0 1 0 0 1 0 0",
+        "View[0].ForceNumComponents=1;View[0].ComponentMap0=1;"=>"5 7.07107 1 4 0 0 0 1 0 0 1 0 0",
+        "Delete View[0];View \"t\" { TP(0,0,0){1,0,0,0,2,0,0,0,3}; TP(0,0,2){0,4,0,1,0,0,0,0,0}; };"=>
+            "1.73205 5.04975 1.73205 5.04975 0 0 0 0 0 2 1 0 0",
+        "View[0].TensorType=2;"=>"1.73205 5.04975 2 3 0 0 0 0 0 2 1 0 0",
+        "Delete View[0];View \"n\" { T3(5,6,7,0){\"hello\",\"there\"}; };"=>
+            "1e+200 -1e+200 1e+200 -1e+200 5 6 7 5 6 7 2 0 0"]
+    @test printed(join(change*"\n"*show(0) for (change,_) in kinds))==last.(kinds)
+    # Views that share, lose or change their data keep their own step.
+    @test printed(steps*"View[0].TimeStep=1;\nAlias View[0];\nView[1].TimeStep=2;\n"*join(show.(0:1)))==
+        ["-2 9 5 7 0 0 0 1 2 3 3 0.5 1","-2 9 4 9 0 0 0 1 2 3 3 2 2"]
+    @test printed("View \"b\" { SP(0,0,0){1}; };\n"*steps*
+        "View[1].TimeStep=2;\nDelete View[0];\n"*show(0))==["-2 9 4 9 0 0 0 1 2 3 3 2 2"]
+    @test printed("View \"t\" { ST(0,0,0,1,0,0,0,1,0){1,2,3}; };\n"*show(0)*
+        "Plugin(Transform).Tx=5;\nPlugin(Transform).View=0;\nPlugin(Transform).Run;\n"*show(0))==
+        ["1 3 1 3 0 0 0 1 1 0 1 0 0","1 3 1 3 5 0 0 6 1 0 1 0 0"]
+    # A new name holds for every statement that follows.
+    @test printed(steps*"View[0].Name=\"x\";\nPlugin(MathEval).View=0;\nPlugin(MathEval).Run;\n"*
+        "Printf(StrCat(View[0].Name,\"|\",View[1].Name));\n";
+        after=()->[g.view.option.getString(tag,"Name") for tag in g.view.getTags()])==
+        (["x|x_MathEval"],["x","x_MathEval"])
+    @test printed(replace(steps,"\"a\""=>"\"b\"")*steps*
+        "View[0].Name=\"x\";\nView[1].Name=\"x\";\nCombine ElementsByViewName;\n"*
+        "Printf(\"%g\",PostProcessing.NbViews);\nPrintf(View[0].Name);\n")==["1","x_Combine"]
+    # A merged script reads and changes the views of the session.
+    function view()
+        tag=g.view.add("s")
+        g.view.addListData(tag,"SP",2,[0,0,0,1,5,9,1,2,3,-2,7,4])
+        g.view.option.setNumber(tag,"TimeStep",1)
+        g.view.option.setNumber(tag,"IntervalsType",3)
+    end
+    @test printed("Printf(\"%g %g\",View[0].IntervalsType,PostProcessing.NbViews);\n"*show(0)*
+        "View[0].TimeStep=2;\nView[0].Name=\"r\";\n";before=view,read=g.merge,
+        after=()->[numbers("TimeStep","Time","MinVisible","MaxVisible","IntervalsType");
+            g.view.option.getString(first(g.view.getTags()),"Name")])==
+        (["3 1","-2 9 5 7 0 0 0 1 2 3 3 1 1"],[2,2,4,9,3,"r"])
+    # `Save` lists the options that are not at their defaults. Gmsh also names
+    # the file of the view.
+    mktempdir() do dir
+        saved(text)=session() do
+            write(joinpath(dir,"view.geo"),text*"Save \"view.opt\";\n")
+            g.open(joinpath(dir,"view.geo"))
+            sort([line for line in readlines(joinpath(dir,"view.opt")) if startswith(line,"View[")])
+        end
+        @test saved(steps*"View[0].TimeStep=1;\nView[0].IntervalsType=3;\nView[0].Name=\"x\";\n")==
+            ["View[0]."*line*";" for line in ("IntervalsType = 3","Max = 9","MaxVisible = 7","MaxX = 1",
+                "MaxY = 2","MaxZ = 3","Min = -2","MinVisible = 5","Name = \"x\"","NbTimeStep = 3",
+                "Time = 0.5","TimeStep = 1")]
+        @test saved("View \"b\" { ST(0,0,0,1,0,0,0,1,5){1,2,3}; };\n")==
+            ["View[0]."*line*";" for line in ("Max = 3","MaxVisible = 3","MaxX = 1","MaxY = 1","MaxZ = 5",
+                "Min = 1","MinVisible = 1","Name = \"b\"","Time = 0")]
+    end
+end
+
 end

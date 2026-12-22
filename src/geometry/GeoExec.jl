@@ -113,7 +113,7 @@ using ..IO: _geo_fix_relative_path, _geo_print_list_of_double
 using ..IO: _geo_vsnprintf_expand
 using ..IO: _geo_string_rhs, _geo_eval_string_list
 using ..IO: _geo_matching_delim, _GEO_COLOR_NAMES, _geo_braced_end
-using ..IO: _geo_option_number
+using ..IO: _geo_option_number, _geo_option_string
 using ..IO: _geo_msg_error!, _geo_eof_error!, _geo_context_has_variable
 using ..IO: _msg_log_write
 using ..IO: _geo_exec_struct_def!
@@ -1294,7 +1294,6 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
         end
         params=GeoParams(values...)
     end
-    _geo_apply_view_names!(context)
     _execution_context_callback===nothing || _execution_context_callback(context,allocator_state)
     return GeoExecution(model,mesh,params,transfinite_tri,context.values,
                         context.lists,context.strings,
@@ -1691,11 +1690,6 @@ function _exec_geo_statements!(m::GeoModel,statements::Vector{String},
             # `Geometry.OldNewReg` option.
             m.old_newreg=!iszero(something(_geo_option_number(
                 context,"Geometry",0,"OldNewReg"),1.0))
-            # Live `PostProcessing.NbViews` for `View[PostProcessing.NbViews-1]`.
-            nviews=length(get(_GEO_EXEC_VIEWS,context,()))
-            nviews>0 && _geo_apply_view_names!(context)
-            get(context.option_numbers,("PostProcessing",0,"NbViews"),0.0)==nviews ||
-                _geo_sync_view_options!(context)
             # `_GeoSyntaxAbort` marks an upstream *syntax error* — the bison
             # parser records it, drops the statement and resumes at the next
             # one. The allocator observer is skipped: the statement did not
@@ -13695,19 +13689,6 @@ function _geo_retag_view(view,tag;name=view.name)
         interpolations=view.interpolations,scheme_positions=view.scheme_positions)
 end
 
-# `View[i].Name` is the view's own name (`PViewData::setName`/`getName`): the
-# option is filled from the view list, and an assignment renames the view.
-function _geo_apply_view_names!(context::_GeoNumericContext)
-    store=get(_GEO_EXEC_VIEWS,context,())
-    for (index,view) in enumerate(store)
-        name=get(context.option_strings,("View",index-1,"Name"),nothing)
-        (name===nothing || name==view.name) && continue
-        view isa _GeoSessionView ? (view.data.name=name) :
-            (store[index]=_geo_retag_view(view,view.tag;name))
-    end
-    return nothing
-end
-
 # The numbers of one `.pos` record inside a `.geo` View block. A list of
 # plain decimal literals (the whole of a written view) is read directly; any
 # other list goes through the expression evaluator, which on a large view
@@ -13793,40 +13774,6 @@ function _geo_exec_view_block!(m::GeoModel,line::AbstractString,
     store=get!(_GEO_EXEC_VIEWS,context,Any[])
     for view in views
         push!(store,_geo_retag_view(view,_geo_next_view_tag!(context)))
-    end
-    return nothing
-end
-
-# Read-only data options of the current view list: `PostProcessing.NbViews`
-# and each `View[i].Min`/`Max`/`NbTimeStep` (`PViewData::getMin/getMax` over
-# every step — the norm for vectors and tensors), refreshed whenever the view
-# count changes (tutorials/t8.geo divides by `View[v0].Max`).
-function _geo_sync_view_options!(context::_GeoNumericContext)
-    store=get(_GEO_EXEC_VIEWS,context,())
-    context.option_numbers[("PostProcessing",0,"NbViews")]=Float64(length(store))
-    for (index,view) in enumerate(store)
-        context.option_strings[("View",index-1,"Name")]=String(view.name)
-        lo=Inf;hi=-Inf;steps=1
-        try
-            steps=max(1,length(view.time))
-            for element in view.elements
-                values=element.values
-                for node in axes(values,2),step in axes(values,3)
-                    v=size(values,1)==1 ? values[1,node,step] :
-                        sqrt(sum(abs2,@view values[:,node,step]))
-                    isfinite(v) || continue
-                    lo=min(lo,v);hi=max(hi,v)
-                end
-            end
-        catch err
-            err isa InterruptException && rethrow()
-            # model-backed API views carry no list records here
-            continue
-        end
-        isfinite(lo) || (lo=hi=0.0)
-        context.option_numbers[("View",index-1,"Min")]=lo
-        context.option_numbers[("View",index-1,"Max")]=hi
-        context.option_numbers[("View",index-1,"NbTimeStep")]=Float64(steps)
     end
     return nothing
 end
@@ -14814,16 +14761,28 @@ end
 # window, graphics or build information, so those lines do not appear.
 function _geo_changed_option_lines(context::_GeoNumericContext)
     prefix(family,index)=family=="View" ? "View[$index]." : family*"."
+    # A view answers for its name and for the options that describe its data.
+    strings=copy(context.option_strings);numbers=copy(context.option_numbers)
+    nviews=length(get(_GEO_EXEC_VIEWS,context,()))
+    numbers[("PostProcessing",0,"NbViews")]=nviews
+    for index in 0:nviews-1
+        for member in keys(_GEO_STRING_OPTION_TABLE["View"])
+            strings[("View",index,member)]=_geo_option_string(context,"View",index,member,"")
+        end
+        for member in keys(_GEO_NUMBER_OPTION_TABLE["View"])
+            numbers[("View",index,member)]=_geo_option_number(context,"View",index,member)
+        end
+    end
     lines=Tuple{Int,Int,Int,String,String}[]
     order=Dict(family=>i for (i,family) in enumerate(
         ("General","Geometry","Mesh","Solver","PostProcessing","View","Print")))
     add(family,index,kind,member,text)=haskey(order,family) &&
         push!(lines,(order[family],index,kind,member,prefix(family,index)*text))
-    for ((family,index,member),value) in context.option_strings
+    for ((family,index,member),value) in strings
         default=get(get(_GEO_STRING_OPTION_TABLE,family,Dict{String,String}()),member,nothing)
         value==default || add(family,index,1,member,"$member = \"$value\";")
     end
-    for ((family,index,member),value) in context.option_numbers
+    for ((family,index,member),value) in numbers
         default=get(get(_GEO_NUMBER_OPTION_TABLE,family,Dict{String,Float64}()),member,nothing)
         (default===nothing || value==default) ||
             add(family,index,2,member,"$member = $(@sprintf("%.16g",value));")
