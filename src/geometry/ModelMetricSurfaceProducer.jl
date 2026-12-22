@@ -2421,8 +2421,40 @@ function _metric_parametric_split_helpers(lift)
     return (split=split,candidates=candidates,fan=fan)
 end
 
+# A map from (u,v) to three numbers, without its type. The type of a chart
+# spells out every field of the record of its face, so each kind of face
+# compiled the refinement core again, for about 4 s.
+struct _MetricChartMap
+    root::Any               # keeps the map alive at the address `data`
+    data::Ptr{Cvoid}
+    entry::Ptr{Cvoid}
+end
+function _metric_chart_entry(map::F,u::Float64,v::Float64) where {F}
+    a,b,c=map(u,v)
+    return (Float64(a),Float64(b),Float64(c))
+end
+@generated _metric_chart_pointer(::Type{F}) where {F}=
+    :(@cfunction(_metric_chart_entry,NTuple{3,Float64},(Ref{$F},Float64,Float64)))
+function _MetricChartMap(map::F) where {F<:Function}
+    root=Base.cconvert(Ref{F},map)
+    data=Ptr{Cvoid}(Base.unsafe_convert(Ref{F},root))
+    return _MetricChartMap((root,map),data,_metric_chart_pointer(F))
+end
+@inline function (chart::_MetricChartMap)(u,v)
+    root=chart.root
+    GC.@preserve root ccall(chart.entry,NTuple{3,Float64},
+        (Ptr{Cvoid},Float64,Float64),chart.data,u,v)
+end
+
+# All curved faces have charts of this one type.
+function _metric_curved_chart(lift::_MetricChartMap,metric,normal)
+    helpers=_metric_parametric_split_helpers(lift)
+    return (lift=lift,metric=_MetricChartMap(metric),split=helpers.split,
+        candidates=helpers.candidates,fan=helpers.fan,normal=_MetricChartMap(normal))
+end
+
 function _metric_occ_chart(sg,field,tag)
-    lift=(u,v)->_occ_surface_point(sg,u,v)
+    lift=_MetricChartMap((u,v)->_occ_surface_point(sg,u,v))
     function metric(u,v)
         _,du,dv=_occ_surface_d1(sg,u,v)
         p=_occ_surface_point(sg,u,v)
@@ -2442,9 +2474,7 @@ function _metric_occ_chart(sg,field,tag)
         _,du,dv=_occ_surface_d1(sg,u,v)
         return _b3cross(du,dv)
     end
-    helpers=_metric_parametric_split_helpers(lift)
-    return (lift=lift,metric=metric,split=helpers.split,
-        candidates=helpers.candidates,fan=helpers.fan,normal=normal)
+    return _metric_curved_chart(lift,metric,normal)
 end
 
 # The built-in ruled patch's own chart: `_ruled_surface_point` evaluates the
@@ -2453,7 +2483,7 @@ end
 # GFace, whose `parBounds` domain and `point(u,v)` evaluator are exactly these
 # records.
 function _metric_ruled_chart(m,tag,field,caller)
-    lift=(u,v)->_ruled_surface_point(m,tag,u,v,caller)
+    lift=_MetricChartMap((u,v)->_ruled_surface_point(m,tag,u,v,caller))
     function metric(u,v)
         du,dv=_ruled_jacobian(m,tag,u,v,caller)
         p=lift(u,v)
@@ -2464,9 +2494,7 @@ function _metric_ruled_chart(m,tag,field,caller)
         du,dv=_ruled_jacobian(m,tag,u,v,caller)
         return _b3cross(du,dv)
     end
-    helpers=_metric_parametric_split_helpers(lift)
-    return (lift=lift,metric=metric,split=helpers.split,
-        candidates=helpers.candidates,fan=helpers.fan,normal=normal)
+    return _metric_curved_chart(lift,metric,normal)
 end
 
 # A single OCC chart can use the same retained Curve and embedded-edge
@@ -3335,6 +3363,7 @@ function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
          incidence=incidence,boundary=boundary,
          local_sizes=local_adaptation ? _meshadapt_vertex_sizes(m,tag,options,
              coordinates,cells,owners) : nothing,
+         collapsed_groups=nothing, # the same type as for an OCC face
          numbers=numbers,owners=owners,node_parameters=node_parameters,
          retained=retained,birth_rows=birth_rows,
          labels=labels,node_max=next,cell_max=cell_max)
