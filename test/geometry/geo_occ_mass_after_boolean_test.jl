@@ -23,4 +23,21 @@ using Test,Tessella
     @test ex.values["v"]≈7.0 rtol=1e-12
     @test ex.lists["c"]≈fill((8-1.5)/7,3) rtol=1e-12
 end
+
+# Gmsh's own 1e-7 around a body of size 2^-20 makes its default element size a
+# tenth larger; a cone of a .geo file lacked it (22 lines). Counts of Gmsh 4.15.2.
+@testset "lines of $name, size 2^$e" for (name, body, whole, small) in (
+        ("a cone", "Cone(1) = {0,0,0,0,0,s,.5*s,.2*s};", 34, 27),
+        ("a cylinder", "Cylinder(1) = {0,0,0,0,0,s,.3*s};", 38, 17),
+        ("a sphere", "Sphere(1) = {0,0,0,s};", 10, 9)),
+        (e, lines) in ((0, whole), (-20, small))
+    path = joinpath(mktempdir(), "body.geo")
+    write(path, "SetFactory(\"OpenCASCADE\");\ns = 2^($e);\n$body\nMesh 1;\n")
+    g = Tessella.gmsh
+    g.initialize(); g.clear()
+    g.option.setNumber("General.Terminal", 0)
+    g.open(path)
+    @test length(only(g.model.mesh.getElements(1)[2])) == lines
+    g.finalize()
+end
 end
