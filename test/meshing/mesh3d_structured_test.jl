@@ -1,0 +1,128 @@
+module Mesh3DStructuredTest
+# Meshes that are right by construction, refinement to a size, and Boolean
+# operations on surfaces. Volumes come from the formulas of the solids.
+include("mesh3d_common.jl")
+
+@testset "mesh_box" begin
+    for hmax in (3.0, 1.0, 0.6)
+        @test boundary_euler(check(mesh_box(0, 4, 0, 4, 0, 4; hmax), 64; boundary=96, edge=hmax)) == 2
+    end
+    box = (-1.0, 2.0, 0.0, 5.0, 1.0, 3.0)
+    m = check(mesh_box(box...; hmax=0.8), 30; boundary=62, edge=0.8)
+    @test vcat(collect.(bounding_box(m))...) ≈ [-1, 0, 1, 2, 5, 3]
+    @test minimum(first(tet_dihedral_extrema(corners(m, t)...)) for t in eachcol(m.tets)) > 0.6      # 45° in a cube
+    @test maximum(tet_radius_edge(corners(m, t)...) for t in eachcol(m.tets)) < 1
+    @test mesh_crc(mesh_box(box...; hmax=0.8)) == mesh_crc(m)
+    # Opposite sides have the same triangles, as periodic boundaries need.
+    for axis in 1:3
+        low, high = box[2axis-1], box[2axis]
+        side(value) = Set(Set(round.(p .- ntuple(k -> k == axis ? value : 0.0, 3); digits=9) for p in corners(m, f))
+            for f in first(boundary_faces(m.tets)) if all(p -> isapprox(p[axis], value; atol=1e-12), corners(m, f)))
+        @test side(low) == side(high)
+        @test !isempty(side(low))
+    end
+    for (limits, hmax) in (((0, 0, 0, 1, 0, 1), 0.5), ((0, 1, 0, 1, 0, 1), 0.0), ((0, 1, 0, 1, 0, 1), -1.0), ((0, 1, 0, 1, 0, 1), Inf),
+            ((0, 1, 0, 1, 0, 1), true), ((true, 1, 0, 1, 0, 1), 1))
+        @test_throws ArgumentError mesh_box(limits...; hmax)
+    end
+end
+
+@testset "mesh_box_regions: $name" for (name, regions, hmax, volumes, euler) in (
+        ("a box in a box", [BoxRegion(0, 6, 0, 6, 0, 6, 1), BoxRegion(1, 5, 1, 5, 1, 5, 2)], 1.5, [152, 64], 2),
+        ("a hole", [BoxRegion(0, 6, 0, 6, 0, 6, 1), BoxRegion(2, 4, 2, 4, 2, 4, 0)], 1.5, [208], 4),
+        ("two boxes side by side", [BoxRegion(0, 2, 0, 2, 0, 2, 1), BoxRegion(2, 4, 0, 2, 0, 2, 1)], 1.0, [16], 2),
+        ("a thin slot", [BoxRegion(0, 20, 0, 10, 0, 10, 1), BoxRegion(9.9, 10.1, 0, 10, 0, 10, 2)], 1.0, [1980, 20], 2),
+        ("a winding trace", [BoxRegion(-0.5, 4.5, -0.5, 4.5, -0.5, 1, 2), BoxRegion(0, 4, 0, 0.5, 0, 0.5, 1),
+            BoxRegion(3.5, 4, 0, 4, 0, 0.5, 1), BoxRegion(0.5, 3.5, 3.5, 4, 0, 0.5, 1), BoxRegion(0.5, 1, 0.5, 4, 0, 0.5, 1)],
+            1.0, [0.25 * (4 + 3.5 + 3 + 3), 37.5 - 0.25 * 13.5], 2))
+    m = check(mesh_box_regions(regions; hmax), sum(volumes); edge=hmax)
+    @test [volume(m, tag) for tag in eachindex(volumes)] ≈ volumes
+    @test Set(m.tet_tag) == Set(eachindex(volumes))
+    @test boundary_euler(m) == euler
+end
+
+@testset "mesh_cylinder" begin
+    # The volume is that of the prism inside. Near the axis of a small cylinder
+    # tetrahedra were once dropped for their size.
+    for (axis, radius, height, hmax) in (((0, 0, 1), 2.0, 4.0, 2.0), ((0, 0, 1), 2.0, 4.0, 0.6), ((1, 1, 1), 1.5, 3.0, 1.0),
+            ((0, 0, 1), 5e-4, 9e-5, 5.2e-5))
+        n = max(3, ceil(Int, 2π * radius / (hmax / sqrt(3))))
+        m = check(mesh_cylinder((1.0, 2.0, 3.0), Float64.(axis), radius, height; hmax),
+            n / 2 * radius^2 * sin(2π / n) * height; edge=hmax)
+        @test boundary_euler(m) == 2
+    end
+    zero, up = (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)
+    for (base, axis, radius, height, hmax) in ((zero, up, 0.0, 1.0, 0.5), (zero, up, 1.0, 1.0, 0.0), (zero, (Inf, 0.0, 0.0), 1.0, 1.0, 1.0),
+            (zero, zero, 1.0, 1.0, 0.5), ((true, 0, 0), (0, 0, 1), 1, 1, 1), ((0, 0, 0), (0, 0, 1), true, 1, 1))
+        @test_throws ArgumentError mesh_cylinder(base, axis, radius, height; hmax)
+    end
+    @test_throws ArgumentError cylinder_surface(zero, zero, 1.0, 1.0)
+end
+
+@testset "mesh_sized_extrude" begin
+    loop(first, last) = [(i, i == last ? first : i + 1) for i in first:last]
+    x, y = first.(L_SHAPE), last.(L_SHAPE)
+    for hmax in (0.6, 0.25)
+        check(mesh_sized_extrude(x, y, loop(1, 6), 0.0, 1.0; hmax), 3; boundary=14, edge=hmax)
+    end
+    check(mesh_sized_extrude([0.0, 4, 4, 0, 1.5, 2.5, 2.5, 1.5], [0.0, 0, 4, 4, 1.5, 1.5, 2.5, 2.5], [loop(1, 4); loop(5, 8)],
+        0.0, 2.0; hmax=0.6), 30; boundary=70, edge=0.6)
+    for (top, hmax) in ((1.0, -1.0), (1.0, Inf), (0.0, 0.5))
+        @test_throws ArgumentError mesh_sized_extrude(x, y, loop(1, 6), 0.0, top; hmax)
+    end
+end
+
+@testset "refine_to_size" begin
+    box = mesh_box(0, 3, 0, 3, 0, 3; hmax=3.0)
+    check(refine_to_size(box, 0.6), 27; boundary=54, edge=0.6)
+    regions = mesh_box_regions([BoxRegion(0, 2, 0, 1, 0, 1, 1), BoxRegion(2, 5, 0, 1, 0, 1, 2)]; hmax=1.0)
+    m = check(refine_to_size(regions, 0.5), 5; edge=0.5)
+    @test [volume(m, tag) for tag in 1:2] ≈ [2, 3]
+    # Every part of a cell keeps its tag.
+    source = Mesh(Float64[0 1 0 0; 0 0 1 0; 0 0 0 1]; segs=Int32[1; 2;;], tris=Int32[1; 2; 3;;], tets=Int32[1; 2; 3; 4;;],
+        seg_tag=Int32[7], tri_tag=Int32[8], tet_tag=Int32[9])
+    m = check(refine_to_size(source, 0.75), 1 / 6; edge=0.75)
+    @test (m.seg_tag, m.tri_tag) == ([7, 7], [8, 8, 8, 8])
+    @test all(==(9), m.tet_tag)
+    for size in (Inf, -1.0, true)
+        @test_throws ArgumentError refine_to_size(source, size)
+    end
+    for options in ((max_nodes=true,), (max_tets=1.0,), (max_nodes=4,), (max_tets=1,), (max_work_tets=1,), (max_segments=1,),
+            (max_triangles=1,))
+        @test_throws ArgumentError refine_to_size(source, 0.75; options...)
+    end
+end
+
+@testset "mesh_boolean" begin
+    A = box_surface(0, 4, 0, 4, 0, 4)
+    bore = cylinder_surface((2.0, 2.0, -1.0), (0.0, 0.0, 1.0), 1.0, 6.0; nθ=16)
+    # A thin bore through the wall of a case.
+    case = box_surface(0, 22, 0, 14, 0, 30)
+    pin = cylinder_surface((17.0, -1.0, 15.0), (0.0, 1.0, 0.0), 0.21, 16.0; nθ=12)
+    for (a, b, operation, expected) in (
+            (A, box_surface(2, 6, 0, 4, 0, 4), :union, 96), (A, box_surface(2, 6, 0, 4, 0, 4), :intersection, 32),
+            (A, box_surface(2, 6, 0, 4, 0, 4), :difference, 32), (A, box_surface(2, 6, 2, 6, 0, 4), :union, 112),
+            (A, box_surface(2, 6, 2, 6, 0, 4), :difference, 48), (A, box_surface(2, 6, 2, 6, 2, 6), :union, 120),
+            (A, box_surface(2, 6, 2, 6, 2, 6), :intersection, 8), (A, box_surface(2, 6, 2, 6, 2, 6), :difference, 56),
+            (A, bore, :difference, 64 - 8 * sinpi(1 / 8) * 4), (case, pin, :difference, 22 * 14 * 30 - 6 * 0.21^2 * sinpi(1 / 6) * 14))
+        surface = mesh_boolean(a, b, operation)
+        @test isempty(first(boundary_edges(surface.tris)))
+        @test enclosed(surface) ≈ expected rtol=1e-9
+        @test validate(recover_boundary(surface)).ok
+    end
+    @test_throws ArgumentError mesh_boolean(A, bore, :foo)
+    @test_throws ArgumentError mesh_boolean(Mesh(A.coords; tris=A.tris[:, 1:end-1]), bore, :union)
+end
+
+@testset "refused regions" begin
+    unit = BoxRegion(0, 1, 0, 1, 0, 1, 1)
+    for (regions, hmax) in ((BoxRegion[], 1.0), ([unit], 0.0), ([unit], true),
+            ([BoxRegion(0, 1, 0, 1, 0, 1, 0)], 1.0))
+        @test_throws ArgumentError mesh_box_regions(regions; hmax)
+    end
+    for values in ((0, NaN, 0, 1, 0, 1, 1), (0, 0, 0, 1, 0, 1, 1), (true, 1, 0, 1, 0, 1, 1), (0, 1, 0, 1, 0, 1, true))
+        @test_throws ArgumentError BoxRegion(values...)
+    end
+end
+
+end

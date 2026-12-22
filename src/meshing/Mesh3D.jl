@@ -2291,6 +2291,24 @@ end
     return (mesh.coords[1,i], mesh.coords[2,i], mesh.coords[3,i])
 end
 
+# The tolerances below are distances for coordinates of about unit size. A
+# mesh far from that size is worked on in other units: multiplied by a power of
+# two, so without rounding. `_unit_factor3` is one between 2^-10 and 2^10.
+function _unit_factor3(coords)
+    size=maximum(abs,coords;init=0.0)
+    (2.0^-10<=size<=2.0^10 || size==0 || !isfinite(size)) && return 1.0
+    return 2.0^clamp(-exponent(size),-1022,1022)
+end
+
+function _in_unit_size3(f,mesh::Mesh,arguments...)
+    factor=_unit_factor3(mesh.coords)
+    factor==1 && return f(mesh,arguments...)
+    out=f(_multiplied3(mesh,factor),map(x->x isa NTuple{3,Real} ? x.*factor : x,arguments)...)
+    return out isa Mesh ? _multiplied3(out,1/factor) : out
+end
+_multiplied3(mesh::Mesh,factor)=Mesh(mesh.coords.*factor;mesh.segs,mesh.tris,mesh.tets,
+    mesh.seg_tag,mesh.tri_tag,mesh.tet_tag)
+
 function _on_segment3(x, p, q; atol=1e-12)
     vx,vy,vz=q[1]-p[1], q[2]-p[2], q[3]-p[3]
     wx,wy,wz=x[1]-p[1], x[2]-p[2], x[3]-p[3]
@@ -2394,13 +2412,16 @@ function mesh_covers_segment3(mesh::Mesh, p, q; atol=1e-12)
     # last place of 1e6 is 1.2e-10), so a recovered curve read as absent. The
     # distance tolerance also covers the ulps of the endpoint magnitude, as
     # the curve-chain projection does.
+    factor=_unit_factor3(mesh.coords)
+    nodes=(coords=factor==1 ? mesh.coords : mesh.coords.*factor,)
+    p=p.*factor;q=q.*factor
     atol=max(atol,128eps(Float64)*max(1.0,hypot(p[1],p[2],p[3]),hypot(q[1],q[2],q[3])))
-    a=_node_at3(mesh,p; atol=atol); b=_node_at3(mesh,q; atol=atol)
+    a=_node_at3(nodes,p; atol=atol); b=_node_at3(nodes,q; atol=atol)
     a==0 && return false; b==0 && return false
     a==b && return true
     adj=Dict{Int,Vector{Int}}()
     for (u,v) in _tet_edge_set(mesh)
-        pu=_pt3(mesh,u); pv=_pt3(mesh,v)
+        pu=_pt3(nodes,u); pv=_pt3(nodes,v)
         (_on_segment3(pu,p,q; atol=atol) && _on_segment3(pv,p,q; atol=atol)) || continue
         push!(get!(Vector{Int}, adj, Int(u)), Int(v))
         push!(get!(Vector{Int}, adj, Int(v)), Int(u))
@@ -2620,9 +2641,19 @@ end
 
 # First pair of surface triangles that improperly intersect, or nothing.
 # Faces are swept by min-x so each face is only tested against faces whose
-# bounding boxes overlap — near O(F) candidate pairs on typical surfaces.
+# bounding boxes overlap — near O(F) candidate pairs on typical surfaces. The
+# tolerance is a length for surfaces of unit size or more, and a part of the
+# size for smaller ones; the test itself runs on a copy of about unit size.
 function _plc_self_intersection3(surface::Mesh;atol=1e-9)
     F=size(surface.tris,2)
+    F==0 && return nothing
+    low=minimum(surface.coords;dims=2)
+    extent=maximum(maximum(surface.coords;dims=2).-low)
+    if isfinite(extent) && extent>0
+        factor=2.0^clamp(-exponent(extent),-1022,1022)
+        surface=Mesh((surface.coords.-low).*factor;surface.tris)
+        atol*=min(1.0,factor)
+    end
     lo=Matrix{Float64}(undef,3,F);hi=Matrix{Float64}(undef,3,F)
     @inbounds for f in 1:F, ax in 1:3
         a=surface.coords[ax,surface.tris[1,f]]
@@ -2752,7 +2783,9 @@ function _segment_chain_points3(mesh::Mesh, p, q; atol=1e-9)
     return [x for (_,x) in hits]
 end
 
-function recover_segment3(mesh::Mesh, p, q; max_inserts::Integer=256)
+recover_segment3(mesh::Mesh, p, q; max_inserts::Integer=256)=
+    _in_unit_size3((mesh,p,q)->_recover_whole_segment3(mesh,p,q,max_inserts),mesh,p,q)
+function _recover_whole_segment3(mesh::Mesh, p, q, max_inserts::Integer)
     out,_=insert_steiner3(mesh,p)
     out,_=insert_steiner3(out,q)
     budget=Ref(Int(max_inserts))
@@ -2953,7 +2986,9 @@ end
 # versus `_retriangulate_segment_cavity3`'s much coarser pierce-and-star
 # region. The constrained refill joins (a,b) by flips alone, so no on-edge
 # vertex can ever appear to make a later face incidence unrealizable.
-function _recover_sheet_edge3(mesh::Mesh, a::Int32, b::Int32, w::Int32)
+_recover_sheet_edge3(mesh::Mesh, a::Int32, b::Int32, w::Int32)=
+    _in_unit_size3(_recover_near_sheet_edge3,mesh,a,b,w)
+function _recover_near_sheet_edge3(mesh::Mesh, a::Int32, b::Int32, w::Int32)
     pa,pb,pw=_pt3(mesh,a),_pt3(mesh,b),_pt3(mesh,w)
     n=_cross3(_sub3(pb,pa),_sub3(pw,pa))
     drop=abs(n[1])>=abs(n[2]) && abs(n[1])>=abs(n[3]) ? 1 :
@@ -3035,7 +3070,9 @@ end
 # above/below sandwich pair, so a solved fill carries (u,v,w) as an interior
 # face — the mechanism that adds sheet coverage vertex insertion cannot make.
 # `w` need not be a cavity vertex; it joins the fill pool via `extra_verts`.
-function _graft_sheet_face3(mesh::Mesh, u::Int32, v::Int32, w::Int32)
+_graft_sheet_face3(mesh::Mesh, u::Int32, v::Int32, w::Int32)=
+    _in_unit_size3(_graft_near_sheet_face3,mesh,u,v,w)
+function _graft_near_sheet_face3(mesh::Mesh, u::Int32, v::Int32, w::Int32)
     pu,pv,pw=_pt3(mesh,u),_pt3(mesh,v),_pt3(mesh,w)
     ntet=size(mesh.tets,2)
     pipe=falses(ntet)
@@ -3870,6 +3907,9 @@ function _covering_face3(mesh,a,b,c,u,v,w,reference_normal)
 end
 
 function _mesh_covering_faces3(mesh::Mesh,a,b,c;collect_faces::Bool=true)
+    factor=_unit_factor3(mesh.coords)
+    nodes=(coords=factor==1 ? mesh.coords : mesh.coords.*factor,)
+    a=a.*factor;b=b.*factor;c=c.*factor
     target=_triangle_area3(a,b,c)
     target>0 || return NTuple{3,Int32}[],target,0.0
     reference_normal=_cross3(_sub3(b,a),_sub3(c,a))
@@ -3879,7 +3919,7 @@ function _mesh_covering_faces3(mesh::Mesh,a,b,c;collect_faces::Bool=true)
     @inbounds for t in axes(mesh.tets,2)
         ids=(mesh.tets[1,t],mesh.tets[2,t],mesh.tets[3,t],mesh.tets[4,t])
         for (i,j,k) in ((1,2,3),(1,2,4),(1,3,4),(2,3,4))
-            face=_covering_face3(mesh,a,b,c,ids[i],ids[j],ids[k],
+            face=_covering_face3(nodes,a,b,c,ids[i],ids[j],ids[k],
                                  reference_normal)
             face===nothing && continue
             face[1] in seen && continue
@@ -3896,6 +3936,9 @@ end
 # folded quad is only planar within one surface region, and the folded
 # triangles are the emitted sheet cells.
 function _mesh_covering_faces3(mesh::MixedMesh,a,b,c;collect_faces::Bool=true)
+    factor=_unit_factor3(mesh.coords)
+    nodes=(coords=factor==1 ? mesh.coords : mesh.coords.*factor,)
+    a=a.*factor;b=b.*factor;c=c.*factor
     target=_triangle_area3(a,b,c)
     target>0 || return NTuple{3,Int32}[],target,0.0
     reference_normal=_cross3(_sub3(b,a),_sub3(c,a))
@@ -3908,7 +3951,7 @@ function _mesh_covering_faces3(mesh::MixedMesh,a,b,c;collect_faces::Bool=true)
         cell_faces===nothing && continue
         @inbounds for t in axes(block.nodes,2), f in cell_faces
             if length(f)==3
-                face=_covering_face3(mesh,a,b,c,block.nodes[f[1],t],
+                face=_covering_face3(nodes,a,b,c,block.nodes[f[1],t],
                                      block.nodes[f[2],t],block.nodes[f[3],t],
                                      reference_normal)
                 face===nothing && continue
@@ -3920,7 +3963,7 @@ function _mesh_covering_faces3(mesh::MixedMesh,a,b,c;collect_faces::Bool=true)
                 n1=block.nodes[f[1],t];n2=block.nodes[f[2],t]
                 n3=block.nodes[f[3],t];n4=block.nodes[f[4],t]
                 for (u,v,w) in ((n1,n2,n3),(n1,n3,n4))
-                    face=_covering_face3(mesh,a,b,c,u,v,w,reference_normal)
+                    face=_covering_face3(nodes,a,b,c,u,v,w,reference_normal)
                     face===nothing && continue
                     face[1] in seen && continue
                     push!(seen,face[1])
@@ -4406,7 +4449,9 @@ function _accept_sheet3(g, a, b, c, cov_cur, pf)
     return (true, c2)
 end
 
-function recover_triangle3(mesh::Mesh, a, b, c; max_inserts::Integer=256)
+recover_triangle3(mesh::Mesh, a, b, c; max_inserts::Integer=256)=
+    _in_unit_size3((mesh,a,b,c)->_recover_whole_triangle3(mesh,a,b,c,max_inserts),mesh,a,b,c)
+function _recover_whole_triangle3(mesh::Mesh, a, b, c, max_inserts::Integer)
     out=recover_segment3(_snap_to_plane3(mesh,a,b,c),a,b)
     out=recover_segment3(out,b,c)
     out=recover_segment3(out,c,a)
