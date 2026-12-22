@@ -664,6 +664,13 @@ end
 # set and every eligible face-owned vertex participates.
 # ══════════════════════════════════════════════════════════════════════════════
 
+# The parametrization of a discrete face, `missing` for one without, `nothing`
+# for a CAD face.
+function _surface_optimize_discrete(model,tag)
+    haskey(model.discrete,(2,Int(tag))) || return nothing
+    return something(Model._discrete_face_param(model,tag),missing)
+end
+
 # (u,v) of `node` on face `tag`: stored parameters when face-owned, else a
 # `model_parametrization` projection — `reparamMeshVertexOnFace` upstream.
 function _surface_optimize_uv(model,class,tag,node,coords,params)
@@ -671,24 +678,32 @@ function _surface_optimize_uv(model,class,tag,node,coords,params)
     owner=class.node_entities[node]
     if owner[1]==2 && Int(owner[2])==tag && stored!==nothing &&
             length(stored)>=2 && isfinite(stored[1]) && isfinite(stored[2])
-        return Float64[stored[1],stored[2]]
+        return NodeParameter(stored[1],stored[2])
     end
-    point=Float64[coords[1,node],coords[2,node],coords[3,node]]
-    value=try
-        Model.model_parametrization(model,2,tag,point)
+    point=(coords[1,node],coords[2,node],coords[3,node])
+    discrete=_surface_optimize_discrete(model,tag)
+    discrete===missing && return nothing
+    value=discrete===nothing ? try
+        Model.model_parametrization(model,2,tag,collect(point))
     catch err
         (err isa InterruptException||err isa OutOfMemoryError)&&rethrow()
         return nothing
-    end
+    end : Model._discrete_face_par_from_point(discrete,point)
     (value===nothing||length(value)<2||!isfinite(value[1])||!isfinite(value[2]))&&
         return nothing
-    return Float64[value[1],value[2]]
+    return NodeParameter(value[1],value[2])
 end
 
 # `gf->point(uv)`: lift through `model_value`; nothing on evaluator failure.
 function _surface_optimize_lift(model,tag,uv)
+    discrete=_surface_optimize_discrete(model,tag)
+    discrete===missing && return nothing
+    if discrete!==nothing
+        point,found=Model._discrete_face_point(discrete,Float64(uv[1]),Float64(uv[2]))
+        return found ? point : nothing
+    end
     values=try
-        Model.model_value(model,2,tag,uv;
+        Model.model_value(model,2,tag,Float64[uv[1],uv[2]];
             old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
     catch err
         (err isa InterruptException||err isa OutOfMemoryError)&&rethrow()
@@ -700,17 +715,24 @@ end
 
 # `buildMetric(gf,uv)`: first fundamental form E,F,G from `model_derivative`.
 function _surface_optimize_metric(model,tag,uv)
-    values=try
-        Model.model_derivative(model,2,tag,uv;
-            old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
-    catch err
-        (err isa InterruptException||err isa OutOfMemoryError)&&rethrow()
-        return nothing
+    discrete=_surface_optimize_discrete(model,tag)
+    discrete===missing && return nothing
+    if discrete!==nothing
+        du,dv=Model._discrete_face_first_derivatives(discrete,Float64(uv[1]),Float64(uv[2]))
+    else
+        values=try
+            Model.model_derivative(model,2,tag,Float64[uv[1],uv[2]];
+                old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
+        catch err
+            (err isa InterruptException||err isa OutOfMemoryError)&&rethrow()
+            return nothing
+        end
+        length(values)>=6 || return nothing
+        du=(values[1],values[2],values[3]);dv=(values[4],values[5],values[6])
     end
-    length(values)>=6 || return nothing
-    e=values[1]^2+values[2]^2+values[3]^2
-    f=values[1]*values[4]+values[2]*values[5]+values[3]*values[6]
-    g=values[4]^2+values[5]^2+values[6]^2
+    e=du[1]^2+du[2]^2+du[3]^2
+    f=du[1]*dv[1]+du[2]*dv[2]+du[3]*dv[3]
+    g=dv[1]^2+dv[2]^2+dv[3]^2
     (isfinite(e)&&isfinite(f)&&isfinite(g))||return nothing
     return (e,f,g)
 end
@@ -726,114 +748,150 @@ function _surface_optimize_tri_eta(a,b,c)
     return 1.0-abs(60.0-amin)*(1.0/60.0)
 end
 
-# The relocateVertex objective: etaShapeMeasure for 4-node cells,
-# |gammaShapeMeasure| otherwise.
-_surface_optimize_cell_objective(family,points)=
-    length(points)==4 ? MeshElementQuality._quadrangle_native_eta(points) :
-        abs(_native_cell_triangle_gamma(points[1],points[2],points[3]))
-
-# The _isItAGoodIdeaToMoveThatVertex measure: etaShapeMeasure on every cell.
-_surface_optimize_cell_eta(family,points)=
-    length(points)==4 ? MeshElementQuality._quadrangle_native_eta(points) :
-        _surface_optimize_tri_eta(points[1],points[2],points[3])
-
 @inline _surface_uv_tri_area(u1,u2,u3)=0.5*abs(
     (u2[1]-u1[1])*(u3[2]-u1[2])-(u3[1]-u1[1])*(u2[2]-u1[2]))
 
-# surfaceFaceUV(t,gf,false): tri → half-cross; quad → min over the two
-# diagonal split sums.
-function _surface_uv_cell_area(uvs)
-    length(uvs)==3 && return _surface_uv_tri_area(uvs[1],uvs[2],uvs[3])
-    a1=_surface_uv_tri_area(uvs[1],uvs[2],uvs[3])+
-        _surface_uv_tri_area(uvs[3],uvs[4],uvs[1])
-    a2=_surface_uv_tri_area(uvs[2],uvs[3],uvs[4])+
-        _surface_uv_tri_area(uvs[4],uvs[1],uvs[2])
+# surfaceFaceUV(t,gf,false) of a quadrangle: min over the two diagonal split
+# sums.
+@inline function _surface_uv_quad_area(u)
+    a1=_surface_uv_tri_area(u[1],u[2],u[3])+_surface_uv_tri_area(u[3],u[4],u[1])
+    a2=_surface_uv_tri_area(u[2],u[3],u[4])+_surface_uv_tri_area(u[4],u[1],u[2])
     return min(a1,a2)
 end
 
-# `_isItAGoodIdeaToMoveThatVertex`: probe `trial`, then restore.  Accepts
-# only when the lifted point exists, parametric cell area does not grow
-# (1+1e-10 slack) and the minimum eta does not drop.  The probe vertex's
-# (u,v) is `trial` during the new-state pass and its committed (u,v)
-# during the old-state pass — the shared `uvmap` cache is never mutated.
-function _surface_optimize_good_move(coords,uv_for,node,incident,cells,
-                                     model,tag,trial)
-    pafter=_surface_optimize_lift(model,tag,trial)
-    pafter===nothing && return false
-    points(cell)=ntuple(i->(coords[1,cell[2][i]],coords[2,cell[2][i]],
-        coords[3,cell[2][i]]),length(cell[2]))
-    function sweep(probe)
-        surface=0.0;minimum_quality=1.0
-        for index in incident
-            cell=cells[index]
-            cell_uvs=Union{Nothing,NodeParameter}[
-                slot==node ? probe : uv_for(slot) for slot in cell[2]]
-            any(u->u===nothing,cell_uvs) && continue
-            surface+=_surface_uv_cell_area(cell_uvs)
-            minimum_quality=min(minimum_quality,
-                _surface_optimize_cell_eta(cell[1],points(cell)))
-        end
-        return surface,minimum_quality
-    end
-    surface_old,minq=sweep(uv_for(node))
-    px,py,pz=coords[1,node],coords[2,node],coords[3,node]
-    coords[1,node],coords[2,node],coords[3,node]=pafter
-    surface_new,minq_new=sweep(trial)
-    coords[1,node],coords[2,node],coords[3,node]=px,py,pz
-    (1.0+1e-10)*surface_old<surface_new && return false
-    minq_new<minq && return false
-    return true
+# A cell of a vertex, with the parameters and the positions of its corners.
+# `moving` marks the corner (both of a degenerate cell) that is the vertex.
+struct _SurfaceStarCell
+    uv::NTuple{4,NTuple{2,Float64}}
+    xyz::NTuple{4,NTuple{3,Float64}}
+    moving::NTuple{4,Bool}
+    corners::Int8
+    parametrized::Bool
 end
 
-# Upstream `_relocate` (laplaceSmoothing): metric-weighted neighbour
-# centroid in (u,v), five damped trials gated by _isItAGoodIdea…  Returns
-# the last accepted trial (u,v), or `nothing` when no move was taken.
-function _surface_laplace_vertex!(coords,uv_for,node,incident,cells,
-                                  edges_of,model,tag)
-    before=uv_for(node)
-    before===nothing && return nothing
-    neighbours=Dict{Int,Vector{Float64}}()
+@inline _surface_position(coords,node)=(coords[1,node],coords[2,node],coords[3,node])
+
+function _surface_star_cell(coords,uv_for,node,nodes)
+    count=length(nodes);parametrized=true
+    uv=((0.0,0.0),(0.0,0.0),(0.0,0.0),(0.0,0.0))
+    xyz=((0.0,0.0,0.0),(0.0,0.0,0.0),(0.0,0.0,0.0),(0.0,0.0,0.0))
+    moving=(false,false,false,false)
+    for i in 1:count
+        slot=Int(nodes[i]);parameters=uv_for(slot)
+        parameters===nothing ? (parametrized=false) :
+            (uv=Base.setindex(uv,(parameters[1],parameters[2]),i))
+        xyz=Base.setindex(xyz,_surface_position(coords,slot),i)
+        moving=Base.setindex(moving,slot==node,i)
+    end
+    return _SurfaceStarCell(uv,xyz,moving,Int8(count),parametrized)
+end
+
+# `where {F}`: a function that is only passed on is not specialized otherwise.
+function _surface_star!(star,coords,uv_for::F,node,incident,cells) where {F}
+    empty!(star)
+    for index in incident
+        push!(star,_surface_star_cell(coords,uv_for,node,cells[index][2]))
+    end
+    return star
+end
+
+@inline _surface_star_corners(values,cell,value)=
+    ntuple(i->@inbounds(cell.moving[i]) ? value : @inbounds(values[i]),Val(4))
+
+# The parametric area and the least etaShapeMeasure of the cells with the
+# vertex at `uv` and `xyz`: the measures of `_isItAGoodIdeaToMoveThatVertex`.
+function _surface_star_state(star,uv,xyz)
+    area=0.0;quality=1.0
+    for cell in star
+        cell.parametrized || continue
+        u=_surface_star_corners(cell.uv,cell,uv);p=_surface_star_corners(cell.xyz,cell,xyz)
+        if cell.corners==3
+            area+=_surface_uv_tri_area(u[1],u[2],u[3])
+            quality=min(quality,_surface_optimize_tri_eta(p[1],p[2],p[3]))
+        else
+            area+=_surface_uv_quad_area(u)
+            quality=min(quality,MeshElementQuality._quadrangle_native_eta(p))
+        end
+    end
+    return area,quality
+end
+
+# A move may not enlarge the parametric area (1e-10 slack) nor lower the least
+# quality.
+_surface_star_accepts((area,quality),(new_area,new_quality))=
+    !((1.0+1e-10)*area<new_area) && !(new_quality<quality)
+
+# The objective of `relocateVertex`: the least etaShapeMeasure of quadrangles
+# and |gammaShapeMeasure| of triangles with the vertex at `xyz`.
+function _surface_star_quality(star,xyz)
+    quality=1.0
+    for cell in star
+        p=_surface_star_corners(cell.xyz,cell,xyz)
+        quality=min(quality,cell.corners==4 ? MeshElementQuality._quadrangle_native_eta(p) :
+            abs(_native_cell_triangle_gamma(p[1],p[2],p[3])))
+    end
+    return quality
+end
+
+# The nodes joined to `node` by an edge and their parameters, each once and in
+# the order of the nodes.
+function _surface_star_neighbours!(neighbours,uv_for::F,node,incident,cells,edges_of) where {F}
+    empty!(neighbours)
     for index in incident
         family,nodes=cells[index]
         for (i,j) in edges_of[family]
             # Element edge tables are 0-based vertex slots.
-            other=nodes[i+1]==node ? nodes[j+1] :
-                  nodes[j+1]==node ? nodes[i+1] : 0
-            (other==0||haskey(neighbours,other)) && continue
+            other=Int(nodes[i+1]==node ? nodes[j+1] : nodes[j+1]==node ? nodes[i+1] : 0)
+            (other in (0,node) || any(entry->entry[1]==other,neighbours)) && continue
             uv=uv_for(other)
-            uv===nothing || (neighbours[other]=uv)
+            uv===nothing || push!(neighbours,(other,(uv[1],uv[2])))
         end
     end
-    isempty(neighbours) && return nothing
+    return sort!(neighbours;by=first,alg=InsertionSort)
+end
+
+# Upstream `_relocate` (laplaceSmoothing): metric-weighted neighbour
+# centroid in (u,v), five damped trials, each compared with the last accepted
+# position. Returns the accepted (u,v), or `nothing` when no move was taken.
+function _surface_laplace_vertex!(coords,uv_for::F,node,incident,cells,edges_of,model,tag;
+        star=_SurfaceStarCell[],neighbours=Tuple{Int,NTuple{2,Float64}}[]) where {F}
+    stored=uv_for(node)
+    stored===nothing && return nothing
+    before=(stored[1],stored[2])
+    _surface_star_neighbours!(neighbours,uv_for,node,incident,cells,edges_of)
     after=(0.0,0.0);weight=0.0
-    for (other,adj) in neighbours
-        du=adj[1]-before[1];dv=adj[2]-before[2]
+    for (_,adjacent) in neighbours
+        du=adjacent[1]-before[1];dv=adjacent[2]-before[2]
         norm=sqrt(du*du+dv*dv)
         norm>0 || continue
         du/=norm;dv/=norm
-        metric=_surface_optimize_metric(model,tag,adj)
+        metric=_surface_optimize_metric(model,tag,adjacent)
         metric===nothing && continue
         f=sqrt(metric[1]*du*du+2*metric[2]*du*dv+metric[3]*dv*dv)
         isfinite(f) || continue
-        after=(after[1]+adj[1]*f,after[2]+adj[2]*f);weight+=f
+        after=(after[1]+adjacent[1]*f,after[2]+adjacent[2]*f);weight+=f
     end
     weight>0 || return nothing
     after=(after[1]/weight,after[2]/weight)
-    factor=1.0;accepted=nothing
+    _surface_star!(star,coords,uv_for,node,incident,cells)
+    actual=before;position=_surface_position(coords,node)
+    state=_surface_star_state(star,actual,position)
+    factor=1.0;moved=false
     for _ in 1:5
-        trial=Float64[after[1]*factor+before[1]*(1.0-factor),
-                      after[2]*factor+before[2]*(1.0-factor)]
-        if _surface_optimize_good_move(coords,uv_for,node,incident,cells,
-                                       model,tag,trial)
-            pafter=_surface_optimize_lift(model,tag,trial)
-            if pafter!==nothing
-                coords[1,node],coords[2,node],coords[3,node]=pafter
-                accepted=trial
+        trial=(after[1]*factor+before[1]*(1.0-factor),
+               after[2]*factor+before[2]*(1.0-factor))
+        point=_surface_optimize_lift(model,tag,trial)
+        if point!==nothing
+            trial_state=_surface_star_state(star,trial,point)
+            if _surface_star_accepts(state,trial_state)
+                actual=trial;position=point;state=trial_state;moved=true
             end
         end
         factor/=1.4
     end
-    return accepted
+    moved || return nothing
+    coords[1,node],coords[2,node],coords[3,node]=position
+    return Float64[actual[1],actual[2]]
 end
 
 # Parametric golden section on ξ∈[0,1] — mirrors
@@ -863,53 +921,23 @@ end
 # search; `relocateVertex2` real-space arm when the vertex stores no (u,v).
 # Returns the accepted (u,v), `true` for the real-space arm (upstream
 # leaves the vertex's stored parameters untouched there), or `nothing`.
-function _surface_relocate_vertex!(coords,uv_for,node,incident,cells,
-                                   model,tag)
-    points(cell)=ntuple(i->(coords[1,cell[2][i]],coords[2,cell[2][i]],
-        coords[3,cell[2][i]]),length(cell[2]))
-    objective=function(point_at,xi)
-        trial_xyz=point_at(xi)
-        trial_xyz===nothing && return -1.0
-        px,py,pz=coords[1,node],coords[2,node],coords[3,node]
-        coords[1,node],coords[2,node],coords[3,node]=trial_xyz
-        minimum_quality=1.0
-        for index in incident
-            cell=cells[index]
-            minimum_quality=min(minimum_quality,_surface_optimize_cell_objective(
-                cell[1],points(cell)))
-        end
-        coords[1,node],coords[2,node],coords[3,node]=px,py,pz
-        return minimum_quality
-    end
-    p2=uv_for(node)
-    if p2===nothing
+function _surface_relocate_vertex!(coords,uv_for::F,node,incident,cells,
+                                   model,tag;star=_SurfaceStarCell[]) where {F}
+    _surface_star!(star,coords,uv_for,node,incident,cells)
+    stored=uv_for(node)
+    if stored===nothing
         # relocateVertex2 — real-space centroid + closestPoint projection.
         counter=0;cx=0.0;cy=0.0;cz=0.0
-        for index in incident, slot in cells[index][2]
-            cx+=coords[1,slot];cy+=coords[2,slot];cz+=coords[3,slot]
+        for cell in star, i in 1:cell.corners
+            cx+=cell.xyz[i][1];cy+=cell.xyz[i][2];cz+=cell.xyz[i][3]
             counter+=1
         end
         counter==0 && return nothing
-        centroid_xyz=(cx/counter,cy/counter,cz/counter)
-        world_point_at=function(xi)
-            q=Float64[centroid_xyz[1]*(1.0-xi)+coords[1,node]*xi,
-                      centroid_xyz[2]*(1.0-xi)+coords[2,node]*xi,
-                      centroid_xyz[3]*(1.0-xi)+coords[3,node]*xi]
-            closest,_=try
-                Model.model_closest_point(model,2,tag,q)
-            catch err
-                (err isa InterruptException||err isa OutOfMemoryError)&&rethrow()
-                return nothing
-            end
-            (length(closest)>=3&&all(isfinite,Base.view(closest,1:3)))||return nothing
-            return (closest[1],closest[2],closest[3])
-        end
-        worst=objective(world_point_at,0.0)
-        xi_final=worst>0.5 ? 0.0 :
-            _surface_golden_search(xi->objective(world_point_at,xi),1e-6,worst)
-        xyz=world_point_at(xi_final)
-        xyz===nothing && return nothing
-        coords[1,node],coords[2,node],coords[3,node]=xyz
+        position=_surface_golden_move(star,(cx/counter,cy/counter,cz/counter),
+            _surface_position(coords,node),
+            point->_surface_optimize_closest(model,tag,point))
+        position===nothing && return nothing
+        coords[1,node],coords[2,node],coords[3,node]=position[2]
         return true
     end
     counter=0;cu=0.0;cv=0.0
@@ -918,21 +946,44 @@ function _surface_relocate_vertex!(coords,uv_for,node,incident,cells,
         uv===nothing || (cu+=uv[1];cv+=uv[2];counter+=1)
     end
     counter==0 && return nothing
-    centroid_uv=(cu/counter,cv/counter)
-    uv_point_at=function(xi)
-        trial_uv=Float64[centroid_uv[1]*(1.0-xi)+p2[1]*xi,
-                        centroid_uv[2]*(1.0-xi)+p2[2]*xi]
-        return _surface_optimize_lift(model,tag,trial_uv)
+    position=_surface_golden_move(star,(cu/counter,cv/counter),(stored[1],stored[2]),
+        uv->_surface_optimize_lift(model,tag,uv))
+    position===nothing && return nothing
+    coords[1,node],coords[2,node],coords[3,node]=position[2]
+    return Float64[position[1]...]
+end
+
+# The best place on the segment from `centre` to `origin`, as its parameter and
+# its point on the surface; `nothing` if `place` finds none there.
+function _surface_golden_move(star,centre,origin,place::P) where {P}
+    at(xi)=map((a,b)->a*(1.0-xi)+b*xi,centre,origin)
+    full=at(0.0);point=place(full)
+    worst=point===nothing ? -1.0 : _surface_star_quality(star,point)
+    if !(worst>0.5)
+        xi=_surface_golden_search(1e-6,worst) do xi
+            trial=place(at(xi))
+            trial===nothing ? -1.0 : _surface_star_quality(star,trial)
+        end
+        xi==0.0 || (full=at(xi);point=place(full))
     end
-    worst=objective(uv_point_at,0.0)
-    xi_final=worst>0.5 ? 0.0 :
-        _surface_golden_search(xi->objective(uv_point_at,xi),1e-6,worst)
-    uv=Float64[centroid_uv[1]*(1.0-xi_final)+p2[1]*xi_final,
-               centroid_uv[2]*(1.0-xi_final)+p2[2]*xi_final]
-    xyz=_surface_optimize_lift(model,tag,uv)
-    xyz===nothing && return nothing
-    coords[1,node],coords[2,node],coords[3,node]=xyz
-    return uv
+    return point===nothing ? nothing : (full,point)
+end
+
+function _surface_optimize_closest(model,tag,point)
+    discrete=_surface_optimize_discrete(model,tag)
+    discrete===missing && return nothing
+    if discrete!==nothing
+        closest,_,triangle=Model._discrete_face_closest_point(discrete,point)
+        return triangle==0 ? nothing : closest
+    end
+    closest,_=try
+        Model.model_closest_point(model,2,tag,collect(point))
+    catch err
+        (err isa InterruptException||err isa OutOfMemoryError)&&rethrow()
+        return nothing
+    end
+    (length(closest)>=3 && all(isfinite,@view(closest[1:3]))) || return nothing
+    return (closest[1],closest[2],closest[3])
 end
 
 # Linear MixedMesh driver for Laplace2D/Relocate2D: per-face vertex→cell
@@ -959,101 +1010,101 @@ function _optimize_surface_mixed_linear!(cached::MixedMesh,class,model,pairs,
             tag=owners[column]
             (isempty(selected)||(2,tag) in selected)||continue
             push!(get!(Vector{Tuple{Symbol,Vector{Int32}}},faces,tag),
-                (spec.family,collect(block.nodes[:,column])))
+                (spec.family,block.nodes[:,column]))
         end
     end
     isempty(faces) && return nothing
-    edges_of=Dict(:tri=>Elements._TRI_EDGES,:qua=>Elements._QUA_EDGES)
     coords=copy(cached.coords)
-    params=Union{Nothing,NodeParameter}[
-        p===nothing ? nothing : copy(p) for p in class.node_parametric]
+    params=copy(class.node_parametric)
     # The model is fixed while vertices move: each Plane frame is built once
     # (`_model_frame_scope`), not at every lifted trial position.
     moved=Model._model_frame_scope() do
-    any_moved=false
-    for tag in sort!(collect(keys(faces)))
-        cells=faces[tag]
-        adjacency=Dict{Int,Vector{Int}}()
-        for (index,(family,nodes)) in enumerate(cells),slot in nodes
-            push!(get!(Vector{Int},adjacency,slot),index)
+        any_moved=false
+        star=_SurfaceStarCell[];neighbours=Tuple{Int,NTuple{2,Float64}}[]
+        for tag in sort!(collect(keys(faces)))
+            # A discrete face without a parametrization has no place to move to.
+            _surface_optimize_discrete(model,tag)===missing && continue
+            any_moved|=_optimize_surface_face!(coords,params,class,model,tag,faces[tag],
+                GeoExec._geo_seam_curves(model,Int(tag)),iterations,relocate,star,neighbours)
         end
-        uvmap=Dict{Int,Union{Nothing,NodeParameter}}()
-        seams=GeoExec._geo_seam_curves(model,Int(tag))
-        on_seam(node)=(owner=class.node_entities[node];
-            owner[1]==1 && Int(owner[2]) in seams)
-        # Every (u,v) a curve or point node has on this face: one per side of
-        # a seam, else one.
-        sides=Dict{Int,Vector{NodeParameter}}()
-        here=Ref{Union{Nothing,NodeParameter}}(nothing)
-        # Per-face (u,v) lookup: stored parameters for face-owned nodes,
-        # `model_parametrization` projections for edge/point-owned
-        # neighbours — `reparamMeshVertexOnFace` upstream — and, for a node
-        # on a seam, its side next to the moving vertex.  Accepted moves
-        # are written back so later vertices see the updated parametric
-        # position just like upstream's setParameter.
-        uv_for=function(node)
-            owner=class.node_entities[node]
-            if !isempty(seams) && owner[1] in (0,1)
-                images=get!(sides,node) do
-                    GeoExec._geo_surface_images(model,Int(tag),seams,owner,params[node],
-                        Base.view(coords,:,node);
-                        old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
-                end
-                if length(images)>1
-                    centre=here[]
-                    centre===nothing && return first(images)
-                    return argmin(side->abs2(side[1]-centre[1])+
-                        abs2(side[2]-centre[2]),images)
-                end
-            end
-            get!(uvmap,node) do
-                _surface_optimize_uv(model,class,tag,node,coords,params)
-            end
-        end
-        in_scope(owner)=owner[1]==2&&Int(owner[2])==tag&&
-            (isempty(selected)||(2,Int32(tag)) in selected)
-        for _ in 1:iterations
-            for vertex in sort!(collect(keys(adjacency)))
-                in_scope(class.node_entities[vertex]) || continue
-                incident=adjacency[vertex]
-                relocate && !isempty(seams) &&
-                    any(index->any(on_seam,cells[index][2]),incident) && continue
-                here[]=uv_for(vertex)
-                result=relocate ?
-                    _surface_relocate_vertex!(coords,uv_for,vertex,incident,
-                        cells,model,tag) :
-                    _surface_laplace_vertex!(coords,uv_for,vertex,incident,
-                        cells,edges_of,model,tag)
-                result===nothing && continue
-                any_moved=true
-                if result isa Vector{Float64}
-                    uvmap[vertex]=copy(result)
-                    params[vertex]=copy(result)
-                end
-            end
-        end
-    end
-    any_moved
+        any_moved
     end
     moved || return nothing
-    slid=Dict{Int,Vector{Float64}}()
-    for vertex in 1:nn
-        stored=params[vertex]
-        original=class.node_parametric[vertex]
-        (stored===nothing&&original===nothing) && continue
-        (stored===nothing||original===nothing||
-         !isequal(stored,original)) &&
-            stored!==nothing && (slid[vertex]=stored)
-    end
-    mesh=_mixed_rebuild_metadata(cached,cached.blocks;coords=coords)
-    new_class=_mixed_rebind_class(class,mesh)
-    if !isempty(slid)
-        mesh,new_class=_high_order_optimize_commit_sliders(
-            mesh,new_class,slid)
-    end
+    data=cached.entity_data
+    mesh=_mixed_rebuild_metadata(cached,cached.blocks;coords,node_parametric=
+        data!==nothing && length(data.node_parametric)==nn ? params : nothing)
+    new_class=_mixed_rebind_class(class,mesh;node_parametric=params)
     _replace_mesh_cache_with_overlay_locked!(mesh,new_class,caller;
         preserve_visibility=true)
     return nothing
+end
+
+# The passes over the vertices of one face; whether one of them moved.
+function _optimize_surface_face!(coords,params,class,model,tag,cells,seams,
+                                 iterations,relocate,star,neighbours)
+    # The cells of each node, by node: runs of the sorted (node, cell).
+    corners=Tuple{Int32,Int32}[]
+    sizehint!(corners,sum(cell->length(cell[2]),cells))
+    for (index,(_,nodes)) in enumerate(cells),slot in nodes
+        push!(corners,(slot,index))
+    end
+    sort!(corners)
+    incidence=last.(corners)
+    edges_of=Dict(:tri=>Elements._TRI_EDGES,:qua=>Elements._QUA_EDGES)
+    uvmap=Dict{Int,Union{Nothing,NodeParameter}}()
+    on_seam(node)=(owner=class.node_entities[node];
+        owner[1]==1 && Int(owner[2]) in seams)
+    # Every (u,v) a curve or point node has on this face: one per side of
+    # a seam, else one.
+    sides=Dict{Int,Vector{NodeParameter}}()
+    here=Ref{Union{Nothing,NodeParameter}}(nothing)
+    # Per-face (u,v) lookup: stored parameters for face-owned nodes,
+    # `model_parametrization` projections for edge/point-owned
+    # neighbours — `reparamMeshVertexOnFace` upstream — and, for a node
+    # on a seam, its side next to the moving vertex.  Accepted moves
+    # are written back so later vertices see the updated parametric
+    # position just like upstream's setParameter.
+    uv_for=function(node)
+        owner=class.node_entities[node]
+        if !isempty(seams) && owner[1] in (0,1)
+            images=get!(sides,node) do
+                GeoExec._geo_surface_images(model,Int(tag),seams,owner,params[node],
+                    Base.view(coords,:,node);
+                    old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
+            end
+            if length(images)>1
+                centre=here[]
+                centre===nothing && return first(images)
+                return argmin(side->abs2(side[1]-centre[1])+
+                    abs2(side[2]-centre[2]),images)
+            end
+        end
+        return get!(uvmap,node) do
+            _surface_optimize_uv(model,class,tag,node,coords,params)
+        end
+    end
+    any_moved=false
+    for _ in 1:iterations
+        stop=0
+        while stop<length(corners)
+            start=stop+1;vertex=Int(first(corners[start]));stop=start
+            while stop<length(corners) && first(corners[stop+1])==vertex;stop+=1;end
+            class.node_entities[vertex]==(2,Int32(tag)) || continue
+            incident=@view incidence[start:stop]
+            relocate && !isempty(seams) &&
+                any(index->any(on_seam,cells[index][2]),incident) && continue
+            here[]=uv_for(vertex)
+            result=relocate ?
+                _surface_relocate_vertex!(coords,uv_for,vertex,incident,
+                    cells,model,tag;star) :
+                _surface_laplace_vertex!(coords,uv_for,vertex,incident,
+                    cells,edges_of,model,tag;star,neighbours)
+            result===nothing && continue
+            any_moved=true
+            result===true || (uvmap[vertex]=params[vertex]=NodeParameter(result))
+        end
+    end
+    return any_moved
 end
 
 # Same arm for a legacy simplex cache's retained curved overlay.  The linear
