@@ -89,4 +89,34 @@ const _IDENTITY_API=Tessella.API
     end
 end
 
+
+# The relation installed last on a Point names its master. Renaming that
+# relation's Curve forgot when it was installed, and the corner (1,1) took its
+# master from the other pair; Gmsh 4.15.2 keeps Point 2.
+@testset "set_tag keeps the order of periodic relations" begin
+    for renamed in (0,2,3)
+        _IDENTITY_API.initialize()
+        try
+            _IDENTITY_API.option("General.Terminal",0)
+            geo=_IDENTITY_API.model.geo
+            for (tag,(x,y)) in enumerate(((0,0),(1,0),(1,1),(0,1)))
+                geo.add_point(x,y,0,0.3;tag)
+            end
+            for (tag,(a,b)) in enumerate(((1,2),(2,3),(4,3),(1,4)))
+                geo.add_line(a,b;tag)
+            end
+            geo.add_plane_surface([geo.add_curve_loop([1,2,-3,-4])];tag=1)
+            geo.synchronize()
+            shift(x,y)=Float64[1,0,0,x,0,1,0,y,0,0,1,0,0,0,0,1]
+            _IDENTITY_API.mesh.set_periodic(1,[2],[4],shift(1,0))
+            _IDENTITY_API.mesh.set_periodic(1,[3],[1],shift(0,1))
+            renamed>0 && _IDENTITY_API.model.set_tag(1,renamed,renamed+10)
+            _IDENTITY_API.mesh.generate(2)
+            @test [_IDENTITY_API.mesh.get_periodic_nodes(0,p).master_entity for p in 2:4]==[1,2,1]
+        finally
+            _IDENTITY_API.finalize()
+        end
+    end
+end
+
 end
