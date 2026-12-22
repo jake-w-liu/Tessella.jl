@@ -1,6 +1,10 @@
 module CliOnelabRemoteChecks
 using Test,Tessella,Sockets,Random
 const A=Tessella.API
+# A child with coverage counters cannot use the package image and would take
+# minutes to compile; the interpreter connects in time.
+const CHILD=Base.JLOptions().code_coverage==0 ? Base.julia_cmd().exec :
+    [Base.julia_cmd().exec[1],"--compile=min","--compiled-modules=no"]
 const C=Tessella.CLI
 function send(peer,kind,payload="")
  write(peer,htol(Int32(kind)));write(peer,htol(Int32(ncodeunits(payload))));write(peer,payload);flush(peer)
@@ -198,7 +202,7 @@ end
     "SetNumber(\"Remote/result\",GetNumber(\"Output/child\"));\n")
    client=joinpath(@__DIR__,"..","fixtures","onelab_remote_cli_client.jl")
    # This process's own flags let the child load the same package image.
-   command=join(quote_arg.(String[Base.julia_cmd().exec;"--startup-file=no";
+   command=join(quote_arg.(String[CHILD;"--startup-file=no";
     "--project="*dirname(Base.active_project());client;source;"-parse_and_exit"])," ")
    @test A.onelab.run("remote mesher",command;timeout=180.,connect_timeout=120.)===nothing
    @test readlines(result)==["native worker","native worker"]

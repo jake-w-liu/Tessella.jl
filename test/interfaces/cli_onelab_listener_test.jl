@@ -1,6 +1,12 @@
 module CliOnelabListenerChecks
 using Test,Tessella,Sockets,Random
 const A=Tessella.API
+# A child with coverage counters cannot use the package image and would take
+# minutes to compile; the interpreter connects in time.
+const CHILD=Base.JLOptions().code_coverage==0 ? Base.julia_cmd().exec :
+    [Base.julia_cmd().exec[1],"--compile=min","--compiled-modules=no"]
+# Its limits then have to allow for compilation as well.
+const SLOW=Base.JLOptions().code_coverage==0 ? 1. : 20.
 const C=Tessella.CLI
 
 function frame(peer,kind,payload="")
@@ -47,9 +53,9 @@ function production_case(transport)
             "\\\\.\\pipe\\tessella-listen-"*randstring(12) : joinpath(directory,"listen.sock")
         args=[input,"-setnumber","unused","2","-listen",requested]
         server=@async try C.main(args) catch error;error end
-        @test timedwait(()->active_listener()!==nothing,30.;pollint=.01)==:ok
+        @test timedwait(()->active_listener()!==nothing,30SLOW;pollint=.01)==:ok
         state=active_listener();peer=nothing
-        emergency=Timer(60.) do timer;A.initialize();end
+        emergency=Timer(60SLOW) do timer;A.initialize();end
         try
             peer=transport===:tcp ? connect(Sockets.localhost,
                 parse(Int,last(split(state.address,':')))) : connect(requested)
@@ -93,7 +99,7 @@ function production_case(transport)
             @test readlines(result)==["direct solver"]
             @test parameter(peer,:number,"Output/child").values_f==[9.]
             frame(peer,21,"Exit;")
-            @test timedwait(()->istaskdone(server),5.;pollint=.01)==:ok
+            @test timedwait(()->istaskdone(server),5SLOW;pollint=.01)==:ok
             @test fetch(server)==input
             @test state.finished[] && !isopen(state.listener)
             @test isempty(A._ONELAB_ACTIVE_LISTENERS) && isempty(A._ONELAB_ACTIVE_REMOTE) &&
@@ -124,25 +130,25 @@ end
         payload=repeat("x",1024*1024)
         for index in 1:16;A.onelab.set_string("large/$index",[payload]);end
         server=@async try A._onelab_listen("127.0.0.1:0";
-            timeout=15.,io_timeout=reset ? 30. : .75) catch e;e end
-        @test timedwait(()->active_listener()!==nothing,5.;pollint=.01)==:ok
+            timeout=15SLOW,io_timeout=reset ? 30SLOW : .75) catch e;e end
+        @test timedwait(()->active_listener()!==nothing,5SLOW;pollint=.01)==:ok
         state=active_listener();port=parse(Int,last(split(state.address,':')))
         peer=connect(Sockets.localhost,port)
-        @test timedwait(()->state.output!==nothing,5.;pollint=.01)==:ok
+        @test timedwait(()->state.output!==nothing,5SLOW;pollint=.01)==:ok
         emergency_fired=Ref(false)
-        emergency=Timer(5.) do timer;emergency_fired[]=true;close(peer);end
+        emergency=Timer(5SLOW) do timer;emergency_fired[]=true;close(peer);end
         try
             query=A._OnelabWireParameter(:string,"dummy")
             frame(peer,25,A._onelab_wire_encode(query))
-            @test timedwait(()->pending_write(state),2.;pollint=.01)==:ok
+            @test timedwait(()->pending_write(state),2SLOW;pollint=.01)==:ok
             start=time()
             if reset
                 A.initialize();A.onelab.set_number("replacement",[42.])
-                @test timedwait(()->istaskdone(server),3.;pollint=.01)==:ok
+                @test timedwait(()->istaskdone(server),3SLOW;pollint=.01)==:ok
                 @test fetch(server) isa ArgumentError
                 @test A.onelab.get_number("replacement")==[42.]
             else
-                @test timedwait(()->state.output===nothing,3.;pollint=.01)==:ok
+                @test timedwait(()->state.output===nothing,3SLOW;pollint=.01)==:ok
                 @test !istaskdone(server)
                 second=connect(Sockets.localhost,port)
                 try
@@ -151,10 +157,10 @@ end
                 finally
                     close(second)
                 end
-                @test timedwait(()->istaskdone(server),3.;pollint=.01)==:ok
+                @test timedwait(()->istaskdone(server),3SLOW;pollint=.01)==:ok
                 @test fetch(server)==0
             end
-            @test time()-start<3.
+            @test time()-start<3SLOW
             @test !emergency_fired[]
             @test state.finished[] && isempty(A._ONELAB_ACTIVE_LISTENERS) &&
                 isempty(A._ONELAB_ACTIVE_REMOTE) && isempty(A._ONELAB_ACTIVE_ENGINES)
@@ -188,12 +194,12 @@ end
     @test selected.listening && selected.address===nothing && isempty(ordinary)
     @test_throws ArgumentError C._onelab_cli_flags(["-listen","-socket","x"])
     server=@async try C.main(["-listen","-setstring","Solver.SocketName","127.0.0.1:0"]) catch e;e end
-    @test timedwait(()->active_listener()!==nothing,30.;pollint=.01)==:ok
+    @test timedwait(()->active_listener()!==nothing,30SLOW;pollint=.01)==:ok
     state=active_listener()
     try
         @test startswith(state.address,"127.0.0.1:") && !endswith(state.address,":0")
         A.initialize();A.onelab.set_number("replacement",[42.])
-        @test timedwait(()->istaskdone(server),5.;pollint=.01)==:ok
+        @test timedwait(()->istaskdone(server),5SLOW;pollint=.01)==:ok
         @test fetch(server) isa ArgumentError
         @test A.onelab.get_number("replacement")==[42.]
         @test state.finished[] && isempty(A._ONELAB_ACTIVE_LISTENERS)
@@ -217,7 +223,7 @@ end
     end
     for connected in (false,true)
         server=@async try C.main(["-listen","127.0.0.1:0"]) catch e;e end
-        @test timedwait(()->active_listener()!==nothing,30.;pollint=.01)==:ok
+        @test timedwait(()->active_listener()!==nothing,30SLOW;pollint=.01)==:ok
         state=active_listener();peer=nothing
         try
             if connected
@@ -226,7 +232,7 @@ end
             else
                 A.option("Solver.AlwaysListen",0.)
             end
-            @test timedwait(()->istaskdone(server),5.;pollint=.01)==:ok
+            @test timedwait(()->istaskdone(server),5SLOW;pollint=.01)==:ok
             @test fetch(server)==""
             @test state.stopped[] && state.finished[]
             @test isempty(A._ONELAB_ACTIVE_LISTENERS) && isempty(A._ONELAB_ACTIVE_REMOTE)
@@ -238,14 +244,14 @@ end
 
 @testset "Listener partial frames, malformed counts and socket path rollback" begin
     A.initialize();A.option("General.Terminal",0)
-    server=@async try A._onelab_listen("127.0.0.1:0";timeout=15.,io_timeout=.5) catch e;e end
-    @test timedwait(()->active_listener()!==nothing,5.;pollint=.01)==:ok
+    server=@async try A._onelab_listen("127.0.0.1:0";timeout=15SLOW,io_timeout=.5) catch e;e end
+    @test timedwait(()->active_listener()!==nothing,5SLOW;pollint=.01)==:ok
     state=active_listener();port=parse(Int,last(split(state.address,':')));peer=nothing
     try
         peer=connect(Sockets.localhost,port)
         write(peer,UInt8(23));flush(peer)
         emergency_fired=Ref(false)
-        emergency=Timer(3.) do timer;emergency_fired[]=true;close(peer);end
+        emergency=Timer(3SLOW) do timer;emergency_fired[]=true;close(peer);end
         try
             @test_throws EOFError read(peer,UInt8)
             @test !emergency_fired[]
@@ -258,7 +264,7 @@ end
         close(peer);peer=connect(Sockets.localhost,port)
         @test parameter(peer,:number,"Gmsh/Model dimension")!==nothing
         frame(peer,21,"Exit;")
-        @test timedwait(()->istaskdone(server),5.;pollint=.01)==:ok
+        @test timedwait(()->istaskdone(server),5SLOW;pollint=.01)==:ok
         @test fetch(server)==0
     finally
         peer===nothing || close(peer);stop_server(server)
@@ -275,8 +281,8 @@ end
 if Sys.isunix()
     @testset "Listener setup failure releases ownership and accepts the next peer" begin
         A.initialize();A.option("General.Terminal",0)
-        server=@async try A._onelab_listen("127.0.0.1:0";timeout=15.) catch e;e end
-        @test timedwait(()->active_listener()!==nothing,5.;pollint=.01)==:ok
+        server=@async try A._onelab_listen("127.0.0.1:0";timeout=15SLOW) catch e;e end
+        @test timedwait(()->active_listener()!==nothing,5SLOW;pollint=.01)==:ok
         state=active_listener();port=parse(Int,last(split(state.address,':')))
         original=pwd()
         try
@@ -298,7 +304,7 @@ if Sys.isunix()
                 finally
                     close(peer)
                 end
-                @test timedwait(()->istaskdone(server),5.;pollint=.01)==:ok
+                @test timedwait(()->istaskdone(server),5SLOW;pollint=.01)==:ok
                 @test fetch(server)==0
             end
         finally
@@ -309,13 +315,13 @@ if Sys.isunix()
         A.initialize();A.option("General.Terminal",0)
         mktempdir() do directory
             path=joinpath(directory,"owned.sock");old=joinpath(directory,"moved.sock")
-            server=@async try A._onelab_listen(path;timeout=15.) catch e;e end
-            @test timedwait(()->active_listener()!==nothing,5.;pollint=.01)==:ok
+            server=@async try A._onelab_listen(path;timeout=15SLOW) catch e;e end
+            @test timedwait(()->active_listener()!==nothing,5SLOW;pollint=.01)==:ok
             peer=connect(path)
             try
                 mv(path,old);write(path,"replacement file")
                 frame(peer,21,"Exit;")
-                @test timedwait(()->istaskdone(server),5.;pollint=.01)==:ok
+                @test timedwait(()->istaskdone(server),5SLOW;pollint=.01)==:ok
                 @test fetch(server)==0
                 @test isfile(path) && read(path,String)=="replacement file"
             finally
@@ -328,7 +334,7 @@ end
 @testset "Listener launches an actual remote mesher and delegated solver" begin
     A.initialize();A.option("General.Terminal",0)
     server=@async try A._onelab_listen("127.0.0.1:0";timeout=180.,connect_timeout=120.) catch e;e end
-    @test timedwait(()->active_listener()!==nothing,5.;pollint=.01)==:ok
+    @test timedwait(()->active_listener()!==nothing,5SLOW;pollint=.01)==:ok
     state=active_listener();client=nothing
     try
         mktempdir() do directory
@@ -344,7 +350,7 @@ end
                 "SetNumber(\"Listener/delegated\",GetNumber(\"Output/child\"));\n")
             mesher=joinpath(@__DIR__,"..","fixtures","onelab_remote_cli_client.jl")
             # This process's own flags let the child load the same package image.
-            executable=join(quote_arg.(String[Base.julia_cmd().exec;"--startup-file=no";
+            executable=join(quote_arg.(String[CHILD;"--startup-file=no";
                 "--project="*dirname(Base.active_project());mesher;source;"-parse_and_exit"])," ")
             client=A.onelab.client_connect(state.address;name="controller")
             @test A.onelab.client_run(client,"remote mesher",executable)===nothing
@@ -352,7 +358,7 @@ end
             @test A.onelab.client_get_number(client,"Listener/delegated")==[9.]
             @test A.onelab.client_get_number(client,"Output/child")==[9.]
             A.onelab.client_send_command(client,"Exit;")
-            @test timedwait(()->istaskdone(server),5.;pollint=.01)==:ok
+            @test timedwait(()->istaskdone(server),5SLOW;pollint=.01)==:ok
             @test fetch(server)==0
             @test isempty(A._ONELAB_ACTIVE_ENGINES) && isempty(A._ONELAB_ACTIVE_REMOTE)
         end
