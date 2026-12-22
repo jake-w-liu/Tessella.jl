@@ -428,12 +428,10 @@ function _native_view_text_table(view,key;name=view.name)
         time=section.reals[1],rows)
 end
 
-function _native_view_text_cells(mesh;primary_only=true)
+# Block and column of every cell of a writer mesh in upstream's entity order.
+function _native_view_cell_order(mesh)
     data=mesh.entity_data
     data!==nothing || throw(ArgumentError("model view writer: actual mesh identity is absent"))
-    owners=sort!(collect(keys(data.entities)))
-    ordinals=Dict(owner=>index-1 for (index,owner) in enumerate(owners))
-    per_owner=Dict{Tuple{Int,Int32},Int}();cells=NamedTuple[]
     refs,_=Elements._mixed_v2_order(mesh)
     # Entity order precedes family vectors. Preserve their current column
     # order; numeric element UIDs do not define constructor chronology.
@@ -444,7 +442,14 @@ function _native_view_text_cells(mesh;primary_only=true)
             family===:pri ? 6 : family===:pyr ? 7 : 8
         return ((Elements.msh_dimension(block.msh),data.block_entities[ref.block][ref.cell]),rank)
     end
-    sort!(refs;by=order,alg=Base.Sort.MergeSort)
+    return sort!(refs;by=order,alg=Base.Sort.MergeSort)
+end
+
+function _native_view_text_cells(mesh;primary_only=true)
+    refs=_native_view_cell_order(mesh);data=mesh.entity_data
+    owners=sort!(collect(keys(data.entities)))
+    ordinals=Dict(owner=>index-1 for (index,owner) in enumerate(owners))
+    per_owner=Dict{Tuple{Int,Int32},Int}();cells=NamedTuple[]
     for ref in refs
         block=mesh.blocks[ref.block];column=ref.cell;spec=msh_spec(block.msh)
         owner=(Elements.msh_dimension(block.msh),data.block_entities[ref.block][column])
@@ -543,10 +548,12 @@ end
 # addListData stores one element at a time: all x coordinates, then all y,
 # all z, and component/node values for every time step (Gmsh tutorial x3).
 # The bound family scheme — not the stored type name — defines each flat
-# record's geometry/value widths, matching PViewDataList's `_stat` decode.
+# record's geometry/value widths, matching PViewDataList's `_stat` decode, and
+# the element type with the fewest steps determines the steps of the view.
 function _native_list_view_records(view,caller)
     view=_view_data_owner(view)
     elements=Post.PosElement[]
+    common=_view_plain_list_steps(view.list_types,view.list_counts,view.list_data;interp=view.interp)
     for type_key in view.list_types
         layout=Post._pos_list_record_layout(view.interp,type_key)
         layout===nothing && throw(ArgumentError("$caller: unsupported list data type $type_key"))
@@ -560,14 +567,14 @@ function _native_list_view_records(view,caller)
         width=length(data)÷count;value_width=width-3ngeo
         value_width>0 && value_width%(nval*layout.ncomp)==0 || throw(ArgumentError(
             "$caller: list data do not contain complete time-step values"))
-        steps=value_width÷(layout.nval*layout.ncomp)
+        steps=min(value_width÷(layout.nval*layout.ncomp),something(common,typemax(Int)))
         for element in 0:count-1
             offset=element*width
             coords=Matrix{Float64}(undef,3,ngeo)
             for axis in 1:3,node in 1:ngeo
                 coords[axis,node]=data[offset+(axis-1)*ngeo+node]
             end
-            values=reshape(copy(@view(data[offset+3ngeo+1:offset+width])),layout.ncomp,nval,steps)
+            values=reshape(data[offset+3ngeo+1:offset+3ngeo+layout.ncomp*nval*steps],layout.ncomp,nval,steps)
             push!(elements,Post.PosElement(layout.kind,coords,values;
                 suffix=layout.suffix,scheme=layout.scheme))
         end
@@ -607,27 +614,15 @@ function _native_list_view_pos(view,caller;name=view.name)
                                      split(strings[record],'\0')))
         end
     end
-    return Post.PosView(name;elements,texts,time=view.list_time)
+    # An empty view keeps its TIME record; a single step without a time has none.
+    steps=_view_data_steps(view)
+    time=steps==0 || steps==1 && isempty(view.list_time) ? view.list_time :
+        _native_list_view_times(view)
+    return Post.PosView(name;elements,texts,time)
 end
 
-
-# The exported step table: declared physical times, padded by step index when
-# shorter (upstream's implicit 0,1,2… numbering), capped at the smallest
-# record's step count like `NbTimeStepLIST`. Records must share a common step
-# count, as in upstream `PViewDataList` (`different steps` views cannot be
-# represented).
-function _native_list_view_times(view,elements)
-    view=_view_data_owner(view)
-    steps=isempty(elements) ? 0 : size(first(elements).values,3)
-    all(element->size(element.values,3)==steps,elements) ||
-        throw(ArgumentError("API.view.write: list data records do not share " *
-            "a common time step count"))
-    times=copy(view.list_time)
-    length(times)<steps &&
-        append!(times,Float64(index) for index in length(times):steps-1)
-    length(times)>steps && resize!(times,steps)
-    return times
-end
+# The physical times of the exported steps, as the view reports them.
+_native_list_view_times(view)=Float64[_view_time_at(view,step) for step in 0:_view_data_steps(view)-1]
 
 # Raw TXT uses the model writer's numeric corner records. CSV separates the
 # same fields with commas. A row is one element/time pair, with the step, time,
@@ -853,7 +848,7 @@ function _native_list_view_payload(view,extension,caller;name=view.name)
         return take!(io)
     end
     elements=_native_list_view_records(view,caller)
-    times=_native_list_view_times(view,elements)
+    times=isempty(elements) ? Float64[] : _native_list_view_times(view)
     extension==".txt" && return _native_list_view_text_payload(elements,times,' ')
     extension==".csv" && return _native_list_view_text_payload(elements,times,',')
     extension==".vtk" && return _native_list_view_vtk_payload(elements,times,caller)

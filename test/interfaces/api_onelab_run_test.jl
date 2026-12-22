@@ -52,6 +52,29 @@ end
     end
 end
 
+@testset "ONELAB server: values without choices and clear" begin
+    # GetDP publishes results with PARAMETER_WITHOUT_CHOICES (35), which adds
+    # the values to the choices on the server, and reads with type 36.
+    A=Tessella.API
+    store=A._OnelabServerStore(Dict{A._OnelabParameterKey,A._OnelabParameter}(),Set{String}(),
+        Set{A._OnelabParameterKey}(),Dict{A._OnelabParameterKey,A._OnelabWireParameter}(),
+        Dict{String,Bool}(),Dict{String,String}(),ReentrantLock())
+    socket=IOBuffer()
+    send(kind,payload)=A._onelab_server_parameter!(store,"solver",socket,Int32(kind),payload)
+    function reply()
+        bytes=take!(socket)
+        return ltoh(reinterpret(Int32,bytes[1:4])[1]),A._onelab_wire_decode(String(bytes[9:end]),"test")
+    end
+    number(value)=(p=A._OnelabWireParameter(:number,"Out/x");p.values_f=[value];A._onelab_wire_encode(p))
+    for value in (1.,2.,4.);send(35,number(value));end
+    send(24,number(0.));kind,full=reply()
+    @test kind==23 && full.values_f==[4.] && full.choices_f==[1.,2.,4.]
+    send(36,number(0.));kind,short=reply()
+    @test kind==23 && short.values_f==[4.] && isempty(short.choices_f)
+    send(31,"*")
+    @test isempty(store.parameters)
+end
+
 @testset "native ONELAB process server" begin
     A=Tessella.API
     quote_arg=Sys.iswindows() ? A._onelab_windows_quote : Base.shell_escape_posixly
@@ -107,6 +130,28 @@ end
                 @test A.onelab.client_get_number(client,"shared")==[7.,8.]
                 @test A.onelab.client_get_string(client,"shared")==["alpha","beta"]
                 @test "Input/new" in A.onelab.client_get_names(client)
+                # A definition completes the server's record but keeps its value
+                # (onelabUtils::updateNumber), unless it is read-only.
+                A.onelab.set_number("Input/kept",7.);A.onelab.set_string("Input/word","copper")
+                @test A.onelab.client_define_number(client,"Input/kept";value=5.,min=1.,max=9.,
+                    choices=[5.,6.],attributes=Dict("Loop"=>"1","Highlight"=>"Red"))==[7.]
+                @test A.onelab.client_define_string(client,"Input/word";value="steel",
+                    choices=["steel","iron"])==["copper"]
+                kept=A.onelab.client_get_parameter(client,:number,"Input/kept")
+                @test kept.values_f==[7.] && (kept.min,kept.max)==(1.,9.) &&
+                    kept.choices_f==[5.,6.] && kept.attributes==Dict("Loop"=>"1")
+                word=A.onelab.client_get_parameter(client,:string,"Input/word")
+                @test word.values_s==["copper"] && word.choices_s==["steel","iron"]
+                A.onelab.client_define_number(client,"Input/kept";value=2.,min=0.,max=1.,read_only=true)
+                kept=A.onelab.client_get_parameter(client,:number,"Input/kept")
+                @test kept.values_f==[2.] && kept.read_only && (kept.min,kept.max)==(1.,9.)
+                # A parameter named after a number option is that option.
+                @test A.onelab.client_get_number(client,"Mesh.MeshSizeFactor")==[1.]
+                A.onelab.client_set_number(client,"Mesh.MeshSizeFactor",.25)
+                @test A.onelab.client_get_number(client,"Mesh.MeshSizeFactor")==[.25]
+                @test A.option("Mesh.MeshSizeFactor")==.25 &&
+                    !("Mesh.MeshSizeFactor" in A.onelab.get_names())
+                A.option("Mesh.MeshSizeFactor",1)
                 A.onelab.client_set_changed(client,"native relay",false)
                 @test !A.onelab.client_get_changed(client,"native relay")
                 A.onelab.client_clear(client,"Input/string")
@@ -124,6 +169,7 @@ end
             @test read(output,String)=="nested complete"
             @test readlines(joinpath(directory,"children.txt"))==["nested child","nested child"]
             @test A.onelab.get_number("Output/child")==[9.]
+            @test A.onelab.get_string("nested child/Action")==["compute"]
 
             # ParseString uses the full native GEO evaluator and publishes its
             # actual model/parameter changes before the next wire query.

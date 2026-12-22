@@ -38,7 +38,8 @@ const _ONELAB_MSG = (
     PARAMETER_QUERY_ALL=Int32(25), PARAMETER_QUERY_END=Int32(26),
     CONNECT=Int32(27), OLPARSE=Int32(28), PARAMETER_NOT_FOUND=Int32(29),
     PARAMETER_CLEAR=Int32(31), PARAMETER_UPDATE=Int32(32),
-    OPEN_PROJECT=Int32(33), CLIENT_CHANGED=Int32(34))
+    OPEN_PROJECT=Int32(33), CLIENT_CHANGED=Int32(34),
+    PARAMETER_WITHOUT_CHOICES=Int32(35), PARAMETER_QUERY_WITHOUT_CHOICES=Int32(36))
 const _ONELAB_WIRE_VERSION="1.3"
 const _ONELAB_ASYNC=(_ONELAB_MSG.INFO,_ONELAB_MSG.WARNING,_ONELAB_MSG.ERROR,
                      _ONELAB_MSG.PROGRESS)
@@ -402,10 +403,10 @@ function _onelab_client_match_reply(reply,request,caller)
     return reply
 end
 
-# Upstream `defineParameter`: QUERY then either PARAMETER (server copy wins —
-# we reply PARAMETER_UPDATE and adopt the server's record) or
-# PARAMETER_NOT_FOUND (define by sending PARAMETER). Returns the server's
-# parameter record.
+# Upstream `defineParameter`: QUERY then either PARAMETER (the server's value
+# wins; the definition goes back as PARAMETER_UPDATE, so that the server can
+# complete its record with it) or PARAMETER_NOT_FOUND (define by sending
+# PARAMETER). Returns the server's parameter record.
 function _onelab_client_define(c::OnelabClient,p::_OnelabWireParameter,
                                caller::AbstractString)
     _onelab_client_send(c,_ONELAB_MSG.PARAMETER_QUERY,_onelab_wire_encode(p))
@@ -413,7 +414,7 @@ function _onelab_client_define(c::OnelabClient,p::_OnelabWireParameter,
     if type==_ONELAB_MSG.PARAMETER
         server=_onelab_client_match_reply(_onelab_wire_decode(msg,caller),p,caller)
         _onelab_client_send(c,_ONELAB_MSG.PARAMETER_UPDATE,
-            _onelab_wire_encode(server))
+            _onelab_wire_encode(p))
         return server
     elseif type==_ONELAB_MSG.PARAMETER_NOT_FOUND
         _onelab_client_send(c,_ONELAB_MSG.PARAMETER,_onelab_wire_encode(p))

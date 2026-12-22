@@ -13,7 +13,7 @@ const _MODEL_EXPORT_OPTIONS=Dict{String,Float64}(
     "Mesh.SaveParametric"=>0.0,"Mesh.SaveTopology"=>0.0,"Mesh.UnvStrictFormat"=>1.0,
     "Mesh.PartitionTopologyFile"=>0.0,"Mesh.StlOneSolidPerSurface"=>0.0,
     "Mesh.SaveElementTagType"=>1.0,"Mesh.SaveGroupsOfElements"=>1.0,
-    "Mesh.SaveGroupsOfNodes"=>0.0,"Print.X3dSurfaces"=>1.0,
+    "Mesh.SaveGroupsOfNodes"=>0.0,"Mesh.BdfFieldFormat"=>1.0,"Print.X3dSurfaces"=>1.0,
     "Print.X3dEdges"=>0.0,"Print.X3dVertices"=>0.0,
     "Print.PostElementary"=>1.0,"Print.PostElement"=>0.0,"Print.PostSICN"=>0.0,
     "Print.PostSIGE"=>0.0,"Print.PostGamma"=>0.0,"Print.PostDisto"=>0.0)
@@ -408,18 +408,6 @@ function _model_export_pos(path,state::_ModelExportState,caller)
     end
 end
 
-# `Mesh.UnvStrictFormat = 0` writes the node coordinates (dataset 2411, the
-# file's first) with `E` exponents instead of Fortran's `D`.
-function _model_export_unv(filename,target,model;strict_format,kwargs...)
-    _gmsh_write_unv(filename,target,model.physical_names;
-        physical_groups=model.physical,kwargs...)
-    strict_format && return nothing
-    text=read(filename,String)
-    stop=first(findnext("\n    -1\n",text,2))
-    return _gw_open(io->print(io,replace(SubString(text,1,stop),'D'=>'E'),
-        SubString(text,nextind(text,stop))),filename,"API.write")
-end
-
 # Writes one file in the format `extension` names, from the state alone:
 # `API.write` and GEO `Save`/`Print` differ only in the state they pass.
 function _model_export_file(filename,state::_ModelExportState,caller;
@@ -472,9 +460,7 @@ function _model_export_file(filename,state::_ModelExportState,caller;
         # them with Mesh.SaveAll or when there is no group).
         selected=_model_export_mesh(state,4.1,save_all,caller)
         mode=_model_export_int(state,"Mesh.StlOneSolidPerSurface")
-        if _gmsh_writer_supported(selected) || (mode in (1,2) &&
-                selected.entity_data!==nothing && all(b->haskey(_GW_RANK,msh_family(b.msh)),
-                                                       selected.blocks))
+        if _gmsh_writer_supported(selected,extension)
             _gmsh_write_stl(filename,selected,model;mode,save_all,binary)
         elseif mode in (1,2)
             throw(ArgumentError("$caller: grouped STL needs classified triangle or quadrangle faces"))
@@ -505,17 +491,20 @@ function _model_export_file(filename,state::_ModelExportState,caller;
         groups_of_elements=_model_export_int(state,"Mesh.SaveGroupsOfElements")
         groups_of_nodes=_model_export_int(state,"Mesh.SaveGroupsOfNodes")
         strict_format=_model_export_flag(state,"Mesh.UnvStrictFormat")
-        if _gmsh_writer_supported(target;unv=extension==".unv") &&
-                (extension in (".su2",".bdf",".nas",".unv",".mesh",".inp") ||
-                 (extension==".vtk" && !binary))
-            extension==".su2" ? _gmsh_write_su2(filename,target,model.physical_names) :
-            extension==".unv" ? _model_export_unv(filename,target,model;
+        if extension in (".su2",".bdf",".nas",".unv",".mesh",".inp",".vtk") &&
+                _gmsh_writer_supported(target,extension)
+            names=model.physical_names;memberships=model.entity_physicals
+            extension==".su2" ? _gmsh_write_su2(filename,target,names,memberships) :
+            extension==".unv" ? _gmsh_write_unv(filename,target,names,memberships;
                 groups_of_elements,groups_of_nodes,strict_format) :
-            extension==".mesh" ? _gmsh_write_mesh(filename,target;element_tag_type=tag_type) :
-            extension==".vtk" ? _gmsh_write_vtk(filename,target,state.name) :
-            extension==".inp" ? _gmsh_write_inp(filename,target,model.physical_names;
-                groups_of_elements,groups_of_nodes) :
-                _gmsh_write_bdf(filename,target)
+            extension==".mesh" ? _gmsh_write_mesh(filename,target,memberships;
+                element_tag_type=tag_type) :
+            extension==".vtk" ? _gmsh_write_vtk(filename,target,state.name,memberships) :
+            extension==".inp" ? _gmsh_write_inp(filename,target,names,memberships;
+                groups_of_elements,groups_of_nodes,
+                complete=()->_model_export_mesh(state,4.1,true,caller)) :
+                _gmsh_write_bdf(filename,target,memberships;element_tag_type=tag_type,
+                    field_format=_model_export_int(state,"Mesh.BdfFieldFormat"))
             return nothing
         end
         extension==".unv" ? IO.write_unv(filename,target;strict_format) :

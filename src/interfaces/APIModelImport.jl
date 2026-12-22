@@ -56,7 +56,7 @@ function _model_import_execute_geo(path,dimension,options,diagnostics;legacy=fal
     views=_geo_import_view_seed()
     view_receipt===nothing || (view_receipt[]=views)
     fields=initial_fields===nothing && legacy ? _model_merge_fields() : initial_fields
-    result=_model_import_run_geo(path,legacy ? "API.merge" : "API.open";
+    result=_model_import_run_geo(path,legacy ? "API.merge" : "API.open",diagnostics.last_error;
         mesh_dim=dimension,_abort_on_error=abort_on_error,
         _initial_mesh_algorithms=(algorithm_2d=Int(options["Mesh.Algorithm"]),
             algorithm_3d=Int(options["Mesh.Algorithm3D"]),
@@ -84,9 +84,11 @@ function _model_import_execute_geo(path,dimension,options,diagnostics;legacy=fal
         _initial_onelab_numbers=onelab.numbers,_initial_onelab_strings=onelab.strings,
         _initial_onelab_runner=onelab,
         _initial_onelab_action=onelab.remote===nothing ? "" : onelab.remote.action,
-        _initial_parser_context_callback=initial_model===nothing ? nothing : _onelab_geo_seed_namespace!,
+        _initial_parser_context_callback=initial_model===nothing ?
+            _onelab_geo_seed_views! : _onelab_geo_seed_namespace!,
         _execution_context_callback=(context,allocator)->
-            (namespace[]=_onelab_geo_namespace_stage(context,allocator);nothing))
+            (namespace[]=_onelab_geo_namespace_stage(context,allocator);
+             _geo_import_view_options!(views,context)))
     _onelab_geo_sync!(onelab)
     _onelab_geo_status!(onelab,result.exit_code===nothing ? :run : :exit,
         something(result.exit_code,0))
@@ -522,9 +524,9 @@ end
 
 # Convert the interpreter's stop to the public error only after unwinding
 # the script. Its final options cannot tell us which errors were fatal.
-function _model_import_run_geo(path,caller;kwargs...)
+function _model_import_run_geo(path,caller,last_error;kwargs...)
     try
-        return execute_geo(path;kwargs...)
+        return _native_logged_run(()->execute_geo(path;kwargs...),last_error)
     catch err
         err isa IO._GeoImportAbort || rethrow()
         throw(ArgumentError("$caller: $(err.message)"))

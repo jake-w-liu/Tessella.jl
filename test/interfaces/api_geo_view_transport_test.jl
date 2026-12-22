@@ -213,6 +213,34 @@ $EndElements
                 A.MODEL_SLOTS[A._current_slot_index_locked()]
             @test first(A.view.probe(alias,.25,0.,0.))==[5.]
         end
+        # A script sees and changes the options of the session's views.
+        session() do dir
+            option=Tessella.gmsh.view.option
+            tags=map(("a","b")) do name
+                tag=A.view.add(name);A.view.add_list_data(tag,"SP",1,[0.,0,0,1,2]);tag
+            end
+            option.setNumber(tags[1],"NbIso",7);option.setNumber(tags[2],"NbIso",8)
+            option.setNumber(tags[2],"OffsetZ",4);option.setNumber(tags[2],"TimeStep",1)
+            geo=joinpath(dir,"options.geo")
+            write(geo,"seen=View[0].NbIso+10*View[1].NbIso;View[1].NbIso=21;View[1].TimeStep=0;" *
+                "Delete View[0];View[0].Visible=0;View \"c\"{SP(0,0,0){1};};View[1].OffsetY=9;" *
+                "View[1].Color.Points={1,2,3};View[1].Format=\"%g\";")
+            A.merge(geo)
+            @test Tessella.gmsh.parser.getNumber("seen")==[87]
+            read_options(tag)=[option.getNumber(tag,name) for name in
+                ("Visible","NbIso","TimeStep","Time","OffsetX","OffsetY","OffsetZ")]
+            views=A.view.get_tags()
+            @test views[1]==tags[2] && read_options.(views)==[[0,21,0,0,0,0,4],[1,10,0,0,0,9,0]]
+            @test option.getColor(views[2],"Points")==(1,2,3,255) && option.getString(views[2],"Format")=="%g"
+            write(geo,"seen=View[0].NbIso;View \"d\"{SP(0,0,0){1,2,3};};View[1].TimeStep=2;View[1].Visible=0;")
+            A.view.remove(views[1]);option.setNumber(views[2],"NbIso",6);A.open(geo)
+            @test Tessella.gmsh.parser.getNumber("seen")==[6]
+            @test read_options.(A.view.get_tags())==[[1,6,0,0,0,9,0],[0,10,2,2,0,0,0]]
+            # The script selects a step by its time.
+            option.setNumber(last(A.view.get_tags()),"TimeStep",1)
+            write(geo,"View[1].Time=2.2;");A.merge(geo)
+            @test read_options(last(A.view.get_tags()))[3:4]==[2,2]
+        end
     end
 end
 end

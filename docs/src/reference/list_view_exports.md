@@ -52,9 +52,10 @@ component counts cannot be exported as VTK. The global `TIME` array stores
 the physical times. Arrays `step_0`, `step_1` and so on use `SCALARS`,
 `VECTORS` or a nine-component `FIELD` for nonsymmetric tensors.
 
-MSH, TXT, CSV and VTK require a common step count across the records.
-They use [imported times](view_time.md) where available and fill missing
-times with the step index. Extra times and text annotations are omitted.
+A view has as many steps as its record type with the fewest steps, and
+every format writes these steps. Files contain the [imported
+times](view_time.md) where available and the step index for missing times.
+MSH, TXT, CSV and VTK omit text annotations.
 
 See the [Gmsh list-data tutorial](https://gmsh.info/doc/texinfo/gmsh.html#x3),
 [VTK legacy format](https://docs.vtk.org/en/latest/vtk_file_formats/vtk_legacy_file_format.html)

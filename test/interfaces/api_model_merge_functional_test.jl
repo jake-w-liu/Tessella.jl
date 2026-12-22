@@ -231,7 +231,7 @@ function exercise(directory)
             Base.write(failed,"Mesh.MeshSizeFactor=9;RecombineMesh;Line(900)={9998,9999};Exit 2;\n")
             @test_throws ArgumentError A.merge(failed)
             @test snapshot()==before && A.mesh.get_ghost_elements(3,99)==(UInt64[2029],Int32[2])
-        finally;A.finalize();end
+        finally;A.logger.stop();A.finalize();end
     end
 end
 

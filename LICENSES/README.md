@@ -54,6 +54,7 @@ without consulting upstream source.
 | `src/meshing/Mesh1D.jl` | Gmsh 4.15.2 `src/mesh/meshGEdge.cpp`: `filterPoints`; GPL-2.0-or-later. |
 | `src/geometry/ModelGmshCurveIntegration.jl` | Gmsh 4.15.2 `src/mesh/meshGEdge.cpp`: curve integration and smoothing; GPL-2.0-or-later. |
 | `src/interfaces/APIPlugins.jl` | Gmsh 4.15.2 `src/geo/MEdge.cpp`: `SortEdgeConsecutive`, alongside plugin compatibility routines; GPL-2.0-or-later. |
+| `src/interfaces/APIInverseGradientError.jl` | Gmsh 4.15.2 `src/mesh/qualityMeasuresJacobian.cpp`: the `minIGEMeasure` bound and its subdivision; GPL-2.0-or-later. |
 | `src/geometry/ModelDiscreteCurveGeometry.jl` | Gmsh 4.15.2 `src/geo/MEdge.cpp`: `SortEdgeConsecutive`; GPL-2.0-or-later. |
 | `src/geometry/ModelCurved.jl` | Gmsh 4.15.2 `src/geo/Geo.cpp` `EndCurve` and parameter-search routines; GPL-2.0-or-later. OCCT 7.9.3 geometric operations, extrema/projection, `BRepClass_FaceClassifier` chain and associated 2-D transition/intersection routines; LGPL-2.1-only WITH OCCT-exception-1.0. |
 | `src/meshing/Mesh3DGmshOptimize.jl` | Gmsh 4.15.2 `src/mesh/meshGRegionLocalMeshMod.cpp`: ring-swap pattern ordering; GPL-2.0-or-later. The upstream SHA-256 is `abfb4c8cbda1356aeaf8cf017eea2ebf103acbbd2a22664a49664c0157bec658`. |

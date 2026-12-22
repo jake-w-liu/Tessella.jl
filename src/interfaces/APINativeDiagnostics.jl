@@ -5,6 +5,35 @@ import ..Model
 using Printf: @sprintf
 const NATIVE_LOGGER_ACTIVE=Ref(false)
 const NATIVE_LOGGER_MESSAGES=String[]
+const _NATIVE_LOGGED_RUN_KEY=gensym(:tessella_logged_run)
+
+# GEO execution writes its messages through `IO._msg_log_write`. Within `run`
+# all messages reach an active logger from there, and an error of the script
+# becomes the last error. As imports are atomic, a run that throws leaves the
+# log as it was; the last error stays.
+function _native_logged_run(run,last_error)
+    storage=task_local_storage()
+    haskey(storage,_NATIVE_LOGGED_RUN_KEY) && return run()
+    previous=get(storage,IO._MSG_TASK_SINK_KEY,nothing)
+    kept=length(NATIVE_LOGGER_MESSAGES);complete=false
+    storage[_NATIVE_LOGGED_RUN_KEY]=true
+    storage[IO._MSG_TASK_SINK_KEY]=function (prefix,message)
+        previous===nothing || previous(prefix,message)
+        level=isempty(prefix) ? "Direct" : rstrip(prefix,(' ',':'))
+        level=="Error" && (last_error[]=NATIVE_MSG_LAST_ERROR[]=String(message))
+        NATIVE_LOGGER_ACTIVE[] && push!(NATIVE_LOGGER_MESSAGES,"$level: $message")
+        return nothing
+    end
+    try
+        result=run();complete=true
+        return result
+    finally
+        complete || resize!(NATIVE_LOGGER_MESSAGES,min(kept,length(NATIVE_LOGGER_MESSAGES)))
+        delete!(storage,_NATIVE_LOGGED_RUN_KEY)
+        previous===nothing ? delete!(storage,IO._MSG_TASK_SINK_KEY) :
+            (storage[IO._MSG_TASK_SINK_KEY]=previous)
+    end
+end
 
 function _native_diagnostic_emit_locked(kind::Symbol,message::AbstractString;options=OPTIONS)
     if kind===:trace
@@ -19,7 +48,8 @@ function _native_diagnostic_emit_locked(kind::Symbol,message::AbstractString;opt
     kind in (:info,:error) && IO._MSG_INFO_RESOURCES[] &&
         (message=message*IO._msg_resource_suffix())
     label=kind===:error ? "Error" : kind===:warning ? "Warning" : kind===:info ? "Info" : "Debug"
-    NATIVE_LOGGER_ACTIVE[] && push!(NATIVE_LOGGER_MESSAGES,string(label,": ",message))
+    NATIVE_LOGGER_ACTIVE[] && !haskey(task_local_storage(),_NATIVE_LOGGED_RUN_KEY) &&
+        push!(NATIVE_LOGGER_MESSAGES,string(label,": ",message))
     prefix=kind===:error ? "Error   : " : kind===:warning ? "Warning : " : kind===:info ? "Info    : " : "Debug   : "
     IO._msg_log_write(prefix,message)
     if !iszero(get(options,"General.Terminal",1.0))

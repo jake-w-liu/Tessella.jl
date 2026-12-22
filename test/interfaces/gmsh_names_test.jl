@@ -77,6 +77,140 @@ end
     @test gmsh.isInitialized() == 0
 end
 
+@testset "The logger holds the messages of a script" begin
+    mktempdir() do dir
+        path = joinpath(dir, "messages.geo")
+        write(path, "Printf(\"hello %g\", 3);a = missing_name + 1;" *
+            "Warning(\"careful\");Error(\"own error\");Printf(\"bye\");\n")
+        for run in (gmsh.open, gmsh.merge, gmsh.parser.parse)
+            gmsh.initialize()
+            try
+                gmsh.option.setNumber("General.AbortOnError", 0)
+                gmsh.logger.start()
+                run(path)
+                log = gmsh.logger.get()
+                @test log[[1,3,4,5]] == ["Direct: hello 3", "Warning: careful", "Error: own error", "Direct: bye"]
+                @test startswith(log[2], "Error: ") && endswith(log[2], "line 1: Unknown variable 'missing_name'")
+                @test gmsh.logger.getLastError() == "own error"
+            finally
+                gmsh.logger.stop()
+                gmsh.finalize()
+            end
+        end
+    end
+end
+
+# Values of Gmsh 4.15.2.
+@testset "View options have Gmsh's defaults and describe the data" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal",0)
+        option = gmsh.view.option
+        names = ("Min","Max","MinVisible","MaxVisible","MinX","MinY","MinZ","MaxX","MaxY","MaxZ",
+                 "NbTimeStep","TimeStep","Time")
+        read_all(view) = [option.getNumber(view,name) for name in names]
+        list = gmsh.view.add("list")
+        gmsh.view.addListData(list,"ST",1,[0.,1,0,0,0,1,0,0,0, 1,2,3,4,5,6])
+        gmsh.view.addListData(list,"SP",1,[9.,9,9, -20,30,40])
+        @test read_all(list) == [-20,40,-20,3,0,0,0,9,9,9,2,0,0]
+        option.setNumber(list,"TimeStep",1)
+        @test read_all(list) == [-20,40,4,30,0,0,0,9,9,9,2,1,1]
+        text = gmsh.view.add("text")
+        gmsh.view.addListData(text,"SP",1,[1.,2,3,4])
+        gmsh.view.addListDataString(text,[-10.,20,30],["a","b"]);gmsh.view.addListDataString(text,[500.,600],["c"])
+        @test read_all(text) == [4,4,4,4,-10,2,3,1,20,30,1,0,0]
+        blank = gmsh.view.add("blank")
+        @test read_all(blank) == [1e200,-1e200,1e200,-1e200,fill(floatmax(),3)...,fill(-floatmax(),3)...,0,0,0]
+        @test [option.getNumber(blank,name) for name in ("Visible","NbIso","RangeType","TensorType","TargetError")] ==
+            [1,10,1,1,1e-4]
+        @test option.getString(blank,"Format") == "%.3g" && option.getString(blank,"Name") == "blank"
+        @test option.getColor(blank,"Points") == (0,0,0,255) && option.getColor(blank,"Normals") == (255,0,0,255)
+        option.setNumber(blank,"RangeType",9);option.setNumber(blank,"Axes",2.7);option.setNumber(blank,"Max",3)
+        option.setColor(blank,"Axes",1,2,3,4)
+        @test [option.getNumber(blank,name) for name in ("RangeType","Axes","Max")] == [1,2,-1e200]
+        @test option.getColor(blank,"Axes") == (1,2,3,4)
+        for call in (()->option.getNumber(blank,"Foo"),()->option.setNumber(blank,"Foo",1),
+                     ()->option.getString(blank,"Foo"),()->option.getColor(blank,"Foo"))
+            @test_throws "option 'Foo' in view with tag $blank" call()
+        end
+        gmsh.option.setNumber("View[2].NbIso",4)
+        @test option.getNumber(blank,"NbIso") == 4 && gmsh.option.getNumber("View[0].Max") == 40
+        @test_throws "option 'Foo'" gmsh.option.getNumber("View[0].Foo")
+        @test_throws "View[7].Max" gmsh.option.getNumber("View[7].Max")
+
+        gmsh.model.add("m");mesh = gmsh.model.mesh
+        for surface in 1:2;gmsh.model.addDiscreteEntity(2,surface);end
+        mesh.addNodes(2,1,[1,2,3,4],[0.,0,0,1,0,0,1,1,0,0,1,0]);mesh.addNodes(2,2,[5,6],[2.,0,0,2,1,.5])
+        mesh.addElements(2,1,[2],[[1,2]],[[1,2,3,1,3,4]]);mesh.addElements(2,2,[2],[[3,4]],[[2,5,6,2,6,3]])
+        nodal = gmsh.view.add("nodal")
+        gmsh.view.addModelData(nodal,0,"m","NodeData",collect(1:6),[[1.],[2.],[3.],[4.],[50.],[-6.]])
+        gmsh.view.addModelData(nodal,3,"m","NodeData",[1,2,3],[[-100.],[7.],[8.]],2.5)
+        @test read_all(nodal) == [-100,50,-6,50,0,0,0,2,1,.5,4,0,0]
+        gmsh.model.setVisibility([(2,2)],0)
+        @test read_all(nodal)[1:4] == [-100,50,1,4]
+        gmsh.model.setVisibility([(2,2)],1);mesh.setVisibility([3],0)
+        @test read_all(nodal)[1:4] == [-100,50,-6,4]
+        mesh.setVisibility([3],1);option.setNumber(nodal,"TimeStep",3)
+        @test read_all(nodal) == [-100,50,-100,8,0,0,0,2,1,.5,4,3,2.5]
+        rows = gmsh.view.add("rows")
+        gmsh.view.addModelData(rows,0,"m","ElementNodeData",[1,2,3,99],[[1.,2,3],[4.,5,6],[-7.],[800.,900,1000]])
+        @test read_all(rows)[1:4] == [-7,6,-7,6]
+        tensor = gmsh.view.add("tensor");tensors = [[1.,2,3,2,5,6,3,6,-9],[4.,.5,0,-.5,1,2,0,-2,3],[0.,1,0,1,0,0,0,0,7]]
+        gmsh.view.addModelData(tensor,0,"m","NodeData",collect(1:6),[tensors;tensors])
+        for (type,low,high) in ((1,4.4440972,17.406895),(2,3.9648412,8.4049689),(3,-11.589752,2.0175794),(4,-11.589752,8.4049689))
+            option.setNumber(tensor,"TensorType",type)
+            @test read_all(tensor)[1:4] ≈ [4.4440972,17.406895,low,high] rtol=1e-7
+        end
+        option.setNumber(tensor,"TensorType",1);option.setNumber(tensor,"ForceNumComponents",3)
+        for (i,component) in enumerate((0,4,8));option.setNumber(tensor,"ComponentMap$(i-1)",component);end
+        @test read_all(tensor)[3:4] ≈ [5.0990195,10.34408] rtol=1e-7
+    finally
+        gmsh.finalize()
+    end
+end
+
+@testset "Gmsh ONELAB and parser names are regular expressions" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal",0)
+        db = gmsh.onelab
+        db.clear()
+        db.setNumber("b",[1.]); db.setString("a",["s"])
+        db.setNumber("Mesh/x",[2.]); db.setString("b",["t"])
+        # Numbers precede strings; the two may share a name (Gmsh 4.15.2).
+        @test db.getNames() == db.get_names("") == ["Mesh/x","b","a","b"]
+        @test db.getNames("a") == ["a"]
+        @test db.getNames("^b\$") == ["b","b"]
+        @test db.getNames("M.*x") == ["Mesh/x"]
+        @test db.getNames("*") == db.getNames("[") == String[]
+        @test db.getNumber("nope") == Float64[]
+        @test db.getString("Mesh/x") == String[]
+        # `clear` takes one exact name, and the number of two parameters.
+        db.clear("b")
+        @test db.getNames() == ["Mesh/x","a","b"]
+        @test db.getNumber("b") == Float64[]
+        @test db.getString("b") == ["t"]
+        db.clear("M*"); db.clear("missing")
+        @test db.getNames() == ["Mesh/x","a","b"]
+        db.clear("b")
+        @test db.getNames() == ["Mesh/x","a"]
+        # The native module keeps its globs and its error for missing names.
+        @test API.onelab.get_names("*x") == ["Mesh/x"]
+        @test_throws ArgumentError API.onelab.get_number("nope")
+        db.clear()
+        @test isempty(db.getNames())
+
+        parser = gmsh.parser
+        parser.setNumber("lc",[1.,2.]); parser.setString("name",["s"])
+        parser.setNumber("zz",[3.]); parser.setString("la",["t"])
+        @test parser.getNames("^l|zz") == ["lc","zz","la"]
+        @test parser.getNames("^n") == parser.get_names("me\$") == ["name"]
+        @test parser.getNames("(") == String[]
+    finally
+        gmsh.finalize()
+    end
+end
+
 @testset "Gmsh ONELAB client levels and automatic discrete tags" begin
     gmsh.initialize()
     try
@@ -381,7 +515,7 @@ end
         @test lists == (["SP","SL"], Int32[1,1], [point,line])
         lists[3][1][1] = 99
         @test v.get_list_data(t)[3][1] == point
-        @test API.view.get_list_data(t) == (["SL","SP"], [line, point])
+        @test API.view.get_list_data(t) == (["SP","SL"], [point, line])
     finally
         gmsh.finalize()
     end

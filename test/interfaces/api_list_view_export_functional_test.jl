@@ -157,17 +157,26 @@ end
         Base.write(high,"View \"quad\" {ST2(0,0,0,1,0,0,0,1,0,.5,0,0,0,.5,0,.5,.5,0){1,2,3,4,5,6};};\n")
         A.merge(high);unsupported=only(setdiff(A.view.get_tags(),prior_tags))
         mismatch=A.view.add("different time counts")
-        A.view.add_list_data(mismatch,"SP",1,[0.,0.,0.,1.,2.])
-        A.view.add_list_data(mismatch,"SL",1,[0.,1.,0.,0.,0.,0.,1.,2.])
+        A.view.add_list_data(mismatch,"SP",1,[0.,0.,0.,1.,2.,3.])
+        A.view.add_list_data(mismatch,"SL",1,[0.,1.,0.,0.,0.,0.,4.,5.,6.,7.])
         mixed=A.view.add("mixed component counts")
         A.view.add_list_data(mixed,"SP",1,[0.,0.,0.,1.])
         A.view.add_list_data(mixed,"VP",1,[1.,2.,3.,4.,5.,6.])
         mktempdir() do directory
-            for extension in (".txt",".csv",".vtk"),tag in (malformed,mismatch)
+            for extension in (".txt",".csv",".vtk")
                 path=joinpath(directory,"preserved"*extension);write(path,"sentinel")
-                @test_throws ArgumentError A.view.write(tag,path)
+                @test_throws ArgumentError A.view.write(malformed,path)
                 @test read(path,String)=="sentinel"
             end
+            # Gmsh 4.15.2 gives such a view the two steps that both types have.
+            exported(extension)=(path=joinpath(directory,"common"*extension);A.view.write(mismatch,path);read(path,String))
+            @test split.(strip.(split(strip(exported(".txt")),'\n')))==split.(["0 0 0 0 0 0 0 1",
+                "0 0 0 1 0 0 0 4 0 0 0 1 1 0 0 5","1 1 0 0 0 0 0 2","1 1 0 1 0 0 0 6 1 1 0 1 1 0 0 7"])
+            @test length(split(strip(exported(".csv")),'\n'))==4
+            @test length(findall("\$ElementNodeData",exported(".msh")))==2
+            @test occursin("TIME 1 2 double",exported(".vtk"))
+            pos=exported(".pos")
+            @test all(occursin(pos),("TIME{0,1};","SP(0,0,0){1,2};","SL(0,0,0,1,0,0){4,5,6,7};"))
             # The corner VTK layout has no high-order cells; raw text/CSV
             # tables stay a faithful flat representation of the same record.
             path=joinpath(directory,"quad.vtk");write(path,"sentinel")

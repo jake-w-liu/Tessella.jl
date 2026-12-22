@@ -13,7 +13,7 @@ For a fresh empty view, a negative selection yields -1 and a nonnegative one
 yields zero. Time updates to the selected physical time. Nonnegative Time
 setters select the nearest physical time, choosing the first index on ties;
 negative Time requests leave display state unchanged. Other numeric options
-retain their existing storage behavior.
+start with Gmsh's defaults and convert values as Gmsh does.
 
 Data updates preserve the current displayed TimeStep and Time until explicit
 selection, even when replacing data makes the selection temporarily invalid.

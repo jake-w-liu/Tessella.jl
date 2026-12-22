@@ -293,8 +293,13 @@ function _partition_interface_components(faces,links=nothing)
     return components
 end
 
+# The producers below keep a declared boundary that coincides with an interface
+# and are used on request (`strict`); otherwise the partition follows Gmsh's
+# construction (APIPartitionGmsh.jl) wherever that covers the cells.
 function _partition_tet_production_plan(model,cached,class,count,assignment,caller;
-                                        topology::Bool,ghosts::Bool)
+                                        topology::Bool,ghosts::Bool,strict::Bool=false)
+    !strict && _partition_gmsh_supported(cached,class) && return _partition_gmsh_plan(
+        model,cached,class,count,assignment,caller;topology,ghosts)
     if class!==nothing && any(row->row[1] in _PARTITION_LOWER_TYPES && !isempty(row[4]),
                               _cache_catalog(cached,class))
         return _partition_brep_production_plan(model,cached,class,count,assignment,caller;topology,ghosts)

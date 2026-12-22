@@ -151,8 +151,8 @@ end
         @test types==["SP"]
         @test data[1]≈[1.,0.,0.,0.5]
 
-        # Off-levelset data emits nothing; an element lying entirely on the
-        # level set re-emits verbatim.
+        # Off-levelset data emits nothing; a triangle lying entirely on the
+        # level set gives its first edge, as in Gmsh 4.15.2.
         flat=A.view.add("iflat")
         A.view.add_list_data(flat,"ST",1,
             [0.,1.,0., 0.,0.,1., 0.,0.,0., 4.,5.,6.])
@@ -167,12 +167,13 @@ end
         A.plugin.set_number("Isosurface","View",A.view.get_index(flat2))
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
-        @test types==["ST"]
-        @test data[1]≈[0.,1.,0., 0.,0.,1., 0.,0.,0., 0.,0.,0.]
+        @test types==["SL"]
+        @test data[1]≈[0.,1., 0.,0., 0.,0., 0.,0.]
 
-        # ExtractVolume keeps whole elements on the selected side: the
-        # straddling tet goes to neither, the all-above one to +1, the
-        # all-below one to -1 — verbatim.
+        # ExtractVolume keeps the part of the elements on the selected side:
+        # the all-above tet goes to +1 and the all-below one to -1, verbatim,
+        # and the straddling one is cut into a prism above and a tet below
+        # (records of Gmsh 4.15.2).
         pair=A.view.add("ipair")
         A.view.add_list_data(pair,"SS",3,
             [0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1., 0.,1.,1.,1.,   # straddle
@@ -183,13 +184,17 @@ end
         A.plugin.set_number("Isosurface","View",A.view.get_index(pair))
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
-        @test types==["SS"]
-        @test data[1]≈[0.,1.,0.,0., 0.,0.,1.,0., 1.,1.,1.,2., 1.,1.,1.,1.]
+        @test sort(types)==["SI","SS"]
+        block=Dict(zip(types,data))
+        @test block["SS"]≈[0.,1.,0.,0., 0.,0.,1.,0., 1.,1.,1.,2., 1.,1.,1.,1.]
+        @test block["SI"]≈[.5,0.,0.,1.,0.,0., 0.,.5,0.,0.,1.,0., 0.,0.,.5,0.,0.,1.,
+            .5,.5,.5,1.,1.,1.]
         A.plugin.set_number("Isosurface","ExtractVolume",-1.0)
         A.plugin.run("Isosurface")
         types,data=A.view.get_list_data(latest())
         @test types==["SS"]
-        @test data[1]≈[0.,1.,0.,0., 0.,0.,1.,0., -2.,-2.,-2.,-1., 0.,0.,0.,-1.]
+        @test data[1]≈[0.,0.,0.,.5, 0.,0.,.5,0., 0.,.5,0.,0., 0.,.5,.5,.5,
+            0.,1.,0.,0., 0.,0.,1.,0., -2.,-2.,-2.,-1., 0.,0.,0.,-1.]
         A.plugin.set_number("Isosurface","ExtractVolume",0.0)
 
         # Two-step data emits one `*_Isosurface_<step>` view per step: the
@@ -258,6 +263,69 @@ SS(0,0,0,-1, 0,1,0,0, 0,0,1,0){0,1,1,-1};
             end
             @test vals≈fill(0.67,length(pts)) atol=1e-12
         end
+    finally
+        A.finalize()
+    end
+end
+
+# Expected values: Gmsh 4.15.2.
+@testset "Values of a second view, several meshes and the default plane" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        name(tag)=Tessella.gmsh.view.option.getString(tag,"Name")
+        # The views that a run adds: name => records.
+        function run(plugin,options...)
+            known=A.view.get_tags()
+            for (key,value) in options;A.plugin.set_number(plugin,key,value);end
+            A.plugin.run(plugin)
+            return [name(tag)=>Dict(zip(A.view.get_list_data(tag)...)) for tag in setdiff(A.view.get_tags(),known)]
+        end
+        matches(found,expected)=first.(found)==first.(expected) &&
+            all(keys(a)==keys(b) && all(isapprox(a[k],b[k];atol=1e-12) for k in keys(b)) for (a,b) in zip(last.(found),last.(expected)))
+        tet=[0.,1,0,0,0,0,1,0,0,0,0,1];f=[1.,2,3,4];g=[0.,10,-5,1]
+        A.view.add_list_data(A.view.add("a"),"SS",1,[tet;f;2f])
+        A.view.add_list_data(A.view.add("b"),"SS",1,[tet;g;g.+100])
+        A.view.add_list_data(A.view.add("c"),"VS",1,[tet;[x for v in g for x in (v,1,2)]])
+        A.view.add_list_data(A.view.add("d"),"SS",2,[tet;g;tet;g])
+        # The default plane is x = 0.01; the subdivision options are accepted.
+        @test matches(run("CutPlane","View"=>0,"RecurLevel"=>0,"TargetError"=>0,"Visible"=>0),
+            ["a_Levelset"=>Dict("ST"=>[.01,.01,.01,0,.99,0,0,0,.99,1.01,2.99,3.98,2.02,5.98,7.96])])
+        cut=[1,0,0,0,.5,0,0,0,1/3]
+        section(values)=["a_Levelset_0"=>values,"a_Levelset_1"=>Dict{String,Vector{Float64}}()]
+        @test matches(run("Isosurface","View"=>0,"Value"=>2),section(Dict("ST"=>[cut;2;2;2])))
+        @test matches(run("Isosurface","OtherView"=>1),section(Dict("ST"=>[cut;10;-2.5;1/3])))
+        @test matches(run("Isosurface","OtherTimeStep"=>1),section(Dict("ST"=>[cut;110;97.5;100+1/3])))
+        @test matches(run("Isosurface","OtherView"=>2,"OtherTimeStep"=>-1),
+            section(Dict("VT"=>[cut;10;1;2;-2.5;1;2;1/3;1;2])))
+        @test_throws ErrorException run("Isosurface","OtherView"=>3) # other cells
+        @test_throws ErrorException run("Isosurface","OtherView"=>1,"OtherTimeStep"=>5)
+        foreach(A.view.remove,A.view.get_tags())
+        A.plugin.set_number("Isosurface","OtherView",-1);A.plugin.set_number("Isosurface","OtherTimeStep",-1)
+
+        # Each step is cut on its own mesh, in a view of its own.
+        for (model,shift) in (("m1",0),("m2",10))
+            A.model.add(model);A.model.add_discrete_entity(3,1)
+            nodes=[0.,0,0,1,0,0,0,1,0,0,0,1,1,1,1].*(1+shift/10);nodes[1:3:end].+=shift
+            A.mesh.add_nodes(3,1,1:5,nodes);A.mesh.add_elements_by_type(1,4,[11,12],[1,2,3,4,2,3,4,5])
+        end
+        rows(scale)=[[scale*v] for v in (0.,1,2,3,6)]
+        several=A.view.add("several");A.view.add_model_data(several,0,"m1","NodeData",1:5,rows(1));A.view.add_model_data(several,1,"m2","NodeData",1:5,rows(1))
+        gap=A.view.add("gap");A.view.add_model_data(gap,0,"m1","NodeData",1:5,rows(1));A.view.add_model_data(gap,2,"m1","NodeData",1:5,rows(2))
+        nothing_cut=Dict{String,Vector{Float64}}()
+        @test matches(run("CutPlane","View"=>0,"A"=>1,"B"=>0,"C"=>0,"D"=>-10.5),["several_Levelset_0"=>nothing_cut,
+            "several_Levelset_1"=>Dict("ST"=>[10.5,10.5,10.5,0,1.5,0,0,0,1.5,.25,1.75,2.5],
+                "SQ"=>[10.5,10.5,10.5,10.5,2,.5,0,1.5,.5,2,1.5,0,3,3.75,2.5,1.75])])
+        @test matches(run("CutSphere","View"=>0,"R"=>.5),["several_Levelset_0"=>
+            Dict("ST"=>[.25,0,0,0,.25,0,0,0,.25,.25,.5,.75]),"several_Levelset_1"=>nothing_cut])
+        @test matches(run("Isosurface","View"=>0,"Value"=>1.5),["several_Levelset_0"=>
+            Dict("ST"=>[.5,.75,1,.5,0,.1,0,.25,.1,1.5,1.5,1.5],"SQ"=>[0,0,.75,.5,.75,0,0,.5,0,.5,.25,0,1.5,1.5,1.5,1.5]),
+            "several_Levelset_1"=>Dict("ST"=>[11,11.5,12,1,0,.2,0,.5,.2,1.5,1.5,1.5],
+                "SQ"=>[10,10,11.5,11,1.5,0,0,1,0,1,.5,0,1.5,1.5,1.5,1.5])])
+        # Views are named after the step, not after its place among those with data.
+        @test first.(run("Isosurface","View"=>1,"Value"=>1.5))==["gap_Levelset_0","gap_Levelset_2"]
+        @test matches(run("CutSphere","View"=>1,"R"=>.5),
+            ["gap_Levelset"=>Dict("ST"=>[.25,0,0,0,.25,0,0,0,.25,.25,.5,.75,.5,1,1.5])])
     finally
         A.finalize()
     end

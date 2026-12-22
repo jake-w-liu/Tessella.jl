@@ -83,11 +83,12 @@ memberships, or with `Mesh.SaveAll = 1`, all elements are eligible.
 `Mesh.ScalingFactor` multiplies the exported vertex coordinates only.
 
 Writers can still omit unsupported element families. For example, MAIL and
-PLY2 write triangles. For first-order meshes, STL writes selected triangles
-and splits quadrangles along the first-to-third vertex diagonal. It does
-not extract boundary faces from volume cells. Selecting only a physical
-volume can therefore produce an STL with zero facets. Include the surface
-elements in a physical group or enable `Mesh.SaveAll` if they already exist.
+PLY2 write triangles. STL writes the corners of the selected triangles, also
+for high-order cells, and splits quadrangles along the first-to-third vertex
+diagonal. It does not extract boundary faces from volume cells. Selecting only
+a physical volume can therefore produce an STL with zero facets. Include the
+surface elements in a physical group or enable `Mesh.SaveAll` if they already
+exist.
 
 For `API.write`, `Mesh.StlOneSolidPerSurface` controls how STL facets are
 grouped. The default (0) writes a single solid. Value 1 writes a solid
@@ -99,9 +100,23 @@ solid has its own 80-byte header and facet count.
 
 Use MSH 4.1 to retain mesh metadata. MED and CGNS reject unreferenced nodes,
 periodic links, partitions and attached data sections. Other formats can
-discard metadata or physical names. UNV and Abaqus support
-`Mesh.SaveGroupsOfElements` and `Mesh.SaveGroupsOfNodes` for group output.
-`Mesh.Binary` selects ASCII (0) or binary (1) for MSH and STL.
+discard metadata or physical names. `Mesh.Binary` selects ASCII (0) or binary
+(1) for MSH and STL.
+
+UNV and Abaqus support `Mesh.SaveGroupsOfElements` and `Mesh.SaveGroupsOfNodes`
+for group output. A positive value writes the groups of every dimension. In a
+negative value the last decimal digit stands for points, the one before it for
+curves, and so on. A digit 1 writes the groups of that dimension. For Abaqus, a
+digit 2 in `Mesh.SaveGroupsOfNodes` writes a node set for each entity, and a
+digit 0 in `Mesh.SaveGroupsOfElements` leaves out the elements of that dimension.
+
+`Mesh.SaveElementTagType` chooses the number stored with each Nastran, Medit and
+Iridium element: its elementary entity (1, the default), the first physical
+group of the entity (2) or, except for Iridium, its partition (3).
+`Mesh.BdfFieldFormat` selects free (0), small (1, the default) or large (2)
+Nastran fields. When the first group of an entity holds it with a negative tag,
+as in `Physical Surface(4) = {-1};`, its Nastran and Medit elements are written
+with the opposite orientation.
 
 ## Save from a GEO file
 

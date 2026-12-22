@@ -355,6 +355,7 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     "Mesh.SaveParametric"=>0.0,
     "Mesh.SaveTopology"=>0.0,
     "Mesh.SaveElementTagType"=>1.0,
+    "Mesh.BdfFieldFormat"=>1.0,
     "Mesh.UnvStrictFormat"=>1.0,
     "Print.PostElementary"=>1.0,
     "Print.PostElement"=>0.0,
@@ -904,7 +905,7 @@ function finalize()
     return nothing
 end
 
-"""Remove all models and views while retaining session options, native bounding-box context and the ONELAB parameter space (upstream `gmsh.clear` is a model/view-only reset)."""
+"""Remove all models and views while retaining session and plugin options, native bounding-box context and the ONELAB parameter space (upstream `gmsh.clear` is a model/view-only reset)."""
 function clear()
     return lock(STATE_LOCK) do
         _model_locked()
@@ -914,7 +915,6 @@ function clear()
         empty!(MODEL_SLOTS);push!(MODEL_SLOTS,_new_slot(""))
         _slot_load_locked!(MODEL_SLOTS[1])
         empty!(SESSION_VIEWS);VIEW_TAG_MAX[]=-1
-        empty!(SESSION_PLUGINS)
         # `ClearProject` ends with `Msg::ResetErrorCounter()`: an error left in
         # the session no longer makes `set_order`, `optimize` or `recombine`
         # return early under General.AbortOnError.
@@ -923,10 +923,16 @@ function clear()
     end
 end
 
+# Every call that uses the current model counts here. What is kept between two
+# calls and depends on the model is compared with it again when others came
+# in between.
+const MODEL_ACCESSES=Ref(0)
+
 function _model_locked()
     _session_generation_check_locked("API")
     CURRENT[]===nothing && throw(ArgumentError(
         "API: no current model; call initialize() or model.add(name) first"))
+    MODEL_ACCESSES[]+=1
     return CURRENT[]
 end
 
@@ -1059,10 +1065,11 @@ function option(name::AbstractString, value::Real)
         elseif key=="Solver.AlwaysListen"
             v=_geo_option_store_value("Solver","AlwaysListen",v,"API.option")
         elseif key in ("Mesh.SaveParametric","Mesh.SaveTopology",
-                       "Mesh.SaveElementTagType","Mesh.UnvStrictFormat",
+                       "Mesh.SaveElementTagType","Mesh.BdfFieldFormat","Mesh.UnvStrictFormat",
                        "Print.PostElementary","Print.PostElement","Print.PostSICN",
                        "Print.PostSIGE","Print.PostGamma","Print.PostDisto")
-            # `val ? 1 : 0` for SaveParametric/SaveTopology, `(int)val` for the rest.
+            # `val ? 1 : 0` for SaveParametric/SaveTopology, `(int)val` for the
+            # rest; BdfFieldFormat returns to 1 outside 0:2.
             family,member=split(key,'.';limit=2)
             v=_geo_option_store_value(String(family),String(member),v,"API.option")
         elseif key=="Mesh.HighOrderOptimize"
@@ -9776,10 +9783,14 @@ function _partition(num_part,element_tags=(),partitions=();strict_brep::Bool=fal
         topology=!iszero(OPTIONS["Mesh.PartitionCreateTopology"])
         ghosts=!iszero(OPTIONS["Mesh.PartitionCreateGhostCells"])
         class=_cached_classification_locked(cached)
-        # Gmsh's own entity and topology construction (APIPartitionGmsh.jl)
-        # for the cells it covers; ghost cells still go through the producers.
-        if !strict_brep && !ghosts && _partition_gmsh_supported(cached,class)
-            plan=_partition_gmsh_plan(_model_locked(),cached,class,count,assignment,caller;topology)
+        # Gmsh's own entity, topology and ghost construction
+        # (APIPartitionGmsh.jl) for the cells it covers. A second-order overlay
+        # is partitioned as the mesh it stands for.
+        actual,actual_class=strict_brep ? (cached,class) :
+            _dim01_actual_cache(cached,class;physical_names=_model_locked().physical_names)
+        if !strict_brep && _partition_gmsh_supported(actual,actual_class)
+            plan=_partition_gmsh_plan(_model_locked(),actual,actual_class,count,assignment,caller;
+                topology,ghosts)
             _commit_tagged_plan_locked!(plan;preserve_visibility=true,
                 element_tag_map=plan.visibility_tag_map)
             # The `.geo` plugin transport reads the split back from here.
@@ -9788,7 +9799,7 @@ function _partition(num_part,element_tags=(),partitions=();strict_brep::Bool=fal
         end
         if strict_brep || topology || ghosts
             plan=_partition_tet_production_plan(_model_locked(),cached,class,count,
-                assignment,caller;topology,ghosts)
+                assignment,caller;topology,ghosts,strict=strict_brep)
             _commit_tagged_plan_locked!(plan;preserve_visibility=true,
                 element_tag_map=plan.visibility_tag_map)
             return nothing
@@ -10128,6 +10139,7 @@ include("APICellPyramidQuality.jl")
 include("APICellBezier.jl")
 include("APICellSampleQuality.jl")
 include("APICellIsotropy.jl")
+include("APIInverseGradientError.jl")
 include("APIRawQueries.jl")
 include("APIGenerate01Geometry.jl")
 include("APITaggedMutations.jl")
@@ -10645,6 +10657,7 @@ mutable struct _SessionView
     list_string_counts::Dict{String,Int}
     interp::Dict{Int32,Vector{Matrix{Float64}}}
     alias_of::Union{Nothing,_SessionView}
+    probe_cache::Any    # see `_ViewProbeCache` in APIViewProbe.jl
 end
 
 _SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,model_contexts,
@@ -10653,7 +10666,7 @@ _SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,mo
         model_contexts,model_kind,model_step_ranges,list_time,
         String[],Dict{String,Vector{String}}(),
         Dict{String,Vector{Float64}}(),Dict{String,Int}(),
-        Dict{Int32,Vector{Matrix{Float64}}}(),nothing)
+        Dict{Int32,Vector{Matrix{Float64}}}(),nothing,nothing)
 
 _SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,model_contexts,
         model_kind,model_step_ranges)=
@@ -10715,6 +10728,7 @@ const SESSION_VIEWS = _ViewStore(Dict{Int,_SessionView}(),Int[])
 # initialize/finalize twice numbers its views from 0 the second time.
 const VIEW_TAG_MAX = Ref(0)
 include("APIViewTime.jl")
+include("APIViewOptions.jl")
 include("APIHighOrderOptimize.jl")
 
 function _fresh_view_tag()
@@ -10872,11 +10886,7 @@ function _view_get_list_data(tag,return_adaptive=false;with_counts=false)
             throw(ArgumentError(message))
         end
         types=copy(view.list_types)
-        if with_counts
-            # Gmsh returns the fixed P, L, T, ... table, independent of insertion order.
-            filter!(key->view.list_counts[key]>0,types)
-            sort!(types;by=key->something(findfirst(==(first(key,2)),_LIST_IMPORT_TYPE_ORDER),typemax(Int)))
-        end
+        with_counts && filter!(key->view.list_counts[key]>0,types)
         data=[copy(view.list_data[type_key]) for type_key in types]
         with_counts && return types,Int32[view.list_counts[key] for key in types],data
         return types,data
@@ -11041,12 +11051,7 @@ function _view_set_number(tag,name,value)
     numeric=_mesh_query_coordinate(value,caller,"value")
     return lock(STATE_LOCK) do
         view=_session_view(tag,caller)
-        if name in ("TimeStep","Time","NbTimeStep")
-            _view_set_time_option!(view,String(name),numeric,caller)
-        else
-            view.numbers[String(name)]=numeric
-        end
-        return nothing
+        return _view_set_option_number!(view,String(name),numeric,caller)
     end
 end
 
@@ -11055,9 +11060,7 @@ function _view_get_number(tag,name)
     name isa AbstractString || throw(ArgumentError(
         "$caller: name must be a string"))
     return lock(STATE_LOCK) do
-        view=_session_view(tag,caller)
-        name=="NbTimeStep" ? Float64(_view_data_steps(view)) :
-            get(view.numbers,String(name),0.0)
+        _view_option_number(_session_view(tag,caller),String(name),caller)
     end
 end
 
@@ -11072,11 +11075,9 @@ function _view_set_color(tag,name,r,g,b,a=255)
         _mesh_query_integer(b,caller,"b"),_mesh_query_integer(a,caller,"a"))
     all(c->0<=c<=255,rgba) || throw(ArgumentError(
         "$caller: color components must be in [0, 255]"))
-    packed=Float64(UInt32(rgba[4])<<24 | UInt32(rgba[3])<<16 |
-        UInt32(rgba[2])<<8 | UInt32(rgba[1]))
     return lock(STATE_LOCK) do
         view=_session_view(tag,caller)
-        view.numbers[String(name)]=packed
+        view.numbers["Color."*_view_color_name(name)]=_view_packed_color(rgba...)
         return nothing
     end
 end
@@ -11086,10 +11087,7 @@ function _view_get_color(tag,name)
     name isa AbstractString || throw(ArgumentError(
         "$caller: name must be a string"))
     return lock(STATE_LOCK) do
-        view=_session_view(tag,caller)
-        packed=UInt32(round(get(view.numbers,String(name),0.0)))
-        return (Int(packed & 0xff),Int((packed>>8) & 0xff),
-            Int((packed>>16) & 0xff),Int((packed>>24) & 0xff))
+        _view_option_color(_session_view(tag,caller),String(name))
     end
 end
 
@@ -11115,8 +11113,7 @@ function _view_get_string(tag,name)
     name isa AbstractString || throw(ArgumentError(
         "$caller: name must be a string"))
     return lock(STATE_LOCK) do
-        view=_session_view(tag,caller)
-        name=="Name" ? view.name : get(view.strings,String(name),"")
+        _view_option_string(_session_view(tag,caller),String(name))
     end
 end
 
@@ -11232,9 +11229,6 @@ function _view_append_text(tag,coord,data,style)
         push!(view.list_strings[key],text)
         append!(coords,xyz)
         view.list_string_counts[key]=count+1
-        if isempty(view.list_types)
-            view.numbers["NbTimeStep"]=max(get(view.numbers,"NbTimeStep",0.0),length(data))
-        end
         return nothing
     end
 end
@@ -11416,10 +11410,15 @@ end
 # combineTime: keep the first view's element geometry and append every
 # contributing view's per-element value payload — the combined view's step
 # count is the sum of the contributing steps. A view only contributes to a
-# type when its element count matches the reference's.
+# type when its element count matches the reference's. Each step keeps the time
+# of its view; Gmsh 4.15.2 also lists the times of views that contribute
+# nothing, which gives the later steps the time of another view.
 function _view_combine_list_time(owners,label)
     reference=first(owners)
     view=_SessionView(label*"_Combine")
+    times(sources)=Float64[_view_time_at(owner,step) for owner in sources
+                           for step in 0:_view_data_steps(owner)-1]
+    time=nothing
     for type_key in _view_combined_types(owners;reference_only=true)
         layout=get(Post._POS_RECORD_TYPES,type_key,nothing)
         layout===nothing && return _view_combine_error(
@@ -11431,11 +11430,11 @@ function _view_combine_list_time(owners,label)
             "Cannot combine views: list data do not align with numEle")
         reference_width=count>0 ? div(length(reference_data),count) : 0
         data=Float64[]
+        sources=count>0 ? filter(owner->get(owner.list_counts,type_key,0)==count,owners) : ()
         for element in 0:count-1
             base=element*reference_width
             append!(data,@view(reference_data[base+1:base+3nodes]))
-            for owner in owners
-                get(owner.list_counts,type_key,0)==count || continue
+            for owner in sources
                 owner_data=owner.list_data[type_key]
                 length(owner_data)%count==0 || return _view_combine_error(
                     "Cannot combine views: list data do not align with numEle")
@@ -11448,27 +11447,24 @@ function _view_combine_list_time(owners,label)
         push!(view.list_types,type_key)
         view.list_counts[type_key]=count
         view.list_data[type_key]=data
+        if count>0 # the type with the fewest steps determines those of the view
+            type_time=times(sources)
+            (time===nothing || length(type_time)<length(time)) && (time=type_time)
+        end
     end
-    time=Float64[]
-    for owner in owners;append!(time,owner.list_time);end
-    (!isempty(time) && allequal(time)) && empty!(time)
-    total_steps=_view_plain_list_steps(view.list_types,view.list_counts,
-                                       view.list_data)
-    if total_steps!==nothing && length(time)<total_steps
-        append!(time,Float64(index) for index in length(time):total_steps-1)
-    end
-    view.list_time=time
     for type_key in reference.list_string_types
         count0=reference.list_string_counts[type_key]
+        sources=filter(owner->get(owner.list_string_counts,type_key,0)==count0,owners)
         push!(view.list_string_types,type_key)
         view.list_string_coords[type_key]=copy(reference.list_string_coords[type_key])
         view.list_string_counts[type_key]=count0
         view.list_strings[type_key]=String[
-            join(String[owner.list_strings[type_key][index]
-                        for owner in owners
-                        if get(owner.list_string_counts,type_key,0)==count0])
+            join((owner.list_strings[type_key][index] for owner in sources),'\0')
             for index in 1:count0]
+        time===nothing && (time=times(sources))
     end
+    # Equal times mean, as in Gmsh, that the views had none: use the step index.
+    time===nothing || length(time)>1 && allequal(time) || (view.list_time=time)
     for (code,matrices) in reference.interp
         view.interp[code]=[copy(matrix) for matrix in matrices]
     end
@@ -11480,6 +11476,8 @@ end
 # step range, so multi-mesh combinations remain addressable.
 function _view_combine_model_time(owners,label)
     reference=first(owners)
+    all(owner->owner.model_kind==reference.model_kind,owners) || return _view_combine_error(
+        "Cannot combine views with different types of model data")
     view=_SessionView(label*"_Combine")
     view.model_kind=reference.model_kind
     step=0
@@ -12033,8 +12031,8 @@ _field_entity_mesh(m::GeoModel,dim::Int,name::AbstractString) =
 # Build the model's background size field, or `nothing` when none is selected.
 # `context_fields` handles the kinds needing model/view state; `PostView`
 # resolves against the session view store.
-function _session_size_field_locked(m::GeoModel;raw::Bool=false)
-    BACKGROUND_FIELD[]>0 || return nothing
+function _session_size_field_locked(m::GeoModel;raw::Bool=false,root::Int=BACKGROUND_FIELD[])
+    root>0 || return nothing
     specs=Dict{Int,GeoFieldSpec}()
     for (tag,field) in FIELD_SPECS[]
         specs[tag]=GeoFieldSpec(tag,field.kind,Dict(field.options),
@@ -12043,7 +12041,7 @@ function _session_size_field_locked(m::GeoModel;raw::Bool=false)
     params=GeoParams(OPTIONS["Mesh.MeshSizeMin"],OPTIONS["Mesh.MeshSizeMax"],
                      OPTIONS["Mesh.MeshSizeFactor"],0,
                      Dict{Tuple{Int,Int},String}(),specs,
-                     BACKGROUND_FIELD[],copy(BOUNDARY_LAYER_FIELDS[]))
+                     root,copy(BOUNDARY_LAYER_FIELDS[]))
     bounds=try
         model_bounding_box(m,-1,-1)
     catch err
@@ -12141,7 +12139,7 @@ function _session_size_field_locked(m::GeoModel;raw::Bool=false)
     entities=(d,name)->_field_entity_mesh(m,d,name)
     # Restrict/Constant IncludeBoundary/IncludeEmbedded need the CAD links.
     entity_boundaries,entity_embedded=Model._model_field_entity_topology(m)
-    return raw ? _build_geo_field(params,entities,BACKGROUND_FIELD[];
+    return raw ? _build_geo_field(params,entities,root;
         model_bbox=bbox,context_fields=context_fields,
         entity_boundaries,entity_embedded) :
         build_geo_size_field(params,entities;
@@ -13143,11 +13141,17 @@ remove_embedded(dim_tags,dim=-1)=_remove_embedded(dim_tags,dim)
     partition(num_part, element_tags=(), partitions=(); strict_brep=false)
 
 Partition the current mesh, optionally with a complete list of element tags
-and their partition numbers. The default first-order path follows Gmsh's
-entity splitting and can create a separate interface along a declared
-boundary. `Mesh.PartitionCreateTopology` defaults to 1 and controls those
-interfaces. `Mesh.PartitionCreateGhostCells` defaults to 0 and requests
-aliases for neighboring cells when enabled.
+and their partition numbers. Every entity is split by partition as in Gmsh, for
+all standard cell families and orders, and a separate interface can follow a
+declared boundary. `Mesh.PartitionCreateTopology` defaults to 1 and controls
+those interfaces. `Mesh.PartitionCreateGhostCells` defaults to 0 and requests
+aliases for neighboring cells when enabled. A signed boundary of a partition
+entity gives the orientation of each bounding entity.
+
+`Mesh.MetisAlgorithm` selects recursive bisection (1, the default) or k-way
+partitioning (2). `Mesh.MetisMaxLoadImbalance` bounds the weight of a part in
+thousandths above the mean; a negative value means 1 for bisection and 30 for
+k-way partitioning.
 
 Use `strict_brep=true` to check declared boundary incidence against the
 surface or volume mesh before publishing a partition. A declared boundary
@@ -13155,7 +13159,6 @@ coincident with an interface retains its cell identities and receives all
 adjacent partition memberships. This path requires a classified mesh and
 supports surface and volume partitions. Inconsistent or unsupported
 boundary representations raise an `ArgumentError` without replacing the mesh.
-Ghost cells and supported higher-order families also use this producer.
 
 MSH4 preserves partition entities, their parents and ghost records.
 """

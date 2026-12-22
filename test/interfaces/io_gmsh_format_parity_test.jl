@@ -440,6 +440,9 @@ end
             "Mesh.SaveElementTagType", "Mesh.UnvStrictFormat", "Print.PostElementary",
             "Print.PostElement", "Print.PostSICN", "Print.PostSIGE", "Print.PostGamma",
             "Print.PostDisto")] == [0, 0, 1, 1, 1, 0, 0, 0, 0, 0]
+        # `BdfFieldFormat` returns to 1 outside 0:2.
+        @test API.option("Mesh.BdfFieldFormat") == 1
+        @test [API.option("Mesh.BdfFieldFormat", v) for v in (0, 2.9, 3, -1)] == [0, 2, 1, 1]
         @test [API.option("Mesh.SaveParametric", v) for v in (2.7, -1.5, 0.4, 0)] == [1, 1, 1, 0]
         @test [API.option("Mesh.SaveElementTagType", v) for v in (2.7, -1.5, 0.4, 0)] == [2, -1, 0, 0]
     finally
@@ -448,6 +451,8 @@ end
     cases = (("par.msh", ("Mesh.SaveParametric" => 1,)),
              ("par.msh2", ("Mesh.SaveParametric" => 1, "Mesh.SaveTopology" => 1)),
              ("tag.mesh", ("Mesh.SaveElementTagType" => 2,)),
+             ("free.bdf", ("Mesh.BdfFieldFormat" => 0, "Mesh.SaveElementTagType" => 2)),
+             ("large.bdf", ("Mesh.BdfFieldFormat" => 2,)),
              ("loose.unv", ("Mesh.UnvStrictFormat" => 0,)),
              ("q.pos", ("Print.PostElementary" => 0, "Print.PostElement" => 1, "Print.PostSICN" => 1,
                         "Print.PostSIGE" => 1, "Print.PostGamma" => 1, "Print.PostDisto" => 1)))
@@ -700,6 +705,97 @@ end
         before = read(path)
         @test_throws ArgumentError Tessella.Post.write_pos(path, Any[views[1], 5])
         @test read(path) == before && readdir(dir) == ["f.pos"]
+    end
+end
+
+# A prism and a hexahedron, linear and quadratic, whose groups have a name with
+# a blank, reversed members (`-tag`) and entities in two groups.
+const SIGNED_GROUPS = """
+    SetFactory("Built-in");
+    Point(1) = {0,0,0}; Point(2) = {1,0,0}; Point(3) = {0,1,0};
+    Line(1) = {1,2}; Line(2) = {2,3}; Line(3) = {3,1};
+    Curve Loop(1) = {1,2,3}; Plane Surface(1) = {1};
+    Point(4) = {3,0,0}; Point(5) = {4,0,0}; Point(6) = {4,1,0}; Point(7) = {3,1,0};
+    Line(4) = {4,5}; Line(5) = {5,6}; Line(6) = {6,7}; Line(7) = {7,4};
+    Curve Loop(2) = {4,5,6,7}; Plane Surface(2) = {2};
+    Transfinite Curve "*" = 2; Transfinite Surface "*"; Recombine Surface{2};
+    a[] = Extrude {0,0,2} { Surface{1}; Layers{1}; Recombine; };
+    b[] = Extrude {0,0,2} { Surface{2}; Layers{1}; Recombine; };
+    Physical Surface("in let", 9) = {1}; Physical Surface(4) = {2,-1};
+    Physical Volume("sol id", 8) = {-a[1],-b[1]}; Physical Volume(2) = {b[1]};
+    Physical Curve(3) = {1,-2}; Physical Point(6) = {1};
+    Mesh.SecondOrderIncomplete = 1;
+    """
+
+@testset "Foreign writers: signed groups, quadratic cells and field options" begin
+    # The fixture holds the files Gmsh 4.15.2 writes for these scripts (without
+    # trailing blanks; `-` for the line that names the file or the model).
+    fixture = Dict{String,Vector{String}}()
+    section = String[]
+    for line in eachline(joinpath(@__DIR__, "..", "fixtures", "gmsh_foreign_writers.txt"))
+        startswith(line, "==== ") ? (section = fixture[line[6:end]] = String[]) : push!(section, line)
+    end
+    settings = ("p" => "Mesh.BdfFieldFormat = 0; Mesh.SaveElementTagType = 2;",
+                "q" => "Mesh.SaveElementTagType = 2;",
+                "r" => "Mesh.BdfFieldFormat = 2; Mesh.SaveElementTagType = 3;",
+                "s" => "Mesh.SaveElementTagType = 2;",
+                "u" => "Mesh.SaveGroupsOfNodes = -1101; Mesh.SaveGroupsOfElements = -10;",
+                "v" => "Mesh.SaveGroupsOfNodes = -2212;")
+    defaults = "Mesh.BdfFieldFormat = 1; Mesh.SaveElementTagType = 1; " *
+        "Mesh.SaveGroupsOfNodes = 0; Mesh.SaveGroupsOfElements = 1;"
+    mktempdir() do dir
+        for order in 1:2
+            names = [name for name in sort(collect(keys(fixture))) if name[2] == '0' + order]
+            script = SIGNED_GROUPS * "Mesh.ElementOrder = $order;\nMesh 3;\n"
+            for name in names
+                script *= "$defaults $(get(Dict(settings), name[1:1], "")) Save \"$name\";\n"
+            end
+            script *= "Save \"corners$order.stl\";\n"
+            geo = joinpath(dir, "signed$order.geo"); write(geo, script)
+            @test isempty(Tessella.execute_geo(geo).errors)
+            for name in names
+                lines = [rstrip(line) for line in eachline(joinpath(dir, name))]
+                endswith(name, r"\.inp|\.vtk") && (lines[2] = "-")
+                @testset "$name" begin
+                    @test lines == fixture[name]
+                end
+            end
+        end
+        # A quadratic mesh gives the facets of its corners (Gmsh leaves out
+        # half of each 8-node quadrangle).
+        @test read(joinpath(dir, "corners2.stl"), String) == read(joinpath(dir, "corners1.stl"), String)
+    end
+end
+
+@testset "Foreign writers: concurrent exports of separate models" begin
+    # The number formatters hold no shared scratch; more than one thread is
+    # needed to see it.
+    extensions = ("su2", "vtk", "stl", "unv", "bdf", "mesh", "inp")
+    function script(i)
+        return """
+            Point(1) = {$(-0.7311 - 0.01i),$(1 / 3),0}; Point(2) = {0.9,$(-0.017i),$(1 / 7)};
+            Point(3) = {$(1 / 3),0.8,$(1e-5 * i)};
+            Line(1) = {1,2}; Line(2) = {2,3}; Line(3) = {3,1};
+            Curve Loop(1) = {1,2,3}; Plane Surface(1) = {1};
+            Transfinite Curve {1,2,3} = 12; Mesh 2;
+            """ * join("Save \"$i.$extension\";\n" for extension in extensions)
+    end
+    # The INP heading is the path of the file.
+    contents(dir, i) = [extension == "inp" ? readlines(joinpath(dir, "$i.inp"))[3:end] :
+                        readlines(joinpath(dir, "$i.$extension")) for extension in extensions]
+    mktempdir() do serial
+        mktempdir() do parallel
+            for dir in (serial, parallel), i in 1:4
+                write(joinpath(dir, "m$i.geo"), script(i))
+            end
+            foreach(i -> Tessella.execute_geo(joinpath(serial, "m$i.geo")), 1:4)
+            @sync for i in 1:4
+                Threads.@spawn Tessella.execute_geo(joinpath(parallel, "m$i.geo"))
+            end
+            for i in 1:4
+                @test contents(parallel, i) == contents(serial, i)
+            end
+        end
     end
 end
 

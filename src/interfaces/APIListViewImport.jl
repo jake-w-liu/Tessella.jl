@@ -6,6 +6,11 @@ const _LIST_IMPORT_TYPE_ORDER=String[
     head*shape for shape in ("P","L","T","Q","S","H","I","Y")
     for head in ("S","V","T")]
 
+# Sort list data types into Gmsh's storage order, by which plugins pair the
+# elements of two views. Suffixed names follow their base name.
+_view_sort_types!(types)=sort!(types;by=key->(something(
+    findfirst(==(first(key,2)),_LIST_IMPORT_TYPE_ORDER),typemax(Int)),key))
+
 # A suffix-bound family stores the resolved scheme's full four-matrix form so
 # its geometry width survives the flat storage; exponent tables keep the
 # family's parametric dimension like upstream's built-in schemes.
@@ -81,14 +86,7 @@ function _session_view_from_pos(source,caller)
         for axis in 1:3;append!(values,@view(element.coords[axis,:]));end
         append!(values,vec(element.values))
     end
-    # Canonical type ordering first (upstream's fixed list table), then
-    # suffixed variants ordered after their base name.
-    base_order=Dict(name=>index for (index,name) in
-        enumerate(_LIST_IMPORT_TYPE_ORDER))
-    view.list_types=sort!(collect(keys(view.list_counts));
-        by=key->(get(base_order,ncodeunits(key)>=2 ? key[1:2] : key,
-                     typemax(Int)),
-                 ncodeunits(key)>2 ? String(key[3:end]) : ""))
+    view.list_types=_view_sort_types!(collect(keys(view.list_counts)))
     return view
 end
 

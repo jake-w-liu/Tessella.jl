@@ -236,7 +236,7 @@ function _onelab_listener_peer!(listener,socket,io_timeout,connect_timeout,max_c
                             name=_onelab_command_text(fields[1],"ONELAB listener","client name")
                             command=_onelab_command_text(fields[2],"ONELAB listener","command")
                             isempty(name) && throw(ArgumentError("ONELAB listener: empty solver name"))
-                            _onelab_spawn_job!(engine,name,command,writer)
+                            _onelab_spawn_subclient!(engine,name,command,writer)
                         elseif kind in _ONELAB_ASYNC
                             _onelab_remote_log(output,kind,payload)
                         elseif kind in _ONELAB_REMOTE_COMMANDS

@@ -1,7 +1,8 @@
 # Gmsh 4.15.2's partition entities and partition topology, ported from
 # src/mesh/meshPartition.cpp: createNewEntities, divideNonConnectedEntities,
 # createPartitionTopology (with assignNewEntityBRep, getReferenceElement,
-# assignPartitionBoundary, assignBrep) and assignMeshVertices.
+# assignPartitionBoundary, assignBrep), assignMeshVertices and the ghost cells
+# of Graph::assignGhostCells.
 #
 # Entity tags, element numbers and node ownership follow Gmsh's construction
 # order. Gmsh walks its boundary maps (std::unordered_map keyed by MEdge, MFace
@@ -12,8 +13,9 @@
 # MFaceHash, MVertexPtrHash = node number). On a build whose standard library
 # differs (libc++ on macOS) Gmsh itself numbers these entities differently.
 #
-# Supported cells: first-order points, lines, triangles, quadrangles and
-# tetrahedra; anything else falls back to the earlier producers.
+# Supported cells: points, lines, triangles, quadrangles, tetrahedra,
+# hexahedra, prisms and pyramids of any order whose face nodes are known;
+# anything else falls back to the earlier producers.
 
 const _GP_PRIMES=UInt64[2,3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61,67,71,73,79,83,89,97,103,109,
     113,127,137,139,149,157,167,179,193,199,211,227,241,257,277,293,313,337,359,383,409,439,467,503,541,577,
@@ -129,36 +131,65 @@ function _gp_fnv1a(values::NTuple{N,UInt64}) where {N}
 end
 
 # ── cells ────────────────────────────────────────────────────────────────────
-# Gmsh TYPE_* parents: :pnt :lin :tri :qua :tet.
-const _GP_TYPE=Dict(15=>:pnt,1=>:lin,2=>:tri,3=>:qua,4=>:tet)
-const _GP_NPRIM=Dict(:pnt=>1,:lin=>2,:tri=>3,:qua=>4,:tet=>4)
-const _GP_EDGES=Dict(:lin=>((1,2),),:tri=>((1,2),(2,3),(3,1)),:qua=>((1,2),(2,3),(3,4),(4,1)),
-    :tet=>((1,2),(2,3),(3,1),(4,1),(4,3),(4,2)),:pnt=>())
-const _GP_FACES=Dict(:tri=>((1,2,3),),:qua=>((1,2,3,4),),
-    :tet=>((1,3,2),(1,2,4),(1,4,3),(4,2,3)),:lin=>(),:pnt=>())
+# Gmsh TYPE_* parents. The graph and the topology use the primary vertices;
+# edges and faces are listed in the order of MElement::getEdge and getFace.
+const _GP_FAMILY=Dict(:pnt=>0,:lin=>1,:tri=>2,:qua=>3,:tet=>4,:hex=>5,:pri=>6,:pyr=>7)
+const _GP_NPRIM=Dict(:pnt=>1,:lin=>2,:tri=>3,:qua=>4,:tet=>4,:hex=>8,:pri=>6,:pyr=>5)
+const _GP_EDGES=Dict{Symbol,Vector{NTuple{2,Int}}}(:pnt=>[],:lin=>[(1,2)],
+    :tri=>[(1,2),(2,3),(3,1)],:qua=>[(1,2),(2,3),(3,4),(4,1)],
+    :tet=>[(1,2),(2,3),(3,1),(4,1),(4,3),(4,2)],
+    :hex=>[(1,2),(1,4),(1,5),(2,3),(2,6),(3,4),(3,7),(4,8),(5,6),(5,8),(6,7),(7,8)],
+    :pri=>[(1,2),(1,3),(1,4),(2,3),(2,5),(3,6),(4,5),(4,6),(5,6)],
+    :pyr=>[(1,2),(1,4),(1,5),(2,3),(2,5),(3,4),(3,5),(4,5)])
+const _GP_FACES=Dict{Symbol,Vector{Vector{Int}}}(:pnt=>[],:lin=>[],:tri=>[[1,2,3]],:qua=>[[1,2,3,4]],
+    :tet=>[[1,3,2],[1,2,4],[1,4,3],[4,2,3]],
+    :hex=>[[1,4,3,2],[1,2,6,5],[1,5,8,4],[2,3,7,6],[3,4,8,7],[5,6,7,8]],
+    :pri=>[[1,3,2],[4,5,6],[1,2,5,4],[1,4,6,3],[2,3,6,5]],
+    :pyr=>[[1,2,5],[4,1,5],[2,3,5],[3,4,5],[1,4,3,2]])
 _gp_dim(t::Symbol)=t===:pnt ? 0 : t===:lin ? 1 : (t===:tri || t===:qua) ? 2 : 3
 # Element storage order inside one entity (GFace: triangles, quadrangles;
-# GRegion: tetrahedra first).
-_gp_rank(t::Symbol)=t===:qua ? 2 : 1
+# GRegion: tetrahedra, hexahedra, prisms, pyramids).
+_gp_rank(t::Symbol)=t===:pri ? 3 : t===:pyr ? 4 : (t===:qua || t===:hex) ? 2 : 1
+_gp_common(a::Symbol,b::Symbol)=_mg_common_nodes(_GP_FAMILY[a],_GP_FAMILY[b])
 
-function _gp_common(a::Symbol,b::Symbol)
-    a===:pnt && return 1
-    a===:lin && return (b===:lin || b===:pnt) ? 1 : 2
-    if a===:tri || a===:qua
-        b===:pnt && return 1
-        (b===:lin || b===:tri || b===:qua) && return 2
-        return a===:tri ? 3 : 4
+# Whether `getFaceVertices` of an MSH type is covered: the face closure of an
+# incomplete prism above order 2 has no counterpart.
+function _gp_supported(msh)
+    haskey(Elements.MSH_CATALOG,Int(msh)) || return false
+    spec=msh_spec(msh)
+    return haskey(_GP_FAMILY,spec.family) &&
+        !(spec.family===:pri && spec.serendipity && spec.order>2)
+end
+
+# All nodes of each edge, or of each face, of an MSH type
+# (`getEdgeVertices`, `getFaceVertices`), in the order of the tables above.
+function _gp_edge_nodes(msh)
+    spec=msh_spec(msh)
+    spec.order<=1 && return [collect(edge) for edge in _GP_EDGES[spec.family]]
+    return [collect(Int,pattern) for pattern in _native_cell_edge_patterns(spec)]
+end
+function _gp_face_nodes(msh)
+    spec=msh_spec(msh);faces=_GP_FACES[spec.family]
+    spec.order<=1 && return faces
+    patterns=Dict(width=>collect(Vector{Int},(collect(Int,pattern)
+        for pattern in _native_cell_face_patterns(spec,width,"API.mesh.partition")))
+        for width in unique(length.(faces)))
+    return [popfirst!(patterns[length(face)]) for face in faces]
+end
+# The facet type of a cell of type `of`: same order, by its node count.
+function _gp_facet_msh(family::Symbol,nodes::Int,of::Int)
+    family===:pnt && return 15
+    order=msh_spec(of).order
+    for (msh,spec) in Elements.MSH_CATALOG
+        spec.family===family && spec.order==order && spec.nnodes==nodes && return Int(msh)
     end
-    # tetrahedron
-    b===:pnt && return 1
-    b===:lin && return 2
-    b===:qua && return 4
-    return 3
+    error("no $family element of order $order with $nodes nodes")
 end
 
 mutable struct _GPCells
     type::Vector{Symbol}
-    verts::Vector{Vector{Int}}      # node rows
+    msh::Vector{Int}
+    verts::Vector{Vector{Int}}      # node rows, primary vertices first
     num::Vector{UInt64}             # element number
 end
 
@@ -194,8 +225,10 @@ _gp_ordered(g::_GPModel,e::_GPEnt)=length(e.cells)<2 ? e.cells :
 function _gp_add_cell!(g::_GPModel,e::_GPEnt,c::Int)
     push!(e.cells,c);g.owner[c]=(e.dim,e.tag);return nothing
 end
-function _gp_new_cell!(g::_GPModel,type::Symbol,verts::Vector{Int})
-    push!(g.cells.type,type);push!(g.cells.verts,verts)
+function _gp_new_cell!(g::_GPModel,type::Symbol,verts::Vector{Int},reference::Int)
+    push!(g.cells.type,type)
+    push!(g.cells.msh,_gp_facet_msh(type,length(verts),g.cells.msh[reference]))
+    push!(g.cells.verts,verts)
     g.counter[]+=1;push!(g.cells.num,g.counter[]);push!(g.owner,(-1,-1))
     return length(g.cells.type)
 end
@@ -205,8 +238,9 @@ function _gp_new_entity!(g::_GPModel,dim,tag,parent,partitions)
 end
 _gp_ent(g::_GPModel,key)=g.ents[key[1]+1][key[2]]
 
-# Graph::createDualGraph(false) over `cells` (fillElementsToNodesMap order).
-function _gp_dual(g::_GPModel,cells::Vector{Int})
+# Graph::createDualGraph(connectedAll) over `cells` (fillElementsToNodesMap
+# order): neighbors share a facet, or with `connected_all` any vertex.
+function _gp_dual(g::_GPModel,cells::Vector{Int};connected_all::Bool=false)
     ne=length(cells);local_index=Dict{Int,Int}()
     eptr=Vector{Int}(undef,ne+1);eptr[1]=0;eind=Int[]
     for (i,c) in enumerate(cells)
@@ -231,7 +265,8 @@ function _gp_dual(g::_GPModel,cells::Vector{Int})
         end
         list=Int[]
         for k in nbrs
-            marker[k+1]>=_gp_common(g.cells.type[cells[i]],g.cells.type[cells[k+1]]) && push!(list,k)
+            (connected_all || marker[k+1]>=_gp_common(g.cells.type[cells[i]],g.cells.type[cells[k+1]])) &&
+                push!(list,k)
             marker[k+1]=0
         end
         adj[i]=list
@@ -330,15 +365,21 @@ function _gp_del_bnd!(e::_GPEnt,tag::Int)
     o=e.dirs[i];deleteat!(e.dirs,i);return o
 end
 
-# computeOrientation(reference, element).
-function _gp_orientation(g::_GPModel,reference::Int,element::Int)
+# computeOrientation(reference, element): 1 when the element runs along its side
+# of the reference, -1 against it. Gmsh compares the vertex lists as they are,
+# so a facet with the same orientation that starts at another vertex gets -1;
+# `literal` gives that value, which orders Gmsh's boundary lists.
+function _gp_orientation(g::_GPModel,reference::Int,element::Int;literal::Bool=false)
     t=g.cells.type[element];ev=_gp_prim(g,element);rt=g.cells.type[reference]
     rv=_gp_prim(g,reference)
     if _gp_dim(t)==2
         key=sort(collect(ev))
         for f in _GP_FACES[rt]
             fv=[rv[k] for k in f]
-            sort(fv)==key && return fv==collect(ev) ? 1 : -1
+            sort(fv)==key || continue
+            literal && return fv==collect(ev) ? 1 : -1
+            start=findfirst(==(ev[1]),fv)
+            return fv[mod1(start+1,length(fv))]==ev[2] ? 1 : -1
         end
     elseif _gp_dim(t)==1
         key=minmax(ev[1],ev[2])
@@ -445,17 +486,18 @@ function _gp_topology!(g::_GPModel,graph_cells::Vector{Int},graph_adj,graph_part
     boundary=_gp_boundary_elements(g,graph_cells,graph_adj,graph_part,nparts,meshdim)
     # assignNewEntityBRep over the full mesh graph.
     seen=Set{Tuple{Tuple{Int,Int},Tuple{Int,Int}}}()
-    brep=Dict{Tuple{Int,Int},Vector{Tuple{Int,Int,Int}}}()
+    brep=Dict{Tuple{Int,Int},Vector{NTuple{4,Int}}}()
     for (i,c) in enumerate(graph_cells),k in graph_adj[i]
         other=graph_cells[k+1]
         _gp_dim(g.cells.type[c])==_gp_dim(g.cells.type[other])+1 || continue
         g1=g.owner[c];g2=g.owner[other]
         (g1,g2) in seen && continue
         push!(seen,(g1,g2))
-        push!(get!(()->Tuple{Int,Int,Int}[],brep,g1),(_gp_orientation(g,c,other),g2[1],g2[2]))
+        push!(get!(()->NTuple{4,Int}[],brep,g1),(_gp_orientation(g,c,other;literal=true),
+            g2[1],g2[2],_gp_orientation(g,c,other)))
     end
     for g1 in sort!(collect(keys(brep)))
-        for (ori,d2,t2) in sort!(unique(brep[g1]))
+        for (_,d2,t2,ori) in sort!(unique(brep[g1]))
             _gp_set_bnd!(g,_gp_ent(g,g1),_gp_ent(g,(d2,t2)),ori)
         end
     end
@@ -472,12 +514,13 @@ function _gp_topology!(g::_GPModel,graph_cells::Vector{Int},graph_adj,graph_part
                 push!(entries[node],(c,[p]))
             end
         end
+        face_nodes=Dict(msh=>_gp_face_nodes(msh) for msh in unique(g.cells.msh))
         make=(reference,key)->begin
-            rv=_gp_prim(g,reference)
-            for f in _GP_FACES[g.cells.type[reference]]
+            rv=g.cells.verts[reference];nodes=face_nodes[g.cells.msh[reference]]
+            for (i,f) in enumerate(_GP_FACES[g.cells.type[reference]])
                 nums=sort([vnum[rv[k]] for k in f])
                 if ntuple(i->i<=length(nums) ? nums[i] : UInt64(0),4)==key
-                    return _gp_new_cell!(g,length(f)==3 ? :tri : :qua,[rv[k] for k in f])
+                    return _gp_new_cell!(g,length(f)==3 ? :tri : :qua,[rv[k] for k in nodes[i]],reference)
                 end
             end
             error("partition face not found on its reference element")
@@ -508,10 +551,12 @@ function _gp_topology!(g::_GPModel,graph_cells::Vector{Int},graph_adj,graph_part
             sub=_gp_boundary_elements(g,cells,adj,part,length(faces),2)
             for i in eachindex(faces),c in sub[i];add_edges(c,parts[i]);end
         end
+        edge_nodes=Dict(msh=>_gp_edge_nodes(msh) for msh in unique(g.cells.msh))
         make=(reference,key)->begin
-            rv=_gp_prim(g,reference)
-            for (a,b) in _GP_EDGES[g.cells.type[reference]]
-                minmax(vnum[rv[a]],vnum[rv[b]])==key && return _gp_new_cell!(g,:lin,[rv[a],rv[b]])
+            rv=g.cells.verts[reference];nodes=edge_nodes[g.cells.msh[reference]]
+            for (i,(a,b)) in enumerate(_GP_EDGES[g.cells.type[reference]])
+                minmax(vnum[rv[a]],vnum[rv[b]])==key &&
+                    return _gp_new_cell!(g,:lin,[rv[k] for k in nodes[i]],reference)
             end
             error("partition edge not found on its reference element")
         end
@@ -540,7 +585,7 @@ function _gp_topology!(g::_GPModel,graph_cells::Vector{Int},graph_adj,graph_part
             for i in eachindex(curves),c in sub[i];add_vertices(c,parts[i]);end
         end
         rows=Dict(vnum[row]=>row for row in eachindex(vnum))
-        make=(reference,key)->_gp_new_cell!(g,:pnt,[rows[key]])
+        make=(reference,key)->_gp_new_cell!(g,:pnt,[rows[key]],reference)
         _gp_boundary_level!(g,0,map,entries,make)
         _gp_divide!(g,0)
     end
@@ -564,14 +609,27 @@ function _partition_gmsh_supported(cached,class)
     class!==nothing && class.public_tags!==nothing || return false
     _high_order_overlay(cached)===nothing || return false
     cached isa MixedMesh && cached.partition_data!==nothing && return false
-    for row in _cache_catalog(cached,class)
-        isempty(row[4]) && continue
-        haskey(_GP_TYPE,Int(row[1])) || return false
-    end
-    return true
+    return all(row->isempty(row[4]) || _gp_supported(row[1]),_cache_catalog(cached,class))
 end
 
-function _partition_gmsh_plan(model,cached,class,count,assignment,caller;topology::Bool)
+# Graph::assignGhostCells: each cell of the mesh dimension is a ghost cell of
+# every other partition that one of its vertices touches. `cell => partitions`.
+function _gp_ghosts(g::_GPModel,graph_cells::Vector{Int},graph_part::Vector{Int},meshdim::Int)
+    ghosts=Dict{Int,Vector{Int}}()
+    for (i,neighbors) in enumerate(_gp_dual(g,graph_cells;connected_all=true))
+        cell=graph_cells[i];_gp_dim(g.cells.type[cell])==meshdim || continue
+        partitions=Int[]
+        for k in neighbors
+            graph_part[k+1]==graph_part[i] || graph_part[k+1]+1 in partitions ||
+                push!(partitions,graph_part[k+1]+1)
+        end
+        isempty(partitions) || (ghosts[cell]=sort!(partitions))
+    end
+    return ghosts
+end
+
+function _partition_gmsh_plan(model,cached,class,count,assignment,caller;topology::Bool,
+                              ghosts::Bool=false)
     catalog=[row for row in _cache_catalog(cached,class) if !isempty(row[4])]
     public=class.public_tags
     total=sum(size(row[4],2) for row in catalog;init=0)
@@ -587,13 +645,13 @@ function _partition_gmsh_plan(model,cached,class,count,assignment,caller;topolog
     _dim01_ingest!(assembly,model,cached,class;preserve_source_order=true)
     global_entities,_=_dim01_entities(model,model_entities(model),assembly,eachindex(assembly.nodes))
     # The Gmsh-side model: every entity with its cells in storage order.
-    cells=_GPCells(Symbol[],Vector{Int}[],UInt64[])
+    cells=_GPCells(Symbol[],Int[],Vector{Int}[],UInt64[])
     owner=Tuple{Int,Int}[];part=Int[]
     maxnum=UInt64(0)
     for (msh,dim,offset,block,owners) in catalog
-        t=_GP_TYPE[Int(msh)]
+        t=msh_family(msh)
         for column in axes(block,2)
-            push!(cells.type,t);push!(cells.verts,Int.(block[:,column]))
+            push!(cells.type,t);push!(cells.msh,Int(msh));push!(cells.verts,Int.(block[:,column]))
             num=public.element_tags[offset+column];push!(cells.num,num);maxnum=max(maxnum,num)
             push!(owner,(dim,Int(owners[column])));push!(part,Int(assignment[offset+column]))
         end
@@ -634,12 +692,13 @@ function _partition_gmsh_plan(model,cached,class,count,assignment,caller;topolog
         _gp_topology!(g,graph_cells,graph_adj,graph_part,count,meshdim)
     end
     node_owner,node_order=_gp_mesh_vertices(g)
+    ghost_cells=ghosts ? _gp_ghosts(g,graph_cells,graph_part,meshdim) : nothing
     return _partition_gmsh_publish(model,cached,class,count,g,node_owner,node_order,
-        global_entities,caller)
+        global_entities,ghost_cells,meshdim,caller)
 end
 
 function _partition_gmsh_publish(model,cached,class,count,g::_GPModel,node_owner,node_order,
-                                 global_entities,caller)
+                                 global_entities,ghost_cells,meshdim,caller)
     public=class.public_tags
     staged=Model._model_mesh_transaction_copy(model)
     # Nodes: Gmsh's getNodes order; nodes no entity uses keep their place
@@ -680,21 +739,20 @@ function _partition_gmsh_publish(model,cached,class,count,g::_GPModel,node_owner
         staged.next_tag[dim+1]=max(staged.next_tag[dim+1],_gp_maxtag(g,dim))
     end
     # Blocks: one per Gmsh type, cells by entity then storage order.
-    msh_of=Dict(:pnt=>15,:lin=>1,:tri=>2,:qua=>3,:tet=>4)
     blocks=ElementBlock[];owners=Vector{Int32}[];uids=Vector{UInt64}[]
     # Source cells enter the graph in catalog order. Interface cells are
     # appended to that graph but can precede them in the published blocks.
     remap_data = cached isa MixedMesh && !isempty(cached.data_sections)
-    cell_rows = remap_data ? zeros(Int32, length(public.element_tags)) : Int32[]
+    cell_rows = remap_data || ghost_cells !== nothing ? zeros(Int32, length(public.element_tags)) : Int32[]
     offset = 0
-    for t in (:pnt,:lin,:tri,:qua,:tet)
-        selected=Int[];selowner=Int32[]
-        for dim in 0:3,e in _gp_sorted(g,dim),c in _gp_ordered(g,e)
-            g.cells.type[c]===t || continue
+    for msh in sort!(unique(g.cells.msh);by=msh->(_gp_dim(msh_family(msh)),_gp_rank(msh_family(msh)),msh))
+        t=msh_family(msh);selected=Int[];selowner=Int32[]
+        for e in _gp_sorted(g,_gp_dim(t)),c in _gp_ordered(g,e)
+            g.cells.msh[c]==msh || continue
             push!(selected,c);push!(selowner,Int32(e.tag))
         end
         isempty(selected) && continue
-        nodes=Matrix{Int32}(undef,_GP_NPRIM[t],length(selected))
+        nodes=Matrix{Int32}(undef,msh_spec(msh).nnodes,length(selected))
         physical=Vector{Int32}(undef,length(selected))
         for (j,c) in enumerate(selected)
             c <= length(cell_rows) && (cell_rows[c] = offset + j)
@@ -703,13 +761,31 @@ function _partition_gmsh_publish(model,cached,class,count,g::_GPModel,node_owner
             physical[j]=entity===nothing || isempty(entity.physical_tags) ? Int32(0) :
                 first(entity.physical_tags)
         end
-        push!(blocks,ElementBlock(msh_of[t],nodes,physical));push!(owners,selowner)
+        push!(blocks,ElementBlock(msh,nodes,physical));push!(owners,selowner)
         push!(uids,g.cells.num[selected])
         offset += length(selected)
     end
+    # Graph::createGhostEntities: one entity per partition after every tag of
+    # the mesh dimension. The ghost cells stay cells of their own partition.
+    ghost_entities=Tuple{Int32,Int32}[];ghost_elements=Elements.MixedGhostElement[]
+    if ghost_cells!==nothing
+        for cell in sort!(collect(keys(ghost_cells));by=c->cell_rows[c])
+            home=only(_gp_ent(g,g.owner[cell]).partitions)
+            push!(ghost_elements,Elements.MixedGhostElement(cell_rows[cell],home,ghost_cells[cell]))
+        end
+        base=_gp_maxtag(g,meshdim)
+        for part in 1:count
+            tag=base+part;Model.add_discrete_entity!(staged,meshdim,tag)
+            push!(ghost_entities,(Int32(tag),Int32(part)))
+            rows_of=unique!(Int32[inverse[row] for (cell,parts) in ghost_cells if part in parts
+                                  for row in g.cells.verts[cell]])
+            global_entities[(meshdim,tag)]=Elements.MixedEntity(meshdim,tag,_partition_bounds(coords,rows_of))
+        end
+        staged.next_tag[meshdim+1]=max(staged.next_tag[meshdim+1],base+count)
+    end
     data=Elements._native_mixed_entity_data(global_entities;node_entities,node_parametric,
         external_node_tags=public.node_tags[rows],block_entities=owners,external_element_tags=uids)
-    partition=Elements.MixedPartitionData(count;entities=part_entities)
+    partition=Elements.MixedPartitionData(count;entities=part_entities,ghost_entities,ghost_elements)
     target=MixedMesh(coords,blocks;entity_data=data,elementary_entities=owners,
         physical_names=staged.physical_names,partition_data=partition,
         periodic_links=cached isa MixedMesh ? _mixed_remap_periodic_nodes(cached, inverse, caller) :

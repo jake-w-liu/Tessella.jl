@@ -503,79 +503,21 @@ end
 # Multilevel k-way partitioning
 # ---------------------------------------------------------------------------
 
-# Initial k-way partition of the coarsest graph: farthest-first seeds, then
-# per-part greedy growth to weight targets.
-function _gp_initial_kway(g::_GPGraph,nparts::Int,targets::Vector{Int})
-    n=_gp_nvertices(g)
-    part=zeros(Int32,n)
-    degree=Int32[g.xadj[i+1]-g.xadj[i] for i in 1:n]
-    seeds=Int32[argmin(degree)]
-    for p in 2:nparts
-        dist=_gp_bfs_distances(g,Tuple(Int(s) for s in seeds))
-        dist2=copy(dist)
-        # farthest reachable vertex from all existing seeds; fall back to the
-        # lowest unassigned vertex when the graph is disconnected.
-        best=-1;seed=0
-        for v in 1:n
-            part[v]!=0 && continue
-            d=dist2[v]<0 ? typemax(Int32)-1 : dist2[v]
-            d>best && (best=d;seed=v)
-        end
-        seed==0 && break
-        push!(seeds,Int32(seed))
-    end
-    # Grow each part round-robin by gain until targets are met.
-    gain=zeros(Int32,n)
-    heaps=[Tuple{Int32,Int32}[] for _ in 1:nparts]
-    partw=zeros(Int,nparts)
-    for (p,s) in enumerate(seeds)
-        part[s]==0 || continue
-        part[s]=p;partw[p]=g.vwgt[s]
-        for e in g.xadj[s]:g.xadj[s+1]-1
-            u=g.adjncy[e]
-            part[u]==0 && _gp_heap_push!(heaps[p],(g.adjwgt[e],Int32(-u)))
-        end
-    end
-    changed=true
-    while changed && !all(p->partw[p]>=targets[p],1:nparts)
-        changed=false
-        for p in 1:nparts
-            partw[p]>=targets[p] && continue
-            while !isempty(heaps[p])
-                gv,nu=_gp_heap_pop!(heaps[p]);u=-nu
-                part[u]!=0 && continue
-                # recompute gain into part p for freshness
-                gw=Int32(0)
-                for e in g.xadj[u]:g.xadj[u+1]-1
-                    part[g.adjncy[e]]==p && (gw+=g.adjwgt[e])
-                end
-                gw!=gv && (_gp_heap_push!(heaps[p],(gw,Int32(-u)));continue)
-                part[u]=p;partw[p]+=g.vwgt[u];changed=true
-                for e in g.xadj[u]:g.xadj[u+1]-1
-                    w=g.adjncy[e]
-                    part[w]==0 &&
-                        _gp_heap_push!(heaps[p],(g.adjwgt[e],Int32(-w)))
-                end
-                break
-            end
-        end
-    end
-    # Leftover/unreachable vertices join the adjacent part sharing the most
-    # weight, else the lightest part.
-    for v in 1:n
-        part[v]!=0 && continue
-        wsum=zeros(Int32,nparts)
-        for e in g.xadj[v]:g.xadj[v+1]-1
-            p=part[g.adjncy[e]]
-            p!=0 && (wsum[p]+=g.adjwgt[e])
-        end
-        if any(>(0),wsum)
-            part[v]=argmax(wsum)
-        else
-            part[v]=argmin(partw)
-        end
-        partw[part[v]]+=g.vwgt[v]
-    end
+# Weight bounds per part. `Mesh.MetisMaxLoadImbalance` limits the weight of a
+# part relative to the mean part weight, as METIS's `ufactor` does.
+function _gp_part_bounds(g::_GPGraph,nparts::Int,ufactor::Int)
+    total=sum(Int,g.vwgt)
+    targets=[round(Int,total*p/nparts)-round(Int,total*(p-1)/nparts) for p in 1:nparts]
+    slack=max(1,total*ufactor÷(1000nparts))
+    return [max(0,t-slack) for t in targets],[t+slack for t in targets]
+end
+
+# K-way partition: METIS's recursive bisection gives a balanced start, which
+# the greedy k-way refinement improves at full resolution. 1-based labels.
+function _gp_kway(g::_GPGraph,nparts::Int,ufactor::Int,refinement::Int)
+    start=_mg_part_graph_recursive(Int64.(g.xadj).-1,Int64.(g.adjncy).-1,Int64.(g.vwgt),nparts)
+    part=Int32.(start.+1)
+    refinement>0 && _gp_refine_kway!(g,part,nparts,_gp_part_bounds(g,nparts,ufactor)...)
     return part
 end
 
@@ -620,30 +562,6 @@ function _gp_refine_kway!(g::_GPGraph,part::Vector{Int32},nparts::Int,
             moved=true
         end
         moved || break
-    end
-    return part
-end
-
-# Multilevel k-way partition. Returns 1-based part labels.
-function _gp_kway_ml(g::_GPGraph,nparts::Int,ufactor::Int,
-                     edge_matching::Int,refinement::Int)
-    n=_gp_nvertices(g)
-    total=Int(sum(g.vwgt))
-    slack=max(1,total*ufactor÷1000)
-    targets=[round(Int,total*p/nparts)-round(Int,total*(p-1)/nparts)
-             for p in 1:nparts]
-    lo=[max(0,t-slack) for t in targets]
-    hi=[t+slack for t in targets]
-    levels,cmaps=_gp_coarsen_until(g,max(32,nparts*4),edge_matching)
-    part=_gp_initial_kway(levels[end],nparts,targets)
-    refinement>0 && _gp_refine_kway!(levels[end],part,nparts,lo,hi)
-    for level in length(levels)-1:-1:1
-        cmap=cmaps[level]
-        fine=levels[level]
-        fpart=Vector{Int32}(undef,_gp_nvertices(fine))
-        for v in 1:_gp_nvertices(fine);fpart[v]=part[cmap[v]];end
-        part=fpart
-        refinement>0 && _gp_refine_kway!(fine,part,nparts,lo,hi)
     end
     return part
 end
@@ -712,35 +630,39 @@ function _gp_components_in(g::_GPGraph,members::Vector{Int32})
     return comps
 end
 
-# Repair connectivity: for each part, keep its largest component and donate
-# the others to the adjacent part sharing the most edge weight. Attaching a
-# donated component to a neighbouring region preserves the receiver's
-# connectivity, so the total component count strictly decreases.
-function _gp_repair_connectivity!(g::_GPGraph,part::Vector{Int32},nparts::Int)
+# Repair connectivity: each part keeps its largest component and gives the
+# others to the adjacent part that shares the most edge weight with them and can
+# take them within `hi`. A component no part can take stays, as in METIS, whose
+# parts need not be connected. Attaching a component to a neighboring region
+# keeps the receiver connected, so the number of components decreases.
+function _gp_repair_connectivity!(g::_GPGraph,part::Vector{Int32},nparts::Int,hi::Vector{Int})
+    partw=zeros(Int,nparts)
+    for v in eachindex(part);partw[part[v]]+=Int(g.vwgt[v]);end
     for _ in 1:_gp_nvertices(g)+nparts
-        dirty=false
+        moved=false
         members=[Int32[] for _ in 1:nparts]
         for v in 1:_gp_nvertices(g);push!(members[part[v]],v);end
         for p in 1:nparts
             comps=_gp_components_in(g,members[p])
             length(comps)<=1 && continue
-            dirty=true
             sort!(comps;by=c->(-length(c),c[1]))
-            keep=comps[1]
             for c in 2:length(comps)
+                weight=sum(Int(g.vwgt[v]) for v in comps[c])
                 wsum=zeros(Int32,nparts)
-                for v in comps[c]
-                    for e in g.xadj[v]:g.xadj[v+1]-1
-                        wsum[part[g.adjncy[e]]]+=g.adjwgt[e]
-                    end
+                for v in comps[c],e in g.xadj[v]:g.xadj[v+1]-1
+                    wsum[part[g.adjncy[e]]]+=g.adjwgt[e]
                 end
-                wsum[p]=0
-                dest=any(>(0),wsum) ? argmax(wsum) :
-                    argmin([length(members[q]) for q in 1:nparts])
+                wsum[p]=0;dest=0
+                for q in 1:nparts
+                    wsum[q]>0 && partw[q]+weight<=hi[q] || continue
+                    (dest==0 || wsum[q]>wsum[dest]) && (dest=q)
+                end
+                dest==0 && continue
                 for v in comps[c];part[v]=dest;end
+                partw[p]-=weight;partw[dest]+=weight;moved=true
             end
         end
-        dirty || break
+        moved || break
     end
     return part
 end
@@ -775,7 +697,7 @@ function _gp_contiguous_split(total::Int,nparts::Int)
 end
 
 # Partition `g` into `nparts`. Vertex labels are 1-based, deterministic, and
-# connected whenever the dual allows it.
+# connected whenever the dual and the balance bound allow it.
 function _gp_partition(g::_GPGraph,nparts::Int,opts::_GPOptions)
     n=_gp_nvertices(g)
     nparts<=1 && return ones(Int32,n)
@@ -824,7 +746,7 @@ function _gp_partition(g::_GPGraph,nparts::Int,opts::_GPOptions)
             end
         end
     elseif opts.algorithm==2
-        part=_gp_kway_ml(g,nparts,ufactor,opts.edge_matching,opts.refinement)
+        part=_gp_kway(g,nparts,ufactor,opts.refinement)
     else
         pieces=_gp_recursive_split(g,collect(Int32,1:n),nparts,ufactor,
                                    opts.edge_matching,opts.refinement)
@@ -835,16 +757,11 @@ function _gp_partition(g::_GPGraph,nparts::Int,opts::_GPOptions)
     # Final boundary polish on the fine graph regardless of path: greedy
     # k-way refinement with the configured balance bounds (the upstream
     # refinement stage runs at full resolution too).
-    if opts.refinement>0 && nparts>1
-        total=sum(Int,g.vwgt)
-        slack=max(1,total*ufactor÷1000)
-        targets=[round(Int,total*p/nparts)-round(Int,total*(p-1)/nparts)
-                 for p in 1:nparts]
-        lo=[max(0,t-slack) for t in targets]
-        hi=[t+slack for t in targets]
-        _gp_refine_kway!(g,part,nparts,lo,hi;max_passes=4)
-    end
-    _gp_repair_connectivity!(g,part,nparts)
+    lo,hi=_gp_part_bounds(g,nparts,ufactor)
+    opts.refinement>0 && _gp_refine_kway!(g,part,nparts,lo,hi;max_passes=4)
+    # The repair may use METIS's k-way tolerance where the bound is tighter.
+    _,loose=_gp_part_bounds(g,nparts,max(ufactor,_gp_default_ufactor(2)))
+    _gp_repair_connectivity!(g,part,nparts,loose)
     return _gp_relabel!(part)
 end
 

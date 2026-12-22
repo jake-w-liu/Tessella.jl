@@ -19,18 +19,15 @@ const A=Tessella.API
     (radius<0 || expected_distance<=radius)
    @test values==(available ? [value] : Float64[])
   end
-  # Private search order remains explicit: exact searches rank element
-  # families first, and later records win a same-family distance tie.
-  coords=reshape([1.,0.,0.],3,1)
-  records=NamedTuple[(kind=:point,dim=0,coords=copy(coords)),
-   (kind=:line,dim=1,coords=copy(coords)),
-   (kind=:line,dim=1,coords=copy(coords))]
-  selected,_=A._view_probe_find(records,(0.,0.,0.),-1,nothing;
-   exact_match=false,reverse_order=true)
-  @test selected[1]===records[3]
-  first_selected,_=A._view_probe_find(records,(0.,0.,0.),-1,nothing;
-   exact_match=false)
-  @test first_selected[1]===records[1]
+  # Exact searches rank element families first; later records win a tie of
+  # one family, also at the nearest node.
+  tie=A.view.add("coincident nodes")
+  A.view.add_list_data(tie,"SP",1,[1.,0.,0.,5.])
+  A.view.add_list_data(tie,"SL",2,[1.,1.,0.,3.,0.,0.,6.,6., 1.,1.,0.,-3.,0.,0.,7.,7.])
+  @test A.view.probe(tie,1.,0.,0.)==([7.],0.)
+  @test A.view.probe(tie,1.,0.,0.;dim=0)==([5.],0.)
+  @test A.view.probe(tie,.5,0.,0.;distanceMax=-1.)==([7.],.5)
+  @test A.view.probe(tie,.5,0.,0.;distanceMax=-1.,dim=0)==([5.],.5)
   empty=A.view.add("empty nearest")
   @test A.view.probe(empty,1.,0.,0.;dim=2,distanceMax=-1.)==(Float64[],-1.)
   @test A.view.probe(v,1.8,0.,0.;dim=0,numComp=1)==(Float64[],-1.)

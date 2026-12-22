@@ -12,10 +12,10 @@ A.mesh.unpartition()
 ```
 
 `Mesh.PartitionCreateTopology` defaults to 1. With the default settings,
-Tessella follows Gmsh's partition construction for classified first-order
-points, lines, triangles, quadrangles and tetrahedra. It creates partition
-children and connects them through interfaces. Set the option to 0 to
-omit the interfaces while retaining ownership in MSH4.
+Tessella follows Gmsh's partition construction for classified meshes of any
+element type and order. It creates partition children and connects them
+through interfaces. Set the option to 0 to omit the interfaces while
+retaining ownership in MSH4.
 
 ## Preserving declared boundaries
 

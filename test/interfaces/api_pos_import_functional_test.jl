@@ -50,17 +50,19 @@ function exercise(directory)
             A.option("General.Terminal",0)
             timed=joinpath(directory,"timed.pos")
             Base.write(timed,"View \"single\" {TIME{0.25};SP(0,0,0){5};};\n"*
-                "View \"plain empty\" {};\nView \"timed empty\" {TIME{0};};\n")
+                "View \"plain empty\" {};\nView \"timed empty\" {TIME{0};};\n"*
+                # Without elements, the longest text record gives the steps.
+                "View \"texts\" {TIME{3,4};T3(1,2,3,0){\"u\"};T2(10,20,0){\"x\",\"y\"};};\n")
             A.model.add("named empty");names=A.model.list();names[end]="timed"
             A.open(timed);tags=A.view.get_tags()
             @test A.model.list()==names &&
-                [A.view.get_number(tag,"NbTimeStep") for tag in tags]==[1,0,0]
+                [A.view.get_number(tag,"NbTimeStep") for tag in tags]==[1,0,0,2]
             times=Vector{Float64}[]
             for (ordinal,tag) in enumerate(tags)
                 output=joinpath(directory,"time_$ordinal.pos");A.view.write(tag,output)
                 push!(times,only(P.read_pos(output)).time)
             end
-            @test times==[[.25],Float64[],[0.]]
+            @test times==[[.25],Float64[],[0.],[3.,4.]]
             old=A.view.add("old implicit");A.view.add_list_data(old,"SP",1,[0.,0,0,7])
             output=joinpath(directory,"old-implicit.pos");A.view.write(old,output)
             @test !occursin("TIME",read(output,String)) && only(P.read_pos(output)).time==[0.]
@@ -142,7 +144,7 @@ function exercise(directory)
                 @test snapshot()==before && A.view.get_list_data(prior)==(["SP"],[[0.,0,0,7]])
             end
             @test A.view.add("clock witness")==prior+1
-        finally;A.finalize();end
+        finally;A.logger.stop();A.finalize();end
     end
 end
 

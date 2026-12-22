@@ -43,8 +43,8 @@ st(values...) = vcat([0.,1,0, 0,0,1, 0,0,0], collect(Float64, values))
         # The reverse direction: writes through the source reach the alias.
         A.view.add_list_data(src,"SL",1,[0.,1, 0,0, 0,0, 11.,12])
         types3,data3=A.view.get_list_data(alias)
-        @test types3==["ST","SQ","SL"]
-        @test data3[3]==[0.,1, 0,0, 0,0, 11.,12]
+        @test types3==["SL","ST","SQ"] # Gmsh's storage order
+        @test data3[1]==[0.,1, 0,0, 0,0, 11.,12]
 
         # String list blocks share as well.
         A.view.add_list_data_string(alias,"ST",["e0","e1"],
@@ -74,12 +74,12 @@ st(values...) = vcat([0.,1,0, 0,0,1, 0,0,0], collect(Float64, values))
         occupied=A.view.add("dup")
         @test A.view.get_list_data(occupied)==(String[],Vector{Float64}[])
         @test A.view.add_alias(src,false,occupied)==occupied
-        @test A.view.get_list_data(occupied)[1]==["ST","SQ","SL"]
+        @test A.view.get_list_data(occupied)[1]==["SL","ST","SQ"]
 
         # Alias-of-alias resolves to the shared canonical data.
         deep=A.view.add_alias(alias)
         A.view.add_list_data(deep,"SP",1,[0.,0,0, 42.])
-        @test A.view.get_list_data(src)[1]==["ST","SQ","SL","SP"]
+        @test A.view.get_list_data(src)[1]==["SP","SL","ST","SQ"]
 
         # Unknown reference tag and bad argument types reject.
         @test occursin("unknown view tag",
@@ -93,10 +93,11 @@ st(values...) = vcat([0.,1,0, 0,0,1, 0,0,0], collect(Float64, values))
         A.view.remove(src)
         @test !(src in A.view.get_tags())
         survived=A.view.get_list_data(alias)
-        @test survived[1]==["ST","SQ","SL","SP"]
+        @test survived[1]==["SP","SL","ST","SQ"]
         @test A.view.get_list_data(deep)==survived
         A.view.add_list_data(alias,"SP",2,[0.,0,0,1., 1,0,0,2.])
-        @test A.view.get_list_data(deep)[1][end]=="SP"
+        @test A.view.get_list_data(deep)[1]==["SP","SL","ST","SQ"]
+        @test A.view.get_list_data(deep)[2][1]==[0.,0,0,1., 1,0,0,2.]
     finally
         A.finalize()
     end
@@ -253,6 +254,63 @@ end
         @test A.view.get_number(merged2,"NbTimeStep")==2.0
     finally
         A.finalize()
+    end
+end
+
+# Expected values: Gmsh 4.15.2, except where a comment says otherwise.
+@testset "view.combine steps keeps the times, texts and data that belong together" begin
+    dir=mktempdir();G=Tessella.gmsh.view
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        function combined(blocks...)
+            A.clear()
+            for (index,block) in enumerate(blocks)
+                path=joinpath(dir,"$index.pos");write(path,"View \"$index\" { $block };\n");A.merge(path)
+            end
+            A.view.combine("steps","all")
+            return only(A.view.get_tags())
+        end
+        times(tag)=[(G.option.setNumber(tag,"TimeStep",s);G.option.getNumber(tag,"Time"))
+                    for s in 0:Int(G.option.getNumber(tag,"NbTimeStep"))-1]
+        exported(tag)=(path=joinpath(dir,"out.pos");A.view.write(tag,path);read(path,String))
+        # The second view has another number of points and adds no step. Gmsh
+        # still lists its time, so that the third step is shown at 3.
+        tag=combined("TIME{1,2}; SP(0,0,0){1,2};","TIME{3}; SP(0,0,0){5}; SP(1,0,0){6};","TIME{4}; SP(0,0,0){7};")
+        @test times(tag)==[1,2,4] && occursin("TIME{1,2,4};",exported(tag)) && occursin("SP(0,0,0){1,2,7};",exported(tag))
+        # The points and the lines of the second step come from different views.
+        tag=combined("TIME{1}; SP(0,0,0){1}; SL(0,0,0,1,0,0){1,2};","TIME{2}; SP(0,0,0){3};","TIME{2}; SL(0,0,0,1,0,0){4,5};")
+        @test times(tag)==[1,2] && occursin("SL(0,0,0,1,0,0){1,2,4,5};",exported(tag))
+        # A view without lines adds no step to one that has them.
+        tag=combined("TIME{1}; SP(0,0,0){1}; SL(0,0,0,1,0,0){1,2};","TIME{2}; SP(0,0,0){3};")
+        @test times(tag)==[1] && occursin("SP(0,0,0){1};",exported(tag))
+        @test times(combined("TIME{4}; SP(0,0,0){1};","TIME{5}; SL(0,0,0,1,0,0){1,2};"))==[4]
+        # Equal times are those of views without a time.
+        @test times(combined("TIME{2.5}; SP(0,0,0){1};","TIME{2.5}; SP(0,0,0){2};"))==[0,1]
+        # The texts stay apart, one per step, also without elements.
+        tag=combined("SP(0,0,0){1}; T2(10,20,0){\"x\"}; T3(1,2,3,0){\"u\"};","SP(0,0,0){2}; T2(10,20,0){\"y\"}; T3(1,2,3,0){\"v\"};")
+        @test G.getListDataStrings(tag,2)[2]==["x","y"] && occursin("T3(1,2,3,0){\"u\",\"v\"};",exported(tag))
+        tag=combined("T2(10,20,0){\"x\"};","T2(10,20,0){\"y\"};")
+        @test times(tag)==[0,1] && occursin("TIME{0,1};",exported(tag))
+        # Views built through the API contribute the times that they show.
+        A.clear()
+        for values in ([1.,2],[3.,4]);A.view.add_list_data(A.view.add("steps"),"SP",1,[0.;0;0;values]);end
+        A.view.combine("steps","all");@test times(only(A.view.get_tags()))==[0,1,0,1]
+
+        # Nodal and element data have no common meaning for a tag (Gmsh reads the
+        # element tags as node tags); API.view.combine reports the group.
+        A.clear();A.model.add("m");A.model.add_discrete_entity(1,1)
+        A.mesh.add_nodes(1,1,1:2,[0.,0,0,1,0,0]);A.mesh.add_elements_by_type(1,1,[11],[1,2])
+        nodal=A.view.add("nodal");A.view.add_model_data(nodal,0,"m","NodeData",1:2,[[1.],[2.]])
+        cells=A.view.add("cells");A.view.add_model_data(cells,0,"m","ElementData",[11],[[3.]])
+        A.view.combine("steps","all")
+        @test A.view.get_tags()==[nodal,cells] && occursin("different types of model data",A.NATIVE_MSG_LAST_ERROR[])
+        # The gmsh module raises, as Gmsh's own API does.
+        @test_throws ErrorException G.combine("steps","all")
+        @test_throws ErrorException G.combine("elements","all")
+        A.option("General.AbortOnError",0);@test G.combine("elements","all")===nothing
+    finally
+        A.option("General.AbortOnError",2);A.finalize()
     end
 end
 
