@@ -234,6 +234,30 @@ end
     @test A.model.get_bounding_box(1, c) == (-1e-7, -1e-7, 4.9999999, 2.0000001, 1e-7, 5.0000001)
 end
 
+# The evaluator copied the knots of the whole spline for each point.
+@testset "a point costs the same on a long spline" begin
+    function bytes(n)
+        knots = [zeros(3); range(0, 1, n - 2); ones(3)]
+        curve = Tessella.NURBS.NURBSCurve(3, knots, [(Float64(k), sin(k), 0.0) for k in 1:n])
+        geometry = M._ModelOCCNURBSCurve(:bspline, curve)
+        M._model_occ_curve_d2(geometry, 0.4)
+        return @allocated M._model_occ_curve_d2(geometry, 0.4)
+    end
+    @test bytes(2000) <= 2bytes(10)
+end
+
+# The box of the poles is larger than Gmsh's, and the default size and the
+# tolerance of the 1-D mesh follow from it. Boxes and nodes of Gmsh.
+@testset "box and nodes of a spline through $n points" for (n, nodes, box) in (
+        (4, 16, (0.9999999, -0.7568025953079281, -0.8489119511161476, 4.0000001, 0.9823033907514322, 1.2400406475184766)),
+        (30, 129, (0.9999999, -1.1184307452821058, -1.110718871129734, 30.0000001, 1.1013654004299671, 1.1106013533827885)))
+    fresh()
+    c = occ.add_spline([point(k, sin(k), cos(2k)) for k in 1:n]); occ.synchronize()
+    @test all(isapprox.(A.model.get_bounding_box(1, c), box; atol=1e-12))
+    A.option("Mesh.MeshSizeMax", 0.5); A.mesh.generate(1)
+    @test length(A.mesh.get_nodes()[1]) == nodes
+end
+
 @testset "meshed circles" begin
     fresh()
     arc = occ.add_circle_arc(point(1, 0, 0), point(0, 0, 0), point(0, 1, 0))

@@ -5323,6 +5323,48 @@ function _read_mixed_nodes_v2_binary!(acc,io,limits,swap::Bool)
     return nothing
 end
 
+# Ghost entities have the dimension of the parts. An entity of another dimension
+# can carry the same tag.
+_mixed_ghost_dimension(entities,parts)=
+    maximum(first,keys(isempty(parts) ? entities : parts);init=0)
+
+# A file of one part (`Mesh.PartitionSplitMeshFiles`) keeps its ghost elements in
+# the blocks of a ghost entity, which only `$PartitionedEntities` declares.
+function _mixed_ghost_entity!(acc,dim::Int,tag::Int,limits)
+    any(ghost->Int(first(ghost))==tag,acc.ghost_entities) || return false
+    dim==_mixed_ghost_dimension(acc.entities,acc.partitioned_entities) || return false
+    _ensure_mixed_implicit_entity!(acc,dim,tag,limits)
+    return true
+end
+
+function _declare_mixed_ghost_entities!(acc,coords,blocks,block_entities)
+    isempty(acc.ghost_entities) && return nothing
+    ghosts=Set{Int32}(tag for (tag,_) in acc.ghost_entities)
+    dimension=_mixed_ghost_dimension(acc.entities,acc.partitioned_entities)
+    boxes=Dict{Tuple{Int,Int},NTuple{6,Float64}}()
+    for (block,owners) in zip(blocks,block_entities)
+        dim=_block_dim(block)
+        dim==dimension || continue
+        for (cell,tag) in enumerate(owners)
+            tag in ghosts || continue
+            key=(dim,Int(tag))
+            (haskey(acc.entities,key) || haskey(acc.partitioned_entities,key)) && continue
+            box=get(boxes,key,(Inf,Inf,Inf,-Inf,-Inf,-Inf))
+            for position in 1:_cell_arity(block,cell)
+                node=_cell_node(block,cell,position)
+                x,y,z=coords[1,node],coords[2,node],coords[3,node]
+                box=(min(box[1],x),min(box[2],y),min(box[3],z),
+                     max(box[4],x),max(box[5],y),max(box[6],z))
+            end
+            boxes[key]=box
+        end
+    end
+    for (key,box) in boxes
+        acc.entities[key]=MixedEntity(key[1],key[2],box)
+    end
+    return nothing
+end
+
 function _ensure_mixed_implicit_entity!(acc,dim::Int,tag::Int,limits)
     key=(dim,tag)
     (haskey(acc.entities,key) || haskey(acc.partitioned_entities,key) ||
@@ -6221,7 +6263,8 @@ function _read_mixed_elements_v4!(acc,io,limits)
         (1<=entity<=typemax(Int32) ||
          (entity==0 && haskey(acc.entities,(dim,0)))) || throw(ArgumentError(
             "read_mixed_msh: element-block entity tags must be positive or explicitly declared zero and fit Int32"))
-        haskey(acc.entity_physical,(dim,entity)) || throw(ArgumentError(
+        haskey(acc.entity_physical,(dim,entity)) ||
+            _mixed_ghost_entity!(acc,dim,entity,limits) || throw(ArgumentError(
             "read_mixed_msh: element block references undeclared entity ($dim,$entity)"))
         acc.factory===nothing || etype in (15,1,2,3) || throw(ArgumentError(
             "read_mixed_msh: native factory type $etype requires its own constructor receipt"))
@@ -6360,7 +6403,8 @@ function _read_mixed_elements_v4_binary!(acc,io,limits,swap::Bool,wide::Bool)
         (1<=entity<=typemax(Int32) ||
          (entity==0 && haskey(acc.entities,(dim,0)))) || throw(ArgumentError(
             "read_mixed_msh: element-block entity tags must be positive or explicitly declared zero and fit Int32"))
-        haskey(acc.entity_physical,(dim,entity)) || throw(ArgumentError(
+        haskey(acc.entity_physical,(dim,entity)) ||
+            _mixed_ghost_entity!(acc,dim,entity,limits) || throw(ArgumentError(
             "read_mixed_msh: element block references undeclared entity ($dim,$entity)"))
         layout=_msh_element_layout(etype,"binary MSH 4.1")
         layout.variable && throw(ArgumentError(
@@ -7004,6 +7048,7 @@ function _finish_mixed_read(acc,is_v4::Bool,source_identities=nothing;
              final_node_max=acc.factory.node_max,final_element_max=acc.factory.element_max,
              node_events=copy(acc.factory.node_events),cell_events=copy(acc.factory.cell_events)))
     end
+    is_v4 && _declare_mixed_ghost_entities!(acc,coords,blocks,block_entities)
     data=is_v4 ? MixedEntityData(acc.entities;
         node_entities=acc.node_entities,
         node_parametric=acc.node_parametric,
@@ -8899,7 +8944,7 @@ function _write_mixed_v4_binary_metadata(
     _emit_preserved!(io,preserved,0)
     _write_mixed_physical_names(io,names,gmsh_compatible)
     _emit_preserved!(io,preserved,1)
-    entities=sort!(collect(values(data.entities));by=e->(e.dim,e.tag))
+    entities=_mixed_v4_declared_entities(m,data)
     counts=zeros(Int,4)
     for entity in entities
         counts[entity.dim+1]+=1
@@ -9059,6 +9104,18 @@ function _write_mixed_v4_binary(
     return nothing
 end
 
+# Entities of the `$Entities` section, by dimension and tag. Ghost entities are
+# declared in `$PartitionedEntities` only: Gmsh loses the ghost elements of one
+# that `$Entities` lists as well.
+function _mixed_v4_declared_entities(m::MixedMesh,data::MixedEntityData)
+    entities=sort!(collect(values(data.entities));by=e->(e.dim,e.tag))
+    partition=m.partition_data
+    (partition===nothing || isempty(partition.ghost_entities)) && return entities
+    dimension=_mixed_ghost_dimension(data.entities,partition.entities)
+    ghosts=Set{Int}(Int(tag) for (tag,_) in partition.ghost_entities)
+    return filter!(e->!(e.dim==dimension && Int(e.tag) in ghosts),entities)
+end
+
 function _write_mixed_v4_metadata(
     io,m::MixedMesh,names,data::MixedEntityData,gmsh_compatible::Bool,preserved,
     zero_groups=nothing)
@@ -9066,7 +9123,7 @@ function _write_mixed_v4_metadata(
     _emit_preserved!(io,preserved,0)
     _write_mixed_physical_names(io,names,gmsh_compatible)
     _emit_preserved!(io,preserved,1)
-    entities=sort!(collect(values(data.entities));by=e->(e.dim,e.tag))
+    entities=_mixed_v4_declared_entities(m,data)
     counts=zeros(Int,4)
     for entity in entities
         counts[entity.dim+1]+=1

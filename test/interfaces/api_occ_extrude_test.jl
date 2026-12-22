@@ -130,6 +130,41 @@ end
     @test counts() == [4, 4, 1, 0]
 end
 
+# Every curve sweeps a surface. Per curve: the cells and nodes of three layers,
+# the sum of the surface's own nodes and the box of the curve, from Gmsh.
+wave() = [point(x...) for x in ((0, 0, 0), (1, 1, 0), (2, 0, 0.5), (3, 1, 0))]
+@testset "swept $name" for (name, build, cells, nodes, sums, box) in (
+        ("arc", () -> occ.add_circle(0, 0, 0, 1; angle2=π / 2), 54, 40, (12.03005, 10.43005, 8), (0, 0, 0, 1, 1, 0)),
+        ("circle", () -> occ.add_circle(0, 0, 0, 1), 126, 84, (2, 0, 20), (-1, -1, 0, 1, 1, 0)),
+        ("ellipse", () -> occ.add_ellipse(0, 0, 0, 2, 1; angle2=1π), 78, 56, (2.4, 18.22171, 12), (-2, 0, 0, 2, 1, 0)),
+        ("spline", () -> occ.add_spline(wave()), 78, 58, (39.28725, 11.83536, 16.37561),
+            (0, -0.220487, -0.224403, 3, 1.188433, 0.651934)),
+        ("B-spline", () -> occ.add_bspline(wave()), 60, 46, (28.96652, 9.04635, 11.36254), (0, 0, 0, 3, 1, 0.413447)),
+        ("Bezier curve", () -> occ.add_bezier(wave()), 60, 46, (28.96652, 9.04635, 11.36254), (0, 0, 0, 3, 1, 0.413447)),
+        ("closed spline", () -> (p = [point(x...) for x in ((0, 0, 0), (1, 1, 0), (2, 0, 0))]; occ.add_spline([p; p[1]])),
+            96, 66, (33.63633, 4.80427, 15), (-0.311067, -0.847516, 0, 2.305313, 1.275285, 0)))
+    closed = name in ("circle", "closed spline")
+    areas = map((Int[], [3])) do layers
+        fresh(); A.option("Mesh.MeshSizeMax", 0.4)
+        c = build()
+        @test occ.extrude([(1, c)], 0.2, 0, 1; numElements=layers) ==
+            (closed ? [(1, 3), (2, 1), (1, 2), (1, 2)] : [(1, 4), (2, 1), (1, 2), (1, 3)])
+        occ.synchronize()
+        @test last.(A.model.get_boundary([(2, 1)], false, true)) == (closed ? [2, 3, -2, -1] : [2, 4, -3, -1])
+        @test A.model.get_type(2, 1) == "Unknown"
+        @test all(isapprox.(A.model.get_bounding_box(1, c), box; atol=2e-6))
+        A.mesh.generate(2)
+        triangles = only(A.mesh.get_elements(2)[2])
+        if !isempty(layers)
+            @test (length(triangles), length(A.mesh.get_nodes()[1])) == (cells, nodes)
+            own = reshape(A.mesh.get_nodes(2, 1)[2], 3, :)
+            @test all(isapprox.(vec(sum(own; dims=2)), sums; atol=1e-5))
+        end
+        sum(A.mesh.get_element_qualities(triangles, "volume"))
+    end
+    @test areas[1] ≈ areas[2] rtol = 0.02
+end
+
 @testset "rejected extrusions change nothing" begin
     fresh()
     f = occ.add_rectangle(0, 0, 0, 2, 1); v = occ.add_box(10, 0, 0, 1, 1, 1)
@@ -144,7 +179,7 @@ end
             ("extrusion direction is parallel to the curve", (1, 1), (1, 0, 0), (;)),
             ("coplanar with the surface", (2, f), (1, 1, 0), (;)),
             ("coplanar with the surface", (2, disk), (1, 0, 0), (;)),
-            ("extrusion of OCC curve kind circle is not yet supported", (1, c), (0, 0, 1), (;)),
+            ("extrusion of a circle or an ellipse within its own plane is not yet supported", (1, c), (1, 1, 0), (;)),
             ("heights requires numElements", (2, f), (0, 0, 1), (; heights=[0.5, 1])),
             ("numElements entries must be positive integers", (2, f), (0, 0, 1), (; numElements=[0])),
             ("one cumulative entry per numElements layer", (2, f), (0, 0, 1), (; numElements=[2, 2], heights=[0.5])),

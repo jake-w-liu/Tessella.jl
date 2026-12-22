@@ -38,7 +38,8 @@ end
 function _model_occ_curve_homogeneous(geometry,order,parameter)
     net=geometry.nets[order+1]
     net===nothing && return (0.0,0.0,0.0,0.0)
-    knots=geometry.curve.knots[1+order:end-order]
+    # A copy here made each point of a long spline cost its whole knot vector.
+    knots=@view geometry.curve.knots[1+order:end-order]
     return _model_nurbs_deboor_h(net,geometry.curve.degree-order,knots,parameter)
 end
 
@@ -66,6 +67,35 @@ end
 # A copied curve's control hull bounds its entire parameter domain, including
 # interior extrema that are absent from its topological endpoint Points.
 _model_occ_curve_bbox(geometry)=_model_occ_controls_box(geometry.curve.controls)
+
+# OpenCASCADE's BndLib_Add3dCurve, which Gmsh reads: samples of every knot span,
+# widened by 1.5 times the largest distance of a middle sample from its chord,
+# within the box of the poles. A box of the poles alone gave a model with
+# splines a larger size, and so a coarser default mesh, than Gmsh's.
+function _model_occ_curve_bbox(geometry::_ModelOCCNURBSCurve)
+    curve=geometry.curve;knots=curve.knots;degree=curve.degree
+    function point(parameter)
+        value=_model_occ_curve_homogeneous(geometry,0,parameter)
+        return (value[1]/value[4],value[2]/value[4],value[3]/value[4])
+    end
+    start=point(knots[degree+1])
+    lower=upper=start;sagitta=0.0
+    for span in degree+1:length(knots)-degree-1
+        knots[span]<knots[span+1] || continue
+        step=(knots[span+1]-knots[span])/(2*degree)
+        for part in 1:degree
+            middle=point(knots[span]+(2part-1)*step)
+            stop=point(part==degree ? knots[span+1] : knots[span]+2part*step)
+            sagitta=max(sagitta,sqrt(sum(abs2,(start.+stop)./2 .-middle)))
+            lower=min.(lower,middle,stop);upper=max.(upper,middle,stop)
+            start=stop
+        end
+    end
+    poles=_model_occ_box_points(curve.controls);margin=1.5sagitta
+    return _model_occ_pad_box((
+        max(lower[1]-margin,poles[1]),max(lower[2]-margin,poles[2]),max(lower[3]-margin,poles[3]),
+        min(upper[1]+margin,poles[4]),min(upper[2]+margin,poles[5]),min(upper[3]+margin,poles[6])))
+end
 
 function _model_occ_curve_geometry(family,controls;degree=3,weights=Float64[],
                                    knots=Float64[],multiplicities=Int[],

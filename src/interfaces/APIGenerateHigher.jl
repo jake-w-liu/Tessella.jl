@@ -1120,6 +1120,8 @@ function _higher_ordinary_sweep_classification(assembly,m,production,input,dimen
     boundary_surfaces=dimension==3 ? Set(abs.(Model._model_volume_boundary_surfaces(m,tag,caller))) : Set{Int}()
     lower=sort!(Tuple{Int,Int32}[owner for owner in closure if 0<owner[1]<dimension])
     for owner in lower
+        # A collapsed edge (the tip of a cone) has no cells.
+        owner[1]==1 && Model._model_curve_degenerate_kind(m,owner[2])==1 && continue
         lower_product=get(input.products,owner,nothing)
         lower_product===nothing && throw(ArgumentError(
             "$caller: ordinary Layers entity ($dimension,$tag) lacks lower product $owner"))
@@ -2989,6 +2991,7 @@ function _higher_transfinite_volume_classification(assembly,m,mesh,input,tag,
     lower_lines=Set{Tuple{Tuple{Int,Int32},NTuple{2,Int32}}}()
     boundary_surfaces=Set(abs.(Model._model_volume_boundary_surfaces(m,tag,caller)))
     for owner in sort!(Tuple{Int,Int32}[owner for owner in closure if 0<owner[1]<3])
+        owner[1]==1 && Model._model_curve_degenerate_kind(m,owner[2])==1 && continue
         product=get(input.products,owner,nothing)
         product!==nothing && product.owner==owner &&
             length(product.blocks)==length(product.element_tags) || throw(ArgumentError(

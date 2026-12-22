@@ -5,7 +5,7 @@ module ModelMetricHybridVolumeChecks
 # `_GmshSurfaceMetricCarrier` contract. Exercises the private helpers
 # directly, the scoped `refine` entry on a small cube fill, and the public
 # API hybrid Volume production under a `MathEvalAniso` background.
-using Test,Tessella,LinearAlgebra,Statistics
+using Test,Tessella,LinearAlgebra
 const M=Tessella.Model
 const I=M.ModelNativeHybridInsertion
 const MD=Tessella.Mesh3D
@@ -48,7 +48,7 @@ function edge_means(mesh)
         pa,pb=mesh.coords[:,key[1]],mesh.coords[:,key[2]]
         push!(dx,abs(pa[1]-pb[1]));push!(dy,abs(pa[2]-pb[2]));push!(dz,abs(pa[3]-pb[3]))
     end
-    return (mean(dx),mean(dy),mean(dz))
+    return (sum(dx)/length(dx),sum(dy)/length(dy),sum(dz)/length(dz))
 end
 
 @testset "native metric floor composes scalar bound per eigendirection" begin
@@ -247,7 +247,7 @@ function tet_edge_dirs(tets,xyz,tags)
         pa=xyz[3row[key[1]]-2:3row[key[1]]];pb=xyz[3row[key[2]]-2:3row[key[2]]]
         push!(dx,abs(pa[1]-pb[1]));push!(dy,abs(pa[2]-pb[2]));push!(dz,abs(pa[3]-pb[3]))
     end
-    return (mean(dx),mean(dy),mean(dz))
+    return (sum(dx)/length(dx),sum(dy)/length(dy),sum(dz)/length(dz))
 end
 
 function cell_volumes(cells,xyz,tags)

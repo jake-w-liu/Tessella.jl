@@ -309,7 +309,7 @@ end
     square(x, a) = occ.add_curve_loop((p = points(((x, x - 1), (x + a, x - 1), (x + a, x + a - 1), (x, x + a - 1)));
                                        [occ.add_line(p[i], p[mod1(i + 1, 4)]) for i in 1:4]))
     holed = occ.add_plane_surface([square(1, 1), square(1.2, 0.6)])
-    touching, box = rectangle(0, 2, 0, 1), occ.add_box(0, 0, 0, 1, 1, 1)
+    box = occ.add_box(0, 0, 0, 1, 1, 1)
     b, m = points(((2, 0), (0, 0)))
     ellipse = occ.add_ellipse_arc(b, m, b, point(-1.2, 0.48))
     z, crosses, between = (0, 0, 1), "crosses the revolution axis", "meets the revolution axis between its ends"
@@ -321,7 +321,6 @@ end
             (ArgumentError, (1, axis_line), z, 2π, (;)), (ArgumentError, (1, crossing), z, 2π, (;)),
             (ArgumentError, (1, flat_circle), z, 2π, (;)), (ArgumentError, (2, flat), z, 2π, (;)),
             (ArgumentError, (2, holed), z, 2π, (;)), (ArgumentError, (3, box), z, 2π, (;)),
-            (ArgumentError, (2, touching), z, π, (; numElements=[4])),      # Layers collapse on the axis
             (ArgumentError, (2, disk(0.5)), z, 2π, (;)),                    # spindle
             (ArgumentError, (2, occ.add_disk(5, 0, 0, 1, 1)), z, 2π, (;)),
             (ArgumentError, (1, spline((1, 0), (-1, 0.5), (1, 1))), z, π, (;)),
@@ -406,6 +405,32 @@ angles_of(v) = (x = reshape(A.mesh.get_nodes(3, v, true)[2], 3, :); unique(sort(
     @test [A.mesh.get_elements(3, v)[1] for v in (1, w)] == [[6], [6]]
     @test angles_of(1) ≈ [0, 0.3π, 0.6π, 1.05π, 1.5π] atol = 1e-9
     @test angles_of(w) ≈ [0, π / 2] atol = 1e-9
+end
+
+# A point on the axis stays where it is: the cells beside it lose an edge or a
+# face. Cells by type and nodes of Gmsh, and the volume or area of the turned
+# profile with flat layers. The profiles lie in the xy plane and turn about y.
+@testset "layers of a $name on the axis, recombined $recombine" for (name, corners, lc, angle, layers, recombine, cells, nodes, size) in (
+        ("square with a side", [(0, 0), (1, 0), (1, 1), (0, 1)], 0.25, π / 2, 6, false, Dict(4 => 708), 187, 3sin(π / 12)),
+        ("square with a side", [(0, 0), (1, 0), (1, 1), (0, 1)], 0.25, π / 2, 6, true, Dict(4 => 24, 6 => 204, 7 => 36), 187, 3sin(π / 12)),
+        ("triangle with a side", [(0, 0), (1, 0), (0, 1)], 0.3, π / 2, 5, false, Dict(4 => 285), 89, 5sin(π / 10) / 6),
+        ("triangle with a side", [(0, 0), (1, 0), (0, 1)], 0.3, π / 2, 5, true, Dict(4 => 20, 6 => 75, 7 => 20), 89, 5sin(π / 10) / 6),
+        ("triangle with a corner", [(0, 0), (1, -0.5), (1, 0.5)], 0.3, π / 3, 3, true, Dict(6 => 45, 7 => 3), 57, sin(π / 9)),
+        ("radius with an end", [(0, 0), (1, 0)], 0.2, π / 2, 4, false, Dict(2 => 36), 26, 2sin(π / 8)),
+        ("radius with an end", [(0, 0), (1, 0)], 0.2, π / 2, 4, true, Dict(2 => 4, 3 => 16), 26, 2sin(π / 8)),
+        ("slanted line with an end", [(0, 0), (1, 1)], 0.2, π / 2, 4, false, Dict(2 => 60), 41, 2hypot(sin(π / 8), sin(π / 8), 1 - cos(π / 8))))
+    fresh()
+    p = [occ.add_point(x, y, 0; meshSize=lc) for (x, y) in corners]
+    d = length(p) == 2 ? 1 : 2
+    profile = d == 1 ? occ.add_line(p...) : face((occ.add_line(p[k], p[mod1(k + 1, end)]) for k in eachindex(p))...)
+    occ.revolve([(d, profile)], 0, 0, 0, 0, 1, 0, angle; numElements=[layers], recombine); occ.synchronize()
+    A.mesh.generate(d + 1)
+    kinds, tags, _ = A.mesh.get_elements(d + 1)
+    @test Dict(k => length(t) for (k, t) in zip(kinds, tags)) == cells
+    @test length(A.mesh.get_nodes()[1]) == nodes
+    volumes = A.mesh.get_element_qualities(reduce(vcat, tags), "volume")
+    @test all(>(0), volumes)
+    @test sum(volumes) ≈ size rtol = 1e-9
 end
 
 # "Extruded meshes by revolution only for angle < 2*Pi": a full turn drops its

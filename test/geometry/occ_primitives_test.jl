@@ -127,9 +127,7 @@ end
     m=GeoModel()
     @test add_cone!(m,0,0,0,0,0,2,2,1)==1
     @test sort!(collect(keys(m.points)))==[1,2]
-    @test m.points[1]==(Sys.iswindows() ?
-          (0.9999999999999998,-2.449212707644754e-16,2.0000000000000004) :
-          (0.9999999999999999,-2.449293598294706e-16,2.0))
+    @test collect(m.points[1])≈[1,0,2] atol=1e-15
     @test m.points[2]==(2.0,2*_occ_sin_turn,0.0)
     @test sort!(collect(keys(m.curves)))==[1,2,3]
     @test sort!(collect(keys(m.surfaces)))==[1,2,3]

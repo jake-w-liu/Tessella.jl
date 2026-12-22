@@ -65,9 +65,11 @@ function _native_view_writer_mesh(slot,caller)
                         for (index,msh) in enumerate(families)]
     entities,_=_dim01_entities(m,model_entities(m),assembly,rows)
     partition=nothing
-    if cached isa MixedMesh && cached.partition_data!==nothing
-        source=cached.partition_data;actual=cached.entity_data
-        actual!==nothing || throw(ArgumentError("$caller: partition UID authority is absent"))
+    source=_model_part_records(m)
+    if source===nothing && cached isa MixedMesh && cached.partition_data!==nothing
+        source=_mesh_part_records(cached,caller)
+    end
+    if source!==nothing
         partition_entities=Dict{Tuple{Int,Int},Elements.MixedEntity}()
         # Bound every partition in one pass over the classified nodes and
         # cells. A boundary node can contribute to several partition boxes.
@@ -101,14 +103,17 @@ function _native_view_writer_mesh(slot,caller)
                 partitions=previous.partitions,parent=previous.parent)
             delete!(entities,key)
         end
-        source_tags=reduce(vcat,actual.external_element_tags;init=UInt64[])
-        emitted_tags=reduce(vcat,element_tags;init=UInt64[])
-        positions=Dict(uid=>index for (index,uid) in enumerate(emitted_tags))
         ghost_records=Elements.MixedGhostElement[]
-        for record in source.ghost_elements
-            uid=source_tags[record.element]
-            haskey(positions,uid) || throw(ArgumentError("$caller: ghost element UID $uid is no longer present"))
-            push!(ghost_records,Elements.MixedGhostElement(positions[uid],record.partition,record.ghost_partitions))
+        if !isempty(source.ghosts)
+            offset=0
+            for tags in element_tags
+                for (column,uid) in enumerate(tags)
+                    ghost=get(source.ghosts,uid,nothing)
+                    ghost===nothing || push!(ghost_records,
+                        Elements.MixedGhostElement(offset+column,ghost[1],ghost[2]))
+                end
+                offset+=length(tags)
+            end
         end
         partition=Elements.MixedPartitionData(source.num_partitions;
             entities=partition_entities,ghost_entities=source.ghost_entities,ghost_elements=ghost_records)

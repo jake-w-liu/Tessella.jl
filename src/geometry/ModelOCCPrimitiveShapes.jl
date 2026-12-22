@@ -303,17 +303,17 @@ function _model_occ_add_cylinder_sector!(m::GeoModel,kernel,allocated,base,
                 (cid_rta,true),(cid_rt0,false)],),
                            UInt64[cid_top,cid_rta,cid_rt0])),
         (-1,wb+3,wid_bot,
-            _ModelOCCShape(-1,(uses=Tuple{UInt64,Bool}[(cid_bot,false),
-                (cid_rba,true),(cid_rb0,false)],),
-                           UInt64[cid_bot,cid_rba,cid_rb0])),
+            _ModelOCCShape(-1,(uses=Tuple{UInt64,Bool}[(cid_rb0,false),
+                (cid_bot,false),(cid_rba,true)],),
+                           UInt64[cid_rb0,cid_bot,cid_rba])),
         (-1,wb+4,wid_s0,
-            _ModelOCCShape(-1,(uses=Tuple{UInt64,Bool}[(cid_axis,true),
-                (cid_rt0,true),(cid_seam_s,false),(cid_rb0,false)],),
-                           UInt64[cid_axis,cid_rt0,cid_seam_s,cid_rb0])),
+            _ModelOCCShape(-1,(uses=Tuple{UInt64,Bool}[(cid_rb0,false),
+                (cid_axis,true),(cid_rt0,true),(cid_seam_s,false)],),
+                           UInt64[cid_rb0,cid_axis,cid_rt0,cid_seam_s])),
         (-1,wb+5,wid_sa,
-            _ModelOCCShape(-1,(uses=Tuple{UInt64,Bool}[(cid_axis,true),
-                (cid_rta,true),(cid_seam_e,false),(cid_rba,false)],),
-                           UInt64[cid_axis,cid_rta,cid_seam_e,cid_rba])),
+            _ModelOCCShape(-1,(uses=Tuple{UInt64,Bool}[(cid_seam_e,false),
+                (cid_rba,false),(cid_axis,true),(cid_rta,true)],),
+                           UInt64[cid_seam_e,cid_rba,cid_axis,cid_rta])),
         (2,s_lat,fid_lat,
             _ModelOCCShape(2,(kind=:cylinder,
                 geometry=(occ=:cylinder,center=base,axis=n,X=X,Y=Y,
@@ -617,14 +617,14 @@ function _model_occ_add_cone_sector!(m::GeoModel,kernel,allocated,base,axis,
         push!(pending,(0,vb+4,v_bc,
             _ModelOCCShape(0,(point=base,mesh_size=0.0),UInt64[])))
     elseif apex_bot
-        v_apex=vid(1); v_te=vid(2); v_ts=vid(3); v_tc=vid(4)
+        v_te=vid(1); v_ts=vid(2); v_apex=vid(3); v_tc=vid(4)
         v_be=v_bs=v_apex; v_bc=v_apex
-        push!(pending,(0,vb+1,v_apex,
-            _ModelOCCShape(0,(point=w_be,mesh_size=0.0),UInt64[])))
-        push!(pending,(0,vb+2,v_te,
+        push!(pending,(0,vb+1,v_te,
             _ModelOCCShape(0,(point=w_te,mesh_size=0.0),UInt64[])))
-        push!(pending,(0,vb+3,v_ts,
+        push!(pending,(0,vb+2,v_ts,
             _ModelOCCShape(0,(point=w_ts,mesh_size=0.0),UInt64[])))
+        push!(pending,(0,vb+3,v_apex,
+            _ModelOCCShape(0,(point=w_be,mesh_size=0.0),UInt64[])))
         push!(pending,(0,vb+4,v_tc,
             _ModelOCCShape(0,(point=top_center,mesh_size=0.0),UInt64[])))
     else
@@ -742,9 +742,9 @@ function _model_occ_add_cone_sector!(m::GeoModel,kernel,allocated,base,axis,
             t_rb0=>(fwd=(lin2d=((0.0,0.0),(1.0,0.0)),),rev=nothing))
         nf+=1
         push!(pending,(-1,wb+nf,wid(nf),
-            _ModelOCCShape(-1,(uses=Tuple{UInt64,Bool}[(c_bot,false),
-                (c_rba,true),(c_rb0,false)],),
-                           UInt64[c_bot,c_rba,c_rb0])))
+            _ModelOCCShape(-1,(uses=Tuple{UInt64,Bool}[(c_rb0,false),
+                (c_bot,false),(c_rba,true)],),
+                           UInt64[c_rb0,c_bot,c_rba])))
         push!(pending,(2,sb+nf,fid(nf),
             _ModelOCCShape(2,(kind=:plane,
                 geometry=(occ=:plane,center=base,axis=n,X=Xc,Y=Yc,
@@ -767,29 +767,24 @@ function _model_occ_add_cone_sector!(m::GeoModel,kernel,allocated,base,axis,
         side_pc=Dict{Int,NamedTuple}(
             t_axis=>(fwd=(lin2d=((0.0,0.0),(0.0,1.0)),),rev=nothing),
             t_seam_u=>(fwd=(lin2d=((mpB[1],0.0),dir2d),),rev=nothing))
+        # OpenCASCADE starts the wire of the end face at the seam, the other
+        # one at the bottom radius (at the axis without one).
         side_uses=Tuple{UInt64,Bool}[(c_axis,true)]
-        side_children=UInt64[c_axis]
-        if apex_top
-            side_pc[t_rb_u]=(fwd=(lin2d=((0.0,0.0),(1.0,0.0)),),rev=nothing)
-            append!(side_uses,
-                Tuple{UInt64,Bool}[(c_seam_u,false),(c_rb_u,false)])
-            append!(side_children,UInt64[c_seam_u,c_rb_u])
-        elseif apex_bot
+        if !apex_top
             side_pc[t_rt_u]=(fwd=(lin2d=((0.0,h),(1.0,0.0)),),rev=nothing)
-            append!(side_uses,
-                Tuple{UInt64,Bool}[(c_rt_u,true),(c_seam_u,false)])
-            append!(side_children,UInt64[c_rt_u,c_seam_u])
-        else
-            side_pc[t_rt_u]=(fwd=(lin2d=((0.0,h),(1.0,0.0)),),rev=nothing)
-            side_pc[t_rb_u]=(fwd=(lin2d=((0.0,0.0),(1.0,0.0)),),rev=nothing)
-            append!(side_uses,
-                Tuple{UInt64,Bool}[(c_rt_u,true),(c_seam_u,false),
-                    (c_rb_u,false)])
-            append!(side_children,UInt64[c_rt_u,c_seam_u,c_rb_u])
+            push!(side_uses,(c_rt_u,true))
         end
+        push!(side_uses,(c_seam_u,false))
+        start=u_end ? length(side_uses) : 1
+        if !apex_bot
+            side_pc[t_rb_u]=(fwd=(lin2d=((0.0,0.0),(1.0,0.0)),),rev=nothing)
+            push!(side_uses,(c_rb_u,false))
+            u_end || (start=length(side_uses))
+        end
+        circshift!(side_uses,1-start)
         nf+=1
         push!(pending,(-1,wb+nf,wid(nf),
-            _ModelOCCShape(-1,(uses=side_uses,),side_children)))
+            _ModelOCCShape(-1,(uses=side_uses,),UInt64[u[1] for u in side_uses])))
         push!(pending,(2,sb+nf,fid(nf),
             _ModelOCCShape(2,(kind=:plane,
                 geometry=(occ=:plane,center=base,axis=_occ_crossed(Xu,n),

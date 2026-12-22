@@ -2251,7 +2251,8 @@ function _dim01_finish!(assembly,m,entities,discarded,high_order,renumber,p2_pas
             end
         end
     end
-    Model._model_imported_ghost_remap!(m,visibility_tag_map;drop_removed=true)
+    # A change of order gives a ghost cell a new tag; it stays the same cell.
+    Model._model_imported_ghost_remap!(m,element_tag_map;drop_removed=true)
     coords=Matrix{Float64}(undef,3,length(kept))
     node_entities=Tuple{Int,Int32}[]
     node_parameters=Union{Nothing,NodeParameter}[]

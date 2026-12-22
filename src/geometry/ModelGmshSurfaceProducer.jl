@@ -218,22 +218,8 @@ function _gmsh_native_builtin_plane_orientation(m::GeoModel,tag::Int,production,
     haskey(m.periodic,(2,tag)) && return production
     mesh=production isa _ModelSurfaceProduction ? production.mesh : production
     mesh isa Union{Mesh,MixedMesh} || return production
-    blocks=mesh isa Mesh ? (mesh.tris,) :
-        Tuple(block.nodes for block in mesh.blocks
-            if block isa ElementBlock && msh_dimension(block.msh)==2)
-    coords=mesh.coords
-    point(row)=(coords[1,row],coords[2,row],coords[3,row])
-    expected=get(m.meshing.reverse,(2,tag),false) ? -1.0 : 1.0
-    for cells in blocks,column in axes(cells,2)
-        a=point(cells[1,column]);b=point(cells[2,column]);c=point(cells[3,column])
-        winding=_model_orientation_cross(_model_orientation_sub(b,a),
-            _model_orientation_sub(c,a))
-        winding==(0.0,0.0,0.0) && continue
-        centroid=[(a[axis]+b[axis]+c[axis])/3 for axis in 1:3]
-        normal=model_normal(m,tag,model_parametrization(m,2,tag,centroid))
-        product=_model_orientation_dot(winding,(normal[1],normal[2],normal[3]))
-        product==0.0 && continue
-        (product>0.0)==(expected>0.0) && return production
+    opposed=_model_orientation_opposed(m,tag,mesh)
+    if opposed!==nothing && opposed!=get(m.meshing.reverse,(2,tag),false)
         _model_record_orientation_flip!(m,tag)
         reversed=_reversed_surface_mesh(mesh,caller,tag)
         production isa _ModelSurfaceProduction || return reversed

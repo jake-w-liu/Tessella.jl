@@ -1,3 +1,41 @@
+# The parts that a file lists: their entities with partitions and parent, the
+# ghost entities, and for each ghost element its part and the parts that have it
+# as ghost. The model keeps them when an order change, a refinement or a new
+# generate replaces the mesh with its partition data.
+function _model_part_records(model)
+    entities=Dict{Tuple{Int,Int},@NamedTuple{partitions::Vector{Int32},parent::Tuple{Int,Int}}}()
+    ghost_entities=Tuple{Int32,Int32}[]
+    ghosts=Dict{UInt64,Tuple{Int32,Vector{Int32}}}()
+    for (key,receipt) in model.meshing.imported_entities
+        startswith(receipt.kind,"Partition ") &&
+            (entities[key]=(partitions=Int32.(receipt.partitions),parent=receipt.parent))
+        startswith(receipt.kind,"Ghost ") || continue
+        for part in receipt.partitions
+            push!(ghost_entities,(Int32(key[2]),Int32(part)))
+        end
+    end
+    isempty(entities) && isempty(ghost_entities) && return nothing
+    for (tag,part) in sort!(ghost_entities)
+        for (key,members) in model.meshing.imported_ghost_elements
+            key[2]==tag || continue
+            for (uid,owner) in members
+                push!(get!(()->(owner,Int32[]),ghosts,uid)[2],part)
+            end
+        end
+    end
+    return (num_partitions=model.meshing.imported_num_partitions,entities,ghost_entities,ghosts)
+end
+
+function _mesh_part_records(mesh,caller)
+    source=mesh.partition_data
+    mesh.entity_data!==nothing || throw(ArgumentError("$caller: partition UID authority is absent"))
+    tags=reduce(vcat,mesh.entity_data.external_element_tags;init=UInt64[])
+    ghosts=Dict(tags[ghost.element]=>(ghost.partition,ghost.ghost_partitions)
+        for ghost in source.ghost_elements)
+    return (num_partitions=source.num_partitions,entities=source.entities,
+        ghost_entities=source.ghost_entities,ghosts)
+end
+
 # Imported Ghost collections contain the elements assigned by GhostElements;
 # the full imported element objects remain separately available for UID lookup.
 function _public_bulk_ghost_positions(model)
