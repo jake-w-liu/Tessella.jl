@@ -598,13 +598,23 @@ function _occ_partial_face_fields(g)
     return out
 end
 
+# The image `new` of the face record `old`, pointing where the image of the old
+# normal points. A reflection turns ∂u×∂v against it, and OpenCASCADE reverses the
+# face for that: a mirrored solid still points outwards. (A torus record keeps the
+# sense by negating its axis.)
+function _occ_carry_orientation(new,old,t::_AffineTransform)
+    turned=_linear_det(t.linear)<0 && get(old,:occ,nothing)!==:torus
+    reversed=xor(get(old,:reversed,false),turned)
+    return reversed==get(new,:reversed,false) ? new : merge(new,(reversed=reversed,))
+end
+
 function _transform_occ_surface_record(g, t::_AffineTransform, caller, what;tensor_cache=nothing)
     if hasproperty(g,:natural_bounds)
         source=Base.structdiff(g,(natural_bounds=nothing,natural_collapsed=nothing))
         out=_transform_occ_surface_record(source,t,caller,what;tensor_cache)
-        scale=_model_occ_pcurve_vscale(source,out)
+        scale=_model_occ_pcurve_vscale(source,out,t)
         lo,hi=g.natural_bounds
-        bounds=((lo[1],lo[2]*scale),(hi[1],hi[2]*scale))
+        bounds=((lo[1],min(lo[2]*scale,hi[2]*scale)),(hi[1],max(lo[2]*scale,hi[2]*scale)))
         out=merge(out,(natural_bounds=bounds,reversed=get(g,:reversed,false),
             trimmed=get(g,:trimmed,false)))
         return merge(out,(natural_collapsed=_occ_natural_collapsed_sides(out),))
@@ -622,7 +632,7 @@ function _transform_occ_surface_record(g, t::_AffineTransform, caller, what;tens
             source=Base.structdiff(g,(patch=nothing,analytic_chart=nothing))
             analytic=_transform_occ_surface_record(source,t,caller,what;tensor_cache)
             maps=g.analytic_chart
-            scale=_model_occ_pcurve_vscale(source,analytic)
+            scale=_model_occ_pcurve_vscale(source,analytic,t)
             changed=scale==1. ? maps :
                 (u=maps.u,v=_ModelOCCScaledReparam(maps.v,scale))
             merge(analytic,(patch=patch,analytic_chart=changed))
@@ -764,26 +774,14 @@ function _transform_occ_circle(g, t::_AffineTransform, caller, what)
     n=_occ_linear_apply(t,g.n)
     nl=sqrt(_dot(n,n))
     nl>0 || throw(ArgumentError("$caller: transform collapses $what"))
-    # Under a reflection the circle's derived Y = n×X flips handedness. A
-    # closed circle keeps +T·n (its endpoints coincide and cap normals must
-    # still match the solid axis), the negated range carrying the reversed
-    # traversal p'(t) = T·p(−t) — hence −T·Y; a trimmed arc must keep t0 on
-    # its start vertex, so it stores −T·n and keeps its range — p'(t) =
-    # T·p(t) in the flipped frame, hence +T·Y.
-    t0,t1=g.t0,g.t1
-    if _linear_det(t.linear)<0
-        if g.t1-g.t0<_OCC_TWO_PI
-            n=.-n
-        else
-            t0,t1=-g.t1,-g.t0
-            Y=.-Y
-        end
-    end
+    # Every transform keeps the parameter, p'(t) = T·p(t), a reflection too: it
+    # turns the derived Y = n×X, so the image is stored with −T·n.
+    _linear_det(t.linear)<0 && (n=.-n)
     transformed=(occ=:circle,center=center,
             n=(n[1]/nl,n[2]/nl,n[3]/nl),
             X=(X[1]/sx,X[2]/sx,X[3]/sx),
             Y=(Y[1]/sy,Y[2]/sy,Y[3]/sy),r=g.r*sx,
-            t0=t0,t1=t1)
+            t0=g.t0,t1=g.t1)
     if hasproperty(g,:native_geometry)
         native=_transform_occ_circle(g.native_geometry,t,caller,what)
         return merge(transformed,(native_geometry=native,))
@@ -795,8 +793,7 @@ end
 
 # `Geom_Ellipse::Transformed` — the same conformal-perpendicularity
 # constraint as the circle, with independent semi-axis stretches
-# rx′ = rx·|T·X|, ry′ = ry·|T·Y|. Reflections follow the circle's
-# closed/trimmed split for the frame's handedness.
+# rx′ = rx·|T·X|, ry′ = ry·|T·Y|, and the same rule for reflections.
 function _transform_occ_ellipse(g, t::_AffineTransform, caller, what)
     center=_finite_result(_occ_trsf_apply(t,g.center),caller)
     X=_occ_linear_apply(t,g.X)
@@ -811,20 +808,12 @@ function _transform_occ_ellipse(g, t::_AffineTransform, caller, what)
     n=_occ_linear_apply(t,g.n)
     nl=sqrt(_dot(n,n))
     nl>0 || throw(ArgumentError("$caller: transform collapses $what"))
-    t0,t1=g.t0,g.t1
-    if _linear_det(t.linear)<0
-        if g.t1-g.t0<_OCC_TWO_PI
-            n=.-n
-        else
-            t0,t1=-g.t1,-g.t0
-            Y=.-Y
-        end
-    end
+    _linear_det(t.linear)<0 && (n=.-n)
     return (occ=:ellipse,center=center,
             n=(n[1]/nl,n[2]/nl,n[3]/nl),
             X=(X[1]/sx,X[2]/sx,X[3]/sx),
             Y=(Y[1]/sy,Y[2]/sy,Y[3]/sy),
-            rx=g.rx*sx,ry=g.ry*sy,t0=t0,t1=t1)
+            rx=g.rx*sx,ry=g.ry*sy,t0=g.t0,t1=g.t1)
 end
 
 # After independent sub-entity moves, keep a materialized curved primitive's

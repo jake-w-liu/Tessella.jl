@@ -1848,7 +1848,7 @@ function _occ_pipe_number!(kernel,out,base,requested,caller)
     end
     _model_occ_rekey_pcurves!(kernel,Dict{UInt64,_ModelOCCShape}(id=>kernel.shapes[id]
         for id in order if kernel.shapes[id].dimension in (1,2)),tagmap;
-        tagmap0,caller)
+        tagmap0)
     # nothing references the unused stations; left behind they would count
     # as users of the pipe's end vertices when it is later released
     for id in keys(old)
@@ -2822,7 +2822,7 @@ function _occ_retag_result!(kernel,vid,caller;order=nothing)
         if kernel.shapes[id].dimension==2],keep))
     faces=Dict{UInt64,_ModelOCCShape}(id=>kernel.shapes[id] for id in closure
         if kernel.shapes[id].dimension in (1,2))
-    _model_occ_rekey_pcurves!(kernel,faces,tagmap;tagmap0,caller)
+    _model_occ_rekey_pcurves!(kernel,faces,tagmap;tagmap0)
     kernel.changed=true
     return nvt
 end
@@ -3061,7 +3061,7 @@ function _occ_retag_results!(kernel,vids,orders,caller)
     for c in closures, id in c
         kernel.shapes[id].dimension in (1,2) && (faces[id]=kernel.shapes[id])
     end
-    _model_occ_rekey_pcurves!(kernel,faces,tagmap;tagmap0,caller)
+    _model_occ_rekey_pcurves!(kernel,faces,tagmap;tagmap0)
     kernel.changed=true
     return tags
 end

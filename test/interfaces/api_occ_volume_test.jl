@@ -231,9 +231,8 @@ end
         @test abs(M._occ_modulus(M._occ_degenerate_point(g,ct,1.0))-1)<1e-9
     end
     @test poles==2
-    # A mirrored cylinder's lateral sews to its source: the z=0 rim circle
-    # is a *closed* coincident edge stored direction-reversed — the weld
-    # must flip the member's pcurve column onto the shared param map.
+    # A mirrored cylinder's lateral sews to its source along the z=0 rim, a
+    # closed edge. Its frame is left-handed, so the shell uses it reversed.
     A.initialize(); occ=_occ_setup()
     occ.add_cylinder(0.0,0.0,0.0, 0.0,0.0,1.0, 0.5)
     m=_current_model(); kernel=m.occ_kernel
@@ -244,11 +243,10 @@ end
     shell=occ.add_surface_loop([lat,cp[1][2]];sewing=true)
     occ.synchronize()
     m=_current_model()
+    @test sign.(m.surface_loops[shell])==[1,-1]
     # Lift invariant: every wire use's pcurve column maps edge params onto
-    # the edge's own 3-D points. The mirrored member face is included — its
-    # closed rim circles range-negate under reflection, so their pcurve
-    # columns fold `s = -t` to stay consistent.
-    for ft in vcat(m.surface_loops[shell],cp[1][2])
+    # the edge's own 3-D points.
+    for ft in abs.(m.surface_loops[shell])
         fg=m.surface_geometry[ft]
         hasproperty(fg,:pcurves) || continue
         for loop in m.surfaces[ft], signed in m.loops[loop]

@@ -819,10 +819,7 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
                 end
                 result=bind(1,(kind=g.occ,geometry=g),UInt64[a,b])
                 alpha=(r.hi-r.lo)/(g.t1-g.t0)
-                reflected=original.occ in (:circle,:ellipse) &&
-                    original.t1-original.t0>=_OCC_TWO_PI && _linear_det(trsf.linear)<0
-                parameter_maps[result]=reflected ? (-1.0,0.0) :
-                    (alpha,r.lo-alpha*g.t0)
+                parameter_maps[result]=(alpha,r.lo-alpha*g.t0)
                 result
             end
         elseif shape.kind=="Wi"
@@ -892,9 +889,9 @@ function _model_occ_import_brep_source(m::GeoModel,source::String;
                 _model_occ_prim_uvb(pcurves,ranges)
             base,scale,shift=_occ_brep_surface_geometry(surface,uvb,caller)
             base=merge(base,(pcurves=pcurves,))
-            geometry=_transform_occ_surface_record(base,
-                _occ_brep_affine(placed(location_key,data.location)),caller,"BREP face")
-            vscale=_model_occ_pcurve_vscale(base,geometry)
+            trsf=_occ_brep_affine(placed(location_key,data.location))
+            geometry=_transform_occ_surface_record(base,trsf,caller,"BREP face")
+            vscale=_model_occ_pcurve_vscale(base,geometry,trsf)
             actual_pc=Dict{Int,NamedTuple}()
             for (tag,entry) in pcurves
                 map_pc=pc->pc===nothing ? nothing : _occ_brep_pcurve_map(
@@ -1112,7 +1109,7 @@ function _occ_brep_retag_entities!(kernel,targets,imported;caller="XAO import")
         dimension==1 && (curves[previous]=tag)
     end
     shapes=Dict(id=>kernel.shapes[id] for id in imported)
-    _model_occ_rekey_pcurves!(kernel,shapes,curves;tagmap0=points,caller=caller)
+    _model_occ_rekey_pcurves!(kernel,shapes,curves;tagmap0=points)
     kernel.changed=true
     return nothing
 end

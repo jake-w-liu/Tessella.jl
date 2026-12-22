@@ -61,11 +61,13 @@ end
 # Ratio the surface's `v` coordinate stretches by. Planar frames absorb the
 # stretch into their stored (un-normalized) basis; spheres and tori
 # parametrize in angles; cylinders and cones carry physical length in `v`.
-function _model_occ_pcurve_vscale(old,new)
+# A reflected torus runs its tube angle backwards.
+function _model_occ_pcurve_vscale(old,new,t)
     haskey(old,:occ) || return 1.0
     # Tensor-pole transforms preserve their knot coordinates, including the
     # linear height coordinate of a converted cylinder or cone.
     _model_nurbs_surface(old) && return 1.0
+    old.occ===:torus && return _linear_det(t.linear)<0 ? -1.0 : 1.0
     old.occ===:cylinder && return new.height/old.height
     old.occ===:cone || return 1.0
     sl=_occ_cone_slant(old.height,old.r2-old.r1)
@@ -241,7 +243,7 @@ function _model_occ_transform_geometry(m::GeoModel,shape,t,caller,what;
         # the same tag-keyed pcurves as bound faces — scale their `v`
         # coordinate like the dim-2 branch.
         if haskey(new,:face) && haskey(new.face,:pcurves)
-            vscale=_model_occ_pcurve_vscale(rec.face,new.face)
+            vscale=_model_occ_pcurve_vscale(rec.face,new.face,t)
             new=merge(new,(face=merge(new.face,
                 (pcurves=_model_occ_scale_pcurves(
                     new.face.pcurves,vscale),)),))
@@ -252,9 +254,9 @@ function _model_occ_transform_geometry(m::GeoModel,shape,t,caller,what;
         new=_transform_occ_surface_record(rec,t,caller,what)
         if haskey(new,:pcurves)
             new=merge(new,(pcurves=_model_occ_scale_pcurves(
-                new.pcurves,_model_occ_pcurve_vscale(rec,new)),))
+                new.pcurves,_model_occ_pcurve_vscale(rec,new,t)),))
         end
-        return merge(g,(geometry=new,))
+        return merge(g,(geometry=_occ_carry_orientation(new,rec,t),))
     elseif d==3
         sector=get(g,:sector,nothing)
         sector!==nothing && return merge(g,
@@ -318,33 +320,15 @@ function _model_occ_bind_tree!(kernel:: _ModelNativeOCCKernel,shapes,id,dim,
     return nothing
 end
 
-@inline function _model_occ_rekey_dict(pcurves,tagmap,flipped,tol,caller)
-    rekeyed=Dict{Int,NamedTuple}()
-    for (oldtag,e) in pcurves
-        if oldtag in flipped
-            # A reflected closed conic stores `p'(t) = T·p(-t)` — its face
-            # pcurve columns reparametrize by `s = -t` to stay on the edge's
-            # new parameter map (both columns; no use-flag swap).
-            e=(fwd=_model_occ_sew_shift_pc(get(e,:fwd,nothing),
-                                           -1.0,0.0,tol,caller),
-               rev=_model_occ_sew_shift_pc(get(e,:rev,nothing),
-                                           -1.0,0.0,tol,caller))
-        end
-        rekeyed[get(tagmap,oldtag,oldtag)]=e
-    end
-    return rekeyed
-end
+_model_occ_rekey_dict(pcurves,tagmap)=
+    Dict{Int,NamedTuple}(get(tagmap,tag,tag)=>entry for (tag,entry) in pcurves)
 
 # Re-key every transformed shape's pcurve dictionaries — bound faces carry
 # `rec.pcurves`, embedded faces inside degenerate/surface_iso curve records
 # carry `rec.face.pcurves` — from the pre-transform curve tags to the
-# realized fresh tags. `flipped` holds the pre-transform tags of closed
-# conic edges whose records a reflection range-negated
-# (`_transform_occ_circle`: closed circles keep +T·n with `t0,t1 -> -t1,-t0`).
+# realized fresh tags.
 function _model_occ_rekey_pcurves!(kernel:: _ModelNativeOCCKernel,newshapes,
-                                   tagmap;flipped=Set{Int}(),
-                                   tagmap0=Dict{Int,Int}(),
-                                   tol=_OCC_CONFUSION,caller="OCC.transform")
+                                   tagmap;tagmap0=Dict{Int,Int}())
     for (id,shape) in newshapes
         if shape.dimension==2
             rec=shape.geometry.geometry
@@ -352,7 +336,7 @@ function _model_occ_rekey_pcurves!(kernel:: _ModelNativeOCCKernel,newshapes,
                 haskey(rec,:plane_rec) || continue
             if haskey(rec,:pcurves)
                 rec=merge(rec,(pcurves=_model_occ_rekey_dict(
-                    rec.pcurves,tagmap,flipped,tol,caller),))
+                    rec.pcurves,tagmap),))
             end
             # vertex_uv is keyed by vertex tags — the dim-0 map —
             # and a reclassified cap's nested `plane_rec` carries its
@@ -364,8 +348,7 @@ function _model_occ_rekey_pcurves!(kernel:: _ModelNativeOCCKernel,newshapes,
             if haskey(rec,:plane_rec) && haskey(rec.plane_rec,:pcurves)
                 rec=merge(rec,(plane_rec=merge(rec.plane_rec,
                     (pcurves=_model_occ_rekey_dict(
-                        rec.plane_rec.pcurves,tagmap,flipped,tol,
-                        caller),)),))
+                        rec.plane_rec.pcurves,tagmap),)),))
             end
             kernel.shapes[id]=_ModelOCCShape(2,
                 (kind=shape.geometry.kind,geometry=rec),shape.children)
@@ -376,7 +359,7 @@ function _model_occ_rekey_pcurves!(kernel:: _ModelNativeOCCKernel,newshapes,
                 (kind=shape.geometry.kind,
                  geometry=merge(rec,(face=merge(rec.face,
                      (pcurves=_model_occ_rekey_dict(
-                         rec.face.pcurves,tagmap,flipped,tol,caller),)),))),
+                         rec.face.pcurves,tagmap),)),))),
                 shape.children)
         end
     end
@@ -560,20 +543,6 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
         kernel.maxima[dim+3]<=typemax(Int32)-count || throw(ArgumentError(
             "$caller: OCC entity tag allocation exceeds Int32"))
     end
-    # Reflections range-negate closed conic edge records — collect their
-    # pre-transform tags so `rekey` can fold `s = -t` into their pcurves.
-    flipped=Set{Int}()
-    if _linear_det(t.linear)<0
-        for id in union
-            shape=kernel.shapes[id]
-            shape.dimension==1 || continue
-            rec=shape.geometry.geometry
-            hasproperty(rec,:occ) || continue
-            rec.occ in (:circle,:ellipse) || continue
-            rec.t1-rec.t0 < _OCC_TWO_PI && continue
-            haskey(oldtags,id) && push!(flipped,oldtags[id])
-        end
-    end
     # Every fallible record transform runs before the first bind/unbind —
     # representability failures leave the kernel untouched.
     newshapes=Dict{UInt64,_ModelOCCShape}()
@@ -682,7 +651,7 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
         _model_occ_bind_tree!(kernel,newshapes,remap[id],d,tg,ctx)
     end
     _model_occ_rekey_pcurves!(kernel,newshapes,ctx.tagmap;
-        flipped=flipped,tagmap0=ctx.tagmap0,caller=caller)
+        tagmap0=ctx.tagmap0)
     kernel.next_shape=max(kernel.next_shape,
                           maximum(collect(values(remap)))+UInt64(1))
     _model_occ_collect_shapes!(kernel)
