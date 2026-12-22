@@ -737,6 +737,59 @@ function _onelab_clear(name)
     end
 end
 
+# ---- gmsh.onelab -------------------------------------------------------------
+#
+# The compatibility names follow upstream where the native module differs:
+# `getNames` takes a regular expression, `clear` one exact name, and a missing
+# parameter has no values.
+
+# Names in which the regular expression `search` occurs, those of numbers
+# before those of strings; an invalid expression matches nothing.
+function _gmsh_search_names(search,numbers,strings)
+    pattern=try
+        Regex(search)
+    catch error
+        error isa ErrorException || rethrow()
+        return String[]
+    end
+    return String[name for names in (numbers,strings)
+        for name in sort!(collect(String,names)) if occursin(pattern,name)]
+end
+
+function _onelab_search_names(search="")
+    pattern=_onelab_check_name(search,"gmsh.onelab.getNames")
+    return lock(STATE_LOCK) do
+        _model_locked()
+        named(kind)=(name for (type,name) in keys(SESSION_ONELAB) if type===kind)
+        return _gmsh_search_names(pattern,named(:number),named(:string))
+    end
+end
+
+function _onelab_values(kind::Symbol,name)
+    key=_onelab_check_name(name,"gmsh.onelab")
+    return lock(STATE_LOCK) do
+        _model_locked()
+        parameter=get(SESSION_ONELAB,(kind,key),nothing)
+        kind===:number && return parameter===nothing ? Float64[] : copy(parameter.values_f)
+        return parameter===nothing ? String[] : copy(parameter.values_s)
+    end
+end
+
+# A number and a string may share a name; the number goes first.
+function _onelab_clear_parameter(name="")
+    key=_onelab_check_name(name,"gmsh.onelab.clear")
+    isempty(key) && return _onelab_clear("")
+    return lock(STATE_LOCK) do
+        _model_locked()
+        for kind in (:number,:string)
+            haskey(SESSION_ONELAB,(kind,key)) || continue
+            _onelab_store_delete!(_ONELAB_SESSION_STORE,(kind,key))
+            break
+        end
+        return nothing
+    end
+end
+
 _onelab_run(name,command;kwargs...)=_onelab_run_session(name,command;kwargs...)
 
 function _onelab_set_changed(name)

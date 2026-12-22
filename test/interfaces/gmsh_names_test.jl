@@ -77,6 +77,48 @@ end
     @test gmsh.isInitialized() == 0
 end
 
+@testset "Gmsh ONELAB and parser names are regular expressions" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal",0)
+        db = gmsh.onelab
+        db.clear()
+        db.setNumber("b",[1.]); db.setString("a",["s"])
+        db.setNumber("Mesh/x",[2.]); db.setString("b",["t"])
+        # Numbers precede strings; the two may share a name (Gmsh 4.15.2).
+        @test db.getNames() == db.get_names("") == ["Mesh/x","b","a","b"]
+        @test db.getNames("a") == ["a"]
+        @test db.getNames("^b\$") == ["b","b"]
+        @test db.getNames("M.*x") == ["Mesh/x"]
+        @test db.getNames("*") == db.getNames("[") == String[]
+        @test db.getNumber("nope") == Float64[]
+        @test db.getString("Mesh/x") == String[]
+        # `clear` takes one exact name, and the number of two parameters.
+        db.clear("b")
+        @test db.getNames() == ["Mesh/x","a","b"]
+        @test db.getNumber("b") == Float64[]
+        @test db.getString("b") == ["t"]
+        db.clear("M*"); db.clear("missing")
+        @test db.getNames() == ["Mesh/x","a","b"]
+        db.clear("b")
+        @test db.getNames() == ["Mesh/x","a"]
+        # The native module keeps its globs and its error for missing names.
+        @test API.onelab.get_names("*x") == ["Mesh/x"]
+        @test_throws ArgumentError API.onelab.get_number("nope")
+        db.clear()
+        @test isempty(db.getNames())
+
+        parser = gmsh.parser
+        parser.setNumber("lc",[1.,2.]); parser.setString("name",["s"])
+        parser.setNumber("zz",[3.]); parser.setString("la",["t"])
+        @test parser.getNames("^l|zz") == ["lc","zz","la"]
+        @test parser.getNames("^n") == parser.get_names("me\$") == ["name"]
+        @test parser.getNames("(") == String[]
+    finally
+        gmsh.finalize()
+    end
+end
+
 @testset "Gmsh ONELAB client levels and automatic discrete tags" begin
     gmsh.initialize()
     try

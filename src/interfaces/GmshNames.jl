@@ -742,7 +742,8 @@ module gmsh
     module parser
         import ..API
         import .._forward
-        getNames(args...; kwargs...) = API.parser.get_names(args...; kwargs...)
+        "Names of the parser's numbers, then strings, that match the regular expression `search`."
+        getNames(search="") = API._parser_search_names(search)
         const get_names = getNames
         setNumber(args...; kwargs...) = API.parser.set_number(args...; kwargs...)
         const set_number = setNumber
@@ -760,15 +761,18 @@ module gmsh
         import .._forward
         set(data,format="json") = API._onelab_set(data,format;client="Gmsh")
         get(args...; kwargs...) = API.onelab.get(args...; kwargs...)
-        getNames(args...; kwargs...) = API.onelab.get_names(args...; kwargs...)
+        "Names of the numbers, then strings, that match the regular expression `search`."
+        getNames(search="") = API._onelab_search_names(search)
         const get_names = getNames
         setNumber(name,value) = API._onelab_set_number(name,value;client="Gmsh")
         const set_number = setNumber
         setString(name,value) = API._onelab_set_string(name,value;client="Gmsh")
         const set_string = setString
-        getNumber(args...; kwargs...) = API.onelab.get_number(args...; kwargs...)
+        "Values of a number; empty if there is none of this name."
+        getNumber(name) = API._onelab_values(:number,name)
         const get_number = getNumber
-        getString(args...; kwargs...) = API.onelab.get_string(args...; kwargs...)
+        "Values of a string; empty if there is none of this name."
+        getString(name) = API._onelab_values(:string,name)
         const get_string = getString
         """Get the maximum ONELAB change level for a client, or all clients with an empty name."""
         getChanged(name) = API._onelab_client_level(name)
@@ -776,7 +780,8 @@ module gmsh
         """Set the integer change level on all parameters registered by the named client."""
         setChanged(name,value::Integer) = API._onelab_client_level(name,value)
         const set_changed = setChanged
-        clear(args...; kwargs...) = API.onelab.clear(args...; kwargs...)
+        "Remove the parameter `name`, or all parameters if it is empty."
+        clear(name="") = API._onelab_clear_parameter(name)
         run(args...; kwargs...) = API.onelab.run(args...; kwargs...)
     end # module onelab
     module logger

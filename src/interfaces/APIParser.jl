@@ -121,6 +121,16 @@ function _parser_get_names(search)
     end
 end
 
+# `gmsh.parser.getNames`: numbers before strings; an invalid expression matches
+# nothing.
+function _parser_search_names(search="")
+    pattern=_parser_check_name(search,"gmsh.parser.getNames")
+    return lock(STATE_LOCK) do
+        _model_locked()
+        return _gmsh_search_names(pattern,keys(_PARSER_NUMBERS),keys(_PARSER_STRINGS))
+    end
+end
+
 function _parser_clear(name)
     caller="API.parser.clear"
     key=_parser_check_name(name,caller)
