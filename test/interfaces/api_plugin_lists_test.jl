@@ -122,6 +122,7 @@ const CASES = [
     ("LongitudeLatitude", [[("ST", AXES, [1, 2, 3]), ("ST", WEST, [4, 5, 6]), ("VT", AXES, [0, 0, 1, 1, 0, 0, 0, 1, 0])]], (), ["a" => ("ST" => [0, 90, 0, 0, 0, 90, 0, 0, 0,
         1, 2, 3, 177.420852499717, 2.579147500283, 270, 0, 0, 5.7105931375, 0, 0, 0, 4, 5, 6], "VT" => [0, 90, 0, 0, 0, 90, 0, 0, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0],)]),
     ("SphericalRaise", [[("ST", AXES, [1, 2, 3])]], (), ["a" => ("ST" => [2, 0, 0, 0, 4, 0, 0, 0, 6, 1, 2, 3],)]),
+    ("SphericalRaise", [[("ST", AXES, [1, 2, 3, 10, 20, 30])]], ("TimeStep" => 1,), ["a" => ("ST" => [2, 0, 0, 0, 4, 0, 0, 0, 6, 1, 2, 3, 10, 20, 30],)]),
     ("SphericalRaise", [[("ST", AXES, [1, 2, 3])]], ("Raise" => -1, "Offset" => 1,), ["a" => ("ST" => [1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 2, 3],)]),
     ("Warp", [[("ST", T, [1, 3, 5])]], (), ["a" => ("ST" => [0, 1, 0, 0, 0, 1, 1, 3, 5, 1, 3, 5],)]),
     ("Warp", [[("VT", T, [1, 0, 0, 0, 1, 0, 0, 0, 1])]], ("View" => 0, "Factor" => 2,), ["a" => ("VT" => [2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 0, 1, 0, 0, 0, 1],)]),
@@ -264,9 +265,8 @@ end
             ("Vorticity", [[flow]], (), ["a_Vorticity" => ("VT" => [T; 0; 0; 2; 0; 0; 2; 0; 0; 2],)]), ("Vorticity", [[("ST", T, [1, 2, 3])]], (), ["a_Vorticity" => ()]),
             # The number of elements at each node.
             ("Density", [[("ST", T, [9, 9, 9]), ("ST", U, [8, 8, 8]), ("SL", L, [1, 2])]], (), ["a_Density" => ("ST" => [T; 2; 2; 2; U; 2; 1; 2], "SL" => [L; 2; 1])]),
-            # Gmsh gives no value for the first two, and raises by the values of step 0 in the third.
+            # Gmsh gives no value for these two.
             ("Lambda2", [[flow]], (), ["a_Lambda2" => ("ST" => [T; -1; -1; -1],)]), ("Lambda2", [[("VT", T, [0, 0, 0, 1, 0, 0, 0, -1, 0])]], (), ["a_Lambda2" => ("ST" => [T; 1; 1; 1],)]),
-            ("SphericalRaise", [[("ST", AXES, [1, 2, 3, 10, 20, 30])]], ("TimeStep" => 1,), ["a" => ("ST" => [11, 0, 0, 0, 22, 0, 0, 0, 33, 1, 2, 3, 10, 20, 30],)]),
             # Gmsh ends on these two.
             ("Gradient", [[("ST", FLAT, [1, 2, 3])]], (), ["a_Gradient" => ()]), ("MathEval", [[("ST", T, [1, 3, 5])]], ("Expression0" => "v0", "PhysicalGroup" => 2), ["a_MathEval" => ()]),
             # The gradient of a cell of height 1e-6, and a mean over the last interval of time too.

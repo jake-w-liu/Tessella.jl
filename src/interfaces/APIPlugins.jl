@@ -3041,8 +3041,8 @@ function _plugin_exec_spherical_raise(spec::_PluginSpec,caller::AbstractString)
                 # Upstream `norme` would turn a centred node into NaNs;
                 # leaving it in place is the useful behaviour.
                 s>0 || continue
-                val=_plugin_scalar_rep(data,
-                    base+3arity+timestep*arity*ncomp+(node-1)*ncomp,ncomp)
+                # Gmsh checks TimeStep, but raises list data by its first step.
+                val=_plugin_scalar_rep(data,base+3arity+(node-1)*ncomp,ncomp)
                 coef=(offset+raise*val)/s
                 data[base+node]+=coef*rx
                 data[base+arity+node]+=coef*ry
