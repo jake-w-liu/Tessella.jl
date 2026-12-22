@@ -250,6 +250,35 @@ const _EVALUATION_OCTANT="""
     @test model_curvature(model,1,1,[0.0,0.3,1.0])==ones(3)
 end
 
+@testset "MeshSizeFromCurvature on built-in curved surfaces" begin
+    api=Tessella.API;path=tempname()*".geo"
+    write(path,_EVALUATION_OCTANT)
+    for n in (12,24)
+        api.initialize()
+        try
+            api.option("General.Terminal",0);api.open(path)
+            api.option("Mesh.MeshSizeFromCurvature",n)
+            api.mesh.generate(2)
+            segments(curve)=length(only(api.mesh.get_elements(1,curve)[2]))
+            curves=[t for (_,t) in api.model.get_entities(1)]
+            arcs=filter(t->api.model.get_type(1,t)=="Circle",curves)
+            lines=setdiff(curves,arcs)
+            @test length(arcs)==5 && length(lines)==2
+            # n elements per turn: n/4 on a quarter circle, and the straight
+            # sides of the cylinder, 2 long, take the same size 2pi/n.
+            @test all(==(n÷4),segments.(arcs))
+            @test all(==(ceil(Int,2/(2pi/n))),segments.(lines))
+            for (surface,area) in ((1,pi/2),(only(setdiff(last.(api.model.get_entities(2)),1)),pi))
+                tags=only(api.mesh.get_elements(2,surface)[2])
+                @test sum(api.mesh.get_element_qualities(tags,"volume"))≈area rtol=20/n^2
+                @test minimum(api.mesh.get_element_qualities(tags,"minSICN"))>0.4
+            end
+        finally
+            api.finalize()
+        end
+    end
+end
+
 # Its equator had the parameter lines v=0 and v=2pi exchanged, so no point of
 # the face was inside. Gmsh 4.15.2 counts all of them.
 @testset "points of a whole torus are inside its face" begin

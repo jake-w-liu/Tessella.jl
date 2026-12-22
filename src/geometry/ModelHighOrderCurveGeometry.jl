@@ -193,6 +193,7 @@ function _model_native_curve_curvature(m::GeoModel,adapter::_ModelHighOrderCurve
     if kind in (:occ_circle,:occ_line,:occ_degenerate,:occ_ellipse)
         return _occ_curve_curvature(m,adapter.geometry,adapter.tag,u,caller)
     end
+    kind===:arc && return _arc_curvature(adapter.geometry,Float64(u))
     d1=_model_high_order_curve_derivative(adapter,u,caller)
     d2=_model_native_curve_second_derivative(adapter,u,caller)
     cross=(d1[2]*d2[3]-d2[2]*d1[3],
