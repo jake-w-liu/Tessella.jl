@@ -16,6 +16,10 @@ end
 const CHILD_ENTRY=(0,0,0,3,3,6,6,5)
 const CHILD_EXIT_AXIS=(0,1,1,2,2,1,1,0)
 
+@inline function rotate3(bits::Int,amount::Int)
+    shift=mod(amount,3)
+    return ((bits<<shift)|(bits>>(3-shift)))&7
+end
 @inline function corner(frame::Frame,rank::Int)
     reflected=rank⊻(rank>>1)
     return frame.entry⊻rotate3(reflected,frame.exit_axis+1)
