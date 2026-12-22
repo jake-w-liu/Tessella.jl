@@ -9786,12 +9786,7 @@ function _partition_locked!(count,element_tags,partitions,caller;strict_brep)
         assignment=if _mg_gmsh_default_options()
             # Gmsh's own METIS run (APIMetisGmsh.jl): every element's
             # partition, lower-dimension cells included.
-            parts=_mg_gmsh_partition(Int(count))
-            result=zeros(Int32,total)
-            for (tag,part) in parts
-                result[_mesh_public_element_index(cached,tag,caller)]=Int32(part)
-            end
-            result
+            _mg_gmsh_partition_assignment(cached,_cached_classification_locked(cached),Int(count))
         else
             _partition_lower_inherit(_partition_elements(cached,count),cached)
         end
