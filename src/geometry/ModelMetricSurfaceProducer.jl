@@ -2588,7 +2588,10 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
     mesh=initial.mesh
     nnodes(mesh)<=node_limit && ntris(mesh)<=triangle_limit || throw(ArgumentError(
         "$caller: initial lower mesh exceeds max_nodes or max_triangles"))
-    validate(mesh).ok || throw(ArgumentError("$caller: initial Surface is invalid"))
+    # Holes may touch each other or the outer loop at a Point; that vertex
+    # carries one triangle fan per boundary visit.
+    _model_validate_surface(m,tag,mesh,initial.node_owners).ok ||
+        throw(ArgumentError("$caller: initial Surface is invalid"))
     coordinates=NTuple{3,Float64}[_metric_column3(mesh.coords,row) for row in axes(mesh.coords,2)]
     if occ_chart===nothing
         parameters=NTuple{2,Float64}[_gmsh_native_surface_parameters(frame,point) for point in coordinates]
@@ -2649,7 +2652,8 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
     output_coordinates=Matrix{Float64}(undef,3,length(live_nodes))
     for (row,point) in enumerate(coordinates[live_nodes]);output_coordinates[:,row].=point;end
     output=Mesh(output_coordinates;tris=connectivity)
-    validate(output).ok || throw(ErrorException("$caller: refined Surface is invalid"))
+    _model_validate_surface(m,tag,output,owners[live_nodes]).ok ||
+        throw(ErrorException("$caller: refined Surface is invalid"))
     final_incidence=_metric_surface_incidence(NTuple{3,Int32}[_metric_column3(output.tris,column)
         for column in axes(output.tris,2)],caller)
     output_boundary=Set((remap[edge[1]],remap[edge[2]]) for edge in boundary)
