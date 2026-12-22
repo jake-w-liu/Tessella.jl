@@ -48,4 +48,23 @@ end
     @test occursin("0| 0.00|100%\n",output)
     @test occursin("format 0\n",output)
 end
+
+@testset "conversions to text" begin
+    # Such a conversion reads the last bytes of the number: "A" in the first
+    # one, and in 65 a zero, which ends the text. Gmsh 4.15.2 prints the same.
+    path=joinpath(mktempdir(),"text.geo")
+    write(path,"""
+        Printf("a%c|b",1.0000000000000144);
+        Printf("a%c|b",65);
+        Printf("%s|",0);
+        Printf("%s|");
+        """)
+    output=mktemp() do out,io
+        ex=redirect_stdout(()->execute_geo(path),io)
+        flush(io)
+        @test isempty(ex.errors)
+        readlines(out)
+    end
+    @test output==["aA|b","a","(null)|","(null)|"]
+end
 end

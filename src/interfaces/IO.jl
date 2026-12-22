@@ -6641,13 +6641,13 @@ function _geo_sprintf(spec::AbstractString,value::Float64,
     m=match(r"^%([-+ #0]*)(\d*)(?:\.(\d+))?([hlL]*)([diuxXoeEfFgGaAcCsSpn%])",spec)
     m===nothing && throw(ArgumentError(
         "$caller: malformed printf format $spec"))
-    conv=m.captures[5];length_mod=m.captures[4]
+    conv=only(m.captures[5]);length_mod=m.captures[4]
     # The spec head ends at the conversion letter; the rest of the region is
     # literal text emitted after the converted value.
     tail=String(spec[nextind(spec,ncodeunits(m.match)):end])
     conv=='%' && return "%"*tail
     conv=='n' && return tail
-    if conv in ("s","S")
+    if conv in ('s','S')
         # `(char*)double_bits` — NULL (0.0) prints "(null)"; other values are
         # nondeterministic garbage in Gmsh — pinned to "(null)".
         return "(null)"*tail
@@ -6655,11 +6655,12 @@ function _geo_sprintf(spec::AbstractString,value::Float64,
     if conv=='p'
         return "0x"*string(reinterpret(UInt64,value);base=16)*tail
     end
-    if conv=='c'
+    if conv in ('c','C')
+        # A zero byte ends the text of this conversion.
         byte=reinterpret(UInt64,value)%UInt8
-        return (byte==0 ? "" : string(Char(byte)))*tail
+        return byte==0 ? "" : string(Char(byte))*tail
     end
-    if conv in ("e","E","f","F","g","G","a","A")
+    if conv in ('e','E','f','F','g','G','a','A')
         return _geo_printf_numeric(spec,value,caller)
     end
     # integer conversions — read the double's bits through the stated width.
@@ -6671,7 +6672,7 @@ function _geo_sprintf(spec::AbstractString,value::Float64,
     else
         reinterpret(Int32,UInt32(bits & 0xffffffff))
     end
-    conv in ("u","o","x","X") && (int_value=unsigned(int_value))
+    conv in ('u','o','x','X') && (int_value=unsigned(int_value))
     return _geo_printf_numeric(spec,int_value,caller)
 end
 
@@ -6736,13 +6737,13 @@ function _geo_vsnprintf_expand(text::AbstractString)
         letter=last(m.match)
         if letter=='n'
             # writes through a pointer — no output
-        elseif letter in ("s","S")
+        elseif letter in ('s','S')
             print(out,"(null)")
-        elseif letter=='c'
+        elseif letter in ('c','C')
             break # '\0' truncates the C string
         elseif letter=='p'
             print(out,"0x0")
-        elseif letter in ("e","E","f","F","g","G","a","A")
+        elseif letter in ('e','E','f','F','g','G','a','A')
             print(out,_geo_printf_numeric(spec,0.0,"execute_geo: Printf"))
         else
             print(out,_geo_printf_numeric(spec,0,"execute_geo: Printf"))
