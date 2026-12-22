@@ -1,317 +1,134 @@
 module APIMixedQueriesTest
+# Location, maps and nodes of the elements of a mixed mesh. The elements are affine
+# images of the reference ones, so that every map is known; the rest is Gmsh 4.15.2's.
+using Test, LinearAlgebra, Tessella
+using Tessella.Elements: MixedMesh, ElementBlock, lagrange_nodes, msh_dimension, msh_num_nodes
+include("api_mesh_common.jl")
 
-using Test
-using LinearAlgebra
-using Tessella
-using Tessella.Elements: MixedMesh, ElementBlock, lagrange_nodes
+const MAP = [2.0 0.25 0.5; 0.5 3.0 0.25; 0.25 0.5 4.0]
+const ORIGIN = [10.0, -5.0, 3.0]
+# One element for each column of nodes.
+single(type, places, n...) = install(MixedMesh(places, [ElementBlock(type, cells(msh_num_nodes(type), n...))]))
+single(type, places) = single(type, places, 1:size(places, 2)...)
+local_place(p, tag=1) = collect(G.get_local_coordinates_in_element(tag, p...))
+found(p, dim=-1) = G.get_element_by_coordinates(p..., dim, true)
 
-const _MIXED_QUERY_API=Tessella.API
-const _MIXED_QUERY_A=Float64[2.0 0.25 0.5;0.5 3.0 0.25;0.25 0.5 4.0]
-const _MIXED_QUERY_ORIGIN=Float64[10,-5,3]
-
-function _mixed_query_fixture(msh;warped=false)
-    coordinates=_MIXED_QUERY_A*lagrange_nodes(msh) .+ _MIXED_QUERY_ORIGIN
-    if warped
-        coordinates[3,end]+=0.7
-    end
-    return MixedMesh(coordinates,[ElementBlock(msh,
-        reshape(Int32.(1:size(coordinates,2)),size(coordinates,2),1))])
-end
-
-function _mixed_query_install!(mesh)
-    lock(_MIXED_QUERY_API.STATE_LOCK) do
-        _MIXED_QUERY_API._replace_mesh_cache_locked!(
-            _MIXED_QUERY_API._copy_mesh(mesh))
-    end
-end
-
-@testset "native mixed reference queries through API" begin
-    _MIXED_QUERY_API.finalize()
-    try
-        _MIXED_QUERY_API.initialize()
-        for (msh,uvw) in ((1,(-0.25,0.0,0.0)),(2,(0.2,0.3,0.0)),
-                         (3,(-0.2,0.3,0.0)),(4,(0.1,0.2,0.3)),
-                         (5,(-0.2,0.3,-0.4)),(6,(0.2,0.3,-0.4)),
-                         (7,(-0.2,0.3,0.4)))
-            fixture=_mixed_query_fixture(msh)
-            _mixed_query_install!(fixture)
-            physical=_MIXED_QUERY_A*collect(uvw)+_MIXED_QUERY_ORIGIN
-            result=_MIXED_QUERY_API.mesh.get_element_by_coordinates(physical...,-1,true)
-            @test result[1:3]==(UInt64(1),Int32(msh),UInt64.(1:size(fixture.coords,2)))
-            @test collect(result[4:6])≈collect(uvw) atol=2e-14
-            @test collect(_MIXED_QUERY_API.mesh.get_local_coordinates_in_element(
-                1,physical...))≈collect(uvw) atol=2e-14
-            @test _MIXED_QUERY_API.mesh.get_elements_by_coordinates(
-                physical...,-1,true)==UInt64[1]
-            result[3][1]=999
-            @test _MIXED_QUERY_API.mesh.get_element_by_coordinates(
-                physical...,-1,true)[3][1]==1
-
-            jacobians,determinants,coordinates=_MIXED_QUERY_API.mesh.get_jacobian(1,collect(uvw))
-            @test coordinates≈physical atol=2e-14
-            @test length(jacobians)==9 && length(determinants)==1
-            dimension=Tessella.Elements.msh_dimension(msh)
-            if dimension>0
-                @test reshape(jacobians,3,3)[:,1:dimension]≈_MIXED_QUERY_A[:,1:dimension] atol=2e-14
-            else
-                @test reshape(jacobians,3,3)==Matrix{Float64}(I,3,3)
-            end
-            @test determinants[1]>0
-            @test _MIXED_QUERY_API.mesh.get_jacobians(msh,collect(uvw))==
-                (jacobians,determinants,coordinates)
-            @test _MIXED_QUERY_API.mesh.get_jacobians(msh,collect(uvw),-1,0,2)==
-                (Float64[],Float64[],Float64[])
-            @test _MIXED_QUERY_API.mesh.get_jacobians(msh,collect(uvw),-1,1,2)==
-                (jacobians,determinants,coordinates)
-            @test _MIXED_QUERY_API.mesh.get_basis_functions_orientation(msh,"Lagrange")==Int32[0]
-            @test _MIXED_QUERY_API.mesh.get_basis_functions_orientation_for_element(1,"Lagrange")==0
-            keys=_MIXED_QUERY_API.mesh.get_keys(msh,"Lagrange")
-            @test keys==(zeros(Int32,size(fixture.coords,2)),
-                         UInt64.(1:size(fixture.coords,2)),vec(fixture.coords))
-            @test _MIXED_QUERY_API.mesh.get_keys_for_element(1,"Lagrange")==keys
-            @test isempty(_MIXED_QUERY_API.mesh.get_keys(msh,"Lagrange",-1,false)[3])
-            if msh!=7
-                @test _MIXED_QUERY_API.mesh.get_basis_functions_orientation(msh,"H1Legendre2")==Int32[0]
-                hierarchical=_MIXED_QUERY_API.mesh.get_keys(msh,"H1Legendre2")
-                @test length(hierarchical[1])==_MIXED_QUERY_API.mesh.get_number_of_keys(msh,"H1Legendre2")
-                @test _MIXED_QUERY_API.mesh.get_keys_for_element(1,"H1Legendre2")==hierarchical
-            end
-            if msh in (1,2,4)
-                @test all(isfinite,_MIXED_QUERY_API.mesh.get_element_qualities([1],"volume"))
-            elseif msh==3
-                # Shipping Gmsh4.15.2 exact affine fixture: primary SHA256 2bc51a8834b4faeb6a6d14528de9470ec0b731d9ac3f9e59b6ca21f8a5ba798b.
-                @test _MIXED_QUERY_API.mesh.get_element_qualities([1],"volume")≈[23.8812164681785] atol=2e-14 rtol=0
-            elseif msh!=15
-                # Gmsh 4.15.2 getElementQualities("volume") dispatches on every
-                # catalogued solid — MHexahedron/MPrism/MPyramid::getVolume all
-                # answer, so linear hex/pri/pyr return their volumes instead of
-                # rejecting. Oracle-verified on this exact affine fixture
-                # (184.12499999999977/23.015624999999904/30.68749999999998).
-                @test _MIXED_QUERY_API.mesh.get_element_qualities([1],"volume")≈
-                    [Dict(5=>184.125,6=>23.015625,7=>30.6875)[msh]] atol=2e-12 rtol=0
-            else
-                # MPoint inherits MElement's unit 0-D integration measure
-                # (Gmsh 4.15.2 returns exactly 1.0).
-                @test _MIXED_QUERY_API.mesh.get_element_qualities([1],"volume")==[1.0]
-            end
-            if msh!=15
-                @test _MIXED_QUERY_API.mesh.get_element_qualities([1],"minEdge")[1]>0
-                @test _MIXED_QUERY_API.mesh.get_element_qualities([1],"maxEdge")[1]>=
-                    _MIXED_QUERY_API.mesh.get_element_qualities([1],"minEdge")[1]
+@testset "every family, order 1 and 2" begin
+    session() do
+        # Type, a place in the reference element, its measure, and the edges.
+        for (type, uvw, measure, edges) in ((1, [-0.25, 0, 0], 2, 1), (2, [0.2, 0.3, 0], 1/2, 3), (3, [-0.2, 0.3, 0], 4, 4),
+                (4, [0.1, 0.2, 0.3], 1/6, 6), (5, [-0.2, 0.3, -0.4], 8, 12), (6, [0.2, 0.3, -0.4], 1, 9), (7, [-0.2, 0.3, 0.4], 4/3, 8),
+                (8, [-0.25, 0, 0], 2, 1), (9, [0.2, 0.3, 0], 1/2, 3), (10, [-0.2, 0.3, 0], 4, 4), (11, [0.1, 0.2, 0.3], 1/6, 6),
+                (12, [-0.2, 0.3, -0.4], 8, 12), (13, [0.2, 0.3, -0.4], 1, 9), (14, [-0.2, 0.3, 0.4], 4/3, 8))
+            reference = lagrange_nodes(type); places = MAP * reference .+ ORIGIN; n = size(places, 2)
+            dim = msh_dimension(type); J = MAP[:, 1:dim]; scale = sqrt(det(J'J)); p = MAP * uvw + ORIGIN
+            tolerance = type < 8 ? 2e-14 : 2e-13
+            single(type, places)
+            @testset "type $type" begin
+                hit = found(p)
+                @test hit[1:3] == (1, type, 1:n) && collect(hit[4:6]) ≈ uvw atol=tolerance
+                hit[3][1] = 999
+                @test found(p)[3][1] == 1 && G.get_elements_by_coordinates(p..., -1, true) == [1]
+                @test local_place(p) ≈ uvw atol=tolerance
+                jacobian, determinant, image = G.get_jacobian(1, uvw)
+                @test reshape(jacobian, 3, 3)[:, 1:dim] ≈ J atol=tolerance
+                @test determinant ≈ [scale] atol=2e-12
+                @test image ≈ p atol=tolerance
+                @test G.get_jacobians(type, uvw) == G.get_jacobians(type, uvw, -1, 1, 2) == (jacobian, determinant, image)
+                @test G.get_jacobians(type, uvw, -1, 0, 2) == NO_NODES
+                @test G.get_element_qualities([1], "volume") ≈ [measure * scale] atol=2e-12
+                shortest, longest = extrema(norm(places[:, a] - places[:, b]) for (a, b) in eachcol(reshape(Int.(G.get_element_edge_nodes(type, -1, true)), 2, :)))
+                @test G.get_element_qualities([1], "minEdge") ≈ [shortest] && G.get_element_qualities([1], "maxEdge") ≈ [longest]
+                ends = reshape(G.get_element_edge_nodes(type), type < 8 ? 2 : 3, :)
+                @test size(ends, 2) == edges
+                @test type < 8 || all(places[:, m] ≈ (places[:, a] + places[:, b]) / 2 for (a, b, m) in eachcol(ends))
+                keys = G.get_keys(type, "Lagrange")
+                @test keys == G.get_keys_for_element(1, "Lagrange") == (zeros(Int32, n), 1:n, vec(places))
+                @test isempty(G.get_keys(type, "Lagrange", -1, false)[3])
+                @test G.get_basis_functions_orientation(type, "Lagrange") == [0] && G.get_basis_functions_orientation_for_element(1, "Lagrange") == 0
+                if dim == 3 && type in (7, 14)
+                    @test_throws ArgumentError G.get_keys(type, "H1Legendre1")
+                else
+                    @test G.get_basis_functions_orientation(type, "H1Legendre2") == [0] && G.get_basis_functions_orientation_for_element(1, "H1Legendre2") == 0
+                    keys = G.get_keys(type, "H1Legendre2")
+                    @test keys == G.get_keys_for_element(1, "H1Legendre2") && length(keys[1]) == G.get_number_of_keys(type, "H1Legendre2")
+                end
+                # Mean or sum of the corners, or of all nodes.
+                for primary in (false, true)
+                    used = places[:, 1:(primary ? msh_num_nodes(type < 8 ? type : type - 7) : n)]
+                    @test G.get_barycenters(type, -1, false, primary) ≈ vec(sum(used; dims=2)) / size(used, 2) atol=2e-13
+                    @test G.get_barycenters(type, -1, true, primary) ≈ vec(sum(used; dims=2)) atol=5e-13
+                end
             end
         end
-
-        # Non-affine quadrangle, hexahedron, prism and pyramid maps are inverted
-        # as their native families, rather than through a simplex decomposition.
-        for (msh,uvw) in ((3,(-0.3,0.4,0.0)),(5,(-0.3,0.4,0.2)),
-                         (6,(0.2,0.3,0.4)),(7,(-0.2,0.1,0.4)))
-            _mixed_query_install!(_mixed_query_fixture(msh;warped=true))
-            _,_,physical=_MIXED_QUERY_API.mesh.get_jacobian(1,collect(uvw))
-            recovered=collect(_MIXED_QUERY_API.mesh.get_local_coordinates_in_element(1,physical...))
-            @test recovered[1:2]≈collect(uvw)[1:2] atol=2e-13
-            if msh==3
-                # The warped quadrangle is not planar: Gmsh 4.15.2 returns
-                # w = 0.02047731491072692 and finds no element there.
-                @test recovered[3]≈0.02047731491072692 atol=1e-12
-                @test_throws ArgumentError _MIXED_QUERY_API.mesh.get_element_by_coordinates(physical...,-1,true)
-            else
-                @test recovered[3]≈uvw[3] atol=2e-13
-                @test _MIXED_QUERY_API.mesh.get_element_by_coordinates(physical...,-1,true)[2]==msh
-            end
-        end
-
-        _mixed_query_install!(_mixed_query_fixture(7))
-        tip=_MIXED_QUERY_API.LAST_MESH[].coords[:,5]
-        # Gmsh 4.15.2: (-2.77e-17, -9.65e-18, 1.0000000000000002).
-        @test collect(_MIXED_QUERY_API.mesh.get_local_coordinates_in_element(1,tip...))≈[0,0,1] atol=1e-15
-        @test _MIXED_QUERY_API.mesh.get_element_by_coordinates(tip...,-1,true)[2]==7
-        @test_throws ArgumentError _MIXED_QUERY_API.mesh.get_keys(7,"H1Legendre1")
-        # Upstream getJacobian on an absent tag prints `Error : Unknown
-        # element 0` and raises under AbortOnError — ours throws the same
-        # diagnostic as an ErrorException, not an argument-validation error.
-        jac_err=try
-            _MIXED_QUERY_API.mesh.get_jacobian(0,[0,0,0]);nothing
-        catch err;err;end
-        @test jac_err isa ErrorException &&
-            sprint(showerror,jac_err)=="Unknown element 0"
-        @test_throws ArgumentError _MIXED_QUERY_API.mesh.get_jacobian(1,[NaN,0,0])
-        @test_throws ArgumentError _MIXED_QUERY_API.mesh.get_element_by_coordinates(Inf,0,0)
-        @test_throws ArgumentError _MIXED_QUERY_API.mesh.get_element_by_coordinates(1000,1000,1000,-1,true)
-
-        for (msh,uvw) in ((8,(-0.25,0.0,0.0)),(9,(0.2,0.3,0.0)),
-                         (10,(-0.2,0.3,0.0)),(11,(0.1,0.2,0.3)),
-                         (12,(-0.2,0.3,-0.4)),(13,(0.2,0.3,-0.4)),
-                         (14,(-0.2,0.3,0.4)))
-            _mixed_query_install!(_mixed_query_fixture(msh))
-            physical=_MIXED_QUERY_A*collect(uvw)+_MIXED_QUERY_ORIGIN
-            @test collect(_MIXED_QUERY_API.mesh.get_local_coordinates_in_element(1,physical...))≈
-                collect(uvw) atol=2e-13
-            @test _MIXED_QUERY_API.mesh.get_element_by_coordinates(physical...,-1,true)[2]==msh
-            frame,determinants,coordinates=_MIXED_QUERY_API.mesh.get_jacobian(1,collect(uvw))
-            dim=Tessella.Elements.msh_dimension(msh)
-            @test reshape(frame,3,3)[:,1:dim]≈_MIXED_QUERY_A[:,1:dim] atol=2e-13
-            @test coordinates≈physical atol=2e-13
-            @test determinants[1]>0
-            @test length(_MIXED_QUERY_API.mesh.get_keys(msh,"Lagrange")[1])==
-                size(lagrange_nodes(msh),2)
-            primary_edge_counts=Dict(8=>1,9=>3,10=>4,11=>6,12=>12,13=>9,14=>8)
-            first_midpoint=Dict(8=>3,9=>4,10=>5,11=>5,12=>9,13=>7,14=>6)
-            all_edge_nodes=_MIXED_QUERY_API.mesh.get_element_edge_nodes(msh)
-            @test length(all_edge_nodes)==3primary_edge_counts[msh]
-            @test all_edge_nodes[1:3]==UInt64[1,2,first_midpoint[msh]]
-            @test length(_MIXED_QUERY_API.mesh.get_element_edge_nodes(msh,-1,true))==
-                2primary_edge_counts[msh]
-            if msh==11
-                @test _MIXED_QUERY_API.mesh.get_element_face_nodes(msh,3)[1:6]==
-                    UInt64[1,3,2,7,6,5]
-            elseif msh==12
-                @test _MIXED_QUERY_API.mesh.get_element_face_nodes(msh,4)[1:9]==
-                    UInt64[1,4,3,2,10,14,12,9,21]
-            end
-            if msh!=14
-                @test _MIXED_QUERY_API.mesh.get_basis_functions_orientation_for_element(1,"H1Legendre2")==0
-                @test length(_MIXED_QUERY_API.mesh.get_keys(msh,"H1Legendre2")[1])==
-                    _MIXED_QUERY_API.mesh.get_number_of_keys(msh,"H1Legendre2")
-            else
-                @test _MIXED_QUERY_API.mesh.get_barycenters(msh,-1,false,true)≈
-                    _MIXED_QUERY_ORIGIN+_MIXED_QUERY_A*[0,0,1/5] atol=2e-13
-                @test _MIXED_QUERY_API.mesh.get_barycenters(msh,-1,false,false)≈
-                    _MIXED_QUERY_ORIGIN+_MIXED_QUERY_A*[0,0,3/14] atol=2e-13
-                @test _MIXED_QUERY_API.mesh.get_barycenters(msh,-1,true,true)≈
-                    5 .* _MIXED_QUERY_ORIGIN+_MIXED_QUERY_A*[0,0,1] atol=2e-13
-            end
-        end
-
-        # A curved quadratic line extends past every nodal y coordinate.
-        # Its true map must still be considered by the locator.
-        curved=MixedMesh(Float64[-1 1 0;0 1 1;0 0 0],
-                         [ElementBlock(8,reshape(Int32[1,2,3],3,1))])
-        _mixed_query_install!(curved)
-        # Gmsh 4.15.2 inverts the line through its chord direction and finds
-        # no element at the off-chord point.
-        @test collect(_MIXED_QUERY_API.mesh.get_local_coordinates_in_element(1,0.5,1.125,0.0))≈
-            [0.5,0.11305184124198266,0.0] atol=1e-12
-        @test_throws ArgumentError _MIXED_QUERY_API.mesh.get_element_by_coordinates(0.5,1.125,0.0,1,true)
-        # MLine3 inherits MLine::getVolume — the endpoint distance, including
-        # when the quadratic support is off-chord. Gmsh 4.15.2 returns
-        # 2.23606797749979 on this exact fixture (sqrt(5), chord (-1,0,0)-(1,1,0)).
-        @test _MIXED_QUERY_API.mesh.get_element_qualities([1],"volume")≈
-            [sqrt(5.0)] atol=2e-14 rtol=0
-
-        # Exact curved triangular map (u,v) -> (u,v,u*v), including its
-        # independently derived tangent columns and area Jacobian.
-        reference_triangle=lagrange_nodes(9)
-        curved_triangle=copy(reference_triangle)
-        curved_triangle[3,:].=reference_triangle[1,:].*reference_triangle[2,:]
-        _mixed_query_install!(MixedMesh(curved_triangle,
-            [ElementBlock(9,reshape(Int32.(1:6),6,1))]))
-        # Gmsh 4.15.2 returns w = 0.06 (the offset from the triangle's
-        # plane) and finds no element at the curved point.
-        @test collect(_MIXED_QUERY_API.mesh.get_local_coordinates_in_element(1,0.2,0.3,0.06))≈
-            [0.2,0.3,0.06] atol=2e-13
-        @test_throws ArgumentError _MIXED_QUERY_API.mesh.get_element_by_coordinates(0.2,0.3,0.06,2,true)
-        frame,determinants,coordinates=_MIXED_QUERY_API.mesh.get_jacobian(1,[0.2,0.3,0.0])
-        @test reshape(frame,3,3)[:,1:2]≈Float64[1 0;0 1;0.3 0.2] atol=2e-13
-        @test determinants[1]≈sqrt(1.13) atol=2e-13
-        @test coordinates≈[0.2,0.3,0.06] atol=2e-13
-
-        reflected_hex=_mixed_query_fixture(12)
-        reflected_hex.coords[1,:].*=-1
-        _mixed_query_install!(reflected_hex)
-        @test _MIXED_QUERY_API.mesh.get_jacobian(1,[0.1,0.2,0.3])[2][1]<0
-
-        # Nearly parallel quad tangents need the exact Gram-system fallback.
-        thin=MixedMesh(Float64[0 1 2 1;0 0 1e-10 1e-10;0 0 0 0],
-                       [ElementBlock(3,reshape(Int32[1,2,3,4],4,1))])
-        _mixed_query_install!(thin)
-        @test collect(_MIXED_QUERY_API.mesh.get_local_coordinates_in_element(1,0.9,4e-11,0.0))≈
-            [0.0,-0.2,0.0] atol=1e-12
-        @test _MIXED_QUERY_API.mesh.get_element_by_coordinates(0.9,4e-11,0.0,2,true)[2]==3
-
-        # A disjoint curved quadratic hex has no real inverse for the first
-        # cell's center. Its conservative candidate bounds must not abort the
-        # successful lookup in the other cell.
-        reference=lagrange_nodes(12)
-        disjoint=hcat(reference,copy(reference))
-        disjoint[1,28:54].=100 .+ reference[1,:] .+ 0.3 .* reference[1,:].^2
-        _mixed_query_install!(MixedMesh(disjoint,[ElementBlock(12,
-            hcat(Int32.(1:27),Int32.(28:54)))]))
-        @test _MIXED_QUERY_API.mesh.get_element_by_coordinates(0,0,0,3,true)[1]==1
-        @test _MIXED_QUERY_API.mesh.get_element_by_coordinates(100,0,0,3,true)[1]==2
-        jacobians,determinants,physical=_MIXED_QUERY_API.mesh.get_jacobians(12,[0,0,0])
-        @test determinants≈[1.0,1.0] atol=2e-13
-        @test physical≈[0.0,0.0,0.0,100.0,0.0,0.0] atol=2e-13
-        @test jacobians[1:9]≈jacobians[10:18] atol=2e-13
-        current_model=_MIXED_QUERY_API.model.get_current()
-        _MIXED_QUERY_API.model.add("mixed_query_resource_check")
-        _MIXED_QUERY_API.model.set_current(current_model)
-        @test _MIXED_QUERY_API.mesh.get_element_by_coordinates(0,0,0,3,true)[1]==1
-        _MIXED_QUERY_API.model.remove()
-        _MIXED_QUERY_API.mesh.clear()
-        @test _MIXED_QUERY_API.LAST_MIXED_MESH_LOCATOR[]===nothing
-        _MIXED_QUERY_API.model.add_discrete_entity(3,7)
-        reference=lagrange_nodes(14)
-        _MIXED_QUERY_API.mesh.add_nodes(3,7,collect(1:14),vec(reference))
-        _MIXED_QUERY_API.mesh.add_elements_by_type(7,14,[17],collect(1:14))
-        @test _MIXED_QUERY_API.mesh.get_barycenters(14,-1,false,true)≈[0,0,1/5] atol=2e-13
-        @test _MIXED_QUERY_API.mesh.get_barycenters(14,-1,false,false)≈[0,0,3/14] atol=2e-13
-        @test _MIXED_QUERY_API.mesh.get_barycenters(14,-1,true,true)≈[0,0,1] atol=2e-13
-        @test _MIXED_QUERY_API.mesh.get_barycenters(14,-1,true,false)≈[0,0,3] atol=2e-13
-    finally
-        _MIXED_QUERY_API.finalize()
+        single(11, lagrange_nodes(11)); @test G.get_element_face_nodes(11, 3)[1:6] == [1, 3, 2, 7, 6, 5]
+        single(12, lagrange_nodes(12)); @test G.get_element_face_nodes(12, 4)[1:9] == [1, 4, 3, 2, 10, 14, 12, 9, 21]
+        # The tip of a pyramid, where its map has no inverse.
+        single(7, MAP * lagrange_nodes(7) .+ ORIGIN); tip = place(5)
+        @test local_place(tip) ≈ [0, 0, 1] atol=1e-15
+        @test found(tip)[2] == 7
+        @test accepted(ArgumentError, [(G.get_jacobian, (1, [NaN, 0, 0])), (G.get_element_by_coordinates, (Inf, 0, 0)),
+            (G.get_element_by_coordinates, (1000, 1000, 1000, -1, true))]) == []
+        @test accepted(ErrorException("Unknown element 0"), [(G.get_jacobian, (0, [0, 0, 0]))]) == []
     end
 end
 
-
-@testset "unclassified mixed Point location keeps geometric adapters" begin
-    _MIXED_QUERY_API.finalize()
-    try
-        _MIXED_QUERY_API.initialize()
-        mesh=MixedMesh(Float64[0 1 0;0 0 1;0 0 0],
-            [ElementBlock(15,reshape(Int32[1],1,1)),
-             ElementBlock(1,reshape(Int32[1,2],2,1)),
-             ElementBlock(2,reshape(Int32[1,2,3],3,1))])
-        _mixed_query_install!(mesh)
-        published=_MIXED_QUERY_API.LAST_MESH[]
-        @test _MIXED_QUERY_API.LAST_MESH_CLASS[]===nothing
-        # Gmsh 4.15.2 never locates a point element by coordinates.
-        @test _MIXED_QUERY_API.mesh.get_elements_by_coordinates(0.,0.,0.,-1,true)==UInt64[3,2]
-        for (dimension,element) in ((1,2),(2,3))
-            @test _MIXED_QUERY_API.mesh.get_elements_by_coordinates(0.,0.,0.,dimension,true)==UInt64[element]
+@testset "elements that are not affine" begin
+    session() do
+        for (type, uvw) in ((3, [-0.3, 0.4, 0]), (5, [-0.3, 0.4, 0.2]), (6, [0.2, 0.3, 0.4]), (7, [-0.2, 0.1, 0.4]))
+            places = MAP * lagrange_nodes(type) .+ ORIGIN; places[3, end] += 0.7
+            single(type, places); p = G.get_jacobian(1, uvw)[3]
+            # The quadrangle is not plane: its map leaves an offset, and nothing is found.
+            type == 3 && (uvw = [-0.3, 0.4, 0.02047731491072692])
+            @test local_place(p) ≈ uvw atol=(type == 3 ? 1e-12 : 2e-13)
+            type == 3 ? (@test_throws ArgumentError found(p)) : @test found(p)[2] == type
         end
-        @test_throws ArgumentError _MIXED_QUERY_API.mesh.get_elements_by_coordinates(0.,0.,0.,0,true)
-        @test_throws ArgumentError _MIXED_QUERY_API.mesh.get_element_by_coordinates(0.,0.,0.,0,true)
-        jac=(Float64[1,0,0,0,1,0,0,0,1],Float64[1],Float64[0,0,0])
-        @test _MIXED_QUERY_API.mesh.get_jacobian(1,[0.,0.,0.])==jac
-        @test _MIXED_QUERY_API.mesh.get_jacobians(15,[0.,0.,0.])==jac
-        @test _MIXED_QUERY_API.mesh.get_keys(15,"Lagrange")==
-            (Int32[0],UInt64[1],Float64[0,0,0])
-        @test _MIXED_QUERY_API.LAST_MESH[]===published
-        @test _MIXED_QUERY_API.LAST_MESH_CLASS[]===nothing
-        @test_throws ArgumentError _MIXED_QUERY_API.mesh.get_elements_by_coordinates(4.,4.,4.,-1,true)
-    finally
-        _MIXED_QUERY_API.finalize()
+        # A line of order 2 is inverted along its chord, and its length is that chord.
+        single(8, [-1.0 1 0; 0 1 1; 0 0 0])
+        @test local_place([0.5, 1.125, 0]) ≈ [0.5, 0.11305184124198266, 0] atol=1e-12
+        @test_throws ArgumentError found([0.5, 1.125, 0], 1)
+        @test G.get_element_qualities([1], "volume") ≈ [sqrt(5)] atol=2e-14
+        # The triangle (u, v, uv).
+        places = lagrange_nodes(9); places[3, :] = places[1, :] .* places[2, :]; single(9, places)
+        @test local_place([0.2, 0.3, 0.06]) ≈ [0.2, 0.3, 0.06] atol=2e-13
+        @test_throws ArgumentError found([0.2, 0.3, 0.06], 2)
+        jacobian, determinant, p = G.get_jacobian(1, [0.2, 0.3, 0])
+        @test reshape(jacobian, 3, 3)[:, 1:2] ≈ [1 0; 0 1; 0.3 0.2] atol=2e-13
+        @test [determinant; p] ≈ [sqrt(1.13), 0.2, 0.3, 0.06] atol=2e-13
+        # A hexahedron turned inside out, and a quadrangle with nearly parallel sides.
+        single(12, [-1, 1, 1] .* lagrange_nodes(12)); @test G.get_jacobian(1, [0.1, 0.2, 0.3])[2][1] ≈ -1
+        single(3, [0.0 1 2 1; 0 0 1e-10 1e-10; 0 0 0 0])
+        @test local_place([0.9, 4e-11, 0]) ≈ [0, -0.2, 0] atol=1e-12
+        @test found([0.9, 4e-11, 0], 2)[2] == 3
+        # Two curved hexahedra: the search in one must not stop at the other, whose map
+        # cannot be inverted there. Another model in between changes nothing.
+        x = lagrange_nodes(12); far = copy(x); far[1, :] .+= 100 .+ 0.3 .* x[1, :] .^ 2
+        single(12, [x far], 1:54...); name = A.model.get_current()
+        A.model.add("other"); A.model.set_current(name)
+        @test [found([a, 0, 0], 3)[1] for a in (0, 100, 0)] == [1, 2, 1]
+        jacobians, determinants, p = G.get_jacobians(12, [0, 0, 0])
+        @test determinants ≈ [1, 1] atol=2e-13
+        @test p ≈ [0, 0, 0, 100, 0, 0] atol=2e-13
+        @test jacobians[1:9] ≈ jacobians[10:18] atol=2e-13
     end
 end
 
-# A Trihedron (MSH 140) has 4 vertices: its orientation index is their Lehmer
-# code, and the per-element query needs no reference mapping. Gmsh 4.15.2 on
-# this discrete volume: [12, 3] and 12, 3. The type query read a fifth vertex
-# past the block (BoundsError) and the element query threw.
-@testset "trihedron orientations read four vertices" begin
-    api=_MIXED_QUERY_API
-    gm=Tessella.gmsh
-    try
-        api.finalize();gm.initialize();gm.option.setNumber("General.Terminal",0)
-        volume=gm.model.addDiscreteEntity(3)
-        gm.model.mesh.addNodes(3,volume,[1,2,3,4,5,6],[0,0,0, 1,0,0, 1,1,0, 0,1,0, 2,0,0, 2,1,0])
-        gm.model.mesh.addElementsByType(volume,140,[7,8],[3,1,2,4, 2,5,6,3])
-        @test gm.model.mesh.getBasisFunctionsOrientation(140,"H1Legendre1")==[12,3]
-        @test gm.model.mesh.getBasisFunctionsOrientationForElement(7,"H1Legendre1")==12
-        @test gm.model.mesh.getBasisFunctionsOrientationForElement(8,"H1Legendre1")==3
-        @test gm.model.mesh.getBasisFunctionsOrientation(140,"Lagrange")==[0,0]
-    finally
-        api.finalize()
+@testset "Points and trihedra" begin
+    session() do
+        install(MixedMesh([0.0 1 0; 0 0 1; 0 0 0], [ElementBlock(15, cells(1, 1)), ElementBlock(1, cells(2, 1, 2)), ElementBlock(2, cells(3, 1, 2, 3))]))
+        # Gmsh never finds a point element by its place.
+        locate(dim, p=0.0) = G.get_elements_by_coordinates(p, p, p, dim, true)
+        @test wrong([(locate, (-1,), UInt64[3, 2]), (locate, (1,), UInt64[2]), (locate, (2,), UInt64[3])]) == []
+        @test accepted(ArgumentError, [(locate, (0,)), (locate, (-1, 4.0)), (G.get_element_by_coordinates, (0.0, 0.0, 0.0, 0, true))]) == []
+        unit = ([1.0, 0, 0, 0, 1, 0, 0, 0, 1], [1.0], [0.0, 0, 0])
+        @test G.get_jacobian(1, [0.0, 0, 0]) == G.get_jacobians(15, [0.0, 0, 0]) == unit
+        @test G.get_keys(15, "Lagrange") == ([0], [1], [0, 0, 0])
+        # A trihedron has four nodes, which alone give its orientation.
+        A.model.add("trihedra"); A.model.add_discrete_entity(3, 1)
+        G.add_nodes(3, 1, 1:6, [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 2, 0, 0, 2, 1, 0])
+        G.add_elements_by_type(1, 140, [7, 8], [3, 1, 2, 4, 2, 5, 6, 3])
+        @test G.get_basis_functions_orientation(140, "H1Legendre1") == [12, 3] && G.get_basis_functions_orientation(140, "Lagrange") == [0, 0]
+        @test [G.get_basis_functions_orientation_for_element(t, "H1Legendre1") for t in (7, 8)] == [12, 3]
     end
 end
 
