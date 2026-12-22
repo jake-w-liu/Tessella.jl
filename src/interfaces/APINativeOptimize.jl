@@ -275,8 +275,44 @@ function _merge_mesh_records_locked!(caller)
         cached,admitted=false,renumber=false,save_all=!iszero(OPTIONS["Mesh.SaveAll"]),
         node_max=NODE_TAG_MAX[],element_max=ELEMENT_TAG_MAX[])
     plan===nothing && return cached
+    # Edges and faces keep the numbers they have.
+    edges=LAST_MESH_EDGES[];faces=LAST_MESH_FACES[];nodes=_mesh_public_tags(cached)
     _commit_tagged_plan_locked!(plan;preserve_visibility=true,element_tag_map=plan.visibility_tag_map)
-    return LAST_MESH[]
+    merged=LAST_MESH[]
+    if edges!==nothing || faces!==nothing
+        table=_mesh_public_tags(merged)
+        row(node)=Int32(_cache_node_index(table,_cache_node_tag(nodes,node),nnodes(merged),caller))
+        LAST_MESH_EDGES[]=_mesh_topology_with_nodes(edges,row,nnodes(merged))
+        LAST_MESH_FACES[]=_mesh_topology_with_nodes(faces,row,nnodes(merged))
+    end
+    return merged
+end
+
+# A change of the whole mesh, with the elements added to it. If the change fails,
+# the mesh and the added elements are as before. With `need_cache`, a mesh that
+# only consists of added elements is left to the change itself.
+function _joined_mesh_change(change::F,caller;need_cache::Bool=false) where {F}
+    return lock(STATE_LOCK) do
+        need_cache && LAST_MESH[]===nothing && return change()
+        return _mesh_change_locked() do
+            _merge_mesh_records_locked!(caller)
+            change()
+        end
+    end
+end
+
+_mesh_topology_with_nodes(::Nothing,row,count)=nothing
+function _mesh_topology_with_nodes(edges::MeshEdgeTopology,row,count)
+    nodes=[map(row,edge) for edge in edges.nodes]
+    return MeshEdgeTopology(count,nodes,edges.identifiers,
+        typeof(edges.tags)(minmax(map(row,edge)...)=>tag for (edge,tag) in edges.tags),edges.used_tags)
+end
+function _mesh_topology_with_nodes(faces::MeshFaceTopology,row,count)
+    moved(list)=[map(row,face) for face in list]
+    table(tags)=typeof(tags)(Tuple(sort!(collect(map(row,face))))=>tag for (face,tag) in tags)
+    return MeshFaceTopology(count,moved(faces.triangle_nodes),faces.triangle_identifiers,
+        table(faces.triangle_tags),moved(faces.quadrangle_nodes),faces.quadrangle_identifiers,
+        table(faces.quadrangle_tags),faces.used_tags)
 end
 
 # Detached so a .geo OptimizeMesh can use its own model, options and tag

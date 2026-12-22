@@ -4406,7 +4406,7 @@ end
 
 function _create_edges(dim_tags=())
     caller="API.mesh.create_edges"
-    return lock(STATE_LOCK) do
+    return _joined_mesh_change(caller) do
         cached=_cached_mesh_locked(caller)
         pairs=_mesh_parse_dim_tags(dim_tags,caller)
         class=_cached_classification_locked(cached)
@@ -4430,7 +4430,7 @@ end
 
 function _create_faces(dim_tags=())
     caller="API.mesh.create_faces"
-    return lock(STATE_LOCK) do
+    return _joined_mesh_change(caller) do
         cached=_cached_mesh_locked(caller)
         pairs=_mesh_parse_dim_tags(dim_tags,caller)
         class=_cached_classification_locked(cached)
@@ -6764,7 +6764,7 @@ function _inherit_refined_classification(class::_MeshClassification,
 end
 
 function _refine_native_lookup_live(;max_nodes=typemax(Int32),max_cells=typemax(Int32))
-    return lock(STATE_LOCK) do
+    return _joined_mesh_change("API.mesh.refine";need_cache=true) do
         m=_model_locked()
         cached=LAST_MESH[]
         if cached===nothing
@@ -7744,7 +7744,7 @@ function _record_dedup_elements!(record,seed=nothing)
 end
 
 function _remove_duplicate_elements(dim_tags=())
-    return lock(STATE_LOCK) do
+    return _joined_mesh_change("API.mesh.remove_duplicate_elements";need_cache=true) do
         _deduplicate_entity_elements(dim_tags)
         # GModel::removeDuplicateMeshElements renumbers after the scan,
         # including when every element already had unique connectivity.
@@ -8111,7 +8111,7 @@ end
 
 function _renumber_nodes_native_lookup_live(old_tags=(),new_tags=())
     caller="API.mesh.renumber_nodes"
-    return lock(STATE_LOCK) do
+    return _joined_mesh_change(caller;need_cache=true) do
         model=_model_locked()
         cached=LAST_MESH[]
         class=cached===nothing ? nothing : _cached_classification_locked(cached)
@@ -9064,8 +9064,7 @@ function _compute_renumbering(method="RCMK",element_tags=())
     (element_tags isa AbstractVector || element_tags isa Tuple) ||
         throw(ArgumentError(
             "$caller: element_tags must be a vector or tuple of element tags"))
-    return lock(STATE_LOCK) do
-        _model_locked()
+    return _joined_mesh_change(caller) do
         cached=_cached_mesh_locked(caller)
         _,_,total=_mesh_element_offsets(cached)
         selected=Set{Int}()

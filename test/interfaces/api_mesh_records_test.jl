@@ -53,6 +53,40 @@ function refuses(action, message)
 end
 
 # ---------------------------------------------------------------- hand-made
+@testset "elements added after generate take part in changes of the whole mesh" begin
+    # A square of 9 nodes and a triangle beside it. Counts and tags are Gmsh
+    # 4.15.2's.
+    function square()
+        A.model.occ.add_rectangle(0, 0, 0, 1, 1); A.model.occ.synchronize()
+        foreach(c -> G.set_transfinite_curve(c, 3), 1:4)
+        G.set_transfinite_surface(1); G.generate(2)
+        A.model.add_discrete_entity(2, 9)
+        G.add_nodes(2, 9, [1001, 1002, 1003], [2, 0, 0, 3, 0, 0, 2, 1, 0])
+        G.add_elements(2, 9, [2], [[4001]], [[1001, 1002, 1003]])
+    end
+    session() do
+        square(); G.create_edges(); G.create_faces()
+        edges, ends = G.get_all_edges()
+        @test (length(edges), length(G.get_all_faces(3)[1])) == (19, 9)
+        # The edges keep their numbers when more elements follow.
+        G.add_nodes(2, 9, [1004], [3, 1, 0]); G.add_elements(2, 9, [2], [[4002]], [[1002, 1004, 1003]])
+        refuses(() -> G.create_edges([(2, 77)]), r"77")
+        G.create_edges()
+        @test G.get_edges(ends)[1] == edges && sort(G.get_all_edges()[1]) == 1:21
+    end
+    session() do
+        square(); G.refine()
+        @test (length(nodes()), types(2), types(2, 9)) == (31, Dict(2 => 36), Dict(2 => 4))
+    end
+    session() do
+        square()
+        @test sort(G.compute_renumbering("RCMK")[1]) == [1:9; 1001:1003]
+        G.renumber_nodes()
+        @test nodes() == 1:12 && G.get_elements(2, 9)[2:3] == ([[4001]], [[10, 11, 12]])
+    end
+end
+
+
 @testset "nodes given to Points are found from every entity" begin
     session(strip()) do sweep
         given = Dict(t => UInt64(50000 + 3t) for t in entities(0))
