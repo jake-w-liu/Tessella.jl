@@ -397,9 +397,8 @@ end
             11 2 2 0 1 11 12 13
             \$EndElements
             """
-        # This Hex8 is readable. The topology builder rejects a split
-        # whose partition 1 has no volume cell.
-        unsupported = """
+        # A Hex8 of two partitions without a cell of partition 1 itself.
+        shared = """
             \$MeshFormat
             2.2 0 8
             \$EndMeshFormat
@@ -419,13 +418,23 @@ end
             1 5 4 0 2 1 2 1 2 3 4 5 6 7 8
             \$EndElements
             """
+        # Gmsh 4.15.2: the cell belongs to partition 2 alone.
+        cell = [((3, 2), (-1, -1), []), ((3, 3), (3, 2), [2])]
+        parts() = [(e, API.model.get_parent(e...), API.model.get_partitions(e...)) for e in API.model.get_entities()]
+        opened(() -> @test(parts() == cell), shared)
+        opened(base) do
+            with_file(API.merge, shared)
+            @test parts() == [((2, 1), (-1, -1), []); ((2, 2), (2, 1), [1]); cell]
+            @test length(API.mesh.get_nodes()[1]) == 11
+        end
         opened(base) do
             state() = (API.model.list(), API.model.get_entities(), API.mesh.get_nodes(),
                        API.mesh.get_elements(), API.option("Mesh.PartitionCreateTopology"))
             before = deepcopy(state())
-            with_file(unsupported) do path
+            # the last node of the cell is not in the file
+            with_file(replace(shared, "\n8\n1 0 0 0" => "\n7\n1 0 0 0", "8 0 1 1\n" => "")) do path
                 for operation in (API.open, API.merge)
-                    @test_throws "partition" operation(path)
+                    @test_throws ArgumentError operation(path)
                     @test state() == before
                 end
             end
