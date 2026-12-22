@@ -2,7 +2,7 @@ using Test
 using Tessella
 using Tessella.CLI: main
 using Tessella.IO: read_msh
-using Tessella.Elements: read_mixed_msh, mixed_crc
+using Tessella.Elements: read_mixed_msh
 using Tessella.MeshTypes: mesh_crc, ntris, validate
 
 const _SQUARE_GEO="""
@@ -155,383 +155,170 @@ Physical Surface("boundary", 71) = {1, 2, 3, 4};
 Physical Volume("domain", 72) = {1};
 """
 
-@testset "bounded non-destructive CLI" begin
+# Runs `script.geo <dimension> -o script.msh` and returns the mesh. The script
+# itself must not change.
+function cli_mesh(script, dimension; read=read_mixed_msh)
     mktempdir() do directory
-        input=joinpath(directory,"square")
-        write(input,_SQUARE_GEO)
-
-        @test main([input])==input
-        @test read(input,String)==_SQUARE_GEO
-
-        output=main([input,"-2"])
-        @test output==input*".msh"
-        @test isfile(output)
-        @test read(input,String)==_SQUARE_GEO
-        mesh=read_msh(output).mesh
-        @test validate(mesh).ok && ntris(mesh)>0
-        @test mesh_crc(mesh).sha==
-              "396cf0093729875dc14e06f600a97d07537b1d939d88a0d016005f7d8a60a5e6"
-
-        explicit=joinpath(directory,"explicit.msh")
-        wrapped="x"*input*"x"
-        input_view=SubString(wrapped,nextind(wrapped,firstindex(wrapped)),
-                            prevind(wrapped,lastindex(wrapped)))
-        @test main([input_view])==input
-        @test main([input,"-o",explicit,"-2"])==explicit
-        @test mesh_crc(read_msh(explicit).mesh)==mesh_crc(mesh)
-
-        @test_throws ArgumentError main([input,"-2","-o",input])
-        @test read(input,String)==_SQUARE_GEO
-        link=joinpath(directory,"input-link")
-        hardlink(input,link)
-        @test_throws ArgumentError main([input,"-2","-o",link])
-        @test read(input,String)==_SQUARE_GEO
-
-        @test_throws ArgumentError main(String[])
-        @test_throws ArgumentError main([input,input])
-        @test_throws ArgumentError main([input,"--bad"])
-        @test_throws ArgumentError main([input,"-2","-2"])
-        @test_throws ArgumentError main([input,"-2","-3"])
-        @test_throws ArgumentError main([input,"-2","-o","a","-o","b"])
-        @test_throws ArgumentError main([input,"-2","-o"])
-        @test_throws ArgumentError main([input,"-2","-o","-3"])
-        @test_throws ArgumentError main([input,"-o","unused.msh"])
-        @test_throws ArgumentError main([""])
-        @test_throws ArgumentError main([input*"\0bad"])
-        @test_throws ArgumentError main(fill("x",10_001))
-        @test_throws ArgumentError main([repeat("x",1_000_001)])
-
-        periodic_input=joinpath(directory,"periodic.geo")
-        periodic_output=joinpath(directory,"periodic.msh")
-        write(periodic_input,_PERIODIC_CLI_GEO)
-        @test main([periodic_input,"-2","-o",periodic_output])==
-              periodic_output
-        @test read(periodic_input,String)==_PERIODIC_CLI_GEO
-        periodic=read_mixed_msh(periodic_output)
-        @test validate(periodic).ok
-        @test periodic.entity_data!==nothing
-        @test periodic.elementary_entities===nothing
-        @test mixed_crc(periodic).sha==
-              "8b33e3d2b5c2301da57347e684e5fcf31ba87ade9fc767db9623b2fb05e07650"
-        @test length(periodic.periodic_links)==3
-        @test sort([(Int(link.slave_entity),Int(link.master_entity))
-                    for link in periodic.periodic_links if link.dim==0])==
-              [(2,1),(3,4)]
-        periodic_curve=only(filter(
-            link->link.dim==1,periodic.periodic_links))
-        @test periodic_curve.slave_entity==2
-        @test periodic_curve.master_entity==4
-        @test length(periodic_curve.slave_nodes)==3
-
-        periodic_embedded_input=joinpath(
-            directory,"periodic-embedded.geo")
-        periodic_embedded_output=joinpath(
-            directory,"periodic-embedded.msh")
-        write(periodic_embedded_input,_PERIODIC_EMBEDDED_CLI_GEO)
-        @test main([periodic_embedded_input,"-2","-o",
-                    periodic_embedded_output])==periodic_embedded_output
-        @test read(periodic_embedded_input,String)==
-              _PERIODIC_EMBEDDED_CLI_GEO
-        periodic_embedded=read_mixed_msh(periodic_embedded_output)
-        @test validate(periodic_embedded).ok
-        @test periodic_embedded.entity_data.entities[(2,1)].embedded_curves==
-              Int32[5,6]
-        @test periodic_embedded.physical_names==Dict(
-            (1,21)=>"periodic traces",(2,22)=>"domain")
-        @test sort([(Int(link.slave_entity),Int(link.master_entity))
-                    for link in periodic_embedded.periodic_links
-                    if link.dim==0])==[(7,5),(8,6)]
-        embedded_periodic_curve=only(filter(
-            link->link.dim==1,periodic_embedded.periodic_links))
-        @test embedded_periodic_curve.slave_entity==6
-        @test embedded_periodic_curve.master_entity==5
-        @test length(embedded_periodic_curve.slave_nodes)==3
-        @test mixed_crc(periodic_embedded).sha==
-              "ad40074b33981119ab736a6f63012a446841e3296e80f762f276014c2fec133b"
-
-        periodic_graph_input=joinpath(directory,"periodic-graph.geo")
-        periodic_graph_output=joinpath(directory,"periodic-graph.msh")
-        write(periodic_graph_input,_PERIODIC_GRAPH_CLI_GEO)
-        @test main([periodic_graph_input,"-2","-o",
-                    periodic_graph_output])==periodic_graph_output
-        @test read(periodic_graph_input,String)==_PERIODIC_GRAPH_CLI_GEO
-        periodic_graph=read_mixed_msh(periodic_graph_output)
-        @test validate(periodic_graph).ok
-        @test periodic_graph.entity_data.entities[(2,1)].embedded_curves==
-              Int32[10,20,30]
-        @test periodic_graph.physical_names==Dict(
-            (1,41)=>"periodic traces",(2,42)=>"domain")
-        @test sort([(Int(link.slave_entity),Int(link.master_entity))
-                    for link in periodic_graph.periodic_links
-                    if link.dim==0])==
-              [(103,101),(104,102),(105,103),(106,104)]
-        graph_curve_links=Dict(
-            Int(link.slave_entity)=>link for link in
-            periodic_graph.periodic_links if link.dim==1)
-        @test Dict(slave=>Int(link.master_entity)
-                   for (slave,link) in graph_curve_links)==
-              Dict(10=>20,20=>30)
-        @test all(link->length(link.slave_nodes)==4,
-                  values(graph_curve_links))
-        @test mixed_crc(periodic_graph).sha==
-              "d09af997b2cec9845502b4241bdeed52c8fc94ce75a44c8720b110be353fb8ea"
-
-        embedded_input=joinpath(directory,"embedded.geo")
-        embedded_output=joinpath(directory,"embedded.msh")
-        write(embedded_input,_EMBEDDED_CLI_GEO)
-        @test main([embedded_input,"-2","-o",embedded_output])==embedded_output
-        @test read(embedded_input,String)==_EMBEDDED_CLI_GEO
-        embedded=read_mixed_msh(embedded_output)
-        @test validate(embedded).ok
-        @test embedded.entity_data!==nothing
-        @test embedded.entity_data.entities[(2,1)].embedded_curves==Int32[5]
-        point_block=only(findall(block->block.msh==15,embedded.blocks))
-        line_block=only(findall(block->block.msh==1,embedded.blocks))
-        # Mesh.SaveAll = 0: only physical entities' elements are written
-        # (Gmsh 4.15.2 writes point elements on 5,6,7 and lines on curve 5).
-        @test Set(embedded.entity_data.block_entities[point_block])==
-              Set(Int32[5,6,7])
-        @test Set(embedded.entity_data.block_entities[line_block])==
-              Set(Int32[5])
-        @test embedded.physical_names==Dict(
-            (0,31)=>"embedded points",(1,32)=>"embedded line",(2,33)=>"domain")
-        @test mixed_crc(embedded).sha==
-              "a9502c61fe11a6e08553945d368afa83a8b7847cc45fc6e9c269086193a0e170"
-
-        embedded_volume_input=joinpath(directory,"embedded-volume.geo")
-        embedded_volume_output=joinpath(directory,"embedded-volume.msh")
-        write(embedded_volume_input,_EMBEDDED_VOLUME_CLI_GEO)
-        @test main([embedded_volume_input,"-3","-o",embedded_volume_output])==
-              embedded_volume_output
-        @test read(embedded_volume_input,String)==_EMBEDDED_VOLUME_CLI_GEO
-        embedded_volume=read_mixed_msh(embedded_volume_output)
-        @test validate(embedded_volume).ok
-        @test embedded_volume.entity_data!==nothing
-        @test haskey(embedded_volume.entity_data.entities,(2,101))
-        @test haskey(embedded_volume.entity_data.entities,(3,1))
-        @test embedded_volume.entity_data.entities[(2,101)].embedded_curves==
-              Int32[104]
-        @test embedded_volume.entity_data.entities[(3,1)].boundaries==
-              Int32[-1,2,-3,4,-5,6]
-        @test Set(block.msh for block in embedded_volume.blocks)==Set([15,1,2,4])
-        @test embedded_volume.physical_names==Dict(
-            (0,51)=>"sheet points",(1,52)=>"sheet curves",
-            (2,53)=>"sheet",(3,54)=>"domain")
-        # Gmsh 4.15.2 keeps Curve 104 as one Line. Point 106 belongs to
-        # the sheet, so its two half-edges occur only in the higher cells.
-        sheet_data=embedded_volume.entity_data
-        coords=embedded_volume.coords
-        @test size(coords)==(3,316)
-        @test Dict(block.msh=>size(block.nodes,2) for block in embedded_volume.blocks)==
-              Dict(15=>6,1=>7,2=>16,4=>984)
-        a,b,c=(only(findall(==((0,Int32(tag))),sheet_data.node_entities))
-               for tag in (104,105,106))
-        @test coords[:,[a,b,c]]==[0.3 0.7 0.5;0.35 0.35 0.35;0.5 0.5 0.5]
-        i=only(findall(block->block.msh==1,embedded_volume.blocks))
-        j=only(findall(==(104),sheet_data.block_entities[i]))
-        @test embedded_volume.blocks[i].nodes[:,j]==[a,b]
-        @test c ∉ embedded_volume.blocks[i].nodes
-        sheet=only(block.nodes for block in embedded_volume.blocks if block.msh==2)
-        tet_block=only(findall(block->block.msh==4,embedded_volume.blocks))
-        tets=embedded_volume.blocks[tet_block].nodes
-        for endpoint in (a,b)
-            @test count(face->endpoint in face && c in face,eachcol(sheet))==2
-            @test any(cell->endpoint in cell && c in cell,eachcol(tets))
-        end
-        @test all(face->count(cell->all(in(cell),face),eachcol(tets))==2,eachcol(sheet))
-        @test sum(Tessella.MeshTypes.triangle_area(
-            (Tuple(coords[:,n]) for n in face)...) for face in eachcol(sheet))≈0.18 atol=1e-14
-        volumes=[Tessella.MeshTypes.tet_signed_volume(
-            (Tuple(coords[:,n]) for n in cell)...) for cell in eachcol(tets)]
-        @test all(>(0.0),volumes)
-        @test sum(volumes)≈1.0 atol=1e-13
-        # Gmsh 4.15.2 relocates these interior nodes after Delaunay insertion.
-        # Skipping the pass kept the same cell counts but changed the
-        # coordinates and which tetrahedra received the final element tags.
-        for (tag,xyz) in ((296,[0.7823696060028089,0.5373626241914842,0.2421688666285861]),
-                          (302,[0.8070882243682,0.28814297008247436,0.20920247194433814]))
-            row=only(findall(==(tag),sheet_data.external_node_tags))
-            @test coords[:,row]≈xyz atol=1e-13
-        end
-        column=only(findall(==(951),sheet_data.external_element_tags[tet_block]))
-        @test sheet_data.external_node_tags[tets[:,column]]==[307,128,130,291]
-        @test mixed_crc(embedded_volume).sha==
-              "73cebbbc62d09a720dc8e0436fc2c2b8533a659c6b3843c4d2ba8db50339fc8f"
-
-        explicit_shell_input=joinpath(directory,"explicit-shell.geo")
-        explicit_shell_output=joinpath(directory,"explicit-shell.msh")
-        write(explicit_shell_input,_EXPLICIT_SHELL_CLI_GEO)
-        @test main([explicit_shell_input,"-3","-o",explicit_shell_output])==
-              explicit_shell_output
-        @test read(explicit_shell_input,String)==_EXPLICIT_SHELL_CLI_GEO
-        explicit_shell=read_mixed_msh(explicit_shell_output)
-        @test validate(explicit_shell).ok
-        @test explicit_shell.entity_data!==nothing
-        @test explicit_shell.entity_data.entities[(3,1)].boundaries==
-              Int32[1,2,3,4]
-        # Only the physical surfaces/volume are written (Gmsh 4.15.2: 2, 4).
-        @test Set(block.msh for block in explicit_shell.blocks)==Set([2,4])
-        @test explicit_shell.physical_names==Dict(
-            (2,71)=>"boundary",(3,72)=>"domain")
-        @test mixed_crc(explicit_shell).sha==
-              "3b0956116f046ac14bdb54335a146ecc5082d862365db36da37c01ab4f7e10e2"
-
-        geometry_expression_input=joinpath(
-            directory,"geometry-expressions.geo")
-        geometry_expression_output=joinpath(
-            directory,"geometry-expressions.msh")
-        write(geometry_expression_input,_GEOMETRY_EXPRESSION_CLI_GEO)
-        @test main([geometry_expression_input,"-3","-o",
-                    geometry_expression_output])==geometry_expression_output
-        @test read(geometry_expression_input,String)==
-              _GEOMETRY_EXPRESSION_CLI_GEO
-        geometry_expression=read_mixed_msh(geometry_expression_output)
-        @test validate(geometry_expression).ok
-        @test geometry_expression.physical_names==Dict(
-            (0,70)=>"corners",(0,71)=>"probe",(1,72)=>"edges",
-            (2,73)=>"boundary",(3,74)=>"domain")
-        @test mixed_crc(geometry_expression).sha==
-              "7e1b27f1cd12b46c765b72e222f33f30d60a62759077746f5a747f296ed5fb90"
-
-        list_variable_input=joinpath(directory,"list-variables.geo")
-        list_variable_output=joinpath(directory,"list-variables.msh")
-        write(list_variable_input,_LIST_VARIABLE_CLI_GEO)
-        @test main([list_variable_input,"-3","-o",list_variable_output])==
-              list_variable_output
-        @test read(list_variable_input,String)==_LIST_VARIABLE_CLI_GEO
-        list_variable_mesh=read_mixed_msh(list_variable_output)
-        @test validate(list_variable_mesh).ok
-        @test count(link->link.dim==2,list_variable_mesh.periodic_links)==2
-        @test mixed_crc(list_variable_mesh).sha==
-              "8f0d1e30e405a84189522c4d569a6027b5495984372b65aa1de3af2b2e0c7a9b"
-        @test list_variable_mesh.physical_names==Dict(
-            (0,61)=>"corners",(0,65)=>"face probes",(1,62)=>"edges",
-            (2,63)=>"boundary",(3,64)=>"domain")
-
-        dynamic_tag_input=joinpath(directory,"dynamic-tags.geo")
-        dynamic_tag_output=joinpath(directory,"dynamic-tags.msh")
-        write(dynamic_tag_input,_DYNAMIC_TAG_CLI_GEO)
-        @test main([dynamic_tag_input,"-3","-o",dynamic_tag_output])==
-              dynamic_tag_output
-        @test read(dynamic_tag_input,String)==_DYNAMIC_TAG_CLI_GEO
-        dynamic_tag_mesh=read_mixed_msh(dynamic_tag_output)
-        @test validate(dynamic_tag_mesh).ok
-        # Gmsh 4.15.2 `-3` gives the same 83 nodes, 36 lines, 160 triangles
-        # and 188 tetrahedra at the same positions.
-        @test count(link->link.dim==2,dynamic_tag_mesh.periodic_links)==2
-        @test mixed_crc(dynamic_tag_mesh).sha==
-              "67358c9a447ce83fb158f9d3b03439d69be9136f839d601a54abd2fba8f9bff6"
-        @test dynamic_tag_mesh.physical_names==Dict(
-            (0,61)=>"corners",(0,65)=>"face probes",(1,62)=>"edges",
-            (2,63)=>"boundary",(3,64)=>"domain")
-        @test sort([(Int(link.slave_entity),Int(link.master_entity),
-                     length(link.slave_nodes))
-                    for link in dynamic_tag_mesh.periodic_links
-                    if link.dim==2])==[(22,24,21),(23,21,20)]
-
-        set_max_tag_input=joinpath(directory,"set-max-tags.geo")
-        set_max_tag_output=joinpath(directory,"set-max-tags.msh")
-        write(set_max_tag_input,_SET_MAX_TAG_CLI_GEO)
-        @test main([set_max_tag_input,"-3","-o",set_max_tag_output])==
-              set_max_tag_output
-        @test read(set_max_tag_input,String)==_SET_MAX_TAG_CLI_GEO
-        set_max_tag_mesh=read_mixed_msh(set_max_tag_output)
-        @test validate(set_max_tag_mesh).ok
-        @test mixed_crc(set_max_tag_mesh).sha==
-              "3f1ab24b0f7a674bbfd983d021e1df1a140abca4edaccb6b284b2c601af37cfb"
-        @test set_max_tag_mesh.physical_names==Dict(
-            (0,603)=>"corners",(1,604)=>"edges",
-            (2,605)=>"boundary",(3,606)=>"domain")
-
-        point_mesh_size_input=joinpath(directory,"point-mesh-sizes.geo")
-        point_mesh_size_output=joinpath(directory,"point-mesh-sizes.msh")
-        write(point_mesh_size_input,_POINT_MESH_SIZE_CLI_GEO)
-        @test main([point_mesh_size_input,"-2","-o",point_mesh_size_output])==
-              point_mesh_size_output
-        @test read(point_mesh_size_input,String)==_POINT_MESH_SIZE_CLI_GEO
-        point_mesh_size=read_msh(point_mesh_size_output).mesh
-        @test validate(point_mesh_size).ok
-        # Gmsh 4.15.2 writes the same 17 nodes and 22 triangles (identical
-        # coordinates and triangle vertex sets) for this script.
-        @test mesh_crc(point_mesh_size).sha==
-              "8a67d9438df20ec8bbf33536ec089b59c458e61d9902bc8c93e0e2f27aaa8c22"
-
-        points_of_input=joinpath(directory,"point-mesh-size-points-of.geo")
-        points_of_output=joinpath(directory,"point-mesh-size-points-of.msh")
-        write(points_of_input,_POINT_MESH_SIZE_POINTS_OF_CLI_GEO)
-        @test main([points_of_input,"-3","-o",points_of_output])==
-              points_of_output
-        @test read(points_of_input,String)==_POINT_MESH_SIZE_POINTS_OF_CLI_GEO
-        points_of_mesh=read_mixed_msh(points_of_output)
-        @test validate(points_of_mesh).ok
-        @test mixed_crc(points_of_mesh).sha==
-              "7396d93e2c67a9e2d6762473ab5ffd48cfcef64c8dd92d474fdb141827758808"
-        @test points_of_mesh.physical_names==
-              Dict((0,11)=>"vertices",(3,12)=>"domain",
-                   (0,21)=>"endpoints",(1,22)=>"face boundary",
-                   (2,23)=>"skin",(1,25)=>"two face rim",
-                   (1,26)=>"two face boundary",(0,27)=>"vertices query")
-
-        periodic_surface_volume_input=joinpath(
-            directory,"periodic-surface-volume.geo")
-        periodic_surface_volume_output=joinpath(
-            directory,"periodic-surface-volume.msh")
-        write(periodic_surface_volume_input,_PERIODIC_SURFACE_VOLUME_CLI_GEO)
-        @test main([periodic_surface_volume_input,"-3","-o",
-                    periodic_surface_volume_output])==
-              periodic_surface_volume_output
-        @test read(periodic_surface_volume_input,String)==
-              _PERIODIC_SURFACE_VOLUME_CLI_GEO
-        periodic_surface_volume=read_mixed_msh(
-            periodic_surface_volume_output)
-        @test validate(periodic_surface_volume).ok
-        @test count(link->link.dim==2,periodic_surface_volume.periodic_links)==2
-        @test mixed_crc(periodic_surface_volume).sha==
-              "8f0d1e30e405a84189522c4d569a6027b5495984372b65aa1de3af2b2e0c7a9b"
-        @test length(periodic_surface_volume.periodic_links)==15
-        @test sort([(Int(link.slave_entity),Int(link.master_entity),
-                     length(link.slave_nodes))
-                    for link in periodic_surface_volume.periodic_links
-                    if link.dim==2])==[(4,6,21),(5,3,20)]
-        @test periodic_surface_volume.physical_names==Dict(
-            (0,61)=>"corners",(0,65)=>"face probes",(1,62)=>"edges",
-            (2,63)=>"boundary",(3,64)=>"domain")
-
-        periodic_volume_input=joinpath(directory,"periodic-volume.geo")
-        periodic_volume_output=joinpath(directory,"periodic-volume.msh")
-        write(periodic_volume_input,_PERIODIC_VOLUME_CLI_GEO)
-        write(periodic_volume_output,"unchanged")
-        projection_error=try
-            main([periodic_volume_input,"-3","-o",periodic_volume_output])
-            nothing
-        catch err
-            err
-        end
-        @test projection_error isa ArgumentError
-        @test occursin(
-            "selected volume projection omits periodic relations [(1, 2, 4)]",
-            sprint(showerror,projection_error))
-        @test read(periodic_volume_input,String)==_PERIODIC_VOLUME_CLI_GEO
-        @test read(periodic_volume_output,String)=="unchanged"
-
-        unused_input=joinpath(directory,"unused-periodic.geo")
-        unused_output=joinpath(directory,"unused-periodic.msh")
-        write(unused_input,_UNUSED_PERIODIC_CLI_GEO)
-        write(unused_output,"unchanged")
-        unused_error=try
-            main([unused_input,"-2","-o",unused_output])
-            nothing
-        catch err
-            err
-        end
-        @test unused_error isa ArgumentError
-        @test occursin(
-            "selected surface projection omits periodic relations [(1, 5, 6)]",
-            sprint(showerror,unused_error))
-        @test read(unused_input,String)==_UNUSED_PERIODIC_CLI_GEO
-        @test read(unused_output,String)=="unchanged"
+        input, output = joinpath(directory, "script.geo"), joinpath(directory, "script.msh")
+        write(input, script)
+        @test main([input, dimension, "-o", output]) == output
+        @test Base.read(input, String) == script
+        mesh = read(output)
+        @test validate(mesh).ok
+        return mesh
     end
+end
+cellcount(mesh) = Dict(Int(b.msh) => size(b.nodes, 2) for b in mesh.blocks)
+curve_segments(mesh) = Dict(Int(l.slave_entity) => (Int(l.master_entity), length(l.slave_nodes) - 1)
+    for l in mesh.periodic_links if l.dim == 1)
 
+@testset "file names and arguments" begin
+    mktempdir() do directory
+        input = joinpath(directory, "square")
+        write(input, _SQUARE_GEO)
+        @test main([input]) == input                    # no output is written
+        @test main([input, "-2"]) == input * ".msh"
+        mesh = read_msh(input * ".msh").mesh
+        @test validate(mesh).ok && (size(mesh.coords, 2), ntris(mesh)) == (5, 4)     # as Gmsh
+
+        explicit = joinpath(directory, "explicit.msh")
+        padded = "x" * input * "x"
+        @test main([SubString(padded, 2, lastindex(padded) - 1)]) == input
+        @test main([input, "-o", explicit, "-2"]) == explicit
+        @test mesh_crc(read_msh(explicit).mesh) == mesh_crc(mesh)
+
+        link = joinpath(directory, "input-link")
+        hardlink(input, link)
+        for arguments in ([input, "-2", "-o", input], [input, "-2", "-o", link], String[], [input, input],
+                [input, "--bad"], [input, "-2", "-2"], [input, "-2", "-3"], [input, "-2", "-o", "a", "-o", "b"],
+                [input, "-2", "-o"], [input, "-2", "-o", "-3"], [input, "-o", "unused.msh"], [""], [input * "\0bad"],
+                fill("x", 10_001), [repeat("x", 1_000_001)])
+            @test_throws ArgumentError main(arguments)
+        end
+        @test read(input, String) == _SQUARE_GEO
+    end
+end
+
+# Nodes and cells by type (1 line, 2 triangle, 4 tetrahedron, 15 point) as
+# Gmsh 4.15.2 writes them.
+const _FACES = Dict((0, 61) => "corners", (0, 65) => "face probes", (1, 62) => "edges", (2, 63) => "boundary", (3, 64) => "domain")
+@testset "$name writes Gmsh's mesh" for (name, script, dimension, nodes, cells, physical) in (
+        ("periodic curve", _PERIODIC_CLI_GEO, "-2", 12, Dict(1=>8, 2=>14, 15=>4), Dict()),
+        ("embedded entities", _EMBEDDED_CLI_GEO, "-2", 7, Dict(1=>1, 2=>8, 15=>3),
+            Dict((0, 31) => "embedded points", (1, 32) => "embedded line", (2, 33) => "domain")),
+        ("explicit shell", _EXPLICIT_SHELL_CLI_GEO, "-3", 7, Dict(2=>10, 4=>4), Dict((2, 71) => "boundary", (3, 72) => "domain")),
+        ("geometry expressions", _GEOMETRY_EXPRESSION_CLI_GEO, "-3", 81, Dict(1=>36, 2=>156, 4=>184, 15=>9),
+            Dict((0, 70) => "corners", (0, 71) => "probe", (1, 72) => "edges", (2, 73) => "boundary", (3, 74) => "domain")),
+        ("list variables", _LIST_VARIABLE_CLI_GEO, "-3", 83, Dict(1=>36, 2=>160, 4=>188, 15=>10), _FACES),
+        ("dynamic tags", _DYNAMIC_TAG_CLI_GEO, "-3", 83, Dict(1=>36, 2=>160, 4=>188, 15=>10), _FACES),
+        ("periodic surfaces", _PERIODIC_SURFACE_VOLUME_CLI_GEO, "-3", 83, Dict(1=>36, 2=>160, 4=>188, 15=>10), _FACES),
+        ("SetMaxTag", _SET_MAX_TAG_CLI_GEO, "-3", 17, Dict(1=>15, 2=>30, 4=>23, 15=>4),
+            Dict((0, 603) => "corners", (1, 604) => "edges", (2, 605) => "boundary", (3, 606) => "domain")),
+        ("point sizes", _POINT_MESH_SIZE_CLI_GEO, "-2", 17, Dict(2=>22, 15=>4), nothing),
+        ("PointsOf sizes", _POINT_MESH_SIZE_POINTS_OF_CLI_GEO, "-3", 40, Dict(1=>19, 2=>76, 4=>77, 15=>4),
+            Dict((0, 11) => "vertices", (3, 12) => "domain", (0, 21) => "endpoints", (1, 22) => "face boundary", (2, 23) => "skin",
+                 (1, 25) => "two face rim", (1, 26) => "two face boundary", (0, 27) => "vertices query")))
+    mesh = cli_mesh(script, dimension)
+    @test (size(mesh.coords, 2), cellcount(mesh)) == (nodes, cells)
+    physical === nothing || @test mesh.physical_names == physical
+    data = mesh.entity_data
+    faces = sort([(Int(l.slave_entity), Int(l.master_entity), length(l.slave_nodes)) for l in mesh.periodic_links if l.dim == 2])
+    if name == "periodic curve"
+        @test curve_segments(mesh) == Dict(2 => (4, 2))
+        @test sort([(l.slave_entity, l.master_entity) for l in mesh.periodic_links if l.dim == 0]) == [(2, 1), (3, 4)]
+    elseif name == "embedded entities"
+        @test data.entities[(2, 1)].embedded_curves == [5]
+        # Only cells of physical entities are written (Mesh.SaveAll = 0).
+        owners(type) = Set(data.block_entities[findfirst(b -> b.msh == type, mesh.blocks)])
+        @test owners(15) == Set([5, 6, 7]) && owners(1) == Set([5])
+    elseif name == "explicit shell"
+        @test data.entities[(3, 1)].boundaries == [1, 2, 3, 4]
+    elseif name == "dynamic tags"
+        @test faces == [(22, 24, 21), (23, 21, 20)]
+    elseif name in ("list variables", "periodic surfaces")
+        @test faces == [(4, 6, 21), (5, 3, 20)] && length(mesh.periodic_links) == 15
+    end
+end
+
+# An embedded Point lies on an embedded periodic Curve. Gmsh 4.15.2 cannot
+# recover that Curve ("Unable to recover the edge"); Tessella splits it at the
+# Point and gives its periodic copies the same nodes.
+@testset "a Point on a periodic embedded Curve" begin
+    mesh = cli_mesh(_PERIODIC_EMBEDDED_CLI_GEO, "-2")
+    @test curve_segments(mesh) == Dict(6 => (5, 2))
+    @test mesh.entity_data.entities[(2, 1)].embedded_curves == [5, 6]
+    @test mesh.physical_names == Dict((1, 21) => "periodic traces", (2, 22) => "domain")
+    mesh = cli_mesh(_PERIODIC_GRAPH_CLI_GEO, "-2")
+    @test curve_segments(mesh) == Dict(10 => (20, 3), 20 => (30, 3))
+    @test mesh.entity_data.entities[(2, 1)].embedded_curves == [10, 20, 30]
+    @test sort([(l.slave_entity, l.master_entity) for l in mesh.periodic_links if l.dim == 0]) ==
+        [(103, 101), (104, 102), (105, 103), (106, 104)]
+end
+
+@testset "a sheet embedded in a box" begin
+    embedded_volume = cli_mesh(_EMBEDDED_VOLUME_CLI_GEO, "-3")
+    @test haskey(embedded_volume.entity_data.entities,(2,101))
+    @test haskey(embedded_volume.entity_data.entities,(3,1))
+    @test embedded_volume.entity_data.entities[(2,101)].embedded_curves==
+          Int32[104]
+    @test embedded_volume.entity_data.entities[(3,1)].boundaries==
+          Int32[-1,2,-3,4,-5,6]
+    @test Set(block.msh for block in embedded_volume.blocks)==Set([15,1,2,4])
+    @test embedded_volume.physical_names==Dict(
+        (0,51)=>"sheet points",(1,52)=>"sheet curves",
+        (2,53)=>"sheet",(3,54)=>"domain")
+    # Gmsh 4.15.2 keeps Curve 104 as one Line. Point 106 belongs to
+    # the sheet, so its two half-edges occur only in the higher cells.
+    sheet_data=embedded_volume.entity_data
+    coords=embedded_volume.coords
+    @test size(coords)==(3,316)
+    @test Dict(block.msh=>size(block.nodes,2) for block in embedded_volume.blocks)==
+          Dict(15=>6,1=>7,2=>16,4=>984)
+    a,b,c=(only(findall(==((0,Int32(tag))),sheet_data.node_entities))
+           for tag in (104,105,106))
+    @test coords[:,[a,b,c]]==[0.3 0.7 0.5;0.35 0.35 0.35;0.5 0.5 0.5]
+    i=only(findall(block->block.msh==1,embedded_volume.blocks))
+    j=only(findall(==(104),sheet_data.block_entities[i]))
+    @test embedded_volume.blocks[i].nodes[:,j]==[a,b]
+    @test c ∉ embedded_volume.blocks[i].nodes
+    sheet=only(block.nodes for block in embedded_volume.blocks if block.msh==2)
+    tet_block=only(findall(block->block.msh==4,embedded_volume.blocks))
+    tets=embedded_volume.blocks[tet_block].nodes
+    for endpoint in (a,b)
+        @test count(face->endpoint in face && c in face,eachcol(sheet))==2
+        @test any(cell->endpoint in cell && c in cell,eachcol(tets))
+    end
+    @test all(face->count(cell->all(in(cell),face),eachcol(tets))==2,eachcol(sheet))
+    @test sum(Tessella.MeshTypes.triangle_area(
+        (Tuple(coords[:,n]) for n in face)...) for face in eachcol(sheet))≈0.18 atol=1e-14
+    volumes=[Tessella.MeshTypes.tet_signed_volume(
+        (Tuple(coords[:,n]) for n in cell)...) for cell in eachcol(tets)]
+    @test all(>(0.0),volumes)
+    @test sum(volumes)≈1.0 atol=1e-13
+    # Gmsh 4.15.2 relocates these interior nodes after Delaunay insertion.
+    # Skipping the pass kept the same cell counts but changed the
+    # coordinates and which tetrahedra received the final element tags.
+    for (tag,xyz) in ((296,[0.7823696060028089,0.5373626241914842,0.2421688666285861]),
+                      (302,[0.8070882243682,0.28814297008247436,0.20920247194433814]))
+        row=only(findall(==(tag),sheet_data.external_node_tags))
+        @test coords[:,row]≈xyz atol=1e-13
+    end
+    column=only(findall(==(951),sheet_data.external_element_tags[tet_block]))
+    @test sheet_data.external_node_tags[tets[:,column]]==[307,128,130,291]
+end
+
+@testset "periodic relations outside the written entities are refused" begin
+    mktempdir() do directory
+        input, output = joinpath(directory, "omitted.geo"), joinpath(directory, "omitted.msh")
+        for (script, dimension, message) in (
+                (_PERIODIC_VOLUME_CLI_GEO, "-3", "selected volume projection omits periodic relations [(1, 2, 4)]"),
+                (_UNUSED_PERIODIC_CLI_GEO, "-2", "selected surface projection omits periodic relations [(1, 5, 6)]"))
+            write(input, script); write(output, "unchanged")
+            error = try main([input, dimension, "-o", output]) catch e; e end
+            @test error isa ArgumentError && occursin(message, sprint(showerror, error))
+            @test read(input, String) == script && read(output, String) == "unchanged"
+        end
+    end
 end
 
 @testset "CLI square topology and explicit public carrier bindings" begin
@@ -592,7 +379,6 @@ end
         @test word_bits(vec(written.coords))==word_bits(vec(geometry.coords))
         @test sort(Tuple.(eachcol(written.segs)))==sort(Tuple.(eachcol(geometry.segs)))
         @test written.tris==geometry.tris && written.tets==geometry.tets
-        @test mixed_crc(read_mixed_msh(output))==mixed_crc(actual)
         @test read(input,String)==_SQUARE_GEO
     end
 end

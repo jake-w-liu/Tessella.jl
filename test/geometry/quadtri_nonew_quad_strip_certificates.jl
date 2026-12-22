@@ -53,7 +53,8 @@ function fixture(name;plane=:XY,shape=:unit,winding=1,height=1.,laterals=false,
     grading=progression==1. ? "" : " Using Progression $progression"
     text=replace(f.source,"Transfinite Curve{$(join(f.curve_tags,','))}=3;"=>
         "Transfinite Curve{$(join(long_tags,','))}=3$grading;Transfinite Curve{$(join(short_tags,','))}=2;")
-    return merge(f,(;source=text,progression=Float64(progression),long_pair))
+    levels=layers===:nonbinary ? [0.,.2,.2+(1.0-.2)/2,1.] : f.levels     # as the generator adds them
+    return merge(f,(;source=text,levels,progression=Float64(progression),long_pair))
 end
 
 function source_complex(source,f)

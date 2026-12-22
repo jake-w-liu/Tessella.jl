@@ -90,6 +90,8 @@ jobs:
           using Pkg
           Pkg.test()
 
+  # The whole suite with normal compilation and coverage counters. Coverage
+  # turns package images off, so this job compiles everything itself.
   coverage:
     runs-on: ubuntu-latest
     steps:
@@ -102,19 +104,17 @@ jobs:
           delete-old-caches: 'false'
       - name: Instantiate dependencies
         run: julia --project=. --startup-file=no -e 'using Pkg; Pkg.instantiate(;allow_autoprecomp=false)'
-      - name: Run compiled native kernel coverage
-        run: julia --project=. --startup-file=no --compiled-modules=no --check-bounds=yes --code-coverage=user -O2 test/coverage/runtests.jl
-      - name: Verify executed function coverage
-        run: python test/coverage/verify.py
+      - name: Run the suite with coverage counters
+        run: julia --project=. --startup-file=no --check-bounds=yes --code-coverage=user test/runtests.jl
       - uses: julia-actions/julia-processcoverage@v1
         with:
           directories: src
       - uses: actions/upload-artifact@v7
         with:
-          name: coverage-native-kernels-julia-1.13
+          name: coverage-julia-1.13
           path: lcov.info
           if-no-files-found: error
-      - name: Record compiled kernel coverage
+      - name: Check the line coverage
         shell: python
         run: |
           import os
@@ -122,53 +122,12 @@ jobs:
           lines = Path("lcov.info").read_text().splitlines()
           found = sum(int(line[3:]) for line in lines if line.startswith("LF:"))
           hit = sum(int(line[3:]) for line in lines if line.startswith("LH:"))
-          if found == 0 or hit == 0:
-              raise RuntimeError("Coverage contains no executed source lines")
+          text = f"The suite runs {hit} of {found} source lines ({100 * hit / max(found, 1):.2f}%)."
+          print(text)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              summary.write(f"Compiled native kernel suite: {hit}/{found} source lines ({100 * hit / found:.2f}%). Full LCOV report is attached. Functional tests on three operating systems and two Julia versions run separately without coverage instrumentation.\n")
-
-  # Keep each interpreted run within the hosted runner time limit.
-  # The verification job checks the combined coverage of all parts.
-  coverage-api:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [1, 2, 3, 4, 5]
-    env:
-      TESSELLA_TEST_SHARD: ${{ matrix.part }}/5
-    steps:
-      - uses: actions/checkout@v7
-      - uses: julia-actions/setup-julia@v3
-        with:
-          version: '1.14.0-beta2'
-      - uses: julia-actions/cache@v3
-        with:
-          delete-old-caches: 'false'
-      - name: Instantiate dependencies
-        run: julia --project=. --startup-file=no -e 'using Pkg; Pkg.instantiate(;allow_autoprecomp=false)'
-      - name: Run interpreted session API coverage
-        run: julia --project=. --startup-file=no --compiled-modules=no --check-bounds=yes --compile=min -O0 --code-coverage=user test/coverage/api.jl
-      - uses: julia-actions/julia-processcoverage@v1
-        with:
-          directories: src
-      - uses: actions/upload-artifact@v7
-        with:
-          name: coverage-session-api-julia-1.14-part-${{ matrix.part }}
-          path: lcov.info
-          if-no-files-found: error
-
-  coverage-api-verify:
-    needs: coverage-api
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: coverage-session-api-julia-1.14-part-*
-          path: api-coverage
-      - name: Verify executed API function coverage
-        run: python test/coverage/verify.py api-lcov api-coverage/*/lcov.info
+              summary.write(text + "\n")
+          if hit < 0.85 * found or found < 150_000:
+              raise SystemExit("Coverage fell below 85% of the source lines")
 
   docs:
     runs-on: ubuntu-latest

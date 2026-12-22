@@ -15,7 +15,7 @@ julia --project=. --startup-file=no --check-bounds=yes -e 'using Pkg; Pkg.test()
 ```
 
 The [test guide](https://github.com/jake-w-liu/Tessella.jl/blob/main/test/README.md)
-describes the default suite, optimized compiler checks and extended tests.
+describes the runner, how to select files, and the checks outside the default suite.
 Use the test relevant to a change before running the full suite. Changes to
 numerical code should also run with normal optimization, since compiler mode
 can affect floating-point behavior and allocation measurements.

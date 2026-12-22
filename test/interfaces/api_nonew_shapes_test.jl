@@ -37,31 +37,33 @@ cellcount(dim, tag=-1) = Dict(Int(t) => length(ids) for (t, ids) in zip(A.mesh.g
 # Each order-two node with the corner nodes of its edge, quadrangle or cell.
 function supports(volume)
     result = Dict{UInt64,Tuple}()
-    add(node, primary) = (@test get!(result, node, corners(primary)) == corners(primary))
+    shared = true       # neighbouring cells agree on each node's corners
+    add(node, primary) = (shared &= get!(result, node, corners(primary)) == corners(primary))
     for (msh, _, nodes) in zip(A.mesh.get_elements(3, volume)...)
         foreach(e -> add(e[3], e[1:2]), eachcol(reshape(A.mesh.get_element_edge_nodes(msh, volume, false), 3, :)))
         msh in (12, 13, 14) && foreach(q -> add(q[9], q[1:4]),
             eachcol(reshape(A.mesh.get_element_face_nodes(msh, 4, volume, false), 9, :)))
         msh == 12 && foreach(c -> add(c[27], c[1:8]), eachcol(reshape(nodes, 27, :)))
     end
+    @test shared
     return result
 end
 
 # `owner(corner nodes)` names the entity that must own each order-two node.
 function check_quadratic(volume, owner)
     nodes = supports(volume)
-    for (node, primary) in nodes
-        p, uv, dim, tag = A.mesh.get_node(node)
-        @test (dim, tag) == owner(primary)
-        @test maximum(abs.(p .- sum(place, primary) ./ length(primary))) <= 2e-11
-        @test length(uv) == (dim == 3 ? 0 : dim)
-        dim == 3 || @test maximum(abs.(A.model.get_value(dim, tag, uv) .- p)) <= 2e-11
+    near(p, q) = maximum(abs.(p .- q); init=0.0) <= 2e-11
+    @test [n => A.mesh.get_node(n)[3:4] for (n, primary) in nodes if A.mesh.get_node(n)[3:4] != owner(primary)] == []
+    @test all(near(place(n), sum(place, primary) ./ length(primary)) for (n, primary) in nodes)
+    @test all(nodes) do (n, _)
+        p, uv, dim, tag = A.mesh.get_node(n)
+        dim == 3 ? isempty(uv) : length(uv) == dim && near(A.model.get_value(dim, tag, uv), p)
     end
     for (dim, tag) in A.model.get_entities(), boundary in (false, true)
         dim in (1, 2) || continue
         tags, xyz, uv = A.mesh.get_nodes(dim, tag, boundary, true)
         @test allunique(tags) && length(uv) == dim * length(tags)
-        @test maximum(abs.(A.model.get_value(dim, tag, uv) .- xyz); init=0.0) <= 2e-11
+        @test near(A.model.get_value(dim, tag, uv), xyz)
     end
     for msh in A.mesh.get_element_types(3, volume)
         q, _ = A.mesh.get_integration_points(msh, "Gauss3")

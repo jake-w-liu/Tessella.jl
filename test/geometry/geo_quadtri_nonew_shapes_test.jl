@@ -35,8 +35,8 @@ const FRAMES = (
     (plane=:YZ, height=-1.5, layers=:three, winding=-1),
     (plane=:ZX, height=.75, layers=:graded, shape=:skew, pins=(3, 4, 1, 2)),
     (plane=:YZ, height=-.75, layers=:nonbinary, winding=-1, pins=:opposite))
-frame(shape, k) = k < 4 ? FRAMES[k] : merge(FRAMES[4], shape.graded, shape.cert === TwoTri ?
-    (shape=:trapezoid,) : (shape=:rounded, curve_reverse=5, tags=:sparse))
+frame(shape, k) = k < 4 ? FRAMES[k] : merge(FRAMES[4], shape.cert === TwoTri ?
+    (shape=:trapezoid,) : (shape=:rounded, curve_reverse=5, tags=:sparse), shape.graded)
 surface(f) = hasproperty(f, :surface) ? f.surface : 1
 signature(mesh) = Quad.typed_signature(mesh)
 function cellcount(mesh)

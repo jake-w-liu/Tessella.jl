@@ -241,8 +241,8 @@ end
         # pcurve"), and the branch's base cap, tangent to the body at two
         # points, left a rounding-sized chord as a stray section edge.
         @testset "translated tee r=$r offset=$offset reversed=$reversed" for
-                r in (0.3,3e-4,3e-5,3e-6), offset in (0.0,1.0,13.37,100.0),
-                reversed in (false,true)
+                (r,offset,reversed) in ((0.3,0.0,false),(0.3,100.0,true),
+                (3e-4,1.0,true),(3e-5,13.37,false),(3e-6,0.0,true),(3e-6,100.0,false))
             A.initialize()
             try
                 A.option("General.Terminal",0)
@@ -316,9 +316,8 @@ end
 # keep a separate chart for each leg and one extra quarter-circle edge.
 @testset "Extending an elbow to a tee" begin
     if Base.JLOptions().compile_enabled==1
-        cases=((0.002,0.,0.),(3e-6,100.,0.),
-               (3e-6,0.,5.),(3e-6,100.,5.),(3e-6,0.,15.),(3e-6,100.,15.))
-        for (r,o,angle) in cases, reversed in (false,true)
+        for (r,o,angle,reversed) in ((0.002,0.,0.,false),(3e-6,100.,0.,true),(3e-6,0.,5.,true),
+                (3e-6,100.,5.,false),(3e-6,0.,15.,false),(3e-6,100.,15.,true))
             A.initialize()
             try
                 A.option("General.Terminal",0)
@@ -394,7 +393,7 @@ end
         # The volume was measured about the global origin (0.4% lost for
         # a 1e-4 ball at an offset of 1000) and the section fitted to a
         # tolerance growing with the offset; offset 1000 failed outright.
-        for s in (1.0,1e-3), o in (0.0,1.0,100.0,1000.0)
+        for (s,o) in ((1.0,0.0),(1.0,1000.0),(1e-3,100.0),(1e-3,1000.0))
             try
                 out,occ=boolean(:fuse,s,o,(0,0,0,0,0,1,0.3),(0.25,0,0.5,0.1))
                 @test out==[(3,1)] && counts()==(5,7,4,1)

@@ -20,13 +20,15 @@ end
 @testset "sections that are exact conics" begin
     ball = (occ=:sphere, center=(0.0, 0.0, 0.0), radius=1.0, axis=Z, X=X, Y=Y)
     section = only(M._brep_sec_plane_sphere(plane((0.4, 0.0, 0.0), X, Y, Z), ball, true, "test"))
-    @test section.closed && section.curve.kind === :circle && section.curve.r ≈ sqrt(0.84) rtol=1e-14
+    @test section.closed && section.curve.kind === :circle
+    @test section.curve.r ≈ sqrt(0.84) rtol=1e-14
     @test all(p -> haskey(p, :circ2d), pieces(section.pcA)) && haskey(only(pieces(section.pcB)), :per2d)
     @test gap(ball, section.pcB, section.curve) < 2e-9
 
     other = merge(ball, (center=(1.2, 0.0, 0.0),))
     section = only(M._brep_sec_sphere_sphere(ball, other, "test"))
-    @test section.curve.kind === :circle && section.curve.r ≈ 0.8 rtol=1e-14
+    @test section.curve.kind === :circle
+    @test section.curve.r ≈ 0.8 rtol=1e-14
     @test collect(section.curve.c) ≈ [0.6, 0, 0] atol=1e-14
     @test gap(other, section.pcB, section.curve) < 2e-9
 

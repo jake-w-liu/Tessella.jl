@@ -9,7 +9,20 @@ using Test
 const ROOT = @__DIR__
 
 # Files that take long enough to matter are started first.
-const SLOW_FIRST = String[]
+const SLOW_FIRST = [
+    "functional/adapt_mesh_test.jl",
+    "fields/sizefield_test.jl",
+    "interfaces/api_nonew_b4_free_strip_boundary_test.jl",
+    "interfaces/cli_onelab_listener_test.jl",
+    "interfaces/cli_onelab_remote_test.jl",
+    "meshing/mesh3d_test.jl",
+    "geometry/model_occ_curved_standalone_test.jl",
+    "geometry/geo_quadtri_nonew_shapes_test.jl",
+    "geometry/model_metric_algorithm7_functional_test.jl",
+    "geometry/brep_assembly_functional_test.jl",
+    "interfaces/api_occ_boolean_crossed_cylinders_test.jl",
+    "interfaces/api_mixed_cache_test.jl",
+]
 
 # ---------------------------------------------------------------- one worker
 function run_file(path, log)
@@ -70,10 +83,10 @@ function discover(filters)
     return sort!(files; by=f -> (something(findfirst(==(f), SLOW_FIRST), typemax(Int)), f))
 end
 
-# A worker needs one core and about 2.5 GB.
+# A worker needs one core and about 2.5 GB (measured peaks: 1.6 to 2.4 GB).
 function worker_count(nfiles)
     n = tryparse(Int, get(ENV, "TESSELLA_TEST_WORKERS", ""))
-    n === nothing && (n = min(Sys.CPU_THREADS, Int(Sys.total_memory() ÷ (7 * 2^29)), 8))
+    n === nothing && (n = min(Sys.CPU_THREADS, Int(Sys.total_memory() ÷ (5 * 2^29)), 8))
     return clamp(n, 1, nfiles)
 end
 

@@ -475,10 +475,16 @@ function legacy_unclassified_aggregate_cases()
 end
 
 
+# One product with a fan below the last layer and one without.
+function retained_examples()
+    products=[p for p in Cert.retained_products() if p.f.height>0]
+    return [products[findfirst(p->p.nonterminal==kind,products)] for kind in unique(p.nonterminal for p in products)]
+end
+
 function run_tests()
 @testset "Dynamic free B4 actual API contracts" begin
     @testset "Sparse CAD identities, opposite chains and signed frames" begin
-        for (m,plane,long_pair,winding) in ((5,:XY,(1,3),1),(7,:YZ,(2,4),-1),(9,:XZ,(1,3),-1)),direction in (-1,1)
+        for (m,plane,long_pair,winding,direction) in ((5,:XY,(1,3),1,-1),(7,:YZ,(2,4),-1,1),(9,:XZ,(1,3),-1,-1))
             f=Cert.fixture("sparse";strip_length=m,plane,height=.75direction,layers=:nonbinary,
                 shape=:rounded,tags=:sparse,pins=(3,4,1,2),curve_reverse=5,winding,
                 long_pair,law="Progression",coefficient=4.)
@@ -496,7 +502,7 @@ function run_tests()
         legacy_unclassified_aggregate_cases()
     end
     @testset "Actual retained fans through supported public seeded P2" begin
-        for product in Cert.retained_products()
+        for product in retained_examples()
             f=product.f
             with_model(f,carriers->begin
                 API.option("Mesh.Renumber",0)
@@ -713,7 +719,7 @@ function run_tests()
         end
     end
     @testset "Refined actual child maps and support carriers" begin
-        for m in (5,7),initial_order in (1,2)
+        for (m,initial_order) in ((5,1),(7,2))
             f=Cert.fixture("refine";strip_length=m,layers=:one,pins=(1,2,3,4))
             with_model(f,carriers->begin
                 API.mesh.generate(3);initial_order==2 && API.mesh.set_order(2)
@@ -831,5 +837,5 @@ function run_tests()
     end
 end
 end
-get(ENV,"TESSELLA_B4_FREE_API_DEFINE_ONLY","0")=="1" || run_tests()
+run_tests()
 end

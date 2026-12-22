@@ -33,7 +33,8 @@ move!(f, model) = (map!(f, values(model.points)); model)
         model = run_geo("Point(1)={0,0,0};Point(2)={1,0,0};Line(1)={1,2};Transfinite Curve{1}=$count Using $law $coefficient;")
         spec = model.meshing.transfinite_curves[1]
         parameters(spec) = M._model_curve_transfinite_native_params(model, 1, 0., 1., spec, "density")
-        @test increasing(parameters(spec)) && parameters(spec)[2:end-1] ≈ samples atol=atol
+        @test increasing(parameters(spec))
+        @test parameters(spec)[2:end-1] ≈ samples atol=atol
         @test parameters(merge(spec, (num_nodes=2,))) == [0., 1.]
     end
     model = run_geo("Point(1)={0,0,0};Point(2)={1,0,0};Line(1)={1,2};Transfinite Curve{1}=3;")

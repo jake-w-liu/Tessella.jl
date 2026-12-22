@@ -1,129 +1,63 @@
 # Testing
 
-CI tests Julia 1.12 and 1.13 on Linux, Windows, and macOS. The default suite checks small real fixtures
-with analytic values, topology, ownership, and error-path checks. It needs no
-external mesher or solver.
-
-Keep tests small and deterministic. Each test should cover public behavior,
-a numerical invariant, or a specific bug. Reuse fixtures and remove duplicate
-cases. Keep benchmarks separate from package tests.
-
-Run ordinary package tests from the repository root:
-
-```powershell
-julia +1.12 --project=. --startup-file=no --check-bounds=yes -e 'using Pkg; Pkg.test()'
-julia +1.13 --project=. --startup-file=no --check-bounds=yes -e 'using Pkg; Pkg.test()'
+```sh
+julia --project=. -e 'using Pkg; Pkg.test()'                         # everything
+julia --project=. --check-bounds=yes test/runtests.jl                # the same
+julia --project=. --check-bounds=yes test/runtests.jl api_occ cli_   # paths containing either text
 ```
 
-The runner selects minimal compilation before loading Tessella. The most
-expensive Delaunay, CAD and volume checks share one child process with
-normal compilation and bounds checks. Child failures propagate to the
-suite. Coverage runs keep every test in the instrumented process.
-The following command runs the same checks directly.
+`runtests.jl` finds every `*_test.jl` below `test/`, except in `integration/`,
+and runs them on a pool of worker processes. There is no list to maintain.
+Each file runs in its own module with `Test`, `LinearAlgebra` and `Tessella`
+loaded, and a file that runs no assertion fails. The report ends with the
+slowest files and the totals.
 
-```powershell
-julia --project=. --startup-file=no --check-bounds=yes --compile=min -O0 test/runtests.jl
-```
+| Setting | Effect |
+|---|---|
+| `TESSELLA_TEST_WORKERS` | number of workers; by default limited by cores and memory |
+| `TESSELLA_TEST_TIMINGS` | file that receives the counts and seconds of every test file |
+| `TESSELLA_TEST_FILES` | file that lists the test files to run, one per line |
 
-For the full suite with normal optimized compilation, explicitly opt in:
+Leave the precompile workload on when you run many files. The workers take
+most of their code from the package image. Without it (`precompile_workload =
+false`), each worker spends minutes compiling. Turn it off only while you edit
+`src/` and rerun one file.
 
-```powershell
-julia --project=. --startup-file=no -O2 -e 'ENV["TESSELLA_TEST_COMPILER"]="optimized"; using Pkg; Pkg.test(; julia_args=["--startup-file=no", "--check-bounds=yes", "-O2"])'
-```
+## Writing a test
 
-CI collects coverage in a separate Julia 1.13 Linux job with normal compilation.
-The compiled suite exercises predicates, topology, coordinate queries, quality,
-transforms, 1-D/2-D/3-D meshing, refinement, periodicity, structured meshes, NURBS,
-healing, elastic FEM, fields and MSH/STL I/O. It also checks warmed kernel allocations.
-The report includes executed function-body counters, LCOV data, and total and
-covered source-line counts for this suite. Session API tests run separately.
-On Julia 1.12 and 1.13, minimal compilation does not reliably emit function
-coverage counters.
+- Test public behaviour, a numerical invariant or one specific bug. Say in a
+  comment what Gmsh does if the expected value comes from it.
+- Check counts, volumes, coordinates, owners and messages. Do not pin a digest
+  of a mesh: it fails on every harmless change and says nothing about the cause.
+- Add a case to an existing table before you add a file.
+- Aggregate over nodes and cells with `all(...)`. One assertion per node hides
+  the ones that matter.
+- Values that passed through `sin`, `exp` or `pow` are Gmsh's to the last bit
+  only on 64-bit Windows. Use a tolerance elsewhere.
 
-A separate coverage job runs the session API suite on Julia 1.14 beta, which
-supports interpreted function-body counters. Stable Julia versions remain in
-the correctness matrix. Its LCOV artifact and the compiled kernel report have
-separate line denominators because Julia instruments the two compiler modes
-differently.
+## Tests outside the pool
+
+`integration/` needs optional packages or a Gmsh installation:
 
 ```sh
-julia +1.14.0-beta2 --project=. --startup-file=no --compiled-modules=no --check-bounds=yes --compile=min -O0 --code-coverage=user test/coverage/api.jl
-python3 test/coverage/verify.py api
+julia -e 'using Pkg; Pkg.activate(temp=true); Pkg.develop(path=pwd()); Pkg.add("HDF5"); include("test/integration/hdf5_test.jl")'
+julia --project=. --check-bounds=yes test/integration/gmsh_io_test.jl     # Gmsh 4.15.2 on PATH, with its Python module
 ```
 
-Run the same coverage suite locally:
+Replace `HDF5` with `Gridap` for the finite element checks. CI also runs the
+elastic kernel, the platform math and the public contract with `-O2`, because
+their allocation and rounding checks depend on optimized code:
 
 ```sh
-julia --project=. --startup-file=no --compiled-modules=no --check-bounds=yes --code-coverage=user -O2 test/coverage/runtests.jl
-python3 test/coverage/verify.py
+julia --project=. --check-bounds=yes -O2 -e 'foreach(include, ARGS)' \
+    test/meshing/highorder_elastic_kernel_test.jl test/core/gmsh_libm_test.jl \
+    test/core/gmsh_windows_power_test.jl test/core/public_contract_test.jl
 ```
 
-Kernel allocation checks require normal compilation. Run them separately with:
+`TESSELLA_LIVE_GMSH=true` makes `core/elements_test.jl` compare the element tables
+with an installed Gmsh. `interfaces/api_onelab_client_test.jl` compares with a live ONELAB server when
+`TESSELLA_LIVE_ONELAB=true`. `TESSELLA_GMSH` and `TESSELLA_ONELAB_PY` name the
+executable and the SDK's `onelab.py`.
 
-```sh
-julia --project=. --startup-file=no --check-bounds=yes -O2 test/core/allocation_audit_test.jl
-```
-
-CI runs elastic FEM and platform math regressions with normal optimization on
-every tested platform and Julia version. The default suite retains the public Poisson-control
-and boundary-preservation checks. Run the numerical kernel cases separately with:
-
-```sh
-julia --project=. --startup-file=no --check-bounds=yes -O2 test/meshing/highorder_elastic_kernel_test.jl
-```
-
-Public docstrings and method ambiguities are checked once with normal compilation:
-
-```sh
-julia --project=. --startup-file=no --check-bounds=yes -O2 test/core/public_contract_test.jl
-```
-
-CI also tests the optional Gridap and HDF5 extensions separately on
-Julia 1.12 and 1.13. Run either extension from the repository root in a
-temporary environment. Replace `HDF5` with `Gridap` for the FEM checks.
-
-```sh
-julia --startup-file=no -e 'using Pkg; Pkg.activate(temp=true); Pkg.develop(path=pwd()); Pkg.add("HDF5"); include("test/integration/hdf5_test.jl")'
-```
-
-The HDF5 tests cover MED and CGNS node ordering, cell and node groups,
-session and CLI conversion, malformed records and failed writes. The
-Gridap tests cover boundary membership, physical material ordering,
-curved geometry and periodic constraints.
-
-The extended suite runs larger geometry and meshing regressions in Julia.
-
-```powershell
-julia --project=. --startup-file=no --check-bounds=yes test/extended/runtests.jl
-```
-
-The standalone suite isolates files that define their own helpers and resets
-the API session after each file. Use four threads to exercise the parallel
-generation checks. Optional arguments select test paths by prefix.
-
-```sh
-julia --project=. --startup-file=no --threads=4 --check-bounds=yes test/extended/standalone.jl
-julia --project=. --startup-file=no --threads=4 --check-bounds=yes test/extended/standalone.jl interfaces/api_occ_ geometry/brep_
-```
-
-For the optional independent file and element comparisons, install Gmsh
-4.15.2 on `PATH` and its matching Python bindings. Set `TESSELLA_LIVE_GMSH`
-to `true` for the extended suite or run only the comparison files below.
-The default and extended suites otherwise require neither tool.
-
-```sh
-julia --project=. --startup-file=no --check-bounds=yes -e 'ENV["TESSELLA_LIVE_GMSH"]="true"; foreach(include, ARGS)' test/core/elements_test.jl test/integration/gmsh_io_test.jl
-```
-
-The ONELAB client checks use a local socket fixture. To compare them with a
-live server, set `TESSELLA_LIVE_ONELAB=true` and run
-`test/interfaces/api_onelab_client_test.jl`. Use `TESSELLA_GMSH` and
-`TESSELLA_ONELAB_PY` for the executable and the SDK's `onelab.py` when
-they are outside the default search paths.
-
-The extended suite can take hours. Run the individual relevant file when
-checking a changed feature; documentation-only changes need a documentation
-build.
-
-See the [contribution guide](../docs/src/contributing.md) for documentation builds
-and change-verification guidance.
+CI runs the suite on Linux, Windows and macOS with Julia 1.12 and 1.13, once
+more with coverage counters, and fails if fewer than 85% of the source lines run.
