@@ -8,21 +8,11 @@ using Test
 
 const ROOT = @__DIR__
 
-# Files that take long enough to matter are started first.
-const SLOW_FIRST = [
-    "functional/adapt_mesh_test.jl",
-    "fields/sizefield_test.jl",
-    "interfaces/api_nonew_b4_free_strip_boundary_test.jl",
-    "interfaces/cli_onelab_listener_test.jl",
-    "interfaces/cli_onelab_remote_test.jl",
-    "meshing/mesh3d_test.jl",
-    "geometry/model_occ_curved_standalone_test.jl",
-    "geometry/geo_quadtri_nonew_shapes_test.jl",
-    "geometry/model_metric_algorithm7_functional_test.jl",
-    "geometry/brep_assembly_functional_test.jl",
-    "interfaces/api_occ_boolean_crossed_cylinders_test.jl",
-    "interfaces/api_mixed_cache_test.jl",
-]
+# Nearly all of the time goes into compiling the code under test, once in each
+# worker that needs it. Files on the same subject are neighbours in the queue
+# and a worker takes neighbours, so that few workers compile the same code.
+const SUBJECTS = [r"metric|algorithm7|adapt_mesh", r"nonew|quadtri", r"occ", r"brep",
+                  r"onelab", r"high_?order|higher|p2", r"transfinite", r"hybrid|pyramid"]
 
 # ---------------------------------------------------------------- one worker
 function run_file(path, log)
@@ -50,19 +40,34 @@ function run_file(path, log)
     return (counts..., time() - started)
 end
 
+# The next file: the one after `last`, or if another worker has it, the middle
+# of the longest run of files that nobody has claimed.
+function next_file(queue, n, last)
+    free = [!ispath(joinpath(queue, "claim-$i")) for i in 1:n]
+    last < n && free[last+1] && return last + 1
+    best = run = 0
+    at = nothing
+    for i in 1:n
+        run = free[i] ? run + 1 : 0
+        run > best && ((best, at) = (run, i - run ÷ 2))
+    end
+    return at
+end
+
 # Creating the claim directory is atomic, so each file runs exactly once.
-function worker(queue, id)
+function worker(queue, id, last)
     Core.eval(Main, :(using Tessella))
     files = readlines(joinpath(queue, "files"))
     open(joinpath(queue, "results-$id"), "w") do results
-        for (i, path) in enumerate(files)
+        while (i = next_file(queue, length(files), last)) !== nothing
             try
                 mkdir(joinpath(queue, "claim-$i"))
             catch
                 continue
             end
+            last = i
             write(joinpath(queue, "claim-$i", "worker"), id)
-            row = Base.invokelatest(run_file, path, joinpath(queue, "log-$i"))
+            row = Base.invokelatest(run_file, files[i], joinpath(queue, "log-$i"))
             println(results, join((i, row...), '\t'))
             flush(results)
         end
@@ -80,7 +85,7 @@ function discover(filters)
         push!(files, path)
     end
     isempty(files) && error("no test file matches $(join(filters, ", "))")
-    return sort!(files; by=f -> (something(findfirst(==(f), SLOW_FIRST), typemax(Int)), f))
+    return sort!(files; by=f -> (something(findfirst(s -> occursin(s, f), SUBJECTS), typemax(Int)), f))
 end
 
 # A worker needs one core and about 2.5 GB (measured peaks: 1.6 to 2.4 GB).
@@ -100,7 +105,7 @@ function run_pool(files)
     julia = `$(Base.julia_cmd()) --project=$project --startup-file=no --check-bounds=yes --compile=yes -O0 --threads=1`
     run(`$julia -e "using Tessella"`)       # build the package image once
     workers = map(1:n) do id
-        cmd = `$julia $(@__FILE__) --worker $queue $id`
+        cmd = `$julia $(@__FILE__) --worker $queue $id $((id - 1) * length(files) ÷ n)`
         run(pipeline(ignorestatus(cmd); stdout=joinpath(queue, "out-$id"),
                      stderr=joinpath(queue, "err-$id")); wait=false)
     end
@@ -145,8 +150,8 @@ function report(files, queue, rows, elapsed)
     return bad
 end
 
-if length(ARGS) == 3 && ARGS[1] == "--worker"
-    worker(ARGS[2], ARGS[3])
+if length(ARGS) == 4 && ARGS[1] == "--worker"
+    worker(ARGS[2], ARGS[3], parse(Int, ARGS[4]))
 else
     files = isfile(get(ENV, "TESSELLA_TEST_FILES", "")) ?
         readlines(ENV["TESSELLA_TEST_FILES"]) : discover(ARGS)

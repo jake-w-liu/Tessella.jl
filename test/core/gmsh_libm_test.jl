@@ -12,11 +12,9 @@ using Tessella
             ccall(ptr, Cvoid, (Float64, Ptr{Float64}, Ptr{Float64}), x, s, c)
             @test isequal(g._gm_sincos(x), (s[], c[]))
         end
-        if Base.JLOptions().compile_enabled == 1
-            probe(x) = @allocated Tessella.GmshLibm._gm_sincos(x)
-            probe(0.3)
-            @test probe(0.3) == 0
-        end
+        probe(x) = @allocated Tessella.GmshLibm._gm_sincos(x)
+        probe(0.3)
+        @test probe(0.3) == 0
     end
 end
 

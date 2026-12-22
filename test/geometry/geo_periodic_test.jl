@@ -1168,9 +1168,7 @@ end
     @test any(i->isapprox(reflected.mesh.coords[:,i],expected;atol=1e-9),
               axes(reflected.mesh.coords,2))
     # Gmsh 4.15.2's slave nodes: the reflected master nodes of its
-    # integrated grading, about 1e-9 off the exact 30-degree points. (A
-    # compiled run matches them to 1e-13; the interpreted suite's arc
-    # integration lands 2e-11 away.)
+    # integrated grading, about 1e-9 off the exact 30-degree points.
     expected=[-0.8660254030604478,0.5000000012539889,0.0]
     @test any(i->isapprox(reflected.mesh.coords[:,i],expected;atol=1e-10),
               axes(reflected.mesh.coords,2))
@@ -1448,12 +1446,8 @@ end
         @test issorted(fast)
     end
     @test length(_periodic_parameter_fill!(Float64[],5000))==5000
-    # API coverage runs under --compile=min and counts interpreter allocations.
-    # The normal package suite runs this file in its compiled regression group.
-    if Base.JLOptions().compile_enabled!=3
-        bytes=@allocated _periodic_parameter_fill!(Float64[],5000)
-        @test bytes<2^20
-    end
+    bytes=@allocated _periodic_parameter_fill!(Float64[],5000)
+    @test bytes<2^20
 end
 
 # A closed boundary curve's discretization ends on an interior node — its

@@ -76,9 +76,7 @@ end
     for (mesh,point) in fixtures
         value=coordinate_checksum(mesh,point,2)
         @test isfinite(value)
-        if Base.JLOptions().compile_enabled!=3
-            @test (@allocated coordinate_checksum(mesh,point,100))==0
-        end
+        @test (@allocated coordinate_checksum(mesh,point,100))==0
     end
 end
 end

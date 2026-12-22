@@ -589,22 +589,20 @@ Mesh 2;
     @test bad.mesh.coords==before.mesh.coords && bad.mesh.tris==before.mesh.tris
     @test bad.model.meshing.mesh_authority.carrier===bad.mesh
     @test _adapt_identities(bad)==_adapt_identities(before)
-    if Base.JLOptions().compile_enabled==1
-        cube=Tessella.execute_geo(_adapt_write_geo(
-            "Levelset Plane(1) = {1,0,0,-0.5};\nAdaptMesh {6} {1} {{0.3,0.25,0.6}} {1,1};\n"))
-        @test isempty(cube.errors) && isempty(cube.warnings)
-        @test Tessella.validate(cube.mesh).ok
-        @test sum(t->Tessella.Mesh3D._adapt_signed_volume(cube.mesh.coords,t),
-                  eachcol(cube.mesh.tets))≈1
-        @test _adapt_physical_tags(cube.model.meshing.mesh_authority.mesh)[(3,1)]==Int32[20]
-        @test _adapt_physical_tags(cube.model.meshing.mesh_authority.mesh)[(2,1)]==Int32[10]
-        # The Tessella form with the background sizing Field regenerates too.
-        legacy=Tessella.execute_geo(_adapt_write_geo("AdaptMesh {1} {} {{}} {1,1};\n"))
-        @test isempty(legacy.errors) && isempty(legacy.warnings)
-        @test Tessella.validate(legacy.mesh).ok
-        @test sum(t->Tessella.Mesh3D._adapt_signed_volume(legacy.mesh.coords,t),
-                  eachcol(legacy.mesh.tets))≈1
-    end
+    cube=Tessella.execute_geo(_adapt_write_geo(
+        "Levelset Plane(1) = {1,0,0,-0.5};\nAdaptMesh {6} {1} {{0.3,0.25,0.6}} {1,1};\n"))
+    @test isempty(cube.errors) && isempty(cube.warnings)
+    @test Tessella.validate(cube.mesh).ok
+    @test sum(t->Tessella.Mesh3D._adapt_signed_volume(cube.mesh.coords,t),
+              eachcol(cube.mesh.tets))≈1
+    @test _adapt_physical_tags(cube.model.meshing.mesh_authority.mesh)[(3,1)]==Int32[20]
+    @test _adapt_physical_tags(cube.model.meshing.mesh_authority.mesh)[(2,1)]==Int32[10]
+    # The Tessella form with the background sizing Field regenerates too.
+    legacy=Tessella.execute_geo(_adapt_write_geo("AdaptMesh {1} {} {{}} {1,1};\n"))
+    @test isempty(legacy.errors) && isempty(legacy.warnings)
+    @test Tessella.validate(legacy.mesh).ok
+    @test sum(t->Tessella.Mesh3D._adapt_signed_volume(legacy.mesh.coords,t),
+              eachcol(legacy.mesh.tets))≈1
 end
 
 # Metric algorithm 7 certifies each boundary Curve cell against the tensor

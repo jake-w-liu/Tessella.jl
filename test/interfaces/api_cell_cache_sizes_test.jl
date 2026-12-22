@@ -8,17 +8,10 @@ const P = Tessella.API
 # last bits of the result follow the machine. Gmsh's digits on the machine it
 # runs on are the reference, so that stays.
 #
-# What must not happen is a compiled and an interpreted run on one machine
-# seeing different capacities. The capacities come from CPUID, which needs the
-# compiler (`llvmcall`); an interpreted run (`--compile=min`, as this suite
-# runs) used to take Eigen's defaults silently and now asks the operating
-# system for the capacities of the processor it is on.
-#
 # On a processor with two kinds of cores the capacities depend on the core
 # the thread is on when they are read (48 KiB and 32 KiB L1 data caches on a
-# hybrid Intel part), compiled or not. The first test therefore compares
+# hybrid Intel part). The first test therefore compares
 # against the operating system's list for all processors.
-const COMPILED = Base.JLOptions().compile_enabled in (1, 2)
 const X86 = Sys.ARCH in (:x86_64, :i686)
 const SMALL = (32768, 262144, 2097152)       # Eigen's defaults
 const LARGE = (49152, 3145728, 31457280)     # a 48 KiB L1 data cache
@@ -45,16 +38,14 @@ digest(a) = bytes2hex(sha256(reinterpret(UInt8, vec(a))))
         @test reported !== nothing
         capacities = [P._native_cell_cache_defaults(last(entry)...) for entry in reported]
         @test issorted(first.(reported))
-        # Compiled, `detected` is what CPUID said; interpreted, it is the
-        # operating system's answer. On hardware it is one of these either
-        # way. A virtual machine can pass its host's caches through CPUID and
+        # `detected` is what CPUID said. A virtual machine can pass its host's caches through CPUID and
         # list its own in the system tables: GitHub's Windows runners report
         # 256 or 320 MiB of L3 through CPUID against 32 MiB, and one of them
         # did so without the hypervisor bit (CPUID leaf 1, ECX bit 31). So
-        # the compiled answer is held to the list only off hosted CI and
+        # the answer is held to the list only off hosted CI and
         # outside a declared hypervisor.
-        COMPILED && @test P._native_cell_cpuid(UInt32(0), UInt32(0))[1] > 0
-        virtual = COMPILED && (P._native_cell_cpuid(UInt32(1), UInt32(0))[3] >> 31) % Bool
+        @test P._native_cell_cpuid(UInt32(0), UInt32(0))[1] > 0
+        virtual = (P._native_cell_cpuid(UInt32(1), UInt32(0))[3] >> 31) % Bool
         hosted = lowercase(get(ENV, "CI", "")) == "true"
         virtual || hosted || @test detected in capacities
     end
@@ -80,16 +71,12 @@ end
     @test maximum(abs.(small .- large)) <= 1e-15
 end
 
-# The inverse of a 125-node element's matrix (a fourth-order hexahedron has
-# 125 nodes) takes minutes interpreted, so the suite checks it compiled only.
-# The same two digests were obtained once under `--compile=min -O0`.
+# A fourth-order hexahedron has 125 nodes.
 @testset "Inverse of a 125-row matrix is fixed by the capacities" begin
-    if COMPILED
-        a = matrix(125)
-        @test digest(P._native_cell_inverse(a, SMALL)) ==
-              "54f6898573cf60f00124472cc58b5ed94851695d6f279414d03baf6783936138"
-        @test digest(P._native_cell_inverse(a, LARGE)) ==
-              "d14fb0f19eaa2d90f227b7d2eff0f4af083b5115736e47ea00ba7050d1008389"
-    end
+    a = matrix(125)
+    @test digest(P._native_cell_inverse(a, SMALL)) ==
+          "54f6898573cf60f00124472cc58b5ed94851695d6f279414d03baf6783936138"
+    @test digest(P._native_cell_inverse(a, LARGE)) ==
+          "d14fb0f19eaa2d90f227b7d2eff0f4af083b5115736e47ea00ba7050d1008389"
 end
 end

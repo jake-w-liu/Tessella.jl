@@ -92,11 +92,9 @@ end
                 lift = M._ruled_surface_evaluator(m, tag, "test")
                 @test all(lift(u, v) === M._ruled_surface_point(m, tag, u, v, "test")
                           for u in 0.0:0.125:1.0, v in 0.0:0.125:1.0)
-                if Base.JLOptions().compile_enabled == 1
-                    probe(f) = @allocated f(0.3, 0.4)
-                    probe(lift)
-                    @test probe(lift) == 0
-                end
+                probe(f) = @allocated f(0.3, 0.4)
+                probe(lift)
+                @test probe(lift) == 0
             end
         end
     end
@@ -134,15 +132,13 @@ Bezier(6) = {2, 5, 6, 7, 8};
                 @test all(point(t0 + k * (t1 - t0) / 16) === M._model_curve_point(m, tag, t0 + k * (t1 - t0) / 16, "test")
                           for k in 0:16)
             end
-            if Base.JLOptions().compile_enabled == 1
-                # A spline asked point by point collects its control points each time.
-                probe(f) = @allocated f(0.37)
-                resolved = M._model_curve_point_evaluator(m, 4, "test")
-                general = u -> M._model_curve_point(m, 4, u, "test")
-                probe(resolved); probe(general)
-                @test probe(resolved) == 0
-                @test probe(general) > 0
-            end
+            # A spline asked point by point collects its control points each time.
+            probe(f) = @allocated f(0.37)
+            resolved = M._model_curve_point_evaluator(m, 4, "test")
+            general = u -> M._model_curve_point(m, 4, u, "test")
+            probe(resolved); probe(general)
+            @test probe(resolved) == 0
+            @test probe(general) > 0
         end
     end
 end

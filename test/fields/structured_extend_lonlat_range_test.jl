@@ -52,7 +52,7 @@ query(field,point,entity=nothing)=F.field_value(field,point...,entity)
     saved=copy(field.data)
     query(field,(.2,.3,.4))
     @test field.data==saved
-    if Base.JLOptions().compile_enabled==1 && Base.JLOptions().opt_level>=1
+    if Base.JLOptions().opt_level>=1
         query(field,(.25,.4,.6))
         @test @allocated(query(field,(.25,.4,.6)))==0
     end
@@ -76,7 +76,7 @@ end
     end
     excessive=F.ExtendField([(0.,0.,0.)],[1e308];global_factor=nextfloat(0.))
     @test_throws ArgumentError query(excessive,(0.,0.,0.),(2,7))
-    if Base.JLOptions().compile_enabled==1 && Base.JLOptions().opt_level>=1
+    if Base.JLOptions().opt_level>=1
         ordinary=F.ExtendField([(0.,0.,0.)],[.2])
         query(ordinary,(.5,0.,0.),(2,7))
         @test @allocated(query(ordinary,(.5,0.,0.),(2,7)))==0
@@ -96,7 +96,7 @@ end
     ordinary=F.LonLatField(input;radius=1.)
     @test query(ordinary,(.3,.4,.5))≈1+atan(.4,.3)+2asin(.5)
     @test query(ordinary,(0.,0.,2.))==F.GMSH_MAX_SIZE
-    if Base.JLOptions().compile_enabled==1 && Base.JLOptions().opt_level>=1
+    if Base.JLOptions().opt_level>=1
         ordinary_stereo=F.LonLatField(input;from_stereo=true)
         query(ordinary_stereo,(1.,2.,0.))
         @test @allocated(query(ordinary_stereo,(1.,2.,0.)))==0

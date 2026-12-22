@@ -41,23 +41,20 @@ false`), each worker spends minutes compiling. Turn it off only while you edit
 
 ```sh
 julia -e 'using Pkg; Pkg.activate(temp=true); Pkg.develop(path=pwd()); Pkg.add("HDF5"); include("test/integration/hdf5_test.jl")'
-julia --project=. --check-bounds=yes test/integration/gmsh_io_test.jl     # Gmsh 4.15.2 on PATH, with its Python module
+julia --project=. --check-bounds=yes test/integration/gmsh_io_test.jl      # Gmsh 4.15.2 on PATH, with its Python module
+julia --project=. --check-bounds=yes test/integration/gmsh_onelab_test.jl  # the same, against `gmsh -listen`
 ```
 
 Replace `HDF5` with `Gridap` for the finite element checks. CI also runs the
-elastic kernel, the platform math and the public contract with `-O2`, because
-their allocation and rounding checks depend on optimized code:
+elastic kernel, the platform math, the public contract and five field files with
+`-O2` (listed in `ci.yml`), because their allocation and rounding checks depend
+on optimized code. For example:
 
 ```sh
 julia --project=. --check-bounds=yes -O2 -e 'foreach(include, ARGS)' \
     test/meshing/highorder_elastic_kernel_test.jl test/core/gmsh_libm_test.jl \
     test/core/gmsh_windows_power_test.jl test/core/public_contract_test.jl
 ```
-
-`TESSELLA_LIVE_GMSH=true` makes `core/elements_test.jl` compare the element tables
-with an installed Gmsh. `interfaces/api_onelab_client_test.jl` compares with a live ONELAB server when
-`TESSELLA_LIVE_ONELAB=true`. `TESSELLA_GMSH` and `TESSELLA_ONELAB_PY` name the
-executable and the SDK's `onelab.py`.
 
 CI runs the suite on Linux, Windows and macOS with Julia 1.12 and 1.13, once
 more with coverage counters, and fails if fewer than 85% of the source lines run.

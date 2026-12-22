@@ -343,9 +343,9 @@ end
             write(source,"OnelabRun(\"delegated solver\", '"*command*"');"*
                 "SetNumber(\"Listener/delegated\",GetNumber(\"Output/child\"));\n")
             mesher=joinpath(@__DIR__,"..","fixtures","onelab_remote_cli_client.jl")
-            executable=join(quote_arg.(String[Base.julia_cmd().exec[1],"--startup-file=no",
-                "--compiled-modules=no","--compile=min","-O0","--project="*dirname(Base.active_project()),
-                mesher,source,"-parse_and_exit"])," ")
+            # This process's own flags let the child load the same package image.
+            executable=join(quote_arg.(String[Base.julia_cmd().exec;"--startup-file=no";
+                "--project="*dirname(Base.active_project());mesher;source;"-parse_and_exit"])," ")
             client=A.onelab.client_connect(state.address;name="controller")
             @test A.onelab.client_run(client,"remote mesher",executable)===nothing
             @test readlines(result)==["delegated solver"]

@@ -57,7 +57,7 @@ away_query(field)=F.field_value(field,.3,.4,.5)
     @test_throws ArgumentError query(F.LaplacianField(excessive;delta=1.))
     @test_throws ArgumentError query(F.MaxEigenHessianField(excessive;delta=1.))
 
-    if Base.JLOptions().compile_enabled==1 && Base.JLOptions().opt_level>=1
+    if Base.JLOptions().opt_level>=1
         for field in (F.MeanField(F.ConstantSize(1e308)),
                       F.LaplacianField(F.ConstantSize(1e308)),
                       F.GradientField(F.MathEvalField("x+y+z")),

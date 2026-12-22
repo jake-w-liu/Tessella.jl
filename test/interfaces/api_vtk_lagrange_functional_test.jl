@@ -121,12 +121,7 @@ function exercise(directory)
 end
 
 @testset "complete cubic and catalog maximum VTK cells retain every node and value" begin
-    retained=get(ENV,"TESSELLA_VTK_LAGRANGE_RETAIN_DIR",nothing)
-    if retained===nothing
-        mktempdir(exercise)
-    else
-        mkpath(retained);exercise(retained)
-    end
+    mktempdir(exercise)
 end
 
 @testset "incomplete higher cells and Pyramid14 reject before output" begin

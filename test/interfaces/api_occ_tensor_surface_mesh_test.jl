@@ -28,9 +28,7 @@ const M=Tessella.Model
                 M._model_nurbs_deboor_h(rows,3-a,U[1+a:end-a],u)
         end
     end
-    if Base.JLOptions().compile_enabled==1
-        @test (@allocated M._occ_quadrature_d1(geometry,0.63,0.47,scratch))<=128
-    end
+    @test (@allocated M._occ_quadrature_d1(geometry,0.63,0.47,scratch))<=128
 end
 
 # `occ.add_bspline_surface` and `occ.add_bezier_surface` build an untrimmed
@@ -95,12 +93,10 @@ end
             end
             # Compiled, an evaluation owns two small buffers (the suite runs
             # interpreted, where every call allocates).
-            if Base.JLOptions().compile_enabled==1
-                M._model_nurbs_patch_point(nurbs,0.3,0.7)
-                M._model_nurbs_patch_d2(nurbs,0.3,0.7)
-                @test (@allocated M._model_nurbs_patch_point(nurbs,0.3,0.7))<=512
-                @test (@allocated M._model_nurbs_patch_d2(nurbs,0.3,0.7))<=512
-            end
+            M._model_nurbs_patch_point(nurbs,0.3,0.7)
+            M._model_nurbs_patch_d2(nurbs,0.3,0.7)
+            @test (@allocated M._model_nurbs_patch_point(nurbs,0.3,0.7))<=512
+            @test (@allocated M._model_nurbs_patch_d2(nurbs,0.3,0.7))<=512
         finally
             A.finalize()
         end

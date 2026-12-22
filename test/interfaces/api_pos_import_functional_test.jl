@@ -146,6 +146,5 @@ function exercise(directory)
     end
 end
 
-directory=get(ENV,"TESSELLA_POS_IMPORT_DIR","")
-if isempty(directory);mktempdir(exercise);else;mkpath(directory);exercise(directory);end
+mktempdir(exercise)
 end

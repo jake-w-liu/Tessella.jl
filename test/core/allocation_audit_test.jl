@@ -56,14 +56,12 @@ using Tessella.Geometry: box_surface
 end
 
 @testset "Planar triangulation temporary allocation budget" begin
-    if Base.JLOptions().compile_enabled!=3
-        rng=MersenneTwister(492145)
-        xs=rand(rng,1024);ys=rand(rng,1024)
-        mesh=Tessella.Mesh2D.triangulate(xs,ys)
-        @test Tessella.MeshTypes.nnodes(mesh)==1024 && Tessella.MeshTypes.ntris(mesh)>0
-        Tessella.Mesh2D.triangulate(xs,ys)
-        @test (@allocated Tessella.Mesh2D.triangulate(xs,ys))<=1_000_000
-    end
+    rng=MersenneTwister(492145)
+    xs=rand(rng,1024);ys=rand(rng,1024)
+    mesh=Tessella.Mesh2D.triangulate(xs,ys)
+    @test Tessella.MeshTypes.nnodes(mesh)==1024 && Tessella.MeshTypes.ntris(mesh)>0
+    Tessella.Mesh2D.triangulate(xs,ys)
+    @test (@allocated Tessella.Mesh2D.triangulate(xs,ys))<=1_000_000
 end
 
 @testset "Model volume passes allocate per mesh, not per cell" begin

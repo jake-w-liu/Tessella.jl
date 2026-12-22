@@ -17,21 +17,14 @@ function run(prefix)
     end
 end
 
-prefix=get(ENV,"TESSELLA_NATIVE_LOOKUP_OUTPUT_PREFIX","")
-if isempty(prefix)
-    mktempdir() do directory
-        run(joinpath(directory,"native_lookup"))
-    end
-else
-    run(prefix)
-end
+mktempdir(directory->run(joinpath(directory,"native_lookup")))
 end
 
 module APINativeLookupAbortPolicyTestV1
 const SUPPORT=normpath(joinpath(@__DIR__,"..","fixtures","native_lookup"))
 include(joinpath(SUPPORT,"native_lookup_abort_policy_controls_v1.jl"))
 include(joinpath(SUPPORT,"native_lookup_abort_neighbors_controls_v1.jl"))
-prefix=get(ENV,"TESSELLA_NATIVE_LOOKUP_ABORT_OUTPUT_PREFIX",joinpath(mktempdir(),"lookup_abort"))
+prefix=joinpath(mktempdir(),"lookup_abort")
 NativeLookupAbortPolicyV1.run(prefix)
 NativeLookupAbortNeighborsV1.run(prefix)
 include(joinpath(SUPPORT,"native_lookup_abort_fractional_controls_v1.jl"))

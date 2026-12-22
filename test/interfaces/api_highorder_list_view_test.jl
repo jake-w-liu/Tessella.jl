@@ -211,6 +211,5 @@ function exercise(directory)
     end
 end
 
-directory=get(ENV,"TESSELLA_HIGHORDER_VIEW_DIR","")
-if isempty(directory);mktempdir(exercise);else;mkpath(directory);exercise(directory);end
+mktempdir(exercise)
 end

@@ -1,8 +1,5 @@
 # PER02 slice: dimension-0 periodic queries and independent multi-direction
-# periodic pairs. Run standalone:
-#   julia --project=. --startup-file=no -O0 test/geometry/periodic_dim0_multidir_test.jl
-# (`--compile=min` cannot run this path: the recombination libm shims use
-# `llvmcall`, which requires the compiler.)
+# periodic pairs.
 module PeriodicDim0MultidirChecks
 
 using Test

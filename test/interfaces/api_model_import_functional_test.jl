@@ -152,7 +152,6 @@ function exercise(directory)
 end
 
 @testset "public atomic model file import" begin
-    retained=get(ENV,"TESSELLA_MODEL_IMPORT_RETAIN_DIR",nothing)
-    if retained===nothing;mktempdir(exercise);else;mkpath(retained);exercise(retained);end
+    mktempdir(exercise)
 end
 end

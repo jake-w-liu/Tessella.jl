@@ -47,19 +47,17 @@ Physical Curve("feed_line", 2) = {100};
             @test emb==[(1,100)]
             @test bnd(1,only(emb)[2])==[100,101]
             @test A.model.get_entities_for_physical_group(1,2)==[100]
-            if Base.JLOptions().compile_enabled==1
-                A.mesh.generate(3)
-                nn=length(A.mesh.get_nodes()[1])
-                ntet=sum(length,A.mesh.get_elements(3)[2])
-                ntri=sum(length,A.mesh.get_elements(2)[2])
-                nseg=sum(length,A.mesh.get_elements(1)[2])
-                # the line is meshed inside the volume: 78 segments (Gmsh's)
-                @test nseg==78
-                if Sys.ARCH===:x86_64
-                    @test (nn,ntri,ntet)==(304,540,892)
-                else
-                    @test abs(nn-304)<=15 && abs(ntet-892)<=60
-                end
+            A.mesh.generate(3)
+            nn=length(A.mesh.get_nodes()[1])
+            ntet=sum(length,A.mesh.get_elements(3)[2])
+            ntri=sum(length,A.mesh.get_elements(2)[2])
+            nseg=sum(length,A.mesh.get_elements(1)[2])
+            # the line is meshed inside the volume: 78 segments (Gmsh's)
+            @test nseg==78
+            if Sys.ARCH===:x86_64
+                @test (nn,ntri,ntet)==(304,540,892)
+            else
+                @test abs(nn-304)<=15 && abs(ntet-892)<=60
             end
         finally
             A.finalize()
@@ -437,20 +435,18 @@ end
             # them: the piercing vertex took the tag of an old corner
             @test A.model.reparametrize_on_surface(0,18,Float64[],1)≈
                 [0.5,0.5] atol=1e-12
-            if Base.JLOptions().compile_enabled==1
-                A.option("Mesh.MeshSizeMax",0.3)
-                A.mesh.generate(2)
-                nn=length(A.mesh.get_nodes()[1])
-                ntri=sum(length,A.mesh.get_elements(2)[2])
-                # Gmsh 4.15.2: 176 nodes, 254 triangles
-                if Sys.ARCH===:x86_64
-                    @test (nn,ntri)==(176,254)
-                else
-                    @test abs(nn-176)<=10 && abs(ntri-254)<=20
-                end
-                _,_,enodes=A.mesh.get_elements(2,1)
-                @test only(A.mesh.get_nodes(0,18)[1]) in vcat(enodes...)
+            A.option("Mesh.MeshSizeMax",0.3)
+            A.mesh.generate(2)
+            nn=length(A.mesh.get_nodes()[1])
+            ntri=sum(length,A.mesh.get_elements(2)[2])
+            # Gmsh 4.15.2: 176 nodes, 254 triangles
+            if Sys.ARCH===:x86_64
+                @test (nn,ntri)==(176,254)
+            else
+                @test abs(nn-176)<=10 && abs(ntri-254)<=20
             end
+            _,_,enodes=A.mesh.get_elements(2,1)
+            @test only(A.mesh.get_nodes(0,18)[1]) in vcat(enodes...)
         finally
             A.finalize()
         end
@@ -475,15 +471,13 @@ end
                     @test tags(0)==vcat(1:16,100:104)
                     @test A.mesh.get_embedded(2,1)==[(0,100)]
                     @test sort([occ.get_mass(1,t) for t in 1:4])≈sort(sides) rtol=1e-9
-                    if Base.JLOptions().compile_enabled==1
-                        A.option("Mesh.MeshSizeMax",0.3)
-                        A.mesh.generate(2)
-                        # Gmsh 4.15.2: 168 nodes, 260 triangles
-                        nn=length(A.mesh.get_nodes()[1])
-                        ntri=sum(length,A.mesh.get_elements(2)[2])
-                        @test Sys.ARCH===:x86_64 ? (nn,ntri)==(168,260) :
-                            abs(nn-168)<=10 && abs(ntri-260)<=20
-                    end
+                    A.option("Mesh.MeshSizeMax",0.3)
+                    A.mesh.generate(2)
+                    # Gmsh 4.15.2: 168 nodes, 260 triangles
+                    nn=length(A.mesh.get_nodes()[1])
+                    ntri=sum(length,A.mesh.get_elements(2)[2])
+                    @test Sys.ARCH===:x86_64 ? (nn,ntri)==(168,260) :
+                        abs(nn-168)<=10 && abs(ntri-260)<=20
                 elseif case===:off
                     @test uniq(out)==[(2,1),(0,100)]
                     @test tags(0)==vcat(1:20,100)

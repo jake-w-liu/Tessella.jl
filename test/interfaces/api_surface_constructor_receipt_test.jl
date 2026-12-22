@@ -383,12 +383,12 @@ end
             @test (carrier.segs,carrier.tris,carrier.tets)==
                 (previous.carrier.segs,previous.carrier.tris,previous.carrier.tets)
             @test carrier.coords==moved.coords[:,rows]
-            if Base.JLOptions().compile_enabled!=3 && Base.JLOptions().code_coverage==0
+            if Base.JLOptions().code_coverage==0
                 stats=@timed M._model_mesh_rebound_carrier(previous,moved)
                 @test Base.gc_alloc_count(stats.gcstats)<=400
             end
         end
-        if Base.JLOptions().compile_enabled!=3 && Base.JLOptions().code_coverage==0
+        if Base.JLOptions().code_coverage==0
             measure(f)=(f(); @allocated f())
             key=ntuple(i->UInt64(17-2i),8)
             @test M._model_mesh_sort8(key)==Tuple(sort!(collect(key)))

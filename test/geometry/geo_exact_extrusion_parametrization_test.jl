@@ -50,18 +50,16 @@ _point_allocations(m,surface)=
                  0.4999999999987168,0.6666666666666666])
             @test _same_parameters(A.mesh.get_nodes(2,30,false,true)[3],[0.5,0.5])
             @test _same_parameters(A.model.get_parametrization(2,13,coords[1:3]),params[1:2])
-            if Base.JLOptions().compile_enabled==1
-                # A swept point, as the transfinite grid asks per node.
-                A._with_model() do m
-                    _point_allocations(m,13);_point_allocations(m,30)
-                    @test _point_allocations(m,13)==0
-                    @test _point_allocations(m,30)==0
-                end
-                A.model.get_parametrization(2,13,coords[1:3])
-                # One inversion: a few surface evaluations, no per-step arrays.
-                @test (@allocated A.model.get_parametrization(2,13,coords[1:3]))<
-                    16*1024
+            # A swept point, as the transfinite grid asks per node.
+            A._with_model() do m
+                _point_allocations(m,13);_point_allocations(m,30)
+                @test _point_allocations(m,13)==0
+                @test _point_allocations(m,30)==0
             end
+            A.model.get_parametrization(2,13,coords[1:3])
+            # One inversion: a few surface evaluations, no per-step arrays.
+            @test (@allocated A.model.get_parametrization(2,13,coords[1:3]))<
+                16*1024
         end
     finally
         A.finalize()

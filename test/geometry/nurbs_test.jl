@@ -178,20 +178,16 @@ end
             for u in (ulo-1,ulo,uhi,uhi+1,surface.knots_u[pu+2]),v in (vlo-1,vlo,vhi,vhi+1,surface.knots_v[pv+2])
                 same&=nurbs_eval(surface,u,v)===reference_surface(surface,u,v);count+=1
             end
-            if Base.JLOptions().compile_enabled==1
-                probe(s,a,b)=@allocated nurbs_eval(s,a,b)
-                probe(surface,0.3,0.4)
-                @test probe(surface,0.3,0.4)==0
-            end
+            probe(s,a,b)=@allocated nurbs_eval(s,a,b)
+            probe(surface,0.3,0.4)
+            @test probe(surface,0.3,0.4)==0
         end
         @test same && count>1000
         @test worst<=4e-15
-        if Base.JLOptions().compile_enabled==1
-            curve=NURBSCurve(3,[0,0,0,0,0.5,1,1,1,1],[(1.0,0,0),(2.0,1,0),(3.0,0,0),(4.0,1,0),(5.0,0,0)])
-            probe(c,a)=@allocated nurbs_eval(c,a)
-            probe(curve,0.3)
-            @test probe(curve,0.3)==0
-        end
+        curve=NURBSCurve(3,[0,0,0,0,0.5,1,1,1,1],[(1.0,0,0),(2.0,1,0),(3.0,0,0),(4.0,1,0),(5.0,0,0)])
+        probe(c,a)=@allocated nurbs_eval(c,a)
+        probe(curve,0.3)
+        @test probe(curve,0.3)==0
     end
 end
 

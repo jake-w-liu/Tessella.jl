@@ -76,7 +76,6 @@ end
 # "The 1D mesh seems not to be forming a closed loop").
 section_point_bytes(curve,t)=@allocated M._model_occ_curve_d2(curve,t)
 
-if Base.JLOptions().compile_enabled==1
 @testset "OCC Booleans with conic and spiric sections" begin
     # A section edge is evaluated for every point of its 1-D mesh: one
     # dispatch on the carrier's and the trace's record types, and nothing on
@@ -124,6 +123,5 @@ if Base.JLOptions().compile_enabled==1
     finally
         A.finalize()
     end
-end
 end
 end

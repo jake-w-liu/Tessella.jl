@@ -563,9 +563,8 @@ end
     execution=_execute_constraint_source(circle_patch*"Mesh 2;\n";mesh_dim=0)
     @test validate(execution.mesh).ok
     @test (nnodes(execution.mesh),ntris(execution.mesh))==(21,24)
-    # The pins are the x87-emitted values verbatim; under `--compile=min`
-    # the interpreter's emulation path lands ~1e-9 off, like upstream's
-    # own integration error against the analytic 22.5° marks.
+    # The pins are the values of Gmsh's x87 arithmetic; other platforms land
+    # about 1e-9 off, like Gmsh's own error against the 22.5 degree marks.
     arc_tol=Tessella.GmshLibm._win_x87_llvm() ? 1e-12 : 1e-8
     for expected in ([0.9238795320834774,0.382683433397913,0.0],
                      [0.7071067795777031,0.707106782795392,0.0],

@@ -144,56 +144,54 @@ end
 # A conforming tetrahedral mesh of the rotated-seam fragments: positive
 # tetrahedra, each piece's mesh volume close to its exact volume, and every
 # triangle of a shared wall a face of one tetrahedron on each side.
-if Base.JLOptions().compile_enabled==1
-    @testset "coaxial fragments mesh conformingly" begin
-        opened(COAX_HEAD*COAX_A*"Cylinder(2)={0,0,0.005,0,0,0.003,0.0035};\n"*
-               "Rotate{{0,0,1},{0,0,0},0.5}{Volume{2};}\n"*
-               "BooleanFragments{Volume{1,2};Delete;}{}\n"*
-               "Mesh.MeshSizeMax=0.0012;") do
-            A.mesh.generate(3)
-            tags,coords,_=A.mesh.get_nodes()
-            X=Dict(Int(n)=>(coords[3k-2],coords[3k-1],coords[3k])
-                   for (k,n) in enumerate(tags))
-            owners=Dict{NTuple{3,Int},Vector{Int}}()
-            nonpositive=0
-            for v in volumes()
-                et,_,en=A.mesh.get_elements(3,v)
-                k=findfirst(==(4),et)
-                @test k!==nothing
-                nn=Int.(en[k]);vol=0.0
-                for i in 1:4:length(nn)
-                    a,b,c,d=(X[nn[i+j]] for j in 0:3)
-                    u=b.-a;w=c.-a;z=d.-a
-                    V=(u[1]*(w[2]*z[3]-w[3]*z[2])-u[2]*(w[1]*z[3]-w[3]*z[1])+
-                       u[3]*(w[1]*z[2]-w[2]*z[1]))/6
-                    V>0 || (nonpositive+=1)
-                    vol+=V
-                    q=nn[i:i+3]
-                    for f in ((1,2,3),(1,2,4),(1,3,4),(2,3,4))
-                        push!(get!(Vector{Int},owners,
-                                   Tuple(sort([q[f[1]],q[f[2]],q[f[3]]]))),v)
-                    end
-                end
-                @test isapprox(vol,A.model.occ.get_mass(3,v);rtol=0.03)
-            end
-            @test nonpositive==0
-            @test all(o->length(o)<=2,values(owners))
-            # each surface triangle is a face of the tetrahedra of exactly
-            # the volumes the surface bounds
-            nwall=0;mismatch=0
-            for (_,s) in A.model.get_entities(2)
-                up=sort(A.model.get_adjacencies(2,s)[1])
-                et,_,en=A.mesh.get_elements(2,s)
-                nn=Int.(en[findfirst(==(2),et)])
-                for i in 1:3:length(nn)
-                    key=Tuple(sort(nn[i:i+2]))
-                    sort(get(owners,key,Int[]))==up || (mismatch+=1)
-                    length(up)==2 && (nwall+=1)
+@testset "coaxial fragments mesh conformingly" begin
+    opened(COAX_HEAD*COAX_A*"Cylinder(2)={0,0,0.005,0,0,0.003,0.0035};\n"*
+           "Rotate{{0,0,1},{0,0,0},0.5}{Volume{2};}\n"*
+           "BooleanFragments{Volume{1,2};Delete;}{}\n"*
+           "Mesh.MeshSizeMax=0.0012;") do
+        A.mesh.generate(3)
+        tags,coords,_=A.mesh.get_nodes()
+        X=Dict(Int(n)=>(coords[3k-2],coords[3k-1],coords[3k])
+               for (k,n) in enumerate(tags))
+        owners=Dict{NTuple{3,Int},Vector{Int}}()
+        nonpositive=0
+        for v in volumes()
+            et,_,en=A.mesh.get_elements(3,v)
+            k=findfirst(==(4),et)
+            @test k!==nothing
+            nn=Int.(en[k]);vol=0.0
+            for i in 1:4:length(nn)
+                a,b,c,d=(X[nn[i+j]] for j in 0:3)
+                u=b.-a;w=c.-a;z=d.-a
+                V=(u[1]*(w[2]*z[3]-w[3]*z[2])-u[2]*(w[1]*z[3]-w[3]*z[1])+
+                   u[3]*(w[1]*z[2]-w[2]*z[1]))/6
+                V>0 || (nonpositive+=1)
+                vol+=V
+                q=nn[i:i+3]
+                for f in ((1,2,3),(1,2,4),(1,3,4),(2,3,4))
+                    push!(get!(Vector{Int},owners,
+                               Tuple(sort([q[f[1]],q[f[2]],q[f[3]]]))),v)
                 end
             end
-            @test nwall>0
-            @test mismatch==0
+            @test isapprox(vol,A.model.occ.get_mass(3,v);rtol=0.03)
         end
+        @test nonpositive==0
+        @test all(o->length(o)<=2,values(owners))
+        # each surface triangle is a face of the tetrahedra of exactly
+        # the volumes the surface bounds
+        nwall=0;mismatch=0
+        for (_,s) in A.model.get_entities(2)
+            up=sort(A.model.get_adjacencies(2,s)[1])
+            et,_,en=A.mesh.get_elements(2,s)
+            nn=Int.(en[findfirst(==(2),et)])
+            for i in 1:3:length(nn)
+                key=Tuple(sort(nn[i:i+2]))
+                sort(get(owners,key,Int[]))==up || (mismatch+=1)
+                length(up)==2 && (nwall+=1)
+            end
+        end
+        @test nwall>0
+        @test mismatch==0
     end
 end
 end

@@ -602,9 +602,6 @@ end
     # platforms link the system libm upstream, so the pins are Windows-only.
     # These CLI pins use the standalone executable's PC64 precision. Direct
     # DLL/API calls instead retain the caller's precision and rounding.
-    # Under `--compile=min` `llvmcall` is unavailable — `_win_x87_llvm()`
-    # reports false and the emulation path serves the expressions instead,
-    # so the hardware-pinned block is skipped.
     if Sys.iswindows() && Tessella.GmshLibm._win_x87_llvm()
         x87_source=
             "a = Sin(1e300); b = Cos(1e300); c = Sin(9.5e18); " *

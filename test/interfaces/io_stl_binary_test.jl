@@ -71,9 +71,7 @@ end
             @test parse.(Float64,split(line)[3:5])==[0.,0.,1.]
             points=ntuple(i->Tuple(mesh.coords[:,i]),3)
             normal_checksum(points,2)
-            if Base.JLOptions().compile_enabled!=3
-                @test (@allocated normal_checksum(points,100))==0
-            end
+            @test (@allocated normal_checksum(points,100))==0
         end
         @test F._stl_unit_normal((1e308,0.,0.),(-1e308,0.,0.),(1e308,1e308,0.))==(0.,0.,-1.)
         @test F._stl_unit_normal((0.,0.,0.),(1.,1.,1.),(2.,2.,2.))==(0.,0.,0.)
@@ -150,12 +148,10 @@ end
         ((i,j,0.0,i+1,j,0.0,i+1,j+1,0.0),(i,j,0.0,i+1,j+1,0.0,i,j+1,0.0))]
     # Allocation budgets hold for compiled code; the suite's compiled child
     # runs this file (runtests.jl _COMPILED_REGRESSIONS).
-    if Base.JLOptions().compile_enabled==1
-        facets=grid(100)
-        for tolerance in (1e-9,0.0)
-            F._weld_triangles(facets,tolerance)
-            @test (@allocated F._weld_triangles(facets,tolerance))<400*length(facets)
-        end
+    facets=grid(100)
+    for tolerance in (1e-9,0.0)
+        F._weld_triangles(facets,tolerance)
+        @test (@allocated F._weld_triangles(facets,tolerance))<400*length(facets)
     end
 end
 

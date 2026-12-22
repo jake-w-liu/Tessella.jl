@@ -146,8 +146,6 @@ function _optimize_warmed_allocation(operation,mesh)
     return minimum_bytes
 end
 
-# Allocation counts are those of compiled code; the interpreted suite skips them.
-Base.JLOptions().compile_enabled == 1 &&
 @testset "optimization allocation budgets for tagged boundary meshes" begin
     for count in (1000,2000,4000)
         mesh=_optimize_allocation_mesh(count)

@@ -1706,20 +1706,13 @@ end
         @test _rb_centroid_orient2((0.0,0.0),(1.0,1.0),(0.25,0.25),(0.5,0.5),(2.0,2.0-2^-40))==-1
     end
     # allocation: the common (non-degenerate) decisions do not allocate.
-    # This contract only applies to compiled code: under --compile=min the
-    # interpreter boxes Float64 temporaries, so @allocated measures interpreter
-    # bookkeeping rather than the kernels (compile_enabled==3, the same gate
-    # runtests.jl uses to detect minimal compilation).  Verified alloc-free
-    # under normal compilation on both supported runtimes.
-    if Base.JLOptions().compile_enabled != 3
-        surf=box_surface(0,2,0,1,0,1)
-        Px,Py,Pz,facets=_rb_dedup_surface(surf);regions=_rb_build_regions(Px,Py,Pz,facets)
-        reg=regions[1];probe=(0.3,0.4,0.6)
-        _rb_side_float(reg.plane,probe)
-        @test @allocated(_rb_side_float(reg.plane,probe))==0
-        Qx=vcat(Px,[0.5,0.7]);Qy=vcat(Py,[0.5,0.2]);Qz=vcat(Pz,[-0.5,0.4])
-        p=Int32(length(Qx)-1);q=Int32(length(Qx))
-        _rb_edge_pierces(reg,Qx,Qy,Qz,p,q)
-        @test @allocated(_rb_edge_pierces(reg,Qx,Qy,Qz,p,q))==0
-    end
+    surf=box_surface(0,2,0,1,0,1)
+    Px,Py,Pz,facets=_rb_dedup_surface(surf);regions=_rb_build_regions(Px,Py,Pz,facets)
+    reg=regions[1];probe=(0.3,0.4,0.6)
+    _rb_side_float(reg.plane,probe)
+    @test @allocated(_rb_side_float(reg.plane,probe))==0
+    Qx=vcat(Px,[0.5,0.7]);Qy=vcat(Py,[0.5,0.2]);Qz=vcat(Pz,[-0.5,0.4])
+    p=Int32(length(Qx)-1);q=Int32(length(Qx))
+    _rb_edge_pierces(reg,Qx,Qy,Qz,p,q)
+    @test @allocated(_rb_edge_pierces(reg,Qx,Qy,Qz,p,q))==0
 end

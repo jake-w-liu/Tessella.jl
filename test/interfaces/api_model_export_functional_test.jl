@@ -129,8 +129,7 @@ function exercise(directory)
 end
 
 @testset "public current-model MSH export" begin
-    retained=get(ENV,"TESSELLA_MODEL_EXPORT_RETAIN_DIR",nothing)
-    if retained===nothing;mktempdir(exercise);else;mkpath(retained);exercise(retained);end
+    mktempdir(exercise)
 end
 
 @testset "STL grouping respects face names, selection and overlapping groups" begin

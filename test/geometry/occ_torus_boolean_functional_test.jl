@@ -183,79 +183,77 @@ end
     end
 end
 
-if Base.JLOptions().compile_enabled==1
-    # A larger cylinder around the same tangent axis (the coax fill) is
-    # pierced by the tube near the far end of the bend. The pierce outline
-    # is a narrow oval in the cylinder's (angle, length) chart; comparing
-    # its uv tangents between samples reversed half of them and the fitted
-    # section never converged. Gmsh 4.15.2 volumes.
-    @testset "Torus tube piercing a coaxial fill cylinder" begin
-        ex=bend_geo("""
-            Torus(1) = {0,0,0,$R_BEND,$R_TUBE,Pi/2};
-            Cylinder(2) = {$R_BEND,-0.01,0,0,0.02,0,0.00351};
-            v[] = BooleanFragments{ Volume{1}; Delete; }{ Volume{2}; Delete; };
-            """)
-        @test isempty(ex.errors)
-        m=ex.model
-        masses=sort([Tessella.Model._model_occ_get_mass(m,3,t)
-                     for t in keys(m.volumes)])
-        @test masses≈[4.1858e-9,4.1419608e-8,7.32675149e-7] rtol=1e-4
-        # the pieces reassemble each operand: inner+outer bend pieces the
-        # quarter torus, inner bend piece+remaining fill the cylinder
-        @test masses[1]+masses[2]≈bend_volume(pi/2,0.0) rtol=1e-6
-        @test masses[2]+masses[3]≈pi*0.00351^2*0.02 rtol=1e-6
-    end
+# A larger cylinder around the same tangent axis (the coax fill) is
+# pierced by the tube near the far end of the bend. The pierce outline
+# is a narrow oval in the cylinder's (angle, length) chart; comparing
+# its uv tangents between samples reversed half of them and the fitted
+# section never converged. Gmsh 4.15.2 volumes.
+@testset "Torus tube piercing a coaxial fill cylinder" begin
+    ex=bend_geo("""
+        Torus(1) = {0,0,0,$R_BEND,$R_TUBE,Pi/2};
+        Cylinder(2) = {$R_BEND,-0.01,0,0,0.02,0,0.00351};
+        v[] = BooleanFragments{ Volume{1}; Delete; }{ Volume{2}; Delete; };
+        """)
+    @test isempty(ex.errors)
+    m=ex.model
+    masses=sort([Tessella.Model._model_occ_get_mass(m,3,t)
+                 for t in keys(m.volumes)])
+    @test masses≈[4.1858e-9,4.1419608e-8,7.32675149e-7] rtol=1e-4
+    # the pieces reassemble each operand: inner+outer bend pieces the
+    # quarter torus, inner bend piece+remaining fill the cylinder
+    @test masses[1]+masses[2]≈bend_volume(pi/2,0.0) rtol=1e-6
+    @test masses[2]+masses[3]≈pi*0.00351^2*0.02 rtol=1e-6
+end
 
-    @testset "Meshed coax centre pin" begin
-        exact=bend_volume(pi/2,0.01448+0.00436)
-        cross3(a,b)=(a[2]*b[3]-a[3]*b[2],a[3]*b[1]-a[1]*b[3],a[1]*b[2]-a[2]*b[1])
-        dot3(a,b)=sum(a.*b)
-        function seg(p,a,b)
-            d=b.-a;w=p.-a
-            t=clamp(dot3(w,d)/dot3(d,d),0.0,1.0)
-            return sqrt(dot3(w.-t.*d,w.-t.*d))
-        end
-        # quarter arc of the spine: centre C, from C+R·a0 to C+R·a1
-        function arc(p,C,a0,a1)
-            n=cross3(a0,a1);w=p.-C;h=dot3(w,n);q=w.-h.*n
-            dot3(cross3(a0,q),n)>=0 && dot3(cross3(q,a1),n)>=0 ||
-                return Inf
-            return sqrt((sqrt(dot3(q,q))-R_BEND)^2+h^2)
-        end
-        axis_distance(p)=min(seg(p,(0.,0.,0.),(0.,0.,0.01448)),
-            arc(p,(0.,R_BEND,0.01448),(0.,-1.,0.),(0.,0.,1.)),
-            seg(p,(0.,R_BEND,0.01848),(0.,0.00836,0.01848)))
-        MT=Tessella.MeshTypes
-        errs=Float64[]
-        for h in (0.001,0.0005)
-            ex=bend_geo(PIN_TORUS*PIN_LEG*
-                "v[] = BooleanUnion{ Volume{1}; Delete; }{ Volume{2,3}; Delete; };";
-                mesh_dim=3,h=h)
-            @test isempty(ex.errors)
-            tag=only(keys(ex.model.volumes))
-            part=geo_entity_mesh(ex,3,tag)
-            mesh=part isa MixedMesh ?
-                Tessella.GeoExec._geo_mixed_simplex_mesh(part,"pin") : part
-            @test MT.validate(mesh).ok
-            X=mesh.coords
-            vols=map(1:MT.ntets(mesh)) do k
-                a,b,c,d=(Tuple(X[:,mesh.tets[i,k]]) for i in 1:4)
-                dot3(b.-a,cross3(c.-a,d.-a))/6
-            end
-            @test minimum(vols)>0
-            push!(errs,abs(sum(vols)-exact)/exact)
-            # skin nodes lie on the tube around the pin centreline, or on
-            # the two end disks inside it
-            skin,_=MT.boundary_faces(mesh.tets)
-            off=0.0
-            for j in Set(j for f in skin for j in f)
-                p=Tuple(X[:,j]);d=axis_distance(p)
-                cap=p[3]<=1e-12 || p[2]>=0.00836-1e-12
-                off=max(off,cap ? d-R_TUBE : abs(d-R_TUBE))
-            end
-            @test off<1e-12
-        end
-        @test errs[2]<0.02 && errs[2]<errs[1]/2
+@testset "Meshed coax centre pin" begin
+    exact=bend_volume(pi/2,0.01448+0.00436)
+    cross3(a,b)=(a[2]*b[3]-a[3]*b[2],a[3]*b[1]-a[1]*b[3],a[1]*b[2]-a[2]*b[1])
+    dot3(a,b)=sum(a.*b)
+    function seg(p,a,b)
+        d=b.-a;w=p.-a
+        t=clamp(dot3(w,d)/dot3(d,d),0.0,1.0)
+        return sqrt(dot3(w.-t.*d,w.-t.*d))
     end
+    # quarter arc of the spine: centre C, from C+R·a0 to C+R·a1
+    function arc(p,C,a0,a1)
+        n=cross3(a0,a1);w=p.-C;h=dot3(w,n);q=w.-h.*n
+        dot3(cross3(a0,q),n)>=0 && dot3(cross3(q,a1),n)>=0 ||
+            return Inf
+        return sqrt((sqrt(dot3(q,q))-R_BEND)^2+h^2)
+    end
+    axis_distance(p)=min(seg(p,(0.,0.,0.),(0.,0.,0.01448)),
+        arc(p,(0.,R_BEND,0.01448),(0.,-1.,0.),(0.,0.,1.)),
+        seg(p,(0.,R_BEND,0.01848),(0.,0.00836,0.01848)))
+    MT=Tessella.MeshTypes
+    errs=Float64[]
+    for h in (0.001,0.0005)
+        ex=bend_geo(PIN_TORUS*PIN_LEG*
+            "v[] = BooleanUnion{ Volume{1}; Delete; }{ Volume{2,3}; Delete; };";
+            mesh_dim=3,h=h)
+        @test isempty(ex.errors)
+        tag=only(keys(ex.model.volumes))
+        part=geo_entity_mesh(ex,3,tag)
+        mesh=part isa MixedMesh ?
+            Tessella.GeoExec._geo_mixed_simplex_mesh(part,"pin") : part
+        @test MT.validate(mesh).ok
+        X=mesh.coords
+        vols=map(1:MT.ntets(mesh)) do k
+            a,b,c,d=(Tuple(X[:,mesh.tets[i,k]]) for i in 1:4)
+            dot3(b.-a,cross3(c.-a,d.-a))/6
+        end
+        @test minimum(vols)>0
+        push!(errs,abs(sum(vols)-exact)/exact)
+        # skin nodes lie on the tube around the pin centreline, or on
+        # the two end disks inside it
+        skin,_=MT.boundary_faces(mesh.tets)
+        off=0.0
+        for j in Set(j for f in skin for j in f)
+            p=Tuple(X[:,j]);d=axis_distance(p)
+            cap=p[3]<=1e-12 || p[2]>=0.00836-1e-12
+            off=max(off,cap ? d-R_TUBE : abs(d-R_TUBE))
+        end
+        @test off<1e-12
+    end
+    @test errs[2]<0.02 && errs[2]<errs[1]/2
 end
 end

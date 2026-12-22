@@ -54,13 +54,11 @@ const M=Tessella.Model
         outside=ntuple(axis->axis==open_axis ? hi[axis]+0.25*(hi[axis]-lo[axis]) :
                              0.5*(lo[axis]+hi[axis]),2)
         @test M._model_nurbs_closed_parameters(lateral.patch,outside...)==outside
-        if Base.JLOptions().compile_enabled==1
-            # Taking the parameter back costs no heap object: the bytes are
-            # those of the boxed result, as for a parameter inside the domain.
-            bytes(patch,u,v)=(M._model_nurbs_patch_d2(patch,u,v);
-                              @allocated M._model_nurbs_patch_d2(patch,u,v))
-            @test bytes(g.patch,0.3,1.0+2π)==bytes(g.patch,0.3,1.0)
-        end
+        # Taking the parameter back costs no heap object: the bytes are
+        # those of the boxed result, as for a parameter inside the domain.
+        bytes(patch,u,v)=(M._model_nurbs_patch_d2(patch,u,v);
+                          @allocated M._model_nurbs_patch_d2(patch,u,v))
+        @test bytes(g.patch,0.3,1.0+2π)==bytes(g.patch,0.3,1.0)
     finally
         A.finalize()
     end

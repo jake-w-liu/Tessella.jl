@@ -98,7 +98,6 @@ end
     end
 end
 
-if Base.JLOptions().compile_enabled!=3
 @testset "Repeated family query allocation growth stays linear" begin
     A.initialize()
     allocations=Int[]
@@ -126,6 +125,5 @@ if Base.JLOptions().compile_enabled!=3
         @test allocations[3]<=2.15*allocations[2]+65536
         println("Repeated family public query allocation sweep: ",allocations)
     finally A.finalize() end
-end
 end
 end

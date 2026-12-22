@@ -41,9 +41,7 @@ end
     end
     @test all(values==repeat(expected,8) for values in actual)
     cache_checksum(field,points,2)
-    if Base.JLOptions().compile_enabled!=3
-        @test (@allocated cache_checksum(field,points,100))==0
-    end
+    @test (@allocated cache_checksum(field,points,100))==0
 end
 
 @testset "volume boundary extension installs its private reuse cache" begin

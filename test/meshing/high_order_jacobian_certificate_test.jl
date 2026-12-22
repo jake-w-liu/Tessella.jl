@@ -30,10 +30,8 @@
 #                mixed first-order block set round-trips through MSH write/read
 #                with a stable CRC.
 #
-# Cost note: each family's determinant space is built once per process. Under
-# --compile=min the tet/hex/pri/pyr builds cost roughly 30–100 s; the runner
-# keeps one cell per family per case and shares the cached rules between the
-# verdict, validation and generation sections.
+# Each family's determinant space is built once per process, so the sections
+# below share one cell per family and case.
 
 using Test
 using LinearAlgebra: det

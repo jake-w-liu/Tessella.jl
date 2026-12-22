@@ -13,52 +13,50 @@ const A=Tessella.API
 # Interpreted these take over half an hour (the fitted ellipse pcurves and
 # the sphere): compiled runs only.
 @testset "OCC Booleans of crossed cylinders of equal radius" begin
-  if Base.JLOptions().compile_enabled==1
-    r=1.4*0.7;L=5.6
-    cyl=π*r^2*L;common=16r^3/3
-    function run(f,n)
-        A.initialize()
-        try
-            A.option("General.Terminal",0)
-            occ=A.model.occ
-            occ.add_cylinder(-L/2,0,0,L,0,0,r;tag=4)
-            occ.add_cylinder(0,-L/2,0,0,L,0,r;tag=5)
-            n==3 && occ.add_cylinder(0,0,-L/2,0,0,L,r;tag=6)
-            occ.synchronize()
-            f(occ)
-        finally
-            A.finalize()
-        end
-    end
-    run(2) do occ
-        out,_=occ.fuse([(3,4)],[(3,5)];tag=7)
-        @test out==[(3,7)]
-        @test occ.get_mass(3,7)≈2cyl-common rtol=1e-8
-        @test Tuple(length(occ.get_entities(d)) for d in 0:3)==(8,14,8,1)
-    end
-    run(2) do occ
-        out,images=occ.fragment([(3,4)],[(3,5)])
-        @test length(out)==5
-        ms=sort([occ.get_mass(3,t) for (_,t) in out])
-        @test ms≈sort([fill((cyl-common)/2,4);common]) rtol=1e-8
-        @test images==[[(3,1),(3,2),(3,3)],[(3,4),(3,2),(3,5)]]
-        @test Tuple(length(occ.get_entities(d)) for d in 0:3)==(8,14,12,5)
-    end
-    run(3) do occ
-        out,_=occ.fuse([(3,4)],[(3,5),(3,6)];tag=7)
-        @test out==[(3,7)]
-        @test occ.get_mass(3,7)≈3cyl-3common+8*(2-sqrt(2))*r^3 rtol=1e-8
-        # boolean.geo's last step: (box ∩ sphere) less the cross. The box
-        # face around each cylinder is an annulus whose interior probe sat
-        # in the hole ("cannot orient boolean result face"). Gmsh 4.15.2:
-        # 3.98182885452
-        occ.add_box(-1.4,-1.4,-1.4,2.8,2.8,2.8;tag=1)
-        occ.add_sphere(0,0,0,1.75;tag=2)
-        occ.intersect([(3,1)],[(3,2)];tag=3)
-        out,_=occ.cut([(3,3)],[(3,7)];tag=8)
-        @test out==[(3,8)]
-        @test occ.get_mass(3,8)≈3.98182885452 rtol=1e-6
-    end
+  r=1.4*0.7;L=5.6
+  cyl=π*r^2*L;common=16r^3/3
+  function run(f,n)
+      A.initialize()
+      try
+          A.option("General.Terminal",0)
+          occ=A.model.occ
+          occ.add_cylinder(-L/2,0,0,L,0,0,r;tag=4)
+          occ.add_cylinder(0,-L/2,0,0,L,0,r;tag=5)
+          n==3 && occ.add_cylinder(0,0,-L/2,0,0,L,r;tag=6)
+          occ.synchronize()
+          f(occ)
+      finally
+          A.finalize()
+      end
+  end
+  run(2) do occ
+      out,_=occ.fuse([(3,4)],[(3,5)];tag=7)
+      @test out==[(3,7)]
+      @test occ.get_mass(3,7)≈2cyl-common rtol=1e-8
+      @test Tuple(length(occ.get_entities(d)) for d in 0:3)==(8,14,8,1)
+  end
+  run(2) do occ
+      out,images=occ.fragment([(3,4)],[(3,5)])
+      @test length(out)==5
+      ms=sort([occ.get_mass(3,t) for (_,t) in out])
+      @test ms≈sort([fill((cyl-common)/2,4);common]) rtol=1e-8
+      @test images==[[(3,1),(3,2),(3,3)],[(3,4),(3,2),(3,5)]]
+      @test Tuple(length(occ.get_entities(d)) for d in 0:3)==(8,14,12,5)
+  end
+  run(3) do occ
+      out,_=occ.fuse([(3,4)],[(3,5),(3,6)];tag=7)
+      @test out==[(3,7)]
+      @test occ.get_mass(3,7)≈3cyl-3common+8*(2-sqrt(2))*r^3 rtol=1e-8
+      # boolean.geo's last step: (box ∩ sphere) less the cross. The box
+      # face around each cylinder is an annulus whose interior probe sat
+      # in the hole ("cannot orient boolean result face"). Gmsh 4.15.2:
+      # 3.98182885452
+      occ.add_box(-1.4,-1.4,-1.4,2.8,2.8,2.8;tag=1)
+      occ.add_sphere(0,0,0,1.75;tag=2)
+      occ.intersect([(3,1)],[(3,2)];tag=3)
+      out,_=occ.cut([(3,3)],[(3,7)];tag=8)
+      @test out==[(3,8)]
+      @test occ.get_mass(3,8)≈3.98182885452 rtol=1e-6
   end
 end
 
@@ -69,22 +67,20 @@ end
 # 4.15.2 gives 1.8669200576 and 1.3014335187, off in the sixth digit. The
 # section is a traced curve, minutes when interpreted: compiled runs only.
 @testset "OCC Booleans of two crossed cylinders" begin
-    if Base.JLOptions().compile_enabled==1
-        common=0.2693703275
-        for (operation,exact) in ((:fuse,π/2+0.18π-common),
-                (:cut,π/2-common),(:intersect,common))
-            A.initialize()
-            try
-                A.option("General.Terminal",0)
-                occ=A.model.occ
-                upright=occ.add_cylinder(0,0,0,0,0,2,0.5)
-                across=occ.add_cylinder(-1,0,1,2,0,0,0.3)
-                out,_=getproperty(occ,operation)([(3,upright)],[(3,across)])
-                @test length(out)==1
-                @test occ.get_mass(3,out[1][2])≈exact atol=2e-6
-            finally
-                A.finalize()
-            end
+    common=0.2693703275
+    for (operation,exact) in ((:fuse,π/2+0.18π-common),
+            (:cut,π/2-common),(:intersect,common))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            upright=occ.add_cylinder(0,0,0,0,0,2,0.5)
+            across=occ.add_cylinder(-1,0,1,2,0,0,0.3)
+            out,_=getproperty(occ,operation)([(3,upright)],[(3,across)])
+            @test length(out)==1
+            @test occ.get_mass(3,out[1][2])≈exact atol=2e-6
+        finally
+            A.finalize()
         end
     end
 end
@@ -212,99 +208,97 @@ end
 end
 
 @testset "OCC sections at physical component scales" begin
-    if Base.JLOptions().compile_enabled==1
-        for radius in (0.0003,0.001), tee in (false,true)
-            A.initialize()
-            try
-                A.option("General.Terminal",0)
-                occ=A.model.occ
-                len=0.003
-                y=tee ? -len : 0.0
-                dy=tee ? 2len : -len
-                body=occ.add_cylinder(0,y,0,0,dy,0,radius)
-                branch=occ.add_cylinder(0,0,0,0,0,len,radius)
-                result,_=occ.fuse([(3,body)],[(3,branch)])
-                # Half or one quarter of a Steinmetz solid is shared.
-                common=(tee ? 8 : 4)*radius^3/3
-                expected=π*radius^2*(abs(dy)+len)-common
-                @test length(result)==1
-                @test occ.get_mass(only(result)...)≈expected rtol=5e-7
-            finally
-                A.finalize()
-            end
-        end
-        # The two sections must not inherit a tolerance proportional to
-        # their distance from the origin. The common cap is bisected.
-        # Away from the origin the two section ellipses once cut each other
-        # at every rounding sign change of a level field that vanishes on
-        # both (a vertex every few degrees, then "duplicate forward
-        # pcurve"), and the branch's base cap, tangent to the body at two
-        # points, left a rounding-sized chord as a stray section edge.
-        @testset "translated tee r=$r offset=$offset reversed=$reversed" for
-                (r,offset,reversed) in ((0.3,0.0,false),(0.3,100.0,true),
-                (3e-4,1.0,true),(3e-5,13.37,false),(3e-6,0.0,true),(3e-6,100.0,false))
-            A.initialize()
-            try
-                A.option("General.Terminal",0)
-                occ=A.model.occ
-                a=occ.add_cylinder(offset,offset-3r,offset,0,6r,0,r)
-                b=occ.add_cylinder(offset,offset,offset,0,0,3r,r)
-                objects,tools=reversed ? ([(3,b)],[(3,a)]) : ([(3,a)],[(3,b)])
-                result,images=occ.fuse(objects,tools)
-                # Gmsh 4.15.2 returns the same images and 7/10/5/1 entities.
-                @test result==[(3,1)]
-                @test images==(reversed ? [Tuple{Int,Int}[],[(3,1)]] :
-                                          [[(3,1)],Tuple{Int,Int}[]])
-                occ.synchronize()
-                @test Tuple(length(occ.get_entities(d)) for d in 0:3)==(7,10,5,1)
-                expected=(9π-8/3)*r^3
-                @test occ.get_mass(3,1)≈expected rtol=5e-7
-                center=occ.get_center_of_mass(3,1)
-                # Relative to the radius, or the rounding of the offset.
-                ctol=max(1e-9*r,16eps(offset))
-                @test center[1]≈offset atol=ctol
-                @test center[2]≈offset atol=ctol
-                # The upper half has first moment
-                # ∫₋ᵣʳ (r²-x²)^(3/2) dx = 3πr⁴/8 about the base.
-                @test center[3]≈offset+(4.5π-3π/8)*r^4/expected atol=ctol
-            finally
-                A.finalize()
-            end
-        end
-        # A traced section must not be fitted to a tolerance proportional
-        # to its distance from the origin: at an offset of 100 this ball
-        # lost 1.5e-5 of its volume. Its part outside the 0.3 cylinder is
-        # ∫ (π s² - lens(0.3,s,0.25)) dz with s² = 0.1² - z², integrated to
-        # 30 digits.
-        for offset in (0.0,1.0,100.0)
-            A.initialize()
-            try
-                A.option("General.Terminal",0)
-                occ=A.model.occ
-                wall=occ.add_cylinder(offset,offset,offset,0,0,1,0.3)
-                ball=occ.add_sphere(offset+0.25,offset,offset+0.5,0.1)
-                result,_=occ.fuse([(3,wall)],[(3,ball)])
-                @test occ.get_mass(only(result)...)≈0.28348235080967839 rtol=2e-6
-            finally
-                A.finalize()
-            end
-        end
+    for radius in (0.0003,0.001), tee in (false,true)
         A.initialize()
         try
             A.option("General.Terminal",0)
             occ=A.model.occ
-            # A right-angle trace, including the 7.5 μm × 2 μm end strips
-            # created by the overlapping stock.
-            w=15e-6
-            t=2e-6
-            a=occ.add_box(-w/2,0,-t/2,w,5w,t)
-            b=occ.add_box(0,-w/2,-t/2,10w,w,t)
-            out,_=occ.fuse([(3,a)],[(3,b)])
-            @test length(out)==1
-            @test occ.get_mass(only(out)...)≈(15-1/4)*t*w^2 rtol=1e-8
+            len=0.003
+            y=tee ? -len : 0.0
+            dy=tee ? 2len : -len
+            body=occ.add_cylinder(0,y,0,0,dy,0,radius)
+            branch=occ.add_cylinder(0,0,0,0,0,len,radius)
+            result,_=occ.fuse([(3,body)],[(3,branch)])
+            # Half or one quarter of a Steinmetz solid is shared.
+            common=(tee ? 8 : 4)*radius^3/3
+            expected=π*radius^2*(abs(dy)+len)-common
+            @test length(result)==1
+            @test occ.get_mass(only(result)...)≈expected rtol=5e-7
         finally
             A.finalize()
         end
+    end
+    # The two sections must not inherit a tolerance proportional to
+    # their distance from the origin. The common cap is bisected.
+    # Away from the origin the two section ellipses once cut each other
+    # at every rounding sign change of a level field that vanishes on
+    # both (a vertex every few degrees, then "duplicate forward
+    # pcurve"), and the branch's base cap, tangent to the body at two
+    # points, left a rounding-sized chord as a stray section edge.
+    @testset "translated tee r=$r offset=$offset reversed=$reversed" for
+            (r,offset,reversed) in ((0.3,0.0,false),(0.3,100.0,true),
+            (3e-4,1.0,true),(3e-5,13.37,false),(3e-6,0.0,true),(3e-6,100.0,false))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            a=occ.add_cylinder(offset,offset-3r,offset,0,6r,0,r)
+            b=occ.add_cylinder(offset,offset,offset,0,0,3r,r)
+            objects,tools=reversed ? ([(3,b)],[(3,a)]) : ([(3,a)],[(3,b)])
+            result,images=occ.fuse(objects,tools)
+            # Gmsh 4.15.2 returns the same images and 7/10/5/1 entities.
+            @test result==[(3,1)]
+            @test images==(reversed ? [Tuple{Int,Int}[],[(3,1)]] :
+                                      [[(3,1)],Tuple{Int,Int}[]])
+            occ.synchronize()
+            @test Tuple(length(occ.get_entities(d)) for d in 0:3)==(7,10,5,1)
+            expected=(9π-8/3)*r^3
+            @test occ.get_mass(3,1)≈expected rtol=5e-7
+            center=occ.get_center_of_mass(3,1)
+            # Relative to the radius, or the rounding of the offset.
+            ctol=max(1e-9*r,16eps(offset))
+            @test center[1]≈offset atol=ctol
+            @test center[2]≈offset atol=ctol
+            # The upper half has first moment
+            # ∫₋ᵣʳ (r²-x²)^(3/2) dx = 3πr⁴/8 about the base.
+            @test center[3]≈offset+(4.5π-3π/8)*r^4/expected atol=ctol
+        finally
+            A.finalize()
+        end
+    end
+    # A traced section must not be fitted to a tolerance proportional
+    # to its distance from the origin: at an offset of 100 this ball
+    # lost 1.5e-5 of its volume. Its part outside the 0.3 cylinder is
+    # ∫ (π s² - lens(0.3,s,0.25)) dz with s² = 0.1² - z², integrated to
+    # 30 digits.
+    for offset in (0.0,1.0,100.0)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            wall=occ.add_cylinder(offset,offset,offset,0,0,1,0.3)
+            ball=occ.add_sphere(offset+0.25,offset,offset+0.5,0.1)
+            result,_=occ.fuse([(3,wall)],[(3,ball)])
+            @test occ.get_mass(only(result)...)≈0.28348235080967839 rtol=2e-6
+        finally
+            A.finalize()
+        end
+    end
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        # A right-angle trace, including the 7.5 μm × 2 μm end strips
+        # created by the overlapping stock.
+        w=15e-6
+        t=2e-6
+        a=occ.add_box(-w/2,0,-t/2,w,5w,t)
+        b=occ.add_box(0,-w/2,-t/2,10w,w,t)
+        out,_=occ.fuse([(3,a)],[(3,b)])
+        @test length(out)==1
+        @test occ.get_mass(only(out)...)≈(15-1/4)*t*w^2 rtol=1e-8
+    finally
+        A.finalize()
     end
 end
 
@@ -315,46 +309,44 @@ end
 # ellipses, merging the two legs into one cylindrical face. Our opposite seams
 # keep a separate chart for each leg and one extra quarter-circle edge.
 @testset "Extending an elbow to a tee" begin
-    if Base.JLOptions().compile_enabled==1
-        for (r,o,angle,reversed) in ((0.002,0.,0.,false),(3e-6,100.,0.,true),(3e-6,0.,5.,true),
-                (3e-6,100.,5.,false),(3e-6,0.,15.,false),(3e-6,100.,15.,true))
-            A.initialize()
-            try
-                A.option("General.Terminal",0)
-                occ=A.model.occ
-                dx,dy=3r*sind(angle),3r*cosd(angle)
-                occ.add_cylinder(o,o,o,-dx,-dy,0,r;tag=1)
-                occ.add_cylinder(o,o,o,0,0,3r,r;tag=2)
-                occ.add_cylinder(o,o,o,dx,dy,0,r;tag=3)
-                elbow,_=occ.fuse([(3,1)],[(3,2)])
-                leg=[(3,3)]
-                result,_=reversed ? occ.fuse(leg,elbow) : occ.fuse(elbow,leg)
-                occ.synchronize()
-                @test length(A.model.get_entities(0))==8
-                @test occ.get_mass(only(result)...)≈(9π-8/3)*r^3 rtol=5e-8
-                faces=A.model.get_boundary(result,false,true)
-                @test isempty(A.model.get_boundary(faces,true,true))
-                curves=A.model.get_entities(1)
-                lengths=[occ.get_mass(c...) for c in curves]
-                @test all(x->isfinite(x) && x>0,lengths)
-                ellipses=[x for (c,x) in zip(curves,lengths)
-                          if A.model.get_type(c...)=="Ellipse"]
-                # Gmsh quarter-ellipse arc length for semiaxes √2r and r.
-                quarter=1.91009889451875r
-                if iszero(angle)
-                    @test length(ellipses)==4
-                    @test all(x->isapprox(x,quarter;rtol=1e-8),ellipses)
-                else
-                    # Turning the horizontal arms moves the vertical cylinder's
-                    # seam into one of the four intersection arcs, splitting it.
-                    sort!(ellipses)
-                    @test length(ellipses)==5
-                    @test all(x->isapprox(x,quarter;rtol=1e-8),ellipses[3:end])
-                    @test sum(ellipses[1:2])≈quarter rtol=1e-8
-                end
-            finally
-                A.finalize()
+    for (r,o,angle,reversed) in ((0.002,0.,0.,false),(3e-6,100.,0.,true),(3e-6,0.,5.,true),
+            (3e-6,100.,5.,false),(3e-6,0.,15.,false),(3e-6,100.,15.,true))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            dx,dy=3r*sind(angle),3r*cosd(angle)
+            occ.add_cylinder(o,o,o,-dx,-dy,0,r;tag=1)
+            occ.add_cylinder(o,o,o,0,0,3r,r;tag=2)
+            occ.add_cylinder(o,o,o,dx,dy,0,r;tag=3)
+            elbow,_=occ.fuse([(3,1)],[(3,2)])
+            leg=[(3,3)]
+            result,_=reversed ? occ.fuse(leg,elbow) : occ.fuse(elbow,leg)
+            occ.synchronize()
+            @test length(A.model.get_entities(0))==8
+            @test occ.get_mass(only(result)...)≈(9π-8/3)*r^3 rtol=5e-8
+            faces=A.model.get_boundary(result,false,true)
+            @test isempty(A.model.get_boundary(faces,true,true))
+            curves=A.model.get_entities(1)
+            lengths=[occ.get_mass(c...) for c in curves]
+            @test all(x->isfinite(x) && x>0,lengths)
+            ellipses=[x for (c,x) in zip(curves,lengths)
+                      if A.model.get_type(c...)=="Ellipse"]
+            # Gmsh quarter-ellipse arc length for semiaxes √2r and r.
+            quarter=1.91009889451875r
+            if iszero(angle)
+                @test length(ellipses)==4
+                @test all(x->isapprox(x,quarter;rtol=1e-8),ellipses)
+            else
+                # Turning the horizontal arms moves the vertical cylinder's
+                # seam into one of the four intersection arcs, splitting it.
+                sort!(ellipses)
+                @test length(ellipses)==5
+                @test all(x->isapprox(x,quarter;rtol=1e-8),ellipses[3:end])
+                @test sum(ellipses[1:2])≈quarter rtol=1e-8
             end
+        finally
+            A.finalize()
         end
     end
 end
@@ -378,95 +370,93 @@ end
 # s² = 0.1² - z², integrated to 30 digits (mpmath); Gmsh 4.15.2 agrees to
 # 4e-7 (d = 0.25) and 3e-9 (d = 0.3) and gives the entity counts.
 @testset "Cylinder and ball contacts across offsets and scales" begin
-    if Base.JLOptions().compile_enabled==1
-        function boolean(op,s,o,cylinder,ball)
-            A.initialize()
+    function boolean(op,s,o,cylinder,ball)
+        A.initialize()
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        a=occ.add_cylinder((o.+s.*cylinder[1:3])...,(s.*cylinder[4:6])...,s*cylinder[7])
+        b=occ.add_sphere((o.+s.*ball[1:3])...,s*ball[4])
+        out,_=getproperty(occ,op)([(3,a)],[(3,b)])
+        occ.synchronize()
+        return out,occ
+    end
+    counts()=Tuple(length(A.model.get_entities(d)) for d in 0:3)
+    # The volume was measured about the global origin (0.4% lost for
+    # a 1e-4 ball at an offset of 1000) and the section fitted to a
+    # tolerance growing with the offset; offset 1000 failed outright.
+    for (s,o) in ((1.0,0.0),(1.0,1000.0),(1e-3,100.0),(1e-3,1000.0))
+        try
+            out,occ=boolean(:fuse,s,o,(0,0,0,0,0,1,0.3),(0.25,0,0.5,0.1))
+            @test out==[(3,1)] && counts()==(5,7,4,1)
+            @test occ.get_mass(3,1)≈0.28348235080967839*s^3 rtol=3e-8
+        finally
+            A.finalize()
+        end
+    end
+    # Through both poles: the longitude jumps by π there, and the trace
+    # never fitted ("tensor×analytic section trace did not converge").
+    poles=Dict(:fuse=>(0.284968939022972755,(4,10,4,1)),
+               :cut=>(0.280780148818186364,(4,8,4,1)),
+               :intersect=>(0.00196319000489502734,(2,5,3,1)))
+    for o in (0.0,100.0), (op,(exact,n)) in poles
+        try
+            out,occ=boolean(op,1.0,o,(0,0,0,0,0,1,0.3),(0.3,0,0.5,0.1))
+            # Gmsh splits each pole once more on its rebuilt face: 8 curves.
+            @test counts()==n
+            @test occ.get_mass(only(out)...)≈exact rtol=3e-7
+        finally
+            A.finalize()
+        end
+    end
+    # An equal ball on the axis touches the wall along a great circle
+    # ("tangent cylinder×sphere contact is unsupported"). Gmsh 4.15.2
+    # entity counts for the fuse, cut and intersection.
+    r=0.1;cap=2π*r^3/3;cyl=π*r^2
+    slab=π*(r^3/2-r^3/24)
+    for (cylinder,ball,parts,n) in (
+            ((0,0,0,0,0,1,r),(0,0,1,r),(cap,cyl-cap,cyl+cap),((2,3,2,1),(3,5,3,1),(3,5,3,1))),
+            ((0,0,0,0,0,1,r),(0,0,0,r),(cap,cyl-cap,cyl+cap),((2,3,2,1),(3,5,3,1),(3,5,3,1))),
+            ((0,0,0,1,0,0,r),(1,0,0,r),(cap,cyl-cap,cyl+cap),((2,4,2,1),(3,6,3,1),nothing)),
+            ((0,0,0,0,0,r/2,r),(0,0,r/2,r),(slab,cyl*r/2-slab,cyl*r/2+4π*r^3/3-slab),
+             ((2,3,3,1),(3,5,3,1),(5,8,4,1)))),
+        o in (0.0,100.0), (k,op) in enumerate((:intersect,:cut,:fuse))
+        try
+            out,occ=boolean(op,1.0,o,cylinder,ball)
+            @test length(out)==1
+            @test occ.get_mass(only(out)...)≈parts[k] rtol=1e-9
+            n[k]===nothing || @test counts()==n[k]
+        finally
+            A.finalize()
+        end
+    end
+    # Radii equal to 1e-9 of their size share the two section ellipses;
+    # 1e-7 apart they do not (an absolute 1e-9 once merged 3e-6 and
+    # 3.0000003e-6 and missed the volume by 2e-5).
+    common(R,ρ)=(n=4000;h=(π/2)/n;8h/3*sum((i==0 || i==n ? 1 : iseven(i) ? 2 : 4)*
+        sqrt(R^2-ρ^2*sin(i*h)^2)*ρ^2*cos(i*h)^2 for i in 0:n))
+    for (r,δ) in ((3e-3,1e-7),(3e-3,1e-4),(3e-6,1e-7)), o in (0.0,100.0)
+        R=r*(1+δ)
+        A.initialize()
+        try
             A.option("General.Terminal",0)
             occ=A.model.occ
-            a=occ.add_cylinder((o.+s.*cylinder[1:3])...,(s.*cylinder[4:6])...,s*cylinder[7])
-            b=occ.add_sphere((o.+s.*ball[1:3])...,s*ball[4])
-            out,_=getproperty(occ,op)([(3,a)],[(3,b)])
-            occ.synchronize()
-            return out,occ
-        end
-        counts()=Tuple(length(A.model.get_entities(d)) for d in 0:3)
-        # The volume was measured about the global origin (0.4% lost for
-        # a 1e-4 ball at an offset of 1000) and the section fitted to a
-        # tolerance growing with the offset; offset 1000 failed outright.
-        for (s,o) in ((1.0,0.0),(1.0,1000.0),(1e-3,100.0),(1e-3,1000.0))
-            try
-                out,occ=boolean(:fuse,s,o,(0,0,0,0,0,1,0.3),(0.25,0,0.5,0.1))
-                @test out==[(3,1)] && counts()==(5,7,4,1)
-                @test occ.get_mass(3,1)≈0.28348235080967839*s^3 rtol=3e-8
-            finally
-                A.finalize()
+            a=occ.add_cylinder(o,o-3r,o,0,6r,0,R)
+            b=occ.add_cylinder(o,o,o,0,0,3r,r)
+            exact=6r*π*R^2+3r*π*r^2-common(R,r)/2
+            result=try
+                first(occ.fuse([(3,a)],[(3,b)]))
+            catch err
+                # The 3 μm pair is still refused (its near-tangent
+                # trace at an offset of 100 duplicates a pcurve), but
+                # never answered with a wrong volume.
+                (r,δ)==(3e-6,1e-7) || rethrow()
+                nothing
             end
-        end
-        # Through both poles: the longitude jumps by π there, and the trace
-        # never fitted ("tensor×analytic section trace did not converge").
-        poles=Dict(:fuse=>(0.284968939022972755,(4,10,4,1)),
-                   :cut=>(0.280780148818186364,(4,8,4,1)),
-                   :intersect=>(0.00196319000489502734,(2,5,3,1)))
-        for o in (0.0,100.0), (op,(exact,n)) in poles
-            try
-                out,occ=boolean(op,1.0,o,(0,0,0,0,0,1,0.3),(0.3,0,0.5,0.1))
-                # Gmsh splits each pole once more on its rebuilt face: 8 curves.
-                @test counts()==n
-                @test occ.get_mass(only(out)...)≈exact rtol=3e-7
-            finally
-                A.finalize()
-            end
-        end
-        # An equal ball on the axis touches the wall along a great circle
-        # ("tangent cylinder×sphere contact is unsupported"). Gmsh 4.15.2
-        # entity counts for the fuse, cut and intersection.
-        r=0.1;cap=2π*r^3/3;cyl=π*r^2
-        slab=π*(r^3/2-r^3/24)
-        for (cylinder,ball,parts,n) in (
-                ((0,0,0,0,0,1,r),(0,0,1,r),(cap,cyl-cap,cyl+cap),((2,3,2,1),(3,5,3,1),(3,5,3,1))),
-                ((0,0,0,0,0,1,r),(0,0,0,r),(cap,cyl-cap,cyl+cap),((2,3,2,1),(3,5,3,1),(3,5,3,1))),
-                ((0,0,0,1,0,0,r),(1,0,0,r),(cap,cyl-cap,cyl+cap),((2,4,2,1),(3,6,3,1),nothing)),
-                ((0,0,0,0,0,r/2,r),(0,0,r/2,r),(slab,cyl*r/2-slab,cyl*r/2+4π*r^3/3-slab),
-                 ((2,3,3,1),(3,5,3,1),(5,8,4,1)))),
-            o in (0.0,100.0), (k,op) in enumerate((:intersect,:cut,:fuse))
-            try
-                out,occ=boolean(op,1.0,o,cylinder,ball)
-                @test length(out)==1
-                @test occ.get_mass(only(out)...)≈parts[k] rtol=1e-9
-                n[k]===nothing || @test counts()==n[k]
-            finally
-                A.finalize()
-            end
-        end
-        # Radii equal to 1e-9 of their size share the two section ellipses;
-        # 1e-7 apart they do not (an absolute 1e-9 once merged 3e-6 and
-        # 3.0000003e-6 and missed the volume by 2e-5).
-        common(R,ρ)=(n=4000;h=(π/2)/n;8h/3*sum((i==0 || i==n ? 1 : iseven(i) ? 2 : 4)*
-            sqrt(R^2-ρ^2*sin(i*h)^2)*ρ^2*cos(i*h)^2 for i in 0:n))
-        for (r,δ) in ((3e-3,1e-7),(3e-3,1e-4),(3e-6,1e-7)), o in (0.0,100.0)
-            R=r*(1+δ)
-            A.initialize()
-            try
-                A.option("General.Terminal",0)
-                occ=A.model.occ
-                a=occ.add_cylinder(o,o-3r,o,0,6r,0,R)
-                b=occ.add_cylinder(o,o,o,0,0,3r,r)
-                exact=6r*π*R^2+3r*π*r^2-common(R,r)/2
-                result=try
-                    first(occ.fuse([(3,a)],[(3,b)]))
-                catch err
-                    # The 3 μm pair is still refused (its near-tangent
-                    # trace at an offset of 100 duplicates a pcurve), but
-                    # never answered with a wrong volume.
-                    (r,δ)==(3e-6,1e-7) || rethrow()
-                    nothing
-                end
-                (r,δ)==(3e-6,1e-7) || @test result!==nothing
-                result===nothing ||
-                    @test occ.get_mass(only(result)...)≈exact rtol=1e-8
-            finally
-                A.finalize()
-            end
+            (r,δ)==(3e-6,1e-7) || @test result!==nothing
+            result===nothing ||
+                @test occ.get_mass(only(result)...)≈exact rtol=1e-8
+        finally
+            A.finalize()
         end
     end
 end
@@ -517,42 +507,40 @@ Rotate { {0, 1, 0}, {0, 0.004, 0.01448}, 1.5707963267948966 } { Volume{t}; }
 Rotate { {1, 0, 0}, {0, 0.004, 0.01448}, 3.1415926535897931 } { Volume{t}; }
 """
 @testset "Torus pin bend in its dielectric fill at millimetre scale" begin
-    if Base.JLOptions().compile_enabled==1
-        function fragment_volumes(geo)
-            path,io=mktemp()
-            write(io,geo);close(io)
-            A.initialize()
-            try
-                A.option("General.Terminal",0)
-                A.open(path)
-                occ=A.model.occ
-                return sort([occ.get_mass(3,t) for (_,t) in A.model.get_entities(3)])
-            finally
-                A.finalize()
-                rm(path;force=true)
-            end
+    function fragment_volumes(geo)
+        path,io=mktemp()
+        write(io,geo);close(io)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.open(path)
+            occ=A.model.occ
+            return sort([occ.get_mass(3,t) for (_,t) in A.model.get_entities(3)])
+        finally
+            A.finalize()
+            rm(path;force=true)
         end
-        fill="f = newv; Cylinder(f) = {0, -0.004, 0.01848, 0, 0.01236, 0, 0.00351};\n"
-        male="m = newv; Cylinder(m) = {0, 0, 0, 0, 0, 0.02348, 0.00351};\n"
-        for (tools,gmsh) in ((fill,[4.1858e-9,4.1419615e-8,4.36970907e-7]),
-                             (male*fill,[4.185792e-9,4.1419659e-8,4.78390533e-7,
-                                         8.67367532e-7]))
-            names=occursin("m = newv",tools) ? "m" : "f"
-            ms=fragment_volumes(COAX_BEND_PIN*tools*
-                "BooleanFragments{ Volume{t}; Delete; }{ Volume{$names}; Delete; }\n")
-            @test length(ms)==length(gmsh)
-            length(ms)==length(gmsh) && @test ms≈sort(gmsh) rtol=5e-6
-        end
-        ms=fragment_volumes(COAX_BEND_FRAGMENT)
-        gmsh=sort([1.02256076e-7,7.4213504e-8,3.89108578e-7,5.869698674e-6,
-                   8.59680493e-7,1.4465344e-7,1.02256076e-7,8.6792064e-8,
-                   1.19587615e-7,7.4213504e-8,5.07495327e-7,8.6792064e-8,
-                   1.19587615e-7])
-        @test length(ms)==13
-        # The fill and the shield split their 3e-11 m³ interface
-        # differently from Gmsh (6.5e-5 and 8e-6), as before.
-        length(ms)==13 && @test all(abs.(ms.-gmsh)./gmsh.<1e-4)
     end
+    fill="f = newv; Cylinder(f) = {0, -0.004, 0.01848, 0, 0.01236, 0, 0.00351};\n"
+    male="m = newv; Cylinder(m) = {0, 0, 0, 0, 0, 0.02348, 0.00351};\n"
+    for (tools,gmsh) in ((fill,[4.1858e-9,4.1419615e-8,4.36970907e-7]),
+                         (male*fill,[4.185792e-9,4.1419659e-8,4.78390533e-7,
+                                     8.67367532e-7]))
+        names=occursin("m = newv",tools) ? "m" : "f"
+        ms=fragment_volumes(COAX_BEND_PIN*tools*
+            "BooleanFragments{ Volume{t}; Delete; }{ Volume{$names}; Delete; }\n")
+        @test length(ms)==length(gmsh)
+        length(ms)==length(gmsh) && @test ms≈sort(gmsh) rtol=5e-6
+    end
+    ms=fragment_volumes(COAX_BEND_FRAGMENT)
+    gmsh=sort([1.02256076e-7,7.4213504e-8,3.89108578e-7,5.869698674e-6,
+               8.59680493e-7,1.4465344e-7,1.02256076e-7,8.6792064e-8,
+               1.19587615e-7,7.4213504e-8,5.07495327e-7,8.6792064e-8,
+               1.19587615e-7])
+    @test length(ms)==13
+    # The fill and the shield split their 3e-11 m³ interface
+    # differently from Gmsh (6.5e-5 and 8e-6), as before.
+    length(ms)==13 && @test all(abs.(ms.-gmsh)./gmsh.<1e-4)
 end
 
 # A Boolean that fails inside an opened script must not leave its operands
@@ -585,30 +573,28 @@ end
 end
 
 @testset "nested T-junctions share the two terminal annuli" begin
-    if Base.JLOptions().compile_enabled==1
-        A.initialize()
-        try
-            A.option("General.Terminal",0)
-            occ=A.model.occ
-            junctions=Tuple{Int,Int}[]
-            for (r,h) in ((0.001,0.006),(0.0003,0.005))
-                body=occ.add_cylinder(0,-0.003,0,0,h,0,r)
-                branch=occ.add_cylinder(0,0,0,0,0,0.003,r)
-                fused,_=occ.fuse([(3,body)],[(3,branch)])
-                push!(junctions,only(fused))
-            end
-            result,_=occ.fragment(junctions,Tuple{Int,Int}[])
-            @test length(result)==2
-            total=π*0.001^2*0.009-8*0.001^3/3
-            pin=π*0.0003^2*0.008-8*0.0003^3/3
-            @test sort([occ.get_mass(dt...) for dt in result])≈[pin,total-pin] rtol=5e-7
-            occ.synchronize()
-            annulus=π*(0.001^2-0.0003^2)
-            @test count(dt->isapprox(occ.get_mass(dt...),annulus;rtol=1e-7),
-                        occ.get_entities(2))==2
-        finally
-            A.finalize()
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        junctions=Tuple{Int,Int}[]
+        for (r,h) in ((0.001,0.006),(0.0003,0.005))
+            body=occ.add_cylinder(0,-0.003,0,0,h,0,r)
+            branch=occ.add_cylinder(0,0,0,0,0,0.003,r)
+            fused,_=occ.fuse([(3,body)],[(3,branch)])
+            push!(junctions,only(fused))
         end
+        result,_=occ.fragment(junctions,Tuple{Int,Int}[])
+        @test length(result)==2
+        total=π*0.001^2*0.009-8*0.001^3/3
+        pin=π*0.0003^2*0.008-8*0.0003^3/3
+        @test sort([occ.get_mass(dt...) for dt in result])≈[pin,total-pin] rtol=5e-7
+        occ.synchronize()
+        annulus=π*(0.001^2-0.0003^2)
+        @test count(dt->isapprox(occ.get_mass(dt...),annulus;rtol=1e-7),
+                    occ.get_entities(2))==2
+    finally
+        A.finalize()
     end
 end
 
@@ -621,27 +607,25 @@ end
 # closed solid with Gmsh 4.15.2's five faces and volume (the same unions
 # there; the fitted sections hold it to 1e-7).
 @testset "Ball joint between two rods" begin
-    if Base.JLOptions().compile_enabled==1
-        A.initialize()
-        try
-            A.option("General.Terminal",0)
-            occ=A.model.occ
-            occ.add_cylinder(0,0,0,0,0,0.01848,0.00152;tag=1)
-            occ.add_sphere(0,0,0.01848,0.002;tag=2)
-            occ.add_cylinder(0,0,0.01848,0,0.00836,0,0.00152;tag=3)
-            pin,_=occ.fuse([(3,1)],[(3,2)])
-            out,_=occ.fuse(pin,[(3,3)])
-            occ.synchronize()
-            @test length(out)==1
-            @test length(A.model.get_entities(2))==5
-            @test occ.get_mass(only(out)...)≈2.0399335692897244e-7 rtol=1e-7
-            # closed but for the ball's degenerate pole edge
-            faces=A.model.get_boundary(out,false,true,false)
-            open=A.model.get_boundary(faces,true,true,false)
-            @test all(c->occ.get_mass(1,abs(c[2]))<1e-12,open)
-        finally
-            A.finalize()
-        end
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        occ.add_cylinder(0,0,0,0,0,0.01848,0.00152;tag=1)
+        occ.add_sphere(0,0,0.01848,0.002;tag=2)
+        occ.add_cylinder(0,0,0.01848,0,0.00836,0,0.00152;tag=3)
+        pin,_=occ.fuse([(3,1)],[(3,2)])
+        out,_=occ.fuse(pin,[(3,3)])
+        occ.synchronize()
+        @test length(out)==1
+        @test length(A.model.get_entities(2))==5
+        @test occ.get_mass(only(out)...)≈2.0399335692897244e-7 rtol=1e-7
+        # closed but for the ball's degenerate pole edge
+        faces=A.model.get_boundary(out,false,true,false)
+        open=A.model.get_boundary(faces,true,true,false)
+        @test all(c->occ.get_mass(1,abs(c[2]))<1e-12,open)
+    finally
+        A.finalize()
     end
 end
 
@@ -654,31 +638,29 @@ end
 # tangent points. Counts (points, curves, surfaces, volumes), output tags
 # and masses are Gmsh 4.15.2's for the same calls.
 @testset "OCC Booleans of a cylinder inscribed in a box" begin
-    if Base.JLOptions().compile_enabled==1
-        q=1-pi/4
-        for (op,counts,masses) in ((:cut,(16,32,20,4),fill(q,4)),
-                                   (:fuse,(18,32,16,1),[4+pi]),
-                                   (:intersect,(8,12,6,1),[pi]),
-                                   (:fragment,(18,36,26,7),[q,q,pi,q,q,pi/2,pi/2]))
-            A.initialize()
-            try
-                A.option("General.Terminal",0)
-                occ=A.model.occ
-                occ.add_box(0,0,0,2,2,1)
-                occ.add_cylinder(1,1,-0.5,0,0,2,1)
-                out,_=getproperty(occ,op)([(3,1)],[(3,2)])
-                occ.synchronize()
-                @test out==[(3,k) for k in eachindex(masses)]
-                @test Tuple(length(A.model.get_entities(d)) for d in 0:3)==counts
-                @test [occ.get_mass(3,t) for (_,t) in out]≈masses rtol=1e-12
-                # each result solid is closed by its own faces
-                for v in out
-                    faces=A.model.get_boundary([v],false,true,false)
-                    @test isempty(A.model.get_boundary(faces,true,true,false))
-                end
-            finally
-                A.finalize()
+    q=1-pi/4
+    for (op,counts,masses) in ((:cut,(16,32,20,4),fill(q,4)),
+                               (:fuse,(18,32,16,1),[4+pi]),
+                               (:intersect,(8,12,6,1),[pi]),
+                               (:fragment,(18,36,26,7),[q,q,pi,q,q,pi/2,pi/2]))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            occ.add_box(0,0,0,2,2,1)
+            occ.add_cylinder(1,1,-0.5,0,0,2,1)
+            out,_=getproperty(occ,op)([(3,1)],[(3,2)])
+            occ.synchronize()
+            @test out==[(3,k) for k in eachindex(masses)]
+            @test Tuple(length(A.model.get_entities(d)) for d in 0:3)==counts
+            @test [occ.get_mass(3,t) for (_,t) in out]≈masses rtol=1e-12
+            # each result solid is closed by its own faces
+            for v in out
+                faces=A.model.get_boundary([v],false,true,false)
+                @test isempty(A.model.get_boundary(faces,true,true,false))
             end
+        finally
+            A.finalize()
         end
     end
 end
@@ -692,36 +674,34 @@ end
 # their order around it. Outputs, masses and (for the cylinder) entity
 # counts are Gmsh 4.15.2's.
 @testset "OCC Booleans of a ball touching its container" begin
-    if Base.JLOptions().compile_enabled==1
-        ball=4pi/3
-        box(occ)=(occ.add_box(-1,-1,-1,2,2,2),occ.add_sphere(0,0,0,1))
-        tube(occ)=(occ.add_cylinder(0,0,-2,0,0,4,1),occ.add_sphere(0,0,0,1))
-        for (build,op,expected,masses,counts) in (
-                (box,:cut,[(3,1)],[8-ball],nothing),
-                (box,:fragment,[(3,3),(3,2)],[8-ball,ball],nothing),
-                (tube,:cut,[(3,1),(3,2)],[ball,ball],(5,9,6,2)),
-                (tube,:fragment,[(3,3),(3,4),(3,2)],[ball,ball,ball],(5,9,6,3)))
-            A.initialize()
-            try
-                A.option("General.Terminal",0)
-                occ=A.model.occ
-                a,b=build(occ)
-                out,_=getproperty(occ,op)([(3,a)],[(3,b)])
-                occ.synchronize()
-                @test out==expected
-                @test [occ.get_mass(3,t) for (_,t) in out]≈masses rtol=1e-9
-                counts===nothing ||
-                    @test Tuple(length(A.model.get_entities(d)) for d in 0:3)==counts
-                # closed but for the ball's pole edges (length 4e-16 here as
-                # in Gmsh), which its face uses once
-                for v in out
-                    faces=A.model.get_boundary([v],false,true,false)
-                    open=A.model.get_boundary(faces,true,true,false)
-                    @test all(c->occ.get_mass(1,abs(c[2]))<1e-12,open)
-                end
-            finally
-                A.finalize()
+    ball=4pi/3
+    box(occ)=(occ.add_box(-1,-1,-1,2,2,2),occ.add_sphere(0,0,0,1))
+    tube(occ)=(occ.add_cylinder(0,0,-2,0,0,4,1),occ.add_sphere(0,0,0,1))
+    for (build,op,expected,masses,counts) in (
+            (box,:cut,[(3,1)],[8-ball],nothing),
+            (box,:fragment,[(3,3),(3,2)],[8-ball,ball],nothing),
+            (tube,:cut,[(3,1),(3,2)],[ball,ball],(5,9,6,2)),
+            (tube,:fragment,[(3,3),(3,4),(3,2)],[ball,ball,ball],(5,9,6,3)))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            a,b=build(occ)
+            out,_=getproperty(occ,op)([(3,a)],[(3,b)])
+            occ.synchronize()
+            @test out==expected
+            @test [occ.get_mass(3,t) for (_,t) in out]≈masses rtol=1e-9
+            counts===nothing ||
+                @test Tuple(length(A.model.get_entities(d)) for d in 0:3)==counts
+            # closed but for the ball's pole edges (length 4e-16 here as
+            # in Gmsh), which its face uses once
+            for v in out
+                faces=A.model.get_boundary([v],false,true,false)
+                open=A.model.get_boundary(faces,true,true,false)
+                @test all(c->occ.get_mass(1,abs(c[2]))<1e-12,open)
             end
+        finally
+            A.finalize()
         end
     end
 end
@@ -737,33 +717,31 @@ end
 # seam crossing, where the traced ring keeps a start vertex of its own.
 # Masses are the closed forms of the two caps, to the trace's fit.
 @testset "OCC fragment of a ball whose section passes beside its poles" begin
-    if Base.JLOptions().compile_enabled==1
-        r=0.25
-        for d in (5e-4,1e-4,1e-5)
-            A.initialize()
-            try
-                A.option("General.Terminal",0)
-                occ=A.model.occ
-                box=occ.add_box(0,0,0,1,1,1)
-                ball=occ.add_sphere(1-d,0.5,0.5,r)
-                out,_=occ.fragment([(3,box)],[(3,ball)])
-                occ.synchronize()
-                h=r-d
-                outside=π*h^2*(3r-h)/3
-                inside=4π*r^3/3-outside
-                @test out==[(3,1),(3,2),(3,3)]
-                @test Tuple(length(A.model.get_entities(k)) for k in 0:3)==(13,20,10,3)
-                @test [occ.get_mass(3,t) for (_,t) in out]≈
-                    [1-inside,inside,outside] rtol=2e-8
-                # closed but for the ball's degenerate pole edges
-                for v in out
-                    faces=A.model.get_boundary([v],false,true,false)
-                    open=A.model.get_boundary(faces,true,true,false)
-                    @test all(c->occ.get_mass(1,abs(c[2]))<1e-12,open)
-                end
-            finally
-                A.finalize()
+    r=0.25
+    for d in (5e-4,1e-4,1e-5)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            occ=A.model.occ
+            box=occ.add_box(0,0,0,1,1,1)
+            ball=occ.add_sphere(1-d,0.5,0.5,r)
+            out,_=occ.fragment([(3,box)],[(3,ball)])
+            occ.synchronize()
+            h=r-d
+            outside=π*h^2*(3r-h)/3
+            inside=4π*r^3/3-outside
+            @test out==[(3,1),(3,2),(3,3)]
+            @test Tuple(length(A.model.get_entities(k)) for k in 0:3)==(13,20,10,3)
+            @test [occ.get_mass(3,t) for (_,t) in out]≈
+                [1-inside,inside,outside] rtol=2e-8
+            # closed but for the ball's degenerate pole edges
+            for v in out
+                faces=A.model.get_boundary([v],false,true,false)
+                open=A.model.get_boundary(faces,true,true,false)
+                @test all(c->occ.get_mass(1,abs(c[2]))<1e-12,open)
             end
+        finally
+            A.finalize()
         end
     end
 end
@@ -778,32 +756,30 @@ end
 # ball's face of the joint carries a fitted rim ending 1.7e-7 off the exact
 # one in its chart, and that face's wire fell apart in the second union.
 @testset "Ball joint united in one operation, then extended" begin
-    if Base.JLOptions().compile_enabled==1
-        A.initialize()
-        try
-            A.option("General.Terminal",0)
-            occ=A.model.occ
-            occ.add_cylinder(0,0,0,0,0,0.01848,0.00152;tag=1)
-            occ.add_sphere(0,0,0.01848,0.002;tag=2)
-            occ.add_cylinder(0,0,0.01848,0,0.00836,0,0.00152;tag=3)
-            pin,_=occ.fuse([(3,1)],[(3,2),(3,3)])
-            occ.synchronize()
-            joint=2.039933578732133e-7
-            @test length(pin)==1
-            @test occ.get_mass(only(pin)...)≈joint rtol=1e-7
-            @test length(A.model.get_entities(2))==5
-            occ.add_cylinder(0,0.00836,0.01848,0,0.013,0,0.00225;tag=10)
-            out,_=occ.fuse(pin,[(3,10)])
-            occ.synchronize()
-            @test length(out)==1
-            @test occ.get_mass(only(out)...)≈joint+π*0.00225^2*0.013 rtol=1e-7
-            # closed but for the ball's degenerate pole edge
-            faces=A.model.get_boundary(out,false,true,false)
-            open=A.model.get_boundary(faces,true,true,false)
-            @test all(c->occ.get_mass(1,abs(c[2]))<1e-12,open)
-        finally
-            A.finalize()
-        end
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        occ.add_cylinder(0,0,0,0,0,0.01848,0.00152;tag=1)
+        occ.add_sphere(0,0,0.01848,0.002;tag=2)
+        occ.add_cylinder(0,0,0.01848,0,0.00836,0,0.00152;tag=3)
+        pin,_=occ.fuse([(3,1)],[(3,2),(3,3)])
+        occ.synchronize()
+        joint=2.039933578732133e-7
+        @test length(pin)==1
+        @test occ.get_mass(only(pin)...)≈joint rtol=1e-7
+        @test length(A.model.get_entities(2))==5
+        occ.add_cylinder(0,0.00836,0.01848,0,0.013,0,0.00225;tag=10)
+        out,_=occ.fuse(pin,[(3,10)])
+        occ.synchronize()
+        @test length(out)==1
+        @test occ.get_mass(only(out)...)≈joint+π*0.00225^2*0.013 rtol=1e-7
+        # closed but for the ball's degenerate pole edge
+        faces=A.model.get_boundary(out,false,true,false)
+        open=A.model.get_boundary(faces,true,true,false)
+        @test all(c->occ.get_mass(1,abs(c[2]))<1e-12,open)
+    finally
+        A.finalize()
     end
 end
 
@@ -819,69 +795,67 @@ end
 # Unequal radii below a millimetre failed outright: a fitted section's end
 # 3.4e-4 above the branch's bottom circle was anchored onto it in uv.
 @testset "Tees of near-equal and of sub-millimetre cylinders" begin
-    if Base.JLOptions().compile_enabled==1
-        function simpson(f,a,b,n=2000)
-            h=(b-a)/n;s=f(a)+f(b)
-            for i in 1:n-1
-                s+=(isodd(i) ? 4 : 2)*f(a+i*h)
-            end
-            return s*h/3
+    function simpson(f,a,b,n=2000)
+        h=(b-a)/n;s=f(a)+f(b)
+        for i in 1:n-1
+            s+=(isodd(i) ? 4 : 2)*f(a+i*h)
         end
-        # the branch's part inside the main cylinder of radius R ≥ r
-        common(R,r)=4*simpson(t->sqrt(R^2-r^2*sin(t)^2)*r^2*cos(t)^2,0,π/2)
-        tee(r,R)=6r*π*R^2+3r*π*r^2-common(R,r)
-        function fuse(r,R,o=0.0)
-            A.initialize()
-            A.option("General.Terminal",0)
-            occ=A.model.occ
-            a=occ.add_cylinder(o,o-3r,o,0,6r,0,R)
-            b=occ.add_cylinder(o,o,o,0,0,3r,r)
-            return occ,a,b
-        end
+        return s*h/3
+    end
+    # the branch's part inside the main cylinder of radius R ≥ r
+    common(R,r)=4*simpson(t->sqrt(R^2-r^2*sin(t)^2)*r^2*cos(t)^2,0,π/2)
+    tee(r,R)=6r*π*R^2+3r*π*r^2-common(R,r)
+    function fuse(r,R,o=0.0)
+        A.initialize()
+        A.option("General.Terminal",0)
+        occ=A.model.occ
+        a=occ.add_cylinder(o,o-3r,o,0,6r,0,R)
+        b=occ.add_cylinder(o,o,o,0,0,3r,r)
+        return occ,a,b
+    end
+    try
+        occ,a,b=fuse(0.003,0.003*(1+1e-12))
+        out,_=occ.fuse([(3,a)],[(3,b)])
+        occ.synchronize()
+        @test length(out)==1
+        @test occ.get_mass(only(out)...)≈(9π-8/3)*0.003^3 rtol=1e-9
+    finally
+        A.finalize()
+    end
+    try
+        occ,a,b=fuse(0.003,0.003*(1+1e-8))
+        before=[length(occ.get_entities(d)) for d in 0:3]
+        @test_throws "nearly touch" occ.fuse([(3,a)],[(3,b)])
+        @test [length(occ.get_entities(d)) for d in 0:3]==before
+    finally
+        A.finalize()
+    end
+    for (r,R) in ((3e-4,4.5e-4),(3e-6,3.03e-6))
         try
-            occ,a,b=fuse(0.003,0.003*(1+1e-12))
+            occ,a,b=fuse(r,R)
             out,_=occ.fuse([(3,a)],[(3,b)])
             occ.synchronize()
             @test length(out)==1
-            @test occ.get_mass(only(out)...)≈(9π-8/3)*0.003^3 rtol=1e-9
+            @test occ.get_mass(only(out)...)≈tee(r,R) rtol=1e-8
         finally
             A.finalize()
         end
+    end
+    # At offset 100 the fitted curve's roundoff allowance used to
+    # project the branch intersection onto the bottom cap.
+    for ratio in (1.001,1.01,1.1,1.5)
+        r=3e-6
+        R=r*ratio
         try
-            occ,a,b=fuse(0.003,0.003*(1+1e-8))
-            before=[length(occ.get_entities(d)) for d in 0:3]
-            @test_throws "nearly touch" occ.fuse([(3,a)],[(3,b)])
-            @test [length(occ.get_entities(d)) for d in 0:3]==before
+            occ,a,b=fuse(r,R,100.)
+            out,_=occ.fuse([(3,a)],[(3,b)])
+            occ.synchronize()
+            @test length(out)==1
+            @test occ.get_mass(only(out)...)≈tee(r,R) rtol=1e-7
+            faces=A.model.get_boundary(out,false,true,false)
+            @test isempty(A.model.get_boundary(faces,true,true,false))
         finally
             A.finalize()
-        end
-        for (r,R) in ((3e-4,4.5e-4),(3e-6,3.03e-6))
-            try
-                occ,a,b=fuse(r,R)
-                out,_=occ.fuse([(3,a)],[(3,b)])
-                occ.synchronize()
-                @test length(out)==1
-                @test occ.get_mass(only(out)...)≈tee(r,R) rtol=1e-8
-            finally
-                A.finalize()
-            end
-        end
-        # At offset 100 the fitted curve's roundoff allowance used to
-        # project the branch intersection onto the bottom cap.
-        for ratio in (1.001,1.01,1.1,1.5)
-            r=3e-6
-            R=r*ratio
-            try
-                occ,a,b=fuse(r,R,100.)
-                out,_=occ.fuse([(3,a)],[(3,b)])
-                occ.synchronize()
-                @test length(out)==1
-                @test occ.get_mass(only(out)...)≈tee(r,R) rtol=1e-7
-                faces=A.model.get_boundary(out,false,true,false)
-                @test isempty(A.model.get_boundary(faces,true,true,false))
-            finally
-                A.finalize()
-            end
         end
     end
 end

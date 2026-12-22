@@ -73,7 +73,7 @@ eigen_query(metric)=F.metric_eigenvalues(metric)
     @test all(fetch,tasks)
     @test precision(BigFloat)==saved_precision
     @test rounding(BigFloat)==saved_rounding
-    if Base.JLOptions().compile_enabled==1 && Base.JLOptions().opt_level>=1
+    if Base.JLOptions().opt_level>=1
         ordinary=F.Metric3(2.,3.,4.,.1,.2,.3)
         eigen_query(ordinary)
         @test @allocated(eigen_query(ordinary))==0

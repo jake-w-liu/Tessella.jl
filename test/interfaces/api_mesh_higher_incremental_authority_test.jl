@@ -225,11 +225,9 @@ end
                 [(block.msh,block.nodes,block.tags) for block in cut.blocks]
             @test view.element_tags==cut.entity_data.external_element_tags
         end
-        if Base.JLOptions().compile_enabled==1
-            read_rows(authority,tag)=M._model_mesh_product_rows(authority,1,tag)
-            read_rows(authority,1)
-            @test (@allocated read_rows(authority,1))<=256
-        end
+        read_rows(authority,tag)=M._model_mesh_product_rows(authority,1,tag)
+        read_rows(authority,1)
+        @test (@allocated read_rows(authority,1))<=256
     finally
         A.finalize()
     end
@@ -376,13 +374,11 @@ end
     @test A._dim01_cell_publication_order(columns)===nothing
     push!(columns.msh,2);push!(columns.owner,(2,1))
     @test A._dim01_cell_publication_order(columns)==[1,2,3,4,7,5,6]
-    if Base.JLOptions().compile_enabled==1
-        sorted=A._Dim01CellColumns()
-        append!(sorted.msh,fill(2,4096))
-        append!(sorted.owner,fill((2,Int32(1)),4096))
-        @test A._dim01_cell_publication_order(sorted)===nothing
-        @test (@allocated A._dim01_cell_publication_order(sorted))<=256
-    end
+    sorted=A._Dim01CellColumns()
+    append!(sorted.msh,fill(2,4096))
+    append!(sorted.owner,fill((2,Int32(1)),4096))
+    @test A._dim01_cell_publication_order(sorted)===nothing
+    @test (@allocated A._dim01_cell_publication_order(sorted))<=256
 end
 
 @testset "a finish from cell blocks is the finish from cell objects" begin
@@ -630,11 +626,9 @@ end
                 values(shared.entity_data.entities))
         end
         @test M._model_mesh_product(authority,1,10_000;shared=true)===nothing
-        if Base.JLOptions().compile_enabled==1
-            cut(authority,shared)=M._model_mesh_product(authority,1,1;shared)
-            cut(authority,true);cut(authority,false)
-            @test 2*(@allocated cut(authority,true))<(@allocated cut(authority,false))
-        end
+        cut(authority,shared)=M._model_mesh_product(authority,1,1;shared)
+        cut(authority,true);cut(authority,false)
+        @test 2*(@allocated cut(authority,true))<(@allocated cut(authority,false))
         # The input of a merged Surface adopts the shared cut made for it. It
         # must be the input the copying route builds from a detached cut.
         stored=authority.surface_constructor_inputs[(2,Int32(1))]

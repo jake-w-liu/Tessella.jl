@@ -44,10 +44,8 @@ const M=Tessella.Model
 
     # Compiled, the look-ahead allocates nothing (the suite runs interpreted,
     # where every call allocates).
-    if Base.JLOptions().compile_enabled==1
-        M._gmsh_native_surface_split_needed(plain,scratch)
-        @test (@allocated M._gmsh_native_surface_split_needed(plain,scratch))==0
-    end
+    M._gmsh_native_surface_split_needed(plain,scratch)
+    @test (@allocated M._gmsh_native_surface_split_needed(plain,scratch))==0
 end
 
 @testset "embedded Line coverage uses exact sheet edges and Point rows" begin

@@ -3,7 +3,7 @@ using Test, LinearAlgebra
 using Tessella
 const solve=Tessella.FEMLinearSolvers._fem_solve_spd
 @testset "Sparse FEM independent manufactured solutions" begin
- for n in (1,7,100, Base.JLOptions().compile_enabled==3 ? 1000 : 10000)
+ for n in (1,7,100, 10000)
   rows=Int[]; cols=Int[]; vals=Float64[]
   for i in 1:n
    push!(rows,i);push!(cols,i);push!(vals,2.0)

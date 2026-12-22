@@ -33,15 +33,13 @@ const M=Tessella.Model
     @test M._metric_area_sign((0.0,0.0,0.0),(Inf,0.0,0.0),(0.0,1.0,0.0))==(false,false)
     huge=((0.0,0.0,0.0),(1e200,0.0,0.0),(0.0,1e200,0.0))
     @test M._metric_area_sign(huge...)==sign_of(huge...)
-    if Base.JLOptions().compile_enabled==1
-        M._metric_area_sign(ordinary...)
-        @test (@allocated M._metric_area_sign(ordinary...))==0
-        razor=((0.0,0.0,0.0),(1.0,1.0,1.0),(0.5,0.5,0.5+4eps(1.0)))
-        M._metric_area_sign(razor...);M.triangle_area(razor...)
-        # The exact predicates cost a few words; the exact area costs kilobytes.
-        @test (@allocated M._metric_area_sign(razor...))<=512
-        @test (@allocated M.triangle_area(razor...))>2048
-    end
+    M._metric_area_sign(ordinary...)
+    @test (@allocated M._metric_area_sign(ordinary...))==0
+    razor=((0.0,0.0,0.0),(1.0,1.0,1.0),(0.5,0.5,0.5+4eps(1.0)))
+    M._metric_area_sign(razor...);M.triangle_area(razor...)
+    # The exact predicates cost a few words; the exact area costs kilobytes.
+    @test (@allocated M._metric_area_sign(razor...))<=512
+    @test (@allocated M.triangle_area(razor...))>2048
 end
 
 end

@@ -235,6 +235,5 @@ function exercise(directory)
     end
 end
 
-retained=get(ENV,"TESSELLA_MODEL_MERGE_RETAIN","")
-isempty(retained) ? mktempdir(exercise) : (mkpath(retained);exercise(retained))
+mktempdir(exercise)
 end

@@ -62,7 +62,7 @@ end
         use_closest=false,_native_geometry_partition=true)
     @test only(native.scheme_cells).geometry===nothing
     @test field_value(native,base+.25,0.,0.)≈.25
-    if Base.JLOptions().compile_enabled==1 && Base.JLOptions().opt_level>=1
+    if Base.JLOptions().opt_level>=1
         query(f,p)=field_value(f,p...)
         for _ in 1:3;query(field,(1.025,0.,0.));query(native,(base+.25,0.,0.));end
         @test @allocated(query(field,(1.025,0.,0.)))==0

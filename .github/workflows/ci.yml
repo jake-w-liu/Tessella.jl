@@ -84,6 +84,9 @@ jobs:
           test/meshing/highorder_elastic_kernel_test.jl
           test/core/gmsh_libm_test.jl test/core/gmsh_windows_power_test.jl
           test/core/public_contract_test.jl
+          test/fields/finite_difference_range_test.jl test/fields/metric_spectrum_certificate_test.jl
+          test/fields/postview_compact_tolerance_test.jl test/fields/postview_nonpartition_geometry_test.jl
+          test/fields/structured_extend_lonlat_range_test.jl
       - name: Run functional package tests
         shell: julia --project=. --startup-file=no --check-bounds=yes {0}
         run: |

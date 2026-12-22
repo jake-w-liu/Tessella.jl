@@ -212,10 +212,8 @@ end
                 @test size(u,v)===M._occ_surface_param_size(size,u,v)
             end
             @test size(0.3,0.2) isa Float64
-            if Base.JLOptions().compile_enabled==1
-                size(1.0,0.5)
-                @test (@allocated size(1.0,0.5))==0
-            end
+            size(1.0,0.5)
+            @test (@allocated size(1.0,0.5))==0
         finally
             A.finalize()
         end

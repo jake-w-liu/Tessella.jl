@@ -144,12 +144,10 @@ end
         end
     end
     @test (precision(BigFloat),rounding(BigFloat))==before
-    if Base.JLOptions().compile_enabled!=3
-        segment()=A._plugin_point_seg_dist(.5,1.,0.,a,b)
-        triangle_query()=A._plugin_point_tri_dist(.25,.25,.5,a,b,c)
-        segment();triangle_query()
-        @test (@allocated segment())==0
-        @test (@allocated triangle_query())==0
-    end
+    segment()=A._plugin_point_seg_dist(.5,1.,0.,a,b)
+    triangle_query()=A._plugin_point_tri_dist(.25,.25,.5,a,b,c)
+    segment();triangle_query()
+    @test (@allocated segment())==0
+    @test (@allocated triangle_query())==0
 end
 end

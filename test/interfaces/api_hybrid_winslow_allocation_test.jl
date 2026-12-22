@@ -34,9 +34,7 @@ measure(f)=(f();f();@allocated f())
                     independent_energy(minus,count,epsilon))/(2delta)
                 @test gradient[axis]≈difference rtol=2e-7
             end
-            if Base.JLOptions().compile_enabled!=3
-                @test measure(()->W.energy_gradient(point,patch,epsilon))==0
-            end
+            @test measure(()->W.energy_gradient(point,patch,epsilon))==0
         end
         point=(0.08,0.1,-0.05)
         initial=W.energy_gradient(point,patch,epsilon)
@@ -48,11 +46,9 @@ measure(f)=(f();f();@allocated f())
         @test all(value->abs(value)<1.e-4,optimal)
         @test minimum[1]≈5count rtol=3epsilon^2 atol=count*1.e-8
         @test sqrt(sum(abs2,minimum[2]))<1.e-4
-        if Base.JLOptions().compile_enabled!=3
-            @test measure(()->W.line_search(point,patch,epsilon,direction,initial,0.01))==0
-            # L-BFGS owns a bounded history and alpha buffers; tuple updates add no boxes.
-            @test measure(()->W.minimize(point,patch,epsilon))<=4096
-        end
+        @test measure(()->W.line_search(point,patch,epsilon,direction,initial,0.01))==0
+        # L-BFGS owns a bounded history and alpha buffers; tuple updates add no boxes.
+        @test measure(()->W.minimize(point,patch,epsilon))<=4096
     end
 end
 end

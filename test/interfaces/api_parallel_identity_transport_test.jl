@@ -25,8 +25,7 @@
 # records, `curve_params`) and the produced mesh are identical to the same
 # session driven serially.
 #
-# Run standalone: `julia -t4 --project=. --compile=min
-# test/interfaces/api_parallel_identity_transport_test.jl`.  Under -t1 all
+# Under -t1 all
 # arms take the serial path and the same checks hold; `_PARALLEL_ADOPTED`
 # proves the detached path actually engaged under -t4.
 

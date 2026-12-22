@@ -123,112 +123,108 @@ end
     @test count(t->m.surface_types[abs(t)]===:sphere,faces)==3
     @test count(t->m.surface_types[abs(t)]===:cylinder,faces)==2
     @test !M._implicit_volume_surface(m,tag)
-    if Base.JLOptions().compile_enabled==1
-        # Direct volume meshing must use the sewn shell, including vertices
-        # on the miter where independently triangulated operands disagree.
-        mesh=mesh_model_volume(m,tag)
-        @test MT.validate(mesh).ok
-        check_tube_skin(mesh,P,r)
-    end
+    # Direct volume meshing must use the sewn shell, including vertices
+    # on the miter where independently triangulated operands disagree.
+    mesh=mesh_model_volume(m,tag)
+    @test MT.validate(mesh).ok
+    check_tube_skin(mesh,P,r)
 end
 
 # The fitted ellipse traces are expensive in the interpreter.
-if Base.JLOptions().compile_enabled==1
-    @testset "Exact hemisphere and elbow measures" begin
-        r=0.1
+@testset "Exact hemisphere and elbow measures" begin
+    r=0.1
+    A.initialize()
+    try
+        occ=A.model.occ
+        occ.add_cylinder(0,0,0,1,0,0,r;tag=1)
+        occ.add_cylinder(1,0,0,0,1,0,r;tag=2)
+        occ.add_sphere(0,0,0,r;tag=3)
+        occ.add_sphere(1,0,0,r;tag=4)
+        occ.add_sphere(1,1,0,r;tag=5)
+        occ.synchronize()
+        out,_=occ.fuse([(3,1)],[(3,2),(3,3),(3,4),(3,5)])
+        occ.synchronize()
+        # The miter removes one quarter of a Steinmetz solid from
+        # two cylinders. The three sphere patches add 5/4 of a ball.
+        @test occ.get_mass(only(out)...)≈2π*r^2+(5π-4)*r^3/3 rtol=1e-8
+        areas=sort([occ.get_mass(2,t) for (_,t) in occ.get_entities(2)])
+        @test areas≈[π*r^2,2π*r^2,2π*r^2,2π*r-2r^2,2π*r-2r^2] rtol=1e-8
+        A.option("Mesh.MeshSizeMax",0.2)
+        A.option("Mesh.MeshSizeMin",0.025)
+        A.mesh.generate(3)
+        @test 4 in first(A.mesh.get_elements(3,only(out)[2]))
+    finally
+        A.finalize()
+    end
+end
+
+# The miter trace was fitted to an absolute 1e-10, which cost a 30 μm
+# elbow 1e-7 of its volume. 30 segments and 31 balls are the most one
+# Boolean takes.
+@testset "Round sweeps at micro scale, rounded input and the operand bound" begin
+    zigzag(n)=[(Float64(i),Float64(isodd(i)),0.1*i) for i in 0:n]
+    for (P,r) in (([(0.,0.,0.),(3e-4,0.,0.),(3e-4,3e-4,0.)],3e-5),
+                  (TEN_DIGIT_WIRE,0.1),(zigzag(30),0.05),(zigzag(31),0.05))
         A.initialize()
         try
             occ=A.model.occ
-            occ.add_cylinder(0,0,0,1,0,0,r;tag=1)
-            occ.add_cylinder(1,0,0,0,1,0,r;tag=2)
-            occ.add_sphere(0,0,0,r;tag=3)
-            occ.add_sphere(1,0,0,r;tag=4)
-            occ.add_sphere(1,1,0,r;tag=5)
-            occ.synchronize()
-            out,_=occ.fuse([(3,1)],[(3,2),(3,3),(3,4),(3,5)])
-            occ.synchronize()
-            # The miter removes one quarter of a Steinmetz solid from
-            # two cylinders. The three sphere patches add 5/4 of a ball.
-            @test occ.get_mass(only(out)...)≈2π*r^2+(5π-4)*r^3/3 rtol=1e-8
-            areas=sort([occ.get_mass(2,t) for (_,t) in occ.get_entities(2)])
-            @test areas≈[π*r^2,2π*r^2,2π*r^2,2π*r-2r^2,2π*r-2r^2] rtol=1e-8
-            A.option("Mesh.MeshSizeMax",0.2)
-            A.option("Mesh.MeshSizeMin",0.025)
-            A.mesh.generate(3)
-            @test 4 in first(A.mesh.get_elements(3,only(out)[2]))
+            n=length(P)-1
+            for i in 1:n
+                occ.add_cylinder(P[i]...,(P[i+1].-P[i])...,r;tag=i)
+            end
+            for (i,p) in enumerate(P)
+                occ.add_sphere(p...,r;tag=n+i)
+            end
+            tools=[(3,k) for k in 2:2n+1]
+            if n>30
+                @test_throws ArgumentError occ.fuse([(3,1)],tools)
+            else
+                out,_=occ.fuse([(3,1)],tools)
+                @test length(out)==1
+                @test occ.get_mass(only(out)...)≈tube_volume(P,r) rtol=1e-9
+            end
         finally
             A.finalize()
         end
     end
+    @test tube_volume([(0.,0.,0.),(1.,0.,0.),(1.,1.,0.)],0.1)≈
+        2π*0.1^2+(5π-4)*0.1^3/3 rtol=1e-14
+end
 
-    # The miter trace was fitted to an absolute 1e-10, which cost a 30 μm
-    # elbow 1e-7 of its volume. 30 segments and 31 balls are the most one
-    # Boolean takes.
-    @testset "Round sweeps at micro scale, rounded input and the operand bound" begin
-        zigzag(n)=[(Float64(i),Float64(isodd(i)),0.1*i) for i in 0:n]
-        for (P,r) in (([(0.,0.,0.),(3e-4,0.,0.),(3e-4,3e-4,0.)],3e-5),
-                      (TEN_DIGIT_WIRE,0.1),(zigzag(30),0.05),(zigzag(31),0.05))
-            A.initialize()
-            try
-                occ=A.model.occ
-                n=length(P)-1
-                for i in 1:n
-                    occ.add_cylinder(P[i]...,(P[i+1].-P[i])...,r;tag=i)
-                end
-                for (i,p) in enumerate(P)
-                    occ.add_sphere(p...,r;tag=n+i)
-                end
-                tools=[(3,k) for k in 2:2n+1]
-                if n>30
-                    @test_throws ArgumentError occ.fuse([(3,1)],tools)
-                else
-                    out,_=occ.fuse([(3,1)],tools)
-                    @test length(out)==1
-                    @test occ.get_mass(only(out)...)≈tube_volume(P,r) rtol=1e-9
-                end
-            finally
-                A.finalize()
+@testset "3D swept wire and sampled coaxial centre pin" begin
+    pin=[(0.,0.,0.),(0.,0.,0.01448),(0.,0.00019577,0.01571607),
+         (0.,0.00076393,0.01683114),(0.,0.00164886,0.01771607),
+         (0.,0.00276393,0.01828423),(0.,0.004,0.01848),(0.,0.00836,0.01848)]
+    for (P,r,h) in ((pin,0.00152,0.002),
+                    ([(1.,0.,0.),(0.,0.,0.)],0.1,0.15),
+                    ([(0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(1.5,1.2,0.6)],0.1,0.15),
+                    ([(0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(2.,1.,0.)],0.1,0.15),
+                    ([(0.,0.,0.),(1.,0.,0.),(2.,0.,0.)],0.1,0.15))
+        geo=mktemp() do path,io
+            println(io,"SetFactory(\"OpenCASCADE\"); Mesh.MeshSizeMax=$h;")
+            n=length(P)-1
+            for i in 1:n
+                row=(P[i]...,(P[i+1].-P[i])...,r)
+                println(io,"Cylinder($i) = {",join(row,","),"};")
             end
-        end
-        @test tube_volume([(0.,0.,0.),(1.,0.,0.),(1.,1.,0.)],0.1)≈
-            2π*0.1^2+(5π-4)*0.1^3/3 rtol=1e-14
-    end
-
-    @testset "3D swept wire and sampled coaxial centre pin" begin
-        pin=[(0.,0.,0.),(0.,0.,0.01448),(0.,0.00019577,0.01571607),
-             (0.,0.00076393,0.01683114),(0.,0.00164886,0.01771607),
-             (0.,0.00276393,0.01828423),(0.,0.004,0.01848),(0.,0.00836,0.01848)]
-        for (P,r,h) in ((pin,0.00152,0.002),
-                        ([(1.,0.,0.),(0.,0.,0.)],0.1,0.15),
-                        ([(0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(1.5,1.2,0.6)],0.1,0.15),
-                        ([(0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(2.,1.,0.)],0.1,0.15),
-                        ([(0.,0.,0.),(1.,0.,0.),(2.,0.,0.)],0.1,0.15))
-            geo=mktemp() do path,io
-                println(io,"SetFactory(\"OpenCASCADE\"); Mesh.MeshSizeMax=$h;")
-                n=length(P)-1
-                for i in 1:n
-                    row=(P[i]...,(P[i+1].-P[i])...,r)
-                    println(io,"Cylinder($i) = {",join(row,","),"};")
-                end
-                for (i,p) in enumerate(P)
-                    println(io,"Sphere($(n+i)) = {",join((p...,r),","),"};")
-                end
-                println(io,"wire[] = BooleanUnion{ Volume{1}; Delete; }{ Volume{",
-                        join(reverse(2:2n+1),","),"}; Delete; };")
-                println(io,"Physical Volume(\"wire\",1) = {wire[]};")
-                close(io)
-                execute_geo(path;mesh_dim=3)
+            for (i,p) in enumerate(P)
+                println(io,"Sphere($(n+i)) = {",join((p...,r),","),"};")
             end
-            @test isempty(geo.errors)
-            @test length(geo.model.volumes)==1
-            @test geo.model.physical[(3,1)]==[only(keys(geo.model.volumes))]
-            @test geo.mesh!==nothing
-            @test MT.validate(geo.mesh).ok
-            part=geo_entity_mesh(geo,3,only(keys(geo.model.volumes)))
-            volume=part isa MixedMesh ?
-                Tessella.GeoExec._geo_mixed_simplex_mesh(part,"sweep") : part
-            check_tube_skin(volume,P,r)
+            println(io,"wire[] = BooleanUnion{ Volume{1}; Delete; }{ Volume{",
+                    join(reverse(2:2n+1),","),"}; Delete; };")
+            println(io,"Physical Volume(\"wire\",1) = {wire[]};")
+            close(io)
+            execute_geo(path;mesh_dim=3)
         end
+        @test isempty(geo.errors)
+        @test length(geo.model.volumes)==1
+        @test geo.model.physical[(3,1)]==[only(keys(geo.model.volumes))]
+        @test geo.mesh!==nothing
+        @test MT.validate(geo.mesh).ok
+        part=geo_entity_mesh(geo,3,only(keys(geo.model.volumes)))
+        volume=part isa MixedMesh ?
+            Tessella.GeoExec._geo_mixed_simplex_mesh(part,"sweep") : part
+        check_tube_skin(volume,P,r)
     end
 end
 end

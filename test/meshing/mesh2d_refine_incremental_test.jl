@@ -78,11 +78,9 @@ const K=Tessella.Mesh2D
     # The whole refinement, compiled: under 1 kB allocated per triangle (it
     # was 2.2 kB at this size and grew with it, the flood fill's bit vectors).
     # The suite runs interpreted, where every call allocates.
-    if Base.JLOptions().compile_enabled==1
-        square=(xs[1:8],ys[1:8],[(1,2),(2,3),(3,4),(4,1),(5,8),(8,7),(7,6),(6,5)])
-        Tessella.mesh_planar(square...;max_area=1e-3)
-        bytes=@allocated(result=Tessella.mesh_planar(square...;max_area=1e-4))
-        @test bytes<=1000*size(result.tris,2)
-    end
+    square=(xs[1:8],ys[1:8],[(1,2),(2,3),(3,4),(4,1),(5,8),(8,7),(7,6),(6,5)])
+    Tessella.mesh_planar(square...;max_area=1e-3)
+    bytes=@allocated(result=Tessella.mesh_planar(square...;max_area=1e-4))
+    @test bytes<=1000*size(result.tris,2)
 end
 end

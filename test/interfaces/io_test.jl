@@ -611,10 +611,8 @@ end
             left,origin,absolute_tol,inv(absolute_tol)))
         dyadic_bucket_bytes=measure_bucket(()->Tessella.IO._stl_bucket_index(
             1.,0.,0.125,8.))
-        if Base.JLOptions().compile_enabled!=3
-            @test general_bucket_bytes==0
-            @test dyadic_bucket_bytes==0
-        end
+        @test general_bucket_bytes==0
+        @test dyadic_bucket_bytes==0
 
         # A subnormal tolerance has an infinite reciprocal and uses the existing
         # rational bucket mode. Its corrected patch has the same four-node topology.
@@ -1073,9 +1071,7 @@ end
             range_error(huge_range)
             GC.gc()
             huge_range_bytes=@allocated range_error(huge_range)
-            if Base.JLOptions().compile_enabled!=3
-                @test huge_range_bytes<=100_000
-            end
+            @test huge_range_bytes<=100_000
 
             allocation_path=joinpath(dir,"list_range_allocation.geo")
             function range_allocation(count)
@@ -1087,10 +1083,8 @@ end
             end
             allocation_2k=range_allocation(2_000)
             allocation_4k=range_allocation(4_000)
-            if Base.JLOptions().compile_enabled!=3
-                @test allocation_2k<=1_000_000
-                @test allocation_4k<=1_800_000
-            end
+            @test allocation_2k<=1_000_000
+            @test allocation_4k<=1_800_000
             @test allocation_4k<=2.15*allocation_2k+75_000
         end
 

@@ -127,10 +127,8 @@ end
     end
     # The suite runs interpreted, where every call allocates; the bound holds
     # for compiled code. The loop owns five arrays, whatever the node count.
-    if Base.JLOptions().compile_enabled==1
-        state=lattice()
-        M._native_recombine_laplace!(lattice(),1,frame)
-        @test (@allocated M._native_recombine_laplace!(state,3,frame))<=4096
-    end
+    state=lattice()
+    M._native_recombine_laplace!(lattice(),1,frame)
+    @test (@allocated M._native_recombine_laplace!(state,3,frame))<=4096
 end
 end

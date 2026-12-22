@@ -97,15 +97,13 @@ end
 end
 
 @testset "Conditioned interval ramps retain allocation-free ordinary queries" begin
-    if Base.JLOptions().compile_enabled!=3
-        fields=(F.ThresholdField(F.FunctionSize((x,y,z)->1+x/10);dist_min=1.,dist_max=3.,size_min=.1,size_max=.5),
-            F.ThresholdField(F.FunctionSize((x,y,z)->1+2x);dist_min=1.,dist_max=3.,size_min=1.,size_max=.1),
-            F.ThresholdField(F.FunctionSize((x,y,z)->.1+.8x);dist_min=.1,dist_max=.9,size_min=1.,size_max=.1),
-            F.ThresholdField(F.ConstantSize(2.);dist_min=1.,dist_max=3.,size_min=nextfloat(0.),size_max=nextfloat(0.)))
-        for field in fields
-            sample_sum(field,1000)
-            @test (@allocated sample_sum(field,1000))==0
-        end
+    fields=(F.ThresholdField(F.FunctionSize((x,y,z)->1+x/10);dist_min=1.,dist_max=3.,size_min=.1,size_max=.5),
+        F.ThresholdField(F.FunctionSize((x,y,z)->1+2x);dist_min=1.,dist_max=3.,size_min=1.,size_max=.1),
+        F.ThresholdField(F.FunctionSize((x,y,z)->.1+.8x);dist_min=.1,dist_max=.9,size_min=1.,size_max=.1),
+        F.ThresholdField(F.ConstantSize(2.);dist_min=1.,dist_max=3.,size_min=nextfloat(0.),size_max=nextfloat(0.)))
+    for field in fields
+        sample_sum(field,1000)
+        @test (@allocated sample_sum(field,1000))==0
     end
 end
 

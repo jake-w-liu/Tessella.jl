@@ -74,31 +74,29 @@ end
 # 179,000-tetrahedron box).
 objects(f) = (GC.gc(); a = Base.gc_num(); f(); d = Base.GC_Diff(Base.gc_num(), a);
     (d.allocd, d.malloc + d.realloc + d.poolalloc + d.bigalloc))
-if Base.JLOptions().compile_enabled == 1
-    @testset "allocation bounds" begin
-        A.initialize()
-        try
-            build()
-            A.mesh.generate(2); A.mesh.generate(3); A.mesh.generate(3)
-            bytes, _ = objects(() -> A.mesh.generate(3))
-            mesh = A.mesh.generate(3)
-            @test bytes <= 4 * Base.summarysize(mesh) + 200_000
-        finally
-            A.finalize()
-        end
-        A.initialize()
-        try
-            A.option("General.Terminal", 0)
-            A.model.occ.add_box(0, 0, 0, 1, 1, 1); A.model.occ.synchronize()
-            A.option("Mesh.MeshSizeMin", 0.08); A.option("Mesh.MeshSizeMax", 0.08)
-            A.mesh.generate(3)
-            A.mesh.clear()
-            _, count = objects(() -> A.mesh.generate(3))
-            cells = sum(length, A.mesh.get_elements()[2])
-            @test count / cells <= 16
-        finally
-            A.finalize()
-        end
+@testset "allocation bounds" begin
+    A.initialize()
+    try
+        build()
+        A.mesh.generate(2); A.mesh.generate(3); A.mesh.generate(3)
+        bytes, _ = objects(() -> A.mesh.generate(3))
+        mesh = A.mesh.generate(3)
+        @test bytes <= 4 * Base.summarysize(mesh) + 200_000
+    finally
+        A.finalize()
+    end
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        A.model.occ.add_box(0, 0, 0, 1, 1, 1); A.model.occ.synchronize()
+        A.option("Mesh.MeshSizeMin", 0.08); A.option("Mesh.MeshSizeMax", 0.08)
+        A.mesh.generate(3)
+        A.mesh.clear()
+        _, count = objects(() -> A.mesh.generate(3))
+        cells = sum(length, A.mesh.get_elements()[2])
+        @test count / cells <= 16
+    finally
+        A.finalize()
     end
 end
 

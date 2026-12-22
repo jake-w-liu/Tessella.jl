@@ -50,9 +50,8 @@ end
         @test m.get_type(1, 2) == "BSpline"
         @test [m.get_type(2, t) for t in 2:4] ==
             ["Plane", "Surface of Revolution", "Plane"]
-        # volume 16.7332366424 (Gauss quadrature of pi*x^2 dy on the spline,
-        # Tessella the same; Gmsh's GProp 16.7332366562) -- a B-spline
-        # quadrature too slow for the interpreted suite
+        # Gauss quadrature of pi*x^2 dy on the spline; Gmsh gives 16.7332366562
+        @test m.occ.get_mass(3, 1) ≈ 16.7332366424 rtol = 1e-9
     finally
         A.finalize()
     end

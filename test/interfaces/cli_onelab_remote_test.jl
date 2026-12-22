@@ -197,9 +197,9 @@ end
     "OnelabRun(\"native worker\");\n"*
     "SetNumber(\"Remote/result\",GetNumber(\"Output/child\"));\n")
    client=joinpath(@__DIR__,"..","fixtures","onelab_remote_cli_client.jl")
-   command=join(quote_arg.(String[Base.julia_cmd().exec[1],"--startup-file=no",
-    "--compiled-modules=no","--compile=min","-O0","--project="*dirname(Base.active_project()),
-    client,source,"-parse_and_exit"])," ")
+   # This process's own flags let the child load the same package image.
+   command=join(quote_arg.(String[Base.julia_cmd().exec;"--startup-file=no";
+    "--project="*dirname(Base.active_project());client;source;"-parse_and_exit"])," ")
    @test A.onelab.run("remote mesher",command;timeout=180.,connect_timeout=120.)===nothing
    @test readlines(result)==["native worker","native worker"]
    @test A.onelab.get_number("Output/child")==[9.]

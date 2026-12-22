@@ -113,12 +113,10 @@ const _CASES = ((3, 3, 7, 6, :plain), (2, 3, 6, 7, :plain), (3, 2, 7, 5, :plain)
         @test M._model_nurbs_cache_evaluate(cache, u, v, 2) === _reference_evaluate(reference, u, v, 2)
         @test M._model_nurbs_cache_evaluate(cache, u, v, 0) === _reference_evaluate(reference, u, v, 0)
         @test M._model_nurbs_cache_evaluate(cache, u, v, 1) === _reference_evaluate(reference, u, v, 1)
-        if Base.JLOptions().compile_enabled == 1
-            probe(c, order) = @allocated M._model_nurbs_cache_evaluate(c, 0.37, 0.41, order)
-            probe(cache, 0); probe(cache, 2)
-            @test probe(cache, 0) == 0
-            @test probe(cache, 2) <= 256      # the six returned vectors, nothing per coefficient
-        end
+        probe(c, order) = @allocated M._model_nurbs_cache_evaluate(c, 0.37, 0.41, order)
+        probe(cache, 0); probe(cache, 2)
+        @test probe(cache, 0) == 0
+        @test probe(cache, 2) <= 256      # the six returned vectors, nothing per coefficient
     end
     @test seen == Set([(false, false), (false, true), (true, false), (true, true)])
     @test_throws ArgumentError M._model_nurbs_cache_evaluate(
@@ -193,11 +191,9 @@ end
             # The same line shifted far along z misses the box of the control points.
             far = line((0.1, -0.2, 5.0), (0.0, 0.0, 1.0))
             @test isempty(M._brep_edge_pierce_tensor(sg, far, 0.0, 2.0, 1e-7))
-            if Base.JLOptions().compile_enabled == 1
-                probe(g, c) = @allocated M._brep_edge_pierce_tensor(g, c, 0.0, 2.0, 1e-7)
-                probe(sg, far)
-                @test probe(sg, far) <= 256            # no projection was made
-            end
+            probe(g, c) = @allocated M._brep_edge_pierce_tensor(g, c, 0.0, 2.0, 1e-7)
+            probe(sg, far)
+            @test probe(sg, far) <= 256            # no projection was made
             # A line beside the patch but inside the box's margin is still searched, and misses.
             beside = line((1.0 + 2e-5, 0.0, -1.0), (0.0, 0.0, 1.0))
             @test isempty(M._brep_edge_pierce_tensor(sg, beside, 0.0, 2.0, 1e-7))
@@ -246,11 +242,9 @@ end
     tasks = [Threads.@spawn [M._model_nurbs_projection_cached(patch, t) for t in targets] for _ in 1:4]
     @test all(fetch(task) == first_results for task in tasks)
     @test length(M._model_nurbs_projection_tables(patch).grids) == 1
-    if Base.JLOptions().compile_enabled == 1
-        probe(p, t) = @allocated M._model_nurbs_projection_cached(p, t)
-        probe(patch, targets[1])
-        @test maximum(probe(patch, t) for t in targets) <= 4096
-    end
+    probe(p, t) = @allocated M._model_nurbs_projection_cached(p, t)
+    probe(patch, targets[1])
+    @test maximum(probe(patch, t) for t in targets) <= 4096
     # A patch with more spans than the table's slots keeps a bounded table and
     # reads the right polynomial wherever two spans share a slot.
     big_surface = _random_surface(next, 1, 1, 80, 80, :plain)

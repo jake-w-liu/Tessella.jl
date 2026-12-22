@@ -29,11 +29,9 @@ const A=Tessella.API
  @test isinf(distance)
  # The actual record producer uses an abstract NamedTuple vector. Warm the
  # production query before checking its allocation bound under optimization.
- if Base.JLOptions().compile_enabled!=3
-  many=NamedTuple[(kind=:point,dim=0,coords=fill(Float64(129-i),3,8)) for i in 1:128]
-  query()=A._view_probe_find(many,(0.,0.,0.),-1,nothing;exact_match=false)
-  query();allocated=@allocated query()
-  @test allocated<4096
- end
+ many=NamedTuple[(kind=:point,dim=0,coords=fill(Float64(129-i),3,8)) for i in 1:128]
+ query()=A._view_probe_find(many,(0.,0.,0.),-1,nothing;exact_match=false)
+ query();allocated=@allocated query()
+ @test allocated<4096
 end
 end

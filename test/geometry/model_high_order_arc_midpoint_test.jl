@@ -8,23 +8,16 @@ const A = Tessella.API
 # converged node by about 1e-10.
 #
 # Which platforms reproduce Gmsh 4.15.2's digits:
-# - x86 Windows, compiled: bit for bit. Gmsh's Windows build evaluates the
+# - x86 Windows: bit for bit. Gmsh's Windows build evaluates the
 #   paired sine and cosine with the x87 FSINCOS instruction, and so does
 #   Tessella there (`Model._model_high_order_fsincos_exact()` is true).
-# - x86 Windows, interpreted (`--compile=min`, as this suite runs): the
-#   instruction is evaluated in software, because `llvmcall` needs the
-#   compiler. That evaluation is correctly rounded and the instruction is
-#   not: they differ by one ulp on about 3 in 100000 arguments. On these two
-#   arcs they agree and the nodes come out bit-identical, but that is not
-#   guaranteed for every arc.
 # - every other platform: the system math library, whose sine and cosine
 #   differ from FSINCOS by an ulp more often and by more next to multiples of
 #   π/2, where the FPU's 66-bit π shows.
-# The bound for the last two is 5e-10. The largest deviation observed is
+# The bound there is 5e-10. The largest deviation observed is
 # 6.5e-11, for the radius-2 arc when the C runtime's cosine is used: its
 # cosine of the Float64 nearest π/2 is 6.123233995736766e-17 against the FPU's
-# 6.123031769111886e-17, and the node came out at x = 1.4142135587734221
-# (this was the interpreted result before the software evaluation existed).
+# 6.123031769111886e-17, and the node came out at x = 1.4142135587734221.
 # 5e-10 leaves a factor of 8 over that.
 const EXACT = Tessella.Model._model_high_order_fsincos_exact()
 const BOUND = 5e-10
@@ -70,12 +63,10 @@ end
     @test s == 1.0
     @test c == reinterpret(Float64, 0x3c91a60000000000)   # exact cosine: 0x3c91a62633145c07
     @test Tessella.GmshLibm._x87_fsincos_emulated(0.5) == (sin(0.5), cos(0.5))
-    # On x86 Windows both ways of evaluating the pair give that value: the
-    # instruction when compiled, the software evaluation when interpreted.
+    # The FSINCOS instruction gives the same pair.
     if Sys.iswindows() && Sys.ARCH in (:x86_64, :i686)
         @test Tessella.Model._model_high_order_curve_sincos(quarter) == (s, c)
     end
-    @test EXACT == (Sys.iswindows() && Sys.ARCH in (:x86_64, :i686) &&
-                    Base.JLOptions().compile_enabled in (1, 2))
+    @test EXACT == (Sys.iswindows() && Sys.ARCH in (:x86_64, :i686))
 end
 end

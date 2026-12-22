@@ -178,14 +178,12 @@ end
             @test all(A.mesh.get_element(tag)[1:2]==(type,nodes[width*(i-1)+1:width*i])
                       for (i,tag) in enumerate(block))
         end
-        if Base.JLOptions().compile_enabled==1
-            node=tags[end];element=all_elements[end]
-            A.mesh.get_node(node);A.mesh.get_element(element)
-            @test (@allocated A.mesh.get_node(node))<=2048
-            @test (@allocated A.mesh.get_element(element))<=2048
-            @test (@allocated A.mesh.get_max_node_tag())<=2048
-            @test (@allocated A.mesh.get_max_element_tag())<=2048
-        end
+        node=tags[end];element=all_elements[end]
+        A.mesh.get_node(node);A.mesh.get_element(element)
+        @test (@allocated A.mesh.get_node(node))<=2048
+        @test (@allocated A.mesh.get_element(element))<=2048
+        @test (@allocated A.mesh.get_max_node_tag())<=2048
+        @test (@allocated A.mesh.get_max_element_tag())<=2048
         # Sparse caller tags on a discrete entity, and a caller node added to
         # a generated surface whose record mirrors the cache.
         A.model.add_discrete_entity(2,50)
@@ -255,41 +253,39 @@ end
             owner in (1,2) && append!(stored,values[1:min(owner,length(values))])
         end
         @test parameters==stored
-        if Base.JLOptions().compile_enabled==1
-            # 144 surfaces, 312 curves, ~18k nodes. Before the one-pass
-            # owners these took 19x (Curves) and 220x (every closure) a
-            # getNodes() call, and getNodes(2,-1,true) allocated 45x its
-            # output (a parametrization setup per boundary node).
-            A.finalize();A.initialize();A.option("General.Terminal",0)
-            grid_squares!(12,0.1)
-            A.mesh.generate(2)
-            fastest(f)=(f();minimum(@elapsed(f()) for _ in 1:5))
-            reference=fastest(()->A.mesh.get_nodes())
-            @test fastest(()->A.mesh.get_nodes(1,-1))<=8reference
-            @test fastest(()->A.mesh.get_nodes(-1,-1,true,false))<=60reference
-            payload(result)=sum(sizeof,result)
-            closure=A.mesh.get_nodes(2,-1,true)
-            @test (@allocated A.mesh.get_nodes(2,-1,true))<=20payload(closure)
-            by_type=A.mesh.get_nodes_by_element_type(2)
-            @test (@allocated A.mesh.get_nodes_by_element_type(2))<=3payload(by_type)
-            # One entity's closure reads only its own rows: an index of every
-            # node (12 bytes a node) per call made a loop over the 840 curves
-            # of a 20x20 grid allocate 2 GiB.
-            for (dim,tag) in ((1,5),(2,7))
-                single=A.mesh.get_nodes(dim,tag,true)
-                @test (@allocated A.mesh.get_nodes(dim,tag,true))<=16payload(single)+16384
-            end
-            # Single-element queries look for a caller-owned point record by
-            # the tag, not by listing all 625 mirrored records (~45 KiB).
-            element=Int(A.mesh.get_elements_by_type(2)[1][end])
-            queries=(()->A.mesh.get_jacobian(element,[0.2,0.2,0.0]),
-                     ()->A.mesh.get_local_coordinates_in_element(element,6.5,6.5,0.0),
-                     ()->A.mesh.get_keys_for_element(element,"Lagrange"),
-                     ()->A.mesh.get_basis_functions_orientation_for_element(element,"H1Legendre1"))
-            for query in queries
-                query()
-                @test (@allocated query())<=16384
-            end
+        # 144 surfaces, 312 curves, ~18k nodes. Before the one-pass
+        # owners these took 19x (Curves) and 220x (every closure) a
+        # getNodes() call, and getNodes(2,-1,true) allocated 45x its
+        # output (a parametrization setup per boundary node).
+        A.finalize();A.initialize();A.option("General.Terminal",0)
+        grid_squares!(12,0.1)
+        A.mesh.generate(2)
+        fastest(f)=(f();minimum(@elapsed(f()) for _ in 1:5))
+        reference=fastest(()->A.mesh.get_nodes())
+        @test fastest(()->A.mesh.get_nodes(1,-1))<=8reference
+        @test fastest(()->A.mesh.get_nodes(-1,-1,true,false))<=60reference
+        payload(result)=sum(sizeof,result)
+        closure=A.mesh.get_nodes(2,-1,true)
+        @test (@allocated A.mesh.get_nodes(2,-1,true))<=20payload(closure)
+        by_type=A.mesh.get_nodes_by_element_type(2)
+        @test (@allocated A.mesh.get_nodes_by_element_type(2))<=3payload(by_type)
+        # One entity's closure reads only its own rows: an index of every
+        # node (12 bytes a node) per call made a loop over the 840 curves
+        # of a 20x20 grid allocate 2 GiB.
+        for (dim,tag) in ((1,5),(2,7))
+            single=A.mesh.get_nodes(dim,tag,true)
+            @test (@allocated A.mesh.get_nodes(dim,tag,true))<=16payload(single)+16384
+        end
+        # Single-element queries look for a caller-owned point record by
+        # the tag, not by listing all 625 mirrored records (~45 KiB).
+        element=Int(A.mesh.get_elements_by_type(2)[1][end])
+        queries=(()->A.mesh.get_jacobian(element,[0.2,0.2,0.0]),
+                 ()->A.mesh.get_local_coordinates_in_element(element,6.5,6.5,0.0),
+                 ()->A.mesh.get_keys_for_element(element,"Lagrange"),
+                 ()->A.mesh.get_basis_functions_orientation_for_element(element,"H1Legendre1"))
+        for query in queries
+            query()
+            @test (@allocated query())<=16384
         end
     finally
         A.finalize()

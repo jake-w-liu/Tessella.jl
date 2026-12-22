@@ -227,10 +227,8 @@ const OPAQUE_DATA = """
         for (name, text) in hostile
             path = joinpath(dir, name * ".msh"); write(path, text)
             @test_throws ArgumentError E.read_mixed_msh(path)
-            if Base.JLOptions().compile_enabled != 3
-                bytes = @allocated try E.read_mixed_msh(path) catch end
-                @test bytes < 16 * 2^20
-            end
+            bytes = @allocated try E.read_mixed_msh(path) catch end
+            @test bytes < 16 * 2^20
         end
     end
     # Gmsh's MSH 2.2 Mesh.SaveParametric=1 output: named, not "$Elements

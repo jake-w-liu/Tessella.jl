@@ -68,7 +68,7 @@ end
         triangles=cell,use_closest=false)
     @test F.field_value(extreme,0.,1e307,1e306)≈2.
     @test F.field_value(extreme,0.,1e307,1e307)==F.GMSH_MAX_SIZE
-    if Base.JLOptions().compile_enabled==1 && Base.JLOptions().opt_level>=1
+    if Base.JLOptions().opt_level>=1
         field=F.PostViewField(coordinates,fill(2.,3);triangles=cell,use_closest=false)
         query(f)=F.field_value(f,.2,.2,.4)
         for _ in 1:3;query(field);end

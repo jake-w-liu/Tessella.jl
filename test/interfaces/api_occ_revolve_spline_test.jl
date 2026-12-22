@@ -29,14 +29,12 @@ end
         @test collect(A.model.get_value(2,1,[0.0,0.5]))≈collect(on_profile) atol=1e-12
         normal=A.model.get_normal(1,[0.0,0.5])
         @test normal[1]>0.8 && abs(normal[2])<1e-12
-        if Base.JLOptions().compile_enabled==1
-            # Gmsh: 11.2982537820
-            @test occ.get_mass(2,1)≈11.2982537820 atol=2e-9
-            A.option("Mesh.MeshSizeMax",0.2)
-            A.mesh.generate(2)
-            # Gmsh: 393 nodes, 714 triangles
-            @test 350<length(A.mesh.get_nodes()[1])<440
-        end
+        # Gmsh: 11.2982537820
+        @test occ.get_mass(2,1)≈11.2982537820 atol=2e-9
+        A.option("Mesh.MeshSizeMax",0.2)
+        A.mesh.generate(2)
+        # Gmsh: 393 nodes, 714 triangles
+        @test 350<length(A.mesh.get_nodes()[1])<440
     finally
         A.finalize()
     end
@@ -59,10 +57,8 @@ end
         @test [A.model.get_boundary([(1,t)],false,true) for t in 1:4]==
             [[(0,1),(0,3)],[(0,1),(0,4)],[(0,3),(0,3)],[(0,4),(0,3)]]
         @test collect(A.model.get_value(0,4,Float64[]))≈[0,1,0] atol=1e-15
-        if Base.JLOptions().compile_enabled==1
-            # Gmsh: 1.741868289430764
-            @test occ.get_mass(2,1)≈1.741868289430764 rtol=1e-10
-        end
+        # Gmsh: 1.741868289430764
+        @test occ.get_mass(2,1)≈1.741868289430764 rtol=1e-10
         @test_throws ArgumentError occ.revolve(
             [(1,spline_profile(occ,((1,0),(-1,0.5),(1,1.0))))],0,0,0,0,0,1,π)
     finally

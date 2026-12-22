@@ -18,9 +18,7 @@ const A=Tessella.API
         occ.synchronize()
         @test Tuple(length(A.model.get_entities(d)) for d in 0:3)==(2,3,1,1)
         @test A.model.get_type(2,1)=="BSpline surface"
-        if Base.JLOptions().compile_enabled==1
-            @test occ.get_mass(3,ball)≈4π/3 rtol=1e-10
-        end
+        @test occ.get_mass(3,ball)≈4π/3 rtol=1e-10
     finally
         A.finalize()
     end
@@ -41,9 +39,7 @@ const A=Tessella.API
         # Surfaces 2 and 3 are the caps (the wall, Surface 1, is a rational
         # patch whose quadrature takes 18 s when interpreted)
         @test [occ.get_mass(2,t) for t in (2,3)]≈[π/2,π/2] rtol=1e-10
-        if Base.JLOptions().compile_enabled==1
-            @test occ.get_mass(3,rod)≈π/2 rtol=1e-10
-        end
+        @test occ.get_mass(3,rod)≈π/2 rtol=1e-10
     finally
         A.finalize()
     end
@@ -58,14 +54,12 @@ const A=Tessella.API
         @test all(A.model.get_type(2,t)=="BSpline surface" for t in 1:6)
         @test sort!([occ.get_mass(2,t) for t in 1:6])≈[3,3,3,3,4,4] rtol=1e-12
         @test occ.get_mass(3,box)≈6 rtol=1e-12
-        if Base.JLOptions().compile_enabled==1
-            # Gmsh 4.15.2 at 0.2: 969 nodes, 1266 triangles, 3856
-            # tetrahedra; the stretched plane frames gave 1098 triangles
-            A.option("Mesh.MeshSizeMax",0.2)
-            A.mesh.generate(2)
-            triangles=sum(length(A.mesh.get_elements(2,t)[2][1]) for t in 1:6)
-            @test 1200<triangles<1340
-        end
+        # Gmsh 4.15.2 at 0.2: 969 nodes, 1266 triangles, 3856
+        # tetrahedra; the stretched plane frames gave 1098 triangles
+        A.option("Mesh.MeshSizeMax",0.2)
+        A.mesh.generate(2)
+        triangles=sum(length(A.mesh.get_elements(2,t)[2][1]) for t in 1:6)
+        @test 1200<triangles<1340
     finally
         A.finalize()
     end

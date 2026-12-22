@@ -103,9 +103,7 @@ end
         @test exact_area(protected)==area
         quality_sum(coords,1000)
         # Allocation checks require normal compilation; minimal mode measures interpreter overhead.
-        if Base.JLOptions().compile_enabled != 3
-            @test minimum(@allocated(quality_sum(coords,1000)) for _ in 1:3)==0
-        end
+        @test minimum(@allocated(quality_sum(coords,1000)) for _ in 1:3)==0
     end
     # This represented rectangle has width eps(1). Divide-before-subtract at
     # constant z=3 formerly inflated its score by 50%, accepting this threshold.
@@ -172,7 +170,7 @@ end
         @test exact_area(protected)==area
         # Axis-aligned extreme cells need no exact-arithmetic allocation.
         # Allocation checks require normal compilation; minimal mode measures interpreter overhead.
-        if coords[1,4]==coords[1,1] && Base.JLOptions().compile_enabled != 3
+        if coords[1,4]==coords[1,1]
             quality_sum(coords,1000)
             @test minimum(@allocated(quality_sum(coords,1000)) for _ in 1:3)==0
         end
@@ -320,15 +318,9 @@ end
         trapezoid=Float64[0 2 1 0;0 0 1 1;0 0 0 0].*scale
         @test Tessella.Recombine._gmsh_recombine_pair_measure(square,nodes)==square_eta
         @test Tessella.Recombine._gmsh_recombine_pair_measure(trapezoid,nodes)==trapezoid_eta
-        # The bounded-workspace contract only applies to compiled code: under
-        # --compile=min @allocated measures interpreter boxing (~29 MB per
-        # 1000-call loop), not the measure kernel (compile_enabled==3, the same
-        # minimal-compiler gate runtests.jl uses). Measures 0 bytes under -O2.
-        if Base.JLOptions().compile_enabled != 3
-            measure_allocated(square,nodes,1000)
-            bytes=minimum(@allocated(measure_allocated(square,nodes,1000)) for _ in 1:5)
-            @test bytes<=64
-        end
+        measure_allocated(square,nodes,1000)
+        bytes=minimum(@allocated(measure_allocated(square,nodes,1000)) for _ in 1:5)
+        @test bytes<=64
     end
 end
 
@@ -572,20 +564,18 @@ end
               "dbb1bf17965d4e011e7f51a452c6a03e4018a628ffc7e7d9b33d9fc6b922439f"
 
         # Allocation checks require normal compilation; minimal mode measures interpreter overhead.
-        if Base.JLOptions().compile_enabled != 3
-            small=_recombine_allocated(20)
-            large=_recombine_allocated(40)
-            @test small>0
-            @test large>small
-            @test large<=5.25small+262_144
-            # Warmed complete public calls, including validation/output ownership.
-            # The measured former three-vector corner workspace exceeds this budget
-            # at all sizes; leave room for allocator size classes and fixed setup.
-            for n in (16,32,64),angle in (.5,1.01)
-                mesh=_recombine_grid(n)
-                bytes=_recombine_angle_grid_allocated(mesh,angle)
-                @test bytes<=1800n^2+16_384
-            end
+        small=_recombine_allocated(20)
+        large=_recombine_allocated(40)
+        @test small>0
+        @test large>small
+        @test large<=5.25small+262_144
+        # Warmed complete public calls, including validation/output ownership.
+        # The measured former three-vector corner workspace exceeds this budget
+        # at all sizes; leave room for allocator size classes and fixed setup.
+        for n in (16,32,64),angle in (.5,1.01)
+            mesh=_recombine_grid(n)
+            bytes=_recombine_angle_grid_allocated(mesh,angle)
+            @test bytes<=1800n^2+16_384
         end
     end
 
@@ -813,17 +803,13 @@ end
 end
 
 @testset "Priority and preallocated native sort resource bounds" begin
-    # Allocation checks require normal compilation; minimal mode measures interpreter overhead.
-    compiled=Base.JLOptions().compile_enabled != 3
     for width in (1.,1e160,1e200)
         coords=Float64[0 width 2width 0;0 width 2width 0;0 0 2/width 1/width]
         triangles=Int32[1 1;2 3;3 4]
         candidate=R._QuadCandidate(Int32(1),Int32(2),(Int32(1),Int32(2),Int32(3),Int32(4)),
             .5,(Int32(1),Int32(3)))
-        if compiled
-            priority_sum(coords,triangles,candidate,1000)
-            @test minimum(@allocated(priority_sum(coords,triangles,candidate,1000)) for _ in 1:3)==0
-        end
+        priority_sum(coords,triangles,candidate,1000)
+        @test minimum(@allocated(priority_sum(coords,triangles,candidate,1000)) for _ in 1:3)==0
     end
     for count in (0,1,16,17,33,129,1024)
         input=[(priority=Float64(mod(37i,count+1)),identity=i) for i in 1:count]
@@ -831,14 +817,10 @@ end
         expected=sort(input;by=pair->pair.priority)
         workspace=copy(input)
         @test sort_workspace!(workspace,input)==expected
-        if compiled
-            @test minimum(@allocated(sort_workspace!(workspace,input)) for _ in 1:3)==0
-        end
+        @test minimum(@allocated(sort_workspace!(workspace,input)) for _ in 1:3)==0
         if count>16
             @test sort_workspace!(workspace,input;heap=true)==expected
-            if compiled
-                @test minimum(@allocated(sort_workspace!(workspace,input;heap=true)) for _ in 1:3)==0
-            end
+            @test minimum(@allocated(sort_workspace!(workspace,input;heap=true)) for _ in 1:3)==0
         end
         @test workspace!==input
     end
@@ -906,16 +888,12 @@ end
 end
 
 @testset "Candidate exact range work has a single helper allocation budget" begin
-    # Allocation checks require normal compilation; minimal mode measures interpreter overhead.
-    compiled=Base.JLOptions().compile_enabled != 3
     healthy=Float64[0 1 1 0;0 0 1 1;0 0 0 0]
     axis=Float64[0 1e200 1e200 0;0 0 1e-200 1e-200;0 0 0 0]
     for coords in (healthy,axis)
         snapshot=copy(coords)
-        if compiled
-            candidate_sum(coords,1000)
-            @test minimum(@allocated(candidate_sum(coords,1000)) for _ in 1:3)==0
-        end
+        candidate_sum(coords,1000)
+        @test minimum(@allocated(candidate_sum(coords,1000)) for _ in 1:3)==0
         @test candidate(coords)!==nothing
         @test coords==snapshot
     end
@@ -928,16 +906,14 @@ end
         w,h=Rational{BigInt}(width),Rational{BigInt}(height)
         @test w*h>0 && h/w<Rational{BigInt}(nextfloat(0.0))/2
         @test candidate(coords).quality===0.0
-        if compiled
-            repetitions=16
-            candidate_sum(coords,repetitions);range_sum(coords,repetitions)
-            helper_bytes=minimum(@allocated(range_sum(coords,repetitions)) for _ in 1:3)
-            candidate_bytes=minimum(@allocated(candidate_sum(coords,repetitions)) for _ in 1:3)
-            @test helper_bytes>32_000repetitions
-            # The budget admits one exact geometric computation plus fixed call
-            # overhead. The prior duplicate evaluation exceeded it by about2x.
-            @test candidate_bytes<=helper_bytes+1024
-        end
+        repetitions=16
+        candidate_sum(coords,repetitions);range_sum(coords,repetitions)
+        helper_bytes=minimum(@allocated(range_sum(coords,repetitions)) for _ in 1:3)
+        candidate_bytes=minimum(@allocated(candidate_sum(coords,repetitions)) for _ in 1:3)
+        @test helper_bytes>32_000repetitions
+        # The budget admits one exact geometric computation plus fixed call
+        # overhead. The prior duplicate evaluation exceeded it by about2x.
+        @test candidate_bytes<=helper_bytes+1024
         @test coords==snapshot
     end
 end
