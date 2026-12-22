@@ -1,3 +1,11 @@
+# Ghost entities have the dimension of the parts. Gmsh creates them in that of the
+# model and then cannot read the ghosts of a surface mesh of a Volume.
+function _geo_import_ghost_dimension(data,partition,model_dimension)
+    partition===nothing || isempty(partition.entities) ||
+        return maximum(first,keys(partition.entities))
+    return model_dimension===nothing ? maximum(first,keys(data.entities);init=-1) : model_dimension
+end
+
 # Public import identities belong to the actual mesh. The simplex carrier keeps
 # dense rows for geometry operations and binds each retained corner cell to its
 # file identity; it never becomes a second public mesh.
@@ -5,7 +13,7 @@ function _geo_import_entity_receipts!(m,actual;ghost_dimension=nothing)
     data=actual.entity_data
     partition=actual.partition_data
     entities=partition===nothing ? data.entities : merge(data.entities,partition.entities)
-    top=ghost_dimension===nothing ? maximum(first,keys(data.entities);init=-1) : ghost_dimension
+    top=_geo_import_ghost_dimension(data,partition,ghost_dimension)
     ghosts=partition===nothing ? Dict{Int,Int}() :
         Dict(Int(tag)=>Int(part) for (tag,part) in partition.ghost_entities)
     for (key,entity) in entities
@@ -71,7 +79,7 @@ function _geo_import_actual_mesh(mixed,identities,caller;ghost_dimension=nothing
         # entity record, node block, or element block is required.
         data=mixed.entity_data
         partition=mixed.partition_data
-        top=ghost_dimension===nothing ? maximum(first,keys(data.entities);init=-1) : ghost_dimension
+        top=_geo_import_ghost_dimension(data,partition,ghost_dimension)
         if partition!==nothing && top>0
             for (tag,_) in partition.ghost_entities
                 key=(top,Int(tag))

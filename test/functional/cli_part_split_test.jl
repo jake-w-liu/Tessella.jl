@@ -140,11 +140,11 @@ cell_key_set(m)=Set(cell_key(m,bi,j) for (bi,block) in enumerate(m.blocks)
                     v.partition_data.ghost_entities)
             end
             @test ghost_entity_hit
-            # The partition's ghost entity is declared in $Entities — the
-            # Tessella convention that keeps split files self-consistent.
             gtag=only(Int(tag) for (tag,part) in v.partition_data.ghost_entities
                       if Int(part)==p)
             @test haskey(data.entities,(3,gtag))
+            # The file declares it in $PartitionedEntities only, as Gmsh's does.
+            @test occursin("\$Entities\n0 0 0 1\n",read(files[p],String))
         end
         @test sets[1][1] ∪ sets[2][1] == original_set   # own cells partition the input
 
@@ -258,6 +258,17 @@ cell_key_set(m)=Set(cell_key(m,bi,j) for (bi,block) in enumerate(m.blocks)
         end
         @test any(parts->length(parts)>1,values(members))
         @test locations==members
+
+        # A ghost surface can have the tag of a point or curve. Every ghost
+        # triangle belongs to another part.
+        ghosted=joinpath(directory,"ghosted.msh")
+        Tessella.CLI.main([square_geo,"-2","-part","3","-part_ghosts","-part_split","-o",ghosted])
+        ghost_sets=[partition_sets(E.read_mixed_msh(joinpath(directory,"ghosted_$p.msh")),p)
+                    for p in 1:3]
+        for p in 1:3
+            others=union((ghost_sets[q][1] for q in 1:3 if q!=p)...)
+            @test !isempty(ghost_sets[p][2]) && ghost_sets[p][2] ⊆ others
+        end
 
         # Every split file keeps the parent's physical projection.
         phys_geo=joinpath(directory,"phys.geo")

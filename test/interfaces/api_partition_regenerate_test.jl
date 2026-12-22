@@ -226,4 +226,42 @@ end
     end
 end
 
+# Ghost entities with their elements and the parts these belong to.
+function ghost_entities()
+    model = Tessella.gmsh.model
+    return Dict(e => Dict(zip(model.mesh.getGhostElements(e...)...)) for e in model.getEntities()
+                if startswith(model.getType(e...), "Ghost"))
+end
+
+@testset "ghost cells of a $(dim)-D mesh are kept in a file" for dim in (2, 3)
+    gmsh = Tessella.gmsh
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("b"); gmsh.model.occ.addBox(0, 0, 0, 1, 1, 1); gmsh.model.occ.synchronize()
+        foreach(e -> gmsh.model.mesh.setTransfiniteCurve(e[2], 4), gmsh.model.getEntities(1))
+        foreach(e -> gmsh.model.mesh.setTransfiniteSurface(e[2]), gmsh.model.getEntities(2))
+        gmsh.model.mesh.setTransfiniteVolume(1); gmsh.model.mesh.generate(dim)
+        gmsh.option.setNumber("Mesh.PartitionCreateGhostCells", 1); gmsh.model.mesh.partition(3)
+        ghosts = ghost_entities()
+        @test length(ghosts) == 3 && all(e -> e[1] == dim, keys(ghosts))
+        @test all(!isempty, values(ghosts))
+        mktempdir() do dir
+            for binary in (0, 1)
+                path = joinpath(dir, "ghosts$binary.msh")
+                gmsh.option.setNumber("Mesh.Binary", binary); gmsh.write(path)
+                counts = open(path) do io
+                    readuntil(io, "\$Entities\n")
+                    binary == 1 ? [read(io, UInt64) for _ in 1:4] : parse.(Int, split(readline(io)))
+                end
+                @test counts == [8, 12, 6, 1]    # as in Gmsh's file: no part and no ghost entity
+                gmsh.open(path)
+                @test ghost_entities() == ghosts
+            end
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
 end
