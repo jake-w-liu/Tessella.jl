@@ -9778,10 +9778,14 @@ function _partition(num_part,element_tags=(),partitions=();strict_brep::Bool=fal
         topology=!iszero(OPTIONS["Mesh.PartitionCreateTopology"])
         ghosts=!iszero(OPTIONS["Mesh.PartitionCreateGhostCells"])
         class=_cached_classification_locked(cached)
-        # Gmsh's own entity and topology construction (APIPartitionGmsh.jl)
-        # for the cells it covers; ghost cells still go through the producers.
-        if !strict_brep && !ghosts && _partition_gmsh_supported(cached,class)
-            plan=_partition_gmsh_plan(_model_locked(),cached,class,count,assignment,caller;topology)
+        # Gmsh's own entity, topology and ghost construction
+        # (APIPartitionGmsh.jl) for the cells it covers. A second-order overlay
+        # is partitioned as the mesh it stands for.
+        actual,actual_class=strict_brep ? (cached,class) :
+            _dim01_actual_cache(cached,class;physical_names=_model_locked().physical_names)
+        if !strict_brep && _partition_gmsh_supported(actual,actual_class)
+            plan=_partition_gmsh_plan(_model_locked(),actual,actual_class,count,assignment,caller;
+                topology,ghosts)
             _commit_tagged_plan_locked!(plan;preserve_visibility=true,
                 element_tag_map=plan.visibility_tag_map)
             # The `.geo` plugin transport reads the split back from here.
@@ -9790,7 +9794,7 @@ function _partition(num_part,element_tags=(),partitions=();strict_brep::Bool=fal
         end
         if strict_brep || topology || ghosts
             plan=_partition_tet_production_plan(_model_locked(),cached,class,count,
-                assignment,caller;topology,ghosts)
+                assignment,caller;topology,ghosts,strict=strict_brep)
             _commit_tagged_plan_locked!(plan;preserve_visibility=true,
                 element_tag_map=plan.visibility_tag_map)
             return nothing
@@ -13145,11 +13149,17 @@ remove_embedded(dim_tags,dim=-1)=_remove_embedded(dim_tags,dim)
     partition(num_part, element_tags=(), partitions=(); strict_brep=false)
 
 Partition the current mesh, optionally with a complete list of element tags
-and their partition numbers. The default first-order path follows Gmsh's
-entity splitting and can create a separate interface along a declared
-boundary. `Mesh.PartitionCreateTopology` defaults to 1 and controls those
-interfaces. `Mesh.PartitionCreateGhostCells` defaults to 0 and requests
-aliases for neighboring cells when enabled.
+and their partition numbers. Every entity is split by partition as in Gmsh, for
+all standard cell families and orders, and a separate interface can follow a
+declared boundary. `Mesh.PartitionCreateTopology` defaults to 1 and controls
+those interfaces. `Mesh.PartitionCreateGhostCells` defaults to 0 and requests
+aliases for neighboring cells when enabled. A signed boundary of a partition
+entity gives the orientation of each bounding entity.
+
+`Mesh.MetisAlgorithm` selects recursive bisection (1, the default) or k-way
+partitioning (2). `Mesh.MetisMaxLoadImbalance` bounds the weight of a part in
+thousandths above the mean; a negative value means 1 for bisection and 30 for
+k-way partitioning.
 
 Use `strict_brep=true` to check declared boundary incidence against the
 surface or volume mesh before publishing a partition. A declared boundary
@@ -13157,7 +13167,6 @@ coincident with an interface retains its cell identities and receives all
 adjacent partition memberships. This path requires a classified mesh and
 supports surface and volume partitions. Inconsistent or unsupported
 boundary representations raise an `ArgumentError` without replacing the mesh.
-Ghost cells and supported higher-order families also use this producer.
 
 MSH4 preserves partition entities, their parents and ghost records.
 """

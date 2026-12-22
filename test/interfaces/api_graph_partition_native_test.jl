@@ -100,6 +100,15 @@ end
         @test sort(unique(kway))==Int32[1,2,3,4]
         @test all(p->_components(graph,kway,p)==1,1:4)
         @test A._partition_elements(mesh,4)==kway
+        # `Mesh.MetisMaxLoadImbalance`: k-way parts stay within 3 % of the mean
+        # by default, and the cut is that of METIS's bisection or better.
+        for np in (3,4,5,7)
+            kway=A._partition_elements(mesh,np)
+            @test maximum(count(==(p),kway) for p in 1:np)<=ceil(Int,1.03*ntet/np)
+            start=A._mg_part_graph_recursive(Int64.(graph.xadj).-1,Int64.(graph.adjncy).-1,
+                Int64.(graph.vwgt),np)
+            @test _edgecut(graph,kway)<=1.05*_edgecut(graph,start.+1)
+        end
         A.option("Mesh.MetisAlgorithm",1)
         # Degenerate inputs keep the contiguous quota convention.
         @test A._partition_elements(mesh,1)==ones(Int32,ntet)

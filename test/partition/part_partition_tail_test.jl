@@ -64,9 +64,9 @@ function tet_brep_fixture!(topology,ghosts)
     A.option("Mesh.PartitionCreateGhostCells",ghosts)
 end
 
-partition_two_tets!()=A.mesh.partition(2,
+partition_two_tets!(;strict_brep=false)=A.mesh.partition(2,
     [631:636...,701:709...,801:805...,501,502],
-    vcat(Int32[1,1,1,2,2,2],fill(Int32(1),9),fill(Int32(1),5),Int32[1,2]))
+    vcat(Int32[1,1,1,2,2,2],fill(Int32(1),9),fill(Int32(1),5),Int32[1,2]);strict_brep)
 
 # One Region holding a Prism6 (nodes a b c / d e f) and a Hex8 on the
 # mirrored side of its a-b-e-d quad facet. Node uids 11..20 run
@@ -154,7 +154,9 @@ end
 
 @testset "topology gate still emits declared child topology" begin
     try
-        tet_brep_fixture!(1,1);partition_two_tets!()
+        # A declared boundary on the interface keeps its cells only with
+        # `strict_brep`; otherwise Gmsh's separate interface cells repeat them.
+        tet_brep_fixture!(1,1);partition_two_tets!(;strict_brep=true)
         mesh=A._cached_mesh_locked("test")
         entities=mesh.partition_data.entities
         @test mesh.partition_data.num_partitions==2

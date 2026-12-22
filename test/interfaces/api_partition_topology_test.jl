@@ -11,7 +11,10 @@ const API = Tessella.API
 # Gmsh 4.15.2 (gmsh.model.mesh.partition(3)), passed explicitly to both
 # programs. Each row is Gmsh's answer for one entity: (dim, tag, node count,
 # order-weighted sum of getNodes tags, element count, order-weighted sum of
-# getElements tags, parent, partitions, oriented boundary).
+# getElements tags, parent, partitions, oriented boundary). The signs in the
+# last three rows are the surfaces' orientation in the volume; Gmsh compares
+# vertex lists literally and prints minus signs for 30, 34, 31, 33, 36, 38, 37
+# and 39, whose triangles only start at another vertex.
 const MSH = joinpath(@__DIR__, "..", "fixtures", "gmsh_4152_api_partition_cube.msh")
 
 # Partition of element tags 1:216, one digit per element.
@@ -108,9 +111,9 @@ const GMSH = [(0,1,0,0,0,0,(-1,-1),[],[]),
  (2,42,0,0,5,3450,(3,1),[1,3],[-41,43,-44,-47]),
  (2,43,0,0,8,8291,(3,1),[1,2],[-40,47,-48,-50]),
  (3,1,0,0,0,0,(-1,-1),[],[-1,26,13,17,21,25]),
- (3,2,0,0,33,34015,(3,1),[1],[-28,-30,-34,32,42,43]),
- (3,3,0,0,33,40510,(3,1),[2],[-31,-33,-36,-38,40,41,-43]),
- (3,4,0,0,34,39555,(3,1),[3],[-27,-37,-39,29,35,-41,-42])]
+ (3,2,0,0,33,34015,(3,1),[1],[-28,30,34,32,42,43]),
+ (3,3,0,0,33,40510,(3,1),[2],[31,33,36,38,40,41,-43]),
+ (3,4,0,0,34,39555,(3,1),[3],[-27,37,39,29,35,-41,-42])]
 
 checksum(v) = sum(i * Int(x) for (i, x) in enumerate(v); init=0)
 
@@ -137,6 +140,89 @@ expected() = [(r[1], r[2], r[3], r[4], r[5], r[6], r[7], collect(Int, r[8]), col
         API.option("Mesh.PartitionCreateTopology", 1)
         API.mesh.partition(3, collect(1:216), [parse(Int, c) for c in SPLIT])
         @test signature() == expected()
+    finally
+        API.finalize()
+    end
+end
+
+# A second-order brick of two hexahedra, two prisms and a pyramid with four
+# cells on its base, split in three with ghost cells. Each row is Gmsh's answer:
+# (dim, tag, node count, node checksum, element types, element count, element
+# checksum, connectivity checksum, parent, partitions, unsigned boundary, ghost
+# cells with their own partitions).
+const BRICK = joinpath(@__DIR__, "..", "fixtures", "gmsh_4152_api_partition_brick.msh")
+const BRICK_GMSH = [
+ (1,1,3,72,[8],1,28,72,(2,5),[2,3],[],[]),
+ (1,2,3,85,[8],1,29,85,(2,5),[1,2],[],[]),
+ (1,3,3,145,[8],1,30,145,(3,1),[1,2,3],[],[]),
+ (2,5,0,0,[],0,0,0,(-1,-1),[],[],[]),
+ (2,6,6,536,[9,10],2,54,2172,(2,5),[2],[1,2],[]),
+ (2,7,3,116,[9],1,17,355,(2,5),[3],[1],[]),
+ (2,8,6,468,[10],1,18,922,(2,5),[1],[2],[]),
+ (2,9,6,1034,[10],1,25,1852,(3,1),[2,3],[1],[]),
+ (2,10,3,220,[10],1,26,1303,(3,1),[1,2],[2,3],[]),
+ (2,11,6,730,[10],1,27,1461,(3,1),[1,3],[3],[]),
+ (3,1,0,0,[],0,0,0,(-1,-1),[],[5],[]),
+ (3,2,6,850,[12],1,20,12637,(3,1),[1],[8,10,11],[]),
+ (3,3,12,4081,[12,13],2,65,38192,(3,1),[2],[6,9,10],[]),
+ (3,5,6,1266,[13],1,23,8166,(3,1),[3],[7,9],[]),
+ (3,6,5,953,[14],1,24,4891,(3,1),[3],[11],[]),
+ (3,7,0,0,[12,14],2,69,33927,(-1,-1),[1],[],[(24,3),(21,2)]),
+ (3,8,0,0,[12,13,14],3,138,66581,(-1,-1),[2],[],[(24,3),(20,1),(23,3)]),
+ (3,9,0,0,[12,13],3,128,89169,(-1,-1),[3],[],[(22,2),(20,1),(21,2)])]
+
+function brick_signature()
+    return map(API.model.get_entities()) do (d, t)
+        nodes = API.mesh.get_nodes(d, t)[1]
+        types, elements, connectivity = API.mesh.get_elements(d, t)
+        kind = API.model.get_type(d, t)
+        boundary = [abs(x[2]) for x in API.model.get_boundary([(d, t)], false, true)]
+        ghosts = startswith(kind, "Ghost") ? sort(collect(zip(API.mesh.get_ghost_elements(d, t)...))) : []
+        parent = startswith(kind, "Partition") ? API.model.get_parent(d, t) : (-1, -1)
+        parts = startswith(kind, r"Partition|Ghost") ? API.model.get_partitions(d, t) : Int[]
+        (d, t, length(nodes), checksum(nodes), Int.(types), sum(length, elements; init=0),
+         checksum(reduce(vcat, elements; init=UInt64[])), checksum(reduce(vcat, connectivity; init=UInt64[])),
+         (Int(parent[1]), Int(parent[2])), Int.(parts), Int.(boundary), [Int.(g) for g in ghosts])
+    end
+end
+
+# Twice the vector area of a volume partition's boundary, whose faces must all
+# be meshed, each surface taken
+# with its sign: zero when every sign is the surface's orientation.
+function closed_boundary(volume)
+    area = zeros(3)
+    for (_, signed) in API.model.get_boundary([(3, volume)], false, true)
+        for (type, nodes) in zip(API.mesh.get_elements(2, abs(signed))[[1, 3]]...)
+            width = type in (2, 9) ? 3 : 4
+            stride = Dict(2 => 3, 3 => 4, 9 => 6, 10 => 9)[type]
+            for k in 1:stride:length(nodes)
+                x = [API.mesh.get_node(nodes[k+i])[1] for i in 0:width-1]
+                a, b = width == 3 ? (x[2] - x[1], x[3] - x[1]) : (x[3] - x[1], x[4] - x[2])
+                area .+= sign(signed) .* [a[2]*b[3]-a[3]*b[2], a[3]*b[1]-a[1]*b[3], a[1]*b[2]-a[2]*b[1]]
+            end
+        end
+    end
+    return maximum(abs, area) < 1e-12
+end
+
+@testset "hexahedra, prisms, pyramids, order 2 and ghost cells as Gmsh" begin
+    API.initialize()
+    try
+        API.option("General.Terminal", 0)
+        API.open(BRICK)
+        API.option("Mesh.PartitionCreateTopology", 1)
+        API.option("Mesh.PartitionCreateGhostCells", 1)
+        API.mesh.partition(3, collect(16:24), [2, 3, 1, 2, 1, 2, 2, 3, 3])
+        sorted(rows) = [(r[1:11]..., sort(collect(Tuple{Int,Int}, r[12]))) for r in rows]
+        @test sorted(brick_signature()) == sorted(BRICK_GMSH)
+        API.mesh.unpartition()
+        @test API.model.get_number_of_partitions() == 0 &&
+            sum(length, API.mesh.get_elements()[2]) == 9
+        # The cube's volumes, all of whose boundary is meshed.
+        API.open(MSH)
+        API.option("Mesh.PartitionCreateGhostCells", 0)
+        API.mesh.partition(3, collect(1:216), [parse(Int, c) for c in SPLIT])
+        @test all(closed_boundary, 2:4)
     finally
         API.finalize()
     end

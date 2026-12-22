@@ -51,24 +51,6 @@ const _GW_MESH=Dict{Int,_GWCell}(15=>_gw_cell(""),6=>_gw_cell(""),7=>_gw_cell(""
     29=>_gw_cell(" TetrahedraP3"),30=>_gw_cell(" TetrahedraP4"),5=>_gw_cell(" Hexahedra"))
 const _GW_MESH_SECTIONS=(1,8,26,27,2,9,21,23,3,4,11,29,30,5)
 
-# Vertex order of `MElement::reverse`, a reflection of the reference cell. It
-# swaps corners 1-2 of a line, a tetrahedron and both ends of a prism, 2-3 of a
-# triangle, 2-4 of a quadrangle and 1-3 of a pyramid base and both ends of a
-# hexahedron. Gmsh's general high-order tetrahedron and pyramid exchange the
-# first two reference coordinates instead.
-function _gw_reversed(msh)
-    spec=msh_spec(msh);p=spec.order;family=spec.family
-    family===:pnt && return [1]
-    family===:lin && return Int[2;1;p+1:-1:3]
-    exchange=family in (:tri,:qua) || family===:tet && p>2 || family===:pyr && p>1
-    mirror(x)=exchange ? (x[2],x[1],x[3:end]...) :
-        family===:tet ? (p-x[1]-x[2]-x[3],x[2],x[3]) : family===:pri ? (p-x[1]-x[2],x[2],x[3]) :
-        family===:hex ? (p-x[2],p-x[1],x[3]) : (x[3]-x[2],x[3]-x[1],x[3])
-    points=getfield(Elements,Symbol("_",family,"_monomials"))(p,spec.serendipity)
-    row=Dict(Tuple(point)=>i for (i,point) in enumerate(points))
-    return Int[row[mirror(Tuple(point))] for point in points]
-end
-
 struct _GmshWriterView
     mesh::MixedMesh
     types::Vector{Int}                           # MSH type per block
@@ -165,7 +147,7 @@ function _gw_blocks(v::_GmshWriterView,cell)
     return map(v.types) do msh
         name,order=cell(msh)
         isempty(order) && (order=collect(1:msh_spec(msh).nnodes))
-        (;name,order,reversed=negative ? _gw_reversed(msh)[order] : order)
+        (;name,order,reversed=negative ? _mixed_reverse_permutation(msh)[order] : order)
     end
 end
 
