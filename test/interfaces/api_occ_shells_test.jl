@@ -93,7 +93,7 @@ end
         @test signed(1) == [-7, 2, -8, 4, -9, 6]
         @test A.model.get_value(0, 9, Float64[]) == [0, 0, 0]
         @test [last.(A.model.get_boundary([(1, c)], false, true)) for c in 13:15] == [[9, 1], [9, 4], [9, 6]]
-        @test mass(3, 1) ≈ 1
+        @test mass(3, 1) ≈ 1 rtol = 1e-12
         occ.remove([(3, 1)], true); occ.synchronize()
         @test isempty(model().volumes) && isempty(model().surface_loops)
     end
@@ -101,7 +101,8 @@ end
     occ.add_cylinder(0, 0, 0, 0, 0, 2, 1); occ.synchronize()
     occ.remove([(3, 1)]); occ.remove([(2, 1), (2, 2)], true)
     occ.add_volume([1]); occ.synchronize()
-    @test signed(1) == [4, 5, -3] && mass(3, 1) ≈ 2π
+    @test signed(1) == [4, 5, -3]
+    @test mass(3, 1) ≈ 2π rtol = 1e-12
     # running out of curve tags half-way leaves the shell as it was
     occ.remove([(3, 1)]); occ.remove([(2, 4), (2, 5)], true)
     occ.set_max_tag(1, typemax(Int32) - 1)

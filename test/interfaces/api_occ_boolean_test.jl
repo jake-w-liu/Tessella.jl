@@ -46,7 +46,7 @@ const SOLIDS = (("overlap", :fuse, (UNIT, CORNER), 1, (;), [1], [[1], []], [1.87
     tags = volumes([occ.add_box(b...) for b in boxes])
     result = getproperty(occ, op)(tags[1:n], tags[n+1:end]; options...)
     @test result == (volumes(out), volumes.(images))
-    @test masses(3) ≈ m
+    @test masses(3) ≈ m rtol = 1e-12
     name == "operands kept" || @test issetequal(occ.get_entities(3), result[1])
     # the results are closed solids with contiguous faces, edges and points
     occ.synchronize()
@@ -56,14 +56,16 @@ end
 @testset "a result is an ordinary shape" begin
     fresh()
     occ.fuse([(3, occ.add_box(UNIT...))], [(3, occ.add_box(CORNER...))])
-    @test center(3, 1) ≈ [0.75, 0.75, 0.75] && box(3, 1) ≈ [0, 0, 0, 1.5, 1.5, 1.5]
+    @test box(3, 1) ≈ [0, 0, 0, 1.5, 1.5, 1.5]
+    @test center(3, 1) ≈ [0.75, 0.75, 0.75] rtol = 1e-12
     @test occ.get_closest_entities(2, 0.5, 0.5, [(3, 1)], 1)[1:2] == ([(3, 1)], [0.5])
     @test occ.get_distance(3, 1, 0, occ.add_point(3, 3, 3))[1] ≈ sqrt(6.75) rtol = 1e-10
     copy = only(occ.copy([(3, 1)])); occ.translate([copy], 10, 0, 0)
-    @test mass(copy...) ≈ 1.875 && box(copy...)[[1, 4]] ≈ [10, 11.5]
+    @test box(copy...)[[1, 4]] ≈ [10, 11.5]
+    @test mass(copy...) ≈ 1.875 rtol = 1e-12
     occ.remove([copy], true); occ.synchronize()
     A.mesh.generate(3)
-    @test sum(A.mesh.get_element_qualities(A.mesh.get_elements(3)[2][1], "volume")) ≈ 1.875
+    @test sum(A.mesh.get_element_qualities(A.mesh.get_elements(3)[2][1], "volume")) ≈ 1.875 rtol = 1e-12
     # the counts and tags of a cut
     fresh()
     occ.cut([(3, occ.add_box(UNIT...; tag=5))], [(3, occ.add_box(SLAB...; tag=9))])
@@ -89,18 +91,18 @@ end
     fresh()
     occ.remove_all_duplicates()                        # nothing to do
     occ.add_box(UNIT...); occ.remove_all_duplicates()
-    @test masses(3) ≈ [1]
+    @test masses(3) ≈ [1] rtol = 1e-12
     occ.add_box(0.4, 0, 0, 1, 1, 1); occ.remove_all_duplicates()
-    @test masses(3) ≈ [0.4, 0.6, 0.4]
+    @test masses(3) ≈ [0.4, 0.6, 0.4] rtol = 1e-12
     @test occ.fragment(volumes(1:3), []) == (volumes(1:3), [[(3, t)] for t in 1:3])
-    @test masses(3) ≈ [0.4, 0.6, 0.4]
+    @test masses(3) ≈ [0.4, 0.6, 0.4] rtol = 1e-12
     @test box(3, 1)[[1, 4]] ≈ [0, 0.4] atol = 1e-6
     @test box(3, 3)[4] ≈ 1.4
     # a coincident pair becomes one volume
     occ.add_box(5, 5, 5, 1, 1, 1); occ.add_box(5, 5, 5, 1, 1, 1)
     @test occ.fragment(volumes(1:5), []) == (volumes(1:4), [[(3, t)] for t in (1, 2, 3, 4, 4)])
     occ.remove_all_duplicates()
-    @test masses(3) ≈ [0.4, 0.6, 0.4, 1]
+    @test masses(3) ≈ [0.4, 0.6, 0.4, 1] rtol = 1e-12
     fresh(); occ.add_rectangle(5, 5, 5, 1, 1; tag=7); occ.remove_all_duplicates()
     @test occ.get_entities(2) == [(2, 7)]
 end
@@ -163,7 +165,8 @@ const SHEETS = (("a wall", :fragment, [(3, 1)], ((0, 0, 0.5, 1, 1),), [B(1, 2); 
     tools = objects == [(3, 1)] ? sheets : [(3, 1)]
     @test getproperty(occ, op)(objects, tools) == (out, images)
     occ.synchronize()
-    @test masses(3) ≈ m && mass(2, 7) ≈ area
+    @test masses(3) ≈ m rtol = 1e-12
+    @test mass(2, 7) ≈ area rtol = 1e-12
     @test box(2, 7)[3] ≈ box(2, 7)[6]
     embedded === nothing || @test A.mesh.get_embedded(3, 1) == embedded
     name == "inside" && @test counts() == [12, 16, 7, 1]
@@ -175,7 +178,7 @@ end
     fresh()
     occ.add_rectangle(0, 0, 0, 1, 1); occ.add_rectangle(1, 0, 0, 1, 1)
     @test getproperty(occ, op)([(2, 1)], [(2, 2)]) == (out, images)
-    @test masses(2) ≈ areas
+    @test masses(2) ≈ areas rtol = 1e-12
 end
 
 # Boxes that touch at a corner, along an edge or half an edge share it.
@@ -184,14 +187,15 @@ end
     occ.add_box(UNIT...); occ.add_box(at..., 1, 1, 1)
     @test occ.fragment(B(1), B(2)) == (B(1, 2), [B(1), B(2)])
     occ.synchronize()
-    @test counts() == n && masses(3) ≈ [1, 1]
+    @test counts() == n
+    @test masses(3) ≈ [1, 1] rtol = 1e-12
     @test count(e -> A.model.get_value(e..., Float64[]) == [1, 1, 1], A.model.get_entities(0)) == 1
     if at == (1, 1, 1)
         A.option("Mesh.MeshSizeMax", 0.5); A.mesh.generate(3)
         _, xyz, _ = A.mesh.get_nodes()
         @test count(==([1, 1, 1]), eachcol(reshape(xyz, 3, :))) == 1
         for v in 1:2
-            @test sum(A.mesh.get_element_qualities(A.mesh.get_elements(3, v)[2][1], "volume")) ≈ 1
+            @test sum(A.mesh.get_element_qualities(A.mesh.get_elements(3, v)[2][1], "volume")) ≈ 1 rtol = 1e-12
         end
     end
 end

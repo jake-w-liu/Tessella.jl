@@ -43,7 +43,7 @@ end
     occ.synchronize()
     occ.translate([(1, moved)], 0, 0, 5); occ.synchronize()
     @test (ends(kept), ends(moved)) == ([2, 3], [4, 5])
-    @test [xyz(t) for t in (2, 4, 5)] ≈ [[1, 0, 0], [0, 0, 5], [1, 0, 5]]
+    @test [xyz(t) for t in (2, 4, 5)] ≈ [[1, 0, 0], [0, 0, 5], [1, 0, 5]] rtol = 1e-12
 end
 
 # Moving a corner of a box dragged the corner. Gmsh moves a copy: Point 1 is a
@@ -138,7 +138,8 @@ end
     occ.dilate([(3, 1)], 0, 0, 0, 2, 2, 2); occ.synchronize()
     @test box(3, 1) ≈ [1, -1, -1, 3, 1, 1] atol = 1e-12
     @test_throws "not representable" occ.dilate([(3, 1)], 0, 0, 0, 2, 1, 1)
-    @test mass(3, 1) ≈ 4π / 3 && center(3, 1) ≈ [2, 0, 0]
+    @test mass(3, 1) ≈ 4π / 3 rtol = 1e-12
+    @test center(3, 1) ≈ [2, 0, 0] rtol = 1e-12
 end
 
 @testset "mirror: poles and shells" begin
@@ -147,13 +148,22 @@ end
     occ.symmetrize([(3, 1)], 0, 0, 1, 0); occ.synchronize()
     poles = [A.model.get_value(1, t, [0.0]) for t in tags(1) if A.model.get_type(1, t) == "Unknown"]
     @test sort(poles; by=last) ≈ [[1, 2, -5], [1, 2, -1]] atol = 1e-12
-    # A mirrored cylinder's frame is left-handed, so its shell has to use the
-    # face the other way round: these volumes came out 2.0942 and -0.2618.
+    # The frame of a mirrored cylinder, sphere or cone is left-handed, so its
+    # shell has to use the face the other way round: the first volume came out
+    # 2.0942, the rod's below -0.2618.
+    for (tool, lost) in ((() -> occ.add_cylinder(0.5, 0.5, -0.5, 0, 0, 2, 0.3), 0.09π), (() -> occ.add_sphere(2, 1, 1, 0.5), π / 48),
+                         (() -> occ.add_cone(0.5, 0.5, 0, 0, 0, 1, 0.3, 0.2), 0.19π / 3))
+        fresh()
+        out, _ = occ.cut([(3, occ.add_box(0, 0, 0, 2, 1, 1))], [(3, tool())])
+        occ.mirror(out, 1, 0, 0, 0.5)
+        @test mass(3, out[1][2]) ≈ 2 - lost rtol = 1e-12
+        lost == 0.09π && @test center(3, out[1][2]) ≈ [-1 - (2 - 0.045π) / (2 - 0.09π), 0.5, 0.5] rtol = 1e-12
+    end
+    # a mirrored cap's pcurve broke get_mass
     fresh()
-    out, _ = occ.cut([(3, occ.add_box(0, 0, 0, 2, 1, 1))], [(3, occ.add_cylinder(0.5, 0.5, -0.5, 0, 0, 2, 0.3))])
-    occ.mirror(out, 1, 0, 0, 0.5)
-    @test mass(3, out[1][2]) ≈ 2 - 0.09π rtol = 1e-12
-    @test center(3, out[1][2]) ≈ [-1 - (2 - 0.045π) / (2 - 0.09π), 0.5, 0.5] rtol = 1e-12
+    occ.add_cone(0, 0, 0, 0, 0, 1, 0.5, 0.2); occ.mirror([(3, 1)], 1, 1, 0.5, 0.25); occ.synchronize()
+    @test mass(3, 1) ≈ 0.13π rtol = 1e-12
+    @test sum(mass(2, t) for t in tags(2)) ≈ π * (0.7hypot(1, 0.3) + 0.29) rtol = 1e-12
     fresh()
     occ.add_cylinder(0, 0, 0, 0, 0, 2, 0.5)
     occ.mirror([(3, 1)], 1, 0, 0, 0.5)

@@ -132,11 +132,13 @@ end
     # one crossing inside both arcs cuts both; one at the edge's end only the
     # section (5° and 15° round it to either side of the end)
     cuts, splits = imprint(e, f, -1.0π)
-    @test only(cuts[1]) ≈ π / 2 && only(splits[2]) ≈ -π / 2
+    @test only(cuts[1]) ≈ π / 2 rtol = 1e-12
+    @test only(splits[2]) ≈ -π / 2 rtol = 1e-12
     for angle in (5.0, 15.0)
         axis = (sind(angle), cosd(angle), 0.0)
         cuts, splits = imprint(ellipse(1.0; axis, radius=3e-6), ellipse(-1.0; axis, radius=3e-6), -π / 2)
-        @test only(cuts[1]) ≈ π / 2 && isempty(splits)
+        @test isempty(splits)
+        @test only(cuts[1]) ≈ π / 2 rtol = 1e-12
     end
 end
 
@@ -168,7 +170,7 @@ end
     nodes, index = M._brep_uv_nodes([M._brep_pc_eval(a.pc, t) for a in raw for t in (a.t0, a.t1)], 1e-9)
     arcs = [merge(a, (a=index[2i-1], b=index[2i])) for (i, a) in enumerate(raw)]
     cycles = M._brep_uv_arrange(arcs, length(nodes), 1e-9, "test")
-    @test sort([M._brep_cycle_area(arcs, c) for c in cycles]) ≈ [-4; fill(1 - π / 4, 4); π]
+    @test sort([M._brep_cycle_area(arcs, c) for c in cycles]) ≈ [-4; fill(1 - π / 4, 4); π] rtol = 1e-12
 end
 
 @testset "a circular rim on a plane keeps its own frame" begin

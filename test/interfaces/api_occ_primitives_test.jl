@@ -163,7 +163,7 @@ end
             (() -> occ.add_sphere(0, 0, 0, 1; angle1=0), 2π / 3, 2),
             (() -> occ.add_sphere(0, 0, 0, 1; angle3=π), 2π / 3, 3))
         before = length(occ.get_entities(2))
-        @test mass(3, build()) ≈ volume
+        @test mass(3, build()) ≈ volume rtol = 1e-12
         @test length(occ.get_entities(2)) - before == faces
     end
 end
@@ -232,7 +232,7 @@ end
     @test counts() == [2, 3, 1, 1]
     @test occ.get_entities(3) == [(3, 8)]
     @test boundary(3, 8) == [4]
-    @test mass(3, 8) ≈ 4π / 3
+    @test mass(3, 8) ≈ 4π / 3 rtol = 1e-12
 end
 
 # examples/boolean/primitives.geo in small. The allocator observer once

@@ -29,7 +29,8 @@ end
     fresh()
     @test occ.extrude([(0, point(0, 0, 0))], 1, 2, 3) == [(0, 2), (1, 1)]
     occ.synchronize()
-    @test position(2) ≈ [1, 2, 3] && occ.get_mass(1, 1) ≈ sqrt(14)
+    @test position(2) ≈ [1, 2, 3] rtol = 1e-12
+    @test occ.get_mass(1, 1) ≈ sqrt(14) rtol = 1e-12
     # Each dimension is its own compound: the edge swept by the point and the
     # line's lateral edge at that point are two curves.
     fresh()
@@ -44,8 +45,10 @@ end
         occ.synchronize()
         @test A.model.get_normal(1, middle(2, 1)) ≈ [0, ny, 0] atol = 1e-15
         @test last.(A.model.get_boundary([(2, 1)], false, true)) == [2, 4, -3, -1]
-        @test occ.get_mass(2, 1) ≈ 8 && center(2, 1) ≈ [1, 0, dz / 2]
-        @test center(1, 4) ≈ [1, 0, dz] && center(1, 2) ≈ [a[1], 0, dz / 2]
+        @test occ.get_mass(2, 1) ≈ 8 rtol = 1e-12
+        @test center(2, 1) ≈ [1, 0, dz / 2] rtol = 1e-12
+        @test center(1, 4) ≈ [1, 0, dz] rtol = 1e-12
+        @test center(1, 2) ≈ [a[1], 0, dz / 2] rtol = 1e-12
         A.mesh.generate(2)
         @test mesh_vector(1) ≈ [0, 16ny, 0] atol = 1e-9
     end
@@ -87,11 +90,12 @@ const SMOOTH = ["Plane"; repeat(["Plane", "Cylinder"], 4); "Plane"]
     @test counts()[3:4] == [n, 1]
     surfaces isa Int || @test types(2) == surfaces
     n == 3 && @test types(1) == (types(2)[2] == "Cylinder" ? ["Circle", "Line", "Circle"] : ["Ellipse", "Line", "Ellipse"])
-    @test occ.get_mass(3, 1) ≈ volume rtol = 1e-12
+    @test occ.get_mass(3, 1) ≈ volume rtol = 1e-13
     @test center(3, 1) ≈ collect(centroid) atol = 1e-12
     cap = out[1][2]
     @test A.model.get_normal(cap, middle(2, cap)) ≈ [0, 0, sign(d[3])] atol = 1e-15
-    @test occ.get_mass(2, cap) ≈ area && center(2, cap)[3] ≈ d[3]
+    @test occ.get_mass(2, cap) ≈ area rtol = 1e-12
+    @test center(2, cap)[3] ≈ d[3] rtol = 1e-12
     if name == "a rectangle"
         @test collect(occ.get_bounding_box(3, 1)) ≈ [0, 0, 0, 3, 2, 5]
     elseif name == "a rounded rectangle, downwards"
@@ -117,7 +121,8 @@ end
     s = occ.add_rectangle(0, 0, 0, 3, 2)
     @test occ.extrude([(2, s), (2, s)], 0, 0, 1) == repeat([(2, 6), (3, 1), (2, 2), (2, 3), (2, 4), (2, 5)], 2)
     occ.synchronize()
-    @test counts() == [8, 12, 6, 1] && occ.get_mass(3, 1) ≈ 6
+    @test counts() == [8, 12, 6, 1]
+    @test occ.get_mass(3, 1) ≈ 6 rtol = 1e-12
     fresh()
     e = line((0, 0, 0), (2, 0, 0))
     @test occ.extrude([(1, e), (1, e)], 0, 0, 1) == repeat([(1, 4), (2, 1), (1, 2), (1, 3)], 2)
@@ -249,5 +254,5 @@ end
         """)
     A.open(path); rm(path)
     @test counts() == [24, 36, 18, 3]
-    @test position.(23:30) ≈ [[x, y, z] for x in (-0.1, -1.1) for y in (2, 3) for z in (1, 0)]
+    @test position.(23:30) ≈ [[x, y, z] for x in (-0.1, -1.1) for y in (2, 3) for z in (1, 0)] rtol = 1e-12
 end

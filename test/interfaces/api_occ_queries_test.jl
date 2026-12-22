@@ -118,9 +118,9 @@ end
     points(((0, 0, 0), (1, 0, 0)))
     size(t) = (occ.synchronize(); A._with_model(identity).point_size[t])
     occ.mesh.set_size([(0, 1)], 0.25)
-    @test size(1) ≈ 0.25
+    @test size(1) ≈ 0.25 rtol = 1e-12
     occ.mesh.set_size([(3, 999), (0, 4242)], 7)        # silently ignored, as in Gmsh
-    @test size(1) ≈ 0.25
+    @test size(1) ≈ 0.25 rtol = 1e-12
     occ.mesh.set_size([(0, 1)], 0.5)
     @test (size(1), size(2)) == (0.5, 0)
     @test_throws "finite" occ.mesh.set_size([(0, 1)], NaN)
@@ -161,8 +161,8 @@ end
             ((1, 0, 40), [(1, curve)], 1, [(1, curve)], [sqrt(0.75)], nothing))
         t, d, x = occ.get_closest_entities(q..., entities, n)
         @test t == tags
-        distances === nothing || @test d ≈ distances
-        coordinates === nothing || @test x ≈ coordinates
+        distances === nothing || @test d ≈ distances rtol = 1e-12
+        coordinates === nothing || @test x ≈ coordinates rtol = 1e-12
     end
     before = state()
     occ.get_closest_entities(1, 1, 1, vcat((occ.get_entities(d) for d in 0:3)...), 99)

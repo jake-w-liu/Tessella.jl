@@ -200,9 +200,9 @@ end
     arcs = [t for (_, t) in A.model.get_entities(1) if A.model.get_type(1, t) != "Line" &&
             all(isapprox(A.model.get_bounding_box(1, t)[k], 1; atol=1e-6) for k in (1, 4))]
     lengths = [mass(1, t) for t in arcs]
-    @test sum(lengths) ≈ 2r * (π - φ) rtol = 1e-7
+    @test sum(lengths) ≈ 2r * (π - φ) rtol = 1e-8
     @test sum(lengths .* [center(1, t) for t in arcs]) / sum(lengths) ≈
-        [1, 0.55 - r * sin(φ) / (π - φ), 0.35] atol = 1e-6
+        [1, 0.55 - r * sin(φ) / (π - φ), 0.35] atol = 1e-7
     # each box follows the edge's own range
     for t in arcs
         lo, hi = only.(A.model.get_parametrization_bounds(1, t))
@@ -266,4 +266,21 @@ end
         @test mass(3, 1) ≈ volume rtol = 2e-10
         @test all(isapprox.(center(3, 1), centroid .* [1e200, 1e-100, 1e-100]; rtol=2e-9, atol=1e-112))
     end
+end
+
+# When two orders of the quadrature agree. No solid above notices a criterion
+# that always holds, so it is tested by itself.
+@testset "convergence of the natural quadrature" begin
+    converged(a, b) = Tessella.Model._occ_natural_integrals_converged(a, b, (:volume,))
+    sums(volume, scale) = (volume=volume, absolute=(volume=scale,))
+    @test !converged(sums(1.0, 1.0), sums(2.0, 2.0))
+    @test !converged(sums(1.0, 1.0), sums(2.0, Inf))
+    @test converged(sums(0.0, 1.0), sums(1e-13, 1.0))        # rounding of a cancelling sum
+end
+
+@testset "Gauss rule of order $order" for order in (8, 16, 32, 64, 128)
+    x, w = Tessella.Model._occ_natural_gauss_rule(order)
+    @test all(0 .< x .< 1) && all(>(0), w)
+    @test sum(w) ≈ 1 atol = 3e-15
+    @test all(isapprox(2sum(w .* x .^ d), 2 / (d + 1); rtol=3e-12, atol=3e-15) for d in 0:2:2order-2)
 end

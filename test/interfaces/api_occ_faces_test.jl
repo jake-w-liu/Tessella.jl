@@ -143,7 +143,7 @@ end
     @test [A.model.get_type(1, c) for c in 1:8] == repeat(["Line", "Circle"], 4)
     @test value(2, s, 0, 0) ≈ [1.2, 0.9500000000000001, 0.10000000000000002] atol = 1e-15
     @test vcat(bounds(s)...) ≈ [-1.5, -0.75, 1.5, 0.75] atol = 1e-9
-    @test mass(2, s) ≈ 4.5 - (4 - π) * 0.16
+    @test mass(2, s) ≈ 4.5 - (4 - π) * 0.16 rtol = 1e-12
 end
 
 @testset "disks" begin
@@ -157,7 +157,8 @@ end
     @test [A.model.get_normal(t, [0.0, 0.0]) for t in (s, turned, ring)] == [[0, 0, 1], [1, 0, 0], [0, 0, 1]]
     @test vcat(bounds(s)...) == [-4, -2, 4, 2]
     @test vcat(bounds(ring)...) ≈ [-2, -2, 2, 2] atol = 1e-12
-    @test value(2, turned, 3, 0) ≈ [0, 3, 5] && value(2, turned, 0, 1.5) ≈ [0, 0, 6.5]
+    @test value(2, turned, 3, 0) ≈ [0, 3, 5] rtol = 1e-12
+    @test value(2, turned, 0, 1.5) ≈ [0, 0, 6.5] rtol = 1e-12
     @test [mass(2, t) for t in (s, turned, ring, square)] ≈ [8π, 4.5π, 3π, 25 - 2π] rtol = 1e-9
     inside(t, x, y) = A.model.is_inside(2, t, [x, y, 0.0]) == 1
     @test [inside(s, x, y) for (x, y) in ((1, 2), (4.9, 2), (5.01, 2), (1, 4.5))] == [true, true, false, false]
@@ -182,7 +183,7 @@ end
     linear = (1.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
     shear = M._AffineTransform(linear, (0.0, 0.0, 0.0), NTuple{16,Float64}[], (; linear, loc=(0.0, 0.0, 0.0)))
     @test_throws "not representable" M.transform_entities!(model, shear, [(2, s)]; caller="test")
-    @test value(1, c, 0) ≈ [8, 0, 0]
+    @test value(1, c, 0) ≈ [8, 0, 0] rtol = 1e-12
 end
 
 @testset "surface filling" begin

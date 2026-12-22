@@ -29,18 +29,20 @@ end
 # Gmsh's getValue after convertToNURBS, at fractions of the range.
 @testset "span counts of converted arcs" for (a, b, lo, hi, spans, samples) in (
         (3, 1, -1.7, 0.9, 1, ((0.1, 0.23374896499101908, -0.996959902312226), (0.23, 1.1453587272126622, -0.9242506505872018),
-            (0.4, 2.2911009415326573, -0.6455709338517661), (0.9, 2.3083802471310046, 0.6386949049650996))),
-        (1, 1, 0.2, 0.2 + deg2rad(130), 1, ((0.1, 0.9242313898670166, 0.38183286655876414), (0.77, -0.4135403402397268, 0.9104857972502431))),
-        (2, 1, 0.3, 0.3 + deg2rad(250), 2, ((0.23, 0.5469035614018704, 0.9618857123543774), (0.4, -0.9909399148684891, 0.8686250752080026),
-            (0.77, -1.72771955472636, -0.5037323545833012))),
-        (1.5, 1.5, 0, 2π, 3, ((0.1, 1.2436708860759491, 0.8386195365760702), (0.4, -1.1785714285714282, 0.9278843611976126),
-            (0.77, 0.13729169316880768, -1.4937037828789355))))
+            (0.4, 2.2911009415326573, -0.6455709338517661), (0.77, 2.7870296110081196, 0.37005494297227604), (0.9, 2.3083802471310046, 0.6386949049650996))),
+        (1, 1, 0.2, 0.2 + deg2rad(130), 1, ((0.1, 0.9242313898670166, 0.38183286655876414), (0.23, 0.7827071974460745, 0.6223901052122469),
+            (0.4, 0.4704447414366906, 0.8824294562482404), (0.77, -0.4135403402397268, 0.9104857972502431), (0.9, -0.6490637646256049, 0.7607340070287626))),
+        (2, 1, 0.3, 0.3 + deg2rad(250), 2, ((0.1, 1.5393179934951027, 0.6384551892854758), (0.23, 0.5469035614018704, 0.9618857123543774), (0.4, -0.9909399148684891, 0.8686250752080026),
+            (0.77, -1.72771955472636, -0.5037323545833012), (0.9, -0.854692227146351, -0.9040881036790067))),
+        (1.5, 1.5, 0, 2π, 3, ((0.1, 1.2436708860759491, 0.8386195365760702), (0.23, 0.13729169316880818, 1.4937037828789355),
+            (0.4, -1.1785714285714282, 0.9278843611976126), (0.77, 0.13729169316880768, -1.4937037828789355),
+            (0.9, 1.243670886075949, -0.8386195365760702))))
     fresh()
     c = a == b ? occ.add_circle(0, 0, 0, a; angle1=lo, angle2=hi) : occ.add_ellipse(0, 0, 0, a, b; angle1=lo, angle2=hi)
     convert(1, c)
     @test length(model().curve_geometry[c].curve.curve.controls) == 2spans + 1
     lo, hi = only.(bounds(1, c))
-    @test [value(1, c, lo + f * (hi - lo)) for (f, _, _) in samples] ≈ [[x, y, 0] for (_, x, y) in samples] rtol = 0 atol = 1e-14
+    @test all(isapprox(value(1, c, lo + f * (hi - lo)), [x, y, 0]; rtol=0, atol=5e-15) for (f, x, y) in samples)
 end
 
 @testset "converted conics" begin
@@ -82,7 +84,7 @@ end
         # a reflection keeps the parameters
         before = value(1, c, probe)
         occ.mirror([(1, c)], 1, 0, 0, 0); occ.synchronize()
-        @test collect(only.(bounds(1, c))) ≈ [lo, hi]
+        @test collect(only.(bounds(1, c))) ≈ [lo, hi] rtol = 1e-12
         @test value(1, c, probe) ≈ before .* [-1, 1, 1] atol = 2e-13
     end
     # unequal factors, also tiny ones, turn a circle into an ellipse
@@ -124,7 +126,8 @@ end
     # queries take a converted circle through its new geometry
     c = occ.add_circle(0, 0, 0, 1); occ.convert_to_nurbs([(1, c)]); occ.translate([(1, c)], 1, 2, 3)
     tags, distance, _ = occ.get_closest_entities(3, 2, 3, [(1, c)])
-    @test tags == [(1, c)] && distance ≈ [1]
+    @test tags == [(1, c)]
+    @test distance ≈ [1] rtol = 1e-12
     s = occ.add_rectangle(0, 0, 9, 2, 3); occ.synchronize()
     before = value(2, s, 0.3, -0.7)
     convert(2, s)
@@ -153,7 +156,7 @@ end
                     entry = M._occ_face_pcurve(model(), model().surface_geometry[f], signed)
                     entry === nothing && return true
                     pc, t0, t1 = entry; t = t0 + x * (t1 - t0)
-                    isapprox(value(2, f, M._occ_pcurve_d0(pc, t)...), value(1, abs(signed), t); atol=3e-12)
+                    isapprox(value(2, f, M._occ_pcurve_d0(pc, t)...), value(1, abs(signed), t); atol=2e-12)
                 end
             end
         end
@@ -170,7 +173,7 @@ end
             p, du, dv, duu, dvv, duv = collect.(M._occ_surface_d2(analytic, a, b))
             expected = [p, da * du, db * dv, da^2 * duu + dda * du, db^2 * dvv + ddb * dv, da * db * duv]
             x == 1 / 3 && (expected = expected[[1, 2, 3]])      # a knot: second derivatives jump
-            @test [collect(x) for x in M._occ_surface_d2(g, u, w)][eachindex(expected)] ≈ expected rtol = 0 atol = 3e-12
+            @test all(isapprox(collect(x), y; rtol=0, atol=8e-13) for (x, y) in zip(M._occ_surface_d2(g, u, w), expected))
         end
         @test mass(2, 1) ≈ area rtol = 2e-12
         @test follows()
@@ -184,7 +187,7 @@ end
             (e -> occ.mirror(e, 1, 0, 0, 0), p -> p .* [-1, 1, 1], 1))
         expected = image(value(2, 1, uv...)); area *= scale^2; volume *= scale^3
         transform([(3, v)]); occ.synchronize()
-        @test value(2, 1, uv...) ≈ expected atol = 2e-12
+        @test value(2, 1, uv...) ≈ expected atol = 1e-12
         @test mass(2, 1) ≈ area rtol = 2e-12
         @test mass(3, v) ≈ volume rtol = 1e-9
     end

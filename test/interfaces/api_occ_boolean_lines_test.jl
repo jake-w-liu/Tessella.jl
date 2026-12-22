@@ -102,7 +102,8 @@ end
     p = point(0.5, 0.5, 0.5)
     out, images = fragment(V(1), P(p))
     @test images == [V(1), P(p)] && filter(e -> e[1] == 1, out) == C(26, 27)
-    @test filter(e -> e[1] == 1, embedded(3, 1)) == C(26, 27) && bnds(1, 26:27) == [[a, p], [p, b]] && mass(3, 1) ≈ 1
+    @test filter(e -> e[1] == 1, embedded(3, 1)) == C(26, 27) && bnds(1, 26:27) == [[a, p], [p, b]]
+    @test mass(3, 1) ≈ 1 rtol = 1e-12
 end
 
 @testset "lines and points" begin

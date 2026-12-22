@@ -46,7 +46,7 @@ function nodes()
 end
 # The triangles of all surfaces form a valid mesh without self-intersections
 # and their nodes lie at their parameters. Returns the Euler number, the
-# edges of a single triangle and the longest edge.
+# edges of a single triangle, the enclosed volume and the longest edge.
 function surface_mesh()
     p = nodes(); index = Dict(t => i for (i, t) in enumerate(keys(p)))
     kinds, _, cells = A.mesh.get_elements(2)
@@ -56,7 +56,7 @@ function surface_mesh()
     @test Tessella.validate(mesh).ok && M._plc_self_intersection3(mesh) === nothing
     for (_, f) in A.model.get_entities(2)
         _, xyz, uv = A.mesh.get_nodes(2, f)
-        @test A.model.get_value(2, f, uv) ≈ xyz atol = 4e-12
+        @test A.model.get_value(2, f, uv) ≈ xyz atol = 2e-12
     end
     uses = Dict{Any,Int}()
     for (a, b, c) in triangles, e in ((a, b), (b, c), (c, a))
@@ -64,7 +64,7 @@ function surface_mesh()
     end
     @test all(<=(2), values(uses))
     return (euler=length(p) - length(uses) + length(triangles), rim=Set(e for (e, n) in uses if n == 1),
-        longest=maximum(norm(p[a] - p[b]) for (a, b) in keys(uses)))
+        volume=sum(dot(p[a], cross(p[b], p[c])) for (a, b, c) in triangles) / 6, longest=maximum(norm(p[a] - p[b]) for (a, b) in keys(uses)))
 end
 # positive tetrahedra whose boundary is the surface mesh; returns their volume
 function volume_mesh()
@@ -117,11 +117,13 @@ end
     for sign in (1, -1)
         path = sign == 1 ? file("plane") : edited(file("plane"), r"\+1 0\s*$" => "-1 0\n")
         @test load(path) == [(2, 1)]
-        @test A.model.get_normal(1, [0.5, 0.5]) ≈ [0, 0, sign] && mass(2, 1) ≈ 1
+        @test A.model.get_normal(1, [0.5, 0.5]) ≈ [0, 0, sign]
+        @test mass(2, 1) ≈ 1 rtol = 1e-12
         @test traces_agree()
     end
     load(file("nonlinear_pcurve"))
-    @test mass(2, 1) ≈ 1 && traces_agree()
+    @test traces_agree()
+    @test mass(2, 1) ≈ 1 rtol = 1e-12
     # a pcurve around a cylinder stays on one branch of the angle
     load(file("nonlinear_cylinder"))
     @test traces_agree()
@@ -149,13 +151,17 @@ end
     @test filter(e -> e[1] == 2, out) == [(2, 1)]
     middles = [value(1, c, sum(bounds(1, c))[1] / 2) for (_, c) in A.model.get_entities(1)]
     @test any(isapprox([1, 0.8235294117647058, 0]), middles) && any(isapprox([5, 2, 0]), middles)
-    @test value(2, 1, 0.5, 0.5) ≈ [1, 1, 1.1025641025641026] && traces_agree()
+    @test traces_agree()
+    @test value(2, 1, 0.5, 0.5) ≈ [1, 1, 1.1025641025641026] rtol = 1e-12
     occ.translate([(2, 1)], 2, 3, 4); occ.synchronize()
-    @test value(2, 1, 0.5, 0.5) ≈ [3, 4, 5.1025641025641026] && traces_agree()
+    @test traces_agree()
+    @test value(2, 1, 0.5, 0.5) ≈ [3, 4, 5.1025641025641026] rtol = 1e-12
     load(file("extrusion"))
-    @test value(2, 1, 0.25, -0.75) ≈ [0.5, 0.375, 0.75] && traces_agree()
+    @test traces_agree()
+    @test value(2, 1, 0.25, -0.75) ≈ [0.5, 0.375, 0.75] rtol = 1e-12
     occ.mirror([(2, 1)], 1, 0, 0, 0); occ.synchronize()
-    @test value(2, 1, 0.25, -0.75) ≈ [-0.5, 0.375, 0.75] && traces_agree()
+    @test traces_agree()
+    @test value(2, 1, 0.25, -0.75) ≈ [-0.5, 0.375, 0.75] rtol = 1e-12
 end
 
 # OCCFace reports the box of the face's pcurves and projects onto it.
@@ -184,7 +190,7 @@ end
         @test all(value(e...) ≈ [1, 2, 3] for e in out)
     end
     load(brep(["1\n1e-200 0 0 0\n0 1e-200 0 0\n0 0 1e-200 0\n"], ["+2 1"]; vertex="1e200 0 0"))
-    @test value(0, 1) ≈ [1, 0, 0]
+    @test value(0, 1) ≈ [1, 0, 0] rtol = 1e-12
     # `2 1 1 2 1 0` is L2·L1: a quarter turn, then 10 along x
     load(brep(["1\n0 -1 0 0\n1 0 0 0\n0 0 1 0\n", "1\n1 0 0 10\n0 1 0 0\n0 0 1 0\n", "2 1 1 2 1 0\n"], ["+2 3"]; vertex="1 0 0"))
     @test value(0, 1) ≈ [10, 1, 0] atol = 1e-12
@@ -228,11 +234,11 @@ const CURVES = (("pcurve_edge_plane", t -> [t^2, t, 0], t -> [2t, 1, 0], t -> [2
     @test load(file(name)) == [(1, 1)]
     @test counts() == [2, 1, 0, 0] && A.model.get_type(1, 1) == type
     @test bounds(1, 1) == ([lo], [hi])
-    check_curve(1, p, dp)
+    check_curve(1, p, dp; tol=name == "hyperbola" ? 3e-14 : 2e-14)
     curve = model().curve_geometry[1]
     d2 = name == "hyperbola" ? t -> M._model_occ_curve_d2(curve.curve, t) : t -> M._occ_brep_edge_d2(curve, t)
-    @test all(isapprox(collect(d2(t)[3]), ddp(t); atol=1e-12) for t in Float64[lo, 0.13, 0.37, hi])
-    @test mass(1, 1) ≈ len rtol = 1e-10
+    @test all(isapprox(collect(d2(t)[3]), ddp(t); atol=name == "hyperbola" ? 3e-14 : 1e-12) for t in Float64[lo, 0.13, 0.37, hi])
+    @test mass(1, 1) ≈ len rtol = 1e-11
     b = box(1, 1)
     @test b == collect(occ.get_bounding_box(1, 1))
     @test all(all(b[1:3] .- 1e-14 .<= p(t) .<= b[4:6] .+ 1e-14) for t in range(lo, hi; length=101))
@@ -267,7 +273,9 @@ end
     for _ in 1:2
         image = M._model_occ_transform_nurbs_curve(image, transform, "test")
     end
-    @test [collect(d) ./ 1e200 for d in M._model_occ_curve_d2(image, 0.25)] ≈ [[0, 1, 0.25], [-2π, 0, 1], [0, -4π^2, 0]] atol = 1e-11
+    for (d, expected, tol) in zip(M._model_occ_curve_d2(image, 0.25), ([0, 1, 0.25], [-2π, 0, 1], [0, -4π^2, 0]), (1e-13, 1e-12, 1e-11))
+        @test collect(d) ./ 1e200 ≈ expected atol = tol
+    end
 end
 
 @testset "solids with an edge that has only pcurves" begin
@@ -373,15 +381,14 @@ own_nodes() = length(A.mesh.get_nodes(2, 1)[1]) == length(A.mesh.get_nodes()[1])
         ("sphere", 1, 1, 4π, 2, nothing, [-1, -1, -1, 1, 1, 1], nothing),
         ("torus", 6, 1, π^2, 0, nothing, [-1.25, -1.25, -0.25, 1.25, 1.25, 0.25], nothing),
         ("torus_shifted", 1, 1, π^2, 0, nothing, nothing, nothing),
-        ("plane", 6, 1, 1, 1, nothing, [0, 0, 0, 1, 1, 0], nothing),
         ("plane", 7, 1, 6, 1, () -> occ.dilate([(2, 1)], 0, 0, 0, 2, 3, 4), [0, 0, 0, 2, 3, 0], p -> p .* [2, 3, 4]),
         ("bspline", 1, 1, 1.0158281995745169, 1, () -> occ.mirror([(2, 1)], 1, 0, 0, 0), [-1, 0, 0, 0, 1, 0.3], p -> p .* [-1, 1, 1]))
     @test load(file("natural_$name")) == [(2, 1)] && counts() == [0, 0, 1, 0]
     before = value(2, 1, 0.3, 0.7)
     change === nothing || (change(); occ.synchronize())
-    image === nothing || @test value(2, 1, 0.3, 0.7) ≈ image(before)
-    name == "torus_shifted" && @test vcat(collect.(bounds(2, 1))...) ≈ [π / 3, 0, π / 3 + 2π, 2π]
-    @test mass(2, 1) ≈ area rtol = 1e-10
+    image === nothing || @test value(2, 1, 0.3, 0.7) ≈ image(before) rtol = 1e-12
+    name == "torus_shifted" && @test vcat(collect.(bounds(2, 1))...) ≈ [π / 3, 0, π / 3 + 2π, 2π] rtol = 1e-12
+    @test mass(2, 1) ≈ area rtol = name == "bspline" ? 1e-10 : 1e-12
     limits === nothing || @test box(2, 1) ≈ limits atol = 1e-6
     @test closed() == (euler != 1)
     sized(h, algorithm); A.mesh.generate(2)
@@ -399,7 +406,8 @@ end
     before = value(2, 1, 0.4, 0.2)
     @test occ.copy([(2, 1)]) == [(2, 2)]
     occ.translate([(2, 2)], 3, 2, 1); occ.dilate([(2, 2)], 3, 2, 1, 2, 2, 2); occ.synchronize()
-    @test value(2, 1, 0.4, 0.2) ≈ before && value(2, 2, 0.4, 0.2) ≈ 2before + [3, 2, 1]
+    @test value(2, 1, 0.4, 0.2) ≈ before rtol = 1e-12
+    @test value(2, 2, 0.4, 0.2) ≈ 2before + [3, 2, 1] rtol = 1e-12
     @test mass(2, 2) ≈ 16π rtol = 1e-12
     @test box(2, 2) ≈ [1, 0, -1, 5, 4, 3]
     sized(2, 6); A.mesh.generate(2)
@@ -413,8 +421,9 @@ end
     @test load(edited(file("natural_$name"), r"(?m)^\+4 0[ \t]*$" => "+2 0")) == [(3, 1)]
     @test counts() == [0, 0, 1, 1]
     sized(h, algorithm); A.mesh.generate(3)
-    @test 0 < volume_mesh() < volume
-    @test isempty(surface_mesh().rim)
+    mesh = surface_mesh()
+    @test volume_mesh() ≈ mesh.volume rtol = 2e-12
+    @test 0 < mesh.volume < volume && isempty(mesh.rim)
 end
 
 # A surface of revolution is boxed by its extent, a B-spline by its poles
@@ -451,7 +460,8 @@ end
     # The sides differ by 2²⁰∏(v - j/8), which is zero at nine samples.
     load(file("sampled_seam_gap"))
     gap(v) = norm(value(2, 1, 0, v) - value(2, 1, 1, v))
-    @test all(gap(j / 8) < 1e-8 for j in 0:8) && gap(1 / 16) ≈ 30.929946899414062
+    @test all(gap(j / 8) < 1e-8 for j in 0:8)
+    @test gap(1 / 16) ≈ 30.929946899414062 rtol = 1e-12
     @test M._brep_uperiod(model().surface_geometry[1]) == 0 && !closed()
 end
 

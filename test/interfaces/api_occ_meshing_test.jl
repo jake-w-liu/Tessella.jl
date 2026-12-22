@@ -172,7 +172,7 @@ end
     mesh(build, h, dim)
     s = shell()
     @test s.closed && s.nodes - s.cells ÷ 2 == euler && low < s.volume < high
-    dim == 3 && @test sum(A.mesh.get_element_qualities(A.mesh.get_elements(3)[2][1], "volume")) ≈ s.volume
+    dim == 3 && @test sum(A.mesh.get_element_qualities(A.mesh.get_elements(3)[2][1], "volume")) ≈ s.volume rtol = 1e-12
 end
 
 @testset "internals of the curved fill" begin

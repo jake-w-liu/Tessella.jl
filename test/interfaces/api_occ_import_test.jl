@@ -89,22 +89,24 @@ end
     # a unit box with half of it cut away; a plate with a square hole
     load(file("brep_occ_box.step"))
     b = box(3, 1); side = b[4:6] - b[1:3]
-    @test mass(3, 1) ≈ prod(side)
+    @test mass(3, 1) ≈ prod(side) rtol = 1e-12
     out, _ = occ.cut([(3, 1)], [(3, occ.add_box(b[1] + side[1] / 2, b[2], b[3], side...))])
-    @test mass(only(out)...) ≈ prod(side) / 2
+    @test mass(only(out)...) ≈ prod(side) / 2 rtol = 1e-12
     load(file("brep_occ_planar_through_hole.step"))
     @test all(e -> mass(e...) > 0, occ.get_entities(3)) && !isempty(occ.get_entities(3))
     # a free face of 0.5 × 0.5, embedded in a box. Gmsh lists it once more
     # after the box's faces.
     @test load(file("brep_occ_surface_sheet.step")) == [(2, 1)]
-    @test mass(2, 1) ≈ 0.25 && box(2, 1) ≈ [0.25, 0.25, 0.5, 0.75, 0.75, 0.5]
+    @test box(2, 1) ≈ [0.25, 0.25, 0.5, 0.75, 0.75, 0.5]
+    @test mass(2, 1) ≈ 0.25 rtol = 1e-12
     occ.add_box(0, 0, 0, 1, 1, 1); occ.synchronize()
     @test occ.fragment([(3, 1)], [(2, 1)]) == ([(3, 1); [(2, f) for f in 1:7]; (2, 1)], [[(3, 1)], [(2, 1)]])
     occ.synchronize()
     @test A.mesh.get_embedded(3, 1) == [(2, 1)] && occ.get_entities(2) == [(2, f) for f in 1:7]
-    @test mass(3, 1) ≈ 1 && mass(2, 1) ≈ 0.25
+    @test mass(3, 1) ≈ 1 rtol = 1e-12
+    @test mass(2, 1) ≈ 0.25 rtol = 1e-12
     @test occ.intersect([(3, 1)], [(2, 1)]) == ([(2, 1)], [[], [(2, 1)]])
-    @test mass(2, 1) ≈ 0.25
+    @test mass(2, 1) ≈ 0.25 rtol = 1e-12
 end
 
 # An unclamped knot vector extends past the curve's domain: the edge must span
@@ -169,8 +171,9 @@ end
     for (edits, scale, axis) in (((), 1, [0, 0, 1]), (turned, 10, [0, 1, 0]))
         c = scale * [2, 3, 4]
         @test load(edited(source, edits...)) == [(3, 1)]
-        @test mass(3, 1) ≈ 4π * (2.5scale)^3 / 3 && center(3, 1) ≈ c
-        @test sort([value(e...) for e in A.model.get_entities(0)]) ≈ [c - 2.5scale * axis, c + 2.5scale * axis]
+        @test mass(3, 1) ≈ 4π * (2.5scale)^3 / 3 rtol = 1e-12
+        @test center(3, 1) ≈ c rtol = 1e-12
+        @test sort([value(e...) for e in A.model.get_entities(0)]) ≈ [c - 2.5scale * axis, c + 2.5scale * axis] rtol = 1e-12
     end
     loop = "VERTEX_LOOP('',#22)"
     for edit in (pole => "(2.,3.,1.6)", pole => "(2.,0.5,4.)", loop => "VERTEX_LOOP('',#25)", loop => "VERTEX_LOOP('',#9999)",
@@ -188,7 +191,7 @@ end
     # the cubic (8,0,0),(9,1,0),(10,0,.5),(11,1,1) by 30-digit quadrature
     @test [mass(1, c) for c in 13:15] ≈ [sqrt(2), 0.85, 3.4474471706702025] rtol = 1e-11
     @test mass(1, 15) ≈ 3.4474471706702025 rtol = 1e-12
-    @test vcat(bounds(1, 14)...) ≈ [0.3, 2]
+    @test vcat(bounds(1, 14)...) ≈ [0.3, 2] rtol = 1e-12
     for (p, x) in ((9, [3, 0, 0]), (10, [4, 1, 0]), (11, [6.477668245, 0.147760103, 0]), (13, [8, 0, 0]), (14, [11, 1, 1]), (15, [6, 0, 0]), (18, [13, 2, 3]))
         @test value(0, p) ≈ x atol = 1e-9
     end
@@ -235,20 +238,24 @@ end
 @testset "units" begin
     for (unit, side) in (("inch", 25.4), ("metre", 1000), ("yard", 914.4), ("angular_prefix", 1), ("uncertainty_alias", 1))
         @test load(file("brep_unit_$unit.step")) == [(3, 1)]
-        @test box(3, 1) ≈ [0, 0, 0, side, side, side] && mass(3, 1) ≈ side^3
+        @test box(3, 1) ≈ [0, 0, 0, side, side, side]
+        @test mass(3, 1) ≈ side^3 rtol = 1e-12
     end
     cm = "SI_UNIT(.MILLI.,.METRE.)" => "SI_UNIT(.CENTI.,.METRE.)"
     # an omitted axis is +z; it must not shift the X direction into its place
     path = edited(text("brep_occ_cylinder.step"), cm, "#38 = AXIS2_PLACEMENT_3D('',#12,#13,#14)" => "#38 = AXIS2_PLACEMENT_3D('',#12,\$,#14)")
     @test load(path) == [(3, 1)]
-    @test box(3, 1) ≈ [-10, -10, 0, 10, 10, 40] && mass(3, 1) ≈ 4000π
+    @test box(3, 1) ≈ [-10, -10, 0, 10, 10, 40]
+    @test mass(3, 1) ≈ 4000π rtol = 1e-12
     @test load(edited(text("brep_occ_surface_sheet.step"), cm)) == [(2, 1)]
-    @test box(2, 1) ≈ [2.5, 2.5, 5, 7.5, 7.5, 5] && mass(2, 1) ≈ 25
+    @test box(2, 1) ≈ [2.5, 2.5, 5, 7.5, 7.5, 5]
+    @test mass(2, 1) ≈ 25 rtol = 1e-12
     # the semi-angle in milliradians: radii 20 and 10, height 30
     path = edited(text("brep_occ_frustum.step"), cm, "SI_UNIT(\$,.RADIAN.)" => "SI_UNIT(.MILLI.,.RADIAN.)",
         "-0.32175055439664219" => "-321.75055439664219")
-    @test load(path) == [(3, 1)] && mass(3, 1) ≈ 7000π
-    @test sort([mass(e...) for e in A.model.get_entities(2)]) ≈ π .* [100, 400, 30sqrt(1000)]
+    @test load(path) == [(3, 1)]
+    @test mass(3, 1) ≈ 7000π rtol = 1e-12
+    @test sort([mass(e...) for e in A.model.get_entities(2)]) ≈ π .* [100, 400, 30sqrt(1000)] rtol = 1e-9
 end
 
 # One solid per usage path: the box is moved by (5,0,0), and turned a quarter

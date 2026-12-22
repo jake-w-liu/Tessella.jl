@@ -210,7 +210,7 @@ end
             (path, Float64[], path), ([occ.add_circle(0, 0, 8, 1)], [π], []), (eight(), [1, 1], []),
             (loose_square(10), [1], []), (Int[], Float64[], []))
         loops, rest = occ.add_curve_loops(curves)
-        @test Float64[mass(2, occ.add_plane_surface([l])) for l in loops] ≈ areas
+        @test Float64[mass(2, occ.add_plane_surface([l])) for l in loops] ≈ areas rtol = 1e-12
         @test sort(rest) == leftover
     end
     @test_throws "unknown OCC Curve" occ.add_curve_loops([99999])

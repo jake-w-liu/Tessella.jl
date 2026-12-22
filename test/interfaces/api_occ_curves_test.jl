@@ -184,8 +184,10 @@ end
     degree(c) = (g = A._with_model(identity).curve_geometry[c].curve.curve; (g.degree, length(g.controls)))
     occ.add_spline(p[[1, 4]]); occ.add_spline(p[1:3]); occ.add_spline(p)
     occ.synchronize()
-    @test degree(1) == (1, 2) && value(1, 1.5) ≈ [1.5, 0, 0]
-    @test ends(1) == p[[1, 4]] && mass(1, 1) ≈ 3
+    @test degree(1) == (1, 2)
+    @test value(1, 1.5) ≈ [1.5, 0, 0] rtol = 1e-12
+    @test ends(1) == p[[1, 4]]
+    @test mass(1, 1) ≈ 3 rtol = 1e-12
     # Three points give a parabola. More give the C2 cubic whose end tangents
     # are those of the polynomial through the end points: with its simple
     # knots at the chord lengths there is only one.
@@ -193,7 +195,7 @@ end
         t = chords(Q); n = length(Q) - 1
         polynomial = [x^k for x in t, k in 0:n] \ reduce(vcat, permutedims.(Q))
         @test degree(c) == shape
-        @test collect(bounds(c)) ≈ t[[1, end]]
+        @test collect(bounds(c)) ≈ t[[1, end]] rtol = 1e-12
         @test [value(c, x) for x in t] ≈ Q atol = 1e-12
         @test derivative(c, 0) ≈ polynomial[2, :] atol = 1e-10
         @test derivative(c, t[end]) ≈ sum(k * t[end]^(k - 1) * polynomial[k+1, :] for k in 1:n) atol = 1e-10
@@ -267,7 +269,7 @@ end
     for (v, volume, centroid) in ((up, π, [0, 0, 0.5]), (down, π, [20, 0, -0.5]), (quarter, 3π^2 / 2, [10, 3 - arm, -arm]),
                                   (back, 3π^2 / 2, [30, 3 - arm, arm]), (ring, 6π^2, [40, 3, 0]))
         @test mass(3, v) ≈ volume rtol = 1e-13
-        @test collect(occ.get_center_of_mass(3, v)) ≈ centroid atol = 1e-12
+        @test collect(occ.get_center_of_mass(3, v)) ≈ centroid atol = v == up ? 1e-13 : 1e-12
     end
     occ.remove([(3, down), (3, back), (3, ring)], true); occ.synchronize()
     A.option("Mesh.MeshSizeMax", 0.3); A.mesh.generate(3)

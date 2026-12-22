@@ -74,7 +74,7 @@ end
         boxes(n)
         @test blend(op, volumes, edges, [0.1]) == [(3, i) for i in 1:n]
         @test [(round(Int, occ.get_bounding_box(3, i)[1] / 3), mass(3, i)) for i in 1:n] |>
-            got -> first.(got) == first.(want) && last.(got) ≈ [1 - loss * k for (_, k) in want]
+            got -> first.(got) == first.(want) && all(isapprox(m, 1 - loss * k; rtol=k == 0 ? 1e-14 : 1e-12) for ((_, m), (_, k)) in zip(got, want))
     end
     # the numbering of every dimension
     boxes(2)

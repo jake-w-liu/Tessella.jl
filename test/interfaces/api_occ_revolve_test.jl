@@ -32,7 +32,8 @@ boundary(d, t) = A.model.get_boundary([(d, t)], false, true)
     p = point(3, 1)
     @test turn(0, p) == [(0, p), (1, 1)]           # closed: the point is its own top
     @test boundary(1, 1) == [(0, p), (0, p)]
-    @test mass(1, 1) ≈ 6π && center(1, 1) ≈ [0, 0, 1]
+    @test mass(1, 1) ≈ 6π rtol = 1e-12
+    @test center(1, 1) ≈ [0, 0, 1] rtol = 1e-12
     @test turn(0, p, π / 2) == [(0, 2), (1, 2)]
     @test value(0, 2) ≈ [0, 3, 1] atol = 1e-14
     @test boundary(1, 2) == [(0, p), (0, 2)]
@@ -44,7 +45,7 @@ boundary(d, t) = A.model.get_boundary([(d, t)], false, true)
     # any axis: a parallel one, and the x axis
     for (a, b, axis, area) in (((2, 2, 0), (2, 2, 4), (1, 2, 0, 0, 0, 1), 8π), ((0, 3, 0), (2, 3, 0), (0, 0, 0, 1, 0, 0), 12π))
         out = occ.revolve([(1, occ.add_line(occ.add_point(a...), occ.add_point(b...)))], axis..., 2π)
-        @test mass(out[2]...) ≈ area
+        @test mass(out[2]...) ≈ area rtol = 1e-12
     end
     # by dimension, then in input order: top, body, laterals
     fresh()

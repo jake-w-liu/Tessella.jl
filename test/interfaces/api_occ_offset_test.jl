@@ -123,7 +123,7 @@ end
         fresh()
         occ.fuse([(3, occ.add_box(0, 0, 0, 1, 1, 1))], [(3, occ.add_box(0.3, 0.3, 1, 0.4, 0.4, 0.4))])
         extra && occ.add_box(5, 0, 0, 1, 1, 1)
-        @test mass(3, 1) ≈ 1.064
+        @test mass(3, 1) ≈ 1.064 rtol = 1e-12
         boss = [f for (_, f) in occ.get_entities(2) if occ.get_center_of_mass(2, f)[3] > 1.0001]
         @test occ._defeature_volumes([1], boss) == [(3, v)]
         @test counts() == n && [occ.get_max_tag(d) for d in -2:3] == maxima

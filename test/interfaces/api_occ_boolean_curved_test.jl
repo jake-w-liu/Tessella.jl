@@ -67,14 +67,15 @@ const CASES = (
     haskey(c, :faces) && @test counts()[3] == c.faces
     haskey(c, :area) && @test sum(mass(e...) for e in A.model.get_entities(2)) ≈ c.area rtol = 1e-12
     haskey(c, :face) && @test mass(2, only(faces(c.face[1]))) ≈ c.face[2] rtol = 1e-12
-    haskey(c, :center) && @test center(3, 1) ≈ c.center atol = 1e-10
+    haskey(c, :center) && @test center(3, 1) ≈ c.center atol = 1e-12
     if haskey(c, :box)
         @test box(3, 1) ≈ c.box atol = 1e-9
         @test collect(occ.get_bounding_box(3, 1)) ≈ c.box atol = 1e-9
     end
     if c.name == "octant"          # the pole's edge is a quarter of the turn
         lo, hi = A.model.get_parametrization_bounds(1, 7)
-        @test hi - lo ≈ [π / 2] && center(2, only(faces("Sphere"))) ≈ fill(0.75, 3)
+        @test hi - lo ≈ [π / 2]
+        @test center(2, only(faces("Sphere"))) ≈ fill(0.75, 3) rtol = 1e-12
     end
 end
 
@@ -87,23 +88,25 @@ end
     b, k = [(3, occ.add_box(0.3, -0.3, -0.3, 2, 2, 3))], [(3, occ.add_cylinder(0, 0, 0, 0, 0, 2, 1; angle))]
     out, _ = swap ? boolean(op, k, b) : boolean(op, b, k)
     n === nothing || @test length(out) == n
-    @test sum(masses(out)) ≈ total && all(closed, out)
+    @test all(closed, out)
+    @test sum(masses(out)) ≈ total rtol = 1e-12
 end
 
 # A solid with a hole's rim as operand: its plane faces carry reversed pcurves.
 @testset "a drilled box again" begin
     hole = 0.16π
-    drilled() = (@test masses(pair(:cut, (:box, 0, 0, 0, 1, 1, 1), (:cylinder, 0.5, 0.5, 0, 0, 0, 1, 0.4))[1]) ≈ [1 - hole])
+    drilled() = (@test masses(pair(:cut, (:box, 0, 0, 0, 1, 1, 1), (:cylinder, 0.5, 0.5, 0, 0, 0, 1, 0.4))[1]) ≈ [1 - hole] rtol = 1e-12)
     drilled()
     out, images = boolean(:cut, V(1), [(3, occ.add_box(-0.5, -0.5, -0.5, 1, 2, 2))])
-    @test images == [out, []] && masses(out) ≈ [0.5 - hole / 2]
-    @test box(only(out)...) ≈ [0.5, 0, 0, 1, 1, 1] atol = 1e-6
+    @test images == [out, []]
+    @test masses(out) ≈ [0.5 - hole / 2] rtol = 1e-12
+    @test box(only(out)...) ≈ [0.5, 0, 0, 1, 1, 1] atol = 1e-9
     drilled()
     out, images = boolean(:fragment, V(1), [(3, occ.add_box(0.5, 0, 0, 1, 1, 1))])
     @test length.(images) == [2, 3] && issetequal(union(images...), out) && length(out) == 4
     order = sortperm(out; by=e -> box(e...))
-    @test [box(e...) for e in out[order]] ≈ [[0, 0, 0, 0.5, 1, 1], [0.5, 0, 0, 1, 1, 1], [0.5, 0.1, 0, 0.9, 0.9, 1], [1, 0, 0, 1.5, 1, 1]] atol = 1e-6
-    @test masses(out[order]) ≈ [0.5 - hole / 2, 0.5 - hole / 2, hole / 2, 0.5]
+    @test [box(e...) for e in out[order]] ≈ [[0, 0, 0, 0.5, 1, 1], [0.5, 0, 0, 1, 1, 1], [0.5, 0.1, 0, 0.9, 0.9, 1], [1, 0, 0, 1.5, 1, 1]] atol = 1e-9
+    @test masses(out[order]) ≈ [0.5 - hole / 2, 0.5 - hole / 2, hole / 2, 0.5] rtol = 1e-12
 end
 
 # A ball resting on a box face or touching it from inside: no section curve.
@@ -116,13 +119,15 @@ const BALL = 4π * 0.3^3 / 3
         (0.7, :fuse, V(1), nothing, [8], nothing, nothing), (0.7, :fragment, V(3, 2), [V(3, 2), V(2)], [8 - BALL, BALL], nothing, nothing),
         (0.7, :cut, V(1), nothing, [8 - BALL], [10, 15, 7, 1], nothing), (0.7, :intersect, V(2), nothing, [BALL], [2, 3, 1, 1], nothing))
     result = pair(op, CUBE, (:sphere, 0, 0, z, 0.3))
-    @test result[1] == out && masses(out) ≈ m
+    @test result[1] == out
+    @test masses(out) ≈ m rtol = 1e-12
     images === nothing || @test result[2] == images
     n === nothing || @test counts() == n
     box_faces === nothing || @test sort(abs.(last.(A.model.get_boundary(out[1:1], false, true)))) == box_faces
     if (z, op) == (0.7, :cut)
         points = reduce(vcat, A.mesh.get_embedded(2, f) for (_, f) in A.model.get_entities(2))
-        @test only(points)[1] == 0 && A.model.get_value(only(points)..., Float64[]) ≈ [0, 0, 1]
+        @test only(points)[1] == 0
+        @test A.model.get_value(only(points)..., Float64[]) ≈ [0, 0, 1] rtol = 1e-12
     end
 end
 
@@ -268,6 +273,6 @@ end
 # One torus face and planes were always measured as a sector of a torus.
 @testset "a toroidal cavity" begin
     out, _ = pair(:cut, CUBE, (:torus, 0.26, 0, 0, 0.26, 0.14))
-    @test masses(out) ≈ [8 - 2π^2 * 0.26 * 0.14^2] rtol = 1e-6
+    @test masses(out) ≈ [8 - 2π^2 * 0.26 * 0.14^2] rtol = 1e-12
     @test counts()[3:4] == [7, 1]
 end
