@@ -294,11 +294,22 @@ end
             _errtext(()->A.plugin.run("NewView")))
         A.plugin.set_string("NewView","Type","NodeData")
 
-        # Session reset restores plugin defaults: after clear() the view
-        # option no longer points at the removed views.
-        A.plugin.set_number("MinMax","View",A.view.get_index(nodal))
+        # clear() removes the views and keeps the plugin options, as Gmsh does;
+        # a new session starts from the defaults (the last view).
+        function minmax_names()
+            for (name,value) in (("a",1.),("b",2.))
+                A.view.add_list_data(A.view.add(name),"SP",1,[0.,0.,0.,value])
+            end
+            A.plugin.run("MinMax")
+            return [Tessella.gmsh.view.option.getString(tag,"Name") for tag in A.view.get_tags()]
+        end
+        A.plugin.set_number("MinMax","View",0)
         A.clear()
+        @test occursin("View[0] does not exist",_errtext(()->A.plugin.run("MinMax")))
+        @test minmax_names()==["a","b","a_Min","a_Max"]
+        A.finalize();A.initialize();A.option("General.Terminal",0)
         @test occursin("no views exist",_errtext(()->A.plugin.run("MinMax")))
+        @test minmax_names()==["a","b","b_Min","b_Max"]
     finally
         A.finalize()
     end

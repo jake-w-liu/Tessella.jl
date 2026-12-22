@@ -4,6 +4,7 @@
 # Contains Gmsh 4.15.2 adaptations: geo/MEdge.cpp; SortEdgeConsecutive and plugin compatibility routines.
 # Julia adaptation/changes: Tessella contributors, 2026; notices corrected 2026-11-14.
 # Licenses apply to their respective portions; see LICENSES/README.md and NOTICES.md#gmsh.
+using Printf: @sprintf
 
 # ---- session plugins ----------------------------------------------------------
 #
@@ -11,9 +12,9 @@
 # with its numeric and string option tables (upstream defaults plus the
 # automatic "Run" numeric option, so `set_number(name,"Run",1)` executes like
 # `Plugin(Name).Run`) and the function performing real work on session views.
-# `SESSION_PLUGINS` holds the per-name configured option values; it is emptied
-# next to `SESSION_VIEWS` in initialize/finalize/clear so a fresh session
-# restores upstream defaults. All state reads/mutations run under `STATE_LOCK`.
+# `SESSION_PLUGINS` holds the per-name configured option values. A new session
+# starts from upstream defaults; `clear` keeps the values, as Gmsh does. All
+# state reads/mutations run under `STATE_LOCK`.
 #
 # Implemented plugins — all compute deterministic output on session view data;
 # "in-place" plugins rewrite the target view like upstream, the others create
@@ -7746,14 +7747,78 @@ end
 
 # ---- AnalyseMeshQuality -----------------------------------------------------------------
 #
-# Upstream `Plugin(AnalyseMeshQuality)` always computes per-element min/max
-# Jacobian determinants over `DimensionOfElements` (-1 → model dimension, 4 →
-# dims 2 and 3, else that dimension), plus minIGE/minICN when flagged; prints
-# the (min, avg, max) statistics, creates `ElementData` views per dimension
-# when `CreateView`, and hides elements whose measure crosses
-# `HidingThreshold` (ICN preferred over IGE over J). Tessella delegates the
-# measures to `mesh_element_qualities` (`minDetJac`/`maxDetJac`/`minSIGE`/
-# `minSICN`) and emits the same views as ElementData on the owning model.
+# Gmsh 4.15.2 computes the extreme Jacobian determinants of every element of
+# `DimensionOfElements` (-1: the model's dimension, 4: surfaces and volumes)
+# and, on request, two shape measures:
+#   IGE, the inverse gradient error    `jacobianBasedQuality::minIGEMeasure`
+#   ICN, the inverse condition number  `jacobianBasedQuality::minICNMeasure`
+# Both are minima over the whole element, bounded through Bernstein
+# coefficients; ICN is the public "minIsotropy". The sampled "minSIGE" and
+# "minSICN" are other measures. An element whose Jacobian changes sign has the
+# value 0, and a completely inverted one is measured as its mirror image.
+# Gmsh fails on line elements; here they have Jacobians but no shape measure.
+
+# IGE or ICN of the elements `range`, all of type `msh`, whose extreme Jacobian
+# determinants are `minj` and `maxj`.
+function _plugin_shape_measure(mesh,msh,cells,range,minj,maxj,ige::Bool,caller)
+    values=zeros(Float64,length(range))
+    valid=findall(i->!(minj[i]<=0<=maxj[i]),eachindex(range))
+    if ige && !(msh in (2,4))
+        for i in valid
+            values[i]=_plugin_cell_ige(mesh,cells,i,msh,caller)
+        end
+    elseif ige
+        # The measure of a linear triangle or tetrahedron is constant.
+        values[valid]=abs.(mesh_element_qualities(mesh,range[valid],"minSIGE"))
+    else
+        # The public measure is 0 for an inverted volume element.
+        inverted=msh_dimension(msh)==3 ? filter(i->maxj[i]<0,valid) : Int[]
+        isempty(inverted) || filter!(i->maxj[i]>0,valid)
+        values[valid]=mesh_element_qualities(mesh,range[valid],"minIsotropy")
+        if !isempty(inverted)
+            coords=copy(mesh.coords);coords[1,:].*=-1.0
+            values[inverted]=mesh_element_qualities(MixedMesh(coords,mesh.blocks),
+                range[inverted],"minIsotropy")
+        end
+    end
+    return values
+end
+
+# Gmsh signs the Jacobians of a planar surface mesh by one normal, so an element
+# that is folded over has a negative determinant (`GFace::normalToPlanarMesh`).
+# The normal is the one most of the area agrees with. `blocks` holds the cells
+# and entities of the elements, in the order of `minj` and `maxj`.
+function _plugin_sign_planar!(minj,maxj,mesh,blocks)
+    point(node)=(mesh.coords[1,node],mesh.coords[2,node],mesh.coords[3,node])
+    function normal(cells,cell)
+        a=point(cells[1,cell]);b=point(cells[2,cell]);c=point(cells[3,cell])
+        return MeshElementQuality._cross3(b.-a,c.-a)
+    end
+    # Per surface: unit normal of its first cell, and the area along it, or NaN
+    # if the mesh is not planar.
+    surfaces=Dict{Int32,Tuple{NTuple{3,Float64},Float64}}()
+    for (cells,entities) in blocks,cell in axes(cells,2)
+        n=normal(cells,cell);area=hypot(n...)
+        area>0 || continue
+        reference,sum=get(surfaces,entities[cell],(n./area,0.0))
+        isnan(sum) && continue
+        origin=point(cells[1,cell])
+        planar=all(2:size(cells,1)) do node
+            edge=point(cells[node,cell]).-origin
+            abs(MeshElementQuality._dot3(edge,reference))<=1e-12*hypot(edge...)
+        end
+        surfaces[entities[cell]]=(reference,
+            planar ? sum+MeshElementQuality._dot3(n,reference) : NaN)
+    end
+    position=0
+    for (cells,entities) in blocks,cell in axes(cells,2)
+        position+=1
+        reference,sum=get(surfaces,entities[cell],((0.0,0.0,0.0),NaN))
+        MeshElementQuality._dot3(normal(cells,cell),reference)*sum<0 || continue
+        minj[position],maxj[position]=-maxj[position],-minj[position]
+    end
+    return nothing
+end
 
 function _plugin_publish_element_view!(name,tags,values,slot,mesh;caller)
     view=_SessionView(name)
@@ -7792,47 +7857,58 @@ function _plugin_exec_analyzemeshquality(spec::_PluginSpec,
     slot=MODEL_SLOTS[index]
     mesh_context=_plugin_model_mesh_context(slot,_plugin_model_contexts(),caller)
     mesh=mesh_context.mesh
-    _,_,total=_mesh_element_offsets(mesh)
-    total>0 || throw(ArgumentError(
+    public=mesh_context.public
+    # Element blocks with their dense index range, in mesh order.
+    blocks=NamedTuple{(:msh,:dim,:cells,:entities,:range),
+        Tuple{Int,Int,Matrix{Int32},Vector{Int32},UnitRange{Int}}}[]
+    offset=0
+    for (position,block) in enumerate(mesh.blocks)
+        count=size(block.nodes,2)
+        count>0 && push!(blocks,(msh=Int(block.msh),dim=Int(msh_dimension(block.msh)),
+            cells=block.nodes,entities=mesh.entity_data.block_entities[position],
+            range=offset+1:offset+count))
+        offset+=count
+    end
+    isempty(blocks) && throw(ArgumentError(
         "$caller: Plugin(AnalyseMeshQuality) needs a mesh"))
-    model_dim=Int(rec_dimension_max(mesh))
+    model_dim=maximum(block->block.dim,blocks)
     (asked<0 || asked>4) && (asked=model_dim)
     dims=asked==4 ? [2,3] : [asked]
-    filter!(d->d<=model_dim,dims)
-    public=mesh_context.public
-    # Per-dim tag vectors preserving mesh order.
-    per_dim=Dict{Int,Vector{UInt64}}(d=>UInt64[] for d in dims)
-    for index in 1:total
-        rec=mesh_element_record(mesh,index)
-        rec.dimension in dims || continue
-        etag=public===nothing ? UInt64(index) :
-            get(public.element_tags,index,UInt64(index))
-        push!(per_dim[rec.dimension],etag)
-    end
+    filter!(d->1<=d<=model_dim,dims)
+    1 in dims && (compute_ige || compute_icn) && throw(ArgumentError(
+        "$caller: IGE and ICN are not defined for line elements"))
     allmin=Float64[];allmax=Float64[];allige=Float64[];allicn=Float64[]
     allelem=UInt64[]
     for d in dims
-        tags=per_dim[d]
-        isempty(tags) && continue
-        indices=[_plugin_element_index(mesh,public,tag) for tag in tags]
-        # Upstream `jacobianBasedQuality::minMaxJacobianDeterminant` on a
-        # straight segment gives the constant det J = length/2 (reference
-        # length 2); a zero-length segment collapses to 0.
-        if d==1
-            lens=mesh_element_qualities(mesh,indices,"minEdge")
-            minj=lens./2;maxj=copy(minj)
-            ige=compute_ige ?
-                mesh_element_qualities(mesh,indices,"minSIGE") : Float64[]
-            icn=compute_icn ?
-                mesh_element_qualities(mesh,indices,"minSICN") : Float64[]
-        else
-            minj=mesh_element_qualities(mesh,indices,"minDetJac")
-            maxj=mesh_element_qualities(mesh,indices,"maxDetJac")
-            ige=compute_ige ?
-                mesh_element_qualities(mesh,indices,"minSIGE") : Float64[]
-            icn=compute_icn ?
-                mesh_element_qualities(mesh,indices,"minSICN") : Float64[]
+        selected=filter(block->block.dim==d,blocks)
+        isempty(selected) && continue
+        tags=reduce(vcat,[public.element_tags[block.range] for block in selected])
+        minj=Float64[];maxj=Float64[]
+        for block in selected
+            # A straight segment has the constant determinant length/2 (its
+            # reference length is 2); linear simplices are constant too.
+            low=mesh_element_qualities(mesh,block.range,d==1 ? "minEdge" : "minDetJac")
+            d==1 && (low./=2)
+            append!(minj,low)
+            append!(maxj,d==1 || block.msh in (2,4) ? low :
+                mesh_element_qualities(mesh,block.range,"maxDetJac"))
         end
+        d==2 && _plugin_sign_planar!(minj,maxj,mesh,
+            [(block.cells,block.entities) for block in selected])
+        inverted=count(i->minj[i]<0 && maxj[i]<0,eachindex(minj))
+        inverted>0 && _native_diagnostic_emit_locked(:warning,
+            "$inverted element$(inverted>1 ? "s are" : " is") completely inverted")
+        function shapes(ige)
+            result=Float64[]
+            for block in selected
+                part=length(result)+1:length(result)+length(block.range)
+                append!(result,_plugin_shape_measure(mesh,block.msh,block.cells,
+                    block.range,minj[part],maxj[part],ige,caller))
+            end
+            return result
+        end
+        ige=compute_ige ? shapes(true) : Float64[]
+        icn=compute_icn ? shapes(false) : Float64[]
         if create_view
             # The minJ/maxJ view exists only when `JacobianDeterminant` set;
             # the J measures themselves are always computed upstream.
@@ -7852,10 +7928,8 @@ function _plugin_exec_analyzemeshquality(spec::_PluginSpec,
         compute_ige && append!(allige,ige)
         compute_icn && append!(allicn,icn)
     end
-    # Upstream `_printStat*` formats: `%8.3g` triples.
-    _fmt(x)=string(round(x,sigdigits=4))
+    _fmt(x)=@sprintf("%8.3g",x)
     function _print3(name,vec,tail)
-        isempty(vec) && return
         _native_diagnostic_emit_locked(:info,
             "$name = $(_fmt(minimum(vec))), $(_fmt(sum(vec)/length(vec))), " *
             "$(_fmt(maximum(vec))) $tail")
@@ -7895,16 +7969,6 @@ function _plugin_exec_analyzemeshquality(spec::_PluginSpec,
         end
     end
     return nothing
-end
-
-# `rec_dimension_max(mesh)` — the model's highest scanned dimension.
-function rec_dimension_max(mesh)
-    total=last(_mesh_element_offsets(mesh))
-    dmax=0
-    for index in 1:total
-        dmax=max(dmax,Int(mesh_element_record(mesh,index).dimension))
-    end
-    return dmax
 end
 
 # ---- MeshSizeFieldView --------------------------------------------------------------------

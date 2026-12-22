@@ -501,4 +501,83 @@ end
     end
 end
 
+# Expected values are Gmsh 4.15.2's unless a comment says otherwise.
+@testset "Whole cells, thin cells and model data" begin
+    f(x,y,z)=1+x+2y+3z
+    record(xs,ys,zs,value)=Float64[xs;ys;zs;value.(xs,ys,zs)]
+    hexahedron=([0,1,1,0,0,1,1,0],[0,0,1,1,0,0,1,1],[0,0,0,0,1,1,1,1])
+    prism=([0,1,0,0,1,0],[0,0,1,0,0,1],[0,0,0,1,1,1])
+    pyramid=([0,1,1,0,0],[0,0,1,1,0],[0,0,0,0,1])
+    # The records of the view that `plugin` creates.
+    function records(plugin,options...)
+        foreach(option->A.plugin.set_number(plugin,option...),options)
+        A.plugin.run(plugin)
+        return Dict(zip(A.view.get_list_data(last(A.view.get_tags()))...))
+    end
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        # Volume, and integral of a linear function. Gmsh returns 1.58333 for
+        # the latter on the prism; 1.75 is exact.
+        for (type,cell,volume,integral) in (("SH",hexahedron,1,4),
+                ("SI",prism,1/2,1.75),("SY",pyramid,1/3,23/24))
+            A.view.add_list_data(A.view.add("one"),type,1,record(cell...,(x,y,z)->1))
+            @test records("Integrate")["SP"]≈[.5,.5,.5,volume]
+            A.view.add_list_data(A.view.add("linear"),type,1,record(cell...,f))
+            @test records("Integrate")["SP"]≈[.5,.5,.5,integral]
+        end
+        # Trapezoidal rule in time; Gmsh leaves out the last interval (7.5).
+        mktempdir() do directory
+            path=joinpath(directory,"steps.pos")
+            write(path,"View \"v\" { ST(0,0,0,1,0,0,0,1,0)" *
+                "{1,1,1,2,2,2,4,4,4,7,7,7}; TIME{0,1,3,4}; };")
+            A.merge(path)
+        end
+        @test records("Integrate","OverTime"=>0)["ST"]≈[0,1,0, 0,0,1, 0,0,0, 13,13,13]
+        A.plugin.set_number("Integrate","OverTime",-1)
+
+        # The gradient of a cell of height 1e-6 is exact.
+        h=1e-6
+        A.view.add_list_data(A.view.add("thin"),"ST",1,record([0,1,0],[0,0,h],[0,0,0],f))
+        @test records("Gradient")["VT"][10:end]≈repeat([1,2,0],3) rtol=1e-9
+        A.view.add_list_data(A.view.add("thin"),"SS",1,record([0,1,0,0],[0,0,1,0],[0,0,0,h],f))
+        @test records("Gradient")["VS"][13:end]≈repeat([1,2,3],4) rtol=1e-9
+
+        # Two separate cells of different type sampled at three points, of which
+        # the middle one lies in neither.
+        two=A.view.add("two")
+        A.view.add_list_data(two,"SH",1,record(hexahedron...,f))
+        A.view.add_list_data(two,"SS",1,record([2,3,2,2],[0,0,1,0],[0,0,0,1],f))
+        @test records("CutGrid","X0"=>.25,"Y0"=>.25,"Z0"=>.25,"X1"=>2.25,"Y1"=>.25,
+            "Z1"=>.25,"X2"=>.25,"Y2"=>.25,"Z2"=>.25,"NumPointsU"=>3,"NumPointsV"=>1,
+            "ConnectPoints"=>0)["SP"]≈[.25,.25,.25,2.5, 1.25,.25,.25,0, 2.25,.25,.25,4.5]
+
+        # Skin and ExtractElements read model data; MeshVolume every cell type.
+        A.model.add("two");A.model.add_discrete_entity(3,1)
+        coords=[0.,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1,1]
+        A.mesh.add_nodes(3,1,1:5,coords)
+        A.mesh.add_elements_by_type(1,4,[11,12],[1,2,3,4, 2,3,4,5])
+        A.view.add_model_data(A.view.add("model"),0,"two","NodeData",1:5,
+            [[f(coords[3i+1:3i+3]...)-1] for i in 0:4])
+        view=A.view.get_index(last(A.view.get_tags()))
+        skin=records("Skin","View"=>view)
+        @test collect(keys(skin))==["ST"] && length(skin["ST"])==6*12
+        @test sort([sum(skin["ST"][12i+10:12i+12]) for i in 0:5])≈[3,4,5,9,10,11]
+        @test records("ExtractElements","View"=>view,"MinVal"=>2,"MaxVal"=>10)["SS"]≈
+            [1,0,0,1, 0,1,0,1, 0,0,1,1, 1,2,3,6]
+        for (index,(type,cell)) in enumerate((5=>hexahedron,6=>prism,7=>pyramid))
+            entity=A.model.add_discrete_entity(3,10+index);count=length(cell[1])
+            nodes=100index .+ (1:count)
+            A.mesh.add_nodes(3,entity,nodes,
+                Float64[c for k in 1:count for c in (cell[1][k]+5index,cell[2][k],cell[3][k])])
+            A.mesh.add_elements_by_type(entity,type,[100index],nodes)
+            A.model.add_physical_group(3,[entity];tag=index)
+            @test records("MeshVolume","Dimension"=>3,"PhysicalGroup"=>index)["SP"][4]≈
+                (1,1/2,1/3)[index]
+        end
+    finally
+        A.finalize()
+    end
+end
+
 end # module PluginComputeChecks

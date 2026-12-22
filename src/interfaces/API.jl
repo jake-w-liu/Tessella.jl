@@ -905,7 +905,7 @@ function finalize()
     return nothing
 end
 
-"""Remove all models and views while retaining session options, native bounding-box context and the ONELAB parameter space (upstream `gmsh.clear` is a model/view-only reset)."""
+"""Remove all models and views while retaining session and plugin options, native bounding-box context and the ONELAB parameter space (upstream `gmsh.clear` is a model/view-only reset)."""
 function clear()
     return lock(STATE_LOCK) do
         _model_locked()
@@ -915,7 +915,6 @@ function clear()
         empty!(MODEL_SLOTS);push!(MODEL_SLOTS,_new_slot(""))
         _slot_load_locked!(MODEL_SLOTS[1])
         empty!(SESSION_VIEWS);VIEW_TAG_MAX[]=-1
-        empty!(SESSION_PLUGINS)
         # `ClearProject` ends with `Msg::ResetErrorCounter()`: an error left in
         # the session no longer makes `set_order`, `optimize` or `recombine`
         # return early under General.AbortOnError.
@@ -10140,6 +10139,7 @@ include("APICellPyramidQuality.jl")
 include("APICellBezier.jl")
 include("APICellSampleQuality.jl")
 include("APICellIsotropy.jl")
+include("APIInverseGradientError.jl")
 include("APIRawQueries.jl")
 include("APIGenerate01Geometry.jl")
 include("APITaggedMutations.jl")
