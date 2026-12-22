@@ -502,4 +502,30 @@ end
     end
 end
 
+@testset "Plugin(Crack) of a surface" begin
+    # Four triangles around node 5, between the nodes 6 and 7. The tetrahedra at
+    # node 7 get another node 5, and with an open rim another node 2.
+    model=g.model;mesh=model.mesh
+    crack=[1,2,5, 2,3,5, 3,4,5, 4,1,5]
+    for (rim,last_node,copy) in ((0,8,[1,2,8, 2,3,8, 3,4,8, 4,1,8]),(2,9,[1,8,9, 8,3,9, 3,4,9, 4,1,9]))
+        session() do
+            foreach(model.addDiscreteEntity,(1,2,3),(1,1,1),(Int[],[1],[1]))
+            mesh.addNodes(3,1,1:7,[0,0,0, 1,0,0, 1,1,0, 0,1,0, .5,.5,0, .5,.5,-1, .5,.5,1])
+            mesh.addElementsByType(1,1,[1,2],[1,2, 2,3])
+            mesh.addElementsByType(1,2,3:6,crack)
+            mesh.addElementsByType(1,4,7:14,[1,2,5,7, 2,3,5,7, 3,4,5,7, 4,1,5,7, 2,1,5,6, 3,2,5,6, 4,3,5,6, 1,4,5,6])
+            model.addPhysicalGroup(1,[1],2);model.addPhysicalGroup(2,[1],1)
+            for (name,value) in (("Dimension",2),("PhysicalGroup",1),("OpenBoundaryPhysicalGroup",rim))
+                g.plugin.setNumber("Crack",name,value)
+            end
+            g.plugin.run("Crack")
+            @test sort(mesh.getNodes()[1])==1:last_node
+            @test mesh.getElements(2,1)[3]==[crack] && mesh.getElements(2,2)[3]==[copy]
+            upper=[node for k in 1:3:10 for node in (copy[k:k+2]...,7)]
+            @test mesh.getElements(3,1)[3]==[[upper;2;1;5;6;3;2;5;6;4;3;5;6;1;4;5;6]]
+            @test model.getEntitiesForPhysicalGroup(2,1)==[1,2]
+        end
+    end
+end
+
 end

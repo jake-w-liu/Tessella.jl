@@ -31,4 +31,21 @@ using Test, Tessella
     @test occursin("f 7",output)
     @test strip(read(joinpath(dir,"pr.txt"),String))=="x 3"
 end
+
+@testset "a conversion without a value" begin
+    # Gmsh prints what is in memory. Here a missing value is 0.
+    path=joinpath(mktempdir(),"text.geo")
+    write(path,"""
+        Printf("%d|%5.2f|100%%");
+        Printf(StrCat("format ","%g"));
+        """)
+    output=mktemp() do out,io
+        ex=redirect_stdout(()->execute_geo(path),io)
+        flush(io)
+        @test isempty(ex.errors)
+        read(out,String)
+    end
+    @test occursin("0| 0.00|100%\n",output)
+    @test occursin("format 0\n",output)
+end
 end

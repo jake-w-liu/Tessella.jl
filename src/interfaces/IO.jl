@@ -6715,20 +6715,20 @@ end
 # the end of the string is dropped. `>`/`>>` file redirection bypasses this
 # pass (the raw `printListOfDouble` buffer is written).
 function _geo_vsnprintf_expand(text::AbstractString)
-    out=IOBuffer();i=firstindex(text);last=lastindex(text)
-    while i<=last
+    out=IOBuffer();i=firstindex(text);stop=lastindex(text)
+    while i<=stop
         c=text[i]
         if c!='%'
             print(out,c);i=nextind(text,i);continue
         end
         j=nextind(text,i)
-        j>last && break # trailing lone `%` is dropped
+        j>stop && break # trailing lone `%` is dropped
         if text[j]=='%'
             print(out,'%');i=nextind(text,j);continue
         end
         # Consume the spec: flags, width, precision, length modifier, letter.
         m=match(r"^[-+ #0]*\d*(?:\.\d+)?[hlL]*[diuxXoeEfFgGaAcCsSpn]",
-                text[j:last])
+                text[j:stop])
         if m===nothing
             i=nextind(text,i);continue # unknown spec — pass `%` through
         end

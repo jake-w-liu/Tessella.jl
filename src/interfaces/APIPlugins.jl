@@ -2070,10 +2070,10 @@ function _plugin_levelset!(level::F,numbers,caller;orient=nothing,moving::Bool=f
             return nothing
         end
     end
-    steps,read=_plugin_step_reader(view,caller)
-    read_other=other===view ? read : last(_plugin_step_reader(other,caller))
+    steps,read_step=_plugin_step_reader(view,caller)
+    read_other=other===view ? read_step : last(_plugin_step_reader(other,caller))
     for step in steps
-        elements,position=read(step)
+        elements,position=read_step(step)
         sources=elements;at=position
         wanted=otherstep<0 ? step : otherstep
         if other!==view || wanted!=step
@@ -7337,15 +7337,15 @@ function _plugin_exec_crack(spec::_PluginSpec,caller::AbstractString)
     _commit_tagged_plan_locked!(plan;preserve_visibility=true,
         reconcile_records=false)
     debug && begin
-        tags=UInt64[];widths=Int[];values=Float64[]
+        tags=UInt64[];widths=Int[];marks=Float64[]
         for (_,_,_,conn,etag_pub) in entries
             etag_pub in oneside || continue
             push!(tags,etag_pub);push!(widths,length(conn))
-            append!(values,(t in keys(vxv) ? 1.0 : 0.0 for t in conn))
+            append!(marks,(t in keys(vxv) ? 1.0 : 0.0 for t in conn))
         end
         _plugin_publish_element_node_view!(
             "Positive-side elements and duplicated nodes (1: true, 0: false)",
-            tags,widths,values,slot,LAST_MESH[];caller)
+            tags,widths,marks,slot,LAST_MESH[];caller)
     end
     return nothing
 end
