@@ -264,8 +264,7 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     # Gmsh's default: partitioning builds the partition entities' topology.
     "Mesh.PartitionCreateTopology"=>1.0,
     "Mesh.PartitionTopologyFile"=>0.0,
-    # Upstream `partitionCreatePhysicals` defaults on: partition entities gain
-    # `_part{..}_physical{X}_dim{d}` named groups (see `_partition_create_physicals!`).
+    # Without effect, as in Gmsh 4.15.2 (see `_partition_cell_groups!`).
     "Mesh.PartitionCreatePhysicals"=>1.0,
     "Mesh.PartitionCreateGhostCells"=>0.0,
     # Upstream METIS option surface (DefaultOptions.h / MeshOptions_Number):
@@ -987,13 +986,13 @@ function _with_model(f::Function;invalidate::Bool=false,preserve_source_inputs::
         result
     end
 end
+
 # A change of the physical groups, which the mesh keeps copies of.
 _with_groups(f::Function)=_with_model() do current
     result=f(current)
     _renew_mesh_groups_locked!()
     result
 end
-
 
 function _copy_mesh(mesh::Mesh)
     return Mesh(mesh.coords;segs=mesh.segs,tris=mesh.tris,tets=mesh.tets,
@@ -5018,42 +5017,6 @@ function _model_mesh_record(m::GeoModel,dim::Int,tag::Int)
     record===nothing && return nothing
     _cache_covers_record(public,dim,tag) || return record
     return _record_uncovered_view(public,record)
-end
-
-# A cache-only node reference in a surviving record has no record coordinate
-# authority after higher-dimensional regeneration. Fresh labels prevent a
-# collision, but cannot establish a retained-node identity for that reference.
-function _validate_generated_cache_references(model,previous,caller;retained_nodes=Set{UInt64}())
-    previous===nothing && return nothing
-    public=_mesh_public_tags(previous)
-    if public===nothing
-        overlay=_high_order_overlay(previous)
-        count=overlay===nothing ? nnodes(previous) : nnodes(overlay)
-        public=_cache_public_tags(previous;node_count=count)
-    end
-    records=Model._discrete_mesh_records_model(model)
-    # Only tags owned by a record outright survive a regeneration. Record
-    # entries that merely mirror cache-published labels do not establish
-    # record identity, and elements already mirrored in the cache are
-    # rebuilt from the new cells rather than validated as raw records.
-    owned=Set{UInt64}()
-    for (_,record) in records, tag in record.node_tags
-        external=UInt64(tag)
-        haskey(public.node_indices,external) || push!(owned,external)
-    end
-    for ((dim,tag),record) in records,position in eachindex(record.element_nodes)
-        haskey(public.element_indices,UInt64(record.element_tags[position])) && continue
-        for node in record.element_nodes[position]
-            external=UInt64(node)
-            external in owned && continue
-            external in retained_nodes && continue
-            haskey(public.node_indices,external) || continue
-            throw(ArgumentError(
-                "$caller: surviving record ($dim,$tag) references prior cache-only " *
-                "node tag $node; regeneration has no retained-node identity for it"))
-        end
-    end
-    return nothing
 end
 
 # Removing a cache row must not leave a surviving raw cell without coordinates.
@@ -9826,12 +9789,16 @@ function _partition_locked!(count,element_tags,partitions,caller;strict_brep)
     topology=!iszero(OPTIONS["Mesh.PartitionCreateTopology"])
     ghosts=!iszero(OPTIONS["Mesh.PartitionCreateGhostCells"])
     class=_cached_classification_locked(cached)
-    # Gmsh's own entity, topology and ghost construction
-    # (APIPartitionGmsh.jl) for the cells it covers. A second-order overlay
-    # is partitioned as the mesh it stands for.
-    actual,actual_class=strict_brep ? (cached,class) :
-        _dim01_actual_cache(cached,class;physical_names=_model_locked().physical_names)
-    if !strict_brep && _partition_gmsh_supported(actual,actual_class)
+    if strict_brep
+        plan=_partition_tet_production_plan(_model_locked(),cached,class,count,
+            assignment,caller;topology,ghosts)
+        _commit_tagged_plan_locked!(plan;preserve_visibility=true,
+            element_tag_map=plan.visibility_tag_map)
+        return nothing
+    end
+    # A second-order overlay is partitioned as the mesh it stands for.
+    actual,actual_class=_dim01_actual_cache(cached,class;physical_names=_model_locked().physical_names)
+    if topology || ghosts || actual_class!==nothing && actual_class.public_tags!==nothing
         plan=_partition_gmsh_plan(_model_locked(),actual,actual_class,count,assignment,caller;
             topology,ghosts)
         _commit_tagged_plan_locked!(plan;preserve_visibility=true,
@@ -9840,29 +9807,7 @@ function _partition_locked!(count,element_tags,partitions,caller;strict_brep)
         LAST_PARTITION_SPLIT[]=_MeshPartition(cached,Int(count),assignment)
         return nothing
     end
-    if strict_brep || topology || ghosts
-        plan=_partition_tet_production_plan(_model_locked(),cached,class,count,
-            assignment,caller;topology,ghosts,strict=strict_brep)
-        _commit_tagged_plan_locked!(plan;preserve_visibility=true,
-            element_tag_map=plan.visibility_tag_map)
-        return nothing
-    end
-    # Upstream `createNewEntities` runs before the topology/ghost gates
-    # (meshPartition.cpp): even with both options off the published mesh
-    # gains one partition child per (entity, partition) owner — only the
-    # interface-connection topology and the ghost layer are skipped.
-    if class!==nothing && class.public_tags!==nothing &&
-            _high_order_overlay(cached)===nothing &&
-            !(cached isa MixedMesh && cached.partition_data!==nothing)
-        plan=_partition_assign_production_plan(_model_locked(),cached,class,
-            count,assignment,caller)
-        _commit_tagged_plan_locked!(plan;preserve_visibility=true,
-            element_tag_map=plan.visibility_tag_map)
-    end
-    # The label record still drives the `Plugin(SimplePartition)` `.geo`
-    # transport (`produced.mesh===actual_input[2]`) and covers inputs the
-    # production plan cannot publish (unclassified or higher-order caches,
-    # re-partitioned meshes).
+    # A mesh without entities only gets the numbers of the parts.
     LAST_MESH_PARTITION[]=_MeshPartition(
         cached,Int(count),assignment)
     return nothing
@@ -10133,7 +10078,6 @@ function _get_periodic_nodes(dim,slave_entity,include_high_order_nodes=false)
                 master_nodes=_cache_node_tags(public,mapping.master_nodes),
                 affine=mapping.affine===nothing ? Float64[] : collect(mapping.affine))
         end
-include("APIMeshAttributes.jl")
         let caller="API.mesh.get_periodic_nodes"
             # An entity that is its own mesh master answers `(tag, [], [], [])`
             # in Gmsh, whatever its dimension or element order.
@@ -10189,6 +10133,7 @@ include("APIInverseGradientError.jl")
 include("APIRawQueries.jl")
 include("APIGenerate01Geometry.jl")
 include("APITaggedMutations.jl")
+include("APIMeshAttributes.jl")
 include("APIGenerationLabels.jl")
 include("APIGenerateHigher.jl")
 include("APIParallelSurfaces.jl")

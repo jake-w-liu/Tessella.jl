@@ -11450,25 +11450,7 @@ function _geo_exec_partition_mesh!(m::GeoModel,args::AbstractString,
     assignment=gmsh_metis ? api._mg_gmsh_partition_assignment(actual,class,count) :
         api._partition_lower_inherit(
             api._partition_elements(actual,count;options=solver_opts),actual)
-    # `Mesh.PartitionCreatePhysicals` gates the `_part{..}_physical{X}_dim{d}`
-    # naming pass inside the production plans; scope the `.geo` context value
-    # into the session option for the duration of the call.
-    physicals=something(
-        _geo_option_number(context,"Mesh",0,"PartitionCreatePhysicals"),1.0)
-    before=get(api.OPTIONS,"Mesh.PartitionCreatePhysicals",nothing)
-    api.OPTIONS["Mesh.PartitionCreatePhysicals"]=physicals
-    plan=try
-        !ghosts && api._partition_gmsh_supported(actual,class) ?
-            api._partition_gmsh_plan(source,actual,class,count,assignment,caller;topology) :
-        topology||ghosts ?
-            api._partition_tet_production_plan(source,actual,class,count,assignment,
-                caller;topology,ghosts) :
-            api._partition_assign_production_plan(source,actual,class,count,assignment,caller)
-    finally
-        before===nothing ?
-            delete!(api.OPTIONS,"Mesh.PartitionCreatePhysicals") :
-            api.OPTIONS["Mesh.PartitionCreatePhysicals"]=before
-    end
+    plan=api._partition_gmsh_plan(source,actual,class,count,assignment,caller;topology,ghosts)
     _geo_publish_actual_plan!(m,context,plan,caller)
     return nothing
 end
@@ -13995,7 +13977,7 @@ function _geo_plugin_run!(api,name,m,context,caller)
         slot.model=m;slot.mesh=context.mesh
         # Mesh plugins bind the actual authority mesh (not the merged carrier
         # `context.mesh`), so produced `_MeshPartition` rows are already in the
-        # production-plan catalog order `_partition_assign_production_plan`
+        # production-plan catalog order `_partition_gmsh_plan`
         # consumes — the same `actual`/`class` `PartitionMesh` resolves.
         actual_input=nothing
         if context.mesh!==nothing
@@ -14033,26 +14015,10 @@ function _geo_plugin_run!(api,name,m,context,caller)
             produced===nothing && (produced=api.LAST_MESH_PARTITION[])
             if produced!==nothing && actual_input!==nothing &&
                     produced.mesh===actual_input[2]
-                # `Mesh.PartitionCreatePhysicals` scopes the same `.geo`
-                # option `PartitionMesh` honors into the production plan.
-                physicals=something(
-                    _geo_option_number(context,"Mesh",0,"PartitionCreatePhysicals"),1.0)
-                before=get(api.OPTIONS,"Mesh.PartitionCreatePhysicals",nothing)
-                api.OPTIONS["Mesh.PartitionCreatePhysicals"]=physicals
                 topology=!iszero(something(
                     _geo_option_number(context,"Mesh",0,"PartitionCreateTopology"),1.0))
-                plan=try
-                    api._partition_gmsh_supported(actual_input[2],actual_input[3]) ?
-                    api._partition_gmsh_plan(actual_input[1],actual_input[2],actual_input[3],
-                        produced.num_partitions,produced.element_partitions,caller;topology) :
-                    api._partition_assign_production_plan(actual_input[1],
-                        actual_input[2],actual_input[3],produced.num_partitions,
-                        produced.element_partitions,caller)
-                finally
-                    before===nothing ?
-                        delete!(api.OPTIONS,"Mesh.PartitionCreatePhysicals") :
-                        api.OPTIONS["Mesh.PartitionCreatePhysicals"]=before
-                end
+                plan=api._partition_gmsh_plan(actual_input[1],actual_input[2],actual_input[3],
+                    produced.num_partitions,produced.element_partitions,caller;topology)
                 _geo_publish_actual_plan!(m,context,plan,caller)
             end
             tags=api.SESSION_VIEWS.order

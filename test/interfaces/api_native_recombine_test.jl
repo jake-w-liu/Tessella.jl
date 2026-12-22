@@ -272,6 +272,17 @@ end
     end
 end
 
+# Two fans of three triangles that share no node: no pairing covers all six, so the best
+# pairs are taken one after the other and a triangle of each fan is left.
+@testset "two fans that cannot be paired in full, algorithm $algorithm" for algorithm in (0, 1)
+    session("Mesh.RecombinationAlgorithm" => algorithm) do
+        A.model.add_discrete_entity(2, 1); fan = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (-1, .6, 0)]
+        G.add_nodes(2, 1, 1:10, flat([fan; [p .+ (5, 0, 0) for p in fan]]))
+        G.add_elements_by_type(1, 2, UInt64[], [s + n for s in (0, 5) for n in (1, 2, 3, 1, 3, 4, 1, 4, 5)]); G.recombine()
+        @test G.get_elements(2, 1) == ([2, 3], [[1, 2], [3, 4]], [[1, 4, 5, 6, 9, 10], [3, 4, 1, 2, 8, 9, 6, 7]])
+    end
+end
+
 # Four triangles on 2 by 1 squares. A protected edge gives no pair, and one on the
 # border leaves its triangles without the edges that close the graph.
 @testset "protected edges in the matching" begin

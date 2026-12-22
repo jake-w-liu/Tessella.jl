@@ -9281,8 +9281,7 @@ end
 Write the `PartitionSaveTopologyFile` GetDP-style `.pro` group file for a
 partitioned mesh. Mirrors `GModel::writePartitionedTopology` +
 `getPhyscialNameInfo`: only physical groups whose name carries the
-upstream partition encoding (`_part{p1,p2,...}_physical{X}_dim{d}`, i.e.
-the groups `Mesh.PartitionCreatePhysicals` creates) populate the
+upstream partition encoding (`_part{p1,p2,...}_physical{X}_dim{d}`) populate the
 `Part~{dim}~{parentPhysical}~{parts...} = Region[{phys}]`, `Omega`,
 `Sigma` and `D~{i}` sections; `D()` always lists the partition count.
 """

@@ -8,13 +8,24 @@ include("api_partition_common.jl")
 fixture(name) = joinpath(@__DIR__, "..", "fixtures", "gmsh_4152_api_partition_$name")
 const CUBE = [parse(Int, c) for c in "112322321311231321133233133121123123221312312131332111133122311232233131222233121132333112222332123231133222311113333222222333121232331111331113113311332232322311112222121111113322221213213333332233333333222222222222"]
 
+cell_entity(dim, tag, boundary, type, nodes...) = entity(dim, tag, boundary, [(type, n) for n in nodes]...)
 const MODELS = Dict{String,Tuple{Shape,Vector{Tuple{Int,Int,Vector{Int}}},Vector{Int}}}(
     "skin" => (skin(), [(2, 310, [30]), (3, 111, [11])], [1, 2]),
     "six" => (open_skin(), [(2, 310, 31:36), (3, 111, [11])], [1, 2]),
     "two" => (regions(), [(3, 101, [11]), (3, 202, [22])], [1, 2]),
     "square" => ((at((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0.5, 0.5, 0)),
         [[entity(0, p, [], (15, [p])) for p in 1:4]; [entity(1, 10 + c, [c, mod1(c + 1, 4)], (1, [c, mod1(c + 1, 4)])) for c in 1:4];
-         entity(2, 20, 11:14, [(2, [c, mod1(c + 1, 4), 5]) for c in 1:4]...)]), [(2, 100, [20])], [1, 1, 2, 2]))
+         entity(2, 20, 11:14, [(2, [c, mod1(c + 1, 4), 5]) for c in 1:4]...)]), [(2, 100, [20])], [1, 1, 2, 2]),
+    # The cut goes around the Curves 41 and 42, which end at the Points 1 and 3.
+    "curves" => ((TWO, [entity(0, 1, [], (15, [1])), entity(0, 3, [], (15, [3])), cell_entity(1, 41, [1, 3], 1, [1, 2], [2, 3]), entity(1, 42, [3, 1], (1, [3, 1])),
+        entity(2, 30, [41, 42], SKIN[1:3]...), entity(2, 31, [-41, -42], SKIN[4:6]...), entity(3, 11, [30, 31], PAIR...)]), [(1, 410, [41]), (2, 310, [30])], [1, 2]),
+    # The Surface 30 lies on the cut.
+    "between" => ((at((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (0.5, -0.5, 0.2)),
+        [[cell_entity(2, 29 + k, [], 2, n) for (k, n) in enumerate(([1, 2, 4], [1, 3, 2], [1, 4, 3], [4, 2, 3], [1, 2, 5], [1, 5, 4], [5, 2, 4]))];
+         entity(3, 11, 30:33, PAIR[1]); entity(3, 12, [-30, 34, 35, 36], (4, [1, 2, 4, 5]))]), [(2, 300, [30]), (3, 120, [12])], [1, 2]),
+    # A trihedron joins the side of a hexahedron to two tetrahedra.
+    "trihedron" => ((at((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1), (0.5, 0.5, 2)),
+        [entity(3, 11, [], (5, 1:8), (140, 5:8), (4, [5, 6, 8, 9]), (4, 6:9))]), [(3, 111, [11])], [2, 1, 3, 4]))
 
 function start(name)
     A.clear()
@@ -60,6 +71,20 @@ end
                 @test A.model.get_entities() == before[2] && [bounds(e...) for e in before[2]] == before[3]
                 @test [owned(e...) for e in before[2]] == before[4] && sort(nodes()) == sort(before[1][1][1])
             end
+        end
+    end
+end
+
+@testset "the cut of a mesh of order $order" for order in 2:4
+    session(("Mesh.PartitionCreateTopology", 1)) do
+        mktempdir() do dir
+            build(skin()); G.set_order(order); path = joinpath(dir, "order.msh"); A.option("Mesh.SaveAll", 1); A.option("Mesh.Binary", 1); A.write(path)
+            A.model.add("read"); A.open(path); places = Dict(n => place(n) for n in nodes()); partition([1, 2])
+            cut = only(values(owned(2, only(parents(2, (3, 11)))))); seam = owned(1, only(parents(1, (2, 30))))
+            on_cut = Set(n for (n, p) in places if p[3] == 0)
+            @test cut[1] == E.msh_type(:tri, order) && Set(cut[2]) == on_cut && allunique(cut[2])
+            @test length(seam) == 3 && all(c -> c[1] == E.msh_type(:lin, order) && Set(c[2]) ⊆ on_cut, values(seam))
+            @test Tessella.validate(G.get()).ok && (G.unpartition(); A.model.get_entities() == [(2, 30), (3, 11)])
         end
     end
 end

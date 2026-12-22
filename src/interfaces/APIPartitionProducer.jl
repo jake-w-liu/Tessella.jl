@@ -19,72 +19,10 @@ function _partition_bounds(coordinates,rows)
         maximum(coordinates[axis-3,row] for row in rows),6)
 end
 
-# `Mesh.PartitionCreatePhysicals` (upstream `addPhysical` in meshPartition.cpp):
-# each partition entity gains physical groups whose names encode its partition
-# list, parent physical and dimension — `_part{p1,p2}_physical{X}_dim{d}` —
-# plus `_part{p1,p2}_dim{d}` for entities with no parent physicals. The new
-# tags follow upstream's `++numPhysical` (a counter seeded once at
-# `getMaxPhysicalNumber` — the live group maximum, shared across dims) so a
-# repartition after `unpartitionMesh` reuses the freed tags the way upstream
-# does. Transported parent memberships are kept; the encoded tags are what
-# `writePartitionedTopology` parses.
-#
-# Gmsh 4.15.2 does not create these groups: partitioning a model through the
-# API, a `.geo` `PartitionMesh` statement or an opened file, with
-# `Mesh.PartitionCreatePhysicals` 0 or 1 and `Mesh.PartitionCreateTopology` 0 or
-# 1, leaves exactly the parent's physical groups (the partition entities join
-# them) and writes no `_part{..}` name. Tessella therefore keeps the encoded
-# groups off; the switch below restores them for the producers' own tests.
-const _PARTITION_ENCODED_PHYSICALS=Ref(false)
-
-function _partition_create_physicals!(staged,part_entities,blocks,block_entities)
-    counter=maximum((Int(key[2]) for key in keys(staged.physical));init=0)
-    cache=Dict{String,Int32}()
-    function encoded_tag(dimension,name)
-        haskey(cache,name) && return cache[name]
-        existing=findfirst(key->key[1]==dimension &&
-            get(staged.physical_names,(key[1],key[2]),"")==name,
-            collect(keys(staged.physical)))
-        if existing!==nothing
-            tag=Int32(existing[2])
-        else
-            # upstream's `++numPhysical` — one global counter for every dim.
-            tag=Int32(counter+=1)
-            staged.physical[(dimension,Int(tag))]=Int[]
-            staged.physical_names[(dimension,Int(tag))]=name
-        end
-        cache[name]=tag
-        return tag
-    end
-    _PARTITION_ENCODED_PHYSICALS[] && for ((dimension,tag),entity) in sort!(collect(part_entities),by=first)
-        pstr="_part{"*join((Int(p) for p in entity.partitions),",")*"}"
-        encoded=Int32[]
-        for physical in entity.physical_tags
-            push!(encoded,encoded_tag(dimension,
-                pstr*"_physical{"*string(Int(physical))*"}_dim{"*
-                string(dimension)*"}"))
-        end
-        isempty(entity.physical_tags) && push!(encoded,
-            encoded_tag(dimension,pstr*"_dim{"*string(dimension)*"}"))
-        isempty(encoded) && continue
-        groups=Int32[entity.physical_tags;encoded]
-        staged.entity_physicals[(dimension,Int(tag))]=copy(groups)
-        for group in encoded
-            members=staged.physical[(dimension,Int(group))]
-            Int(tag) in members || push!(members,Int(tag))
-        end
-        part_entities[(dimension,tag)]=Elements.MixedEntity(
-            dimension,Int32(tag),entity.bbox;physical_tags=groups,
-            boundaries=entity.boundaries,
-            embedded_curves=entity.embedded_curves,
-            partitions=entity.partitions,parent=entity.parent)
-    end
-    staged.physical_tag_max=max(staged.physical_tag_max,counter)
-    # Upstream writes each element's physical tag from its owning partition
-    # entity's first physical (`MElement` stores none). Once the encoded
-    # groups are appended, a child of a physical-less parent projects its
-    # `_part{..}_dim{d}` tag instead of 0 — retag every cell a partition
-    # entity owns so the legacy tag stays the owner projection.
+# A cell has the first physical group of the partition entity it belongs to.
+# As in Gmsh 4.15.2, the entities only have the groups of their parents:
+# `Mesh.PartitionCreatePhysicals` makes no `_part{..}` groups.
+function _partition_cell_groups!(part_entities,blocks,block_entities)
     for (index,block) in enumerate(blocks)
         dim=Elements._block_dim(block);owners=block_entities[index]
         for j in 1:Elements._block_ncells(block)
@@ -293,13 +231,11 @@ function _partition_interface_components(faces,links=nothing)
     return components
 end
 
-# The producers below keep a declared boundary that coincides with an interface
-# and are used on request (`strict`); otherwise the partition follows Gmsh's
-# construction (APIPartitionGmsh.jl) wherever that covers the cells.
+# The producers for `strict_brep=true` keep a declared boundary that coincides
+# with an interface. Every other partition follows Gmsh's construction
+# (APIPartitionGmsh.jl).
 function _partition_tet_production_plan(model,cached,class,count,assignment,caller;
-                                        topology::Bool,ghosts::Bool,strict::Bool=false)
-    !strict && _partition_gmsh_supported(cached,class) && return _partition_gmsh_plan(
-        model,cached,class,count,assignment,caller;topology,ghosts)
+                                        topology::Bool,ghosts::Bool)
     if class!==nothing && any(row->row[1] in _PARTITION_LOWER_TYPES && !isempty(row[4]),
                               _cache_catalog(cached,class))
         return _partition_brep_production_plan(model,cached,class,count,assignment,caller;topology,ghosts)
@@ -454,8 +390,7 @@ function _partition_tet_production_plan(model,cached,class,count,assignment,call
     data=Elements._native_mixed_entity_data(global_entities;node_entities=node_owners,
         node_parametric=copy(class.node_parametric),external_node_tags=copy(source.public.node_tags),
         block_entities=owners,external_element_tags=element_uids)
-    !iszero(get(OPTIONS,"Mesh.PartitionCreatePhysicals",1.0)) &&
-        _partition_create_physicals!(staged,part_entities,blocks,owners)
+    _partition_cell_groups!(part_entities,blocks,owners)
     partition=Elements.MixedPartitionData(count;entities=part_entities,ghost_entities,ghost_elements)
     target=MixedMesh(cached.coords,blocks;entity_data=data,elementary_entities=owners,
         physical_names=staged.physical_names,partition_data=partition,
@@ -474,146 +409,5 @@ function _partition_tet_production_plan(model,cached,class,count,assignment,call
     cell_map=Dict(uid=>uid for uid in source.public.element_tags)
     return (;model=staged,mesh=target,class=rebound,authority,
         max_node_tag=NODE_TAG_MAX[],max_element_tag=maximum_uid,
-        node_tag_map=identities,element_tag_map=cell_map,visibility_tag_map=cell_map)
-end
-
-# Assignment-only partition production (`Mesh.PartitionCreateTopology` and
-# `Mesh.PartitionCreateGhostCells` both zero). Upstream still materializes the
-# partition entity layer — `createNewEntities` runs before the topology gate —
-# so one discrete child is born per (dimension, parent entity, partition)
-# triple that owns at least one cell, carries the parent's physical
-# memberships, and becomes the cell's new owner. No interface topology or
-# ghost layer is produced; `$PartitionedEntities` therefore describes exactly
-# the children below. This is the fallback `.geo` `PartitionMesh` uses for
-# generated meshes whose declared lower BRep does not satisfy the production
-# producers' prerequisites, and it accepts any classified first-order mesh —
-# surfaces without volumes included.
-function _partition_assign_production_plan(model,cached,class,count,assignment,caller)
-    class!==nothing && class.public_tags!==nothing || throw(ArgumentError(
-        "$caller: partitioning requires actual classified UID authority"))
-    _high_order_overlay(cached)===nothing || throw(ArgumentError(
-        "$caller: partitioning currently requires first-order cells"))
-    cached isa MixedMesh && cached.partition_data!==nothing &&
-        throw(ArgumentError("$caller: existing partition topology is unsupported"))
-    catalog=[row for row in _cache_catalog(cached,class) if !isempty(row[4])]
-    total=sum(size(row[4],2) for row in catalog;init=0)
-    total>0 || throw(ArgumentError("$caller: the mesh has no elements"))
-    length(assignment)==total || throw(ArgumentError(
-        "$caller: partition assignment rows do not align with the cell catalog"))
-    all(part->1<=part<=count,assignment) || throw(ArgumentError(
-        "$caller: partition tags exceed num_part $count"))
-    public=class.public_tags
-    for (_,record) in Model._discrete_mesh_records_model(model)
-        all(uid->haskey(public.node_indices,uid),record.node_tags) &&
-        all(uid->haskey(public.element_indices,uid),record.element_tags) || throw(ArgumentError(
-            "$caller: partitioning cannot omit caller-owned records outside the cache"))
-    end
-    assembly=_Dim01Assembly(_Dim01Node[],_Dim01Cell[],Dict{UInt64,Int32}(),
-        NODE_TAG_MAX[],ELEMENT_TAG_MAX[],typemax(Int32),typemax(Int32),caller)
-    _dim01_ingest!(assembly,model,cached,class;preserve_source_order=true)
-    length(assembly.nodes)==nnodes(cached) && length(assembly.cells)==length(public.element_tags) ||
-        throw(ArgumentError("$caller: actual cached and caller-owned partition rows do not agree"))
-    global_entities,_=_dim01_entities(model,model_entities(model),assembly,eachindex(assembly.nodes))
-    staged=Model._model_mesh_transaction_copy(model)
-    triples=Tuple{Int,Int32,Int32}[]
-    offset=0
-    for (_,dim,_,cells,classified) in catalog
-        for column in axes(cells,2)
-            push!(triples,(dim,classified[column],assignment[offset+column]))
-        end
-        offset+=size(cells,2)
-    end
-    children=Dict{Tuple{Int,Int32,Int32},Int32}()
-    child_info=Dict{Tuple{Int,Int},Tuple{Int,Int32,Int32}}()
-    # Deterministic birth order — sorted (dimension, parent, partition) — so
-    # child tags cannot depend on catalog storage order.
-    for (dim,parent,part) in sort!(unique(triples))
-        tag=Int32(_partition_entity_birth!(staged,dim,caller))
-        children[(dim,parent,part)]=tag
-        groups=Model._model_projection_physical_tags(staged,dim,Int(parent))
-        staged.entity_physicals[(dim,Int(tag))]=copy(groups)
-        for group in groups
-            members=staged.physical[(dim,Int(group))]
-            Int(tag) in members || push!(members,Int(tag))
-        end
-        child_info[(dim,Int(tag))]=(dim,parent,part)
-    end
-    rows_by_child=Dict{Tuple{Int,Int32},Vector{Int32}}()
-    blocks=ElementBlock[];owners=Vector{Int32}[];uids=Vector{UInt64}[]
-    offset=0
-    for (msh,dim,_,cells,classified) in catalog
-        n=size(cells,2)
-        block_owner=Vector{Int32}(undef,n)
-        for column in 1:n
-            child=children[(dim,classified[column],assignment[offset+column])]
-            block_owner[column]=child
-            for row in cells[:,column]
-                push!(get!(()->Int32[],rows_by_child,(dim,child)),row)
-            end
-        end
-        physical=Int32[_dim01_physical(model,(dim,Int(owner))) for owner in classified]
-        push!(blocks,ElementBlock(Int(msh),copy(cells),physical))
-        push!(owners,block_owner)
-        push!(uids,copy(public.element_tags[offset+1:offset+n]))
-        offset+=n
-    end
-    part_entities=Dict{Tuple{Int,Int},Elements.MixedEntity}()
-    for (key,(dim,parent,part)) in child_info
-        rows=unique!(sort!(get(rows_by_child,key,Int32[])))
-        bounds=_partition_bounds(cached.coords,rows)
-        part_entities[key]=Elements.MixedEntity(dim,Int32(key[2]),bounds;
-            physical_tags=Model._model_projection_physical_tags(staged,dim,Int(parent)),
-            partitions=Int32[part],parent=(dim,parent))
-    end
-    # Nodes keep their existing owner unless a partition child owns an
-    # incident cell at a lower-or-equal dimension. Parameter-carrying nodes
-    # prefer a child of their classified owner so the parameters remain valid
-    # — the same `isless` merge the BRep producer applies.
-    node_owners=copy(class.node_entities)
-    sentinel=(4,Int32(typemax(Int32)))
-    incident=fill(sentinel,nnodes(cached))
-    incident_par=fill(sentinel,nnodes(cached))
-    for (bi,(msh,dim,_,cells,_)) in enumerate(catalog)
-        for column in axes(cells,2),row in cells[:,column]
-            candidate=(dim,owners[bi][column])
-            isless(candidate,incident[row]) && (incident[row]=candidate)
-            parameters=class.node_parametric[row]
-            if parameters!==nothing && dim==length(parameters) &&
-                    isless(candidate,incident_par[row])
-                entry=part_entities[(dim,Int(candidate[2]))]
-                owner=(class.node_entities[row][1],Int(class.node_entities[row][2]))
-                entry.parent==owner && (incident_par[row]=candidate)
-            end
-        end
-    end
-    for row in eachindex(incident)
-        pick=class.node_parametric[row]===nothing ? incident[row] : incident_par[row]
-        pick[1]<4 && (node_owners[row]=pick)
-    end
-    data=Elements._native_mixed_entity_data(global_entities;node_entities=node_owners,
-        node_parametric=copy(class.node_parametric),
-        external_node_tags=copy(public.node_tags),
-        block_entities=owners,external_element_tags=uids)
-    !iszero(get(OPTIONS,"Mesh.PartitionCreatePhysicals",1.0)) &&
-        _partition_create_physicals!(staged,part_entities,blocks,owners)
-    partition=Elements.MixedPartitionData(count;entities=part_entities)
-    target=MixedMesh(cached.coords,blocks;entity_data=data,elementary_entities=owners,
-        physical_names=staged.physical_names,partition_data=partition,
-        periodic_links=cached isa MixedMesh ? cached.periodic_links : Elements.MixedPeriodicLink[],
-        ancillary_sections=cached isa MixedMesh ? cached.ancillary_sections : [],
-        data_sections=cached isa MixedMesh ? cached.data_sections : Elements.MshDataSection[])
-    validate(target).ok || throw(ArgumentError(
-        "$caller: partition produced invalid or duplicate cells"))
-    _geo_import_entity_receipts!(staged,target)
-    identities=Dict(uid=>uid for uid in public.node_tags)
-    declarations=union(Set(keys(global_entities)),Set(keys(part_entities)))
-    _dim01_reconcile_records!(staged,declarations,target,identities;runtime_parameters=data.node_parametric)
-    previous=model.meshing.mesh_authority
-    ranks=previous!==nothing && previous.mesh===cached ? previous.private_rank : collect(UInt64,1:nnodes(target))
-    staged.meshing.mesh_authority=Model._model_mesh_authority(target;caller,private_rank=ranks)
-    cell_map=Dict(uid=>uid for uid in public.element_tags)
-    return (;model=staged,mesh=target,class=_higher_classification_from_data(target,caller),
-        authority=Set{Tuple{Int,Int32}}((dim,Int32(tag)) for (dim,tag) in declarations),
-        max_node_tag=NODE_TAG_MAX[],max_element_tag=ELEMENT_TAG_MAX[],
         node_tag_map=identities,element_tag_map=cell_map,visibility_tag_map=cell_map)
 end

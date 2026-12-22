@@ -2653,10 +2653,9 @@ function _partition_label_view(mesh::MixedMesh,labels::Vector{Int32},
         tags=block.tags[columns]
         if block_owners!==nothing
             # Folding a partition-child owner back to its declared parent
-            # re-projects the legacy physical tag: the child's projected tag
-            # (a `Mesh.PartitionCreatePhysicals` `_part{..}` group when the
-            # parent is physical-less, the shared parent physical otherwise)
-            # is partition metadata, not the folded entity's own projection.
+            # re-projects the physical tag: a file can give the child a
+            # `_part{..}` group, which is partition metadata and not the
+            # folded entity's own group.
             tags=Vector{Int32}(undef,length(columns))
             for k in eachindex(columns)
                 folded=(dim,Int(block_owners[k]))

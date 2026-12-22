@@ -1409,25 +1409,6 @@ function _model_mesh_refined_carrier(plan,carrier::Mesh,tags;caller="mesh refine
     return output,rows
 end
 
-function _model_mesh_completed(m,dimension::Int;native_inputs=nothing)
-    done=Set{Tuple{Int,Int32}}()
-    for curve in keys(m.curve_params)
-        push!(done,(1,Int32(curve)))
-    end
-    if dimension>=2
-        for surface in keys(m.surfaces)
-            push!(done,(2,Int32(surface)))
-        end
-    end
-    inputs=Dict{Tuple{Int,Int32},Union{Mesh,MixedMesh}}()
-    if native_inputs!==nothing
-        for (tag,mesh) in native_inputs
-            inputs[(2,Int32(tag))]=mesh
-        end
-    end
-    return _ModelMeshAuthority(nothing,Dict{Tuple{Int,Int32},_ModelMeshProduct}(),done,UInt64[],inputs)
-end
-
 function _model_mesh_rebind_authority(previous::_ModelMeshAuthority,mesh::MixedMesh)
     previous.mesh===nothing && return previous
     old=previous.mesh.entity_data

@@ -14,8 +14,7 @@
 # differs (libc++ on macOS) Gmsh itself numbers these entities differently.
 #
 # Supported cells: points, lines, triangles, quadrangles, tetrahedra,
-# hexahedra, prisms and pyramids of any order whose face nodes are known;
-# anything else falls back to the earlier producers.
+# hexahedra, prisms, pyramids and trihedra of any order.
 
 const _GP_PRIMES=UInt64[2,3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61,67,71,73,79,83,89,97,103,109,
     113,127,137,139,149,157,167,179,193,199,211,227,241,257,277,293,313,337,359,383,409,439,467,503,541,577,
@@ -133,33 +132,26 @@ end
 # ── cells ────────────────────────────────────────────────────────────────────
 # Gmsh TYPE_* parents. The graph and the topology use the primary vertices;
 # edges and faces are listed in the order of MElement::getEdge and getFace.
-const _GP_FAMILY=Dict(:pnt=>0,:lin=>1,:tri=>2,:qua=>3,:tet=>4,:hex=>5,:pri=>6,:pyr=>7)
-const _GP_NPRIM=Dict(:pnt=>1,:lin=>2,:tri=>3,:qua=>4,:tet=>4,:hex=>8,:pri=>6,:pyr=>5)
+const _GP_FAMILY=Dict(:pnt=>0,:lin=>1,:tri=>2,:qua=>3,:tet=>4,:hex=>5,:pri=>6,:pyr=>7,:trih=>8)
+const _GP_NPRIM=Dict(:pnt=>1,:lin=>2,:tri=>3,:qua=>4,:tet=>4,:hex=>8,:pri=>6,:pyr=>5,:trih=>4)
 const _GP_EDGES=Dict{Symbol,Vector{NTuple{2,Int}}}(:pnt=>[],:lin=>[(1,2)],
     :tri=>[(1,2),(2,3),(3,1)],:qua=>[(1,2),(2,3),(3,4),(4,1)],
     :tet=>[(1,2),(2,3),(3,1),(4,1),(4,3),(4,2)],
     :hex=>[(1,2),(1,4),(1,5),(2,3),(2,6),(3,4),(3,7),(4,8),(5,6),(5,8),(6,7),(7,8)],
     :pri=>[(1,2),(1,3),(1,4),(2,3),(2,5),(3,6),(4,5),(4,6),(5,6)],
-    :pyr=>[(1,2),(1,4),(1,5),(2,3),(2,5),(3,4),(3,5),(4,5)])
+    :pyr=>[(1,2),(1,4),(1,5),(2,3),(2,5),(3,4),(3,5),(4,5)],
+    :trih=>[(1,2),(2,3),(3,4),(4,1),(2,4)])
 const _GP_FACES=Dict{Symbol,Vector{Vector{Int}}}(:pnt=>[],:lin=>[],:tri=>[[1,2,3]],:qua=>[[1,2,3,4]],
     :tet=>[[1,3,2],[1,2,4],[1,4,3],[4,2,3]],
     :hex=>[[1,4,3,2],[1,2,6,5],[1,5,8,4],[2,3,7,6],[3,4,8,7],[5,6,7,8]],
     :pri=>[[1,3,2],[4,5,6],[1,2,5,4],[1,4,6,3],[2,3,6,5]],
-    :pyr=>[[1,2,5],[4,1,5],[2,3,5],[3,4,5],[1,4,3,2]])
+    :pyr=>[[1,2,5],[4,1,5],[2,3,5],[3,4,5],[1,4,3,2]],
+    :trih=>[[1,2,3,4],[1,4,2],[2,4,3]])
 _gp_dim(t::Symbol)=t===:pnt ? 0 : t===:lin ? 1 : (t===:tri || t===:qua) ? 2 : 3
 # Element storage order inside one entity (GFace: triangles, quadrangles;
-# GRegion: tetrahedra, hexahedra, prisms, pyramids).
-_gp_rank(t::Symbol)=t===:pri ? 3 : t===:pyr ? 4 : (t===:qua || t===:hex) ? 2 : 1
+# GRegion: tetrahedra, hexahedra, prisms, pyramids, trihedra).
+_gp_rank(t::Symbol)=t===:pri ? 3 : t===:pyr ? 4 : t===:trih ? 5 : (t===:qua || t===:hex) ? 2 : 1
 _gp_common(a::Symbol,b::Symbol)=_mg_common_nodes(_GP_FAMILY[a],_GP_FAMILY[b])
-
-# Whether `getFaceVertices` of an MSH type is covered: the face closure of an
-# incomplete prism above order 2 has no counterpart.
-function _gp_supported(msh)
-    haskey(Elements.MSH_CATALOG,Int(msh)) || return false
-    spec=msh_spec(msh)
-    return haskey(_GP_FAMILY,spec.family) &&
-        !(spec.family===:pri && spec.serendipity && spec.order>2)
-end
 
 # All nodes of each edge, or of each face, of an MSH type
 # (`getEdgeVertices`, `getFaceVertices`), in the order of the tables above.
@@ -514,9 +506,12 @@ function _gp_topology!(g::_GPModel,graph_cells::Vector{Int},graph_adj,graph_part
                 push!(entries[node],(c,[p]))
             end
         end
-        face_nodes=Dict(msh=>_gp_face_nodes(msh) for msh in unique(g.cells.msh))
+        # Read only for a face that is needed: an incomplete prism above order 2
+        # has none with an element type, and Gmsh ends there too.
+        face_nodes=Dict{Int,Vector{Vector{Int}}}()
         make=(reference,key)->begin
-            rv=g.cells.verts[reference];nodes=face_nodes[g.cells.msh[reference]]
+            rv=g.cells.verts[reference];msh=g.cells.msh[reference]
+            nodes=get!(()->_gp_face_nodes(msh),face_nodes,msh)
             for (i,f) in enumerate(_GP_FACES[g.cells.type[reference]])
                 nums=sort([vnum[rv[k]] for k in f])
                 if ntuple(i->i<=length(nums) ? nums[i] : UInt64(0),4)==key
@@ -603,15 +598,6 @@ function _gp_mesh_vertices(g::_GPModel)
     return owner,order
 end
 
-# The partition plan: Gmsh's PartitionUsingThisSplit (and the entity layer of
-# PartitionMesh) for an explicit per-cell assignment in catalog order.
-function _partition_gmsh_supported(cached,class)
-    class!==nothing && class.public_tags!==nothing || return false
-    _high_order_overlay(cached)===nothing || return false
-    cached isa MixedMesh && cached.partition_data!==nothing && return false
-    return all(row->isempty(row[4]) || _gp_supported(row[1]),_cache_catalog(cached,class))
-end
-
 # Graph::assignGhostCells: each cell of the mesh dimension is a ghost cell of
 # every other partition that one of its vertices touches. `cell => partitions`.
 function _gp_ghosts(g::_GPModel,graph_cells::Vector{Int},graph_part::Vector{Int},meshdim::Int)
@@ -628,9 +614,19 @@ function _gp_ghosts(g::_GPModel,graph_cells::Vector{Int},graph_part::Vector{Int}
     return ghosts
 end
 
+# The partition plan: Gmsh's PartitionUsingThisSplit (and the entity layer of
+# PartitionMesh) for an explicit per-cell assignment in catalog order.
 function _partition_gmsh_plan(model,cached,class,count,assignment,caller;topology::Bool,
                               ghosts::Bool=false)
+    class!==nothing && class.public_tags!==nothing || throw(ArgumentError(
+        "$caller: partitioning requires a mesh classified on the entities of the model"))
+    _high_order_overlay(cached)===nothing || throw(ArgumentError(
+        "$caller: partitioning requires the mesh with its high-order nodes"))
+    cached isa MixedMesh && cached.partition_data!==nothing && throw(ArgumentError(
+        "$caller: the mesh is already partitioned"))
     catalog=[row for row in _cache_catalog(cached,class) if !isempty(row[4])]
+    all(row->msh_family(row[1])===:pnt || msh_spec(row[1]).order>0,catalog) || throw(ArgumentError(
+        "$caller: elements of order 0 have no vertices that join them to others"))
     public=class.public_tags
     total=sum(size(row[4],2) for row in catalog;init=0)
     length(assignment)==total || throw(ArgumentError(
