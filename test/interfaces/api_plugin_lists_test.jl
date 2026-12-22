@@ -148,6 +148,7 @@ const CASES = [
     ("Divergence", [[("VP", P, [4, 5, 6]), ("ST", T, [1, 2, 3])]], (), ["a_Divergence" => ("SP" => [.5, .25, 2, 0],)]),
     ("Curl", [[("VT", T, [0, 0, 0, 0, 1, 0, -1, 0, 0])]], (), ["a_Curl" => ("VT" => [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 2, 0, 0, 2],)]),
     ("Curl", [[("VS", S, [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0])]], (), ["a_Curl" => ("VS" => [0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0],)]),
+    ("Curl", [[("VS", S, [0, 0, 0, 0, 3, 5, 0, 0, 0, 1, 0, 0])]], (), ["a_Curl" => ("VS" => [0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -4, 3, 0, -4, 3, 0, -4, 3, 0, -4, 3],)]),
     ("Curl", [[("ST", T, [1, 2, 3])]], (), ["a_Curl" => ()]),
     ("Lambda2", [[("TP", P, [1, 0, 0, 0, 4, 0, 0, 0, 9])]], (), ["a_Lambda2" => ("SP" => [.5, .25, 2, 16],)]),
     ("Lambda2", [[("TP", P, [1, 0, 0, 0, 4, 0, 0, 0, 9])]], ("Eigenvalue" => 1,), ["a_Lambda2" => ("SP" => [.5, .25, 2, 81],)]),
@@ -302,8 +303,8 @@ end
         mktempdir() do directory
             path = joinpath(directory, "steps.pos"); write(path, "View \"v\" { ST(0,0,0,1,0,0,0,1,0){1,1,1,2,2,2,4,4,4,7,7,7}; TIME{0,1,3,4}; };"); A.merge(path)
         end
-        # Gmsh leaves out the last interval and gives 7.5.
-        @test near(made("Integrate", "OverTime" => 0), Dict("ST" => [T; 13; 13; 13]))
+        # From step 0 and from step 1. Gmsh leaves out the last interval and gives 7.5 and 6.
+        for (first, sum) in ((0, 13), (1, 11.5)); @test near(made("Integrate", "View" => 0, "OverTime" => first), Dict("ST" => [T; sum; sum; sum])); end; set("Integrate", "View" => -1, "OverTime" => -1)
         a = list_view(("ST", [T; 1; 2; 3])); strings(k) = V.get_list_data_strings(a, k, -1, true)
         set("Annotate", "Text" => "hello", "ThreeD" => 1, "X" => 1, "Y" => 2, "Z" => 3); A.plugin.run("Annotate"); @test strings(1) == (["T3"], ["hello"], [1, 2, 3, 0])
         set("Annotate", "Text" => "again"); A.plugin.run("Annotate"); @test strings(2) == (["T3"], ["hello", "again"], [1, 2, 3, 0, 1, 2, 3, 0])

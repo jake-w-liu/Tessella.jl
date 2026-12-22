@@ -228,6 +228,13 @@ end
 # The rules above do not say which way the cells of an interface go: like those of the
 # lowest part they bound.
 @testset "tags and cells of one cut in full" begin
+    # The Surfaces of a generated Volume are bound by the side on which they lie.
+    session(("Mesh.PartitionCreateTopology", 1)) do
+        open_source("""Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={1,1,0};Point(4)={0,1,0};Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};Curve Loop(1)={1,2,3,4};
+            Plane Surface(1)={1};Transfinite Curve{1:4}=2;Transfinite Surface{1};Recombine Surface{1};Extrude{0,0,1}{Surface{1};Layers{2};Recombine;}""")
+        G.generate(3); partition([1, 2]; strict=true); parts = [v for v in entities(3) if kind((3, v)) == "Partition"]
+        @test [Int.(A.model.get_partitions(3, v)) for v in parts] == [[1], [2]] && all(v -> closed(3, v) && length(bounds(3, v)) == 6, parts)
+    end
     session(("Mesh.PartitionCreateGhostCells", 1)) do
         build(skin()); partition([1, 2]; strict=true)
         @test Set(bounds(3, 12)) == Set([31, 33]) && Set(bounds(3, 13)) == Set([32, -33])

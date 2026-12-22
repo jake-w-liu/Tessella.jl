@@ -64,6 +64,17 @@ end
     end
 end
 
+@testset "an interface in two pieces bounds both of its Volumes" begin
+    # Three hexahedra in a ring; the last one is a part of its own.
+    session(("Mesh.PartitionCreateTopology", 1)) do
+        A.model.add("ring"); A.model.add_discrete_entity(3, 1)
+        G.add_nodes(3, 1, 1:12, Float64[c for (x, y) in ((1, 0), (-1, 1), (-1, -1)) for (r, z) in ((1, 0), (2, 0), (2, 1), (1, 1)) for c in (r * x, r * y, z)])
+        G.add_elements_by_type(1, 5, 1:3, [mod1(n + 4k, 12) for k in 0:2 for n in 1:8]); G.partition(2, 1:3, [1, 1, 2])
+        @test [Int.(A.model.get_partitions(3, v)) => sort(abs.(bounds(3, v))) for v in 2:3] == [[1] => [2, 3], [2] => [2, 3]]
+        @test [sort(A.model.get_adjacencies(2, s)[1]) => sort(only(G.get_elements(2, s)[3])) for s in 2:3] == [[2, 3] => 1:4, [2, 3] => 9:12]
+    end
+end
+
 @testset "elements are found where they were until the element cache is rebuilt" begin
     session(("Mesh.PartitionCreateGhostCells", 1)) do
         G.partition(2, start("two")...)

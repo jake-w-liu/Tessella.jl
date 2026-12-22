@@ -67,9 +67,10 @@ end
         mktempdir() do directory
             # Format 4.1 has the same blocks in another order than Gmsh.
             path = joinpath(directory, "two.msh"); v = model_view((0, "two", "ElementData", [3, 7, 8, 9], rows(1:4)))
-            for (version, cells, given) in ((2.2, ["4", "1 2 2 0 1 2 6 5", "2 2 2 0 2 2 3 6", "3 3 2 0 1 1 2 5 4", "4 3 2 0 2 1 2 5 4"], ["2 1", "4 2", "3 3", "1 4"]),
-                    (4.1, ["4 4 3 9", "2 1 2 1", "9 2 6 5", "2 1 3 1", "8 1 2 5 4", "2 2 2 1", "3 2 3 6", "2 2 3 1", "7 1 2 5 4"], ["3 1", "7 2", "8 3", "9 4"]))
-                A.option("Mesh.MshFileVersion", version); file = text(written(v, path)); @test sort(part(file, "Elements")) == sort(cells) && part(file, "ElementData")[end-3:end] == given
+            @test [parse.(Float64, split(m[2], ","))[1] => m[1] for m in eachmatch(r"(S[TQ])\(.*\)\{(.*)\}", text(written(v, joinpath(directory, "two.pos"))))] == [4 => "ST", 3 => "SQ", 1 => "ST", 2 => "SQ"]
+            for (version, order, cells, given) in ((2.2, identity, ["4", "1 2 2 0 1 2 6 5", "2 2 2 0 2 2 3 6", "3 3 2 0 1 1 2 5 4", "4 3 2 0 2 1 2 5 4"], ["2 1", "4 2", "3 3", "1 4"]),
+                    (4.1, sort, ["4 4 3 9", "2 1 2 1", "9 2 6 5", "2 1 3 1", "8 1 2 5 4", "2 2 2 1", "3 2 3 6", "2 2 3 1", "7 1 2 5 4"], ["3 1", "7 2", "8 3", "9 4"]))
+                A.option("Mesh.MshFileVersion", version); file = text(written(v, path)); @test order(part(file, "Elements")) == order(cells) && part(file, "ElementData")[end-3:end] == given
             end
             # The header names the partition of a step only while there is one.
             v = V.add("w"); V.add_model_data(v, 0, "two", "ElementData", [3], [[1 / 3]], 0.0, 1, 4); @test part(text(written(v, path)), "ElementData")[4:end] == ["1", "0", "4", "0", "1", "1", "4", "3 0.3333333333333333"]

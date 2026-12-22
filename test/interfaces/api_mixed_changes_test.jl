@@ -116,7 +116,7 @@ end
         @test accepted(ArgumentError, [(refine, (k,)) for k in ((; max_nodes=true), (; max_nodes=1.5), (; max_cells=-1), (; max_cells=big(typemax(Int32)) + 1))];
                        kept=() -> (state(), G.get_all_edges())) == []
         # A corner of a prism drawn past its opposite side folds some of the new cells.
-        folded = lagrange_nodes(6); folded[:, 5] = [2, 2, 1]; discrete(folded, (6, 1:6))
+        folded = lagrange_nodes(6); folded[:, 5] = [2, 1, -0.25]; discrete(folded, (6, 1:6))
         @test accepted("folded or degenerate", [(G.refine, ())]) == []
         discrete(zeros(3, 2), (1, 1:2))
         @test accepted(r"coordinate resolution", [(G.refine, ())]) == []

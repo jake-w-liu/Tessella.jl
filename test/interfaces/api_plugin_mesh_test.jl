@@ -83,6 +83,7 @@ end
         T = [0.0, 1, 0, 0, 0, 1, 0, 0, 0]; e, h = repeat([1, 0, 0], 3), repeat([0, 1, 0], 3); list_view(("VT", [T; e; zeros(9)])); list_view(("VT", [T; h; zeros(9)])); list_view(("VT", [T; e]))
         far = reshape(made("NearToFarField", "EView" => 0, "HView" => 1, "NumPointsPhi" => 2, "NumPointsTheta" => 2, "Normalize" => 0, "dB" => 0, "MatlabOutputFile" => "")["SQ"], 16, :)
         a, b, c = 0.0015000038075049414, 8.353587451323124e-9, 0.001484172372560826; @test all(k -> isapprox(far[13:16, k], isodd(k) ? [a, a, b, b] : [b, b, c, c]; atol=1e-15), 1:4) && size(far, 2) == 4
+        scaled = reshape(made("NearToFarField", "Normalize" => 1)["SQ"], 16, :); set("NearToFarField", "Normalize" => 0); @test scaled[13:16, :] ≈ far[13:16, :] ./ a rtol = 1e-12
         A.option("General.AbortOnError", 0); run_plugin("NearToFarField", "HView" => 2); @test last_error() == "Incompatible views for E field and H field"; A.option("General.AbortOnError", 2)
         # Step 1 is the imaginary part.
         mesh_model("sheet", [0 1 1 0; 0 0 1 1; 0 0 0.2 0], (2, 11, [1, 2, 3]), (2, 12, [1, 3, 4]))
