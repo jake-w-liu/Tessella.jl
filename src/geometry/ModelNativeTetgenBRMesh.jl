@@ -122,6 +122,23 @@ function _surface!(m,facets,ang_tol)
     _unifysegments!(m,ang_tol)
 end
 
+# Segments that are not a side of any facet (an embedded Curve), and the inputs
+# with a segment through them.
+function _freesegments!(m,facets,segments)
+    isempty(segments) && return nothing
+    sides=Set(minmax(f[i],f[mod1(i+1,3)]) for f in facets for i in 1:3)
+    for (a,b) in segments
+        setpointtype!(m,a,RIDGEVERTEX);setpointtype!(m,b,RIDGEVERTEX)
+        side=minmax(a,b)
+        side in sides && continue
+        push!(sides,side)
+        seg=makeshellface!(m.subsegs)
+        setshvertices!(m.subsegs,seg,a,b,0)
+        m.subsegs.mark[seg.sh]=-1
+    end
+    return nothing
+end
+
 function _unifysegments!(m,ang_tol)
     F=m.subfaces
     n=length(m.xyz)

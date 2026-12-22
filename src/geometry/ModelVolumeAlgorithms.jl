@@ -229,31 +229,20 @@ function (background::_ModelSurfaceBackgroundSize)(x,y)
 end
 
 function _model_volume_embedded_sizes(m::GeoModel,tag::Int,mesh::Mesh,
-                                      curves,options,caller)
+                                      point_rows,edges,caller)
     result=Dict{Int32,Float64}()
     # insertVerticesInRegion seeds prescribed GVertex sizes and the smallest
     # incident actual GEdge link, then setLcs updates them from face/tet edges.
     # These propagated values are separate from BGM_MeshSize.
     for (dimension,entity) in get(m.embeds,(3,tag),NTuple{2,Int}[])
         dimension==0 || continue
-        node=_model_projection_embedded_point_node(m,mesh,entity,1e-12,caller)
+        node=point_rows[entity]
         result[node]=min(get(result,node,Inf),_model_vertex_lc(m,entity))
     end
-    # The table of every tetrahedron edge is read by embedded Curves only.
-    isempty(curves) && return result
-    edges=_tet_edge_set(mesh)
-    for curve in curves
-        entries=_model_projection_tet_curve_nodes(m,mesh,curve,edges,caller)
-        closed=m.curves[curve][1]==m.curves[curve][2]
-        links=closed ? length(entries) : length(entries)-1
-        for index in 1:links
-            first=Int32(entries[index][2])
-            second=Int32(entries[mod1(index+1,length(entries))][2])
-            a=_pt3(mesh,first);b=_pt3(mesh,second)
-            value=hypot(a[1]-b[1],a[2]-b[2],a[3]-b[3])
-            result[first]=min(get(result,first,Inf),value)
-            result[second]=min(get(result,second,Inf),value)
-        end
+    for (first,second) in edges
+        value=hypot((_pt3(mesh,first).-_pt3(mesh,second))...)
+        result[first]=min(get(result,first,Inf),value)
+        result[second]=min(get(result,second,Inf),value)
     end
     return result
 end
@@ -349,7 +338,7 @@ end
 # Native boundary vertices are immutable. A numeric perturbation used by the
 # initial tetrahedralizer must not leak into the emitted PLC or trigger a
 # centroid fan before constrained boundary recovery has been attempted.
-function _model_native_quality_volume_fill(surface,order,kernel,caller;protected_facets=nothing)
+function _model_native_quality_volume_fill(surface,order,kernel,caller)
     work=ModelNativeTetgenArena.QualityWorkspace()
     ModelNativeTetgenArena.has_bad_quality(kernel,work) || return nothing
     inverse=Vector{Int32}(undef,length(order))
@@ -357,11 +346,6 @@ function _model_native_quality_volume_fill(surface,order,kernel,caller;protected
     facets=NTuple{3,Int32}[(inverse[surface.tris[1,column]],
         inverse[surface.tris[2,column]],inverse[surface.tris[3,column]])
         for column in axes(surface.tris,2)]
-    if protected_facets!==nothing
-        for face in protected_facets
-            push!(facets,ntuple(i->inverse[face[i]],3))
-        end
-    end
     segments=Set{Tuple{Int32,Int32}}()
     for face in facets,index in 1:3
         push!(segments,ModelNativeTetgenArena.edgekey(face[index],face[mod1(index+1,3)]))
@@ -436,57 +420,88 @@ function _model_native_boundary_facets_match(surface,mesh)
     return found==nf
 end
 
-# A direct Volume request has no session mesh to supply shared node IDs.
-# Recover the boundary and the embedded sheet triangles in one complex,
-# binding only identical coordinates. Recovering successive sheet triangles
-# by intersecting segments instead can round their crossing points off the
-# plane when the model is far from the origin.
-function _model_direct_sheet_fill(surface,extra,sheets)
-    points=NTuple{3,Float64}[_model_mesh_coordinate(surface,i) for i in 1:nnodes(surface)]
-    rows=Dict(p=>Int32(i) for (i,p) in enumerate(points))
-    length(rows)==length(points) || return nothing
-    for p in extra
-        haskey(rows,p) && continue
-        length(points)<typemax(Int32)-8 || return nothing
-        push!(points,p)
-        rows[p]=Int32(length(points))
+# The embedded entities of a Volume as rows of its input vertices, which are the
+# vertices of its surface and then the others.
+struct _VolumeEmbedded
+    points::Vector{Int32}
+    segments::Vector{NTuple{2,Int32}}
+    facets::Vector{NTuple{3,Int32}}
+end
+# The mesh edges of each segment and the mesh faces of each facet.
+const _VolumeCover=@NamedTuple{segments::Vector{Vector{NTuple{2,Int32}}},
+                               facets::Vector{Vector{NTuple{3,Int32}}}}
+
+# The pieces of segment (a,b) between the points that are exactly on it.
+function _split_at_points(points,(a,b))
+    p,q=points[a],points[b]
+    axis=argmax(abs.(q.-p))
+    lo,hi=minmax(p[axis],q[axis])
+    other=axis==1 ? (2,3) : axis==2 ? (1,3) : (1,2)
+    chain=Int32[a,b]
+    for (row,x) in enumerate(points)
+        lo<x[axis]<hi || continue
+        all(i->orient2((p[axis],p[i]),(q[axis],q[i]),(x[axis],x[i]))==0,other) &&
+            push!(chain,Int32(row))
     end
-    facets=NTuple{3,Int32}[Tuple(face) for face in eachcol(surface.tris)]
-    # Only the exterior (mark 1) separates regions. Both sides of every
-    # sheet (mark 2) belong to the same volume.
-    marks=fill(1,length(facets))
-    for (_,a,b,c) in sheets
-        push!(facets,(rows[a],rows[b],rows[c]))
-        push!(marks,2)
+    sort!(chain;by=row->points[row][axis],rev=p[axis]>q[axis])
+    return [(chain[i],chain[i+1]) for i in 1:length(chain)-1]
+end
+
+# Whether every embedded point is a node of `mesh`, and every listed edge and face
+# one of its edges and faces.
+function _model_fill_has_embedded(mesh,points,cover::_VolumeCover)
+    used=falses(nnodes(mesh))
+    for row in mesh.tets;used[row]=true;end
+    all(row->used[row],points) || return false
+    if !isempty(cover.facets)
+        faces=_sorted_tet_faces(mesh.tets)
+        all(f->_tet_face_count(faces,_sorted_face3(f...))>0,Iterators.flatten(cover.facets)) ||
+            return false
     end
-    # Scale the Delaunay perturbation by the model extent. The certificate
-    # below and the final mesh use the original coordinates throughout.
-    origin=first(points)
-    kernel=ModelNativeInitialTet.Kernel([p.-origin for p in points])
-    result=try
-        ModelNativeInitialTet.run!(kernel)
-        ModelNativeTetgenArena.BR.region_group(kernel,facets,marks,Set([1]))
-    catch err
-        err isa ModelNativeTetgenArena.Unsupported || rethrow()
-        return nothing
+    isempty(cover.segments) && return true
+    edges=_tet_edge_set(mesh)
+    return all(e->minmax(e...) in edges,Iterators.flatten(cover.segments))
+end
+
+# Tetrahedra of a Volume with embedded entities, on the rows of `input`, and which of
+# their edges and faces are the entities. TetGen's recovery keeps every input cell as
+# it is. Where it would need new points, the exact recovery adds them.
+function _model_embedded_volume_fill(surface::Mesh,input::Mesh,embedded::_VolumeEmbedded,
+                                     order,options,caller;group_fill=nothing,births=nothing,
+                                     tetgen_flip=nothing,tetgen_surface=nothing)
+    points=NTuple{3,Float64}[_model_mesh_coordinate(input,row) for row in 1:nnodes(input)]
+    cover=_VolumeCover((map(s->_split_at_points(points,s),embedded.segments),
+                        map(f->[f],embedded.facets)))
+    fits(mesh)=_model_mesh_rows_prefix(mesh,input) &&
+        _model_native_boundary_facets_match(surface,mesh) &&
+        _model_fill_has_embedded(mesh,embedded.points,cover) &&
+        first(_certify_surface_fill(surface,mesh))
+    if group_fill!==nothing && fits(group_fill)
+        births===nothing || _model_native_volume_cell_births!(births,group_fill)
+        return group_fill,cover
     end
-    isempty(result.steiner) && length(result.faces)==1 || return nothing
-    cells=Matrix{Int32}(undef,4,length(result.cells))
-    for (column,cell) in enumerate(result.cells),slot in 1:4
-        0<cell[slot]<=length(points) || return nothing
-        cells[slot,column]=cell[slot]
+    kernel=Ref{ModelNativeInitialTet.Kernel}()
+    _model_native_initial_delaunay_fill(input,order,options,caller;
+        births,kernel_output=kernel,build_mesh=false)
+    fill=_model_native_tetgen_br_fill(input,order,kernel[],caller;cover,tetgen_flip,tetgen_surface)
+    if fill!==nothing && fits(fill)
+        births===nothing || (nnodes(fill)>nnodes(input) ?
+            _model_native_volume_rebind!(births,fill) :
+            _model_native_volume_cell_births!(births,fill))
+        return fill,cover
     end
-    coords=Matrix{Float64}(undef,3,length(points))
-    for (row,p) in enumerate(points),axis in 1:3
-        coords[axis,row]=p[axis]
-    end
-    return Mesh(coords;tets=cells)
+    exact=_recover_constrained_exact(surface,points[nnodes(surface)+1:end],
+        [(points[a],points[b]) for (a,b) in embedded.segments],
+        [(points[a],points[b],points[c]) for (a,b,c) in embedded.facets])
+    _model_mesh_rows_prefix(exact.mesh,input) || throw(ArgumentError(
+        "$caller: two input vertices of the Volume have the same coordinates"))
+    return exact.mesh,_VolumeCover((exact.segments,exact.facets))
 end
 
 function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
                                            interior_points=nothing,
                                            node_order=nothing,initial_surface=surface,options=nothing,births=nothing,
-                                           protected_facets=nothing,tetgen_flip=nothing,validated=nothing,
+                                           tetgen_flip=nothing,validated=nothing,
                                            tetgen_surface=nothing,group_fill=nothing)
     # `validated[]` is set when the returned fill passed `validate` with its
     # default options (every return below except the exact-CDT fallback, which
@@ -537,7 +552,7 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
         mesh=_model_native_initial_delaunay_fill(initial_surface,node_order,options,caller;
             births,kernel_output=native_kernel,build_mesh=!_MODEL_NATIVE_TETGEN_BR[])
         br=_model_native_tetgen_br_fill(initial_surface,node_order,native_kernel[],caller;
-            protected_facets,interior_points,tetgen_flip,tetgen_surface)
+            interior_points,tetgen_flip,tetgen_surface)
         if br!==nothing
             valid,reason=certify(br)
             if valid
@@ -560,7 +575,7 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
         if valid
             # Tetgen's -Y reconstruction optimizer runs even when the later
             # Gmsh optimizer is disabled. These flips precede final cell births.
-            quality=_model_native_quality_volume_fill(initial_surface,node_order,native_kernel[],caller;protected_facets)
+            quality=_model_native_quality_volume_fill(initial_surface,node_order,native_kernel[],caller)
             if quality!==nothing
                 valid,reason=certify(quality)
                 valid || throw(ArgumentError(
@@ -574,7 +589,7 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
         end
         push!(failures,reason)
         try
-            recovered=_model_native_recovered_volume_fill(initial_surface,node_order,native_kernel[],caller;protected_facets)
+            recovered=_model_native_recovered_volume_fill(initial_surface,node_order,native_kernel[],caller)
             valid,reason=certify(recovered)
             if valid
                 finished=_finish_interior(recovered,extra)

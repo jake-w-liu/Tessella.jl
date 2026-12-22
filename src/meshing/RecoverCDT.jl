@@ -46,7 +46,7 @@ import ..Mesh3D
 import ..Mesh2D
 import ..MeshTypes
 
-export recover_boundary_cdt, recover_partition_cdt, mesh_sized_cdt
+export recover_boundary_cdt, recover_constrained_cdt, recover_partition_cdt, mesh_sized_cdt
 
 const RB = Rational{BigInt}
 const RBv = NTuple{3,RB}
@@ -526,7 +526,9 @@ _region_grid(pts, regions) = _aabb_grid(_region_boxes(pts, regions)...)
 # centroid lies inside the region's exact extent, hence inside its padded
 # Float64 box, so box-disjoint pairs could never pass the exact predicates.
 # Every exact test runs on the surviving candidates unchanged.
-function certify_exact(surface::Mesh,m::Mesh,pts::Vector{RBv},regions,seg2regs,
+# The first `nouter` regions are the surface; the others are facets in the volume, and
+# `needed` are the rows of points that must be nodes.
+function certify_exact(m::Mesh,pts::Vector{RBv},regions,nouter::Int,needed,seg2regs,
                        budget::_RecoveryBudget,
                        regidx::_AABBGrid=_region_grid(pts,regions))
     v=validate(m); v.ok || return (false, "invalid mesh: "*join(v.messages,"; "))
@@ -554,6 +556,8 @@ function certify_exact(surface::Mesh,m::Mesh,pts::Vector{RBv},regions,seg2regs,
     for e in keys(seg2regs)
         (e in E) || return (false,"crease subsegment $e not a tet edge")
     end
+    nodes=Set{Int}(v for e in E for v in e)
+    issubset(needed,nodes) || return (false,"a point of a constraint is not a node")
     buf=Int32[]
     # An edge whose exact pierce point lands inside a region overlaps that
     # region's padded box — index the sorted edge set once and let each
@@ -579,36 +583,37 @@ function certify_exact(surface::Mesh,m::Mesh,pts::Vector{RBv},regions,seg2regs,
         qlo,qhi=_exact_points_box(pts,(a,b,c))
         found=false
         for ri in _aabb_candidates!(buf,regidx,qlo,qhi)
+            ri<=nouter || continue
             reg=regions[ri]
             (side(reg.plane,pts[a])==0 && side(reg.plane,pts[b])==0 && side(reg.plane,pts[c])==0) || continue
             in_region_closed(reg,pts,cen,budget) && (found=true; break)
         end
         found || return (false,"boundary face ($a,$b,$c) lies outside the input surface")
     end
-    # EXACT per-region area conformity: rational projected boundary-face area == input facet area
-    blos=Vector{NTuple{3,Float64}}(undef,length(bf))
-    bhis=similar(blos)
-    for (i,f) in enumerate(bf)
-        blos[i],bhis[i]=_exact_points_box(pts,(mid[f[1]],mid[f[2]],mid[f[3]]))
-    end
-    bidx=_aabb_grid(blos,bhis)
-    for (ri,reg) in enumerate(regions)
-        want=zero(RB)
-        for (a,b,c) in reg.tris; want += parea2(pts[a],pts[b],pts[c],reg.plane.drop); end
-        got=zero(RB)
-        for fi in _aabb_candidates!(buf,bidx,regidx.lo[ri],regidx.hi[ri])
-            f=bf[fi]
-            a=mid[f[1]]; b=mid[f[2]]; c=mid[f[3]]
+    # The faces in a region have exactly its area: the faces of the boundary for the
+    # surface, those between two tetrahedra for a facet in the volume. A region is a
+    # connected patch, so a face belongs to it by its centroid, not by its plane alone.
+    got=[zero(RB) for _ in regions]
+    function add!(a,b,c,range)
+        qlo,qhi=_exact_points_box(pts,(a,b,c))
+        cen=rscale(radd(radd(pts[a],pts[b]),pts[c]),1//3)
+        for ri in _aabb_candidates!(buf,regidx,qlo,qhi)
+            ri in range || continue
+            reg=regions[ri]
             (side(reg.plane,pts[a])==0 && side(reg.plane,pts[b])==0 && side(reg.plane,pts[c])==0) || continue
-            # count only faces belonging to THIS region — not merely coplanar with its plane.
-            # Two DISCONNECTED coplanar regions (a slot / U / plus / multi-component surface) share
-            # a geometric plane, so a plane-only filter double-counts the sibling region's faces and
-            # spuriously fails the area certificate; the centroid membership test scopes it correctly.
-            cen=rscale(radd(radd(pts[a],pts[b]),pts[c]), 1//3)
-            in_region_closed(reg,pts,cen,budget) || continue
-            got += parea2(pts[a],pts[b],pts[c],reg.plane.drop)
+            in_region_closed(reg,pts,cen,budget) && (got[ri]+=parea2(pts[a],pts[b],pts[c],reg.plane.drop))
         end
-        want==got || return (false,"region $ri exact area mismatch: want $(Float64(want)) got $(Float64(got))")
+    end
+    for f in bf;add!(mid[f[1]],mid[f[2]],mid[f[3]],1:nouter);end
+    if length(regions)>nouter
+        outside=Set(bf)
+        for f in unique(Mesh3D._sorted_tet_faces(m.tets))
+            f in outside || add!(mid[f[1]],mid[f[2]],mid[f[3]],nouter+1:length(regions))
+        end
+    end
+    for (ri,reg) in enumerate(regions)
+        want=sum(parea2(pts[a],pts[b],pts[c],reg.plane.drop) for (a,b,c) in reg.tris;init=zero(RB))
+        want==got[ri] || return (false,"region $ri exact area mismatch: want $(Float64(want)) got $(Float64(got[ri]))")
     end
     return (true,"conforming (exact)")
 end
@@ -1164,6 +1169,120 @@ function recover_boundary_cdt(surface;
 end
 
 """
+    recover_constrained_cdt(surface; points=(), segments=(), facets=(), maxiter=2000,
+                            maxpts=0, ...) -> Mesh
+
+Tetrahedra inside the closed `surface` that also contain the given entities:
+`points` as nodes, `segments` (pairs of points) as chains of edges, and `facets`
+(triples of points) as unions of faces. Every point is a tuple of three `Float64`;
+equal tuples are the same node. The entities may share points and sides with each
+other and with the surface, but may not cross it or each other.
+
+The method and the resource keywords are those of [`recover_boundary_cdt`](@ref): it
+adds points on a constraint until the constraint is present, and certifies the
+result in exact arithmetic. It does not depend on the size or the position of the
+body. An entity outside the surface, or one that crosses another, is an error.
+"""
+function recover_constrained_cdt(surface;points=(),segments=(),facets=(),
+                                 maxiter=2000,maxpts=0,
+                                 max_facets=_DEFAULT_MAX_FACETS,
+                                 max_tets=DEFAULT_MAX_TETS,
+                                 max_work_tets=DEFAULT_MAX_WORK_TETS,
+                                 max_predicate_tests=DEFAULT_MAX_PREDICATE_TESTS,
+                                 max_recovery_tests=_DEFAULT_MAX_RECOVERY_TESTS)
+    caller="recover_constrained_cdt"
+    limits=_recovery_limits(caller;maxiter,maxpts,max_facets,max_tets,max_work_tets,
+                            max_predicate_tests,max_recovery_tests)
+    surface isa Mesh || throw(ArgumentError("$caller: surface must be a Mesh"))
+    ntris(surface)+length(facets)<=limits.facets || throw(ArgumentError(
+        "$caller: $(ntris(surface)+length(facets)) facets exceed max_facets=$(limits.facets)"))
+    entity(list,n,name)=map(collect(list)) do item
+        length(item)==n && all(p->length(p)==3 && all(isfinite,p),item) || throw(ArgumentError(
+            "$caller: each of `$name` must be $n points of three finite coordinates"))
+        ntuple(k->NTuple{3,Float64}(item[k]),n)
+    end
+    return _recover_constrained(surface,first.(entity(((p,) for p in points),1,"points")),
+        entity(segments,2,"segments"),entity(facets,3,"facets"),limits,caller).mesh
+end
+
+# Also returns the edges of every segment and the faces of every facet, as rows of
+# the mesh. The surface vertices keep their rows, then come the new `points`.
+function _recover_constrained(surface::Mesh,points,segments,facets,limits::_RecoveryLimits,
+                              caller::AbstractString)
+    m,pts,_,_,_=_recover(surface,limits,caller;points,segments,facets)
+    row=Dict{RBv,Int}(p=>i for (i,p) in enumerate(pts))
+    id(p)=row[(RB(p[1]),RB(p[2]),RB(p[3]))]
+    index=_point_index(pts)
+    edges=[NTuple{2,Int32}.(_segment_pieces(pts,index,id(a),id(b))) for (a,b) in segments]
+    faces=[NTuple{3,Int32}[] for _ in facets]
+    isempty(facets) && return (mesh=m,segments=edges,facets=faces)
+    corners=[id.(f) for f in facets]
+    planes=[build_regions(pts,[c])[1].plane for c in corners]
+    grid=_region_grid_of(pts,corners);near=Int32[]
+    for f in unique(Mesh3D._sorted_tet_faces(m.tets))
+        for k in _aabb_candidates!(near,grid,_exact_points_box(pts,Int.(f))...)
+            (a,b,c),plane=corners[k],planes[k]
+            all(v->side(plane,pts[v])==0,f) || continue
+            q=proj2(rscale(radd(radd(pts[f[1]],pts[f[2]]),pts[f[3]]),1//3),plane.drop)
+            A,B,C=proj2(pts[a],plane.drop),proj2(pts[b],plane.drop),proj2(pts[c],plane.drop)
+            s=(orient2(A,B,q),orient2(B,C,q),orient2(C,A,q))
+            (all(>(0),s) || all(<(0),s)) && push!(faces[k],f)
+        end
+    end
+    return (mesh=m,segments=edges,facets=faces)
+end
+
+_region_grid_of(pts,tuples)=(b=[_exact_points_box(pts,t) for t in tuples];_aabb_grid(first.(b),last.(b)))
+_point_index(pts)=_region_grid_of(pts,[(i,) for i in eachindex(pts)])
+
+# The pieces of the segment (a,b) between the points exactly on it, in order.
+function _segment_pieces(pts,index,a::Int,b::Int)
+    d=rsub(pts[b],pts[a]);dd=rdot(d,d)
+    chain=[(zero(RB),a),(one(RB),b)]
+    for w in _aabb_candidates!(Int32[],index,_exact_points_box(pts,(a,b))...)
+        (w==a || w==b) && continue
+        q=rsub(pts[w],pts[a]);s=rdot(q,d)//dd
+        0<s<1 && q==rscale(d,s) && push!(chain,(s,Int(w)))
+    end
+    sort!(chain)
+    return [(chain[k][2],chain[k+1][2]) for k in 1:length(chain)-1]
+end
+
+# The constraints in the volume, as rows of `pts`, which gets the new points: the
+# triangles, and the pieces of the segments between the points that lie on them.
+function _inner_constraints!(pts,surface::Mesh,surface_facets,points,segments,facets,
+                             caller::AbstractString)
+    row=Dict{RBv,Int}(p=>i for (i,p) in enumerate(pts))
+    function id(p)
+        q=(RB(p[1]),RB(p[2]),RB(p[3]))
+        return get!(()->(push!(pts,q);length(pts)),row,q)
+    end
+    needed=Set{Int}(id(p) for p in points)
+    triangles=unique(sort(collect(id.(f))) for f in facets)
+    ends=unique(ekey(id(a),id(b)) for (a,b) in segments)
+    for t in triangles;union!(needed,t);end
+    for e in ends;union!(needed,e);end
+    known=Set(Tuple(sort(collect(f))) for f in surface_facets)
+    inner=NTuple{3,Int}[Tuple(t) for t in triangles if !(Tuple(t) in known)]
+    all(t->allunique(t),inner) && all(e->e[1]!=e[2],ends) || throw(ArgumentError(
+        "$caller: a constraint repeats a point"))
+    if !isempty(inner)
+        coords=Float64[pts[i][k] for k in 1:3,i in eachindex(pts)]
+        all_facets=vcat(NTuple{3,Int}[Tuple(f) for f in surface_facets],inner)
+        crossing=Mesh3D._plc_self_intersection3(Mesh(coords;tris=Int32[f[k] for k in 1:3,f in all_facets]))
+        crossing===nothing || throw(ArgumentError(
+            "$caller: the facets $(all_facets[crossing[1]]) and $(all_facets[crossing[2]]) cross"))
+    end
+    # Every side of a facet is a segment too, so that each facet is a union of faces
+    # by itself. A point on a segment is a node, so the segment is a chain there.
+    union!(ends,ekey(t[i],t[j]) for t in inner for (i,j) in ((1,2),(2,3),(1,3)))
+    pieces=NTuple{2,Int}[]
+    index=isempty(ends) ? nothing : _point_index(pts)
+    for (a,b) in ends;append!(pieces,ekey(u...) for u in _segment_pieces(pts,index,a,b));end
+    return inner,pieces,needed
+end
+
+"""
     recover_partition_cdt(surfaces; maxiter=2000, maxpts=0,
                           max_facets=1_000_000, max_tets=10_000_000,
                           max_work_tets=20_000_000,
@@ -1321,23 +1440,28 @@ function recover_partition_cdt(surfaces;
 end
 
 # internal: run the refinement and return (mesh, pts, regions, seg2regs, n0) so sizing can reuse it.
-function _recover(surface::Mesh,limits::_RecoveryLimits,caller::AbstractString)
+function _recover(surface::Mesh,limits::_RecoveryLimits,caller::AbstractString;
+                  points=(),segments=(),facets=())
     Mesh3D._require_surface3(surface,caller)
     nit=limits.iterations
     budget=_RecoveryBudget(limits.recovery_tests,limits.recovery_tests,
                            String(caller))
-    pts, facets = dedup(surface)
+    pts, outer = dedup(surface)
     length(pts)>=4 || throw(ArgumentError("$caller: need ≥ 4 distinct vertices"))
-    isempty(facets) && throw(ArgumentError("$caller: surface has no facets"))
+    isempty(outer) && throw(ArgumentError("$caller: surface has no facets"))
+    inner,pieces,needed=_inner_constraints!(pts,surface,outer,points,segments,facets,caller)
     n0=length(pts)
     limits=_resolve_recovery_limits(limits,n0);nmax=limits.points
     n0<=nmax || throw(ArgumentError(
         "$caller: input already has $n0 points, exceeding maxpts=$nmax; " *
         "increase maxpts or simplify the PLC"))
     pointmap=Dict{RBv,Int}(p=>i for (i,p) in enumerate(pts))
-    regions=build_regions(pts,facets)
+    # Only the first `nouter` regions bound the volume.
+    regions=build_regions(pts,outer);nouter=length(regions)
+    append!(regions,build_regions(pts,inner))
     seg2regs=Dict{NTuple{2,Int},Vector{Int}}()
     for (ri,reg) in enumerate(regions), e in reg.bnd; push!(get!(seg2regs,e,Int[]),ri); end
+    for e in pieces; get!(seg2regs,e,Int[]); end
     raygrid=Mesh3D._raygrid(surface)
     # Conservative static region index for the whole run (region tris and
     # planes never change): the piercing scan and the constraint-face test
@@ -1562,6 +1686,11 @@ function _recover(surface::Mesh,limits::_RecoveryLimits,caller::AbstractString)
             t=etets[ti]
             for i in 1:4,j in i+1:4;push!(keptE,ekey(t[i],t[j]));end
         end
+        keptV=Set{Int}(v for e in keptE for v in e)
+        for p in sort!(collect(needed))
+            p in keptV || throw(ArgumentError(
+                "$caller: the point $(Float64.(pts[p])) of a constraint is not inside the surface"))
+        end
         dropped=NTuple{2,Int}[]
         for e in keys(seg2regs); (e in keptE) || push!(dropped,e); end
         sort!(dropped)
@@ -1572,7 +1701,7 @@ function _recover(surface::Mesh,limits::_RecoveryLimits,caller::AbstractString)
         # 5) converged: assemble + EXACT certification (never return a
         #    silently non-conforming mesh)
         m=_finalize(pts,etets,keep,limits.tets,caller)
-        ok,reason=certify_exact(surface,m,pts,regions,seg2regs,budget,regidx)
+        ok,reason=certify_exact(m,pts,regions,nouter,needed,seg2regs,budget,regidx)
         ok && return (m,pts,regions,seg2regs,n0)
         throw(ErrorException(
             "$caller: convergence gate passed but exact certification failed: $reason"))

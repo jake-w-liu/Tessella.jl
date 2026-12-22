@@ -530,7 +530,7 @@ function optimizemesh!(m)
 end
 
 """
-    BR.region(kernel, facets; seed=1, epsilon=1e-12, facet_overlap=0.1)
+    BR.region(kernel, facets; embedded, segments, seed=1, epsilon=1e-12, facet_overlap=0.1)
 
 Run Gmsh's TetGen/BR pass on one Region: reconstruct the kernel's Delaunay
 tetrahedralization (its eight enclosing-box points included), recover the
@@ -540,16 +540,20 @@ in pool order and the Steiner points in point-pool order, as
 `(cells, steiner, seed)`. A boundary that needs Steiner points or flips to be
 recovered throws `Unsupported`.
 """
-function region(kernel,facets;seed=1,epsilon=1e-12,facet_overlap=0.1)
+function region(kernel,facets;embedded=NTuple{3,Int32}[],segments=NTuple{2,Int32}[],
+                seed=1,epsilon=1e-12,facet_overlap=0.1)
     m=_emptytg(kernel.points,length(kernel.points),seed,epsilon)
     _reconstruct!(m,kernel)
-    _surface!(m,facets,facet_overlap/180.0*Float64(pi))
+    all_facets=isempty(embedded) ? facets : vcat(facets,embedded)
+    _surface!(m,all_facets,facet_overlap/180.0*Float64(pi))
+    for slot in length(facets)+1:length(all_facets);m.subfaces.mark[slot]=EMBEDDEDFACET;end
+    _freesegments!(m,all_facets,segments)
     _recoverboundary!(m)
     _carveholes!(m)
     _suppresssteinerpoints!(m)
     _recoverdelaunay!(m)
     optimizemesh!(m)
-    keep=_regioncomponents(m)
+    keep=_regioncomponents(m,length(facets))
     cells=NTuple{4,Int32}[]
     used=falses(length(m.xyz))
     for slot in 1:m.tmax
@@ -567,7 +571,7 @@ function region(kernel,facets;seed=1,epsilon=1e-12,facet_overlap=0.1)
 end
 
 """
-    BR.region_group(kernel, facets, marks, barrier; seed=1, epsilon=1e-12, facet_overlap=0.1)
+    BR.region_group(kernel, facets, marks, barrier; segments, seed=1, epsilon=1e-12, facet_overlap=0.1)
 
 The TetGen/BR pass of MeshDelaunayVolume on several connected Regions at once:
 `facets` are every bounding and embedded face of the Regions (Gmsh's face
@@ -579,12 +583,14 @@ touches. Returns `(cells, component, faces, steiner, mesh)` with `component[i]`
 the component of `cells[i]` and `faces[c]` the sorted Surface tags of
 component `c`.
 """
-function region_group(kernel,facets,marks::Vector{Int},barrier::Set{Int};seed=1,epsilon=1e-12,facet_overlap=0.1)
+function region_group(kernel,facets,marks::Vector{Int},barrier::Set{Int};segments=NTuple{2,Int32}[],
+                      seed=1,epsilon=1e-12,facet_overlap=0.1)
     length(marks)==length(facets) || throw(ArgumentError("region_group: one mark per facet"))
     m=_emptytg(kernel.points,length(kernel.points),seed,epsilon)
     _reconstruct!(m,kernel)
     _surface!(m,facets,facet_overlap/180.0*Float64(pi))
     for (slot,tag) in enumerate(marks);m.subfaces.mark[slot]=Int32(tag);end
+    _freesegments!(m,facets,segments)
     _recoverboundary!(m)
     _carveholes!(m)
     _suppresssteinerpoints!(m)
@@ -636,8 +642,10 @@ end
 # insertVerticesInRegion then classifies the face-connected components and
 # deletes those whose bounding faces are not the Region's ("void region").
 # For one Region every subface bounds its own component on one side, so a
-# component is the Region's when it touches all subfaces.
-function _regioncomponents(m)
+# component is the Region's when it touches all `bounding` subfaces. Subfaces
+# of embedded faces do not separate components.
+const EMBEDDEDFACET=Int32(-2)
+function _regioncomponents(m,bounding::Int)
     comp=zeros(Int32,m.tmax)
     sides=Int[]
     stack=Int[]
@@ -648,7 +656,8 @@ function _regioncomponents(m)
         while !isempty(stack)
             s=pop!(stack)
             for f in 0:3
-                if m.tsub[4*(s-1)+f+1]!=0
+                x=m.tsub[4*(s-1)+f+1]
+                if x!=0 && m.subfaces.mark[sdec(x).sh]!=EMBEDDEDFACET
                     sides[c]+=1
                     continue
                 end
@@ -662,7 +671,7 @@ function _regioncomponents(m)
     found=false
     for slot in 1:m.tmax
         c=comp[slot]
-        if c!=0 && sides[c]==m.subfaces.items
+        if c!=0 && sides[c]==bounding
             keep[slot]=true;found=true
         end
     end

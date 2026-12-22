@@ -169,6 +169,9 @@ using .HighOrder: P2Mesh, P2SegMesh, P2TriMesh, p2_segmesh, p2_tetmesh,
 # Install Mesh3D's exact-recovery extension only after both modules and their
 # public types are available, avoiding a Mesh3D ↔ RecoverCDT include cycle.
 Mesh3D._recover_boundary_exact(surface::Mesh) = recover_boundary_cdt(surface)
+Mesh3D._recover_constrained_exact(surface::Mesh, points, segments, facets) =
+    RecoverCDT._recover_constrained(surface, points, segments, facets, RecoverCDT._recovery_limits(
+        "recover_constrained_cdt"), "recover_constrained_cdt")
 Mesh3D._recover_partition_exact(surfaces::AbstractVector{Mesh}) = recover_partition_cdt(surfaces)
 
 export mesh_volume, mesh_planar, mesh_sized_extrude, mesh_sized, refine_to_size, stage

@@ -46,6 +46,7 @@ export mesh_covers_segment3, mesh_covers_triangle3
 # the public volume front door use exact conforming-Delaunay recovery as its final
 # robust fallback.
 function _recover_boundary_exact end
+function _recover_constrained_exact end
 function _recover_partition_exact end
 
 const GHOST3 = Int32(0)
