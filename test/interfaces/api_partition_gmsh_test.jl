@@ -52,6 +52,9 @@ end
                 if topology == "1" && name in ("skin", "six", "cube")
                     @test all(t -> kind((3, t)) != "Partition" || closed(3, t), entities(3))
                 end
+                # A Surface knows the Volumes that it bounds.
+                volumes = Dict(v => abs.(bounds(3, v)) for v in entities(3))
+                @test all(s -> sort(A.model.get_adjacencies(2, s)[1]) == sort([v for (v, faces) in volumes if s in faces]), entities(2))
                 G.unpartition()
                 @test A.model.get_number_of_partitions() == 0
                 @test A.model.get_entities() == before[2] && [bounds(e...) for e in before[2]] == before[3]

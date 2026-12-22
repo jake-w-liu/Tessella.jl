@@ -10,6 +10,9 @@ const ORIGIN = [10.0, -5.0, 3.0]
 # One element for each column of nodes.
 single(type, places, n...) = install(MixedMesh(places, [ElementBlock(type, cells(msh_num_nodes(type), n...))]))
 single(type, places) = single(type, places, 1:size(places, 2)...)
+const OUTSIDE = Dict(1 => ([1.1, 0, 0], [-1.1, 0, 0]), 2 => ([-0.1, 0.5, 0], [0.5, -0.1, 0], [0.6, 0.6, 0]), 3 => ([1.1, 0, 0], [-1.1, 0, 0], [0, 1.1, 0], [0, -1.1, 0]),
+    4 => ([-0.1, 0.3, 0.3], [0.3, -0.1, 0.3], [0.3, 0.3, -0.1], [0.4, 0.4, 0.4]), 5 => ([1.1, 0, 0], [-1.1, 0, 0], [0, 1.1, 0], [0, -1.1, 0], [0, 0, 1.1], [0, 0, -1.1]),
+    6 => ([-0.1, 0.5, 0], [0.5, -0.1, 0], [0.6, 0.6, 0], [0.3, 0.3, 1.05], [0.3, 0.3, -1.05]), 7 => ([0.6, 0, 0.5], [-0.6, 0, 0.5], [0, 0.6, 0.5], [0, -0.6, 0.5], [0, 0, -0.05]))
 local_place(p, tag=1) = collect(G.get_local_coordinates_in_element(tag, p...))
 found(p, dim=-1) = G.get_element_by_coordinates(p..., dim, true)
 
@@ -25,6 +28,8 @@ found(p, dim=-1) = G.get_element_by_coordinates(p..., dim, true)
             tolerance = type < 8 ? 2e-14 : 2e-13
             single(type, places)
             @testset "type $type" begin
+                # Beyond each side of the element, but inside its box.
+                type < 8 && @test accepted(ArgumentError, [(found, (MAP * q + ORIGIN,)) for q in OUTSIDE[type]]) == []
                 hit = found(p)
                 @test hit[1:3] == (1, type, 1:n)
                 @test collect(hit[4:6]) ≈ uvw atol=tolerance

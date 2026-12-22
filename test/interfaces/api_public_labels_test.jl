@@ -64,6 +64,9 @@ end
                 @test G.get_nodes() == (new, xyz, uv) && G.get_node.(new) == records && elements() == changed
             end
         end
+        # Before a mesh is made, for an element that uses the nodes of another Surface too.
+        A.clear(); A.option("Mesh.Renumber", 0); foreach(s -> A.model.add_discrete_entity(2, s), 1:2); add_triangle(1, 1:3, 7); G.add_elements_by_type(2, 2, [8], [1, 3, 2])
+        G.renumber_nodes(1:3, 11:13); @test [G.get_elements(2, s)[3] for s in 1:2] == [[[11, 12, 13]], [[11, 13, 12]]] && sort(nodes()) == 11:13
         # Elements are found in the order of the search, not of the tags.
         for order in 1:2
             labelled(order); ids = elements(); found() = G.get_elements_by_coordinates(0.5, 0.5, 0, 2, true)

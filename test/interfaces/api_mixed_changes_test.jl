@@ -1,7 +1,7 @@
 module APIMixedChangesTest
 # Orders, refinement and edits of meshes with quadrangles, hexahedra, prisms and
 # pyramids. Counts are Gmsh 4.15.2's.
-using Test, Tessella
+using Test, Tessella, LinearAlgebra
 using Tessella.Elements: MixedMesh, ElementBlock, lagrange_nodes, msh_dimension, msh_num_nodes, msh_family, msh_type
 include("api_mesh_common.jl")
 
@@ -24,6 +24,10 @@ sound() = Tessella.validate(G.get()).ok && consistent()
 const FAMILIES = ((1, 3, Dict(1 => 2), 0), (2, 6, Dict(2 => 4), 0), (3, 9, Dict(3 => 4), 0), (4, 10, Dict(4 => 8), 1/6),
                   (5, 27, Dict(5 => 8), 8), (6, 18, Dict(6 => 8), 1), (7, 14, Dict(4 => 8, 7 => 4), 4/3), (15, 1, Dict(15 => 1), 0))
 
+# The corners after reverse(), for the orders 1, 2 and 3.
+const REVERSED = Dict(1 => ([2, 1], [2, 1], [2, 1]), 2 => ([1, 3, 2], [1, 3, 2], [1, 3, 2]), 3 => ([1, 4, 3, 2], [1, 4, 3, 2], [1, 4, 3, 2]), 4 => ([2, 1, 3, 4], [2, 1, 3, 4], [1, 3, 2, 4]),
+    5 => ([3, 2, 1, 4, 7, 6, 5, 8], [3, 2, 1, 4, 7, 6, 5, 8], [1, 4, 3, 2, 5, 8, 7, 6]), 6 => ([2, 1, 3, 5, 4, 6], [2, 1, 3, 5, 4, 6], [1, 3, 2, 4, 6, 5]), 7 => ([3, 2, 1, 4, 5], [1, 4, 3, 2, 5], [1, 4, 3, 2, 5]))
+
 @testset "one element of every family is raised, lowered, turned and refined" begin
     session() do
         map = [2 0.25 0.5; 0.5 3 0.25; 0.25 0.5 4]
@@ -42,6 +46,15 @@ const FAMILIES = ((1, 3, Dict(1 => 2), 0), (2, 6, Dict(2 => 4), 0), (3, 9, Dict(
                 end
                 G.set_order(1)
                 @test types() == Dict(type => 1) && corners(only(elements())) == linear && length(nodes()) == m && sound()
+
+                # Turned in every order: the corners of Gmsh, the other nodes at their places between them.
+                for order in 1:(type == 15 ? 0 : 3)
+                    discrete(map * reference .+ [10, -5, 3], (type, 1:m)); order > 1 && G.set_order(order)
+                    kept = G.get_element(only(elements()))[2]; G.reverse(); full, turned = G.get_element(only(elements()))
+                    @test turned[1:m] == kept[REVERSED[type][order]]
+                    shape = [lagrange_nodes(Int(full)); ones(1, length(turned))]; at = corners(only(elements()))
+                    @test at * pinv(shape) * shape ≈ at atol = 1e-11
+                end
 
                 # The limits count nodes and elements after the refinement.
                 discrete(reference, (type, 1:m)); total = sum(values(counts))
@@ -102,6 +115,9 @@ end
         refine(keywords) = G.refine(; keywords...)
         @test accepted(ArgumentError, [(refine, (k,)) for k in ((; max_nodes=true), (; max_nodes=1.5), (; max_cells=-1), (; max_cells=big(typemax(Int32)) + 1))];
                        kept=() -> (state(), G.get_all_edges())) == []
+        # A corner of a prism drawn past its opposite side folds some of the new cells.
+        folded = lagrange_nodes(6); folded[:, 5] = [2, 2, 1]; discrete(folded, (6, 1:6))
+        @test accepted("folded or degenerate", [(G.refine, ())]) == []
         discrete(zeros(3, 2), (1, 1:2))
         @test accepted(r"coordinate resolution", [(G.refine, ())]) == []
     end
@@ -227,6 +243,8 @@ end
         @test accepted(ArgumentError, [(refine_to, (45, 95))]) == []
         refine_to(45, 96)
         @test types() == Dict(5 => 16, 3 => 40, 1 => 32, 15 => 8) && length(nodes()) == 45 && sum(volumes()) ≈ 1 && sound()
+        # Only the elements of the given entity go.
+        others = setdiff(elements(), G.get_elements(2, 1)[2][1]); G.remove_elements(2, 1); @test sort(elements()) == sort(others) && types(2) == Dict(3 => 36)
     end
 end
 
