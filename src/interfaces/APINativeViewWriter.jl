@@ -316,15 +316,14 @@ function _native_view_writer_ascii_mesh(io,mesh,version,names)
             println(io)
         end
     else
-        runs=Elements._mixed_metadata_element_runs(mesh,data)
+        groups=Elements._mixed_metadata_element_groups(mesh,data)
         tags=UInt64[uid for block in data.external_element_tags for uid in block]
-        println(io,length(runs),' ',length(tags),' ',minimum(tags;init=typemax(UInt64)),' ',maximum(tags;init=UInt64(0)))
-        for run in runs
-            block=mesh.blocks[run.block]
-            owner=data.block_entities[run.block][first(run.cells)]
-            println(io,Elements.msh_dimension(block.msh),' ',owner,' ',block.msh,' ',length(run.cells))
-            for column in run.cells
-                print(io,data.external_element_tags[run.block][column],' ')
+        println(io,length(groups),' ',length(tags),' ',minimum(tags;init=typemax(UInt64)),' ',maximum(tags;init=UInt64(0)))
+        for group in groups
+            println(io,group.dim,' ',group.entity,' ',group.msh,' ',Elements._group_ncells(group))
+            for (bi,cells) in group.parts,column in cells
+                block=mesh.blocks[bi]
+                print(io,data.external_element_tags[bi][column],' ')
                 for node in block.nodes[:,column];print(io,data.external_node_tags[node],' ');end
                 println(io)
             end
