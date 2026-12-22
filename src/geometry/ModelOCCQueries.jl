@@ -230,11 +230,47 @@ function _model_occ_entities_in_bounding_box(
     return out
 end
 
-# `getCurveLoops` — `TopExp_Explorer(face, TopAbs_WIRE)` then
-# `BRepTools_WireExplorer` for traversal-ordered edges. Our face children
-# are bound wires and `uses` already stores the explorer order; every wire
-# and edge in the kernel is bound, so the on-demand `_bind` upstream
-# performs for unbound members never triggers.
+# Twice the vector area of a closed boundary from its curves' chords
+# (Σ start×end over oriented curves, about `origin`): its winding, whatever
+# order the curves are stored in.
+function _model_occ_chord_area(kernel,uses,origin)
+    ax=ay=az=0.0
+    for (e,r) in uses
+        a,b=kernel.shapes[e].children
+        p=kernel.shapes[r ? b : a].geometry.point
+        q=kernel.shapes[r ? a : b].geometry.point
+        px=p[1]-origin[1]; py=p[2]-origin[2]; pz=p[3]-origin[3]
+        qx=q[1]-origin[1]; qy=q[2]-origin[2]; qz=q[3]-origin[3]
+        ax+=py*qz-pz*qy; ay+=pz*qx-px*qz; az+=px*qy-py*qx
+    end
+    return (ax,ay,az)
+end
+
+# A hole wire's curves as its face holds them, in stored order. The outer
+# wire is held FORWARD with its traversal (`uses`). BRepBuilderAPI_MakeFace
+# (addPlaneSurface: `holes_reversed`) holds each hole REVERSED, its curves
+# flipped; a hole ShapeFix_Face rebuilt (`hole_forward`) is held FORWARD,
+# its curves in hole direction from its first stored curve: `uses`
+# reversed and flipped. Elsewhere the producer stores a plane face's hole
+# either way: in hole direction its chords wind against the outer wire's,
+# otherwise it is held reversed. Other faces keep their stored curves.
+function _model_occ_held_hole(kernel,face,uses,outer_area,origin)
+    get(face.geometry,:holes_reversed,false) &&
+        return [(e,!r) for (e,r) in uses]
+    if outer_area!==nothing
+        w=_model_occ_chord_area(kernel,uses,origin)
+        _dot3(w,outer_area)>0.0 && return [(e,!r) for (e,r) in uses]
+    end
+    return collect(uses)
+end
+
+# `getCurveLoops` — `TopExp_Explorer(face, TopAbs_WIRE)`, then
+# `BRepTools_WireExplorer` over each wire as the face holds it: from its
+# first stored curve, curve after curve end to start. For a hole held
+# reversed that walks the stored traversal backwards: hole [5,6,7,8] lists
+# [5,8,7,6] (Gmsh 4.15.2). Every wire and edge in the kernel is bound, so
+# the on-demand `_bind` upstream performs for unbound members never
+# triggers.
 function _model_occ_get_curve_loops(m::GeoModel,surface_tag)
     caller="OCC.get_curve_loops"
     tag=_model_occ_requested_tag(surface_tag,caller)
@@ -242,17 +278,43 @@ function _model_occ_get_curve_loops(m::GeoModel,surface_tag)
     id=get(kernel.bindings,(2,tag),nothing)
     id===nothing && throw(ArgumentError(
         "$caller: Unknown OpenCASCADE surface with tag $tag"))
+    face=kernel.shapes[id]
     loop_tags=Int[]; curve_tags=Vector{Int}[]
-    for wire_id in kernel.shapes[id].children
+    plane=get(face.geometry,:kind,nothing)===:plane
+    outer_area=nothing; origin=(0.0,0.0,0.0)
+    for (k,wire_id) in enumerate(face.children)
         haskey(kernel.shape_tags,wire_id) || throw(ErrorException(
             "$caller: unbound wire inside Surface[$tag]"))
         push!(loop_tags,kernel.shape_tags[wire_id][2])
+        rec=kernel.shapes[wire_id].geometry
+        uses=rec.uses
+        held=if k==1
+            if plane && !isempty(uses)
+                e,r=first(uses)
+                origin=kernel.shapes[kernel.shapes[e].children[r ? 2 : 1]].geometry.point
+                outer_area=_model_occ_chord_area(kernel,uses,origin)
+            end
+            uses
+        elseif get(rec,:hole_forward,false)
+            [(e,!r) for (e,r) in Iterators.reverse(uses)]
+        else
+            _model_occ_held_hole(kernel,face,uses,
+                                 plane ? outer_area : nothing,origin)
+        end
+        order=if k==1 || length(held)<=2
+            eachindex(held)
+        else
+            stored=[(edge=e,rev=r,a=kernel.shapes[e].children[1],
+                     b=kernel.shapes[e].children[2]) for (e,r) in held]
+            _model_occ_wire_traversal(stored)
+        end
         push!(curve_tags,[
             begin
+                edge_id=held[i][1]
                 haskey(kernel.shape_tags,edge_id) || throw(ErrorException(
                     "$caller: unbound curve inside Surface[$tag]"))
                 kernel.shape_tags[edge_id][2]
-            end for (edge_id,_) in kernel.shapes[wire_id].geometry.uses])
+            end for i in order])
     end
     return loop_tags,curve_tags
 end

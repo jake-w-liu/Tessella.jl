@@ -1079,3 +1079,77 @@ end
         end
     end
 end
+
+@testset "A profile end within Precision::Confusion of the axis is on it" begin
+    # OpenCASCADE takes a vertex within Precision::Confusion of the axis for
+    # one on it: no rim, a degenerate edge, and the rotated copy of a partial
+    # turn ends at the same vertex. The rotated copy was the exact rotation
+    # of the edge, which missed that vertex by up to 2e-7, so synchronize
+    # then refused the model ("geometry is inconsistent with its endpoints").
+    # Gmsh 4.15.2 lists, types, point counts and areas for the line
+    # (rho,0,1)->(1,0,0); curved edges ending so close, off the axis, refuse a
+    # partial turn (their rotated copy cannot end at the vertex exactly).
+    gmsh_line=Dict(0.0=>(0.7404804896930611,4.442882938158366),
+                   1e-9=>(0.7404804900633015,4.442882940379808),
+                   5e-8=>(0.7404805082050725,4.442883049230435),
+                   1e-7=>(0.7404805267170826,4.442883160302498),
+                   2e-7=>(0.7404805637410987,4.4428833824465945))
+    for (r,(partial,full)) in gmsh_line, (angle,area) in ((π/3,partial),(2π,full))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            o=A.model.occ
+            l=o.add_line(o.add_point(r,0,1),o.add_point(1,0,0))
+            out=o.revolve([(1,l)],0,0,0,0,0,1,angle)
+            o.synchronize()
+            @test out==(angle<2π ? [(1,4),(2,1),(1,2),(1,3)] : [(1,1),(2,1),(1,2),(1,3)])
+            degenerate=r<=1e-7 ? "Unknown" : "Circle"
+            @test [A.model.get_type(1,t) for (_,t) in A.model.get_entities(1)]==
+                (angle<2π ? ["Line",degenerate,"Circle","Line"] : ["Line",degenerate,"Circle"])
+            @test length(A.model.get_entities(0))==(angle<2π ? (r<=1e-7 ? 3 : 4) : 2)
+            @test o.get_mass(2,out[2][2])≈area rtol=1e-12
+        finally
+            A.finalize()
+        end
+    end
+    # Curved profiles. Gmsh 4.15.2 revolves them all (areas below; it types
+    # the near-axis arcs Sphere, hence rtol 1e-6). A spline ends at the shared
+    # vertex; an arc's exactly rotated copy misses it by 2·rho·sin(a/2), so a
+    # partial turn of an arc ending 0 < rho <= 1e-7 off the axis is refused
+    # with the model unchanged (the revolve went through and synchronize then
+    # refused the model: "geometry is inconsistent with its endpoints").
+    gmsh_curved=Dict((:arc,2π)=>Dict(0.0=>6.283185307179588,1e-9=>6.283185307179588,
+                         5e-8=>6.2831853071795845,1e-7=>6.283185307179588,
+                         2e-7=>6.2831872811004645),
+                     (:spline,2π)=>Dict(0.0=>5.625367963714117,1e-9=>5.625367963803539,
+                         5e-8=>5.625367968185224,1e-7=>5.625367972656315,
+                         2e-7=>5.625367981598454),
+                     (:arc,π/3)=>Dict(0.0=>1.0471975511965976,2e-7=>1.0471978801834108),
+                     (:spline,π/3)=>Dict(0.0=>0.9375613272856858,
+                         5e-8=>0.9375613280308708,1e-7=>0.9375613287760524,
+                         2e-7=>0.9375613302664089))
+    for r in (0.0,1e-9,5e-8,1e-7,2e-7), curved in (:arc,:spline), angle in (π/3,2π)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            o=A.model.occ
+            e=curved===:arc ?
+                o.add_circle_arc(o.add_point(1+r,0,0),o.add_point(r,0,0),o.add_point(r,0,1)) :
+                o.add_spline([o.add_point(1,0,0),o.add_point(0.6,0,0.7),o.add_point(r,0,1)])
+            if curved===:arc && angle<2π && 0<r<=1e-7
+                before=_occ_counts()
+                @test occursin("within Precision::Confusion of the revolution axis",
+                    _errtext(()->o.revolve([(1,e)],0,0,0,0,0,1,angle)))
+                @test _occ_counts()==before
+                o.synchronize()
+            else
+                out=o.revolve([(1,e)],0,0,0,0,0,1,angle)
+                o.synchronize()
+                expected=get(gmsh_curved[(curved,angle)],r,nothing)
+                expected===nothing || @test o.get_mass(2,out[2][2])≈expected rtol=1e-6
+            end
+        finally
+            A.finalize()
+        end
+    end
+end

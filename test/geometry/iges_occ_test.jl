@@ -412,6 +412,38 @@ end
     @test Tuple(count(e->e[1]==d,model_entities(m)) for d in 0:2)==(2,4,1)
 end
 
+@testset "IGES 120/122 faces turn their normals as OpenCASCADE does" begin
+    # OpenCASCADE orients a 120 face by dS/dt x dS/dtheta (t along the
+    # generatrix, theta about the axis) and a 122 face by the directrix
+    # tangent x the generatrix. The tensor revolve turned the other way
+    # and the analytic records always outward. Gmsh 4.15.2 normals:
+    A=Tessella.API
+    for (name,face,point,normal) in (
+            ("iges_gmsh_sphere.igs",1,[1.,0.,0.],[1.,0.,0.]),
+            ("iges_gmsh_hemisphere.igs",1,[sqrt(.5),0.,sqrt(.5)],
+             [sqrt(.5),0.,sqrt(.5)]),
+            # the wall of the box's hole faces the hole's axis
+            ("iges_gmsh_box_hole.igs",7,[1.4,1.,.5],[-1.,0.,0.]),
+            ("iges_gmsh_cone.igs",1,[.625,0.,1.5],[4.,0.,1.]/sqrt(17)),
+            ("iges_gmsh_torus.igs",1,[2.5,0.,0.],[1.,0.,0.]),
+            ("iges_revolution_transform.igs",1,[10.,1.5,.5],
+             [0.,-sqrt(.5),sqrt(.5)]),
+            ("iges_tabulated_arc.igs",1,[1+sqrt(.5),1+sqrt(.5),1.5],
+             [sqrt(.5),sqrt(.5),0.]))
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.model.occ.import_shapes(joinpath(FIXTURES,name))
+            A.model.occ.synchronize()
+            uv=A.model.get_parametrization(2,face,point)
+            @test A.model.get_value(2,face,uv)≈point atol=1e-9
+            @test A.model.get_normal(face,uv)≈normal atol=1e-9
+        finally
+            A.finalize()
+        end
+    end
+end
+
 @testset "IGES unsupported-entity blockers" begin
     mktempdir() do dir
         # 104 conic arc — no supported geometry root at all.

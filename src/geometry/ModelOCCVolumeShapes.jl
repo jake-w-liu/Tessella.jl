@@ -34,7 +34,7 @@
 # strict 3-vector contract as `add_torus`.
 
 function _model_occ_add_surface_loop!(m::GeoModel,face_tags;tag=-1,
-                                      sewing=false)
+                                      sewing=false,autofix=true)
     caller="OCC.add_surface_loop"
     kernel=m.occ_kernel
     sewing isa Bool || throw(ArgumentError("$caller: sewing must be Bool"))
@@ -53,11 +53,175 @@ function _model_occ_add_surface_loop!(m::GeoModel,face_tags;tag=-1,
     sewing && !isempty(face_ids) &&
         return _model_occ_sew_surface_loop!(m,face_ids,allocated,caller)
     id=only(_model_occ_reserve_shapes(kernel,1,caller))
-    uses=Tuple{UInt64,Bool}[(fid,false) for fid in face_ids]
+    uses=autofix ? _model_occ_fix_shell_orientation(kernel,face_ids) :
+        Tuple{UInt64,Bool}[(fid,false) for fid in face_ids]
     _model_occ_bind_shape!(kernel,-2,allocated,id,
-        _ModelOCCShape(-2,(uses=uses,),face_ids))
+        _ModelOCCShape(-2,(uses=uses,),UInt64[f for (f,_) in uses]))
     kernel.next_shape=id+UInt64(1)
     return allocated
+end
+
+# ── ShapeFix_Shell / ShapeFix_Solid (`Geometry.OCCAutoFix`) ─────────────────
+#
+# Gmsh 4.15.2 runs ShapeFix_Shell on every surface loop it builds and
+# ShapeFix_Solid on every volume while `Geometry.OCCAutoFix` is set (the
+# default), so a shell assembled from faces whose natural normals point
+# every way still bounds its solid. Without it the faces stayed FORWARD: a
+# box rebuilt from its six faces measured -2 for 6, a box with a spherical
+# cavity 4.19 for 59.81 (inertia -18064) and failed to mesh, and a cylinder
+# had the inertia (2.094, 2.094, 2.513) for (3.665, 3.665, π).
+
+# Signed uv area of a wire's stored traversal (shoelace over its sampled
+# pcurves, each continued across the chart's periods from the previous
+# end), or `nothing` for a wire without pcurves or one that closes only
+# through the chart's identification (a band's rim, which bounds no area).
+function _model_occ_wire_uv_area(kernel,rec,uses)
+    pcurves=get(rec,:pcurves,nothing)
+    (pcurves===nothing || isempty(uses)) && return nothing
+    up=_brep_uperiod(rec); vp=_brep_vperiod(rec)
+    area=0.0; origin=(0.0,0.0); last=nothing; previous=nothing
+    for (eid,rev) in uses
+        tag=get(kernel.shape_tags,eid,nothing)
+        tag===nothing && return nothing
+        entry=get(pcurves,tag[2],nothing)
+        entry===nothing && return nothing
+        pc=(rev && entry.rev!==nothing) ? entry.rev : entry.fwd
+        pc===nothing && return nothing
+        eg=kernel.shapes[eid].geometry.geometry
+        t0,t1=rev ? (eg.t1,eg.t0) : (eg.t0,eg.t1)
+        a=_occ_pcurve_d0(pc,t0)
+        su=(previous===nothing || up==0.0) ? 0.0 : up*round((previous[1]-a[1])/up)
+        sv=(previous===nothing || vp==0.0) ? 0.0 : vp*round((previous[2]-a[2])/vp)
+        for k in 0:16
+            p=_occ_pcurve_d0(pc,t0+(t1-t0)*k/16)
+            q=(p[1]+su,p[2]+sv)
+            if last===nothing
+                origin=q; last=(0.0,0.0)
+                continue
+            end
+            q=(q[1]-origin[1],q[2]-origin[2])
+            area+=(last[1]*q[2]-last[2]*q[1])/2
+            last=q
+        end
+        b=_occ_pcurve_d0(pc,t1)
+        previous=(b[1]+su,b[2]+sv)
+    end
+    gap=max(abs(previous[1]-origin[1]),abs(previous[2]-origin[2]))
+    gap<=1e-7*max(1.0,abs(origin[1]),abs(origin[2])) || return nothing
+    return area
+end
+
+# Whether hole wire `wid` of face `fid` is stored wound like the face's
+# outer wire (`true`: the hole runs the other way round on the face) or
+# already in hole direction (`false`), by their uv windings; producers store
+# holes either way (add_plane_surface as given, the Booleans in hole
+# direction). Without a decidable winding, wound like the outer wire.
+function _model_occ_hole_stored_outer_like(kernel,fid,wid)
+    shape=kernel.shapes[fid]; rec=shape.geometry.geometry
+    outer=_model_occ_wire_uv_area(kernel,rec,kernel.shapes[first(shape.children)].geometry.uses)
+    area=_model_occ_wire_uv_area(kernel,rec,kernel.shapes[wid].geometry.uses)
+    (outer===nothing || area===nothing) && return true
+    return (area>=0.0)==(outer>=0.0)
+end
+
+# The edges a face's boundary runs, each with its sense (`true`: against
+# the edge) in the face's natural orientation: the outer wire as stored, a
+# hole the other way round when it is stored wound like the outer wire
+# (OpenCASCADE holds every hole clockwise about the face normal; producers
+# store holes either way, so their uv winding against the outer wire
+# decides, and a wire without pcurves counts as stored like the outer one).
+# Seam edges (twice in the face) and degenerate edges bound no neighbour.
+function _model_occ_face_edge_senses(kernel,fid)
+    shape=kernel.shapes[fid]; rec=shape.geometry.geometry
+    senses=Pair{UInt64,Bool}[]; count=Dict{UInt64,Int}()
+    outer=nothing
+    for (k,wid) in enumerate(shape.children)
+        uses=kernel.shapes[wid].geometry.uses
+        flip=false
+        if k==1
+            outer=_model_occ_wire_uv_area(kernel,rec,uses)
+        else
+            area=_model_occ_wire_uv_area(kernel,rec,uses)
+            flip=(outer===nothing || area===nothing) ? true :
+                (area>=0.0)==(outer>=0.0)
+        end
+        for (eid,rev) in uses
+            get(kernel.shapes[eid].geometry,:kind,nothing)===:degenerate && continue
+            count[eid]=get(count,eid,0)+1
+            push!(senses,eid=>xor(rev,flip))
+        end
+    end
+    return Pair{UInt64,Bool}[e=>s for (e,s) in senses if count[e]==1]
+end
+
+# A binary min-heap of face indices in a vector.
+function _occ_heap_push!(h::Vector{Int},x::Int)
+    push!(h,x); i=length(h)
+    while i>1
+        p=i>>1
+        h[p]<=h[i] && break
+        h[p],h[i]=h[i],h[p]; i=p
+    end
+    return h
+end
+function _occ_heap_pop!(h::Vector{Int})
+    top=h[1]; last=pop!(h)
+    isempty(h) && return top
+    h[1]=last; i=1; n=length(h)
+    while true
+        l=2i; r=l+1; k=i
+        l<=n && h[l]<h[k] && (k=l)
+        r<=n && h[r]<h[k] && (k=r)
+        k==i && break
+        h[k],h[i]=h[i],h[k]; i=k
+    end
+    return top
+end
+
+# `ShapeFix_Shell::FixFaceOrientation`: the faces in the order they join
+# the shell — always the first listed face sharing an edge with those
+# already placed (a disconnected face starts a new run) — each used so that
+# every edge it shares with a placed face runs the other way there; the
+# first face keeps its orientation. Gmsh 4.15.2 lists a box's faces
+# [1..6] as 1, 3, 2, 4, 5, 6 and its [6..1] as 6, 4, 5, 3, 2, 1.
+function _model_occ_fix_shell_orientation(kernel,face_ids)
+    n=length(face_ids)
+    senses=[_model_occ_face_edge_senses(kernel,f) for f in face_ids]
+    edge_faces=Dict{UInt64,Vector{Int}}()
+    for i in 1:n, (e,_) in senses[i]
+        push!(get!(()->Int[],edge_faces,e),i)
+    end
+    placed=falses(n); owner=Dict{UInt64,Bool}()   # edge => sense in the shell
+    candidates=Int[]                                # min-heap of face indices
+    uses=Tuple{UInt64,Bool}[]
+    next_start=1
+    while length(uses)<n
+        i=0
+        while !isempty(candidates)
+            j=_occ_heap_pop!(candidates)
+            placed[j] || (i=j; break)
+        end
+        if i==0
+            while placed[next_start]; next_start+=1; end
+            i=next_start
+        end
+        flag=false
+        for (e,s) in senses[i]
+            hit=get(owner,e,nothing)
+            hit===nothing && continue
+            flag=s==hit
+            break
+        end
+        placed[i]=true
+        push!(uses,(face_ids[i],flag))
+        for (e,s) in senses[i]
+            haskey(owner,e) || (owner[e]=xor(s,flag))
+            for j in edge_faces[e]
+                placed[j] || _occ_heap_push!(candidates,j)
+            end
+        end
+    end
+    return uses
 end
 
 # Point on a stored edge record — used to probe the traversal direction of
@@ -481,7 +645,7 @@ function _model_occ_restore_shells!(kernel,shells,caller)
     return nothing
 end
 
-function _model_occ_add_volume!(m::GeoModel,shell_tags;tag=-1)
+function _model_occ_add_volume!(m::GeoModel,shell_tags;tag=-1,autofix=true)
     caller="OCC.add_volume"
     kernel=m.occ_kernel
     allocated=_model_occ_next_tag(kernel,3,
@@ -498,10 +662,44 @@ function _model_occ_add_volume!(m::GeoModel,shell_tags;tag=-1)
     end
     id=only(_model_occ_reserve_shapes(kernel,1,caller))
     _model_occ_restore_shells!(kernel,shell_ids,caller)
+    if autofix
+        for sid in _model_occ_fix_solid_orientation!(kernel,shell_ids)
+            # a surface loop published before keeps its GModel loop's tag
+            # with the turned signs
+            loop=get(kernel.shell_loops,sid,nothing)
+            (loop===nothing || !haskey(m.surface_loops,loop)) && continue
+            m.surface_loops[loop]=Int[(r ? -1 : 1)*_model_occ_shape_tag(kernel,f,caller)
+                                      for (f,r) in kernel.shapes[sid].geometry.uses]
+        end
+    end
     _model_occ_bind_shape!(kernel,3,allocated,id,
         _ModelOCCShape(3,(kind=:solid,),shell_ids))
     kernel.next_shape=id+UInt64(1)
     return allocated
+end
+
+# `ShapeFix_Solid` ("make sure the volume is finite"): the first shell
+# bounds the solid from outside, the others are cavities — a shell whose
+# signed volume says otherwise is used the other way round. A shell the
+# measures cannot integrate keeps its orientation. Returns the turned shells.
+function _model_occ_fix_solid_orientation!(kernel,shell_ids)
+    turned=UInt64[]
+    for (k,sid) in enumerate(shell_ids)
+        shell=kernel.shapes[sid]
+        V=try
+            first(_model_occ_shell_uses_measure(kernel,shell.geometry.uses;
+                                                want_centroid=false))
+        catch err
+            err isa Union{ArgumentError,ErrorException} || rethrow()
+            continue
+        end
+        (k==1 ? V<-_OCC_EPS_DIM : V>_OCC_EPS_DIM) || continue
+        kernel.shapes[sid]=_ModelOCCShape(-2,merge(shell.geometry,
+            (uses=Tuple{UInt64,Bool}[(f,!r) for (f,r) in shell.geometry.uses],)),
+            shell.children)
+        push!(turned,sid)
+    end
+    return turned
 end
 
 function _model_occ_add_box!(m::GeoModel,x,y,z,dx,dy,dz;tag=-1)

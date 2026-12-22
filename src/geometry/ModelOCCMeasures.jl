@@ -79,6 +79,15 @@ function _model_occ_span_cuts(knots,t0,t1)
                                   for i in 1:length(cuts)-1]
 end
 
+# A NURBS-converted cone, cylinder, sphere or torus face keeps its analytic
+# record, its wire and the maps between the patch's chart and the analytic
+# one (the conversion is exact): it measures as that analytic face, its
+# pcurves mapped back to the analytic chart. Its patch spans the converted
+# face's whole chart window, so integrating the patch put a converted
+# box-cut cylinder piece at 8.8986 for 2.3470.
+_occ_measure_record(rec)=haskey(rec,:analytic_chart) && haskey(rec,:pcurves) ?
+    _model_occ_analytic_surface_record(rec) : rec
+
 # ---- curves ----------------------------------------------------------
 
 include("ModelOCCCurveMeasures.jl")
@@ -251,7 +260,11 @@ end
 const _OCC_PLANE_MOMENT_KEYS=((0,0),(1,0),(0,1),(2,0),(1,1),(0,2),
     (3,0),(2,1),(1,2),(0,3))
 
-function _model_occ_plane_wire_moments(kernel,rec,uses)
+# The moments are taken about `ref` in uv: about the plane record's own
+# origin they grow like the face's distance from it to the fourth power and
+# the centring cancelled them (a unit disk cut from a 2e5 square whose
+# record sits at its centre had the inertia (1.21, -0.14, 1.07)).
+function _model_occ_plane_wire_moments(kernel,rec,uses;ref=(0.0,0.0))
     m=Dict{Tuple{Int,Int},Float64}(key=>0.0 for key in _OCC_PLANE_MOMENT_KEYS)
     for (eid,rev) in uses
         etag=kernel.shape_tags[eid][2]
@@ -279,6 +292,7 @@ function _model_occ_plane_wire_moments(kernel,rec,uses)
             for i in 1:4,s in (-1,1)
                 t=mid+s*h*_OCC_GL_T[i];w=_OCC_GL_W[i]*h
                 (u,v),(du,dv)=_occ_pcurve_d1(pc,t)
+                u-=ref[1]; v-=ref[2]
                 m[(0,0)]+=w*u*dv
                 m[(1,0)]+=w*(u*u/2)*dv
                 m[(0,1)]+=w*(-v*v/2)*du
@@ -295,11 +309,11 @@ function _model_occ_plane_wire_moments(kernel,rec,uses)
     return m
 end
 
-function _model_occ_plane_boundary_moments(kernel,rec,wires)
+function _model_occ_plane_boundary_moments(kernel,rec,wires;ref=(0.0,0.0))
     A=0.0
     total=Dict{Tuple{Int,Int},Float64}(key=>0.0 for key in _OCC_PLANE_MOMENT_KEYS)
     for (index,uses) in enumerate(wires)
-        raw=_model_occ_plane_wire_moments(kernel,rec,uses)
+        raw=_model_occ_plane_wire_moments(kernel,rec,uses;ref)
         area=raw[(0,0)]
         abs(area)<=_OCC_EPS_DIM && continue
         sgn=area>=0 ? 1.0 : -1.0
@@ -407,7 +421,8 @@ function _model_occ_plane_stats(kernel,id;want_tensor=false,
     curved=_model_occ_plane_curved(kernel,shape,rec)
     if curved
         wires=[wire.uses for wire in raw_per_wire]
-        _,raw=_model_occ_plane_boundary_moments(kernel,rec,wires)
+        # about the shoelace centroid (taken about a point of each wire)
+        _,raw=_model_occ_plane_boundary_moments(kernel,rec,wires;ref=(cu,cv))
         raw[(0,0)]>_OCC_EPS_DIM || throw(ErrorException(
             "OCC.get_mass: plane face has zero area"))
         cu_b=raw[(1,0)]/raw[(0,0)];cv_b=raw[(0,1)]/raw[(0,0)]
@@ -415,7 +430,7 @@ function _model_occ_plane_stats(kernel,id;want_tensor=false,
             mc=_model_occ_centered_plane_moments(raw,cu_b,cv_b)
             T=_model_occ_plane_tensor((0.0,0.0,0.0),rec.X,rec.Y,mc)
         else
-            T=_model_occ_plane_tensor(_model_occ_plane_eval(rec,cu_b,cv_b),
+            T=_model_occ_plane_tensor(_model_occ_plane_eval(rec,cu,cv),
                 rec.X,rec.Y,raw)
         end
         return A*J,c3,T.*J
@@ -475,48 +490,63 @@ end
 function _model_occ_pcurve_measure_panels(pc,t0,t1)
     panels=max(1,ceil(Int,abs(t1-t0)/(π/2)))
     cuts=Float64[t0+(t1-t0)*i/panels for i in 0:panels]
-    inner,neg=_brep_pc_unneg(pc)
-    if hasproperty(inner,:spl2d)
-        lo,hi=minmax(t0,t1)
-        for knot in inner.spl2d[1]
-            t=neg ? -knot : knot
-            lo<t<hi && push!(cuts,t)
-        end
-        # the GL8 rule is exact to degree 15; the second-moment integrands
-        # of a degree-p trace reach degree 3p-1 (a loft's degree-13 section)
-        sub=cld(3*Int(inner.spl2d[2]),15)
-        if sub>1
-            sort!(unique!(cuts))
-            fine=Float64[]
-            for k in 1:length(cuts)-1
-                a,b=cuts[k],cuts[k+1]
-                for j in 1:sub-1
-                    push!(fine,a+(b-a)*j/sub)
-                end
-            end
-            append!(cuts,fine)
-        end
-    elseif hasproperty(inner,:brep_conversion2d)
-        # the trace of an edge converted to a rational curve runs through
-        # that curve's span-wise reparametrization, smooth only between its
-        # breakpoints: a NURBS-converted disk measured one panel across
-        # them was 2e-4 off
-        input=inner.brep_conversion2d[2]
-        if input isa _ModelOCCConicReparam
-            lo,hi=minmax(t0,t1)
-            for knot in input.knots
-                t=neg ? -knot : knot
-                lo<t<hi && push!(cuts,t)
+    lo,hi=minmax(t0,t1)
+    sub=_model_occ_pcurve_breaks!(cuts,pc,lo,hi,identity)
+    # the GL8 rule is exact to degree 15; the second-moment integrands of a
+    # degree-p trace reach degree 3p-1 (a loft's degree-13 section)
+    if sub>1
+        sort!(unique!(cuts))
+        fine=Float64[]
+        for k in 1:length(cuts)-1
+            a,b=cuts[k],cuts[k+1]
+            for j in 1:sub-1
+                push!(fine,a+(b-a)*j/sub)
             end
         end
+        append!(cuts,fine)
     end
     sort!(unique!(cuts))
     t1<t0 && reverse!(cuts)
     return cuts
 end
 
+# Push onto `cuts` the edge parameters in (lo,hi) where the trace `pc` is
+# not smooth — `to` maps a parameter of `pc` to the edge's — through its
+# wrappers: `neg2d` runs its inner trace at -t; `brep_analytic2d` (a
+# converted face's trace taken back to its analytic chart) runs its base
+# at t; `brep_conversion2d` runs its base through the edge's span-wise
+# rational reparametrization, smooth only between its breakpoints (a
+# NURBS-converted disk measured one panel across them was 2e-4 off, a
+# converted sphere piece 2e-4). Returns the panel subdivision a spline
+# trace's degree needs.
+function _model_occ_pcurve_breaks!(cuts,pc,lo,hi,to)
+    if hasproperty(pc,:neg2d)
+        return _model_occ_pcurve_breaks!(cuts,pc.neg2d[1],lo,hi,t->to(-t))
+    elseif hasproperty(pc,:brep_analytic2d)
+        return _model_occ_pcurve_breaks!(cuts,pc.brep_analytic2d[1],lo,hi,to)
+    elseif hasproperty(pc,:brep_conversion2d)
+        base,input,_=pc.brep_conversion2d
+        input===nothing &&
+            return _model_occ_pcurve_breaks!(cuts,base,lo,hi,to)
+        input isa _ModelOCCConicReparam || return 1
+        for knot in input.knots
+            t=to(knot)
+            lo<t<hi && push!(cuts,t)
+        end
+        return _model_occ_pcurve_breaks!(cuts,base,lo,hi,
+            k->to(first(_occ_conic_reparam(input,k))))
+    elseif hasproperty(pc,:spl2d)
+        for knot in pc.spl2d[1]
+            t=to(knot)
+            lo<t<hi && push!(cuts,t)
+        end
+        return cld(3*Int(pc.spl2d[2]),15)
+    end
+    return 1
+end
+
 function _model_occ_cyl_face_div(kernel,fid;want_vmoment=false)
-    shape=kernel.shapes[fid]; rec=shape.geometry.geometry
+    shape=kernel.shapes[fid]; rec=_occ_measure_record(shape.geometry.geometry)
     I1=Ic=Is=Iv=0.0
     for (wi,wire_id) in enumerate(shape.children)
         uses=kernel.shapes[wire_id].geometry.uses
@@ -736,7 +766,7 @@ end
 # per-triangle Gauss rule on dA=|p_u×p_v| — the only approximation is the
 # pcurve's own resolution, which the `spl2d` knot spacing keeps tight.
 function _model_occ_trimmed_face_measure(kernel,id)
-    shape=kernel.shapes[id]; rec=shape.geometry.geometry
+    shape=kernel.shapes[id]; rec=_occ_measure_record(shape.geometry.geometry)
     occ=get(rec,:occ,nothing)
     if occ===:plane
         A,c3,_=_model_occ_plane_stats(kernel,id)
@@ -765,6 +795,10 @@ function _model_occ_trimmed_face_measure(kernel,id)
     end
     green=_model_occ_green_face_integrals(kernel,id)
     green===nothing || return green[1],_occ3_scale(green[2],1.0/green[1])
+    # Cone/sphere/torus pieces: Green's theorem on the exact boundary
+    chart=_model_occ_chart_green_integrals(kernel,id)
+    chart===nothing || return chart.area,
+        _occ3_add(chart.origin,_occ3_scale(chart.first,1.0/chart.area))
     # Generic parametric base: sample the pcurve boundary at each edge's
     # resolution, triangulate the uv domain, integrate |p_u×p_v| with a
     # three-point rule over 4×-split subtriangles.
@@ -815,14 +849,15 @@ end
 # left a box cut by a cone 1e-5 off. Returns (area, ∬p·(p_u×p_v)/3) for the
 # right-handed normal, or `nothing` for a wire that winds around the axis
 # without a seam or lacks a pcurve.
-function _model_occ_cone_face_integrals(kernel,fid)
-    shape=kernel.shapes[fid]; rec=shape.geometry.geometry
+function _model_occ_cone_face_integrals(kernel,fid;origin=(0.0,0.0,0.0))
+    shape=kernel.shapes[fid]; rec=_occ_measure_record(shape.geometry.geometry)
     haskey(rec,:pcurves) || return nothing
     k=(rec.r2-rec.r1)/rec.height
     cγ=1/sqrt(1+k*k)
     Yc=_occ_frame_y(rec)
-    Cx=_dot3(rec.center,rec.X);Cy=_dot3(rec.center,Yc)
-    c0=rec.r1-k*_dot3(rec.center,rec.axis)
+    C=_occ3_sub(rec.center,origin)
+    Cx=_dot3(C,rec.X);Cy=_dot3(C,Yc)
+    c0=rec.r1-k*_dot3(C,rec.axis)
     area=0.0;vol=0.0
     for (wi,wire_id) in enumerate(shape.children)
         uses=kernel.shapes[wire_id].geometry.uses
@@ -895,7 +930,7 @@ function _occ_sphere_conic_chart(rec,eg,t)
 end
 
 function _model_occ_sphere_face_integrals(kernel,fid)
-    shape=kernel.shapes[fid]; rec=shape.geometry.geometry
+    shape=kernel.shapes[fid]; rec=_occ_measure_record(shape.geometry.geometry)
     haskey(rec,:pcurves) || return nothing
     total=zeros(10)
     for (wi,wire_id) in enumerate(shape.children)
@@ -1098,12 +1133,11 @@ end
 # (V, M) with V=∬rn/3, M=∬p·rn — the same signed contributions
 # `get_mass`/`get_center_of_mass` accumulate per shell use.
 function _model_occ_trimmed_face_div(kernel,id;origin=(0.0,0.0,0.0))
-    shape=kernel.shapes[id]; rec=shape.geometry.geometry
-    green=_model_occ_green_face_integrals(kernel,id)
-    # The Green sum is taken about the global origin (patch faces only).
-    green===nothing || origin==(0.0,0.0,0.0) || throw(ArgumentError(
-        "OCC measures: a patch face has no local divergence origin"))
+    shape=kernel.shapes[id]; rec=_occ_measure_record(shape.geometry.geometry)
+    green=_model_occ_green_face_integrals(kernel,id;origin)
     green===nothing || return green[3],green[4]
+    chart=_model_occ_chart_green_integrals(kernel,id;origin)
+    chart===nothing || return chart.volume,chart.div_first
     xs,ys,T,interior=_model_occ_trimmed_face_cdt(kernel,id,shape,rec)
     nodes=((1/6,1/6),(2/3,1/6),(1/6,2/3))
     V=0.0; M=(0.0,0.0,0.0)
@@ -1143,7 +1177,53 @@ end
 # clockwise domain, or `nothing` where the method does not apply (a
 # periodic patch, a missing pcurve).
 const _OCC_GREEN_INNER=16
-function _model_occ_green_face_integrals(kernel,id)
+
+# The boundary point of a Green's-theorem walk: the edge's own 3-D point at
+# `t` taken back onto the chart `d1(u,v) -> (p, p_u, p_v)` (Gauss-Newton from the pcurve's
+# estimate, moved by the whole periods `su`/`sv` the wire's unwrapping
+# assigned) — a fitted pcurve is only as good as its samples, the edge is
+# exact. Its uv velocity is the edge tangent in the chart's tangent frame.
+# Returns (u, v, dv/dt).
+function _occ_green_boundary_uv(d1,eg,pc,t,su=0.0,sv=0.0)
+    (u,v),(dut,dvt)=_occ_pcurve_d1(pc,t)
+    su==0.0 || (u+=su)
+    sv==0.0 || (v+=sv)
+    kind=get(eg,:occ,nothing)
+    if kind===:copied_curve && hasproperty(eg,:curve)
+        C,Ct,_=_model_occ_curve_d2(eg.curve,t)
+    elseif kind===:circle && !hasproperty(eg,:native_geometry) &&
+            !hasproperty(eg,:native_arithmetic)
+        sn,cs=_gm_sincos(t); Y=_occ_circle_y(eg)
+        C=_occ_circle_point(eg,t)
+        Ct=_occ3_add(_occ3_scale(eg.X,-eg.r*sn),_occ3_scale(Y,eg.r*cs))
+    elseif kind===:ellipse
+        sn,cs=_gm_sincos(t)
+        C=_occ_ellipse_point(eg,t)
+        Ct=_occ3_add(_occ3_scale(eg.X,-eg.rx*sn),_occ3_scale(eg.Y,eg.ry*cs))
+    elseif kind===:line
+        C=_occ3_add(eg.origin,_occ3_scale(eg.dir,t)); Ct=eg.dir
+    else
+        return u,v,dvt
+    end
+    for _ in 1:8
+        p,Su,Sv=d1(u,v)
+        r=_occ3_sub(C,p)
+        a=_dot3(Su,Su); b=_dot3(Su,Sv); c=_dot3(Sv,Sv)
+        det=a*c-b*b; det>0.0 || return u,v,dvt
+        ru=_dot3(Su,r); rv=_dot3(Sv,r)
+        du=(c*ru-b*rv)/det; dv=(a*rv-b*ru)/det
+        u+=du; v+=dv
+        abs(du)+abs(dv)<=1e-15*(1.0+abs(u)+abs(v)) && break
+    end
+    _,Su,Sv=d1(u,v)
+    a=_dot3(Su,Su); b=_dot3(Su,Sv); c=_dot3(Sv,Sv)
+    det=a*c-b*b
+    det>0.0 || return u,v,dvt
+    cu=_dot3(Su,Ct); cv=_dot3(Sv,Ct)
+    return u,v,(a*cv-b*cu)/det
+end
+
+function _model_occ_green_face_integrals(kernel,id;origin=(0.0,0.0,0.0))
     shape=kernel.shapes[id]; rec=shape.geometry.geometry
     (hasproperty(rec,:patch) && hasproperty(rec,:pcurves)) || return nothing
     (_brep_uperiod(rec)>0.0 || _brep_vperiod(rec)>0.0) && return nothing
@@ -1166,6 +1246,8 @@ function _model_occ_green_face_integrals(kernel,id)
             for i in eachindex(nodes),si in (-1,1)
                 s=mid+si*h*nodes[i]; w=sgn*weights[i]*h
                 p,du,dv=_occ_surface_d1(rec,s,v)
+                # moments about `origin`: a solid's common divergence frame
+                p=_occ3_sub(p,origin)
                 n=_occ_cross(du,dv); a=_occ_modulus(n); rn=_dot3(p,n)
                 acc[1]+=w*a
                 acc[2]+=w*a*p[1]; acc[3]+=w*a*p[2]; acc[4]+=w*a*p[3]
@@ -1176,46 +1258,8 @@ function _model_occ_green_face_integrals(kernel,id)
         return acc
     end
     g16=_occ_natural_gauss_rule(16)
-    # The boundary point is the edge's own 3-D point taken back onto the
-    # patch (Gauss-Newton from the pcurve's estimate): a fitted pcurve is
-    # only as good as its samples, the edge is exact. Its uv velocity is
-    # the edge tangent in the patch's tangent frame.
-    function boundary_uv(eg,pc,t)
-        (u,v),(dut,dvt)=_occ_pcurve_d1(pc,t)
-        kind=get(eg,:occ,nothing)
-        if kind===:copied_curve && hasproperty(eg,:curve)
-            C,Ct,_=_model_occ_curve_d2(eg.curve,t)
-        elseif kind===:circle && !hasproperty(eg,:native_geometry) &&
-                !hasproperty(eg,:native_arithmetic)
-            sn,cs=_gm_sincos(t); Y=_occ_circle_y(eg)
-            C=_occ_circle_point(eg,t)
-            Ct=_occ3_add(_occ3_scale(eg.X,-eg.r*sn),_occ3_scale(Y,eg.r*cs))
-        elseif kind===:ellipse
-            sn,cs=_gm_sincos(t)
-            C=_occ_ellipse_point(eg,t)
-            Ct=_occ3_add(_occ3_scale(eg.X,-eg.rx*sn),_occ3_scale(eg.Y,eg.ry*cs))
-        elseif kind===:line
-            C=_occ3_add(eg.origin,_occ3_scale(eg.dir,t)); Ct=eg.dir
-        else
-            return u,v,dvt
-        end
-        for _ in 1:8
-            p,Su,Sv=_occ_surface_d1(rec,u,v)
-            r=_occ3_sub(C,p)
-            a=_dot3(Su,Su); b=_dot3(Su,Sv); c=_dot3(Sv,Sv)
-            det=a*c-b*b; det>0.0 || return u,v,dvt
-            ru=_dot3(Su,r); rv=_dot3(Sv,r)
-            du=(c*ru-b*rv)/det; dv=(a*rv-b*ru)/det
-            u+=du; v+=dv
-            abs(du)+abs(dv)<=1e-15*(1.0+abs(u)+abs(v)) && break
-        end
-        _,Su,Sv=_occ_surface_d1(rec,u,v)
-        a=_dot3(Su,Su); b=_dot3(Su,Sv); c=_dot3(Sv,Sv)
-        det=a*c-b*b
-        det>0.0 || return u,v,dvt
-        cu=_dot3(Su,Ct); cv=_dot3(Sv,Ct)
-        return u,v,(a*cv-b*cu)/det
-    end
+    patch_d1(u,v)=_occ_surface_d1(rec,u,v)
+    boundary_uv(eg,pc,t)=_occ_green_boundary_uv(patch_d1,eg,pc,t)
     function panel(eg,pc,a,b)
         acc=zeros(8)
         h=(b-a)/2; mid=(a+b)/2
@@ -1287,6 +1331,212 @@ function _model_occ_green_face_integrals(kernel,id)
             (total[6],total[7],total[8]))
 end
 
+# ---- quadric pcurve faces: Green's theorem on the exact boundary -------
+#
+# Cone, sphere and torus faces bounded by pcurves (Boolean kept pieces, STEP
+# trims) live on a chart periodic in u (and in v for the torus). Green's
+# theorem with F(u,v) = ∫_{u★}^{u} f(s,v) ds gives every domain moment as
+# ∮F dv along the wire, unwrapped so each use continues the previous one —
+# a closed wire shifted by a whole period keeps ∮F dv, F(u+2π,v)−F(u,v)
+# depending on v alone. The boundary walks each pcurve with GL8 per measure
+# panel, like the cylinder and sphere paths, exact edges taken back onto the
+# chart from their own 3-D curve.
+# The triangulated uv polygon this replaces put the centroid of a box-cut
+# cone 3e-6 off (Gmsh 4.15.2: 1e-10).
+# All three charts are surfaces of revolution p = C + ρ(v)E(u) + ζ(v)Z with
+# E = cos u·X + sin u·Y, ρ = a + b·cos v + c·v and ζ = b·sin v + e·v (cone:
+# a=r1, c=sin α, e=cos α; sphere: b=R; torus: a=r1, b=r2), so f is a
+# trigonometric polynomial of degree ≤ 4 in u: GL16 on panels of at most π/2
+# integrates it exactly, with the profile evaluated once per boundary point.
+# With n = p_u×p_v, d = p−o (o = `origin`, or a point of the face) and
+# e = p−`center`, the fields are ∬|n|, ∬d|n|, ∬d·n/3, ∬d(d·n) and, given a
+# center, ∬e⊗e|n| and ∬e⊗e(e·n)/5 — each wire normalized outer-positive,
+# holes negative, as the cylinder path does. `nothing` where the method does
+# not apply: a missing pcurve, a wire winding around the chart without a
+# seam.
+function _occ_revolution_chart(rec)
+    Y=_occ_frame_y(rec)
+    a=b=c=e=0.0
+    if rec.occ===:cone
+        s,co=sincos(atan((rec.r2-rec.r1)/rec.height))
+        a=rec.r1; c=s; e=co
+    elseif rec.occ===:sphere
+        b=rec.radius
+    else
+        a=rec.r1; b=rec.r2
+    end
+    return (C=rec.center,X=rec.X,Y=Y,Z=rec.axis,a=a,b=b,c=c,e=e)
+end
+
+@inline function _occ_revolution_d1(ch,u,v)
+    sv,cv=sincos(v); su,cu=sincos(u)
+    ρ=ch.a+ch.b*cv+ch.c*v; ζ=ch.b*sv+ch.e*v
+    dρ=ch.c-ch.b*sv; dζ=ch.b*cv+ch.e
+    X,Y,Z=ch.X,ch.Y,ch.Z
+    E=ntuple(i->cu*X[i]+su*Y[i],3); Eu=ntuple(i->cu*Y[i]-su*X[i],3)
+    p=ntuple(i->ch.C[i]+ρ*E[i]+ζ*Z[i],3)
+    return p,ntuple(i->ρ*Eu[i],3),ntuple(i->dρ*E[i]+dζ*Z[i],3)
+end
+
+function _model_occ_chart_green_integrals(kernel,id;origin=nothing,center=nothing)
+    shape=kernel.shapes[id]; rec=_occ_measure_record(shape.geometry.geometry)
+    get(rec,:occ,nothing) in (:cone,:sphere,:torus) || return nothing
+    (haskey(rec,:pcurves) && !hasproperty(rec,:patch) &&
+     !hasproperty(rec,:natural_bounds)) || return nothing
+    ch=_occ_revolution_chart(rec)
+    d1=(u,v)->_occ_revolution_d1(ch,u,v)
+    # Exact edges (lines, conics, B-spline curves) are taken back onto the
+    # chart; a Boolean section trace is this face's own record of the edge,
+    # while its 3-D curve follows the other operand's fit — projected, it
+    # moved a torus piece's face area by 3e-5 at an offset of 2000
+    function bpoint(eg,pc,t,su,sv)
+        (get(eg,:occ,nothing)===:copied_curve && !(hasproperty(eg,:curve) &&
+            eg.curve isa _ModelOCCNURBSCurve)) ||
+            return _occ_green_boundary_uv(d1,eg,pc,t,su,sv)
+        (u,v),(_,dvt)=_occ_pcurve_d1(pc,t)
+        return u+su,v+sv,dvt
+    end
+    vperiod=rec.occ===:torus ? _OCC_TWO_PI : 0.0
+    Use=Tuple{Any,Any,Float64,Float64,Float64,Float64}
+    wires=Vector{Use}[]
+    for wire_id in shape.children
+        list=Use[]
+        prev=nothing
+        for (eid,rev) in kernel.shapes[wire_id].geometry.uses
+            etag=get(kernel.shape_tags,eid,nothing)
+            etag===nothing && return nothing
+            ent=get(rec.pcurves,etag[2],nothing)
+            ent===nothing && return nothing
+            pc=(rev && ent.rev!==nothing) ? ent.rev : ent.fwd
+            pc===nothing && return nothing
+            eg=kernel.shapes[eid].geometry.geometry
+            t0,t1=rev ? (eg.t1,eg.t0) : (eg.t0,eg.t1)
+            a=_occ_pcurve_d0(pc,t0)
+            su=prev===nothing ? 0.0 :
+                _OCC_TWO_PI*round((prev[1]-a[1])/_OCC_TWO_PI)
+            sv=(prev===nothing || vperiod==0.0) ? 0.0 :
+                vperiod*round((prev[2]-a[2])/vperiod)
+            b=_occ_pcurve_d0(pc,t1)
+            prev=(b[1]+su,b[2]+sv)
+            push!(list,(eg,pc,t0,t1,su,sv))
+        end
+        isempty(list) || push!(wires,list)
+    end
+    isempty(wires) && return nothing
+    eg1,pc1,t01,_,_,_=wires[1][1]
+    uref,vref,_=bpoint(eg1,pc1,t01,0.0,0.0)
+    o=origin===nothing ? first(d1(uref,vref)) : origin
+    L=rec.occ===:sphere ? rec.radius : rec.occ===:torus ? rec.r1+abs(rec.r2) :
+        max(abs(rec.r1),abs(rec.r2),abs(rec.height))
+    L=max(L,maximum(abs,_occ3_sub(rec.center,o)))
+    nf=center===nothing ? 8 : 20
+    c0=center===nothing ? o : center
+    nodes,weights=_occ_natural_gauss_rule(16)
+    XY=_occ_cross(ch.X,ch.Y); XZ=_occ_cross(ch.X,ch.Z); YZ=_occ_cross(ch.Y,ch.Z)
+    F=zeros(nf)
+    function inner!(u,v)
+        fill!(F,0.0)
+        span=u-uref
+        span==0.0 && return F
+        sv,cv=sincos(v)
+        ρ=ch.a+ch.b*cv+ch.c*v; ζ=ch.b*sv+ch.e*v
+        dρ=ch.c-ch.b*sv; dζ=ch.b*cv+ch.e
+        # p = C + ζZ + ρE(s);  n = p_u×p_v = −ρρ'·X×Y + ρζ'·(cos s·Y×Z − sin s·X×Z)
+        base=ntuple(j->ch.C[j]+ζ*ch.Z[j],3)
+        n0=ntuple(j->-ρ*dρ*XY[j],3)
+        g=ρ*dζ
+        npanels=ceil(Int,abs(span)/(π/2)); h=span/(2npanels)
+        for k in 0:npanels-1
+            mid=uref+(2k+1)*h
+            for i in eachindex(nodes),si in (-1,1)
+                s=mid+si*h*nodes[i]; w=weights[i]*h
+                ss,cs=sincos(s)
+                p=ntuple(j->base[j]+ρ*(cs*ch.X[j]+ss*ch.Y[j]),3)
+                nn=ntuple(j->n0[j]+g*(cs*YZ[j]-ss*XZ[j]),3)
+                a=w*_occ_modulus(nn)
+                d=_occ3_sub(p,o); rn=w*_dot3(d,nn)
+                F[1]+=a
+                F[2]+=a*d[1]; F[3]+=a*d[2]; F[4]+=a*d[3]
+                F[5]+=rn/3
+                F[6]+=rn*d[1]; F[7]+=rn*d[2]; F[8]+=rn*d[3]
+                if nf>8
+                    e=_occ3_sub(p,c0); re=w*_dot3(e,nn)/5
+                    slot=8
+                    for i2 in 1:3,j2 in i2:3
+                        slot+=1
+                        F[slot]+=a*e[i2]*e[j2]; F[slot+6]+=re*e[i2]*e[j2]
+                    end
+                end
+            end
+        end
+        return F
+    end
+    # GL8 on each measure panel (knot spans, at most a quarter turn): the
+    # boundary integrand is smooth there, as on the cylinder and sphere paths
+    function panel!(acc,eg,pc,su,sv,a,b)
+        h=(b-a)/2; mid=(a+b)/2
+        for i in 1:4,si in (-1,1)
+            t=mid+si*h*_OCC_GL_T[i]
+            u,v,dvt=bpoint(eg,pc,t,su,sv)
+            w=_OCC_GL_W[i]*h*dvt
+            w==0.0 && continue
+            G=inner!(u,v)
+            for k in 1:nf
+                acc[k]+=w*G[k]
+            end
+        end
+        return acc
+    end
+    # a straight uv leg between two boundary points (only dv contributes)
+    function leg!(total,p,q)
+        dv=q[2]-p[2]
+        for i in eachindex(nodes),si in (-1,1)
+            s=0.5+si*0.5*nodes[i]
+            G=inner!(p[1]+s*(q[1]-p[1]),p[2]+s*dv)
+            w=weights[i]*0.5*dv
+            for k in 1:nf
+                total[k]+=w*G[k]
+            end
+        end
+        return total
+    end
+    total=zeros(nf)
+    for (wi,list) in enumerate(wires)
+        acc=zeros(nf)
+        first_uv=(NaN,NaN); last_uv=(NaN,NaN)
+        for (eg,pc,t0,t1,su,sv) in list
+            ua,va,_=bpoint(eg,pc,t0,su,sv)
+            ub,vb,_=bpoint(eg,pc,t1,su,sv)
+            scale=max(1.0,abs(ua),abs(va))
+            if isnan(first_uv[1])
+                first_uv=(ua,va)
+            elseif abs(va-last_uv[2])>1e-9*scale
+                leg!(acc,last_uv,(ua,va))
+            end
+            cuts=_model_occ_pcurve_measure_panels(pc,t0,t1)
+            for c in 1:length(cuts)-1
+                panel!(acc,eg,pc,su,sv,cuts[c],cuts[c+1])
+            end
+            last_uv=(ub,vb)
+        end
+        # a wire closed only through the chart's identification winds once
+        # around it without a seam: no planar contour bounds it
+        abs(last_uv[1]-first_uv[1])>π && return nothing
+        vperiod>0.0 && abs(last_uv[2]-first_uv[2])>π && return nothing
+        abs(last_uv[2]-first_uv[2])>1e-9*max(1.0,abs(first_uv[2])) &&
+            leg!(acc,last_uv,first_uv)
+        sgn=(wi==1 ? 1.0 : -1.0)*(acc[1]>=0.0 ? 1.0 : -1.0)
+        total.+=sgn.*acc
+    end
+    total[1]>_OCC_EPS_DIM || return nothing
+    sym(off)=[total[off+1] total[off+2] total[off+3];
+              total[off+2] total[off+4] total[off+5];
+              total[off+3] total[off+5] total[off+6]]
+    return (area=total[1],first=(total[2],total[3],total[4]),volume=total[5],
+            div_first=(total[6],total[7],total[8]),origin=o,
+            second=nf>8 ? sym(8) : nothing,div_second=nf>8 ? sym(14) : nothing)
+end
+
 # ---- faces -----------------------------------------------------------
 
 # Does a quadric face's wire bound exactly the rectangular chart window
@@ -1332,7 +1582,7 @@ function _occ_quadric_window(rec)
 end
 
 function _model_occ_face_measure(kernel,id)
-    shape=kernel.shapes[id]; rec=shape.geometry.geometry
+    shape=kernel.shapes[id]; rec=_occ_measure_record(shape.geometry.geometry)
     if hasproperty(rec,:natural_bounds)
         integrals=_occ_natural_surface_integrals(rec;fields=(:area,:first))
         integrals.area>0 || throw(ArgumentError("OCC.get_mass: natural face has zero area"))
@@ -1582,11 +1832,11 @@ end
 # by shoelace sign exactly like the cylinder path — outer positive,
 # holes negative — and the face use's σ applies the BRep sense as
 # usual. Returns ∬rn/3 to match `_model_occ_trimmed_face_div`.
-function _model_occ_torus_face_div(kernel,id)
-    shape=kernel.shapes[id]; rec=shape.geometry.geometry
+function _model_occ_torus_face_div(kernel,id;origin=(0.0,0.0,0.0))
+    shape=kernel.shapes[id]; rec=_occ_measure_record(shape.geometry.geometry)
     r1,r2=rec.r1,rec.r2
     X,Y,Z=rec.X,rec.Y,rec.axis
-    C=rec.center
+    C=_occ3_sub(rec.center,origin)
     Cx=_dot3(C,X); Cy=_dot3(C,Y); Cz=_dot3(C,Z)
     J=0.0
     @inline function Igv(u,v)
@@ -1792,6 +2042,18 @@ function _model_occ_natural_solid_stats(kernel,uses;want_centroid=true,want_seco
     return (volume=total_volume,origin=origin,centroid=centroid,second=second)
 end
 
+# A vertex of the solid's boundary — a divergence origin within the solid's
+# own extent. `nothing` for a boundary without vertices.
+function _model_occ_solid_anchor(kernel,uses)
+    for (fid,_) in uses, wire_id in kernel.shapes[fid].children
+        for (eid,_) in kernel.shapes[wire_id].geometry.uses
+            children=kernel.shapes[eid].children
+            isempty(children) || return kernel.shapes[first(children)].geometry.point
+        end
+    end
+    return nothing
+end
+
 function _model_occ_solid_measure(kernel,id;want_centroid=true)
     shape=kernel.shapes[id]; g=shape.geometry
     if haskey(g,:sector)
@@ -1832,13 +2094,20 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
             push!(uses,(face_id,rev))
         end
     end
+    return _model_occ_shell_uses_measure(kernel,uses;want_centroid)
+end
+
+# Signed volume and centroid of the closed boundary `uses` (face id, used
+# reversed): the face uses of a solid's shells, or of one shell alone
+# (`ShapeFix_Solid` in `add_volume` orients a shell by its sign).
+function _model_occ_shell_uses_measure(kernel,uses;want_centroid=true)
     isempty(uses) && return 0.0,(0.0,0.0,0.0)
-    if all(use->hasproperty(kernel.shapes[use[1]].geometry.geometry,:natural_bounds),uses)
+    if all(use->hasproperty(_occ_measure_record(kernel.shapes[use[1]].geometry.geometry),:natural_bounds),uses)
         stats=_model_occ_natural_solid_stats(kernel,uses;want_centroid)
         center=want_centroid ? _occ3_add(stats.origin,stats.centroid) : (0.,0.,0.)
         return stats.volume,center
     end
-    face_kind=u->get(kernel.shapes[u[1]].geometry.geometry,:occ,nothing)
+    face_kind=u->get(_occ_measure_record(kernel.shapes[u[1]].geometry.geometry),:occ,nothing)
     torus=count(u->face_kind(u)===:torus,uses)
     # A sector solid is the torus face alone (full turn) or with its two
     # plane caps — a box with a toroidal cavity is torus+planes too, and
@@ -1853,9 +2122,9 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
         # pieces share the carrier record over sub-domain wires and
         # fall through to the generic divergence path instead.
         tfid=only(fid for (fid,_) in uses
-                  if get(kernel.shapes[fid].geometry.geometry,:occ,
+                  if get(_occ_measure_record(kernel.shapes[fid].geometry.geometry),:occ,
                          nothing)===:torus)
-        rec=kernel.shapes[tfid].geometry.geometry
+        rec=_occ_measure_record(kernel.shapes[tfid].geometry.geometry)
         win=_occ_torus_sector_window(kernel,tfid,rec)
         if win!==nothing
             # Torus sector [umin,umax] — the swept profile's Pappus
@@ -1878,8 +2147,8 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
         # generic divergence path below via its pcurves.
     end
     all(u->face_kind(u)===:plane || face_kind(u)===:cylinder ||
-           haskey(kernel.shapes[u[1]].geometry.geometry,:patch) ||
-           haskey(kernel.shapes[u[1]].geometry.geometry,:pcurves),uses) ||
+           haskey(_occ_measure_record(kernel.shapes[u[1]].geometry.geometry),:patch) ||
+           haskey(_occ_measure_record(kernel.shapes[u[1]].geometry.geometry),:pcurves),uses) ||
         throw(ErrorException("OCC.get_mass: unsupported solid boundary"))
     # Divergence theorem over outward-oriented faces:
     #   V = (1/3)Σ ∬_F r·n̂ dA,  ∭r dV = (1/4)Σ ∬_F r(r·n̂) dA.
@@ -1898,7 +2167,7 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
     # section multiplied the offset.
     origin=(0.0,0.0,0.0)
     local_frame=all(uses) do use
-        rec=kernel.shapes[use[1]].geometry.geometry
+        rec=_occ_measure_record(kernel.shapes[use[1]].geometry.geometry)
         kind=get(rec,:occ,nothing)
         (kind in (:cylinder,:plane) ||
          (kind===:sphere && haskey(rec,:pcurves))) &&
@@ -1908,7 +2177,7 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
     if local_frame
         cylinder=false
         for (fid,_) in uses
-            rec=kernel.shapes[fid].geometry.geometry
+            rec=_occ_measure_record(kernel.shapes[fid].geometry.geometry)
             if rec.occ===:cylinder || rec.occ===:sphere
                 origin=rec.center;cylinder=true
                 break
@@ -1919,9 +2188,24 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
         cylinder || isempty(uses) ||
             (origin=_model_occ_plane_stats(kernel,first(first(uses)))[2])
     end
+    # Every other boundary whose faces all integrate about any point (cone
+    # and torus pieces, trimmed patches, reclassified planes) is integrated
+    # about one of its own vertices: about the global origin the divergence
+    # sums cancel fluxes of size |offset|, and a torus piece at offset 1e6
+    # measured 38.6 instead of 4.14. Natural faces and full patches keep the
+    # global origin.
+    if !local_frame && all(uses) do use
+            rec=_occ_measure_record(kernel.shapes[use[1]].geometry.geometry)
+            !hasproperty(rec,:natural_bounds) && (!haskey(rec,:patch) ||
+                get(rec,:occ,nothing)===:plane ||
+                (haskey(rec,:pcurves) && get(rec,:trimmed,false)))
+        end
+        anchor=_model_occ_solid_anchor(kernel,uses)
+        anchor===nothing || (origin=anchor)
+    end
     V=0.0; M=(0.0,0.0,0.0)
     for (fid,rev) in uses
-        rec=kernel.shapes[fid].geometry.geometry
+        rec=_occ_measure_record(kernel.shapes[fid].geometry.geometry)
         σ=rev ? -1.0 : 1.0
         if hasproperty(rec,:natural_bounds)
             integrals=_occ_natural_surface_integrals(rec)
@@ -1936,14 +2220,19 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
             nh=_occ_plane_metric(prec)[2]
             n=(σ*nh[1],σ*nh[2],σ*nh[3])
             A,c3,_=_model_occ_plane_stats(kernel,fid;face_rec=prec)
+            c3=_occ3_sub(c3,origin)
             d=A*_dot3(n,c3)
             V+=d/3
             want_centroid && (M=_occ3_add(M,_occ3_scale(c3,d)))
             continue
         end
-        if haskey(rec,:patch)
+        # a NURBS-converted plane keeps its plane record and wire: its patch
+        # is the square around the trim, which the area path never
+        # integrates either (a converted cylinder rebuilt with add_volume
+        # measured 6.855457 for 2π)
+        if haskey(rec,:patch) && get(rec,:occ,nothing)!==:plane
             if haskey(rec,:pcurves) && get(rec,:trimmed,false)
-                Vp,Mp=_model_occ_trimmed_face_div(kernel,fid)
+                Vp,Mp=_model_occ_trimmed_face_div(kernel,fid;origin)
             else
                 Vp,Mp=_model_occ_patch_face_div(kernel,fid;
                                               want_centroid=want_centroid)
@@ -1958,11 +2247,11 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
                 # The boundary reduction carries only the volume
                 # integral — the centroid moment still walks the CDT
                 # quadrature for trimmed torus pieces.
-                Vp,Mp=_model_occ_trimmed_face_div(kernel,fid)
+                Vp,Mp=_model_occ_trimmed_face_div(kernel,fid;origin)
                 V+=σ*Vp
                 M=_occ3_add(M,_occ3_scale(Mp,σ))
             else
-                V+=σ*_model_occ_torus_face_div(kernel,fid)
+                V+=σ*_model_occ_torus_face_div(kernel,fid;origin)
             end
             continue
         end
@@ -1980,7 +2269,7 @@ function _model_occ_solid_measure(kernel,id;want_centroid=true)
             end
         end
         if occ===:cone && haskey(rec,:pcurves) && !want_centroid
-            exact=_model_occ_cone_face_integrals(kernel,fid)
+            exact=_model_occ_cone_face_integrals(kernel,fid;origin)
             if exact!==nothing
                 h=_dot3(_occ_cross(rec.X,_occ_frame_y(rec)),rec.axis)>=0 ?
                     1.0 : -1.0
@@ -2075,12 +2364,18 @@ function _model_occ_curve_moment2(kernel,id)
     m=zeros(3,3)
     _,centroid=_model_occ_curve_measure(kernel,id)
     if rec.occ===:line
-        o=_occ3_sub(rec.origin,centroid);d=rec.dir
-        md=_occ_modulus(d)
-        lo,hi=minmax(rec.t0,rec.t1)
-        a=md*(hi-lo); b=md*(hi*hi-lo*lo)/2; c=md*(hi*hi*hi-lo*lo*lo)/3
+        # About the parameter midpoint tm the odd moment vanishes:
+        # ∫(e+(t−tm)d)⊗(e+(t−tm)d)|d|dt = |d|L·e⊗e + |d|L³/12·d⊗d, with
+        # e = origin + tm·d − centroid (rounding only). Expanded about the
+        # line's own origin the terms grow like |d|L·t²: a BREP piece of a
+        # long line keeps its parent's t∈[999999.999,1e6] and measured −31.9
+        # for L³/12 = 8.3e-11 (Gmsh 4.15.2 8.33334e-11).
+        d=rec.dir; md=_occ_modulus(d)
+        lo,hi=minmax(rec.t0,rec.t1); L=hi-lo; tm=(lo+hi)/2
+        e=_occ3_sub(_occ3_add(rec.origin,_occ3_scale(d,tm)),centroid)
+        a=md*L; c=md*L*L*L/12
         for i in 1:3,j in 1:3
-            m[i,j]=a*o[i]*o[j]+b*(o[i]*d[j]+d[i]*o[j])+c*d[i]*d[j]
+            m[i,j]=a*e[i]*e[j]+c*d[i]*d[j]
         end
         return m
     elseif rec.occ===:circle
@@ -2136,12 +2431,12 @@ function _model_occ_plane_moment3(kernel,id;center=(0.0,0.0,0.0))
     c2=(cu,cv); a3=_occ3_sub(_model_occ_plane_eval(rec,cu,cv),center)
     if _model_occ_plane_curved(kernel,shape,rec)
         wires=[kernel.shapes[w].geometry.uses for w in shape.children]
-        _,raw=_model_occ_plane_boundary_moments(kernel,rec,wires)
+        _,raw=_model_occ_plane_boundary_moments(kernel,rec,wires;ref=c2)
         raw[(0,0)]>_OCC_EPS_DIM || throw(ErrorException(
             "OCC.get_matrix_of_inertia: plane face has zero area"))
         cu_b=raw[(1,0)]/raw[(0,0)];cv_b=raw[(0,1)]/raw[(0,0)]
         mc=_model_occ_centered_plane_moments(raw,cu_b,cv_b)
-        base=_occ3_sub(_model_occ_plane_eval(rec,cu_b,cv_b),center)
+        base=_occ3_sub(_model_occ_plane_eval(rec,cu+cu_b,cv+cv_b),center)
         return _model_occ_plane_cubic(base,rec.X,rec.Y,mc).*
             _occ_plane_metric(rec)[1]
     end
@@ -2186,11 +2481,13 @@ end
 # any face whose wire bounds a sub-domain of its base — the canonical-domain
 # quadric arms below would otherwise integrate the carrier's whole chart.
 function _model_occ_trimmed_face_moment2(kernel,id;centroid=nothing)
-    shape=kernel.shapes[id]; rec=shape.geometry.geometry
+    shape=kernel.shapes[id]; rec=_occ_measure_record(shape.geometry.geometry)
     if centroid===nothing
         area,measured_centroid=_model_occ_trimmed_face_measure(kernel,id)
         centroid=measured_centroid
     end
+    chart=_model_occ_chart_green_integrals(kernel,id;center=centroid)
+    chart===nothing || return chart.second
     xs,ys,T,interior=_model_occ_trimmed_face_cdt(kernel,id,shape,rec)
     nodes=((1/6,1/6),(2/3,1/6),(1/6,2/3))
     m=zeros(3,3)
@@ -2224,7 +2521,9 @@ end
 # divergence path; used for quadric and patch faces outside the exact
 # plane/cylinder/torus-sector arms.
 function _model_occ_trimmed_face_div_moment2(kernel,id,center)
-    shape=kernel.shapes[id];rec=shape.geometry.geometry
+    shape=kernel.shapes[id];rec=_occ_measure_record(shape.geometry.geometry)
+    chart=_model_occ_chart_green_integrals(kernel,id;center)
+    chart===nothing || return chart.div_second
     xs,ys,T,interior=_model_occ_trimmed_face_cdt(kernel,id,shape,rec)
     nodes=((1/6,1/6),(2/3,1/6),(1/6,2/3))
     Q=zeros(3,3)
@@ -2256,7 +2555,7 @@ function _model_occ_trimmed_face_div_moment2(kernel,id,center)
 end
 
 function _model_occ_face_moment2(kernel,id)
-    shape=kernel.shapes[id]; rec=shape.geometry.geometry
+    shape=kernel.shapes[id]; rec=_occ_measure_record(shape.geometry.geometry)
     hasproperty(rec,:natural_bounds) &&
         return _occ_natural_surface_integrals(rec;centered=true,
             fields=(:centered_second,)).centered_second
@@ -2441,19 +2740,19 @@ function _model_occ_solid_moment2(kernel,id)
         end
     end
     isempty(uses) && return m
-    if all(use->hasproperty(kernel.shapes[use[1]].geometry.geometry,:natural_bounds),uses)
+    if all(use->hasproperty(_occ_measure_record(kernel.shapes[use[1]].geometry.geometry),:natural_bounds),uses)
         return _model_occ_natural_solid_stats(kernel,uses;want_second=true).second
     end
-    face_kind=u->get(kernel.shapes[u[1]].geometry.geometry,:occ,nothing)
+    face_kind=u->get(_occ_measure_record(kernel.shapes[u[1]].geometry.geometry),:occ,nothing)
     torus_faces=[fid for (fid,_) in uses if face_kind((fid,false))===:torus]
     if length(torus_faces)==1 && length(uses)<=3 &&
             all(u->face_kind(u) in (:torus,:plane),uses)
-        trec=kernel.shapes[only(torus_faces)].geometry.geometry
+        trec=_occ_measure_record(kernel.shapes[only(torus_faces)].geometry.geometry)
         win=_occ_torus_sector_window(kernel,only(torus_faces),trec)
         win===nothing || return _occ_torus_sector_moment2(trec,win)
     end
     face_ok=u->begin
-        rec=kernel.shapes[u[1]].geometry.geometry
+        rec=_occ_measure_record(kernel.shapes[u[1]].geometry.geometry)
         face_kind(u) in (:plane,:cylinder) ||
             hasproperty(rec,:natural_bounds) ||
             haskey(rec,:pcurves) || haskey(rec,:patch)
@@ -2463,7 +2762,7 @@ function _model_occ_solid_moment2(kernel,id)
     V,centroid=_model_occ_solid_measure(kernel,id)
     abs(V)>_OCC_EPS_DIM || return m
     for (fid,rev) in uses
-        rec=kernel.shapes[fid].geometry.geometry
+        rec=_occ_measure_record(kernel.shapes[fid].geometry.geometry)
         σ=rev ? -1.0 : 1.0
         if hasproperty(rec,:natural_bounds)
             integrals=_occ_natural_surface_integrals(rec;centered=true,

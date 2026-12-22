@@ -314,6 +314,32 @@ Co
     end
 end
 
+@testset "A wire-trimmed B-spline face reports its own uv box (BREP and STEP)" begin
+    # OCCFace reports the box of a face's pcurves (ShapeAnalysis::
+    # GetFaceUVBounds) and projects onto it. The square [1,2]^2 trimming the
+    # flat cubic patch x=3u, y=3v (written by Gmsh 4.15.2 to BREP and STEP)
+    # has the bounds [1/3,2/3]^2; both readers reported the whole patch and
+    # projected (0.5,0.5,1) onto (0.5,0.5,0), off the face. Gmsh's closest
+    # points:
+    for name in ("brep_native_trimmed_bspline.brep","occ_step_trimmed_bspline.step")
+        session() do occ
+            out=occ.import_shapes(joinpath(FIXTURES,name))
+            @test out==[(2,1)]
+            occ.synchronize()
+            lo,hi=A.model.get_parametrization_bounds(2,1)
+            @test collect(lo)≈[1/3,1/3] atol=1e-9
+            @test collect(hi)≈[2/3,2/3] atol=1e-9
+            for (q,p) in (([0.5,0.5,1.0],[0.99999999,0.99999999,0.0]),
+                          ([1.5,1.5,1.0],[1.5,1.5,0.0]),
+                          ([2.9,1.5,0.3],[2.00000001,1.5,0.0]))
+                cp,_=A.model.get_closest_point(2,1,q)
+                @test collect(cp)≈p atol=1e-8
+            end
+            @test occ.get_mass(2,1)≈1.0 rtol=1e-11
+        end
+    end
+end
+
 @testset "BREP highestDimOnly binds only the top tier of the compound" begin
     # Gmsh 4.15.2's _multiBind stops after the first tier that has shapes:
     # with a face present the compound's free curves and points are not

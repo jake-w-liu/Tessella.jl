@@ -1893,25 +1893,61 @@ function _trim_domain_bounds(face_g)
     return get(face_g,:uvb,nothing)
 end
 
+# The point and tangent of trim edge `g` at `t`.
+function _trim_edge_d1(m,g,etag,t)
+    point=_pipe_edge_point(m,g,etag,t)
+    g.occ===:line && return point,g.dir
+    g.occ===:circle && return point,_occ_circle_derivative(g,t)
+    g.occ===:ellipse && return point,_occ_ellipse_derivative(g,t)
+    g.occ===:copied_curve && return point,_model_occ_curve_d2(g.curve,t)[2]
+    g.occ===:surface_iso && return point,_model_surface_iso_d1(g,t)
+    throw(ArgumentError("OCC.addTrimmedSurface: unsupported trim edge kind $(g.occ)"))
+end
+
+# The tangent (du/dt, dv/dt) of the projected trace at its foot `uv` of the
+# edge point `P` with tangent `dP`: the normal equations (S-P)·Su = (S-P)·Sv
+# = 0 differentiated along the edge. On the surface (S = P) this is the
+# first fundamental form solve. `nothing` where the system is singular (a
+# pole of the parametrization).
+function _trim_trace_tangent(face_g,uv,P,dP)
+    S,Su,Sv,Suu,Svv,Suv=_occ_surface_d2(face_g,uv[1],uv[2])
+    r=_arc_sub(S,P)
+    a=_dot3(Su,Su)+_dot3(r,Suu); b=_dot3(Su,Sv)+_dot3(r,Suv)
+    c=_dot3(Sv,Sv)+_dot3(r,Svv)
+    e1=_dot3(dP,Su); e2=_dot3(dP,Sv)
+    det=a*c-b*b
+    (isfinite(det) && abs(det)>1e-12*abs(a*c)) || return nothing
+    tangent=((c*e1-b*e2)/det,(a*e2-b*e1)/det)
+    all(isfinite,tangent) || return nothing
+    return tangent
+end
+
 # Project edge `eid` onto base record `face_g`; returns a lin2d or spl2d
-# pcurve over the edge's own parameter range.
+# pcurve over the edge's own parameter range. A trace that is not linear in
+# the edge parameter becomes a cubic Hermite spline through projected
+# samples with the trace's own tangents, each span refined until the lifted
+# pcurve stays within 1e-7 of the edge's size from the edge (from its
+# projection where the edge leaves the surface). A monotone fit through 17
+# fixed samples was 1.8e-4 off on an elliptic trim of a cylinder and 5.7e-3
+# on a tilted circle of a sphere (OpenCASCADE's projection in Gmsh: 2.6e-6
+# and 5.8e-4).
 function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
     g=kernel.shapes[eid].geometry.geometry
     etag=_model_occ_shape_tag(kernel,eid,caller)
     t0,t1=g.t0,g.t1
-    ns=17
-    ts=Float64[t0+(t1-t0)*i/(ns-1) for i in 0:ns-1]
-    uvs=Vector{NTuple{2,Float64}}(undef,ns)
     period,period_v=_trim_uv_periods(face_g)
-    prev=nothing
-    for (i,u) in enumerate(ts)
+    off_surface=false
+    # One projected sample: the foot's uv, continued across a periodic seam
+    # from `near`, the edge point and the foot point.
+    function project(u,near)
         P=_pipe_edge_point(m,g,etag,u)
         pr=_occ_surface_closest(face_g,P,1.0)
         pr===nothing && throw(ArgumentError(
             "$caller: Curve[$etag] does not project onto the surface"))
         uv=(pr[1],pr[2])
-        if displaced!==nothing && _b3dist(pr[3],P)>max(1e-10,64eps(maximum(abs,P)))
-            push!(displaced,eid)
+        if _b3dist(pr[3],P)>max(1e-10,64eps(maximum(abs,P)))
+            off_surface=true
+            displaced!==nothing && push!(displaced,eid)
         end
         # Off-surface edges legitimately project (3-D chords between
         # on-surface points become spl2d traces), but a wire whose
@@ -1934,13 +1970,33 @@ function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
                 end
             end
         end
-        if prev!==nothing
-            period>0.0 && (uv=(uv[1]+period*round((prev[1]-uv[1])/period),
+        if near!==nothing
+            period>0.0 && (uv=(uv[1]+period*round((near[1]-uv[1])/period),
                                uv[2]))
             period_v>0.0 && (uv=(uv[1],
-                uv[2]+period_v*round((prev[2]-uv[2])/period_v)))
+                uv[2]+period_v*round((near[2]-uv[2])/period_v)))
         end
+        return uv,P,pr[3]
+    end
+    ns=17
+    ts=Float64[t0+(t1-t0)*i/(ns-1) for i in 0:ns-1]
+    uvs=Vector{NTuple{2,Float64}}(undef,ns)
+    lo=(Inf,Inf,Inf);hi=(-Inf,-Inf,-Inf)
+    prev=nothing
+    for (i,u) in enumerate(ts)
+        uv,P,_=project(u,prev)
+        lo=min.(lo,P);hi=max.(hi,P)
         prev=uv; uvs[i]=uv
+    end
+    tolerance=max(1e-7*_b3dist(lo,hi),64eps(max(maximum(abs,lo),maximum(abs,hi))))
+    # The distance of the lifted pcurve value `uv` from the edge's trace at `t`.
+    function deviation(t,uv)
+        point=_occ_surface_point(face_g,uv[1],uv[2])
+        P=_pipe_edge_point(m,g,etag,t)
+        off_surface || return _b3dist(point,P)
+        pr=_occ_surface_closest(face_g,P,1.0)
+        pr===nothing && return Inf
+        return _b3dist(point,pr[3])
     end
     # Exact linear reduction: every sample must sit on the t-interpolated
     # chord — a straight uv trace needs d·t linear in the edge parameter.
@@ -1954,10 +2010,54 @@ function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
         (abs(uvs[i][1]-pu)>1e-9*scale || abs(uvs[i][2]-pv)>1e-9*scale) &&
             (lin=false; break)
     end
+    # Between the samples too.
+    if lin
+        for i in 1:ns-1
+            t=0.5*(ts[i]+ts[i+1])
+            deviation(t,(u0[1]+du[1]*(t-t0),u0[2]+du[2]*(t-t0)))<=tolerance ||
+                (lin=false; break)
+        end
+    end
     # `lin2d` evaluates `o+d·t` at the ABSOLUTE edge parameter — store
     # the uv at t=0, not at t0 (imported edges can start at t0<0).
     lin && return (lin2d=((u0[1]-du[1]*t0,u0[2]-du[2]*t0),du),)
-    return (spl2d=_pchip_bspline_2d(ts,uvs),)
+    # The trace's tangent at each sample; at a pole of the parametrization
+    # the centred secant of the samples beside it.
+    function tangent(i,t,uv)
+        P,dP=_trim_edge_d1(m,g,etag,t)
+        d=_trim_trace_tangent(face_g,uv,P,dP)
+        d===nothing || return d
+        a=max(i-1,1);b=min(i+1,length(ts))
+        h=ts[b]-ts[a]
+        return ((uvs[b][1]-uvs[a][1])/h,(uvs[b][2]-uvs[a][2])/h)
+    end
+    tangents=NTuple{2,Float64}[tangent(i,ts[i],uvs[i]) for i in eachindex(ts)]
+    # The cubic of span `k` at fraction `s`: the Bezier form
+    # `_hermite_bspline_layout` stores.
+    function cubic(k,s)
+        h=ts[k+1]-ts[k]
+        p0=uvs[k];p3=uvs[k+1];m0=tangents[k];m3=tangents[k+1]
+        p1=(p0[1]+m0[1]*h/3,p0[2]+m0[2]*h/3);p2=(p3[1]-m3[1]*h/3,p3[2]-m3[2]*h/3)
+        r=1-s
+        return ntuple(i->r^3*p0[i]+3r*s*(r*p1[i]+s*p2[i])+s^3*p3[i],2)
+    end
+    accurate(k)=all(s->deviation(ts[k]+s*(ts[k+1]-ts[k]),cubic(k,s))<=tolerance,
+                    (0.25,0.5,0.75))
+    k=1
+    while k<length(ts)
+        if accurate(k)
+            k+=1
+            continue
+        end
+        length(ts)<4097 && ts[k]<0.5*(ts[k]+ts[k+1])<ts[k+1] || throw(ArgumentError(
+            "$caller: the projection of Curve[$etag] has no pcurve within $(tolerance) of it"))
+        t=0.5*(ts[k]+ts[k+1])
+        uv,_,_=project(t,uvs[k])
+        insert!(ts,k+1,t);insert!(uvs,k+1,uv)
+        insert!(tangents,k+1,(NaN,NaN))
+        tangents[k+1]=tangent(k+1,t,uv)
+    end
+    return (spl2d=_hermite_bspline_2d(ts,uvs,tangents),)
 end
 
 # Monotone (Fritsch–Carlson) piecewise-cubic Hermite interpolant through
@@ -2409,7 +2509,7 @@ function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
     # No face excluded: the thick solid is the offset solid itself.
     if isempty(excl)
         shell=_occ_solid_from_planes!(m,planes,bb,verts,caller)
-        return _model_occ_add_volume!(m,[shell];tag=requested)
+        return _model_occ_add_volume!(m,[shell];tag=requested,autofix=false)
     end
     # Per-plane polygon (member vertices sorted CCW about n̂); shared
     # points/lines publish once so every curve lands on two surfaces.
@@ -2512,7 +2612,7 @@ function _model_occ_thick_solid_build(m::GeoModel,tag,volume_tag,exclude_tags,
     length(shell_uses)<4 && throw(ArgumentError(
         "$caller: thick shell has too few faces"))
     shell_tags=Int[_occ_shell_from_uses!(m,shell_uses,caller)]
-    _model_occ_add_volume!(m,shell_tags;tag=requested)
+    _model_occ_add_volume!(m,shell_tags;tag=requested,autofix=false)
 end
 
 # Vertices of a half-space intersection {x : n̂ᵢ·x ≤ bᵢ} — triple-plane
@@ -2614,7 +2714,7 @@ function _model_occ_defeature_build(m::GeoModel,volume_tag,remove_tags;
     _occ_unbind_orphans!(kernel,Set(old_ids))
     _occ_invalidate_volume_tables!(m,vt)
     shell=_occ_solid_from_planes!(m,planes,bs,verts,caller)
-    return _model_occ_add_volume!(m,[shell])
+    return _model_occ_add_volume!(m,[shell];autofix=false)
 end
 
 # A volume whose shell was rebuilt in place keeps its kernel binding
@@ -2706,32 +2806,56 @@ function _occ_retag_result!(kernel,vid,caller;order=nothing)
             push!(used_outside,x)
         end
     end
+    keep(id)=id!=vid && haskey(kernel.shape_tags,id) && !(id in used_outside)
     tagmap=Dict{Int,Int}(); tagmap0=Dict{Int,Int}()
     for d in (2,1,0)
-        shapes=UInt64[id for id in order if id!=vid &&
-            kernel.shapes[id].dimension==d && haskey(kernel.shape_tags,id) &&
-            !(id in used_outside)]
-        isempty(shapes) && continue
-        olds=Int[kernel.shape_tags[id][2] for id in shapes]
-        for (id,t) in zip(shapes,olds)
-            _model_occ_entity_map_unbind!(kernel.entity_maps[d+3],t)
-            delete!(kernel.bindings,(d,t)); delete!(kernel.shape_tags,id)
-            push!(kernel.removed,(d,t))
-            d==0 && delete!(kernel.mirrored_points,t)
-        end
-        base=maximum((t for (dd,t) in keys(kernel.bindings) if dd==d);init=0)
-        kernel.maxima[d+3]=base
-        for (i,(id,t)) in enumerate(zip(shapes,olds))
-            _model_occ_bind_shape!(kernel,d,base+i,id,kernel.shapes[id])
-            d==1 && (tagmap[t]=base+i)
-            d==0 && (tagmap0[t]=base+i)
-        end
+        moved=_occ_rebind_in_order!(kernel,d,UInt64[id for id in order
+            if kernel.shapes[id].dimension==d && keep(id)])
+        d==1 && (tagmap=moved); d==0 && (tagmap0=moved)
     end
+    # its shells and wires as well, as `_bind` meets them: the solid's
+    # shells, then each face's wires in face order (a box fillet's next
+    # curve loop was 12 where Gmsh gives 8)
+    _occ_rebind_in_order!(kernel,-2,UInt64[s for s in kernel.shapes[vid].children
+                                           if keep(s)])
+    _occ_rebind_in_order!(kernel,-1,_occ_face_wires(kernel,UInt64[id for id in order
+        if kernel.shapes[id].dimension==2],keep))
     faces=Dict{UInt64,_ModelOCCShape}(id=>kernel.shapes[id] for id in closure
         if kernel.shapes[id].dimension in (1,2))
     _model_occ_rekey_pcurves!(kernel,faces,tagmap;tagmap0,caller)
     kernel.changed=true
     return nvt
+end
+
+# Release the tags of `shapes` (all of dimension `d`) and bind the shapes
+# again in that order above the highest tag of that dimension left (Gmsh's
+# `_bind` after `_unbind`). Returns old tag => new tag.
+function _occ_rebind_in_order!(kernel,d,shapes)
+    moved=Dict{Int,Int}()
+    isempty(shapes) && return moved
+    olds=Int[kernel.shape_tags[id][2] for id in shapes]
+    for (id,t) in zip(shapes,olds)
+        _model_occ_entity_map_unbind!(kernel.entity_maps[d+3],t)
+        delete!(kernel.bindings,(d,t)); delete!(kernel.shape_tags,id)
+        push!(kernel.removed,(d,t))
+        d==0 && delete!(kernel.mirrored_points,t)
+    end
+    base=maximum((t for (dd,t) in keys(kernel.bindings) if dd==d);init=0)
+    kernel.maxima[d+3]=base
+    for (i,(id,t)) in enumerate(zip(shapes,olds))
+        _model_occ_bind_shape!(kernel,d,base+i,id,kernel.shapes[id])
+        moved[t]=base+i
+    end
+    return moved
+end
+
+# The wires of `faces`, in face order, that `keep` accepts (each once).
+function _occ_face_wires(kernel,faces,keep)
+    out=UInt64[]
+    for f in faces, w in kernel.shapes[f].children
+        kernel.shapes[w].dimension==-1 && keep(w) && !(w in out) && push!(out,w)
+    end
+    return out
 end
 
 # Build a closed solid from an outward half-space set: per-plane
@@ -2775,7 +2899,7 @@ function _occ_solid_from_planes!(m::GeoModel,planes,bs,verts,caller)
     end
     length(face_tags)<4 && throw(ArgumentError(
         "$caller: kept faces do not close a solid"))
-    return _model_occ_add_surface_loop!(m,face_tags)
+    return _model_occ_add_surface_loop!(m,face_tags;autofix=false)
 end
 
 # Bind a surface loop from precomputed `(face id, rev)` uses — parallel to
@@ -2910,31 +3034,22 @@ function _occ_retag_results!(kernel,vids,orders,caller)
     end
     seqs=[o===nothing ? c : vcat(o,UInt64[x for x in c if !(x in o)])
           for (o,c) in zip(orders,closures)]
+    keep(id)=!(id in vids) && haskey(kernel.shape_tags,id) && !(id in used_outside)
     tagmap=Dict{Int,Int}(); tagmap0=Dict{Int,Int}()
     for d in (2,1,0)
         shapes=UInt64[]; taken=Set{UInt64}()
-        for (k,seq) in enumerate(seqs), id in seq
-            (id==vids[k] || id in taken || id in used_outside) && continue
-            kernel.shapes[id].dimension==d || continue
-            haskey(kernel.shape_tags,id) || continue
+        for seq in seqs, id in seq
+            (id in taken || kernel.shapes[id].dimension!=d || !keep(id)) && continue
             push!(taken,id); push!(shapes,id)
         end
-        isempty(shapes) && continue
-        olds=Int[kernel.shape_tags[id][2] for id in shapes]
-        for (id,t) in zip(shapes,olds)
-            _model_occ_entity_map_unbind!(kernel.entity_maps[d+3],t)
-            delete!(kernel.bindings,(d,t)); delete!(kernel.shape_tags,id)
-            push!(kernel.removed,(d,t))
-            d==0 && delete!(kernel.mirrored_points,t)
-        end
-        base=maximum((t for (dd,t) in keys(kernel.bindings) if dd==d);init=0)
-        kernel.maxima[d+3]=base
-        for (i,(id,t)) in enumerate(zip(shapes,olds))
-            _model_occ_bind_shape!(kernel,d,base+i,id,kernel.shapes[id])
-            d==1 && (tagmap[t]=base+i)
-            d==0 && (tagmap0[t]=base+i)
-        end
+        moved=_occ_rebind_in_order!(kernel,d,shapes)
+        d==1 && (tagmap=moved); d==0 && (tagmap0=moved)
     end
+    # shells and wires, solid by solid as `_multiBind` binds them
+    _occ_rebind_in_order!(kernel,-2,UInt64[s for vid in vids
+        for s in kernel.shapes[vid].children if keep(s)])
+    _occ_rebind_in_order!(kernel,-1,_occ_face_wires(kernel,UInt64[id for seq in seqs
+        for id in seq if kernel.shapes[id].dimension==2],keep))
     nvt=maximum((t for (d,t) in keys(kernel.bindings) if d==3);init=0)
     kernel.maxima[6]=nvt
     tags=Int[]

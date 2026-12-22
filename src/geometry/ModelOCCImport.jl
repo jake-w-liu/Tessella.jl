@@ -1020,6 +1020,12 @@ function _occ_import_step_face_structural(m,d,st,entities,fe,bounds,surf,
         end
         trimmed=length(wire_uses)>1 || !covers
         trimmed && (extra=merge(extra,(trimmed=true,)))
+        # OCCFace reports the box of a face's pcurves (ShapeAnalysis::
+        # GetFaceUVBounds) as its parameter bounds and projects onto it: a
+        # B-spline face trimmed by its wire keeps that box, as on the BREP
+        # and trim paths. (The square [1,2]^2 trimming the flat patch x=3u,
+        # y=3v reported [0,1]^2 and projected (0.5,0.5,1) off the face.)
+        (trimmed && nurbs) && (extra=merge(extra,(uvb=([umin,vmin],[umax,vmax]),)))
     end
     geometry=merge(base_g,(pcurves=pcurves,),extra)
     # `_occ_degenerate_point` reads the edge's `face` record for its
@@ -1335,7 +1341,7 @@ function _occ_import_step_solid(m,brep,entities,caller)
     end
     isempty(shell_tags) && throw(ArgumentError(
         "$caller: $(brep.kind) #$(brep.id) has no shells"))
-    return [(3,_model_occ_add_volume!(m,shell_tags))]
+    return [(3,_model_occ_add_volume!(m,shell_tags;autofix=false))]
 end
 
 # One shell entity (`OPEN_SHELL`/`CLOSED_SHELL`) of a surface root → the
@@ -1446,6 +1452,217 @@ function _occ_import_step_surfaces!(m,entities,out,caller,factors)
         ftag,_=_occ_import_step_face(m,d,st,kernel,_occ_step_geometry(entities,factors,e.id),e,
                                      curvekinds,caller)
         push!(out,(2,ftag))
+    end
+    return out
+end
+
+# ── free curves and points (GEOMETRIC_CURVE_SET) ────────────────────────────
+#
+# A wireframe representation's GEOMETRIC_CURVE_SET / GEOMETRIC_SET lists free
+# curves and points (Gmsh 4.15.2 writes its free curves so, one TRIMMED_CURVE
+# per curve). OpenCASCADE's reader makes every curve one edge with its own end
+# vertices and every point a vertex; `_multiBind` binds them after the solids
+# and faces, curves before points.
+
+_occ_step_curve_set(kind)=kind=="GEOMETRIC_CURVE_SET" || kind=="GEOMETRIC_SET"
+
+# Move imported roots by an assembly occurrence's placement and name them by
+# its product path (Gmsh 4.15.2 names the solids only: free curves and
+# points of a wireframe product stay unnamed).
+function _occ_step_place_roots!(m,roots,occ,caller;name=true)
+    if occ.rotation!=BRep._STEP_OCCURRENCE_IDENTITY[1] ||
+            occ.translation!=BRep._STEP_OCCURRENCE_IDENTITY[2]
+        R=occ.rotation
+        linear=(R[1][1],R[1][2],R[1][3],R[2][1],R[2][2],R[2][3],
+                R[3][1],R[3][2],R[3][3])
+        t=_AffineTransform(linear,occ.translation,
+            NTuple{16,Float64}[],(linear=linear,loc=occ.translation))
+        _model_occ_transform!(m,roots,t,caller)
+    end
+    if name
+        for r in roots
+            m.entity_names[r]=occ.name
+        end
+    end
+    return roots
+end
+
+# A trim value of a TRIMMED_CURVE in the basis curve's parameter: the
+# PARAMETER_VALUE or the projection of the CARTESIAN_POINT, the master
+# representation's kind first (`StepToGeom::MakeTrimmedCurve`).
+function _occ_import_trim_parameter(entities,trim,cartesian,project,caller)
+    items=trim isa Vector ? trim : Any[trim]
+    for pass in (cartesian ? (:point,:parameter) : (:parameter,:point)), item in items
+        if pass===:parameter
+            item isa BRep.StepEntity && item.kind=="PARAMETER_VALUE" &&
+                length(item.args)==1 && item.args[1] isa Real &&
+                !(item.args[1] isa Bool) && isfinite(item.args[1]) &&
+                return Float64(item.args[1])
+        else
+            item isa BRep.StepEntity && continue
+            p=BRep._deref_point(entities,item)
+            p===nothing || return project(p)
+        end
+    end
+    throw(ArgumentError("$caller: TRIMMED_CURVE trim has no parameter or point"))
+end
+
+# One free curve entity → its bound edge tag. The edge follows OpenCASCADE's
+# Geom_TrimmedCurve: on a line or a B-spline it runs from the first trim to
+# the second, whatever the sense flag (U1 > U2 reverses the basis); on a
+# circle or an ellipse it runs from the first trim to the second with the
+# basis' direction (sense .T.) or against it (.F.), the start brought into
+# [0, 2π) and the span into (0, 2π] (ElCLib::AdjustPeriodic).
+function _occ_import_free_curve!(m,entities,curve,caller)
+    kernel=m.occ_kernel
+    trims=nothing; sense=true; cartesian=false
+    if curve.kind=="TRIMMED_CURVE"
+        length(curve.args)==6 || throw(ArgumentError(
+            "$caller: TRIMMED_CURVE #$(curve.id) is truncated"))
+        basis=BRep._deref_entity(entities,curve.args[2])
+        basis===nothing && throw(ArgumentError(
+            "$caller: TRIMMED_CURVE #$(curve.id) references a missing basis curve"))
+        flag=BRep._brep_enum(curve.args[5])
+        flag===nothing && throw(ArgumentError(
+            "$caller: TRIMMED_CURVE #$(curve.id) has no sense flag"))
+        trims=(curve.args[3],curve.args[4]); sense=flag
+        cartesian=curve.args[6]==".CARTESIAN."
+        curve=basis
+    end
+    geometry=kind=nothing; ends=nothing
+    if curve.kind=="LINE"
+        trims===nothing && throw(ArgumentError(
+            "$caller: LINE #$(curve.id) of a curve set is unbounded"))
+        length(curve.args)>=3 || throw(ArgumentError("$caller: LINE #$(curve.id) is truncated"))
+        o=BRep._deref_point(entities,curve.args[2])
+        vec=BRep._deref_entity(entities,curve.args[3])
+        (o!==nothing && vec!==nothing && vec.kind=="VECTOR" && length(vec.args)>=3 &&
+         vec.args[3] isa Real) ||
+            throw(ArgumentError("$caller: LINE #$(curve.id) is malformed"))
+        dir=BRep._brep_vunit(BRep._deref_direction(entities,vec.args[2]),caller)
+        # Geom_Line's parameter is the distance along the unit direction;
+        # the STEP parameter counts the vector's magnitude (a length)
+        scale=Float64(vec.args[3])*(entities isa _OCCStepGeometry ? entities.factor : 1.0)
+        (isfinite(scale) && scale>0) || throw(ArgumentError(
+            "$caller: LINE #$(curve.id) has a non-positive vector magnitude"))
+        onto_line=p->BRep._brep_vdot(BRep._brep_vsub(p,o),dir)/scale
+        ta=scale*_occ_import_trim_parameter(entities,trims[1],cartesian,onto_line,caller)
+        tb=scale*_occ_import_trim_parameter(entities,trims[2],cartesian,onto_line,caller)
+        abs(tb-ta)>_OCC_CONFUSION || throw(ArgumentError(
+            "$caller: TRIMMED_CURVE over LINE #$(curve.id) is empty"))
+        if ta>tb
+            dir=(-dir[1],-dir[2],-dir[3]); ta,tb=-ta,-tb
+        end
+        geometry=(occ=:line,origin=o,dir=dir,t0=ta,t1=tb)
+        kind=:line
+        ends=(ntuple(i->o[i]+ta*dir[i],3),ntuple(i->o[i]+tb*dir[i],3))
+    elseif curve.kind in ("CIRCLE","ELLIPSE")
+        ellipse=curve.kind=="ELLIPSE"
+        C,n,X,Y,r=_occ_import_conic(entities,curve,caller;r2=ellipse)
+        rx,ry=ellipse ? r : (r,r)
+        (isfinite(rx) && isfinite(ry) && rx>0 && ry>0) || throw(ArgumentError(
+            "$caller: $(curve.kind) #$(curve.id) radii must be finite and positive"))
+        unit=entities isa _OCCStepGeometry ? entities.angle : 1.0
+        g=(center=C,X=X,Y=Y)
+        onto_conic=p->_occ_import_theta(g,p;rx=rx,ry=ry)/unit
+        ta,tb=0.0,_OCC_TWO_PI
+        if trims!==nothing
+            a=unit*_occ_import_trim_parameter(entities,trims[1],cartesian,onto_conic,caller)
+            b=unit*_occ_import_trim_parameter(entities,trims[2],cartesian,onto_conic,caller)
+            if !sense
+                # the reversed conic (Z and Y negated) runs s = 2π − t
+                n=(-n[1],-n[2],-n[3]); Y=(-Y[1],-Y[2],-Y[3])
+                a,b=_OCC_TWO_PI-a,_OCC_TWO_PI-b
+            end
+            ta=mod(a,_OCC_TWO_PI)
+            _OCC_TWO_PI-ta<1e-9 && (ta-=_OCC_TWO_PI)
+            span=mod(b-ta,_OCC_TWO_PI)
+            span<1e-9 && (span=_OCC_TWO_PI)
+            tb=ta+span
+        end
+        geometry=ellipse ?
+            (occ=:ellipse,center=C,X=X,Y=Y,n=n,rx=rx,ry=ry,t0=ta,t1=tb) :
+            (occ=:circle,center=C,X=X,Y=Y,n=n,r=rx,t0=ta,t1=tb)
+        kind=ellipse ? :ellipse : :circle
+        point=t->(sc=sincos(t); ntuple(i->C[i]+rx*sc[2]*X[i]+ry*sc[1]*Y[i],3))
+        ends=tb-ta==_OCC_TWO_PI ? (point(ta),) : (point(ta),point(tb))
+    else
+        nc=if curve.kind=="POLYLINE"
+            refs=length(curve.args)>=2 ? curve.args[2] : nothing
+            pts=refs isa Vector ? [BRep._deref_point(entities,r) for r in refs] : nothing
+            (pts===nothing || length(pts)<2 || any(isnothing,pts)) && throw(ArgumentError(
+                "$caller: POLYLINE #$(curve.id) needs two or more points"))
+            k=length(pts)
+            NURBS.NURBSCurve(1,Float64[0.0;0.0:Float64(k-1);Float64(k-1)],
+                             NTuple{3,Float64}[p for p in pts],ones(k))
+        else
+            BRep._step_nurbs_curve(curve,entities)
+        end
+        nc===nothing && throw(ArgumentError(
+            "$caller: free curve #$(curve.id) is a $(curve.kind); only LINE, " *
+            "CIRCLE, ELLIPSE, POLYLINE and B-spline curves import"))
+        cv=_ModelOCCNURBSCurve(:bspline,nc)
+        lo,hi=_model_occ_curve_bounds(cv)
+        closed=_model_occ_vertices_coincide(first(_model_occ_curve_d2(cv,lo)),
+                                            first(_model_occ_curve_d2(cv,hi)))
+        ta,tb=lo,hi
+        if trims!==nothing
+            onto_curve=p->_model_occ_curve_project(cv,p,lo,hi)[1]
+            # out-of-range trims are clamped to the domain, as OpenCASCADE does
+            ta=clamp(_occ_import_trim_parameter(entities,trims[1],cartesian,onto_curve,caller),lo,hi)
+            tb=clamp(_occ_import_trim_parameter(entities,trims[2],cartesian,onto_curve,caller),lo,hi)
+            # on a closed curve the other order (or the other sense) crosses
+            # its seam; a full trim with equal ends is the whole curve
+            if closed && abs(tb-ta)<=1e-9*max(1.0,hi-lo)
+                ta,tb=lo,hi
+            elseif closed && (ta<tb)!=sense
+                throw(ArgumentError("$caller: TRIMMED_CURVE over the closed " *
+                    "$(curve.kind) #$(curve.id) runs across its seam; only trims " *
+                    "within its parameter domain import"))
+            end
+            abs(tb-ta)>1e-9*max(1.0,hi-lo) || throw(ArgumentError(
+                "$caller: TRIMMED_CURVE over $(curve.kind) #$(curve.id) is empty"))
+            if ta>tb
+                T=nc.knots[1]+nc.knots[end]
+                cv=_ModelOCCNURBSCurve(:bspline,_occ_import_reverse_nurbs(nc))
+                ta,tb=T-ta,T-tb
+            end
+        end
+        geometry=(occ=:copied_curve,curve=cv,t0=ta,t1=tb)
+        kind=:copied_curve
+        pa=first(_model_occ_curve_d2(cv,ta)); pb=first(_model_occ_curve_d2(cv,tb))
+        ends=_model_occ_vertices_coincide(pa,pb) ? (pa,) : (pa,pb)
+    end
+    tags=[_model_occ_add_point!(m,p[1],p[2],p[3]) for p in ends]
+    ids=UInt64[kernel.bindings[(0,t)] for t in tags]
+    length(ids)==1 && push!(ids,ids[1])
+    allocated=_model_occ_next_tag(kernel,1,-1,caller)
+    id=only(_model_occ_reserve_shapes(kernel,1,caller))
+    _model_occ_bind_shape!(kernel,1,allocated,id,
+        _ModelOCCShape(1,(kind=kind,geometry=geometry),ids))
+    kernel.next_shape=id+UInt64(1)
+    return allocated
+end
+
+# The free curves (`points=false`) or points (`true`) of one curve set.
+function _occ_import_curve_set!(m,entities,set,points,caller)
+    i=BRep._skip_name(set.args)
+    elements=i<=length(set.args) ? set.args[i] : nothing
+    elements isa Vector || throw(ArgumentError(
+        "$caller: $(set.kind) #$(set.id) element list is malformed"))
+    out=Tuple{Int,Int}[]
+    for ref in elements
+        item=BRep._deref_entity(entities,ref)
+        item===nothing && throw(ArgumentError(
+            "$caller: $(set.kind) #$(set.id) references a missing element"))
+        if item.kind=="CARTESIAN_POINT"
+            points || continue
+            p=BRep._deref_point(entities,ref)
+            p===nothing && throw(ArgumentError("$caller: malformed STEP point #$(item.id)"))
+            push!(out,(0,_model_occ_add_point!(m,p[1],p[2],p[3])))
+        elseif !points
+            push!(out,(1,_occ_import_free_curve!(m,entities,item,caller)))
+        end
     end
     return out
 end
@@ -1611,11 +1828,13 @@ function _occ_step_place!(occurrences,entities,children,rep,R,t,path,depth)
     depth>64 && throw(ArgumentError("OCC.importShapes: STEP assembly nesting exceeds 64"))
     entity=get(entities,rep,nothing)
     if entity!==nothing && length(entity.args)>=2 && entity.args[2] isa Vector
-        for item in entity.args[2]
-            solid=BRep._deref_entity(entities,item)
-            solid===nothing && continue
-            solid.kind in BRep._STEP_BREP_SOLID_KINDS || continue
-            push!(occurrences,_OCCStepOccurrence(solid,R,t,path))
+        # solids and free curve/point sets alike are placed by the path
+        for ref in entity.args[2]
+            item=BRep._deref_entity(entities,ref)
+            item===nothing && continue
+            (item.kind in BRep._STEP_BREP_SOLID_KINDS ||
+             _occ_step_curve_set(item.kind)) || continue
+            push!(occurrences,_OCCStepOccurrence(item,R,t,path))
         end
     end
     list=get(children,rep,nothing)
@@ -1661,7 +1880,7 @@ function _model_occ_import_shapes(m::GeoModel,path;highest_dim_only=true,
     end
     scratch=_occ_import_staging(m)
     roots=selected=="iges" ?
-        _model_occ_import_iges(scratch,path;highest_dim_only=false,caller) :
+        _model_occ_import_iges(scratch,path;highest_dim_only,caller) :
         _model_occ_import_step(scratch,path,caller;highest_dim_only)
     result=_occ_import_results(scratch,roots,highest_dim_only,caller)
     m.occ_kernel=scratch.occ_kernel
@@ -1678,36 +1897,35 @@ function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false)
                  if e.kind in BRep._STEP_BREP_SOLID_KINDS]; by=e->e.id)
     out=Tuple{Int,Int}[]
     representations=(BRep._STEP_OCCURRENCE_REPRESENTATIONS...,
-                     "MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
+                     "MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
+                     "GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION")
     factors,representation_factors=BRep._step_representation_units(
             entities,representations,NTuple{2,Float64}) do units
         (units["LENGTH_UNIT"].factor,get(units,"PLANE_ANGLE_UNIT",(factor=1.0,)).factor)
     end
     occurrences=_occ_step_assembly_occurrences(entities,representation_factors)
+    # free curve and point sets with their placement (`nothing`: unplaced)
+    curve_sets=Tuple{BRep.StepEntity,Union{Nothing,_OCCStepOccurrence}}[]
     if occurrences===nothing
         for brep in breps
             geometry=_occ_step_geometry(entities,factors,brep.id)
             append!(out,_occ_import_step_solid(m,brep,geometry,caller))
+        end
+        for e in sort!([e for e in values(entities) if _occ_step_curve_set(e.kind)];
+                       by=e->e.id)
+            push!(curve_sets,(e,nothing))
         end
     else
         # an assembly: every placed instance of a part is a solid of its own,
         # moved by the transforms along its product path, in the order of
         # the usages (examples/boolean/as1-tu-203.stp: 5 parts, 18 solids)
         for occ in occurrences
+            if _occ_step_curve_set(occ.brep.kind)
+                push!(curve_sets,(occ.brep,occ)); continue
+            end
             geometry=_occ_step_geometry(entities,factors,occ.brep.id)
             solids=_occ_import_step_solid(m,occ.brep,geometry,caller)
-            if occ.rotation!=BRep._STEP_OCCURRENCE_IDENTITY[1] ||
-                    occ.translation!=BRep._STEP_OCCURRENCE_IDENTITY[2]
-                R=occ.rotation
-                linear=(R[1][1],R[1][2],R[1][3],R[2][1],R[2][2],R[2][3],
-                        R[3][1],R[3][2],R[3][3])
-                t=_AffineTransform(linear,occ.translation,
-                    NTuple{16,Float64}[],(linear=linear,loc=occ.translation))
-                _model_occ_transform!(m,solids,t,caller)
-            end
-            for s in solids
-                m.entity_names[s]=occ.name
-            end
+            _occ_step_place_roots!(m,solids,occ,caller)
             append!(out,solids)
         end
     end
@@ -1720,10 +1938,22 @@ function _model_occ_import_step(m::GeoModel,path,caller;highest_dim_only=false)
     # is consumed for it either.
     (highest_dim_only && !isempty(out)) ||
         _occ_import_step_surfaces!(m,entities,out,caller,factors)
+    # Free curves, then free points: `_multiBind`'s edge and vertex tiers,
+    # each reached only below an empty higher tier when highestDimOnly is set.
+    for points in (false,true)
+        (highest_dim_only && !isempty(out)) && break
+        for (set,occ) in curve_sets
+            got=_occ_import_curve_set!(m,_occ_step_geometry(entities,factors,set.id),
+                                       set,points,caller)
+            isempty(got) && continue
+            occ===nothing || _occ_step_place_roots!(m,got,occ,caller;name=false)
+            append!(out,got)
+        end
+    end
     isempty(out) && throw(ArgumentError(
         "$caller: no MANIFOLD_SOLID_BREP/FACETED_BREP/BREP_WITH_VOIDS " *
-        "or SHELL_BASED_SURFACE_MODEL/OPEN_SHELL/face roots found " *
-        "in $path"))
+        "or SHELL_BASED_SURFACE_MODEL/OPEN_SHELL/face roots or free " *
+        "curves and points (GEOMETRIC_CURVE_SET) found in $path"))
     return out
 end
 

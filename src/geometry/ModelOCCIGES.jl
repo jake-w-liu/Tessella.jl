@@ -703,6 +703,16 @@ function _occ_iges_surf120!(ctx::_OCCIgesCtx,de::Int,rec;
                 plc=_occ_iges_xf_plc!(ctx,xf,center,axis,X)
                 return _occ_iges_ent!(ctx,"TOROIDAL_SURFACE",
                     ("",(:ref,plc),R,rl)).id
+            elseif R<=ctol && !bounded_root
+                # An arc centred on the axis sweeps a sphere (a Gmsh-written
+                # sphere, hemisphere or cap): the analytic record gives the
+                # exact box and the analytic seam and pole pcurves.
+                center=(A0[1]+axis[1]*axial,A0[2]+axis[2]*axial,
+                        A0[3]+axis[3]*axial)
+                plc=_occ_iges_xf_plc!(ctx,xf,center,axis,
+                    BRep._brep_default_x(axis,caller))
+                return _occ_iges_ent!(ctx,"SPHERICAL_SURFACE",
+                    ("",(:ref,plc),rl)).id
             end
         end
     end
@@ -1280,6 +1290,12 @@ function _occ_iges_surface_poles(ctx::_OCCIgesCtx,surf_ent::Int)
     if ent.kind=="CONICAL_SURFACE" && Float64(ent.args[3])==0.0
         plc=BRep._deref_entity(ctx.entities,ent.args[2])
         push!(poles,BRep._deref_point(ctx.entities,plc.args[2]))
+    elseif ent.kind=="SPHERICAL_SURFACE"
+        plc=BRep._deref_entity(ctx.entities,ent.args[2])
+        C=BRep._deref_point(ctx.entities,plc.args[2])
+        z=BRep._deref_direction(ctx.entities,plc.args[3])
+        r=Float64(ent.args[3])
+        push!(poles,ntuple(i->C[i]+r*z[i],3),ntuple(i->C[i]-r*z[i],3))
     elseif ent.kind in ("B_SPLINE_SURFACE_WITH_KNOTS","COMPLEX")
         ns=BRep._step_nurbs_surface(ent,ctx.entities)
         ns===nothing && return poles
@@ -1591,12 +1607,93 @@ function _occ_iges_face510_loops!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
     return surf_de,loops,outer
 end
 
+# Whether the synthesized surface of IGES surface entity `de` turns its
+# normal the IGES way. OpenCASCADE orients a 120 face by dS/dt x dS/dtheta
+# (t along the generatrix, theta about the axis) and a 122 face by
+# dS/du x dS/dv (directrix tangent x generatrix): Gmsh 4.15.2 reports the
+# outward normal of a Gmsh-written sphere and the inward one of a half
+# revolve whose line runs along its axis direction. The tensor revolve
+# runs (theta,t), the opposite turn, and the analytic records carry their
+# own outward normals, so those are compared at a point of the surface.
+function _occ_iges_surface_agrees(ctx::_OCCIgesCtx,de::Int,surf_ent::Int)
+    t=get(ctx.types,de,0)
+    t in (120,122) || return true
+    ent=ctx.entities[surf_ent]
+    tensor=ent.kind in ("B_SPLINE_SURFACE_WITH_KNOTS","COMPLEX")
+    # the IGES point and normal (model space), and the record's own normal
+    caller=ctx.caller
+    rec=BRep._iges_rec(ctx.params,ctx.bad,de,caller)
+    xf=_occ_iges_xf(ctx,de)
+    if t==120
+        tensor && return false
+        p1,p2=_occ_iges_line_ends(ctx,BRep._iges_param_int(rec,2,caller,
+            "revolution axis"))
+        a=BRep._brep_vunit(BRep._brep_vsub(p2,p1),caller)
+        gen=_occ_iges_generatrix_nurbs(ctx,BRep._iges_param_int(rec,3,caller,
+            "revolution generatrix"))
+        lo,hi=gen.knots[gen.degree+1],gen.knots[end-gen.degree]
+        point,tangent,_=_model_occ_curve_d2(_ModelOCCNURBSCurve(:bspline,gen),
+            lo/2+hi/2)
+        # rotate to the start angle (Rodrigues) about the axis through p1
+        sn,cs=sincos(rec[4])
+        turn(v)=(c=BRep._brep_vcross(a,v);d=BRep._brep_vdot(a,v);
+            ntuple(i->v[i]*cs+c[i]*sn+a[i]*d*(1-cs),3))
+        rel=turn(BRep._brep_vsub(point,p1))
+        P=(p1[1]+rel[1],p1[2]+rel[2],p1[3]+rel[3])
+        St=turn(tangent);Sθ=BRep._brep_vcross(a,rel)
+        normal=BRep._brep_vcross(BRep._iges_xf_apply(xf,St,false),
+                                 BRep._iges_xf_apply(xf,Sθ,false))
+    else
+        tensor && return true
+        gde=BRep._iges_param_int(rec,2,caller,"tabulated cylinder generatrix")
+        start=_occ_iges_curve_start(ctx,gde)
+        gt=get(ctx.types,gde,0)
+        tangent=if gt==110
+            q1,q2=_occ_iges_line_ends(ctx,gde);BRep._brep_vsub(q2,q1)
+        else                                    # 100: counterclockwise
+            grec=BRep._iges_rec(ctx.params,ctx.bad,gde,caller)
+            C=_occ_iges_pt(ctx,gde,(grec[3],grec[4],grec[2]))
+            BRep._brep_vcross(_occ_iges_dv(ctx,gde,(0.0,0.0,1.0)),
+                              BRep._brep_vsub(start,C))
+        end
+        d=BRep._brep_vsub((rec[3],rec[4],rec[5]),start)
+        P=start
+        normal=BRep._brep_vcross(BRep._iges_xf_apply(xf,tangent,false),
+                                 BRep._iges_xf_apply(xf,d,false))
+    end
+    P=BRep._iges_xf_apply(xf,P,true)
+    plc=BRep._deref_entity(ctx.entities,ent.args[2])
+    loc,axis,_,_=_occ_import_placement(ctx.entities,plc,caller)
+    rel=BRep._brep_vsub(P,loc)
+    h=BRep._brep_vdot(rel,axis)
+    radial=(rel[1]-h*axis[1],rel[2]-h*axis[2],rel[3]-h*axis[3])
+    own=if ent.kind=="PLANE"
+        axis
+    elseif ent.kind=="CYLINDRICAL_SURFACE"
+        radial
+    elseif ent.kind=="CONICAL_SURFACE"
+        r=BRep._brep_vunit(radial,caller);ta=tan(Float64(ent.args[4]))
+        (r[1]-ta*axis[1],r[2]-ta*axis[2],r[3]-ta*axis[3])
+    elseif ent.kind=="TOROIDAL_SURFACE"
+        r=BRep._brep_vunit(radial,caller);R=Float64(ent.args[3])
+        BRep._brep_vsub(rel,(R*r[1],R*r[2],R*r[3]))
+    elseif ent.kind=="SPHERICAL_SURFACE"
+        rel
+    else
+        throw(ArgumentError("$caller: IGES surface #$de is synthesized as " *
+            "an unexpected $(ent.kind)"))
+    end
+    return BRep._brep_vdot(normal,own)>0
+end
+
 # The ADVANCED_FACE id of one IGES face over `surf_de`: its loops' uses,
-# or the surface's natural wire (`loops === :natural`).
+# or the surface's natural wire (`loops === :natural`). `sense` is relative
+# to the IGES surface's normal.
 function _occ_iges_face_entity!(ctx::_OCCIgesCtx,synth::_OCCIgesSynth,
                                 surf_de::Int,loops,outer::Int,sense::Bool)
     caller=ctx.caller
     surf_ent=_occ_iges_surface_ent!(ctx,surf_de)
+    sense=sense==_occ_iges_surface_agrees(ctx,surf_de,surf_ent)
     if loops===:natural
         ent=ctx.entities[surf_ent]
         uses=if ent.kind in ("B_SPLINE_SURFACE_WITH_KNOTS","COMPLEX")
@@ -1713,7 +1810,7 @@ function _occ_iges_surface_root_entity!(ctx::_OCCIgesCtx,de::Int)
             "surfaces bind without a bounded-face wrapper"))
     end
     return _occ_iges_synth_face!(ctx,synth,surf_ent,[uses];outer=1,
-        sense=true).id
+        sense=_occ_iges_surface_agrees(ctx,de,surf_ent)).id
 end
 
 # A free curve root → the EDGE_CURVE ids of its edges, appended to `out`
