@@ -240,3 +240,18 @@ end
     end
     @test bytes(2000)<=2bytes(10)
 end
+
+# The box of the poles is larger than Gmsh's, and the default size and the
+# tolerance of the 1-D mesh follow from it. Boxes and nodes of Gmsh 4.15.2.
+@testset "box and nodes of a spline through $n points" for (n,nodes,box) in (
+        (4,16,(0.9999999,-0.7568025953079281,-0.8489119511161476,4.0000001,0.9823033907514322,1.2400406475184766)),
+        (30,129,(0.9999999,-1.1184307452821058,-1.110718871129734,30.0000001,1.1013654004299671,1.1106013533827885)))
+    occ=_occ_setup()
+    A.option("General.Terminal",0)
+    spline=occ.add_spline([occ.add_point(k,sin(k),cos(2k)) for k in 1:n])
+    occ.synchronize()
+    @test all(isapprox.(A.model.get_bounding_box(1,spline),box;atol=1e-12))
+    A.option("Mesh.MeshSizeMax",0.5)
+    A.mesh.generate(1)
+    @test length(A.mesh.get_nodes()[1])==nodes
+end

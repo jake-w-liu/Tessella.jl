@@ -28,8 +28,13 @@ end
 # break and span midpoint of the range.
 function _model_occ_copied_curve_bbox(rec)
     curve=rec.curve
-    curve isa _ModelOCCSectionCurve || return _model_occ_curve_bbox(curve)
     lo,hi=minmax(Float64(rec.t0),Float64(rec.t1))
+    if curve isa _ModelOCCNURBSCurve
+        a,b=_model_occ_curve_bounds(curve)
+        a<=lo<hi<=b && (lo-a>1e-9 || b-hi>1e-9) && (curve=_ModelOCCNURBSCurve(
+            curve.family,_occ_iges_nurbs_segment(curve.curve,lo,hi)))
+    end
+    curve isa _ModelOCCSectionCurve || return _model_occ_curve_bbox(curve)
     ts=vcat(Float64[lo],_model_occ_curve_panels(curve,lo,hi),Float64[hi])
     bounds=_MODEL_EMPTY_BOUNDS
     for i in eachindex(ts)
