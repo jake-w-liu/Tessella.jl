@@ -634,6 +634,45 @@ struct _ModelNativeGroupRun
     pending::Set{Int}
 end
 
+# FindConnectedRegions on the whole model (`_model_region_groups`): the sorted
+# boundary Surfaces of each Region, the meshed Regions connected to it, and
+# the Surfaces that bound any Region.
+struct _ModelRegionGroups
+    faces::Dict{Int,Vector{Int}}
+    groups::Dict{Int,Vector{Int}}
+    bounding::Set{Int}
+end
+
+# The longest (or shortest) edge at each vertex of each model face
+# (`_model_face_sizes`). Entries of one vertex are linked: `first[uid]` is
+# the last one added, `next[i]` the one before entry `i`, 0 ends the list.
+struct _ModelFaceSizes
+    minimize::Bool
+    first::Dict{UInt64,Int32}
+    next::Vector{Int32}
+    faces::Vector{Int}
+    edges::Vector{Float64}
+end
+
+# What the Regions of one volume pass share. Each part reads the whole model,
+# so a pass over many Regions must build it once, not once per Region. The
+# pass is known by its mesh input and lives in the task's
+# `:tessella_native_group_fills`, which generate opens and drops.
+mutable struct _ModelVolumePass
+    const input::_ModelMeshAuthority
+    const runs::Dict{Vector{Int},_ModelNativeGroupRun}
+    regions::Union{Nothing,_ModelRegionGroups}
+    face_sizes::Union{Nothing,_ModelFaceSizes}
+end
+
+function _model_volume_pass(input::_ModelMeshAuthority)
+    pass=get(task_local_storage(),:tessella_native_group_fills,nothing)
+    pass isa _ModelVolumePass && pass.input===input && return pass
+    pass=_ModelVolumePass(input,Dict{Vector{Int},_ModelNativeGroupRun}(),nothing,nothing)
+    task_local_storage(:tessella_native_group_fills,pass)
+    return pass
+end
+
 function _model_volume_embeds_only_faces(m,r::Int)
     for (d,_) in get(m.embeds,(3,r),NTuple{2,Int}[])
         d==2 || return false
@@ -652,21 +691,14 @@ function _model_native_group_fill(m,t,caller;_mesh_input,options,births,initial_
     _MODEL_NATIVE_GROUP_FILL[] || return nothing
     initial_geometry.native_node_tags===nothing && return nothing
     _mesh_input isa _ModelMeshAuthority || return nothing
-    group=_model_hxt_group(m,t,caller)
+    group=_model_hxt_group(m,t,caller;_mesh_input)
     length(group)==1 && !_model_volume_embeds_a_face(m,t) && return nothing
-    for r in group
-        _model_volume_embeds_only_faces(m,r) || return nothing
-    end
-    cache=get(task_local_storage(),:tessella_native_group_fills,nothing)
-    if !(cache isa Tuple && cache[1]===_mesh_input)
-        cache=(_mesh_input,Dict{Vector{Int},_ModelNativeGroupRun}())
-        task_local_storage(:tessella_native_group_fills,cache)
-    end
-    runs=cache[2]::Dict{Vector{Int},_ModelNativeGroupRun}
+    runs=_model_volume_pass(_mesh_input).runs
     run=get(runs,group,nothing)
     if run===nothing
         cells=try
-            _model_native_group_cells(m,group,caller;_mesh_input,options,births)
+            all(r->_model_volume_embeds_only_faces(m,r),group) ?
+                _model_native_group_cells(m,group,caller;_mesh_input,options,births) : nothing
         catch error
             error isa ModelNativeTetgenArena.Unsupported || rethrow()
             nothing
@@ -703,12 +735,11 @@ end
 # meshGRegionBoundaryRecovery numbers TetGen's input points in MVertex
 # order (the UIDs) and hands it the faces as a GEntityPtrLessThan set.
 function _model_native_group_cells(m,group::Vector{Int},caller;_mesh_input,options,births)
-    region_faces=Dict{Int,Vector{Int}}()
+    regions=_model_region_groups(m,caller;_mesh_input)
+    region_faces=regions.faces
     surfaces=Int[]
     for r in group
-        own=sort!(unique!(abs.(_model_volume_boundary_surfaces(m,r,caller))))
-        region_faces[r]=own
-        append!(surfaces,own)
+        append!(surfaces,region_faces[r])
         for (d,e) in get(m.embeds,(3,r),NTuple{2,Int}[])
             d==2 && push!(surfaces,e)
         end
@@ -716,10 +747,7 @@ function _model_native_group_cells(m,group::Vector{Int},caller;_mesh_input,optio
     sort!(unique!(surfaces))
     # buildFaceSearchStructure: the faces of every Region of the model stop
     # the classification; embedded faces do not.
-    barrier=Set{Int}()
-    for v in keys(m.volumes)
-        union!(barrier,abs.(_model_volume_boundary_surfaces(m,v,caller)))
-    end
+    barrier=regions.bounding
     coordinate=Dict{UInt64,NTuple{3,Float64}}()
     faces=NTuple{3,UInt64}[]
     marks=Int[]

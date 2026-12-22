@@ -171,4 +171,142 @@ BooleanFragments{ Volume{1}; Delete; }{ Surface{18}; Delete; }
         A.finalize()
     end
 end
+
+# What a volume pass reads from the whole model is read once for the pass, not
+# once per Region (512 cubes: 14.6 GB and 19 s, now 0.9 GB and 2.4 s). The
+# sizes at the model's faces (setLcs) are compared with a fold for one Region
+# at a time from the faces' cut meshes.
+function size_fold(m, t, uids, authority, minimize)
+    M = Tessella.Model
+    own = Set(abs.(M._model_volume_boundary_surfaces(m, t, "test")))
+    union!(own, [e for (d, e) in get(m.embeds, (3, t), NTuple{2,Int}[]) if d == 2])
+    rows = Dict(uid => Int32(row) for (row, uid) in enumerate(uids))
+    sizes = Dict{Int32,Float64}()
+    for s in keys(m.surfaces)
+        s in own && continue
+        mesh = M._model_mesh_product(authority, 2, s; caller="test", producer_order=true, shared=true)
+        tags = mesh.entity_data.external_node_tags
+        for face in M._volume_boundary_faces(mesh), (i, j) in ((1, 2), (2, 3), (3, 1))
+            x, y = mesh.coords[:, face[i]], mesh.coords[:, face[j]]
+            edge = sqrt((x[1] - y[1])^2 + (x[2] - y[2])^2 + (x[3] - y[3])^2)
+            for node in (face[i], face[j])
+                row = get(rows, tags[node], Int32(0))
+                row == 0 && continue
+                sizes[row] = haskey(sizes, row) ? (minimize ? min : max)(sizes[row], edge) : edge
+            end
+        end
+    end
+    return sizes
+end
+
+@testset "A volume pass reads the model once" begin
+    M = Tessella.Model
+    path = joinpath(mktempdir(), "pass.geo")
+    # quadrangles on two faces of Volume 2, a third Region apart from the others
+    write(path, SHEET2 * """
+    Recombine Surface{7, 11};
+    Point(31) = {4, 0, 0, lc}; Point(32) = {5, 0, 0, lc}; Point(33) = {4, 1, 0, lc}; Point(34) = {4, 0, 1, lc};
+    Line(31) = {31, 32}; Line(32) = {32, 33}; Line(33) = {33, 31};
+    Line(34) = {31, 34}; Line(35) = {32, 34}; Line(36) = {33, 34};
+    Curve Loop(31) = {31, 32, 33}; Plane Surface(31) = {31};
+    Curve Loop(32) = {31, 35, -34}; Plane Surface(32) = {32};
+    Curve Loop(33) = {32, 36, -35}; Plane Surface(33) = {33};
+    Curve Loop(34) = {33, 34, -36}; Plane Surface(34) = {34};
+    Surface Loop(3) = {31, 32, 33, 34}; Volume(3) = {3};
+    """)
+    A.initialize()
+    try
+        A.option("General.Terminal", 0)
+        A.open(path)
+        A.mesh.generate(2)
+        m = A._with_model(identity)
+        authority = m.meshing.mesh_authority
+        uids = authority.mesh.entity_data.external_node_tags
+        @test any(block.msh == 3 for block in authority.mesh.blocks)
+        task_local_storage(:tessella_native_group_fills, nothing) do
+            for minimize in (false, true)
+                for t in 1:3
+                    sizes = M._model_volume_model_face_sizes(m, t, nothing, uids, authority, minimize, "test")
+                    @test sizes == size_fold(m, t, uids, authority, minimize)
+                    @test !isempty(sizes)
+                end
+                table = M._model_volume_pass(authority).face_sizes
+                @test table === M._model_face_sizes(m, authority, minimize)
+            end
+            first_group = M._model_hxt_group(m, 1, "test"; _mesh_input=authority)
+            @test first_group == [1, 2]
+            @test M._model_hxt_group(m, 2, "test"; _mesh_input=authority) === first_group
+            @test M._model_hxt_group(m, 3, "test"; _mesh_input=authority) == [3]
+            pass = M._model_volume_pass(authority)
+            @test pass.regions.bounding == Set([1:11; 31:34])
+            @test pass.regions.faces[2] == [6, 7, 8, 9, 10, 11]
+        end
+        # A transfinite Region is not part of a group, but is in its own.
+        A.mesh.set_transfinite_volume(2)
+        m = A._with_model(identity)
+        @test M._model_hxt_group(m, 1, "test") == [1]
+        @test M._model_hxt_group(m, 2, "test") == [1, 2]
+        @test get(task_local_storage(), :tessella_native_group_fills, nothing) === nothing
+    finally
+        A.finalize()
+    end
+    # nothing of the pass stays with the task
+    counts(SHEET2, 3)
+    @test get(task_local_storage(), :tessella_native_group_fills, nothing) === nothing
+end
+
+
+# n unit cubes in a row, each sharing a face with the next.
+const CUBE_ROW = """
+lc = 0.5;
+For i In {0:n}
+  Point(4*i+1) = {i, 0, 0, lc}; Point(4*i+2) = {i, 1, 0, lc};
+  Point(4*i+3) = {i, 1, 1, lc}; Point(4*i+4) = {i, 0, 1, lc};
+  For k In {1:4}
+    Line(100*i+k) = {4*i+k, 4*i+k%4+1};
+  EndFor
+  Curve Loop(100*i+1) = {100*i+1, 100*i+2, 100*i+3, 100*i+4}; Plane Surface(100*i+1) = {100*i+1};
+EndFor
+For i In {1:n}
+  For k In {1:4}
+    Line(100*i+10+k) = {4*(i-1)+k, 4*i+k};
+  EndFor
+  For k In {1:4}
+    Curve Loop(100*i+10+k) = {100*(i-1)+k, 100*i+10+k%4+1, -(100*i+k), -(100*i+10+k)};
+    Plane Surface(100*i+10+k) = {100*i+10+k};
+  EndFor
+  Surface Loop(i) = {100*(i-1)+1, 100*i+1, 100*i+11:100*i+14}; Volume(i) = {i};
+EndFor
+"""
+
+@testset "A Region costs the same among 8 and among 64" begin
+    bytes = map((8, 64)) do n
+        path = joinpath(mktempdir(), "row.geo")
+        write(path, "n = $n;\n" * CUBE_ROW)
+        runs = map(1:2) do _ # the first run compiles
+            A.initialize()
+            try
+                A.option("General.Terminal", 0)
+                A.open(path)
+                A.mesh.generate(2)
+                used = @allocated A.mesh.generate(3)
+                tets = [length(A.mesh.get_elements(3, v)[2][1]) for v in 1:n]
+                if Sys.iswindows() && Sys.ARCH === :x86_64
+                    # Gmsh: 276 nodes for 8 cubes, 2124 for 64
+                    @test length(A.mesh.get_nodes()[1]) == 33n + 12
+                    @test all(==(100), tets)
+                else
+                    @test all(count -> abs(count - 100) <= 10, tets)
+                end
+                used
+            finally
+                A.finalize()
+            end
+        end
+        minimum(runs) / n
+    end
+    # 1.86 and 1.88 MiB per Region; 2.35 and 6.05 MiB when each read the model
+    @test bytes[2] < 1.5 * bytes[1]
+end
+
 end

@@ -12,22 +12,40 @@
 # MVertex-number order, the lines Curve by Curve and the triangles Surface by
 # Surface in tag order -- and Gmsh's size callback. Each Region then takes its
 # own cells (Hxt2Gmsh); the group's run is kept for its other Regions.
-function _model_hxt_group(m::GeoModel,t::Int,caller)
+function _model_hxt_group(m::GeoModel,t::Int,caller;_mesh_input=nothing)
+    group=_model_region_groups(m,caller;_mesh_input).groups[t]
+    # `t` itself may be transfinite or extruded
+    return insorted(t,group) ? group : sort!(vcat(group,t))
+end
+
+# The groups of all Regions at once, kept for the volume pass over
+# `_mesh_input`: the Regions of one group share its vector.
+function _model_region_groups(m::GeoModel,caller;_mesh_input=nothing)
+    pass=_mesh_input isa _ModelMeshAuthority ? _model_volume_pass(_mesh_input) : nothing
+    pass===nothing || pass.regions===nothing || return pass.regions::_ModelRegionGroups
     meshed(v)=!haskey(m.meshing.transfinite_volumes,v) && !haskey(m.meshing.extrude,(3,v))
-    regions_of=Dict{Int,Vector{Int}}()
-    for v in sort!(collect(keys(m.volumes)))
-        for s in abs.(_model_volume_boundary_surfaces(m,v,caller))
-            push!(get!(()->Int[],regions_of,s),v)
-        end
+    faces=Dict{Int,Vector{Int}}();regions_of=Dict{Int,Vector{Int}}()
+    for v in keys(m.volumes)
+        own=sort!(unique!(abs.(_model_volume_boundary_surfaces(m,v,caller))))
+        faces[v]=own
+        for s in own;push!(get!(()->Int[],regions_of,s),v);end
     end
-    seen=Set{Int}([t]);stack=[t]
-    while !isempty(stack)
-        r=pop!(stack)
-        for s in abs.(_model_volume_boundary_surfaces(m,r,caller)),other in get(regions_of,s,Int[])
-            other in seen || (push!(seen,other);push!(stack,other))
+    groups=Dict{Int,Vector{Int}}()
+    for v in keys(faces)
+        haskey(groups,v) && continue
+        group=Int[];groups[v]=group;stack=[v]
+        while !isempty(stack)
+            r=pop!(stack)
+            meshed(r) && push!(group,r)
+            for s in faces[r],other in regions_of[s]
+                haskey(groups,other) || (groups[other]=group;push!(stack,other))
+            end
         end
+        sort!(group)
     end
-    return sort!([v for v in seen if meshed(v) || v==t])
+    regions=_ModelRegionGroups(faces,groups,Set{Int}(keys(regions_of)))
+    pass===nothing || (pass.regions=regions)
+    return regions
 end
 
 # A direct request must not try to mesh an unrelated face. Follow the
@@ -64,7 +82,7 @@ end
 
 function _model_hxt_volume(m::GeoModel,t::Int,caller;size_field=nothing,
                            _mesh_input=nothing,options,births=nothing)
-    group=_model_hxt_group(m,t,caller)
+    group=_model_hxt_group(m,t,caller;_mesh_input)
     color=UInt32(findfirst(==(t),group)-1)
     if _mesh_input===nothing
         # A direct Model request has no prior Mesh 2 pass. Generate the
