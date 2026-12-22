@@ -191,6 +191,60 @@ function _precompile_meshing_workload()
                 API.finalize()
             end
         end
+        # Mesh commands of a script and the metric mesher (Algorithm 7) behind
+        # AdaptMesh, and what is often called after a first mesh: each took the
+        # first caller 2 to 20 s. Best effort.
+        mktempdir() do directory
+            path = joinpath(directory, "adapt.geo")
+            write(path, """
+                SetFactory("OpenCASCADE");
+                Box(1) = {0,0,0,1,1,1};
+                Mesh.MeshSizeMax = 0.6;
+                Mesh 3;
+                Field[1] = MathEval; Field[1].F = "0.5+0.1*x";
+                AdaptMesh {1} {} {{}} {1, 0};
+                AdaptMesh {1} {} {{}} {1, 1};
+                """)
+            try
+                redirect_stdout(devnull) do
+                    execute_geo(path)
+                end
+            catch
+            end
+            shape = joinpath(directory, "shape.step")
+            for action in (
+                    () -> begin
+                        API.model.occ.add_box(0, 0, 0, 1, 1, 1)
+                        API.model.occ.synchronize()
+                        API.write(shape)
+                        API.mesh.generate(3)
+                        API.mesh.optimize()
+                        API.mesh.optimize("Netgen")
+                    end,
+                    () -> begin
+                        API.model.occ.add_rectangle(0, 0, 0, 1, 1)
+                        API.model.occ.synchronize()
+                        API.mesh.generate(2)
+                        API.mesh.recombine()
+                    end,
+                    () -> begin
+                        API.model.occ.add_cylinder(0, 0, 0, 0, 0, 1, 0.5)
+                        API.model.occ.add_cylinder(-1, 0, 0.5, 2, 0, 0, 0.3)
+                        API.model.occ.fuse([(3, 1)], [(3, 2)])
+                        API.model.occ.synchronize()
+                    end,
+                    () -> API.model.occ.import_shapes(shape))
+                try
+                    API.initialize()
+                    API.option("General.Terminal", 0)
+                    API.option("Mesh.MeshSizeMax", 0.6)
+                    action()
+                catch
+                finally
+                    API.finalize()
+                end
+            end
+        end
         # The command line: `CLI.main` infers the whole execute/mesh/write tree
         # on its first call (about 40 s), so a 2-D run with physical groups,
         # an extruded 3-D run, an OpenCASCADE box and a `-0` unroll are served

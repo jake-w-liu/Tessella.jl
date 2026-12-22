@@ -552,7 +552,7 @@ end
 # Upstream `max_surf_curvature(ge,u)`: the largest `GFace::curvatureMax` of
 # the faces bounded by the edge, each read at the edge's own trace on the
 # face (`reparamOnFace`). Parametric OCC faces carry that trace as the edge
-# pcurve; plane faces and built-in surfaces (no surface curvature evaluator)
+# pcurve, a built-in patch has the edge as one of its sides, and plane faces
 # contribute zero. Without this term a straight seam or trim line of a
 # cylinder, or a torus seam circle, ignores `Mesh.MeshSizeFromCurvature`
 # although the face it bounds does not.
@@ -560,6 +560,12 @@ function _model_curve_max_surface_curvature(m::GeoModel,curve::Integer,u::Float6
     value=0.0
     for face in _model_curve_faces(m,Int(curve))
         geometry=get(m.surface_geometry,face,nothing)
+        if _surface_type(m,face) in (:ruled,:tric) &&
+                !(geometry!==nothing && hasproperty(geometry,:occ))
+            curvature=_model_ruled_side_curvature(m,face,Int(curve),u)
+            curvature>value && (value=curvature)
+            continue
+        end
         (geometry===nothing || !hasproperty(geometry,:occ) ||
          geometry.occ===:plane || !hasproperty(geometry,:pcurves)) && continue
         entry=get(geometry.pcurves,Int(curve),nothing)
@@ -577,6 +583,19 @@ function _model_curve_max_surface_curvature(m::GeoModel,curve::Integer,u::Float6
         (isfinite(curvature) && curvature>value) && (value=curvature)
     end
     return value
+end
+
+# The largest principal curvature of built-in patch `face` where its side
+# `curve` has parameter `u`.
+function _model_ruled_side_curvature(m::GeoModel,face::Int,curve::Int,u::Float64)
+    caller="_model_curve_max_surface_curvature"
+    silent=Returns(nothing)
+    su,sv=_ruled_curve_parameters(m,face,curve,u,_model_lc(m),false,silent,silent,
+                                  caller,false)
+    _,curvature,_,_,_=_ruled_principal_curvatures(
+        _ruled_surface_evaluator(m,face,caller),Float64(su),Float64(sv),
+        _ruled_triangle_domain(m,face,caller))
+    return curvature
 end
 
 # `LC_MVertex_CURV` for an edge: `2π/(κ·ne)` with `κ` the larger of the

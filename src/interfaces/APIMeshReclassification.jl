@@ -90,6 +90,11 @@ function _reclassify_partition_data(source,target,plan,caller)
         entities=previous.entities,ghost_entities=previous.ghost_entities,ghost_elements=ghosts)
 end
 
+# A plan lists every live entity. The entities of the parts belong to the
+# partition data alone, the others to the mesh.
+_reclassify_global_entities(entities,partition)=partition===nothing ? entities :
+    filter(((key,_),)->!haskey(partition.entities,key),entities)
+
 # GModel::pruneMeshVertexAssociations associates every actual element vertex,
 # including high-order supports, with the first entity at its lowest incident
 # dimension. Cartesian positions do not participate in classification.

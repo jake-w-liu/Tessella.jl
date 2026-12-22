@@ -437,7 +437,7 @@ function _geo_stage_mesh_file(file;context_lc=1.0,forced_bbox=false,
     _geo_import_mesh_file!(model,context,file,"API.open")
     # MergeFile ends with SetBoundingBox: CTX::lc is the size of the model
     # with the mesh just read.
-    _geo_sync_native_context!(model,context)
+    _geo_sync_native_context!(model,context;imported=true)
     return (model=model,mesh=context.mesh,params=nothing,transfinite_tri=nothing,
         mesh_node_max=context.mesh_node_max,mesh_element_max=context.mesh_element_max,
         native_context_lc=context.native_context_lc,
@@ -475,7 +475,7 @@ function _geo_stage_mesh_merge(file,model,seed;context_lc=1.0,forced_bbox=false,
         end
     end
     _geo_import_mesh_file!(model,context,file,"API.merge")
-    _geo_sync_native_context!(model,context)
+    _geo_sync_native_context!(model,context;imported=true)
     return (model=model,mesh=context.mesh,params=nothing,transfinite_tri=nothing,
         mesh_node_max=context.mesh_node_max,mesh_element_max=context.mesh_element_max,
         native_context_lc=context.native_context_lc,

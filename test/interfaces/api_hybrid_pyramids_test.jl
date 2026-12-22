@@ -85,7 +85,7 @@ function check_filled((region, surfaces), at, lower, total)
     boundary = [cell for s in surfaces for cell in lower[(2, s)]]
     quads = [collect(c) for (kind, c) in boundary if kind == 3]
     pyramids = [collect(c) for (kind, c) in region_cells if kind == 7]
-    @test Set(first.(region_cells)) == Set([4, 7])
+    @test Set(first.(region_cells)) == Set(isempty(quads) ? [4] : [4, 7])
     @test sort(key.(p[1:4] for p in pyramids)) == sort(key.(quads))
     volumes = [volume(at, kind, collect(c)) for (kind, c) in region_cells]
     @test all(>(0), volumes) && isapprox(sum(volumes), total; atol=2e-10)
@@ -236,18 +236,26 @@ end
 end
 
 # Hexahedra or prisms of a layered sweep next to a free Volume, whose pyramids
-# stand on the sweep's quadrangles. Counts of Gmsh 4.15.2: nodes, tetrahedra,
-# hexahedra, prisms and pyramids; in the OpenCASCADE model the 2-D meshes differ.
+# stand on the sweep's quadrangles. Layers of tetrahedra remake the sides of
+# their Volume before a free Volume is filled from them. Counts of Gmsh 4.15.2:
+# nodes, tetrahedra, hexahedra, prisms and pyramids; in the OpenCASCADE model
+# the 2-D meshes differ, "on tetrahedra" the 3-D ones by a tetrahedron.
 const SQUARE = """
     lc=0.5;Point(1)={0,0,0,lc};Point(2)={1,0,0,lc};Point(3)={1,1,0,lc};Point(4)={0,1,0,lc};
     Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};Curve Loop(1)={1:4};Plane Surface(1)={1};
     """
 const HEXAHEDRA = "Recombine Surface{1};a()=Extrude{0,0,0.4}{Surface{1};Layers{2};Recombine;};"
 const ONTO_TOP, ONTO_SIDE = "Extrude{0,0,1}{Surface{a(0)};}", "Extrude{1,0,0}{Surface{a(3)};}"
+const TETRAHEDRA = "a()=Extrude{0,0,1}{Surface{1};Layers{2};};"
 @testset "free Volumes on a layered sweep: $name" for (name, geo, volumes, gmsh) in (
         ("on top", SQUARE * HEXAHEDRA * ONTO_TOP, (1.0,), (71, 112, 12, 0, 6)),
         ("beside prisms", SQUARE * HEXAHEDRA[22:end] * ONTO_SIDE, (0.4,), (64, 79, 0, 28, 4)),
         ("both", SQUARE * HEXAHEDRA * ONTO_TOP * ONTO_SIDE, (1.0, 0.4), (99, 191, 12, 0, 10)),
+        ("on tetrahedra", SQUARE * TETRAHEDRA * ONTO_TOP * ONTO_SIDE, (1.0, 1.0), (101, 271, 0, 0, 0)),
+        ("below tetrahedra", SQUARE * "a()=Extrude{0,0,1}{Surface{1};};Extrude{0,0,1}{Surface{a(0)};Layers{2};}",
+            (1.0,), (69, 184, 0, 0, 0)),
+        ("beside tetrahedra on prisms", SQUARE * "b()=Extrude{0,0,1}{Surface{1};Layers{2};Recombine;};" *
+            replace(TETRAHEDRA, "Surface{1}" => "Surface{b(0)}") * ONTO_SIDE, (1.0, 1.0), (92, 171, 0, 28, 0)),
         ("OpenCASCADE", "SetFactory(\"OpenCASCADE\");Rectangle(1)={0,0,0,1,1};" * HEXAHEDRA * ONTO_TOP * "MeshSize{:}=0.5;", (1.0,), (71, 113, 12, 0, 6)))
     session() do
         mktempdir() do directory
@@ -263,7 +271,7 @@ const ONTO_TOP, ONTO_SIDE = "Extrude{0,0,1}{Surface{a(0)};}", "Extrude{1,0,0}{Su
         kinds = [kind for (_, region) in A.model.get_entities(3) for (kind, _) in cells(3, region)]
         found = (length(at), (count(==(kind), kinds) for kind in 4:7)...)
         @test found[3:5] == gmsh[3:5]
-        exact = name != "OpenCASCADE" && Sys.iswindows() && Sys.ARCH === :x86_64
+        exact = !(name in ("OpenCASCADE", "on tetrahedra")) && Sys.iswindows() && Sys.ARCH === :x86_64
         @test all(isapprox.(found[1:2], gmsh[1:2]; rtol=exact ? 0 : 0.1))
     end
 end

@@ -645,6 +645,7 @@ end
 function _spline_curvature_exact(g,u::Float64)
     g.kind===:polyline && return 0.0
     d1=_spline_d1(g,u)
+    d1==(0.0,0.0,0.0) && return 0.0 # doubled control points: no tangent there
     d2=_spline_d2(g,u)
     cr=_occ_cross(d1,d2)
     return sqrt(_sqlen(cr))*_gm_pow(1.0/sqrt(_sqlen(d1)),3.0)

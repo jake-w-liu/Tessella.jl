@@ -37,7 +37,7 @@ using ..Mesh2D: constrained_delaunay, refine!, classify_interior, to_mesh,
 using ..SizeField: _DistanceCurve, AbstractField, AbstractSizeField, AbstractAnisoField,
                    ConstantSize, FunctionSize, MinSize,
                    MinAnisoField, Metric3, metric_size, PostViewField,
-                   BoundedSize,
+                   BoundedSize, opaque_field,
                    field_value, size_at,
                    AutomaticMeshSizeField, ExtendField, AttractorAnisoCurveField,
                    GMSH_MAX_SIZE, _gmsh_bbox_characteristic_length, _metric_scale,
@@ -760,6 +760,10 @@ function _tag(value, caller, dim::Int)
     value>typemax(Int32) && throw(ArgumentError("$caller: tag exceeds Int32"))
     return Int(value)
 end
+
+# A member of a Physical group: a negative tag names the reversed entity.
+_signed_member_tag(value,caller,dim::Int)=value isa Integer && value<0 ?
+    -_tag(-value,caller,dim) : _tag(value,caller,dim)
 
 function _signed_curve_tag(value, caller)
     value isa Integer || throw(ArgumentError("$caller: curve tag must be an integer"))
@@ -2962,13 +2966,15 @@ Group one or more existing entities of dimension `dim` under an independent
 physical tag. Automatic physical tags share one global namespace across entity
 dimensions, separate from geometry tags. An optional nonempty `name` is recorded
 when no group in the same dimension already uses it; the group is still added when
-the requested name is unavailable.
+the requested name is unavailable. As in Gmsh, a negative member stands for the
+reversed entity: queries of the entity return the tag of the group negated.
 """
 function add_physical_group!(m::GeoModel, dim::Integer, tags; tag::Integer=0,
                              name::AbstractString="", _literal_tag::Bool=false)
     caller="add_physical_group!"
     d=_dimension(dim,caller)
-    ents=Int[_tag(t,caller,d) for t in tags]
+    members=Int[_signed_member_tag(t,caller,d) for t in tags]
+    ents=abs.(members)
     isempty(ents) && throw(ArgumentError("$caller: physical group needs at least one entity"))
     length(unique(ents))==length(ents) || throw(ArgumentError(
         "$caller: physical group contains duplicate entity tags"))
@@ -2990,10 +2996,10 @@ function add_physical_group!(m::GeoModel, dim::Integer, tags; tag::Integer=0,
                            dimension=d)
     haskey(m.physical,(d,pt)) && throw(ArgumentError("$caller: Physical($d,$pt) already exists"))
     m.physical[(d,pt)]=ents
-    for ent in ents
+    for (ent,member) in zip(ents,members)
         # `GModel::addPhysicalGroup` stores `t>0 ? tag : -tag` on each entity.
         push!(get!(() -> Int[],m.entity_physicals,(d,ent)),
-              ent>0 ? pt : -pt)
+              member<0 ? -pt : pt)
     end
     _physical_name_is_available(m,d,group_name) &&
         (m.physical_names[(d,pt)]=group_name)

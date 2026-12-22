@@ -556,6 +556,31 @@ function _slot_load_locked!(slot::_ModelSlot)
     return nothing
 end
 
+# Run `change` on the live mesh. If it throws, the session is as it was before:
+# mesh plans work on a copy of the model, so its references, counters and
+# visibility tables are all there is to put back.
+function _mesh_change_locked(change::F) where {F}
+    index=_current_slot_index_locked()
+    index==0 && return change()
+    _slot_capture_locked!()
+    slot=MODEL_SLOTS[index]
+    saved=map(name->getfield(slot,name),fieldnames(_ModelSlot))
+    visibility=copy(slot.visibility)
+    windows=Dict(window=>copy(flags) for (window,flags) in slot.window_element_visibility)
+    partitions=slot.model.meshing.imported_num_partitions
+    try
+        return change()
+    catch
+        foreach((name,value)->setfield!(slot,name,value),fieldnames(_ModelSlot),saved)
+        slot.visibility=visibility
+        slot.window_element_visibility=windows
+        slot.model.meshing.imported_num_partitions=partitions
+        _slot_load_locked!(slot)
+        _native_lookup_invalidate_locked!()
+        rethrow()
+    end
+end
+
 function _slot_clear_globals_locked!()
     CURRENT[]=nothing
     MODEL_NAME[]=""
@@ -1886,7 +1911,7 @@ import ....Model
 using ...API: _with_model,_remove_physical_groups
 using ...API: _synchronize_native_context,_add_native_geo_point,_add_native_geo_line,
     _add_native_geo_circle_arc,_add_native_geo_curve_loop,_add_native_geo_plane_surface,_native_geo_sweep,
-    _native_geo_extrude_boundary_layer,_native_geo_copy
+    _native_geo_extrude_boundary_layer,_native_geo_copy,_native_geo_remove,_native_geo_edit
 # Gmsh's `addPoint(x, y, z, meshSize=0., tag=-1)` order also works positionally.
 add_point(x,y,z,size=0.0,id=-1;meshSize=size,tag=id)=
     _add_native_geo_point(x,y,z;meshSize,tag)
@@ -1940,6 +1965,10 @@ get_max_tag(dim)=_with_model(m->Model._native_geo_counter(m,dim))
 set_max_tag(dim,value::Integer)=_with_model(m->Model._native_geo_counter(m,dim,value))
 """Duplicate built-in points, curves and surfaces. Publish the copies at `synchronize()`."""
 copy(dim_tags)=_native_geo_copy(dim_tags)
+"""Remove built-in entities that bound nothing else, with `recursive` also their boundary."""
+remove(dim_tags,recursive=false)=_native_geo_remove(dim_tags,recursive)
+"""Merge coincident built-in points, curves and surfaces."""
+remove_all_duplicates()=_native_geo_edit(Model.coherence!)
 synchronize()=_synchronize_native_context()
 """
     extrude(dimTags, dx, dy, dz; numElements=[], heights=[], recombine=false)
@@ -8773,9 +8802,11 @@ function _optimize_mesh(method="",force=false,niter=1,dim_tags=())
         native_default && return _native_default_optimize_locked!(force,pairs,caller)
         native_netgen && return _native_default_optimize_locked!(force,pairs,caller;netgen=true)
         native_relocate3d && return _native_relocate3d_locked!(iterations,pairs,caller)
-        _merge_mesh_records_locked!(caller)
-        native_high_order ? _optimize_high_order_locked!(method,pairs,caller) :
-            _optimize_surfaces_locked!(method,pairs,iterations,caller)
+        _mesh_change_locked() do
+            _merge_mesh_records_locked!(caller)
+            native_high_order ? _optimize_high_order_locked!(method,pairs,caller) :
+                _optimize_surfaces_locked!(method,pairs,iterations,caller)
+        end
         (iszero(iterations) && !native_high_order) || iszero(OPTIONS["Mesh.Renumber"]) ||
             (_renumber_nodes();_renumber_elements())
         return nothing
@@ -9735,98 +9766,103 @@ function _partition(num_part,element_tags=(),partitions=();strict_brep::Bool=fal
     length(element_tags)==length(partitions) || throw(ArgumentError(
         "$caller: element_tags and partitions must have matching lengths"))
     return lock(STATE_LOCK) do
-        _merge_mesh_records_locked!(caller)
-        # The parts of an earlier partition are put together first.
-        count>0 && _model_locked().meshing.imported_num_partitions>0 && _unpartition()
-        cached=_cached_mesh_locked(caller)
-        _,_,total=_mesh_element_offsets(cached)
-        total>0 || throw(ArgumentError("$caller: the mesh has no elements"))
-        if isempty(element_tags)
-            count>0 || throw(ArgumentError(
-                "$caller: num_part must be positive without an explicit " *
-                "element partition list"))
-            # Upstream assigns only the top-dimension dual; lower cells then
-            # inherit an adjacent higher-dimension carrier's partition.
-            assignment=if _mg_gmsh_default_options()
-                # Gmsh's own METIS run (APIMetisGmsh.jl): every element's
-                # partition, lower-dimension cells included.
-                parts=_mg_gmsh_partition(Int(count))
-                result=zeros(Int32,total)
-                for (tag,part) in parts
-                    result[_mesh_public_element_index(cached,tag,caller)]=Int32(part)
-                end
-                result
-            else
-                _partition_lower_inherit(_partition_elements(cached,count),cached)
+        _mesh_change_locked(()->_partition_locked!(count,element_tags,partitions,caller;strict_brep))
+    end
+end
+
+function _partition_locked!(count,element_tags,partitions,caller;strict_brep)
+    _merge_mesh_records_locked!(caller)
+    # The parts of an earlier partition are put together first.
+    (count>0 || !isempty(element_tags)) &&
+        _model_locked().meshing.imported_num_partitions>0 && _unpartition()
+    cached=_cached_mesh_locked(caller)
+    _,_,total=_mesh_element_offsets(cached)
+    total>0 || throw(ArgumentError("$caller: the mesh has no elements"))
+    if isempty(element_tags)
+        count>0 || throw(ArgumentError(
+            "$caller: num_part must be positive without an explicit " *
+            "element partition list"))
+        # Upstream assigns only the top-dimension dual; lower cells then
+        # inherit an adjacent higher-dimension carrier's partition.
+        assignment=if _mg_gmsh_default_options()
+            # Gmsh's own METIS run (APIMetisGmsh.jl): every element's
+            # partition, lower-dimension cells included.
+            parts=_mg_gmsh_partition(Int(count))
+            result=zeros(Int32,total)
+            for (tag,part) in parts
+                result[_mesh_public_element_index(cached,tag,caller)]=Int32(part)
             end
+            result
         else
-            assignment=zeros(Int32,total)
-            supplied=Dict{Int,Int}()
-            for (raw_tag,raw_part) in zip(element_tags,partitions)
-                tag=_mesh_public_element_index(cached,raw_tag,caller)
-                1<=tag<=total || throw(ArgumentError(
-                    "$caller: element tag $tag is outside 1:$total"))
-                part=_mesh_query_integer(raw_part,caller,"partitions")
-                1<=part || throw(ArgumentError(
-                    "$caller: partition $part must be positive"))
-                haskey(supplied,tag) && throw(ArgumentError(
-                    "$caller: element tag $tag is listed more than once"))
-                supplied[tag]=part
-            end
-            length(supplied)==total || throw(ArgumentError(
-                "$caller: all elements are not partitioned"))
-            for (tag,part) in supplied
-                assignment[tag]=Int32(part)
-            end
-            effective=count>0 ? count : maximum(assignment)
-            any(>(effective),assignment) && throw(ArgumentError(
-                "$caller: partition tags exceed num_part $effective"))
-            count=effective
+            _partition_lower_inherit(_partition_elements(cached,count),cached)
         end
-        topology=!iszero(OPTIONS["Mesh.PartitionCreateTopology"])
-        ghosts=!iszero(OPTIONS["Mesh.PartitionCreateGhostCells"])
-        class=_cached_classification_locked(cached)
-        # Gmsh's own entity, topology and ghost construction
-        # (APIPartitionGmsh.jl) for the cells it covers. A second-order overlay
-        # is partitioned as the mesh it stands for.
-        actual,actual_class=strict_brep ? (cached,class) :
-            _dim01_actual_cache(cached,class;physical_names=_model_locked().physical_names)
-        if !strict_brep && _partition_gmsh_supported(actual,actual_class)
-            plan=_partition_gmsh_plan(_model_locked(),actual,actual_class,count,assignment,caller;
-                topology,ghosts)
-            _commit_tagged_plan_locked!(plan;preserve_visibility=true,
-                element_tag_map=plan.visibility_tag_map)
-            # The `.geo` plugin transport reads the split back from here.
-            LAST_PARTITION_SPLIT[]=_MeshPartition(cached,Int(count),assignment)
-            return nothing
+    else
+        assignment=zeros(Int32,total)
+        supplied=Dict{Int,Int}()
+        for (raw_tag,raw_part) in zip(element_tags,partitions)
+            tag=_mesh_public_element_index(cached,raw_tag,caller)
+            1<=tag<=total || throw(ArgumentError(
+                "$caller: element tag $tag is outside 1:$total"))
+            part=_mesh_query_integer(raw_part,caller,"partitions")
+            1<=part || throw(ArgumentError(
+                "$caller: partition $part must be positive"))
+            haskey(supplied,tag) && throw(ArgumentError(
+                "$caller: element tag $tag is listed more than once"))
+            supplied[tag]=part
         end
-        if strict_brep || topology || ghosts
-            plan=_partition_tet_production_plan(_model_locked(),cached,class,count,
-                assignment,caller;topology,ghosts,strict=strict_brep)
-            _commit_tagged_plan_locked!(plan;preserve_visibility=true,
-                element_tag_map=plan.visibility_tag_map)
-            return nothing
+        length(supplied)==total || throw(ArgumentError(
+            "$caller: all elements are not partitioned"))
+        for (tag,part) in supplied
+            assignment[tag]=Int32(part)
         end
-        # Upstream `createNewEntities` runs before the topology/ghost gates
-        # (meshPartition.cpp): even with both options off the published mesh
-        # gains one partition child per (entity, partition) owner — only the
-        # interface-connection topology and the ghost layer are skipped.
-        if class!==nothing && class.public_tags!==nothing &&
-                _high_order_overlay(cached)===nothing &&
-                !(cached isa MixedMesh && cached.partition_data!==nothing)
-            plan=_partition_assign_production_plan(_model_locked(),cached,class,
-                count,assignment,caller)
-            _commit_tagged_plan_locked!(plan;preserve_visibility=true,
-                element_tag_map=plan.visibility_tag_map)
-        end
-        # The label record still drives the `Plugin(SimplePartition)` `.geo`
-        # transport (`produced.mesh===actual_input[2]`) and covers inputs the
-        # production plan cannot publish (unclassified or higher-order caches,
-        # re-partitioned meshes).
-        LAST_MESH_PARTITION[]=_MeshPartition(
-            cached,Int(count),assignment)
+        effective=count>0 ? count : Int(maximum(assignment))
+        any(>(effective),assignment) && throw(ArgumentError(
+            "$caller: partition tags exceed num_part $effective"))
+        count=effective
+    end
+    topology=!iszero(OPTIONS["Mesh.PartitionCreateTopology"])
+    ghosts=!iszero(OPTIONS["Mesh.PartitionCreateGhostCells"])
+    class=_cached_classification_locked(cached)
+    # Gmsh's own entity, topology and ghost construction
+    # (APIPartitionGmsh.jl) for the cells it covers. A second-order overlay
+    # is partitioned as the mesh it stands for.
+    actual,actual_class=strict_brep ? (cached,class) :
+        _dim01_actual_cache(cached,class;physical_names=_model_locked().physical_names)
+    if !strict_brep && _partition_gmsh_supported(actual,actual_class)
+        plan=_partition_gmsh_plan(_model_locked(),actual,actual_class,count,assignment,caller;
+            topology,ghosts)
+        _commit_tagged_plan_locked!(plan;preserve_visibility=true,
+            element_tag_map=plan.visibility_tag_map)
+        # The `.geo` plugin transport reads the split back from here.
+        LAST_PARTITION_SPLIT[]=_MeshPartition(cached,Int(count),assignment)
         return nothing
     end
+    if strict_brep || topology || ghosts
+        plan=_partition_tet_production_plan(_model_locked(),cached,class,count,
+            assignment,caller;topology,ghosts,strict=strict_brep)
+        _commit_tagged_plan_locked!(plan;preserve_visibility=true,
+            element_tag_map=plan.visibility_tag_map)
+        return nothing
+    end
+    # Upstream `createNewEntities` runs before the topology/ghost gates
+    # (meshPartition.cpp): even with both options off the published mesh
+    # gains one partition child per (entity, partition) owner — only the
+    # interface-connection topology and the ghost layer are skipped.
+    if class!==nothing && class.public_tags!==nothing &&
+            _high_order_overlay(cached)===nothing &&
+            !(cached isa MixedMesh && cached.partition_data!==nothing)
+        plan=_partition_assign_production_plan(_model_locked(),cached,class,
+            count,assignment,caller)
+        _commit_tagged_plan_locked!(plan;preserve_visibility=true,
+            element_tag_map=plan.visibility_tag_map)
+    end
+    # The label record still drives the `Plugin(SimplePartition)` `.geo`
+    # transport (`produced.mesh===actual_input[2]`) and covers inputs the
+    # production plan cannot publish (unclassified or higher-order caches,
+    # re-partitioned meshes).
+    LAST_MESH_PARTITION[]=_MeshPartition(
+        cached,Int(count),assignment)
+    return nothing
 end
 
 function _mesh_entity_element_tags(class,model,dimension::Int,entity::Int,

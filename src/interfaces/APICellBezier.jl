@@ -830,13 +830,14 @@ function _ho_cell_jacobian_verdict(vertices,msh,caller)
         # immersion regardless of how far the sheet tilts from the primary
         # element's plane). The same certificate is used here: each component
         # gets its own Bernstein bound and the strictest candidate reports.
+        # A cell that faces no axis is measured along its mean normal.
         a=(primary[1,1],primary[1,2],primary[1,3])
         b=(primary[2,1],primary[2,2],primary[2,3])
         normal=(a[2]*b[3]-a[3]*b[2],-a[1]*b[3]+a[3]*b[1],a[1]*b[2]-a[2]*b[1])
         magnitude=sqrt(normal[1]*normal[1]+normal[2]*normal[2]+normal[3]*normal[3])
         magnitude==0.0 && return (status=:degenerate,
             detail="has degenerate primary reference orientation",lower=NaN,upper=NaN)
-        bounds=ntuple(3) do axis
+        components=ntuple(3) do axis
             for sample in 1:samples
                 a1=derivatives[1][sample,1];a2=derivatives[1][sample,2]
                 a3=derivatives[1][sample,3]
@@ -845,13 +846,18 @@ function _ho_cell_jacobian_verdict(vertices,msh,caller)
                 values[sample]=axis==1 ? a2*b3-a3*b2 :
                     axis==2 ? a3*b1-a1*b3 : a1*b2-a2*b1
             end
-            _native_bezier_extrema(rule.space,
-                _native_bezier_coefficients(rule.space,values))
+            _native_bezier_coefficients(rule.space,values)
         end
+        bounds=map(field->_native_bezier_extrema(rule.space,field),components)
         # The certified component is reported; otherwise the component whose
         # bound came closest to excluding zero carries the failure detail.
         best=argmax(i->max(bounds[i][1],-bounds[i][2]),1:3)
         lower,upper=bounds[best]
+        if !(lower>0.0 || upper<0.0)
+            mean=map(sum,components);scale=sqrt(sum(abs2,mean))
+            scale>0.0 && ((lower,upper)=_native_bezier_extrema(rule.space,
+                sum(mean[axis]/scale .*components[axis] for axis in 1:3)))
+        end
         (lower>0.0 || upper<0.0) && return (status=:certified,detail="",
             lower=lower,upper=upper)
         return (status=:invalid,

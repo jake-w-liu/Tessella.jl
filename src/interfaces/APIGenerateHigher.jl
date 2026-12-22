@@ -4112,6 +4112,23 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
     have=_dim01_cell_owners(assembly.cells)
     # Native extrusion is scheduled before meshGRegion's OnlyEmpty gate.
     meshed=_higher_volume_mesh_tags(m,entities,options,have)
+    # Layers divided into tetrahedra remake their lateral Surfaces, which a
+    # free Region next to them is then filled from: Gmsh sweeps and divides
+    # every extruded Region before it meshes the first free one.
+    free=filter(tag->Model._extrude_gate(m,3,tag)===nothing,meshed)
+    if !isempty(free) && any(meshed) do tag
+            params=Model._extrude_gate(m,3,tag)
+            params!==nothing && params.quad_to_tri===:none && !params.recombine
+        end
+        for tags in (setdiff(meshed,free),free)
+            _higher_volume_phase!(assembly,m,options,NTuple{2,Int}[(3,tag) for tag in tags],
+                discarded,done;size_field,source_nodes,ranks,old_supports,geometry_parts,
+                geometry_cells,geometry_birth,surface_parts,native_orphan_births,
+                periodic_surface_pairs,optimize_pyramids,retained_surfaces,
+                certified_volumes,surface_constructor_inputs)
+        end
+        return nothing
+    end
     for tag in meshed
         push!(discarded,(3,Int32(tag)))
     end
@@ -4134,8 +4151,7 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
         # Every scheduled Region must live in the shared sweep: ordinary
         # producers carry a certified production, while the other swept
         # planners (QuadTri, NoNew) publish their part through the same
-        # tag-ordered node and cell passes below. A non-swept Region still
-        # has no swept birth plan and keeps the existing guard.
+        # tag-ordered node and cell passes below.
         all(tag->haskey(extruded.productions,tag) ||
             haskey(extruded.parts,tag),meshed) || throw(ArgumentError(
             "$(assembly.caller): ordinary subdivision combined with another Region planner lacks a complete birth plan"))

@@ -103,10 +103,12 @@ function _native_geo_after_sweep_locked!(m::GeoModel,points_before,curves_before
     for tag in Iterators.flatten((keys(kernel.surface_wires),keys(kernel.copied_surfaces)))
         haskey(m.surfaces,tag) || push!(removed,(2,tag))
     end
-    isempty(removed) || Model._native_geo_kernel_forget!(m,removed)
+    # The largest first: each counter falls to the largest tag that is left.
+    isempty(removed) || Model._native_geo_kernel_forget!(m,sort!(removed;rev=true))
     for tag in sort!(collect(setdiff(keys(m.points),points_before)))
         haskey(kernel.points,tag) || Model._native_geo_kernel_admit_point!(m,tag)
     end
+    isempty(removed) || Model._native_geo_kernel_rewire!(m)
     for tag in sort!(collect(setdiff(keys(m.curves),curves_before)))
         haskey(kernel.curves,tag) || Model._native_geo_kernel_admit_curve!(m,tag)
     end
@@ -116,6 +118,27 @@ function _native_geo_after_sweep_locked!(m::GeoModel,points_before,curves_before
     _synchronize_native_context_locked!(m)
     _replace_mesh_cache_locked!(nothing;preserve_source_inputs=true)
     return nothing
+end
+
+# `geo.remove` and `geo.removeAllDuplicates`, on the declared entities as the
+# `.geo` statements `Delete` and `Coherence` do.
+function _native_geo_edit(edit)
+    return lock(STATE_LOCK) do
+        m=_model_locked()
+        _native_geo_publish_locked!(m)
+        points_before=Set(keys(m.points));curves_before=Set(keys(m.curves))
+        edit(m)
+        _native_geo_after_sweep_locked!(m,points_before,curves_before)
+    end
+end
+
+function _native_geo_remove(dim_tags,recursive=false)
+    caller="API.model.geo.remove"
+    recursive isa Bool || throw(ArgumentError("$caller: recursive must be Bool"))
+    entities=_native_geo_dim_tags(dim_tags,caller)
+    all(entity->0<=entity[1]<=3,entities) || throw(ArgumentError(
+        "$caller: dimensions must be 0, 1, 2 or 3"))
+    return _native_geo_edit(m->Model._geo_delete_entities!(m,entities;recursive))
 end
 
 function _native_geo_sweep(kind::Symbol,dim_tags,arguments;numElements=Int[],
