@@ -1,630 +1,142 @@
-# Default checks avoid optimizing the large production dispatchers. The
-# standalone numerical and volume regressions benefit from normal compilation.
-let mode=get(ENV,"TESSELLA_TEST_COMPILER","minimal")
-    mode in ("minimal","optimized") || error(
-        "TESSELLA_TEST_COMPILER must be minimal or optimized")
-    options=Base.JLOptions()
-    coverage_file=options.output_code_coverage==C_NULL ? "" : unsafe_string(options.output_code_coverage)
-    # Base.julia_cmd deliberately omits fixed coverage filenames in children.
-    fixed_coverage=!isempty(coverage_file) && !occursin("%p",coverage_file)
-    if mode=="minimal" && options.compile_enabled!=3 && !fixed_coverage
-        project=Base.active_project()
-        project===nothing && error("Run functional tests with --project=.")
-        command=`$(Base.julia_cmd()) --project=$(dirname(project)) --startup-file=no --check-bounds=yes --compile=min -O0 $(abspath(@__FILE__)) $ARGS`
-        println("Running small functional checks with minimal compilation.")
-        flush(stdout)
-        run(command)
-        exit(0)
-    end
-end
-
+# Every `*_test.jl` below test/ (except test/integration, which needs optional
+# packages) runs compiled, in its own module, on a pool of worker processes.
+# There is no list to maintain. See README.md for filters and settings.
+#
+#     julia --project=. test/runtests.jl [filter...]      # filters match paths
+#     TESSELLA_TEST_WORKERS=4                             # default: by CPU and memory
 using Test
-using LinearAlgebra
-using Tessella
-import Tessella.MeshTypes as MT
 
-# Small public operations and analytic invariants; opt-in campaigns: README.md.
-include("functional/fixtures.jl")
+const ROOT = @__DIR__
 
-# `TESSELLA_TEST_SHARD="k/n"` runs the k-th of n parts of the file list below
-# (the feature checks run in every part). CI's interpreted coverage job runs
-# the parts on separate machines. Use measured seconds for the files that
-# took at least a minute with interpreted coverage on Julia 1.14.0-beta2.
-# These include tests that normally run compiled.
-const _SHARD_WEIGHTS = Dict(
-    "geometry/geo_swept_surface_fill_test.jl" => 7568.0,
-    "meshing/metric_volume_test.jl" => 6542.0,
-    "interfaces/api_surface_constructor_receipt_test.jl" => 3459.0,
-    "geometry/occ_swept_strip_surface_test.jl" => 2444.0,
-    "interfaces/api_mesh_lifecycle_test.jl" => 1893.0,
-    "meshing/frontal_volume_test.jl" => 1527.0,
-    "interfaces/api_occ_box_volume_gmsh_test.jl" => 1462.0,
-    "geometry/occ_loft_circle_sections_test.jl" => 833.0,
-    "meshing/optimize_exact_orientation_test.jl" => 833.0,
-    "functional/brep_assembly_smoke.jl" => 760.0,
-    "geometry/geo_periodic_test.jl" => 641.0,
-    "interfaces/api_metric_surface_embedded_test.jl" => 601.0,
-    "interfaces/api_refine_clear_regenerate_test.jl" => 544.0,
-    "interfaces/api_occ_face_builder_order_test.jl" => 507.0,
-    "meshing/mesh2d_hinted_locate_test.jl" => 501.0,
-    "structured/transfinite_elliptic_smoothing_test.jl" => 497.0,
-    "geometry/model_metric_volume_functional_test.jl" => 484.0,
-    "interfaces/api_entity_identity_test.jl" => 353.0,
-    "meshing/mesh3d_hinted_locate_test.jl" => 339.0,
-    "fields/geo_extend_field_volume_test.jl" => 338.0,
-    "interfaces/api_occ_conic_rational_chart_test.jl" => 317.0,
-    "geometry/nurbs_projection_grid_test.jl" => 316.0,
-    "interfaces/api_add_box_geo_construction_test.jl" => 315.0,
-    "interfaces/api_occ_natural_measures_translation_test.jl" => 309.0,
-    "meshing/hxt_volume_test.jl" => 288.0,
-    "interfaces/api_occ_import_brep_natural_test.jl" => 275.0,
-    "meshing/gmsh_insertion_sheet_sizes_test.jl" => 266.0,
-    "interfaces/gmsh_names_test.jl" => 260.0,
-    "interfaces/api_subdivision_algorithm_test.jl" => 259.0,
-    "meshing/native_group_volume_test.jl" => 257.0,
-    "interfaces/api_incomplete_pyramid_view_test.jl" => 245.0,
-    "geometry/geo_volume_optimize_test.jl" => 226.0,
-    "meshing/netgen_optimize_test.jl" => 188.0,
-    "interfaces/api_occ_pcurve_edge_test.jl" => 177.0,
-    "interfaces/api_occ_brep_hyperbola_test.jl" => 162.0,
-    "functional/brep_nurbs_mixed_smoke.jl" => 160.0,
-    "geometry/geo_negative_plane_loop_test.jl" => 159.0,
-    "interfaces/api_occ_nurbs_mesh_test.jl" => 153.0,
-    "meshing/optimize_region_interface_test.jl" => 149.0,
-    "fields/geo_distance_cad_test.jl" => 148.0,
-    "meshing/mesh2d_refine_scan_test.jl" => 146.0,
-    "interfaces/api_occ_boolean_seam_test.jl" => 142.0,
-    "interfaces/api_native_recombine_curved_test.jl" => 141.0,
-    "geometry/geo_t3_swept_parametrization_test.jl" => 134.0,
-    "geometry/model_meshadapt_closed_test.jl" => 134.0,
-    "geometry/geo_occ_boolean_piece_bounds_test.jl" => 125.0,
-    "geometry/tetgen_br_region_test.jl" => 120.0,
-    "structured/quadtri_nonew_gmsh_inputs_test.jl" => 115.0,
-    "interfaces/api_occ_inertia_test.jl" => 114.0,
-    "meshing/highorder_elastic_fem_test.jl" => 113.0,
-    "functional/occ_closest_smoke.jl" => 111.0,
-    "geometry/geo_background_mesh_view_test.jl" => 110.0,
-    "interfaces/api_occ_plane_face_gmsh_test.jl" => 97.0,
-    "interfaces/api_occ_curved_sized_fill_test.jl" => 94.0,
-    "functional/api_surface_smoke.jl" => 93.0,
-    "interfaces/cli_native_import_dispatch_test.jl" => 85.0,
-    "geometry/occ_trimmed_face_green_test.jl" => 84.0,
-    "interfaces/api_mesh_higher_incremental_authority_test.jl" => 83.0,
-    "interfaces/api_view_inverse_recovery_test.jl" => 79.0,
-    "interfaces/api_occ_fuse_images_test.jl" => 77.0,
-    "geometry/model_surface_auto_algorithm_test.jl" => 74.0,
-    "geometry/geo_occ_boolean_native_operand_test.jl" => 71.0,
-    "meshing/gmsh_periodic_surface_test.jl" => 64.0,
-    "interfaces/api_native_lookup_test.jl" => 61.0,
-)
+# Files that take long enough to matter are started first.
+const SLOW_FIRST = String[]
 
-# The files of part `k` of `n`: longest first onto the lightest part, so the
-# assignment depends only on the list and the weights. Suite order is kept
-# within a part.
-function _shard_files(paths, shard::AbstractString)
-    isempty(shard) && return collect(paths)
-    m = match(r"^(\d+)/(\d+)$", shard)
-    m === nothing && error("TESSELLA_TEST_SHARD must look like k/n, not $(repr(shard))")
-    k, n = parse(Int, m[1]), parse(Int, m[2])
-    1 <= k <= n || error("TESSELLA_TEST_SHARD: part $k of $n does not exist")
-    weight(path) = get(_SHARD_WEIGHTS, path, 1.0)
-    order = sort(collect(eachindex(paths)); by=i -> (-weight(paths[i]), i))
-    load = zeros(n); owner = zeros(Int, length(paths))
-    for i in order
-        part = argmin(load)
-        owner[i] = part; load[part] += weight(paths[i])
+# ---------------------------------------------------------------- one worker
+function run_file(path, log)
+    scope = Core.eval(Main, :(module $(gensym(:TestFile)) end))
+    Core.eval(scope, :(using Test, LinearAlgebra, Tessella))
+    api = getfield(Main, :Tessella).API
+    started = time()
+    counts = open(log, "w") do io
+        redirect_stdio(stdout=io, stderr=io) do
+            try
+                set = @testset "$path" begin
+                    Base.include(scope, joinpath(ROOT, path))
+                end
+                c = Test.get_test_counts(set)
+                (c.passes + c.cumulative_passes, c.fails + c.cumulative_fails,
+                 c.errors + c.cumulative_errors, c.broken + c.cumulative_broken)
+            catch err
+                err isa Test.TestSetException || rethrow()
+                (err.pass, err.fail, err.error, err.broken)
+            finally
+                api.CURRENT[] === nothing || api.finalize()
+            end
+        end
     end
-    return [paths[i] for i in eachindex(paths) if owner[i] == k]
+    return (counts..., time() - started)
 end
 
-# Each file owns its fixtures. Share compiled methods across the expensive
-# CAD, mesh generation, numerical integration and API workloads. Keep the
-# small checks in this process and coverage runs entirely instrumented.
-const _COMPILED_REGRESSIONS = (
-    "meshing/highorder_elastic_fem_test.jl",
-    "geometry/geo_swept_surface_fill_test.jl",
-    "interfaces/api_occ_conic_rational_chart_test.jl",
-    "interfaces/api_occ_brep_hyperbola_test.jl",
-    "interfaces/api_occ_import_brep_natural_test.jl",
-    "interfaces/api_occ_pcurve_edge_test.jl",
-    "interfaces/api_occ_inertia_test.jl",
-    "interfaces/api_occ_natural_measures_translation_test.jl",
-    "interfaces/api_occ_boolean_seam_test.jl",
-    "interfaces/api_occ_fuse_images_test.jl",
-    "interfaces/api_native_lookup_test.jl",
-    "interfaces/api_incomplete_pyramid_view_test.jl",
-    "interfaces/api_view_inverse_recovery_test.jl",
-    "geometry/model_meshadapt_closed_test.jl",
-    "geometry/model_plane_closed_curve_test.jl",
-    "geometry/geo_occ_boolean_coplanar_operand_test.jl",
-    "interfaces/api_occ_boolean_lowdim_test.jl",
-    "geometry/geo_negative_plane_loop_test.jl",
-    "interfaces/api_occ_curved_sized_fill_test.jl",
-    "meshing/optimize_region_interface_test.jl",
-    "meshing/mesh2d_hinted_locate_test.jl",
-    "meshing/mesh3d_hinted_locate_test.jl",
-    "meshing/gmsh_insertion_sheet_sizes_test.jl",
-    "meshing/mesh2d_refine_scan_test.jl",
-    "interfaces/api_occ_box_volume_gmsh_test.jl",
-    "interfaces/api_refine_clear_regenerate_test.jl",
-    "geometry/geo_t3_swept_parametrization_test.jl",
-    "geometry/nurbs_projection_grid_test.jl",
-    "geometry/model_metric_volume_functional_test.jl",
-    "interfaces/api_add_box_geo_construction_test.jl",
-    "geometry/occ_swept_strip_surface_test.jl",
-    "geometry/geo_occ_boolean_native_operand_test.jl",
-    "geometry/tetgen_br_region_test.jl",
-    "structured/quadtri_nonew_gmsh_inputs_test.jl",
-    "geometry/geo_periodic_test.jl",
-    "fields/geo_extend_field_volume_test.jl",
-    "fields/geo_distance_cad_test.jl",
-    "meshing/hxt_volume_test.jl",
-    "interfaces/api_occ_nurbs_mesh_test.jl",
-    "interfaces/api_entity_identity_test.jl",
-    "meshing/native_group_volume_test.jl",
-    "interfaces/api_occ_plane_face_gmsh_test.jl",
-    "meshing/netgen_optimize_test.jl",
-    "geometry/geo_volume_optimize_test.jl",
-    "interfaces/api_occ_face_builder_order_test.jl",
-    "interfaces/gmsh_names_test.jl",
-    "geometry/occ_loft_circle_sections_test.jl",
-    "interfaces/api_occ_boolean_crossed_cylinders_test.jl",
-    "geometry/model_boolean_swept_tube_test.jl",
-    "meshing/frontal_volume_test.jl",
-    "meshing/metric_volume_test.jl",
-    "interfaces/api_mesh_lifecycle_test.jl",
-    "interfaces/api_generation_orientation_test.jl",
-    "interfaces/api_gmsh_element_queries_test.jl",
-    "interfaces/api_surface_constructor_receipt_test.jl",
-    "interfaces/api_metric_surface_embedded_test.jl",
-    "interfaces/api_native_recombine_diamond_test.jl",
-    "interfaces/api_nonew_p2_ownership_test.jl",
-    "interfaces/api_subdivision_algorithm_test.jl",
-    "interfaces/cli_native_import_dispatch_test.jl",
-    "structured/transfinite_elliptic_smoothing_test.jl",
-    "structured/transfinite_ordinary_curves_test.jl",
-    "structured/transfinite_volume_gmsh_corners_test.jl",
-    "core/msh_ascii_scan_test.jl",
-    "interfaces/io_stl_binary_test.jl",
-    # Their allocation, timing and compiled-only checks are guarded by
-    # `Base.JLOptions().compile_enabled` and never run with --compile=min.
-    "core/mesh_coordinate_cancellation_test.jl",
-    "core/predicates_expansion_incircle_test.jl",
-    "core/predicates_sos_minors_test.jl",
-    "fields/threshold_interval_precision_test.jl",
-    "geometry/geo_exact_extrusion_parametrization_test.jl",
-    "geometry/metric_area_sign_test.jl",
-    "geometry/model_high_order_arc_midpoint_test.jl",
-    "geometry/model_volume_boundary_cache_test.jl",
-    "geometry/native_smoothing_star_test.jl",
-    "geometry/native_surface_source_test.jl",
-    "interfaces/api_cell_cache_sizes_test.jl",
-    "interfaces/api_generate_noop_test.jl",
-    "interfaces/api_mesh_higher_incremental_authority_test.jl",
-    "interfaces/api_occ_affine_shapes_test.jl",
-    "interfaces/api_occ_boolean_nurbs_slice_test.jl",
-    "interfaces/api_occ_boolean_plane_sections_test.jl",
-    "interfaces/api_occ_nurbs_periodic_patch_test.jl",
-    "interfaces/api_occ_revolve_spline_test.jl",
-    "interfaces/api_occ_tensor_surface_mesh_test.jl",
-    "interfaces/api_plugin_distance_range_test.jl",
-    "interfaces/api_view_nearest_resource_test.jl",
-    "meshing/mesh2d_refine_incremental_test.jl",
-)
+# Creating the claim directory is atomic, so each file runs exactly once.
+function worker(queue, id)
+    Core.eval(Main, :(using Tessella))
+    files = readlines(joinpath(queue, "files"))
+    open(joinpath(queue, "results-$id"), "w") do results
+        for (i, path) in enumerate(files)
+            try
+                mkdir(joinpath(queue, "claim-$i"))
+            catch
+                continue
+            end
+            write(joinpath(queue, "claim-$i", "worker"), id)
+            row = Base.invokelatest(run_file, path, joinpath(queue, "log-$i"))
+            println(results, join((i, row...), '\t'))
+            flush(results)
+        end
+    end
+end
 
-function _run_functional_files(paths)
-    options = Base.JLOptions()
-    compile_loops = options.compile_enabled == 3 && options.code_coverage == 0
-    pending = compile_loops ? filter(in(_COMPILED_REGRESSIONS), paths) : String[]
-    for path in paths
-        if path in pending
-            path == first(pending) || continue
-            println("Testing ", join(pending, ", "), " with normal compilation...")
-            flush(stdout)
-            files = joinpath.(@__DIR__, pending)
-            project = dirname(Base.active_project())
-            command = `$(Base.julia_cmd()) --startup-file=no --project=$project --compile=yes -O0 --check-bounds=yes -e 'using Tessella; for f in ARGS; include(f); Tessella.API.CURRENT[]===nothing || (println("Closing the API session left open by ",f); Tessella.API.finalize()); end' $files`
-            elapsed = @elapsed run(command)
-            println("Completed compiled regressions in ", round(elapsed; digits=2), " s")
+# ------------------------------------------------------------------- the pool
+function discover(filters)
+    files = String[]
+    for (dir, _, names) in walkdir(ROOT), name in names
+        endswith(name, "_test.jl") || continue
+        path = replace(relpath(joinpath(dir, name), ROOT), '\\' => '/')
+        startswith(path, "integration/") && continue
+        isempty(filters) || any(f -> occursin(f, path), filters) || continue
+        push!(files, path)
+    end
+    isempty(files) && error("no test file matches $(join(filters, ", "))")
+    return sort!(files; by=f -> (something(findfirst(==(f), SLOW_FIRST), typemax(Int)), f))
+end
+
+# A worker needs one core and about 2.5 GB.
+function worker_count(nfiles)
+    n = tryparse(Int, get(ENV, "TESSELLA_TEST_WORKERS", ""))
+    n === nothing && (n = min(Sys.CPU_THREADS, Int(Sys.total_memory() ÷ (7 * 2^29)), 8))
+    return clamp(n, 1, nfiles)
+end
+
+function run_pool(files)
+    queue = mktempdir()
+    write(joinpath(queue, "files"), join(files, '\n'))
+    n = worker_count(length(files))
+    println("Running ", length(files), " test files on ", n, " workers."); flush(stdout)
+    project = dirname(Base.active_project())
+    started = time()
+    julia = `$(Base.julia_cmd()) --project=$project --startup-file=no --check-bounds=yes --compile=yes -O1 --threads=1`
+    run(`$julia -e "using Tessella"`)       # build the package image once
+    workers = map(1:n) do id
+        cmd = `$julia $(@__FILE__) --worker $queue $id`
+        run(pipeline(ignorestatus(cmd); stdout=joinpath(queue, "out-$id"),
+                     stderr=joinpath(queue, "err-$id")); wait=false)
+    end
+    foreach(wait, workers)
+    rows = Dict{Int,Vector{Float64}}()
+    for id in 1:n, line in eachline(joinpath(queue, "results-$id"))
+        fields = split(line, '\t')
+        rows[parse(Int, fields[1])] = parse.(Float64, fields[2:end])
+    end
+    return queue, rows, time() - started
+end
+
+function report(files, queue, rows, elapsed)
+    bad = 0
+    for (i, path) in enumerate(files)
+        row = get(rows, i, nothing)
+        if row === nothing
+            bad += 1
+            println("\nCRASHED  ", path)
+            claim = joinpath(queue, "claim-$i", "worker")
+            isfile(claim) && print(read(joinpath(queue, "err-" * read(claim, String)), String))
+        elseif row[2] + row[3] > 0
+            bad += 1
+            println("\nFAILED   ", path)
+        elseif sum(view(row, 1:4)) == 0
+            bad += 1
+            println("\nEMPTY    ", path, " ran no assertion")
+        else
             continue
         end
-        println("Testing ", path, "...")
-        flush(stdout)
-        elapsed = @elapsed include(path)
-        println("Completed ", path, " in ", round(elapsed; digits=2), " s")
-        # Keep files independent of their neighbours in every shard: CLI
-        # session commands refuse to replace an API session left open.
-        if Tessella.API.CURRENT[] !== nothing
-            println("Closing the API session left open by ", path)
-            Tessella.API.finalize()
-        end
-        flush(stdout)
+        log = joinpath(queue, "log-$i")
+        isfile(log) && println(last(read(log, String), 20_000))
     end
+    total(k) = Int(sum(r[k] for r in values(rows); init=0.0))
+    slow = sort!([(r[5], files[i]) for (i, r) in rows]; rev=true)
+    println("\nSlowest files:")
+    foreach(((t, f),) -> println(lpad(round(t; digits=1), 8), " s  ", f), first(slow, 10))
+    println("\n", total(1), " passed, ", total(2), " failed, ", total(3), " errored, ",
+            total(4), " broken in ", length(files), " files, ", round(elapsed; digits=1), " s")
+    out = get(ENV, "TESSELLA_TEST_TIMINGS", "")
+    isempty(out) || write(out, join(("$(files[i])\t$(join(r, '\t'))" for (i, r) in sort!(collect(rows))), '\n'))
+    return bad
 end
 
-@testset verbose=true "Tessella functionality" begin
-    for feature in ("core", "geometry", "meshing", "io", "api")
-        println("Testing ", feature, "...")
-        flush(stdout)
-        elapsed = @elapsed include(joinpath("functional", feature * ".jl"))
-        println("Completed ", feature, " in ", round(elapsed; digits=2), " s")
-        flush(stdout)
-    end
-    paths = _shard_files((
-        "meshing/ordered_matching_seeded_test.jl",
-        "meshing/periodic_test.jl",
-        "meshing/boundary_recovery_test.jl",
-        "core/tet_topology_certificate_test.jl",
-        "meshing/tet_tables_memo_test.jl",
-        "interfaces/api_occ_sphere_recovery_test.jl",
-        "geometry/occ_pcurve_spline_local_test.jl",
-        "geometry/model_line_point_exact_test.jl",
-        "geometry/model_curve_face_index_test.jl",
-        "geometry/model_emitted_receipt_stamp_test.jl",
-        "core/mesh_function_spaces_primary_test.jl",
-        "meshing/optimize_tri_centroid_range_test.jl",
-        "interfaces/api_hybrid_winslow_allocation_test.jl",
-        "core/transform_axis_scale_test.jl",
-        "core/fem_linear_solvers_test.jl",
-        "meshing/highorder_elastic_fem_test.jl",
-        "meshing/highorder_scaled_jacobian_range_test.jl",
-        "geometry/geo_mesh_higher_default_test.jl",
-        "interfaces/api_mesh_higher_point_vertices_test.jl",
-        "interfaces/api_surface_constructor_receipt_test.jl",
-        "interfaces/api_plugin_distance_pde_test.jl",
-        "interfaces/api_plugin_distance_thin3d_test.jl",
-        "interfaces/api_plugin_model_smooth_test.jl",
-        "interfaces/api_plugin_model_warp_test.jl",
-        "interfaces/api_plugin_boundarylayer_test.jl",
-        "interfaces/api_plugin_boundarylayer_volume_test.jl",
-        "interfaces/api_occ_conic_rational_chart_test.jl",
-        "interfaces/api_plugin_model_geometry_test.jl",
-        "core/mesh_coordinate_cancellation_test.jl",
-        "core/barycentric_range_test.jl",
-        "fields/threshold_interval_precision_test.jl",
-        "fields/distance_triangle_translation_test.jl",
-        "fields/scalar_finite_interpolation_test.jl",
-        "fields/finite_difference_range_test.jl",
-        "fields/restrict_anisotropic_test.jl",
-        "fields/metric_spectral_range_test.jl",
-        "fields/metric_spectrum_certificate_test.jl",
-        "fields/structured_extend_lonlat_range_test.jl",
-        "fields/axial_field_geometry_test.jl",
-        "fields/postview_inverse_convergence_test.jl",
-        "fields/postview_thin_geometry_test.jl",
-        "fields/postview_nonpartition_geometry_test.jl",
-        "fields/postview_translated_line_test.jl",
-        "fields/postview_compact_tolerance_test.jl",
-        "interfaces/api_occ_brep_hyperbola_test.jl",
-        "interfaces/api_occ_periodic_spline_endpoints_test.jl",
-        "geometry/model_plane_closed_curve_test.jl",
-        "geometry/model_surface_auto_algorithm_test.jl",
-        "geometry/boundary_layer_curved_end_test.jl",
-        "geometry/model_compact_atomic_coverage_test.jl",
-        "functional/list_view_export.jl",
-        "functional/brep_assembly_smoke.jl",
-        "functional/brep_mapped_occurrences_smoke.jl",
-        "functional/brep_nested_relationship_smoke.jl",
-        "functional/brep_mixed_relationship_smoke.jl",
-        "functional/brep_unit_conversion_smoke.jl",
-        "functional/brep_sphere_smoke.jl",
-        "functional/brep_cylinder_smoke.jl",
-        "functional/brep_cone_smoke.jl",
-        "functional/brep_torus_segment_smoke.jl",
-        "functional/model_view_export.jl",
-        "functional/model_export_smoke.jl",
-        "functional/model_import_smoke.jl",
-        "interfaces/api_cad_file_import_test.jl",
-        "interfaces/api_occ_import_format_test.jl",
-        "interfaces/api_occ_import_incidence_test.jl",
-        "interfaces/api_occ_import_brep_test.jl",
-        "interfaces/api_occ_import_brep_natural_test.jl",
-        "interfaces/api_occ_pcurve_edge_test.jl",
-        "interfaces/api_occ_curve_bounds_test.jl",
-        "interfaces/api_occ_natural_seam_test.jl",
-        "interfaces/api_occ_inertia_test.jl",
-        "interfaces/api_occ_natural_measures_translation_test.jl",
-        "interfaces/api_occ_wedge_test.jl",
-        "interfaces/api_occ_boolean_seam_test.jl",
-        "interfaces/api_occ_fuse_images_test.jl",
-        "interfaces/api_occ_boolean_containment_test.jl",
-        "interfaces/api_occ_boolean_sphere_pole_test.jl",
-        "interfaces/api_occ_rotated_plane_mesh_test.jl",
-        "interfaces/api_occ_boolean_face_measures_test.jl",
-        "interfaces/api_occ_boolean_clipped_cylinder_test.jl",
-        "interfaces/api_occ_boolean_abutting_test.jl",
-        "interfaces/api_occ_dilate_measures_test.jl",
-        "interfaces/api_occ_mirror_conic_pcurve_test.jl",
-        "interfaces/api_occ_section_curve_measure_test.jl",
-        "interfaces/api_occ_rotated_sphere_test.jl",
-        "interfaces/api_occ_boolean_bbox_test.jl",
-        "interfaces/api_occ_boolean_torus_cavity_test.jl",
-        "interfaces/api_occ_boolean_torus_sector_test.jl",
-        "interfaces/api_onelab_run_test.jl",
-        "interfaces/api_onelab_typed_test.jl",
-        "interfaces/api_onelab_metadata_test.jl",
-        "interfaces/api_onelab_cancellation_test.jl",
-        "interfaces/api_onelab_reply_contract_test.jl",
-        "interfaces/api_onelab_database_test.jl",
-        "interfaces/api_onelab_remote_transport_test.jl",
-        "interfaces/cli_onelab_remote_test.jl",
-        "interfaces/cli_onelab_listener_test.jl",
-        "interfaces/api_geo_namespace_lifecycle_test.jl",
-        "interfaces/api_native_lookup_test.jl",
-        "geometry/geo_diagnostic_line_test.jl",
-        "interfaces/cli_native_import_dispatch_test.jl",
-        "interfaces/cli_onelab_run_test.jl",
-        "interfaces/api_parser_live_test.jl",
-        "interfaces/api_xao_native_import_test.jl",
-        "interfaces/api_incomplete_pyramid_view_test.jl",
-        "interfaces/api_native_pyramid_apex_test.jl",
-        "interfaces/api_view_inverse_recovery_test.jl",
-        "interfaces/api_native_recombine_diamond_test.jl",
-        "interfaces/api_native_recombine_curved_test.jl",
-        "interfaces/api_surface_optimizer_capture_test.jl",
-        "interfaces/api_view_normalization_test.jl",
-        "interfaces/api_plugin_normalized_probe_test.jl",
-        "interfaces/api_plugin_mesh_skin_test.jl",
-        "interfaces/api_plugin_primary_model_data_test.jl",
-        "interfaces/api_plugin_builder_mesh_test.jl",
-        "interfaces/api_plugin_distance_range_test.jl",
-        "functional/model_merge_smoke.jl",
-        "functional/pos_import_smoke.jl",
-        "functional/view_time_smoke.jl",
-        "functional/view_representation_smoke.jl",
-        "functional/cli_information.jl",
-        "functional/cli_check_smoke.jl",
-        "interfaces/io_stl_binary_test.jl",
-        "core/file_publish_mode_test.jl",
-        "interfaces/io_obj_indices_test.jl",
-        "interfaces/io_surface_order_test.jl",
-        "interfaces/io_surface_records_test.jl",
-        "interfaces/io_bdf_large_test.jl",
-        "interfaces/io_foreign_resource_test.jl",
-        "interfaces/io_ply_header_test.jl",
-        "interfaces/io_x3d_order_test.jl",
-        "functional/vtk_complete_hex.jl",
-        "functional/vtk_lagrange_curve.jl",
-        "functional/vtk_lagrange_smoke.jl",
-        "functional/vtk_pyramid13.jl",
-        "functional/brep_planar_faceholes_smoke.jl",
-        "functional/brep_curved_trims_smoke.jl",
-        "functional/brep_nurbs_trim_smoke.jl",
-        "functional/brep_nurbs_mixed_smoke.jl",
-        "functional/brep_ellipse_trims_smoke.jl",
-        "functional/constant_metric_box.jl",
-        "functional/constant_metric_regions.jl",
-        "geometry/model_meshadapt_functional_test.jl",
-        "geometry/model_meshadapt_closed_test.jl",
-        "geometry/model_volume_boundary_cache_test.jl",
-        "geometry/geo_auto_coherence_b4_operation_certificate_test.jl",
-        "geometry/model_box_boundary_extension_test.jl",
-        "functional/pyramid_option.jl",
-        "functional/brep_bounded143_smoke.jl",
-        "functional/brep_plane190_uv_smoke.jl",
-        "functional/brep_plane190_transform_smoke.jl",
-        "functional/brep_plane190_chain_smoke.jl",
-        "functional/partition_producer.jl",
-        "functional/partition_brep.jl",
-        "interfaces/api_partition_parallel_dispatch_test.jl",
-        "functional/rigid_periodic_smoke.jl",
-        "functional/occ_circle_smoke.jl",
-        "functional/occ_plane_smoke.jl",
-        "functional/occ_ellipse_smoke.jl",
-        "functional/occ_volume_smoke.jl",
-        "functional/occ_primitives_smoke.jl",
-        "functional/occ_transform_smoke.jl",
-        "functional/occ_queries_smoke.jl",
-        "functional/occ_measures_smoke.jl",
-        "functional/occ_wedge_smoke.jl",
-        "functional/occ_inertia_smoke.jl",
-        "functional/occ_spline_smoke.jl",
-        "functional/occ_closest_smoke.jl",
-        "functional/occ_sweep_smoke.jl",
-        "functional/occ_revolve_smoke.jl",
-        "functional/occ_corner_smoke.jl",
-        "functional/occ_offset_smoke.jl",
-        "functional/occ_nurbs_smoke.jl",
-        "functional/occ_boolean_smoke.jl",
-        "functional/api_surface_smoke.jl",
-        "interfaces/api_model_postview_field_test.jl",
-        "interfaces/api_view_probe_basis_test.jl",
-        "interfaces/api_view_nearest_resource_test.jl",
-        "interfaces/api_view_nearest_dimension_test.jl",
-        "interfaces/api_parallel_dirty_revision_test.jl",
-        "interfaces/api_parallel_boundary_transport_test.jl",
-        "interfaces/api_view_probe_raw_arithmetic_test.jl",
-        "interfaces/api_plugin_model_probe_test.jl",
-        "interfaces/api_metric_surface_embedded_test.jl",
-        "interfaces/api_metric_surface_periodic_test.jl",
-        "interfaces/api_geo_view_transport_test.jl",
-        "interfaces/cli_meshadapt_view_frontend_test.jl",
-        "interfaces/msh_import_identity_test.jl",
-        "interfaces/msh_import_derived_lazily_test.jl",
-        "core/msh_ascii_scan_test.jl",
-        "interfaces/msh2_type_order_test.jl",
-        "interfaces/msh_open_gmsh_parity_test.jl",
-        "interfaces/io_gmsh_format_parity_test.jl",
-        "geometry/extrude_gmsh_parity_regressions_test.jl",
-        "structured/transfinite_volume_gmsh_corners_test.jl",
-        "structured/transfinite_elliptic_smoothing_test.jl",
-        "interfaces/api_transfinite_automatic_chords_test.jl",
-        "fields/restrict_include_boundary_test.jl",
-        "interfaces/api_occ_curved_sized_fill_test.jl",
-        "interfaces/api_occ_oblique_plane_surface_test.jl",
-        "interfaces/api_occ_curvature_adjacent_face_size_test.jl",
-        "geometry/geo_extrude_tag_allocator_test.jl",
-        "geometry/geo_occ_extrude_record_test.jl",
-        "geometry/geo_include_extension_test.jl",
-        "geometry/geo_arc_function_alias_test.jl",
-        "geometry/geo_closest_all_test.jl",
-        "geometry/geo_general_bounds_option_test.jl",
-        "geometry/geo_extrude_paren_component_test.jl",
-        "geometry/geo_define_constant_options_test.jl",
-        "geometry/geo_multiline_control_test.jl",
-        "geometry/geo_occ_mass_selector_test.jl",
-        "geometry/geo_field_model_list_test.jl",
-        "geometry/geo_occ_wire_orientation_test.jl",
-        "geometry/geo_tilde_list_splice_test.jl",
-        "geometry/geo_occ_center_arc_params_test.jl",
-        "interfaces/cli_save_all_physical_test.jl",
-        "geometry/geo_extend_field_options_test.jl",
-        "interfaces/cli_unrolled_details_test.jl",
-        "geometry/geo_color_option_read_test.jl",
-        "geometry/geo_field_string_expr_test.jl",
-        "interfaces/cli_embedded_multi_surface_test.jl",
-        "core/predicates_underflow_test.jl",
-        "core/predicates_sos_minors_test.jl",
-        "meshing/optimize_region_interface_test.jl",
-        "core/predicates_expansion_incircle_test.jl",
-        "meshing/mesh2d_hinted_locate_test.jl",
-        "meshing/mesh3d_hinted_locate_test.jl",
-        "meshing/mesh2d_refine_scan_test.jl",
-        "meshing/mesh_planar_step_budget_test.jl",
-        "interfaces/api_occ_curved_coarse_closed_test.jl",
-        "interfaces/api_meshadapt_scalar_grading_test.jl",
-        "geometry/native_smoothing_star_test.jl",
-        "interfaces/api_occ_line_box_gmsh_identity_test.jl",
-        "interfaces/api_occ_box_volume_gmsh_test.jl",
-        "interfaces/api_occ_tensor_surface_mesh_test.jl",
-        "geometry/boundary_layer_field_fill_refine_test.jl",
-        "interfaces/api_geo_sweep_test.jl",
-        "geometry/extrude_lateral_orientation_test.jl",
-        "geometry/geo_occ_extrude_numbering_test.jl",
-        "structured/transfinite_composite_sides_test.jl",
-        "geometry/extrude_full_turn_unstructured_test.jl",
-        "fields/geo_extend_context_field_test.jl",
-        "interfaces/api_gmsh_model_queries_test.jl",
-        "interfaces/api_gmsh_element_queries_test.jl",
-        "interfaces/api_gmsh_point_location_test.jl",
-        "interfaces/api_mesh_higher_incremental_authority_test.jl",
-        "interfaces/api_occ_thru_sections_conic_test.jl",
-        "geometry/geo_occ_mass_after_boolean_test.jl",
-        "interfaces/api_occ_boolean_meridian_test.jl",
-        "interfaces/api_occ_boolean_exact_conic_test.jl",
-        "geometry/geo_printf_args_test.jl",
-        "geometry/geo_old_newreg_zero_test.jl",
-        "geometry/geo_view_block_test.jl",
-        "geometry/geo_occ_conforming_solids_test.jl",
-        "interfaces/api_occ_primitive_layout_test.jl",
-        "interfaces/api_occ_boolean_tag_base_test.jl",
-        "geometry/geo_occ_surface_boolean_tag_test.jl",
-        "interfaces/api_occ_mirror_orientation_test.jl",
-        "geometry/geo_occ_thru_sections_shell_test.jl",
-        "geometry/native_surface_source_test.jl",
-        "meshing/mesh2d_refine_incremental_test.jl",
-        "interfaces/api_occ_boolean_torus_seams_test.jl",
-        "interfaces/api_occ_boolean_plane_sections_test.jl",
-        "interfaces/api_occ_tiny_box_measures_test.jl",
-        "interfaces/api_occ_affine_shapes_test.jl",
-        "interfaces/api_occ_revolve_spline_test.jl",
-        "interfaces/api_occ_boolean_crossed_cylinders_test.jl",
-        "geometry/model_boolean_swept_tube_test.jl",
-        "meshing/frontal_volume_test.jl",
-        "meshing/metric_volume_test.jl",
-        "interfaces/api_mesh_lifecycle_test.jl",
-        "interfaces/api_duplicate_nodes_test.jl",
-        "interfaces/api_generation_orientation_test.jl",
-        "geometry/metric_area_sign_test.jl",
-        "interfaces/api_occ_boolean_tangent_sphere_test.jl",
-        "interfaces/api_occ_transform_owned_vertex_test.jl",
-        "interfaces/api_refine_clear_regenerate_test.jl",
-        "interfaces/api_view_pos_line_ends_test.jl",
-        "interfaces/api_periodic_high_order_nodes_test.jl",
-        "interfaces/api_occ_context_length_test.jl",
-        "geometry/geo_exact_extrusion_parametrization_test.jl",
-        "geometry/geo_t3_swept_parametrization_test.jl",
-        "geometry/geo_swept_surface_fill_test.jl",
-        "geometry/nurbs_projection_grid_test.jl",
-        "geometry/geo_background_mesh_view_test.jl",
-        "interfaces/api_occ_nurbs_periodic_patch_test.jl",
-        "interfaces/api_occ_revolve_mixed_dimensions_test.jl",
-        "geometry/model_high_order_arc_midpoint_test.jl",
-        "geometry/brep_spline_roots_test.jl",
-        "interfaces/api_occ_distance_edge_end_test.jl",
-        "geometry/geo_negative_plane_loop_test.jl",
-        "geometry/geo_periodic_shared_edge_test.jl",
-        "interfaces/api_occ_revolve_full_turn_test.jl",
-        "fields/geo_attractor_aniso_curve_test.jl",
-        "interfaces/api_cell_cache_sizes_test.jl",
-        "interfaces/api_mesh_jacobian_test.jl",
-        "geometry/geo_plugin_test.jl",
-        "interfaces/api_subdivision_algorithm_test.jl",
-        "structured/transfinite_ordinary_curves_test.jl",
-        "structured/quadtotri_general_test.jl",
-        "meshing/optimize_exact_orientation_test.jl",
-        "meshing/gmsh_insertion_sheet_sizes_test.jl",
-        "interfaces/api_merge_pinched_regions_test.jl",
-        "interfaces/api_native_volume_uid_classification_test.jl",
-        "geometry/model_metric_volume_functional_test.jl",
-        "interfaces/api_add_box_geo_construction_test.jl",
-        "interfaces/api_nonew_p2_ownership_test.jl",
-        "interfaces/api_occ_boolean_sheet_rim_test.jl",
-        "interfaces/geo_discrete_stl_volume_test.jl",
-        "interfaces/api_partition_regenerate_test.jl",
-        "geometry/occ_swept_strip_surface_test.jl",
-        "meshing/gmsh_meshadapt_plane_test.jl",
-        "interfaces/api_occ_boolean_touching_solids_test.jl",
-        "geometry/geo_occ_boolean_coplanar_operand_test.jl",
-        "geometry/geo_occ_boolean_native_operand_test.jl",
-        "geometry/tetgen_br_region_test.jl",
-        "geometry/geo_rotation_degenerate_side_test.jl",
-        "structured/quadtri_nonew_gmsh_inputs_test.jl",
-        "interfaces/api_occ_boolean_piece_order_test.jl",
-        "geometry/geo_occ_boolean_kernel_numbering_test.jl",
-        "geometry/geo_occ_boolean_piece_bounds_test.jl",
-        "interfaces/api_partition_topology_test.jl",
-        "interfaces/api_open_any_extension_test.jl",
-        "interfaces/io_su2_bdf_test.jl",
-        "interfaces/io_unv_mesh_test.jl",
-        "interfaces/api_mixed_queries_test.jl",
-        "geometry/geo_periodic_test.jl",
-        "fields/geo_extend_field_volume_test.jl",
-        "fields/geo_distance_cad_test.jl",
-        "interfaces/io_windows_scanf_test.jl",
-        "interfaces/api_view_tag_counter_test.jl",
-        "geometry/geo_exec_params_test.jl",
-        "geometry/geo_classify_faces_gmsh_test.jl",
-        "interfaces/api_metis_gmsh_test.jl",
-        "geometry/geo_discrete_param_t13_test.jl",
-        "interfaces/api_occ_chamfer_gmsh_test.jl",
-        "interfaces/api_occ_sweep_curved_test.jl",
-        "meshing/hxt_volume_test.jl",
-        "interfaces/api_occ_primitives_geo_gmsh_test.jl",
-        "geometry/geo_occ_periodic_disk_test.jl",
-        "geometry/geo_occ_shell_sewing_test.jl",
-        "geometry/occ_trimmed_face_green_test.jl",
-        "interfaces/api_occ_nurbs_mesh_test.jl",
-        "geometry/geo_occ_twist_loft_test.jl",
-        "interfaces/api_generate_noop_test.jl",
-        "interfaces/api_entity_identity_test.jl",
-        "interfaces/api_mesh_renumber_identity_test.jl",
-        "geometry/geo_classify_mesh_queries_test.jl",
-        "geometry/occ_blend_explorer_order_test.jl",
-        "geometry/geo_create_topology_gmsh_test.jl",
-        "interfaces/api_homology_msh_gmsh_test.jl",
-        "geometry/geo_occ_hyperboloid_loft_test.jl",
-        "interfaces/api_occ_step_assembly_test.jl",
-        "interfaces/api_occ_sphere_sector_tags_test.jl",
-        "interfaces/api_renumber_nodes_physical_test.jl",
-        "interfaces/api_occ_boolean_nurbs_slice_test.jl",
-        "geometry/transfinite_sphere_patch_uv_test.jl",
-        "meshing/gmsh_periodic_surface_test.jl",
-        "meshing/native_group_volume_test.jl",
-        "interfaces/api_transfinite_lazy_edge_supports_test.jl",
-        "interfaces/api_occ_plane_face_gmsh_test.jl",
-        "interfaces/api_occ_fragment_numbering_test.jl",
-        "meshing/netgen_optimize_test.jl",
-        "geometry/geo_volume_optimize_test.jl",
-        "interfaces/api_occ_face_builder_order_test.jl",
-        "interfaces/ascent_gmsh_parity_test.jl",
-        "interfaces/gmsh_names_test.jl",
-        "geometry/occ_fillet_corner_test.jl",
-        "meshing/gmsh_meshadapt_curve_grading_test.jl",
-        "geometry/occ_loft_circle_sections_test.jl",
-        "geometry/occ_loft_knot_elevation_test.jl",
-        "geometry/occ_chamfer_line_params_test.jl",
-        "interfaces/api_occ_boolean_lowdim_test.jl",
-    ), get(ENV, "TESSELLA_TEST_SHARD", ""))
-    _run_functional_files(paths)
+if length(ARGS) == 3 && ARGS[1] == "--worker"
+    worker(ARGS[2], ARGS[3])
+else
+    files = isfile(get(ENV, "TESSELLA_TEST_FILES", "")) ?
+        readlines(ENV["TESSELLA_TEST_FILES"]) : discover(ARGS)
+    bad = report(files, run_pool(files)...)
+    bad == 0 || error("$bad test files failed")
 end
