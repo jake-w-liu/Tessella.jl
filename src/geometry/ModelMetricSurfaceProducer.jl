@@ -603,12 +603,13 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
             owners[a]==owners[b] && numbers[a]==numbers[b] ||
          collapsed_groups!==nothing && get(collapsed_groups,a,0)>0 &&
             get(collapsed_groups,a,0)==get(collapsed_groups,b,0))
-    # The metric length of an edge depends only on its two end rows, whose
-    # coordinates never change, so it is evaluated once per ordered pair. The
+    # The metric length of an edge depends only on its two end rows, so it is
+    # evaluated once per pair, and again when `move_vertex` moved an end. The
     # sweeps below ask for the same edges again on every round (each ear of
     # every star, each diagonal of every flip): on a PostView tensor
     # background that was 64% of the run, 29,000 heap objects per triangle.
-    edge_lengths=Dict{NTuple{2,Int32},Float64}()
+    edge_lengths=Dict{NTuple{2,Int32},Tuple{Float64,Int}}()
+    moves=Int[] # how often `move_vertex` moved each row
     # BAMG caps every size at a fraction of the face's extent in its own
     # parameter plane; the length under that cap is the parametric one.
     size_cap=isfinite(domain_cap) ? domain_cap*maximum(1:2) do axis
@@ -633,27 +634,27 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
             bounds[a]=max(bounds[a],value);bounds[b]=max(bounds[b],value)
         end
     end
-    function score(edge)
-        key=(Int32(edge[1]),Int32(edge[2]))
+    function edge_length(a,b)
+        a,b=minmax(Int32(a),Int32(b));key=(a,b)
+        stamp=get(moves,a,0)+get(moves,b,0)
         known=get(edge_lengths,key,nothing)
-        value=if known===nothing
-            fresh=measure(edge[1],edge[2])
-            bound=max(bounds[edge[1]],bounds[edge[2]])
-            bound>target && (fresh*=target/bound)
-            edge_lengths[key]=fresh
-            fresh
-        else
-            known
-        end
-        if local_sizes!==nothing && !(minmax(edge...) in protected)
-            a,b=edge;pa,pb=coordinates[a],coordinates[b]
+        known===nothing || known[2]!=stamp || return known[1]
+        value=measure(a,b)
+        if local_sizes!==nothing && !(minmax(a,b) in protected)
+            pa,pb=coordinates[a],coordinates[b]
             distance=hypot((pb[axis]-pa[axis] for axis in 1:3)...)
             # A split transports the edge's linearly interpolated scalar
             # size. Boundary extension remains attached to actual rows.
             h=local_sizes[a]/2+local_sizes[b]/2
             value=max(value,distance/h)
         end
+        edge_lengths[key]=(value,stamp)
         return value
+    end
+    function score(edge)
+        value=edge_length(edge[1],edge[2])
+        bound=max(bounds[edge[1]],bounds[edge[2]])
+        return bound>target ? value*(target/bound) : value
     end
     alive=trues(length(cells))
     node_alive=trues(length(coordinates))
@@ -2015,8 +2016,64 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         end
         return false
     end
-    # Certified 2-2 diagonal flip for the post-pass: MeshAdapt improves the
-    # minimum triangle quality; the metric mode shortens the diagonal. The
+    # The shape of a cell in the metric: 1 for a triangle with three equal
+    # metric lengths, 0 for one whose lengths span no area.
+    function metric_shape(cell)
+        a2=edge_length(cell[1],cell[2])^2;b2=edge_length(cell[2],cell[3])^2
+        c2=edge_length(cell[3],cell[1])^2
+        total=a2+b2+c2
+        isfinite(total) && total>0 || return 0.0
+        area16=2(a2*b2+b2*c2+c2*a2)-(a2*a2+b2*b2+c2*c2)
+        return sqrt(3max(area16,0.0))/total
+    end
+    cell_shape(cell)=local_adaptation ? cell_quality(cell) : metric_shape(cell)
+    # BAMG's `Vertex::Smoothing`: a vertex goes to the mean of the points at
+    # unit metric distance from its neighbours, in the parameter plane, unless
+    # that lengthens an edge past `target` or worsens its worst cell.
+    function move_vertex(vertex)
+        node_alive[vertex] && !retained[vertex] || return false
+        haskey(alias_rows,coordinates[vertex]) && return false
+        coordinates[vertex] in aliases && return false
+        star=starcells_of(vertex)
+        length(star)>=3 || return false
+        link=unique!(Int32[row for column in star for row in cells[column] if row!=vertex])
+        length(link)==length(star) || return false
+        here=parameters[vertex];world=coordinates[vertex]
+        u=0.0;v=0.0
+        for row in link
+            q=parameters[row];reach=max(edge_length(vertex,row),1e-20)
+            u+=q[1]+(here[1]-q[1])/reach;v+=q[2]+(here[2]-q[2])/reach
+        end
+        there=(u/length(link),v/length(link))
+        all(isfinite,there) && there!=here || return false
+        point=chart.lift(there...)
+        all(isfinite,point) && !haskey(positions,point) || return false
+        first_cell=cells[star[1]]
+        w=orient2(parameters[first_cell[1]],parameters[first_cell[2]],parameters[first_cell[3]])
+        before=minimum(column->cell_shape(cells[column]),star)
+        place!(uv,xyz)=begin
+            parameters[vertex]=uv;coordinates[vertex]=xyz
+            vertex<=length(row_normals) && (row_normals[vertex]=(NaN,NaN,NaN))
+            moves[vertex]+=1
+        end
+        place!(there,point)
+        accepted=all(row->score(minmax(vertex,row))<=target,link) && all(star) do column
+            cell=cells[column]
+            orient2(parameters[cell[1]],parameters[cell[2]],parameters[cell[3]])==w || return false
+            finite,positive=_metric_area_sign(coordinates[cell[1]],coordinates[cell[2]],
+                coordinates[cell[3]])
+            finite && positive && cell_faces(cell,w)
+        end && minimum(column->cell_shape(cells[column]),star)>before
+        if !accepted
+            place!(here,world)
+            return false
+        end
+        delete!(positions,world);positions[point]=vertex
+        node_parameters[vertex]=NodeParameter(there[1],there[2])
+        return true
+    end
+    # Certified 2-2 diagonal flip for the post-pass: it improves the worse of
+    # the two cells, in the metric or, for MeshAdapt, in space. The
     # quad must be strictly convex in parameter space, the diagonal must not
     # already exist, and both children keep the winding and a positive
     # physical area. A convex quad contains no other live vertex, so the
@@ -2034,15 +2091,11 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         f1,l1,o1=cell1[slot1],cell1[mod1(slot1+1,3)],cell1[mod1(slot1+2,3)]
         f2,l2,o2=cell2[slot2],cell2[mod1(slot2+1,3)],cell2[mod1(slot2+2,3)]
         (f2,l2)==(l1,f1) && o1!=o2 || return false
-        old=score((f1,l1));new=score((o1,o2))
+        new=score((o1,o2))
         isfinite(new) && new<=target || return false
-        if local_adaptation
-            before=min(cell_quality(cell1),cell_quality(cell2))
-            after=min(cell_quality((f1,o2,o1)),cell_quality((o2,l1,o1)))
-            after>before*(1+1e-9) || return false
-        else
-            new<old*(1-1e-9) || return false
-        end
+        before=min(cell_shape(cell1),cell_shape(cell2))
+        after=min(cell_shape((f1,o2,o1)),cell_shape((o2,l1,o1)))
+        after>before*(1+1e-9) || return false
         haskey(incidence,minmax(o1,o2)) && return false
         w1=orient2(parameters[f1],parameters[l1],parameters[o1])
         w2=orient2(parameters[f2],parameters[l2],parameters[o2])
@@ -2275,6 +2328,13 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                 star_tried[vertex]=clock[]
             end
         end
+        moved || break
+    end
+    append!(moves,zeros(Int,length(coordinates)))
+    for _ in 1:3
+        moved=false
+        for row in eachindex(node_alive);move_vertex(Int32(row)) && (moved=true);end
+        for edge in sort!(collect(keys(incidence)));metric_flip(edge) && (moved=true);end
         moved || break
     end
     for (edge,hits) in incidence
