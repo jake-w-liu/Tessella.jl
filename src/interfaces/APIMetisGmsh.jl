@@ -39,49 +39,13 @@ function _mg_common_nodes(fi::Int,fj::Int)
     return (fj==3 || fj==5) ? 4 : (fj==8 ? 2 : 3)          # trihedron
 end
 
-"""
-    _mg_gmsh_partition(nparts) -> Dict{Int,Int}
-
-Partition the current session mesh as `gmsh.model.mesh.partition(nparts)` does
-with the default options, and return each element tag's 1-based partition.
-"""
-function _mg_gmsh_partition(nparts::Int)
-    # makeGraph(model, graph, -1): volumes (tet, hex, prism, pyramid, trihedron),
-    # surfaces (triangle, quadrangle), curves, points; entities by tag.
-    order_in_dim=((0,),(1,),(2,3),(4,5,6,7,8))
-    etags=Int[]; fams=Int[]; eptr=Int[0]; eind=Int[]
-    nodeid=Dict{Int,Int}()
-    for d in 3:-1:0
-        for (_,tag) in model.get_entities(d)
-            types,tags,ntags=mesh.get_elements(d,tag)
-            fam=[_mg_family(t) for t in types]
-            for f in order_in_dim[d+1]
-                for b in eachindex(types)
-                    fam[b]==f || continue
-                    np=_MG_NPRIMARY[f+1]
-                    nn=length(ntags[b])÷max(length(tags[b]),1)
-                    for e in eachindex(tags[b])
-                        push!(etags,Int(tags[b][e])); push!(fams,f)
-                        for q in 1:np
-                            nt=Int(ntags[b][(e-1)*nn+q])
-                            push!(eind,get!(nodeid,nt,length(nodeid)+1))
-                        end
-                        push!(eptr,length(eind))
-                    end
-                end
-            end
-        end
-    end
-    return _mg_partition_graph_elements(etags,fams,eptr,eind,length(nodeid),nparts)
-end
-
-# makeGraph's element list (tags, families, CSR primary nodes) → Gmsh's
-# partitions, METIS plus the topology correction.
-function _mg_partition_graph_elements(etags,fams,eptr,eind,nnodes::Int,nparts::Int)
-    ne=length(etags)
-    ne==0 && return Dict{Int,Int}()
+# makeGraph's element list (families, CSR primary nodes) → the partition of
+# each element, METIS plus the topology correction.
+function _mg_partition_graph_elements(fams,eptr,eind,nnodes::Int,nparts::Int)
+    ne=length(fams)
+    nparts<=1 && return ones(Int32,ne)
+    ne==0 && return Int32[]
     meshdim=maximum(f->_MG_DIM[f+1],fams)
-    nparts<=1 && return Dict(t=>1 for t in etags)
     # Graph::createDualGraph(false)
     nn=nnodes
     nptr=zeros(Int,nn+1)
@@ -126,7 +90,7 @@ function _mg_partition_graph_elements(etags,fams,eptr,eind,nnodes::Int,nparts::I
             end
         end
     end
-    return Dict(etags[i]=>Int(epart[i])+1 for i in 1:ne)
+    return Int32[part+1 for part in epart]
 end
 
 # The partitioner settings this port covers: Gmsh's defaults (recursive
@@ -139,37 +103,36 @@ function _mg_gmsh_default_options()
     return true
 end
 
-# The same partition for a classified model mesh (a `.geo` PartitionMesh):
-# makeGraph's order from the classification's cell owners, returned as the
-# dense assignment (`_cache_catalog` element order) the producers consume.
+# Partition a classified mesh as `gmsh.model.mesh.partition(nparts)` does with
+# the default options: the 1-based partition of each element, in the order of
+# `_cache_catalog`. makeGraph lists volumes (tet, hex, prism, pyramid,
+# trihedron), surfaces (triangle, quadrangle), curves and points, entities by tag.
 function _mg_gmsh_partition_assignment(mesh,class,nparts::Int)
-    order_in_dim=((0,),(1,),(2,3),(4,5,6,7,8))
     catalog=_cache_catalog(mesh,class)
-    total=sum((size(cells,2) for (_,_,_,cells,_) in catalog);init=0)
-    etags=Int[]; fams=Int[]; eptr=Int[0]; eind=Int[]
-    nodeid=Dict{Int,Int}()
+    assignment=zeros(Int32,sum((size(row[4],2) for row in catalog);init=0))
+    class===nothing && return assignment
+    order=Int[];fams=Int[];eptr=Int[0];eind=Int[]
+    nodeid=zeros(Int,nnodes(mesh));used=0
+    foreach(list->sizehint!(list,length(assignment)),(order,fams))
+    sizehint!(eptr,length(assignment)+1)
     for d in 3:-1:0
-        owners=Set{Int32}()
-        for (msh,dim,_,_,own) in catalog
-            dim==d && union!(owners,own)
+        blocks=sort!([(_mg_family(row[1]),i) for (i,row) in enumerate(catalog)
+            if row[2]==d && !isempty(row[4])])
+        members=Dict{Int32,Vector{NTuple{3,Int32}}}()
+        for (family,i) in blocks,(column,entity) in enumerate(catalog[i][5])
+            push!(get!(()->NTuple{3,Int32}[],members,entity),(family,i,column))
         end
-        for entity in sort!(collect(owners)), f in order_in_dim[d+1]
-            for (msh,dim,offset,cells,own) in catalog
-                (dim==d && _mg_family(msh)==f) || continue
-                np=_MG_NPRIMARY[f+1]
-                for column in axes(cells,2)
-                    own[column]==entity || continue
-                    push!(etags,offset+column); push!(fams,f)
-                    for q in 1:np
-                        push!(eind,get!(nodeid,Int(cells[q,column]),length(nodeid)+1))
-                    end
-                    push!(eptr,length(eind))
-                end
+        for entity in sort!(collect(keys(members))),(family,i,column) in members[entity]
+            _,_,offset,cells,_=catalog[i]
+            push!(order,offset+column);push!(fams,family)
+            for q in 1:_MG_NPRIMARY[family+1]
+                row=cells[q,column]
+                nodeid[row]==0 && (nodeid[row]=(used+=1))
+                push!(eind,nodeid[row])
             end
+            push!(eptr,length(eind))
         end
     end
-    parts=_mg_partition_graph_elements(etags,fams,eptr,eind,length(nodeid),nparts)
-    assignment=zeros(Int32,total)
-    for (index,part) in parts; assignment[index]=Int32(part); end
+    assignment[order]=_mg_partition_graph_elements(fams,eptr,eind,used,nparts)
     return assignment
 end

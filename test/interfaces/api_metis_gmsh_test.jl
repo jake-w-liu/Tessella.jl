@@ -1,7 +1,7 @@
 module APIMetisGmshTest
 # Gmsh 4.15.2's default METIS recursive-bisection partition of a mesh
 # (gmsh.model.mesh.partition(N), Mesh.PartitionCreateTopology=0), reproduced
-# element by element by `_mg_gmsh_partition`. The meshes are Gmsh's own MSH4
+# element by element by `_mg_gmsh_partition_assignment`. The meshes are Gmsh's own MSH4
 # output: `t21s` is tutorial t21's two rectangles at MeshSize 0.2 (points,
 # lines and triangles), `boxs` a unit OCC box at MeshSize 0.4 (all dimensions).
 # Each expected string lists the 1-based partition of elements 1, 2, ... as
@@ -27,8 +27,9 @@ function _partition_string(path,n)
     A.initialize()
     try
         A.open(path)
-        p=A._mg_gmsh_partition(n)
-        return join(string(p[t]) for t in sort!(collect(keys(p))))
+        class=A.LAST_MESH_CLASS[]
+        parts=A._mg_gmsh_partition_assignment(A.LAST_MESH[],class,n)
+        return join(parts[sortperm(class.public_tags.element_tags)])
     finally
         A.finalize()
     end
