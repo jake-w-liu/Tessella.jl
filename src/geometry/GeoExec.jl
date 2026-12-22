@@ -11100,7 +11100,10 @@ end
 # is missing parameters (upstream's `old < 1` arm).
 include("GeoDim01Completion.jl")
 
-function _geo_mesh_model(m::GeoModel,dim::Int,context::_GeoNumericContext)
+_geo_mesh_model(m::GeoModel,dim::Int,context::_GeoNumericContext)=
+    Model._model_mesh_lc_scope(()->_geo_mesh_model_pass(m,dim,context))
+
+function _geo_mesh_model_pass(m::GeoModel,dim::Int,context::_GeoNumericContext)
     context.native_element_lookup_receipt=nothing
     context.native_mesh_begin_callback===nothing || context.native_mesh_begin_callback()
     caller="execute_geo: Mesh"

@@ -427,7 +427,21 @@ function _occ_arc_polygon_bounds(bounds,origin,X,Y,radius::Float64,p1::Float64,p
     return bounds
 end
 
+# The box samples every curve, and each plane frame needs it: one meshing pass
+# computes it once. The entity counts guard against a model that grows.
+function _model_mesh_lc_scope(f)
+    haskey(task_local_storage(),:_model_mesh_lc_cache) && return f()
+    return task_local_storage(f,:_model_mesh_lc_cache,Dict{Any,Float64}())
+end
 function _model_mesh_lc(m::GeoModel, geometry_tolerance::Float64,
+                      caller::AbstractString)
+    cache=get(task_local_storage(),:_model_mesh_lc_cache,nothing)
+    cache===nothing && return _model_mesh_lc_built(m,geometry_tolerance,caller)
+    key=(objectid(m),geometry_tolerance,length(m.points),length(m.curve_params),length(m.surfaces))
+    return get!(()->_model_mesh_lc_built(m,geometry_tolerance,caller),
+                cache::Dict{Any,Float64},key)
+end
+function _model_mesh_lc_built(m::GeoModel, geometry_tolerance::Float64,
                       caller::AbstractString)
     bbox=_model_mesh_bbox(m,caller)
     # `FinishUpBoundingBox` padding + diagonal — shared with the field builder.
