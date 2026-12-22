@@ -2205,7 +2205,7 @@ _ExtrudeVolumeSweep(tag,recombine,cols,prism6,tets,hexes,prisms,pyramids,interio
 # before `phase3`, so nothing is emitted here).
 function _extrude_volume_sweep(m::GeoModel,t::Int,params::_GeoExtrudeParams,
                                spec,src_signed::Int,caller::AbstractString;_mesh_input=nothing,
-                               _record_cell_events=false)
+                               _record_cell_events=false,source_mesh=nothing)
     src=abs(src_signed)
     # Replaying an already-meshed model sweeps the retained actual Source
     # product — upstream `extrudeMesh` reads `from->mesh_vertices`, the
@@ -2214,7 +2214,8 @@ function _extrude_volume_sweep(m::GeoModel,t::Int,params::_GeoExtrudeParams,
     # When no product is retained this falls through to a fresh mesh, the
     # same as an explicit `_mesh_input` miss.
     input=_mesh_input===nothing ? m.meshing.mesh_authority : _mesh_input
-    srcmesh=spec isa NamedTuple && get(spec,:bl3d,false) ?
+    srcmesh=source_mesh!==nothing ? source_mesh :
+        spec isa NamedTuple && get(spec,:bl3d,false) ?
         _extrude_bl_srcmesh(m,src;_mesh_input=input) :
         mesh_model_surface(m,src;_mesh_input=input,_boundary_regrade=false)
     ensured=_extrude_bl_ensure_srcmesh!(m,3,t,caller,srcmesh)
@@ -2762,7 +2763,113 @@ function _extrude_volume_pass(m::GeoModel,caller::AbstractString;
         _extrude_gate(m,3,tag)===nothing || push!(tags,tag)
     end
     isempty(tags) && return nothing
-    return (Base.inferencebarrier(_extrude_volume_pass_selected))(m, caller, tags; scope, _mesh_input)::NamedTuple{(:parts, :productions, :temporary_elements, :edges, :remesh, :scope), <:Tuple{Dict{Int, Union{Mesh, MixedMesh}}, Dict{Int, _ExtrudeMeshProduction}, Dict{Int, Int}, Union{Nothing, Set{NTuple{2, NTuple{3, Float64}}}}, Set{Int}, Union{typeof(scope), Nothing, _ExtrudeNoNewScope}}}
+    return (Base.inferencebarrier(_extrude_volume_pass_selected))(m, caller, tags; scope, _mesh_input)::NamedTuple{(:parts, :productions, :temporary_elements, :edges, :remesh, :recopied, :scope), <:Tuple{Dict{Int, Union{Mesh, MixedMesh}}, Dict{Int, _ExtrudeMeshProduction}, Dict{Int, Int}, Union{Nothing, Set{NTuple{2, NTuple{3, Float64}}}}, Set{Int}, Dict{Int, _ExtrudeMeshProduction}, Union{typeof(scope), Nothing, _ExtrudeNoNewScope}}}
+end
+
+# Whether Surface `s` is swept from a Curve in triangles: a lateral wall whose
+# diagonals the subdivision of its Volumes chooses.
+function _extrude_subdivided_wall(m::GeoModel,s::Int)
+    params=_extrude_gate(m,2,s)
+    (params===nothing || params.recombine) && return false
+    link=get(m.meshing.extrude_sources,(2,s),nothing)
+    return link!==nothing && link[1]==1
+end
+
+# The order the swept Volumes `tags` are subdivided in. A Volume swept from
+# such a wall of another one, or from a copy of it, needs the wall's final
+# triangles, so it comes in a later stage. Chained sweeps are rare: without
+# them there is one stage. Sources that depend on each other in a circle stay
+# in the first one.
+function _extrude_volume_stages(m::GeoModel,tags::Vector{Int},caller::AbstractString)
+    source=Dict(tag=>abs(m.meshing.extrude_sources[(3,tag)][2]) for tag in tags)
+    base=Dict{Int,Int}()
+    for tag in tags
+        s=source[tag]
+        for _ in 1:length(m.surfaces)
+            link=get(m.meshing.extrude_sources,(2,s),nothing)
+            (link===nothing || link[1]!=2 || _extrude_gate(m,2,s)===nothing) && break
+            s=abs(link[2])
+        end
+        base[tag]=s
+    end
+    walls=Set(s for s in values(base) if _extrude_subdivided_wall(m,s))
+    isempty(walls) && return [tags]
+    owners=Dict{Int,Vector{Int}}()
+    for tag in tags
+        _extrude_gate(m,3,tag).recombine && continue
+        for shell in m.volumes[tag],signed in m.surface_loops[shell]
+            s=abs(signed)
+            s in walls && s!=base[tag] && push!(get!(()->Int[],owners,s),tag)
+        end
+    end
+    stage=Dict{Int,Int}();active=Set{Int}()
+    function level(tag)
+        known=get(stage,tag,0)
+        known>0 && return known
+        tag in active && return 0
+        push!(active,tag)
+        value=1
+        for owner in get(owners,base[tag],Int[])
+            owner==tag || (value=max(value,level(owner)+1))
+        end
+        delete!(active,tag)
+        return stage[tag]=value
+    end
+    foreach(level,tags)
+    return [Int[tag for tag in tags if stage[tag]==k] for k in 1:maximum(values(stage))]
+end
+
+# The triangles of a Surface mesh of triangles only, else `nothing`.
+_extrude_only_triangles(mesh::Mesh)=mesh.tris
+_extrude_only_triangles(mesh::MixedMesh)=length(mesh.blocks)==1 &&
+    mesh.blocks[1].msh==2 ? mesh.blocks[1].nodes : nothing
+
+# `product` with the triangles of `mesh`, the same Surface meshed on the same
+# positions: its nodes and identities stay.
+function _extrude_with_triangles(product::MixedMesh,mesh,s::Int,caller::AbstractString)
+    rows=Dict{NTuple{3,Float64},Int32}()
+    for row in 1:nnodes(product)
+        rows[ntuple(axis->product.coords[axis,row],3)]=Int32(row)
+    end
+    triangles=_extrude_only_triangles(mesh)
+    nodes=Matrix{Int32}(undef,3,size(triangles,2))
+    for column in axes(nodes,2),slot in 1:3
+        row=triangles[slot,column]
+        nodes[slot,column]=get(rows,ntuple(axis->mesh.coords[axis,row],3),Int32(0))
+    end
+    all(>(0),nodes) || throw(ArgumentError(
+        "$caller: Surface[$s] lost a swept position when its triangles changed"))
+    length(product.blocks)==1 && product.blocks[1].msh==2 &&
+        size(product.blocks[1].nodes,2)==size(nodes,2) || throw(ArgumentError(
+        "$caller: Surface[$s] changes its cells when its triangles change"))
+    return MixedMesh(product.coords,
+        [ElementBlock(2,nodes,product.blocks[1].tags)];
+        entity_data=product.entity_data,elementary_entities=product.elementary_entities)
+end
+
+# The mesh Surface `s` has once the walls are cut along `edges`: a wall, or a
+# copy of one. `nothing` for any other Surface.
+function _extrude_resurfaced(m::GeoModel,s::Int,edges,caller::AbstractString;_mesh_input)
+    link=get(m.meshing.extrude_sources,(2,s),nothing)
+    (link===nothing || _mesh_input===nothing) && return nothing
+    entry=_extrude_entity_params(m,2,s,caller;_mesh_input)
+    entry===nothing && return nothing
+    params,spec,_=entry
+    params.quad_to_tri===:none || return nothing
+    production=if link[1]==1
+        params.recombine && return nothing
+        _extrude_lateral_mesh(m,s,params,spec,link[2],caller;edges,_mesh_input,
+            _return_production=true,_register_orphans=false)
+    else
+        source=_extrude_resurfaced(m,abs(link[2]),edges,caller;_mesh_input)
+        source===nothing && return nothing
+        _extrude_top_mesh(m,s,params,spec,link[2],caller;source_mesh=source.mesh,
+            _mesh_input,_return_production=true)
+    end
+    _extrude_only_triangles(production.mesh)===nothing && return nothing
+    product=_model_mesh_product(_mesh_input,2,s;caller)
+    (product isa MixedMesh && product.entity_data!==nothing) || return nothing
+    return (mesh=_extrude_with_triangles(product,production.mesh,s,caller),production=production)
 end
 
 function _extrude_volume_pass_selected(m::GeoModel, caller::AbstractString, tags; scope, _mesh_input)
@@ -2772,22 +2879,32 @@ function _extrude_volume_pass_selected(m::GeoModel, caller::AbstractString, tags
     parts=Dict{Int,Union{Mesh,MixedMesh}}()
     productions=Dict{Int,_ExtrudeMeshProduction}()
     temporary_elements=Dict{Int,Int}()
-    for tag in tags
+    edges=nothing
+    stages=_extrude_volume_stages(m,tags,caller)
+    for (stage,members) in enumerate(stages)
+    staged=_ExtrudeVolumeSweep[]
+    for tag in members
         params,spec,link=_extrude_entity_params(m,3,tag,caller;_mesh_input)
         if _extrude_is_nonew(params)
             parts[tag]=_extrude_nonew_volume_mesh(m,tag,caller;scope=scope)
             continue
         end
-        push!(sweeps,_extrude_volume_sweep(m,tag,params,spec,link[2],caller;_mesh_input,
-            _record_cell_events=_mesh_input!==nothing && params.quad_to_tri===:none))
+        # Gmsh 4.15.2 sweeps every Volume from the triangles its source had
+        # before the subdivision; a copy of a recut wall then no longer
+        # matches the tetrahedra under it.
+        source=stage==1 || edges===nothing ? nothing :
+            _extrude_resurfaced(m,abs(link[2]),edges,caller;_mesh_input)
+        push!(staged,_extrude_volume_sweep(m,tag,params,spec,link[2],caller;_mesh_input,
+            _record_cell_events=_mesh_input!==nothing && params.quad_to_tri===:none,
+            source_mesh=source===nothing ? nothing : source.mesh))
     end
-    subdivided=[s for s in sweeps if !s.recombine]
+    append!(sweeps,staged)
+    subdivided=[s for s in staged if !s.recombine]
     for sweep in subdivided
         # meshGRegionExtruded constructs these initial cells before the
         # shared subdivision deletes them. Their labels remain consumed.
         temporary_elements[sweep.tag]=length(sweep.prism6)
     end
-    edges=nothing
     if !isempty(subdivided)
         # A lateral welded onto a QuadTriNoNewVerts Region was bound by the
         # scope before this subdivision runs: its emitted split wall fixes
@@ -2824,8 +2941,12 @@ function _extrude_volume_pass_selected(m::GeoModel, caller::AbstractString, tags
                 end
             end
         end
+        # The walls an earlier stage cut keep their diagonals.
+        edges===nothing || union!(seeds,edges)
         edges=_extrude_subdivide!(subdivided,caller;seeds=seeds)
     end
+    end
+    length(stages)>1 && sort!(sweeps;by=sweep->sweep.tag)
     for sweep in sweeps
         params=_extrude_gate(m,3,sweep.tag)
         params.recombine && params.quad_to_tri===:add_verts || continue
@@ -2856,8 +2977,20 @@ function _extrude_volume_pass_selected(m::GeoModel, caller::AbstractString, tags
             link[1]==1 && push!(remesh,abs(s))
         end
     end
+    # A copy of a recut wall takes the wall's new triangles.
+    recopied=Dict{Int,_ExtrudeMeshProduction}()
+    if length(stages)>1 && edges!==nothing
+        for sweep in sweeps,shell in m.volumes[sweep.tag],signed in m.surface_loops[shell]
+            s=abs(signed)
+            (haskey(recopied,s) || s in remesh) && continue
+            link=get(m.meshing.extrude_sources,(2,s),nothing)
+            (link===nothing || link[1]!=2 || _extrude_gate(m,2,s)===nothing) && continue
+            copy_=_extrude_resurfaced(m,s,edges,caller;_mesh_input)
+            copy_===nothing || (recopied[s]=copy_.production)
+        end
+    end
     return (parts=parts,productions=productions,temporary_elements=temporary_elements,
-            edges=edges,remesh=remesh,scope=scope)
+            edges=edges,remesh=remesh,recopied=recopied,scope=scope)
 end
 
 include("ModelExtrudeQuadTri.jl")
