@@ -12043,8 +12043,8 @@ _field_entity_mesh(m::GeoModel,dim::Int,name::AbstractString) =
 # Build the model's background size field, or `nothing` when none is selected.
 # `context_fields` handles the kinds needing model/view state; `PostView`
 # resolves against the session view store.
-function _session_size_field_locked(m::GeoModel;raw::Bool=false)
-    BACKGROUND_FIELD[]>0 || return nothing
+function _session_size_field_locked(m::GeoModel;raw::Bool=false,root::Int=BACKGROUND_FIELD[])
+    root>0 || return nothing
     specs=Dict{Int,GeoFieldSpec}()
     for (tag,field) in FIELD_SPECS[]
         specs[tag]=GeoFieldSpec(tag,field.kind,Dict(field.options),
@@ -12053,7 +12053,7 @@ function _session_size_field_locked(m::GeoModel;raw::Bool=false)
     params=GeoParams(OPTIONS["Mesh.MeshSizeMin"],OPTIONS["Mesh.MeshSizeMax"],
                      OPTIONS["Mesh.MeshSizeFactor"],0,
                      Dict{Tuple{Int,Int},String}(),specs,
-                     BACKGROUND_FIELD[],copy(BOUNDARY_LAYER_FIELDS[]))
+                     root,copy(BOUNDARY_LAYER_FIELDS[]))
     bounds=try
         model_bounding_box(m,-1,-1)
     catch err
@@ -12151,7 +12151,7 @@ function _session_size_field_locked(m::GeoModel;raw::Bool=false)
     entities=(d,name)->_field_entity_mesh(m,d,name)
     # Restrict/Constant IncludeBoundary/IncludeEmbedded need the CAD links.
     entity_boundaries,entity_embedded=Model._model_field_entity_topology(m)
-    return raw ? _build_geo_field(params,entities,BACKGROUND_FIELD[];
+    return raw ? _build_geo_field(params,entities,root;
         model_bbox=bbox,context_fields=context_fields,
         entity_boundaries,entity_embedded) :
         build_geo_size_field(params,entities;

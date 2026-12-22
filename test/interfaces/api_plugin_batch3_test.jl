@@ -360,6 +360,39 @@ end
     end
 end
 
+# Two squares that share nodes 2 and 3. A node takes the value of its last
+# Surface; elements with a node without data are skipped. Values of Gmsh 4.15.2.
+@testset "MeshSizeFieldView evaluates on the entity of each element" begin
+    A=Tessella.API
+    A.initialize()
+    try
+        A.model.add("m")
+        for surface in 1:2;A.model.add_discrete_entity(2,surface);end
+        A.mesh.add_nodes(2,1,[1,2,3,4],[0.,0,0,1,0,0,1,1,0,0,1,0])
+        A.mesh.add_nodes(2,2,[5,6],[2.,0,0,2,1,0])
+        A.mesh.add_elements(2,1,[2],[[1,2]],[[1,2,3,1,3,4]])
+        A.mesh.add_elements(2,2,[2],[[3,4]],[[2,5,6,2,6,3]])
+        constant=A.mesh.field.add("Constant")
+        A.mesh.field.set_number(constant,"VIn",.07);A.mesh.field.set_number(constant,"VOut",.9)
+        A.mesh.field.set_numbers(constant,"SurfacesList",[1])
+        input=A.mesh.field.add("MathEval");A.mesh.field.set_string(input,"F","1+x")
+        restrict=A.mesh.field.add("Restrict")
+        A.mesh.field.set_number(restrict,"InField",input);A.mesh.field.set_numbers(restrict,"SurfacesList",[2])
+        for (field,kind,tags,expected) in (
+                (constant,"NodeData",1:6,[.07,.9,.9,.07,.9,.9]),(constant,"NodeData",1:3,[.07,.07,.07]),
+                (constant,"ElementData",1:4,[.07,.07,.9,.9]),(restrict,"NodeData",1:6,[1e22,2,2,1e22,3,3]),
+                (restrict,"NodeData",1:3,[1e22,1e22,1e22]),(restrict,"ElementData",1:4,[1e22,1e22,3,2]))
+            view=A.view.add("sizes");A.view.add_model_data(view,0,"m",kind,collect(tags),[[-1.,-2.,-3.] for _ in tags])
+            A.plugin.set_number("MeshSizeFieldView","MeshSizeField",field)
+            A.plugin.set_number("MeshSizeFieldView","View",A.view.get_index(view))
+            A.plugin.run("MeshSizeFieldView")
+            @test A.view.get_model_data(view,0)[3]==repeat(expected;inner=3)
+        end
+    finally
+        A.finalize()
+    end
+end
+
 # One element per type, mapped by `warp`; IGE and ICN of Gmsh 4.15.2, which are
 # the same for the mirrored volume element.
 const QUALITY_VALUES=(

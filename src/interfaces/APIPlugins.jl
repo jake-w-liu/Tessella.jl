@@ -7891,71 +7891,13 @@ end
 # ---- MeshSizeFieldView --------------------------------------------------------------------
 #
 # Upstream `Plugin(MeshSizeFieldView)` evaluates mesh-size field
-# `MeshSizeField` at every node of `View` and rewrites every component in
-# place (`Field::putOnView`), or publishes a fresh list view when `View < 0`
-# and no model view exists. Tessella resolves the field through the session
-# size-field machinery, restricted to evaluable contexts.
-
-# Build a session field spec into an evaluable `AbstractField`, mirroring
-# `_session_size_field_locked` but rooted at an arbitrary tag. Only the
-# natively-built catalog kinds plus `PostView` resolve here; the remaining
-# context-backed kinds (`BoundaryLayer`, `Extend`, `AttractorAnisoCurve`,
-# `AutomaticMeshSizeField`) fail like an unavailable context.
-function _plugin_session_field_build(slot,fieldnum::Int,
-                                     caller::AbstractString)
-    spec0=get(FIELD_SPECS[],fieldnum,nothing)
-    spec0===nothing && throw(ArgumentError(
-        "$caller: unknown field tag $fieldnum"))
-    specs=Dict{Int,GeoFieldSpec}(
-        t=>GeoFieldSpec(t,f.kind,Dict(f.options),copy(f.order))
-        for (t,f) in FIELD_SPECS[])
-    params=GeoParams(OPTIONS["Mesh.MeshSizeMin"],OPTIONS["Mesh.MeshSizeMax"],
-        OPTIONS["Mesh.MeshSizeFactor"],0,Dict{Tuple{Int,Int},String}(),
-        specs,BACKGROUND_FIELD[],copy(BOUNDARY_LAYER_FIELDS[]))
-    bounds=try
-        model_bounding_box(slot.model,-1,-1)
-    catch err
-        err isa InterruptException && rethrow()
-        nothing
-    end
-    bbox=bounds===nothing ? nothing :
-        (bounds[1],bounds[4],bounds[2],bounds[5],bounds[3],bounds[6])
-    entities=(d,name)->_field_entity_mesh(slot.model,d,name)
-    function context_fields(spec,config,entities_,_params)
-        if lowercase(spec.kind)=="postview"
-            function selector(name,default)
-                haskey(spec.options,name) || return default
-                numeric=tryparse(Float64,strip(spec.options[name]))
-                numeric!==nothing && isfinite(numeric) && isinteger(numeric) ||
-                    throw(ArgumentError(
-                        "$caller: Field[$(spec.tag)].$name must be a " *
-                        "finite integer"))
-                return Int(numeric)
-            end
-            view_tag=selector("ViewTag",-1)
-            selector("ViewIndex",0);selector("IView",0)
-            if view_tag<0
-                tags=SESSION_VIEWS.order
-                0<=config.view_index<length(tags) || throw(ArgumentError(
-                    "$caller: Field[$(spec.tag)] references unknown view " *
-                    "index $(config.view_index)"))
-                view_tag=tags[config.view_index+1]
-            end
-            ref=get(SESSION_VIEWS,view_tag,nothing)
-            ref===nothing && throw(ArgumentError(
-                "$caller: Field[$(spec.tag)] references unknown view " *
-                "$view_tag"))
-            return _post_view_field(ref,spec.tag;
-                crop_negative=config.crop_negative_values,
-                use_closest=config.use_closest)
-        end
-        throw(ArgumentError(
-            "$caller: Field[$(spec.tag)] kind $(spec.kind) requires model " *
-            "context unavailable to plugin(MeshSizeFieldView)"))
-    end
-    return SizeField._build_geo_field(params,entities,fieldnum;
-        model_bbox=bbox,context_fields=context_fields)
-end
+# `MeshSizeField` of the current model at every node of `View` and rewrites
+# every component of step 0 in place (`Field::putOnView`, where an inner
+# `for(comp...)` hides the `Component` argument); the view becomes "Field <id>".
+#
+# In a model view the field knows the entity of each element, which decides
+# the values of `Constant` and `Restrict`. A list view has no entities:
+# upstream reports that and evaluates without one, as is done here.
 
 function _plugin_exec_meshsizefieldview(spec::_PluginSpec,
                                         caller::AbstractString)
@@ -7967,98 +7909,98 @@ function _plugin_exec_meshsizefieldview(spec::_PluginSpec,
     _slot_capture_locked!()
     index=_current_slot_index_locked()
     index==0 && throw(ArgumentError("$caller: no current model"))
-    field=_plugin_session_field_build(MODEL_SLOTS[index],fieldnum,caller)
-    # `Field::putOnView` iterates step-0 elements only and its inner
-    # `for(comp...)` shadows the `Component` argument: every component of
-    # step 0 is rewritten, and the view name becomes "Field <id>".
+    haskey(FIELD_SPECS[],fieldnum) || throw(ArgumentError(
+        "$caller: unknown mesh size field $fieldnum"))
+    field=_session_size_field_locked(MODEL_SLOTS[index].model;raw=true,root=fieldnum)
     if view.model_kind===nothing
-        steps=_plugin_list_steps(view,caller)
-        for type in view.list_types
-            layout=get(Post._POS_RECORD_TYPES,type,nothing)
-            layout===nothing && continue
-            kind,arity,nc=layout
-            data=view.list_data[type];count=view.list_counts[type]
-            width=3arity+arity*nc*steps
-            for element in 0:count-1
-                base=element*width
-                for node in 1:arity
-                    x=data[base+node];y=data[base+arity+node]
-                    z=data[base+2arity+node]
-                    v=Float64(SizeField.field_value(field,x,y,z))
-                    for c in 1:nc
-                        data[base+3arity+(node-1)*nc+c]=v
-                    end
-                end
-            end
-        end
+        _plugin_field_on_list!(view,field,caller)
     else
-        # `Field::putOnView` iterates the model's mesh elements and writes
-        # `getNumNodes()` (primary-count) slots: NodeData rows get the field
-        # at each primary node, ElementData rows the value at the last
-        # written primary node, ElementNodeData rows one value per primary
-        # node slot — all components rewritten.
         for key in _plugin_model_keys(view)
-            step,kind=key
-            step==0 || continue
-            ctx=view.model_contexts[key]
-            mesh=_plugin_model_mesh(ctx.model_slot,caller)
-            public=_mesh_public_tags(mesh)
-            entity_tags,values,nc=view.model_data[key]
-            counts=get(ctx,:counts,Int32[])
-            offsets=Vector{Int}(undef,length(entity_tags)+1);offsets[1]=1
-            for row in eachindex(entity_tags)
-                width=row<=length(counts) ? Int(counts[row]) :
-                    length(values)÷length(entity_tags)
-                offsets[row+1]=offsets[row]+width
-            end
-            row_of=Dict{UInt64,Int}(t=>r for (r,t) in enumerate(entity_tags))
-            _,_,etotal=_mesh_element_offsets(mesh)
-            for index in 1:etotal
-                rec=mesh_element_record(mesh,index)
-                spec_rec=msh_spec(Int(rec.element_type))
-                np=min(length(rec.node_tags),
-                       Elements._msh_primary_nodes(spec_rec.family))
-                if kind=="NodeData"
-                    for nod in 1:np
-                        ntag=_cache_node_tag(mesh,Int(rec.node_tags[nod]))
-                        row=get(row_of,ntag,0)
-                        row==0 && continue
-                        p=Tuple(mesh.coords[:,Int(rec.node_tags[nod])])
-                        v=Float64(SizeField.field_value(field,p...))
-                        for c in 1:nc
-                            values[offsets[row]+c-1]=v
-                        end
-                    end
-                    continue
-                end
-                etag=public===nothing ? UInt64(index) :
-                    get(public.element_tags,index,UInt64(index))
-                row=get(row_of,etag,0)
-                row==0 && continue
-                if kind=="ElementData"
-                    # `for comp` writes `data[comp]` per primary node — the
-                    # last write wins: field at the last primary node.
-                    p=Tuple(mesh.coords[:,Int(rec.node_tags[np])])
-                    v=Float64(SizeField.field_value(field,p...))
-                    for c in 1:nc
-                        values[offsets[row]+c-1]=v
-                    end
-                else
-                    # ElementNodeData: `nc*nod+comp` per primary node.
-                    width=offsets[row+1]-offsets[row]
-                    for nod in 1:np
-                        (nod-1)*nc+nc<=width || break
-                        p=Tuple(mesh.coords[:,Int(rec.node_tags[nod])])
-                        v=Float64(SizeField.field_value(field,p...))
-                        for c in 1:nc
-                            values[offsets[row]+(nod-1)*nc+c-1]=v
-                        end
-                    end
-                end
-            end
+            key[1]==0 && _plugin_field_on_model!(view,key,field,caller)
         end
     end
     view.name="Field $fieldnum"
+    return nothing
+end
+
+function _plugin_field_on_list!(view,field,caller)
+    steps=_plugin_list_steps(view,caller)
+    for type in view.list_types
+        layout=get(Post._POS_RECORD_TYPES,type,nothing)
+        layout===nothing && continue
+        _,arity,nc=layout
+        data=view.list_data[type]
+        width=3arity+arity*nc*steps
+        for base in 0:width:width*view.list_counts[type]-1,node in 1:arity
+            value=Float64(SizeField.field_value(field,data[base+node],
+                data[base+arity+node],data[base+2arity+node]))
+            for c in 1:nc
+                data[base+3arity+(node-1)*nc+c]=value
+            end
+        end
+    end
+    return nothing
+end
+
+# Upstream visits the elements entity by entity (points, curves, surfaces,
+# volumes, each by tag), skips an element without data on one of its corner
+# nodes, and writes one value per corner node. The last value written stays: a
+# node takes it from its last entity and an element from its last corner.
+function _plugin_field_on_model!(view,key,field,caller)
+    mesh=_plugin_model_mesh(view.model_contexts[key].model_slot,caller)
+    public=_cache_public_tags(mesh;caller)
+    entity_tags,values,nc=view.model_data[key]
+    counts=get(view.model_contexts[key],:counts,Int32[])
+    offsets=Vector{Int}(undef,length(entity_tags)+1);offsets[1]=0
+    for row in eachindex(entity_tags)
+        offsets[row+1]=offsets[row]+(row<=length(counts) ? Int(counts[row]) :
+            length(values)÷length(entity_tags))
+    end
+    value_at(node,owner)=Float64(SizeField.field_value(field,mesh.coords[1,node],
+        mesh.coords[2,node],mesh.coords[3,node],owner))
+    if view.model_kind=="NodeData"
+        # The value of a node is computed once, on its last entity.
+        rows=zeros(Int,size(mesh.coords,2))
+        for (row,tag) in enumerate(entity_tags)
+            node=get(public.node_indices,UInt64(tag),0)
+            node==0 || (rows[node]=row)
+        end
+        last_owner=fill((-1,0),length(rows))
+        for (bi,(msh,dim,_,cells,_)) in enumerate(_cache_catalog(mesh))
+            corners=1:Elements._msh_primary_nodes(msh_spec(Int(msh)).family)
+            for column in axes(cells,2)
+                all(slot->rows[cells[slot,column]]!=0,corners) || continue
+                owner=(dim,Int(mesh.entity_data.block_entities[bi][column]))
+                for slot in corners
+                    node=cells[slot,column]
+                    last_owner[node]=max(last_owner[node],owner)
+                end
+            end
+        end
+        for (node,owner) in enumerate(last_owner)
+            owner[1]<0 && continue
+            values[offsets[rows[node]]+1:offsets[rows[node]+1]].=value_at(node,owner)
+        end
+        return nothing
+    end
+    rows=Dict{UInt64,Int}(UInt64(tag)=>row for (row,tag) in enumerate(entity_tags))
+    for (bi,(msh,dim,offset,cells,_)) in enumerate(_cache_catalog(mesh))
+        corners=Elements._msh_primary_nodes(msh_spec(Int(msh)).family)
+        for column in axes(cells,2)
+            row=get(rows,UInt64(public.element_tags[offset+column]),0)
+            row==0 && continue
+            owner=(dim,Int(mesh.entity_data.block_entities[bi][column]))
+            first_value=offsets[row]
+            if view.model_kind=="ElementData"
+                values[first_value+1:first_value+nc].=value_at(cells[corners,column],owner)
+                continue
+            end
+            for slot in 1:min(corners,(offsets[row+1]-first_value)÷nc)
+                values[first_value+(slot-1)*nc+1:first_value+slot*nc].=
+                    value_at(cells[slot,column],owner)
+            end
+        end
+    end
     return nothing
 end
 
