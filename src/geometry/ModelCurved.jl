@@ -1069,6 +1069,22 @@ function _occ_face_uv_bounds(m::GeoModel,g)
     return [umin,vmin],[umax,vmax]
 end
 
+# The record of a quadric face with the parameter bounds of the face itself.
+# `OCCFace` takes `GetFaceUVBounds`; the record keeps the extent of its
+# primitive, of which a Boolean operation or an import can leave a part. A
+# face that covers its primitive keeps the exact values of the record.
+function _occ_trimmed_record(m::GeoModel,g)
+    g.occ in (:cylinder,:sphere,:cone,:torus) && !hasproperty(g,:natural_bounds) &&
+        hasproperty(g,:pcurves) && !isempty(g.pcurves) || return g
+    lo,hi=_occ_surface_bounds(g)
+    box=_occ_face_uv_bounds(m,g)
+    whole=all(1:2) do axis
+        close=1e-9*max(1.0,abs(lo[axis]),abs(hi[axis]))
+        abs(box[1][axis]-lo[axis])<=close && abs(box[2][axis]-hi[axis])<=close
+    end
+    return whole ? g : merge(g,(natural_bounds=box,))
+end
+
 # `BRep_Tool::CurveOnSurface(E, F)` as stored on `face_g`: `which=1` reads the
 # FORWARD-orientation pcurve (`PCurve`), `which=0` the REVERSED one
 # (`PCurve2` on a closed-surface record, otherwise the same single pcurve).
@@ -3739,10 +3755,225 @@ function _occ_int_linellips(Line,LIG_Domain,Ellips,CIRC_Domain,TolConf,Tol)
     return true,lpnt,lseg
 end
 
-# `Geom2dInt_GInter` — the two-curve intersector restricted to lin2d/circ2d
-# pcurves: lin×lin and lin×circ run through `IntConicConic`; circ×lin flips
+# ── pcurves without a closed solution ────────────────────────────────────────
+# On one knot span a spline trace (`spl2d`) is a polynomial, and in Bernstein
+# form its coefficients bound it and the changes of sign among them its zeros:
+# halving the span until one change is left finds them all. A section trace
+# (`tan2d`, `tan2dv`) runs straight in one direction, so there a line or a
+# perpendicular meets it once at most.
+
+# The Bezier points of the spline on [a,b], a part of knot span `span`: the
+# polar form at p-r times a and r times b.
+function _occ_spl2d_bezier!(points,work,knots,p::Int,poles,span::Int,a::Float64,b::Float64)
+    for r in 0:p
+        for i in 0:p;work[i+1]=poles[span-p+i];end
+        for level in 1:p
+            t=level<=p-r ? a : b
+            for i in p:-1:level
+                left=Float64(knots[span-p+i]);right=Float64(knots[span+1+i-level])
+                x=(t-left)/(right-left)
+                q0,q1=work[i],work[i+1]
+                work[i+1]=((1.0-x)*q0[1]+x*q1[1],(1.0-x)*q0[2]+x*q1[2])
+            end
+        end
+        points[r+1]=work[p+1]
+    end
+    return points
+end
+
+# Appends the zeros on [a,b] of the polynomial with Bernstein coefficients `c`.
+# A piece within `touch` of zero throughout is one (double) zero.
+function _occ_bernstein_zeros!(found::Vector{Float64},c::Vector{Float64},
+                               a::Float64,b::Float64,touch::Float64,width::Float64)
+    add(t)=any(u->abs(u-t)<=width,found) || push!(found,t)
+    lowest,highest=extrema(c)
+    (lowest>touch || highest< -touch) && return found
+    if max(-lowest,highest)<=touch || b-a<=width
+        add(0.5*(a+b))
+        return found
+    end
+    c[1]==0.0 && add(a)
+    c[end]==0.0 && add(b)
+    changes=0;last_sign=0
+    for value in c
+        value==0.0 && continue
+        sign_=value>0.0 ? 1 : -1
+        changes+=last_sign!=0 && sign_!=last_sign
+        last_sign=sign_
+    end
+    if changes==0
+        # One side of zero, and not farther than `touch` somewhere.
+        touch>0.0 && min(abs(lowest),abs(highest))<=touch &&
+            c[1]!=0.0 && c[end]!=0.0 || return found
+    elseif changes==1
+        lo,hi=0.0,1.0;rising=last_sign>0
+        for _ in 1:60
+            x=0.5*(lo+hi)
+            (x==lo || x==hi) && break
+            (_occ_bernstein_value(c,x)>0.0)==rising ? (hi=x) : (lo=x)
+        end
+        add(a+(b-a)*0.5*(lo+hi))
+        return found
+    end
+    left=copy(c);right=copy(c);n=length(c)
+    for level in 1:n-1
+        for i in 1:n-level;right[i]=0.5*(right[i]+right[i+1]);end
+        left[level+1]=right[1]
+    end
+    middle=0.5*(a+b)
+    _occ_bernstein_zeros!(found,left,a,middle,touch,width)
+    return _occ_bernstein_zeros!(found,right,middle,b,touch,width)
+end
+
+function _occ_bernstein_value(c::Vector{Float64},x::Float64)
+    n=length(c)-1;y=1.0-x
+    # Horner's scheme for the Bernstein basis, from the nearer end.
+    x>0.5 && return _occ_bernstein_horner(c,y,x,n,true)
+    return _occ_bernstein_horner(c,x,y,n,false)
+end
+function _occ_bernstein_horner(c,x,y,n,backward)
+    at(i)=backward ? c[n+1-i] : c[i+1]
+    ratio=x/y;value=at(0);term=1.0
+    for i in 1:n
+        term*=ratio*(n-i+1)/i
+        value+=at(i)*term
+    end
+    return value*y^n
+end
+
+# Where the pcurve meets the line. A knot span lies in the hull of its p+1
+# poles, so only spans with poles on both sides of the line are searched.
+function _occ_pcurve_line_zeros(Line,pc,t0::Float64,t1::Float64,touch::Float64)
+    o,d=Line
+    height(q)=d[1]*(q[2]-o[2])-d[2]*(q[1]-o[1])
+    found=Float64[]
+    if !hasproperty(pc,:spl2d)
+        f(t)=height(_occ_pcurve_d0(pc,t))
+        return _occ_monotone_zero!(found,f,t0,t1)
+    end
+    knots,degree,poles=pc.spl2d
+    p=Int(degree);above=below=0;width=1e-13*(t1-t0)
+    points=Vector{NTuple{2,Float64}}(undef,p+1);work=similar(points)
+    for i in 1:p
+        h=height(poles[i]);above+=h>touch;below+=h< -touch
+    end
+    for span in p+1:length(poles)
+        h=height(poles[span]);above+=h>touch;below+=h< -touch
+        a,b=max(t0,Float64(knots[span])),min(t1,Float64(knots[span+1]))
+        if a<b && above<=p && below<=p
+            _occ_spl2d_bezier!(points,work,knots,p,poles,span,a,b)
+            _occ_bernstein_zeros!(found,Float64[height(q) for q in points],a,b,touch,width)
+        end
+        h=height(poles[span-p]);above-=h>touch;below-=h< -touch
+    end
+    return found
+end
+
+function _occ_monotone_zero!(found::Vector{Float64},f::F,a::Float64,b::Float64) where F
+    fa,fb=f(a),f(b)
+    if fa==0.0 || fb==0.0
+        push!(found,fa==0.0 ? a : b)
+    elseif signbit(fa)!=signbit(fb)
+        for _ in 1:200
+            c=0.5*(a+b)
+            (c==a || c==b) && break
+            signbit(f(c))==signbit(fa) ? (a=c) : (b=c)
+        end
+        push!(found,0.5*(a+b))
+    end
+    return found
+end
+
+# A line with such a pcurve. The points are the ones `_occ_int_linellips`
+# would report: parameter, position and transition on both curves. Like there,
+# an end of the pcurve within its tolerance of the line counts as an
+# intersection at that end.
+function _occ_int_lincurve(Line,LIG_Domain,pc,CURVE_Domain,Tol)
+    lpnt=Any[];lseg=Any[]
+    t0,t1=CURVE_Domain.fpar,CURVE_Domain.lpar
+    params=_occ_pcurve_line_zeros(Line,pc,t0,t1,Tol)
+    for (t,point,tol) in ((t0,CURVE_Domain.fpt,CURVE_Domain.ftol),
+                          (t1,CURVE_Domain.lpt,CURVE_Domain.ltol))
+        abs(_cross2(Line[2],_sub2(point,Line[1])))<=tol &&
+            !any(u->abs(u-t)<=tol,params) && push!(params,t)
+    end
+    for t in params
+        P1,Tan1,Norm1=_occ_pcurve_d2(pc,t)
+        Pos1=_occ_determine_position(CURVE_Domain,P1,t)
+        if Pos1===:head || Pos1===:end
+            t=Pos1===:end ? t1 : t0
+            P1,Tan1,Norm1=_occ_pcurve_d2(pc,t)
+        end
+        s=_lin2d_param(Line,P1)
+        (LIG_Domain.hasf && s<LIG_Domain.fpar-LIG_Domain.ftol) && continue
+        (LIG_Domain.hasl && s>LIG_Domain.lpar+LIG_Domain.ltol) && continue
+        P2,Tan2=_lin2d_d1(Line,s)
+        Pos2=_occ_determine_position(LIG_Domain,P2,s)
+        T1,T2=_occ_transition_lc(Pos1,Tan1,Norm1,Pos2,Tan2,(0.0,0.0))
+        push!(lpnt,_ipt(P1,s,t,T2,T1,false))
+    end
+    return true,lpnt,lseg
+end
+
+# The extrema of the distance from `P` to such a pcurve that can be the
+# nearest one, which is all its two callers use: a span whose poles all lie
+# farther than the farthest pole of another span cannot hold it. The ends of a
+# span count too, for a corner between spans and for an end `P` lies on.
+function _occ_extpc2d_curve(P,pc,uinf::Float64,usup::Float64)
+    res=Tuple{Float64,NTuple{2,Float64},Float64}[]
+    solution(t)=(q=_occ_pcurve_d0(pc,t);(t,q,_sqdist2(P,q)))
+    found=Float64[]
+    if !hasproperty(pc,:spl2d)
+        slope(t)=((q,d)=_occ_pcurve_d1(pc,t);_dot2(_sub2(q,P),d))
+        _occ_monotone_zero!(found,slope,uinf,usup)
+    else
+        knots,degree,poles=pc.spl2d
+        p=Int(degree);reach=Inf;width=1e-13*(usup-uinf)
+        for span in p+1:length(poles)
+            max(uinf,Float64(knots[span]))<min(usup,Float64(knots[span+1])) || continue
+            far=0.0
+            for i in span-p:span;far=max(far,_sqdist2(P,poles[i]));end
+            reach=min(reach,far)
+        end
+        points=Vector{NTuple{2,Float64}}(undef,p+1);work=similar(points)
+        product=Vector{Float64}(undef,2p)
+        for span in p+1:length(poles)
+            a,b=max(uinf,Float64(knots[span])),min(usup,Float64(knots[span+1]))
+            a<b || continue
+            xmin=ymin=Inf;xmax=ymax=-Inf
+            for i in span-p:span
+                x,y=poles[i]
+                xmin=min(xmin,x);xmax=max(xmax,x);ymin=min(ymin,y);ymax=max(ymax,y)
+            end
+            dx=max(xmin-P[1],P[1]-xmax,0.0);dy=max(ymin-P[2],P[2]-ymax,0.0)
+            dx*dx+dy*dy<=reach || continue
+            _occ_spl2d_bezier!(points,work,knots,p,poles,span,a,b)
+            # (C-P)·C' in Bernstein form of degree 2p-1, up to a factor.
+            fill!(product,0.0)
+            for i in 0:p,k in 0:p-1
+                weight=binomial(p,i)*binomial(p-1,k)/binomial(2p-1,i+k)
+                product[i+k+1]+=weight*_dot2(_sub2(points[i+1],P),_sub2(points[k+2],points[k+1]))
+            end
+            _occ_bernstein_zeros!(found,copy(product),a,b,0.0,width)
+            a>uinf && push!(res,solution(a))
+        end
+    end
+    for t in found;push!(res,solution(t));end
+    for t in (uinf,usup)
+        candidate=solution(t)
+        candidate[3]<=_OCC_CONFUSION*_OCC_CONFUSION && push!(res,candidate)
+    end
+    return true,res
+end
+
+# The parameters a pcurve is defined on: a spline ends at its end knots.
+_occ_pcurve_domain(pc)=hasproperty(pc,:spl2d) ?
+    (Float64(first(pc.spl2d[1])),Float64(last(pc.spl2d[1]))) : (-Inf,Inf)
+
+# `Geom2dInt_GInter` — the two-curve intersector restricted to a line with a
+# pcurve: lin×lin and lin×circ run through `IntConicConic`; circ×lin flips
 # the argument order and sets `ReversedParameters`. Returns (done, points,
-# segments); `nothing`-pcurve kinds fail loudly.
+# segments); unknown pcurve kinds fail loudly.
 # Mirror helpers for `neg2d` pcurves inside the 2-D intersector: the
 # wrapped record runs over the reflected domain [−lpar,−fpar]; reported
 # curve params reflect back and every transition flips with the reversed
@@ -3781,6 +4012,8 @@ function _occ_ginter(L,DL,pc,DE,TolConf,Tol)
         return _occ_int_lincirc((L[1],L[2]),DL,(o,x,r),DE,TolConf,Tol,false)
     elseif kind===:ellips2d
         return _occ_int_linellips((L[1],L[2]),DL,pc.ellips2d,DE,TolConf,Tol)
+    elseif kind in (:spl2d,:tan2d,:tan2dv)
+        return _occ_int_lincurve((L[1],L[2]),DL,pc,DE,Tol)
     end
     throw(ArgumentError("_occ_ginter: unsupported pcurve kind $kind"))
 end
@@ -3896,9 +4129,9 @@ function _occ_extpe2d_ellips(P,E,Tol,Uinf,Usup)
     return true,res
 end
 
-# `Extrema_ExtPC2d`/`GExtPC2d` over a trimmed lin2d/circ2d pcurve — the
-# elementary-curve path of `GExtPC::Perform`: `ExtPElC2d` candidates filtered
-# by `[uinf−tolu, usup+tolu]` after `InPeriod` mapping for periodic curves.
+# `Extrema_ExtPC2d`/`GExtPC2d` over a trimmed pcurve — for elementary curves
+# `GExtPC::Perform`'s `ExtPElC2d` candidates, filtered by
+# `[uinf−tolu, usup+tolu]` after `InPeriod` mapping for periodic curves.
 function _occ_extpc2d(P,pc,uinf,usup)
     if hasproperty(pc,:neg2d)
         done,res=_occ_extpc2d(P,pc.neg2d[1],-usup,-uinf)
@@ -3906,6 +4139,10 @@ function _occ_extpc2d(P,pc,uinf,usup)
             (-U,pv,sd) for (U,pv,sd) in res]
     end
     kind=_occ_pcurve_kind(pc)
+    if kind in (:spl2d,:tan2d,:tan2dv)
+        t0,t1=_occ_pcurve_domain(pc)
+        return _occ_extpc2d_curve(P,pc,max(Float64(uinf),t0),min(Float64(usup),t1))
+    end
     tolu=_occ_pcurve_resolution(pc,_OCC_CONFUSION)
     if kind===:lin2d
         done,res=_occ_extpe2d_line(P,pc.lin2d,_OCC_CONFUSION,uinf,usup)
@@ -4305,15 +4542,17 @@ function _occ_classifier_compare!(m::GeoModel,g,c::_OccClassifier,etag,Or)
 end
 
 # ── BRepTools::UVBounds ──────────────────────────────────────────────────────
-# `BndLib_Add2dCurve::Add` for lin2d/circ2d: line box = the two endpoints;
+# `BndLib_Add2dCurve::Add` for lin2d/circ2d: line and section trace box = the
+# two endpoints;
 # circle box = endpoints plus the four coordinate extrema that fall inside
-# `[t1z, t1z + (t2−t1)]` with `t1z` the period-adjusted first parameter.
+# `[t1z, t1z + (t2−t1)]` with `t1z` the period-adjusted first parameter; a
+# spline takes the sampled box of `GetFaceUVBounds`.
 function _occ_bndlib_pcurve_box(pc,t1,t2)
     hasproperty(pc,:neg2d) &&
         return _occ_bndlib_pcurve_box(pc.neg2d[1],-t2,-t1)
+    kind=_occ_pcurve_kind(pc)
     pts=NTuple{2,Float64}[]
     push!(pts,_occ_pcurve_value(pc,t1),_occ_pcurve_value(pc,t2))
-    kind=_occ_pcurve_kind(pc)
     if kind===:circ2d
         o,x,r=pc.circ2d
         aCosBt,aSinBt=x
@@ -4360,7 +4599,11 @@ function _occ_bndlib_pcurve_box(pc,t1,t2)
             aT=(aT<aT1z ? aT+_PIPI : aT)
             aT<=aT2z && push!(pts,_occ_pcurve_value(pc,aT))
         end
-    elseif kind!==:lin2d
+    elseif kind===:spl2d
+        # Not the box of the poles: it is wider than the period of a face
+        # that closes on itself.
+        append!(pts,_occ_pcurve_fillbndbox(pc,Float64(t1),Float64(t2)))
+    elseif !(kind in (:lin2d,:tan2d,:tan2dv))
         throw(ArgumentError(
             "_occ_bndlib_pcurve_box: unsupported pcurve kind $kind"))
     end

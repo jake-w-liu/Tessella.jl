@@ -277,3 +277,100 @@ end
         end
     end
 end
+
+# The boundary of these faces has a spline in the parameter plane. Asking
+# whether a point is inside stopped with "unsupported pcurve kind spl2d".
+@testset "points inside faces trimmed by spline curves" begin
+    api=Tessella.API
+    api.initialize()
+    try
+        api.option("General.Terminal",0)
+        occ=api.model.occ
+        # A cylinder cut by the plane through (0,0,1.5) with normal n.
+        angle=0.5;n=(sin(angle),0.0,cos(angle))
+        occ.add_cylinder(0,0,0,0,0,3,1;tag=1)
+        occ.add_box(-3,-3,1.5,6,6,4;tag=2)
+        occ.rotate([(3,2)],0,0,1.5,0,1,0,angle)
+        occ.cut([(3,1)],[(3,2)];tag=3)
+        # The end caps of a loft through circles.
+        for (tag,z,r) in ((101,5,1.0),(102,6,0.5),(103,7,0.8))
+            occ.add_circle(0,0,z,r;tag);occ.add_curve_loop([tag];tag)
+        end
+        occ.add_thru_sections([101,102,103];tag=4)
+        occ.synchronize()
+        sides=[t for (d,t) in api.model.get_entities(2) if api.model.get_type(2,t)=="Cylinder"]
+        points=Float64[];expected=0
+        for i in 0:22,j in 0:22
+            u=2pi*(i+0.3)/23;z=2.6*(j+0.4)/23
+            height=n[1]*cos(u)+n[3]*(z-1.5)
+            abs(height)>1e-6 || continue
+            append!(points,(cos(u),sin(u),z));expected+=height<0
+        end
+        @test 100<expected<400
+        @test api.model.is_inside(2,only(sides),points)==expected
+        caps=0
+        for (_,t) in api.model.get_entities(2)
+            api.model.get_type(2,t)=="Plane" || continue
+            center=api.model.occ.get_center_of_mass(2,t)
+            z=center[3];z in (5.0,7.0) || continue
+            caps+=1;radius=z==5 ? 1.0 : 0.8
+            points=Float64[];expected=0
+            for x in range(-1.1,1.1;length=20),y in range(-1.13,1.07;length=20)
+                r=hypot(x,y);abs(r-radius)>1e-5 || continue
+                append!(points,(x,y,z));expected+=r<radius
+            end
+            @test api.model.is_inside(2,t,points)==expected
+        end
+        @test caps==2
+    finally
+        api.finalize()
+    end
+end
+
+# The record of a cylinder, sphere, cone or torus keeps the extent of the
+# primitive; OCCFace reports the box of the face's own boundary.
+@testset "parameter bounds and closest points of trimmed quadric faces" begin
+    api=Tessella.API
+    function trimmed(kind,make)
+        api.initialize()
+        try
+            api.option("General.Terminal",0)
+            make(api.model.occ);api.model.occ.synchronize()
+            face=only(t for (d,t) in api.model.get_entities(2) if api.model.get_type(2,t)==kind)
+            lower,upper=api.model.get_parametrization_bounds(2,face)
+            return lower,upper,api.model.get_closest_point(2,face,[1.4,1.1,7.0])[1]
+        finally
+            api.finalize()
+        end
+    end
+    hole(tool)=occ->(occ.add_box(0,0,0,2,2,2;tag=1);tool(occ);occ.cut([(3,1)],[(3,2)]))
+    lower,upper,_=trimmed("Cylinder",hole(occ->occ.add_cylinder(1,1,-1,0,0,4,0.5;tag=2)))
+    @test lower≈[0,1] && upper≈[2pi,3]
+    lower,upper,_=trimmed("Cone",hole(occ->occ.add_cone(1,1,-1,0,0,4,0.7,0.2;tag=2)))
+    @test lower≈[0,hypot(4,0.5)/4] && upper≈[2pi,3hypot(4,0.5)/4]
+    lower,upper,closest=trimmed("Sphere",hole(occ->occ.add_sphere(1,1,2,0.6;tag=2)))
+    @test lower≈[0,-pi/2]
+    @test upper≈[2pi,0]
+    # Only the lower half is left, so the nearest point of the whole sphere,
+    # above it, is not on the face; Gmsh 4.15.2 gives this one.
+    away=[0.4,0.1,5.0]
+    @test closest≈[1,1,2].-0.6away/hypot(away...)
+    lower,upper,_=trimmed("Torus",hole(occ->occ.add_torus(1,1,2,0.6,0.2;tag=2)))
+    @test lower≈[0,pi] && upper≈[2pi,2pi]
+    # Distance to a small cap of a large sphere, trimmed by splines.
+    api.initialize()
+    try
+        occ=api.model.occ
+        occ.add_sphere(0,0,0,50;tag=1);occ.add_box(49,-3,-3,3,6,6;tag=2)
+        occ.intersect([(3,1)],[(3,2)];tag=3);occ.add_point(51,0.7,0.4;tag=500)
+        occ.synchronize()
+        caps=[t for (d,t) in api.model.get_entities(2) if api.model.get_type(2,t)=="Sphere"]
+        # The seam of the sphere cuts the cap in two.
+        distances=sort!([first(occ.get_distance(0,500,2,t)) for t in caps])
+        @test length(caps)==2
+        @test distances[1]≈hypot(51,0.7,0.4)-50 atol=1e-7
+        @test distances[2]≈hypot(hypot(51,0.4)-50,0.7) rtol=1e-3
+    finally
+        api.finalize()
+    end
+end

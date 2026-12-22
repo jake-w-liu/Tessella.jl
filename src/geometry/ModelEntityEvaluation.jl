@@ -2074,8 +2074,9 @@ function model_parametrization_bounds(m::GeoModel,dim,tag)
     surface_geometry=get(m.surface_geometry,entity_tag,nothing)
     if surface_geometry!==nothing && hasproperty(surface_geometry,:occ)
         # OCC faces report their analytic parameter intervals — azimuth and
-        # profile (axis/slant length, latitude, or tube angle).
-        return _occ_surface_bounds(surface_geometry)
+        # profile (axis/slant length, latitude, or tube angle) — or the part
+        # of them the face covers.
+        return _occ_surface_bounds(_occ_trimmed_record(m,surface_geometry))
     end
     # `gmshFace` sets `[0,1]²` bounds on every non-plane patch.
     _surface_type(m,entity_tag) in (:ruled,:tric) &&
@@ -2270,6 +2271,7 @@ function model_closest_point(m::GeoModel,dim,tag,coordinates)
         get(m.surface_geometry,entity_tag,nothing) : nothing
     occ_surface=surface_geometry!==nothing &&
         hasproperty(surface_geometry,:occ)
+    occ_surface && (surface_geometry=_occ_trimmed_record(m,surface_geometry))
     ruled_surface=dimension==2 && !occ_surface &&
         _model_high_order_ruled_surface(m,entity_tag,caller)
     plane=dimension==2 && !occ_surface && !ruled_surface ?
