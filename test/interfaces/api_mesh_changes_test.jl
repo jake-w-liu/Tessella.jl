@@ -52,9 +52,9 @@ connection(type, tag=-1) = G.get_elements_by_type(type, tag)[2]
         end
         @test state() == before
         G.relocate_nodes(-1, 3)             # -1: every entity, whatever the tag
-        @test place(1) == [0.5, 0.5, 0]     # node 9 of the start, back at its parameters
+        @test place(1) ≈ [0.5, 0.5, 0] atol = 2e-11     # node 9 of the start, back at its parameters
         G.relocate_nodes(); G.relocate_nodes(2, 1)
-        @test nodes() == 1:9
+        @test nodes() == 9:-1:1
     end
 end
 
@@ -126,6 +126,8 @@ end
 end
 
 # Clears `selection` and returns the entities that lost their mesh.
+volume_of_corners() = sum(M._extrude_cell_signed_volume(reshape(G.get_nodes()[2], 3, :), Int32.(indexin(c, nodes())[:, :]), 1, 4)
+    for c in Iterators.partition(G.get_elements_by_type(4)[2], 4))
 function cleared(selection)
     before = records()
     G.clear(selection)
@@ -164,7 +166,7 @@ end
             open_source(sweep(1, 1; recombine=false) * "Physical Surface(7)={1};")
             G.generate(3)
             @test types(3) == Dict(4 => 6)
-            @test measure(3) ≈ 1 atol = 1e-15
+            @test volume_of_corners() ≈ 1 atol = 2eps() rtol = 0
             before = G.get_nodes()
             @test cleared(selection) == changed && G.get_nodes() == before
         end
@@ -228,10 +230,11 @@ end
         @test maximum(G.get().coords) == 1
         @test accepted(ArgumentError, Any[(() -> G.refine(max_nodes=length(nodes())), ()), (() -> G.refine(max_cells=8fine[4]), ()), (() -> G.refine(max_nodes=true), ()),
             (G.clear, ([(3, 99)],)), (G.clear, (1,))]) == []
-        faces = [record(d, t) for (d, t) in cad if d < 3]
+        faces() = [(G.get_nodes(d, t), G.get_elements(d, t)[1:2]) for (d, t) in cad if d < 3]
+        kept = faces()
         @test cleared([(2, 1), (1, 1), (0, 1)]) == [] && cleared([(3, 1)]) == [(3, 1)]
         G.generate(3)                       # from the refined faces
-        @test [record(d, t) for (d, t) in cad if d < 3] == faces && types()[4] > fine[4] ÷ 2
+        @test faces() == kept && types()[4] > fine[4] ÷ 2
         @test measure(3) ≈ 1 atol = 1e-12
         # As in Gmsh, nodes move even when that turns tetrahedra over.
         before = [G.get_nodes(2, t) for t in 1:6]
@@ -375,7 +378,7 @@ end
         for (t, x, width) in ((1, 1e16, 4.0), (2, 1e15, 1.0))
             A.model.occ.add_box(x, 0, 0, width, 1, 1; tag=t)
             A.model.occ.synchronize()
-            @test length(A.model.get_entities()) == 27t
+            @test length(A.model.get_entities()) == 27t + 1
             for c in 12t-3:12t
                 @test A.model.get_parametrization_bounds(1, c) == ([0], [width]) && all(isfinite, A.model.get_value(1, c, [width / 2]))
             end

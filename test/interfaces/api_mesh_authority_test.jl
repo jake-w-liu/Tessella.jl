@@ -92,6 +92,7 @@ end
     end
 end
 
+G.clear(); G.generate(2)       # in one step: the copy of the whole mesh is then a plain Mesh
 const AUTHORITY = authority()
 const MESH = AUTHORITY.mesh
 const DATA = MESH.entity_data
@@ -149,9 +150,9 @@ end
     n = length(labels)
     backwards = variant(n:-1:1, reverse(labels))        # another order takes the general check
     @test n >= 4 && !M._model_surface_cells_aligned(actual, backwards) && bound(backwards) === nothing
-    exchanged, repeated = variant(1:n, labels[[2; 1; 3:n]]), variant(1:n, labels[[1; 1; 3:n]])
+    exchanged = variant(1:n, labels[[2; 1; 3:n]])
     @test !M._model_surface_cells_aligned(actual, exchanged)
-    @test accepted(ArgumentError, Any[(bound, (exchanged,)), (bound, (repeated,))]; kept=Returns(0)) == []
+    @test accepted(ArgumentError, Any[(bound, (exchanged,)), (variant, (1:n, labels[[1; 1; 3:n]]))]; kept=Returns(0)) == []
 
     # An input may take over the cut made for it, but not what that shares.
     production = (node_tags=data.external_node_tags, node_owners=data.node_entities, node_parameters=data.node_parametric,
