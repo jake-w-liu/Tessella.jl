@@ -2305,6 +2305,14 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
     op=get(_GEO_BOOLEAN_OPS,opname,nothing)
     op===nothing && throw(ArgumentError(
         "execute_geo: Boolean$opname is not implemented"))
+    return _geo_boolean_operate!(m,op,operands,context,allocator_state,caller,standalone)
+end
+
+# The Boolean `op` on operands that are already evaluated, with automatic tags.
+# A `standalone` statement does not use the list of result tags.
+function _geo_boolean_operate!(m::GeoModel,op::Symbol,operands,
+                               context::_GeoNumericContext,allocator_state,
+                               caller::AbstractString,standalone::Bool)
     # Operand expressions have run, but an empty object list performs no
     # geometric edit, including when the tools are points or curves.
     isempty(operands.objects.dimtags) && return Float64[]
@@ -2344,6 +2352,32 @@ function _geo_exec_boolean_term(m::GeoModel,raw::AbstractString,
     # `VectorOfPairs2ListOfShapes` flattens outDimTags to the tag list — the
     # term's value carries tags only, dims dropped like upstream.
     return Float64[Float64(t) for (_,t) in out]
+end
+
+# `Coherence` with the OpenCASCADE factory is `BooleanFragments` of the listed
+# Points or, without a list, of all OpenCASCADE entities of the highest
+# dimension (`OCC_Internals::mergeVertices` and `removeAllDuplicates`).
+function _geo_occ_coherence!(m::GeoModel,points,context::_GeoNumericContext,
+                             allocator_state,caller::AbstractString)
+    entities=NTuple{2,Int}[]
+    if points===nothing
+        for (dim,live,store) in ((3,allocator_state.live_occ_volumes,m.volumes),
+                                 (2,allocator_state.live_occ_surfaces,m.surfaces),
+                                 (1,allocator_state.live_occ_curves,m.curves),
+                                 (0,allocator_state.live_occ_points,m.points))
+            for tag in sort!(collect(keys(store)))
+                (tag in live || haskey(m.occ_kernel.bindings,(dim,tag))) &&
+                    push!(entities,(dim,tag))
+            end
+            isempty(entities) || break
+        end
+    else
+        append!(entities,((0,tag) for tag in points))
+    end
+    _geo_boolean_operate!(m,:fragments,
+        (objects=(dimtags=entities,delete=true),tools=(dimtags=NTuple{2,Int}[],delete=true)),
+        context,allocator_state,caller,true)
+    return nothing
 end
 
 # `v() = ShapeFromFile("x.step")` — `OCC_Internals::shapeFromFile`: the
@@ -9864,17 +9898,20 @@ function _exec_line!(m::GeoModel,line::AbstractString,
     elseif (mm=match(
             r"^Coherence(?:\s+(Geometry|Mesh)|\s+Point\s*\{\s*(.*?)\s*\})?\s*;$",
             line)) !== nothing
-        if mm.captures[2] !== nothing
-            Base.inferencebarrier(merge_vertices!)(m,_geo_exec_entity_tags(
-                mm.captures[2],context,"execute_geo: Coherence Point";
-                abs_refs=true);
-                caller="execute_geo: Coherence Point",
-                remove_degenerated=_geo_auto_coherence(context)>1)
-        elseif mm.captures[1] != "Mesh"
-            Base.inferencebarrier(coherence!)(m;remove_degenerated=_geo_auto_coherence(context)>1)
-        end
         # `Coherence Mesh` deduplicates mesh vertices; no mesh exists during
         # .geo execution, so there is nothing to merge.
+        mm.captures[1]=="Mesh" && return
+        caller="execute_geo: Coherence"
+        points=mm.captures[2]===nothing ? nothing : _geo_exec_entity_tags(
+            mm.captures[2],context,"$caller Point";abs_refs=true)
+        if allocator_state!==nothing && allocator_state.factory===:opencascade
+            Base.inferencebarrier(_geo_occ_coherence!)(m,points,context,allocator_state,caller)
+        elseif points!==nothing
+            Base.inferencebarrier(merge_vertices!)(m,points;caller="$caller Point",
+                remove_degenerated=_geo_auto_coherence(context)>1)
+        else
+            Base.inferencebarrier(coherence!)(m;remove_degenerated=_geo_auto_coherence(context)>1)
+        end
         return
     elseif (mm=match(
             r"^Mesh\.TransfiniteTri\s*=\s*(.*?)\s*;$",line)) !== nothing
