@@ -4410,7 +4410,7 @@ end
 
 function _create_edges(dim_tags=())
     caller="API.mesh.create_edges"
-    return lock(STATE_LOCK) do
+    return _joined_mesh_change(caller) do
         cached=_cached_mesh_locked(caller)
         pairs=_mesh_parse_dim_tags(dim_tags,caller)
         class=_cached_classification_locked(cached)
@@ -4434,7 +4434,7 @@ end
 
 function _create_faces(dim_tags=())
     caller="API.mesh.create_faces"
-    return lock(STATE_LOCK) do
+    return _joined_mesh_change(caller) do
         cached=_cached_mesh_locked(caller)
         pairs=_mesh_parse_dim_tags(dim_tags,caller)
         class=_cached_classification_locked(cached)
@@ -6768,7 +6768,7 @@ function _inherit_refined_classification(class::_MeshClassification,
 end
 
 function _refine_native_lookup_live(;max_nodes=typemax(Int32),max_cells=typemax(Int32))
-    return lock(STATE_LOCK) do
+    return _joined_mesh_change("API.mesh.refine";need_cache=true) do
         m=_model_locked()
         cached=LAST_MESH[]
         if cached===nothing
@@ -7748,7 +7748,7 @@ function _record_dedup_elements!(record,seed=nothing)
 end
 
 function _remove_duplicate_elements(dim_tags=())
-    return lock(STATE_LOCK) do
+    return _joined_mesh_change("API.mesh.remove_duplicate_elements";need_cache=true) do
         _deduplicate_entity_elements(dim_tags)
         # GModel::removeDuplicateMeshElements renumbers after the scan,
         # including when every element already had unique connectivity.
@@ -8115,7 +8115,7 @@ end
 
 function _renumber_nodes_native_lookup_live(old_tags=(),new_tags=())
     caller="API.mesh.renumber_nodes"
-    return lock(STATE_LOCK) do
+    return _joined_mesh_change(caller;need_cache=true) do
         model=_model_locked()
         cached=LAST_MESH[]
         class=cached===nothing ? nothing : _cached_classification_locked(cached)
@@ -9068,8 +9068,7 @@ function _compute_renumbering(method="RCMK",element_tags=())
     (element_tags isa AbstractVector || element_tags isa Tuple) ||
         throw(ArgumentError(
             "$caller: element_tags must be a vector or tuple of element tags"))
-    return lock(STATE_LOCK) do
-        _model_locked()
+    return _joined_mesh_change(caller) do
         cached=_cached_mesh_locked(caller)
         _,_,total=_mesh_element_offsets(cached)
         selected=Set{Int}()
@@ -10285,6 +10284,21 @@ end
 # `getPeriodicKeys` returns one key pair per element-dof incidence: the slave
 # node tag, the master node tag it is periodic with, the function-space type
 # index of the dof (0 for nodal spaces), and the incidence coordinates.
+# Elements added to the entity through the API follow the generated ones.
+function _add_record_periodic_keys(answer,m,cached,table,msh,dimension,entity,pairing,flag)
+    record=_model_mesh_record(m,dimension,Int(entity))
+    record===nothing && return answer
+    nodes=reduce(vcat,(record.element_nodes[index] for index in eachindex(record.element_types)
+        if record.element_types[index]==msh);init=UInt64[])
+    isempty(nodes) && return answer
+    partners=Dict(_cache_node_tag(table,slave)=>_cache_node_tag(table,master) for (slave,master) in pairing)
+    masters=UInt64[get(partners,node,node) for node in nodes]
+    places(tags)=flag ? reduce(vcat,(collect(_mesh_public_node_coords(m,cached,tag)) for tag in tags)) : Float64[]
+    types=zeros(Int32,length(nodes))
+    added=(types,types,nodes,masters,places(masters),places(nodes))
+    return (answer[1],map(vcat,Base.tail(answer),added)...)
+end
+
 function _tagged_periodic_keys(m,cached,class,msh,function_space_type,entity,flag,caller)
     space=MeshFunctionSpaces._function_space(function_space_type,caller)
     space.hierarchical && throw(ArgumentError(
@@ -10306,14 +10320,15 @@ function _tagged_periodic_keys(m,cached,class,msh,function_space_type,entity,fla
     coordinates=flag ? vec(cached.coords[:,matched]) : Float64[]
     slave_coordinates=flag ? vec(cached.coords[:,nodes]) : Float64[]
     types=zeros(Int32,length(nodes))
-    return Int32(mapping.master_entity),types,copy(types),keys,masters,coordinates,slave_coordinates
+    answer=(Int32(mapping.master_entity),types,copy(types),keys,masters,coordinates,slave_coordinates)
+    return _add_record_periodic_keys(answer,m,cached,class.public_tags,msh,1,entity,pairing,flag)
 end
 
 # Periodic keys of an entity whose relation was read from a `$Periodic`
 # section. As in `gmsh::model::mesh::getPeriodicKeys`, the master coordinates
 # are written into the first coordinate array and the entity's own into the
 # second, and a node without a partner keeps its own tag.
-function _linked_periodic_keys(cached,class,msh,entity,link,flag)
+function _linked_periodic_keys(m,cached,class,msh,entity,link,flag)
     pairing=Dict(zip(link.slave_nodes,link.master_nodes))
     nodes=Int32[]
     block=_mesh_element_block(cached,msh)
@@ -10326,10 +10341,11 @@ function _linked_periodic_keys(cached,class,msh,entity,link,flag)
     end
     matched=Int32[get(pairing,node,node) for node in nodes]
     types=zeros(Int32,length(nodes))
-    return Int32(link.master_entity),types,copy(types),
+    answer=(Int32(link.master_entity),types,copy(types),
         _cache_node_tags(class.public_tags,nodes),_cache_node_tags(class.public_tags,matched),
         flag ? vec(cached.coords[:,matched]) : Float64[],
-        flag ? vec(cached.coords[:,nodes]) : Float64[]
+        flag ? vec(cached.coords[:,nodes]) : Float64[])
+    return _add_record_periodic_keys(answer,m,cached,class.public_tags,msh,Int(link.dim),entity,pairing,flag)
 end
 
 function _get_periodic_keys_native_lookup_live(element_type,function_space_type,tag,
@@ -10364,7 +10380,7 @@ function _get_periodic_keys_native_lookup_live(element_type,function_space_type,
         function_space_type in ("Lagrange","IsoParametric") || throw(ArgumentError(
             "$caller: periodic keys support Lagrange and IsoParametric function spaces"))
         if link!==nothing && class!==nothing
-            return _linked_periodic_keys(cached,class,msh_type,Int(entity_tag),
+            return _linked_periodic_keys(m,cached,class,msh_type,Int(entity_tag),
                 cached.periodic_links[link],flag)
         end
         if dimension==1 && cached isa MixedMesh && class!==nothing && class.public_tags!==nothing

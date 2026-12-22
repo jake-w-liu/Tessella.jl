@@ -123,6 +123,41 @@ end
     @test seen[(0,1)].tets == seen[(0,0)].tets     # ghosts stay aliases
 end
 
+@testset "GEO PartitionMesh again, and on quadratic meshes" begin
+    box = """
+        SetFactory("OpenCASCADE");
+        Box(1) = {0,0,0, 1,1,1};
+        Transfinite Curve {:} = 4;
+        Transfinite Surface {:};
+        Transfinite Volume {1};
+        """
+    ghosts = "Mesh.PartitionCreateGhostCells = 1;\n"
+    quadratic = "Mesh.ElementOrder = 2;\nMesh 3;\nPartitionMesh 3;\n"
+    # Nodes and cells by type are Gmsh 4.15.2's. Ghost cells count again.
+    for (commands, parts, nodes, cells) in (
+            ("Mesh 3;\nPartitionMesh 3;\nPartitionMesh 2;\n", 2, 64, Dict(1 => 48, 2 => 130, 4 => 162, 15 => 12)),
+            (ghosts * "Mesh 3;\nPartitionMesh 3;\nPartitionMesh 2;\n", 2, 64,
+             Dict(1 => 48, 2 => 130, 4 => 287, 15 => 12)),
+            (quadratic, 3, 343, Dict(8 => 60, 9 => 140, 11 => 162, 15 => 17)),
+            (ghosts * quadratic, 3, 343, Dict(8 => 60, 9 => 140, 11 => 359, 15 => 17)))
+        API.initialize()
+        try
+            API.option("General.Terminal", 0)
+            mktempdir() do directory
+                path = joinpath(directory, "parts.geo")
+                write(path, box * commands)
+                API.open(path)
+            end
+            types, tags, _ = API.mesh.get_elements()
+            @test API.model.get_number_of_partitions() == parts
+            @test length(API.mesh.get_nodes()[1]) == nodes
+            @test Dict(zip(types, length.(tags))) == cells
+        finally
+            API.finalize()
+        end
+    end
+end
+
 @testset "GEO PartitionMesh on absent meshes is a warning" begin
     # `GModel::partitionMesh(0)` is a silent no-op upstream.
     @test _pm_execute("PartitionMesh(0);\n") isa Tessella.GeoExec.GeoExecution

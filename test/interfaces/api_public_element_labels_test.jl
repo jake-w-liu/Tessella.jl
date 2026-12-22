@@ -430,9 +430,10 @@ end
         _PEL.mesh.refine()
         @test _PEL.LAST_MESH[] isa MixedMesh
         @test all(block->Tessella.Elements.msh_spec(block.msh).order==1,_PEL.LAST_MESH[].blocks)
-        @test minimum(_PEL.LAST_MESH_CLASS[].public_tags.element_tags)==element_max+1
-        @test _PEL.mesh.get_element(800)==before
-        @test isempty(_PEL.LAST_MESH_CLASS[].public_tags.authority)
+        # As in Gmsh 4.15.2, the added Tetrahedron is refined with the others.
+        @test minimum(_PEL.LAST_MESH_CLASS[].public_tags.element_tags)==element_max+9
+        @test length(before[2])==4 && length(_PEL.mesh.get_elements_by_type(4,11)[1])==16
+        @test_throws ErrorException _PEL.mesh.get_element(800)
     finally
         _PEL.finalize()
     end
@@ -472,7 +473,7 @@ end
         slave_nodes=sort!(copy(before.slave_nodes);by=node->_PEL.mesh.get_node(node)[1][1])
         _PEL.mesh.add_elements_by_type(2,1,[501,502],slave_nodes[[1,2,2,3]])
         keys=_PEL.mesh.get_periodic_keys(1,"Lagrange",2)
-        @test !isempty(keys[4])
+        @test length(keys[4])==8   # two generated and two added Lines, as in Gmsh
         elements=vcat(_PEL.mesh.get_elements()[2]...)
         _PEL.mesh.renumber_elements(elements,elements.+1000)
         nodes=_PEL.mesh.get_nodes()[1];labels=reverse(nodes).+2000
