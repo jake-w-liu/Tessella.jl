@@ -21,7 +21,8 @@ using Printf: @sprintf
 # new views allocated through `_fresh_view_tag`:
 #
 #   Integrate       spatial field integral into one `*_Integrate` SP view
-#                   (OverTime >= 0 integrates nodal values over physical time),
+#                   (OverTime >= 0 integrates nodal values over physical time
+#                   by the trapezoidal rule; Gmsh leaves out the last interval),
 #   MinMax          per-step or over-time min/max into `*_Min`/`*_Max` SP views,
 #   Probe           interpolated value at (X,Y,Z) into one `*_Probe` point view,
 #   Skin            boundary facets of list records into `*_Skin`,
@@ -30,8 +31,8 @@ using Printf: @sprintf
 #   Remove          in-place element-class/string removal,
 #   Smooth          coincident list-value averaging or model nodal projection,
 #   NewView         constant `NodeData` or group-filtered `ElementData`,
-#   Gradient        per-node spatial gradient of scalar data into `*_Gradient`
-#                   vector records,
+#   Gradient        per-node spatial gradient into `*_Gradient`: vector records
+#                   from scalar data, tensor records from vector data,
 #   CutPlane        `A x + B y + C z + D = 0` levelset sections into
 #                   `*_Levelset` point/line/triangle/quadrangle records
 #                   (`ExtractVolume` keeps instead the part of the elements
@@ -40,17 +41,18 @@ using Printf: @sprintf
 #                   into `*_Levelset` records through the same linear-edge
 #                   levelset interpolation (sections oriented by the
 #                   levelset-gradient rule like upstream),
-#   Isosurface      `scalar value == Value` level sets of the view's own
-#                   data into `*_Levelset_<step>` point/line/triangle/
-#                   quadrangle
-#                   records — one list view per populated step since the
-#                   section geometry is value-dependent; non-simplex
-#                   elements cut through upstream's simplex decomposition
-#                   (2 tris / 6 tets / 3 tets / 2 tets) and `ExtractVolume`
-#                   keeps the clipped part on the selected side,
+#   Isosurface      `scalar value == Value` level sets of the view into
+#                   `*_Levelset_<step>` point/line/triangle/quadrangle
+#                   records, one list view per populated step because the
+#                   values move the section; they carry the values of
+#                   `OtherView` (at `OtherTimeStep`, or at the same step) if it
+#                   is >= 0; non-simplex elements cut through upstream's
+#                   simplex decomposition (2 tris / 6 tets / 3 tets / 2 tets)
+#                   and `ExtractVolume` keeps the clipped part on the selected
+#                   side,
 #   Warp            in-place coordinate displacement: `Factor` times the
-#                   `TimeStep` vector field of `OtherView`, or (when both
-#                   `View` and `OtherView` are < 0) smoothed element normals
+#                   `TimeStep` vector field of `OtherView`, or of `View` if
+#                   `OtherView` is < 0; if both are, smoothed element normals
 #                   times the node values, like upstream `Plugin(Warp)`,
 #   MathEval        per-node expression evaluation (`Expression0`..`Expression8`
 #                   over x, y, z, `v0`..`v8` view components and `w0`..`w8`
@@ -112,24 +114,24 @@ using Printf: @sprintf
 # Gradient and CutPlane read list views directly and model views through a
 # per-element multi-step merge (`_plugin_elements_all_steps`, shared by
 # Eigenvalues, HarmonicToTime and Density), so both emit list views covering
-# every populated step. `ModulusPhase` is the only in-place plugin that also
+# every populated step; the section plugins write one view per step if the
+# steps lie on different meshes. Plugins that read a second view pair the
+# elements by their place in Gmsh's type order (list data) or by mesh element
+# (model data), and the steps by number.
+# `ModulusPhase` is the only in-place plugin that also
 # rewrites model payloads — its stored rows are per tag, so the upstream
 # NodeData double-application guard is unnecessary. Gradient differentiates
 # the primary-node primitive data exposed by the native model-view plugin
 # interface, including higher-order source meshes: scalar fields give vector
 # views, vector fields tensor views. CutPlane interpolates section values from
 # the primary corner values.
-# Upstream's `RecurLevel`/`TargetError` options exist for the generic
-# levelset subdivision of curved elements; linear sections are exact without
-# them, so they are not registered.
 #
 # Session views carry no per-element visibility flags, so the upstream `Visible`
 # options are accepted and stored but currently never hide an element.
 # `Skin FromMesh` publishes discrete boundary entities while retaining source
 # node ownership. `Remove` rejects model-based views.
-# CutSphere and Isosurface register `RecurLevel`/
-# `TargetError` like upstream;
-# they steer the adaptive subdivision of *curved* elements, which our linear
+# CutPlane, CutSphere and Isosurface register `RecurLevel`/`TargetError` like
+# upstream; they steer the adaptive subdivision of *curved* elements, which our linear
 # record catalog never produces, so they are stored without effect (the
 # upstream linear-element path is reproduced exactly: corner levelset values
 # interpolated along primary edges).
@@ -484,6 +486,9 @@ end
 # time bookkeeping (context times for model views, `list_time` for list data).
 _plugin_step_time(view,s::Int)=_view_time_at(view,s)
 
+# The physical times of all steps of a view, also of those without data (0).
+_plugin_step_times(view)=Float64[_plugin_step_time(view,step) for step in 0:_view_data_steps(view)-1]
+
 # ---- element measures ---------------------------------------------------------
 
 @inline _plugin_sub3(a,b)=(a[1]-b[1],a[2]-b[2],a[3]-b[3])
@@ -556,7 +561,7 @@ end
 function _plugin_publish_list_view!(name,types,counts,datas,time;caller="API.plugin")
     tag=_fresh_view_tag()
     view=_SessionView(name)
-    view.list_types=types;view.list_counts=counts;view.list_data=datas
+    view.list_types=_view_sort_types!(types);view.list_counts=counts;view.list_data=datas
     view.list_time=copy(time)
     steps=_view_plain_list_steps(view.list_types,view.list_counts,view.list_data)
     view.numbers["NbTimeStep"]=Float64(something(steps,0))
@@ -656,15 +661,15 @@ function _plugin_exec_integrate(spec::_PluginSpec,caller::AbstractString)
     keys=_plugin_model_keys(view)
     isempty(keys) && throw(ArgumentError(
         "$caller: view $tag holds no populated model data steps"))
-    all_elements=_PluginElement[];res_per=Float64[]
+    times=_plugin_step_times(view)
+    all_elements=_PluginElement[];integrals=zeros(length(times))
     for key in keys
         elements,_=_plugin_model_elements(view,key,caller)
         append!(all_elements,elements)
-        push!(res_per,_plugin_integrate_spatial(elements,1,dimension,rules))
+        integrals[key[1]+1]=_plugin_integrate_spatial(elements,1,dimension,rules)
     end
     cx,cy,cz=_plugin_bbox_center(all_elements)
-    data=[cx,cy,cz];append!(data,res_per)
-    times=[_plugin_step_time(view,key[1]) for key in keys]
+    data=[cx,cy,cz];append!(data,integrals)
     _plugin_publish_list_view!(name,["SP"],Dict("SP"=>1),
                                Dict("SP"=>data),times;caller)
     return nothing
@@ -1233,14 +1238,17 @@ function _plugin_exec_extract_elements(spec::_PluginSpec,caller::AbstractString)
     eval_index=if this_step<0
         1
     else
-        found=findfirst(key->key[1]==this_step,keys)
-        if found===nothing
+        if this_step>=_view_data_steps(view)
             _native_mesh_input_error_locked(
                 "Invalid time step ($this_step) in View[$tag]: using first step instead")
             1
         else
-            found
+            something(findfirst(key->key[1]==this_step,keys),0)
         end
+    end
+    if eval_index==0 # a step without data holds no element
+        _plugin_extract_emit(name,_PluginElement[],0,1,[_plugin_step_time(view,this_step)],caller)
+        return nothing
     end
     eval_elements,eval_nc=_plugin_model_elements(view,keys[eval_index],caller)
     kept_tags=Set{UInt64}()
@@ -1572,6 +1580,34 @@ function _plugin_elements_all_steps(view,caller::AbstractString)
     return merged,length(keys),[_plugin_step_time(view,key[1]) for key in keys]
 end
 
+# The number of every step in the values of `_plugin_elements_all_steps`.
+_plugin_step_numbers(view,steps)=view.model_kind===nothing ? collect(0:steps-1) :
+    Int[first(key) for key in _plugin_model_keys(view)]
+
+# The models whose meshes carry the steps of a view; none for list data.
+_plugin_view_models(view)=unique(get(view.model_contexts[key],:model_slot,nothing)
+                                 for key in _plugin_model_keys(view))
+
+# The element of the view `other`, decoded as `others`, at the place of each of
+# `elements` of `view`. As in Gmsh this is the same position in list data and
+# the same mesh element in model data; list data and model data also need equal
+# coordinates. `nothing` marks an element without data in `other`, and is the
+# whole result if the two views have different cells.
+function _plugin_paired_elements(view,elements,other,others)
+    models=(view.model_kind!==nothing)+(other.model_kind!==nothing)
+    pairs=others
+    if models==2
+        place=Dict(element.etag=>element for element in others)
+        pairs=[get(place,element.etag,nothing) for element in elements]
+        any(isnothing,pairs) && _plugin_view_models(view)!=_plugin_view_models(other) &&
+            return nothing
+    end
+    length(pairs)==length(elements) || return nothing
+    same(a,b)=b===nothing || a.kind===b.kind && size(a.vcoords,2)<=size(b.vcoords,2) &&
+        (models!=1 || a.geo==b.geo)
+    return all(((a,b),)->same(a,b),zip(elements,pairs)) ? pairs : nothing
+end
+
 # ---- Gradient ------------------------------------------------------------------
 
 # Reference coordinates of each linear family's primary nodes — the nodal
@@ -1689,31 +1725,12 @@ const _PLUGIN_CUT_EDGES=(
 
 function _plugin_exec_cutplane(spec::_PluginSpec,caller::AbstractString)
     numbers=spec.numbers
-    pa=_mesh_query_coordinate(numbers["A"],caller,"A")
-    pb=_mesh_query_coordinate(numbers["B"],caller,"B")
-    pc=_mesh_query_coordinate(numbers["C"],caller,"C")
-    pd=_mesh_query_coordinate(numbers["D"],caller,"D")
-    normal=(pa,pb,pc)
-    _plugin_norm3(normal)>0 || throw(ArgumentError(
+    a,b,c,d=(_mesh_query_coordinate(numbers[name],caller,name) for name in ("A","B","C","D"))
+    _plugin_norm3((a,b,c))>0 || throw(ArgumentError(
         "$caller: the plane normal (A,B,C) must be nonzero"))
-    volume=_mesh_query_integer(Int(numbers["ExtractVolume"]),
-                               caller,"ExtractVolume")
-    tag,view=_plugin_view(numbers,caller)
-    elements,steps,times=_plugin_elements_all_steps(view,caller)
-    out=_PluginElement[]
-    for element in elements
-        ga=size(element.geo,2);va=size(element.vcoords,2);nc=element.ncomp
-        # Plain `x*A + y*B + z*C + D` order — the fused-muladd chain rounds
-        # differently (observable as `-0.0` on on-plane vertices).
-        ls=ntuple(i->element.geo[1,i]*pa + element.geo[2,i]*pb +
-                     element.geo[3,i]*pc + pd,ga)
-        # Upstream emits the same records for an all-on-plane element (a line
-        # gives `SP` at its first node, a triangle `SL` on its first edge, a
-        # tet `ST` on its first face), not the element verbatim.
-        _plugin_levelset_records!(out,element,ls,0:steps-1,steps;volume)
-    end
-    _plugin_extract_emit(view.name*"_Levelset",out,-1,steps,times,caller)
-    return nothing
+    # Without fused operations, which would round vertices off the plane.
+    plane(element,node,_)=element.geo[1,node]*a+element.geo[2,node]*b+element.geo[3,node]*c+d
+    return _plugin_levelset!(plane,numbers,caller)
 end
 
 # ---- shared view-tag option resolution ----------------------------------------------
@@ -1731,38 +1748,20 @@ end
 
 function _plugin_exec_cutsphere(spec::_PluginSpec,caller::AbstractString)
     numbers=spec.numbers
-    xc=_mesh_query_coordinate(numbers["Xc"],caller,"Xc")
-    yc=_mesh_query_coordinate(numbers["Yc"],caller,"Yc")
-    zc=_mesh_query_coordinate(numbers["Zc"],caller,"Zc")
-    r=_mesh_query_coordinate(numbers["R"],caller,"R")
-    volume=_mesh_query_integer(Int(numbers["ExtractVolume"]),
-                               caller,"ExtractVolume")
-    tag,view=_plugin_view(numbers,caller)
-    elements,steps,times=_plugin_elements_all_steps(view,caller)
-    center=(xc,yc,zc)
-    out=_PluginElement[]
-    for element in elements
-        ga=size(element.geo,2);va=size(element.vcoords,2);nc=element.ncomp
-        # Plain left-associative arithmetic like the CutPlane levelset —
-        # fused muladd rounds differently on exact-sphere vertices.
-        ls=ntuple(ga) do i
-            dx=element.geo[1,i]-xc;dy=element.geo[2,i]-yc
-            dz=element.geo[3,i]-zc
-            return dx*dx+dy*dy+dz*dz-r*r
-        end
-        # The section's normal follows the outward radial direction
-        # `centroid - centre` (the gradient of `|x-c|²-R²` at the section),
-        # not the per-simplex affine fit.
-        radial(points)=begin
-            n=length(points)
-            (sum(p->p[1],points)/n-xc,
-             sum(p->p[2],points)/n-yc,
-             sum(p->p[3],points)/n-zc)
-        end
-        _plugin_levelset_records!(out,element,ls,0:steps-1,steps;volume,orient=radial)
+    xc,yc,zc,r=(_mesh_query_coordinate(numbers[name],caller,name) for name in ("Xc","Yc","Zc","R"))
+    # Without fused operations, as for CutPlane.
+    function sphere(element,node,_)
+        x=element.geo[1,node]-xc;y=element.geo[2,node]-yc;z=element.geo[3,node]-zc
+        return x*x+y*y+z*z-r*r
     end
-    _plugin_extract_emit(view.name*"_Levelset",out,-1,steps,times,caller)
-    return nothing
+    # The section's normal follows the outward radial direction
+    # `centroid - centre` (the gradient of `|x-c|²-R²` at the section),
+    # not the per-simplex affine fit.
+    function radial(points)
+        n=length(points)
+        return (sum(p->p[1],points)/n-xc,sum(p->p[2],points)/n-yc,sum(p->p[3],points)/n-zc)
+    end
+    return _plugin_levelset!(sphere,numbers,caller;orient=radial)
 end
 
 # ---- Isosurface -----------------------------------------------------------------
@@ -1789,9 +1788,8 @@ end
 # level set, like `CutPlane` and `CutSphere`.
 # `RecurLevel`/`TargetError` steer upstream's adaptive subdivision of curved
 # elements; linear sections are exact without them, so they are stored
-# without effect. Upstream's `OtherView`/`OtherTimeStep` second-source
-# options are not registered: session views do not align element-wise
-# across views.
+# without effect. The records carry the values of the view itself, or of
+# `OtherView`, at the same step or at `OtherTimeStep`.
 
 # Upstream `getSimplexDec` sub-simplex node lists (1-based indices into the
 # element's primary nodes): the point/line/triangle/tetrahedron kinds are
@@ -1958,10 +1956,10 @@ function _plugin_prism_order(origin::Vector{NTuple{2,Int}},cuts::Int)
     return Int[1,first_end,near,far,second_end,3]
 end
 
-# Append one element's levelset records to `out`, with the values of the listed
-# steps (0-based) interpolated along the cut edges.
-function _plugin_levelset_records!(out,element,levels,range,steps;orient=nothing,volume=0)
-    va=size(element.vcoords,2);nc=element.ncomp
+# Append one element's levelset records to `out`, with the values of `source` at
+# the listed steps (0-based positions) interpolated along the cut edges.
+function _plugin_levelset_records!(out,element,levels,steps;source=element,orient=nothing,volume=0)
+    va=size(source.vcoords,2);nc=source.ncomp
     for (kind,points,weights) in _plugin_levelset_sections(element,levels;orient,volume=Int(volume))
         _plugin_record_type(kind,nc)===nothing && continue
         arity=length(points)
@@ -1969,13 +1967,13 @@ function _plugin_levelset_records!(out,element,levels,range,steps;orient=nothing
         for i in 1:arity,axis in 1:3
             geo[axis,i]=points[i][axis]
         end
-        vals=zeros(Float64,arity*nc*steps)
-        for step in range,i in 1:arity,comp in 1:nc
+        vals=Vector{Float64}(undef,arity*nc*length(steps))
+        for (k,step) in enumerate(steps),i in 1:arity,comp in 1:nc
             # Upstream value interpolation: v0 + c*(v1-v0).
             a=weights[i][1][1];b=weights[i][2][1];c=weights[i][2][2]
-            v0=element.vals[step*va*nc+(a-1)*nc+comp]
-            vals[step*arity*nc+(i-1)*nc+comp]=
-                v0+c*(element.vals[step*va*nc+(b-1)*nc+comp]-v0)
+            v0=source.vals[step*va*nc+(a-1)*nc+comp]
+            vals[(k-1)*arity*nc+(i-1)*nc+comp]=
+                v0+c*(source.vals[step*va*nc+(b-1)*nc+comp]-v0)
         end
         push!(out,_PluginElement(kind,_PLUGIN_KIND_DIM[kind],geo,geo,
                                  vals,nc,element.etag))
@@ -1983,27 +1981,84 @@ function _plugin_levelset_records!(out,element,levels,range,steps;orient=nothing
     return out
 end
 
+# Access to a view by step, each step on its own mesh: the numbers of the
+# populated steps, and a function that gives for a step number the elements with
+# data there and the 0-based position of its values in them, or `nothing`.
+function _plugin_step_reader(view,caller::AbstractString)
+    if view.model_kind===nothing
+        elements,steps=_plugin_list_elements(view,caller)
+        return collect(0:steps-1),step->step<steps ? (elements,step) : nothing
+    end
+    numbers=_plugin_step_numbers(view,0)
+    isempty(numbers) && throw(ArgumentError(
+        "$caller: view holds no populated model data steps"))
+    return numbers,step->step in numbers ?
+        (first(_plugin_model_elements(view,(step,view.model_kind),caller)),0) : nothing
+end
+
+# Common part of CutPlane, CutSphere and Isosurface: publish the sections where
+# `level(element,node,step)` is zero. One view `*_Levelset` holds every step.
+# If the level set moves with the values, or the steps lie on different meshes,
+# there is a view `*_Levelset_<step>` for each step instead.
+function _plugin_levelset!(level::F,numbers,caller;orient=nothing,moving::Bool=false) where {F}
+    volume=_mesh_query_integer(Int(numbers["ExtractVolume"]),caller,"ExtractVolume")
+    _,view=_plugin_view(numbers,caller)
+    name=view.name*"_Levelset"
+    levels(element,step)=[level(element,node,step) for node in axes(element.geo,2)]
+    if !moving && length(_plugin_view_models(view))<=1
+        elements,steps,times=_plugin_elements_all_steps(view,caller)
+        out=_PluginElement[]
+        for element in elements
+            _plugin_levelset_records!(out,element,levels(element,0),0:steps-1;orient,volume)
+        end
+        _plugin_extract_emit(name,out,-1,steps,times,caller)
+        return nothing
+    end
+    other=view;otherstep=-1
+    if moving
+        numbers["OtherView"]>=0 && ((_,other)=_plugin_view_tag(numbers,"OtherView",caller))
+        otherstep=_mesh_query_integer(Int(numbers["OtherTimeStep"]),caller,"OtherTimeStep")
+        if otherstep>=_view_data_steps(other)
+            _native_mesh_input_error_locked("Wrong time step $otherstep in view")
+            return nothing
+        end
+    end
+    steps,read=_plugin_step_reader(view,caller)
+    read_other=other===view ? read : last(_plugin_step_reader(other,caller))
+    for step in steps
+        elements,position=read(step)
+        sources=elements;at=position
+        wanted=otherstep<0 ? step : otherstep
+        if other!==view || wanted!=step
+            values=read_other(wanted)
+            # The section is empty where the other view has no such step.
+            others,at=values===nothing ? (nothing,0) : values
+            sources=others===nothing ? fill(nothing,length(elements)) :
+                _plugin_paired_elements(view,elements,other,others)
+            if sources===nothing
+                _native_mesh_input_error_locked("Incompatible views")
+                return nothing
+            end
+        end
+        out=_PluginElement[]
+        for (element,source) in zip(elements,sources)
+            source===nothing && continue
+            _plugin_levelset_records!(out,element,levels(element,position),at:at;
+                                      source,orient,volume)
+        end
+        _plugin_extract_emit(name*"_$step",out,-1,1,[_plugin_step_time(view,step)],caller)
+    end
+    return nothing
+end
+
 function _plugin_exec_isosurface(spec::_PluginSpec,caller::AbstractString)
     numbers=spec.numbers
     value=_mesh_query_coordinate(numbers["Value"],caller,"Value")
-    volume=_mesh_query_integer(Int(numbers["ExtractVolume"]),
-                               caller,"ExtractVolume")
-    tag,view=_plugin_view(numbers,caller)
-    elements,steps,times=_plugin_elements_all_steps(view,caller)
-    for step in 0:steps-1
-        out=_PluginElement[]
-        for element in elements
-            ga=size(element.geo,2);va=size(element.vcoords,2);nc=element.ncomp
-            levels=ntuple(ga) do node
-                _plugin_scalar_rep(element.vals,step*va*nc+(node-1)*nc,nc)-
-                    value
-            end
-            _plugin_levelset_records!(out,element,levels,step:step,steps;volume)
-        end
-        name=view.name*"_Levelset_"*string(step)
-        _plugin_extract_emit(name,out,step,steps,times,caller)
+    function isovalue(element,node,step)
+        nc=element.ncomp
+        return _plugin_scalar_rep(element.vals,(step*size(element.vcoords,2)+node-1)*nc,nc)-value
     end
-    return nothing
+    return _plugin_levelset!(isovalue,numbers,caller;moving=true)
 end
 
 # ---- Warp --------------------------------------------------------------------------------
@@ -2514,34 +2569,17 @@ function _plugin_exec_matheval(spec::_PluginSpec,caller::AbstractString)
     -1<=dimension<=3 || throw(ArgumentError(
         "$caller: Dimension must be -1 or in 0:3"))
     elements,steps,times=_plugin_elements_all_steps(view,caller)
-    stepnums=view.model_kind===nothing ? collect(0:steps-1) :
-        [key[1] for key in _plugin_model_keys(view)]
+    stepnums=_plugin_step_numbers(view,steps)
     # Upstream rejects multi-mesh views outright.
-    for (mview,mkeys,mname) in ((view,
-            view.model_kind===nothing ? Tuple{Int,String}[] :
-                _plugin_model_keys(view),"view"),
-        (oview===view ? nothing : oview,
-            (oview===view || oview.model_kind===nothing) ?
-                Tuple{Int,String}[] : _plugin_model_keys(oview),"other view"))
-        mview===nothing && continue
-        slots=Set{Any}()
-        for key in mkeys
-            push!(slots,get(mview.model_contexts[key],:model_slot,nothing))
-        end
-        length(slots)>1 && begin
-            _native_mesh_input_error_locked(
-                "MathEval plugin cannot be applied to multi-mesh views")
-            return nothing
-        end
+    if any(mview->length(_plugin_view_models(mview))>1,(view,oview))
+        _native_mesh_input_error_locked(
+            "MathEval plugin cannot be applied to multi-mesh views")
+        return nothing
     end
-    ostepnums=if oview===view
-        stepnums
-    elseif oview.model_kind===nothing
-        collect(0:_plugin_list_steps(oview,caller)-1)
-    else
-        [key[1] for key in _plugin_model_keys(oview)]
-    end
-    if ots<0 && length(ostepnums)!=length(stepnums)
+    oelements,osteps,_=oview===view ? (elements,steps,times) :
+        _plugin_elements_all_steps(oview,caller)
+    ostepnums=_plugin_step_numbers(oview,osteps)
+    if ots<0 && _view_data_steps(oview)!=_view_data_steps(view)
         _native_mesh_input_error_locked(
             "Number of time steps don't match: using step 0")
         ots=0
@@ -2569,26 +2607,10 @@ function _plugin_exec_matheval(spec::_PluginSpec,caller::AbstractString)
                              Float64[],caller)
         return nothing
     end
-    # The upstream check (`getNumEntities`/`getNumElements` equality) decides
-    # whether `OtherView` reads at the same (entity, element, node) slots or
-    # through the interpolation octree; `ForceInterpolation` always probes.
-    same_grid=false
-    oelements=_PluginElement[]
-    if oview===view
-        same_grid=true;oelements=elements
-    elseif view.model_kind===nothing && oview.model_kind===nothing
-        same_grid=view.list_types==oview.list_types &&
-                  view.list_counts==oview.list_counts
-        if same_grid
-            oelements,_,_=_plugin_elements_all_steps(oview,caller)
-        end
-    elseif view.model_kind!==nothing && oview.model_kind!==nothing
-        merged_o,_,_=_plugin_elements_all_steps(oview,caller)
-        same_grid=length(merged_o)==length(elements) &&
-            all(i->merged_o[i].etag==elements[i].etag,eachindex(elements))
-        same_grid && (oelements=merged_o)
-    end
-    interpolate=!same_grid || forcerep
+    # `OtherView` is read at the same elements and nodes if both views have the
+    # same cells, else (or if `ForceInterpolation` is set) by interpolation.
+    pairs=forcerep ? nothing : _plugin_paired_elements(view,elements,oview,oelements)
+    interpolate=pairs===nothing
     sampler=interpolate ? _plugin_sampler(oview,caller) : nothing
     interpolate && _native_diagnostic_emit_locked(:info,
         "Other view based on different grid: interpolating...")
@@ -2652,8 +2674,8 @@ function _plugin_exec_matheval(spec::_PluginSpec,caller::AbstractString)
                                          dimension=dimension)
                     acc===nothing || copyto!(vars.w,1,acc,1,
                                              min(9,length(acc)))
-                elseif step2pos!==nothing
-                    oe=oelements[eindex]
+                elseif step2pos!==nothing && pairs[eindex]!==nothing
+                    oe=pairs[eindex]
                     oa=size(oe.vcoords,2);onc=oe.ncomp
                     for comp in 1:onc
                         vars.w[comp]=oe.vals[
@@ -2685,60 +2707,51 @@ end
 # ---- Scal2Vec -----------------------------------------------------------------------------
 
 function _plugin_exec_scal2vec(spec::_PluginSpec,caller::AbstractString)
-    numbers=spec.numbers;strings=spec.strings
-    name=strings["NameNewView"]
-    cviews=Tuple{Int,Any}[]
-    ref=nothing
-    for (comp,opt) in enumerate(("ViewX","ViewY","ViewZ"))
-        raw=numbers[opt]
-        if raw<0
-            push!(cviews,(0,nothing))
-            continue
-        end
-        ctag,cview=_plugin_view_tag(numbers,opt,caller)
-        push!(cviews,(ctag,cview))
-        ref===nothing && (ref=(ctag,cview))
-    end
-    ref===nothing && throw(ArgumentError(
-        "$caller: Scal2Vec plugin could not find any view"))
-    _,rview=ref
-    elements,steps,times=_plugin_elements_all_steps(rview,caller)
-    merged=Vector{Vector{_PluginElement}}(undef,3)
-    for comp in 1:3
-        merged[comp]=cviews[comp][2]===nothing ? _PluginElement[] :
-            _plugin_elements_all_steps(cviews[comp][2],caller)[1]
-    end
-    out=_PluginElement[]
-    for (i,element) in enumerate(elements)
-        va=size(element.vcoords,2);ga=size(element.geo,2)
-        va==ga || continue
-        _plugin_record_type(element.kind,3)===nothing && continue
-        # Unset `ViewX/Y/Z` components stay zero like the upstream `val = 0.`
-        # default.
-        vals=zeros(va*3*steps)
-        for comp in 1:3
-            cviews[comp][2]===nothing && continue
-            oe=merged[comp]
-            i<=length(oe) || throw(ArgumentError(
-                "$caller: view tag $(cviews[comp][1]) has incompatible " *
-                "element structure (expected same-grid data)"))
-            oelement=oe[i];oa=size(oelement.vcoords,2);onc=oelement.ncomp
-            onc>=1 && va<=oa || throw(ArgumentError(
-                "$caller: view tag $(cviews[comp][1]) has incompatible " *
-                "element structure (expected same-grid data)"))
-            osteps=length(oelement.vals)÷(oa*onc)
-            for step in 1:steps,node in 1:va
-                step<=osteps || throw(ArgumentError(
-                    "$caller: view tag $(cviews[comp][1]) has no time step " *
-                    "$(step-1)"))
-                vals[(step-1)*va*3+(node-1)*3+comp]=
-                    oelement.vals[(step-1)*oa*onc+(node-1)*onc+1]
+    return _plugin_pack_components!(spec,("ViewX","ViewY","ViewZ"),"Scal2Vec",caller)
+end
+
+# Common part of Scal2Vec and Scal2Tens: publish a view whose components are
+# component 0 of the views that `options` name, on the elements and steps of the
+# first of them. Components without a view are zero.
+function _plugin_pack_components!(spec,options,plugin,caller)
+    numbers=spec.numbers
+    views=[numbers[option]<0 ? (0,nothing) : _plugin_view_tag(numbers,option,caller)
+           for option in options]
+    first_set=findfirst(entry->entry[2]!==nothing,views)
+    first_set===nothing && throw(ArgumentError(
+        "$caller: $plugin plugin could not find any view"))
+    reference=views[first_set][2];ncomp=length(options)
+    elements,steps,times=_plugin_elements_all_steps(reference,caller)
+    stepnums=_plugin_step_numbers(reference,steps)
+    packed=[zeros(size(element.vcoords,2)*ncomp*steps) for element in elements]
+    for (comp,(tag,view)) in enumerate(views)
+        view===nothing && continue
+        others,osteps,_=view===reference ? (elements,steps,times) :
+            _plugin_elements_all_steps(view,caller)
+        pairs=_plugin_paired_elements(reference,elements,view,others)
+        (pairs===nothing || any(isnothing,pairs)) && throw(ArgumentError(
+            "$caller: view tag $tag has incompatible element structure " *
+            "(expected same-grid data)"))
+        ostepnums=_plugin_step_numbers(view,osteps)
+        for (s,step) in enumerate(stepnums)
+            position=findfirst(==(step),ostepnums)
+            # Upstream reads step 0 of list data that has fewer steps.
+            position===nothing && view.model_kind===nothing && osteps>0 && (position=1)
+            position===nothing && throw(ArgumentError(
+                "$caller: view tag $tag has no time step $step"))
+            for (element,other,vals) in zip(elements,pairs,packed)
+                va=size(element.vcoords,2);oa=size(other.vcoords,2);onc=other.ncomp
+                for node in 1:va
+                    vals[((s-1)*va+node-1)*ncomp+comp]=
+                        other.vals[((position-1)*oa+node-1)*onc+1]
+                end
             end
         end
-        push!(out,_PluginElement(element.kind,element.dim,element.vcoords,
-                                 element.vcoords,vals,3,element.etag))
     end
-    _plugin_extract_emit(name,out,-1,steps,times,caller)
+    out=[_PluginElement(element.kind,element.dim,element.vcoords,element.vcoords,
+                        vals,ncomp,element.etag) for (element,vals) in zip(elements,packed)
+         if size(element.vcoords,2)==size(element.geo,2)]
+    _plugin_extract_emit(spec.strings["NameNewView"],out,-1,steps,times,caller)
     return nothing
 end
 
@@ -2748,12 +2761,7 @@ end
 # context must live in a single mesh slot. Returns false after emitting the
 # upstream-style error diagnostic when the steps span multiple meshes.
 function _plugin_check_single_mesh(view,name::AbstractString)
-    view.model_kind===nothing && return true
-    slots=Set{Any}()
-    for key in _plugin_model_keys(view)
-        push!(slots,get(view.model_contexts[key],:model_slot,nothing))
-    end
-    length(slots)>1 || return true
+    length(_plugin_view_models(view))>1 || return true
     _native_mesh_input_error_locked(
         "$name plugin cannot be run on multi-mesh views")
     return false
@@ -3132,8 +3140,8 @@ function _plugin_exec_modulus_phase(spec::_PluginSpec,caller::AbstractString)
     rindex=_mesh_query_integer(Int(numbers["RealPart"]),caller,"RealPart")
     iindex=_mesh_query_integer(Int(numbers["ImaginaryPart"]),caller,"ImaginaryPart")
     # Upstream bounds-checks the indices against `getNumTimeSteps`.
-    steps=_view_data_steps(view)
-    if !(0<=rindex<steps) || !(0<=iindex<steps)
+    stepnums=_plugin_step_numbers(view,_view_data_steps(view))
+    if !(rindex in stepnums) || !(iindex in stepnums)
         _native_mesh_input_error_locked(
             "Wrong real or imaginary part index")
         return nothing
@@ -3207,10 +3215,12 @@ function _plugin_exec_harmonic_to_time(spec::_PluginSpec,caller::AbstractString)
     frequency=numbers["Frequency"]
     nperiods=_mesh_query_integer(Int(numbers["NumPeriods"]),caller,"NumPeriods")
     elements,steps,_=_plugin_elements_all_steps(view,caller)
-    if !(0<=rindex<steps) || !(0<=iindex<steps)
+    stepnums=_plugin_step_numbers(view,steps)
+    if !(rindex in stepnums) || !(iindex in stepnums)
         _native_mesh_input_error_locked("Wrong real or imaginary part index")
         return nothing
     end
+    real_at=findfirst(==(rindex),stepnums)-1;imaginary_at=findfirst(==(iindex),stepnums)-1
     if nsteps<=0
         _native_mesh_input_error_locked("nSteps should be > 0")
         return nothing
@@ -3228,8 +3238,8 @@ function _plugin_exec_harmonic_to_time(spec::_PluginSpec,caller::AbstractString)
             for node in 1:ga,comp in 1:nc
                 slot=k*ga*nc+(node-1)*nc+comp
                 base=(node-1)*nc+comp
-                vals[slot]=muladd(element.vals[rindex*va*nc+base],cp,
-                                  element.vals[iindex*va*nc+base]*sp)
+                vals[slot]=muladd(element.vals[real_at*va*nc+base],cp,
+                                  element.vals[imaginary_at*va*nc+base]*sp)
             end
         end
         push!(out,_PluginElement(element.kind,element.dim,element.geo,
@@ -3343,7 +3353,7 @@ function _plugin_exec_makesimplex(spec::_PluginSpec,caller::AbstractString)
             end
         end
     end
-    view.list_types=types;view.list_counts=counts;view.list_data=datas
+    view.list_types=_view_sort_types!(types);view.list_counts=counts;view.list_data=datas
     view.numbers["NbTimeStep"]=Float64(steps)
     return nothing
 end
@@ -3364,6 +3374,39 @@ function _plugin_mc_eval(progs,bindings,vars,x,y,z)
         end
     end
     return res
+end
+
+# One step of a model view as upstream's `getValue` reads it: by node, by
+# element, or by element and position of the node in it.
+struct _PluginModelStep
+    kind::String
+    row_of::Dict{UInt64,Int}
+    offsets::Vector{Int}
+    values::Vector{Float64}
+    ncomp::Int
+end
+
+function _plugin_model_step(view,step,caller::AbstractString)
+    key=(step,view.model_kind)
+    haskey(view.model_data,key) || return nothing
+    tags,values,ncomp=view.model_data[key]
+    return _PluginModelStep(view.model_kind,
+        Dict{UInt64,Int}(tag=>row for (row,tag) in enumerate(tags)),
+        _plugin_model_row_offsets(view,key,tags,values,caller),values,ncomp)
+end
+
+# Copy the components at node `position` of an element into `out`, which stays
+# as it is where the step has no data.
+_plugin_model_value!(out,::Nothing,element_tag,node_tag,position::Int)=out
+function _plugin_model_value!(out,source::_PluginModelStep,element_tag,node_tag,position::Int)
+    row=get(source.row_of,source.kind=="NodeData" ? node_tag : element_tag,0)
+    row==0 && return out
+    base=source.offsets[row];ncomp=source.ncomp
+    if source.kind=="ElementNodeData" && base+position*ncomp<=source.offsets[row+1]
+        base+=(position-1)*ncomp
+    end
+    copyto!(out,1,source.values,base,min(length(out),ncomp))
+    return out
 end
 
 # Upstream `Plugin(ModifyComponents)` rewrites `View` in place: `Expression<i>`
@@ -3420,29 +3463,19 @@ function _plugin_exec_modifycomponents(spec::_PluginSpec,caller::AbstractString)
         ots=0
     end
     # Upstream builds the octree when `ForceInterpolation` is set or the
-    # entity/element counts differ; identical storage reads `OtherView` at the
-    # same (entity, element, node) slot — for tag-keyed model blocks that
-    # means an equal tag vector in the same mesh slot, and for list views the
-    # same record layout.
-    same_grid=false
-    if oview===view
-        same_grid=true
-    elseif view.model_kind===nothing && oview.model_kind===nothing
-        same_grid=view.list_types==oview.list_types &&
-                  view.list_counts==oview.list_counts
-    elseif view.model_kind!==nothing && oview.model_kind!==nothing &&
-           view.model_kind==oview.model_kind
-        same_grid=true
-        for key in _plugin_model_keys(view)
-            (timestep<0 || key[1]==timestep) || continue
-            step2=ots<0 ? key[1] : ots
-            ob=get(oview.model_data,(step2,view.model_kind),nothing)
-            octx=get(oview.model_contexts,(step2,view.model_kind),nothing)
-            if ob===nothing || ob[1]!=view.model_data[key][1] ||
-               octx===nothing ||
-               octx.model_slot!==view.model_contexts[key].model_slot
-                same_grid=false;break
-            end
+    # entity/element counts differ, and reads `OtherView` at the same elements
+    # and nodes otherwise.
+    pairs=nothing
+    same_grid=oview===view
+    if !same_grid && view.model_kind===nothing && oview.model_kind===nothing && nsteps2>0
+        pairs=_plugin_paired_elements(view,first(_plugin_list_elements(view,caller)),
+                                      oview,first(_plugin_list_elements(oview,caller)))
+        same_grid=pairs!==nothing
+    elseif !same_grid && view.model_kind!==nothing && oview.model_kind!==nothing
+        same_grid=all(_plugin_model_keys(view)) do key
+            (timestep<0 || key[1]==timestep) || return true
+            octx=get(oview.model_contexts,(ots<0 ? key[1] : ots,oview.model_kind),nothing)
+            return octx===nothing || octx.model_slot===view.model_contexts[key].model_slot
         end
     end
     interpolate=!same_grid || forcerep
@@ -3461,13 +3494,12 @@ function _plugin_exec_modifycomponents(spec::_PluginSpec,caller::AbstractString)
         for tag in tagset)
     if view.model_kind===nothing
         steps=_plugin_list_steps(view,caller)
-        osteps=oview===view ? steps :
-            (oview.model_kind===nothing ? _plugin_list_steps(oview,caller) : 0)
         for stepnum in 0:steps-1
             (timestep<0 || stepnum==timestep) || continue
             step2=ots<0 ? stepnum : ots
             timefield.value=_plugin_step_time(view,stepnum)
             stepfield.value=Float64(stepnum)
+            index=0
             for type in view.list_types
                 layout=get(Post._POS_RECORD_TYPES,type,nothing)
                 layout===nothing && throw(ArgumentError(
@@ -3477,14 +3509,8 @@ function _plugin_exec_modifycomponents(spec::_PluginSpec,caller::AbstractString)
                 width=3arity+arity*nc*steps
                 length(data)==count*width || throw(ArgumentError(
                     "$caller: list data payload does not align with numEle"))
-                odata=same_grid && oview.model_kind===nothing ?
-                    get(oview.list_data,type,nothing) : nothing
-                owidth=3arity+arity*nc*osteps
-                if odata!==nothing && length(odata)!=count*owidth
-                    odata=nothing
-                end
                 for element in 0:count-1
-                    base=element*width
+                    base=element*width;index+=1
                     for node in 1:arity
                         x=data[base+node];y=data[base+arity+node]
                         z=data[base+2arity+node]
@@ -3497,11 +3523,17 @@ function _plugin_exec_modifycomponents(spec::_PluginSpec,caller::AbstractString)
                             acc=_plugin_probe_at(sampler,(x,y,z),step2,caller)
                             acc===nothing || copyto!(vars.w,1,acc,1,
                                                      min(9,length(acc)))
-                        elseif odata!==nothing && 0<=step2<osteps
-                            for comp in 1:min(9,nc)
-                                vars.w[comp]=odata[
-                                    element*owidth+3arity+step2*arity*nc+
-                                    (node-1)*nc+comp]
+                        elseif pairs===nothing
+                            # The view itself, with the values changed so far.
+                            for comp in 1:nc
+                                vars.w[comp]=data[base+3arity+
+                                    (step2*arity+node-1)*nc+comp]
+                            end
+                        else
+                            other=pairs[index]
+                            for comp in 1:other.ncomp
+                                vars.w[comp]=other.vals[
+                                    (step2*size(other.vcoords,2)+node-1)*other.ncomp+comp]
                             end
                         end
                         res=_plugin_mc_eval(progs,bindings,vars,x,y,z)
@@ -3523,23 +3555,12 @@ function _plugin_exec_modifycomponents(spec::_PluginSpec,caller::AbstractString)
         step2=ots<0 ? stepnum : ots
         timefield.value=_plugin_step_time(view,stepnum)
         stepfield.value=Float64(stepnum)
-        ctx=view.model_contexts[key]
         entity_tags,values,nc=view.model_data[key]
         offsets=_plugin_model_row_offsets(view,key,entity_tags,values,caller)
-        mesh=_plugin_model_mesh(ctx.model_slot,caller)
-        public=_mesh_public_tags(mesh)
-        # Aligned `OtherView` block for this step, resolved by the shared tag
-        # vector (same storage ⇒ same row positions).
-        oblock=nothing;ooffsets=Int[];onc=0
-        if same_grid
-            ob=get(oview.model_data,(step2,kind),nothing)
-            octx=get(oview.model_contexts,(step2,kind),nothing)
-            if ob!==nothing && ob[1]==entity_tags && octx!==nothing
-                ooffsets=_plugin_model_row_offsets(oview,(step2,kind),
-                                                 ob[1],ob[2],caller)
-                oblock=ob;onc=ob[3]
-            end
-        end
+        context=_plugin_model_mesh_context(view.model_contexts[key].model_slot,
+                                           _plugin_model_contexts(),caller)
+        mesh=context.mesh;public=context.public
+        other=interpolate ? nothing : _plugin_model_step(oview,step2,caller)
         if kind=="NodeData"
             row_of=Dict{UInt64,Int}(tag=>row
                                     for (row,tag) in enumerate(entity_tags))
@@ -3549,7 +3570,7 @@ function _plugin_exec_modifycomponents(spec::_PluginSpec,caller::AbstractString)
                 rec=mesh_element_record(mesh,index)
                 for nod in eachindex(rec.node_tags)
                     idx=Int(rec.node_tags[nod])
-                    ntag=_cache_node_tag(mesh,idx)
+                    ntag=_cache_node_tag(public,idx)
                     row=get(row_of,ntag,0)
                     (row==0 || seen[row]) && continue
                     seen[row]=true
@@ -3564,10 +3585,8 @@ function _plugin_exec_modifycomponents(spec::_PluginSpec,caller::AbstractString)
                         acc=_plugin_probe_at(sampler,(x,y,z),step2,caller)
                         acc===nothing || copyto!(vars.w,1,acc,1,
                                                  min(9,length(acc)))
-                    elseif oblock!==nothing
-                        for comp in 1:min(9,onc)
-                            vars.w[comp]=oblock[2][ooffsets[row]+comp-1]
-                        end
+                    else
+                        _plugin_model_value!(vars.w,other,_cache_element_tag(public,index),ntag,nod)
                     end
                     res=_plugin_mc_eval(progs,bindings,vars,x,y,z)
                     res===nothing && continue
@@ -3598,14 +3617,8 @@ function _plugin_exec_modifycomponents(spec::_PluginSpec,caller::AbstractString)
                         acc=_plugin_probe_at(sampler,(x,y,z),step2,caller)
                         acc===nothing || copyto!(vars.w,1,acc,1,
                                                  min(9,length(acc)))
-                    elseif oblock!==nothing
-                        obase=ooffsets[row];owidth=ooffsets[row+1]-obase
-                        for comp in 1:min(9,onc)
-                            pos=kind=="ElementData" ? obase+comp-1 :
-                                obase+(nod-1)*onc+comp-1
-                            pos<obase+owidth || break
-                            vars.w[comp]=oblock[2][pos]
-                        end
+                    else
+                        _plugin_model_value!(vars.w,other,etag,_cache_node_tag(public,idx),nod)
                     end
                     res=_plugin_mc_eval(progs,bindings,vars,x,y,z)
                     res===nothing && continue
@@ -3853,10 +3866,9 @@ function _plugin_class_sample(sampler,ncomp::Int,p,steps::Int,caller)
         return vals
     end
     # Model views carry one component width; only the matching class probes.
-    accs,_=_plugin_probe_model(sampler.view,p,caller)
-    for (i,acc) in enumerate(accs)
-        i>steps && break
-        length(acc)==ncomp && copyto!(vals,(i-1)*ncomp+1,acc,1,ncomp)
+    accs,stepnums=_plugin_probe_model(sampler.view,p,caller)
+    for (acc,step) in zip(accs,stepnums)
+        step<steps && length(acc)==ncomp && copyto!(vals,step*ncomp+1,acc,1,ncomp)
     end
     return vals
 end
@@ -3864,12 +3876,11 @@ end
 # Component classes carried by the view (the upstream `getNumScalars`/
 # `getNumVectors`/`getNumTensors` gates): only 1/3/9-component records feed
 # the matching probe class.
-function _plugin_view_classes(elements)
-    classes=Set{Int}()
-    for element in elements
-        element.ncomp in (1,3,9) && push!(classes,element.ncomp)
-    end
-    return sort!(collect(classes))
+function _plugin_view_classes(view)
+    counts=view.model_kind===nothing ?
+        [Post._POS_RECORD_TYPES[type][3] for type in view.list_types if view.list_counts[type]>0] :
+        [view.model_data[key][3] for key in _plugin_model_keys(view)]
+    return sort!(unique(filter(in((1,3,9)),counts)))
 end
 
 # Push one `head`-class record: x-block/y-block/z-block then per-step per-node
@@ -4047,10 +4058,10 @@ function _plugin_exec_cutbox(spec::_PluginSpec,caller::AbstractString)
         pnts[i,j,k]=ntuple(a->p0[a]+u*(p1[a]-p0[a])+v*(p2[a]-p0[a])+
                                w*(p3[a]-p0[a]),3)
     end
-    elements,nsteps,times=_plugin_elements_all_steps(view,caller)
     sampler=_plugin_sampler(view,caller)
+    times=_plugin_step_times(view);nsteps=length(times)
     acc=_plugin_grid_blocks()
-    for ncomp in _plugin_view_classes(elements)
+    for ncomp in _plugin_view_classes(view)
         vals=Array{Vector{Float64}}(undef,nu,nv,nw)
         for idx in eachindex(vals)
             vals[idx]=_plugin_class_sample(sampler,ncomp,pnts[idx],nsteps,caller)
@@ -4085,10 +4096,10 @@ function _plugin_exec_cutgrid(spec::_PluginSpec,caller::AbstractString)
         v=nv>1 ? (j-1)/(nv-1) : 0.0
         pnts[i,j]=ntuple(a->p0[a]+u*(p1[a]-p0[a])+v*(p2[a]-p0[a]),3)
     end
-    elements,nsteps,times=_plugin_elements_all_steps(view,caller)
     sampler=_plugin_sampler(view,caller)
+    times=_plugin_step_times(view);nsteps=length(times)
     acc=_plugin_grid_blocks()
-    for ncomp in _plugin_view_classes(elements)
+    for ncomp in _plugin_view_classes(view)
         vals=Matrix{Vector{Float64}}(undef,nu,nv)
         for idx in eachindex(vals)
             vals[idx]=_plugin_class_sample(sampler,ncomp,pnts[idx],nsteps,caller)
@@ -4186,28 +4197,22 @@ function _plugin_exec_cutparametric(spec::_PluginSpec,caller::AbstractString)
             pnts[i,j]=res
         end
     end
-    elements,nsteps,times=_plugin_elements_all_steps(view,caller)
     sampler=_plugin_sampler(view,caller)
+    times=_plugin_step_times(view);nsteps=length(times)
     acc=_plugin_grid_blocks()
-    for ncomp in _plugin_view_classes(elements)
+    for ncomp in _plugin_view_classes(view)
         vals=Matrix{Vector{Float64}}(undef,nu,nv)
         for idx in eachindex(vals)
             vals[idx]=_plugin_class_sample(sampler,ncomp,pnts[idx],nsteps,caller)
         end
         if nu==1 || nv==1 || !connect
+            # Points run through `v` first; a connected grid has one row or column.
             for i in 1:nu,j in 1:nv
-                idx=(i-1)*nv+j
-                if connect
-                    # Upstream emits no record for i==0; it only seeds res0.
-                    idx>1 || continue
+                if !connect
+                    _plugin_grid_push!(acc,:point,ncomp,pnts,((i,j),),vals,nsteps)
+                elseif i>1 || j>1
                     _plugin_grid_push!(acc,:line,ncomp,pnts,
-                                       (CartesianIndices(pnts)[idx-1],
-                                        CartesianIndices(pnts)[idx]),
-                                       vals,nsteps)
-                else
-                    _plugin_grid_push!(acc,:point,ncomp,pnts,
-                                       (CartesianIndices(pnts)[idx],),
-                                       vals,nsteps)
+                                       (nv==1 ? (i-1,1) : (1,j-1),(i,j)),vals,nsteps)
                 end
             end
         else
@@ -4274,7 +4279,7 @@ function _plugin_exec_streamlines(spec::_PluginSpec,caller::AbstractString)
     maxiter=_mesh_query_integer(Int(numbers["MaxIter"]),caller,"MaxIter")
     maxiter>=0 || throw(ArgumentError("$caller: MaxIter must be non-negative"))
     timestep=_mesh_query_integer(Int(numbers["TimeStep"]),caller,"TimeStep")
-    elements,nsteps,times=_plugin_elements_all_steps(view,caller)
+    times=_plugin_step_times(view);nsteps=length(times)
     if timestep>=nsteps
         throw(ArgumentError(
             "$caller: Invalid time step ($timestep) in view $tag"))
@@ -4284,7 +4289,7 @@ function _plugin_exec_streamlines(spec::_PluginSpec,caller::AbstractString)
     oview=nothing;osteps=0
     if numbers["OtherView"]>=0
         _,oview=_plugin_view_tag(numbers,"OtherView",caller)
-        _,osteps,_=_plugin_elements_all_steps(oview,caller)
+        osteps=_view_data_steps(oview)
     end
     b1,b2,b3,b4=1/3,2/3,1/3,1/6
     a1,a2,a3,a4=0.5,0.5,1.0,1.0
@@ -4391,7 +4396,7 @@ function _plugin_exec_particles(spec::_PluginSpec,caller::AbstractString)
     maxiter=_mesh_query_integer(Int(numbers["MaxIter"]),caller,"MaxIter")
     maxiter>=0 || throw(ArgumentError("$caller: MaxIter must be non-negative"))
     timestep=_mesh_query_integer(Int(numbers["TimeStep"]),caller,"TimeStep")
-    elements,nsteps,times=_plugin_elements_all_steps(view,caller)
+    nsteps=_view_data_steps(view)
     if timestep>=nsteps
         _native_mesh_input_error_locked(
             "Invalid time step ($timestep) in view[$tag]: using 0")
@@ -4657,62 +4662,16 @@ end
 # ---- Scal2Tens ---------------------------------------------------------------------
 #
 # Upstream `Plugin(Scal2Tens)` packs component 0 of up to `NumberOfComponents`
-# scalar views into a `NameNewView` tensor list view at the first set view's
-# (element, node, step) slots — the `Scal2Vec` pattern with 9 slots.
+# scalar views into a `NameNewView` tensor list view, like `Scal2Vec`.
 
 function _plugin_exec_scal2tens(spec::_PluginSpec,caller::AbstractString)
-    numbers=spec.numbers;strings=spec.strings
-    name=strings["NameNewView"]
-    ncomp=_mesh_query_integer(Int(numbers["NumberOfComponents"]),
+    ncomp=_mesh_query_integer(Int(spec.numbers["NumberOfComponents"]),
                               caller,"NumberOfComponents")
     1<=ncomp<=9 || throw(ArgumentError(
         "$caller: NumberOfComponents must be in 1:9"))
-    cviews=Tuple{Int,Any}[]
-    ref=nothing
     # Upstream reads `View comp` options only for comp < numComp.
-    for comp in 0:ncomp-1
-        raw=numbers["View$comp"]
-        if raw<0
-            push!(cviews,(0,nothing));continue
-        end
-        ctag,cview=_plugin_view_tag(numbers,"View$comp",caller)
-        push!(cviews,(ctag,cview))
-        ref===nothing && (ref=(ctag,cview))
-    end
-    ref===nothing && throw(ArgumentError(
-        "$caller: Scal2Tens plugin could not find any view."))
-    _,rview=ref
-    elements,steps,times=_plugin_elements_all_steps(rview,caller)
-    merged=Vector{Vector{_PluginElement}}(undef,ncomp)
-    for comp in 1:ncomp
-        merged[comp]=cviews[comp][2]===nothing ? _PluginElement[] :
-            _plugin_elements_all_steps(cviews[comp][2],caller)[1]
-    end
-    out=_PluginElement[]
-    for (i,element) in enumerate(elements)
-        va=size(element.vcoords,2);ga=size(element.geo,2)
-        va==ga || continue
-        _plugin_record_type(element.kind,ncomp)===nothing && continue
-        vals=zeros(va*ncomp*steps)
-        for comp in 1:ncomp
-            cviews[comp][2]===nothing && continue
-            oe=merged[comp]
-            i<=length(oe) || continue
-            oelement=oe[i];oa=size(oelement.vcoords,2);onc=oelement.ncomp
-            onc>=1 || continue
-            osteps=length(oelement.vals)÷(oa*onc)
-            # Upstream `getValue` failures contribute the zero-initialized
-            # `val` — out-of-range (step, node) reads stay zero.
-            for step in 1:min(steps,osteps),node in 1:min(va,oa)
-                vals[(step-1)*va*ncomp+(node-1)*ncomp+comp]=
-                    oelement.vals[(step-1)*oa*onc+(node-1)*onc+1]
-            end
-        end
-        push!(out,_PluginElement(element.kind,element.dim,element.vcoords,
-                                 element.vcoords,vals,ncomp,element.etag))
-    end
-    _plugin_extract_emit(name,out,-1,steps,times,caller)
-    return nothing
+    return _plugin_pack_components!(spec,["View$comp" for comp in 0:ncomp-1],
+                                    "Scal2Tens",caller)
 end
 
 # ---- Eigenvectors --------------------------------------------------------------------
@@ -4789,9 +4748,8 @@ end
 # ---- Summation ------------------------------------------------------------------------
 #
 # Upstream `Plugin(Summation)` sums component-wise values across up to 8 views
-# sharing the same grid (same entity/element structure); empty steps are
-# skipped and each populated step of the reference view sums all others at the
-# same step index.
+# sharing the same grid (same entity/element structure). The result has every
+# step that one of the views has; the others do not contribute there.
 
 function _plugin_exec_summation(spec::_PluginSpec,caller::AbstractString)
     numbers=spec.numbers;strings=spec.strings
@@ -4807,33 +4765,40 @@ function _plugin_exec_summation(spec::_PluginSpec,caller::AbstractString)
         _plugin_check_single_mesh(cview,"Summation") || return nothing
         push!(gathered,(ctag,cview))
     end
-    _,rview=gathered[1]
-    elements,nsteps,times=_plugin_elements_all_steps(rview,caller)
-    others=[_plugin_elements_all_steps(v,caller)[1]
-            for (_,v) in gathered[2:end]]
-    # Upstream reports the grid mismatch once per offending view, then keeps
-    # summing whatever `getValue` can reach (failures leave zeros).
-    for oe in others
-        length(oe)==length(elements) || _native_mesh_input_error_locked(
-            "Summation plugin: views based on different grid.")
-    end
-    out=_PluginElement[]
-    for (i,element) in enumerate(elements)
-        va=size(element.vcoords,2);nc=element.ncomp
-        vals=copy(element.vals)
-        for oe in others
-            i<=length(oe) || continue
-            oelement=oe[i];oa=size(oelement.vcoords,2);onc=oelement.ncomp
-            osteps=length(oelement.vals)÷(oa*onc)
-            for s in 1:min(nsteps,osteps),node in 1:min(va,oa),
-                comp in 1:min(nc,onc)
-                vals[(s-1)*va*nc+(node-1)*nc+comp]+=
-                    oelement.vals[(s-1)*oa*onc+(node-1)*onc+comp]
+    rview=gathered[1][2]
+    views=[(view,_plugin_elements_all_steps(view,caller)...) for (_,view) in gathered]
+    elements=views[1][2]
+    # Every step that some view has, with the time of the first such view.
+    stepnums=[_plugin_step_numbers(view,steps) for (view,_,steps,_) in views]
+    allsteps=sort!(union(stepnums...))
+    times=[begin
+        k=findfirst(numbers->step in numbers,stepnums)
+        views[k][4][findfirst(==(step),stepnums[k])]
+    end for step in allsteps]
+    nsteps=length(allsteps)
+    sums=[zeros(size(element.vcoords,2)*element.ncomp*nsteps) for element in elements]
+    for ((view,others,_,_),ostepnums) in zip(views,stepnums)
+        pairs=_plugin_paired_elements(rview,elements,view,others)
+        if pairs===nothing
+            _native_mesh_input_error_locked(
+                "Summation plugin: views based on different grid.")
+            continue
+        end
+        for (position,step) in enumerate(ostepnums)
+            s=findfirst(==(step),allsteps)
+            for (element,other,vals) in zip(elements,pairs,sums)
+                other===nothing && continue
+                va=size(element.vcoords,2);nc=element.ncomp
+                oa=size(other.vcoords,2);onc=other.ncomp
+                for node in 1:va,comp in 1:min(nc,onc)
+                    vals[((s-1)*va+node-1)*nc+comp]+=
+                        other.vals[((position-1)*oa+node-1)*onc+comp]
+                end
             end
         end
-        push!(out,_PluginElement(element.kind,element.dim,element.geo,
-                                 element.vcoords,vals,nc,element.etag))
     end
+    out=[_PluginElement(element.kind,element.dim,element.geo,element.vcoords,vals,
+                        element.ncomp,element.etag) for (element,vals) in zip(elements,sums)]
     # The upstream default name is `<view0 name>_Summation`.
     name=strings["Resuling View Name"]
     name=="default" && (name=rview.name*"_Summation")
@@ -6610,49 +6575,6 @@ _n2ff_post_arity(dim::Int,numnodes::Int)=
 _n2ff_post_kind(arity::Int,dim::Int)=
     dim==1 ? :line : (arity==4 ? :quadrangle : :triangle)
 
-# Decode one view into flat element records carrying per-node component values
-# for the first two steps (step index 0 = real, 1 = imag). Returns
-# `(elements, nsteps)` where `elements` holds `(kind, dim, coords, vals0,
-# vals1)` per element; when the view does not carry exactly two steps the
-# entries that cannot be paired keep step-0 data in `vals1` — the caller
-# reports the upstream diagnostics before reading them.
-function _n2ff_view_elements(view,caller::AbstractString)
-    out=Tuple{Symbol,Int,Matrix{Float64},Vector{Float64},Vector{Float64}}[]
-    if view.model_kind===nothing
-        elements,steps=_plugin_list_elements(view,caller)
-        for element in elements
-            arity=size(element.vcoords,2);nc=element.ncomp
-            nv=nc*arity
-            nv*steps==length(element.vals) || throw(ArgumentError(
-                "$caller: malformed view element payload"))
-            v0=steps>=1 ? collect(Float64,@view(element.vals[1:nv])) :
-                zeros(nv)
-            v1=steps>=2 ? collect(Float64,@view(element.vals[nv+1:2nv])) :
-                copy(v0)
-            push!(out,(element.kind,element.dim,element.vcoords,v0,v1))
-        end
-        return (elements=out,steps=steps)
-    end
-    keys=_plugin_model_keys(view)
-    isempty(keys) && return (elements=out,steps=0)
-    stepnums=sort!(unique(first(key) for key in keys))
-    for type in sort!(unique(last(key) for key in keys))
-        key0=(stepnums[1],type)
-        haskey(view.model_data,key0) || continue
-        e0,_=_plugin_model_elements(view,key0,caller)
-        e1=_PluginElement[]
-        key1=length(stepnums)>=2 ? (stepnums[2],type) : nothing
-        key1!==nothing && haskey(view.model_data,key1) &&
-            (e1,_=_plugin_model_elements(view,key1,caller))
-        for (i,element) in enumerate(e0)
-            other=i<=length(e1) ? e1[i] : element
-            push!(out,(element.kind,element.dim,element.vcoords,
-                       element.vals,other.vals))
-        end
-    end
-    return (elements=out,steps=length(stepnums))
-end
-
 # Jin far field (e^{+iωt}): N = ∮ Js e^{ik r̂·r'} dS, L = ∮ Ms e^{ik r̂·r'} dS,
 # E_θ/E_φ per Jin p.176, returns |E|²/(2Z0).
 function _n2ff_jin(elems,js0,js1,ms0,ms1,k0::Float64,rfar::Float64,
@@ -6780,27 +6702,27 @@ function _plugin_exec_nearfarfield(spec::_PluginSpec,caller::AbstractString)
     etag,eview=_plugin_view_tag(numbers,"EView",caller)
     htag,hview=_plugin_view_tag(numbers,"HView",caller)
 
-    edec=_n2ff_view_elements(eview,caller)
-    hdec=_n2ff_view_elements(hview,caller)
+    eels,esteps,_=_plugin_elements_all_steps(eview,caller)
+    hels,hsteps,_=_plugin_elements_all_steps(hview,caller)
     # Upstream order: compare the entity/element/step counts first
     # ("Incompatible views"), then require exactly two steps ("Invalid number
     # of steps ... (must be complex)").
-    if length(edec.elements)!=length(hdec.elements) ||
-       edec.steps!=hdec.steps
+    pairs=_plugin_paired_elements(eview,eels,hview,hels)
+    if pairs===nothing || esteps!=hsteps
         _native_mesh_input_error_locked(
             "Incompatible views for E field and H field")
         return nothing
     end
-    if edec.steps!=2 || hdec.steps!=2
+    if esteps!=2
         _native_mesh_input_error_locked(
             "Invalid number of steps for E or H fields (must be complex)")
         return nothing
     end
-    eels=edec.elements;heels=hdec.elements
 
     # Bounding box of the E data (upstream `getBoundingBox` over node coords).
     lo=fill(Inf,3);hi=fill(-Inf,3)
-    for (_,_,coords,_,_) in eels
+    for element in eels
+        coords=element.vcoords
         for node in axes(coords,2),axis in 1:3
             v=coords[axis,node]
             v<lo[axis] && (lo[axis]=v)
@@ -6816,7 +6738,8 @@ function _plugin_exec_nearfarfield(spec::_PluginSpec,caller::AbstractString)
     lc=_plugin_norm3(hi.-lo);r_sph=iszero(lc) ? 1.0 : lc/2
 
     hlo=fill(Inf,3);hhi=fill(-Inf,3)
-    for (_,_,coords,_,_) in heels
+    for element in hels
+        coords=element.vcoords
         for node in axes(coords,2),axis in 1:3
             v=coords[axis,node]
             v<hlo[axis] && (hlo[axis]=v)
@@ -6831,16 +6754,15 @@ function _plugin_exec_nearfarfield(spec::_PluginSpec,caller::AbstractString)
     end
 
     # Surface currents: js/ms hold three components per VIEW node (upstream
-    # loops the view element's own node count), in file order; the H element
-    # shares the same positional slot like upstream's (ent,ele) indexing.
+    # loops the view element's own node count), in file order. Elements without
+    # H data are skipped.
     elems=Tuple{Symbol,Matrix{Float64}}[]
     js0=Float64[];js1=Float64[];ms0=Float64[];ms1=Float64[]
-    for idx in eachindex(eels)
-        kind,dim,coords,es0,es1=eels[idx]
-        nc=size(coords,2)==0 ? 0 : length(es0)÷size(coords,2)
-        (dim!=1 && dim!=2) && continue
-        nc!=3 && continue
-        vnodes=size(coords,2)
+    for (element,other) in zip(eels,pairs)
+        dim=element.dim;coords=element.vcoords
+        other===nothing && continue
+        (dim==1 || dim==2) && element.ncomp==3 && other.ncomp==3 || continue
+        vnodes=size(coords,2);onodes=size(other.vcoords,2)
         parity=_n2ff_post_arity(dim,vnodes)
         parity==0 && continue
         pgeo=Matrix{Float64}(undef,3,parity)
@@ -6849,17 +6771,12 @@ function _plugin_exec_nearfarfield(spec::_PluginSpec,caller::AbstractString)
         end
         push!(elems,(_n2ff_post_kind(parity,dim),pgeo))
         n=_n2ff_normal(coords,vnodes)
-        hs0=heels[idx][4];hs1=heels[idx][5]
+        value(source,offset)=(source.vals[offset+1],source.vals[offset+2],source.vals[offset+3])
         for nod in 1:vnodes
-            b=(nod-1)*3
-            e0=(es0[b+1],es0[b+2],es0[b+3]);e1=(es1[b+1],es1[b+2],es1[b+3])
-            h0=b+3<=length(hs0) ?
-                (hs0[b+1],hs0[b+2],hs0[b+3]) : (0.0,0.0,0.0)
-            h1=b+3<=length(hs1) ?
-                (hs1[b+1],hs1[b+2],hs1[b+3]) : (0.0,0.0,0.0)
-            j0=_plugin_cross3(n,h0);j1=_plugin_cross3(n,h1)
-            m0=_plugin_cross3(e0,n);m1=_plugin_cross3(e1,n)
-            append!(js0,j0);append!(js1,j1);append!(ms0,m0);append!(ms1,m1)
+            append!(js0,_plugin_cross3(n,value(other,3(nod-1))))
+            append!(js1,_plugin_cross3(n,value(other,3(onodes+nod-1))))
+            append!(ms0,_plugin_cross3(value(element,3(nod-1)),n))
+            append!(ms1,_plugin_cross3(value(element,3(vnodes+nod-1)),n))
         end
     end
     isempty(elems) && begin
@@ -10101,8 +10018,9 @@ const _PLUGINS=Dict{String,NamedTuple}(
         "Run"=>0.0,"View"=>-1.0),
         string_options=Dict{String,String}(),run_fn=_plugin_exec_gradient),
     "CutPlane"=>(number_options=Dict{String,Float64}(
-        "Run"=>0.0,"A"=>1.0,"B"=>0.0,"C"=>0.0,"D"=>0.0,
-        "ExtractVolume"=>0.0,"View"=>-1.0),
+        "Run"=>0.0,"A"=>1.0,"B"=>0.0,"C"=>0.0,"D"=>-0.01,
+        "ExtractVolume"=>0.0,"RecurLevel"=>3.0,"TargetError"=>1e-4,
+        "View"=>-1.0,"Visible"=>1.0),
         string_options=Dict{String,String}(),run_fn=_plugin_exec_cutplane),
     "CutSphere"=>(number_options=Dict{String,Float64}(
         "Run"=>0.0,"Xc"=>0.0,"Yc"=>0.0,"Zc"=>0.0,"R"=>0.25,
@@ -10111,7 +10029,8 @@ const _PLUGINS=Dict{String,NamedTuple}(
         string_options=Dict{String,String}(),run_fn=_plugin_exec_cutsphere),
     "Isosurface"=>(number_options=Dict{String,Float64}(
         "Run"=>0.0,"Value"=>0.0,"ExtractVolume"=>0.0,"RecurLevel"=>3.0,
-        "TargetError"=>1e-4,"View"=>-1.0,"Visible"=>1.0),
+        "TargetError"=>1e-4,"View"=>-1.0,"OtherTimeStep"=>-1.0,
+        "OtherView"=>-1.0,"Visible"=>1.0),
         string_options=Dict{String,String}(),run_fn=_plugin_exec_isosurface),
     "Warp"=>(number_options=Dict{String,Float64}(
         "Run"=>0.0,"Factor"=>1.0,"TimeStep"=>0.0,"SmoothingAngle"=>180.0,

@@ -10885,11 +10885,7 @@ function _view_get_list_data(tag,return_adaptive=false;with_counts=false)
             throw(ArgumentError(message))
         end
         types=copy(view.list_types)
-        if with_counts
-            # Gmsh returns the fixed P, L, T, ... table, independent of insertion order.
-            filter!(key->view.list_counts[key]>0,types)
-            sort!(types;by=key->something(findfirst(==(first(key,2)),_LIST_IMPORT_TYPE_ORDER),typemax(Int)))
-        end
+        with_counts && filter!(key->view.list_counts[key]>0,types)
         data=[copy(view.list_data[type_key]) for type_key in types]
         with_counts && return types,Int32[view.list_counts[key] for key in types],data
         return types,data

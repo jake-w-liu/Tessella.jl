@@ -43,8 +43,8 @@ st(values...) = vcat([0.,1,0, 0,0,1, 0,0,0], collect(Float64, values))
         # The reverse direction: writes through the source reach the alias.
         A.view.add_list_data(src,"SL",1,[0.,1, 0,0, 0,0, 11.,12])
         types3,data3=A.view.get_list_data(alias)
-        @test types3==["ST","SQ","SL"]
-        @test data3[3]==[0.,1, 0,0, 0,0, 11.,12]
+        @test types3==["SL","ST","SQ"] # Gmsh's storage order
+        @test data3[1]==[0.,1, 0,0, 0,0, 11.,12]
 
         # String list blocks share as well.
         A.view.add_list_data_string(alias,"ST",["e0","e1"],
@@ -74,12 +74,12 @@ st(values...) = vcat([0.,1,0, 0,0,1, 0,0,0], collect(Float64, values))
         occupied=A.view.add("dup")
         @test A.view.get_list_data(occupied)==(String[],Vector{Float64}[])
         @test A.view.add_alias(src,false,occupied)==occupied
-        @test A.view.get_list_data(occupied)[1]==["ST","SQ","SL"]
+        @test A.view.get_list_data(occupied)[1]==["SL","ST","SQ"]
 
         # Alias-of-alias resolves to the shared canonical data.
         deep=A.view.add_alias(alias)
         A.view.add_list_data(deep,"SP",1,[0.,0,0, 42.])
-        @test A.view.get_list_data(src)[1]==["ST","SQ","SL","SP"]
+        @test A.view.get_list_data(src)[1]==["SP","SL","ST","SQ"]
 
         # Unknown reference tag and bad argument types reject.
         @test occursin("unknown view tag",
@@ -93,10 +93,11 @@ st(values...) = vcat([0.,1,0, 0,0,1, 0,0,0], collect(Float64, values))
         A.view.remove(src)
         @test !(src in A.view.get_tags())
         survived=A.view.get_list_data(alias)
-        @test survived[1]==["ST","SQ","SL","SP"]
+        @test survived[1]==["SP","SL","ST","SQ"]
         @test A.view.get_list_data(deep)==survived
         A.view.add_list_data(alias,"SP",2,[0.,0,0,1., 1,0,0,2.])
-        @test A.view.get_list_data(deep)[1][end]=="SP"
+        @test A.view.get_list_data(deep)[1]==["SP","SL","ST","SQ"]
+        @test A.view.get_list_data(deep)[2][1]==[0.,0,0,1., 1,0,0,2.]
     finally
         A.finalize()
     end

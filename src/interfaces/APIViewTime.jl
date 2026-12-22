@@ -31,7 +31,7 @@ function _view_list_time_plan(view,type,count,values;reset_model=false)
     haskey(Post._POS_RECORD_TYPES,type) || throw(ArgumentError(
         "API.view.add_list_data: Unknown data type for list import"))
     types=reset_model ? String[] : copy(view.list_types)
-    type in types || push!(types,type)
+    type in types || _view_sort_types!(push!(types,type))
     counts=reset_model ? empty(view.list_counts) : copy(view.list_counts);counts[type]=count
     data=reset_model ? empty(view.list_data) : copy(view.list_data);data[type]=values
     steps=_view_plain_list_steps(types,counts,data;interp=view.interp)

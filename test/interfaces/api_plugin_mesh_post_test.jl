@@ -267,6 +267,26 @@ end
         A.plugin.run("NearToFarField")
         @test A.logger.get_last_error()==
             "Incompatible views for E field and H field"
+        # Model data: step 1 is the imaginary part (Gmsh 4.15.2).
+        A.option("General.AbortOnError",2)
+        A.model.add("sheet");A.model.add_discrete_entity(2,1)
+        A.mesh.add_nodes(2,1,1:4,[0.,0,0,1,0,0,1,1,.2,0,1,0])
+        A.mesh.add_elements_by_type(1,2,[11,12],[1,2,3,1,3,4])
+        for (option,steps) in ("EView"=>([[1,2,.5],[.3,1,0]],[[.1,.2,.3],[.4,.5,.6]]),
+                               "HView"=>([[0,1,2],[1,0,.7]],[[.7,.1,.2],[.2,.9,.4]]))
+            tag=A.view.add(option)
+            for (step,rows) in enumerate(steps)
+                A.view.add_model_data(tag,step-1,"sheet","ElementData",[11,12],[Float64.(row) for row in rows])
+            end
+            A.plugin.set_number("NearToFarField",option,A.view.get_index(tag))
+        end
+        for (option,value) in ("Wavenumber"=>1.3,"NumPointsPhi"=>4,"NumPointsTheta"=>4)
+            A.plugin.set_number("NearToFarField",option,value)
+        end
+        A.plugin.run("NearToFarField")
+        flat=only(A.view.get_list_data(maximum(A.view.get_tags()))[2])
+        @test flat[13:16]≈[0.0128874378,0.0128874378,0.00675017186,0.00668375331] rtol=1e-8
+        @test sum(flat)≈67.911184613 rtol=1e-10
     finally
         A.option("General.AbortOnError",2)
         A.finalize()

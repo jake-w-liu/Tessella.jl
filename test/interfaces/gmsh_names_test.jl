@@ -423,7 +423,7 @@ end
         @test lists == (["SP","SL"], Int32[1,1], [point,line])
         lists[3][1][1] = 99
         @test v.get_list_data(t)[3][1] == point
-        @test API.view.get_list_data(t) == (["SL","SP"], [line, point])
+        @test API.view.get_list_data(t) == (["SP","SL"], [point, line])
     finally
         gmsh.finalize()
     end
