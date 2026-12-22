@@ -68,4 +68,36 @@ const GMSH = Dict(
     end
 end
 
+
+# Opposite arcs divided differently: blending their points in space puts the
+# inside of the grid up to 1.4 % of the radius off the cylinder, so it is the
+# parameters of the sides that are blended, for every curved patch.
+@testset "transfinite patches with curved sides lie on their Surface" begin
+    source="""
+        Point(1)={1,0,0,1}; Point(2)={0,1,0,1}; Point(3)={0,1,2,1}; Point(4)={1,0,2,1};
+        Point(5)={0,0,0,1}; Point(6)={0,0,2,1};
+        Circle(1)={1,5,2}; Line(2)={2,3}; Circle(3)={3,6,4}; Line(4)={4,1};
+        Curve Loop(1)={1,2,3,4}; Surface(1)={1};
+        Transfinite Curve{1,3}=6 Using Progression 1.2;
+        Transfinite Curve{2,4}=5 Using Bump 0.4;
+        Transfinite Surface{1};
+        """
+    for (extra,area) in (("",3.128083675),("Mesh.Smoothing=10;",3.128340452),
+                         ("Transfinite Surface{1}={3,4,1,2} Alternate;",3.128347129))
+        path=tempname()*".geo"
+        write(path,source*extra)
+        mesh=Tessella.execute_geo(path;mesh_dim=2).mesh
+        radius=hypot.(mesh.coords[1,:],mesh.coords[2,:])
+        @test size(mesh.tris,2)==40
+        @test all(r->isapprox(r,1;atol=1e-12) || r==0,radius)
+        corner(k)=Tuple(mesh.coords[:,k])
+        side(a,b)=corner(b).-corner(a)
+        # Areas of Gmsh 4.15.2.
+        @test sum(eachcol(mesh.tris)) do (a,b,c)
+            u=side(a,b);v=side(a,c)
+            hypot(u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],u[1]*v[2]-u[2]*v[1])/2
+        end ≈ area rtol=1e-9
+    end
+end
+
 end

@@ -33,9 +33,13 @@ function _model_transfinite_ruled_chords(first,opposite,caller)
     return result
 end
 
+# Whatever its sides are: blending the side points in space instead leaves the
+# grid off the Surface as soon as two opposite arcs are divided differently
+# (up to 1.4 % of the radius inside a quarter cylinder). `curved` names a
+# spherical patch; every patch is evaluated alike.
 function _model_transfinite_ruled_grid(m,t,curves,frame,points,input,caller;curved::Bool=false)
     _surface_type(m,t)===:ruled && !_occ_surface_entity(m,t) || return nothing
-    length(curves)==4 && (curved || all(curve->_curve_type(m,abs(curve))===:line,curves)) || return nothing
+    length(curves)==4 || return nothing
     gens=m.loops[only(m.surfaces[t])]
     length(gens)==4 && allunique(abs.(gens)) || return nothing
     keys=_model_transfinite_side_keys(m,curves,frame,caller)
