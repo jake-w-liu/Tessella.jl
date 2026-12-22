@@ -357,14 +357,6 @@ function _occ_fillet_cyl_trace(eg,s0,X,Y,Z)
     return (spl2d=(knots,p,cps),)
 end
 
-# Parameter of the point `q` on the circle record `ag`, in its own range.
-function _occ_fillet_arc_param(ag,q)
-    d=_occ3_sub(q,ag.center)
-    t=atan(_dot3(d,_occ_circle_y(ag)),_dot3(d,ag.X))
-    t+=_OCC_TWO_PI*round((0.5*(ag.t0+ag.t1)-t)/_OCC_TWO_PI)
-    return t
-end
-
 # The lin2d trace (u,v)(t) of the arc `ag` on the sphere (center C, frame
 # X, Y, Z) when it is a parallel (`meridian=false`) or a meridian.
 function _occ_fillet_sphere_arc_pc(ag,C,X,Y,Z,meridian)

@@ -28,7 +28,7 @@ module BRep
 import ..FilePublish
 
 using ..Geometry: box_surface, cylinder_surface, sphere_surface, cone_surface
-using ..Mesh3D: tetrahedralize, tetrahedralize_conforming_exact
+using ..Mesh3D: tetrahedralize, tetrahedralize_conforming
 using ..MeshTypes: Mesh, validate, nnodes, ntris, ntets, tet_volume, node, bounding_box
 using ..Elements: MixedMesh, ElementBlock, MixedEntity, MixedEntityData,
                   MSH_PHYSICAL_NAME_MAX_BYTES

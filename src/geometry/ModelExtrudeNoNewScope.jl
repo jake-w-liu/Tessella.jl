@@ -183,7 +183,16 @@ function _extrude_nonew_count_faces!(
           msh==7 ? ((1,4,3,2),(1,2,5),(2,3,5),(3,4,5),(4,1,5)) : nothing
     faces===nothing && throw(ArgumentError(
         "$caller: QuadTriNoNewVerts oriented face check does not support volume type $msh"))
-    for column in axes(nodes,2),face in faces
+    # A function per face: the length of its tuple of corners is part of its type.
+    for face in faces
+        _extrude_nonew_count_side!(counts,nodes,face,caller)
+    end
+    return nothing
+end
+
+function _extrude_nonew_count_side!(counts,nodes,face::NTuple{N,Int},
+                                    caller::AbstractString) where N
+    for column in axes(nodes,2)
         _extrude_nonew_count_face!(counts,nodes,column,face,caller)
     end
     return nothing
@@ -208,8 +217,9 @@ function _extrude_nonew_count_faces!(counts,nodes,msh::Int,
     faces=get(_VOLUME_CELL_FACES,msh,nothing)
     faces===nothing && throw(ArgumentError(
         "$caller: QuadTriNoNewVerts emitted unsupported volume type $msh"))
-    for column in axes(nodes,2),face in faces
-        _extrude_nonew_count_face!(counts,nodes,column,face,caller)
+    # A function per face: the length of its tuple of corners is part of its type.
+    for face in faces
+        _extrude_nonew_count_side!(counts,nodes,face,caller)
     end
     return nothing
 end
@@ -916,22 +926,18 @@ function _extrude_nonew_wall_split_states(m::GeoModel,
     us=_union_us===nothing ? _extrude_level_us(params) : _union_us
     transforms=_extrude_level_transforms(spec,us,caller)
     intervals=length(us)-1
-    cells=_extrude_nonew_wall_part_cells(part,s,caller)
+    wall=_extrude_nonew_wall_part_cells(part,s,caller)
     return [begin
         ga=chain[seg]
         gb=chain[closed ? mod1(seg+1,length(chain)) : seg+1]
         required=Vector{Union{Nothing,NTuple{2,NTuple{3,Float64}}}}(
             undef,intervals)
         for layer in 1:intervals
-            quad=Set((_extrude_level_at(spec,ga,us[layer],transforms,layer),
-                      _extrude_level_at(spec,gb,us[layer],transforms,layer),
-                      _extrude_level_at(spec,ga,us[layer+1],transforms,layer+1),
-                      _extrude_level_at(spec,gb,us[layer+1],transforms,layer+1)))
-            member=Vector{NTuple{3,Float64}}[]
-            for cell in cells
-                all(p->p in quad,cell) && push!(member,cell)
-            end
-            required[layer]=_extrude_nonew_wall_quad_state(member,s,caller)
+            quad=(_extrude_level_at(spec,ga,us[layer],transforms,layer),
+                  _extrude_level_at(spec,gb,us[layer],transforms,layer),
+                  _extrude_level_at(spec,ga,us[layer+1],transforms,layer+1),
+                  _extrude_level_at(spec,gb,us[layer+1],transforms,layer+1))
+            required[layer]=_extrude_nonew_wall_quad_state(wall,quad,s,caller)
         end
         required
     end for seg in 1:nseg]

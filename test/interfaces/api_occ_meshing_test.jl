@@ -2,6 +2,7 @@
 # plane faces, planes with rounding noise, curved faces at fine and coarse
 # sizes, the model size that grades curves, and volumes. Reference numbers are
 # Gmsh 4.15.2's (Python wheel, `Mesh.MeshSizeMin = Mesh.MeshSizeMax = h`).
+using Test, Tessella, LinearAlgebra
 const A = Tessella.API
 const M = Tessella.Model
 const occ = A.model.occ

@@ -174,10 +174,6 @@ function _quad_quality_range_result(coords,nodes::NTuple{4,Int32})
     return (clamp(quality,0.0,1.0),true)
 end
 
-_quad_quality_range(coords,nodes::NTuple{4,Int32})=
-    first(_quad_quality_range_result(coords,nodes))
-
-
 function _quad_quality_result(coords,nodes::NTuple{4,Int32},
                               ::Val{CandidateRecovery}) where {CandidateRecovery}
     scale=0.0

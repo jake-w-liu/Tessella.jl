@@ -17,9 +17,6 @@ end
     throw(ArgumentError("$caller: QuadTriNoNewVerts rectangular grid source $reason"))
 end
 
-@inline _extrude_nonew_rect_grid_face_capacity(catalog::_ExtrudeNoNewRectGridCatalog)=
-    catalog.face_capacity
-
 @inline _extrude_nonew_rect_grid_reverse(state::UInt8)=
     state==0 ? UInt8(0) : UInt8(3-state)
 

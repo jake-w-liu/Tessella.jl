@@ -394,17 +394,6 @@ function _topo_1d!(m::GeoModel,next_element::Base.RefValue{UInt64})
     return nothing
 end
 
-function _topo_node_coordinates(m::GeoModel)
-    coordinates=Dict{UInt64,NTuple{3,Float64}}()
-    for (_,record) in m.discrete
-        for (index,tag) in enumerate(record.node_tags)
-            coordinates[tag]=(record.node_coords[1,index],record.node_coords[2,index],
-                              record.node_coords[3,index])
-        end
-    end
-    return coordinates
-end
-
 # pruneMeshVertexAssociations: every node used by an element goes to the
 # lowest-dimensional entity using it (the lowest tag among equals), unused
 # nodes are dropped; a node that stays in its record keeps its parameters.

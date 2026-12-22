@@ -403,7 +403,6 @@ function _point_on_segment3(a,b,p)
            min(a[3],b[3])<=p[3]<=max(a[3],b[3])
 end
 
-@inline _plane_axes(pair::Int)=pair==1 ? (2,3) : pair==2 ? (1,3) : (1,2)
 @inline _proj_axes(p,axes)=(p[axes[1]],p[axes[2]])
 
 function _segments_intersect_3d(a,b,c,d)

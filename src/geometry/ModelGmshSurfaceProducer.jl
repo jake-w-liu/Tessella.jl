@@ -1036,57 +1036,6 @@ function _gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded_points)
     return sizes
 end
 
-function _gmsh_native_surface_recombine_births(product,mesh,protected,caller)
-    isempty(product.element_tags) && return _ModelSurfaceProduction(mesh,
-        product.node_tags,product.node_owners,product.node_parameters,
-        product.retained_nodes,product.node_high_water)
-    source=product.mesh
-    length(product.element_tags)==ntris(source) || throw(ArgumentError(
-        "$caller: initial Surface triangle births do not align"))
-    previous=Dict{NTuple{3,Int32},UInt64}()
-    incidence=Dict{NTuple{2,Int32},Int}()
-    for column in axes(source.tris,2)
-        nodes=source.tris[:,column]
-        key=Tuple(sort(nodes))
-        haskey(previous,key) && throw(ArgumentError(
-            "$caller: initial Surface triangles repeat a primary identity"))
-        previous[key]=product.element_tags[column]
-        for (a,b) in ((1,2),(2,3),(3,1))
-            edge=minmax(nodes[a],nodes[b])
-            incidence[edge]=get(incidence,edge,0)+1
-        end
-    end
-    candidates=count(pair->last(pair)==2 &&
-        (protected===nothing || !(first(pair) in protected)),incidence)
-    quadrangles=sum(size(block.nodes,2) for block in mesh.blocks if block.msh==3;init=0)
-    high_water=product.element_high_water
-    limit=typemax(UInt64)
-    reservation=UInt64(candidates)+UInt64(quadrangles)
-    (high_water>limit || reservation>limit-high_water) && throw(ArgumentError(
-        "$caller: recombined Surface element births exhaust UInt64 labels"))
-    # RecombineTriangle constructs one temporary MQuadrangle per eligible pair
-    # before admission. Accepted quads are constructed after that pair pass.
-    high_water+=UInt64(candidates)
-    births=UInt64[]
-    for block in mesh.blocks,column in axes(block.nodes,2)
-        if block.msh==2
-            key=Tuple(sort(block.nodes[:,column]))
-            tag=get(previous,key,UInt64(0))
-            tag>0 || throw(ArgumentError(
-                "$caller: recombination lost a retained triangle birth"))
-            push!(births,tag)
-        elseif block.msh==3
-            high_water+=UInt64(1)
-            push!(births,high_water)
-        else
-            throw(ArgumentError("$caller: recombination emitted an unsupported cell family"))
-        end
-    end
-    return _ModelSurfaceProduction(mesh,product.node_tags,product.node_owners,
-        product.node_parameters,product.retained_nodes,product.node_high_water,
-        births,high_water)
-end
-
 # Points embedded in a face can split a triangulation constraint without
 # being vertices of the corresponding Line product. Record only free Point
 # rows before the face walk. Forced subdivisions already belong to segments.

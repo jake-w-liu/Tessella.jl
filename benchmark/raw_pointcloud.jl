@@ -258,17 +258,13 @@ function tessella_mesh(points::Matrix{Float64}, boundary=nothing)
         end
         return mesh.coords, mesh.tris
     end
-    # This mode preserves input geometry; default perturb=true is a different task.
-    mesh = Tessella.Mesh3D.to_mesh3(Tessella.Mesh3D.delaunay3d(
-        points[1, :], points[2, :], points[3, :]; rng_seed=1, perturb=false))
     if boundary !== nothing
-        for face in eachcol(boundary)
-            vertices=map(i->Tuple(points[:,i]),face)
-            if !Tessella.Mesh3D.mesh_covers_triangle3(mesh,vertices...)
-                mesh=Tessella.Mesh3D.recover_triangle3(mesh,vertices...)
-            end
-        end
+        mesh, reason, _ = Tessella.BoundaryRecovery.recover_boundary_flips(points, boundary)
+        mesh === nothing && error(reason)
+        return mesh.coords, mesh.tets
     end
+    mesh = Tessella.Mesh3D.to_mesh3(Tessella.Mesh3D.delaunay3d(
+        points[1, :], points[2, :], points[3, :]))
     return mesh.coords, mesh.tets
 end
 

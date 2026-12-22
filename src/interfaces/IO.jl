@@ -156,10 +156,6 @@ mutable struct _Accum
                    Dict{Tuple{Int,Int},Tuple{Vector{Int32},Vector{Int32}}}())
 end
 
-@inline function _nodeidx!(acc::_Accum, tag::UInt64)
-    get(acc.tag2idx, tag, 0)
-end
-
 """
     read_msh(path; tessella_extensions=false,
              max_nodes=typemax(Int32), max_elements=typemax(Int32),
@@ -2848,13 +2844,6 @@ function _geo_context_list(context::_GeoNumericContext,name::String,
         throw(ArgumentError("$caller: unknown numeric list variable $name"))
     _geo_yyerror!(context,"Unknown variable '$name'")
     return Float64[]
-end
-
-function _geo_context_index(value::Float64,length::Int,caller::AbstractString)
-    index=_geo_int_value(value,"$caller index")
-    0<=index<length || throw(ArgumentError(
-        "$caller: zero-based index $index is outside a list of length $length"))
-    return index+1
 end
 
 function _geo_context_list_value(context::_GeoNumericContext,name::String,
@@ -5655,23 +5644,6 @@ function _geo_member_string(context::_GeoNumericContext,ns::String,
     0<=index<length(vals) && return vals[index+1]
     type_treat==0 &&
         _geo_expr_diag!(context,"Index $index out of range",caller)
-    return default
-end
-
-# `treat_Struct_FullName_String` — bare `name` in string position reads only
-# the string-symbol table (a struct tag is not a string).
-function _geo_fullname_string(context::_GeoNumericContext,name::String,
-                              caller::AbstractString;
-                              default::String="",type_treat::Int=0)
-    if haskey(context.strings,name)
-        values=context.strings[name]
-        length(values)==1 && return values[1]
-        type_treat==0 && _geo_expr_diag!(context,
-            "Expected single valued string variable '$name'",caller)
-        return default
-    end
-    type_treat==0 &&
-        _geo_expr_diag!(context,"Unknown string variable '$name'",caller)
     return default
 end
 
@@ -9548,17 +9520,6 @@ function _geo_invalidate_context!(context::_GeoNumericContext,reason::AbstractSt
     empty!(context.list_variables)
     context.stored_list_items=0
     return nothing
-end
-
-function _geo_strip_control_terminators(source::AbstractString)
-    body=String(strip(source))
-    closed=0
-    while true
-        m=match(r"^(?:EndIf|EndFor|Return)\b\s*(.*)$",body)
-        m===nothing && return body,closed
-        closed+=1
-        body=String(strip(m.captures[1]))
-    end
 end
 
 @inline function _geo_relevant_code(code::AbstractString)

@@ -854,19 +854,6 @@ end
 # ════════════════════════════════════════════════════════════════════════════════
 const _RAT = Rational{BigInt}
 
-# exact determinant by recursive Laplace expansion (n ≤ 5 here; O(n!) but exact).
-function _rat_det(M::AbstractMatrix{_RAT})::_RAT
-    n = size(M, 1)
-    n == 1 && return M[1, 1]
-    n == 2 && return M[1, 1]*M[2, 2] - M[1, 2]*M[2, 1]
-    acc = zero(_RAT); sgn = one(_RAT)
-    @inbounds for j in 1:n
-        keep = [c for c in 1:n if c != j]
-        acc += sgn * M[1, j] * _rat_det(@view M[2:n, keep]); sgn = -sgn
-    end
-    return acc
-end
-
 # Fraction-free (Bareiss) exact integer determinant — O(n³) with exact integer
 # division (each cross-multiply is exactly divisible by the previous pivot), no gcd,
 # no fraction growth. Much faster than rational Laplace for the kernel's n≤5 matrices.

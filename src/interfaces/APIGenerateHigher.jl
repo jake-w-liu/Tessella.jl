@@ -2651,7 +2651,7 @@ function _higher_surface_phase!(assembly,m,options,entities,discarded,done;
             max_metric_edge=metric_surface.max_metric_edge,max_nodes=metric_surface.max_nodes,
             max_triangles=metric_surface.max_triangles,_mesh_input=input,_mesh1d_options=options,
             _mesh_node_high_water=assembly.node_max,_mesh_element_high_water=assembly.cell_max,
-            _return_surface_production=true,_boundary_regrade=false))] : work!==nothing &&
+            _return_surface_production=true))] : work!==nothing &&
             parallel_results[ui]!==nothing ?
             Base.inferencebarrier(_parallel_surface_products)(m,work,parallel_results[ui],
                 parallel_dirty,assembly;input,scope,options,size_field,
@@ -2659,7 +2659,7 @@ function _higher_surface_phase!(assembly,m,options,entities,discarded,done;
             length(tags)==1 ? [(tags[1],Base.inferencebarrier(mesh_model_surface)(m,tags[1];
             size_field=size_field,_extrude_scope=scope,_mesh_input=input,_mesh1d_options=options,
             _mesh_node_high_water=assembly.node_max,_return_surface_production=true,
-            _mesh_element_high_water=assembly.cell_max,_boundary_regrade=false,
+            _mesh_element_high_water=assembly.cell_max,
             _geometry_points=_higher_lazy_geometry_source_points(assembly,geometry_birth)))] :
             Base.inferencebarrier(_compound_surface_meshes)(m,tags,assembly.caller;size_field=size_field,
                 _mesh1d_options=options)
@@ -4268,7 +4268,6 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
                 _periodic_surface_pairs=periodic_surface_pairs,
                 _optimize_pyramids=optimize_pyramids,
                 _mesh_node_high_water=assembly.node_max,_mesh_element_high_water=assembly.cell_max,
-                _boundary_regrade=false,
                 _geometry_points=_higher_lazy_geometry_source_points(assembly,geometry_birth))) :
                 hybrid_batch.products[tag]
             production isa Union{Model._ModelVolumeGeometryProduction,Model._ModelNativeHybridVolumeProduction} &&
@@ -4400,8 +4399,7 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
     for tag in sort!(collect(laterals))
         plan=get(lateral_plans,tag,nothing)
         mesh=plan===nothing ? mesh_model_surface(m,tag;size_field,_extrude_scope=scope,
-            _extrude_edges=extruded===nothing ? nothing : extruded.edges,_mesh1d_options=options,
-            _boundary_regrade=false) :
+            _extrude_edges=extruded===nothing ? nothing : extruded.edges,_mesh1d_options=options) :
             plan.production.mesh
         swept=plan===nothing ? _higher_nonew_identity_classification(
             assembly,m,mesh,input,scope,2,tag,assembly.caller) : nothing
@@ -4686,14 +4684,6 @@ function _higher_surface_geometry_input(authority,owner,caller)
     return (mesh=geometry,node_tags=copy(data.external_node_tags[rows]),
         node_entities=copy(data.node_entities[rows]),
         element_tags=[copy(tags) for tags in product.element_tags])
-end
-
-function _higher_primal_surface_geometry(mesh)
-    any(block->!isempty(block.nodes),mesh.blocks) || return nothing
-    all(block->block isa ElementBlock && block.msh==2,mesh.blocks) || return nothing
-    triangles=hcat((block.nodes for block in mesh.blocks)...)
-    tags=Int32[tag for block in mesh.blocks for tag in block.tags]
-    return Mesh(mesh.coords;tris=triangles,tri_tag=tags)
 end
 
 function _higher_referenced_rows(assembly)

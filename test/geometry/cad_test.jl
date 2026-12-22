@@ -14,7 +14,7 @@ using Tessella.CAD
 using Tessella.MeshTypes
 using Tessella.HighOrder
 using Tessella.Geometry
-using Tessella.Mesh3D: recover_boundary, tetrahedralize_conforming_exact
+using Tessella.Mesh3D: tetrahedralize, tetrahedralize_conforming
 
 @testset "CAD (native analytical geometry, Stage 5)" begin
 
@@ -175,7 +175,7 @@ using Tessella.Mesh3D: recover_boundary, tetrahedralize_conforming_exact
         C = Matrix{Float64}(undef,3,12)
         for (i,v) in enumerate(V); p = collect(v) .* (R/sqrt(sum(collect(v).^2))); C[:,i] = p; end
         Tm = Matrix{Int32}(undef,3,20); for (i,f) in enumerate(F); Tm[:,i] = Int32[f...]; end
-        m  = recover_boundary(Mesh(C; tris=Tm))
+        m  = tetrahedralize(Mesh(C; tris=Tm))
         p2 = p2_tetmesh(m)
         sph = SphereS((0.,0.,0.), R)
         nc = curve_to_surface!(p2, (x,y,z)->project_to(sph,(x,y,z)), (x,y,z)->on_surface(sph,(x,y,z); tol=1e-9))
@@ -198,7 +198,7 @@ using Tessella.Mesh3D: recover_boundary, tetrahedralize_conforming_exact
         airs  = box_surface(0.,0.22, 0.,0.14, 0.,0.30)
         shell = box_shell_surface(-5e-4,0.2205, -5e-4,0.1405, -5e-4,0.3005, 0.,0.22, 0.,0.14, 0.,0.30)
         pins  = cylinder_surface((pin[1],pin[2],pin[3]), (pin[4],pin[5],pin[6]), pin[7], pinl; nθ=8, nz=2)
-        m  = tetrahedralize_conforming_exact([pins, airs, shell])
+        m  = tetrahedralize_conforming([pins, airs, shell])
         @test validate(m).ok
         p2 = p2_tetmesh(m)
         pincyl = CylinderS((pin[1],pin[2],pin[3]), (pin[4],pin[5],pin[6]), pin[7])

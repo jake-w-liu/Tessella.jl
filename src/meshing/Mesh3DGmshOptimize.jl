@@ -372,13 +372,6 @@ function _gopt_connect_small!(state,indices,scratch::_GoptSwapScratch)
     return nothing
 end
 
-function _gopt_edge_cavity(state,start,edge)
-    scratch=_GoptSwapScratch()
-    found=_gopt_edge_cavity!(scratch,state,start,edge)
-    found===nothing && return nothing
-    return found[1],found[2],scratch.cavity,scratch.outside,scratch.ring
-end
-
 # The cells around the edge `edge` of cell `start`, the ring of vertices
 # opposite it and the cells next to that cavity, into `scratch`; returns the
 # edge's two vertices, or `nothing` when the ring does not close.
@@ -648,13 +641,6 @@ function _gopt_swap_edge!(state,new_cells,start,edge,scratch::_GoptSwapScratch=_
     end
     _gopt_connect_small!(state,outside,scratch)
     return true
-end
-
-# Use a stack of continuation frames to retain native depth-first visitation
-# order without imposing the native recursion's process-stack limit.
-function _gopt_vertex_cavity(state,start,vertex)
-    cavity=Int32[];frames=Tuple{Int32,Int}[]
-    return _gopt_vertex_cavity!(cavity,frames,state,start,vertex)
 end
 
 # The same walk into reused vectors. The cells around one vertex are a few

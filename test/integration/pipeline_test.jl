@@ -232,7 +232,6 @@ Base.getindex(::_UnreadPipelinePoints, index::Int) =
         @test_throws ArgumentError mesh_volume(surface; check=1)
         @test_throws ArgumentError mesh_volume(surface; smooth_iters=true)
         @test_throws ArgumentError mesh_volume(surface; smooth_iters=-1)
-        @test_throws ArgumentError mesh_volume(surface; rng_seed=true)
     end
 
     @testset "optimize=true is quality-monotone and preserves volume + validity" begin
@@ -316,7 +315,7 @@ Base.getindex(::_UnreadPipelinePoints, index::Int) =
         #     cylindrical bore (mesh_boolean difference), filled conformingly and written.
         bored = mesh_boolean(box_surface(0,4,0,4,0,4),
                              cylinder_surface((2.,2.,-1.),(0.,0.,1.),1.0,6.0; nθ=12), :difference)
-        vol = recover_boundary(bored)
+        vol = tetrahedralize(bored)
         @test validate(vol).ok
         removed = 0.5*12*1.0^2*sin(2pi/12)*4.0                       # inscribed 12-gon × height 4
         @test mvpvol(vol) ≈ 64.0 - removed rtol=1e-6                 # exact faceted-bore volume, conformed

@@ -474,15 +474,6 @@ function recoverboundary!(a,facets)
             facet_order=face_order,seed=a.seed)
 end
 
-function real_cells(a)
-    result=NTuple{4,Int32}[]
-    slots=Int32[]
-    for (index,cell) in enumerate(a.cells)
-        cell.alive && all(node->0<node<=a.nreal,cell.vertices) || continue
-        push!(result,cell.vertices);push!(slots,Int32(index))
-    end
-    return result,slots
-end
 function consistency(a)
     for (index,cell) in enumerate(a.cells)
         cell.alive || continue
@@ -497,87 +488,6 @@ function consistency(a)
     return true
 end
 
-"""
-    recover_convex(kernel, facets; seed=1)
-
-Recover a closed convex PLC from explicit primary-node row facets. This bounded
-arena admits existing boundary segments, strict interior three-cell flips and
-two-to-three reductions through one reflex-link level. It retains physical pool
-slot order and returns native negative-orient3/positive-MTet corner tuples.
-
-Hull/dummy flips, missing segments, coplanar intersections, deeper link levels,
-rollback, Steiner insertion, nonconvex carving and later Lawson/optimization
-stages require separate native paths. They are explicit Unsupported outcomes.
-The input kernel is read-only; all working points, pool rows and marks are owned
-by the returned arena. Coordinate predicates do not define node identity.
-"""
-function recover_convex(kernel,facets;seed=1)
-    faces=NTuple{3,Int32}[Tuple(Int32.(face)) for face in facets]
-    isempty(faces) && throw(Unsupported("a closed PLC facet list is required"))
-    # The scan below tests every point against every facet plane, and on a
-    # surface that is not convex it runs until it reaches a facet with points
-    # on both sides. Such a surface has a reflex edge, which the two facets
-    # on it show at once: look at each facet's three neighbours first.
-    if all(face->length(unique(face))==3 && all(node->0<node<=kernel.count,face),faces)
-        across=Dict{Tuple{Int32,Int32},Int32}()
-        for face in faces,index in 1:3
-            # Keyed by the directed edge; a consistently oriented neighbour
-            # traverses it the other way.
-            across[(face[index],face[mod(index,3)+1])]=face[mod(index+1,3)+1]
-        end
-        for face in faces
-            positive=false;negative=false
-            for index in 1:3
-                opposite=get(across,(face[mod(index,3)+1],face[index]),Int32(0))
-                opposite==0 && continue
-                sign=orient3(kernel.points[face[1]],kernel.points[face[2]],
-                    kernel.points[face[3]],kernel.points[opposite])
-                positive|=sign>0;negative|=sign<0
-            end
-            positive && negative && throw(Unsupported("nonconvex/outside PLC points require native carving"))
-        end
-    end
-    edge_counts=Dict{Tuple{Int32,Int32},Int}()
-    wanted=Set{NTuple{3,Int32}}()
-    for face in faces
-        length(unique(face))==3 && all(node->0<node<=kernel.count,face) ||
-            throw(Unsupported("PLC facets require three distinct current primary rows"))
-        key=facekey(face)
-        key in wanted && throw(Unsupported("duplicate PLC facets require an explicit native subface binding"))
-        push!(wanted,key)
-        for index in 1:3
-            edge=edgekey(face[index],face[mod(index,3)+1])
-            edge_counts[edge]=get(edge_counts,edge,0)+1
-        end
-        positive=false;negative=false
-        for node in 1:kernel.count
-            sign=orient3(kernel.points[face[1]],kernel.points[face[2]],
-                kernel.points[face[3]],kernel.points[node])
-            positive|=sign>0;negative|=sign<0
-            positive && negative && throw(Unsupported("nonconvex/outside PLC points require native carving"))
-        end
-        (positive || negative) || throw(Unsupported("a flat PLC requires the native degenerate-domain path"))
-    end
-    all(==(2),values(edge_counts)) || throw(Unsupported("PLC facet edges must form a closed two-face manifold"))
-    arena=Arena(kernel;seed)
-    protocol=recoverboundary!(arena,faces)
-    consistency(arena) || throw(Unsupported("recovered physical arena has inconsistent face bonds"))
-    cells,slots=real_cells(arena)
-    incidence=Dict{NTuple{3,Int32},Int}()
-    for cell in cells
-        orient3((arena.points[node] for node in cell)...)<0 ||
-            throw(Unsupported("recovered interior cells require native positive orientation"))
-        for omitted in 1:4
-            face=Tuple(cell[index] for index in 1:4 if index!=omitted)
-            key=facekey(face)
-            incidence[key]=get(incidence,key,0)+1
-        end
-    end
-    all(count->count<=2,values(incidence)) || throw(Unsupported("recovered cells are not a manifold"))
-    observed=Set(key for (key,count) in incidence if count==1)
-    observed==wanted || throw(Unsupported("real-cell boundary differs from the explicit PLC facet rows"))
-    return (cells=cells,pool_slots=slots,arena=arena,protocol=protocol)
-end
 include("ModelNativeTetgenQuality.jl")
 include("ModelNativeTetgenBR.jl")
 end

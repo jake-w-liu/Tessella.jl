@@ -44,19 +44,18 @@ using ..SizeField: _DistanceCurve, AbstractField, AbstractSizeField, AbstractAni
                    _metric_displacement
 import ..SizeField: metric_at, field_value
 using ..Geometry: box_surface, cylinder_surface, sphere_surface, cone_surface
-using ..Mesh3D: tetrahedralize, mesh_boolean, recover_segment3, recover_triangle3,
+using ..Mesh3D: tetrahedralize, mesh_boolean, _recover_constrained_exact,
                 refine_to_size, _refine_gmsh_delaunay3, _refine_frontal3, _gmsh_optimize_tetrahedra,
                 _netgen_optimize_tetrahedra, _netgen_optimize_region, _refine_metric3,
                 _gopt_gamma, _gopt_area, _gmsh3_native_center
-using ..Mesh3D: mesh_covers_segment3, mesh_covers_triangle3,
+using ..Mesh3D:
                 _tet_edge_set, _volume_edge_set, _volume_cell_boundary_faces,
                 _mesh_covering_faces3, _certify_surface_fill, _fill_boundary_is_surface,
                 _sorted_tet_faces, _tet_face_count, _single_tet_faces,
-                _protected_cells!, _sorted_face3, _graft_sheet_face3,
-                _recover_sheet_edge3,
-                _on_segment3, _pt3, _segment_chain3,
-                delaunay3d, to_mesh3, _classify_by_centroid, _rb_drop_flats,
-                _finish_interior, _recover_boundary_exact, recover_boundary,
+                _sorted_face3,
+                _node_at3, _on_segment3, _pt3, _segment_chain3, _rounding_tolerance,
+                delaunay3d, to_mesh3, _classify_by_centroid,
+                _recover_boundary_exact,
                 _plc_self_intersection3
 using ..BoundaryRecovery: recover_boundary_flips
 using ..Periodic: periodic_identify_affine
@@ -3335,8 +3334,7 @@ function _add_surface_point!(xs,ys,mesh_sizes,index,canonical,m::GeoModel,
     haskey(index, pid) && return index[pid]
     haskey(m.points,pid) || throw(ArgumentError("$caller: unknown Point[$pid]"))
     p=m.points[pid]
-    scale=max(1.0,hypot(p...))
-    abs(_plane_offset(plane,p))<=1e-12*scale || throw(ArgumentError(
+    _on_plane(plane,p) || throw(ArgumentError(
         "$caller: Point[$pid] is not coplanar with the surface " *
         "(off-plane distance $(_plane_offset(plane,p)))"))
     ax=plane.axes
@@ -3478,7 +3476,7 @@ function _periodic_curve_point(m::GeoModel,curve::Int,parameter::Float64,
                 # temporary per node (a slave sweep was quadratic in bytes).
                 _,index=findmin(value->abs(value-parameter),slave_params)
                 if abs(slave_params[index]-parameter)<=
-                        1e-9*max(1.0,abs(t1-t0))
+                        1e-9*abs(t1-t0)
                     u=constraint.reversed ? master_params[end+1-index] :
                                             master_params[index]
                 end
@@ -3534,7 +3532,7 @@ function _periodic_forced_curve_point(m::GeoModel,curve::Int,
             point=get(curve_positions,parameter,nothing)
             point===nothing || return point
             t0,t1=_model_curve_param_bounds(m,curve,caller)
-            tolerance=1e-9*max(1.0,abs(t1-t0))
+            tolerance=1e-9*abs(t1-t0)
             best=nothing;distance=Inf
             for (stored,point) in curve_positions
                 delta=abs(stored-parameter)
@@ -3616,8 +3614,7 @@ function _surface_pslg(m::GeoModel,t::Int,forced,caller::AbstractString;
                 else
                     point=_periodic_forced_curve_point(
                         m,curve,parameter,_periodic_positions,caller)
-                    scale=max(1.0,hypot(point...))
-                    abs(_plane_offset(plane,point))<=1e-12*scale ||
+                    _on_plane(plane,point) ||
                         throw(ArgumentError(
                             "$caller: Curve[$curve] subdivision is not " *
                             "coplanar with Surface[$t]"))
@@ -3682,8 +3679,7 @@ function _surface_pslg(m::GeoModel,t::Int,forced,caller::AbstractString;
                 else
                     point=_periodic_forced_curve_point(
                         m,etag,parameter,_periodic_positions,caller)
-                    scale=max(1.0,hypot(point...))
-                    abs(_plane_offset(plane,point))<=1e-12*scale ||
+                    _on_plane(plane,point) ||
                         throw(ArgumentError(
                             "$caller: embedded Curve[$etag] subdivision is " *
                             "not coplanar with Surface[$t]"))
@@ -3839,6 +3835,31 @@ function _surface_boundary_topology(mesh::MixedMesh,caller::AbstractString)
     return _surface_boundary_from_counts(edge_counts,nnodes(mesh),caller)
 end
 
+# The mesh nodes of a curve in order: `entries` are (parameter, node) of the nodes at
+# the curve, sorted by parameter. A node of another entity can be at the curve too, so
+# the result is the longest ascending path of mesh edges from the first to the last
+# entry, or for a closed curve from the first entry back to it. `nothing` without one.
+function _curve_edge_path(entries,edges,closed::Bool)
+    n=length(entries)
+    linked(i,j)=minmax(Int32(entries[i][2]),Int32(entries[j][2])) in edges
+    all(i->linked(i,i+1),1:n-1) && (!closed || linked(n,1)) && return entries
+    at=Dict{Int32,Int}(Int32(entry[2])=>i for (i,entry) in enumerate(entries))
+    before=[Int[] for _ in 1:n]
+    for (u,v) in edges
+        i=get(at,u,0);j=get(at,v,0)
+        i==0 || j==0 || push!(before[max(i,j)],min(i,j))
+    end
+    count=zeros(Int,n);count[1]=1;from=zeros(Int,n)
+    for i in 2:n,j in before[i]
+        count[j]>0 && count[j]+1>count[i] && ((count[i],from[i])=(count[j]+1,j))
+    end
+    last=closed ? argmax(i->i>2 && linked(i,1) ? count[i] : 0,1:n) : n
+    count[last]>1 && (!closed || linked(last,1)) || return nothing
+    path=similar(entries,0)
+    while last!=0;push!(path,entries[last]);last=from[last];end
+    return reverse!(path)
+end
+
 function _curve_parameter_nodes(m::GeoModel,mesh,curve::Int,eligible_nodes,
                                 eligible_edges,atol::Float64,
                                 caller::AbstractString)
@@ -3875,7 +3896,7 @@ function _curve_parameter_nodes(m::GeoModel,mesh,curve::Int,eligible_nodes,
     # node is admitted only as one of the curve's own stored samples, bitwise,
     # with that sample's native parameter — the identity the curved
     # classifier uses — so no neighboring vertex of a translated patch joins.
-    magnitude=max(1.0,hypot(p[1],p[2],p[3]),hypot(q[1],q[2],q[3]))
+    magnitude=max(hypot(p...),hypot(q...))
     sample_bound=(max(geometric_tolerance,128eps(Float64)*magnitude)*length1)^2
     stored=get(m.curve_params,curve,nothing)
     samples=nothing
@@ -3927,16 +3948,9 @@ function _curve_parameter_nodes(m::GeoModel,mesh,curve::Int,eligible_nodes,
     first(entries)[1]-t0<=admittance_tolerance &&
         t1-last(entries)[1]<=admittance_tolerance || throw(ErrorException(
             "$caller: Curve[$curve] mesh chain does not reach both endpoints"))
-    for index in 1:(length(entries)-1)
-        first_node=Int32(entries[index][2])
-        second_node=Int32(entries[index+1][2])
-        first_node!=second_node || throw(ErrorException(
-            "$caller: Curve[$curve] repeats a mesh node"))
-        key=first_node<second_node ? (first_node,second_node) :
-                                     (second_node,first_node)
-        key in eligible_edges || throw(ErrorException(
-            "$caller: Curve[$curve] nodes do not form a mesh-edge chain"))
-    end
+    entries=_curve_edge_path(entries,eligible_edges,false)
+    entries===nothing && throw(ErrorException(
+        "$caller: Curve[$curve] nodes do not form a mesh-edge chain"))
     return entries,parameter_tolerance
 end
 
@@ -4069,24 +4083,9 @@ function _curve_parameter_nodes_curved(m::GeoModel,mesh,curve::Int,
             t1-last(entries)[1]<=admittance_tolerance || throw(ErrorException(
                 "$caller: Curve[$curve] mesh chain does not reach both endpoints"))
     end
-    for index in 1:(length(entries)-1)
-        first_node=Int32(entries[index][2])
-        second_node=Int32(entries[index+1][2])
-        first_node!=second_node || throw(ErrorException(
-            "$caller: Curve[$curve] repeats a mesh node"))
-        key=first_node<second_node ? (first_node,second_node) :
-                                     (second_node,first_node)
-        key in eligible_edges || throw(ErrorException(
-            "$caller: Curve[$curve] nodes do not form a mesh-edge chain"))
-    end
-    if a==b
-        first_node=Int32(entries[end][2])
-        second_node=Int32(entries[1][2])
-        key=first_node<second_node ? (first_node,second_node) :
-                                     (second_node,first_node)
-        key in eligible_edges || throw(ErrorException(
-            "$caller: Curve[$curve] nodes do not form a mesh-edge chain"))
-    end
+    entries=_curve_edge_path(entries,eligible_edges,a==b)
+    entries===nothing && throw(ErrorException(
+        "$caller: Curve[$curve] nodes do not form a mesh-edge chain"))
     return entries,parameter_tolerance
 end
 
@@ -4109,7 +4108,7 @@ end
 
 # Parameters closer than this cannot produce distinct boundary nodes: a
 # periodic slave's forced parameter resolves to the paired MASTER entry in
-# `_periodic_curve_point` whenever it lands within `1e-9*max(1,|t1-t0|)` of a
+# `_periodic_curve_point` whenever it lands within `1e-9*|t1-t0|` of a
 # stored `curve_params` entry (native frame), so two candidates inside that
 # resolution evaluate to bitwise-identical coordinates and the segment
 # between them collapses to zero length. Propagated/extracted candidates are
@@ -4119,7 +4118,7 @@ function _periodic_parameter_merge_tolerance(m::GeoModel,curve::Int,
                                              caller::AbstractString)
     t0,t1=_model_curve_param_bounds(m,curve,caller)
     span=abs(t1-t0)
-    return max(tolerance,1e-9*max(1.0,span))
+    return max(tolerance,1e-9*span)
 end
 
 function _surface_periodic_constraints(m::GeoModel,t::Int,
@@ -4166,32 +4165,6 @@ function _surface_periodic_constraints(m::GeoModel,t::Int,
         slave_present && push!(constraints,constraint)
     end
     return constraints
-end
-
-# A point entity that is not one of the curve's endpoints is a separate
-# vertex — its node may still sit exactly on the curve (a spline's
-# interpolation points project at ~0 residual) and be admitted as a bogus
-# chain link that cannot form a mesh edge. Recovery therefore runs the
-# unrestricted classification first — an embedded point wired into the
-# curve's edge chain is a legitimate member — and only retries with foreign
-# point entities masked out when that classification fails.
-function _periodic_curve_eligible_nodes(m::GeoModel,mesh,curve::Int)
-    a,b=m.curves[curve]
-    start,stop=m.points[a],m.points[b]
-    eligible=trues(nnodes(mesh))
-    masked=false
-    for (_,point) in m.points
-        point==start && continue
-        point==stop && continue
-        masked=true
-        for node in 1:nnodes(mesh)
-            mesh.coords[1,node]==point[1] &&
-                mesh.coords[2,node]==point[2] &&
-                mesh.coords[3,node]==point[3] &&
-                (eligible[node]=false)
-        end
-    end
-    return eligible,masked
 end
 
 # Every coordinate a curve owns outright — its model endpoints plus the
@@ -4249,23 +4222,9 @@ function _periodic_curve_parameter_nodes(m::GeoModel,mesh,curve::Int,
                                          owned::Union{Nothing,
                                              Dict{NTuple{3,Float64},Set{Int}}}=
                                              nothing)
-    first_pass=owned===nothing ? trues(nnodes(mesh)) :
-        _curve_chain_eligible(mesh,trues(nnodes(mesh)),owned,curve)
-    try
-        return _curve_parameter_nodes(
-            m,mesh,curve,first_pass,mesh_edges,atol,caller)
-    catch err
-        err isa InterruptException && rethrow()
-        # Only the audit's own argument/error failures justify a masked
-        # retry — an unrelated internal error must surface unchanged.
-        (err isa ArgumentError || err isa ErrorException) || rethrow()
-        eligible,masked=_periodic_curve_eligible_nodes(m,mesh,curve)
-        masked || rethrow()
-        owned===nothing ||
-            (eligible=_curve_chain_eligible(mesh,eligible,owned,curve))
-        return _curve_parameter_nodes(
-            m,mesh,curve,eligible,mesh_edges,atol,caller)
-    end
+    eligible=trues(nnodes(mesh))
+    owned===nothing || (eligible=_curve_chain_eligible(mesh,eligible,owned,curve))
+    return _curve_parameter_nodes(m,mesh,curve,eligible,mesh_edges,atol,caller)
 end
 
 # `positions` accumulates the emitted-coordinate source for every synced
@@ -4471,17 +4430,18 @@ end
 # converges a ~`1e-8·lc` coordinate residual of `affine(master)`, which maps
 # back through a chord-`c`, span-`Δu` curve as a `1e-8·lc·Δu/c` parameter
 # drift — the window `_model_periodic_curve_nodes` adds to its positional
-# pairing on each side of a relation. A degenerate (zero-chord) curve keeps
-# the raw residual as a floor.
+# pairing on each side of a relation. For a closed curve `c` is its largest
+# distance from the start at a quarter, half and three quarters of its range.
 function _periodic_pair_parameter_window(m::GeoModel,curve::Int,
                                          bounds::NTuple{2,Float64})
     endpoints=get(m.curves,curve,nothing)
     endpoints===nothing && return 0.0
-    chord=_model_point_distance(m.points[endpoints[1]],
-                                m.points[endpoints[2]])
+    start=m.points[endpoints[1]]
+    chord=_model_point_distance(start,m.points[endpoints[2]])
     span=abs(bounds[2]-bounds[1])
-    return chord>0 ? 1e-8*_model_lc(m)*max(1.0,span)/chord :
-        1e-8*_model_lc(m)*max(1.0,span)
+    chord>0 || (chord=maximum(s->_model_point_distance(start,_model_curve_point(
+        m,curve,bounds[1]+s*span,"model_periodic_nodes")),(0.25,0.5,0.75)))
+    return 1e-8*_model_lc(m)*span/chord
 end
 
 # The coordinate-space counterpart: native periodic copies reparametrize on
@@ -4849,85 +4809,14 @@ function _model_projection_embedded_curve_nodes(
     m::GeoModel,mesh,curve::Int,mesh_edges,
     atol::Float64,caller::AbstractString;
     owned::Union{Nothing,Dict{NTuple{3,Float64},Set{Int}}}=nothing)
-    # Non-`Line` embedded curves classify through the same stored-parameter
-    # chain audit boundary curves use — emitting paths evaluate the shared
-    # native discretization, so the lookup recovers each node exactly.
-    if _curve_type(m,curve)!==:line
-        entries,_=_periodic_curve_parameter_nodes(
-            m,mesh,curve,mesh_edges,atol,caller;owned=owned)
-        return entries
-    end
-    eligible=owned===nothing ? trues(nnodes(mesh)) :
-        _curve_chain_eligible(mesh,trues(nnodes(mesh)),owned,curve)
-    return _embedded_line_curve_nodes(
-        m,mesh,curve,mesh_edges,atol,caller;eligible_nodes=eligible)
-end
-
-function _embedded_line_curve_nodes(
-    m::GeoModel,mesh,curve::Int,mesh_edges,
-    atol::Float64,caller::AbstractString;
-    eligible_nodes=trues(nnodes(mesh)))
-    start_point,stop_point=m.curves[curve]
-    first_coordinate=m.points[start_point]
-    last_coordinate=m.points[stop_point]
-    vx=last_coordinate[1]-first_coordinate[1]
-    vy=last_coordinate[2]-first_coordinate[2]
-    vz=last_coordinate[3]-first_coordinate[3]
-    length2=muladd(vx,vx,muladd(vy,vy,vz*vz))
-    (isfinite(length2) && length2>0) || throw(ArgumentError(
-        "$caller: embedded Curve[$curve] has an unusable planar length"))
-    length1=sqrt(length2)
-    scale=max(1.0,hypot(first_coordinate...),hypot(last_coordinate...))
-    geometric_tolerance=max(atol,128eps(Float64)*scale)
-    cross_bound=(geometric_tolerance*length1)^2
-    fraction_tolerance=max(128eps(Float64),geometric_tolerance/length1)
-    # Same native-frame contract as `_curve_parameter_nodes`: an OCC `gp_Lin`
-    # keeps its own `t0..t1`, so the chord fraction scales onto the bounds.
-    t0,t1=_model_curve_param_bounds(m,curve,caller)
-    span=t1-t0
-    (isfinite(span) && span>0) || throw(ArgumentError(
-        "$caller: embedded Curve[$curve] has an unusable parameter range"))
-    parameter_tolerance=fraction_tolerance*span
-    entries=Tuple{Float64,Int}[]
-    @inbounds for node in 1:nnodes(mesh)
-        eligible_nodes[node] || continue
-        wx=mesh.coords[1,node]-first_coordinate[1]
-        wy=mesh.coords[2,node]-first_coordinate[2]
-        wz=mesh.coords[3,node]-first_coordinate[3]
-        cx=vy*wz-vz*wy;cy=vz*wx-vx*wz;cz=vx*wy-vy*wx
-        muladd(cx,cx,muladd(cy,cy,cz*cz))<=cross_bound || continue
-        fraction=muladd(wx,vx,muladd(wy,vy,wz*vz))/length2
-        -fraction_tolerance<=fraction<=1+fraction_tolerance || continue
-        fraction=clamp(fraction,0.0,1.0)
-        parameter=fraction==0.0 ? t0 : fraction==1.0 ? t1 :
-                  t0+fraction*span
-        push!(entries,(parameter,node))
-    end
-    sort!(entries;by=entry->(entry[1],entry[2]))
-    length(entries)>=2 || throw(ArgumentError(
-        "$caller: embedded Curve[$curve] is not represented by two mesh nodes"))
-    first(entries)[1]-t0<=parameter_tolerance &&
-        t1-last(entries)[1]<=parameter_tolerance || throw(ArgumentError(
-        "$caller: embedded Curve[$curve] mesh chain does not reach both endpoints"))
-    for index in 1:(length(entries)-1)
-        first_parameter,first_raw=entries[index]
-        second_parameter,second_raw=entries[index+1]
-        second_parameter-first_parameter>parameter_tolerance || throw(ArgumentError(
-            "$caller: embedded Curve[$curve] maps multiple mesh nodes to one parameter"))
-        first_node=Int32(first_raw);second_node=Int32(second_raw)
-        edge=first_node<second_node ? (first_node,second_node) :
-                                      (second_node,first_node)
-        edge in mesh_edges || throw(ArgumentError(
-            "$caller: embedded Curve[$curve] nodes do not form a mesh-edge chain"))
-    end
-    return entries
+    return first(_periodic_curve_parameter_nodes(
+        m,mesh,curve,mesh_edges,atol,caller;owned=owned))
 end
 
 function _model_projection_embedded_point_node(
-    m::GeoModel,mesh,point::Int,atol::Float64,caller::AbstractString)
+    m::GeoModel,mesh,point::Int,caller::AbstractString;atol::Float64=0.0)
     coordinate=m.points[point]
-    scale=max(1.0,hypot(coordinate...))
-    tolerance=max(atol,128eps(Float64)*scale)
+    tolerance=max(atol,_rounding_tolerance(mesh))
     matches=Int[]
     exact_matches=Int[]
     @inbounds for node in 1:nnodes(mesh)
@@ -5115,7 +5004,7 @@ function _model_periodic_point_node(m::GeoModel,mesh,point::Int,
         end
     end
     return Int32(_model_projection_embedded_point_node(
-        m,mesh,point,atol,caller))
+        m,mesh,point,caller;atol))
 end
 
 # The structural audit of a mesh handed to `model_to_mixed`. Flat tetrahedra
@@ -5207,8 +5096,7 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
     plane=_model_surface_plane_admission(m,surface,caller)
     constraints=_surface_periodic_constraints(
         m,surface,caller;external_curves=external_curves,reject_one_sided=true)
-    geometric_tolerance=max(1e-12,
-        isempty(constraints) ? 0.0 : maximum(c.atol for c in constraints))
+    geometric_tolerance=maximum(c->c.atol,constraints;init=0.0)
     if plane===nothing
         # A genuinely warped declared ruled patch: `parFromPoint`
         # (`XYZtoUV`) round-trips each coordinate through the patch
@@ -5262,15 +5150,9 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
             coordinate=(mesh.coords[1,node],mesh.coords[2,node],
                         mesh.coords[3,node])
             offset=_plane_offset(plane,coordinate)
-            # The plane offset of a lifted node rounds with its coordinate
-            # magnitude, like the Point audits below (`1e-12*scale`): an
-            # oblique face near x = 1e5 places its own nodes ~5e-12 off.
-            tolerance=max(geometric_tolerance,
-                          1e-12*max(1.0,hypot(coordinate...)))
-            abs(offset)<=tolerance || throw(ArgumentError(
+            _on_plane(plane,coordinate;atol=geometric_tolerance) || throw(ArgumentError(
                 "$caller: input node $node is $offset off the " *
-                "Surface[$surface] plane, outside the tolerance " *
-                "$tolerance"))
+                "Surface[$surface] plane, outside the tolerance"))
         end
     end
     curve_tags=_model_projection_surface_curves(m,surface)
@@ -5331,15 +5213,13 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
             point in Iterators.flatten(
                 (m.curves[curve],get(m.curve_control_points,curve,Int[])))
             p=m.points[point]
-            scale=max(1.0,hypot(p...))
-            abs(_plane_offset(plane,p))<=1e-12*scale || throw(ArgumentError(
+            _on_plane(plane,p) || throw(ArgumentError(
                 "$caller: Point[$point] is not coplanar with " *
                 "Surface[$surface]"))
         end
         for point in embedded_points
             p=m.points[point]
-            scale=max(1.0,hypot(p...))
-            abs(_plane_offset(plane,p))<=1e-12*scale || throw(ArgumentError(
+            _on_plane(plane,p) || throw(ArgumentError(
                 "$caller: embedded Point[$point] is not coplanar with " *
                 "Surface[$surface]"))
         end
@@ -5457,7 +5337,7 @@ function model_to_mixed(m::GeoModel,mesh::Union{Mesh,MixedMesh},
     end
     for point in embedded_points
         node=_model_projection_embedded_point_node(
-            m,mesh,point,geometric_tolerance,caller)
+            m,mesh,point,caller;atol=geometric_tolerance)
         _model_projection_point!(
             point_nodes,node_points,point,node,caller)
     end
@@ -5870,9 +5750,8 @@ function model_to_mixed(m::GeoModel,parts::AbstractVector)
             surface_cells[tag]=(triangles,quadrangles);surface_nodes[tag]=nodes
         end
         merged_mesh=Mesh(merged_coords)
-        tolerance=max(1e-12,maximum(
-            (constraint.atol for constraint in Iterators.flatten(
-                (surface_constraints,curve_relations))),init=0.0))
+        tolerance=maximum(constraint->constraint.atol,Iterators.flatten(
+            (surface_constraints,curve_relations));init=0.0)
         point_nodes=Dict{Int,Int32}()
         curve_entries=Dict{Int,Vector{Tuple{Float64,Int}}}()
         # Classification runs on each part's own mesh — identical inputs to the
@@ -5947,14 +5826,12 @@ end
 # adjacent, so foreign nodes admitted by tolerance surface immediately.
 function _model_projection_tet_curve_nodes_curved(
         m::GeoModel,mesh,curve::Int,tet_edges,eligible,
-        atol::Float64,caller::AbstractString;
-        edges=tet_edges)
+        caller::AbstractString;edges=tet_edges)
     a,b=m.curves[curve];p=m.points[a];q=m.points[b]
     t0,t1=_model_curve_param_bounds(m,curve,caller)
     span=t1-t0
     (isfinite(span) && span>0) || throw(ArgumentError(
         "$caller: Curve[$curve] has an unusable parameter range"))
-    scale=max(1.0,hypot(p[1],p[2],p[3]),hypot(q[1],q[2],q[3]))
     points=NTuple{3,Float64}[]
     link_params=Float64[]
     params=get(m.curve_params,curve,nothing)
@@ -5966,7 +5843,6 @@ function _model_projection_tet_curve_nodes_curved(
         all(isfinite,point) || throw(ArgumentError(
             "$caller: Curve[$curve] evaluation is not " *
             "Float64-representable"))
-        scale=max(scale,abs(point[1]),abs(point[2]),abs(point[3]))
         push!(points,point);push!(link_params,u)
     end
     closed=a==b
@@ -5980,8 +5856,6 @@ function _model_projection_tet_curve_nodes_curved(
     # through a wraparound link back to the shared vertex.
     points[1]=p
     closed || (points[end]=q)
-    geometric_tolerance=max(atol,128eps(Float64)*scale)
-    link_tolerance=max(1e-9,geometric_tolerance)
     nlinks=closed ? length(points) : length(points)-1
     # Each stored link is realized as a straight-chord edge chain. The BFS
     # corridor path is the chain itself — vertices seeded off the corridor
@@ -5995,8 +5869,7 @@ function _model_projection_tet_curve_nodes_curved(
         L2=muladd(vx,vx,muladd(vy,vy,vz*vz))
         L2>0 || continue
         u_i=link_params[i];u_j=j==1 ? t1 : link_params[j]
-        chain=_segment_chain3(mesh,P,Q,edges;
-                              atol=link_tolerance,eligible=eligible)
+        chain=_segment_chain3(mesh,P,Q,edges;eligible=eligible)
         chain===nothing && throw(ErrorException(
             "$caller: Curve[$curve] nodes do not form a mesh-edge chain"))
         isempty(entries) && push!(entries,(u_i,Int(chain[1])))
@@ -6025,21 +5898,10 @@ function _model_projection_tet_curve_nodes(
     owned::Union{Nothing,Dict{NTuple{3,Float64},Set{Int}}}=nothing,
     edges=tet_edges)
     if _curve_type(m,curve)!==:line
-        first_pass=owned===nothing ? trues(nnodes(mesh)) :
+        eligible=owned===nothing ? trues(nnodes(mesh)) :
             _curve_chain_eligible(mesh,trues(nnodes(mesh)),owned,curve)
-        try
-            return _model_projection_tet_curve_nodes_curved(
-                m,mesh,curve,tet_edges,first_pass,1e-12,caller;edges=edges)
-        catch err
-            err isa InterruptException && rethrow()
-            (err isa ArgumentError || err isa ErrorException) || rethrow()
-            eligible,masked=_periodic_curve_eligible_nodes(m,mesh,curve)
-            masked || rethrow()
-            owned===nothing ||
-                (eligible=_curve_chain_eligible(mesh,eligible,owned,curve))
-            return _model_projection_tet_curve_nodes_curved(
-                m,mesh,curve,tet_edges,eligible,1e-12,caller;edges=edges)
-        end
+        return _model_projection_tet_curve_nodes_curved(
+            m,mesh,curve,tet_edges,eligible,caller;edges=edges)
     end
     start_point,stop_point=m.curves[curve]
     first_coordinate=m.points[start_point]
@@ -6051,15 +5913,12 @@ function _model_projection_tet_curve_nodes(
     (isfinite(length2) && length2>0) || throw(ArgumentError(
         "$caller: Curve[$curve] has an unusable length"))
     length1=sqrt(length2)
-    scale=max(1.0,hypot(first_coordinate...),hypot(last_coordinate...))
-    geometric_tolerance=max(1e-12,128eps(Float64)*scale)
     # The chord's realized tet-edge path is the chain — corridor vertices
     # that are not on it (near-duplicate Steiner nodes, foreign strays) are
     # simply skipped, matching upstream's per-element chord constraint.
     eligible=owned===nothing ? nothing :
         _curve_chain_eligible(mesh,trues(nnodes(mesh)),owned,curve)
     chain=_segment_chain3(mesh,first_coordinate,last_coordinate,edges;
-                          atol=max(geometric_tolerance,1e-9),
                           eligible=eligible)
     chain===nothing && throw(ArgumentError(
         "$caller: Curve[$curve] nodes do not form a tetrahedron-edge chain"))
@@ -6331,6 +6190,9 @@ end
 # Signed distance from `point` to `plane`, in absolute units. On an axis plane
 # this reduces to the single dropped-coordinate difference the historical z=0
 # checks measured.
+# Whether a point is on a plane but for the rounding of its coordinates.
+_on_plane(plane,point;atol=0.0)=abs(_plane_offset(plane,point))<=
+    max(atol,1e-12*max(hypot(point...),hypot(plane.anchor...)))
 @inline function _plane_offset(plane,point::NTuple{3,Float64})
     n=plane.normal;a=plane.anchor
     return (n[1]*(point[1]-a[1])+n[2]*(point[2]-a[2])+
@@ -6993,7 +6855,7 @@ const _CURVED_BOUNDARY_QUAD_HALVES=(
 function _model_curved_boundary_surface_faces!(
         claimed_faces,mesh_boundary_faces,
         m::GeoModel,mesh,surface::Int,caller::AbstractString)
-    generated=mesh_model_surface(m,surface;_boundary_regrade=false)
+    generated=mesh_model_surface(m,surface)
     # Generated rows and the volume's boundary faces share producer
     # arithmetic; snap keys to the same fifteen-digit store canonicalization
     # so only genuine evaluation noise welds.
@@ -7433,7 +7295,7 @@ function _model_projection_volume_surface_faces!(
         # `mesh_model_volume` passes the recovered triangles explicitly.
         # In-assembly produce: boundary Curve products are live transport
         # sources, so the metric producer may not regrade them here.
-        generated=mesh_model_surface(m,surface;_boundary_regrade=false)
+        generated=mesh_model_surface(m,surface)
         targets=[ntuple(slot->_model_mesh_coordinate(
                      generated,generated.tris[slot,cell]),3)
                  for cell in 1:ntris(generated)]
@@ -7885,8 +7747,7 @@ function _model_volume_to_mixed(m::GeoModel,mesh,volume::Int;
     explicit_geometry=(nonew!==nothing || isempty(m.volumes[volume]) ||
         (_implicit_volume_surface(m,volume) &&
          !_model_volume_uses_meshadapt(m,volume,caller))) ? nothing :
-        _model_explicit_volume_geometry(m,volume,caller;_mesh_input,
-            _boundary_regrade=false,_extrude_scope)
+        _model_explicit_volume_geometry(m,volume,caller;_mesh_input,_extrude_scope)
     if nonew===nothing
         domain_surface=explicit_geometry===nothing ?
             _volume_surface(m,volume,caller) : explicit_geometry.surface
@@ -7983,7 +7844,7 @@ function _model_volume_to_mixed(m::GeoModel,mesh,volume::Int;
     end
     for point in point_tags
         haskey(point_nodes,point) && continue
-        node=_model_projection_embedded_point_node(m,mesh,point,1e-12,caller)
+        node=_model_projection_embedded_point_node(m,mesh,point,caller)
         _model_projection_point!(point_nodes,node_points,point,node,caller)
     end
 
@@ -8276,56 +8137,6 @@ function model_to_mixed(
                     _model_volume_to_mixed(m,mesh,tag;_extrude_scope=_extrude_scope,_mesh_input)
 end
 
-function _node_at(mesh, p; atol=1e-12)
-    @inbounds for i in 1:nnodes(mesh)
-        hypot(mesh.coords[1,i]-p[1],mesh.coords[2,i]-p[2],mesh.coords[3,i]-p[3])<=atol && return i
-    end
-    return 0
-end
-
-# Full-3D point-to-segment test: the squared cross-product magnitude measures
-# the off-line distance, so no projection-axis choice is needed and the check is
-# correct on any coordinate plane or embedded chord.
-function _on_segment(x, p, q; atol=1e-12)
-    vx=q[1]-p[1];vy=q[2]-p[2];vz=q[3]-p[3]
-    wx=x[1]-p[1];wy=x[2]-p[2];wz=x[3]-p[3]
-    L2=muladd(vx,vx,muladd(vy,vy,vz*vz))
-    L2>0 || return hypot(wx,wy,wz)<=atol
-    cx=vy*wz-vz*wy;cy=vz*wx-vx*wz;cz=vx*wy-vy*wx
-    muladd(cx,cx,muladd(cy,cy,cz*cz))<=(atol*sqrt(L2))^2 || return false
-    t=muladd(wx,vx,muladd(wy,vy,wz*vz))/L2
-    return -atol<=t<=1+atol
-end
-
-function _mesh_covers_segment(mesh::Union{Mesh,MixedMesh}, p, q; atol=1e-12)
-    a=_node_at(mesh,p; atol=atol); b=_node_at(mesh,q; atol=atol)
-    a==0 && return false; b==0 && return false
-    a==b && return true
-    adj=Dict{Int,Vector{Int}}()
-    # Recombined Surfaces contain triangle and quadrangle blocks. Only the
-    # actual cell perimeters certify an embedded chain: a quad's absorbed
-    # diagonal cannot stand in for a retained Curve cell.
-    @inbounds for (first,last) in _model_projection_triangle_edges(mesh)
-        i=Int(first); j=Int(last)
-        pi=(mesh.coords[1,i],mesh.coords[2,i],mesh.coords[3,i])
-        pj=(mesh.coords[1,j],mesh.coords[2,j],mesh.coords[3,j])
-        (_on_segment(pi,p,q; atol=atol) &&
-         _on_segment(pj,p,q; atol=atol)) || continue
-        push!(get!(Vector{Int}, adj, i), j)
-        push!(get!(Vector{Int}, adj, j), i)
-    end
-    seen=falses(nnodes(mesh)); qn=Int[a]; seen[a]=true; head=1
-    while head<=length(qn)
-        v=qn[head]; head+=1
-        v==b && return true
-        for u in get(adj, v, Int[])
-            seen[u] && continue
-            seen[u]=true; push!(qn,u)
-        end
-    end
-    return false
-end
-
 include("ModelMesh1D.jl")
 include("ModelGmshCurvePointStorage.jl")
 include("ModelGmshCurveIntegration.jl")
@@ -8391,7 +8202,6 @@ function _mesh_model_surface_once(m::GeoModel,t::Int,forced,min_angle_deg,
                                   _mesh_element_high_water=UInt64(0),
                                   _return_surface_production=false,
                                   _geometry_points=nothing,
-                                  _boundary_regrade::Bool=true,
                                   param_sizes::Dict{Tuple{Int,Float64},
                                                    Float64}=
                                       Dict{Tuple{Int,Float64},Float64}(),
@@ -8405,7 +8215,7 @@ function _mesh_model_surface_once(m::GeoModel,t::Int,forced,min_angle_deg,
     # Compile an unstructured producer only after transfinite admission fails.
     (Base.inferencebarrier(_mesh_model_surface_unstructured_once)(m,t,forced,min_angle_deg,caller;
         size_field,_mesh1d_options,_mesh_input,_mesh_node_high_water,_mesh_element_high_water,
-        _return_surface_production,_geometry_points,_boundary_regrade,param_sizes,_periodic_positions))::Tuple{Union{Mesh,MixedMesh,_ModelSurfaceProduction},Vector{NTuple{2,Int}}}
+        _return_surface_production,_geometry_points,param_sizes,_periodic_positions))::Tuple{Union{Mesh,MixedMesh,_ModelSurfaceProduction},Vector{NTuple{2,Int}}}
 end
 
 function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_angle_deg,
@@ -8418,7 +8228,6 @@ function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_ang
                                   _mesh_element_high_water=UInt64(0),
                                   _return_surface_production=false,
                                   _geometry_points=nothing,
-                                  _boundary_regrade::Bool=true,
                                   param_sizes::Dict{Tuple{Int,Float64},
                                                    Float64}=
                                       Dict{Tuple{Int,Float64},Float64}(),
@@ -8439,7 +8248,7 @@ function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_ang
     algorithm==1 && return _gmsh_native_builtin_plane_orientation(m,t,
         ((Base.inferencebarrier(_meshadapt_surface_algorithm_mesh)(m,t,caller;
         size_field,_mesh_input,_mesh1d_options,_mesh_node_high_water,
-        _mesh_element_high_water,_boundary_regrade))::_ModelSurfaceProduction),caller),
+        _mesh_element_high_water))::_ModelSurfaceProduction),caller),
         get(m.embeds,(2,t),NTuple{2,Int}[])
     # Upstream's algorithm 7 (BAMG) selects the native metric-driven surface
     # construction: the conforming tensor-bisection producer, fed by the
@@ -8451,8 +8260,7 @@ function _mesh_model_surface_unstructured_once(m::GeoModel,t::Int,forced,min_ang
         size_field=size_field,_mesh_input=_mesh_input,
         _mesh1d_options=_mesh1d_options,
         _mesh_node_high_water=_mesh_node_high_water,
-        _mesh_element_high_water=_mesh_element_high_water,
-        _boundary_regrade=_boundary_regrade))::_ModelSurfaceProduction),caller),
+        _mesh_element_high_water=_mesh_element_high_water))::_ModelSurfaceProduction),caller),
         get(m.embeds,(2,t),NTuple{2,Int}[])
     geometry=get(m.surface_geometry,t,nothing)
     builtin_plane=_surface_type(m,t)===:plane &&
@@ -8789,8 +8597,9 @@ function _consume_volume_attributes(m::GeoModel,t::Int,mesh,
 end
 
 function _laplacian_smooth_volume(mesh::Mesh,iterations::Int,
-                                  caller::AbstractString,t::Int)
+                                  caller::AbstractString,t::Int;fixed=())
     boundary=falses(nnodes(mesh))
+    for node in fixed;boundary[node]=true;end
     @inbounds for face in _single_tet_faces(mesh.tets),node in face
         boundary[node]=true
     end
@@ -9318,8 +9127,7 @@ end
 # preserves those faces exactly instead of selecting a volume-local diagonal.
 function _model_transfinite_quadtri(m::GeoModel,t::Int,mesh::MixedMesh,
                                     boundaries,caller::AbstractString;_mesh_input=nothing)
-    parts=[(abs(s),mesh_model_surface(m,abs(s);_mesh_input,
-        _boundary_regrade=false)) for s in boundaries]
+    parts=[(abs(s),mesh_model_surface(m,abs(s);_mesh_input)) for s in boundaries]
     return _transfinite_quadtri(mesh,parts;caller="$caller: TransfQuadTri Volume[$t]")
 end
 
@@ -10194,8 +10002,7 @@ function _transfinite_surface_sides(m::GeoModel,t::Int,
         coplanar=plane!==nothing
         if coplanar
             for p in Iterators.flatten(curve_points)
-                scale=max(1.0,hypot(p...))
-                abs(_plane_offset(plane,p))<=1e-12*scale ||
+                _on_plane(plane,p) ||
                     (coplanar=false;break)
             end
         end
@@ -10214,8 +10021,9 @@ function _transfinite_surface_sides(m::GeoModel,t::Int,
     # require bitwise-identical shared corners, while `_periodic_curve_point`
     # may differ from the vertex coordinate by an ulp at parameter 1
     # (`p + (q - p)` need not equal `q` exactly) — weld after auditing.
-    tolerance=1e-9*max(1.0,maximum(
-        p->maximum(abs,p),Iterators.flatten(curve_points)))
+    corners=NTuple{3,Float64}[p for points in curve_points for p in points]
+    extent=maximum(k->-(reverse(extrema(p->p[k],corners))...),1:3)
+    tolerance=1e-9*extent+_rounding_tolerance(corners)
     for position in 1:nside
         _points_close(curve_points[position][end],
                       curve_points[mod1(position+1,nside)][1],
@@ -10612,12 +10420,13 @@ function _validate_surface_embeddings_owned(m::GeoModel,mesh,embedded,
     for (edim,etag) in embedded
         if edim==0
             p=m.points[etag]
-            _node_at(mesh,p)==0 && throw(ErrorException(
+            _node_at3(mesh,p;atol=_rounding_tolerance(mesh))==0 && throw(ErrorException(
                 "$caller: embedded Point[$etag] at $p is not a mesh node"))
         elseif edim==1
             if _curve_type(m,etag)===:line
                 a,b=m.curves[etag]
-                _mesh_covers_segment(mesh, m.points[a], m.points[b]) ||
+                _segment_chain3(mesh,m.points[a],m.points[b],
+                        _model_projection_triangle_edges(mesh))===nothing &&
                     throw(ErrorException(
                         "$caller: embedded Curve[$etag] is not a chain of " *
                         "mesh edges"))
@@ -10669,7 +10478,6 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
                             _mesh_element_high_water=UInt64(0),
                             _return_surface_production=false,
                             _geometry_points=nothing,
-                            _boundary_regrade::Bool=true,
                             _mesh1d_options::Union{Nothing,_ModelMesh1DOptions}=nothing)
     caller="mesh_model_surface"
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
@@ -10766,8 +10574,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
             m,Int(surface_constraint.master_entity);
             min_angle_deg=min_angle_deg,
             max_periodic_passes=max_periodic_passes,size_field=size_field,
-            _extrude_scope=_extrude_scope,_mesh1d_options=options,
-            _boundary_regrade=_boundary_regrade)
+            _extrude_scope=_extrude_scope,_mesh1d_options=options)
         output=_model_periodic_surface_mesh(
             m,master_mesh,surface_constraint,caller)
         return _recombine3d_fold_surface_part(m,t,
@@ -10830,8 +10637,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
                 _constrained_chart=constrained_chart,
                 _mesh1d_options=options,
                 _mesh_node_high_water=_mesh_node_high_water,
-                _mesh_element_high_water=_mesh_element_high_water,
-                _boundary_regrade=_boundary_regrade))::_ModelSurfaceProduction)
+                _mesh_element_high_water=_mesh_element_high_water))::_ModelSurfaceProduction)
             mesh=production.mesh
             diag=validate(mesh)
             diag.ok || throw(ErrorException(
@@ -10993,7 +10799,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
             param_sizes=param_sizes,_mesh1d_options=options,_mesh_input,
             _mesh_node_high_water,_mesh_element_high_water,
             _return_surface_production,_geometry_points,
-            _boundary_regrade,_periodic_positions=periodic_positions)
+            _periodic_positions=periodic_positions)
         if mesh isa _ModelSurfaceGeometryProduction
             production=mesh;mesh=production.production.mesh
         elseif mesh isa _ModelSurfaceProduction
@@ -11316,12 +11122,9 @@ function _model_certify_explicit_volume_semantics(
     return nothing
 end
 
-function _model_explicit_volume_fill(
-    surface::Mesh,volume::Int,caller::AbstractString;
-    interior_points=nothing)
+function _model_explicit_volume_fill(surface::Mesh,volume::Int,caller::AbstractString)
     try
-        return interior_points===nothing ? tetrahedralize(surface) :
-               tetrahedralize(surface;interior_points=interior_points)
+        return tetrahedralize(surface)
     catch err
         err isa InterruptException && rethrow()
         (err isa ArgumentError || err isa ErrorException) || rethrow()
@@ -11584,8 +11387,7 @@ function _model_volume_surface_mesh(m::GeoModel,surface::Int,
         algorithm in (1,7) && return producer(m,surface,
             caller;size_field=get(kwargs,:size_field,nothing),
             _mesh_input=get(kwargs,:_mesh_input,nothing),
-            _mesh1d_options=get(kwargs,:_mesh1d_options,nothing),
-            _boundary_regrade=get(kwargs,:_boundary_regrade,true)).mesh
+            _mesh1d_options=get(kwargs,:_mesh1d_options,nothing)).mesh
         return _model_occ_curved_surface_mesh(m,surface,caller;
             initial_only=algorithm==3,sized_algorithm=algorithm,
             size_field=get(kwargs,:size_field,nothing),
@@ -11597,7 +11399,7 @@ end
 function _model_explicit_volume_geometry(
     m::GeoModel,t::Int,caller::AbstractString;
     size_field::Union{Nothing,AbstractSizeField}=nothing,
-    _mesh_input=nothing,_mesh1d_options=nothing,_boundary_regrade::Bool=true,
+    _mesh_input=nothing,_mesh1d_options=nothing,
     _extrude_scope=nothing)
     boundaries=_model_volume_boundary_surfaces(m,t,caller)
     isempty(boundaries) && throw(ArgumentError(
@@ -11619,8 +11421,7 @@ function _model_explicit_volume_geometry(
                 (produced=get(_extrude_scope.surfaces,surface,nothing))
             produced===nothing ?
                 _model_volume_surface_mesh(m,surface,caller;size_field=size_field,
-                    _mesh_input,_mesh1d_options,
-                    _boundary_regrade=_boundary_regrade) : produced
+                    _mesh_input,_mesh1d_options) : produced
         end
     end
     for signed_surface in boundaries
@@ -11829,8 +11630,7 @@ function _volume_surface(m::GeoModel,t::Int,caller::AbstractString="mesh_model_v
             "recreate the Boolean in a fresh GeoModel"))
         return _boolean_result_surface(m,t,caller)
     elseif !isempty(m.volumes[t])
-        geometry=_model_explicit_volume_geometry(m,t,caller;
-            _boundary_regrade=false)
+        geometry=_model_explicit_volume_geometry(m,t,caller)
         probe=_model_explicit_volume_fill(geometry.surface,t,caller)
         _model_certify_explicit_volume_semantics(
             probe,t,geometry.expected_volume,geometry.comparison_scale,caller)
@@ -11872,16 +11672,7 @@ function mesh_model_volume(m::GeoModel, tag::Integer;
                            _mesh_element_high_water::UInt64=UInt64(0),
                            _periodic_surface_pairs=nothing,
                            _optimize_pyramids::Float64=0.0,
-                           _geometry_points=nothing,
-                           _boundary_regrade::Bool=true)
-    # The task-local protected-cell registry is a session record of cells
-    # recovered so far, shared by the segment/sheet recovery calls below and
-    # consulted by every cavity refill (including refinement-time Steiner
-    # splits). It must be empty at both ends of this driver: a stale registry
-    # left by an earlier call in the same task would inject foreign keep
-    # constraints into refinement and recovery, changing the emitted mesh.
-    protected_faces,protected_edges=_protected_cells!()
-    empty!(protected_faces); empty!(protected_edges)
+                           _geometry_points=nothing)
     # The surface product of this pass, for size fields that read the
     # boundary mesh of the volume being meshed (Extend's SurfacesList). It is
     # the record of this pass only: the caller's own (none at the top) comes
@@ -11899,7 +11690,6 @@ function mesh_model_volume(m::GeoModel, tag::Integer;
                                   _extrude_working_model=_extrude_working_model,_mesh_input,
                                   _native_initial_births=births,_geometry_points,
                                   _periodic_surface_pairs,_optimize_pyramids,
-                                  _boundary_regrade=_boundary_regrade,
                                   _mesh1d_options=_model_algorithm_size_options(
                                       m,_mesh1d_options,"mesh_model_volume"))
         return _return_volume_production ?
@@ -11907,7 +11697,6 @@ function mesh_model_volume(m::GeoModel, tag::Integer;
              _model_volume_geometry_production(mesh,births,"mesh_model_volume")) : mesh
     finally
         _tet_tables_end!(tables_began)
-        empty!(protected_faces); empty!(protected_edges)
         if outer_input===nothing
             delete!(task_local_storage(),:tessella_volume_mesh_input)
         else
@@ -11947,17 +11736,13 @@ function _volume_embedded_curve_params!(m::GeoModel,curve::Int,
     return params
 end
 
-# Ordered coordinates of an embedded curve's recovered chain: the endpoints
-# weld to the model vertices and interior nodes evaluate through
-# `_periodic_curve_point` — the same evaluator the surface PSLG and the
-# `owned` vertex map use — so seeded interior nodes and later classification
-# name the identical coordinates bitwise. `Line` curves stay endpoint-only:
-# seeding interior nodes would change the established line-embedding output.
+# Coordinates of an embedded curve's 1-D mesh, in order. The ends are the model
+# vertices; the nodes between them use `_periodic_curve_point`, as the surface mesher
+# does, so that a node has the same coordinates in both.
 function _volume_embedded_curve_chain(m::GeoModel,curve::Int,
                                       caller::AbstractString)
     a,b=m.curves[curve]
     p,q=m.points[a],m.points[b]
-    _curve_type(m,curve)===:line && return NTuple{3,Float64}[p,q]
     params=_volume_embedded_curve_params!(m,curve,caller)
     us=Float64.(params)
     if a==b && length(us)>1
@@ -11977,143 +11762,48 @@ function _volume_embedded_curve_chain(m::GeoModel,curve::Int,
     return chain
 end
 
-# A fallback which tetrahedralizes only the outer PLC can return a perfectly
-# valid boundary with no rows for the embedded products. In particular a new
-# Steiner vertex can occupy a row reserved for a sheet vertex. Restore the
-# constructor's original row prefix before the first constraint lookup. Use
-# exact coordinates only, since two nearby input vertices can have distinct
-# UIDs, and retain any additional Steiner vertices after that prefix.
-function _model_restore_embedded_rows(mesh::Mesh,boundary::Mesh,source::Mesh,caller)
-    nnodes(source)>nnodes(boundary) || return mesh
-    _model_mesh_rows_prefix(mesh,source) && return mesh
-
-    point(m,i)=ntuple(d->m.coords[d,i]+0.0,3) # normalize signed zero
-    rows=Dict(point(mesh,i)=>Int32(i) for i in 1:nnodes(mesh))
-    length(rows)==nnodes(mesh) || throw(ArgumentError(
-        "$caller: ambiguous duplicate vertices in the recovered volume"))
-    missing=NTuple{3,Float64}[]
-    for i in 1:nnodes(source)
-        p=point(source,i)
-        haskey(rows,p) && continue
-        i>nnodes(boundary) || throw(ArgumentError(
-            "$caller: boundary recovery omitted surface vertex $i"))
-        push!(missing,p)
+# The embedded entities of a Volume that has no session mesh: the input vertices, the
+# entities on their rows, the Curve of each segment and the Surface of each facet.
+# Two evaluations of one model point can differ by rounding; they are one vertex.
+function _model_direct_embedded_input(m,surface::Mesh,points,curves,sheets,caller)
+    coordinates=NTuple{3,Float64}[_model_mesh_coordinate(surface,i) for i in 1:nnodes(surface)]
+    rows=Dict(p.+0.0=>Int32(i) for (i,p) in enumerate(coordinates))
+    function row(p)
+        found=get(rows,p.+0.0,Int32(0))
+        found==0 || return found
+        tolerance=_rounding_tolerance(coordinates)
+        near=findfirst(q->all(abs.(q.-p).<=tolerance),coordinates)
+        near===nothing || return Int32(near)
+        push!(coordinates,p)
+        return rows[p.+0.0]=Int32(length(coordinates))
     end
-    before=nnodes(mesh)
-    mesh=_finish_interior(mesh,missing)
-    for i in before+1:nnodes(mesh)
-        rows[point(mesh,i)]=Int32(i)
+    # The sheets come first: their triangles must keep their own vertices.
+    facets=NTuple{3,Int32}[];facet_owner=Int[]
+    for (sheet,a,b,c) in sheets
+        push!(facets,(row(a),row(b),row(c)));push!(facet_owner,sheet)
     end
-
-    # A point insertion can reuse an existing vertex. Check exact identity
-    # and the one-to-one binding before assigning a published row number.
-    order=Int32[]
-    used=falses(nnodes(mesh))
-    for i in 1:nnodes(source)
-        old=get(rows,point(source,i),Int32(0))
-        old>0 && !used[old] || throw(ArgumentError(
-            "$caller: cannot restore embedded vertex $i after boundary recovery"))
-        push!(order,old)
-        used[old]=true
+    for p in points;row(p);end
+    # The mesh of a sheet has the curves of the sheet as edges already.
+    in_sheets=Set{Int}()
+    for sheet in unique(facet_owner)
+        union!(in_sheets,_model_projection_surface_curves(m,sheet))
+        union!(in_sheets,(tag for (d,tag) in get(m.embeds,(2,sheet),NTuple{2,Int}[]) if d==1))
     end
-    append!(order,findall(!,used))
-    all(i->order[i]==i,eachindex(order)) && return mesh
-    remap=invperm(order)
-    return Mesh(mesh.coords[:,order];segs=remap[mesh.segs],tris=remap[mesh.tris],
-                tets=remap[mesh.tets],seg_tag=mesh.seg_tag,tri_tag=mesh.tri_tag,
-                tet_tag=mesh.tet_tag)
-end
-
-# The bounded native arena recovers the boundary PLC only; an interior
-# embedded facet is realized here through mesh-level passes driven by the
-# actual constraint rows, since the downstream certification checks those
-# exact incidences rather than a tolerance-derived covering. Each missing
-# face edge is joined through the bounded sheet-plane tube refill — pure
-# flips, so no on-edge vertex can ever make the exact incidence unrealizable
-# afterwards — then `_graft_sheet_face3` retriangulates the covered patch
-# onto the actual cell's exact vertex triple, with `recover_triangle3` held
-# as the last-resort covering for a facet the patch cavity cannot carry.
-# One graft can disturb a neighbour's patch, so pass until every facet is
-# an interior face or a pass changes nothing.
-# The sorted corners of tetrahedron `cell`'s face opposite its slot `skip`.
-@inline function _tet_face_key(tets,cell,skip::Int)
-    @inbounds skip==1 && return _sorted_face3(tets[2,cell],tets[3,cell],tets[4,cell])
-    @inbounds skip==2 && return _sorted_face3(tets[1,cell],tets[3,cell],tets[4,cell])
-    @inbounds skip==3 && return _sorted_face3(tets[1,cell],tets[2,cell],tets[4,cell])
-    return @inbounds _sorted_face3(tets[1,cell],tets[2,cell],tets[3,cell])
-end
-
-# How many tetrahedra have each of `faces` as a face (2 for a realized
-# interior face); only those faces are kept, not every face of the mesh.
-function _tet_face_incidence(tets,faces)
-    counts=Dict{NTuple{3,Int32},Int}(face=>0 for face in faces)
-    for cell in axes(tets,2),skip in 1:4
-        key=_tet_face_key(tets,cell,skip)
-        count=get(counts,key,-1)
-        count<0 || (counts[key]=count+1)
-    end
-    return counts
-end
-
-function _model_native_embedded_face_graft(mesh,native_constraints,
-                                           initial_geometry)
-    isempty(native_constraints.embedded_faces) && return mesh
-    # The task-local protected registry is emptied by the driver before this
-    # pass runs; faces and edges recovered here are registered as they become
-    # real so a later cavity fill inside the same pass cannot silently erase
-    # them — unprotected multi-facet sheets (holed, subdivided, several
-    # sheets) otherwise trade pockets across iterations and exhaust the pass
-    # bound. `recover_triangle3` does the same for its coverage loop.
-    protected_faces,protected_edges=_protected_cells!()
-    keys_of=[_sorted_face3(face...) for (_,_,face) in native_constraints.embedded_faces]
-    for _pass in 1:6
-        counts=_tet_face_incidence(mesh.tets,keys_of)
-        changed=false; complete=true
-        edges=nothing
-        for (index,(_,label,face)) in enumerate(native_constraints.embedded_faces)
-            key=keys_of[index]
-            if counts[key]==2
-                push!(protected_faces,key)
-                continue
-            end
-            complete=false
-            edges===nothing && (edges=_tet_edge_set(mesh))
-            for (u,v,x) in ((face[1],face[2],face[3]),
-                            (face[2],face[3],face[1]),
-                            (face[3],face[1],face[2]))
-                minmax(u,v) in edges && continue
-                out=_recover_sheet_edge3(mesh,
-                    Int32(u),Int32(v),Int32(x))
-                out===nothing && continue
-                mesh=out; changed=true; edges=_tet_edge_set(mesh)
-                push!(protected_edges,minmax(Int32(u),Int32(v)))
-            end
-            grafted=_graft_sheet_face3(mesh,
-                Int32(face[1]),Int32(face[2]),Int32(face[3]))
-            if grafted===nothing
-                a=_model_mesh_coordinate(initial_geometry.surface,face[1])
-                b=_model_mesh_coordinate(initial_geometry.surface,face[2])
-                c=_model_mesh_coordinate(initial_geometry.surface,face[3])
-                if !mesh_covers_triangle3(mesh,a,b,c)
-                    mesh=recover_triangle3(mesh,a,b,c); changed=true
-                    edges=_tet_edge_set(mesh)
-                    grafted=_graft_sheet_face3(mesh,
-                        Int32(face[1]),Int32(face[2]),Int32(face[3]))
-                end
-            end
-            grafted===nothing || (mesh=grafted; changed=true)
-            # The pass-opening count is stale after any splice — recount this
-            # face and protect whatever interior realization now exists.
-            incidence=0
-            tets=mesh.tets
-            for cell in axes(tets,2),skip in 1:4
-                _tet_face_key(tets,cell,skip)==key && (incidence+=1)
-            end
-            incidence==2 && push!(protected_faces,key)
+    sides=Set(minmax(f[i],f[mod1(i+1,3)]) for f in facets for i in 1:3)
+    segments=NTuple{2,Int32}[];segment_owner=Int[]
+    for curve in curves
+        chain=row.(_volume_embedded_curve_chain(m,curve,caller))
+        for i in 1:length(chain)-1
+            link=(chain[i],chain[i+1])
+            curve in in_sheets && !(minmax(link...) in sides) && continue
+            push!(segments,link);push!(segment_owner,curve)
         end
-        (complete || !changed) && break
     end
-    return mesh
+    length(coordinates)<typemax(Int32) || throw(ArgumentError(
+        "$caller: the input exceeds the Int32 node limit"))
+    input=Mesh(Float64[p[k] for k in 1:3,p in coordinates];tris=surface.tris)
+    embedded=_VolumeEmbedded(collect(Int32,nnodes(surface)+1:length(coordinates)),segments,facets)
+    return input,embedded,segment_owner,facet_owner
 end
 
 function _mesh_model_volume(m::GeoModel, tag::Integer;
@@ -12123,7 +11813,6 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
                             _mesh_input=nothing,_mesh1d_options=nothing,
                             _periodic_surface_pairs=nothing,
                             _optimize_pyramids::Float64=0.0,
-                            _boundary_regrade::Bool=true,
                             _native_initial_births=nothing,_geometry_points=nothing)
     caller="mesh_model_volume"
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
@@ -12211,8 +11900,7 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         (_implicit_volume_surface(m,t) &&
          !_model_volume_uses_meshadapt(m,t,caller))) ? nothing :
         _model_explicit_volume_geometry(m,t,caller;size_field=size_field,
-                                       _mesh_input,_mesh1d_options=options,
-                                       _boundary_regrade=_boundary_regrade)
+                                       _mesh_input,_mesh1d_options=options)
     periodic_surfaces=explicit_geometry===nothing ? ModelPeriodicConstraint[] :
         _model_volume_periodic_surface_constraints(m,t,caller)
     surface=explicit_geometry===nothing ? _volume_surface(m,t) :
@@ -12231,48 +11919,19 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             push!(extra, m.points[etag])
         elseif edim==1
             haskey(m.curves,etag) || throw(ArgumentError("$caller: unknown embedded Curve[$etag]"))
-            a,b=m.curves[etag]
             push!(line_tags,etag)
-            push!(extra, m.points[a]); push!(extra, m.points[b])
-            if _curve_type(m,etag)!==:line
-                # Upstream's `restoreEmbeddedEdges` inserts the curve's whole
-                # 1-D mesh — every graded chain node is a real vertex upfront,
-                # like the embedded-face vertices below. A closed curve's
-                # last stored parameter is interior, not the far endpoint;
-                # only a stored `t1` (the duplicated closed endpoint, kept by
-                # transfinite/periodic copies) is skipped.
-                params=_volume_embedded_curve_params!(m,etag,caller)
-                _,hi=_model_curve_param_bounds(m,etag,caller)
-                closed=a==b
-                for i in 2:length(params)
-                    (closed ? params[i]>=hi : i==length(params)) && continue
-                    push!(extra,_periodic_curve_point(
-                        m,etag,params[i],caller))
-                end
-            end
         elseif edim==2
             for point in surface_embedded_points[etag]
                 push!(extra,m.points[point])
             end
             for curve in surface_embedded_curves[etag]
                 push!(line_tags,curve)
-                a,b=m.curves[curve]
-                push!(extra,m.points[a]);push!(extra,m.points[b])
             end
             # Upstream recovers embedded faces through their generated mesh
             # (`allEmbeddedFaces`) — every sheet triangle is a face triangle,
             # so the volume keeps the embedded surface's full triangulation.
-            # The sheet's vertices are forced into the volume mesh through
-            # `extra` so face recovery never has to invent them (upstream's
-            # embedded-face vertices are real mesh vertices upfront).
             sheet_mesh=mesh_model_surface(m,etag;size_field=size_field,
-                                         _mesh_input,_mesh1d_options=options,
-                                         _boundary_regrade=false)
-            for node in 1:nnodes(sheet_mesh)
-                push!(extra,(sheet_mesh.coords[1,node],
-                             sheet_mesh.coords[2,node],
-                             sheet_mesh.coords[3,node]))
-            end
+                                         _mesh_input,_mesh1d_options=options)
             # A recombined sheet carries quadrangles — face recovery needs
             # the folded triangles, the same 1-3 split the PLC boundary
             # sees.
@@ -12296,7 +11955,8 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
                      !isempty(surface_embedded_curves[surface]),surface_tags)
     native_input=explicit_geometry!==nothing && _mesh_input isa _ModelMeshAuthority &&
         explicit_geometry.native_node_tags!==nothing && (!factory_encoding || factory_constraints)
-    legacy_factory=factory_encoding && !native_input
+    has_embedded=!isempty(get(m.embeds,(3,t),NTuple{2,Int}[]))
+    legacy_factory=factory_encoding && !native_input && !has_embedded
     initial_geometry=explicit_geometry
     if explicit_geometry!==nothing && !legacy_factory
         initial_geometry=_model_native_initial_embedded_input(m,t,explicit_geometry,
@@ -12312,35 +11972,48 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         m,t,initial_geometry,_mesh_input,caller) : nothing
     native_point_bindings=native_input ? _model_native_volume_point_bindings(
         _mesh_input,initial_geometry,point_tags,caller) : nothing
-    # Actual embedded Point/Curve/Surface products are already in the native
-    # input. CAD-derived extra seeds would create a second unrelated geometry.
-    native_input && empty!(extra)
+    sort!(unique!(line_tags))
+    # The embedded entities on the rows of the initial input, with their owners.
+    input=surface
+    embedded=_VolumeEmbedded(Int32[],NTuple{2,Int32}[],NTuple{3,Int32}[])
+    segment_owner=Int[];facet_owner=Int[]
+    cover=_VolumeCover((Vector{NTuple{2,Int32}}[],Vector{NTuple{3,Int32}}[]))
+    if native_input && has_embedded
+        input=initial_geometry.surface
+        embedded=_VolumeEmbedded(collect(Int32,nnodes(surface)+1:nnodes(input)),
+            NTuple{2,Int32}[edge for (_,_,edge) in native_constraints.edges],
+            NTuple{3,Int32}[face for (_,_,face) in native_constraints.embedded_faces])
+        segment_owner=Int[curve for (curve,_,_) in native_constraints.edges]
+        facet_owner=Int[sheet for (sheet,_,_) in native_constraints.embedded_faces]
+    elseif has_embedded
+        input,embedded,segment_owner,facet_owner=
+            _model_direct_embedded_input(m,surface,extra,line_tags,sheets,caller)
+    end
     fill_validated=Ref(false)
-    mesh=if explicit_geometry===nothing
-        isempty(extra) ? tetrahedralize(surface) :
-                         tetrahedralize(surface;interior_points=extra)
+    mesh=if has_embedded
+        group_fill=native_input ? _model_native_group_fill(m,t,caller;_mesh_input,options,
+            births=_native_initial_births,initial_geometry) : nothing
+        fill_validated[]=true
+        filled,cover=_model_embedded_volume_fill(surface,input,embedded,
+            native_input ? initial_geometry.native_order : collect(1:nnodes(input)),
+            options,caller;group_fill,births=_native_initial_births,
+            tetgen_flip=native_input && hasproperty(initial_geometry,:tetgen_flip) ?
+                initial_geometry.tetgen_flip : nothing,
+            tetgen_surface=native_input && hasproperty(initial_geometry,:tetgen_surface) ?
+                initial_geometry.tetgen_surface : nothing)
+        filled
+    elseif explicit_geometry===nothing
+        tetrahedralize(surface)
+    elseif legacy_factory
+        _model_explicit_volume_fill(surface,t,caller)
     else
-        if legacy_factory
-            _model_explicit_volume_fill(surface,t,caller;
-                interior_points=isempty(extra) ? nothing : extra)
-        else
-            group_fill=if native_input
-                _model_native_group_fill(m,t,caller;_mesh_input,options,
-                    births=_native_initial_births,initial_geometry)
-            elseif _mesh_input===nothing && !isempty(sheets) && isempty(line_tags) &&
-                    _model_volume_embeds_only_faces(m,t)
-                _model_direct_sheet_fill(surface,extra,sheets)
-            end
-            _model_native_initial_volume_fill(surface,t,caller;
-                interior_points=isempty(extra) ? nothing : extra,group_fill,
-                node_order=initial_geometry.native_order,initial_surface=initial_geometry.surface,
-                tetgen_flip=hasproperty(initial_geometry,:tetgen_flip) ? initial_geometry.tetgen_flip : nothing,
-                tetgen_surface=hasproperty(initial_geometry,:tetgen_surface) ? initial_geometry.tetgen_surface : nothing,
-                options,births=_native_initial_births,
-                protected_facets=native_constraints===nothing ? nothing :
-                    [constraint[3] for constraint in native_constraints.embedded_faces],
-                validated=fill_validated)
-        end
+        group_fill=native_input ? _model_native_group_fill(m,t,caller;_mesh_input,options,
+            births=_native_initial_births,initial_geometry) : nothing
+        _model_native_initial_volume_fill(surface,t,caller;group_fill,
+            node_order=initial_geometry.native_order,initial_surface=initial_geometry.surface,
+            tetgen_flip=hasproperty(initial_geometry,:tetgen_flip) ? initial_geometry.tetgen_flip : nothing,
+            tetgen_surface=hasproperty(initial_geometry,:tetgen_surface) ? initial_geometry.tetgen_surface : nothing,
+            options,births=_native_initial_births,validated=fill_validated)
     end
     if legacy_factory && m.meshing.algorithm_3d in (1,9)
         metric_field=_volume_metric_edge_field(m,t,surface,size_field,options,caller)
@@ -12356,107 +12029,26 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
             end
         end
     end
-    if native_input
-        mesh=_model_restore_embedded_rows(mesh,surface,initial_geometry.surface,caller)
-    end
-    sort!(unique!(line_tags))
     # The native fill was validated in full (`_certify_surface_fill`) before it
     # was returned; see `topology_certified` below.
     filled=explicit_geometry!==nothing && !legacy_factory ? mesh : nothing
-    protected_faces,protected_edges=_protected_cells!()
-    empty!(protected_faces); empty!(protected_edges)
+    protected_faces=Set{NTuple{3,Int32}}(
+        _sorted_face3(face...) for part in cover.facets for face in part)
+    protected_edges=Set{NTuple{2,Int32}}(minmax(edge...) for part in cover.segments for edge in part)
     if native_constraints!==nothing
-        mesh=_model_native_embedded_face_graft(mesh,native_constraints,
-                                               initial_geometry)
-        # These are actual row/UID incidences, not a tolerance-derived chain or
-        # an arbitrary triangulation covering the same geometric sheet. The
-        # grafted sheet faces join the protected set before edge recovery so a
-        # later cavity fill cannot silently drop them.
-        for (_,_,face) in native_constraints.embedded_faces
-            push!(protected_faces,_sorted_face3(face...))
-        end
-        # A curve cell whose two rows are joined by a tetrahedron edge is
-        # covered by that edge. The edge table is built once per mesh; only a
-        # cell without its own edge takes the geometric chain search, and
-        # only a recovery replaces the mesh the table describes.
-        source=initial_geometry.surface
-        tabled=nothing;table=nothing;bound=false
-        for (curve,_,edge) in native_constraints.edges
-            if tabled!==mesh
-                tabled=mesh
-                bound=_model_mesh_rows_prefix(mesh,source)
-                table=bound ? _tet_edge_set(mesh) : nothing
-            end
-            first_row=Int32(edge[1]);second_row=Int32(edge[2])
-            covered=bound && (first_row<second_row ? (first_row,second_row) :
-                                                      (second_row,first_row)) in table
-            if !covered
-                p=_model_mesh_coordinate(source,edge[1])
-                q=_model_mesh_coordinate(source,edge[2])
-                mesh_covers_segment3(mesh,p,q) ||
-                    (mesh=recover_segment3(mesh,p,q))
-            end
-            # Register the recovered chain so a later cavity fill cannot drop
-            # it, mirroring the generic embedded-curve ordering below.
-            push!(protected_edges,minmax(edge...))
-        end
-        # Constrained recovery may subdivide declared boundary cells with
-        # Steiner vertices. Derive the write-back constraints for the literal
-        # audit without consuming allocator labels — refinement can split the
-        # boundary again, and the final audit below mints the real receipt
-        # from the *declared* constraints.
+        # Recovery may have divided cells of the lower entities. Audit what it made of
+        # them; refinement can divide the boundary again, so the labels are taken from
+        # the allocator only after it.
         writeback_constraints,_=_model_native_volume_boundary_writeback!(m,t,mesh,
             native_constraints,initial_geometry,_mesh_input,
-            _native_initial_births,caller;persist=false)
+            _native_initial_births,caller;persist=false,cover=has_embedded ? cover : nothing)
         _model_certify_native_volume_constraints(mesh,writeback_constraints,t,caller)
-    else
-        # Sheets recover first: a curve nested in an embedded surface already
-        # owns its chain links as sheet edges (bitwise-identical evaluator
-        # nodes), so face recovery realizes them without inventing chord-
-        # subdivision Steiner nodes that could land on sheet edges and split
-        # them into degenerate stubs.
-        for (sheet,a,b,c) in sheets
-            covfaces,target,covered=_mesh_covering_faces3(mesh,a,b,c)
-            if !(target>0 && abs(covered-target)<=1e-6*target)
-                mesh=recover_triangle3(mesh,a,b,c)
-                mesh_covers_triangle3(mesh,a,b,c) || throw(ErrorException(
-                    "$caller: embedded Surface[$sheet] is not a union of tetrahedron faces"))
-                covfaces,_,_=_mesh_covering_faces3(mesh,a,b,c)
-            end
-            for f in covfaces
-                push!(protected_faces,_sorted_face3(f...))
-            end
-        end
-        for curve in line_tags
-            # Each stored chain link recovers as a straight segment; a `Line`
-            # degrades to its single chord like before. A sheet-nested curve's
-            # links are already covered, so this is a coverage audit there.
-            chain=_volume_embedded_curve_chain(m,curve,caller)
-            for i in 1:(length(chain)-1)
-                p=chain[i];q=chain[i+1]
-                # A link already realized as a tet-edge chain (sheet-nested
-                # curves arrive that way) needs no recovery — `recover_segment3`
-                # would still insert endpoint Steiner vertices and perturb the
-                # protected sheet faces around them.
-                mesh_covers_segment3(mesh,p,q) ||
-                    (mesh=recover_segment3(mesh,p,q))
-                # Register the recovered chain so a later cavity fill cannot drop
-                # it: the fill carries protected edges/faces as keep constraints.
-                for (u,v) in _tet_edge_set(mesh)
-                    (_on_segment3(_pt3(mesh,u),p,q;atol=1e-9) &&
-                     _on_segment3(_pt3(mesh,v),p,q;atol=1e-9)) || continue
-                    push!(protected_edges,u<v ? (u,v) : (v,u))
-                end
-                if !mesh_covers_segment3(mesh,p,q)
-                    throw(ErrorException(
-                        "$caller: embedded Curve[$curve] is not a chain of tetrahedron edges"))
-                end
-            end
-        end
+        for (_,_,edge) in writeback_constraints.edges;push!(protected_edges,minmax(edge...));end
     end
-    # The graft/recovery passes above splice a new tetrahedron complex in
-    # place of the initial fill; re-bind the birth receipt so refinement and
-    # the volume production below still observe a complete row/cell binding.
+    embedded_rows=sort!(unique!(Int32[embedded.points;
+        reinterpret(Int32,reduce(vcat,cover.segments;init=NTuple{2,Int32}[]));
+        reinterpret(Int32,reduce(vcat,cover.facets;init=NTuple{3,Int32}[]))]))
+    embedded_coordinates=mesh.coords[:,embedded_rows]
     _model_native_volume_rebind!(_native_initial_births,mesh)
     # Delaunay and initial fills retain the topology certificate across
     # certified cavity insertions and edge swaps. Frontal generation and
@@ -12466,6 +12058,11 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
     # frontal path advances from the recovered faces, while the Delaunay
     # path selects cells by normalized circumradius. Algorithm 3 retains
     # the recovered initial complex.
+    native_point_nodes=native_point_bindings===nothing ? nothing :
+        _model_native_volume_point_nodes(mesh,native_point_bindings,_native_initial_births,caller)
+    point_rows=Dict{Int,Int32}(point=>native_point_nodes===nothing ?
+        _model_projection_embedded_point_node(m,mesh,point,caller) : native_point_nodes[point]
+        for point in point_tags)
     if m.meshing.algorithm_3d==7
         # The metric remesher freezes the entire input prefix. The final
         # interior rows and cells therefore bind in one production step.
@@ -12483,8 +12080,9 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         background=_ModelAlgorithmBackgroundSize(m,3,t,options,size_field,caller)
         settings=(;
             extend_boundary=mode>0 || mode==-3,minimize_boundary=mode==2,
-            embedded_sizes=_model_volume_embedded_sizes(
-                m,t,mesh,line_tags,options,caller),
+            embedded_sizes=_model_volume_embedded_sizes(m,t,mesh,point_rows,
+                Iterators.flatten(part for (part,curve) in zip(cover.segments,segment_owner)
+                                  if curve in line_tags),caller),
             protected_faces=protected_faces,protected_edges=protected_edges,
             element_numbers=receipt===nothing ? nothing : receipt.element_tags,
             element_high_water=receipt===nothing ? nothing : receipt.element_high_water,
@@ -12516,35 +12114,15 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
     end
     iterations=get(m.meshing.smoothing,(3,t),0)
     iterations>0 &&
-        (mesh=_laplacian_smooth_volume(mesh,iterations,caller,t))
-    # Factory fills have no native node birth binding. Preserve their CAD
-    # point constraints explicitly before the volume optimizer moves vertices.
-    protected_nodes=Int[]
-    native_point_nodes=native_point_bindings===nothing ? nothing :
-        _model_native_volume_point_nodes(mesh,native_point_bindings,_native_initial_births,caller)
-    for point in point_tags
-        push!(protected_nodes,native_point_bindings===nothing ?
-            _model_projection_embedded_point_node(m,mesh,point,1e-12,caller) :
-            native_point_nodes[point])
-    end
+        (mesh=_laplacian_smooth_volume(mesh,iterations,caller,t;fixed=embedded_rows))
+    protected_nodes=Int[point_rows[point] for point in point_tags]
     mesh=_model_native_optimize_volume(mesh,options,_native_initial_births,
         _mesh_input,protected_faces,protected_edges,caller;protected_nodes)
     native_point_bindings===nothing || (native_point_nodes=
         _model_native_volume_point_nodes(mesh,native_point_bindings,_native_initial_births,caller))
-    for curve in line_tags
-        chain=_volume_embedded_curve_chain(m,curve,caller)
-        for i in 1:(length(chain)-1)
-            mesh_covers_segment3(mesh,chain[i],chain[i+1]) ||
-                throw(ErrorException(
-                    "$caller: embedded Curve[$curve] is absent from the " *
-                    "final tetrahedron edge complex"))
-        end
-    end
-    for (sheet,a,b,c) in sheets
-        mesh_covers_triangle3(mesh,a,b,c) || throw(ErrorException(
-            "$caller: embedded Surface[$sheet] is absent from the final " *
-            "tetrahedron face complex"))
-    end
+    has_embedded && !(mesh.coords[:,embedded_rows]==embedded_coordinates &&
+        _model_fill_has_embedded(mesh,embedded.points,cover)) && throw(ErrorException(
+        "$caller: Volume[$t] lost a cell of an embedded entity"))
     if native_constraints!==nothing
         # The final boundary commits its subdivision write-back: fresh labels
         # through the births high-water, node ownership/parameters, and the
@@ -12552,7 +12130,7 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
         # Surface/Curve products atomically.
         writeback_constraints,_=_model_native_volume_boundary_writeback!(m,t,mesh,
             native_constraints,initial_geometry,_mesh_input,
-            _native_initial_births,caller;persist=true)
+            _native_initial_births,caller;persist=true,cover=has_embedded ? cover : nothing)
         _model_certify_native_volume_constraints(mesh,writeback_constraints,t,caller)
         _native_initial_births===nothing || (_native_initial_births.boundary_certified=true)
     end
@@ -12572,11 +12150,6 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
     point_nodes=Dict{Int,Int32}()
     curve_entries=Dict{Int,Vector{Tuple{Float64,Int}}}()
     final_boundary_faces=nothing
-    sheet_targets=Dict{Int,Vector{NTuple{3,NTuple{3,Float64}}}}()
-    for (sheet,a,b,c) in sheets
-        push!(get!(sheet_targets,sheet,NTuple{3,NTuple{3,Float64}}[]),
-              (a,b,c))
-    end
     for surface_tag in surface_tags
         nested_points=surface_embedded_points[surface_tag]
         nested_curves=surface_embedded_curves[surface_tag]
@@ -12589,14 +12162,12 @@ function _mesh_model_volume(m::GeoModel, tag::Integer;
                 Set{NTuple{3,Int32}}(),final_boundary_faces,
                 m,mesh,surface_tag,caller)
         else
-            _model_projection_volume_surface_faces!(
-                Set{NTuple{3,Int32}}(),m,mesh,surface_tag,caller;
-                targets=get(sheet_targets,surface_tag,nothing))
+            NTuple{3,Int32}[face for (part,sheet) in zip(cover.facets,facet_owner)
+                            if sheet==surface_tag for face in part]
         end
         nodes,edges=_model_projection_face_topology(faces)
         for point in nested_points
-            point_nodes[point]=native_point_bindings===nothing ?
-                _model_projection_embedded_point_node(m,mesh,point,1e-12,caller) :
+            point_nodes[point]=native_point_nodes===nothing ? point_rows[point] :
                 native_point_nodes[point]
         end
         # The sheet's own boundary curves can pinch against nested ones;
@@ -12768,8 +12339,7 @@ function _compound_surface_meshes(m::GeoModel,members::Vector{Int},
                     else
                         point=_periodic_curve_point(
                             m,curve,parameter,caller)
-                        scale=max(1.0,hypot(point...))
-                        abs(_plane_offset(plane,point))<=1e-12*scale ||
+                        _on_plane(plane,point) ||
                             throw(ArgumentError(
                                 "$caller: compound Curve[$curve] subdivision " *
                                 "is not coplanar with Surface[" *

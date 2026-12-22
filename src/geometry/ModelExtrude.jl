@@ -15,11 +15,21 @@
 # `SubdivideExtrudedMesh` computes.
 # ═══════════════════════════════════════════════════════════════════════════
 
+# The number of element layers. It is checked before anything of that length is
+# made: every layer has at least one node, and a mesh has at most this many.
+const _EXTRUDE_MAX_LAYERS=10_000_000
+function _extrude_layer_total(params::_GeoExtrudeParams,caller::AbstractString)
+    total=sum(big,params.layers;init=big(0))
+    total<=_EXTRUDE_MAX_LAYERS || throw(ArgumentError(
+        "$caller: $total layers exceed the limit of $_EXTRUDE_MAX_LAYERS"))
+    return Int(total)
+end
+
 # `ExtrudeParams::u(iLayer, iElemLayer)` flattened — the normalized sweep
 # parameter at every level boundary. Length `sum(layers)+1`, starting at 0
 # and ending at `heights[end]` (upstream does not force it to 1 either).
 function _extrude_level_us(params::_GeoExtrudeParams)
-    us=Float64[0.0]
+    us=sizehint!(Float64[0.0],_extrude_layer_total(params,"extrusion")+1)
     h0=0.0
     for j in eachindex(params.layers)
         n=params.layers[j]
@@ -523,8 +533,7 @@ function _extrude_bl_srcmesh(m::GeoModel,stag::Int;
                              size_field=nothing,_mesh_input=nothing,
                              _mesh1d_options=nothing)
     mesh=mesh_model_surface(m,stag;
-        size_field=size_field,_mesh_input=_mesh_input,
-        _boundary_regrade=false,_mesh1d_options=_mesh1d_options,
+        size_field=size_field,_mesh_input=_mesh_input,_mesh1d_options=_mesh1d_options,
         _return_surface_production=true)
     return mesh isa Mesh || mesh isa MixedMesh ? mesh : mesh.mesh
 end
@@ -2023,12 +2032,11 @@ function _extrude_top_mesh(m::GeoModel,t::Int,params::_GeoExtrudeParams,
                 _mesh_input=_mesh_input) :
             mesh_model_surface(m,src;min_angle_deg=min_angle_deg,
                 max_periodic_passes=max_periodic_passes,
-                size_field=size_field,_mesh_input,
-                _boundary_regrade=false)) :
+                size_field=size_field,_mesh_input)) :
         source_mesh
     ensured=_extrude_bl_ensure_srcmesh!(m,2,t,caller,srcmesh)
     ensured===nothing || (spec=ensured)
-    u_top=_extrude_level_us(params)[end]
+    u_top=last(params.heights)
     transforms=_extrude_level_transforms(spec,(u_top,),caller)
     scoords=srcmesh.coords
     lookup=Dict{NTuple{3,Float64},Int32}()
@@ -2228,7 +2236,7 @@ function _extrude_volume_sweep(m::GeoModel,t::Int,params::_GeoExtrudeParams,
     srcmesh=source_mesh!==nothing ? source_mesh :
         spec isa NamedTuple && get(spec,:bl3d,false) ?
         _extrude_bl_srcmesh(m,src;_mesh_input=input) :
-        mesh_model_surface(m,src;_mesh_input=input,_boundary_regrade=false)
+        mesh_model_surface(m,src;_mesh_input=input)
     ensured=_extrude_bl_ensure_srcmesh!(m,3,t,caller,srcmesh)
     ensured===nothing || (spec=ensured)
     us=_extrude_level_us(params)

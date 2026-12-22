@@ -52,7 +52,7 @@ using Tessella.Geometry: box_surface
     # distinct names: reusing `p`/`q` here would make the loop closures above
     # capture reassigned (boxed) locals and measure the harness, not the kernel
     edge_p=Int32(length(Qx)-1);edge_q=Int32(length(Qx))
-    @test measure(()->_rb_edge_pierces(region,Qx,Qy,Qz,edge_p,edge_q))==0
+    @test measure(()->_rb_edge_pierces(region,region.tris[1],Qx,Qy,Qz,edge_p,edge_q))==0
 end
 
 @testset "Planar triangulation temporary allocation budget" begin

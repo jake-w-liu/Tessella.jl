@@ -54,8 +54,8 @@ include("fields/SizeField.jl")    # size fields
 include("meshing/Mesh1D.jl")      # graded 1-D edge meshing
 include("meshing/PipelineSupport.jl") # top-level pipeline input/resource certificates
 include("meshing/MeshSurface.jl") # planar / cylinder / parametric surface meshing
-include("meshing/Mesh3D.jl")      # 3-D Delaunay + volume filling (+ multi-region)
 include("meshing/BoundaryRecovery.jl") # flip-based boundary recovery for closed surfaces
+include("meshing/Mesh3D.jl")      # 3-D Delaunay + volume filling (+ multi-region)
 include("meshing/RecoverCDT.jl")  # general conforming-Delaunay boundary recovery (exact)
 include("meshing/Optimize.jl")    # tet quality report + Laplacian smoothing
 include("meshing/Hxt.jl")         # HXT tetrahedral mesher (Mesh.Algorithm3D = 10)
@@ -156,7 +156,7 @@ using .PipelineSupport:
     pipeline_points2 as _pipeline_points2,
     pipeline_segments as _pipeline_segments
 using .Mesh2D: constrained_delaunay, refine!, classify_interior, to_mesh
-using .Mesh3D: tetrahedralize, tetrahedralize_multi, tetrahedralize_conforming, tetrahedralize_conforming_exact, tets_per_region, mesh_box, mesh_box_regions, BoxRegion, recover_boundary, mesh_boolean, mesh_sized_conforming, mesh_cylinder, refine_to_size
+using .Mesh3D: tetrahedralize, tetrahedralize_multi, tetrahedralize_conforming, tets_per_region, mesh_box, mesh_box_regions, BoxRegion, mesh_boolean, mesh_sized_conforming, mesh_cylinder, refine_to_size
 using .RecoverCDT: recover_boundary_cdt, recover_partition_cdt, mesh_sized_cdt
 using .Optimize: smooth_laplacian, smooth_odt, smooth_optimize, remove_slivers, mesh_quality
 using .Heal: is_meshable
@@ -169,6 +169,9 @@ using .HighOrder: P2Mesh, P2SegMesh, P2TriMesh, p2_segmesh, p2_tetmesh,
 # Install Mesh3D's exact-recovery extension only after both modules and their
 # public types are available, avoiding a Mesh3D ↔ RecoverCDT include cycle.
 Mesh3D._recover_boundary_exact(surface::Mesh) = recover_boundary_cdt(surface)
+Mesh3D._recover_constrained_exact(surface::Mesh, points, segments, facets) =
+    RecoverCDT._recover_constrained(surface, points, segments, facets, RecoverCDT._recovery_limits(
+        "recover_constrained_cdt"), "recover_constrained_cdt")
 Mesh3D._recover_partition_exact(surfaces::AbstractVector{Mesh}) = recover_partition_cdt(surfaces)
 
 export mesh_volume, mesh_planar, mesh_sized_extrude, mesh_sized, refine_to_size, stage
@@ -245,7 +248,7 @@ export MathEvalField, MathEvalAnisoField, GradientField, LaplacianField, MeanFie
        MinAnisoField, IntersectAnisoField, AttractorAnisoCurveField, BoundaryLayerField,
        AutomaticMeshSizeField, ExternalProcessField
 export build_geo_size_field, build_geo_boundary_layer_fields
-export tetrahedralize, tetrahedralize_multi, tetrahedralize_conforming, tetrahedralize_conforming_exact, tets_per_region, mesh_box, mesh_box_regions, BoxRegion, recover_boundary, recover_boundary_cdt, recover_partition_cdt, mesh_sized_cdt, mesh_boolean, mesh_sized_conforming, mesh_cylinder, smooth_laplacian, smooth_odt, smooth_optimize, remove_slivers
+export tetrahedralize, tetrahedralize_multi, tetrahedralize_conforming, tets_per_region, mesh_box, mesh_box_regions, BoxRegion, recover_boundary_cdt, recover_partition_cdt, mesh_sized_cdt, mesh_boolean, mesh_sized_conforming, mesh_cylinder, smooth_laplacian, smooth_odt, smooth_optimize, remove_slivers
 export P2Mesh, P2SegMesh, P2TriMesh, p2_segmesh, p2_tetmesh, p2_trimesh,
        p2_seg_length, p2_volume, p2_tri_area,
        write_msh_p2, curve_to_curve!, curve_to_cylinder!, curve_to_surface!,
@@ -588,10 +591,7 @@ Size-controlled tet mesh of the domain enclosed by an arbitrary closed triangula
 length `≤ hmax`; field sizing enforces each edge against the minimum field value sampled
 at its endpoints and midpoint. Two stages:
 
-1. **Fill** — [`tetrahedralize`](@ref) (Delaunay + ray-cast interior classification)
-   gives a valid conforming tet mesh of the domain; if that is not watertight (a
-   non-convex boundary the Delaunay restriction misses), [`recover_boundary`](@ref) is
-   used instead.
+1. **Fill** — [`tetrahedralize`](@ref) gives a valid conforming tet mesh of the domain.
 2. **Size** — [`refine_to_size`](@ref) longest-edge-bisects the fill until every edge is
    `≤ hmax`. Bisection is conforming, validity/volume-preserving, and terminating, so the
    result is a valid, watertight, conforming mesh with `maxedge ≤ hmax` at the domain's
@@ -702,24 +702,22 @@ function _classification_overlap2(face,source)
     return _classification_area2(polygon)
 end
 
-function _classified_boundary_face(volume,surface,face,caller)
+using .MeshPointLocation: BoxTree, any_box_hit
+function _surface_triangle_tree(surface)
+    corners=[ntuple(i->MeshTypes.node(surface,surface.tris[i,t]),3) for t in axes(surface.tris,2)]
+    return BoxTree([min.(c...) for c in corners],[max.(c...) for c in corners])
+end
+
+function _classified_boundary_face(volume,surface,face,caller;triangles=_surface_triangle_tree(surface))
     points=ntuple(i->MeshTypes.node(volume,face[i]),3)
-    drop=if Predicates.orient2(((p[2],p[3]) for p in points)...)!=0
-        1
-    elseif Predicates.orient2(((p[1],p[3]) for p in points)...)!=0
-        2
-    else
-        3
-    end
+    drop=Mesh3D._rb_drop(points...)
     projected=ntuple(i->Mesh3D._rbproj2(Rational{BigInt}.(points[i]),drop),3)
     target=_classification_area2(projected)
     covered=zero(target);owner=nothing;winding=0
-    lo=ntuple(d->minimum(p[d] for p in points),3)
-    hi=ntuple(d->maximum(p[d] for p in points),3)
-    for t in axes(surface.tris,2)
+    near=Int[]
+    any_box_hit(t->(push!(near,t);false),triangles,min.(points...),max.(points...))
+    for t in sort!(near)
         source=ntuple(i->MeshTypes.node(surface,surface.tris[i,t]),3)
-        any(d->maximum(p[d] for p in source)<lo[d] ||
-               minimum(p[d] for p in source)>hi[d],1:3) && continue
         all(p->Predicates.orient3(points...,p)==0,source) || continue
         projected_source=ntuple(i->Mesh3D._rbproj2(Rational{BigInt}.(source[i]),drop),3)
         overlap=_classification_overlap2(projected,projected_source)
@@ -760,9 +758,10 @@ function _attach_surface_classification(volume::Mesh,surface::Mesh,
     if size(surface.segs,2)>0
         edges=MeshTypes.unique_edges(Matrix{Int32}(undef,3,0),volume.tets)
         xs=volume.coords[1,:];ys=volume.coords[2,:];zs=volume.coords[3,:]
+        points=Mesh3D._rb_point_tree(xs,ys,zs)
         for s in axes(surface.segs,2)
             a=mapping[surface.segs[1,s]];b=mapping[surface.segs[2,s]]
-            chain=Mesh3D._rb_subsegments(xs,ys,zs,a,b,size(volume.coords,2))
+            chain=Mesh3D._rb_subsegments(points,xs,ys,zs,a,b)
             for edge in chain
                 MeshTypes._sort2(edge...) in edges || throw(ErrorException(
                     "$caller: surface segment $s is not represented by tetrahedron edges"))
@@ -784,8 +783,9 @@ function _attach_surface_classification(volume::Mesh,surface::Mesh,
             delete!(boundary,key)
         end
     end
+    triangles=_surface_triangle_tree(surface)
     for face in sort!(collect(boundary))
-        oriented,tag=_classified_boundary_face(volume,surface,face,caller)
+        oriented,tag=_classified_boundary_face(volume,surface,face,caller;triangles)
         push!(faces,oriented);push!(face_tags,tag)
     end
     F=Matrix{Int32}(undef,3,length(faces))
@@ -800,12 +800,10 @@ function _attach_surface_classification(volume::Mesh,surface::Mesh,
 end
 
 # Fill a closed PLC without ever accepting a convex-hull cap as its boundary.
-# `tetrahedralize` owns the restriction, star-shaped fan, exact-CDT recovery, and
-# bounded Float64 fallback, and returns only after Mesh3D's exact geometric gate.
-function _conforming_fill(surface::Mesh; caller::AbstractString,
-                          rng_seed::Integer=1, optimize::Bool=false)
+# `tetrahedralize` returns only after Mesh3D's exact geometric gate.
+function _conforming_fill(surface::Mesh; caller::AbstractString)
     try
-        return tetrahedralize(surface; rng_seed=rng_seed, optimize=optimize)
+        return tetrahedralize(surface)
     catch err
         err isa InterruptException && rethrow()
         if err isa ArgumentError
@@ -822,34 +820,30 @@ end
 
 """
     mesh_volume(surface; smooth=true, smooth_iters=5, optimize=false,
-                rng_seed=1, check=true) -> Mesh
+                check=true) -> Mesh
 
 Robust volume mesh of the closed triangulated `surface`, with the "always-valid or
 explicit blocker" contract: the surface is first screened by [`is_meshable`](@ref)
 (unless `check=false`); a defect raises an `ArgumentError` carrying the precise
-[`Tessella.Heal.SurfaceReport`](@ref) — never a silent bad mesh. Otherwise an initial
-[`tetrahedralize`](@ref) fill must pass the exact PLC-boundary conformity gate; a
-non-conforming convex-hull cap falls through [`recover_boundary`](@ref) and then
-[`recover_boundary_cdt`](@ref). If `smooth`, the conforming fill is Laplacian-smoothed
+[`Tessella.Heal.SurfaceReport`](@ref) — never a silent bad mesh. Otherwise
+[`tetrahedralize`](@ref) fills it. If `smooth`, the conforming fill is Laplacian-smoothed
 ([`smooth_laplacian`](@ref)). `smooth`, `optimize`, and `check` are Boolean;
-`smooth_iters` is nonnegative and `rng_seed` must fit the platform `Int` range.
+`smooth_iters` is nonnegative.
 The result is `validate`-checked before return.
 """
 function mesh_volume(surface::Mesh; smooth=true, smooth_iters=5,
-                     optimize=false, rng_seed=1, check=true)
+                     optimize=false, check=true)
     smooth isa Bool || throw(ArgumentError("mesh_volume: smooth must be Bool"))
     optimize isa Bool || throw(ArgumentError("mesh_volume: optimize must be Bool"))
     check isa Bool || throw(ArgumentError("mesh_volume: check must be Bool"))
     iterations = _pipeline_limit(smooth_iters, "mesh_volume", "smooth_iters")
-    seed = _pipeline_seed(rng_seed, "mesh_volume", typemax(Int))
     if check
         ok, report = is_meshable(surface)
         ok || throw(ArgumentError("mesh_volume: input surface is not meshable — " *
                                   join(report.messages, "; ")))
     end
-    m = check ? _conforming_fill(surface; caller="mesh_volume", rng_seed=seed,
-                                 optimize=optimize) :
-                tetrahedralize(surface; rng_seed=seed, optimize=optimize, check=false)
+    m = check ? _conforming_fill(surface; caller="mesh_volume") :
+                tetrahedralize(surface; check=false)
     smooth && (m = smooth_laplacian(m; iters=iterations))
     # optimization-based (min-dihedral) smoothing targets slivers the mean-smoother and
     # topological flips leave behind; only in the optimize path (it is a local search).

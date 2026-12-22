@@ -108,7 +108,7 @@ end
         surface = mesh_boolean(a, b, operation)
         @test isempty(first(boundary_edges(surface.tris)))
         @test enclosed(surface) ≈ expected rtol=1e-9
-        @test validate(recover_boundary(surface)).ok
+        @test validate(tetrahedralize(surface)).ok
     end
     @test_throws ArgumentError mesh_boolean(A, bore, :foo)
     @test_throws ArgumentError mesh_boolean(Mesh(A.coords; tris=A.tris[:, 1:end-1]), bore, :union)

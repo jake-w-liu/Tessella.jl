@@ -52,19 +52,6 @@ function _brep_coplanar_drop_axis(T)
     return argmin(spans)
 end
 
-@inline function _brep_on_seg_2d(a,b,p)
-    return min(a[1],b[1])<=p[1]<=max(a[1],b[1]) && min(a[2],b[2])<=p[2]<=max(a[2],b[2])
-end
-function _brep_segs_intersect_2d(a,b,c,d)
-    s1=orient2(a,b,c);s2=orient2(a,b,d)
-    s3=orient2(c,d,a);s4=orient2(c,d,b)
-    s1*s2<0 && s3*s4<0 && return true
-    s1==0 && _brep_on_seg_2d(a,b,c) && return true
-    s2==0 && _brep_on_seg_2d(a,b,d) && return true
-    s3==0 && _brep_on_seg_2d(c,d,a) && return true
-    s4==0 && _brep_on_seg_2d(c,d,b) && return true
-    return false
-end
 # Closed-triangle containment in the plane; false for degenerate triangles
 # (their edges carry every real contact through the segment tests).
 function _brep_point_in_tri_2d(p,T)
@@ -1486,7 +1473,7 @@ function _brep_assembly(records,fill_solids,caller;joint_fill::Bool=false)
     parts=Mesh[];shells=Matrix{Int32}[]
     if fill_solids && (!isempty(nested) || joint_fill)
         order=sortperm(depth;rev=true)
-        joint=tetrahedralize_conforming_exact(
+        joint=tetrahedralize_conforming(
             [records[i].surface for i in order])
         for (r,record) in enumerate(records)
             validate(record.surface).ok || throw(ArgumentError(

@@ -412,8 +412,7 @@ function _model_volume_geometry_production(mesh,births,caller)
 end
 
 function _model_native_initial_delaunay_fill(surface::Mesh,order,options,caller;
-                                             births=nothing,kernel_output=nothing,
-                                             build_mesh::Bool=true)
+                                             births=nothing,kernel_output=nothing)
     length(order)==nnodes(surface) && sort(collect(order))==collect(1:nnodes(surface)) ||
         throw(ArgumentError("$caller: native initial boundary order is not a complete row permutation"))
     points=NTuple{3,Float64}[_model_mesh_coordinate(surface,row) for row in order]
@@ -434,24 +433,7 @@ function _model_native_initial_delaunay_fill(surface::Mesh,order,options,caller;
         births.element_high_water=Base.checked_add(births.element_high_water,temporary)
     end
     kernel_output===nothing || (kernel_output[]=kernel)
-    build_mesh || return nothing
-    return _model_native_kernel_mesh(surface,order,cells)
-end
-
-# The kernel's real cells as a Mesh on the surface rows, each cell oriented
-# positively. Only needed when the TetGen pass refuses the Region.
-function _model_native_kernel_mesh(surface::Mesh,order,cells::AbstractMatrix)
-    mapped=Matrix{Int32}(undef,4,size(cells,2))
-    for column in axes(cells,2)
-        vertices=ntuple(slot->Int32(order[cells[slot,column]]),4)
-        sign=ModelNativeInitialTet.orient3(
-            (_model_mesh_coordinate(surface,row) for row in vertices)...)
-        sign>0 && (vertices=(vertices[2],vertices[1],vertices[3],vertices[4]))
-        for slot in 1:4
-            mapped[slot,column]=vertices[slot]
-        end
-    end
-    return Mesh(surface.coords;tets=mapped)
+    return nothing
 end
 
 # Gmsh's initial set includes actual embedded GVertex/GEdge/GFace products.
@@ -557,21 +539,13 @@ function _model_apply_orientation_flips!(m,changes)
 end
 
 # Gmsh's TetGen/BR region pass (reconstruct, recover, carve, recoverdelaunay,
-# optimizemesh) on the native Delaunay kernel. The switch exists for
-# comparisons against the earlier fill; the pass is Gmsh's and is on.
-const _MODEL_NATIVE_TETGEN_BR=Ref(true)
-_model_native_tetgen_br_region(kernel,facets)=ModelNativeTetgenArena.BR.region(kernel,facets)
+# optimizemesh) on the native Delaunay kernel.
+_model_native_tetgen_br_region(kernel,facets;kwargs...)=ModelNativeTetgenArena.BR.region(kernel,facets;kwargs...)
 
-# The pass on the kernel's own rows; `nothing` when the switch is off, when the
-# Region has inputs the port does not model (embedded faces, extra interior
-# points), or when its boundary needs flips or Steiner points to be recovered.
+# The pass on the kernel's own rows; `nothing` when an input needs Steiner points. `cover` are the embedded segments and facets.
 # Steiner points are appended after the surface rows in TetGen's point order.
-function _model_native_tetgen_br_fill(surface,order,kernel,caller;protected_facets=nothing,
-                                      interior_points=nothing,tetgen_flip=nothing,
-                                      tetgen_surface=nothing)
-    _MODEL_NATIVE_TETGEN_BR[] || return nothing
-    protected_facets===nothing || isempty(protected_facets) || return nothing
-    interior_points===nothing || isempty(interior_points) || return nothing
+function _model_native_tetgen_br_fill(surface,order,kernel,caller;cover=nothing,
+                                      tetgen_flip=nothing,tetgen_surface=nothing)
     inverse=Vector{Int32}(undef,length(order))
     for (native,row) in enumerate(order);inverse[row]=Int32(native);end
     flip=tetgen_flip!==nothing && length(tetgen_flip)==size(surface.tris,2)
@@ -587,8 +561,12 @@ function _model_native_tetgen_br_fill(surface,order,kernel,caller;protected_face
     if tetgen_surface!==nothing && length(tetgen_surface)==length(facets) && !issorted(tetgen_surface)
         facets=facets[sortperm(tetgen_surface;alg=Base.Sort.DEFAULT_STABLE)]
     end
+    native(rows)=map(row->inverse[row],rows)
     result=try
-        _model_native_tetgen_br_region(kernel,facets)
+        cover===nothing ? _model_native_tetgen_br_region(kernel,facets) :
+            _model_native_tetgen_br_region(kernel,facets;
+                embedded=NTuple{3,Int32}[native(f) for part in cover.facets for f in part],
+                segments=NTuple{2,Int32}[native(s) for part in cover.segments for s in part])
     catch error
         error isa ModelNativeTetgenArena.Unsupported || rethrow()
         return nothing
@@ -621,8 +599,8 @@ end
 # result is kept for the group's other Regions in this generate. Returns the
 # initial fill of `t` on its own input rows, or `nothing` for a lone Region
 # without embedded faces (its own pass is the same) and for inputs the group
-# pass does not model (embedded Curves or Points, Steiner points, a Region
-# its components do not match). The switch exists for comparisons against
+# pass does not model (Steiner points, a Region its components do not match).
+# The switch exists for comparisons against
 # the per-Region pass.
 const _MODEL_NATIVE_GROUP_FILL=Ref(true)
 
@@ -673,13 +651,6 @@ function _model_volume_pass(input::_ModelMeshAuthority)
     return pass
 end
 
-function _model_volume_embeds_only_faces(m,r::Int)
-    for (d,_) in get(m.embeds,(3,r),NTuple{2,Int}[])
-        d==2 || return false
-    end
-    return true
-end
-
 function _model_volume_embeds_a_face(m,r::Int)
     for (d,_) in get(m.embeds,(3,r),NTuple{2,Int}[])
         d==2 && return true
@@ -697,8 +668,7 @@ function _model_native_group_fill(m,t,caller;_mesh_input,options,births,initial_
     run=get(runs,group,nothing)
     if run===nothing
         cells=try
-            all(r->_model_volume_embeds_only_faces(m,r),group) ?
-                _model_native_group_cells(m,group,caller;_mesh_input,options,births) : nothing
+            _model_native_group_cells(m,group,caller;_mesh_input,options,births)
         catch error
             error isa ModelNativeTetgenArena.Unsupported || rethrow()
             nothing
@@ -764,6 +734,21 @@ function _model_native_group_cells(m,group::Vector{Int},caller;_mesh_input,optio
             push!(faces,flipped ? (a,c,b) : (a,b,c));push!(marks,s)
         end
     end
+    # The embedded Points and the cells of the embedded Curves.
+    lines=NTuple{2,UInt64}[]
+    for r in group, (d,e) in get(m.embeds,(3,r),NTuple{2,Int}[])
+        d==2 && continue
+        product=_model_mesh_product(_mesh_input,d,e;caller,producer_order=true,shared=true)
+        product isa MixedMesh && product.entity_data!==nothing || return nothing
+        uid=product.entity_data.external_node_tags
+        for row in 1:nnodes(product)
+            coordinate[uid[row]]=_model_mesh_coordinate(product,row)
+        end
+        for block in product.blocks
+            block.msh==1 || continue
+            append!(lines,(uid[a],uid[b]) for (a,b) in eachcol(block.nodes))
+        end
+    end
     uids=sort!(collect(keys(coordinate)))
     native=Dict{UInt64,Int32}()
     sizehint!(native,length(uids))
@@ -775,12 +760,15 @@ function _model_native_group_cells(m,group::Vector{Int},caller;_mesh_input,optio
     end
     kernel_ref=Ref{ModelNativeInitialTet.Kernel}()
     _model_native_initial_delaunay_fill(Mesh(coords),collect(1:length(uids)),options,caller;
-        births,kernel_output=kernel_ref,build_mesh=false)
+        births,kernel_output=kernel_ref)
     facets=Vector{NTuple{3,Int32}}(undef,length(faces))
     for (i,f) in enumerate(faces)
         facets[i]=(native[f[1]],native[f[2]],native[f[3]])
     end
-    result=ModelNativeTetgenArena.BR.region_group(kernel_ref[],facets,marks,barrier)
+    points=NTuple{3,Float64}[Tuple(x) for x in eachcol(coords)]
+    segments=NTuple{2,Int32}[s for (a,b) in unique!(lines)
+                             for s in _split_at_points(points,(native[a],native[b]))]
+    result=ModelNativeTetgenArena.BR.region_group(kernel_ref[],facets,marks,barrier;segments)
     isempty(result.steiner) || return nothing
     # getRegionFromBoundingFaces: a component is the Region whose faces are
     # exactly the bounding faces it touches; any other is void.
@@ -801,38 +789,6 @@ function _model_native_group_cells(m,group::Vector{Int},caller;_mesh_input,optio
         push!(cells[r],(uids[cell[1]],uids[cell[2]],uids[cell[3]],uids[cell[4]]))
     end
     return cells
-end
-
-function _model_native_recovered_volume_fill(surface,order,kernel,caller;protected_facets=nothing)
-    inverse=Vector{Int32}(undef,length(order))
-    for (native,row) in enumerate(order);inverse[row]=Int32(native);end
-    facets=NTuple{3,Int32}[(inverse[surface.tris[1,column]],
-        inverse[surface.tris[2,column]],inverse[surface.tris[3,column]])
-        for column in axes(surface.tris,2)]
-    recovered=ModelNativeTetgenArena.recover_convex(kernel,facets)
-    if protected_facets!==nothing
-        for face in protected_facets
-            bound=ntuple(i->inverse[face[i]],3)
-            ModelNativeTetgenArena.recoverface!(recovered.arena,bound)
-            for i in 1:3
-                push!(recovered.arena.protected_segments,
-                    ModelNativeTetgenArena.edgekey(bound[i],bound[mod1(i+1,3)]))
-            end
-        end
-    end
-    ModelNativeTetgenArena.improve_quality32!(recovered.arena)
-    ModelNativeTetgenArena.consistency(recovered.arena) || throw(ArgumentError(
-        "$caller: native recovered quality flips lost reciprocal face bonds"))
-    ordered_cells,_=ModelNativeTetgenArena.real_cells(recovered.arena)
-    cells=Matrix{Int32}(undef,4,length(ordered_cells))
-    for (column,cell) in enumerate(ordered_cells)
-        vertices=ntuple(slot->Int32(order[cell[slot]]),4)
-        sign=ModelNativeInitialTet.orient3(
-            (_model_mesh_coordinate(surface,row) for row in vertices)...)
-        sign>0 && (vertices=(vertices[2],vertices[1],vertices[3],vertices[4]))
-        for slot in 1:4;cells[slot,column]=vertices[slot];end
-    end
-    return Mesh(surface.coords;tets=cells)
 end
 
 # Actual lower cell labels bind their vertices through UID, independently of
@@ -1141,6 +1097,8 @@ end
 #     rounded ~1 ulp off its supporting plane);
 #   * every lost Curve cell is recovered as a chain of tet edges over the
 #     same segment;
+#   * the pieces of embedded cells are known from the fill (`cover`, one entry
+#     per embedded face and per edge of `constraints`), not searched for;
 #   * each recovery-born boundary vertex is assigned its owning entity —
 #     (1, Curve) on a realized crease chain, else the single Surface whose
 #     region contains it (the smallest tag when coplanar siblings share an
@@ -1197,12 +1155,15 @@ end
 # `_model_native_volume_input_constraints`, carrying the product rows (for
 # parameter interpolation) and physical tags. Without it (bare-constraint
 # unit tests) every entry is treated as its own linear cell.
-function _model_volume_wb_constraint_cells(volume,constraints,geometry,authority,caller)
+function _model_volume_wb_constraint_cells(volume,constraints,geometry,authority,caller;
+                                           embedded::Bool=false)
+    declared=embedded ? vcat(constraints.outer_faces,constraints.embedded_faces) :
+        constraints.outer_faces
     surfaces=Dict{Int,Vector{NamedTuple}}()
     curves=Dict{Int,Vector{NamedTuple}}()
     surface_order=Int[];curve_order=Int[]
     if authority===nothing
-        for (surface,label,face) in constraints.outer_faces
+        for (surface,label,face) in declared
             haskey(surfaces,surface) || push!(surface_order,surface)
             push!(get!(surfaces,surface,NamedTuple[]),
                 (label=label,msh=2,conn=Int32[face...],faces=[face],
@@ -1221,7 +1182,7 @@ function _model_volume_wb_constraint_cells(volume,constraints,geometry,authority
         throw(ArgumentError("$caller: actual Volume[$volume] lacks unique initial row bindings"))
     rows=Dict(uid=>Int32(row) for (row,uid) in enumerate(tags))
     slabels=Dict{Int,Set{UInt64}}();clabels=Dict{Int,Set{UInt64}}()
-    for (surface,label,_) in constraints.outer_faces
+    for (surface,label,_) in declared
         push!(get!(slabels,surface,Set{UInt64}()),label)
     end
     for (curve,label,_) in constraints.edges
@@ -1382,34 +1343,47 @@ end
 
 function _model_native_volume_boundary_writeback!(m,volume,mesh::Mesh,constraints,
                                                  geometry,authority,births,
-                                                 caller;persist::Bool=true)
+                                                 caller;persist::Bool=true,cover=nothing)
     single=_single_tet_faces(mesh.tets)
     declared=Set(_sorted_face3(face...) for (_,_,face) in constraints.outer_faces)
     # The usual case: the boundary is the declared cells, nothing to write back.
-    length(single)==length(declared) && all(in(declared),single) && return constraints,nothing
+    divided_faces=cover!==nothing && any(part->length(part)!=1,cover.facets)
+    divided_edges=cover!==nothing && any(part->length(part)!=1,cover.segments)
+    length(single)==length(declared) && all(in(declared),single) &&
+        !divided_faces && !divided_edges && return constraints,nothing
     boundary=Set(single)
+    # The faces of the divided embedded faces, with the triangle each is part of.
+    inner=Dict{NTuple{3,Int32},Tuple{Int,NTuple{3,Int32}}}()
+    divided_faces && for ((surface,_,parent),part) in zip(constraints.embedded_faces,cover.facets)
+        for face in part;inner[_sorted_face3(face...)]=(surface,parent);end
+    end
+    inner_surfaces=Set(first(owner) for owner in values(inner))
     input_rows=nnodes(geometry.surface)
     RB=Rational{BigInt}
     pts=RecoverCDT.RBv[(RB(mesh.coords[1,row]),RB(mesh.coords[2,row]),
                         RB(mesh.coords[3,row])) for row in 1:nnodes(mesh)]
-    scale=isempty(mesh.coords) ? 1.0 : max(1.0,maximum(abs,mesh.coords))
-    plane_tol=1e-9*scale
+    plane_tol=_rounding_tolerance(mesh)
     budget=RecoverCDT._RecoveryBudget(typemax(Int)÷4,typemax(Int)÷4,String(caller))
     surface_cells,curve_cells,surface_order,curve_order=
-        _model_volume_wb_constraint_cells(volume,constraints,geometry,authority,caller)
+        _model_volume_wb_constraint_cells(volume,constraints,geometry,authority,caller;
+                                          embedded=divided_faces)
     # Kept cells contribute their folded faces literally; dropped cells leave
     # their region to the recovered children.
     kept_faces=Set{NTuple{3,Int32}}()
     kept_cell=Dict{Tuple{Int,Int},Bool}()     # (surface, cell index) => kept
     for (surface,cells) in surface_cells
         for (index,cell) in enumerate(cells)
-            kept=all(face->_sorted_face3(face...) in boundary,cell.faces)
+            kept=all(cell.faces) do face
+                key=_sorted_face3(face...)
+                surface in inner_surfaces ? haskey(inner,key) : key in boundary
+            end
             kept_cell[(surface,index)]=kept
             kept && foreach(face->push!(kept_faces,_sorted_face3(face...)),cell.faces)
         end
     end
     extra=setdiff(boundary,kept_faces)
-    isempty(extra) && return constraints,nothing
+    divided=setdiff(keys(inner),kept_faces)
+    isempty(extra) && isempty(divided) && !divided_edges && return constraints,nothing
     # Exact coplanar regions per declared surface (folded-facet input).
     regions=Dict{Int,Vector{RecoverCDT.Region}}()
     for surface in surface_order
@@ -1419,12 +1393,18 @@ function _model_native_volume_boundary_writeback!(m,volume,mesh::Mesh,constraint
     end
     face_owner=Dict{NTuple{3,Int32},Int}()
     face_region=Dict{NTuple{3,Int32},RecoverCDT.Region}()
+    for face in divided
+        surface,parent=inner[face]
+        face_owner[face]=surface
+        face_region[face]=only(RecoverCDT.build_regions(pts,[Int.(parent)]))
+    end
     for face in sort!(collect(extra))
         center=((pts[Int(face[1])][1]+pts[Int(face[2])][1]+pts[Int(face[3])][1])//3,
                 (pts[Int(face[1])][2]+pts[Int(face[2])][2]+pts[Int(face[3])][2])//3,
                 (pts[Int(face[1])][3]+pts[Int(face[2])][3]+pts[Int(face[3])][3])//3)
         found=0
         for surface in surface_order
+            surface in inner_surfaces && continue
             for region in regions[surface]
                 all(v->_model_volume_wb_on_plane(region.plane,pts[Int(v)],plane_tol),
                     face) || continue
@@ -1446,23 +1426,25 @@ function _model_native_volume_boundary_writeback!(m,volume,mesh::Mesh,constraint
     tet_edges=_tet_edge_set(mesh)
     chain_children=Dict{Tuple{Int,UInt64},Vector{Tuple{Int32,Int32}}}()
     chain_nodes=Dict{Int32,Int}()
+    known=Dict{Tuple{Int,UInt64},Vector{Tuple{Int32,Int32}}}()
+    cover===nothing || for ((curve,label,_),part) in zip(constraints.edges,cover.segments)
+        append!(get!(known,(curve,label),Tuple{Int32,Int32}[]),part)
+    end
+    tolerance=_rounding_tolerance(mesh)
     for curve in curve_order
         for cell in curve_cells[curve]
             u,v=cell.conn
             minmax(u,v) in tet_edges && continue
-            p,q=_pt3(mesh,u),_pt3(mesh,v)
-            seg=(q[1]-p[1],q[2]-p[2],q[3]-p[3])
-            length2=seg[1]*seg[1]+seg[2]*seg[2]+seg[3]*seg[3]
-            chain=Int32[u]
-            for row in 1:nnodes(mesh)
-                (row==u || row==v) && continue
-                _on_segment3(_pt3(mesh,row),p,q;atol=1e-9) || continue
-                push!(chain,Int32(row))
+            links=get(known,(curve,cell.label),nothing)
+            if links===nothing
+                p,q=_pt3(mesh,u),_pt3(mesh,v)
+                chain=Int32[row for row in 1:nnodes(mesh) if row!=u && row!=v &&
+                            _on_segment3(_pt3(mesh,row),p,q;atol=tolerance)]
+                sort!(chain;by=row->sum((_pt3(mesh,row).-p).*(q.-p)))
+                chain=Int32[u;chain;v]
+            else
+                chain=push!(Int32[first(link) for link in links],last(last(links)))
             end
-            push!(chain,v)
-            sort!(chain;by=row->(mesh.coords[1,row]-p[1])*seg[1]+
-                                (mesh.coords[2,row]-p[2])*seg[2]+
-                                (mesh.coords[3,row]-p[3])*seg[3])
             for i in 1:(length(chain)-1)
                 minmax(chain[i],chain[i+1]) in tet_edges || throw(ArgumentError(
                     "$caller: Volume[$volume] Curve[$curve] Line cell " *
@@ -1516,17 +1498,19 @@ function _model_native_volume_boundary_writeback!(m,volume,mesh::Mesh,constraint
         push!(get!(children,surface,NTuple{3,Int32}[]),oriented)
     end
     new_outer=Tuple{Int,UInt64,NTuple{3,Int32}}[]
+    new_embedded=divided_faces ? similar(new_outer,0) : constraints.embedded_faces
     surfaces_out=Dict{Int,Vector{Tuple{Int,Vector{Int32},UInt64}}}()
     replaced=Dict{Tuple{Int,Int32},Set{Tuple}}()
     added=Dict{Tuple{Int,Int32},Vector{Tuple{Int,Vector{Int32},UInt64,Int32}}}()
     for surface in surface_order
         cells=surface_cells[surface];out=Tuple{Int,Vector{Int32},UInt64}[]
         dropped_cells=NamedTuple[]
+        listed=surface in inner_surfaces ? new_embedded : new_outer
         for (index,cell) in enumerate(cells)
             if kept_cell[(surface,index)]
                 push!(out,(cell.msh,cell.conn,cell.label))
                 for face in cell.faces
-                    push!(new_outer,(surface,cell.label,face))
+                    push!(listed,(surface,cell.label,face))
                 end
             else
                 push!(dropped_cells,cell)
@@ -1538,7 +1522,7 @@ function _model_native_volume_boundary_writeback!(m,volume,mesh::Mesh,constraint
             label=mint!()
             physical=_model_volume_wb_parent_physical(mesh,face,dropped_cells)
             push!(out,(2,Int32[face[1],face[2],face[3]],label))
-            push!(new_outer,(surface,label,face))
+            push!(listed,(surface,label,face))
             push!(get!(added,(2,Int32(surface)),
                        Tuple{Int,Vector{Int32},UInt64,Int32}[]),
                   (2,Int32[face[1],face[2],face[3]],label,physical))
@@ -1577,7 +1561,7 @@ function _model_native_volume_boundary_writeback!(m,volume,mesh::Mesh,constraint
     for (curve,label,edge) in constraints.edges
         curve in processed || push!(new_edges,(curve,label,edge))
     end
-    new_constraints=(outer_faces=new_outer,embedded_faces=constraints.embedded_faces,
+    new_constraints=(outer_faces=new_outer,embedded_faces=new_embedded,
                      edges=new_edges)
     receipt=_ModelVolumeBoundaryWriteback(new_constraints,nodes,node_params,
                                           surfaces_out,curves_out,replaced,added)

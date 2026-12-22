@@ -115,20 +115,6 @@ end
     return p,w
 end
 
-@inline function _affine_apply(t::_AffineTransform, p::NTuple{3,Float64})
-    (a,b,c,d,e,f,g,h,i)=t.linear
-    return (fma(c,p[3],fma(a,p[1],b*p[2]))+t.offset[1],
-            fma(f,p[3],fma(d,p[1],e*p[2]))+t.offset[2],
-            fma(i,p[3],fma(g,p[1],h*p[2]))+t.offset[3])
-end
-
-@inline function _linear_apply(t::_AffineTransform, v::NTuple{3,Float64})
-    (a,b,c,d,e,f,g,h,i)=t.linear
-    return (fma(c,v[3],fma(a,v[1],b*v[2])),
-            fma(f,v[3],fma(d,v[1],e*v[2])),
-            fma(i,v[3],fma(g,v[1],h*v[2])))
-end
-
 @inline _dot(a::NTuple{3,Float64},b::NTuple{3,Float64}) =
     fma(a[3],b[3],fma(a[1],b[1],a[2]*b[2]))
 

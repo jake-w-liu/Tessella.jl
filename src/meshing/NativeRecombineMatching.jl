@@ -89,12 +89,6 @@ function _primary_weighted_graph(coords,triangles;
     return _PrimaryWeightedGraph(edges,physical)
 end
 
-function _primary_weighted_matching(coords,triangles;kwargs...)
-    graph=_primary_weighted_graph(coords,triangles;kwargs...)
-    matching=ordered_perfect_matching(size(triangles,2),graph.edges)
-    return (graph=graph,matching=matching)
-end
-
 @inline function _primary_unit3(vector)
     length=sqrt(_dot3(vector,vector))
     length==0.0 && return vector

@@ -1262,22 +1262,6 @@ end
 # Facet key invariant to node ordering within the facet.
 _facet_key(facet::Vector{UInt64})=Tuple(sort(facet))
 
-# Edge key for facet-adjacency grouping (shared `dim-2` features).
-function _facet_subfacets(msh_type::Int,facet::Vector{UInt64})
-    # Facet adjacency uses shared corner pairs for surface cells and shared
-    # endpoints for segments; higher dims use shared edges of the facet.
-    if length(facet)<=2
-        return [Tuple(sort(facet[i:i])) for i in eachindex(facet)]
-    end
-    edges=NTuple{2,UInt64}[]
-    n=length(facet)
-    for i in 1:n
-        a=facet[i];b=facet[mod1(i+1,n)]
-        push!(edges,a<b ? (a,b) : (b,a))
-    end
-    return edges
-end
-
 # `(cells, cell_types)` pairs for every record element living on `dim`.
 function _record_dim_cells(record::DiscreteEntity,dim::Int)
     cells=Vector{UInt64}[]
@@ -2820,180 +2804,11 @@ end
 # group. The native integer backend retains oriented cellular boundaries and computes
 # integral representatives relative to the subdomain closure.
 
-# Canonical simplex cells (node-tag tuples, sorted) decomposing one element.
-function _homology_simplices(msh_type::Int,nodes::Vector{UInt64},
-                             caller::AbstractString)
-    family=msh_family(msh_type)
-    family===:pnt && return NTuple{1,UInt64}[(nodes[1],)]
-    family===:lin && return NTuple{2,UInt64}[Tuple(sort!(UInt64[nodes[1],
-                                                        nodes[2]]))]
-    if family===:tri
-        return NTuple{3,UInt64}[Tuple(sort!(UInt64[nodes[1],nodes[2],
-                                                nodes[3]]))]
-    end
-    if family===:qua
-        a,b,c,d=nodes[1],nodes[2],nodes[3],nodes[4]
-        corners=UInt64[a,b,c,d]
-        position=argmin(corners)
-        if position==1 || position==3
-            return NTuple{3,UInt64}[Tuple(sort!(UInt64[a,b,c])),
-                                   Tuple(sort!(UInt64[a,c,d]))]
-        end
-        return NTuple{3,UInt64}[Tuple(sort!(UInt64[a,b,d])),
-                               Tuple(sort!(UInt64[b,c,d]))]
-    end
-    family===:tet && return NTuple{4,UInt64}[Tuple(sort!(UInt64[
-        nodes[1],nodes[2],nodes[3],nodes[4]]))]
-    throw(ArgumentError(
-        "$caller: elements of type $msh_type cannot be decomposed " *
-        "into simplicial homology cells"))
-end
-
-# GF(2) column reduction: eliminate `column` by registered pivot columns
-# (`row => pivot column`). Returns the new pivot row, or 0 when the column
-# reduced to zero.
-function _gf2_eliminate!(column::Set{Int},pivots::Dict{Int,Set{Int}})
-    while !isempty(column)
-        row=maximum(column)
-        pivot=get(pivots,row,nothing)
-        pivot===nothing && return row
-        symdiff!(column,pivot)
-    end
-    return 0
-end
-
 # Boundary faces (sorted tuples, one vertex dropped each) of a simplex cell.
 function _cell_faces(cell::Tuple)
     n=length(cell)
     return Tuple[Tuple(cell[k] for k in 1:n if k!=j) for j in 1:n]
 end
-
-# Build the relative simplicial complex: closure of `domain` element
-# decompositions minus the closure of `subdomain`'s. `cells` maps each entity
-# to `(msh_type, node_tags)` element pairs. Returns per-dimension sorted cell
-# lists (0..3).
-function _homology_complex(cells::Dict{Tuple{Int,Int},
-                                     Vector{Tuple{Int32,Vector{UInt64}}}},
-                           domain::Set{Tuple{Int,Int}},
-                           subdomain::Set{Tuple{Int,Int}},
-                           caller::AbstractString)
-    # Upstream's `ChainComplex` is fixed at dimensions 0:4 — the empty top
-    # level lets `complex[k+2]` serve as the boundary target for k=3.
-    dom=[Set{Tuple}() for _ in 0:4]
-    sub=[Set{Tuple}() for _ in 0:4]
-    for (key,elements) in cells
-        target=key in subdomain ? sub : key in domain ? dom : nothing
-        target===nothing && continue
-        for (msh_type,nodes) in elements
-            for simplex in _homology_simplices(Int(msh_type),nodes,caller)
-                d=length(simplex)-1
-                push!(target[d+1],simplex)
-                stack=Tuple[simplex]
-                while !isempty(stack)
-                    cell=pop!(stack)
-                    length(cell)==1 && continue
-                    for face in _cell_faces(cell)
-                        fd=length(face)-1
-                        face in target[fd+1] && continue
-                        push!(target[fd+1],face)
-                        push!(stack,face)
-                    end
-                end
-            end
-        end
-    end
-    relative=[setdiff(dom[d+1],sub[d+1]) for d in 0:4]
-    return [sort!(collect(relative[d+1])) for d in 0:4]
-end
-
-# GF(2) nullspace of the boundary map restricted to `cells_k` → `cells_km1`:
-# each generator is a set of indices into `cells_k` forming a cycle.
-function _homology_cycles(cells_km1::Vector{Tuple},cells_k::Vector{Tuple})
-    index=Dict{Tuple,Int}(cell=>i for (i,cell) in enumerate(cells_km1))
-    pivots=Dict{Int,Set{Int}}()
-    transforms=Dict{Int,Set{Int}}()
-    cycles=Vector{Set{Int}}()
-    for (j,cell) in enumerate(cells_k)
-        column=Set{Int}()
-        for face in _cell_faces(cell)
-            row=get(index,face,0)
-            row!=0 && push!(column,row)
-        end
-        transform=Set{Int}([j])
-        while !isempty(column)
-            row=maximum(column)
-            pivot=get(pivots,row,nothing)
-            if pivot===nothing
-                pivots[row]=column
-                transforms[row]=transform
-                break
-            end
-            symdiff!(column,pivot)
-            symdiff!(transform,transforms[row])
-        end
-        isempty(column) && push!(cycles,transform)
-    end
-    return cycles
-end
-
-# Pivot structure of the boundary map from (k+1)-cells to k-cells, used to
-# quotient cycles by boundaries.
-function _homology_boundary_pivots(cells_k::Vector{Tuple},
-                                   cells_kp1::Vector{Tuple})
-    index=Dict{Tuple,Int}(cell=>i for (i,cell) in enumerate(cells_k))
-    pivots=Dict{Int,Set{Int}}()
-    for cell in cells_kp1
-        column=Set{Int}()
-        for face in _cell_faces(cell)
-            row=get(index,face,0)
-            row!=0 && push!(column,row)
-        end
-        while !isempty(column)
-            row=maximum(column)
-            pivot=get(pivots,row,nothing)
-            pivot===nothing && (pivots[row]=column;break)
-            symdiff!(column,pivot)
-        end
-    end
-    return pivots
-end
-
-# Coboundary (transpose) pivots for cohomology representatives: images of
-# (k-1)-cells among k-cells.
-function _homology_coboundary_pivots(cells_km1::Vector{Tuple},
-                                     cells_k::Vector{Tuple})
-    pivots=Dict{Int,Set{Int}}()
-    for cell in cells_km1
-        column=Set{Int}()
-        for (j,kcell) in enumerate(cells_k)
-            _cell_contains(kcell,cell) && push!(column,j)
-        end
-        row=_gf2_eliminate!(column,pivots)
-        row!=0 && (pivots[row]=column)
-    end
-    return pivots
-end
-
-@inline _cell_contains(cell::Tuple,face::Tuple)=
-    length(face)==length(cell)-1 && issubset(face,cell)
-
-# Reduce each cycle against boundary pivots; surviving remainders are the
-# homology basis representatives.
-function _homology_quotient(cycles::Vector{Set{Int}},
-                            pivots::Dict{Int,Set{Int}})
-    generators=Set{Int}[]
-    for cycle in cycles
-        remainder=copy(cycle)
-        row=_gf2_eliminate!(remainder,pivots)
-        row==0 && continue
-        pivots[row]=remainder
-        push!(generators,remainder)
-    end
-    return generators
-end
-
-# MSH element type for a k-simplex cell.
-_homology_cell_type(cell::Tuple)=(15,1,2,4)[length(cell)]
 
 """
     compute_homology!(model, cells; requests=meshing.homology_requests)
@@ -3041,40 +2856,6 @@ function _homology_domain_string(domain,subdomain)
     s="{"*(isempty(domain) ? "0" : join(domain,","))*"}"
     isempty(subdomain) || (s*=",{"*join(subdomain,",")*"}")
     return s
-end
-
-# Cocycles of degree k: nullspace of the coboundary δ_k : k-cells → (k+1)-cells
-# (the transpose incidence). Each generator is a set of k-cell indices.
-function _homology_cocycles(cells_k::Vector{Tuple},cells_kp1::Vector{Tuple})
-    index=Dict{Tuple,Int}(cell=>i for (i,cell) in enumerate(cells_k))
-    incidence=Dict{Int,Set{Int}}()
-    for (row,kp1) in enumerate(cells_kp1)
-        for face in _cell_faces(kp1)
-            column=get(index,face,0)
-            column==0 && continue
-            push!(get!(Set{Int},incidence,column),row)
-        end
-    end
-    pivots=Dict{Int,Set{Int}}()
-    transforms=Dict{Int,Set{Int}}()
-    cycles=Vector{Set{Int}}()
-    for j in eachindex(cells_k)
-        column=copy(get(incidence,j,Set{Int}()))
-        transform=Set{Int}([j])
-        while !isempty(column)
-            row=maximum(column)
-            pivot=get(pivots,row,nothing)
-            if pivot===nothing
-                pivots[row]=column
-                transforms[row]=transform
-                break
-            end
-            symdiff!(column,pivot)
-            symdiff!(transform,transforms[row])
-        end
-        isempty(column) && push!(cycles,transform)
-    end
-    return cycles
 end
 
 # ---- generator consumption -------------------------------------------------

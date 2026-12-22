@@ -61,7 +61,7 @@ function public_run(workers)
    production=M.mesh_model_volume(working,1;_mesh_input=input,
     _mesh1d_options=options,_return_volume_production=true,
     _mesh_node_high_water=hn,_mesh_element_high_water=hc,
-    _extrude_working_model=true,_boundary_regrade=false)
+    _extrude_working_model=true)
    @test production.boundary_writeback!==nothing
    @test A._parallel_volume_remap_supported(production)
   end

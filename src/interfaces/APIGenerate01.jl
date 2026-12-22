@@ -639,9 +639,6 @@ end
 # The cells are the same, in the same order, with the same checks.
 const _Dim01CellSink=Union{Nothing,_Dim01CellColumns}
 
-_dim01_sink_length(::Nothing,assembly)=length(assembly.cells)
-_dim01_sink_length(columns::_Dim01CellColumns,assembly)=length(columns)
-
 # Cell `index` of the sink has this owner, type and node positions.
 function _dim01_sink_same(::Nothing,assembly,index,owner,msh,nodes;check_owner::Bool=true)
     old=assembly.cells[index]
@@ -1403,32 +1400,6 @@ function _dim01_entity_closures(m,entities,assembly)
         end
     end
     return owned
-end
-
-function _dim01_discrete_curve_parameter(assembly,m,curve,geometry,position,point_positions;
-                                       periodic_end=false)
-    node=assembly.nodes[position]
-    record=m.discrete[(1,curve)]
-    boundary=record.boundary
-    if !isempty(boundary)
-        begin_point=first(boundary)
-        end_point=last(boundary)
-        begin_position=get(point_positions,(begin_point[1],Int32(abs(begin_point[2]))),Int32(0))
-        end_position=get(point_positions,(end_point[1],Int32(abs(end_point[2]))),Int32(0))
-        periodic=begin_point[1]==end_point[1] && abs(begin_point[2])==abs(end_point[2])
-        periodic_end && periodic && position==end_position && return geometry.t1
-        position==begin_position && return geometry.t0
-        position==end_position && return geometry.t1
-    end
-    if node.parameter!==nothing && !isempty(node.parameter) && node.parameter[1]!=1e6
-        parameter=node.parameter[1]
-    else
-        _,parameter=Model._model_discrete_curve_xyz_to_u(
-            geometry,node.point,Model._model_lc(m),assembly.caller)
-    end
-    parameter<1e6 || throw(ArgumentError(
-        "$(assembly.caller): cannot reparametrize node $(node.tag) on discrete Curve[$curve]"))
-    return parameter
 end
 
 # Endpoint identity uses the first mesh vertex on the geometric Point.

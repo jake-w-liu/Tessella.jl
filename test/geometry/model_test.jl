@@ -1052,7 +1052,8 @@ end
                   (node(lmesh,lmesh.tris[2,t])[2]-node(lmesh,lmesh.tris[1,t])[2]))/2
               for t in 1:ntris(lmesh))
     @test larea≈1.0 atol=1e-12
-    @test Tessella.Model._mesh_covers_segment(lmesh,(0.25,0.5,0.0),(0.75,0.5,0.0))
+    @test Tessella.Model._segment_chain3(lmesh,(0.25,0.5,0.0),(0.75,0.5,0.0),
+        Tessella.Model._model_projection_triangle_edges(lmesh))!==nothing
 
     volpt=GeoModel()
     add_box!(volpt,0,0,0,1,1,1; tag=1)
@@ -1088,7 +1089,8 @@ end
         close(io)
         execute_geo(path; mesh_dim=2)
     end
-    @test Tessella.Model._mesh_covers_segment(linegeo.mesh,(0.25,0.5,0.0),(0.75,0.5,0.0))
+    @test Tessella.Model._segment_chain3(linegeo.mesh,(0.25,0.5,0.0),(0.75,0.5,0.0),
+        Tessella.Model._model_projection_triangle_edges(linegeo.mesh))!==nothing
     lgarea=sum(abs((node(linegeo.mesh,linegeo.mesh.tris[2,t])[1]-node(linegeo.mesh,linegeo.mesh.tris[1,t])[1])*
                    (node(linegeo.mesh,linegeo.mesh.tris[3,t])[2]-node(linegeo.mesh,linegeo.mesh.tris[1,t])[2])-
                    (node(linegeo.mesh,linegeo.mesh.tris[3,t])[1]-node(linegeo.mesh,linegeo.mesh.tris[1,t])[1])*

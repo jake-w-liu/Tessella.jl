@@ -238,9 +238,7 @@ end
 # native-initial fill (`native_input` — every boundary Surface resolving to
 # an actual entity-data product through `_model_mesh_product`, modulo
 # factory carve-outs) and the per-Region native hybrid path; analytic
-# factory surfaces through `tetrahedralize` and the `perturb=false`
-# `delaunay3d`/`recover_boundary` fallbacks use local seeds and are
-# order-independent.  A positive count = `3*count+1`, the native kernel's
+# factory surfaces through `tetrahedralize` draw no numbers.  A positive count = `3*count+1`, the native kernel's
 # three perturbation draws per input row (row count = the born-UID union of
 # the boundary and embedded products the fill joins) plus the first
 # `random_cell!` seed — a LOWER bound, since dead-pick/walk retries inside
@@ -543,8 +541,7 @@ function _parallel_volume_attempt(working::GeoModel,work::_ParallelVolumeWork,
                 _return_volume_production=true,
                 _periodic_surface_pairs=periodic_surface_pairs,
                 _optimize_pyramids=optimize_pyramids,
-                _mesh_node_high_water=hn,_mesh_element_high_water=hc,
-                _boundary_regrade=false,_geometry_points=geom_points)
+                _mesh_node_high_water=hn,_mesh_element_high_water=hc,_geometry_points=geom_points)
             diffs,foreign=_parallel_curve_param_diffs(
                 working.curve_params,base_params,work.footprint)
             foreign || (foreign=_parallel_model_foreign_writes(working,m))
@@ -771,7 +768,7 @@ function _parallel_volume_product(m::GeoModel,work::_ParallelVolumeWork,
             _periodic_surface_pairs=periodic_surface_pairs,
             _optimize_pyramids=optimize_pyramids,
             _mesh_node_high_water=assembly.node_max,
-            _mesh_element_high_water=assembly.cell_max,_boundary_regrade=false,
+            _mesh_element_high_water=assembly.cell_max,
             _geometry_points=_higher_geometry_source_points(
                 assembly,geometry_birth))
     end

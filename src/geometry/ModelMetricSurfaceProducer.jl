@@ -442,71 +442,6 @@ field_value(field::_MetricScaledAniso,x,y,z,entity::Tuple{T,U}) where
         {T<:Integer,U<:Integer}=
     metric_size(metric_at(field,x,y,z,entity))
 
-# The certificate of a Curve shared by several metric faces, as one field:
-# the tightest of the faces' scalar-context metrics at each point. It is the
-# grading base when no tensor background is selected (`Mesh.Algorithm=1` on a
-# face without a field, or with a scalar one): the face certificate then
-# measures the Curve against the face's own isotropic size, and that size is
-# what has to be tightened.
-struct _MetricCertificateMin{V} <: AbstractAnisoField
-    fields::V
-end
-function metric_at(field::_MetricCertificateMin,x,y,z)
-    size=Inf
-    for (_,certificate) in field.fields
-        size=min(size,metric_size(metric_at(certificate,x,y,z)))
-    end
-    return isotropic_metric(size)
-end
-metric_at(field::_MetricCertificateMin,x,y,z,entity::Tuple{T,U}) where
-        {T<:Integer,U<:Integer}=metric_at(field,x,y,z)
-field_value(field::_MetricCertificateMin,x,y,z)=
-    metric_size(metric_at(field,x,y,z))
-field_value(field::_MetricCertificateMin,x,y,z,entity::Tuple{T,U}) where
-        {T<:Integer,U<:Integer}=metric_size(metric_at(field,x,y,z))
-
-# Grading field for the next attempt of a Curve whose emitted cells exceed a
-# face certificate: the selected tensor background tightened by `scale`, or,
-# when the selection is scalar or absent, the certificates themselves
-# tightened by it. A certificate already carries lcFactor, which the grader
-# applies again to its background field: divide it out (`lc_factor²`).
-function _model_curve_tightened_grading(inner,cert_fields,scale::Float64,
-                                        lc_factor::Float64=1.0)
-    inner isa AbstractAnisoField && return _MetricScaledAniso(inner,scale)
-    factor=isfinite(lc_factor) && lc_factor>0 ? lc_factor*lc_factor : 1.0
-    return _MetricScaledAniso(_MetricCertificateMin(cert_fields),scale*factor)
-end
-
-# The faces' certificate metrics intersected, as one field.
-struct _MetricCertificateIntersection{V} <: AbstractAnisoField
-    fields::V
-end
-function metric_at(field::_MetricCertificateIntersection,x,y,z)
-    local metric
-    for (index,(face,certificate)) in enumerate(field.fields)
-        current=metric_at(certificate,x,y,z,(2,face))
-        metric=index==1 ? current : _gmsh_metric_intersection(metric,current)
-    end
-    return metric
-end
-metric_at(field::_MetricCertificateIntersection,x,y,z,entity::Tuple{T,U}) where
-        {T<:Integer,U<:Integer}=metric_at(field,x,y,z)
-field_value(field::_MetricCertificateIntersection,x,y,z)=
-    metric_size(metric_at(field,x,y,z))
-field_value(field::_MetricCertificateIntersection,x,y,z,entity::Tuple{T,U}) where
-        {T<:Integer,U<:Integer}=metric_size(metric_at(field,x,y,z))
-
-# A face metric bounded by Mesh.AnisoMax is not the background field the 1-D
-# pass grades with, and the certificate loop's isotropic tightening crawled
-# towards it (OCC unit square, h=(0.05,0.5), AnisoMax=2: eight attempts ended
-# one ulp above the bound, 10 Lines where the face needs 11, and the surface
-# rejected its boundary). Such a Curve is graded under its faces' metrics
-# directly, as the producer grades its own Curves; `nothing` otherwise.
-function _model_curve_bounded_grading(cert_fields,lc_factor::Float64)
-    any(entry->entry[2] isa _MetricTangentAnisoBound,cert_fields) || return nothing
-    return _metric_grading_field(_MetricCertificateIntersection(cert_fields),lc_factor)
-end
-
 # Whether `triangle_area(a,b,c)` is finite, and whether it is positive, without
 # its value. A split point is admitted when each child cell has a positive
 # area; the search for one on a razor cell tries candidates one ulp apart,
@@ -547,20 +482,13 @@ end
 # pins re-derive identical parameters under any field, so a stale pinned
 # curve is left for the strict certificate to report rather than iterated.
 function _metric_surface_boundary_grade!(m,tag,field,target,options,input,
-                                         node_high_water,caller,
-                                         allow_regrade::Bool)
+                                         node_high_water,caller)
     unfactored=_metric_grading_field(field,options.lc_factor)
     grading=unfactored;scale=1.0
     local authority,limit
     for _ in 1:8
         pinned=false
-        # The higher-dimensional assembly emits boundary Curve products
-        # before the Surface phase runs: their `curve_params` entries are
-        # live transport sources and purging them desynchronizes emitted
-        # node ownership. `allow_regrade=false` callers therefore consume
-        # the stored discretization verbatim and let an under-resolved
-        # remnant reject through the strict retained-boundary certificate.
-        if allow_regrade && input===nothing
+        if input===nothing
             for curve in _metric_surface_lower_curves(m,tag,caller)
                 params=get(m.curve_params,curve,nothing)
                 params===nothing && continue
@@ -580,7 +508,6 @@ function _metric_surface_boundary_grade!(m,tag,field,target,options,input,
             node_high_water,caller)
         input!==nothing && return authority,limit
         pinned && return authority,limit
-        allow_regrade || return authority,limit
         worst=0.0
         for curve in _metric_surface_lower_curves(m,tag,caller)
             params=get(m.curve_params,curve,nothing)
@@ -594,6 +521,35 @@ function _metric_surface_boundary_grade!(m,tag,field,target,options,input,
     end
     return authority,limit
 end
+
+# The lower products a metric Surface is built on, with the options they were
+# graded under.
+function _metric_surface_lower_mesh!(m,tag,field,target,options,input,
+        node_high_water,caller;strict::Bool,local_adaptation::Bool)
+    if !strict
+        authority,limit=_gmsh_native_surface_lower_input(m,options,input,
+            node_high_water,caller)
+        return authority,limit,options
+    end
+    options=_mesh1d_options_with_inner_field(options,
+        _metric_grading_field(field,options.lc_factor))
+    saved_algorithm=m.meshing.algorithm_2d
+    m.meshing.algorithm_2d=local_adaptation ? 1 : 7
+    try
+        authority,limit=_metric_surface_boundary_grade!(m,tag,field,target,
+            options,input,node_high_water,caller)
+        return authority,limit,options
+    finally
+        m.meshing.algorithm_2d=saved_algorithm
+    end
+end
+
+# BAMG's size cap, 0.3 of the face's bounding square with a 5% margin on each
+# side (bamg-gmsh.cpp, `hmax = 0.3*MaximalHmax()`), and the metric lengths above
+# which Gmsh splits an edge: BAMG's `NewPoints` and MeshAdapt's `MAXE_`.
+const _BAMG_DOMAIN_CAP=0.3*1.1
+const _BAMG_SPLIT_LENGTH=1.5
+const _MESHADAPT_SPLIT_LENGTH=1.4
 
 # ── shared certified metric refinement core ──────────────────────────────────
 #
@@ -621,7 +577,8 @@ end
 # and the retained boundary — and is refined in place; the return holds the
 # surviving rows and the consumed label high waters.
 function _metric_surface_refine_core(tag,field,target,node_limit,
-        triangle_limit,caller,chart,data;local_adaptation::Bool=false)
+        triangle_limit,caller,chart,data;local_adaptation::Bool=false,
+        strict::Bool=true,domain_cap::Float64=Inf)
     coordinates=data.coordinates;parameters=data.parameters;cells=data.cells
     incidence=data.incidence;boundary=data.boundary
     constraints=hasproperty(data,:constraints) ? data.constraints : nothing
@@ -646,38 +603,65 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
             owners[a]==owners[b] && numbers[a]==numbers[b] ||
          collapsed_groups!==nothing && get(collapsed_groups,a,0)>0 &&
             get(collapsed_groups,a,0)==get(collapsed_groups,b,0))
-    # The metric length of an edge depends only on its two end rows, whose
-    # coordinates never change, so it is evaluated once per ordered pair. The
+    # The metric length of an edge depends only on its two end rows, so it is
+    # evaluated once per pair, and again when `move_vertex` moved an end. The
     # sweeps below ask for the same edges again on every round (each ear of
     # every star, each diagonal of every flip): on a PostView tensor
     # background that was 64% of the run, 29,000 heap objects per triangle.
-    edge_lengths=Dict{NTuple{2,Int32},Float64}()
-    function score(edge)
-        key=(Int32(edge[1]),Int32(edge[2]))
-        known=get(edge_lengths,key,nothing)
-        value=if known===nothing
-            fresh=Float64(metric_edge_length(field,coordinates[edge[1]],
-                coordinates[edge[2]];entity=(2,tag)))
-            edge_lengths[key]=fresh
-            fresh
-        else
-            known
+    edge_lengths=Dict{NTuple{2,Int32},Tuple{Float64,Int}}()
+    moves=Int[] # how often `move_vertex` moved each row
+    # BAMG caps every size at a fraction of the face's extent in its own
+    # parameter plane; the length under that cap is the parametric one.
+    size_cap=isfinite(domain_cap) ? domain_cap*maximum(1:2) do axis
+        low,high=extrema(p->p[axis],parameters)
+        high-low
+    end : Inf
+    function measure(a,b)
+        value=Float64(metric_edge_length(field,coordinates[a],coordinates[b];entity=(2,tag)))
+        isfinite(size_cap) || return value
+        pa,pb=parameters[a],parameters[b]
+        return max(value,hypot(pb[1]-pa[1],pb[2]-pa[2])/size_cap)
+    end
+    # The retained Lines are given, however long. No triangle on a Line longer
+    # than `target` has its other two edges within `target`, so an edge may be
+    # as long as the longest retained Line at either of its ends.
+    bounds=fill(Float64(target),length(coordinates))
+    if !strict
+        for (a,b) in protected
+            value=measure(a,b)
+            isfinite(value) || throw(ArgumentError(
+                "$caller: edge metric must be finite and nonnegative"))
+            bounds[a]=max(bounds[a],value);bounds[b]=max(bounds[b],value)
         end
-        if local_sizes!==nothing && !(minmax(edge...) in protected)
-            a,b=edge;pa,pb=coordinates[a],coordinates[b]
+    end
+    function edge_length(a,b)
+        a,b=minmax(Int32(a),Int32(b));key=(a,b)
+        stamp=get(moves,a,0)+get(moves,b,0)
+        known=get(edge_lengths,key,nothing)
+        known===nothing || known[2]!=stamp || return known[1]
+        value=measure(a,b)
+        if local_sizes!==nothing && !(minmax(a,b) in protected)
+            pa,pb=coordinates[a],coordinates[b]
             distance=hypot((pb[axis]-pa[axis] for axis in 1:3)...)
             # A split transports the edge's linearly interpolated scalar
             # size. Boundary extension remains attached to actual rows.
             h=local_sizes[a]/2+local_sizes[b]/2
             value=max(value,distance/h)
         end
+        edge_lengths[key]=(value,stamp)
         return value
+    end
+    function score(edge)
+        value=edge_length(edge[1],edge[2])
+        bound=max(bounds[edge[1]],bounds[edge[2]])
+        return bound>target ? value*(target/bound) : value
     end
     alive=trues(length(cells))
     node_alive=trues(length(coordinates))
     heap=_EHeap();queued=Set{NTuple{2,Int32}}()
     function enqueue(edge)
         haskey(incidence,edge) && !(edge in queued) || return
+        !strict && edge in protected && return
         violation=score(edge)
         isfinite(violation) && violation>=0 || throw(ArgumentError(
             "$caller: edge metric must be finite and nonnegative"))
@@ -1006,7 +990,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         next_cell=_metric_surface_birth(counters.cell_max,length(newcells),
                                         caller,"cell")
         row=Int32(length(coordinates)+1)
-        push!(coordinates,p_world);push!(parameters,p_uv)
+        push!(coordinates,p_world);push!(parameters,p_uv);push!(bounds,target)
         positions[p_world]=row
         push!(numbers,next_node);push!(owners,(2,Int32(tag)))
         push!(node_parameters,NodeParameter(p_uv[1],p_uv[2]))
@@ -1670,7 +1654,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
                         row=Int32(length(coordinates)+1)
                         next_node=_metric_surface_birth(counters.node_max,1,caller,
                                                       "node")
-                        push!(coordinates,cxyz);push!(parameters,cuv)
+                        push!(coordinates,cxyz);push!(parameters,cuv);push!(bounds,target)
                         local_sizes===nothing || push!(local_sizes,
                             minimum(local_sizes[vertex] for column in cavity for vertex in cells[column]))
                         positions[cxyz]=row
@@ -1881,7 +1865,7 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         end
         _metric_preserves_constraints(cells,hits,children,constraints) ||
             throw(ErrorException("$caller: metric split changes an embedded Curve cell"))
-        push!(coordinates,splitpoint);push!(parameters,split_uv);positions[splitpoint]=split_row
+        push!(coordinates,splitpoint);push!(parameters,split_uv);push!(bounds,target);positions[splitpoint]=split_row
         local_sizes===nothing || push!(local_sizes,(local_sizes[a]+local_sizes[b])/2)
         push!(numbers,split_node);push!(owners,(2,Int32(tag)));push!(node_parameters,NodeParameter(split_uv[1],split_uv[2]))
         push!(retained,false);push!(birth_rows,split_row);push!(node_alive,true);counters.node_max=split_node
@@ -2032,8 +2016,64 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         end
         return false
     end
-    # Certified 2-2 diagonal flip for the post-pass: MeshAdapt improves the
-    # minimum triangle quality; the metric mode shortens the diagonal. The
+    # The shape of a cell in the metric: 1 for a triangle with three equal
+    # metric lengths, 0 for one whose lengths span no area.
+    function metric_shape(cell)
+        a2=edge_length(cell[1],cell[2])^2;b2=edge_length(cell[2],cell[3])^2
+        c2=edge_length(cell[3],cell[1])^2
+        total=a2+b2+c2
+        isfinite(total) && total>0 || return 0.0
+        area16=2(a2*b2+b2*c2+c2*a2)-(a2*a2+b2*b2+c2*c2)
+        return sqrt(3max(area16,0.0))/total
+    end
+    cell_shape(cell)=local_adaptation ? cell_quality(cell) : metric_shape(cell)
+    # BAMG's `Vertex::Smoothing`: a vertex goes to the mean of the points at
+    # unit metric distance from its neighbours, in the parameter plane, unless
+    # that lengthens an edge past `target` or worsens its worst cell.
+    function move_vertex(vertex)
+        node_alive[vertex] && !retained[vertex] || return false
+        haskey(alias_rows,coordinates[vertex]) && return false
+        coordinates[vertex] in aliases && return false
+        star=starcells_of(vertex)
+        length(star)>=3 || return false
+        link=unique!(Int32[row for column in star for row in cells[column] if row!=vertex])
+        length(link)==length(star) || return false
+        here=parameters[vertex];world=coordinates[vertex]
+        u=0.0;v=0.0
+        for row in link
+            q=parameters[row];reach=max(edge_length(vertex,row),1e-20)
+            u+=q[1]+(here[1]-q[1])/reach;v+=q[2]+(here[2]-q[2])/reach
+        end
+        there=(u/length(link),v/length(link))
+        all(isfinite,there) && there!=here || return false
+        point=chart.lift(there...)
+        all(isfinite,point) && !haskey(positions,point) || return false
+        first_cell=cells[star[1]]
+        w=orient2(parameters[first_cell[1]],parameters[first_cell[2]],parameters[first_cell[3]])
+        before=minimum(column->cell_shape(cells[column]),star)
+        place!(uv,xyz)=begin
+            parameters[vertex]=uv;coordinates[vertex]=xyz
+            vertex<=length(row_normals) && (row_normals[vertex]=(NaN,NaN,NaN))
+            moves[vertex]+=1
+        end
+        place!(there,point)
+        accepted=all(row->score(minmax(vertex,row))<=target,link) && all(star) do column
+            cell=cells[column]
+            orient2(parameters[cell[1]],parameters[cell[2]],parameters[cell[3]])==w || return false
+            finite,positive=_metric_area_sign(coordinates[cell[1]],coordinates[cell[2]],
+                coordinates[cell[3]])
+            finite && positive && cell_faces(cell,w)
+        end && minimum(column->cell_shape(cells[column]),star)>before
+        if !accepted
+            place!(here,world)
+            return false
+        end
+        delete!(positions,world);positions[point]=vertex
+        node_parameters[vertex]=NodeParameter(there[1],there[2])
+        return true
+    end
+    # Certified 2-2 diagonal flip for the post-pass: it improves the worse of
+    # the two cells, in the metric or, for MeshAdapt, in space. The
     # quad must be strictly convex in parameter space, the diagonal must not
     # already exist, and both children keep the winding and a positive
     # physical area. A convex quad contains no other live vertex, so the
@@ -2051,15 +2091,11 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
         f1,l1,o1=cell1[slot1],cell1[mod1(slot1+1,3)],cell1[mod1(slot1+2,3)]
         f2,l2,o2=cell2[slot2],cell2[mod1(slot2+1,3)],cell2[mod1(slot2+2,3)]
         (f2,l2)==(l1,f1) && o1!=o2 || return false
-        old=score((f1,l1));new=score((o1,o2))
+        new=score((o1,o2))
         isfinite(new) && new<=target || return false
-        if local_adaptation
-            before=min(cell_quality(cell1),cell_quality(cell2))
-            after=min(cell_quality((f1,o2,o1)),cell_quality((o2,l1,o1)))
-            after>before*(1+1e-9) || return false
-        else
-            new<old*(1-1e-9) || return false
-        end
+        before=min(cell_shape(cell1),cell_shape(cell2))
+        after=min(cell_shape((f1,o2,o1)),cell_shape((o2,l1,o1)))
+        after>before*(1+1e-9) || return false
         haskey(incidence,minmax(o1,o2)) && return false
         w1=orient2(parameters[f1],parameters[l1],parameters[o1])
         w2=orient2(parameters[f2],parameters[l2],parameters[o2])
@@ -2293,6 +2329,17 @@ function _metric_surface_refine_core(tag,field,target,node_limit,
             end
         end
         moved || break
+    end
+    append!(moves,zeros(Int,length(coordinates)))
+    for _ in 1:3
+        moved=false
+        for row in eachindex(node_alive);move_vertex(Int32(row)) && (moved=true);end
+        for edge in sort!(collect(keys(incidence)));metric_flip(edge) && (moved=true);end
+        moved || break
+    end
+    for (edge,hits) in incidence
+        isempty(hits) || !strict && edge in protected || score(edge)<=target ||
+            throw(ErrorException("$caller: final edge exceeds max_metric_edge"))
     end
     get(ENV,"TESS_METRIC_DEBUG","")!="" && println(stderr,
         "metric steiner: attempts=$(steiner_stats[1]) commits=$(steiner_stats[2]) fails=$(sort!(collect(steiner_fail))) tris=$(counters.live) nodes=$(count(node_alive))")
@@ -2530,44 +2577,19 @@ end
 # ── planar and single-chart constrained fronts ───────────────────────────────
 function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
                                 input,options,node_high_water,element_high_water,caller;
-                                allow_regrade::Bool=true,local_adaptation::Bool=false,
+                                strict::Bool=true,local_adaptation::Bool=false,
                                 occ_chart=nothing)
     geometry=get(m.surface_geometry,tag,nothing)
     if geometry!==nothing && hasproperty(geometry,:natural_bounds)
         return _occ_metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
             input,options,node_high_water,element_high_water,caller;
-            allow_regrade,local_adaptation)
+            strict,local_adaptation)
     end
-    # Boundary cells that are lazily graded while building the lower input
-    # must satisfy this producer's strict `metric_edge_length` certificate
-    # against `field`. The curve graders only see `options.inner_field` and
-    # the `F_Lc_aniso` dispatch on `m.meshing.algorithm_2d`, so transport the
-    # certificate requirement into the grading context: bind the resolved
-    # field as the background field and select the BAMG integrand for the
-    # duration of the lower-dimensional pass. `m` is the working model; the
-    # stored flag is restored afterwards so unrelated surfaces keep their
-    # caller's resolution.
-    options=_mesh1d_options_with_inner_field(options,
-        _metric_grading_field(field,options.lc_factor))
-    saved_algorithm=m.meshing.algorithm_2d
-    m.meshing.algorithm_2d=local_adaptation ? 1 : 7
-    local authority, limit
-    try
-        # A boundary Curve may already carry parameters graded under a
-        # different sizing context — e.g. `mesh_model_surface`'s
-        # `Mesh1D`-before-`Mesh2D` front pass (`_attribute_forced_parameters`)
-        # grades lazily under the model's scalar options before this
-        # producer's dispatch, and `reuse_curve_params` then keeps them
-        # verbatim. A retained boundary cell must already satisfy the strict
-        # certificate below, so re-grade any stored boundary discretization
-        # whose edges violate it; the lower pass then derives it under the
-        # transported metric. Periodic dependencies of a stale curve are
-        # dropped too — a slave's params are only a copy of its master's.
-        authority,limit=_metric_surface_boundary_grade!(m,tag,field,target,
-            options,input,node_high_water,caller,allow_regrade)
-    finally
-        m.meshing.algorithm_2d=saved_algorithm
-    end
+    # The public tensor endpoint (`strict`) promises `target` on every edge, so
+    # its Curves are graded under `field` too, with the BAMG integrand. An
+    # algorithm mesh takes the model's own 1-D mesh, as every Surface does.
+    authority,limit,options=_metric_surface_lower_mesh!(m,tag,field,target,options,
+        input,node_high_water,caller;strict,local_adaptation)
     # Full-quad recombination (Mesh.RecombinationAlgorithm=2/3): upstream's
     # `meshGFace` halves the graded 1-D cells into temporary coarse Curve
     # constructors and meshes the surface at twice lc before pairing,
@@ -2589,6 +2611,8 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
     end
     cert_field=quad_input!==nothing && quad_input.admitted ?
         _MetricScaledAniso(field,0.25) : field
+    domain_cap=strict || local_adaptation ? Inf :
+        _BAMG_DOMAIN_CAP*(cert_field===field ? 1 : 2)
     frame=occ_chart===nothing ? _gmsh_native_surface_frame(m,tag,options,caller) : occ_chart
     source=_gmsh_native_surface_source(m,tag,authority,frame,caller;ctx_lc=options.ctx_lc)
     _gmsh_native_surface_split_constraints!(source)
@@ -2644,9 +2668,9 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
         push!(constraints,edge)
     end
     score(edge)=metric_edge_length(cert_field,coordinates[edge[1]],coordinates[edge[2]];entity=(2,tag))
-    all(edge->score(edge)<=target,boundary) || throw(ArgumentError(
+    strict && !all(edge->score(edge)<=target,boundary) && throw(ArgumentError(
         "$caller: retained boundary exceeds max_metric_edge; provide finer lower Curve cells"))
-    all(edge->score(edge)<=target,constraints) || throw(ArgumentError(
+    strict && !all(edge->score(edge)<=target,constraints) && throw(ArgumentError(
         "$caller: retained embedded Curve exceeds max_metric_edge; provide finer lower Curve cells"))
     data=(coordinates=coordinates,parameters=parameters,cells=cells,
         incidence=incidence,boundary=boundary,constraints=constraints,
@@ -2661,7 +2685,7 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
     chart=occ_chart===nothing ? _metric_surface_planar_chart(frame,cert_field,tag) :
         _metric_occ_chart(frame.geometry,cert_field,tag)
     state=_metric_surface_refine_core(tag,cert_field,target,node_limit,
-        triangle_limit,caller,chart,data;local_adaptation)
+        triangle_limit,caller,chart,data;local_adaptation,strict,domain_cap)
     live=state.live;live_nodes=state.live_nodes;node_alive=state.node_alive
     node_max=state.node_max;cell_max=state.cell_max
     numbers=data.numbers;owners=data.owners
@@ -2697,11 +2721,6 @@ function _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
             "$caller: refinement changes an actual embedded Curve cell"))
         push!(protected,mapped)
     end
-    output_score(edge)=metric_edge_length(cert_field,
-        _metric_column3(output_coordinates,edge[1]),_metric_column3(output_coordinates,edge[2]);
-        entity=(2,tag))
-    all(edge->output_score(edge)<=target,keys(final_incidence)) ||
-        throw(ErrorException("$caller: final edge exceeds max_metric_edge"))
     area(mesh)=sum(triangle_area(_metric_column3(mesh.coords,mesh.tris[1,column]),
         _metric_column3(mesh.coords,mesh.tris[2,column]),
         _metric_column3(mesh.coords,mesh.tris[3,column])) for column in axes(mesh.tris,2))
@@ -2844,7 +2863,7 @@ end
 # all live on the welded world triangulation.
 function _occ_metric_surface_refine(m,tag,field,target,node_limit,
         triangle_limit,input,options,node_high_water,element_high_water,caller;
-        allow_regrade::Bool=true,local_adaptation::Bool=false,constrained_chart::Bool=false)
+        strict::Bool=true,local_adaptation::Bool=false,constrained_chart::Bool=false)
     sg=get(m.surface_geometry,tag,nothing)
     sg===nothing && throw(ArgumentError(
         "$caller: Surface[$tag] has no parametric OCC record"))
@@ -2852,24 +2871,15 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
         chart=_GmshOCCChart(sg,_GmshOCCLift(sg),_GmshOCCFirstForm(sg),tag,true)
         return _metric_surface_refine(m,tag,field,target,node_limit,triangle_limit,
             input,options,node_high_water,element_high_water,caller;
-            allow_regrade,local_adaptation,occ_chart=chart)
+            strict,local_adaptation,occ_chart=chart)
     end
-    options=_mesh1d_options_with_inner_field(options,
-        _metric_grading_field(field,options.lc_factor))
-    saved_algorithm=m.meshing.algorithm_2d
-    m.meshing.algorithm_2d=local_adaptation ? 1 : 7
-    local authority,limit,unwrapped
-    try
-        authority,limit=_metric_surface_boundary_grade!(m,tag,field,target,
-            options,input,node_high_water,caller,allow_regrade)
-        _,_,_,unwrapped=_model_occ_curved_surface_mesh_tracked(
-            m,tag,caller;_mesh1d_options=options,initial_only=local_adaptation,
-            raw_preimage=local_adaptation &&
-                (get(sg,:occ,nothing) in (:sphere,:cone,:torus) ||
-                 hasproperty(sg,:natural_bounds)))
-    finally
-        m.meshing.algorithm_2d=saved_algorithm
-    end
+    authority,limit,options=_metric_surface_lower_mesh!(m,tag,field,target,options,
+        input,node_high_water,caller;strict,local_adaptation)
+    _,_,_,unwrapped=_model_occ_curved_surface_mesh_tracked(
+        m,tag,caller;_mesh1d_options=options,initial_only=local_adaptation,
+        raw_preimage=local_adaptation &&
+            (get(sg,:occ,nothing) in (:sphere,:cone,:torus) ||
+             hasproperty(sg,:natural_bounds)))
     # Resolve the unwrapped sheet's rows against the actual lower products:
     # curve-owned and point-owned rows keep their product UID bitwise, interior
     # rows mint fresh labels above the consumed high water — the
@@ -2923,7 +2933,7 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
         "$caller: initial Surface loses its actual lower Curve-cell incidence"))
     score(edge)=metric_edge_length(field,coordinates[edge[1]],
         coordinates[edge[2]];entity=(2,tag))
-    all(edge->score(edge)<=target,boundary) || throw(ArgumentError(
+    strict && !all(edge->score(edge)<=target,boundary) && throw(ArgumentError(
         "$caller: retained boundary exceeds max_metric_edge; provide finer lower Curve cells"))
     # Planar-embedding certificate for the unwrapped sheet: the lifted weld
     # repair may leave covering-position cells (a star rebuilt across the
@@ -2968,9 +2978,10 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
          numbers=numbers,owners=owners,node_parameters=node_parameters,
          retained=retained,birth_rows=Int32.(1:nrows),
          labels=labels,node_max=next,cell_max=cell_max)
+    domain_cap=strict || local_adaptation ? Inf : _BAMG_DOMAIN_CAP
     state=_metric_surface_refine_core(tag,field,target,node_limit,
         triangle_limit,caller,_metric_occ_chart(sg,field,tag),
-        data;local_adaptation)
+        data;local_adaptation,strict,domain_cap)
     live=state.live;live_nodes=state.live_nodes
     node_max=state.node_max;cell_max=state.cell_max
     _metric_surface_quotient_ok((cells[column] for column in live),coordinates,boundary) ||
@@ -3068,11 +3079,6 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
     output_boundary=Set(key for (key,hits) in final_incidence if length(hits)==1)
     output_boundary==Set(key for (key,count) in welded_boundary if count==1) ||
         throw(ErrorException("$caller: refined Surface changes its retained boundary"))
-    output_score(edge)=metric_edge_length(field,
-        _metric_column3(out_coords,edge[1]),_metric_column3(out_coords,edge[2]);
-        entity=(2,tag))
-    all(edge->output_score(edge)<=target,keys(final_incidence)) || throw(
-        ErrorException("$caller: final edge exceeds max_metric_edge"))
     # The planar front certifies world-area conservation; on a curved patch
     # the conserved quantity is the parametric footprint — every certified
     # operation preserves the (u,v) domain exactly.
@@ -3098,42 +3104,32 @@ function _occ_metric_surface_refine(m,tag,field,target,node_limit,
         Int32.(sortperm(minpre)))
 end
 
-# `Mesh.Algorithm=7` dispatch entry for parametric OCC faces. Upstream's BAMG
-# selector requires a metric field on curved faces — a scalar or absent
-# selection rejects rather than degrading to the planar isotropic fallback,
-# which has no surface parameter meaning on a non-affine chart.
+# `Mesh.Algorithm=7` dispatch entry for parametric OCC faces.
 function _model_occ_metric_surface_mesh(m::GeoModel,tag::Int,
         caller::AbstractString;size_field=nothing,_mesh_input=nothing,
         _mesh1d_options=nothing,_mesh_node_high_water=nothing,
-        _mesh_element_high_water=UInt64(0),_boundary_regrade::Bool=true,
+        _mesh_element_high_water=UInt64(0),
         _constrained_chart::Bool=false)
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
-    raw=options.inner_field===nothing ? size_field : options.inner_field
-    geometry=get(m.surface_geometry,tag,nothing)
-    natural_plane=geometry!==nothing && get(geometry,:occ,nothing)===:plane &&
-        hasproperty(geometry,:natural_bounds)
-    (raw isa AbstractAnisoField || natural_plane) || throw(ArgumentError(
-        "$caller: Mesh.Algorithm=7 on curved Surface[$tag] requires an " *
-        "anisotropic (tensor) background size field"))
     field=opaque_field(_metric_surface_algorithm_field(m,tag,options,size_field,caller))
-    return _occ_metric_surface_refine(m,tag,field,1.0,
+    return _occ_metric_surface_refine(m,tag,field,_BAMG_SPLIT_LENGTH,
         PIPELINE_DEFAULT_MAX_NODES,20_000_000,_mesh_input,options,
         _mesh_node_high_water,_mesh_element_high_water,caller;
-        allow_regrade=_boundary_regrade,constrained_chart=_constrained_chart)
+        strict=false,constrained_chart=_constrained_chart)
 end
 
 function _model_occ_meshadapt_surface_mesh(m::GeoModel,tag::Int,
         caller::AbstractString;size_field=nothing,_mesh_input=nothing,
         _mesh1d_options=nothing,_mesh_node_high_water=nothing,
-        _mesh_element_high_water=UInt64(0),_boundary_regrade::Bool=true,
+        _mesh_element_high_water=UInt64(0),
         _constrained_chart::Bool=false)
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
     field=opaque_field(_MetricIsotropicSize(_ModelAlgorithmBackgroundSize(m,2,tag,
         options,size_field,caller)))
-    product=_occ_metric_surface_refine(m,tag,field,1.0,
+    product=_occ_metric_surface_refine(m,tag,field,_MESHADAPT_SPLIT_LENGTH,
         PIPELINE_DEFAULT_MAX_NODES,20_000_000,_mesh_input,options,
         _mesh_node_high_water,_mesh_element_high_water,caller;
-        allow_regrade=_boundary_regrade,local_adaptation=true,
+        strict=false,local_adaptation=true,
         constrained_chart=_constrained_chart)
     return _metric_surface_bind_constructor(m,tag,product)
 end
@@ -3153,18 +3149,9 @@ end
 # periodic seam.
 function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
         triangle_limit,input,options,node_high_water,element_high_water,caller;
-        allow_regrade::Bool=true,local_adaptation::Bool=false)
-    options=_mesh1d_options_with_inner_field(options,
-        _metric_grading_field(field,options.lc_factor))
-    saved_algorithm=m.meshing.algorithm_2d
-    m.meshing.algorithm_2d=local_adaptation ? 1 : 7
-    local authority,limit
-    try
-        authority,limit=_metric_surface_boundary_grade!(m,tag,field,target,
-            options,input,node_high_water,caller,allow_regrade)
-    finally
-        m.meshing.algorithm_2d=saved_algorithm
-    end
+        strict::Bool=true,local_adaptation::Bool=false)
+    authority,limit,options=_metric_surface_lower_mesh!(m,tag,field,target,options,
+        input,node_high_water,caller;strict,local_adaptation)
     # The same full-quad lifecycle the planar front runs: the graded 1-D cells
     # halve into temporary coarse Curve constructors upstream's `meshGFace`
     # pairs, while the producer's certificates and interior fill run at the
@@ -3181,6 +3168,8 @@ function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
     end
     cert_field=quad_input!==nothing && quad_input.admitted ?
         _MetricScaledAniso(field,0.25) : field
+    domain_cap=strict || local_adaptation ? Inf :
+        _BAMG_DOMAIN_CAP*(cert_field===field ? 1 : 2)
     src=authority.mesh
     data_src=src===nothing ? nothing : src.entity_data
     lookup=Dict{Tuple{Int,Int32,NTuple{3,Float64}},UInt64}()
@@ -3327,7 +3316,7 @@ function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
         "$caller: initial Surface loses its actual lower Curve-cell incidence"))
     score(edge)=metric_edge_length(cert_field,coordinates[edge[1]],
         coordinates[edge[2]];entity=(2,tag))
-    all(edge->score(edge)<=target,boundary) || throw(ArgumentError(
+    strict && !all(edge->score(edge)<=target,boundary) && throw(ArgumentError(
         "$caller: retained boundary exceeds max_metric_edge; provide finer lower Curve cells"))
     # The same planar-embedding certificate the OCC front applies to its
     # unwrapped sheet: the directed shoelace of the boundary chain must
@@ -3369,7 +3358,7 @@ function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
          labels=labels,node_max=next,cell_max=cell_max)
     state=_metric_surface_refine_core(tag,cert_field,target,node_limit,
         triangle_limit,caller,_metric_ruled_chart(m,tag,cert_field,caller),
-        data;local_adaptation)
+        data;local_adaptation,strict,domain_cap)
     live=state.live;live_nodes=state.live_nodes;node_alive=state.node_alive
     node_max=state.node_max;cell_max=state.cell_max
     remap=zeros(Int32,length(coordinates))
@@ -3413,11 +3402,6 @@ function _ruled_metric_surface_refine(m,tag,field,target,node_limit,
     Set(edge for (edge,hits) in final_incidence if length(hits)==1)==
         output_boundary || throw(ErrorException(
             "$caller: refined Surface changes its retained boundary"))
-    output_score(edge)=metric_edge_length(cert_field,
-        _metric_column3(output_coordinates,edge[1]),
-        _metric_column3(output_coordinates,edge[2]);entity=(2,tag))
-    all(edge->output_score(edge)<=target,keys(final_incidence)) ||
-        throw(ErrorException("$caller: final edge exceeds max_metric_edge"))
     # The conserved quantity on a parametric patch is the (u,v) footprint —
     # every certified operation preserves the domain exactly.
     final_uv=sum(column->_metric_uv_area(
@@ -3542,8 +3526,7 @@ minimum triangle angle, or pointwise bounds between the three metric samples.
 function mesh_model_surface(m::GeoModel,tag::Integer,field::AbstractAnisoField;
         max_metric_edge=1.0,max_nodes=PIPELINE_DEFAULT_MAX_NODES,max_triangles=20_000_000,
         _mesh_input=nothing,_mesh1d_options=nothing,_mesh_node_high_water=nothing,
-        _mesh_element_high_water=UInt64(0),_return_surface_production=false,
-        _boundary_regrade::Bool=true)
+        _mesh_element_high_water=UInt64(0),_return_surface_production=false)
     caller="mesh_model_surface tensor metric"
     target=pipeline_float(max_metric_edge,caller,"max_metric_edge")
     target>0 || throw(ArgumentError("$caller: max_metric_edge must be positive"))
@@ -3553,8 +3536,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer,field::AbstractAnisoField;
     working=_model_mesh_transaction_copy(m)
     options=_model_algorithm_size_options(working,_mesh1d_options,caller)
     product=_metric_surface_refine(working,t,opaque_field(field),target,node_limit,triangle_limit,
-        _mesh_input,options,_mesh_node_high_water,_mesh_element_high_water,caller;
-        allow_regrade=_boundary_regrade)
+        _mesh_input,options,_mesh_node_high_water,_mesh_element_high_water,caller)
     product=_metric_surface_bind_constructor(working,t,product)
     return _return_surface_production ? product : product.mesh
 end
@@ -3805,8 +3787,7 @@ end
 # producer consumes the actual lower Curve products through its source.
 function _metric_surface_algorithm_mesh(m::GeoModel,tag::Int,caller::AbstractString;
         size_field=nothing,_mesh_input=nothing,_mesh1d_options=nothing,
-        _mesh_node_high_water=nothing,_mesh_element_high_water=UInt64(0),
-        _boundary_regrade::Bool=true)
+        _mesh_node_high_water=nothing,_mesh_element_high_water=UInt64(0))
     _metric_surface_admit(m,tag,caller;ruled=true)
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
     field=opaque_field(_metric_surface_algorithm_field(m,tag,options,size_field,caller))
@@ -3814,15 +3795,15 @@ function _metric_surface_algorithm_mesh(m::GeoModel,tag::Int,caller::AbstractStr
     # certified tensor-bisection construction on the blend's (u,v) chart
     # rather than the planar frame.
     product=if _surface_type(m,tag) in (:ruled,:tric)
-        _ruled_metric_surface_refine(m,tag,field,1.0,
+        _ruled_metric_surface_refine(m,tag,field,_BAMG_SPLIT_LENGTH,
             PIPELINE_DEFAULT_MAX_NODES,20_000_000,_mesh_input,options,
             _mesh_node_high_water,_mesh_element_high_water,caller;
-            allow_regrade=_boundary_regrade)
+            strict=false)
     else
-        _metric_surface_refine(m,tag,field,1.0,
+        _metric_surface_refine(m,tag,field,_BAMG_SPLIT_LENGTH,
             PIPELINE_DEFAULT_MAX_NODES,20_000_000,_mesh_input,options,
             _mesh_node_high_water,_mesh_element_high_water,caller;
-            allow_regrade=_boundary_regrade)
+            strict=false)
     end
     return _metric_surface_bind_constructor(m,tag,product)
 end
@@ -3832,22 +3813,21 @@ end
 # policy selected by algorithm 7, while both share geometry and certificates.
 function _meshadapt_surface_algorithm_mesh(m::GeoModel,tag::Int,caller::AbstractString;
         size_field=nothing,_mesh_input=nothing,_mesh1d_options=nothing,
-        _mesh_node_high_water=nothing,_mesh_element_high_water=UInt64(0),
-        _boundary_regrade::Bool=true)
+        _mesh_node_high_water=nothing,_mesh_element_high_water=UInt64(0))
     _metric_surface_admit(m,tag,caller;ruled=true)
     options=_model_algorithm_size_options(m,_mesh1d_options,caller)
     field=opaque_field(_MetricIsotropicSize(_ModelAlgorithmBackgroundSize(m,2,tag,
         options,size_field,caller)))
     product=if _surface_type(m,tag) in (:ruled,:tric)
-        _ruled_metric_surface_refine(m,tag,field,1.0,
+        _ruled_metric_surface_refine(m,tag,field,_MESHADAPT_SPLIT_LENGTH,
             PIPELINE_DEFAULT_MAX_NODES,20_000_000,_mesh_input,options,
             _mesh_node_high_water,_mesh_element_high_water,caller;
-            allow_regrade=_boundary_regrade,local_adaptation=true)
+            strict=false,local_adaptation=true)
     else
-        _metric_surface_refine(m,tag,field,1.0,
+        _metric_surface_refine(m,tag,field,_MESHADAPT_SPLIT_LENGTH,
             PIPELINE_DEFAULT_MAX_NODES,20_000_000,_mesh_input,options,
             _mesh_node_high_water,_mesh_element_high_water,caller;
-            allow_regrade=_boundary_regrade,local_adaptation=true)
+            strict=false,local_adaptation=true)
     end
     return _metric_surface_bind_constructor(m,tag,product)
 end

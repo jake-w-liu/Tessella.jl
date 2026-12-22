@@ -2,9 +2,10 @@ module Mesh3DFillTest
 # Tetrahedra inside given surfaces: one body, several bodies with common faces,
 # recovery of the surface with and without new points, and interior sizes.
 include("mesh3d_common.jl")
-using Tessella.Mesh3D: _rb_dedup_surface, _rb_build_regions, _rbside, _rb_side_float, _rb_edge_pierces,
-    _rb_edge_pierces_rational, _rb_point_in_region_closed, _rb_face_centroid_in_region_closed, _rb_onseg,
-    _rb_centroid_orient2
+using Tessella.RecoverCDT: recover_constrained_cdt
+using Tessella.BoundaryRecovery: recover_boundary_flips
+using Tessella.Mesh3D: _rb_dedup_surface, _rb_build_regions, _rb_side_float, _rb_edge_pierces,
+    _rb_centroid_in_triangle_closed, _rb_onseg, _rb_point_tree, _rb_centroid_orient2
 
 const CUBE = box_surface(0, 1, 0, 1, 0, 1)
 const TUNNEL = box_tunnel_surface(0, 6, 0, 6, 0, 6, 2, 4, 2, 4)
@@ -40,7 +41,7 @@ end
     @test nnodes(more) == nnodes(m) + 1
     @test mesh_crc(tetrahedralize(CUBE; interior_points=[(0.0, 0.0, 0.0)])) == mesh_crc(m)      # already a corner
     for options in ((interior_points=[(2.0, 2.0, 2.0)],), (interior_points=1,), (interior_points=[(0.2, 0.2)],),
-            (interior_points=[(true, 0.2, 0.2)],), (interior_points=[(Inf, 0.2, 0.2)],), (rng_seed=true,),
+            (interior_points=[(true, 0.2, 0.2)],), (interior_points=[(Inf, 0.2, 0.2)],),
             (interior_points=[(0.2, 0.2, 0.2)], max_interior_points=0), (max_interior_points=true,),
             (interior_points=Iterators.repeated((0.2, 0.2, 0.2)), max_interior_points=1),
             (max_interior_points=-1,), (max_interior_points=big(typemax(Int)) + 1,))
@@ -58,9 +59,7 @@ end
             "a needle that starts after it" => box_surface(1.0, 1.1, 1.0, 1.1, -1, 5),
             "a smaller face on a face" => box_surface(1, 2, 1, 2, 3, 4),
             "two bars that lie across each other" => box_surface(-1, 4, 1, 2, 3, 4))
-        for f in (tetrahedralize, recover_boundary)
-            @test_throws r"improperly intersect" f(merged(block, other))
-        end
+        @test_throws r"improperly intersect" tetrahedralize(merged(block, other))
     end
 end
 
@@ -69,10 +68,11 @@ end
     a, b, c = size .* (0.21, 0.13, 0.32), size .* (0.83, 0.42, 0.57), size .* (0.37, 0.88, 0.71)
     @test !mesh_covers_segment3(m, a, b)
     @test !mesh_covers_triangle3(m, a, b, c)
-    with_edge = check(recover_segment3(m, a, b), size^3)
+    box = Mesh(CUBE.coords .* size; tris=CUBE.tris)
+    with_edge = check(recover_constrained_cdt(box; segments=[(a, b)]), size^3)
     @test mesh_covers_segment3(with_edge, a, b)
     @test !mesh_covers_segment3(with_edge, a, c)
-    with_face = check(recover_triangle3(m, a, b, c), size^3)
+    with_face = check(recover_constrained_cdt(box; facets=[(a, b, c)]), size^3)
     @test mesh_covers_triangle3(with_face, a, b, c)
     @test all(ends -> mesh_covers_segment3(with_face, ends...), ((a, b), (b, c), (c, a)))
 end
@@ -80,7 +80,7 @@ end
 @testset "size $size: the same as at size 1" for size in (2.0^-100, 2.0^-30, 2.0^30, 2.0^300)
     sized(s) = Mesh(s.coords .* size; tris=s.tris)
     other = box_surface(0.5, 1.5, 0.5, 1.5, 0.5, 1.5)
-    for (f, surfaces) in ((tetrahedralize, (TWISTED,)), (recover_boundary, (prism(COMB),)), (recover_boundary_cdt, (TWISTED,)),
+    for (f, surfaces) in ((tetrahedralize, (TWISTED,)), (tetrahedralize, (prism(COMB),)), (recover_boundary_cdt, (TWISTED,)),
             ((a, b) -> mesh_boolean(a, b, :union), (CUBE, other)))
         one, scaled = f(surfaces...), f(sized.(surfaces)...)
         @test (scaled.tets, scaled.tris) == (one.tets, one.tris)
@@ -121,12 +121,10 @@ end
     @test [volume(m, tag) for tag in 1:3] ≈ enclosed.([pin, case, gap]) rtol=1e-6
 
     # One mesh of all: the first surface around a tetrahedron gives its region.
-    for method in (tetrahedralize_conforming, tetrahedralize_conforming_exact)
-        boxes = [box_surface(x, x + 1.0, y, y + 1.0, z, z + 1.0) for x in 0:1 for y in 0:1 for z in 0:1]
-        m = check(method(boxes), 8)
-        @test [volume(m, tag) for tag in 1:8] ≈ ones(8)
-        @test length(interfaces(m)) == 12
-    end
+    boxes = [box_surface(x, x + 1.0, y, y + 1.0, z, z + 1.0) for x in 0:1 for y in 0:1 for z in 0:1]
+    m = check(tetrahedralize_conforming(boxes), 8)
+    @test [volume(m, tag) for tag in 1:8] ≈ ones(8)
+    @test length(interfaces(m)) == 12
     inner = box_surface(1, 2, 1, 2, 1, 2)
     m = check(tetrahedralize_conforming([inner, box_shell_surface(0, 3, 0, 3, 0, 3, 1, 2, 1, 2, 1, 2)]), 27)
     @test volume(m, 1) ≈ 1
@@ -152,7 +150,7 @@ end
     x, y, z, a, b, c, radius = solids["sm_coax_pin"]
     pin = cylinder_surface((x, y, z), (a, b, c), radius, hypot(a, b, c); nθ=8, nz=2)
     air = limits("sm_air_inside")
-    m = tetrahedralize_conforming_exact([pin, box_surface(limits("sm_slot")...), box_surface(air...),
+    m = tetrahedralize_conforming([pin, box_surface(limits("sm_slot")...), box_surface(air...),
         box_shell_surface(limits("sm_case_outer")..., air...)])
     @test validate(m).ok
     @test is_closed_manifold(m)
@@ -160,19 +158,33 @@ end
     @test all(>(0), volume(m, tag) for tag in 2:4)
 end
 
-@testset "recover_boundary" begin
+@testset "the surface is kept triangle for triangle" begin
+    ring = [(r * cospi(k / 8), r * sinpi(k / 8), z) for k in 0:15 for (r, z) in ((2.0, -0.5), (3.0, -0.5), (3.0, 0.5), (2.0, 0.5))]
+    id(k, j) = 4 * mod(k, 16) + mod1(j, 4)
+    torus = Mesh(stack(ring); tris=stack(Int32.(t) for k in 0:15 for j in 1:4 for t in
+        ((id(k, j), id(k + 1, j + 1), id(k, j + 1)), (id(k, j), id(k + 1, j), id(k + 1, j + 1)))))
     for surface in (CUBE, TUNNEL, SHELL, prism(L_SHAPE), prism([(cospi(k / 4), sinpi(k / 4)) for k in 0:7]; height=3),
-            prism(U_SHAPE), prism(COMB), prism(STAR))
-        fills(recover_boundary(surface), surface)
+            prism(U_SHAPE), prism(COMB), prism(STAR), torus)
+        # Here the Delaunay cells of the vertices are a mesh.
+        @test nnodes(fills(tetrahedralize(surface), surface)) == nnodes(surface)
+        m = fills(first(recover_boundary_flips(surface)), surface)
+        @test Set(Set.(first(boundary_faces(m.tets)))) == Set(Set.(eachcol(surface.tris)))
     end
-    @test_throws ErrorException recover_boundary(schoenhardt())
-    m = fills(recover_boundary(schoenhardt(); steiner=true), schoenhardt())
-    @test ntets(m) == ntris(schoenhardt())      # all around one new point
-    for steiner in (false, true)
-        @test_throws ErrorException recover_boundary(TWISTED; max_seeds=12, steiner)
+    # A twisted prism has no mesh without another vertex.
+    for surface in (schoenhardt(), TWISTED)
+        m, reason, _ = recover_boundary_flips(surface; steiner=false)
+        @test m === nothing && occursin("could not be recovered", reason)
+        @test nnodes(check(tetrahedralize(surface), enclosed(surface))) > nnodes(surface)
     end
-    @test_throws ArgumentError recover_boundary(Mesh(Float64[0 1 0; 0 0 1; 0 0 0]; tris=reshape(Int32[1, 2, 3], 3, 1)))
-    @test_throws ArgumentError recover_boundary(CUBE; max_seeds=0)
+    # Rotated prisms with holes: the walls are not exactly flat, and stay as they are.
+    for (name, inside) in (("brep_plane190_transform_hole", 0.75), ("brep_plane190_transform_exact_hole", 0.75),
+            ("brep_plane190_transform_box", 1.0))
+        path = joinpath(@__DIR__, "..", "fixtures", name * ".igs")
+        surface = import_iges(path; fill=false)
+        m = fills(import_iges(path), surface)
+        @test volume(m) ≈ inside && nnodes(m) == nnodes(surface)
+    end
+    @test_throws ArgumentError tetrahedralize(Mesh(Float64[0 1 0; 0 0 1; 0 0 0]; tris=reshape(Int32[1, 2, 3], 3, 1)))
 end
 
 @testset "recover_boundary_cdt" begin
@@ -181,7 +193,7 @@ end
     end
     check(recover_partition_cdt(Any[CUBE]), 1)
     for options in ((maxiter=true,), (maxiter=1.0,), (max_facets=11,), (max_tets=5,), (max_work_tets=1,),
-            (max_predicate_tests=0,), (max_recovery_tests=true,), (max_recovery_tests=1,))
+            (max_recovery_tests=true,), (max_recovery_tests=1,))
         @test_throws ArgumentError recover_boundary_cdt(CUBE; options...)
     end
     @test_throws ArgumentError recover_boundary_cdt(1)
@@ -210,19 +222,30 @@ end
     @test all(((row, owner),) -> row > nnodes(TWISTED) && owner[1] in (1, 2), receipt.nodes)
 end
 
-@testset "a fill gets back the points of an embedded sheet" begin
-    base = Mesh(ONE_TET.coords; tets=reshape(Int32[1, 2, 3, 4], 4, 1), tet_tag=Int32[7])
-    faces = first(boundary_faces(base.tets))
-    source = Mesh(hcat(base.coords, [0.125, 0.125, 0.125]); tris=ONE_TET.tris)
-    constraints = (outer_faces=[(1, UInt64(i), f) for (i, f) in enumerate(faces)],
-        embedded_faces=[(2, UInt64(5), Int32.((1, 2, 5)))], edges=[(3, UInt64(6), Int32.((2, 5)))])
-    # Row 5 is missing in the first fill and another point in the second.
-    for fill in (base, first(insert_steiner3(base, (0.25, 0.25, 0.25))))
-        m = check(Tessella.Model._model_restore_embedded_rows(fill, ONE_TET, source, "test"), 1 / 6)
-        @test m.coords == hcat(source.coords, fill.coords[:, 5:end])
-        @test all(==(7), m.tet_tag)
-        @test Tessella.Model._model_certify_native_volume_constraints(m, constraints, 1, "test") === nothing
-        @test Tessella.Model._model_restore_embedded_rows(m, ONE_TET, source, "test") === m
+@testset "embedded entities by the exact recovery" begin
+    # The TetGen step adds no points here. The exact recovery adds some: every entity
+    # must still be a chain of edges or a set of faces, and the write-back certify them.
+    M = Tessella.Model
+    line = [(0.2, 0.3, 0.4), (0.7, 0.6, 0.5)]
+    sheet = [(0.2, 0.2, 0.7), (0.8, 0.2, 0.7), (0.5, 0.8, 0.9)]
+    input = Mesh(hcat(CUBE.coords, collect.(line)..., collect.(sheet)...); tris=CUBE.tris)
+    embedded = M._VolumeEmbedded(Int32.(9:13), [Int32.((9, 10))], [Int32.((11, 12, 13))])
+    options = M._model_default_mesh1d_options(M.GeoModel(), "test")
+    exact = Mesh3D._recover_constrained_exact(CUBE, [line; sheet], [Tuple(line)], [Tuple(sheet)])
+    for (native, (m, cover)) in (true => M._model_embedded_volume_fill(CUBE, input, embedded, collect(1:13), options, "test"),
+            false => (exact.mesh, M._VolumeCover((exact.segments, exact.facets))))
+        check(m, 1.0)
+        @test m.coords[:, 1:13] == input.coords
+        native && @test nnodes(m) == 13 && length.(cover.segments) == length.(cover.facets) == [1]
+        @test M._model_fill_has_embedded(m, embedded.points, cover)
+        @test mesh_covers_segment3(m, line...) && mesh_covers_triangle3(m, sheet...)
+        constraints = (outer_faces=[(1, UInt64(i), Tuple(f)) for (i, f) in enumerate(eachcol(CUBE.tris))],
+            embedded_faces=[(2, UInt64(20), Int32.((11, 12, 13)))], edges=[(3, UInt64(21), Int32.((9, 10)))])
+        split, _ = M._model_native_volume_boundary_writeback!(nothing, 1, m, constraints,
+            (surface=input, native_node_tags=nothing), nothing, nothing, "test"; persist=false, cover)
+        @test M._model_certify_native_volume_constraints(m, split, 1, "test") === nothing
+        @test length(split.embedded_faces) == length(only(cover.facets))
+        @test length(split.edges) == length(only(cover.segments))
     end
 end
 
@@ -252,7 +275,7 @@ end
         return maximum((hypot((m.coords[:, a] - m.coords[:, b])...) for t in eachcol(m.tets) for a in t for b in t
             if !(a in outside || b in outside)); init=0.0)
     end
-    for (surface, method, coarse, hmax) in ((sphere(2), mesh_sized_conforming, recover_boundary, 1.5),
+    for (surface, method, coarse, hmax) in ((sphere(2), mesh_sized_conforming, tetrahedralize, 1.5),
             (sphere(1), mesh_sized_cdt, recover_boundary_cdt, 2.5))
         m = fills(method(surface; hmax), surface)
         @test inner(m) <= hmax + 1e-9
@@ -263,11 +286,11 @@ end
     # Inner points keep their distance from the faces, not from the corners.
     added(m, surface) = setdiff(Tuple.(eachcol(m.coords)), Tuple.(eachcol(surface.coords)))
     box = box_surface(0, 1.7, 0, 1.3, 0, 1.1)
-    points = added(fills(mesh_sized_conforming(box; hmax=0.7, inset=0.35, max_seeds=2), box), box)
+    points = added(fills(mesh_sized_conforming(box; hmax=0.7, inset=0.35), box), box)
     @test length(points) == 4       # of the 24 inside
     @test all(p -> minimum(min.(p, (1.7, 1.3, 1.1) .- p)) >= 0.35, points)
     for inset in (0.0, 0.5)
-        @test added(fills(mesh_sized_conforming(CUBE; hmax=0.9, inset, max_seeds=2), CUBE), CUBE) == [(0.5, 0.5, 0.5)]
+        @test added(fills(mesh_sized_conforming(CUBE; hmax=0.9, inset), CUBE), CUBE) == [(0.5, 0.5, 0.5)]
     end
     @test_throws ArgumentError mesh_sized_conforming(CUBE; hmax=0.0)
     @test_throws ArgumentError mesh_sized_conforming(CUBE; hmax=1.0, inset=-1.0)
@@ -298,6 +321,32 @@ end
     end
 end
 
+# The same decisions in rational numbers.
+rational(p) = Rational{BigInt}.(p)
+turn((a, b, c), drop) = ((i, j) = ((2, 3), (1, 3), (1, 2))[drop];
+    sign((b[i] - a[i]) * (c[j] - a[j]) - (b[j] - a[j]) * (c[i] - a[i])))
+function side(plane, p)
+    a, b, c = rational.((plane.a, plane.b, plane.c))
+    return Int(sign(sum((p .- a) .* cross(b .- a, c .- a))))
+end
+cross(u, v) = (u[2] * v[3] - u[3] * v[2], u[3] * v[1] - u[1] * v[3], u[1] * v[2] - u[2] * v[1])
+turns(triangle, y, drop) = [turn((triangle[k], triangle[mod1(k + 1, 3)], y), drop) for k in 1:3]
+in_triangle(triangle, y, drop) = !issubset((-1, 1), turns(triangle, y, drop))
+function pierces(region, corners, p, q)
+    sp, sq = side(region.plane, p), side(region.plane, q)
+    sp * sq == -1 || return false
+    a, b, c = rational.((region.plane.a, region.plane.b, region.plane.c))
+    n = cross(b .- a, c .- a)
+    y = p .+ (sum((a .- p) .* n) // sum((q .- p) .* n)) .* (q .- p)
+    return any(region.tris) do t
+        s = turns(rational.(getindex.(Ref(corners), t)), y, region.plane.drop)
+        allequal(s) && s[1] != 0 && return true
+        k = findfirst(iszero, s)
+        k !== nothing && count(iszero, s) == 1 && s[mod1(k + 1, 3)] == s[mod1(k + 2, 3)] &&
+            minmax(t[k], t[mod1(k + 1, 3)]) in region.int_edges
+    end
+end
+
 @testset "the exact decisions of the recovery at scale $scale" for scale in (1.0, 1e-150, 1e150)
     R = Rational{BigInt}
     next = uniform(0x9e3779b97f4a7c15)
@@ -315,20 +364,23 @@ end
         pick(list) = list[1+floor(Int, next() * length(list))]
         rows = Int32.(eachindex(points))
         for region in regions
-            @test all(p -> _rb_side_float(region.plane, p) == _rbside(region.plane, R.(p)), points)
+            @test all(p -> _rb_side_float(region.plane, p) == side(region.plane, rational(p)), points)
             @test all(1:100) do _
                 p, q = pick(rows), pick(rows)
-                p == q || _rb_edge_pierces(region, x, y, z, p, q) == _rb_edge_pierces_rational(region, x, y, z, p, q)
+                p == q || any(t -> _rb_edge_pierces(region, t, x, y, z, p, q), region.tris) ==
+                    pierces(region, points, rational(points[p]), rational(points[q]))
             end
             plane = filter(p -> _rb_side_float(region.plane, p) == 0, points)
             faces = [[Tuple(corner[v] for v in t) for t in region.tris]; [(pick(plane), pick(plane), pick(plane)) for _ in 1:40]]
             @test all(faces) do (a, b, c)
-                _rb_face_centroid_in_region_closed(region, X, Y, Z, a, b, c) ==
-                    _rb_point_in_region_closed(region, X, Y, Z, (R.(a) .+ R.(b) .+ R.(c)) .// 3)
+                all(region.tris) do t
+                    _rb_centroid_in_triangle_closed(region.plane, t, X, Y, Z, a, b, c) ==
+                        in_triangle(rational.(getindex.(Ref(corner), t)), (R.(a) .+ R.(b) .+ R.(c)) .// 3, region.plane.drop)
+                end
             end
         end
         # The points on a segment, in order.
-        several = 0
+        several = 0; tree = _rb_point_tree(x, y, z)
         @test all([[(rows[i], rows[mod1(i + 1, length(corner))]) for i in eachindex(corner)]; [(pick(rows), pick(rows)) for _ in 1:40]]) do (u, v)
             u == v && return true
             d = R.(points[v]) .- R.(points[u])
@@ -339,7 +391,7 @@ end
                 w != u && w != v && e == s .* d && 0 < s < 1 && push!(on, (s, w))
             end
             several += length(on) > 1
-            _rb_onseg(x, y, z, u, v, length(points)) == last.(sort!(on; by=first))
+            _rb_onseg(tree, x, y, z, u, v) == last.(sort!(on; by=first))
         end
         @test several > 0
     end
@@ -364,11 +416,9 @@ end
     region = first(_rb_build_regions(X, Y, Z, facets))
     x, y, z = [X; 0.5; 0.7], [Y; 0.5; 0.2], [Z; -0.5; 0.4]
     p, q = Int32(length(x) - 1), Int32(length(x))
-    side(plane, p) = @allocated _rb_side_float(plane, p)
-    pierces(args...) = @allocated _rb_edge_pierces(args...)
-    side(region.plane, (0.3, 0.4, 0.6)); pierces(region, x, y, z, p, q)
-    @test side(region.plane, (0.3, 0.4, 0.6)) == 0
-    @test pierces(region, x, y, z, p, q) == 0
+    bytes(f, args...) = (f(args...); @allocated f(args...))
+    @test bytes(_rb_side_float, region.plane, (0.3, 0.4, 0.6)) == 0
+    @test bytes(_rb_edge_pierces, region, region.tris[1], x, y, z, p, q) == 0
 end
 
 end

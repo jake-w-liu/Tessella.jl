@@ -22,9 +22,8 @@ using ..MeshTypes: Mesh, nnodes, nsegs, ntris, ntets, triangle_area, tet_volume,
                    boundary_faces
 using ..Elements: ElementBlock, MixedMesh, validate
 using ..Predicates: orient2, orient3
-using ..Mesh3D: delaunay3d, to_mesh3, recover_segment3, recover_triangle3,
-                _raygrid, _inside_grid, _rb_fan_steiner, _rb_orient_facets,
-                _signed_vol6
+using ..Mesh3D: _signed_vol6
+using ..BoundaryRecovery: recover_boundary_flips
 using ..RecoverCDT: recover_boundary_cdt
 using ..GmshLibm: _gm_atan2, _gm_cos, _gm_sin
 
@@ -405,11 +404,6 @@ function _polyline_vertices(curve::Mesh, caller)
     (length(verts)==expected && all(seen)) || throw(ArgumentError(
         "$caller: segments are not a single directed polyline"))
     return verts, closed
-end
-
-@inline function _positive_quad(a,b,c,d)
-    return orient2(a,b,c)>0 && orient2(b,c,d)>0 &&
-           orient2(c,d,a)>0 && orient2(d,a,b)>0
 end
 
 function _id_layer(id_of, v, layer, ray, fan)
@@ -1685,12 +1679,10 @@ interior, and **away from** it for walls listed in `cavities` (1-based wall
 indices, i.e. interior holes) — then tetrahedralize the remaining core behind
 the last layer and merge interface nodes onto the prism-stack numbering.
 
-The core is filled by a bounded ladder: an exact-coordinate Float64 Delaunay
-path for Delaunay-friendly caps (flat/mostly-planar walls) under a hard Steiner
-budget, an interior-kernel fan for star-shaped caps, then an exact-rational
-conforming-recovery pass for harder caps. All
-stages are held to the same independent certificates; whichever succeeds first
-is returned.
+The core is filled by recovering the last layer's surface with flips, which keeps
+every one of its faces, and, where a face cannot be kept, by the exact recovery
+([`recover_boundary_cdt`](@ref)), which divides it. Both are held to the same
+certificates.
 
 The returned mesh is certified before return:
 
@@ -1846,99 +1838,11 @@ function mesh_boundary_layer_filled(surface::Mesh; hwall::Real, ratio::Real,
         cap_keys[key]=cap_off+i
     end
 
-    # Stage 1 — exact-coordinate Float64 Delaunay with facet recovery. No SoS
-    # perturbation, so wall vertices keep bit-exact coordinates and the
-    # interface merge is key-exact. Recovery inserts Steiner points only on the
-    # cap features themselves; any failure falls through to the rational stage.
-    errors=String[]
-    result=nothing
-    reason=Ref("")
-    try
-        cand=_float_fill(cap)
-        m=_merge_fill(cand,cap_keys,nout,caller,reason)
-        if m===nothing
-            push!(errors,"float fill: "*reason[])
-        else
-            result=_assemble_and_certify(m...,cand,coords,cap_coords,prisms,
-                surface.tris,cap_off,nt,tet_limit,wall_faces,comp_tris,
-                cavity_set,wall_vol,caller,reason)
-            result===nothing && push!(errors,"float fill: "*reason[])
-        end
-    catch err
-        err isa InterruptException && rethrow()
-        (err isa ArgumentError || err isa ErrorException) || rethrow()
-        push!(errors,"float fill: "*sprint(showerror,err))
+    result=_fill_cap(cap,cap_keys,nout,caller) do merged,cand,reason
+        _assemble_and_certify(merged...,cand,coords,cap_coords,prisms,
+            surface.tris,cap_off,nt,tet_limit,wall_faces,comp_tris,
+            cavity_set,wall_vol,caller,reason)
     end
-
-    # A fan uses only one interior Steiner point and preserves every cap face.
-    # It is available only when the existing kernel test certifies a connected
-    # star-shaped cap; cavities and non-star-shaped caps proceed to recovery.
-    if result===nothing && nt<=tet_limit
-        reason[]=""
-        facets=NTuple{3,Int32}[(cap.tris[1,t],cap.tris[2,t],cap.tris[3,t]) for t in 1:nt]
-        cand=_rb_fan_steiner(cap.coords[1,:],cap.coords[2,:],cap.coords[3,:],facets)
-        if cand===nothing
-            push!(errors,"star fan: cap has no certified interior kernel")
-        else
-            m=_merge_fill(cand,cap_keys,nout,caller,reason)
-            if m===nothing
-                push!(errors,"star fan: "*reason[])
-            else
-                result=_assemble_and_certify(m...,cand,coords,cap_coords,prisms,
-                    surface.tris,cap_off,nt,tet_limit,wall_faces,comp_tris,
-                    cavity_set,wall_vol,caller,reason)
-                result===nothing && push!(errors,"star fan: "*reason[])
-            end
-        end
-    end
-
-    # Ear-clipping fill for non-star-shaped caps: preserves every cap face by
-    # vertex identity while carving off one vertex's cone at a time.
-    if result===nothing && nt<=tet_limit
-        reason[]=""
-        try
-            cand=_vclip_fill(cap)
-            cand===nothing && throw(ErrorException("no removable ear"))
-            m=_merge_fill(cand,cap_keys,nout,caller,reason)
-            if m===nothing
-                push!(errors,"ear clip: "*reason[])
-            else
-                result=_assemble_and_certify(m...,cand,coords,cap_coords,prisms,
-                    surface.tris,cap_off,nt,tet_limit,wall_faces,comp_tris,
-                    cavity_set,wall_vol,caller,reason)
-                result===nothing && push!(errors,"ear clip: "*reason[])
-            end
-        catch err
-            err isa InterruptException && rethrow()
-            (err isa ArgumentError || err isa ErrorException) || rethrow()
-            push!(errors,"ear clip: "*sprint(showerror,err))
-        end
-    end
-
-    # Exact-rational conforming recovery (bit-exact interface).
-    if result===nothing
-        reason[]=""
-        try
-            cand=recover_boundary_cdt(cap)
-            m=_merge_fill(cand,cap_keys,nout,caller,reason)
-            if m===nothing
-                push!(errors,"exact recovery: "*reason[])
-            else
-                result=_assemble_and_certify(m...,cand,coords,cap_coords,prisms,
-                    surface.tris,cap_off,nt,tet_limit,wall_faces,comp_tris,
-                    cavity_set,wall_vol,caller,reason)
-                result===nothing && push!(errors,"exact recovery: "*reason[])
-            end
-        catch err
-            err isa InterruptException && rethrow()
-            (err isa ArgumentError || err isa ErrorException) || rethrow()
-            push!(errors,"exact recovery: "*sprint(showerror,err))
-        end
-    end
-
-    result===nothing && throw(ErrorException(
-        "$caller: remaining core could not be tetrahedralized and certified " *
-        "(reduce hwall/nlayers or coarsen the wall). Attempts: "*join(errors," | ")))
 
     all_coords,tets=result
     _orient_prisms!(all_coords,prisms,caller)
@@ -1949,6 +1853,32 @@ function mesh_boundary_layer_filled(surface::Mesh; hwall::Real, ratio::Real,
     return mesh
 end
 
+# Tetrahedra in the space inside the last layer (`cap`), assembled with the layers by
+# `assemble`. The flip recovery keeps every face of the cap. Where a face cannot be
+# kept, the exact recovery divides it.
+function _fill_cap(assemble,cap::Mesh,cap_keys,nout,caller)
+    errors=String[]
+    function flips()
+        fill,why,_=recover_boundary_flips(cap)
+        return fill===nothing ? throw(ErrorException(why)) : fill
+    end
+    for (name,recover) in (("flip recovery",flips),("exact recovery",()->recover_boundary_cdt(cap)))
+        reason=Ref("")
+        try
+            cand=recover()
+            merged=_merge_fill(cand,cap_keys,nout,caller,reason)
+            result=merged===nothing ? nothing : assemble(merged,cand,reason)
+            result===nothing || return result
+        catch err
+            (err isa ArgumentError || err isa ErrorException) || rethrow()
+            reason[]=sprint(showerror,err)
+        end
+        push!(errors,"$name: "*reason[])
+    end
+    throw(ErrorException("$caller: remaining core could not be tetrahedralized and certified " *
+        "(reduce hwall/nlayers or coarsen the wall). Attempts: "*join(errors," | ")))
+end
+
 # Sorted-node face/edge sets of a tet mesh, used to skip recovery for features
 # that are already present exactly.
 @inline function _sort3i(a::Int32,b::Int32,c::Int32)
@@ -1956,374 +1886,6 @@ end
     a<b && return (a,b,c)
     a<c && return (b,a,c)
     return (b,c,a)
-end
-
-function _cap_node_ids(m,cap)
-    ids=Dict(_norm_key(cap.coords[1,i],cap.coords[2,i],cap.coords[3,i])=>Int32(i)
-             for i in axes(cap.coords,2))
-    return [get(ids,_norm_key(m.coords[1,i],m.coords[2,i],m.coords[3,i]),Int32(0))
-            for i in axes(m.coords,2)]
-end
-
-function _tet_face_set(m,cap)
-    ids=_cap_node_ids(m,cap)
-    s=Set{NTuple{3,Int32}}()
-    @inbounds for t in axes(m.tets,2)
-        v=(ids[m.tets[1,t]],ids[m.tets[2,t]],ids[m.tets[3,t]],ids[m.tets[4,t]])
-        for (a,b,c) in ((v[2],v[3],v[4]),(v[1],v[3],v[4]),
-                        (v[1],v[2],v[4]),(v[1],v[2],v[3]))
-            min(a,b,c)>0 && push!(s,_sort3i(a,b,c))
-        end
-    end
-    return s
-end
-
-function _tet_edge_set(m,cap)
-    ids=_cap_node_ids(m,cap)
-    s=Set{NTuple{2,Int32}}()
-    @inbounds for t in axes(m.tets,2)
-        v=(ids[m.tets[1,t]],ids[m.tets[2,t]],ids[m.tets[3,t]],ids[m.tets[4,t]])
-        for (a,b) in ((v[1],v[2]),(v[1],v[3]),(v[1],v[4]),(v[2],v[3]),(v[2],v[4]),(v[3],v[4]))
-            min(a,b)>0 && push!(s,a<b ? (a,b) : (b,a))
-        end
-    end
-    return s
-end
-
-# Stage-1 core engine for Delaunay-friendly caps: exact-coordinate Float64
-# Delaunay (no SoS perturbation, so wall vertices stay bit-exact) followed by
-# targeted recovery of whichever cap edges are missing. A cheap pre-check
-# defers fundamentally non-Delaunay caps (smooth/near-cospherical surfaces lose
-# almost every crease edge) to the exact-rational stage, and a hard Steiner
-# budget bounds any recovery work instead of grinding.
-function _float_fill(cap)
-    nn=size(cap.coords,2); ntri=size(cap.tris,2)
-    xs=Vector{Float64}(undef,nn); ys=similar(xs); zs=similar(xs)
-    @inbounds for i in 1:nn
-        xs[i]=cap.coords[1,i]; ys[i]=cap.coords[2,i]; zs[i]=cap.coords[3,i]
-    end
-    T=delaunay3d(xs,ys,zs; perturb=false)
-    m=to_mesh3(T)
-    pt(i)=(cap.coords[1,i],cap.coords[2,i],cap.coords[3,i])
-    # Hardness gate: smooth/near-cospherical caps lose almost every crease edge
-    # in the Delaunay tessellation, while flat caps lose only ambiguous quad
-    # diagonals. Defer only in the former case.
-    es=_tet_edge_set(m,cap)
-    nedge=0; miss_e=0
-    @inbounds for t in 1:ntri
-        for (i,j) in ((1,2),(2,3),(3,1))
-            a=Int(cap.tris[i,t]); b=Int(cap.tris[j,t])
-            k=a<b ? (Int32(a),Int32(b)) : (Int32(b),Int32(a))
-            nedge+=1
-            k in es || (miss_e+=1)
-        end
-    end
-    3*miss_e>nedge && throw(ErrorException(
-        "float fill: $miss_e/$nedge crease edges are non-Delaunay; deferring to exact recovery"))
-    budget=max(64,2nn)
-    for e in sort!(collect(Set{NTuple{2,Int}}(
-            Int(cap.tris[i,t])<Int(cap.tris[j,t]) ? (Int(cap.tris[i,t]),Int(cap.tris[j,t])) :
-            (Int(cap.tris[j,t]),Int(cap.tris[i,t]))
-            for t in 1:ntri for (i,j) in ((1,2),(2,3),(3,1)))))
-        (Int32(e[1]),Int32(e[2])) in es && continue
-        size(m.coords,2)-nn>=budget && throw(ErrorException(
-            "float fill: Steiner budget exhausted; deferring to exact recovery"))
-        m=recover_segment3(m,pt(e[1]),pt(e[2]))
-        es=_tet_edge_set(m,cap)
-    end
-    fs=_tet_face_set(m,cap)
-    @inbounds for t in 1:ntri
-        a=Int32(cap.tris[1,t]); b=Int32(cap.tris[2,t]); c=Int32(cap.tris[3,t])
-        _sort3i(a,b,c) in fs && continue
-        size(m.coords,2)-nn>=budget && throw(ErrorException(
-            "float fill: Steiner budget exhausted; deferring to exact recovery"))
-        m=recover_triangle3(m,pt(Int(a)),pt(Int(b)),pt(Int(c)))
-        fs=_tet_face_set(m,cap)
-    end
-    keep=falses(size(m.tets,2))
-    g=_raygrid(cap)
-    @inbounds for t in axes(m.tets,2)
-        cx=(m.coords[1,m.tets[1,t]]+m.coords[1,m.tets[2,t]]+
-            m.coords[1,m.tets[3,t]]+m.coords[1,m.tets[4,t]])/4
-        cy=(m.coords[2,m.tets[1,t]]+m.coords[2,m.tets[2,t]]+
-            m.coords[2,m.tets[3,t]]+m.coords[2,m.tets[4,t]])/4
-        cz=(m.coords[3,m.tets[1,t]]+m.coords[3,m.tets[2,t]]+
-            m.coords[3,m.tets[3,t]]+m.coords[3,m.tets[4,t]])/4
-        keep[t]=_inside_grid((cx,cy,cz),g)
-    end
-    # single-assignment copies: closures over the reassigned `m` box it
-    final_tets=m.tets;final_coords=m.coords
-    used=collect(Set{Int32}(v for t in findall(keep) for v in view(final_tets,:,t)))
-    sort!(used; by=v->(final_coords[1,v],final_coords[2,v],final_coords[3,v]))
-    nid=Dict{Int32,Int32}()
-    coords=Matrix{Float64}(undef,3,length(used))
-    @inbounds for (k,v) in enumerate(used)
-        nid[v]=Int32(k)
-        coords[1,k]=m.coords[1,v]; coords[2,k]=m.coords[2,v]; coords[3,k]=m.coords[3,v]
-    end
-    kept=findall(keep)
-    tets=Matrix{Int32}(undef,4,length(kept))
-    @inbounds for (j,t) in enumerate(kept), r in 1:4
-        tets[r,j]=nid[m.tets[r,t]]
-    end
-    return Mesh(coords; tets=tets)
-end
-
-# Segment (p,q) piercing the interior of triangle (a,b,c) — a float heuristic
-# for the ear-clipping fill; exactness is enforced by the downstream certify.
-function _seg_pierces_tri(p,q,a,b,c)
-    ab,ac,ap=(b[1]-a[1],b[2]-a[2],b[3]-a[3]),(c[1]-a[1],c[2]-a[2],c[3]-a[3]),(a[1]-p[1],a[2]-p[2],a[3]-p[3])
-    n=_cross3(ab,ac); d=(q[1]-p[1],q[2]-p[2],q[3]-p[3]); den=_dot3(n,d)
-    abs(den)<1e-14 && return false
-    t=_dot3(n,ap)/den
-    (t<=1e-9 || t>=1-1e-9) && return false
-    h=(p[1]+d[1]*t,p[2]+d[2]*t,p[3]+d[3]*t)
-    v0,v1,v2=ab,ac,(h[1]-a[1],h[2]-a[2],h[3]-a[3])
-    d00,d01,d11=_dot3(v0,v0),_dot3(v0,v1),_dot3(v1,v1)
-    d20,d21=_dot3(v2,v0),_dot3(v2,v1)
-    den2=d00*d11-d01*d01
-    abs(den2)<1e-30 && return false
-    v=(d11*d20-d01*d21)/den2; w=(d00*d21-d01*d20)/den2
-    return 1-v-w>1e-9 && v>1e-9 && w>1e-9
-end
-function _tris_cross3(p1,p2,p3,a,b,c)
-    _seg_pierces_tri(p1,p2,a,b,c) && return true
-    _seg_pierces_tri(p2,p3,a,b,c) && return true
-    _seg_pierces_tri(p3,p1,a,b,c) && return true
-    _seg_pierces_tri(a,b,p1,p2,p3) && return true
-    _seg_pierces_tri(b,c,p1,p2,p3) && return true
-    _seg_pierces_tri(c,a,p1,p2,p3) && return true
-    return false
-end
-
-# Strict-interior point-in-tetrahedron on the exact orient3 predicate: the
-# point must lie on the opposite vertex's side of every face — the expected
-# sign of each face test is derived from the tetrahedron's own orientation,
-# so either winding is accepted.
-function _pt_in_tet(p,a,b,c,d)
-    s=orient3(a,b,c,d)
-    s==0 && return false
-    orient3(b,c,d,p)==-s || return false
-    orient3(a,d,c,p)==-s || return false
-    orient3(a,b,d,p)==-s || return false
-    orient3(a,c,b,p)==-s || return false
-    return true
-end
-
-# Tetrahedron interiors overlapping — vertex containment either way or a proper
-# face-face crossing. Shared faces and shared boundary edges are not overlaps.
-function _tets_overlap(t1,t2)
-    @inbounds for q in t1
-        _pt_in_tet(q,t2[1],t2[2],t2[3],t2[4]) && return true
-    end
-    @inbounds for q in t2
-        _pt_in_tet(q,t1[1],t1[2],t1[3],t1[4]) && return true
-    end
-    @inbounds for f1 in ((t1[2],t1[3],t1[4]),(t1[1],t1[4],t1[3]),
-                        (t1[1],t1[2],t1[4]),(t1[1],t1[3],t1[2])),
-                f2 in ((t2[2],t2[3],t2[4]),(t2[1],t2[4],t2[3]),
-                       (t2[1],t2[2],t2[4]),(t2[1],t2[3],t2[2]))
-        _tris_cross3(f1[1],f1[2],f1[3],f2[1],f2[2],f2[3]) && return true
-    end
-    return false
-end
-
-# Ear-clipping conforming fill of a closed triangle surface: each level picks a
-# vertex whose link polygon admits a fan triangulation whose coned-off ear
-# region stays inside the domain, emits the ear tets (v, link-tri), and recurses
-# on the reduced surface. Preserves every input facet by vertex identity — the
-# strict contract recover_boundary_cdt cannot give — so it is the last resort
-# before the exact engine when the cap is not star-shaped. Returns a Mesh with
-# only tets, or nothing when no removable ear exists (a Schoenhardt-type cap,
-# which the exact recovery stage then handles or rejects explicitly).
-function _vclip_fill(cap::Mesh)
-    res=_vclip_rec(cap,NTuple{4,NTuple{3,Float64}}[])
-    res===nothing && return nothing
-    C,tets=res
-    out=Matrix{Int32}(undef,4,length(tets))
-    @inbounds for (j,tt) in enumerate(tets), r in 1:4
-        out[r,j]=tt[r]
-    end
-    return Mesh(C;tets=out)
-end
-function _vclip_rec(cap::Mesh,anc::Vector{NTuple{4,NTuple{3,Float64}}})
-    nf=size(cap.tris,2); nn=size(cap.coords,2)
-    facets=NTuple{3,Int32}[(cap.tris[1,t],cap.tris[2,t],cap.tris[3,t]) for t in 1:nf]
-    oriented=_rb_orient_facets(facets)
-    oriented===nothing && return nothing
-    vt(i)=(cap.coords[1,i],cap.coords[2,i],cap.coords[3,i])
-    if nn==4
-        nf==4 || return nothing
-        v6=_signed_vol6(vt(1),vt(2),vt(3),vt(4))
-        v6==0 && return nothing
-        return (cap.coords,[v6>0 ? (Int32(1),Int32(2),Int32(3),Int32(4)) :
-                                   (Int32(2),Int32(1),Int32(3),Int32(4))])
-    end
-    nn<4 && return nothing
-    g=_raygrid(cap)
-    vfaces=[Int[] for _ in 1:nn]
-    @inbounds for (t,(a,b,c)) in enumerate(oriented), v in (a,b,c)
-        push!(vfaces[Int(v)],t)
-    end
-    tets=NTuple{4,Int32}[]
-    for v in sortperm(length.(vfaces))           # fewest faces first, stable
-        fs=vfaces[v]; k=length(fs)
-        k<3 && continue
-        ein=Dict{NTuple{2,Int32},Int}()
-        @inbounds for t in fs
-            a,b,c=oriented[t]
-            for e in (a<b ? (a,b) : (b,a), b<c ? (b,c) : (c,b), a<c ? (a,c) : (c,a))
-                ein[e]=get(ein,e,0)+1
-            end
-        end
-        link=NTuple{2,Int32}[]
-        for (e,cnt) in ein
-            cnt==1 && push!(link,e)
-            cnt>2 && (k=-1; break)
-        end
-        (k==-1 || length(link)!=k) && continue
-        nxt=Dict{Int32,Vector{Int32}}()
-        for (x,y) in link
-            push!(get!(nxt,x,Int32[]),y); push!(get!(nxt,y,Int32[]),x)
-        end
-        all(==(2),length.(values(nxt))) || continue
-        start=minimum(e->min(e[1],e[2]),link)
-        cyc=Int32[start]; prev=Int32(-1); cur=start
-        for _ in 1:k+2
-            w=nxt[cur][1]==prev ? nxt[cur][2] : nxt[cur][1]
-            w==start && break
-            push!(cyc,w); prev,cur=cur,w
-        end
-        length(cyc)==k || continue
-        cyc=cyc[2]<cyc[end] ? cyc : vcat(cyc[1],reverse(cyc[2:end]))
-        # try every fan triangulation of the link polygon (apex = each vertex);
-        # accept the first whose ear region is inside and whose new link
-        # triangles do not properly cross any surface face outside the fan
-        notfan=[t for t in 1:nf if !(t in fs)]
-        ptris=nothing
-        for ap in 1:k
-            A=cyc[ap]; ok=true; cand=NTuple{3,Int32}[]
-            for i in 2:k-1
-                v2=cyc[mod1(ap+i-1,k)]; v3=cyc[mod1(ap+i,k)]
-                push!(cand,(A,v2,v3))
-            end
-            for pt in cand
-                q=((vt(v)[1]+vt(pt[1])[1]+vt(pt[2])[1]+vt(pt[3])[1])/4,
-                   (vt(v)[2]+vt(pt[1])[2]+vt(pt[2])[2]+vt(pt[3])[2])/4,
-                   (vt(v)[3]+vt(pt[1])[3]+vt(pt[2])[3]+vt(pt[3])[3])/4)
-                _inside_grid(q,g) || (ok=false; break)
-            end
-            ok || continue
-            # the ear region must be empty of surface material: no link
-            # triangle may properly cross a remaining face and no remaining
-            # vertex may lie strictly inside any ear tet (exact orient3);
-            # ear-tet centroids inside R plus boundary conformance then give
-            # E ⊆ R, so the residual surface bounds R ∖ E
-            pv=vt(v)
-            for pt in cand, t in notfan
-                a,b,c=oriented[t]
-                _tris_cross3(vt(pt[1]),vt(pt[2]),vt(pt[3]),
-                             vt(a),vt(b),vt(c)) && (ok=false; break)
-            end
-            ok || continue
-            nvset=Set{Int32}()
-            for t in notfan, r in 1:3
-                push!(nvset,oriented[t][r])
-            end
-            for pt in cand
-                p1,p2,p3=vt(pt[1]),vt(pt[2]),vt(pt[3])
-                for u in nvset
-                    _pt_in_tet(vt(u),pv,p1,p2,p3) && (ok=false; break)
-                end
-                ok || break
-            end
-            ok || continue
-            # the ear region must leave the remaining domain: with the link
-            # triangles replacing the v-fan, every ear tet must sit OUTSIDE the
-            # residual surface — otherwise later ears re-carve its space
-            rfaces=NTuple{3,Int32}[oriented[t] for t in notfan]
-            append!(rfaces,cand)
-            rg=_raygrid(Mesh(cap.coords;tris=reshape(
-                [rfaces[t][r] for t in 1:length(rfaces),r in 1:3],3,:)))
-            for pt in cand
-                q=((vt(v)[1]+vt(pt[1])[1]+vt(pt[2])[1]+vt(pt[3])[1])/4,
-                   (vt(v)[2]+vt(pt[1])[2]+vt(pt[2])[2]+vt(pt[3])[2])/4,
-                   (vt(v)[3]+vt(pt[1])[3]+vt(pt[2])[3]+vt(pt[3])[3])/4)
-                _inside_grid(q,rg) && (ok=false; break)
-            end
-            ok || continue
-            # no new ear tet may overlap a tetrahedron already emitted at a
-            # shallower level — deeper residual surfaces can legitimately
-            # re-enter earlier ears' space, so this is checked pairwise rather
-            # than through the surface
-            et=NTuple{4,NTuple{3,Float64}}[]
-            for pt in cand
-                p1,p2,p3=vt(pt[1]),vt(pt[2]),vt(pt[3])
-                v6=_signed_vol6(pv,p1,p2,p3)
-                v6==0 && (ok=false; break)
-                push!(et,v6>0 ? (pv,p1,p2,p3) : (p1,pv,p2,p3))
-            end
-            ok || continue
-            for i in eachindex(et), j in 1:i-1
-                _tets_overlap(et[i],et[j]) && (ok=false; break)
-            end
-            ok || continue
-            for e in et
-                for a in anc
-                    _tets_overlap(e,a) && (ok=false; break)
-                end
-                ok || break
-            end
-            ok && (ptris=cand; break)
-        end
-        ptris===nothing && continue
-        pv=vt(v)
-        n0=length(tets)
-        for pt in ptris
-            v6=_signed_vol6(pv,vt(pt[1]),vt(pt[2]),vt(pt[3]))
-            v6==0 && break
-            push!(tets, v6>0 ? (Int32(v),pt[1],pt[2],pt[3]) :
-                               (pt[1],Int32(v),pt[2],pt[3]))
-        end
-        length(tets)-n0==length(ptris) || (resize!(tets,n0); continue)
-        # residual surface: S - fan + link tris, with v removed from numbering
-        keep=sort!(setdiff(1:nn,[v]))
-        remap=Dict{Int32,Int32}(Int32(u)=>Int32(i) for (i,u) in enumerate(keep))
-        S2=Int32[]
-        @inbounds for (t,(a,b,c)) in enumerate(oriented)
-            t in fs && continue
-            push!(S2,remap[a],remap[b],remap[c])
-        end
-        for pt in ptris
-            push!(S2,remap[pt[1]],remap[pt[2]],remap[pt[3]])
-        end
-        anc2=copy(anc)
-        for pt in ptris
-            p1,p2,p3=vt(pt[1]),vt(pt[2]),vt(pt[3])
-            v6=_signed_vol6(pv,p1,p2,p3)
-            push!(anc2,v6>0 ? (pv,p1,p2,p3) : (p1,pv,p2,p3))
-        end
-        sub=_vclip_rec(Mesh(cap.coords[:,keep];tris=reshape(S2,3,:)),anc2)
-        sub===nothing && (resize!(tets,n0); continue)
-        scoords,stets=sub
-        nkeep=length(keep)
-        extra=scoords[:,nkeep+1:end]
-        C=hcat(cap.coords,extra)
-        okall=true
-        for (a,b,c,d) in stets
-            A=a<=nkeep ? Int32(keep[Int(a)]) : Int32(nn+(Int(a)-nkeep))
-            B=b<=nkeep ? Int32(keep[Int(b)]) : Int32(nn+(Int(b)-nkeep))
-            C2=c<=nkeep ? Int32(keep[Int(c)]) : Int32(nn+(Int(c)-nkeep))
-            D=d<=nkeep ? Int32(keep[Int(d)]) : Int32(nn+(Int(d)-nkeep))
-            v6=_signed_vol6((C[1,A],C[2,A],C[3,A]),(C[1,B],C[2,B],C[3,B]),
-                            (C[1,C2],C[2,C2],C[3,C2]),(C[1,D],C[2,D],C[3,D]))
-            v6==0 && (okall=false; break)
-            push!(tets, v6>0 ? (A,B,C2,D) : (B,A,C2,D))
-        end
-        okall || (resize!(tets,n0); continue)
-        return (C,tets)
-    end
-    return nothing
 end
 
 # Merge a candidate core onto the prism-stack numbering through bit-exact cap
@@ -3171,89 +2733,11 @@ function mesh_boundary_layer_fan(surface::Mesh; regions, hwall::Real,
     end
     cap=Mesh(cap_coords;tris=cap_tris)
 
-    # Same bounded fill ladder as mesh_boundary_layer_filled: exact-coordinate
-    # Delaunay, interior-kernel fan, ear clipping, exact-rational conforming
-    # recovery.
-    errors=String[]
-    result=nothing
-    reason=Ref("")
-    try
-        cand=_float_fill(cap)
-        m=_merge_fill(cand,cap_keys,nout,caller,reason)
-        if m===nothing
-            push!(errors,"float fill: "*reason[])
-        else
-            result=_fan_assemble_certify(m...,cand,points,prisms,pw,stets,tw,
-                cap_faces,cap_walls,surface.tris,wall_faces,comp_tris,
-                cavity_set,wall_vol,dirs,tet_limit,caller,reason)
-            result===nothing && push!(errors,"float fill: "*reason[])
-        end
-    catch err
-        err isa InterruptException && rethrow()
-        (err isa ArgumentError || err isa ErrorException) || rethrow()
-        push!(errors,"float fill: "*sprint(showerror,err))
+    result=_fill_cap(cap,cap_keys,nout,caller) do merged,cand,reason
+        _fan_assemble_certify(merged...,cand,points,prisms,pw,stets,tw,
+            cap_faces,cap_walls,surface.tris,wall_faces,comp_tris,
+            cavity_set,wall_vol,dirs,tet_limit,caller,reason)
     end
-    if result===nothing && size(cap.tris,2)<=tet_limit
-        reason[]=""
-        ncf=size(cap.tris,2)
-        facets=NTuple{3,Int32}[(cap.tris[1,t],cap.tris[2,t],cap.tris[3,t]) for t in 1:ncf]
-        cand=_rb_fan_steiner(cap.coords[1,:],cap.coords[2,:],cap.coords[3,:],facets)
-        if cand===nothing
-            push!(errors,"star fan: cap has no certified interior kernel")
-        else
-            m=_merge_fill(cand,cap_keys,nout,caller,reason)
-            if m===nothing
-                push!(errors,"star fan: "*reason[])
-            else
-                result=_fan_assemble_certify(m...,cand,points,prisms,pw,stets,tw,
-                    cap_faces,cap_walls,surface.tris,wall_faces,comp_tris,
-                    cavity_set,wall_vol,dirs,tet_limit,caller,reason)
-                result===nothing && push!(errors,"star fan: "*reason[])
-            end
-        end
-    end
-    if result===nothing && size(cap.tris,2)<=tet_limit
-        reason[]=""
-        try
-            cand=_vclip_fill(cap)
-            cand===nothing && throw(ErrorException("no removable ear"))
-            m=_merge_fill(cand,cap_keys,nout,caller,reason)
-            if m===nothing
-                push!(errors,"ear clip: "*reason[])
-            else
-                result=_fan_assemble_certify(m...,cand,points,prisms,pw,stets,tw,
-                    cap_faces,cap_walls,surface.tris,wall_faces,comp_tris,
-                    cavity_set,wall_vol,dirs,tet_limit,caller,reason)
-                result===nothing && push!(errors,"ear clip: "*reason[])
-            end
-        catch err
-            err isa InterruptException && rethrow()
-            (err isa ArgumentError || err isa ErrorException) || rethrow()
-            push!(errors,"ear clip: "*sprint(showerror,err))
-        end
-    end
-    if result===nothing
-        reason[]=""
-        try
-            cand=recover_boundary_cdt(cap)
-            m=_merge_fill(cand,cap_keys,nout,caller,reason)
-            if m===nothing
-                push!(errors,"exact recovery: "*reason[])
-            else
-                result=_fan_assemble_certify(m...,cand,points,prisms,pw,stets,tw,
-                    cap_faces,cap_walls,surface.tris,wall_faces,comp_tris,
-                    cavity_set,wall_vol,dirs,tet_limit,caller,reason)
-                result===nothing && push!(errors,"exact recovery: "*reason[])
-            end
-        catch err
-            err isa InterruptException && rethrow()
-            (err isa ArgumentError || err isa ErrorException) || rethrow()
-            push!(errors,"exact recovery: "*sprint(showerror,err))
-        end
-    end
-    result===nothing && throw(ErrorException(
-        "$caller: remaining core could not be tetrahedralized and certified " *
-        "(reduce hwall/nlayers or coarsen the wall). Attempts: "*join(errors," | ")))
 
     all_coords,all_tets=result
     _orient_prisms!(all_coords,prisms,caller)

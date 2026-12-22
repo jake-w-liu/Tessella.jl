@@ -26,17 +26,27 @@ tetrahedron(scale=1.0; tags...) = Mesh(TET .* scale; tets=reshape(Int32[1, 2, 3,
         points = rational(zip(x, y, z))
         tets = delaunay3d_exact(points)
         @test is_delaunay_exact(points, tets) == (true, 0)
-        @test cells(exact_mesh(points, tets)) == cells(to_mesh3(delaunay3d(x, y, z; perturb=false)))
+        @test cells(exact_mesh(points, tets)) == cells(to_mesh3(delaunay3d(x, y, z)))
     end
 end
 
 @testset "points on common spheres and planes" begin
     grid(xs, ys, zs) = vec([(x, y, z) for x in xs, y in ys, z in zs])
-    for (points, expected) in ((grid(0:1, 0:1, 0:1), 1), (grid(0:2/3:2, 0:3/4:3, 0:1/2:1), 6))
-        T = delaunay3d((Float64.(getindex.(points, k)) for k in 1:3)...)
+    # Coordinates that differ by rounding, layers of many points in one plane, and a
+    # lattice, at sizes where the products of the coordinates over- or underflow.
+    next = uniform(0x2545F4914F6CDD1D)
+    layers = [(next(), next(), k % 4 / 3) for k in 1:300]
+    for (points, expected) in ((grid(0:1, 0:1, 0:1), 1), (grid(0:2/3:2, 0:3/4:3, 0:1/2:1), 6),
+            (grid(0:4, 0:4, 0:4), 64), (layers, nothing)), size in (1.0, 2.0^-200, 2.0^300)
+        x, y, z = (size .* Float64.(getindex.(points, k)) for k in 1:3)
+        T = delaunay3d(x, y, z)
         @test check_consistency3(T)[1]
         @test is_delaunay3(T)[1]
-        check(to_mesh3(T), expected; rtol=1e-6)      # the kernel moves the points a little
+        m = to_mesh3(T)
+        @test nnodes(m) == length(points)
+        # The rule that decides ties leaves one answer, whatever the order.
+        @test cells(m) == cells(to_mesh3(delaunay3d(x, y, z; rng_seed=7)))
+        size == 1 && expected !== nothing && check(m, expected)
     end
     points = rational(grid(0:2, 0:2, 0:2))
     tets = delaunay3d_exact(points)
@@ -45,7 +55,7 @@ end
     # Points on a line, on a plane, or one point: no tetrahedron.
     for points in ([(0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (2.0, 2.0, 2.0)], [(0.0, 0.0, 0.0)],
             [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 1.0, 0.0)])
-        @test ntets(to_mesh3(delaunay3d((getindex.(points, k) for k in 1:3)...; perturb=false))) == 0
+        @test ntets(to_mesh3(delaunay3d((getindex.(points, k) for k in 1:3)...))) == 0
     end
 end
 
@@ -66,7 +76,7 @@ end
     pin = cylinder_surface((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 0.8, 159.0; nθ=12, nz=16)
     clock() = ccall(:clock, Clong, ()) / (Sys.iswindows() ? 1e3 : 1e6)      # processor time
     start = clock()
-    T = delaunay3d(collect.(eachrow(pin.coords))...; perturb=false)
+    T = delaunay3d(collect.(eachrow(pin.coords))...)
     @test clock() - start < 60
     @test ntets_live(T) > nnodes(pin)
 end
