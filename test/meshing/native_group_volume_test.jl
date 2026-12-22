@@ -201,6 +201,8 @@ end
 
 @testset "A volume pass reads the model once" begin
     M = Tessella.Model
+    # a test that calls `mesh_model_volume` itself leaves its pass behind
+    delete!(task_local_storage(), :tessella_native_group_fills)
     path = joinpath(mktempdir(), "pass.geo")
     # quadrangles on two faces of Volume 2, a third Region apart from the others
     write(path, SHEET2 * """
