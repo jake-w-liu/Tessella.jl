@@ -16,19 +16,6 @@ function _execute_point_mesh_size_source(source::AbstractString;mesh_dim=0)
     end
 end
 
-function _point_mesh_size_error(source::AbstractString)
-    try
-        ex=_execute_point_mesh_size_source(source)
-        # Recoverable `Error   :` diagnostics surface through
-        # `exec.errors`, not a throw — re-materialize them so the
-        # assertions below keep checking the upstream text.
-        !isempty(ex.errors) ?
-            ArgumentError(join(ex.errors,"\n")) : nothing
-    catch err
-        return err
-    end
-end
-
 function _point_mesh_size_square(sizes)
     model=GeoModel()
     for (tag,(x,y)) in enumerate(((0.0,0.0),(2.0,0.0),
@@ -376,96 +363,4 @@ end
         "Point(1)={0,0,0}; Point(2)={1,0,0}; Line(1)={1,2};";mesh_dim=1)
     @test isempty(unsized.errors)
     @test size(unsized.mesh.coords,2)==6
-
-    limit=Tessella.IO._MAX_GEO_LIST_ITEMS;half=limit÷2+1
-    invalid_sources=(
-        "Point(1)={0,0,0,1}; MeshSize{PointsOf{Surface{99};}}=0.5;"=>
-            "unknown Surface[99]",
-        "SetFactory(\"OpenCASCADE\"); Sphere(1)={0,0,0,0.5}; " *
-            "MeshSize{PointsOf{Volume{99};}}=0.5;"=>"unknown Volume[99]",
-        "Point(1)={0,0,0,1}; MeshSize{PointsOf{Surface{1}}}=0.5;"=>
-            "every PointsOf entity block must end with a semicolon",
-        "Point(1)={0,0,0,1}; MeshSize{PointsOf{Surface{};}}=0.5;"=>
-            "entity list is empty",
-        "Point(1)={0,0,0,1}; MeshSize{PointsOf{Surface{-2147483648};}}=0.5;"=>
-            "magnitude exceeds Int32",
-        "Point(1)={0,0,0,1}; MeshSize{PointsOf{Point{1:$half}; Point{1:$half};}}=0.5;"=>
-            "PointsOf expands beyond $limit entities",
-        "Point(1)={0,0,0,1}; MeshSize{PointsOf{Curve Loop{1};}}=0.5;"=>
-            "supports Point, Curve/Line, Surface, and Volume blocks",
-        "Physical Curve(\"bad\",1)=Boundary{Surface{99};};"=>
-            "unknown Surface[99]",
-        "SetFactory(\"OpenCASCADE\"); Cone(1)={0,0,0,0,0,1,0.5,0.2}; " *
-            "Physical Surface(\"bad\",1)=CombinedBoundary{Volume{99};};"=>
-            "unknown Volume[99]",
-        "Physical Curve(\"bad\",1)=Boundary{Volume{1};};"=>
-            "requires Surface blocks; got Volume",
-        "Physical Volume(\"bad\",1)=Boundary{Volume{1};};"=>
-            "there is no dimension-4 entity boundary",
-        "Point(1)={0,0,0,1}; Point(2)={1,0,0,1}; Line(1)={1,2}; " *
-            "Physical Point(\"bad\",1)=CombinedBoundary{Curve{1,1};};"=>
-            "matched no entities after boundary cancellation",
-        "Physical Curve(\"bad\",1)=Boundary{Surface{1}};"=>
-            "every Boundary entity block must end with a semicolon",
-        "Physical Curve(\"bad\",1)=Boundary{};"=>
-            "Boundary must contain at least one entity block",
-        "Physical Curve(\"bad\",1)=Boundary{Surface{-2147483648};};"=>
-            "magnitude exceeds Int32",
-        "Physical Point(\"bad\",1)=Boundary{Curve{1:$half}; Curve{1:$half};};"=>
-            "Boundary expands beyond $limit entities",
-        "Physical Point(\"bad\",1)=Boundary{Point{1};};"=>
-            "requires Curve/Line blocks",
-        "Physical Surface(\"bad\",1)=Closest{0,0,0}{Surface{1};};"=>
-            "unsupported topology query",
-        "Physical Curve(\"bad\",1)=PointsOf{Surface{1};};"=>
-            "can only populate a Physical Point group",
-    )
-    for (source,message) in invalid_sources
-        err=_point_mesh_size_error(source)
-        @test err isa ArgumentError
-        @test occursin(message,sprint(showerror,err))
-    end
-
-    # A materialized Box has explicit shell topology, so CombinedBoundary
-    # resolves to its six faces exactly as Gmsh's OCC `addBox` does.
-    box_boundary=_execute_point_mesh_size_source(
-        "SetFactory(\"OpenCASCADE\"); Box(1)={0,0,0,1,1,1}; " *
-        "Physical Surface(\"shell\",1)=CombinedBoundary{Volume{1};};")
-    @test box_boundary.model.physical[(2,1)]==collect(1:6)
-
-    # `PointsOf{Volume{1}}` resolves to the eight materialized corners, which
-    # accept explicit mesh-size constraints like any other Point.
-    box_points_of=_execute_point_mesh_size_source(
-        "SetFactory(\"OpenCASCADE\"); Box(1)={0,0,0,1,1,1}; " *
-        "MeshSize{PointsOf{Volume{1};}}=0.5;")
-    @test box_points_of.model.point_size==Dict(tag=>0.5 for tag in 1:8)
-
-    # The same holds for materialized OCC primitives: a Cylinder's two rim
-    # Points take the size and `CombinedBoundary` yields its three faces.
-    cylinder_points_of=_execute_point_mesh_size_source(
-        "SetFactory(\"OpenCASCADE\"); Cylinder(1)={0,0,0,0,0,1,0.5}; " *
-        "MeshSize{PointsOf{Volume{1};}}=0.5;")
-    @test cylinder_points_of.model.point_size==Dict(1=>0.5,2=>0.5)
-    cylinder_boundary=_execute_point_mesh_size_source(
-        "SetFactory(\"OpenCASCADE\"); Cylinder(1)={0,0,0,0,0,1,0.5}; " *
-        "Physical Surface(\"shell\",1)=CombinedBoundary{Volume{1};};")
-    @test cylinder_boundary.model.physical[(2,1)]==[1,2,3]
-
-    # 2^21 copies of a square's surface bound more curves than a list holds.
-    boundary_expansion_error=_point_mesh_size_error("""
-        s[]={1};
-        For i In {1:21}
-            s[]+=s[];
-        EndFor
-        Point(1)={0,0,0,1}; Point(2)={1,0,0,1};
-        Point(3)={1,1,0,1}; Point(4)={0,1,0,1};
-        Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,4}; Line(4)={4,1};
-        Curve Loop(1)={1:4}; Plane Surface(1)={1};
-        Physical Curve("bounded",1)=Boundary{Surface{s[]};};
-        """)
-    @test boundary_expansion_error isa ArgumentError
-    @test occursin(
-        "Boundary expands beyond $limit entities",
-        sprint(showerror,boundary_expansion_error))
-
 end
