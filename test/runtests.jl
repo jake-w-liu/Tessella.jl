@@ -84,7 +84,7 @@ function run_pool(files)
     println("Running ", length(files), " test files on ", n, " workers."); flush(stdout)
     project = dirname(Base.active_project())
     started = time()
-    julia = `$(Base.julia_cmd()) --project=$project --startup-file=no --check-bounds=yes --compile=yes -O1 --threads=1`
+    julia = `$(Base.julia_cmd()) --project=$project --startup-file=no --check-bounds=yes --compile=yes -O0 --threads=1`
     run(`$julia -e "using Tessella"`)       # build the package image once
     workers = map(1:n) do id
         cmd = `$julia $(@__FILE__) --worker $queue $id`

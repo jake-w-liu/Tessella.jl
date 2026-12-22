@@ -1,3 +1,7 @@
+using Test, Tessella
+import Tessella.MeshTypes as MT
+include("fixtures.jl")
+
 @testset "predicates, mesh ownership and affine geometry" begin
     predicates = Tessella.Predicates
     a, b, c = (0.0, 0.0), (1.0, 0.0), (0.0, 1.0)

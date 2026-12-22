@@ -1,3 +1,7 @@
+using Test, Tessella
+import Tessella.MeshTypes as MT
+include("fixtures.jl")
+
 @testset "MSH and STL correctness and failure atomicity" begin
     mktempdir() do directory
         source = unit_tetrahedron()

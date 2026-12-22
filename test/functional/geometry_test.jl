@@ -1,3 +1,7 @@
+using Test, Tessella
+import Tessella.MeshTypes as MT
+include("fixtures.jl")
+
 @testset "geometry entities, fields and geo parameters" begin
     model = GeoModel()
     @test add_point!(model, 0, 0, 0; tag=1) == 1

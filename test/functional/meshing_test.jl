@@ -1,3 +1,7 @@
+using Test, Tessella
+import Tessella.MeshTypes as MT
+include("fixtures.jl")
+
 @testset "bounded planar, spatial, structured and high-order meshing" begin
     square = mesh_planar([0.0, 1.0, 1.0, 0.0], [0.0, 0.0, 1.0, 1.0],
                          [(1, 2), (2, 3), (3, 4), (4, 1)])

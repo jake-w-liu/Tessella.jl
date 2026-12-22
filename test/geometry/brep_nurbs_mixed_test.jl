@@ -249,4 +249,18 @@ end
     end
 end
 
+# A 2-D B-spline pcurve was taken as written: eight knots for a quadratic
+# with three poles made the de Boor evaluation read past the pole array
+# (under `@inbounds`). It is checked like a 3-D `NURBSCurve` now.
+@testset "a 2-D B-spline pcurve is checked like a 3-D curve" begin
+    let B=Tessella.BRep,
+        src=read(joinpath(@__DIR__,"..","fixtures","brep_occ_nurbs_pcurve_plate.step"),String),
+        old="#80 = B_SPLINE_CURVE_WITH_KNOTS('',2,(#77,#78,#79),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);"
+        @test occursin(old,src)
+        ents=B.parse_step_entities(src)
+        @test B._pcurve2d_curve(ents,ents[93],"test").degree==2
+        bad=B.parse_step_entities(replace(src,old=>replace(old,"(3,3),(0.,1.)"=>"(4,4),(0.,1.)")))
+        @test_throws ArgumentError B._pcurve2d_curve(bad,bad[93],"test")
+    end
+end
 end # module

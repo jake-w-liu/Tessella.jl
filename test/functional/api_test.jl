@@ -1,3 +1,7 @@
+using Test, Tessella
+import Tessella.MeshTypes as MT
+include("fixtures.jl")
+
 @testset "public API reference queries, session state and mesh lifecycle" begin
     api = Tessella.API
     api.finalize()
