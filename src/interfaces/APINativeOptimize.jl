@@ -14,6 +14,9 @@ function _native_optimize_selection(dim_tags,caller)
 end
 
 function _native_optimize_fully_discrete(m,region)
+    # A part of a Volume is of the type "Partition volume" and is optimized.
+    receipt=get(m.meshing.imported_entities,(3,region),nothing)
+    receipt!==nothing && startswith(receipt.kind,"Partition ") && return false
     record=get(m.discrete,(3,region),nothing)
     record!==nothing && !record.geometry_parametrized || return false
     for (dimension,face) in record.boundary
@@ -343,8 +346,14 @@ function _native_volume_optimize_plan(source,actual,actual_class,caller;
             throw(ArgumentError("$caller: retained file rows require explicit public-ID metadata"))
         sections=_reclassify_data_sections(cached,plan.mesh,plan,caller)
         partition=_reclassify_partition_data(cached,plan.mesh,plan,caller)
+        data=plan.mesh.entity_data
+        entity_data=Elements._native_mixed_entity_data(
+            _reclassify_global_entities(data.entities,partition);
+            node_entities=data.node_entities,node_parametric=data.node_parametric,
+            external_node_tags=data.external_node_tags,block_entities=data.block_entities,
+            external_element_tags=data.external_element_tags)
         preserved=MixedMesh(plan.mesh.coords,plan.mesh.blocks;
-            physical_names=plan.mesh.physical_names,entity_data=plan.mesh.entity_data,
+            physical_names=plan.mesh.physical_names,entity_data,
             elementary_entities=plan.mesh.elementary_entities,periodic_links=plan.mesh.periodic_links,
             ancillary_sections=cached.ancillary_sections,data_sections=sections,partition_data=partition)
         plan=merge(plan,(mesh=preserved,class=_mixed_rebind_class(plan.class,preserved),))

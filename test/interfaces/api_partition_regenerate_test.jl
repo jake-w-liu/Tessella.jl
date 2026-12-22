@@ -75,10 +75,10 @@ function added_square()
 end
 
 # A discrete triangle beside it, given after the mesh of the square.
-function added_triangle(mesh)
-    Tessella.gmsh.model.addDiscreteEntity(2, 9)
-    mesh.addNodes(2, 9, [1001, 1002, 1003], [2, 0, 0, 3, 0, 0, 2, 1, 0])
-    mesh.addElements(2, 9, [2], [[4001]], [[1001, 1002, 1003]])
+function added_triangle(mesh, surface=9)
+    Tessella.gmsh.model.addDiscreteEntity(2, surface)
+    mesh.addNodes(2, surface, [1001, 1002, 1003], [2, 0, 0, 3, 0, 0, 2, 1, 0])
+    mesh.addElements(2, surface, [2], [[4001]], [[1001, 1002, 1003]])
 end
 
 # Parts, entities, partition and ghost entities, nodes and elements.
@@ -126,6 +126,101 @@ end
         mesh.unpartition()
         @test (sort(mesh.getNodes()[1]), cells()) == before
         @test mesh.getElements(2, 9)[2] == [[4001]]
+    finally
+        gmsh.finalize()
+    end
+end
+
+# All a call could change: the entities with their mesh, parts and ghosts, the
+# whole mesh in its order, the largest tags, and the elements shown.
+function session_state()
+    model = Tessella.gmsh.model; mesh = model.mesh
+    entities = model.getEntities(); tags = mesh.getElements()[2]
+    stored = try typeof(API.mesh.get()) catch err typeof(err) end
+    return (entities, [(model.getType(e...), model.getPartitions(e...), mesh.getNodes(e...),
+                        mesh.getElements(e...), mesh.getGhostElements(e...)) for e in entities],
+            mesh.getNodes(), mesh.getElements(), mesh.getMaxNodeTag(), mesh.getMaxElementTag(),
+            mesh.getVisibility(reduce(vcat, tags)), model.getNumberOfPartitions(), stored)
+end
+
+@testset "a rejected call leaves the mesh and its parts as they were" begin
+    gmsh = Tessella.gmsh
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.option.setNumber("Mesh.PartitionCreateGhostCells", 1)
+        cells = [101:104; 201:204; 311:314; 4001]
+        parts = [isodd(i) ? 1 : 2 for i in eachindex(cells)]
+        for parted in (false, true)
+            mesh = added_square()
+            parted && mesh.partition(3)
+            added_triangle(mesh); mesh.setVisibility([311, 4001], 0)
+            before = session_state()
+            for (count, tags, owners) in ((2, [99], [1]), (2, cells[2:end], parts[2:end]),
+                    (2, [cells; 101], [parts; 1]), (2, cells, [0; parts[2:end]]),
+                    (2, cells, [3; parts[2:end]]), (0, Int[], Int[]))
+                @test_throws ArgumentError mesh.partition(count, tags, owners)
+                @test isequal(session_state(), before)
+            end
+            for method in ("Laplace2D", "Relocate2D")
+                @test_throws ArgumentError mesh.optimize(method, false, 1, [(2, 55)])
+                @test isequal(session_state(), before)
+            end
+            mesh.partition(2, cells, parts)
+            @test partition_state() == (2, 31, 19, 2, 8, 25)   # as Gmsh 4.15.2
+            @test mesh.getVisibility([311, 312, 4001]) == [0, 1, 0]
+        end
+        mesh = added_square(); mesh.setOrder(2); added_triangle(mesh)
+        before = session_state()
+        @test_throws ArgumentError mesh.optimize("Laplace2D")
+        @test isequal(session_state(), before)
+    finally
+        gmsh.finalize()
+    end
+end
+
+# A box of 4 x 4 x 4 nodes in three parts, and a discrete triangle beside it.
+function parted_box()
+    gmsh = Tessella.gmsh
+    gmsh.clear(); gmsh.model.add("b")
+    gmsh.model.occ.addBox(0, 0, 0, 1, 1, 1); gmsh.model.occ.synchronize()
+    mesh = gmsh.model.mesh
+    foreach(e -> mesh.setTransfiniteCurve(e[2], 4), gmsh.model.getEntities(1))
+    foreach(e -> mesh.setTransfiniteSurface(e[2]), gmsh.model.getEntities(2))
+    mesh.setTransfiniteVolume(1); mesh.generate(3)
+    mesh.partition(3); added_triangle(mesh, 99)
+    return mesh
+end
+
+# Cells of an entity, or of all of a dimension, and their volume or area.
+function measure(mesh, dim, tag=-1)
+    tags = reduce(vcat, mesh.getElements(dim, tag)[2]; init=UInt64[])
+    return length(tags), sum(mesh.getElementQualities(tags, "volume"))
+end
+
+@testset "a partitioned mesh is optimized and recombined part by part" begin
+    gmsh = Tessella.gmsh
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        # Nodes, triangles and tetrahedra are Gmsh 4.15.2's.
+        for (method, nodes, tetrahedra) in (("", 67, 162), ("Relocate3D", 67, 162),
+                ("Netgen", 89, 289), ("Laplace2D", 67, 162), ("HighOrder", 67, 162))
+            mesh = parted_box(); mesh.optimize(method)
+            @test length(mesh.getNodes()[1]) == nodes
+            @test measure(mesh, 2)[1] == 141
+            @test measure(mesh, 3)[1] == tetrahedra && measure(mesh, 3)[2] ≈ 1
+            @test partition_state()[1:4] == (3, 97, 69, 0)
+        end
+        # Every part of a side keeps its area; Gmsh moves the nodes of the parts.
+        mesh = parted_box()
+        parts = [t for (_, t) in gmsh.model.getEntities(2)
+                 if startswith(gmsh.model.getType(2, t), "Partition") && gmsh.model.getParent(2, t)[1] == 2]
+        areas = [measure(mesh, 2, t)[2] for t in parts]
+        mesh.recombine()
+        @test [measure(mesh, 2, t)[2] for t in parts] ≈ areas
+        @test 3 in mesh.getElementTypes(2) && measure(mesh, 2)[1] < 141
+        @test partition_state()[1:4] == (3, 97, 69, 0)
     finally
         gmsh.finalize()
     end
