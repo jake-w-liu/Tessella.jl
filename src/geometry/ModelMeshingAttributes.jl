@@ -2085,9 +2085,9 @@ function _classify_republish_mesh!(m::GeoModel)
         for (index,(_,t)) in enumerate(record.boundary)
             push!(boundaries,key[1]==1 && index==2 ? -Int32(abs(t)) : Int32(abs(t)))
         end
+        groups=unique!(Int32[abs(g) for g in get(m.entity_physicals,key,Int[]) if g!=0])
         data.entities[key]=Elements._native_mixed_entity(key[1],key[2],bounds;
-            physical_tags=Int32.(get(m.entity_physicals,key,Int[])),
-            boundaries=boundaries)
+            physical_tags=groups,boundaries=boundaries)
     end
     return nothing
 end
@@ -2209,13 +2209,45 @@ function _record_store_param!(m::GeoModel,target::DiscreteEntity,dim::Int,
     return nothing
 end
 
+# Whether neighbouring elements of a surface stay apart when seen along `axis`:
+# none is seen edge-on, and two with a common edge lie on either side of it.
+function _discrete_surface_one_to_one(record::DiscreteEntity,
+                                      coords::Dict{UInt64,NTuple{3,Float64}},axis)
+    sides=Dict{NTuple{2,UInt64},NTuple{2,Int}}()
+    for (msh_type,nodes) in zip(record.element_types,record.element_nodes)
+        msh_dimension(msh_type)==2 || continue
+        corners=_classify_corners(Int(msh_type),nodes)
+        normal=_classify_normal(coords,corners)
+        height=normal[1]*axis[1]+normal[2]*axis[2]+normal[3]*axis[3]
+        abs(height)>1e-8 || return false
+        for (k,a) in enumerate(corners)
+            b=corners[mod1(k+1,length(corners))]
+            uses,balance=get(sides,minmax(a,b),(0,0))
+            sides[minmax(a,b)]=(uses+1,balance+((a<b)==(height>0) ? 1 : -1))
+        end
+    end
+    return all(((uses,balance),)->uses==1 || (uses==2 && balance==0),values(sides))
+end
 
-# Least-squares-plane parametrization of a discrete surface record.
+# Why the harmonic map refuses the triangles of a surface, in Gmsh's words, or
+# "". The corners of triangles of any order count, and other elements do not.
+function _discrete_surface_map_error(record::DiscreteEntity,
+                                     coords::Dict{UInt64,NTuple{3,Float64}})
+    triangles=NTuple{3,UInt64}[(nodes[1],nodes[2],nodes[3])
+        for (msh_type,nodes) in zip(record.element_types,record.element_nodes)
+        if msh_family(msh_type)===:tri]
+    isempty(triangles) && return ""
+    all(node->haskey(coords,node),Iterators.flatten(triangles)) || return ""
+    return last(_discrete_face_compute_parametrization(triangles,coords))
+end
+
+# Least-squares-plane parametrization of a discrete surface record. Returns
+# why there is none, or "".
 function _parametrize_discrete_surface!(m::GeoModel,record::DiscreteEntity,
                                         coords::Dict{UInt64,NTuple{3,Float64}},
                                         caller::AbstractString)
     tags=_record_referenced_nodes(record,2)
-    isempty(tags) && return nothing
+    isempty(tags) && return ""
     for node in tags
         haskey(coords,node) || throw(ArgumentError(
             "$caller: node $node has no coordinates"))
@@ -2238,6 +2270,8 @@ function _parametrize_discrete_surface!(m::GeoModel,record::DiscreteEntity,
     order=sortperm(factorization.values;rev=true)
     first_axis=factorization.vectors[:,order[1]]
     second_axis=factorization.vectors[:,order[2]]
+    _discrete_surface_one_to_one(record,coords,factorization.vectors[:,order[3]]) ||
+        return "the elements do not project one to one onto a plane"
     # One column lookup per node: a scan per node was quadratic in the patch.
     columns=Dict{UInt64,Int}()
     for (column,node) in enumerate(record.node_tags)
@@ -2252,7 +2286,7 @@ function _parametrize_discrete_surface!(m::GeoModel,record::DiscreteEntity,
         _record_store_param!(m,record,2,node,[u,v],caller;columns)
     end
     record.geometry_parametrized=true
-    return nothing
+    return ""
 end
 
 """
@@ -2265,8 +2299,12 @@ parameters; discrete surfaces get `discreteFace::createGeometry`'s harmonic
 (or, for a flat patch, mean-plane) parametrization, stored apart from the mesh
 in `surface_geometry` (see `ModelDiscreteFaceParam.jl`). The nodes' parameters
 are also recorded on the record (`node_params`, and `aux_params` for nodes
-owned by boundary entities). A patch the harmonic map cannot handle (e.g. a
-non-manifold one) keeps the least-squares-plane parameters.
+owned by boundary entities). A surface without 3-node triangles gets the
+parameters of its least-squares plane, unless neighbouring elements overlap there.
+
+An error names the surfaces that have no parametrization, such as a closed one
+or one with three triangles on an edge. `classify_surfaces!` can divide them.
+They keep their mesh, and the other entities still get their geometry.
 """
 function create_geometry!(m::GeoModel,dim_tags=nothing)
     caller="create_geometry!"
@@ -2296,6 +2334,7 @@ function create_geometry!(m::GeoModel,dim_tags=nothing)
     discrete=deepcopy(m.discrete)
     geometry=copy(m.curve_geometry)
     surface_geometry=copy(m.surface_geometry)
+    failed=String[]
     for (dimension,tag) in targets
         record=discrete[(dimension,tag)]
         if dimension==1
@@ -2307,11 +2346,14 @@ function create_geometry!(m::GeoModel,dim_tags=nothing)
                 record.geometry_parametrized=true
             end
         else
-            # discreteFace::createGeometry (ModelDiscreteFaceParam.jl); a
-            # patch it cannot map keeps the least-squares-plane fallback.
+            # discreteFace::createGeometry (ModelDiscreteFaceParam.jl). It
+            # maps 3-node triangles; other surfaces have their plane.
             param=_discrete_face_create_geometry(record,coords)
             if param===nothing
-                _parametrize_discrete_surface!(m,record,coords,caller)
+                reason=_discrete_surface_map_error(record,coords)
+                isempty(reason) &&
+                    (reason=_parametrize_discrete_surface!(m,record,coords,caller))
+                isempty(reason) || push!(failed,"Surface $tag: $reason")
             else
                 surface_geometry[tag]=(discrete_surface=true,param=param)
                 column=Dict(node=>index for (index,node) in enumerate(record.node_tags))
@@ -2329,6 +2371,8 @@ function create_geometry!(m::GeoModel,dim_tags=nothing)
     m.discrete=discrete
     m.curve_geometry=geometry
     m.surface_geometry=surface_geometry
+    isempty(failed) || throw(ArgumentError("$caller: "*join(failed,"; ")*
+        ". Classify such surfaces into patches first"))
     return nothing
 end
 

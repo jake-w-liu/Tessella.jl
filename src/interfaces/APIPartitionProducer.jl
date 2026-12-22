@@ -13,6 +13,19 @@ function _partition_entity_birth!(model,dimension,caller)
     return Model.add_discrete_entity!(model,dimension,tag)
 end
 
+# A partition entity joins the groups of its parent. The model lists them as
+# the parent has them, in their order and with a minus where it is reversed.
+# Returns the numbers that its elements have: only the model has group zero.
+function _partition_join_groups!(staged,dim,tag,parent)
+    staged.entity_physicals[(dim,Int(tag))]=
+        copy(get(staged.entity_physicals,(dim,Int(parent)),Int[]))
+    for ((group_dim,_),members) in staged.physical
+        group_dim==dim && Int(parent) in members || continue
+        Int(tag) in members || push!(members,Int(tag))
+    end
+    return Model._model_projection_physical_tags(staged,dim,Int(parent))
+end
+
 function _partition_bounds(coordinates,rows)
     isempty(rows) && return ntuple(_->0.0,6)
     ntuple(axis->axis<=3 ? minimum(coordinates[axis,row] for row in rows) :
@@ -314,12 +327,7 @@ function _partition_tet_production_plan(model,cached,class,count,assignment,call
     cell_owners=Int32[]
     for (parent,part) in pairs
         tag=Int32(_partition_entity_birth!(staged,3,caller));children[(parent,part)]=tag
-        groups=Model._model_projection_physical_tags(staged,3,Int(parent))
-        staged.entity_physicals[(3,Int(tag))]=copy(groups)
-        for group in groups
-            members=staged.physical[(3,Int(group))]
-            Int(tag) in members || push!(members,Int(tag))
-        end
+        groups=_partition_join_groups!(staged,3,tag,parent)
         selected=findall(index->original[index]==parent && assignment[index]==part,1:total)
         rows=unique(vec(source.cells[:,selected]))
         part_entities[(3,Int(tag))]=Elements.MixedEntity(3,tag,_partition_bounds(cached.coords,rows);
@@ -530,12 +538,7 @@ function _partition_assign_production_plan(model,cached,class,count,assignment,c
     for (dim,parent,part) in sort!(unique(triples))
         tag=Int32(_partition_entity_birth!(staged,dim,caller))
         children[(dim,parent,part)]=tag
-        groups=Model._model_projection_physical_tags(staged,dim,Int(parent))
-        staged.entity_physicals[(dim,Int(tag))]=copy(groups)
-        for group in groups
-            members=staged.physical[(dim,Int(group))]
-            Int(tag) in members || push!(members,Int(tag))
-        end
+        groups=_partition_join_groups!(staged,dim,tag,parent)
         child_info[(dim,Int(tag))]=(dim,parent,part)
     end
     rows_by_child=Dict{Tuple{Int,Int32},Vector{Int32}}()

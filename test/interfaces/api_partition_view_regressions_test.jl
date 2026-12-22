@@ -43,4 +43,367 @@ elements(entity)=[Int.(tags) for tags in g.model.mesh.getElements(entity...)[2]]
     @test session(()->parts(3,1))==apart
 end
 
+# Two triangles, written by Gmsh. Groups 9, 11 and 21 have members of both
+# signs. Curve 1 is in two groups, once reversed. Curve 2 was listed three
+# times for group 13, with both signs. Group 9 was added last.
+const REVERSED_MSH="""
+\$MeshFormat
+4.1 0 8
+\$EndMeshFormat
+\$PhysicalNames
+2
+1 11 "neg"
+2 22 "a_b"
+\$EndPhysicalNames
+\$Entities
+4 5 2 0
+1 0 0 0 0
+2 1 0 0 0
+3 1 1 0 0
+4 0 1 0 0
+1 0 0 0 1 0 0 2 -11 12 2 1 -2
+2 1 0 0 1 1 0 3 -12 -13 13 2 2 -3
+3 0 0 0 1 1 0 0 2 3 -1
+4 0 1 0 1 1 0 1 11 2 3 -4
+5 0 0 0 0 1 0 0 2 4 -1
+1 0 0 0 1 1 0 3 -21 -22 9 3 1 2 3
+2 0 0 0 1 1 0 2 21 -9 3 -3 4 5
+\$EndEntities
+\$Nodes
+4 4 1 4
+0 1 0 1
+1
+0 0 0
+0 2 0 1
+2
+1 0 0
+0 3 0 1
+3
+1 1 0
+0 4 0 1
+4
+0 1 0
+\$EndNodes
+\$Elements
+5 5 1 5
+1 1 1 1
+1 1 2
+1 2 1 1
+2 2 3
+1 4 1 1
+3 3 4
+2 1 2 1
+4 1 2 3
+2 2 2 1
+5 1 3 4
+\$EndElements
+"""
+const TWO_TRIANGLES="""
+Point(1)={0,0,0}; Point(2)={1,0,0}; Point(3)={1,1,0}; Point(4)={0,1,0};
+Line(1)={1,2}; Line(2)={2,3}; Line(3)={3,1}; Line(4)={3,4}; Line(5)={4,1};
+Curve Loop(1)={1,2,3}; Curve Loop(2)={-3,4,5}; Plane Surface(1)={1}; Plane Surface(2)={2};
+Transfinite Curve{:}=2;
+"""
+
+@testset "groups that hold an entity reversed" begin
+    model=g.model
+    nodes(entity)=[Int.(tags) for tags in model.mesh.getElements(entity...)[3]]
+    members()=[(dim,tag,sort(Int.(model.getEntitiesForPhysicalGroup(dim,tag))))
+        for (dim,tag) in model.getPhysicalGroups()]
+    lists()=[(entity...,Int.(list)) for entity in model.getEntities()
+        for list in (model.getPhysicalGroupsForEntity(entity...),) if !isempty(list)]
+    # The lines of the curves and surfaces in a file.
+    function lines(path)
+        text=replace(read(path,String),"\r\n"=>"\n")
+        return strip.(split(split(split(text,"\$Entities\n")[2],"\n\$End")[1],'\n'))[6:end]
+    end
+    held=[(1,11,[1,4]),(1,12,[1,2]),(1,13,[2]),(2,9,[1,2]),(2,21,[1,2]),(2,22,[1])]
+    signed=[(1,1,[-11,12]),(1,2,[-12,-13,13]),(1,4,[11]),(2,1,[-21,-22,9]),(2,2,[21,-9])]
+    # Curves without elements lose their box, as in Gmsh.
+    written=["1 0 0 0 1 0 0 2 -11 12 2 1 -2","2 1 0 0 1 1 0 3 -12 -13 13 2 2 -3",
+        "3 0 0 0 0 0 0 0 2 3 -1","4 0 1 0 1 1 0 1 11 2 3 -4","5 0 0 0 0 0 0 0 2 4 -1",
+        "1 0 0 0 1 1 0 3 -21 -22 9 3 1 2 3","2 0 0 0 1 1 0 2 21 -9 3 -3 4 5"]
+    generated=["1 0 0 0 1 0 0 2 -11 12 2 1 -2","2 1 0 0 1 1 0 3 -12 -13 13 2 2 -3",
+        "3 0 0 0 1 1 0 0 2 3 -1","4 0 1 0 1 1 0 1 11 2 3 -4","5 0 0 0 0 1 0 0 2 4 -1",
+        "1 0 0 0 1 1 0 2 -21 -22 3 1 2 3","2 0 0 0 1 1 0 1 21 3 -3 4 5"]
+    mktempdir() do dir
+        path(name)=replace(joinpath(dir,name),'\\'=>'/')
+        write(path("gmsh.msh"),REVERSED_MSH)
+        write(path("other.geo"),TWO_TRIANGLES*
+            "Physical Curve(11)={1,-4}; Physical Surface(21)={1,-2};\n")
+        write(path("same.geo"),TWO_TRIANGLES*"""
+            Physical Curve("neg",11)={-1,4}; Physical Curve(12)={1,-2}; Physical Curve(13)={-2,2,-2};
+            Physical Surface(21)={-1,2}; Physical Surface("a_b",22)={-1};
+            """)
+        session() do
+            g.open(path("gmsh.msh"))
+            @test members()==held
+            @test lists()==signed
+            @test nodes.([(1,1),(1,2),(1,4),(2,1),(2,2)])==[[[1,2]],[[2,3]],[[3,4]],[[1,2,3]],[[1,3,4]]]
+            g.write(path("ascii.msh"))
+            @test lines(path("ascii.msh"))==written
+            view=g.view.add("v")
+            g.view.addHomogeneousModelData(view,0,model.getCurrent(),"NodeData",[1],[1.0])
+            g.view.write(view,path("view.msh"))
+            @test lines(path("view.msh"))==written
+            g.option.setNumber("Mesh.Binary",1)
+            g.write(path("binary.msh"))
+            g.option.setNumber("Mesh.Binary",0)
+            # A partition entity has the list of its parent.
+            model.mesh.partition(2)
+            of(entity)=model.getPhysicalGroupsForEntity(entity...)
+            children=[entity for entity in model.getEntities() if model.getParent(entity...)[1]==entity[1]]
+            @test length(children)==5
+            @test all(of(entity)==of(model.getParent(entity...)) for entity in children)
+            g.write(path("parts.msh"))
+            parts=lists()
+            # Gmsh drops groups with an underscore in their name here.
+            model.mesh.unpartition()
+            @test lists()==[(1,1,[-11,12]),(1,2,[-12,-13,13]),(1,4,[11]),(2,1,[-21,9]),(2,2,[21,-9])]
+            for (name,list) in (("binary.msh",signed),("parts.msh",parts))
+                g.clear()
+                g.open(path(name))
+                @test lists()==list
+            end
+        end
+        session() do
+            g.open(path("other.geo"))
+            g.merge(path("gmsh.msh"))
+            @test members()==held
+            @test lists()==[(1,1,[11,-11,12]),(1,2,[-12,-13,13]),(1,4,[-11,11]),
+                (2,1,[21,-21,-22,9]),(2,2,[-21,21,-9])]
+        end
+        session() do
+            g.open(path("other.geo"))
+            g.option.setNumber("Geometry.MatchGeomAndMesh",1)
+            g.merge(path("gmsh.msh"))
+            @test members()==[(1,11,[1,4]),(2,9,[1,2]),(2,21,[1,2]),(2,22,[1])]
+            @test lists()==[(1,1,[11]),(1,4,[-11]),(2,1,[-21,-22,9]),(2,2,[21,-9])]
+        end
+        session() do
+            write(path("save.geo"),read(path("same.geo"),String)*"Mesh 2;\nSave \"$(path("saved.msh"))\";\n")
+            g.open(path("save.geo"))
+            @test lines(path("saved.msh"))==generated
+        end
+        Tessella.CLI.main([path("same.geo"),"-2","-o",path("cli.msh")])
+        @test lines(path("cli.msh"))==generated
+        mesh=Tessella.read_mixed_msh(path("gmsh.msh"))
+        curve=mesh.entity_data.entities[(1,2)]
+        @test curve.physical_tags==[12,13,13] && curve.signed_physical_tags==[-12,-13,13]
+        Tessella.write_mixed_msh(path("mixed.msh"),mesh)
+        @test lines(path("mixed.msh"))==lines(path("gmsh.msh"))
+    end
+end
+
+@testset "createGeometry on surfaces that have no parametrization" begin
+    closed="Surface 1: Invalid exterior boundary mesh for parametrization"
+    corners=Float64[0,0,0, 1,0,0, 0,1,0, 0,0,1]
+    tetrahedron=[1,3,2,1,2,4,2,3,4,3,1,4]
+    function failure(f)
+        try
+            f()
+        catch err
+            err isa ArgumentError || rethrow()
+            return err.msg
+        end
+        return ""
+    end
+    # The error of createGeometry for one surface. Its elements must stay.
+    function refused(coords,type,nodes)
+        session() do
+            g.model.addDiscreteEntity(2,1)
+            g.model.mesh.addNodes(2,1,1:length(coords)÷3,coords)
+            g.model.mesh.addElementsByType(1,type,[],nodes)
+            before=elements((2,1))
+            message=failure(g.model.mesh.createGeometry)
+            @test elements((2,1))==before
+            return message
+        end
+    end
+    @test occursin(closed,refused(corners,2,tetrahedron))
+    @test occursin("one edge is incident to 3 triangles",
+        refused(Float64[0,0,0, 1,0,0, 0,1,0, 0,-1,0, 0,0,1],2,[1,2,3,2,1,4,1,2,5]))
+    @test occursin("Wrong topology of boundary mesh for parametrization",
+        refused(Float64[0,0,0, 1,0,0, 0,1,0, -1,0,0, 0,-1,0],2,[1,2,3,1,4,5]))
+    # Second-order triangles count with their corners.
+    middle=Float64[0,.5,0, .5,.5,0, .5,0,0, .5,0,.5, 0,0,.5, 0,.5,.5]
+    @test occursin(closed,refused([corners;middle],9,
+        [1,3,2,5,6,7, 1,2,4,7,8,9, 2,3,4,6,10,8, 3,1,4,5,9,10]))
+    # Gmsh gives surfaces of quadrangles no geometry and does not say so.
+    # Here they have the parameters of their plane, unless they would overlap.
+    @test refused(Float64[0,0,0, 1,0,0, 2,0,.5, 0,1,0, 1,1,.2, 2,1,0],3,[1,2,5,4,2,3,6,5])==""
+    @test occursin("do not project one to one",refused(
+        Float64[0,0,0, 1,0,0, 1,1,0, 0,1,0, 0,0,1, 1,0,1, 1,1,1, 0,1,1],3,
+        [1,4,3,2,5,6,7,8,1,2,6,5,2,3,7,6,3,4,8,7,4,1,5,8]))
+    # A closed surface next to a patch: the patch still gets its geometry.
+    function two()
+        g.model.addDiscreteEntity(2,1)
+        g.model.mesh.addNodes(2,1,1:4,corners)
+        g.model.mesh.addElementsByType(1,2,[],tetrahedron)
+        g.model.addDiscreteEntity(2,2)
+        g.model.mesh.addNodes(2,2,5:8,Float64[5,0,0, 6,0,0, 6,1,0, 5,1,0])
+        g.model.mesh.addElementsByType(2,2,[],[5,6,7,5,7,8])
+    end
+    patch()=[round.(bound;digits=6) for bound in g.model.getParametrizationBounds(2,2)]
+    session() do
+        two()
+        message=failure(g.model.mesh.createGeometry)
+        @test occursin(closed,message) && !occursin("Surface 2",message)
+        @test patch()==[[0,5],[1,6]]
+    end
+    mktempdir() do dir
+        path(name)=replace(joinpath(dir,name),'\\'=>'/')
+        session() do
+            two()
+            g.write(path("two.msh"))
+        end
+        write(path("two.geo"),"Merge \"two.msh\";\nCreateGeometry;\nPoint(77)={0,0,0};\n")
+        session() do
+            g.option.setNumber("General.AbortOnError",0)
+            g.logger.start()
+            g.open(path("two.geo"))
+            @test any(line->occursin("Error",line) && occursin(closed,line),g.logger.get())
+            g.logger.stop()
+            @test patch()==[[0,5],[1,6]]
+            @test (0,77) in g.model.getEntities(0)
+        end
+    end
+end
+
+@testset "scripts read the data options of their views" begin
+    names=["Min","Max","MinVisible","MaxVisible","MinX","MinY","MinZ","MaxX","MaxY","MaxZ",
+        "NbTimeStep","Time","TimeStep"]
+    show(i)="Printf(\""*join(fill("%g",13)," ")*"\","*join(("View[$i].$name" for name in names),",")*");\n"
+    steps="View \"a\" { TIME{0,.5,2}; SP(0,0,0){1,5,9}; SP(1,2,3){-2,7,4}; };\n"
+    # What a script prints, and what `after` finds when it has run.
+    function printed(text;before=()->nothing,after=nothing,read=g.open)
+        session() do
+            mktempdir() do dir
+                before()
+                write(joinpath(dir,"view.geo"),text)
+                g.logger.start()
+                read(joinpath(dir,"view.geo"))
+                lines=[chopprefix(line,"Direct: ") for line in g.logger.get() if startswith(line,"Direct: ")]
+                g.logger.stop()
+                return after===nothing ? lines : (lines,after())
+            end
+        end
+    end
+    numbers(names...)=[g.view.option.getNumber(first(g.view.getTags()),name) for name in names]
+    # The step and the time select each other, and the extrema follow.
+    changes=[""=>"-2 9 -2 1 0 0 0 1 2 3 3 0 0",
+        "View[0].TimeStep=1;"=>"-2 9 5 7 0 0 0 1 2 3 3 0.5 1",
+        "View[0].TimeStep=5;"=>"-2 9 -2 1 0 0 0 1 2 3 3 0 0",
+        "View[0].TimeStep=-1;"=>"-2 9 4 9 0 0 0 1 2 3 3 2 2",
+        "View[0].Time=.6;"=>"-2 9 5 7 0 0 0 1 2 3 3 0.5 1",
+        "View[0].Time=-3;"=>"-2 9 5 7 0 0 0 1 2 3 3 0.5 1",
+        "View[0].TimeStep+=1;"=>"-2 9 4 9 0 0 0 1 2 3 3 2 2",
+        "View[0].NbTimeStep=7;View[0].Min=3;View[0].MaxX=7;View[0].MinVisible=8;"=>
+            "-2 9 4 9 0 0 0 1 2 3 3 2 2"]
+    @test printed(steps*join(change*"\n"*show(0) for (change,_) in changes);
+        after=()->numbers("TimeStep","Time","MinVisible","MaxVisible"))==(last.(changes),[2,2,4,9])
+    # Two steps have time 0: setting it selects the first, though it is set.
+    @test printed(replace(steps,"0,.5,2"=>"0,0,1")*
+        "View[0].TimeStep=1;\n"*show(0)*"View[0].Time=0;\n"*show(0))==
+        ["-2 9 5 7 0 0 0 1 2 3 3 0 1","-2 9 -2 1 0 0 0 1 2 3 3 0 0"]
+    # Loops and conditions right after the view.
+    @test printed(steps*"If(View[0].Max>3)\nPrintf(\"max\");\nEndIf\n")==["max"]
+    @test printed(steps*"If(PostProcessing.NbViews==1)\nPrintf(\"one\");\nEndIf\n")==["one"]
+    @test printed(steps*"If(StrCmp(View[0].Name,\"a\")==0)\nPrintf(\"a\");\nEndIf\n")==["a"]
+    @test printed(steps*"For k In {1:View[0].NbTimeStep}\nPrintf(\"%g\",k);\nEndFor\n")==["1","2","3"]
+    # Vectors count with their norm and tensors with their von Mises value.
+    # `ForceNumComponents` and `TensorType` change what is visible.
+    kinds=["View \"v\" { VP(0,0,0){3,4,0}; VP(1,0,0){0,1,-7}; };"=>"5 7.07107 5 7.07107 0 0 0 1 0 0 1 0 0",
+        "View[0].ForceNumComponents=1;View[0].ComponentMap0=1;"=>"5 7.07107 1 4 0 0 0 1 0 0 1 0 0",
+        "Delete View[0];View \"t\" { TP(0,0,0){1,0,0,0,2,0,0,0,3}; TP(0,0,2){0,4,0,1,0,0,0,0,0}; };"=>
+            "1.73205 5.04975 1.73205 5.04975 0 0 0 0 0 2 1 0 0",
+        "View[0].TensorType=2;"=>"1.73205 5.04975 2 3 0 0 0 0 0 2 1 0 0",
+        "Delete View[0];View \"n\" { T3(5,6,7,0){\"hello\",\"there\"}; };"=>
+            "1e+200 -1e+200 1e+200 -1e+200 5 6 7 5 6 7 2 0 0"]
+    @test printed(join(change*"\n"*show(0) for (change,_) in kinds))==last.(kinds)
+    # Views that share, lose or change their data keep their own step.
+    @test printed(steps*"View[0].TimeStep=1;\nAlias View[0];\nView[1].TimeStep=2;\n"*join(show.(0:1)))==
+        ["-2 9 5 7 0 0 0 1 2 3 3 0.5 1","-2 9 4 9 0 0 0 1 2 3 3 2 2"]
+    @test printed("View \"b\" { SP(0,0,0){1}; };\n"*steps*
+        "View[1].TimeStep=2;\nDelete View[0];\n"*show(0))==["-2 9 4 9 0 0 0 1 2 3 3 2 2"]
+    @test printed("View \"t\" { ST(0,0,0,1,0,0,0,1,0){1,2,3}; };\n"*show(0)*
+        "Plugin(Transform).Tx=5;\nPlugin(Transform).View=0;\nPlugin(Transform).Run;\n"*show(0))==
+        ["1 3 1 3 0 0 0 1 1 0 1 0 0","1 3 1 3 5 0 0 6 1 0 1 0 0"]
+    # A new name holds for every statement that follows.
+    @test printed(steps*"View[0].Name=\"x\";\nPlugin(MathEval).View=0;\nPlugin(MathEval).Run;\n"*
+        "Printf(StrCat(View[0].Name,\"|\",View[1].Name));\n";
+        after=()->[g.view.option.getString(tag,"Name") for tag in g.view.getTags()])==
+        (["x|x_MathEval"],["x","x_MathEval"])
+    @test printed(replace(steps,"\"a\""=>"\"b\"")*steps*
+        "View[0].Name=\"x\";\nView[1].Name=\"x\";\nCombine ElementsByViewName;\n"*
+        "Printf(\"%g\",PostProcessing.NbViews);\nPrintf(View[0].Name);\n")==["1","x_Combine"]
+    # A merged script reads and changes the views of the session.
+    function view()
+        tag=g.view.add("s")
+        g.view.addListData(tag,"SP",2,[0,0,0,1,5,9,1,2,3,-2,7,4])
+        g.view.option.setNumber(tag,"TimeStep",1)
+        g.view.option.setNumber(tag,"IntervalsType",3)
+    end
+    @test printed("Printf(\"%g %g\",View[0].IntervalsType,PostProcessing.NbViews);\n"*show(0)*
+        "View[0].TimeStep=2;\nView[0].Name=\"r\";\n";before=view,read=g.merge,
+        after=()->[numbers("TimeStep","Time","MinVisible","MaxVisible","IntervalsType");
+            g.view.option.getString(first(g.view.getTags()),"Name")])==
+        (["3 1","-2 9 5 7 0 0 0 1 2 3 3 1 1"],[2,2,4,9,3,"r"])
+    # `Save` lists the options that are not at their defaults. Gmsh also names
+    # the file of the view.
+    mktempdir() do dir
+        saved(text)=session() do
+            write(joinpath(dir,"view.geo"),text*"Save \"view.opt\";\n")
+            g.open(joinpath(dir,"view.geo"))
+            sort([line for line in readlines(joinpath(dir,"view.opt")) if startswith(line,"View[")])
+        end
+        @test saved(steps*"View[0].TimeStep=1;\nView[0].IntervalsType=3;\nView[0].Name=\"x\";\n")==
+            ["View[0]."*line*";" for line in ("IntervalsType = 3","Max = 9","MaxVisible = 7","MaxX = 1",
+                "MaxY = 2","MaxZ = 3","Min = -2","MinVisible = 5","Name = \"x\"","NbTimeStep = 3",
+                "Time = 0.5","TimeStep = 1")]
+        @test saved("View \"b\" { ST(0,0,0,1,0,0,0,1,5){1,2,3}; };\n")==
+            ["View[0]."*line*";" for line in ("Max = 3","MaxVisible = 3","MaxX = 1","MaxY = 1","MaxZ = 5",
+                "Min = 1","MinVisible = 1","Name = \"b\"","Time = 0")]
+    end
+end
+
+@testset "partition entities stay in group 0" begin
+    # Curve 2 and Surface 2 are in group 0 alone, so only it saves their elements.
+    groups(entity)=Int.(g.model.getPhysicalGroupsForEntity(entity...))
+    held=[(dim,tag) for dim in 0:3 for tag in ((1,2),(1,2),(1,2),(1,))[dim+1]]
+    mktempdir() do dir
+        file=joinpath(dir,"zero.msh")
+        # The number of elements in the file.
+        function written()
+            lines=readlines(file)
+            return parse(Int,split(lines[findfirst(==("\$Elements"),lines)+1])[2])
+        end
+        for parts in (1,3)
+            session() do
+                g.model.occ.addBox(0,0,0,1,1,1)
+                g.model.occ.synchronize()
+                for dim in 0:3
+                    g.model.addPhysicalGroup(dim,[tag for (d,tag) in held if d==dim],0)
+                    g.model.addPhysicalGroup(dim,[1],dim+3)
+                end
+                g.option.setNumber("Mesh.MeshSizeMax",.5)
+                g.model.mesh.generate(3)
+                g.write(file)
+                whole=written()
+                before=[groups(entity) for entity in held]
+                g.model.mesh.partition(parts)
+                for (dim,tag) in g.model.getEntities()
+                    parent=g.model.getParent(dim,tag)
+                    parent[1]==dim && @test groups((dim,tag))==groups(parent)
+                end
+                g.write(file)
+                @test written()==whole
+                g.model.mesh.unpartition()
+                @test [groups(entity) for entity in held]==before
+                @test [Int.(g.model.getEntitiesForPhysicalGroup(dim,0)) for dim in 0:3]==[[1,2],[1,2],[1,2],[1]]
+            end
+        end
+    end
+end
+
 end

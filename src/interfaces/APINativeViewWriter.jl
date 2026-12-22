@@ -252,7 +252,7 @@ function _native_view_writer_scheme(mesh;types=nothing,kind=nothing)
     return take!(io)
 end
 
-function _native_view_writer_ascii_mesh(io,mesh,version,names)
+function _native_view_writer_ascii_mesh(io,mesh,version,names,group_lists)
     mesh.partition_data===nothing || version==4.1 || throw(ArgumentError(
         "model view writer: partition and ghost metadata require MSH 4.1"))
     println(io,"\$MeshFormat");println(io,version," 0 8");println(io,"\$EndMeshFormat")
@@ -266,8 +266,9 @@ function _native_view_writer_ascii_mesh(io,mesh,version,names)
         for entity in entities
             print(io,entity.tag,' ')
             for value in entity.bbox[1:(entity.dim==0 ? 3 : 6)];@printf(io,"%.16g ",value);end
-            print(io,length(entity.physical_tags),' ')
-            for tag in entity.physical_tags;print(io,tag,' ');end
+            groups=Elements._msh4_write_physicals(entity,group_lists)
+            print(io,length(groups),' ')
+            for tag in groups;print(io,tag,' ');end
             if entity.dim>0
                 boundaries=Elements._mixed_entity_encoded_boundaries(entity,max_curve)
                 print(io,length(boundaries),' ')
@@ -277,7 +278,7 @@ function _native_view_writer_ascii_mesh(io,mesh,version,names)
         end
         println(io,"\$EndEntities")
         mesh.partition_data===nothing || Elements._write_mixed_partitioned_entities(
-            io,mesh.partition_data,false,true)
+            io,mesh.partition_data,false,true,group_lists)
     end
     println(io,"\$Nodes")
     if version==2.2
@@ -366,13 +367,16 @@ function _native_view_writer_payload(view,group,mesh;version,binary::Bool,save_m
     io=IOBuffer()
     if save_mesh
         names=Elements._copy_physical_names(mesh.physical_names,"model view writer")
+        group_lists=version==4.1 && _model_has_reversed_member(group.slot.model) ?
+            _model_export_group_lists(group.slot.model) : nothing
+        group_lists===nothing || merge!(names,group_lists.names)
         Elements._assert_mixed_msh_format(mesh,version,binary)
         if !binary
-            _native_view_writer_ascii_mesh(io,mesh,version,names)
+            _native_view_writer_ascii_mesh(io,mesh,version,names,group_lists)
         elseif version==2.2
             Elements._write_mixed_v2_binary(io,mesh,names,true,nothing,v2)
         else
-            Elements._write_mixed_v4_binary(io,mesh,names,true,nothing,true)
+            Elements._write_mixed_v4_binary(io,mesh,names,true,nothing,true,group_lists)
             mesh.partition_data===nothing || Elements._write_mixed_ghost_elements(io,
                 mesh.partition_data,source_cells,true,true)
         end

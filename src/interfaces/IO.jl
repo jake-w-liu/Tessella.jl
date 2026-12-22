@@ -6283,6 +6283,11 @@ function _geo_string_index(context::_GeoNumericContext,name::String,index::Int,
     return ""
 end
 
+# The views of a script answer for some of their options: `name` is one of the
+# functions for that in APIViewOptions.jl.
+_geo_view_option(name::Symbol,context,arguments...)=Base.invokelatest(
+    getfield(getfield(parentmodule(@__MODULE__),:API),name),context,arguments...)
+
 # `x.y` / `x[i].y` option-string reads: Gmsh dispatches `StringOption(GMSH_GET)`
 # over General/Geometry/Mesh/Solver/PostProcessing/View/Print option tables.
 # Stored writes win; otherwise the Gmsh default applies. Unknown categories or
@@ -6290,6 +6295,10 @@ end
 function _geo_option_string(context::_GeoNumericContext,family::String,
                             index::Int,member::String,caller::AbstractString;
                             warn::Bool=true)
+    if family=="View"
+        value=_geo_view_option(:_geo_view_string,context,index,member)::Union{Nothing,String}
+        value===nothing || return value
+    end
     key=(family,index,member)
     haskey(context.option_strings,key) &&
         return context.option_strings[key]
@@ -6331,6 +6340,8 @@ function _geo_set_option_string!(context::_GeoNumericContext,family::String,
         return _geo_msg_error!(context,
             "Unknown string option '$family.$member'")
     end
+    family=="View" && member=="Name" &&
+        _geo_view_option(:_geo_rename_view!,context,index,value)::Bool && return nothing
     context.option_strings[(family,index,member)]=value
     return nothing
 end
@@ -8449,6 +8460,8 @@ function _geo_store_option_number!(context::_GeoNumericContext,
                                    member::String,value::Float64,
                                    caller::AbstractString)
     v=_geo_option_store_value(family,member,value,caller)
+    family=="View" && _geo_view_option(:_geo_store_view_number!,
+        context,index,member,v,caller)::Bool && return nothing
     if family=="Mesh" && index==0
         alias=if member=="MeshSizeFactor" || member=="CharacteristicLengthFactor"
             v>0 || return nothing
@@ -8580,6 +8593,10 @@ function _geo_option_number(context::_GeoNumericContext,family::String,
         stat=get(_GEO_MESH_STAT_OPTIONS,member,nothing)
         stat===nothing || return context.mesh===nothing ? 0.0 :
             _geo_mesh_stat(context.mesh,stat)
+    end
+    if family=="View" || (member=="NbViews" && family=="PostProcessing")
+        value=_geo_view_option(:_geo_view_number,context,family,index,member)::Union{Nothing,Float64}
+        value===nothing || return value
     end
     haskey(context.option_numbers,(family,index,member)) &&
         return context.option_numbers[(family,index,member)]

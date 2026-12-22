@@ -1534,10 +1534,10 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                 authority=result.model.meshing.mesh_authority
                 authority!==nothing && authority.mesh!==nothing || throw(ErrorException(
                     "tessella: one-dimensional generation omitted its classified mesh"))
-                write_msh(destination,_cli_physical_selection(
-                              _scaled_mesh_copy(authority.mesh,scaling),save_all;version);
-                          version,binary,
-                          save_parametric,save_topology,preserve_numbering)
+                _cli_write_generated(destination,_cli_physical_selection(
+                        _scaled_mesh_copy(authority.mesh,scaling),save_all;version),
+                    result.model;version,binary,
+                    save_parametric,save_topology,preserve_numbering)
                 failure===nothing || throw(failure)
                 return destination
             end
@@ -1574,7 +1574,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                 if classified isa MixedMesh
                     mixed_out=_cli_physical_selection(
                         _scaled_mesh_copy(classified,scaling),save_all;version)
-                    write_msh(destination,mixed_out;version,binary,
+                    _cli_write_generated(destination,mixed_out,result.model;version,binary,
                         save_parametric,save_topology,preserve_numbering)
                     emit_topology(mixed_out)
                 else
@@ -1617,9 +1617,8 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                     "relations $missing_relations"))
                 projected_out=_cli_physical_selection(
                     _scaled_mesh_copy(projected,scaling),save_all;version)
-                write_msh(destination,projected_out;
-                          version,binary,
-                          save_parametric,save_topology,preserve_numbering)
+                _cli_write_generated(destination,projected_out,result.model;version,binary,
+                    save_parametric,save_topology,preserve_numbering)
                 emit_topology(projected_out)
             end
             failure===nothing || throw(failure)
@@ -1721,6 +1720,22 @@ function _cli_physical_selection(mesh::MixedMesh,save_all::Bool;version=4.1)
             inverse[link.master_nodes];affine=link.affine)
             for link in mesh.periodic_links],
         ancillary_sections=mesh.ancillary_sections)
+end
+
+# Write the mesh of a run. It has the numbers of the groups of each entity.
+# Where a group holds an entity reversed, an MSH 4.1 file lists the groups as
+# the model has them: in their order and with a minus for the reversed ones.
+function _cli_write_generated(path,mesh,model;version,binary,save_parametric,
+                              save_topology,preserve_numbering)
+    lists=version==4.1 && mesh isa MixedMesh && mesh.entity_data!==nothing &&
+        API._model_has_reversed_member(model) ?
+        API._model_export_group_lists(model) : nothing
+    lists===nothing && return write_msh(path,mesh;version,binary,
+        save_parametric,save_topology,preserve_numbering)
+    target=IO._msh_save_flag(save_parametric,"save_parametric")===false ?
+        IO._msh_strip_parametric(mesh) : mesh
+    Elements._write_mixed_msh(path,target,lists;version,binary)
+    return path
 end
 
 function _cli_classified_mesh(result)

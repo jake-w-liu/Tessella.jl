@@ -65,14 +65,14 @@ end
 # `ForceNumComponents`, `ComponentMap0`…`8` and `TensorType`. A vector counts
 # with its norm, a tensor with its von Mises value or, for the other tensor
 # types, with an eigenvalue (upstream `PViewData::getMin`, `ComputeScalarRep`).
-function _view_extremum(view,name,caller)
+function _view_extremum(view,name,caller,
+                        option=key->_view_option_number(view,key,caller))
     lowest=startswith(name,"Min");step=-1;tensor=:mises;components=Int[]
     if endswith(name,"Visible")
-        option(key)=Int(_view_option_number(view,key,caller))
-        step=option("TimeStep");type=option("TensorType")
+        step=Int(option("TimeStep"));type=Int(option("TensorType"))
         tensor=type==1 ? :mises : type==2 ? :largest : type==3 ? :smallest :
             lowest ? :smallest : :largest
-        components=Int[option("ComponentMap$i") for i in 0:min(option("ForceNumComponents"),9)-1]
+        components=Int[option("ComponentMap$i") for i in 0:min(Int(option("ForceNumComponents")),9)-1]
     end
     data=_view_data_owner(view)
     range=(1e200,-1e200)
@@ -226,4 +226,102 @@ function _view_extents(view,caller)
         end
     end
     return (low...,high...)
+end
+
+# The option table of a script holds the options that its statements set. The
+# name of a view and the options that describe its data are read from the view
+# itself, because any statement may have changed it.
+const _GEO_VIEW_DATA_OPTIONS=("NbTimeStep",_VIEW_RANGE_OPTIONS...,_VIEW_EXTENT_OPTIONS...)
+
+# A view of a script as session data, and the values computed from it so far.
+# They hold until the view is replaced or its data are edited.
+struct _GeoViewValues
+    source::Any
+    accesses::NTuple{2,Int}
+    view::_SessionView
+    numbers::Dict{Any,Float64}
+end
+const _GEO_VIEW_VALUES=WeakKeyDict()
+
+function _geo_script_view(context,index)
+    views=get(GeoExec._GEO_EXEC_VIEWS,context,())
+    return 0<=index<length(views) ? views[index+1] : nothing
+end
+
+function _geo_view_values(context,index,source,caller)
+    kept=get!(()->Dict{Int,_GeoViewValues}(),_GEO_VIEW_VALUES,context)
+    accesses=(MODEL_ACCESSES[],VIEW_LIST_REVISION[])
+    values=get(kept,index,nothing)
+    values!==nothing && values.source===source && values.accesses==accesses && return values
+    return kept[index]=_GeoViewValues(source,accesses,_geo_session_view(source,caller),
+        Dict{Any,Float64}())
+end
+
+function _geo_view_data_number(context,index,source,member)
+    caller="execute_geo: View[$index].$member"
+    values=_geo_view_values(context,index,source,caller)
+    option(name)=something(IO._geo_option_number(context,"View",index,name),0.0)
+    key=endswith(member,"Visible") ? (member,option("TimeStep"),option("TensorType"),
+        (option("ComponentMap$i") for i in 0:min(Int(option("ForceNumComponents")),9)-1)...) : member
+    return get!(values.numbers,key) do
+        member in _VIEW_RANGE_OPTIONS ?
+            _view_extremum(values.view,member,caller,option) :
+            _view_option_number(values.view,member,caller)
+    end
+end
+
+# The value of an option that a script reads, or nothing where its option
+# table or the default holds.
+function _geo_view_number(context,family,index,member)
+    family=="PostProcessing" &&
+        return Float64(length(get(GeoExec._GEO_EXEC_VIEWS,context,())))
+    source=_geo_script_view(context,index)
+    source===nothing && return nothing
+    member in _GEO_VIEW_DATA_OPTIONS && return lock(STATE_LOCK) do
+        _geo_view_data_number(context,index,source,member)
+    end
+    haskey(context.option_numbers,("View",index,member)) && return nothing
+    value=source isa GeoExec._GeoSessionView ? get(source.data.numbers,member,nothing) : nothing
+    return value===nothing && member=="Time" ? 0.0 : value
+end
+
+function _geo_view_string(context,index,member)
+    source=_geo_script_view(context,index)
+    source===nothing && return nothing
+    member=="Name" && return String(source.name)
+    haskey(context.option_strings,("View",index,member)) && return nothing
+    return source isa GeoExec._GeoSessionView ? get(source.data.strings,member,nothing) : nothing
+end
+
+# Handles a write to an option that the table does not take as it is given,
+# and returns false for the others. The step and the time select each other,
+# and the options that describe the data cannot be written.
+function _geo_store_view_number!(context,index,member,value,caller)
+    source=_geo_script_view(context,index)
+    source===nothing && return false
+    member in _GEO_VIEW_DATA_OPTIONS && return true
+    member in ("TimeStep","Time") || return false
+    lock(STATE_LOCK) do
+        view=_geo_view_values(context,index,source,caller).view
+        for name in ("TimeStep","Time")
+            view.numbers[name]=something(IO._geo_option_number(context,"View",index,name),0.0)
+        end
+        _view_set_time_option!(view,member,value,caller)
+        for name in ("TimeStep","Time")
+            context.option_numbers[("View",index,name)]=view.numbers[name]
+        end
+    end
+    return true
+end
+
+function _geo_rename_view!(context,index,name)
+    source=_geo_script_view(context,index)
+    source===nothing && return false
+    if source isa GeoExec._GeoSessionView
+        source.data.name=name
+    else
+        GeoExec._GEO_EXEC_VIEWS[context][index+1]=
+            GeoExec._geo_retag_view(source,source.tag;name)
+    end
+    return true
 end

@@ -186,7 +186,7 @@ function _imported_unpartition_plan(model,cached,class,caller)
         occursin('_',name) || continue
         delete!(staged.physical,key);delete!(staged.physical_names,key)
         for (entity,groups) in staged.entity_physicals
-            entity[1]==key[1] && filter!(!=(key[2]),groups)
+            entity[1]==key[1] && filter!(group->abs(group)!=key[2],groups)
         end
     end
     for cell in assembly.cells
