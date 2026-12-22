@@ -29,6 +29,27 @@ function _native_geo_kernel_admit_curve!(m::GeoModel,tag::Int)
     return nothing
 end
 
+# After coincident Points and Curves of the model were merged: the declarations
+# that named a merged one name the one that is left, as in the model.
+function _native_geo_kernel_rewire!(m::GeoModel)
+    kernel=m.meshing.native_geo_kernel
+    known(point)=haskey(kernel.points,get(kernel.point_aliases,point,point))
+    for (tag,record) in collect(kernel.curves)
+        haskey(m.curves,tag) || continue
+        ids=record.controls===nothing ? record.endpoints : record.controls
+        all(known,ids) || _native_geo_kernel_admit_curve!(m,tag)
+    end
+    for tag in collect(keys(kernel.curve_loops))
+        haskey(m.loops,tag) && !(tag in m.derived_loops) &&
+            (kernel.curve_loops[tag]=copy(m.loops[tag]))
+    end
+    for tag in collect(keys(kernel.copied_surfaces))
+        haskey(m.surfaces,tag) &&
+            (kernel.copied_surfaces[tag]=[copy(m.loops[loop]) for loop in m.surfaces[tag]])
+    end
+    return nothing
+end
+
 function _native_geo_kernel_declare_transfinite!(m::GeoModel,tag::Int,spec)
     kernel=m.meshing.native_geo_kernel
     haskey(kernel.curves,tag) || return nothing
@@ -316,10 +337,10 @@ function _native_geo_kernel_add_physical!(m::GeoModel,dim,tags,tag,name)
     k=m.meshing.native_geo_kernel
     d=_dimension(dim,caller)
     name isa AbstractString || throw(ArgumentError("$caller: name must be a string"))
-    members=Int[_tag(t,caller,d) for t in tags]
+    members=Int[_signed_member_tag(t,caller,d) for t in tags]
     isempty(members) && throw(ArgumentError("$caller: expected at least one entity"))
-    allunique(members) || throw(ArgumentError("$caller: duplicate entity tags"))
-    all(t->_native_geo_known(m,k,d,t),members) || throw(ArgumentError("$caller: unknown entity"))
+    allunique(abs.(members)) || throw(ArgumentError("$caller: duplicate entity tags"))
+    all(t->_native_geo_known(m,k,d,abs(t)),members) || throw(ArgumentError("$caller: unknown entity"))
     requested=_mesh_attr_positive_int(tag,caller,"tag")
     id=requested<0 ? _alloc_physical_tag(m,0,caller;dimension=d) : _tag(requested,caller,d)
     (haskey(k.pending_physicals,(d,id)) ||

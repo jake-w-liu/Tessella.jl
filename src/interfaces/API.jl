@@ -1886,7 +1886,7 @@ import ....Model
 using ...API: _with_model,_remove_physical_groups
 using ...API: _synchronize_native_context,_add_native_geo_point,_add_native_geo_line,
     _add_native_geo_circle_arc,_add_native_geo_curve_loop,_add_native_geo_plane_surface,_native_geo_sweep,
-    _native_geo_extrude_boundary_layer,_native_geo_copy
+    _native_geo_extrude_boundary_layer,_native_geo_copy,_native_geo_remove,_native_geo_edit
 # Gmsh's `addPoint(x, y, z, meshSize=0., tag=-1)` order also works positionally.
 add_point(x,y,z,size=0.0,id=-1;meshSize=size,tag=id)=
     _add_native_geo_point(x,y,z;meshSize,tag)
@@ -1940,6 +1940,10 @@ get_max_tag(dim)=_with_model(m->Model._native_geo_counter(m,dim))
 set_max_tag(dim,value::Integer)=_with_model(m->Model._native_geo_counter(m,dim,value))
 """Duplicate built-in points, curves and surfaces. Publish the copies at `synchronize()`."""
 copy(dim_tags)=_native_geo_copy(dim_tags)
+"""Remove built-in entities that bound nothing else, with `recursive` also their boundary."""
+remove(dim_tags,recursive=false)=_native_geo_remove(dim_tags,recursive)
+"""Merge coincident built-in points, curves and surfaces."""
+remove_all_duplicates()=_native_geo_edit(Model.coherence!)
 synchronize()=_synchronize_native_context()
 """
     extrude(dimTags, dx, dy, dz; numElements=[], heights=[], recombine=false)

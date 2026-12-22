@@ -460,6 +460,9 @@ module gmsh
             extrudeBoundaryLayer(args...; kwargs...) = API.model.geo.extrude_boundary_layer(args...; kwargs...)
             const extrude_boundary_layer = extrudeBoundaryLayer
             copy(args...; kwargs...) = API.model.geo.copy(args...; kwargs...)
+            remove(args...; kwargs...) = API.model.geo.remove(args...; kwargs...)
+            removeAllDuplicates(args...; kwargs...) = API.model.geo.remove_all_duplicates(args...; kwargs...)
+            const remove_all_duplicates = removeAllDuplicates
             synchronize(args...; kwargs...) = API.model.geo.synchronize(args...; kwargs...)
             module mesh
                 import ..API
