@@ -970,6 +970,11 @@ end
             END-ISO-10303-21;
             """
         @test_throws ArgumentError imported(csg)
+        # Two solids with one and the same boundary are refused.
+        twice=replace(read(joinpath(@__DIR__,"..","fixtures","brep_disjoint_overlap.step"),String),
+                      "FACETED_BREP('box',#140)"=>"FACETED_BREP('box',#40)")
+        @test count("FACETED_BREP('box',#40)",twice)==1
+        @test_throws ArgumentError imported(twice)
         @test imported(replace(csg,r"#6=.*\n#7=.*\n#8=.*\n"=>"")) isa Tessella.Mesh
         box=read(joinpath(@__DIR__,"..","fixtures","brep_occ_box.step"),String)
         extruded="""#9001=CARTESIAN_POINT('',(20.,0.,0.));
