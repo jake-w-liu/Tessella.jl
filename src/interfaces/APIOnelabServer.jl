@@ -179,6 +179,16 @@ function _onelab_spawn_job!(engine,name::String,command::String,parent_socket=no
     end
 end
 
+# A client started by another client reads in `<name>/Action` what it should do.
+function _onelab_spawn_subclient!(engine,name,command,parent_socket)
+    _onelab_store_locked(engine.store,engine.epoch) do
+        action=_OnelabWireParameter(:string,name*"/Action")
+        action.values_s=["compute"];action.visible=false
+        _onelab_store_receive!(engine.store,action,"";mark_changed=false)
+    end
+    return _onelab_spawn_job!(engine,name,command,parent_socket)
+end
+
 function _onelab_abort_socket!(socket::Union{TCPSocket,Base.PipeEndpoint})
     # Ordinary close flushes libuv's write queue, which can wait forever when
     # a connected peer survives the launched process and stops reading. Use
@@ -295,7 +305,7 @@ function _onelab_dispatch!(engine,index,socket,kind,payload)
             name=_onelab_command_text(fields[1],"API.onelab.run","client name")
             command=_onelab_command_text(fields[2],"API.onelab.run","command")
             isempty(name) && throw(ArgumentError("ONELAB server: empty sub-client name"))
-            _onelab_spawn_job!(engine,name,command,_onelab_reply_socket(engine,socket))
+            _onelab_spawn_subclient!(engine,name,command,_onelab_reply_socket(engine,socket))
         elseif kind in _ONELAB_ASYNC
             Base.invokelatest(engine.log_hook,kind,job.name,payload)
         elseif kind in (_ONELAB_MSG.MERGE_FILE,_ONELAB_MSG.PARSE_STRING,

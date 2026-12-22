@@ -128,9 +128,11 @@ function _fixture_server(sock)
             else
                 _fixture_send(sock,29,"not found")
             end
-        elseif type==23 || type==32     # PARAMETER / PARAMETER_UPDATE
+        elseif type==23                 # PARAMETER
             items=split(msg,'\0')
             length(items)>=3 && (params[items[3]]=msg)
+        elseif type==32                 # PARAMETER_UPDATE: the client's definition
+            push!(commands,"update:"*join(split(msg,'\0')[[3,10]],'='))
         elseif type==25                 # PARAMETER_QUERY_ALL
             items=split(msg,'\0')
             want=length(items)>=2 ? items[2] : ""

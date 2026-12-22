@@ -129,7 +129,8 @@ function _onelab_store_receive!(store,wire,client;mark_changed=true)
             haskey(wire.clients,name) || _onelab_dict_put!(wire.clients,wire.client_order,name,value)
         end
     end
-    haskey(wire.clients,client) || _onelab_dict_put!(wire.clients,wire.client_order,client,0)
+    isempty(client) || haskey(wire.clients,client) ||
+        _onelab_dict_put!(wire.clients,wire.client_order,client,0)
     # The metadata keeps ownership/ordering without a duplicate values buffer.
     wire.values_f=Float64[];wire.values_s=String[]
     wire.choices_f=Float64[];wire.choices_s=String[]
@@ -137,6 +138,44 @@ function _onelab_store_receive!(store,wire,client;mark_changed=true)
     store.wire[key]=wire
     changed && mark_changed && _onelab_store_mark_changed!(store,key)
     return nothing
+end
+
+# `onelabUtils::updateNumber`/`updateString`: a client that redefines a
+# parameter the server already has sends its definition as PARAMETER_UPDATE.
+# The server's value stays, unless the definition is read-only, and the record
+# gains the range, choices and widget attributes it lacks.
+function _onelab_store_update!(store,definition,client)
+    parameter=get(store.parameters,(definition.kind,definition.name),nothing)
+    parameter===nothing && return _onelab_store_receive!(store,definition,client)
+    wire=_onelab_store_wire(store,parameter,client)
+    if definition.read_only
+        wire.values_f=definition.values_f[1:min(end,1)]
+        wire.values_s=definition.values_s[1:min(end,1)]
+        wire.read_only=true
+    end
+    if wire.kind===:number
+        wire.min==-1e200 && wire.max==1e200 && wire.step==0. &&
+            (wire.min=definition.min;wire.max=definition.max)
+        if isempty(wire.choices_f)
+            wire.choices_f=definition.choices_f
+            wire.value_labels=definition.value_labels;wire.label_order=definition.label_order
+        end
+    elseif isempty(wire.choices_s)
+        wire.choices_s=definition.choices_s
+    end
+    for name in (wire.kind===:number ? ("Loop","Graph","Closed") : ("Closed","MultipleSelection"))
+        isempty(get(wire.attributes,name,"")) && haskey(definition.attributes,name) &&
+            _onelab_dict_put!(wire.attributes,wire.attr_order,name,definition.attributes[name])
+    end
+    return _onelab_store_receive!(store,wire,client)
+end
+
+# A client may read and set a number option by its name (`Mesh.MeshSizeFactor`)
+# as if it were a parameter; only the session's own server has options.
+function _onelab_store_option(store,wire)
+    store===_ONELAB_SESSION_STORE && wire.kind===:number || return nothing
+    key=get(_OPTION_ALIASES,wire.name,wire.name)
+    return haskey(OPTIONS,key) ? key : nothing
 end
 
 function _onelab_store_set_client_changed!(store,name,value)
@@ -149,17 +188,36 @@ end
 
 function _onelab_server_parameter!(store,client,socket,kind,payload,epoch=nothing)
     return _onelab_store_locked(store,epoch) do
-        if kind==_ONELAB_MSG.PARAMETER_QUERY
+        if kind==_ONELAB_MSG.PARAMETER_QUERY || kind==_ONELAB_MSG.PARAMETER_QUERY_WITHOUT_CHOICES
             query=_onelab_wire_decode(payload,"ONELAB server")
             parameter=get(store.parameters,(query.kind,query.name),nothing)
-            if parameter===nothing || parameter.kind!==query.kind
-                _onelab_server_send(socket,_ONELAB_MSG.PARAMETER_NOT_FOUND,query.name)
-            else
+            if parameter!==nothing && parameter.kind===query.kind
                 result=_onelab_store_wire(store,parameter,client)
+                kind==_ONELAB_MSG.PARAMETER_QUERY_WITHOUT_CHOICES &&
+                    (empty!(result.choices_f);empty!(result.choices_s))
                 _onelab_server_send(socket,_ONELAB_MSG.PARAMETER,_onelab_wire_encode(result))
+            elseif (key=_onelab_store_option(store,query))!==nothing
+                result=_OnelabWireParameter(:number,query.name);result.values_f=[OPTIONS[key]]
+                _onelab_server_send(socket,_ONELAB_MSG.PARAMETER,_onelab_wire_encode(result))
+            else
+                _onelab_server_send(socket,_ONELAB_MSG.PARAMETER_NOT_FOUND,query.name)
             end
-        elseif kind==_ONELAB_MSG.PARAMETER || kind==_ONELAB_MSG.PARAMETER_UPDATE
-            _onelab_store_receive!(store,_onelab_wire_decode(payload,"ONELAB server"),client)
+        elseif kind==_ONELAB_MSG.PARAMETER || kind==_ONELAB_MSG.PARAMETER_UPDATE ||
+                kind==_ONELAB_MSG.PARAMETER_WITHOUT_CHOICES
+            wire=_onelab_wire_decode(payload,"ONELAB server")
+            if (key=_onelab_store_option(store,wire))!==nothing
+                option(key,isempty(wire.values_f) ? 0. : first(wire.values_f))
+            elseif kind==_ONELAB_MSG.PARAMETER_UPDATE
+                _onelab_store_update!(store,wire,client)
+            else
+                if kind==_ONELAB_MSG.PARAMETER_WITHOUT_CHOICES
+                    # The values join the choices already on the server.
+                    old=get(store.parameters,(wire.kind,wire.name),nothing)
+                    wire.choices_f=vcat(old===nothing ? Float64[] : old.choices_f,wire.values_f)
+                    wire.choices_s=vcat(old===nothing ? String[] : old.choices_s,wire.values_s)
+                end
+                _onelab_store_receive!(store,wire,client)
+            end
         elseif kind==_ONELAB_MSG.PARAMETER_QUERY_ALL
             fields=split(payload,'\0';keepempty=true)
             wanted=if length(fields)==2
@@ -179,7 +237,7 @@ function _onelab_server_parameter!(store,client,socket,kind,payload,epoch=nothin
             end
             _onelab_server_send(socket,_ONELAB_MSG.PARAMETER_QUERY_END)
         elseif kind==_ONELAB_MSG.PARAMETER_CLEAR
-            if isempty(payload)
+            if isempty(payload) || payload=="*"
                 for name in collect(keys(store.parameters));_onelab_store_delete!(store,name);end
             else
                 _onelab_store_delete!(store,payload)
