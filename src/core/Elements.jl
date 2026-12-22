@@ -2489,7 +2489,9 @@ Validate finite coordinates and connectivity. The check rejects repeated
 indices within each ordinary cell or constituent simplex and, by default,
 duplicate cells independent of their local orientation. Operations preserving
 distinct Point-cell identities can set `reject_duplicate_point_cells=false`;
-duplicate non-Point cells still reject. Lossless MSH4 metadata
+duplicate non-Point cells still reject. The interface between the parts of a
+partitioned mesh has cells of its own, so a cell of a model Surface or Curve on
+the interface is no duplicate of them. Lossless MSH4 metadata
 is checked for aligned arrays, valid entity references and topology, legacy-tag
 consistency, finite parametrics, globally unique positive external tags,
 aligned non-negative MSH2 elementary-entity tags, and structurally valid
@@ -2503,10 +2505,10 @@ structural checks only.
 """
 # One block of fixed-connectivity cells: a repeated node inside a cell and
 # (when `seen` is given) a cell repeating an earlier one of the same type, in
-# cell order. The keys are `NTuple{N,Int32}`, so no cell allocates.
+# cell order. The keys hold no reference, so no cell allocates.
 function _validate_fixed_block!(messages::Vector{String},
-        seen::Union{Nothing,Set{NTuple{N,Int32}}},b::ElementBlock,bi::Int,
-        ::Val{N}) where N
+        seen::Union{Nothing,Set{Tuple{Int32,NTuple{N,Int32}}}},b::ElementBlock,bi::Int,
+        interface::Vector{Int32},::Val{N}) where N
     nodes=b.nodes; scratch=Vector{Int32}(undef,N)
     @inbounds for j in 1:size(nodes,2)
         for i in 1:N
@@ -2532,13 +2534,25 @@ function _validate_fixed_block!(messages::Vector{String},
         repeated && push!(messages,
             "block $bi type $(b.msh) cell $j repeats a node index within a constituent simplex")
         if seen!==nothing
-            key=ntuple(i->scratch[i],Val(N))
+            key=(isempty(interface) ? Int32(0) : interface[j],ntuple(i->scratch[i],Val(N)))
             before=length(seen); push!(seen,key)
             length(seen)==before && push!(messages,
                 "duplicate type $(b.msh) cell at block $bi cell $j")
         end
     end
     return nothing
+end
+
+# The interface of a partition that each cell of block `bi` belongs to, 0 for a
+# cell of a model entity. Empty for a mesh without interfaces.
+function _mixed_block_interfaces(m::MixedMesh,bi::Int)
+    data=m.entity_data; partition=m.partition_data
+    (data===nothing || partition===nothing) && return Int32[]
+    dim=_block_dim(m.blocks[bi])
+    return map(data.block_entities[bi]) do owner
+        entity=get(partition.entities,(dim,Int(owner)),nothing)
+        entity!==nothing && entity.parent[1]>dim ? owner : Int32(0)
+    end
 end
 
 # Whether two cells of `blocks` (fixed blocks of one MSH type, rows already
@@ -2682,14 +2696,16 @@ function validate(m::MixedMesh; reject_duplicate_cells=true,
             seen_fixed=nothing
             if check
                 seen_fixed=get!(fixed_seen,b.msh) do
-                    set=Set{NTuple{width,Int32}}()
+                    set=Set{Tuple{Int32,NTuple{width,Int32}}}()
                     sizehint!(set,fixed_count[b.msh])
                     set
                 end
             end
-            _validate_fixed_block!(messages,seen_fixed,b,bi,Val(width))
+            _validate_fixed_block!(messages,seen_fixed,b,bi,
+                check ? _mixed_block_interfaces(m,bi) : Int32[],Val(width))
             continue
         end
+        interface=reject_duplicate_cells ? _mixed_block_interfaces(m,bi) : Int32[]
         @inbounds for j in 1:_block_ncells(b)
             k=_cell_arity(b,j)
             duplicate_part=false
@@ -2732,6 +2748,7 @@ function validate(m::MixedMesh; reject_duplicate_cells=true,
             duplicate_part && push!(messages,
                 "block $bi type $(b.msh) cell $j duplicates a constituent simplex")
             if reject_duplicate_cells && (reject_duplicate_point_cells || b.msh!=15)
+                isempty(interface) || (key=(interface[j],key))
                 if key in seen
                     push!(messages,
                         "duplicate type $(b.msh) cell at block $bi cell $j")

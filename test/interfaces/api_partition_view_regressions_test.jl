@@ -406,4 +406,51 @@ end
     end
 end
 
+@testset "the interface of a partition on a model Surface" begin
+    # Two cells and the cell between them, which is on a model Curve or
+    # Surface. The interface of the parts has a copy of that cell.
+    model=g.model;mesh=model.mesh
+    function build(dim)
+        foreach(model.addDiscreteEntity,(dim-1,dim,dim),(1,1,2),(Int[],[1],[1]))
+        nodes=Float64[0,0,0, 1,0,0, 0,1,0, 0,0,1, 1,1,1]
+        dim==2 && (nodes=Float64[0,0,0, 1,0,0, 0,1,0, 1,1,0])
+        mesh.addNodes(dim,1,1:dim+2,nodes)
+        between=2:dim+1
+        for (element,(entity,type,corners)) in enumerate(dim==2 ?
+                ((1,1,between),(1,2,1:3),(2,2,[2,4,3])) : ((1,2,between),(1,4,1:4),(2,4,2:5)))
+            mesh.addElementsByType(entity,type,[element],corners)
+        end
+        mesh.partition(2,[1,2,3],[1,1,2])
+    end
+    # Entity, partitions, elements and nodes.
+    state()=[(entity,Int.(model.getPartitions(entity...)),elements(entity),
+              [Int.(nodes) for nodes in mesh.getElements(entity...)[3]])
+             for entity in model.getEntities() if !isempty(model.getPartitions(entity...))]
+    expected=(
+        [((0,2),[1,2],[[5]],[[3]]),((0,3),[1,2],[[6]],[[2]]),((1,2),[1],[[1]],[[2,3]]),
+         ((1,3),[1,2],[[4]],[[2,3]]),((2,3),[1],[[2]],[[1,2,3]]),((2,4),[2],[[3]],[[2,4,3]])],
+        [((1,1),[1,2],[[5,6,7]],[[4,2,3,4,2,3]]),((2,2),[1],[[1]],[[2,3,4]]),
+         ((2,3),[1,2],[[4]],[[4,2,3]]),((3,3),[1],[[2]],[[1,2,3,4]]),((3,4),[2],[[3]],[[2,3,4,5]])])
+    mktempdir() do dir
+        file=joinpath(dir,"parts.msh")
+        for dim in 2:3, binary in 0:1
+            session() do
+                build(dim)
+                @test state()==expected[dim-1]
+                g.option.setNumber("Mesh.Binary",binary)
+                g.write(file)
+                g.clear();g.open(file)
+                @test state()==expected[dim-1]
+            end
+        end
+        # Two equal cells of model entities are still an error.
+        session() do
+            build(2);g.write(file)
+            write(file,replace(read(file,String),r"^1 3 1 1$"m=>"1 2 1 1"))
+            report=Tessella.validate(Tessella.Elements.read_mixed_msh(file))
+            @test !report.ok && any(contains("duplicate type 1 cell"),report.messages)
+        end
+    end
+end
+
 end
