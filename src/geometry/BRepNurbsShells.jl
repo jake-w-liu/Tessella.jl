@@ -239,10 +239,8 @@ function _step_nurbs_face_shell(entities,face,curvekinds,caller)
         edge_dir[key]==0 || throw(ArgumentError(
             "$caller: NURBS shell is inconsistently oriented across edge $key"))
     end
-    vscale=max(_poly_scale(verts),1.0)
-    V=sum(_brep_vdot(verts[t[1]],
-        _brep_vcross(verts[t[2]],verts[t[3]]))/6 for t in itris)
-    abs(V)>1e-12*vscale*vscale*vscale || throw(ArgumentError(
+    V,vtol=_brep_shell_volume(verts,itris)
+    abs(V)>vtol || throw(ArgumentError(
         "$caller: NURBS shell bounds zero volume"))
     if V<0
         itris=map(t->(t[1],t[3],t[2]),itris)

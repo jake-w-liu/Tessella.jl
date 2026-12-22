@@ -760,7 +760,7 @@ function _check_poly_face(ring,fid,caller)
     nv=_newell_normal(ring)
     nn=sqrt(_brep_vdot(nv,nv))
     scale=_ring_scale(ring)
-    (isfinite(nn) && nn>1e-12*max(scale*scale,1.0)) || throw(ArgumentError(
+    (isfinite(nn) && nn>1e-12*scale*scale) || throw(ArgumentError(
         "$caller: face #$fid boundary is degenerate (zero area)"))
     nrm=(nv[1]/nn,nv[2]/nn,nv[3]/nn)
     _check_coplanar(ring,nrm,ring[1],1e-9*max(scale,1.0),fid,caller)
@@ -1912,10 +1912,8 @@ function _step_partial_cylinder_shell(entities,faces,curvekinds,caller)
     diag.ok || throw(ErrorException(
         "$caller: trimmed cylinder boundary mesh is invalid — "*
         join(diag.messages,"; ")))
-    scale=max(_poly_scale(nodes),1.0)
-    V=sum(_brep_vdot(nodes[t[1]],
-        _brep_vcross(nodes[t[2]],nodes[t[3]]))/6 for t in tris)
-    V<-1e-12*scale*scale*scale && throw(ErrorException(
+    V,vtol=_brep_shell_volume(nodes,tris)
+    V<-vtol && throw(ErrorException(
         "$caller: trimmed cylinder certificate produced an inverted shell"))
     return surface
 end
@@ -2424,6 +2422,15 @@ function _poly_scale(pts)
     all(isfinite,(x0,y0,z0,x1,y1,z1)) || return 0.0
     dx=x1-x0; dy=y1-y0; dz=z1-z0
     return sqrt(dx*dx+dy*dy+dz*dz)
+end
+
+# The volume a closed triangulation encloses, taken about one of its own
+# nodes, and the volume that counts as zero for a body of its extent.
+function _brep_shell_volume(nodes,tris)
+    o=nodes[1]
+    V=sum(_brep_vdot(_brep_vsub(nodes[t[1]],o),_brep_vcross(
+        _brep_vsub(nodes[t[2]],o),_brep_vsub(nodes[t[3]],o)))/6 for t in tris)
+    return V,1e-12*_poly_scale(nodes)^3
 end
 
 # Snap-deduplicate ring vertices: sorted clustering merges only points within

@@ -64,11 +64,11 @@ end
 function _brep_planar_wire_domain(rings,caller)
     outer=first(rings);_check_poly_face(outer,0,caller)
     normal=_brep_vunit(_newell_normal(outer),caller)
-    scale=max(_poly_scale(vcat(rings...)),1.0)
+    scale=_poly_scale(vcat(rings...))
     for ring in rings
         length(ring)>=3 && allunique(ring) || throw(ArgumentError(
             "$caller: planar Face wire repeats vertices or has fewer than three vertices"))
-        _check_coplanar(ring,normal,first(outer),1e-9*scale,0,caller)
+        _check_coplanar(ring,normal,first(outer),1e-9*max(scale,1.0),0,caller)
     end
     drop=argmax(abs.(normal));axes=filter(!=(drop),collect(1:3))
     projected=[[(point[axes[1]],point[axes[2]]) for point in ring] for ring in rings]
