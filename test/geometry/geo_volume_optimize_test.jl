@@ -157,6 +157,40 @@ minimum_quality(mesh) = minimum(triangle_quality((mesh.coords[:, n] for n in cel
     end
 end
 
+@testset "API.mesh.optimize(\"$method\") moves the nodes GEO OptimizeMesh moves" for method in
+        ("Laplace2D", "Relocate2D")
+    # Periodic surfaces: Relocate2D averaged both sides of the seam and took
+    # the sphere's minimum gamma from 0.426 to 0.066 (Gmsh 4.15.2: 0.498).
+    mktempdir() do dir
+        path = joinpath(dir, "periodic.geo")
+        source = """
+            SetFactory("OpenCASCADE");
+            Sphere(1) = {0,0,0,1}; Cylinder(2) = {3,0,0, 0,0,2, 0.5};
+            Mesh.MeshSizeMax = 0.3; Mesh 2;
+            """
+        write(path, source)
+        before = minimum_quality(actual(execute_geo(path)))
+        write(path, source * "OptimizeMesh \"$method\";\n")
+        expected = positions(actual(execute_geo(path)))
+        write(path, source)
+        A.initialize()
+        try
+            A.option("General.Terminal", 0)
+            A.open(path)
+            A.mesh.optimize(method)
+            tags, coordinates, _ = A.mesh.get_nodes()
+            @test Dict(tag => Tuple(coordinates[3i-2:3i]) for (i, tag) in enumerate(tags)) == expected
+            points = Dict(tag => coordinates[3i-2:3i] for (i, tag) in enumerate(tags))
+            _, _, nodes = A.mesh.get_elements(2)
+            quality = minimum(triangle_quality((points[n] for n in cell)...)
+                for cell in Iterators.partition(nodes[1], 3))
+            @test quality >= before && quality > 0.49
+        finally
+            A.finalize()
+        end
+    end
+end
+
 @testset ".geo 2-D smoothing of a high-order mesh is refused" begin
     mktempdir() do dir
         path = joinpath(dir, "order.geo")

@@ -384,7 +384,9 @@ function _gmsh_write_unv(path,m::MixedMesh,physical_names;groups_of_elements::In
     end
 end
 
-# ── INRIA MEDIT .mesh (Mesh.SaveElementTagType 1: elementary) ───────────────
+# ── INRIA MEDIT .mesh (Mesh.SaveElementTagType 1 elementary, 2 physical, ────
+# 3 partition: an element's partition is the single partition of its partition
+# entity, else 0, as Gmsh sets `MElement::_partition`) ────────────────────────
 const _GW_G14=Format("%20.14G")
 function _gmsh_write_mesh(path,m::MixedMesh;element_tag_type::Int=1)
     v=_gmsh_writer_view(m)
@@ -413,7 +415,10 @@ function _gmsh_write_mesh(path,m::MixedMesh;element_tag_type::Int=1)
             for (i,e) in enumerate(v.entities)
                 e[1]==dim || continue
                 physical=isempty(v.physicals[i]) ? 0 : Int(v.physicals[i][1])
-                tag=element_tag_type==2 ? abs(physical) : e[2]
+                record=m.partition_data===nothing ? nothing : get(m.partition_data.entities,e,nothing)
+                partition=record!==nothing && length(record.partitions)==1 ?
+                    Int(only(record.partitions)) : 0
+                tag=element_tag_type==3 ? partition : element_tag_type==2 ? abs(physical) : e[2]
                 for c in v.cells[i]
                     _gw_type(m,c)===family || continue
                     nv=_gw_nvertices(m,c)

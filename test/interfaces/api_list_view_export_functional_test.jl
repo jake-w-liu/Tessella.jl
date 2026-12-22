@@ -188,4 +188,56 @@ end
         A.finalize()
     end
 end
+
+@testset "list MSH export leaves the mesh out under PostProcessing.SaveMesh = 0" begin
+    # What Gmsh 4.15.2 writes (PViewDataList::writeMSH with saveMesh false).
+    expected="""
+        \$MeshFormat
+        2.2 0 8
+        \$EndMeshFormat
+        \$ElementNodeData
+        1
+        "b c"
+        1
+        0.5
+        3
+        0
+        1
+        1
+        1 3 1 2 3
+        \$EndElementNodeData
+        \$ElementNodeData
+        1
+        "b c"
+        1
+        1.5
+        3
+        1
+        1
+        1
+        1 3 4 5 6
+        \$EndElementNodeData
+        """
+    mktempdir() do directory
+        view="View \"b c\" { TIME{0.5,1.5}; ST(0,0,0,0.1,0,0,0,0.1,0){1,2,3,4,5,6}; T2(10,20,0){\"hello\",\"world\"}; };\n"
+        geo=joinpath(directory,"v.geo")
+        write(geo,view*"PostProcessing.SaveMesh = 0; Save View[0] \"geo.msh\";\n"*
+            "PostProcessing.SaveMesh = 1; Save View[0] \"mesh.msh\";\n")
+        @test isempty(Tessella.execute_geo(geo).errors)
+        text(name)=replace(read(joinpath(directory,name),String),"\r\n"=>"\n")
+        @test text("geo.msh")==expected
+        @test occursin("\$Nodes\n3\n",text("mesh.msh")) && occursin("\$Elements\n1\n",text("mesh.msh"))
+        pos=joinpath(directory,"b.pos");write(pos,view)
+        A.initialize()
+        try
+            A.option("General.Terminal",0)
+            A.merge(pos)
+            A.option("PostProcessing.SaveMesh",0)
+            A.view.write(only(A.view.get_tags()),joinpath(directory,"api.msh"))
+        finally
+            A.finalize()
+        end
+        @test text("api.msh")==expected
+    end
+end
 end

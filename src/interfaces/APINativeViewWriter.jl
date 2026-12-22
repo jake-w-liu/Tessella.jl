@@ -31,37 +31,38 @@ function _native_view_writer_mesh(slot,caller)
     for (i,row) in enumerate(rows),axis in 1:3;coordinates[axis,i]=assembly.nodes[row].point[axis];end
     node_tags=UInt64[assembly.nodes[row].tag for row in rows]
     owners=[assembly.nodes[row].owner for row in rows]
-    parameters=[Model._model_mesh_projected_parameter(assembly.nodes[row].owner,
-        assembly.nodes[row].parameter) for row in rows]
+    parameters=Elements.NodeParameterColumn(undef,length(rows))
+    for (i,row) in enumerate(rows)
+        node=assembly.nodes[row]
+        parameters[i]=Model._model_mesh_projected_parameter(node.owner,node.parameter)
+    end
     # Gmsh numbers MSH2 elements type by type (points, lines, triangles,
     # quadrangles, tetrahedra, hexahedra, prisms, pyramids) across all entities,
-    # not entity by entity, so the block order follows the type rank.
-    groups=Dict{Int,Vector{Int}}()
-    for (i,cell) in enumerate(assembly.cells)
-        push!(get!(()->Int[],groups,cell.msh),i)
+    # not entity by entity, so the block order follows the type rank. Each
+    # type's columns are sized from a count and filled in cell order.
+    counts=Dict{Int,Int}()
+    for cell in assembly.cells
+        msh=cell.msh;counts[msh]=get(counts,msh,0)+1
     end
-    families=sort!(collect(keys(groups));by=msh->(_dim01_family_rank(msh),msh))
-    blocks=ElementBlock[];block_owners=Vector{Int32}[];element_tags=Vector{UInt64}[]
-    for msh in families
-        selected=groups[msh]
-        nodes=Matrix{Int32}(undef,Elements.msh_num_nodes(msh),length(selected))
-        physical=Vector{Int32}(undef,length(selected))
-        classified=similar(physical)
-        tags=Vector{UInt64}(undef,length(selected))
-        for (column,i) in enumerate(selected)
-            cell=assembly.cells[i]
-            connectivity=cell.nodes
-            for row in axes(nodes,1)
-                nodes[row,column]=inverse[connectivity[row]]
-            end
-            physical[column]=cell.physical
-            classified[column]=cell.owner[2]
-            tags[column]=cell.tag
+    families=sort!(collect(keys(counts));by=msh->(_dim01_family_rank(msh),msh))
+    position=Dict(msh=>index for (index,msh) in enumerate(families))
+    block_nodes=Matrix{Int32}[Matrix{Int32}(undef,Elements.msh_num_nodes(msh),counts[msh]) for msh in families]
+    block_physical=Vector{Int32}[Vector{Int32}(undef,counts[msh]) for msh in families]
+    block_owners=Vector{Int32}[Vector{Int32}(undef,counts[msh]) for msh in families]
+    element_tags=Vector{UInt64}[Vector{UInt64}(undef,counts[msh]) for msh in families]
+    filled=zeros(Int,length(families))
+    for cell in assembly.cells
+        index=position[cell.msh];column=filled[index]+=1
+        nodes=block_nodes[index];connectivity=cell.nodes
+        for row in axes(nodes,1)
+            nodes[row,column]=inverse[connectivity[row]]
         end
-        push!(blocks,ElementBlock(msh,nodes,physical))
-        push!(block_owners,classified)
-        push!(element_tags,tags)
+        block_physical[index][column]=cell.physical
+        block_owners[index][column]=cell.owner[2]
+        element_tags[index][column]=cell.tag
     end
+    blocks=ElementBlock[ElementBlock(msh,block_nodes[index],block_physical[index])
+                        for (index,msh) in enumerate(families)]
     entities,_=_dim01_entities(m,model_entities(m),assembly,rows)
     partition=nothing
     if cached isa MixedMesh && cached.partition_data!==nothing
@@ -745,12 +746,13 @@ end
 
 # Mesh-based MSH 2.2 export of a list view, matching upstream's
 # PViewDataList::writeMSH path: first-seen node table sharing, per-record
-# element connectivity in stored node order, an $InterpolationScheme section
+# element connectivity in stored node order (both left out under
+# `PostProcessing.SaveMesh = 0`), an $InterpolationScheme section
 # when the view binds family matrices, and one $ElementNodeData section per
 # step (the section's component count comes from the first populated type in
 # canonical order; rows emit the element's flat per-step value prefix).
 function _native_list_view_msh_payload(view,elements,times,caller;
-        name=view.name,scheme::Bool=true)
+        name=view.name,scheme::Bool=true,save_mesh::Bool=true)
     view=_view_data_owner(view)
     interp=scheme ? view.interp : Dict{Int32,Vector{Matrix{Float64}}}()
     io=IOBuffer()
@@ -768,22 +770,23 @@ function _native_list_view_msh_payload(view,elements,times,caller;
         end
         push!(connectivity,ids)
     end
-    println(io,"\$Nodes");println(io,length(nodes))
+    save_mesh && println(io,"\$Nodes\n",length(nodes))
     for (tag,(x,y,z)) in enumerate(nodes)
-        @printf(io,"%d %.16g %.16g %.16g\n",tag,x,y,z)
+        save_mesh && @printf(io,"%d %.16g %.16g %.16g\n",tag,x,y,z)
     end
-    println(io,"\$EndNodes\n\$Elements");println(io,length(elements))
+    save_mesh && println(io,"\$EndNodes\n\$Elements\n",length(elements))
     for (tag,(element,ids)) in enumerate(zip(elements,connectivity))
         family=_LIST_MSH_FAMILY[element.kind]
         msh=get(_LIST_MSH_TYPE_TABLE,(family,size(element.coords,2)),0)
         msh==0 && throw(ArgumentError(
             "$caller: no supported MSH element type for a $(element.kind) " *
             "record with $(size(element.coords,2)) geometry nodes"))
+        save_mesh || continue
         print(io,tag,' ',msh," 2 1 1")
         for node in ids;print(io,' ',node);end
         println(io)
     end
-    println(io,"\$EndElements")
+    save_mesh && println(io,"\$EndElements")
     if !isempty(interp)
         println(io,"\$InterpolationScheme\n\"INTERPOLATION_SCHEME\"")
         println(io,length(interp))
@@ -856,8 +859,9 @@ function _native_list_view_payload(view,extension,caller;name=view.name)
     extension==".vtk" && return _native_list_view_vtk_payload(elements,times,caller)
     extension==".msh" || throw(ArgumentError("$caller: unsupported list export format"))
     scheme=!iszero(get(OPTIONS,"PostProcessing.SaveInterpolationMatrices",1.0))
+    save_mesh=!iszero(get(OPTIONS,"PostProcessing.SaveMesh",1.0))
     return _native_list_view_msh_payload(view,elements,times,caller;
-        name,scheme)
+        name,scheme,save_mesh)
 end
 
 include("APINativeModelViewFormats.jl")

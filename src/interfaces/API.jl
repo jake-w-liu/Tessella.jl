@@ -350,6 +350,18 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     # Multiplies serialized vertex coordinates at export (upstream passes it
     # to every mesh writer; applied at the shared export projection).
     "Mesh.ScalingFactor"=>1.0,
+    # The other export options `API.write` reads (`_MODEL_EXPORT_OPTIONS`),
+    # with Gmsh 4.15.2's defaults.
+    "Mesh.SaveParametric"=>0.0,
+    "Mesh.SaveTopology"=>0.0,
+    "Mesh.SaveElementTagType"=>1.0,
+    "Mesh.UnvStrictFormat"=>1.0,
+    "Print.PostElementary"=>1.0,
+    "Print.PostElement"=>0.0,
+    "Print.PostSICN"=>0.0,
+    "Print.PostSIGE"=>0.0,
+    "Print.PostGamma"=>0.0,
+    "Print.PostDisto"=>0.0,
     "PostProcessing.Binary"=>0.0,
     "PostProcessing.SaveMesh"=>1.0,
     "PostProcessing.SaveInterpolationMatrices"=>1.0,
@@ -1046,6 +1058,13 @@ function option(name::AbstractString, value::Real)
             v=_geo_option_store_value("Mesh","BoundaryLayerFanElements",v,"API.option")
         elseif key=="Solver.AlwaysListen"
             v=_geo_option_store_value("Solver","AlwaysListen",v,"API.option")
+        elseif key in ("Mesh.SaveParametric","Mesh.SaveTopology",
+                       "Mesh.SaveElementTagType","Mesh.UnvStrictFormat",
+                       "Print.PostElementary","Print.PostElement","Print.PostSICN",
+                       "Print.PostSIGE","Print.PostGamma","Print.PostDisto")
+            # `val ? 1 : 0` for SaveParametric/SaveTopology, `(int)val` for the rest.
+            family,member=split(key,'.';limit=2)
+            v=_geo_option_store_value(String(family),String(member),v,"API.option")
         elseif key=="Mesh.HighOrderOptimize"
             # Upstream signed-int semantics: 1 optimization, 2 elastic
             # smoothing then optimization, 3 elastic smoothing, 4 fast
