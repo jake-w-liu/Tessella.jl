@@ -2727,6 +2727,15 @@ function _extrude_curve_params_stage(m::GeoModel)
     return working
 end
 
+# The model a NoNewVerts plan or projection works on. It writes curve
+# parameters only, except that the first use of a boundary-layer sweep
+# completes its records in the model and later ones extend them in place.
+function _extrude_nonew_stage(m::GeoModel)
+    layered=any(spec->spec isa NamedTuple && get(spec,:type,nothing) in
+        (:bl_point,:bl_surface,:boundary_layer),values(m.meshing.extrude_specs))
+    return layered ? deepcopy(m) : _extrude_curve_params_stage(m)
+end
+
 function _extrude_volume_mesh(m::GeoModel,t::Int,caller::AbstractString;
                               scope=nothing,
                               size_field::Union{Nothing,AbstractSizeField}=nothing,
@@ -2829,7 +2838,7 @@ function _extrude_volume_pass_selected(m::GeoModel, caller::AbstractString, tags
     for sweep in sweeps
         params=_extrude_gate(m,3,sweep.tag)
         params.recombine && params.quad_to_tri===:add_verts || continue
-        _extrude_quadtri_addverts!(m,sweep,caller;edges=edges)
+        _extrude_quadtri_addverts!(m,sweep,caller;edges=edges,scope=scope)
     end
     for sweep in sweeps
         params=_extrude_gate(m,3,sweep.tag)

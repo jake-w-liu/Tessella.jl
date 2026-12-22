@@ -264,11 +264,13 @@ function _extrude_quadtri_top_part(m::GeoModel,src::Int,srcmesh,
 end
 
 function _extrude_quadtri_boundary_edges(m::GeoModel,t::Int,
-                                         caller::AbstractString;edges=nothing)
+                                         caller::AbstractString;edges=nothing,scope=nothing)
     diagonals=Set{NTuple{2,NTuple{3,Float64}}}()
     for signed in _model_volume_boundary_surfaces(m,t,caller)
-        surface=mesh_model_surface(m,abs(signed);_extrude_edges=edges,
-            _boundary_regrade=false)
+        # A lateral of a NoNewVerts Region is read from the plan of this pass.
+        surface=scope===nothing ? nothing : get(scope.surfaces,abs(signed),nothing)
+        surface===nothing && (surface=mesh_model_surface(m,abs(signed);
+            _extrude_edges=edges,_boundary_regrade=false))
         coords=surface.coords
         if surface isa Mesh
             cells=surface.tris
@@ -487,8 +489,8 @@ function _extrude_quadtri_fan!(sweep::_ExtrudeVolumeSweep,
 end
 
 function _extrude_quadtri_addverts!(m::GeoModel,sweep::_ExtrudeVolumeSweep,
-                                    caller::AbstractString;edges=nothing)
-    boundary=_extrude_quadtri_boundary_edges(m,sweep.tag,caller;edges=edges)
+                                    caller::AbstractString;edges=nothing,scope=nothing)
+    boundary=_extrude_quadtri_boundary_edges(m,sweep.tag,caller;edges=edges,scope=scope)
     hexes=sweep.hexes;prisms=sweep.prisms
     sweep.hexes=eltype(hexes)[];sweep.prisms=eltype(prisms)[]
     for cell in prisms

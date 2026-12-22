@@ -79,23 +79,9 @@ Curve Loop(1)={1,2,3,4}; Plane Surface(1)={1};
 end
 
 
-# QuadTriNoNewVerts beside Regions whose laterals stay in quadrangles, on unit
-# squares with two layers. Nodes, and the vertices inside each Region: a
-# NoNewVerts one has some only where Gmsh 4.15.2 has them (10 or more runs each).
-@testset "a NoNewVerts sweep beside recombined ones: $name" for (name, corners, records, nodes, inner) in (
-        ("one", ((0, 0), (1, 0)), (:new, :whole), 18, (0, 0)),
-        ("one made first", ((0, 0), (1, 0)), (:whole, :new), 18, (0, 0)),
-        ("one with AddVerts", ((0, 0), (1, 0)), (:new, :add), 20, (0, 2)),
-        ("one with AddVerts made first", ((0, 0), (1, 0)), (:add, :new), 20, (2, 0)),
-        ("whole laterals", ((0, 0), (1, 0)), (:rec, :whole), 19, (1, 0)),
-        ("two opposite", ((0, 0), (1, 0), (2, 0)), (:whole, :new, :whole), 25, (0, 1, 0)),
-        ("two opposite with AddVerts", ((0, 0), (1, 0), (2, 0)), (:add, :new, :add), 28, (2, 0, 2)),
-        ("one of each", ((0, 0), (1, 0), (2, 0)), (:whole, :new, :add), 26, (0, 0, 2)),
-        ("two adjacent", ((0, 0), (1, 0), (0, 1)), (:new, :whole, :whole), 24, (0, 0, 0)),
-        ("a chain", ((0, 0), (1, 0), (2, 0)), (:new, :new, :whole), 25, (0, 1, 0)),
-        ("a chain with AddVerts", ((0, 0), (1, 0), (2, 0)), (:new, :new, :add), 26, (0, 0, 2)),
-        ("all four sides", ((1, 1), (0, 1), (2, 1), (1, 0), (1, 2)), (:new, :whole, :whole, :whole, :whole), 37, (1, 0, 0, 0, 0)),
-        ("all four sides with AddVerts", ((1, 1), (0, 1), (2, 1), (1, 0), (1, 2)), (:new, :add, :add, :add, :add), 44, (0, 2, 2, 2, 2)))
+# Unit squares at the given lower left corners, equal edges sharing one Curve,
+# each swept up by two recombined layers as its record says.
+function _xsquares(corners, records)
     text = ""
     points = Dict{NTuple{2,Int},Int}()
     curves = Dict{NTuple{2,Int},Int}()
@@ -119,6 +105,27 @@ end
     end
     path = joinpath(mktempdir(), "case.geo")
     write(path, text)
+    return path
+end
+
+# QuadTriNoNewVerts beside Regions whose laterals stay in quadrangles, on unit
+# squares with two layers. Nodes, and the vertices inside each Region: a
+# NoNewVerts one has some only where Gmsh 4.15.2 has them (10 or more runs each).
+@testset "a NoNewVerts sweep beside recombined ones: $name" for (name, corners, records, nodes, inner) in (
+        ("one", ((0, 0), (1, 0)), (:new, :whole), 18, (0, 0)),
+        ("one made first", ((0, 0), (1, 0)), (:whole, :new), 18, (0, 0)),
+        ("one with AddVerts", ((0, 0), (1, 0)), (:new, :add), 20, (0, 2)),
+        ("one with AddVerts made first", ((0, 0), (1, 0)), (:add, :new), 20, (2, 0)),
+        ("whole laterals", ((0, 0), (1, 0)), (:rec, :whole), 19, (1, 0)),
+        ("two opposite", ((0, 0), (1, 0), (2, 0)), (:whole, :new, :whole), 25, (0, 1, 0)),
+        ("two opposite with AddVerts", ((0, 0), (1, 0), (2, 0)), (:add, :new, :add), 28, (2, 0, 2)),
+        ("one of each", ((0, 0), (1, 0), (2, 0)), (:whole, :new, :add), 26, (0, 0, 2)),
+        ("two adjacent", ((0, 0), (1, 0), (0, 1)), (:new, :whole, :whole), 24, (0, 0, 0)),
+        ("a chain", ((0, 0), (1, 0), (2, 0)), (:new, :new, :whole), 25, (0, 1, 0)),
+        ("a chain with AddVerts", ((0, 0), (1, 0), (2, 0)), (:new, :new, :add), 26, (0, 0, 2)),
+        ("all four sides", ((1, 1), (0, 1), (2, 1), (1, 0), (1, 2)), (:new, :whole, :whole, :whole, :whole), 37, (1, 0, 0, 0, 0)),
+        ("all four sides with AddVerts", ((1, 1), (0, 1), (2, 1), (1, 0), (1, 2)), (:new, :add, :add, :add, :add), 44, (0, 2, 2, 2, 2)))
+    path = _xsquares(corners, records)
     _XA.initialize()
     try
         _XA.option("General.Terminal", 0)
@@ -149,6 +156,27 @@ end
     finally
         _XA.finalize()
     end
+end
+
+# Every Region and Surface was planned and classified on a full copy of the
+# model and its mesh: 13 MiB a Region for 32 of them, 35 MiB for 96.
+@testset "the cost of a NoNewVerts Region does not grow with the model" begin
+    function bytes_per_region(n)
+        inside(c) = all(x -> 1 <= x <= n, c)
+        corners = [(i, j) for j in 0:n+1 for i in 0:n+1 if i in 1:n || j in 1:n]
+        sort!(corners; by=!inside, alg=MergeSort)
+        _XA.initialize()
+        try
+            _XA.option("General.Terminal", 0)
+            _XA.open(_xsquares(corners, [inside(c) ? :new : :whole for c in corners]))
+            _XA.mesh.generate(2)
+            return (@allocated _XA.mesh.generate(3)) / length(corners)
+        finally
+            _XA.finalize()
+        end
+    end
+    bytes_per_region(2)
+    @test bytes_per_region(8) < 2 * bytes_per_region(4)
 end
 
 end # module

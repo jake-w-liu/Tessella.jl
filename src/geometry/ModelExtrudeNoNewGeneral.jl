@@ -293,7 +293,7 @@ function _extrude_nonew_general_plan(m::GeoModel,t::Int,caller::AbstractString;
         partner===:whole && continue
         if partner===:split
             subdivision===nothing &&
-                (subdivision=_extrude_nonew_general_subdivision(deepcopy(m),caller;_mesh_input))
+                (subdivision=_extrude_nonew_general_subdivision(_extrude_nonew_stage(m),caller;_mesh_input))
             wall=_extrude_nonew_general_subdivided_wall(cols,lateral_lines[index],subdivision,caller)
             given[index]=_extrude_nonew_general_wall_cells(wall,ids,lateral_lines[index],
                 source_id,region,caller)
