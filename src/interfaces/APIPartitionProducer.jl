@@ -13,18 +13,17 @@ function _partition_entity_birth!(model,dimension,caller)
     return Model.add_discrete_entity!(model,dimension,tag)
 end
 
-# A partition entity joins the groups of its parent, except group zero. The
-# model lists them as the parent has them, in their order and with a minus
-# where it is reversed. Returns the numbers that its elements have.
+# A partition entity joins the groups of its parent. The model lists them as
+# the parent has them, in their order and with a minus where it is reversed.
+# Returns the numbers that its elements have: only the model has group zero.
 function _partition_join_groups!(staged,dim,tag,parent)
     staged.entity_physicals[(dim,Int(tag))]=
-        filter(!iszero,get(staged.entity_physicals,(dim,Int(parent)),Int[]))
-    groups=Model._model_projection_physical_tags(staged,dim,Int(parent))
-    for group in groups
-        members=staged.physical[(dim,Int(group))]
+        copy(get(staged.entity_physicals,(dim,Int(parent)),Int[]))
+    for ((group_dim,_),members) in staged.physical
+        group_dim==dim && Int(parent) in members || continue
         Int(tag) in members || push!(members,Int(tag))
     end
-    return groups
+    return Model._model_projection_physical_tags(staged,dim,Int(parent))
 end
 
 function _partition_bounds(coordinates,rows)

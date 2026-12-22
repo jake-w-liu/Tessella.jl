@@ -367,4 +367,43 @@ end
     end
 end
 
+@testset "partition entities stay in group 0" begin
+    # Curve 2 and Surface 2 are in group 0 alone, so only it saves their elements.
+    groups(entity)=Int.(g.model.getPhysicalGroupsForEntity(entity...))
+    held=[(dim,tag) for dim in 0:3 for tag in ((1,2),(1,2),(1,2),(1,))[dim+1]]
+    mktempdir() do dir
+        file=joinpath(dir,"zero.msh")
+        # The number of elements in the file.
+        function written()
+            lines=readlines(file)
+            return parse(Int,split(lines[findfirst(==("\$Elements"),lines)+1])[2])
+        end
+        for parts in (1,3)
+            session() do
+                g.model.occ.addBox(0,0,0,1,1,1)
+                g.model.occ.synchronize()
+                for dim in 0:3
+                    g.model.addPhysicalGroup(dim,[tag for (d,tag) in held if d==dim],0)
+                    g.model.addPhysicalGroup(dim,[1],dim+3)
+                end
+                g.option.setNumber("Mesh.MeshSizeMax",.5)
+                g.model.mesh.generate(3)
+                g.write(file)
+                whole=written()
+                before=[groups(entity) for entity in held]
+                g.model.mesh.partition(parts)
+                for (dim,tag) in g.model.getEntities()
+                    parent=g.model.getParent(dim,tag)
+                    parent[1]==dim && @test groups((dim,tag))==groups(parent)
+                end
+                g.write(file)
+                @test written()==whole
+                g.model.mesh.unpartition()
+                @test [groups(entity) for entity in held]==before
+                @test [Int.(g.model.getEntitiesForPhysicalGroup(dim,0)) for dim in 0:3]==[[1,2],[1,2],[1,2],[1]]
+            end
+        end
+    end
+end
+
 end
