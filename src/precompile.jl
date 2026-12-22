@@ -233,7 +233,8 @@ function _precompile_meshing_workload()
                         API.model.occ.fuse([(3, 1)], [(3, 2)])
                         API.model.occ.synchronize()
                     end,
-                    () -> API.model.occ.import_shapes(shape))
+                    () -> API.model.occ.import_shapes(shape),
+                    () -> BRep.import_step(shape))
                 try
                     API.initialize()
                     API.option("General.Terminal", 0)
