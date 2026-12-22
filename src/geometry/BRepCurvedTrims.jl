@@ -367,10 +367,8 @@ function _step_shell_audit(tris,nodes,tface,nfaces,edge_use,what,caller)
         (ab==1 && ba==1) || throw(ArgumentError(
             "$caller: $what is inconsistently oriented across edge $key"))
     end
-    scale=max(_poly_scale(nodes),1.0)
-    V=sum(_brep_vdot(nodes[t[1]],
-        _brep_vcross(nodes[t[2]],nodes[t[3]]))/6 for t in tris)
-    abs(V)>1e-12*scale*scale*scale || throw(ArgumentError(
+    V,vtol=_brep_shell_volume(nodes,tris)
+    abs(V)>vtol || throw(ArgumentError(
         "$caller: $what bounds zero volume"))
     V<0 && (tris=map(t->(t[1],t[3],t[2]),tris))
     C=Matrix{Float64}(undef,3,length(nodes))

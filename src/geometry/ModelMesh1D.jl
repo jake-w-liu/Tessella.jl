@@ -169,36 +169,48 @@ function _model_mesh_bbox(m::GeoModel, caller::AbstractString)
                    record.node_coords[3,i]))
         end
     end
-    # A Box stores its lower corner followed by spans. A .geo OpenCASCADE
-    # Box has its plane records before its first lazy kernel binding, so
-    # the kernel edge pass below can miss the shape tolerance.
-    for (tag,(x,y,z,dx,dy,dz)) in m.box_extents
+    # A .geo OpenCASCADE primitive has its face records before its first lazy
+    # kernel binding, so the kernel edge pass below can miss the shape
+    # tolerance; `padded!` adds it for a volume with such a record.
+    function padded!(tag,lower,upper)
         gap=0.0
         for shell in get(m.volumes,tag,()),face in get(m.surface_loops,abs(shell),())
             geometry=get(m.surface_geometry,abs(face),nothing)
-            if geometry!==nothing && get(geometry,:primitive,nothing)===:box
+            if geometry!==nothing && (get(geometry,:primitive,nothing)===:box ||
+                    get(geometry,:occ,nothing) in (:cylinder,:sphere,:cone))
                 gap=1e-7
                 break
             end
         end
-        grow!((x-gap,y-gap,z-gap))
-        grow!((x+dx+gap,y+dy+gap,z+dz+gap))
+        grow!(lower.-gap)
+        grow!(upper.+gap)
+    end
+    # A Box stores its lower corner followed by spans.
+    for (tag,(x,y,z,dx,dy,dz)) in m.box_extents
+        padded!(tag,(x,y,z),(x+dx,y+dy,z+dz))
     end
     # Finite-primitive extents — the same vertex-cloud role OCC geometric
     # bounds play upstream (a free cylinder/sphere/cone must not shrink lc).
     # `center` is the centre of the base disc, the axis runs `height` from it.
-    for cyl in values(m.cylinders)
-        c=cyl.center; ax=cyl.axis; r=cyl.radius
-        n=hypot(ax[1],ax[2],ax[3])
-        n>0 || continue
-        u=(ax[1]/n,ax[2]/n,ax[3]/n)
-        for along in (0.0,cyl.height), s in (-1,1)
-            grow!(ntuple(i->c[i]+along*u[i]+s*r*sqrt(max(0.0,1-u[i]^2)),3))
+    function round!(tag,center,axis,rings)
+        n=hypot(axis[1],axis[2],axis[3])
+        n>0 || return nothing
+        u=(axis[1]/n,axis[2]/n,axis[3]/n)
+        for (along,r) in rings
+            c=center.+along.*u
+            reach=ntuple(i->r*sqrt(max(0.0,1-u[i]^2)),3)
+            padded!(tag,c.-reach,c.+reach)
         end
+        return nothing
     end
-    for sph in values(m.spheres)
-        c=sph.center; r=sph.radius
-        grow!((c[1]-r,c[2]-r,c[3]-r)); grow!((c[1]+r,c[2]+r,c[3]+r))
+    for (tag,g) in m.cylinders
+        round!(tag,g.center,g.axis,((0.0,g.radius),(g.height,g.radius)))
+    end
+    for (tag,g) in m.spheres
+        padded!(tag,g.center.-g.radius,g.center.+g.radius)
+    end
+    for (tag,g) in m.cones
+        round!(tag,g.center,g.axis,((0.0,g.r1),(g.height,g.r2)))
     end
     for (tag,geometry) in m.surface_geometry
         hasproperty(geometry,:natural_bounds) || continue

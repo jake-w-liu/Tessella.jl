@@ -32,6 +32,29 @@
 
 const _BREP_TOL = 1e-9
 
+# The coordinates the running OpenCASCADE Boolean works in
+# (`_occ_in_boolean_frame`): a point p of the model is (p-origin)*unit, and
+# `reach` is the greatest coordinate of the operands times `unit`.
+struct _OCCBooleanFrame
+    unit::Float64
+    origin::NTuple{3,Float64}
+    reach::Float64
+end
+const _OCC_BOOLEAN_FRAME=
+    Base.ScopedValues.ScopedValue{Union{Nothing,_OCCBooleanFrame}}(nothing)
+
+# Precision::Confusion, a length of the model, in that frame.
+_occ_confusion()=(f=_OCC_BOOLEAN_FRAME[];
+    f===nothing ? _OCC_CONFUSION : _OCC_CONFUSION*f.unit)
+
+# A length of that frame in the model, for a message.
+_occ_model_length(x)=(f=_OCC_BOOLEAN_FRAME[];f===nothing ? x : x/f.unit)
+
+# The rounding error of positions of magnitude `x`, which the operands of a
+# Boolean had at their place in the model.
+_brep_position_eps(x::Float64)=(f=_OCC_BOOLEAN_FRAME[];
+    eps(f===nothing ? x : max(x,f.reach)))
+
 # ── small 3-D helpers ────────────────────────────────────────────────────────
 
 @inline _b3(a,b) = (a[1]-b[1],a[2]-b[2],a[3]-b[3])
@@ -1553,7 +1576,7 @@ function _brep_faces_apart(Sa,fa,Sb,fb,cache=IdDict())
     if fa.sg.occ in (:sphere,:cylinder) && fb.sg.occ in (:sphere,:cylinder) &&
             (fa.sg.occ===:cylinder || fb.sg.occ===:cylinder)
         a=fa.sg;b=fb.sg
-        tol=8*_BREP_TOL+64eps(max(maximum(abs,a.center),maximum(abs,b.center),
+        tol=8*_BREP_TOL+64*_brep_position_eps(max(maximum(abs,a.center),maximum(abs,b.center),
                                    a.radius,b.radius))
         # Equal-radius crossed cylinders and coaxial cylinders already
         # have analytic sections.
@@ -2696,7 +2719,7 @@ function _brep_sec_plane_cylinder(pl,cy,plane_is_a,caller)
         # x = −0.5 gave two lines 1.5e-8 apart, whose ends split the plane's
         # edges beside the tangent point.
         h2=_brep_tangent_disc(4*(cy.radius*cy.radius-dist*dist),1.0,
-            cy.radius,16eps(max(maximum(abs,pl.center),
+            cy.radius,16*_brep_position_eps(max(maximum(abs,pl.center),
                                 maximum(abs,cy.center),cy.radius)))/4
         w=sqrt(max(0.0,h2))
         for sgn in (w<=_BREP_TOL ? (1.0,) : (1.0,-1.0))
@@ -3155,7 +3178,7 @@ end
 # The tolerance within which two cylinders' radii are equal, and their axes
 # meet, for the exact two-ellipse section (`_brep_sec_cylinder_cylinder`).
 _brep_cyl_equal_rtol(ca,cb)=max(1e-9*max(ca.radius,cb.radius),
-    16eps(max(maximum(abs,ca.center),maximum(abs,cb.center),
+    16*_brep_position_eps(max(maximum(abs,ca.center),maximum(abs,cb.center),
               ca.radius,cb.radius)))
 
 # Two cylinders whose radii agree within `_brep_cyl_equal_rtol` are cut as
@@ -3287,10 +3310,11 @@ function _brep_sec_cylinder_cylinder(ca,cb,caller)
         scale=max(ext,6.4e10*eps(max(maximum(abs,ca.center),
                                      maximum(abs,cb.center))))
         d<=max(2e-4*scale,10*_BREP_TOL) && throw(ArgumentError(
-            "$caller: cylinders of radii $(ca.radius) and $(cb.radius) " *
+            "$caller: cylinders of radii $(_occ_model_length(ca.radius)) " *
+            "and $(_occ_model_length(cb.radius)) " *
             "cross where they nearly touch: the radii differ by " *
             "$(Float32(Δ/rmin)) of the smaller one, and the two branches of " *
-            "their section pass $(Float32(d)) apart there, within the " *
+            "their section pass $(Float32(_occ_model_length(d))) apart there, within the " *
             "kernel's resolution at this size and position; make the radii " *
             "equal or more distinct"))
     end
@@ -3547,7 +3571,7 @@ function _brep_position_tol(crv,circ)
     if crv!==nothing && hasproperty(crv,:c)
         scale=max(scale,maximum(abs,crv.c))
     end
-    return 16eps(scale)
+    return 16*_brep_position_eps(scale)
 end
 
 # A line meets a circle in the chord of half-length h, at the depth
@@ -4346,7 +4370,7 @@ function _brep_line_surface(sg,curve)
         abs(A)<_BREP_TOL && return Float64[]
         disc=B*B-4A*C
         sg.occ===:cylinder && (disc=_brep_tangent_disc(disc,A,sg.radius,
-            16eps(max(maximum(abs,o),maximum(abs,sg.center),sg.radius))))
+            16*_brep_position_eps(max(maximum(abs,o),maximum(abs,sg.center),sg.radius))))
         disc<0 && return Float64[]
         sq=sqrt(max(0.0,disc))
         return [(-B+sq)/(2A),(-B-sq)/(2A)]
@@ -4354,7 +4378,7 @@ function _brep_line_surface(sg,curve)
         rel=_b3(o,sg.center)
         A=_b3dot(d,d);B=2*_b3dot(d,rel);C=_b3dot(rel,rel)-sg.radius^2
         disc=_brep_tangent_disc(B*B-4A*C,A,sg.radius,
-            16eps(max(maximum(abs,o),maximum(abs,sg.center),sg.radius)))
+            16*_brep_position_eps(max(maximum(abs,o),maximum(abs,sg.center),sg.radius)))
         disc<0 && return Float64[]
         sq=sqrt(max(0.0,disc))
         return [(-B+sq)/(2A),(-B-sq)/(2A)]
@@ -6399,7 +6423,7 @@ function _brep_imprint_ellipses!(cuts,si,sec,splits,ei,e,lo,hi,tol)
     (a.kind===:ellipse && e.kind===:ellipse) || return false
     _b3norm(_b3cross(a.n,e.n))>100tol || return false
     radius=max(a.rx,a.ry,e.rx,e.ry)
-    ptol=max(1e-7*radius,16eps(max(maximum(abs,a.c),maximum(abs,e.c))))
+    ptol=max(1e-7*radius,16*_brep_position_eps(max(maximum(abs,a.c),maximum(abs,e.c))))
     # Invert relative to the imprinted edge's centre. Rounding a 3 μm
     # ellipse point at an offset of 100 can move an exact endpoint by
     # more than the angular tolerance, either inside or outside the arc.
@@ -8319,8 +8343,8 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
                       _brep_curve_eval(e.curve,e.t1))
                 any(t->begin
                         q=_brep_curve_eval(e.curve,t)
-                        _b3dist(q,ends[1])>_OCC_CONFUSION &&
-                            _b3dist(q,ends[2])>_OCC_CONFUSION
+                        _b3dist(q,ends[1])>_occ_confusion() &&
+                            _b3dist(q,ends[2])>_occ_confusion()
                     end,ps) && (touched[i]=true)
             end
         end
@@ -9295,7 +9319,7 @@ function _brep_section_touch_cuts!(sec_cuts,sections,skip,solids,esplits,tol)
                         pc=k==get(sec,:oi,1) ? sec.pcA : sec.pcB
                         seams=_brep_pc_seam_cuts(S.edges,f,pc,lo,hi,tol)
                         scale=max(maximum(abs,P),sec.curve.rx,sec.curve.ry)
-                        ptol=min(100tol,16eps(scale))
+                        ptol=min(100tol,16*_brep_position_eps(scale))
                         any(u->_b3dist(P,_brep_curve_eval(sec.curve,u))<=ptol,
                             seams) && continue
                     end
@@ -9321,7 +9345,7 @@ function _brep_ellipse_plane_params(a,b)
     γ=_b3dot(n,_b3(b.c,a.c))
     amp=hypot(α,β)
     # Rounding of the centres and frames bounds a meaningful amplitude.
-    ptol=16eps(max(maximum(abs,a.c),maximum(abs,b.c),a.rx,a.ry,b.rx,b.ry))
+    ptol=16*_brep_position_eps(max(maximum(abs,a.c),maximum(abs,b.c),a.rx,a.ry,b.rx,b.ry))
     (amp>ptol && abs(γ)<=amp+ptol) || return Float64[]
     φ=atan(β,α)
     # A plane touching the ellipse within that rounding meets it once.
@@ -9412,7 +9436,7 @@ function _brep_uncut_faces(solids,esplits,secs_pf,extras,tol)
             for t in get(esplits[i],eidx,())
                 lo<t<hi || continue
                 q=_brep_vertex_eval(e.curve,t)
-                all(p->_b3dist(q,p)>_OCC_CONFUSION,ends) && return false
+                all(p->_b3dist(q,p)>_occ_confusion(),ends) && return false
             end
             return !any(eachindex(solids)) do j
                 j!=i && any(enumerate(solids[j].pts)) do (b,q)
@@ -9509,7 +9533,7 @@ function _brep_vertex_face_touch!(touched,solids,coinc,tol;modify=true)
                      (0.0,-inset))) || continue
                 modify && (touched[j]=true)
                 known=get!(Vector{NTuple{3,Float64}},contacts,(j,fj))
-                any(q->_b3dist(q,P)<=_OCC_CONFUSION,known) || push!(known,P)
+                any(q->_b3dist(q,P)<=_occ_confusion(),known) || push!(known,P)
                 break
             end
         end
@@ -10582,7 +10606,7 @@ function _boolean_component_surface(m::GeoModel,t::Int,full::Mesh,
     isempty(reps) && throw(ErrorException(
         "$caller: Boolean Volume[$t] has no materialized result shells"))
     comps=_mesh_surface_components(full)
-    scale=1.0
+    scale=0.0
     for i in axes(full.coords,2)
         scale=max(scale,abs(full.coords[1,i]),abs(full.coords[2,i]),
                   abs(full.coords[3,i]))

@@ -34,11 +34,17 @@
 # singleton dust vertex has no coincident partner to canonicalize it.
 # Fifteen-significant-digit rounding collapses that dust while moving
 # any coordinate by well under the geometric coincidence tolerance.
+# The digits are those of the model, also in the frame of a Boolean.
 _model_occ_snap_coord(c::Float64)=round(c,sigdigits=15)
+function _model_occ_snap_coord(p::NTuple{3,Float64})
+    f=_OCC_BOOLEAN_FRAME[]
+    f===nothing && return _model_occ_snap_coord.(p)
+    return (_model_occ_snap_coord.(p./f.unit.+f.origin).-f.origin).*f.unit
+end
 
 function _model_occ_snap_point(canon::Vector{NTuple{3,Float64}},
                                p::NTuple{3,Float64})
-    p=_model_occ_snap_coord.(p)
+    p=_model_occ_snap_coord(p)
     atol=1e-11*max(1.0,abs(p[1]),abs(p[2]),abs(p[3]))
     for c in canon
         (abs(p[1]-c[1])<=atol && abs(p[2]-c[2])<=atol &&

@@ -107,6 +107,24 @@ end
     end
 end
 
+# A part of size 2^-17 has a volume below 1e-12, which counted as none.
+@testset "$name at any size" for name in ("drilled_plate","ellipse_arc_plate","nurbs_sphere",
+                                          "nurbs_bump_plate","half_cylinder","prism_spline_plate")
+    source=read(joinpath(FIXTURES,"brep_occ_$name.step"),String)
+    number=r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?\.?|[-+]?\d+\."
+    function imported(s)
+        times(list)=replace(list,number=>x->string(s*parse(Float64,x)))
+        text=replace(source,r"(?<=CARTESIAN_POINT\(''),\([^(),]*,[^(),]*,[^(),]*\)"=>times,
+            r"(?<=CIRCLE\(''|ELLIPSE\(''|CYLINDRICAL_SURFACE\('')(,#\d+)(,[^()]*)\)"=>
+                x->(k=findnext(',',x,2);x[1:k]*times(x[k+1:end])))
+        path=joinpath(mktempdir(),"part.step");write(path,text)
+        return import_step(path;fill=false)
+    end
+    whole,small=imported(1.0),imported(2.0^-17)
+    @test ntris(small)==ntris(whole)
+    @test _signed_surface_volume(small)*2.0^51≈_signed_surface_volume(whole)
+end
+
 @testset "hollow cylinder imports with two welded tube walls" begin
     ents=parse_step_entities(read(joinpath(FIXTURES,"brep_occ_hollow_cylinder.step"),String))
     @test count(e->e.kind=="CYLINDRICAL_SURFACE",values(ents))==2

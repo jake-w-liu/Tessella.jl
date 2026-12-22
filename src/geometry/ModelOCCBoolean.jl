@@ -227,7 +227,7 @@ function _model_occ_boolean_line_carrier(pub::_ModelOCCBooleanPub,g,pa,pb)
     # Shared walls contribute coincident sections whose tolerances combine
     # in quadrature in the common edge.
     gap=abs(_dot3(c.planes[first][2],c.planes[second][2]))<=1e-12 ?
-        sqrt(nfirst*nsecond*(1.5e-7)^2) : 0.0
+        sqrt(nfirst*nsecond*(1.5*_occ_confusion())^2) : 0.0
     return lo,ld,t0,t1,gap
 end
 
@@ -698,7 +698,7 @@ function _model_occ_boolean_box_edge(pub::_ModelOCCBooleanPub,a::Int,b::Int)
         p1==pa && p2==pb || continue
         return !any(pub.matmap) do ((d0,_),vertex)
             d0==0 && !(vertex in shape.children) &&
-                any(q->_b3dist(pub.kernel.shapes[vertex].geometry.point,q)<=_OCC_CONFUSION,(pa,pb))
+                any(q->_b3dist(pub.kernel.shapes[vertex].geometry.point,q)<=_occ_confusion(),(pa,pb))
         end
     end
     return false
@@ -1264,6 +1264,301 @@ function _model_occ_boolean_dim_tags(entries,caller)
     return out
 end
 
+# ── the frame a Boolean works in ────────────────────────────────────────────
+#
+# The engine and the publication of its result compare lengths, uv distances
+# and line parameters with fixed numbers (1e-9, 1e-7, 1e-12, `max(1.0,…)`),
+# which suit operands of about unit size. They therefore work on operands
+# multiplied by a power of two and, away from the origin, moved next to it; the
+# shapes they make are taken back. Both maps are exact for the operands, so an
+# operation takes the same decisions and gives the same digits for a body of
+# any size, and a body far away differs only by the rounding of its own
+# coordinates. Shapes the operation does not change keep their record.
+# OpenCASCADE's Precision::Confusion is a length of the model, whatever its
+# size: `_occ_confusion` gives it in the frame.
+
+# A 1e-9 of the frame is 1e-9 of the smallest operand, but at least 4096 times
+# the rounding error of the operands' coordinates.
+function _occ_boolean_frame(kernel,in_dt)
+    least=Inf
+    all_lo=[Inf,Inf,Inf];all_hi=[-Inf,-Inf,-Inf]
+    for entry in in_dt
+        lo=[Inf,Inf,Inf];hi=[-Inf,-Inf,-Inf]
+        add(p,r=0.0)=for i in 1:3
+            lo[i]=min(lo[i],p[i]-r);hi[i]=max(hi[i],p[i]+r)
+        end
+        for id in _model_occ_closure(kernel,UInt64[kernel.bindings[entry]])
+            sh=kernel.shapes[id]
+            sh.dimension==0 && add(sh.geometry.point)
+            sh.dimension==1 || continue
+            g=sh.geometry.geometry
+            haskey(g,:center) && (haskey(g,:r) || haskey(g,:rx)) &&
+                add(g.center,get(g,:r,max(get(g,:rx,0.0),get(g,:ry,0.0))))
+            haskey(g,:curve) && foreach(add,g.curve.curve.controls)
+        end
+        size=maximum(hi.-lo)
+        size>0.0 && (least=min(least,size))
+        all_lo=min.(all_lo,lo);all_hi=max.(all_hi,hi)
+    end
+    reach=max(maximum(abs,all_lo),maximum(abs,all_hi))
+    (isfinite(least) && isfinite(reach)) ||
+        return _OCCBooleanFrame(1.0,(0.0,0.0,0.0),0.0)
+    s=ldexp(1.0,min(-exponent(least),exponent(1e-9/eps(reach))-12))
+    # a multiple of a power of two above the operands' extent, so that the
+    # difference to a coordinate at least twice as large has no rounding error
+    q=ldexp(1.0,exponent(maximum(all_hi.-all_lo))+1)
+    origin=ntuple(3) do i
+        a,b=all_lo[i],all_hi[i]
+        (a>=2q || b<=-2q) ? q*round((a+b)/2q) : 0.0
+    end
+    return _OCCBooleanFrame(s,origin,s*reach)
+end
+
+# The map x -> s*x+loc of the shapes, for the record transforms.
+_occ_frame_map(s,loc)=_AffineTransform((s,0.0,0.0,0.0,s,0.0,0.0,0.0,s),loc,
+    [(s,0.0,0.0,loc[1],0.0,s,0.0,loc[2],0.0,0.0,s,loc[3],0.0,0.0,0.0,1.0)],
+    (linear=(s,0.0,0.0,0.0,s,0.0,0.0,0.0,s),loc=loc))
+
+# `level` of a fitted pcurve after the change of frame.
+struct _OCCFrameLevel{F}
+    level::F
+    scale::NTuple{2,Float64}
+    unit::Float64
+end
+(l::_OCCFrameLevel)(uv)=l.unit*l.level((uv[1]/l.scale[1],uv[2]/l.scale[2]))
+function _occ_frame_level(level,scale,s)
+    if level isa _OCCFrameLevel
+        scale=scale.*level.scale;s*=level.unit;level=level.level
+    end
+    return scale==(1.0,1.0) && s==1.0 ? level : _OCCFrameLevel(level,scale,s)
+end
+
+# The pcurve whose uv is `scale` times that of `pc`, on a parameter `rate`
+# times as long.
+function _occ_frame_pcurve(pc,scale,rate,s)
+    pc===nothing && return nothing
+    a,b=scale
+    out=if hasproperty(pc,:neg2d)
+        merge(pc,(neg2d=(_occ_frame_pcurve(pc.neg2d[1],scale,rate,s),),))
+    elseif hasproperty(pc,:lin2d)
+        o,d=pc.lin2d
+        merge(pc,(lin2d=((a*o[1],b*o[2]),(a*d[1]/rate,b*d[2]/rate)),))
+    elseif hasproperty(pc,:spl2d)
+        knots,p,cps=pc.spl2d
+        merge(pc,(spl2d=(rate==1.0 ? knots : knots.*rate,p,
+            NTuple{2,Float64}[(a*q[1],b*q[2]) for q in cps]),))
+    elseif hasproperty(pc,:circ2d) && a==b && rate==1.0
+        o,x,r=pc.circ2d
+        merge(pc,(circ2d=((a*o[1],a*o[2]),x,a*r),))
+    elseif hasproperty(pc,:ellips2d) && a==b && rate==1.0
+        o,x,rx,ry=pc.ellips2d
+        merge(pc,(ellips2d=((a*o[1],a*o[2]),x,a*rx,a*ry),))
+    elseif hasproperty(pc,:brep_map2d)
+        base,α,β,sc,sh=pc.brep_map2d
+        _occ_brep_pcurve_map(base,α/rate,β,(a*sc[1],b*sc[2]),(a*sh[1],b*sh[2]))
+    else
+        _occ_brep_pcurve_map(pc,1/rate,0.0,scale,(0.0,0.0))
+    end
+    return hasproperty(out,:lvl2d) ?
+        merge(out,(lvl2d=_occ_frame_level(out.lvl2d,scale,s),)) : out
+end
+
+# A line is parametrized by its length, and so is the shadow of a line that
+# became a B-spline.
+_occ_frame_linear(g)=g isa NamedTuple &&
+    (get(g,:occ,nothing)===:line || get(g,:converted_from,nothing)===:line)
+
+# A dilation leaves its factor in the axes of planes and lines, so that their
+# parameters stay (`_model_occ_pcurve_vscale`). The engine takes the axes for
+# unit vectors: a box dilated by 2 and drilled had a volume of 324. In the
+# frame the factor goes into the parameters.
+_occ_stretch(v)=(n=_b3norm(v);abs(n-1.0)<=1e-12 ? 1.0 : n)
+_occ_frame_rate(g,s)=_occ_frame_linear(g) ?
+    s*(haskey(g,:dir) ? _occ_stretch(g.dir) : 1.0) : 1.0
+function _occ_plane_stretch(g)
+    (get(g,:occ,nothing)===:plane && haskey(g,:X) && haskey(g,:Y)) || return 1.0
+    a,b=_b3norm(g.X),_b3norm(g.Y)
+    return abs(a-b)<=1e-12*a && abs(_b3dot(g.X,g.Y))<=1e-12*a*b ?
+        _occ_stretch(g.X) : 1.0
+end
+
+# What one unit of a face's u and v becomes: knots and angles stay.
+function _occ_frame_uv(g,s)
+    kind=get(g,:occ,nothing)
+    kind===:plane && return (s,s).*_occ_plane_stretch(g)
+    return !haskey(g,:patch) && kind in (:cylinder,:cone) ? (1.0,s) : (1.0,1.0)
+end
+
+# A curve or face record under the map `t`, which multiplies lengths by `s`.
+# `rates` holds the parameter rate of every edge tag that is not 1.
+function _occ_frame_record(g,s::Float64,rates,t::_AffineTransform,memo)
+    g isa NamedTuple || return g
+    haskey(memo,g) && return memo[g]
+    caller="OCC Boolean"
+    again(x)=_occ_frame_record(x,s,rates,t,memo)
+    linear=_occ_frame_linear(g)
+    kind=get(g,:occ,nothing)
+    uv=_occ_frame_uv(g,s)
+    rate=_occ_frame_rate(g,s)
+    pair(q)=map((x,k)->x*k,Tuple(q),uv)
+    out=g
+    for name in keys(g)
+        x=g[name]
+        y=if name in (:center,:origin)
+            _occ_trsf_apply(t,x)
+        elseif name in (:r,:rx,:ry,:radius,:r1,:r2,:height,:section_gap)
+            x*s
+        elseif linear && name in (:t0,:t1)
+            x*rate
+        elseif linear && name===:dir
+            x./_occ_stretch(x)
+        elseif name in (:X,:Y,:axis) && _occ_plane_stretch(g)!=1.0
+            x./_occ_plane_stretch(g)
+        elseif name in (:face,:native_geometry,:approx_of)
+            again(x)
+        elseif name===:plane_rec
+            _transform_occ_surface_record(x,t,caller,"cap")
+        elseif name===:patch
+            get!(memo,x) do
+                f=x.surface
+                _ModelNURBSSurface(x.family,NURBS.NURBSSurface(f.degree_u,
+                    f.degree_v,f.knots_u.*uv[1],f.knots_v.*uv[2],
+                    map(p->_occ_trsf_apply(t,p),f.controls),f.weights))
+            end
+        elseif name===:analytic_chart
+            kind in (:cylinder,:cone) ?
+                (u=x.u,v=_ModelOCCScaledReparam(x.v,s)) : x
+        elseif name===:curve
+            _occ_frame_curve(x,rate,s,rates,t,memo)
+        elseif name===:pcurves
+            Dict{Int,NamedTuple}(c=>merge(e,
+                (fwd=_occ_frame_pcurve(e.fwd,uv,get(rates,c,1.0),s),
+                 rev=_occ_frame_pcurve(get(e,:rev,nothing),uv,get(rates,c,1.0),s)))
+                for (c,e) in x)
+        elseif name===:vertex_uv
+            Dict{Int,NTuple{2,Float64}}(p=>pair(q) for (p,q) in x)
+        elseif name===:uvb
+            map(q->collect(pair(q)),x)
+        elseif name===:natural_bounds
+            map(pair,x)
+        elseif name===:v_bounds
+            x.*uv[2]
+        else
+            continue
+        end
+        out=merge(out,NamedTuple{(name,)}((y,)))
+    end
+    return memo[g]=out
+end
+
+function _occ_frame_curve(c,rate,s,rates,t,memo)
+    if c isa _ModelOCCSectionCurve
+        q=c.curve
+        face=_occ_frame_record(c.face,s,rates,t,memo)
+        return _ModelOCCSectionCurve(c.family,face,
+            _occ_frame_pcurve(c.pc,_occ_frame_uv(c.face,s),1.0,s),
+            NURBS.NURBSCurve(q.degree,q.knots,
+                map(p->_occ_trsf_apply(t,p),q.controls),q.weights))
+    elseif c isa _ModelOCCNURBSCurve
+        q=c.curve
+        return _ModelOCCNURBSCurve(c.family,NURBS.NURBSCurve(q.degree,
+            rate==1.0 ? q.knots : q.knots.*rate,
+            map(p->_occ_trsf_apply(t,p),q.controls),q.weights))
+    end
+    return _model_occ_transform_nurbs_curve(c,t,"OCC Boolean")
+end
+
+function _occ_frame_shape(sh::_ModelOCCShape,s,rates,t,memo)
+    g=sh.geometry
+    caller="OCC Boolean"
+    if sh.dimension==0
+        g=merge(g,(point=_occ_trsf_apply(t,g.point),))
+    elseif sh.dimension in (1,2)
+        g=merge(g,(geometry=_occ_frame_record(g.geometry,s,rates,t,memo),))
+    elseif sh.dimension==3
+        haskey(g,:primitive) && (g=merge(g,(primitive=merge(g.primitive,
+            (record=_model_occ_transform_primitive(g.primitive.record,t,
+                caller,"primitive"),)),)))
+        haskey(g,:sector) && (g=merge(g,(sector=_model_occ_transform_sector(
+            g.sector,t,caller,"sector"),)))
+    else
+        return sh
+    end
+    return _ModelOCCShape(sh.dimension,g,sh.children)
+end
+
+# Replace the shapes `ids` of a kernel by their images under x -> s*x+loc;
+# `edges` are the shapes their pcurves can refer to, `known` the change of an
+# edge's parameter where the edge's record does not tell it. Returns the
+# change for every edge.
+function _occ_frame_shapes!(kernel,ids,s,loc;edges=ids,known=Dict{UInt64,Float64}())
+    changes=Dict{UInt64,Float64}()
+    rates=Dict{Int,Float64}()
+    # a tag freed by a removed edge may belong to another one now
+    for tags in (kernel.former_tags,kernel.shape_tags), id in edges
+        sh=kernel.shapes[id]
+        entry=sh.dimension==1 ? get(tags,id,nothing) : nothing
+        entry===nothing || (rates[last(entry)]=changes[id]=
+            get(()->_occ_frame_rate(sh.geometry.geometry,s),known,id))
+    end
+    t=_occ_frame_map(s,loc)
+    memo=IdDict{Any,Any}()
+    for id in ids
+        kernel.shapes[id]=_occ_frame_shape(kernel.shapes[id],s,rates,t,memo)
+    end
+    return changes
+end
+
+# Run the Boolean `f` on a copy of the kernel in the frame of its operands.
+# A failure leaves the kernel as it was.
+function _occ_in_boolean_frame(f,m::GeoModel,in_dt)
+    kernel=m.occ_kernel
+    # a fragment of curves fragments its solids first, in the same frame
+    _OCC_BOOLEAN_FRAME[]===nothing && all(e->haskey(kernel.bindings,e),in_dt) || return f()
+    frame=_occ_boolean_frame(kernel,in_dt)
+    s=frame.unit;o=frame.origin
+    framed_f()=Base.ScopedValues.with(f,_OCC_BOOLEAN_FRAME=>frame)
+    stretched(sh)=(g=get(sh.geometry,:geometry,nothing);g isa NamedTuple &&
+        (_occ_frame_rate(g,1.0)!=1.0 || _occ_plane_stretch(g)!=1.0))
+    s==1.0 && iszero(collect(o)) && !any(id->stretched(kernel.shapes[id]),
+        _model_occ_closure(kernel,UInt64[kernel.bindings[e] for e in in_dt])) &&
+        return framed_f()
+    work=_model_occ_kernel_copy(kernel)
+    # every vertex: the result is matched to those of other shapes too
+    ids=Set{UInt64}(_model_occ_closure(kernel,UInt64[kernel.bindings[e] for e in in_dt]))
+    for id in copy(ids)
+        union!(ids,_model_occ_closure(kernel,
+            UInt64[get(kernel.shapes[id].geometry,:internal,UInt64[])...]))
+    end
+    for (id,sh) in kernel.shapes
+        sh.dimension==0 && push!(ids,id)
+    end
+    changes=_occ_frame_shapes!(work,ids,s,(-s).*o)
+    framed=Dict{UInt64,_ModelOCCShape}(id=>work.shapes[id] for id in ids)
+    m.occ_kernel=work
+    result=try
+        framed_f()
+    finally
+        m.occ_kernel=kernel
+    end
+    # `f` may have put another kernel in place of the copy's records
+    fresh=UInt64[];known=Dict{UInt64,Float64}()
+    for (id,sh) in work.shapes
+        if get(framed,id,nothing)===sh
+            work.shapes[id]=kernel.shapes[id]
+            haskey(changes,id) && (known[id]=1/changes[id])
+        elseif get(kernel.shapes,id,nothing)!==sh
+            push!(fresh,id)
+        end
+    end
+    _occ_frame_shapes!(work,fresh,1/s,o;
+        edges=filter(id->haskey(work.shapes,id),union(ids,fresh)),known=known)
+    for name in fieldnames(_ModelNativeOCCKernel)
+        setfield!(kernel,name,getfield(work,name))
+    end
+    return result
+end
+
 # one span layout table (`_brep_with_span_layouts`) for the whole operation:
 # sections, imprints and materialization project onto the same section traces
 _model_occ_boolean(m::GeoModel,op::Symbol,objects,tools,tag,removeObject,
@@ -1303,10 +1598,22 @@ function _model_occ_boolean_impl(m::GeoModel,op::Symbol,objects,tools,
             "$caller: Unknown OpenCASCADE entity of dimension $d with " *
             "tag $t"))
     end
-    obj_dt=odt;tool_dt=tdt
-    in_dt=vcat(obj_dt,tool_dt)
+    in_dt=vcat(odt,tdt)
     length(unique(in_dt))==length(in_dt) || throw(ArgumentError(
         "$caller: Boolean operands must be distinct entities"))
+    return _occ_in_boolean_frame(m,in_dt) do
+        _model_occ_boolean_framed(m,op,odt,tdt,requested,removeObject,
+                                  removeTool,caller;msg_out=msg_out)
+    end
+end
+
+function _model_occ_boolean_framed(m::GeoModel,op::Symbol,odt,tdt,
+                                   requested::Int,removeObject,removeTool,
+                                   caller;msg_out=nothing)
+    kernel=m.occ_kernel
+    explicit=requested>0 ? requested : 0
+    obj_dt=odt;tool_dt=tdt
+    in_dt=vcat(obj_dt,tool_dt)
     # curves and points: `ModelOCCBooleanLowDim.jl`
     if any(e->first(e)<=1,in_dt)
         # The host solids can be split before a curve is found to be
@@ -2842,7 +3149,7 @@ function _occ_sheet_block_rank(specs,rep)
     pts=NTuple{3,Float64}[]
     function vid(q)
         for (i,p) in enumerate(pts)
-            _b3dist(p,q)<=1e-7 && return i
+            _b3dist(p,q)<=_occ_confusion() && return i
         end
         push!(pts,q);return length(pts)
     end
@@ -2937,7 +3244,7 @@ function _occ_sheet_spec_canon(spec,rep,split::Bool=false,brank=nothing)
             e1=0;r1=(typemax(Int),typemax(Int))
             for (k,ar) in enumerate(w)
                 p=_brep_vertex_eval(ar.crv,(ar.fwd⊻ar.neg) ? ar.vt0 : ar.vt1)
-                vr=findfirst(q->_b3dist(q,p)<=1e-7,vpts)
+                vr=findfirst(q->_b3dist(q,p)<=_occ_confusion(),vpts)
                 r=(vr===nothing ? typemax(Int) : vr,
                    get(rank,ar.key,typemax(Int)))
                 r<r1 && (r1=r;e1=k)
