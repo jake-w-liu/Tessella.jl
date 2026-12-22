@@ -298,7 +298,10 @@ function _model_closest_ruled_with(evaluate::F,coordinate,caller,initial) where 
         dx=coordinate[1]-p[1];dy=coordinate[2]-p[2];dz=coordinate[3]-p[3]
         first=_ruled_surface_d1_of(evaluate,uv[1],uv[2],1)
         second=_ruled_surface_d1_of(evaluate,uv[1],uv[2],2)
-        return 0.5*dx*dx+dy*dy+dz*dz,
+        # Gmsh 4.15.2 passes 0.5dx^2+dy^2+dz^2 with the gradient of half the
+        # squared distance. The line search then stops where the two disagree,
+        # up to 0.014 from the closest point of a unit sphere's patch.
+        return 0.5*(dx*dx+dy*dy+dz*dz),
             (-dx*first[1]-dy*first[2]-dz*first[3],
              -dx*second[1]-dy*second[2]-dz*second[3])
     end

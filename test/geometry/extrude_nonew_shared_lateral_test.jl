@@ -145,7 +145,7 @@ function check_pair(source, nodes, codes, expected=nothing)
     s = only(common(execution, 1, 2))
     pass = check(execution, [s => (1, 2)])
     wall = faces(pass.scope.surfaces[s])
-    nodes === nothing || @test nnodes(execution.mesh) == nodes
+    @test nnodes(execution.mesh) == nodes
     @test isempty(codes) || any(code -> wall == coded(wall, code), codes)
     expected === nothing || @test counts(execution.mesh) in expected
     return execution, pass, s
@@ -155,6 +155,11 @@ end
 @testset "one wall between two sweeps: $name" for (name, source, nodes, codes, expected) in (
     ("both split", pair() * sweeps(NN, NN), 18, ("aq", "bq", "qq"), nothing),
     ("whole laterals", pair() * sweeps(NN * " RecombLaterals", NN * " RecombLaterals"), 20, ("qq",), nothing),
+    # The NoNewVerts Region adds no vertex; those of QuadTriAddVerts are inside its own.
+    ("ordinary partner", pair() * sweeps(NN, WHOLE), 18, ("qq",), nothing),
+    ("ordinary partner first", pair() * "s2[]=Extrude{0,0,1}{Surface{2};$WHOLE;};\ns1[]=Extrude{0,0,1}{Surface{1};$NN;};\n", 18, ("qq",), nothing),
+    ("partner with new vertices", pair() * sweeps(NN, WHOLE * ";QuadTriAddVerts"), 20, ("qq", "aq", "bq"), nothing),
+    ("strip, ordinary partner", pair(x=(2, 3), mesh=STRUCTURED * "Transfinite Curve{1,3}=3;") * sweeps(NN, WHOLE), 24, ("qq",), nothing),
     ("tetrahedral partner", pair(mesh=LEFT_QUADS) * sweeps(NN, PLAIN), 18, ("aa",), nothing),
     # Constraints on the wall do not change it.
     ("recombined wall", pair() * sweeps(NN, NN) * "Recombine Surface{s1[3]};", 18, ("aq", "qq", "bq"), nothing),
@@ -187,15 +192,6 @@ end
     ("ruled, tetrahedral partner", pair(bulge=(0.3, 0), mesh=LEFT_QUADS) * sweeps(NN, PLAIN), 20, ("aa",),
         (Dict(1 => 26, 2 => 34, 3 => 1, 4 => 22, 7 => 1),)))
     check_pair(source, nodes, codes, expected)
-end
-
-@testset "the wall stays whole beside $name" for (name, source, nodes) in (
-    ("an ordinary sweep", pair() * sweeps(NN, WHOLE), 18),
-    ("an ordinary sweep made first", pair() * "s2[]=Extrude{0,0,1}{Surface{2};$WHOLE;};\ns1[]=Extrude{0,0,1}{Surface{1};$NN;};\n", 18),
-    ("a sweep with new vertices", pair() * sweeps(NN, "Layers{2};Recombine;QuadTriAddVerts"), 20))
-    execution, _, _ = check_pair(source, nothing, ("qq",))
-    # Gmsh adds no vertex to the NoNewVerts Region; Tessella adds one per layer.
-    @test_broken nnodes(execution.mesh) == nodes
 end
 
 @testset "ruled Sources classify on their Surface" begin
@@ -325,7 +321,6 @@ end
 @testset "refused: $name" for (name, source, message) in (
     ("only one side keeps whole laterals", pair() * sweeps(NN, NN * " RecombLaterals"), r"shared-region planner"),
     ("quadrangles without Recombine", pair() * sweeps(NN, PLAIN), r"Cannot extrude quadrangles without Recombine"),
-    ("strip against a whole wall", pair(x=(2, 3), mesh=STRUCTURED * "Transfinite Curve{1,3}=3;") * sweeps(NN, WHOLE), r"policy differs from its retained catalog"),
     # Gmsh: "Could not find extruded node ... in surface 3", 20 of 20 runs.
     ("strips joined along their length", """
         Point(1)={0,0,0,1};Point(2)={2,0,0,1};Point(3)={2,1,0,1};Point(4)={0,1,0,1};

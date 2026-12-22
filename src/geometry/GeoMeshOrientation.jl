@@ -103,6 +103,49 @@ function _geo_orientation_record_changes!(input,plan)
     return nothing
 end
 
+# A Surface with an actual product gives the plan its mesh cells, not its
+# record. Later passes compare the two (`Mesh 3` after `ReorientMesh`), so
+# every turned element also turns in the record that carries its tag.
+function _geo_orientation_covered_records!(m,mesh,covered,changes)
+    data=mesh.entity_data
+    turned=Dict{UInt64,Vector{UInt64}}()
+    offset=0
+    for (index,block) in enumerate(mesh.blocks)
+        for column in axes(block.nodes,2)
+            nodes=get(changes,offset+column,nothing)
+            (nodes===nothing || nodes==@view(block.nodes[:,column])) && continue
+            turned[data.external_element_tags[index][column]]=
+                UInt64[data.external_node_tags[row] for row in nodes]
+        end
+        offset+=size(block.nodes,2)
+    end
+    isempty(turned) && return nothing
+    for (owner,record) in Model._discrete_mesh_records_model(m)
+        owner[1]==2 && owner in covered || continue
+        for (index,element) in enumerate(record.element_tags)
+            nodes=get(turned,element,nothing)
+            nodes===nothing || (record.element_nodes[index]=nodes)
+        end
+    end
+    return nothing
+end
+
+# A later generation turns a retained Surface whose flag differs from the one
+# its cells carry (`_orient_generated_cells!`). The plan has already turned the
+# cells of a Region, unless one of its faces has no STL and it is skipped.
+function _geo_orientation_applied_flags!(m,regions,plan)
+    applied=m.meshing.applied_surface_reverse
+    for region in regions
+        surfaces,_=Model._model_orientation_entities(m,[region])
+        all(tag->haskey(plan.stl,tag),surfaces) || continue
+        for tag in surfaces
+            Model._model_orientation_surface_mode(m,tag)===:cad || continue
+            get(plan.reverse,(2,tag),false) ? push!(applied,tag) : delete!(applied,tag)
+        end
+    end
+    return nothing
+end
+
 function _geo_orientation_actual!(m,context,regions,caller)
     working=_geo_mesh_working_model(m,context)
     _geo_orientation_source_flags!(working,regions)
@@ -115,11 +158,13 @@ function _geo_orientation_actual!(m,context,regions,caller)
         node_tags=input.node_tags,
         old_ruled_surface=_geo_exec_old_ruled(context))
     _geo_orientation_record_changes!(input,plan)
+    _geo_orientation_covered_records!(working,actual,covered,plan.cells)
     replacement=Model._model_orientation_mixed_replacement(actual,plan.cells)
     carrier=Model._model_orientation_carrier(actual,replacement,previous.carrier,
                                             previous.carrier_rows,plan.cells;cell_tags=previous.carrier_cells)
     working.meshing.mesh_authority=Model._model_orientation_authority(previous,replacement,carrier)
     Model._model_publish_mesh_orientation!(working,plan)
+    _geo_orientation_applied_flags!(working,regions,plan)
     completed=(;model=working,mesh=replacement,max_node_tag=context.mesh_node_max,
                max_element_tag=context.mesh_element_max)
     _geo_publish_actual_plan!(m,context,completed,caller;carrier)
@@ -169,6 +214,7 @@ function _geo_exec_reorient_mesh!(m,list_source,context)
         dimension,tag,_=parts[index];parts[index]=(dimension,tag,part)
     end
     Model._model_publish_mesh_orientation!(working,plan)
+    _geo_orientation_applied_flags!(working,regions,plan)
     for name in fieldnames(GeoModel);setfield!(m,name,getfield(working,name));end
     context.mesh=replacement;context.mesh_parts=parts
     for message in plan.diagnostics;_geo_msg_warn!(context,message);end

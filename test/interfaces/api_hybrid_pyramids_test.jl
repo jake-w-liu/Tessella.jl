@@ -78,9 +78,9 @@ tetrahedron(at, c) = ((a, b, d, e) = (at[n] for n in c); det(hcat(b - a, d - a, 
 volume(at, kind, c) = kind == 4 ? tetrahedron(at, c) : tetrahedron(at, c[[1, 2, 3, 5]]) + tetrahedron(at, c[[1, 3, 4, 5]])
 const FACES = Dict(4 => ((1,2,3), (1,2,4), (1,3,4), (2,3,4)), 7 => ((1,2,3,4), (1,2,5), (2,3,5), (3,4,5), (4,1,5)))
 
-# Positive cells that fill the unit cube, whose outer faces are exactly the
-# surface cells, with one apex inside the cube per quadrangle.
-function check_region((region, surfaces), at, lower, factor)
+# Positive cells of the given total volume, whose outer faces are exactly the
+# surface cells, with one pyramid per quadrangle.
+function check_filled((region, surfaces), at, lower, total)
     region_cells = cells(3, region)
     boundary = [cell for s in surfaces for cell in lower[(2, s)]]
     quads = [collect(c) for (kind, c) in boundary if kind == 3]
@@ -88,7 +88,7 @@ function check_region((region, surfaces), at, lower, factor)
     @test Set(first.(region_cells)) == Set([4, 7])
     @test sort(key.(p[1:4] for p in pyramids)) == sort(key.(quads))
     volumes = [volume(at, kind, collect(c)) for (kind, c) in region_cells]
-    @test all(>(0), volumes) && isapprox(sum(volumes), 1; atol=2e-10)
+    @test all(>(0), volumes) && isapprox(sum(volumes), total; atol=2e-10)
     incidence = Dict{Tuple,Int}()
     for (kind, c) in region_cells, face in FACES[kind]
         k = key(c[i] for i in face)
@@ -96,10 +96,15 @@ function check_region((region, surfaces), at, lower, factor)
     end
     @test all(in((1, 2)), values(incidence))
     @test Set(face for (face, n) in incidence if n == 1) == Set(key(c) for (_, c) in boundary)
+    @test allunique(p[5] for p in pyramids) && issubset([p[5] for p in pyramids], first(A.mesh.get_nodes(3, region)))
+    return region_cells, boundary, quads, pyramids
+end
 
+# The unit cube, with the apices where the option puts them.
+function check_region((region, surfaces), at, lower, factor)
+    region_cells, boundary, quads, pyramids = check_filled(region => surfaces, at, lower, 1)
     centre = mean([at[n] for n in unique(n for (_, c) in boundary for n in c)])
     apices = [p[5] for p in pyramids]
-    @test allunique(apices) && issubset(apices, first(A.mesh.get_nodes(3, region)))
     @test all(maximum(abs, at[a] - centre) < 0.5 for a in apices)
     if factor < 0
         height = abs(factor) * sqrt(2)              # |factor| times the diagonal of the base
@@ -227,6 +232,39 @@ end
             A.mesh.generate(3)
             @test all(count(c -> c[1] == 7, cells(3, region)) == 6 for region in (1, 2))
         end
+    end
+end
+
+# Hexahedra or prisms of a layered sweep next to a free Volume, whose pyramids
+# stand on the sweep's quadrangles. Counts of Gmsh 4.15.2: nodes, tetrahedra,
+# hexahedra, prisms and pyramids; in the OpenCASCADE model the 2-D meshes differ.
+const SQUARE = """
+    lc=0.5;Point(1)={0,0,0,lc};Point(2)={1,0,0,lc};Point(3)={1,1,0,lc};Point(4)={0,1,0,lc};
+    Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};Curve Loop(1)={1:4};Plane Surface(1)={1};
+    """
+const HEXAHEDRA = "Recombine Surface{1};a()=Extrude{0,0,0.4}{Surface{1};Layers{2};Recombine;};"
+const ONTO_TOP, ONTO_SIDE = "Extrude{0,0,1}{Surface{a(0)};}", "Extrude{1,0,0}{Surface{a(3)};}"
+@testset "free Volumes on a layered sweep: $name" for (name, geo, volumes, gmsh) in (
+        ("on top", SQUARE * HEXAHEDRA * ONTO_TOP, (1.0,), (71, 112, 12, 0, 6)),
+        ("beside prisms", SQUARE * HEXAHEDRA[22:end] * ONTO_SIDE, (0.4,), (64, 79, 0, 28, 4)),
+        ("both", SQUARE * HEXAHEDRA * ONTO_TOP * ONTO_SIDE, (1.0, 0.4), (99, 191, 12, 0, 10)),
+        ("OpenCASCADE", "SetFactory(\"OpenCASCADE\");Rectangle(1)={0,0,0,1,1};" * HEXAHEDRA * ONTO_TOP * "MeshSize{:}=0.5;", (1.0,), (71, 113, 12, 0, 6)))
+    session() do
+        mktempdir() do directory
+            path = joinpath(directory, "layers.geo")
+            write(path, geo)
+            A.open(path)
+        end
+        A.mesh.generate(3)
+        at, lower = positions(), lower_cells()
+        for (region, total) in zip(2:3, volumes)
+            check_filled(region => A.model.get_adjacencies(3, region)[2], at, lower, total)
+        end
+        kinds = [kind for (_, region) in A.model.get_entities(3) for (kind, _) in cells(3, region)]
+        found = (length(at), (count(==(kind), kinds) for kind in 4:7)...)
+        @test found[3:5] == gmsh[3:5]
+        exact = name != "OpenCASCADE" && Sys.iswindows() && Sys.ARCH === :x86_64
+        @test all(isapprox.(found[1:2], gmsh[1:2]; rtol=exact ? 0 : 0.1))
     end
 end
 

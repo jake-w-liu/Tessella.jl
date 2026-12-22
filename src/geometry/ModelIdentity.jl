@@ -357,6 +357,10 @@ function model_set_tag!(m::GeoModel,dim,tag,new_tag)
         m,dimension,old_entity_tag,new_entity_tag,caller)
     periodic=_model_identity_periodic(
         m,dimension,old_entity_tag,new_entity_tag,caller)
+    # The relation installed last on a Point names its master.
+    periodic_order=Dict{Tuple{Int,Int},Int}(
+        (key==(dimension,old_entity_tag) ? (dimension,new_entity_tag) : key)=>order
+        for (key,order) in m.periodic_order)
     meshing=_model_identity_meshing(
         m,dimension,old_entity_tag,new_entity_tag)
     discrete=_model_identity_discrete(
@@ -374,6 +378,7 @@ function model_set_tag!(m::GeoModel,dim,tag,new_tag)
         m.entity_physicals=entity_physicals
         m.embeds=embeds
         m.periodic=periodic
+        m.periodic_order=periodic_order
         m.meshing=meshing
         m.discrete=discrete
         m.curve_geometry=curve_geometry
@@ -430,6 +435,7 @@ function model_set_tag!(m::GeoModel,dim,tag,new_tag)
     m.entity_physicals=entity_physicals
     m.embeds=embeds
     m.periodic=periodic
+    m.periodic_order=periodic_order
     m.meshing=meshing
     m.discrete=discrete
     m.next_tag=next_tag
@@ -670,6 +676,7 @@ function _model_identity_meshing(
     migrated.algorithm_switch_on_failure=attributes.algorithm_switch_on_failure
     migrated.algorithm_2d=attributes.algorithm_2d
     migrated.algorithm_3d=attributes.algorithm_3d
+    migrated.conforming_solids=attributes.conforming_solids
     migrated.attached=_model_identity_discrete_map(
         attributes.attached,m,dimension,old_tag,new_tag)
     migrated.native_geo_kernel=deepcopy(attributes.native_geo_kernel)

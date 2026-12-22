@@ -212,13 +212,12 @@ function _model_occ_synchronize!(m::GeoModel)
         haskey(m.surfaces,tag) || haskey(m.discrete,(2,tag)) || begin
             shape=kernel.shapes[id]
             loops=Int[]
+            backwards=_model_occ_reversed_holes(kernel,shape)
             for (index,wire_id) in enumerate(shape.children)
                 wire=kernel.shapes[wire_id]
                 signed=Int[(reverse ? -1 : 1)*_model_occ_shape_tag(kernel,edge,caller)
                            for (edge,reverse) in wire.geometry.uses]
-                # BRepBuilderAPI_MakeFace stores hole wires REVERSED: the loop
-                # traverses them in reversed order with each edge flipped.
-                index>1 && (signed=[-s for s in Iterators.reverse(signed)])
+                backwards[index] && (signed=[-s for s in Iterators.reverse(signed)])
                 ordered=try
                     _sort_curve_loop(m,signed,caller)
                 catch error
@@ -239,6 +238,7 @@ function _model_occ_synchronize!(m::GeoModel)
                 m.loops[loop]=ordered
                 push!(loops,loop)
             end
+            union!(kernel.face_loops,loops)
             m.surfaces[tag]=loops
             m.surface_types[tag]=shape.geometry.kind
             m.surface_geometry[tag]=shape.geometry.geometry
@@ -372,7 +372,7 @@ function _model_occ_transaction(f,m::GeoModel)
             kernel.entity_maps),
         copy(kernel.maxima),kernel.next_shape,copy(kernel.removed),
         kernel.changed,copy(kernel.shell_loops),copy(kernel.mirrored_points),
-        copy(kernel.former_tags),copy(kernel.explorer))
+        copy(kernel.former_tags),copy(kernel.explorer),copy(kernel.face_loops))
     tables=map(name->copy(getfield(m,name)),_MODEL_OCC_TXN_TABLES)
     try
         return f()

@@ -35,10 +35,7 @@ function _extrude_nonew_general_candidate(m::GeoModel,t::Int,caller)
         # the first Region meshes it (its quadrangles free), the second reads
         # its cells (QuadToTriGetRegionDiags).
         _extrude_nonew_general_shared_lateral(m,t,surface,owners,caller) && continue
-        # A lateral of an unrecombined layered Region: Gmsh's global
-        # SubdivideExtrudedMesh splits it first and the QuadToTri Region is
-        # meshed again on those diagonals (meshQuadToTriRegionAfterGlobalSubdivide).
-        _extrude_nonew_general_ordinary_partner(m,t,surface,owners,caller) || return false
+        _extrude_nonew_general_partner(m,t,surface,owners,caller)===:none && return false
     end
     _extrude_nonew_unmerged_b4_incidence(m,t,caller) && return false
     return true
@@ -60,22 +57,38 @@ function _extrude_nonew_general_shared_lateral(m::GeoModel,t::Int,surface::Int,o
     return true
 end
 
-function _extrude_nonew_general_ordinary_partner(m::GeoModel,t::Int,surface::Int,owners,caller)
-    length(owners)==2 && t in owners || return false
+# What the other Region of a lateral makes of it, when that Region has the same
+# layers but is not a NoNewVerts one:
+#  :split  without Recombine. Gmsh's global SubdivideExtrudedMesh splits the
+#          lateral first and the QuadToTri Region is meshed again on those
+#          diagonals (meshQuadToTriRegionAfterGlobalSubdivide).
+#  :whole  with Recombine. The lateral is meshed in quadrangles
+#          (IsValidQuadToTriLateral) and QuadToTriGetRegionDiags forbids to
+#          divide them.
+#  :free   with QuadTriAddVerts, meshed after this Region. The quadrangles are
+#          not forbidden, and the AddVerts Region takes the lateral as this one
+#          leaves it. It reads it from here only if the lateral's own record is
+#          a NoNewVerts one, else the quadrangles stay whole.
+#  :none   any other incidence.
+function _extrude_nonew_general_partner(m::GeoModel,t::Int,surface::Int,owners,caller)
+    length(owners)==2 && t in owners || return :none
     s_link=get(m.meshing.extrude_sources,(2,surface),nothing)
-    s_link!==nothing && s_link[1]==1 || return false
+    s_link!==nothing && s_link[1]==1 || return :none
     t_entry=_extrude_entity_params(m,3,t,caller)
     partner=owners[1]==t ? owners[2] : owners[1]
     entry=_extrude_entity_params(m,3,partner,caller)
-    entry===nothing && return false
+    entry===nothing && return :none
     params,spec,link=entry
-    (_extrude_is_nonew(params) || params.recombine || params.quad_to_tri!==:none) && return false
-    link[1]==2 && abs(link[2])!=surface || return false
-    # A recombined Source cannot be swept without Recombine; Gmsh stops there.
-    haskey(m.meshing.recombine,(2,abs(link[2]))) && return false
+    _extrude_is_nonew(params) && return :none
+    link[1]==2 && abs(link[2])!=surface || return :none
     isequal(params.layers,t_entry[1].layers) && isequal(params.heights,t_entry[1].heights) &&
-        isequal(spec,t_entry[2]) || return false
-    return abs(s_link[2]) in _model_projection_surface_curves(m,abs(link[2]))
+        isequal(spec,t_entry[2]) || return :none
+    abs(s_link[2]) in _model_projection_surface_curves(m,abs(link[2])) || return :none
+    params.recombine && return params.quad_to_tri===:add_verts && partner>t &&
+        _extrude_is_nonew(_extrude_gate(m,2,surface)) ? :free : :whole
+    # A recombined Source cannot be swept without Recombine; Gmsh stops there.
+    haskey(m.meshing.recombine,(2,abs(link[2]))) && return :none
+    return params.quad_to_tri===:none ? :split : :none
 end
 
 # The diagonal set of Gmsh's global SubdivideExtrudedMesh over every
@@ -268,14 +281,17 @@ function _extrude_nonew_general_plan(m::GeoModel,t::Int,caller::AbstractString;
         Bool[_extrude_quadtri_regions(m,s,caller)==[t] ? params.recomb_laterals : true
             for s in lateral_tags],
         false,true,length(point_of)+1)
-    # Laterals shared with the other NoNewVerts Region: given cells when that
-    # Region was meshed first, else free quadrangles this Region splits.
+    # Laterals shared with another QuadToTri Region: given cells when that
+    # Region was meshed first, else free quadrangles this Region splits. Those
+    # of a recombined Region are neither: their quadrangles stay whole.
     given=Dict{Int,Any}();free=Set{Int}();initial=Dict{Int,Any}()
     subdivision=nothing
     for (index,s) in enumerate(lateral_tags)
         owners=_extrude_quadtri_regions(m,s,caller)
         owners==[t] && continue
-        if _extrude_nonew_general_ordinary_partner(m,t,s,owners,caller)
+        partner=_extrude_nonew_general_partner(m,t,s,owners,caller)
+        partner===:whole && continue
+        if partner===:split
             subdivision===nothing &&
                 (subdivision=_extrude_nonew_general_subdivision(deepcopy(m),caller;_mesh_input))
             wall=_extrude_nonew_general_subdivided_wall(cols,lateral_lines[index],subdivision,caller)

@@ -263,35 +263,79 @@ function _model_volume_model_face_sizes(m::GeoModel,t::Int,mesh,node_tags,author
     for (d,e) in get(m.embeds,(3,t),NTuple{2,Int}[])
         d==2 && push!(own,e)
     end
-    others=Int[s for s in keys(m.surfaces) if !(s in own)]
-    for (d,s) in keys(m.discrete)
-        d==2 && !(s in own) && !haskey(m.surfaces,s) && push!(others,s)
-    end
-    isempty(others) && return nothing
-    row_of=Dict{UInt64,Int32}()
-    for (row,uid) in enumerate(node_tags)
-        uid==0 || (row_of[UInt64(uid)]=Int32(row))
-    end
+    (any(s->!(s in own),keys(m.surfaces)) ||
+     any(((d,s),)->d==2 && !(s in own),keys(m.discrete))) || return nothing
+    table=_model_face_sizes(m,authority,minimize)
     sizes=Dict{Int32,Float64}()
-    for s in sort!(others)
-        product=_model_mesh_product(authority,2,s;caller,producer_order=true,shared=true)
-        product isa MixedMesh && product.entity_data!==nothing || continue
-        uid=product.entity_data.external_node_tags
-        for face in _volume_boundary_faces(product),(i,j) in ((1,2),(2,3),(3,1))
-            ra=get(row_of,uid[face[i]],Int32(0));rb=get(row_of,uid[face[j]],Int32(0))
-            (ra==0 && rb==0) && continue
-            # _gmsh3_length with the native arithmetic the refinement uses
-            pa=_model_mesh_coordinate(product,face[i]);pb=_model_mesh_coordinate(product,face[j])
-            dx=pa[1]-pb[1];dy=pa[2]-pb[2];dz=pa[3]-pb[3]
-            edge=sqrt(dx*dx+dy*dy+dz*dz)
-            for r in (ra,rb)
-                r==0 && continue
-                old=get(sizes,r,minimize ? Inf : 0.0)
-                sizes[r]=minimize ? min(old,edge) : max(old,edge)
+    for (row,uid) in enumerate(node_tags)
+        uid==0 && continue
+        value=minimize ? Inf : 0.0;found=false
+        entry=get(table.first,UInt64(uid),Int32(0))
+        while entry!=0
+            if !(table.faces[entry] in own)
+                edge=table.edges[entry];found=true
+                value=minimize ? min(value,edge) : max(value,edge)
             end
+            entry=table.next[entry]
         end
+        found && (sizes[Int32(row)]=value)
     end
     return isempty(sizes) ? nothing : sizes
+end
+
+# The fold of every model face's edges at its own vertices, once per volume
+# pass. A minimum or maximum cannot be taken back, so each face keeps its own
+# entry and a Region skips those of its own faces.
+function _model_face_sizes(m::GeoModel,authority::_ModelMeshAuthority,minimize::Bool)
+    pass=_model_volume_pass(authority)
+    kept=pass.face_sizes
+    kept!==nothing && kept.minimize==minimize && return kept
+    table=_ModelFaceSizes(minimize,Dict{UInt64,Int32}(),Int32[],Int[],Float64[])
+    tags=collect(Int,keys(m.surfaces))
+    for (d,s) in keys(m.discrete)
+        d==2 && !haskey(m.surfaces,s) && push!(tags,s)
+    end
+    fold=Float64[]
+    for s in sort!(tags)
+        view=_model_mesh_product_rows(authority,2,s)
+        view===nothing && continue
+        data=view.mesh.entity_data
+        data===nothing && continue
+        fill!(resize!(fold,length(view.rows)),minimize ? Inf : -Inf)
+        for block in view.blocks
+            msh_dimension(block.msh)==2 || continue
+            _model_face_size_fold!(fold,view.mesh.coords,view.rows,block.nodes,minimize)
+        end
+        for (i,row) in enumerate(view.rows)
+            isfinite(fold[i]) || continue
+            uid=data.external_node_tags[row]
+            push!(table.next,get(table.first,uid,Int32(0)))
+            push!(table.faces,s);push!(table.edges,fold[i])
+            table.first[uid]=Int32(length(table.faces))
+        end
+    end
+    pass.face_sizes=table
+    return table
+end
+
+# The edges of a block's triangles, or of the halves (1,2,3) and (1,3,4) of
+# its quadrangles, with `_gmsh3_length`'s native arithmetic.
+function _model_face_size_fold!(fold::Vector{Float64},coords::Matrix{Float64},
+                                rows::Vector{Int32},nodes::AbstractMatrix{Int32},
+                                minimize::Bool)
+    width=size(nodes,1)
+    (width==3 || width==4) || return fold
+    edges=width==3 ? ((1,2),(2,3),(3,1)) : ((1,2),(2,3),(3,1),(3,4),(4,1))
+    for cell in axes(nodes,2),(i,j) in edges
+        first=nodes[i,cell];last=nodes[j,cell]
+        a=rows[first];b=rows[last]
+        dx=coords[1,a]-coords[1,b];dy=coords[2,a]-coords[2,b];dz=coords[3,a]-coords[3,b]
+        edge=sqrt(dx*dx+dy*dy+dz*dz)
+        for node in (first,last)
+            fold[node]=minimize ? min(fold[node],edge) : max(fold[node],edge)
+        end
+    end
+    return fold
 end
 
 # Native boundary vertices are immutable. A numeric perturbation used by the

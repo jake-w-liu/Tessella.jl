@@ -38,13 +38,18 @@ mutable struct _ModelNativeOCCKernel
     # a fillet or chamfer rebuilds faces in the order its builder walks
     # them. Absent ids explore as stored (wire order, start vertex first).
     explorer::Dict{UInt64,Vector{UInt64}}
+    # Curve Loops `synchronize` published for faces, as each face holds its
+    # wires: a hole already runs against the outer wire, so a boundary query
+    # does not reverse it as it does a hole a user declared.
+    face_loops::Set{Int}
 end
 
 _ModelNativeOCCKernel()=_ModelNativeOCCKernel(
     Dict{Tuple{Int,Int},UInt64}(),Dict{UInt64,Tuple{Int,Int}}(),
     Dict{UInt64,_ModelOCCShape}(),ntuple(_->_ModelOCCEntityMap(),6),zeros(Int,6),UInt64(1),
     Set{Tuple{Int,Int}}(),false,Dict{UInt64,Int}(),
-    Dict{Int,NTuple{3,Float64}}(),Dict{UInt64,Int}(),Dict{UInt64,Vector{UInt64}}())
+    Dict{Int,NTuple{3,Float64}}(),Dict{UInt64,Int}(),Dict{UInt64,Vector{UInt64}}(),
+    Set{Int}())
 
 Base.:(==)(a::_ModelNativeOCCKernel,b::_ModelNativeOCCKernel)=
     all(name->getfield(a,name)==getfield(b,name),fieldnames(_ModelNativeOCCKernel))

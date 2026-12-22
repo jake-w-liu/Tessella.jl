@@ -173,11 +173,16 @@ function _cf_set_record_nodes!(record::DiscreteEntity, tags::Vector{UInt64}, coo
     return record
 end
 
-# The harmonic chart needs an exterior loop. For each connected piece, check
-# that its boundary is a collection of simple loops and capping those loops
-# gives a sphere. In particular a closed shell needs a seam even if it has
-# sharp edges. Open genus-zero surfaces may have holes.
-function _cf_can_parametrize(members, index, neighbours, triangles)
+# isTriangulationParametrizable. The harmonic chart needs an exterior loop:
+# the boundary of a connected piece is a collection of simple loops, and
+# capping those loops gives a sphere. In particular a closed shell needs a
+# seam even if it has sharp edges. Open genus-zero surfaces may have holes,
+# but a piece whose chart shrinks a triangle to nothing (the inner half of a
+# torus around its hole) is no good to mesh on, nor is one of more than
+# `Mesh.ReparamMaxTriangles` triangles.
+const _CF_MAX_TRIANGLES = 250000
+function _cf_can_parametrize(members, index, neighbours, triangles, coords)
+    length(members) > _CF_MAX_TRIANGLES && return false
     vertices = Set{UInt64}()
     boundary = _CF_Edge[]
     for t in members
@@ -195,7 +200,16 @@ function _cf_can_parametrize(members, index, neighbours, triangles)
     loops === nothing && return false
     all(loop -> length(loop) >= 4 && first(loop) == last(loop), loops) || return false
     # 2E = 3F + number of boundary edges.
-    return 2 * (length(vertices) + length(loops)) - length(members) - length(boundary) == 4
+    2 * (length(vertices) + length(loops)) - length(members) - length(boundary) == 4 || return false
+    chart, _ = _discrete_face_compute_parametrization(
+        NTuple{3,UInt64}[(e = triangles[t][2]; (e[1], e[2], e[3])) for t in members], coords)
+    # Without a chart Gmsh has no triangle to reject either.
+    chart === nothing && return true
+    _, uv, cells = chart
+    return all(cells) do (a, b, c)
+        p, q, r = uv[a], uv[b], uv[c]
+        abs((q[1] - p[1]) * (r[2] - p[2]) - (q[2] - p[2]) * (r[1] - p[1])) >= 1e-8
+    end
 end
 
 # Build a dual graph in the same depth-first order as the face walk below.
@@ -222,7 +236,7 @@ function _cf_bisect(members, index, neighbours)
     return side
 end
 
-function _cf_parametrization_cuts!(lines, triangles, tris, next_element)
+function _cf_parametrization_cuts!(lines, triangles, tris, coords, next_element)
     neighbours = Vector{NTuple{3,Int}}(undef, length(triangles))
     for t in eachindex(triangles)
         e = triangles[t][2]
@@ -259,7 +273,7 @@ function _cf_parametrization_cuts!(lines, triangles, tris, next_element)
                     end
                 end
             end
-            if length(members) > 1 && !_cf_can_parametrize(members, index, neighbours, triangles)
+            if length(members) > 1 && !_cf_can_parametrize(members, index, neighbours, triangles, coords)
                 side = _cf_bisect(members, index, neighbours)
                 children = (Int[], Int[])
                 for (i, t) in enumerate(members)
@@ -383,7 +397,7 @@ function _classify_faces_gmsh!(m::GeoModel, angle::Float64, include_boundary::Bo
         end
     end
     isempty(triangles) && return false
-    for_reparametrization && _cf_parametrization_cuts!(lines, triangles, tris, next_element)
+    for_reparametrization && _cf_parametrization_cuts!(lines, triangles, tris, coords, next_element)
     touched = sort!(collect(eachindex(triangles)); by=t -> triangles[t][1])
     touched_set = Set(touched)
     order = Dict(t => i for (i, t) in enumerate(touched))

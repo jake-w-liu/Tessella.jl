@@ -124,6 +124,27 @@ function _model_occ_hole_stored_outer_like(kernel,fid,wid)
     return (area>=0.0)==(outer>=0.0)
 end
 
+# Which wires of a face run against their stored order on it: BRepBuilderAPI_
+# MakeFace holds the holes of add_plane_surface REVERSED (`holes_reversed`);
+# elsewhere a hole does when it is stored wound like the outer wire.
+function _model_occ_reversed_holes(kernel,shape)
+    backwards=falses(length(shape.children))
+    length(backwards)>1 || return backwards
+    if get(shape.geometry,:holes_reversed,false)
+        backwards[2:end].=true
+        return backwards
+    end
+    rec=shape.geometry.geometry
+    outer=_model_occ_wire_uv_area(kernel,rec,
+        kernel.shapes[first(shape.children)].geometry.uses)
+    for k in 2:length(backwards)
+        area=outer===nothing ? nothing : _model_occ_wire_uv_area(
+            kernel,rec,kernel.shapes[shape.children[k]].geometry.uses)
+        backwards[k]=area===nothing || (area>=0.0)==(outer>=0.0)
+    end
+    return backwards
+end
+
 # The edges a face's boundary runs, each with its sense (`true`: against
 # the edge) in the face's natural orientation: the outer wire as stored, a
 # hole the other way round when it is stored wound like the outer wire

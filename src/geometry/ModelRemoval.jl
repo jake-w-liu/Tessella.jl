@@ -420,6 +420,7 @@ function remove_entities!(m::GeoModel,dim_tags,recursive=false)
     m.surface_geometry=state.surface_geometry
     m.surface_loops=state.surface_loops
     intersect!(m.derived_loops,keys(m.loops))
+    intersect!(m.occ_kernel.face_loops,keys(m.loops))
     intersect!(m.derived_surface_loops,keys(m.surface_loops))
     m.volumes=state.volumes
     m.entity_names=state.entity_names

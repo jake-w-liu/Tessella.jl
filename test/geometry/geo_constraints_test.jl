@@ -1912,3 +1912,39 @@ end
         @test nsegs(execution.mesh)>0
     end
 end
+
+# The next mesh command compares each Surface record with the mesh, so the
+# elements ReorientMesh turns must turn in both: this stopped with "cached
+# element conflicts with its source record". It must not turn them back either.
+@testset ".geo ReorientMesh followed by another mesh command" begin
+    outward="ReorientMesh Volume{1};\n"
+    # Triangles that see the centre of the unit cube on their positive side.
+    function inward_cells(mesh)
+        count=0
+        blocks=mesh isa Mesh ? [mesh.tris] : [b.nodes for b in mesh.blocks if b.msh in (2,3)]
+        for nodes in blocks,cell in eachcol(nodes)
+            a,b,c=(ntuple(axis->mesh.coords[axis,cell[k]]-0.5,3) for k in 1:3)
+            volume=sum(a[i]*(b[mod1(i+1,3)]*c[mod1(i+2,3)]-b[mod1(i+2,3)]*c[mod1(i+1,3)])
+                       for i in 1:3)
+            count+=volume<=0
+        end
+        return count
+    end
+    # Surface 1 is declared with its normal into the box.
+    @test inward_cells(_execute_constraint_source(_GEO_BOX*"Mesh 3;\n").mesh)>0
+    for commands in ("Mesh 3;\n"*outward,
+                     "Mesh 3;\n"*outward*"Mesh 3;\n",
+                     "Mesh 3;\n"*outward*"Mesh 2;\nMesh 3;\n",
+                     "Mesh 3;\n"*outward*"Mesh 3;\n"*outward*"Mesh 3;\n")
+        execution=_execute_constraint_source(_GEO_BOX*commands)
+        @test execution.msg_error_count==0
+        @test inward_cells(execution.mesh)==0
+        @test inward_cells(execution.model.meshing.mesh_authority.mesh)==0
+    end
+    # Gmsh 4.15.2 has no STL of a recombined face and leaves the box as it is.
+    recombined=_GEO_BOX*"Recombine Surface{1,3};\nMesh 3;\n"
+    execution=_execute_constraint_source(recombined*outward*"Mesh 3;\n")
+    @test execution.msg_error_count==0
+    @test inward_cells(execution.mesh)==
+          inward_cells(_execute_constraint_source(recombined).mesh)>0
+end

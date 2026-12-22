@@ -100,6 +100,7 @@ function _model_native_hybrid_volume_input(m,tag,input,caller;embedded_pool=noth
     all(uid->haskey(rows,uid),ids) || throw(ArgumentError(
         "$caller: hybrid Source cell UID has no current authoritative vertex"))
     coords=actual.coords[:,Int32[rows[uid] for uid in ids]]
+    _model_native_hybrid_vectors_certificate(m,input,boundaries,caller)
     constructor=_model_native_hybrid_constructor_input(input,boundaries,ids,coords,caller;
         embedded_point,embedded_curve,embedded_surface,embedded_constraints,
         orientation_flips=_model_orientation_flip_set(m))

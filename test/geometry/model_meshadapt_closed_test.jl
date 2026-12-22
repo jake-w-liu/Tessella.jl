@@ -335,4 +335,31 @@ end
     coarse_torus()
     @test coarse_torus()<2^29
 end
+
+# Two square holes with one common corner: the boundary passes that Point
+# twice, so its triangles are not a disk with holes and the topology check
+# refused the finished mesh.
+@testset "metric mesh of a Plane whose holes touch at a point" begin
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        for (tag,p) in enumerate(((0,0),(6,0),(6,4),(0,4),(3,2),(2,3),(1,2),(2,1),(4,1),(5,2),(4,3)))
+            A.model.geo.add_point(p...,0,1;tag)
+        end
+        for (tag,(a,b)) in enumerate(((1,2),(2,3),(3,4),(4,1),(5,6),(6,7),(7,8),(8,5),
+                                      (5,9),(9,10),(10,11),(11,5)))
+            A.model.geo.add_line(a,b;tag)
+        end
+        loops=[A.model.geo.add_curve_loop(collect(k:k+3)) for k in (1,5,9)]
+        surface=A.model.geo.add_plane_surface(loops);A.model.geo.synchronize()
+        A.option("Mesh.Algorithm",1)
+        A.mesh.set_recombine(2,surface)
+        A.mesh.generate(2)
+        areas=A.mesh.get_element_qualities(reduce(vcat,A.mesh.get_elements(2)[2]),"volume")
+        @test all(>(0),areas)
+        @test sum(areas)≈20
+    finally
+        A.finalize()
+    end
+end
 end

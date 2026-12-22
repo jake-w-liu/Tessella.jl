@@ -153,14 +153,13 @@ function _model_line_parameter_exact(line,coordinate::NTuple{3,Float64})
     return numerator/line.squared,offset
 end
 
-function _model_line_contains(line,coordinate::NTuple{3,Float64})
+# Within `tolerance` of the segment: a point evaluated on a slanted Line is
+# off it by rounding, so an exact test rejects most of the Line's own points.
+function _model_line_contains(line,coordinate::NTuple{3,Float64},tolerance::Float64)
     parameter,offset=_model_line_parameter_exact(line,coordinate)
-    cross=(
-        line.delta[2]*offset[3]-line.delta[3]*offset[2],
-        line.delta[3]*offset[1]-line.delta[1]*offset[3],
-        line.delta[1]*offset[2]-line.delta[2]*offset[1],
-    )
-    return all(iszero,cross) && 0<=parameter<=1
+    nearest=clamp(parameter,0,1)
+    distance=ntuple(axis->Float64(offset[axis]-nearest*line.delta[axis]),3)
+    return hypot(distance...)<=tolerance
 end
 
 @inline function _model_cross3(first,second)
@@ -303,11 +302,14 @@ function _model_plane_boundary_polygons(m::GeoModel,tag::Int,plane,
         for loop in m.surfaces[tag]]
 end
 
+# Within `tolerance` of the Plane, as for a Line: only axis-parallel Planes
+# contain the exact values of their own points.
 function _model_plane_contains(
-    polygons,plane,coordinate::NTuple{3,Float64})
-    if orient3(plane.anchor,plane.second,plane.third,coordinate)!=0
-        return false
-    end
+    polygons,plane,coordinate::NTuple{3,Float64},tolerance::Float64)
+    normal=plane.normal
+    offset=ntuple(axis->coordinate[axis]-plane.origin[axis],3)
+    distance=(offset[1]*normal[1]+offset[2]*normal[2]+offset[3]*normal[3])/hypot(normal...)
+    abs(distance)<=tolerance || return false
     first_axis,second_axis=plane.projection
     projected=(coordinate[first_axis],coordinate[second_axis])
     _model_loop_position2(projected,first(polygons))==1 || return false
@@ -736,6 +738,59 @@ function _ruled_surface_normal(m::GeoModel,tag::Int,u::Float64,v::Float64,
     d=sqrt(n[1]*n[1]+n[2]*n[2]+n[3]*n[3])
     d==0.0 && return n
     return (n[1]/d,n[2]/d,n[3]/d)
+end
+
+# Principal curvatures of a built-in patch at (u,v), from central differences
+# of its point function `surface`: (defined, |κ₁|≥|κ₂|, their directions).
+# Gmsh 4.15.2 differentiates its 1e-8 one-sided differences once more, which
+# leaves rounding noise (0.06 to 4.7 on a unit sphere's octant); the step here
+# keeps seven digits. The stencil stays inside the patch, whose generatrices
+# need not continue past their ends: the unit square, or its triangle v<=u.
+const _RU_CURVATURE_STEP=1.0e-3
+function _ruled_principal_curvatures(surface::F,u::Float64,v::Float64,
+                                     triangle::Bool) where {F}
+    h=_RU_CURVATURE_STEP
+    u=clamp(u,h,1.0-h);v=clamp(v,h,1.0-h)
+    if triangle && u-v<2h
+        middle=clamp(0.5*(u+v),2h,1.0-2h)
+        u=middle+h;v=middle-h
+    end
+    p00=surface(u,v)
+    pu=surface(u+h,v);mu=surface(u-h,v);pv=surface(u,v+h);mv=surface(u,v-h)
+    pp=surface(u+h,v+h);pm=surface(u+h,v-h);mp=surface(u-h,v+h);mm=surface(u-h,v-h)
+    du=ntuple(i->(pu[i]-mu[i])/(2h),3);dv=ntuple(i->(pv[i]-mv[i])/(2h),3)
+    duu=ntuple(i->((pu[i]-p00[i])-(p00[i]-mu[i]))/(h*h),3)
+    dvv=ntuple(i->((pv[i]-p00[i])-(p00[i]-mv[i]))/(h*h),3)
+    duv=ntuple(i->((pp[i]-pm[i])-(mp[i]-mm[i]))/(4h*h),3)
+    zero3=(0.0,0.0,0.0)
+    normal=_b3cross(du,dv);area=hypot(normal...)
+    E=_b3dot(du,du);G=_b3dot(dv,dv);M=_b3dot(du,dv)
+    # No tangent plane: the collapsed side of a cone or a degenerate patch.
+    area>1e-9*(E+G) || return false,0.0,0.0,zero3,zero3
+    L=_b3dot(normal,duu)/area;N=_b3dot(normal,dvv)/area;K=_b3dot(normal,duv)/area
+    determinant=area*area
+    # The shape operator in an orthonormal tangent basis (du/√E, its normal).
+    a=sqrt(E);b=M/a;c=area/a
+    s11=L/E;s12=(K-b*L/a)/(a*c);s22=(N-2b*K/a+b*b*L/E)/(c*c)
+    mean=0.5*(s11+s22);radius=hypot(0.5*(s11-s22),s12)
+    first=mean>=0.0 ? mean+radius : mean-radius
+    second=mean>=0.0 ? mean-radius : mean+radius
+    e1=ntuple(i->du[i]/a,3)
+    e2=ntuple(i->(dv[i]-b*e1[i])/c,3)
+    # The better conditioned row of S - first I gives the direction.
+    x,y=abs(first-s22)>=abs(first-s11) ? (first-s22,s12) : (s12,first-s11)
+    length2=hypot(x,y)
+    x,y=length2>0.0 ? (x/length2,y/length2) : (1.0,0.0)
+    return isfinite(first) && isfinite(second),abs(first),abs(second),
+        ntuple(i->x*e1[i]+y*e2[i],3),ntuple(i->-y*e1[i]+x*e2[i],3)
+end
+
+# Whether a built-in patch is evaluated over the triangle v<=u: three
+# generatrices blended by `TransfiniteTriB`. A swept triangle covers the
+# square.
+function _ruled_triangle_domain(m::GeoModel,tag::Int,caller::AbstractString)
+    gens=m.loops[first(m.surfaces[tag])]
+    return length(gens)==3 && _ruled_exact_extrusion(m,tag,gens,caller)===nothing
 end
 
 # `invert_singular_matrix3x3` — the SVD pseudo-inverse `V·W⁻¹·Uᵀ` with the
@@ -1613,6 +1668,13 @@ function model_curvature(m::GeoModel,dim,tag,parametric_coordinates)
             end
             return output
         end
+        if _surface_type(m,entity_tag) in (:ruled,:tric)
+            surface=_ruled_surface_evaluator(m,entity_tag,caller)
+            triangle=_ruled_triangle_domain(m,entity_tag,caller)
+            return Float64[_ruled_principal_curvatures(surface,
+                values[index],values[index+1],triangle)[2]
+                for index in 1:2:length(values)]
+        end
     end
     dimension==1 ? _model_line_geometry(m,entity_tag,caller) :
                    _model_plane_frame(m,entity_tag,caller)
@@ -1620,8 +1682,9 @@ function model_curvature(m::GeoModel,dim,tag,parametric_coordinates)
 end
 
 """
-Return the two zero principal curvatures and their native orthonormal directions
-for an explicit Plane.
+Return the principal curvatures of an explicit surface and their directions:
+zero for a Plane, the magnitudes in decreasing order for a built-in curved
+patch, and the signed maximum and minimum for an OpenCASCADE face.
 """
 function model_principal_curvatures(m::GeoModel,tag,parametric_coordinates)
     caller="model_principal_curvatures"
@@ -1645,6 +1708,19 @@ function model_principal_curvatures(m::GeoModel,tag,parametric_coordinates)
             push!(curvatures_min,defined ? cmin : 0.0)
             append!(directions_max,defined ? dirmax : (0.0,0.0,0.0))
             append!(directions_min,defined ? dirmin : (0.0,0.0,0.0))
+        end
+        return curvatures_max,curvatures_min,directions_max,directions_min
+    end
+    if !haskey(m.discrete,(2,entity_tag)) && _surface_type(m,entity_tag) in (:ruled,:tric)
+        surface=_ruled_surface_evaluator(m,entity_tag,caller)
+        triangle=_ruled_triangle_domain(m,entity_tag,caller)
+        curvatures_max=Float64[];curvatures_min=Float64[]
+        directions_max=Float64[];directions_min=Float64[]
+        for index in 1:2:length(values)
+            _,cmax,cmin,dirmax,dirmin=_ruled_principal_curvatures(surface,
+                values[index],values[index+1],triangle)
+            push!(curvatures_max,cmax);push!(curvatures_min,cmin)
+            append!(directions_max,dirmax);append!(directions_min,dirmin)
         end
         return curvatures_max,curvatures_min,directions_max,directions_min
     end
@@ -1998,8 +2074,9 @@ function model_parametrization_bounds(m::GeoModel,dim,tag)
     surface_geometry=get(m.surface_geometry,entity_tag,nothing)
     if surface_geometry!==nothing && hasproperty(surface_geometry,:occ)
         # OCC faces report their analytic parameter intervals — azimuth and
-        # profile (axis/slant length, latitude, or tube angle).
-        return _occ_surface_bounds(surface_geometry)
+        # profile (axis/slant length, latitude, or tube angle) — or the part
+        # of them the face covers.
+        return _occ_surface_bounds(_occ_trimmed_record(m,surface_geometry))
     end
     # `gmshFace` sets `[0,1]²` bounds on every non-plane patch.
     _surface_type(m,entity_tag) in (:ruled,:tric) &&
@@ -2012,7 +2089,9 @@ end
 """
 Count concatenated physical or parametric points inside an explicit native entity.
 Line endpoints count as inside. Physical Plane coordinates use the trimmed interior,
-excluding boundary loops; Plane parameters use the rectangular parameter bounds.
+excluding boundary loops; parameters of built-in surfaces use the rectangular
+parameter bounds. A physical point is on a built-in Line or Plane when it is within
+1e-8 times the model size of it.
 """
 function model_is_inside(m::GeoModel,dim,tag,coordinates,parametric=false)
     caller="model_is_inside"
@@ -2087,8 +2166,9 @@ function model_is_inside(m::GeoModel,dim,tag,coordinates,parametric=false)
             end
         end
         line=_model_line_geometry(m,entity_tag,caller)
+        tolerance=1e-8*_model_lc(m)
         return count(index->_model_line_contains(
-            line,(values[index],values[index+1],values[index+2])),
+            line,(values[index],values[index+1],values[index+2]),tolerance),
             1:3:length(values))
     end
     surface_geometry=get(m.surface_geometry,entity_tag,nothing)
@@ -2107,6 +2187,20 @@ function model_is_inside(m::GeoModel,dim,tag,coordinates,parametric=false)
             (values[index],values[index+1],values[index+2])),
             1:3:length(values))
     end
+    if parametric && _surface_type(m,entity_tag) in (:ruled,:tric)
+        # `gmshFace::parBounds` of a non-plane patch is the unit square.
+        return count(index->0<=values[index]<=1 && 0<=values[index+1]<=1,
+                     1:2:length(values))
+    end
+    if _surface_type(m,entity_tag) in (:ruled,:tric)
+        # A physical point: within the same distance of its projection.
+        tolerance=1e-8*_model_lc(m)
+        return count(1:3:length(values)) do index
+            point=(values[index],values[index+1],values[index+2])
+            closest,uv,_=_model_closest_ruled_native(m,entity_tag,point,caller)
+            hypot((closest.-point)...)<=tolerance && all(t->-1e-6<=t<=1+1e-6,uv)
+        end
+    end
     plane=_model_plane_frame(m,entity_tag,caller)
     if parametric
         lower,upper=_model_plane_parameter_bounds(plane,caller)
@@ -2115,9 +2209,10 @@ function model_is_inside(m::GeoModel,dim,tag,coordinates,parametric=false)
             lower[2]<=values[index+1]<=upper[2],1:2:length(values))
     end
     polygons=_model_plane_boundary_polygons(m,entity_tag,plane,caller)
+    tolerance=1e-8*_model_lc(m)
     return count(index->_model_plane_contains(
         polygons,plane,
-        (values[index],values[index+1],values[index+2])),
+        (values[index],values[index+1],values[index+2]),tolerance),
         1:3:length(values))
 end
 
@@ -2176,6 +2271,7 @@ function model_closest_point(m::GeoModel,dim,tag,coordinates)
         get(m.surface_geometry,entity_tag,nothing) : nothing
     occ_surface=surface_geometry!==nothing &&
         hasproperty(surface_geometry,:occ)
+    occ_surface && (surface_geometry=_occ_trimmed_record(m,surface_geometry))
     ruled_surface=dimension==2 && !occ_surface &&
         _model_high_order_ruled_surface(m,entity_tag,caller)
     plane=dimension==2 && !occ_surface && !ruled_surface ?
