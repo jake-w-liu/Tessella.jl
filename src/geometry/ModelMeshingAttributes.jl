@@ -2101,9 +2101,9 @@ function _classify_republish_mesh!(m::GeoModel)
         for (index,(_,t)) in enumerate(record.boundary)
             push!(boundaries,key[1]==1 && index==2 ? -Int32(abs(t)) : Int32(abs(t)))
         end
+        groups=unique!(Int32[abs(g) for g in get(m.entity_physicals,key,Int[]) if g!=0])
         data.entities[key]=Elements._native_mixed_entity(key[1],key[2],bounds;
-            physical_tags=Int32.(get(m.entity_physicals,key,Int[])),
-            boundaries=boundaries)
+            physical_tags=groups,boundaries=boundaries)
     end
     return nothing
 end

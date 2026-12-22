@@ -505,6 +505,30 @@ _geo_mesh_ignore_periodicity(context)=
 const _IMPORT_MSH2_PARTITIONS=
     Base.ScopedValues.ScopedValue{Union{Nothing,Vector{Tuple{UInt64,Int32}}}}(nothing)
 
+# Adds the groups of an imported entity to it. A group with a minus holds the
+# entity reversed, as in `Physical Curve(1)={-2}`. `added` collects the new
+# members of each group for `_geo_import_group_members!`.
+function _geo_import_entity_groups!(m,added,key,groups)
+    isempty(groups) && return nothing
+    dim,tag=key
+    own=get!(() -> Int[],m.entity_physicals,key)
+    for group in groups
+        member=tag>0 ? Int(group) : -Int(group)
+        member in own || push!(own,member)
+        push!(get!(() -> Int[],added,(dim,abs(member))),tag)
+    end
+    return nothing
+end
+
+function _geo_import_group_members!(m,added)
+    for (key,tags) in added
+        members=get!(() -> Int[],m.physical,key)
+        new=setdiff(tags,members)
+        isempty(new) || sort!(append!(members,new))
+    end
+    return nothing
+end
+
 # Switch for tests: false forces the general `_geo_merge_discrete!`.
 const _IMPORT_FAST_MERGE=Ref(true)
 
@@ -514,7 +538,8 @@ const _IMPORT_FAST_MERGE=Ref(true)
 # a Dict entry and a tuple per cell and per node reference. Returns false (and
 # changes nothing) when a precondition fails; the caller then runs the general
 # function.
-function _geo_merge_discrete_import!(m::GeoModel,mixed::MixedMesh,caller::AbstractString)
+function _geo_merge_discrete_import!(m::GeoModel,mixed::MixedMesh,caller::AbstractString;
+                                     signed_groups=Dict{Tuple{Int,Int},Vector{Int32}}())
     _IMPORT_FAST_MERGE[] || return false
     data=mixed.entity_data
     data===nothing && return false
@@ -601,21 +626,13 @@ function _geo_merge_discrete_import!(m::GeoModel,mixed::MixedMesh,caller::Abstra
         isempty(positions) && continue
         _geo_append_discrete_import_nodes!(records[id],mixed,positions,data)
     end
-    for (id,key) in enumerate(order)
-        dim,tag=key
+    added=Dict{Tuple{Int,Int},Vector{Int}}()
+    for key in order
         entity=get(entity_records,key,nothing)
-        physicals=Int32[]
-        entity===nothing || append!(physicals,entity.physical_tags)
-        for ptag in physicals
-            ep=get!(() -> Int[],m.entity_physicals,key)
-            member=tag>0 ? Int(ptag) : -Int(ptag)
-            member in ep || push!(ep,member)
-            members=get!(() -> Int[],m.physical,(dim,Int(ptag)))
-            if !(tag in members)
-                push!(members,tag);sort!(members)
-            end
-        end
+        entity===nothing || _geo_import_entity_groups!(m,added,key,
+            get(signed_groups,key,entity.physical_tags))
     end
+    _geo_import_group_members!(m,added)
     for (id,key) in enumerate(order)
         entity=get(entity_records,key,nothing)
         entity===nothing && continue
@@ -784,7 +801,9 @@ function _geo_publish_import_mesh!(m,context,mixed,identities,caller)
             prior=Dict(key=>length(get(m.entity_physicals,key,())) for key in keys(groups.positions))
         end
     end
-    _geo_merge_discrete_import!(m,incoming,caller) || _geo_merge_discrete!(m,incoming,caller)
+    signed_groups=get(identities,:signed_groups,Dict{Tuple{Int,Int},Vector{Int32}}())
+    _geo_merge_discrete_import!(m,incoming,caller;signed_groups) ||
+        _geo_merge_discrete!(m,incoming,caller;signed_groups)
     groups===nothing || _geo_import_zero_groups!(m,groups,prior)
     # Later imports can raise the model dimension; previous Ghost entities
     # retain the kind and partition chosen at their own read-time event.

@@ -781,7 +781,10 @@ end
 
 """
 One MSH v4 geometric entity, including all physical memberships, signed boundary
-tags, and any embedded curves owned by a surface. `embedded_curves` records the
+tags, and any embedded curves owned by a surface. `physical_tags` can be given
+with a minus for a group that holds the entity reversed, as in the file. They
+are read back as numbers of groups; `signed_physical_tags` has them with their
+signs. `embedded_curves` records the
 Gmsh 4.15.2 codimension-one surface embedding extension; it is valid only for
 dimension-two entities. `partitions` and `parent` carry `\$PartitionedEntities`
 memberships and the parent link — both are empty/`(-1,-1)` for an ordinary
@@ -791,7 +794,7 @@ struct MixedEntity
     dim::Int
     tag::Int32
     bbox::NTuple{6,Float64}
-    physical_tags::Vector{Int32}
+    signed_physical_tags::Vector{Int32}
     boundaries::Vector{Int32}
     embedded_curves::Vector{Int32}
     partitions::Vector{Int32}
@@ -825,7 +828,7 @@ struct MixedEntity
                 "MixedEntity: point bounds must be degenerate"))
         end
         physical=_mixed_int32_vector(physical_tags,"MixedEntity: physical tag";
-                                     positive=true)
+                                     nonzero=true,absolute_fits=true)
         boundary=_mixed_int32_vector(boundaries,"MixedEntity: boundary tag";
                                      nonzero=native===nothing || d!=1,absolute_fits=true)
         embedded=_mixed_int32_vector(
@@ -874,6 +877,13 @@ struct MixedEntity
         new(dim,tag,bbox,physical_tags,boundaries,embedded_curves,partitions,parent)
 end
 
+function Base.getproperty(entity::MixedEntity,name::Symbol)
+    name===:physical_tags || return getfield(entity,name)
+    tags=getfield(entity,:signed_physical_tags)
+    return any(<(0),tags) ? abs.(tags) : tags
+end
+Base.propertynames(::MixedEntity)=(fieldnames(MixedEntity)...,:physical_tags)
+
 function MixedEntity(dim::Integer,tag::Integer,bounds;
                      physical_tags=Int32[],boundaries=Int32[],
                      embedded_curves=Int32[],partitions=Int32[],parent=(-1,-1))
@@ -890,7 +900,7 @@ end
 
 function _copy_mixed_entity(entity::MixedEntity)
     return MixedEntity(entity.tag==0 || any(iszero,entity.boundaries) ? _NATIVE_MIXED_ENTITY : nothing,
-        entity.dim,entity.tag,entity.bbox;physical_tags=entity.physical_tags,
+        entity.dim,entity.tag,entity.bbox;physical_tags=entity.signed_physical_tags,
         boundaries=entity.boundaries,embedded_curves=entity.embedded_curves,
         partitions=entity.partitions,parent=entity.parent)
 end
@@ -1526,7 +1536,7 @@ end
 
 # A detached copy of a record that exists, and so passed its constructor.
 _detached_mixed_entity(entity::MixedEntity)=MixedEntity(_TRUSTED_MIXED_STORAGE,
-    entity.dim,entity.tag,entity.bbox,copy(entity.physical_tags),copy(entity.boundaries),
+    entity.dim,entity.tag,entity.bbox,copy(entity.signed_physical_tags),copy(entity.boundaries),
     copy(entity.embedded_curves),copy(entity.partitions),entity.parent)
 
 # A column of node parameters that shares nothing with `values`. Parameters
@@ -3559,12 +3569,26 @@ function _msh4_zero_groups!(acc)
     return acc.zero_groups
 end
 
+# A session keeps the orientation of the members of a group on its model.
+# Returns the signed groups of the entities that have a reversed one, and
+# leaves plain numbers on the entities of the mesh.
+function _msh4_take_group_signs!(acc)
+    signed=Dict{Tuple{Int,Int},Vector{Int32}}()
+    for entities in (acc.entities,acc.partitioned_entities),(key,entity) in entities
+        groups=entity.signed_physical_tags
+        any(<(0),groups) || continue
+        signed[key]=copy(groups)
+        groups.=abs.(groups)
+    end
+    return signed
+end
+
 @inline function _msh4_binary_physicals!(acc,key,tags)
     has_zero=false
     for (i,value) in pairs(tags)
-        value>0 && continue
+        value!=0 && value!=typemin(Int32) && continue
         value==0 && acc.session_groups || throw(ArgumentError(
-            "read_mixed_msh: entity physical tag must be positive and fit Int32"))
+            "read_mixed_msh: entity physical tag must be nonzero and fit Int32"))
         get!(_msh4_zero_groups!(acc).positions,key,i)
         has_zero=true
     end
@@ -4815,8 +4839,8 @@ function _read_mixed_entities_v4!(acc,io,limits)
                     get!(_msh4_zero_groups!(acc).positions,key,i)
                     continue
                 end
-                1<=value<=typemax(Int32) || throw(ArgumentError(
-                    "read_mixed_msh: entity physical tag must be positive and fit Int32"))
+                1<=abs(value)<=typemax(Int32) || throw(ArgumentError(
+                    "read_mixed_msh: entity physical tag must be nonzero and fit Int32"))
                 push!(physical_tags,Int32(value))
             end
             boundaries=Int32[]
@@ -4839,7 +4863,7 @@ function _read_mixed_entities_v4!(acc,io,limits)
                                physical_tags=physical_tags,boundaries=boundaries,
                                embedded_curves=embedded_curves)
             acc.entities[key]=record
-            acc.entity_physical[key]=isempty(physical_tags) ? Int32(0) : first(physical_tags)
+            acc.entity_physical[key]=isempty(physical_tags) ? Int32(0) : abs(first(physical_tags))
         end
     end
     _expect_msh_token_end!(reader,"\$EndEntities")
@@ -4913,7 +4937,7 @@ function _read_mixed_entities_v4_binary!(acc,io,limits,swap::Bool,wide::Bool)
                                embedded_curves=embedded_curves)
             acc.entities[key]=record
             acc.entity_physical[key]=isempty(physical_tags) ? Int32(0) :
-                                     first(physical_tags)
+                                     abs(first(physical_tags))
         end
     end
     _consume_binary_newline(io,"Entities section")
@@ -5051,9 +5075,9 @@ function _read_partitioned_entity_ascii!(acc,reader,dim::Int,num_partitions::Int
             get!(_msh4_zero_groups!(acc).positions,key,i)
             continue
         end
-        1<=value<=typemax(Int32) || throw(ArgumentError(
+        1<=abs(value)<=typemax(Int32) || throw(ArgumentError(
             "read_mixed_msh: partitioned entity physical tags must be " *
-            "positive and fit Int32"))
+            "nonzero and fit Int32"))
         push!(physical_tags,Int32(value))
     end
     boundaries=Int32[]
@@ -5079,7 +5103,7 @@ function _read_partitioned_entity_ascii!(acc,reader,dim::Int,num_partitions::Int
         embedded_curves=embedded_curves,partitions=partitions,
         parent=(parent_dim,parent_tag))
     acc.entity_physical[key]=isempty(physical_tags) ? Int32(0) :
-                             first(physical_tags)
+                             abs(first(physical_tags))
     return nothing
 end
 
@@ -5201,7 +5225,7 @@ function _read_partitioned_entity_binary!(acc,io,dim::Int,num_partitions::Int,
         embedded_curves=embedded_curves,partitions=partitions,
         parent=(parent_dim,parent_tag))
     acc.entity_physical[key]=isempty(physical_tags) ? Int32(0) :
-                             first(physical_tags)
+                             abs(first(physical_tags))
     return nothing
 end
 
@@ -7040,7 +7064,7 @@ function _finish_mixed_read(acc,is_v4::Bool,source_identities=nothing;
         end
         source_identities[]=(node_tags=node_tags,element_partitions=element_partitions,
             element_tags=deepcopy(external_element_tags),is_v4=is_v4,
-            zero_groups=acc.zero_groups,
+            zero_groups=acc.zero_groups,signed_groups=_msh4_take_group_signs!(acc),
             element_lookup_primed=element_lookup_primed,node_lookup_primed=node_lookup_primed,
             cell_events=copy(acc.source_cell_events),factory_events=acc.factory===nothing ? nothing :
             (initial_node_max=acc.factory.initial.node_max,
@@ -7694,7 +7718,7 @@ function write_mixed_msh(path::AbstractString,m::MixedMesh;version=4.1,
                             size_t_bytes,preserve_numbering)
 end
 
-function _write_mixed_msh(path::AbstractString,m::MixedMesh,zero_groups;
+function _write_mixed_msh(path::AbstractString,m::MixedMesh,group_lists;
                           version=4.1,binary=false,gmsh_compatible=true,
                           size_t_bytes=8,preserve_numbering=false,split=nothing)
     version isa Real || throw(ArgumentError(
@@ -7786,10 +7810,10 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,zero_groups;
     end
     _assert_mixed_msh_format(m,value,binary)
     names=_copy_physical_names(m.physical_names,"write_mixed_msh")
-    if zero_groups!==nothing
+    if group_lists!==nothing
         value==4.1 && m.entity_data!==nothing || throw(ArgumentError(
-            "write_mixed_msh: literal group zero requires MSH 4.1 entity metadata"))
-        for (key,name) in zero_groups.names
+            "write_mixed_msh: the groups of a model require MSH 4.1 entity metadata"))
+        for (key,name) in group_lists.names
             isvalid(name) && !any(c->c in ('\0','\"','\n','\r'),name) || throw(ArgumentError(
                 "write_mixed_msh: invalid physical name for $key"))
             names[key]=name
@@ -7808,8 +7832,8 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,zero_groups;
                      _write_mixed_v2(io,m,names,gmsh_compatible,preserved,v2;split)
         else
             binary ? _write_mixed_v4_binary(io,m,names,gmsh_compatible,
-                                            preserved,wide,zero_groups) :
-                     _write_mixed_v4(io,m,names,gmsh_compatible,preserved,zero_groups)
+                                            preserved,wide,group_lists) :
+                     _write_mixed_v4(io,m,names,gmsh_compatible,preserved,group_lists)
         end
         if !isempty(m.periodic_links)
             value==4.1 ? _write_mixed_periodic_v4(io,m,binary,wide) :
@@ -8642,13 +8666,15 @@ function _mixed_entity_encoded_boundaries(entity::MixedEntity,max_curve_tag::Int
     return encoded
 end
 
-@inline function _msh4_write_physicals(entity,zero_groups)
-    zero_groups===nothing && return entity.physical_tags
-    return get(zero_groups.memberships,(entity.dim,Int(entity.tag)),entity.physical_tags)
+# The groups of an entity as a file lists them: those that the model holds in
+# another order, with a sign or with group zero (`group_lists`), or its own.
+@inline function _msh4_write_physicals(entity,group_lists)
+    group_lists===nothing && return entity.signed_physical_tags
+    return get(group_lists.memberships,(entity.dim,Int(entity.tag)),entity.signed_physical_tags)
 end
 
-function _write_mixed_entity(io,entity::MixedEntity,max_curve_tag::Int,zero_groups=nothing)
-    tags=_msh4_write_physicals(entity,zero_groups)
+function _write_mixed_entity(io,entity::MixedEntity,max_curve_tag::Int,group_lists=nothing)
+    tags=_msh4_write_physicals(entity,group_lists)
     nphysical=length(tags)
     if entity.dim==0
         @printf(io,"%d %.17g %.17g %.17g %d",entity.tag,
@@ -8687,13 +8713,13 @@ function _write_mixed_entity_binary(io,entity::_MixedWriteEntity,wide::Bool)
 end
 
 function _write_mixed_entity_binary(io,entity::MixedEntity,max_curve_tag::Int,
-                                    wide::Bool,zero_groups=nothing)
+                                    wide::Bool,group_lists=nothing)
     write(io,Int32(entity.tag))
     ncoordinates=entity.dim==0 ? 3 : 6
     @inbounds for i in 1:ncoordinates
         write(io,entity.bbox[i])
     end
-    tags=_msh4_write_physicals(entity,zero_groups)
+    tags=_msh4_write_physicals(entity,group_lists)
     _write_size_t(io,length(tags),wide,
                   "entity physical-tag count")
     for physical in tags
@@ -8710,7 +8736,7 @@ function _write_mixed_entity_binary(io,entity::MixedEntity,max_curve_tag::Int,
 end
 
 function _write_mixed_partitioned_entity(io,entity::MixedEntity,
-                                         max_curve_tag::Int,zero_groups=nothing)
+                                         max_curve_tag::Int,group_lists=nothing)
     print(io,entity.tag," ",entity.parent[1]," ",entity.parent[2]," ",
           length(entity.partitions))
     for partition in entity.partitions
@@ -8720,7 +8746,7 @@ function _write_mixed_partitioned_entity(io,entity::MixedEntity,
     @inbounds for i in 1:ncoordinates
         @printf(io," %.17g",entity.bbox[i])
     end
-    tags=_msh4_write_physicals(entity,zero_groups)
+    tags=_msh4_write_physicals(entity,group_lists)
     print(io," ",length(tags))
     for physical in tags
         print(io," ",physical)
@@ -8738,7 +8764,7 @@ function _write_mixed_partitioned_entity(io,entity::MixedEntity,
 end
 
 function _write_mixed_partitioned_entity_binary(io,entity::MixedEntity,
-                                                max_curve_tag::Int,wide::Bool,zero_groups=nothing)
+                                                max_curve_tag::Int,wide::Bool,group_lists=nothing)
     write(io,entity.tag)
     write(io,Int32(entity.parent[1])); write(io,entity.parent[2])
     _write_size_t(io,length(entity.partitions),wide,
@@ -8750,7 +8776,7 @@ function _write_mixed_partitioned_entity_binary(io,entity::MixedEntity,
     @inbounds for i in 1:ncoordinates
         write(io,entity.bbox[i])
     end
-    tags=_msh4_write_physicals(entity,zero_groups)
+    tags=_msh4_write_physicals(entity,group_lists)
     _write_size_t(io,length(tags),wide,
                   "partitioned-entity physical-tag count")
     for physical in tags
@@ -8769,7 +8795,7 @@ function _write_mixed_partitioned_entity_binary(io,entity::MixedEntity,
 end
 
 function _write_mixed_partitioned_entities(io,pdata::MixedPartitionData,
-                                           binary::Bool,wide::Bool,zero_groups=nothing)
+                                           binary::Bool,wide::Bool,group_lists=nothing)
     entities=sort!(collect(values(pdata.entities));by=e->(e.dim,e.tag))
     counts=zeros(Int,4)
     for entity in entities
@@ -8788,7 +8814,7 @@ function _write_mixed_partitioned_entities(io,pdata::MixedPartitionData,
             _write_size_t(io,count,wide,"partitioned-entity count")
         end
         for entity in entities
-            _write_mixed_partitioned_entity_binary(io,entity,max_curve_tag,wide,zero_groups)
+            _write_mixed_partitioned_entity_binary(io,entity,max_curve_tag,wide,group_lists)
         end
         write(io,UInt8('\n'))
     else
@@ -8799,7 +8825,7 @@ function _write_mixed_partitioned_entities(io,pdata::MixedPartitionData,
         end
         println(io,join(counts," "))
         for entity in entities
-            _write_mixed_partitioned_entity(io,entity,max_curve_tag,zero_groups)
+            _write_mixed_partitioned_entity(io,entity,max_curve_tag,group_lists)
         end
     end
     println(io,"\$EndPartitionedEntities")
@@ -8939,7 +8965,7 @@ end
 
 function _write_mixed_v4_binary_metadata(
     io,m::MixedMesh,names,data::MixedEntityData,gmsh_compatible::Bool,preserved,
-    wide::Bool,zero_groups=nothing)
+    wide::Bool,group_lists=nothing)
     _write_mixed_binary_format(io,"4.1",wide ? 8 : 4)
     _emit_preserved!(io,preserved,0)
     _write_mixed_physical_names(io,names,gmsh_compatible)
@@ -8956,11 +8982,11 @@ function _write_mixed_v4_binary_metadata(
         _write_size_t(io,count,wide,"entity count")
     end
     for entity in entities
-        _write_mixed_entity_binary(io,entity,max_curve_tag,wide,zero_groups)
+        _write_mixed_entity_binary(io,entity,max_curve_tag,wide,group_lists)
     end
     write(io,UInt8('\n')); println(io,"\$EndEntities")
     m.partition_data===nothing || _write_mixed_partitioned_entities(
-        io,m.partition_data,true,wide,zero_groups)
+        io,m.partition_data,true,wide,group_lists)
     _emit_preserved!(io,preserved,2)
 
     nn=size(m.coords,2); node_runs=_mixed_metadata_node_runs(data)
@@ -9033,9 +9059,9 @@ function _write_mixed_v4_binary_metadata(
 end
 
 function _write_mixed_v4_binary(
-    io,m::MixedMesh,names,gmsh_compatible::Bool,preserved,wide::Bool,zero_groups=nothing)
+    io,m::MixedMesh,names,gmsh_compatible::Bool,preserved,wide::Bool,group_lists=nothing)
     m.entity_data===nothing || return _write_mixed_v4_binary_metadata(
-        io,m,names,m.entity_data,gmsh_compatible,preserved,wide,zero_groups)
+        io,m,names,m.entity_data,gmsh_compatible,preserved,wide,group_lists)
     _write_mixed_binary_format(io,"4.1",wide ? 8 : 4)
     _emit_preserved!(io,preserved,0)
     _write_mixed_physical_names(io,names,gmsh_compatible)
@@ -9118,7 +9144,7 @@ end
 
 function _write_mixed_v4_metadata(
     io,m::MixedMesh,names,data::MixedEntityData,gmsh_compatible::Bool,preserved,
-    zero_groups=nothing)
+    group_lists=nothing)
     println(io,"\$MeshFormat"); println(io,"4.1 0 8"); println(io,"\$EndMeshFormat")
     _emit_preserved!(io,preserved,0)
     _write_mixed_physical_names(io,names,gmsh_compatible)
@@ -9133,11 +9159,11 @@ function _write_mixed_v4_metadata(
     println(io,"\$Entities")
     println(io,counts[1]," ",counts[2]," ",counts[3]," ",counts[4])
     for entity in entities
-        _write_mixed_entity(io,entity,max_curve_tag,zero_groups)
+        _write_mixed_entity(io,entity,max_curve_tag,group_lists)
     end
     println(io,"\$EndEntities")
     m.partition_data===nothing || _write_mixed_partitioned_entities(
-        io,m.partition_data,false,true,zero_groups)
+        io,m.partition_data,false,true,group_lists)
     _emit_preserved!(io,preserved,2)
 
     nn=size(m.coords,2); node_runs=_mixed_metadata_node_runs(data)
@@ -9202,9 +9228,9 @@ function _write_mixed_v4_metadata(
 end
 
 function _write_mixed_v4(io,m::MixedMesh,names,gmsh_compatible::Bool,preserved,
-                         zero_groups=nothing)
+                         group_lists=nothing)
     m.entity_data===nothing || return _write_mixed_v4_metadata(
-        io,m,names,m.entity_data,gmsh_compatible,preserved,zero_groups)
+        io,m,names,m.entity_data,gmsh_compatible,preserved,group_lists)
     println(io,"\$MeshFormat"); println(io,"4.1 0 8"); println(io,"\$EndMeshFormat")
     _emit_preserved!(io,preserved,0)
     _write_mixed_physical_names(io,names,gmsh_compatible)

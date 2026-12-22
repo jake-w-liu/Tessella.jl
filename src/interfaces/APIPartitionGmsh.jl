@@ -732,12 +732,7 @@ function _partition_gmsh_publish(model,cached,class,count,g::_GPModel,node_owner
     for dim in 0:3,e in _gp_sorted(g,dim)
         e.partition || continue
         Model.add_discrete_entity!(staged,dim,e.tag)
-        groups=e.parent[1]==dim ? Model._model_projection_physical_tags(staged,dim,e.parent[2]) : Int32[]
-        staged.entity_physicals[(dim,e.tag)]=copy(groups)
-        for group in groups
-            members=staged.physical[(dim,Int(group))]
-            e.tag in members || push!(members,e.tag)
-        end
+        groups=e.parent[1]==dim ? _partition_join_groups!(staged,dim,e.tag,e.parent[2]) : Int32[]
         boundary=dim==1 ? Int32[t for t in (e.v0,-e.v1) if t!=0] :
             Int32[e.dirs[i]<0 ? -e.bnd[i] : e.bnd[i] for i in eachindex(e.bnd)
                   if (dim==0 ? false : get(g.ents[dim],e.bnd[i],nothing)!==nothing && g.ents[dim][e.bnd[i]].alive)]

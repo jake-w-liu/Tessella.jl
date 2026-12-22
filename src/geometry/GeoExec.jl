@@ -14562,8 +14562,8 @@ function _geo_append_discrete_import_nodes!(record,mixed,positions,data)
     return nothing
 end
 
-function _geo_merge_discrete!(m::GeoModel,mixed::MixedMesh,
-                              caller::AbstractString)
+function _geo_merge_discrete!(m::GeoModel,mixed::MixedMesh,caller::AbstractString;
+                              signed_groups=Dict{Tuple{Int,Int},Vector{Int32}}())
     blocks=mixed.blocks
     data=mixed.entity_data
     elementary=mixed.elementary_entities
@@ -14684,8 +14684,8 @@ function _geo_merge_discrete!(m::GeoModel,mixed::MixedMesh,
     end
     # Physical memberships live on the entity (upstream `GEntity::physicals`):
     # MSH4 declares them per entity, MSH2 derives them from the cell tags.
+    added=Dict{Tuple{Int,Int},Vector{Int}}()
     for key in order
-        dim,tag=key
         # `GEntity::physicals` keeps declaration order — MSH4's per-entity
         # `physicalTags` list order or MSH2's first-seen cell-tag order —
         # so collect into a deduplicating vector, not a Set whose hash
@@ -14694,7 +14694,7 @@ function _geo_merge_discrete!(m::GeoModel,mixed::MixedMesh,
         seen_physicals=Set{Int32}()
         if data!==nothing
             entity=get(entity_records,key,nothing)
-            entity===nothing || append!(physicals,entity.physical_tags)
+            entity===nothing || append!(physicals,get(signed_groups,key,entity.physical_tags))
         else
             for (bi,j) in cells[key]
                 cell_tag=blocks[bi].tags[j]
@@ -14702,19 +14702,12 @@ function _geo_merge_discrete!(m::GeoModel,mixed::MixedMesh,
                     (push!(physicals,cell_tag);push!(seen_physicals,cell_tag))
             end
         end
-        for ptag in physicals
-            ep=get!(() -> Int[],m.entity_physicals,key)
-            member=tag>0 ? Int(ptag) : -Int(ptag)
-            member in ep || push!(ep,member)
-            members=get!(() -> Int[],m.physical,(dim,Int(ptag)))
-            if !(tag in members)
-                push!(members,tag);sort!(members)
-            end
-            # The groups of a mesh file live on the entities only: Gmsh does
-            # not raise the counter of its geometry kernel for them, so the
-            # next automatic tag follows the largest tag of that dimension.
-        end
+        # The groups of a mesh file live on the entities only: Gmsh does
+        # not raise the counter of its geometry kernel for them, so the
+        # next automatic tag follows the largest tag of that dimension.
+        _geo_import_entity_groups!(m,added,key,physicals)
     end
+    _geo_import_group_members!(m,added)
     # Declared boundary lists attach to the new records only.
     data===nothing || for key in order
         record=records[key]

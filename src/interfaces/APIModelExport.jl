@@ -261,23 +261,34 @@ end
 const _MSH_EXTENSION_VERSIONS=Dict{String,Union{Nothing,Float64}}(
     ".msh"=>nothing,".msh2"=>2.2,".msh22"=>2.2,".msh4"=>4.1,".msh41"=>4.1)
 
-# MixedMesh carries positive memberships only. Restore the full declaration
-# order for entities in group zero just at the MSH 4.1 serialization boundary.
-function _model_export_zero_groups(model)
-    any(d->haskey(model.physical,(d,0)) || haskey(model.physical_names,(d,0)),0:3) ||
-        return nothing
+# Whether a group of the model holds an entity reversed.
+_model_has_reversed_member(model)=
+    any(groups->any(<(0),groups),values(model.entity_physicals))
+
+# The meshes of a session carry positive groups in increasing order. Where the
+# model holds an entity reversed, MSH 4.1 files list the groups as the model
+# has them: in the order of their declaration and with a minus for a reversed
+# entity. Group zero is listed in any case.
+function _model_export_group_lists(model)
     memberships=Dict{Tuple{Int,Int},Vector{Int32}}()
     names=Dict{Tuple{Int,Int},String}()
+    if _model_has_reversed_member(model)
+        for (entity,groups) in model.entity_physicals
+            isempty(groups) || (first(groups)>0 && issorted(groups)) ||
+                (memberships[entity]=groups)
+        end
+    end
     for dim in 0:3
         key=(dim,0)
         haskey(model.physical_names,key) && (names[key]=model.physical_names[key])
         for tag in get(model.physical,key,())
             entity=(dim,tag)
-            tags=Int32[abs(g) for g in get(model.entity_physicals,entity,())]
+            tags=Int32.(get(model.entity_physicals,entity,Int[]))
             0 in tags || push!(tags,0)
             memberships[entity]=tags
         end
     end
+    isempty(memberships) && isempty(names) && return nothing
     return (;memberships,names)
 end
 
@@ -433,7 +444,7 @@ function _model_export_file(filename,state::_ModelExportState,caller;
                 preserve_numbering)
         else
             Elements._write_mixed_msh(filename,target,version==4.1 ?
-                _model_export_zero_groups(model) : nothing;version,binary,preserve_numbering)
+                _model_export_group_lists(model) : nothing;version,binary,preserve_numbering)
         end
         # `Mesh.PartitionTopologyFile` (`-savePartTopology`): upstream
         # writes `<name>_topology.pro` beside the MSH when the model is

@@ -431,7 +431,8 @@ end
 # `setPhysicalNames` assigns the whole map), and dim>=2 entities adopt the
 # mesh's physical memberships while dim<=1 keep their own.
 function _geo_match_model_physicals!(m::GeoModel,incoming::MixedMesh,
-                                     pairs::Dict{Tuple{Int,Int32},Int},zero_groups=nothing)
+                                     pairs::Dict{Tuple{Int,Int32},Int},zero_groups=nothing,
+                                     signed_groups=Dict{Tuple{Int,Int},Vector{Int32}}())
     empty!(m.physical_names)
     # Matching reads the mesh into a separate model with no existing groups.
     if zero_groups!==nothing
@@ -443,20 +444,19 @@ function _geo_match_model_physicals!(m::GeoModel,incoming::MixedMesh,
         get!(m.physical_names,(Int(key[1]),Int(key[2])),name)
     end
     data=incoming.entity_data
+    matched=Set((dim,gtag) for ((dim,_),gtag) in pairs if dim>=2)
+    for ((dim,_),members) in m.physical
+        filter!(tag->!((dim,tag) in matched),members)
+    end
     for ((dim,mtag),gtag) in pairs
         dim>=2 || continue
-        entity=data.entities[(dim,mtag)]
-        phys=Int.(entity.physical_tags)
+        phys=Int.(get(signed_groups,(dim,Int(mtag)),data.entities[(dim,mtag)].physical_tags))
         if zero_groups!==nothing
             index=get(zero_groups.positions,(dim,Int(mtag)),0)
             index==0 || insert!(phys,index,0)
         end
-        for (pd,pt) in collect(keys(m.physical))
-            pd==dim && filter!(t->t!=gtag,m.physical[(pd,pt)])
-        end
-        for pt in phys
-            members=get!(()->Int[],m.physical,(dim,pt))
-            gtag in members || push!(members,gtag)
+        for pt in unique!(abs.(phys))
+            push!(get!(()->Int[],m.physical,(dim,pt)),gtag)
             m.physical_tag_max=max(m.physical_tag_max,pt)
         end
         m.entity_physicals[(dim,gtag)]=phys
@@ -766,7 +766,7 @@ function _geo_match_install!(m::GeoModel,context,incoming::MixedMesh,
         authority=Model._model_mesh_with_emitted_receipt(authority,
             geometry_receipt.parts,geometry_receipt.rows;caller)
     end
-    _geo_merge_discrete!(m,rebound,caller)
+    _geo_merge_discrete!(m,rebound,caller;signed_groups=m.entity_physicals)
     _geo_import_entity_receipts!(m,rebound;ghost_dimension)
     m.meshing.mesh_authority=authority
     context.mesh=carrier
@@ -863,7 +863,8 @@ function _geo_match_mesh_file!(m::GeoModel,context,file,caller)
     end
     pairs=_geo_match_entities(m,incoming,tol,context,caller)
     rebound=_geo_match_rebind(m,incoming,pairs)
-    _geo_match_model_physicals!(m,incoming,pairs,identities.zero_groups)
+    _geo_match_model_physicals!(m,incoming,pairs,identities.zero_groups,
+                                identities.signed_groups)
     _geo_match_install!(m,context,incoming,rebound,pairs,identities,
         ghost_dimension,caller)
     _geo_msg_warn!(context,"Successfully matched mesh to CAD")

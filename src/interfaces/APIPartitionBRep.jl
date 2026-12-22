@@ -747,11 +747,7 @@ function _partition_brep_production_plan(model,cached,class,count,assignment,cal
         cells=dim==2 ? source.faces : source.volumes
         for (parent,part) in sort!(unique((cell.parent,cell.part) for cell in cells))
             tag=Int32(_partition_entity_birth!(staged,dim,caller));children[(dim,parent,part)]=tag
-            groups=Model._model_projection_physical_tags(staged,dim,Int(parent))
-            staged.entity_physicals[(dim,Int(tag))]=copy(groups)
-            for group in groups
-                members=staged.physical[(dim,Int(group))];Int(tag) in members || push!(members,Int(tag))
-            end
+            groups=_partition_join_groups!(staged,dim,tag,parent)
             selected=[cell for cell in cells if cell.parent==parent && cell.part==part]
             rows=unique(vcat([collect(cell.rows) for cell in selected]...))
             part_entities[(dim,Int(tag))]=Elements.MixedEntity(dim,tag,_partition_bounds(cached.coords,rows);
@@ -762,11 +758,7 @@ function _partition_brep_production_plan(model,cached,class,count,assignment,cal
     curve_partitions=Dict{Int32,Vector{Int32}}()
     for parent in source.curve_parents
         tag=Int32(_partition_entity_birth!(staged,1,caller));curve_children[parent]=tag
-        groups=Model._model_projection_physical_tags(staged,1,Int(parent))
-        staged.entity_physicals[(1,Int(tag))]=copy(groups)
-        for group in groups
-            members=staged.physical[(1,Int(group))];Int(tag) in members || push!(members,Int(tag))
-        end
+        groups=_partition_join_groups!(staged,1,tag,parent)
         edges=source.curve_edges[parent]
         parts=sort!(unique(Int32[entry.face.part for edge in edges
             for entry in source.lower_edges[minmax(edge.uids...)]]))
@@ -782,11 +774,7 @@ function _partition_brep_production_plan(model,cached,class,count,assignment,cal
     end
     for parent in source.point_parents
         tag=Int32(_partition_entity_birth!(staged,0,caller));point_children[parent]=tag
-        groups=Model._model_projection_physical_tags(staged,0,Int(parent))
-        staged.entity_physicals[(0,Int(tag))]=copy(groups)
-        for group in groups
-            members=staged.physical[(0,Int(group))];Int(tag) in members || push!(members,Int(tag))
-        end
+        groups=_partition_join_groups!(staged,0,tag,parent)
         cell=source.point_cells[parent]
         parts=sort!(unique(reduce(vcat,[curve_partitions[curve] for curve in point_declaring[parent]])))
         part_entities[(0,Int(tag))]=Elements.MixedEntity(0,tag,_partition_bounds(cached.coords,[cell.rows[1]]);
@@ -1459,11 +1447,7 @@ function _partition_surface_production_plan(model,cached,class,count,assignment,
     interface_tags=Set{Int32}()
     for (parent,part) in sort!(unique((face.parent,face.part) for face in source.faces))
         tag=Int32(_partition_entity_birth!(staged,2,caller));children[(2,parent,part)]=tag
-        groups=Model._model_projection_physical_tags(staged,2,Int(parent))
-        staged.entity_physicals[(2,Int(tag))]=copy(groups)
-        for group in groups
-            members=staged.physical[(2,Int(group))];Int(tag) in members || push!(members,Int(tag))
-        end
+        groups=_partition_join_groups!(staged,2,tag,parent)
         selected=[face for face in source.faces if face.parent==parent && face.part==part]
         rows=unique(vcat([collect(face.rows) for face in selected]...))
         part_entities[(2,Int(tag))]=Elements.MixedEntity(2,tag,_partition_bounds(cached.coords,rows);
@@ -1473,11 +1457,7 @@ function _partition_surface_production_plan(model,cached,class,count,assignment,
     curve_partitions=Dict{Int32,Vector{Int32}}()
     for parent in source.curve_parents
         tag=Int32(_partition_entity_birth!(staged,1,caller));curve_children[parent]=tag
-        groups=Model._model_projection_physical_tags(staged,1,Int(parent))
-        staged.entity_physicals[(1,Int(tag))]=copy(groups)
-        for group in groups
-            members=staged.physical[(1,Int(group))];Int(tag) in members || push!(members,Int(tag))
-        end
+        groups=_partition_join_groups!(staged,1,tag,parent)
         edges=source.curve_edges[parent]
         parts=sort!(unique(Int32[entry.face.part for edge in edges
             for entry in source.lower_edges[minmax(edge.uids[1],edge.uids[2])]]))
@@ -1493,11 +1473,7 @@ function _partition_surface_production_plan(model,cached,class,count,assignment,
     end
     for parent in source.point_parents
         tag=Int32(_partition_entity_birth!(staged,0,caller));point_children[parent]=tag
-        groups=Model._model_projection_physical_tags(staged,0,Int(parent))
-        staged.entity_physicals[(0,Int(tag))]=copy(groups)
-        for group in groups
-            members=staged.physical[(0,Int(group))];Int(tag) in members || push!(members,Int(tag))
-        end
+        groups=_partition_join_groups!(staged,0,tag,parent)
         cell=source.point_cells[parent]
         parts=sort!(unique(reduce(vcat,[curve_partitions[curve] for curve in point_declaring[parent]])))
         part_entities[(0,Int(tag))]=Elements.MixedEntity(0,tag,_partition_bounds(cached.coords,[cell.rows[1]]);
