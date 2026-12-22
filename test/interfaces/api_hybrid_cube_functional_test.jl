@@ -207,4 +207,65 @@ end
         A.finalize()
     end
 end
+
+# Hexahedra or prisms of a layered sweep next to a free Volume, whose pyramids
+# stand on the sweep's quadrangles. These faces have no constructor vector of
+# their own, and every such Volume was refused ("hybrid boundary lacks its
+# owned Surface constructor vector").
+const SWEPT_SQUARE="""
+lc=0.5;
+Point(1)={0,0,0,lc};Point(2)={1,0,0,lc};Point(3)={1,1,0,lc};Point(4)={0,1,0,lc};
+Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};
+Curve Loop(1)={1:4};Plane Surface(1)={1};
+"""
+const LAYERS="a()=Extrude{0,0,0.4}{Surface{1};Layers{2};Recombine;};\n"
+
+# Gmsh 4.15.2's counts: nodes, tetrahedra, hexahedra, prisms, pyramids. The free
+# faces of the OpenCASCADE model differ from Gmsh's in 2-D, and so do its tetrahedra.
+@testset "free Volumes on the quadrangles of a layered sweep: $name" for (name,geo,volumes,gmsh) in (
+        ("copied face",SWEPT_SQUARE*"Recombine Surface{1};"*LAYERS*
+            "Extrude{0,0,1}{Surface{a(0)};}",(1.0,),(71,112,12,0,6)),
+        ("side of prisms",SWEPT_SQUARE*LAYERS*
+            "Extrude{1,0,0}{Surface{a(3)};}",(0.4,),(64,79,0,28,4)),
+        ("two Volumes",SWEPT_SQUARE*"Recombine Surface{1};"*LAYERS*
+            "Extrude{0,0,1}{Surface{a(0)};}\nExtrude{1,0,0}{Surface{a(3)};}",
+            (1.0,0.4),(99,191,12,0,10)),
+        ("OpenCASCADE","SetFactory(\"OpenCASCADE\");Rectangle(1)={0,0,0,1,1};\n"*
+            "Recombine Surface{1};"*LAYERS*"Extrude{0,0,1}{Surface{a(0)};}\nMeshSize{:}=0.5;",
+            (1.0,),(71,113,12,0,6)))
+    path=joinpath(mktempdir(),"layers.geo")
+    write(path,geo)
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        A.open(path)
+        A.mesh.generate(3)
+        ids,coordinates,_=A.mesh.get_nodes()
+        points=Dict(uid=>coordinates[3i-2:3i] for (i,uid) in enumerate(ids))
+        families,labels,_=A.mesh.get_elements(3)
+        found=Dict(Int(kind)=>length(tags) for (kind,tags) in zip(families,labels))
+        counts=(length(ids),(get(found,kind,0) for kind in 4:7)...)
+        @test counts[3:5]==gmsh[3:5]
+        if name!="OpenCASCADE" && Sys.iswindows() && Sys.ARCH===:x86_64
+            @test counts[1:2]==gmsh[1:2]
+        else
+            @test abs(counts[1]-gmsh[1])<=0.05gmsh[1] && abs(counts[2]-gmsh[2])<=0.1gmsh[2]
+        end
+        swept=Set(A.model.get_adjacencies(3,1)[2])
+        for (region,volume) in zip(2:3,volumes)
+            cells=volume_cells(region)
+            tets,pyramids=independent_volumes(cells,points)
+            @test all(>(0),tets) && all(>(0),pyramids)
+            @test sum(tets)+sum(pyramids)≈volume
+            shared=only(intersect(swept,A.model.get_adjacencies(3,region)[2]))
+            quads=Set(Tuple(sort(quad)) for quad in
+                eachcol(reshape(only(A.mesh.get_elements(2,shared)[3]),4,:)))
+            @test Set(Tuple(sort(cell[1:4])) for cell in eachcol(cells[7]))==quads
+            @test size(cells[7],2)==length(quads)
+        end
+    finally
+        A.finalize()
+    end
+end
+
 end

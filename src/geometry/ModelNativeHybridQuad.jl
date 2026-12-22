@@ -180,6 +180,19 @@ function _model_native_hybrid_pyramid_production(plan,coordinates,element_clock:
     return _ModelNativeHybridPyramidProduction(nodes,labels,last,quads)
 end
 
+# The faces of a layered sweep are the only ones without a constructor vector
+# of their own: extrudeMesh and copyMesh make their cells once, in the order
+# of the product. Any other face that lost its vector is refused.
+function _model_native_hybrid_vectors_certificate(m,authority,boundaries,caller)
+    for surface in boundaries
+        tag=abs(surface)
+        haskey(authority.surface_constructor_inputs,(2,Int32(tag))) ||
+            _extrude_gate(m,2,tag)!==nothing || throw(ArgumentError(
+            "$caller: hybrid boundary lacks its owned Surface constructor vector"))
+    end
+    return nothing
+end
+
 # Boundary recovery uses GEntityPtrLessThan's face tag order; Pyramid
 # construction later uses the restored Region GFace vector. The constructor
 # receipt supplies each face's cell UID order in both traversals;
@@ -221,10 +234,8 @@ function _model_native_hybrid_constructor_input(authority,boundaries,node_uids,
         haskey(authority.products,owner) || throw(ArgumentError(
             "$caller: hybrid region boundary lacks its actual Surface product $owner"))
         product=_model_mesh_product(authority,2,Int(owner[2]);caller,shared=true)
-        constructor=get(authority.surface_constructor_inputs,owner,nothing)
-        constructor!==nothing || throw(ArgumentError(
-            "$caller: hybrid boundary lacks its owned Surface constructor vector"))
-        _model_surface_constructor_binding(product,constructor,caller)
+        constructor=get(authority.surface_constructor_inputs,owner,product)
+        constructor===product || _model_surface_constructor_binding(product,constructor,caller)
         current=Dict{UInt64,Tuple{Int,NTuple{4,UInt64}}}()
         pdata=product.entity_data
         for (block,labels,owners) in zip(product.blocks,pdata.external_element_tags,pdata.block_entities)
