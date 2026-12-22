@@ -542,7 +542,9 @@ end
 # optimizemesh) on the native Delaunay kernel.
 _model_native_tetgen_br_region(kernel,facets;kwargs...)=ModelNativeTetgenArena.BR.region(kernel,facets;kwargs...)
 
-# The pass on the kernel's own rows; `nothing` when an input needs Steiner points. `cover` are the embedded segments and facets.
+# The pass on the kernel's own rows: the mesh and `cover`, the embedded segments and
+# facets, with their pieces where recovery divided them; `(nothing,cover)` when TetGen
+# cannot recover the input or would divide the surface.
 # Steiner points are appended after the surface rows in TetGen's point order.
 function _model_native_tetgen_br_fill(surface,order,kernel,caller;cover=nothing,
                                       tetgen_flip=nothing,tetgen_surface=nothing)
@@ -569,7 +571,7 @@ function _model_native_tetgen_br_fill(surface,order,kernel,caller;cover=nothing,
                 segments=NTuple{2,Int32}[native(s) for part in cover.segments for s in part])
     catch error
         error isa ModelNativeTetgenArena.Unsupported || rethrow()
-        return nothing
+        return nothing,cover
     end
     count=length(order)
     rows=Vector{Int32}(undef,length(result.mesh.xyz))
@@ -586,10 +588,18 @@ function _model_native_tetgen_br_fill(surface,order,kernel,caller;cover=nothing,
     cells=Matrix{Int32}(undef,4,length(result.cells))
     for (column,cell) in enumerate(result.cells),slot in 1:4
         row=rows[cell[slot]]
-        row==0 && return nothing
+        row==0 && return nothing,cover
         cells[slot,column]=row
     end
-    return Mesh(coords;tets=cells)
+    if result.cover!==nothing
+        divided(parts,pieces)=(at=0;map(parts) do part
+            at+=length(part)
+            [map(p->rows[p],piece) for k in at-length(part)+1:at for piece in pieces[k]]
+        end)
+        cover=typeof(cover)((divided(cover.segments,result.cover.segments),
+                             divided(cover.facets,result.cover.facets)))
+    end
+    return Mesh(coords;tets=cells),cover
 end
 
 # MeshDelaunayVolume (meshGRegion.cpp) on the Regions connected to `t`

@@ -12,9 +12,9 @@
 
 Single-threaded port of Gmsh's HXT tetrahedral mesher (`Mesh.Algorithm3D = 10`).
 It follows HXT's Moore/Hilbert ordering, pseudo-random shuffle and Delaunay
-cell recycling. Boundary recovery can retry blocked segments in a different
-order, which can change the resulting mesh. Vertices and cells are 0-based in the
-stored values (`node`, `neigh`), `neigh[4t+f]` is `4·(neighbour)+facet`.
+cell recycling. Boundary recovery may add vertices inside the volume. Vertices
+and cells are 0-based in the stored values (`node`, `neigh`), `neigh[4t+f]` is
+`4·(neighbour)+facet`.
 """
 module Hxt
 
@@ -781,6 +781,26 @@ function mean_nodal_size!(L::Local, ns::NodalSizes, vta::UInt32)
         end
     end
     denom > 0.0 && (ns.array[Int(vta)+1] = s / denom)
+    return nothing
+end
+
+# The vertices from row `first` on, which boundary recovery added, get the mean
+# size of the others they share a cell with (HXT leaves theirs undefined).
+function recovered_nodal_sizes!(m::Mesh, ns::NodalSizes, first::Int)
+    added = m.nv - first
+    added > 0 || return nothing
+    sums = zeros(added); counts = zeros(Int, added)
+    for t in 0:m.ntet-1
+        cell = ntuple(j -> m.node[4t+j], 4)
+        for v in cell
+            (v == GHOST || v < first) && continue
+            for w in cell
+                w < first || continue
+                sums[v-first+1] += ns.array[w+1]; counts[v-first+1] += 1
+            end
+        end
+    end
+    append!(resize!(ns.array, first), s / max(n, 1) for (s, n) in zip(sums, counts))
     return nothing
 end
 
@@ -1605,6 +1625,7 @@ function tet_mesh!(m::Mesh; min_size::Float64=0.0, max_size::Float64=floatmax(Fl
         fill!(view(m.flag, 1:ntet), 0x0000)
         m.ntet = ntet
         opt.num_vertices_in_mesh += m.nv - nv
+        refine && recovered_nodal_sizes!(m, ns, nv)
         map, missing = tri2tet_map(m)
         missing == 0 || throw(ErrorException(
             "HXT: $missing boundary faces still missing (after recovery step)"))

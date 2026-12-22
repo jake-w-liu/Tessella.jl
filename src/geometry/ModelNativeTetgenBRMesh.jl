@@ -1,15 +1,23 @@
 # tetgenmesh::reconstructmesh (meshGRegionBoundaryRecovery.cpp) up to and
 # including recoverdelaunay(): the pool of tetrahedra in the Delaunay
 # kernel's allocation order, hull tetrahedra, subfaces and segments from the
-# surface triangles, unifysegments, recoverboundary, carveholes and the
-# Lawson pass.
+# surface triangles, unifysegments, carveholes and the Lawson pass.
 
+function _boxdiagonal(points)
+    isempty(points) && return 0.0
+    lo=hi=first(points)
+    for p in points
+        lo=min.(lo,p);hi=max.(hi,p)
+    end
+    return distance(lo,hi)
+end
 function _emptytg(points,ninput,seed,epsilon)
     n=length(points)
-    m=TG(copy(points),Int32.(1:n),zeros(Int32,n),zeros(Int,n),0,n,ninput,
+    m=TG(copy(points),Int32.(1:n),zeros(Int32,n),zeros(Int,n),zeros(Int,n),0,n,ninput,
         Int[],Int32[],Int[],Int[],Int32[],0,0,0,ShellPool(),ShellPool(),UInt32(seed),
         false,false,false,1,-1,-1,epsilon,0.0,0.0,0.0,
         Tri[],BadFace[],Tri[],Tri[],Tri[],Sh[],Sh[],Sh[],Sh[],Tri[],Sh[],Sh[],Int32[],Int32[],
+        Sh[],Sh[],Sh[],Tuple{Sh,Int32,Int32}[],0,0,0,_boxdiagonal(points)*epsilon,
         Vector{Tri}[],0,Vector{Tri}(undef,3),Vector{Tri}[])
     sizehint!(m.nb,32n);sizehint!(m.tv,32n);sizehint!(m.tseg,48n);sizehint!(m.tsub,32n)
     sizehint!(m.tmark,8n)
@@ -122,19 +130,24 @@ function _surface!(m,facets,ang_tol)
     _unifysegments!(m,ang_tol)
 end
 
-# Segments that are not a side of any facet (an embedded Curve), and the inputs
-# with a segment through them.
+# The embedded `segments`: new ones where no facet has that side, and the points
+# with a segment through them. The mark of a segment is its row in `segments`.
 function _freesegments!(m,facets,segments)
     isempty(segments) && return nothing
-    sides=Set(minmax(f[i],f[mod1(i+1,3)]) for f in facets for i in 1:3)
-    for (a,b) in segments
+    S=m.subsegs
+    sides=Dict(minmax(f[i],f[mod1(i+1,3)])=>Int32(-1) for f in facets for i in 1:3)
+    for (row,(a,b)) in enumerate(segments)
         setpointtype!(m,a,RIDGEVERTEX);setpointtype!(m,b,RIDGEVERTEX)
         side=minmax(a,b)
-        side in sides && continue
-        push!(sides,side)
-        seg=makeshellface!(m.subsegs)
-        setshvertices!(m.subsegs,seg,a,b,0)
-        m.subsegs.mark[seg.sh]=-1
+        if !haskey(sides,side)
+            seg=makeshellface!(S)
+            setshvertices!(S,seg,a,b,0)
+        end
+        sides[side]=Int32(row)
+    end
+    for slot in 1:S.maxitems
+        seg=Sh(slot,0)
+        shdead(S,seg) || (S.mark[slot]=sides[minmax(sorg(S,seg),sdest(S,seg))])
     end
     return nothing
 end
@@ -241,114 +254,6 @@ function _unifysegments!(m,ang_tol)
             end
         end
     end
-    return nothing
-end
-
-# A flip can prevent a later constraint from being recovered. In a thin
-# stack of surfaces, try blocked segments before their neighbours. If any
-# are still blocked, give the other surfaces precedence by visiting the
-# affected vertex stars last and in reverse order. The stack is LIFO.
-function _order_segment_retry!(m,stack,blocked,delayed)
-    endpoints=Set{Int32}()
-    for (a,b) in blocked
-        push!(endpoints,a,b)
-    end
-    ring=Set{Int32}()
-    if !isempty(delayed)
-        for slot in 1:m.tmax
-            tvert(m,slot,4)==0 && continue
-            cell=ntuple(i->tvert(m,slot,3+i),4)
-            any(in(delayed),cell) && union!(ring,cell)
-        end
-    end
-    first=Sh[];nearby=Sh[];last=Sh[]
-    filter!(stack) do s
-        a=sorg(m.subsegs,s);b=sdest(m.subsegs,s)
-        if a in ring || b in ring
-            push!(last,s)
-        elseif (a,b) in blocked
-            push!(first,s)
-        elseif a in endpoints || b in endpoints
-            push!(nearby,s)
-        else
-            return true
-        end
-        return false
-    end
-    prepend!(stack,reverse!(last))
-    append!(stack,nearby,first)
-    return nothing
-end
-
-function _recoverboundary!(m,blocked=nothing,delayed=nothing)
-    m.checksubsegflag=true
-    S=m.subsegs
-    stack=m.subsegstack
-    i=0
-    for slot in 1:S.maxitems
-        seg=Sh(slot,0);shdead(S,seg) && continue
-        s=randomnation!(m,i+1)
-        push!(stack,s+1<=length(stack) ? stack[s+1] : seg)
-        stack[s+1]=seg
-        i+=1
-    end
-    blocked===nothing || isempty(blocked) || _order_segment_retry!(m,stack,blocked,delayed)
-    ms=length(stack);nit=0
-    m.autofliplinklevel=1
-    misseglist=Sh[]
-    while true
-        recoversegments!(m,misseglist,false)
-        isempty(misseglist) && break
-        m.fliplinklevel>=0 && break
-        if length(misseglist)>=ms
-            nit+=1
-            nit>=3 && (m.fliplinklevel=100000)
-        else
-            ms=length(misseglist)
-            nit>0 && (nit-=1)
-        end
-        append!(stack,misseglist);empty!(misseglist)
-        m.autofliplinklevel+=1
-    end
-    while !isempty(misseglist)
-        ms=length(misseglist)
-        append!(stack,misseglist);empty!(misseglist)
-        recoversegments!(m,misseglist,true)
-        length(misseglist)<ms || break
-    end
-    if !isempty(misseglist)
-        blocked===nothing && throw(Unsupported("segment recovery requires Steiner points"))
-        return [(sorg(S,s),sdest(S,s)) for s in misseglist]
-    end
-    m.checksubfaceflag=true
-    F=m.subfaces
-    fstack=m.subfacstack
-    i=0
-    for slot in 1:F.maxitems
-        sh=Sh(slot,0);shdead(F,sh) && continue
-        s=randomnation!(m,i+1)
-        push!(fstack,s+1<=length(fstack) ? fstack[s+1] : sh)
-        fstack[s+1]=sh
-        i+=1
-    end
-    ms=length(fstack);nit=0
-    m.fliplinklevel=-1;m.autofliplinklevel=1
-    misshlist=Sh[]
-    while true
-        recoversubfaces!(m,misshlist)
-        isempty(misshlist) && break
-        m.fliplinklevel>=0 && break
-        if length(misshlist)>=ms
-            nit+=1
-            nit>=3 && (m.fliplinklevel=100000)
-        else
-            ms=length(misshlist)
-            nit>0 && (nit-=1)
-        end
-        append!(fstack,misshlist);empty!(misshlist)
-        m.autofliplinklevel+=1
-    end
-    isempty(misshlist) || throw(Unsupported("facet recovery requires Steiner points"))
     return nothing
 end
 
@@ -498,17 +403,6 @@ function _carveholes!(m)
     return nothing
 end
 
-# suppresssteinerpoints(): every vertex is queued by carveholes() under -Y/2;
-# only Steiner points (none without boundary Steiner insertion) are acted on.
-function _suppresssteinerpoints!(m)
-    for p in m.subvertstack
-        t=pointtype(m,p)
-        t in (FREESEGVERTEX,FREEFACETVERTEX,FREEVOLVERTEX) &&
-            throw(Unsupported("suppresssteinerpoints with boundary-recovery Steiner points"))
-    end
-    empty!(m.subvertstack)
-end
-
 function _recoverdelaunay!(m)
     for slot in 1:m.tmax
         (tvert(m,slot,4)==0 || tvert(m,slot,7)==DUMMY) && continue
@@ -563,9 +457,11 @@ end
 # ---------------------------------------------------------------------------
 # hxt_boundary_recovery (contrib/hxt/tetBR/src/hxt_boundary_recovery.cxx):
 # tetgenmesh::reconstructmesh from an HXT tetrahedralization -- ghost cells
-# become hull tetrahedra -- then recoverboundary, suppresssteinerpoints (only
-# when recovery queued Steiner points), recoverdelaunay, and the write-back in
-# pool order. No carveholes and no optimizemesh, as there.
+# become hull tetrahedra -- then recoverboundary, recoverdelaunay, and the
+# write-back in pool order. No carveholes and no optimizemesh, as there. HXT
+# accepts Steiner points on the boundary and changes the surface mesh, which
+# other Regions share; here they are moved into the volume first, as Gmsh's
+# other caller does.
 
 const HXT_GHOST=typemax(UInt32)
 
@@ -577,31 +473,38 @@ HXT's boundary recovery on one tetrahedralization in HXT's 0-based arrays
 (`node[4t+j]`, `neigh[4t+j] = 4u+f`, the ghost vertex `typemax(UInt32)`) with
 the boundary triangles and lines. `epsilon` and `facet_overlap` are the
 values of the `-T` and `-p/` switches (HXT passes its tolerance to both).
-Returns `(node, neigh, ntet)` of the recovered tetrahedralization. If the
-first pass cannot recover all segments, try up to two other orders on the
-same input. Recovery that needs Steiner points throws `Unsupported`.
+Returns `(node, neigh, ntet, points)` of the recovered tetrahedralization;
+`points` are the vertices recovery added, numbered after those of `xyz`. A
+boundary that cannot be recovered without a vertex on it throws `Unsupported`.
 """
 function hxt_recovery(xyz::Vector{NTuple{3,Float64}},node::AbstractVector{UInt32},
                       neigh::AbstractVector{UInt64},ntet::Int,tri_node::AbstractVector{UInt32},
                       tri_color::AbstractVector{UInt32},line_node::AbstractVector{UInt32},
                       line_color::AbstractVector{UInt32};epsilon::Float64=1e-12,
                       facet_overlap::Float64=1e-12)
-    # Keep the normal TetGen permutation on the first pass. A retry always
-    # starts from the original arrays, never a partially flipped mesh.
-    blocked=Set{Tuple{Int32,Int32}}();delayed=Set{Int32}()
-    for attempt in 1:3
-        m=_hxt_reconstruct(xyz,node,neigh,ntet,tri_node,tri_color,line_node,line_color,
-                           epsilon,facet_overlap)
-        missing=_recoverboundary!(m,blocked,delayed)
-        missing===nothing && return _hxt_recovered_mesh(m,length(xyz))
-        union!(blocked,missing)
-        if attempt==2
-            for (a,b) in missing
-                push!(delayed,a,b)
-            end
-        end
+    m=_hxt_reconstruct(xyz,node,neigh,ntet,tri_node,tri_color,line_node,line_color,
+                       epsilon,facet_overlap)
+    _recoverboundary!(m)
+    if m.st_segref+m.st_facref>0
+        append!(m.subvertstack,p for p in Int32(m.ninput+1):Int32(length(m.xyz)) if _onboundary(m,p))
+        _suppresssteinerpoints!(m)
     end
-    throw(Unsupported("segment recovery requires Steiner points"))
+    _recoverdelaunay!(m)
+    return _hxt_recovered_mesh(m)
+end
+
+@inline _onboundary(m,p)=pointtype(m,p) in (FREESEGVERTEX,FREEFACETVERTEX)
+@inline _issteiner(m,p)=_onboundary(m,p) || pointtype(m,p)==FREEVOLVERTEX
+# A mesh with Steiner points is returned only when every tetrahedron is
+# positively oriented. Returns whether some of them stay on a segment or facet.
+function _checksteiner(m)
+    length(m.xyz)>m.ninput || return false
+    for slot in 1:m.tmax
+        (tvert(m,slot,4)==0 || tvert(m,slot,7)==DUMMY) && continue
+        orient3d(m,tvert(m,slot,4),tvert(m,slot,5),tvert(m,slot,6),tvert(m,slot,7))<0 ||
+            throw(Unsupported("Steiner points left an inverted tetrahedron"))
+    end
+    return any(p->_onboundary(m,p),m.ninput+1:length(m.xyz))
 end
 
 function _hxt_reconstruct(xyz,node,neigh,ntet,tri_node,tri_color,line_node,line_color,
@@ -689,10 +592,16 @@ function _hxt_reconstruct(xyz,node,neigh,ntet,tri_node,tri_color,line_node,line_
     return m
 end
 
-function _hxt_recovered_mesh(m,n)
-    isempty(m.subvertstack) || _suppresssteinerpoints!(m)
-    _recoverdelaunay!(m)
-    m.pitems>n && throw(Unsupported("hxt_recovery: Steiner points were inserted"))
+function _hxt_recovered_mesh(m)
+    _checksteiner(m) && throw(Unsupported("a Steiner point stays on the boundary"))
+    number=zeros(UInt32,length(m.xyz));points=NTuple{3,Float64}[]
+    for p in eachindex(m.xyz)
+        if p<=m.ninput
+            number[p]=UInt32(p-1)
+        elseif pointtype(m,p)==FREEVOLVERTEX
+            push!(points,m.xyz[p]);number[p]=UInt32(m.ninput+length(points)-1)
+        end
+    end
     # Write-back: every live tetrahedron, hull ones included, in pool order.
     index=zeros(Int,m.tmax);count=0
     for slot in 1:m.tmax
@@ -709,11 +618,11 @@ function _hxt_recovered_mesh(m,n)
                 k==3 || throw(Unsupported("hxt_recovery: the ghost vertex is not the fourth vertex"))
                 out_node[4c+k+1]=HXT_GHOST
             else
-                out_node[4c+k+1]=UInt32(m.pmark[p]-1)
+                out_node[4c+k+1]=number[p]
             end
             other=fsym(m,Tri(slot,k))
             out_neigh[4c+k+1]=UInt64(4index[other.tet]+(other.ver&3))
         end
     end
-    return out_node,out_neigh,count
+    return out_node,out_neigh,count,points
 end

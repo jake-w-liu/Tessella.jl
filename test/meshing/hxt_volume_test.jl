@@ -55,9 +55,10 @@ end
     end
 end
 
-# A reduced section of a layered model. The original TetGen order leaves
-# one edge blocked. Recovering the constrained panels must preserve every
-# input vertex and the reciprocal adjacency, including the ghost cells.
+# A reduced section of a layered model. Flips leave one edge missing in
+# TetGen's order; TetGen divides it and then flips the new vertex away again.
+# The panels must keep every input vertex and the reciprocal adjacency,
+# including the ghost cells.
 @testset "HXT recovers closely spaced panels without splitting the boundary" begin
     H = Tessella.Hxt
     points = [(0,0,0), (-259,19,0), (-100,170,0),
@@ -80,5 +81,21 @@ end
     @test all(i -> m.neigh[m.neigh[i]+1] == i-1, eachindex(m.neigh))
     @test m.nv == length(points)
     @test all(i -> H.point(m,i-1) == points[i], eachindex(points))
+end
+
+@testset "HXT adds a vertex inside a volume that needs one" begin
+    H = Tessella.Hxt
+    points = [(cospi(2k/3 + t), sinpi(2k/3 + t), z) for (z, t) in ((0.0, 0.0), (1.0, 1/6)) for k in 0:2]
+    m = H.Mesh(Float64[v for p in points for v in (p...,0.0)])
+    m.tri_node = UInt32[0,2,1, 3,4,5, 0,1,4, 0,4,3, 1,2,5, 1,5,4, 2,0,3, 2,3,5]
+    m.tri_color = UInt32.(0:7)
+    push!(m.surfaces_per_volume, UInt32.(0:7))
+    H.tet_mesh!(m; min_size=10.0, optimize=false,
+                boundary_recovery=Tessella.Model._model_hxt_boundary_recovery)
+    # Gmsh 4.15.2 with Mesh.Algorithm3D = 10: 7 nodes and 8 tetrahedra
+    @test m.nv == 7
+    @test count(==(0), m.color[1:m.ntet]) == 8
+    @test all(i -> H.point(m,i-1) == points[i], eachindex(points))
+    @test last(H.tri2tet_map(m)) == 0
 end
 end

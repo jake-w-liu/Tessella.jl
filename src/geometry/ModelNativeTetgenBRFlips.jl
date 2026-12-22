@@ -1,4 +1,4 @@
-# Elementary and composite flips of tetgenBR.cxx (flip23, flip32, flipnm,
+# Elementary and composite flips of tetgenBR.cxx (flip23, flip32, flip41, flipnm,
 # flipnm_post, checkflipeligibility, removeedgebyflips, lawsonflip3d) and the
 # walks that find edges (finddirection, getedge, gettetrahedron). A flip takes
 # its three tetrahedra as F[o+1], F[o+2], F[o+3] and returns its results there,
@@ -154,11 +154,20 @@ function flip32!(m,F,o,hullflag,fc)
     old=(f0,f1,f2)
     top=(fsym(m,eorgoppo(f0)),fsym(m,eorgoppo(f1)),fsym(m,eorgoppo(f2)))
     bot=(fsym(m,edestoppo(f0)),fsym(m,edestoppo(f1)),fsym(m,edestoppo(f2)))
+    # Two subfaces may meet at the removed edge [e,d]: they are flipped in the
+    # surface mesh (flip22) below. `spare` is the face that is not a subface.
+    shells=(SNULL,SNULL,SNULL);scount=0;spare=0
     if m.checksubfaceflag
-        for t in old
-            issubface(m,t) && throw(Unsupported(
-                "flip32 across interior subfaces requires the surface 2-to-2 flip"))
+        for i in 1:3
+            s=tspivot(m,old[i])
+            if s.sh!=0
+                stdissolve!(m,s);scount+=1
+                shells=Base.setindex(shells,s,i)
+            else
+                spare=i
+            end
         end
+        scount in (0,2) || throw(Unsupported("flip32: $scount subfaces at one edge"))
     end
     f0=Tri(f0.tet,11);f1=Tri(f1.tet,11)
     m.tmark[f0.tet]=0;m.tmark[f1.tet]=0
@@ -217,6 +226,15 @@ function flip32!(m,F,o,hullflag,fc)
             end
             f1=eprev(f1)
         end
+        if scount>0
+            s0,s1=flip22!(m,shells[mod(spare,3)+1],sesym(shells[mod(spare+1,3)+1]),false)
+            t0=f0;t1=f1
+            for _ in 1:mod(spare,3)
+                t0=enext(t0);t1=eprev(t1)
+            end
+            _bondsubface!(m,esym(t0),sesym(s0))
+            _bondsubface!(m,esym(t1),sesym(s1))
+        end
     end
     if (fc.chkencflag&4)!=0
         enqueuetetrahedron!(m,f0);enqueuetetrahedron!(m,f1)
@@ -244,8 +262,105 @@ function flip32!(m,F,o,hullflag,fc)
     return nothing
 end
 
+# A subface and the two tetrahedra at it.
+function _bondsubface!(m,t,s)
+    issubface(m,t) && throw(Unsupported("two subfaces in one place"))
+    tsbond!(m,t,s)
+    tsbond!(m,fsym(m,t),sesym(s))
+end
+
+# flip41(): remove the vertex p of [p,d,a,b],[p,d,b,c],[p,d,c,a],[a,b,c,p]
+# (F[o+1..o+4]); F[o+1] returns [a,b,c,d]. Three subfaces at p become one
+# (flip31). Only removevertexbyflips calls it, so no flip or bad element is
+# queued, and p is never the dummy point.
+function flip41!(m,F,o,hullflag)
+    f0=F[o+1];f3=F[o+4]
+    pa=org(m,f3);pb=dest(m,f3);pc=apex(m,f3)
+    pd=dest(m,f0);pp=org(m,f0)
+    top=(enext(fnext(m,enext(F[o+1]))),enext(fnext(m,enext(F[o+2]))),enext(fnext(m,enext(F[o+3]))))
+    bot=fsym(m,f3)
+    shells=(SNULL,SNULL,SNULL);scount=0;at=0
+    if m.checksubfaceflag
+        for i in 1:3
+            s=tspivot(m,fnext(m,f3))
+            if s.sh!=0
+                at=i;scount+=1
+            end
+            shells=Base.setindex(shells,s,i)
+            f3=enext(f3)
+        end
+        if 0<scount<3
+            # The three subfaces lie in the face `at` of [a,b,c,d].
+            n=fsym(m,top[at])
+            for i in 1:3
+                shells=Base.setindex(shells,tspivot(m,esym(n)),i)
+                n=eprev(n)
+            end
+        elseif scount==3
+            at=4                         # they lie in [a,b,c]
+        end
+        scount>0 && any(s->s.sh==0,shells) &&
+            throw(Unsupported("flip41: a facet ends at the removed vertex"))
+    end
+    f0=Tri(f0.tet,11)
+    m.tmark[f0.tet]=0
+    _cleartetattachments!(m,f0.tet)
+    for i in 2:4;tetrahedrondealloc!(m,F[o+i].tet);end
+    setpointtype!(m,pp,UNUSEDVERTEX)
+    if hullflag>0 && pa==DUMMY
+        setvertices!(m,f0,pc,pb,pd,pa);f0=eprev(esym(f0))
+    elseif hullflag>0 && pb==DUMMY
+        setvertices!(m,f0,pa,pc,pd,pb);f0=enext(esym(f0))
+    elseif hullflag>0 && pc==DUMMY
+        setvertices!(m,f0,pb,pa,pd,pc);f0=esym(f0)
+    else
+        setvertices!(m,f0,pa,pb,pc,pd)
+    end
+    for i in 1:3
+        bond!(m,esym(f0),top[i]);f0=enext(f0)
+    end
+    bond!(m,f0,bot)
+    if m.checksubsegflag
+        for i in 1:3
+            cas=eprev(top[i])
+            if issubseg(m,cas)
+                seg=tsspivot1(m,cas);nf=enext(esym(f0))
+                tssbond1!(m,nf,seg);sstbond1!(m,seg,nf)
+            end
+            f0=enext(f0)
+        end
+        for i in 1:3
+            if issubseg(m,top[i])
+                seg=tsspivot1(m,top[i])
+                tssbond1!(m,f0,seg);sstbond1!(m,seg,f0)
+            end
+            f0=enext(f0)
+        end
+    end
+    if m.checksubfaceflag
+        for i in 1:3
+            issubface(m,top[i]) && tsbond!(m,esym(f0),sesym(tspivot(m,top[i])))
+            f0=enext(f0)
+        end
+        issubface(m,bot) && tsbond!(m,f0,sesym(tspivot(m,bot)))
+        if at!=0
+            shells=map(senext2,shells)
+            new=flip31!(m,shells,false)
+            for s in shells;shellfacedealloc!(m.subfaces,s.sh);end
+            t=at<4 ? top[at] : f0
+            tsbond!(m,t,new)
+            tsbond!(m,fsym(m,t),sesym(new))
+        end
+    end
+    for p in (pa,pb,pc,pd);setpoint2tet!(m,p,Tri(f0.tet,0));end
+    F[o+1]=f0
+    return nothing
+end
+
 function checkflipeligibility(m,fliptype,pa,pb,pc,pd,pe,level,edgepivot,fc)
     rejflag=(fc.seg[1]!=0 || fc.fac[1]!=0) && _checkconstraints(m,fliptype,pa,pb,pc,pd,pe,fc)
+    # A 2-to-3 flip must not make a new edge at the vertex being removed.
+    fc.remvert!=0 && fliptype==1 && (pd==fc.remvert || pe==fc.remvert) && (rejflag=true)
     (fc.remove_large_angle && !rejflag) || return rejflag
     if fliptype==1
         if pc!=DUMMY && pe!=DUMMY && pd!=DUMMY
@@ -528,6 +643,7 @@ function flipnm!(m,abtets,n,level,abedgepivot,fc)
                     i+=1;continue
                 end
                 if m.checksubsegflag && issubseg(m,flipedge)
+                    fc.collectencsegflag && _collectencseg!(m,flipedge)
                     i+=1;continue
                 end
                 flipedge=esym(flipedge)
@@ -759,8 +875,19 @@ function flipnm_post!(m,abtets,n,nn,abedgepivot,fc)
     return 1
 end
 
+# The segments that keep an edge from being flipped, each once.
+function _collectencseg!(m,edge)
+    seg=tsspivot1(m,edge)
+    if !sinfected(m.subsegs,seg)
+        sinfect!(m.subsegs,seg);push!(m.caveencseglist,seg)
+    end
+end
+
 function removeedgebyflips!(m,flipedge,fc)
-    m.checksubsegflag && issubseg(m,flipedge) && return 0,flipedge
+    if m.checksubsegflag && issubseg(m,flipedge)
+        fc.collectencsegflag && _collectencseg!(m,flipedge)
+        return 0,flipedge
+    end
     n=0;spintet=flipedge
     while true
         n+=1;spintet=fnext(m,spintet)
@@ -816,13 +943,13 @@ function lawsonflip3d!(m,fc)
                                 if oppo(m,hulltet)==DUMMY
                                     pe=org(m,neightet)
                                     pointtype(m,pe) in (FREEFACETVERTEX,FREESEGVERTEX) &&
-                                        throw(Unsupported("lawsonflip3d: removevertexbyflips"))
+                                        removevertexbyflips!(m,pe)
                                 else
                                     hulltet=fsym(m,eorgoppo(neightet))
                                     if oppo(m,hulltet)==DUMMY
                                         pd=dest(m,neightet)
                                         pointtype(m,pd) in (FREEFACETVERTEX,FREESEGVERTEX) &&
-                                            throw(Unsupported("lawsonflip3d: removevertexbyflips"))
+                                            removevertexbyflips!(m,pd)
                                     else
                                         F[1]=neightet;F[2]=fnext(m,F[1]);F[3]=fnext(m,F[2])
                                         flip32!(m,F,0,1,fc)

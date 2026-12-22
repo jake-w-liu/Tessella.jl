@@ -330,8 +330,15 @@ end
 
 # hxt_boundary_recovery on the HXT mesh: the TetGen/BR port with Gmsh's
 # Mesh.ToleranceInitialDelaunay (1e-12) for both of HXT's tolerance switches.
+# The vertices it adds inside the volume go to the end of `hm`.
 function _model_hxt_boundary_recovery(hm::Hxt.Mesh)
     xyz=NTuple{3,Float64}[Hxt.point(hm,v) for v in 0:hm.nv-1]
-    return ModelNativeTetgenArena.BR.hxt_recovery(xyz,hm.node,hm.neigh,hm.ntet,
+    node,neigh,ntet,added=ModelNativeTetgenArena.BR.hxt_recovery(xyz,hm.node,hm.neigh,hm.ntet,
         hm.tri_node,hm.tri_color,hm.line_node,hm.line_color;epsilon=1e-12,facet_overlap=1e-12)
+    if !isempty(added)
+        resize!(hm.coord,4hm.nv)
+        for x in added;push!(hm.coord,x...,0.0);end
+        hm.nv+=length(added)
+    end
+    return node,neigh,ntet
 end
