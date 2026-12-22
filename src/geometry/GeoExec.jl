@@ -3704,44 +3704,6 @@ function _geo_exec_def_tag(raw::AbstractString,
     return (value,value==0)
 end
 
-function _geo_exec_topology_query_payload(selector::AbstractString,
-                                          query::AbstractString,
-                                          caller::AbstractString)
-    source=String(strip(selector))
-    matched=match(r"^([A-Za-z][A-Za-z0-9]*)\s*\{",source)
-    (matched!==nothing && matched.captures[1]==query) || throw(ArgumentError(
-        "$caller: malformed $query selector"))
-    opening=findfirst(==('{'),source)
-    opening===nothing && throw(ArgumentError(
-        "$caller: malformed $query selector"))
-    depth=0;closing=nothing;i=opening
-    while i<=lastindex(source)
-        character=source[i]
-        if character=='{'
-            depth+=1
-        elseif character=='}'
-            depth-=1
-            depth>=0 || throw(ArgumentError(
-                "$caller: $query selector has an unmatched closing brace"))
-            if depth==0
-                closing=i
-                break
-            end
-        end
-        i=nextind(source,i)
-    end
-    closing===nothing && throw(ArgumentError(
-        "$caller: $query selector has an unmatched opening brace"))
-    after=nextind(source,closing)
-    trailing=after>lastindex(source) ? "" : String(strip(source[after:end]))
-    isempty(trailing) || throw(ArgumentError(
-        "$caller: unexpected text after the $query selector"))
-    first_payload=nextind(source,opening)
-    payload=first_payload==closing ? "" :
-        String(source[first_payload:prevind(source,closing)])
-    return payload
-end
-
 function _geo_exec_topology_query_blocks(payload::AbstractString,
                                          query::AbstractString,
                                          caller::AbstractString)
@@ -3783,100 +3745,6 @@ function _geo_exec_all_entity_tags(m::GeoModel,dimension::Int,
     length(entities)<=_MAX_GEO_LIST_ITEMS || throw(ArgumentError(
         "$caller: entity wildcard expands beyond $_MAX_GEO_LIST_ITEMS entities"))
     return sort!(collect(keys(entities)))
-end
-
-function _geo_exec_points_of(m::GeoModel,selector::AbstractString,
-                             context::_GeoNumericContext,
-                             caller::AbstractString)
-    query="PointsOf"
-    payload=_geo_exec_topology_query_payload(selector,query,caller)
-    blocks=_geo_exec_topology_query_blocks(payload,query,caller)
-    entities=NTuple{2,Int}[]
-    for block in blocks
-        matched=match(
-            r"^(Point|Curve|Line|Surface|Volume)\s*\{\s*(.*)\s*\}$",block)
-        matched===nothing && throw(ArgumentError(
-            "$caller: PointsOf supports Point, Curve/Line, Surface, and Volume blocks"))
-        kind=String(matched.captures[1])
-        dimension=kind=="Point" ? 0 : kind in ("Curve","Line") ? 1 :
-                  kind=="Surface" ? 2 : 3
-        raw_tags=String(strip(matched.captures[2]))
-        tags=if raw_tags==":"
-            _geo_exec_all_entity_tags(m,dimension,"$caller PointsOf $kind selector")
-        else
-            signed_tags=_geo_exec_entity_tags(
-                raw_tags,context,"$caller PointsOf $kind selector";signed=true)
-            normalized_tags=Int[];sizehint!(normalized_tags,length(signed_tags))
-            for tag in signed_tags
-                tag==typemin(Int32) && throw(ArgumentError(
-                    "$caller PointsOf $kind selector entry magnitude exceeds Int32"))
-                push!(normalized_tags,abs(tag))
-            end
-            normalized_tags
-        end
-        length(entities)<=_MAX_GEO_LIST_ITEMS-length(tags) || throw(ArgumentError(
-            "$caller: PointsOf expands beyond $_MAX_GEO_LIST_ITEMS entities"))
-        append!(entities,((dimension,tag) for tag in tags))
-    end
-    return _model_points_of(m,entities,caller)
-end
-
-function _geo_exec_physical_topology(m::GeoModel,selector::AbstractString,
-                                     context::_GeoNumericContext,
-                                     caller::AbstractString,
-                                     physical_dimension::Int)
-    source=String(strip(selector))
-    if match(r"^PointsOf(?:\s|\{)",source)!==nothing
-        physical_dimension==0 || throw(ArgumentError(
-            "$caller: PointsOf produces Point entities and can only populate " *
-            "a Physical Point group"))
-        return _geo_exec_points_of(m,source,context,caller)
-    end
-
-    matched=match(r"^(Boundary|CombinedBoundary)(?:\s|\{)",source)
-    matched===nothing && throw(ArgumentError(
-        "$caller: unsupported topology query; use inline Boundary, " *
-        "CombinedBoundary, or PointsOf for Physical Point"))
-    query=String(matched.captures[1])
-    physical_dimension<3 || throw(ArgumentError(
-        "$caller: $query cannot populate a Physical Volume group because " *
-        "there is no dimension-4 entity boundary"))
-    source_dimension=physical_dimension+1
-    source_kind=source_dimension==1 ? "Curve/Line" :
-                source_dimension==2 ? "Surface" : "Volume"
-    payload=_geo_exec_topology_query_payload(source,query,caller)
-    blocks=_geo_exec_topology_query_blocks(payload,query,caller)
-    entities=NTuple{2,Int}[]
-    for block in blocks
-        entity_match=match(
-            r"^(Curve|Line|Surface|Volume)\s*\{\s*(.*)\s*\}$",block)
-        entity_match===nothing && throw(ArgumentError(
-            "$caller: $query for this Physical group requires $source_kind blocks"))
-        kind=String(entity_match.captures[1])
-        dimension=kind in ("Curve","Line") ? 1 : kind=="Surface" ? 2 : 3
-        dimension==source_dimension || throw(ArgumentError(
-            "$caller: $query for this Physical group requires $source_kind blocks; " *
-            "got $kind"))
-        raw_tags=String(strip(entity_match.captures[2]))
-        tags=raw_tags==":" ? _geo_exec_all_entity_tags(
-            m,dimension,"$caller $query $kind selector") :
-            _geo_exec_entity_tags(
-                raw_tags,context,"$caller $query $kind selector";signed=true)
-        for tag in tags
-            tag==typemin(Int32) && throw(ArgumentError(
-                "$caller $query $kind selector entry magnitude exceeds Int32"))
-        end
-        length(entities)<=_MAX_GEO_LIST_ITEMS-length(tags) || throw(ArgumentError(
-            "$caller: $query expands beyond $_MAX_GEO_LIST_ITEMS entities"))
-        append!(entities,((dimension,tag) for tag in tags))
-    end
-    tags=_model_boundary(
-        m,entities,caller;combined=query=="CombinedBoundary",
-        max_entities=_MAX_GEO_LIST_ITEMS)
-    isempty(tags) && throw(ArgumentError(
-        "$caller: $query matched no entities after boundary cancellation; " *
-        "select topology with a nonempty boundary"))
-    return sort!(unique!(tags))
 end
 
 # `getPhysicalNumber(dim, name)` — the smallest `(dim, tag)` holding `name`
@@ -9787,20 +9655,12 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             "$caller entities: entity list is empty"))
         ids=if isempty(strip(membership,['{','}',' ']))
             Int[]
-        elseif match(
-                r"^(?:Boundary|CombinedBoundary|PointsOf)(?:\s|\{)",
-                membership)!==nothing
-            Base.inferencebarrier(_geo_exec_physical_topology)(
-                m,membership,context,"$caller entities",dim)
         else
-            occursin(r"[A-Za-z_][A-Za-z0-9_]*\s*\{",membership) &&
-                throw(ArgumentError(
-                    "$caller entities: unsupported topology query; use inline " *
-                    "Boundary, CombinedBoundary, or PointsOf for Physical Point"))
             # `ListOfDouble2Vector` — the raw signed member tags; signs are
             # resolved to `abs` entities at sync (`orientedPhysicals`).
             _geo_exec_entity_rhs_tags(
-                membership,context,"$caller entities";signed=true)
+                membership,context,"$caller entities";signed=true,
+                allow_empty=true)
         end
         if physical.op=="="
             Base.inferencebarrier(_geo_exec_physical_create!)(m,dim,tag,ids,context,physical.kind,
@@ -9820,20 +9680,11 @@ function _exec_line!(m::GeoModel,line::AbstractString,
             line)) !== nothing
         caller="execute_geo: $(mm.captures[1])"
         selector=String(strip(mm.captures[2]))
-        # Gmsh's `GModel::setMeshSize` is silent on `MeshSize {}`, topology
-        # queries that are not `PointsOf` (`Boundary`, `CombinedBoundary`,
-        # `Closest`, ...), and empty `PointsOf{}` blocks.
+        # `ListOfDoubleOrAll`: any list of Point tags, an empty one included.
         isempty(selector) && return
-        point_tags=if selector==":"
-            sort!(collect(keys(m.points)))
-        elseif match(r"^PointsOf(?:\s|\{)",selector)!==nothing
-            match(r"^PointsOf\s*\{\s*\}$",selector)!==nothing ? Int[] :
-                Base.inferencebarrier(_geo_exec_points_of)(m,selector,context,caller)
-        else
-            occursin(r"[A-Za-z_][A-Za-z0-9_]*\s*\{",selector) && return
+        point_tags=selector==":" ? sort!(collect(keys(m.points))) :
             _geo_exec_entity_tags(selector,context,"$caller Point selector";
-                                  abs_refs=true)
-        end
+                                  abs_refs=true,allow_empty=true)
         # `GModel::setMeshSize` resolves each tag through
         # `getVertexByTag` and silently skips what is not a modeled point.
         point_tags=Int[t for t in point_tags if haskey(m.points,t)]
