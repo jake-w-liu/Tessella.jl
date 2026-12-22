@@ -51,11 +51,27 @@ module gmsh
     clear(args...; kwargs...) = API.clear(args...; kwargs...)
     module option
         import ..API
+        # `View[i].X`, or `View.X` for the first view, is an option of that view.
+        function _view_option(name,action)
+            parts=match(r"^View(?:\[(\d+)\])?\.(\w+)$",name)
+            parts===nothing && return nothing
+            tags=API.view.get_tags();index=parse(Int,something(parts[1],"0"))+1
+            index in eachindex(tags) || return nothing
+            API._view_require_option(:number,action,tags[index],parts[2])
+            return tags[index],parts[2]
+        end
         """Gmsh's `gmsh.option.setNumber(name, value)` on the session option table."""
-        setNumber(name,value)=(API.option(name,value);nothing)
+        function setNumber(name,value)
+            option=_view_option(name,"set")
+            option===nothing ? API.option(name,value) : API.view.set_number(option...,value)
+            return nothing
+        end
         const set_number = setNumber
         """Gmsh's `gmsh.option.getNumber(name)`."""
-        getNumber(name)=API.option(name)
+        function getNumber(name)
+            option=_view_option(name,"get")
+            return option===nothing ? API.option(name) : API.view.get_number(option...)
+        end
         const get_number = getNumber
     end # module option
     module model
@@ -689,17 +705,18 @@ module gmsh
         const set_visibility_per_window = setVisibilityPerWindow
         module option
             import ..API
-            setNumber(tag,name,value) = API.view.set_number(tag,name,value)
+            _require(args...) = API._view_require_option(args...)
+            setNumber(tag,name,value) = (_require(:number,"set",tag,name);API.view.set_number(tag,name,value))
             const set_number = setNumber
-            getNumber(tag,name) = API.view.get_number(tag,name)
+            getNumber(tag,name) = (_require(:number,"get",tag,name);API.view.get_number(tag,name))
             const get_number = getNumber
-            setString(tag,name,value) = API.view.set_string(tag,name,value)
+            setString(tag,name,value) = (_require(:string,"set",tag,name);API.view.set_string(tag,name,value))
             const set_string = setString
-            getString(tag,name) = API.view.get_string(tag,name)
+            getString(tag,name) = (_require(:string,"get",tag,name);API.view.get_string(tag,name))
             const get_string = getString
-            setColor(tag,name,r,g,b,a=255) = API.view.set_color(tag,name,r,g,b,a)
+            setColor(tag,name,r,g,b,a=255) = (_require(:color,"set",tag,name);API.view.set_color(tag,name,r,g,b,a))
             const set_color = setColor
-            getColor(tag,name) = API.view.get_color(tag,name)
+            getColor(tag,name) = (_require(:color,"get",tag,name);API.view.get_color(tag,name))
             const get_color = getColor
             copy(refTag,tag) = API.view.copy_options(refTag,tag)
         end # module option

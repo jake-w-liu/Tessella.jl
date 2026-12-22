@@ -132,9 +132,17 @@ end
 
 Use `gmsh.option.setNumber(name, value)` for a session option and
 `gmsh.view.option.setNumber(tag, name, value)` for a single view.
+`gmsh.option` also accepts a name such as `View[0].NbIso` for the first
+view. View options start with Gmsh's defaults. `Min`, `Max`, their visible
+counterparts and the extents `MinX` to `MaxZ` are computed from the data.
 `gmsh.view.getModelData(tag, step)` returns the data type, tags, rows,
 time and component count. `getHomogeneousModelData` returns the same
 fields with a flat data vector and zero padding for shorter rows.
+
+After `gmsh.logger.start()`, `gmsh.logger.get()` returns the messages of the
+session, including those of opened, merged and parsed scripts. A script that
+fails leaves this list as it was, and `gmsh.logger.getLastError()` returns
+its error.
 
 Repeated `gmsh.initialize()` calls keep an existing session. The command-line,
 configuration and GUI arguments are accepted for compatibility and have no

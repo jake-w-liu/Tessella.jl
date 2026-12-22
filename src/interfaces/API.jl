@@ -10728,6 +10728,7 @@ const SESSION_VIEWS = _ViewStore(Dict{Int,_SessionView}(),Int[])
 # initialize/finalize twice numbers its views from 0 the second time.
 const VIEW_TAG_MAX = Ref(0)
 include("APIViewTime.jl")
+include("APIViewOptions.jl")
 include("APIHighOrderOptimize.jl")
 
 function _fresh_view_tag()
@@ -11050,12 +11051,7 @@ function _view_set_number(tag,name,value)
     numeric=_mesh_query_coordinate(value,caller,"value")
     return lock(STATE_LOCK) do
         view=_session_view(tag,caller)
-        if name in ("TimeStep","Time","NbTimeStep")
-            _view_set_time_option!(view,String(name),numeric,caller)
-        else
-            view.numbers[String(name)]=numeric
-        end
-        return nothing
+        return _view_set_option_number!(view,String(name),numeric,caller)
     end
 end
 
@@ -11064,9 +11060,7 @@ function _view_get_number(tag,name)
     name isa AbstractString || throw(ArgumentError(
         "$caller: name must be a string"))
     return lock(STATE_LOCK) do
-        view=_session_view(tag,caller)
-        name=="NbTimeStep" ? Float64(_view_data_steps(view)) :
-            get(view.numbers,String(name),0.0)
+        _view_option_number(_session_view(tag,caller),String(name),caller)
     end
 end
 
@@ -11081,11 +11075,9 @@ function _view_set_color(tag,name,r,g,b,a=255)
         _mesh_query_integer(b,caller,"b"),_mesh_query_integer(a,caller,"a"))
     all(c->0<=c<=255,rgba) || throw(ArgumentError(
         "$caller: color components must be in [0, 255]"))
-    packed=Float64(UInt32(rgba[4])<<24 | UInt32(rgba[3])<<16 |
-        UInt32(rgba[2])<<8 | UInt32(rgba[1]))
     return lock(STATE_LOCK) do
         view=_session_view(tag,caller)
-        view.numbers[String(name)]=packed
+        view.numbers["Color."*_view_color_name(name)]=_view_packed_color(rgba...)
         return nothing
     end
 end
@@ -11095,10 +11087,7 @@ function _view_get_color(tag,name)
     name isa AbstractString || throw(ArgumentError(
         "$caller: name must be a string"))
     return lock(STATE_LOCK) do
-        view=_session_view(tag,caller)
-        packed=UInt32(round(get(view.numbers,String(name),0.0)))
-        return (Int(packed & 0xff),Int((packed>>8) & 0xff),
-            Int((packed>>16) & 0xff),Int((packed>>24) & 0xff))
+        _view_option_color(_session_view(tag,caller),String(name))
     end
 end
 
@@ -11124,8 +11113,7 @@ function _view_get_string(tag,name)
     name isa AbstractString || throw(ArgumentError(
         "$caller: name must be a string"))
     return lock(STATE_LOCK) do
-        view=_session_view(tag,caller)
-        name=="Name" ? view.name : get(view.strings,String(name),"")
+        _view_option_string(_session_view(tag,caller),String(name))
     end
 end
 

@@ -144,7 +144,7 @@ function exercise(directory)
                 @test snapshot()==before && A.view.get_list_data(prior)==(["SP"],[[0.,0,0,7]])
             end
             @test A.view.add("clock witness")==prior+1
-        finally;A.finalize();end
+        finally;A.logger.stop();A.finalize();end
     end
 end
 

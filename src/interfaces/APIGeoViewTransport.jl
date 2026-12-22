@@ -35,7 +35,36 @@ function _geo_import_view_seed()
         source=SESSION_VIEWS[tag];originals[tag]=source
         push!(views,GeoExec._GeoSessionView(tag,_geo_import_copy_view(source,memo)))
     end
-    return (;views,originals,memo,maximum=VIEW_TAG_MAX[],next=Ref(VIEW_TAG_MAX[]))
+    return (;views,originals,memo,maximum=VIEW_TAG_MAX[],next=Ref(VIEW_TAG_MAX[]),
+        options=Tuple{Int,String,Any}[])
+end
+
+# Collect the view options at the end of a script, by list position.
+function _geo_import_view_options!(seed,context)
+    for table in (context.option_numbers,context.option_strings,context.option_colors)
+        for ((family,index,name),value) in table
+            family=="View" && push!(seed.options,(index+1,name,value))
+        end
+    end
+    # `Time` selects a step too. A step given by number counts.
+    sort!(seed.options;by=option->option[2]=="TimeStep")
+    return nothing
+end
+
+function _geo_import_new_option(view,name,value)
+    value isa Real && return !isequal(get(view.numbers,name,nothing),Float64(value))
+    return value isa Tuple || !isequal(get(view.strings,name,nothing),value)
+end
+
+function _geo_import_set_option!(view,name,value,caller)
+    if value isa Real
+        _view_set_option_number!(view,name,Float64(value),caller)
+    elseif value isa Tuple
+        view.numbers["Color."*name]=_view_packed_color(value...)
+    elseif name!="Name"
+        view.strings[name]=value
+    end
+    return nothing
 end
 
 _geo_session_view(source,caller)=source isa GeoExec._GeoSessionView ?
@@ -48,6 +77,9 @@ function _geo_import_view_plan(sources,seed,caller)
         data=_geo_session_view(source,caller)
         push!(result,(Int(source.tag),data))
     end
+    options=[(result[position][2],name,value) for (position,name,value) in seed.options
+        if position in eachindex(result) && _geo_import_new_option(result[position][2],name,value)]
+    for (view,name,value) in options;_geo_import_set_option!(view,name,value,caller);end
     tags=first.(result)
     allunique(tags) || throw(ArgumentError("$caller: GEO view tags are not unique"))
     all(tag->0<=tag<=typemax(Int32),tags) || throw(ArgumentError("$caller: GEO view tag is out of range"))
