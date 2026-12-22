@@ -3890,12 +3890,12 @@ function _geo_sync_physical_view!(m::GeoModel,context::_GeoNumericContext)
     end
     for ((dim,entity),pnums) in m.entity_physicals
         for p in pnums
-            members=get!(m.physical,(dim,abs(p)),Int[])
-            entity in members || push!(members,entity)
+            push!(get!(m.physical,(dim,abs(p)),Int[]),entity)
         end
     end
+    # An entity that is in a group with both orientations was added twice.
     for members in values(m.physical)
-        sort!(members)
+        unique!(sort!(members))
     end
     Base.inferencebarrier(_geo_sync_native_context!)(m,context)
     context.geo_changed=false
