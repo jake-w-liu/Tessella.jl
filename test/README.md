@@ -17,6 +17,7 @@ slowest files and the totals.
 | `TESSELLA_TEST_WORKERS` | number of workers; by default limited by cores and memory |
 | `TESSELLA_TEST_TIMINGS` | file that receives the counts and seconds of every test file |
 | `TESSELLA_TEST_FILES` | file that lists the test files to run, one per line |
+| `TESSELLA_TEST_PART` | `k/n`: only part `k` of the files cut in `n` parts |
 
 Leave the precompile workload on when you run many files. The workers take
 most of their code from the package image. Without it (`precompile_workload =
