@@ -219,7 +219,8 @@ end
         @test mirrored.coords == [-1, 1, 1] .* first.coords .+ [2, 3, 4]
         @test mirrored.tets == first.tets[[2, 1, 3, 4], :] && mirrored.tris == first.tris[[1, 3, 2], :]
         @test measure(3) ≈ 1 atol = 1e-12
-        @test A.model.get_bounding_box(-1, -1) == (0, 0, 0, 1, 1, 1)        # the CAD does not move
+        # The CAD does not move; the box of the model holds the nodes too, as in Gmsh.
+        @test A.model.get_bounding_box(3, 1) == (0, 0, 0, 1, 1, 1) && A.model.get_bounding_box(-1, -1) == (0, 0, 0, 2, 4, 5)
         G.clear()
         @test accepted(ArgumentError, Any[(G.refine, ()), (G.get, ())]) == [] && A.model.get_entities() == cad
         again = G.generate(3)

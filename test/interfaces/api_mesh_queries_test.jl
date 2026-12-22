@@ -281,6 +281,30 @@ end
     end
 end
 
+# The values are those of Gmsh 4.15.2.
+@testset "the box of a discrete entity is that of its elements" begin
+    box(e...) = (b = A.model.get_bounding_box(e...); [b...])
+    for generated in (false, true)
+        session() do
+            A.model.add_discrete_entity(1, 1); A.model.add_discrete_entity(2, 1, [1]); empty(e...) = accepted("mpty bounding box", Any[(box, e)]) == []
+            G.add_nodes(1, 1, [1, 2], [0, 0, 0, 1, 0, 0]); @test empty(1, 1) && empty(2, 1) && box(-1, -1) == [0, 0, 0, 1, 0, 0]
+            G.add_elements_by_type(1, 1, [1], [1, 2]); G.add_nodes(2, 1, [3], [0, 1, 0]); G.add_elements_by_type(1, 2, [2], [1, 2, 3])
+            generated && G.generate(2)
+            @test box(1, 1) == [0, 0, 0, 1, 0, 0] && box(2, 1) == box(-1, -1) == [0, 0, 0, 1, 1, 0]
+            G.add_nodes(2, 1, [4], [3, 1, 0]); @test box(2, 1) == [0, 0, 0, 1, 1, 0] && box(-1, -1) == [0, 0, 0, 3, 1, 0]
+            G.add_elements_by_type(1, 2, [5], [2, 4, 3]); @test box(2, 1) == [0, 0, 0, 3, 1, 0]
+            G.add_nodes(1, 1, [7], [2, 0, 0]); G.add_elements_by_type(1, 1, [6], [2, 7]); @test box(1, 1) == [0, 0, 0, 2, 0, 0]
+            G.set_node(4, [5, 1, 0], Float64[]); @test box(2, 1) == box(-1, -1) == [0, 0, 0, 5, 1, 0]
+            A.model.add_discrete_entity(0, 9); @test box(0, 9) == zeros(6)
+            G.add_nodes(0, 9, [20], [7, 7, 7]); @test box(0, 9) == fill(7, 6) && box(-1, -1) == [0, 0, 0, 7, 7, 7]
+            A.model.add_discrete_entity(1, 5); G.add_nodes(1, 5, 21:23, [0, 0, 0, 1, 0, 0, .5, 9, 0]); G.add_elements_by_type(5, 8, [31], 21:23); @test box(1, 5) == [0, 0, 0, 1, 9, 0]
+            G.remove_elements(2, 1, [5]); @test box(2, 1) == [0, 0, 0, 1, 1, 0]
+            G.remove_elements(2, 1); @test empty(2, 1) && box(-1, -1) == [0, 0, 0, 7, 9, 7]
+            G.affine_transform([2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]); @test box(1, 1) == [0, 0, 0, 4, 0, 0] && box(-1, -1) == [0, 0, 0, 14, 9, 7]
+        end
+    end
+end
+
 @testset "Physical groups, embedded entities and sizes" begin
     session() do
         square(size=1.0)
