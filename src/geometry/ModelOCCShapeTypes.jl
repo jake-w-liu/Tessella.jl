@@ -107,6 +107,11 @@ mutable struct _ModelNativeOCCKernel
     face_loops::Set{Int}
     # Entities that a script made with this kernel and that are not bound yet.
     unbound::Set{Tuple{Int,Int}}
+    # `Geometry.OCCFastUnbind`: a transformation takes the tags of all parts of
+    # what it moves, also of those that something else still uses.
+    fast_unbind::Bool
+    # Whether it has left such parts. They get new tags in `synchronize`.
+    parts_left::Bool
 end
 
 _ModelNativeOCCKernel()=_ModelNativeOCCKernel(
@@ -114,7 +119,7 @@ _ModelNativeOCCKernel()=_ModelNativeOCCKernel(
     _ModelOCCShapeTable(),ntuple(_->_ModelOCCEntityMap(),6),zeros(Int,6),UInt64(1),
     Set{Tuple{Int,Int}}(),false,Dict{UInt64,Int}(),
     Dict{Int,NTuple{3,Float64}}(),Dict{UInt64,Int}(),Dict{UInt64,Vector{UInt64}}(),
-    Set{Int}(),Set{Tuple{Int,Int}}())
+    Set{Int}(),Set{Tuple{Int,Int}}(),true,false)
 
 Base.:(==)(a::_ModelNativeOCCKernel,b::_ModelNativeOCCKernel)=
     all(name->getfield(a,name)==getfield(b,name),fieldnames(_ModelNativeOCCKernel))

@@ -510,6 +510,7 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
         push!(entries,(d,tg,id))
     end
     union=_model_occ_closure(kernel,[id for (_,_,id) in entries])
+    _model_occ_need_parts!(m,kernel,union,caller)
     converted=_model_occ_affine_prepare!(m,kernel,union,
         Tuple{Int,Int}[(d,tg) for (d,tg,_) in entries],t,caller)
     remap=Dict{UInt64,UInt64}(zip(
@@ -561,8 +562,9 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
             UInt64[remap[c] for c in shape.children])
     end
     # Upstream's `_transform` unbinds and rebinds one input at a time:
-    # `_unbind(old, tag, true)` releases the input and the sub-shapes nothing
-    # else uses (the maxima drop to the surviving entities), then `_bind(new,
+    # `_unbindWithoutChecks(old)` or, without `Geometry.OCCFastUnbind`,
+    # `_unbind(old, tag, true)` releases the input and its sub-shapes, there
+    # only those nothing else uses (the maxima drop to the surviving entities), then `_bind(new,
     # tag, true)` emits each re-created sub-shape not bound yet at
     # `getMaxTag+1` in original enumeration order. A later input sees the
     # tags the earlier ones took (Gmsh 4.15.2: translating two boxes renumbers
@@ -591,14 +593,14 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
     end
     freed=UInt64[]
     for (d,tg,id) in entries
-        _model_occ_unbind!(kernel,id,true,freed)
+        kernel.fast_unbind ? _model_occ_unbind_all!(kernel,id,freed) : _model_occ_unbind!(kernel,id,true,freed)
         kernel.maxima.=max.(kernel.maxima,lazy)
         order=Tuple{Int,Int,UInt64}[]
         rank=walks[id]
         for cid in closures[id]
             # the input itself keeps its tag (`_bind(new, tag)`); a point's
-            # still-used old vertex needs one (below)
-            cid==id && d!=0 && continue
+            # still-used old vertex needs one if it is bound again at once (below)
+            cid==id && (d!=0 || kernel.fast_unbind) && continue
             haskey(oldtags,cid) || continue
             nid=remap[cid]
             (haskey(newtags,nid) || haskey(kernel.shape_tags,nid)) && continue
@@ -631,6 +633,8 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
                           maximum(collect(values(remap)))+UInt64(1))
     # Copies of parts that stayed with another owner may be left unused, too.
     _model_occ_release_shapes!(kernel,Iterators.flatten((union,values(remap),freed)))
+    kernel.parts_left|=any(id->haskey(kernel.shapes,id) && kernel.shapes[id].dimension>=0 &&
+        !_model_occ_is_bound(kernel,id),union)
     return nothing
 end
 
@@ -659,6 +663,7 @@ function _model_occ_copy!(m::GeoModel,dim_tags,caller::AbstractString;tag_map=no
     top=maximum(u[1] for u in units)
     units=[u for u in units if u[1]==top]
     union=_model_occ_closure(kernel,[u[2] for u in units])
+    _model_occ_need_parts!(m,kernel,union,caller)
     remap=Dict{UInt64,UInt64}(zip(
         union,_model_occ_reserve_shapes(kernel,length(union),caller)))
     inverse=Dict{UInt64,UInt64}(v=>k for (k,v) in remap)

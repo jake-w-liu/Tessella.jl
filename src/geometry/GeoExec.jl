@@ -6423,9 +6423,11 @@ function _geo_occ_apply_transform!(m::GeoModel,entities,t::Model._AffineTransfor
         _geo_occ_bind_entities!(m,_geo_occ_lazy_owners(m,entities,kernel),
                                 kernel,caller)
         _geo_occ_bind_entities!(m,entities,kernel,caller)
+        kernel.fast_unbind=!iszero(something(_geo_option_number(context,"Geometry",0,"OCCFastUnbind"),1.0))
         # `Dilate` and `Symmetry` are `BRepBuilderAPI_GTransform`s upstream
         Model._model_occ_transform!(m,entities,t,caller;
             gtransform=what in ("dilate","apply symmetry to"))
+        kernel.parts_left && Model._model_occ_bind_parts!(m,kernel,caller;renew=true)
     catch err
         err isa InterruptException && rethrow()
         err isa ArgumentError || rethrow()
