@@ -113,6 +113,59 @@ end
     end
 end
 
+@testset "solids and repeated facets of STL files" begin
+    # Expected values from Gmsh 4.15.2.
+    facet(p...) = "facet normal 0 0 1\nouter loop\n"*join("vertex $(q[1]) $(q[2]) 0\n" for q in p)*"endloop\nendfacet\n"
+    a,b,c,d,e = (0,0),(1,0),(0,1),(1,1),(2,0)
+    parts = "solid  first part é \n"*facet(a,b,c)*"endsolid x\nsolid\n"*facet(b,d,c)*"endsolid\nsolid third\n"*facet(b,e,d)*"endsolid\n"
+    repeated = "solid s0\n"*facet(a,b,c)*facet(b,d,c)*facet(a,b,c)*facet(c,b,a)*facet(a,b,b)*"endsolid s0\n"
+    flat = "solid s0\n"*facet(a,b,c)*facet(a,b,(.5,1e-7))*facet(b,d,c)*"endsolid s0\n"
+    surfaces() = [(tag,A.model.get_entity_name(2,tag),Int.(only(A.mesh.get_elements(2,tag)[3]))) for (_,tag) in A.model.get_entities(2)]
+    three(tag,node) = [(tag+1," first part  ",node.+[1,2,3]),(tag+2,"",node.+[2,5,3]),(tag+3,"third",node.+[2,8,5])]
+    mktempdir() do dir
+        file(name,text) = (path=joinpath(dir,name);write(path,text);path)
+        function read(f,options...)
+            A.initialize()
+            try
+                A.option("General.Terminal",0);foreach(pair->A.option(pair...),options);f()
+            finally
+                A.finalize()
+            end
+        end
+        path = file("n.stl",parts)
+        read() do
+            A.merge(path);@test surfaces() == three(0,0)
+            A.merge(path);@test surfaces() == [three(0,0);three(3,9)]
+            A.write(joinpath(dir,"b.stl"))
+        end
+        read(()->(A.open(path);@test surfaces() == three(0,0)))
+        read(()->(A.open(file("n.geo","Merge \"n.stl\";\nMerge \"n.stl\";\n"));@test surfaces() == [three(0,0);three(3,9)]))
+        # The numbers of its nodes follow the ones of the mesh.
+        read() do
+            A.open(file("m.geo","Point(1)={0,0,5,9};Point(2)={1,0,5,9};Line(1)={1,2};Mesh 1;\nMerge \"n.stl\";\n"))
+            @test surfaces() == three(0,2) && A.mesh.get_max_node_tag() == 11
+        end
+        # A binary file with two solids.
+        solid(name,p...) = [name*"\0"^(80-length(name));String(reinterpret(UInt8,UInt32[1]));
+            String(reinterpret(UInt8,Float32[0,0,1,(x for q in p for x in (q...,0))...]));"\0\0"]
+        binary = file("c.stl",join([solid("one",a,b,c);solid("two",b,d,c)]))
+        read(()->(A.merge(binary);@test surfaces() == [(1,"one",[1,2,3]),(2,"two",[2,5,3])]))
+        repeats = file("r.stl",repeated);flats = file("f.stl",flat)
+        once = [1,2,3,2,5,3]
+        for (value,nodes) in ((0,[once;1:3;3:-1:1]),(1,once),(2,once))
+            read("Mesh.StlRemoveBadTriangles"=>value) do
+                A.merge(repeats);@test surfaces() == [(1,"s0",nodes)]
+            end
+            read(()->(A.open(file("r.geo","Mesh.StlRemoveBadTriangles=$value;Merge \"r.stl\";\n"));@test surfaces() == [(1,"s0",nodes)]))
+        end
+        for (value,tolerance,nodes) in ((1,1e-3,[1,2,3,1,2,6,2,8,3]),(2,1e-8,[1,2,3,1,2,6,2,8,3]),(2,1e-3,[1,2,3,2,8,3]))
+            read("Mesh.StlRemoveBadTriangles"=>value,"Geometry.Tolerance"=>tolerance) do
+                A.merge(flats);@test surfaces() == [(1,"s0",nodes)]
+            end
+        end
+    end
+end
+
 @testset ".mshN write aliases" begin
     A.initialize()
     try

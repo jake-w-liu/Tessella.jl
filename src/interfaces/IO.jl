@@ -1333,11 +1333,24 @@ triangles are rejected. A solid without facets gives an empty mesh. File,
 total facet, and unique-node ceilings are checked before their corresponding
 bulk allocations.
 """
-read_stl(path; kwargs...)=first(_read_stl_welded(path; kwargs...))
+function read_stl(path; kwargs...)
+    mesh,_=_read_stl_welded(path; kwargs...)
+    # Welded STL soups routinely contain non-manifold edges and sliver
+    # triangles (Gmsh keeps them); only invalid indices, non-finite
+    # coordinates and repeated triangles are rejected.
+    d=validate(mesh;require_manifold_tris=false,allow_degenerate_tris=true)
+    d.ok || throw(ArgumentError(
+        "read_stl: welded surface is invalid — "*join(d.messages,"; ")))
+    return mesh
+end
 
 # `read_stl` plus, per node, the position in the file's corner stream of the
-# first corner welded into it: the number Gmsh's readSTL gives that node.
-function _read_stl_welded(path; merge_tol=1e-9,
+# first corner welded into it (the number Gmsh's readSTL gives that node), per
+# triangle the number of its solid, the names of the solids, and the length of
+# the corner stream. `bad_triangles` is `Mesh.StlRemoveBadTriangles`: 1 skips
+# repeated triangles, 2 also triangles with an area below the square of
+# `merge_tol`.
+function _read_stl_welded(path; merge_tol=1e-9,bad_triangles::Real=0,
                   max_nodes=typemax(Int32),max_facets=typemax(Int32),
                   max_file_bytes=typemax(Int))
     caller="read_stl"
@@ -1362,29 +1375,24 @@ function _read_stl_welded(path; merge_tol=1e-9,
                           ceiling=Int(typemax(Int32)))
     file_limit=_io_limit(max_file_bytes,caller,"max_file_bytes")
     try
-        tris_xyz = open(path,"r") do io
+        tris_xyz,firsts,names = open(path,"r") do io
             bytes=filesize(io)
             bytes<=file_limit || throw(ArgumentError(
                 "$caller: file exceeds max_file_bytes=$file_limit"))
             count=_stl_binary_facet_count(io,bytes)
             seekstart(io)
             count===nothing && return _read_stl_ascii(io,facet_limit)
-            count==0 && return NTuple{9,Float64}[]
+            count==0 && return NTuple{9,Float64}[],Int[],String[]
             count<=typemax(Int32) || throw(ArgumentError("read_stl: binary facet count exceeds Int32"))
             count<=facet_limit || throw(ArgumentError(
                 "read_stl: binary facet count $count exceeds max_facets=$facet_limit"))
             return _read_stl_binary(io,Int(count))
         end
         # What a writer leaves for a mesh without surface elements.
-        isempty(tris_xyz) && return Mesh(zeros(3,0)),Int64[]
-        out,corners=_weld_stl_facets(tris_xyz, mtol, node_limit)
-        # Welded STL soups routinely contain non-manifold edges and sliver
-        # triangles (Gmsh keeps them); only invalid indices, non-finite
-        # coordinates and repeated triangles are rejected.
-        d=validate(out;require_manifold_tris=false,allow_degenerate_tris=true)
-        d.ok || throw(ArgumentError(
-            "read_stl: welded surface is invalid — "*join(d.messages,"; ")))
-        return out,corners
+        isempty(tris_xyz) && return Mesh(zeros(3,0)),Int64[],Int[],names,0
+        out,corners,facets=_weld_stl_facets(tris_xyz, mtol, node_limit; bad_triangles)
+        solids=Int[searchsortedlast(firsts,facet) for facet in facets]
+        return out,corners,solids,names,3*length(tris_xyz)
     catch err
         err isa InterruptException && rethrow()
         err isa OutOfMemoryError && rethrow()
@@ -1426,8 +1434,21 @@ end
 # -0.5291129999999999 (examples/simple_geo/sphere-surf.stl).
 _stl_scanf_double(s::AbstractString)=_gm_scanf_double(s)
 
+# Start the solid `name` after `count` facets. A solid without facets gives way
+# to the next one. Names keep their printable ASCII characters as in Gmsh.
+function _stl_solid!(firsts,names,count,name)
+    name=filter(c->' '<=c<='~',name)
+    if !isempty(firsts) && firsts[end]==count+1
+        names[end]=name
+    else
+        push!(firsts,count+1);push!(names,name)
+    end
+    return nothing
+end
+
+# The facets, the index of the first facet of each solid, and the solids' names.
 function _read_stl_ascii(stream::Base.IO,facet_limit::Int=Int(typemax(Int32)))
-    tris = NTuple{9,Float64}[]
+    tris = NTuple{9,Float64}[];firsts=Int[];names=String[]
     verts = NTuple{3,Float64}[]
     infacet=false;inloop=false;solid=false
     for line in eachline(stream)
@@ -1466,20 +1487,27 @@ function _read_stl_ascii(stream::Base.IO,facet_limit::Int=Int(typemax(Int32)))
         elseif tok=="solid" || tok=="endsolid"
             (!infacet&&!inloop) || throw(ArgumentError("read_stl: $tok appeared inside a facet"))
             solid=true
+            if tok=="solid"
+                text=lstrip(line,['\ufeff',' ','\t'])
+                _stl_solid!(firsts,names,length(tris),last(text,max(length(text)-6,0)))
+            end
         else
             throw(ArgumentError("read_stl: unexpected ASCII STL record '$line'"))
         end
     end
     (!infacet&&!inloop&&isempty(verts)) || throw(ArgumentError("read_stl: incomplete ASCII facet"))
     solid || throw(ArgumentError("read_stl: file contains neither a solid nor a facet"))
-    return tris
+    isempty(tris) || (!isempty(firsts) && first(firsts)==1) ||
+        (pushfirst!(firsts,1);pushfirst!(names,""))
+    return tris,firsts,names
 end
 
 function _read_stl_binary(io::Base.IO,total::Int)
-    tris = Vector{NTuple{9,Float64}}(undef,total)
+    tris = Vector{NTuple{9,Float64}}(undef,total);firsts=Int[];names=String[]
     t=0
     while !eof(io)
-        skip(io,80)
+        header=read(io,80)
+        _stl_solid!(firsts,names,t,String(Char.(first(header,something(findfirst(iszero,header),80)-1))))
         count=ltoh(read(io,UInt32))
         count<=total-t || throw(ArgumentError("read_stl: binary facet count changed during read"))
         for _ in 1:Int(count)
@@ -1492,7 +1520,7 @@ function _read_stl_binary(io::Base.IO,total::Int)
         end
     end
     t==total || throw(ArgumentError("read_stl: binary facet count changed during read"))
-    return tris
+    return tris,firsts,names
 end
 
 # Compare an exact represented-coordinate difference with an integer multiple
@@ -1563,13 +1591,15 @@ function _stl_big_cells(diagonal::BigFloat,tol::Float64)
     end
 end
 
-# Welded mesh and, per node, the 1-based corner-stream position of the first
-# corner welded into it. Facets whose corners weld together are skipped like
-# Gmsh's readSTL does (`Skipping degenerated triangle`), and the nodes only
-# they used are dropped, as Gmsh deletes unused vertices.
+# Welded mesh, per node the 1-based corner-stream position of the first corner
+# welded into it, and per triangle the index of its facet. Facets whose corners
+# weld together are skipped like Gmsh's readSTL does (`Skipping degenerated
+# triangle`), as are the ones that `bad_triangles` names (see
+# `_read_stl_welded`), and the nodes only they used are dropped, as Gmsh deletes
+# unused vertices.
 function _weld_stl_facets(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
-                          node_limit::Int=Int(typemax(Int32)))
-    isempty(tris_xyz) && return Mesh(Matrix{Float64}(undef, 3, 0)),Int64[]
+                          node_limit::Int=Int(typemax(Int32)); bad_triangles::Real=0)
+    isempty(tris_xyz) && return Mesh(Matrix{Float64}(undef, 3, 0)),Int64[],Int32[]
     length(tris_xyz)<=typemax(Int32) || throw(ArgumentError("read_stl: facet count exceeds Int32"))
     # bbox diagonal → absolute tolerance for quantization
     lo = (Inf,Inf,Inf); hi = (-Inf,-Inf,-Inf)
@@ -1658,8 +1688,11 @@ function _weld_stl_facets(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
         return id
     end
     tris = Matrix{Int32}(undef, 3, length(tris_xyz))
+    facets = Vector{Int32}(undef,length(tris_xyz))
     ntri = 0
     ncollapsed = 0
+    nrepeated = 0
+    seen = Set{NTuple{3,Int32}}()
     for (f,t) in enumerate(tris_xyz)
         base=Int64(3*(f-1))
         a = getid((t[1],t[2],t[3]),base+1); b = getid((t[4],t[5],t[6]),base+2)
@@ -1668,13 +1701,30 @@ function _weld_stl_facets(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
             ncollapsed += 1
             continue
         end
+        if bad_triangles>=1
+            low,high=minmax(a,b)
+            key=c<low ? (c,low,high) : c<high ? (low,c,high) : (low,high,c)
+            if key in seen
+                nrepeated += 1
+                continue
+            end
+            push!(seen,key)
+            if bad_triangles>=2
+                u=(xs[b]-xs[a],ys[b]-ys[a],zs[b]-zs[a])
+                v=(xs[c]-xs[a],ys[c]-ys[a],zs[c]-zs[a])
+                if hypot(u[2]*v[3]-u[3]*v[2],u[3]*v[1]-u[1]*v[3],u[1]*v[2]-u[2]*v[1])/2<reltol^2
+                    ncollapsed += 1
+                    continue
+                end
+            end
+        end
         ntri += 1
-        tris[1,ntri]=a; tris[2,ntri]=b; tris[3,ntri]=c
+        tris[1,ntri]=a; tris[2,ntri]=b; tris[3,ntri]=c; facets[ntri]=f
     end
+    nrepeated>0 && @warn "read_stl: skipped $nrepeated repeated facet(s)"
     keep=trues(length(xs))
     if ncollapsed>0
-        @warn "read_stl: skipped $ncollapsed degenerate facet(s) whose corners " *
-            "weld together under merge_tol=$reltol"
+        @warn "read_stl: skipped $ncollapsed degenerate facet(s) under merge_tol=$reltol"
         fill!(keep,false)
         @inbounds for j in 1:ntri, k in 1:3
             keep[tris[k,j]]=true
@@ -1696,7 +1746,7 @@ function _weld_stl_facets(tris_xyz::Vector{NTuple{9,Float64}}, reltol::Real,
             tris[k,j]=rows[tris[k,j]]
         end
     end
-    return Mesh(coords; tris=tris[:, 1:ntri]),labels
+    return Mesh(coords; tris=tris[:, 1:ntri]),labels,resize!(facets,ntri)
 end
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -13400,11 +13450,11 @@ function _with_mesh_bridge(f,path,model,context,caller)
     surface=stl || _foreign_surface(path) ? _stl_merge_surface_tag(model) : 1
     unv_groups=_unv_extra_groups(path)
     names=Dict{Tuple{Int,Int},String}()
-    # Gmsh's OpenFile hands readSTL `Geometry.Tolerance` as the welding
-    # tolerance relative to the bounding-box diagonal.
+    solids=String[];corners=0
     if stl
-        node_labels,coords,records=_stl_bridge_records(path,surface;
-            merge_tol=option("Geometry","Tolerance",1e-8))
+        node_labels,coords,records,solids,corners=_stl_bridge_records(path,surface;
+            merge_tol=option("Geometry","Tolerance",1e-8),
+            bad_triangles=option("Mesh","StlRemoveBadTriangles",0.0))
     else
         node_labels,coords,records,names=_read_foreign_records(path,caller;unv_groups,surface,
             read_unv_groups=!iszero(option("Mesh","ReadGroupsOfElements",1.0)),
@@ -13421,6 +13471,12 @@ function _with_mesh_bridge(f,path,model,context,caller)
         rm(bridge;force=true)
     end
     _unv_restore_groups!(model,unv_groups)
+    if stl
+        # Gmsh numbers every corner of the file, those of welded and skipped
+        # facets included.
+        context.mesh_node_max=UInt64(offsets.node_offset+corners)
+        _stl_name_surfaces!(model,surface,solids)
+    end
     return nothing
 end
 
@@ -13752,11 +13808,16 @@ function write_meshb(path,input_mesh;version::Integer=0)
     return path
 end
 
-function _stl_bridge_records(path,tag::Integer;merge_tol::Real)
+# The nodes and triangles of an STL file for the import of an MSH file, the names
+# of its solids and the number of its corners. Each solid makes a Surface, from
+# `tag` on. `merge_tol` is `Geometry.Tolerance`, which Gmsh's OpenFile hands to
+# readSTL as the welding tolerance relative to the bounding-box diagonal, and
+# `bad_triangles` is `Mesh.StlRemoveBadTriangles`.
+function _stl_bridge_records(path,tag::Integer;merge_tol::Real,bad_triangles::Real)
     # Gmsh's readSTL makes one MVertex per facet corner, numbered in file
     # order, keeps the first at each position and deletes the others, so a
     # node's number is the index of the first corner at its position.
-    mesh,node_labels=_read_stl_welded(path;merge_tol)
+    mesh,node_labels,solids,names,corners=_read_stl_welded(path;merge_tol,bad_triangles)
     nn=nnodes(mesh)
     coords=Vector{Float64}(undef,3*nn)
     @inbounds for i in 1:nn
@@ -13766,8 +13827,20 @@ function _stl_bridge_records(path,tag::Integer;merge_tol::Real)
     end
     records=_TextMeshCell[_TextMeshCell(Int64(i),2,
         Int32[mesh.tris[1,i],mesh.tris[2,i],mesh.tris[3,i]],
-        Int64(tag),Int64(0)) for i in axes(mesh.tris,2)]
-    return node_labels,coords,records
+        Int64(tag)+solids[i]-1,Int64(0)) for i in axes(mesh.tris,2)]
+    # A solid whose facets are all left out has no Surface to name.
+    used=falses(length(names));used[solids].=true
+    names[.!used].=""
+    return node_labels,coords,records,names,corners
+end
+
+# A solid's name becomes the name of its Surface.
+function _stl_name_surfaces!(model,tag::Integer,names)
+    mod=getfield(parentmodule(@__MODULE__),:Model)
+    for (k,name) in enumerate(names)
+        isempty(name) || mod.set_entity_name!(model,2,Int(tag)+k-1,name)
+    end
+    return nothing
 end
 
 # `GModel::readSTL` numbers a merged surface `getMaxElementaryNumber(2) + 1`:
