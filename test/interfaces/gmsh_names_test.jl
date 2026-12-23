@@ -902,6 +902,59 @@ end
     end
 end
 
+# The functions of gmsh.model.mesh.field: types, tags, options and what they are before
+# they are set. Values are Gmsh 4.15.2's.
+@testset "field types, tags, options and defaults" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        F = gmsh.model.mesh.field
+        @test_throws ArgumentError F.add("Foo")
+        @test [F.add("Box"),F.add("Attractor",5),F.add("Ball"),F.add("Threshold",0)] == [1,5,2,0]
+        @test F.list() == [0,1,2,5] && F.getType(5) == "Distance"
+        F.remove(1);@test F.add("MathEval") == 1
+        for (tag,option,value) in ((2,"VIn",1e22),(2,"Radius",0),(5,"Sampling",20),(0,"DistMin",1),
+                (0,"LcMax",1),(0,"Sigmoid",0))
+            @test F.getNumber(tag,option) == value
+        end
+        @test F.getString(1,"F") == "F2 + Sin(z)" && isempty(F.getNumbers(5,"PointsList"))
+        for call in (()->F.getNumber(2,"Foo"),()->F.setNumber(2,"Foo",1),()->F.setNumbers(2,"PointsList",[1]),
+                ()->F.setString(1,"G","x"),()->F.getNumber(9,"VIn"))
+            @test_throws ArgumentError call()
+        end
+        # Several names for one variable, whole numbers and flags.
+        F.setNumber(5,"Sampling",10.7);@test F.getNumber(5,"NumPointsPerCurve") == 10
+        F.setNumber(5,"NNodesByEdge",50);F.setNumber(5,"Sampling",30)
+        @test F.getNumber(5,"NNodesByEdge") == 30
+        F.setNumbers(5,"NodesList",[4,2]);@test F.getNumbers(5,"PointsList") == [4,2]
+        F.setNumber(0,"Sigmoid",5);@test F.getNumber(0,"Sigmoid") == 1
+        # A value of another kind is reported and not stored.
+        @test_logs (:warn,r"'F' is not a number") match_mode=:any F.setNumber(1,"F",3)
+        @test F.getString(1,"F") == "F2 + Sin(z)"
+        @test_logs (:warn,r"'VIn' is not a string") match_mode=:any F.setString(2,"VIn","3")
+        @test F.getNumber(2,"VIn") == 1e22
+        # The option that was set last counts for the mesh as well.
+        mesh = gmsh.model.mesh
+        gmsh.clear();gmsh.model.occ.addRectangle(0,0,0,1,1);gmsh.model.occ.synchronize()
+        F.add("MathEval",1);F.setString(1,"F","5");F.add("Threshold",2)
+        F.setNumber(2,"InField",1);F.setNumber(2,"DistMin",10);F.setNumber(2,"DistMax",20)
+        F.setAsBackgroundMesh(2)
+        for (option,value,nodes) in (("SizeMin",0.1,9),("LcMin",0.05,19),("SizeMin",0.1,9),("LcMin",0.05,19))
+            F.setNumber(2,option,value);mesh.clear();mesh.generate(1)
+            @test length(mesh.getNodes(1,1)[1]) == nodes
+        end
+        mktempdir() do directory
+            path = joinpath(directory,"alias.geo")
+            write(path,"SetFactory(\"OpenCASCADE\");Rectangle(1)={0,0,0,1,1};Field[1]=MathEval;Field[1].F=\"5\";\n"*
+                "Field[2]=Threshold;Field[2].InField=1;Field[2].DistMin=10;Field[2].DistMax=20;Background Field=2;\n"*
+                "Field[2].SizeMin=0.1;Field[2].LcMin=0.05;Field[2].SizeMin=0.1;\n")
+            gmsh.open(path);mesh.generate(1);@test length(mesh.getNodes(1,1)[1]) == 9
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
 # What `geo.synchronize`, a script and `removeConstraints` make of the attributes that
 # `geo.mesh` declares and `mesh` sets. Element types are Gmsh 4.15.2's.
 @testset "meshing attributes and synchronization" begin

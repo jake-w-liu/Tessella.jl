@@ -11247,14 +11247,12 @@ function _field_add(field_type,tag=-1)
     caller="API.field.add"
     field_type isa AbstractString || throw(ArgumentError(
         "$caller: fieldType must be a string"))
-    isempty(field_type) && throw(ArgumentError(
-        "$caller: fieldType must not be empty"))
+    field_type in IO._GEO_FIELD_KINDS || throw(ArgumentError(
+        "$caller: Unknown field type \"$field_type\""))
     value=_mesh_query_integer(tag,caller,"tag")
     return lock(STATE_LOCK) do
         _model_locked()
         allocated=_field_alloc_tag(value)
-        allocated<1 && throw(ArgumentError(
-            "$caller: tag must be positive"))
         allocated>typemax(Int32) && throw(ArgumentError(
             "$caller: tag is out of range"))
         haskey(FIELD_SPECS[],allocated) && throw(ArgumentError(
@@ -11266,9 +11264,10 @@ function _field_add(field_type,tag=-1)
     end
 end
 
+# `FieldManager::newId`: the first free one.
 function _field_alloc_tag(value::Int)
-    value>=1 && return value
-    candidate=FIELD_TAG_MAX[]+1
+    value>=0 && return value
+    candidate=1
     while haskey(FIELD_SPECS[],candidate)
         candidate+=1
     end
@@ -11297,65 +11296,91 @@ end
 function _field_get_type(tag)
     return lock(STATE_LOCK) do
         _model_locked()
-        _session_field(tag,"API.field.get_type").kind
+        kind=_session_field(tag,"API.field.get_type").kind
+        last(get(IO._GEO_FIELD_OPTIONS,kind,(Set{String}(),kind)))
     end
 end
 
-function _field_set_option(tag,name,value::AbstractString,caller::AbstractString)
+# An option of a field: the field, the variable that the name stands for, what the variable
+# holds (:number, :string or :list), and its text if any of its names was assigned, else
+# `nothing`.
+function _field_option(tag,name,caller::AbstractString)
+    name isa AbstractString || throw(ArgumentError("$caller: option must be a string"))
+    field=_session_field(tag,caller)
+    members,class=IO._GEO_FIELD_OPTIONS[field.kind]
+    name in members || throw(ArgumentError(
+        "$caller: Unknown option '$name' in field $tag of type '$class'"))
+    variable=IO._geo_field_variable(name)
+    holds=variable in IO._GEO_FIELD_RAW_OPTIONS ? :string :
+        variable in IO._GEO_FIELD_FLOAT_LIST_OPTIONS ||
+        variable in IO._GEO_FIELD_INTEGER_LIST_OPTIONS ? :list : :number
+    assigned=findlast(other->IO._geo_field_variable(other)==variable,field.order)
+    return field,variable,holds,assigned===nothing ? nothing : field.options[field.order[assigned]]
+end
+
+function _field_default(field,variable)
+    class=last(IO._GEO_FIELD_OPTIONS[field.kind])
+    # `CTX::instance()->lc / 1e4`, and another factor for the Hessian.
+    variable=="Delta" && return Model._model_lc(_model_locked())/1e4*(class=="MaxEigenHessian" ? sqrt(12.0) : 1.0)
+    return get(get(IO._GEO_FIELD_DEFAULTS,class,Dict{String,Union{Float64,String}}()),variable,nothing)
+end
+
+# As in Gmsh, a value of another kind is reported and not stored.
+function _field_set_option(tag,name,holds::Symbol,text,caller::AbstractString)
     return lock(STATE_LOCK) do
         _model_locked()
-        field=_session_field(tag,caller)
+        field,variable,actual,_=_field_option(tag,name,caller)
+        if actual!==holds
+            @warn "Field option '$name' is not a $holds"
+            return nothing
+        end
         key=String(name)
-        haskey(field.options,key) || push!(field.order,key)
-        field.options[key]=String(value)
+        filter!(!=(key),field.order);push!(field.order,key)
+        field.options[key]=text(variable)
         return nothing
+    end
+end
+
+function _field_get_option(convert,tag,name,holds::Symbol,empty,caller::AbstractString)
+    return lock(STATE_LOCK) do
+        _model_locked()
+        field,variable,actual,raw=_field_option(tag,name,caller)
+        if actual!==holds
+            @warn "Field option '$name' is not a $holds"
+            return empty
+        end
+        raw===nothing && return something(_field_default(field,variable),empty)
+        return convert(raw)
     end
 end
 
 function _field_set_number(tag,name,value)
     caller="API.field.set_number"
-    name isa AbstractString || throw(ArgumentError(
-        "$caller: option must be a string"))
     numeric=_mesh_query_coordinate(value,caller,"value")
-    return _field_set_option(tag,name,string(numeric),caller)
+    return _field_set_option(tag,name,:number,variable->string(
+        variable in IO._GEO_FIELD_BOOLEAN_OPTIONS ? Float64(numeric!=0) :
+        variable in IO._GEO_FIELD_INTEGER_OPTIONS ? trunc(numeric) : numeric),caller)
 end
 
 function _field_get_number(tag,name)
     caller="API.field.get_number"
-    name isa AbstractString || throw(ArgumentError(
-        "$caller: option must be a string"))
-    return lock(STATE_LOCK) do
-        _model_locked()
-        raw=get(_session_field(tag,caller).options,String(name),nothing)
-        raw===nothing && return 0.0
-        value=tryparse(Float64,raw)
-        return value===nothing ? 0.0 : value
+    return _field_get_option(tag,name,:number,0.0,caller) do raw
+        something(tryparse(Float64,raw),0.0)
     end
 end
 
 function _field_set_string(tag,name,value)
     caller="API.field.set_string"
-    name isa AbstractString || throw(ArgumentError(
-        "$caller: option must be a string"))
     value isa AbstractString || throw(ArgumentError(
         "$caller: value must be a string"))
-    return _field_set_option(tag,name,value,caller)
+    return _field_set_option(tag,name,:string,_->String(value),caller)
 end
 
-function _field_get_string(tag,name)
-    caller="API.field.get_string"
-    name isa AbstractString || throw(ArgumentError(
-        "$caller: option must be a string"))
-    return lock(STATE_LOCK) do
-        _model_locked()
-        get(_session_field(tag,caller).options,String(name),"")
-    end
-end
+_field_get_string(tag,name)=
+    _field_get_option(identity,tag,name,:string,"","API.field.get_string")
 
 function _field_set_numbers(tag,name,values)
     caller="API.field.set_numbers"
-    name isa AbstractString || throw(ArgumentError(
-        "$caller: option must be a string"))
     (values isa AbstractVector || values isa Tuple) || throw(ArgumentError(
         "$caller: values must be a vector"))
     items=String[]
@@ -11364,17 +11389,12 @@ function _field_set_numbers(tag,name,values)
         push!(items,isinteger(numeric) ? string(Int(numeric)) :
               string(numeric))
     end
-    return _field_set_option(tag,name,"{"*join(items,",")*"}",caller)
+    return _field_set_option(tag,name,:list,_->"{"*join(items,",")*"}",caller)
 end
 
 function _field_get_numbers(tag,name)
     caller="API.field.get_numbers"
-    name isa AbstractString || throw(ArgumentError(
-        "$caller: option must be a string"))
-    return lock(STATE_LOCK) do
-        _model_locked()
-        raw=get(_session_field(tag,caller).options,String(name),nothing)
-        raw===nothing && return Float64[]
+    return _field_get_option(tag,name,:list,Float64[],caller) do raw
         items=_geo_split_list_or_argerr(raw,caller)
         result=Float64[]
         for item in items
@@ -12827,11 +12847,11 @@ list()=_field_list()
 get_type(tag)=_field_get_type(tag)
 "Set numeric `option` of field `tag` to `value`."
 set_number(tag,option,value)=_field_set_number(tag,option,value)
-"Return numeric `option` of field `tag` (0 if unset)."
+"Return numeric `option` of field `tag`."
 get_number(tag,option)=_field_get_number(tag,option)
 "Set string `option` of field `tag` to `value`."
 set_string(tag,option,value)=_field_set_string(tag,option,value)
-"Return string `option` of field `tag` (empty if unset)."
+"Return string `option` of field `tag`."
 get_string(tag,option)=_field_get_string(tag,option)
 "Set numeric-list `option` of field `tag` to `values`."
 set_numbers(tag,option,values)=_field_set_numbers(tag,option,values)
