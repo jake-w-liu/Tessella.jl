@@ -91,7 +91,7 @@ using ..IO: _geo_split_list, _geo_split_range, _geo_range_count
 using ..IO: _geo_numeric_list_terms, _geo_numeric_list_values
 using ..IO: _geo_signed_gmsh_int_value
 using ..IO: _geo_store_option_number!, _GEO_NUMBER_OPTION_TABLE, _GEO_STRING_OPTION_TABLE,
-            _GEO_COLOR_OPTION_NAMES
+            _GEO_COLOR_OPTION_TABLE, _GEO_COMPUTED_OPTIONS, _geo_option_name, _timed_mesh
 using ..IO: _GEO_SIDE_EFFECT_SYMBOLS
 using ..IO: _MAX_GEO_LIST_ITEMS, _MAX_GEO_SCAN_NESTING, _MAX_GEO_STATEMENT_BYTES
 using ..IO: _geo_context_set_scalar!, _geo_context_set_list!
@@ -103,7 +103,7 @@ using ..IO: _geo_allocator_observe_statement!,_geo_allocator_resync_model!,
             _geo_allocator_resync_builtin_model!
 using ..IO: _geo_allocator_delete_entities!, _geo_allocator_reset_model!
 using ..IO: _GEO_SHAPE_DEFINITION_DIMS, _geo_statement_marks_internals
-using ..IO: _geo_allocator_set_factory!
+using ..IO: _geo_allocator_set_factory!, _geo_first_entity_base
 using ..IO: _geo_context_forget!
 using ..IO: _geo_physical_declaration, _geo_physical_kind_dim
 using ..IO: _geo_exec_assignment!, _geo_eval_string, _geo_symbol_name
@@ -956,10 +956,8 @@ function _geo_execution_params(model,context,params)
     options=something(context.scan_options,Dict{String,Float64}())
     get_option(key,default)=get(options,key,default)
     seed=haskey(options,"Mesh.RandomSeed") ? _gmsh_random_seed(options["Mesh.RandomSeed"]) : 0
-    fan=5
-    for key in ("Mesh.BoundaryLayerFanElements","Mesh.BoundaryLayerFanPoints")
-        haskey(options,key) && (fan=_gmsh_int_option(options[key],key))
-    end
+    key="Mesh.BoundaryLayerFanElements"
+    fan=haskey(options,key) ? _gmsh_int_option(options[key],key) : 5
     groups=Dict{Tuple{Int,Int},String}(key=>name for (key,name) in model.physical_names
         if !isempty(name))
     return GeoParams(get_option("Mesh.MeshSizeMin",NaN),get_option("Mesh.MeshSizeMax",NaN),
@@ -4843,6 +4841,10 @@ end
 _geo_auto_coherence(context::_GeoNumericContext) =
     trunc(Int,something(_geo_option_number(context,"Geometry",0,"AutoCoherence"),1.0))
 
+# Whether `Extrude` lists have the lateral entities.
+_geo_extrude_return_lateral(context::_GeoNumericContext) = !iszero(something(
+    _geo_option_number(context,"Geometry",0,"ExtrudeReturnLateralEntities"),1.0))
+
 # `Geometry.ExtrudeSplinePoints` (default 5) — the generatrix subdivision
 # count for twist extrusions, `(int)`-cast like the option callback.
 _geo_extrude_spline_points(context::_GeoNumericContext) = trunc(Int,
@@ -5571,7 +5573,7 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
             # `Geometry.ExtrudeReturnLateralEntities` — the connector
             # generatrices. Upstream compares `abs(record tag)` against the
             # *signed* input, so a negative generatrix keeps its own `-tag`.
-            iszero(context.extrude_return_lateral) && continue
+            _geo_extrude_return_lateral(context) || continue
             for g in m.loops[only(m.surfaces[surf])]
                 (abs(g)==c || abs(g)==abs(top)) || emit(g,1)
             end
@@ -5586,7 +5588,7 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
             # tag equals the *signed* input or the chapeau, by absolute
             # record tag. A negative source passes its own `abs` filter
             # upstream, so the source face itself is listed as a lateral.
-            iszero(context.extrude_return_lateral) && continue
+            _geo_extrude_return_lateral(context) || continue
             for s in vcat(-abs(is),top_out,laterals)
                 s2=get(maps.surfaces,abs(s),abs(s))
                 (s2==is || s2==top_out || !haskey(m.surfaces,s2)) &&
@@ -5800,18 +5802,18 @@ function _geo_exec_extrude_run!(m::GeoModel,entities,params,blmeta,delta,
     end
     tags=revolve===nothing ?
         extrude_entities!(m,entities,delta;params=params,
-            return_lateral=context.extrude_return_lateral,caller=caller,
+            return_lateral=_geo_extrude_return_lateral(context),caller=caller,
             auto_coherence=_geo_auto_coherence(context)) :
         revolve.kind===:twist ?
         twist_entities!(m,entities,revolve.axis,revolve.origin,
             revolve.delta,revolve.angle;
             spline_points=_geo_extrude_spline_points(context),
             params=params,
-            return_lateral=context.extrude_return_lateral,caller=caller,
+            return_lateral=_geo_extrude_return_lateral(context),caller=caller,
             auto_coherence=_geo_auto_coherence(context)) :
         revolve_entities!(m,entities,revolve.axis,revolve.origin,
             revolve.angle;params=params,
-            return_lateral=context.extrude_return_lateral,caller=caller,
+            return_lateral=_geo_extrude_return_lateral(context),caller=caller,
             auto_coherence=_geo_auto_coherence(context))
     context.geo_changed=true
     return Float64.(tags)
@@ -8069,10 +8071,7 @@ end
 # the model counters from the *current* option values.
 function _geo_reset_geometry_counters!(m::GeoModel,
                                        context::_GeoNumericContext)
-    entity_base=max(_geo_signed_gmsh_int_value(
-        something(_geo_option_number(
-            context,"Geometry",0,"FirstEntityTag"),1.0),
-        "Geometry.FirstEntityTag"),1)-1
+    entity_base=_geo_first_entity_base(context)
     physical_base=max(_geo_signed_gmsh_int_value(
         something(_geo_option_number(
             context,"Geometry",0,"FirstPhysicalTag"),1.0),
@@ -8513,8 +8512,14 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
         m.meshing.recombine_3d_level=0
         m.meshing.recombine_3d_conformity=0
         m.meshing.lc_extend_from_boundary=1
-        context.extrude_return_lateral=true
-        empty!(context.option_strings);empty!(context.option_numbers)
+        callback=context.native_numeric_option_callback
+        for (family,index,member) in collect(keys(context.option_numbers))
+            "$family.$member" in _GEO_COMPUTED_OPTIONS && continue
+            delete!(context.option_numbers,(family,index,member))
+            callback===nothing ||
+                callback(family,member,_GEO_NUMBER_OPTION_TABLE[family][member])
+        end
+        empty!(context.option_strings)
         empty!(context.option_colors);_geo_view_option(:_geo_reset_view_options!,context)
         return 0
     elseif name=="Meshes"
@@ -9917,23 +9922,6 @@ function _exec_line!(m::GeoModel,line::AbstractString,
     elseif startswith(line,"Coherence")
         throw(ArgumentError(
             "execute_geo: unknown coherence command: $line"))
-    elseif startswith(line,"Geometry.ExtrudeReturnLateralEntities")
-        m2=match(r"^Geometry\.ExtrudeReturnLateralEntities\s*=\s*(.*?)\s*;?\s*$",
-                 line)
-        m2===nothing && throw(ArgumentError(
-            "unrecognized statement: $line"))
-        vals=_geo_numeric_list_values(strip(m2[1]),context,
-                                      "Geometry.ExtrudeReturnLateralEntities")
-        length(vals)==1 || throw(ArgumentError(
-            "Geometry.ExtrudeReturnLateralEntities expects a scalar value"))
-        # `opt_geometry_extrude_return_lateral` stores `(int)val`, which reads
-        # back verbatim and gates the lateral entities of `Extrude` lists.
-        _geo_store_option_number!(context,"Geometry",0,
-            "ExtrudeReturnLateralEntities",vals[1],
-            "execute_geo: Geometry.ExtrudeReturnLateralEntities")
-        context.extrude_return_lateral=!iszero(something(_geo_option_number(
-            context,"Geometry",0,"ExtrudeReturnLateralEntities"),1.0))
-        return
     elseif (fm=match(r"^Field\s*\[\s*(.*?)\s*\]\s*=\s*([A-Za-z][A-Za-z0-9_]*)\s*;?$",
                      line))!==nothing
         # `Field[i] = Kind` — `FieldManager::newField` semantics on the live
@@ -9985,7 +9973,7 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         # The grammar syncs the internals (when changed) before switching
         # kernels so merged tags cannot clash.
         Base.inferencebarrier(_geo_sync_physical_view_if_changed!)(m,context)
-        Base.inferencebarrier(_geo_exec_set_factory!)(mm.captures[1],context,allocator_state)
+        Base.inferencebarrier(_geo_exec_set_factory!)(mm.captures[1],m,context,allocator_state)
         return
     elseif (mm=match(r"^DefineConstant\s*\[\s*(.*?)\s*\]\s*;?\s*$",line)) !== nothing
         Base.inferencebarrier(_geo_exec_define_constants!)(context,mm.captures[1])
@@ -10238,7 +10226,7 @@ const _GEO_COMMAND_WORDS=Set((
 # `SetFactory("OpenCASCADE"|"Built-in")` — switches the active kernel and
 # carries per-dimension tag counters to `max(this, other)` like Gmsh's
 # `setMaxTag` sync on the switch.
-function _geo_exec_set_factory!(raw::AbstractString,
+function _geo_exec_set_factory!(raw::AbstractString,m::GeoModel,
                                 context::_GeoNumericContext,
                                 allocator_state)
     caller="execute_geo: SetFactory"
@@ -10247,7 +10235,10 @@ function _geo_exec_set_factory!(raw::AbstractString,
     factory=="OpenCASCADE" || factory in ("Built-in","Gmsh") ||
         _geo_yywarn!(context,
             "Unknown factory \"$factory\" - using \"Built-in\" instead")
-    _geo_allocator_set_factory!(allocator_state,factory)
+    base=factory=="OpenCASCADE" && !allocator_state.occ_active &&
+        all(iszero,m.occ_kernel.maxima) ? _geo_first_entity_base(context) : 0
+    _geo_allocator_set_factory!(allocator_state,factory,base)
+    m.next_tag .= max.(m.next_tag,base)
     return nothing
 end
 
@@ -10785,11 +10776,11 @@ function _geo_parse_color_expr(s::AbstractString,context::_GeoNumericContext,
             _geo_int_value(_geo_eval_numeric(cm.captures[2],context,
                 "$caller color index"),"$caller color index")
         rest=String(cm.captures[4])
-        names=get(_GEO_COLOR_OPTION_NAMES,family,nothing)
-        if names===nothing || !(member in names)
+        table=get(_GEO_COLOR_OPTION_TABLE,family,nothing)
+        if table===nothing || !haskey(table,member)
             context.soft_unknown_reads || throw(ArgumentError(
                 "$caller: Unknown color option '$family.$member'"))
-            names===nothing ? _geo_msg_error!(context,
+            table===nothing ? _geo_msg_error!(context,
                 "Unknown color option category '$family'") :
                 _geo_msg_error!(context,
                     "Unknown color option '$family.$member'")
@@ -10830,10 +10821,7 @@ end
 
 # Generation-scoped `Mesh.*` options are upstream global CTX state read at
 # mesh time; mirror them into the model's meshing attributes before every
-# generation so `Mesh n` statements see the current option values. The
-# `MeshSizeFactor`/`CharacteristicLengthFactor` alias mirror in
-# `_geo_store_option_number!` keeps a single `lcFactor` visible under both
-# names, so reading either here picks up writes to the other.
+# generation so `Mesh n` statements see the current option values.
 function _geo_sync_mesh_algorithms!(m::GeoModel,context::_GeoNumericContext)
     m.meshing.algorithm_2d=_geo_signed_gmsh_int_value(something(
         _geo_option_number(context,"Mesh",0,"Algorithm"),6.0),
@@ -10853,7 +10841,7 @@ function _geo_sync_meshing_options!(m::GeoModel,context::_GeoNumericContext)
     m.meshing.flexible_transfinite=!iszero(something(
         _geo_option_number(context,"Mesh",0,"FlexibleTransfinite"),0.0))
     m.meshing.lc_factor=something(
-        _geo_option_number(context,"Mesh",0,"CharacteristicLengthFactor"),1.0)
+        _geo_option_number(context,"Mesh",0,"MeshSizeFactor"),1.0)
     m.meshing.aniso_max=something(
         _geo_option_number(context,"Mesh",0,"AnisoMax"),1e33)
     m.meshing.recombine_all=!iszero(something(
@@ -11105,8 +11093,8 @@ end
 # is missing parameters (upstream's `old < 1` arm).
 include("GeoDim01Completion.jl")
 
-_geo_mesh_model(m::GeoModel,dim::Int,context::_GeoNumericContext)=
-    Model._model_mesh_lc_scope(()->_geo_mesh_model_pass(m,dim,context))
+_geo_mesh_model(m::GeoModel,dim::Int,context::_GeoNumericContext)=_timed_mesh(
+    ()->Model._model_mesh_lc_scope(()->_geo_mesh_model_pass(m,dim,context)))
 
 function _geo_mesh_model_pass(m::GeoModel,dim::Int,context::_GeoNumericContext)
     context.native_element_lookup_receipt=nothing
@@ -14616,46 +14604,36 @@ function _geo_exec_save!(m::GeoModel,path::AbstractString,
     return nothing
 end
 
-# The statements `PrintOptions(…, diff)` writes for `Save "x.opt"`: every
-# stored option that differs from its compiled-in default. Tessella stores no
-# window, graphics or build information, so those lines do not appear.
-function _geo_changed_option_lines(context::_GeoNumericContext)
-    prefix(family,index)=family=="View" ? "View[$index]." : family*"."
-    # The options of a view are with the view.
-    strings=copy(context.option_strings);numbers=copy(context.option_numbers)
-    colors=copy(context.option_colors)
-    nviews=length(get(_GEO_EXEC_VIEWS,context,()))
-    numbers[("PostProcessing",0,"NbViews")]=nviews
-    for index in 0:nviews-1
-        for member in keys(_GEO_STRING_OPTION_TABLE["View"])
-            strings[("View",index,member)]=_geo_option_string(context,"View",index,member,"")
+# The statements `PrintOptions(…, diff)` writes into an `.opt` file: every
+# option that differs from its default, under its present name. `read(kind,
+# family,index,member)` gives the values, `nviews` is the number of views.
+function _changed_option_lines(read,nviews)
+    lines=String[]
+    for family in ("General","Geometry","Mesh","Solver","PostProcessing","View","Print"),
+            index in (family=="View" ? (0:nviews-1) : (0:0)),
+            (kind,table) in ((:string,_GEO_STRING_OPTION_TABLE),
+                (:number,_GEO_NUMBER_OPTION_TABLE),(:color,_GEO_COLOR_OPTION_TABLE))
+        haskey(table,family) || continue
+        defaults=table[family]
+        prefix=family=="View" ? "View[$index]." : family*"."
+        for member in sort!(collect(keys(defaults)))
+            _geo_option_name(family,member)==member || continue
+            value=read(kind,family,index,member)
+            value==defaults[member] && continue
+            push!(lines,prefix*(kind===:string ? "$member = \"$value\";" :
+                kind===:number ? "$member = $(@sprintf("%.16g",value));" :
+                "Color.$member = {$(value[1]),$(value[2]),$(value[3])};"))
         end
-        for member in keys(_GEO_NUMBER_OPTION_TABLE["View"])
-            numbers[("View",index,member)]=_geo_option_number(context,"View",index,member)
-        end
-        for (member,color) in _geo_view_option(:_geo_changed_view_colors,context,index)
-            colors[("View",index,member)]=color
-        end
     end
-    lines=Tuple{Int,Int,Int,String,String}[]
-    order=Dict(family=>i for (i,family) in enumerate(
-        ("General","Geometry","Mesh","Solver","PostProcessing","View","Print")))
-    add(family,index,kind,member,text)=haskey(order,family) &&
-        push!(lines,(order[family],index,kind,member,prefix(family,index)*text))
-    for ((family,index,member),value) in strings
-        default=get(get(_GEO_STRING_OPTION_TABLE,family,Dict{String,String}()),member,nothing)
-        value==default || add(family,index,1,member,"$member = \"$value\";")
-    end
-    for ((family,index,member),value) in numbers
-        default=get(get(_GEO_NUMBER_OPTION_TABLE,family,Dict{String,Float64}()),member,nothing)
-        (default===nothing || value==default) ||
-            add(family,index,2,member,"$member = $(@sprintf("%.16g",value));")
-    end
-    for ((family,index,member),(r,g,b,_)) in colors
-        add(family,index,3,member,"Color.$member = {$r,$g,$b};")
-    end
-    return String[last(line) for line in sort!(lines)]
+    return lines
 end
+
+_geo_changed_option_lines(context::_GeoNumericContext)=_changed_option_lines(
+    (kind,family,index,member)->
+        kind===:string ? _geo_option_string(context,family,index,member,"") :
+        kind===:number ? _geo_option_number(context,family,index,member) :
+        _geo_option_color(context,family,index,member),
+    length(get(_GEO_EXEC_VIEWS,context,())))
 
 # Upstream `SystemCallExe` drops the command's result (`CreateProcessW` on
 # Windows, `system` elsewhere), so a command that exits with a nonzero status

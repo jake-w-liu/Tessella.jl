@@ -527,6 +527,12 @@ function _option_name(token::String)
     return false
 end
 
+# `-setnumber` and `-setstring` with an option name are pairs, all other
+# preludes are statements.
+_prelude_statement(prelude::String)=prelude
+_prelude_statement((name,value)::Tuple{String,Float64})="$name = $value;"
+_prelude_statement((name,value)::Tuple{String,String})="$name = \"$value\";"
+
 function _inject_geo(path::String,preludes)
     # Materialize the input with the injected statements in front, in the
     # input's own directory so relative `Merge`/`Include` and file outputs
@@ -545,8 +551,7 @@ function _inject_geo(path::String,preludes)
         open(statements,"w") do io
             push!(created,statements)
             for prelude in preludes
-                prelude isa String && (println(io,prelude);continue)
-                println(io,"$(prelude[1]) = $(prelude[2]);")
+                println(io,_prelude_statement(prelude))
             end
         end
         open(path) do input
@@ -930,7 +935,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
     # `(name, value)` numeric option assignments. On `.geo` inputs both are
     # prepended to the executed source; on non-.geo inputs only the option
     # assignments apply, through `API.option`.
-    preludes=Union{String,Tuple{String,Float64}}[]
+    preludes=Union{String,Tuple{String,Float64},Tuple{String,String}}[]
     # File-list markers: `-open`/`-merge` are persistent modes for following
     # files; `-new` creates a fresh model before the next file, which then
     # merges (a fresh model merge is an open). Bare positional files after
@@ -1239,9 +1244,9 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
                 "tessella: -setstring needs a name"))
             startswith(tokens[i],'-') && throw(ArgumentError(
                 "tessella: -setstring needs a string value"))
-            # Option names and parser variables are both statements for the
-            # `.geo` parser; on non-.geo inputs the session path rejects them.
-            push!(preludes,"$name = $(_escape_geo_string(tokens[i],a));")
+            text=_escape_geo_string(tokens[i],a)
+            _option_name(name) ? push!(preludes,(name,tokens[i])) :
+                push!(preludes,"$name = $text;")
         elseif a in ("-setlist","-setlistofnumbers")
             i+=2;i<=length(tokens) || throw(ArgumentError(
                 "tessella: $a needs a name, a count and values"))
@@ -2113,6 +2118,9 @@ function _session_combined_view(source,name,previous_tags,current_tags)
     return current_tags[replacement]
 end
 
+_set_session_option(name,value::Float64)=API.option(name,value)
+_set_session_option(name,value::String)=API.option_string(name,value)
+
 # Session path: files route through `API.open`/`API.merge`/`API.model.add`,
 # option writes through `API.option`, meshing through `API.mesh.generate`,
 # post-mesh actions through `API.mesh.refine`/`classify_surfaces`/
@@ -2131,61 +2139,13 @@ function _session_main(files,preludes,numeric_options;
         "tessella: -o requires a meshing, conversion or save action"))
     !need_output && output_flags && throw(ArgumentError(
         "tessella: output format flags require a meshing, conversion or save action"))
-    # `Mesh.SaveParametric`/`Mesh.SaveTopology`/`Mesh.HighOrderNumLayers` live
-    # in the `.geo` option table but outside `API.DEFAULT_OPTIONS`; they are
-    # recorded in the session option table directly — so `-setnumber`
-    # preludes behave like session options rather than `.geo` injections.
-    save_option_values=Dict{String,Float64}()
-    session_save_names=("Mesh.SaveParametric","Mesh.SaveTopology",
-                        "Mesh.HighOrderNumLayers","Mesh.PreserveNumberingMsh2")
-    # Options consumed while files are opened/merged must be in `API.OPTIONS`
-    # before the file loop — `Mesh.SwitchElementTags` swaps MSH 2.2
-    # elementary/physical fields during import.
-    session_preopen_names=("Mesh.SwitchElementTags","Mesh.IgnorePeriodicity",
-        "Mesh.MedImportGroupsOfNodes",
-        "Geometry.MatchGeomAndMesh",
-        "Geometry.MatchMeshScaleFactor","Geometry.MatchMeshTolerance")
-    preopen_values=Dict{String,Float64}()
-    # Literal `.geo` statements need a leading `.geo` file; `(name, value)`
-    # option preludes become session options when the session table knows the
-    # name and `.geo` assignments otherwise (`General.NoPopup` and friends).
+    # Options belong to the session and are set before the files are opened.
+    # Other statements need a leading `.geo` file.
     first_is_geo=lowercase(splitext(files[1][1])[2])==".geo"
-    option_preludes=Tuple{String,Float64}[]
-    lines=String[]
-    for prelude in preludes
-        if prelude isa Tuple
-            if prelude[1] in session_preopen_names
-                preopen_values[prelude[1]]=prelude[2]
-            elseif prelude[1] in session_save_names
-                save_option_values[prelude[1]]=prelude[2]
-            elseif haskey(API.DEFAULT_OPTIONS,prelude[1])
-                push!(option_preludes,prelude)
-            else
-                push!(lines,"$(prelude[1]) = $(prelude[2]);")
-            end
-        else
-            push!(lines,prelude)
-        end
-    end
+    lines=String[prelude for prelude in preludes if prelude isa String]
     !first_is_geo && !isempty(lines) && throw(ArgumentError(
         "tessella: -setstring/-setlist/-string/-option inject .geo parser " *
         "input and require a .geo input file"))
-    for (name,value) in numeric_options
-        name in session_preopen_names && (preopen_values[name]=value;continue)
-        name in session_save_names &&
-            (save_option_values[name]=value)
-    end
-    # Session-table options apply through `API.option`; options that live only
-    # in the `.geo` table (`General.NoPopup`, `General.Terminal`) are injected
-    # into a leading `.geo` file and are inert on non-.geo inputs.
-    session_numeric=Dict{String,Float64}()
-    geo_numeric_preludes=Union{String,Tuple{String,Float64}}[]
-    for (name,value) in numeric_options
-        name in session_preopen_names && continue
-        name in session_save_names && continue
-        haskey(API.DEFAULT_OPTIONS,name) ? (session_numeric[name]=value) :
-            push!(geo_numeric_preludes,"$name = $value;")
-    end
     # A STEP format request selects geometry output even without a filename.
     destination=outfile===nothing ?
         (unroll && !(output_format in StepExport.EXTENSIONS) ?
@@ -2218,22 +2178,16 @@ function _session_main(files,preludes,numeric_options;
     # before the last return checks.
     input_errors=String[]
     try
-        for (name,value) in session_numeric
+        for (name,value) in numeric_options
             API.option(name,value)
         end
-        for (name,value) in option_preludes
-            API.option(name,value)
-        end
-        # Options consumed during open/merge (e.g. `Mesh.SwitchElementTags`
-        # steering the MSH 2.2 reader) land before the first file is read.
-        for (name,value) in preopen_values
-            API.OPTIONS[name]=value
+        for prelude in preludes
+            prelude isa Tuple && _set_session_option(prelude...)
         end
         for (index,(file,file_marker)) in enumerate(files)
             source=file
-            injected=vcat(lines,geo_numeric_preludes)
-            if index==1 && first_is_geo && !isempty(injected)
-                temporary=_inject_geo(file,injected)
+            if index==1 && first_is_geo && !isempty(lines)
+                temporary=_inject_geo(file,lines)
                 source=first(temporary)
             end
             # `-new` creates a fresh current model before its file merges —
@@ -2291,11 +2245,6 @@ function _session_main(files,preludes,numeric_options;
             API.option("Mesh.PartitionCreateGhostCells",part_ghosts ? 1.0 : 0.0)
         part_physicals===nothing ||
             API.option("Mesh.PartitionCreatePhysicals",part_physicals ? 1.0 : 0.0)
-        # `.geo`-table options the session table does not declare are stored
-        # directly — the same place `API.option` would have put them.
-        for (name,value) in save_option_values
-            API.OPTIONS[name]=value
-        end
         gen_t0=statreport!==nothing && dim>=2 ? time_ns() : UInt64(0)
         dim>0 && API.mesh.generate(dim)
         if statreport!==nothing && dim>=2

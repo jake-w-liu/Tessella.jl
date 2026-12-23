@@ -36,7 +36,7 @@ function _geo_import_view_seed()
         push!(views,GeoExec._GeoSessionView(tag,_geo_import_copy_view(source,memo)))
     end
     return (;views,originals,memo,maximum=VIEW_TAG_MAX[],next=Ref(VIEW_TAG_MAX[]),
-        options=Dict{Int,Any}())
+        options=Dict{Int,Any}(),session=copy(SESSION_OPTIONS[]))
 end
 
 # Keep the options of the views that a script has read from lists.
@@ -51,7 +51,7 @@ end
 # A view of a script as session data, which shares the options of the view.
 function _geo_session_view(options,source,caller)
     source isa GeoExec._GeoSessionView && return source.data
-    view=_session_view_from_pos(source,caller)
+    view=_session_view_from_pos(source,caller,IO._GeoViewOptions())
     merge!(options.numbers,view.numbers)
     view.numbers=options.numbers;view.strings=options.strings
     return view
@@ -83,7 +83,8 @@ function _geo_import_view_plan(sources,seed,caller)
         end
     end
     removed=Int[tag for tag in keys(seed.originals) if !(tag in tags)]
-    return (;updates,added,removed,maximum=max(seed.next[],maximum(tags;init=seed.maximum)))
+    return (;updates,added,removed,maximum=max(seed.next[],maximum(tags;init=seed.maximum)),
+        session=seed.session)
 end
 
 function _geo_import_publish_views!(plan)
@@ -92,6 +93,7 @@ function _geo_import_publish_views!(plan)
         setfield!(original,field,getfield(staged,field))
     end
     for (tag,view) in plan.added;SESSION_VIEWS[tag]=view;end
+    SESSION_OPTIONS[]=plan.session
     return nothing
 end
 
@@ -113,11 +115,10 @@ function _geo_script_views(context,store,caller)
 end
 
 # View-only operations use the existing API implementations against an owned
-# table, without changing the active model or any source-model identity. A view
-# that the operation makes has the options it was given, and otherwise those
-# that new views start with.
+# table, without changing the active model or any source-model identity. The
+# options are those of the script.
 function _geo_view_operation!(operation,context,store,maximum_tag,caller)
-    saved=copy(SESSION_VIEWS);saved_max=VIEW_TAG_MAX[]
+    saved=copy(SESSION_VIEWS);saved_max=VIEW_TAG_MAX[];saved_options=SESSION_OPTIONS[]
     saved_errors=NATIVE_LOOKUP_QUERY_ERRORS[];saved_message=NATIVE_MSG_LAST_ERROR[]
     try
         empty!(SESSION_VIEWS)
@@ -126,19 +127,15 @@ function _geo_view_operation!(operation,context,store,maximum_tag,caller)
                 _geo_session_view(_geo_view_options(context,source),source,caller)
         end
         VIEW_TAG_MAX[]=maximum_tag
-        previous=Set(SESSION_VIEWS.order)
+        SESSION_OPTIONS[]=_SessionOptions(context.option_strings,context.option_colors,
+            context.view_reference)
         operation()
-        for tag in SESSION_VIEWS.order
-            tag in previous && continue
-            view=SESSION_VIEWS[tag];reference=context.view_reference
-            view.numbers=merge(reference.numbers,view.numbers)
-            view.strings=merge(reference.strings,view.strings)
-        end
         result=_geo_script_views(context,store,caller)
         errors=NATIVE_LOOKUP_QUERY_ERRORS[]>saved_errors ? [NATIVE_MSG_LAST_ERROR[]] : String[]
         return result,VIEW_TAG_MAX[],errors
     finally
         empty!(SESSION_VIEWS);merge!(SESSION_VIEWS,saved);VIEW_TAG_MAX[]=saved_max
+        SESSION_OPTIONS[]=saved_options
         NATIVE_LOOKUP_QUERY_ERRORS[]=saved_errors;NATIVE_MSG_LAST_ERROR[]=saved_message
     end
 end

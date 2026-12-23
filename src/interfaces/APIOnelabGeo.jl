@@ -214,6 +214,7 @@ function _onelab_live_parse_string!(source;filename=nothing)
     seed=_model_merge_seed(model,original,caller)
     context=GeoExec._GeoNumericContext()
     allocator=_onelab_geo_seed_namespace!(context)
+    views=_geo_import_view_seed();_seed_script_options!(context,views.session)
     GeoExec._geo_seed_mesh_context!(context,seed)
     GeoExec._geo_allocator_resync_model!(allocator,model)
     options=copy(OPTIONS);diagnostics=_model_import_diagnostics(options)
@@ -237,7 +238,6 @@ function _onelab_live_parse_string!(source;filename=nothing)
     runner.remote===nothing || (context.native_onelab_action=runner.remote.action)
     context.onelab_numbers=runner.numbers;context.onelab_strings=runner.strings
     context.native_onelab_runner=runner
-    views=_geo_import_view_seed()
     GeoExec._GEO_EXEC_VIEWS[context]=copy(views.views)
     GeoExec._GEO_EXEC_VIEW_MAX[context]=views.maximum
     GeoExec._GEO_EXEC_VIEW_CALLBACK[context]=tag->(views.next[]=max(views.next[],tag);nothing)

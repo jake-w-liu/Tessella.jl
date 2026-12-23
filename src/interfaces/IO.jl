@@ -51,6 +51,7 @@ export read_wrl, WrlFile, read_xao, XaoFile, read_brep, BrepFile
 
 include("GeoColorNames.jl")
 include("GeoOptionTables.jl")
+include("GmshOptionEffects.jl")
 
 # gmsh element type codes we handle. (type => n_nodes)
 const MSH_POINT = 15
@@ -1960,9 +1961,6 @@ mutable struct _GeoNumericContext
     # `Extrude{...}{...}`; `(term_source) -> Vector{Float64}` or `nothing`
     # when the term is not an exec term. `nothing` in pure contexts.
     exec_hook::Any
-    # `Geometry.ExtrudeReturnLateralEntities` (defaults on): controls whether
-    # extrude result lists append the lateral entities.
-    extrude_return_lateral::Bool
     # `.geo` `Function`/`Macro`/`Call` support: each name maps to
     # `(statement_array, body_locs, body_start_index, def_file)` — the array
     # reference keeps `Include`d files' bodies alive for later calls (Gmsh's
@@ -2147,10 +2145,13 @@ mutable struct _GeoNumericContext
     # Session open/merge can abort a script immediately. Batch execution
     # instead accumulates diagnostics for its exit status.
     abort_on_error::Bool
+    # The options without effect that have had their warning. The scripts of a
+    # session share one set.
+    option_warnings::Set{String}
 end
 _GeoNumericContext()=_GeoNumericContext(
     Dict{String,Float64}(),Dict{String,Vector{Float64}}(),Set{String}(),
-    Dict{String,String}(),Dict{String,String}(),0,nothing,true,
+    Dict{String,String}(),Dict{String,String}(),0,nothing,
     Dict{String,
         Tuple{Vector{String},Vector{Tuple{Int,Vector{Int},Vector{Bool}}},
             Int,String}}(),0,
@@ -2167,7 +2168,7 @@ _GeoNumericContext()=_GeoNumericContext(
     Union{Nothing,NodeParameter}[],UInt64(0),UInt64(0),
     true,true,nothing,
     Dict{Int,Any}(),nothing,false,1.0,false,nothing,nothing,nothing,nothing,
-    nothing,nothing,nothing,nothing,Int[],Bool[],0,-1,nothing,"",nothing,Dict{Int,Any}(),false)
+    nothing,nothing,nothing,nothing,Int[],Bool[],0,-1,nothing,"",nothing,Dict{Int,Any}(),false,Set{String}())
 
 # Thrown where the upstream grammar fails to reduce — a bison syntax error.
 # `execute_geo` catches it per statement, records `syntax error (<token>)`
@@ -3143,12 +3144,24 @@ function _geo_allocator_set_max!(state::_GeoTagAllocatorState,
     return nothing
 end
 
+# Where the counters of a new kernel start.
+_geo_first_entity_base(context::_GeoNumericContext)=max(_geo_signed_gmsh_int_value(
+    something(_geo_option_number(context,"Geometry",0,"FirstEntityTag"),1.0),
+    "Geometry.FirstEntityTag"),1)-1
+
 # `SetFactory("OpenCASCADE"|"Built-in")` — switching kernels carries each
 # dimension's counter to `max(this, other)`, matching Gmsh's behavior where
-# both internals track the same physical tag space.
+# both internals track the same physical tag space. The first switch makes the
+# OCC internals, whose counters start at `base`.
 function _geo_allocator_set_factory!(state::_GeoTagAllocatorState,
-                                     factory::AbstractString)
+                                     factory::AbstractString,base::Int=0)
     if factory=="OpenCASCADE"
+        state.occ_active || for field in (:occ_point_max,:occ_curve_max,
+                :occ_surface_max,:occ_volume_max,:occ_curveloop_max,
+                :occ_surfaceloop_max,:occ_point_floor,:occ_curve_floor,
+                :occ_surface_floor,:occ_volume_floor)
+            setfield!(state,field,max(getfield(state,field),base))
+        end
         state.occ_point_max=max(state.occ_point_max,state.builtin_point_max)
         state.occ_curve_max=max(state.occ_curve_max,state.builtin_curve_max)
         state.occ_surface_max=max(state.occ_surface_max,state.builtin_surface_max)
@@ -3371,10 +3384,7 @@ end
 function _geo_allocator_reset_model!(state::_GeoTagAllocatorState,
                                      context::_GeoNumericContext;
                                      fresh::Bool=false)
-    entity_base=max(_geo_signed_gmsh_int_value(
-        something(_geo_option_number(
-            context,"Geometry",0,"FirstEntityTag"),1.0),
-        "Geometry.FirstEntityTag"),1)-1
+    entity_base=_geo_first_entity_base(context)
     physical_base=max(_geo_signed_gmsh_int_value(
         something(_geo_option_number(
             context,"Geometry",0,"FirstPhysicalTag"),1.0),
@@ -5777,8 +5787,7 @@ function _geo_string_dispatch(name::String,rest::String,
         # zero-argument StringExpr tokens and bare string variables
         name=="Today" && return Libc.strftime("%a %b %e %H:%M:%S %Y",time())
         name=="CodeName" && return "Gmsh"
-        name=="GmshExecutableName" &&
-            return joinpath(Sys.BINDIR,Base.julia_exename())
+        name=="GmshExecutableName" && return _geo_program_string("ExecutableFileName","")
         name=="OnelabAction" && return context.native_onelab_action
         name=="CurrentFileName" && return basename(context.file_name)
         if name=="CurrentDirectory" || name=="CurrentDir"
@@ -5940,11 +5949,12 @@ _geo_view_option(name::Symbol,context,arguments...)=Base.invokelatest(
 function _geo_option_string(context::_GeoNumericContext,family::String,
                             index::Int,member::String,caller::AbstractString;
                             warn::Bool=true)
+    member=_geo_option_name(family,member)
     if family=="View"
         value=_geo_view_option(:_geo_view_string,context,index,member)::Union{Nothing,String}
         value===nothing || return value
     end
-    key=(family,index,member)
+    key=(family,0,member)
     haskey(context.option_strings,key) &&
         return context.option_strings[key]
     if !(family in keys(_GEO_STRING_OPTION_TABLE))
@@ -5962,17 +5972,22 @@ function _geo_option_string(context::_GeoNumericContext,family::String,
         _geo_msg_error!(context,"Unknown string option '$family.$member'")
         return ""
     end
-    default=table[member]
-    # `opt_general_filename` returns the model's current file name, not the
-    # stored default.
-    (family=="General" && member=="FileName" && isempty(default)) &&
-        return context.file_name
-    return default
+    "$family.$member" in _GEO_COMPUTED_OPTIONS &&
+        return _geo_program_string(member,context.file_name)
+    return table[member]
 end
+
+# The strings among `_GEO_COMPUTED_OPTIONS`. `Version` is the version of the
+# Gmsh whose language and interface this package has.
+_geo_program_string(member,file_name)=member=="FileName" ? file_name :
+    member=="Version" ? "4.15.2" :
+    member=="ExecutableFileName" ? joinpath(Sys.BINDIR,Base.julia_exename()) :
+    member=="BuildInfo" ? "Tessella $(Base.pkgversion(@__MODULE__)); Julia $VERSION; $(Sys.MACHINE)" : ""
 
 function _geo_set_option_string!(context::_GeoNumericContext,family::String,
                                  index::Int,member::String,value::String,
                                  caller::AbstractString)
+    member=_geo_option_name(family,member)
     if !(family in keys(_GEO_STRING_OPTION_TABLE))
         context.soft_unknown_reads || throw(ArgumentError(
             "$caller: Unknown string option category '$family'"))
@@ -5987,14 +6002,15 @@ function _geo_set_option_string!(context::_GeoNumericContext,family::String,
     end
     family=="View" &&
         return _geo_view_option(:_geo_store_view_string!,context,index,member,value)
-    context.option_strings[(family,index,member)]=value
+    "$family.$member" in _GEO_COMPUTED_OPTIONS && return nothing
+    _geo_warn_option!(context,family,member,value)
+    context.option_strings[(family,0,member)]=value
     return nothing
 end
 
-# `_GEO_STRING_OPTION_TABLE`/`_GEO_NUMBER_OPTION_TABLE`/`_GEO_COLOR_OPTION_NAMES`
+# `_GEO_STRING_OPTION_TABLE`/`_GEO_NUMBER_OPTION_TABLE`/`_GEO_COLOR_OPTION_TABLE`
 # are generated verbatim from Gmsh 4.15.2's `DefaultOptions.h` in
-# `GeoOptionTables.jl`. `General.FileName` is dynamic — handled by the
-# `file_name` sentinel below.
+# `GeoOptionTables.jl`.
 
 function _geo_string_function(name::String,inner::AbstractString,
                               context::_GeoNumericContext,
@@ -7888,11 +7904,12 @@ function _geo_assign_color_option!(context::_GeoNumericContext,family::String,
     index=index_src===nothing ? 0 :
         _geo_int_value(_geo_eval_numeric(index_src,context,
             "$caller color index"),"$caller color index")
-    names=get(_GEO_COLOR_OPTION_NAMES,family,nothing)
-    if names===nothing || !(member in names)
+    member=_geo_option_name(family,member)
+    table=get(_GEO_COLOR_OPTION_TABLE,family,nothing)
+    if table===nothing || !haskey(table,member)
         context.soft_unknown_reads || throw(ArgumentError(
             "$caller: Unknown color option '$family.$member'"))
-        names===nothing &&
+        table===nothing &&
             return _geo_msg_error!(context,
                 "Unknown color option category '$family'")
         return _geo_msg_error!(context,
@@ -7901,14 +7918,17 @@ function _geo_assign_color_option!(context::_GeoNumericContext,family::String,
     color=_geo_color_expr_value(rhs,context,caller)
     family=="View" &&
         return _geo_view_option(:_geo_store_view_color!,context,index,member,color)
-    context.option_colors[(family,index,member)]=color
+    context.option_colors[(family,0,member)]=color
     return nothing
 end
 
 # `ColorOption(GMSH_GET)` of a known option.
-_geo_option_color(context::_GeoNumericContext,family::String,index::Int,member::String)=
-    family=="View" ? _geo_view_option(:_geo_view_color,context,index,member)::NTuple{4,Int} :
-    get(context.option_colors,(family,index,member),(0,0,0,255))
+function _geo_option_color(context::_GeoNumericContext,family::String,index::Int,member::String)
+    member=_geo_option_name(family,member)
+    family=="View" &&
+        return _geo_view_option(:_geo_view_color,context,index,member)::NTuple{4,Int}
+    return get(context.option_colors,(family,0,member),_GEO_COLOR_OPTION_TABLE[family][member])
+end
 
 # `x.ColorTable = {colors}` — Gmsh writes the color table of `View[i]` where
 # `i` is the bracket index (the family name is ignored). `GetColorTable`
@@ -7945,11 +7965,11 @@ function _geo_color_expr_value(rhs::AbstractString,
     if (cm=match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*Color\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)$",
                  s))!==nothing
         family=String(cm.captures[1]);member=String(cm.captures[2])
-        names=get(_GEO_COLOR_OPTION_NAMES,family,nothing)
-        if names===nothing || !(member in names)
+        table=get(_GEO_COLOR_OPTION_TABLE,family,nothing)
+        if table===nothing || !haskey(table,member)
             context.soft_unknown_reads || throw(ArgumentError(
                 "$caller: Unknown color option '$family.$member'"))
-            _geo_msg_error!(context,names===nothing ?
+            _geo_msg_error!(context,table===nothing ?
                 "Unknown color option category '$family'" :
                 "Unknown color option '$family.$member'")
             return (0,0,0,255)
@@ -8091,81 +8111,74 @@ function _geo_option_store_value(family::String,member::String,
         elseif tag===:clamp
             lo,hi=Float64(kind[2]),Float64(kind[3])
             return min(max(value,lo),hi)
+        elseif tag===:int_wrap
+            iv=_geo_signed_gmsh_int_value(value,caller)
+            return Float64(iv<0 ? Int(kind[2]) : iv>Int(kind[2]) ? 0 : iv)
+        elseif tag===:nonzero
+            return iszero(value) ? Float64(kind[2]) : value
         end
     end
     throw(ArgumentError(
         "$caller: unhandled option storage kind $kind for $family.$member"))
 end
 
-# `Mesh.MeshSizeFactor`/`Mesh.CharacteristicLengthFactor`,
-# `Mesh.MeshSizeMin`/`Mesh.CharacteristicLengthMin` and
-# `Mesh.MeshSizeMax`/`Mesh.CharacteristicLengthMax` are each two names for a
-# single `CTX.mesh` value (both DefaultOptions entries dispatch to the same
-# `opt_mesh_lc_*` callback), so a write to either name mirrors into the other
-# key. `opt_mesh_lc_factor` also ignores non-positive writes (`if(val > 0)`),
-# which is replicated by skipping the store entirely.
-const _GEO_SCAN_MESH_OPTIONS=("MeshSizeMin","MeshSizeMax","MeshSizeFactor","RandomSeed",
-    "BoundaryLayerFanElements","BoundaryLayerFanPoints")
+# A deprecated name of an option stands for the name that replaced it.
+_geo_option_name(family,member)=
+    haskey(_GEO_OPTION_ALIASES,family) ? get(_GEO_OPTION_ALIASES[family],member,member) : member
 
+# The options that Gmsh computes on each read. Scripts cannot set them.
+const _GEO_COMPUTED_OPTIONS=Set{String}(("General.BoundingBoxSize","General.BuildInfo",
+    "General.BuildOptions","General.ExecutableFileName","General.FileName","General.Version",
+    "General.MaxX","General.MaxY","General.MaxZ","General.MinX","General.MinY","General.MinZ",
+    "Mesh.AvgQuality","Mesh.CpuTime","Mesh.MinQuality","Mesh.NbHexahedra","Mesh.NbNodes",
+    "Mesh.NbPrisms","Mesh.NbPyramids","Mesh.NbQuadrangles","Mesh.NbTetrahedra",
+    "Mesh.NbTriangles","Mesh.NbTrihedra","PostProcessing.NbViews"))
+
+_option_default(family,member,::Float64)=_GEO_NUMBER_OPTION_TABLE[family][member]
+_option_default(family,member,::String)=_GEO_STRING_OPTION_TABLE[family][member]
+
+# The warning for the first value, other than the default, of an option that
+# has no effect here. `warned` has the options that have had theirs.
+function _option_warning!(warned,family,member,value)
+    name="$family.$member"
+    reason=get(_OPTIONS_WITHOUT_EFFECT,name,nothing)
+    (reason===nothing || name in warned || value==_option_default(family,member,value)) &&
+        return nothing
+    push!(warned,name)
+    return "$name has no effect in Tessella: $reason"
+end
+function _geo_warn_option!(context,family,member,value)
+    warning=_option_warning!(context.option_warnings,family,member,value)
+    warning===nothing || _geo_msg_warn!(context,warning)
+    return nothing
+end
+
+const _GEO_SCAN_MESH_OPTIONS=("MeshSizeMin","MeshSizeMax","MeshSizeFactor","RandomSeed",
+    "BoundaryLayerFanElements")
+
+# Only a view has an index: `Mesh[2].Algorithm` is `Mesh.Algorithm`.
 function _geo_store_option_number!(context::_GeoNumericContext,
                                    family::String,index::Int,
                                    member::String,value::Float64,
                                    caller::AbstractString)
+    member=_geo_option_name(family,member)
     v=_geo_option_store_value(family,member,value,caller)
     family=="View" && return _geo_view_option(:_geo_store_view_number!,
         context,index,member,v,caller)
-    if family=="Mesh" && index==0
-        alias=if member=="MeshSizeFactor" || member=="CharacteristicLengthFactor"
-            v>0 || return nothing
-            member=="MeshSizeFactor" ? "CharacteristicLengthFactor" :
-                "MeshSizeFactor"
-        elseif member=="MeshSizeMin" || member=="CharacteristicLengthMin"
-            member=="MeshSizeMin" ? "CharacteristicLengthMin" : "MeshSizeMin"
-        elseif member=="MeshSizeMax" || member=="CharacteristicLengthMax"
-            member=="MeshSizeMax" ? "CharacteristicLengthMax" : "MeshSizeMax"
-        elseif member=="MeshSizeFromPoints" || member=="CharacteristicLengthFromPoints"
-            member=="MeshSizeFromPoints" ? "CharacteristicLengthFromPoints" : "MeshSizeFromPoints"
-        elseif member=="MeshSizeFromCurvature" || member=="CharacteristicLengthFromCurvature"
-            member=="MeshSizeFromCurvature" ? "CharacteristicLengthFromCurvature" : "MeshSizeFromCurvature"
-        elseif member=="MeshSizeExtendFromBoundary" || member=="CharacteristicLengthExtendFromBoundary"
-            member=="MeshSizeExtendFromBoundary" ? "CharacteristicLengthExtendFromBoundary" : "MeshSizeExtendFromBoundary"
-        else
-            nothing
-        end
-        alias!==nothing &&
-            (context.option_numbers[(family,index,alias)]=v)
-        # The `Min*Nodes`/`Minimum*Nodes`/`Minimum*Points` spellings are
-        # each one CTX.mesh slot upstream (`opt_mesh_min_*_nodes`), so a
-        # write to any alias must reach the name the graders read.
-        aliases=if member in ("MinCircleNodes","MinimumCircleNodes",
-                            "MinimumCirclePoints")
-            ("MinCircleNodes","MinimumCircleNodes","MinimumCirclePoints")
-        elseif member in ("MinCurveNodes","MinimumCurveNodes",
-                          "MinimumCurvePoints")
-            ("MinCurveNodes","MinimumCurveNodes","MinimumCurvePoints")
-        elseif member in ("MinLineNodes","MinimumLineNodes")
-            ("MinLineNodes","MinimumLineNodes")
-        else
-            ()
-        end
-        for other in aliases
-            other==member && continue
-            context.option_numbers[(family,index,other)]=v
-        end
+    name="$family.$member"
+    # `opt_mesh_lc_factor` ignores a factor that is not positive.
+    (name in _GEO_COMPUTED_OPTIONS || (name=="Mesh.MeshSizeFactor" && !(v>0))) &&
+        return nothing
+    _geo_warn_option!(context,family,member,v)
+    context.option_numbers[(family,0,member)]=v
+    if context.scan_options!==nothing &&
+            ((family=="Mesh" && member in _GEO_SCAN_MESH_OPTIONS) || name=="Geometry.Tolerance")
+        context.scan_options[name]=v
     end
-    context.option_numbers[(family,index,member)]=v
-    if context.scan_options!==nothing && index==0 &&
-            ((family=="Mesh" && member in _GEO_SCAN_MESH_OPTIONS) ||
-             (family=="Geometry" && member=="Tolerance"))
-        context.scan_options["$family.$member"]=v
-    end
-    if family=="General" && index==0 && member=="AbortOnError" &&
-            context.native_abort_option_callback!==nothing
+    name=="General.AbortOnError" && context.native_abort_option_callback!==nothing &&
         context.native_abort_option_callback(v)
-    end
-    if index==0 && context.native_numeric_option_callback!==nothing
+    context.native_numeric_option_callback===nothing ||
         context.native_numeric_option_callback(family,member,v)
-    end
     return nothing
 end
 
@@ -8237,21 +8250,38 @@ function _geo_mesh_stat(mesh::MixedMesh,stat::Symbol)
     return Float64(count)
 end
 
+# `Mesh.CpuTime`, the seconds that the last mesh took.
+const MESH_CPU_TIME=Ref(0.0)
+function _timed_mesh(generate)
+    start=_geo_cpu_time()
+    mesh=generate()
+    MESH_CPU_TIME[]=_geo_cpu_time()-start
+    return mesh
+end
+
+# `Mesh.MinQuality` or `Mesh.AvgQuality` of the cells with these qualities.
+_mesh_quality(member,qualities)=isempty(qualities) ? 0.0 :
+    member=="MinQuality" ? minimum(qualities) : sum(qualities)/length(qualities)
+
 # `NumberOption(GMSH_GET)` — `nothing` for unknown option names.
 function _geo_option_number(context::_GeoNumericContext,family::String,
                             index::Int,member::String;warn::Bool=false)
+    member=_geo_option_name(family,member)
     family=="General" && member=="BoundingBoxSize" && return context.native_context_lc
-    if family=="Mesh" && index==0
+    if family=="Mesh"
         stat=get(_GEO_MESH_STAT_OPTIONS,member,nothing)
         stat===nothing || return context.mesh===nothing ? 0.0 :
             _geo_mesh_stat(context.mesh,stat)
+        member=="CpuTime" && return MESH_CPU_TIME[]
+        member in ("MinQuality","AvgQuality") && return _mesh_quality(member,
+            _geo_view_option(:_geo_mesh_qualities,context)::Vector{Float64})
     end
     if family=="View" || (member=="NbViews" && family=="PostProcessing")
         value=_geo_view_option(:_geo_view_number,context,family,index,member)::Union{Nothing,Float64}
         value===nothing || return value
     end
-    haskey(context.option_numbers,(family,index,member)) &&
-        return context.option_numbers[(family,index,member)]
+    haskey(context.option_numbers,(family,0,member)) &&
+        return context.option_numbers[(family,0,member)]
     table=get(_GEO_NUMBER_OPTION_TABLE,family,nothing)
     if table===nothing
         warn && return _geo_option_number_unknown!(context,family,member,"")
@@ -11858,7 +11888,7 @@ function read_geo_params(path;max_file_bytes=typemax(Int),_onelab_action::Abstra
                 scan_changed[]=false
             end
             arg=strip(sf.captures[1],['"','\'',' '])
-            _geo_allocator_set_factory!(allocator_state,arg)
+            _geo_allocator_set_factory!(allocator_state,arg,_geo_first_entity_base(context))
             return
         end
 

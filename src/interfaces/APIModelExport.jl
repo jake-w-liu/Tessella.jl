@@ -324,17 +324,9 @@ end
 # The session's size fields as the unrolled script declares them.
 _session_unrolled_fields()=(;fields=FIELD_SPECS[],background=BACKGROUND_FIELD[])
 
-# The session options that differ from Gmsh's compiled-in defaults, as the
-# statements `PrintOptions` writes into a `.opt` file.
-function _session_option_lines()
-    lines=String[]
-    for key in sort!(collect(keys(OPTIONS)))
-        family,member=split(key,'.';limit=2)
-        default=get(get(IO._GEO_NUMBER_OPTION_TABLE,family,Dict{String,Float64}()),
-            member,get(DEFAULT_OPTIONS,key,NaN))
-        OPTIONS[key]==default || push!(lines,"$key = $(sprint(format,_GW_G16,OPTIONS[key]));")
-    end
-    return lines
+_session_option_lines()=GeoExec._changed_option_lines(length(SESSION_VIEWS)) do kind,family,index,member
+    name=family=="View" ? "View[$index].$member" : "$family.$member"
+    return kind===:string ? option_string(name) : kind===:number ? option(name) : option_color(name)
 end
 
 # Gmsh's `GModel::writePOS` (GModelIO_POS.cpp): the `Statistics` view with one
