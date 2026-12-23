@@ -9141,11 +9141,7 @@ function _brep_materialize_boolean_impl!(m::GeoModel,t::Int,op::Symbol,
             crv=e.curve
             local c
             if crv.kind===:degenerate
-                c=_add_occ_degenerate!(m,ptag[va])
-                # a pole edge cut by sections keeps its own longitude span
-                (e.t0==0.0 && e.t1==_OCC_TWO_PI) ||
-                    (m.curve_geometry[c]=merge(m.curve_geometry[c],
-                                               (t0=e.t0,t1=e.t1)))
+                c=_add_occ_degenerate!(m,ptag[va],e.t0,e.t1)
             elseif crv.kind===:line
                 c=_alloc_tag!(m,1,0,caller)
                 m.curves[c]=(ptag[va],ptag[vb])
@@ -9585,11 +9581,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
             crv=e.curve
             local c
             if crv.kind===:degenerate
-                c=_add_occ_degenerate!(m,ptag[va])
-                # a pole edge cut by sections keeps its own longitude span
-                (e.t0==0.0 && e.t1==_OCC_TWO_PI) ||
-                    (m.curve_geometry[c]=merge(m.curve_geometry[c],
-                                               (t0=e.t0,t1=e.t1)))
+                c=_add_occ_degenerate!(m,ptag[va],e.t0,e.t1)
             elseif crv.kind===:line
                 c=_alloc_tag!(m,1,0,caller)
                 m.curves[c]=(ptag[va],ptag[vb])

@@ -1370,11 +1370,11 @@ end
 # vertex. `face` binds the surface record OCC's `setTrimmed` attaches (the
 # first face adopting the edge); the edge's pcurve is looked up in
 # `face.pcurves` at evaluation time.
-function _add_occ_degenerate!(m::GeoModel, p::Int)
+function _add_occ_degenerate!(m::GeoModel, p::Int, t0::Float64=0.0, t1::Float64=_OCC_TWO_PI)
     t=_alloc_tag!(m,1,0,"_add_occ_degenerate!")
     m.curves[t]=(p,p)
     m.curve_types[t]=:degenerate
-    m.curve_geometry[t]=(occ=:degenerate,t0=0.0,t1=_OCC_TWO_PI)
+    m.curve_geometry[t]=(occ=:degenerate,t0=t0,t1=t1)
     return t
 end
 

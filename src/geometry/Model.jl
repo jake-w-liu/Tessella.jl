@@ -9950,7 +9950,10 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         return _recombine3d_fold_surface_part(m,t,
             _model_surface_boundary_writeback!(m,t,output,caller))
     end
-    if _return_surface_production && _mesh_input isa _ModelMeshAuthority
+    # Faces without Curves, such as a whole sphere of a BREP file, are meshed
+    # below. Gmsh leaves them empty as well.
+    if _return_surface_production && _mesh_input isa _ModelMeshAuthority &&
+            !isempty(_gmsh_native_surface_curves(m,t))
         count=_gmsh_native_surface_boundary_count(m,t,_mesh_input)
         # A seam counts twice, so a periodic face needs no three nodes.
         wrapped=_model_occ_curved_surface(m,t) && _gmsh_periodic_face(m,t)

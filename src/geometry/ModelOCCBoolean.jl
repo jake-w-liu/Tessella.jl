@@ -2878,6 +2878,16 @@ function _occ_mixed_attach_voids!(pieces,kept,member,touched,scale,tol,caller)
             if !(haskey(voids,k) && isnan(voids[k][1]))]
 end
 
+# The result edges that lie on whole edges of the kept sheet `spec` are its own.
+function _occ_reuse_own_edges!(reuse_ctag,spec,reps)
+    own=reps[spec.oi].ctags
+    for wire in spec.wires, ar in wire
+        key=ar.key
+        key isa Tuple && key[1]===:e && key[2] in own && (reuse_ctag[key]=key[2])
+    end
+    return nothing
+end
+
 # Materialize the mixed Boolean into the scratch model. Returns
 # (pieces, vol_image, faces, face_image):
 #   pieces     — ordered (vtag, srcs, pseudo, cell) — vtag is the sm volume
@@ -3122,6 +3132,15 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         oi=get(spec,:oi,0)
         oi>0 && !isvol[oi] && !touched[oi] && spec.stag==tags[oi]
     end
+    # A sheet that stays as it is keeps its edges and vertices, and the walls
+    # on which it ends use them (Gmsh 4.15.2: a rectangle over half of a box's
+    # section has Curve 14 on the wall x = 4, whose two pieces share it).
+    for fi in free
+        verbatim(fi) && _occ_reuse_own_edges!(reuse_ctag,kept[fi],reps)
+    end
+    for spec in sheet_out
+        verbatim(spec) && _occ_reuse_own_edges!(reuse_ctag,spec,reps)
+    end
     # result edge table + 3-D vertex dedupe over everything emitted
     res_edges=NamedTuple[]
     res_verts=NTuple{3,Float64}[]
@@ -3321,7 +3340,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
             crv=e.curve
             local c
             if crv.kind===:degenerate
-                c=_add_occ_degenerate!(m,ptag[va])
+                c=_add_occ_degenerate!(m,ptag[va],e.t0,e.t1)
             elseif crv.kind===:line
                 c=_alloc_tag!(m,1,0,caller)
                 m.curves[c]=(ptag[va],ptag[vb])
