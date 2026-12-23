@@ -2,7 +2,8 @@ module SurfaceCountsGmshTests
 # Mesh.Algorithm 1 is Gmsh's MeshAdapt (`refineMeshBDS`): split, swap, collapse
 # and smooth passes on the mesh of the parameter plane until the edges are
 # between 0.7 and 1.4 sizes long. Mesh.Algorithm 8 places its points for right
-# triangles along the cross field. The counts are Gmsh 4.15.2's.
+# triangles along the cross field. The counts are Gmsh 4.15.2's. Its sine and
+# cosine are the system's, so that one cylinder differs between Windows and Linux.
 using Test, Tessella, LinearAlgebra
 const A = Tessella.API
 const occ = A.model.occ
@@ -69,7 +70,7 @@ end
         ("plane", .1, (;), false, (165, 288), () -> square(0)),
         ("ruled", .1, (;), false, (169, 294), () -> square(.4)),
         ("ellipse", .2, (;), false, (118, 201), () -> occ.add_disk(0, 0, 0, 1.3, .7)),
-        ("cylinder", .25, (;), true, (215, 426), () -> occ.add_cylinder(0, 0, 0, 0, 0, 1, .5)),
+        ("cylinder", .25, (;), true, Sys.iswindows() ? (215, 426) : (213, 422), () -> occ.add_cylinder(0, 0, 0, 0, 0, 1, .5)),
         ("cone", .25, (;), true, (155, 306), () -> occ.add_cone(0, 0, 0, 0, 0, 1, .6, .2)),
         ("cone with apex", .3, (;), true, (131, 258), () -> occ.add_cone(0, 0, 0, 0, 0, .8, .6, 0)),
         ("sphere", .2, (;), true, (289, 574), () -> occ.add_sphere(0, 0, 0, .8)),

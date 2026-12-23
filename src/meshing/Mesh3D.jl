@@ -2680,7 +2680,7 @@ tetrahedra. The Delaunay tetrahedralization of the vertices is the result if its
 inside the surface have the surface as their boundary; flat parts can then have other
 triangles between the same vertices. Otherwise the triangles are recovered as in Gmsh, by
 flips and, where needed, points strictly inside. When a triangle cannot be
-kept, [`recover_boundary_cdt`](@ref) divides it. The result has positive cells,
+kept, [`recover_boundary_cdt`](@ref Main.Tessella.RecoverCDT.recover_boundary_cdt) divides it. The result has positive cells,
 manifold vertex links, and the complete input boundary.
 
 `interior_points`, when supplied, must be an iterable of finite three-component
@@ -3117,7 +3117,7 @@ first region that contains it, so an enclosed region comes before the one around
 
 The Delaunay tetrahedralization of all region vertices is used when every region is a
 union of its cells. Otherwise the triangles are recovered as in Gmsh, by flips and points
-inside the regions; where one cannot be kept, [`recover_partition_cdt`](@ref) divides it. The result is checked: every region has cells, is a tetrahedral
+inside the regions; where one cannot be kept, [`recover_partition_cdt`](@ref Main.Tessella.RecoverCDT.recover_partition_cdt) divides it. The result is checked: every region has cells, is a tetrahedral
 manifold, and has its boundary on the input surfaces.
 """
 function tetrahedralize_conforming(surfaces::AbstractVector{Mesh})

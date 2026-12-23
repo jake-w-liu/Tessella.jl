@@ -93,7 +93,9 @@ function _geo_import_actual_mesh(mixed,identities,caller;ghost_dimension=nothing
     cell_owners=mixed.elementary_entities===nothing ?
         [zeros(Int32,size(block.nodes,2)) for block in mixed.blocks] : mixed.elementary_entities
     referenced=Dict{Tuple{Int,Int},Set{Int32}}()
-    physical=Dict{Tuple{Int,Int},Vector{Int32}}()
+    # MSH 2.2: the groups of elements with several records of one number
+    physical=Dict{Tuple{Int,Int},Vector{Int32}}(
+        key=>unique!(abs.(groups)) for (key,groups) in get(identities,:signed_groups,()))
     for (block,tags) in zip(mixed.blocks,cell_owners),column in axes(block.nodes,2)
         key=(msh_dimension(block.msh),Int(tags[column]))
         rows=get!(()->Set{Int32}(),referenced,key)
@@ -173,10 +175,12 @@ function _geo_join_import_actual(a,b,caller)
     a===nothing && return b
     ad=a.entity_data;bd=b.entity_data
     isempty(intersect(Set(ad.external_node_tags),Set(bd.external_node_tags))) ||
-        throw(ArgumentError("$caller: duplicate imported node UID objects require occurrence identities"))
+        throw(ArgumentError("$caller: the file uses node numbers that the current mesh has already; "*
+            "give one of the meshes other numbers first"))
     old_tags=Set(tag for tags in ad.external_element_tags for tag in tags)
     any(tag->tag in old_tags,(tag for tags in bd.external_element_tags for tag in tags)) &&
-        throw(ArgumentError("$caller: duplicate imported element UID objects require occurrence identities"))
+        throw(ArgumentError("$caller: the file uses element numbers that the current mesh has already; "*
+            "give one of the meshes other numbers first"))
     total=Base.checked_add(nnodes(a),nnodes(b))
     total<=typemax(Int32) || throw(ArgumentError("$caller: merged node rows exceed Int32 indexing"))
     node_offset=Int32(nnodes(a))
@@ -639,7 +643,8 @@ function _geo_merge_discrete_import!(m::GeoModel,mixed::MixedMesh,caller::Abstra
         entity=get(entity_records,key,nothing)
         entity===nothing && continue
         dim=key[1];dim==0 && continue
-        unsigned_points=dim==1 && mixed.partition_data!==nothing
+        # A single Point has the sign of its end: the first (+) or the last (-).
+        unsigned_points=dim==1 && mixed.partition_data!==nothing && length(entity.boundaries)!=1
         listed=entity.boundaries
         if dim>=2
             seen=Set{Int}()
@@ -725,6 +730,9 @@ function _geo_publish_import_mesh!(m,context,mixed,identities,caller)
     file_dimension=mixed.entity_data===nothing ? -1 :
         maximum(first,keys(mixed.entity_data.entities);init=-1)
     ghost_dimension=max(file_dimension,maximum(first,Model.model_entities(m);init=-1))
+    # The geometry of discrete entities belongs to the model from here on.
+    parametrizations=filter(Elements._is_parametrizations,mixed.ancillary_sections)
+    filter!(!Elements._is_parametrizations,mixed.ancillary_sections)
     incoming=_geo_import_actual_mesh(mixed,identities,caller;ghost_dimension)
     previous=m.meshing.mesh_authority
     if context.mesh!==nothing && (previous===nothing || previous.mesh===nothing ||
@@ -807,6 +815,11 @@ function _geo_publish_import_mesh!(m,context,mixed,identities,caller)
     _geo_merge_discrete_import!(m,incoming,caller;signed_groups) ||
         _geo_merge_discrete!(m,incoming,caller;signed_groups)
     groups===nothing || _geo_import_zero_groups!(m,groups,prior)
+    if iszero(something(_geo_option_number(context,"Mesh",0,"IgnoreParametrization"),0.0))
+        for section in parametrizations
+            Model._model_import_parametrizations!(m,Elements._decode_parametrizations(section))
+        end
+    end
     # Later imports can raise the model dimension; previous Ghost entities
     # retain the kind and partition chosen at their own read-time event.
     _geo_import_entity_receipts!(m,incoming;ghost_dimension)

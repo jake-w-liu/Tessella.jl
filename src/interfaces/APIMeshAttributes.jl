@@ -145,6 +145,39 @@ function _renamed_classification(class,mesh,dim::Int,old::Int,new::Int)
         class.node_parametric,class.mid_parametric,class.mid_keys)
 end
 
+# The mesh of a script after `Delete`, `Coherence` or a Boolean operation: the
+# nodes and cells of the `removed` entities go, those of the others stay.
+function _drop_removed_entities_plan(source,actual,class,removed,caller;node_max,element_max)
+    gone=Set{Tuple{Int,Int32}}((dim,Int32(tag)) for (dim,tag) in removed)
+    links=filter(link->!((Int(link.dim),link.slave_entity) in gone ||
+        (Int(link.dim),link.master_entity) in gone),actual.periodic_links)
+    if length(links)<length(actual.periodic_links)
+        actual=_mixed_rebuild_metadata(actual,actual.blocks;periodic_links=links)
+        class=_mixed_rebind_class(class,actual)
+    end
+    node_max=max(node_max,maximum(actual.entity_data.external_node_tags;init=UInt64(0)))
+    for tags in actual.entity_data.external_element_tags
+        element_max=max(element_max,maximum(tags;init=UInt64(0)))
+    end
+    mesh,class=_clear_classified_mesh(actual,class,gone)
+    # Entities as the model has them now: `Coherence` gives a Curve other end Points.
+    assembly=_Dim01Assembly(_Dim01Node[],_Dim01Cell[],Dict{UInt64,Int32}(),
+        node_max,element_max,Int(typemax(Int32)),Int(typemax(Int32)),String(caller))
+    _dim01_ingest!(assembly,source,mesh,class)
+    entities,_=_dim01_entities(source,model_entities(source),assembly,eachindex(assembly.nodes))
+    data=mesh.entity_data
+    mesh=MixedMesh(mesh.coords,mesh.blocks;physical_names=mesh.physical_names,
+        entity_data=Elements._native_mixed_entity_data(entities;node_entities=data.node_entities,
+            node_parametric=data.node_parametric,external_node_tags=data.external_node_tags,
+            block_entities=data.block_entities,external_element_tags=data.external_element_tags),
+        elementary_entities=data.block_entities,periodic_links=mesh.periodic_links,
+        ancillary_sections=mesh.ancillary_sections,data_sections=mesh.data_sections,
+        partition_data=mesh.partition_data)
+    return (model=source,mesh=mesh,class=_mixed_rebind_class(class,mesh),
+        node_tag_map=Dict(tag=>tag for tag in data.external_node_tags),
+        max_node_tag=node_max,max_element_tag=element_max)
+end
+
 # After entities left the model, or got a new shape (`rebound`): their nodes and
 # cells go, those of the other entities stay.
 function _drop_removed_entities_locked!(rebound=())

@@ -231,17 +231,22 @@ const OPAQUE_DATA = """
             @test bytes < 16 * 2^20
         end
     end
-    # Gmsh's MSH 2.2 Mesh.SaveParametric=1 output: named, not "$Elements
-    # appeared before $Nodes".
+    # Gmsh's MSH 2.2 Mesh.SaveParametric=1 output: the entity of a node and its
+    # parameters follow the coordinates.
     mktempdir() do dir
         path = joinpath(dir, "parametric22.msh")
         write(path, "\$MeshFormat\n2.2 0 8\n\$EndMeshFormat\n\$ParametricNodes\n3\n" *
                     "1 0 0 0 0 1\n2 1 0 0 0 2\n3 0 1 0 2 1 0.0 1.0\n\$EndParametricNodes\n" *
                     "\$Elements\n1\n1 2 2 0 1 1 2 3\n\$EndElements\n")
-        @test_throws r"ParametricNodes" E.read_mixed_msh(path)
+        @test E.read_mixed_msh(path).coords == [0 1 0; 0 0 1; 0 0 0]
+        text = read(path, String)
+        for (record, wrong) in ("3 0 1 0 2 1 0.0 1.0" => "3 0 1 0 2 1 0.0", "1 0 0 0 0 1" => "1 0 0 0",
+                                "2 1 0 0 0 2" => "2 1 0 0 4 2")
+            write(path, replace(text, record => wrong))
+            @test_throws ArgumentError E.read_mixed_msh(path)
+        end
     end
-    # Gmsh's MSH 2.2 Mesh.SaveParametric=1 output is checked above; a 2.2
-    # source keeps no file tags, so its model-data rows must follow their
+    # A 2.2 source keeps no file tags, so its model-data rows must follow their
     # nodes and cells into the writer's numbering (they kept the file's tags
     # and landed on other nodes for permuted or sparse sources).
     mktempdir() do dir

@@ -24,6 +24,7 @@ include("core/Predicates.jl")     # adaptive exact orient/incircle/insphere + So
 include("core/MeshTypes.jl")      # compact SoA mesh, topology, quality, CRC checksum
 include("core/MeshPointLocation.jl") # robust finalized-simplex reference inversion and AABB lookup
 include("core/MeshElementQuality.jl") # robust Gmsh-shaped linear-simplex quality queries
+include("core/DiscreteCurvature.jl") # principal curvatures at the nodes of a triangle mesh
 include("core/Transform.jl")      # validated affine mesh transformations
 include("core/Elements.jl")       # general fixed-node Gmsh element/entity model + mixed MSH I/O
 include("core/MeshEntityTopology.jl") # deterministic global edge and face catalogs

@@ -638,6 +638,10 @@ function _model_identity_meshing(
     migrated.applied_surface_reverse=Set{Int}(
         dimension==2 && tag==old_tag ? new_tag : tag
         for tag in attributes.applied_surface_reverse)
+    migrated.layer_nodes=Dict(
+        (dimension==2 && tag==old_tag ? new_tag : tag)=>nodes
+        for (tag,nodes) in attributes.layer_nodes)
+    migrated.discrete_curvatures=attributes.discrete_curvatures
     migrated.degenerated=degenerated
     migrated.quad_tri=quad_tri
     migrated.order=attributes.order

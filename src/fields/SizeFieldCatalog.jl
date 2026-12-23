@@ -6,6 +6,7 @@
 
 using ..Predicates: orient2, orient3, _two_diff_pair, _two_two_diff
 using ..Elements: lagrange_nodes
+using ..DiscreteCurvature: triangle_mesh_curvatures
 using LinearAlgebra: SingularException
 
 # ── Anisotropic metric ────────────────────────────────────────────────────────
@@ -5648,7 +5649,8 @@ function AutomaticMeshSizeField(surfaces::Tuple;
         # copies. `n_nodes_per_circle=0` disables the curvature channel only
         # (upstream's `nodePerTwoPi>0` test gates its whole refine pass, but
         # the curvature term is the only part it changes here).
-        kmax=_auto_vertex_max_curvature(mesh.coords,mesh.tris)
+        kmax=Float64[max(hypot(a...),hypot(b...)) for (a,b) in
+            triangle_mesh_curvatures(mesh.coords,mesh.tris)]
         for i in axes(kmax,1)
             κ=kmax[i]
             hc[voff+i]=(κ>0 && n>0) ? 2*π/(n*κ) : Inf
@@ -6641,192 +6643,6 @@ function _auto_heap_pop!(heap::Vector{Tuple{Float64,Int32}})
         i=child
     end
     return top
-end
-# Per-vertex maximum principal curvature |κ| — the native counterpart of
-# upstream's `CurvatureRusinkiewicz` (src/numeric/curvature.cpp), which the
-# automatic field runs separately on each model face. The pipeline is the
-# published Rusinkiewicz 2004 construction: area-weighted vertex normals, a
-# 6×4 least-squares second-fundamental tensor per triangle in its own edge
-# frame, a per-vertex projection/accumulation into the vertex tangent frame
-# (uniform mean, as upstream — no Voronoi weighting), and the 2×2 symmetric
-# eigendecomposition whose extreme |λ| is the kmax upstream feeds
-# `2π/(nodePerTwoPi·kmax)`. Only the eigenvalue magnitudes are needed, so the
-# eigenvectors upstream builds for its vector output are skipped.
-function _auto_vertex_max_curvature(coords::AbstractMatrix{Float64},
-                                    tris::AbstractMatrix{Int32})
-    nv=size(coords,2);nt=size(tris,2)
-    normals=zeros(Float64,3,nv)
-    incident=[Int32[] for _ in 1:nv]
-    @inbounds for t in 1:nt
-        a=Int(tris[1,t]);b=Int(tris[2,t]);c=Int(tris[3,t])
-        ab=_sub3((coords[1,b],coords[2,b],coords[3,b]),
-                 (coords[1,a],coords[2,a],coords[3,a]))
-        ac=_sub3((coords[1,c],coords[2,c],coords[3,c]),
-                 (coords[1,a],coords[2,a],coords[3,a]))
-        n=(ab[2]*ac[3]-ab[3]*ac[2],ab[3]*ac[1]-ab[1]*ac[3],
-           ab[1]*ac[2]-ab[2]*ac[1])
-        for v in (a,b,c)
-            normals[1,v]+=n[1];normals[2,v]+=n[2];normals[3,v]+=n[3]
-            push!(incident[v],Int32(t))
-        end
-    end
-    @inbounds for i in 1:nv
-        nn=_norm3((normals[1,i],normals[2,i],normals[3,i]))
-        if isfinite(nn) && nn>0
-            normals[1,i]/=nn;normals[2,i]/=nn;normals[3,i]/=nn
-        else
-            normals[1,i]=0.0;normals[2,i]=0.0;normals[3,i]=0.0
-        end
-    end
-    # Second fundamental tensor per triangle, solved in the triangle's own
-    # frame u = p1−p0, v = n×u. The 6×4 least-squares system pairs each
-    # opposite-edge direction with the normal difference across it
-    # (eₖ = pₖ₊₁−pₖ₊₂, Δnₖ = nₖ₊₁−nₖ₊₂), then symmetrizes the two
-    # off-diagonal coefficients.
-    tensor=zeros(Float64,3,nt)   # rows: c00, c01=c10 (symmetrized), c11
-    sys=zeros(Float64,6,4);rhs=zeros(Float64,6)
-    @inbounds for t in 1:nt
-        i0=Int(tris[1,t]);i1=Int(tris[2,t]);i2=Int(tris[3,t])
-        p=((coords[1,i0],coords[2,i0],coords[3,i0]),
-           (coords[1,i1],coords[2,i1],coords[3,i1]),
-           (coords[1,i2],coords[2,i2],coords[3,i2]))
-        e=(_sub3(p[2],p[3]),_sub3(p[3],p[1]),_sub3(p[1],p[2]))
-        dn=(_sub3((normals[1,i1],normals[2,i1],normals[3,i1]),
-                  (normals[1,i2],normals[2,i2],normals[3,i2])),
-            _sub3((normals[1,i2],normals[2,i2],normals[3,i2]),
-                  (normals[1,i0],normals[2,i0],normals[3,i0])),
-            _sub3((normals[1,i0],normals[2,i0],normals[3,i0]),
-                  (normals[1,i1],normals[2,i1],normals[3,i1])))
-        e0=_sub3(p[2],p[1]);e1=_sub3(p[3],p[1])
-        nx=e0[2]*e1[3]-e0[3]*e1[2]
-        ny=e0[3]*e1[1]-e0[1]*e1[3]
-        nz=e0[1]*e1[2]-e0[2]*e1[1]
-        nn=_norm3((nx,ny,nz))
-        (isfinite(nn) && nn>0) || continue    # degenerate: zero tensor
-        nu=(nx/nn,ny/nn,nz/nn)
-        lu=_norm3(e0)
-        (isfinite(lu) && lu>0) || continue
-        u=(e0[1]/lu,e0[2]/lu,e0[3]/lu)
-        v=(nu[2]*u[3]-nu[3]*u[2],nu[3]*u[1]-nu[1]*u[3],nu[1]*u[2]-nu[2]*u[1])
-        fill!(sys,0.0);fill!(rhs,0.0)
-        for k in 1:3
-            eu=_distance_dot3(e[k],u);ev=_distance_dot3(e[k],v)
-            sys[2k-1,1]=eu;sys[2k-1,2]=ev
-            sys[2k,3]=eu;sys[2k,4]=ev
-            rhs[2k-1]=_distance_dot3(dn[k],u);rhs[2k]=_distance_dot3(dn[k],v)
-        end
-        # Normal equations solved by the shared 4×4 elimination — the
-        # upstream cofactor inverse is used unconditionally there (its
-        # singular-det path returns garbage); a singular system here keeps
-        # the zero tensor, which a planar triangle produces anyway.
-        N=zeros(Float64,4,4);B=zeros(Float64,4)
-        for i in 1:4,j in 1:4
-            s=0.0
-            for k in 1:6; s+=sys[k,i]*sys[k,j]; end
-            N[i,j]=s
-        end
-        for i in 1:4
-            s=0.0
-            for k in 1:6; s+=sys[k,i]*rhs[k]; end
-            B[i]=s
-        end
-        sol=_solve4(N,B)
-        sol===nothing && continue
-        tensor[1,t]=sol[1]
-        tensor[2,t]=0.5*(sol[2]+sol[3])
-        tensor[3,t]=sol[4]
-    end
-    # Per-vertex: project each incident triangle's tensor into the vertex
-    # tangent frame and average — upstream's uniform `A /= count` form, no
-    # area weighting. kmax is the extreme |λ| of the 2×2 symmetric tensor.
-    kmax=zeros(Float64,nv)
-    @inbounds for i in 1:nv
-        inc=incident[i]
-        isempty(inc) && continue
-        n=(normals[1,i],normals[2,i],normals[3,i])
-        # computeLocalFrame: u along z if |nx| dominates, else x.
-        seed=abs(n[1])>abs(n[2]) && abs(n[1])>abs(n[3]) ?
-             (0.0,0.0,1.0) : (1.0,0.0,0.0)
-        vP=_cross3(n,seed);lv=_norm3(vP)
-        (isfinite(lv) && lv>0) || continue   # zero normal: no curvature
-        vP=(vP[1]/lv,vP[2]/lv,vP[3]/lv)
-        uP=_cross3(vP,n)
-        A=0.0;B=0.0;D=0.0;count=0
-        for t32 in inc
-            t=Int(t32)
-            i0=Int(tris[1,t]);i1=Int(tris[2,t]);i2=Int(tris[3,t])
-            p0=(coords[1,i0],coords[2,i0],coords[3,i0])
-            p1=(coords[1,i1],coords[2,i1],coords[3,i1])
-            p2=(coords[1,i2],coords[2,i2],coords[3,i2])
-            e0=_sub3(p1,p0);e1=_sub3(p2,p0)
-            nx=e0[2]*e1[3]-e0[3]*e1[2]
-            ny=e0[3]*e1[1]-e0[1]*e1[3]
-            nz=e0[1]*e1[2]-e0[2]*e1[1]
-            nn=_norm3((nx,ny,nz))
-            (isfinite(nn) && nn>0) || continue
-            nu=(nx/nn,ny/nn,nz/nn)
-            lu=_norm3(e0)
-            (isfinite(lu) && lu>0) || continue
-            uF=(e0[1]/lu,e0[2]/lu,e0[3]/lu)
-            vF=_cross3(nu,uF)
-            up=(_distance_dot3(uP,uF),_distance_dot3(uP,vF))
-            lup=hypot(up[1],up[2])
-            (isfinite(lup) && lup>0) || continue
-            up=(up[1]/lup,up[2]/lup)
-            vp=(_distance_dot3(vP,uF),_distance_dot3(vP,vF))
-            lvp=hypot(vp[1],vp[2])
-            (isfinite(lvp) && lvp>0) || continue
-            vp=(vp[1]/lvp,vp[2]/lvp)
-            c0=tensor[1,t];c1=tensor[2,t];c3=tensor[3,t]
-            A+=up[1]*up[1]*c0+2*up[1]*up[2]*c1+up[2]*up[2]*c3
-            D+=vp[1]*vp[1]*c0+2*vp[1]*vp[2]*c1+vp[2]*vp[2]*c3
-            B+=vp[1]*up[1]*c0+(vp[2]*up[1]+vp[1]*up[2])*c1+vp[2]*up[2]*c3
-            count+=1
-        end
-        count>0 || continue
-        A/=count;B/=count;D/=count
-        tr=A+D;det2=A*D-B*B
-        s=sqrt(max(tr*tr/4-det2,0.0))
-        λ1=tr/2+s;λ2=tr/2-s
-        kmax[i]=max(abs(λ1),abs(λ2))
-    end
-    return kmax
-end
-# 4×4 partial-pivot solve for the curvature normal equations. The pivot test
-# is relative to the input's own magnitude — an absolute `eps` floor would
-# misreport any mesh scaled below ~1e-8 as singular (the normal-equation
-# entries scale with edge², so a 1e-9 octahedron sits at 1e-18), silently
-# dropping every triangle's tensor and flattening the curvature estimate.
-function _solve4(A::Matrix{Float64},b::Vector{Float64})
-    M=copy(A); x=copy(b)
-    ref=0.0
-    @inbounds for i in 1:4, j in 1:4
-        ref=max(ref,abs(M[i,j]))
-    end
-    tol=eps(Float64)*ref
-    @inbounds for k in 1:4
-        piv=k; amax=abs(M[k,k])
-        for i in k+1:4
-            if abs(M[i,k])>amax; amax=abs(M[i,k]); piv=i; end
-        end
-        amax<=tol && return nothing
-        if piv!=k
-            for j in k:4; M[k,j],M[piv,j]=M[piv,j],M[k,j]; end
-            x[k],x[piv]=x[piv],x[k]
-        end
-        for i in k+1:4
-            f=M[i,k]/M[k,k]; M[i,k]=0
-            for j in k+1:4; M[i,j]-=f*M[k,j]; end
-            x[i]-=f*x[k]
-        end
-    end
-    @inbounds for i in 4:-1:1
-        s=x[i]
-        for j in i+1:4; s-=M[i,j]*x[j]; end
-        abs(M[i,i])<=tol && return nothing
-        x[i]=s/M[i,i]
-    end
-    return x
 end
 function field_value(field::AutomaticMeshSizeField,x,y,z)
     p=(_float_value(x,"AutomaticMeshSizeField","x"),

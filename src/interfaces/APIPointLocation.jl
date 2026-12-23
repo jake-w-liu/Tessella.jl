@@ -28,9 +28,20 @@ struct _LocationElements
     searchable::BitVector
 end
 
+# The coordinates and blocks of `mesh`. Second-order elements of a `Mesh` are in
+# its overlay, under the numbers of the linear ones.
+function _location_blocks(mesh,catalog)
+    overlay=_high_order_overlay(mesh)
+    overlay===nothing && return mesh.coords,catalog
+    return overlay.coords,[msh==_p2_skeleton_etype(overlay) ?
+        (_p2_etype(overlay),dim,offset,_p2_cells(overlay),owners) : entry
+        for entry in catalog for (msh,dim,offset,_,owners) in (entry,)]
+end
+
 function _location_elements(model::GeoModel,mesh::Union{Mesh,MixedMesh},class)
     # An unclassified cache keeps its stored block order inside each dimension.
     catalog,keys=_entity_element_order(mesh,class)
+    coords,catalog=_location_blocks(mesh,catalog)
     cells=Matrix{Int32}[entry[4] for entry in catalog]
     # `MElementOctree` leaves out the node of a Point that bounds no Curve.
     bounding_points=Set{Int32}()
@@ -49,7 +60,7 @@ function _location_elements(model::GeoModel,mesh::Union{Mesh,MixedMesh},class)
         push!(bounding_points,Int32(point))
     end
     count=length(keys)
-    elements=_LocationElements(mesh.coords,cells,Vector{Int32}(undef,count),
+    elements=_LocationElements(coords,cells,Vector{Int32}(undef,count),
         Vector{Symbol}(undef,count),Vector{Int8}(undef,count),Vector{Int8}(undef,count),
         Vector{Int32}(undef,count),Vector{Int32}(undef,count),Vector{Int}(undef,count),
         trues(count))
@@ -201,29 +212,39 @@ function _location_uvw(elements::_LocationElements,element::Int,p::NTuple{3,Floa
     end
     iteration=1;step=1.0
     while step>1.0e-6 && iteration<20
-        values,gradients=_location_shape(msh,family,order,uvw,caller)
-        a,b,c,determinant=_location_jacobian(elements,element,gradients)
-        determinant==0.0 && break
-        mapped=(0.0,0.0,0.0)
-        @inbounds for node in eachindex(values)
-            point=_location_node(elements,element,node);value=values[node]
-            mapped=(mapped[1]+point[1]*value,mapped[2]+point[2]*value,mapped[3]+point[3]*value)
-        end
-        # `inv3x3` of the frame with rows a, b, c.
-        frame=a[1]*(b[2]*c[3]-b[3]*c[2])-a[2]*(b[1]*c[3]-b[3]*c[1])+a[3]*(b[1]*c[2]-b[2]*c[1])
-        frame==0.0 && throw(ArgumentError("$caller: Singular matrix 3x3"))
-        r=1.0/frame
-        i11=(b[2]*c[3]-b[3]*c[2])*r;i21=-(b[1]*c[3]-b[3]*c[1])*r;i31=(b[1]*c[2]-b[2]*c[1])*r
-        i12=-(a[2]*c[3]-a[3]*c[2])*r;i22=(a[1]*c[3]-a[3]*c[1])*r;i32=-(a[1]*c[2]-a[2]*c[1])*r
-        i13=(a[2]*b[3]-a[3]*b[2])*r;i23=-(a[1]*b[3]-a[3]*b[1])*r;i33=(a[1]*b[2]-a[2]*b[1])*r
-        dx=p[1]-mapped[1];dy=p[2]-mapped[2];dz=p[3]-mapped[3]
-        un=uvw[1]+i11*dx+i21*dy+i31*dz
-        vn=uvw[2]+i12*dx+i22*dy+i32*dz
-        wn=uvw[3]+i13*dx+i23*dy+i33*dz
-        step=sqrt((un-uvw[1])*(un-uvw[1])+(vn-uvw[2])*(vn-uvw[2])+(wn-uvw[3])*(wn-uvw[3]))
-        uvw=(un,vn,wn);iteration+=1
+        # The type of the nodal values depends on the family: one call per step
+        # settles it for the whole of `_location_newton_step`.
+        next,step=_location_newton_step(elements,element,p,uvw,caller,
+            _location_shape(msh,family,order,uvw,caller)...)
+        step<0 && break
+        uvw=next;iteration+=1
     end
     return uvw
+end
+
+# One Newton step from `uvw`: the new coordinates and the size of the step,
+# negative where the Jacobian vanishes.
+function _location_newton_step(elements::_LocationElements,element::Int,p::NTuple{3,Float64},
+                               uvw::NTuple{3,Float64},caller::AbstractString,values,gradients)
+    a,b,c,determinant=_location_jacobian(elements,element,gradients)
+    determinant==0.0 && return uvw,-1.0
+    mapped=(0.0,0.0,0.0)
+    @inbounds for node in eachindex(values)
+        point=_location_node(elements,element,node);value=values[node]
+        mapped=(mapped[1]+point[1]*value,mapped[2]+point[2]*value,mapped[3]+point[3]*value)
+    end
+    # `inv3x3` of the frame with rows a, b, c.
+    frame=a[1]*(b[2]*c[3]-b[3]*c[2])-a[2]*(b[1]*c[3]-b[3]*c[1])+a[3]*(b[1]*c[2]-b[2]*c[1])
+    frame==0.0 && throw(ArgumentError("$caller: Singular matrix 3x3"))
+    r=1.0/frame
+    i11=(b[2]*c[3]-b[3]*c[2])*r;i21=-(b[1]*c[3]-b[3]*c[1])*r;i31=(b[1]*c[2]-b[2]*c[1])*r
+    i12=-(a[2]*c[3]-a[3]*c[2])*r;i22=(a[1]*c[3]-a[3]*c[1])*r;i32=-(a[1]*c[2]-a[2]*c[1])*r
+    i13=(a[2]*b[3]-a[3]*b[2])*r;i23=-(a[1]*b[3]-a[3]*b[1])*r;i33=(a[1]*b[2]-a[2]*b[1])*r
+    dx=p[1]-mapped[1];dy=p[2]-mapped[2];dz=p[3]-mapped[3]
+    un=uvw[1]+i11*dx+i21*dy+i31*dz
+    vn=uvw[2]+i12*dx+i22*dy+i32*dz
+    wn=uvw[3]+i13*dx+i23*dy+i33*dz
+    return (un,vn,wn),sqrt((un-uvw[1])*(un-uvw[1])+(vn-uvw[2])*(vn-uvw[2])+(wn-uvw[3])*(wn-uvw[3]))
 end
 
 # The `isInside` of each element family. The tests are written as upstream
@@ -466,8 +487,9 @@ function _LocationOctree(model::GeoModel,mesh::Union{Mesh,MixedMesh},class,calle
     elements=_location_elements(model,mesh,class)
     count=length(elements.msh)
     lower=(Inf,Inf,Inf);upper=(-Inf,-Inf,-Inf)
-    for node in axes(mesh.coords,2)
-        point=(mesh.coords[1,node],mesh.coords[2,node],mesh.coords[3,node])
+    coords=elements.coords
+    for node in axes(coords,2)
+        point=(coords[1,node],coords[2,node],coords[3,node])
         lower=(min(lower[1],point[1]),min(lower[2],point[2]),min(lower[3],point[3]))
         upper=(max(upper[1],point[1]),max(upper[2],point[2]),max(upper[3],point[3]))
     end
@@ -625,16 +647,15 @@ end
 # `get_local_coordinates_in_element`.
 function _location_element_uvw(mesh::Union{Mesh,MixedMesh},dense::Int,p::NTuple{3,Float64},
                                caller::AbstractString)
-    offset=0
-    for (block,(msh,dim,_,cells,_)) in enumerate(_cache_catalog(mesh))
+    coords,catalog=_location_blocks(mesh,_cache_catalog(mesh))
+    for (msh,dim,offset,cells,_) in catalog
         if offset<dense<=offset+size(cells,2)
             spec=msh_spec(Int(msh))
-            elements=_LocationElements(mesh.coords,Matrix{Int32}[cells],Int32[msh],
+            elements=_LocationElements(coords,Matrix{Int32}[cells],Int32[msh],
                 Symbol[spec.family],Int8[dim],Int8[spec.order],Int32[1],
                 Int32[dense-offset],Int[dense],trues(1))
             return _location_uvw(elements,1,p,caller)
         end
-        offset+=size(cells,2)
     end
     throw(ArgumentError("$caller: unknown element tag $dense"))
 end

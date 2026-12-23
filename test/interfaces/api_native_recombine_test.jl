@@ -373,4 +373,20 @@ end
     end
 end
 
+# Next to a pole one parameter of the Point is arbitrary. Triangles that meet there are
+# paired like the others, and a folded quadrangle is split along the diagonal inside it.
+# Node counts with (triangles, quadrangles) are those of Gmsh 4.15.2.
+@testset "recombination at the poles of closed faces" begin
+    solids = (sphere=() -> A.model.occ.add_sphere(0, 0, 0, 0.5), half=() -> A.model.occ.add_sphere(0, 0, 0, 0.5; angle1=0),
+              cone=() -> A.model.occ.add_cone(0, 0, 0, 0, 0, 1, 0.5, 0.2))
+    for (name, algorithm, expected) in ((:sphere, 0, (190, 38, 169)), (:sphere, 1, (227, 0, 225)),
+                                        (:half, 1, (158, 0, 156)), (:cone, 0, (193, 54, 164)))
+        session(("Mesh.MeshSizeMax", 0.15), ("Mesh.RecombineAll", 1), ("Mesh.RecombinationAlgorithm", algorithm)) do
+            solids[name](); A.model.occ.synchronize(); G.generate(2)
+            counts = Dict(type => length(tags) for (type, tags) in zip(G.get_elements(2)...))
+            @test (length(G.get_nodes()[1]), get(counts, 2, 0), get(counts, 3, 0)) == expected
+        end
+    end
+end
+
 end

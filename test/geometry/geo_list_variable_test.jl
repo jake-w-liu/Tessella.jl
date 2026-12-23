@@ -191,3 +191,16 @@ end
     @test err isa ArgumentError
     @test occursin("negative index",sprint(showerror,err))
 end
+
+# As in Gmsh, a number and a string can have the same name: neither assignment
+# touches the other, `#` counts the numbers first, and `Delete` drops the number.
+@testset "a number and a string of the same name" begin
+    parsed=_execute_list_variable_source("""
+        x = 3; x = "s"; a = x; If (StrCmp(Str(x), "s") == 0) b = 1; EndIf
+        w() = Str("p","q"); w() = {1,2,3}; c = #w();
+        Delete x; d = Exists(x);
+    """)
+    @test isempty(parsed.errors)
+    @test (parsed.values["a"],parsed.values["b"],parsed.values["c"])==(3.0,1.0,3.0)
+    @test parsed.values["d"]==1.0
+end

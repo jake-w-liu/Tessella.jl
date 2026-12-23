@@ -908,43 +908,46 @@ function _model_surface_constructor_input(production,actual::MixedMesh,
             isequal(production.node_parameters[row],data.node_parametric[bound]) ||
             throw(ArgumentError("$caller: Surface constructor row loses its actual node binding"))
     end
-    # Physical tag by cell label. A constructor block that carries the labels
-    # of the product block at its position takes that block's tags as they
-    # are; the table from label to tag is built only for a block that does
-    # not. (Labels repeated in the product fail the binding check below under
-    # either reading.)
-    physical_tags=nothing
-    blocks=ElementBlock[];labels=Vector{UInt64}[];cursor=1
+    # Physical tag and owner by cell label. A constructor block that carries the
+    # labels of the product block at its position takes those of that block as
+    # they are; the table from label to both is built only for a block that does
+    # not, such as triangles and quadrangles in the other order. (Labels
+    # repeated in the product fail the binding check below under either
+    # reading.)
+    cell_data=nothing
+    blocks=ElementBlock[];labels=Vector{UInt64}[];owners=Vector{Int32}[];cursor=1
     for (msh,nodes) in _surface_dim2_blocks(constructor)
         count=size(nodes,2)
         cursor+count-1<=length(production.element_tags) || throw(ArgumentError(
             "$caller: Surface constructor cells lack actual birth labels"))
         cell_labels=production.element_tags[cursor:cursor+count-1]
         position=length(blocks)+1
-        tags=if physical_tags===nothing && position<=length(actual.blocks) &&
+        tags,cell_owners=if cell_data===nothing && position<=length(actual.blocks) &&
                 position<=length(data.external_element_tags) &&
                 length(actual.blocks[position].tags)==count &&
                 data.external_element_tags[position]==cell_labels
-            Int32[tag for tag in actual.blocks[position].tags]
+            Int32[tag for tag in actual.blocks[position].tags],copy(data.block_entities[position])
         else
-            physical_tags===nothing && (physical_tags=Dict(uid=>block.tags[column] for (block,uids) in
-                zip(actual.blocks,data.external_element_tags) for (column,uid) in enumerate(uids)))
-            all(uid->haskey(physical_tags,uid),cell_labels) || throw(ArgumentError(
+            cell_data===nothing && (cell_data=Dict(uid=>(block.tags[column],uid_owners[column])
+                for (block,uids,uid_owners) in
+                    zip(actual.blocks,data.external_element_tags,data.block_entities)
+                for (column,uid) in enumerate(uids)))
+            all(uid->haskey(cell_data,uid),cell_labels) || throw(ArgumentError(
                 "$caller: Surface constructor cell UID is absent from its actual product"))
-            Int32[physical_tags[uid] for uid in cell_labels]
+            Int32[first(cell_data[uid]) for uid in cell_labels],
+                Int32[last(cell_data[uid]) for uid in cell_labels]
         end
         push!(blocks,ElementBlock(msh,mapping[nodes],tags))
-        push!(labels,cell_labels)
+        push!(labels,cell_labels);push!(owners,cell_owners)
         cursor+=count
     end
     cursor==length(production.element_tags)+1 || throw(ArgumentError(
         "$caller: Surface constructor cells do not cover their birth labels"))
-    elementary=actual.elementary_entities
-    result=if elementary===nothing
+    result=if actual.elementary_entities===nothing
         metadata=Elements._native_mixed_entity_data(data.entities;
             node_entities=copy(data.node_entities),node_parametric=copy(data.node_parametric),
             external_node_tags=copy(data.external_node_tags),
-            block_entities=deepcopy(data.block_entities),external_element_tags=labels)
+            block_entities=owners,external_element_tags=labels)
         MixedMesh(copy(actual.coords),blocks;physical_names=copy(actual.physical_names),
             entity_data=metadata)
     elseif adopt
@@ -953,8 +956,8 @@ function _model_surface_constructor_input(production,actual::MixedMesh,
             Elements._copy_physical_names(actual.physical_names,"MixedMesh"),
             Elements.MixedEntityData(Elements._OWNED_MIXED_ENTITY_DATA,data.entities,
                 data.node_entities,Elements._detached_mixed_parameters(data.node_parametric),
-                data.external_node_tags,data.block_entities,labels,true),
-            elementary,Elements.MixedPeriodicLink[],Elements.MshAncillarySection[],
+                data.external_node_tags,owners,labels,true),
+            owners,Elements.MixedPeriodicLink[],Elements.MshAncillarySection[],
             Elements.MshDataSection[],nothing)
     else
         # The same mesh from one copy of each part: `actual` is a validated
@@ -963,8 +966,7 @@ function _model_surface_constructor_input(production,actual::MixedMesh,
             MixedElementBlock[block for block in blocks],actual.physical_names,data.entities,
             copy(data.node_entities),Elements._detached_mixed_parameters(data.node_parametric),
             copy(data.external_node_tags),
-            Vector{Int32}[copy(owners) for owners in data.block_entities],labels,
-            Vector{Int32}[copy(owners) for owners in elementary],true)
+            owners,labels,map(copy,owners),true)
     end
     _model_surface_constructor_binding(actual,result,caller)
     return result
@@ -1400,6 +1402,19 @@ function _model_mesh_refined_carrier(plan,carrier::Mesh,tags;caller="mesh refine
     output=Mesh(plan.mesh.coords[:,rows];segs=refined.segs,tris=refined.tris,tets=refined.tets,
         seg_tag=refined.seg_tag,tri_tag=refined.tri_tag,tet_tag=refined.tet_tag)
     return output,rows
+end
+
+# After entities left the model. Their products go here; the owner of the mesh
+# drops their nodes and cells, and until then an owner without a product marks
+# them, also when a new entity has taken the tag.
+function _model_mesh_without_entities(previous,removed)
+    previous===nothing && return nothing
+    kept(owner)=!((Int(owner[1]),Int(owner[2])) in removed)
+    select(table)=filter(entry->kept(first(entry)),table)
+    return _ModelMeshAuthority(previous.mesh,select(previous.products),filter(kept,previous.done),
+        previous.private_rank,select(previous.native_inputs),previous.carrier,previous.carrier_rows,
+        select(previous.producer_rows),previous.carrier_cells,
+        select(previous.surface_constructor_inputs),previous.emitted_geometry)
 end
 
 function _model_mesh_rebind_authority(previous::_ModelMeshAuthority,mesh::MixedMesh)

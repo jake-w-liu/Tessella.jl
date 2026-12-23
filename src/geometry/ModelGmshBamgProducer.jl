@@ -32,8 +32,10 @@ end
 _bamg_curvatures(m,tag,form,caller)=_BamgCurvatures(form,
     form isa _GmshRuledFirstForm && _ruled_triangle_domain(m,tag,caller))
 _bamg_curvatures(m,tag,::_GmshNativePlaneFrame,caller)=nothing
-# discreteFace::curvatures without a stored cross field: none
-_bamg_curvatures(m,tag,::_DiscreteFaceForm,caller)=nothing
+_bamg_curvatures(m,tag,form::_DiscreteFaceForm,caller)=
+    isempty(form.param.curvatures) ? nothing : _BamgCurvatures(form,false)
+(curvatures::_BamgCurvatures{_DiscreteFaceForm})(u,v)=
+    (true,_discrete_face_curvatures(curvatures.form.param,Float64(u),Float64(v))...)
 
 # `BGM_MeshMetric` on a face, read in its parameter plane: CTX::lc within Min/Max,
 # bounded by the size field, by the curvature of the face and by the callback,
@@ -66,10 +68,7 @@ function (metric::_BamgSurfaceMetric)(start,u::Float64,v::Float64)
     if options.from_curvature>0 && metric.curvatures!==nothing
         defined,largest,smallest,first,last=metric.curvatures(u,v)
         if defined
-            sizes=map((largest,smallest)) do curvature
-                clamp(2π/(abs(curvature)*max(options.from_curvature,1.0)),
-                    options.lc_min,options.lc_max)
-            end
+            sizes=(_model_curvature_size(largest,options),_model_curvature_size(smallest,options))
             options.curvature_isotropic && (sizes=(minimum(sizes),minimum(sizes)))
             weights=scale./sizes.^2
             along=(_b3dot(first,du),_b3dot(last,du));across=(_b3dot(first,dv),_b3dot(last,dv))

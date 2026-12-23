@@ -3676,53 +3676,6 @@ function _no_element_at_coordinates(caller::AbstractString,p)
         "$caller: no element found at ($(p[1]), $(p[2]), $(p[3]))"))
 end
 
-function _legacy_p2_local_coordinates(cached,overlay,tag::Int,p,caller;
-                                      location=false)
-    offset=_p2_tag_offset(cached,overlay)
-    if offset<tag<=offset+size(_p2_cells(overlay),2)
-        dimension=overlay isa P2TriMesh ? 2 : 3
-        return _mixed_local_coordinates(overlay,_p2_cells(overlay),tag-offset,
-            Int(_p2_etype(overlay)),dimension,dimension==2 ? :tri : :tet,
-            tag,p,caller;location=location)
-    end
-    return _local_coordinates(cached,tag,p,caller)
-end
-
-function _legacy_p2_matching_tags!(matches,cached,overlay,p,dimension,tolerance,caller)
-    empty!(matches)
-    offset=_p2_tag_offset(cached,overlay)
-    top_dimension=overlay isa P2TriMesh ? 2 : 3
-    for (msh,dim,block_offset,cells,_) in _cache_catalog(cached)
-        (dimension<0 || dim==dimension) || continue
-        for cell in axes(cells,2)
-            element=block_offset+cell
-            coordinates,residual,_=_legacy_p2_local_coordinates(
-                cached,overlay,element,p,caller;location=true)
-            coordinates===nothing && continue
-            family=offset<element<=offset+size(_p2_cells(overlay),2) ?
-                (top_dimension==2 ? :tri : :tet) : msh_spec(msh).family
-            _mixed_inside_reference(coordinates,residual,family,tolerance) &&
-                push!(matches,element)
-        end
-    end
-    return matches
-end
-
-function _legacy_p2_locate_elements(cached,overlay,p,dimension,strict,caller)
-    matches=Int[]
-    _legacy_p2_matching_tags!(matches,cached,overlay,p,dimension,
-        MeshPointLocation.STRICT_REFERENCE_TOLERANCE,caller)
-    if isempty(matches) && !strict
-        for tolerance in MeshPointLocation.RELAXED_REFERENCE_TOLERANCES
-            _legacy_p2_matching_tags!(matches,cached,overlay,p,dimension,tolerance,caller)
-            isempty(matches) || break
-        end
-    end
-    sort!(matches;by=element->(-Int(msh_dimension(
-        mesh_element_record(cached,element).element_type)),element))
-    return UInt64.(matches)
-end
-
 function _legacy_p2_element_record(cached,overlay,tag::Int)
     offset=_p2_tag_offset(cached,overlay)
     if offset<tag<=offset+size(_p2_cells(overlay),2)
@@ -3739,22 +3692,19 @@ function _get_element_by_coordinates(x,y,z,dim=-1,strict=false)
         p=_mesh_query_point(x,y,z,caller)
         dimension=_mesh_query_dimension(dim,caller)
         strict_mode=_mesh_query_bool(strict,caller,"strict")
-        overlay=_high_order_overlay(cached)
-        if overlay===nothing
-            # Gmsh's own search: the element `MElementOctree::find` returns and
-            # the reference coordinates `MElement::xyz2uvw` gives for it.
-            tree=_location_octree_locked(cached,class,caller)
-            found=_location_find(tree,p,dimension,strict_mode,caller)
-            if found!=0
-                dense=tree.elements.dense[found]
-                public=class===nothing ? nothing : class.public_tags
-                located=mesh_element_record(cached,dense)
-                return _cache_element_tag(public,dense),located.element_type,
-                    _cache_node_tags(public,located.node_tags),
-                    _location_uvw(tree.elements,found,p,caller)...
-            end
+        # Gmsh's own search: the element `MElementOctree::find` returns and
+        # the reference coordinates `MElement::xyz2uvw` gives for it.
+        tree=_location_octree_locked(cached,class,caller)
+        found=_location_find(tree,p,dimension,strict_mode,caller)
+        if found!=0
+            elements=tree.elements
+            public=class===nothing ? nothing : class.public_tags
+            return _cache_element_tag(public,elements.dense[found]),elements.msh[found],
+                _cache_node_tags(public,
+                    elements.cells[elements.block[found]][:,elements.column[found]]),
+                _location_uvw(elements,found,p,caller)...
         end
-        if dimension==0
+        if dimension<=0
             point_mesh,point_tags=_public_point_locations(_model_locked(),cached,p,strict_mode,caller)
             if !isempty(point_tags)
                 position=first(point_tags)
@@ -3763,28 +3713,7 @@ function _get_element_by_coordinates(x,y,z,dim=-1,strict=false)
                     [_cache_node_tag(point_mesh,point_mesh.blocks[1].nodes[1,position])],coordinates...
             end
         end
-        tags=overlay===nothing ? UInt64[] :
-            _legacy_p2_locate_elements(cached,overlay,p,dimension,strict_mode,caller)
-        if isempty(tags) && dimension<0
-            point_mesh,point_tags=_public_point_locations(_model_locked(),cached,p,strict_mode,caller)
-            if !isempty(point_tags)
-                position=first(point_tags)
-                coordinates,_,_=_local_coordinates(point_mesh,position,p,caller)
-                return _cache_element_tag(point_mesh,position),Int32(15),
-                    [_cache_node_tag(point_mesh,point_mesh.blocks[1].nodes[1,position])],coordinates...
-            end
-        end
-        isempty(tags) && _no_element_at_coordinates(caller,p)
-        table=class===nothing ? nothing : class.public_tags
-        ordered=_mesh_public_location_order(cached,tags,table)
-        element_tag=first(ordered)
-        record=overlay===nothing ? mesh_element_record(cached,element_tag) :
-            _legacy_p2_element_record(cached,overlay,Int(element_tag))
-        coordinates,_,_=overlay===nothing ?
-            _local_coordinates(cached,Int(element_tag),p,caller) :
-            _legacy_p2_local_coordinates(cached,overlay,Int(element_tag),p,caller)
-        return _cache_element_tag(table,element_tag),record.element_type,
-            _cache_node_tags(table,record.node_tags),coordinates...
+        _no_element_at_coordinates(caller,p)
     end
 end
 
@@ -3795,48 +3724,21 @@ function _get_elements_by_coordinates(x,y,z,dim=-1,strict=false)
         p=_mesh_query_point(x,y,z,caller)
         dimension=_mesh_query_dimension(dim,caller)
         strict_mode=_mesh_query_bool(strict,caller,"strict")
-        overlay=_high_order_overlay(cached)
         table=class===nothing ? nothing : class.public_tags
-        if overlay===nothing
-            # `MElementOctree::findAll`, in the order it lists the elements.
-            tree=_location_octree_locked(cached,class,caller)
-            tags=UInt64[tree.elements.dense[found] for found in
-                _location_find_all(tree,p,dimension,strict_mode,caller)]
-            result=_cache_element_tags(table,tags)
-        else
-            tags=_legacy_p2_locate_elements(cached,overlay,p,dimension,strict_mode,caller)
-            result=_cache_element_tags(table,_mesh_public_location_order(cached,tags,table))
-        end
+        # `MElementOctree::findAll`, in the order it lists the elements.
+        tree=_location_octree_locked(cached,class,caller)
+        result=_cache_element_tags(table,UInt64[tree.elements.dense[found] for found in
+            _location_find_all(tree,p,dimension,strict_mode,caller)])
         if dimension in (-1,0)
             point_mesh,point_tags=_public_point_locations(_model_locked(),cached,p,strict_mode,caller)
-            if point_mesh!==nothing && overlay===nothing
-                for position in point_tags
-                    tag=_cache_element_tag(point_mesh,position)
-                    tag in result || push!(result,tag)
-                end
-            elseif point_mesh!==nothing
-                append!(result,[_cache_element_tag(point_mesh,position) for position in point_tags])
-                unique!(result)
-                dimensions=Dict{UInt64,Int}()
-                for element in tags
-                    dimensions[_cache_element_tag(table,element)]=Int(msh_dimension(
-                        mesh_element_record(cached,element).element_type))
-                end
-                for position in point_tags
-                    get!(dimensions,_cache_element_tag(point_mesh,position),0)
-                end
-                sort!(result;by=tag->(-dimensions[tag],tag))
+            for position in point_tags
+                tag=_cache_element_tag(point_mesh,position)
+                tag in result || push!(result,tag)
             end
         end
         isempty(result) && _no_element_at_coordinates(caller,p)
         return result
     end
-end
-
-function _mesh_public_location_order(mesh,tags,table=_mesh_public_tags(mesh))
-    table===nothing && return tags
-    return sort(tags;by=tag->(-Int(msh_dimension(mesh_element_record(mesh,tag).element_type)),
-                             _cache_element_tag(table,tag)))
 end
 
 function _mesh_public_element_index(mesh,value,caller,
@@ -3887,12 +3789,9 @@ function _get_local_coordinates_in_element(element_tag,x,y,z)
             return _require_local_coordinates(coordinates,caller,element_tag)
         end
         tag=_mesh_public_element_index(cached,element_tag,caller,class)
-        overlay=_high_order_overlay(cached)
         # `MElement::xyz2uvw`, including what it leaves in the coordinates a
         # Curve or Surface element does not span.
-        overlay===nothing && return _location_element_uvw(cached,tag,p,caller)
-        coordinates,_,_=_legacy_p2_local_coordinates(cached,overlay,tag,p,caller)
-        return _require_local_coordinates(coordinates,caller,tag)
+        return _location_element_uvw(cached,tag,p,caller)
     end
 end
 
@@ -5511,103 +5410,27 @@ function _get_node_native_lookup_live(node_tag)
     end
 end
 
-# Sorted unique node indices on every member entity of Physical(dim, tag):
-# each entity's own classified nodes, its transitive boundary entities' nodes,
-# and any transitively embedded entities' nodes — matching Gmsh's per-group
-# emission, which is a deduplicated ascending tag set.
-function _mesh_physical_group_nodes(class::_MeshClassification,model::GeoModel,
-                                    dimension::Int,entities;entity_set=nothing)
-    indices=Int[]
-    seen_nodes=Set{Int}()
-    seen_entities=Set{Tuple{Int,Int32}}()
-    # One row index for the whole closure walk (an entity per visit).
-    node_index=_entity_node_index(class)
-    for entity_tag in entities
-        queue=Tuple{Int,Int32}[(dimension,Int32(entity_tag))]
-        while !isempty(queue)
-            key=popfirst!(queue)
-            key in seen_entities && continue
-            push!(seen_entities,key)
-            for node in _mesh_entity_node_positions(class,key;node_index)
-                node in seen_nodes && continue
-                push!(seen_nodes,node)
-                push!(indices,node)
-            end
-            if key[1]>0
-                for boundary in get(class.boundaries,key,Int32[])
-                    push!(queue,(key[1]-1,boundary))
-                end
-            end
-            for embedded in get(model.embeds,(key[1],Int(key[2])),
-                                NTuple{2,Int}[])
-                push!(queue,(embedded[1],Int32(embedded[2])))
-            end
-        end
-    end
-    entity_set===nothing || union!(entity_set,seen_entities)
-    return sort!(indices)
-end
-
+# The nodes of the elements of the entities in the group, as
+# `GModel::getMeshVerticesForPhysicalGroup`.
 function _get_nodes_for_physical_group(dim,tag)
     caller="API.mesh.get_nodes_for_physical_group"
     return lock(STATE_LOCK) do
         model=_model_locked()
-        cached=LAST_MESH[]
         dimension=_mesh_query_integer(dim,caller,"dim")
         dimension in 0:3 || throw(ArgumentError(
             "$caller: dim must be in 0:3"))
         group=_mesh_query_integer(tag,caller,"tag")
-        typemin(Int32)<=group<=typemax(Int32) || return UInt64[],Float64[]
-        entities=get(model.physical,(dimension,group),Int[])
-        isempty(entities) && return UInt64[],Float64[]
-        node_tags=UInt64[]
-        coordinates=Float64[]
-        if cached!==nothing
-            class=_cached_classification_locked(cached)
-            class===nothing && throw(ArgumentError(
-                "$caller: physical-group nodes require mesh classification " *
-                "metadata; generate a mesh so the cache owns entity ownership"))
-            owner_set=Set{Tuple{Int,Int32}}()
-            indices=_mesh_physical_group_nodes(
-                class,model,dimension,entities;entity_set=owner_set)
-            node_tags,coordinates=_mesh_nodes_payload(cached,indices)
-            overlay=_high_order_overlay(cached)
-            if overlay!==nothing
-                for (mid,owner) in enumerate(LAST_MESH_HIGH_ORDER_MIDS[])
-                    owner in owner_set || continue
-                    node=nnodes(cached)+mid
-                    push!(node_tags,_cache_node_tag(class.public_tags,node))
-                    append!(coordinates,@view overlay.coords[:,node])
-                end
+        members=Set{UInt64}()
+        if typemin(Int32)<=group<=typemax(Int32)
+            for entity in unique(abs.(get(model.physical,(dimension,group),Int[])))
+                foreach(nodes->union!(members,nodes),_get_elements(dimension,entity)[3])
             end
         end
-        # Discrete member entities contribute their caller-tagged nodes along
-        # with their declared boundary closure, sorted-unique with the
-        # classified set.
-        merged=Dict{UInt64,NTuple{3,Float64}}()
-        for i in eachindex(node_tags)
-            merged[node_tags[i]]=(
-                coordinates[3i-2],coordinates[3i-1],coordinates[3i])
-        end
-        seen=Set{Tuple{Int,Int}}()
-        queue=Tuple{Int,Int}[(dimension,entity) for entity in entities]
-        while !isempty(queue)
-            key=popfirst!(queue)
-            key in seen && continue
-            push!(seen,key)
-            record=get(model.discrete,key,nothing)
-            record===nothing && continue
-            for i in eachindex(record.node_tags)
-                merged[UInt64(record.node_tags[i])]=(
-                    record.node_coords[1,i],record.node_coords[2,i],
-                    record.node_coords[3,i])
-            end
-            append!(queue,Tuple{Int,Int}[
-                (pair[1],abs(pair[2])) for pair in record.boundary])
-        end
-        ordered=sort!(collect(keys(merged)))
-        return ordered,
-               Float64[c for node in ordered for c in merged[node]]
+        isempty(members) && return UInt64[],Float64[]
+        tags,coordinates,_=_get_nodes()
+        rows=filter!(row->tags[row] in members,sortperm(tags))
+        return UInt64[tags[row] for row in rows],
+               Float64[coordinates[3row-3+axis] for row in rows for axis in 1:3]
     end
 end
 
@@ -8391,15 +8214,15 @@ function _reorder_elements(element_type,tag,ordering)
                 "$caller: ordering must hold $(length(indices)) entries " *
                     "for the elements of type $msh on " *
                     "$(_MESH_ENTITY_LABELS[dimension+1])[$entity]"))
-            permutation=Int[]
+            permutation=Int[];used=falses(length(indices))
             for value in ordering
                 source=_mesh_query_integer(value,caller,"ordering entry")
                 (0<=source<length(indices)) || throw(ArgumentError(
                     "$caller: ordering entry $source is out of range; " *
                     "expected 0:$(length(indices)-1)"))
-                source in permutation && throw(ArgumentError(
+                used[source+1] && throw(ArgumentError(
                     "$caller: ordering repeats position $source"))
-                push!(permutation,source)
+                used[source+1]=true;push!(permutation,source)
             end
             chosen=indices[permutation .+ 1]
             tags_snapshot=record.element_tags[chosen]
@@ -8437,15 +8260,15 @@ function _reorder_elements(element_type,tag,ordering)
             "$caller: ordering must hold $(length(positions)) entries for the " *
             "elements of type $msh on " *
             "$(_MESH_ENTITY_LABELS[dimension+1])[$entity]"))
-        permutation=Int[]
+        permutation=Int[];used=falses(length(positions))
         for value in ordering
             source=_mesh_query_integer(value,caller,"ordering entry")
             (0<=source<length(positions)) || throw(ArgumentError(
                 "$caller: ordering entry $source is out of range; expected " *
                 "0:$(length(positions)-1)"))
-            source in permutation && throw(ArgumentError(
+            used[source+1] && throw(ArgumentError(
                 "$caller: ordering repeats position $source"))
-            push!(permutation,source)
+            used[source+1]=true;push!(permutation,source)
         end
         reordered=positions[permutation .+ 1]
         blocks=(copy(cached.segs),copy(cached.tris),copy(cached.tets))
@@ -9589,6 +9412,10 @@ function _partition(num_part,element_tags=(),partitions=();strict_brep::Bool=fal
     end
 end
 
+_mesh_top_dimension(mesh::Mesh)=ntets(mesh)>0 ? 3 : ntris(mesh)>0 ? 2 : nsegs(mesh)>0 ? 1 : 0
+_mesh_top_dimension(mesh::MixedMesh)=
+    maximum(Int(Elements._block_dim(block)) for block in mesh.blocks if !isempty(block.tags);init=0)
+
 function _partition_locked!(count,element_tags,partitions,caller;strict_brep)
     _merge_mesh_records_locked!(caller)
     # The parts of an earlier partition are put together first.
@@ -9596,11 +9423,14 @@ function _partition_locked!(count,element_tags,partitions,caller;strict_brep)
         _model_locked().meshing.imported_num_partitions>0 && _unpartition()
     cached=_cached_mesh_locked(caller)
     _,_,total=_mesh_element_offsets(cached)
-    total>0 || throw(ArgumentError("$caller: the mesh has no elements"))
     if isempty(element_tags)
         count>0 || throw(ArgumentError(
             "$caller: num_part must be positive without an explicit " *
             "element partition list"))
+        if _mesh_top_dimension(cached)==0
+            @warn "$caller: the mesh has no Curves, Surfaces or Volumes to partition"
+            return nothing
+        end
         # Upstream assigns only the top-dimension dual; lower cells then
         # inherit an adjacent higher-dimension carrier's partition.
         assignment=if _mg_gmsh_default_options()
@@ -11849,45 +11679,7 @@ function _session_size_field_locked(m::GeoModel;raw::Bool=false,root::Int=BACKGR
             return Model._extend_context_field(m,spec,config,_params,"gmsh API";
                 mesh1d=()->_session_mesh1d_options(m,"gmsh API"))
         elseif kind=="boundarylayer"
-            # Scalar BoundaryLayer over the discretized wall targets — the
-            # same resolution `_geo_mesh_context_fields` performs for `.geo`
-            # executions: entity meshes supply the distance targets and the
-            # catalog scalar applies hwall/ratio/thickness/hfar growth.
-            fields_mod=getfield(parentmodule(@__MODULE__),:SizeField)
-            points=NTuple{3,Float64}[]
-            segments=Tuple{NTuple{3,Float64},NTuple{3,Float64}}[]
-            triangles=Tuple{NTuple{3,Float64},NTuple{3,Float64},NTuple{3,Float64}}[]
-            pt(em,i)=(em.coords[1,i],em.coords[2,i],em.coords[3,i])
-            for (dim,tags) in ((0,config.points),(1,config.curves))
-                for tag in tags
-                    mesh=entities(dim,string(tag))
-                    mesh===nothing && throw(ArgumentError(
-                        "build_geo_size_field: Field[$(spec.tag)] references " *
-                        "unknown entity ($dim,$tag)"))
-                    meshes=mesh isa AbstractVector ? mesh : (mesh,)
-                    for em in meshes
-                        for i in axes(em.coords,2)
-                            push!(points,pt(em,i))
-                        end
-                        for i in axes(em.segs,2)
-                            a,b=Int(em.segs[1,i]),Int(em.segs[2,i])
-                            push!(segments,(pt(em,a),pt(em,b)))
-                        end
-                        for i in axes(em.tris,2)
-                            a,b,c=Int.(em.tris[:,i])
-                            push!(triangles,(pt(em,a),pt(em,b),pt(em,c)))
-                        end
-                    end
-                end
-            end
-            isempty(points) && isempty(segments) && isempty(triangles) &&
-                throw(ArgumentError(
-                    "build_geo_size_field: Field[$(spec.tag)] resolves no " *
-                    "boundary-layer distance targets"))
-            distance=fields_mod.DistanceField(;points,segments,triangles)
-            return fields_mod.BoundaryLayerField(distance;
-                hwall=config.size,ratio=config.ratio,
-                thickness=config.thickness,hfar=config.size_far)
+            return GeoExec._boundary_layer_scalar_field(m,spec,config,entities)
         end
         throw(ArgumentError(
             "build_geo_size_field: Field[$(spec.tag)] kind $(spec.kind) " *

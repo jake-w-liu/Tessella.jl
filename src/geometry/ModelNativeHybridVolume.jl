@@ -431,7 +431,12 @@ function _model_native_hybrid_volume_certificate(mesh,node_uids,constructor,call
     for curve in unique(abs(curve) for surface in constructor.boundaries for curve in
             data.entities[(2,Int(abs(surface)))].boundaries)
         product=get(constructor.input.products,(1,Int32(curve)),nothing)
-        product!==nothing || throw(ArgumentError("$caller: hybrid shell lacks actual Curve[$curve] cells"))
+        if product===nothing
+            # The edge at the pole of a sphere has no cells: it is one Point.
+            ends=data.entities[(1,Int(curve))].boundaries
+            length(unique(abs,ends))==1 && continue
+            throw(ArgumentError("$caller: hybrid shell lacks actual Curve[$curve] cells"))
+        end
         for block in product.blocks
             block.msh==1 || throw(ArgumentError("$caller: hybrid shell requires actual linear Curve cells"))
             for column in axes(block.nodes,2)

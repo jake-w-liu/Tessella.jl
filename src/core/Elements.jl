@@ -1316,7 +1316,7 @@ end
     MshAncillarySection
 
 A verbatim MSH section `read_mixed_msh` does not structurally model
-(`\$Comments`, `\$InterpolationScheme`, `\$Parametrizations`, or any
+(`\$Comments`, `\$InterpolationScheme`, or any
 unrecognized section).
 `payload` holds the raw bytes between the `\$Name` and `\$EndName` lines;
 `binary` records whether the payload came from a binary-mode section.
@@ -1485,6 +1485,7 @@ struct MixedMesh
 end
 
 include("ElementsUIDData.jl")
+include("ElementsParametrizations.jl")
 
 function _copy_physical_names(names, context::AbstractString)
     names isa AbstractDict || throw(ArgumentError(
@@ -3437,8 +3438,14 @@ const _TRANSPOSED_CORNERS=(tet=(1,3,2,4),pyr=(1,4,3,2,5),pri=(1,3,2,4,6,5),
 
 # The nodes of a cell of type `msh` in the order of `MElement::reverse`. All
 # nodes follow the reflection of the reference cell that moves its corners, so
-# a curved cell keeps its geometry.
-function _mixed_reverse_permutation(msh)::Vector{Int}
+# a curved cell keeps its geometry. Each type's list is worked out once and
+# shared: callers read it.
+const _REVERSE_PERMUTATIONS=Dict{Int,Vector{Int}}()
+const _REVERSE_PERMUTATIONS_LOCK=ReentrantLock()
+_mixed_reverse_permutation(msh)::Vector{Int}=lock(_REVERSE_PERMUTATIONS_LOCK) do
+    get!(()->_reverse_permutation(Int(msh)),_REVERSE_PERMUTATIONS,Int(msh))
+end
+function _reverse_permutation(msh::Int)::Vector{Int}
     spec=msh_spec(msh);family=spec.family
     spec.nnodes==1 && return [1]
     spec.order==1 && return collect(_REVERSED_CORNERS[family])
@@ -3509,13 +3516,15 @@ mutable struct _MixedReadBucket
     # MSH 2.2 old-style partition number of every cell (0 when the record has
     # no partition tags); MSH 4.1 carries partitions in its entity blocks.
     partitions::Vector{Int32}
+    # an MSH 2.2 record has the number of the record before it
+    repeated::Bool
 end
 
 function _MixedReadBucket(etype::Int)
     record=get(MSH_SPECIAL_RECORDS,etype,nothing)
     offsets=record!==nothing && record.variable ? Int32[1] : Int32[]
     return _MixedReadBucket(Int32[],Int32[],Int32[],UInt64[],offsets,
-                            UInt64[],NTuple{2,UInt64}[],Int32[])
+                            UInt64[],NTuple{2,UInt64}[],Int32[],false)
 end
 
 # A view-data section deferred until the mesh is fully parsed: `lines` holds
@@ -4616,15 +4625,16 @@ function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Boo
             binary ? _read_mixed_partitioned_entities_v4_binary!(
                          acc,io,limits,swap,wide) :
                      _read_mixed_partitioned_entities_v4!(acc,io,limits)
-        elseif header=="\$Nodes"
+        elseif header=="\$Nodes" || header=="\$ParametricNodes" && version==2.2
             seen_format || throw(ArgumentError(
                 "read_mixed_msh: \$Nodes appeared before \$MeshFormat"))
             seen_elements && throw(ArgumentError(
                 "read_mixed_msh: \$Nodes must precede \$Elements"))
             seen_nodes=true
             if version==2.2
-                binary ? _read_mixed_nodes_v2_binary!(acc,io,limits,swap) :
-                         _read_mixed_nodes_v2!(acc,io,limits)
+                parametric=header=="\$ParametricNodes"
+                binary ? _read_mixed_nodes_v2_binary!(acc,io,limits,swap,parametric) :
+                         _read_mixed_nodes_v2!(acc,io,limits,parametric)
             else
                 binary ? _read_mixed_nodes_v4_binary!(acc,io,limits,swap,wide) :
                          _read_mixed_nodes_v4!(acc,io,limits)
@@ -4676,15 +4686,6 @@ function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Boo
                      _read_mixed_ghost_elements_v4!(acc,io,limits)
         elseif startswith(header,"\$End")
             throw(ArgumentError("read_mixed_msh: unexpected section terminator $header"))
-        elseif header=="\$ParametricNodes" && version==2.2
-            # Gmsh's MSH 2.2 writer replaces $Nodes by this section under
-            # Mesh.SaveParametric=1 (records `tag x y z dim entity [u [v]]`).
-            # Kept as an opaque section, it left the file without nodes and
-            # failed later with "$Elements appeared before $Nodes".
-            throw(ArgumentError(
-                "read_mixed_msh: MSH 2.2 \$ParametricNodes (Gmsh " *
-                "Mesh.SaveParametric=1) is not supported; write the mesh " *
-                "as MSH 4.1 or without parametric coordinates"))
         elseif startswith(header,"\$")
             seen_format || throw(ArgumentError(
                 "read_mixed_msh: section $header appeared before \$MeshFormat"))
@@ -4704,8 +4705,12 @@ function _read_mixed_stream(io,limits::_MixedReadLimits,tessella_extensions::Boo
                         false,false,phase))
                 end
             elseif binary
-                push!(acc.preserved,MshAncillarySection(
-                    name,true,_capture_binary_section(io,name),phase))
+                section=MshAncillarySection(name,true,_capture_binary_section(io,name),phase)
+                # Kept in this machine's byte order and count width.
+                _is_parametrizations(section) && (swap || !wide) && (section=
+                    _parametrizations_section(_decode_parametrizations(section;swap,wide),
+                        true,phase))
+                push!(acc.preserved,section)
             else
                 push!(acc.preserved,MshAncillarySection(
                     name,false,_capture_ascii_section_bytes(io,name),phase))
@@ -5366,13 +5371,36 @@ function _read_mixed_ghost_elements_v4_binary!(acc,io,limits,
     return nothing
 end
 
-function _read_mixed_nodes_v2!(acc,io,limits)
+# Under `Mesh.SaveParametric` the section is `$ParametricNodes`, and a record goes
+# on with the entity of its node and the parameters the node has there.
+function _msh2_node_parameter!(acc,dim::Integer,entity::Integer,read_value)
+    0<=dim<=3 || throw(ArgumentError(
+        "read_mixed_msh: v2 node entity dimension must be in 0:3"))
+    typemin(Int32)<=entity<=typemax(Int32) || throw(ArgumentError(
+        "read_mixed_msh: v2 node entity tag exceeds Int32"))
+    push!(acc.node_entities,(Int(dim),Int32(entity)))
+    push!(acc.node_parametric,dim==1 ? NodeParameter(read_value(1)) :
+        dim==2 ? NodeParameter(read_value(1),read_value(2)) : nothing)
+    return nothing
+end
+
+function _read_mixed_nodes_v2!(acc,io,limits,parametric::Bool)
     remaining=limits.max_nodes-length(acc.x)
     count=_section_count(io,"v2 node",remaining)
     for _ in 1:count
         fields=_msh_fields(io,"v2 node record")
-        length(fields)==4 || throw(ArgumentError(
-            "read_mixed_msh: v2 node records require exactly 4 fields"))
+        if parametric
+            length(fields)>=6 || throw(ArgumentError(
+                "read_mixed_msh: v2 parametric node records require at least 6 fields"))
+            dim=_msh_int(fields[5],"v2 node entity dimension")
+            length(fields)==6+(dim in (1,2) ? dim : 0) || throw(ArgumentError(
+                "read_mixed_msh: v2 parametric node record has the wrong number of parameters"))
+            _msh2_node_parameter!(acc,dim,_msh_int(fields[6],"v2 node entity"),
+                k->_msh_float(fields[6+k],"node parameter"))
+        else
+            length(fields)==4 || throw(ArgumentError(
+                "read_mixed_msh: v2 node records require exactly 4 fields"))
+        end
         tag=_msh_size_t(fields[1],"v2 node tag")
         tag>0 || throw(ArgumentError("read_mixed_msh: node tags must be positive"))
         haskey(acc.node_map,tag) && throw(ArgumentError(
@@ -5382,13 +5410,13 @@ function _read_mixed_nodes_v2!(acc,io,limits)
         push!(acc.z,_msh_float(fields[4],"node coordinate"))
         acc.node_map[tag]=Int32(length(acc.x))
     end
-    _expect_msh_end(io,"\$EndNodes")
+    _expect_msh_end(io,parametric ? "\$EndParametricNodes" : "\$EndNodes")
 end
 
-function _read_mixed_nodes_v2_binary!(acc,io,limits,swap::Bool)
+function _read_mixed_nodes_v2_binary!(acc,io,limits,swap::Bool,parametric::Bool)
     remaining=limits.max_nodes-length(acc.x)
     count=_section_count(io,"v2 node",remaining)
-    record_bytes=sizeof(Int32)+3sizeof(Float64)
+    record_bytes=(parametric ? 3 : 1)*sizeof(Int32)+3sizeof(Float64)
     _binary_available(io,_binary_bytes(count,record_bytes,"v2 binary Nodes"),
                       "v2 binary Nodes")
     target=try Base.checked_add(length(acc.x),count) catch err
@@ -5408,9 +5436,15 @@ function _read_mixed_nodes_v2_binary!(acc,io,limits,swap::Bool)
         push!(acc.y,_binary_f64_unchecked(io,swap,"node coordinate"))
         push!(acc.z,_binary_f64_unchecked(io,swap,"node coordinate"))
         acc.node_map[tag]=Int32(length(acc.x))
+        if parametric
+            dim=_binary_i32_unchecked(io,swap);entity=_binary_i32_unchecked(io,swap)
+            dim in (1,2) && _binary_available(io,dim*sizeof(Float64),"v2 binary Nodes")
+            _msh2_node_parameter!(acc,dim,entity,
+                _->_binary_f64_unchecked(io,swap,"node parameter"))
+        end
     end
     _consume_binary_newline(io,"Nodes section")
-    _expect_msh_end(io,"\$EndNodes")
+    _expect_msh_end(io,parametric ? "\$EndParametricNodes" : "\$EndNodes")
     return nothing
 end
 
@@ -5920,6 +5954,16 @@ function _mixed_ascii_cells_v4!(io::IO,buf::Vector{UInt8},bucket::_MixedReadBuck
     return (done,lo,hi)
 end
 
+# `Mesh.PreserveNumberingMsh2` gives the records of an element for its several
+# groups one number, and the file has them one after the other: `last` is the
+# record before this one. `_msh2_join_repeated!` joins them after the read.
+function _msh2_repeat!(bucket::_MixedReadBucket,tag::UInt64,last::Int)
+    last>0 && @inbounds(bucket.external_tags[last])==tag || throw(ArgumentError(
+        "read_mixed_msh: duplicate element tag $tag"))
+    bucket.repeated=true
+    return nothing
+end
+
 # MSH 2.2 ASCII records `tag type ntags tag... node...` of fixed-connectivity
 # types. Returns the cells read and the number of connectivity entries added.
 function _mixed_ascii_cells_v2!(io::IO,buf::Vector{UInt8},
@@ -5983,9 +6027,8 @@ function _mixed_ascii_cells_v2!(io::IO,buf::Vector{UInt8},
                         (elementary_value,physical_value))
         @inbounds tag=scratch[1]
         tag>0 || throw(ArgumentError("read_mixed_msh: element tags must be positive"))
-        tag in seen && throw(ArgumentError(
-            "read_mixed_msh: duplicate element tag $tag"))
-        push!(seen,tag)
+        repeated=tag in seen
+        repeated ? _msh2_repeat!(bucket,tag,length(bucket.external_tags)) : push!(seen,tag)
         if elementary_value!=0 && elementary_value!=last_elementary
             _record_mixed_elementary_key!(keys,(dim,elementary_value),limits.max_entities)
             last_elementary=elementary_value
@@ -6004,7 +6047,7 @@ function _mixed_ascii_cells_v2!(io::IO,buf::Vector{UInt8},
         end
         push!(bucket.partitions,Int32(partition_value)); push!(bucket.tags,Int32(physical_value))
         push!(bucket.entities,Int32(elementary_value)); push!(bucket.external_tags,tag)
-        events===nothing || push!(events,(etype,Int32(elementary_value),tag))
+        events===nothing || repeated || push!(events,(etype,Int32(elementary_value),tag))
         connectivity+=nn; done+=1
     end
     return (done,connectivity)
@@ -6033,9 +6076,14 @@ function _read_mixed_elements_v2!(acc,io,limits;switch_tags::Bool=false,
         cell+=1
         reader=_MshRecordReader(io)
         element_tag=_msh_record_size_t!(reader,"v2 element tag")
-        _record_mixed_element_tag!(acc,element_tag)
         etype=_msh_record_int!(reader,"v2 element type")
         layout=_msh_element_layout(etype,"MSH 2.2")
+        if acc.factory===nothing && element_tag in acc.element_tags && haskey(acc.buckets,etype)
+            bucket=acc.buckets[etype]
+            _msh2_repeat!(bucket,element_tag,length(bucket.external_tags))
+        else
+            _record_mixed_element_tag!(acc,element_tag)
+        end
         ntags=_msh_record_int!(reader,"v2 element tag count")
         ntags>=0 || throw(ArgumentError(
             "read_mixed_msh: negative v2 element tag count"))
@@ -6144,9 +6192,7 @@ function _mixed_fill_block_v2!(bucket::_MixedReadBucket,data::Vector{Int32},
         signed_tag>0 || throw(ArgumentError(
             "read_mixed_msh: element tags must be positive"))
         tag=UInt64(signed_tag)
-        tag in seen && throw(ArgumentError(
-            "read_mixed_msh: duplicate element tag $tag"))
-        push!(seen,tag)
+        tag in seen ? _msh2_repeat!(bucket,tag,c0+k-1) : push!(seen,tag)
         physical_value=ntags>0 ? Int(data[offset+1]) : 0
         elementary_value=ntags>1 ? Int(data[offset+2]) : 0
         switch_tags && ((physical_value,elementary_value)=
@@ -6791,7 +6837,7 @@ end
 # Returns `nothing`, or the per-entity membership lists and, when a view
 # section may name a copy, the (copy tag => first-copy tag) aliases, after
 # compacting the buckets.
-function _msh2_merge_group_copies!(acc,ordered,coords::Matrix{Float64})
+function _msh2_merge_group_copies!(acc,ordered,coords::Matrix{Float64},joined=nothing)
     isempty(ordered) && return nothing
     # Pass 1: mark the copies. A file without them costs a few comparisons
     # per record and allocates nothing per cell.
@@ -6803,6 +6849,10 @@ function _msh2_merge_group_copies!(acc,ordered,coords::Matrix{Float64})
         ok,mark=_msh2_mark_copies(bucket,Int(etype),run)
         ok || return nothing
         marks[bi]=mark;any_copy|=mark!==nothing
+    end
+    if joined!==nothing
+        return (;memberships=_msh2_joined_memberships!(ordered,joined,size(coords,2)),
+                aliases=Tuple{UInt64,UInt64}[])
     end
     any_copy || return nothing
     viewed=any(entry->entry isa _PendingDataSection && entry.name!="NodeData",acc.preserved)
@@ -6983,6 +7033,58 @@ function _msh2_entity_tags!(bucket::_MixedReadBucket,memberships,dim::Int)
     return bucket
 end
 
+# Joins the records of one number (`_msh2_repeat!`): the element stays once, and
+# its entity is in the groups of all records of its elements, as Gmsh reads such
+# a file. Returns the groups of the entities with joined records, a minus for a
+# reversed one, or `nothing` when the file has no such records.
+function _msh2_join_repeated!(ordered)
+    any(((_,bucket),)->bucket.repeated,ordered) || return nothing
+    joined=Dict{Tuple{Int,Int},Vector{Int32}}();run=Int32[]
+    for (etype,bucket) in ordered
+        bucket.repeated || continue
+        dim=msh_dimension(etype);tags=bucket.external_tags
+        ok,copies=_msh2_mark_copies(bucket,Int(etype),run)
+        marks=zeros(Int8,length(tags))
+        for j in 2:length(tags)
+            tags[j]==tags[j-1] || continue
+            ok && copies!==nothing && copies[j]!=0 || throw(ArgumentError(
+                "read_mixed_msh: duplicate element tag $(tags[j])"))
+            marks[j]=copies[j]
+            groups=get!(()->Int32[],joined,(dim,Int(bucket.entities[j])))
+            group=marks[j]<0 ? -bucket.tags[j] : bucket.tags[j]
+            for value in (marks[j-1]==0 ? bucket.tags[j-1] : Int32(0),group)
+                value==0 || value in groups || push!(groups,value)
+            end
+        end
+        _msh2_compact_copies!(bucket,marks,Int(msh_spec(etype).nnodes),nothing)
+    end
+    for (etype,bucket) in ordered, (entity,tag) in zip(bucket.entities,bucket.tags)
+        groups=get(joined,(msh_dimension(etype),Int(entity)),nothing)
+        groups===nothing || tag==0 || tag in groups || -tag in groups || push!(groups,tag)
+    end
+    return joined
+end
+
+# The groups of every entity of a file with joined records.
+function _msh2_joined_memberships!(ordered,joined,node_count::Int)
+    memberships=copy(joined);referenced=falses(node_count)
+    for (etype,bucket) in ordered
+        dim=msh_dimension(etype)
+        for (entity,tag) in zip(bucket.entities,bucket.tags)
+            groups=get!(()->Int32[],memberships,(dim,Int(entity)))
+            haskey(joined,(dim,Int(entity))) || tag==0 || tag in groups || push!(groups,tag)
+        end
+        referenced[bucket.nodes].=true
+    end
+    all(((_,bucket),)->all(>(0),bucket.entities),ordered) && all(referenced) ||
+        throw(ArgumentError("read_mixed_msh: elements with several records of one number need " *
+            "an elementary entity for each element and an element for each node"))
+    for (etype,bucket) in ordered
+        _msh2_entity_tags!(bucket,memberships,msh_dimension(etype))
+    end
+    return memberships
+end
+
 # Entity metadata for an MSH 2.2 read whose group copies were merged: the
 # entities with their membership lists and the nodes' bounding boxes, and each
 # node on the referencing entity of lowest (dimension, tag), as Gmsh and the
@@ -7004,8 +7106,12 @@ function _msh2_merged_entity_data(acc,coords::Matrix{Float64},blocks,block_entit
     for (tag,row) in acc.node_map
         node_tags[row]=tag
     end
-    return MixedEntityData(entities;node_entities=owners,
-        node_parametric=NodeParameterColumn(fill(nothing,nn)),
+    # Parameters belong to the entity that the file gives them for.
+    parameters=NodeParameterColumn(fill(nothing,nn))
+    for row in eachindex(acc.node_parametric)
+        owners[row]==acc.node_entities[row] && (parameters[row]=acc.node_parametric[row])
+    end
+    return MixedEntityData(entities;node_entities=owners,node_parametric=parameters,
         external_node_tags=node_tags,block_entities=block_entities,
         external_element_tags=external_element_tags)
 end
@@ -7045,9 +7151,10 @@ function _finish_mixed_read(acc,is_v4::Bool,source_identities=nothing;
     # The model import (`API.open`, `API.merge`) keeps the copies: Gmsh's
     # reader does, and GridapGmsh's model construction in ASCENT sees every
     # record as an element (test/interfaces/ascent_gmsh_parity_test.jl).
+    joined=is_v4 ? nothing : _msh2_join_repeated!(ordered)
     merged=(!is_v4 && acc.factory===nothing && !acc.track_source_events &&
             source_identities===nothing) ?
-        _msh2_merge_group_copies!(acc,ordered,coords) : nothing
+        _msh2_merge_group_copies!(acc,ordered,coords,joined) : nothing
     tag_to_ref=Dict{UInt64,ElementRef}()
     sizehint!(tag_to_ref,length(acc.element_tags))
     for (bi,(_,bucket)) in pairs(ordered)
@@ -7146,9 +7253,11 @@ function _finish_mixed_read(acc,is_v4::Bool,source_identities=nothing;
         end
         source_identities[]=(node_tags=node_tags,element_partitions=element_partitions,
             element_tags=deepcopy(external_element_tags),is_v4=is_v4,
-            zero_groups=acc.zero_groups,signed_groups=_msh4_take_group_signs!(acc),
+            zero_groups=acc.zero_groups,
+            signed_groups=joined===nothing ? _msh4_take_group_signs!(acc) : joined,
             element_lookup_primed=element_lookup_primed,node_lookup_primed=node_lookup_primed,
-            cell_events=copy(acc.source_cell_events),factory_events=acc.factory===nothing ? nothing :
+            cell_events=joined===nothing ? copy(acc.source_cell_events) : unique(acc.source_cell_events),
+            factory_events=acc.factory===nothing ? nothing :
             (initial_node_max=acc.factory.initial.node_max,
              initial_element_max=acc.factory.initial.element_max,
              final_node_max=acc.factory.node_max,final_element_max=acc.factory.element_max,
@@ -7509,6 +7618,12 @@ function _preserved_emit(m::MixedMesh,version::Float64,binary::Bool,
                          gmsh_compatible::Bool,v2;views::Bool=true)
     sections=views ? copy(m.ancillary_sections) :
         filter(section->section.uid_context===nothing,m.ancillary_sections)
+    # Only MSH 4.1 has the geometry of discrete entities, in the file's mode.
+    version==4.1 || filter!(!_is_parametrizations,sections)
+    map!(sections,sections) do section
+        _is_parametrizations(section) && section.binary!=binary ?
+            _parametrizations_section(_decode_parametrizations(section),binary,section.anchor) : section
+    end
     datasections=views ? copy(m.data_sections) : MshDataSection[]
     isempty(sections) && isempty(datasections) && return nothing
     nn=size(m.coords,2); starts=_block_cell_starts(m)
@@ -8347,12 +8462,12 @@ end
 # the reversed cell for a group that holds the entity reversed
 # (`writeElementMSH` in GModelIO_MSH2.cpp). Returns the groups of the entities
 # whose cells need more than one record with their own tag, or `nothing` when
-# there is none. With preserved numbering or linked special records a cell has
-# one record, which names its first group.
-function _v2_groups(m::MixedMesh,explicit,preserve_numbering::Bool,group_lists)
+# there is none. With linked special records a cell has one record, which names
+# its first group.
+function _v2_groups(m::MixedMesh,explicit,group_lists)
     data=m.entity_data
     (explicit===nothing || data===nothing) && return nothing
-    single=preserve_numbering || any(block->block isa SpecialElementBlock,m.blocks)
+    single=any(block->block isa SpecialElementBlock,m.blocks)
     lists=Dict{Tuple{Int,Int32},Vector{Int32}}()
     for entities in (data.entities,m.partition_data===nothing ? nothing : m.partition_data.entities)
         entities===nothing && continue
@@ -8381,7 +8496,7 @@ function _mixed_v2_layout(m::MixedMesh,preserve_numbering::Bool,group_lists=noth
                           ungrouped::Bool=false)
     _assert_mixed_structure(m,"write_mixed_msh")
     explicit=_v2_explicit_entities(m)
-    lists=ungrouped ? nothing : _v2_groups(m,explicit,preserve_numbering,group_lists)
+    lists=ungrouped ? nothing : _v2_groups(m,explicit,group_lists)
     order,output_tags=_mixed_v2_order(m)
     if partitions!==nothing
         owner(ref)=partitions.owners[ref.block][ref.cell]
@@ -8389,14 +8504,14 @@ function _mixed_v2_layout(m::MixedMesh,preserve_numbering::Bool,group_lists=noth
         split && sort!(order;by=owner)
     end
     write_tags=_v2_write_tags(m,output_tags,preserve_numbering,"write_mixed_msh")
-    nel=length(order)
-    if write_tags===output_tags && (lists!==nothing || partitions!==nothing)
+    nel=length(order);kept_numbers=write_tags!==output_tags
+    if lists!==nothing || partitions!==nothing
         nel=0
         @inbounds for ref in order
             records=_v2_records(m,explicit,lists,ref)
             nel<typemax(Int32)-records || throw(ArgumentError(
                 "write_mixed_msh: MSH 2.2 element count exceeds the 32-bit tag range"))
-            write_tags[ref.block][ref.cell]=Int32(nel+1)
+            kept_numbers || (write_tags[ref.block][ref.cell]=Int32(nel+1))
             nel+=records
         end
     end
@@ -8419,8 +8534,8 @@ function _mixed_v2_layout(m::MixedMesh,preserve_numbering::Bool,group_lists=noth
     nodes=axes(m.coords,2)
     node_tags=(preserve_numbering || split) && m.entity_data!==nothing ? _v2_node_tags(m) : nodes
     issorted(node_tags) || (nodes=sortperm(node_tags))
-    return (;nel,explicit,elementary,lists,partitions,order,write_tags,nodes,node_tags,reversed,
-            ungrouped)
+    return (;nel,explicit,elementary,lists,partitions,order,write_tags,kept_numbers,nodes,node_tags,
+            reversed,ungrouped)
 end
 
 # The number of records of a cell.
@@ -8564,7 +8679,8 @@ end
 @inline function _v2_record!(out::Vector{Int32},m::MixedMesh,layout,block,ref::_MixedCellRef,
                              group::Int32,copy::Int,binary::Bool)
     j=ref.cell;links=_v2_links(block,j,layout.write_tags)
-    push!(out,layout.write_tags[ref.block][j]+Int32(copy-1))
+    # the records of a cell that keeps its number (Mesh.PreserveNumberingMsh2) share it
+    push!(out,layout.write_tags[ref.block][j]+(layout.kept_numbers ? Int32(0) : Int32(copy-1)))
     if !binary
         push!(out,Int32(block.msh))
         push!(out,Int32(_v2_tag_count(m,layout,ref,links,false)))

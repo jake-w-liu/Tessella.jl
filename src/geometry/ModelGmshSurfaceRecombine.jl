@@ -831,8 +831,9 @@ function _native_recombine_split_if!(reject,s;winding=0,admissible=nothing)
     for (cell,q) in enumerate(s.quads)
         first=(q[1],q[2],q[3]);second=(q[3],q[4],q[1])
         third=(q[2],q[3],q[4]);fourth=(q[4],q[1],q[2])
-        # On a steep OCC patch, a positive 3D Jacobian does not imply
-        # convexity in UV. A concave quad has only one interior diagonal.
+        # On a steep OCC patch a quad with a positive 3D Jacobian can be
+        # concave in UV. It still covers its part of the face once and stays,
+        # as upstream; if it must be split, only one diagonal is interior.
         ac=winding==0 || (_native_recombine_uv_turn(s,first)==winding &&
                           _native_recombine_uv_turn(s,second)==winding)
         bd=winding==0 || (_native_recombine_uv_turn(s,third)==winding &&
@@ -841,9 +842,9 @@ function _native_recombine_split_if!(reject,s;winding=0,admissible=nothing)
             ac &= admissible(first) && admissible(second)
             bd &= admissible(third) && admissible(fourth)
         end
-        ac && bd && !reject(q) && continue
         ac || bd || throw(ArgumentError(
             "$(s.caller): recombined Surface quadrangle has no interior chart diagonal"))
+        reject(q) || continue
         keep===nothing && (keep=trues(length(s.quads)))
         tags=ntuple(_->_native_recombine_birth!(s),4)
         quality1=min(_native_recombine_gamma(s,first),_native_recombine_gamma(s,second))
@@ -941,12 +942,12 @@ end
 # The rows of a welded OCC face as Gmsh's recombination reads them
 # (`reparamMeshVertexOnFace`): a face node's own (u,v), a Curve node's
 # `reparamOnFace` on direction 1, a Point's on direction 1. `seam` marks the
-# nodes of a seam Curve (one met twice in the face's loops), `singular` the
-# collapsed Point of a pole or apex.
+# nodes of a seam Curve (one met twice in the face's loops), `collapsed` the
+# parameter that is arbitrary at the Point of a pole or apex (0 elsewhere).
 function _occ_recombine_rows(m,tag,product,geometry,lc,caller)
     mesh=product.mesh
     owners=product.node_owners
-    poles=Set{Int32}()
+    poles=Dict{Int32,Int8}()
     curves=Set{Int}()
     seams=Int[]
     for loop in m.surfaces[tag],signed in m.loops[loop]
@@ -955,9 +956,13 @@ function _occ_recombine_rows(m,tag,product,geometry,lc,caller)
         push!(curves,curve)
         record=get(m.curve_geometry,curve,nothing)
         record!==nothing && get(record,:occ,nothing)===:degenerate || continue
-        push!(poles,Int32(first(m.curves[curve])))
+        # The parameter along the collapsed edge.
+        ends=map(t->_occ_edge_reparam_on_face(m,geometry,curve,Float64(t),1,lc,caller),
+            (record.t0,record.t1))
+        poles[Int32(first(m.curves[curve]))]=
+            abs(ends[2][1]-ends[1][1])>=abs(ends[2][2]-ends[1][2]) ? 1 : 2
     end
-    singular=falses(nnodes(mesh))
+    collapsed=zeros(Int8,nnodes(mesh))
     seam=falses(nnodes(mesh))
     uv=Matrix{Float64}(undef,2,nnodes(mesh))
     for i in eachindex(owners)
@@ -965,10 +970,7 @@ function _occ_recombine_rows(m,tag,product,geometry,lc,caller)
         param=product.node_parameters[i]
         seam[i]=dim==1 && Int(entity) in seams
         point=if dim==0
-            singular[i]=entity in poles
-            # A pole's arbitrary longitude cannot enter a neighbouring
-            # relocation average. Doing so can turn its entire fan inside out.
-            seam[i]=singular[i]
+            collapsed[i]=get(poles,entity,Int8(0))
             _occ_vertex_reparam_on_face(m,tag,geometry,Int(entity),1,lc)
         elseif param===nothing || isempty(param)
             # Imported rows need not carry a parameter. Use their inverse
@@ -990,16 +992,19 @@ function _occ_recombine_rows(m,tag,product,geometry,lc,caller)
         end
         uv[1,i]=point[1];uv[2,i]=point[2]
     end
-    return (uv=uv,seams=seams,seam=seam,singular=singular)
+    return (uv=uv,seams=seams,seam=seam,collapsed=collapsed)
 end
 
 # Check each possible split in the chart local to that triangle. Boundary
-# vertices on the opposite copy of a seam differ by an entire period.
-function _occ_recombine_triangle_ok(state,tri,period,winding)
-    a,b,c=tri
+# vertices on the opposite copy of a seam differ by an entire period, and a pole
+# is where its neighbour in the triangle is, along the collapsed parameter.
+function _occ_recombine_triangle_ok(state,tri,period,winding,collapsed)
+    a,b,c=collapsed[tri[1]]==0 ? tri : collapsed[tri[2]]==0 ? (tri[2],tri[3],tri[1]) :
+        (tri[3],tri[1],tri[2])
     origin=(state.uv[1,a],state.uv[2,a])
     function closest(row)
         ntuple(2) do d
+            d==collapsed[row] && return origin[d]
             p=state.uv[d,row]
             period[d]>0 ? p+period[d]*round((origin[d]-p)/period[d]) : p
         end
@@ -1009,34 +1014,22 @@ end
 
 # The edges the pairing may not use. A seam Curve's Lines are boundary edges
 # of the face to `_recombineIntoQuads` even though they carry two cells after
-# welding. The collapsed row of a pole has no unique longitude, and its fan
-# stays triangular here (Gmsh 4.15.2 pairs it: 5 quads at the OCC sphere's
-# poles with simple pairing, 8 with Blossom). Quads that fold or fall below
-# Mesh.RecombineMinimumQuality are not refused at pairing: `quadsToTriangles`
-# splits them after the topological passes, as upstream does.
+# welding. Quads that fold or fall below Mesh.RecombineMinimumQuality are not
+# refused at pairing: `quadsToTriangles` splits them after the topological
+# passes, as upstream does.
 function _occ_recombine_protected(m,tag,product,geometry,lc,caller;
                                   rows=_occ_recombine_rows(m,tag,product,geometry,lc,caller))
     mesh=product.mesh
     owners=product.node_owners
-    singular=rows.singular
     protected=Set{NTuple{2,Int32}}()
-    opposite=Dict{NTuple{2,Int32},Int32}()
-    sizehint!(opposite,3*ntris(mesh)÷2)
     on_seam(owner,c)=owner[1]==1 ? owner[2]==c :
                      owner[1]==0 && owner[2] in m.curves[c]
+    isempty(rows.seams) && return protected
     for j in axes(mesh.tris,2),k in 1:3
         a=mesh.tris[k,j];b=mesh.tris[mod1(k+1,3),j]
-        edge=minmax(a,b)
-        c=mesh.tris[mod1(k+2,3),j]
-        d=get!(opposite,edge,c)
-        d==c && continue # Only the second side can form a candidate.
-        if owners[a][1]<2 && owners[b][1]<2 &&
-                any(s->on_seam(owners[a],s) && on_seam(owners[b],s),rows.seams)
-            push!(protected,edge)
-            continue
-        end
-        (singular[a] || singular[b] || singular[c] || singular[d]) &&
-            push!(protected,edge)
+        owners[a][1]<2 && owners[b][1]<2 &&
+            any(s->on_seam(owners[a],s) && on_seam(owners[b],s),rows.seams) &&
+            push!(protected,minmax(a,b))
     end
     return protected
 end
@@ -1118,7 +1111,7 @@ function _finish_occ_surface(m,tag,product,options,caller,return_production)
         state=_occ_native_recombine_state(product,rows.uv,geometry,caller)
         period=(_brep_uperiod(geometry),_brep_vperiod(geometry))
         winding=xor(get(geometry,:reversed,false),get(m.meshing.reverse,(2,tag),false)) ? -1 : 1
-        admissible=tri->_occ_recombine_triangle_ok(state,tri,period,winding)
+        admissible=tri->_occ_recombine_triangle_ok(state,tri,period,winding,rows.collapsed)
         _native_recombine_process!(state,m,tag,protected;seam=rows.seam,admissible)
         # Relocation follows the quality split. Certify the actual output,
         # including when the caller disabled the quality threshold.

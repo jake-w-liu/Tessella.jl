@@ -108,8 +108,7 @@ function _onelab_database_write(store,path;max_bytes::Int=_ONELAB_DATABASE_BYTES
     target=abspath(path)
     isdir(target) && throw(ArgumentError("$caller: output must be a file"))
     _onelab_database_check_size(values(store.parameters),max_bytes)
-    temporary,output=mktemp(dirname(target))
-    FilePublish.default_mode!(temporary)
+    temporary,output=FilePublish.staging_file(dirname(target))
     try
         header="ONELAB database created by onelab server on "*
             Libc.strftime("%a %b %e %H:%M:%S %Y",time())*"\n"

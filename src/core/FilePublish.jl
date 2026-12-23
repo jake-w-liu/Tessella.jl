@@ -1,51 +1,47 @@
 """
     FilePublish
 
-Mode handling for files that writers stage under a temporary name and then
-rename over their destination. `mktemp` creates its file with mode `0600`,
-so a renamed output could be read only by its owner. Gmsh writes outputs
-with `fopen`, which gives the ordinary creation mode `0666` masked by the
-process umask (`0644` under the usual umask). `writer_mktemp` gives the
-staging file that mode before any data is written, so the published file
-has the same permissions as one created in place.
+Files that writers stage under a temporary name and then rename over their
+destination. Two things keep `mktemp` from this use. It creates its file with
+mode `0600`, so a renamed output could be read only by its owner, while Gmsh
+writes with `fopen`, which gives `0666` without the umask bits. And on Windows
+its names come back into use as soon as the file is renamed, so the cleanup
+under the old name could delete the file another writer had just staged. The
+names here are never used twice, and the files are created like any other.
 """
 module FilePublish
 
-# `mode_t` is 16 bits on macOS and 32 bits on Linux and the BSDs.
-const _MODE_T = Sys.isapple() ? Cushort : Cuint
-
-# The process umask, read once at load. `umask` can only be read by setting
-# it, so this sets a value and immediately restores the original.
-const _UMASK = Ref{UInt32}(0o022)
-
-function __init__()
-    Sys.iswindows() && return nothing
-    previous = ccall(:umask, _MODE_T, (_MODE_T,), _MODE_T(0o022))
-    ccall(:umask, _MODE_T, (_MODE_T,), previous)
-    _UMASK[] = UInt32(previous) & 0o777
-    return nothing
-end
+const _COUNT = Threads.Atomic{Int}(0)
 
 """
-    default_mode!(path)
+    staging_file(parent) -> path, io
 
-Give `path` the mode a newly created file gets (`0666` without the umask
-bits). Windows keeps its default access control.
+A new empty file in `parent`, open for reading and writing, for an output that
+is renamed over its destination.
 """
-function default_mode!(path::AbstractString)
-    Sys.iswindows() || chmod(path, 0o666 & ~_UMASK[])
-    return path
+function staging_file(parent::AbstractString)
+    flags = Base.Filesystem.JL_O_CREAT | Base.Filesystem.JL_O_EXCL | Base.Filesystem.JL_O_RDWR
+    name = string("tessella_", getpid(), "_", Threads.atomic_add!(_COUNT, 1), "_",
+        string(Libc.rand(UInt32); base=36), ".tmp")
+    path = joinpath(parent, name)
+    close(Base.Filesystem.open(path, flags, 0o666))
+    return path, open(path, "r+")
 end
 
 """
     writer_mktemp(f, parent)
 
-`mktemp(f, parent)` whose file already has the ordinary creation mode, for
-outputs that are renamed over their destination.
+`f(path, io)` with a [`staging_file`](@ref); a file that `f` did not rename is
+removed.
 """
-writer_mktemp(f, parent::AbstractString) = mktemp(parent) do temporary, io
-    default_mode!(temporary)
-    return f(temporary, io)
+function writer_mktemp(f, parent::AbstractString)
+    temporary, io = staging_file(parent)
+    try
+        return f(temporary, io)
+    finally
+        close(io)
+        rm(temporary; force=true)
+    end
 end
 
 end # module FilePublish

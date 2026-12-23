@@ -108,7 +108,7 @@ function _model_native_curve_grade_with_geometry(m::GeoModel,curve::Int,
                                                  adapter::_ModelHighOrderCurveGeometry,caller;
                                                  _birth_rows::Bool=false)
     lower,upper=adapter.lower,adapter.upper
-    a,b=m.curves[curve]
+    a,b=_model_curve_ends(m,curve)
     gamma=t->_model_high_order_curve_point(adapter,t,caller)
     # meshGEdge's `F_Lc_aniso` dispatch — the same arm
     # `_model_native_line_grade_params` carries: the directional

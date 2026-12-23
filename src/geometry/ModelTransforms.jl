@@ -1344,6 +1344,8 @@ end
 # above. Homology requests name physical groups and chain dimensions, so an
 # entity merge leaves them alone.
 function _rewire_entity_refs!(m::GeoModel, dim::Int, mapping::Dict{Int,Int})
+    m.meshing.mesh_authority=_model_mesh_without_entities(m.meshing.mesh_authority,
+        Set((dim,tag) for tag in keys(mapping)))
     dropped(tag)=haskey(mapping,tag)
     survivor(tag)=haskey(mapping,tag) ? abs(mapping[tag]) : tag
     moved(key)=key[1]==dim && dropped(key[2]) ? (dim,survivor(key[2])) : key
@@ -1447,6 +1449,7 @@ function _drop_entity_state!(m::GeoModel, dim::Int, tag::Int)
         delete!(m.meshing.orientation_stl,tag)
         delete!(m.meshing.orientation_geo_reverse,tag)
         delete!(m.meshing.applied_surface_reverse,tag)
+        delete!(m.meshing.layer_nodes,tag)
         delete!(m.surface_types,tag)
         delete!(m.surface_geometry,tag)
     elseif dim==3

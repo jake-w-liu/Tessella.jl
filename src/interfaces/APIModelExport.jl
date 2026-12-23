@@ -145,7 +145,8 @@ function _model_export_parameters(data,save::Bool)
     return parameters
 end
 
-function _model_export_mesh(state::_ModelExportState,version,save_all,caller)
+# `geometry`: with the geometry of the discrete entities, for an MSH file.
+function _model_export_mesh(state::_ModelExportState,version,save_all,caller;geometry=false)
     model=state.model
     source,class=_dim01_actual_cache(state.mesh,state.class;
         physical_names=Model._model_projection_physical_names(model))
@@ -231,6 +232,9 @@ function _model_export_mesh(state::_ModelExportState,version,save_all,caller)
     end
     sections=_model_export_data_sections(source,node_map,cell_map,caller)
     ancillary=source isa MixedMesh ? source.ancillary_sections : Elements.MshAncillarySection[]
+    parametrizations=geometry && version==4.1 ? Model._model_parametrizations(model) : nothing
+    parametrizations===nothing || (ancillary=vcat(ancillary,
+        Elements._parametrizations_section(parametrizations,false)))
     # `Mesh.ScalingFactor` — upstream passes it to every mesh writer, which
     # scales the serialized vertex coordinates only (CreateFile.cpp). Doing
     # it here at the shared projection reaches all formats uniformly.
@@ -424,7 +428,7 @@ function _model_export_file(filename,state::_ModelExportState,caller;
             _model_export_option(state,"Mesh.MshFileVersion"))
         version in (2.2,4.1) || throw(ArgumentError(
             "$caller: MSH version must be 2.2 or 4.1"))
-        target=_model_export_mesh(state,version,save_all,caller)
+        target=_model_export_mesh(state,version,save_all,caller;geometry=true)
         # `Mesh.PreserveNumberingMsh2`, `Mesh.SaveParametric` and
         # `Mesh.SaveTopology` change MSH 2.2 files only: an MSH 4.1 file always
         # has the tags and the entities, and `target` the parameters it writes.

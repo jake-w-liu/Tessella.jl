@@ -1355,6 +1355,9 @@ function _model_value_evaluated(m,::Val{dimension},entity_tag,
     if haskey(m.discrete,(dimension,entity_tag))
         values=_model_evaluation_values(
             parametric_coordinates,dimension,caller,"parametric coordinates")
+        param=dimension==2 ? _discrete_face_param(m,entity_tag) : nothing
+        param===nothing || return _discrete_face_values(param,values,
+            (u,v)->_discrete_face_point(param,u,v)[1])
         _,frames=_discrete_eval_setup(m,dimension,entity_tag,caller)
         output=Float64[]
         sizehint!(output,3*(length(values)÷dimension))
@@ -1423,6 +1426,9 @@ function model_derivative(m::GeoModel,dim,tag,parametric_coordinates;
         parametric_coordinates,dimension,caller,"parametric coordinates")
     output=Float64[]
     if haskey(m.discrete,(dimension,entity_tag))
+        param=dimension==2 ? _discrete_face_param(m,entity_tag) : nothing
+        param===nothing || return _discrete_face_values(param,values,
+            (u,v)->_discrete_face_first_derivatives(param,u,v))
         _,frames=_discrete_eval_setup(m,dimension,entity_tag,caller)
         if dimension==1
             for parameter in values
@@ -1630,6 +1636,9 @@ function model_curvature(m::GeoModel,dim,tag,parametric_coordinates)
                 return Float64[_model_discrete_curve_curvature(
                     geometry,parameter,closed,caller) for parameter in values]
             end
+        elseif (param=_discrete_face_param(m,entity_tag))!==nothing
+            return Float64[maximum(_discrete_face_curvatures(
+                param,values[index],values[index+1])[1:2]) for index in 1:2:length(values)]
         end
         return zeros(Float64,length(values)÷dimension)
     end
@@ -1705,6 +1714,14 @@ function model_principal_curvatures(m::GeoModel,tag,parametric_coordinates)
             append!(directions_min,defined ? dirmin : (0.0,0.0,0.0))
         end
         return curvatures_max,curvatures_min,directions_max,directions_min
+    end
+    param=_discrete_face_param(m,entity_tag)
+    if param!==nothing
+        found=[_discrete_face_curvatures(param,values[index],values[index+1])
+               for index in 1:2:length(values)]
+        return Float64[value[1] for value in found],Float64[value[2] for value in found],
+            Float64[x for value in found for x in value[3]],
+            Float64[x for value in found for x in value[4]]
     end
     if !haskey(m.discrete,(2,entity_tag)) && _surface_type(m,entity_tag) in (:ruled,:tric)
         surface=_ruled_surface_evaluator(m,entity_tag,caller)
@@ -1792,6 +1809,9 @@ function model_normal(m::GeoModel,tag,parametric_coordinates;
     values=_model_evaluation_values(
         parametric_coordinates,2,caller,"parametric coordinates")
     if haskey(m.discrete,(2,entity_tag))
+        param=_discrete_face_param(m,entity_tag)
+        param===nothing || return _discrete_face_values(param,values,
+            (u,v)->_discrete_face_normal(param,u,v))
         _,frames=_discrete_eval_setup(m,2,entity_tag,caller)
         output=Float64[]
         sizehint!(output,3*(length(values)÷2))
@@ -1864,6 +1884,9 @@ function model_parametrization(m::GeoModel,dim,tag,coordinates;
         return Float64[]
     end
     if haskey(m.discrete,(dimension,entity_tag))
+        param=dimension==2 ? _discrete_face_param(m,entity_tag) : nothing
+        param===nothing || return [coordinate for index in 1:3:length(values) for coordinate in
+            _discrete_face_par_from_point(param,@view values[index:index+2])]
         _,frames=_discrete_eval_setup(m,dimension,entity_tag,caller)
         output=Float64[]
         sizehint!(output,dimension*(length(values)÷3))
@@ -2227,6 +2250,16 @@ function model_closest_point(m::GeoModel,dim,tag,coordinates)
     sizehint!(closest,length(values))
     sizehint!(parameters,dimension*(length(values)÷3))
     if haskey(m.discrete,(dimension,entity_tag))
+        param=dimension==2 ? _discrete_face_param(m,entity_tag) : nothing
+        if param!==nothing
+            for index in 1:3:length(values)
+                # `discreteFace::closestPoint` searches from this distance on.
+                point,uv,_=_discrete_face_closest_point(param,
+                    (values[index],values[index+1],values[index+2]),1e-1)
+                append!(closest,point);append!(parameters,uv)
+            end
+            return closest,parameters
+        end
         _,frames=_discrete_eval_setup(m,dimension,entity_tag,caller)
         for index in 1:3:length(values)
             point=(values[index],values[index+1],values[index+2])
@@ -2674,7 +2707,8 @@ function _discrete_surface_locate(frames,u::Float64,v::Float64,
     return best
 end
 
-# Shared frame lookup for a parametrized discrete entity.
+# The elements of a discrete entity with the parameters of their nodes. A Surface
+# with a geometry answers from its own tables (`_DiscreteFaceParam`) instead.
 function _discrete_eval_setup(m::GeoModel,dimension::Int,tag::Int,
                               caller::AbstractString)
     record=get(m.discrete,(dimension,tag),nothing)
@@ -2685,10 +2719,6 @@ function _discrete_eval_setup(m::GeoModel,dimension::Int,tag::Int,
         geometry===nothing && throw(ArgumentError(
             "$caller: discrete Curve[$tag] has no geometry; run mesh.create_geometry first"))
         return record,geometry.frames
-    end
-    if dimension==2
-        param=_discrete_face_param(m,tag)
-        param===nothing || return record,_discrete_face_param_frames(param)
     end
     coords=_model_record_node_coords(m)
     frames=_discrete_element_frames(m,record,dimension,coords,caller)

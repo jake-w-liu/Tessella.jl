@@ -15,6 +15,7 @@ module Model
 import Mmap
 import ..Elements
 using ..Elements: NodeParameter, NodeParameterColumn
+using ..DiscreteCurvature: triangle_mesh_curvatures
 import ..NURBS
 import ..BRep
 import ..Transfinite
@@ -274,7 +275,12 @@ DiscreteEntity() = DiscreteEntity(NTuple{2,Int}[], UInt64[],
 _discrete_place(record::DiscreteEntity)=isempty(record.node_coords) ? record.place :
     (record.node_coords[1,1],record.node_coords[2,1],record.node_coords[3,1])
 
+# Counts the boundaries assigned to discrete entities, for the index
+# `_model_discrete_upward` (boundary lists are replaced, never edited).
+const _DISCRETE_BOUNDARY_EDITS=Threads.Atomic{Int}(0)
+
 function Base.setproperty!(record::DiscreteEntity,name::Symbol,value)
+    name===:boundary && Threads.atomic_add!(_DISCRETE_BOUNDARY_EDITS,1)
     name===:node_coords && isempty(value) &&
         setfield!(record,:place,_discrete_place(record))
     return setfield!(record,name,convert(fieldtype(DiscreteEntity,name),value))
@@ -535,6 +541,12 @@ mutable struct ModelMeshingAttributes
     # field; `mesh_model_surface` grows the certified wall strip off each
     # listed boundary curve and refills the shrunken face.
     boundary_layer_fields::Dict{Int,_ModelBoundaryLayerField}
+    # The positions of the nodes that a boundary layer put on each Surface, which
+    # smoothing leaves where they are (Gmsh's `BoundaryLayerColumns`).
+    layer_nodes::Dict{Int,Set{NTuple{3,Float64}}}
+    # The principal curvature vectors that `classify_surfaces!` found at the
+    # nodes of the discrete Surfaces, by position (`GModel::getCurvatures`).
+    discrete_curvatures::Dict{NTuple{3,Float64},NTuple{2,NTuple{3,Float64}}}
 end
 
 ModelMeshingAttributes() = ModelMeshingAttributes(
@@ -593,7 +605,9 @@ ModelMeshingAttributes() = ModelMeshingAttributes(
     1e33,
     Dict{Int,Tuple{Bool,Int}}(),
     Any[],
-    Dict{Int,_ModelBoundaryLayerField}())
+    Dict{Int,_ModelBoundaryLayerField}(),
+    Dict{Int,Set{NTuple{3,Float64}}}(),
+    Dict{NTuple{3,Float64},NTuple{2,NTuple{3,Float64}}}())
 
 Base.:(==)(a::ModelMeshingAttributes,b::ModelMeshingAttributes)=
     all(n->getfield(a,n)==getfield(b,n),fieldnames(ModelMeshingAttributes))
@@ -9946,6 +9960,7 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         _model_surface_plane_admission(m,t,caller)
     end
     bl_plan=_model_surface_bl_specs(m,t;report_error=options.report_error)
+    delete!(m.meshing.layer_nodes,t)
     forced=Dict{Int,Vector{Float64}}()
     param_sizes=if bl_plan===nothing && !haskey(m.meshing.transfinite_surfaces,t) &&
                    _surface_mesh_algorithm(m,t)==3

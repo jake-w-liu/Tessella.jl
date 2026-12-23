@@ -6073,6 +6073,13 @@ function _generate_higher_frontend_plan(m,cached,parts,remaps,node_owner,dimensi
     elseif operation===:order
         Base.inferencebarrier(_set_order_dim01_plan)(source,actual,class,element_order,caller;
             initial_max_node_tag,initial_max_element_tag,renumber,save_all,max_nodes,max_cells,linear,incomplete)
+    elseif operation===:remove_duplicate_nodes
+        Base.inferencebarrier(_mixed_remove_duplicate_nodes_plan)(source,actual,class,caller;
+            node_max=UInt64(initial_max_node_tag),element_max=UInt64(initial_max_element_tag))
+    elseif operation===:drop_removed_entities
+        Base.inferencebarrier(_drop_removed_entities_plan)(source,actual,class,
+            get(kwargs,:removed,()),caller;
+            node_max=UInt64(initial_max_node_tag),element_max=UInt64(initial_max_element_tag))
     elseif operation in (:renumber_nodes,:renumber_elements)
         kind=operation===:renumber_nodes ? :node : :element
         Base.inferencebarrier(_tagged_renumber_plan)(source,actual,class,(),(),kind,caller;

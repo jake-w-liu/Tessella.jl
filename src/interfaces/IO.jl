@@ -4115,7 +4115,8 @@ function _geo_parse_unary!(parser::_GeoExprParser)
         end
         dim_ns===nothing || _geo_expr_error(
             parser,"expected a member name after $dim_ns::$name",pos)
-        # Gmsh `#name()` counts a numeric or string list's elements; the legacy
+        # Gmsh `#name()` counts a list's elements, those of the numbers when
+        # strings have the same name; the legacy
         # `#name[]` spelling is retained for compatibility.
         opener=parser.token.kind
         opener in (:left_bracket,:left_paren) || _geo_expr_error(
@@ -4126,6 +4127,7 @@ function _geo_parse_unary!(parser::_GeoExprParser)
             parser,"list cardinality uses an empty selector",pos)
         _geo_advance!(parser)
         haskey(parser.context.strings,name) &&
+            !_geo_context_has_variable(parser.context,name) &&
             return Float64(length(parser.context.strings[name]))
         return Float64(length(_geo_context_list(
             parser.context,name,parser.caller)))
@@ -7970,10 +7972,10 @@ function _geo_assign_bare_rhs!(context::_GeoNumericContext,name::String,
     # `x = <StringExpr>` — string-variable assignment. Quoted literals and
     # string-producing heads route to the string evaluator; everything else is
     # a ListOfDouble (bare-name FExpr wins the grammar ambiguity).
+    # Strings and numbers are two tables (`gmsh_yystringsymbols`,
+    # `gmsh_yysymbols`): a number of the same name keeps its value.
     if operation=="=" && _geo_string_rhs(rhs)
         context.strings[name]=String[_geo_eval_string(rhs,context,caller)]
-        delete!(context.values,name);delete!(context.lists,name)
-        delete!(context.list_variables,name)
         return nothing
     end
     values=_geo_numeric_list_values(rhs,context,
@@ -9935,6 +9937,17 @@ const _GEO_NONMUTATING_HEADS=Set([
     "Mesh","Geometry","General","Solver","PostProcessing","View","Field",
     "Onelab","MathEval","Colors","Physical","Delete"])
 
+# Whether a statement only assigns a variable: `name =`, `name +=`, `name++` with
+# a name that no statement starts with, and no brace, as an operation that
+# returns entities has (`s = Extrude{...}`). It then needs none of the tests for
+# statements that make or change entities, which a loop would repeat each pass.
+const _GEO_STATEMENT_NAMES=Set(("Mesh","CutMesh","SplitMesh","SendToServer","TransfQuadTri"))
+function _geo_plain_assignment(line::AbstractString)
+    (matched=match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:=[^={]|[-+*/]=|\+\+|--)[^{]*$",line))===nothing && return false
+    name=matched.captures[1]
+    return !(name in _GEO_LEXER_KEYWORDS || name in _GEO_STATEMENT_NAMES)
+end
+
 function _geo_statement_marks_internals(line::AbstractString)
     s=strip(line)
     (hm=match(r"^([A-Za-z_][A-Za-z0-9_]*)",s))===nothing && return false
@@ -11684,9 +11697,6 @@ function read_geo_params(path;max_file_bytes=typemax(Int),_onelab_action::Abstra
                     context.strings[sname]=
                         String[_geo_eval_string(srhs,context,
                             "read_geo_params: string variable $sname")]
-                    delete!(context.values,sname)
-                    delete!(context.lists,sname)
-                    delete!(context.list_variables,sname)
                 catch err
                     err isa InterruptException && rethrow()
                     # Same recovery as numeric records: valid but

@@ -768,7 +768,10 @@ function _convert_file(path::String;stl_tolerance::Float64=1e-8)
         # over views, and geometry-only scripts produce no `_new` at all.
         result=execute_geo(path;mesh_dim=0)
         result.exit_code===0 && return path
-        views=[view for view in result.views if view isa Post.PosView]
+        # A view on the mesh is left out: the mesh replaces the views below.
+        views=[view isa Post.PosView ? view : API._native_list_view_pos(view.data,"tessella: -convert")
+               for view in result.views if view isa Post.PosView ||
+                   API._view_data_owner(view.data).model_kind===nothing]
         isempty(views) || _convert_pos_views(destination,views)
         # Prefer the classified product so the MSH keeps entity ownership —
         # the same data upstream's `GModel::current()` mesh carries.
@@ -2308,7 +2311,8 @@ function _session_main(files,preludes,numeric_options;
                 API.option(key,w)
             end
         end
-        part===nothing || API.mesh.partition(part)
+        # `-part 1` asks for the mesh as it is.
+        part===nothing || part==1 || API.mesh.partition(part)
         if need_output
             # `-part_split` only takes effect on an active partition request —
             # upstream's Mesh.PartitionSplitMeshFiles is inert otherwise.

@@ -1810,6 +1810,7 @@ function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
     boundary isa Bool || throw(ArgumentError("$caller: boundary must be Bool"))
     for_reparametrization isa Bool || throw(ArgumentError(
         "$caller: for_reparametrization must be Bool"))
+    _find_discrete_curvatures!(m)
     if _classify_faces_gmsh!(m, Float64(angle), boundary, Float64(curve_angle),
                              for_reparametrization)
         _cf_publish_new_elements!(m)
@@ -2347,7 +2348,8 @@ function create_geometry!(m::GeoModel,dim_tags=nothing)
         else
             # discreteFace::createGeometry (ModelDiscreteFaceParam.jl). It
             # maps 3-node triangles; other surfaces have their plane.
-            param=_discrete_face_create_geometry(record,coords)
+            param=_discrete_face_create_geometry(record,coords;
+                curvatures=m.meshing.discrete_curvatures)
             if param===nothing
                 reason=_discrete_surface_map_error(record,coords)
                 isempty(reason) &&
@@ -2355,15 +2357,7 @@ function create_geometry!(m::GeoModel,dim_tags=nothing)
                 isempty(reason) || push!(failed,"Surface $tag: $reason")
             else
                 surface_geometry[tag]=(discrete_surface=true,param=param)
-                column=Dict(node=>index for (index,node) in enumerate(record.node_tags))
-                record.node_params=zeros(2,length(record.node_tags))
-                for (index,node) in enumerate(param.node_tags)
-                    uv=Float64[param.uv[index][1],param.uv[index][2]]
-                    position=get(column,node,0)
-                    position==0 ? (record.aux_params[node]=uv) :
-                        (record.node_params[:,position].=uv)
-                end
-                record.geometry_parametrized=true
+                _discrete_face_store_parameters!(record,param,coords)
             end
         end
     end
@@ -3029,8 +3023,46 @@ end
 
 # The returned list is shared with the index: read it, do not edit it.
 function _model_curve_faces(m::GeoModel,curve::Int)
-    _MODEL_DICT_COUNTS_EDITS || return _model_curve_faces_scan(m,curve)
-    return get(_model_curve_face_index(m).faces,curve,_MODEL_NO_CURVE_FACES)
+    faces=_MODEL_DICT_COUNTS_EDITS ?
+        get(_model_curve_face_index(m).faces,curve,_MODEL_NO_CURVE_FACES) :
+        _model_curve_faces_scan(m,curve)
+    discrete=_model_discrete_upward(m,1,curve)
+    return isempty(discrete) ? faces : isempty(faces) ? discrete : vcat(faces,discrete)
+end
+
+# The discrete entities that a Point or Curve bounds, kept like the index above.
+struct _ModelDiscreteUpwardIndex
+    discrete::Dict{Tuple{Int,Int},DiscreteEntity}
+    age::UInt
+    edits::Int
+    of::Dict{Tuple{Int,Int},Vector{Int}}
+end
+
+const _MODEL_DISCRETE_UPWARD_INDEX=WeakKeyDict{GeoModel,_ModelDiscreteUpwardIndex}()
+
+function _model_discrete_upward_scan(m::GeoModel)
+    of=Dict{Tuple{Int,Int},Vector{Int}}()
+    for ((_,tag),record) in m.discrete,(dimension,member) in record.boundary
+        list=get!(()->Int[],of,(dimension,abs(member)))
+        (isempty(list) || last(list)!=tag) && push!(list,tag)
+    end
+    return of
+end
+
+function _model_discrete_upward(m::GeoModel,dimension::Int,tag::Int)
+    isempty(m.discrete) && return _MODEL_NO_CURVE_FACES
+    of=if _MODEL_DICT_COUNTS_EDITS
+        age=getfield(m.discrete,:age)::UInt;edits=_DISCRETE_BOUNDARY_EDITS[]
+        index=get(_MODEL_DISCRETE_UPWARD_INDEX,m,nothing)
+        if index===nothing || index.discrete!==m.discrete || index.age!=age || index.edits!=edits
+            index=_ModelDiscreteUpwardIndex(m.discrete,age,edits,_model_discrete_upward_scan(m))
+            _MODEL_DISCRETE_UPWARD_INDEX[m]=index
+        end
+        index.of
+    else
+        _model_discrete_upward_scan(m)
+    end
+    return get(of,(dimension,tag),_MODEL_NO_CURVE_FACES)
 end
 
 # The Curves of each Point, kept like the Curve-to-Surface index above: the
@@ -3045,6 +3077,12 @@ end
 const _MODEL_POINT_CURVE_INDEX=WeakKeyDict{GeoModel,_ModelPointCurveIndex}()
 
 function _model_point_curves(m::GeoModel,point::Int)
+    curves=_model_point_built_curves(m,point)
+    discrete=_model_discrete_upward(m,0,point)
+    return isempty(discrete) ? curves : isempty(curves) ? discrete : vcat(curves,discrete)
+end
+
+function _model_point_built_curves(m::GeoModel,point::Int)
     _MODEL_DICT_COUNTS_EDITS || return Int[curve for (curve,(a,b)) in m.curves
         if a==point || b==point]
     curves=m.curves

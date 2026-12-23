@@ -1,13 +1,9 @@
 # Native mixed cache operations. Connectivity keeps its actual MSH family.
-function _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller,tol)
-    class=_cached_classification_locked(cached)
-    (isempty(pairs) || class!==nothing ||
-     all(pair->haskey(model.discrete,pair) || haskey(model.meshing.attached,pair),pairs)) ||
-        throw(ArgumentError("$caller: selective duplicate removal requires classification metadata"))
-    selected=(isempty(pairs) || class===nothing) ? nothing :
-             _mesh_selected_entities(model,class,pairs,caller)
-    scan_cache=class!==nothing || isempty(pairs)
-    record_pairs=isempty(pairs) ? nothing : collect(Tuple{Int,Int},pairs)
+
+# `cached` with each group of nodes within `tol` of each other merged into the
+# first one in Gmsh's order, among the `admitted` nodes. `replacement` gives the
+# row of the node that takes the place of each, `remap` its row in the result.
+function _mixed_merge_coincident_nodes(cached,class,tol,caller;pairs=(),admitted=_->true)
     count=nnodes(cached)
     replacement=collect(Int32,1:count)
     groups=_NodeCoincidences(Int32,tol)
@@ -16,7 +12,7 @@ function _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller,tol)
     # does not select the survivor of two coincident sparse-tag vertices.
     candidates=_duplicate_node_rows(class,pairs,count;classified_order=public_tags!==nothing)
     for node in candidates
-        (scan_cache && (selected===nothing || class.node_entities[node] in selected)) || continue
+        admitted(node) || continue
         point=(cached.coords[1,node],cached.coords[2,node],cached.coords[3,node])
         replacement[node]=_node_representative!(groups,point,Int32(node))
     end
@@ -29,15 +25,47 @@ function _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller,tol)
     for node in 1:count
         remap[node]=remap[replacement[node]]
     end
+    all(keep) && return (;mesh=cached,new_class=class,replacement,remap,keep,candidates)
+    blocks=ElementBlock[ElementBlock(block.msh,remap[block.nodes],block.tags)
+                        for block in cached.blocks]
+    links=_mixed_remap_periodic_nodes(cached,remap,caller)
+    mesh=_mixed_rebuild_metadata(cached,blocks;node_order=findall(keep),
+                                 merged_nodes=remap,periodic_links=links)
+    new_class=class===nothing ? nothing : _mixed_rebind_class(class,mesh;
+        node_entities=class.node_entities[keep],primary_map=remap,
+        public_node_tags=public_tags===nothing ? nothing : public_tags.node_tags[keep])
+    return (;mesh,new_class,replacement,remap,keep,candidates)
+end
+
+# `Coherence Mesh` in a script (`GModel::removeDuplicateMeshVertices`).
+function _mixed_remove_duplicate_nodes_plan(source,actual,class,caller;node_max,element_max)
+    tol=_duplicate_node_tolerance(source,actual,_discrete_mesh_records(source;include_authoritative=true))
+    merged=_mixed_merge_coincident_nodes(actual,class,tol,caller)
+    tags=actual.entity_data.external_node_tags
+    _dim01_reconcile_records!(source,model_entities(source),merged.mesh,
+        Dict(tags[row]=>tags[merged.replacement[row]] for row in eachindex(tags)))
+    return (model=source,mesh=merged.mesh,class=merged.new_class,
+        node_tag_map=Dict(tag=>tag for tag in tags[merged.keep]),
+        max_node_tag=max(node_max,maximum(tags;init=UInt64(0))),
+        max_element_tag=max(element_max,maximum((maximum(row;init=UInt64(0))
+            for row in actual.entity_data.external_element_tags);init=UInt64(0))))
+end
+
+function _mixed_remove_duplicate_nodes!(model,cached,pairs,records,caller,tol)
+    class=_cached_classification_locked(cached)
+    (isempty(pairs) || class!==nothing ||
+     all(pair->haskey(model.discrete,pair) || haskey(model.meshing.attached,pair),pairs)) ||
+        throw(ArgumentError("$caller: selective duplicate removal requires classification metadata"))
+    selected=(isempty(pairs) || class===nothing) ? nothing :
+             _mesh_selected_entities(model,class,pairs,caller)
+    scan_cache=class!==nothing || isempty(pairs)
+    record_pairs=isempty(pairs) ? nothing : collect(Tuple{Int,Int},pairs)
+    count=nnodes(cached)
+    public_tags=class===nothing ? nothing : class.public_tags
+    merged=_mixed_merge_coincident_nodes(cached,class,tol,caller;pairs,
+        admitted=node->scan_cache && (selected===nothing || class.node_entities[node] in selected))
+    (;mesh,new_class,replacement,remap,keep,candidates)=merged
     if !all(keep)
-        blocks=ElementBlock[ElementBlock(block.msh,remap[block.nodes],block.tags)
-                            for block in cached.blocks]
-        links=_mixed_remap_periodic_nodes(cached,remap,caller)
-        mesh=_mixed_rebuild_metadata(cached,blocks;node_order=findall(keep),
-                                     merged_nodes=remap,periodic_links=links)
-        new_class=class===nothing ? nothing : _mixed_rebind_class(class,mesh;
-            node_entities=class.node_entities[keep],primary_map=remap,
-            public_node_tags=public_tags===nothing ? nothing : public_tags.node_tags[keep])
         for (_,_,record) in records,connectivity in record.element_nodes,i in eachindex(connectivity)
             tag=connectivity[i]
             dense=public_tags===nothing ? (1<=tag<=count ? Int(tag) : 0) :

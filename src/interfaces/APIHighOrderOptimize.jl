@@ -1046,6 +1046,7 @@ function _optimize_surface_face!(coords,params,class,model,tag,cells,seams,
             _surface_optimize_uv(model,class,tag,node,coords,params)
         end
     end
+    layer=get(model.meshing.layer_nodes,Int(tag),nothing)
     any_moved=false
     for _ in 1:iterations
         stop=0
@@ -1053,6 +1054,7 @@ function _optimize_surface_face!(coords,params,class,model,tag,cells,seams,
             start=stop+1;vertex=Int(first(corners[start]));stop=start
             while stop<length(corners) && first(corners[stop+1])==vertex;stop+=1;end
             class.node_entities[vertex]==(2,Int32(tag)) || continue
+            layer!==nothing && _surface_position(coords,vertex) in layer && continue
             incident=@view incidence[start:stop]
             relocate && !isempty(seams) &&
                 any(index->any(on_seam,cells[index][2]),incident) && continue

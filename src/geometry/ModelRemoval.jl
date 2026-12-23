@@ -330,7 +330,7 @@ function _model_removal_state(
         _discrete_mesh_records_model(m) if owner in removed for uid in record.node_tags)
     meshing.periodic_uid_history=_model_periodic_uid_retire(
         meshing.periodic_uid_history,removed_uids,removed)
-    meshing.mesh_authority=nothing
+    meshing.mesh_authority=_model_mesh_without_entities(meshing.mesh_authority,removed)
     for tag in removed_tags[2]
         delete!(meshing.native_geo_kernel.retired_point_curves,tag)
         delete!(meshing.transfinite_curves,tag)
@@ -341,6 +341,7 @@ function _model_removal_state(
         delete!(meshing.orientation_stl,tag)
         delete!(meshing.orientation_geo_reverse,tag)
         delete!(meshing.applied_surface_reverse,tag)
+        delete!(meshing.layer_nodes,tag)
     end
     for tag in removed_tags[4]
         delete!(meshing.transfinite_volumes,tag)
@@ -687,6 +688,8 @@ function _geo_reset_model_geometry!(m::GeoModel)
     empty!(meshing.orientation_stl)
     empty!(meshing.orientation_geo_reverse)
     empty!(meshing.applied_surface_reverse)
+    empty!(meshing.layer_nodes)
+    empty!(meshing.discrete_curvatures)
     for store in (meshing.transfinite_volumes,meshing.outward_orientation,
                   meshing.quad_tri)
         empty!(store)

@@ -137,8 +137,7 @@ function _onelab_preprocess!(store,payload,epoch=nothing;directory=pwd(),diagnos
         "ONELAB preprocessing: output must be a file, not a directory"))
     return _onelab_store_locked(store,epoch) do
         state=_OnelabTemplateState(store,client,false,0,0,Set{String}(),diagnostics)
-        temporary,output=mktemp(dirname(destination))
-        FilePublish.default_mode!(temporary)
+        temporary,output=FilePublish.staging_file(dirname(destination))
         try
             _onelab_template_file!(state,output,path)
             close(output)

@@ -103,7 +103,8 @@ end
 
 # `BGM_MeshSize` at the lifted point of `(u,v)`. `triangle` says over which
 # domain a built-in patch's curvature is read there for MeshSizeFromCurvature
-# (`_ruled_principal_curvatures`); `nothing` leaves it to the background,
+# (`_ruled_principal_curvatures`), or holds the triangles of a discrete face;
+# `nothing` leaves it to the background,
 # which would project the lifted point back first.
 struct _GmshRuledSurfaceBackground{C,B,T}
     chart::C

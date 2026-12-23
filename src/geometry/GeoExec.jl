@@ -102,7 +102,7 @@ using ..IO: _GeoTagAllocatorState, _geo_context_refresh_allocators!
 using ..IO: _geo_allocator_observe_statement!,_geo_allocator_resync_model!,
             _geo_allocator_resync_builtin_model!
 using ..IO: _geo_allocator_delete_entities!, _geo_allocator_reset_model!
-using ..IO: _GEO_SHAPE_DEFINITION_DIMS, _geo_statement_marks_internals
+using ..IO: _GEO_SHAPE_DEFINITION_DIMS, _geo_statement_marks_internals, _geo_plain_assignment
 using ..IO: _geo_allocator_set_factory!
 using ..IO: _geo_context_forget!
 using ..IO: _geo_physical_declaration, _geo_physical_kind_dim
@@ -577,8 +577,8 @@ function geo_entity_mesh(execution::GeoExecution,dim::Integer,tag::Integer;geome
 end
 
 const _MAX_GEO_EXEC_STATEMENT_BYTES=_MAX_GEO_STATEMENT_BYTES
-const _MAX_GEO_EXEC_STATEMENTS=1_000_000
-const _MAX_GEO_LOOP_ITERATIONS=1_000_000
+const _MAX_GEO_EXEC_STATEMENTS=100_000_000
+const _MAX_GEO_LOOP_ITERATIONS=100_000_000
 const _MAX_GEO_CALL_DEPTH=128
 
 # Classify a standalone control statement; returns nothing for ordinary
@@ -1655,13 +1655,14 @@ function _exec_geo_statements!(m::GeoModel,statements::Vector{String},
         lastline_idx=length(loc[2])+1
         context.exec_line=loc[1]+length(loc[2])-1+
             (lastline_idx<=length(loc[3]) && loc[3][lastline_idx] ? 1 : 0)
-        control=_geo_control_parse(line)
+        plain=_geo_plain_assignment(line)
+        control=plain ? nothing : _geo_control_parse(line)
         if control===nothing
             executed[]+=1
             executed[]<=_MAX_GEO_EXEC_STATEMENTS || throw(ArgumentError(
                 "execute_geo: control flow exceeds $_MAX_GEO_EXEC_STATEMENTS " *
                 "executed statements"))
-            if match(r"^Call\b",line)!==nothing
+            if !plain && match(r"^Call\b",line)!==nothing
                 assigned=try
                     Base.inferencebarrier(_geo_exec_call!)(
                         m,statements,line,context,allocator_state,executed)
@@ -1698,7 +1699,7 @@ function _exec_geo_statements!(m::GeoModel,statements::Vector{String},
             # — that the text observer cannot count. A kernel signature
             # change under the OpenCASCADE factory marks the statement for
             # the model-driven resync below.
-            occ_sig=allocator_state!==nothing &&
+            occ_sig=!plain && allocator_state!==nothing &&
                 allocator_state.factory===:opencascade ?
                 (m.occ_kernel.next_shape,length(m.occ_kernel.bindings),
                  copy(m.occ_kernel.maxima)) : nothing
@@ -1741,6 +1742,7 @@ function _exec_geo_statements!(m::GeoModel,statements::Vector{String},
                 nothing
             end
             assigned===nothing || (transfinite_tri=assigned)
+            plain && !syntax_aborted && (i+=1;continue)
             # `Delete`-family statements already drove the allocator update
             # inside `_geo_exec_delete!`; the observer skips them. It re-reads
             # the statement's tag expressions: when that re-read fails (the
@@ -3864,6 +3866,7 @@ function _geo_sync_physical_view!(m::GeoModel,context::_GeoNumericContext)
     # entities materialize into the model first, so a `(dim, tag)` OCC
     # binding counts as an existing physical member.
     m.occ_kernel.changed && Base.inferencebarrier(Model._model_occ_synchronize!)(m)
+    Base.inferencebarrier(_geo_drop_removed_mesh!)(m,context)
     Base.inferencebarrier(_geo_restore_orientation_constraints!)(m)
     raw=m.raw_physicals
     # `synchronize` clears the entity-level memberships only when the model
@@ -3929,7 +3932,7 @@ end
 function _geo_sync_physical_view_if_changed!(m::GeoModel,
                                              context::_GeoNumericContext)
     m.occ_kernel.changed && Base.inferencebarrier(Model._model_occ_synchronize!)(m)
-    context.geo_changed || return nothing
+    context.geo_changed || return _geo_drop_removed_mesh!(m,context)
     Base.inferencebarrier(_geo_sync_physical_view!)(m,context)
     return nothing
 end
@@ -8519,6 +8522,7 @@ end
 function _exec_line!(m::GeoModel,line::AbstractString,
                      context::_GeoNumericContext,
                      allocator_state=nothing)
+    _geo_plain_assignment(line) && return _geo_exec_affectation!(line,context)
     _geo_statement_marks_internals(line) && (context.geo_changed=true)
     # Malformed control headers — valid `If`/`ElseIf`/`For`/`Function`/`Macro`
     # statements are consumed as control markers by the statement splitter and
@@ -9863,10 +9867,14 @@ function _exec_line!(m::GeoModel,line::AbstractString,
     elseif (mm=match(
             r"^Coherence(?:\s+(Geometry|Mesh)|\s+Point\s*\{\s*(.*?)\s*\})?\s*;$",
             line)) !== nothing
-        # `Coherence Mesh` deduplicates mesh vertices; no mesh exists during
-        # .geo execution, so there is nothing to merge.
-        mm.captures[1]=="Mesh" && return
         caller="execute_geo: Coherence"
+        if mm.captures[1]=="Mesh"
+            context.mesh===nothing && return
+            Base.inferencebarrier(_geo_operate_actual_mesh!)(m,context,
+                :remove_duplicate_nodes,"$caller Mesh")
+            context.native_element_lookup_receipt=nothing
+            return
+        end
         points=mm.captures[2]===nothing ? nothing : _geo_exec_entity_tags(
             mm.captures[2],context,"$caller Point";abs_refs=true)
         if allocator_state!==nothing && allocator_state.factory===:opencascade
@@ -10150,6 +10158,10 @@ function _exec_line!(m::GeoModel,line::AbstractString,
                                       context)
         return
     end
+    return _geo_exec_affectation!(line,context)
+end
+
+function _geo_exec_affectation!(line::AbstractString,context::_GeoNumericContext)
     # Every remaining `name`-headed form is an Affectation: scalar/list
     # assignments, indexed and multi-index mutation, `++`/`--`, string and
     # string-list assignment, and option writes.
@@ -10924,53 +10936,56 @@ function _geo_mesh_context_fields(m::GeoModel,
         return Model._extend_context_field(m,spec,config,params,"execute_geo";
             mesh1d=()->_geo_mesh_1d_options(m,context,"execute_geo"))
     elseif lowercase(spec.kind)=="boundarylayer"
-        # Scalar BoundaryLayer over the discretized wall targets: upstream
-        # feeds the boundary edges' mesh vertices (and endpoint chords) to
-        # `FieldManager::BoundaryLayer`, then `hwall`/`ratio`/`thickness`/
-        # `hfar` grow the prescribed size away from the wall. `_geo_field_
-        # entity_mesh` supplies that same discretization per (dim, tag).
-        fields_mod=getfield(parentmodule(@__MODULE__),:SizeField)
-        points=NTuple{3,Float64}[]
-        segments=Tuple{NTuple{3,Float64},NTuple{3,Float64}}[]
-        triangles=Tuple{NTuple{3,Float64},NTuple{3,Float64},NTuple{3,Float64}}[]
-        pt(em,i)=(em.coords[1,i],em.coords[2,i],em.coords[3,i])
-        for (dim,tags) in ((0,config.points),(1,config.curves))
-            for tag in tags
-                # Distance fields sample curves lazily; a wall is the
-                # curve's discretization: its mesh nodes, else the chord.
-                mesh=dim==1 ? _geo_boundary_layer_curve_mesh(m,tag) :
-                     entities(dim,string(tag))
-                mesh===nothing && throw(ArgumentError(
-                    "build_geo_size_field: Field[$(spec.tag)] references " *
-                    "unknown entity ($dim,$tag)"))
-                meshes=mesh isa AbstractVector ? mesh : (mesh,)
-                for em in meshes
-                    for i in axes(em.coords,2)
-                        push!(points,pt(em,i))
-                    end
-                    for i in axes(em.segs,2)
-                        a,b=Int(em.segs[1,i]),Int(em.segs[2,i])
-                        push!(segments,(pt(em,a),pt(em,b)))
-                    end
-                    for i in axes(em.tris,2)
-                        a,b,c=Int.(em.tris[:,i])
-                        push!(triangles,(pt(em,a),pt(em,b),pt(em,c)))
-                    end
-                end
-            end
-        end
-        isempty(points) && isempty(segments) && isempty(triangles) &&
-            throw(ArgumentError(
-                "build_geo_size_field: Field[$(spec.tag)] resolves no " *
-                "boundary-layer distance targets"))
-        distance=fields_mod.DistanceField(;points,segments,triangles)
-        return fields_mod.BoundaryLayerField(distance;
-            hwall=config.size,ratio=config.ratio,
-            thickness=config.thickness,hfar=config.size_far)
+        return _boundary_layer_scalar_field(m,spec,config,entities)
     end
     throw(ArgumentError(
         "build_geo_size_field: Field[$(spec.tag)] kind $(spec.kind) " *
         "requires model context that is not available to .geo meshing"))
+end
+
+# The size of a BoundaryLayer field away from its walls. Gmsh hands the nodes of
+# the wall Curves, or their end points before they are meshed, to
+# `FieldManager::BoundaryLayer`; the size grows from there with `hwall`,
+# `ratio`, `thickness` and `hfar`. Scripts and the API share this function.
+function _boundary_layer_scalar_field(m,spec,config,entities)
+    fields_mod=getfield(parentmodule(@__MODULE__),:SizeField)
+    points=NTuple{3,Float64}[]
+    segments=Tuple{NTuple{3,Float64},NTuple{3,Float64}}[]
+    triangles=Tuple{NTuple{3,Float64},NTuple{3,Float64},NTuple{3,Float64}}[]
+    pt(em,i)=(em.coords[1,i],em.coords[2,i],em.coords[3,i])
+    for (dim,tags) in ((0,config.points),(1,config.curves))
+        for tag in tags
+            # Distance fields sample curves lazily; a wall is the
+            # curve's discretization: its mesh nodes, else the chord.
+            mesh=dim==1 ? _geo_boundary_layer_curve_mesh(m,tag) :
+                 entities(dim,string(tag))
+            mesh===nothing && throw(ArgumentError(
+                "build_geo_size_field: Field[$(spec.tag)] references " *
+                "unknown entity ($dim,$tag)"))
+            meshes=mesh isa AbstractVector ? mesh : (mesh,)
+            for em in meshes
+                for i in axes(em.coords,2)
+                    push!(points,pt(em,i))
+                end
+                for i in axes(em.segs,2)
+                    a,b=Int(em.segs[1,i]),Int(em.segs[2,i])
+                    push!(segments,(pt(em,a),pt(em,b)))
+                end
+                for i in axes(em.tris,2)
+                    a,b,c=Int.(em.tris[:,i])
+                    push!(triangles,(pt(em,a),pt(em,b),pt(em,c)))
+                end
+            end
+        end
+    end
+    isempty(points) && isempty(segments) && isempty(triangles) &&
+        throw(ArgumentError(
+            "build_geo_size_field: Field[$(spec.tag)] resolves no " *
+            "boundary-layer distance targets"))
+    distance=fields_mod.DistanceField(;points,segments,triangles)
+    return fields_mod.BoundaryLayerField(distance;
+        hwall=config.size,ratio=config.ratio,
+        thickness=config.thickness,hfar=config.size_far)
 end
 
 # A BoundaryLayer wall curve as upstream's `FieldManager::BoundaryLayer`
@@ -11463,7 +11478,7 @@ function _geo_refined_simplex_carrier!(plan,previous,caller;source_authority=not
     return carrier,parts,part_rows
 end
 
-function _geo_operate_actual_mesh!(m,context,operation,caller;element_order=1)
+function _geo_operate_actual_mesh!(m,context,operation,caller;element_order=1,kwargs...)
     working=_geo_mesh_working_model(m,context)
     plan=Model._model_mesh_generate_higher(working,context.mesh,context.mesh_parts,
         context.mesh_part_rows,context.mesh_node_owner,0,nothing,caller;
@@ -11473,7 +11488,7 @@ function _geo_operate_actual_mesh!(m,context,operation,caller;element_order=1)
         renumber=!iszero(something(_geo_option_number(context,"Mesh",0,"Renumber"),1.0)),
         save_all=!iszero(something(_geo_option_number(context,"Mesh",0,"SaveAll"),0.0)),
         initial_max_node_tag=context.mesh_node_max,
-        initial_max_element_tag=context.mesh_element_max)
+        initial_max_element_tag=context.mesh_element_max,kwargs...)
     carrier=if operation===:refine && context.mesh isa Mesh
         refined,parts,part_rows=_geo_refined_simplex_carrier!(plan,context.mesh,caller;
             source_authority=working.meshing.mesh_authority,
@@ -11879,6 +11894,17 @@ end
 # `GModel::deleteMesh` — drops the mid-file mesh and its ownership. Shared
 # by `Delete Meshes` and the complete regeneration of `AdaptMesh` with a
 # nonzero `meshAll`, which de-meshes every entity before generating again.
+# The mesh keeps the entities that the model still has.
+function _geo_drop_removed_mesh!(m,context)
+    authority=m.meshing.mesh_authority
+    (context.mesh===nothing || authority===nothing || authority.mesh===nothing) && return nothing
+    removed=[(dim,tag) for (dim,tag,_) in context.mesh_parts
+             if !haskey(authority.products,(dim,Int32(tag)))]
+    isempty(removed) && return nothing
+    length(removed)==length(context.mesh_parts) && return _geo_delete_meshes!(m,context)
+    return _geo_operate_actual_mesh!(m,context,:drop_removed_entities,"execute_geo";removed)
+end
+
 function _geo_delete_meshes!(m,context)
     cleared_authority=Base.inferencebarrier(Model._model_mesh_cleared_authority)(m.meshing.mesh_authority)
     context.mesh=nothing
@@ -13367,10 +13393,12 @@ function _geo_smooth_surfaces(api,m,mesh,parameters,relocate::Bool;old_ruled_sur
                 push!(get!(()->Int[],incident,Int(node)),index)
             end
             images=Dict{Int,Vector{NodeParameter}}()
+            layer=get(m.meshing.layer_nodes,tag,nothing)
             on_seam(node)=data.node_entities[node][1]==1 &&
                 Int(data.node_entities[node][2]) in seams
             for vertex in sort!(collect(keys(incident)))
                 data.node_entities[vertex]==(2,Int32(tag)) || continue
+                layer!==nothing && api._surface_position(coordinates,vertex) in layer && continue
                 relocate && any(index->any(on_seam,cells[index][2]),incident[vertex]) && continue
                 here=parameters[vertex]
                 parameter_of=node->begin
@@ -14470,7 +14498,7 @@ function _geo_merge_discrete!(m::GeoModel,mixed::MixedMesh,caller::AbstractStrin
         # even though the file's entity records keep the writer's signed
         # last-endpoint convention. Non-partitioned imports retain the
         # file-signed bounds verbatim (certificate transport).
-        unsigned_points=dim==1 && mixed.partition_data!==nothing
+        unsigned_points=dim==1 && mixed.partition_data!==nothing && length(entity.boundaries)!=1
         listed=entity.boundaries
         if dim>=2
             # `GFace::setBoundEdges` / `GRegion::setBoundFaces` keep an entity

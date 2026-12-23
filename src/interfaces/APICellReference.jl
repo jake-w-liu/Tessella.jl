@@ -500,7 +500,7 @@ end
 function _native_cell_shape(data::_NativeCellPolynomial,uvw)
     u,v,w=uvw;count=length(data.exponents)
     terms=Vector{Float64}(undef,count)
-    powers=ntuple(axis->Float64[_dim01_native_line_power(uvw[axis],degree) for degree in 0:10],3)
+    powers=ntuple(axis->ntuple(degree->_dim01_native_line_power(uvw[axis],degree-1),Val(11)),Val(3))
     @inbounds for column in 1:count
         exponent=data.exponents[column];value=1.0
         for axis in data.dimension:-1:1

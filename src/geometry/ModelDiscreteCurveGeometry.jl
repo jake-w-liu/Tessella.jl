@@ -277,11 +277,15 @@ function _model_discrete_curve_geometry_plan(m,tag,record,coordinates,owners,cal
     end
     begin_point!=0 && end_point!=0 || throw(ArgumentError(
         "$caller: discrete Curve[$tag] has no begin or end Point"))
-    parameters=Float64.(0:length(points)-1)
+    return _model_discrete_curve_snapshot(points,Float64.(0:length(points)-1)),
+        NTuple{2,Int}[(0,begin_point),(0,end_point)]
+end
+
+# `discreteEdge::_discretization` with `_pars`.
+function _model_discrete_curve_snapshot(points,parameters)
     frames=Tuple{Vector{Vector{Float64}},Vector{NTuple{3,Float64}}}[
         ([Float64[parameters[index]],Float64[parameters[index+1]]],
          [points[index],points[index+1]]) for index in 1:length(points)-1]
-    geometry=(discrete_curve=true,points=points,parameters=parameters,frames=frames,
-              t0=first(parameters),t1=last(parameters))
-    return geometry,NTuple{2,Int}[(0,begin_point),(0,end_point)]
+    return (discrete_curve=true,points=points,parameters=parameters,frames=frames,
+            t0=first(parameters),t1=last(parameters))
 end

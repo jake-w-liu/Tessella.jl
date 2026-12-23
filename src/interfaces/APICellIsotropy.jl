@@ -19,63 +19,65 @@ function _native_bezier_raised_space(space,factor)
     return _native_bezier_space(space.family,factor*space.degree)
 end
 
-function _native_bezier_product_weight(space,a,b,c=nothing)
-    degree=space.degree;dimension=space.family===:tri || space.family===:qua ? 2 : 3
-    simplex_dimension=space.family===:tri ? 2 : space.family===:tet ? 3 : 0
-    factor=c===nothing ? 2 : 3
-    remaining_a=degree;remaining_b=degree;remaining_c=degree;remaining_total=factor*degree
-    numerator=1.0;denominator=1.0
-    for axis in 1:dimension
-        order=space.family===:pyr ? (axis==3 ? space.nk : space.nij) : degree
-        na=axis<=simplex_dimension ? remaining_a : order
-        nb=axis<=simplex_dimension ? remaining_b : order
-        nc=axis<=simplex_dimension ? remaining_c : order
-        nt=axis<=simplex_dimension ? remaining_total : factor*order
-        # nChoosek returns C int; the source multiplies these before converting
-        # the product to double. Keep that association and integer width.
-        weight=_native_bezier_choose(na,a[axis])*_native_bezier_choose(nb,b[axis])
-        if c!==nothing
-            weight*=_native_bezier_choose(nc,c[axis])
-        end
-        total=a[axis]+b[axis]+(c===nothing ? 0 : c[axis])
-        numerator*=Float64(weight);denominator*=Float64(_native_bezier_choose(nt,total))
-        remaining_a-=a[axis];remaining_b-=b[axis]
-        c===nothing || (remaining_c-=c[axis])
-        remaining_total-=total
+# The product of Bernstein polynomials: the binomial weight of a product is the
+# product of one weight per factor over one of the result, so the factors are
+# scaled once and multiplied as plain polynomials. `target` is the position
+# in the result of (coefficient of the left factor, coefficient of `space`).
+struct _NativeBezierProduct
+    scale::Vector{Float64}
+    target::Matrix{Int32}
+    weight::Vector{Float64}
+end
+const _NATIVE_BEZIER_PRODUCTS=
+    Dict{Tuple{Symbol,Int,Int,Int,Int},_NativeBezierProduct}()
+
+function _native_bezier_basis_weight(space,exponent,factor)
+    simplex_dimension=space.family in (:tri,:pri) ? 2 : space.family===:tet ? 3 : 0
+    remaining=factor*space.degree;weight=1.0
+    for axis in 1:(space.family in (:tri,:qua) ? 2 : 3)
+        order=space.family===:pyr ? (axis==3 ? space.nk : space.nij) : space.degree
+        weight*=_native_bezier_choose(axis<=simplex_dimension ? remaining :
+            factor*order,exponent[axis])
+        remaining-=exponent[axis]
     end
-    return numerator,denominator
+    return weight
+end
+
+# `factor` 2 multiplies two polynomials of `space`, 3 their product with a third.
+function _native_bezier_product(space,factor)
+    key=(space.family,space.degree,space.nij,space.nk,factor)
+    lock(_NATIVE_BEZIER_LOCK) do
+        get!(_NATIVE_BEZIER_PRODUCTS,key) do
+            left=factor==2 ? space : _native_bezier_raised_space(space,factor-1)
+            result=_native_bezier_raised_space(space,factor).exponents
+            position=Dict(exponent=>Int32(i) for (i,exponent) in enumerate(result))
+            _NativeBezierProduct(
+                [_native_bezier_basis_weight(space,e,1) for e in space.exponents],
+                [position[a.+b] for a in left.exponents,b in space.exponents],
+                [_native_bezier_basis_weight(space,e,factor) for e in result])
+        end
+    end
+end
+
+function _native_bezier_multiply(product,left,right)
+    result=zeros(Float64,length(product.weight))
+    @inbounds for j in axes(product.target,2),i in axes(product.target,1)
+        result[product.target[i,j]]+=left[i]*right[j]
+    end
+    return result
 end
 
 function _native_bezier_square(space,coefficients)
-    output_space=_native_bezier_raised_space(space,2)
-    indices=Dict(exponent=>index for (index,exponent) in enumerate(output_space.exponents))
-    result=zeros(Float64,length(output_space.exponents))
-    for i in eachindex(coefficients),j in i:length(coefficients)
-        a=space.exponents[i];b=space.exponents[j]
-        numerator,denominator=_native_bezier_product_weight(space,a,b)
-        i<j && (numerator*=2.0)
-        target=indices[(a[1]+b[1],a[2]+b[2],a[3]+b[3])]
-        result[target]+=(numerator/denominator)*coefficients[i]*coefficients[j]
-    end
-    return result
+    product=_native_bezier_product(space,2)
+    scaled=coefficients.*product.scale
+    return _native_bezier_multiply(product,scaled,scaled)./product.weight
 end
 
 function _native_bezier_cube(space,coefficients)
-    output_space=_native_bezier_raised_space(space,3)
-    indices=Dict(exponent=>index for (index,exponent) in enumerate(output_space.exponents))
-    result=zeros(Float64,length(output_space.exponents))
-    for i in eachindex(coefficients),j in i:length(coefficients),k in j:length(coefficients)
-        a=space.exponents[i];b=space.exponents[j];c=space.exponents[k]
-        numerator,denominator=_native_bezier_product_weight(space,a,b,c)
-        if i<j && j<k
-            numerator*=6.0
-        elseif i<j || j<k
-            numerator*=3.0
-        end
-        target=indices[(a[1]+b[1]+c[1],a[2]+b[2]+c[2],a[3]+b[3]+c[3])]
-        result[target]+=(numerator/denominator)*coefficients[i]*coefficients[j]*coefficients[k]
-    end
-    return result
+    square=_native_bezier_product(space,2);cube=_native_bezier_product(space,3)
+    scaled=coefficients.*square.scale
+    return _native_bezier_multiply(cube,
+        _native_bezier_multiply(square,scaled,scaled),scaled)./cube.weight
 end
 
 function _native_bezier_rational_lower(numerator,denominator)

@@ -2,13 +2,16 @@ module FilePublishModeTest
 using Test
 using Tessella
 
-# Outputs staged with `mktemp` and renamed over their destination once kept
-# mktemp's 0600 mode on Linux and macOS, so other users could not read them
-# (Gmsh's fopen gives 0666 without the umask bits, 0644 usually).
+# Outputs are staged and renamed over their destination. They once kept the
+# 0600 mode of `mktemp` on Linux and macOS, so other users could not read them,
+# and on Windows a writer's cleanup could delete a file that another writer had
+# staged under the same name.
 @testset "Renamed outputs get the ordinary creation mode" begin
-    expected = 0o666 & ~Tessella.FilePublish._UMASK[]
     A = Tessella.API
     mktempdir() do dir
+        ordinary = joinpath(dir, "ordinary")
+        touch(ordinary)
+        expected = filemode(ordinary) & 0o777
         A.initialize()
         try
             A.option("General.Terminal", 0)
@@ -37,6 +40,12 @@ using Tessella
         finally
             A.finalize()
         end
+        names = [Tessella.FilePublish.writer_mktemp(dir) do temporary, io
+            close(io)
+            mv(temporary, joinpath(dir, "published"); force=true)
+            temporary
+        end for _ in 1:20]
+        @test allunique(names)
     end
 end
 

@@ -13,7 +13,7 @@
 # ============================================================================
 
 import ..SizeField: field_value, metric_at
-using ..SizeField: AbstractAnisoField, Metric3, isotropic_metric,
+using ..SizeField: AbstractAnisoField, Metric3, isotropic_metric, metric_from_axes,
                    size_at, _gmsh_metric_intersection, _metric_scale
 
 # Mesh-time option bundle — values mirrored from the `.geo`/API option store
@@ -475,7 +475,7 @@ end
 # else the linear interpolation `(1-a)lc1 + a*lc2` over the parameter range.
 function _model_curve_l1(m::GeoModel,curve::Integer,u::Float64,t0::Float64,
                          t1::Float64,ctx_lc::Float64;_native_producer::Bool=false)
-    a,b=m.curves[curve]
+    a,b=_model_curve_ends(m,Int(curve))
     lc1=_model_vertex_lc(m,a); lc2=_model_vertex_lc(m,b)
     (lc1>=GMSH_MAX_SIZE && lc2>=GMSH_MAX_SIZE) &&
         return _native_producer ? ctx_lc*0.1 : ctx_lc/10
@@ -483,66 +483,118 @@ function _model_curve_l1(m::GeoModel,curve::Integer,u::Float64,t0::Float64,
     return (1-alpha)*lc1 + alpha*lc2
 end
 
-# Upstream `max_surf_curvature(ge,u)`: the largest `GFace::curvatureMax` of
-# the faces bounded by the edge, each read at the edge's own trace on the
-# face (`reparamOnFace`). Parametric OCC faces carry that trace as the edge
-# pcurve, a built-in patch has the edge as one of its sides, and plane faces
-# contribute zero. Without this term a straight seam or trim line of a
-# cylinder, or a torus seam circle, ignores `Mesh.MeshSizeFromCurvature`
-# although the face it bounds does not.
-function _model_curve_max_surface_curvature(m::GeoModel,curve::Integer,u::Float64)
-    value=0.0
-    for face in _model_curve_faces(m,Int(curve))
-        geometry=get(m.surface_geometry,face,nothing)
-        if _surface_type(m,face) in (:ruled,:tric) &&
-                !(geometry!==nothing && hasproperty(geometry,:occ))
-            curvature=_model_ruled_side_curvature(m,face,Int(curve),u)
-            curvature>value && (value=curvature)
+# Calls `visit(largest,smallest,direction,direction)` with the principal
+# curvatures of each curved Surface that the Curve bounds, read where the Curve
+# lies on it (`reparamOnFace`): an OpenCASCADE face has that trace as the pcurve
+# of the edge, a built-in patch has the edge as one of its sides, and a
+# discrete face is asked for the closest point. Planes have none.
+function _model_curve_surface_curvatures(visit::V,m::GeoModel,curve::Int,u::Float64) where {V}
+    caller="_model_curve_surface_curvatures"
+    for face in _model_curve_faces(m,curve)
+        param=isempty(m.discrete) ? nothing : _discrete_face_param(m,face)
+        if param!==nothing
+            isempty(param.curvatures) && continue
+            point=_model_curve_point(m,curve,u,caller)
+            visit(_discrete_face_curvatures(param,_discrete_face_par_from_point(param,point)...)...)
             continue
         end
-        (geometry===nothing || !hasproperty(geometry,:occ) ||
-         geometry.occ===:plane || !hasproperty(geometry,:pcurves)) && continue
-        entry=get(geometry.pcurves,Int(curve),nothing)
-        entry===nothing && continue
-        su,sv=_occ_pcurve_d0(entry.fwd,u)
-        defined,cmax,cmin,_,_=_occ_surface_curvatures(geometry,
-            Float64(su),Float64(sv))
-        # `OCCFace::curvatureMax`: 1e-12 where the curvature is undefined.
-        curvature=defined ? max(abs(cmax),abs(cmin)) : 1e-12
-        (isfinite(curvature) && curvature>value) && (value=curvature)
+        haskey(m.surfaces,face) || continue
+        geometry=get(m.surface_geometry,face,nothing)
+        occ=geometry!==nothing && hasproperty(geometry,:occ)
+        defined,largest,smallest,first,last=if _surface_type(m,face) in (:ruled,:tric) && !occ
+            silent=Returns(nothing)
+            su,sv=_ruled_curve_parameters(m,face,curve,u,_model_lc(m),false,silent,silent,
+                                          caller,false)
+            _ruled_principal_curvatures(_ruled_surface_evaluator(m,face,caller),
+                Float64(su),Float64(sv),_ruled_triangle_domain(m,face,caller))
+        else
+            (occ && geometry.occ!==:plane && hasproperty(geometry,:pcurves)) || continue
+            entry=get(geometry.pcurves,curve,nothing)
+            entry===nothing && continue
+            su,sv=_occ_pcurve_d0(entry.fwd,u)
+            _occ_surface_curvatures(geometry,Float64(su),Float64(sv))
+        end
+        defined && isfinite(largest) && isfinite(smallest) &&
+            visit(largest,smallest,first,last)
     end
-    return value
+    return nothing
 end
 
-# The largest principal curvature of built-in patch `face` where its side
-# `curve` has parameter `u`.
-function _model_ruled_side_curvature(m::GeoModel,face::Int,curve::Int,u::Float64)
-    caller="_model_curve_max_surface_curvature"
-    silent=Returns(nothing)
-    su,sv=_ruled_curve_parameters(m,face,curve,u,_model_lc(m),false,silent,silent,
-                                  caller,false)
-    _,curvature,_,_,_=_ruled_principal_curvatures(
-        _ruled_surface_evaluator(m,face,caller),Float64(su),Float64(sv),
-        _ruled_triangle_domain(m,face,caller))
-    return curvature
+# `max_surf_curvature(ge,u)`: the largest `GFace::curvatureMax` of the faces
+# that the edge bounds.
+function _model_curve_max_surface_curvature(m::GeoModel,curve::Integer,u::Float64)
+    value=Ref(0.0)
+    _model_curve_surface_curvatures(m,Int(curve),u) do largest,smallest,_,_
+        value[]=max(value[],abs(largest),abs(smallest))
+    end
+    return value[]
+end
+
+function _model_curve_own_curvature(m::GeoModel,curve::Int,u::Float64,
+                                    native_producer::Bool,native_geometry)
+    native_producer || return only(model_curvature(m,1,curve,[u]))
+    caller="_model_curve_own_curvature"
+    adapter=native_geometry===nothing ?
+        _model_high_order_curve_geometry(m,curve,caller) : native_geometry
+    return adapter===nothing ? only(model_curvature(m,1,curve,[u])) :
+        _model_native_curve_curvature(m,adapter,u,caller)
 end
 
 # `LC_MVertex_CURV` for an edge: `2π/(κ·ne)` with `κ` the larger of the
-# curve's own curvature and `max_surf_curvature` of its adjacent faces.
+# curve's own curvature and `max_surf_curvature` of its adjacent faces. The
+# curvature of a polyline is NaN where its points are in line: no size there.
 function _model_curve_l2(m::GeoModel,curve::Integer,u::Float64,ne::Float64;
                          _native_producer::Bool=false,_native_geometry=nothing)
     ne>0 || return GMSH_MAX_SIZE
     ne<1 && (ne=1.0)
-    curvature=if _native_producer
-        adapter=_native_geometry===nothing ?
-            _model_high_order_curve_geometry(m,Int(curve),"_model_curve_l2") : _native_geometry
-        adapter===nothing ? only(model_curvature(m,1,curve,[u])) :
-            _model_native_curve_curvature(m,adapter,u,"_model_curve_l2")
-    else
-        only(model_curvature(m,1,curve,[u]))
-    end
-    curvature=max(curvature,_model_curve_max_surface_curvature(m,curve,u))
+    curvature=max(_model_curve_own_curvature(m,Int(curve),u,_native_producer,_native_geometry),
+        _model_curve_max_surface_curvature(m,curve,u))
     return curvature>0 ? 2π/curvature/ne : GMSH_MAX_SIZE
+end
+
+# The size that `metric_based_on_surface_curvature` takes for a curvature.
+_model_curvature_size(curvature,options)=
+    clamp(2π/(abs(curvature)*max(options.from_curvature,1.0)),options.lc_min,options.lc_max)
+
+# `LC_MVertex_CURV_ANISO` for an edge, of which `base` is the isotropic metric
+# it is intersected with: along the edge its own curvature, and along the edge
+# and across it the curvature of each face beside it in that direction. So the
+# straight edges of a cylinder do not feel its radius.
+function _model_curve_curvature_metric(m::GeoModel,curve::Int,u::Float64,base::Float64,
+        options::_ModelMesh1DOptions,native_producer::Bool,native_geometry)
+    adapter=native_geometry===nothing ? _model_high_order_curve_geometry(
+        m,curve,"_model_curve_curvature_metric") : native_geometry
+    d=adapter===nothing ? model_derivative(m,1,curve,[u]) :
+        _model_high_order_curve_derivative(adapter,u,"_model_curve_curvature_metric")
+    speed=hypot(d[1],d[2],d[3])
+    speed>0 || return isotropic_metric(base)
+    along=(d[1]/speed,d[2]/speed,d[3]/speed)
+    axis=argmin(abs.(along))
+    across=_b3cross(along,ntuple(i->i==axis ? 1.0 : 0.0,3))
+    norm=hypot(across...);across=ntuple(i->across[i]/norm,3)
+    frame=(along,across,_b3cross(along,across))
+    curvature=abs(_model_curve_own_curvature(m,curve,u,native_producer,native_geometry))
+    own=curvature*max(options.from_curvature,1.0)/2π
+    floor=inv(base*base)
+    density=Ref((own>0 ? max(floor,own*own) : floor,floor,floor))
+    _model_curve_surface_curvatures(m,curve,u) do largest,smallest,first,last
+        sizes=(_model_curvature_size(largest,options),_model_curvature_size(smallest,options))
+        options.curvature_isotropic && (sizes=(minimum(sizes),minimum(sizes)))
+        normal=_b3cross(first,last)
+        density[]=map(density[],frame) do value,direction
+            max(value,(_b3dot(first,direction)/sizes[1])^2+(_b3dot(last,direction)/sizes[2])^2+
+                (_b3dot(normal,direction)/options.lc_max)^2)
+        end
+    end
+    return metric_from_axes(density[]...,frame...)
+end
+
+# The begin and end Points of a Curve, 0 for one that a discrete Curve lacks.
+function _model_curve_ends(m::GeoModel,curve::Int)
+    record=isempty(m.discrete) ? nothing : get(m.discrete,(1,curve),nothing)
+    record===nothing && return m.curves[curve]
+    isempty(record.boundary) && return (0,0)
+    return abs(record.boundary[1][2]),abs(record.boundary[end][2])
 end
 
 # `LC_MVertex_CURV` for a vertex: max incident-edge curvature at the
@@ -554,35 +606,19 @@ function _model_vertex_l2(m::GeoModel,point::Int,ne::Float64;
     ne<1 && (ne=1.0)
     curvature=0.0
     for curve in _model_point_curves(m,point)
-        a,b=m.curves[curve]
-        # Lines have no curvature — and a coincident-endpoint `Line` cannot
-        # be evaluated at all.
-        _curve_type(m,Int(curve))===:line &&
-            !haskey(m.curve_geometry,curve) && continue
-        lo,hi=_model_curve_param_bounds(m,curve,
-                                        "_model_vertex_l2")
-        # `max_edge_curvature` — a closed curve touches the vertex at both
-        # ends, so both parameter extrema contribute.
-        if _native_producer
-            # Native max_edge_curvature selects the begin parameter when a
-            # closed edge touches the same vertex at both ends.
-            parameter=a==point ? lo : hi
-            adapter=_model_high_order_curve_geometry(m,curve,"_model_vertex_l2")
-            c=adapter===nothing ? only(model_curvature(m,1,curve,[parameter])) :
-                _model_native_curve_curvature(m,adapter,parameter,"_model_vertex_l2")
-            c>curvature && (curvature=c)
-            c=_model_curve_max_surface_curvature(m,curve,parameter)
-            c>curvature && (curvature=c)
-        else
-            a==point &&
-                (c=max(only(model_curvature(m,1,curve,[lo])),
-                       _model_curve_max_surface_curvature(m,curve,lo));
-                 c>curvature && (curvature=c))
-            b==point &&
-                (c=max(only(model_curvature(m,1,curve,[hi])),
-                       _model_curve_max_surface_curvature(m,curve,hi));
-                 c>curvature && (curvature=c))
-        end
+        geometry=get(m.curve_geometry,curve,nothing)
+        # A discrete Curve without a geometry has no parameter.
+        geometry===nothing && !haskey(m.curves,curve) && continue
+        lo,hi=_model_curve_param_bounds(m,curve,"_model_vertex_l2")
+        # A closed Curve is read at its begin only.
+        parameter=first(_model_curve_ends(m,curve))==point ? lo : hi
+        # A Line has no curvature, and one between coincident Points cannot be
+        # evaluated; the Surfaces beside it count all the same.
+        own=geometry===nothing && _curve_type(m,curve)===:line ? 0.0 :
+            _model_curve_own_curvature(m,curve,parameter,_native_producer,nothing)
+        own>curvature && (curvature=own)
+        beside=_model_curve_max_surface_curvature(m,curve,parameter)
+        beside>curvature && (curvature=beside)
     end
     return curvature>0 ? 2π/curvature/ne : GMSH_MAX_SIZE
 end
@@ -705,7 +741,7 @@ struct _ModelCurveSizeContext
 end
 
 function _model_curve_size_context(m::GeoModel,curve::Integer)
-    a,b=m.curves[curve]
+    a,b=_model_curve_ends(m,Int(curve))
     entries=get(m.meshing.size_at_params,(1,curve),nothing)
     return _ModelCurveSizeContext(_model_vertex_lc(m,a),_model_vertex_lc(m,b),
         entries!==nothing && !isempty(entries),_ModelFieldQuery())
@@ -785,12 +821,7 @@ function _model_vertex_bgm_metric(m::GeoModel,point::Int,xyz,
             "BGM_MeshMetric: metric_at returned $(typeof(l4)), not Metric3"))
         metric=_gmsh_metric_intersection(l4,metric)
     end
-    if options.from_curvature>0
-        l2=_model_vertex_l2(m,point,options.from_curvature;
-            _native_producer=_native_producer)
-        l2<GMSH_MAX_SIZE &&
-            (metric=_gmsh_metric_intersection(metric,isotropic_metric(l2)))
-    end
+    # `LC_MVertex_CURV_ANISO` has no curvature at a vertex.
     factor=options.lc_factor
     (factor!=0 && factor!=1) &&
         (metric=_metric_scale(metric,inv(factor*factor)))
@@ -805,11 +836,8 @@ end
 # `LC_MVertex_PNTS`, `getMeshSize` — always `MAX_LC` for a model curve — and
 # the lcMin/lcMax clamp), `intersection` with the background field tensor (or
 # `I/l3²` for a scalar field) and with the edge curvature metric, then the
-# `1/lcFactor²` scale. Upstream samples the curvature term as the tangential
-# `buildMetricTangentToCurve` metric; only its tangent component is ever
-# probed along the curve, where it equals `I/l2²`, so the isotropic
-# substitute is exact for this use. `prescribedMeshSizeAtParam` and the size
-# callback are scalar `BGM_MeshSize` terms and do not enter the metric.
+# `1/lcFactor²` scale. `prescribedMeshSizeAtParam` and the size callback are scalar
+# `BGM_MeshSize` terms and do not enter the metric.
 function _model_curve_bgm_metric(m::GeoModel,curve::Integer,u::Float64,xyz,
                                  t0::Float64,t1::Float64,
                                  options::_ModelMesh1DOptions,
@@ -838,13 +866,9 @@ function _model_curve_bgm_metric(m::GeoModel,curve::Integer,u::Float64,xyz,
             "BGM_MeshMetric: metric_at returned $(typeof(l4)), not Metric3"))
         metric=_gmsh_metric_intersection(l4,metric)
     end
-    if options.from_curvature>0
-        l2=_model_curve_l2(m,curve,u,options.from_curvature;
-            _native_producer=_native_producer,
-            _native_geometry=_native_geometry)
-        l2<GMSH_MAX_SIZE &&
-            (metric=_gmsh_metric_intersection(metric,isotropic_metric(l2)))
-    end
+    options.from_curvature>0 && (metric=_gmsh_metric_intersection(metric,
+        _model_curve_curvature_metric(m,Int(curve),u,lc,options,_native_producer,
+            _native_geometry)))
     factor=options.lc_factor
     (factor!=0 && factor!=1) &&
         (metric=_metric_scale(metric,inv(factor*factor)))
@@ -980,6 +1004,7 @@ function _model_minimum_curve_segments(m::GeoModel,curve::Integer,
     # loops).
     if np<2
         for face in _model_curve_faces(m,curve)
+            haskey(m.surfaces,face) || continue
             sum(l->length(m.loops[l]),m.surfaces[face];init=0)==2 &&
                 (np=2;break)
         end
@@ -1782,48 +1807,6 @@ function _model_curve_transfinite_params(m::GeoModel,curve::Integer,t0::Float64,
     return _model_curve_transfinite_native_params(m,curve,t0,t1,spec,caller,options;_native_producer)
 end
 
-# `BGM_MeshSize` for a dim-1 discrete entity — the same `meshGEdgeProcessing`
-# composition as `_model_curve_bgm`. `l1` interpolates the boundary-vertex
-# prescribed sizes (discrete vertices carry none → `CTX::lc/10`, like
-# upstream's unsized `discreteVertex`), `l2` is MAX_LC (discrete curvature is
-# not evaluated upstream either — `discreteEdge::curvature` returns 0), `l4`
-# is unset; `l5` still applies through `setSizeAtParametricPoints`.
-function _model_discrete_curve_bgm(m::GeoModel,curve::Integer,u::Float64,xyz,
-                                   t0::Float64,t1::Float64,boundary,
-                                   options::_ModelMesh1DOptions,
-                                   caller::AbstractString)
-    l1=GMSH_MAX_SIZE
-    if options.from_points && length(boundary)>=2
-        function lc_of(key)
-            key[1]==0 || return GMSH_MAX_SIZE
-            return _model_vertex_lc(m,key[2])
-        end
-        lc1=lc_of(boundary[1]); lc2=lc_of(boundary[2])
-        l1=(lc1>=GMSH_MAX_SIZE && lc2>=GMSH_MAX_SIZE) ? options.ctx_lc/10 :
-            begin
-                alpha=t1==t0 ? 0.0 : (u-t0)/(t1-t0)
-                (1-alpha)*lc1+alpha*lc2
-            end
-    end
-    l3::Float64=options.inner_field===nothing ? GMSH_MAX_SIZE :
-        field_value(options.inner_field,xyz[1],xyz[2],xyz[3],(1,curve))
-    l5::Float64=_model_curve_l5(m,curve,u,caller)
-    lc::Float64=min(l1,l3,GMSH_MAX_SIZE,l5)
-    if options.callback!==nothing
-        lc=_apply_size_callback(options.callback,1,curve,xyz[1],xyz[2],
-                                xyz[3],lc,caller)
-    end
-    lc=lc<options.ctx_lc ? lc : options.ctx_lc
-    lc=max(lc,options.lc_min)
-    lc=min(lc,options.lc_max)
-    if lc<=0
-        _model_mesh_error(options,
-            "Wrong mesh element size lc = $lc on curve $curve")
-        lc=options.ctx_lc
-    end
-    return lc*options.lc_factor
-end
-
 # A transfinite discrete Curve: the positions its law gives a straight Line of
 # the same length, measured along the polyline.
 function _model_discrete_curve_transfinite_params(m::GeoModel,curve::Int,geometry,spec,
@@ -1852,58 +1835,6 @@ function _model_discrete_curve_transfinite_params(m::GeoModel,curve::Int,geometr
     end
     result[1]=geometry.t0;result[end]=geometry.t1
     return result
-end
-
-# Discrete-curve re-meshing (`discreteEdge::mesh` when `_discretization` is
-# non-empty): grade through the stored frame parametrization. Closed
-# discrete loops (a single boundary vertex) mesh `closed` like upstream.
-function _model_discrete_curve_grade_params(m::GeoModel,curve::Integer,
-                                            record::DiscreteEntity,
-                                            options::_ModelMesh1DOptions,
-                                            caller::AbstractString)
-    spec=get(m.meshing.transfinite_curves,Int(curve),nothing)
-    geometry=spec===nothing ? nothing : _model_discrete_curve_geometry(m,curve)
-    geometry===nothing || return _model_discrete_curve_transfinite_params(
-        m,Int(curve),geometry,spec,options,caller)
-    _,frames=_discrete_eval_setup(m,1,curve,caller)
-    t0,t1=_model_curve_param_bounds(m,curve,caller)
-    γ=u->_discrete_curve_point(frames,u,caller)
-    field=_ModelCurveEntityField(m,options,String(caller))
-    boundary=record.boundary
-    size_function=u->_model_discrete_curve_bgm(
-        m,curve,u,γ(u),t0,t1,boundary,options,caller)
-    # meshGEdge on a discreteEdge, in Gmsh's arithmetic (the port the
-    # built-in and OpenCASCADE lines use): F_Lc from discreteEdge::firstDer,
-    # the segment vector, Integration's trapezoid recursion at
-    # LcIntegrationPrecision, smoothPrimitive, N = int(a + 1.99) and the
-    # NUMP inversion t = P1.t + dt/dp*(d - P1.p). The generic kernel took a
-    # difference of points for the speed and a convex combination for the
-    # inversion: a straight polyline's stations came 1e-6 off Gmsh's 0.1.
-    # A closed curve keeps both ends on its one vertex, as meshGEdge does.
-    minimum=_model_minimum_curve_segments(m,curve,options,caller)
-    evaluate=function(t,at_begin,at_end)
-        derivative=_discrete_curve_derivative(frames,t,caller)
-        speed=sqrt(derivative[1]*derivative[1]+derivative[2]*derivative[2]+
-                   derivative[3]*derivative[3])
-        h=size_function(t)
-        return _IntegrationPoint(t,speed/h,0.0,speed,h)
-    end
-    points=_gmsh_curve_integration(evaluate,t0,t1,options.integration_precision,caller)
-    local parameters
-    try
-        mass=_gmsh_curve_smooth_primitive!(points,options.smooth_ratio,caller)
-        nedge=_gmsh_edge_count(mass,minimum,10_000_000,caller)
-        parameters=_gmsh_curve_parameters(points,nedge+1,caller)
-    finally
-        _gmsh_curve_close_points!(points)
-    end
-    coordinates=Vector{NTuple{3,Float64}}(undef,length(parameters))
-    for index in eachindex(parameters)
-        coordinates[index]=γ(parameters[index])
-    end
-    _filter_close_points!(coordinates,parameters,γ,field,(1,curve),minimum,
-                          false,false,size_function,caller)
-    return parameters
 end
 
 # One curve's `meshGEdge`, in `meshGEdge::operator()` order: the
@@ -2007,9 +1938,16 @@ function _model_mesh_curve!(m::GeoModel,curve::Integer,
         return _model_curve_periodic_params(
             m,curve,master,master_params,constraint.reversed,caller)
     end
-    record!==nothing &&
-        return (Base.inferencebarrier(_model_discrete_curve_grade_params)(
-            m,curve,record,options,caller))::Vector{Float64}
+    if record!==nothing
+        geometry=_model_discrete_curve_geometry(m,curve)
+        # Without a geometry, or an end Point, Gmsh leaves the Curve as it is.
+        (geometry===nothing || 0 in _model_curve_ends(m,Int(curve))) && return :keep
+        law=get(m.meshing.transfinite_curves,Int(curve),nothing)
+        law===nothing || return _model_discrete_curve_transfinite_params(
+            m,Int(curve),geometry,law,options,caller)
+        return (Base.inferencebarrier(_model_native_curve_grade_params)(
+            m,Int(curve),options,caller))::Vector{Float64}
+    end
     a,b=m.curves[curve]
     # Upstream warns "Skipping curve with no begin or end point" at the
     # vertex-creation stage and leaves the curve PENDING (retried, never

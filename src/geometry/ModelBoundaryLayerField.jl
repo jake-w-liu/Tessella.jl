@@ -1822,6 +1822,16 @@ function _model_bl_surface_mesh(m::GeoModel,t::Int,
     diagnostic.ok || throw(ErrorException(
         "$caller: Surface[$t] boundary-layer mesh is invalid — " *
         join(diagnostic.messages,"; ")))
+    if !uv && _occ_surface_entity(m,t)
+        # The layer grows in the mean plane; an OpenCASCADE plane has its own frame.
+        inside=findall(==((2,Int32(t))),out_owners)
+        own=model_parametrization(m,2,t,vec(coords_out[:,inside]))
+        for (k,i) in enumerate(inside)
+            out_params[i]=NodeParameter((own[2k-1],own[2k]))
+        end
+    end
+    m.meshing.layer_nodes[t]=Set(out_coords[row] for row in strip_to_pool
+                                 if out_owners[row]==(2,Int32(t)))
     return result,out_owners,out_params
 end
 

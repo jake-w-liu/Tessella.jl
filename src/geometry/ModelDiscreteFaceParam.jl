@@ -36,7 +36,6 @@ struct _DiscreteFaceGrid
 end
 
 struct _DiscreteFaceParam
-    node_tags::Vector{UInt64}
     # `stl_vertices_uv`: the harmonic map before the planar simplification.
     stl_uv::Vector{NTuple{2,Float64}}
     # `_param.v2d` (parameter vertices actually meshed) and `_param.v3d`.
@@ -49,6 +48,9 @@ struct _DiscreteFaceParam
     planar::Bool
     grid2::_DiscreteFaceGrid
     grid3::_DiscreteFaceGrid
+    # `stl_curvatures`: the two principal curvature vectors at every vertex;
+    # empty when the surface was not classified before `createGeometry`.
+    curvatures::Vector{NTuple{2,NTuple{3,Float64}}}
 end
 
 function _discrete_face_param(m::GeoModel,tag::Integer)
@@ -441,7 +443,8 @@ function _discrete_face_check_planar(xyz,triangles,tolerance)
     return uv
 end
 
-function _discrete_face_build_param(nodes,stl_uv,xyz,triangles;tolerance=1e-6)
+function _discrete_face_build_param(stl_uv,xyz,triangles;tolerance=1e-6,
+        curvatures=NTuple{2,NTuple{3,Float64}}[])
     lo=(Inf,Inf,Inf);hi=(-Inf,-Inf,-Inf)
     for p in xyz
         lo=min.(lo,p);hi=max.(hi,p)
@@ -469,14 +472,15 @@ function _discrete_face_build_param(nodes,stl_uv,xyz,triangles;tolerance=1e-6)
         push!(boxes3,(min(p[1],q[1],r[1]),min(p[2],q[2],r[2]),min(p[3],q[3],r[3]),
                       max(p[1],q[1],r[1]),max(p[2],q[2],r[2]),max(p[3],q[3],r[3])))
     end
-    return _DiscreteFaceParam(nodes,stl_uv,uv,xyz,triangles,(lo...,hi...),bounds,
-        planar,_discrete_face_grid(boxes2,2),_discrete_face_grid(boxes3,3))
+    return _DiscreteFaceParam(stl_uv,uv,xyz,triangles,(lo...,hi...),bounds,
+        planar,_discrete_face_grid(boxes2,2),_discrete_face_grid(boxes3,3),curvatures)
 end
 
 # `discreteFace::createGeometry` for one record; `nothing` when upstream
 # leaves `_param` empty.
 function _discrete_face_create_geometry(record::DiscreteEntity,
-        coords::Dict{UInt64,NTuple{3,Float64}};tolerance=1e-6)
+        coords::Dict{UInt64,NTuple{3,Float64}};tolerance=1e-6,
+        curvatures=Dict{NTuple{3,Float64},NTuple{2,NTuple{3,Float64}}}())
     triangles=NTuple{3,UInt64}[]
     for (index,msh) in enumerate(record.element_types)
         msh==2 || continue
@@ -491,7 +495,120 @@ function _discrete_face_create_geometry(record::DiscreteEntity,
     result===nothing && return nothing
     nodes,stl_uv,stl_triangles=result
     xyz=NTuple{3,Float64}[coords[node] for node in nodes]
-    return _discrete_face_build_param(nodes,stl_uv,xyz,stl_triangles;tolerance)
+    known=!isempty(curvatures) && all(point->haskey(curvatures,point),xyz)
+    return _discrete_face_build_param(stl_uv,xyz,stl_triangles;tolerance,
+        curvatures=NTuple{2,NTuple{3,Float64}}[curvatures[point] for point in xyz if known])
+end
+
+# On a parametrized discrete face the curvature is that of the triangle at (u,v).
+function (background::_GmshRuledSurfaceBackground{C,B,_DiscreteFaceParam})(u,v) where {C,B}
+    curvature=maximum(_discrete_face_curvatures(background.triangle,Float64(u),Float64(v))[1:2])
+    return _model_algorithm_size(background.background,
+        _surface_metric_lift(background.chart,u,v)...,curvature)
+end
+
+# The geometry of a discrete Surface or Curve goes with an MSH 4.1 file in its
+# `$Parametrizations` section (`Elements._MshParametrizations`), so a reopened
+# file can be meshed again. `nothing` when no entity has one.
+function _model_parametrizations(m::GeoModel)
+    curves=Pair{Int32,Matrix{Float64}}[]
+    surfaces=Pair{Int32,Tuple{Matrix{Float64},Matrix{Int32}}}[]
+    for (dimension,tag) in sort!(collect(keys(m.discrete)))
+        if dimension==1
+            geometry=_model_discrete_curve_geometry(m,tag)
+            geometry===nothing && continue
+            push!(curves,Int32(tag)=>vcat(stack(geometry.points),geometry.parameters'))
+        elseif dimension==2
+            P=_discrete_face_param(m,tag)
+            P===nothing && continue
+            values=zeros(11,length(P.xyz))
+            for column in axes(values,2)
+                values[1:3,column].=P.xyz[column];values[4:5,column].=P.stl_uv[column]
+                isempty(P.curvatures) && continue
+                values[6:8,column].=P.curvatures[column][1]
+                values[9:11,column].=P.curvatures[column][2]
+            end
+            push!(surfaces,Int32(tag)=>(values,stack(P.triangles).-Int32(1)))
+        end
+    end
+    isempty(curves) && isempty(surfaces) && return nothing
+    return Elements._MshParametrizations((curves,surfaces))
+end
+
+function _model_import_parametrizations!(m::GeoModel,data)
+    for (tag,values) in data.curves
+        record=get(m.discrete,(1,Int(tag)),nothing)
+        (record===nothing || size(values,2)<2) && continue
+        m.curve_geometry[Int(tag)]=_model_discrete_curve_snapshot(
+            NTuple{3,Float64}[(p[1],p[2],p[3]) for p in eachcol(values)],values[4,:])
+        record.geometry_parametrized=true
+    end
+    coords=nothing
+    for (tag,(values,cells)) in data.surfaces
+        record=get(m.discrete,(2,Int(tag)),nothing)
+        (record===nothing || isempty(cells)) && continue
+        curvatures=NTuple{2,NTuple{3,Float64}}[((p[6],p[7],p[8]),(p[9],p[10],p[11]))
+            for p in eachcol(values)]
+        # Zeros stand for curvatures that were not known.
+        all(pair->all(iszero,pair[1]) && all(iszero,pair[2]),curvatures) && empty!(curvatures)
+        param=_discrete_face_build_param(NTuple{2,Float64}[(p[4],p[5]) for p in eachcol(values)],
+            NTuple{3,Float64}[(p[1],p[2],p[3]) for p in eachcol(values)],
+            NTuple{3,Int32}[(c[1]+1,c[2]+1,c[3]+1) for c in eachcol(cells)];curvatures)
+        m.surface_geometry[Int(tag)]=(discrete_surface=true,param=param)
+        coords===nothing && (coords=Dict{UInt64,NTuple{3,Float64}}(
+            node=>ntuple(axis->part.node_coords[axis,column],3)
+            for part in Base.values(m.discrete) for (column,node) in enumerate(part.node_tags)))
+        _discrete_face_store_parameters!(record,param,coords)
+    end
+    return nothing
+end
+
+# The parameters of the Surface's nodes: of a vertex of its triangles where the
+# node is one, else of the closest point.
+function _discrete_face_store_parameters!(record::DiscreteEntity,P::_DiscreteFaceParam,coords)
+    vertices=Dict(point=>uv for (point,uv) in zip(P.xyz,P.uv))
+    parameter(node)=(point=coords[node];collect(get(()->Tuple(
+        _discrete_face_par_from_point(P,point)),vertices,point)))
+    record.node_params=zeros(2,length(record.node_tags))
+    for (column,node) in enumerate(record.node_tags)
+        record.node_params[:,column].=parameter(node)
+    end
+    seen=Set(record.node_tags)
+    for nodes in record.element_nodes,node in nodes
+        node in seen && continue
+        push!(seen,node)
+        haskey(coords,node) && (record.aux_params[node]=parameter(node))
+    end
+    record.geometry_parametrized=true
+    return nothing
+end
+
+# `computeDiscreteCurvatures`: the principal curvatures at the nodes of every
+# discrete Surface, each Surface by itself.
+function _find_discrete_curvatures!(m::GeoModel)
+    curvatures=empty!(m.meshing.discrete_curvatures)
+    records=_discrete_mesh_records_model(m)
+    place=Dict{UInt64,NTuple{3,Float64}}()
+    for (_,record) in records,(column,node) in enumerate(record.node_tags)
+        place[node]=ntuple(axis->record.node_coords[axis,column],3)
+    end
+    for (key,record) in sort!(filter(pair->pair[1][1]==2,collect(records));by=first)
+        rows=Dict{UInt64,Int32}();points=NTuple{3,Float64}[];corners=Int32[]
+        for (type,nodes) in zip(record.element_types,record.element_nodes)
+            type==2 && all(node->haskey(place,node),nodes) || continue
+            for node in nodes
+                push!(corners,get!(rows,node) do
+                    push!(points,place[node]);Int32(length(points))
+                end)
+            end
+        end
+        found=triangle_mesh_curvatures(reshape(reinterpret(Float64,points),3,:),
+            reshape(corners,3,:))
+        for (point,value) in zip(points,found)
+            curvatures[point]=value
+        end
+    end
+    return nothing
 end
 
 # ---- queries -----------------------------------------------------------------
@@ -766,15 +883,28 @@ function _discrete_face_sys2x2(m,b)
     return ((b[1]*m[2][2]-m[1][2]*b[2])*ud,(m[1][1]*b[2]-m[2][1]*b[1])*ud)
 end
 
-# Evaluation frames for `ModelEntityEvaluation`'s discrete-surface queries:
-# the stored parameter triangles with their spatial corners.
-function _discrete_face_param_frames(P::_DiscreteFaceParam)
-    frames=Tuple{Vector{Vector{Float64}},Vector{NTuple{3,Float64}}}[]
-    for tri in P.triangles
-        push!(frames,([Float64[P.uv[k][1],P.uv[k][2]] for k in tri],
-                      NTuple{3,Float64}[P.xyz[k] for k in tri]))
+# `discreteFace::curvatures`. `_createGeometryFromSTL` lists the vectors of a
+# triangle's corners as max, min, max, min, max, min and this function reads
+# the second one at position 4 of the list: the value of the second corner.
+function _discrete_face_curvatures(P::_DiscreteFaceParam,u::Float64,v::Float64)
+    zero3=(0.0,0.0,0.0)
+    isempty(P.curvatures) && return 0.0,0.0,zero3,zero3
+    t=_discrete_face_locate(P,u,v)
+    t==0 && return 0.0,0.0,zero3,zero3
+    first_vector=P.curvatures[P.triangles[t][1]][1]
+    second_vector=P.curvatures[P.triangles[t][2]][2]
+    sizes=(hypot(first_vector...),hypot(second_vector...))
+    direction(vector,size)=size>0 ? vector./size : vector
+    return sizes...,direction(first_vector,sizes[1]),direction(second_vector,sizes[2])
+end
+
+# `query(u,v)` of every parameter pair, one after the other.
+function _discrete_face_values(P::_DiscreteFaceParam,values,query)
+    output=Float64[]
+    for index in 1:2:length(values),part in query(values[index],values[index+1])
+        append!(output,part)
     end
-    return frames
+    return output
 end
 
 # ---- the chart the native surface producer meshes on -------------------------
@@ -945,7 +1075,8 @@ function _discrete_face_surface_production(m::GeoModel,tag::Int,options,input,
     if length(source.tags)!=3 && algorithm!=3
         sizes=_gmsh_native_surface_vertex_sizes(T,inside,source,m,Int[])
         background=algorithm==7 ? Returns(GMSH_MAX_SIZE) : _GmshRuledSurfaceBackground(chart,
-            _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller))
+            _ModelAlgorithmBackgroundSize(m,2,tag,options,size_field,caller),
+            options.from_curvature>0 ? P : nothing)
         background_sizes=copy(sizes)
         extend=algorithm==7 ? 1 : _resolved_extend_from_boundary(m,2,tag)
         trace=Mesh2D._gmsh_surface_trace(T,inside,source.world,chart.lift,

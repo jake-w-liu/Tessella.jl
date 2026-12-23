@@ -309,6 +309,18 @@ const _WIN_X87_NATIVE = Sys.iswindows() && Sys.ARCH === :x86_64
 else
     _win_x87_llvm()=false
     _win_x87_native_broken!()=nothing
+    # The native kernels have methods on 64-bit Windows only. Their callers ask
+    # `_win_x87_llvm` first.
+    function _win_x87_control_word end
+    function _win_x87_set_control_word! end
+    function _win_x87_exp end
+    function _win_x87_sin end
+    function _win_x87_cos end
+    function _win_x87_log end
+    function _win_x87_sincos end
+    function _win_x87_atan2 end
+    function _win_x87_sqrt end
+    function _win_x87_powlog end
 end
 const _WIN_CLI_PRECISION_KEY = gensym(:TessellaCLIPrecision)
 
