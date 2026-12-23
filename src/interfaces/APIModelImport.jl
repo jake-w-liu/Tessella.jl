@@ -4,19 +4,7 @@ import ..IO
 include("APIGeoViewTransport.jl")
 include("APIModelXAOImport.jl")
 
-function _model_import_option!(options,family,member,value)
-    name=string(family,'.',member)
-    key=name=="Mesh.MinimumCirclePoints" ? "Mesh.MinCircleNodes" :
-        name=="Mesh.MinimumCurvePoints" ? "Mesh.MinCurveNodes" :
-        get(_OPTION_ALIASES,name,name)
-    haskey(options,key) || return nothing
-    options[key]=value
-    if key in ("Mesh.MeshSizeFactor","Mesh.CharacteristicLengthFactor")
-        options[key=="Mesh.MeshSizeFactor" ? "Mesh.CharacteristicLengthFactor" :
-            "Mesh.MeshSizeFactor"]=value
-    end
-    return nothing
-end
+_model_import_option!(options,family,member,value)=(options["$family.$member"]=value;nothing)
 
 function _model_import_diagnostics(options)
     errors=Ref(NATIVE_LOOKUP_QUERY_ERRORS[]);last_error=Ref(NATIVE_MSG_LAST_ERROR[])
@@ -84,8 +72,10 @@ function _model_import_execute_geo(path,dimension,options,diagnostics;legacy=fal
         _initial_onelab_numbers=onelab.numbers,_initial_onelab_strings=onelab.strings,
         _initial_onelab_runner=onelab,
         _initial_onelab_action=onelab.remote===nothing ? "" : onelab.remote.action,
-        _initial_parser_context_callback=initial_model===nothing ?
-            nothing : _onelab_geo_seed_namespace!,
+        _initial_parser_context_callback=context->
+            (_seed_script_options!(context,views.session);
+             initial_model===nothing ? GeoExec._GeoTagAllocatorState() :
+                 _onelab_geo_seed_namespace!(context)),
         _execution_context_callback=(context,allocator)->
             (namespace[]=_onelab_geo_namespace_stage(context,allocator);
              _geo_import_view_options!(views,context)))
@@ -132,7 +122,7 @@ function _model_import_view_name(section,caller)
     return Elements._unescape_mixed_name(encoded)
 end
 
-function _model_import_views(slot,caller;sections=nothing)
+function _model_import_views(slot,caller;sections=nothing,options=SESSION_OPTIONS[].view)
     mesh=slot.mesh
     mesh isa MixedMesh || return _SessionView[]
     views=_SessionView[];positions=Dict{Tuple{String,String},Int}()
@@ -147,7 +137,7 @@ function _model_import_views(slot,caller;sections=nothing)
         key=(name,kind)
         position=get(positions,key,0)
         if position==0
-            push!(views,_SessionView(name));position=length(views);positions[key]=position
+            push!(views,_SessionView(name,options));position=length(views);positions[key]=position
         end
         view=views[position]
         step=Int(section.header[1]);components=Int(section.header[2])
@@ -336,7 +326,8 @@ function _model_import_prepare_result(result,path,options,diagnostics;legacy=fal
         slot.boundary_layer_fields=copy(result.params.boundary_layer_fields)
     end
     lookup=_model_import_lookup(result.native_element_lookup_receipt,model,caller)
-    views=legacy ? _SessionView[] : _model_import_views(slot,caller;sections=view_sections)
+    views=legacy ? _SessionView[] : _model_import_views(slot,caller;sections=view_sections,
+        options=(geo_views===nothing ? SESSION_OPTIONS[] : geo_views.session).view)
     geo_plan=geo_views===nothing ? nothing : _geo_import_view_plan(result.views,geo_views,caller)
     if geo_plan!==nothing
         for (_,view) in geo_plan.added

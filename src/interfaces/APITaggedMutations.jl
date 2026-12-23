@@ -221,15 +221,12 @@ struct _TaggedRenumberIdentity
 end
 
 # `GModel::renumberMeshVertices` first parks every node on tag count+1 when
-# the mesh may be saved partially — physical groups without Mesh.SaveAll, or
-# Mesh.SaveWithoutOrphans — and the node counter that `getMaxNodeTag` reports
-# keeps that value.
+# the mesh may be saved partially — physical groups without Mesh.SaveAll —
+# and the node counter that `getMaxNodeTag` reports keeps that value.
 function _tagged_renumber_parked_max(model,max_node_tag,count,save_all)
     whole=save_all===nothing ? !iszero(OPTIONS["Mesh.SaveAll"]) : save_all
-    partial=!iszero(get(OPTIONS,"Mesh.SaveWithoutOrphans",0.0)) ||
-        (!whole && !isempty(model_physical_groups(model)))
-    first_tag=max(1,Int(get(OPTIONS,"Mesh.FirstNodeTag",1.0)))
-    partial && (max_node_tag=max(max_node_tag,UInt64(first_tag-1+count+1)))
+    whole || isempty(model_physical_groups(model)) ||
+        (max_node_tag=max(max_node_tag,UInt64(count+1)))
     return max_node_tag
 end
 

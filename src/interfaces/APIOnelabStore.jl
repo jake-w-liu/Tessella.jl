@@ -174,7 +174,9 @@ end
 # as if it were a parameter; only the session's own server has options.
 function _onelab_store_option(store,wire)
     store===_ONELAB_SESSION_STORE && wire.kind===:number || return nothing
-    key=get(_OPTION_ALIASES,wire.name,wire.name)
+    parts=split(wire.name,'.')
+    length(parts)==2 || return nothing
+    key=string(parts[1],'.',IO._geo_option_name(parts...))
     return haskey(OPTIONS,key) ? key : nothing
 end
 

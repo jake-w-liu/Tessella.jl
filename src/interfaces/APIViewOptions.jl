@@ -5,15 +5,14 @@
 const _VIEW_EXTENT_OPTIONS=("MinX","MinY","MinZ","MaxX","MaxY","MaxZ")
 const _VIEW_RANGE_OPTIONS=("Min","Max","MinVisible","MaxVisible")
 
-# The colors of a new view that are not opaque black. Colors are stored as
-# "Color.<name>", because `Axes` is a number option as well.
-const _VIEW_COLOR_DEFAULTS=Dict("Background2D"=>(255,255,255,200),
-    "Normals"=>(255,0,0,255),"Tangents"=>(255,255,0,255))
-_view_color_name(name)=String(chopprefix(name,"Color."))
+# Colors are stored as "Color.<name>", because `Axes` is a number option as well.
+_view_color_name(name)=
+    String(IO._geo_option_name("View",chopprefix(name,"Color.")))
 # Upstream's packed word on little-endian machines.
 _view_packed_color(r,g,b,a)=Float64(UInt32(a)<<24|UInt32(b)<<16|UInt32(g)<<8|UInt32(r))
 
 function _view_option_number(view,name,caller)
+    name=IO._geo_option_name("View",name)
     name=="NbTimeStep" && return Float64(_view_data_steps(view))
     name=="Time" && return get(view.numbers,name,0.0)
     name in _VIEW_RANGE_OPTIONS && return _view_extremum(view,name,caller)
@@ -24,6 +23,7 @@ function _view_option_number(view,name,caller)
 end
 
 function _view_set_option_number!(view,name,value,caller)
+    name=IO._geo_option_name("View",name)
     (name in _VIEW_RANGE_OPTIONS || name in _VIEW_EXTENT_OPTIONS) && return nothing
     name in ("TimeStep","Time","NbTimeStep") &&
         return _view_set_time_option!(view,name,value,caller)
@@ -31,7 +31,29 @@ function _view_set_option_number!(view,name,value,caller)
     return nothing
 end
 
+# The options that new views start with have no data and no name.
+_view_option_number(options::IO._GeoViewOptions,name,caller)=
+    get(options.numbers,name,name=="Time" ? 0.0 : IO._GEO_NUMBER_OPTION_TABLE["View"][name])
+function _view_set_option_number!(options::IO._GeoViewOptions,name,value,caller)
+    name=="Time" || name in _GEO_VIEW_DATA_OPTIONS ||
+        (options.numbers[name]=IO._geo_option_store_value("View",name,value,caller))
+    return nothing
+end
+_view_option_string(options::IO._GeoViewOptions,name)=name=="Name" ? "" :
+    get(options.strings,name,IO._GEO_STRING_OPTION_TABLE["View"][name])
+function _view_set_option_string!(options::IO._GeoViewOptions,name,value)
+    name in ("Name","FileName") || (options.strings[name]=value)
+    return nothing
+end
+
+function _view_set_option_string!(view,name,value)
+    name=="Name" ? (view.name=value) :
+        name=="FileName" || (view.strings[IO._geo_option_name("View",name)]=value)
+    return nothing
+end
+
 function _view_option_string(view,name)
+    name=IO._geo_option_name("View",name)
     name=="Name" && return view.name
     name=="FileName" && view.model_kind!==nothing && !haskey(view.strings,name) &&
         return view.name*".msh"
@@ -42,10 +64,7 @@ end
 function _view_option_color(view,name)
     color=_view_color_name(name)
     stored=get(view.numbers,"Color."*color,nothing)
-    if stored===nothing
-        color in IO._GEO_COLOR_OPTION_NAMES["View"] || return (0,0,0,0)
-        return get(_VIEW_COLOR_DEFAULTS,color,(0,0,0,255))
-    end
+    stored===nothing && return get(IO._GEO_COLOR_OPTION_TABLE["View"],color,(0,0,0,0))
     packed=UInt32(stored)
     return ntuple(i->Int((packed>>(8(i-1))) & 0xff),4)
 end
@@ -54,7 +73,7 @@ end
 function _view_require_option(kind,action,tag,name)
     known=kind===:number ? keys(IO._GEO_NUMBER_OPTION_TABLE["View"]) :
         kind===:string ? keys(IO._GEO_STRING_OPTION_TABLE["View"]) :
-        IO._GEO_COLOR_OPTION_NAMES["View"]
+        keys(IO._GEO_COLOR_OPTION_TABLE["View"])
     name in known || throw(ArgumentError(
         "gmsh.view.option: Could not $action option '$name' in view with tag $tag"))
     return nothing
@@ -274,12 +293,17 @@ function _geo_script_view(context,index)
     return nothing,nothing
 end
 
+# `NbTimeStep` counts the steps of the data and stays.
+function _view_reset_options!(options)
+    filter!(option->first(option)=="NbTimeStep",options.numbers);empty!(options.strings)
+    return nothing
+end
+
 # `Delete Options` resets the options of every view and of new views.
 function _geo_reset_view_options!(context)
-    for options in Any[context.view_reference;
-            [_geo_view_options(context,source) for source in
-                get(GeoExec._GEO_EXEC_VIEWS,context,())]]
-        filter!(option->first(option)=="NbTimeStep",options.numbers);empty!(options.strings)
+    _view_reset_options!(context.view_reference)
+    for source in get(GeoExec._GEO_EXEC_VIEWS,context,())
+        _view_reset_options!(_geo_view_options(context,source))
     end
     return nothing
 end
@@ -337,10 +361,6 @@ function _geo_view_color(context,index,member)
     return options===nothing ? (0,0,0,0) : _view_option_color(options,member)
 end
 
-_geo_changed_view_colors(context,index)=Pair{String,NTuple{4,Int}}[member=>color
-    for member in IO._GEO_COLOR_OPTION_NAMES["View"] for color in (_geo_view_color(context,index,member),)
-    if color!=_view_option_color(IO._GeoViewOptions(),member)]
-
 # The step and the time select each other. The options that describe the data
 # cannot be written.
 function _geo_store_view_number!(context,index,member,value,caller)
@@ -360,6 +380,7 @@ end
 function _geo_store_view_string!(context,index,member,value)
     source,options=_geo_script_view(context,index)
     options===nothing && return nothing
+    member=="FileName" && return nothing
     if member!="Name"
         options.strings[member]=value
     elseif source isa GeoExec._GeoSessionView

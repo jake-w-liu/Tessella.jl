@@ -26,8 +26,8 @@ end
 # One parsed `.pos` view (`Post.PosView`) as the session `_SessionView`
 # layout — shared by the `.pos` import path and the `.geo` `Merge`/`Plugin`
 # view bridge.
-function _session_view_from_pos(source,caller)
-    view=_SessionView(source.name)
+function _session_view_from_pos(source,caller,options=SESSION_OPTIONS[].view)
+    view=_SessionView(source.name,options)
     view.list_time=copy(source.time)
     # Native empty views have no data steps, even when TIME is declared.
     view.numbers["NbTimeStep"]=isempty(source.elements) ? 0.0 :

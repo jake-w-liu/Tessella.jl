@@ -2,7 +2,15 @@
 module occ
 import ....Model
 import ....GeoExec
-using ...API: _with_model, OPTIONS, _native_diagnostic_emit_locked,LAST_MESH,LAST_MESH_CLASS,CURRENT
+import ...API
+using ...API: OPTIONS, _native_diagnostic_emit_locked,LAST_MESH,LAST_MESH_CLASS,CURRENT
+
+# The tags of a dimension that has no shape yet start at `Geometry.FirstEntityTag`.
+_with_model(f;options...)=API._with_model(;options...) do m
+    base=Int(OPTIONS["Geometry.FirstEntityTag"])-1
+    base>0 && replace!(m.occ_kernel.maxima,0=>base)
+    f(m)
+end
 
 # Recoverable OCC `Msg::Error` diagnostics the operation survives — e.g.
 # `_multiBind`'s "Cannot bind multiple volumes to single tag" — ride the
