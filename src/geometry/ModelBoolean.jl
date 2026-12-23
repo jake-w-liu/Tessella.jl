@@ -8676,7 +8676,7 @@ _brep_materialize_boolean!(m::GeoModel,t::Int,op::Symbol,ta::Int,tb::Int,caller)
     end
 function _brep_materialize_boolean_impl!(m::GeoModel,t::Int,op::Symbol,
                                          ta::Int,tb::Int,caller)
-    kept,_=_brep_collect_volumes(m,op,[ta,tb],_brep_sides(1),caller)
+    (;kept)=_brep_collect_volumes(m,op,[ta,tb],_brep_sides(1),caller)
     isempty(kept) && return nothing   # empty result — the caller drops the
                                       # preallocated records and binds nothing
     tol=_BREP_TOL
@@ -8934,12 +8934,12 @@ end
 #   created — every materialized entity tag, for caller-side rollback
 
 _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,kept,touched,nops::Int,
-                         nobj::Int,caller;listing=nothing,stored_out=nothing)=
+                         nobj::Int,caller;listing=nothing,stored_out=nothing,ranks=())=
     _brep_with_span_layouts(()->_brep_materialize_multi_impl!(
-        m,op,tags,kept,touched,nops,nobj,caller;listing,stored_out))
+        m,op,tags,kept,touched,nops,nobj,caller;listing,stored_out,ranks))
 function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
                                        kept,touched,nops::Int,nobj::Int,caller;
-                                       listing=nothing,stored_out=nothing)
+                                       listing=nothing,stored_out=nothing,ranks=())
     tol=_BREP_TOL
     scale=1.0
     for p in values(m.points)
@@ -9078,13 +9078,9 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
             end
             best
         end
-        rks=Dict{Int,Dict{Int,Int}}()
-        for i in 1:nops
-            rks[i]=_brep_block_rank(kept,i)
-        end
         perm=sortperm(collect(eachindex(pieces));by=pi->begin
             o=trailing_zeros(pieces[pi].srcs)+1
-            (o,prank(pi,rks[o]),pi)
+            (o,prank(pi,ranks[o]),pi)
         end)
         inv=invperm(perm)
         permute!(pieces,perm)
@@ -9092,7 +9088,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
             for k in eachindex(image[i])
                 image[i][k]=inv[image[i][k]]
             end
-            rk=rks[i]
+            rk=ranks[i]
             sort!(image[i];by=pj->(prank(pj,rk),pj))
         end
     end
@@ -9320,7 +9316,9 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
                                    rev=pcst)
                     end
                 end
-                lt=add_curve_loop!(m,ids)
+                # the kernel's holes run against the outer wire, so a loop of
+                # the model holds one as the reverse of its way
+                lt=add_curve_loop!(m,wi>1 && listing!==nothing ? _brep_hole_loop(ids) : ids)
                 push!(loops,lt);push!(loop_tags,lt)
                 stored_out!==nothing && haskey(laid[fi],:stored) &&
                     (stored_out[lt]=Int[abs(ids[p]) for p in laid[fi].stored[wi]])
@@ -9341,7 +9339,6 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
         end
         # shells per piece component — the shell entry sign is the spec's use
         # sign for this piece's cell
-        ranks=Dict{Int,Dict{Int,Int}}()
         for (pi,p) in enumerate(pieces)
             p.pseudo!=0 && continue
             pshells=Int[]
@@ -9352,11 +9349,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
                 elseif listing!==nothing
                     own=trailing_zeros(p.srcs)+1
                     draft=_brep_piece_draft(p.comps,kept,own,length(image[own]))
-                    seed=!draft && op===:difference && length(image[own])==1 &&
-                        haskey(m.volumes,tags[own]) ? _brep_cut_shell_seed(cf,kept,source(own)) : 0
-                    rk=draft || seed!=0 ? nothing :
-                        get!(()->_brep_block_rank(laid,own),ranks,own)
-                    cf=_brep_shell_faces(cf,laid,own,draft,rk,seed)
+                    cf=_brep_shell_faces(cf,laid,own,draft,draft ? nothing : ranks[own])
                 end
                 stags=Int[]
                 for fi in cf

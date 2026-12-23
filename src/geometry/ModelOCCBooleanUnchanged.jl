@@ -281,7 +281,6 @@ function _occ_wire_orders!(kernel,made::Dict{UInt64,_ModelOCCShape},explorer,ope
             end
             explorer[f]=unique!(order)
         end
-        source===nothing && _occ_plain_wires!(shape,explorer,f,wires,parts,beside,kernel)
         first_met=get(explorer,f,edges)
         for (w,rim) in zip(sh.children,wires)
             haskey(kernel.shapes,w) && continue
@@ -294,50 +293,6 @@ function _occ_wire_orders!(kernel,made::Dict{UInt64,_ModelOCCShape},explorer,ope
             made[w]=_ModelOCCShape(-1,geometry,UInt64[e for (e,_) in geometry.uses])
         end
     end
-    return nothing
-end
-
-# In a face the builder made anew, a wire of the source's own edges that meets
-# no other edge is a plain loop to its splitter, which keeps the edges as it
-# collects them: level by level from the first one's vertex.
-function _occ_plain_wires!(shape,explorer,f,wires,parts,beside,kernel)
-    at(e)=get(()->shape(e).children,kernel.explorer,e)
-    meeting=Dict{UInt64,Int}()
-    for e in unique!(vcat(reduce(vcat,wires;init=UInt64[]),get(shape(f).geometry,:internal,UInt64[])))
-        shape(e).dimension==1 && foreach(v->meeting[v]=get(meeting,v,0)+1,unique(at(e)))
-    end
-    met=get(explorer,f,UInt64[]);out=UInt64[];changed=false
-    # an old face that has all edges of the wire
-    source(w)=for (o,_) in parts(w[1]), f0 in beside[o]
-        all(e->any(p->f0 in beside[p[1]],parts(e)),w) && return f0
-    end
-    for w in wires
-        f0=length(w)>1 && all(e->all(v->meeting[v]==2,at(e)),w) ? source(w) : nothing
-        if f0===nothing
-            append!(out,(e for e in met if e in w))
-            continue
-        end
-        stored=get(kernel.explorer,f0) do
-            UInt64[e for x in kernel.shapes[f0].children for (e,_) in kernel.shapes[x].geometry.uses]
-        end
-        own=unique(w)
-        listed=UInt64[e for o in stored
-                      for (_,e) in sort!([(p[2],e) for e in own for p in parts(e) if p[1]==o])]
-        level=UInt64[at(listed[1])[1]];seen=Set(level);taken=Set{UInt64}()
-        while !isempty(level)
-            following=UInt64[]
-            for v in level, e in listed
-                (e in taken || !(v in at(e))) && continue
-                push!(taken,e);push!(out,e)
-                for x in at(e)
-                    x in seen || (push!(seen,x);push!(following,x))
-                end
-            end
-            level=following
-        end
-        changed=true
-    end
-    changed && (explorer[f]=unique!(vcat(out,met)))
     return nothing
 end
 

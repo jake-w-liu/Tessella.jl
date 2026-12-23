@@ -158,8 +158,8 @@ end
 end
 
 @testset "operand member forms" begin
-    # `Line` is the upstream `tCurve` lexer alias — it resolves to a
-    # dim-1 operand, which the bounded kernel then rejects atomically
+    # `Line` is the upstream `tCurve` lexer alias; a curve joined with itself
+    # stays as it is
     ex=_execute_geo_source("""
         SetFactory("OpenCASCADE");
         Box(1) = {0,0,0, 1,1,1};
@@ -168,10 +168,8 @@ end
         BooleanUnion{ Line{13}; }{ Line{13}; }
         Point(30) = {2,0,0};
         """)
-    @test any(err->occursin("dimension 1 are not yet supported",err),
-              ex.errors)
-    @test "Could not apply boolean operator" in ex.errors
-    @test haskey(ex.model.points,30)
+    @test isempty(ex.errors)
+    @test haskey(ex.model.points,30) && ex.model.curves[13]==(13,14)
     # `GeoEntity{d}{tags}` clauses — dim-2 GeoEntity tool
     ex=_execute_geo_source(_BOX_WALL * """
         BooleanFragments{ Volume{1}; Delete; }{ GeoEntity{2}{7}; Delete; }
@@ -197,8 +195,17 @@ end
         Box(2) = {0.5,0,0, 1,1,1};
         BooleanUnion{ Volume{:}; Delete; }{ }
         """)
+    @test "Union failed - BOPAlgo_AlertTooFewArguments" in ex.errors
+    @test length(ex.model.volumes)==2
+    # objects and tools can be the same (Gmsh 4.15.2)
+    ex=_execute_geo_source("""
+        SetFactory("OpenCASCADE");
+        Box(1) = {0,0,0, 1,1,1};
+        Box(2) = {0.5,0,0, 1,1,1};
+        v() = BooleanFragments{ Volume{:}; Delete; }{ Volume{:}; Delete; };
+        """)
     @test isempty(ex.errors)
-    @test length(ex.model.volumes)==1
+    @test ex.lists["v"]==1:3 && length(ex.model.volumes)==3
     # an inline `Kind(tag) = ...` definition is a `Shape` member — its
     # side effect lands and the entity joins the operand list
     ex=_execute_geo_source("""
@@ -207,8 +214,7 @@ end
         BooleanUnion{ Volume{1}; Point(9) = {9,9,9}; }{ }
         """)
     @test haskey(ex.model.points,9)
-    @test any(err->occursin("dimension 0 are not yet supported",err),
-              ex.errors)
+    @test "Union failed - BOPAlgo_AlertTooFewArguments" in ex.errors
     @test "Could not apply boolean operator" in ex.errors
 end
 
@@ -278,14 +284,18 @@ end
         """)
     @test isempty(ex.errors)
     @test sort(collect(keys(ex.model.volumes)))==[1]
-    # a lone operand maps to itself (A ∪ ∅, A \ ∅, fragments of one arg)
-    ex=_execute_geo_source("""
-        SetFactory("OpenCASCADE");
-        Box(1) = {0,0,0, 1,1,1};
-        BooleanUnion{ Volume{1}; }{ }
-        """)
-    @test isempty(ex.errors)
-    @test sort(collect(keys(ex.model.volumes)))==[1]
+    # one operand is not enough: fragments warn, the others fail
+    for (name,errors) in (("Union","Union failed - BOPAlgo_AlertTooFewArguments"),
+                          ("Difference","Difference failed - BOPAlgo_AlertTooFewArguments"),
+                          ("Fragments",nothing))
+        ex=_execute_geo_source("""
+            SetFactory("OpenCASCADE");
+            Box(1) = {0,0,0, 1,1,1};
+            Boolean$name{ Volume{1}; }{ }
+            """)
+        @test errors===nothing ? isempty(ex.errors) : errors in ex.errors
+        @test collect(keys(ex.model.volumes))==[1]
+    end
 end
 
 @testset "built-in factory gating" begin
@@ -332,7 +342,7 @@ end
     Physical Volume("air",11)={regions[]};
     Physical Surface("wall",12)={wall[]};
     Physical Curve("line",13)={probe[]};
-    Physical Point("pin",14)={51};
+    Physical Point("pin",14)={15};
     """
     mktempdir() do dir
         geo=joinpath(dir,"through.geo")
@@ -427,8 +437,8 @@ end
         @test (1,55) in ex.model.embeds[(3,1)]
         @test (0,50) in ex.model.embeds[(2,5)]
         @test (0,51) in ex.model.embeds[(2,6)]
-        # One result per distinct dim-tag, in Gmsh's traversal order.
-        capture && @test ex.lists["v"]==[1,1,2,3,4,5,6,55,50,51]
+        # Gmsh lists what keeps its tag once per visit
+        capture && @test ex.lists["v"]==[1,1,2,3,4,5,6,55,55,50,51,50,51,50,51,50,51]
     end
 end
 
@@ -472,22 +482,15 @@ end
             v()=BooleanFragments{$obj;Delete;}{$tool;Delete;};
             """)
         @test isempty(ex.errors)
-        @test ex.lists["v"]==[1,2,3]
+        @test ex.lists["v"]==[1,2,3,3,3]
         @test length(ex.model.curves)==2 && all(e->3 in e,values(ex.model.curves))
         @test ex.model.points[3]==(0.5,0.0,0.0)
     end
 end
 
-# Mixed fragments outside the orthogonal arrangement run through the BREP
-# kernel like any other OCC Boolean; Gmsh 4.15.2 applies every one of these
-# without an error. 300 points beyond the arrangement's 256-interval lattice
-# limit, a Field defined before the fragment, a second box that is not an
-# object, a cylinder and a sphere all leave the probe embedded in its volume
-# (entity counts from Gmsh). Without Delete on an operand the BREP kernel
-# does not yet build mixed fragments: the statement reports it, where Gmsh
-# keeps the object as Volume 1 beside a new Volume 2 holding the probe
-# (10/13/8/2), or embeds the probe in Volume 1 for kept tools (10/13/6/1).
-@testset "mixed-dimensional fragments outside the arrangement use the BREP kernel" begin
+# Entity counts from Gmsh 4.15.2, for operands that stay (without Delete) as well:
+# the probe is then embedded in a new Volume 2, or in Volume 1 beside kept tools.
+@testset "a probe line in a box" begin
     box="""
         SetFactory("OpenCASCADE");
         Box(1)={0,0,0,1,1,1};
@@ -498,14 +501,14 @@ end
     for statement in ("v()=BooleanFragments{Volume{1};}{Curve{55};Point{50,51};Delete;};",
                       "BooleanFragments{Volume{1};}{Curve{55};Point{50,51};}")
         ex=_execute_geo_source(box*probe*statement*"\n")
-        @test any(e->occursin("Could not apply boolean operator",e),ex.errors)
-        @test_broken counts(ex.model)==[10,13,8,2]
-        @test_broken embedded(ex.model,2)
+        @test isempty(ex.errors)
+        @test counts(ex.model)==[10,13,8,2]
+        @test embedded(ex.model,2)
     end
     ex=_execute_geo_source(box*"Point(50)={0.2,0.2,0};Point(51)={0.8,0.7,1};Line(55)={50,51};\n"*
         "BooleanFragments{Volume{1};Delete;}{Curve{55};Point{50,51};}\n")
-    @test any(e->occursin("Could not apply boolean operator",e),ex.errors)
-    @test_broken embedded(ex.model,1)
+    @test isempty(ex.errors)
+    @test counts(ex.model)==[10,13,6,1] && embedded(ex.model,1)
     for (setup,statement) in (
             (probe*"Field[1]=MathEval;Field[1].F=\"0.3\";\n",
              "BooleanFragments{Volume{1};Delete;}{Curve{55};Point{50,51};Delete;}"),)

@@ -32,8 +32,8 @@ const SOLIDS = (("overlap", :fuse, (UNIT, CORNER), 1, (;), [1], [[1], []], [1.87
     ("apart", :fuse, (UNIT, FAR), 1, (;), [1, 2], [[1], [2]], [1, 1]),
     ("apart", :intersect, (UNIT, FAR), 1, (;), [], [[], []], Float64[]),
     ("one tool apart", :fragment, (UNIT, HALF, FAR), 2, (;), [4, 5, 6, 3], [[4, 5], [5, 6], [3]], [1, 0.5, 0.5, 0.5]),
-    ("no tools", :fuse, (UNIT, HALF), 2, (;), [1], [[1], []], [1.5]),
-    ("two pieces", :cut, (UNIT, SLAB), 1, (;), [1, 2], [[1, 2], []], [0.4, 0.4]),
+    # Gmsh lists what has the tool's tag now as its image
+    ("two pieces", :cut, (UNIT, SLAB), 1, (;), [1, 2], [[1, 2], [2]], [0.4, 0.4]),
     ("two pieces, one tag", :cut, (UNIT, SLAB), 1, (; tag=77), [77], [[77], []], [0.4]),   # the rest is dropped
     ("tag", :cut, (UNIT, CORNER), 1, (; tag=42), [42], [[42], []], [0.875]),
     ("operands kept", :cut, (UNIT, CORNER), 1, (; removeObject=false, removeTool=false), [3], [[3], [2]], [1, 1, 0.875]),
@@ -113,7 +113,9 @@ end
     occ.add_rectangle(-0.5, -0.5, 0.5, 3, 3; tag=20)
     @test occ.fuse([], [(3, 1)]) == ([], [])
     for (message, call) in (("Unknown OpenCASCADE entity of dimension 3 with tag 99", () -> occ.fuse([(3, 99)], [(3, 1)])),
-            ("volumes and surfaces only", () -> occ.fuse([(0, p)], [(3, 1)])),
+            ("Union failed - BOPAlgo_AlertBOPNotAllowed", () -> occ.fuse([(0, p)], [(3, 1)])),
+            ("Union failed - BOPAlgo_AlertTooFewArguments", () -> occ.fuse([(3, 1), (3, 2)], [])),
+            ("Difference failed - BOPAlgo_AlertTooFewArguments", () -> occ.cut([(3, 1)], [])),
             ("tag must be an integer", () -> occ.fuse([(3, 1)], [(3, 2)]; tag=1.5)),
             ("removeObject must be Bool", () -> occ.fuse([(3, 1)], [(3, 2)]; removeObject=1)),
             ("Difference failed - BOPAlgo_AlertBOPNotAllowed", () -> occ.cut([(3, 1)], [(2, 20)])),

@@ -381,14 +381,31 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
             contacts,touched,boxes,beside,reach)
 end
 
+# Tell each face that stands for one of another operand (`_brep_block_ranks`) that
+# operand and the place its own face would have.
+function _brep_stand_in!(faces,replaced,tol)
+    run=(-1,0)
+    for (i,owner,sg,P,before) in replaced
+        run=(before,run[1]==before ? run[2]+1 : 1)
+        rank=before+1-1/(run[2]+1)
+        fo=findfirst(ks->get(ks,:oi,0)==owner && _brep_faces_coincident(ks.sg,sg) &&
+                         _brep_spec_has_point(ks,P,tol),faces)
+        fo===nothing || (faces[fo]=merge(faces[fo],
+            (also=vcat(get(faces[fo],:also,Tuple{Int,Float64}[]),[(i,rank)]),)))
+    end
+    return nothing
+end
+
 # The kept face regions of a Boolean of `solids`, of which `sides` masks the
-# objects and the tools. Returns `(kept,sheet_out,touched,paired,merged)`. Each
+# objects and the tools. Returns `(;kept,sheet_out,touched,paired,merged,ranks)`. Each
 # face in `kept` carries `uses::Vector{Tuple{_BrepMask,Int}}`, the result cells next
 # to it (a mask of the solids there) with the face's sign in the shell of each;
 # `sheet_out` lists the faces that bound no solid. `touched` marks the operands
 # that are modified (OpenCASCADE keeps the tags of the others), `paired` the sheets
 # that coincide with a face, or a piece of one, of another operand, and `merged`
-# tells whether `join` joined any faces or edges of the solids.
+# tells whether `join` joined any faces or edges of the solids. `ranks` are the
+# places of the kept faces in the walks of `_brep_block_ranks`, which also pass the
+# faces that a cut or a common drops.
 function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller;
                        join::Bool=op===:union)
     tol=_BREP_TOL
@@ -407,6 +424,8 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
             get!(rank_of,curve,(j,place))
         end
     end
+    span_of=Dict{Int,NTuple{2,Float64}}(S.ctags[e]=>(ed.t0,ed.t1) for S in solids
+                                        for (e,ed) in enumerate(S.edges))
     # where vertices of two operands coincide
     corners=_PointIndex{Int}(_point_index_cell(maximum(S->maximum(p->maximum(abs,p),S.pts;init=1.0),
         solids;init=1.0)))
@@ -427,7 +446,11 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
     rebuilt=falses(N);paired=falses(N)
     # (operand, owner, carrier, point, faces kept before it) of walls another
     # operand's face stands for
-    replaced=Tuple{Int,Int,Any,NTuple{3,Float64},Int}[]
+    Replaced=Tuple{Int,Int,Any,NTuple{3,Float64},Int}
+    replaced=Replaced[]
+    # all faces before a cut or a common drops some, with their place in `kept`
+    complete=op===:difference || op===:intersection
+    whole=NamedTuple[];replaced_whole=Replaced[]
     for i in 1:N
         S=solids[i];es=esplits[i];extras=extra_arcs[i]
         for (fidx,f) in enumerate(S.faces)
@@ -441,7 +464,8 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
             inner_arcs=_brep_inner_arcs(secs_pf[i][fidx],extras[fidx],regions,arcs,cycles)
             # the order of the pieces, and in which their wires store the arcs
             regions,stored,flipped,_=_brep_face_orders(S,f,regions,arcs,cycles,tol;joined,
-                sections=secs_pf[i][fidx],inner=!isempty(inner_arcs),rank=curve->rank_of[curve],renewed)
+                sections=secs_pf[i][fidx],inner=!isempty(inner_arcs),rank=curve->rank_of[curve],renewed,
+                span=curve->get(span_of,curve,nothing))
             mixed && !(length(regions)==1 &&
                        _brep_region_is_face(S,arcs,cycles,regions[1])) &&
                 (touched[i]=true)
@@ -483,7 +507,24 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
                 end
                 keep_in=_brep_label_keep(op,labin,sides)
                 keep_out=_brep_label_keep(op,labout,sides)
+                wires=[ [ (key=arcs[k].key,fwd=fwd,pc=arcs[k].pc,
+                           t0=arcs[k].t0,t1=arcs[k].t1,crv=arcs[k].crv,
+                           vt0=arcs[k].vt0,vt1=arcs[k].vt1,neg=arcs[k].neg)
+                         for (k,fwd) in cycles[c] ] for c in region ]
+                # places of the arcs in the cycle, which may run against the face
+                spots=[Int[findfirst(==((k,fwd⊻flipped)),cycles[c]) for (k,fwd) in stored[c]]
+                       for c in region]
                 uses=Tuple{_BrepMask,Int}[]
+                if complete
+                    first_copy=!coincident ? i : whole_p<=N ? whole_p : minimum(vcat(i,same_p,opp_p))
+                    if first_copy==i
+                        cells=Tuple{_BrepMask,Int}[(m,s) for (m,s) in ((lin,f.orev),(lout,-f.orev)) if m!=0]
+                        push!(whole,(sg=f.sg,wires=wires,uses=cells,oi=i,ruv=uv,stored=spots,
+                                     against=flipped,place=0))
+                    else
+                        push!(replaced_whole,(i,first_copy,f.sg,P,length(whole)))
+                    end
+                end
                 if coincident
                     # the lowest-indexed coincident copy carries the wall,
                     # an uncut face before a piece of a cut one —
@@ -538,13 +579,6 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
                         touched[k]=rebuilt[k]=true
                     end
                 end
-                wires=[ [ (key=arcs[k].key,fwd=fwd,pc=arcs[k].pc,
-                           t0=arcs[k].t0,t1=arcs[k].t1,crv=arcs[k].crv,
-                           vt0=arcs[k].vt0,vt1=arcs[k].vt1,neg=arcs[k].neg)
-                         for (k,fwd) in cycles[c] ] for c in region ]
-                # places of the arcs in the cycle, which may run against the face
-                spots=[Int[findfirst(==((k,fwd⊻flipped)),cycles[c]) for (k,fwd) in stored[c]]
-                       for c in region]
                 spec=(sg=f.sg,stag=f.stag,wires=wires,uses=uses,
                       sgn=uses[1][2],oi=i,ruv=uv,rk=ri,stored=spots,against=flipped)
                 isempty(sec_edges) ||
@@ -567,6 +601,7 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
                     continue
                 end
                 push!(kept,spec)
+                complete && (whole[end]=merge(whole[end],(place=length(kept),)))
             end
         end
     end
@@ -574,15 +609,8 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
     # i's image is ordered: its rank lies between those of the faces kept
     # before and after it, and grows along a run of such walls (every face of an
     # exact duplicate is one)
-    run=(-1,0)
-    for (i,owner,sg,P,before) in replaced
-        run=(before,run[1]==before ? run[2]+1 : 1)
-        rank=before+1-1/(run[2]+1)
-        fo=findfirst(ks->get(ks,:oi,0)==owner && _brep_faces_coincident(ks.sg,sg) &&
-                         _brep_spec_has_point(ks,P,tol),kept)
-        fo===nothing || (kept[fo]=merge(kept[fo],
-            (also=vcat(get(kept[fo],:also,Tuple{Int,Float64}[]),[(i,rank)]),)))
-    end
+    _brep_stand_in!(kept,replaced,tol)
+    _brep_stand_in!(whole,replaced_whole,tol)
     # fuse glues same-domain pieces on one carrier into single faces;
     # fragments/difference keep their imprint splits. Common glues only
     # regions serving the same cell set — a cross-cell merge would erase the
@@ -630,7 +658,16 @@ function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller
         _brep_touch_merged_sheets!(touched,sheet_out,tol)
         sheet_out=_brep_unify_union(sheet_out,tol,caller)
     end
-    return kept,sheet_out,touched,paired,merged
+    ranks=if op===:union
+        Dict{Int,Int}[]
+    elseif complete && !merged
+        map(_brep_block_ranks(_occ_shared_rim_keys(whole,tol),N)) do rank
+            Dict{Int,Int}(whole[f].place=>r for (f,r) in rank if whole[f].place!=0)
+        end
+    else
+        _brep_block_ranks(kept,N)
+    end
+    return (;kept,sheet_out,touched,paired,merged,ranks)
 end
 
 # Is the region the whole face, with its original edges uncut?
@@ -657,7 +694,7 @@ function _brep_touch_merged_sheets!(touched,sheets,tol)
     end
 end
 
-# The kept faces of a Boolean of volumes, as `(kept,touched,merged)`.
+# The kept faces of a Boolean of volumes.
 _brep_collect_volumes(m::GeoModel,op::Symbol,tags::Vector{Int},sides,caller;listing=nothing,
                       join::Bool=op===:union)=
     _brep_with_span_layouts() do
@@ -669,8 +706,8 @@ _brep_collect_volumes(m::GeoModel,op::Symbol,tags::Vector{Int},sides,caller;list
         end
         if op===:union && join && length(tags)>=3 && isodd(length(tags))
             tube=Base.inferencebarrier(_brep_swept_tube)(solids)
-            tube===nothing || return tube,trues(length(tags)),true
+            tube===nothing || return (kept=tube,touched=trues(length(tags)),merged=true,
+                                      ranks=Dict{Int,Int}[])
         end
-        kept,_,touched,_,merged=_brep_collect(op,solids,trues(length(tags)),sides,caller;join)
-        return kept,touched,merged
+        return _brep_collect(op,solids,trues(length(tags)),sides,caller;join)
     end

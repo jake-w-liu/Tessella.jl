@@ -17,11 +17,6 @@ function _brep_listed_curves(S,f)
     return unique!(out)
 end
 
-# Whether an operand's edge, left whole, lists its end vertex first, as the
-# edges of a box do (BRepPrim).
-_brep_lists_end_first(S,curve::Int,plane::Bool)=
-    haskey(S,:end_first) ? curve in S.end_first : plane && !get(S,:sheet,false)
-
 # The pieces of a face in OpenCASCADE's order, and for every cycle of theirs its
 # directed arcs in the order the wire stores them.
 #
@@ -31,7 +26,8 @@ _brep_lists_end_first(S,curve::Int,plane::Bool)=
 # order, each one's pieces along it, then the edges of other operands that lie
 # in the face (`rank` orders them) and the sections, each in both directions.
 # The wire splitter collects them into blocks, level by level from the first
-# vertex (BOPAlgo_WireSplitter::MakeConnexityBlocks). A block that is one plain
+# vertex (BOPAlgo_WireSplitter::MakeConnexityBlocks; the edges of a box list
+# their end first). A block that is one plain
 # loop is stored as collected. In any other a path walk starts at each vertex in
 # the block's vertex order, along each of its unused outgoing edges in turn. A
 # loop closes on the cycle that edge starts, and is stored backwards from the
@@ -40,12 +36,14 @@ _brep_lists_end_first(S,curve::Int,plane::Bool)=
 # `sections` are the sections on the face, `joined` curves that connect two of
 # its loops, and `inner` tells whether other curves lie in it that bound nothing.
 # `renewed(p)` tells whether two operands have a vertex at `p`: it is a new one,
-# and so are the edges that end there. A new edge lists its start first.
+# and so are the edges that end there. A new edge lists its start first, one that
+# is whole (`span` gives the range of other operands' curves) as it did.
 #
 # Returns the pieces, `cycle => directed arcs` in the face's own orientation,
 # whether the cycles run against it, and whether the face builder made them.
 function _brep_face_orders(S,f,regions,arcs,cycles,tol;sections=(),joined=(),
-                           inner::Bool=false,rank=curve->(0,0),renewed=p->false)
+                           inner::Bool=false,rank=curve->(0,0),renewed=p->false,
+                           span=curve->nothing)
     bounding=length(arcs)
     arcs=isempty(joined) ? arcs : vcat(arcs,collect(joined))
     na=length(arcs)
@@ -127,9 +125,13 @@ function _brep_face_orders(S,f,regions,arcs,cycles,tol;sections=(),joined=(),
     end
     function lists_end_first(k)
         ar=arcs[k]
-        named(ar) && _brep_lists_end_first(S,ar.key[2],f.sg.occ===:plane) || return false
-        ed=S.edges[edge_of[ar.key[2]]]
-        lo,hi=minmax(ed.t0,ed.t1);a,b=minmax(ar.key[3],ar.key[4])
+        ar.key isa Tuple && ar.key[1]===:e || return false
+        curve=ar.key[2]
+        range=named(ar) ? (ed=S.edges[edge_of[curve]];(ed.t0,ed.t1)) : span(curve)
+        range===nothing && return false
+        (haskey(S,:end_first) ? curve in S.end_first :
+            named(ar) && f.sg.occ===:plane && !get(S,:sheet,false)) || return false
+        lo,hi=minmax(range...);a,b=minmax(ar.key[3],ar.key[4])
         reach=1e-9*max(1.0,abs(lo),abs(hi))
         return abs(a-lo)<=reach && abs(b-hi)<=reach &&
             !any(v->renewed(points[v]),ends[k])
@@ -209,56 +211,53 @@ function _brep_stored_arcs(spec)
         spec.stored[k] : Iterators.flatten((1:min(1,length(w)),length(w):-1:2))))
 end
 
-# The order in which OpenCASCADE meets the faces that build operand `i`'s
-# split solids: its own faces (each one's pieces in turn), then the faces of
-# other operands inside it, walked breadth-first from the first one over
-# shared edges, each face's edges in stored order (its chain's first edge,
-# then the rest backwards). A split solid's shell starts at its first face
-# in this order: the common piece of two overlapping boxes starts at the
-# first box's z=1 piece, reached from its x=0 face through the z=1 face.
-# Returns face index => rank.
-function _brep_block_rank(kept,i::Int)
-    # own faces in order, a coincident wall owned by a lower operand where
-    # this operand's own face was (`also`)
-    own=Tuple{Float64,Int}[]
-    for (fi,spec) in enumerate(kept)
-        if get(spec,:oi,0)==i
-            push!(own,(Float64(fi),fi))
-        else
-            for (j,p) in get(spec,:also,())
-                j==i && (push!(own,(Float64(p),fi));break)
-            end
+# For each of `n` operands the order in which OpenCASCADE meets the faces that
+# build its split solids, as face => place: its own faces (each one's pieces in
+# turn), then the faces of other operands inside it, walked breadth-first from the
+# first one over shared edges, each face's edges in stored order. A split solid's
+# shell starts at its first face in this order: the common piece of two
+# overlapping boxes starts at the first box's z=1 piece, reached from its x=0 face
+# through the z=1 face. `also` holds the place of an operand's face for which
+# another operand's stands.
+function _brep_block_ranks(faces,n::Int)
+    own=[Tuple{Float64,Int}[] for _ in 1:n];inside=[Int[] for _ in 1:n]
+    members=Dict{_BrepMask,Vector{Int}}()
+    for (f,spec) in enumerate(faces)
+        placed=Int[]
+        get(spec,:oi,0)>0 && (push!(own[spec.oi],(Float64(f),f));push!(placed,spec.oi))
+        for (i,place) in get(spec,:also,())
+            i in placed || (push!(own[i],(Float64(place),f));push!(placed,i))
+        end
+        for (mask,_) in spec.uses, i in get!(()->findall(i->mask&_brep_bit(i)!=0,1:n),members,mask)
+            i in placed || (push!(inside[i],f);push!(placed,i))
         end
     end
-    sort!(own)
-    L=Int[]
-    for (_,fi) in own
-        fi in L || push!(L,fi)
+    beside=Dict{Any,Vector{Int}}()
+    for (f,spec) in enumerate(faces), w in spec.wires, ar in w
+        at=get!(Vector{Int},beside,ar.key)
+        f in at || push!(at,f)
     end
-    bit=_brep_bit(i)
-    for (fi,spec) in enumerate(kept)
-        fi in L && continue
-        any(u->(u[1]&bit)!=0,spec.uses) && push!(L,fi)
-    end
-    adj=Dict{Any,Vector{Int}}()
-    for fi in L, w in kept[fi].wires, ar in w
-        v=get!(Vector{Int},adj,ar.key)
-        fi in v || push!(v,fi)
-    end
-    rank=Dict{Int,Int}()
-    queue=Int[]
-    for s in L
-        haskey(rank,s) && continue
-        rank[s]=length(rank)+1;push!(queue,s)
-        while !isempty(queue)
-            fi=popfirst!(queue)
-            for ar in _brep_stored_arcs(kept[fi]), fj in adj[ar.key]
-                haskey(rank,fj) && continue
-                rank[fj]=length(rank)+1;push!(queue,fj)
+    return map(1:n) do i
+        faces_of=vcat(last.(sort!(own[i])),inside[i])
+        turn=Dict{Int,Int}(f=>k for (k,f) in enumerate(faces_of))
+        rank=Dict{Int,Int}();queue=Int[];next=Int[]
+        for start in faces_of
+            haskey(rank,start) && continue
+            rank[start]=length(rank)+1;push!(queue,start)
+            while !isempty(queue)
+                for ar in _brep_stored_arcs(faces[popfirst!(queue)])
+                    empty!(next)
+                    for f in beside[ar.key]
+                        haskey(turn,f) && !haskey(rank,f) && push!(next,f)
+                    end
+                    for f in sort!(next;by=f->turn[f])
+                        rank[f]=length(rank)+1;push!(queue,f)
+                    end
+                end
             end
         end
+        rank
     end
-    return rank
 end
 
 # The face order of a shell OpenCASCADE builds anew. Its shell splitter
@@ -267,10 +266,8 @@ end
 # chain's first edge, then the rest backwards). Measured against Gmsh 4.15.2
 # (`getBoundary(combined=false)` of fragmented slabs, cut, fused and
 # fragmented boxes). Faces the walk does not reach keep their order after it.
-# `edges(fi)` are the names of the edges of face `fi` in stored order.
-_brep_shell_bfs(cf::Vector{Int},kept::AbstractVector)=
-    _brep_shell_bfs(cf,fi->(ar.key for ar in _brep_stored_arcs(kept[fi])))
-function _brep_shell_bfs(cf::Vector{Int},edges::Function)
+function _brep_shell_bfs(cf::Vector{Int},kept)
+    edges(fi)=(ar.key for ar in _brep_stored_arcs(kept[fi]))
     n=length(cf)
     n<=2 && return cf
     at=Dict{Any,Vector{Int}}()
@@ -296,33 +293,14 @@ function _brep_shell_bfs(cf::Vector{Int},edges::Function)
     return cf[order]
 end
 
-# The shell splitter visits the original faces before the cut discards
-# material. If the first face disappears, start on its first surviving
-# neighbour in that walk. Scanning only the output faces can pick the
-# opposite end of a solid before any of the newly shortened side faces.
-function _brep_cut_shell_seed(cf,kept,rep)
-    faces=rep.faces
-    isempty(faces) && return 0
-    any(fi->kept[fi].stag==first(faces).stag,cf) && return 0
-    first_use=Dict{Int,Int}()
-    for (k,fi) in enumerate(cf)
-        get!(first_use,kept[fi].stag,k)
-    end
-    for i in _brep_shell_bfs(collect(eachindex(faces)),i->_brep_listed_curves(rep,faces[i]))
-        seed=get(first_use,faces[i].stag,0)
-        seed!=0 && return seed
-    end
-    return 0
-end
-
 # The faces of one result shell in OpenCASCADE's order. A solid the
 # operation splits (or that holds another operand's faces) is rebuilt by
 # its shell splitter: breadth-first from its first face in its owner's
-# block order (`_brep_block_rank`). A solid whose faces were only split or
+# block order (`_brep_block_ranks`). A solid whose faces were only split or
 # replaced keeps its source face order, each face's pieces in turn and a
 # coincident wall owned by a lower operand where its own face was (Gmsh
 # 4.15.2's compsolid.geo: two boxes touching on part of a face).
-function _brep_shell_faces(cf::Vector{Int},kept,own::Int,draft::Bool,rank,seed::Int=0)
+function _brep_shell_faces(cf::Vector{Int},kept,own::Int,draft::Bool,rank)
     if draft
         key(fi)=begin
             s=kept[fi]
@@ -334,7 +312,7 @@ function _brep_shell_faces(cf::Vector{Int},kept,own::Int,draft::Bool,rank,seed::
         end
         return sort(cf;by=key)
     end
-    k=seed==0 ? argmin([get(rank,fi,typemax(Int)) for fi in cf]) : seed
+    k=argmin([get(rank,fi,typemax(Int)) for fi in cf])
     k==1 || (cf=vcat(cf[k:k],cf[1:k-1],cf[k+1:end]))
     return _brep_shell_bfs(cf,kept)
 end

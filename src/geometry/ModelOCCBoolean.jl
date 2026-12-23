@@ -2348,7 +2348,7 @@ end
 #                free faces first then shell-absorbed pieces
 function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         isvol::Vector{Bool},reps,kept,sheet_out,cells,uflat,touched,
-        nops::Int,sides,caller;stored_out=Dict{Int,Vector{Int}}())
+        nops::Int,sides,caller;stored_out=Dict{Int,Vector{Int}}(),ranks=Dict{Int,Int}[])
     tol=_BREP_TOL
     scale=1.0
     for p in values(m.points)
@@ -2458,14 +2458,13 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         end
     end
     # pieces of one operand in the order its shell splitter meets them
-    # (`_brep_block_rank`, as on the volume route): slicer.geo's slabs that
+    # (`_brep_block_ranks`, as on the volume route): slicer.geo's slabs that
     # fall into two disjoint solids list both before the next slab, where
     # the lowest face index put the second one after every other slab
-    rks=Dict{Int,Dict{Int,Int}}()
     prank=Vector{Int}(undef,length(pieces))
     for (pi,p) in enumerate(pieces)
         o=trailing_zeros(p.srcs)+1
-        rk=get!(()->_brep_block_rank(kept,o),rks,o)
+        rk=op===:union ? Dict{Int,Int}() : ranks[o]
         best=typemax(Int)
         for cf in p.comps, fi in cf
             best=min(best,get(rk,fi,typemax(Int)))
@@ -2949,7 +2948,6 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
         end
         # shells per piece component — the shell entry sign is the use's
         # sign recorded for this piece's cell
-        ranks=Dict{Int,Dict{Int,Int}}()
         for (pi,p) in enumerate(pieces)
             if p.pseudo!=0
                 pieces_out[pi]=(vtag=0,srcs=p.srcs,pseudo=p.pseudo,cell=p.cell)
@@ -2980,9 +2978,7 @@ function _occ_mixed_materialize!(m::GeoModel,op::Symbol,tags::Vector{Int},
                                 (draft=false;break)
                         end
                     end
-                    rk=draft ? nothing :
-                        get!(()->_brep_block_rank(laid,own),ranks,own)
-                    cf=_brep_shell_faces(cf,laid,own,draft,rk)
+                    cf=_brep_shell_faces(cf,laid,own,draft,draft ? nothing : ranks[own])
                 end
                 stags=Int[]
                 for fi in cf
@@ -3104,12 +3100,12 @@ function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,in_dt,objects,tools,fin
         push!(reps,merge(isvol[i] ? _brep_extract(sm,tags[i],caller) :
                                     _occ_sheet_rep(sm,tags[i],caller),listing))
     end
-    kept,sheet_out,touched,paired=_brep_collect(op,reps,isvol,sides,caller;join)
+    (;kept,sheet_out,touched,paired,ranks)=_brep_collect(op,reps,isvol,sides,caller;join)
     cells,uflat=_occ_mixed_cells(kept,caller)
     stored=Dict{Int,Vector{Int}}()
     pieces,vol_image,faces,face_image,fresh_faces=_occ_mixed_materialize!(
         sm,op,tags,isvol,reps,kept,sheet_out,cells,uflat,touched,N,sides,
-        caller;stored_out=stored)
+        caller;stored_out=stored,ranks)
     pub=_ModelOCCBooleanPub(caller,kernel,sm,matmap;stored)
     solid(p)=p.pseudo!=0 ? kernel.bindings[(3,tags[p.pseudo])] :
         _model_occ_boolean_solid!(pub,p.vtag,caller)

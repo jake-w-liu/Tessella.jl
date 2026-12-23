@@ -268,17 +268,17 @@ end
     @test sort!(collect(keys(parsed.model.volumes)))==[1,2,3]
     @test parsed.model.physical[(3,51)]==[1,2,3]
 
-    # tagged form with a multi-operand list — single fused piece
+    # tagged form — single fused piece
     parsed=_exec_geo("""
     SetFactory("OpenCASCADE");
     Box(1) = {0,0,0, 1,1,1};
     Box(2) = {0.5,0,0, 1,1,1};
-    BooleanUnion(7) = { Volume{1,2}; Delete; }{ };
+    BooleanUnion(7) = { Volume{1}; Delete; }{ Volume{2}; Delete; };
     """)
     @test sort!(collect(keys(parsed.model.volumes)))==[7]
     @test _xbounds(parsed.model,7)==(0.0,1.5)
 
-    # an empty tool group is legal for fragments/union (union of the objects)
+    # an empty tool group is legal for fragments
     parsed=_exec_geo("""
     SetFactory("OpenCASCADE");
     Box(1) = {0,0,0, 1,1,1};

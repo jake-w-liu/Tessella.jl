@@ -682,6 +682,20 @@ function _ld_internal_wires(sm::GeoModel,edges)
     return wires
 end
 
+# The pieces of a curve in the order OpenCASCADE lists them: it cuts the curve at
+# vertices and other curves first and at faces later (`late`, for each cut), and
+# a piece that is cut again leaves its place and has its parts at the end
+# (BOPDS_DS::UpdatePaveBlocks).
+function _ld_recut_last(pieces::Vector{Int},late::Vector{Bool})
+    length(pieces)==length(late)+1 && any(late) || return pieces
+    blocks=[Int[pieces[1]]]
+    for (piece,again) in zip(@view(pieces[2:end]),late)
+        again ? push!(blocks[end],piece) : push!(blocks,Int[piece])
+    end
+    whole(block)=length(block)==1
+    return reduce(vcat,[filter(whole,blocks);filter(!whole,blocks)])
+end
+
 # The edges of a wire as ShapeAnalysis_WireOrder strings them together, which
 # Gmsh applies to every wire of a face, internal ones too: the chain grows at
 # either end by the edge that comes nearest, and closes when its ends are nearer.
@@ -1081,6 +1095,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
     lcross=Dict{Int,Vector{Int}}()        # operand curve -> crossing vertices
     made=Dict{Int,Set{Int}}()             # new vertex -> the operands that made it
     operand=Dict(e=>i for (i,e) in enumerate(in_dt))
+    pierced=Set{Int}()                    # vertices that only a face makes
     makes!(x,keys...)=for key in keys
         haskey(operand,key) && push!(get!(Set{Int},made,x),operand[key])
     end
@@ -1115,7 +1130,9 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
         for f in hostF
             _ld_box_overlap(cb,fbox[f]) || continue
             for q in _ld_face_piercings(sm,c.tag,f,lc,tol,caller)
-                x=_ld_vertex!(sm,q,tol)
+                known=keys(sm.points)
+                before=length(known);x=_ld_vertex!(sm,q,tol)
+                length(known)>before && push!(pierced,x)
                 x in hostP && continue
                 lst=get!(Vector{Int},fpts,f)
                 x in lst || push!(lst,x)
@@ -1162,7 +1179,9 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
             any(y->y[2]==x,cuts) || push!(cuts,(t,x))
         end
         if !isempty(cuts)
-            c.pieces=_ld_split_curve!(sm,c.tag,cuts,true)
+            sort!(cuts)
+            c.pieces=_ld_recut_last(_ld_split_curve!(sm,c.tag,cuts,true),
+                [x in pierced for (_,x) in cuts])
             c.status=:split
         end
     end

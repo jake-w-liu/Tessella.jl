@@ -2656,10 +2656,10 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
     # meets their edges (`_brep_listed_curves`), and `stored_out` receives how
     # the wires of the result store theirs
     arranged=_native_in_boolean_frame(m,tags) do
-        kept,touched,merged=_brep_collect_volumes(m,op,tags,sides,caller;listing,join)
+        (;kept,touched,merged,ranks)=_brep_collect_volumes(m,op,tags,sides,caller;listing,join)
         merged_out===nothing || (merged_out[]=merged)
         isempty(kept) ? nothing : _brep_materialize_multi!(
-            m,op,tags,kept,touched,N,nobj,caller;listing,stored_out)
+            m,op,tags,kept,touched,N,nobj,caller;listing,stored_out,ranks)
     end
     if arranged===nothing
         # empty result — OCC binds nothing; operands still get removed per
