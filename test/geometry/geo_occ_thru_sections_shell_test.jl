@@ -82,10 +82,9 @@ end
     finally
         A.finalize()
     end
-    # examples/boolean/surface_filling.geo: three spline sides. Gmsh 4.15.2
-    # builds surfaces 1, 2 and 4. The statement no longer stops the file; the
-    # OpenCASCADE filling here covers planar and four-sided loops, so the
-    # three-sided non-planar BSpline filling still reports an error.
+    # examples/boolean/surface_filling.geo: three spline sides. Surface 2 is
+    # Gmsh's patch. Surface 1 is a patch, too, where Gmsh optimizes a plate
+    # (area 0.048931), and one that has to pass through Points is refused.
     example=joinpath(dir,"surface_filling.geo")
     write(example,"""
         SetFactory("OpenCASCADE");
@@ -100,8 +99,17 @@ end
         Surface(4) = {1} Using Point {7,8};
         """)
     ex=execute_geo(example)
-    @test haskey(ex.model.surfaces,1) && haskey(ex.model.surfaces,4)
-    @test !any(e->occursin("control points",e),ex.errors)
-    @test_broken haskey(ex.model.surfaces,2)
+    @test sort!(collect(keys(ex.model.surfaces)))==[1,2]
+    @test count(e->occursin("Using Point",e),ex.errors)==length(ex.errors)==1
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        write(example,replace(read(example,String),r"Surface\(4\).*"=>""))
+        A.open(example)
+        @test A.model.occ.get_mass(2,2)≈0.04792983843930629 rtol=1e-5
+        @test A.model.occ.get_mass(2,1)≈0.048931 rtol=0.03
+    finally
+        A.finalize()
+    end
 end
 end

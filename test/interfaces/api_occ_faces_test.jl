@@ -201,6 +201,61 @@ end
     @test collect(occ.get_bounding_box(2, wall))[[1, 3, 4, 6]] ≈ [-1, 0, 1, 1] atol = 1e-6
 end
 
+# The three styles of OpenCASCADE's patches. Values, areas and node counts are Gmsh 4.15.2's.
+@testset "B-spline and Bezier fillings" begin
+    corners = ((0, 0, 0), (1, 0, 0.3), (1.2, 1, 0), (0, 1, 0.5))
+    inner = (((0.3, -0.2, 0.4), (0.7, 0.1, -0.3)), ((1.3, 0.4, 0.5),), ((0.6, 1.3, 0.2),), ((-0.2, 0.5, 0.6),))
+    value2(s, u, v) = A.model.get_value(2, s, [u, v])
+    for (style, middle, area) in (("", (0.55, 0.5265625, 0.271875), 1.543942), ("Curved", (0.55, 0.5265625, 0.271875), 1.543942),
+            ("Stretch", (0.55, 0.53125, 0.325), 1.569934), ("Coons", (0.55, 0.53125, 0.325), 1.587948)), first in 1:2
+        fresh()
+        p = points(corners)
+        # A first curve against the wire turns the face over and keeps its own direction.
+        sides = [[p[i]; points(inner[i]); p[mod1(i+1, 4)]] for i in 1:4]
+        first == 2 && reverse!(sides[1])
+        s = occ.add_bezier_filling(occ.add_curve_loop([occ.add_bezier(c) for c in sides]); type=style)
+        occ.synchronize()
+        @test A.model.get_type(2, s) == "Bezier surface"
+        @test value2(s, 0.5, 0.5) ≈ collect(middle) atol = 1e-14
+        @test mass(2, s) ≈ area rtol = 3e-6
+        @test (A.model.get_normal(s, [0.5, 0.5])[3] > 0) == (first == 1)
+    end
+    # Opposite sides of other degrees and knots, and a side that is an arc.
+    fresh()
+    p = points(corners)
+    m = points(((0.2, -0.2, 0.4), (0.5, 0.1, -0.1), (0.8, 0.1, -0.3), (1.3, 0.4, 0.5), (0.6, 1.3, 0.2)))
+    w = occ.add_wire([occ.add_spline([p[1]; m[1:3]; p[2]]), occ.add_bspline([p[2], m[4], p[3]]),
+        occ.add_spline([p[3], m[5], p[4]]), occ.add_line(p[4], p[1])])
+    s = occ.add_bspline_filling(w)
+    occ.synchronize()
+    @test A.model.get_type(2, s) == "BSpline surface"
+    @test A.model.get_parametrization_bounds(2, s)[2] ≈ [2.14650935, sqrt(1.25)] atol = 1e-6
+    @test mass(2, s) ≈ 1.9551745 rtol = 2e-5
+    # Three curves close in a point, where a curve without length joins them.
+    for (style, area) in (("", 0.918692689), ("Stretch", 0.920155705))
+        fresh()
+        p = points(((0, 0, 0), (1, 0, 0.3), (0.2, 1, 0.1)))
+        m = points(((0.3, -0.3, 0.4), (0.9, 0.6, 0.5), (-0.1, 0.5, -0.3)))
+        s = occ.add_bezier_filling(occ.add_wire([occ.add_bezier([p[i], m[i], p[mod1(i+1, 3)]]) for i in 1:3]); type=style)
+        occ.synchronize()
+        @test A.model.get_boundary([(2, s)], false) == [(1, 4), (1, 1), (1, 2), (1, 3)]
+        @test mass(2, s) ≈ area rtol = 1e-7
+        A.option("Mesh.MeshSizeMax", 0.3)
+        A.mesh.generate(2)
+        @test length(A.mesh.get_nodes(2, s)[1]) == (style == "" ? 32 : 30)
+    end
+    fresh()
+    p = points(corners)
+    lines = occ.add_wire([occ.add_line(p[i], p[mod1(i+1, 4)]) for i in 1:4])
+    two = occ.add_wire([occ.add_line(p[1], p[2])])
+    @test_throws "must be Bezier curves" occ.add_bezier_filling(lines)
+    @test_throws "at least four control points" occ.add_bspline_filling(lines; type="Coons")
+    @test_throws "between 2 and 4" occ.add_bspline_filling(two)
+    @test_throws "unknown OCC Wire" occ.add_bezier_filling(99)
+    @test occ.add_bspline_filling(lines; tag=7) == 7
+    @test_throws "already exists" occ.add_bspline_filling(lines; tag=7)
+end
+
 @testset "faces trimmed from a plane or a cylinder" begin
     fresh()
     w = wire((2, 0, 0), (2, 3, 0), (0, 3, 0), (0, 0, 0))

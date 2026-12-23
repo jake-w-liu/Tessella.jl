@@ -6690,9 +6690,9 @@ function _geo_exec_occ_shape_def!(m::GeoModel,s::AbstractString,
                 _geo_yyerror!(context,"Could not add $word")
                 return
             end
-            Base.inferencebarrier(Model._model_occ_surface_filling)(m,
-                _geo_occ_requested_tag(tag,zero_literal),wire;
-                caller="OCC.add$(family)Filling")
+            Base.inferencebarrier(Model._model_occ_patch_filling)(m,
+                _geo_occ_requested_tag(tag,zero_literal),wire,
+                family=="Bezier" ? :bezier : :bspline)
         catch err
             err isa InterruptException && rethrow()
             err isa ArgumentError || rethrow()

@@ -544,12 +544,10 @@ module gmsh
                 API.model.occ.add_surface_filling(wire;tag)
             end
             const add_surface_filling = addSurfaceFilling
-            """Fill a boundary using Tessella's planar or Coons construction."""
-            function addBSplineFilling(wire,id=-1,type="";tag=id)
-                type in ("","Coons") || throw(ArgumentError("addBSplineFilling: expected a Coons filling"))
-                API.model.occ.add_bspline_filling(wire;tag)
-            end
+            addBSplineFilling(args...; kwargs...) = _forward(API.model.occ.add_bspline_filling, 1, (:tag,:type,), args, kwargs)
             const add_bspline_filling = addBSplineFilling
+            addBezierFilling(args...; kwargs...) = _forward(API.model.occ.add_bezier_filling, 1, (:tag,:type,), args, kwargs)
+            const add_bezier_filling = addBezierFilling
             const _surface_keys=(degreeU=:degree_u,degreeV=:degree_v,knotsU=:knots_u,
                 knotsV=:knots_v,multiplicitiesU=:multiplicities_u,multiplicitiesV=:multiplicities_v,
                 wireTags=:wire_tags,wire3D=:wire_3d)
