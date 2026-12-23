@@ -40,7 +40,16 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - Extruded and revolved OpenCASCADE faces report the parameters, boxes and
   types of OpenCASCADE. Skew lines and tilted circles can be revolved.
 - Boolean operations return tags and image maps in Gmsh's order.
-- Ruled faces can be recombined to quadrangles only.
+- Ruled faces can be recombined to quadrangles only, and so can the
+  triangles at the poles of spheres and cones.
+- The faces of a classified STL file have curvature, which sizes their mesh
+  under `Mesh.MeshSizeFromCurvature`. MSH 4.1 files keep their geometry
+  (`$Parametrizations`), so a reopened file can be meshed again.
+- `Mesh.MeshSizeFromCurvature` acts by direction along curves with
+  algorithm 7. A Point also takes the curvature of the faces beside its
+  straight edges.
+- Every option of Gmsh 4.15.2 can be set and read by its name. An unknown
+  name is an error.
 - Edges and faces keep their mesh when only attributes such as sizes or
   groups change.
 - Hexahedra, prisms, pyramids and trihedra can be partitioned.
@@ -65,7 +74,10 @@ outputs. Neither selector promises an external mesher's exact connectivity.
 - `Mesh.Algorithm` 9 (packing of parallelograms) is refused.
 - Volume algorithms 4 and 7 are not Netgen and MMG3D. Compare sizes and
   quality with Gmsh's meshes, not counts.
-- Options without an effect are listed with a warning when they are set.
+- An option that has an effect in Gmsh and none here prints a warning with
+  the reason when it is first changed.
+- Pointed cones cannot be meshed with `Mesh.MeshSizeFromCurvature`, as in
+  Gmsh: the curvature at the apex has no bound.
 
 ## Existing meshes and scripts
 
