@@ -78,6 +78,8 @@ function _brep_curve_eval(curve::NamedTuple,t::Float64)
         # exact evaluator of the stored/copied OCC curve — homogeneous
         # de Boor through `_model_occ_curve_d2`
         return _model_occ_curve_d2(curve.curve,t)[1]
+    elseif curve.kind===:degenerate
+        return curve.xyz
     end
     throw(ArgumentError(
         "_brep_curve_eval: $(curve.kind) edge has no 3-D curve evaluator"))
@@ -1707,6 +1709,71 @@ function _brep_level_refine(sg,fld,grd,u,v,ftol,ulo,uhi,vlo,vhi)
     return (u,v,abs(fld(p))<=ftol)
 end
 
+# The signs of f at the grid nodes show neither a ring inside one cell nor two
+# branches that cross one grid edge. Both have an extremum of f between nodes
+# of one sign with the other sign at it. Add a grid line through every such
+# point until none is left. An extremum on an edge shows by a change of sign
+# of the derivative, one in a cell by corner gradients that no half plane
+# holds (exact for a quadratic f), and as f is a distance, only where it is
+# at most the way to the next node.
+function _brep_msq_resolve(sg,fld2,grd,us,vs,F,ztol)
+    function jet(u,v)
+        p,du,dv=_occ_surface_d1(sg,u,v);n=grd(p)
+        return _b3dot(du,n),_b3dot(dv,n)
+    end
+    while true
+        nu,nv=length(us),length(vs)
+        P=[_brep_surface_eval(sg,u,v) for u in us, v in vs]
+        G=Dict{NTuple{2,Int},NTuple{2,Float64}}()
+        at(i,j)=get!(()->jet(us[i],vs[j]),G,(i,j))
+        near(a,b)=abs(F[a...])>ztol && abs(F[b...])>ztol &&
+            signbit(F[a...])==signbit(F[b...]) &&
+            abs(F[a...])+abs(F[b...])<=2*_b3dist(P[a...],P[b...])
+        addu,addv=Float64[],Float64[]
+        for j in 1:nv, i in 1:nu, k in 1:2
+            a,b=(i,j),k==1 ? (i+1,j) : (i,j+1)
+            b[1]<=nu && b[2]<=nv && near(a,b) || continue
+            s=F[a...]<0 ? -1.0 : 1.0
+            s*at(a...)[k]<0<s*at(b...)[k] || continue
+            q(t)=k==1 ? (t,vs[j]) : (us[i],t)
+            lo,hi=k==1 ? (us[i],us[i+1]) : (vs[j],vs[j+1])
+            for _ in 1:60
+                m=(lo+hi)/2
+                lo<m<hi || break
+                s*fld2(q(m)...)<-ztol && (push!(k==1 ? addu : addv,m);break)
+                s*jet(q(m)...)[k]<0 ? (lo=m) : (hi=m)
+            end
+        end
+        for j in 1:nv-1, i in 1:nu-1
+            corners=((i,j),(i+1,j),(i+1,j+1),(i,j+1))
+            near(corners[1],corners[3]) && near(corners[2],corners[4]) &&
+                signbit(F[i,j])==signbit(F[i+1,j]) || continue
+            hu,hv=us[i+1]-us[i],vs[j+1]-vs[j]
+            turns=sort!([atan(g[2]*hv,g[1]*hu) for g in
+                (at(c...) for c in corners) if g!=(0.0,0.0)])
+            length(turns)>2 && turns[1]+2π-turns[end]<π &&
+                all(<(π),diff(turns)) || continue
+            s=F[i,j]<0 ? -1.0 : 1.0
+            u,v=us[i]+hu/2,vs[j]+hv/2
+            for _ in 1:20
+                s*fld2(u,v)<-ztol && (push!(addu,u);push!(addv,v);break)
+                g=jet(u,v)
+                du,dv=(u<us[i]+hu/2 ? hu : -hu)/1024,(v<vs[j]+hv/2 ? hv : -hv)/1024
+                a=(jet(u+du,v).-g)./du;c=(jet(u,v+dv).-g)./dv
+                det=a[1]*c[2]-a[2]*c[1]
+                s*a[1]>0 && det>0 || break
+                u1=clamp(u-(c[2]*g[1]-c[1]*g[2])/det,us[i],us[i+1])
+                v1=clamp(v-(a[1]*g[2]-a[2]*g[1])/det,vs[j],vs[j+1])
+                abs(u1-u)<=1e-9hu && abs(v1-v)<=1e-9hv && break
+                u,v=u1,v1
+            end
+        end
+        isempty(addu) && isempty(addv) && return us,vs,F
+        us,vs=sort!(unique!(vcat(us,addu))),sort!(unique!(vcat(vs,addv)))
+        F=[fld2(u,v) for u in us, v in vs]
+    end
+end
+
 # Marching-squares trace of f=0 on a surface domain. `us`/`vs` are the
 # grid node coordinates (knot-densified); F[i,j]=f(us[i],vs[j]). `fld2`
 # is the partner level field on the domain and `refine(u,v)` the Newton
@@ -1944,7 +2011,9 @@ end
 # Gauss–Newton projection of a 3-D point onto a tensor patch, seeded by the
 # nearest traced sample — used only while the section is built (the stored
 # lvl2d closure for the plane-side pcurve consults it per evaluation).
-function _brep_nurbs_project_seed(sg,P,seeds_uv,seeds_pt,ulo,uhi,vlo,vhi)
+function _brep_nurbs_project_seed(sg,P,seeds_uv,seeds_pt,ulo,uhi,vlo,vhi,uper,vper)
+    # the foot may lie across the seam of a closed patch
+    into(x,lo,hi,per)=per>0 ? lo+mod(x-lo,per) : clamp(x,lo,hi)
     bi=1;bd=Inf
     for i in eachindex(seeds_pt)
         d=_b3dist(seeds_pt[i],P)
@@ -1959,7 +2028,7 @@ function _brep_nurbs_project_seed(sg,P,seeds_uv,seeds_pt,ulo,uhi,vlo,vhi)
         det=a*c-b*b
         det<=0.0 && break
         Δu=(g1*c-g2*b)/det;Δv=(g2*a-g1*b)/det
-        u=clamp(u-Δu,ulo,uhi);v=clamp(v-Δv,vlo,vhi)
+        u=into(u-Δu,ulo,uhi,uper);v=into(v-Δv,vlo,vhi,vper)
         hypot(Δu,Δv)<=1e-13*max(1.0,hypot(u,v)) && break
     end
     return u,v
@@ -1970,9 +2039,9 @@ end
 # surface. Returns (value, partner-uv gradient) — the gradient of a
 # signed distance is the tensor normal at the foot, contracted with the
 # partner's parametric partials.
-function _brep_partner_lvl(sg,sgB,seeds_uv,seeds_pt,ulo,uhi,vlo,vhi,x,y)
+function _brep_partner_lvl(sg,sgB,seeds_uv,seeds_pt,ulo,uhi,vlo,vhi,uper,vper,x,y)
     P,bu,bv=_occ_surface_d1(sgB,x,y)
-    u,v=_brep_nurbs_project_seed(sg,P,seeds_uv,seeds_pt,ulo,uhi,vlo,vhi)
+    u,v=_brep_nurbs_project_seed(sg,P,seeds_uv,seeds_pt,ulo,uhi,vlo,vhi,uper,vper)
     p,du,dv=_occ_surface_d1(sg,u,v)
     n=_b3cross(du,dv)
     nn=_b3norm(n)
@@ -2266,6 +2335,7 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
     # node crossings; reject like the other same-domain carriers
     maximum(abs,F)<=ztol && throw(ArgumentError(
         "$caller: coincident surfaces (same-domain) are not yet supported"))
+    us,vs,F=_brep_msq_resolve(ts,fld2,grd,us,vs,F,ztol)
     # canonicalize unwrapped-chart seeds into the window before Newton —
     # a seed past the seam clamps to the domain boundary and loses the
     # level entirely (the field is periodic, the box clamp is not)
@@ -2278,9 +2348,10 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
     comps=_brep_msq_trace(ts,fld2,refine,us,vs,F,ztol,ftol,caller;
                           uper=uper,vper=vper)
     isT || (comps=_brep_msq_pole_split(ts,sgB,comps,ftol,uper))
-    comps=_brep_msq_ring_start(ts,comps,ulo,uper,vlo,vper)
+    comps=_brep_msq_ring_start(ts,sgB,sgB_is_b,refine,comps,ulo,uper,vlo,vper)
     out=NamedTuple[]
     tolfit=100ftol
+    fldT=isT ? nothing : _brep_partner_field(ts)[1]
     for (verts,closed) in comps
         length(verts)<2 && continue
         res=_brep_fit_section_pcs(ts,sgB,fld2,refine,grd,verts,closed,
@@ -2291,8 +2362,10 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
         seeds_uv=copy(pta)
         seeds_pt=NTuple{3,Float64}[_brep_surface_eval(ts,q...) for q in pta]
         lvlA=uv->fld2(uv[1],uv[2])
-        lvlB=uv->_brep_partner_lvl(ts,sgB,seeds_uv,seeds_pt,
-                                   ulo,uhi,vlo,vhi,uv[1],uv[2])[1]
+        # an analytic surface has its signed distance in closed form
+        lvlB=isT ? uv->_brep_partner_lvl(ts,sgB,seeds_uv,seeds_pt,ulo,uhi,
+                                         vlo,vhi,uper,vper,uv[1],uv[2])[1] :
+             uv->fldT(_brep_surface_eval(sgB,uv[1],uv[2]))
         pca=(spl2d=(knotsA,pdegA,cpsA),lvl2d=lvlA)
         pcb=(spl2d=(knotsB,pdegB,cpsB),lvl2d=lvlB)
         # degree-1 seed polyline through the refined contour points: supplies
@@ -2371,45 +2444,133 @@ function _brep_msq_pole_split(ts,sgB,comps,ftol,uper)
 end
 
 # A ring's first vertex is where its fitted trace starts and ends, a vertex
-# of the result like OpenCASCADE's own start of a closed intersection line.
-# On a periodic chart the section is also cut where it crosses the seam
-# (`_brep_pc_seam_cuts`), and the marching squares put a vertex on every
-# grid line it crosses, the seam line included. Near a pole the ring
-# starts beside such a crossing, because the lowest cell row runs along
-# the pole: 6.5e-6 from it for a ball centred 1e-4 inside a box face. That
-# is within the snap of the fitted-end anchoring (`_brep_sec_vertex`), so
-# the start welds onto the crossing and the piece between them closes on
-# itself, a loop the face split cannot sample. A ring starting that close
-# to one of its seam crossings, but not on it, starts instead at the vertex
-# farthest from them all. A ring that starts on a crossing is left alone:
-# the crossing's cut is its own end (a tee of near-equal cylinders, Gmsh's
-# 6 points). Starting every ring on a crossing instead dropped the start
-# vertex OpenCASCADE keeps on a ball fused through a cylinder wall (Gmsh's
-# 5 points there became 4), and at a millimetre scale broke that shell.
-function _brep_msq_ring_start(ts,comps,ulo,uper,vlo,vper)
-    (uper>0 || vper>0) || return comps
-    onseam(q)=(uper>0 && abs(rem(q[1]-ulo,uper,RoundNearest))<=1e-9*uper) ||
-              (vper>0 && abs(rem(q[2]-vlo,vper,RoundNearest))<=1e-9*vper)
-    out=copy(comps)
-    for (c,(verts,closed)) in enumerate(comps)
-        (closed && length(verts)>=4 && verts[end]==verts[1]) || continue
-        n=length(verts)-1
-        any(i->onseam(verts[i]),1:n) || continue
-        pts=NTuple{3,Float64}[_brep_surface_eval(ts,verts[i]...) for i in 1:n]
-        seams=[pts[i] for i in 1:n if onseam(verts[i])]
-        lo=reduce((a,b)->min.(a,b),pts);hi=reduce((a,b)->max.(a,b),pts)
-        extent=maximum(hi.-lo)/2
-        gap=minimum(s->_b3dist(pts[1],s),seams)
-        1e-9*extent<gap<=1e-2*extent || continue
-        best=-1.0;k=1
-        for i in 1:n
-            d=minimum(s->_b3dist(pts[i],s),seams)
-            d>best && (best=d;k=i)
-        end
-        k==1 && continue
-        out[c]=(NTuple{2,Float64}[verts[mod1(k+j,n)] for j in 0:n],true)
+# and an edge end of the result. OpenCASCADE walks the section of two
+# quadrics over the angle U of one of them (`IntAna_IntQuadQuad::Perform`):
+# of a cylinder before a cone before a sphere, and of the cylinder with the
+# larger range of U when both are cylinders (`IntCyCy`). A ring round that
+# surface's axis starts on its seam U=0. Any other ring has a line's end
+# where U turns, at its lowest value and, unless one line goes there and
+# back, at its highest, and one at each seam it crosses;
+# `IntPatch_WLineTool` then joins lines that meet off the seams, from the
+# lowest U on (`JoinWLines`, `ExtendTwoWLines`):
+# - The ring of two cylinders is left with its ends on the seams, or with
+#   the highest U when it crosses none.
+# - The ring of a cylinder and a cone or sphere is one line from the lowest
+#   U and back, and starts there. Once it crosses the cylinder's seam the
+#   vertex is at the highest U.
+# - The ring of a cone starts at its highest U.
+# For the last two OpenCASCADE's join compares angles that rounding can put a
+# period apart, and Gmsh's vertex on a ring cut by a seam may come and go when
+# the bodies move by 5e-9. It is there in 262 of 263 pairs whose axes lie in
+# the plane of the seams.
+#
+# A section with a torus or a tensor patch is walked in the parameters of that
+# surface, from its boundary (`IntPatch_ImpPrmIntersection`): a ring starts on
+# the seam of it that it crosses. Two such surfaces are walked from any point
+# (`IntPatch_PrmPrmIntersection`): a ring needs no vertex but those on a seam.
+function _brep_msq_ring_start(ts,sgB,first_is_ts,refine,comps,ulo,uper,vlo,vper)
+    W,O=_brep_walk_pair(first_is_ts ? (ts,sgB) : (sgB,ts))
+    point(q)=_brep_surface_eval(ts,q...)
+    angle(S)=q->rem2pi(_brep_surface_uv(S,point(q))[1],RoundNearest)
+    # the seams a ring may start on, as fields that vanish there
+    function seams(S,uv)
+        lo,per=first(_occ_surface_bounds(S)),(_brep_uperiod(S),_brep_vperiod(S))
+        return Function[q->rem(uv(q)[k]-lo[k],per[k],RoundNearest)*2π/per[k]
+                        for k in 1:2 if per[k]>0]
     end
-    return out
+    parametric(S)=S.occ===:torus || _model_nurbs_surface(S)
+    mine=parametric(ts) || !parametric(sgB)
+    tries=mine ? seams(ts,identity) : Function[]
+    parametric(sgB) && append!(tries,
+        seams(sgB,q->_brep_surface_uv(sgB,point(q))))
+    return map(comps) do (verts,closed)
+        closed && length(verts)>=4 && verts[end]==verts[1] || return (verts,closed)
+        start(h)=_brep_ring_from(verts,refine,h,uper,vper,1:length(verts)-1,π)
+        ring=if W!==nothing
+            _brep_ring_walk_start(verts,refine,point,start,angle,W,O,uper,vper)
+        else
+            r=nothing
+            for h in tries
+                r=start(h)
+                r===nothing || break
+            end
+            r
+        end
+        return (ring===nothing ? verts : ring,true)
+    end
+end
+
+# The surface whose angle OpenCASCADE walks, and the other one.
+function _brep_walk_pair((A,B))
+    kinds=(:cylinder,:cone,:sphere,:plane)
+    a,b=findfirst(==(A.occ),kinds),findfirst(==(B.occ),kinds)
+    (a===nothing || b===nothing || min(a,b)>2) && return (nothing,nothing)
+    swap=a==b==1 ? _brep_walk_range(B,A)>_brep_walk_range(A,B) : b<a
+    return swap ? (B,A) : (A,B)
+end
+
+# How much of the angle of cylinder `W` lies within the radius of the crossing
+# cylinder `O`: along the common normal n of the axes, |R cos U + d| <= r.
+function _brep_walk_range(W,O)
+    n=_b3cross(W.axis,O.axis)
+    _b3norm(n)>0 || return 0.0
+    d=_b3dot(_b3(W.center,O.center),_b3unit(n))
+    at(x)=acos(clamp((x-d)/W.radius,-1.0,1.0))
+    return 2*(at(-O.radius)-at(O.radius))
+end
+
+function _brep_ring_walk_start(verts,refine,point,start,angle,W,O,uper,vper)
+    U=map(angle(W),verts)
+    for i in 2:length(U)
+        U[i]=U[i-1]+rem2pi(U[i]-U[i-1],RoundNearest)
+    end
+    seam=start(angle(W))
+    abs(U[end]-U[1])>π && return seam
+    if W.occ===O.occ===:cylinder
+        seam===nothing && (seam=start(angle(O)))
+        seam===nothing || return seam
+    end
+    lowest=seam===nothing && W.occ===:cylinder && O.occ!==:cylinder
+    k=lowest ? argmin(U) : argmax(U)
+    # U turns where the ruling of `W` touches `O`.
+    function lean(q)
+        p=point(q)
+        ruling=_occ_surface_d1(W,_brep_surface_uv(W,p)...)[3]
+        return _b3dot(_brep_surface_normal(O,_brep_surface_uv(O,p)...),ruling)
+    end
+    return _brep_ring_from(verts,refine,lean,uper,vper,k-1:k,Inf)
+end
+
+# The ring `verts` started at the first zero of `h` on the segments `span`, or
+# nothing. A change of sign over `jump` or more is a period, not a zero. The
+# new start replaces the nearer end of its segment, so that no two vertices of
+# the ring can nearly coincide.
+function _brep_ring_from(verts,refine,h,uper,vper,span,jump)
+    n=length(verts)-1
+    x=map(h,verts)
+    k=findfirst(span) do i
+        a,b=x[mod1(i,n)],x[mod1(i+1,n)]
+        a==0 || a*b<0 && abs(a)+abs(b)<jump
+    end
+    k===nothing && return nothing
+    i=mod1(span[k],n)
+    x[i]==0 && return [verts[mod1(i+j,n)] for j in 0:n]
+    a,b=verts[i],verts[i+1]
+    near(s,t,per)=per>0 ? s+per*round((t-s)/per) : s
+    b=(near(b[1],a[1],uper),near(b[2],a[2],vper))
+    lo,hi,q=0.0,1.0,a
+    for _ in 1:60
+        mid=(lo+hi)/2
+        lo<mid<hi || break
+        u,v,ok=refine(a[1]+mid*(b[1]-a[1]),a[2]+mid*(b[2]-a[2]))
+        ok || return nothing
+        q=(u,v)
+        y=h(q)
+        y==0 && (lo=hi=mid;break)
+        (y>0)==(x[i]>0) ? (lo=mid) : (hi=mid)
+    end
+    drop=lo<0.5 ? 0 : 1
+    return NTuple{2,Float64}[q;[verts[mod1(i+drop+j,n)] for j in 1:n-1];q]
 end
 
 # A fitted chain that ends on a pole of a partner sphere takes the
@@ -2450,13 +2611,7 @@ function _brep_sec_vertex(solids,oi,oj,esA,esB,sec,s,tol,mscale;
         uv=_brep_pc_eval(spc,s)
         # canonicalize on this face's chart — a seam-crossing trace's
         # endpoint may sit a whole period off the wire pcurves' coordinates
-        uper=_brep_uperiod(f.sg);vper=_brep_vperiod(f.sg)
-        if uper>0 || vper>0
-            uw1=uper>0 ?
-                _brep_face_ubase(S.edges,f)+
-                    mod(uv[1]-_brep_face_ubase(S.edges,f),uper) : uv[1]
-            uv=(uw1,vper>0 ? mod(uv[2],vper) : uv[2])
-        end
+        uv=_brep_wrap_uv(uv,S.edges,f)
         uvtol=analytic ? 10tol : 1e-4*max(1.0,hypot(uv[1],uv[2]))
         # a section running into a sphere pole ends on the pole's degenerate
         # edge at the section's own longitude. The 3-D nearest wire pierce
@@ -2476,11 +2631,13 @@ function _brep_sec_vertex(solids,oi,oj,esA,esB,sec,s,tol,mscale;
             if seams!==nothing
                 # An internal chart cut may anchor only to that chart's
                 # actual seam edge, never to a nearby unrelated wire.
-                uper>0 || continue
-                ulo,uhi=_brep_pc_urange(epc,e.t0,e.t1)
-                abs(uhi-ulo)<=tol || continue
-                base=_brep_face_ubase(S.edges,f)
-                abs(rem(ulo-base,uper,RoundNearest))<=tol || continue
+                seam((lo,hi),base,per)=per>0 && hi-lo<=tol &&
+                    abs(rem(lo-base,per,RoundNearest))<=tol
+                seam(_brep_pc_urange(epc,e.t0,e.t1),
+                     _brep_face_ubase(S.edges,f),_brep_uperiod(f.sg)) ||
+                    seam(_brep_pc_vrange(epc,e.t0,e.t1),
+                         _brep_face_vbase(S.edges,f),_brep_vperiod(f.sg)) ||
+                    continue
             end
             for tp in get(es,eidx,Float64[])
                 cand=_brep_curve_eval(e.curve,tp)
@@ -2552,6 +2709,13 @@ function _brep_anchor_scale(solids)
                6.4e10*eps(max(maximum(abs,lo),maximum(abs,hi))))
 end
 
+# Split the edges that section vertices lie on: in operand oi at `A`, oj at `B`.
+function _brep_sec_register!(esplits,oi,oj,anchors...)
+    for a in anchors, (i,hit) in (a===nothing ? () : ((oi,a.A),(oj,a.B)))
+        hit===nothing || push!(get!(Vector{Float64},esplits[i],hit[2]),hit[3])
+    end
+end
+
 # Internal periodic cuts are endpoints of result edges too. Resolve only
 # sides whose chart generated this cut; ordinary contact cuts stay unanchored.
 function _brep_sec_seam_vertex(solids,oi,oj,esA,esB,sec,s,cuts,tol,mscale)
@@ -2565,6 +2729,15 @@ end
 # bitwise. Unanchored endpoints keep the section curve's own evaluation.
 _brep_sec_vfix(a)=a===nothing ? nothing :
     (a.A!==nothing ? a.A[1] : a.B[1])
+
+# The parameter at which a line, circle or ellipse section ends in vertex
+# `v`. The trim found the end `t` where the section's trace crosses a wire to
+# within the tolerance in (u,v), and where the two cross at a small angle that
+# is a multiple of it in space: the edge then did not end in its own vertex.
+# OpenCASCADE projects a shared vertex onto the curve as well
+# (`BOPAlgo_PaveFiller::PutPavesOnCurve`). A fitted trace keeps `t`.
+_brep_vertex_param(curve,v,t)=
+    v===nothing || curve.kind===:bspline ? t : _brep_curve_param(curve,v,t)
 
 # An anchored section endpoint's node uv on face `f` (which belongs to
 # operand side `myside`): when the anchor is this operand's own wire-edge
@@ -2928,8 +3101,9 @@ function _brep_sec_spiric(pl,to,plane_is_a,caller)
     d=abs(d)
     φ=atan(_b3dot(e,Yt),_b3dot(e,to.X))
     out=NamedTuple[]
-    d>R+r+_BREP_TOL && return out
-    (abs(d-(R+r))<=_BREP_TOL || abs(d-(R-r))<=_BREP_TOL) &&
+    # a plane that touches the outside does so in a point and cuts nothing
+    d>=R+r-_BREP_TOL && return out
+    abs(d-(R-r))<=_BREP_TOL &&
         throw(ArgumentError(
             "$caller: tangent plane×torus contact is unsupported"))
     if d>R-r
@@ -3908,12 +4082,9 @@ end
     return (u,v)
 end
 
-# wrap a uv point's u into [ulo, ulo+period) for periodic faces
-@inline function _brep_wrap_u(uv,ulo,period)
-    period>0 || return uv
-    u=ulo+mod(uv[1]-ulo,period)
-    return (u,uv[2])
-end
+_brep_wrap_uv(uv,edges,face)=
+    _brep_wrap_uv(uv,_brep_face_ubase(edges,face),_brep_uperiod(face.sg),
+                  _brep_face_vbase(edges,face),_brep_vperiod(face.sg))
 
 # Does the section pcurve run along a domain boundary at `uv`? A span whose
 # trace coincides with a wire edge is in-domain even though the parity probe
@@ -4052,6 +4223,34 @@ end
 
 # ── edge × face piercing (operand edge splitting) ───────────────────────────
 
+# Where an edge touches the surface, rounding moves the double root of the
+# level by the root of its error (1e-8), or splits it in two: a meridian of a
+# ball in a tube got a vertex beside the one of the circle they share. The
+# touch point is where the level's slope along the edge vanishes.
+function _brep_touch_params(sg,curve,roots,tol)
+    grad=_brep_partner_field(sg)[2]
+    slope(t)=(d=_occ_edge_tangent(curve,t,tol);
+        d===nothing ? NaN : _b3dot(grad(_brep_curve_eval(curve,t)),d))
+    out=Float64[]
+    for t in roots
+        d=_occ_edge_tangent(curve,t,tol)
+        # parameter length of the distance below which two points are one
+        h=curve.kind===:bspline || curve.kind===:line ?
+            (d===nothing ? 0.0 : 100tol/_b3norm(d)) :
+            100tol/max(curve.kind===:circle ? curve.r : min(curve.rx,curve.ry),tol)
+        a,b=t-h,t+h
+        if slope(a)*slope(b)<0
+            up=slope(b)>0
+            while (m=(a+b)/2;a<m<b)
+                (slope(m)>0)==up ? (b=m) : (a=m)
+            end
+            t=b
+        end
+        push!(out,t)
+    end
+    return out
+end
+
 function _brep_edge_face_params(solid,e,face,tol)
     curve=e.curve
     curve.kind===:degenerate && return Float64[]
@@ -4063,8 +4262,8 @@ function _brep_edge_face_params(solid,e,face,tol)
                                                 minmax(e.t0,e.t1)...,tol))
     elseif curve.kind===:line
         append!(params,_brep_line_surface(sg,curve))
-    elseif curve.kind===:circle
-        append!(params,_brep_circle_surface(sg,curve,callerless=true))
+    elseif curve.kind===:circle && sg.occ===:plane
+        append!(params,_brep_circle_plane(sg,curve))
     elseif curve.kind===:ellipse && sg.occ===:plane
         # same A·cos+B·sin=C normal-distance structure as the circle,
         # axis-weighted by the two radii
@@ -4092,8 +4291,9 @@ function _brep_edge_face_params(solid,e,face,tol)
                 p=_brep_curve_eval(curve,t)
                 abs(lvl(p))<=1e3*tol*max(1.0,_b3norm(p)) || (inside=false;break)
             end
-            inside || append!(params,_brep_scalar_roots(
-                t->lvl(_brep_curve_eval(curve,t)),grid,tol;tangents=false))
+            inside || append!(params,_brep_touch_params(sg,curve,
+                _brep_scalar_roots(t->lvl(_brep_curve_eval(curve,t)),grid,tol;
+                                   tangents=false),tol))
         end
     end
     out=Float64[]
@@ -4101,8 +4301,7 @@ function _brep_edge_face_params(solid,e,face,tol)
     for t in params
         (t<lo-tol || t>hi+tol) && continue
         p=_brep_curve_eval(curve,t)
-        uv=_brep_surface_uv(sg,p)
-        _brep_uv_in_face(solid.edges,face,uv,tol) || continue
+        _brep_point_in_face(solid.edges,face,p,tol) || continue
         push!(out,t)
     end
     # a grazing contact reports two roots straddling the touch point; their
@@ -4406,20 +4605,16 @@ function _brep_line_surface(sg,curve)
 end
 
 # circle × surface → angle params.
-function _brep_circle_surface(sg,curve;callerless::Bool=false)
-    if sg.occ===:plane
-        A=curve.r*_b3dot(curve.x,sg.axis)
-        B=curve.r*_b3dot(curve.y,sg.axis)
-        C=_b3dot(_b3(sg.center,curve.c),sg.axis)
-        amp=sqrt(A*A+B*B)
-        amp<_BREP_TOL && return Float64[]
-        abs(C)>amp+_BREP_TOL && return Float64[]
-        φ=atan(B,A)
-        δ=acos(clamp(C/amp,-1.0,1.0))
-        return [mod(φ-δ,_OCC_TWO_PI),mod(φ+δ,_OCC_TWO_PI)]
-    end
-    callerless && return Float64[]
-    throw(ArgumentError("_brep_circle_surface: circle×$(sg.occ) unsupported"))
+function _brep_circle_plane(sg,curve)
+    A=curve.r*_b3dot(curve.x,sg.axis)
+    B=curve.r*_b3dot(curve.y,sg.axis)
+    C=_b3dot(_b3(sg.center,curve.c),sg.axis)
+    amp=sqrt(A*A+B*B)
+    amp<_BREP_TOL && return Float64[]
+    abs(C)>amp+_BREP_TOL && return Float64[]
+    φ=atan(B,A)
+    δ=acos(clamp(C/amp,-1.0,1.0))
+    return [mod(φ-δ,_OCC_TWO_PI),mod(φ+δ,_OCC_TWO_PI)]
 end
 
 # ── uv arcs and the face arrangement ────────────────────────────────────────
@@ -4681,12 +4876,18 @@ function _brep_uv_arrange(arcs,nnodes::Int,tol,caller)
 end
 
 # Signed uv area of a cycle (∮u dv − v du)/2 via Green's theorem on arcs.
+# (u,v) counts from a point of the cycle: a fitted arc ends its fit residual
+# off the node, and about the chart's origin that gap weighs as much as the
+# coordinates, more than the area of a small region far from it.
 function _brep_cycle_area(arcs,cycle)
-    total=0.0
+    total=0.0;p=nothing
     for (i,fwd) in cycle
         ar=arcs[i]
         ta,tb=fwd ? (ar.t0,ar.t1) : (ar.t1,ar.t0)
-        total+=_brep_pc_arc_area(ar.pc,ta,tb)
+        a,b=_brep_pc_eval(ar.pc,ta),_brep_pc_eval(ar.pc,tb)
+        p===nothing && (p=a)
+        total+=_brep_pc_arc_area(ar.pc,ta,tb)-
+            (p[1]*(b[2]-a[2])-p[2]*(b[1]-a[1]))/2
     end
     return total
 end
@@ -5341,6 +5542,14 @@ const _BREP_RAY_DIRS = (
     (0.577350269189626, 0.577350269189626, 0.577350269189626))
 
 function _brep_point_in_solid(solid,P,tol,caller)
+    side=_brep_point_side(solid,P,tol)
+    side===nothing && throw(ErrorException(
+        "$caller: solid containment query is degenerate on all ray directions"))
+    return side
+end
+
+# Is `P` inside `solid`? `nothing` when every ray grazes an edge or a face.
+function _brep_point_side(solid,P,tol)
     for D in _BREP_RAY_DIRS
         count=0;ambiguous=false
         for face in solid.faces
@@ -5350,8 +5559,7 @@ function _brep_point_in_solid(solid,P,tol,caller)
         ambiguous && continue
         return isodd(count)
     end
-    throw(ErrorException(
-        "$caller: solid containment query is degenerate on all ray directions"))
+    return nothing
 end
 # ── per-face arrangement ────────────────────────────────────────────────────
 
@@ -5644,9 +5852,13 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
         # `neg` arcs are imprinted pcurves evaluated at s = −t_edge — the
         # result edge's own parameter range is recovered as (−t1,−t0)
         neg=get(ar,:neg,false)
+        # a section edge has been cut at the seams of both its faces, and is
+        # one edge of the result: a crossing within rounding of its end is
+        # that end
+        whole=ar.key[1]===:s
         if uper>0
-            for (ua,ub) in _brep_pc_split_all_useams(ar.pc,ar.t0,ar.t1,
-                                                    uper,ulo,tol)
+            for (ua,ub) in (whole ? ((ar.t0,ar.t1),) :
+                    _brep_pc_split_all_useams(ar.pc,ar.t0,ar.t1,uper,ulo,tol))
                 umid=_brep_pc_eval(ar.pc,(ua+ub)/2)[1]
                 band=floor(Int,(umid-ulo)/uper)
                 band>0 && umid-ulo-band*uper<tol && (band-=1)
@@ -5654,7 +5866,7 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
                 # a torus chart is cut along its v seam as well: split and
                 # fold each piece into [vlo, vlo+vper] the same way, arcs on
                 # the upper seam staying there
-                vpieces=vper>0 ?
+                vpieces=vper>0 && !whole ?
                     _brep_pc_split_all_vseams(pcu,ua,ub,vper,vlo,tol) :
                     [(ua,ub)]
                 for (ta,tb) in vpieces
@@ -5665,10 +5877,8 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
                         vband>0 && vmid-vlo-vband*vper<tol && (vband-=1)
                         vband==0 || (pc2=_brep_shift_pc_v(pcu,vband*vper))
                     end
-                    # section arcs keep (:s,se) — spans were already split
-                    # at both faces' seams, so each se maps to one result
-                    # edge on either side; wire arcs carry their own piece
-                    # key
+                    # section arcs keep (:s,se), one result edge on either
+                    # side; wire arcs carry their own piece key
                     va,vb=neg ? (-tb,-ta) : (ta,tb)
                     fx0=ta==ar.t0 ? get(ar,:fix0,nothing) : nothing
                     fx1=tb==ar.t1 ? get(ar,:fix1,nothing) : nothing
@@ -5872,9 +6082,7 @@ function _brep_relift_spans(spans,Sa,fa,pca,Sb,fb,pcb,tol)
     function inface(S,f,pc,t)
         dlo,dhi=_brep_pc_domain(pc)
         (t<dlo-tol || t>dhi+tol) && return false
-        uper=_brep_uperiod(f.sg)
-        ulo=_brep_face_ubase(S.edges,f)
-        uv=_brep_wrap_u(_brep_pc_eval(pc,t),ulo,uper)
+        uv=_brep_wrap_uv(_brep_pc_eval(pc,t),S.edges,f)
         return _brep_uv_in_face(S.edges,f,uv,tol) ||
                _brep_uv_on_wire(S.edges,f,pc,uv,tol)
     end
@@ -6047,20 +6255,17 @@ end
 # [0,2π) need not match — every lift is tried.
 function _brep_spec_has_point(spec,P,tol)
     uv=_brep_surface_uv(spec.sg,P)
-    uper=_brep_uperiod(spec.sg)
-    for d in (uper>0 ? (0.0,uper,-uper) : (0.0,))
-        _occ_spec_in_uv(spec,uv[1]+d,uv[2],tol) && return true
-    end
-    return false
+    lifts(per)=per>0 ? (0.0,per,-per) : (0.0,)
+    return any(_occ_spec_in_uv(spec,uv[1]+du,uv[2]+dv,tol)
+               for du in lifts(_brep_uperiod(spec.sg)),
+                   dv in lifts(_brep_vperiod(spec.sg)))
 end
 
 # Is the 3-D point P (on the face's carrier) inside the face? A periodic
-# chart's inversion returns u in [0,2π); the face's wires live on their own
-# period [ulo,ulo+2π], so u wraps there first.
+# chart's inversion returns angles in [0,2π); the face's wires live on their
+# own period [ulo,ulo+2π], so the point wraps there first.
 function _brep_point_in_face(edges,face,P,tol)
-    uv=_brep_surface_uv(face.sg,P)
-    uper=_brep_uperiod(face.sg)
-    uper>0 && (uv=_brep_wrap_u(uv,_brep_face_ubase(edges,face),uper))
+    uv=_brep_wrap_uv(_brep_surface_uv(face.sg,P),edges,face)
     return _brep_uv_in_face(edges,face,uv,tol)
 end
 
@@ -6243,6 +6448,13 @@ end
 # operand edge — the owning faces keep their wire piece keys, and every face
 # of the other operand carrying the line receives an imprint arc keyed by the
 # operand edge's piece so all references resolve to one result edge.
+
+# A line or a spline takes any map t -> α t + β, a circle or an ellipse only a
+# turn of its angle.
+_brep_pc_reparamable(pc,α,tol)=
+    hasproperty(pc,:neg2d) ? _brep_pc_reparamable(pc.neg2d[1],α,tol) :
+    hasproperty(pc,:circ2d) || hasproperty(pc,:ellips2d) ? abs(abs(α)-1)<=100tol :
+    hasproperty(pc,:lin2d) || hasproperty(pc,:spl2d)
 
 # pcurve under the affine parameter change t_old = α·t_new + β (α = ±1 for
 # circles, arbitrary nonzero for lines). Returns (pcurve, neg): when a circle
@@ -6704,11 +6916,10 @@ function _brep_imprint_arcs(S,O,f,imps,es_O,secs_f,oside,also,tol)
     arcs=NamedTuple[]
     # a periodic face's wires, sections and earlier imprints each sit on one
     # lift of the chart: an imprint piece matches a carrier on any of them
-    uper=_brep_uperiod(f.sg)
-    ulo=_brep_face_ubase(S.edges,f)
-    shifts=uper>0 ? (0.0,uper,-uper) : (0.0,)
-    on(pc,uvm,t0,t1)=any(d->_brep_pc_param(pc,(uvm[1]+d,uvm[2]),t0,t1,tol)!==
-                            nothing,shifts)
+    lifts(per)=per>0 ? (0.0,per,-per) : (0.0,)
+    us,vs=lifts(_brep_uperiod(f.sg)),lifts(_brep_vperiod(f.sg))
+    on(pc,uvm,t0,t1)=any(_brep_pc_param(pc,(uvm[1]+du,uvm[2]+dv),t0,t1,tol)!==
+                         nothing for du in us, dv in vs)
     for im in imps
         e=O.edges[im.eidx]
         pieces=_brep_split_ranges(e.t0,e.t1,get(es_O,im.eidx,Float64[]),tol)
@@ -6741,7 +6952,7 @@ function _brep_imprint_arcs(S,O,f,imps,es_O,secs_f,oside,also,tol)
                             on(ex.pc,uvm,ex.t0,ex.t1), arcs)
             end
             covered && continue
-            _brep_uv_in_face(S.edges,f,_brep_wrap_u(uvm,ulo,uper),tol) ||
+            _brep_uv_in_face(S.edges,f,_brep_wrap_uv(uvm,S.edges,f),tol) ||
                 continue
             push!(arcs,(pc=im.pc,t0=sa,t1=sb,
                         key=(:e,O.ctags[im.eidx],ta,tb),crv=im.crv,neg=im.neg))
@@ -7958,13 +8169,7 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
                                 sec,lo,tol,mscale)
             vb=_brep_sec_vertex((A,B),1,2,esplits[1],esplits[2],
                                 sec,hi,tol,mscale)
-            for a in (va,vb)
-                a===nothing && continue
-                a.A!==nothing && push!(
-                    get!(Vector{Float64},esplits[1],a.A[2]),a.A[3])
-                a.B!==nothing && push!(
-                    get!(Vector{Float64},esplits[2],a.B[2]),a.B[3])
-            end
+            _brep_sec_register!(esplits,1,2,va,vb)
             cuts=copy(get(sec_cuts,si,Float64[]))
             seamcuts=Tuple{Float64,Int}[]
             for (side,(S,face,spc)) in enumerate(((A,A.faces[sec.fa],sec.pcA),
@@ -7979,9 +8184,11 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
                     (A,B),1,2,esplits[1],esplits[2],sec,s0,seamcuts,tol,mscale)
                 a1=s1-hi>-tol ? vb : _brep_sec_seam_vertex(
                     (A,B),1,2,esplits[1],esplits[2],sec,s1,seamcuts,tol,mscale)
-                push!(sec_edges,(curve=sec.curve,t0=s0,t1=s1,
-                                 v0=_brep_sec_vfix(a0),
-                                 v1=_brep_sec_vfix(a1)))
+                _brep_sec_register!(esplits,1,2,a0,a1)
+                v0=_brep_sec_vfix(a0);v1=_brep_sec_vfix(a1)
+                s0=_brep_vertex_param(sec.curve,v0,s0)
+                s1=_brep_vertex_param(sec.curve,v1,s1)
+                push!(sec_edges,(curve=sec.curve,t0=s0,t1=s1,v0=v0,v1=v1))
                 se=length(sec_edges)
                 fA=_brep_anchor_uv(A.faces[sec.fa],1,a0)
                 fA1=_brep_anchor_uv(A.faces[sec.fa],1,a1)
@@ -8008,8 +8215,6 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
     for (sd,S,secs) in ((1,A,secs_A),(2,B,secs_B))
         es=esplits[sd]
         for (fidx,f) in enumerate(S.faces), sf in secs[fidx]
-            uper=_brep_uperiod(f.sg)
-            ulo=_brep_face_ubase(S.edges,f)
             for (tend,anc) in ((sf.span[1],get(sf,:anc0,nothing)),
                                (sf.span[2],get(sf,:anc1,nothing)))
                 # Register internal seam anchors as well as span ends.
@@ -8020,7 +8225,7 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
                     anchor[3] in params || push!(params,anchor[3])
                     continue
                 end
-                uv=_brep_wrap_u(_brep_pc_eval(sf.pc,tend),ulo,uper)
+                uv=_brep_wrap_uv(_brep_pc_eval(sf.pc,tend),S.edges,f)
                 for wire in f.wires,(eidx,sign,epc) in wire
                     e=S.edges[eidx]
                     lo,hi=minmax(e.t0,e.t1)
@@ -8508,13 +8713,7 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
             vb=_brep_sec_vertex(solids,sec.oi,sec.oj,
                                 esplits[sec.oi],esplits[sec.oj],
                                 sec,hi,tol,mscale)
-            for a in (va,vb)
-                a===nothing && continue
-                a.A!==nothing && push!(get!(Vector{Float64},
-                    esplits[sec.oi],a.A[2]),a.A[3])
-                a.B!==nothing && push!(get!(Vector{Float64},
-                    esplits[sec.oj],a.B[2]),a.B[3])
-            end
+            _brep_sec_register!(esplits,sec.oi,sec.oj,va,vb)
             cuts=copy(get(sec_cuts,si,Float64[]))
             seamcuts=Tuple{Float64,Int}[]
             for (side,k) in enumerate((sec.oi,sec.oj))
@@ -8531,11 +8730,14 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
                     esplits[sec.oi],esplits[sec.oj],sec,s0,seamcuts,tol,mscale)
                 a1=s1-hi>-tol ? vb : _brep_sec_seam_vertex(solids,sec.oi,sec.oj,
                     esplits[sec.oi],esplits[sec.oj],sec,s1,seamcuts,tol,mscale)
+                _brep_sec_register!(esplits,sec.oi,sec.oj,a0,a1)
                 P0=_brep_triple_at(triples,si,s0,tol)
                 P1=_brep_triple_at(triples,si,s1,tol)
-                push!(sec_edges,(curve=sec.curve,t0=s0,t1=s1,
-                                 v0=P0===nothing ? _brep_sec_vfix(a0) : P0,
-                                 v1=P1===nothing ? _brep_sec_vfix(a1) : P1))
+                v0=P0===nothing ? _brep_sec_vfix(a0) : P0
+                v1=P1===nothing ? _brep_sec_vfix(a1) : P1
+                s0=_brep_vertex_param(sec.curve,v0,s0)
+                s1=_brep_vertex_param(sec.curve,v1,s1)
+                push!(sec_edges,(curve=sec.curve,t0=s0,t1=s1,v0=v0,v1=v1))
                 se=length(sec_edges)
                 fa=solids[sec.oi].faces[sec.fa]
                 fb=solids[sec.oj].faces[sec.fb]
@@ -8560,8 +8762,6 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
     for i in 1:N
         es=esplits[i];S=solids[i]
         for (fidx,f) in enumerate(S.faces), sf in secs_pf[i][fidx]
-            uper=_brep_uperiod(f.sg)
-            ulo=_brep_face_ubase(S.edges,f)
             for (tend,anc) in ((sf.span[1],get(sf,:anc0,nothing)),
                                (sf.span[2],get(sf,:anc1,nothing)))
                 # Register internal seam anchors as well as span ends.
@@ -8573,7 +8773,7 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
                     anchor[3] in params || push!(params,anchor[3])
                     continue
                 end
-                uv=_brep_wrap_u(_brep_pc_eval(sf.pc,tend),ulo,uper)
+                uv=_brep_wrap_uv(_brep_pc_eval(sf.pc,tend),S.edges,f)
                 for wire in f.wires,(eidx,sign,epc) in wire
                     e=S.edges[eidx]
                     lo,hi=minmax(e.t0,e.t1)

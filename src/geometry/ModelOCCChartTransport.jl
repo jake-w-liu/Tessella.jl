@@ -29,6 +29,11 @@ function _occ_conic_reparam(mapping::_ModelOCCScaledReparam,t)
         _occ_conic_reparam(mapping.base,t/mapping.scale)
     return value,first/mapping.scale,second/(mapping.scale*mapping.scale)
 end
+# The parameters that a map covers.
+_occ_conic_reparam_range(mapping)=(first(mapping.knots),last(mapping.knots))
+_occ_conic_reparam_range(mapping::_ModelOCCScaledReparam)=
+    mapping.base===nothing ? (-Inf,Inf) :
+    minmax((mapping.scale.*_occ_conic_reparam_range(mapping.base))...)
 function _occ_parameter_inverse_d2(mapping::_ModelOCCScaledReparam,s)
     value,first,second=mapping.base===nothing ? (s,1.,0.) :
         _occ_parameter_inverse_d2(mapping.base,s)
