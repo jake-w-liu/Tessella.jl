@@ -1891,6 +1891,9 @@ function refine!(T::Triangulation; min_angle_deg::Real=25.0, max_area::Real=Inf,
                  _gmsh_surface_trace=nothing,
                  vertex_sizes=nothing, vertex_bgm=nothing, bgm_size=nothing,
                  model_vertices=nothing,
+                 # Ends of constrained segments that Gmsh creates on the
+                 # Surface itself: the nodes of a boundary layer.
+                 _gmsh_face_vertices=(),
                  # The native Delaunay/Frontal queue terminates on its own:
                  # every pop inserts a vertex or retires its triangle for
                  # good. A step cap there only truncates large meshes (a
@@ -1983,7 +1986,8 @@ function refine!(T::Triangulation; min_angle_deg::Real=25.0, max_area::Real=Inf,
     # edges whose endpoints both live on model vertices/curves
     # (`onWhat()->dim() != 2`), not on the triangle interior — every vertex
     # of a constrained or embedded segment qualifies, plus any caller-added
-    # `model_vertices` (embedded points). Steiner vertices never qualify.
+    # `model_vertices` (embedded points) and without `_gmsh_face_vertices`.
+    # Steiner vertices never qualify.
     onmodel=nothing
     if gmsh_insertion
         onmodel=BitSet()
@@ -1999,6 +2003,7 @@ function refine!(T::Triangulation; min_angle_deg::Real=25.0, max_area::Real=Inf,
                 push!(onmodel,Int32(v))
             end
         end
+        setdiff!(onmodel,_gmsh_face_vertices)
     elseif model_vertices!==nothing
         throw(ArgumentError(
             "refine!: model_vertices requires gmsh_insertion=true"))

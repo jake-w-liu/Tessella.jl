@@ -72,8 +72,7 @@ end
     high = counts(1.2)
     @test low[2] == 12 && high[2] == 14
     if Sys.iswindows() && Sys.ARCH === :x86_64
-        @test low[1] == 24   # Gmsh 4.15.2: 24
-        @test high[1] == 42  # Gmsh 4.15.2: 44
+        @test (low[1], high[1]) == (24, 44)   # Gmsh 4.15.2
     end
     @test low[1] >= 22 && high[1] >= 38
 end

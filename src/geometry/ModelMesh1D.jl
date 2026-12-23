@@ -1162,20 +1162,24 @@ function _model_curve_grade_params(m::GeoModel,curve::Integer,t0::Float64,
                                    caller::AbstractString;_native_producer::Bool=false,
                                    _point_store=nothing,_l1_bounds=nothing,
                                    _skip_filter::Bool=false)
-    if _native_producer && _curve_type(m,curve)===:line &&
+    # A boundary layer at an end leaves a window of the whole range `bounds`.
+    bounds=_l1_bounds===nothing ? (t0,t1) : _l1_bounds
+    window=_l1_bounds!==nothing
+    ported=!window || _skip_filter && !_model_curve_aniso_grading(m)
+    if _native_producer && ported && _curve_type(m,curve)===:line &&
             get(m.curve_geometry,curve,nothing)===nothing &&
-            t0==0.0 && t1==1.0 && first(m.curves[curve])!=last(m.curves[curve])
-        return _model_native_line_grade_params(m,Int(curve),options,caller;
-                                               _native_producer,_birth_rows=_native_producer)
+            bounds==(0.0,1.0) && first(m.curves[curve])!=last(m.curves[curve])
+        return _model_native_line_grade_params(m,Int(curve),options,caller;window=(t0,t1),
+                                               _native_producer,_birth_rows=_native_producer && !window)
     end
     occ=get(m.curve_geometry,curve,nothing)
     if occ isa NamedTuple && hasproperty(occ,:occ) && occ.occ===:line &&
-            hasproperty(occ,:dir) && t0==occ.t0 && t1==occ.t1 && t1>t0 &&
+            hasproperty(occ,:dir) && bounds==(occ.t0,occ.t1) && t1>t0 &&
             first(m.curves[curve])!=last(m.curves[curve]) &&
-            _point_store===nothing && _l1_bounds===nothing && !_skip_filter &&
+            _point_store===nothing && window==_skip_filter && ported &&
             !_model_curve_aniso_grading(m)
-        return _model_occ_line_grade_params(m,Int(curve),occ,options,caller;
-            _native_producer,_birth_rows=_native_producer)
+        return _model_occ_line_grade_params(m,Int(curve),occ,options,caller;window=(t0,t1),
+            _native_producer,_birth_rows=_native_producer && !window)
     end
     return (Base.inferencebarrier(_model_curve_grade_params_general)(m,curve,t0,t1,options,caller;
         _native_producer,_point_store,_l1_bounds,_skip_filter))::Vector{Float64}
@@ -1222,7 +1226,12 @@ function _model_curve_grade_params_general(m::GeoModel,curve::Integer,t0::Float6
     # `metric_at` — and unlike the scalar `F_Lc`, no `size_function` applies.
     aniso=_model_curve_aniso_grading(m)
     minimum=_model_minimum_curve_segments(m,curve,options,caller)
-    endpoints=((0,a),(0,b))
+    # `F_Lc`'s vertex-size interpolation reads `ge->parBounds` — the
+    # *original* bounds — even when the integration window was reduced
+    # by `addBoundaryLayerPoints`; `_l1_bounds` carries them through. An end of
+    # a reduced window is no vertex and has the size of the Curve there.
+    vb0,vb1=_l1_bounds===nothing ? (t0,t1) : _l1_bounds
+    endpoints=(t0==vb0 ? (0,a) : nothing,t1==vb1 ? (0,b) : nothing)
     # Recombination odd-N forcing (upstream counts N = elements + 1):
     # `(method != TRANSFINITE || flexible) && algoRecombine != 0`, then
     # `N%2==0 && a>0.75 → N++` under RecombineAll or a recombined adjacent
@@ -1248,10 +1257,6 @@ function _model_curve_grade_params_general(m::GeoModel,curve::Integer,t0::Float6
     size_context=_model_curve_size_context(m,curve)
     _point_store===nothing || empty!(_point_store)
     runfield=_ModelCurveEntityField(m,options,String(caller))
-    # `F_Lc`'s vertex-size interpolation reads `ge->parBounds` — the
-    # *original* bounds — even when the integration window was reduced
-    # by `addBoundaryLayerPoints`; `_l1_bounds` carries them through.
-    vb0,vb1=_l1_bounds===nothing ? (t0,t1) : _l1_bounds
     parameters=if aniso
         (Base.inferencebarrier(_model_curve_metric_grade_params)(γ,runfield,m,curve,
             t0,t1,closed,endpoints,options,caller,vb0,vb1,precision,minimum,force_odd,
@@ -1981,7 +1986,6 @@ function _model_mesh_curve!(m::GeoModel,curve::Integer,
     end
     t0,t1=_model_curve_param_bounds(m,curve,caller)
     spec=get(m.meshing.transfinite_curves,curve,nothing)
-    deferred=false
     length=if spec!==nothing && kind===:line
         # The F_One prepass integrates a constant derivative on a Line. Only
         # its zero-length gate is consumed by this transfinite branch; the
@@ -1992,9 +1996,7 @@ function _model_mesh_curve!(m::GeoModel,curve::Integer,
             "$caller: Curve[$curve] has non-finite geometric length"))
         chord
     elseif kind===:line && _model_line_surely_has_length(m,curve,a,b,t0,t1)
-        # Only the zero test below reads the prepass on such a Line; a
-        # boundary-layer end, the one consumer of its value, integrates.
-        deferred=true
+        # Only the zero test below reads the prepass.
         Inf
     else
         _model_curve_prepass_length(m,curve,t0,t1,options,caller)
@@ -2021,9 +2023,9 @@ function _model_mesh_curve!(m::GeoModel,curve::Integer,
         kind===:line || throw(ArgumentError(
             "$caller: Boundary layer end point should lie on a straight " *
             "line (curve $curve)"))
-        deferred && (length=_model_curve_prepass_length(m,curve,t0,t1,options,caller))
+        chord=_model_point_distance(m.points[a],m.points[b])
         return (Base.inferencebarrier(_model_curve_bl_grade_params)(
-            m,curve,bl_ends[1],bl_ends[2],t0,t1,length,options,caller;
+            m,curve,bl_ends[1],bl_ends[2],t0,t1,chord,options,caller;
             transfinite=spec,_native_producer=_native_producer))::Union{Vector{Float64},_ModelNativeCurveGrade}
     end
     if spec!==nothing

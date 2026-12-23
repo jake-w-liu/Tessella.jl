@@ -997,3 +997,77 @@ Mesh 2;
             ex.model,6,u,positions,"periodic strip")==positions[6][0.5]
     end
 end
+
+# Area, uses of each edge, boundary lines and numbers of nodes, triangles and
+# quadrangles of the surface mesh of a script.
+function _blf_session(source)
+    A=Tessella.API
+    A.initialize()
+    try
+        A.option("General.Terminal",0)
+        path=joinpath(mktempdir(),"layer.geo");write(path,source);A.open(path)
+        A.mesh.generate(2)
+        tags,xyz,_=A.mesh.get_nodes()
+        place=Dict(tag=>(xyz[3i-2],xyz[3i-1]) for (i,tag) in enumerate(tags))
+        uses=Dict{NTuple{2,UInt64},Int}();area=0.0;cells=[0,0]
+        for (kind,_,nodes) in zip(A.mesh.get_elements(2)...),cell in Iterators.partition(nodes,kind==2 ? 3 : 4)
+            cells[kind-1]+=1
+            for k in eachindex(cell)
+                a,b=cell[k],cell[mod1(k+1,length(cell))]
+                uses[minmax(a,b)]=get(uses,minmax(a,b),0)+1
+                area+=(place[a][1]*place[b][2]-place[b][1]*place[a][2])/2
+            end
+        end
+        lines=Set(minmax(l...) for nodes in A.mesh.get_elements(1)[3] for l in Iterators.partition(nodes,2))
+        return area,uses,lines,(length(tags),cells...)
+    finally
+        A.finalize()
+    end
+end
+
+# Layers around a square and a round hole and along the floor of a channel with a
+# step. A fan on a closed run used to leave the core apart from the layer, nodes on
+# arcs were doubled, and Recombine Surface left the core in triangles. Gmsh 4.15.2
+# gives the same nodes, triangles and quadrangles; where it numbers the layer's
+# nodes by address, its count varies and is not used here.
+@testset "meshes of Gmsh around and along a layer: $name" for (name,shape,field,algorithm,counts) in [
+        ("hole",:hole,"",6,(483,726,80)),
+        ("hole, one fan",:hole,"FanPointsList={2};",6,(525,802,84)),
+        ("hole, two crossed fans",:hole,"FanPointsList={2,3};Field[1].FanPointsSizesList={-1,-1};",6,(574,892,88)),
+        ("hole, fan of 4, triangles",:hole,"FanPointsList={2};Field[1].FanPointsSizesList={4};Field[1].Quads=0;",6,(521,962,0)),
+        ("step",:step,"FanPointsList={2};",5,(777,1203,124)),
+        ("step, frontal",:step,"FanPointsList={2};",6,(765,1179,124)),
+        ("step without a fan",:step,"",6,(655,967,120)),
+        ("step, mixed fan",:step,"FanPointsList={2};Field[1].FanPointsSizesList={-2};",6,(735,1121,123)),
+        ("arcs",:arcs,"",6,(377,556,64)),
+        ("arcs, recombined",:arcs,"",6,(370,0,335)),
+        ("hole, recombined",:hole,"FanPointsList={2};",6,(520,0,480)),
+        ("step, recombined",:step,"FanPointsList={2};",6,(822,0,770))]
+    points,surface,walls,ends,area=shape===:hole ?
+        ("Point(1)={0,0,0,.1};Point(2)={1,0,0,.1};Point(3)={1,1,0,.1};Point(4)={0,1,0,.1};" *
+         "Point(5)={-2,-2,0,.5};Point(6)={3,-2,0,.5};Point(7)={3,3,0,.5};Point(8)={-2,3,0,.5};" *
+         "Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};" *
+         "Line(5)={5,6};Line(6)={6,7};Line(7)={7,8};Line(8)={8,5};" *
+         "Curve Loop(1)={5,6,7,8};Curve Loop(2)={1,2,3,4};","{1,2}","{1,2,3,4}","",24) :
+        shape===:arcs ?
+        ("Point(1)={-2,-2,0,.5};Point(2)={3,-2,0,.5};Point(3)={3,2,0,.5};Point(4)={-2,2,0,.5};" *
+         "Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};Point(5)={0,0,0,.1};" *
+         "Point(6)={.5,0,0,.1};Point(7)={0,.5,0,.1};Point(8)={-.5,0,0,.1};Point(9)={0,-.5,0,.1};" *
+         "Circle(10)={6,5,7};Circle(11)={7,5,8};Circle(12)={8,5,9};Circle(13)={9,5,6};" *
+         "Curve Loop(1)={1,2,3,4};Curve Loop(2)={10,11,12,13};","{1,2}","{10,11,12,13}","",
+         20-4sin(pi/16)) :
+        ("Point(1)={0,0,0,.1};Point(2)={2,0,0,.1};Point(3)={2,-1,0,.1};Point(4)={5,-1,0,.1};" *
+         "Point(5)={5,2,0,.4};Point(6)={0,2,0,.4};" *
+         "Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,5};Line(5)={5,6};Line(6)={6,1};" *
+         "Curve Loop(1)={1,2,3,4,5,6};","{1}","{1,2,3}","Field[1].PointsList={1,4};",13)
+    source=points*"Plane Surface(1)=$surface;Mesh.Algorithm=$algorithm;" *
+        (endswith(name,"recombined") ? "Recombine Surface{1};" : "") *
+        "Field[1]=BoundaryLayer;Field[1].CurvesList=$walls;Field[1].Size=.01;Field[1].Ratio=1.2;" *
+        "Field[1].Thickness=.03;Field[1].Quads=1;"*ends*(isempty(field) ? "" : "Field[1]."*field) *
+        "BoundaryLayer Field=1;"
+    total,uses,lines,count=_blf_session(source)
+    @test total≈area rtol=1e-12
+    @test all(((edge,n),)->n==(edge in lines ? 1 : 2),uses)
+    # fused multiply-adds decide ties differently on other processors
+    Sys.ARCH===:x86_64 ? (@test count==counts) : (@test all(abs.(count.-counts).<=counts.÷20))
+end

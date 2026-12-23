@@ -24,7 +24,7 @@ export _gm_sin, _gm_cos, _gm_tan, _gm_asin, _gm_acos, _gm_atan, _gm_atan2,
        _gm_sinh, _gm_cosh, _gm_tanh, _gm_exp, _gm_log, _gm_log10, _gm_pow,
        _gm_sincos,
        _gm87_sin, _gm87_cos, _gm87_exp, _gm87_log, _gm87_pow, _gm87_atan2,
-       _gm87_sincos
+       _gm87_sincos, _gm87_acos
 
 function _gm_mathlib_handle()
     candidates = Sys.isapple()    ? ("libSystem.B.dylib", "libm.dylib") :
@@ -139,7 +139,7 @@ end
 
 _x87_init_consts!()
 
-@inline _x87b(x::Float64) = BigFloat(x; precision=256)
+@inline _x87b(x::Union{Float64,BigFloat}) = BigFloat(x; precision=256)
 @inline _x87e(x::BigFloat) = BigFloat(x; precision=64)  # round to extended
 
 # IEEE remainder `x − q·M` with q = round-to-nearest-even(x/M), computed
@@ -731,6 +731,11 @@ end
     Sys.iswindows() ? _win_atan2(y, x) : _gm_atan2(y, x)
 @inline _gm87_sincos(x::Float64) =
     Sys.iswindows() ? _win_sincos(x) : _gm_sincos(x)
+# mingwex computes the arc cosine as `fpatan` of the root of 1-x^2 and x.
+_gm87_acos(x::Float64) = !Sys.iswindows() ? _gm_acos(x) : abs(x)>1 ? NaN :
+    let b=_x87b(x)
+        Float64(_x87e(atan(_x87b(_x87e(sqrt(_x87b(_x87e(1-_x87e(b*b)))))),b)))
+    end
 
 # `sscanf("%lf")` / `fscanf("%lf")` as Gmsh 4.15.2's Windows build does it.
 # That build (MinGW-w64, ANSI stdio) converts the decimal to the 80-bit long

@@ -1078,7 +1078,8 @@ function (background::_GmshNativeSurfaceBackground)(u,v)
     return background.background(_surface_metric_lift(background.frame,u,v)...)
 end
 
-function _gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded_points)
+function _gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded_points;
+                                           floors=source.boundaries)
     sizes=fill(-1.0,T.nreal)
     for triangle in eachindex(T.alive)
         inside[triangle] || continue
@@ -1097,7 +1098,7 @@ function _gmsh_native_surface_vertex_sizes(T,inside,source,m,embedded_points)
         row=source.point_positions[point]
         sizes[row]=min(sizes[row],_model_vertex_lc(m,point))
     end
-    for (a,b) in source.boundaries
+    for (a,b) in floors
         half=0.5*Mesh2D._gmsh_norm3(Mesh2D._gmsh_sub3(source.world[a],source.world[b]))
         sizes[a]<half && (sizes[a]=half)
         sizes[b]<half && (sizes[b]=half)

@@ -10044,16 +10044,17 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         if use_source
             lower_input,lower_limit=_gmsh_native_surface_lower_input(
                 m,options,_mesh_input,_mesh_node_high_water,caller)
-            isempty(constraints) || _bl_periodic_source_positions!(
-                periodic_positions,m,constraints,lower_input,caller)
+            _bl_source_positions!(periodic_positions,m,t,constraints,lower_input,caller)
         end
-        local bl_owners,bl_params
+        local bl_owners,bl_params,bl_nodes
         for pass in 1:npasses
-            mesh,bl_owners,bl_params=((Base.inferencebarrier(_model_bl_surface_mesh)(
+            mesh,bl_owners,bl_params,bl_nodes=((Base.inferencebarrier(_model_bl_surface_mesh)(
                 m,t,bl_specs,forced,param_sizes,plane,caller;
+                _source=use_source ? (lower_input,lower_limit) : (nothing,UInt64(0)),
                 _periodic_positions=periodic_positions,uv=uv,
                 dropped_curves=bl_dropped,size_field,options,
-                algorithm=_surface_mesh_algorithm(m,t)))::Tuple{Union{Mesh, MixedMesh}, Vector{Tuple{Int, Int32}}, NodeParameterColumn})
+                algorithm=_surface_mesh_algorithm(m,t)))::Tuple{Union{Mesh, MixedMesh},
+                    Vector{Tuple{Int, Int32}}, NodeParameterColumn, NamedTuple})
             isempty(constraints) && break
             _synchronize_periodic_parameters!(
                 forced,m,mesh,constraints,t,periodic_positions) || break
@@ -10066,7 +10067,8 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         end
         get(m.meshing.reverse,(2,t),false) &&
             (mesh=_reversed_surface_mesh(mesh,caller,t))
-        mesh=_model_surface_boundary_writeback!(m,t,mesh,caller)
+        # With a source the nodes on the Curves are its nodes already.
+        use_source || (mesh=_model_surface_boundary_writeback!(m,t,mesh,caller))
         _validate_surface_embeddings(m,mesh,
             get(m.embeds,(2,t),NTuple{2,Int}[]),caller;surface=t)
         diagnostic=validate(mesh)
@@ -10078,9 +10080,18 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
             # the planar native path — while strip/fill vertices mint fresh
             # labels off the authority's high water.
             product=_bl_surface_production(m,t,mesh,bl_owners,bl_params,
-                                            lower_input,lower_limit,caller)
+                                            lower_input,lower_limit,caller;
+                                            bl_nodes.numbers,bl_nodes.last_number)
+            _model_surface_recombined(m,t) && (product=_bl_recombined(m,t,product,bl_nodes.places,
+                _bl_embedded_edges(m,t,mesh,forced,periodic_positions,caller),uv,options,caller))
             isempty(constraints) || _bl_periodic_curve_chains!(product,m,constraints,caller)
             return _recombine3d_fold_surface_part(m,t,product)
+        end
+        if _model_surface_recombined(m,t) && options!==nothing
+            product=_bl_surface_production(m,t,mesh,bl_owners,bl_params,nothing,UInt64(0),caller;
+                                           bl_nodes.numbers,bl_nodes.last_number)
+            mesh=_bl_recombined(m,t,product,bl_nodes.places,
+                _bl_embedded_edges(m,t,mesh,forced,periodic_positions,caller),uv,options,caller).mesh
         end
         return _recombine3d_fold_surface_part(m,t,mesh)
     end
