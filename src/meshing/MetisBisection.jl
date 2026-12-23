@@ -12,6 +12,7 @@ module MetisBisection
 # METIS 5 copy in contrib/metis that Gmsh builds: METIS_PartGraphRecursive with
 # the PMETIS settings of SetupCtrl (rtype FM, ctype SHEM, iptype GROW, ncuts 1,
 # niter 10, ufactor 1, CoarsenTo 20, no2hop 0, objtype CUT), single constraint.
+# MetisKway.jl adds METIS_PartGraphKway.
 #
 # Build facts reproduced here:
 # - idx_t is 64-bit (HAVE_64BIT_SIZE_T), real_t is 32-bit float; every
@@ -316,6 +317,7 @@ mutable struct _MGCtrl
     ubfactor::Float32
     pijbm::Vector{Float32}
     no2hop::Bool
+    ncuts::Int
 end
 
 # ---------------------------------------------------------------------------
@@ -1057,11 +1059,25 @@ end
 function _mg_multilevel_bisect!(ctrl::_MGCtrl,g::_MGGraph,ntp::NTuple{2,Float32})
     ctrl.pijbm[1]=g.invtvwgt/ntp[1]
     ctrl.pijbm[2]=g.invtvwgt/ntp[2]
-    cg=_mg_coarsen(ctrl,g)
-    niparts=cg.nvtxs<=ctrl.CoarsenTo ? 5 : 7
-    _mg_init2way!(ctrl,cg,ntp,niparts)
-    _mg_refine2way!(ctrl,g,cg,ntp)
-    return g.mincut
+    bestcut=0; bestbalance=0f0; bestwhere=Int[]
+    for cut in 1:ctrl.ncuts
+        cg=_mg_coarsen(ctrl,g)
+        niparts=cg.nvtxs<=ctrl.CoarsenTo ? 5 : 7
+        _mg_init2way!(ctrl,cg,ntp,niparts)
+        _mg_refine2way!(ctrl,g,cg,ntp)
+        balance=_mg_load_imbalance_diff(g,ctrl.pijbm,ctrl.ubfactor)
+        if cut==1 || (balance<=0.0005 && bestcut>g.mincut) ||
+                (bestbalance>0.0005 && balance<bestbalance)
+            bestcut=g.mincut; bestbalance=balance
+            cut<ctrl.ncuts && (bestwhere=copy(g.where))
+        end
+        bestcut==0 && break
+    end
+    if bestcut!=g.mincut
+        copyto!(g.where,bestwhere)
+        _mg_compute_2way_params!(g)
+    end
+    return bestcut
 end
 
 function _mg_split!(g::_MGGraph)
@@ -1142,7 +1158,7 @@ function _mg_part_graph_recursive(xadj::Vector{Int64},adjncy::Vector{Int64},
     nvtxs=length(xadj)-1
     rng=_MGRand(UInt32(4321))
     ubf=Float32(Float64(Float32(1.0+0.001*1))+0.0000499)
-    ctrl=_MGCtrl(rng,10,20,0,ubf,zeros(Float32,2),false)
+    ctrl=_MGCtrl(rng,10,20,0,ubf,zeros(Float32,2),false,1)
     tpwgts=fill(Float32(1.0/nparts),nparts)
     g=_MGGraph(nvtxs,copy(xadj),copy(vwgt),adjncy.+1,ones(Int,length(adjncy)))
     g.label=collect(1:nvtxs)
@@ -1150,5 +1166,7 @@ function _mg_part_graph_recursive(xadj::Vector{Int64},adjncy::Vector{Int64},
     _mg_rb!(ctrl,g,nparts,part,tpwgts,0,0)
     return part
 end
+
+include("MetisKway.jl")
 
 end # module MetisBisection

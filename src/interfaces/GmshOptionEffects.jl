@@ -74,7 +74,6 @@ const _OPTIONS_WITHOUT_EFFECT=Dict{String,String}(
     "Mesh.QuadqsSizemapMethod"=>"there is no quasi-structured quadrangle mesher",
     "Mesh.QuadqsTopologyOptimizationMethods"=>"there is no quasi-structured quadrangle mesher",
     "Mesh.QuasiTransfinite"=>"opposite sides need the same number of nodes",
-    "Mesh.ReparamMaxTriangles"=>"patches have no limit",
     "Mesh.SaveWithoutOrphans"=>"MSH files keep entities that bound nothing",
     "Mesh.StlRemoveBadTriangles"=>"STL files are read as they are",
     "Mesh.ToleranceInitialDelaunay"=>"the initial tetrahedra always use the default",

@@ -681,10 +681,9 @@ function _geo_match_install!(m::GeoModel,context,incoming::MixedMesh,
         end
     end
     done=previous===nothing ? Set{Tuple{Int,Int32}}() : copy(previous.done)
-    union!(done,rebound.entity_data.node_entities)
-    for (block,owners) in zip(rebound.blocks,rebound.entity_data.block_entities)
-        union!(done,((msh_dimension(block.msh),owner) for owner in owners))
-    end
+    # A copied mesh leaves the generation status of its entity as it was
+    # (`GeomMeshMatcher::match` never sets it): entities that Tessella has not
+    # meshed itself are meshed again by the next generation.
     ranks=previous===nothing ? UInt64[] : copy(previous.private_rank)
     if actual_remap===nothing
         next_rank=maximum(ranks;init=UInt64(0))

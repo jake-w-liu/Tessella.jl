@@ -12,7 +12,7 @@
 # stack MLine it builds for every triangle edge it looks up), so the new
 # points and curves start well above the mesh's last element (t13: 8997).
 
-using ..MetisBisection: _mg_part_graph_recursive
+using ..MetisBisection: _mg_part_graph_kway
 
 const _CF_Edge = NTuple{2,UInt64}
 
@@ -173,124 +173,163 @@ function _cf_set_record_nodes!(record::DiscreteEntity, tags::Vector{UInt64}, coo
     return record
 end
 
-# isTriangulationParametrizable. The harmonic chart needs an exterior loop:
-# the boundary of a connected piece is a collection of simple loops, and
+# isTriangulationParametrizable: the number of parts to split these triangles
+# into, 1 when they can have a chart. The harmonic chart needs an exterior
+# loop: the boundary of a connected piece is a collection of simple loops, and
 # capping those loops gives a sphere. In particular a closed shell needs a
 # seam even if it has sharp edges. Open genus-zero surfaces may have holes,
 # but a piece whose chart shrinks a triangle to nothing (the inner half of a
 # torus around its hole) is no good to mesh on, nor is one of more than
 # `Mesh.ReparamMaxTriangles` triangles.
-const _CF_MAX_TRIANGLES = 250000
-function _cf_can_parametrize(members, index, neighbours, triangles, coords)
-    length(members) > _CF_MAX_TRIANGLES && return false
+function _cf_chart_parts(members, triangles, coords, max_triangles)
+    if max_triangles > 1 && length(members) > max_triangles
+        parts = length(members) ÷ (max_triangles - 1) + 1
+        parts > 1 && return parts
+    end
     vertices = Set{UInt64}()
-    boundary = _CF_Edge[]
+    edges = Dict{_CF_Edge,Int}()
     for t in members
         e = triangles[t][2]
-        for (k, (a, b)) in enumerate(_cf_local_edges(3))
+        for (a, b) in _cf_local_edges(3)
             push!(vertices, e[a])
-            other = neighbours[t][k]
-            if other == 0 || index[other] == 0
-                push!(boundary, (e[a], e[b]))
-            end
+            key = _cf_key(e[a], e[b])
+            edges[key] = get(edges, key, 0) + 1
         end
     end
-    isempty(boundary) && return false
+    boundary = _CF_Edge[key for (key, count) in edges if count == 1]
+    isempty(boundary) && return 2
     loops = _discrete_face_sort_edge_consecutive(boundary)
-    loops === nothing && return false
-    all(loop -> length(loop) >= 4 && first(loop) == last(loop), loops) || return false
+    loops === nothing && return 2
+    all(loop -> length(loop) >= 4 && first(loop) == last(loop), loops) || return 2
     # 2E = 3F + number of boundary edges.
-    2 * (length(vertices) + length(loops)) - length(members) - length(boundary) == 4 || return false
+    2 * (length(vertices) + length(loops)) - length(members) - length(boundary) == 4 || return 2
     chart, _ = _discrete_face_compute_parametrization(
         NTuple{3,UInt64}[(e = triangles[t][2]; (e[1], e[2], e[3])) for t in members], coords)
     # Without a chart Gmsh has no triangle to reject either.
-    chart === nothing && return true
+    chart === nothing && return 1
     _, uv, cells = chart
     return all(cells) do (a, b, c)
         p, q, r = uv[a], uv[b], uv[c]
         abs((q[1] - p[1]) * (r[2] - p[2]) - (q[2] - p[2]) * (r[1] - p[1])) >= 1e-8
-    end
+    end ? 1 : 2
 end
 
-# Build a dual graph in the same depth-first order as the face walk below.
-# Both the offsets and the neighbours passed to the partitioner are zero-based.
-function _cf_bisect(members, index, neighbours)
+# PartitionFaceMinEdgeLength: METIS splits the dual graph along short edges.
+# Returns the 0-based part of each triangle. `extent` is the size of the model.
+function _cf_partition(members, triangles, coords, parts::Int, extent::Float64)
     n = length(members)
-    offsets = zeros(Int64, n + 1)
-    adjacent = Int64[]
-    sizehint!(adjacent, 3n)
+    sides = Tuple{_CF_Edge,Int}[]
+    sizehint!(sides, 3n)
     for (i, t) in enumerate(members)
-        for other in neighbours[t]
-            other != 0 && index[other] > 0 && push!(adjacent, index[other] - 1)
+        e = triangles[t][2]
+        for (a, b) in _cf_local_edges(3)
+            push!(sides, (_cf_key(e[a], e[b]), i))
+        end
+    end
+    sort!(sides; by=first, alg=Base.Sort.MergeSort)
+    neighbours = [Tuple{Int,Float64}[] for _ in 1:n]
+    shortest = Inf
+    k = 1
+    while k < length(sides)
+        edge, i = sides[k]
+        if edge == sides[k + 1][1]
+            j = sides[k + 1][2]
+            p, q = coords[edge[1]], coords[edge[2]]
+            len = sqrt((p[1] - q[1])^2 + (p[2] - q[2])^2 + (p[3] - q[3])^2)
+            shortest = min(shortest, len)
+            push!(neighbours[i], (j, len)); push!(neighbours[j], (i, len))
+            k += 1
+        end
+        k += 1
+    end
+    offsets = zeros(Int64, n + 1); adjacent = Int64[]; weights = Int64[]
+    for i in 1:n
+        for (j, len) in neighbours[i]
+            push!(adjacent, j - 1)
+            # Coincident nodes give no scale for the lengths.
+            push!(weights, shortest > 0 ? trunc(Int64, len / shortest * 10) : 1)
         end
         offsets[i + 1] = length(adjacent)
     end
-    side = _mg_part_graph_recursive(offsets, adjacent, ones(Int64, n), 2)
-    # A minimum cut can leave a tiny, densely connected shell in one part.
-    # Always shrink both subproblems, including a four-triangle tetrahedron.
-    if all(==(first(side)), side)
-        for i in eachindex(side)
-            side[i] = i <= n ÷ 2 ? 0 : 1
-        end
+    tolerance = 1.02f0
+    while true
+        part = _mg_part_graph_kway(offsets, adjacent, ones(Int64, n), weights, parts, tolerance)
+        all(==(first(part)), part) || return part
+        tolerance = Float32(tolerance - (1.0 - tolerance) * 0.5)
+        # Gmsh stops here with one part and would split the same triangles
+        # forever: halve them.
+        tolerance > extent && return Int64[i <= n ÷ 2 ? 0 : 1 for i in 1:n]
     end
-    return side
 end
 
-function _cf_parametrization_cuts!(lines, triangles, tris, coords, next_element)
-    neighbours = Vector{NTuple{3,Int}}(undef, length(triangles))
-    for t in eachindex(triangles)
+# makePartitionSimplyConnected: the pieces connected through edges, each
+# sorted by element number.
+function _cf_connected_pieces(members, triangles)
+    owners = Dict{_CF_Edge,Tuple{Int,Int}}()
+    for t in members
         e = triangles[t][2]
-        neighbours[t] = ntuple(3) do k
-            a, b = _cf_local_edges(3)[k]
-            owners = tris[_cf_key(e[a], e[b])]
-            length(owners) == 2 || return 0
-            owners[1] == t ? owners[2] : owners[1]
+        for (a, b) in _cf_local_edges(3)
+            key = _cf_key(e[a], e[b])
+            pair = get(owners, key, nothing)
+            owners[key] = pair === nothing ? (t, 0) : (pair[1], t)
         end
     end
-    # Partition before applying the angle cuts. A part can contain multiple
-    # connected pieces, each of which needs its own topology check.
-    index = zeros(Int, length(triangles))
-    pending = [collect(eachindex(triangles))]
-    stack = Int[]
-    while !isempty(pending)
-        part = pop!(pending)
-        for t in part
-            index[t] = -1
+    pieces = Vector{Int}[]
+    seen = Set{Int}()
+    for seed in members
+        seed in seen && continue
+        push!(seen, seed)
+        piece = [seed]; next = 1
+        while next <= length(piece)
+            t = piece[next]; next += 1
+            e = triangles[t][2]
+            for (a, b) in _cf_local_edges(3)
+                first_, second_ = owners[_cf_key(e[a], e[b])]
+                other = t == first_ ? second_ : t == second_ ? first_ : 0
+                (other == 0 || other in seen) && continue
+                push!(seen, other); push!(piece, other)
+            end
         end
-        for seed in part
-            index[seed] == -1 || continue
-            members = Int[]
-            push!(stack, seed)
-            index[seed] = -2
-            while !isempty(stack)
-                t = pop!(stack)
-                push!(members, t)
-                index[t] = length(members)
-                for other in neighbours[t]
-                    if other != 0 && index[other] == -1
-                        push!(stack, other)
-                        index[other] = -2
-                    end
-                end
+        push!(pieces, sort!(piece; by=t -> triangles[t][1]))
+    end
+    return pieces
+end
+
+# computeEdgeCut: lines between the pieces of each Surface that can have a
+# chart. It comes before the cuts at sharp edges and does not know them.
+function _cf_parametrization_cuts!(lines, triangles, coords, next_element, max_triangles)
+    corners = [extrema(p[axis] for p in values(coords)) for axis in 1:3]
+    extent = sqrt(sum((high - low)^2 for (low, high) in corners))
+    faces = Tuple{Tuple{Int,Int},Vector{Int}}[]
+    for t in eachindex(triangles)
+        key = triangles[t][3]
+        (isempty(faces) || last(faces)[1] != key) && push!(faces, (key, Int[]))
+        push!(last(faces)[2], t)
+    end
+    chart = zeros(Int, length(triangles)); charts = 0
+    for (_, members) in faces
+        pending = [members]
+        while !isempty(pending)
+            piece = pop!(pending)
+            parts = _cf_chart_parts(piece, triangles, coords, max_triangles)
+            if parts == 1
+                charts += 1
+                chart[piece] .= charts
+                continue
             end
-            if length(members) > 1 && !_cf_can_parametrize(members, index, neighbours, triangles, coords)
-                side = _cf_bisect(members, index, neighbours)
-                children = (Int[], Int[])
-                for (i, t) in enumerate(members)
-                    push!(children[side[i] + 1], t)
-                    e = triangles[t][2]
-                    for (k, other) in enumerate(neighbours[t])
-                        other != 0 && index[other] > i && side[index[other]] != side[i] || continue
-                        a, b = _cf_local_edges(3)[k]
-                        key = _cf_key(e[a], e[b])
-                        get!(lines, key, (e[a], e[b]))
-                        next_element()
-                    end
-                end
-                append!(pending, children)
+            part = _cf_partition(piece, triangles, coords, parts, extent)
+            for p in 0:parts-1
+                append!(pending, _cf_connected_pieces(piece[part .== p], triangles))
             end
-            for t in members
-                index[t] = 0
+        end
+        found = Dict{_CF_Edge,Int}()
+        for t in sort(members; by=t -> triangles[t][1])
+            e = triangles[t][2]
+            for (a, b) in _cf_local_edges(3)
+                key = _cf_key(e[a], e[b])
+                get!(found, key, chart[t]) == chart[t] && continue
+                get!(lines, key, (e[a], e[b]))
+                next_element()
             end
         end
     end
@@ -298,7 +337,8 @@ function _cf_parametrization_cuts!(lines, triangles, tris, coords, next_element)
 end
 
 function _classify_faces_gmsh!(m::GeoModel, angle::Float64, include_boundary::Bool,
-                               curve_angle::Float64, for_reparametrization::Bool)
+                               curve_angle::Float64, for_reparametrization::Bool,
+                               max_triangles::Int)
     records = _discrete_mesh_records_model(m)
     # The chart partitioner only walks linear triangles. Keep mixed and
     # higher-order records together in the general classifier.
@@ -397,7 +437,8 @@ function _classify_faces_gmsh!(m::GeoModel, angle::Float64, include_boundary::Bo
         end
     end
     isempty(triangles) && return false
-    for_reparametrization && _cf_parametrization_cuts!(lines, triangles, tris, coords, next_element)
+    for_reparametrization && _cf_parametrization_cuts!(lines, triangles, coords, next_element,
+        max_triangles)
     touched = sort!(collect(eachindex(triangles)); by=t -> triangles[t][1])
     touched_set = Set(touched)
     order = Dict(t => i for (i, t) in enumerate(touched))

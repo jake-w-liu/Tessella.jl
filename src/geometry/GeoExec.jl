@@ -12873,7 +12873,9 @@ function _geo_exec_classify_surfaces!(m::GeoModel,rest::AbstractString,
     _geo_require_statement_end(rest,caller)
     classify_surfaces!(m;angle=values[1],boundary=!iszero(values[2]),
                        for_reparametrization=!iszero(values[3]),
-                       curve_angle=length(values)==4 ? values[4] : pi)
+                       curve_angle=length(values)==4 ? values[4] : pi,
+                       max_triangles=Int(something(_geo_option_number(context,
+                           "Mesh",0,"ReparamMaxTriangles"),250000)))
     return nothing
 end
 

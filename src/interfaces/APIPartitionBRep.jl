@@ -1172,7 +1172,8 @@ function _partition_brep_production_plan(model,cached,class,count,assignment,cal
     _dim01_reconcile_records!(staged,declarations,target,identities;runtime_parameters=data.node_parametric)
     previous=model.meshing.mesh_authority
     ranks=previous!==nothing && previous.mesh===cached ? previous.private_rank : collect(UInt64,1:nnodes(target))
-    staged.meshing.mesh_authority=Model._model_mesh_authority(target;caller,private_rank=ranks)
+    staged.meshing.mesh_authority=Model._model_mesh_authority(target,
+        Model._model_partition_done(previous,part_entities);caller,private_rank=ranks)
     cell_map=Dict(uid=>uid for uid in source.public.element_tags)
     return (;model=staged,mesh=target,class=_higher_classification_from_data(target,caller),
         authority=Set{Tuple{Int,Int32}}((dim,Int32(tag)) for (dim,tag) in declarations),
@@ -1740,7 +1741,8 @@ function _partition_surface_production_plan(model,cached,class,count,assignment,
     _dim01_reconcile_records!(staged,declarations,target,identities;runtime_parameters=data.node_parametric)
     previous=model.meshing.mesh_authority
     ranks=previous!==nothing && previous.mesh===cached ? previous.private_rank : collect(UInt64,1:nnodes(target))
-    staged.meshing.mesh_authority=Model._model_mesh_authority(target;caller,private_rank=ranks)
+    staged.meshing.mesh_authority=Model._model_mesh_authority(target,
+        Model._model_partition_done(previous,part_entities);caller,private_rank=ranks)
     cell_map=Dict(uid=>uid for uid in source.public.element_tags)
     return (;model=staged,mesh=target,class=_higher_classification_from_data(target,caller),
         authority=Set{Tuple{Int,Int32}}((dim,Int32(tag)) for (dim,tag) in declarations),

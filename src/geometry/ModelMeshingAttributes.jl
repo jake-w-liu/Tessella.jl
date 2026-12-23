@@ -1779,7 +1779,7 @@ end
 
 """
     classify_surfaces!(model; angle, boundary, for_reparametrization,
-                       curve_angle)
+                       curve_angle, max_triangles)
 
 Classify the discrete surface mesh into patches whose adjacent elements meet
 at a dihedral angle below `angle` (radians), matching Gmsh's
@@ -1792,11 +1792,12 @@ stay on their patch record. Chains split further where consecutive boundary
 edges meet above `curve_angle`. Triangle patches retain boundary and
 non-manifold edges even with `boundary=false`. With `for_reparametrization=true`,
 triangulated shells are split into patches with exterior loops suitable for
-surface charts. Source entities whose elements were fully redistributed are
+surface charts, of at most `max_triangles` triangles
+(`Mesh.ReparamMaxTriangles`). Source entities whose elements were fully redistributed are
 removed.
 """
 function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
-                            for_reparametrization=false,curve_angle=pi)
+                            for_reparametrization=false,curve_angle=pi,max_triangles=250000)
     caller="classify_surfaces!"
     for (value,name) in ((angle,"angle"),(curve_angle,"curve_angle"))
         (value isa Real && !(value isa Bool) && isfinite(value)) ||
@@ -1807,7 +1808,7 @@ function classify_surfaces!(m::GeoModel;angle=40*pi/180,boundary=true,
         "$caller: for_reparametrization must be Bool"))
     _find_discrete_curvatures!(m)
     if _classify_faces_gmsh!(m, Float64(angle), boundary, Float64(curve_angle),
-                             for_reparametrization)
+                             for_reparametrization,Int(max_triangles))
         _cf_publish_new_elements!(m)
         _classify_republish_mesh!(m)
         return nothing

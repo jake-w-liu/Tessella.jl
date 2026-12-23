@@ -555,7 +555,12 @@ function _mixed_refine_detached(m,cached::MixedMesh,stored_class,max_nodes,max_c
     end
     catalog=_cache_catalog(quadratic,quadclass)
     child_tags=tagged ? Dict{UInt64,Vector{UInt64}}() : nothing
-    for (bi,(input,_,_,support,parent_owners)) in enumerate(catalog)
+    # Split into quadrangles or hexahedra, the cells of these types come first
+    # (meshRefine.cpp appends the parts of the others to theirs).
+    parents=split==0 ? collect(eachindex(catalog)) :
+        sort!(collect(eachindex(catalog));by=bi->!(linear.blocks[bi].msh in (3,5)))
+    for bi in parents
+        _,_,_,support,parent_owners=catalog[bi]
         original=linear.blocks[bi]
         extras===nothing || isempty(extras[bi]) || (support=vcat(support,extras[bi]))
         for parent in axes(support,2)

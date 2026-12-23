@@ -8073,7 +8073,8 @@ function _classify_surfaces(angle=40*pi/180,boundary=true,
         current=_model_locked()
         classify_surfaces!(current;angle=Float64(angle),
                          boundary=flag1,for_reparametrization=flag2,
-                         curve_angle=Float64(curve_angle))
+                         curve_angle=Float64(curve_angle),
+                         max_triangles=Int(OPTIONS["Mesh.ReparamMaxTriangles"]))
         if publish
             # Discrete entities are already live. Reserve their tags in the
             # built-in kernel as well, so new GEO records cannot collide.

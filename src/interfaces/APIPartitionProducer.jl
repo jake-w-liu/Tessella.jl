@@ -413,7 +413,8 @@ function _partition_tet_production_plan(model,cached,class,count,assignment,call
     authority=Set{Tuple{Int,Int32}}((dim,Int32(tag)) for (dim,tag) in declarations)
     previous=model.meshing.mesh_authority
     ranks=previous!==nothing && previous.mesh===cached ? previous.private_rank : collect(UInt64,1:nnodes(target))
-    staged.meshing.mesh_authority=Model._model_mesh_authority(target;caller,private_rank=ranks)
+    staged.meshing.mesh_authority=Model._model_mesh_authority(target,
+        Model._model_partition_done(previous,part_entities);caller,private_rank=ranks)
     cell_map=Dict(uid=>uid for uid in source.public.element_tags)
     return (;model=staged,mesh=target,class=rebound,authority,
         max_node_tag=NODE_TAG_MAX[],max_element_tag=maximum_uid,

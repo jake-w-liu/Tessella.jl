@@ -797,7 +797,8 @@ function _partition_gmsh_publish(model,cached,class,count,g::_GPModel,node_owner
     identities=Dict(uid=>uid for uid in public.node_tags)
     declarations=union(Set(keys(global_entities)),Set(keys(part_entities)))
     _dim01_reconcile_records!(staged, declarations, target, identities; runtime_parameters=parameters)
-    staged.meshing.mesh_authority=Model._model_mesh_authority(target;caller,
+    staged.meshing.mesh_authority=Model._model_mesh_authority(target,
+        Model._model_partition_done(model.meshing.mesh_authority,part_entities);caller,
         private_rank=collect(UInt64,1:nnodes(target)))
     cell_map=Dict(uid=>uid for uid in public.element_tags)
     return (;model=staged,mesh=target,class=_import_classification(target, parameters, caller),

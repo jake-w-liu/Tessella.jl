@@ -626,11 +626,22 @@ function _mixed_quadratic_plane_quad_center(model,points,owners,parameters,nodes
     return ((values[1],values[2],values[3]),parameter)
 end
 
+# One coordinate of a centre node as meshRefine.cpp computes it: a cell's
+# barycenter is the mean of its order-two nodes, which on a curved boundary is
+# not that of its corners, and a face's is the mean of its corners. A linear
+# order-two triangle is evaluated at its centre instead.
+function _mixed_centre_coordinate(points,coords,cell,support,nprimary,evaluate,axis)
+    length(support)==nprimary || return sum(coords[axis,cell[row]] for row in support)/length(support)
+    evaluate && return sum((row<=3 ? -1/9 : 4/9)*points[node][axis] for (row,node) in enumerate(cell))
+    return sum(points[node][axis] for node in cell)*(1.0/length(cell))
+end
+
 # `extra(msh)` lists further supports of an element type as (row, weight)
 # stencils over its primary rows: the face and cell centres Gmsh's
-# meshRefine.cpp adds when it splits into quadrangles or hexahedra. Their nodes
-# are returned per block, after the order-two blocks, and shared through the
-# same weighted support identities.
+# meshRefine.cpp adds when it splits into quadrangles or hexahedra. They come
+# after every order-two node, as Gmsh subdivides once the whole mesh has order
+# two. Their nodes are returned per block, after the order-two blocks, and
+# shared through the same weighted support identities.
 function _mixed_quadratic_cache(input_mesh,input_class,caller;
         node_max=NODE_TAG_MAX[],model=nothing,linear=false,cell_order=false,extra=nothing)
     mesh,class=_mixed_prune_unused(input_mesh,input_class)
@@ -650,16 +661,22 @@ function _mixed_quadratic_cache(input_mesh,input_class,caller;
     entity_nodes=Ref{Union{Nothing,Vector{Tuple{Tuple{Int,Int32},Set{Int}}}}}(nothing)
     blocks=ElementBlock[];owners=Dict{Int,Vector{Int32}}()
     extras=Matrix{Int32}[]
-    for (bi,(msh,dim,_,cells,cell_owners)) in enumerate(_cache_catalog(mesh,class))
+    tables=Matrix{Int32}[]
+    catalog=_cache_catalog(mesh,class)
+    for centres in (extra===nothing ? (false,) : (false,true)),
+            (bi,(msh,dim,_,cells,cell_owners)) in enumerate(catalog)
         family=msh_spec(msh).family
         target=family===:pnt ? 15 : msh_type(family,2)
         reference=Elements.lagrange_nodes(target)
         nprimary=size(cells,1)
         added=extra===nothing ? () : extra(Int(msh))
         nlagrange=size(reference,2)
-        nodes=Matrix{Int32}(undef,nlagrange+length(added),size(cells,2))
-        nodes[1:nprimary,:]=cells
-        slots=nprimary+1:nlagrange+length(added)
+        if !centres
+            push!(tables,Matrix{Int32}(undef,nlagrange+length(added),size(cells,2)))
+            tables[bi][1:nprimary,:]=cells
+        end
+        nodes=tables[bi]
+        slots=centres ? (nlagrange+1:nlagrange+length(added)) : (nprimary+1:nlagrange)
         interpolants=map(slots) do slot
             if slot>nlagrange
                 stencil=added[slot-nlagrange]
@@ -699,7 +716,7 @@ function _mixed_quadratic_cache(input_mesh,input_class,caller;
                 # half-weight terms have the same key exactly when they have
                 # the same two rows.)
                 packed=UInt64(0)
-                first_row,second_row=edge_rows[slot-nprimary]
+                first_row,second_row=edge_rows[slot-first(slots)+1]
                 if first_row!=0
                     low,high=minmax(cell_rows[first_row,column],cell_rows[second_row,column])
                     packed=(UInt64(low)<<32)|UInt64(high)
@@ -709,7 +726,7 @@ function _mixed_quadratic_cache(input_mesh,input_class,caller;
                         continue
                     end
                 end
-                weights,support=interpolants[slot-nprimary]
+                weights,support=interpolants[slot-first(slots)+1]
                 terms=sort!([(cells[j,column],Float64(weights[j])) for j in support])
                 key=Tuple(terms)
                 node=get!(keys,key) do
@@ -726,6 +743,10 @@ function _mixed_quadratic_cache(input_mesh,input_class,caller;
                             a=mesh.coords[axis,cells[directed[1],column]]
                             b=mesh.coords[axis,cells[directed[2],column]]
                             a+(b-a)*weights[directed[2]]
+                        elseif centres && allequal(term->term[2],terms)
+                            _mixed_centre_coordinate(points,mesh.coords,
+                                @view(nodes[1:nlagrange,column]),support,nprimary,
+                                linear && family===:tri,axis)
                         else
                             sum(weight*mesh.coords[axis,n] for (n,weight) in terms)
                         end
@@ -827,13 +848,13 @@ function _mixed_quadratic_cache(input_mesh,input_class,caller;
                 nodes[slot,column]=node
                 packed==0 || (edge_nodes[packed]=node)
         end
-        if isempty(added)
-            push!(blocks,ElementBlock(target,nodes,mesh.blocks[bi].tags))
+        if centres
+            push!(extras,nodes[slots,:])
         else
-            push!(blocks,ElementBlock(target,nodes[1:nlagrange,:],mesh.blocks[bi].tags))
+            push!(blocks,ElementBlock(target,isempty(added) ? nodes : nodes[1:nlagrange,:],
+                mesh.blocks[bi].tags))
+            append!(get!(()->Int32[],owners,target),cell_owners)
         end
-        push!(extras,nodes[nlagrange+1:end,:])
-        append!(get!(()->Int32[],owners,target),cell_owners)
     end
     coords=Matrix{Float64}(undef,3,length(points))
     for (node,p) in enumerate(points),axis in 1:3

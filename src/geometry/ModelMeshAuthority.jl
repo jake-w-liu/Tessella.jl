@@ -1488,15 +1488,20 @@ end
 
 # Attached cells can survive a geometry edit or a merge. A single meshed
 # volume must not skip the curve and surface passes for a newly added one.
+# As in Gmsh, a Volume counts by its cells alone, whoever made them (a merged
+# mesh does not mark its entities as done); Curves and Surfaces count when
+# generate has made their meshes. `have` lists the owners of cells outside
+# the discrete entities.
 function _model_completed_dimension(m,entities,have,done,only_visible)
     for dim in (3,2,1)
-        have[dim+1]>0 || continue
+        any(owner->owner[1]==dim,have) || continue
         complete=true
         for (edim,tag) in entities
             edim==dim || continue
             dim==3 && haskey(m.discrete,(dim,tag)) && continue
             only_visible && model_entity_visibility(m,dim,tag)==0 && continue
-            if !((dim,Int32(tag)) in done)
+            owner=(dim,Int32(tag))
+            if !(owner in done || dim==3 && owner in have)
                 complete=false
                 break
             end
@@ -1504,6 +1509,16 @@ function _model_completed_dimension(m,entities,have,done,only_visible)
         complete && return dim
     end
     return -1
+end
+
+# The completed entities after PartitionMesh: its new Surfaces start as done
+# (`discreteFace` in Gmsh), its new Curves do not.
+function _model_partition_done(previous,part_entities)
+    done=previous===nothing ? Set{Tuple{Int,Int32}}() : copy(previous.done)
+    for (dim,tag) in keys(part_entities)
+        dim==2 && push!(done,(2,Int32(tag)))
+    end
+    return done
 end
 
 @inline function _model_mesh_generation_phases(dimension::Int,status::Int)

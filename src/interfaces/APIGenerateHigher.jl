@@ -202,16 +202,15 @@ function _higher_index_candidates(index::_HigherAssemblyIndex,assembly,owner,ini
 end
 
 # The highest dimension that is completely meshed, as Gmsh's `getMeshStatus`,
-# counted on the assembly: cells per dimension outside discrete entities, the
-# completed entities and the Point-owned nodes. A plan asks it once, before
+# counted on the assembly: the owners of cells outside discrete entities (the
+# entities of a partition are not discrete here), the completed entities and
+# the Point-owned nodes. A plan asks it once, before
 # its first pass; building a whole authority for three numbers copied and
 # checked every node and cell of the previous mesh.
 function _higher_assembly_status(assembly,m,entities,done;only_visible=false)
-    have=zeros(Int,4)
-    for cell in assembly.cells
-        dimension=msh_dimension(cell.msh)
-        haskey(m.discrete,(dimension,Int(cell.owner[2]))) && continue
-        have[dimension+1]+=1
+    have=filter!(_dim01_cell_owners(assembly.cells)) do owner
+        entity=(owner[1],Int(owner[2]))
+        !haskey(m.discrete,entity) || _dim01_partition_entity(m,entity)
     end
     status=Model._model_completed_dimension(m,entities,have,done,only_visible)
     status>0 && return status
@@ -2799,10 +2798,10 @@ function _higher_ingest_pending_native_inputs!(assembly,m,authority,have,owners)
     return nothing
 end
 
-@inline function _higher_triangle_vertex_key(assembly,cell)
-    a=assembly.nodes[cell.nodes[1]].tag
-    b=assembly.nodes[cell.nodes[2]].tag
-    c=assembly.nodes[cell.nodes[3]].tag
+@inline _higher_triangle_vertex_key(assembly,cell)=_higher_triangle_vertex_key(
+    assembly.nodes[cell.nodes[1]].tag,assembly.nodes[cell.nodes[2]].tag,
+    assembly.nodes[cell.nodes[3]].tag)
+@inline function _higher_triangle_vertex_key(a::UInt64,b::UInt64,c::UInt64)
     a>b && ((a,b)=(b,a))
     b>c && ((b,c)=(c,b))
     a>b && ((a,b)=(b,a))
@@ -2810,11 +2809,13 @@ end
 end
 
 function _higher_native_region_surface_order!(assembly,m,tag;assembly_index=nothing)
-    m.meshing.algorithm_3d in (1,3) || return nothing
+    m.meshing.algorithm_3d in (1,3) || return ()
     # meshGRegion sorts the real Region's boundary and embedded Surface
     # triangles after boundary recovery using the sorted vertex identifiers.
     # Reorder only detached actual cells; producer rows and the legacy geometry
-    # carrier retain their independent insertion order.
+    # carrier retain their independent insertion order. The returned Surfaces
+    # have their constructor vector sorted alike when the pass publishes it
+    # (`_higher_region_constructor_order`): a later pass reads that vector.
     owners=Set((2,Int32(abs(surface))) for surface in
         Model._model_volume_boundary_surfaces(m,tag,assembly.caller))
     for (dim,surface) in get(m.embeds,(3,tag),Tuple{Int,Int}[])
@@ -2842,7 +2843,28 @@ function _higher_native_region_surface_order!(assembly,m,tag;assembly_index=noth
     # The cells moved among positions of one Surface and one family: every
     # table of the index still holds.
     assembly_index===nothing || isempty(positions) || (assembly_index.edits=assembly.edits)
-    return nothing
+    return keys(positions)
+end
+
+# The constructor vector of a Surface after `_higher_native_region_surface_order!`.
+function _higher_region_constructor_order(constructor::MixedMesh)
+    data=constructor.entity_data
+    tags=data.external_node_tags
+    blocks=copy(constructor.blocks)
+    labels=copy(data.external_element_tags);owners=copy(data.block_entities)
+    for (index,block) in enumerate(blocks)
+        msh_spec(block.msh).family===:tri || continue
+        nodes=block.nodes
+        order=sortperm(axes(nodes,2);by=column->_higher_triangle_vertex_key(
+            tags[nodes[1,column]],tags[nodes[2,column]],tags[nodes[3,column]]))
+        blocks[index]=ElementBlock(block.msh,nodes[:,order],block.tags[order])
+        labels[index]=labels[index][order];owners[index]=owners[index][order]
+    end
+    return MixedMesh(constructor.coords,blocks;physical_names=constructor.physical_names,
+        entity_data=Elements._native_mixed_entity_data(data.entities;
+            node_entities=data.node_entities,node_parametric=data.node_parametric,
+            external_node_tags=tags,block_entities=owners,external_element_tags=labels),
+        elementary_entities=constructor.elementary_entities===nothing ? nothing : owners)
 end
 
 # The owner and parameters of each boundary row `targets` binds, checked
@@ -3952,12 +3974,13 @@ end
 # mesh; such an input is bound without cutting its product and checking the
 # same cells again. An input that lost a row is checked in full.
 function _higher_surface_constructor_publication(authority,constructors,cells,node_map,caller;
-                                                 certified=nothing)
+                                                 certified=nothing,sorted=())
     rebound=Dict{Tuple{Int,Int32},MixedMesh}()
     trusted=Set{Tuple{Int,Int32}}()
-    for (owner,source) in constructors
-        source.entity_data!==nothing || throw(ArgumentError(
+    for (owner,input) in constructors
+        input.entity_data!==nothing || throw(ArgumentError(
             "$caller: Surface constructor publication lacks its actual UID metadata"))
+        source=owner in sorted ? _higher_region_constructor_order(input) : input
         # The labels below are rewritten in place; nothing else of the source
         # receipt is, so the rest is shared instead of copied per node.
         constructor=Elements._relabeled_mixed_mesh(source,
@@ -3979,7 +4002,7 @@ function _higher_surface_constructor_publication(authority,constructors,cells,no
         end
         allunique(nodes) || throw(ArgumentError(
             "$caller: Surface constructor publication aliases actual node UIDs"))
-        certified!==nothing && haskey(certified,source) &&
+        certified!==nothing && haskey(certified,input) &&
             length(kept_rows)==nnodes(constructor) && push!(trusted,owner)
         if length(kept_rows)!=nnodes(constructor)
             row_map=zeros(Int32,nnodes(constructor))
@@ -4075,11 +4098,22 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
                                optimize_pyramids::Float64=0.0,
                                retained_surfaces=Set{Tuple{Int,Int32}}(),
                                certified_volumes=nothing,
+                               sorted_surfaces=Set{Tuple{Int,Int32}}(),
                                surface_constructor_inputs=Dict{Tuple{Int,Int32},MixedMesh}(),
                                volume_forward=nothing)
     have=_dim01_cell_owners(assembly.cells)
     # Native extrusion is scheduled before meshGRegion's OnlyEmpty gate.
     meshed=_higher_volume_mesh_tags(m,entities,options,have)
+    # Without cells on any of its Surfaces a Region stays empty: they were
+    # skipped, are hidden, or gave their cells to a partition.
+    filter!(meshed) do tag
+        faces=[(2,Int32(abs(face))) for (_,face) in
+            model_boundary(m,[(3,tag)],false,false,false)]
+        (isempty(faces) || any(in(have),faces)) && return true
+        @warn "No elements in volume $tag"
+        push!(discarded,(3,Int32(tag)));push!(done,(3,Int32(tag)))
+        return false
+    end
     # Layers divided into tetrahedra remake their lateral Surfaces, which a
     # free Region next to them is then filled from: Gmsh sweeps and divides
     # every extruded Region before it meshes the first free one.
@@ -4093,7 +4127,7 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
                 discarded,done;size_field,source_nodes,ranks,old_supports,geometry_parts,
                 geometry_cells,geometry_birth,surface_parts,native_orphan_births,
                 periodic_surface_pairs,optimize_pyramids,retained_surfaces,
-                certified_volumes,surface_constructor_inputs)
+                certified_volumes,sorted_surfaces,surface_constructor_inputs)
         end
         return nothing
     end
@@ -4235,7 +4269,8 @@ function _higher_volume_phase!(assembly,m,options,entities,discarded,done;
                 _geometry_points=_higher_lazy_geometry_source_points(assembly,geometry_birth))) :
                 hybrid_batch.products[tag]
             production isa Union{Model._ModelVolumeGeometryProduction,Model._ModelNativeHybridVolumeProduction} &&
-                _higher_native_region_surface_order!(assembly,m,tag;assembly_index)
+                union!(sorted_surfaces,
+                    _higher_native_region_surface_order!(assembly,m,tag;assembly_index))
             mesh=production.mesh
             if production isa Model._ModelNativeHybridVolumeProduction
                 hybrid_production=production
@@ -5063,6 +5098,7 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
         Tuple{Int,Union{Mesh,MixedMesh},_MeshClassification,Vector{Int32}}[]
     # Volumes whose producer certified the face topology of its tetrahedra
     certified_volumes=Set{Int}()
+    sorted_surfaces=Set{Tuple{Int,Int32}}()
     discarded=Set{Tuple{Int,Int32}}()
     native_orphan_births=Set{UInt64}()
     # Cross-phase scheduling state: `surface_forward` plans the Surface
@@ -5173,7 +5209,7 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
                         geometry_parts,surface_parts,geometry_cells,geometry_birth,native_orphan_births,
                         periodic_surface_pairs=periodic_pairs,
                         optimize_pyramids=Float64(get(generation_meshing,:optimize_pyramids,0.0)),
-                        retained_surfaces,certified_volumes,
+                        retained_surfaces,certified_volumes,sorted_surfaces,
                         surface_constructor_inputs,volume_forward)
                 end
             end
@@ -5293,7 +5329,7 @@ function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
     if element_order==1 && !isempty(surface_constructor_inputs)
         m.meshing.mesh_authority=_higher_surface_constructor_publication(
             m.meshing.mesh_authority,surface_constructor_inputs,constructor_cells,
-            plan.node_tag_map,caller;
+            plan.node_tag_map,caller;sorted=sorted_surfaces,
             certified=surface_certificate!==nothing &&
                 surface_certificate.edits[]==assembly.edits ? surface_certificate.constructors : nothing)
     end
@@ -5550,6 +5586,43 @@ function _higher_frontend_input(m,cached,parts,remaps,node_owner,caller;
     return source,actual,class
 end
 
+# Subdivide replaces the cells of a Surface by the children of its quadrangles,
+# then of its triangles, each in the order of the previous cells. That order
+# is the constructor vector of the refined Surface.
+function _higher_refined_constructors(children,previous,authority)
+    caller="refined Surface constructor"
+    constructors=Dict{Tuple{Int,Int32},MixedMesh}()
+    for owner in keys(authority.products)
+        owner[1]==2 && haskey(previous.products,owner) || continue
+        parent=get(previous.surface_constructor_inputs,owner,nothing)
+        parent===nothing && (parent=Model._model_mesh_product(previous,2,Int(owner[2]);
+            caller,shared=true))
+        position=Dict{UInt64,Int}()
+        for family in (:qua,:tri),(block,labels) in zip(parent.blocks,
+                parent.entity_data.external_element_tags)
+            msh_family(block.msh)===family || continue
+            for label in labels,child in get(children,label,UInt64[])
+                position[child]=length(position)+1
+            end
+        end
+        product=Model._model_mesh_product(authority,2,Int(owner[2]);caller,producer_order=true)
+        data=product.entity_data
+        all(labels->all(label->haskey(position,label),labels),data.external_element_tags) || continue
+        orders=[sortperm(labels;by=label->position[label]) for labels in data.external_element_tags]
+        select(columns)=[column[order] for (column,order) in zip(columns,orders)]
+        blocks=[ElementBlock(block.msh,block.nodes[:,order],block.tags[order])
+            for (block,order) in zip(product.blocks,orders)]
+        constructors[owner]=MixedMesh(product.coords,blocks;
+            physical_names=product.physical_names,
+            entity_data=Elements._native_mixed_entity_data(data.entities;
+                node_entities=data.node_entities,node_parametric=data.node_parametric,
+                external_node_tags=data.external_node_tags,
+                block_entities=select(data.block_entities),
+                external_element_tags=select(data.external_element_tags)))
+    end
+    return constructors
+end
+
 function _higher_rebind_plan_authority!(plan,previous;
         done=previous===nothing ? Set{Tuple{Int,Int32}}() : previous.done,
         native_inputs=previous===nothing ?
@@ -5588,14 +5661,20 @@ function _higher_rebind_plan_authority!(plan,previous;
             rows=Int32[get(positions,get(plan.node_tag_map,
                 previous.mesh.entity_data.external_node_tags[row],UInt64(0)),Int32(0))
                 for row in old_rows]
-            all(>(0),rows) || continue # A changed product invalidates its old vector.
+            # A changed product invalidates its old vector.
+            all(>(0),rows) && _higher_rows_cover_product(authority.products[owner],rows) || continue
             produced[owner]=rows
         end
     end
     plan.model.meshing.mesh_authority=Model._ModelMeshAuthority(authority.mesh,
         authority.products,authority.done,authority.private_rank,copy(native_inputs),
         authority.carrier,authority.carrier_rows,produced,authority.carrier_cells)
-    if previous!==nothing && !isempty(previous.surface_constructor_inputs) &&
+    if previous!==nothing && previous.mesh!==nothing && hasproperty(plan,:refine_cell_tags)
+        authority=plan.model.meshing.mesh_authority
+        plan.model.meshing.mesh_authority=Model._model_mesh_with_surface_constructor_inputs(
+            authority,_higher_refined_constructors(plan.refine_cell_tags,previous,authority);
+            caller="refined Surface constructor")
+    elseif previous!==nothing && !isempty(previous.surface_constructor_inputs) &&
             hasproperty(plan,:node_tag_map)
         # Retained Surface constructor receipts carry the previous mesh's node
         # and cell UIDs; rebind them through this plan's tag maps and re-validate

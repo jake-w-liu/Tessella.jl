@@ -9937,6 +9937,16 @@ function mesh_model_surface(m::GeoModel,tag::Integer;min_angle_deg::Real=25.0,
         return _recombine3d_fold_surface_part(m,t,
             _model_surface_boundary_writeback!(m,t,output,caller))
     end
+    if _return_surface_production && _mesh_input isa _ModelMeshAuthority
+        count=_gmsh_native_surface_boundary_count(m,t,_mesh_input)
+        # A seam counts twice, so a periodic face needs no three nodes.
+        wrapped=_model_occ_curved_surface(m,t) && _gmsh_periodic_face(m,t)
+        if count<(wrapped ? 1 : 3)
+            @warn "Mesh generation of surface $t skipped: only $count nodes on the boundary"
+            return _gmsh_native_empty_surface(_mesh_input,_mesh_node_high_water,
+                _mesh_element_high_water)
+        end
+    end
     # A curved OpenCASCADE face — analytic Cylinder/Sphere/Cone/Torus records and
     # tensor patches with edge pcurves — is meshed in its own parameters, by
     # meshGenerator or meshGeneratorPeriodic. A `Transfinite Surface` whose

@@ -348,6 +348,31 @@ function _gmsh_native_surface_curve_rows(input,curve,caller)
     return mesh,Int32.(1:nnodes(mesh)),mesh.blocks
 end
 
+# The nodes meshGenerator starts from: those of the Lines on the boundary and
+# embedded Curves, and of the embedded Points, counted up to three. A Surface
+# with fewer cannot have a mesh. It may have two (a circle of two lines) or
+# none, when its Curves are hidden or gave their cells to a partition.
+function _gmsh_native_surface_boundary_count(m::GeoModel,tag::Int,input::_ModelMeshAuthority)
+    found=Set{Int32}()
+    points,curves=_model_surface_embedding_tags(m,tag,"mesh_model_surface")
+    for (dim,tags) in ((1,_gmsh_native_surface_curves(m,tag)),(1,curves),(0,points)),entity in tags
+        view=_model_mesh_product_rows(input,dim,entity)
+        view===nothing && continue
+        for block in view.blocks,node in block.nodes
+            push!(found,view.rows[node])
+            length(found)==3 && return 3
+        end
+    end
+    return length(found)
+end
+
+function _gmsh_native_empty_surface(input::_ModelMeshAuthority,node_high_water,element_high_water)
+    limit=node_high_water===nothing ?
+        maximum(input.mesh.entity_data.external_node_tags;init=UInt64(0)) : UInt64(node_high_water)
+    return _ModelSurfaceProduction(Mesh(zeros(3,0)),UInt64[],Tuple{Int,Int32}[],
+        NodeParameterColumn(undef,0),falses(0),limit,UInt64[],UInt64(element_high_water))
+end
+
 function _gmsh_native_surface_curve!(source,m,input,curve,frame,internal,caller;
                                     surface_tag,ctx_lc,boundary_points=nothing)
     mesh,rows,blocks=_gmsh_native_surface_curve_rows(input,curve,caller)
