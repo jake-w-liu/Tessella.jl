@@ -685,7 +685,11 @@ module gmsh
         import .._forward
         add(args...; kwargs...) = API.view.add(args...; kwargs...)
         remove(args...; kwargs...) = API.view.remove(args...; kwargs...)
-        getIndex(args...; kwargs...) = API.view.get_index(args...; kwargs...)
+        function getIndex(tag)
+            index = API.view.get_index(tag)
+            index < 0 && throw(ArgumentError("gmsh.view.getIndex: Unknown view with tag $tag"))
+            return index
+        end
         const get_index = getIndex
         getTags(args...; kwargs...) = API.view.get_tags(args...; kwargs...)
         const get_tags = getTags

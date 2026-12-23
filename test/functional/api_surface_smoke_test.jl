@@ -127,10 +127,11 @@ let api=Tessella.API
 
         # Field option round-trip and boundary-layer flag lifecycle.
         api.initialize()
-        ft=api.mesh.field.add("MathEval")
-        api.mesh.field.set_numbers(ft,"MyList",[1.5,2,3])
-        @test api.mesh.field.get_numbers(ft,"MyList")==[1.5,2.0,3.0]
-        @test api.mesh.field.get_numbers(ft,"Absent")==Float64[]
+        ft=api.mesh.field.add("BoundaryLayer")
+        api.mesh.field.set_numbers(ft,"SizesList",[1.5,2,3])
+        @test api.mesh.field.get_numbers(ft,"SizesList")==[1.5,2.0,3.0]
+        @test api.mesh.field.get_numbers(ft,"PointsList")==Float64[]
+        @test_throws ArgumentError api.mesh.field.get_numbers(ft,"Absent")
         api.mesh.field.set_as_boundary_layer(ft)
         api.mesh.field.remove(ft)
         @test_throws ArgumentError api.mesh.field.set_as_boundary_layer(ft)

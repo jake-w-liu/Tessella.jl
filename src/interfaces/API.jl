@@ -766,7 +766,6 @@ function _initialize_session(reuse::Bool)
         _onelab_reset_server_state!()
         _parser_reset_session!()
         empty!(SESSION_INPUT_ERRORS[])
-        NATIVE_LOOKUP_QUERY_ERRORS[]=0;NATIVE_MSG_LAST_ERROR[]=""
         _SESSION_START_TIME[]=time()
     end
     return nothing
@@ -10289,6 +10288,8 @@ function _view_add_model_data(tag,step,model_name,data_type,tags,data,
     caller="API.view.add_model_data"
     data_type isa AbstractString || throw(ArgumentError(
         "$caller: dataType must be a string"))
+    data_type in ("NodeData","ElementData","ElementNodeData","GaussPointData","Beam") ||
+        throw(ArgumentError("$caller: Unknown type of view to add '$data_type'"))
     model_name isa AbstractString || throw(ArgumentError(
         "$caller: modelName must be a string"))
     step_value=_mesh_query_integer(step,caller,"step")
@@ -13043,7 +13044,10 @@ with a nonzero value executes the plugin."
 set_number(name,option,value)=_plugin_set_number(name,option,value)
 "Set the string option `option` of plugin `name` to `value`."
 set_string(name,option,value)=_plugin_set_string(name,option,value)
-"Execute plugin `name` with its current option values."
+"""
+Execute plugin `name` with its current option values. Returns the tag of the view that it
+made or changed, or 0 if it made several views or none.
+"""
 run(name)=_plugin_run(name)
 
 end # module plugin

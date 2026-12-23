@@ -112,10 +112,14 @@ end
         f = G.field.add("PostView"); size_at(p...) = Tessella.field_value(A._session_size_field_locked(A.CURRENT[]; raw=true), p...)
         G.field.set_number(f, "ViewTag", triangle); G.field.set_as_background_mesh(f)
         @test size_at(0.5, 0.75, 0.0) ≈ 2.25 atol = 1e-12
-        rejected(option, value) = (G.field.set_string(f, option, value); accepted(ArgumentError, [(size_at, (0.5, 0.75, 0.0))]; kept=() -> nothing) == [])
-        @test all(value -> rejected("ViewTag", value), ("2.5", "NaN", "1.0e100"))
+        # A tag is a whole number that fits one. Text is not stored, as in Gmsh.
+        rejected(option) = (G.field.set_number(f, option, 1e100); accepted(ArgumentError, [(size_at, (0.5, 0.75, 0.0))]; kept=() -> nothing) == [])
+        G.field.set_string(f, "ViewTag", "2.5"); @test G.field.get_number(f, "ViewTag") == triangle
+        G.field.set_number(f, "ViewTag", triangle + 0.5); @test G.field.get_number(f, "ViewTag") == triangle
+        @test_throws ArgumentError G.field.set_number(f, "ViewTag", NaN)
+        @test rejected("ViewTag")
         G.field.set_number(f, "ViewTag", -1); G.field.set_number(f, "ViewIndex", 0); @test size_at(2.0, 3.0, 4.0) == 7
-        @test all(value -> rejected("ViewIndex", value), ("1.5", "NaN", "1.0e100"))
+        @test rejected("ViewIndex")
         G.field.set_number(f, "ViewIndex", 1); @test size_at(0.5, 0.75, 0.0) ≈ 2.25 atol = 1e-12
         tetrahedron = list_view(("SS", [0.0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 2, 3, 4]))
         @test Tessella.field_value(A._post_view_field(A.SESSION_VIEWS[Int(tetrahedron)], 2), 0.1, 0.2, 0.3) ≈ 2.4 atol = 1e-12

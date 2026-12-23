@@ -1099,6 +1099,46 @@ end
     end
 end
 
+# Unknown views and types of data are refused, as in Gmsh.
+@testset "views that do not exist and unknown types of data" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.occ.addPoint(0,0,0);gmsh.model.occ.synchronize();gmsh.model.mesh.generate(0)
+        v = gmsh.view.add("v")
+        @test gmsh.view.getIndex(v) == 0
+        @test_throws ArgumentError gmsh.view.getIndex(99)
+        for type in ("FooData","nodedata","")
+            @test_throws ArgumentError gmsh.view.addModelData(v,0,"",type,[1],[[1.0]])
+        end
+        gmsh.view.addModelData(v,0,"","NodeData",[1],[[1.0]])
+        @test gmsh.view.getModelData(v,0)[1:3] == ("NodeData",[1],[[1.0]])
+    finally
+        gmsh.finalize()
+    end
+end
+
+# The view that a plugin made, or else changed: values of Gmsh 4.15.2.
+@testset "plugin.run returns the tag of its view" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        V = gmsh.view;P = gmsh.plugin
+        v = V.add("v");V.addListData(v,"ST",1,[0,1,0, 0,0,1, 0,0,0, 1,2,3])
+        run(name;options...) = (foreach(((k,x),)->P.setNumber(name,String(k),x),pairs(options));P.run(name))
+        P.setString("MathEval","Expression0","v0*2")
+        made = run("MathEval";View=0)
+        @test V.getTags() == [v,made] && V.getListData(made)[3] == [[0,1,0, 0,0,1, 0,0,0, 2,4,6]]
+        @test run("Transform";View=0,A11=2) == v
+        @test run("Isosurface";View=0,Value=99) == maximum(V.getTags())
+        @test run("MinMax";View=0) == 0 && length(V.getTags()) == 5
+        gmsh.model.occ.addRectangle(0,0,0,1,1);gmsh.model.occ.synchronize();gmsh.model.mesh.generate(2)
+        @test run("AnalyseMeshQuality") == 0
+    finally
+        gmsh.finalize()
+    end
+end
+
 @testset "Gmsh OCC positional arguments and retained solids" begin
     gmsh.initialize()
     try
