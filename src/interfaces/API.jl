@@ -267,8 +267,7 @@ const DEFAULT_OPTIONS = Dict{String,Float64}(
     # Gmsh's default: partitioning builds the partition entities' topology.
     "Mesh.PartitionCreateTopology"=>1.0,
     "Mesh.PartitionTopologyFile"=>0.0,
-    # Upstream `partitionCreatePhysicals` defaults on: partition entities gain
-    # `_part{..}_physical{X}_dim{d}` named groups (see `_partition_create_physicals!`).
+    # Without effect, as in Gmsh 4.15.2 (see `_partition_cell_groups!`).
     "Mesh.PartitionCreatePhysicals"=>1.0,
     "Mesh.PartitionCreateGhostCells"=>0.0,
     # Upstream METIS option surface (DefaultOptions.h / MeshOptions_Number):
@@ -988,6 +987,13 @@ function _with_model(f::Function;invalidate::Bool=false,preserve_source_inputs::
     end
 end
 
+# A change of the physical groups, which the mesh keeps copies of.
+_with_groups(f::Function)=_with_model() do current
+    result=f(current)
+    _renew_mesh_groups_locked!()
+    result
+end
+
 function _copy_mesh(mesh::Mesh)
     return Mesh(mesh.coords;segs=mesh.segs,tris=mesh.tris,tets=mesh.tets,
                 seg_tag=mesh.seg_tag,tri_tag=mesh.tri_tag,tet_tag=mesh.tet_tag)
@@ -1632,9 +1638,7 @@ function _set_entity_name(dim,tag,name)
         "API.model.set_entity_name: name must be a string"))
     return lock(STATE_LOCK) do
         current=_model_locked()
-        before=model_entity_name(current,dim,tag)
-        after=set_entity_name!(current,dim,tag,name)
-        after==before || _replace_mesh_cache_locked!(nothing;preserve_source_inputs=true)
+        set_entity_name!(current,dim,tag,name)
         nothing
     end
 end
@@ -1644,21 +1648,22 @@ function _remove_entity_name(name)
         "API.model.remove_entity_name: name must be a string"))
     return lock(STATE_LOCK) do
         current=_model_locked()
-        remove_entity_name!(current,name)>0 && _replace_mesh_cache_locked!(nothing;preserve_source_inputs=true)
+        remove_entity_name!(current,name)
         nothing
     end
 end
 
-_set_tag(dim,tag,new_tag)=_with_model(invalidate=true,preserve_source_inputs=true) do current
-    model_set_tag!(current,dim,tag,new_tag)
+_set_tag(dim,tag,new_tag)=_with_model() do current
+    before=current.meshing.mesh_authority
+    renamed=model_set_tag!(current,dim,tag,new_tag)
+    _rename_mesh_entity_locked!(before,Int(dim),Int(tag),Int(renamed))
     nothing
 end
 
 function _remove_entities(dim_tags,recursive=false)
     return lock(STATE_LOCK) do
         current=_model_locked()
-        remove_entities!(current,dim_tags,recursive)>0 &&
-            _replace_mesh_cache_locked!(nothing)
+        remove_entities!(current,dim_tags,recursive)>0 && _drop_removed_entities_locked!()
         nothing
     end
 end
@@ -1692,7 +1697,7 @@ function _set_physical_name(dim,tag,name)
         current=_model_locked()
         before=model_physical_name(current,dim,tag)
         after=set_physical_name!(current,dim,tag,name)
-        after==before || _replace_mesh_cache_locked!(nothing)
+        after==before || _renew_mesh_groups_locked!()
         nothing
     end
 end
@@ -1702,8 +1707,7 @@ function _remove_physical_name(name)
         "API.model.remove_physical_name: name must be a string"))
     return lock(STATE_LOCK) do
         current=_model_locked()
-        remove_physical_name!(current,name)>0 &&
-            _replace_mesh_cache_locked!(nothing)
+        remove_physical_name!(current,name)>0 && _renew_mesh_groups_locked!()
         nothing
     end
 end
@@ -1726,8 +1730,7 @@ function _remove_physical_groups(dim_tags=();geo=false)
                 delete!(kernel.cleared_physicals,key)
             end
         end
-        remove_physical_groups!(current,dim_tags)>0 &&
-            _replace_mesh_cache_locked!(nothing)
+        remove_physical_groups!(current,dim_tags)>0 && _renew_mesh_groups_locked!()
         nothing
     end
 end
@@ -1735,7 +1738,7 @@ end
 """Gmsh-style geometry-model, topology, and Physical-group operations for the active [`Tessella.API`](@ref) session."""
 module model
 import ...Model
-using ..API: _with_model, add_point!, add_line!, add_curve_loop!, add_plane_surface!
+using ..API: _with_model, _with_groups, add_point!, add_line!, add_curve_loop!, add_plane_surface!
 using ..API: add_bezier_surface!, add_bspline_surface!
 using ..API: add_surface_loop!, add_volume!
 using ..API: add_box!, add_cylinder!, add_sphere!, add_cone!, boolean_volumes!, embed!, add_physical_group!
@@ -1827,7 +1830,7 @@ end
 add_cone(x,y,z,dx,dy,dz,r1,r2;tag=0)=_with_model(invalidate=true,synchronize_geometry=true) do m
     add_cone!(m,x,y,z,dx,dy,dz,r1,r2;tag=tag)
 end
-embed(dim,tags,target_dim,target_tag)=_with_model(invalidate=true) do m
+embed(dim,tags,target_dim,target_tag)=_with_model() do m
     embed!(m,dim,tags,target_dim,target_tag)
 end
 function _boolean(op,a,b; tag=0)
@@ -1889,7 +1892,7 @@ add_physical_group(dim,tags;tag=0,name="")=_add_physical_group(dim,tags,tag,name
 _gmsh_add_physical_group(dim,tags;tag=-1,name="")=_add_physical_group(dim,tags,tag,name,true)
 
 function _add_physical_group(dim,tags,tag,name,zero_literal)
-    return _with_model(invalidate=true) do m
+    return _with_groups() do m
         automatic=tag isa Integer && !(tag isa Bool) && (tag<0 || (!zero_literal && tag==0))
         !automatic && haskey(m.meshing.native_geo_kernel.pending_physicals,(dim,tag)) &&
             throw(ArgumentError("API.model.add_physical_group: Physical($dim,$tag) already exists"))
@@ -8468,7 +8471,7 @@ function _remove_embedded(dim_tags,dim=-1)
     caller="API.mesh.remove_embedded"
     (dim_tags isa AbstractVector || dim_tags isa Tuple) || throw(ArgumentError(
         "$caller: dim_tags must be a vector or tuple of (dimension, tag) pairs"))
-    return _with_model(invalidate=true) do current
+    return _with_model() do current
         remove_embedded!(current,dim_tags,dim)
     end
 end
@@ -8581,7 +8584,7 @@ function _embed(dim,tags,in_dim,in_tag)
     (tags isa AbstractVector || tags isa Tuple) || throw(ArgumentError(
         "$caller: tags must be a vector of entity tags"))
     entity_tags=[_mesh_query_integer(entry,caller,"tags") for entry in tags]
-    return _with_model(invalidate=true) do current
+    return _with_model() do current
         embed!(current,dimension,entity_tags,target_dim,target)
     end
 end
@@ -9632,12 +9635,16 @@ function _partition_locked!(count,element_tags,partitions,caller;strict_brep)
     topology=!iszero(OPTIONS["Mesh.PartitionCreateTopology"])
     ghosts=!iszero(OPTIONS["Mesh.PartitionCreateGhostCells"])
     class=_cached_classification_locked(cached)
-    # Gmsh's own entity, topology and ghost construction
-    # (APIPartitionGmsh.jl) for the cells it covers. A second-order overlay
-    # is partitioned as the mesh it stands for.
-    actual,actual_class=strict_brep ? (cached,class) :
-        _dim01_actual_cache(cached,class;physical_names=_model_locked().physical_names)
-    if !strict_brep && _partition_gmsh_supported(actual,actual_class)
+    if strict_brep
+        plan=_partition_tet_production_plan(_model_locked(),cached,class,count,
+            assignment,caller;topology,ghosts)
+        _commit_tagged_plan_locked!(plan;preserve_visibility=true,
+            element_tag_map=plan.visibility_tag_map)
+        return nothing
+    end
+    # A second-order overlay is partitioned as the mesh it stands for.
+    actual,actual_class=_dim01_actual_cache(cached,class;physical_names=_model_locked().physical_names)
+    if topology || ghosts || actual_class!==nothing && actual_class.public_tags!==nothing
         plan=_partition_gmsh_plan(_model_locked(),actual,actual_class,count,assignment,caller;
             topology,ghosts)
         _commit_tagged_plan_locked!(plan;preserve_visibility=true,
@@ -9646,29 +9653,7 @@ function _partition_locked!(count,element_tags,partitions,caller;strict_brep)
         LAST_PARTITION_SPLIT[]=_MeshPartition(cached,Int(count),assignment)
         return nothing
     end
-    if strict_brep || topology || ghosts
-        plan=_partition_tet_production_plan(_model_locked(),cached,class,count,
-            assignment,caller;topology,ghosts,strict=strict_brep)
-        _commit_tagged_plan_locked!(plan;preserve_visibility=true,
-            element_tag_map=plan.visibility_tag_map)
-        return nothing
-    end
-    # Upstream `createNewEntities` runs before the topology/ghost gates
-    # (meshPartition.cpp): even with both options off the published mesh
-    # gains one partition child per (entity, partition) owner — only the
-    # interface-connection topology and the ghost layer are skipped.
-    if class!==nothing && class.public_tags!==nothing &&
-            _high_order_overlay(cached)===nothing &&
-            !(cached isa MixedMesh && cached.partition_data!==nothing)
-        plan=_partition_assign_production_plan(_model_locked(),cached,class,
-            count,assignment,caller)
-        _commit_tagged_plan_locked!(plan;preserve_visibility=true,
-            element_tag_map=plan.visibility_tag_map)
-    end
-    # The label record still drives the `Plugin(SimplePartition)` `.geo`
-    # transport (`produced.mesh===actual_input[2]`) and covers inputs the
-    # production plan cannot publish (unclassified or higher-order caches,
-    # re-partitioned meshes).
+    # A mesh without entities only gets the numbers of the parts.
     LAST_MESH_PARTITION[]=_MeshPartition(
         cached,Int(count),assignment)
     return nothing
@@ -9749,24 +9734,27 @@ function _set_size(dim_tags,size)
 end
 
 function _set_periodic(dim,slave_entities,master_entities,affine;atol=nothing)
-    return _with_model(invalidate=true) do current
+    caller="API.mesh.set_periodic"
+    return _with_model() do current
+        parameters=copy(current.curve_params)
         # `GEdge::setMeshMaster` matches the transformed endpoints within
         # Geometry.Tolerance times the characteristic length (CTX::lc); an
         # absolute 1e-12 rejected rotations of curves far from the origin.
         atol===nothing && (atol=OPTIONS["Geometry.Tolerance"]*NATIVE_CONTEXT_LC[])
         if dim==2
-            _mesh_query_integer(dim,"API.mesh.set_periodic","dim")
+            _mesh_query_integer(dim,caller,"dim")
             staged=Model._model_periodic_surface_native_declaration(
-                current,slave_entities,master_entities,affine,atol,"API.mesh.set_periodic")
+                current,slave_entities,master_entities,affine,atol,caller)
             staged.meshing.size_callback=current.meshing.size_callback
             index=_current_slot_index_locked()
             index!=0 && (MODEL_SLOTS[index].model=staged)
             CURRENT[]=staged
-            return nothing
+        else
+            # A slave declared again replaces its relation, as setMeshMaster does.
+            set_periodic!(current,dim,slave_entities,master_entities,affine;atol=atol,overwrite=true)
         end
-        # A slave declared again replaces its relation, as setMeshMaster does.
-        set_periodic!(
-            current,dim,slave_entities,master_entities,affine;atol=atol,overwrite=true)
+        _link_periodic_mesh_locked!(parameters,caller)
+        nothing
     end
 end
 
@@ -9991,6 +9979,7 @@ include("APIInverseGradientError.jl")
 include("APIRawQueries.jl")
 include("APIGenerate01Geometry.jl")
 include("APITaggedMutations.jl")
+include("APIMeshAttributes.jl")
 include("APIGenerationLabels.jl")
 include("APIGenerateHigher.jl")
 include("APIParallelSurfaces.jl")

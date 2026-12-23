@@ -61,7 +61,7 @@ const _ENTITY_STATE_API=Tessella.API
         @test _ENTITY_STATE_API.model.get_visibility(2,10)==0
         @test _ENTITY_STATE_API.model.get_color(2,10)==(10,20,30,40)
         @test_throws ArgumentError _ENTITY_STATE_API.model.get_visibility(2,1)
-        @test _ENTITY_STATE_API.LAST_MESH[]===nothing
+        @test _ENTITY_STATE_API.mesh.get_elements(2,10)[1]==[2]
 
         for function_name in (
             :set_visibility,:get_visibility,:set_color,:get_color,

@@ -229,6 +229,18 @@ function _plugin_run_fn(pname::String,entry,spec,caller::AbstractString)
     return nothing
 end
 
+# The mesh of the current model for a plugin, with the elements added to it.
+function _plugin_current_mesh(caller::AbstractString;required::Bool=true)
+    _merge_mesh_records_locked!(caller)
+    _slot_capture_locked!()
+    index=_current_slot_index_locked()
+    index==0 && throw(ArgumentError("$caller: no current model"))
+    slot=MODEL_SLOTS[index];mesh=slot.mesh
+    mesh===nothing && required && throw(ArgumentError("$caller: mesh is empty"))
+    class=mesh!==nothing && slot.class===nothing ? _cached_classification_locked(mesh) : slot.class
+    return slot,mesh,class
+end
+
 function _plugin_run(name)
     caller="API.plugin.run"
     pname=_plugin_check_name(name,caller)
@@ -3041,8 +3053,8 @@ function _plugin_exec_spherical_raise(spec::_PluginSpec,caller::AbstractString)
                 # Upstream `norme` would turn a centred node into NaNs;
                 # leaving it in place is the useful behaviour.
                 s>0 || continue
-                val=_plugin_scalar_rep(data,
-                    base+3arity+timestep*arity*ncomp+(node-1)*ncomp,ncomp)
+                # Gmsh checks TimeStep, but raises list data by its first step.
+                val=_plugin_scalar_rep(data,base+3arity+(node-1)*ncomp,ncomp)
                 coef=(offset+raise*val)/s
                 data[base+node]+=coef*rx
                 data[base+arity+node]+=coef*ry
@@ -4986,14 +4998,7 @@ function _plugin_exec_showneighbor(spec::_PluginSpec,caller::AbstractString)
             "$caller: Element$i tag must be an integer"))
         push!(seeds,UInt64(Int(raw)))
     end
-    _slot_capture_locked!()
-    index=_current_slot_index_locked()
-    index==0 && throw(ArgumentError("$caller: no current model"))
-    slot=MODEL_SLOTS[index]
-    mesh=slot.mesh
-    mesh===nothing && throw(ArgumentError("$caller: mesh is empty"))
-    class=slot.class===nothing ? _cached_classification_locked(mesh) :
-        slot.class
+    slot,mesh,class=_plugin_current_mesh(caller)
     public=_mesh_public_tags(mesh)
     _,_,total=_mesh_element_offsets(mesh)
     # Per-entity vertex→element map for dim-2/3 elements plus the seed set,
@@ -5063,14 +5068,7 @@ function _plugin_exec_invisible(spec::_PluginSpec,caller::AbstractString)
     xmin=numbers["XMin"];ymin=numbers["YMin"];zmin=numbers["ZMin"]
     xmax=numbers["XMax"];ymax=numbers["YMax"];zmax=numbers["ZMax"]
     inside=!iszero(numbers["Inside"])
-    _slot_capture_locked!()
-    index=_current_slot_index_locked()
-    index==0 && throw(ArgumentError("$caller: no current model"))
-    slot=MODEL_SLOTS[index]
-    mesh=slot.mesh
-    mesh===nothing && throw(ArgumentError("$caller: mesh is empty"))
-    class=slot.class===nothing ? _cached_classification_locked(mesh) :
-        slot.class
+    slot,mesh,class=_plugin_current_mesh(caller)
     public=_mesh_public_tags(mesh)
     _,_,total=_mesh_element_offsets(mesh)
     if (xmax-xmin)>0 || (ymax-ymin)>0 || (zmax-zmin)>0
@@ -5572,14 +5570,7 @@ function _plugin_exec_spanningtree(spec::_PluginSpec,caller::AbstractString)
     wanted=(_plugin_spanning_parse(strings["PhysicalCurves"]),
             _plugin_spanning_parse(strings["PhysicalSurfaces"]),
             _plugin_spanning_parse(strings["PhysicalVolumes"]))
-    _slot_capture_locked!()
-    index=_current_slot_index_locked()
-    index==0 && throw(ArgumentError("$caller: no current model"))
-    slot=MODEL_SLOTS[index]
-    mesh=slot.mesh;model=slot.model
-    mesh===nothing && throw(ArgumentError("$caller: mesh is empty"))
-    class=slot.class===nothing ? _cached_classification_locked(mesh) :
-        slot.class
+    slot,mesh,class=_plugin_current_mesh(caller);model=slot.model
     public=_mesh_public_tags(mesh)
     _,_,total=_mesh_element_offsets(mesh)
     tagof=col->public===nothing ? UInt64(col) :
@@ -5684,15 +5675,8 @@ function _plugin_exec_discerr(spec::_PluginSpec,caller::AbstractString)
     tol=get(OPTIONS,"Geometry.Tolerance",1.0e-8)
     paramquandt=1.0/(n-1)-10tol
     paramquandtquad=2.0/(n-1)-10tol
-    _slot_capture_locked!()
-    index=_current_slot_index_locked()
-    index==0 && throw(ArgumentError("$caller: no current model"))
-    slot=MODEL_SLOTS[index]
-    mesh=slot.mesh;model=slot.model
-    mesh===nothing && throw(ArgumentError("$caller: mesh is empty"))
+    slot,mesh,class=_plugin_current_mesh(caller);model=slot.model
     model===nothing && throw(ArgumentError("$caller: model is empty"))
-    class=slot.class===nothing ? _cached_classification_locked(mesh) :
-        slot.class
     _,_,total=_mesh_element_offsets(mesh)
     byent=Dict{Tuple{Int,Int},Vector{Int}}()
     for index in 1:total
@@ -7352,13 +7336,10 @@ end
 function _plugin_exec_bubbles(spec::_PluginSpec,caller::AbstractString)
     shrink=spec.numbers["ShrinkFactor"]
     filename=spec.strings["OutputFile"]
-    _slot_capture_locked!()
-    index=_current_slot_index_locked()
-    index==0 && throw(ArgumentError("$caller: no current model"))
-    slot=MODEL_SLOTS[index]
+    slot,mesh,_=_plugin_current_mesh(caller;required=false)
     model=slot.model
-    mesh=slot.mesh
-    Base.open(filename,"w") do io
+    # The file is only written once all of it is known.
+    text=sprint() do io
         p=maximum((t for (d,t) in model_entities(model) if d==0);init=0)+1
         l=maximum((t for (d,t) in model_entities(model) if d==1);init=0)+1
         s=maximum((t for (d,t) in model_entities(model) if d==2);init=0)+1
@@ -7373,8 +7354,8 @@ function _plugin_exec_bubbles(spec::_PluginSpec,caller::AbstractString)
         end
         lc=isfinite(lo[1]) ? hypot((hi.-lo)...)/100 : 1.0
         println(io,"lc = $(_plugin_gnum(lc;significant=6));")
-        for tag in sort!(collect(keys(model.points)))
-            x,y,z=model.points[tag]
+        for (_,tag) in model_entities(model,0)
+            x,y,z=model_bounding_box(model,0,tag)
             println(io,"Point($tag) = {$(_plugin_gnum(x)), " *
                 "$(_plugin_gnum(y)), $(_plugin_gnum(z)), lc};")
         end
@@ -7387,31 +7368,33 @@ function _plugin_exec_bubbles(spec::_PluginSpec,caller::AbstractString)
         # Nodes classified on dim<2 entities get their position appended to
         # the cell so bubbles reach the boundary.
         boundary_nodes=Set{UInt64}()
-        _plugin_each_mesh_element(mesh,model) do dim,_etag,msh,nodes
+        _plugin_each_mesh_element(mesh) do dim,_etag,msh,nodes
             dim<2 || return
             union!(boundary_nodes,nodes)
             return nothing
         end
-        for tag in sort!(collect(keys(model.surfaces)))
-            for lp in model.surfaces[tag]
-                println(io,"Curve Loop($(abs(lp))) = " *
-                    "{$(join(model.loops[abs(lp)],", "))};")
+        for (_,tag) in model_entities(model,2)
+            # A discrete Surface has no geometry to write.
+            if haskey(model.surfaces,tag)
+                for lp in model.surfaces[tag]
+                    println(io,"Curve Loop($(abs(lp))) = " *
+                        "{$(join(model.loops[abs(lp)],", "))};")
+                end
+                kw=get(model.surface_types,tag,:plane)==:plane ?
+                    "Plane Surface" : "Surface"
+                println(io,"$kw($tag) = {$(join(model.surfaces[tag],", "))};")
             end
-            kw=get(model.surface_types,tag,:plane)==:plane ?
-                "Plane Surface" : "Surface"
-            println(io,"$kw($tag) = {$(join(model.surfaces[tag],", "))};")
             println(io,"Delete { Surface {$tag}; }")
             sbeg=s;llbeg=ll
             v2t=Dict{UInt64,Vector{NTuple{3,Float64}}}()
             vpos=Dict{UInt64,NTuple{3,Float64}}()
-            _plugin_each_mesh_element(mesh,model) do dim,etag,msh,nodes
+            _plugin_each_mesh_element(mesh) do dim,etag,msh,nodes
                 (dim==2 && etag==tag) || return nothing
                 spec_rec=msh_spec(Int(msh))
                 spec_rec.family!=:tri && return nothing
                 bary=(0.0,0.0,0.0)
                 for node in nodes
-                    pt=(_plugin_node_coord(1,node),
-                        _plugin_node_coord(2,node),_plugin_node_coord(3,node))
+                    pt=_mesh_node_coords(model,mesh,node)
                     vpos[node]=pt
                     bary=bary.+pt./3
                 end
@@ -7452,32 +7435,25 @@ function _plugin_exec_bubbles(spec::_PluginSpec,caller::AbstractString)
         end
         return nothing
     end
+    Base.write(filename,text)
     return nothing
 end
 
-# Iterate every (dim, entity, msh, node-tags) element of the live mesh and
-# discrete records — shared by file-emitter plugins.
-function _plugin_each_mesh_element(f,mesh,model)
-    if mesh!==nothing
-        data=mesh.entity_data
-        if data!==nothing
-            public=_mesh_public_tags(mesh)
-            nodetags=public===nothing ? UInt64.(1:size(mesh.coords,2)) :
-                public.node_tags
-            for (bi,block) in enumerate(mesh.blocks)
-                block isa ElementBlock || continue
-                dim=msh_dimension(block.msh)
-                for col in axes(block.nodes,2)
-                    etag=Int(data.block_entities[bi][col])
-                    nodes=UInt64[nodetags[n] for n in block.nodes[:,col]]
-                    f(dim,etag,Int(block.msh),nodes)
-                end
-            end
-        end
-    end
-    for ((dim,etag),record) in _discrete_mesh_records(model)
-        for i in eachindex(record.element_types)
-            f(dim,etag,Int(record.element_types[i]),record.element_nodes[i])
+# Every element of the mesh: dimension, entity, type and node tags.
+function _plugin_each_mesh_element(f,mesh)
+    mesh===nothing && return nothing
+    data=mesh.entity_data
+    data===nothing && return nothing
+    public=_mesh_public_tags(mesh)
+    nodetags=public===nothing ? UInt64.(1:size(mesh.coords,2)) :
+        public.node_tags
+    for (bi,block) in enumerate(mesh.blocks)
+        block isa ElementBlock || continue
+        dim=msh_dimension(block.msh)
+        for col in axes(block.nodes,2)
+            etag=Int(data.block_entities[bi][col])
+            nodes=UInt64[nodetags[n] for n in block.nodes[:,col]]
+            f(dim,etag,Int(block.msh),nodes)
         end
     end
     return nothing

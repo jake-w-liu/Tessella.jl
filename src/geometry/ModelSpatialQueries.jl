@@ -348,23 +348,40 @@ function _model_boundary_curves(m::GeoModel,dimension::Int,tag::Int,
     return curves
 end
 
-# Gmsh's `GEntity::bounds` for discrete entities: a Point is its coordinate, any
-# other entity is the box of every vertex of its elements (higher-order nodes
-# included). An entity without elements has an empty box. Imported meshes keep
-# these cells in the mesh authority; entities built through the mesh API only
-# have their own nodes.
-function _model_discrete_boxes(m::GeoModel)
-    boxes=Dict{Tuple{Int,Int},NTuple{6,Float64}}()
-    function absorb!(key,x,y,z)
-        b=get(boxes,key,nothing)
-        boxes[key]=b===nothing ? (x,y,z,x,y,z) :
-            (min(b[1],x),min(b[2],y),min(b[3],z),max(b[4],x),max(b[5],y),max(b[6],z))
-        return nothing
-    end
+@inline _model_box_union(::Nothing,x,y,z)=(x,y,z,x,y,z)
+@inline _model_box_union(b,x,y,z)=
+    (min(b[1],x),min(b[2],y),min(b[3],z),max(b[4],x),max(b[5],y),max(b[6],z))
+
+# The tags of a mesh, quick to search: mostly they are all of a range.
+function _model_tag_set(tags)
+    isempty(tags) && return Set{UInt64}()
+    lowest,highest=extrema(tags)
+    return highest-lowest==length(tags)-1 && allunique(tags) ? (lowest:highest) : Set{UInt64}(tags)
+end
+
+# The records of the entities, and which of their nodes and cells the mesh of
+# the model holds as well. The others were added after it was made.
+function _model_added_mesh(m::GeoModel)
     authority=m.meshing.mesh_authority
     mesh=authority===nothing ? nothing : authority.mesh
-    if mesh isa Elements.MixedMesh && mesh.entity_data!==nothing
-        data=mesh.entity_data
+    data=mesh isa Elements.MixedMesh ? mesh.entity_data : nothing
+    records=_discrete_mesh_records_model(m)
+    nodes=Set{UInt64}();cells=Set{UInt64}()
+    if data!==nothing && !isempty(records)
+        nodes=_model_tag_set(data.external_node_tags)
+        cells=_model_tag_set(reduce(vcat,data.external_element_tags;init=UInt64[]))
+    end
+    return mesh,data,records,nodes,cells
+end
+
+# Gmsh's `GEntity::bounds` for discrete entities: a Point is its coordinate, the
+# origin without a node. Any other entity is the box of every vertex of its
+# elements (higher-order nodes included), and empty without elements.
+function _model_discrete_boxes(m::GeoModel)
+    boxes=Dict{Tuple{Int,Int},NTuple{6,Float64}}()
+    absorb!(key,x,y,z)=(boxes[key]=_model_box_union(get(boxes,key,nothing),x,y,z);nothing)
+    mesh,data,records,nodes,cells=_model_added_mesh(m)
+    if data!==nothing
         coords=mesh.coords
         for (bi,block) in enumerate(mesh.blocks)
             block isa ElementBlock || continue
@@ -383,13 +400,33 @@ function _model_discrete_boxes(m::GeoModel)
             dim==0 && absorb!((0,Int(owner)),coords[1,row],coords[2,row],coords[3,row])
         end
     end
-    for (key,record) in m.discrete
-        (key[1]==0 || mesh===nothing) || continue
-        haskey(boxes,key) && continue
-        for column in axes(record.node_coords,2)
-            absorb!(key,record.node_coords[1,column],record.node_coords[2,column],
-                record.node_coords[3,column])
+    # An added cell can have nodes of the mesh and of other records.
+    added=Dict{UInt64,Vector{Tuple{Int,Int}}}()
+    for (key,record) in records
+        key[1]==0 && haskey(m.discrete,key) && for tag in record.node_tags
+            tag in nodes || push!(get!(()->Tuple{Int,Int}[],added,tag),key)
         end
+        key[1]==0 && continue
+        for (index,tag) in enumerate(record.element_tags)
+            tag in cells && continue
+            for node in record.element_nodes[index]
+                owners=get!(()->Tuple{Int,Int}[],added,node)
+                (isempty(owners) || last(owners)!=key) && push!(owners,key)
+            end
+        end
+    end
+    if !isempty(added)
+        place!(tag,xyz,column)=for key in get(added,tag,())
+            absorb!(key,xyz[1,column],xyz[2,column],xyz[3,column])
+        end
+        data===nothing || foreach(((column,tag),)->place!(tag,mesh.coords,column),
+            enumerate(data.external_node_tags))
+        for (_,record) in records,(column,tag) in enumerate(record.node_tags)
+            tag in nodes || place!(tag,record.node_coords,column)
+        end
+    end
+    for (key,_) in m.discrete
+        key[1]==0 && get!(boxes,key,(0.0,0.0,0.0,0.0,0.0,0.0))
     end
     # `discreteFace::bounds` reads its stored parametrization (`_param.bbox`).
     for (key,_) in m.discrete
@@ -520,6 +557,23 @@ function model_bounding_box(m::GeoModel,dim,tag)
             end
             bounds=_model_bounds_union(bounds,_model_entity_bounding_box(
                 m,dimension,entity_tag,caller))
+        end
+        # As in Gmsh, the nodes count too, but not those of an OCC entity.
+        bindings=m.occ_kernel.bindings
+        mesh,data,records,nodes,_=_model_added_mesh(m)
+        if mesh!==nothing && (data!==nothing || isempty(bindings))
+            for column in axes(mesh.coords,2)
+                data===nothing || !haskey(bindings,Tuple{Int,Int}(data.node_entities[column])) || continue
+                bounds=_model_box_union(bounds,mesh.coords[1,column],
+                    mesh.coords[2,column],mesh.coords[3,column])
+            end
+        end
+        for (key,record) in records
+            haskey(bindings,key) && continue
+            for (column,tag) in enumerate(record.node_tags)
+                tag in nodes || (bounds=_model_box_union(bounds,record.node_coords[1,column],
+                    record.node_coords[2,column],record.node_coords[3,column]))
+            end
         end
         return _model_bounds_checked(bounds,caller,"model")
     end

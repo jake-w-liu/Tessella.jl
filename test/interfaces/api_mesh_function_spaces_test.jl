@@ -1,397 +1,203 @@
-using Test
-using Tessella
-using Tessella.MeshTypes: mesh_crc
+# Integration points, basis functions, orientations and keys, and the numbered
+# edges and faces that keys are built on.
+module MeshFunctionSpaceTests
+using Test, Tessella
+using Tessella.MeshTypes: unique_edges, unique_faces
+include("api_mesh_common.jl")
 
-const _MESH_FUNCTION_API=Tessella.API
+const N = UInt64
+const I = Int32
+const NONE = (N[], N[])
+const PAIRS = Tuple{I,I}
+topology() = (G.get_all_edges(), G.get_all_faces(3), G.get_all_faces(4), state())
 
-function _mesh_function_api_fixture()
-    return Mesh(
-        Float64[0 2 0 0;
-                0 0 3 0;
-                0 0 0 4];
-        segs=reshape(Int32[2,1],2,1),
-        tris=reshape(Int32[3,1,2],3,1),
-        tets=reshape(Int32[4,2,1,3],4,1))
-end
-
-function _install_mesh_function_fixture!(mesh)
-    lock(_MESH_FUNCTION_API.STATE_LOCK) do
-        _MESH_FUNCTION_API._replace_mesh_cache_locked!(
-            _MESH_FUNCTION_API._copy_mesh(mesh))
+@testset "integration points" begin
+    A.finalize()                                    # needs no session
+    for (type, rule, count, size, tol) in ((2, "Gauss2", 3, 1 / 2, 2e-15), (3, "Gauss2", 7, 4, 2e-14), (2, "Gauss20", 79, 1 / 2, 5e-13),
+            (11, "CompositeGauss8", 216, 1 / 6, 2e-15), (14, "CompositeGauss8", 125, 4 / 3, 2e-14), (15, "Gauss99", 1, 1, 0))
+        points, weights = G.get_integration_points(type, rule)
+        @test (length(points), length(weights)) == (3count, count)
+        @test sum(weights) ≈ size atol = tol rtol = 0
+        before = copy(points); fill!(points, 99); fill!(weights, 99)
+        @test G.get_integration_points(type, rule)[1] == before
     end
-    return nothing
+    @test accepted(ArgumentError, Any[(G.get_integration_points, (2, "Gauss255"))]; kept=Returns(0)) == []
+    @test accepted(r"API.mesh.get_integration_points.*no integration rules"s, Any[(G.get_integration_points, (140, "Gauss2"))]; kept=Returns(0)) == []
 end
 
-@testset "function spaces and keys through API" begin
-    _MESH_FUNCTION_API.finalize()
-    @test _MESH_FUNCTION_API.mesh.get_number_of_orientations(
-        4,"HcurlLegendre0")==24
-    @test _MESH_FUNCTION_API.mesh.get_number_of_keys(
-        4,"HcurlLegendre0")==6
-    @test _MESH_FUNCTION_API.mesh.get_number_of_orientations(
-        14,"Lagrange1")==1
-    @test _MESH_FUNCTION_API.mesh.get_number_of_keys(
-        12,"GradLagrange1")==8
-    @test _MESH_FUNCTION_API.mesh.get_basis_functions(
-        2,[0.2,0.3,0.1],"Lagrange")==
-        (Int32(1),[0.5,0.2,0.3],Int32(1))
-    quadrangle=_MESH_FUNCTION_API.mesh.get_basis_functions(
-        3,[0.1,0.2,0.3],"Lagrange")
-    @test quadrangle[1]==1
-    @test quadrangle[3]==1
-    @test isapprox(
-        quadrangle[2],[0.18,0.22,0.33,0.27];atol=eps(Float64),rtol=0)
-    @test _MESH_FUNCTION_API.mesh.get_basis_functions(
-        14,[0,0,1],"Lagrange1")==
-        (Int32(1),Float64[0,0,0,0,1],Int32(1))
-    quadratic=_MESH_FUNCTION_API.mesh.get_basis_functions(
-        10,[0.1,0.2,0.0],"Lagrange")
-    @test quadratic[1:2:end]==(Int32(1),Int32(1))
-    @test length(quadratic[2])==9
-    @test isapprox(sum(quadratic[2]),1.0;atol=8eps(),rtol=0)
-    @test _MESH_FUNCTION_API.mesh.get_basis_functions(
-        3,[0.1,0.2,0.0],"Lagrange2")==quadratic
-    @test _MESH_FUNCTION_API.mesh.get_number_of_keys(20,"Lagrange")==9
-    @test _MESH_FUNCTION_API.mesh.get_number_of_orientations(
-        3,"H1Legendre1")==24
-    @test _MESH_FUNCTION_API.mesh.get_number_of_orientations(
-        5,"H1Legendre1")==40320
-    @test _MESH_FUNCTION_API.mesh.get_number_of_orientations(
-        6,"GradH1Legendre1")==720
-    @test _MESH_FUNCTION_API.mesh.get_number_of_orientations(
-        15,"H1Legendre1")==1
-    @test _MESH_FUNCTION_API.mesh.get_number_of_keys(
-        5,"H1Legendre1")==8
-    @test _MESH_FUNCTION_API.mesh.get_number_of_keys(
-        6,"GradH1Legendre1")==6
-    nonsimplex_h1=_MESH_FUNCTION_API.mesh.get_basis_functions(
-        3,[0.1,0.2,0.3],"H1Legendre1",Int32[0])
-    @test nonsimplex_h1[1]==1
-    @test nonsimplex_h1[3]==24
-    @test nonsimplex_h1[2]==quadrangle[2]
-    @test _MESH_FUNCTION_API.mesh.get_basis_functions(
-        3,[0.1,0.2,0.0],"GradH1Legendre1",Int32[0])[2]==
-        _MESH_FUNCTION_API.mesh.get_basis_functions(
-            3,[0.1,0.2,0.0],"GradLagrange1",Int32[0])[2]
-    @test_throws ArgumentError _MESH_FUNCTION_API.mesh.get_basis_functions(
-        7,[0.1,0.2,0.0],"H1Legendre1")
-    @test_throws ArgumentError _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-        2,"Lagrange")
-    @test_throws ArgumentError _MESH_FUNCTION_API.mesh.get_keys(
-        2,"Lagrange")
+@testset "basis functions" begin
+    A.finalize()
+    basis(a...) = G.get_basis_functions(a...)
+    @test wrong(Any[(basis, (2, [0.2, 0.3, 0.1], "Lagrange"), (I(1), [0.5, 0.2, 0.3], I(1)));
+        (basis, (14, [0, 0, 1], "Lagrange1"), (I(1), [0.0, 0, 0, 0, 1], I(1)));
+        [(G.get_number_of_orientations, (t, s), I(n)) for (t, s, n) in ((4, "HcurlLegendre0", 24), (14, "Lagrange1", 1), (3, "H1Legendre1", 24),
+            (5, "H1Legendre1", 40320), (6, "GradH1Legendre1", 720), (15, "H1Legendre1", 1))];
+        [(G.get_number_of_keys, (t, s), I(n)) for (t, s, n) in ((4, "HcurlLegendre0", 6), (12, "GradLagrange1", 8), (20, "Lagrange", 9),
+            (5, "H1Legendre1", 8), (6, "GradH1Legendre1", 6))]]) == []
+    p = [0.1, 0.2, 0.0]
+    bilinear = basis(3, p, "Lagrange")
+    @test bilinear[[1, 3]] == (1, 1)
+    @test bilinear[2] ≈ [0.18, 0.22, 0.33, 0.27] atol = eps() rtol = 0
+    @test basis(3, p, "H1Legendre1", I[0]) == (1, bilinear[2], 24)
+    @test basis(3, p, "GradH1Legendre1", I[0])[2] == basis(3, p, "GradLagrange1", I[0])[2]
+    quadratic = basis(10, p, "Lagrange")
+    @test quadratic[[1, 3]] == (1, 1) && length(quadratic[2]) == 9 && basis(3, p, "Lagrange2") == quadratic
+    @test sum(quadratic[2]) ≈ 1 atol = 8eps() rtol = 0
+    @test basis(12, [0.1, 0.2, 0.3], "GradLagrange1")[[1, 3]] == (3, 1)
+    curl = basis(4, [0.2, 0.3, 0.1], "HcurlLegendre0", I[20])
+    @test curl[[1, 3]] == (3, 24) && length(curl[2]) == 18
+    before = copy(curl[2]); fill!(curl[2], 99)
+    @test basis(4, [0.2, 0.3, 0.1], "HcurlLegendre0", I[20])[2] == before
+    unknown = Any[(G.get_basis_functions_orientation, (2, "Lagrange")), (G.get_keys, (2, "Lagrange"))]
+    @test accepted(ArgumentError, Any[(basis, (7, p, "H1Legendre1")); (basis, (10, p, "Lagrange11")); (basis, (140, p, "Lagrange1")); unknown]; kept=Returns(0)) == []
+    session(() -> @test accepted(ArgumentError, unknown) == [])
+end
 
-    try
-        _MESH_FUNCTION_API.initialize()
-        @test_throws ArgumentError _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            2,"Lagrange")
-        @test_throws ArgumentError _MESH_FUNCTION_API.mesh.get_keys(
-            2,"Lagrange")
+# Corners 2, 3, 4 of the tetrahedron are at 2 on x, 3 on y and 4 on z; the
+# elements do not list them in ascending order.
+turned() = Tessella.Mesh([0.0 2 0 0; 0 0 3 0; 0 0 0 4]; segs=cells(2, 2, 1), tris=cells(3, 3, 1, 2), tets=cells(4, 4, 2, 1, 3))
 
-        fixture=_mesh_function_api_fixture()
-        baseline=mesh_crc(fixture)
-        _install_mesh_function_fixture!(fixture)
-
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions(
-            12,[0.1,0.2,0.3],"GradLagrange1")[1:2:end]==
-            (Int32(3),Int32(1))
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            12,"Lagrange1")==Int32[]
-        @test _MESH_FUNCTION_API.mesh.get_keys(
-            12,"Lagrange1")==
-            (Int32[],UInt64[],Float64[])
-        # Non-simplex H1 spaces are reference-only: absent type blocks stay
-        # empty and never synthesize cached topology.
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            3,"H1Legendre1")==Int32[]
-        @test _MESH_FUNCTION_API.mesh.get_keys(
-            5,"H1Legendre1")==
-            (Int32[],UInt64[],Float64[])
-        @test _MESH_FUNCTION_API.mesh.get_keys_information(
-            zeros(Int32,4),UInt64.(1:4),3,"H1Legendre1")==
-            fill((Int32(0),Int32(1)),4)
-        @test mesh_crc(_MESH_FUNCTION_API.mesh.get())==baseline
-        @test _MESH_FUNCTION_API.mesh.get_keys_information(
-            zeros(Int32,5),UInt64.(1:5),14,"Lagrange1")==
-            fill((Int32(0),Int32(1)),5)
-        @test _MESH_FUNCTION_API.mesh.get_all_edges()==
-            (UInt64[],UInt64[])
-        @test mesh_crc(_MESH_FUNCTION_API.mesh.get())==baseline
-
-        nodal=_MESH_FUNCTION_API.mesh.get_keys(2,"Lagrange")
-        @test nodal==(
-            Int32[0,0,0],UInt64[3,1,2],
-            Float64[0,3,0, 0,0,0, 2,0,0])
-        @test _MESH_FUNCTION_API.mesh.get_all_edges()==
-            (UInt64[],UInt64[])
-        @test _MESH_FUNCTION_API.mesh.get_keys(
-            2,"GradLagrange1",-1,false)==
-            (Int32[0,0,0],UInt64[3,1,2],Float64[])
-        nodal[1][1]=99;nodal[2][1]=99;nodal[3][1]=99
-        @test _MESH_FUNCTION_API.mesh.get_keys_for_element(
-            2,"H1Legendre1")[2]==UInt64[3,1,2]
-
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            1,"HcurlLegendre0")==Int32[1]
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            2,"H1Legendre1")==Int32[4]
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            4,"CurlHcurlLegendre0")==Int32[20]
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation_for_element(
-                1,"HcurlLegendre0")==1
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation_for_element(
-                2,"GradLagrange")==0
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation_for_element(
-                3,"HcurlLegendre0")==20
-
-        segment=_MESH_FUNCTION_API.mesh.get_keys(
-            1,"HcurlLegendre0")
-        @test segment==(
-            Int32[1],UInt64[1],Float64[1,0,0])
-        @test _MESH_FUNCTION_API.mesh.get_all_edges()==
-            (UInt64[1],UInt64[2,1])
-        triangle=_MESH_FUNCTION_API.mesh.get_keys(
-            2,"CurlHcurlLegendre0")
-        @test triangle==(
-            Int32[1,1,1],UInt64[2,1,3],
-            Float64[0,1.5,0, 1,0,0, 1,1.5,0])
-        tetrahedron=_MESH_FUNCTION_API.mesh.get_keys(
-            4,"HcurlLegendre0")
-        @test tetrahedron==(
-            Int32[1,1,1,1,1,1],UInt64[4,1,5,6,2,3],
-            Float64[1,0,2, 1,0,0, 0,0,2,
-                    0,1.5,2, 0,1.5,0, 1,1.5,0])
-        @test _MESH_FUNCTION_API.mesh.get_all_edges()==(
-            UInt64[1,2,3,4,5,6],
-            UInt64[2,1, 3,1, 2,3, 4,2, 1,4, 3,4])
-        @test mesh_crc(_MESH_FUNCTION_API.mesh.get())==baseline
-
-        @test _MESH_FUNCTION_API.mesh.get_keys_information(
-            triangle[1],triangle[2],2,"HcurlLegendre0")==
-            Tuple{Int32,Int32}[(1,0),(1,0),(1,0)]
-        @test _MESH_FUNCTION_API.mesh.get_keys_information(
-            Int32[0,0,0],UInt64[3,1,2],2,"Lagrange")==
-            Tuple{Int32,Int32}[(0,-1),(0,-1),(0,-1)]
-
-        before=_MESH_FUNCTION_API.mesh.get_all_edges()
-        for space in ("Lagrange2","Lagrange3","GradLagrange2")
-            @test _MESH_FUNCTION_API.mesh.get_keys(2,space)==
-                _MESH_FUNCTION_API.mesh.get_keys(2,"Lagrange")
-            @test _MESH_FUNCTION_API.mesh.get_keys_for_element(2,space)==
-                _MESH_FUNCTION_API.mesh.get_keys_for_element(2,"Lagrange")
-        end
-        @test _MESH_FUNCTION_API.mesh.get_keys_information(
-            Int32[1],UInt64[1],4,"HcurlLegendre0")==Tuple{Int32,Int32}[(0,0)]
-        @test _MESH_FUNCTION_API.mesh.get_keys_information(
-            Int32[0,0,0],UInt64[3,1,2],2,"Lagrange2")==Tuple{Int32,Int32}[]
-        @test _MESH_FUNCTION_API.mesh.get_all_edges()==before
-        @test mesh_crc(_MESH_FUNCTION_API.mesh.get())==baseline
-        for invalid in (
-            ()->_MESH_FUNCTION_API.mesh.get_keys(
-                4,"HcurlLegendre0",-1,1),
-            ()->_MESH_FUNCTION_API.mesh.get_keys(
-                4,"HcurlLegendre0",0),
-            ()->_MESH_FUNCTION_API.mesh.get_keys_for_element(
-                3,"HcurlLegendre0",1),
-            ()->_MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-                4,"HcurlLegendre0",0),
-            ()->_MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-                4,"HcurlLegendre0",-1,-1,1),
-            ()->_MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-                4,"HcurlLegendre0",-1,0,0),
-            ()->_MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-                4,"HcurlLegendre0",-1,true,1),
-            ()->_MESH_FUNCTION_API.mesh.get_basis_functions(
-                10,[0,0,0],"Lagrange11"),
-            ()->_MESH_FUNCTION_API.mesh.get_basis_functions(
-                7,[0,0,0],"H1Legendre1"),
-            ()->_MESH_FUNCTION_API.mesh.get_basis_functions(
-                140,[0,0,0],"Lagrange1"),
-        )
-            @test_throws ArgumentError invalid()
-            @test _MESH_FUNCTION_API.mesh.get_all_edges()==before
-            @test mesh_crc(_MESH_FUNCTION_API.mesh.get())==baseline
-        end
-        # An element tag that does not exist is Gmsh's own diagnostic, raised
-        # under the API default General.AbortOnError=2: Gmsh 4.15.2 fails
-        # getKeysForElement(0,"HcurlLegendre0") with "Unknown element 0".
-        @test_throws ErrorException("Unknown element 0") _MESH_FUNCTION_API.mesh.get_keys_for_element(
-            0,"HcurlLegendre0")
-        @test _MESH_FUNCTION_API.mesh.get_all_edges()==before
-        @test mesh_crc(_MESH_FUNCTION_API.mesh.get())==baseline
-
-        # A single-element query creates only that element's edges. Calling the
-        # triangle afterward reuses the same global identifiers.
-        _install_mesh_function_fixture!(fixture)
-        single=_MESH_FUNCTION_API.mesh.get_keys_for_element(
-            3,"HcurlLegendre0")
-        @test single[2]==UInt64[1,2,3,4,5,6]
-        @test _MESH_FUNCTION_API.mesh.get_all_edges()==(
-            UInt64[1,2,3,4,5,6],
-            UInt64[4,2, 2,1, 1,4, 3,4, 3,1, 3,2])
-        completed_catalog=_MESH_FUNCTION_API.LAST_MESH_EDGES[]
-        @test _MESH_FUNCTION_API.mesh.get_keys_for_element(
-            3,"HcurlLegendre0",false)[2]==UInt64[1,2,3,4,5,6]
-        @test _MESH_FUNCTION_API.LAST_MESH_EDGES[]===completed_catalog
-        @test _MESH_FUNCTION_API.mesh.get_keys(
-            2,"HcurlLegendre0")[2]==UInt64[5,2,6]
-
-        # Existing caller-owned edge identifiers remain canonical DOF keys.
-        _install_mesh_function_fixture!(fixture)
-        _MESH_FUNCTION_API.mesh.add_edges(UInt64[99],UInt64[4,2])
-        @test _MESH_FUNCTION_API.mesh.get_keys_for_element(
-            3,"HcurlLegendre0",false)==(
-                Int32[1,1,1,1,1,1],UInt64[99,2,3,4,5,6],Float64[])
-        @test _MESH_FUNCTION_API.mesh.get_edges(UInt64[4,2])==
-            (UInt64[99],Int32[-1])
-
-        # Asking for an absent type is empty and does not synthesize topology.
-        triangle_only=Mesh(fixture.coords;tris=fixture.tris)
-        _install_mesh_function_fixture!(triangle_only)
-        @test _MESH_FUNCTION_API.mesh.get_keys(
-            4,"HcurlLegendre0")==
-            (Int32[],UInt64[],Float64[])
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            4,"HcurlLegendre0")==Int32[]
-        @test _MESH_FUNCTION_API.mesh.get_all_edges()==
-            (UInt64[],UInt64[])
-
-        # Task partitioning selects contiguous Gmsh blocks. The single cached
-        # tetrahedron falls outside task 0 of 2 (empty, not an error) and
-        # inside task 1 of 2, whose 0-based block is [0,1).
-        _install_mesh_function_fixture!(fixture)
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            4,"CurlHcurlLegendre0",-1,0,1)==Int32[20]
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            4,"CurlHcurlLegendre0",-1,0,2)==Int32[]
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            4,"CurlHcurlLegendre0",-1,1,2)==Int32[20]
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            4,"CurlHcurlLegendre0",-1,2,2)==Int32[]
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            12,"Lagrange1",-1,1,2)==Int32[]
-
-        # Five ascending segments give five zero hierarchical ranks; the
-        # uneven 2/3 split pins the contiguous formula and the union
-        # reproduces the complete query.
-        chain_coordinates=zeros(3,6)
-        chain_coordinates[1,:].=0:5
-        chain_segments=Matrix{Int32}(undef,2,5)
-        for segment in 1:5
-            chain_segments[1,segment]=Int32(segment)
-            chain_segments[2,segment]=Int32(segment+1)
-        end
-        _install_mesh_function_fixture!(
-            Mesh(chain_coordinates;segs=chain_segments))
-        chain_full=_MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            1,"HcurlLegendre0")
-        @test chain_full==Int32[0,0,0,0,0]
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            1,"HcurlLegendre0",-1,0,2)==Int32[0,0]
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            1,"HcurlLegendre0",-1,1,2)==Int32[0,0,0]
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-            1,"HcurlLegendre0",-1,1,3)==chain_full[2:3]
-        unioned=Int32[]
-        for task in 0:2
-            append!(unioned,
-                    _MESH_FUNCTION_API.mesh.get_basis_functions_orientation(
-                        1,"HcurlLegendre0",-1,task,3))
-        end
-        @test unioned==chain_full
-        @test all(0 .<= chain_full .<= 1)
-        _install_mesh_function_fixture!(fixture)
-
-        basis=_MESH_FUNCTION_API.mesh.get_basis_functions(
-            4,[0.2,0.3,0.1],"HcurlLegendre0",Int32[20])
-        @test basis[1]==3
-        @test basis[3]==24
-        @test length(basis[2])==18
-        basis[2][1]=99
-        @test _MESH_FUNCTION_API.mesh.get_basis_functions(
-            4,[0.2,0.3,0.1],"HcurlLegendre0",Int32[20])[2][1]!=99
-
-    finally
-        _MESH_FUNCTION_API.finalize()
+@testset "orientations and keys" begin
+    session() do
+        install(turned())
+        nodal = (I[0, 0, 0], N[3, 1, 2], [0.0, 3, 0, 0, 0, 0, 2, 0, 0])
+        absent = (I[], N[], Float64[])
+        # Nodal spaces and absent types number no edges.
+        @test wrong(Any[[(G.get_keys, (2, s), nodal) for s in ("Lagrange", "Lagrange2", "Lagrange3", "GradLagrange2")];
+            [(G.get_keys_for_element, (2, s), nodal) for s in ("Lagrange", "Lagrange2", "Lagrange3", "GradLagrange2", "H1Legendre1")];
+            (G.get_keys, (2, "GradLagrange1", -1, false), (nodal[1:2]..., Float64[]));
+            [(G.get_keys, a, absent) for a in ((12, "Lagrange1"), (5, "H1Legendre1"))];
+            [(G.get_basis_functions_orientation, a, I[]) for a in ((12, "Lagrange1"), (3, "H1Legendre1"), (12, "Lagrange1", -1, 1, 2))];
+            [(G.get_basis_functions_orientation, (t, s), I[n]) for (t, s, n) in ((1, "HcurlLegendre0", 1), (2, "H1Legendre1", 4), (4, "CurlHcurlLegendre0", 20))];
+            [(G.get_basis_functions_orientation_for_element, (e, s), I(n)) for (e, s, n) in ((1, "HcurlLegendre0", 1), (2, "GradLagrange", 0), (3, "HcurlLegendre0", 20))];
+            # one element: the second of two tasks has it
+            [(G.get_basis_functions_orientation, (4, "CurlHcurlLegendre0", -1, t, n), I[20][1:k]) for (t, n, k) in ((0, 1, 1), (0, 2, 0), (1, 2, 1), (2, 2, 0))]]) == []
+        @test topology()[1] == NONE
+        # Curl spaces number the edges they meet, each at its middle.
+        @test wrong(Any[(G.get_keys, (1, "HcurlLegendre0"), (I[1], N[1], [1.0, 0, 0])), (G.get_all_edges, (), (N[1], N[2, 1])),
+            (G.get_keys, (2, "CurlHcurlLegendre0"), (I[1, 1, 1], N[2, 1, 3], [0, 1.5, 0, 1, 0, 0, 1, 1.5, 0])),
+            (G.get_keys, (4, "HcurlLegendre0"), (fill(I(1), 6), N[4, 1, 5, 6, 2, 3], [1.0, 0, 2, 1, 0, 0, 0, 0, 2, 0, 1.5, 2, 0, 1.5, 0, 1, 1.5, 0])),
+            (G.get_all_edges, (), (N.(1:6), N[2, 1, 3, 1, 2, 3, 4, 2, 1, 4, 3, 4]))]) == []
+        @test accepted(ArgumentError, Any[(G.get_keys, (4, "HcurlLegendre0", -1, 1)); (G.get_keys, (4, "HcurlLegendre0", 0)); (G.get_keys_for_element, (3, "HcurlLegendre0", 1));
+            [(G.get_basis_functions_orientation, (4, "HcurlLegendre0", a...)) for a in ((0,), (-1, -1, 1), (-1, 0, 0), (-1, true, 1))]]; kept=topology) == []
+        @test accepted(ErrorException("Unknown element 0"), Any[(G.get_keys_for_element, (0, "HcurlLegendre0"))]; kept=topology) == []
+        # One element numbers its own edges; later queries use the same numbers.
+        install(turned())
+        @test G.get_keys_for_element(3, "HcurlLegendre0")[2] == 1:6
+        @test G.get_all_edges() == (1:6, [4, 2, 2, 1, 1, 4, 3, 4, 3, 1, 3, 2])
+        @test G.get_keys_for_element(3, "HcurlLegendre0", false) == (ones(6), 1:6, []) && G.get_keys(2, "HcurlLegendre0")[2] == [5, 2, 6]
+        # Spaces of order three number the faces too.
+        install(turned())
+        @test G.get_keys(4, "H1Legendre3")[1:2] == ([0, 0, 0, 0, repeat([1, 2], 6)..., 3, 3, 3, 3], [4, 2, 1, 3, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 1, 2, 3, 4])
+        @test G.get_all_faces(3) == (1:4, [4, 2, 1, 4, 2, 3, 4, 1, 3, 2, 1, 3])
+        # The caller's edge numbers are kept.
+        install(turned())
+        G.add_edges([99], [4, 2])
+        @test G.get_keys_for_element(3, "HcurlLegendre0", false) == (ones(6), [99, 2, 3, 4, 5, 6], []) && G.get_edges([4, 2]) == ([99], [-1])
+        install(Tessella.Mesh(turned().coords; tris=turned().tris))
+        @test G.get_keys(4, "HcurlLegendre0") == absent && G.get_basis_functions_orientation(4, "HcurlLegendre0") == [] && topology()[1] == NONE
+        # Two lines of five go one way, three the other.
+        install(Tessella.Mesh([(0:5)'; zeros(2, 6)]; segs=Int32[1 2 4 5 6; 2 3 3 4 5]))
+        orientation(a...) = G.get_basis_functions_orientation(1, "HcurlLegendre0", -1, a...)
+        @test [orientation(), orientation(0, 2), orientation(1, 2), orientation(1, 3)] == [[0, 0, 1, 1, 1], [0, 0], [1, 1, 1], [0, 1]]
+        @test vcat(orientation(0, 3), orientation(1, 3), orientation(2, 3)) == orientation()
     end
 end
 
-@testset "API key metadata preserves hierarchical tails without cache changes" begin
-    _MESH_FUNCTION_API.finalize()
-    _MESH_FUNCTION_API.initialize()
-    try
-        _install_mesh_function_fixture!(_mesh_function_api_fixture())
-        _MESH_FUNCTION_API.mesh.get_keys(4,"HcurlLegendre0")
-        cache=_MESH_FUNCTION_API.LAST_MESH[]
-        edge_catalog=_MESH_FUNCTION_API.LAST_MESH_EDGES[]
-        before_edges=_MESH_FUNCTION_API.mesh.get_all_edges()
-        baseline=mesh_crc(cache)
-
-        # Independent pinned sequences include vertices/edges and alternating
-        # Hcurl orders; the aliases expose the same key metadata protocol.
-        for (element_type,spaces,pattern) in (
-            (2,("H1Legendre2","GradH1Legendre2"),
-             Tuple{Int32,Int32}[(0,1),(0,1),(0,1),(1,2),(1,2),(1,2)]),
-            (4,("H1Legendre2","GradH1Legendre2"),
-             Tuple{Int32,Int32}[(0,1),(0,1),(0,1),(0,1),
-                               (1,2),(1,2),(1,2),(1,2),(1,2),(1,2)]),
-            (2,("HcurlLegendre1","CurlHcurlLegendre1"),
-             Tuple{Int32,Int32}[(1,0),(1,1),(1,0),(1,1),(1,0),(1,1)]),
-            (4,("HcurlLegendre1","CurlHcurlLegendre1"),
-             Tuple{Int32,Int32}[(1,0),(1,1),(1,0),(1,1),(1,0),(1,1),
-                               (1,0),(1,1),(1,0),(1,1),(1,0),(1,1)]),
-        )
-            count=length(pattern)
-            for space in spaces, (key_count,expected) in (
-                (1,Tuple{Int32,Int32}[(0,0)]),
-                (count,pattern),
-                (count+1,vcat(pattern,Tuple{Int32,Int32}[(0,0)])),
-                (2count+2,vcat(pattern,pattern,Tuple{Int32,Int32}[(0,0),(0,0)])),
-            )
-                types=fill(Int32(17),key_count)
-                entities=UInt64.(1000 .+ 3 .* (0:key_count-1))
-                original_types=copy(types)
-                original_entities=copy(entities)
-                info=_MESH_FUNCTION_API.mesh.get_keys_information(
-                    types,entities,element_type,space)
-                @test info==expected
-                @test types==original_types
-                @test entities==original_entities
-                info[1]=(Int32(99),Int32(99))
-                @test _MESH_FUNCTION_API.mesh.get_keys_information(
-                    types,entities,element_type,space)==expected
-                @test _MESH_FUNCTION_API.LAST_MESH[]===cache
-                @test _MESH_FUNCTION_API.LAST_MESH_EDGES[]===edge_catalog
-                @test _MESH_FUNCTION_API.mesh.get_all_edges()==before_edges
-                @test mesh_crc(_MESH_FUNCTION_API.mesh.get())==baseline
-            end
+@testset "orders of keys" begin
+    session() do
+        install(turned())
+        G.get_keys(4, "HcurlLegendre0")
+        before = topology()
+        info(types, count, a...) = G.get_keys_information(fill(I(types), count), N.(1000 .+ 3 .* (1:count)), a...)
+        vertices(n) = fill((0, 1), n); edges(n) = fill((1, 2), n); curl(n) = repeat([(1, 0), (1, 1)], n)
+        # A list that is no multiple of the element's keys ends with (0, 0).
+        for (type, spaces, pattern) in ((2, ("H1Legendre2", "GradH1Legendre2"), [vertices(3); edges(3)]), (4, ("H1Legendre2", "GradH1Legendre2"), [vertices(4); edges(6)]),
+                (2, ("HcurlLegendre1", "CurlHcurlLegendre1"), curl(3)), (4, ("HcurlLegendre1", "CurlHcurlLegendre1"), curl(6))), space in spaces
+            n = length(pattern)
+            @test [info(17, k, type, space) for k in (1, n, n + 1, 2n + 2)] == [[(0, 0)], pattern, [pattern; (0, 0)], [pattern; pattern; (0, 0); (0, 0)]]
         end
-        for space in ("Lagrange2","GradLagrange2"), (key_count,result_count) in
-                ((1,0),(7,6),(14,12))
-            @test _MESH_FUNCTION_API.mesh.get_keys_information(
-                zeros(Int32,key_count),UInt64.(1:key_count),2,space)==
-                fill((Int32(0),Int32(2)),result_count)
-        end
-        for invalid in (
-            ()->_MESH_FUNCTION_API.mesh.get_keys_information(
-                Int32[17],UInt64[],2,"H1Legendre2"),
-            ()->_MESH_FUNCTION_API.mesh.get_keys_information(
-                Int32[17],UInt64[0],2,"H1Legendre2"),
-            ()->_MESH_FUNCTION_API.mesh.get_keys_information(
-                Int32[17],UInt64[],4,"CurlHcurlLegendre1"),
-            ()->_MESH_FUNCTION_API.mesh.get_keys_information(
-                Int32[17],UInt64[0],4,"CurlHcurlLegendre1"),
-            ()->_MESH_FUNCTION_API.mesh.get_keys_information(
-                Int32[0],UInt64[],2,"Lagrange2"),
-            ()->_MESH_FUNCTION_API.mesh.get_keys_information(
-                Int32[0],UInt64[0],2,"Lagrange2"),
-        )
-            @test_throws ArgumentError invalid()
-            @test _MESH_FUNCTION_API.LAST_MESH[]===cache
-            @test _MESH_FUNCTION_API.LAST_MESH_EDGES[]===edge_catalog
-            @test _MESH_FUNCTION_API.mesh.get_all_edges()==before_edges
-            @test mesh_crc(_MESH_FUNCTION_API.mesh.get())==baseline
-        end
-    finally
-        _MESH_FUNCTION_API.finalize()
+        # Lagrange2 answers whole elements only.
+        @test [info(0, k, 2, s) for s in ("Lagrange2", "GradLagrange2") for k in (1, 3, 7, 14)] == repeat([fill((0, 2), k) for k in (0, 0, 6, 12)], 2)
+        @test wrong(Any[(info, (0, 4, 3, "H1Legendre1"), PAIRS[(0, 1) for _ in 1:4]), (info, (0, 5, 14, "Lagrange1"), PAIRS[(0, 1) for _ in 1:5]),
+            (info, (1, 3, 2, "HcurlLegendre0"), PAIRS[(1, 0) for _ in 1:3]), (info, (0, 3, 2, "Lagrange"), PAIRS[(0, -1) for _ in 1:3]),
+            (info, (1, 1, 4, "HcurlLegendre0"), PAIRS[(0, 0)])]) == []
+        @test accepted(ArgumentError, Any[(G.get_keys_information, (I[k], tags, t, s)) for (k, t, s) in ((17, 2, "H1Legendre2"), (17, 4, "CurlHcurlLegendre1"), (0, 2, "Lagrange2"))
+            for tags in (N[], N[0])]) == []
+        @test topology() == before
     end
+end
+
+@testset "numbered edges and faces" begin
+    calls = Any[(G.create_edges, ()), (G.create_faces, ()), (G.get_all_edges, ()), (G.get_all_faces, (3,)), (G.add_edges, (N[], N[])),
+        (G.add_faces, (3, N[], N[])), (G.get_edges, (N[],)), (G.get_faces, (3, N[]))]
+    A.finalize()
+    @test accepted(ArgumentError, calls; kept=Returns(0)) == []
+    session() do
+        @test accepted(ArgumentError, calls) == []
+        install(tetrahedron())
+        @test topology()[1:3] == (NONE, NONE, NONE) && G.get_edges(N[]) == G.get_faces(3, N[]) == (N[], I[])
+        @test accepted(ArgumentError, Any[(G.get_edges, ([1, 2],)), (G.get_faces, (3, [1, 2, 3])), (G.create_edges, (1,)), (G.create_edges, ([(3, 1)],)),
+            (G.create_faces, (missing,)), (G.create_faces, (((2, 1),),))]; kept=topology) == []
+        ends, corners = N[1, 2, 2, 3, 3, 1, 4, 1, 4, 3, 4, 2], N[1, 2, 3, 1, 2, 4, 1, 4, 3, 4, 2, 3]
+        for list in ((), ((),), ([],))
+            G.create_edges(list...); G.create_faces(list...)
+            @test topology()[1:3] == ((1:6, ends), (1:4, corners), NONE)
+        end
+        found = Any[(G.get_all_edges, (), (N.(1:6), ends)), (G.get_all_faces, (3,), (N.(1:4), corners)),
+            (G.get_edges, ([1, 2, 2, 1, 1, 3, 3, 1, 1, 4, 4, 1],), (N[1, 1, 3, 3, 4, 4], I[1, -1, 1, -1, 1, -1])),
+            (G.get_faces, (3, [1, 2, 3, 3, 2, 1, 1, 2, 4]), (N[1, 1, 2], I[0, 0, 0]))]
+        @test wrong(found) == []
+        foreach(((f, a),) -> foreach(v -> fill!(v, 99), f(a...)), found)
+        @test wrong(found) == []
+        @test accepted(ArgumentError, Any[[(G.get_edges, (a,)) for a in (1, [1], Any[true, 2], [0, 1], [1, 1])];
+            [(G.get_faces, a) for a in ((true, N[]), (5, N[]), (3, [1, 2]), (3, [1, 1, 2]), (4, [1, 2, 3, 4]))]; (G.get_all_faces, (false,))]; kept=topology) == []
+        # A changed mesh has no numbers until they are made again.
+        G.affine_transform([1.0 0 0 10; 0 1 0 20; 0 0 1 30; 0 0 0 1])
+        @test topology()[1:3] == (NONE, NONE, NONE)
+        G.create_edges(); G.create_faces()
+        @test wrong(found) == []
+        refined = G.refine()
+        @test topology()[1:3] == (NONE, NONE, NONE)
+        G.create_edges(); G.create_faces()
+        @test length(G.get_all_edges()[1]) == length(unique_edges(refined.tris, refined.tets))
+        @test length(G.get_all_faces(3)[1]) == length(unique_faces(refined.tris, refined.tets))
+        G.clear()
+        @test accepted(ArgumentError, calls[1:4]) == []
+
+        # The caller's numbers stay; new ones do not repeat them.
+        install(Tessella.Mesh([0.0 1 0 0 2; 0 0 1 0 1; 0 0 0 1 0]; segs=cells(2, 1, 2), tris=cells(3, 1, 2, 3), tets=cells(4, 1, 2, 3, 4)))
+        for (edge, triangle, quadrangle) in (([4, 5], [1, 2, 3], [1, 2, 4, 5]), ([5, 4], [3, 2, 1], [5, 4, 2, 1]))      # twice is once
+            G.add_edges([100], edge); G.add_faces(3, [101], triangle); G.add_faces(4, [200], quadrangle)
+            @test topology()[1:3] == (([100], [4, 5]), ([101], [1, 2, 3]), ([200], [1, 2, 4, 5]))
+        end
+        @test accepted(ArgumentError, Any[[(G.add_edges, a) for a in (([201], [4, 5]), ([100], [2, 5]), ([201, 100], [1, 5, 2, 5]), (Any[0], [1, 5]), ([201], [5, 5]))];
+            [(G.add_faces, a) for a in ((3, [201], [1, 2, 3]), (3, [200], [1, 3, 5]), (3, [201, 101], [1, 3, 5, 2, 3, 5]), (4, Any[0], [1, 3, 4, 5]), (4, [201], [1, 1, 4, 5]))]]; kept=topology) == []
+        numbered = (([2:7; 100], [ends; 4; 5]), ([3, 4, 5, 101], [corners[4:12]; 1; 2; 3]), ([200], [1, 2, 4, 5]))
+        for _ in 1:2
+            G.create_edges(); G.create_faces()
+            @test topology()[1:3] == numbered
+        end
+        G.add_edges([300], [2, 5]); G.add_faces(3, [301], [1, 3, 5]); G.add_faces(4, [400], [1, 3, 4, 5])
+        @test G.get_edges([2, 5, 5, 2]) == ([300, 300], [1, -1]) && G.get_faces(3, [1, 3, 5, 5, 3, 1]) == ([301, 301], [0, 0])
+        @test G.get_faces(4, [1, 3, 4, 5, 5, 4, 3, 1, 1, 2, 4, 5]) == ([400, 400, 200], [0, 0, 0])
+    end
+end
+
+@testset "edges and faces of entities" begin
+    session() do
+        square(n=3); G.generate(2)
+        G.create_edges([(2, 1)]); G.create_faces([(2, 1)])
+        edges, faces = G.get_all_edges(), G.get_all_faces(3)
+        @test length(edges[1]) == 16 && length(faces[1]) == 8 && G.get_all_faces(4) == NONE
+        G.create_edges([(1, t) for t in 1:4]); G.create_faces([(1, 1), (0, 1)]); G.create_edges()        # nothing new
+        @test topology()[1:3] == (edges, faces, NONE)
+        @test accepted(ArgumentError, Any[(G.create_edges, ([(1, 99)],)), (G.create_edges, ([(2, 99)],)), (G.create_faces, ([(2, 99)],))]; kept=topology) == []
+    end
+    session() do                                        # numbers stay when elements change places
+        square(n=3); G.set_recombine(2, 1); G.generate(2); G.create_edges(); G.create_faces(); before = topology()[1:3]
+        G.reorder_elements(3, 1, 3:-1:0)
+        @test topology()[1:3] == before && length(before[1][1]) == 12 && length(before[3][1]) == 4
+    end
+end
 end

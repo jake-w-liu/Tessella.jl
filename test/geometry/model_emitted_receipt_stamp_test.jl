@@ -31,7 +31,7 @@ const A = Tessella.API
     @test !M._emitted_owner_insert!(owners, 4, reshape([1, 2, 3, 4], 4, 1), 1, collect(11:14), (3, Int32(4)))
 end
 
-@testset "The state fingerprint follows every word of the native state" begin
+@testset "The state fingerprint follows every word of the native state but the groups" begin
     A.initialize()
     try
         A.option("General.Terminal", 0)
@@ -78,16 +78,17 @@ end
         block = mesh.blocks[end]
         a, b = block.nodes[1, 1], block.nodes[2, 1]
         @test seen(() -> (block.nodes[1, 1] = b; block.nodes[2, 1] = a), () -> (block.nodes[1, 1] = a; block.nodes[2, 1] = b))
-        physical = block.tags[1]
-        @test seen(() -> (block.tags[1] = physical + Int32(1)), () -> (block.tags[1] = physical))
         entity_of = data.block_entities[end][1]
         @test seen(() -> (data.block_entities[end][1] = entity_of + Int32(1)), () -> (data.block_entities[end][1] = entity_of))
         label = data.external_element_tags[1][1]
         @test seen(() -> (data.external_element_tags[1][1] = label + 1), () -> (data.external_element_tags[1][1] = label))
         key = first(sort!(collect(keys(data.entities))))
         entity = data.entities[key]
-        @test seen(() -> push!(entity.physical_tags, Int32(7)), () -> pop!(entity.physical_tags))
         @test seen(() -> delete!(data.entities, key), () -> (data.entities[key] = entity))
+        # The physical groups can change after the mesh is made.
+        A.model.add_physical_group(3, [1]; tag=7)
+        @test A.CURRENT[].meshing.mesh_authority.mesh === mesh && all(==(7), block.tags) && data.entities[(3, 1)].physical_tags == [7]
+        @test M._model_mesh_emitted_state_matches(mesh, stamp)
 
         # The order in which the entity table was filled is not part of the state.
         refilled = typeof(data.entities)()

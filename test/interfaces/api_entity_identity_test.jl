@@ -33,7 +33,7 @@ const _IDENTITY_API=Tessella.API
         @test _IDENTITY_API.LAST_MESH[]===cached
 
         @test _IDENTITY_API.model.set_entity_name(3,1,"domain")===nothing
-        @test _IDENTITY_API.LAST_MESH[]===nothing
+        @test _IDENTITY_API.LAST_MESH[]===cached
         @test _IDENTITY_API.model.get_entity_name(3,1)=="domain"
         regenerated=_IDENTITY_API.mesh.generate(3)
         # The returned Mesh lists its nodes in the order of the actual rows
@@ -49,7 +49,7 @@ const _IDENTITY_API=Tessella.API
         @test _IDENTITY_API.LAST_MESH[]===cached
 
         @test _IDENTITY_API.model.set_tag(3,1,10)===nothing
-        @test _IDENTITY_API.LAST_MESH[]===nothing
+        @test public()==generated_public
         @test _IDENTITY_API.model.get_entities(3)==[(3,10)]
         @test _IDENTITY_API.model.get_entity_name(3,1)==""
         @test _IDENTITY_API.model.get_entity_name(3,10)=="domain"
@@ -70,7 +70,7 @@ const _IDENTITY_API=Tessella.API
         @test _IDENTITY_API.CURRENT[].next_tag==stable_model.next_tag
 
         @test _IDENTITY_API.model.remove_entity_name("domain")===nothing
-        @test _IDENTITY_API.LAST_MESH[]===nothing
+        @test _IDENTITY_API.LAST_MESH[]===cached
         @test _IDENTITY_API.model.get_entity_name(3,10)==""
         renamed=_IDENTITY_API.mesh.generate(3)
         @test mesh_crc(renamed)==regenerated_crc

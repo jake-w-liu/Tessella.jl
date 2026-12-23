@@ -273,20 +273,20 @@ end
         @test _API.model.remove_physical_name("missing")===nothing
         @test _API.LAST_MESH[]===cached
         # `setPhysicalName` binds names to groupless tags unconditionally, and
-        # `removePhysicalGroup` erases name bindings unconditionally — both are
-        # real mutations that invalidate the cached mesh.
+        # `removePhysicalGroup` erases name bindings unconditionally. The mesh
+        # stays, as after every change of the groups.
         @test _API.model.set_physical_name(0,99,"ghost")===nothing
         @test _API.model.get_physical_name(0,99)=="ghost"
-        @test _API.LAST_MESH[]===nothing
+        @test _API.LAST_MESH[]===cached
         @test _API.model.remove_physical_groups([(0,99)])===nothing
         @test _API.model.get_physical_name(0,99)==""
-        @test _API.LAST_MESH[]===nothing
+        @test _API.LAST_MESH[]===cached
 
         stable_groups=_API.model.get_physical_groups()
         @test_throws ArgumentError _API.model.remove_physical_groups(
             [(0,1),(4,1)])
         @test _API.model.get_physical_groups()==stable_groups
-        @test _API.LAST_MESH[]===nothing
+        @test _API.LAST_MESH[]===cached
         @test_throws ArgumentError _API.model.remove_physical_groups([(0,1),1])
         @test_throws ArgumentError _API.model.get_physical_groups(4)
         @test_throws ArgumentError _API.model.get_entities_for_physical_group(0,99)
@@ -297,23 +297,23 @@ end
 
         @test _API.model.set_physical_name(0,3,"third")===nothing
         @test _API.model.get_physical_name(0,3)=="third"
-        @test _API.LAST_MESH[]===nothing
+        @test _API.LAST_MESH[]===cached
         _API.mesh.generate(2)
         @test _API.model.remove_physical_name("first")===nothing
         @test _API.model.get_physical_name(0,1)==""
         @test _API.model.get_physical_name(2,4)==""
         @test _API.model.get_physical_name(0,3)=="third"
-        @test _API.LAST_MESH[]===nothing
+        @test _API.LAST_MESH[]!==nothing
         _API.mesh.generate(2)
         @test _API.model.remove_physical_groups([(1,2)])===nothing
         @test _API.model.get_physical_groups()==[(0,1),(0,3),(2,4)]
         @test _API.CURRENT[].physical_tag_max==4
-        @test _API.LAST_MESH[]===nothing
+        @test _API.LAST_MESH[]!==nothing
         @test _API.model.add_physical_group(1,[1];name="replacement")==5
         _API.mesh.generate(2)
         @test _API.model.remove_physical_groups()===nothing
         @test isempty(_API.model.get_physical_groups())
-        @test _API.LAST_MESH[]===nothing
+        @test _API.LAST_MESH[]!==nothing
         @test _API.model.add_physical_group(2,[1];name="fresh")==6
     finally
         _API.finalize()
@@ -557,16 +557,17 @@ end
                      0.0,0.0,0.0,1.0)
         @test _API.mesh.set_periodic(
             1,[3],[1],translate_y)===nothing
-        @test_throws ArgumentError _API.mesh.get()
-        # A changed constraint invalidates the mesh cache; with no live mesh
-        # the periodic query reports the stored constraint with empty node
-        # lists (same shape as the pre-generation gmsh answer — upstream
-        # keeps the stale mesh alive instead, an intentional divergence).
-        invalidated=_API.mesh.get_periodic_nodes(1,2)
-        @test invalidated.master_entity==4
-        @test isempty(invalidated.slave_nodes) &&
-              isempty(invalidated.master_nodes)
+        # The nodes of the mesh fit the new relation too, so the mesh stays and
+        # both relations have their nodes, as in Gmsh.
+        @test mesh_crc(_API.mesh.get())==expected
+        for (slave,master) in ((2,4),(3,1))
+            related=_API.mesh.get_periodic_nodes(1,slave)
+            @test related.master_entity==master
+            @test length(related.slave_nodes)==length(related.master_nodes)==3
+        end
 
+        # Without the clear, the Curves would keep the nodes they have.
+        _API.mesh.clear()
         double_periodic=_API.mesh.generate(2)
         @test validate(double_periodic).ok
         @test nnodes(double_periodic)==12 && size(double_periodic.tris,2)==14

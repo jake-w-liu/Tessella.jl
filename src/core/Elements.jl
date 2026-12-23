@@ -8895,13 +8895,20 @@ function _mixed_metadata_node_runs(data::MixedEntityData)
     return runs
 end
 
-struct _MixedMetadataElementRun
-    block::Int
-    cells::UnitRange{Int}
+# The cells of one entity and type: ranges of cells in blocks of the mesh.
+struct _MixedMetadataElementGroup
+    dim::Int
+    entity::Int32
+    msh::Int
+    parts::Vector{Tuple{Int,UnitRange{Int}}}
 end
 
-function _mixed_metadata_element_runs(m::MixedMesh,data::MixedEntityData)
-    runs=_MixedMetadataElementRun[]
+_group_ncells(group::_MixedMetadataElementGroup)=sum(part->length(part[2]),group.parts)
+
+# One group for each `$Elements` block of a 4.1 file. As in Gmsh, there is one
+# for each entity and type, by dimension, entity tag and number of the type.
+function _mixed_metadata_element_groups(m::MixedMesh,data::MixedEntityData)
+    groups=Dict{Tuple{Int,Int32,Int},_MixedMetadataElementGroup}()
     for (bi,block) in pairs(m.blocks)
         entities=data.block_entities[bi]; first_cell=1; ncells=_block_ncells(block)
         while first_cell<=ncells
@@ -8909,11 +8916,13 @@ function _mixed_metadata_element_runs(m::MixedMesh,data::MixedEntityData)
             while last_cell<ncells && entities[last_cell+1]==entity
                 last_cell+=1
             end
-            push!(runs,_MixedMetadataElementRun(bi,first_cell:last_cell))
+            key=(Int(_block_dim(block)),Int32(entity),Int(block.msh))
+            group=get!(()->_MixedMetadataElementGroup(key...,[]),groups,key)
+            push!(group.parts,(bi,first_cell:last_cell))
             first_cell=last_cell+1
         end
     end
-    return runs
+    return sort!(collect(values(groups));by=group->(group.dim,group.entity,group.msh))
 end
 
 # `values[lo:hi]` as binary `size_t` fields in one write; the bytes equal one
@@ -9034,33 +9043,34 @@ function _write_mixed_v4_binary_metadata(
     _emit_preserved!(io,preserved,3)
 
     nel=_assert_mixed_structure(m,"write_mixed_msh")
-    element_runs=_mixed_metadata_element_runs(m,data)
+    element_groups=_mixed_metadata_element_groups(m,data)
     all_element_tags=Iterators.flatten(data.external_element_tags)
     minimum_element=nel==0 ? UInt64(0) : minimum(all_element_tags)
     maximum_element=nel==0 ? UInt64(0) :
                     maximum(Iterators.flatten(data.external_element_tags))
     println(io,"\$Elements")
-    _write_size_t(io,length(element_runs),wide,"element block count")
+    _write_size_t(io,length(element_groups),wide,"element block count")
     _write_size_t(io,nel,wide,"element count")
     _write_size_t(io,minimum_element,wide,"minimum element tag")
     _write_size_t(io,maximum_element,wide,"maximum element tag")
-    @inbounds for run in element_runs
-        block=m.blocks[run.block]
-        entity=data.block_entities[run.block][first(run.cells)]
-        write(io,Int32(_block_dim(block))); write(io,entity); write(io,Int32(block.msh))
-        _write_size_t(io,length(run.cells),wide,"element block size")
-        if block isa ElementBlock
-            _write_binary_element_run!(io,block,data.external_element_tags[run.block],
-                                       data.external_node_tags,run.cells,wide)
-            continue
-        end
-        for j in run.cells
-            _write_size_t(io,data.external_element_tags[run.block][j],wide,
-                          "element tag")
-            for i in 1:_cell_arity(block,j)
-                internal=_cell_node(block,j,i)
-                _write_size_t(io,data.external_node_tags[internal],wide,
-                              "node tag")
+    @inbounds for group in element_groups
+        write(io,Int32(group.dim)); write(io,group.entity); write(io,Int32(group.msh))
+        _write_size_t(io,_group_ncells(group),wide,"element block size")
+        for (bi,cells) in group.parts
+            block=m.blocks[bi]
+            if block isa ElementBlock
+                _write_binary_element_run!(io,block,data.external_element_tags[bi],
+                                           data.external_node_tags,cells,wide)
+                continue
+            end
+            for j in cells
+                _write_size_t(io,data.external_element_tags[bi][j],wide,
+                              "element tag")
+                for i in 1:_cell_arity(block,j)
+                    internal=_cell_node(block,j,i)
+                    _write_size_t(io,data.external_node_tags[internal],wide,
+                                  "node tag")
+                end
             end
         end
     end
@@ -9210,26 +9220,26 @@ function _write_mixed_v4_metadata(
     _emit_preserved!(io,preserved,3)
 
     nel=_assert_mixed_structure(m,"write_mixed_msh")
-    element_runs=_mixed_metadata_element_runs(m,data)
+    element_groups=_mixed_metadata_element_groups(m,data)
     all_element_tags=Iterators.flatten(data.external_element_tags)
     minimum_element=nel==0 ? 0 : minimum(all_element_tags)
     maximum_element=nel==0 ? 0 : maximum(Iterators.flatten(data.external_element_tags))
     println(io,"\$Elements")
-    println(io,length(element_runs)," ",nel," ",minimum_element," ",maximum_element)
+    println(io,length(element_groups)," ",nel," ",minimum_element," ",maximum_element)
     out=_AsciiOut(io)
-    @inbounds for run in element_runs
-        block=m.blocks[run.block]
-        entity=data.block_entities[run.block][first(run.cells)]
-        _aint!(out,_block_dim(block)); _aput!(out,' '); _aint!(out,entity); _aput!(out,' ')
-        _aint!(out,block.msh); _aput!(out,' '); _aint!(out,length(run.cells)); _aput!(out,'\n')
-        element_tags=data.external_element_tags[run.block]
-        for j in run.cells
-            _aint!(out,element_tags[j])
-            for i in 1:_cell_arity(block,j)
-                internal=_cell_node(block,j,i)
-                _aput!(out,' '); _aint!(out,data.external_node_tags[internal])
+    @inbounds for group in element_groups
+        _aint!(out,group.dim); _aput!(out,' '); _aint!(out,group.entity); _aput!(out,' ')
+        _aint!(out,group.msh); _aput!(out,' '); _aint!(out,_group_ncells(group)); _aput!(out,'\n')
+        for (bi,cells) in group.parts
+            block=m.blocks[bi]; element_tags=data.external_element_tags[bi]
+            for j in cells
+                _aint!(out,element_tags[j])
+                for i in 1:_cell_arity(block,j)
+                    internal=_cell_node(block,j,i)
+                    _aput!(out,' '); _aint!(out,data.external_node_tags[internal])
+                end
+                _aput!(out,'\n')
             end
-            _aput!(out,'\n')
         end
     end
     _aflush!(out)
@@ -9308,8 +9318,7 @@ end
 Write the `PartitionSaveTopologyFile` GetDP-style `.pro` group file for a
 partitioned mesh. Mirrors `GModel::writePartitionedTopology` +
 `getPhyscialNameInfo`: only physical groups whose name carries the
-upstream partition encoding (`_part{p1,p2,...}_physical{X}_dim{d}`, i.e.
-the groups `Mesh.PartitionCreatePhysicals` creates) populate the
+upstream partition encoding (`_part{p1,p2,...}_physical{X}_dim{d}`) populate the
 `Part~{dim}~{parentPhysical}~{parts...} = Region[{phys}]`, `Omega`,
 `Sigma` and `D~{i}` sections; `D()` always lists the partition count.
 """
