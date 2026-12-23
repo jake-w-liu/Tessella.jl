@@ -16,8 +16,11 @@ end
 # `_multiBind`'s "Cannot bind multiple volumes to single tag" — ride the
 # `msg_out` sink and emit through the native Msg channel like upstream.
 function _occ_boolean_msgs(f)
-    msgs=String[]
-    out=f(msgs)
+    msgs=String[];warnings=String[]
+    out=f((msg_out=msgs,warn_out=warnings))
+    for text in warnings
+        _native_diagnostic_emit_locked(:warning,text)
+    end
     for msg in msgs
         _native_diagnostic_emit_locked(:error,msg)
     end
@@ -313,26 +316,29 @@ revolve(dim_tags,x,y,z,ax,ay,az,angle;numElements=Int[],
         heights=Float64[],recombine=false)=_with_model(
     m->Model._model_occ_revolve(m,dim_tags,x,y,z,ax,ay,az,angle;
         num_elements=numElements,heights=heights,recombine=recombine))
+# `Geometry.OCCBooleanSimplify` and `Geometry.OCCBooleanPreserveNumbering`
+_occ_boolean_rules()=(simplify=Int(OPTIONS["Geometry.OCCBooleanSimplify"]),
+    preserve=!iszero(OPTIONS["Geometry.OCCBooleanPreserveNumbering"]))
 fuse(objectDimTags,toolDimTags;tag=-1,removeObject=true,removeTool=true)=
     _with_model(m->_occ_boolean_msgs(
         msgs->Model._model_occ_boolean(
             m,:union,objectDimTags,toolDimTags,tag,removeObject,removeTool,
-            "OCC.fuse";msg_out=msgs)))
+            "OCC.fuse";msgs...,_occ_boolean_rules()...)))
 cut(objectDimTags,toolDimTags;tag=-1,removeObject=true,removeTool=true)=
     _with_model(m->_occ_boolean_msgs(
         msgs->Model._model_occ_boolean(
             m,:difference,objectDimTags,toolDimTags,tag,removeObject,
-            removeTool,"OCC.cut";msg_out=msgs)))
+            removeTool,"OCC.cut";msgs...,_occ_boolean_rules()...)))
 intersect(objectDimTags,toolDimTags;tag=-1,removeObject=true,removeTool=true)=
     _with_model(m->_occ_boolean_msgs(
         msgs->Model._model_occ_boolean(
             m,:intersection,objectDimTags,toolDimTags,tag,removeObject,
-            removeTool,"OCC.intersect";msg_out=msgs)))
+            removeTool,"OCC.intersect";msgs...,_occ_boolean_rules()...)))
 fragment(objectDimTags,toolDimTags;tag=-1,removeObject=true,removeTool=true)=
     _with_model(m->_occ_boolean_msgs(
         msgs->Model._model_occ_boolean(
             m,:fragments,objectDimTags,toolDimTags,tag,removeObject,removeTool,
-            "OCC.fragment";msg_out=msgs)))
+            "OCC.fragment";msgs...,_occ_boolean_rules()...)))
 remove_all_duplicates()=_with_model(
     m->Model._model_occ_remove_all_duplicates(m,"OCC.removeAllDuplicates"))
 fillet_2d(edge_tag1,edge_tag2,radius;tag=-1,pointTag=-1,reverse=false)=

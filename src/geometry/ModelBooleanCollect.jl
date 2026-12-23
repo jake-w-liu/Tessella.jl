@@ -381,13 +381,16 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
             contacts,touched,boxes,beside,reach)
 end
 
-# The kept face regions of a Boolean of `solids`: the first `nobj` operands are
-# the objects, the others the tools. Returns `(kept,sheet_out,touched)`. Each
+# The kept face regions of a Boolean of `solids`, of which `sides` masks the
+# objects and the tools. Returns `(kept,sheet_out,touched,paired,merged)`. Each
 # face in `kept` carries `uses::Vector{Tuple{_BrepMask,Int}}`, the result cells next
 # to it (a mask of the solids there) with the face's sign in the shell of each;
 # `sheet_out` lists the faces that bound no solid. `touched` marks the operands
-# that are modified (OpenCASCADE keeps the tags of the others).
-function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
+# that are modified (OpenCASCADE keeps the tags of the others), `paired` the sheets
+# that coincide with a face, or a piece of one, of another operand, and `merged`
+# tells whether `join` joined any faces or edges of the solids.
+function _brep_collect(op::Symbol,solids,isvol,sides::NTuple{2,_BrepMask},caller;
+                       join::Bool=op===:union)
     tol=_BREP_TOL
     N=length(solids);bits=_brep_bit.(1:N);none=_BrepMask(0)
     (;esplits,secs_pf,sec_edges,sec_ops,imps,extra_arcs,coinc_by_face,contacts,
@@ -397,22 +400,31 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
     # curves drawn through a face without cutting it change nothing.
     mixed && fill!(touched,false)
     kept=NamedTuple[];sheet_out=NamedTuple[]
-    # curve tag -> (operand, position in its stored edge order), for the
-    # order of split sheet pieces
-    opof=Dict{Int,Tuple{Int,Int}}()
-    if mixed
-        for (j,S) in enumerate(solids)
-            order=(e for face in S.faces for w in face.wires for (e,_,_) in w)
-            for (pos,e) in enumerate(order)
-                get!(opof,S.ctags[e],(j,pos))
-            end
+    # curve => (operand, place among its curves as the explorer meets them)
+    rank_of=Dict{Int,Tuple{Int,Int}}()
+    for (j,S) in enumerate(solids)
+        for (place,curve) in enumerate(curve for f in S.faces for curve in _brep_listed_curves(S,f))
+            get!(rank_of,curve,(j,place))
         end
+    end
+    # where vertices of two operands coincide
+    corners=_PointIndex{Int}(_point_index_cell(maximum(S->maximum(p->maximum(abs,p),S.pts;init=1.0),
+        solids;init=1.0)))
+    for S in solids, (p,t) in zip(S.pts,S.ptags)
+        _point_index_add!(corners,p,t)
+    end
+    function renewed(p)
+        first_tag=Ref(0);two=Ref(false)
+        _point_index_near(corners,p,_occ_confusion()) do _,t
+            first_tag[]==0 ? (first_tag[]=t) : t==first_tag[] || (two[]=true)
+        end
+        return two[]
     end
     # Fragments keep an operand whose every face, edge and vertex comes through
     # whole (`_brep_uncut_faces`): `rebuilt` collects the others.
     uncut=op===:fragments && !mixed ?
         _brep_uncut_faces(solids,esplits,secs_pf,extra_arcs,tol) : nothing
-    rebuilt=falses(N)
+    rebuilt=falses(N);paired=falses(N)
     # (operand, owner, carrier, point, faces kept before it) of walls another
     # operand's face stands for
     replaced=Tuple{Int,Int,Any,NTuple{3,Float64},Int}[]
@@ -423,36 +435,13 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
             # interior imprint/section arcs or loses a region — a coincident
             # plane without overlapping imprint does not modify it
             !mixed && !isempty(extras[fidx]) && (touched[i]=true)
+            joined=NamedTuple[]
             regions,arcs,cycles=_brep_face_regions(
-                S,f,i,es,secs_pf[i][fidx],extras[fidx],tol,caller)
+                S,f,i,es,secs_pf[i][fidx],extras[fidx],tol,caller;joined)
             inner_arcs=_brep_inner_arcs(secs_pf[i][fidx],extras[fidx],regions,arcs,cycles)
-            # the order of the pieces, and where the face builder's path walk
-            # starts each of them
-            pfirsts=nothing
-            if !isvol[i]
-                regions=_brep_regions_sheet_order(S,f,regions,arcs,
-                    cycles,opof,ar->_occ_arc_operand_edge(solids,i,ar),
-                    (j,region)->_occ_region_in_operand(solids[j],f,arcs,cycles,
-                                                       region,tol,caller))
-                po=_brep_path_order(S,f,regions,arcs,cycles,tol;sheet=true)
-                if po!==nothing
-                    first_of=Dict(r[1]=>pf for (r,pf) in zip(po...))
-                    pfirsts=[get(first_of,r[1],nothing) for r in regions]
-                end
-            elseif !mixed
-                shared=if op===:difference && f.sg.occ===:plane &&
-                          length(regions)>1 && !isempty(extras[fidx]) &&
-                          !isempty(imps[i][fidx])
-                    _brep_imprinted_lines(S,f,solids,imps[i][fidx],tol)
-                end
-                po=_brep_path_order(S,f,regions,arcs,cycles,tol;
-                    sections=secs_pf[i][fidx],shared)
-                if po===nothing
-                    regions=_brep_regions_from_first_vertex(S,f,regions,arcs,cycles)
-                else
-                    regions,pfirsts=po
-                end
-            end
+            # the order of the pieces, and in which their wires store the arcs
+            regions,stored,flipped,_=_brep_face_orders(S,f,regions,arcs,cycles,tol;joined,
+                sections=secs_pf[i][fidx],inner=!isempty(inner_arcs),rank=curve->rank_of[curve],renewed)
             mixed && !(length(regions)==1 &&
                        _brep_region_is_face(S,arcs,cycles,regions[1])) &&
                 (touched[i]=true)
@@ -472,6 +461,7 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
                     uncut!==nothing && uncut[oj][ofidx] && (whole_p=min(whole_p,oj))
                 end
                 coincident=!isempty(same_p)||!isempty(opp_p)
+                coincident && !isvol[i] && (paired[i]=true)
                 # The cells on either side of the face: the solids there, and
                 # with the sheets on it the operands that decide whether to
                 # keep it. A sheet is no cell of its own.
@@ -491,8 +481,8 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
                     _brep_point_in_solid(solids[k],P,tol,caller) || continue
                     b=bits[k];lin|=b;lout|=b;labin|=b;labout|=b
                 end
-                keep_in=_brep_label_keep(op,labin,nobj)
-                keep_out=_brep_label_keep(op,labout,nobj)
+                keep_in=_brep_label_keep(op,labin,sides)
+                keep_out=_brep_label_keep(op,labout,sides)
                 uses=Tuple{_BrepMask,Int}[]
                 if coincident
                     # the lowest-indexed coincident copy carries the wall,
@@ -552,11 +542,13 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
                            t0=arcs[k].t0,t1=arcs[k].t1,crv=arcs[k].crv,
                            vt0=arcs[k].vt0,vt1=arcs[k].vt1,neg=arcs[k].neg)
                          for (k,fwd) in cycles[c] ] for c in region ]
+                # places of the arcs in the cycle, which may run against the face
+                spots=[Int[findfirst(==((k,fwd⊻flipped)),cycles[c]) for (k,fwd) in stored[c]]
+                       for c in region]
                 spec=(sg=f.sg,stag=f.stag,wires=wires,uses=uses,
-                      sgn=uses[1][2],oi=i,ruv=uv,rk=ri)
+                      sgn=uses[1][2],oi=i,ruv=uv,rk=ri,stored=spots,against=flipped)
                 isempty(sec_edges) ||
                     (spec=merge(spec,(sev=sec_edges,)))
-                pfirsts===nothing || (spec=merge(spec,(pfirst=pfirsts[ri],)))
                 # the vertices and curves of other operands that end inside it
                 holds(uv)=_brep_spec_holds(spec,uv,tol)
                 inner=filter(get(contacts,(i,fidx),NTuple{3,Float64}[])) do Q
@@ -627,15 +619,18 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
                 (touched[i]=false)
         end
     end
-    op===:intersection &&
-        (kept=_brep_unify_union(kept,tol,caller;same_uses=true))
-    if op===:union
-        kept=_brep_unify_union(kept,tol,caller)
-        sheet_out=_occ_shared_rim_keys(sheet_out,tol)
+    # what goes on in one another is joined (`Geometry.OCCBooleanSimplify`)
+    op===:union && (sheet_out=_occ_shared_rim_keys(sheet_out,tol))
+    merged=false
+    if join
+        names(faces)=Set(ar.key for s in faces for w in s.wires for ar in w)
+        before=(length(kept),names(kept))
+        kept=_brep_unify_union(kept,tol,caller;same_uses=op!==:union)
+        merged=(length(kept),names(kept))!=before
         _brep_touch_merged_sheets!(touched,sheet_out,tol)
         sheet_out=_brep_unify_union(sheet_out,tol,caller)
     end
-    return kept,sheet_out,touched
+    return kept,sheet_out,touched,paired,merged
 end
 
 # Is the region the whole face, with its original edges uncut?
@@ -662,19 +657,20 @@ function _brep_touch_merged_sheets!(touched,sheets,tol)
     end
 end
 
-# The kept faces of a Boolean of volumes, as `(kept,touched)`.
-_brep_collect_volumes(m::GeoModel,op::Symbol,tags::Vector{Int},nobj::Int,caller)=
+# The kept faces of a Boolean of volumes, as `(kept,touched,merged)`.
+_brep_collect_volumes(m::GeoModel,op::Symbol,tags::Vector{Int},sides,caller;listing=nothing,
+                      join::Bool=op===:union)=
     _brep_with_span_layouts() do
         # Collect actual values without inferring every CAD evaluator for a
         # generator's element type.
         solids=NamedTuple[]
         for t in tags
-            push!(solids,_brep_extract(m,t,caller))
+            push!(solids,merge(_brep_extract(m,t,caller),something(listing,(;))))
         end
-        if op===:union && length(tags)>=3 && isodd(length(tags))
+        if op===:union && join && length(tags)>=3 && isodd(length(tags))
             tube=Base.inferencebarrier(_brep_swept_tube)(solids)
-            tube===nothing || return tube,trues(length(tags))
+            tube===nothing || return tube,trues(length(tags)),true
         end
-        kept,_,touched=_brep_collect(op,solids,trues(length(tags)),nobj,caller)
-        return kept,touched
+        kept,_,touched,_,merged=_brep_collect(op,solids,trues(length(tags)),sides,caller;join)
+        return kept,touched,merged
     end

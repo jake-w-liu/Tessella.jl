@@ -27,26 +27,21 @@ mutable struct _LDCurve
     status::Symbol
 end
 
-function _model_occ_boolean_lowdim(m::GeoModel,op::Symbol,odt,tdt,caller;
-                                   msg_out::Union{Nothing,AbstractVector{String}}=nothing)
-    # what OpenCASCADE allows: a union of operands of one dimension, a
-    # difference by tools of the objects' dimension or above
-    dims(e)=extrema(first,e;init=(typemax(Int),-1))
-    op===:union && !(length(unique(first.(vcat(odt,tdt))))==1) &&
-        throw(ErrorException("Union failed - BOPAlgo_AlertBOPNotAllowed"))
-    op===:difference && !isempty(tdt) && dims(odt)[2]>dims(tdt)[1] &&
-        throw(ErrorException("Difference failed - BOPAlgo_AlertBOPNotAllowed"))
-    in_dt=Tuple{Int,Int}[(Int(d),Int(t)) for (d,t) in Iterators.flatten((odt,tdt))]
+function _model_occ_boolean_lowdim(m::GeoModel,op::Symbol,in_dt::Vector{Tuple{Int,Int}},
+                                   objects,tools,caller;
+                                   msg_out::Union{Nothing,AbstractVector{String}}=nothing,
+                                   join::Bool=op===:union)
     upper=filter(e->e[1]>=2,in_dt);lower=filter(e->e[1]<2,in_dt)
     select=op!==:fragments || isempty(upper)
     if select || length(upper)==1
         return _model_occ_lowdim_embed!(m,upper,lower,in_dt,
             Dict{Tuple{Int,Int},Vector{Tuple{Int,Int}}}(e=>[e] for e in upper),String(caller);
-            selection=select ? (;op,nobj=length(odt)) : nothing)
+            selection=select ? (;op,objects,tools,join) : nothing)
     end
     # The solids and faces cut each other first, and the curves then go into
     # what they became. `m` has a kernel of its own for that.
-    out,maps=_model_occ_boolean(m,:fragments,upper[1:1],upper[2:end],-1,true,true,caller;msg_out)
+    out,maps=_model_occ_boolean(m,:fragments,upper[1:1],upper[2:end],-1,true,true,caller;msg_out,
+        simplify=join ? 2 : 1)
     plan=_model_occ_lowdim_embed!(m,out,lower,in_dt,
         Dict{Tuple{Int,Int},Vector{Tuple{Int,Int}}}(zip(upper,maps)),String(caller))
     kernel=m.occ_kernel
@@ -727,10 +722,10 @@ end
 # Returns the faces, `[f]` when the curves separate nothing, and the curves
 # that bound none of them. The faces come in the order in which OpenCASCADE's
 # face builder finds them, their wires start where it starts them, and
-# `stored` tells how it lists the edges of each (`_brep_path_order`). `listing`
-# are the curves of the wires as the explorer meets them, `end_first` those of
-# them that list their end vertex first.
-function _ld_divide_face!(sm::GeoModel,f::Int,net::Vector{Int},stored::Dict{Int,Bool},
+# `stored` receives the curves of each new wire in the order it stores them
+# (`_brep_face_orders`). `listing` are the curves of the wires as the explorer
+# meets them, `end_first` those of them that list their end vertex first.
+function _ld_divide_face!(sm::GeoModel,f::Int,net::Vector{Int},stored::Dict{Int,Vector{Int}},
                           listing::Vector{Int},end_first::Set{Int},caller)
     if isempty(sm.surfaces[f])
         length(net)<length(unique!([x for c in net for x in sm.curves[c]])) ||
@@ -789,24 +784,16 @@ function _ld_divide_face!(sm::GeoModel,f::Int,net::Vector{Int},stored::Dict{Int,
     regions,arcs,cycles=_brep_face_regions(rep,face,1,Dict{Int,Vector{Float64}}(),
         NamedTuple[],extras,tol,caller;joined)
     length(regions)<=1 && isempty(joined) && return Int[f],net
-    order=_brep_path_order(rep,face,regions,arcs,cycles,tol;sheet=true,every=true,
-        listing=vcat(listing,net),joined,end_first)
-    starts=Dict{Int,Tuple{Any,Bool,Bool}}()
-    order===nothing || ((regions,starts)=order)
-    # the new wires run like the face's own
-    own=sum(_brep_pc_arc_area(pc,s>0 ? rep.edges[e].t0 : rep.edges[e].t1,
-                s>0 ? rep.edges[e].t1 : rep.edges[e].t0) for (e,s,pc) in face.wires[1])
-    traced=argmax(abs,(_brep_cycle_area(arcs,cycles[r[1]]) for r in regions))
-    flip=(own>0)!=(traced>0)
+    listed=merge(rep,(listed=Dict(f=>listing),end_first=end_first))
+    regions,orders,flip,_=_brep_face_orders(listed,face,regions,arcs,cycles,tol;joined,
+        inner=true,rank=c->(1,something(findfirst(==(c),net),0)))
     faces=Int[];bounds=Set{Int}()
     for region in regions
         loops=Int[];slots=Dict{Int,NamedTuple}()
         for cy in region
             walk=[(i,fwd⊻flip) for (i,fwd) in cycles[cy]]
             flip && reverse!(walk)
-            key,fwd,plain=get(starts,cy,(nothing,true,false))
-            q=findfirst(((i,d),)->arcs[i].key==key && d==fwd,walk)
-            q===nothing || circshift!(walk,1-q)
+            circshift!(walk,1-something(findfirst(==(orders[cy][1]),walk),1))
             seq=map(walk) do (i,fwd)
                 ar=arcs[i];c=ar.key[2];along=fwd⊻ar.neg
                 push!(bounds,c)
@@ -816,8 +803,9 @@ function _ld_divide_face!(sm::GeoModel,f::Int,net::Vector{Int},stored::Dict{Int,
                 along ? c : -c
             end
             lt=_alloc_curve_loop_tag(sm,0,caller)
-            sm.loops[lt]=seq;push!(loops,lt)
-            stored[lt]=plain
+            # a hole is kept as the reverse of its way
+            sm.loops[lt]=isempty(loops) ? seq : _brep_hole_loop(seq);push!(loops,lt)
+            stored[lt]=unique!(Int[arcs[i].key[2] for (i,_) in orders[cy]])
         end
         if length(regions)==1
             sm.surfaces[f]=loops
@@ -1246,7 +1234,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
     end
     selection===nothing || return _ld_select!(m,selection.op,
         (;sm,matmap,curves,lomerge,renewed,hostE,touchedE,made,vcache,lc,tol),
-        in_dt,selection.nobj,caller)
+        in_dt,selection.objects,selection.tools,caller;selection.join)
     # where the other pieces lie
     fedges=Dict{Int,Vector{Int}}()
     vedges=Dict{Int,Vector{Int}}()
@@ -1269,8 +1257,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
     # 6. faces: the network of curves in a face, those it held before among
     # them, divides it; what bounds none of the pieces is an internal edge
     split_of=Dict{Int,Vector{Int}}()
-    # the wires of divided faces, true for those the splitter took as a plain loop
-    stored=Dict{Int,Bool}()
+    stored=Dict{Int,Vector{Int}}()   # wire of a divided face => its curves as stored
     # how the explorer meets a host's edges and vertices: as before, the pieces
     # of a cut edge by parameter in its place; a new edge lists its start first
     function met_before(f)
@@ -1403,24 +1390,9 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
                 (d==1 && t in touchedE)) && push!(touchedV,v)
         end
     end
-    # operand curves: lying in a face of a solid, or bounding a face, they
-    # are replaced 1:1
-    solid_faces=Set{Int}()
-    for v in hv, sl in sm.volumes[v], sf in sm.surface_loops[sl]
-        push!(solid_faces,abs(sf))
-    end
+    # operand curves that lie in a face, or bound one
     for c in curves
-        c.status===:split && continue
-        pc=c.pieces[1]
-        if pc in onloop
-            c.status=:rebind
-        elseif pc in inface
-            for f in keys(fedges)
-                (pc in fedges[f] && (f in solid_faces || haskey(split_of,f) ||
-                    any(nf->nf in solid_faces,get(split_of,f,Int[])))) &&
-                    (c.status=:rebind)
-            end
-        end
+        c.status===:kept && (c.pieces[1] in onloop || c.pieces[1] in inface) && (c.status=:rebind)
     end
     # 8. the new shapes: what the operation touched, and what it renewed
     for c in curves
@@ -1465,31 +1437,23 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
     for d in 0:3, (i,e) in enumerate(in_dt)
         e[1]==d && append!(result,images[i])
     end
-    anew=Set{UInt64}(shape(1,c.tag) for c in curves if c.status===:rebind)
-    union!(anew,(shape(1,e) for e in keys(tagged)))
+    itself=Int[i for (i,(d,t)) in enumerate(in_dt)
+               if d==1 && any(c->c.tag==t && c.status!==:kept,curves)]
     return (shapes=pub.staged,tags=_model_occ_boolean_tags(kernel,pub),explorer=pub.explorer,
-        tops=unique!(result),images=collect(Vector{UInt64},images),stays=Int[],anew)
+        tops=unique!(result),images=collect(Vector{UInt64},images),stays=Int[],itself)
 end
 
 # The orders in which the explorer meets the edges of the new faces. A face whose
 # edges alone were cut lists them as before. One the builder made anew around
 # internal edges lists them as its splitter collects them, level by level from
-# the first one's vertex, and the internal ones at the end. A divided face lists
-# a plain loop from both ends of its first edge on, another wire as its first
-# edge and then the rest backwards.
+# the first one's vertex, and the internal ones at the end.
 function _ld_explorer!(pub::_ModelOCCBooleanPub,met_before,stored,inner_wires)
     sm=pub.sm
     for ((d,s),id) in pub.ids
         d==2 && haskey(pub.staged,id) && !isempty(sm.surfaces[s]) || continue
         inner=get(inner_wires,s,Int[])
         order=if any(l->haskey(stored,l),sm.surfaces[s])
-            reduce(vcat,map(enumerate(sm.surfaces[s])) do (index,l)
-                # a hole is kept as the reverse of its traversal
-                e=abs.(sm.loops[l]);n=length(e)
-                index>1 && reverse!(e)
-                n<3 ? e : get(stored,l,false) ? e[[isodd(k) ? (k+1)÷2 : n+1-k÷2 for k in 1:n]] :
-                    vcat(e[1:1],reverse(e[2:end]))
-            end)
+            Int[e for l in sm.surfaces[s] for e in get(()->abs.(sm.loops[l]),stored,l)]
         elseif isempty(inner)
             met_before(s)
         else

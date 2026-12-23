@@ -60,7 +60,8 @@ end
 
 # `st` are the operands cut at each other by `_model_occ_lowdim_embed!`.
 # Returns what `_occ_finish_boolean!` needs.
-function _ld_select!(m::GeoModel,op::Symbol,st,in_dt::Vector{Tuple{Int,Int}},nobj::Int,caller)
+function _ld_select!(m::GeoModel,op::Symbol,st,in_dt::Vector{Tuple{Int,Int}},objects,tools,caller;
+                     join::Bool=op===:union)
     (;sm,matmap,curves,lomerge,renewed,hostE,touchedE,made,vcache,lc,tol)=st
     kernel=m.occ_kernel
     curve_at=Dict(c.tag=>c for c in curves)
@@ -80,11 +81,11 @@ function _ld_select!(m::GeoModel,op::Symbol,st,in_dt::Vector{Tuple{Int,Int}},nob
     end
     middle(e)=((t0,t1)=_ld_curve_range(sm,e);_ld_curve_point(sm,e,(t0+t1)/2,caller))
     owns(i,e)=e in images[i] || in_dt[i][1]>=2 && holds(i,middle(e))
-    objects=1:nobj;tools=nobj+1:length(in_dt)
     # The parts that OpenCASCADE takes over
     function kept(i,has)
-        op===:difference && return i<=nobj && !any(has,tools)
-        op===:intersection && return any(has,i<=nobj ? tools : objects)
+        op===:difference && return i in objects && !any(has,tools)
+        op===:intersection && return i in objects && any(has,tools) ||
+            i in tools && any(has,objects)
         return true
     end
     edges=Int[];points=Int[]
@@ -96,7 +97,7 @@ function _ld_select!(m::GeoModel,op::Symbol,st,in_dt::Vector{Tuple{Int,Int}},nob
         end
     end
     whole=Dict{Int,Int}(e=>e for e in edges)
-    op===:union && ((edges,whole)=_ld_unify!(sm,edges))
+    join && ((edges,whole)=_ld_unify!(sm,edges))
     ends=Set{Int}(x for e in edges for x in sm.curves[e])
     # shapes: what no operand changed is the shape it was
     ids=Dict{Tuple{Int,Int},UInt64}()
@@ -150,5 +151,6 @@ function _ld_select!(m::GeoModel,op::Symbol,st,in_dt::Vector{Tuple{Int,Int}},nob
     return (shapes=fresh,tags=Dict{UInt64,Tuple{Int,Int}}(),explorer=Dict{UInt64,Vector{UInt64}}(),
         tops=UInt64[(ids[(0,x)] for x in points)...,(ids[(1,e)] for e in edges)...],
         images=Vector{UInt64}[first(h) for h in history],
-        stays=Int[i for i in eachindex(history) if whole_still(i)],anew=keys(fresh))
+        stays=Int[i for i in eachindex(history) if whole_still(i)],
+        itself=Int[i for (i,(d,t)) in enumerate(in_dt) if d==1 && haskey(curve_at,t) && !intact(t)])
 end

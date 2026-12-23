@@ -313,9 +313,14 @@ _model_occ_rekey_dict(pcurves,tagmap)=
 # realized fresh tags.
 function _model_occ_rekey_pcurves!(kernel:: _ModelNativeOCCKernel,newshapes,
                                    tagmap;tagmap0=Dict{Int,Int}())
+    renames(table,map)=any(k->get(map,k,k)!=k,keys(table))
     for (id,shape) in newshapes
         if shape.dimension==2
             rec=shape.geometry.geometry
+            rec isa NamedTuple || continue
+            # a record without a name that changes stays the same object
+            renames(get(rec,:pcurves,()),tagmap) || renames(get(rec,:vertex_uv,()),tagmap0) ||
+                renames(get(get(rec,:plane_rec,(;)),:pcurves,()),tagmap) || continue
             haskey(rec,:pcurves) || haskey(rec,:vertex_uv) ||
                 haskey(rec,:plane_rec) || continue
             if haskey(rec,:pcurves)
@@ -338,7 +343,8 @@ function _model_occ_rekey_pcurves!(kernel:: _ModelNativeOCCKernel,newshapes,
                 merge(shape.geometry,(geometry=rec,)),shape.children)
         elseif shape.dimension==1
             rec=shape.geometry.geometry
-            (haskey(rec,:face) && haskey(rec.face,:pcurves)) || continue
+            (haskey(rec,:face) && haskey(rec.face,:pcurves) &&
+                renames(rec.face.pcurves,tagmap)) || continue
             kernel.shapes[id]=_ModelOCCShape(1,merge(shape.geometry,
                 (geometry=merge(rec,(face=merge(rec.face,
                      (pcurves=_model_occ_rekey_dict(

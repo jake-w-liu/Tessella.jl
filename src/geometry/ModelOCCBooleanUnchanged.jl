@@ -76,10 +76,10 @@ function _occ_trace_along(pc,a::Float64,b::Float64)
 end
 
 # Replace the shapes in `made` that are an operand's by that one. `tags` are
-# the tags the records of the new shapes use, for old shapes too; the shapes in
-# `anew` are known to be new ones. Returns new => old.
+# the tags the records of the new shapes use, for old shapes too; without
+# `solids` a solid stays a new one. Returns new => old.
 function _occ_unchanged!(kernel,made::Dict{UInt64,_ModelOCCShape},tags,explorer,
-                         operands::Vector{UInt64},anew)
+                         operands::Vector{UInt64};solids::Bool=true)
     olds=UInt64[];seen=Set{UInt64}();stack=copy(operands)
     while !isempty(stack)
         id=pop!(stack)
@@ -98,7 +98,6 @@ function _occ_unchanged!(kernel,made::Dict{UInt64,_ModelOCCShape},tags,explorer,
         _point_index_add!(index,kernel.shapes[id].geometry.point,id)
     end
     for id in news(0)
-        id in anew && continue
         here=UInt64[]
         _point_index_near(index,made[id].geometry.point,tol) do _,x
             x in here || push!(here,x)
@@ -111,7 +110,6 @@ function _occ_unchanged!(kernel,made::Dict{UInt64,_ModelOCCShape},tags,explorer,
         push!(get!(Vector{UInt64},between,minmax(kernel.shapes[id].children...)),id)
     end
     for id in news(1)
-        id in anew && continue
         for x in get(between,ends(made[id]),())
             shift=_occ_record_shift(kernel.shapes[x].geometry.geometry,made[id].geometry.geometry,10tol)
             shift===nothing && continue
@@ -149,7 +147,7 @@ function _occ_unchanged!(kernel,made::Dict{UInt64,_ModelOCCShape},tags,explorer,
     for id in old(2)
         push!(get!(Vector{UInt64},around,rim(kernel.shapes[id])),id)
     end
-    turned=Dict{UInt64,Bool}()      # the old face lists its wire the other way
+    turned=Dict{UInt64,Bool}()      # the old face points the other way
     for id in news(2)
         sh=made[id];g=sh.geometry.geometry
         traces(sh)===nothing || (g=merge(g,(pcurves=along_old(g.pcurves),)))
@@ -161,11 +159,7 @@ function _occ_unchanged!(kernel,made::Dict{UInt64,_ModelOCCShape},tags,explorer,
         end
         x===nothing && continue
         x=around[rim(sh)][x];same[id]=x
-        sense(s)=(us=[u for w in s.children for u in shape(w).geometry.uses];
-            k=findfirst(((e,_),)->count(y->y[1]==e,us)==1,us);k===nothing ? nothing : us[k])
-        s=sense(sh)
-        turned[id]=s!==nothing && any(((e,r),)->e==s[1] && r!=s[2],
-            (u for w in kernel.shapes[x].children for u in shape(w).geometry.uses))
+        turned[id]=_occ_faces_opposed(shape,sh,kernel.shapes[x])
     end
     for id in news(-2)
         sh=made[id]
@@ -186,7 +180,7 @@ function _occ_unchanged!(kernel,made::Dict{UInt64,_ModelOCCShape},tags,explorer,
         sh=made[id]
         haskey(sh.geometry,:internal) &&
             (sh=made[id]=_ModelOCCShape(3,merge(sh.geometry,(internal=listed(sh),)),sh.children))
-        x=get(within,walls(sh),nothing)
+        x=solids ? get(within,walls(sh),nothing) : nothing
         x===nothing || (same[id]=x)
     end
     for (id,order) in collect(explorer)
@@ -198,6 +192,24 @@ function _occ_unchanged!(kernel,made::Dict{UInt64,_ModelOCCShape},tags,explorer,
         haskey(tags,id) && (tags[x]=tags[id])
     end
     return same
+end
+
+# Whether two shapes of one face have opposite senses, to which the uses in
+# shells refer (`_occ_point_outward!`).
+function _occ_faces_opposed(shape,new,old)
+    g,h=new.geometry.geometry,old.geometry.geometry
+    get(g,:occ,nothing)===:plane && hasproperty(g,:axis) && hasproperty(h,:axis) &&
+        return _dot3(g.axis,h.axis)<0
+    side(s,q)=_brep_surface_normal(merge(s,(reversed=false,)),_brep_surface_uv(s,q)...)
+    for w in new.children, (e,_) in shape(w).geometry.uses
+        edge=shape(e).geometry.geometry
+        hasproperty(edge,:t0) || continue
+        q=_occ_record_point(edge,(edge.t0+edge.t1)/2)
+        q===nothing && continue
+        d=_dot3(side(g,q),side(h,q))
+        d==0 || return d<0
+    end
+    return false
 end
 
 # A face whose edges alone were cut (BOPAlgo_Builder's draft face) keeps the
@@ -351,29 +363,42 @@ end
 
 # The end of every Boolean: `staged` are the shapes the engine made, `tags` the
 # tags their records use, `tops` the shapes of the result and `images` what
-# each operand turned into, both by the engine's ids. `stays` are the operands
-# that are neither changed nor used up, `anew` shapes that no operand's equals.
+# each operand of `in_dt` turned into, both by the engine's ids. `places` are the
+# operands in the order of the lists, the first `nobj` of them the objects.
+#
+# `stays` are the operands that are neither changed nor used up. An operand in
+# `itself` counts as replaced although its shape is the same: OpenCASCADE lists as
+# the image of an edge that touches another shape, or of a face that coincides
+# with another one, the shape itself, and Gmsh then releases the tags below it
+# that nothing bound holds.
 function _occ_finish_boolean!(m::GeoModel,staged,tags,explorer,tops::Vector{UInt64},
-                              images::Vector{Vector{UInt64}},stays,in_dt,nobj::Int,requested::Int,
-                              removes::NTuple{2,Bool},caller;anew=(),fused::Bool=false,
+                              images::Vector{Vector{UInt64}},in_dt,places::Vector{Int},nobj::Int,
+                              requested::Int,removes::NTuple{2,Bool},caller;stays=(),itself=(),
+                              fused::Bool=false,merged::Bool=false,preserve::Bool=true,
                               msg_out=nothing)
     kernel=m.occ_kernel
     made=Dict{UInt64,_ModelOCCShape}(id=>sh for (id,sh) in staged if !haskey(kernel.shapes,id))
     orders=Dict{UInt64,Vector{UInt64}}(id=>o for (id,o) in explorer if haskey(made,id))
     operands=UInt64[kernel.bindings[e] for e in in_dt]
-    same=_occ_unchanged!(kernel,made,tags,orders,operands,anew)
+    same=_occ_unchanged!(kernel,made,tags,orders,operands;solids=!fused)
     _occ_wire_orders!(kernel,made,orders,operands)
     old(id)=get(same,id,id)
     images=[unique!(UInt64[old(x) for x in image]) for image in images]
+    tops=unique!(UInt64[old(x) for x in tops])
+    itself=Set{Int}(itself)
     gone=[isempty(image) && !(i in stays) for (i,image) in enumerate(images)]
-    for (i,image) in enumerate(images)
-        if image==[operands[i]]
-            empty!(image)
-        elseif fused && in_dt[i][1]==3
-            # a fused solid is no part of those it is made of
-            empty!(image);gone[i]=true
+    if fused && any(e->e[1]==3,in_dt)
+        # A union builds its solids anew, whatever they are made of, and lists
+        # none as the image of an operand. One that nothing touches stays, and is
+        # replaced by itself if the union joined any faces or edges.
+        apart=[images[i]==[operands[i]] for i in eachindex(images)]
+        all(apart) || for i in eachindex(images)
+            apart[i] ? merged && push!(itself,i) : (empty!(images[i]);gone[i]=true)
         end
     end
-    return _occ_bind_result!(m,(shapes=made,explorer=orders,shape_tags=tags),
-        unique!(UInt64[old(x) for x in tops]),images,gone,in_dt,nobj,requested,removes,caller;msg_out)
+    for (i,image) in enumerate(images)
+        image==[operands[i]] && !(i in itself) && empty!(image)
+    end
+    return _occ_bind_result!(m,(shapes=made,explorer=orders,shape_tags=tags),tops,images[places],
+        gone[places],in_dt[places],nobj,requested,removes,caller;preserve,msg_out)
 end

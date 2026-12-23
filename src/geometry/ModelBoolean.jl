@@ -5134,153 +5134,6 @@ function _brep_spec_natural(spec,src,edges)
     return merge(spec,(wires=wires,)),spec.sg.occ===:plane
 end
 
-# The order in which OpenCASCADE meets the faces that build operand `i`'s
-# split solids: its own faces (each one's pieces in turn), then the faces of
-# other operands inside it, walked breadth-first from the first one over
-# shared edges, each face's edges in stored order (its chain's first edge,
-# then the rest backwards). A split solid's shell starts at its first face
-# in this order: the common piece of two overlapping boxes starts at the
-# first box's z=1 piece, reached from its x=0 face through the z=1 face.
-# Returns face index => rank.
-function _brep_block_rank(kept,wires,i::Int)
-    # own faces in order, a coincident wall owned by a lower operand where
-    # this operand's own face was (`also`)
-    own=Tuple{Float64,Int}[]
-    for (fi,spec) in enumerate(kept)
-        if get(spec,:oi,0)==i
-            push!(own,(Float64(fi),fi))
-        else
-            for (j,p) in get(spec,:also,())
-                j==i && (push!(own,(Float64(p),fi));break)
-            end
-        end
-    end
-    sort!(own)
-    L=Int[]
-    for (_,fi) in own
-        fi in L || push!(L,fi)
-    end
-    bit=_brep_bit(i)
-    for (fi,spec) in enumerate(kept)
-        fi in L && continue
-        any(u->(u[1]&bit)!=0,spec.uses) && push!(L,fi)
-    end
-    adj=Dict{Any,Vector{Int}}()
-    for fi in L, w in wires[fi], ar in w
-        v=get!(Vector{Int},adj,ar.key)
-        fi in v || push!(v,fi)
-    end
-    rank=Dict{Int,Int}()
-    queue=Int[]
-    for s in L
-        haskey(rank,s) && continue
-        rank[s]=length(rank)+1;push!(queue,s)
-        while !isempty(queue)
-            fi=popfirst!(queue)
-            for w in wires[fi], k in Iterators.flatten((1:min(1,length(w)),
-                                                       length(w):-1:2))
-                for fj in adj[w[k].key]
-                    haskey(rank,fj) && continue
-                    rank[fj]=length(rank)+1;push!(queue,fj)
-                end
-            end
-        end
-    end
-    return rank
-end
-
-# The face order of a shell OpenCASCADE builds anew. Its shell splitter
-# (BOPAlgo_ShellSplitter) grows a shell breadth-first from its first face,
-# taking each face's neighbours in the stored order of its edges (the
-# chain's first edge, then the rest backwards). Measured against Gmsh 4.15.2
-# (`getBoundary(combined=false)` of fragmented slabs, cut, fused and
-# fragmented boxes). Faces the walk does not reach keep their order after it.
-function _brep_shell_bfs(cf::Vector{Int},wires,edge_key=ar->ar.key)
-    n=length(cf)
-    n<=2 && return cf
-    at=Dict{Any,Vector{Int}}()
-    for (k,fi) in enumerate(cf), w in wires[fi], ar in w
-        v=get!(Vector{Int},at,edge_key(ar))
-        k in v || push!(v,k)
-    end
-    seen=falses(n)
-    order=Int[]
-    sizehint!(order,n)
-    for s in 1:n
-        seen[s] && continue
-        seen[s]=true;push!(order,s)
-        i=length(order)
-        while i<=length(order)
-            k=order[i];i+=1
-            for w in wires[cf[k]], j in Iterators.flatten((1:min(1,length(w)),
-                                                          length(w):-1:2))
-                for q in at[edge_key(w[j])]
-                    seen[q] && continue
-                    seen[q]=true;push!(order,q)
-                end
-            end
-        end
-    end
-    return cf[order]
-end
-
-# The shell splitter visits the original faces before the cut discards
-# material. If the first face disappears, start on its first surviving
-# neighbour in that walk. Scanning only the output faces can pick the
-# opposite end of a solid before any of the newly shortened side faces.
-function _brep_cut_shell_seed(cf,kept,rep)
-    faces=rep.faces
-    isempty(faces) && return 0
-    any(fi->kept[fi].stag==first(faces).stag,cf) && return 0
-    first_use=Dict{Int,Int}()
-    for (k,fi) in enumerate(cf)
-        get!(first_use,kept[fi].stag,k)
-    end
-    for i in _brep_shell_bfs(collect(eachindex(faces)),[f.wires for f in faces],first)
-        seed=get(first_use,faces[i].stag,0)
-        seed!=0 && return seed
-    end
-    return 0
-end
-
-# The faces of one result shell in OpenCASCADE's order. A solid the
-# operation splits (or that holds another operand's faces) is rebuilt by
-# its shell splitter: breadth-first from its first face in its owner's
-# block order (`_brep_block_rank`). A solid whose faces were only split or
-# replaced keeps its source face order, each face's pieces in turn and a
-# coincident wall owned by a lower operand where its own face was (Gmsh
-# 4.15.2's compsolid.geo: two boxes touching on part of a face).
-function _brep_shell_faces(cf::Vector{Int},kept,wires,own::Int,draft::Bool,
-                           rank,seed::Int=0)
-    if draft
-        key(fi)=begin
-            s=kept[fi]
-            get(s,:oi,0)==own && return Float64(fi)
-            for (i,p) in get(s,:also,())
-                i==own && return Float64(p)
-            end
-            return Inf
-        end
-        return sort(cf;by=key)
-    end
-    k=seed==0 ? argmin([get(rank,fi,typemax(Int)) for fi in cf]) : seed
-    k==1 || (cf=vcat(cf[k:k],cf[1:k-1],cf[k+1:end]))
-    return _brep_shell_bfs(cf,wires)
-end
-
-# Whether a piece of operand `own` is that operand's draft solid: its only
-# piece, with no face of another operand inside it (only coincident walls
-# that stand in for its own faces).
-function _brep_piece_draft(comps,kept,own::Int,npieces_of_own::Int)
-    npieces_of_own==1 || return false
-    for cf in comps, fi in cf
-        s=kept[fi]
-        get(s,:oi,0)==own && continue
-        any(t->t[1]==own,get(s,:also,())) || return false
-    end
-    return true
-end
-
 # Where OpenCASCADE starts the outer wire of a rebuilt face (the first edge
 # Gmsh lists). Its source wire is stored as the chain's first edge, then the
 # rest backwards. A face cut by another shape (its wire holds an arc that
@@ -5291,20 +5144,6 @@ end
 function _brep_spec_start(spec,src,edges,ctags;alias::Bool=false)
     use_alias=alias
     (src===nothing || isempty(spec.wires) || isempty(src.wires)) && return spec
-    # the face builder's path walk fixed where the outer wire starts
-    # (`_brep_path_order`)
-    pf=get(spec,:pfirst,nothing)
-    if pf!==nothing
-        w=spec.wires[1]
-        k=findfirst(ar->ar.key==pf[1] && ar.fwd==pf[2],w)
-        k===nothing && (k=findfirst(ar->ar.key==pf[1],w))
-        if k!==nothing
-            k==1 && return spec
-            wires=copy(spec.wires)
-            wires[1]=vcat(w[k:end],w[1:k-1])
-            return merge(spec,(wires=wires,))
-        end
-    end
     sw=src.wires[1]
     n=length(sw)
     spos=Dict{Int,Tuple{Int,Int,Float64,Float64}}()   # ctag -> (stored, sgn, t0, t1)
@@ -5351,78 +5190,6 @@ function _brep_spec_start(spec,src,edges,ctags;alias::Bool=false)
     wires=copy(spec.wires)
     wires[outer]=vcat(w[k:end],w[1:k-1])
     return merge(spec,(wires=wires,))
-end
-
-# The stored edge order of a face OpenCASCADE's face builder
-# (BOPAlgo_BuilderFace) rebuilds because a section or internal edge lies on
-# it, when its outer wire is a regular block (every vertex on two of its
-# edges, no other edge touching it). The wire splitter then stores the block
-# as it collected it (BOPAlgo_WireSplitter::MakeConnexityBlocks): from the
-# first stored vertex of the first input edge, level by level, each
-# vertex's edges in input order. The input is the source face's edges in
-# stored order (the listing's first edge, then the rest backwards), each
-# split edge's pieces by parameter. An edge kept whole from a box stores its
-# end vertex first (BRepPrim: Gmsh 4.15.2 numbers a box's point (0,0,1)
-# before (0,0,0)); an edge the operation made (a piece, or a block of two
-# operands' coincident edges) stores its start first. The face's listing
-# starts at the first stored edge. Measured against Gmsh 4.15.2 on a box
-# with a sheet crossing its x = 0 face (it lists x0 y0 z1 z0 y1 x1) and two
-# boxes with a sheet crossing their shared wall (box 2: x0 y0 z0 z1 y1 x1).
-# `spos[ctag]` is the source edge's stored position, `endfirst(key)` the
-# vertex rule; returns the outer wire's arc indices in stored order, or
-# `nothing` when the face is not such a block.
-function _brep_regular_store(spec,spos::Dict{Int,Int},endfirst,tol,
-                             alias::Dict{Any,Int})
-    isempty(spec.wires) && return nothing
-    w=spec.wires[1]
-    n=length(w)
-    n<2 && return nothing
-    srcpos(key)=haskey(spos,key[2]) ? spos[key[2]] : spos[alias[key]]
-    for ar in w
-        key=ar.key
-        (key isa Tuple && length(key)>=4 && key[1]===:e &&
-         (haskey(spos,key[2]) || haskey(alias,key))) || return nothing
-    end
-    # rebuilt by the face builder: an internal edge, or a section edge
-    rebuilt=!isempty(get(spec,:emb,()))
-    for wi in 2:length(spec.wires), ar in spec.wires[wi]
-        ar.key isa Tuple && ar.key[1]===:e || (rebuilt=true)
-    end
-    rebuilt || return nothing
-    # the block's vertices: each arc's ends at its edge parameters
-    pt=NTuple{3,Float64}[]
-    function vid(q)
-        for (i,p) in enumerate(pt)
-            _b3dist(p,q)<=tol && return i
-        end
-        push!(pt,q);return length(pt)
-    end
-    sv=Vector{NTuple{2,Int}}(undef,n)
-    for k in 1:n
-        ar=w[k]
-        ta,tb=minmax(ar.key[3],ar.key[4])
-        lo=vid(_brep_curve_eval(ar.crv,ta));hi=vid(_brep_curve_eval(ar.crv,tb))
-        lo==hi && return nothing
-        sv[k]=endfirst(ar.key) ? (hi,lo) : (lo,hi)
-    end
-    nv=length(pt)
-    nv==n || return nothing
-    # no other edge of the face may meet the outer block
-    for wi in 2:length(spec.wires), ar in spec.wires[wi]
-        for t in (ar.t0,ar.t1)
-            q=_brep_curve_eval(ar.crv,t)
-            any(p->_b3dist(p,q)<=tol,pt) && return nothing
-        end
-    end
-    # an internal edge dangling from the wire does not count: the face
-    # builder sets aside edges with a free vertex before splitting the
-    # wires (BOPAlgo_BuilderFace::PerformShapesToAvoid) and adds them back
-    # as internal edges
-    input=sortperm([(srcpos(w[k].key),min(w[k].key[3],w[k].key[4]))
-                    for k in 1:n])
-    out=_brep_level_blocks(sv,input,nv)
-    length(out)==n || return nothing
-    return out
 end
 
 # OpenCASCADE's wire splitter collects a face's edges into blocks
@@ -6201,15 +5968,17 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller;join
     end
     isempty(arcs) && return NamedTuple[],arcs,Vector{Tuple{Int,Bool}}[]
     cycles=_brep_uv_arrange(arcs,length(nodes),tol,caller)
-    # so does a piece that joins two loops, a hole to the outer wire: the way
-    # around the face runs it both ways (OpenCASCADE keeps it as an internal
-    # edge, and the two loops apart)
+    # so does a piece of another shape that joins two loops, a hole to the outer
+    # wire: the way around the face runs it both ways (OpenCASCADE keeps it as an
+    # internal edge, and the two loops apart). The face's own seam stays.
+    own=Set{Int}(solid.ctags[e] for w in f.wires for (e,_,_) in w)
+    foreign(k)=(key=arcs[k].key;!(key isa Tuple && key[1]===:e && key[2] in own))
     while true
         joins=Int[]
         for cy in cycles
             way=Set{Int}()
             for (k,_) in cy
-                k in way ? push!(joins,k) : push!(way,k)
+                k in way ? foreign(k) && push!(joins,k) : push!(way,k)
             end
         end
         isempty(joins) && break
@@ -8098,17 +7867,21 @@ end
 const _BrepMask=BigInt
 _brep_bit(i::Int)=_BrepMask(1)<<(i-1)
 
-# Is a cell with membership `label` part of the result? Objects occupy the
-# low `nobj` bits.
-function _brep_label_keep(op::Symbol,label::_BrepMask,nobj::Int)
+# Is a cell with membership `label` part of the result? `sides` masks the objects
+# and the tools; an operand can be both.
+function _brep_label_keep(op::Symbol,label::_BrepMask,sides::NTuple{2,_BrepMask})
     label==0 && return false
     (op===:union || op===:fragments) && return true
-    objmask=_brep_bit(nobj+1)-1
+    objects,tools=sides
     if op===:difference
-        return (label & objmask)!=0 && (label & ~objmask)==0
+        return (label & objects)!=0 && (label & tools)==0
     end
-    return (label & objmask)!=0 && (label & ~objmask)!=0
+    return (label & objects)!=0 && (label & tools)!=0
 end
+# the first `nobj` operands are the objects, the others the tools
+_brep_sides(nobj::Int)=(_brep_bit(nobj+1)-1,~(_brep_bit(nobj+1)-1))
+_brep_sides(objects,tools)=(reduce(|,_brep_bit.(objects);init=_BrepMask(0)),
+                            reduce(|,_brep_bit.(tools);init=_BrepMask(0)))
 
 # Cut edge `eOidx` of operand `oi`, drawn on face `fidx` of operand `si` as the
 # pcurve `mpc`, where it meets that face's edges and sections, and them there.
@@ -8232,314 +8005,6 @@ function _brep_piece_first_own(pieces,kept)
         end
     end
     return own
-end
-
-# The pieces of a split face in OpenCASCADE's order, as far as measured: the
-# piece at the far end of the face's first wire edge comes first. Gmsh
-# 4.15.2 lists a box fragmented by a sphere over its (xmin,ymin,zmin) corner
-# as box∩sphere, then the rest (the box's first edge -1 runs down to that
-# corner); a pyramid whose base is pierced by a cylinder as the pyramid's
-# outer part first; a cylinder's band at its top circle first.
-function _brep_regions_from_first_vertex(S,f,regions,arcs,cycles)
-    length(regions)<2 && return regions
-    (isempty(f.wires) || isempty(f.wires[1])) && return regions
-    eidx,sgn,_=f.wires[1][1]
-    e=S.edges[eidx]
-    P0=_brep_vertex_eval(e.curve,sgn>0 ? e.t1 : e.t0)
-    scale=max(1.0,abs(P0[1]),abs(P0[2]),abs(P0[3]))
-    at(r)=any(c->any(a->begin
-            ar=arcs[a[1]]
-            _b3dist(_brep_vertex_eval(ar.crv,ar.vt0),P0)<=1e-9*scale ||
-                _b3dist(_brep_vertex_eval(ar.crv,ar.vt1),P0)<=1e-9*scale
-        end,cycles[c]),r)
-    k=findfirst(at,regions)
-    (k===nothing || k==1) && return regions
-    return vcat([regions[k]],regions[1:k-1],regions[k+1:end])
-end
-
-# A whole line coincident with another operand's edge becomes a common
-# block. In the wire splitter it then iterates from its start, just as a
-# split edge does, even though it still spans the original parameter range.
-function _brep_imprinted_lines(S,f,solids,imprints,tol)
-    shared=Set{Int}()
-    for wire in f.wires, (eidx,_,_) in wire
-        e=S.edges[eidx]
-        e.curve.kind===:line || continue
-        a,b=S.pts[e.v1],S.pts[e.v2]
-        for (j,items) in imprints, imp in items
-            other=solids[j]
-            g=other.edges[imp.eidx]
-            g.curve.kind===:line || continue
-            c,d=other.pts[g.v1],other.pts[g.v2]
-            if (_b3dist(a,c)<=tol && _b3dist(b,d)<=tol) ||
-               (_b3dist(a,d)<=tol && _b3dist(b,c)<=tol)
-                push!(shared,S.ctags[eidx])
-                break
-            end
-        end
-    end
-    return shared
-end
-
-# OpenCASCADE's face builder (BOPAlgo_BuilderFace) on a face a section or
-# imprint edge lies on. Its wire splitter takes the face's edges as
-# BOPAlgo_Builder::BuildSplitFaces lists them — the source face's edges in
-# stored order (the chain's first edge, then the rest backwards), each one's
-# pieces by parameter in the face's orientation, then every section edge
-# FORWARD and REVERSED — and collects them into connexity blocks level by
-# level (`_brep_level_blocks`). In a block that is not one plain loop the
-# path walk (BOPAlgo_WireSplitter::Path) starts at each vertex in the
-# block's vertex order, along each of its unused outgoing edges in turn, and
-# a loop closes on the cycle that edge starts; it is stored backwards from
-# the edge that closes it, which is the edge Gmsh lists first (ShapeFix_Wire
-# keeps the first stored edge). The face's pieces come in the order their
-# outer loops close. A piece's vertices iterate from its lower parameter, a
-# box edge kept whole from its end (BRepPrim).
-#
-# Returns the regions in that order and, per region, the key of the outer
-# wire's first listed arc, or `nothing` when the face's blocks are plain
-# loops (stored as collected: `_brep_regular_store`) or a cycle has no
-# entry the walk can start from.
-#
-# `sheet`: the source is a sheet, whose wire is stored as its chain and
-# whose edges (BRepBuilderAPI_MakeEdge) iterate from their start.
-#
-# `every`: returns instead of the keys the start of every cycle, plain loops
-# included, as `cycle => (key,direction,plain)`. `listing` are the curves in the
-# order the splitter gets them, if it is not that of the wires, `joined` those
-# that connect two loops, and `end_first` those that list their end vertex first.
-function _brep_path_order(S,f,regions,arcs,cycles,tol;sheet::Bool=false, sections=(),shared=nothing,
-                          every::Bool=false,listing=nothing,joined=(),end_first=nothing)
-    isempty(regions) && return nothing
-    (isempty(f.wires) || isempty(f.wires[1])) && return nothing
-    # A section, a sheet edge, or a linear imprint across a planar cut
-    # requires the wire walk. A cylinder's end circles on the cutting
-    # planes keep their own ordering (transfinite.geo).
-    own=Set{Int}()
-    if sheet || shared!==nothing
-        for w in f.wires, (eidx,_,_) in w
-            push!(own,S.ctags[eidx])
-        end
-    end
-    every || any(arcs) do ar
-        !(ar.key isa Tuple && ar.key[1]===:e) ||
-            ((sheet || (shared!==nothing && ar.crv.kind===:line)) && !(ar.key[2] in own))
-    end || return nothing
-    # the source face's winding against the traced cycles: the walk runs in
-    # the face's own orientation
-    sa=0.0
-    for (eidx,sgn,pc) in f.wires[1]
-        ed=S.edges[eidx]
-        sa+=_brep_pc_arc_area(pc,sgn>0 ? ed.t0 : ed.t1,sgn>0 ? ed.t1 : ed.t0)
-    end
-    tr=0.0
-    for r in regions
-        a=_brep_cycle_area(arcs,cycles[r[1]])
-        abs(a)>abs(tr) && (tr=a)
-    end
-    (sa==0.0 || tr==0.0) && return nothing
-    flip=(sa>0)!=(tr>0)
-    # directed arcs of each cycle in the face's orientation
-    ncyc=length(cycles)
-    nat=Vector{Vector{Tuple{Int,Bool}}}(undef,ncyc)
-    for c in 1:ncyc
-        cy=cycles[c]
-        v=Vector{Tuple{Int,Bool}}(undef,length(cy))
-        for (q,(k,fwd)) in enumerate(cy)
-            v[flip ? length(cy)+1-q : q]=(k,fwd⊻flip)
-        end
-        nat[c]=v
-    end
-    used=Dict{Tuple{Int,Bool},Int}()   # directed arc => cycle of a region
-    for rg in regions, c in rg, d in nat[c]
-        used[d]=c
-    end
-    # 3-D vertices
-    pts=NTuple{3,Float64}[]
-    function vid(q)
-        sc=max(1.0,abs(q[1]),abs(q[2]),abs(q[3]))
-        for (i,p) in enumerate(pts)
-            _b3dist(p,q)<=1e-7*sc && return i
-        end
-        push!(pts,q);return length(pts)
-    end
-    bounding=length(arcs)
-    arcs=vcat(arcs,collect(joined));na=length(arcs)
-    vlo=Vector{Int}(undef,na);vhi=Vector{Int}(undef,na)
-    for (k,ar) in enumerate(arcs)
-        lo,hi=ar.vt0<=ar.vt1 ? (ar.vt0,ar.vt1) : (ar.vt1,ar.vt0)
-        vlo[k]=vid(_brep_vertex_eval(ar.crv,lo))
-        vhi[k]=vid(_brep_vertex_eval(ar.crv,hi))
-    end
-    # the builder's input: directed arcs with their vertices in iteration
-    # order
-    ent=Tuple{Int,Bool}[];sv=NTuple{2,Int}[]
-    added=falses(na)
-    plane=!sheet && f.sg.occ===:plane
-    function add_arc!(k)
-        added[k] && return
-        added[k]=true
-        ar=arcs[k]
-        first_hi=false
-        if plane && ar.key isa Tuple && ar.key[1]===:e
-            # a box edge kept whole iterates from its end vertex
-            for (eidx,_,_) in Iterators.flatten(f.wires)
-                S.ctags[eidx]==ar.key[2] || continue
-                ed=S.edges[eidx]
-                lo,hi=minmax(ed.t0,ed.t1)
-                a,b=minmax(ar.key[3],ar.key[4])
-                ptol=1e-9*max(1.0,abs(lo),abs(hi))
-                first_hi=abs(a-lo)<=ptol && abs(b-hi)<=ptol &&
-                    (shared===nothing || !(ar.key[2] in shared))
-                break
-            end
-        end
-        end_first===nothing || (first_hi=ar.key[2] in end_first)
-        pair=first_hi ? (vhi[k],vlo[k]) : (vlo[k],vhi[k])
-        for d in ((k,true),(k,false))
-            haskey(used,d) || k>bounding || continue
-            push!(ent,d);push!(sv,pair)
-        end
-    end
-    for ct in something(listing,()), k in 1:na
-        key=arcs[k].key
-        key isa Tuple && key[1]===:e && key[2]==ct && add_arc!(k)
-    end
-    for w in f.wires
-        n=length(w)
-        for q in (sheet ? (1:n) : Iterators.flatten((1:min(1,n),n:-1:2)))
-            ct=S.ctags[w[q][1]]
-            ks=Int[]
-            for (k,ar) in enumerate(arcs)
-                (ar.key isa Tuple && ar.key[1]===:e && ar.key[2]==ct) &&
-                    push!(ks,k)
-            end
-            sort!(ks;by=k->min(arcs[k].key[3],arcs[k].key[4]))
-            if length(ks) > 2 && !isempty(sections)
-                # Edge-edge contacts split the source edge before edge-face
-                # intersections. Subdividing a span later appends its new
-                # pieces after the surviving spans. This changes the first
-                # vertex of the wire walk when a rod meets a ridge on exit.
-                eidx = w[q][1]
-                edge = S.edges[eidx]
-                early = Float64[edge.t0, edge.t1]
-                for section in sections, anchor in (section.anc0, section.anc1)
-                    anchor === nothing && continue
-                    (anchor.A === nothing || anchor.B === nothing) && continue
-                    hit = section.myside == 1 ? anchor.A : anchor.B
-                    hit[2] == eidx && push!(early, hit[3])
-                end
-                if length(early) > 2
-                    original(t) = any(u -> abs(t - u) <= tol, early)
-                    sort!(ks; by=k -> !(original(arcs[k].key[3]) && original(arcs[k].key[4])))
-                end
-            end
-            for k in ks
-                add_arc!(k)
-            end
-        end
-    end
-    for k in 1:na
-        add_arc!(k)
-    end
-    ne=length(ent)
-    nv=length(pts)
-    # connexity blocks, level by level from each unreached vertex in input
-    # order (BOPAlgo_WireSplitter::MakeConnexityBlocks)
-    ve=[Int[] for _ in 1:nv]
-    vorder=Int[]
-    for j in 1:ne, v in sv[j]
-        isempty(ve[v]) && push!(vorder,v)
-        j in ve[v] || push!(ve[v],j)
-    end
-    blk=zeros(Int,ne);border=Int[]
-    vseen=falses(nv)
-    level=Int[];nxt=Int[]
-    nb=0
-    for v0 in vorder
-        vseen[v0] && continue
-        vseen[v0]=true;nb+=1
-        empty!(level);push!(level,v0)
-        while !isempty(level)
-            empty!(nxt)
-            for v in level, j in ve[v]
-                blk[j]==0 || continue
-                blk[j]=nb;push!(border,j)
-                for u in sv[j]
-                    vseen[u] || (vseen[u]=true;push!(nxt,u))
-                end
-            end
-            level,nxt=nxt,level
-        end
-    end
-    # a block that is one plain loop is stored as collected
-    deg=zeros(Int,nv);plain=falses(nb)
-    for b in 1:nb
-        fill!(deg,0)
-        for j in border
-            blk[j]==b || continue
-            for v in sv[j]
-                deg[v]+=1
-            end
-        end
-        plain[b]=all(d->d==0 || d==2,deg)
-        plain[b] && !every && return nothing
-    end
-    # each block's vertex order and per-vertex edge lists (SplitBlock), from
-    # the block's edges in level order: Gmsh 4.15.2 lists a square's pieces
-    # cut by disks at its corners (0,0), the rest, (1,0), (0,1), (1,1)
-    vrank=zeros(Int,nv);pos=Dict{Tuple{Int,Int},Int}()
-    cnt=zeros(Int,nv);r=0
-    for j in border
-        for v in sv[j]
-            vrank[v]==0 && (r+=1;vrank[v]=r)
-            cnt[v]+=1;pos[(j,v)]=cnt[v]
-        end
-    end
-    # a directed arc's start vertex
-    function startv(d)
-        k,fwd=d;ar=arcs[k]
-        return (ar.vt0<=ar.vt1)==fwd ? vlo[k] : vhi[k]
-    end
-    best=fill((typemax(Int),typemax(Int),typemax(Int)),ncyc)
-    bstart=zeros(Int,ncyc)
-    for j in 1:ne
-        d=ent[j];c=get(used,d,0)
-        c==0 && continue
-        v=startv(d)
-        p=get(pos,(j,v),0)
-        p==0 && continue
-        key=(blk[j],vrank[v],p)
-        key<best[c] && (best[c]=key;bstart[c]=j)
-    end
-    for j in Iterators.reverse(border)
-        plain[blk[j]] && haskey(used,ent[j]) && (bstart[used[ent[j]]]=j)
-    end
-    order=sortperm(collect(eachindex(regions));by=ri->best[regions[ri][1]])
-    out=regions[order]
-    if every
-        starts=Dict{Int,Tuple{Any,Bool,Bool}}()
-        for rg in out, c in rg
-            bstart[c]==0 && continue
-            d=ent[bstart[c]];smooth=plain[blk[bstart[c]]]
-            q=findfirst(==(d),nat[c])
-            q===nothing && continue
-            k,fwd=nat[c][smooth ? q : mod1(q-1,length(nat[c]))]
-            starts[c]=(arcs[k].key,fwd,smooth)
-        end
-        return out,starts
-    end
-    firsts=Tuple{Any,Bool}[]
-    for rg in out
-        c=rg[1]
-        bstart[c]==0 && return nothing
-        d=ent[bstart[c]]
-        q=findfirst(==(d),nat[c])
-        q===nothing && return nothing
-        k,fwd=nat[c][mod1(q-1,length(nat[c]))]
-        push!(firsts,(arcs[k].key,fwd))
-    end
-    return out,firsts
 end
 
 # Two sections on a common face that cross each other (the two ellipses of
@@ -8803,74 +8268,6 @@ function _brep_ellipse_plane_params(a,b)
     amp-abs(γ)<=ptol && return [γ<0 ? φ+π : φ]
     δ=acos(clamp(γ/amp,-1.0,1.0))
     return [φ-δ,φ+δ]
-end
-
-# The order of a split sheet face's pieces in OpenCASCADE: as its own edges
-# meet them, edge by edge in stored order (the chain's first edge, then the
-# rest backwards: baffles.geo's Surface 19 lists its piece in the first box
-# before the one in the second) and each edge's pieces along it;
-# then the pieces bounded only by other shapes' edges, as those edges meet
-# them: the last operand's edges first, each operand's edges in stored
-# order, the piece inside the operand owning the edge first. Gmsh
-# 4.15.2 (extrude.geo's fragment of a rectangle, a square inside it and a
-# disk): rectangle rest 1, rectangle∩disk 2, square∩disk 3, square rest 4;
-# with the disk before the square the last two swap. A square cut by a
-# strip lists its pieces along its first edge. `opof` maps a curve tag to
-# (operand, position among that operand's stored edges).
-function _brep_regions_sheet_order(S,f,regions,arcs,cycles,
-                                   opof=Dict{Int,Tuple{Int,Int}}(),
-                                   where=ar->nothing,inside=(j,r)->false)
-    length(regions)<2 && return regions
-    on=Dict{Int,Vector{Tuple{Int,Bool}}}()      # arc -> (region, fwd)
-    for (ri,r) in enumerate(regions), c in r, (a,fwd) in cycles[c]
-        push!(get!(Vector{Tuple{Int,Bool}},on,a),(ri,fwd))
-    end
-    order=Int[]
-    add(ri)=(ri in order || push!(order,ri))
-    for wire in f.wires, kk in Iterators.flatten((1:min(1,length(wire)),
-                                                 length(wire):-1:2))
-        (eidx,sgn,_)=wire[kk]
-        ct=S.ctags[eidx]
-        pieces=Tuple{Float64,Int}[]
-        for (a,ar) in enumerate(arcs)
-            k=ar.key
-            (k isa Tuple && length(k)>=4 && k[1]===:e && k[2]==ct) || continue
-            push!(pieces,(sgn>0 ? min(k[3],k[4]) : -max(k[3],k[4]),a))
-        end
-        sort!(pieces)
-        for (_,a) in pieces, (ri,_) in get(on,a,())
-            add(ri)
-        end
-    end
-    # other operands' edge pieces: last operand first, then along each edge
-    rank=Tuple{Int,Int,Float64,Int}[]
-    for (a,ar) in enumerate(arcs)
-        k=ar.key
-        o,pos=k isa Tuple && length(k)>=4 && k[1]===:e ?
-            get(opof,k[2],(0,0)) : (0,0)
-        if o!=0
-            push!(rank,(-o,pos,min(k[3],k[4]),a))
-        else
-            # a section arc: the operand edge it lies on, found by position
-            w=where(ar)
-            push!(rank,w===nothing ? (1,0,0.0,a) : (-w[1],w[2],w[3],a))
-        end
-    end
-    sort!(rank)
-    for (o,_,_,a) in rank
-        hits=get(on,a,())
-        # the piece inside the operand whose edge this is comes first
-        for (ri,_) in hits
-            o<0 && inside(-o,regions[ri]) && add(ri)
-        end
-        for (ri,_) in hits
-            add(ri)
-        end
-    end
-    for ri in eachindex(regions)
-        add(ri)
-    end
-    return regions[order]
 end
 
 # The faces of each operand that no other one cuts: nothing is drawn on them, no
@@ -9279,7 +8676,7 @@ _brep_materialize_boolean!(m::GeoModel,t::Int,op::Symbol,ta::Int,tb::Int,caller)
     end
 function _brep_materialize_boolean_impl!(m::GeoModel,t::Int,op::Symbol,
                                          ta::Int,tb::Int,caller)
-    kept,_=_brep_collect_volumes(m,op,[ta,tb],1,caller)
+    kept,_=_brep_collect_volumes(m,op,[ta,tb],_brep_sides(1),caller)
     isempty(kept) && return nothing   # empty result — the caller drops the
                                       # preallocated records and binds nothing
     tol=_BREP_TOL
@@ -9537,12 +8934,12 @@ end
 #   created — every materialized entity tag, for caller-side rollback
 
 _brep_materialize_multi!(m::GeoModel,op::Symbol,tags,kept,touched,nops::Int,
-                         nobj::Int,caller;natural::Bool=false)=
+                         nobj::Int,caller;listing=nothing,stored_out=nothing)=
     _brep_with_span_layouts(()->_brep_materialize_multi_impl!(
-        m,op,tags,kept,touched,nops,nobj,caller;natural=natural))
+        m,op,tags,kept,touched,nops,nobj,caller;listing,stored_out))
 function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
                                        kept,touched,nops::Int,nobj::Int,caller;
-                                       natural::Bool=false)
+                                       listing=nothing,stored_out=nothing)
     tol=_BREP_TOL
     scale=1.0
     for p in values(m.points)
@@ -9672,22 +9069,8 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
     # order. Visiting the two opposite end faces before the shared walls
     # would put the middle piece of three overlapping boxes last.
     srcrep=Dict{Int,Any}()
+    source(i)=get!(()->merge(_brep_extract(m,tags[i],caller),something(listing,(;))),srcrep,i)
     if op!==:union && any(img->length(img)>1,image)
-        # each face's edges as OpenCASCADE stores them: in its source face's
-        # orientation from the edge Gmsh lists first (`_brep_spec_natural`,
-        # `_brep_spec_start`)
-        wires0=Vector{Any}(undef,length(kept))
-        for (fi,s) in enumerate(kept)
-            wires0[fi]=s.wires
-            haskey(s,:pfirst) || continue
-            oi=get(s,:oi,0)
-            (oi>0 && s.stag>0 && haskey(m.volumes,tags[oi])) || continue
-            rep=get!(()->_brep_extract(m,tags[oi],caller),srcrep,oi)
-            k=findfirst(f->f.stag==s.stag,rep.faces)
-            k===nothing && continue
-            s2,_=_brep_spec_natural(s,rep.faces[k],rep.edges)
-            wires0[fi]=_brep_spec_start(s2,rep.faces[k],rep.edges,rep.ctags).wires
-        end
         prank(pi,rk)=begin
             best=typemax(Int)
             for cf in pieces[pi].comps, fi in cf
@@ -9697,7 +9080,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
         end
         rks=Dict{Int,Dict{Int,Int}}()
         for i in 1:nops
-            rks[i]=_brep_block_rank(kept,wires0,i)
+            rks[i]=_brep_block_rank(kept,i)
         end
         perm=sortperm(collect(eachindex(pieces));by=pi->begin
             o=trailing_zeros(pieces[pi].srcs)+1
@@ -9824,19 +9207,22 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
     end
     # each emitted face in its source face's orientation (the OCC bridge
     # re-derives plane axes from the wires it publishes)
-    natw=Vector{Any}(undef,length(kept))
+    laid=NamedTuple[spec for spec in kept]
     flipped=falses(length(kept))
     for (fi,spec) in enumerate(kept)
-        natw[fi]=spec.wires
-        (natural && emit[fi]) || continue
+        (listing!==nothing && emit[fi]) || continue
+        if haskey(spec,:stored)
+            laid[fi],flipped[fi]=_brep_in_own_sense(spec)
+            continue
+        end
         oi=get(spec,:oi,0)
         (oi>0 && spec.stag>0 && haskey(m.volumes,tags[oi])) || continue
-        rep=get!(()->_brep_extract(m,tags[oi],caller),srcrep,oi)
+        rep=source(oi)
         k=findfirst(f->f.stag==spec.stag,rep.faces)
         k===nothing && continue
         s2,fl=_brep_spec_natural(spec,rep.faces[k],rep.edges)
         s2=_brep_spec_start(s2,rep.faces[k],rep.edges,rep.ctags)
-        natw[fi]=s2.wires;flipped[fi]=fl
+        laid[fi]=s2;flipped[fi]=fl
     end
     points=Int[];curves=Int[];loops=Int[];surfaces=Int[];shells=Int[]
     pieces_out=Vector{NamedTuple}(undef,length(pieces))
@@ -9904,7 +9290,7 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
             emit[fi] || continue
             pcdict=Dict{Int,NamedTuple}()
             loop_tags=Int[]
-            for wire in natw[fi]
+            for (wi,wire) in enumerate(laid[fi].wires)
                 ids=Int[]
                 for ar in wire
                     c=haskey(reuse_ctag,ar.key) ? reuse_ctag[ar.key] :
@@ -9934,12 +9320,10 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
                                    rev=pcst)
                     end
                 end
-                lt=try
-                    add_curve_loop!(m,ids)
-                catch err
-                    rethrow()
-                end
+                lt=add_curve_loop!(m,ids)
                 push!(loops,lt);push!(loop_tags,lt)
+                stored_out!==nothing && haskey(laid[fi],:stored) &&
+                    (stored_out[lt]=Int[abs(ids[p]) for p in laid[fi].stored[wi]])
             end
             sg=_brep_piece_sg(spec,pcdict)
             st=_add_occ_surface!(m,spec.sg.occ,loop_tags,sg)
@@ -9963,16 +9347,16 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
             pshells=Int[]
             for cf in p.comps
                 # OpenCASCADE's face order (its owner is the lowest operand)
-                if natural && op===:union
-                    cf=_brep_shell_bfs(cf,natw)
-                elseif natural
+                if listing!==nothing && op===:union
+                    cf=_brep_shell_bfs(cf,laid)
+                elseif listing!==nothing
                     own=trailing_zeros(p.srcs)+1
                     draft=_brep_piece_draft(p.comps,kept,own,length(image[own]))
                     seed=!draft && op===:difference && length(image[own])==1 &&
-                        haskey(srcrep,own) ? _brep_cut_shell_seed(cf,kept,srcrep[own]) : 0
+                        haskey(m.volumes,tags[own]) ? _brep_cut_shell_seed(cf,kept,source(own)) : 0
                     rk=draft || seed!=0 ? nothing :
-                        get!(()->_brep_block_rank(kept,natw,own),ranks,own)
-                    cf=_brep_shell_faces(cf,kept,natw,own,draft,rk,seed)
+                        get!(()->_brep_block_rank(laid,own),ranks,own)
+                    cf=_brep_shell_faces(cf,laid,own,draft,rk,seed)
                 end
                 stags=Int[]
                 for fi in cf

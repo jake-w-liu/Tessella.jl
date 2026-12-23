@@ -2236,14 +2236,16 @@ function _geo_boolean_apply!(m::GeoModel,op::Symbol,objects,tools;
         _geo_yyerror!(context,"Could not apply boolean operator")
         return NTuple{2,Int}[]
     end
-    msgs=String[]
+    msgs=String[];warnings=String[]
     out_dt=try
         Base.inferencebarrier(_geo_occ_bind_entities!)(
             m,NTuple{2,Int}[e for e in Iterators.flatten((obj,tool))],
             kernel,caller)
         out=first(Base.inferencebarrier(Model._model_occ_boolean)(
-            m,op,obj,tool,tag,objects.delete,tools.delete,caller;
-            msg_out=msgs))
+            m,op,obj,tool,tag,objects.delete,tools.delete,caller;msg_out=msgs,warn_out=warnings,
+            simplify=Int(something(_geo_option_number(context,"Geometry",0,"OCCBooleanSimplify"),1)),
+            preserve=!iszero(something(_geo_option_number(context,"Geometry",0,
+                "OCCBooleanPreserveNumbering"),1))))
         Base.inferencebarrier(_geo_occ_finish!)(m,context)
         # OCC recomputes its maxima after deleting the operands. Lazy .geo
         # primitives allocate their boundary directly from m.next_tag, so
@@ -2265,12 +2267,8 @@ function _geo_boolean_apply!(m::GeoModel,op::Symbol,objects,tools;
         # `OCC_Internals::booleanOperator` wraps the whole apply-and-bind
         # sequence in `try/catch(Standard_Failure)` and turns a failure into
         # `Msg::Error` + `false`; the grammar then emits the recoverable
-        # `Could not apply boolean operator` yymsg(0). `KeyError` is the
-        # bounded engine's degenerate-operand lookup miss (e.g. a volume
-        # fragmented by its own face) — classified with the endpoint's
-        # recoverable diagnostics instead of escaping the statement.
-        (err isa ArgumentError || err isa ErrorException ||
-         err isa KeyError) || rethrow()
+        # `Could not apply boolean operator` yymsg(0).
+        (err isa ArgumentError || err isa ErrorException) || rethrow()
         _geo_occ_fail!(context,err,"Could not apply boolean operator")
         return NTuple{2,Int}[]
     end
@@ -2278,6 +2276,9 @@ function _geo_boolean_apply!(m::GeoModel,op::Symbol,objects,tools;
     # reported but the operation still succeeded — no `Could not apply`.
     for msg in msgs
         _geo_msg_error!(context,msg)
+    end
+    for text in warnings
+        _geo_msg_warn!(context,text)
     end
     return NTuple{2,Int}[e for e in out_dt]
 end

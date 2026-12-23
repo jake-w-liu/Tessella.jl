@@ -46,6 +46,28 @@ function _occ_explored_points(kernel,id)
     return points
 end
 
+# A face that gets a tag as part of a solid points out of it: Gmsh binds the
+# face with the orientation in which it meets it first (the wall between two
+# boxes points out of the first one, one that kept its tag as before). `against`
+# tells whether the solid uses the face against its sense: that of a plane is
+# `axis`, its wire's winding normal, that of any other face the side of its bare
+# surface. The normal that is shown is that side, or a plane's X×Y, turned by
+# `reversed`.
+function _occ_point_outward!(kernel,f::UInt64,against::Bool)
+    shape=kernel.shapes[f];record=shape.geometry
+    g=get(record,:geometry,nothing);kind=g isa NamedTuple ? get(g,:occ,nothing) : nothing
+    kind===nothing && return nothing
+    reversed=against
+    if kind===:plane
+        hasproperty(g,:axis) && hasproperty(g,:X) && hasproperty(g,:Y) || return nothing
+        reversed=(_dot3(_occ_cross(g.X,g.Y),g.axis)<0)⊻against
+    end
+    get(g,:reversed,false)==reversed && return nothing
+    kernel.shapes[f]=_ModelOCCShape(2,merge(record,(geometry=merge(g,(reversed=reversed,)),)),
+                                    shape.children)
+    return nothing
+end
+
 # `m.occ_kernel` is the kernel before the operation and `made` holds the new
 # shapes, with the tags their records use. `result` lists the shapes of the
 # result as the operation leaves them; operand `i` turned into `images[i]`
@@ -53,7 +75,7 @@ end
 # returns: those of the result, and each operand's.
 function _occ_bind_result!(m::GeoModel,made,result::Vector{UInt64},images,gone,
                            in_dt::Vector{Tuple{Int,Int}},nobj::Int,requested::Int,
-                           removes::NTuple{2,Bool},caller;msg_out=nothing)
+                           removes::NTuple{2,Bool},caller;preserve::Bool=true,msg_out=nothing)
     kernel=m.occ_kernel
     before=copy(kernel.shape_tags);old=Set(keys(kernel.shapes))
     for (id,shape) in made.shapes
@@ -62,22 +84,23 @@ function _occ_bind_result!(m::GeoModel,made,result::Vector{UInt64},images,gone,
         haskey(made.explorer,id) && (kernel.explorer[id]=made.explorer[id])
     end
     originals=UInt64[kernel.bindings[e] for e in in_dt]
-    preserve=Set{Tuple{Int,Int}}()
+    kept=Set{Tuple{Int,Int}}()              # tags that stay
+    parents=_model_occ_parents(kernel)
     remove(i)=removes[i<=nobj ? 1 : 2]
-    unbind!(i)=remove(i) && _model_occ_unbind!(kernel,originals[i],true;preserve)
+    unbind!(i)=remove(i) && _model_occ_unbind!(kernel,originals[i],true;preserve=kept,parents)
     bound(id)=haskey(kernel.shape_tags,id)
     bind!(d,tag,id)=_model_occ_bind_shape!(kernel,d,tag,id,kernel.shapes[id])
     for i in eachindex(in_dt)
         d,tag=in_dt[i]
-        if requested>0 || gone[i] || length(images[i])>1
+        if requested>0 || !preserve || gone[i] || length(images[i])>1
             unbind!(i)
         elseif isempty(images[i])
-            push!(preserve,in_dt[i])
+            push!(kept,in_dt[i])
         elseif remove(i)
             unbind!(i)
             id=only(images[i])
             bound(id) || bind!(d,tag,id)
-            push!(preserve,(d,last(kernel.shape_tags[id])))
+            push!(kept,(d,last(kernel.shape_tags[id])))
         end
     end
     # the highest tags left in the kernel and in the model
@@ -89,9 +112,15 @@ function _occ_bind_result!(m::GeoModel,made,result::Vector{UInt64},images,gone,
         t
     end |> collect
     next(d)=(top[d+3]+=1)
+    against=Dict{UInt64,Bool}()            # face => how the first solid of the result uses it
+    for id in result, s in (kernel.shapes[id].dimension==3 ? kernel.shapes[id].children : ()),
+            (f,r) in kernel.shapes[s].geometry.uses
+        get!(against,f,r)
+    end
     function bind_all!(id,tag=0)
         bound(id) && return nothing
         d=kernel.shapes[id].dimension
+        d==2 && haskey(against,id) && _occ_point_outward!(kernel,id,against[id])
         bind!(d,tag>0 ? tag : next(d),id)
         d>=2 && foreach(x->bound(x) || bind!(d==3 ? -2 : -1,next(d==3 ? -2 : -1),x),
             kernel.shapes[id].children)
@@ -115,7 +144,7 @@ function _occ_bind_result!(m::GeoModel,made,result::Vector{UInt64},images,gone,
         for id in met
             known=bound(id)
             known || bind_all!(id)
-            (!known || kernel.shape_tags[id] in preserve) && push!(out,kernel.shape_tags[id])
+            (!known || kernel.shape_tags[id] in kept) && push!(out,kernel.shape_tags[id])
         end
     end
     # shells and wires below a shape that got its operand's tag have none in

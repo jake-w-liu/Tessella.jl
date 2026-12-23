@@ -1251,6 +1251,7 @@ include("ModelOCCMeasures.jl")
 include("ModelOCCClosest.jl")
 include("ModelOCCSweep.jl")
 include("ModelBoolean.jl")
+include("ModelBooleanOrder.jl")
 include("ModelOCCBoolean.jl")
 include("ModelOCCBooleanLowDim.jl")
 include("ModelOCCBooleanSelect.jl")
@@ -2630,7 +2631,8 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
         caller::AbstractString="boolean_volumes_multi!",
         image_out::Union{Nothing,Vector{Vector{Int}}}=nothing,
         msg_out::Union{Nothing,AbstractVector{String}}=nothing,
-        natural::Bool=false,fresh_floor::Int=0)
+        listing=nothing,stored_out=nothing,join::Bool=op===:union,
+        sides=_brep_sides(length(objects)),merged_out=nothing,fresh_floor::Int=0)
     op in (:union,:intersection,:difference,:fragments) || throw(ArgumentError(
         "$caller: op must be :union, :intersection, :difference, or :fragments"))
     remove_object isa Bool && remove_tool isa Bool || throw(ArgumentError(
@@ -2650,12 +2652,14 @@ function boolean_volumes_multi!(m::GeoModel,op::Symbol,
     requested!=0 && (haskey(m.volumes,requested) ||
         haskey(m.discrete,(3,requested))) && throw(ArgumentError(
             "$caller: Volume[$requested] already exists"))
-    # the OCC bridge publishes faces in OpenCASCADE's orientation and edge
-    # order (`natural`)
+    # for operands of the OpenCASCADE kernel `listing` tells how its explorer
+    # meets their edges (`_brep_listed_curves`), and `stored_out` receives how
+    # the wires of the result store theirs
     arranged=_native_in_boolean_frame(m,tags) do
-        kept,touched=_brep_collect_volumes(m,op,tags,nobj,caller)
+        kept,touched,merged=_brep_collect_volumes(m,op,tags,sides,caller;listing,join)
+        merged_out===nothing || (merged_out[]=merged)
         isempty(kept) ? nothing : _brep_materialize_multi!(
-            m,op,tags,kept,touched,N,nobj,caller;natural)
+            m,op,tags,kept,touched,N,nobj,caller;listing,stored_out)
     end
     if arranged===nothing
         # empty result — OCC binds nothing; operands still get removed per
