@@ -433,31 +433,32 @@ function _model_fill_has_embedded(mesh,points,cover::_VolumeCover)
 end
 
 # Tetrahedra of a Volume with embedded entities, on the rows of `input`, and which of
-# their edges and faces are the entities. TetGen's recovery keeps every input cell as
-# it is. Where it would need new points, the exact recovery adds them.
+# their edges and faces are the entities. TetGen's recovery divides an embedded cell
+# only where it needs a point on it. Where it would divide the surface, the exact
+# recovery takes its place.
 function _model_embedded_volume_fill(surface::Mesh,input::Mesh,embedded::_VolumeEmbedded,
                                      order,options,caller;group_fill=nothing,births=nothing,
                                      tetgen_flip=nothing,tetgen_surface=nothing)
     points=NTuple{3,Float64}[_model_mesh_coordinate(input,row) for row in 1:nnodes(input)]
     cover=_VolumeCover((map(s->_split_at_points(points,s),embedded.segments),
                         map(f->[f],embedded.facets)))
-    fits(mesh)=_model_mesh_rows_prefix(mesh,input) &&
+    fits(mesh,cover)=_model_mesh_rows_prefix(mesh,input) &&
         _model_native_boundary_facets_match(surface,mesh) &&
         _model_fill_has_embedded(mesh,embedded.points,cover) &&
         first(_certify_surface_fill(surface,mesh))
-    if group_fill!==nothing && fits(group_fill)
+    if group_fill!==nothing && fits(group_fill,cover)
         births===nothing || _model_native_volume_cell_births!(births,group_fill)
         return group_fill,cover
     end
     kernel=Ref{ModelNativeInitialTet.Kernel}()
     _model_native_initial_delaunay_fill(input,order,options,caller;
         births,kernel_output=kernel)
-    fill=_model_native_tetgen_br_fill(input,order,kernel[],caller;cover,tetgen_flip,tetgen_surface)
-    if fill!==nothing && fits(fill)
+    fill,pieces=_model_native_tetgen_br_fill(input,order,kernel[],caller;cover,tetgen_flip,tetgen_surface)
+    if fill!==nothing && fits(fill,pieces)
         births===nothing || (nnodes(fill)>nnodes(input) ?
             _model_native_volume_rebind!(births,fill) :
             _model_native_volume_cell_births!(births,fill))
-        return fill,cover
+        return fill,pieces
     end
     exact=_recover_constrained_exact(surface,points[nnodes(surface)+1:end],
         [(points[a],points[b]) for (a,b) in embedded.segments],
@@ -489,7 +490,7 @@ function _model_native_initial_volume_fill(surface::Mesh,volume::Int,caller;
         kernel=Ref{ModelNativeInitialTet.Kernel}()
         _model_native_initial_delaunay_fill(initial_surface,node_order,options,caller;
             births,kernel_output=kernel)
-        fill=_model_native_tetgen_br_fill(initial_surface,node_order,kernel[],caller;
+        fill,_=_model_native_tetgen_br_fill(initial_surface,node_order,kernel[],caller;
             tetgen_flip,tetgen_surface)
         if fill!==nothing && fits(fill)
             births===nothing || (nnodes(fill)>nnodes(initial_surface) ?

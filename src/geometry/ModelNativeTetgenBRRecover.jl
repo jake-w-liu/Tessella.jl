@@ -1,8 +1,8 @@
-# Boundary recovery by flips (recoversegments/recoveredgebyflips,
-# recoversubfaces/recoverfacebyflips, removefacebyflips) and the
-# triangle-edge intersection classifier they use. Recovery that needs
-# Steiner points, and coplanar intersections (tri_edge_2d), throw
-# `Unsupported`.
+# Boundary recovery (recoverboundary, recoversegments/recoveredgebyflips,
+# recoversubfaces/recoverfacebyflips, removefacebyflips): flips first, then the
+# Steiner points of ModelNativeTetgenBRSteiner.jl. Also the triangle-edge
+# intersection classifier it uses. Constraints that intersect throw
+# `Unsupported` (report_selfint_edge and report_selfint_face).
 
 const DISJOINT=0;const SHAREVERT=2;const SHAREEDGE=3;const SHAREFACE=4
 const TOUCHEDGE=5;const TOUCHFACE=6;const ACROSSVERT=7;const ACROSSEDGE=8;const ACROSSFACE=9
@@ -440,16 +440,11 @@ function recoveredgebyflips!(m,startpt,endpt,fullsearch,fc=Flip())
 end
 
 function _bondsegment!(m,sseg,t)
-    sstbond1!(m,sseg,t)
-    spintet=t
-    while true
-        tssbond1!(m,spintet,sseg)
-        spintet=fnext(m,spintet)
-        spintet.tet==t.tet && break
-    end
+    sstbond1!(m,sseg,t);_bondring!(m,sseg,t)
 end
 
-function recoversegments!(m,misseglist,fullsearch)
+# `steiner` 1 allows vertices inside the volume, 2 also vertices on segments.
+function recoversegments!(m,misseglist,fullsearch,steiner=0)
     S=m.subsegs
     fc=Flip()
     while !isempty(m.subsegstack)
@@ -460,14 +455,29 @@ function recoversegments!(m,misseglist,fullsearch)
         ok || ((ok,t)=recoveredgebyflips!(m,endpt,startpt,false,fc))
         !ok && fullsearch && ((ok,t)=recoveredgebyflips!(m,startpt,endpt,true,fc))
         if ok
-            _bondsegment!(m,sseg,t)
-        else
-            push!(misseglist,sseg)
+            _bondsegment!(m,sseg,t);continue
         end
+        steiner>0 && ((ok,sseg)=addsteiner4recoversegment!(m,sseg,false))
+        !ok && steiner>1 && ((ok,sseg)=addsteiner4recoversegment!(m,sseg,true))
+        ok || push!(misseglist,sseg)
     end
 end
 
-function recoverfacebyflips!(m,pa,pb,pc,fc=Flip())
+# A free vertex of the volume lies in the missing subface `sh`: split `sh`
+# there (a 1-to-3 split). The three pieces are missing.
+function _splitatvertex!(m,p,sh)
+    setpointtype!(m,p,FREEFACETVERTEX)
+    sinsertvertex!(m,p,sh,SNULL,LOC_ONFACE,false)
+    m.st_volref-=1;m.st_facref+=1
+    push!(m.subvertstack,p)
+    _queuenewsubfaces!(m)
+    for s in m.caveshlist;shellfacedealloc!(m.subfaces,s.sh);end
+    empty!(m.caveshlist);empty!(m.caveshbdlist);empty!(m.cavesegshlist)
+end
+
+# Returns whether the face is there, and its handle; `TNULL` when the subface
+# was split at a free vertex instead.
+function recoverfacebyflips!(m,pa,pb,pc,searchsh,fc=Flip())
     _flipreset!(fc)
     fc.fac=(pa,pb,pc)
     fc.checkflipeligibility=true
@@ -505,6 +515,10 @@ function recoverfacebyflips!(m,pa,pb,pc,fc=Flip())
                             end
                             issubface(m,chkface) &&
                                 throw(Unsupported("recoverfacebyflips: two facets intersect"))
+                        elseif types[1]==TOUCHFACE &&
+                                pointtype(m,poss[2]==0 ? pd : pe)==FREEVOLVERTEX
+                            _splitatvertex!(m,poss[2]==0 ? pd : pe,searchsh)
+                            return true,TNULL
                         else
                             throw(Unsupported("recoverfacebyflips: a vertex touches a facet"))
                         end
@@ -523,25 +537,162 @@ function recoverfacebyflips!(m,pa,pb,pc,fc=Flip())
     return false,TNULL
 end
 
-function recoversubfaces!(m,misshlist)
+# Recover the edge `searchsh` of a subface that is not a segment (it ends at a
+# Steiner point), and keep it as a temporary segment while its subface is
+# recovered. `SNULL` when it stays missing.
+function _temporarysegment!(m,searchsh,fc)
+    F=m.subfaces
+    p=sorg(F,searchsh);q=sdest(F,searchsh)
+    t,_=finddirection!(m,point2tetorg(m,p),q)
+    ok=dest(m,t)==q
+    ok || ((ok,t)=recoveredgebyflips!(m,p,q,false,fc))
+    ok || ((ok,t)=recoveredgebyflips!(m,q,p,false,fc))
+    ok || return SNULL
+    seg=makeshellface!(m.subsegs)
+    setshvertices!(m.subsegs,seg,p,q,0)
+    smarktest2!(m.subsegs,seg)
+    ssbond!(m,searchsh,seg)
+    n=spivot(F,searchsh)
+    n.sh!=0 && ssbond!(m,n,seg)
+    _bondsegment!(m,seg,t)
+    return seg
+end
+function _droptemporary!(m,seg)
+    smarktest2ed(m.subsegs,seg) || return nothing
+    s=spivot(m.subsegs,seg)
+    ssdissolve!(m,s)
+    n=spivot(m.subfaces,s)
+    n.sh!=0 && ssdissolve!(m,n)
+    _clearring!(m,sstpivot1(m,seg))
+    shellfacedealloc!(m.subsegs,seg.sh)
+    return nothing
+end
+
+# Split a missing subface at `x`, in its edge or in its interior.
+function _splitsubface!(m,searchsh,x,sloc)
+    steinerpt=makepoint!(m,FREEFACETVERTEX)
+    m.xyz[steinerpt]=x
+    t=point2tetorg(m,sorg(m.subfaces,searchsh))
+    insertpoint_onshell!(m,steinerpt,t,searchsh,SNULL,sloc) ||
+        throw(Unsupported("a subface cannot be split"))
+    push!(m.subvertstack,steinerpt)
+    m.st_facref+=1
+    return nothing
+end
+
+# With `steiner`, a subface that stays missing is split and `misshlist` unused.
+function recoversubfaces!(m,misshlist,steiner=false)
     F=m.subfaces
     fc=Flip()
     while !isempty(m.subfacstack)
         searchsh=pop!(m.subfacstack)
         shdead(F,searchsh) && continue
         stpivot(m,searchsh).tet!=0 && continue
-        for _ in 1:3
+        bdsegs=(SNULL,SNULL,SNULL);missing=false
+        for i in 1:3
             seg=sspivot(F,searchsh)
-            seg.sh==0 && throw(Unsupported("a subface edge without a segment"))
-            sstpivot1(m,seg).tet==0 && throw(Unsupported("an unrecovered segment of a subface"))
+            if seg.sh!=0
+                sstpivot1(m,seg).tet==0 && throw(Unsupported("an unrecovered segment of a subface"))
+            else
+                seg=_temporarysegment!(m,searchsh,fc)
+                missing=seg.sh==0
+            end
+            missing && break
+            bdsegs=Base.setindex(bdsegs,seg,i)
             searchsh=senext(searchsh)
         end
-        ok,searchtet=recoverfacebyflips!(m,sorg(F,searchsh),sdest(F,searchsh),sapex(F,searchsh),fc)
+        ok=false;t=TNULL
+        pa=sorg(F,searchsh);pb=sdest(F,searchsh);pc=sapex(F,searchsh)
+        missing || ((ok,t)=recoverfacebyflips!(m,pa,pb,pc,searchsh,fc))
+        for i in (missing ? (3,2,1) : (1,2,3))
+            bdsegs[i].sh!=0 && _droptemporary!(m,bdsegs[i])
+        end
         if ok
-            tsbond!(m,searchtet,searchsh)
-            tsbond!(m,fsym(m,searchtet),sesym(searchsh))
+            if t.tet!=0
+                tsbond!(m,t,searchsh)
+                tsbond!(m,fsym(m,t),sesym(searchsh))
+            end
+        elseif steiner
+            a=m.xyz[pa];b=m.xyz[pb];c=m.xyz[pc]
+            if missing
+                _splitsubface!(m,searchsh,_midpoint(a,b),LOC_ONEDGE)
+            else
+                _splitsubface!(m,searchsh,((a[1]+b[1]+c[1])/3.0,(a[2]+b[2]+c[2])/3.0,
+                    (a[3]+b[3]+c[3])/3.0),LOC_ONFACE)
+            end
         else
             push!(misshlist,searchsh)
         end
     end
+end
+
+# Missing constraints wait in a random order, as TetGen draws it.
+function _shuffled!(m,stack,p)
+    i=0
+    for slot in 1:p.maxitems
+        item=Sh(slot,0);shdead(p,item) && continue
+        s=randomnation!(m,i+1)
+        push!(stack,s+1<=length(stack) ? stack[s+1] : item)
+        stack[s+1]=item
+        i+=1
+    end
+    return i
+end
+# Search deeper and deeper for flips while constraints are missing; after three
+# rounds without progress once more without a limit.
+function _flipraise!(recover!,m,stack,missing)
+    ms=length(stack);nit=0
+    m.autofliplinklevel=1
+    while true
+        recover!()
+        (isempty(missing) || m.fliplinklevel>=0) && break
+        if length(missing)>=ms
+            nit+=1
+            nit>=3 && (m.fliplinklevel=100000)
+        else
+            ms=length(missing)
+            nit>0 && (nit-=1)
+        end
+        append!(stack,missing);empty!(missing)
+        m.autofliplinklevel+=1
+    end
+end
+
+# recoverboundary(): segments, then subfaces, each by flips, by free vertices
+# inside the volume, and last by vertices on the constraint; those are removed
+# again where flips can do it.
+function _recoverboundary!(m)
+    m.checksubsegflag=true
+    stack=m.subsegstack
+    _shuffled!(m,stack,m.subsegs)
+    missing=Sh[]
+    _flipraise!(()->recoversegments!(m,missing,false),m,stack,missing)
+    for steiner in (0,1)                 # along the whole segment
+        while !isempty(missing)
+            ms=length(missing)
+            append!(stack,missing);empty!(missing)
+            recoversegments!(m,missing,true,steiner)
+            length(missing)<ms || break
+        end
+    end
+    if !isempty(missing)
+        append!(stack,missing);empty!(missing)
+        recoversegments!(m,missing,true,2)
+    end
+    m.st_segref>0 && _removequeued!(m)
+    m.checksubfaceflag=true
+    stack=m.subfacstack
+    _shuffled!(m,stack,m.subfaces)
+    m.fliplinklevel=-1
+    _flipraise!(()->recoversubfaces!(m,missing),m,stack,missing)
+    if !isempty(missing)
+        append!(stack,missing);empty!(missing)
+        recoversubfaces!(m,missing,true)
+    end
+    m.st_facref>0 && _removequeued!(m)
+    return nothing
+end
+function _removequeued!(m)
+    for p in m.subvertstack;removevertexbyflips!(m,p);end
+    empty!(m.subvertstack)
 end

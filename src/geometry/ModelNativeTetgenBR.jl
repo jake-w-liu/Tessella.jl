@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: 2026 Jake Liu
 # SPDX-License-Identifier: MIT AND GPL-2.0-or-later
 # Port of the part of Gmsh 4.15.2's TetGen/BR (src/mesh/tetgenBR.cxx and
-# meshGRegionBoundaryRecovery.cpp) that runs on a Region after its Delaunay
-# tetrahedralization: mesh reconstruction, boundary recovery when the boundary
-# is already present, carveholes, recoverdelaunay and optimizemesh (flips,
-# sliver splitting and Steiner-point smoothing).
+# meshGRegionBoundaryRecovery.cpp, contrib/hxt/tetBR) that runs on a Region
+# after its Delaunay tetrahedralization: mesh reconstruction, recoverboundary
+# (flips, then Steiner points), carveholes, suppresssteinerpoints,
+# recoverdelaunay and optimizemesh (flips, sliver splitting and Steiner-point
+# smoothing).
 # Julia adaptation: Tessella contributors, 2026.
 # Preserve the upstream agreement notice in LICENSES/NOTICES.md#tetgenbr.
 # Licenses apply to their respective portions; see LICENSES/README.md.
@@ -16,10 +17,11 @@
 # same linear congruential generator in the same order. A tetrahedron handle is
 # a slot and a version 0..11; an encoded handle is `slot<<4 | version`. A
 # shell-face handle is a slot and a version 0..5, encoded `slot<<3 | version`.
-# Branches of TetGen that this region pass never reaches with a closed,
-# already-conforming boundary throw `Unsupported`, and the caller falls back.
+# Gmsh's options are -Y: Steiner points only recover the boundary, and as many
+# as possible are moved off it. Where TetGen gives up (a boundary that
+# intersects itself, an inconsistent mesh), the port throws `Unsupported`.
 module BR
-using ....Predicates: orient3, insphere
+using ....Predicates: orient3, insphere, _orient3_value
 import ..Unsupported
 
 # ---------------------------------------------------------------------------
@@ -122,14 +124,17 @@ mutable struct Flip
     checkflipeligibility::Bool
     seg::NTuple{2,Int32}
     fac::NTuple{3,Int32}
+    remvert::Int32             # the vertex that the flips are to remove
+    collectencsegflag::Bool    # list the segments that forbid a flip
 end
-Flip()=Flip(0,0,false,false,false,0.0,0.0,false,0.0,0.0,false,(0,0),(0,0,0))
+Flip()=Flip(0,0,false,false,false,0.0,0.0,false,0.0,0.0,false,(0,0),(0,0,0),0,false)
 # A fresh flipconstraints, reusing `fc` (TetGen makes one on the stack per call).
 function _flipreset!(fc::Flip)
     fc.enqflag=0;fc.chkencflag=0;fc.unflip=false;fc.collectnewtets=false
     fc.remove_ndelaunay_edge=false;fc.bak_tetprism_vol=0.0;fc.tetprism_vol_sum=0.0
     fc.remove_large_angle=false;fc.cosdihed_in=0.0;fc.cosdihed_out=0.0
     fc.checkflipeligibility=false;fc.seg=(0,0);fc.fac=(0,0,0)
+    fc.remvert=0;fc.collectencsegflag=false
     return fc
 end
 
@@ -146,11 +151,13 @@ end
 Opt()=Opt(false,false,0.0,0.0,10,0.01,-1,0)
 
 mutable struct TG
-    # Points: coordinates, pointmark, flag word (type<<8 | marks), point2tet.
+    # Points: coordinates, pointmark, flag word (type<<8 | marks), point2tet,
+    # and for a Steiner point on the boundary its segment or subface.
     xyz::Vector{NTuple{3,Float64}}
     pmark::Vector{Int32}
     pflag::Vector{Int32}
     p2tet::Vector{Int}
+    p2sh::Vector{Int}
     pdead::Int
     pitems::Int
     ninput::Int
@@ -192,6 +199,17 @@ mutable struct TG
     subfacstack::Vector{Sh}
     subvertstack::Vector{Int32}
     cavetetvertlist::Vector{Int32}
+    # The cavity of the surface mesh, its edges and the subfaces at a split
+    # edge; queued edges of lawsonflip with their two vertices.
+    caveshlist::Vector{Sh}
+    caveshbdlist::Vector{Sh}
+    cavesegshlist::Vector{Sh}
+    shflipstack::Vector{Tuple{Sh,Int32,Int32}}
+    # Steiner points on segments, in facets and in the volume (st_*_count).
+    st_segref::Int
+    st_facref::Int
+    st_volref::Int
+    minedgelength::Float64     # closer points count as one
     stars::Vector{Vector{Tri}}
     steiner::Int
     # Scratch handles for one flip at a time (flipnm, flipnm_post and
@@ -390,15 +408,22 @@ function makepoint!(m,vtype)
         p=m.pdead
         m.pdead=m.p2tet[p]               # the dead link (see pointdealloc!)
     else
-        push!(m.xyz,(0.0,0.0,0.0));push!(m.pmark,0);push!(m.pflag,0);push!(m.p2tet,0)
+        push!(m.xyz,(0.0,0.0,0.0));push!(m.pmark,0);push!(m.pflag,0)
+        push!(m.p2tet,0);push!(m.p2sh,0)
         p=length(m.xyz)
     end
     m.pitems+=1
-    m.p2tet[p]=0
+    m.p2tet[p]=0;m.p2sh[p]=0
     m.pmark[p]=Int32(m.pitems)           # firstnumber = 1
     m.pflag[p]=0
     setpointtype!(m,p,vtype)
     return Int32(p)
+end
+function pointdealloc!(m,p)
+    setpointtype!(m,p,DEADVERTEX)
+    m.p2tet[p]=m.pdead;m.pdead=Int(p)
+    m.pitems-=1
+    return nothing
 end
 @inline setpoint2tet!(m,p,t::Tri)=(p==DUMMY || (m.p2tet[p]=tenc(t)))
 function point2tetorg(m,p)
@@ -463,7 +488,9 @@ function randomnation!(m,choices::Integer)
 end
 
 include("ModelNativeTetgenBRGeometry.jl")
+include("ModelNativeTetgenBRSurface.jl")
 include("ModelNativeTetgenBRFlips.jl")
+include("ModelNativeTetgenBRSteiner.jl")
 include("ModelNativeTetgenBRRecover.jl")
 include("ModelNativeTetgenBRMesh.jl")
 include("ModelNativeTetgenBROptimize.jl")

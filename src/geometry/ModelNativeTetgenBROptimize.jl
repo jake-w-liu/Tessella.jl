@@ -112,11 +112,9 @@ function smoothpoint!(m,start::NTuple{3,Float64},list::Vector{Tri},ccw::Bool,opm
                         val=maxcosd+1.0
                     end
                 else
-                    if opm.max_min_volume
-                        val=-orient3dfast(pa,pb,pc,nextpt)
-                    else
-                        break
-                    end
+                    # The size may have the wrong sign, the predicate has not.
+                    opm.max_min_volume || break
+                    val=min(-orient3dfast(pa,pb,pc,nextpt),0.0)
                 end
                 val<=opm.imprval && break
                 minval=j==0 ? val : (val<minval ? val : minval)
@@ -140,28 +138,6 @@ function smoothpoint!(m,start::NTuple{3,Float64},list::Vector{Tri},ccw::Bool,opm
     end
     iter>0 && (opm.smthiter=iter)
     return iter,startpt
-end
-
-function getvertexstar!(m,searchpt,tetlist)
-    searchtet=enextesym(point2tetorg(m,searchpt))
-    infect!(m,searchtet);push!(tetlist,searchtet)
-    neightet=esym(fsym(m,esym(searchtet)))
-    infect!(m,neightet);push!(tetlist,neightet)
-    i=1
-    while i<=length(tetlist)
-        searchtet=tetlist[i]
-        for _ in 1:2
-            searchtet=enext(searchtet)
-            neightet=fsym(m,esym(searchtet))
-            if !infected(m,neightet)
-                neightet=esym(neightet)
-                infect!(m,neightet);push!(tetlist,neightet)
-            end
-        end
-        i+=1
-    end
-    for t in tetlist;uninfect!(m,t);end
-    return length(tetlist)
 end
 
 function improvequalitybysmoothing!(m,opm)
@@ -226,168 +202,6 @@ function improvequalitybysmoothing!(m,opm)
         flipqueue,m.unflipqueue=m.unflipqueue,flipqueue
     end
     return totalsmtcount
-end
-
-# insertpoint() for a Steiner point whose cavity is the given infected star
-# (ivf.iloc = INSTAR, no Bowyer-Watson growth, no boundary splitting).
-function insertpoint_instar!(m,insertpt,chkencflag)
-    for cavetet in m.caveoldtetlist,j in 0:3
-        neightet=rawnb(m,cavetet.tet,j)
-        infected(m,neightet) || push!(m.cavebdrylist,Tri(neightet.tet,EPIVOT[neightet.ver+1]))
-    end
-    S=m.subsegs;F=m.subfaces
-    if m.checksubsegflag
-        for cavetet in m.caveoldtetlist,j in 1:6
-            x=m.tseg[6*(cavetet.tet-1)+j]
-            x==0 && continue
-            seg=sdec(x)
-            if !sinfected(S,seg)
-                sinfect!(S,seg);push!(m.cavetetseglist,seg)
-            end
-        end
-        for seg in m.cavetetseglist;suninfect!(S,seg);end
-    end
-    if m.checksubfaceflag
-        for cavetet in m.caveoldtetlist,j in 1:4
-            x=m.tsub[4*(cavetet.tet-1)+j]
-            x==0 && continue
-            sh=sdec(x)
-            if !sinfected(F,sh)
-                sinfect!(F,sh);push!(m.cavetetshlist,sh)
-            end
-        end
-        for sh in m.cavetetshlist;suninfect!(F,sh);end
-    end
-    if m.checksubsegflag
-        i=1
-        while i<=length(m.cavetetseglist)
-            seg=m.cavetetseglist[i]
-            if !smarktested(S,seg)
-                j=0;k=0;neineitet=TNULL
-                neightet=sstpivot1(m,seg);spintet=neightet
-                while true
-                    j+=1
-                    if !infected(m,spintet)
-                        neineitet=spintet
-                    else
-                        k+=1
-                    end
-                    spintet=fnext(m,spintet)
-                    spintet.tet==neightet.tet && break
-                end
-                if k==0
-                    m.cavetetseglist[i]=m.cavetetseglist[end];pop!(m.cavetetseglist)
-                    continue
-                elseif k<j
-                    sstbond1!(m,seg,neineitet)
-                else
-                    throw(Unsupported("insertpoint: a segment inside the Steiner cavity"))
-                end
-            else
-                sinfect!(S,seg)
-            end
-            i+=1
-        end
-    end
-    if m.checksubfaceflag
-        i=1
-        while i<=length(m.cavetetshlist)
-            sh=m.cavetetshlist[i]
-            if !smarktested(F,sh)
-                k=0;checksh=SNULL
-                for _ in 1:2
-                    neightet=stpivot(m,sh)
-                    if !infected(m,neightet)
-                        checksh=sh
-                    else
-                        k+=1
-                    end
-                    sh=sesym(sh)
-                end
-                if k==0
-                    m.cavetetshlist[i]=m.cavetetshlist[end];pop!(m.cavetetshlist)
-                    continue
-                elseif k==1
-                    m.cavetetshlist[i]=checksh
-                else
-                    throw(Unsupported("insertpoint: a subface inside the Steiner cavity"))
-                end
-            else
-                sinfect!(F,sh)
-            end
-            i+=1
-        end
-    end
-    newtet=TNULL
-    for i in eachindex(m.cavebdrylist)
-        neightet=m.cavebdrylist[i]
-        unmarktest!(m,neightet)
-        oldtet=fsym(m,neightet)
-        newtet=maketetrahedron!(m)
-        if apex(m,neightet)!=DUMMY
-            setorg!(m,newtet,dest(m,neightet));setdest!(m,newtet,org(m,neightet))
-            setapex!(m,newtet,apex(m,neightet));setoppo!(m,newtet,insertpt)
-        else
-            setorg!(m,newtet,org(m,neightet));setdest!(m,newtet,dest(m,neightet))
-            setapex!(m,newtet,insertpt);setoppo!(m,newtet,DUMMY)
-            newtet=esym(newtet)
-        end
-        bond!(m,newtet,neightet)
-        m.cavebdrylist[i]=oldtet
-    end
-    setpoint2tet!(m,insertpt,Tri(newtet.tet,0))
-    empty!(m.cavetetlist)
-    for i in eachindex(m.cavebdrylist)
-        oldtet=m.cavebdrylist[i]
-        neightet=fsym(m,oldtet)
-        newtet=fsym(m,neightet)
-        for _ in 1:3
-            neightet=esym(newtet)
-            if m.nb[_nbi(neightet)]==0
-                spintet=oldtet
-                while true
-                    spintet=fnext(m,spintet)
-                    infected(m,spintet) || break
-                end
-                newneitet=esym(fsym(m,spintet))
-                bond!(m,neightet,newneitet)
-            end
-            setpoint2tet!(m,org(m,newtet),Tri(newtet.tet,0))
-            newtet=enext(newtet);oldtet=enext(oldtet)
-        end
-        m.cavebdrylist[i]=newtet
-    end
-    if m.checksubfaceflag
-        for i in eachindex(m.cavetetshlist)
-            sh=m.cavetetshlist[i]
-            sinfected(F,sh) && continue
-            neightet=stpivot(m,sh)
-            spintet=fsym(m,neightet)
-            sh=sesym(sh);m.cavetetshlist[i]=sh
-            tsbond!(m,spintet,sh)
-        end
-    end
-    if m.checksubsegflag
-        for seg in m.cavetetseglist
-            sinfected(S,seg) && continue
-            neightet=sstpivot1(m,seg);spintet=neightet
-            while true
-                tssbond1!(m,spintet,seg)
-                spintet=fnext(m,spintet)
-                spintet.tet==neightet.tet && break
-            end
-        end
-    end
-    if (chkencflag&4)!=0
-        for t in m.cavebdrylist;enqueuetetrahedron!(m,t);end
-    end
-    for t in m.caveoldtetlist
-        tetrahedrondealloc!(m,t.tet)
-    end
-    empty!(m.caveoldtetlist);empty!(m.cavebdrylist);empty!(m.cavetetlist)
-    empty!(m.cavetetseglist);empty!(m.caveencseglist)
-    empty!(m.cavetetshlist);empty!(m.caveencshlist)
-    return true
 end
 
 function splitsliver!(m,slitet,cosd,chkencflag)
@@ -537,8 +351,10 @@ tetrahedralization (its eight enclosing-box points included), recover the
 boundary `facets` (native point rows, in Gmsh's GFace and triangle order),
 carve the exterior, recover Delaunayness and optimize. Returns the tetrahedra
 in pool order and the Steiner points in point-pool order, as
-`(cells, steiner, seed)`. A boundary that needs Steiner points or flips to be
-recovered throws `Unsupported`.
+`(cells, steiner, cover, seed)`. `cover` is `nothing`, or, when recovery
+divided embedded cells, the pieces of each one as `(segments, facets)`. A
+boundary that intersects itself, or `facets` that cannot be recovered
+undivided, throw `Unsupported`.
 """
 function region(kernel,facets;embedded=NTuple{3,Int32}[],segments=NTuple{2,Int32}[],
                 seed=1,epsilon=1e-12,facet_overlap=0.1)
@@ -546,13 +362,14 @@ function region(kernel,facets;embedded=NTuple{3,Int32}[],segments=NTuple{2,Int32
     _reconstruct!(m,kernel)
     all_facets=isempty(embedded) ? facets : vcat(facets,embedded)
     _surface!(m,all_facets,facet_overlap/180.0*Float64(pi))
-    for slot in length(facets)+1:length(all_facets);m.subfaces.mark[slot]=EMBEDDEDFACET;end
+    for row in eachindex(embedded);m.subfaces.mark[length(facets)+row]=-Int32(row);end
     _freesegments!(m,all_facets,segments)
     _recoverboundary!(m)
     _carveholes!(m)
     _suppresssteinerpoints!(m)
     _recoverdelaunay!(m)
     optimizemesh!(m)
+    cover=_checksteiner(m) ? _dividedcover(m,facets,embedded,segments) : nothing
     keep=_regioncomponents(m,length(facets))
     cells=NTuple{4,Int32}[]
     used=falses(length(m.xyz))
@@ -564,10 +381,9 @@ function region(kernel,facets;embedded=NTuple{3,Int32}[],segments=NTuple{2,Int32
     end
     steiner=Tuple{Int32,NTuple{3,Float64}}[]
     for p in m.ninput+1:length(m.xyz)
-        t=pointtype(m,p)
-        used[p] && t in (FREESEGVERTEX,FREEFACETVERTEX,FREEVOLVERTEX) && push!(steiner,(Int32(p),m.xyz[p]))
+        used[p] && _issteiner(m,p) && push!(steiner,(Int32(p),m.xyz[p]))
     end
-    return (cells=cells,steiner=steiner,seed=m.seed,mesh=m)
+    return (cells=cells,steiner=steiner,cover=cover,seed=m.seed,mesh=m)
 end
 
 """
@@ -596,6 +412,7 @@ function region_group(kernel,facets,marks::Vector{Int},barrier::Set{Int};segment
     _suppresssteinerpoints!(m)
     _recoverdelaunay!(m)
     optimizemesh!(m)
+    _checksteiner(m) && throw(Unsupported("a Steiner point stays on the boundary"))
     comp=zeros(Int32,m.tmax)
     faces=Vector{Int}[]
     stack=Int[]
@@ -632,10 +449,44 @@ function region_group(kernel,facets,marks::Vector{Int},barrier::Set{Int};segment
     end
     steiner=Tuple{Int32,NTuple{3,Float64}}[]
     for p in m.ninput+1:length(m.xyz)
-        t=pointtype(m,p)
-        used[p] && t in (FREESEGVERTEX,FREEFACETVERTEX,FREEVOLVERTEX) && push!(steiner,(Int32(p),m.xyz[p]))
+        used[p] && _issteiner(m,p) && push!(steiner,(Int32(p),m.xyz[p]))
     end
     return (cells=cells,component=component,faces=faces,steiner=steiner,mesh=m)
+end
+
+# The pieces of the embedded segments, in order from the first end, and of the
+# embedded facets, with their orientation.
+function _dividedcover(m,facets,embedded,segments)
+    S=m.subsegs;F=m.subfaces
+    chains=[NTuple{2,Int32}[] for _ in segments]
+    for slot in 1:S.maxitems
+        seg=Sh(slot,0);row=S.mark[slot]
+        (shdead(S,seg) || row<1) && continue
+        a,b=sorg(S,seg),sdest(S,seg)
+        p,q=m.xyz[segments[row][1]],m.xyz[segments[row][2]]
+        dot3(m.xyz[b].-m.xyz[a],q.-p)<0 && ((a,b)=(b,a))
+        push!(chains[row],(a,b))
+    end
+    for (chain,(first,_)) in zip(chains,segments)
+        sort!(chain;by=piece->distance(m.xyz[piece[1]],m.xyz[first]))
+    end
+    any(isempty,chains) && throw(Unsupported("an embedded segment is given twice"))
+    pieces=[NTuple{3,Int32}[] for _ in embedded]
+    bounding=0
+    for slot in 1:F.maxitems
+        sh=Sh(slot,0);row=-F.mark[slot]
+        shdead(F,sh) && continue
+        if row<1
+            bounding+=1;continue
+        end
+        a,b,c=sorg(F,sh),sdest(F,sh),sapex(F,sh)
+        n=facenormal(m.xyz[a],m.xyz[b],m.xyz[c])
+        dot3(n,facenormal((m.xyz[p] for p in embedded[row])...))<0 && ((b,c)=(c,b))
+        push!(pieces[row],(a,b,c))
+    end
+    # A bounding facet with a Steiner point has more than one piece.
+    bounding==length(facets) || throw(Unsupported("a Steiner point stays on the boundary"))
+    return (segments=chains,facets=pieces)
 end
 
 # TetGen keeps every tetrahedron enclosed by subfaces, holes included; Gmsh's
@@ -643,8 +494,7 @@ end
 # deletes those whose bounding faces are not the Region's ("void region").
 # For one Region every subface bounds its own component on one side, so a
 # component is the Region's when it touches all `bounding` subfaces. Subfaces
-# of embedded faces do not separate components.
-const EMBEDDEDFACET=Int32(-2)
+# of embedded faces (negative marks) do not separate components.
 function _regioncomponents(m,bounding::Int)
     comp=zeros(Int32,m.tmax)
     sides=Int[]
@@ -657,7 +507,7 @@ function _regioncomponents(m,bounding::Int)
             s=pop!(stack)
             for f in 0:3
                 x=m.tsub[4*(s-1)+f+1]
-                if x!=0 && m.subfaces.mark[sdec(x).sh]!=EMBEDDEDFACET
+                if x!=0 && m.subfaces.mark[sdec(x).sh]>=0
                     sides[c]+=1
                     continue
                 end
