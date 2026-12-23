@@ -214,9 +214,9 @@ function _model_occ_curve_interval_extrema!(states,geometry,target,first,last,sa
         converged || continue
         point,residual,normal,_,distance=_model_occ_curve_extrema_state(geometry,target,parameter)
         derivative=_model_occ_curve_d2(geometry,parameter)[2]
-        scale=max(1.0,sqrt(sum(value*value for value in residual)),
-            sqrt(sum(value*value for value in derivative)))
-        abs(normal)<=1e-10*scale*scale || continue
+        # the residual is known to within the rounding of the two points
+        size=max(hypot(residual...),1e-6*max(maximum(abs,point),maximum(abs,target)))
+        abs(normal)<=1e-10*size*hypot(derivative...) || continue
         finished_parameter=parameter
         any(state->abs(state[1]-finished_parameter)<=tolerance,states) && continue
         push!(states,(parameter,point,distance))

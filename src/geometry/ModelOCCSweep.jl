@@ -2081,32 +2081,6 @@ end
 # axial half-planes (profile crossing or leaving the revolution's
 # meridian plane). Returns :annulus for radial profiles, :meridian
 # otherwise (cylinder/cone decided at build time).
-# A partial turn of a circle or ellipse that ends within Precision::Confusion
-# of the axis, but off it: that end counts as on the axis, so the rotated
-# copy must end at the unmoved vertex, which the exactly rotated conic misses
-# by 2·rho·sin(a/2) (up to 2e-7). The revolve went through and synchronize
-# then refused the changed model ("geometry is inconsistent with its
-# endpoints"); Gmsh 4.15.2 absorbs the gap in OpenCASCADE's vertex
-# tolerance. Refused before any change. (Lines and splines meet the vertex.)
-function _model_occ_revol_check_near_axis(kernel,id,dim,p,n,a,caller)
-    edges=dim==1 ? UInt64[id] : UInt64[e for w in kernel.shapes[id].children
-                                    for (e,_) in kernel.shapes[w].geometry.uses]
-    for eid in edges
-        kernel.shapes[eid].geometry.kind in (:circle,:ellipse) || continue
-        for vid in kernel.shapes[eid].children
-            point=kernel.shapes[vid].geometry.point
-            rho,_,_=_model_occ_revol_rh(point,p,n)
-            rho<=_OCC_CONFUSION || continue
-            # the curve records' endpoint tolerance
-            2*rho*sin(a/2)>0.5e-9*max(1.0,maximum(abs,point)) && throw(ArgumentError(
-                "$caller: a circle or ellipse ending within Precision::Confusion " *
-                "of the revolution axis ($(rho) from it) cannot be revolved by " *
-                "a partial turn: its rotated copy does not end at that vertex"))
-        end
-    end
-    return nothing
-end
-
 function _model_occ_revol_check_line(kernel,src_id,p,n,caller)
     source=kernel.shapes[src_id]
     g=source.geometry
@@ -2334,7 +2308,6 @@ function _model_occ_revolve(m::GeoModel,dim_tags,x,y,z,ax,ay,az,angle;
             throw(ArgumentError(
                 "$caller: revolution of OCC volumes is not yet supported"))
         end
-        full || dim==0 || _model_occ_revol_check_near_axis(kernel,id,dim,p,n,a,caller)
         push!(classified,(dim,id,kind))
     end
     # A full-turn strip whose last level welds onto the source row needs

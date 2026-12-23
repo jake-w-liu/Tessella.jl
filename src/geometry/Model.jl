@@ -10808,27 +10808,21 @@ end
 # Ensure an embedded curve carries the stored `curve_params` discretization.
 # Upstream's `Mesh 3` runs the 1-D pass over embedded edges first; a direct
 # `mesh_model_volume` call grades lazily with the same model-API defaults the
-# surface path uses, resolving periodic masters through the bounded retry.
+# surface path uses.
 function _volume_embedded_curve_params!(m::GeoModel,curve::Int,
                                         caller::AbstractString)
     params=get(m.curve_params,curve,nothing)
     params===nothing || return params
     options=_model_default_mesh1d_options(m,caller)
-    pending=Set{Int}((curve,))
-    dependency=get(m.periodic,(1,curve),nothing)
-    while dependency!==nothing
-        master=abs(dependency.master_entity)
-        push!(pending,master)
-        dependency=get(m.periodic,(1,master),nothing)
+    # a periodic curve copies its master, which is meshed first
+    order=[curve]
+    while (dependency=get(m.periodic,(1,order[end]),nothing))!==nothing
+        push!(order,abs(dependency.master_entity))
     end
-    for _ in 1:options.max_retries
-        isempty(pending) && break
-        for candidate in sort!(collect(pending))
-            result=_model_mesh_curve!(m,candidate,options,caller)
-            result===:pending && continue
-            result===:keep || (m.curve_params[candidate]=result)
-            delete!(pending,candidate)
-        end
+    for candidate in reverse!(order)
+        result=_model_mesh_curve!(m,candidate,options,caller)
+        result isa Symbol ||
+            (m.curve_params[candidate]=_model_curve_grade_parameters(result))
     end
     params=get(m.curve_params,curve,nothing)
     params===nothing && throw(ArgumentError(

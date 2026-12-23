@@ -272,31 +272,26 @@ end
 end
 
 # OpenCASCADE takes a vertex within Precision::Confusion of the axis for one
-# on it. The copy of a partial turn missed that vertex by up to 2e-7, and the
-# model was then refused. Areas are Gmsh's; it types the near arcs Sphere.
+# on it, although the copy of a partial turn misses that vertex by up to 2e-7.
+# Areas are Gmsh's; it types the near arcs Sphere.
 @testset "a $kind ending $r off the axis" for (kind, r, partial, full) in (
         (:line, 0.0, 0.7404804896930611, 4.442882938158366), (:line, 1e-9, 0.7404804900633015, 4.442882940379808),
         (:line, 1e-7, 0.7404805267170826, 4.442883160302498), (:line, 2e-7, 0.7404805637410987, 4.4428833824465945),
         (:spline, 0.0, 0.9375613272856858, 5.625367963714117), (:spline, 1e-7, 0.9375613287760524, 5.625367972656315),
         (:spline, 2e-7, 0.9375613302664089, 5.625367981598454), (:arc, 0.0, 1.0471975511965976, 6.283185307179588),
-        (:arc, 1e-9, nothing, 6.283185307179588), (:arc, 1e-7, nothing, 6.283185307179588),
+        (:arc, 1e-9, 1.0471975511965976, 6.283185307179588), (:arc, 1e-7, 1.0471975511965976, 6.283185307179588),
         (:arc, 2e-7, 1.0471978801834108, 6.2831872811004645))
     for (angle, area) in ((π / 3, partial), (2π, full))
         fresh()
         e = kind === :line ? line((r, 1), (1, 0)) : kind === :spline ? spline((1, 0), (0.6, 0.7), (r, 1)) :
             arc((1 + r, 0), (r, 0), (r, 1))
-        if area === nothing        # the arc's exact copy cannot end at the vertex
-            before = occ.get_entities()
-            @test_throws "within Precision::Confusion of the revolution axis" turn(1, e, angle)
-            @test occ.get_entities() == before
-            continue
-        end
         out = turn(1, e, angle); closed = angle == 2π
         @test out == [(1, closed ? 1 : 4), (2, 1), (1, 2), (1, 3)]
         @test mass(2, 1) ≈ area rtol = kind === :line ? 1e-12 : 1e-6
         on_axis = r <= 1e-7
         kind === :line && @test types(1)[2] == (on_axis ? "Unknown" : "Circle")
         kind === :line && @test counts()[1] == (closed ? 2 : 4 - on_axis)
+        kind === :arc && !closed && (A.mesh.generate(2); @test counts()[1] == 5 - on_axis)   # with the centre
     end
 end
 
