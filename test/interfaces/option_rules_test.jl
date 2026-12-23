@@ -471,6 +471,61 @@ end
     end
 end
 
+@testset "header of STEP files" begin
+    fields = ["Description","ImplementationLevel","ModelName","TimeStamp","Author","Organization",
+        "PreprocessorVersion","OriginatingSystem","Authorization","SchemaIdentifier"]
+    header(path) = replace(first(split(read(path,String),"ENDSEC;")),r"\s*\n\s*"=>"")
+    mktempdir() do dir
+        file = joinpath(dir,"a.step")
+        # As Gmsh writes these values, except for the order of the first two records.
+        expected = "FILE_DESCRIPTION(('xDescription'),'xImplementationLevel');" *
+            "FILE_NAME('xModelName','xTimeStamp',('it''s \\\\ Author'),('xOrganization'),'xPreprocessorVersion'," *
+            "'xOriginatingSystem','xAuthorization');FILE_SCHEMA(('xSchemaIdentifier'));"
+        value(field) = field=="Author" ? "it's \\ Author" : "x"*field
+        session() do
+            API.model.occ.add_box(0,0,0,1,1,1);API.model.occ.synchronize();API.write(file)
+            @test occursin("('Tessella')",header(file)) && occursin("FILE_DESCRIPTION(('Faceted solids'),'2;1')",header(file))
+            foreach(field->API.option_string("Geometry.OCCSTEP"*field,value(field)),fields)
+            API.write(file)
+            @test endswith(header(file),expected)
+        end
+        text = "SetFactory(\"OpenCASCADE\");Box(1)={0,0,0,1,1,1};\n" *
+            join("Geometry.OCCSTEP$field=\"$(value(field))\";\n" for field in fields) * "Save \"a.step\";\n"
+        rm(file);write(joinpath(dir,"a.geo"),text);Tessella.execute_geo(joinpath(dir,"a.geo"))
+        @test endswith(header(file),expected)
+    end
+end
+
+@testset "labels and groups of unrolled scripts" begin
+    text = """
+        Point(1)={0,0,0,1};Point(2)={1,0,0,1};Point(3)={1,1,0,1};Point(4)={9,9,0,1};
+        Line(1)={1,2};Line(2)={2,3};Line(3)={3,1};Line(4)={3,4};Curve Loop(1)={1,2,3};Plane Surface(1)={1};
+        Physical Surface("a b",5)={1};Physical Curve(6)={2};Transfinite Curve{4}=5;
+        """
+    whole = ["cl__1 = 1;","Point(1) = {0, 0, 0, cl__1};","Point(2) = {1, 0, 0, cl__1};","Point(3) = {1, 1, 0, cl__1};",
+        "Point(4) = {9, 9, 0, cl__1};","Line(1) = {1, 2};","Line(2) = {2, 3};","Line(3) = {3, 1};","Line(4) = {3, 4};",
+        "Transfinite Curve {4} = 5 Using Progression 1;","Curve Loop(1) = {1, 2, 3};","Plane Surface(1) = {1};",
+        "Physical Curve(6) = {2};","Physical Surface(\"a b\") = {1};"]
+    lines(path) = filter(!isempty,readlines(path))
+    script(text) do path
+        output = joinpath(dirname(path),"b.geo_unrolled")
+        for labels in (1,0), only in (0,1)
+            expected = only==0 ? copy(whole) : whole[[1:4;6:8;11:14]]
+            labels==0 && (expected[end]="Physical Surface(5) = {1};")
+            session() do
+                API.open(path);API.option("Print.GeoLabels",labels);API.option("Print.GeoOnlyPhysicals",only);API.write(output)
+            end
+            @test lines(output) == expected
+            Tessella.CLI.main(["-0",path,"-setnumber","Print.GeoLabels",string(labels),"-setnumber","Print.GeoOnlyPhysicals",string(only),"-o",output])
+            @test lines(output) == expected
+            saved = joinpath(dirname(path),"c.geo")
+            write(saved,text*"Print.GeoLabels=$labels;Print.GeoOnlyPhysicals=$only;\nSave \"b.geo_unrolled\";\n");rm(output)
+            Tessella.execute_geo(saved)
+            @test lines(output) == expected
+        end
+    end
+end
+
 # Without this check an option that nothing reads could be forgotten: it must
 # have an entry in one of the lists of GmshOptionEffects.jl.
 @testset "src reads every mesh and geometry option that is not listed" begin

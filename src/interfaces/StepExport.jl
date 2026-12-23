@@ -132,7 +132,10 @@ function _shell(m,volume)
     return faces,vertices,localpoints
 end
 
-function _write(io,m)
+# Text in a STEP file, as OpenCASCADE writes it.
+_text(value)="'"*replace(value,"'"=>"''","\\"=>"\\\\","\n"=>"\\N\\","\t"=>"\\T\\")*"'"
+
+function _write(io,m,header)
     m.occ_kernel.changed && throw(ArgumentError(
         "$_caller: call model.occ.synchronize() before exporting changed OCC geometry"))
     isempty(m.volumes) && throw(ArgumentError("$_caller: no solid geometry to export"))
@@ -141,10 +144,15 @@ function _write(io,m)
     # AP214 faceted solids use FACE_SURFACE on PLANE, one outer bound,
     # and POLY_LOOP boundaries. Declare the model unit explicitly.
     println(io,"ISO-10303-21;\nHEADER;")
-    println(io,"FILE_DESCRIPTION(('Faceted solids'),'2;1');")
-    stamp=Libc.strftime("%Y-%m-%dT%H:%M:%S",time())
-    println(io,"FILE_NAME('','$stamp',('Tessella'),('Tessella'),'Tessella.jl','Tessella.jl','');")
-    println(io,"FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;")
+    text(member,default)=(value=header(member);_text(isempty(value) ? default : value))
+    println(io,"FILE_DESCRIPTION((",text("OCCSTEPDescription","Faceted solids"),"),",
+        text("OCCSTEPImplementationLevel","2;1"),");")
+    println(io,"FILE_NAME(",text("OCCSTEPModelName",""),",",
+        text("OCCSTEPTimeStamp",Libc.strftime("%Y-%m-%dT%H:%M:%S",time())),",(",
+        text("OCCSTEPAuthor","Tessella"),"),(",text("OCCSTEPOrganization","Tessella"),"),",
+        text("OCCSTEPPreprocessorVersion","Tessella.jl"),",",
+        text("OCCSTEPOriginatingSystem","Tessella.jl"),",",text("OCCSTEPAuthorization",""),");")
+    println(io,"FILE_SCHEMA((",text("OCCSTEPSchemaIdentifier","AUTOMOTIVE_DESIGN"),"));\nENDSEC;\nDATA;")
     counter=Ref(0)
     function emit(body)
         id=(counter[]+=1)
@@ -198,17 +206,19 @@ function _write(io,m)
 end
 
 """
-    write_step(path, model) -> nothing
+    write_step(path, model; header=name->"") -> nothing
 
-Save each synchronized volume and its boundary in millimetres. Each
+Save each synchronized volume and its boundary in millimetres.
+`header(name)` gives the value of the option `Geometry.<name>` of Gmsh, such as
+`OCCSTEPAuthor`; an empty one stands for the default. Each
 volume must have one connected shell with planar faces and straight
 edges. A shell can have polygonal through-holes. Free entities, groups
 and mesh data are omitted. Validate all solids before replacing the file.
 """
-function write_step(path,m::Model.GeoModel)
+function write_step(path,m::Model.GeoModel;header=Returns(""))
     target,parent=_foreign_target(path,_caller)
     FilePublish.writer_mktemp(parent) do temporary,io
-        _write(io,m)
+        _write(io,m,header)
         close(io)
         Base.Filesystem.rename(temporary,target)
     end

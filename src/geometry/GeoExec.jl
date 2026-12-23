@@ -14523,8 +14523,11 @@ function _geo_exec_save!(m::GeoModel,path::AbstractString,
     state=api._ModelExportState(m,actual,class,options,
         isempty(m.name) ? splitext(basename(context.file_name))[1] : m.name,
         ()->(;fields=context.fields===nothing ? Dict{Int,GeoFieldSpec}() : context.fields,
-            background=something(context.background_field,0)),
-        ()->_geo_changed_option_lines(context))
+            background=something(context.background_field,0),
+            labels=!iszero(_geo_option_number(context,"Print",0,"GeoLabels")),
+            only_physicals=!iszero(_geo_option_number(context,"Print",0,"GeoOnlyPhysicals"))),
+        ()->_geo_changed_option_lines(context),
+        (family,member)->_geo_option_string(context,family,0,member,caller))
     api._model_export_file(file,state,caller;extension)
     return nothing
 end

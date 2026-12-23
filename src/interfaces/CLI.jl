@@ -562,6 +562,16 @@ function _inject_geo(path::String,preludes)
     return temporary,statements
 end
 
+# Take the options of unrolled scripts from a run of the input script.
+_print_recorder(options)=(family,member,value)->begin
+    family=="Print" && haskey(options,member) && (options[member]=Float64(value))
+    return nothing
+end
+_write_cli_unrolled(destination,result,options)=
+    write_geo_unrolled(destination,result.model;fields=result.params.fields,
+        background=result.params.background_field,labels=!iszero(options["GeoLabels"]),
+        only_physicals=!iszero(options["GeoOnlyPhysicals"]))
+
 function _execute_cli_geo(path,injected,dim,numeric_options,recorder=nothing;kwargs...)
     temporary=isempty(injected) ? nothing : _inject_geo(path,injected)
     # The injected copy still runs as the user's file: `CurrentFileName`,
@@ -1431,11 +1441,12 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             destination=outfile===nothing ?
                 splitext(first(inputs))[1]*".geo_unrolled" : outfile
             _prepare_cli_outputs(protected_inputs,log_path,nothing,destination)
-            result=_execute_cli_geo(first(inputs),injected,0,numeric_options)
+            print_options=Dict("GeoLabels"=>1.0,"GeoOnlyPhysicals"=>0.0)
+            result=_execute_cli_geo(first(inputs),injected,0,numeric_options,
+                _print_recorder(print_options))
             result.exit_code===0 && return first(inputs)
             _check_output_format(effective_format,true)
-            write_geo_unrolled(destination,result.model;fields=result.params.fields,
-                background=result.params.background_field)
+            _write_cli_unrolled(destination,result,print_options)
             failure=_cli_geo_batch_error(result)
             failure===nothing || throw(failure)
             return destination
@@ -1458,7 +1469,10 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
         # `Mesh.SaveParametric`/`Mesh.SaveTopology` values assigned inside the
         # script or by flags reach the writer through this recorder.
         save_options=Dict{String,Float64}()
+        print_options=Dict("GeoLabels"=>1.0,"GeoOnlyPhysicals"=>0.0)
+        print_recorder=_print_recorder(print_options)
         save_recorder=(family,member,value)->begin
+            print_recorder(family,member,value)
             family=="Mesh" &&
                 member in ("SaveParametric","SaveTopology","ScalingFactor",
                            "PartitionTopologyFile","PartitionSplitMeshFiles",
@@ -1513,8 +1527,7 @@ function _run(tokens::Vector{String};_reuse_session::Bool=false)
             # executed model script — the same artifact `-0` emits, reached
             # through the output name upstream (`FORMAT_GEO`).
             if geo_unrolled_output
-                write_geo_unrolled(destination,result.model;fields=result.params.fields,
-                    background=result.params.background_field)
+                _write_cli_unrolled(destination,result,print_options)
                 failure===nothing || throw(failure)
                 return destination
             end
@@ -2272,7 +2285,8 @@ function _session_main(files,preludes,numeric_options;
             if effective_format in StepExport.EXTENSIONS
                 isempty(input_errors) || throw(ArgumentError(join(input_errors,"\n")))
                 lock(API.STATE_LOCK) do
-                    StepExport.write_step(destination,API._model_locked())
+                    StepExport.write_step(destination,API._model_locked();
+                        header=member->API._session_text_option("Geometry",member))
                 end
             elseif effective_format==".geo_unrolled"
                 # `FORMAT_GEO` output writes the model script on a `.geo`
@@ -2281,7 +2295,7 @@ function _session_main(files,preludes,numeric_options;
                 if extension==".geo"
                     lock(API.STATE_LOCK) do
                         write_geo_unrolled(destination,API._model_locked();
-                            API._session_unrolled_fields()...)
+                            API._session_unrolled_options()...)
                     end
                 else
                     mesh=lock(API.STATE_LOCK) do

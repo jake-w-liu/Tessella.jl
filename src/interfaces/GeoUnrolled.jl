@@ -83,6 +83,34 @@ function _unrolled_curve_writable(m,tag,kind)
     return false
 end
 
+# The members of the physical groups and all that their statements use, by
+# dimension: what `Print.GeoOnlyPhysicals` leaves in the script.
+function _unrolled_physical_members(m)
+    kept=ntuple(_->Set{Int}(),4)
+    for ((dim,_),members) in m.physical, tag in members
+        push!(kept[dim+1],abs(tag))
+    end
+    embedded(dim,tag)=for (d,t) in get(m.embeds,(dim,tag),NTuple{2,Int}[])
+        push!(kept[d+1],t)
+    end
+    for tag in kept[4]
+        for loop in get(m.volumes,tag,Int[]), surface in get(m.surface_loops,abs(loop),Int[])
+            push!(kept[3],abs(surface))
+        end
+        embedded(3,tag)
+    end
+    for tag in kept[3]
+        for loop in get(m.surfaces,tag,Int[]), curve in get(m.loops,abs(loop),Int[])
+            push!(kept[2],abs(curve))
+        end
+        embedded(2,tag)
+    end
+    for tag in kept[2]
+        union!(kept[1],get(m.curves,tag,()),get(m.curve_control_points,tag,()))
+    end
+    return kept
+end
+
 # `Physical Dim = {…}` with an auto-assigned tag does not serialize
 # upstream — only named groups and explicitly numbered ones survive.
 function _unrolled_physical_statement(dim,tag,name)
@@ -106,16 +134,22 @@ function _unrolled_fields(io::IO,fields,background::Integer)
 end
 
 """
-    write_geo_unrolled(io::IO, m::GeoModel; fields=Dict(), background=0)
-    write_geo_unrolled(path::AbstractString, m::GeoModel; fields=Dict(), background=0)
+    write_geo_unrolled(io::IO, m::GeoModel; fields=Dict(), background=0,
+                       labels=true, only_physicals=false)
+    write_geo_unrolled(path::AbstractString, m::GeoModel; kwargs...)
 
 Serialize `m` as a `.geo_unrolled` script matching the Gmsh 4.15.2 `-0`
 output documented in the module header. `fields` maps field tags to records
 with a `kind` and an `options` dictionary of evaluated `.geo` values, such as
 `GeoExecution.params.fields`; `background` is the background field's tag, or
-0 for none.
+0 for none. `labels` and `only_physicals` are Gmsh's options `Print.GeoLabels`
+(physical groups with their names) and `Print.GeoOnlyPhysicals` (only the
+members of physical groups and what they are made of).
 """
-function write_geo_unrolled(io::IO,m::GeoModel;fields=Dict{Int,Any}(),background::Integer=0)
+function write_geo_unrolled(io::IO,m::GeoModel;fields=Dict{Int,Any}(),background::Integer=0,
+                            labels::Bool=true,only_physicals::Bool=false)
+    kept=only_physicals ? _unrolled_physical_members(m) : nothing
+    omitted(dim,tag)=kept!==nothing && !(tag in kept[dim+1])
     clmap=Dict{Float64,Int}();clnames=String[]
     point_lines=String[]
     for tag in sort!(collect(keys(m.points)))
@@ -125,7 +159,7 @@ function write_geo_unrolled(io::IO,m::GeoModel;fields=Dict{Int,Any}(),background
         # `MAX_LC` for it and writes 1e+22.
         size==0 && (size=_UNROLLED_UNSET_SIZE)
         n=_clvar!(clmap,clnames,size)
-        push!(point_lines,"Point($tag) = {$(_gnum(x)), $(_gnum(y)), " *
+        omitted(0,tag) || push!(point_lines,"Point($tag) = {$(_gnum(x)), $(_gnum(y)), " *
             "$(_gnum(z)), cl__$n};")
     end
     for (i,value) in enumerate(clnames)
@@ -139,6 +173,7 @@ function write_geo_unrolled(io::IO,m::GeoModel;fields=Dict{Int,Any}(),background
     # reports them. Gmsh writes such models to `.xao` instead.
     dropped=(Set{Int}(),Set{Int}(),Set{Int}())
     for tag in sort!(collect(keys(m.curves)))
+        omitted(1,tag) && continue
         # A `Line` of more than two points reads as :polyline and is written
         # with all of them, as `gmshEdge::writeGEO` does.
         kind=_curve_type(m,tag)
@@ -169,6 +204,7 @@ function write_geo_unrolled(io::IO,m::GeoModel;fields=Dict{Int,Any}(),background
     loop_written(loop)=haskey(m.loops,loop) &&
         !any(curve->abs(curve) in dropped[1],m.loops[loop])
     for tag in sort!(collect(keys(m.surfaces)))
+        omitted(2,tag) && continue
         stype=get(m.surface_types,tag,:plane)
         stype in (:nurbs,:bspline_surface,:nurbs_surface) && continue
         loops=m.surfaces[tag]
@@ -206,13 +242,14 @@ function write_geo_unrolled(io::IO,m::GeoModel;fields=Dict{Int,Any}(),background
     end
     for tag in sort!(collect(keys(m.loops)))
         tag in emitted_loops && continue
-        loop_written(tag) || continue
+        loop_written(tag) && !any(curve->omitted(1,abs(curve)),m.loops[tag]) || continue
         println(io,"Curve Loop($tag) = {$(join(m.loops[tag],", "))};")
     end
     emitted_surface_loops=Set{Int}()
     shell_written(loop)=haskey(m.surface_loops,loop) &&
         !any(surface->abs(surface) in dropped[2],m.surface_loops[loop])
     for tag in sort!(collect(keys(m.volumes)))
+        omitted(3,tag) && continue
         all(lp->shell_written(abs(lp)),m.volumes[tag]) ||
             (push!(dropped[3],tag);continue)
         for lp in m.volumes[tag]
@@ -234,7 +271,8 @@ function write_geo_unrolled(io::IO,m::GeoModel;fields=Dict{Int,Any}(),background
     end
     for tag in sort!(collect(keys(m.surface_loops)))
         tag in emitted_surface_loops && continue
-        shell_written(tag) || continue
+        shell_written(tag) &&
+            !any(surface->omitted(2,abs(surface)),m.surface_loops[tag]) || continue
         println(io,"Surface Loop($tag) = {$(join(m.surface_loops[tag],", "))};")
     end
     for key in sort!(collect(keys(m.physical)))
@@ -242,7 +280,7 @@ function write_geo_unrolled(io::IO,m::GeoModel;fields=Dict{Int,Any}(),background
         entities=dim==0 ? m.physical[key] :
             [entity for entity in m.physical[key] if !(abs(entity) in dropped[dim])]
         isempty(entities) && continue
-        name=get(m.physical_names,key,nothing)
+        name=labels ? get(m.physical_names,key,nothing) : nothing
         println(io,_unrolled_physical_statement(dim,tag,name) *
             "{$(join(entities,", "))};")
     end

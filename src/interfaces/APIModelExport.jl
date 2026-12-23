@@ -29,8 +29,9 @@ struct _ModelExportState
     class::Union{Nothing,_MeshClassification}
     options::Dict{String,Float64}
     name::String
-    fields::Any                 # () -> (;fields,background) for `.geo_unrolled`
+    fields::Any                 # () -> the keywords of `write_geo_unrolled`
     option_lines::Any           # () -> changed-option statements for `.opt`
+    text::Any                   # (family,member) -> the value of a string option
 end
 
 _model_export_option(state::_ModelExportState,key)=
@@ -319,7 +320,8 @@ function _model_export_write(filename)
     return _session_call() do
         model=_model_locked()
         _model_export_file(filename,_ModelExportState(model,LAST_MESH[],LAST_MESH_CLASS[],
-            OPTIONS,MODEL_NAME[],_session_unrolled_fields,_session_option_lines),caller)
+            OPTIONS,MODEL_NAME[],_session_unrolled_options,_session_option_lines,
+            _session_text_option),caller)
     end
 end
 
@@ -330,8 +332,11 @@ function _model_export_reject_msh(extension,caller)
     return nothing
 end
 
-# The session's size fields as the unrolled script declares them.
-_session_unrolled_fields()=(;fields=FIELD_SPECS[],background=BACKGROUND_FIELD[])
+# The session's size fields and options for an unrolled script.
+_session_unrolled_options()=(;fields=FIELD_SPECS[],background=BACKGROUND_FIELD[],
+    labels=!iszero(OPTIONS["Print.GeoLabels"]),
+    only_physicals=!iszero(OPTIONS["Print.GeoOnlyPhysicals"]))
+_session_text_option(family,member)=option_string(family*"."*member)
 
 _session_option_lines()=GeoExec._changed_option_lines(length(SESSION_VIEWS)) do kind,family,index,member
     name=family=="View" ? "View[$index].$member" : "$family.$member"
@@ -417,7 +422,8 @@ end
 function _model_export_file(filename,state::_ModelExportState,caller;
                             extension=lowercase(splitext(filename)[2]))
     model=state.model
-    extension in StepExport.EXTENSIONS && return StepExport.write_step(filename,model)
+    extension in StepExport.EXTENSIONS && return StepExport.write_step(filename,model;
+        header=member->state.text("Geometry",member))
     save_all=_model_export_flag(state,"Mesh.SaveAll")
     binary=_model_export_flag(state,"Mesh.Binary")
     if haskey(_MSH_EXTENSION_VERSIONS,extension)
@@ -450,8 +456,7 @@ function _model_export_file(filename,state::_ModelExportState,caller;
     elseif extension==".pos"
         _model_export_pos(filename,state,caller)
     elseif extension==".geo_unrolled"
-        fields=state.fields()
-        write_geo_unrolled(filename,model;fields=fields.fields,background=fields.background)
+        write_geo_unrolled(filename,model;state.fields()...)
     elseif extension==".opt"
         lines=state.option_lines()
         _gw_open(io->foreach(line->println(io,line),lines),filename,caller)
