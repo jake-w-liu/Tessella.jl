@@ -1277,46 +1277,25 @@ _occ_geometry(m::GeoModel,tag::Int) =
 _occ_geometry(g::NamedTuple) = hasproperty(g,:occ) ? g : nothing
 _occ_geometry(::Nothing) = nothing
 
-# Whether the curve's endpoints still satisfy its OCC record. Materialized
-# geometry is authoritative: a vertex moved independently of its edge leaves a
-# stale record that must fail queries rather than answer with old geometry.
-function _occ_endpoints_satisfied(m::GeoModel, tag::Int, g)
-    a,b=m.curves[tag]
-    pa,pb=m.points[a],m.points[b]
-    scale=max(maximum(abs,pa),maximum(abs,pb),get(g,:r,0.0))
-    tol=1e-9*scale
-    if g.occ===:circle
-        a==b && begin
-            rel=_arc_sub(pa,g.center)
-            return abs(sqrt(_arc_dot(rel,rel))-g.r)<=tol &&
-                   abs(_arc_dot(rel,g.n))<=tol
-        end
-        return _points_close(_occ_circle_point(g,g.t0),pa,tol) &&
-               _points_close(_occ_circle_point(g,g.t1),pb,tol)
-    elseif g.occ===:ellipse
-        a==b && begin
-            rel=_arc_sub(pa,g.center)
-            ux=_arc_dot(rel,g.X)/g.rx; uy=_arc_dot(rel,g.Y)/g.ry
-            return abs(ux*ux+uy*uy-1.0)*min(g.rx,g.ry)<=tol &&
-                   abs(_arc_dot(rel,g.n))<=tol
-        end
-        return _points_close(_occ_ellipse_point(g,g.t0),pa,tol) &&
-               _points_close(_occ_ellipse_point(g,g.t1),pb,tol)
-    elseif g.occ===:line
-        return _points_close(
-                   _add3(g.origin,_occ_mul(g.dir,g.t0)),pa,tol) &&
-               _points_close(
-                   _add3(g.origin,_occ_mul(g.dir,g.t1)),pb,tol)
+# An endpoint moved apart from its curve leaves an OCC record of the old
+# geometry. The curve is marked then, so that queries fail instead of answering
+# from it. A distance could not tell: vertices of a Boolean result are off
+# their curves by the tolerance of the section.
+function _occ_detach_curves!(m::GeoModel,points;along=())
+    for (tag,g) in m.curve_geometry
+        hasproperty(g,:occ) && !hasproperty(g,:detached) && !(tag in along) || continue
+        any(in(points),m.curves[tag]) &&
+            (m.curve_geometry[tag]=merge(g,(detached=true,)))
     end
-    return true
+    return nothing
 end
 
 # The OCC record of a curve for query paths — `nothing` for built-in entities,
-# an explicit failure when the record no longer matches its endpoints.
+# an explicit failure when an endpoint has left the curve.
 function _occ_geometry_checked(m::GeoModel, tag::Int, caller::AbstractString)
     g=_occ_geometry(m,tag)
     g===nothing && return nothing
-    _occ_endpoints_satisfied(m,tag,g) || throw(ErrorException(
+    hasproperty(g,:detached) && throw(ErrorException(
         "$caller: Curve[$tag] geometry is inconsistent with its endpoints; " *
         "rebuild the model"))
     return g

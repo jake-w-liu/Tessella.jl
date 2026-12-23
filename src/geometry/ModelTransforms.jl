@@ -360,6 +360,8 @@ function transform_entities!(m::GeoModel, t::_AffineTransform,
                 (tag,_finite_result(p,caller),nw)
             end
             for tag in move]
+    _occ_detach_curves!(m,Set(tag for (tag,p,_) in coords if p!=m.points[tag]);
+        along=Set(curve for (curve,_) in geometry_plans[1]))
     for (tag,p,nw) in coords
         m.points[tag]=p
         nw===nothing && continue   # OCC-geometry vertices keep w untouched
@@ -438,8 +440,9 @@ function _plan_occ_geometry_transforms(m::GeoModel, normalized, t,
             g=_occ_geometry(m,curve)
             g===nothing && continue
             what="Curve[$curve]"
-            push!(curve_plans,(curve,
-                _transform_occ_curve_record(m,curve,g,t,caller,what;tensor_cache)))
+            moved=_transform_occ_curve_record(m,curve,g,t,caller,what;tensor_cache)
+            hasproperty(g,:detached) && (moved=merge(moved,(detached=true,)))
+            push!(curve_plans,(curve,moved))
         end
         for surface in surfaces
             surface in seen_surfaces && continue
@@ -1117,6 +1120,7 @@ function merge_vertices!(m::GeoModel, tags;
         haskey(m.points,t) || throw(ArgumentError("$caller: unknown Point[$t]"))
     end
     target=m.points[tags[1]]
+    _occ_detach_curves!(m,Set(t for t in tags if m.points[t]!=target))
     for t in tags[2:end]
         m.points[t]=target
     end

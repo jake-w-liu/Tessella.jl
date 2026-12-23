@@ -182,6 +182,8 @@ function _model_commit_point_position!(m,plan)
         coordinates[axis,row]=plan.coordinate[axis]
     end
     if !plan.discrete
+        m.points[plan.point_tag]==plan.coordinate ||
+            _occ_detach_curves!(m,(plan.point_tag,))
         m.points[plan.point_tag]=plan.coordinate
         _native_geo_kernel_update_point!(m,plan.point_tag)
     end
