@@ -20,6 +20,7 @@ function _gmsh_native_bds_input(source::_ModelSurfaceSource,tag::Int)
     order=Int[source.positions[label] for label in source.occurrence[rows]]
     product=Mesh2D._gmsh_poly_initial(source.x,source.y,source.segments,order;
         vertex_labels=1:length(source.tags),surface_tag=tag)
+    _gmsh_native_recover_segments!(product,source,tag)
     T=Mesh2D._gmsh_poly_triangulation(product,source.boundaries,source.internals)
     inside=classify_interior(T)
     p=product.mesh;n=length(source.tags)

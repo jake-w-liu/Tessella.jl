@@ -353,6 +353,13 @@ function _gmsh_poly_initial(xs,ys,segments,insertion_order;vertex_labels=1:lengt
     end
     other=_gmsh_poly_color!(p,p.vertex_edge[1],-2)
     _gmsh_poly_color!(p,other,surface_tag)
+    _gmsh_poly_delaunayize!(p,surface_tag)
+    return (mesh=p,source_rows=rows)
+end
+
+# The last loop of `GFaceInitialMesh`: swap the edges of the domain that are not
+# Delaunay. It does not spare the source segments; `kept` names those to keep.
+function _gmsh_poly_delaunayize!(p,surface_tag;kept=nothing)
     for _ in 1:100
         count=0
         for h in eachindex(p.origin)
@@ -360,6 +367,7 @@ function _gmsh_poly_initial(xs,ys,segments,insertion_order;vertex_labels=1:lengt
             o!=0 && p.face_data[p.face[h]]==surface_tag && p.face_data[p.face[o]]==surface_tag || continue
             _gmsh_poly_delaunay(p,h) || continue
             a=p.origin[h];b=p.origin[p.next[h]]
+            kept!==nothing && minmax(a,b) in kept && continue
             c=p.origin[p.next[p.next[h]]];d=p.origin[p.next[p.next[o]]]
             if _gmsh_poly_intersect(p,a,b,c,d)
                 _gmsh_poly_swap!(p,h);count+=1
@@ -367,5 +375,51 @@ function _gmsh_poly_initial(xs,ys,segments,insertion_order;vertex_labels=1:lengt
         end
         count==0 && break
     end
-    return (mesh=p,source_rows=rows)
+    return nothing
+end
+
+"""
+    _gmsh_poly_recover_segments!(product, segments, boundaries, surface_tag)
+
+Bring back the source segments that `_gmsh_poly_initial` left out, as
+`meshGenerator` does on its BDS mesh: an embedded segment can be swapped away
+for not being Delaunay, and a segment can lose its edge to a later one that
+crosses it. The first `boundaries` segments bound the Surface. Returns the
+segments that cross: as in Gmsh the first of each boundary Curve and what
+it crosses, then those of the embedded Curves.
+"""
+function _gmsh_poly_recover_segments!(product,segments,boundaries::Int,surface_tag)
+    p=product.mesh;rows=product.source_rows
+    ends(k)=(rows[segments[k][1]],rows[segments[k][2]])
+    present(k)=_gmsh_poly_get_edge(p,ends(k)...)!=0
+    lost=filter(!present,eachindex(segments))
+    crossed=Int[]
+    isempty(lost) && return crossed
+    blocked=Set{Int}()
+    for k in lost
+        k<=boundaries || isempty(crossed) || break
+        curve=abs(segments[k][3])
+        curve in blocked && continue
+        a,b=ends(k)
+        hits=filter(eachindex(segments)) do j
+            c,d=ends(j)
+            j!=k && _gmsh_poly_intersect(p,a,b,c,d) && present(j)
+        end
+        if isempty(hits)
+            _gmsh_poly_recover!(p,a,b)>=0 && present(k) || throw(ArgumentError(
+                "native initial mesh: a classified constraint was not recovered"))
+        else
+            push!(crossed,k);append!(crossed,hits);push!(blocked,curve)
+        end
+    end
+    isempty(crossed) || return unique!(crossed)
+    # The swaps moved the marks of the segments: set them and the domain again.
+    fill!(p.edge_data,-1);fill!(p.face_data,-1)
+    for k in eachindex(segments)
+        h=_gmsh_poly_get_edge(p,ends(k)...)
+        p.edge_data[h]=p.edge_data[p.opposite[h]]=segments[k][3]
+    end
+    _gmsh_poly_color!(p,_gmsh_poly_color!(p,p.vertex_edge[1],-2),surface_tag)
+    _gmsh_poly_delaunayize!(p,surface_tag;kept=Set(minmax(ends(k)...) for k in eachindex(segments)))
+    return crossed
 end

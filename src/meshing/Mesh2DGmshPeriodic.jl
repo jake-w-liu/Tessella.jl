@@ -75,9 +75,9 @@ end
 The BDS mesh of `meshGeneratorPeriodic` after edge recovery and exterior
 removal. Points `1:length(u)` are the boundary BDS points (`ids` their BDS
 numbers, `deg`/`tag` their model entity), `box` the four box corners; the
-DocRecord points `(doc_h, doc_v)` carry the BDS point `doc_data` each. Returns
-the mesh, or `nothing` when an edge cannot be recovered (Gmsh then splits the
-1-D mesh and retries).
+DocRecord points `(doc_h, doc_v)` carry the BDS point `doc_data` each. When an
+edge cannot be recovered, the boundary edges that the triangulation lacked are
+returned instead of the mesh: Gmsh halves those and tries again.
 """
 function _gmsh_periodic_initial_bds(u::Vector{Float64},v::Vector{Float64},
         ids::Vector{Int},deg::Vector{Int8},tag::Vector{Int},
@@ -94,18 +94,25 @@ function _gmsh_periodic_initial_bds(u::Vector{Float64},v::Vector{Float64},
         _gmsh_bds_add_point!(m,-ip,box[ip][1],box[ip][2],0.0,0.0,0.0;deg=Int8(2),tag=0)
     end
     triangles=_gmsh_doc_triangulate(doc_h,doc_v,doc_data)
-    triangles===nothing && return nothing
+    lost=NTuple{2,Int32}[]
+    triangles===nothing && return lost
     for (a,b,c) in triangles
         _gmsh_bds_add_triangle!(m,Int32(a),Int32(b),Int32(c))
     end
+    recovered=true
     for loop in loops
         k=length(loop)
         for j in 1:k
-            e=_gmsh_bds_recover_edge!(m,loop[j],loop[mod1(j+1,k)])
-            e==0 && return nothing
-            m.edge_deg[e]=1
+            a=loop[j];b=loop[mod1(j+1,k)]
+            e=_gmsh_bds_find_edge(m,a,b)
+            if e==0
+                push!(lost,(a,b))
+                e=_gmsh_bds_recover_edge!(m,a,b)
+            end
+            e==0 ? (recovered=false) : (m.edge_deg[e]=1)
         end
     end
+    recovered || return lost
     classes=zeros(Int8,length(m.face_edges))
     for t in m.triangles
         m.face_deleted[t] && continue

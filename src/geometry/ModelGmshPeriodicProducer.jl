@@ -373,7 +373,7 @@ end
 
 # A line of the 1-D mesh around a face: its two nodes, their parameters on the
 # face as the line's Curve gives them, and whether that Curve is a seam.
-const _GmshPeriodicLine=@NamedTuple{nodes::NTuple{2,Int},uv::NTuple{2,NTuple{2,Float64}},seam::Bool}
+const _GmshPeriodicLine=@NamedTuple{curve::Int,nodes::NTuple{2,Int},uv::NTuple{2,NTuple{2,Float64}},seam::Bool}
 
 # The boundary of face `tag` in the parameter plane and the triangulation that
 # `meshGeneratorPeriodic` starts from. Point `p` of the plane is a copy of node
@@ -439,7 +439,7 @@ function _gmsh_periodic_walk(m::GeoModel,tag::Int,geometry,nodes,authority,LC2D,
     lines=_GmshPeriodicLine[]
     for c in unique(reduce(vcat,loop_curves))
         (;rows,p,seam)=curves[c]
-        degenerate(c) || append!(lines,((nodes=(rows[k],rows[k+1]),uv=(p[k],p[k+1]),seam)
+        degenerate(c) || append!(lines,((curve=c,nodes=(rows[k],rows[k+1]),uv=(p[k],p[k+1]),seam)
             for k in 1:length(rows)-1))
     end
     return u,v,ids,node_of,loops,lines,total
@@ -466,10 +466,14 @@ function _gmsh_periodic_natural_walk(m::GeoModel,tag::Int,geometry,nodes,options
     for line in around
         copies[edge(line)]=get(copies,edge(line),0)+1
     end
-    lines=_GmshPeriodicLine[(nodes=(node_of[p],node_of[q]),uv=((u[p],v[p]),(u[q],v[q])),
+    lines=_GmshPeriodicLine[(curve=0,nodes=(node_of[p],node_of[q]),uv=((u[p],v[p]),(u[q],v[q])),
         seam=copies[edge((p,q))]>1) for (p,q) in unique(edge,around) if node_of[p]!=node_of[q]]
     return u,v,collect(0:n-1),node_of,[Int32.(1:n)],lines,n
 end
+
+# The lines on Curves as `_CrossedCurves` names them.
+_gmsh_periodic_segments(nodes,lines)=Tuple{Int32,NTuple{2,UInt64}}[
+    (Int32(line.curve),map(k->nodes.tags[k],line.nodes)) for line in lines if line.curve>0]
 
 function _gmsh_periodic_sheet(m::GeoModel,tag::Int,geometry,options,authority,limit,caller)
     lc=Float64(options.ctx_lc)
@@ -514,8 +518,11 @@ function _gmsh_periodic_sheet(m::GeoModel,tag::Int,geometry,options,authority,li
     class=Int8[min(nodes.owners[k][1],1) for k in node_of]
     bds=Mesh2D._gmsh_periodic_initial_bds(u,v,ids,class,Int[Int(nodes.owners[k][2]) for k in node_of],
         loops,counterpart,doc_h,doc_v,doc_data,box)
-    bds===nothing && throw(ArgumentError("$caller: the boundary mesh of Surface[$tag] " *
-        "crosses itself in the parameter plane; use a smaller mesh size"))
+    if bds isa Vector
+        wanted=Set(minmax(node_of[a],node_of[b]) for (a,b) in bds)
+        throw(_CrossedCurves(tag,_gmsh_periodic_segments(nodes,filter(line->
+            minmax(line.nodes...) in wanted,lines)),false))
+    end
     return _GmshPeriodicSheet(nodes,u,v,ids,node_of,loops,lines,bds,lo,hi,
         natural ? limit+UInt64(length(nodes.tags)) : limit)
 end
@@ -572,12 +579,20 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
             bds.X[q],bds.Y[q],bds.Z[q]=chart.lift(u[q],v[q])
         end
         node=[bds_node;zeros(Int,4)]
-        cells=_gmsh_meshadapt_cells!(m,tag,bds,node,q->nodes.owners[node[q]],
+        cells,folded=_gmsh_meshadapt_cells!(m,tag,bds,node,q->nodes.owners[node[q]],
             q->nodes.world[node[q]],Int[],options,caller;lift=chart.lift,form=ground,
             background=_GmshMeshAdaptChartBackground(background),
             projection=_gmsh_meshadapt_projection(chart,m,tag,lc,caller),
             plane=false,normal=_gmsh_meshadapt_normal(chart),size_field,domain,
             far=(hi[1]+1.21982512,hi[2]+1.8635436432))
+        # meshGeneratorPeriodic halves the whole boundary of a face that fails
+        # here. That makes the face finer if the sizes extend from its boundary;
+        # otherwise only the boundary would get finer, without end. A direct call
+        # has no one to halve it and keeps the mesh.
+        extend=_resolved_extend_from_boundary(m,2,tag)
+        segments=_gmsh_periodic_segments(nodes,sheet.lines)
+        folded && (extend>0 || extend==-2) && input!==nothing && options.max_retries>0 &&
+            !isempty(segments) && throw(_CrossedCurves(tag,segments,true))
         rows=[(tag=nodes.tags[r],owner=nodes.owners[r],parameter=nodes.parameters[r],
             retained=nodes.owners[r][1]<2,uv=_gmsh_periodic_default_parameters(m,tag,geometry,nodes,r,lc,caller),
             world=nodes.world[r]) for r in eachindex(nodes.tags)]

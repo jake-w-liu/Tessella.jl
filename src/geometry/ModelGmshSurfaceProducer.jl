@@ -284,6 +284,39 @@ _ModelSurfaceSource(endpoint_tags=nothing)=_ModelSurfaceSource(Float64[],Float64
     Dict{UInt64,Int}(),UInt64[],NTuple{3,Int}[],Tuple{Int,Int}[],
     Tuple{Int,Int}[],Dict{Int,Int}(),Set{Int}(),endpoint_tags)
 
+"""
+    _CrossedCurves(surface, segments, folded)
+
+Boundary segments of a Surface that cannot all be edges of its initial mesh,
+because the polygon of its boundary crosses itself in the parameter plane: each
+as its Curve and the nodes at its ends. With `folded` nothing crosses, but
+MeshAdapt left triangles of a periodic face turned against its normal, and
+the segments are those of the whole boundary. Generation halves the segments and
+meshes the Surfaces again, as Gmsh's `remeshUnrecoveredEdges` does, at most
+`Mesh.MaxRetries` times. To a caller that meshes one Surface it is an error.
+"""
+struct _CrossedCurves <: Exception
+    surface::Int
+    segments::Vector{Tuple{Int32,NTuple{2,UInt64}}}
+    folded::Bool
+end
+_crossed_curve_names(crossed::_CrossedCurves)=
+    join(sort!(unique(Int(curve) for (curve,_) in crossed.segments)),", ")
+Base.showerror(io::IO,crossed::_CrossedCurves)=print(io,"the curve mesh of " *
+    "Surface[$(crossed.surface)] crosses itself in the parameter plane (Curves " *
+    "$(_crossed_curve_names(crossed))); use a smaller mesh size")
+
+# Bring back the segments that the initial mesh of a Surface lost.
+function _gmsh_native_recover_segments!(product,source::_ModelSurfaceSource,tag::Int)
+    crossed=Mesh2D._gmsh_poly_recover_segments!(product,source.segments,
+        length(source.boundaries),tag)
+    isempty(crossed) && return nothing
+    label(curve,v)=source.endpoint_tags===nothing ? source.tags[v] :
+        get(source.endpoint_tags,(curve,v),source.tags[v])
+    throw(_CrossedCurves(tag,[(curve=Int32(abs(owner));(curve,(label(curve,a),label(curve,b))))
+        for (a,b,owner) in source.segments[crossed]],false))
+end
+
 function _gmsh_native_surface_add_source!(source,m,mesh,row,frame,caller;
                                          surface_tag,ctx_lc)
     data=mesh.entity_data
@@ -894,6 +927,7 @@ function _gmsh_native_surface_initial(source::_ModelSurfaceSource,tag::Int;
         # PolyMesh payload is an operation row. Actual UInt64 public labels
         # determine insertion order above and remain separate for MTri ties.
         vertex_labels=1:length(source.tags),surface_tag=tag)
+    _gmsh_native_recover_segments!(product,source,tag)
     return Mesh2D._gmsh_poly_triangulation(product,source.boundaries,source.internals;
         cleanup_surface=cleanup_faces ? tag : nothing)
 end
