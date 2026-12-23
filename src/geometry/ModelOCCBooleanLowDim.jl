@@ -1442,7 +1442,7 @@ function _model_occ_lowdim_embed!(m::GeoModel,hosts::Vector{Tuple{Int,Int}},
     pub=_ModelOCCBooleanPub(caller,kernel,sm,fmatmap,maxima,kernel.next_shape,
         Dict{UInt64,_ModelOCCShape}(),Tuple{Int,Int,UInt64}[],
         Dict{Tuple{Int,Int},UInt64}(),Dict{Tuple{Int,Int},Int}(),
-        Dict{Tuple{Int,Int},Int}(),nothing)
+        Dict{Tuple{Int,Int},Int}(),nothing,nothing)
     pub.desired[_LD_USE_ORDER]=0
     # internal vertices (and a solid's internal edges) are bound in the
     # later sweeps: held back from the face and solid staging

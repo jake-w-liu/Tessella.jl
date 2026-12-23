@@ -392,34 +392,65 @@ function _model_occ_contains_shape(kernel,parent,id)
     return false
 end
 
-function _model_occ_shape_is_owned(kernel,id,bindings=kernel.bindings)
+# The shapes that list a shape among their children, for all shapes in use.
+function _model_occ_parents(kernel)
+    parents=Dict{UInt64,Vector{UInt64}}();seen=Set{UInt64}()
+    stack=collect(UInt64,values(kernel.bindings))
+    while !isempty(stack)
+        id=pop!(stack)
+        id in seen && continue
+        push!(seen,id)
+        for child in kernel.shapes[id].children
+            push!(get!(Vector{UInt64},parents,child),id);push!(stack,child)
+        end
+    end
+    return parents
+end
+
+# Whether a bound shape of the owning dimension holds shape `id`: `bindings`
+# is the table to go by.
+function _model_occ_shape_is_owned(kernel,id,parents=_model_occ_parents(kernel),
+                                   bindings=kernel.bindings)
     dimension=kernel.shapes[id].dimension
     # A face is protected by a solid using it. A detached shell alone
     # does not own a public face, just as a detached wire owns no edges.
     owner_dimension=dimension==0 ? 1 : dimension in (-1,1) ? 2 : 3
-    for ((d,_),parent) in bindings
-        d==owner_dimension || continue
-        _model_occ_contains_shape(kernel,parent,id) && return true
+    function above(k)
+        for parent in get(parents,k,())
+            entry=get(kernel.shape_tags,parent,nothing)
+            entry!==nothing && first(entry)==owner_dimension &&
+                get(bindings,entry,nothing)==parent && return true
+            above(parent) && return true
+        end
+        return false
     end
-    return false
+    return above(id)
 end
 
 function _model_occ_unbind!(kernel,id,recursive)
+    dimensions=Set{Int}()
+    _model_occ_unbind!(kernel,id,recursive,_model_occ_parents(kernel),dimensions)
+    for dimension in dimensions
+        kernel.maxima[dimension+3]=maximum((t for (d,t) in keys(kernel.bindings)
+                                          if d==dimension);init=0)
+    end
+    return nothing
+end
+
+function _model_occ_unbind!(kernel,id,recursive,parents,dimensions)
     entry=get(kernel.shape_tags,id,nothing)
     entry===nothing && return nothing
-    _model_occ_shape_is_owned(kernel,id) && return nothing
+    _model_occ_shape_is_owned(kernel,id,parents) && return nothing
     dimension,tag=entry
     _model_occ_entity_map_unbind!(kernel.entity_maps[first(entry)+3],last(entry))
     delete!(kernel.bindings,entry);delete!(kernel.shape_tags,id)
     first(entry)==0 && delete!(kernel.mirrored_points,last(entry))
     dimension in (0,1) && (kernel.former_tags[id]=tag)
-    push!(kernel.removed,entry)
-    kernel.maxima[dimension+3]=maximum((t for (d,t) in keys(kernel.bindings)
-                                      if d==dimension);init=0)
+    push!(kernel.removed,entry);push!(dimensions,dimension)
     kernel.changed=true
     if recursive
         for child in kernel.shapes[id].children
-            _model_occ_unbind!(kernel,child,true)
+            _model_occ_unbind!(kernel,child,true,parents,dimensions)
         end
     end
     return nothing

@@ -276,6 +276,23 @@ const TETRAHEDRA = "a()=Extrude{0,0,1}{Surface{1};Layers{2};};"
     end
 end
 
+# Quadrangles on a torus: relocation in space folds some of them in the chart,
+# and leaves the tips of pyramids behind their base. Gmsh 4.15.2 inverts four
+# pyramids with algorithm 6 and reads invalid memory with algorithm 8.
+@testset "a torus of quadrangles, algorithm $algorithm" for (algorithm, dim) in ((6, 3), (8, 2))
+    session() do
+        A.model.occ.add_torus(0, 0, 0, 1.5, 0.5); A.model.occ.synchronize()
+        for (name, value) in ("Mesh.MeshSizeMax" => 0.25, "Mesh.Algorithm" => algorithm, "Mesh.RecombineAll" => 1)
+            A.option(name, value)
+        end
+        A.mesh.generate(dim)
+        quality(kind) = A.mesh.get_element_qualities(A.mesh.get_elements_by_type(kind)[1], "minSICN")
+        @test length(quality(3)) > 450 && length(A.mesh.get_elements_by_type(2)[1]) < 30
+        @test all(>(0), quality(3))
+        dim == 3 && @test length(quality(7)) == length(quality(3)) && all(>(0), quality(7)) && all(>(0), quality(4))
+    end
+end
+
 @testset "the OptimizePyramids option" begin
     session() do
         @test A.option("Mesh.OptimizePyramids") == 0

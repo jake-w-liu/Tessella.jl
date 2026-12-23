@@ -71,56 +71,47 @@ function _model_removal_volume_surfaces(
     return surfaces
 end
 
-function _model_removal_has_boundary_owner(
-    m::GeoModel,removed::Set{Tuple{Int,Int}},dimension::Int,tag::Int,
-    caller::AbstractString)
+# The entities whose boundary holds an entity of dimension `dimension`, by its
+# tag, before anything is removed.
+function _model_removal_owners(m::GeoModel,dimension::Int,caller::AbstractString)
+    owners=Dict{Int,Vector{Tuple{Int,Int}}}()
+    own!(tag,owner)=push!(get!(Vector{Tuple{Int,Int}},owners,tag),owner)
     # A discrete entity's declared boundary keeps its boundary entities owned.
-    for ((entity_dimension,entity_tag),entity) in m.discrete
-        _model_removal_exists(m,removed,entity_dimension,entity_tag) ||
-            continue
-        any(entry->entry[1]==dimension && abs(entry[2])==tag,
-            entity.boundary) && return true
+    for (owner,entity) in m.discrete, (d,tag) in entity.boundary
+        d==dimension && own!(abs(tag),owner)
     end
     if dimension==0
         # A point is owned by every live curve that wires it — as an endpoint
         # or as an arc control point (center, major-axis point) — and by every
         # surviving `In Sphere`/`Using Point` surface constraint.
         for (curve,endpoints) in m.curves
-            _model_removal_exists(m,removed,1,curve) || continue
-            tag in endpoints && return true
-            tag in get(m.curve_control_points,curve,Int[]) && return true
+            foreach(tag->own!(tag,(1,curve)),endpoints)
+            foreach(tag->own!(tag,(1,curve)),get(m.curve_control_points,curve,()))
         end
-        for (surface,geom) in m.surface_geometry
-            _model_removal_exists(m,removed,2,surface) || continue
-            hasproperty(geom,:sphere_center) && geom.sphere_center==tag &&
-                return true
+        for (surface,geometry) in m.surface_geometry
+            hasproperty(geometry,:sphere_center) && own!(geometry.sphere_center,(2,surface))
         end
-        return false
     elseif dimension==1
-        for surface in keys(m.surfaces)
-            _model_removal_exists(m,removed,2,surface) || continue
-            tag in _model_removal_surface_curves(m,surface,caller) && return true
+        for surface in keys(m.surfaces), tag in _model_removal_surface_curves(m,surface,caller)
+            own!(tag,(2,surface))
         end
     elseif dimension==2
-        for volume in keys(m.volumes)
-            _model_removal_exists(m,removed,3,volume) || continue
-            tag in _model_removal_volume_surfaces(m,volume,caller) && return true
+        for volume in keys(m.volumes), tag in _model_removal_volume_surfaces(m,volume,caller)
+            own!(tag,(3,volume))
         end
     end
-    return false
+    return owners
 end
 
-function _model_removal_has_embedding_owner(
-    m::GeoModel,removed::Set{Tuple{Int,Int}},dimension::Int,tag::Int,
-    caller::AbstractString)
-    source=(dimension,tag)
+# The entities each entity is embedded in.
+function _model_removal_embedding_owners(m::GeoModel,caller::AbstractString)
+    owners=Dict{Tuple{Int,Int},Vector{Tuple{Int,Int}}}()
     for (target,sources) in m.embeds
-        target in removed && continue
-        _model_removal_exists(m,removed,target...) || throw(ErrorException(
+        _model_entity_known(m,target...) || throw(ErrorException(
             "$caller: embedding target $target does not exist; rebuild the model"))
-        source in sources && return true
+        foreach(source->push!(get!(Vector{Tuple{Int,Int}},owners,source),target),sources)
     end
-    return false
+    return owners
 end
 
 function _model_removal_boundary(
@@ -157,12 +148,14 @@ function _model_removal_plan(
     m::GeoModel,requested::Vector{Tuple{Int,Int}},recursive::Bool,
     caller::AbstractString)
     removed=Set{Tuple{Int,Int}}()
+    owners=Dict{Int,Dict{Int,Vector{Tuple{Int,Int}}}}()
+    embedding=_model_removal_embedding_owners(m,caller)
     function attempt!(dimension::Int,tag::Int,recurse::Bool)
         _model_removal_exists(m,removed,dimension,tag) || return nothing
-        _model_removal_has_boundary_owner(
-            m,removed,dimension,tag,caller) && return nothing
-        _model_removal_has_embedding_owner(
-            m,removed,dimension,tag,caller) && return nothing
+        table=get!(()->_model_removal_owners(m,dimension,caller),owners,dimension)
+        live(owner)=_model_removal_exists(m,removed,owner...)
+        (any(live,get(table,tag,())) || any(live,get(embedding,(dimension,tag),()))) &&
+            return nothing
         boundary=recurse ?
             _model_removal_boundary(m,dimension,tag,caller) :
             Tuple{Int,Int}[]

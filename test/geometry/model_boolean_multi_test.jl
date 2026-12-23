@@ -210,13 +210,18 @@ end
     @test out==[10]
     @test sort!(collect(keys(m.volumes)))==[10]
 
-    # operand cap — UInt64 membership masks support at most 62 operands
-    m=GeoModel()
-    for i in 1:63
-        add_box!(m,10.0*i,0,0,1,1,1;tag=i)
+    # more operands than a machine word has bits, apart and in a row
+    for (step,volumes) in ((10.0,70),(1.0,1))
+        m=GeoModel()
+        for i in 1:70
+            add_box!(m,step*i,0,0,1,1,1;tag=i)
+        end
+        boolean_volumes_multi!(m,:union,collect(1:70),Int[];
+                               remove_object=true,remove_tool=true)
+        @test length(m.volumes)==volumes
+        @test (length(m.points),length(m.curves),length(m.surfaces))==
+            volumes.*(8,12,6)
     end
-    @test_throws ArgumentError boolean_volumes_multi!(
-        m,:union,collect(1:63),Int[];remove_object=true,remove_tool=true)
 
     # unsupported operand kind fails explicitly
     m=GeoModel()

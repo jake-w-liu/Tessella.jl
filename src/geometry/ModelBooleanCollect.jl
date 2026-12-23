@@ -13,12 +13,20 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
     sections=NamedTuple[]
     touched=falses(N)
     trim_cache=IdDict()
-    for i in 1:N, j in i+1:N
+    # what cannot meet is told by boxes
+    reach=1e-6+2*_occ_confusion()
+    face_boxes=[_BrepBox[_brep_face_box(S,f) for f in S.faces] for S in solids]
+    boxes=_BrepBox[(reduce((a,b)->min.(a,b[1]),bs;init=(Inf,Inf,Inf)),
+            reduce((a,b)->max.(a,b[2]),bs;init=(-Inf,-Inf,-Inf))) for bs in face_boxes]
+    beside=[Int[j for j in 1:N if j!=i && !_brep_boxes_apart(boxes[i],boxes[j],reach)] for i in 1:N]
+    for i in 1:N, j in beside[i]
+        j>i || continue
         Si=solids[i];Sj=solids[j]
         # Two sheets that cross are split only by a fuse and by fragments: a
         # cut returns the object whole, and a common would be a curve.
         apart=!isvol[i] && !isvol[j] && (op===:difference || op===:intersection)
         for (fi,fI) in enumerate(Si.faces), (fj,fJ) in enumerate(Sj.faces)
+            _brep_boxes_apart(face_boxes[i][fi],face_boxes[j][fj],reach) && continue
             if _brep_faces_coincident(fI.sg,fJ.sg)
                 push!(coinc,(i,fi,j,fj))
                 continue
@@ -60,8 +68,10 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
             e.curve.kind===:degenerate && continue
             ps=Float64[]
             ends=(_brep_curve_eval(e.curve,e.t0),_brep_curve_eval(e.curve,e.t1))
-            for j in 1:N, of in solids[j].faces
-                j==i && continue
+            ebox=_brep_curve_box(e.curve,minmax(e.t0,e.t1)...)
+            for j in beside[i], fj in eachindex(face_boxes[j])
+                ebox!==nothing && _brep_boxes_apart(ebox,face_boxes[j][fj],reach) && continue
+                of=solids[j].faces[fj]
                 for t in _brep_edge_face_params(solids[j],e,of,tol)
                     q=_brep_curve_eval(e.curve,t)
                     near=argmin(_b3dist(q,p) for p in ends);gap=_b3dist(q,ends[near])
@@ -79,17 +89,22 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
             isempty(ps) || (es[eidx]=sort!(ps))
         end
     end
-    contacts=_brep_vertex_contacts!(touched,esplits,solids,coinc,tol)
+    contacts=_brep_vertex_contacts!(touched,esplits,solids,coinc,boxes,beside,reach,tol)
     _brep_snap_touch_pierces!(esplits,solids,sections)
     # coincident face pairs imprint each partner's boundary onto the other
     sec_cuts=Dict{Int,Vector{Float64}}()
+    onface=Dict{Tuple{Int,Int},Vector{Int}}()
+    for (si,sec) in enumerate(sections)
+        push!(get!(Vector{Int},onface,(sec.oi,sec.fa)),si)
+        push!(get!(Vector{Int},onface,(sec.oj,sec.fb)),si)
+    end
     imps=[[Dict{Int,Vector{NamedTuple}}() for _ in solids[i].faces]
           for i in 1:N]
     for (i,fi,j,fj) in coinc
         _brep_coinc_imprints_n!(solids,i,fi,j,fj,esplits,sec_cuts,
-            get!(Vector{NamedTuple},imps[i][fi],j),sections,tol)
+            get!(Vector{NamedTuple},imps[i][fi],j),sections,onface,tol)
         _brep_coinc_imprints_n!(solids,j,fj,i,fi,esplits,sec_cuts,
-            get!(Vector{NamedTuple},imps[j][fj],i),sections,tol)
+            get!(Vector{NamedTuple},imps[j][fj],i),sections,onface,tol)
     end
     # sections whose curve coincides with an operand edge degenerate: the
     # lowest-indexed owning operand's edge becomes the result edge and the
@@ -119,8 +134,10 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
         # same span — it is the same result edge, so it joins the owners and
         # the globally lowest-indexed owner wins; without this both it and
         # the section's own winner would imprint duplicate arcs
-        for k in 1:N
-            (k==sec.oi || k==sec.oj) && continue
+        sbox=_brep_curve_box(sec.curve,minimum(first,sec.spans),maximum(last,sec.spans))
+        for k in beside[sec.oi]
+            (k==sec.oj || (sbox!==nothing &&
+                _brep_boxes_apart(sbox,boxes[k],reach))) && continue
             S=solids[k];efound=0
             for tface in S.faces, wire in tface.wires,(eidx,_,_) in wire
                 e=S.edges[eidx]
@@ -202,7 +219,7 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
                     sslo,sshi=neg ? (-whi,-wlo) : (wlo,whi)
                     _brep_imprint_contacts_n!(solids,tk,tf,w,weidx,pc,neg,
                                               sslo,sshi,esplits,sec_cuts,
-                                              sections,tol,si)
+                                              sections,onface,tol,si)
                     for te in (sslo,sshi)
                         uv=_brep_pc_eval(pc,te)
                         for wire in tface.wires,(e2,_,epc2) in wire
@@ -361,7 +378,7 @@ function _brep_arrangement(op::Symbol,solids,isvol,caller)
                 end for fidx in eachindex(S.faces)]
     end
     return (;esplits,secs_pf,sec_edges,sec_ops,imps,extra_arcs,coinc_by_face,
-            contacts,touched)
+            contacts,touched,boxes,beside,reach)
 end
 
 # The kept face regions of a Boolean of `solids`: the first `nobj` operands are
@@ -374,7 +391,7 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
     tol=_BREP_TOL
     N=length(solids);bits=_brep_bit.(1:N);none=_BrepMask(0)
     (;esplits,secs_pf,sec_edges,sec_ops,imps,extra_arcs,coinc_by_face,contacts,
-      touched)=_brep_arrangement(op,solids,isvol,caller)
+      touched,boxes,beside,reach)=_brep_arrangement(op,solids,isvol,caller)
     mixed=!all(isvol)   # a sheet among the operands
     # Beside a sheet an operand is modified only by a change of a face's domain:
     # curves drawn through a face without cutting it change nothing.
@@ -468,8 +485,9 @@ function _brep_collect(op::Symbol,solids,isvol,nobj::Int,caller)
                     (side>0 || !isvol[i]) && (labin|=b)
                     (side<0 || !isvol[i]) && (labout|=b)
                 end
-                for k in 1:N
-                    (k==i || !isvol[k] || k in same_p || k in opp_p) && continue
+                for k in beside[i]
+                    (!isvol[k] || _brep_boxes_apart((P,P),boxes[k],reach) ||
+                        k in same_p || k in opp_p) && continue
                     _brep_point_in_solid(solids[k],P,tol,caller) || continue
                     b=bits[k];lin|=b;lout|=b;labin|=b;labout|=b
                 end

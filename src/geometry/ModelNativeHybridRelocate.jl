@@ -202,6 +202,99 @@ function relocate(plan,mesh,caller;birth_order=eachindex(plan.births),iterations
     end
     all(isfinite,coords) && isequal(coords[:,1:length(plan.source_uids)],plan.source_coordinates) ||
         throw(ArgumentError("$caller: hybrid relocation changes retained Source coordinates"))
+    raise_tips!(coords,plan,adjacency,birth_order)
     return M.Mesh(coords;tets=copy(mesh.tets),tet_tag=copy(mesh.tet_tag))
+end
+
+# Gmsh rates a pyramid by the size of its shape number, whatever the sign, and
+# can leave its tip on the wrong side of a bent quadrangle: a torus of
+# quadrangles gets four inverted pyramids. Such a tip moves to the place that
+# is furthest inside all the planes it has to be on one side of: those of the
+# four triangles of its base and of the opposite faces of the tetrahedra around
+# it. Neighbouring tips change those planes, hence the passes.
+function raise_tips!(coords,plan,adjacency,order)
+    # the volume lies on one side of each surface: that of most of its tips
+    side=Dict{Any,Float64}()
+    for birth in plan.births
+        a,b,c,d=map(row->point(coords,row),Tuple(birth.base_rows))
+        height=dot(cross(sub(c,a),sub(d,b)),sub(point(coords,birth.apex_row),a))
+        side[birth.owner]=get(side,birth.owner,0.0)+height
+    end
+    for _ in 1:10
+        settled=true
+        for ordinal in order
+            birth=plan.births[ordinal];tip=birth.apex_row
+            planes=tip_planes(coords,tip,birth.base_rows,sign(side[birth.owner]),adjacency[tip])
+            here=point(coords,tip)
+            all(((n,d),)->dot(n,here)>d,planes) && continue
+            settled=false
+            place,depth=deepest_place(planes,here)
+            depth>0 && (coords[:,tip].=place)
+        end
+        settled && break
+    end
+    return coords
+end
+
+# Unit normals `n` and offsets `d` of the planes with `dot(n,x)>d` on the side
+# of the tip, which is `side` as seen along the normal of the base.
+function tip_planes(coords,tip,base,side,incident)
+    planes=Tuple{NTuple{3,Float64},Float64}[]
+    function plane!(a,b,c,turn)
+        n=unit(cross(sub(b,a),sub(c,a)))
+        n=ntuple(k->turn*n[k],3)
+        push!(planes,(n,dot(n,a)))
+    end
+    a,b,c,d=map(row->point(coords,row),Tuple(base))
+    for (p,q,r) in ((a,b,c),(a,c,d),(a,b,d),(b,c,d))
+        plane!(p,q,r,side)
+    end
+    for cell in incident
+        length(cell)==4 || continue
+        k=findfirst(==(tip),cell)
+        others=ntuple(j->point(coords,cell[mod1(k+j,4)]),3)
+        # The fourth corner of a tetrahedron is on the side of the normal of
+        # the first three; each step round the four corners turns that over.
+        plane!(others...,iseven(k) ? 1.0 : -1.0)
+    end
+    return planes
+end
+
+# The point with the largest distance inside all `planes`, and that distance,
+# from the feasible start `(here, least distance there)` by an active-set
+# method: up as far as the planes met so far allow, and off a plane that holds
+# it back.
+function deepest_place(planes,here)
+    m=length(planes)
+    A=Matrix{Float64}(undef,4,m);d=Vector{Float64}(undef,m)
+    for (i,(n,offset)) in enumerate(planes)
+        A[:,i].=(n...,-1.0);d[i]=offset
+    end
+    y=Float64[here...,minimum(((n,offset),)->dot(n,here)-offset,planes)]
+    scale=maximum(abs,y);up=[0.0,0.0,0.0,1.0];active=Int[]
+    for _ in 1:20m
+        B=A[:,active]
+        weights=isempty(active) ? Float64[] : B\up
+        climb=isempty(active) ? up : up.-B*weights
+        if sum(abs2,climb)>1e-18
+            reach=Inf;next=0
+            for i in 1:m
+                i in active && continue
+                rate=sum(A[k,i]*climb[k] for k in 1:4)
+                rate<-1e-12 || continue
+                slack=max(0.0,sum(A[k,i]*y[k] for k in 1:4)-d[i])
+                slack/-rate<reach && (reach=slack/-rate;next=i)
+            end
+            next==0 && break
+            y.+=reach.*climb;push!(active,next)
+        else
+            # `up` is a sum of the planes' normals: one with a positive part
+            # may be left
+            held=argmax(weights)
+            weights[held]>1e-12 || break
+            deleteat!(active,held)
+        end
+    end
+    return (y[1],y[2],y[3]),y[4]
 end
 end

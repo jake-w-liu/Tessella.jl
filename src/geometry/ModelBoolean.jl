@@ -4593,8 +4593,8 @@ end
 
 # A box that holds the curve record over `[lo,hi]`, or `nothing` when none is
 # known: the end points of a segment (each coordinate is monotone along it),
-# a circle's center give or take its radius along each axis, the control
-# points of a B-spline with positive weights.
+# a circle's or ellipse's center give or take its radii along each axis, the
+# control points of a B-spline with positive weights.
 function _brep_curve_box(crv,lo::Float64,hi::Float64)
     if crv.kind===:line
         a=_brep_curve_eval(crv,lo);b=_brep_curve_eval(crv,hi)
@@ -4603,6 +4603,9 @@ function _brep_curve_box(crv,lo::Float64,hi::Float64)
         r=abs(crv.r)
         reach=(r*(abs(crv.x[1])+abs(crv.y[1])),r*(abs(crv.x[2])+abs(crv.y[2])),
                r*(abs(crv.x[3])+abs(crv.y[3])))
+        return (crv.c.-reach,crv.c.+reach)
+    elseif crv.kind===:ellipse
+        reach=ntuple(k->abs(crv.rx*crv.x[k])+abs(crv.ry*crv.y[k]),3)
         return (crv.c.-reach,crv.c.+reach)
     elseif crv.kind===:bspline && crv.curve isa _ModelOCCNURBSCurve
         curve=crv.curve.curve
@@ -4615,6 +4618,47 @@ function _brep_curve_box(crv,lo::Float64,hi::Float64)
     end
     return nothing
 end
+
+const _BrepBox=NTuple{2,NTuple{3,Float64}}
+
+# A box around the face `f` of `S`, unbounded where none is known.
+function _brep_face_box(S,f)
+    sg=f.sg;lo=(Inf,Inf,Inf);hi=.-lo
+    sg.occ in (:sphere,:torus) && (r=sg.occ===:sphere ? sg.radius : abs(sg.r1)+abs(sg.r2);
+        return (sg.center.-r,sg.center.+r))
+    if _model_nurbs_surface(sg)
+        s=sg.patch.surface
+        all(>(0.0),s.weights) || return (hi,lo)
+        for c in s.controls;lo=min.(lo,c);hi=max.(hi,c);end
+        return (lo,hi)
+    end
+    sg.occ in (:plane,:cylinder,:cone) || return (hi,lo)
+    # the wires bound a plane face, and the height of a cylinder's or cone's
+    low=Inf;high=-Inf
+    for w in f.wires,(e,_,_) in w
+        edge=S.edges[e];crv=edge.curve
+        box=crv.kind===:degenerate ? (S.pts[edge.v1],S.pts[edge.v1]) :
+            _brep_curve_box(crv,minmax(edge.t0,edge.t1)...)
+        box===nothing && return ((-Inf,-Inf,-Inf),(Inf,Inf,Inf))
+        lo=min.(lo,box[1]);hi=max.(hi,box[2])
+        middle=_b3dot(_b3((box[1].+box[2])./2,sg.center),sg.axis)
+        reach=sum(abs(sg.axis[k])*(box[2][k]-box[1][k]) for k in 1:3)/2
+        low=min(low,middle-reach);high=max(high,middle+reach)
+    end
+    sg.occ===:plane && return (lo,hi)
+    radius(h)=sg.occ===:cylinder ? sg.radius :
+        abs(sg.r1+(sg.r2-sg.r1)*h/sg.height)
+    ends=(low,high);lo=(Inf,Inf,Inf);hi=.-lo
+    for h in ends
+        c=_b3add(sg.center,_b3mul(sg.axis,h));r=radius(h)
+        lo=min.(lo,c.-r);hi=max.(hi,c.+r)
+    end
+    return (lo,hi)
+end
+
+# Boxes further apart than contacts reach.
+@inline _brep_boxes_apart(a::_BrepBox,b::_BrepBox,reach::Float64)=
+    any(a[1].-reach.>b[2]) || any(b[1].-reach.>a[2])
 
 # implicit level of an elementary surface record (~signed distance to the
 # underlying surface) — nothing for NURBS/revolution records, whose generic
@@ -5496,6 +5540,17 @@ function _brep_cycle_inside(arcs,cycle,uv,tol)
     return isodd(crossings)
 end
 
+function _brep_cycle_range(arcs,cycle)
+    ulo=vlo=Inf;uhi=vhi=-Inf
+    for (i,_) in cycle
+        ar=arcs[i]
+        a,b=_brep_pc_urange(ar.pc,ar.t0,ar.t1);ulo=min(ulo,a);uhi=max(uhi,b)
+        a,b=_brep_pc_vrange(ar.pc,ar.t0,ar.t1);vlo=min(vlo,a);vhi=max(vhi,b)
+    end
+    pad=1e-9*max(1.0,uhi-ulo,vhi-vlo)
+    return ulo-pad,uhi+pad,vlo-pad,vhi+pad
+end
+
 # Interior (bounded-side) sample point of a single traversal cycle: midpoint
 # of its longest arc nudged left of travel for positive-area (CCW) cycles,
 # right for negative ones.
@@ -5551,12 +5606,16 @@ function _brep_group_cycles(arcs,cycles,edges,f,tol,caller)
     end
     pos=[i for i in eachindex(cycles) if areas[i]>0]
     neg=[i for i in eachindex(cycles) if areas[i]<0]
+    # the range of each positive cycle, which a point inside it is in
+    ranges=Dict(p=>_brep_cycle_range(arcs,cycles[p]) for p in (isempty(neg) ? () : pos))
     # smallest positive cycle (by |area|) containing uv, excluding `excl`
     smallest_containing(uv,excl)=begin
         best=0;ba=Inf
         for p in pos
             p==excl && continue
             abs(areas[p])<ba || continue
+            ulo,uhi,vlo,vhi=ranges[p]
+            ulo<=uv[1]<=uhi && vlo<=uv[2]<=vhi || continue
             _brep_cycle_inside(arcs,cycles[p],uv,tol) || continue
             best=p;ba=abs(areas[p])
         end
@@ -8007,8 +8066,9 @@ end
 
 # Cut edge `eOidx` of operand `oi`, drawn on face `fidx` of operand `si` as the
 # pcurve `mpc`, where it meets that face's edges and sections, and them there.
+# `onface` lists the sections on each face, by (operand, face).
 function _brep_imprint_contacts_n!(solids,si,fidx,oi,eOidx,mpc,neg,slo,shi,
-                                   esplits,sec_cuts,sections,tol,
+                                   esplits,sec_cuts,sections,onface,tol,
                                    skip_sec::Int=0)
     S=solids[si];O=solids[oi]
     es_S=esplits[si];es_O=esplits[oi]
@@ -8049,16 +8109,10 @@ function _brep_imprint_contacts_n!(solids,si,fidx,oi,eOidx,mpc,neg,slo,shi,
                 push!(get!(Vector{Float64},es_S,eidx2),tp)
         end
     end
-    for (nsi,sec) in enumerate(sections)
+    for nsi in get(onface,(si,fidx),())
         nsi==skip_sec && continue
-        local spc
-        if sec.oi==si && sec.fa==fidx
-            spc=sec.pcA
-        elseif sec.oj==si && sec.fb==fidx
-            spc=sec.pcB
-        else
-            continue
-        end
+        sec=sections[nsi]
+        spc=sec.oi==si && sec.fa==fidx ? sec.pcA : sec.pcB
         _brep_imprint_ellipses!(sec_cuts,nsi,sec,es_O,eOidx,O.edges[eOidx].curve,
                                  minmax(s2t(slo),s2t(shi))...,tol) && continue
         nlifts=_brep_pc_iscirc(spc) ? (-1,0,1) : (0,)
@@ -8092,7 +8146,7 @@ end
 # One direction of a coincident pair: operand `oj`'s face `fj` is imprinted
 # onto operand `si`'s face `fi`.
 function _brep_coinc_imprints_n!(solids,si,fi,oj,fj,esplits,sec_cuts,imps_out,
-                                 sections,tol)
+                                 sections,onface,tol)
     S=solids[si];O=solids[oj]
     f=S.faces[fi];of=O.faces[fj]
     mp=_brep_coinc_map(f.sg,of.sg)
@@ -8108,7 +8162,7 @@ function _brep_coinc_imprints_n!(solids,si,fi,oj,fj,esplits,sec_cuts,imps_out,
         lifts=_brep_coinc_lifts(S,f,mpc,slo,shi)
         for lift in lifts
             _brep_imprint_contacts_n!(solids,si,fi,oj,eidx,lift,neg,slo,shi,
-                                      esplits,sec_cuts,sections,tol)
+                                      esplits,sec_cuts,sections,onface,tol)
         end
         push!(imps_out,(eidx=eidx,pc=lifts[1],neg=neg,crv=e.curve))
     end
@@ -8859,12 +8913,14 @@ _brep_spec_rep(kept,fis) =
 # comes back from Gmsh 4.15.2 as volume 3 with faces 8 to 13. Coincident faces
 # imprint their own vertices on each other. Returns the points inside faces by
 # (operand, face).
-function _brep_vertex_contacts!(touched,esplits,solids,coinc,tol)
+function _brep_vertex_contacts!(touched,esplits,solids,coinc,boxes,beside,reach,tol)
     contacts=Dict{Tuple{Int,Int},Vector{NTuple{3,Float64}}}()
     corners(S,f)=(_brep_vertex_eval(S.edges[e].curve,t) for w in f.wires
         for (e,_,_) in w for t in (S.edges[e].t0,S.edges[e].t1))
-    for i in eachindex(solids), P in solids[i].pts, (j,S) in enumerate(solids)
-        (i==j || any(q->_b3dist(P,q)<=tol,S.pts)) && continue
+    for i in eachindex(solids), j in beside[i]
+      S=solids[j]
+      for P in solids[i].pts
+        (_brep_boxes_apart((P,P),boxes[j],reach) || any(q->_b3dist(P,q)<=tol,S.pts)) && continue
         on_edge=false
         for (eidx,e) in enumerate(S.edges)
             t=_brep_edge_param_at(e,P,tol)
@@ -8883,6 +8939,7 @@ function _brep_vertex_contacts!(touched,esplits,solids,coinc,tol)
             touched[j]=true
             push!(get!(Vector{NTuple{3,Float64}},contacts,(j,fj)),P)
         end
+      end
     end
     return contacts
 end

@@ -701,7 +701,8 @@ end
 # `seam` marks the rows of a periodic face's seam Curve: `relocateVertex`
 # leaves a vertex alone when a cell around it has one ("do not take any
 # chance"), since such a row has a parameter on each side of the seam.
-function _native_recombine_relocate!(s,iterations;seam=nothing)
+# With `unfolded`, a test of a cell, no step may leave a cell that fails it.
+function _native_recombine_relocate!(s,iterations;seam=nothing,unfolded=nothing)
     adjacency=_native_recombine_adjacency(s)
     order=_native_recombine_node_order(s)
     for _ in 1:iterations,node in order
@@ -717,11 +718,20 @@ function _native_recombine_relocate!(s,iterations;seam=nothing)
         original=(s.uv[1,node],s.uv[2,node])
         xi=_native_recombine_golden!(s,node,target,original,incident,1e-6)
         next=(target[1]*(1.0-xi)+original[1]*xi,target[2]*(1.0-xi)+original[2]*xi)
-        s.uv[:,node].=next;s.world[:,node].=s.lift(next...)
+        s.uv[:,node].=next
+        if unfolded!==nothing
+            for _ in 1:8
+                all(ref->unfolded(_native_recombine_cell(s,ref)),incident) && break
+                next=0.5.*(next.+original);s.uv[:,node].=next
+            end
+            all(ref->unfolded(_native_recombine_cell(s,ref)),incident) ||
+                (next=original;s.uv[:,node].=next)
+        end
+        s.world[:,node].=s.lift(next...)
     end
     return nothing
 end
-function _native_recombine_two_quads!(s,owner)
+function _native_recombine_two_quads!(s,owner;unfolded=nothing)
     total=0
     while true
         adjacency=_native_recombine_adjacency(s)
@@ -737,6 +747,7 @@ function _native_recombine_two_quads!(s,owner)
                 others=[n for n in q2 if n!=a && n!=c && n!=node]
                 length(others)==1 || throw(ArgumentError(
                     "$(s.caller): invalid two-quad Surface node incidence"))
+                unfolded===nothing || unfolded((a,b,c,only(others))) || continue
                 push!(s.quads,(a,b,c,only(others)))
                 push!(s.quad_tags,_native_recombine_birth!(s))
                 touched[first_cell]=true;touched[second_cell]=true;s.alive[node]=false;removed+=1
@@ -747,7 +758,7 @@ function _native_recombine_two_quads!(s,owner)
         total+=removed;removed==0 && return total
     end
 end
-function _native_recombine_collapse!(s,adjacency,quad,first,second)
+function _native_recombine_collapse!(s,adjacency,quad,first,second;unfolded=nothing)
     incidents=vcat(adjacency[first],adjacency[second])
     old1=_native_recombine_point(s,first);old2=_native_recombine_point(s,second)
     uv1=(s.uv[1,first],s.uv[2,first]);uv2=(s.uv[1,second],s.uv[2,second])
@@ -767,16 +778,22 @@ function _native_recombine_collapse!(s,adjacency,quad,first,second)
         s.lift isa _GmshOCCLift || (s.uv[2,first]=uv2[2];s.uv[2,second]=midpoint[2])
     end
     if new_quality>old_quality
-        s.world[:,first].=point;s.uv[:,first].=midpoint
+        joined(cell)=ntuple(i->s.quads[cell][i]==second ? first : s.quads[cell][i],4)
+        s.uv[:,first].=midpoint
+        if unfolded!==nothing && !all(ref->ref[2]==quad || unfolded(joined(ref[2])),incidents)
+            s.uv[:,first].=uv1
+            return false
+        end
+        s.world[:,first].=point
         for (_,cell) in incidents
             cell==quad && continue
-            s.quads[cell]=ntuple(i->s.quads[cell][i]==second ? first : s.quads[cell][i],4)
+            s.quads[cell]=joined(cell)
         end
         return true
     end
     return false
 end
-function _native_recombine_diamonds!(s,owner)
+function _native_recombine_diamonds!(s,owner;unfolded=nothing)
     total=0
     while true
         adjacency=_native_recombine_adjacency(s;triangles=false)
@@ -790,7 +807,7 @@ function _native_recombine_diamonds!(s,owner)
             all(node->s.owners[node]==owner,q) || continue
             for (a,b) in ((q[1],q[3]),(q[2],q[4]))
                 length(adjacency[a])==3 && length(adjacency[b])==3 || continue
-                if _native_recombine_collapse!(s,adjacency,cell,a,b)
+                if _native_recombine_collapse!(s,adjacency,cell,a,b;unfolded)
                     touched[collect(q)].=true;removed[cell]=true;s.alive[b]=false
                     count+=1;break
                 end
@@ -818,6 +835,13 @@ end
     uv(i)=(s.uv[1,i],s.uv[2,i])
     return orient2(uv(t[1]),uv(t[2]),uv(t[3]))
 end
+
+# Whether a cell covers its part of the chart once: a quadrangle does if one of
+# its diagonals divides it into two triangles that do.
+_native_recombine_unfolded(admissible,t::NTuple{3})=admissible(t)
+_native_recombine_unfolded(admissible,q::NTuple{4})=
+    (admissible((q[1],q[2],q[3])) && admissible((q[3],q[4],q[1]))) ||
+    (admissible((q[2],q[3],q[4])) && admissible((q[4],q[1],q[2])))
 
 function _native_recombine_split_if!(reject,s;winding=0,admissible=nothing)
     keep=nothing
@@ -857,37 +881,44 @@ function _native_recombine_split_if!(reject,s;winding=0,admissible=nothing)
     end
     return nothing
 end
+# Returns whether every cell is unfolded in the sense of `admissible`. With
+# `careful`, no step may fold one; Gmsh's steps look at the shape in space only,
+# and one of them can turn a poor quadrangle over.
 function _native_recombine_process!(state,m,tag,protected;
                                     minimum_quality=m.meshing.recombine_minimum_quality,
-                                    seam=nothing,admissible=nothing)
+                                    seam=nothing,admissible=nothing,careful::Bool=false)
+    unfolded=careful ? (cell->_native_recombine_unfolded(admissible,cell)) : nothing
     isempty(state.triangle_tags) && (state.triangle_tags=
         UInt64[_native_recombine_birth!(state) for _ in state.triangles])
     settings=m.meshing
     _native_recombine_initial!(state,state.node_tags,protected,
         settings.recombine_algo in (1,3),get(settings.recombine,(2,tag),45.0))
     !iszero(settings.recombine_node_repositioning) &&
-        _native_recombine_relocate!(state,settings.native_smoothing;seam)
+        _native_recombine_relocate!(state,settings.native_smoothing;seam,unfolded)
     owner=(2,Int32(tag))
     if settings.recombine_topology_passes>0 &&
        all(entity->entity[1]!=2 || entity==owner,state.owners)
         iteration=0
         while true
-            two=_native_recombine_two_quads!(state,owner)
-            diamonds=_native_recombine_diamonds!(state,owner)
+            two=_native_recombine_two_quads!(state,owner;unfolded)
+            diamonds=_native_recombine_diamonds!(state,owner;unfolded)
             !iszero(settings.recombine_node_repositioning) &&
-                _native_recombine_relocate!(state,settings.native_smoothing;seam)
+                _native_recombine_relocate!(state,settings.native_smoothing;seam,unfolded)
             iteration+=1
             (iteration>settings.recombine_topology_passes || two+diamonds==0) && break
         end
     end
+    whole()=admissible===nothing ||
+        all(q->_native_recombine_unfolded(admissible,q),state.quads)
+    whole() || return false
     if minimum_quality>0
         _native_recombine_split_if!(state;admissible) do q
             _native_recombine_eta(state,q)<minimum_quality+1e-12
         end
     end
     !iszero(settings.recombine_node_repositioning) &&
-        _native_recombine_relocate!(state,settings.native_smoothing;seam)
-    return nothing
+        _native_recombine_relocate!(state,settings.native_smoothing;seam,unfolded)
+    return whole()
 end
 
 function _native_recombine_export(product,state,tag,caller;
@@ -1101,11 +1132,16 @@ function _finish_occ_surface(m,tag,product,options,caller,return_production)
         protected=_occ_recombine_protected(m,tag,product,geometry,
             Float64(options.ctx_lc),caller;rows)
         constrained===nothing || union!(protected,keys(constrained))
-        state=_occ_native_recombine_state(product,rows.uv,geometry,caller)
         period=(_brep_uperiod(geometry),_brep_vperiod(geometry))
         winding=xor(get(geometry,:reversed,false),get(m.meshing.reverse,(2,tag),false)) ? -1 : 1
-        admissible=tri->_occ_recombine_triangle_ok(state,tri,period,winding,rows.collapsed)
-        _native_recombine_process!(state,m,tag,protected;seam=rows.seam,admissible)
+        function attempt(careful)
+            s=_occ_native_recombine_state(product,copy(rows.uv),geometry,caller)
+            ok=tri->_occ_recombine_triangle_ok(s,tri,period,winding,rows.collapsed)
+            return s,ok,_native_recombine_process!(s,m,tag,protected;seam=rows.seam,
+                admissible=ok,careful)
+        end
+        state,admissible,whole=attempt(false)
+        whole || ((state,admissible,_)=attempt(true))
         # Relocation follows the quality split. Certify the actual output,
         # including when the caller disabled the quality threshold.
         _native_recombine_split_if!(q->!_occ_quad_normals_agree(state,q),state;admissible)

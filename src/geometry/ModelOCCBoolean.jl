@@ -32,6 +32,62 @@ mutable struct _ModelOCCBooleanPub
     desired::Dict{Tuple{Int,Int},Int}
     # operand carriers, built on first use (`_model_occ_boolean_carriers`)
     carriers::Any
+    # the vertices by place, built on first use (`_model_occ_boolean_places`)
+    places::Any
+end
+
+# Where the vertices are: those bound in the kernel, those staged so far, and
+# the operands' own with their shapes; the operand vertices that a curve
+# outside the operands holds; and the operand box edges and sphere seams by
+# their two ends.
+struct _ModelOCCBooleanPlaces
+    bound::_PointIndex{Nothing}
+    staged::_PointIndex{Nothing}
+    operands::_PointIndex{UInt64}
+    held::Set{UInt64}
+    edges::Dict{NTuple{2,NTuple{3,Float64}},Vector{UInt64}}
+end
+
+function _model_occ_boolean_places(pub::_ModelOCCBooleanPub)
+    pub.places isa _ModelOCCBooleanPlaces && return pub.places
+    kernel=pub.kernel;scale=1.0
+    for ((d,_),id) in kernel.bindings
+        d==0 && (scale=max(scale,maximum(abs,kernel.shapes[id].geometry.point)))
+    end
+    for p in values(pub.sm.points);scale=max(scale,maximum(abs,p));end
+    cell=_point_index_cell(scale)
+    places=_ModelOCCBooleanPlaces(_PointIndex{Nothing}(cell),_PointIndex{Nothing}(cell),
+        _PointIndex{UInt64}(cell),Set{UInt64}(),
+        Dict{NTuple{2,NTuple{3,Float64}},Vector{UInt64}}())
+    for ((d,t),id) in kernel.bindings
+        shape=kernel.shapes[id]
+        if d==0
+            _point_index_add!(places.bound,shape.geometry.point,nothing)
+        elseif d==1 && get(pub.matmap,(1,t),UInt64(0))!=id
+            union!(places.held,shape.children)
+        end
+    end
+    for ((d,_),id) in pub.matmap
+        shape=kernel.shapes[id]
+        if d==0
+            _point_index_add!(places.operands,shape.geometry.point,id)
+        elseif d==1 && hasproperty(shape.geometry,:geometry) && length(shape.children)==2
+            g=shape.geometry.geometry
+            # a sphere's seam (a half meridian from pole to pole) is a
+            # BRepPrim edge as well: compsolid2.geo numbers the north pole of
+            # the sphere's piece before its south pole
+            seam=get(g,:occ,nothing)===:circle && hasproperty(g,:t0) &&
+                hasproperty(g,:t1) && abs(abs(g.t1-g.t0)-pi)<=1e-12
+            (get(g,:primitive,nothing)===:box || seam) || continue
+            ends=map(v->kernel.shapes[v].geometry.point.+0.0,Tuple(shape.children))
+            push!(get!(Vector{UInt64},places.edges,ends),id)
+        end
+    end
+    for shape in values(pub.staged)
+        shape.dimension==0 && _point_index_add!(places.staged,shape.geometry.point,nothing)
+    end
+    pub.places=places
+    return places
 end
 
 # The operand lines and planes a result's straight edges and fresh vertices
@@ -45,6 +101,9 @@ struct _ModelOCCBooleanCarriers
     # every coplanar one
     boxes::Vector{NTuple{2,NTuple{3,Float64}}}
     shift::Dict{Int,Float64}
+    # the trimmed lines and the face boxes by place
+    lines_at::_BoxIndex
+    planes_at::_BoxIndex
 end
 
 # The engine works on a scratch copy whose vertices are rounded to fifteen
@@ -80,7 +139,16 @@ function _model_occ_boolean_carriers(pub::_ModelOCCBooleanPub)
         push!(planes,(g.center,n))
         push!(boxes,_model_occ_shape_box(pub.kernel,kid))
     end
-    pub.carriers=_ModelOCCBooleanCarriers(lines,planes,boxes,Dict{Int,Float64}())
+    # wider than any tolerance they are read with below
+    scale=maximum(p->maximum(abs,p),values(pub.sm.points);init=1.0)
+    spans=map(lines) do (o,d,a,b,_)
+        p=o.+a.*d;q=o.+b.*d
+        scale=max(scale,maximum(abs,p),maximum(abs,q))
+        (min.(p,q),max.(p,q))
+    end
+    reach=1e-8*scale
+    pub.carriers=_ModelOCCBooleanCarriers(lines,planes,boxes,Dict{Int,Float64}(),
+        _BoxIndex(spans,reach),_BoxIndex(boxes,reach))
     return pub.carriers
 end
 
@@ -153,14 +221,16 @@ function _model_occ_boolean_exact_point(pub::_ModelOCCBooleanPub,p::NTuple{3,Flo
     c=_model_occ_boolean_carriers(pub)
     tol=1e-9*max(1.0,abs(p[1]),abs(p[2]),abs(p[3]))
     x1,x2,x3=p;s1=s2=s3=false
-    for (o,d,a,b,_) in c.lines
+    for i in _box_index_at(c.lines_at,p)
+        o,d,a,b,_=c.lines[i]
         _model_occ_on_line(p,o,d,tol) || continue
         a-tol<=_dot3(_arc_sub(p,o),d)<=b+tol || continue
         (d[1]==0.0 && !s1) && (x1=o[1];s1=true)
         (d[2]==0.0 && !s2) && (x2=o[2];s2=true)
         (d[3]==0.0 && !s3) && (x3=o[3];s3=true)
     end
-    for (l,n) in c.planes
+    for i in _box_index_at(c.planes_at,p)
+        l,n=c.planes[i]
         abs(_dot3(_arc_sub(p,l),n))<=tol || continue
         (n[2]==0.0 && n[3]==0.0 && !s1) && (x1=l[1];s1=true)
         (n[1]==0.0 && n[3]==0.0 && !s2) && (x2=l[2];s2=true)
@@ -177,7 +247,8 @@ function _model_occ_boolean_line_carrier(pub::_ModelOCCBooleanPub,g,pa,pb)
     o=g.origin;d=g.dir
     tol=1e-9*max(1.0,abs(o[1]),abs(o[2]),abs(o[3]))
     mid=((pa[1]+pb[1])/2,(pa[2]+pb[2])/2,(pa[3]+pb[3])/2)
-    for (lo,ld,a,b,gap) in c.lines
+    for i in _box_index_at(c.lines_at,mid)
+        lo,ld,a,b,gap=c.lines[i]
         x=_b3cross(d,ld)
         (_dot3(x,x)<=1e-24 && _dot3(d,ld)>0 && _model_occ_on_line(o,lo,ld,tol)) ||
             continue
@@ -187,7 +258,8 @@ function _model_occ_boolean_line_carrier(pub::_ModelOCCBooleanPub,g,pa,pb)
     end
     first=second=0
     nfirst=nsecond=0
-    for (i,(l,n)) in enumerate(c.planes)
+    for i in _box_index_at(c.planes_at,mid)
+        l,n=c.planes[i]
         (abs(_dot3(n,d))<=1e-12 && abs(_dot3(_arc_sub(o,l),n))<=tol) || continue
         lo,hi=c.boxes[i]
         (lo[1]-tol<=mid[1]<=hi[1]+tol && lo[2]-tol<=mid[2]<=hi[2]+tol &&
@@ -288,12 +360,12 @@ end
 # `.geo` records) count as well.
 function _model_occ_boolean_free_maxima(m::GeoModel,kernel,ids,
                                         kept::Set{UInt64})
-    bindings=copy(kernel.bindings)
+    bindings=copy(kernel.bindings);parents=_model_occ_parents(kernel)
     gone=Set{Tuple{Int,Int}}()
     function drop(id)
         entry=get(kernel.shape_tags,id,nothing)
         (entry===nothing || entry in gone || id in kept) && return nothing
-        _model_occ_shape_is_owned(kernel,id,bindings) && return nothing
+        _model_occ_shape_is_owned(kernel,id,parents,bindings) && return nothing
         push!(gone,entry);delete!(bindings,entry)
         foreach(drop,kernel.shapes[id].children)
         return nothing
@@ -485,7 +557,9 @@ end
 function _model_occ_boolean_keep!(pub::_ModelOCCBooleanPub,dim::Int,s::Int,
                                   kid::UInt64)
     haskey(pub.staged,kid) && return nothing
-    pub.staged[kid]=pub.kernel.shapes[kid]
+    shape=pub.staged[kid]=pub.kernel.shapes[kid]
+    shape.dimension==0 && pub.places!==nothing &&
+        _point_index_add!(pub.places.staged,shape.geometry.point,nothing)
     # Recursive operand removal can unbind a reused face's entire subtree.
     # Restore every existing descendant binding before restoring its parent.
     for child in pub.kernel.shapes[kid].children
@@ -513,23 +587,15 @@ function _model_occ_boolean_snap_vertex(pub::_ModelOCCBooleanPub,
     # bound vertices are already committed registry geometry — a dusty
     # staged candidate must never win over them, or both coordinates end
     # up referenced by one face and exact coplanarity checks fail
-    best=nothing
-    for ((d,_),bid) in pub.kernel.bindings
-        d==0 || continue
-        c=pub.kernel.shapes[bid].geometry.point
-        (abs(p[1]-c[1])<=atol && abs(p[2]-c[2])<=atol &&
-         abs(p[3]-c[3])<=atol) || continue
-        (best===nothing || c<best) && (best=c)
+    places=_model_occ_boolean_places(pub)
+    for index in (places.bound,places.staged)
+        best=Ref(p);found=Ref(false)
+        _point_index_near(index,p,atol) do c,_
+            (!found[] || c<best[]) && (best[]=c;found[]=true)
+        end
+        found[] && return best[]
     end
-    best===nothing || return best
-    for sh in values(pub.staged)
-        sh.dimension==0 || continue
-        c=sh.geometry.point
-        (abs(p[1]-c[1])<=atol && abs(p[2]-c[2])<=atol &&
-         abs(p[3]-c[3])<=atol) || continue
-        (best===nothing || c<best) && (best=c)
-    end
-    return best===nothing ? p : best
+    return p
 end
 
 # The mesh size of bound OpenCASCADE vertices (`MeshSize` of a `.geo` file):
@@ -553,19 +619,11 @@ end
 function _model_occ_boolean_kept_vertex(pub::_ModelOCCBooleanPub,
                                         p::NTuple{3,Float64})
     tol3=1e-12*max(1.0,abs(p[1]),abs(p[2]),abs(p[3]))
-    kernel=pub.kernel
-    for ((d,_),okid) in pub.matmap
-        d==0 || continue
-        q=kernel.shapes[okid].geometry.point
-        max(abs(q[1]-p[1]),abs(q[2]-p[2]),abs(q[3]-p[3]))<=tol3 || continue
-        haskey(kernel.shape_tags,okid) || continue
-        for ((cd,ct),cid) in kernel.bindings
-            cd==1 || continue
-            get(pub.matmap,(1,ct),UInt64(0))==cid && continue
-            okid in kernel.shapes[cid].children && return okid
-        end
+    places=_model_occ_boolean_places(pub);kept=Ref(UInt64(0))
+    _point_index_near(places.operands,p,tol3) do _,okid
+        okid in places.held && haskey(pub.kernel.shape_tags,okid) && (kept[]=okid)
     end
-    return UInt64(0)
+    return kept[]
 end
 
 # A rebound curve reserves the endpoints before their tags are assigned.
@@ -636,18 +694,15 @@ function _model_occ_boolean_vertex_stage!(pub::_ModelOCCBooleanPub,s::Int,
         # corners stay at 0.2 through the fragment
         p=pub.sm.points[s]
         tol3=1e-12*max(1.0,abs(p[1]),abs(p[2]),abs(p[3]))
-        for ((d,_),okid) in pub.matmap
-            d==0 || continue
-            g=pub.kernel.shapes[okid].geometry
-            g.mesh_size>0.0 || continue
-            q=g.point
-            max(abs(q[1]-p[1]),abs(q[2]-p[2]),abs(q[3]-p[3]))<=tol3 &&
-                (mesh_size=g.mesh_size;break)
+        size=Ref(mesh_size)
+        _point_index_near(_model_occ_boolean_places(pub).operands,p,tol3) do _,okid
+            size[]>0.0 || (size[]=pub.kernel.shapes[okid].geometry.mesh_size)
         end
+        mesh_size=size[]
     end
-    pub.staged[id]=_ModelOCCShape(0,
-        (point=_model_occ_boolean_fresh_point(pub,s),
-        mesh_size=mesh_size),UInt64[])
+    point=_model_occ_boolean_fresh_point(pub,s)
+    pub.staged[id]=_ModelOCCShape(0,(point=point,mesh_size=mesh_size),UInt64[])
+    _point_index_add!(_model_occ_boolean_places(pub).staged,point,nothing)
     push!(pub.planned,(0,tag,id))
     pub.ids[skey]=id
     return id
@@ -682,28 +737,16 @@ end
 # share is a new vertex, and the edge a new one (Gmsh 4.15.2: the points of the
 # wall between two touching boxes are numbered 5 at its bottom, 6 at its top).
 function _model_occ_boolean_box_edge(pub::_ModelOCCBooleanPub,a::Int,b::Int)
-    pa=pub.sm.points[a];pb=pub.sm.points[b]
-    for ((d,_),kid) in pub.matmap
-        d==1 || continue
-        shape=pub.kernel.shapes[kid]
-        hasproperty(shape.geometry,:geometry) && length(shape.children)==2 ||
-            continue
-        g=shape.geometry.geometry
-        # a sphere's seam (a half meridian from pole to pole) is a
-        # BRepPrim edge as well: compsolid2.geo numbers the north pole of
-        # the sphere's piece before its south pole
-        seam=get(g,:occ,nothing)===:circle && hasproperty(g,:t0) &&
-            hasproperty(g,:t1) && abs(abs(g.t1-g.t0)-pi)<=1e-12
-        (get(g,:primitive,nothing)===:box || seam) || continue
-        p1=pub.kernel.shapes[shape.children[1]].geometry.point
-        p2=pub.kernel.shapes[shape.children[2]].geometry.point
-        p1==pa && p2==pb || continue
-        return !any(pub.matmap) do ((d0,_),vertex)
-            d0==0 && !(vertex in shape.children) &&
-                any(q->_b3dist(pub.kernel.shapes[vertex].geometry.point,q)<=_occ_confusion(),(pa,pb))
+    pa=pub.sm.points[a];pb=pub.sm.points[b];places=_model_occ_boolean_places(pub)
+    matches=get(places.edges,(pa.+0.0,pb.+0.0),nothing)
+    matches===nothing && return false
+    own=pub.kernel.shapes[first(matches)].children;shared=Ref(false)
+    for q in (pa,pb)
+        _point_index_near(places.operands,q,_occ_confusion()) do p,vertex
+            !(vertex in own) && _b3dist(p,q)<=_occ_confusion() && (shared[]=true)
         end
     end
-    return false
+    return !shared[]
 end
 
 # `rebind` > 0 stages the edge at that tag without binding its vertices
@@ -1819,7 +1862,7 @@ function _model_occ_boolean_framed(m::GeoModel,op::Symbol,odt,tdt,
             cursor,kernel.next_shape,
             Dict{UInt64,_ModelOCCShape}(),Tuple{Int,Int,UInt64}[],
             Dict{Tuple{Int,Int},UInt64}(),Dict{Tuple{Int,Int},Int}(),
-            Dict{Tuple{Int,Int},Int}(),nothing)
+            Dict{Tuple{Int,Int},Int}(),nothing,nothing)
         merge!(pub.desired,keepers)
         ktagmap=Dict{Int,Int}()
         for v in out
@@ -1935,7 +1978,8 @@ end
 function _model_occ_boolean_sanity(kernel,op,omass,nobj,out_ids,img_ids,
                                    caller;obounds=NTuple{6,Float64}[])
     all(isfinite,omass) || return nothing
-    vol(id)=_model_occ_boolean_measure(kernel,id)
+    measured=Dict{UInt64,Float64}()
+    vol(id)=get!(()->_model_occ_boolean_measure(kernel,id),measured,id)
     rmass=Float64[]
     for id in unique(out_ids)
         push!(rmass,vol(id))
@@ -2197,6 +2241,17 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
     # canonical arc's record, so a relabeled arc whose own record runs
     # opposite must flip `fwd` to keep `fwd⊻neg` signed against the
     # canonical direction.
+    # Arcs of one segment have the same two ends and the same middle.
+    arcs=[specs[s].wires[w][a] for (s,w,a) in locs]
+    ends=map(arcs) do ar
+        ar.crv.kind===:degenerate ? nothing : (_brep_vertex_eval(ar.crv,ar.vt0),
+            _brep_vertex_eval(ar.crv,ar.vt1),_brep_vertex_eval(ar.crv,(ar.vt0+ar.vt1)/2))
+    end
+    scale=maximum(e->e===nothing ? 0.0 : maximum(abs,e[3]),ends;init=1.0)
+    middles=_PointIndex{Int}(_point_index_cell(scale))
+    for (x,e) in enumerate(ends)
+        e===nothing || _point_index_add!(middles,e[3],x)
+    end
     uf=collect(eachindex(locs));par=zeros(Int,length(locs))
     function findr(x)
         if uf[x]!=x
@@ -2205,12 +2260,16 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
         end
         return uf[x],par[x]
     end
-    for x in eachindex(locs), y in x+1:length(locs)
-        sx,wx,ax=locs[x];sy,wy,ay=locs[y]
+    beside=Int[]
+    for x in eachindex(locs)
+      ends[x]===nothing && continue
+      empty!(beside)
+      _point_index_near((_,y)->y>x && push!(beside,y),middles,ends[x][3],
+        1e-6*max(1.0,_b3norm(ends[x][3])))
+      for y in sort!(beside)
+        sx=locs[x][1];sy=locs[y][1]
         sx==sy && continue
-        a1=specs[sx].wires[wx][ax];a2=specs[sy].wires[wy][ay]
-        a1.crv.kind===:degenerate && continue
-        a2.crv.kind===:degenerate && continue
+        a1=arcs[x];a2=arcs[y]
         a1.key==a2.key && continue
         if cross
             get(specs[sx],:oi,0)!=get(specs[sy],:oi,0) || continue
@@ -2218,10 +2277,7 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
             (get(counts,a1.key,0)==1 || get(counts,a2.key,0)==1) || continue
         end
         _brep_same_curve3d(a1.crv,a2.crv,tol) || continue
-        p1a=_brep_vertex_eval(a1.crv,a1.vt0)
-        p1b=_brep_vertex_eval(a1.crv,a1.vt1)
-        p2a=_brep_vertex_eval(a2.crv,a2.vt0)
-        p2b=_brep_vertex_eval(a2.crv,a2.vt1)
+        p1a,p1b,pm1=ends[x];p2a,p2b,pm2=ends[y]
         d=if _b3dist(p1a,p2a)<tol && _b3dist(p1b,p2b)<tol
             0
         elseif _b3dist(p1a,p2b)<tol && _b3dist(p1b,p2a)<tol
@@ -2232,11 +2288,10 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
         # two arcs of one closed conic can share both endpoints and still be
         # different edges — the two halves of a great circle between a
         # sphere's poles; the same segment also shares its midpoint
-        pm1=_brep_vertex_eval(a1.crv,(a1.vt0+a1.vt1)/2)
-        pm2=_brep_vertex_eval(a2.crv,(a2.vt0+a2.vt1)/2)
         _b3dist(pm1,pm2)<1e-6*max(1.0,_b3norm(pm1)) || continue
         ra,pa=findr(x);rb,pb=findr(y)
         ra!=rb && (uf[ra]=rb;par[ra]=pa⊻pb⊻d)
+      end
     end
     canon=Dict{Int,Any}();canon_par=Dict{Int,Int}()
     canon_arc=Dict{Int,Any}()
@@ -3835,7 +3890,7 @@ function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,odt,tdt,requested,
                 cursor,kernel.next_shape,
                 Dict{UInt64,_ModelOCCShape}(),Tuple{Int,Int,UInt64}[],
                 Dict{Tuple{Int,Int},UInt64}(),Dict{Tuple{Int,Int},Int}(),
-                Dict{Tuple{Int,Int},Int}(),nothing)
+                Dict{Tuple{Int,Int},Int}(),nothing,nothing)
             if top_dim==3
                 _model_occ_boolean_solid!(pub,member.vtag,requested,caller)
             else
@@ -3958,7 +4013,7 @@ function _model_occ_boolean_mixed(m::GeoModel,op::Symbol,odt,tdt,requested,
             cursor,kernel.next_shape,
             Dict{UInt64,_ModelOCCShape}(),Tuple{Int,Int,UInt64}[],
             Dict{Tuple{Int,Int},UInt64}(),Dict{Tuple{Int,Int},Int}(),
-            Dict{Tuple{Int,Int},Int}(),nothing)
+            Dict{Tuple{Int,Int},Int}(),nothing,nothing)
         for ((dim,st),i) in claim
             rem(i) && (pub.desired[(dim,st)]=tags[i])
         end
