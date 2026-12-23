@@ -161,7 +161,7 @@ function _add_generated_edge!(nodes,identifiers,tags,used_tags,
     key=_edge_key(a,b)
     haskey(tags,key) && return nothing
     tag=_next_topology_tag(
-        used_tags,length(identifiers),"mesh_edge_topology")
+        used_tags,length(used_tags),"mesh_edge_topology")
     _record_edge!(nodes,identifiers,tags,used_tags,a,b,tag)
     return nothing
 end

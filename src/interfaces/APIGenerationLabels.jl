@@ -4,13 +4,17 @@
 function _public_point_query_mesh(model,cached,entity,caller;selected_tags=nothing)
     # Cache-only Point queries already have a geometric adapter and require no
     # owner classification. This detached view adds retained raw Point cells.
-    have_raw_points=false
-    for (_,_,record) in _discrete_mesh_records(model)
-        if 15 in record.element_types
-            have_raw_points=true;break
-        end
+    public=_mesh_public_tags(LAST_MESH[]);complete=_query_rows_cached(cached)
+    raw(key,record)=if !_cache_covers_record(public,key...)
+        15 in record.element_types
+    else
+        # A query that reads the cached mesh has found all elements in it.
+        !complete && 15 in record.element_types &&
+            (rest=_record_rest_locked(public,record);rest!==nothing && 15 in rest.element_types)
     end
-    have_raw_points || return nothing
+    any(raw(key,record) for records in (model.discrete,model.meshing.attached) for (key,record) in records) ||
+        return nothing
+    _settle_session_locked()
     tags,nodes=_get_elements_by_type(15,entity)
     selected=selected_tags===nothing ? collect(eachindex(tags)) :
         [index for index in eachindex(tags) if tags[index] in selected_tags]
@@ -42,17 +46,6 @@ function _public_point_query_mesh(model,cached,entity,caller;selected_tags=nothi
         coords[axis,index]=coordinate[axis]
     end
     return MixedMesh(coords,[ElementBlock(15,cells)];entity_data=data)
-end
-
-function _public_point_record_mesh(model,cached,element_tag,caller)
-    tag=_mesh_query_uid(element_tag,caller,"element_tag")
-    for (_,entity,record) in _discrete_mesh_records(model)
-        for index in eachindex(record.element_tags)
-            record.element_tags[index]==tag && record.element_types[index]==15 || continue
-            return _public_point_query_mesh(model,cached,entity,caller;selected_tags=Set([UInt64(tag)]))
-        end
-    end
-    return nothing
 end
 
 function _public_point_locations(model,cached,p,strict,caller)

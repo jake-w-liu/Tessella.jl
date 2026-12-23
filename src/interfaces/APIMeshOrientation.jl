@@ -193,8 +193,6 @@ function _orient_mesh_outward(tag)
         if replacement!==cached
             LAST_MESH_LOCATOR[]=nothing
             LAST_MIXED_MESH_LOCATOR[]=nothing
-            LAST_MESH_EDGES[]=nothing
-            LAST_MESH_FACES[]=nothing
         end
         prepared===nothing || _set_high_order_overlay(prepared[1],replacement,
             prepared[2];mid_parameters)

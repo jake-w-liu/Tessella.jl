@@ -1099,14 +1099,8 @@ function _mixed_reorder(mesh,class,msh,entity,ordering,caller)
         new_class=_classification_with_public_tags(new_class,_cache_public_tags(replacement;
             authority=public.authority,node_tags=public.node_tags,element_tags=vcat(labels...)))
     end
-    edges=LAST_MESH_EDGES[]
-    faces=LAST_MESH_FACES[]
     _replace_mesh_cache_locked!(replacement,new_class;
                                preserve_visibility=class.public_tags!==nothing)
-    # Reordering existing cells leaves the edge and face graph intact. Native
-    # topology identifiers already allocated by key queries keep their values.
-    LAST_MESH_EDGES[]=edges
-    LAST_MESH_FACES[]=faces
     return nothing
 end
 

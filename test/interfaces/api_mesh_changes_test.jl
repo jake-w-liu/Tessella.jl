@@ -420,4 +420,74 @@ end
         end
     end
 end
+function box(size)
+    A.model.occ.add_box(0, 0, 0, 1, 1, 1); A.model.occ.synchronize()
+    G.set_size(A.model.get_entities(0), size); G.generate(3)
+end
+
+@testset "edges and faces keep their numbers while their nodes exist" begin
+    for (name, operation, type) in (("set_node", () -> G.set_node(9, [0, 0, 0.41]), 4), ("affine", () -> G.affine_transform(SHIFT), 4),
+            ("reverse", () -> G.reverse(), 4), ("remove", () -> G.remove_elements(3, 1, G.get_elements_by_type(4)[1][6:6]), 4),
+            ("optimize", () -> G.optimize(), 4), ("partition", () -> G.partition(2), 4), ("order", () -> G.set_order(2), 11))
+        session() do
+            box(0.6); G.create_edges(); G.create_faces()
+            edges, faces = G.get_element_edge_nodes(4, -1, true), G.get_element_face_nodes(4, 3, -1, true)
+            numbers = (G.get_edges(edges)[1], G.get_faces(3, faces)[1])
+            operation()
+            # `set_order` gives the nodes new tags.
+            type == 4 || ((edges, faces) = (G.get_element_edge_nodes(type, -1, true), G.get_element_face_nodes(type, 3, -1, true)))
+            @test (G.get_edges(edges)[1], G.get_faces(3, faces)[1]) == numbers
+            G.create_edges(); G.create_faces()
+            @test (G.get_edges(edges)[1], G.get_faces(3, faces)[1]) == numbers
+        end
+    end
+end
+
+# `set_node` only notes the move. The queries see it at once, all else applies it first.
+@testset "queries between moves of nodes" begin
+    session() do
+        box(0.3)
+        inner, tets = G.get_nodes(3, 1)[1], G.get_elements_by_type(4)[1]
+        ask() = (G.get_jacobians(4, [0.25, 0.25, 0.25]), G.get_element_qualities(tets), [G.get_jacobian(e, [0.1, 0.2, 0.3]) for e in tets[1:9:end]],
+            G.get_keys(4, "Lagrange"), [G.get_node(n) for n in inner], G.get_element_by_coordinates(0.4, 0.5, 0.6))
+        for _ in 1:3
+            before = ask()
+            foreach(n -> G.set_node(n, G.get_node(n)[1] .+ [0.01, -0.005, 0.007]), inner)
+            moved = ask()
+            @test moved != before && G.get_nodes(3, 1)[2] == reduce(vcat, first.(moved[5])) && ask() == moved
+        end
+        # One node or element costs the same in a large mesh as in a small one.
+        @test maximum(((G.set_node, inner[1], [0.5, 0.5, 0.5]), (G.get_node, inner[1]), (G.get_jacobian, tets[1], [0.25, 0.25, 0.25]),
+            (G.get_keys_for_element, tets[1], "H1Legendre2"), (G.get_local_coordinates_in_element, tets[1], 0.1, 0.1, 0.1),
+            (G.get_basis_functions_orientation_for_element, tets[1], "H1Legendre2"), (G.get_max_node_tag,), (G.get_max_element_tag,))) do call
+            bytes_of(call...)
+        end < 20_000
+    end
+end
+
+@testset "a mesh entered item by item equals one entered at once" begin
+    n = 5; id(i, j, k) = 1 + i + n * j + n^2 * k
+    tags, places = [id(i, j, k) for k in 0:n-1 for j in 0:n-1 for i in 0:n-1], [Float64[i, j, k] for k in 0:n-1 for j in 0:n-1 for i in 0:n-1]
+    hexes = [[id(i, j, k), id(i + 1, j, k), id(i + 1, j + 1, k), id(i, j + 1, k), id(i, j, k + 1), id(i + 1, j, k + 1), id(i + 1, j + 1, k + 1), id(i, j + 1, k + 1)]
+        for k in 0:n-2 for j in 0:n-2 for i in 0:n-2]
+    for order in (identity, reverse)
+        meshes = map((true, false)) do at_once
+            session() do
+                A.model.add_discrete_entity(3, 1)
+                t, x, e = order(tags), order(places), order(eachindex(hexes))
+                if at_once
+                    G.add_nodes(3, 1, t, reduce(vcat, x)); G.add_elements_by_type(1, 5, e, reduce(vcat, hexes[e]))
+                else
+                    foreach((a, b) -> G.add_nodes(3, 1, [a], b), t, x); foreach(a -> G.add_elements_by_type(1, 5, [a], hexes[a]), e)
+                end
+                known = state()
+                @test accepted(Exception, Any[(G.add_elements_by_type, (1, 5, [1], hexes[1])), (G.add_elements_by_type, (1, 5, [900], [hexes[1][1:7]; 999])),
+                    (G.add_nodes, (3, 2, [900], [0.0, 0, 0])), (G.add_nodes, (3, 1, [900], [0.0, NaN, 0]))]) == [] && state() == known
+                at_once || @test max(bytes_of(G.add_nodes, 3, 1, Int[], [0.5, 0.5, 0.5]), bytes_of(G.add_elements_by_type, 1, 5, Int[], hexes[1])) < 20_000
+                known
+            end
+        end
+        @test meshes[1] == meshes[2]
+    end
+end
 end

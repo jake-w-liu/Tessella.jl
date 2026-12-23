@@ -648,10 +648,13 @@ const LAST_LOCATION_OCTREE=Ref{Union{Nothing,_LocationOctree}}(nothing)
 
 function _location_octree_locked(mesh::Union{Mesh,MixedMesh},class,caller::AbstractString)
     tree=LAST_LOCATION_OCTREE[]
-    if tree===nothing || tree.source!==mesh
-        tree=_LocationOctree(_model_locked(),mesh,class,caller)
-        mesh===LAST_MESH[] && (LAST_LOCATION_OCTREE[]=tree)
-    end
+    tree===nothing || tree.source!==mesh || return tree
+    # A mesh that only the queries see keeps its tree with it.
+    view=STATE_LOCK.view
+    view=mesh===LAST_MESH[] || view===nothing || view.mesh!==mesh ? nothing : view
+    view===nothing || view.tree===nothing || return view.tree::_LocationOctree
+    tree=_LocationOctree(_model_locked(),mesh,class,caller)
+    mesh===LAST_MESH[] ? (LAST_LOCATION_OCTREE[]=tree) : view===nothing || (view.tree=tree)
     return tree
 end
 

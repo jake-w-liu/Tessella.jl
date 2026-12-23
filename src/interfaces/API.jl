@@ -258,7 +258,7 @@ const LAST_MESH_FACES = Ref{Union{Nothing,MeshFaceTopology}}(nothing)
 const MODEL_NAME = Ref{String}("")
 const MODEL_FILE_NAME = Ref{String}("")
 const ELEMENT_VISIBILITY = Ref{Dict{UInt64,Int32}}(Dict{UInt64,Int32}())
-const STATE_LOCK = ReentrantLock()
+include("APISessionLock.jl")
 
 # Session size fields (`model.mesh.field`): each entry owns its kind and its
 # Gmsh `Field[tag].Option` values as strings, in first-set order — the same
@@ -483,13 +483,38 @@ function _slot_clear_globals_locked!()
     return nothing
 end
 
+# The numbers of `createEdges` and `createFaces` for a mesh that replaces the
+# cached one. They belong to the nodes: an edge or face keeps its number while
+# its nodes exist, whatever happens to the elements. A node keeps its public tag,
+# or `node_tag_map` gives the new tag of each one left, or `node_rows` the new row
+# of each old one. Without tags or rows nothing tells which nodes stay.
+function _mesh_numbering_after(mesh,class,node_rows,node_tag_map)
+    edges=LAST_MESH_EDGES[];faces=LAST_MESH_FACES[];old=LAST_MESH[]
+    (mesh===nothing || old===nothing || edges===faces===nothing) && return nothing,nothing
+    count=nnodes(mesh)
+    if node_rows===nothing
+        before=_mesh_public_tags(old);after=class===nothing ? nothing : class.public_tags
+        (before===nothing || after===nothing) && return nothing,nothing
+        tags=@view before.node_tags[1:nnodes(old)]
+        node_tag_map===nothing || (tags=UInt64[get(node_tag_map,tag,UInt64(0)) for tag in tags])
+        count>=length(tags) && tags==(@view after.node_tags[1:length(tags)]) &&
+            return _mesh_topology_with_nodes(edges,identity,count),_mesh_topology_with_nodes(faces,identity,count)
+        node_rows=Int32[get(after.node_indices,tag,0) for tag in tags]
+        replace!(row->row>count ? Int32(0) : row,node_rows)
+    end
+    row(node)=node_rows[node]
+    return _mesh_topology_with_nodes(edges,row,count),_mesh_topology_with_nodes(faces,row,count)
+end
+
 function _replace_mesh_cache_locked!(mesh::Union{Nothing,Mesh,MixedMesh},
                                      class::Union{Nothing,_MeshClassification}=
                                          nothing;preserve_visibility::Bool=false,
                                          preserve_source_inputs::Bool=false,
-                                         reconcile_records::Bool=true)
+                                         reconcile_records::Bool=true,
+                                         node_rows=nothing,node_tag_map=nothing,keep_numbering::Bool=true)
     class!==nothing && class.mesh!==mesh && throw(ArgumentError(
         "API: internal classification record does not match the cached mesh"))
+    edges,faces=keep_numbering ? _mesh_numbering_after(mesh,class,node_rows,node_tag_map) : (nothing,nothing)
     current=CURRENT[]
     if current!==nothing && current.meshing.mesh_authority!==nothing
         previous_authority=current.meshing.mesh_authority
@@ -526,8 +551,8 @@ function _replace_mesh_cache_locked!(mesh::Union{Nothing,Mesh,MixedMesh},
     LAST_MESH_LOCATOR[]=nothing
     isdefined(@__MODULE__,:LAST_MIXED_MESH_LOCATOR) &&
         (LAST_MIXED_MESH_LOCATOR[]=nothing)
-    LAST_MESH_EDGES[]=nothing
-    LAST_MESH_FACES[]=nothing
+    LAST_MESH_EDGES[]=edges
+    LAST_MESH_FACES[]=faces
     LAST_MESH_PARTITION[]=nothing
     LAST_MESH_HIGH_ORDER[]=nothing
     LAST_MESH_HIGH_ORDER_MESH[]=nothing
@@ -682,7 +707,7 @@ end
 # including user-edited midpoints, without requiring a new Jacobian proof.
 function _replace_mesh_cache_with_overlay_locked!(cache,class,caller;
         overlay=nothing,certify::Bool=true,preserve_visibility::Bool=false,
-        staged_model=nothing,primary_map=nothing,prepared_overlay=nothing)
+        staged_model=nothing,primary_map=nothing,prepared_overlay=nothing,node_rows=primary_map)
     prepared=prepared_overlay!==nothing ? prepared_overlay :
         (overlay===nothing || cache===nothing) ? nothing : certify ?
         _prepare_high_order_overlay(cache,class,caller;certify) :
@@ -697,7 +722,7 @@ function _replace_mesh_cache_with_overlay_locked!(cache,class,caller;
         index!=0 && (MODEL_SLOTS[index].model=staged_model)
         CURRENT[]=staged_model
     end
-    _replace_mesh_cache_locked!(cache,class;preserve_visibility)
+    _replace_mesh_cache_locked!(cache,class;preserve_visibility,node_rows)
     prepared===nothing || _set_high_order_overlay(prepared[1],cache,prepared[2];mid_parameters)
     return cache
 end
@@ -859,6 +884,8 @@ function _with_model(f::Function;invalidate::Bool=false,preserve_source_inputs::
     end
 end
 
+_read_model(f::Function)=_read_session(()->f(_model_locked()))
+
 # A change of the physical groups, which the mesh keeps copies of.
 _with_groups(f::Function)=_with_model() do current
     result=f(current)
@@ -875,15 +902,15 @@ end
 # blocks and metadata, so this is the deep copy the cache needs.
 _copy_mesh(mesh::MixedMesh)=_canonical_mixed_copy(mesh)
 
-_get_physical_groups(dim=-1)=_with_model() do current
+_get_physical_groups(dim=-1)=_read_model() do current
     model_physical_groups(current,dim)
 end
 
-_get_entities(dim=-1)=_with_model() do current
+_get_entities(dim=-1)=_read_model() do current
     model_entities(current,dim)
 end
 
-_get_dimension()=_with_model() do current
+_get_dimension()=_read_model() do current
     model_dimension(current)
 end
 
@@ -939,7 +966,7 @@ function _model_list()
 end
 
 function _get_current()
-    return lock(STATE_LOCK) do
+    return _read_session() do
         _model_locked()
         return MODEL_NAME[]
     end
@@ -963,7 +990,7 @@ function _set_current(name)
 end
 
 function _get_file_name()
-    return lock(STATE_LOCK) do
+    return _read_session() do
         _model_locked()
         return MODEL_FILE_NAME[]
     end
@@ -1049,7 +1076,7 @@ function _get_boundary(dim_tags,combined=true,oriented=false,recursive=false)
     combined isa Bool || throw(ArgumentError("$caller: combined must be Bool"))
     oriented isa Bool || throw(ArgumentError("$caller: oriented must be Bool"))
     recursive isa Bool || throw(ArgumentError("$caller: recursive must be Bool"))
-    return _with_model() do current
+    return _read_model() do current
         boundaries=Tuple{Int,Int}[]
         for (dimension,signed_tag) in Model._model_topology_dim_tags(dim_tags,caller,current)
             tag=abs(signed_tag)
@@ -1077,7 +1104,7 @@ function _get_boundary(dim_tags,combined=true,oriented=false,recursive=false)
     end
 end
 
-_get_adjacencies(dim,tag)=_with_model() do current
+_get_adjacencies(dim,tag)=_read_model() do current
     model_adjacencies(current,dim,tag)
 end
 
@@ -1121,7 +1148,7 @@ end
 
 function _is_entity_orphan(dim,tag)
     caller="API.model.is_entity_orphan"
-    return lock(STATE_LOCK) do
+    return _read_session() do
         model=_model_locked()
         dimension=_mesh_query_integer(dim,caller,"dim")
         dimension in 0:3 || throw(ArgumentError(
@@ -1145,56 +1172,56 @@ function _is_entity_orphan(dim,tag)
     end
 end
 
-_get_bounding_box(dim,tag)=_with_model() do current
+_get_bounding_box(dim,tag)=_read_model() do current
     model_bounding_box(current,dim,tag)
 end
 
 _get_entities_in_bounding_box(xmin,ymin,zmin,xmax,ymax,zmax,dim=-1)=
-    _with_model() do current
+    _read_model() do current
         model_entities_in_bounding_box(
             current,xmin,ymin,zmin,xmax,ymax,zmax,dim)
     end
 
-_get_entity_type(dim,tag)=_with_model() do current
+_get_entity_type(dim,tag)=_read_model() do current
     model_entity_type(current,dim,tag)
 end
 
-_get_entity_properties(dim,tag)=_with_model() do current
+_get_entity_properties(dim,tag)=_read_model() do current
     model_entity_properties(current,dim,tag)
 end
 
-_get_value(dim,tag,parametric_coord)=_with_model() do current
+_get_value(dim,tag,parametric_coord)=_read_model() do current
     native=_model_native_curve_evaluate(current,dim,tag,parametric_coord,:value)
     native===nothing || return native
     model_value(current,dim,tag,parametric_coord;
         old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
 end
 
-_get_derivative(dim,tag,parametric_coord)=_with_model() do current
+_get_derivative(dim,tag,parametric_coord)=_read_model() do current
     native=_model_native_curve_evaluate(current,dim,tag,parametric_coord,:derivative)
     native===nothing || return native
     model_derivative(current,dim,tag,parametric_coord;
         old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
 end
 
-_get_second_derivative(dim,tag,parametric_coord)=_with_model() do current
+_get_second_derivative(dim,tag,parametric_coord)=_read_model() do current
     native=_model_native_curve_evaluate(current,dim,tag,parametric_coord,:second_derivative)
     native===nothing || return native
     model_second_derivative(current,dim,tag,parametric_coord;
         old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
 end
 
-_get_curvature(dim,tag,parametric_coord)=_with_model() do current
+_get_curvature(dim,tag,parametric_coord)=_read_model() do current
     native=_model_native_curve_evaluate(current,dim,tag,parametric_coord,:curvature)
     native===nothing || return native
     model_curvature(current,dim,tag,parametric_coord)
 end
 
-_get_principal_curvatures(tag,parametric_coord)=_with_model() do current
+_get_principal_curvatures(tag,parametric_coord)=_read_model() do current
     model_principal_curvatures(current,tag,parametric_coord)
 end
 
-_get_normal(tag,parametric_coord)=_with_model() do current
+_get_normal(tag,parametric_coord)=_read_model() do current
     model_normal(current,tag,parametric_coord;
         old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
 end
@@ -1206,16 +1233,16 @@ function _api_model_parametrization(current,dim,tag,coord)
         old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
 end
 
-_get_parametrization(dim,tag,coord)=_with_model() do current
+_get_parametrization(dim,tag,coord)=_read_model() do current
     _api_model_parametrization(current,dim,tag,coord)
 end
 
-_get_parametrization_bounds(dim,tag)=_with_model() do current
+_get_parametrization_bounds(dim,tag)=_read_model() do current
     model_parametrization_bounds(current,dim,tag)
 end
 
 function _is_inside(dim,tag,coord,parametric=false)
-    return lock(STATE_LOCK) do
+    return _read_session() do
         current=_model_locked()
         dimension,entity=Model._model_metadata_entity(current,dim,tag,"API.model.is_inside")
         # Without a geometry the elements decide, as in Gmsh.
@@ -1242,16 +1269,16 @@ function _mesh_entity_contains_locked(dimension::Int,entity::Int,coord,caller)
     end
 end
 
-_get_closest_point(dim,tag,coord)=_with_model() do current
+_get_closest_point(dim,tag,coord)=_read_model() do current
     model_closest_point(current,dim,tag,coord)
 end
 
-_get_distance(dim1,tag1,dim2,tag2)=_with_model() do current
+_get_distance(dim1,tag1,dim2,tag2)=_read_model() do current
     model_distance(current,dim1,tag1,dim2,tag2)
 end
 
 _reparametrize_on_surface(dim,tag,parametric_coord,surface_tag,which=0)=
-    _with_model() do current
+    _read_model() do current
         model_reparametrize_on_surface(
             current,dim,tag,parametric_coord,surface_tag,which;
             old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]),
@@ -1262,7 +1289,7 @@ _set_visibility(dim_tags,value,recursive=false)=_with_model() do current
     set_entity_visibility!(current,dim_tags,value,recursive)
 end
 
-_get_visibility(dim,tag)=_with_model() do current
+_get_visibility(dim,tag)=_read_model() do current
     model_entity_visibility(current,dim,tag)
 end
 
@@ -1270,7 +1297,7 @@ _set_color(dim_tags,r,g,b,a=255,recursive=false)=_with_model() do current
     set_entity_color!(current,dim_tags,r,g,b,a,recursive)
 end
 
-_get_color(dim,tag)=_with_model() do current
+_get_color(dim,tag)=_read_model() do current
     model_entity_color(current,dim,tag)
 end
 
@@ -1301,11 +1328,11 @@ _set_attribute(name,values)=_with_model() do current
     set_model_attribute!(current,name,values)
 end
 
-_get_attribute(name)=_with_model() do current
+_get_attribute(name)=_read_model() do current
     model_attribute(current,name)
 end
 
-_get_attribute_names()=_with_model() do current
+_get_attribute_names()=_read_model() do current
     model_attribute_names(current)
 end
 
@@ -1314,18 +1341,18 @@ _remove_attribute(name)=_with_model() do current
     nothing
 end
 
-_get_parent(dim,tag)=_with_model() do current
+_get_parent(dim,tag)=_read_model() do current
     model_parent(current,dim,tag)
 end
 
-_get_number_of_partitions()=_with_model() do current
+_get_number_of_partitions()=_read_model() do current
     partition=LAST_MESH_PARTITION[]
     (partition===nothing || partition.mesh!==LAST_MESH[]) &&
         return model_number_of_partitions(current)
     return partition.num_partitions
 end
 
-_get_partitions(dim,tag)=_with_model() do current
+_get_partitions(dim,tag)=_read_model() do current
     imported=model_partitions(current,dim,tag)
     partition=LAST_MESH_PARTITION[]
     cached=LAST_MESH[]
@@ -1371,7 +1398,7 @@ _get_partitions(dim,tag)=_with_model() do current
     return imported
 end
 
-_get_entity_name(dim,tag)=_with_model() do current
+_get_entity_name(dim,tag)=_read_model() do current
     model_entity_name(current,dim,tag)
 end
 
@@ -1410,25 +1437,25 @@ function _remove_entities(dim_tags,recursive=false)
     end
 end
 
-_get_physical_groups_entities(dim=-1)=_with_model() do current
+_get_physical_groups_entities(dim=-1)=_read_model() do current
     model_physical_groups_entities(current,dim)
 end
 
-_get_entities_for_physical_group(dim,tag)=_with_model() do current
+_get_entities_for_physical_group(dim,tag)=_read_model() do current
     model_entities_for_physical_group(current,dim,tag)
 end
 
-_get_entities_for_physical_name(name)=_with_model() do current
+_get_entities_for_physical_name(name)=_read_model() do current
     name isa AbstractString || throw(ArgumentError(
         "API.model.get_entities_for_physical_name: name must be a string"))
     model_entities_for_physical_name(current,name)
 end
 
-_get_physical_groups_for_entity(dim,tag)=_with_model() do current
+_get_physical_groups_for_entity(dim,tag)=_read_model() do current
     model_physical_groups_for_entity(current,dim,tag)
 end
 
-_get_physical_name(dim,tag)=_with_model() do current
+_get_physical_name(dim,tag)=_read_model() do current
     model_physical_name(current,dim,tag)
 end
 
@@ -1649,7 +1676,7 @@ synchronize()=_synchronize_native_context()
 """Built-in geometry synchronization for the live model."""
 module geo
 import ....Model
-using ...API: _with_model,_remove_physical_groups
+using ...API: _with_model,_read_model,_remove_physical_groups
 using ...API: OPTIONS,_synchronize_native_context,_add_native_geo_point,_add_native_geo_line,
     _add_native_geo_circle_arc,_add_native_geo_curve_loop,_add_native_geo_plane_surface,_native_geo_sweep,
     _native_geo_extrude_boundary_layer,_native_geo_copy,_native_geo_remove,_native_geo_edit,
@@ -1738,7 +1765,7 @@ add_physical_group(dim,tags,id=-1,label="";tag=id,name=label)=
 """Remove selected Physical groups or clear the built-in declarations when empty."""
 remove_physical_groups(dim_tags=())=_remove_physical_groups(dim_tags;geo=true)
 """Return the current built-in tag counter. Dimensions -2 and -1 denote surface and curve loops."""
-get_max_tag(dim)=_with_model(m->Model._native_geo_counter(m,dim))
+get_max_tag(dim)=_read_model(m->Model._native_geo_counter(m,dim))
 """Set the tag counter used by the next automatic built-in entity declaration."""
 set_max_tag(dim,value::Integer)=_with_model(m->Model._native_geo_counter(m,dim,value))
 """Duplicate built-in points, curves and surfaces. Publish the copies at `synchronize()`."""
@@ -3020,7 +3047,7 @@ function _generate_native_lookup_live(dim::Integer)
             reconciled=(_dim01_plan_records_reconciled(plan) &&
                 !_high_order_optimize_relocation())::Bool
             plan=(Base.inferencebarrier(_high_order_optimize_plan!)(plan,caller))::NamedTuple
-            (Base.inferencebarrier(_commit_tagged_plan_locked!)(plan;preserve_visibility=true,
+            (Base.inferencebarrier(_commit_tagged_plan_locked!)(plan;preserve_visibility=true,keep_numbering=false,
                                        element_tag_map=plan.visibility_tag_map,
                                        reconcile_records=!reconciled))::Nothing
             # Native renumber/completed generation clears lookup state before
@@ -3068,7 +3095,7 @@ function _generate_native_lookup_live(dim::Integer)
         reconciled=(_dim01_plan_records_reconciled(plan) &&
             !_high_order_optimize_relocation())::Bool
         plan=(Base.inferencebarrier(_high_order_optimize_plan!)(plan,caller))::NamedTuple
-        (Base.inferencebarrier(_commit_tagged_plan_locked!)(plan;preserve_visibility=true,
+        (Base.inferencebarrier(_commit_tagged_plan_locked!)(plan;preserve_visibility=true,keep_numbering=false,
             element_tag_map=plan.visibility_tag_map,reconcile_records=!reconciled))::Nothing
         for (kind,message) in get(plan,:native_recombine_events,())
             kind===:error ? _native_mesh_input_error_locked(message) :
@@ -3478,7 +3505,7 @@ end
 
 function _get_element_by_coordinates(x,y,z,dim=-1,strict=false)
     caller="API.mesh.get_element_by_coordinates"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         cached,class=_mesh_query_pair_locked(caller)
         p=_mesh_query_point(x,y,z,caller)
         dimension=_mesh_query_dimension(dim,caller)
@@ -3510,7 +3537,7 @@ end
 
 function _get_elements_by_coordinates(x,y,z,dim=-1,strict=false)
     caller="API.mesh.get_elements_by_coordinates"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         cached,class=_mesh_query_pair_locked(caller)
         p=_mesh_query_point(x,y,z,caller)
         dimension=_mesh_query_dimension(dim,caller)
@@ -3568,7 +3595,7 @@ end
 
 function _get_local_coordinates_in_element(element_tag,x,y,z)
     caller="API.mesh.get_local_coordinates_in_element"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         public_tag=_mesh_query_uid(element_tag,caller,"element_tag")
         _native_lookup_require_element_locked(public_tag,caller)===nothing &&
             return (0.0,0.0,0.0)
@@ -3589,7 +3616,7 @@ end
 function _get_element_qualities(element_tags,quality_name="minSICN",
                                 task=0,num_tasks=1)
     caller="API.mesh.get_element_qualities"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         cached,class=_mesh_query_pair_locked(caller)
         task_index,task_count=_mesh_query_tasks(task,num_tasks,caller)
         selected=_mesh_task_tags(element_tags,task_index,task_count,caller)
@@ -3641,7 +3668,7 @@ end
 
 function _get_jacobians(element_type,local_coord,tag=-1,task=0,num_tasks=1)
     caller="API.mesh.get_jacobians"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         cached,class=_mesh_query_pair_locked(caller)
         if _mesh_query_integer(element_type,caller,"element_type")==15
             point_mesh=_public_point_query_mesh(_model_locked(),cached,
@@ -3694,7 +3721,7 @@ end
 
 function _get_jacobian(element_tag,local_coord)
     caller="API.mesh.get_jacobian"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         public_tag=_mesh_query_uid(element_tag,caller,"element_tag")
         _native_lookup_require_element_locked(public_tag,caller)===nothing &&
             return Float64[],Float64[],Float64[]
@@ -3735,7 +3762,7 @@ end
 function _get_basis_functions_orientation(element_type,function_space_type,
                                           tag=-1,task=0,num_tasks=1)
     caller="API.mesh.get_basis_functions_orientation"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         cached,class=_mesh_query_pair_locked(caller)
         if _mesh_query_integer(element_type,caller,"element_type")==15
             point_mesh=_public_point_query_mesh(_model_locked(),cached,
@@ -3792,7 +3819,7 @@ end
 function _get_basis_functions_orientation_for_element(
     element_tag,function_space_type)
     caller="API.mesh.get_basis_functions_orientation_for_element"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         cached,class=_mesh_query_pair_locked(caller)
         point_mesh=_record_point_mesh(_model_locked(),cached,element_tag,caller)
         point_mesh===nothing || return mesh_basis_orientation(point_mesh,1,function_space_type;caller)
@@ -3847,7 +3874,7 @@ end
 function _get_keys(element_type,function_space_type,tag=-1,
                    return_coord=true)
     caller="API.mesh.get_keys"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         cached,class=_mesh_query_pair_locked(caller)
         if _mesh_query_integer(element_type,caller,"element_type")==15
             point_mesh=_public_point_query_mesh(_model_locked(),cached,
@@ -3903,7 +3930,7 @@ end
 function _get_keys_for_element(element_tag,function_space_type,
                                return_coord=true)
     caller="API.mesh.get_keys_for_element"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         public_tag=_mesh_query_uid(element_tag,caller,"element_tag")
         _native_lookup_require_element_locked(public_tag,caller)===nothing &&
             return Int32[],UInt64[],Float64[]
@@ -4034,7 +4061,7 @@ end
 
 function _get_edges(node_tags)
     caller="API.mesh.get_edges"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         cached=_cached_mesh_locked(caller)
         nodes=_mesh_public_node_indices(cached,node_tags,caller)
         tags,orientation=_mesh_edges(LAST_MESH_EDGES[],cached,nodes,caller)
@@ -4049,7 +4076,7 @@ end
 
 function _get_faces(face_type,node_tags)
     caller="API.mesh.get_faces"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         cached=_cached_mesh_locked(caller)
         _mesh_faces(LAST_MESH_FACES[],cached,face_type,
             _mesh_public_node_indices(cached,node_tags,caller),caller)
@@ -4057,7 +4084,7 @@ function _get_faces(face_type,node_tags)
 end
 
 function _get_all_edges()
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         cached=_cached_mesh_locked("API.mesh.get_all_edges")
         tags,nodes=_mesh_all_edges(LAST_MESH_EDGES[])
         return tags,_cache_node_tags(_mesh_public_tags(cached),nodes)
@@ -4065,7 +4092,7 @@ function _get_all_edges()
 end
 
 function _get_all_faces(face_type)
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         cached=_cached_mesh_locked("API.mesh.get_all_faces")
         tags,nodes=_mesh_all_faces(
             LAST_MESH_FACES[],face_type,"API.mesh.get_all_faces")
@@ -4559,7 +4586,7 @@ function _model_mesh_record(m::GeoModel,dim::Int,tag::Int)
     record=_raw_model_mesh_record(m,dim,tag)
     record===nothing && return nothing
     _cache_covers_record(public,dim,tag) || return record
-    return _record_uncovered_view(public,record)
+    return _record_rest_locked(public,record)
 end
 
 # Removing a cache row must not leave a surviving raw cell without coordinates.
@@ -4610,7 +4637,7 @@ function _discrete_mesh_records(m::GeoModel;include_authoritative=false,dim=noth
         # `dim` lists one dimension's records without building the others' views.
         dim===nothing || key[1]==dim || continue
         if !include_authoritative && _cache_covers_record(public,key...)
-            record=_record_uncovered_view(public,record)
+            record=_record_rest_locked(public,record)
             record===nothing && continue
         end
         push!(pairs,(key[1],key[2],record))
@@ -4618,7 +4645,7 @@ function _discrete_mesh_records(m::GeoModel;include_authoritative=false,dim=noth
     for (key,record) in m.meshing.attached
         dim===nothing || key[1]==dim || continue
         if !include_authoritative && _cache_covers_record(public,key...)
-            record=_record_uncovered_view(public,record)
+            record=_record_rest_locked(public,record)
             record===nothing && continue
         end
         push!(pairs,(key[1],key[2],record))
@@ -4638,25 +4665,15 @@ function _record_entry_owner(m::GeoModel,tag::UInt64;elements::Bool=false)
     public=_mesh_public_tags(LAST_MESH[])
     published=public!==nothing &&
         haskey(elements ? public.element_indices : public.node_indices,tag)
-    best=nothing
-    # Listing order: (dim, tag) ascending, a discrete record before an
-    # attached record of the same entity (the listing sort is stable).
-    for records in (m.discrete,m.meshing.attached),(key,record) in records
-        best!==nothing && (key[1],key[2])>=(best[1],best[2]) && continue
-        published && _cache_covers_record(public,key...) && continue
-        position=findfirst(==(tag),elements ? record.element_tags : record.node_tags)
-        position===nothing || (best=(key[1],key[2],record,position))
-    end
-    return best
+    return _record_entry(key->published && _cache_covers_record(public,key...),m,tag,elements)
 end
 
-# `_public_point_record_mesh` when a caller-owned record entry holds
-# `element_tag`. Without one (the tag is the cache's) it has nothing to find,
-# and its listing of every record view (the whole mesh) is skipped.
+# The mesh of a Point element that a record holds, nothing for any other element.
 function _record_point_mesh(model,cached,element_tag,caller)
     tag=_mesh_query_uid(element_tag,caller,"element_tag")
-    _record_entry_owner(model,tag;elements=true)===nothing && return nothing
-    return _public_point_record_mesh(model,cached,element_tag,caller)
+    owned=_record_entry_owner(model,tag;elements=true)
+    (owned===nothing || owned[3].element_types[owned[4]]!=15) && return nothing
+    return _public_point_query_mesh(model,cached,owned[2],caller;selected_tags=Set([tag]))
 end
 
 # Global node-tag → (record, position) index across every discrete and
@@ -4998,7 +5015,7 @@ end
 function _get_nodes(dim=-1,tag=-1,include_boundary=false,
                     return_parametric_coord=true)
     caller="API.mesh.get_nodes"
-    return lock(STATE_LOCK) do
+    return _read_session() do
         model=_model_locked()
         dimension=_mesh_query_dimension(dim,caller)
         entity=_mesh_query_integer(tag,caller,"tag")
@@ -5165,7 +5182,7 @@ end
 
 function _get_node_native_lookup_live(node_tag)
     caller="API.mesh.get_node"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         model=_model_locked()
         tag=_mesh_query_uid(node_tag,caller,"node_tag")
         # Discrete and attached records carry caller-assigned tags — check them
@@ -5195,9 +5212,11 @@ function _get_node_native_lookup_live(node_tag)
             return vec(overlay.coords[:,tag]),parameters,dimension,Int(entity)
         end
         dimension,entity=class.node_entities[tag]
-        stored=class.node_parametric[tag]
+        held=get(STATE_LOCK.moved,_cache_node_tag(class.public_tags,tag),0)
+        stored=held==0 ? class.node_parametric[tag] : STATE_LOCK.moves[held].parametric
         parameters=stored===nothing ? Float64[] : copy(stored)
-        return cached.coords[:,tag],parameters,dimension,Int(entity)
+        place=held==0 ? cached.coords[:,tag] : collect(STATE_LOCK.moves[held].coord)
+        return place,parameters,dimension,Int(entity)
     end
 end
 
@@ -5205,7 +5224,7 @@ end
 # `GModel::getMeshVerticesForPhysicalGroup`.
 function _get_nodes_for_physical_group(dim,tag)
     caller="API.mesh.get_nodes_for_physical_group"
-    return lock(STATE_LOCK) do
+    return _read_session() do
         model=_model_locked()
         dimension=_mesh_query_integer(dim,caller,"dim")
         dimension in 0:3 || throw(ArgumentError(
@@ -5227,7 +5246,7 @@ end
 
 function _get_embedded(dim,tag)
     caller="API.mesh.get_embedded"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         model=_model_locked()
         dimension=_mesh_query_integer(dim,caller,"dim")
         dimension in 0:3 || throw(ArgumentError(
@@ -5291,7 +5310,7 @@ end
 
 function _get_sizes(dim_tags)
     caller="API.mesh.get_sizes"
-    return lock(STATE_LOCK) do
+    return _read_session() do
         model=_model_locked()
         pairs=_mesh_parse_dim_tags_lenient(dim_tags,caller)
         return Float64[pair[1]==0 ? get(model.point_size,pair[2],0.0) : 0.0
@@ -5301,7 +5320,7 @@ end
 
 function _get_elements(dim=-1,tag=-1)
     caller="API.mesh.get_elements"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         model=_model_locked()
         dimension=_mesh_query_dimension(dim,caller)
         entity=_mesh_query_integer(tag,caller,"tag")
@@ -5377,7 +5396,7 @@ end
 
 function _get_element_types(dim=-1,tag=-1)
     caller="API.mesh.get_element_types"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         model=_model_locked()
         dimension=_mesh_query_dimension(dim,caller)
         entity=_mesh_query_integer(tag,caller,"tag")
@@ -5481,7 +5500,7 @@ end
 
 function _get_element_native_lookup_live(element_tag)
     caller="API.mesh.get_element"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         model=_model_locked()
         tag=_mesh_query_uid(element_tag,caller,"element_tag")
         # Discrete/attached element tags are caller-assigned and sparse —
@@ -5546,7 +5565,7 @@ end
 
 function _get_elements_by_type(element_type,tag=-1,task=0,num_tasks=1)
     caller="API.mesh.get_elements_by_type"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         model=_model_locked()
         entity=_mesh_query_integer(tag,caller,"tag")
         msh=_mesh_query_integer(element_type,caller,"element_type")
@@ -5731,7 +5750,7 @@ end
 function _get_nodes_by_element_type(element_type,tag=-1,
                                     return_parametric_coord=true)
     caller="API.mesh.get_nodes_by_element_type"
-    return lock(STATE_LOCK) do
+    return _read_session() do
         model=_model_locked()
         parametric=_mesh_query_bool(
             return_parametric_coord,caller,"return_parametric_coord")
@@ -5870,7 +5889,7 @@ end
 
 function _get_barycenters(element_type,tag,fast,primary,task=0,num_tasks=1)
     caller="API.mesh.get_barycenters"
-    return lock(STATE_LOCK) do
+    return _read_session() do
         model=_model_locked()
         entity=_mesh_query_integer(tag,caller,"tag")
         msh=_mesh_query_integer(element_type,caller,"element_type")
@@ -5979,7 +5998,7 @@ end
 function _get_element_edge_nodes(element_type,tag=-1,primary=false,
                                  task=0,num_tasks=1)
     caller="API.mesh.get_element_edge_nodes"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         model=_model_locked()
         entity=_mesh_query_integer(tag,caller,"tag")
         msh=_mesh_query_integer(element_type,caller,"element_type")
@@ -6025,7 +6044,7 @@ end
 function _get_element_face_nodes(element_type,face_type,tag=-1,primary=false,
                                  task=0,num_tasks=1)
     caller="API.mesh.get_element_face_nodes"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         model=_model_locked()
         entity=_mesh_query_integer(tag,caller,"tag")
         msh=_mesh_query_integer(element_type,caller,"element_type")
@@ -6072,9 +6091,10 @@ function _get_element_face_nodes(element_type,face_type,tag=-1,primary=false,
 end
 
 function _get_max_node_tag()
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         model=_model_locked()
         NODE_COUNTER_WRAPPED[] && return NODE_TAG_MAX[]
+        STATE_LOCK.max_node_tag===nothing || return STATE_LOCK.max_node_tag
         cached=LAST_MESH[]
         overlay=_high_order_overlay(cached)
         maximum_tag=overlay===nothing ?
@@ -6087,14 +6107,15 @@ function _get_max_node_tag()
         for records in (model.discrete,model.meshing.attached),record in values(records)
             maximum_tag=max(maximum_tag,maximum(record.node_tags;init=UInt64(0)))
         end
-        return max(UInt64(maximum_tag),NODE_TAG_MAX[])
+        return STATE_LOCK.max_node_tag=max(UInt64(maximum_tag),NODE_TAG_MAX[])
     end
 end
 
 function _get_max_element_tag()
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         model=_model_locked()
         ELEMENT_COUNTER_WRAPPED[] && return ELEMENT_TAG_MAX[]
+        STATE_LOCK.max_element_tag===nothing || return STATE_LOCK.max_element_tag
         cached=LAST_MESH[]
         _,_,total=cached===nothing ? (0,0,0) : _mesh_element_offsets(cached)
         maximum_tag=total
@@ -6104,7 +6125,7 @@ function _get_max_element_tag()
         for records in (model.discrete,model.meshing.attached),record in values(records)
             maximum_tag=max(maximum_tag,maximum(record.element_tags;init=UInt64(0)))
         end
-        return max(UInt64(maximum_tag),ELEMENT_TAG_MAX[])
+        return STATE_LOCK.max_element_tag=max(UInt64(maximum_tag),ELEMENT_TAG_MAX[])
     end
 end
 
@@ -7289,7 +7310,7 @@ end
 
 function _get_duplicate_nodes(dim_tags=())
     caller="API.mesh.get_duplicate_nodes"
-    return lock(STATE_LOCK) do
+    return _read_session() do
         model=_model_locked()
         pairs=_mesh_parse_dim_tags(dim_tags,caller)
         cached=LAST_MESH[]
@@ -7345,9 +7366,11 @@ end
 
 # Set one node's Cartesian coordinates and optional retained native parameters.
 # An empty parameter request preserves the original native parametrization.
+# `GModel` moves the node and nothing else, so a node of the cached mesh is held
+# back until something other than a query needs it (`_settle_node_moves_locked!`).
 function _set_node(node_tag,coord,parametric_coord=Float64[])
     caller="API.mesh.set_node"
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         model=_model_locked()
         tag=_mesh_query_uid(node_tag,caller,"node_tag")
         _native_lookup_require_node_locked(tag,caller) || return nothing
@@ -7362,26 +7385,42 @@ function _set_node(node_tag,coord,parametric_coord=Float64[])
         (parametric_coord isa AbstractVector ||
          parametric_coord isa Tuple) || throw(ArgumentError(
             "$caller: parametric_coord must be a vector or tuple"))
-        # Caller-assigned record nodes resolve before the dense cache so a
-        # sparse tag updates its stored coordinate row in place. A tag the
-        # cache publishes stays cache-owned even when a covered record
-        # mirrors it, so record lookup only considers caller-owned tags.
-        tag32=tag
-        public=_mesh_public_tags(LAST_MESH[])
-        record_owned=public===nothing || !haskey(public.node_indices,tag32)
-        if record_owned
-            for (_,_,record) in _discrete_mesh_records(model;include_authoritative=true)
-                position=findfirst(==(tag32),record.node_tags)
-                position===nothing && continue
+        # A tag the cache publishes stays the cache's even when a covered
+        # record mirrors it; the others are nodes of the records.
+        cached=LAST_MESH[]
+        public=_mesh_public_tags(cached)
+        row=public===nothing ? 0 : get(public.node_indices,tag,0)
+        if row==0
+            owned=_record_entry(Returns(false),model,tag,false)
+            if owned!==nothing
+                _,_,record,position=owned
                 params=_mesh_update_node_parameters(Model._model_mesh_node_parameters(record,position),
                     parametric_coord,caller)
                 record.node_coords[:,position]=values
-                record.node_native_params[tag32]=params===nothing ? Float64[] : params
+                record.node_native_params[tag]=params===nothing ? Float64[] : params
                 params===nothing || size(record.node_params,1)!=length(params) ||
                     (record.node_params[:,position]=params)
+                empty!(STATE_LOCK.rests)
+                view=STATE_LOCK.view
+                view===nothing || view.class===nothing || view.class.public_tags===nothing ||
+                    _query_view_place!(view,tag,values,params)
                 return nothing
             end
+        elseif cached isa MixedMesh
+            held=get(STATE_LOCK.moved,tag,0)
+            previous=held==0 ? _cached_classification_locked(cached).node_parametric[row] :
+                STATE_LOCK.moves[held].parametric
+            _hold_node_move_locked!(_NodeMove(tag,row,Tuple(values),
+                _mesh_update_node_parameters(previous,parametric_coord,caller)))
+            return nothing
         end
+        lock(()->_set_node_now!(tag,values,parametric_coord,caller),STATE_LOCK)
+        return nothing
+    end
+end
+
+# A node of a cached mesh without public tags, or with an order-2 overlay.
+function _set_node_now!(tag,values,parametric_coord,caller)
         cached=_cached_mesh_locked(caller)
         overlay=_high_order_overlay(cached)
         tag=_cache_node_index(_mesh_public_tags(cached),tag,
@@ -7404,22 +7443,6 @@ function _set_node(node_tag,coord,parametric_coord=Float64[])
         count=nnodes(cached)
         (1<=tag<=count) || throw(ArgumentError(
             "$caller: unknown node $tag; expected a dense tag in 1:$count"))
-        if cached isa MixedMesh && cached.entity_data!==nothing && _mesh_public_tags(cached)!==nothing
-            class=_cached_classification_locked(cached)
-            runtime=copy(class.node_parametric)
-            runtime[tag]=_mesh_update_node_parameters(runtime[tag],parametric_coord,caller)
-            parameters=Union{Nothing,NodeParameter}[
-                value!==nothing && length(value)==owner[1] ? value : nothing
-                for (owner,value) in zip(class.node_entities,runtime)]
-            coordinates=copy(cached.coords)
-            coordinates[:,tag]=values
-            replacement=_mixed_rebuild_metadata(cached,cached.blocks;
-                coords=coordinates,node_parametric=parameters)
-            _replace_mesh_cache_locked!(replacement,_mixed_rebind_class(class,replacement;
-                node_parametric=runtime);
-                                        preserve_visibility=true)
-            return nothing
-        end
         class=_cached_classification_locked(cached)
         stored_parameters=class===nothing ? nothing : copy(class.node_parametric)
         if !isempty(parametric_coord)
@@ -7453,7 +7476,6 @@ function _set_node(node_tag,coord,parametric_coord=Float64[])
         _replace_mesh_cache_with_overlay_locked!(replacement,new_class,caller;
             prepared_overlay=prepared,preserve_visibility=class!==nothing && class.public_tags!==nothing)
         return nothing
-    end
 end
 
 # Parses an explicit `old_tags`/`new_tags` renumbering pair list into a dense
@@ -7636,7 +7658,7 @@ function _renumber_nodes_native_lookup_live(old_tags=(),new_tags=())
                 renames[UInt64(old)]=UInt64(new)
             end
             _record_renumber!(records,renames,"node")
-            _replace_mesh_cache_locked!(new_mesh,new_class)
+            _replace_mesh_cache_locked!(new_mesh,new_class;node_rows=inverse)
             return nothing
         end
         blocks=Vector{Matrix{Int32}}(undef,3)
@@ -7665,7 +7687,7 @@ function _renumber_nodes_native_lookup_live(old_tags=(),new_tags=())
         end
         _record_renumber!(records,renames,"node")
         _replace_mesh_cache_with_overlay_locked!(new_mesh,new_class,caller;
-            prepared_overlay=prepared)
+            prepared_overlay=prepared,node_rows=inverse)
         return nothing
     end
 end
@@ -7787,7 +7809,7 @@ function _remove_public_elements_locked!(model,cached,class,dimension,entity,ele
     _mesh_classified_entity(model,class,dimension,entity,caller)
     public=class.public_tags
     record=_model_mesh_record(model,dimension,entity)
-    raw=record===nothing ? Set{UInt64}() : Set(UInt64.(record.element_tags))
+    raw=record===nothing ? UInt64[] : length(element_tags)<=16 ? record.element_tags : Set(record.element_tags)
     dense=Set{Int}();record_tags=UInt64[]
     catalog=_cache_catalog(cached,class)
     if isempty(element_tags)
@@ -7816,17 +7838,26 @@ function _remove_public_elements_locked!(model,cached,class,dimension,entity,ele
             push!(dense,index)
         end
     end
+    if isempty(dense)
+        # The cached mesh stays; the elements only leave their record, which
+        # checks all tags first.
+        record===nothing && return nothing
+        gone=isempty(element_tags) ? copy(record.element_tags) : record_tags
+        isempty(gone) && return nothing
+        _record_remove_elements!(_raw_model_mesh_record(model,dimension,entity),
+            isempty(element_tags) ? UInt64[] : record_tags,caller)
+        slot=_current_slot_index_locked()
+        flags=slot==0 ? () : values(MODEL_SLOTS[slot].window_element_visibility)
+        for tag in gone
+            delete!(ELEMENT_VISIBILITY[],tag)
+            foreach(window->delete!(window,tag),flags)
+        end
+        return nothing
+    end
     staged=Model._model_mesh_transaction_copy(model)
     if record!==nothing && (isempty(element_tags) || !isempty(record_tags))
         target=_raw_model_mesh_record(staged,dimension,entity)
         _record_remove_elements!(target,isempty(element_tags) ? UInt64[] : record_tags,caller)
-    end
-    if isempty(dense)
-        overlay=_high_order_overlay(cached)
-        prepared=overlay===nothing ? nothing : (overlay,LAST_MESH_HIGH_ORDER_MIDS[])
-        _replace_mesh_cache_with_overlay_locked!(cached,class,caller;
-            prepared_overlay=prepared,preserve_visibility=true,staged_model=staged)
-        return nothing
     end
     selections=[findall(column->!(offset+column in dense),axes(cells,2))
                 for (_,_,offset,cells,_) in catalog]
@@ -8337,7 +8368,8 @@ function _set_mesh_visibility(element_tags,value)
     flag=_mesh_query_integer(value,caller,"value")
     typemin(Int32)<=flag<=typemax(Int32) || throw(ArgumentError(
         "$caller: value $value is out of range"))
-    return lock(STATE_LOCK) do
+    # The flags are no part of what the queries keep.
+    return _read_session(;moves=true) do
         model=_model_locked()
         cached=LAST_MESH[]
         for raw in element_tags
@@ -8381,7 +8413,7 @@ function _get_mesh_visibility(element_tags)
     (element_tags isa AbstractVector || element_tags isa Tuple) ||
         throw(ArgumentError(
             "$caller: element_tags must be a vector or tuple of element tags"))
-    return lock(STATE_LOCK) do
+    return _read_session(;moves=true) do
         model=_model_locked()
         cached=LAST_MESH[]
         values=Int32[]
@@ -8407,7 +8439,7 @@ function _get_periodic(dim,tags)
     dimension in 0:3 || throw(ArgumentError("$caller: dim must be in 0:3"))
     (tags isa AbstractVector || tags isa Tuple) || throw(ArgumentError(
         "$caller: tags must be a vector or tuple of entity tags"))
-    return _with_model() do current
+    return _read_model() do current
         # A mesh loaded with a `$Periodic` section carries its relations as
         # links of the cache; they answer before the model's own constraints.
         cached=LAST_MESH[]
@@ -8823,7 +8855,7 @@ end
 
 function _commit_tagged_plan_locked!(plan;authority=plan.authority,
         preserve_visibility::Bool=false,element_tag_map=nothing,
-        reconcile_records::Bool=true)
+        reconcile_records::Bool=true,keep_numbering::Bool=true)
     _higher_prepare_api_plan_authority!(plan)
     plan.model.meshing.size_callback=_model_locked().meshing.size_callback
     class=_classification_with_public_tags(plan.class,
@@ -8847,7 +8879,8 @@ function _commit_tagged_plan_locked!(plan;authority=plan.authority,
     end
     index!=0 && (MODEL_SLOTS[index].model=plan.model)
     CURRENT[]=plan.model
-    _replace_mesh_cache_locked!(plan.mesh,class;preserve_visibility,reconcile_records)
+    _replace_mesh_cache_locked!(plan.mesh,class;preserve_visibility,reconcile_records,keep_numbering,
+        node_tag_map=get(plan,:node_tag_map,nothing))
     if hasproperty(plan,:node_counter_wrapped) && plan.node_counter_wrapped
         NODE_TAG_MAX[]=plan.max_node_tag
         NODE_COUNTER_WRAPPED[]=true
@@ -8900,7 +8933,7 @@ end
 
 function _add_nodes_native_lookup_live(dim,tag,node_tags,coord,parametric_coord=Float64[])
     caller="API.mesh.add_nodes"
-    return lock(STATE_LOCK) do
+    return _extend_session() do
         # Native addNodes validates the owner and vector lengths before any
         # MVertex constructor can advance the unsigned allocation clock.
         model_caller="add_discrete_nodes!"
@@ -8938,8 +8971,19 @@ function _add_nodes_native_lookup_live(dim,tag,node_tags,coord,parametric_coord=
             maximum_tag=automatic ? uid : max(maximum_tag,uid)
         end
         NODE_TAG_MAX[]=maximum_tag
-        _edit_mesh_records_locked!() do model
-            add_discrete_nodes!(model,dim,tag,tags,coord,parametric_coord)
+        model=_model_locked()
+        _publish_cache_tags_locked!()
+        present=_mesh_entries_locked(model,false,count)
+        if (issorted(tags;lt=<=) || allunique(tags)) && !any(in(present),tags)
+            add_discrete_nodes!(model,dimension,entity,tags,coord,parametric_coord;_new_node_tags=true)
+            record=Model._discrete_data(model,dimension,entity,caller)
+            _list_record_entries_locked!(dimension,entity,record,length(record.node_tags)-count+1,false)
+        else
+            lock(STATE_LOCK) do
+                _edit_mesh_records_locked!() do staged
+                    add_discrete_nodes!(staged,dim,tag,tags,coord,parametric_coord)
+                end
+            end
         end
         return nothing
     end
@@ -8958,14 +9002,21 @@ function _native_add_element_block_locked!(dim,tag,mtype,requested_tags,nodes,ca
         "$caller: element tag and connectivity counts differ"))
     model=_model_locked()
     Model._discrete_data(model,dim,tag,caller)
-    known=Set{UInt64}(_record_edit_cache_nodes())
-    seen=Set{UInt64}()
-    for (_,record) in Model._discrete_mesh_records_model(model)
-        union!(known,record.node_tags);union!(seen,record.element_tags)
-    end
+    _publish_cache_tags_locked!()
     connectivity=UInt64[_mesh_query_uid(node,caller,"node tag") for node in nodes]
     tags=Vector{UInt64}(undef,count)
-    for index in 1:count
+    _native_element_tags!(tags,connectivity,width,requested_tags,_mesh_entries_locked(model,false,length(nodes)),
+        _mesh_entries_locked(model,true,count),caller) || return false
+    public=_mesh_public_tags(LAST_MESH[])
+    public===nothing || _cache_covers_record(public,dim,tag) || any(uid->haskey(public.element_indices,uid),tags) &&
+        throw(ArgumentError("API mesh record edit: public element tag conflicts with the native cache"))
+    record=Model._append_discrete_elements!(model,dim,tag,Int(mtype),tags,connectivity,caller)
+    _list_record_entries_locked!(dim,tag,record,length(record.element_tags)-count+1,true)
+    return true
+end
+
+function _native_element_tags!(tags,connectivity,width,requested_tags,known::K,seen::S,caller) where {K,S}
+    for index in eachindex(tags)
         for slot in width*(index-1)+1:width*index
             node=connectivity[slot]
             if !(node in known)
@@ -8984,11 +9035,43 @@ function _native_add_element_block_locked!(dim,tag,mtype,requested_tags,nodes,ca
         push!(seen,uid);tags[index]=uid
         ELEMENT_TAG_MAX[]=automatic ? uid : max(ELEMENT_TAG_MAX[],uid)
     end
-    _edit_mesh_records_locked!() do staged
-        add_discrete_elements!(staged,dim,tag,[mtype],[tags],[connectivity];
-            _known_node_tags=_record_edit_cache_nodes())
-    end
     return true
+end
+
+# The tags of all nodes, or of all elements that records hold, to ask with `in`
+# and to `push!` to. A few questions go to the mesh itself, many to a set.
+struct _MeshEntries
+    model::GeoModel
+    public::Union{Nothing,_CachePublicTags}
+    elements::Bool
+    added::Set{UInt64}
+end
+Base.in(uid::UInt64,entries::_MeshEntries)=uid in entries.added ||
+    (entries.public!==nothing && haskey(entries.public.node_indices,uid)) ||
+    _record_entry(Returns(false),entries.model,uid,entries.elements)!==nothing
+Base.push!(entries::_MeshEntries,uid::UInt64)=(push!(entries.added,uid);entries)
+
+function _mesh_entries_locked(model,elements::Bool,questions::Int)
+    public=elements ? nothing : _mesh_public_tags(LAST_MESH[])
+    questions<=64 && (elements || public!==nothing || LAST_MESH[]===nothing) &&
+        return _MeshEntries(model,public,elements,Set{UInt64}())
+    tags=Elements._TagSet()
+    elements || foreach(uid->push!(tags,uid),_record_edit_cache_nodes())
+    for (_,record) in Model._discrete_mesh_records_model(model)
+        foreach(uid->push!(tags,uid),elements ? record.element_tags : record.node_tags)
+    end
+    return tags
+end
+
+# Entries of records are found by public tags, which a cached mesh may lack.
+function _publish_cache_tags_locked!()
+    cached=LAST_MESH[]
+    class=cached===nothing ? nothing : _cached_classification_locked(cached)
+    (class===nothing || class.public_tags!==nothing) && return nothing
+    overlay=_high_order_overlay(cached)
+    LAST_MESH_CLASS[]=_classification_with_public_tags(class,_cache_public_tags(cached;
+        node_count=overlay===nothing ? nnodes(cached) : nnodes(overlay)))
+    return nothing
 end
 
 function _record_edit_cache_nodes()
@@ -9003,7 +9086,7 @@ end
 
 function _add_elements_native_lookup_live(dim,tag,element_types,element_tags,node_tags)
     caller="API.mesh.add_elements"
-    return lock(STATE_LOCK) do
+    return _extend_session() do
         (element_types isa AbstractVector || element_types isa Tuple) &&
             (element_tags isa AbstractVector || element_tags isa Tuple) &&
             (node_tags isa AbstractVector || node_tags isa Tuple) &&
@@ -9024,7 +9107,7 @@ function _add_elements_by_type_native_lookup_live(tag,element_type,element_tags,
     caller="API.mesh.add_elements_by_type"
     mtype=_mesh_query_integer(element_type,caller,"element_type")
     dim=Int(msh_spec(mtype).dim)
-    return lock(STATE_LOCK) do
+    return _extend_session() do
         current=_model_locked()
         owner=Model._tag(tag,caller,dim)
         _model_entity_known(current,dim,owner) || throw(ArgumentError(
@@ -9069,7 +9152,7 @@ end
 # Imported partition entities retain their native parent and Ghost receipts.
 function _get_ghost_elements(dim,tag)
     caller="API.mesh.get_ghost_elements"
-    return lock(STATE_LOCK) do
+    return _read_session() do
         model=_model_locked()
         cached=LAST_MESH[]
         dimension=_mesh_query_integer(dim,caller,"dim")
@@ -9401,7 +9484,7 @@ function _mesh_primary_node_mask(mesh::MixedMesh)
 end
 
 function _get_periodic_nodes(dim,slave_entity,include_high_order_nodes=false)
-    return lock(STATE_LOCK) do
+    return _read_session() do
         current=_model_locked()
         include_high_order=_mesh_query_bool(include_high_order_nodes,
             "API.mesh.get_periodic_nodes","include_high_order_nodes")

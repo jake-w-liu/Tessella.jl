@@ -972,7 +972,7 @@ exist — discrete entities use their own record, native entities a meshing
 attachment.
 """
 function add_discrete_nodes!(m::GeoModel,dim,tag,node_tags,coords,
-                             params=Float64[])
+                             params=Float64[];_new_node_tags::Bool=false)
     caller="add_discrete_nodes!"
     dimension=_dimension(dim,caller)
     t=_tag(tag,caller,dimension)
@@ -1001,6 +1001,7 @@ function add_discrete_nodes!(m::GeoModel,dim,tag,node_tags,coords,
     # supplied; retain the input validation before discarding those values.
     dimension==3 && empty!(pflat)
     record=_discrete_data(m,dimension,t,caller)
+    _new_node_tags && return _append_discrete_nodes!(m,dimension,t,record,tags,flat,pflat)
     requested=Set(tags)
     lowest,highest=isempty(tags) ? (typemax(UInt64),UInt64(0)) : extrema(tags)
     for (key,other) in _discrete_mesh_records_model(m)
@@ -1061,6 +1062,53 @@ function add_discrete_nodes!(m::GeoModel,dim,tag,node_tags,coords,
     haskey(m.discrete,(dimension,t)) ||
         (m.meshing.attached[(dimension,t)]=record)
     return nothing
+end
+
+# Nodes whose tags no record has yet. The columns grow like vectors, so nodes
+# that come one by one do not copy all the others each time.
+function _append_discrete_nodes!(m,dimension,t,record,tags,flat,pflat)
+    old=length(record.node_tags);total=old+length(tags)
+    append!(record.node_tags,tags)
+    record.node_coords=reshape(append!(vec(record.node_coords),flat),3,total)
+    rows=isempty(pflat) ? size(record.node_params,1) : dimension
+    if rows==size(record.node_params,1) && old==size(record.node_params,2)
+        values=isempty(pflat) ? zeros(rows*length(tags)) : pflat
+        record.node_params=reshape(append!(vec(record.node_params),values),rows,total)
+    else
+        parameters=zeros(rows,total)
+        rows==size(record.node_params,1) &&
+            (kept=1:min(old,size(record.node_params,2));parameters[:,kept]=record.node_params[:,kept])
+        isempty(pflat) || (parameters[:,old+1:total]=pflat)
+        record.node_params=parameters
+    end
+    for (index,node) in enumerate(tags)
+        record.node_native_params[node]=isempty(pflat) ? NodeParameter() :
+            @view pflat[dimension*(index-1)+1:dimension*index]
+    end
+    haskey(m.discrete,(dimension,t)) || (m.meshing.attached[(dimension,t)]=record)
+    return nothing
+end
+
+function _discrete_cell_dimension(msh_type,dimension,t,caller)
+    msh_dimension(msh_type)==dimension || throw(ArgumentError(
+        "$caller: wrong type of element for " *
+        "$(("Point","Curve","Surface","Volume")[dimension+1]) $t " *
+        "(MSH type $msh_type has dimension $(msh_dimension(msh_type)))"))
+    return nothing
+end
+
+# Elements of one type with new tags and known nodes.
+function _append_discrete_elements!(m::GeoModel,dimension::Int,t::Int,msh_type::Int,tags,connectivity,caller)
+    record=_discrete_data(m,dimension,t,caller)
+    isempty(tags) || _discrete_cell_dimension(msh_type,dimension,t,caller)
+    width=msh_num_nodes(msh_type);old=length(record.element_nodes.data)
+    append!(record.element_types,Iterators.repeated(Int32(msh_type),length(tags)))
+    append!(record.element_tags,tags)
+    append!(record.element_nodes.data,connectivity)
+    append!(record.element_nodes.start,range(old+1;step=width,length=length(tags)))
+    append!(record.element_nodes.width,Iterators.repeated(Int32(width),length(tags)))
+    haskey(m.discrete,(dimension,t)) || (m.meshing.attached[(dimension,t)]=record)
+    return record
 end
 
 """
@@ -1150,11 +1198,7 @@ function add_discrete_elements!(m::GeoModel,dim,tag,element_types,element_tags,
         # `_addElements` checks the block's family against the entity after
         # its nodes: points on Points, lines on Curves, triangles and
         # quadrangles on Surfaces, volume cells on Volumes.
-        isempty(block_tags) || msh_dimension(msh_type)==dimension ||
-            throw(ArgumentError(
-                "$caller: wrong type of element for " *
-                "$(("Point","Curve","Surface","Volume")[dimension+1]) $t " *
-                "(MSH type $msh_type has dimension $(msh_dimension(msh_type)))"))
+        isempty(block_tags) || _discrete_cell_dimension(msh_type,dimension,t,caller)
     end
     for (msh_type,element_tag,connectivity) in staged
         push!(record.element_types,msh_type)
