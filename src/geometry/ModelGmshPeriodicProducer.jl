@@ -640,7 +640,8 @@ function _gmsh_native_periodic_surface(m::GeoModel,tag::Int,options,input,high_w
         end
         node=[bds_node;zeros(Int,4)]
         cells,folded=_gmsh_meshadapt_cells!(m,tag,bds,node,q->nodes.owners[node[q]],
-            q->nodes.world[node[q]],Int[],options,caller;lift=chart.lift,form=ground,
+            q->nodes.world[node[q]],q->nodes.parameters[node[q]],Int[],options,caller;
+            lift=chart.lift,form=ground,
             background=_GmshMeshAdaptChartBackground(background),
             projection=_gmsh_meshadapt_projection(chart,m,tag,lc,caller),
             plane=false,normal=_gmsh_meshadapt_normal(chart),size_field,domain,

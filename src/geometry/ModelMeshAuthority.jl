@@ -319,6 +319,8 @@ function _model_generation_settings(settings,order;optimize_pyramids=0.0)
         refine_steps=settings.refine_steps,allow_swap_angle=settings.allow_swap_angle,
         check_surface_normal_validity=settings.check_surface_normal_validity,
         cross_field_closest_point=settings.cross_field_closest_point,
+        compound_lc_factor=settings.compound_lc_factor,
+        compound_classify=settings.compound_classify,
         algorithm_2d=settings.algorithm_2d,algorithm_3d=settings.algorithm_3d,
         flexible_transfinite=settings.flexible_transfinite,
         lc_factor=settings.lc_factor,recombine_all=settings.recombine_all,

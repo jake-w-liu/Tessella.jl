@@ -94,20 +94,25 @@ _gmsh_meshadapt_projection(chart::_GmshOCCChart,m,tag,lc,caller)=
         _GmshOCCProjection(chart.geometry,lc)
 
 # `refineMeshBDS` twice on the BDS mesh `bds`, whose point `v` is the model
-# node `node[v]` (0 for none) on the entity `owner(v)` at `world(v)`, and
-# BDS2GMSH. Returns the cells as BDS points, in the mesher's order and
+# node `node[v]` (0 for none) on the entity `owner(v)` at `world(v)`, on a Curve
+# at its `parameter(v)`, and BDS2GMSH. Returns the cells as BDS points, in the mesher's order and
 # winding, and whether some of them stayed turned against the face's normal;
 # `embedded` are the embedded Points' BDS points.
 function _gmsh_meshadapt_cells!(m::GeoModel,tag::Int,bds,node::Vector{Int},owner,world,
-        embedded,options,caller;lift,form,background,projection,plane::Bool,
+        parameter,embedded,options,caller;lift,form,background,projection,plane::Bool,
         discrete::Bool=false,normal=nothing,size_field=nothing,
         domain=NTuple{2,Float64}[],far=(0.0,0.0))
-    # The characteristic lengths of the model's nodes; the nodal size field
-    # replaces them but on embedded points.
+    # The characteristic lengths of the model's nodes. The nodal size field
+    # replaces them but on embedded points, which have the size of their Point
+    # or, on a face with a period, of their Curve.
     for v in eachindex(node)
         node[v]==0 && continue
-        value=_ModelAlgorithmBackgroundSize(m,Int(owner(v)[1]),Int(owner(v)[2]),
-            options,size_field,caller)(world(v)...)
+        dim,entity=Int(owner(v)[1]),Int(owner(v)[2])
+        value=if dim<2 && (bds.ptag[v]<0 || v in embedded)
+            _model_node_bgm(m,dim,entity,parameter(v),world(v),options,caller)
+        else
+            _ModelAlgorithmBackgroundSize(m,dim,entity,options,size_field,caller)(world(v)...)
+        end
         bds.lcbgm[v]=value;bds.lc[v]=value
     end
     isempty(domain) || Mesh2D._gmsh_bds_remove_degeneracies!(bds,node)
@@ -191,7 +196,7 @@ function _gmsh_meshadapt_production(m::GeoModel,tag::Int,source,limit::UInt64,op
     node=Int[ids[v]<0 ? 0 : Int(row_of[v]) for v in eachindex(p.x)]
     # As in Gmsh, only a periodic face is refined for turned triangles.
     cells,_=_gmsh_meshadapt_cells!(m,tag,bds,node,v->source.owners[node[v]],
-        v->source.world[node[v]],[v for v in eachindex(node) if node[v] in embedded_rows],
+        v->source.world[node[v]],v->source.parameters[node[v]],[v for v in eachindex(node) if node[v] in embedded_rows],
         options,caller;lift,form,background,projection,plane,discrete,normal,size_field)
     rows=[(tag=source.tags[r],owner=source.owners[r],parameter=source.parameters[r],
         retained=!(r in source.forced_rows),uv=(source.x[r],source.y[r]),

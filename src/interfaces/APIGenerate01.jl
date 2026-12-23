@@ -2648,6 +2648,8 @@ function _generate_dim01_plan(source_model,cached,cached_class,dimension::Int,
     high_order=_dim01_first_order!(assembly,m;retired_nodes)
     discarded=Set{Tuple{Int,Int32}}()
     if dimension==1
+        Model._model_declare_compounds!(m,(1,),caller)
+        entities=model_entities(m)
         for entity in entities
             entity[1]>=2 && !_dim01_fully_discrete(m,entity) &&
                 push!(discarded,(entity[1],Int32(entity[2])))
@@ -2656,6 +2658,7 @@ function _generate_dim01_plan(source_model,cached,cached_class,dimension::Int,
         filter!(owner->!(owner in discarded),done)
         first_nodes=_dim01_point_phase!(assembly,m,entities;options=options)
         union!(discarded,_dim01_curve_phase!(assembly,m,options,entities,first_nodes,high_order;done,geometry_birth,curve_births,reuse_curve_params))
+        _dim01_compound_curves!(assembly,m,options,first_nodes;done,geometry_birth,curve_births)
         for (dim,tag) in discarded
             dim==1 && delete!(m.meshing.native_geo_kernel.retired_point_curves,Int(tag))
         end

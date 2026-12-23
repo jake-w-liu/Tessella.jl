@@ -416,8 +416,7 @@ function set_compound!(m::GeoModel,dim,tags)
         _mesh_attr_entity!(m,dimension,t,caller)
         push!(entity_tags,t)
     end
-    sort!(unique!(entity_tags))
-    push!(m.meshing.compounds,dimension=>entity_tags)
+    push!(m.meshing.compounds,dimension=>unique!(entity_tags))
     return nothing
 end
 

@@ -697,6 +697,15 @@ function _model_curve_bgm(m::GeoModel,curve::Integer,u::Float64,xyz,t0::Float64,
         t0,t1,options,caller;_native_producer,_native_geometry)
 end
 
+# `BGM_MeshSize` at a mesh node on a Point or, at `parameter`, on a Curve.
+function _model_node_bgm(m::GeoModel,dim::Int,tag::Int,parameter,xyz,
+                         options::_ModelMesh1DOptions,caller::AbstractString)
+    dim==0 && return _model_vertex_bgm(m,tag,xyz,options,caller;_native_producer=true)
+    t0,t1=_model_curve_param_bounds(m,tag,caller)
+    return _model_curve_bgm(m,tag,Float64(first(parameter)),xyz,t0,t1,options,caller;
+        _native_producer=true)
+end
+
 # What `BGM_MeshSize` reads from the model's stores for one Curve and never
 # from the sample: the prescribed sizes of its two vertices and whether it
 # carries sizes at parametric points. The integration evaluates the size at
@@ -1911,6 +1920,7 @@ function _model_mesh_curve!(m::GeoModel,curve::Integer,
         # upstream — a record that still carries elements stays untouched.
         record!==nothing && !isempty(record.element_types) && return :keep
     end
+    _in_compound(m,1,Int(curve)) && (options=_model_compound_options(m,options))
     # `deMeshGEdge` runs before meshing — dropping stale params here keeps a
     # failed grade from leaving an old discretization behind.
     delete!(m.curve_params,curve)

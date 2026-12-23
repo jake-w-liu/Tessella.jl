@@ -132,6 +132,7 @@ end
 # built-in face lists its Curve Loop as declared, an OpenCASCADE face its
 # wire (a Box face's wire is OpenCASCADE's own: -1,4,3,-2 for face 1).
 function _gmsh_native_surface_curves(m::GeoModel,tag::Int)
+    haskey(m.surfaces,tag) || return _discrete_face_curves(m,tag)
     curves=Int[];seen=Set{Int}()
     for loop in m.surfaces[tag]
         cycle=m.loops[loop]

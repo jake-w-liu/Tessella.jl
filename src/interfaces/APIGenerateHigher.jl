@@ -2540,7 +2540,11 @@ function _higher_surface_phase!(assembly,m,options,entities,discarded,done;
     for tag in meshed
         delete!(constructor_inputs,(2,Int32(tag)))
     end
-    units=_higher_surface_units(m,_generate_units(m,2,sort!(meshed)),assembly.caller)
+    singles,compounds=_higher_surface_schedule(m,meshed)
+    # Unless its members get its cells, a compound Surface has their groups.
+    m.meshing.compound_classify==1 || foreach(members->Model._model_compound_groups!(
+        m,2,members,Model._model_compound_tag(members)),compounds)
+    units=_higher_surface_units(m,singles,assembly.caller)
     # Surfaces of the native producers, which wait for no other Surface.
     isempty(start_with) || sort!(units;by=unit->minimum(tag->
         something(findfirst(==(tag),start_with),length(start_with)+1),unit))
@@ -2582,7 +2586,7 @@ function _higher_surface_phase!(assembly,m,options,entities,discarded,done;
     # it cannot adopt.  `parallel_dirty` is shared with the spawn ledger so a
     # Region spawned now still observes every later Surface mutation.
     volume_forward=nothing
-    if dimension==3
+    if dimension==3 && isempty(compounds)
         volume_tags=sort!(_higher_volume_mesh_tags(m,entities,options,have))
         volume_plan=isempty(volume_tags) ? nothing :
             (Base.inferencebarrier(_parallel_volume_prepare)(m,volume_tags,input,assembly.caller;
@@ -2602,6 +2606,14 @@ function _higher_surface_phase!(assembly,m,options,entities,discarded,done;
     lines=_HigherLineCells()
     validated=Dict{Tuple{Int,Int32},Tuple{Any,Any,Any}}()
     assembly_index=_HigherAssemblyIndex()
+    publish!(tag,produced,input,scope)=(Base.inferencebarrier(_higher_surface_merge_product!)(
+        assembly,m,tag,produced,input,scope,discarded,done;
+        emitted,source_nodes,geometry_cells,native_orphan_births,curve_births,
+        parallel_dirty,periodic_pairs,geometry_alternates,geometry_birth,geometry_parts,
+        periodic_masters,ordinary_sources,unmerged_nonew_sources,ranks,old_supports,
+        metric_surface,constructor_inputs,size_field,native_recombine_events,
+        unvalidated_inputs,live,lines,validated,assembly_index))::
+        Tuple{Model._ModelMeshAuthority,Union{Nothing,Model._ExtrudeNoNewScope}}
     for (ui,tags) in enumerate(units)
         work=parallel_units===nothing ? nothing : parallel_units[ui]
         if work!==nothing && parallel_results[ui]===nothing
@@ -2624,22 +2636,13 @@ function _higher_surface_phase!(assembly,m,options,entities,discarded,done;
             Base.inferencebarrier(_parallel_surface_products)(m,work,parallel_results[ui],
                 parallel_dirty,assembly;input,scope,options,size_field,
                 geometry_birth,caller=assembly.caller) :
-            length(tags)==1 ? [(tags[1],Base.inferencebarrier(mesh_model_surface)(m,tags[1];
-            size_field=size_field,_extrude_scope=scope,_mesh_input=input,_mesh1d_options=options,
+            [(only(tags),_higher_single_surface_product(m,only(tags),options;
+            size_field=size_field,_extrude_scope=scope,_mesh_input=input,
             _mesh_node_high_water=assembly.node_max,_return_surface_production=true,
             _mesh_element_high_water=assembly.cell_max,
-            _geometry_points=_higher_lazy_geometry_source_points(assembly,geometry_birth)))] :
-            Base.inferencebarrier(_compound_surface_meshes)(m,tags,assembly.caller;size_field=size_field,
-                _mesh1d_options=options)
+            _geometry_points=_higher_lazy_geometry_source_points(assembly,geometry_birth)))]
         for (tag,produced) in products
-            input,scope=(Base.inferencebarrier(_higher_surface_merge_product!)(
-                assembly,m,tag,produced,input,scope,discarded,done;
-                emitted,source_nodes,geometry_cells,native_orphan_births,curve_births,
-                parallel_dirty,periodic_pairs,geometry_alternates,geometry_birth,geometry_parts,
-                periodic_masters,ordinary_sources,unmerged_nonew_sources,ranks,old_supports,
-                metric_surface,constructor_inputs,size_field,native_recombine_events,
-                unvalidated_inputs,live,lines,validated,assembly_index))::
-                Tuple{Model._ModelMeshAuthority,Union{Nothing,Model._ExtrudeNoNewScope}}
+            input,scope=publish!(tag,produced,input,scope)
         end
         # State this unit left behind that a later detached produce still
         # reads: stored discretizations (writeback, grading, remesh) and
@@ -2693,6 +2696,9 @@ function _higher_surface_phase!(assembly,m,options,entities,discarded,done;
             end
         end
     end
+    isempty(compounds) || ((input,scope)=_higher_mesh_compounds!(publish!,assembly,m,compounds,
+        options,input,scope;size_field,discarded,done,emitted,ranks,old_supports,
+        geometry_parts,geometry_cells,constructor_inputs,live))
     # Each merge validated its own constructor input only; a later merge must
     # not have changed an earlier Surface's product.
     # Inputs whose merge-time check still stands at the end of the pass. The
@@ -3178,8 +3184,9 @@ function _higher_hybrid_volume_input_classification(assembly,m,production,input,
         _api_support_cells!(edges,edge_conflicts,faces,face_conflicts,quads,quad_conflicts,
             Int(block.msh),block.nodes,ids)
     end
+    inner=Model._model_compound_inner_curves(m,caller)
     for owner in sort!(collect(closure))
-        owner[1]<3 || continue
+        owner[1]<3 && !(owner[1]==1 && Int(owner[2]) in inner) || continue
         product=get(input.products,owner,nothing);product===nothing && continue
         for block in product.blocks
             mapped=Matrix{Int32}(undef,size(block.nodes));keep=trues(size(block.nodes,2))
@@ -3197,6 +3204,7 @@ function _higher_hybrid_volume_input_classification(assembly,m,production,input,
                 Int(block.msh),cells,fill(owner[2],size(cells,2)))
         end
     end
+    _higher_settle_compound_edges!(edge_conflicts,edges,m)
     _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     boundaries=Dict(owner=>Int32[abs(boundary) for boundary in data.entities[owner].boundaries] for owner in closure)
     return _mixed_classification(mesh,primary,sort!(collect(closure)),node_entities,boundaries,owners;
@@ -3273,8 +3281,9 @@ function _higher_volume_input_classification(assembly,m,mesh::Union{Mesh,MixedMe
             owners[Int(block.msh)]=block_owners
         end
     end
+    inner=Model._model_compound_inner_curves(m,caller)
     for owner in sort!(collect(closure))
-        owner[1]<3 || continue
+        owner[1]<3 && !(owner[1]==1 && Int(owner[2]) in inner) || continue
         wb_cells=boundary_writeback===nothing ? nothing :
             owner[1]==2 ? get(boundary_writeback.surfaces,Int(owner[2]),nothing) :
             owner[1]==1 ? get(boundary_writeback.curves,Int(owner[2]),nothing) : nothing
@@ -3306,6 +3315,7 @@ function _higher_volume_input_classification(assembly,m,mesh::Union{Mesh,MixedMe
                 Int(block.msh),cells,fill(owner[2],size(cells,2)))
         end
     end
+    _higher_settle_compound_edges!(edge_conflicts,edges,m)
     _api_check_support_conflicts(edge_conflicts,face_conflicts,quad_conflicts)
     boundaries=Dict(owner=>Int32[abs(boundary) for boundary in data.entities[owner].boundaries] for owner in closure)
     return _mixed_classification(mesh,primary,sort!(collect(closure)),node_entities,boundaries,owners;
@@ -5182,6 +5192,33 @@ function _higher_halve_curves!(assembly,m,halved::_HigherHalvedCurves,curve_birt
     return nothing
 end
 
+# A Surface whose cells were not made by a producer of this pass, as the part one
+# would have published.
+function _higher_retained_surface_part(retained,assembly,owner,cells,geometry_cells)
+    tag=Int(owner[2])
+    input=_higher_surface_geometry_input(retained,owner,assembly.caller)
+    input===nothing && return nothing
+    geometry=input.mesh
+    mapping=Int32[assembly.node_positions[node] for node in input.node_tags]
+    class=if geometry isa MixedMesh
+        _mixed_classification(geometry,owner,[owner],input.node_entities,
+            Dict{Tuple{Int,Int32},Vector{Int32}}(),
+            Dict{Int,Vector{Int32}}(Int(block.msh)=>fill(owner[2],size(block.nodes,2))
+                for block in geometry.blocks))
+    else
+        _higher_geometry_part_class(geometry,2,tag,input.node_entities)
+    end
+    if geometry_cells!==nothing
+        geometry_cells[geometry]=geometry isa MixedMesh ?
+            Vector{_Dim01Cell}[_Dim01Cell[cells[label] for label in labels]
+                for labels in input.element_tags] :
+            Vector{_Dim01Cell}[_Dim01Cell[],
+                _Dim01Cell[cells[label] for labels in input.element_tags for label in labels],
+                _Dim01Cell[]]
+    end
+    return (tag,geometry,class,mapping)
+end
+
 function _generate_higher_plan(source_model,cached,cached_class,dimension::Int,
         options::Model._ModelMesh1DOptions,caller;arguments...)
     halved=_HigherHalvedCurves[]
@@ -5218,6 +5255,10 @@ function _higher_plan_pass(source_model,cached,cached_class,dimension::Int,
     # for its detached Mesh 2 pass. Preserve the ordinary UID order and
     # exclude both links and existing cells whose owner is outside it.
     if generation_entities!==nothing
+        generation_entities=union(generation_entities,(
+            (dim,Model._model_compound_tag(members)) for dim in 1:2
+            for members in Model._model_compounds(m,dim)
+            if all(member->(dim,member) in generation_entities,members)))
         filter!(in(generation_entities),entities)
         in_scope(pair)=first(pair) in generation_entities
         filter!(in_scope,m.periodic)
@@ -5262,6 +5303,11 @@ function _higher_plan_pass(source_model,cached,cached_class,dimension::Int,
     ranks=_higher_node_ranks(assembly,cached,source_node_positions,old)
     status=_higher_assembly_status(assembly,m,entities,done;only_visible=options.mesh_only_visible)
     phases=Model._model_mesh_generation_phases(dimension,status)
+    if (phases.one || phases.two) && !isempty(m.meshing.compounds)
+        Model._model_declare_compounds!(m,(phases.one ? 1 : 2):(phases.two ? 2 : 1),caller)
+        entities=model_entities(m)
+        generation_entities===nothing || filter!(in(generation_entities),entities)
+    end
     _higher_ingest_native_inputs!(assembly,m,old)
     _higher_native_parameters!(assembly,m)
     _higher_complete_ranks!(ranks,assembly)
@@ -5328,7 +5374,7 @@ function _higher_plan_pass(source_model,cached,cached_class,dimension::Int,
             forward_meshed,_=_higher_surface_mesh_scan(m,entities,options,
                 forward_have,discarded,assembly.caller;dimension)
             forward_units=_higher_surface_units(m,
-                _generate_units(m,2,sort!(forward_meshed)),assembly.caller)
+                first(_higher_surface_schedule(m,forward_meshed)),assembly.caller)
             forward_periodic_masters=Set(Int(constraint.master_entity) for
                 constraint in Model.model_periodic_constraints(m) if constraint.dim==2)
             forward_ordinary=Set{Int}();forward_unmerged=Set{Int}()
@@ -5382,6 +5428,7 @@ function _higher_plan_pass(source_model,cached,cached_class,dimension::Int,
             if phases.one
                 union!(discarded,_dim01_curve_phase!(assembly,m,options,entities,first_nodes,high_order;
                     done,geometry_birth,curve_births,surface_forward))
+                _dim01_compound_curves!(assembly,m,options,first_nodes;done,geometry_birth,curve_births)
             end
             if phases.two
                 for entity in entities
@@ -5412,6 +5459,7 @@ function _higher_plan_pass(source_model,cached,cached_class,dimension::Int,
             surface_forward===nothing || _parallel_join_spawns!(surface_forward.results)
         end
         if phases.three
+            isempty(m.meshing.compounds) || Model._model_compound_volume_boundaries!(m)
             # Each connected group shares one fill on this task. Release the
             # input mesh even if only part of a group was requested or a later
             # region fails. Restore any enclosing generation's cache on return.
@@ -5445,30 +5493,8 @@ function _higher_plan_pass(source_model,cached,cached_class,dimension::Int,
         retained_cells=Dict(cell.tag=>cell for cell in assembly.cells)
         for owner in keys(retained.products)
             owner[1]==2 && !haskey(surfaces,Int(owner[2])) || continue
-            input=_higher_surface_geometry_input(retained,owner,caller)
-            input===nothing && continue
-            geometry=input.mesh
-            mapping=Int32[assembly.node_positions[tag] for tag in input.node_tags]
-            class=if geometry isa MixedMesh
-                _mixed_classification(geometry,(2,Int32(owner[2])),
-                    [(2,Int32(owner[2]))],input.node_entities,
-                    Dict{Tuple{Int,Int32},Vector{Int32}}(),
-                    Dict{Int,Vector{Int32}}(Int(block.msh)=>
-                        fill(Int32(owner[2]),size(block.nodes,2))
-                        for block in geometry.blocks))
-            else
-                _higher_geometry_part_class(geometry,2,Int(owner[2]),
-                    input.node_entities)
-            end
-            surfaces[Int(owner[2])]=(Int(owner[2]),geometry,class,mapping)
-            geometry_cells[geometry]=geometry isa MixedMesh ?
-                Vector{_Dim01Cell}[
-                    _Dim01Cell[retained_cells[tag] for tag in tags]
-                    for tags in input.element_tags] :
-                Vector{_Dim01Cell}[_Dim01Cell[],
-                    _Dim01Cell[retained_cells[tag] for tags in
-                        input.element_tags for tag in tags],
-                    _Dim01Cell[]]
+            part=_higher_retained_surface_part(retained,assembly,owner,retained_cells,geometry_cells)
+            part===nothing || (surfaces[Int(owner[2])]=part)
         end
         volumes=dimension==3 ? geometry_parts :
             Tuple{Int,Union{Mesh,MixedMesh},_MeshClassification,Vector{Int32}}[]

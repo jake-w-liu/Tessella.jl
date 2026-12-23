@@ -857,25 +857,27 @@ function _native_recombine_split_if!(reject,s;winding=0,admissible=nothing)
     end
     return nothing
 end
+# As in Gmsh, the nodes of a discrete Surface (`parametric=false`) are not moved
+# and its diamonds stay, and a member of a compound keeps its triangles but has
+# its nodes moved.
 function _native_recombine_process!(state,m,tag,protected;
                                     minimum_quality=m.meshing.recombine_minimum_quality,
-                                    seam=nothing,admissible=nothing)
+                                    seam=nothing,admissible=nothing,parametric::Bool=true)
     isempty(state.triangle_tags) && (state.triangle_tags=
         UInt64[_native_recombine_birth!(state) for _ in state.triangles])
     settings=m.meshing
-    _native_recombine_initial!(state,state.node_tags,protected,
+    _in_compound(m,2,Int(tag)) || _native_recombine_initial!(state,state.node_tags,protected,
         settings.recombine_algo in (1,3),get(settings.recombine,(2,tag),45.0))
-    !iszero(settings.recombine_node_repositioning) &&
-        _native_recombine_relocate!(state,settings.native_smoothing;seam)
+    relocate=parametric && !iszero(settings.recombine_node_repositioning)
+    relocate && _native_recombine_relocate!(state,settings.native_smoothing;seam)
     owner=(2,Int32(tag))
     if settings.recombine_topology_passes>0 &&
        all(entity->entity[1]!=2 || entity==owner,state.owners)
         iteration=0
         while true
             two=_native_recombine_two_quads!(state,owner)
-            diamonds=_native_recombine_diamonds!(state,owner)
-            !iszero(settings.recombine_node_repositioning) &&
-                _native_recombine_relocate!(state,settings.native_smoothing;seam)
+            diamonds=parametric ? _native_recombine_diamonds!(state,owner) : 0
+            relocate && _native_recombine_relocate!(state,settings.native_smoothing;seam)
             iteration+=1
             (iteration>settings.recombine_topology_passes || two+diamonds==0) && break
         end
@@ -885,8 +887,7 @@ function _native_recombine_process!(state,m,tag,protected;
             _native_recombine_eta(state,q)<minimum_quality+1e-12
         end
     end
-    !iszero(settings.recombine_node_repositioning) &&
-        _native_recombine_relocate!(state,settings.native_smoothing;seam)
+    relocate && _native_recombine_relocate!(state,settings.native_smoothing;seam)
     return nothing
 end
 
@@ -925,9 +926,10 @@ end
 # the first one's parameter (meshGFaceOptimize.cpp), so with no relocation pass
 # after it (Mesh.Smoothing=0 or Mesh.RecombineNodeRepositioning=0) Gmsh 4.15.2
 # keeps the node where it was and only its parameter moves.
-function _gmsh_native_surface_recombine(m,tag,product,world,protected,frame,caller)
+function _gmsh_native_surface_recombine(m,tag,product,world,protected,frame,caller;
+                                        parametric::Bool=true)
     state=_native_recombine_state(product,world,frame,caller)
-    _native_recombine_process!(state,m,tag,protected)
+    _native_recombine_process!(state,m,tag,protected;parametric)
     return _native_recombine_export(product,state,tag,caller),
         state.world[:,findall(state.alive)]
 end

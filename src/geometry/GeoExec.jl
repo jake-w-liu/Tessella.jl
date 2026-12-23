@@ -10844,6 +10844,11 @@ function _geo_sync_mesh_algorithms!(m::GeoModel,context::_GeoNumericContext)
     m.meshing.cross_field_closest_point=!iszero(_geo_signed_gmsh_int_value(something(
         _geo_option_number(context,"Mesh",0,"CrossFieldClosestPoint"),1.0),
         "execute_geo: Mesh.CrossFieldClosestPoint"))
+    m.meshing.compound_lc_factor=something(
+        _geo_option_number(context,"Mesh",0,"CompoundMeshSizeFactor"),0.5)
+    m.meshing.compound_classify=_geo_signed_gmsh_int_value(something(
+        _geo_option_number(context,"Mesh",0,"CompoundClassify"),1.0),
+        "execute_geo: Mesh.CompoundClassify")
     return nothing
 end
 

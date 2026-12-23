@@ -669,6 +669,8 @@ function _model_identity_meshing(
     migrated.save_without_orphans=attributes.save_without_orphans
     migrated.check_surface_normal_validity=attributes.check_surface_normal_validity
     migrated.cross_field_closest_point=attributes.cross_field_closest_point
+    migrated.compound_lc_factor=attributes.compound_lc_factor
+    migrated.compound_classify=attributes.compound_classify
     migrated.algorithm_2d=attributes.algorithm_2d
     migrated.algorithm_3d=attributes.algorithm_3d
     migrated.attached=_model_identity_discrete_map(

@@ -70,6 +70,10 @@ end
         ("plane", .1, (;), false, (165, 288), () -> square(0)),
         ("ruled", .1, (;), false, (169, 294), () -> square(.4)),
         ("ellipse", .2, (;), false, (118, 201), () -> occ.add_disk(0, 0, 0, 1.3, .7)),
+        ("finer at a Point inside", .3, (;), false, (42, 66), () -> geo("""
+            Point(1)={0,0,0,.3};Point(2)={1,0,0,.3};Point(3)={1,1,0,.3};Point(4)={0,1,0,.3};
+            Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};Curve Loop(1)={1,2,3,4};
+            Plane Surface(1)={1};Point(7)={.4,.5,0,.05};Point{7} In Surface{1};""")),
         ("cylinder", .25, (;), true, Sys.iswindows() ? (215, 426) : (213, 422), () -> occ.add_cylinder(0, 0, 0, 0, 0, 1, .5)),
         ("cone", .25, (;), true, (155, 306), () -> occ.add_cone(0, 0, 0, 0, 0, 1, .6, .2)),
         ("cone with apex", .3, (;), true, (131, 258), () -> occ.add_cone(0, 0, 0, 0, 0, .8, .6, 0)),
