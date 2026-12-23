@@ -323,7 +323,7 @@ _clear_mesh(args...;kwargs...)=_native_lookup_mutation(_clear_mesh_native_lookup
 _refine(args...;kwargs...)=_native_lookup_mutation(_refine_native_lookup_live,args...;kwargs...)
 
 function _generate(dim::Integer)
-    return lock(STATE_LOCK) do
+    return _session_call() do
         _model_locked()
         dim isa Bool && throw(ArgumentError("API.mesh.generate: dim must not be Bool"))
         0<=dim<=3 || throw(ArgumentError("API.mesh.generate: dim must be in 0:3"))

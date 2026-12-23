@@ -108,7 +108,7 @@ using ..IO: _geo_context_forget!, _geo_set_options!
 using ..IO: _geo_physical_declaration, _geo_physical_kind_dim
 using ..IO: _geo_exec_assignment!, _geo_eval_string, _geo_symbol_name
 using ..IO: _geo_split_args, _geo_yyerror!, _geo_yywarn!, _geo_yyinfo!,
-            _geo_msg_warn!, _geo_yymsg_info!, _geo_int_value
+            _geo_msg_warn!, _geo_yymsg_info!, _geo_int_value, _with_messages
 using ..IO: _geo_fix_relative_path, _geo_print_list_of_double
 using ..IO: _geo_vsnprintf_expand
 using ..IO: _geo_string_rhs, _geo_eval_string_list
@@ -1185,9 +1185,8 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
     statements,stmt_locs=_geo_exec_statements(path;eof_errors=eof_errors)
     context.scan_options=Dict{String,Float64}()
     executed=Ref(0)
-    transfinite_tri=Base.inferencebarrier(_exec_geo_statements!)(
-        model,statements,stmt_locs,firstindex(statements),
-        lastindex(statements),context,allocator_state,executed)
+    transfinite_tri=_geo_run_statements!(model,statements,stmt_locs,context,
+        allocator_state,executed)
     # A malformed end of file reports once every complete statement ran,
     # where Gmsh's lexer and parser meet it: `End of file in string` /
     # `End of file in commented region` (`Msg::Error`), then `syntax error
@@ -1242,20 +1241,16 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
     if dim in 1:3
         Base.inferencebarrier(_geo_sync_meshing_options!)(model,context)
     end
-    if dim==1
-        mesh,context.mesh_node_owner=Base.inferencebarrier(_geo_mesh_model)(model,1,context)
-        context.mesh=mesh
-    elseif dim==2
+    if dim>0
         # Upstream `Mesh n` meshes every entity of dimension <= n regardless
         # of entity count: vertex parts (including orphan `Point` entities),
         # graded curve parts, and the surface parts merge on bitwise
         # coordinates with per-node ownership for the mesh operations. An
         # empty dimension silently produces a smaller mesh, like `gmsh -2`
         # on a curve-only model.
-        mesh,context.mesh_node_owner=Base.inferencebarrier(_geo_mesh_model)(model,2,context)
-        context.mesh=mesh
-    elseif dim==3
-        mesh,context.mesh_node_owner=Base.inferencebarrier(_geo_mesh_model)(model,3,context)
+        mesh,context.mesh_node_owner=_geo_with_messages(context) do
+            Base.inferencebarrier(_geo_mesh_model)(model,dim,context)
+        end
         context.mesh=mesh
     end
     Base.inferencebarrier(_geo_sync_mesh_algorithms!)(model,context)
@@ -1296,6 +1291,18 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
                         copy(get(_GEO_EXEC_VIEWS,context,Any[])),
                         copy(context.error_log))
 end
+
+# Warnings of the readers, writers and meshers that a script uses are messages
+# of the script.
+_geo_with_messages(run,context::_GeoNumericContext)=
+    _with_messages(run,message->_geo_msg_warn!(context,message))
+
+# All statements of a file or a string, from the first to the last.
+_geo_run_statements!(model,statements,locations,context,allocator_state,executed=Ref(0))=
+    _geo_with_messages(context) do
+        Base.inferencebarrier(_exec_geo_statements!)(model,statements,locations,
+            firstindex(statements),lastindex(statements),context,allocator_state,executed)
+    end
 
 # Upstream control flow is a token stream, not a block tree (Gmsh.y
 # 3887-4100): `If`/`ElseIf`/`Else`/`EndIf` shift `ImbricatedTest` and the

@@ -8143,7 +8143,7 @@ function _optimize_mesh(method="",force=false,niter=1,dim_tags=())
     native_tagged || iterations>=0 || throw(ArgumentError("$caller: niter must be nonnegative"))
     pairs=native_tagged ? _native_optimize_selection(dim_tags,caller) :
                           _mesh_parse_dim_tags(dim_tags,caller)
-    return lock(STATE_LOCK) do
+    return _session_call() do
         native_default && return _native_default_optimize_locked!(force,pairs,caller)
         native_netgen && return _native_default_optimize_locked!(force,pairs,caller;netgen=true)
         native_relocate3d && return _native_relocate3d_locked!(iterations,pairs,caller)
@@ -9109,7 +9109,7 @@ function _partition(num_part,element_tags=(),partitions=();strict_brep::Bool=fal
             "$caller: partitions must be a vector of partition tags"))
     length(element_tags)==length(partitions) || throw(ArgumentError(
         "$caller: element_tags and partitions must have matching lengths"))
-    return lock(STATE_LOCK) do
+    return _session_call() do
         _mesh_change_locked(()->_partition_locked!(count,element_tags,partitions,caller;strict_brep))
     end
 end

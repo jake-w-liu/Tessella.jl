@@ -253,6 +253,35 @@ end
     end
 end
 
+@testset "warnings of readers and writers are messages" begin
+    mktempdir() do dir
+        facet(corners) = "facet normal 0 0 0\nouter loop\n"*join("vertex $corner\n" for corner in corners)*"endloop\nendfacet\n"
+        stl = joinpath(dir,"a.stl");geo = joinpath(dir,"a.geo")
+        write(stl,"solid a\n"*facet(("0 0 0","1 0 0","0 1 0"))*facet(("1 1 0","1 1 0","1 1 0"))*"endsolid a\n")
+        write(geo,"Merge \"a.stl\";\n")
+        skipped(lines) = count(contains("skipped 1 degenerate facet"),lines)
+        for read in (()->gmsh.open(stl),()->gmsh.merge(stl),()->gmsh.open(geo))
+            session() do
+                lines = @test_logs messages(read)
+                @test skipped(lines) == 1 && startswith(lines[findfirst(contains("skipped"),lines)],"Warning: ")
+            end
+        end
+        @test skipped((@test_logs Tessella.execute_geo(geo)).warnings) == 1
+        session() do
+            box = gmsh.model.occ.addBox(0,0,0,1,1,1)
+            @test messages(()->gmsh.model.occ.affineTransform([(3,box)],[1,0,0,0,0,1,0,0,0,0,1])) ==
+                ["Warning: 11 < 12 entries in affine transform matrix"]
+        end
+        # The readers themselves use Julia's logger, and records of others go there as well.
+        @test_logs (:warn,r"skipped 1 degenerate facet") Tessella.IO.read_stl(stl)
+        @test_logs (:warn,"mine") (:info,"note") Tessella.IO._with_messages(error) do
+            @warn "mine"
+            @info "note"
+            @debug "nobody asked"
+        end
+    end
+end
+
 @testset "options of the command line" begin
     script("Point(1)={0,0,0};Point(2)={1,0,0};Line(1)={1,2};Print.GeoLabels=Print.GeoLabels+1;") do path
         out = path*".msh"

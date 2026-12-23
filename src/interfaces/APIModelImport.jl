@@ -497,7 +497,7 @@ end
 # retaining a stale exit request in a caller's API session.
 function _open_with_exit(filename;abort_on_error::Bool=false)
     path=_model_import_filename(filename,"API.open")
-    return lock(STATE_LOCK) do
+    return _session_call() do
         current=_model_locked()
         # `OpenProject` begins with `Msg::ResetErrorCounter()`: errors of the
         # session so far do not make a later `set_order`, `optimize` or

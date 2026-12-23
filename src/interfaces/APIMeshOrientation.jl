@@ -142,7 +142,7 @@ end
 
 function _orient_mesh_outward(tag)
     caller="API.mesh.set_outward_orientation"
-    return lock(STATE_LOCK) do
+    return _session_call() do
         original=_model_locked()
         region=Model._tag(tag,caller,3)
         Model._mesh_attr_entity!(original,3,region,caller;allow_discrete=true)

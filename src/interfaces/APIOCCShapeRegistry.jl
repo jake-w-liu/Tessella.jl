@@ -54,9 +54,9 @@ add_circle(x,y,z,r;tag=-1,angle1=0.0,angle2=2*pi,
                                  zaxis=zAxis,xaxis=xAxis)
 end
 
-add_ellipse_arc(start,center,major,stop;tag=-1)=_with_model() do m
+add_ellipse_arc(start,center,major,stop;tag=-1)=API._session_call(()->_with_model() do m
     Model._model_occ_add_ellipse_arc!(m,start,center,major,stop;tag)
-end
+end)
 
 add_ellipse(x,y,z,rx,ry;tag=-1,angle1=0.0,angle2=2*pi,
             zAxis=Float64[],xAxis=Float64[])=_with_model() do m
@@ -244,7 +244,8 @@ rotate(dim_tags,x,y,z,ax,ay,az,angle)=_with_model(m->Model._model_occ_rotate!(m,
 dilate(dim_tags,x,y,z,a,b,c)=_with_model(m->Model._model_occ_dilate!(m,dim_tags,x,y,z,a,b,c))
 mirror(dim_tags,a,b,c,d)=_with_model(m->Model._model_occ_mirror!(m,dim_tags,a,b,c,d))
 symmetrize(dim_tags,a,b,c,d)=mirror(dim_tags,a,b,c,d)
-affine_transform(dim_tags,mat)=_with_model(m->Model._model_occ_affine_transform!(m,dim_tags,mat))
+affine_transform(dim_tags,mat)=API._session_call(()->_with_model(m->
+    Model._model_occ_affine_transform!(m,dim_tags,mat)))
 copy(dim_tags)=_with_model(m->Model._model_occ_copy_entities!(m,dim_tags))
 
 get_bounding_box(dim,tag)=_with_model(m->Model._model_occ_get_bounding_box(m,dim,tag))

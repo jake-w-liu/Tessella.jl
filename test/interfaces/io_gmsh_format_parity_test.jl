@@ -106,7 +106,9 @@ end
             gmsh = Tessella.gmsh
             gmsh.initialize()
             try
-                @test_logs (:warn, r"skipped 1 degenerate facet") match_mode=:any gmsh.open(path)
+                gmsh.logger.start(); gmsh.open(path)
+                @test any(contains("skipped 1 degenerate facet"), gmsh.logger.get())
+                gmsh.logger.stop()
                 tags, _, _ = gmsh.model.mesh.getNodes()
                 @test Int.(tags) == [2, 5, 6, 8]
                 _, _, nodes = gmsh.model.mesh.getElements(2)
@@ -757,9 +759,10 @@ const SIGNED_GROUPS = """
             script *= "Save \"corners$order.stl\"; Save \"quadratic.wrl\";\n" *
                 "Mesh.SaveGroupsOfNodes = 1; Save \"nodes.key\"; Save \"nodes.rad\";\n"
             geo = joinpath(dir, "signed$order.geo"); write(geo, script)
+            execution = Tessella.execute_geo(geo)
+            @test isempty(execution.errors)
             # Tochnog has no prisms.
-            logs = order == 1 ? ((:warn, r"the format has no Prism 6 cells, 1 left out"),) : ()
-            @test isempty((@test_logs logs... match_mode = :any Tessella.execute_geo(geo)).errors)
+            order == 1 && @test any(contains("the format has no Prism 6 cells, 1 left out"), execution.warnings)
             for name in names
                 lines = [rstrip(line) for line in eachline(joinpath(dir, name))]
                 for (extension, k) in (".inp" => 2, ".vtk" => 2, ".key" => 4, ".rad" => 6)

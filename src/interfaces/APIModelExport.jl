@@ -316,7 +316,7 @@ function _model_export_write(filename)
         ".neu, .p3d, .mail, .ir3, .diff, .vtk, .off, .obj, .ply2, .dat, .m, " *
         ".wrl/.vrml, .key, .rad, .x3d, .celum, .med, .cgns, .pos, " *
         ".geo_unrolled, .opt and .step/.stp"))
-    return lock(STATE_LOCK) do
+    return _session_call() do
         model=_model_locked()
         _model_export_file(filename,_ModelExportState(model,LAST_MESH[],LAST_MESH_CLASS[],
             OPTIONS,MODEL_NAME[],_session_unrolled_fields,_session_option_lines),caller)

@@ -597,7 +597,11 @@ end
             write(script,squares*lines)
             g.clear();g.open(script);model.mesh.generate(2)
         end
-        partitioned()=@test_logs (:warn,r"MSH 2.2 has no partition entities") g.write(file)
+        function partitioned()
+            g.logger.start();g.write(file)
+            @test any(contains("MSH 2.2 has no partition entities"),g.logger.get())
+            g.logger.stop()
+        end
         session() do
             option("Mesh.MshFileVersion",2.2)
             build(groups);g.write(file)

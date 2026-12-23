@@ -118,7 +118,9 @@ end
     session() do _
         foreach(x -> model.geo.addPoint(x, 0, 0), 0:1); model.geo.synchronize(); mesh.generate(0)
         for parts in 1:2
-            @test_logs (:warn, r"no Curves, Surfaces or Volumes") mesh.partition(parts)
+            Tessella.gmsh.logger.start(); mesh.partition(parts)
+            @test any(contains("no Curves, Surfaces or Volumes"), Tessella.gmsh.logger.get())
+            Tessella.gmsh.logger.stop()
             @test model.getNumberOfPartitions() == 0
             @test Tuple{Int,Int}.(model.getEntities()) == [(0, 1), (0, 2)]
         end

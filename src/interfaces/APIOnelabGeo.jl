@@ -111,8 +111,7 @@ function _onelab_geo_source!(model,context,allocator,source;filename=nothing)
     context.entity_name_lookup=(dim,tag,kind)->kind===:physical ?
         get(model.physical_names,(dim,tag),"") : get(model.entity_names,(dim,tag),"")
     context.soft_unknown_reads=true
-    result=GeoExec._exec_geo_statements!(model,statements,locations,firstindex(statements),
-        lastindex(statements),context,allocator,Ref(0))
+    result=GeoExec._geo_run_statements!(model,statements,locations,context,allocator)
     _onelab_geo_status!(context.native_onelab_runner,context.stop,context.exit_code)
     context.stop===:toomany && throw(ArgumentError("ONELAB: too many GEO parse errors"))
     context.stop===:exit && context.exit_code!=0 && throw(ArgumentError("ONELAB: GEO Exit $(context.exit_code)"))

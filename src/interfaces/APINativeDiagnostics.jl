@@ -49,6 +49,10 @@ function _native_diagnostic_emit_locked(kind::Symbol,message::AbstractString;opt
     return nothing
 end
 
+# A call of the session whose readers, writers or meshers may warn.
+_session_call(f)=IO._with_messages(()->lock(f,STATE_LOCK),
+    message->_native_diagnostic_emit_locked(:warning,message))
+
 _native_detached_diagnostic_emit(kind,message,options)=
     _native_diagnostic_emit_locked(kind,message;options)
 _native_detached_diagnostic_errors()=NATIVE_LOOKUP_QUERY_ERRORS[]

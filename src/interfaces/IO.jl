@@ -22,6 +22,7 @@ background-field graph.
 """
 module IO
 import ..FilePublish
+import Base.CoreLogging
 
 using ..MeshTypes: Mesh, nnodes, nsegs, ntris, ntets, node, validate
 import ..Elements
@@ -2252,6 +2253,33 @@ function _msg_emit(kind::Symbol,message::AbstractString,terminal::Bool,verbosity
     end
     _msg_log_write(prefix,message)
     return message
+end
+
+# Readers, writers and meshers are public Julia functions, so they warn with log
+# records. In a session or a script such a warning is a message like all others:
+# `emit` gets its text. Everything else goes on to the logger outside.
+struct _MessageLogger{F,L<:CoreLogging.AbstractLogger} <: CoreLogging.AbstractLogger
+    emit::F
+    outside::L
+end
+_with_messages(f,emit)=CoreLogging.with_logger(f,
+    _MessageLogger(emit,CoreLogging.current_logger()))
+
+_is_message(level,source)=level==CoreLogging.Warn && source isa Module &&
+    Base.moduleroot(source)===Base.moduleroot(@__MODULE__)
+CoreLogging.min_enabled_level(logger::_MessageLogger)=
+    min(CoreLogging.Warn,CoreLogging.min_enabled_level(logger.outside))
+CoreLogging.shouldlog(logger::_MessageLogger,level,source,group,id)=_is_message(level,source) ||
+    level>=CoreLogging.min_enabled_level(logger.outside) &&
+    CoreLogging.shouldlog(logger.outside,level,source,group,id)
+CoreLogging.catch_exceptions(logger::_MessageLogger)=
+    CoreLogging.catch_exceptions(logger.outside)
+function CoreLogging.handle_message(logger::_MessageLogger,level,message,source,group,id,
+        file,line;details...)
+    _is_message(level,source) || return CoreLogging.handle_message(logger.outside,level,
+        message,source,group,id,file,line;details...)
+    logger.emit(string(message))
+    return nothing
 end
 
 # User-mode process CPU seconds — the `Cpu()` upstream's `GetResources`
