@@ -128,7 +128,8 @@ import ..GeoExec
 using ..GeoExec: execute_geo
 using ..Post: Post
 
-export initialize, finalize, clear, option, model, mesh, open_geo!, write, open, merge,
+export initialize, finalize, clear, option, option_string, option_color,
+    restore_default_options, model, mesh, open_geo!, write, open, merge,
     get_time, plugin, onelab
 
 const _SESSION_START_TIME = Ref{Float64}(time())
@@ -250,158 +251,7 @@ _MeshClassification(mesh,entity,entities,node_entities,boundaries,segs,tris,tets
                         Dict{Int,Vector{Int32}}(1=>segs,2=>tris,4=>tets))
 
 const CURRENT = Ref{Union{Nothing,GeoModel}}(nothing)
-const DEFAULT_OPTIONS = Dict{String,Float64}(
-    "General.AbortOnError"=>2.0,
-    "General.Terminal"=>1.0,
-    "General.Verbosity"=>5.0,
-    "General.NumThreads"=>1.0,
-    "Mesh.Algorithm"=>6.0,
-    "Mesh.Algorithm3D"=>1.0,
-    "Mesh.AlgorithmSwitchOnFailure"=>1.0,
-    "Mesh.RefineSteps"=>10.0,
-    "Mesh.CheckSurfaceNormalValidity"=>1.0,
-    "Mesh.CrossFieldClosestPoint"=>1.0,
-    "Mesh.Optimize"=>1.0,
-    "Mesh.OptimizeThreshold"=>0.3,
-    "Mesh.OptimizeNetgen"=>0.0,
-    "Mesh.OptimizePyramids"=>0.0,
-    # Gmsh's default: partitioning builds the partition entities' topology.
-    "Mesh.PartitionCreateTopology"=>1.0,
-    "Mesh.PartitionTopologyFile"=>0.0,
-    "Mesh.PartitionSplitMeshFiles"=>0.0,
-    # Without effect, as in Gmsh 4.15.2 (see `_partition_cell_groups!`).
-    "Mesh.PartitionCreatePhysicals"=>1.0,
-    "Mesh.PartitionCreateGhostCells"=>0.0,
-    # Upstream METIS option surface (DefaultOptions.h / MeshOptions_Number):
-    # `metisAlgorithm` 1=recursive bisection, 2=k-way; the Tessella extension
-    # value -1 selects the legacy linear-time BFS partitioner.
-    "Mesh.NbPartitions"=>0.0,
-    "Mesh.MetisAlgorithm"=>1.0,
-    "Mesh.MetisEdgeMatching"=>2.0,
-    "Mesh.MetisMaxLoadImbalance"=>-1.0,
-    "Mesh.MetisMinConn"=>-1.0,
-    "Mesh.MetisObjective"=>1.0,
-    "Mesh.MetisRefinementAlgorithm"=>2.0,
-    "Mesh.PartitionTriWeight"=>-1.0,
-    "Mesh.PartitionQuadWeight"=>-1.0,
-    "Mesh.PartitionTetWeight"=>-1.0,
-    "Mesh.PartitionHexWeight"=>-1.0,
-    "Mesh.PartitionPrismWeight"=>-1.0,
-    "Mesh.PartitionPyramidWeight"=>-1.0,
-    "Mesh.PartitionLineWeight"=>-1.0,
-    "Mesh.PartitionTrihedronWeight"=>0.0,
-    "Mesh.MeshSizeMin"=>0.0,
-    "Mesh.MeshSizeMax"=>1.0e22,
-    "Mesh.MeshSizeFactor"=>1.0,
-    # `Mesh.CharacteristicLengthFactor` is the same upstream option as
-    # `Mesh.MeshSizeFactor` (`opt_mesh_lc_factor`); both write one value.
-    "Mesh.CharacteristicLengthFactor"=>1.0,
-    # `Mesh.AnisoMax` bounds the BGM metric aspect ratio at mesh time;
-    # 1e33 is the upstream unbounded default.
-    "Mesh.AnisoMax"=>1e33,
-    "Mesh.BoundaryLayerFanElements"=>5.0,
-    "Solver.AlwaysListen"=>0.0,
-    "Mesh.FlexibleTransfinite"=>0.0,
-    "Mesh.RecombineAll"=>0.0,
-    "Mesh.RecombinationAlgorithm"=>1.0,
-    # Upstream `mesh.recombine3DAll/Level/Conformity` — all stored `(int)`,
-    # default 0 (DefaultOptions.h). The native RTREE producer consumes
-    # these values when it constructs recombined volume products.
-    "Mesh.Recombine3DAll"=>0.0,
-    "Mesh.Recombine3DLevel"=>0.0,
-    "Mesh.Recombine3DConformity"=>0.0,
-    "Mesh.RecombineOptimizeTopology"=>5.0,
-    "Mesh.RecombineNodeRepositioning"=>1.0,
-    "Mesh.RecombineMinimumQuality"=>0.01,
-    "Mesh.Smoothing"=>1.0,
-    "Mesh.MaxIterDelaunay3D"=>0.0,
-    "Mesh.MeshSizeExtendFromBoundary"=>1.0,
-    "Mesh.TransfiniteTri"=>0.0,
-    "Mesh.MeshSizeFromPoints"=>1.0,
-    "Mesh.MeshSizeFromCurvature"=>0.0,
-    "Mesh.MeshSizeFromCurvatureIsotropic"=>0.0,
-    "Mesh.LcIntegrationPrecision"=>1.0e-9,
-    "Mesh.MinLineNodes"=>2.0,
-    "Mesh.MinCircleNodes"=>7.0,
-    "Mesh.MinCurveNodes"=>3.0,
-    "Mesh.ToleranceEdgeLength"=>0.0,
-    "Geometry.Tolerance"=>1.0e-8,
-    "Geometry.OldRuledSurface"=>0.0,
-    # `GeomMeshMatcher::match` — graft an opened MSH onto the current model's
-    # entities (upstream `matchGeomAndMesh`/`matchMeshScaleFactor`/
-    # `matchMeshTolerance` defaults in DefaultOptions.h).
-    "Geometry.MatchGeomAndMesh"=>0.0,
-    # Gmsh skips an MSH 2.2 `$Periodic` section unless this is cleared.
-    "Mesh.IgnorePeriodicity"=>1.0,
-    "Mesh.SwitchElementTags"=>0.0,
-    "Mesh.PreserveNumberingMsh2"=>0.0,
-    # MED import can expose groups of nodes as point elements.
-    "Mesh.MedImportGroupsOfNodes"=>0.0,
-    "Geometry.MatchMeshScaleFactor"=>1.0,
-    "Geometry.MatchMeshTolerance"=>1.0e-6,
-    "Mesh.MeshOnlyEmpty"=>0.0,
-    "Mesh.MeshOnlyVisible"=>0.0,
-    "Mesh.MaxRetries"=>10.0,
-    "Mesh.RandomSeed"=>1.0,
-    "Mesh.RandomFactor"=>1e-9,
-    "Mesh.RandomFactor3D"=>1e-12,
-    "Mesh.SmoothRatio"=>1.8,
-    "Mesh.Renumber"=>1.0,
-    "Mesh.SaveAll"=>0.0,
-    "Mesh.ReadGroupsOfElements"=>1.0,
-    "Mesh.SaveGroupsOfElements"=>1.0,
-    "Mesh.SaveGroupsOfNodes"=>0.0,
-    "Mesh.StlOneSolidPerSurface"=>0.0,
-    "Mesh.MshFileVersion"=>4.1,
-    "Mesh.Binary"=>0.0,
-    # Multiplies serialized vertex coordinates at export (upstream passes it
-    # to every mesh writer; applied at the shared export projection).
-    "Mesh.ScalingFactor"=>1.0,
-    # The other export options `API.write` reads (`_MODEL_EXPORT_OPTIONS`),
-    # with Gmsh 4.15.2's defaults.
-    "Mesh.SaveParametric"=>0.0,
-    "Mesh.SaveTopology"=>0.0,
-    "Mesh.SaveElementTagType"=>1.0,
-    "Mesh.BdfFieldFormat"=>1.0,
-    "Mesh.UnvStrictFormat"=>1.0,
-    "Print.PostElementary"=>1.0,
-    "Print.PostElement"=>0.0,
-    "Print.PostSICN"=>0.0,
-    "Print.PostSIGE"=>0.0,
-    "Print.PostGamma"=>0.0,
-    "Print.PostDisto"=>0.0,
-    "PostProcessing.Binary"=>0.0,
-    "PostProcessing.SaveMesh"=>1.0,
-    "PostProcessing.SaveInterpolationMatrices"=>1.0,
-    "Print.X3dSurfaces"=>1.0,
-    "Print.X3dEdges"=>0.0,
-    "Print.X3dVertices"=>0.0,
-    "Mesh.ElementOrder"=>1.0,
-    # 1 splits a surface mesh into quadrangles, 2 a volume mesh into
-    # hexahedra, after generate(2) / generate(3) and in refine() (meshRefine.cpp).
-    "Mesh.SubdivisionAlgorithm"=>0.0,
-    "Mesh.SecondOrderLinear"=>0.0,
-    "Mesh.SecondOrderIncomplete"=>0.0,
-    # High-order mesh optimization controls (upstream gmsh option surface).
-    # `HighOrderOptimize`: -1 elastic smoothing, 0 none, 1 relocation
-    # optimization, 2 both;
-    # `HighOrderPoissonRatio` controls the native Navier FEM elastic stage.
-    "Mesh.HighOrderOptimize"=>0.0,
-    "Mesh.HighOrderIterMax"=>100.0,
-    "Mesh.HighOrderPassMax"=>25.0,
-    "Mesh.HighOrderThresholdMin"=>0.1,
-    "Mesh.HighOrderThresholdMax"=>2.0,
-    "Mesh.HighOrderPoissonRatio"=>0.33)
-const _OPTION_ALIASES=Dict{String,String}(
-    "Mesh.CharacteristicLengthMin"=>"Mesh.MeshSizeMin",
-    "Mesh.CharacteristicLengthMax"=>"Mesh.MeshSizeMax",
-    "Mesh.CharacteristicLengthFromPoints"=>"Mesh.MeshSizeFromPoints",
-    "Mesh.CharacteristicLengthFromCurvature"=>"Mesh.MeshSizeFromCurvature",
-    "Mesh.CharacteristicLengthExtendFromBoundary"=>"Mesh.MeshSizeExtendFromBoundary",
-    "Mesh.MinimumLineNodes"=>"Mesh.MinLineNodes",
-    "Mesh.MinimumCircleNodes"=>"Mesh.MinCircleNodes",
-    "Mesh.MinimumCurveNodes"=>"Mesh.MinCurveNodes")
-const OPTIONS = copy(DEFAULT_OPTIONS)
+include("APIOptions.jl")
 const LAST_MESH = Ref{Union{Nothing,Mesh,MixedMesh}}(nothing)
 const LAST_MESH_CLASS = Ref{Union{Nothing,_MeshClassification}}(nothing)
 const LAST_MESH_LOCATOR = Ref{Union{Nothing,SimplexLocator}}(nothing)
@@ -493,6 +343,13 @@ const SESSION_INPUT_ERRORS=Ref{Vector{String}}(String[])
 function _new_slot(name::AbstractString)
     model=GeoModel()
     model.meshing.transfinite_tri=Int(OPTIONS["Mesh.TransfiniteTri"])
+    # The entities and the groups of a new model are numbered from these tags.
+    first_entity=max(Int(OPTIONS["Geometry.FirstEntityTag"]),1)
+    model.next_tag .= first_entity-1
+    for field in Model._GEO_COUNTER_FIELDS
+        setfield!(model.meshing.native_geo_kernel,field,first_entity-1)
+    end
+    model.physical_tag_max=max(Int(OPTIONS["Geometry.FirstPhysicalTag"]),1)-1
     return _ModelSlot(String(name),"",model,nothing,nothing,nothing,
                       nothing,nothing,Dict{UInt64,Int32}(),Dict{Int,Int32}(),
                       Dict{Int,Dict{UInt64,Int32}}(),nothing,nothing,
@@ -885,7 +742,7 @@ function _initialize_session(reuse::Bool)
     lock(STATE_LOCK) do
         reuse && CURRENT[]!==nothing && return nothing
         _session_generation_advance_locked!(true)
-        empty!(OPTIONS);merge!(OPTIONS,DEFAULT_OPTIONS)
+        _reset_options_locked!()
         _reset_native_context_locked!()
         _native_lookup_reset_locked!()
         empty!(MODEL_SLOTS)
@@ -919,7 +776,7 @@ function finalize()
         _native_lookup_reset_locked!()
         empty!(MODEL_SLOTS)
         _slot_clear_globals_locked!()
-        empty!(OPTIONS);merge!(OPTIONS,DEFAULT_OPTIONS)
+        _reset_options_locked!()
         FIELD_TAG_MAX[]=0
         empty!(SESSION_VIEWS);VIEW_TAG_MAX[]=-1
         empty!(SESSION_PLUGINS)
@@ -1004,164 +861,6 @@ end
 # Recombined/mixed products keep their own container — the constructor copies
 # blocks and metadata, so this is the deep copy the cache needs.
 _copy_mesh(mesh::MixedMesh)=_canonical_mixed_copy(mesh)
-
-"""
-    option(name) -> Float64
-    option(name, value) -> Float64
-
-Get or set one supported process-global option in an initialized session.
-`MeshSizeMin` is nonnegative; `MeshSizeMax`, `MeshSizeFactor`, and its alias
-`CharacteristicLengthFactor` (one upstream `lcFactor` value) are positive;
-the minimum may not exceed the maximum. `Mesh.TransfiniteTri` is 0 or 1 and
-selects the three-sided transfinite surface algorithm. `Mesh.FlexibleTransfinite`,
-`Mesh.RecombineAll`, and `Mesh.MeshSizeExtendFromBoundary` store truncated integer
-flags. `Mesh.RecombinationAlgorithm` truncates to 0–4 (out-of-range resets to 0).
-`Geometry.OldRuledSurface` selects the legacy triangular ruled evaluator for
-geometry and computed native node-parameter queries. The mesh options feed
-meshing policies at `generate` time. Boolean and
-nonfinite values are rejected, and a failed update leaves all options unchanged.
-"""
-function option(name::AbstractString)
-    key=get(_OPTION_ALIASES,String(name),String(name))
-    return lock(STATE_LOCK) do
-        _model_locked()
-        key=="General.BoundingBoxSize" && return NATIVE_CONTEXT_LC[]
-        haskey(OPTIONS,key) || throw(ArgumentError("API.option: unknown option $name"))
-        OPTIONS[key]
-    end
-end
-function option(name::AbstractString, value::Real)
-    key=get(_OPTION_ALIASES,String(name),String(name))
-    return lock(STATE_LOCK) do
-        _model_locked()
-        key=="General.BoundingBoxSize" && return NATIVE_CONTEXT_LC[]
-        haskey(OPTIONS,key) || throw(ArgumentError("API.option: unknown option $name"))
-        value isa Bool && throw(ArgumentError("API.option: value must not be Bool"))
-        v=try
-            Float64(value)
-        catch err
-            err isa InterruptException && rethrow()
-            throw(ArgumentError("API.option: value must be Float64-representable"))
-        end
-        isfinite(v) || throw(ArgumentError("API.option: value must be finite"))
-        if key=="Mesh.MeshSizeMin"
-            v>=0 || throw(ArgumentError("API.option: MeshSizeMin must be nonnegative"))
-            v<=OPTIONS["Mesh.MeshSizeMax"] || throw(ArgumentError(
-                "API.option: MeshSizeMin must not exceed MeshSizeMax"))
-        elseif key=="Mesh.MeshSizeMax"
-            v>0 || throw(ArgumentError("API.option: MeshSizeMax must be positive"))
-            v>=OPTIONS["Mesh.MeshSizeMin"] || throw(ArgumentError(
-                "API.option: MeshSizeMax must not be below MeshSizeMin"))
-        elseif key=="Mesh.TransfiniteTri"
-            (v==0.0 || v==1.0) || throw(ArgumentError(
-                "API.option: TransfiniteTri must be 0 or 1"))
-        elseif key in ("Mesh.FlexibleTransfinite","Mesh.RecombineAll",
-                        "Mesh.MeshSizeExtendFromBoundary","Mesh.MeshSizeFromPoints",
-                        "Mesh.MeshSizeFromCurvature","Mesh.MeshOnlyEmpty",
-                        "Mesh.MeshOnlyVisible","Mesh.MaxRetries","Mesh.Renumber",
-                        "Mesh.ElementOrder","Mesh.SaveAll","Geometry.OldRuledSurface",
-                        "Mesh.ReadGroupsOfElements","Mesh.SaveGroupsOfElements",
-                        "Mesh.SaveGroupsOfNodes","Mesh.StlOneSolidPerSurface",
-                        "Mesh.Algorithm","Mesh.Algorithm3D","Mesh.SecondOrderLinear",
-                        "Mesh.AlgorithmSwitchOnFailure","Mesh.RefineSteps",
-                        "Mesh.CheckSurfaceNormalValidity","Mesh.CrossFieldClosestPoint",
-                        "Mesh.SubdivisionAlgorithm",
-                        "Mesh.SecondOrderIncomplete","Mesh.RecombineOptimizeTopology",
-                        "Mesh.Recombine3DAll","Mesh.Recombine3DLevel",
-                        "Mesh.Recombine3DConformity",
-                        "Mesh.RecombineNodeRepositioning","Mesh.Smoothing","General.AbortOnError",
-                        "Mesh.MaxIterDelaunay3D",
-                        "Mesh.Optimize","Mesh.OptimizeNetgen",
-                        "Mesh.PartitionCreateTopology","Mesh.PartitionCreateGhostCells",
-                        "Mesh.PartitionCreatePhysicals","Mesh.NbPartitions",
-                        "Mesh.MetisAlgorithm","Mesh.MetisEdgeMatching",
-                        "Mesh.MetisMaxLoadImbalance","Mesh.MetisMinConn",
-                        "Mesh.MetisObjective","Mesh.MetisRefinementAlgorithm",
-                        "Mesh.PartitionTriWeight","Mesh.PartitionQuadWeight",
-                        "Mesh.PartitionTetWeight","Mesh.PartitionHexWeight",
-                        "Mesh.PartitionPrismWeight","Mesh.PartitionPyramidWeight",
-                        "Mesh.PartitionLineWeight","Mesh.PartitionTrihedronWeight",
-                        "Mesh.Binary","PostProcessing.Binary",
-                        "PostProcessing.SaveMesh","PostProcessing.SaveInterpolationMatrices",
-                        "Print.X3dSurfaces","Print.X3dEdges","Print.X3dVertices",
-                        "General.Terminal","General.Verbosity","General.NumThreads",
-                        # Flags whose default is 0 (`opt_geometry_match_geom_and_mesh`,
-                        # `opt_mesh_partition_topology_file` store `(int)val`).
-                        "Geometry.MatchGeomAndMesh","Mesh.PartitionTopologyFile",
-                        "Mesh.PartitionSplitMeshFiles")
-            # Gmsh stores `(int)val` — truncation, not a 0/1 restriction.
-            v=Float64(_geo_signed_gmsh_int_value(v,"API.option"))
-            key=="Mesh.Algorithm3D" && v==2 && (v=1.0)
-        elseif key in ("Mesh.MinLineNodes","Mesh.MinCircleNodes","Mesh.MinCurveNodes")
-            minimum=key=="Mesh.MinCurveNodes" ? 1 : 2
-            v=Float64(max(minimum,_geo_signed_gmsh_int_value(v,"API.option")))
-        elseif key=="Mesh.BoundaryLayerFanElements"
-            v=_geo_option_store_value("Mesh","BoundaryLayerFanElements",v,"API.option")
-        elseif key=="Solver.AlwaysListen"
-            v=_geo_option_store_value("Solver","AlwaysListen",v,"API.option")
-        elseif key in ("Mesh.SaveParametric","Mesh.SaveTopology",
-                       "Mesh.SaveElementTagType","Mesh.BdfFieldFormat","Mesh.UnvStrictFormat",
-                       "Print.PostElementary","Print.PostElement","Print.PostSICN",
-                       "Print.PostSIGE","Print.PostGamma","Print.PostDisto")
-            # `val ? 1 : 0` for SaveParametric/SaveTopology, `(int)val` for the
-            # rest; BdfFieldFormat returns to 1 outside 0:2.
-            family,member=split(key,'.';limit=2)
-            v=_geo_option_store_value(String(family),String(member),v,"API.option")
-        elseif key=="Mesh.HighOrderOptimize"
-            # Upstream signed-int semantics: 1 optimization, 2 elastic
-            # smoothing then optimization, 3 elastic smoothing, 4 fast
-            # curving (not implemented), anything else off.
-            v=Float64(_geo_signed_gmsh_int_value(v,"API.option"))
-        elseif key in ("Mesh.HighOrderIterMax","Mesh.HighOrderPassMax")
-            v=Float64(max(0,_geo_signed_gmsh_int_value(v,"API.option")))
-        elseif key=="Mesh.HighOrderPoissonRatio"
-            # Geo table clamps to (-0.999, 0.499).
-            v=_geo_option_store_value("Mesh","HighOrderPoissonRatio",v,"API.option")
-        elseif key in ("Mesh.HighOrderThresholdMin","Mesh.HighOrderThresholdMax")
-            # Free finite doubles — the relocation band requires min < max,
-            # enforced where the pass runs.
-            v=_geo_option_store_value("Mesh",String(last(split(key,'.'))),v,"API.option")
-        elseif key=="Mesh.MeshSizeFromCurvatureIsotropic"
-            v=_geo_option_store_value("Mesh","MeshSizeFromCurvatureIsotropic",v,"API.option")
-        elseif key=="Mesh.RandomSeed"
-            v=_geo_option_store_value("Mesh","RandomSeed",v,"API.option")
-        elseif key in ("Mesh.RandomFactor","Mesh.RandomFactor3D","Mesh.SmoothRatio")
-            # Native storage retains these finite doubles.
-        elseif key=="Mesh.OptimizePyramids"
-            # Native storage retains this finite double; negative values select
-            # normal-offset Pyramid births instead of Pyramid relocation.
-        elseif key=="Mesh.ToleranceEdgeLength"
-            v>=0 || throw(ArgumentError(
-                "API.option: ToleranceEdgeLength must be nonnegative"))
-        elseif key=="Mesh.RecombinationAlgorithm"
-            # `opt_mesh_algo_recombine` truncates and resets out-of-[0,4] to 0.
-            v=Float64((i=_geo_signed_gmsh_int_value(v,"API.option");
-                       (i<0 || i>4) ? 0 : i))
-        elseif key=="Mesh.RecombineMinimumQuality"
-            # opt_mesh_recombine_minimum_quality stores the supplied double.
-        elseif key=="Mesh.SwitchElementTags"
-            v=_geo_option_store_value("Mesh","SwitchElementTags",v,"API.option")
-        elseif key in ("Mesh.IgnorePeriodicity","Mesh.MedImportGroupsOfNodes",
-                        "Mesh.PreserveNumberingMsh2")
-            # `opt_mesh_ignore_periodicity` stores `(int)val`.
-            v=Float64(_geo_signed_gmsh_int_value(v,"API.option"))
-        else
-            v>0 || throw(ArgumentError(
-                "API.option: $key must be positive"))
-        end
-        OPTIONS[key]=v
-        if key in ("Mesh.MeshSizeFactor","Mesh.CharacteristicLengthFactor")
-            # One upstream option (`lcFactor`) under two names.
-            OPTIONS[key=="Mesh.MeshSizeFactor" ?
-                "Mesh.CharacteristicLengthFactor" : "Mesh.MeshSizeFactor"]=v
-        end
-        if key=="Mesh.TransfiniteTri"
-            model=CURRENT[]
-            model===nothing || (model.meshing.transfinite_tri=Int(v))
-        end
-        v
-    end
-end
 
 _get_physical_groups(dim=-1)=_with_model() do current
     model_physical_groups(current,dim)
@@ -1516,7 +1215,8 @@ _reparametrize_on_surface(dim,tag,parametric_coord,surface_tag,which=0)=
     _with_model() do current
         model_reparametrize_on_surface(
             current,dim,tag,parametric_coord,surface_tag,which;
-            old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]))
+            old_ruled_surface=!iszero(OPTIONS["Geometry.OldRuledSurface"]),
+            newton_convergence_xyz=!iszero(OPTIONS["Mesh.NewtonConvergenceTestXYZ"]))
     end
 
 _set_visibility(dim_tags,value,recursive=false)=_with_model() do current
@@ -1918,7 +1618,7 @@ synchronize()=_synchronize_native_context()
 module geo
 import ....Model
 using ...API: _with_model,_remove_physical_groups
-using ...API: _synchronize_native_context,_add_native_geo_point,_add_native_geo_line,
+using ...API: OPTIONS,_synchronize_native_context,_add_native_geo_point,_add_native_geo_line,
     _add_native_geo_circle_arc,_add_native_geo_curve_loop,_add_native_geo_plane_surface,_native_geo_sweep,
     _native_geo_extrude_boundary_layer,_native_geo_copy,_native_geo_remove,_native_geo_edit
 # Gmsh's `addPoint(x, y, z, meshSize=0., tag=-1)` order also works positionally.
@@ -1977,7 +1677,8 @@ copy(dim_tags)=_native_geo_copy(dim_tags)
 """Remove built-in entities that bound nothing else, with `recursive` also their boundary."""
 remove(dim_tags,recursive=false)=_native_geo_remove(dim_tags,recursive)
 """Merge coincident built-in points, curves and surfaces."""
-remove_all_duplicates()=_native_geo_edit(Model.coherence!)
+remove_all_duplicates()=_native_geo_edit(m->Model.coherence!(m;
+    remove_degenerated=OPTIONS["Geometry.AutoCoherence"]>1))
 synchronize()=_synchronize_native_context()
 """
     extrude(dimTags, dx, dy, dz; numElements=[], heights=[], recombine=false)
@@ -10282,8 +9983,9 @@ _SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data)=
     _SessionView(name,numbers,strings,list_types,list_counts,list_data,model_data,
         Dict{Tuple{Int,String},NamedTuple}())
 
-_SessionView(name::AbstractString)=_SessionView(
-    String(name),Dict{String,Float64}(),Dict{String,String}(),
+# A new view starts with the options that the session has for new views.
+_SessionView(name::AbstractString,options=SESSION_OPTIONS[].view)=_SessionView(
+    String(name),copy(options.numbers),copy(options.strings),
     String[],Dict{String,Int}(),Dict{String,Vector{Float64}}(),
     Dict{Tuple{Int,String},Tuple{Vector{UInt64},Vector{Float64},Int}}())
 
@@ -10662,6 +10364,14 @@ function _view_get_number(tag,name)
     end
 end
 
+function _checked_color(r,g,b,a,caller)
+    rgba=(Int(_mesh_query_integer(r,caller,"r")),Int(_mesh_query_integer(g,caller,"g")),
+        Int(_mesh_query_integer(b,caller,"b")),Int(_mesh_query_integer(a,caller,"a")))
+    all(c->0<=c<=255,rgba) || throw(ArgumentError(
+        "$caller: color components must be in [0, 255]"))
+    return rgba
+end
+
 # `setColor`/`getColor` store upstream's packed `A<<24|B<<16|G<<8|R` word
 # (little-endian host layout) in the same numeric option table — upstream
 # routes through GmshSetOption("View", name, packed, index) too.
@@ -10669,10 +10379,7 @@ function _view_set_color(tag,name,r,g,b,a=255)
     caller="API.view.set_color"
     name isa AbstractString || throw(ArgumentError(
         "$caller: name must be a string"))
-    rgba=(_mesh_query_integer(r,caller,"r"),_mesh_query_integer(g,caller,"g"),
-        _mesh_query_integer(b,caller,"b"),_mesh_query_integer(a,caller,"a"))
-    all(c->0<=c<=255,rgba) || throw(ArgumentError(
-        "$caller: color components must be in [0, 255]"))
+    rgba=_checked_color(r,g,b,a,caller)
     return lock(STATE_LOCK) do
         view=_session_view(tag,caller)
         view.numbers["Color."*_view_color_name(name)]=_view_packed_color(rgba...)
@@ -10696,13 +10403,7 @@ function _view_set_string(tag,name,value)
     value isa AbstractString || throw(ArgumentError(
         "$caller: value must be a string"))
     return lock(STATE_LOCK) do
-        view=_session_view(tag,caller)
-        if name=="Name"
-            view.name=String(value)
-        else
-            view.strings[String(name)]=String(value)
-        end
-        return nothing
+        return _view_set_option_string!(_session_view(tag,caller),name,String(value))
     end
 end
 

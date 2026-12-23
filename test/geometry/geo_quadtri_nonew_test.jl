@@ -529,7 +529,7 @@ end
             open_shell!(m)=pop!(m.surface_loops[only(m.volumes[1])])
             open_shell!(model)
             context=Tessella.IO._GeoNumericContext()
-            context.option_numbers[("Mesh",0,"CharacteristicLengthFactor")]=2.
+            context.option_numbers[("Mesh",0,"MeshSizeFactor")]=2.
             options=deepcopy(context.option_numbers)
             old_part=Tessella.MeshTypes.Mesh(zeros(3,1))
             push!(context.mesh_parts,(0,123,old_part))

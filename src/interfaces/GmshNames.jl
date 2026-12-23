@@ -4,7 +4,7 @@
     Tessella.gmsh
 
 Gmsh 4.15.2's Julia API layout over [`Tessella.API`](@ref): `gmsh.initialize`,
-`gmsh.isInitialized`, `gmsh.option.setNumber`/`getNumber`, `gmsh.model.*`,
+`gmsh.isInitialized`, `gmsh.option.*`, `gmsh.model.*`,
 `gmsh.model.mesh.*` (Tessella's `API.mesh`), `gmsh.model.mesh.field.*`,
 `gmsh.model.geo.*`, `gmsh.model.occ.*`, `gmsh.view.*`, `gmsh.plugin.*`,
 `gmsh.logger.*`, ... with Gmsh's camelCase names (`getNodes`) and their
@@ -51,28 +51,27 @@ module gmsh
     clear(args...; kwargs...) = API.clear(args...; kwargs...)
     module option
         import ..API
-        # `View[i].X`, or `View.X` for the first view, is an option of that view.
-        function _view_option(name,action)
-            parts=match(r"^View(?:\[(\d+)\])?\.(\w+)$",name)
-            parts===nothing && return nothing
-            tags=API.view.get_tags();index=parse(Int,something(parts[1],"0"))+1
-            index in eachindex(tags) || return nothing
-            API._view_require_option(:number,action,tags[index],parts[2])
-            return tags[index],parts[2]
-        end
-        """Gmsh's `gmsh.option.setNumber(name, value)` on the session option table."""
-        function setNumber(name,value)
-            option=_view_option(name,"set")
-            option===nothing ? API.option(name,value) : API.view.set_number(option...,value)
-            return nothing
-        end
+        """Gmsh's `gmsh.option.setNumber(name, value)`; see [`Tessella.API.option`](@ref)."""
+        setNumber(name,value)=(API.option(name,value);nothing)
         const set_number = setNumber
         """Gmsh's `gmsh.option.getNumber(name)`."""
-        function getNumber(name)
-            option=_view_option(name,"get")
-            return option===nothing ? API.option(name) : API.view.get_number(option...)
-        end
+        getNumber(name)=API.option(name)
         const get_number = getNumber
+        """Gmsh's `gmsh.option.setString(name, value)`."""
+        setString(name,value)=(API.option_string(name,value);nothing)
+        const set_string = setString
+        """Gmsh's `gmsh.option.getString(name)`."""
+        getString(name)=API.option_string(name)
+        const get_string = getString
+        """Gmsh's `gmsh.option.setColor(name, r, g, b, a=255)`."""
+        setColor(name,r,g,b,a=255)=(API.option_color(name,r,g,b,a);nothing)
+        const set_color = setColor
+        """Gmsh's `gmsh.option.getColor(name)`: red, green, blue and alpha."""
+        getColor(name)=API.option_color(name)
+        const get_color = getColor
+        """Gmsh's `gmsh.option.restoreDefaults()`: the options of a new session."""
+        restoreDefaults()=API.restore_default_options()
+        const restore_defaults = restoreDefaults
     end # module option
     module model
         import ..API

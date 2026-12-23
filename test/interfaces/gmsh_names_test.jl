@@ -135,7 +135,7 @@ end
         end
         gmsh.option.setNumber("View[2].NbIso",4)
         @test option.getNumber(blank,"NbIso") == 4 && gmsh.option.getNumber("View[0].Max") == 40
-        @test_throws "option 'Foo'" gmsh.option.getNumber("View[0].Foo")
+        @test_throws "option 'View[0].Foo'" gmsh.option.getNumber("View[0].Foo")
         @test_throws "View[7].Max" gmsh.option.getNumber("View[7].Max")
 
         gmsh.model.add("m");mesh = gmsh.model.mesh

@@ -139,6 +139,11 @@ counterparts and the extents `MinX` to `MaxZ` are computed from the data.
 time and component count. `getHomogeneousModelData` returns the same
 fields with a flat data vector and zero padding for shorter rows.
 
+The API, `.geo` scripts and the command line know every option of
+Gmsh 4.15.2 and refuse any other name. An option that changes meshes,
+geometry or files in Gmsh but has no effect in Tessella prints one warning
+per session when it is set to something else than its default.
+
 After `gmsh.logger.start()`, `gmsh.logger.get()` returns the messages of the
 session, including those of opened, merged and parsed scripts. A script that
 fails leaves this list as it was, and `gmsh.logger.getLastError()` returns

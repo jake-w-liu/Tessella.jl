@@ -140,7 +140,7 @@ function _run_onelab_empty(preludes,numeric_options)
         push!(statements,"$name=$value;")
     end
     for prelude in preludes
-        push!(statements,prelude isa String ? prelude : "$(prelude[1])=$(prelude[2]);")
+        push!(statements,_prelude_statement(prelude))
     end
     isempty(statements) || API._onelab_live_parse_string!(join(statements,'\n'))
     return ""

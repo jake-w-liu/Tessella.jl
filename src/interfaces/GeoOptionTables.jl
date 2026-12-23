@@ -888,14 +888,78 @@ const _GEO_STRING_OPTION_TABLE=Dict{String,Dict{String,String}}(
             "General.Clip0D=Print.Parameter; SetChanged;"),
 )
 
-const _GEO_COLOR_OPTION_NAMES=Dict{String,Set{String}}(
-    "General"=>Set(("AmbientLight","Axes","Background","BackgroundGradient","DiffuseLight","Foreground","SmallAxes","SpecularLight","Text")),
-    "Geometry"=>Set(("Curves","HighlightOne","HighlightTwo","HighlightZero","Lines","Normals","Points","Projection","Selection","Surfaces","Tangents","Volumes")),
-    "Mesh"=>Set(("Eight","Eighteen","Eleven","Fifteen","Five","Four","Fourteen","Hexahedra","Lines","Nine","Nineteen","Nodes","NodesSup","Normals","One","Points","PointsSup","Prisms","Pyramids","Quadrangles","Seven","Seventeen","Six","Sixteen","Tangents","Ten","Tetrahedra","Thirteen","Three","Triangles","Trihedra","Twelve","Two","Zero")),
-    "Solver"=>Set(()),
-    "PostProcessing"=>Set(()),
-    "View"=>Set(("Axes","Background2D","Hexahedra","Lines","Normals","Points","Prisms","Pyramids","Quadrangles","Tangents","Tetrahedra","Text2D","Text3D","Triangles","Trihedra")),
-    "Print"=>Set(()))
+# The colors of the default scheme (`General.ColorScheme=1`), read from Gmsh 4.15.2.
+const _GEO_COLOR_OPTION_TABLE=Dict{String,Dict{String,NTuple{4,Int}}}(
+    "General"=>Dict{String,NTuple{4,Int}}(
+        "AmbientLight"=>(25,25,25,255), "Axes"=>(0,0,0,255),
+        "Background"=>(255,255,255,255), "BackgroundGradient"=>(208,215,255,255),
+        "DiffuseLight"=>(255,255,255,255), "Foreground"=>(85,85,85,255),
+        "SmallAxes"=>(0,0,0,255), "SpecularLight"=>(255,255,255,255), "Text"=>(0,0,0,255)),
+    "Geometry"=>Dict{String,NTuple{4,Int}}(
+        "Curves"=>(0,0,255,255), "HighlightOne"=>(255,150,0,255),
+        "HighlightTwo"=>(255,255,0,255), "HighlightZero"=>(255,0,0,255),
+        "Lines"=>(0,0,255,255), "Normals"=>(255,0,0,255), "Points"=>(90,90,90,255),
+        "Projection"=>(0,255,0,255), "Selection"=>(255,0,0,255),
+        "Surfaces"=>(128,128,128,255), "Tangents"=>(255,255,0,255),
+        "Volumes"=>(200,200,0,255)),
+    "Mesh"=>Dict{String,NTuple{4,Int}}(
+        "Eight"=>(228,255,0,255), "Eighteen"=>(0,255,52,255), "Eleven"=>(0,76,255,255),
+        "Fifteen"=>(84,0,255,255), "Five"=>(0,216,255,255), "Four"=>(255,200,0,255),
+        "Fourteen"=>(108,255,0,255), "Hexahedra"=>(130,120,225,255), "Lines"=>(0,0,0,255),
+        "Nine"=>(0,116,255,255), "Nineteen"=>(184,0,255,255), "Nodes"=>(0,0,255,255),
+        "NodesSup"=>(255,0,255,255), "Normals"=>(255,0,0,255), "One"=>(0,255,132,255),
+        "Points"=>(0,0,255,255), "PointsSup"=>(255,0,255,255), "Prisms"=>(232,210,23,255),
+        "Pyramids"=>(217,113,38,255), "Quadrangles"=>(130,120,225,255),
+        "Seven"=>(0,176,255,255), "Seventeen"=>(104,0,255,255), "Six"=>(255,240,0,255),
+        "Sixteen"=>(68,255,0,255), "Tangents"=>(255,255,0,255), "Ten"=>(188,255,0,255),
+        "Tetrahedra"=>(160,150,255,255), "Thirteen"=>(24,0,255,255),
+        "Three"=>(0,255,192,255), "Triangles"=>(160,150,255,255),
+        "Trihedra"=>(20,255,0,255), "Twelve"=>(148,255,0,255), "Two"=>(255,160,0,255),
+        "Zero"=>(255,120,0,255)),
+    "Solver"=>Dict{String,NTuple{4,Int}}(),
+    "PostProcessing"=>Dict{String,NTuple{4,Int}}(),
+    "View"=>Dict{String,NTuple{4,Int}}(
+        "Axes"=>(0,0,0,255), "Background2D"=>(255,255,255,200), "Hexahedra"=>(0,0,0,255),
+        "Lines"=>(0,0,0,255), "Normals"=>(255,0,0,255), "Points"=>(0,0,0,255),
+        "Prisms"=>(0,0,0,255), "Pyramids"=>(0,0,0,255), "Quadrangles"=>(0,0,0,255),
+        "Tangents"=>(255,255,0,255), "Tetrahedra"=>(0,0,0,255), "Text2D"=>(0,0,0,255),
+        "Text3D"=>(0,0,0,255), "Triangles"=>(0,0,0,255), "Trihedra"=>(0,0,0,255)),
+    "Print"=>Dict{String,NTuple{4,Int}}())
+
+# The names that Gmsh marks as deprecated, and the option that each one sets.
+const _GEO_OPTION_ALIASES=Dict{String,Dict{String,String}}(
+    "General"=>Dict{String,String}(),
+    "Geometry"=>Dict{String,String}(
+        "CurveNumbers"=>"CurveLabels",
+        "DoubleClickedLineCommand"=>"DoubleClickedCurveCommand",
+        "LineNumbers"=>"CurveLabels", "LineSelectWidth"=>"CurveSelectWidth",
+        "LineType"=>"CurveType", "LineWidth"=>"CurveWidth", "Lines"=>"Curves",
+        "OCCUnionUnify"=>"OCCBooleanSimplify", "PointNumbers"=>"PointLabels",
+        "SurfaceNumbers"=>"SurfaceLabels", "VolumeNumbers"=>"VolumeLabels"),
+    "Mesh"=>Dict{String,String}(
+        "BoundaryLayerFanPoints"=>"BoundaryLayerFanElements",
+        "CharacteristicLengthExtendFromBoundary"=>"MeshSizeExtendFromBoundary",
+        "CharacteristicLengthFactor"=>"MeshSizeFactor",
+        "CharacteristicLengthFromCurvature"=>"MeshSizeFromCurvature",
+        "CharacteristicLengthFromParametricPoints"=>"MeshSizeFromParametricPoints",
+        "CharacteristicLengthFromPoints"=>"MeshSizeFromPoints",
+        "CharacteristicLengthMax"=>"MeshSizeMax", "CharacteristicLengthMin"=>"MeshSizeMin",
+        "CompoundCharacteristicLengthFactor"=>"CompoundMeshSizeFactor",
+        "LineNumbers"=>"LineLabels", "MinimumCircleNodes"=>"MinCircleNodes",
+        "MinimumCirclePoints"=>"MinCircleNodes", "MinimumCurveNodes"=>"MinCurveNodes",
+        "MinimumCurvePoints"=>"MinCurveNodes",
+        "MinimumElementsPerTwoPi"=>"MeshSizeFromCurvature",
+        "MinimumLineNodes"=>"MinLineNodes", "PointNumbers"=>"NodeLabels",
+        "PointSize"=>"NodeSize", "PointType"=>"NodeType", "Points"=>"Nodes",
+        "PointsSup"=>"NodesSup", "StlRemoveDuplicateTriangles"=>"StlRemoveBadTriangles",
+        "SurfaceNumbers"=>"SurfaceLabels", "VolumeNumbers"=>"VolumeLabels"),
+    "Solver"=>Dict{String,String}(),
+    "PostProcessing"=>Dict{String,String}(
+        "GraphPointCommand"=>"DoubleClickedGraphPointCommand",
+        "GraphPointX"=>"DoubleClickedGraphPointX", "GraphPointY"=>"DoubleClickedGraphPointY"),
+    "View"=>Dict{String,String}(
+        "Format"=>"NumberFormat"),
+    "Print"=>Dict{String,String}())
 
 # Storage coercions applied by the upstream option callbacks on `x.y = v`
 # writes (src/common/Options.cpp), generated mechanically — each entry is the
@@ -913,6 +977,8 @@ const _GEO_COLOR_OPTION_NAMES=Dict{String,Set{String}}(
 #   :uint                         → `(unsigned int)val` (mod-2^32 via Int32
 #                                   wrap, matching `cvttsd2si`+reinterpret)
 #   (:clamp,lo,hi)                → `min(max(val, lo), hi)`
+#   (:int_wrap,k)                 → `(int)val`, `k` below 0 and 0 above `k`
+#   (:nonzero,def)                → `val ? val : def`
 const _GEO_NUMBER_OPTION_STORAGE=Dict{String,Any}(
     "General.AbortOnError"=>:int,
     "General.AlphaBlending"=>:int,
@@ -1181,9 +1247,12 @@ const _GEO_NUMBER_OPTION_STORAGE=Dict{String,Any}(
     # `X.Y = v; r = X.Y;` for v = 2.7, -3.5, 1e5, 7 and 0. Left raw because
     # these kinds cannot express them: the read-only computed values
     # (General.MinX…MaxZ, Mesh.AvgQuality, Mesh.CpuTime, Mesh.MinQuality,
-    # View.Min/Max/MinVisible/MaxVisible/MinX…MaxZ, View.NbTimeStep, View.Time),
-    # General.ScaleX/Y/Z (`val ? val : 1.0`) and View.ColormapNumber (negative
-    # resets to 24, above 24 to 0).
+    # View.Min/Max/MinVisible/MaxVisible/MinX…MaxZ, View.NbTimeStep, View.Time).
+    "General.ScaleX"=>(:nonzero,1.0),
+    "General.ScaleY"=>(:nonzero,1.0),
+    "General.ScaleZ"=>(:nonzero,1.0),
+    "General.Verbosity"=>:int,
+    "View.ColormapNumber"=>(:int_wrap,24),
     "General.Antialiasing"=>:int,
     "General.Axes"=>(:int_range_reset,0,5,NaN,0),
     "General.AxesMikado"=>:int,

@@ -1,0 +1,309 @@
+# SPDX-FileCopyrightText: 2026 Jake Liu
+# SPDX-License-Identifier: MIT
+
+# The options of Gmsh in the API, in scripts and on the command line. Values
+# and words are those of Gmsh 4.15.2.
+module OptionRulesTest
+using Test, Tessella
+
+const API = Tessella.API
+const gmsh = Tessella.gmsh
+const Tables = Tessella.IO
+
+function session(f)
+    API.initialize()
+    try
+        API.option("General.Terminal",0)
+        f()
+    finally
+        API.finalize()
+    end
+end
+
+function script(f, text)
+    mktempdir() do dir
+        path = joinpath(dir,"a.geo");write(path,text)
+        f(path)
+    end
+end
+run_script(text) = script(path->Tessella.execute_geo(path),text)
+
+# The messages of the session while `f` runs.
+function messages(f)
+    API.logger.start()
+    try
+        f()
+        return copy(API.logger.get())
+    finally
+        API.logger.stop()
+    end
+end
+
+@testset "all names are known, others are refused" begin
+    session() do
+        for (kind,table) in ((API.option,Tables._GEO_NUMBER_OPTION_TABLE),
+                (API.option_string,Tables._GEO_STRING_OPTION_TABLE),
+                (API.option_color,Tables._GEO_COLOR_OPTION_TABLE))
+            names = ["$family.$member" for (family,members) in table for member in keys(members)]
+            unusable = filter(names) do name
+                try
+                    value = kind(name)
+                    kind === API.option_color ? kind(name,value...) : kind(name,value)
+                    false
+                catch
+                    true
+                end
+            end
+            # `Mesh.Points` is a deprecated color name and a number.
+            @test isempty(unusable)
+        end
+        for name in ("Foo","Mesh","Mesh.Foo","mesh.Algorithm"," Mesh.Algorithm","Mesh.Algorithm.X","View[0].Foo","Foo.Bar")
+            @test_throws "Could not get option '$name'" API.option(name)
+            @test_throws "Could not set option '$name'" API.option(name,1)
+            @test_throws "Could not get option '$name'" gmsh.option.getString(name)
+            @test_throws "Could not set option '$name'" gmsh.option.setString(name,"a")
+            @test_throws "Could not get option '$name'" gmsh.option.getColor(name)
+            @test_throws "Could not set option '$name'" gmsh.option.setColor(name,1,2,3)
+        end
+        # A number is not a string.
+        @test_throws "Could not get option 'Mesh.Algorithm'" gmsh.option.getString("Mesh.Algorithm")
+    end
+    for (text,message) in (("a=Mesh.Foo;","Unknown number option 'Mesh.Foo'"),
+            ("Mesh.Foo=1;","Unknown number option 'Mesh.Foo'"),("Mesh.Foo+=1;","Unknown number option 'Mesh.Foo'"),
+            ("View[0].Foo=1;","Unknown number option 'View.Foo'"),("Foo.Bar=1;","Unknown number option category 'Foo'"),
+            ("a=Str(Mesh.Algorithm);","Unknown string option 'Mesh.Algorithm'"),
+            ("Mesh.Foo=\"a\";","Unknown string option 'Mesh.Foo'"),
+            ("Mesh.Color.Foo={1,2,3};","Unknown color option 'Mesh.Foo'"),
+            ("Geometry.Color.Points=View.Color.Foo;","Unknown color option 'View.Foo'"))
+        @test run_script(text).errors == [message]
+    end
+end
+
+@testset "values are stored as in Gmsh" begin
+    session() do
+        for (name,value,stored) in (("Mesh.Algorithm",6.7,6),("Mesh.Algorithm",99,99),
+                ("Mesh.SurfaceFaces",3.7,3),("General.Axes",-2.5,0),("General.Axes",3.7,3),
+                ("Geometry.OCCScaling",-2.5,-2.5),("Mesh.MinCircleNodes",0,2),
+                ("Print.Format",-2.5,-2),("Mesh[2].Smoothing",4,4),("View.RangeType",9,1),
+                ("View[3].NbIso",5,5),("Mesh.NbNodes",7,0),("PostProcessing.NbViews",7,0))
+            @test API.option(name,value) == stored && API.option(name) == stored
+        end
+        @test API.option("Mesh.Smoothing") == 4 && API.option("View.NbIso") == 5
+        # Values that no mesh can follow stay errors.
+        for (name,value) in (("Mesh.MeshSizeMax",0),("Mesh.MeshSizeMin",-1),("Mesh.MeshSizeFactor",0),
+                ("Mesh.TransfiniteTri",7),("Mesh.Algorithm",true),("Mesh.Algorithm",NaN))
+            @test_throws ArgumentError API.option(name,value)
+        end
+        @test gmsh.option.getColor("Mesh.Triangles") == (160,150,255,255)
+        gmsh.option.setColor("Mesh.Color.Points",1,2,3)
+        @test gmsh.option.getColor("Mesh.Nodes") == gmsh.option.getColor("Mesh.Points") == (1,2,3,255)
+        @test_throws "color components" gmsh.option.setColor("Mesh.Points",300,0,0)
+        gmsh.option.setString("View.Format","%g")
+        @test gmsh.option.getString("View.NumberFormat") == "%g" && gmsh.option.getString("General.Version") == "4.15.2"
+        view = gmsh.view.add("v")
+        @test gmsh.view.option.getNumber(view,"NbIso") == 5 && gmsh.view.option.getString(view,"NumberFormat") == "%g"
+        @test gmsh.option.getString("View[0].Name") == "v" && gmsh.option.getNumber("PostProcessing.NbViews") == 1
+        gmsh.option.restoreDefaults()
+        @test gmsh.view.option.getNumber(view,"NbIso") == 10 && gmsh.option.getNumber("Mesh.Smoothing") == 1
+        @test gmsh.option.getColor("Mesh.Nodes") == (0,0,255,255)
+    end
+end
+
+@testset "a deprecated name is another name of the option" begin
+    old = """
+    Mesh.CharacteristicLengthMax=0.5;Mesh.MinimumElementsPerTwoPi=9;Mesh.CharacteristicLengthFactor=-1;
+    Geometry.Color.Lines={1,2,3};General.BoundingBoxSize=7;Mesh.NbNodes=7;
+    a[]={Mesh.MeshSizeMax,Mesh.MeshSizeFromCurvature,Mesh.MeshSizeFactor,Mesh[4].MeshSizeMax,General.BoundingBoxSize,Mesh.NbNodes};
+    """
+    @test run_script(old).lists["a"] == [.5,9,1,.5,1,0]
+    session() do
+        script(path->API.open(path),old)
+        @test API.option("Mesh.CharacteristicLengthMax") == API.option("Mesh.MeshSizeMax") == .5
+        @test API.option("Mesh.MeshSizeFromCurvature") == 9
+        @test API.option_color("Geometry.Curves") == (1,2,3,255)
+        @test length(Tables._GEO_OPTION_ALIASES["Mesh"]) > 10 && !haskey(API.OPTIONS,"Mesh.CharacteristicLengthMax")
+    end
+end
+
+@testset "a session and its scripts share their options" begin
+    session() do
+        gmsh.option.setNumber("Print.GeoLabels",0);gmsh.option.setString("General.DefaultFileName","one")
+        gmsh.option.setColor("Mesh.Triangles",4,5,6);gmsh.option.setNumber("View.NbIso",7)
+        script("""
+        a=Print.GeoLabels;s=Str(General.DefaultFileName);n=View[0].NbIso;c[]={};
+        Geometry.Color.Points=Mesh.Color.Triangles;
+        If(a!=0||n!=7||StrCmp(s,"one")) Error("the script does not have the options"); EndIf
+        Print.GeoLabels=3;General.DefaultFileName="two";View.NbIso=8;Mesh.Color.Triangles={7,8,9};
+        """) do path
+            API.open(path)
+        end
+        @test gmsh.option.getNumber("Print.GeoLabels") == 3 && gmsh.option.getString("General.DefaultFileName") == "two"
+        @test gmsh.option.getColor("Mesh.Triangles") == (7,8,9,255) && gmsh.option.getColor("Geometry.Points") == (4,5,6,255)
+        @test gmsh.view.option.getNumber(gmsh.view.add("new"),"NbIso") == 8
+        script("Delete Options;\nView[0].NbIso=3;") do path
+            API.merge(path)
+        end
+        @test gmsh.option.getNumber("Print.GeoLabels") == 1 && gmsh.option.getString("General.DefaultFileName") == "untitled.geo"
+        @test gmsh.option.getNumber("View[0].NbIso") == 3
+        # A script that fails changes nothing. `Delete Options` told the
+        # session to go on after errors.
+        @test gmsh.option.getNumber("General.AbortOnError") == 0
+        gmsh.option.setNumber("General.AbortOnError",2)
+        script("Print.GeoLabels=5;General.DefaultFileName=\"x\";Error(\"stop\");Point(1)={};") do path
+            @test_throws Exception API.open(path)
+        end
+        @test gmsh.option.getNumber("Print.GeoLabels") == 1 && gmsh.option.getString("General.DefaultFileName") == "untitled.geo"
+        # A new session starts from the defaults.
+        gmsh.option.setString("General.DefaultFileName","y");API.initialize()
+        @test gmsh.option.getString("General.DefaultFileName") == "untitled.geo"
+    end
+end
+
+@testset "an option without effect warns once" begin
+    name = "Mesh.QuasiTransfinite"
+    @test haskey(Tables._OPTIONS_WITHOUT_EFFECT,name)
+    session() do
+        warned(f) = count(contains("$name has no effect"),messages(f))
+        @test warned(()->API.option(name,0)) == 0
+        @test warned(()->API.option(name,1)) == 1
+        @test warned(()->API.option(name,2)) == 0
+        @test script(path->warned(()->API.open(path)),"$name=3;") == 0 && API.option(name) == 3
+        # What only the display uses is silent.
+        @test isempty(messages(()->(API.option("Mesh.SurfaceFaces",1);API.option_color("Mesh.Triangles",1,2,3))))
+        API.initialize();API.option("General.Terminal",0)
+        @test warned(()->API.option(name,1)) == 1
+    end
+    @test count(contains("$name has no effect"),run_script("$name=0;$name=1;$name=2;").warnings) == 1
+    @test all(reason->!isempty(reason) && islowercase(first(reason)) || isuppercase(first(reason)),
+              values(Tables._OPTIONS_WITHOUT_EFFECT))
+end
+
+@testset "options of the command line" begin
+    script("Point(1)={0,0,0};Point(2)={1,0,0};Line(1)={1,2};Print.GeoLabels=Print.GeoLabels+1;") do path
+        out = path*".msh"
+        Tessella.CLI.main([path,"-1","-o",out,"-setnumber","Mesh.SurfaceFaces","1","-setnumber","Mesh.CharacteristicLengthMax","0.25",
+                           "-setstring","General.DefaultFileName","x"])
+        @test size(Tessella.IO.read_msh(out).mesh.segs,2) == 5
+        @test_throws "Mesh.Foo" Tessella.CLI.main([path,"-1","-o",out,"-setnumber","Mesh.Foo","1"])
+        # A mesh file as input: the options belong to the session.
+        @test Tessella.CLI.main([out,"-o",path*".vtk","-save","-setnumber","Mesh.SurfaceFaces","1",
+                                 "-setstring","Geometry.OCCSTEPAuthor","x"]) !== nothing
+        @test_throws "Could not set option 'Mesh.Foo'" Tessella.CLI.main([out,"-o",path*".vtk","-save","-setnumber","Mesh.Foo","1"])
+        @test_throws "Could not set option 'Mesh.Foo'" Tessella.CLI.main([out,"-o",path*".vtk","-save","-setstring","Mesh.Foo","x"])
+    end
+end
+
+# The results of these calls in Gmsh: the surface and what `extrude` returns,
+# the copy, the number of entities per dimension and the last coordinates.
+@testset "geometry options hold for the calls of the API" begin
+    function square(geo;options...)
+        gmsh.model.add("m")
+        for (name,value) in options;gmsh.option.setNumber("Geometry.$name",value);end
+        gmsh.model.add("n")
+        p = [geo.addPoint(x,y,0) for (x,y) in ((0,0),(1,0),(1,1),(0,1))]
+        l = [geo.addLine(p[i],p[mod1(i+1,4)]) for i in 1:4]
+        s = geo.addPlaneSurface([geo.addCurveLoop(l)])
+        swept = haskey(options,:ExtrudeSplinePoints) ? geo.twist([(2,s)],0,0,0,0,0,1,0,0,1,.5) : geo.extrude([(2,s)],0,0,1)
+        geo.synchronize();copied = geo.copy([(2,s)]);geo.synchronize()
+        group = gmsh.model.addPhysicalGroup(2,[s])
+        count = [length(gmsh.model.getEntities(dim)) for dim in 0:3]
+        gmsh.option.restoreDefaults()
+        return Int(s),last.(swept),last.(copied),count,Int(group)
+    end
+    session() do
+        geo = gmsh.model.geo
+        @test square(geo) == (1,[26,1,13,17,21,25],[27],[24,16,7,1],1)
+        @test square(geo;ExtrudeReturnLateralEntities=0) == (1,[26,1],[27],[24,16,7,1],1)
+        @test square(geo;FirstEntityTag=100) == (100,[125,100,112,116,120,124],[126],[24,16,7,1],1)
+        @test square(geo;OldNewReg=0) == (1,[7,1,3,4,5,6],[8],[24,16,7,1],1)
+        @test square(geo;AutoCoherence=0) == (1,[26,1,13,17,21,25],[27],[60,24,7,1],1)
+        @test square(geo;ExtrudeSplinePoints=3)[4] == [32,16,7,1]
+        @test square(geo;FirstPhysicalTag=7) == (1,[28,1,15,19,23,27],[29],[24,16,7,1],7)
+        @test square(gmsh.model.occ;FirstEntityTag=100)[[1,3]] == (100,[106])
+        gmsh.option.setNumber("Geometry.ScalingFactor",2);gmsh.model.add("scaled")
+        geo.addPoint(1,2,3);geo.synchronize()
+        @test gmsh.model.getBoundingBox(0,1)[4:6] == (2,4,6)
+    end
+end
+
+@testset "statistics are computed" begin
+    session() do
+        @test gmsh.option.getNumber("General.MaxX") == 0
+        gmsh.model.occ.addBox(0,0,0,1,2,3);gmsh.model.occ.synchronize()
+        @test gmsh.option.getNumber("General.MaxZ") ≈ 3 atol=1e-6
+        gmsh.model.mesh.generate(3)
+        nodes,elements = gmsh.model.mesh.getNodes()[1],gmsh.model.mesh.getElements(3)[2][1]
+        @test gmsh.option.getNumber("Mesh.NbNodes") == length(nodes) && gmsh.option.getNumber("Mesh.NbTetrahedra") == length(elements)
+        quality = gmsh.model.mesh.getElementQualities(elements)
+        @test gmsh.option.getNumber("Mesh.MinQuality") == minimum(quality) && gmsh.option.getNumber("Mesh.AvgQuality") ≈ sum(quality)/length(quality)
+        @test gmsh.option.getNumber("Mesh.CpuTime") >= 0
+    end
+    result = run_script("""
+    Point(1)={0,0,0};Point(2)={1,0,0};Point(3)={1,1,0};Line(1)={1,2};Line(2)={2,3};Line(3)={3,1};
+    Curve Loop(1)={1,2,3};Plane Surface(1)={1};a=Mesh.MinQuality;Mesh.MeshSizeMax=5;Mesh 2;b=Mesh.MinQuality;c=Mesh.AvgQuality;
+    """)
+    @test result.values["a"] == 0 && 0 < result.values["b"] <= result.values["c"] <= 1
+end
+
+@testset "an option file has what differs from the defaults" begin
+    written = session() do
+        gmsh.option.setNumber("General.AbortOnError",0)
+        gmsh.option.setNumber("Mesh.CharacteristicLengthMax",0.9);gmsh.option.setNumber("Mesh.MinimumElementsPerTwoPi",7)
+        gmsh.option.setString("General.DefaultFileName","a.geo");gmsh.option.setColor("Mesh.Points",1,2,3,4)
+        gmsh.option.setColor("Geometry.Color.Lines",5,6,7);gmsh.option.setNumber("Print.GeoLabels",0)
+        view = gmsh.view.add("v");gmsh.view.addListData(view,"SP",1,[0,0,0,1.])
+        gmsh.option.setNumber("View[0].NbIso",5);gmsh.option.setString("View[0].Format","%g");gmsh.option.setColor("View[0].Axes",9,8,7)
+        mktempdir() do dir
+            path = joinpath(dir,"x.opt");gmsh.write(path);readlines(path)
+        end
+    end
+    # Gmsh writes these statements and four about the program, and its order
+    # within a family is that of its tables.
+    program = r"^(General\.(BuildInfo|BuildOptions|ExecutableFileName|Version)|Print\.Format) = "
+    @test filter(!contains(program),rstrip.(written,';')) == split("""
+        General.DefaultFileName = "a.geo"
+        Geometry.Color.Curves = {5,6,7}
+        Mesh.MeshSizeFromCurvature = 7
+        Mesh.MeshSizeMax = 0.9
+        Mesh.Color.Nodes = {1,2,3}
+        PostProcessing.NbViews = 1
+        View[0].Name = "v"
+        View[0].NumberFormat = "%g"
+        View[0].Max = 1
+        View[0].MaxVisible = 1
+        View[0].Min = 1
+        View[0].MinVisible = 1
+        View[0].NbIso = 5
+        View[0].Time = 0
+        View[0].Color.Axes = {9,8,7}
+        Print.GeoLabels = 0""",r"\n *";keepempty=false)
+end
+
+# Without this check an option that nothing reads could be forgotten: it must
+# have an entry in one of the lists of GmshOptionEffects.jl.
+@testset "src reads every mesh and geometry option that is not listed" begin
+    root = joinpath(pkgdir(Tessella),"src");quoted = Set{String}()
+    for (dir,_,files) in walkdir(root), file in files
+        endswith(file,".jl") || continue
+        file in ("GeoOptionTables.jl","GmshOptionEffects.jl","CLI.jl","APIOptions.jl") && continue
+        for line in eachline(joinpath(dir,file))
+            startswith(lstrip(line),'#') && continue
+            for word in eachmatch(r"[\":]([A-Z]\w*(?:\.\w+)?)\b",line)
+                push!(quoted,word[1])
+            end
+        end
+    end
+    for family in ("Mesh","Geometry")
+        names = union(keys(Tables._GEO_NUMBER_OPTION_TABLE[family]),keys(get(Tables._GEO_STRING_OPTION_TABLE,family,Dict())))
+        listed = Set(Tables._SILENT_OPTIONS[family])
+        forgotten = [name for name in names if !haskey(Tables._GEO_OPTION_ALIASES[family],name) &&
+            !(name in quoted || "$family.$name" in quoted || name in listed || haskey(Tables._OPTIONS_WITHOUT_EFFECT,"$family.$name"))]
+        @test isempty(forgotten)
+        @test all(in(names),listed)
+    end
+    @test all(keys(Tables._OPTIONS_WITHOUT_EFFECT)) do name
+        family,member = split(name,'.')
+        any(table->haskey(get(table,family,Dict()),member),(Tables._GEO_NUMBER_OPTION_TABLE,Tables._GEO_STRING_OPTION_TABLE))
+    end
+end
+end

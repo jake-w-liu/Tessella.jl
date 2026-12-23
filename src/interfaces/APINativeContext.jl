@@ -39,6 +39,8 @@ end
 
 function _add_native_geo_point(x,y,z;meshSize=0.0,tag=-1)
     return lock(STATE_LOCK) do
+        scale=OPTIONS["Geometry.ScalingFactor"]
+        scale==1 || ((x,y,z,meshSize)=scale .* (x,y,z,meshSize))
         Model._native_geo_kernel_add_point!(_model_locked(),x,y,z,meshSize,tag)
     end
 end
@@ -85,6 +87,7 @@ function _native_geo_dim_tags(dim_tags,caller)
 end
 
 function _native_geo_publish_locked!(m::GeoModel)
+    m.old_newreg=!iszero(OPTIONS["Geometry.OldNewReg"])
     Model._native_geo_kernel_synchronize!(m;
         context_lc=NATIVE_CONTEXT_LC[],geometry_tolerance=OPTIONS["Geometry.Tolerance"])
     return nothing
@@ -94,7 +97,9 @@ function _native_geo_copy(dim_tags)
     caller="API.model.geo.copy"
     entities=_native_geo_dim_tags(dim_tags,caller)
     return lock(STATE_LOCK) do
-        Model._native_geo_kernel_copy!(_model_locked(),entities,caller)
+        m=_model_locked()
+        m.old_newreg=!iszero(OPTIONS["Geometry.OldNewReg"])
+        Model._native_geo_kernel_copy!(m,entities,caller)
     end
 end
 
@@ -155,17 +160,18 @@ function _native_geo_sweep(kind::Symbol,dim_tags,arguments;numElements=Int[],
         params=Model._model_occ_sweep_mesh_params(numElements,heights,recombine,caller)
         points_before=Set(keys(m.points));curves_before=Set(keys(m.curves))
         dims=Int[]
+        settings=(;params,caller,out_dims=dims,
+            return_lateral=!iszero(OPTIONS["Geometry.ExtrudeReturnLateralEntities"]),
+            auto_coherence=Int(OPTIONS["Geometry.AutoCoherence"]))
         tags=if kind===:translate
-            Model.extrude_entities!(m,entities,Float64.(Tuple(arguments));
-                params,caller,out_dims=dims)
+            Model.extrude_entities!(m,entities,Float64.(Tuple(arguments));settings...)
         elseif kind===:rotate
             x,y,z,ax,ay,az,angle=arguments
-            Model.revolve_entities!(m,entities,(ax,ay,az),(x,y,z),angle;
-                params,caller,out_dims=dims)
+            Model.revolve_entities!(m,entities,(ax,ay,az),(x,y,z),angle;settings...)
         else
             x,y,z,dx,dy,dz,ax,ay,az,angle=arguments
             Model.twist_entities!(m,entities,(ax,ay,az),(x,y,z),(dx,dy,dz),angle;
-                params,caller,out_dims=dims)
+                spline_points=Int(OPTIONS["Geometry.ExtrudeSplinePoints"]),settings...)
         end
         _native_geo_after_sweep_locked!(m,points_before,curves_before)
         NTuple{2,Int}[(dims[k],Int(tags[k])) for k in eachindex(tags)]
@@ -200,6 +206,9 @@ function _native_geo_extrude_boundary_layer(dim_tags,numElements=[1],heights=Flo
         points_before=Set(keys(m.points));curves_before=Set(keys(m.curves))
         context=GeoExec._GeoNumericContext()
         context.native_context_lc=NATIVE_CONTEXT_LC[]
+        for member in ("AutoCoherence","ExtrudeReturnLateralEntities")
+            context.option_numbers[("Geometry",0,member)]=OPTIONS["Geometry."*member]
+        end
         blmeta=(boundary_layer_index=second ? 1 : 0,view_index=Int(viewIndex))
         dims=Int[]
         tags=GeoExec._geo_boundary_layer_extrude!(m,entities,params,blmeta,context,caller;
