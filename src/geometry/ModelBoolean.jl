@@ -2657,13 +2657,6 @@ function _brep_sec_vertex(solids,oi,oj,esA,esB,sec,s,tol,mscale;
             projd=duv
             proj=(_brep_curve_eval(e.curve,te),eidx,te,duv)
         end
-        if get(ENV,"BREP_DEBUG_ARCS","")!=""
-            println("DBG secvert s=$(round(s,digits=3)) side=$side " *
-                    "uv=$(round.(uv,digits=3)) bestd=$(round(bestd,sigdigits=3)) " *
-                    "resedge=$(res===nothing ? -1 : res[2]) " *
-                    "projd=$(round(projd,sigdigits=3)) " *
-                    "projedge=$(proj===nothing ? -1 : proj[2]) uvtol=$uvtol")
-        end
         # The uv reach is 1e-4 of the coordinates' magnitude, and a chart's
         # coordinates can be lengths: the axial span of a 0.3 mm tee's branch
         # is 9e-4, and a section 3.4e-4 above its bottom circle was anchored
@@ -4899,7 +4892,8 @@ end
 # whose plane normal is the inward one) is stored reversed: the cycle runs
 # backwards from the same first arc. Gmsh 4.15.2 then lists the bottom slab
 # of a box as `-21,23,22,16` where the traced region gives `21,-16,-22,-23`.
-# Returns the spec and whether it was reversed (its shell uses flip).
+# Returns the spec and whether the uses of the face in shells flip with it: the
+# normal of a plane is that of its wire, but a curved face keeps its own.
 function _brep_spec_natural(spec,src,edges)
     (src===nothing || isempty(spec.wires) || isempty(src.wires)) &&
         return spec,false
@@ -4922,7 +4916,7 @@ function _brep_spec_natural(spec,src,edges)
         r=[merge(ar,(fwd=!ar.fwd,)) for ar in Iterators.reverse(w)]
         vcat(r[end:end],r[1:end-1])
     end
-    return merge(spec,(wires=wires,)),true
+    return merge(spec,(wires=wires,)),spec.sg.occ===:plane
 end
 
 # The order in which OpenCASCADE meets the faces that build operand `i`'s
@@ -5776,11 +5770,6 @@ end
 function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
     uper=_brep_uperiod(f.sg)
     vper=_brep_vperiod(f.sg)
-    if get(ENV,"BREP_DEBUG_ARCS","")!=""
-        println("DBG face sg=$(f.sg.occ) stag=$(get(f,:stag,0)) secs=",
-                [(se=sf.se,span=sf.span) for sf in secs],
-                " esplits=",Dict(k=>sort(round.(v,digits=3)) for (k,v) in edge_splits))
-    end
     raw=NamedTuple[]
     # a section arc coincident with an earlier section arc is the same
     # geometric edge (e.g. an operand edge lying in this face's plane gives
@@ -5972,34 +5961,11 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
         drop=findall(i->deg[arcs[i].a]<2 || deg[arcs[i].b]<2,
                      eachindex(arcs))
         isempty(drop) && break
-        if get(ENV,"BREP_DEBUG_ARCS","")!=""
-            for i in drop
-                ar=arcs[i]
-                println("DBG   DROP key=$(ar.key) t=[$(ar.t0),$(ar.t1)] deg" *
-                        " $(deg[ar.a]),$(deg[ar.b])")
-            end
-        end
         deleteat!(arcs,drop)
     end
     isempty(arcs) && return NamedTuple[],arcs,Vector{Tuple{Int,Bool}}[]
-    if get(ENV,"BREP_DEBUG_ARCS","")!=""
-        println("DBG regions face sg=$(f.sg.occ) stag=$(get(f,:stag,0)) arcs:")
-        for (i,ar) in enumerate(arcs)
-            u0=_brep_pc_eval(ar.pc,ar.t0);u1=_brep_pc_eval(ar.pc,ar.t1)
-            println("   arc$i key=$(ar.key) t=[$(ar.t0),$(ar.t1)] " *
-                    "uv $(round.(u0,digits=3))->$(round.(u1,digits=3)) " *
-                    "nodes $(ar.a)->$(ar.b)")
-        end
-    end
     cycles=_brep_uv_arrange(arcs,length(nodes),tol,caller)
     regions,_=_brep_group_cycles(arcs,cycles,solid.edges,f,tol,caller)
-    if get(ENV,"BREP_DEBUG_ARCS","")!=""
-        println("DBG   cycles=$(cycles) regions=$regions")
-        for (ci,cy) in enumerate(cycles)
-            println("DBG   cycle$ci area=",
-                    round(_brep_cycle_area(arcs,cy),sigdigits=6))
-        end
-    end
     return regions,arcs,cycles
 end
 
@@ -7214,15 +7180,6 @@ function _brep_merge_union_faces(kept,comp,tol,caller)
             end
         end
     end
-    if get(ENV,"BREP_DEBUG_UNWRAP","")!="" && uper>0
-        unplaced=[mi for mi in comp if !haskey(ushift,mi)]
-        println("DBGUNWRAP comp=$comp uper=$uper ushift=$ushift unplaced=$unplaced")
-        for mi in comp, (wi,w) in enumerate(kept[mi].wires), ar in w
-            mu=_brep_pc_eval(ar.pc,(ar.t0+ar.t1)/2)
-            println("DBGUNWRAP   m$mi w$wi key=$(ar.key) t=($(ar.t0),$(ar.t1)) " *
-                    "vt=($(ar.vt0),$(ar.vt1)) uvmid=$(round.(mu,digits=4)) neg=$(ar.neg)")
-        end
-    end
     marcs=NamedTuple[]
     test_arcs=NamedTuple[]
     member_cycles=Vector{Vector{Vector{Tuple{Int,Bool}}}}()
@@ -8194,14 +8151,6 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
                 fA1=_brep_anchor_uv(A.faces[sec.fa],1,a1)
                 fB=_brep_anchor_uv(B.faces[sec.fb],2,a0)
                 fB1=_brep_anchor_uv(B.faces[sec.fb],2,a1)
-                if get(ENV,"BREP_DEBUG_ARCS","")!=""
-                    println("DBG se$se span=($(round(s0,digits=3))," *
-                            "$(round(s1,digits=3))) fa=$(sec.fa) fb=$(sec.fb)" *
-                            " fixA0=$(fA===nothing ? nothing : round.(fA,digits=3))" *
-                            " fixA1=$(fA1===nothing ? nothing : round.(fA1,digits=3))" *
-                            " fixB0=$(fB===nothing ? nothing : round.(fB,digits=3))" *
-                            " fixB1=$(fB1===nothing ? nothing : round.(fB1,digits=3))")
-                end
                 push!(secs_A[sec.fa],(se=se,span=(s0,s1),pc=sec.pcA,
                                       crv=sec.curve,anc0=a0,anc1=a1,
                                       fix0=fA,fix1=fA1))
@@ -8294,12 +8243,6 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
                             (op===:intersection ? inside : !inside),false
                         end
                     end
-                end
-                if get(ENV,"BREP_DEBUG_ARCS","")!=""
-                    println("DBG   side=$side fidx=$fidx region=$region " *
-                            "uv=$(round.(uv,digits=3)) P=$(round.(P,digits=3)) " *
-                            "inside=$(ci>0 ? "coinc" : _brep_point_in_solid(other,P,tol,caller)) " *
-                            "keep=$keep flip=$flip")
                 end
                 keep || continue
                 wires=[ [ (key=arcs[i].key,fwd=fwd,pc=arcs[i].pc,
@@ -8854,13 +8797,6 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
             for (ri,region) in enumerate(regions)
                 uv=_brep_region_sample(arcs,cycles,region,tol,caller)
                 P=_brep_surface_eval(f.sg,uv[1],uv[2])
-                if get(ENV,"BREP_DEBUG_ARCS","")!=""
-                    println("DBG   region i=$i fidx=$fidx stag=" *
-                            "$(get(f,:stag,0)) uv=$(round.(uv,digits=3)) " *
-                            "P=$(round.(P,digits=3)) area=",
-                            round(sum(abs,_brep_cycle_area(arcs,cycles[c])
-                                     for c in region),sigdigits=6))
-                end
                 # a region sitting on coincident partner faces is on those
                 # solids' boundary — point-in-solid cannot classify them; the
                 # partners join the membership labels by normal direction
@@ -10591,28 +10527,6 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
                 lt=try
                     add_curve_loop!(m,ids)
                 catch err
-                    if get(ENV,"BREP_DEBUG_LOOP","")!=""
-                        println("DBGLOOP fi=$fi sg=$(spec.sg.occ) " *
-                                "nwire=$(length(spec.wires)) ids=$ids")
-                        for (k,id) in enumerate(ids)
-                            a,b=m.curves[abs(id)]
-                            pa=m.points[a];pb=m.points[b]
-                            dprev=0.0
-                            if k>1
-                                a0,b0=m.curves[abs(ids[k-1])]
-                                pend=m.points[ids[k-1]>0 ? b0 : a0]
-                                dprev=_b3dist(pend,id>0 ? pa : pb)
-                            end
-                            println("  id=$id ends=($a,$b) " *
-                                    "pa=$(round.(pa,digits=10)) " *
-                                    "pb=$(round.(pb,digits=10)) " *
-                                    "dgap=$(round(dprev,sigdigits=3))")
-                        end
-                        for (wi,ww) in enumerate(spec.wires), ar in ww
-                            println("  w$wi key=$(ar.key) vt=($(ar.vt0)," *
-                                    "$(ar.vt1)) fwd=$(ar.fwd) neg=$(ar.neg)")
-                        end
-                    end
                     rethrow()
                 end
                 push!(loops,lt);push!(loop_tags,lt)
@@ -10685,18 +10599,6 @@ function _brep_materialize_multi_impl!(m::GeoModel,op::Symbol,tags,
                     end
                     flipped[fi] && (sgn=-sgn)
                     push!(stags,sgn*stag[fi])
-                end
-                if get(ENV,"BREP_DEBUG_SHELL","")=="1"
-                    println("DBGSHELL pi=$pi cf=$cf stags=$stags")
-                    for fi in cf
-                        spec=kept[fi]
-                        println("  fi=$fi sg=$(spec.sg.occ) uses=$(spec.uses)")
-                        for (wi,w) in enumerate(spec.wires), ar in w
-                            ei=get(emap,ar.key,0)
-                            c=ei!=0 ? ctag[ei] : get(reuse_ctag,ar.key,0)
-                            println("    w$wi key=$(ar.key) ei=$ei ctag=$c")
-                        end
-                    end
                 end
                 sh=add_surface_loop!(m,stags)
                 push!(shells,sh);push!(pshells,sh)

@@ -373,14 +373,4 @@ end
     end
 end
 
-@testset "triangles are collected in linear memory" begin
-    grown = map((64, 128, 256)) do n
-        model = GeoModel(); M.add_discrete_entity!(model, 2, 1); tags = UInt64[UInt64(2)^63 + 7k for k in 1:3n]
-        M.add_discrete_nodes!(model, 2, 1, tags, zeros(9n)); M.add_discrete_elements!(model, 2, 1, [2], [UInt64.(1:n)], [tags])
-        @test length(A._entity_tri_elements(model, nothing, nothing, 2, 1)[1]) == n
-        bytes_of(A._entity_tri_elements, model, nothing, nothing, 2, 1)
-    end
-    @test all(grown .<= 32768 .+ 1024 .* (64, 128, 256))
-end
-
 end

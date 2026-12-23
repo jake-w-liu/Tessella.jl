@@ -1144,26 +1144,7 @@ function _model_occ_trimmed_face_cdt(kernel,id,shape,rec)
             emit((lo[1]+Wu*(i+0.5)/nx,lo[2]+Wv*(j+0.5)/ny))
         end
     end
-    T=try
-        constrained_delaunay(xs,ys,segs)
-    catch err
-        if get(ENV,"TESS_CDT_DEBUG","")!=""
-            io=IOBuffer()
-            println(io,"trimmed face CDT failed: ",
-                    sprint(showerror,err))
-            println(io,"uperiod=$period vperiod=$vperiod")
-            println(io,"bbox u=[$(lo[1]),$(hi[1])] v=[$(lo[2]),$(hi[2])] " *
-                    "nv=$(length(xs)) nseg=$(length(segs))")
-            for (i,(a,b)) in enumerate(segs)
-                println(io,"seg$i ($a)->($b) " *
-                        "($(xs[a]),$(ys[a])) -> ($(xs[b]),$(ys[b]))")
-            end
-            path=joinpath(pwd(),"_tcdt_dump.txt")
-            open(io2->write(io2,take!(io)),path,"w")
-            println(stderr,"trimmed face CDT debug dump -> $path")
-        end
-        rethrow()
-    end
+    T=constrained_delaunay(xs,ys,segs)
     interior=classify_interior(T)
     return xs,ys,T,interior
 end

@@ -3629,8 +3629,9 @@ function _curve_edge_path(entries,edges,closed::Bool)
     for i in 2:n,j in before[i]
         count[j]>0 && count[j]+1>count[i] && ((count[i],from[i])=(count[j]+1,j))
     end
-    last=closed ? argmax(i->i>2 && linked(i,1) ? count[i] : 0,1:n) : n
-    count[last]>1 && (!closed || linked(last,1)) || return nothing
+    # one edge there and back is not a closed path
+    last=closed ? argmax(i->linked(i,1) ? count[i] : 0,1:n) : n
+    count[last]>(closed ? 2 : 1) || return nothing
     path=similar(entries,0)
     while last!=0;push!(path,entries[last]);last=from[last];end
     return reverse!(path)

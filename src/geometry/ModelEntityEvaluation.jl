@@ -553,9 +553,10 @@ end
 # The formula puts each corner of the generatrix loop where it is.
 function _ruled_exact_corners_match(m::GeoModel,spec,source::Int,slot::Int,
                                     gens::Vector{Int},caller::AbstractString)
-    corners=[m.points[signed>0 ? m.curves[signed][1] : m.curves[-signed][2]] for signed in gens]
-    tolerance=1e-9*maximum(q->maximum(abs,q),corners)
-    for (i,q) in enumerate(corners)
+    corner(signed)=m.points[signed>0 ? m.curves[signed][1] : m.curves[-signed][2]]
+    tolerance=1e-9*maximum(signed->maximum(abs,corner(signed)),gens)
+    for (i,signed) in enumerate(gens)
+        q=corner(signed)
         u,v=i==1 ? (0.0,0.0) : i==2 ? (1.0,0.0) : i==3 ? (1.0,1.0) : (0.0,1.0)
         p=_ruled_exact_extrusion_point(m,spec,source,slot,u,v,caller)
         max(abs(p[1]-q[1]),abs(p[2]-q[2]),abs(p[3]-q[3]))<=tolerance || return false

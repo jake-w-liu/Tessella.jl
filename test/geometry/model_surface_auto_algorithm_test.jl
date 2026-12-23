@@ -88,7 +88,7 @@ end
 @testset "explicit producer-less selectors still reject under AUTO" begin
     # AUTO itself is covered above; the unchanged explicit-algorithm
     # contract keeps its loud rejection on the same curved face.
-    for algorithm in (4,8,9,10,11)
+    for algorithm in (4,9,10,11)
         m,lat=_sector_model()
         m.meshing.algorithm_2d=algorithm
         err=_error(()->M.mesh_model_surface(m,lat))

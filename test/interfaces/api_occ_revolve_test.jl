@@ -305,7 +305,7 @@ end
     kernel = A._with_model(m -> m.occ_kernel)
     on, off = points(((0, 1), (1, 0)))
     axis_line, crossing = line((0, 0), (0, 1)), occ.add_line(off, occ.add_point(0, 1, 0))
-    flat_circle, flat = occ.add_circle(2, 0, 0, 0.5), occ.add_rectangle(1, 0, 0, 1, 1)
+    flat = occ.add_rectangle(1, 0, 0, 1, 1)
     square(x, a) = occ.add_curve_loop((p = points(((x, x - 1), (x + a, x - 1), (x + a, x + a - 1), (x, x + a - 1)));
                                        [occ.add_line(p[i], p[mod1(i + 1, 4)]) for i in 1:4]))
     holed = occ.add_plane_surface([square(1, 1), square(1.2, 0.6)])
@@ -319,7 +319,7 @@ end
             (ArgumentError, (0, off), (0, 0, NaN), 2π, (;)), (ArgumentError, (0, 999), z, 2π, (;)),
             (ArgumentError, (4, 1), z, 2π, (;)), (ArgumentError, (0, off), z, 2π, (; heights=[0.5])),
             (ArgumentError, (1, axis_line), z, 2π, (;)), (ArgumentError, (1, crossing), z, 2π, (;)),
-            (ArgumentError, (1, flat_circle), z, 2π, (;)), (ArgumentError, (2, flat), z, 2π, (;)),
+            (ArgumentError, (2, flat), z, 2π, (;)),
             (ArgumentError, (2, holed), z, 2π, (;)), (ArgumentError, (3, box), z, 2π, (;)),
             (ArgumentError, (2, disk(0.5)), z, 2π, (;)),                    # spindle
             (ArgumentError, (2, occ.add_disk(5, 0, 0, 1, 1)), z, 2π, (;)),

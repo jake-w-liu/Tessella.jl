@@ -2835,8 +2835,6 @@ function _occ_shared_rim_keys(specs,tol;cross::Bool=false)
         pm1=_brep_vertex_eval(a1.crv,(a1.vt0+a1.vt1)/2)
         pm2=_brep_vertex_eval(a2.crv,(a2.vt0+a2.vt1)/2)
         _b3dist(pm1,pm2)<1e-6*max(1.0,_b3norm(pm1)) || continue
-        get(ENV,"BREP_DEBUG_RIM","")=="1" &&
-            println("DBGRIM unite x=$x y=$y d=$d kx=$(a1.key) ky=$(a2.key) cx=$(get(counts,a1.key,0)) cy=$(get(counts,a2.key,0))")
         ra,pa=findr(x);rb,pb=findr(y)
         ra!=rb && (uf[ra]=rb;par[ra]=pa⊻pb⊻d)
     end

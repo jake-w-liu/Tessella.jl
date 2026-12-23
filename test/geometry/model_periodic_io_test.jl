@@ -220,16 +220,8 @@ end
          0.0 0.0 1.0 1.0 0.5;
          0.0 0.0 0.0 0.0 0.0];
         tris=Int32[1 2 3;2 3 4;5 5 5])
-    incompatibility=try
-        model_to_mixed(fresh_model,unsynchronized,1)
-        nothing
-    catch err
-        err
-    end
-    @test incompatibility isa ArgumentError
-    @test occursin(
-        "model_to_mixed: periodic Curve[2] mapping is incompatible",
-        sprint(showerror,incompatibility))
+    @test_throws "Curve[2] and Curve[4] node counts differ" model_to_mixed(
+        fresh_model,unsynchronized,1)
 
     unsnapped=deepcopy(fresh_mesh)
     slave=first(model_periodic_nodes(

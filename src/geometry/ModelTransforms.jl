@@ -1636,7 +1636,7 @@ function _duplicate_surface!(m::GeoModel, src::Int, caller, memo=nothing)
     occ=_occ_surface_entity(m,src)
     occ && memo!==nothing && haskey(memo[3],src) && return memo[3][src]
     t=_geo_newreg_alloc!(m,2,caller)
-    loops=Int[]
+    loops=Int[];copies=Dict{Int,Int}()
     gen_loops=occ ? nothing : _geo_surface_generatrices(m,src)
     for (i,l) in enumerate(m.surfaces[src])
         # OCC copies share each memoized edge and keep the orientation sign in
@@ -1652,6 +1652,9 @@ function _duplicate_surface!(m::GeoModel, src::Int, caller, memo=nothing)
              for c in m.loops[l]] :
             [_duplicate_curve!(m,abs(c),caller;reversed=c<0)
              for c in gen_loops[i]]
+        occ && for (c,copy) in zip(m.loops[l],curves)
+            copies[abs(c)]=abs(copy)
+        end
         lt=(i==1 && !haskey(m.loops,t)) ? t :
            ((isempty(m.loops) ? 0 : maximum(keys(m.loops)))+1)
         m.loops[lt]=occ ? curves :
@@ -1661,8 +1664,14 @@ function _duplicate_surface!(m::GeoModel, src::Int, caller, memo=nothing)
     end
     m.surfaces[t]=loops
     haskey(m.surface_types,src) && (m.surface_types[t]=m.surface_types[src])
-    haskey(m.surface_geometry,src) &&
-        (m.surface_geometry[t]=m.surface_geometry[src])
+    geometry=get(m.surface_geometry,src,nothing)
+    if geometry!==nothing
+        # the parameter curves are filed under the tags of the face's Curves
+        hasproperty(geometry,:pcurves) && (geometry=merge(geometry,
+            (pcurves=Dict{Int,NamedTuple}(get(copies,c,c)=>pc
+                for (c,pc) in geometry.pcurves),)))
+        m.surface_geometry[t]=geometry
+    end
     occ && memo!==nothing && (memo[3][src]=t)
     return t
 end

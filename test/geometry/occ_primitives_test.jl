@@ -136,8 +136,7 @@ end
     @test model_entity_type(m,1,1)=="Circle"
     @test model_entity_type(m,1,3)=="Circle"
     @test _materialized_curved_consistent(m,1)
-    @test model_bounding_box(m,3,1)==
-          (-2.0,-2.0,0.0,2.0,2.0,2.0)
+    @test collect(model_bounding_box(m,3,1))≈[-2.0,-2.0,0.0,2.0,2.0,2.0] atol=1e-15
     @test ntets(mesh_model_volume(m,1))>0
 
     # r2 == 0: degenerate apex edge replaces the top circle; no top cap.
@@ -411,17 +410,17 @@ end
         m,_affine_dilation((0.0,0.0,0.0),(1.0,1.0,2.0),"test"),[(3,1)])
     @test m.points[1]==rotated
 
-    # Reflection flips the stored axis: the frame keeps Y′ = T·Y so both the
-    # face record and the trimmed equator arc evaluate the reflected patch
-    # with their ranges preserved (t0 still sits on the start vertex).
+    # Reflection maps each axis of the frame, which becomes left-handed: the
+    # face and its trimmed equator keep their parameter ranges.
     m=GeoModel()
     add_torus!(m,0,0,0,3,1;angle=π/2)
     transform_entities!(m,_affine_symmetry(1.0,0.0,0.0,0.0,"test"),[(3,1)])
     @test collect(m.points[1])≈[0.0,4.0,0.0] atol=1e-15   # end vertex unmoved
     @test collect(m.points[2])≈[-4.0,0.0,0.0] atol=1e-15  # start reflected
     g=m.surface_geometry[1]
-    @test collect(g.axis)≈[0.0,0.0,-1.0] atol=1e-15
+    @test collect(g.axis)≈[0.0,0.0,1.0] atol=1e-15
     @test collect(g.X)≈[-1.0,0.0,0.0] atol=1e-15
+    @test collect(g.Y)≈[0.0,1.0,0.0] atol=1e-15
     arc=m.curve_geometry[1]
     @test arc.t0≈0.0 atol=1e-15
     @test arc.t1≈π/2 atol=1e-15

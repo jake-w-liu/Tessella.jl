@@ -36,7 +36,7 @@ const SOLIDS = (("overlap", :fuse, (UNIT, CORNER), 1, (;), [1], [[1], []], [1.87
     ("two pieces", :cut, (UNIT, SLAB), 1, (;), [1, 2], [[1, 2], []], [0.4, 0.4]),
     ("two pieces, one tag", :cut, (UNIT, SLAB), 1, (; tag=77), [77], [[77], []], [0.4]),   # the rest is dropped
     ("tag", :cut, (UNIT, CORNER), 1, (; tag=42), [42], [[42], []], [0.875]),
-    ("operands kept", :cut, (UNIT, CORNER), 1, (; removeObject=false, removeTool=false), [3], [[3], []], [1, 1, 0.875]),
+    ("operands kept", :cut, (UNIT, CORNER), 1, (; removeObject=false, removeTool=false), [3], [[3], [2]], [1, 1, 0.875]),
     ("tool inside", :cut, ((0, 0, 0, 2, 2, 2), (0.6, 0.6, 0.6, 0.8, 0.8, 0.8)), 1, (;), [1], [[1], []], [8 - 0.512]),
     ("tool on the overlap", :fragment, ((0.5, 0.5, 0.5, 0.5, 0.5, 0.5), UNIT, CORNER), 2, (;), [1, 2, 3], [[1], [2, 1], [1, 3]], [0.125, 0.875, 0.875]),
     # the second box uses edges of the first one, which run the other way

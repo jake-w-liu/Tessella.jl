@@ -2,7 +2,6 @@ module ModelBoxBoundaryExtensionChecks
 using Test, Tessella
 const M=Tessella.Model
 const N=Tessella.MeshTypes
-const F=Tessella.SizeField
 
 # A Box is filled from its six face meshes by Gmsh's Delaunay insertion, like
 # any explicit Volume. Until 0.1.3 it was filled by bisecting every edge
@@ -17,7 +16,6 @@ const F=Tessella.SizeField
         model.point_size[point]=.25
     end
     surface=M._model_explicit_volume_geometry(model,1,"boundary extension regression").surface
-    field=M._volume_boundary_size_field(model,1,surface,"boundary extension regression")
     mesh=mesh_model_volume(model,1)
     @test validate(mesh).ok
     volume=sum(N.tet_volume(N.node(mesh,cell[1]),N.node(mesh,cell[2]),
@@ -28,10 +26,7 @@ const F=Tessella.SizeField
     edges=Set(minmax(Int(cell[i]),Int(cell[j])) for cell in eachcol(mesh.tets)
               for i in 1:3 for j in i+1:4)
     ratios=map(collect(edges)) do (a,b)
-        p=N.node(mesh,a);q=N.node(mesh,b)
-        midpoint=ntuple(i->(p[i]+q[i])/2,3)
-        h=minimum(F.size_at(field,r...) for r in (p,midpoint,q))
-        return hypot((q[1]-p[1],q[2]-p[2],q[3]-p[3])...)/h
+        return hypot((N.node(mesh,a).-N.node(mesh,b))...)/.25
     end
     sort!(ratios)
     # The interior follows the size of the boundary: the typical edge is the
