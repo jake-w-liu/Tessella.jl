@@ -253,7 +253,7 @@ function _model_import_prepare_result(result,path,options,diagnostics;legacy=fal
     if result.transfinite_tri!==nothing
         options["Mesh.TransfiniteTri"]=Float64(result.transfinite_tri)
     end
-    model.meshing.transfinite_tri=Int(options["Mesh.TransfiniteTri"])
+    _set_model_options!(model,options)
     if extension==".geo"
         for (name,field) in (("Mesh.Algorithm",:algorithm_2d),("Mesh.Algorithm3D",:algorithm_3d),
                 ("Mesh.AlgorithmSwitchOnFailure",:algorithm_switch_on_failure),
@@ -274,10 +274,10 @@ function _model_import_prepare_result(result,path,options,diagnostics;legacy=fal
     end
     name=legacy ? MODEL_NAME[] : model.name
     slot=_new_slot(name);slot.file_name=String(path);slot.model=model;slot.mesh=mesh;slot.class=class
-    slot.node_tag_max=max(result.mesh_node_max,mesh===nothing ? UInt64(0) :
+    slot.node_tag_max=max(slot.node_tag_max,result.mesh_node_max,mesh===nothing ? UInt64(0) :
         class===nothing || class.public_tags===nothing ? UInt64(nnodes(mesh)) :
         maximum(class.public_tags.node_tags;init=UInt64(0)))
-    slot.element_tag_max=max(result.mesh_element_max,mesh===nothing ? UInt64(0) :
+    slot.element_tag_max=max(slot.element_tag_max,result.mesh_element_max,mesh===nothing ? UInt64(0) :
         class===nothing || class.public_tags===nothing ? UInt64(last(_mesh_element_offsets(mesh))) :
         maximum(class.public_tags.element_tags;init=UInt64(0)))
     if legacy
@@ -351,9 +351,9 @@ function _model_import_publish!(plan;legacy=false,preserve_namespace=legacy)
     else
         for field in fieldnames(_ModelSlot);setfield!(slot,field,getfield(plan.slot,field));end
     end
+    merge!(OPTIONS,plan.options)
     _slot_load_locked!(slot)
     NATIVE_LOOKUP_CATALOGUES[slot]=plan.lookup
-    merge!(OPTIONS,plan.options)
     NATIVE_CONTEXT_LC[]=plan.result.native_context_lc
     NATIVE_CONTEXT_FORCED_BBOX[]=plan.result.native_context_forced_bbox
     plan.geo_plan===nothing || _geo_import_publish_views!(plan.geo_plan)
@@ -429,19 +429,19 @@ function _model_import_msh2_partitions!(plan,parts)
     locator=LAST_MIXED_MESH_LOCATOR[]
     push!(MODEL_SLOTS,slot)
     try
-        _slot_load_locked!(slot)
-        NATIVE_LOOKUP_CATALOGUES[slot]=plan.lookup
         merge!(OPTIONS,plan.options)
         OPTIONS["Mesh.PartitionCreateTopology"]=1.0
+        _slot_load_locked!(slot)
+        NATIVE_LOOKUP_CATALOGUES[slot]=plan.lookup
         _partition(Int(maximum(assignment)),tags.element_tags,assignment)
         _slot_capture_locked!()
     finally
         delete!(NATIVE_LOOKUP_CATALOGUES,slot)
         pop!(MODEL_SLOTS)
+        merge!(OPTIONS,saved)
         _slot_load_locked!(previous)
         LAST_PARTITION_SPLIT[]=split
         LAST_MIXED_MESH_LOCATOR[]=locator
-        merge!(OPTIONS,saved)
     end
     return nothing
 end

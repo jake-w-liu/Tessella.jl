@@ -7967,12 +7967,14 @@ end
 # of the entities (`Mesh.SaveTopology`), `ungrouped` cells (`Mesh.SaveAll`) and
 # with `parts` one file `<name>_<part>.msh` for each part
 # (`Mesh.PartitionSplitMeshFiles`). The rows of kept views are not divided
-# among these files.
+# among these files. `first_tags` are the numbers of the first node and of the
+# first element where the file has new ones.
 function _write_mixed_msh(path::AbstractString,m::MixedMesh,group_lists;
                           version=4.1,binary=false,gmsh_compatible=true,
                           size_t_bytes=8,preserve_numbering=false,
                           parametric::Bool=false,topology::Bool=false,
-                          ungrouped::Bool=false,parts::Int=0,partitions=nothing)
+                          ungrouped::Bool=false,parts::Int=0,partitions=nothing,
+                          first_tags=(1,1))
     version isa Real || throw(ArgumentError(
         "write_mixed_msh: version must be real"))
     _elements_reject_bool(version,"write_mixed_msh: version")
@@ -8069,7 +8071,7 @@ function _write_mixed_msh(path::AbstractString,m::MixedMesh,group_lists;
     end
     v2=value==2.2 ? _mixed_v2_layout(m,preserve_numbering,group_lists;
         partitions=partitions===nothing ? _msh2_partitions(m) : partitions,
-        split=parts>0,ungrouped) : nothing
+        split=parts>0,ungrouped,first_tags) : nothing
     if parts>0
         value==2.2 && v2.partitions!==nothing || throw(ArgumentError(
             "write_mixed_msh: a split MSH 2.2 file needs a partitioned mesh"))
@@ -8518,10 +8520,11 @@ end
 # each cell (0 for a cell left out), `nodes` the nodes that are written, by
 # number, and `node_tags` the number of each node. `ungrouped` cells have one
 # record without a group (`Mesh.SaveAll`). The cells of a `split` mesh are in the
-# order of its parts, and the nodes keep their numbers in all files.
+# order of its parts, and the nodes keep their numbers in all files. Other
+# numbers start at `first_tags`, of nodes and of elements.
 function _mixed_v2_layout(m::MixedMesh,preserve_numbering::Bool,group_lists=nothing;
                           partitions=_msh2_partitions(m),split::Bool=false,
-                          ungrouped::Bool=false)
+                          ungrouped::Bool=false,first_tags=(1,1))
     _assert_mixed_structure(m,"write_mixed_msh")
     explicit=_v2_explicit_entities(m)
     lists=ungrouped ? nothing : _v2_groups(m,explicit,group_lists)
@@ -8549,6 +8552,14 @@ function _mixed_v2_layout(m::MixedMesh,preserve_numbering::Bool,group_lists=noth
         end
         split || _v2_assert_rows_written(m,write_tags)
     end
+    max(nel+first_tags[2],size(m.coords,2)+first_tags[1])<=Int64(typemax(Int32))+1 ||
+        throw(ArgumentError("write_mixed_msh: the numbers from $first_tags exceed the " *
+                            "32-bit tag range of MSH 2.2"))
+    if !kept_numbers && first_tags[2]>1
+        for tags in write_tags, j in eachindex(tags)
+            iszero(tags[j]) || (tags[j]+=Int32(first_tags[2]-1))
+        end
+    end
     elementary=partitions!==nothing ? partitions.elementary :
         explicit!==nothing ? explicit : _v2_legacy_entities(m)
     reversed=Dict{Int,Vector{Int}}()
@@ -8560,7 +8571,8 @@ function _mixed_v2_layout(m::MixedMesh,preserve_numbering::Bool,group_lists=noth
         end
     end
     nodes=axes(m.coords,2)
-    node_tags=(preserve_numbering || split) && m.entity_data!==nothing ? _v2_node_tags(m) : nodes
+    node_tags=(preserve_numbering || split) && m.entity_data!==nothing ? _v2_node_tags(m) :
+        nodes.+(first_tags[1]-1)
     issorted(node_tags) || (nodes=sortperm(node_tags))
     return (;nel,explicit,elementary,lists,partitions,order,write_tags,kept_numbers,nodes,node_tags,
             reversed,ungrouped)

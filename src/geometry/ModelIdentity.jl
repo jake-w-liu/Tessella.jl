@@ -664,6 +664,9 @@ function _model_identity_meshing(
     migrated.algorithm_switch_on_failure=attributes.algorithm_switch_on_failure
     migrated.refine_steps=attributes.refine_steps
     migrated.allow_swap_angle=attributes.allow_swap_angle
+    migrated.first_node_tag=attributes.first_node_tag
+    migrated.first_element_tag=attributes.first_element_tag
+    migrated.save_without_orphans=attributes.save_without_orphans
     migrated.check_surface_normal_validity=attributes.check_surface_normal_validity
     migrated.cross_field_closest_point=attributes.cross_field_closest_point
     migrated.algorithm_2d=attributes.algorithm_2d

@@ -435,7 +435,7 @@ function _model_export_file(filename,state::_ModelExportState,caller;
         # `Mesh.PreserveNumberingMsh2`, `Mesh.SaveParametric` and
         # `Mesh.SaveTopology` change MSH 2.2 files only: an MSH 4.1 file always
         # has the tags and the entities, and `target` the parameters it writes.
-        _write_model_msh(filename,target,_model_export_group_lists(model);
+        _write_model_msh(filename,target,model,_model_export_group_lists(model);
             version,binary,split=_model_export_flag(state,"Mesh.PartitionSplitMeshFiles"),
             labels=_model_export_labels(state,target),ungrouped=save_all,
             preserve_numbering=_model_export_flag(state,"Mesh.PreserveNumberingMsh2"),

@@ -338,9 +338,19 @@ const MODEL_SLOTS = _ModelSlot[]
 # `initialize`/`finalize` reset it with the rest of the session state.
 const SESSION_INPUT_ERRORS=Ref{Vector{String}}(String[])
 
+# The options that a model has with it, for work that does not see a session.
+function _set_model_options!(model,options=OPTIONS)
+    settings=model.meshing
+    settings.transfinite_tri=Int(options["Mesh.TransfiniteTri"])
+    settings.first_node_tag=Int(options["Mesh.FirstNodeTag"])
+    settings.first_element_tag=Int(options["Mesh.FirstElementTag"])
+    settings.save_without_orphans=!iszero(options["Mesh.SaveWithoutOrphans"])
+    return nothing
+end
+
 function _new_slot(name::AbstractString)
     model=GeoModel()
-    model.meshing.transfinite_tri=Int(OPTIONS["Mesh.TransfiniteTri"])
+    _set_model_options!(model)
     # The entities and the groups of a new model are numbered from these tags.
     first_entity=max(Int(OPTIONS["Geometry.FirstEntityTag"]),1)
     model.next_tag .= first_entity-1
@@ -352,7 +362,9 @@ function _new_slot(name::AbstractString)
                       nothing,nothing,Dict{UInt64,Int32}(),Dict{Int,Int32}(),
                       Dict{Int,Dict{UInt64,Int32}}(),nothing,nothing,
                       Tuple{Int,Int32}[],
-                      Dict{Int,_ApiField}(),0,0,Int[],UInt64(0),UInt64(0),false,false)
+                      Dict{Int,_ApiField}(),0,0,Int[],
+                      UInt64(model.meshing.first_node_tag-1),
+                      UInt64(model.meshing.first_element_tag-1),false,false)
 end
 
 function _current_slot_index_locked()
@@ -393,6 +405,7 @@ end
 
 function _slot_load_locked!(slot::_ModelSlot)
     CURRENT[]=slot.model
+    _set_model_options!(slot.model)
     MODEL_NAME[]=slot.name
     MODEL_FILE_NAME[]=slot.file_name
     LAST_MESH[]=slot.mesh
@@ -1065,6 +1078,23 @@ _get_adjacencies(dim,tag)=_with_model() do current
     model_adjacencies(current,dim,tag)
 end
 
+# The `entities` that belong to none of the highest dimension among them.
+# `boundary` gives the tags of the entities that bound one.
+function _orphan_entities(boundary,entities)
+    orphans=Set{Tuple{Int,Int32}}(entities)
+    highest=maximum(first,orphans;init=0)
+    queue=filter(key->key[1]==highest,collect(orphans))
+    while !isempty(queue)
+        key=pop!(queue)
+        key in orphans || continue
+        delete!(orphans,key)
+        for tag in boundary(key)
+            push!(queue,(key[1]-1,Int32(abs(tag))))
+        end
+    end
+    return orphans
+end
+
 # `isEntityOrphan` connectivity is the transitive downward boundary closure of
 # every entity at the model's highest dimension; embeddings do not connect.
 # Classified entities (including implicit primitive or Boolean subentities)
@@ -1104,27 +1134,11 @@ function _is_entity_orphan(dim,tag)
                haskey(class.boundaries,(dimension,Int32(entity))))
         known || throw(ArgumentError(
             "$caller: unknown $(_MESH_ENTITY_LABELS[dimension+1])[$entity]"))
-        highest=model_dimension(model)
-        connected=Set{Tuple{Int,Int32}}()
-        queue=Tuple{Int,Int32}[(highest,Int32(top)) for top in
-            keys(_mesh_entity_dictionary(model,highest))]
-        for (edim,etag) in keys(model.discrete)
-            edim==highest && push!(queue,(edim,Int32(etag)))
+        entities=Tuple{Int,Int32}[key for key in model_entities(model)]
+        class===nothing || append!(entities,keys(class.boundaries))
+        return (dimension,Int32(entity)) in _orphan_entities(entities) do key
+            _orphan_boundary_children(model,class,key)
         end
-        if class!==nothing
-            for key in keys(class.boundaries)
-                key[1]==highest && push!(queue,key)
-            end
-        end
-        while !isempty(queue)
-            key=popfirst!(queue)
-            key in connected && continue
-            push!(connected,key)
-            for child in _orphan_boundary_children(model,class,key)
-                push!(queue,(key[1]-1,child))
-            end
-        end
-        return !((dimension,Int32(entity)) in connected)
     end
 end
 

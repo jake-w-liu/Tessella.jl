@@ -17,33 +17,14 @@ function _tagged_renumber_lists(old_tags,new_tags,caller,kind)
     end
 end
 
-# GModel::renumberMeshElements numbers saved physical entities first only for
-# an empty mapping. Nonempty mappings are assigned in ordinary CAD order.
-# SaveWithoutOrphans has an independent native policy; this bounded route
-# preserves its existing behavior and covers the default zero setting.
-function _native_empty_element_physical_owners(model)
-    return _native_empty_element_physical_owners(model,!iszero(OPTIONS["Mesh.SaveAll"]))
-end
-
-function _native_empty_element_physical_owners(model,save_all::Bool)
-    physical=Set{Tuple{Int,Int32}}()
-    save_all && return physical
-    for (dim,group) in model_physical_groups(model)
-        for tag in model_entities_for_physical_group(model,dim,group)
-            push!(physical,(dim,Int32(tag)))
-        end
-    end
-    return physical
-end
-
-# The public tags of the nodes of the elements of entities in `physical`:
-# the cache's cells and the records' own cells.
-function _tagged_physical_node_support(model,cached,class,physical::Set{Tuple{Int,Int32}})
+# The public tags of the nodes of the elements of entities that `saved` holds
+# for: the cache's cells and the records' own cells.
+function _tagged_saved_node_support(model,cached,class,saved)
     public=class.public_tags
     supported=Set{UInt64}()
     for (_,dim,_,cells,owners) in _cache_catalog(cached,class)
         for (column,owner) in enumerate(owners)
-            (dim,Int32(owner)) in physical || continue
+            saved((dim,Int32(owner))) || continue
             for slot in axes(cells,1)
                 row=cells[slot,column]
                 0<row<=length(public.node_tags) && push!(supported,public.node_tags[row])
@@ -51,7 +32,7 @@ function _tagged_physical_node_support(model,cached,class,physical::Set{Tuple{In
         end
     end
     for ((dim,tag),record) in Model._discrete_mesh_records_model(model)
-        (dim,Int32(tag)) in physical || continue
+        saved((dim,Int32(tag))) || continue
         for nodes in record.element_nodes,node in nodes
             push!(supported,UInt64(node))
         end
@@ -121,33 +102,35 @@ function _tagged_renumber_order(model,cached,class,node::Bool,caller;
             push!(entries,((dim,Int32(tag)),msh,position,external))
         end
     end
-    physical=empty_element_mapping ?
-        (save_all===nothing ? _native_empty_element_physical_owners(model) :
-         _native_empty_element_physical_owners(model,save_all)) : Set{Tuple{Int,Int32}}()
-    if node && !isempty(physical)
+    # GModel::renumberMeshElements numbers saved entities first only for an
+    # empty mapping. Nonempty mappings are assigned in ordinary CAD order.
+    saved=empty_element_mapping ? _saved_first(model,something(save_all,
+        !iszero(OPTIONS["Mesh.SaveAll"]))) : nothing
+    if node && saved!==nothing
         # GModel::renumberMeshVertices for a potentially partial save: the
-        # nodes of the elements of entities in physical groups first, each
-        # group in entity order, then the others.
-        supported=_tagged_physical_node_support(model,cached,class,physical)
+        # nodes of the elements of saved entities first, each group in entity
+        # order, then the others.
+        supported=_tagged_saved_node_support(model,cached,class,saved)
         sort!(entries;by=entry->(!(entry[4] in supported),entry[1],entry[2],entry[3]),
             alg=Base.Sort.MergeSort)
-    elseif isempty(physical)
+    elseif saved===nothing
         sort!(entries;by=entry->(entry[1],entry[2],entry[3]),alg=Base.Sort.MergeSort)
     else
-        sort!(entries;by=entry->(!(entry[1] in physical),entry[1],entry[2],entry[3]),
+        sort!(entries;by=entry->(!saved(entry[1]),entry[1],entry[2],entry[3]),
             alg=Base.Sort.MergeSort)
     end
     return UInt64[last(entry) for entry in entries]
 end
 
-function _tagged_renumber_mapping(order,old_tags,new_tags,caller,kind)
+# The new tags start at `first_tag`, or after the last one that is given.
+function _tagged_renumber_mapping(order,old_tags,new_tags,caller,kind,first_tag)
     requested=Dict{UInt64,UInt64}()
     for (old,new) in zip(old_tags,new_tags)
         requested[old]=new # Gmsh uses the last pair when an old tag is repeated.
     end
     # Unmatched live tags are allocated after every requested new label,
     # including a label paired with an unknown old tag.
-    next=maximum(values(requested);init=UInt64(0))
+    next=maximum(values(requested);init=UInt64(first_tag-1))
     mapping=Dict{UInt64,UInt64}()
     used=Set{UInt64}()
     sizehint!(mapping,length(order));sizehint!(used,length(order))
@@ -189,13 +172,13 @@ function _tagged_record_renumber!(model,mapping,node::Bool)
     return nothing
 end
 
-function _tagged_renumber_mapping_events(order,old_tags,new_tags,kind)
+function _tagged_renumber_mapping_events(order,old_tags,new_tags,kind,first_tag)
     events=Tuple{Symbol,String}[]
     isempty(old_tags) && return events
     requested=Dict{UInt64,UInt64}(old=>new for (old,new) in zip(old_tags,new_tags))
     missing=findfirst(old->!haskey(requested,old),order)
     if missing!==nothing
-        first=order[missing];last=maximum(values(requested);init=UInt64(0))
+        first=order[missing];last=maximum(values(requested);init=UInt64(first_tag-1))
         article=kind=="node" ? "a" : "an"
         push!(events,(:info,"Mapping does not contain $article $kind tag ($first) - incrementing after last provided tag ($last)"))
     end
@@ -220,13 +203,12 @@ struct _TaggedRenumberIdentity
     max_element_tag::UInt64
 end
 
-# `GModel::renumberMeshVertices` first parks every node on tag count+1 when
-# the mesh may be saved partially — physical groups without Mesh.SaveAll —
-# and the node counter that `getMaxNodeTag` reports keeps that value.
+# `GModel::renumberMeshVertices` first parks every node on the tag after the
+# last when the mesh may be saved partially (`_saved_first`), and the node
+# counter that `getMaxNodeTag` reports keeps that value.
 function _tagged_renumber_parked_max(model,max_node_tag,count,save_all)
-    whole=save_all===nothing ? !iszero(OPTIONS["Mesh.SaveAll"]) : save_all
-    whole || isempty(model_physical_groups(model)) ||
-        (max_node_tag=max(max_node_tag,UInt64(count+1)))
+    _saved_first(model,something(save_all,!iszero(OPTIONS["Mesh.SaveAll"])))===nothing ||
+        (max_node_tag=max(max_node_tag,UInt64(model.meshing.first_node_tag+count)))
     return max_node_tag
 end
 
@@ -250,8 +232,9 @@ function _tagged_renumber_plan(model,cached,class,old_list,new_list,kind,caller;
     old_tags,new_tags=_tagged_renumber_lists(old_list,new_list,caller,label)
     order=_tagged_renumber_order(model,cached,class,node,caller;overlay,mid_owners,
         empty_element_mapping=isempty(old_tags),save_all)
-    mapping=_tagged_renumber_mapping(order,old_tags,new_tags,caller,label)
-    mapping_events=_tagged_renumber_mapping_events(order,old_tags,new_tags,label)
+    first_tag=node ? model.meshing.first_node_tag : model.meshing.first_element_tag
+    mapping=_tagged_renumber_mapping(order,old_tags,new_tags,caller,label,first_tag)
+    mapping_events=_tagged_renumber_mapping_events(order,old_tags,new_tags,label,first_tag)
     if !node && isempty(old_tags) && _native_has_ghost_entities(model)
         # Objects outside every native entity bulk collection keep their tag.
         for uid in public.element_tags

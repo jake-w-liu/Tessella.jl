@@ -650,6 +650,20 @@ function _dim01_physical!(memo::_Dim01PhysicalMemo,m,owner::Tuple{Int,Int32})
     return value
 end
 
+# Gmsh numbers first what a file with a part of the mesh has: the elements of
+# entities in groups (all without `Mesh.SaveAll`) and, with
+# `Mesh.SaveWithoutOrphans`, of entities that belong to the highest dimension.
+# The test for an entity, or `nothing` if a file has all elements.
+function _saved_first(m,save_all::Bool)
+    grouped=!save_all && any(!isempty,values(m.physical))
+    orphans=m.meshing.save_without_orphans ? _orphan_entities(
+        key->_orphan_boundary_children(m,nothing,key),model_entities(m)) : nothing
+    grouped || orphans!==nothing || return nothing
+    memo=_dim01_physical_memo()
+    return owner->(!grouped || _dim01_physical!(memo,m,owner)!=0) &&
+        (orphans===nothing || !(owner in orphans))
+end
+
 # Where an ingest puts its cells: the assembly's cell objects (`nothing`), or
 # columns (`_Dim01CellColumns`), which hold no object and no vector per cell.
 # The cells are the same, in the same order, with the same checks.
@@ -2145,17 +2159,17 @@ function _dim01_finish!(assembly,m,entities,discarded,high_order,renumber,p2_pas
     end
     mapping=zeros(Int32,length(assembly.nodes))
     mapping[kept]=Int32.(1:length(kept))
-    save_physical=!save_all && any(!isempty,values(m.physical))
-    if renumber && save_physical && !isempty(kept)
+    saved_first=_saved_first(m,save_all);partial=saved_first!==nothing
+    first_node=UInt64(m.meshing.first_node_tag);first_cell=UInt64(m.meshing.first_element_tag)
+    if renumber && !isempty(kept)
         # The partial-save renumber pass first forceNums every vertex to the
-        # sentinel nv+1. forceNum advances Gmsh's allocation high-water mark.
-        assembly.node_max=max(assembly.node_max,UInt64(length(kept))+UInt64(1))
+        # tag after the last. forceNum advances Gmsh's allocation high-water mark.
+        assembly.node_max=max(assembly.node_max,first_node+UInt64(length(kept))-UInt64(!partial))
     end
     physical_support=falses(length(assembly.nodes))
-    physical_memo=_dim01_physical_memo()
-    if save_physical
+    if partial
         for cell in 1:cell_count
-            _dim01_physical!(physical_memo,m,columns.owner[cell])!=0 || continue
+            saved_first(columns.owner[cell]) || continue
             for slot in columns.first[cell]:columns.first[cell+1]-1
                 physical_support[columns.nodes[slot]]=true
             end
@@ -2163,10 +2177,10 @@ function _dim01_finish!(assembly,m,entities,discarded,high_order,renumber,p2_pas
     end
     node_tags=UInt64[assembly.nodes[i].tag for i in kept]
     if renumber
-        next=UInt64(0)
+        next=first_node-UInt64(1)
         for selected in (true,false), (slot,position) in enumerate(kept)
-            save_physical && physical_support[position]!=selected && continue
-            !save_physical && !selected && continue
+            partial && physical_support[position]!=selected && continue
+            !partial && !selected && continue
             next+=UInt64(1)
             node_tags[slot]=next
         end
@@ -2179,7 +2193,7 @@ function _dim01_finish!(assembly,m,entities,discarded,high_order,renumber,p2_pas
     # tag. Factory order conversions and remeshing allocate a new identity.
     visibility_tag_map=Dict{UInt64,UInt64}()
     if renumber
-        next=UInt64(0)
+        next=first_cell-UInt64(1)
         if _native_has_ghost_entities(m)
             ghost_owners=_imported_ghost_uid_owners(m)
             ghost_ranks=_imported_ghost_uid_ranks(m)
@@ -2200,8 +2214,8 @@ function _dim01_finish!(assembly,m,entities,discarded,high_order,renumber,p2_pas
             end
             sort!(occurrences;alg=Base.Sort.MergeSort)
             for selected in (true,false),(owner,_,_,position) in occurrences
-                !save_physical && !selected && continue
-                save_physical && (_dim01_physical!(physical_memo,m,owner)!=0)!=selected && continue
+                !partial && !selected && continue
+                partial && saved_first(owner)!=selected && continue
                 next+=UInt64(1)
                 cell=published[position]
                 unchanged[position] && (visibility_tag_map[columns.source[cell]]=next)
@@ -2209,14 +2223,15 @@ function _dim01_finish!(assembly,m,entities,discarded,high_order,renumber,p2_pas
             end
         else
             for selected in (true,false),cell in published
-                !save_physical && !selected && continue
-                save_physical && (_dim01_physical!(physical_memo,m,columns.owner[cell])!=0)!=selected && continue
+                !partial && !selected && continue
+                partial && saved_first(columns.owner[cell])!=selected && continue
                 next+=UInt64(1)
                 columns.sourced[cell] && columns.tag[cell]==columns.source[cell] &&
                     (visibility_tag_map[columns.source[cell]]=next)
                 columns.tag[cell]=next
             end
         end
+        assembly.cell_max=max(assembly.cell_max,next)
     end
     order=Int[];groups=Dict{Int,Vector{Int}}()
     element_tag_map=Dict{UInt64,UInt64}()

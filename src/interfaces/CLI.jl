@@ -1738,7 +1738,7 @@ function _cli_write_generated(path,mesh::MixedMesh,model;version,binary,save_all
     lists=mesh.entity_data!==nothing && API._model_has_reversed_member(model) ?
         API._model_export_group_lists(model) : nothing
     API._write_model_msh(path,version==4.1 && !parametric ? IO._msh_strip_parametric(mesh) : mesh,
-        lists;version,binary,split,ungrouped=save_all,preserve_numbering,parametric,topology)
+        model,lists;version,binary,split,ungrouped=save_all,preserve_numbering,parametric,topology)
     return path
 end
 

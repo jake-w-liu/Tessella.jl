@@ -6023,7 +6023,7 @@ function _higher_geo_renumber_plan(m,mesh,class,operation,caller;
         UInt64(initial_max_node_tag),UInt64(initial_max_element_tag),
         Int(typemax(Int32)),Int(typemax(Int32)),String(caller))
     _,columns=_dim01_ingest_columns!(assembly,m,mesh,class;preserve_source_order=true)
-    physical=!save_all && any(!isempty,values(m.physical))
+    saved_first=_saved_first(m,save_all);partial=saved_first!==nothing
     positions=if node
         sortperm(assembly.nodes;by=value->value.owner,alg=Base.Sort.MergeSort)
     else
@@ -6031,10 +6031,9 @@ function _higher_geo_renumber_plan(m,mesh,class,operation,caller;
         permutation===nothing ? collect(1:length(columns)) : permutation
     end
     selected=falses(node ? length(assembly.nodes) : length(columns))
-    if physical
-        physical_memo=_dim01_physical_memo()
+    if partial
         for position in 1:length(columns)
-            _dim01_physical!(physical_memo,m,columns.owner[position])!=0 || continue
+            saved_first(columns.owner[position]) || continue
             if node
                 for slot in columns.first[position]:columns.first[position+1]-1
                     selected[columns.nodes[slot]]=true
@@ -6046,16 +6045,17 @@ function _higher_geo_renumber_plan(m,mesh,class,operation,caller;
     end
     order=UInt64[];sizehint!(order,length(positions))
     for saved in (true,false),position in positions
-        physical && selected[position]!=saved && continue
-        !physical && !saved && continue
+        partial && selected[position]!=saved && continue
+        !partial && !saved && continue
         push!(order,node ? assembly.nodes[position].tag : columns.tag[position])
     end
     kind=node ? :node : :element
-    plan=_tagged_renumber_plan(m,mesh,class,order,collect(UInt64,1:length(order)),
+    first_tag=UInt64(node ? m.meshing.first_node_tag : m.meshing.first_element_tag)
+    plan=_tagged_renumber_plan(m,mesh,class,order,collect(range(first_tag;length=length(order))),
         kind,caller;overlay=nothing,mid_owners=nothing,
         node_max=initial_max_node_tag,element_max=initial_max_element_tag)
-    maximum_node=node && physical && !isempty(order) ?
-        max(plan.max_node_tag,UInt64(length(order))+UInt64(1)) : plan.max_node_tag
+    maximum_node=node && partial && !isempty(order) ?
+        max(plan.max_node_tag,first_tag+UInt64(length(order))) : plan.max_node_tag
     plan=merge(plan,(max_node_tag=maximum_node,))
     previous=m.meshing.mesh_authority
     carrier,rows=Model._model_mesh_rebound_carrier(previous,plan.mesh;
@@ -6336,7 +6336,8 @@ const _HIGHER_NOOP_SHORTCUT=Ref(true)
 
 function _higher_noop_generate_locked!(m,previous,order::Int)
     _HIGHER_NOOP_SHORTCUT[] || return nothing
-    isempty(m.meshing.reverse) && isempty(m.meshing.applied_surface_reverse) || return nothing
+    isempty(m.meshing.reverse) && isempty(m.meshing.applied_surface_reverse) &&
+        !m.meshing.save_without_orphans || return nothing
     order==1 && !iszero(OPTIONS["Mesh.Renumber"]) &&
         iszero(OPTIONS["Mesh.SubdivisionAlgorithm"]) &&
         !(Int(OPTIONS["Mesh.Algorithm"]) in (9,11)) &&

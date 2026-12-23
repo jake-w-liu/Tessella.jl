@@ -190,7 +190,7 @@ function option(name::AbstractString, value::Real)
         _check_option_value_locked(key,v,name)
         v=IO._geo_option_store_value(family,member,v,caller)
         OPTIONS[key]=v
-        key=="Mesh.TransfiniteTri" && (CURRENT[].meshing.transfinite_tri=Int(v))
+        _set_model_options!(CURRENT[])
         _warn_option_locked(family,member,v)
         return v
     end
@@ -278,7 +278,7 @@ function restore_default_options()
         for tag in SESSION_VIEWS.order
             _view_reset_options!(SESSION_VIEWS[tag])
         end
-        model.meshing.transfinite_tri=Int(OPTIONS["Mesh.TransfiniteTri"])
+        _set_model_options!(model)
         return nothing
     end
 end

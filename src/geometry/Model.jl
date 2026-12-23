@@ -544,6 +544,11 @@ mutable struct ModelMeshingAttributes
     discrete_curvatures::Dict{NTuple{3,Float64},NTuple{2,NTuple{3,Float64}}}
     # `Geometry.CopyMeshingMethod`, set where built-in entities are copied.
     copy_method::Bool
+    # `Mesh.FirstNodeTag`, `Mesh.FirstElementTag` and `Mesh.SaveWithoutOrphans`:
+    # how nodes and elements are numbered and what an MSH 4.1 file leaves out.
+    first_node_tag::Int
+    first_element_tag::Int
+    save_without_orphans::Bool
 end
 
 ModelMeshingAttributes() = ModelMeshingAttributes(
@@ -605,7 +610,10 @@ ModelMeshingAttributes() = ModelMeshingAttributes(
     Any[],
     Dict{Int,_ModelBoundaryLayerField}(),
     Dict{Int,Set{NTuple{3,Float64}}}(),
-    Dict{NTuple{3,Float64},NTuple{2,NTuple{3,Float64}}}(),false)
+    Dict{NTuple{3,Float64},NTuple{2,NTuple{3,Float64}}}(),false,
+    1,
+    1,
+    false)
 
 Base.:(==)(a::ModelMeshingAttributes,b::ModelMeshingAttributes)=
     all(n->getfield(a,n)==getfield(b,n),fieldnames(ModelMeshingAttributes))

@@ -1083,12 +1083,16 @@ end
         _API.mesh.generate(2)
         un_nodes,_=_API.mesh.get_nodes()
         @test length(un_nodes)==25
-        # (5,7,6) has no valid collapsed corner and still fails explicitly.
+        # (5,7,6) has no valid collapsed corner: Gmsh 4.15.2 warns and meshes
+        # the Surface freely.
         _API.mesh.set_transfinite_curve(eb,7)
         _API.mesh.clear()
-        @test_throws ArgumentError _API.mesh.generate(2)
+        _API.mesh.generate(2)
+        @test length(_API.mesh.get_nodes()[1])==23
+        @test length(_API.mesh.get_elements(2)[2][1])==29
         _API.mesh.set_transfinite_curve(eb,5)
         _API.mesh.set_transfinite_curve(ec,5)
+        _API.mesh.clear()
         # Mesh.TransfiniteTri=1 selects the compact triangular-lattice
         # algorithm: n=4 divisions give (n+1)(n+2)/2 nodes and n^2 triangles.
         @test _API.option("Mesh.TransfiniteTri")==0.0
@@ -1107,11 +1111,12 @@ end
         _,_,tri_blocks=_API.mesh.get_elements(2,tri_face)
         @test div(length(tri_blocks[1]),3)==16
         @test validate(_API.mesh.get()).ok
-        # Mismatched transfinite curve counts fail explicitly under Tri=1;
+        # Unequal counts take the collapsed algorithm under Tri=1 as well;
         # clear() forces the boundary re-mesh so the new count is real.
         _API.mesh.set_transfinite_curve(ec,6)
         _API.mesh.clear()
-        @test_throws ArgumentError _API.mesh.generate(2)
+        _API.mesh.generate(2)
+        @test length(_API.mesh.get_nodes()[1])==25
         _API.mesh.set_transfinite_curve(ec,5)
         # A loop built from reversed curve signs still meshes.
         _API.mesh.clear()

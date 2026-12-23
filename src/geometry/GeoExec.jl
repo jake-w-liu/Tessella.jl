@@ -10873,7 +10873,20 @@ function _geo_sync_copy_method!(m::GeoModel,context::_GeoNumericContext)
     return nothing
 end
 
+# The number of the first node (`FirstNodeTag`) or element (`FirstElementTag`).
+_geo_first_mesh_tag(context,member)=
+    Int(something(_geo_option_number(context,"Mesh",0,member),1.0))
+
+function _geo_sync_numbering!(m::GeoModel,context::_GeoNumericContext)
+    m.meshing.first_node_tag=_geo_first_mesh_tag(context,"FirstNodeTag")
+    m.meshing.first_element_tag=_geo_first_mesh_tag(context,"FirstElementTag")
+    m.meshing.save_without_orphans=!iszero(something(
+        _geo_option_number(context,"Mesh",0,"SaveWithoutOrphans"),0.0))
+    return nothing
+end
+
 function _geo_sync_mesh_algorithms!(m::GeoModel,context::_GeoNumericContext)
+    _geo_sync_numbering!(m,context)
     m.meshing.algorithm_2d=_geo_signed_gmsh_int_value(something(
         _geo_option_number(context,"Mesh",0,"Algorithm"),6.0),
         "execute_geo: Mesh.Algorithm")
@@ -11986,7 +11999,8 @@ function _geo_forget_mesh_products!(m,context;reset_tags=false)
     empty!(context.mesh_node_parametric)
     m.meshing.mesh_authority=nothing
     if reset_tags
-        context.mesh_node_max=UInt64(0);context.mesh_element_max=UInt64(0)
+        context.mesh_node_max=_geo_first_mesh_tag(context,"FirstNodeTag")-1
+        context.mesh_element_max=_geo_first_mesh_tag(context,"FirstElementTag")-1
     end
     return nothing
 end
@@ -13207,6 +13221,7 @@ end
 function _geo_optimize_regions!(m,context,method,caller)
     api=getfield(parentmodule(@__MODULE__),:API)
     _geo_sync_physical_view_if_changed!(m,context)
+    _geo_sync_numbering!(m,context)
     source,actual,class=api._higher_frontend_input(m,context.mesh,context.mesh_parts,
         context.mesh_part_rows,context.mesh_node_owner,caller;
         initial_max_node_tag=context.mesh_node_max,

@@ -53,11 +53,14 @@ function _partition_file_cells(mesh::MixedMesh,part::Int,starts)
     return selected,copies
 end
 
-# The mesh of the MSH 4.1 file of a part: the `selected` cells and the `copies`
-# of ghost cells. The rows of kept views are not divided among the files.
-function _partition_file_mesh(mesh::MixedMesh,part::Int,starts,selected,copies)
+# The mesh of the MSH 4.1 file of a part (`nothing`: of all parts): the
+# `selected` cells and the `copies` of ghost cells, their nodes and the ones
+# that are `used` besides, and the entities. The rows of kept views are not
+# divided among the files.
+function _partition_file_mesh(mesh::MixedMesh,part,starts,selected,copies;
+        used=falses(nnodes(mesh)),entities=mesh.entity_data.entities,
+        parted=mesh.partition_data===nothing ? nothing : mesh.partition_data.entities)
     data=mesh.entity_data;partition=mesh.partition_data
-    used=falses(nnodes(mesh))
     for (block,columns) in zip(mesh.blocks,selected),column in findall(columns)
         used[_partition_nodes(block,column)].=true
     end
@@ -93,7 +96,6 @@ function _partition_file_mesh(mesh::MixedMesh,part::Int,starts,selected,copies)
                 parent_refs=linked.(block.parent_refs[columns]),
                 domain_refs=linked.(block.domain_refs[:,columns])))
     end
-    entities=data.entities
     if !isempty(copies)
         entry=findfirst(entry->entry[2]==part,partition.ghost_entities)
         entry===nothing && throw(ArgumentError(
@@ -124,10 +126,12 @@ function _partition_file_mesh(mesh::MixedMesh,part::Int,starts,selected,copies)
         external_element_tags=tags,_native_mesh_tags=data.native_mesh_tags)
     # The file has a record for each of its copies, with this part as receiver.
     parts=partition===nothing ? nothing : Elements.MixedPartitionData(partition.num_partitions;
-        entities=partition.entities,ghost_entities=partition.ghost_entities,
+        entities=parted,ghost_entities=partition.ghost_entities,
         ghost_elements=Elements.MixedGhostElement[Elements.MixedGhostElement(
-            number[Int(record.element)],record.partition,Int32[part])
-            for record in partition.ghost_elements if Int32(part) in record.ghost_partitions])
+            number[Int(record.element)],record.partition,
+            part===nothing ? record.ghost_partitions : Int32[part])
+            for record in partition.ghost_elements if part===nothing ?
+                haskey(number,Int(record.element)) : Int32(part) in record.ghost_partitions])
     links=Elements.MixedPeriodicLink[Elements.MixedPeriodicLink(link.dim,link.slave_entity,
             link.master_entity,inverse[link.slave_nodes],inverse[link.master_nodes];affine=link.affine)
         for link in mesh.periodic_links
@@ -137,11 +141,37 @@ function _partition_file_mesh(mesh::MixedMesh,part::Int,starts,selected,copies)
         ancillary_sections=mesh.ancillary_sections,partition_data=parts)
 end
 
+# The mesh of an MSH 4.1 file without the entities that belong to none of the
+# highest dimension (`Mesh.SaveWithoutOrphans`). It has the nodes on the other
+# entities and all nodes of their cells. Surfaces do not name embedded Curves
+# that are left out: Gmsh does, and warns when it reads its file.
+function _without_orphans(mesh::MixedMesh,ungrouped::Bool)
+    data=mesh.entity_data;partition=mesh.partition_data
+    declared=partition===nothing ? data.entities : merge(data.entities,partition.entities)
+    orphans=_orphan_entities(key->declared[key].boundaries,keys(declared))
+    isempty(orphans) && return mesh
+    grouped=!ungrouped && any(entity->!isempty(entity.physical_tags),values(declared))
+    saved(key)=!(key in orphans) && (!grouped || !isempty(declared[key].physical_tags))
+    kept(table)=typeof(table)(key=>Elements.MixedEntity(Elements._TRUSTED_MIXED_STORAGE,
+            entity.dim,entity.tag,entity.bbox,entity.signed_physical_tags,entity.boundaries,
+            filter(curve->!((1,curve) in orphans),entity.embedded_curves),
+            entity.partitions,entity.parent)
+        for (key,entity) in table if !(key in orphans))
+    selected=[BitVector(!((Elements._block_dim(block),tag) in orphans) for tag in owners)
+              for (block,owners) in zip(mesh.blocks,data.block_entities)]
+    return _partition_file_mesh(mesh,nothing,Elements._block_cell_starts(mesh),selected,
+        Tuple{Int,Int}[];used=BitVector(saved(owner) for owner in data.node_entities),
+        entities=kept(data.entities),
+        parted=partition===nothing ? nothing : kept(partition.entities))
+end
+
 # Writes a mesh as one MSH file or, with `split`, as one file for each part.
-# `labels` has the parts of a mesh without partition entities. The other
-# arguments are those of `Elements._write_mixed_msh`.
-function _write_model_msh(path,mesh::MixedMesh,group_lists;version,split::Bool=false,
-                          labels=nothing,options...)
+# `model` has the options that number the file and leave out entities, `labels`
+# the parts of a mesh without partition entities. The other arguments are
+# those of `Elements._write_mixed_msh`.
+function _write_model_msh(path,mesh::MixedMesh,model,group_lists;version,split::Bool=false,
+                          labels=nothing,ungrouped::Bool=false,options...)
+    settings=model.meshing
     count=labels!==nothing ? labels.count :
         mesh.partition_data===nothing ? 0 : Int(mesh.partition_data.num_partitions)
     if version==2.2
@@ -149,16 +179,19 @@ function _write_model_msh(path,mesh::MixedMesh,group_lists;version,split::Bool=f
             "the partitions of each element and leaves out the elements between partitions"
         partitions=labels===nothing ? nothing : Elements._Msh2Partitions(
             mesh.entity_data.block_entities,labels.owners,Dict{UInt64,Vector{Int32}}())
-        return Elements._write_mixed_msh(path,mesh,group_lists;version,partitions,
-            parts=split ? count : 0,options...)
+        return Elements._write_mixed_msh(path,mesh,group_lists;version,partitions,ungrouped,
+            parts=split ? count : 0,
+            first_tags=(settings.first_node_tag,settings.first_element_tag),options...)
     end
-    split && count>0 || return Elements._write_mixed_msh(path,mesh,group_lists;version,options...)
+    publish(path,mesh)=Elements._write_mixed_msh(path,settings.save_without_orphans ?
+        _without_orphans(mesh,ungrouped) : mesh,group_lists;version,options...)
+    split && count>0 || return publish(path,mesh)
     starts=Elements._block_cell_starts(mesh)
     for part in 1:count
         selected,copies=labels===nothing ? _partition_file_cells(mesh,part,starts) :
             ([owners.==part for owners in labels.owners],Tuple{Int,Int}[])
-        Elements._write_mixed_msh(splitext(path)[1]*"_$part.msh",
-            _partition_file_mesh(mesh,part,starts,selected,copies),group_lists;version,options...)
+        publish(splitext(path)[1]*"_$part.msh",
+            _partition_file_mesh(mesh,part,starts,selected,copies))
     end
     return path
 end
