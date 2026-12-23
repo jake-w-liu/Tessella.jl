@@ -3671,9 +3671,9 @@ end
     @test occursin("100 0.10000000000000001\n200 0.20000000000000001\n"*
         "\$EndElementData",v4_dense_text)
 
-    # An MSH2 export with explicit owners can copy each cell for both
-    # physical groups. Each source row follows its cell's first record, and
-    # reading the export merges the copies back into that record.
+    # An MSH2 export has one record of each cell for each of its two physical
+    # groups, also where they keep the cell's number. Each source row follows
+    # its cell's first record, and reading the export merges the records.
     grouped_in=joinpath(directory,"grouped-v4.msh")
     write(grouped_in,replace(v4_source,"9 0 0 0 1 1 0 0 0"=>
                                          "9 0 0 0 1 1 0 2 5 7 0"))
@@ -3686,9 +3686,7 @@ end
         records=Int32[1,2]
         @test only(back.blocks).tags==Int32[5,5]
         @test only(back.blocks).nodes==only(grouped.blocks).nodes
-        @test (back.entity_data===nothing ? Int32[5] :
-               back.entity_data.entities[(1,9)].physical_tags)==
-              (preserve_numbering ? Int32[5] : Int32[5,7])
+        @test back.entity_data.entities[(1,9)].physical_tags==Int32[5,7]
         @test ElementsUnderTest.validate(back).ok
         @test [(s.name,s.nodes,s.elements,s.row_nodes,s.implicit_nodes,s.values)
                for s in back.data_sections]==
@@ -3697,7 +3695,8 @@ end
         if preserve_numbering && !binary
             # Like Gmsh 4.15.2, the file keeps the numbers of the nodes too.
             @test occursin("\$Nodes\n3\n10 0 0 0\n20 1 0 0\n30 0 1 0\n",read(out,String))
-            @test occursin("100 1 2 5 9 10 20\n200 1 2 5 9 20 30\n",read(out,String))
+            @test occursin("100 1 2 5 9 10 20\n100 1 2 7 9 10 20\n"*
+                "200 1 2 5 9 20 30\n200 1 2 7 9 20 30\n",read(out,String))
         end
     end
 

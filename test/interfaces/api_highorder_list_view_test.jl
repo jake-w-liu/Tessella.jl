@@ -200,7 +200,7 @@ function exercise(directory)
             A.view.set_interpolation_matrices(tag,"Line",0,Float64[],Float64[])
             A.view.write(tag,refused)
             @test isfile(refused)
-            # An alias exports the owner's data under its own name.
+            # An alias exports the data that it shares.
             alias=A.view.add_alias(tag)
             out=joinpath(directory,"alias.msh")
             A.view.write(alias,out)

@@ -244,8 +244,8 @@ The model keeps its associated filename and existing view bindings.
   mesh and fields. POS adds list views only.
 
 Failed preparation leaves the current model, options and views unchanged.
-GEO stops at the first error for which `General.AbortOnError` is at least 2
-(the default). Earlier actions such as `Save` or `System` cannot be rolled back.
+GEO and POS stop at the first error for which `General.AbortOnError` is at least
+2 (the default). Earlier actions such as `Save` or `System` cannot be rolled back.
 """
 function merge(filename::AbstractString)
     _merge_with_exit(filename;abort_on_error=true)

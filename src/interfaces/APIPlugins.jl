@@ -587,9 +587,10 @@ end
 
 # ---- view outputs ---------------------------------------------------------------
 
-function _plugin_publish_list_view!(name,types,counts,datas,time;caller="API.plugin")
+function _plugin_publish_list_view!(name,types,counts,datas,time;caller="API.plugin",
+                                    file_name=_view_file_name(name,nothing))
     tag=_fresh_view_tag()
-    view=_SessionView(name)
+    view=_SessionView(name;file_name)
     view.list_types=_view_sort_types!(types);view.list_counts=counts;view.list_data=datas
     view.list_time=copy(time)
     steps=_view_plain_list_steps(view.list_types,view.list_counts,view.list_data)
@@ -1205,7 +1206,8 @@ end
 
 # Emit one list record per kept element, restricted to `emit_step` when it is
 # non-negative (0-based source index) or covering every populated step.
-function _plugin_extract_emit(name,elements,emit_step,nsteps,times,caller)
+function _plugin_extract_emit(name,elements,emit_step,nsteps,times,caller;
+                              file_name=_view_file_name(name,nothing))
     steps=emit_step<0 ? (1:nsteps) : (emit_step+1:emit_step+1)
     shapes=Tuple{Symbol,Int}[];members=Vector{Int}[];group=0
     for (position,element) in enumerate(elements)
@@ -1224,7 +1226,7 @@ function _plugin_extract_emit(name,elements,emit_step,nsteps,times,caller)
         datas[type]=_plugin_flat_records(elements,positions,steps)
     end
     out_times=emit_step<0 ? times : Float64[times[emit_step+1]]
-    _plugin_publish_list_view!(name,types,counts,datas,out_times;caller)
+    _plugin_publish_list_view!(name,types,counts,datas,out_times;caller,file_name)
 end
 
 function _plugin_flat_records(elements,positions,steps)
@@ -1507,7 +1509,7 @@ function _plugin_exec_new_view(spec::_PluginSpec,caller::AbstractString)
     index=_current_slot_index_locked()
     index==0 && throw(ArgumentError("$caller: no current model"))
     slot=MODEL_SLOTS[index]
-    view=_SessionView("New view")
+    view=_SessionView("New view";kind=type)
     mesh=_plugin_view_mesh_context(view,slot,caller).mesh
     nnodes(mesh)>0 || throw(ArgumentError(
         "$caller: no mesh available to create the view: please mesh your model"))
@@ -1519,7 +1521,6 @@ function _plugin_exec_new_view(spec::_PluginSpec,caller::AbstractString)
             throw(ArgumentError("$caller: PhysicalGroup must be an Int32"))
         _plugin_new_element_tags(mesh,slot.model,Int(group))
     end
-    view.model_kind=type
     if isempty(tags)
         # An empty selection creates a view with no populated step.
         _register_view!(view,raw_tag,caller)
@@ -2070,7 +2071,8 @@ function _plugin_levelset!(level::F,numbers,caller;orient=nothing,moving::Bool=f
             levels===nothing ||
                 _plugin_levelset_records!(out,section,element,levels,0:steps-1;orient,volume)
         end
-        _plugin_extract_emit(name,out,-1,steps,times,caller)
+        _plugin_extract_emit(name,out,-1,steps,times,caller;
+            file_name=view.file_name*"_Levelset.pos")
         return nothing
     end
     other=view;otherstep=-1
@@ -2106,7 +2108,8 @@ function _plugin_levelset!(level::F,numbers,caller;orient=nothing,moving::Bool=f
             levels===nothing ||
                 _plugin_levelset_records!(out,section,element,levels,at:at;source,orient,volume)
         end
-        _plugin_extract_emit(name*"_$step",out,-1,1,[_plugin_step_time(view,step)],caller)
+        _plugin_extract_emit(name*"_$step",out,-1,1,[_plugin_step_time(view,step)],caller;
+            file_name=view.file_name*"_Levelset_$step.pos")
     end
     return nothing
 end
@@ -3250,7 +3253,8 @@ function _plugin_exec_modulus_phase(spec::_PluginSpec,caller::AbstractString)
             end
         end
     end
-    view.name=view.name*"_ModulusPhase"
+    # Gmsh passes the file name to `setName` as well.
+    view.name=view.name*"_ModulusPhase.pos"
     return nothing
 end
 
@@ -3789,8 +3793,7 @@ function _plugin_exec_field_from_amplitude_phase(spec::_PluginSpec,
         _native_view_model_count(uslot,"NodeData"))
     counts=fill(Int32(1),length(tags))
     vtag=_fresh_view_tag()
-    view=_SessionView("FieldFromAPhi")
-    view.model_kind="NodeData"
+    view=_SessionView("FieldFromAPhi";kind="NodeData")
     view.model_step_ranges=[_NativeViewStepRange(0,1,uslot,1)]
     view.model_data[(0,"NodeData")]=(tags,dataR,1)
     view.model_data[(1,"NodeData")]=(tags,dataI,1)
@@ -5776,7 +5779,7 @@ function _plugin_exec_discerr(spec::_PluginSpec,caller::AbstractString)
         push!(types,type);datas[type]=by_type[type]
     end
     _plugin_publish_list_view!("Discretization Error",types,counts,datas,
-        [0.0];caller)
+        [0.0];caller,file_name="discretization_err.pos")
     return nothing
 end
 
@@ -7032,8 +7035,7 @@ end
 # per-element vertex count in `counts` like upstream `data[e->getNum()]`).
 function _plugin_publish_element_node_view!(name,tags,widths,values,slot,
                                           mesh;caller)
-    view=_SessionView(name)
-    view.model_kind="ElementNodeData"
+    view=_SessionView(name;kind="ElementNodeData")
     view.model_step_ranges=[_NativeViewStepRange(0,0,slot,1)]
     counts=Int32.(widths)
     flat=Float64.(values)
@@ -7710,8 +7712,7 @@ function _plugin_sign_planar!(minj,maxj,mesh,blocks)
 end
 
 function _plugin_publish_element_view!(name,tags,values,slot,mesh;caller)
-    view=_SessionView(name)
-    view.model_kind="ElementData"
+    view=_SessionView(name;kind="ElementData")
     view.model_step_ranges=[_NativeViewStepRange(0,0,slot,1)]
     counts=fill(Int32(1),length(tags))
     flat=Float64.(values)

@@ -115,7 +115,7 @@ using ..IO: _geo_string_rhs, _geo_eval_string_list
 using ..IO: _geo_matching_delim, _GEO_COLOR_NAMES, _geo_braced_end
 using ..IO: _geo_option_number, _geo_option_string, _geo_option_color, _geo_view_option
 using ..IO: _geo_msg_error!, _geo_eof_error!, _geo_context_has_variable
-using ..IO: _msg_log_write
+using ..IO: _geo_message!, _geo_stmt_src_loc, _geo_report_line
 using ..IO: _geo_exec_struct_def!
 using ..IO: _GeoSyntaxAbort, _geo_syntax_abort, _geo_first_token,
             _geo_stmt_head_token, _GeoLoopLevel, _GeoWhileLevel
@@ -8497,6 +8497,10 @@ function _geo_exec_delete!(m::GeoModel,recursive::Bool,tail::AbstractString,
             callback===nothing ||
                 callback(family,member,_GEO_NUMBER_OPTION_TABLE[family][member])
         end
+        # Without a value these two count as 1 and 2, not as Gmsh's default.
+        for member in ("Terminal","AbortOnError")
+            context.option_numbers[("General",0,member)]=0.0
+        end
         empty!(context.option_strings)
         empty!(context.option_colors);_geo_view_option(:_geo_reset_view_options!,context)
         return 0
@@ -10610,10 +10614,8 @@ function _geo_exec_print!(kind::AbstractString,args_src::AbstractString,
     # skips this pass.
     expanded=_geo_vsnprintf_expand(output)
     if kind=="Printf"
-        # `Msg::Direct` strips one trailing newline then writes `str\n` to
-        # stdout (and verbatim into `-log`).
-        print(stdout,chomp(expanded),"\n");flush(stdout)
-        _msg_log_write("",chomp(expanded))
+        # `Msg::Direct` strips one trailing newline.
+        _geo_message!(context,:direct,chomp(expanded))
     elseif kind=="Warning"
         # `Warning(...)` is `Msg::Warning` — the unprefixed channel, unlike
         # the `yymsg(1)` arg-count diagnostics above.
@@ -13555,7 +13557,7 @@ end
 
 function Base.getproperty(view::_GeoSessionView,name::Symbol)
     name in (:tag,:data) && return getfield(view,name)
-    name===:name && return getfield(view,:data).name
+    name in (:name,:file_name) && return getproperty(getfield(view,:data),name)
     api=getfield(parentmodule(@__MODULE__),:API)
     data=api._view_data_owner(getfield(view,:data))
     data.model_kind===nothing || throw(ArgumentError(
@@ -13574,11 +13576,15 @@ function _geo_next_view_tag!(context)
     return tag
 end
 
-function _geo_retag_view(view,tag;name=view.name)
+function _geo_retag_view(view,tag;name=view.name,file_name=view.file_name)
     post=getfield(parentmodule(@__MODULE__),:Post)
-    return post.PosView(name;tag,time=view.time,elements=view.elements,texts=view.texts,
+    return post.PosView(name;tag,file_name,time=view.time,elements=view.elements,texts=view.texts,
         interpolations=view.interpolations,scheme_positions=view.scheme_positions)
 end
+
+# The options of a script for the `.pos` reader.
+_geo_pos_options(context)=Dict{String,Float64}("$family.$member"=>value for
+    ((family,index,member),value) in context.option_numbers if index==0 && isfinite(value))
 
 # The numbers of one `.pos` record inside a `.geo` View block. A list of
 # plain decimal literals (the whole of a written view) is read directly; any
@@ -13612,9 +13618,11 @@ end
 function _geo_exec_view_block!(m::GeoModel,line::AbstractString,
                                context::_GeoNumericContext)
     caller="execute_geo: View"
-    s=String(strip(line))
-    endswith(s,";") && (s=String(strip(s[firstindex(s):prevind(s,lastindex(s))])))
-    s=String(strip(s[nextind(s,firstindex(s),4):end]))
+    post=getfield(parentmodule(@__MODULE__),:Post)
+    # Parts of the statement, not copies, so that a record knows its line.
+    s=strip(line)
+    endswith(s,";") && (s=strip(chop(s)))
+    s=strip(chop(s;head=4,tail=0))
     open=_geo_view_top_level_brace(s)
     open==0 && _geo_syntax_abort(";")
     close=_geo_matching_delim(s,open)
@@ -13623,19 +13631,26 @@ function _geo_exec_view_block!(m::GeoModel,line::AbstractString,
     isempty(after) || _geo_syntax_abort(_geo_stmt_head_token(after))
     name=_geo_eval_string(s[firstindex(s):prevind(s,open)],context,caller)
     body=s[nextind(s,open):prevind(s,close)]
-    io=IOBuffer()
-    print(io,"View ",_geo_view_quote(name)," {\n")
+    records=IOBuffer()
+    print(records,"View ",_geo_view_quote(name)," {\n")
     for record in _geo_view_records(body)
         rm=match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(.*)$"s,record)
         rm===nothing && _geo_syntax_abort(_geo_stmt_head_token(record))
         word=String(rm.captures[1]);rest=String(strip(rm.captures[2]))
         if word=="TIME"
             values=_geo_view_values(rest,context,caller)
-            print(io,"TIME{",join(_geo_view_number.(values),","),"};\n")
+            print(records,"TIME{",join(_geo_view_number.(values),","),"};\n")
         elseif word=="INTERPOLATION_SCHEME"
             # Plain numeric matrices; the `.pos` reader evaluates them.
-            print(io,record,";\n")
+            print(records,record,";\n")
         else
+            # Gmsh leaves out a record of unknown type and goes on.
+            known=word in ("T2","T3") || post._pos_record_type(word)!==nothing
+            if !known
+                place=_geo_stmt_src_loc(context,record)
+                place===nothing || (context.exec_line=_geo_report_line(context,place[1]))
+                _geo_yyerror!(context,"Unknown element type '$word'")
+            end
             startswith(rest,"(") || _geo_syntax_abort(_geo_stmt_head_token(rest))
             pclose=_geo_matching_delim(rest,firstindex(rest))
             pclose==0 && _geo_syntax_abort("(")
@@ -13646,6 +13661,7 @@ function _geo_exec_view_block!(m::GeoModel,line::AbstractString,
             (startswith(tail,"{") && endswith(tail,"}")) ||
                 _geo_syntax_abort(_geo_stmt_head_token(tail))
             inner=tail[nextind(tail,firstindex(tail)):prevind(tail,lastindex(tail))]
+            io=known ? records : devnull
             print(io,word,"(",join(_geo_view_number.(coords),","),"){")
             if word in ("T2","T3")
                 items=isempty(strip(inner)) ? String[] :
@@ -13659,12 +13675,11 @@ function _geo_exec_view_block!(m::GeoModel,line::AbstractString,
             print(io,"};\n")
         end
     end
-    print(io,"};\n")
-    post=getfield(parentmodule(@__MODULE__),:Post)
-    views=post.read_pos(IOBuffer(take!(io)))
+    print(records,"};\n")
+    views=post.read_pos(IOBuffer(take!(records));options=_geo_pos_options(context))
     store=get!(_GEO_EXEC_VIEWS,context,Any[])
     for view in views
-        push!(store,_geo_retag_view(view,_geo_next_view_tag!(context)))
+        push!(store,_geo_retag_view(view,_geo_next_view_tag!(context);file_name=context.file_name))
     end
     return nothing
 end
@@ -13690,7 +13705,7 @@ end
 
 # The `;`-separated records of a view body, split outside quotes and groups.
 function _geo_view_records(body::AbstractString)
-    records=String[];depth=0;q='\0';start=firstindex(body)
+    records=SubString{String}[];depth=0;q='\0';start=firstindex(body)
     for (k,c) in pairs(body)
         if q!='\0'
             c==q && (q='\0')
@@ -13702,12 +13717,12 @@ function _geo_view_records(body::AbstractString)
             depth-=1
         elseif c==';' && depth==0
             record=strip(body[start:prevind(body,k)])
-            isempty(record) || push!(records,String(record))
+            isempty(record) || push!(records,record)
             start=nextind(body,k)
         end
     end
     tail=strip(body[start:end])
-    isempty(tail) || push!(records,String(tail))
+    isempty(tail) || push!(records,tail)
     return records
 end
 
@@ -14089,7 +14104,8 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
         # the run.
         post=getfield(parentmodule(@__MODULE__),:Post)
         store=get!(_GEO_EXEC_VIEWS,context,Any[])
-        for view in post.read_pos(file)
+        for view in post.read_pos(file;options=_geo_pos_options(context),
+                on_error=message->_geo_msg_error!(context,message))
             push!(store,_geo_retag_view(view,_geo_next_view_tag!(context)))
         end
         return nothing

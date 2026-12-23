@@ -27,7 +27,7 @@ end
 # layout — shared by the `.pos` import path and the `.geo` `Merge`/`Plugin`
 # view bridge.
 function _session_view_from_pos(source,caller,options=SESSION_OPTIONS[].view)
-    view=_SessionView(source.name,options)
+    view=_SessionView(source.name,options;file_name=source.file_name)
     view.list_time=copy(source.time)
     # Native empty views have no data steps, even when TIME is declared.
     view.numbers["NbTimeStep"]=isempty(source.elements) ? 0.0 :
@@ -93,7 +93,7 @@ end
 function _list_model_views_prepare(path,caller)
     # Session options feed `Family.Option` reads inside record expressions
     # (e.g. `T2(General.GraphicsWidth/4,…)`), then the DefaultOptions table.
-    parsed=Post.read_pos(path;options=OPTIONS)
+    parsed=Post.read_pos(path;options=OPTIONS,on_error=_native_mesh_input_error_locked)
     views=_SessionView[_session_view_from_pos(source,caller)
         for source in parsed]
     tags=Int[];next_tag=VIEW_TAG_MAX[]
