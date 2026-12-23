@@ -389,7 +389,10 @@ end
         end
         gmsh.model.mesh.generate(1)
         nodes(curve) = sort(gmsh.model.mesh.getNodes(1,curve)[2][1:3:end])
-        @test nodes(5) ≈ nodes(1) atol=1e-12
+        # Each direction integrates the law to about 1e-9 of the geometric series.
+        law = cumsum(1.5 .^ (0:3)) .* 0.5/(1.5^5-1)
+        @test nodes(1) ≈ law atol=1e-8
+        @test nodes(5) ≈ law atol=1e-8
     end
 end
 

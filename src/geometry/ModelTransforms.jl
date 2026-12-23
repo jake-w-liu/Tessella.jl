@@ -1506,25 +1506,145 @@ function duplicate_entities!(m::GeoModel,
     # face that references it, keeping periodic wires consistent.
     memo=(Dict{Int,Int}(),Dict{Int,Int}(),Dict{Int,Int}())
     for (dim,tag) in entities
-        d=_dimension(dim,caller); tg=_tag(tag,caller,d)
+        d=_dimension(dim,caller)
+        # A negative tag is the Curve run backwards, and so is its copy.
+        reversed=d==1 && tag<0
+        tg=_tag(reversed ? -tag : tag,caller,d)
         haskey(m.discrete,(d,tg)) && throw(ArgumentError(
             "$caller: discrete $(_entity_label(d))[$tg] cannot be duplicated"))
-        push!(out,(d,_duplicate_entity!(m,d,tg,caller,memo)))
+        push!(out,(d,_duplicate_entity!(m,d,tg,caller,memo;reversed)))
     end
     return out
 end
 
-function _duplicate_entity!(m::GeoModel, d::Int, tag::Int, caller, memo)
+function _duplicate_entity!(m::GeoModel, d::Int, tag::Int, caller, memo;reversed::Bool=false)
     if d==0
         haskey(m.points,tag) || throw(ArgumentError("$caller: unknown Point[$tag]"))
         return _fresh_point_copy!(m,tag,caller)
     elseif d==1
-        return _duplicate_curve!(m,tag,caller;memo=memo)
+        return _duplicate_curve!(m,tag,caller;memo=memo,reversed)
     elseif d==2
         return _duplicate_surface!(m,tag,caller,memo)
     else
         return _duplicate_volume!(m,tag,caller,memo)
     end
+end
+
+# Why Gmsh's `SplitCurve` refuses a curve, or `nothing`. The numbers are its
+# codes of the curve types.
+function _geo_split_curve_refusal(m::GeoModel,tag::Int)
+    haskey(m.curves,tag) || return "Unknown curve $tag to split"
+    kind=get(m.curve_types,tag,:line)
+    kind in (:line,:spline,:bspline) && return nothing
+    code=kind===:circle ? 202 : kind===:ellipse ? 204 : kind===:nurbs ? 208 :
+        kind===:bezier ? 209 : 0
+    return "Cannot split curve $tag with type $code"
+end
+
+"""
+    split_curve!(model, curve, points; caller) -> tags
+
+Break a built-in line, spline or B-spline at those of `points` that are control
+points of it. Each run of control points becomes a curve of the same type, which
+replaces the original in curve loops and Physical groups. A closed curve joins
+its first and last runs. Returns the new tags in order; the original is deleted.
+"""
+function split_curve!(m::GeoModel,curve::Int,points;caller::AbstractString="split_curve!")
+    reason=_geo_split_curve_refusal(m,curve)
+    reason===nothing || throw(ArgumentError("$caller: $reason"))
+    # A Line of more than two points is a polyline and breaks at any of them.
+    controls=haskey(m.curve_control_points,curve) ?
+        copy(m.curve_control_points[curve]) : collect(m.curves[curve])
+    breaks=Set{Int}(points)
+    a,b=m.curves[curve]
+    periodic=a==b;first_run=true;wrapped=false
+    runs=Vector{Int}[];run=Int[]
+    i=1;n=length(controls)
+    while i<=n
+        point=controls[i]
+        push!(run,point)
+        if point in breaks && length(run)>1
+            wrapped && break
+            (periodic && first_run) || push!(runs,copy(run))
+            first_run=false
+            run=[point]
+        end
+        if i==n && periodic && !first_run
+            # The first control point repeats the last: go on after it.
+            i=1;wrapped=true
+        end
+        i+=1
+    end
+    length(run)>1 && push!(runs,run)
+    kind=get(m.curve_types,curve,:line)
+    pieces=Int[]
+    for nodes in runs
+        tag=_geo_newreg_alloc!(m,1,caller)
+        m.curves[tag]=(first(nodes),last(nodes))
+        (kind!==:line || length(nodes)>2) && (m.curve_control_points[tag]=nodes)
+        kind===:line || (m.curve_types[tag]=kind)
+        push!(pieces,tag)
+    end
+    # Gmsh 4.15.2 loses the pieces of a reversed member of a Physical group.
+    replaced(members)=reduce(vcat,[member==curve ? pieces : member==-curve ?
+        -reverse(pieces) : [member] for member in members];init=Int[])
+    for (loop,members) in m.loops
+        any(c->abs(c)==curve,members) && (m.loops[loop]=replaced(members))
+    end
+    carried=get(m.entity_physicals,(1,curve),Int[])
+    for groups in (m.raw_physicals,m.physical),(key,members) in groups
+        key[1]==1 && any(c->abs(c)==curve,members) && (groups[key]=replaced(members))
+    end
+    for tag in pieces
+        m.entity_physicals[(1,tag)]=copy(carried)
+    end
+    _geo_delete_entities!(m,[(1,curve)])
+    return pieces
+end
+
+# Why Gmsh's compound splines refuse their input, or `nothing`.
+function _geo_compound_curve_refusal(m::GeoModel,curves,intervals::Integer)
+    isempty(curves) && return "Compound spline curve requires at least 1 input curve"
+    intervals<0 && return "Negative number of intervals in compound spline"
+    for curve in curves
+        haskey(m.curves,abs(curve)) || return "Unknown GEO curve with tag $curve"
+    end
+    return nothing
+end
+
+"""
+    compound_curve!(model, curves, intervals, kind, tag; caller) -> tag
+
+Add the `:spline` or `:bspline` curve `tag` through the end points of `curves`
+and `intervals-1` new Points inside each of them, at equal steps of the
+parameter. A negative tag runs its curve backwards.
+"""
+function compound_curve!(m::GeoModel,curves,intervals::Integer,kind::Symbol,tag::Int;
+                         caller::AbstractString="compound_curve!")
+    reason=_geo_compound_curve_refusal(m,curves,intervals)
+    reason===nothing || throw(ArgumentError("$caller: $reason"))
+    size(point)=get(m.point_size,point,0.0)
+    controls=Int[]
+    for (i,signed) in enumerate(curves)
+        curve=abs(signed)
+        a,b=signed<0 ? reverse(m.curves[curve]) : m.curves[curve]
+        i==1 && push!(controls,a)
+        for j in 1:intervals-1
+            u=j/intervals
+            place=_model_curve_point(m,curve,signed<0 ? 1-u : u,caller)
+            point=_alloc_tag!(m,0,0,caller)
+            m.points[point]=Tuple(place)
+            # A size is unset at 0, and so is one interpolated from it.
+            m.point_size[point]=size(a)>0 && size(b)>0 ? (1-u)*size(a)+u*size(b) : 0.0
+            push!(controls,point)
+        end
+        push!(controls,b)
+    end
+    m.curves[tag]=(first(controls),last(controls))
+    m.curve_control_points[tag]=controls
+    m.curve_types[tag]=kind
+    m.next_tag[2]=max(m.next_tag[2],tag)
+    return tag
 end
 
 function _fresh_point_copy!(m::GeoModel, src::Int, caller, pmemo=nothing)
@@ -1715,6 +1835,7 @@ function _duplicate_volume!(m::GeoModel, src::Int, caller, memo=nothing)
             slt=(i==1 && !haskey(m.surface_loops,t)) ? t :
                 ((isempty(m.surface_loops) ? 0 : maximum(keys(m.surface_loops)))+1)
             m.surface_loops[slt]=surfs
+            push!(m.derived_surface_loops,slt)
             push!(shells,slt)
         end
         m.volumes[t]=shells
@@ -2225,7 +2346,9 @@ function _extrude_surface!(m::GeoModel, is::Int, spec,
         m.meshing.extrude_specs[(2,top)]=spec
     end
     slt=haskey(m.surface_loops,vol) ? _geo_next_surface_loop_tag(m) : vol
+    # A swept or copied Volume holds its faces itself: no Surface Loop has a tag.
     m.surface_loops[slt]=vcat(-tag,top,laterals)
+    push!(m.derived_surface_loops,slt)
     m.volumes[vol]=Int[slt]
     maps=_coherence_merge!(m;enabled=!iszero(auto_coherence),
                            remove_degenerated=auto_coherence>1)

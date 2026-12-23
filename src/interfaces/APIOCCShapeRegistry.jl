@@ -89,9 +89,19 @@ add_surface_filling(wire_tag;tag=-1)=_with_model() do m
     Model._model_occ_surface_filling(m,tag,wire_tag)
 end
 
-add_bspline_filling(wire_tag;tag=-1)=_with_model() do m
-    Model._model_occ_surface_filling(m,tag,wire_tag;
-                                   caller="OCC.addBSplineFilling")
+"""
+    add_bspline_filling(wire; tag=-1, type="")
+
+Fill a wire of three or four curves with a B-spline patch. `type` is "Stretch",
+the flattest patch, "Coons", or "Curved", the roundest and the default.
+"""
+add_bspline_filling(wire_tag;tag=-1,type="")=_with_model() do m
+    Model._model_occ_patch_filling(m,tag,wire_tag,:bspline,type)
+end
+
+"""Fill a wire of three or four Bezier curves with a Bezier patch; see `add_bspline_filling`."""
+add_bezier_filling(wire_tag;tag=-1,type="")=_with_model() do m
+    Model._model_occ_patch_filling(m,tag,wire_tag,:bezier,type)
 end
 
 add_pipe(dim_tag,wire_tag;tag=-1)=_with_model() do m

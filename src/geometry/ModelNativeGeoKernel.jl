@@ -29,23 +29,95 @@ function _native_geo_kernel_admit_curve!(m::GeoModel,tag::Int)
     return nothing
 end
 
-# After coincident Points and Curves of the model were merged: the declarations
-# that named a merged one name the one that is left, as in the model.
-function _native_geo_kernel_rewire!(m::GeoModel)
-    kernel=m.meshing.native_geo_kernel
-    known(point)=haskey(kernel.points,get(kernel.point_aliases,point,point))
-    for (tag,record) in collect(kernel.curves)
-        haskey(m.curves,tag) || continue
-        ids=record.controls===nothing ? record.endpoints : record.controls
-        all(known,ids) || _native_geo_kernel_admit_curve!(m,tag)
+# Whether an entity of the model is a built-in one: neither OpenCASCADE's nor a
+# discrete one.
+function _native_geo_owns(m::GeoModel,dim::Int,tag::Int)
+    occ=m.occ_kernel;key=(dim,tag)
+    (haskey(occ.bindings,key) || key in occ.unbound || key in occ.removed ||
+        haskey(m.discrete,key)) && return false
+    dim==0 && return !haskey(occ.mirrored_points,tag)
+    dim==1 && return !haskey(get(m.curve_geometry,tag,(;)),:occ)
+    if dim==2
+        geometry=get(m.surface_geometry,tag,nothing)
+        return geometry===nothing || haskey(geometry,:sphere_center)
     end
-    for tag in collect(keys(kernel.curve_loops))
-        haskey(m.loops,tag) && !(tag in m.derived_loops) &&
-            (kernel.curve_loops[tag]=copy(m.loops[tag]))
+    return true
+end
+
+# Declarations that the next synchronization would still bring into the model.
+function _native_geo_kernel_pending(m::GeoModel)
+    k=m.meshing.native_geo_kernel
+    return !isempty(k.surface_loops) || !isempty(k.volumes) || !isempty(k.pending_physicals) ||
+        !isempty(k.cleared_physicals) || !isempty(k.point_aliases) || !isempty(k.curve_aliases) ||
+        !isempty(k.surface_aliases) || any(t->!haskey(m.points,t),keys(k.points)) ||
+        any(t->!haskey(m.curves,t),keys(k.curves)) || any(t->!haskey(m.loops,t),keys(k.curve_loops)) ||
+        any(t->!haskey(m.surfaces,t),keys(k.surface_wires)) ||
+        any(t->!haskey(m.surfaces,t),keys(k.copied_surfaces))
+end
+
+# Scripts, sweeps, transformations and merges change the built-in entities of the
+# model itself. Afterwards the kernel declares what the model has, so that later
+# declarations number and connect to it and the next synchronization keeps it.
+function _native_geo_kernel_adopt!(m::GeoModel)
+    k=m.meshing.native_geo_kernel
+    removed=Tuple{Int,Int}[]
+    for tag in keys(k.points); haskey(m.points,tag) || push!(removed,(0,tag)); end
+    for tag in keys(k.curves); haskey(m.curves,tag) || push!(removed,(1,tag)); end
+    for tag in Iterators.flatten((keys(k.surface_wires),keys(k.copied_surfaces)))
+        haskey(m.surfaces,tag) || push!(removed,(2,tag))
     end
-    for tag in collect(keys(kernel.copied_surfaces))
-        haskey(m.surfaces,tag) &&
-            (kernel.copied_surfaces[tag]=[copy(m.loops[loop]) for loop in m.surfaces[tag]])
+    # The largest first: each counter falls to the largest tag that is left.
+    isempty(removed) || _native_geo_kernel_forget!(m,sort!(removed;rev=true))
+    filter!(((tag,_),)->haskey(m.loops,tag) && !(tag in m.derived_loops),k.curve_loops)
+    largest=zeros(Int,4)
+    for (tag,p) in m.points
+        _native_geo_owns(m,0,tag) || continue
+        largest[1]=max(largest[1],tag)
+        record=(p[1],p[2],p[3],get(m.point_size,tag,0.0))
+        get(k.points,tag,nothing)===record || _native_geo_kernel_admit_point!(m,tag)
+    end
+    for (tag,ends) in m.curves
+        _native_geo_owns(m,1,tag) || continue
+        largest[2]=max(largest[2],tag)
+        record=get(k.curves,tag,nothing)
+        if record===nothing || record.endpoints!=ends ||
+                record.controls!=get(m.curve_control_points,tag,nothing)
+            _native_geo_kernel_admit_curve!(m,tag)
+            law=record===nothing ? get(m.meshing.transfinite_curves,tag,nothing) : nothing
+            law===nothing || _native_geo_kernel_declare_transfinite!(m,tag,law)
+        end
+    end
+    for (tag,curves) in m.loops
+        (tag in m.derived_loops || tag in m.occ_kernel.face_loops ||
+            haskey(m.occ_kernel.bindings,(-1,tag)) ||
+            !all(c->haskey(k.curves,abs(c)),curves)) && continue
+        get(k.curve_loops,tag,nothing)==curves || (k.curve_loops[tag]=copy(curves))
+        k.loop_max=max(k.loop_max,tag)
+    end
+    for (tag,loops) in m.surfaces
+        _native_geo_owns(m,2,tag) || continue
+        largest[3]=max(largest[3],tag)
+        haskey(k.surface_wires,tag) && continue
+        boundary=[m.loops[loop] for loop in loops]
+        get(k.copied_surfaces,tag,nothing)==boundary ||
+            (k.copied_surfaces[tag]=copy.(boundary))
+        haskey(m.surface_types,tag) && (k.filling_centers[tag]=
+            get(get(m.surface_geometry,tag,(;)),:sphere_center,-1))
+    end
+    for tag in keys(m.volumes)
+        _native_geo_owns(m,3,tag) && (largest[4]=max(largest[4],tag))
+    end
+    # The model counted along, and back after a merge. Its counters are the kernel's
+    # unless OpenCASCADE or discrete entities have a share in them.
+    alone=isempty(m.occ_kernel.bindings) && isempty(m.occ_kernel.unbound) && isempty(m.discrete)
+    counter(d,current)=max(largest[d],alone ? m.next_tag[d] : current)
+    k.point_max=counter(1,k.point_max)
+    k.curve_max=counter(2,k.curve_max)
+    k.surface_max=counter(3,k.surface_max)
+    k.volume_max=counter(4,k.volume_max)
+    imported=Set(values(m.occ_kernel.shell_loops))
+    for tag in keys(m.surface_loops)
+        tag in m.derived_surface_loops || tag in imported || (k.shell_max=max(k.shell_max,tag))
     end
     return nothing
 end
@@ -550,6 +622,12 @@ function _native_geo_kernel_add_surface!(m::GeoModel,loops,tag;filling=false,sph
     return assigned
 end
 
+# Whether `_native_geo_kernel_copy!` can copy the entities: Points, Curves and
+# Surfaces of which the kernel's record says all.
+_native_geo_kernel_stages_copy(m::GeoModel,entities)=all(entities) do (dim,tag)
+    dim<2 || dim==2 && !haskey(m.surface_types,tag)
+end
+
 # Stage just the requested topology in a detached model. Reuse Duplicata's
 # shared tag allocator and endpoint/control-point rules without synchronizing
 # unrelated pending declarations, or consuming tags on a failed copy.
@@ -589,7 +667,7 @@ function _native_geo_kernel_copy!(m::GeoModel,entities,caller)
         if dim==0
             point!(tag)
         elseif dim==1
-            curve!(tag)
+            curve!(abs(tag))
         elseif dim==2
             wires=if haskey(k.surface_wires,tag)
                 [l<0 ? -reverse(k.curve_loops[-l]) : k.curve_loops[l] for l in k.surface_wires[tag]]

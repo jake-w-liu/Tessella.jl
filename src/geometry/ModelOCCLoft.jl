@@ -235,7 +235,7 @@ function _loft_edge_nc(geometry,rev,caller)
     else
         umap=tan ? (:tan,inner,-s0*inv,inv) : (:lin,-s0*inv,inv)
     end
-    return _loft_nc_rescale01(nc),umap
+    return _loft_nc_rescale01(nc),umap,(s0,s1)
 end
 
 # ── v-direction skinning (BRepOffsetAPI_ThruSections::TotalSurf) ────────────
@@ -1406,7 +1406,7 @@ function _loft_line_record(a,b,caller)
     return (occ=:line,origin=a,dir=_occ_dir(d),t0=0.0,t1=len)
 end
 
-# ── `addSurfaceFilling` / `addBSplineFilling` ─────────────────────────────────
+# ── `addSurfaceFilling` ───────────────────────────────────────────────────────
 #
 # `BRepOffsetAPI_MakeFilling` contract: a bounded surface whose border is the
 # given wire. Planar wires publish the exact `:plane` record — upstream's
@@ -1539,11 +1539,136 @@ function _fill_coons_geometry(kernel,uses,tag_of,caller)
             pcurves=pc,vertex_uv=vuv,reversed=false)
 end
 
-# `OCC_Internals::addSurfaceFilling` — the filling surface's tag binds dim 2;
-# sub-entities stay owned by the input wire (no recursive rebind).
-function _model_occ_surface_filling(m::GeoModel,tag,wire_tag;
-                                    caller="OCC.addSurfaceFilling")
+# ── `addBSplineFilling` / `addBezierFilling` ──────────────────────────────────
+#
+# OpenCASCADE's `GeomFill` patches. The border poles are those of the boundary
+# curves, brought to one degree and one knot vector on opposite sides, and the
+# inner poles follow from the border poles alone: "Stretch" is their bilinear
+# Coons patch, "Coons" blends with 3t²-2t³ instead of t, and any other style is
+# "Curved", the mean of the two ruled patches. Inner weights are the mean of the
+# ruled ones in every style. OpenCASCADE's own weights for rational "Coons" sides
+# leave the boundary curves, so these are used there as well.
+
+# Weight of the first of two opposite sides at each of `n` poles between them.
+function _fill_blend(n::Int,cubic::Bool)
+    d=n-1
+    cubic || return Float64[1-i/d for i in 0:d]
+    # 1-3t²+2t³ in the Bernstein basis of degree d
+    return Float64[(d-i)*(d-i-1)*(d+2i-2)/(d*(d-1)*(d-2)) for i in 0:d]
+end
+
+function _fill_patch_net(bottom,right,top,left,style::Symbol)
+    nu,nv=length(bottom.controls),length(right.controls)
+    a,b=_fill_blend(nu,style===:coons),_fill_blend(nv,style===:coons)
+    la,lb=_fill_blend(nu,false),_fill_blend(nv,false)
+    P1,P2,P3,P4=bottom.controls,right.controls,top.controls,left.controls
+    W1,W2,W3,W4=bottom.weights,right.weights,top.weights,left.weights
+    poles=Matrix{NTuple{3,Float64}}(undef,nu,nv);weights=Matrix{Float64}(undef,nu,nv)
+    for j in 1:nv,i in 1:nu
+        if j==1
+            poles[i,j]=P1[i];weights[i,j]=W1[i]
+        elseif j==nv
+            poles[i,j]=P3[i];weights[i,j]=W3[i]
+        elseif i==1
+            poles[i,j]=P4[j];weights[i,j]=W4[j]
+        elseif i==nu
+            poles[i,j]=P2[j];weights[i,j]=W2[j]
+        else
+            sum=b[j].*P1[i].+(1-b[j]).*P3[i].+a[i].*P4[j].+(1-a[i]).*P2[j]
+            poles[i,j]=style===:curved ? sum./2 :
+                sum.-(a[i]*b[j]).*P1[1].-((1-a[i])*b[j]).*P1[nu].-
+                    ((1-a[i])*(1-b[j])).*P3[nu].-(a[i]*(1-b[j])).*P3[1]
+            weights[i,j]=(lb[j]*W1[i]+(1-lb[j])*W3[i]+la[i]*W4[j]+(1-la[i])*W2[j])/2
+        end
+    end
+    return poles,weights
+end
+
+# A map of an edge parameter onto [0,1], stretched to `range`.
+_fill_stretch_umap(um,range)=(um[1:end-2]...,range[1]+(range[2]-range[1])*um[end-1],
+    (range[2]-range[1])*um[end])
+
+# The patch over a wire of three or four edges. Its first direction is that of the
+# first curve, whichever way the wire runs through it, and each direction has the
+# parameters of the longer range of its two curves. Between three curves the side
+# opposite the second one is a point, closed by a degenerate edge. The face has a
+# wire of its own.
+function _model_occ_patch_filling(m::GeoModel,tag,wire_tag,family::Symbol,style::AbstractString="";
+        caller=family===:bezier ? "OCC.addBezierFilling" : "OCC.addBSplineFilling")
     kernel=m.occ_kernel
+    allocated,wid=_model_occ_filling_slots(kernel,tag,wire_tag,caller)
+    given=kernel.shapes[wid].geometry.uses
+    n=length(given)
+    if family===:bezier
+        all(use->get(kernel.shapes[use[1]].geometry,:kind,nothing) in (:bezier,:tensor_bezier),given) ||
+            throw(ArgumentError("$caller: bounding curves of a Bezier filling must be Bezier curves"))
+    end
+    2<=n<=4 || throw(ArgumentError(
+        "$caller: a filling requires between 2 and 4 boundary curves"))
+    # Gmsh's surface between two curves crosses itself or has no closed border.
+    n==2 && throw(ArgumentError("$caller: a filling between two curves is not supported"))
+    backwards=given[1][2]
+    uses=backwards ? [(id,!rev) for (id,rev) in vcat(given[1:1],reverse(given[2:end]))] : given
+    curves=NURBS.NURBSCurve[];maps=Any[];ranges=NTuple{2,Float64}[]
+    for (id,rev) in uses
+        curve,map,range=_loft_edge_nc(kernel.shapes[id].geometry.geometry,rev,caller)
+        push!(curves,curve);push!(maps,map);push!(ranges,range)
+    end
+    kind=style=="Stretch" ? :stretch : style=="Coons" ? :coons : :curved
+    start=curves[1].controls[1]
+    left=n==4 ? _loft_nc_reverse(curves[4]) :
+        NURBS.NURBSCurve(1,[0.0,0.0,1.0,1.0],[start,start],[1.0,1.0])
+    lifted(c)=kind===:coons && family===:bezier && c.degree<3 ? _loft_nc_elevate_to(c,3) : c
+    bottom,top=_loft_nc_unify(lifted.([curves[1],_loft_nc_reverse(curves[3])]))
+    left,right=_loft_nc_unify(lifted.([left,curves[2]]))
+    kind===:coons && min(length(bottom.controls),length(right.controls))<4 && throw(ArgumentError(
+        "$caller: the Coons style needs curves of at least four control points"))
+    poles,weights=_fill_patch_net(bottom,right,top,left,kind)
+    longer(p,q)=q[2]-q[1]>p[2]-p[1] ? q : p
+    U=longer(ranges[1],ranges[3]);V=n==4 ? longer(ranges[2],ranges[4]) : ranges[2]
+    spread(knots,range)=Float64[k==0 ? range[1] : k==1 ? range[2] :
+        range[1]+(range[2]-range[1])*k for k in knots]
+    patch=NURBS.NURBSSurface(bottom.degree,right.degree,spread(bottom.knots,U),
+        spread(right.knots,V),poles,weights)
+    pcurves=Dict{Int,NamedTuple}();vertices=Dict{Int,NTuple{2,Float64}}()
+    geometry=(occ=:tensor_bspline,patch=_ModelNURBSSurface(family,patch),
+        pcurves=pcurves,vertex_uv=vertices,reversed=backwards)
+    traces=(()->_loft_umap_pcurve(_fill_stretch_umap(maps[1],U),V[1]),
+        ()->_fill_vmap_pcurve(_fill_stretch_umap(maps[2],V),U[2]),
+        ()->_loft_umap_pcurve(_fill_stretch_umap(_fill_flip_umap(maps[3]),U),V[2]),
+        ()->_fill_vmap_pcurve(_fill_stretch_umap(_fill_flip_umap(maps[4]),V),U[1]))
+    corners=((U[1],V[1]),(U[2],V[1]),(U[2],V[2]),(U[1],V[2]))
+    for (k,(id,rev)) in enumerate(uses)
+        curve=_model_occ_shape_tag(kernel,id,caller);trace=traces[k]()
+        seam=get(pcurves,curve,nothing)
+        # An edge on two sides is a seam: one trace for each direction of use.
+        pcurves[curve]=seam===nothing ? (fwd=trace,rev=nothing) :
+            rev ? (fwd=seam.fwd,rev=trace) : (fwd=trace,rev=seam.fwd)
+        children=kernel.shapes[id].children
+        n==3 && k==1 && continue            # the point side has no one place
+        vertices[_model_occ_shape_tag(kernel,children[rev ? 2 : 1],caller)]=corners[k]
+    end
+    if n==3
+        first_edge=kernel.shapes[uses[1][1]]
+        apex=first_edge.children[uses[1][2] ? 2 : 1]
+        edge_tag=_model_occ_next_tag(kernel,1,-1,caller)
+        edge=only(_model_occ_reserve_shapes(kernel,1,caller))
+        _model_occ_bind_shape!(kernel,1,edge_tag,edge,_ModelOCCShape(1,(kind=:degenerate,
+            geometry=(occ=:degenerate,t0=V[1],t1=V[2],face=geometry)),UInt64[apex,apex]))
+        kernel.next_shape=edge+UInt64(1)
+        pcurves[edge_tag]=(fwd=_loft_lin2d((U[1],0.0),(0.0,1.0)),rev=nothing)
+        given=backwards ? [given;(edge,false)] : [(edge,true);given]
+    end
+    wid=kernel.bindings[(-1,_occ_wire_from_uses!(m,given,caller))]
+    id=only(_model_occ_reserve_shapes(kernel,1,caller))
+    _model_occ_bind_shape!(kernel,2,allocated,id,_ModelOCCShape(2,
+        (kind=family===:bezier ? :tensor_bezier : :tensor_bspline,geometry=geometry),UInt64[wid]))
+    kernel.next_shape=id+UInt64(1)
+    return allocated
+end
+
+# The free tag of a filling and the shape of its wire.
+function _model_occ_filling_slots(kernel,tag,wire_tag,caller)
     requested=_model_occ_requested_tag(tag,caller)
     allocated=_model_occ_next_tag(kernel,2,requested,caller)
     haskey(kernel.bindings,(2,allocated)) && throw(ArgumentError(
@@ -1551,6 +1676,15 @@ function _model_occ_surface_filling(m::GeoModel,tag,wire_tag;
     wt=abs(_model_occ_requested_tag(wire_tag,caller))
     wid=get(kernel.bindings,(-1,wt),nothing)
     wid===nothing && throw(ArgumentError("$caller: unknown OCC Wire[$wt]"))
+    return allocated,wid
+end
+
+# `OCC_Internals::addSurfaceFilling` — the filling surface's tag binds dim 2;
+# sub-entities stay owned by the input wire (no recursive rebind).
+function _model_occ_surface_filling(m::GeoModel,tag,wire_tag;
+                                    caller="OCC.addSurfaceFilling")
+    kernel=m.occ_kernel
+    allocated,wid=_model_occ_filling_slots(kernel,tag,wire_tag,caller)
     uses=kernel.shapes[wid].geometry.uses
     length(uses)>=3 || throw(ArgumentError(
         "$caller: filling wire must have at least 3 edges"))
@@ -1558,8 +1692,10 @@ function _model_occ_surface_filling(m::GeoModel,tag,wire_tag;
     tag_of=id->_model_occ_shape_tag(kernel,id,caller)
     geometry=_model_occ_wire_plane_geometry(shape_of,tag_of,[uses],caller)
     if geometry===nothing
+        # Of the three styles this one is closest to Gmsh's optimized plate.
+        length(uses)==3 && return _model_occ_patch_filling(m,tag,wire_tag,:bspline,"Curved";caller)
         length(uses)==4 || throw(ArgumentError(
-            "$caller: non-planar filling requires a 4-edge wire"))
+            "$caller: non-planar filling requires a wire of three or four edges"))
         geometry=_fill_coons_geometry(kernel,uses,tag_of,caller)
     end
     kind=haskey(geometry,:patch) ? :tensor_bspline : :plane

@@ -610,6 +610,139 @@ end
     end
 end
 
+# Expected tags, counters and coordinates are Gmsh 4.15.2's for the same calls.
+@testset "Gmsh GEO transforms, copies of Volumes, splits and compound curves" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        m = gmsh.model;geo = m.geo
+        points() = [m.getValue(d,t,Float64[]) for (d,t) in m.getEntities(0)]
+        counters() = [geo.getMaxTag(d) for d in -2:3]
+        function square(x=0;fresh=true)
+            fresh && gmsh.clear()
+            p = [geo.addPoint(x+a,b,0,0.3) for (a,b) in ((0,0),(1,0),(1,1),(0,1))]
+            c = [geo.addLine(p[i],p[mod1(i+1,4)]) for i in 1:4]
+            return geo.addPlaneSurface([geo.addCurveLoop(c)])
+        end
+        corners = [[0,0,0],[1,0,0],[1,1,0],[0,1,0]]
+        turned = [[cos(0.7) -sin(0.7) 0;sin(0.7) cos(0.7) 0;0 0 1]*p for p in corners]
+        for (move,expected) in (
+                (s->geo.translate(s,1,2,3),[p+[1,2,3] for p in corners]),
+                (s->geo.rotate(s,0,0,0,0,0,1,0.7),turned),
+                (s->geo.dilate(s,0.5,0.5,0,2,3,4),[[2p[1]-0.5,3p[2]-1,0] for p in corners]),
+                (s->geo.mirror(s,1,0,0,-2),[[4-p[1],p[2],0] for p in corners]),
+                (s->geo.symmetrize(s,1,0,0,-2),[[4-p[1],p[2],0] for p in corners]))
+            @test move([(2,square())]) === nothing
+            geo.synchronize()
+            @test points() ≈ expected
+            # The signed boundary names the same Curves.
+            square();geo.synchronize()
+            move(m.getBoundary([(2,1)]));geo.synchronize()
+            @test points() ≈ expected
+        end
+        # What coincides afterwards is one entity, and numbering goes on after it.
+        square();geo.addLine(geo.addPoint(2,0,0),geo.addPoint(2,1,0))
+        geo.translate([(1,5)],-1,0,0)
+        @test counters() == [0,1,4,4,1,0]
+        @test geo.addPoint(7,7,7) == 5 && geo.addLine(1,3) == 5
+        geo.synchronize()
+        @test length(m.getEntities()) == 11
+        @test_throws ArgumentError geo.translate([(0,1),(0,99)],1,0,0)
+        @test_throws ArgumentError geo.translate([(2,-1)],1,0,0)
+        @test points()[1] == [0,0,0]
+        # A swept Volume has no Surface Loop of its own, and can be copied.
+        square();geo.extrude([(2,1)],0,0,1)
+        @test geo.copy([(3,1)]) == [(3,27)]
+        @test counters() == [0,1,110,57,53,27]
+        geo.translate([(3,27)],0,0,1);geo.synchronize()
+        @test [length(m.getEntities(d)) for d in 0:3] == [12,20,11,2]
+        # The copy of a reversed Curve runs backwards.
+        square();copy = only(geo.copy([(1,-2)]));geo.synchronize()
+        @test [m.getValue(1,copy[2],[u]) for u in (0,1)] == [[1,1,0],[1,0,0]]
+        # Splits at control points; a closed curve joins its first and last piece.
+        gmsh.clear()
+        for (x,y) in ((0,0),(2,0),(3,1),(2,2),(0,2));geo.addPoint(x,y,0,0.4);end
+        geo.addSpline([1,2,3,4,5,1]);geo.addPlaneSurface([geo.addCurveLoop([1])])
+        geo.addPhysicalGroup(1,[1],7)
+        @test geo.splitCurve(1,[2,4]) == [8,9]
+        geo.synchronize()
+        @test m.getBoundary([(1,8)],false) == [(0,2),(0,4)]
+        @test m.getBoundary([(2,1)]) == [(1,8),(1,9)]
+        @test m.getEntitiesForPhysicalGroup(1,7) == [8,9]
+        geo.addPolyline([1,2,3,4,5]);geo.addBezier([1,2,3])
+        @test geo.split_curve(10,[3,3,99]) == [12,13]
+        for curve in (11,99,-12);@test_throws ArgumentError geo.splitCurve(curve,[2]);end
+        # Compound curves take points from their members.
+        square()
+        @test [geo.addCompoundSpline([1,2,3]),geo.addCompoundBSpline([1,2]),
+               geo.addCompoundSpline([1,2],3),geo.addCompoundBSpline([1,-4],2,30)] == [5,6,7,30]
+        geo.synchronize()
+        @test counters()[3:4] == [60,30]
+        for (curve,u,x,y) in ((5,0.13,0.39,0),(5,0.77,0.69,1),(6,0.5,0.9916666666666667,0.008333333333333333),
+                (7,0.77,1,0.54),(30,0.13,0.337103,0.002197),(30,0.77,0.232231,0.456533))
+            @test m.getValue(1,curve,[u]) ≈ [x,y,0] atol=1e-14
+        end
+        for (curves,intervals,tag) in (([],5,-1),([1,99],5,-1),([1],-1,-1),([1],5,2))
+            @test_throws ArgumentError geo.addCompoundSpline(curves,intervals,tag)
+        end
+        @test counters()[3:4] == [60,30]
+        # Without layers, too, a swept Surface is the exact sweep of its curve.
+        gmsh.clear()
+        for (x,z) in ((1,0),(2,0.4),(1.5,1));geo.addPoint(x,0,z,0.3);end
+        geo.addSpline([1,2,3]);geo.revolve([(1,1)],0,0,0,0,0,1,1.1);geo.synchronize()
+        x,y,z = m.getValue(2,5,[0.3,0.4])
+        @test [hypot(x,y),0,z] ≈ m.getValue(1,1,[0.3])
+    finally
+        gmsh.finalize()
+    end
+end
+
+@testset "Gmsh GEO calls continue what a script left" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        m = gmsh.model;geo = m.geo
+        square = "Point(1)={0,0,0,.3};Point(2)={1,0,0,.3};Point(3)={1,1,0,.3};Point(4)={0,1,0,.3};\n"*
+            "Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};\n"*
+            "Curve Loop(1)={1,2,3,4};Plane Surface(1)={1};\n"
+        # Entities after the script, and after one more Point and a synchronization.
+        for (edit,next,kept) in (
+                ("Translate{1,2,3}{Surface{1};}",5,()->m.getValue(0,3,Float64[]) == [2,3,3]),
+                ("Extrude{0,0,1}{Surface{1};}",15,()->m.getValue(0,5,Float64[]) == [0,0,1]),
+                ("Symmetry{1,0,0,-1}{Duplicata{Surface{1};}}",15,()->m.getValue(0,5,Float64[]) == [2,0,0]),
+                ("Point(11)={1,0,0};Point(12)={2,0,0};Line(11)={11,12};Coherence;",13,
+                    ()->m.getBoundary([(1,11)],false) == [(0,2),(0,12)]),
+                ("Delete{Surface{1};}Delete{Curve{1};}",5,()->isempty(m.getEntities(2))))
+            mktempdir() do directory
+                path = joinpath(directory,"start.geo");write(path,square*edit*"\n")
+                gmsh.open(path)
+                before = m.getEntities()
+                @test geo.addPoint(9,9,9) == next
+                geo.synchronize()
+                @test m.getEntities() == sort([before;(0,next)])
+                @test kept()
+            end
+        end
+        mktempdir() do directory
+            path = joinpath(directory,"compound.geo")
+            write(path,square*"Compound Spline(10)={1,2} Using 4;\nCompound BSpline(11)={1,2} Using 2;\n")
+            gmsh.open(path)
+            @test length(m.getEntities(0)) == 4+6+2
+            @test m.getValue(1,10,[0.5]) == [1,0,0]
+            @test m.getValue(1,11,[0.5]) ≈ [0.875,0.125,0]
+            # Its Curve Loops, Surfaces and Volumes can be built on. The second
+            # Surface on Loop 1 merges with the first when the Volume moves.
+            write(path,square*"Extrude{0,0,1}{Surface{1};}\n");gmsh.open(path)
+            @test geo.addCurveLoop([1,2,3,4]) == 2 && geo.addPlaneSurface([1]) == 27
+            geo.translate([(3,1)],0,0,5);geo.synchronize()
+            @test [geo.getMaxTag(d) for d in -2:3] == [0,2,14,20,26,1]
+            @test m.getBoundingBox(3,1)[3] ≈ 5 atol=1e-6
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
 @testset "Gmsh OCC positional arguments and retained solids" begin
     gmsh.initialize()
     try
@@ -650,7 +783,8 @@ end
         edges = [occ.addLine(points[i],points[mod1(i+1,4)]) for i in 1:4]
         wire = occ.addWire(edges)
         @test occ.addSurfaceFilling(wire,10) == 10
-        @test occ.addBSplineFilling(wire,11,"Coons") == 11
+        @test occ.addBSplineFilling(wire,11,"Stretch") == 11
+        @test_throws ArgumentError occ.addBSplineFilling(wire,14,"Coons")
         @test occ.addTrimmedSurface(10,[wire],true,12) == 12
         @test occ.getMass(2,12) ≈ 1.
         @test_throws ArgumentError occ.addSurfaceFilling(wire,13,[1])
