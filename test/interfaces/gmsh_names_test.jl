@@ -610,6 +610,72 @@ end
     end
 end
 
+# A script draws a primitive without the kernel. The API and the next script
+# find it there all the same. Tags and counts are Gmsh 4.15.2's.
+@testset "The OpenCASCADE kernel holds the shapes of a script: $name" for (name, text, tags, added, copied, drilled) in (
+        ("box", "Box(7)={0,0,0,1,1,1};", [8, 12, 6, 7], (8, 11, 8, 38), ([(3, 8)], [16, 24, 12, 2]), ([(3, 7)], [15, 21, 7, 1])),
+        ("cylinder", "Cylinder(2)={0,0,0,0,0,1,.5};", [2, 3, 3, 2], (3, 5, 5, 20), ([(3, 3)], [4, 6, 6, 2]), ([(3, 2)], [8, 12, 6, 1])),
+        ("line", "Point(1)={0,0,0};Point(2)={1,0,0};Line(1)={1,2};", [2, 1, 0, 0], (1, 5, 2, 14), ([(1, 2)], [4, 2, 0, 0]), nothing))
+    G = gmsh
+    occ = G.model.occ
+    counts() = [length(G.model.getEntities(d)) for d in 0:3]
+    function with_script(f)
+        G.initialize()
+        try
+            G.option.setNumber("General.Terminal", 0)
+            mktempdir() do directory
+                write(joinpath(directory, "a.geo"), "SetFactory(\"OpenCASCADE\");\n$text\n")
+                G.open(joinpath(directory, "a.geo")); f(directory)
+            end
+        finally
+            G.finalize()
+        end
+    end
+    top = findlast(>(0), tags) - 1
+    with_script() do _
+        @test sort(occ.getEntities()) == sort(G.model.getEntities()) && [occ.getMaxTag(d) for d in 0:3] == tags
+        new = (occ.addSphere(.5, .5, .5, .4), occ.addPoint(2, 2, 2), occ.addDisk(3, 3, 3, 1, 1)); occ.synchronize()
+        @test (new..., length(G.model.getEntities())) == added
+    end
+    with_script() do _
+        made = occ.copy(occ.getEntities(top)); occ.synchronize()
+        @test (made, counts()) == copied
+    end
+    drilled === nothing || with_script() do _
+        left, _ = occ.cut(occ.getEntities(3), [(3, occ.addSphere(.5, .5, .5, .6))]); occ.synchronize()
+        @test (left, counts()) == drilled
+    end
+    drilled === nothing || with_script() do directory
+        # The second script moves the shape of the first and draws beside it.
+        write(joinpath(directory, "b.geo"), "SetFactory(\"OpenCASCADE\");\nBox($(tags[4]+1))={5,0,0,1,1,1};\nTranslate{0,0,9}{Volume{$(tags[4])};}\n")
+        G.merge(joinpath(directory, "b.geo"))
+        @test last.(G.model.getEntities(3)) == [tags[4], tags[4] + 1] && G.model.getBoundingBox(3, tags[4])[3] == 9
+    end
+end
+
+@testset "Empty and mixed lists do nothing, as in Gmsh" begin
+    G = gmsh
+    G.initialize()
+    try
+        G.option.setNumber("General.Terminal", 0)
+        occ = G.model.occ
+        occ.addBox(0, 0, 0, 1, 1, 1); occ.synchronize()
+        none = Tuple{Int,Int}[]
+        occ.translate(none, 1, 0, 0); occ.rotate(none, 0, 0, 0, 0, 0, 1, 1); occ.dilate(none, 0, 0, 0, 2, 2, 2)
+        occ.mirror(none, 1, 0, 0, 0); occ.symmetrize(none, 1, 0, 0, 0); occ.affineTransform(none, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0])
+        occ.synchronize(); G.model.mesh.setSize(none, 1)
+        @test G.model.getBoundingBox(-1, -1) == (0, 0, 0, 1, 1, 1)
+        # A group without members reserves its tag and is not listed.
+        @test (G.model.addPhysicalGroup(3, Int[]), G.model.addPhysicalGroup(3, Int[], 7), G.model.addPhysicalGroup(3, [1])) == (1, 7, 8)
+        @test G.model.getPhysicalGroups() == [(3, 8)]
+        # Only the Points take the size.
+        G.model.mesh.setSize(G.model.getEntities(), 0.5); G.model.mesh.generate(1)
+        @test length(G.model.mesh.getElementsByType(1)[1]) == 24
+    finally
+        G.finalize()
+    end
+end
+
 @testset "Gmsh OCC positional arguments and retained solids" begin
     gmsh.initialize()
     try

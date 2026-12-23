@@ -1609,6 +1609,14 @@ _gmsh_add_physical_group(dim,tags;tag=-1,name="")=_add_physical_group(dim,tags,t
 function _add_physical_group(dim,tags,tag,name,zero_literal)
     return _with_groups() do m
         automatic=tag isa Integer && !(tag isa Bool) && (tag<0 || (!zero_literal && tag==0))
+        if isempty(tags)
+            # Gmsh reserves the tag and lists no group without members.
+            Model._dimension(dim,"API.model.add_physical_group")
+            id=automatic ? m.physical_tag_max+1 :
+                Model._tag(tag,"API.model.add_physical_group",dim)
+            m.physical_tag_max=max(m.physical_tag_max,id)
+            return id
+        end
         !automatic && haskey(m.meshing.native_geo_kernel.pending_physicals,(dim,tag)) &&
             throw(ArgumentError("API.model.add_physical_group: Physical($dim,$tag) already exists"))
         if zero_literal && tag isa Integer && !(tag isa Bool) && tag==0
@@ -9275,10 +9283,11 @@ function _set_size(dim_tags,size)
             "$caller: entity dimensions must be integers"))
         dimension isa Bool && throw(ArgumentError(
             "$caller: entity dimensions must not be Bool"))
-        dimension==0 || throw(ArgumentError(
-            "$caller: only dimension-0 Point entities are supported"))
-        push!(point_tags,pair[2])
+        # Only Points hold a size. Gmsh skips other entities, so that
+        # `setSize(getEntities(), h)` works.
+        dimension==0 && push!(point_tags,pair[2])
     end
+    isempty(point_tags) && return nothing
     return _with_model() do current
         set_point_mesh_size!(current,point_tags,size)
     end

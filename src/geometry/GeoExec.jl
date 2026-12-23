@@ -1203,6 +1203,7 @@ function execute_geo(path::AbstractString; mesh_dim::Integer=0,
         (record.kind!==:comment || record.pending) &&
             _geo_yyerror!(context,"syntax error ()")
     end
+    _geo_occ_record_unbound!(model,allocator_state)
     # End-of-parse `synchronize` — the raw physical-group records materialize
     # into the observable view (`m.physical`), forwarding-declared members
     # resolve, and unknown members warn once.
@@ -10280,11 +10281,27 @@ function _geo_exec_set_factory!(raw::AbstractString,m::GeoModel,
         all(iszero,m.occ_kernel.maxima) ? _geo_first_entity_base(context) : 0
     _geo_allocator_set_factory!(allocator_state,factory,base)
     m.next_tag .= max.(m.next_tag,base)
+    _geo_occ_record_unbound!(m,allocator_state)
+    return nothing
+end
+
+# The entities made under the OpenCASCADE factory that its kernel does not hold
+# yet: a script binds a shape when an operation needs it, not when it draws it.
+function _geo_occ_record_unbound!(m::GeoModel,allocator_state)
     unbound=empty!(m.occ_kernel.unbound)
     for (dim,live) in enumerate((allocator_state.live_occ_points,allocator_state.live_occ_curves,
                                  allocator_state.live_occ_surfaces,allocator_state.live_occ_volumes)),tag in live
         haskey(m.occ_kernel.bindings,(dim-1,tag)) || push!(unbound,(dim-1,tag))
     end
+    return nothing
+end
+
+# Bind them all: `gmsh.model.occ` works on the kernel alone.
+function _geo_occ_bind_unbound!(m::GeoModel,caller::AbstractString)
+    kernel=_geo_occ_prepare_kernel!(m)
+    _geo_occ_bind_entities!(m,sort!(collect(kernel.unbound);by=entity->(-entity[1],entity[2])),
+        kernel,caller)
+    empty!(kernel.unbound)
     return nothing
 end
 

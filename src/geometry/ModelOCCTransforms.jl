@@ -509,6 +509,7 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
             "$caller: Unknown OpenCASCADE entity of dimension $d with tag $tg"))
         push!(entries,(d,tg,id))
     end
+    isempty(entries) && return nothing
     union=_model_occ_closure(kernel,[id for (_,_,id) in entries])
     converted=_model_occ_affine_prepare!(m,kernel,union,
         Tuple{Int,Int}[(d,tg) for (d,tg,_) in entries],t,caller)

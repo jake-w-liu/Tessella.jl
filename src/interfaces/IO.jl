@@ -3532,16 +3532,20 @@ function _geo_allocator_resync_model!(state::_GeoTagAllocatorState,m)
     live_o=(state.live_occ_points,state.live_occ_curves,
             state.live_occ_surfaces)
     occ=state.factory==:opencascade
-    for k in 1:3
-        intersect!(live_b[k],mtags[k]);intersect!(live_o[k],mtags[k])
-        union!(occ ? live_o[k] : live_b[k],
-               setdiff(mtags[k],live_b[k],live_o[k]))
+    # An untracked entity of an earlier script or of the API says itself
+    # whether it belongs to the OpenCASCADE kernel.
+    kernel=m.occ_kernel
+    join!(built,opencascade,tags,dim)=begin
+        intersect!(built,tags);intersect!(opencascade,tags)
+        for tag in setdiff(tags,built,opencascade)
+            push!(occ || haskey(kernel.bindings,(dim,tag)) || (dim,tag) in kernel.unbound ?
+                opencascade : built,tag)
+        end
     end
-    vtags=Set{Int}(keys(m.volumes))
-    intersect!(state.live_builtin_volumes,vtags)
-    intersect!(state.live_occ_volumes,vtags)
-    union!(occ ? state.live_occ_volumes : state.live_builtin_volumes,
-           setdiff(vtags,state.live_builtin_volumes,state.live_occ_volumes))
+    for k in 1:3
+        join!(live_b[k],live_o[k],mtags[k],k-1)
+    end
+    join!(state.live_builtin_volumes,state.live_occ_volumes,Set{Int}(keys(m.volumes)),3)
     empty!(state.volume_boundaries)
     for (t,shells) in m.volumes
         isempty(shells) && continue
