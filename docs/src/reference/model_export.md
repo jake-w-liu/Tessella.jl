@@ -71,10 +71,12 @@ The filename extension is case insensitive. [Import](model_import.md) and
 | Model script | `.geo_unrolled` | The built-in geometry, physical groups and size fields as an unrolled GEO script |
 | Options | `.opt` | The options that differ from their defaults, as GEO statements |
 
-PLOT3D (`.p3d`) needs structured grids and CELUM (`.celum`) needs surface
-normals and principal curvatures. The mesh available to `API.write` lacks
-those records, so both requests fail before writing. Unsupported extensions
-also fail, including `.msh1`, `.msh3`, `.msh40`, `.ply`, `.iges` and `.brep`.
+PLOT3D (`.p3d`) files have the structured grids of the transfinite Surfaces
+and Volumes. The request fails if there are none. CELUM (`.celum`) makes two
+files: `<name>.celum_f` with the triangles, and `<name>.celum_s` with their
+nodes, normals and principal curvatures, which need a geometry. Unsupported
+extensions fail before writing, including `.msh1`, `.msh3`, `.msh40`, `.ply`,
+`.iges` and `.brep`.
 
 ## Select elements
 
@@ -109,6 +111,11 @@ negative value the last decimal digit stands for points, the one before it for
 curves, and so on. A digit 1 writes the groups of that dimension. For Abaqus, a
 digit 2 in `Mesh.SaveGroupsOfNodes` writes a node set for each entity, and a
 digit 0 in `Mesh.SaveGroupsOfElements` leaves out the elements of that dimension.
+
+TOCHNOG files list the elements of the groups, and `Mesh.SaveGroupsOfNodes` adds
+their nodes in the same way. For LS-DYNA and Radioss that option is a sum: 2
+lists the elements of the groups and 1 their nodes. These two formats have lines
+only for curves in a group, since other lines would be beams along the edges.
 
 `Mesh.SaveElementTagType` chooses the number stored with each Nastran, Medit and
 Iridium element: its elementary entity (1, the default), the first physical

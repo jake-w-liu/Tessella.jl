@@ -2312,7 +2312,9 @@ function _session_main(files,preludes,numeric_options;
                 mktempdir(parent) do staging
                     tmpname=joinpath(staging,"mesh"*output_format)
                     API.write(tmpname)
-                    Base.rename(tmpname,destination)
+                    for suffix in (output_format==".celum" ? ("_f","_s") : ("",))
+                        Base.rename(tmpname*suffix,destination*suffix)
+                    end
                 end
             else
                 API.write(destination)

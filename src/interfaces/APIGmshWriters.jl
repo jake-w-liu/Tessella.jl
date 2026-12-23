@@ -1,6 +1,7 @@
 # Gmsh 4.15.2's mesh writers for the foreign formats, ported line by line
 # (GModel::writeSU2, writeBDF, writeUNV, writeMESH, writeINP, writeVTK,
-# writeSTL and the MVertex/MElement write* methods they call), so that
+# writeSTL, writeVRML, writeTOCHNOG, writeCELUM, writeP3D and the
+# MVertex/MElement write* methods they call), so that
 # `API.write` produces the bytes Gmsh writes for the same model. They read the
 # export projection `_model_export_mesh` builds, which already holds only the
 # saved cells (physical selection or Mesh.SaveAll) and carries the entity
@@ -71,7 +72,8 @@ end
 function _gw_writes(msh,extension)
     extension==".unv" && return haskey(IO._UNV_WRITE_TABLE,msh)
     extension==".vtk" && return true
-    extension==".stl" && return haskey(_GW_RANK,msh_family(msh))
+    extension in (".stl",".wrl",".vrml",".dat",".celum",".p3d") &&
+        return haskey(_GW_RANK,msh_family(msh))
     table=extension==".su2" ? _GW_SU2 : extension==".inp" ? _GW_INP :
         extension==".mesh" ? _GW_MESH : _GW_BDF
     return haskey(table,msh)
@@ -655,6 +657,377 @@ function _gmsh_write_stl(path,m::MixedMesh,model;mode=0,save_all=false,binary::B
             end
         else
             _gw_stl_solid(io,v,faces,"Created by Gmsh",binary)
+        end
+    end
+end
+
+# ── VRML 1.0 ────────────────────────────────────────────────────────────────
+# The nodes of a line, triangle or quadrangle along its boundary. Gmsh lists
+# the corners first, which makes the polygon of a quadratic cell cross itself.
+function _gw_boundary_nodes(msh::Int)
+    spec=msh_spec(msh);inner=spec.order-1
+    spec.family===:lin && return [1;3:2+inner;2]
+    corners=spec.family===:tri ? 3 : 4
+    return reduce(vcat,[k;corners+(k-1)*inner+1:corners+k*inner] for k in 1:corners)
+end
+
+# Gmsh numbers the nodes of volumes last, so the file can leave them out.
+function _gmsh_write_wrl(path,m::MixedMesh,memberships;save_all::Bool=false)
+    v=_gmsh_writer_view(m,memberships)
+    index,_=_gw_index(v;renumber=true)
+    save_all|=all(isempty,v.physicals)
+    order=[msh_dimension(msh) in (1,2) ? _gw_boundary_nodes(msh) : Int[] for msh in v.types]
+    _gw_open(path,"API.write") do io
+        print(io,"#VRML V1.0 ascii\n#created by Gmsh\nCoordinate3 {\n  point [\n")
+        for (e,rows) in zip(v.entities,v.nodes),row in rows
+            e[1]<3 && index[row]>0 || continue
+            _gw_xyz(io,m,row);print(io,",\n")
+        end
+        print(io,"  ]\n}\n")
+        for (i,e) in enumerate(v.entities)
+            e[1] in (1,2) && (save_all || !isempty(v.physicals[i])) || continue
+            print(io,e[1]==1 ? "DEF Curve$(e[2]) IndexedLineSet" :
+                "DEF Surface$(e[2]) IndexedFaceSet"," {\n  coordIndex [\n")
+            for c in v.cells[i]
+                for k in order[c[1]]
+                    _gw_int(io,index[_gw_vertex(v,c,k)]-1);Base.write(io,UInt8(','))
+                end
+                print(io,"-1,\n")
+            end
+            print(io,"  ]\n}\n")
+        end
+    end
+end
+
+# ── Tochnog ─────────────────────────────────────────────────────────────────
+const _GW_DAT_HEADER="""
+(----Tochnog Input File Created by Gmsh Version 2.13.1 ----)
+ 
+(**EDIT OR MODIFY THE ENTRIES BELOW AS REQUIRED**)
+echo  -yes 
+number of space dimensions (add number here) 
+derivatives 
+materi_velocity 
+materi_displacement 
+materi_strain_total  
+materi_stress  
+condif_temperature 
+number_of_integration_points (add number here) 
+end_initia 
+options_element_dof -yes  
+
+(----------------Nodes----------------)
+
+"""
+const _GW_DAT_GROUPS="""
+
+( +------------+---------Physical Groups Section----------+------------+
+
+- In Tochnog use Physical Groups to define 'element_group' entities to  -
+- identify materials, and groups of nodes to apply boundary conditions -)
+
+(- For example, groups of ELEMENTS chosen using gmsh 'physical groups' can be used as follows)
+(- element_group  -ra INSERT HERE GROUP OF ELEMENTS SAVED WITH GMSH -ra  Material number)
+
+(- For example, groups of nodes chosen using gmsh 'physical groups' can be used as follows)
+(- bounda_unknown 0  -ra INSERT HERE GROUP OF NODES SAVED WITH GMSH -ra   -velx -vely )
+(- bounda_time 0      0.000      0.000 1000000.000      0.000 )
+
+( +------------+---------Physical Groups Section----------+------------+
+"""
+
+function _gmsh_write_dat(path,m::MixedMesh,physical_names,memberships;groups_of_nodes::Int=0)
+    v=_gmsh_writer_view(m,memberships)
+    index,_=_gw_index(v;renumber=false)
+    dim=maximum(first,v.entities;init=0)
+    # Gmsh writes the cells of the model's dimension, and none at all for the
+    # surface mesh of a solid.
+    meshed=maximum((e[1] for (e,cells) in zip(v.entities,v.cells) if !isempty(cells));init=0)
+    IO._warn_unnamed_cells("API.write",m,msh->haskey(IO._TOCHNOG_CELLS,msh);dim=meshed)
+    function list(io,numbers)
+        for (n,number) in enumerate(numbers)
+            n>1 && (n-1)%10==0 && Base.write(io,UInt8('\n'))
+            _gw_int(io,number);Base.write(io,UInt8(' '))
+        end
+        Base.write(io,UInt8('\n'))
+    end
+    _gw_open(path,"API.write") do io
+        print(io,_GW_DAT_HEADER)
+        for rows in v.nodes,row in rows
+            index[row]<0 && continue
+            print(io,"node ");_gw_int(io,index[row])
+            for axis in 1:dim;Base.write(io,UInt8(' '));_gw_g(io,m.coords[axis,row]);end
+            Base.write(io,UInt8('\n'))
+        end
+        print(io,"\n(++++++++++++++ E L E M E N T S ++++++++++++++)\n\n")
+        for (i,e) in enumerate(v.entities),c in v.cells[i]
+            name,order=e[1]==meshed ? get(IO._TOCHNOG_CELLS,_gw_type(v,c),("",Int[])) : ("",Int[])
+            isempty(name) && continue
+            print(io,"element ");_gw_int(io,_gw_elem_tag(m,c));print(io,' ',name,' ')
+            for k in order
+                Base.write(io,UInt8(' '));_gw_int(io,index[_gw_vertex(v,c,k)])
+            end
+            Base.write(io,UInt8('\n'))
+        end
+        print(io,_GW_DAT_GROUPS)
+        for dim in 1:3,(tag,members) in _gw_physical_groups(v,dim)
+            print(io,"\n(Element sets ===> 'element_group' to identify DIFFERENT MATERIALS =",
+                _gw_physical_name(physical_names,dim,tag),")\n")
+            list(io,(_gw_elem_tag(m,c) for i in members for c in v.cells[i]))
+        end
+        for dim in 0:3
+            _gw_saves_groups(groups_of_nodes,dim) || continue
+            for (tag,members) in _gw_physical_groups(v,dim)
+                print(io,"\n(Node sets ===> Used to set BOUNDARY CONDITIONS in Tochnog =",
+                    _gw_physical_name(physical_names,dim,tag),")\n\n")
+                list(io,(index[row] for row in _gw_group_nodes(v,members)))
+            end
+        end
+    end
+end
+
+# ── CELUM ───────────────────────────────────────────────────────────────────
+# `<path>_f` has the triangles, `<path>_s` their corners: position, normal,
+# the smaller and the larger principal curvature and their directions. A node
+# is listed again for each Surface.
+function _gmsh_write_celum(path,m::MixedMesh,model;old_ruled_surface::Bool=false)
+    v=_gmsh_writer_view(m)
+    faces=[(e[2],[c for c in v.cells[i] if _gw_family(v,c)===:tri])
+           for (i,e) in enumerate(v.entities) if e[1]==2]
+    filter!(face->!isempty(face[2]),faces)
+    corners=[unique(_gw_vertex(v,c,k) for c in cells for k in 1:3) for (_,cells) in faces]
+    points=map(zip(faces,corners)) do ((tag,_),rows)
+        parameters=model_parametrization(model,2,tag,vec(m.coords[:,rows]);old_ruled_surface)
+        largest,smallest,first_direction,second_direction=
+            model_principal_curvatures(model,tag,parameters)
+        [m.coords[:,rows];
+         reshape(model_normal(model,tag,parameters;old_ruled_surface),3,:);
+         reshape(smallest,1,:);reshape(largest,1,:);
+         reshape(second_direction,3,:);reshape(first_direction,3,:)]
+    end
+    _gw_open(path*"_f","API.write") do io
+        print(io,sum(face->length(face[2]),faces;init=0),"\n\n")
+        triangle=node=0
+        for ((tag,cells),rows) in zip(faces,corners)
+            position=Dict(row=>node+k for (k,row) in enumerate(rows));node+=length(rows)
+            for c in cells
+                _gw_int(io,triangle+=1);print(io," \"face ",tag,'"')
+                for k in 1:3
+                    Base.write(io,UInt8(' '));_gw_int(io,position[_gw_vertex(v,c,k)])
+                end
+                print(io,"\n\n")
+            end
+        end
+    end
+    _gw_open(path*"_s","API.write") do io
+        print(io,sum(length,corners;init=0)," 1\n\n")
+        node=0
+        for values in points,column in eachcol(values)
+            _gw_int(io,node+=1)
+            for value in column;Base.write(io,UInt8(' '));_gw_number(io,value);end
+            print(io,"\n\n")
+        end
+    end
+end
+
+# ── PLOT3D ──────────────────────────────────────────────────────────────────
+# The grids of the transfinite Surfaces and Volumes. Gmsh keeps them from the
+# meshing (`transfinite_vertices`). Here the cells give them back, so the file
+# has the nodes of the current mesh.
+struct _GwGrids{T}
+    view::_GmshWriterView
+    model::T
+    index::Dict{Tuple{Int,Int},Int}
+    head::Vector{Int32}             # per node: the last corner of a cell at it,
+    link::Vector{Int32}             # and per corner the one before it
+    placed::BitVector               # nodes that have a place in the grid
+end
+_GwGrids(v::_GmshWriterView,model)=_GwGrids(v,model,
+    Dict(e=>i for (i,e) in enumerate(v.entities)),zeros(Int32,length(v.node_tags)),Int32[],
+    falses(length(v.node_tags)))
+
+_gw_curves(model,surface)=[abs(c) for loop in model.surfaces[surface] for c in model.loops[loop]
+                           if !(abs(c) in model.meshing.degenerated)]
+function _gw_point_row(g::_GwGrids,point)
+    i=get(g.index,(0,Int(point)),0)
+    return i==0 || isempty(g.view.nodes[i]) ? Int32(0) : first(g.view.nodes[i])
+end
+_gw_line_cells(g::_GwGrids,curve)=
+    (i=get(g.index,(1,Int(curve)),0);i==0 ? Tuple{Int32,Int32}[] : g.view.cells[i])
+
+# The nodes around a Surface, or nothing if its Curves make no simple ring.
+function _gw_ring(g::_GwGrids,surface)
+    neighbors=Dict{Int32,Vector{Int32}}()
+    for curve in _gw_curves(g.model,surface),c in _gw_line_cells(g,curve)
+        a=_gw_vertex(g.view,c,1);b=_gw_vertex(g.view,c,2)
+        push!(get!(()->Int32[],neighbors,a),b);push!(get!(()->Int32[],neighbors,b),a)
+    end
+    (isempty(neighbors) || any(near->length(near)!=2,values(neighbors))) && return nothing
+    ring=Int32[first(keys(neighbors))];push!(ring,neighbors[ring[1]][1])
+    while true
+        a,b=neighbors[ring[end]];next=a==ring[end-1] ? b : a
+        next==ring[1] && break
+        push!(ring,next)
+    end
+    return length(ring)==length(neighbors) ? ring : nothing
+end
+
+# `findTransfiniteCorners` of a Surface, as node rows.
+function _gw_surface_corners(g::_GwGrids,surface)
+    spec=get(g.model.meshing.transfinite_surfaces,surface,nothing)
+    spec===nothing || isempty(spec.corners) || return Int32[_gw_point_row(g,p) for p in spec.corners]
+    signed=[c for loop in g.model.surfaces[surface] for c in g.model.loops[loop]
+            if !(abs(c) in g.model.meshing.degenerated)]
+    points,_=Model._transfinite_chained_tri(g.model,signed,[NTuple{3,Float64}[] for _ in signed],
+        surface,"API.write")
+    # The sides at the first corner of a triangle must be equally long.
+    if length(points)==3
+        side(a,b)=length(_gw_line_cells(g,only(abs(c) for c in signed
+            if minmax(g.model.curves[abs(c)]...)==minmax(a,b))))
+        side(points[1],points[2])==side(points[3],points[1]) || (points=circshift(points,-1))
+    end
+    return Int32[_gw_point_row(g,p) for p in points]
+end
+
+# The grid of a Surface: the first index runs from corner 1 to 2, the second
+# from 2 to 3. With three corners the first row is corner 1 alone. Nothing if
+# the cells form no such grid.
+function _gw_surface_grid(g::_GwGrids,surface,corners,ring=_gw_ring(g,surface))
+    ring===nothing && return nothing
+    start=findfirst(==(corners[1]),ring)
+    start===nothing && return nothing
+    ring=circshift(ring,1-start);n=length(ring)
+    second=findnext(in(corners),ring,2)
+    second===nothing && return nothing
+    ring[second]==corners[2] || reverse!(ring,2)
+    at=findall(in(corners),ring)
+    length(at)==length(corners) || return nothing
+    L=at[2]-at[1];H=at[3]-at[2];three=length(corners)==3
+    (three ? n==2L+H : length(corners)==4 && at[4]-at[3]==L && n==2L+2H) || return nothing
+    grid=zeros(Int32,L+1,H+1)
+    for i in 0:L;grid[i+1,1]=ring[i+1];grid[i+1,H+1]=ring[mod1(2L+H-i+1,n)];end
+    for j in 0:H;grid[L+1,j+1]=ring[L+j+1];grid[1,j+1]=ring[three ? 1 : mod1(2L+2H-j+1,n)];end
+    # The nodes of `Mesh.TransfiniteTri` form a triangle; the rest of each row
+    # is its last node.
+    three && L==H && g.model.meshing.transfinite_tri==1 &&
+        for i in 2:L,j in i:H;grid[i,j]=grid[i,H+1];end
+    return _gw_fill_grid!(grid,g,(2,surface)) ? grid : nothing
+end
+
+const _GW_CORNERS=Dict(:pnt=>1,:lin=>2,:tri=>3,:qua=>4,:tet=>4,:hex=>8,:pri=>6,:pyr=>5)
+const _GW_HEX_SIDES=((1,2,6,5),(2,3,7,6),(4,3,7,8),(1,4,8,5),(1,2,3,4),(5,6,7,8))
+
+function _gw_volume_grid(g::_GwGrids,volume)
+    model=g.model
+    faces=[abs(s) for s in Model._model_volume_boundary_surfaces(model,volume,"API.write")]
+    points=model.meshing.transfinite_volumes[volume]
+    s=if !isempty(points)
+        Int32[_gw_point_row(g,p) for p in points]
+    else
+        triangle(f)=(spec=get(model.meshing.transfinite_surfaces,f,nothing);
+            length(_gw_curves(model,f))==3 || spec!==nothing && length(spec.corners)==3)
+        first_face=length(faces)==5 ? findfirst(triangle,faces) : 1
+        first_face===nothing && return nothing
+        bottom=_gw_surface_corners(g,faces[first_face])
+        # The other end of the one Curve that leaves the bottom at a corner.
+        up=setdiff(reduce(vcat,_gw_curves.(Ref(model),faces)),_gw_curves(model,faces[first_face]))
+        top=map(bottom) do row
+            for curve in up
+                a,b=_gw_point_row.(Ref(g),model.curves[curve])
+                (a==row || b==row) && return a==row ? b : a
+            end
+            return Int32(0)
+        end
+        [bottom;top]
+    end
+    length(s)==6 && (s=s[[1,2,3,1,4,5,6,4]])
+    length(s)==8 && all(>(0),s) || return nothing
+    rings=[_gw_ring(g,f) for f in faces]
+    sides=map(_GW_HEX_SIDES) do side
+        corners=unique(s[k] for k in side)
+        length(corners)<3 && return Matrix{Int32}(undef,0,0)      # an edge of a prism
+        k=findfirst(ring->ring!==nothing && all(in(ring),corners),rings)
+        k===nothing ? nothing : _gw_surface_grid(g,faces[k],corners,rings[k])
+    end
+    any(isnothing,sides) && return nothing
+    front,right,back,left,bottom,top=sides;prism=isempty(left)
+    L,M=size(bottom);N=size(front,2)
+    size(top)==(L,M) && size(front)==size(back)==(L,N) && size(right)==(M,N) &&
+        (prism || size(left)==(M,N)) || return nothing
+    grid=zeros(Int32,L,M,N)
+    for k in 1:N,j in 1:M
+        grid[1,j,k]=prism ? front[1,k] : left[j,k];grid[L,j,k]=right[j,k]
+    end
+    for k in 1:N,i in 1:L;grid[i,1,k]=front[i,k];grid[i,M,k]=back[i,k];end
+    for j in 1:M,i in 1:L;grid[i,j,1]=bottom[i,j];grid[i,j,N]=top[i,j];end
+    prism && L==M && model.meshing.transfinite_tri==1 &&
+        for k in 2:N-1,i in 2:L-1,j in i:M-1;grid[i,j,k]=grid[i,M,k];end
+    return _gw_fill_grid!(grid,g,(3,volume)) ? grid : nothing
+end
+
+# Places the inner nodes. Of the corners of each grid cell only the last one is
+# missing: it is the one node without a place in a mesh cell that otherwise has
+# corners of this grid cell, not all on one of the sides through the last one
+# (such a cell may be a neighbor's).
+function _gw_fill_grid!(grid::Array{Int32,D},g::_GwGrids,entity) where D
+    v=g.view;cells=v.cells[g.index[entity]]
+    count=Int[_GW_CORNERS[msh_family(msh)] for msh in v.types]
+    resize!(g.link,8*length(cells))
+    for (n,c) in enumerate(cells),k in 1:count[c[1]]
+        node=_gw_vertex(v,c,k);slot=8(n-1)+k;g.link[slot]=g.head[node];g.head[node]=slot
+    end
+    for node in grid;node>0 && (g.placed[node]=true);end
+    # The bits of a step's number less one tell the axes it goes back on.
+    steps=CartesianIndices(ntuple(_->0:1,D));complete=true
+    for at in CartesianIndices(ntuple(axis->2:size(grid,axis)-1,D))
+        grid[at]==0 || continue
+        slot=g.head[grid[at-steps[2]]]
+        while slot!=0
+            c=cells[(slot-1)÷8+1];slot=g.link[slot]
+            node=Int32(0);unplaced=0;back=0;fits=true
+            for k in 1:count[c[1]]
+                corner=_gw_vertex(v,c,k)
+                g.placed[corner] || (node=corner;unplaced+=1;continue)
+                found=false
+                for (n,step) in enumerate(steps)
+                    grid[at-step]==corner && (found=true;back|=n-1)
+                end
+                fits&=found
+            end
+            fits && unplaced==1 && back==2^D-1 || continue
+            grid[at]=node;g.placed[node]=true
+            break
+        end
+        grid[at]==0 && (complete=false;break)
+    end
+    for c in cells,k in 1:count[c[1]]
+        node=_gw_vertex(v,c,k);g.head[node]=0;g.placed[node]=false
+    end
+    for node in grid;node>0 && (g.placed[node]=false);end
+    return complete
+end
+
+function _gmsh_write_p3d(path,m::MixedMesh,model,memberships;save_all::Bool=false)
+    v=_gmsh_writer_view(m,memberships);g=_GwGrids(v,model)
+    save_all|=all(isempty,v.physicals)
+    grids=Array{Int32,3}[]
+    for (i,(dim,tag)) in enumerate(v.entities)
+        specs=dim==2 ? model.meshing.transfinite_surfaces :
+            dim==3 ? model.meshing.transfinite_volumes : continue
+        haskey(specs,tag) && !isempty(v.cells[i]) && (save_all || !isempty(v.physicals[i])) || continue
+        grid=dim==2 ? _gw_surface_grid(g,tag,_gw_surface_corners(g,tag)) : _gw_volume_grid(g,tag)
+        grid===nothing && throw(ArgumentError("API.write: the cells of transfinite " *
+            "$(dim==2 ? "Surface" : "Volume")[$tag] form no structured grid, as PLOT3D files need"))
+        push!(grids,reshape(grid,size(grid,1),size(grid,2),size(grid,3)))
+    end
+    isempty(grids) && throw(ArgumentError("API.write: PLOT3D files have the grids of transfinite " *
+        "Surfaces and Volumes, and there are none to save"))
+    _gw_open(path,"API.write") do io
+        println(io,length(grids))
+        for grid in grids;println(io,join(size(grid),' '));end
+        for grid in grids,axis in 1:3,k in axes(grid,3),j in axes(grid,2)
+            for i in axes(grid,1);_gw_g(io,m.coords[axis,grid[i,j,k]]);Base.write(io,UInt8(' '));end
+            Base.write(io,UInt8('\n'))
         end
     end
 end

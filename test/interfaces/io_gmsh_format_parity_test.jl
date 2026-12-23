@@ -418,9 +418,10 @@ end
                 for extension in extensions
                     out = joinpath(dir, "api", "x" * extension); API.write(out)
                     saved, written = read(joinpath(dir, "saved", "x" * extension), String), read(out, String)
-                    # The INP heading is the path of the file.
-                    extension == ".inp" && (saved = replace(saved, r"^ .*x\.inp$"m => "");
-                                            written = replace(written, r"^ .*x\.inp$"m => ""))
+                    # The heading of INP and KEY files is the path of the file.
+                    heading = r"^ .*x\.(inp|key)$"m
+                    extension in (".inp", ".key") && (saved = replace(saved, heading => "");
+                                                      written = replace(written, heading => ""))
                     @test saved == written
                 end
             finally
@@ -735,7 +736,10 @@ const SIGNED_GROUPS = """
     for line in eachline(joinpath(@__DIR__, "..", "fixtures", "gmsh_foreign_writers.txt"))
         startswith(line, "==== ") ? (section = fixture[line[6:end]] = String[]) : push!(section, line)
     end
-    settings = ("p" => "Mesh.BdfFieldFormat = 0; Mesh.SaveElementTagType = 2;",
+    settings = ("c" => "Mesh.SaveGroupsOfNodes = 1;",
+                "d" => "Mesh.SaveGroupsOfNodes = 2;",
+                "e" => "Mesh.SaveGroupsOfNodes = 2;",
+                "p" => "Mesh.BdfFieldFormat = 0; Mesh.SaveElementTagType = 2;",
                 "q" => "Mesh.SaveElementTagType = 2;",
                 "r" => "Mesh.BdfFieldFormat = 2; Mesh.SaveElementTagType = 3;",
                 "s" => "Mesh.SaveElementTagType = 2;",
@@ -750,12 +754,19 @@ const SIGNED_GROUPS = """
             for name in names
                 script *= "$defaults $(get(Dict(settings), name[1:1], "")) Save \"$name\";\n"
             end
-            script *= "Save \"corners$order.stl\";\n"
+            script *= "Save \"corners$order.stl\"; Save \"quadratic.wrl\";\n" *
+                "Mesh.SaveGroupsOfNodes = 1; Save \"nodes.key\"; Save \"nodes.rad\";\n"
             geo = joinpath(dir, "signed$order.geo"); write(geo, script)
-            @test isempty(Tessella.execute_geo(geo).errors)
+            # Tochnog has no prisms.
+            logs = order == 1 ? ((:warn, r"the format has no Prism 6 cells, 1 left out"),) : ()
+            @test isempty((@test_logs logs... match_mode = :any Tessella.execute_geo(geo)).errors)
             for name in names
                 lines = [rstrip(line) for line in eachline(joinpath(dir, name))]
-                endswith(name, r"\.inp|\.vtk") && (lines[2] = "-")
+                for (extension, k) in (".inp" => 2, ".vtk" => 2, ".key" => 4, ".rad" => 6)
+                    endswith(name, extension) && (lines[k] = "-")
+                end
+                # Tochnog's own order of the nodes, where Gmsh goes around the faces.
+                replace!(line -> replace(line, "-hex8  4 5 7 6 11 12 14 13" => "-hex8  4 5 6 7 11 12 13 14"), lines)
                 @testset "$name" begin
                     @test lines == fixture[name]
                 end
@@ -764,6 +775,68 @@ const SIGNED_GROUPS = """
         # A quadratic mesh gives the facets of its corners (Gmsh leaves out
         # half of each 8-node quadrangle).
         @test read(joinpath(dir, "corners2.stl"), String) == read(joinpath(dir, "corners1.stl"), String)
+        # The polygon of a quadratic cell goes along its edges (Gmsh lists the
+        # corners first, so that the polygon crosses itself).
+        text = read(joinpath(dir, "quadratic.wrl"), String)
+        points = [parse.(Float64, split(m[1])) for m in eachmatch(r"^(\S+ \S+ \S+),$"m, text)]
+        polygons = [parse.(Int, split(chopsuffix(line, ",-1,"), ',')) .+ 1 for line in split(text, '\n') if endswith(line, ",-1,")]
+        @test sort(length.(polygons)) == [3, 3, 6, 8]
+        for polygon in filter(cell -> length(cell) > 3, polygons), k in 2:2:length(polygon)
+            @test points[polygon[k]] ≈ (points[polygon[k-1]] + points[polygon[mod1(k+1, end)]]) / 2
+        end
+        # The nodes of the groups in ascending order (Gmsh has them in the order of their addresses).
+        key, rad = (read(joinpath(dir, "nodes." * extension), String) for extension in ("key", "rad"))
+        @test occursin("*SET_NODE_LIST\n\$# in_let\n3\n", key) && !occursin("SHELL_LIST", key)
+        @test occursin("/GRNOD/NODE/3\nin_let\n", rad) && !occursin("SH3N/SH3N", rad)
+    end
+end
+
+@testset "Foreign writers: PLOT3D grids and CELUM points" begin
+    fixture = split(read(joinpath(@__DIR__, "..", "fixtures", "gmsh_foreign_writers.txt"), String), "==== grids.p3d")[2]
+    mktempdir() do dir
+        # Two transfinite Surfaces, one with given corners and one with three
+        # sides, and the hexahedra and prisms over them.
+        geo = joinpath(dir, "grids.geo")
+        write(geo, """
+            Point(1) = {0,0,0}; Point(2) = {3,0,0}; Point(3) = {3,2,0}; Point(4) = {0,1,0}; Point(5) = {1,3,0};
+            Line(1) = {1,2}; Line(2) = {2,3}; Line(3) = {3,4}; Line(4) = {4,1}; Line(5) = {3,5}; Line(6) = {5,4};
+            Curve Loop(1) = {1,2,3,4}; Plane Surface(1) = {1};
+            Curve Loop(2) = {-3,5,6}; Plane Surface(2) = {2};
+            Transfinite Curve{1,3} = 4; Transfinite Curve{2,4,5,6} = 3;
+            Transfinite Surface{1} = {3,4,1,2}; Transfinite Surface{2};
+            a[] = Extrude{0,0,2}{ Surface{1,2}; };
+            Transfinite Curve{:} = 3; Transfinite Surface{:}; Transfinite Volume{:}; Recombine Surface{:};
+            Mesh 3; Save "grids.p3d";
+            """)
+        @test isempty(Tessella.execute_geo(geo).errors)
+        numbers(text) = parse.(Float64, split(text))
+        @test isapprox(numbers(read(joinpath(dir, "grids.p3d"), String)), numbers(fixture); atol=1e-12)
+        # Surfaces without a structured mesh have no grid. The file that is there stays.
+        A = Tessella.API; A.initialize()
+        try
+            A.option("General.Terminal", 0); path = joinpath(dir, "round.p3d"); write(path, "kept")
+            A.model.occ.add_cylinder(0, 0, 0, 0, 0, 2, 1); A.model.occ.synchronize()
+            A.option("Mesh.MeshSizeMax", 0.6); A.mesh.generate(2)
+            @test_throws "none to save" A.write(path)
+            @test read(path, String) == "kept"
+            A.write(joinpath(dir, "round.celum"))
+        finally
+            A.finalize()
+        end
+        triangles = split.(filter(!isempty, readlines(joinpath(dir, "round.celum_f"))))
+        points = [parse.(Float64, split(line)) for line in readlines(joinpath(dir, "round.celum_s")) if !isempty(line)]
+        @test parse(Int, only(triangles[1])) == length(triangles) - 1 && points[1] == [length(points) - 1, 1]
+        for (_, _, face, corners...) in triangles[2:end], corner in parse.(Int, corners)
+            number, x, y, z, normal..., = points[corner+1]
+            curvatures = points[corner+1][8:9]; directions = points[corner+1][10:12], points[corner+1][13:15]
+            @test number == corner
+            if face == "1\""     # the round side
+                @test hypot(x, y) ≈ 1 && normal[1:3] ≈ [x, y, 0] && curvatures ≈ [-1, 0]
+                @test abs(directions[2][3]) ≈ 1 && abs(directions[1][1] * y - directions[1][2] * x) ≈ 1
+            else
+                @test normal[1:3] ≈ [0, 0, z - 1] && z in (0, 2) && curvatures == [0, 0]
+            end
+        end
     end
 end
 

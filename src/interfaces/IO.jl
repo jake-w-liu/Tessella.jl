@@ -28,7 +28,8 @@ import ..Elements
 using ..Elements: NodeParameter, NodeParameterColumn
 using ..Elements: MSH_PHYSICAL_NAME_MAX_BYTES, _copy_physical_names, MixedMesh,
                   MixedEntityData, ElementBlock, SpecialElementBlock, msh_spec,
-                  msh_dimension, msh_family, msh_num_nodes, msh_type,
+                  msh_dimension, msh_family, msh_num_nodes, msh_order, msh_type,
+                  lagrange_nodes,
                   simplex_to_mixed, read_mixed_msh,
                   _block_ncells, _assert_mixed_structure
 using ..Predicates: _two_diff_tail
@@ -13420,13 +13421,16 @@ end
 # the model that the mesh is from. An entity without groups has the tag of the
 # cell, if there is one.
 function _foreign_cell_groups(m::MixedMesh,bi::Int,j::Int,group_lists)
-    block=m.blocks[bi];data=m.entity_data;tag=block.tags[j]
-    if data!==nothing
-        entity=get(data.entities,(msh_dimension(block.msh),Int(data.block_entities[bi][j])),nothing)
-        groups=entity===nothing ? Int32[] : Elements._msh4_write_physicals(entity,group_lists)
-        isempty(groups) || return groups
-    end
-    return tag==0 ? Int32[] : Int32[tag]
+    groups=_foreign_entity_groups(m,bi,j,group_lists);tag=m.blocks[bi].tags[j]
+    return isempty(groups) && tag!=0 ? Int32[tag] : groups
+end
+
+# Those of its entity, none where the mesh does not name them.
+function _foreign_entity_groups(m::MixedMesh,bi::Int,j::Int,group_lists)
+    data=m.entity_data
+    data===nothing && return Int32[]
+    entity=get(data.entities,(msh_dimension(m.blocks[bi].msh),Int(data.block_entities[bi][j])),nothing)
+    return entity===nothing ? Int32[] : Elements._msh4_write_physicals(entity,group_lists)
 end
 
 # The first of them, 0 without a group. Gmsh writes the nodes of the reversed
@@ -15486,23 +15490,30 @@ end
 
 # ── Gambit neutral (.neu) ──────────────────────────────────────────────────────
 
-# Gambit type code → (Gmsh type, file→Gmsh vertex permutation or `nothing`).
-# Hexahedra and pyramids swap base corners 3↔4 relative to Gmsh order.
-const _NEU_ELEMENT_TYPES=Dict{Int,Tuple{Int,Union{Nothing,NTuple{N,Int} where N}}}(
-    1=>(1,nothing),2=>(3,nothing),3=>(2,nothing),
-    4=>(5,(1,2,4,3,5,6,8,7)),5=>(6,nothing),6=>(4,nothing),
-    7=>(7,(1,2,4,3,5)))
+# Gmsh type → (Gambit's code, the position in Gmsh's order of each node of a
+# record). In Gambit's description of the format, the records of second-order
+# cells follow the edges and layers of a cell instead of naming the corners
+# first. Gmsh 4.15.2 writes its own order for them, and wrong nodes or nothing
+# for hexahedra and pyramids.
+const _NEU_CELLS=Dict{Int,Tuple{Int,Vector{Int}}}(
+    1=>(1,[1,2]),8=>(1,[1,3,2]),
+    3=>(2,[1,2,3,4]),16=>(2,[1,5,2,6,3,7,4,8]),10=>(2,[1,5,2,6,3,7,4,8,9]),
+    2=>(3,[1,2,3]),9=>(3,[1,4,2,5,3,6]),
+    5=>(4,[1,2,4,3,5,6,8,7]),
+    17=>(4,[1,9,2,10,12,4,14,3,11,13,16,15,5,17,6,18,19,8,20,7]),
+    12=>(4,[1,9,2,10,21,12,4,14,3,11,22,13,23,27,24,16,25,15,5,17,6,18,26,19,8,20,7]),
+    6=>(5,[1,2,3,4,5,6]),18=>(5,[1,7,2,8,10,3,9,11,12,4,13,5,14,15,6]),
+    13=>(5,[1,7,2,8,10,3,9,16,11,17,18,12,4,13,5,14,15,6]),
+    4=>(6,[1,2,3,4]),11=>(6,[1,5,2,7,6,3,8,10,9,4]),
+    7=>(7,[1,2,4,3,5]),19=>(7,[1,6,2,7,9,4,11,3,8,10,13,12,5]),
+    14=>(7,[1,6,2,7,14,9,4,11,3,8,10,13,12,5]))
+const _NEU_TYPES=Dict((code,length(order))=>msh for (msh,(code,order)) in _NEU_CELLS)
+const _NEU_GMSH_TITLE="Gmsh mesh in GAMBIT neutral file format"
 
-# Gmsh type → (Gambit code, Gmsh→file vertex permutation or `nothing`); the
-# permutations are involutions, so they match the read table.
-const _NEU_WRITE_TABLE=Dict{Int,Tuple{Int,Union{Nothing,NTuple{N,Int} where N}}}(
-    1=>(1,nothing),3=>(2,nothing),2=>(3,nothing),
-    5=>(4,(1,2,4,3,5,6,8,7)),6=>(5,nothing),4=>(6,nothing),
-    7=>(7,(1,2,4,3,5)))
-
-# Boundary-condition `side` tables per Gambit parent type, 0-based indices
-# into the element's Gmsh-order vertex list (the pinned reader's sub tables;
-# the edge sides of tri/quad parents are a Tessella extension for 2-D decks).
+# Boundary-condition `side` tables per Gambit parent type, 0-based indices of
+# the corners in the element's Gmsh-order vertex list (the pinned reader's sub
+# tables; the edge sides of tri/quad parents are a Tessella extension for 2-D
+# decks).
 const _NEU_SIDES=Dict{Int,Vector{Vector{Int}}}(
     1=>Vector{Int}[],
     2=>[[0,1],[1,2],[2,3],[3,0]],
@@ -15511,6 +15522,21 @@ const _NEU_SIDES=Dict{Int,Vector{Vector{Int}}}(
     5=>[[0,1,4,3],[1,2,5,4],[0,2,5,3],[0,1,2],[3,4,5]],
     6=>[[0,1,2],[0,1,3],[1,2,3],[0,2,3]],
     7=>[[0,1,2,3],[0,1,4],[1,2,4],[3,2,4],[0,3,4]])
+
+# The Gmsh type of the side with these corners (0-based) of a cell, and the
+# positions of its nodes in the cell. A middle node lies halfway between corners.
+function _neu_side(msh::Int,corners::Vector{Int})
+    n=length(corners);family=n==2 ? :lin : n==3 ? :tri : :qua
+    nodes=corners.+1
+    msh_order(msh)==1 && return msh_type(family,1),nodes
+    at=lagrange_nodes(msh)
+    node(point)=findfirst(k->all(axis->abs(at[axis,k]-point[axis])<1e-12,axes(at,1)),axes(at,2))
+    middle(rows)=node(vec(sum(at[:,rows];dims=2))/length(rows))
+    center=n==4 ? middle(nodes) : nothing
+    append!(nodes,[middle(nodes[[k,mod1(k+1,n)]]) for k in 1:(n==2 ? 1 : n)])
+    center===nothing || push!(nodes,center)
+    return msh_type(family,2;serendipity=n==4 && center===nothing),nodes
+end
 
 # The Gambit boundary-condition name → code table used on write.
 const _NEU_BOUNDARY_CODES=Dict{String,Int}(
@@ -15582,10 +15608,13 @@ function _read_neu(io::Base.IO,caller::AbstractString,node_limit::Int,
     numnp=numelem=-1;ndfcd=3
     group_index=0;bc_index=0
     next_label=Ref{Int64}(0)
+    by_gmsh=false
+    side_cells=Dict{Tuple{Int,Int},Tuple{Int,Vector{Int}}}()
     while !eof(io)
         s=strip(readline(io))
         isempty(s) && continue
         startswith(s,'/') && continue
+        s==_NEU_GMSH_TITLE && (by_gmsh=true)
         tokens=split(s)
         if all(tok->tok in _NEU_SIZE_KEYS,tokens) &&
                 "NUMNP" in tokens
@@ -15638,13 +15667,20 @@ function _read_neu(io::Base.IO,caller::AbstractString,node_limit::Int,
             for _ in 1:numelem
                 head=_neu_ints(io,3,caller,"ELEMENTS/CELLS record",carry)
                 id,ntype,ndp=head[1],head[2],head[3]
-                entry=get(_NEU_ELEMENT_TYPES,Int(ntype),nothing)
-                entry===nothing && throw(ArgumentError(
+                haskey(_NEU_SIDES,Int(ntype)) || throw(ArgumentError(
                     "$caller: unsupported .neu element type $ntype"))
-                msh,perm=entry;arity=msh_num_nodes(msh)
-                ndp==arity || throw(ArgumentError(
-                    "$caller: .neu element $id declares $ndp nodes but " *
-                    "type $ntype requires $arity"))
+                msh=get(_NEU_TYPES,(Int(ntype),Int(ndp)),0);arity=Int(ndp)
+                msh==0 && throw(ArgumentError(
+                    "$caller: .neu element $id of type $ntype has $ndp nodes, " *
+                    "but such a cell has $(join(sort!([n for (code,n) in keys(_NEU_TYPES)
+                                                      if code==ntype]),", ", " or "))"))
+                order=_NEU_CELLS[msh][2]
+                if by_gmsh && msh_order(msh)==2
+                    msh in (11,18,13) || throw(ArgumentError(
+                        "$caller: Gmsh writes wrong nodes for second-order " *
+                        "hexahedra and pyramids (.neu element $id)"))
+                    order=1:arity
+                end
                 id>=1 || throw(ArgumentError(
                     "$caller: non-positive .neu element label $id"))
                 haskey(record_rows,id) && throw(ArgumentError(
@@ -15660,9 +15696,8 @@ function _read_neu(io::Base.IO,caller::AbstractString,node_limit::Int,
                     row!=0 || throw(ArgumentError(
                         "$caller: .neu element $id references unknown " *
                         "node $(conn[k])"))
-                    nodes[k]=row
+                    nodes[order[k]]=row
                 end
-                perm===nothing || (nodes=nodes[collect(perm)])
                 push!(records,_TextMeshCell(id,msh,nodes,Int64(0),Int64(0)))
                 record_rows[id]=Int32(length(records))
                 gambit_of[id]=Int(ntype)
@@ -15751,8 +15786,9 @@ function _read_neu(io::Base.IO,caller::AbstractString,node_limit::Int,
                 length(records)>=element_limit && throw(ArgumentError(
                     "$caller: .neu element count exceeds " *
                     "max_elements=$element_limit"))
-                verts=[parent.nodes[i+1] for i in sides[Int(side)]]
-                fmsh=length(verts)==2 ? 1 : length(verts)==3 ? 2 : 3
+                fmsh,positions=get!(()->_neu_side(parent.msh,sides[Int(side)]),
+                    side_cells,(parent.msh,Int(side)))
+                verts=parent.nodes[positions]
                 dim=msh_dimension(fmsh)
                 bcphys===nothing || recdim==dim || continue
                 if bcphys===nothing
@@ -15812,7 +15848,8 @@ end
 
 Read a Gambit neutral `.neu` file: the `CONTROL INFO` size record, `NODAL
 COORDINATES` (`id x y [z]`, `NDFCD` 2 or 3), `ELEMENTS/CELLS` (`id type npts`
-connectivity, Gambit codes 1–7 with hex/pyramid corner swaps), `ELEMENT
+connectivity, Gambit codes 1–7, linear and second-order cells in Gambit's node
+order, or in Gmsh's in a file of Gmsh), `ELEMENT
 GROUP` blocks (ordinal → elementary entity, `GROUP:` number → physical tag,
 name → physical name) and `BOUNDARY CONDITIONS` blocks (`element type side`
 records resolved to faces/edges through the Gambit side tables; the set
@@ -15861,7 +15898,7 @@ end
 Write a `Mesh` or `MixedMesh` as a Gambit neutral file: a `CONTROL INFO`
 header (`NUMNP/NELEM/NGRPS/NBSETS/NDFCD/NDFVL`, always NDFCD=NDFVL=3 so the
 upstream reader can parse it), `NODAL COORDINATES`, the top-dimension cells
-in `ELEMENTS/CELLS` (hexes and pyramids written in Gambit corner order), one
+in `ELEMENTS/CELLS` (linear and second-order, in Gambit's node order), one
 `ELEMENT GROUP` section per distinct physical tag (including a `GROUP: 0`
 set for untagged cells, so foreign readers do not drop them) and one
 `BOUNDARY CONDITIONS` section per dimension-1 physical group whose cells
@@ -15871,7 +15908,7 @@ are dropped like upstream). A cell is in the sections of all groups of its
 entity, and has the nodes of the reversed cell where the first group holds the
 entity reversed. Boundary sections renumber physical tags to
 their ordinal on re-read unless the fallback name `Physical<Dim><tag>` pins
-the tag. Element types Gambit cannot express (second-order cells, special
+the tag. Element types Gambit cannot express (cubic cells, special
 records) reject loudly; point cells are skipped and a mesh with no
 dimension-1+ elements is an error.
 """
@@ -15885,7 +15922,7 @@ function write_neu(path,input_mesh;group_lists=nothing)
             "$caller: special MSH record type $(block.msh) is not " *
             "representable in .neu"))
         block.msh==15 && continue   # no point elements in .neu
-        get(_NEU_WRITE_TABLE,block.msh,nothing)===nothing && throw(ArgumentError(
+        haskey(_NEU_CELLS,block.msh) || throw(ArgumentError(
             "$caller: element type $(block.msh) ($(msh_family(block.msh)) " *
             "order $(msh_spec(block.msh).order)) is not representable in .neu"))
     end
@@ -15909,7 +15946,7 @@ function write_neu(path,input_mesh;group_lists=nothing)
     cellphys=Dict{Int32,Vector{Int64}}()
     for (bi,block) in enumerate(m.blocks)
         msh_dimension(block.msh)==topdim || continue
-        gambit,_=_NEU_WRITE_TABLE[block.msh]
+        gambit,_=_NEU_CELLS[block.msh]
         sides=_NEU_SIDES[gambit]
         order=(1:size(block.nodes,1),Elements._mixed_reverse_permutation(block.msh))
         for j in axes(block.nodes,2)
@@ -15939,10 +15976,11 @@ function write_neu(path,input_mesh;group_lists=nothing)
     for (bi,block) in enumerate(m.blocks)
         block.msh==15 && continue
         msh_dimension(block.msh)==topdim-1 || continue
+        corners=Elements._msh_primary_nodes(msh_family(block.msh))
         for j in axes(block.nodes,2)
             groups=filter!(!iszero,unique(abs.(_foreign_cell_groups(m,bi,j,group_lists))))
             isempty(groups) && continue
-            key=sort!(Int32[block.nodes[r,j] for r in 1:size(block.nodes,1)])
+            key=sort!(Int32[block.nodes[r,j] for r in 1:corners])
             hits=get(facemap,key,nothing)
             if hits===nothing
                 warnface[] || @warn("$caller: boundary cells that are not " *
@@ -15976,13 +16014,11 @@ function write_neu(path,input_mesh;group_lists=nothing)
         println(io,"      ELEMENTS/CELLS 2.0.0")
         for (k,(bi,j,positions)) in enumerate(emitted)
             block=m.blocks[bi]
-            gambit,perm=_NEU_WRITE_TABLE[block.msh]
-            arity=size(block.nodes,1)
-            print(io,@sprintf("%8d %2d %2d ",emitted_label[k],gambit,arity))
-            for i in 1:arity
-                i==8 && print(io,"\n               ")
-                row=positions[perm===nothing ? i : perm[i]]
-                print(io,@sprintf("%8d",labels[block.nodes[row,j]]))
+            gambit,order=_NEU_CELLS[block.msh]
+            print(io,@sprintf("%8d %2d %2d ",emitted_label[k],gambit,length(order)))
+            for (i,node) in enumerate(order)
+                i>1 && (i-1)%7==0 && print(io,"\n               ")
+                print(io,@sprintf("%8d",labels[block.nodes[positions[node],j]]))
             end
             println(io)
         end
@@ -16036,10 +16072,8 @@ end
 # regions carrying hexes with the 1–4 cyclic / 5–8 cyclic vertex order;
 # each block is numbered on its own per-dimension entity counter and no
 # physical tags are carried. The pinned writer exports only entities that
-# carry structured transfinite grids and fails with "No structured grids
-# to save" otherwise — session meshes keep no structured-topology record,
-# so `write_p3d` fails the same way for every representable input rather
-# than inventing a grid regularity the model never declared.
+# carry structured transfinite grids. A mesh alone does not say which these
+# are, so `write_p3d` fails; `API.write` asks the model.
 #
 # `.mail` is the CEA triangulation deck, a write-only format upstream:
 # ` numVertices numTriangles`, one ` %19.10E %19.10E %19.10E` coordinate
@@ -16234,11 +16268,10 @@ end
 """
     write_p3d(path, mesh)
 
-The pinned release writes `.p3d` only from entities that carry a
-structured `transfinite_vertices` grid and reports "No structured grids
-to save" otherwise. Session meshes keep no structured-topology record, so
-every representable `Mesh`/`MixedMesh` fails the same way — the
-structured-grid check is done before the target file is touched.
+A `.p3d` file has the structured grids of transfinite Surfaces and Volumes.
+A `Mesh` or `MixedMesh` does not say which entities are transfinite, so this
+function always fails, before the target file is touched. `API.write` writes
+the file for the mesh of a model.
 """
 function write_p3d(path,m)
     caller="write_p3d"
@@ -18450,11 +18483,30 @@ end
 
 @inline _io_dim(msh::Int)=msh_spec(msh).dim
 
-# TOCHNOG element strings (upstream getStringForTOCHNOG); families with no
-# entry are skipped upstream (`typ==nullptr`).
-const _TOCHNOG_STRINGS=Dict{Int,String}(1=>"-bar2",8=>"-bar3",2=>"-tria3",
-    9=>"-tria6",3=>"-quad4",10=>"-quad9",4=>"-tet4",11=>"-tet10",5=>"-hex8",
-    17=>"-hex20",12=>"-hex27")
+# Tochnog's name of a type, and the position in Gmsh's order of each of its
+# nodes. The nodes of quadrangles and hexahedra follow the rows of a grid: those
+# of `-quad4` lie at (0,0), (1,0), (0,1) and (1,1) in Tochnog's manual. Gmsh 4.15.2
+# lists them around the faces, and has 8-node quadrangles as `-quad4` and 20-node
+# hexahedra as `-hex8`, which the manual does not have. The manual does not show
+# the order of `-tria6` and `-tet10`, so it is Gmsh's.
+const _TOCHNOG_CELLS=Dict{Int,Tuple{String,Vector{Int}}}(
+    1=>("-bar2",[1,2]),8=>("-bar3",[1,3,2]),
+    2=>("-tria3",[1,2,3]),9=>("-tria6",[1:6;]),
+    3=>("-quad4",[1,2,4,3]),10=>("-quad9",[1,5,2,8,9,6,4,7,3]),
+    4=>("-tet4",[1,2,3,4]),11=>("-tet10",[1:10;]),
+    5=>("-hex8",[1,2,4,3,5,6,8,7]),
+    12=>("-hex27",[1,9,2,10,21,12,4,14,3,11,22,13,23,27,24,16,25,15,5,17,6,18,26,19,8,20,7]))
+
+# Like Gmsh, the writers leave out the cells that a format has no name for, but
+# they say so. `named` tells it of a type; points are no loss.
+function _warn_unnamed_cells(caller,m::MixedMesh,named;dim::Int=1)
+    for msh in sort!(unique(Int[block.msh for block in m.blocks if block isa ElementBlock]))
+        msh_dimension(msh)>=max(dim,1) && !named(msh) || continue
+        count=sum(size(block.nodes,2) for block in m.blocks if block isa ElementBlock && block.msh==msh)
+        @warn "$caller: the format has no $(Elements._msh_property_name(msh_spec(msh))) cells, $count left out"
+    end
+    return nothing
+end
 # LS-DYNA and RADIOSS element strings follow the Gmsh element classes
 # (`getStringForKEY`/`getStringForRAD`): MLineN, MTriangle6/N,
 # MQuadrangle8/9/N, MTetrahedronN, MHexahedronN and MPrism18/N inherit their
@@ -19089,8 +19141,9 @@ end
 Write a `Mesh`/`MixedMesh` as a TOCHNOG input deck: the upstream literal
 preamble, `node <i> x [y [z]]` rows at `%.16g` for the mesh dimension,
 `element <num> <tochnog-type> n…` records, physical-group element-set and
-node-set sections. Element families without an upstream TOCHNOG mnemonic are
-skipped exactly as upstream (`getStringForTOCHNOG()==nullptr`).
+node-set sections. The nodes of quadrangles and hexahedra are in Tochnog's
+order, row by row. Prisms, pyramids, 8-node quadrangles, 20-node hexahedra and
+cells above order 2 have no name in Tochnog: they are left out with a warning.
 """
 function write_dat(path,input_mesh;save_groups_of_nodes::Bool=true,
                    scaling_factor::Real=1.0)
@@ -19106,6 +19159,7 @@ function write_dat(path,input_mesh;save_groups_of_nodes::Bool=true,
     target,parent=_foreign_target(path,caller)
     labels=_dense_labels(m)
     written_dim=dim
+    _warn_unnamed_cells(caller,m,msh->haskey(_TOCHNOG_CELLS,msh);dim)
     FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"(----Tochnog Input File Created by Gmsh Version 2.13.1 ----)")
         println(io," ")
@@ -19134,8 +19188,8 @@ function write_dat(path,input_mesh;save_groups_of_nodes::Bool=true,
         counter=UInt64(0)
         for (bi,block) in enumerate(m.blocks)
             block isa ElementBlock || continue
-            typ=get(_TOCHNOG_STRINGS,block.msh,nothing)
-            typ===nothing && continue
+            typ,order=get(_TOCHNOG_CELLS,block.msh,("",Int[]))
+            isempty(typ) && continue
             # upstream writes points always, and the top-written_dim family only
             wanted=_io_dim(block.msh)
             (wanted==0 || wanted==written_dim) || continue
@@ -19143,7 +19197,7 @@ function write_dat(path,input_mesh;save_groups_of_nodes::Bool=true,
                 counter+=UInt64(1)
                 elnum=_foreign_cell_uid(m,bi,j,counter)
                 print(io,"element ",elnum," ",typ," ")
-                for k in 1:size(block.nodes,1)
+                for k in order
                     print(io," ",labels[block.nodes[k,j]])
                 end
                 println(io)
@@ -19379,7 +19433,7 @@ end
 const _DECK_FAMILY_RANK=Dict{Symbol,Int}(:pnt=>1,:lin=>1,:tri=>1,:qua=>2,
     :tet=>1,:hex=>2,:pri=>3,:pyr=>4,:trih=>5)
 
-function _deck_sections(m::MixedMesh,rad::Bool)
+function _deck_buckets(m::MixedMesh)
     buckets=Dict{Tuple{Int,Int64,Int},Vector{Tuple{Int,Int}}}()
     for (bi,block) in enumerate(m.blocks)
         block isa ElementBlock || continue
@@ -19390,14 +19444,42 @@ function _deck_sections(m::MixedMesh,rad::Bool)
             push!(get!(()->Tuple{Int,Int}[],buckets,key),(bi,j))
         end
     end
+    return sort!(collect(buckets);by=first)
+end
+
+function _deck_sections(m::MixedMesh,buckets,rad::Bool,ungrouped_lines::Bool)
     sections=Tuple{Int,Int64,String,Vector{Tuple{Int,Int}}}[]
-    for key in sort!(collect(keys(buckets)))
-        cells=buckets[key]
+    for ((dim,entity,_),cells) in buckets
         typ=_deck_string(m.blocks[cells[1][1]].msh,rad)
         typ===nothing && continue
-        push!(sections,(key[1],key[2],typ,cells))
+        dim==1 && !ungrouped_lines && all(((bi,j),)->m.blocks[bi].tags[j]==0,cells) &&
+            isempty(_foreign_entity_groups(m,cells[1]...,nothing)) && continue
+        push!(sections,(dim,entity,typ,cells))
     end
     return sections
+end
+
+# The cells of every physical group, by dimension and number.
+function _deck_groups(m::MixedMesh,buckets,group_lists)
+    groups=Dict{Tuple{Int,Int64},Vector{Tuple{Int,Int}}}()
+    group(dim,tag)=get!(()->Tuple{Int,Int}[],groups,(dim,abs(Int64(tag))))
+    for ((dim,_,_),cells) in buckets
+        tags=_foreign_entity_groups(m,cells[1]...,group_lists)
+        for tag in tags;tag==0 || append!(group(dim,tag),cells);end
+        isempty(tags) || continue
+        for (bi,j) in cells
+            tag=m.blocks[bi].tags[j]
+            tag==0 || push!(group(dim,tag),(bi,j))
+        end
+    end
+    return sort!(collect(groups);by=first)
+end
+
+# The numbers of the nodes of these cells.
+function _deck_group_nodes(m::MixedMesh,cells,labels)
+    used=falses(size(m.coords,2))
+    for (bi,j) in cells,node in @view(m.blocks[bi].nodes[:,j]);used[node]=true;end
+    return sort!(labels[used])
 end
 
 # `physicalName(model, dim, num)` of the KEY/RAD writers: the name of
@@ -19430,7 +19512,7 @@ end
 
 # ── LS-DYNA keyword (.key) ───────────────────────────────────────────────────
 """
-    write_key(path, mesh)
+    write_key(path, mesh; groups_of_nodes=2)
 
 Write a `Mesh`/`MixedMesh` as an LS-DYNA keyword deck (`*KEYWORD`, `*TITLE`,
 `*NODE` rows `%ld, %.12g, %.12g, %.12g`, per-entity `*ELEMENT_<KIND>` sections
@@ -19442,8 +19524,15 @@ shell repeats node 3, a 6-node shell expands to 8 fields and a 3-node beam
 puts its third node in the ninth field. Points and pyramids have no LS-DYNA
 string upstream and are skipped. Element records and set lists share the
 external element tags, or 1..N in block order without them.
+
+`groups_of_nodes` is Gmsh's `Mesh.SaveGroupsOfNodes`: 2 lists the elements of
+the physical groups, 1 their nodes, 3 both. The list of a group of points has
+their nodes, where Gmsh writes the numbers of the point elements.
+`ungrouped_lines=false` leaves out the lines without a group, which would be
+beams along the edges of the other elements.
 """
-function write_key(path,input_mesh;scaling_factor::Real=1.0)
+function write_key(path,input_mesh;scaling_factor::Real=1.0,groups_of_nodes::Integer=2,
+                   group_lists=nothing,ungrouped_lines::Bool=true)
     caller="write_key"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
@@ -19451,12 +19540,14 @@ function write_key(path,input_mesh;scaling_factor::Real=1.0)
     target,parent=_foreign_target(path,caller)
     labels=_dense_labels(m)
     uids=_deck_cell_uids(m)
-    sections=_deck_sections(m,false)
+    _warn_unnamed_cells(caller,m,msh->_deck_string(msh,false)!==nothing)
+    buckets=_deck_buckets(m);sections=_deck_sections(m,buckets,false,ungrouped_lines)
+    groups=groups_of_nodes&3==0 ? [] : _deck_groups(m,buckets,group_lists)
     FilePublish.writer_mktemp(parent) do temporary,io
         println(io,"\$# LS-DYNA Keyword file created by Gmsh")
         println(io,"*KEYWORD")
         println(io,"*TITLE")
-        println(io," ",basename(target))
+        println(io," ",path)
         println(io,"*NODE")
         for i in 1:size(m.coords,2)
             println(io,labels[i],", ",@sprintf("%.12g",m.coords[1,i]*scaling_factor),
@@ -19483,25 +19574,22 @@ function write_key(path,input_mesh;scaling_factor::Real=1.0)
                 println(io)
             end
         end
-        # *SET_<SOLID|SHELL|BEAM|NODE>_LIST per physical tag.
-        sets=Dict{Tuple{Int,Int64},Vector{UInt64}}()
-        for (bi,block) in enumerate(m.blocks)
-            block isa ElementBlock || continue
-            for j in 1:size(block.nodes,2)
-                tag=Int64(block.tags[j]);tag==0 && continue
-                push!(get!(sets,(_io_dim(block.msh),tag),UInt64[]),uids[bi][j])
-            end
-        end
         setid=0
-        for ((d,tag),ids) in sort!(collect(sets);by=first)
-            kind=d==3 ? "SOLID" : d==2 ? "SHELL" : d==1 ? "BEAM" : "NODE"
-            setid+=1
-            print(io,"*SET_",kind,"_LIST\n\$# ",_deck_physical_name(m,d,tag),
-                "\n",setid)
-            for (n,uid) in enumerate(ids)
-                mod(n-1,8)==0 ? print(io,"\n",uid) : print(io,", ",uid)
+        function list(kind,dim,tag,numbers)
+            print(io,"*SET_",kind,"_LIST\n\$# ",_deck_physical_name(m,dim,tag),"\n",setid+=1)
+            for (n,number) in enumerate(numbers)
+                print(io,mod(n-1,8)==0 ? "\n" : ", ",number)
             end
             println(io)
+        end
+        for ((dim,tag),cells) in groups
+            groups_of_nodes&2==0 && break
+            dim==0 ? list("NODE",dim,tag,_deck_group_nodes(m,cells,labels)) :
+                list(("BEAM","SHELL","SOLID")[dim],dim,tag,(uids[bi][j] for (bi,j) in cells))
+        end
+        for ((dim,tag),cells) in groups
+            groups_of_nodes&1==0 && break
+            dim==0 || list("NODE",dim,tag,_deck_group_nodes(m,cells,labels))
         end
         println(io,"*END")
         flush(io);close(io)
@@ -19543,20 +19631,26 @@ end
 
 # ── RADIOSS starter (.rad) ───────────────────────────────────────────────────
 """
-    write_rad(path, mesh)
+    write_rad(path, mesh; groups_of_nodes=2)
 
 Write a `Mesh`/`MixedMesh` as a RADIOSS starter deck (`#RADIOSS STARTER`,
 `/BEGIN` header, `/NODE` `%10ld%20g` rows, per-entity `<TYPE>/<part>` blocks
-with `%10d` element records, `/GRSH3N/SH3N` physical-group sections for
-triangles, `*`-free Radioss syntax). Element sections, strings, node orders
+with `%10d` element records, sections of the physical groups).
+Element sections, strings, node orders
 and record layouts follow Gmsh's `GModel::writeRAD`/`MElement::writeRAD`:
 penta6 is written as a degenerate brick, tet10 nodes start on a new line,
 20/27-node solids use 8/8/4-node lines (27-node bricks as BRIC20) and a
 6-node shell expands to 8 fields. Points and pyramids are skipped like
 upstream. Element records and sets share the external element tags, or 1..N
 in block order without them.
+
+`groups_of_nodes` is Gmsh's `Mesh.SaveGroupsOfNodes`: 2 lists the elements of
+the physical groups (`/GRSH3N/SH3N` those of 3 nodes, `/GRSHEL/SHEL` those of 4
+nodes and `/GRBRIC/BRIC` those of volumes), 1 their nodes (`/GRNOD/NODE`), 3 both.
+`ungrouped_lines=false` leaves out the lines without a group.
 """
-function write_rad(path,input_mesh;scaling_factor::Real=1.0)
+function write_rad(path,input_mesh;scaling_factor::Real=1.0,groups_of_nodes::Integer=2,
+                   group_lists=nothing,ungrouped_lines::Bool=true)
     caller="write_rad"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
@@ -19564,7 +19658,9 @@ function write_rad(path,input_mesh;scaling_factor::Real=1.0)
     target,parent=_foreign_target(path,caller)
     labels=_dense_labels(m)
     uids=_deck_cell_uids(m)
-    sections=_deck_sections(m,true)
+    _warn_unnamed_cells(caller,m,msh->_deck_string(msh,true)!==nothing)
+    buckets=_deck_buckets(m);sections=_deck_sections(m,buckets,true,ungrouped_lines)
+    groups=groups_of_nodes&3==0 ? [] : _deck_groups(m,buckets,group_lists)
     beginname=basename(target)
     for pat in ("_0000.rad",".rad")
         endswith(beginname,pat) && (beginname=beginname[1:end-length(pat)])
@@ -19597,31 +19693,28 @@ function write_rad(path,input_mesh;scaling_factor::Real=1.0)
                 _rad_record(io,uids[bi][j],dim,nid)
             end
         end
-        # /GRSH3N/SH3N physical-group sections for 3-node shells.
-        sets=Dict{Tuple{Int,Int64},Vector{Tuple{Int,UInt64}}}()
-        for (bi,block) in enumerate(m.blocks)
-            block isa ElementBlock || continue
-            for j in 1:size(block.nodes,2)
-                tag=Int64(block.tags[j]);tag==0 && continue
-                push!(get!(sets,(_io_dim(block.msh),tag),
-                    Tuple{Int,UInt64}[]),(size(block.nodes,1),uids[bi][j]))
-            end
-        end
         setid=0
-        for ((d,tag),cells) in sort!(collect(sets);by=first)
-            d==2 || continue
-            tris=[uid for (n,uid) in cells if n==3]
-            isempty(tris) && continue
-            setid+=1
-            println(io,"/GRSH3N/SH3N/",setid)
-            println(io,_deck_physical_name(m,d,tag))
-            for (n,uid) in enumerate(tris)
-                print(io,@sprintf("%10d",uid))
-                mod(n,8)==0 && println(io)
+        function list(keyword,dim,tag,numbers)
+            isempty(numbers) && return nothing
+            print(io,keyword,setid+=1,"\n",_deck_physical_name(m,dim,tag))
+            for (n,number) in enumerate(numbers)
+                mod(n-1,8)==0 && println(io)
+                print(io,@sprintf("%10d",number))
             end
-            mod(length(tris),8)!=0 && println(io)
+            println(io)
         end
-        println(io,"/END")
+        for (keyword,dim,arity) in (("/GRSH3N/SH3N/",2,3),("/GRSHEL/SHEL/",2,4),("/GRBRIC/BRIC/",3,0))
+            groups_of_nodes&2==0 && break
+            for ((d,tag),cells) in groups
+                d==dim && list(keyword,d,tag,[uids[bi][j] for (bi,j) in cells
+                    if arity==0 || size(m.blocks[bi].nodes,1)==arity])
+            end
+        end
+        for ((dim,tag),cells) in groups
+            groups_of_nodes&1==0 && break
+            dim==0 || list("/GRNOD/NODE/",dim,tag,_deck_group_nodes(m,cells,labels))
+        end
+        print(io,"/END")
         flush(io);close(io)
         Base.rename(temporary,target)
     end
@@ -19773,19 +19866,15 @@ end
     write_celum(path, mesh)
 
 The CELUM deck (`<name>_f` faces file, `<name>_s` vertices file) requires
-per-vertex exterior normals and principal curvatures, which upstream obtains
-by reparametrizing each node on its CAD surface (`reparamMeshVertexOnFace` +
-`f->normal(param)`/`f->curvatures(param,...)`). Tessella's foreign-format
-projection carries no parametric surface, so this writer rejects truthfully
-instead of fabricating curvature data.
+per-vertex exterior normals and principal curvatures of the parametric
+surface. A mesh alone has none, so this function always fails. `API.write`
+writes the files for the mesh of a model.
 """
 function write_celum(path,m;kwargs...)
     caller="write_celum"
     throw(ArgumentError("$caller: CELUM export requires per-vertex surface " *
         "normals and principal curvatures from the parametric surface, " *
-        "which the mesh-only projection cannot supply (upstream warns and " *
-        "writes undefined data on discrete faces); use .off/.ply2/.wrl for " *
-        "triangulated surface export"))
+        "which a mesh alone does not have; use API.write"))
 end
 
 include("HierarchicalMeshes.jl")
