@@ -902,6 +902,49 @@ end
     end
 end
 
+# What `geo.synchronize`, a script and `removeConstraints` make of the attributes that
+# `geo.mesh` declares and `mesh` sets. Element types are Gmsh 4.15.2's.
+@testset "meshing attributes and synchronization" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        geo = gmsh.model.geo;mesh = gmsh.model.mesh
+        function square()
+            gmsh.clear()
+            p = [geo.addPoint(x,y,0,0.3) for (x,y) in ((0,0),(1,0),(1,1),(0,1))]
+            geo.addPlaneSurface([geo.addCurveLoop([geo.addLine(p[i],p[mod1(i+1,4)]) for i in 1:4])])
+        end
+        types() = (mesh.generate(2);result = Int.(mesh.getElementTypes(2));mesh.clear();result)
+        # Set on the mesh, they last until the next synchronization.
+        square();geo.synchronize();mesh.setRecombine(2,1);@test types() == [3]
+        geo.synchronize();@test types() == [2]
+        mesh.setTransfiniteSurface(1);mesh.setTransfiniteCurve(1,9);geo.synchronize()
+        mesh.generate(2);@test length(mesh.getNodes(2)[1]) == 14
+        # Declared, they come with it and come back.
+        square();geo.mesh.setRecombine(2,1);geo.synchronize();@test types() == [3]
+        mesh.removeConstraints();@test types() == [3]
+        mesh.removeConstraints([(2,1)]);geo.synchronize();@test types() == [3]
+        gmsh.model.setTag(2,1,7);mesh.removeConstraints();@test types() == [3]
+        square();geo.synchronize();mesh.setRecombine(2,1);geo.mesh.setAlgorithm(2,1,8)
+        @test types() == [3];geo.synchronize();@test types() == [2]
+        # Copies take what is declared, with Geometry.CopyMeshingMethod.
+        for (option,expected) in ((0,[2,3]),(1,[3]))
+            square();gmsh.option.setNumber("Geometry.CopyMeshingMethod",option)
+            geo.mesh.setRecombine(2,1);geo.translate(geo.copy([(2,1)]),3,0,0);geo.synchronize()
+            @test types() == expected
+        end
+        # Every script synchronizes, and what it declares stays.
+        mktempdir() do directory
+            path = joinpath(directory,"a.geo");write(path,"a = 1;\n")
+            square();geo.synchronize();mesh.setRecombine(2,1);gmsh.merge(path);@test types() == [2]
+            write(path,"Recombine Surface{1};\n");gmsh.merge(path);@test types() == [3]
+            geo.addPoint(5,5,5);geo.synchronize();@test types() == [3]
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
 @testset "Gmsh OCC positional arguments and retained solids" begin
     gmsh.initialize()
     try

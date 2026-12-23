@@ -360,6 +360,9 @@ mutable struct _ModelNativeGeoKernel
     cleared_physicals::Set{Tuple{Int,Int}}
     # The Points that lie on a geometry, with their parameters there.
     point_geometry::Dict{Int,_ModelPointOnGeometry}
+    # What was declared about the mesh of built-in entities, by table, dimension and tag.
+    # What `mesh.set...` gives the model lasts until the next synchronization.
+    attributes::Dict{Tuple{Symbol,Int,Int},Any}
 end
 _ModelNativeGeoKernel()=_ModelNativeGeoKernel(
     Dict{Int,NTuple{4,Float64}}(),Dict{Int,_ModelNativeGeoCurve}(),
@@ -368,7 +371,8 @@ _ModelNativeGeoKernel()=_ModelNativeGeoKernel(
     Dict{Int,Vector{Int}}(),Dict{Int,Vector{Int}}(),Dict{Int,Int}(),Dict{Int,Vector{Vector{Int}}}(),
     Dict{Int,_ModelNativePlaneFrameReceipt}(),Dict{Int,Int}(),0,0,
     Dict{Int,Vector{Int}}(),Dict{Int,Vector{Int}}(),0,0,
-    Dict{Tuple{Int,Int},Vector{Int}}(),Set{Tuple{Int,Int}}(),Dict{Int,_ModelPointOnGeometry}())
+    Dict{Tuple{Int,Int},Vector{Int}}(),Set{Tuple{Int,Int}}(),Dict{Int,_ModelPointOnGeometry}(),
+    Dict{Tuple{Symbol,Int,Int},Any}())
 Base.:(==)(a::_ModelNativeGeoKernel,b::_ModelNativeGeoKernel)=
     all(name->getfield(a,name)==getfield(b,name),fieldnames(_ModelNativeGeoKernel))
 

@@ -1299,12 +1299,16 @@ _geo_with_messages(run,context::_GeoNumericContext)=
 
 # All statements of a file or a string, from the first to the last. The built-in
 # kernel starts with its own declarations in the model and ends with those that
-# the statements left there.
+# the statements left there. Reading a script synchronizes, which takes away what the
+# API set on the mesh of built-in entities.
 _geo_run_statements!(model,statements,locations,context,allocator_state,executed=Ref(0))=
     _geo_with_messages(context) do
-        Model._native_geo_kernel_pending(model) && Model._native_geo_kernel_synchronize!(model;
-            context_lc=context.native_context_lc,geometry_tolerance=something(
-                _geo_option_number(context,"Geometry",0,"Tolerance"),1.0e-8))
+        if Model._native_geo_kernel_pending(model)
+            Model._native_geo_kernel_synchronize!(model;context_lc=context.native_context_lc,
+                geometry_tolerance=something(_geo_option_number(context,"Geometry",0,"Tolerance"),1.0e-8))
+        else
+            foreach(entity->Model._geo_reset_attributes!(model,entity...),Model._geo_attributed(model))
+        end
         result=Base.inferencebarrier(_exec_geo_statements!)(model,statements,locations,
             firstindex(statements),lastindex(statements),context,allocator_state,executed)
         _geo_mark_unbound_occ!(model,allocator_state)

@@ -140,9 +140,9 @@ function _native_geo_copy_settings_locked!(m::GeoModel)
     return nothing
 end
 
-function _native_geo_publish_locked!(m::GeoModel)
+function _native_geo_publish_locked!(m::GeoModel;attributes::Bool=true)
     _native_geo_copy_settings_locked!(m)
-    Model._native_geo_kernel_synchronize!(m;
+    Model._native_geo_kernel_synchronize!(m;attributes,
         context_lc=NATIVE_CONTEXT_LC[],geometry_tolerance=OPTIONS["Geometry.Tolerance"])
     # An edit numbers its results after the kernel's counters, `setMaxTag` included.
     k=m.meshing.native_geo_kernel
@@ -287,14 +287,18 @@ function _native_geo_extrude_boundary_layer(dim_tags,numElements=[1],heights=Flo
     end
 end
 
-# `geo.mesh.*` attributes: built-in entities become model entities at
-# synchronization, so the kernel is published first and the attribute is then
-# recorded on the model like `mesh.*`.
-function _native_geo_mesh_attribute(f)
+# `geo.mesh.*` attributes. The call checks its arguments on the model, for which the
+# kernel is published first. The attribute itself is the kernel's, and the model gets it
+# when it is synchronized.
+function _native_geo_mesh_attribute(set,name::Symbol,dim,tag)
     return lock(STATE_LOCK) do
         m=_model_locked()
-        _native_geo_publish_locked!(m)
-        f(m)
+        _native_geo_publish_locked!(m;attributes=false)
+        if dim isa Integer && tag isa Integer && dim in 1:3 && name in Model._GEO_ATTRIBUTES[dim]
+            Model._geo_declare_attribute!(set,m,name,Int(dim),Int(tag))
+        else
+            set(m)
+        end
         _synchronize_native_context_locked!(m)
         nothing
     end

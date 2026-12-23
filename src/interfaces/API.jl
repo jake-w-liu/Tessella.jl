@@ -1788,24 +1788,27 @@ set_transfinite_curve(tag,num_nodes,mesh_type="Progression",coef=1.0)=
     _set_native_geo_transfinite_curve(tag,num_nodes,mesh_type,coef)
 "Built-in `geo.mesh.setTransfiniteSurface`."
 set_transfinite_surface(tag,arrangement="Left",cornerTags=Int[])=
-    _native_geo_mesh_attribute(m->Model.set_transfinite_surface!(m,tag,arrangement,cornerTags))
+    _native_geo_mesh_attribute(m->Model.set_transfinite_surface!(m,tag,arrangement,cornerTags),
+        :transfinite_surfaces,2,tag)
 "Built-in `geo.mesh.setTransfiniteVolume`."
 set_transfinite_volume(tag,cornerTags=Int[])=
-    _native_geo_mesh_attribute(m->Model.set_transfinite_volume!(m,tag,cornerTags))
+    _native_geo_mesh_attribute(m->Model.set_transfinite_volume!(m,tag,cornerTags),
+        :transfinite_volumes,3,tag)
 "Built-in `geo.mesh.setRecombine`."
 set_recombine(dim,tag,angle=45.0)=
-    _native_geo_mesh_attribute(m->Model.set_recombine!(m,dim,tag,angle))
+    _native_geo_mesh_attribute(m->Model.set_recombine!(m,dim,tag,angle),:recombine,dim,tag)
 "Built-in `geo.mesh.setSmoothing`."
 set_smoothing(dim,tag,val)=
-    _native_geo_mesh_attribute(m->Model.set_smoothing!(m,dim,tag,val))
+    _native_geo_mesh_attribute(m->Model.set_smoothing!(m,dim,tag,val),:smoothing,dim,tag)
 "Built-in `geo.mesh.setReverse`."
 set_reverse(dim,tag,val=true)=
-    _native_geo_mesh_attribute(m->Model.set_reverse!(m,dim,tag,val))
+    _native_geo_mesh_attribute(m->Model.set_reverse!(m,dim,tag,val),:reverse,dim,tag)
 """Select a meshing algorithm for a built-in surface."""
-set_algorithm(dim,tag,val)=_native_geo_mesh_attribute(m->Model.set_algorithm!(m,dim,tag,val))
+set_algorithm(dim,tag,val)=
+    _native_geo_mesh_attribute(m->Model.set_algorithm!(m,dim,tag,val),:algorithm,dim,tag)
 """Control extension of boundary mesh sizes on a built-in surface."""
 set_size_from_boundary(dim,tag,val)=
-    _native_geo_mesh_attribute(m->Model.set_size_from_boundary!(m,dim,tag,val))
+    _native_geo_mesh_attribute(m->Model.set_size_from_boundary!(m,dim,tag,val),:size_from_boundary,dim,tag)
 "Built-in `geo.mesh.setSize` on Points not yet synchronized."
 set_size(dimTags,size)=_native_geo_set_size(dimTags,size)
 end
