@@ -1297,11 +1297,19 @@ end
 _geo_with_messages(run,context::_GeoNumericContext)=
     _with_messages(run,message->_geo_msg_warn!(context,message))
 
-# All statements of a file or a string, from the first to the last.
+# All statements of a file or a string, from the first to the last. The built-in
+# kernel starts with its own declarations in the model and ends with those that
+# the statements left there.
 _geo_run_statements!(model,statements,locations,context,allocator_state,executed=Ref(0))=
     _geo_with_messages(context) do
-        Base.inferencebarrier(_exec_geo_statements!)(model,statements,locations,
+        Model._native_geo_kernel_pending(model) && Model._native_geo_kernel_synchronize!(model;
+            context_lc=context.native_context_lc,geometry_tolerance=something(
+                _geo_option_number(context,"Geometry",0,"Tolerance"),1.0e-8))
+        result=Base.inferencebarrier(_exec_geo_statements!)(model,statements,locations,
             firstindex(statements),lastindex(statements),context,allocator_state,executed)
+        _geo_mark_unbound_occ!(model,allocator_state)
+        Model._native_geo_kernel_adopt!(model)
+        result
     end
 
 # Upstream control flow is a token stream, not a block tree (Gmsh.y
@@ -5189,6 +5197,13 @@ function _geo_bl_curve_lateral!(m::GeoModel,c::Int,params,closed,
     return (chapeau,surf)
 end
 
+# What two coherence passes in a row turn a tag into. A negative Curve is reversed.
+function _geo_chain_merges(earlier,later)
+    chain(a,b)=merge!(Dict{Int,Int}(k=>sign(v)*get(b,abs(v),abs(v)) for (k,v) in a),b)
+    return (points=chain(earlier.points,later.points),curves=chain(earlier.curves,later.curves),
+        surfaces=chain(earlier.surfaces,later.surfaces))
+end
+
 # The merge that welds sibling dest vertices also collapses coincident
 # connector/chapeau records; references inside `extrude_sources` values and
 # the boundary-layer `extrude_specs` still name the dropped tags. Rewrite
@@ -5370,6 +5385,7 @@ function _geo_bl_surface_extrude!(m::GeoModel,is::Int,params,blmeta,
     # `v->Surfaces` order: source (ori -1), chapeau (ori +1), laterals in
     # generatrix order (ori by the signed curve tag).
     m.surface_loops[slt]=vcat(-tag,top,laterals)
+    push!(m.derived_surface_loops,slt)
     m.volumes[vol]=Int[slt]
     return (top=top,vol=vol,laterals=laterals)
 end
@@ -5479,6 +5495,19 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
         values(m.meshing.extrude_specs))
     fields=nothing
     made=Any[]
+    # Upstream's `ReplaceAllDuplicates` runs on the coincident copy set after each
+    # curve and *before* any vertex takes its displaced position: ordinary control
+    # copies at index 0 fold into their sources, nonzero-index copies stay
+    # coincident orphans, and the `MSH_POINT_BND_LAYER` beg/end copies weld
+    # the connector dests into one class per `Index`.
+    maps=(points=Dict{Int,Int}(),curves=Dict{Int,Int}(),surfaces=Dict{Int,Int}())
+    function weld!()
+        step=_coherence_merge!(m;enabled=!iszero(_geo_auto_coherence(context)),
+                               remove_degenerated=_geo_auto_coherence(context)>1)
+        _geo_bl_rebind!(m,step)
+        maps=_geo_chain_merges(maps,step)
+        return nothing
+    end
     if !isempty(curve_entities) || pending_points
         # `extrudeField` (`View[-5]`) reads the background field lazily inside
         # the pass — build it only when a wall actually selects that mode, so
@@ -5514,6 +5543,7 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
             (chapeau,surf)=_geo_bl_curve_lateral!(m,c,params,closed,
                 caller,blmeta,scale_field,hprev)
             push!(made,(c,chapeau,surf,kernel))
+            weld!()
         end
         # Point-generatrix connectors resolve their direction against the
         # built field at exec time too (refreshed again at mesh time) — a
@@ -5522,14 +5552,7 @@ function _geo_boundary_layer_extrude!(m::GeoModel,
         _extrude_bl_prepare!(m,caller;_fields=fields,_model=working,
             _mesh1d_options=mesh1d)
     end
-    # Upstream's `ReplaceAllDuplicates` runs on the coincident copy set
-    # *before* any vertex takes its displaced position: ordinary control
-    # copies at index 0 fold into their sources, nonzero-index copies stay
-    # coincident orphans, and the `MSH_POINT_BND_LAYER` beg/end copies weld
-    # the connector dests into one class per `Index`.
-    maps=_coherence_merge!(m;enabled=!iszero(_geo_auto_coherence(context)),
-                           remove_degenerated=_geo_auto_coherence(context)>1)
-    _geo_bl_rebind!(m,maps)
+    isempty(point_out) && isempty(surf_made) || weld!()
     # Only then do the surviving boundary-layer copies take their kernel
     # positions — upstream writes `boundaryLayerVertices` back the same way.
     for (c,_chapeau,surf,kernel) in made
@@ -8140,135 +8163,6 @@ function _geo_split_curve_args(s::AbstractString,
     return (curve_tag,point_tags,String(strip(s)))
 end
 
-# `GEO_Internals::splitCurve` — break a LINE/SPLN/BSPLN curve at the listed
-# control points: each run of consecutive control points becomes a new
-# same-type curve, curve loops and physical-group memberships are rewired
-# in place (`-c` expands to the new tags in reversed, negated order), and
-# the original is deleted. Break vertices not on the control-point list
-# are ignored; a periodic curve (beg == end) wraps its first and last
-# runs into a single curve. Segment tags come from `NEWCURVE()` — `NEWREG()`
-# under `Geometry.OldNewReg` (the default), the per-dimension curve counter
-# at 0 — and physical memberships update the raw group records, which the
-# lazy view resync then re-derives. Returns the new curve tags in creation
-# order.
-# The two upstream `SplitCurve` failure modes are recoverable `Msg::Error`s
-# (followed by the grammar's `yymsg(0, "Could not split curve")`), not aborts:
-# a missing curve or a non-LINE/SPLN/BSPLN type reports and yields nothing.
-# `nothing` marks that path; `caller` formats only the cause messages.
-function _geo_split_curve_impl!(m::GeoModel,curve_tag::Int,
-                                point_tags::Vector{Int},
-                                context::_GeoNumericContext,
-                                caller::AbstractString)
-    if !haskey(m.curves,curve_tag)
-        _geo_msg_error!(context,"Unknown curve $curve_tag to split")
-        return nothing
-    end
-    kind=get(m.curve_types,curve_tag,:line)
-    if !(kind in (:line,:spline,:bspline))
-        # `c->Typ` prints the `MSH_SEGM_*` code: CIRC 202, ELLI 204,
-        # NURBS 208, BEZIER 209 (LINE/SPLN/BSPLN never reach this branch).
-        type_id=kind==:circle ? 202 :
-            kind==:ellipse ? 204 :
-            kind==:nurbs ? 208 :
-            kind==:bezier ? 209 : 0
-        _geo_msg_error!(context,
-            "Cannot split curve $curve_tag with type $type_id")
-        return nothing
-    end
-    # `c->Control_Points` for every type: a multi-point `Line` is a polyline
-    # whose interior points are break candidates; a two-point Line stores
-    # only its end points.
-    controls=haskey(m.curve_control_points,curve_tag) ?
-        copy(m.curve_control_points[curve_tag]) : collect(m.curves[curve_tag])
-    breaks=Set(point_tags)
-    a,b=m.curves[curve_tag]
-    periodic=a==b
-    first_periodic=true
-    last_periodic=false
-    runs=Vector{Int}[]
-    run=Int[]
-    i=1;n=length(controls)
-    while i<=n
-        pv=controls[i]
-        push!(run,pv)
-        if pv in breaks && length(run)>1
-            last_periodic && break
-            (periodic && first_periodic) || push!(runs,copy(run))
-            first_periodic=false
-            run=[pv]
-        end
-        if i==n && periodic && !first_periodic
-            # Upstream's `i = 0` followed by the loop `i++` resumes at the
-            # second control point (the first repeats the last on a
-            # periodic list).
-            i=1
-            last_periodic=true
-        end
-        i+=1
-    end
-    length(run)>1 && push!(runs,copy(run))
-    old_new_reg=!iszero(something(_geo_option_number(
-        context,"Geometry",0,"OldNewReg"),1.0))
-    new_tags=Int[]
-    for nodes in runs
-        tag=old_new_reg ? _geo_newreg_alloc!(m,1,caller) :
-            _alloc_tag!(m,1,0,caller)
-        # A `Line` run of more than two points stays a polyline, stored like
-        # the `Line` statement stores one.
-        _geo_store_curve!(m,tag,nodes;
-            kind=kind==:line ? nothing : kind,
-            control_points=kind!=:line || length(nodes)>2)
-        push!(new_tags,tag)
-    end
-    for (loop,signed_curves) in m.loops
-        any(sc->abs(sc)==curve_tag,signed_curves) || continue
-        rebuilt=Int[]
-        for sc in signed_curves
-            if sc==curve_tag
-                append!(rebuilt,new_tags)
-            elseif sc==-curve_tag
-                for tag in Iterators.reverse(new_tags)
-                    push!(rebuilt,-tag)
-                end
-            else
-                push!(rebuilt,sc)
-            end
-        end
-        m.loops[loop]=rebuilt
-    end
-    # Upstream rewrites the physical group's `Entities` list in place: the
-    # raw records are the canonical store here, and the derived view follows
-    # at the next sync (memberships stay immediately visible either way).
-    carried=get(m.entity_physicals,(1,curve_tag),Int[])
-    for ((dim,ptag),members) in m.raw_physicals
-        dim==1 || continue
-        any(member->abs(member)==curve_tag,members) || continue
-        rebuilt=Int[]
-        for member in members
-            # Gmsh 4.15.2 loses the pieces of a reversed member.
-            member==curve_tag ? append!(rebuilt,new_tags) :
-                member==-curve_tag ? append!(rebuilt,.-reverse(new_tags)) :
-                push!(rebuilt,member)
-        end
-        m.raw_physicals[(dim,ptag)]=rebuilt
-    end
-    for ((dim,ptag),members) in m.physical
-        dim==1 || continue
-        any(==(curve_tag),members) || continue
-        rebuilt=Int[]
-        for member in members
-            member==curve_tag ? append!(rebuilt,new_tags) :
-                push!(rebuilt,member)
-        end
-        m.physical[(dim,ptag)]=rebuilt
-    end
-    for tag in new_tags
-        m.entity_physicals[(1,tag)]=copy(carried)
-    end
-    _geo_delete_entities!(m,[(1,curve_tag)])
-    return new_tags
-end
-
 # The `SplitCurve` call itself — separated from argument parsing so the
 # `FExpr_Multi` Transform path can check the terminator before committing
 # the side effect (upstream only runs `splitCurve` when the production
@@ -8282,15 +8176,43 @@ function _geo_split_curve_run!(m::GeoModel,curve_tag::Int,
             "Split Curve not available with OpenCASCADE geometry kernel")
         return Int[]
     end
-    new_tags=_geo_split_curve_impl!(m,curve_tag,point_tags,context,caller)
     # `GEO_Internals::splitCurve` marks the internals changed even when the
     # operation fails — the `_changed = true` runs before `return ok`.
     context.geo_changed=true
-    if new_tags===nothing
-        _geo_yyerror!(context,"Could not split curve")
-        return Int[]
+    reason=Model._geo_split_curve_refusal(m,curve_tag)
+    reason===nothing && return Model.split_curve!(m,curve_tag,point_tags;caller)
+    _geo_msg_error!(context,reason)
+    _geo_yyerror!(context,"Could not split curve")
+    return Int[]
+end
+
+# `Compound Spline(tag) = {curves} Using intervals;` and `Compound BSpline`.
+function _geo_exec_compound_spline!(m::GeoModel,captures,context::_GeoNumericContext,
+                                    allocator_state)
+    caller="execute_geo: Compound $(captures[1])"
+    (tag,zero_literal)=_geo_exec_def_tag(captures[2],context,"$caller tag")
+    curves=_geo_exec_entity_rhs_tags(captures[3],context,"$caller curves";
+        signed=true,allow_empty=true)
+    intervals=_geo_signed_gmsh_int_value(
+        _geo_eval_numeric(captures[4],context,"$caller intervals"),"$caller intervals")
+    if allocator_state!==nothing && allocator_state.factory==:opencascade
+        _geo_yyerror!(context,"Compound spline only available with built-in geometry kernel")
+        return nothing
     end
-    return new_tags
+    _geo_dup_entity!(context,haskey(m.curves,trunc(Int,tag)),:curve,"compound spline",
+        tag,zero_literal,allocator_state) && return nothing
+    reason=Model._geo_compound_curve_refusal(m,curves,intervals)
+    if reason!==nothing
+        _geo_msg_error!(context,reason)
+        _geo_yyerror!(context,"Could not add compound spline")
+        return nothing
+    end
+    assigned=Base.inferencebarrier(_geo_entity_tag)(m,1,tag,caller,zero_literal)
+    Base.inferencebarrier(Model.compound_curve!)(m,curves,intervals,
+        captures[1]=="Spline" ? :spline : :bspline,assigned;caller)
+    context.geo_changed=true
+    allocator_state===nothing || _geo_allocator_resync_model!(allocator_state,m)
+    return nothing
 end
 
 function _geo_exec_split_curve!(m::GeoModel,tail::AbstractString,
@@ -9478,16 +9400,13 @@ function _exec_line!(m::GeoModel,line::AbstractString,
         context.parametric_surface=nothing
         return
     elseif (mm=match(
-            r"^Compound\s+(Spline|BSpline)\s*\(",
+            r"^Compound\s+(Spline|BSpline)\s*\(\s*(.*?)\s*\)\s*=\s*(.*?)\s*\bUsing\b\s*(.*?)\s*;$",
             line)) !== nothing
-        if allocator_state!==nothing && allocator_state.factory==:opencascade
-            _geo_yyerror!(context,
-                "Compound spline only available with built-in geometry kernel")
-        else
-            throw(ArgumentError(
-                "execute_geo: Compound $(mm.captures[1]) entities are not " *
-                "implemented"))
-        end
+        Base.inferencebarrier(_geo_exec_compound_spline!)(m,mm.captures,context,allocator_state)
+        return
+    elseif match(r"^Compound\s+(Spline|BSpline)\b",line)!==nothing
+        # The only form is `Compound Spline(tag) = {curves} Using intervals;`.
+        _geo_syntax_abort(";")
         return
     elseif (mm=match(
             r"^Compound\s+(Curve|Line|Surface|Volume)\s*\(",
@@ -10280,6 +10199,13 @@ function _geo_exec_set_factory!(raw::AbstractString,m::GeoModel,
         all(iszero,m.occ_kernel.maxima) ? _geo_first_entity_base(context) : 0
     _geo_allocator_set_factory!(allocator_state,factory,base)
     m.next_tag .= max.(m.next_tag,base)
+    _geo_mark_unbound_occ!(m,allocator_state)
+    return nothing
+end
+
+# The entities that OpenCASCADE statements made and that have no shape yet.
+function _geo_mark_unbound_occ!(m::GeoModel,allocator_state)
+    allocator_state===nothing && return nothing
     unbound=empty!(m.occ_kernel.unbound)
     for (dim,live) in enumerate((allocator_state.live_occ_points,allocator_state.live_occ_curves,
                                  allocator_state.live_occ_surfaces,allocator_state.live_occ_volumes)),tag in live

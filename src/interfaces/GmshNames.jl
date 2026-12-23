@@ -435,6 +435,10 @@ module gmsh
             const add_bezier = addBezier
             addPolyline(args...; kwargs...) = API.model.geo.add_polyline(args...; kwargs...)
             const add_polyline = addPolyline
+            addCompoundSpline(args...; kwargs...) = API.model.geo.add_compound_spline(args...; kwargs...)
+            const add_compound_spline = addCompoundSpline
+            addCompoundBSpline(args...; kwargs...) = API.model.geo.add_compound_bspline(args...; kwargs...)
+            const add_compound_bspline = addCompoundBSpline
             addCurveLoop(args...; kwargs...) = API.model.geo.add_curve_loop(args...; kwargs...)
             const add_curve_loop = addCurveLoop
             addCurveLoops(curves) = API.model.geo.add_curve_loops(curves)
@@ -460,6 +464,13 @@ module gmsh
             twist(args...; kwargs...) = _forward(API.model.geo.twist, 11, (:numElements,:heights,:recombine,), args, kwargs)
             extrudeBoundaryLayer(args...; kwargs...) = API.model.geo.extrude_boundary_layer(args...; kwargs...)
             const extrude_boundary_layer = extrudeBoundaryLayer
+            translate(args...; kwargs...) = API.model.geo.translate(args...; kwargs...)
+            rotate(args...; kwargs...) = API.model.geo.rotate(args...; kwargs...)
+            dilate(args...; kwargs...) = API.model.geo.dilate(args...; kwargs...)
+            mirror(args...; kwargs...) = API.model.geo.mirror(args...; kwargs...)
+            symmetrize(args...; kwargs...) = API.model.geo.symmetrize(args...; kwargs...)
+            splitCurve(args...; kwargs...) = API.model.geo.split_curve(args...; kwargs...)
+            const split_curve = splitCurve
             copy(args...; kwargs...) = API.model.geo.copy(args...; kwargs...)
             remove(args...; kwargs...) = API.model.geo.remove(args...; kwargs...)
             removeAllDuplicates(args...; kwargs...) = API.model.geo.remove_all_duplicates(args...; kwargs...)

@@ -963,3 +963,24 @@ end
         end
     end
 end
+
+# Gmsh 4.15.2 merges coincident copies after each extruded curve, so the common
+# end of two walls gives Point 8 and the last one is 12. Its types for what a
+# boundary layer makes are their own.
+@testset "geo boundary-layer extrusion numbers and types" begin
+    ex=_execute_bl_source("""
+        Point(1)={0,0,0,.2};Point(2)={1,0,0,.2};Point(3)={1,1,0,.2};Point(4)={0,1,0,.2};
+        Line(1)={1,2};Line(2)={2,3};Line(3)={3,4};Line(4)={4,1};
+        Curve Loop(1)={1,2,3,4};Plane Surface(1)={1};
+        Extrude{Line{1,2};Layers{3,.1};Recombine;}
+        """)
+    m=ex.model
+    @test isempty(ex.errors)
+    @test [sort!(collect(keys(d))) for d in (m.points,m.curves,m.surfaces)] ==
+        [[1,2,3,4,7,8,12],[1,2,3,4,5,6,7,9,11],[1,8,12]]
+    type(d,t)=Tessella.Model.model_entity_type(m,d,t)
+    @test all(t->type(0,t)=="Boundary layer point",(7,8,12))
+    @test all(t->type(1,t)=="Boundary layer curve",(5,6,7,9,11))
+    @test all(t->type(2,t)=="Boundary layer surface",(8,12))
+    @test (type(0,1),type(1,1),type(2,1))==("Point","Line","Plane")
+end

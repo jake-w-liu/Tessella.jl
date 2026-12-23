@@ -47,7 +47,7 @@ const _CURVE_TYPE_NAMES = Dict{Symbol,String}(
     :line=>"Line", :polyline=>"Line", :circle=>"Circle", :ellipse=>"Ellipse",
     :spline=>"Nurb", :bspline=>"Nurb", :bezier=>"Nurb", :nurbs=>"Nurb",
     :tensor_bezier=>"Bezier", :tensor_bspline=>"BSpline",
-    :boundary_layer=>"BoundaryLayerCurve", :degenerate=>"Unknown")
+    :boundary_layer=>"Boundary layer curve", :degenerate=>"Unknown")
 const _SURFACE_TYPE_NAMES = Dict{Symbol,String}(
     :plane=>"Plane", :ruled=>"Surface", :tric=>"Surface",
     :cylinder=>"Cylinder", :sphere=>"Sphere", :cone=>"Cone",

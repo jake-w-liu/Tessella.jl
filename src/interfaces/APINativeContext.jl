@@ -68,8 +68,7 @@ end
 # Built-in GEO sweeps (`geo.extrude`/`revolve`/`twist`/`extrudeBoundaryLayer`)
 # act on GEO internals. The buffered kernel is published to the model first,
 # the sweep runs on the model exactly like the `.geo` `Extrude` statement, and
-# the created Points/Curves join the kernel so later `geo.add_*` calls can
-# reference them. Returns Gmsh's `outDimTags`.
+# the kernel takes over the result. Returns Gmsh's `outDimTags`.
 function _native_geo_dim_tags(dim_tags,caller)
     (dim_tags isa AbstractVector || dim_tags isa Tuple) || throw(ArgumentError(
         "$caller: dimTags must be a vector of (dim, tag) pairs"))
@@ -86,6 +85,11 @@ function _native_geo_dim_tags(dim_tags,caller)
     return out
 end
 
+# A boundary query returns signed Points and Curves. The sign of a Curve is its
+# direction, which matters to copies and sweeps only.
+_native_geo_unsigned(entities,highest=1)=
+    NTuple{2,Int}[(dim,dim<=highest ? abs(tag) : tag) for (dim,tag) in entities]
+
 function _native_geo_copy_settings_locked!(m::GeoModel)
     m.old_newreg=!iszero(OPTIONS["Geometry.OldNewReg"])
     m.meshing.copy_method=!iszero(OPTIONS["Geometry.CopyMeshingMethod"])
@@ -96,57 +100,69 @@ function _native_geo_publish_locked!(m::GeoModel)
     _native_geo_copy_settings_locked!(m)
     Model._native_geo_kernel_synchronize!(m;
         context_lc=NATIVE_CONTEXT_LC[],geometry_tolerance=OPTIONS["Geometry.Tolerance"])
+    # An edit numbers its results after the kernel's counters, `setMaxTag` included.
+    k=m.meshing.native_geo_kernel
+    m.next_tag .= max.(m.next_tag,(k.point_max,k.curve_max,k.surface_max,k.volume_max))
     return nothing
 end
 
 function _native_geo_copy(dim_tags)
     caller="API.model.geo.copy"
-    entities=_native_geo_dim_tags(dim_tags,caller)
+    entities=_native_geo_unsigned(_native_geo_dim_tags(dim_tags,caller),0)
     return _session_call() do
         m=_model_locked()
         _native_geo_copy_settings_locked!(m)
-        Model._native_geo_kernel_copy!(m,entities,caller)
+        Model._native_geo_kernel_stages_copy(m,entities) ?
+            Model._native_geo_kernel_copy!(m,entities,caller) :
+            _native_geo_edit(m->Model.duplicate_entities!(m,entities;caller))
     end
 end
 
-function _native_geo_after_sweep_locked!(m::GeoModel,points_before,curves_before)
-    kernel=m.meshing.native_geo_kernel
-    # Coherence merges inside the sweep delete GEO records; drop them from the
-    # kernel too so the next synchronization does not resurrect them.
-    removed=Tuple{Int,Int}[]
-    for tag in keys(kernel.points); haskey(m.points,tag) || push!(removed,(0,tag)); end
-    for tag in keys(kernel.curves); haskey(m.curves,tag) || push!(removed,(1,tag)); end
-    for tag in Iterators.flatten((keys(kernel.surface_wires),keys(kernel.copied_surfaces)))
-        haskey(m.surfaces,tag) || push!(removed,(2,tag))
-    end
-    # The largest first: each counter falls to the largest tag that is left.
-    isempty(removed) || Model._native_geo_kernel_forget!(m,sort!(removed;rev=true))
-    for tag in sort!(collect(setdiff(keys(m.points),points_before)))
-        haskey(kernel.points,tag) || Model._native_geo_kernel_admit_point!(m,tag)
-    end
-    isempty(removed) || Model._native_geo_kernel_rewire!(m)
-    for tag in sort!(collect(setdiff(keys(m.curves),curves_before)))
-        haskey(kernel.curves,tag) || Model._native_geo_kernel_admit_curve!(m,tag)
-        law=get(m.meshing.transfinite_curves,tag,nothing)
-        law===nothing || Model._native_geo_kernel_declare_transfinite!(m,tag,law)
-    end
-    kernel.surface_max=max(kernel.surface_max,m.next_tag[3])
-    kernel.volume_max=max(kernel.volume_max,m.next_tag[4])
-    kernel.shell_max=max(kernel.shell_max,maximum(keys(m.surface_loops);init=0))
+function _native_geo_edited_locked!(m::GeoModel)
+    Model._native_geo_kernel_adopt!(m)
     _synchronize_native_context_locked!(m)
     _replace_mesh_cache_locked!(nothing;preserve_source_inputs=true)
     return nothing
 end
 
-# `geo.remove` and `geo.removeAllDuplicates`, on the declared entities as the
-# `.geo` statements `Delete` and `Coherence` do.
+# An edit of the declared entities, done on the model as the `.geo` statement of
+# the same name does it.
 function _native_geo_edit(edit)
-    return lock(STATE_LOCK) do
+    return _session_call() do
         m=_model_locked()
         _native_geo_publish_locked!(m)
-        points_before=Set(keys(m.points));curves_before=Set(keys(m.curves))
-        edit(m)
-        _native_geo_after_sweep_locked!(m,points_before,curves_before)
+        result=edit(m)
+        _native_geo_edited_locked!(m)
+        result
+    end
+end
+
+_native_geo_auto_coherence()=Int(OPTIONS["Geometry.AutoCoherence"])
+
+function _native_geo_transform(dim_tags,transform,caller)
+    entities=_native_geo_unsigned(_native_geo_dim_tags(dim_tags,caller))
+    _native_geo_edit(m->Model.transform_entities!(m,transform,entities;caller,
+        auto_coherence=_native_geo_auto_coherence()))
+    return nothing
+end
+
+function _native_geo_split_curve(curve,points)
+    caller="API.model.geo.split_curve"
+    tag=Model._mesh_attr_positive_int(curve,caller,"curve tag")
+    breaks=Int[Model._mesh_attr_positive_int(point,caller,"point tag") for point in points]
+    return _native_geo_edit(m->Model.split_curve!(m,tag,breaks;caller))
+end
+
+function _native_geo_compound_curve(curves,intervals,kind,tag,caller)
+    members=Int[Model._mesh_attr_positive_int(curve,caller,"curve tag") for curve in curves]
+    count=Model._mesh_attr_positive_int(intervals,caller,"numIntervals")
+    requested=Model._mesh_attr_positive_int(tag,caller,"tag")
+    return _native_geo_edit() do m
+        kernel=m.meshing.native_geo_kernel
+        requested>=0 && haskey(kernel.curves,requested) && throw(ArgumentError(
+            "$caller: built-in GEO Curve[$requested] already exists"))
+        Model.compound_curve!(m,members,count,kind,
+            requested<0 ? kernel.curve_max+1 : requested;caller)
     end
 end
 
@@ -156,7 +172,8 @@ function _native_geo_remove(dim_tags,recursive=false)
     entities=_native_geo_dim_tags(dim_tags,caller)
     all(entity->0<=entity[1]<=3,entities) || throw(ArgumentError(
         "$caller: dimensions must be 0, 1, 2 or 3"))
-    return _native_geo_edit(m->Model._geo_delete_entities!(m,entities;recursive))
+    _native_geo_edit(m->Model._geo_delete_entities!(m,entities;recursive))
+    return nothing
 end
 
 function _native_geo_sweep(kind::Symbol,dim_tags,arguments;numElements=Int[],
@@ -165,12 +182,14 @@ function _native_geo_sweep(kind::Symbol,dim_tags,arguments;numElements=Int[],
     return _session_call() do
         m=_model_locked()
         _native_geo_publish_locked!(m)
-        params=Model._model_occ_sweep_mesh_params(numElements,heights,recombine,caller)
-        points_before=Set(keys(m.points));curves_before=Set(keys(m.curves))
+        # Without layers the record of the sweep is still what evaluates the swept
+        # Surfaces, so it goes along with empty ones.
+        params=something(Model._model_occ_sweep_mesh_params(numElements,heights,recombine,caller),
+            GeoExec._GEO_EXTRUDE_PARAMS)
         dims=Int[]
         settings=(;params,caller,out_dims=dims,
             return_lateral=!iszero(OPTIONS["Geometry.ExtrudeReturnLateralEntities"]),
-            auto_coherence=Int(OPTIONS["Geometry.AutoCoherence"]))
+            auto_coherence=_native_geo_auto_coherence())
         tags=if kind===:translate
             Model.extrude_entities!(m,entities,Float64.(Tuple(arguments));settings...)
         elseif kind===:rotate
@@ -181,7 +200,7 @@ function _native_geo_sweep(kind::Symbol,dim_tags,arguments;numElements=Int[],
             Model.twist_entities!(m,entities,(ax,ay,az),(x,y,z),(dx,dy,dz),angle;
                 spline_points=Int(OPTIONS["Geometry.ExtrudeSplinePoints"]),settings...)
         end
-        _native_geo_after_sweep_locked!(m,points_before,curves_before)
+        _native_geo_edited_locked!(m)
         NTuple{2,Int}[(dims[k],Int(tags[k])) for k in eachindex(tags)]
     end
 end
@@ -211,7 +230,6 @@ function _native_geo_extrude_boundary_layer(dim_tags,numElements=[1],heights=Flo
     return _session_call() do
         m=_model_locked()
         _native_geo_publish_locked!(m)
-        points_before=Set(keys(m.points));curves_before=Set(keys(m.curves))
         context=GeoExec._GeoNumericContext()
         context.native_context_lc=NATIVE_CONTEXT_LC[]
         IO._geo_set_options!(context,OPTIONS)
@@ -220,7 +238,7 @@ function _native_geo_extrude_boundary_layer(dim_tags,numElements=[1],heights=Flo
         tags=GeoExec._geo_boundary_layer_extrude!(m,entities,params,blmeta,context,caller;
             out_dims=dims)
         out=NTuple{2,Int}[(dims[k],Int(tags[k])) for k in eachindex(tags)]
-        _native_geo_after_sweep_locked!(m,points_before,curves_before)
+        _native_geo_edited_locked!(m)
         out
     end
 end
