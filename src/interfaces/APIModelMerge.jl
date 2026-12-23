@@ -242,13 +242,8 @@ end
 
 function _merge_with_exit(filename::AbstractString;abort_on_error::Bool=false)
     path=_model_import_filename(filename,"API.merge")
-<<<<<<< ours
-    return lock(STATE_LOCK) do
-        extension=IO._import_kind(path)
-=======
     return _session_call() do
-        extension=_model_import_kind(path)
->>>>>>> theirs
+        extension=IO._import_kind(path)
         if extension==".pos"
             _model_locked()
             return _list_model_merge!(path,"API.merge")
