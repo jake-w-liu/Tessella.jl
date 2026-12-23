@@ -50,10 +50,11 @@ common(R, r) = 8 * simpson(t -> sqrt(R^2 - r^2 * sin(t)^2) * r^2 * cos(t)^2, 0, 
 end
 
 @testset "different radii" begin
-    for (op, volume) in ((:fuse, π / 2 + 0.18π - common(0.5, 0.3)), (:cut, π / 2 - common(0.5, 0.3)), (:intersect, common(0.5, 0.3)))
+    for (op, volume, n) in ((:fuse, π / 2 + 0.18π - common(0.5, 0.3), [7, 11, 7, 1]), (:cut, π / 2 - common(0.5, 0.3), [5, 8, 4, 1]), (:intersect, common(0.5, 0.3), [3, 5, 4, 1]))
         fresh()
         out, _ = boolean(op, [cylinder(0, 0, 0, 0, 0, 2, 0.5)], [cylinder(-1, 0, 1, 2, 0, 0, 0.3)])
         @test length(out) == 1 && closed(out[1])
+        @test counts() == n
         @test masses(out) ≈ [volume] atol = 2e-6
     end
     # each face has one pcurve per side of its seam; Gmsh's measures
@@ -175,4 +176,20 @@ end
         @test masses(out) ≈ [volume] rtol = 1e-9
         k === nothing || @test counts() == k
     end
+end
+
+# A closed section starts where OpenCASCADE's walk over the angle of one
+# surface starts: on its seam, or where that angle turns. Gmsh's points; the
+# marching start would leave a needle triangle there.
+@testset "first point of a section: $name" for (name, a, b, n, starts) in (
+    ("drill through both sides", () -> cylinder(0, 0, 0, 0, 0, 2, 0.7), () -> cylinder(-2, 0, 1, 4, 0, 0, 0.4), [5, 8, 4, 1], [(-0.7, 0, 1.4)]),
+    ("ball in a cylinder", () -> cylinder(0, 0, 0, 0, 0, 2, 0.5), () -> (3, occ.add_sphere(-0.35, 0.05, 1, 0.3)), [5, 7, 4, 1], [(-0.357155, 0.349915, 1)]),
+    ("ball in a cone", () -> (3, occ.add_cone(0, 0, 0, 0, 0, 1, 0.6, 0.2)), () -> (3, occ.add_sphere(-0.3, 0.05, 0.4, 0.2)), [5, 7, 4, 1], [(-0.401848, -0.112499, 0.456754)]),
+    ("grazing cylinder", () -> cylinder(0, 0, 0, 0, 0, 2, 0.5), () -> cylinder(-0.6, -1, 1, 0, 2, 0, 0.3), [3, 4, 4, 1], [(-0.5, 0, 0.717157)]),
+    ("grazing wide cylinder", () -> cylinder(0, 0, 0, 0, 0, 2, 0.3), () -> cylinder(-0.6, -1, 1, 0, 2, 0, 0.5), [3, 4, 4, 1], [(-0.1, -0.282843, 1)]))
+    fresh()
+    boolean(:cut, [a()], [b()])
+    @test counts() == n
+    points = [A.model.get_value(0, t, Float64[]) for (_, t) in A.model.get_entities(0)]
+    @test all(q -> any(p -> isapprox(p, collect(q); atol=2e-6), points), starts)
 end

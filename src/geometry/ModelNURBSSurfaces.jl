@@ -229,9 +229,21 @@ end
 # parameters with their first and second derivatives.
 function _model_nurbs_reparam(g,u,v)
     ru,rv=g.reparam.u,g.reparam.v
-    su,dsu,ddsu=ru===nothing ? (u,1.0,0.0) : _occ_conic_reparam(ru,u)
-    sv,dsv,ddsv=rv===nothing ? (v,1.0,0.0) : _occ_conic_reparam(rv,v)
+    su,dsu,ddsu=_model_nurbs_reparam(g,1,ru,u)
+    sv,dsv,ddsv=_model_nurbs_reparam(g,2,rv,v)
     return su,dsu,ddsu,sv,dsv,ddsv
+end
+
+# One direction of it. The map ends with the patch, so the wrap of a parameter
+# a period outside a closed patch (`_model_nurbs_closed_parameters`) comes
+# before it: the map alone returned the seam for all of them.
+_model_nurbs_reparam(g,axis::Int,::Nothing,t)=(t,1.0,0.0)
+function _model_nurbs_reparam(g,axis::Int,map,t)
+    lo,hi=_occ_conic_reparam_range(map)
+    pad=1e-9*(hi-lo)
+    (t<lo-pad || t>hi+pad) &&
+        (t=_model_nurbs_wrapped(g.patch.surface,axis,Float64(t),lo,hi))
+    return _occ_conic_reparam(map,t)
 end
 @inline _model_nurbs_reparametrized(g)=hasproperty(g,:reparam) && g.reparam!==nothing
 

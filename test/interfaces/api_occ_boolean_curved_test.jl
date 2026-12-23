@@ -48,7 +48,7 @@ const CASES = (
     (name="torus across both seams", op=:fragment, a=CUBE, b=(:torus, 1, 0, 0, 0.5, 0.2), out=V(1, 2, 3), counts=[11, 18, 11, 3],
      masses=[8 - HALF_RING, HALF_RING, HALF_RING]),
     # the tool's end lies in the apex of the cone beyond the frustum
-    (name="drilled frustum", op=:cut, a=(:cone, 0, 0, 0, 0, 0, 1, 0.6, 0.2), b=(:cylinder, 0, 0, -0.5, 0, 0, 2, 0.3), out=V(1),
+    (name="drilled frustum", op=:cut, a=(:cone, 0, 0, 0, 0, 0, 1, 0.6, 0.2), b=(:cylinder, 0, 0, -0.5, 0, 0, 2, 0.3), out=V(1), counts=[3, 5, 3, 1],
      masses=[0.75π * (0.6^2 + 0.6 * 0.3 + 0.3^2) / 3 - 0.75π * 0.3^2]),
     # a cone on its tip touches the box in a point
     (name="cone on its tip", op=:fragment, a=(:cone, 0, 0, 1, 0, 0, 1, 0, 0.5), b=(:box, -1, -1, 0, 2, 2, 1), out=V(1, 2), counts=[10, 15, 8, 2], masses=[π / 12, 4]),
@@ -136,13 +136,32 @@ const BALL = 4π * 0.3^3 / 3
     end
 end
 
-# The section circle passes d from both poles; its start was welded to the
-# seam crossing. Gmsh has one point and one curve fewer: its circle starts on
-# the seam.
+# Two bodies in general position, one pair per past defect. The pieces of each
+# body fill it. Gmsh has the same counts, but returns the last two tori uncut,
+# although they share a volume of 0.13.
+volume(s, x, y, z, a...) = s == :sphere ? 4π / 3 * a[1]^3 : s == :torus ? 2π^2 * a[1] * a[2]^2 :
+    π * hypot(a[1:3]...) * (s == :cylinder ? a[4]^2 : (a[4]^2 + a[4] * a[5] + a[5]^2) / 3)
+@testset "$name" for (name, a, b, n) in (
+        ("a section beyond both seams of a torus", (:torus, 0.2, 0.42, -0.1, 0.72, 0.22), (:torus, -0.24, 0.15, -0.24, 0.92, 0.2), [12, 24, 12, 3]),
+        ("one vertex at a tube's seam", (:torus, 0.48, -0.25, -0.41, 0.73, 0.25), (:sphere, -0.01, -0.34, 0.14, 0.74), [5, 9, 5, 3]),
+        ("a rim pierces a curved wall", (:cone, -0.87, 1, -0.51, 1.33, -1.19, 1.25, 0.69, 0.49), (:cylinder, 0.68, -1.15, -1.39, -0.47, 2.02, 2.34, 0.79), [9, 15, 11, 3]),
+        ("a section near a pole", (:sphere, -0.1, 0.2, 0.03, 0.54), (:sphere, 0.03, 0.28, 0.12, 0.61), [5, 8, 4, 3]),
+        ("a cap across a torus's seam", (:cylinder, 1.03, -0.31, -0.39, -2.11, 1.04, -0.17, 0.7), (:torus, 0.35, -0.41, -0.45, 0.67, 0.4), [10, 19, 11, 3]),
+        ("a section smaller than a grid cell", (:sphere, -0.329, 0.473, 0.306, 0.324), (:cylinder, 0.303, -0.043, 1.223, 0, 0, -2.284, 0.493), [5, 7, 6, 3]),
+        ("a seam cut twice by rounding", (:sphere, 0.2838230369643223, -0.45480940761106536, -0.12086629227448342, 0.7710030688039149), (:sphere, 0.044190083181478435, 0.07720273576472347, 0.05920665406285319, 0.48388721292689507), [5, 8, 4, 3]),
+        ("a torus touches a cap from outside", (:cone, -2.09, -0.45, -0.5, 3.49, 0, 0, 0.38, 0.71), (:torus, 0.39, 0.36, -0.42, 0.69, 0.32), [5, 9, 8, 3]),
+        ("a small region in a torus's corner", (:torus, -0.14, 0.48, -0.31, 0.89, 0.24), (:torus, -0.38, 0.15, -0.08, 0.93, 0.21), [10, 20, 10, 3]))
+    out, images = pair(:fragment, a, b)
+    @test counts() == n && all(closed, out)
+    @test [sum(masses(i)) for i in images] ≈ [volume(a...), volume(b...)] rtol = 3e-7
+end
+
+# The section circle passes d from both poles; its start was welded to the seam
+# crossing. It starts on the seam, as Gmsh's does.
 @testset "a section $d from the poles" for d in (5e-4, 1e-4, 1e-5)
     out, _ = pair(:fragment, (:box, 0, 0, 0, 1, 1, 1), (:sphere, 1 - d, 0.5, 0.5, 0.25))
     h = 0.25 - d; outside = π * h^2 * (0.75 - h) / 3; inside = 4π * 0.25^3 / 3 - outside
-    @test out == V(1, 2, 3) && counts() == [13, 20, 10, 3] && all(closed, out)
+    @test out == V(1, 2, 3) && counts() == [12, 19, 10, 3] && all(closed, out)
     @test masses(out) ≈ [1 - inside, inside, outside] rtol = 2e-8
 end
 

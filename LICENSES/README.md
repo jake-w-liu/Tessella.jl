@@ -24,7 +24,7 @@ LGPL. GPL version 3 is therefore the common license for this distribution.
 Simply choosing LGPL would not satisfy the Gmsh and libstdc++ source terms.
 No additional restriction is imposed on the independently authored material.
 
-OCCT 7.9.3 source is LGPL-2.1-only with the OCCT exception. Its notices and
+OCCT 7.8.1 and 7.9.3 source is LGPL-2.1-only with the OCCT exception. Its notices and
 exception are retained. LGPL 2.1 section 3 permits applying ordinary GPL terms
 to a copy in a combined GPL work. The exception concerns object code using
 OCCT headers; it does not place translated classifier source under MIT.
@@ -56,6 +56,7 @@ without consulting upstream source.
 | `src/interfaces/APIPlugins.jl` | Gmsh 4.15.2 `src/geo/MEdge.cpp`: `SortEdgeConsecutive`, alongside plugin compatibility routines; GPL-2.0-or-later. |
 | `src/interfaces/APIInverseGradientError.jl` | Gmsh 4.15.2 `src/mesh/qualityMeasuresJacobian.cpp`: the `minIGEMeasure` bound and its subdivision; GPL-2.0-or-later. |
 | `src/geometry/ModelDiscreteCurveGeometry.jl` | Gmsh 4.15.2 `src/geo/MEdge.cpp`: `SortEdgeConsecutive`; GPL-2.0-or-later. |
+| `src/geometry/ModelBoolean.jl` | OCCT 7.8.1 `src/IntAna/IntAna_IntQuadQuad.cxx`, `src/IntPatch/IntPatch_ImpImpIntersection_4.gxx` (`IntCyCy`) and `src/IntPatch/IntPatch_WLineTool.cxx`: where a closed intersection line starts; LGPL-2.1-only WITH OCCT-exception-1.0. |
 | `src/geometry/ModelCurved.jl` | Gmsh 4.15.2 `src/geo/Geo.cpp` `EndCurve` and parameter-search routines; GPL-2.0-or-later. OCCT 7.9.3 geometric operations, extrema/projection, `BRepClass_FaceClassifier` chain and associated 2-D transition/intersection routines; LGPL-2.1-only WITH OCCT-exception-1.0. |
 | `src/meshing/Mesh3DGmshOptimize.jl` | Gmsh 4.15.2 `src/mesh/meshGRegionLocalMeshMod.cpp`: ring-swap pattern ordering; GPL-2.0-or-later. The upstream SHA-256 is `abfb4c8cbda1356aeaf8cf017eea2ebf103acbbd2a22664a49664c0157bec658`. |
 | `src/meshing/Mesh3DNetgenOptimize.jl` | Gmsh 4.15.2 `src/mesh/meshGRegionNetgen.cpp`: `optimizeMeshGRegionNetgen`, `buildNetgenStructure`, `TransferVolumeMesh`; GPL-2.0-or-later. NETGEN as shipped in Gmsh 4.15.2 `contrib/Netgen` (`nglib_gmsh.cpp`, `libsrc/meshing` `meshfunc.cpp`, `improve3.cpp`, `smoothing3.cpp`, `meshtool.cpp`, `meshclass.cpp`, `localh.cpp`, `findip.hpp`, `libsrc/linalg` `bfgs.cpp`, `linsearch.cpp`): volume optimization; LGPL-2.1-or-later, see [NOTICES.md#netgen](NOTICES.md#netgen). |
@@ -95,7 +96,8 @@ these attributions alongside Tessella's 2026 Julia adaptation and changes.
   [GPL version 2](GPL-2.0-or-later.txt).
 - [HXT as distributed with Gmsh 4.15.2](https://github.com/live-clones/gmsh/tree/gmsh_4_15_2/contrib/hxt),
   [grant and Gmsh combination exception](NOTICES.md#hxt).
-- [OCCT 7.9.3 sources](https://github.com/Open-Cascade-SAS/OCCT/tree/V7_9_3),
+- OCCT [7.8.1](https://github.com/Open-Cascade-SAS/OCCT/tree/V7_8_1) and
+  [7.9.3](https://github.com/Open-Cascade-SAS/OCCT/tree/V7_9_3) sources,
   [LGPL 2.1](LGPL-2.1-only.txt), and
   [OCCT exception 1.0](NOTICES.md#occt-exception).
 - [GCC 11.3.0 sources](https://github.com/gcc-mirror/gcc/tree/releases/gcc-11.3.0/libstdc%2B%2B-v3),

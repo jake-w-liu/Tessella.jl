@@ -343,12 +343,8 @@ function _occ_curve_sig(sm::GeoModel,c::Int)
     a,b=sm.curves[c]
     pa=_occ_r9(sm.points[a]);pb=_occ_r9(sm.points[b])
     kind=get(sm.curve_types,c,:line)
-    pm=pa
-    try
-        crv,t0,t1=_brep_edge_curve(sm,c)
-        crv.kind===:degenerate || (pm=_occ_r9(_brep_curve_eval(crv,(t0+t1)/2)))
-    catch
-    end
+    crv,t0,t1=_brep_edge_curve(sm,c)
+    pm=crv.kind===:degenerate ? pa : _occ_r9(_brep_curve_eval(crv,(t0+t1)/2))
     pa>pb && ((pa,pb)=(pb,pa))
     return _OCCCurveSig(kind,pa,pb,pm)
 end
@@ -1114,13 +1110,8 @@ function _model_occ_boolean_face_rev(pub::_ModelOCCBooleanPub,stag::Int,
             ε=max(scale*diag,8*_BREP_TOL)
             ε==previous && break
             previous=ε
-            pin=pout=nothing
-            try pin=_brep_point_in_solid(sv,c.+ε.*n,_BREP_TOL,caller)
-            catch
-            end
-            try pout=_brep_point_in_solid(sv,c.-ε.*n,_BREP_TOL,caller)
-            catch
-            end
+            pin=_brep_point_side(sv,c.+ε.*n,_BREP_TOL)
+            pout=_brep_point_side(sv,c.-ε.*n,_BREP_TOL)
             pin===true && pout===false && return true
             pin===false && pout===true && return false
             pin===pout===true && (saw_in=true)
@@ -1420,7 +1411,11 @@ function _occ_frame_uv(g,ch::_OCCFrameChange)
     kind in (:cylinder,:cone) && return (1.0,ch.s)
     kind in (:tensor_bspline,:tensor_bezier) && haskey(g,:patch) || return (1.0,1.0)
     f=g.patch.surface
-    return _occ_frame_knots(ch,f,f.knots_u,f.knots_v)
+    k=_occ_frame_knots(ch,f,f.knots_u,f.knots_v)
+    # `reparam` makes the parameter of a swept conic its angle
+    maps=get(g,:reparam,nothing)
+    return maps===nothing || ch.back ? k :
+        (maps.u===nothing ? k[1] : 1.0,maps.v===nothing ? k[2] : 1.0)
 end
 
 # A curve or face record after the change `ch`.
@@ -1844,12 +1839,7 @@ function _model_occ_boolean_framed(m::GeoModel,op::Symbol,odt,tdt,
     # operand volumes, for the sanity check of the result below
     omass=Float64[]
     for t in in_tags
-        push!(omass,try
-            first(_model_occ_solid_measure(kernel,kernel.bindings[(3,t)];
-                                           want_centroid=false))
-        catch
-            NaN
-        end)
+        push!(omass,_model_occ_boolean_measure(kernel,kernel.bindings[(3,t)]))
     end
     # the sanity check runs on the staged result, before the kernel changes:
     # a raise leaves the model as it was, as Gmsh does on a failed Boolean
@@ -1890,12 +1880,9 @@ function _model_occ_boolean_framed(m::GeoModel,op::Symbol,odt,tdt,
     return out_dt,out_map
 end
 
-# Volume of a kernel solid, NaN when it cannot be measured.
-_model_occ_boolean_measure(kernel,id)=try
-    id==0 ? NaN : first(_model_occ_solid_measure(kernel,id;want_centroid=false))
-catch
-    NaN
-end
+# Volume of a kernel solid, NaN for one the kernel does not hold (id 0).
+_model_occ_boolean_measure(kernel,id)=id==0 ? NaN :
+    first(_model_occ_solid_measure(kernel,id;want_centroid=false))
 
 # The shape of result volume `sv` of the scratch model: staged when it is
 # published, else the kept operand's binding.
@@ -1933,17 +1920,12 @@ end
 # below the sum of either group, cut between the largest object less the tools
 # and the sum of the objects (the operands of a group may overlap), and each
 # fragmented operand is the sum of its pieces. A fuse of two crossed cylinders
-# once returned one of them unchanged; this raises instead. Volumes that cannot
-# be measured are not checked.
+# once returned one of them unchanged; this raises instead. A solid outside the
+# kernel has no volume to check.
 function _model_occ_boolean_sanity(kernel,op,omass,nobj,out_ids,img_ids,
                                    caller;obounds=Any[])
     all(isfinite,omass) || return nothing
-    vol(id)=try
-        id==0 ? NaN :
-            first(_model_occ_solid_measure(kernel,id;want_centroid=false))
-    catch
-        NaN
-    end
+    vol(id)=_model_occ_boolean_measure(kernel,id)
     rmass=Float64[]
     for id in unique(out_ids)
         push!(rmass,vol(id))
@@ -2428,29 +2410,32 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
             vb=_brep_sec_vertex(reps,sec.oi,sec.oj,
                                 esplits[sec.oi],esplits[sec.oj],
                                 sec,hi,tol,mscale)
-            for a in (va,vb)
-                a===nothing && continue
-                a.A!==nothing && push!(get!(Vector{Float64},
-                    esplits[sec.oi],a.A[2]),a.A[3])
-                a.B!==nothing && push!(get!(Vector{Float64},
-                    esplits[sec.oj],a.B[2]),a.B[3])
-            end
+            _brep_sec_register!(esplits,sec.oi,sec.oj,va,vb)
             cuts=copy(get(sec_cuts,si,Float64[]))
-            for k in (sec.oi,sec.oj)
+            seamcuts=Tuple{Float64,Int}[]
+            for (side,k) in enumerate((sec.oi,sec.oj))
                 S=reps[k]
                 face=k==sec.oi ? S.faces[sec.fa] : S.faces[sec.fb]
                 spc=k==sec.oi ? sec.pcA : sec.pcB
-                append!(cuts,_brep_pc_seam_cuts(S.edges,face,spc,lo,hi,tol))
+                for t in _brep_pc_seam_cuts(S.edges,face,spc,lo,hi,tol)
+                    push!(cuts,t)
+                    push!(seamcuts,(t,side))
+                end
             end
             for (s0,s1) in _brep_split_ranges(lo,hi,cuts,tol)
-                a0=s0-lo<tol ? va : nothing
-                a1=s1-hi>-tol ? vb : nothing
+                a0=s0-lo<tol ? va : _brep_sec_seam_vertex(reps,sec.oi,sec.oj,
+                    esplits[sec.oi],esplits[sec.oj],sec,s0,seamcuts,tol,mscale)
+                a1=s1-hi>-tol ? vb : _brep_sec_seam_vertex(reps,sec.oi,sec.oj,
+                    esplits[sec.oi],esplits[sec.oj],sec,s1,seamcuts,tol,mscale)
+                _brep_sec_register!(esplits,sec.oi,sec.oj,a0,a1)
                 # a meeting of three operands: one vertex and node for all
                 P0=_brep_triple_at(triples,si,s0,tol)
                 P1=_brep_triple_at(triples,si,s1,tol)
-                push!(sec_edges,(curve=sec.curve,t0=s0,t1=s1,
-                                 v0=P0===nothing ? _brep_sec_vfix(a0) : P0,
-                                 v1=P1===nothing ? _brep_sec_vfix(a1) : P1))
+                v0=P0===nothing ? _brep_sec_vfix(a0) : P0
+                v1=P1===nothing ? _brep_sec_vfix(a1) : P1
+                s0=_brep_vertex_param(sec.curve,v0,s0)
+                s1=_brep_vertex_param(sec.curve,v1,s1)
+                push!(sec_edges,(curve=sec.curve,t0=s0,t1=s1,v0=v0,v1=v1))
                 se=length(sec_edges)
                 push!(sec_ops,(sec.oi,sec.oj))
                 fa=reps[sec.oi].faces[sec.fa]
@@ -2475,8 +2460,6 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
     for i in 1:N
         es=esplits[i];S=reps[i]
         for (fidx,f) in enumerate(S.faces), sf in secs_pf[i][fidx]
-            uper=_brep_uperiod(f.sg)
-            ulo=_brep_face_ubase(S.edges,f)
             for (tend,anc) in ((sf.span[1],get(sf,:anc0,nothing)),
                                (sf.span[2],get(sf,:anc1,nothing)))
                 # an endpoint anchored on this operand's own wire edge
@@ -2484,7 +2467,7 @@ function _occ_mixed_collect(op::Symbol,reps,isvol::Vector{Bool},nobj::Int,
                 # re-projecting the fitted uv would only add a
                 # residual-off duplicate split
                 _brep_anchor_own(get(sf,:myside,1),anc) && continue
-                uv=_brep_wrap_u(_brep_pc_eval(sf.pc,tend),ulo,uper)
+                uv=_brep_wrap_uv(_brep_pc_eval(sf.pc,tend),S.edges,f)
                 for wire in f.wires,(eidx,sign,epc) in wire
                     e=S.edges[eidx]
                     lo,hi=minmax(e.t0,e.t1)
@@ -2917,13 +2900,8 @@ function _occ_rim_reparam(ar,ca,ck,tol)
         β+=k*_OCC_TWO_PI;vlo+=k*_OCC_TWO_PI;vhi+=k*_OCC_TWO_PI
     end
     γ,δ=ar.neg ? (-1/α,β/α) : (1/α,-β/α)
-    local pc2,f
-    try
-        pc2,f=_brep_pc_reparam(ar.pc,γ,δ,tol,"OCC Boolean")
-    catch err
-        err isa ArgumentError || rethrow()
-        return nothing
-    end
+    _brep_pc_reparamable(ar.pc,γ,tol) || return nothing
+    pc2,f=_brep_pc_reparam(ar.pc,γ,δ,tol,"OCC Boolean")
     fwd2=xor(ar.fwd,α<0,ar.neg,f)
     return merge(ar,(key=ck,fwd=fwd2,pc=pc2,crv=ca.crv,vt0=vlo,vt1=vhi,
                      neg=f,t0=f ? -vhi : vlo,t1=f ? -vlo : vhi))
@@ -3021,13 +2999,11 @@ function _occ_mixed_cells(kept,op::Symbol,nobj::Int,caller)
         return 0
     end
     for lst in inc
-        seen=Dict{Int,NamedTuple}()
-        for (fi,ar) in lst
-            haskey(seen,fi) || (seen[fi]=ar)
-        end
-        fs=collect(keys(seen))
-        if length(fs)==1
-            fi=only(fs)
+        # a pole is a point: no two sides meet there
+        lst[1][2].crv.kind===:degenerate && continue
+        # one row per use: a closed face meets itself at its seam
+        if length(lst)==1
+            fi=lst[1][1]
             a=useid(fi,+1);b=useid(fi,-1)
             a!=0 && b!=0 && uni(a,b)
             continue
@@ -3037,7 +3013,7 @@ function _occ_mixed_cells(kept,op::Symbol,nobj::Int,caller)
         Pe=_brep_curve_eval(ar0.crv,tm)
         t=_occ_edge_tangent(ar0.crv,tm,tol)
         if t===nothing || _b3norm(t)<tol
-            for a in fs,b in fs
+            for (a,_) in lst,(b,_) in lst
                 a<b || continue
                 for s in (1,-1)
                     x=useid(a,s);y=useid(b,s)
@@ -3051,8 +3027,8 @@ function _occ_mixed_cells(kept,op::Symbol,nobj::Int,caller)
         ref=abs(t[1])<0.9 ? (1.0,0.0,0.0) : (0.0,1.0,0.0)
         u1=_b3unit(_b3cross(t,ref));u2=_b3cross(t,u1)
         rows=NamedTuple[]
-        for fi in fs
-            ar=seen[fi];spec=kept[fi]
+        for (fi,ar) in lst
+            spec=kept[fi]
             tm2=(ar.t0+ar.t1)/2
             uvm=_brep_pc_eval(ar.pc,tm2)
             n=_brep_surface_normal(spec.sg,uvm[1],uvm[2])

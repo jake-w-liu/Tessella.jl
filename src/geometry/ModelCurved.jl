@@ -1273,6 +1273,10 @@ _occ_geometry(m::GeoModel,tag::Int) =
 _occ_geometry(g::NamedTuple) = hasproperty(g,:occ) ? g : nothing
 _occ_geometry(::Nothing) = nothing
 
+# How far a record of size `scale` may lie from its vertices. The operands of a
+# Boolean keep the rounding of their place in the model.
+_occ_record_tolerance(scale)=max(1e-9*scale,64*_brep_position_eps(scale))
+
 # Whether the curve's endpoints still satisfy its OCC record. Materialized
 # geometry is authoritative: a vertex moved independently of its edge leaves a
 # stale record that must fail queries rather than answer with old geometry.
@@ -1280,7 +1284,7 @@ function _occ_endpoints_satisfied(m::GeoModel, tag::Int, g)
     a,b=m.curves[tag]
     pa,pb=m.points[a],m.points[b]
     scale=max(maximum(abs,pa),maximum(abs,pb),get(g,:r,0.0))
-    tol=1e-9*scale
+    tol=_occ_record_tolerance(scale)
     if g.occ===:circle
         a==b && begin
             rel=_arc_sub(pa,g.center)
@@ -1485,7 +1489,7 @@ function _materialized_cylinder_consistent(m::GeoModel, tag::Int, rec)
     top=rec.center .+ rec.axis
     scale=max(rec.radius,
               maximum(abs,rec.center),maximum(abs,rec.axis))
-    tol=1e-9*scale
+    tol=_occ_record_tolerance(scale)
     circles,seams,degenerates=_materialized_boundary_records(m,tag)
     (length(circles)==2 && length(seams)==1 && isempty(degenerates)) ||
         return false
@@ -1510,7 +1514,7 @@ end
 
 function _materialized_sphere_consistent(m::GeoModel, tag::Int, rec)
     scale=max(rec.radius,maximum(abs,rec.center))
-    tol=1e-9*scale
+    tol=_occ_record_tolerance(scale)
     circles,seams,degenerates=_materialized_boundary_records(m,tag)
     (length(circles)==1 && isempty(seams) && length(degenerates)==2) ||
         return false
@@ -1534,7 +1538,7 @@ function _materialized_cone_consistent(m::GeoModel, tag::Int, rec)
     top=rec.center .+ rec.axis
     scale=max(rec.r1,rec.r2,
               maximum(abs,rec.center),maximum(abs,rec.axis))
-    tol=1e-9*scale
+    tol=_occ_record_tolerance(scale)
     circles,seams,degenerates=_materialized_boundary_records(m,tag)
     (length(seams)==1 &&
      length(circles)==(rec.r1>0)+(rec.r2>0) &&

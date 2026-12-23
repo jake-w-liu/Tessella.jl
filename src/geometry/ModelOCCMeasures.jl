@@ -961,7 +961,7 @@ function _model_occ_sphere_face_integrals(kernel,fid)
     total=zeros(10)
     for (wi,wire_id) in enumerate(shape.children)
         uses=kernel.shapes[wire_id].geometry.uses
-        acc=zeros(10); turn=0.0
+        acc=zeros(11)
         for (eid,rev) in uses
             entry=get(rec.pcurves,kernel.shape_tags[eid][2],nothing)
             entry===nothing && return nothing
@@ -977,35 +977,51 @@ function _model_occ_sphere_face_integrals(kernel,fid)
                 get(eg,:occ,nothing) in (:circle,:ellipse)
             cuts=exact ? _occ_sphere_conic_panels(t0,t1) :
                 _model_occ_pcurve_measure_panels(pc,t0,t1,eg,(true,true))
-            for k in 1:length(cuts)-1
-                a=cuts[k];h=(cuts[k+1]-a)/2;mid=a+h
+            function panel(a,b)
+                out=zeros(11);noise=0.0;h=(b-a)/2;mid=a+h
                 for i in 1:4, sgn in (-1,1)
                     t=mid+sgn*h*_OCC_GL_T[i]
-                    local w,su,cu,sv,cv,v
                     if exact
                         su,cu,sv,cv,v,du=_occ_sphere_conic_chart(rec,eg,t)
-                        w=_OCC_GL_W[i]*h*du
                     else
                         (u,v),(du,_)=_occ_pcurve_d1(pc,t)
-                        w=_OCC_GL_W[i]*h*du
                         su,cu=_gm_sincos(u); sv,cv=_gm_sincos(v)
                     end
+                    w=_OCC_GL_W[i]*h*du
                     q=v/2+sv*cv/2          # ∫cos²v dv
                     c3=sv-sv*sv*sv/3       # ∫cos³v dv
-                    turn+=w
-                    acc[1]+=w*(-sv)
-                    acc[2]+=w*(-cu*q)
-                    acc[3]+=w*(-su*q)
-                    acc[4]+=w*(-sv*sv/2)
-                    acc[5]+=w*(-cu*cu*c3)
-                    acc[6]+=w*(-su*cu*c3)
-                    acc[7]+=w*(-su*su*c3)
-                    acc[8]+=w*(cu*cv*cv*cv/3)
-                    acc[9]+=w*(su*cv*cv*cv/3)
-                    acc[10]+=w*(-sv*sv*sv/3)
+                    out[1]+=w*(-sv)
+                    out[2]+=w*(-cu*q)
+                    out[3]+=w*(-su*q)
+                    out[4]+=w*(-sv*sv/2)
+                    out[5]+=w*(-cu*cu*c3)
+                    out[6]+=w*(-su*cu*c3)
+                    out[7]+=w*(-su*su*c3)
+                    out[8]+=w*(cu*cv*cv*cv/3)
+                    out[9]+=w*(su*cv*cv*cv/3)
+                    out[10]+=w*(-sv*sv*sv/3)
+                    out[11]+=w
+                    noise+=16eps()*abs(w)/cv
                 end
+                return out,noise
+            end
+            # u turns by up to π within the distance at which the edge
+            # passes a pole, however short: halve until the sum stands
+            # still to within the rounding of du there
+            function adapt(a,b,whole)
+                m=(a+b)/2
+                (left,nl),(right,nr)=panel(a,m),panel(m,b)
+                both=left.+right
+                (m==a || m==b || maximum(abs,both.-whole)<=max(1e-13,nl+nr)) &&
+                    return both
+                return adapt(a,m,left).+adapt(m,b,right)
+            end
+            for k in 1:length(cuts)-1
+                a,b=cuts[k],cuts[k+1]
+                acc.+=adapt(a,b,panel(a,b)[1])
             end
         end
+        turn=pop!(acc)
         abs(turn)>1.0 && return nothing
         # outer wire positive, holes negative, whichever way each winds
         sgn=(wi==1 ? 1.0 : -1.0)*(acc[1]>=0 ? 1.0 : -1.0)
