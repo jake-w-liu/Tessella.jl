@@ -945,6 +945,31 @@ end
     end
 end
 
+# `clear` leaves an entity marked as meshed. A Volume with a hole in its boundary stays
+# empty. Counts are Gmsh 4.15.2's.
+@testset "generate after parts of the mesh are cleared" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        mesh = gmsh.model.mesh
+        gmsh.model.occ.addBox(0,0,0,1,1,1);gmsh.model.occ.synchronize()
+        gmsh.option.setNumber("Mesh.MeshSizeMax",0.6)
+        counts() = [length(mesh.getNodes(d)[1]) for d in 0:3]
+        for algorithm in (1,4,10)
+            gmsh.option.setNumber("Mesh.Algorithm3D",algorithm)
+            mesh.clear();mesh.generate(2);full = counts();@test full == [8,60,204,0]
+            mesh.clear([(2,1)])
+            gmsh.logger.start();mesh.generate(3)
+            @test any(contains("No elements in volume 1"),gmsh.logger.get());gmsh.logger.stop()
+            @test counts() == [8,60,170,0]
+            mesh.generate(2);@test counts() == full
+            mesh.generate(3);@test counts()[1:3] == full[1:3] && counts()[4] > 0
+        end
+    finally
+        gmsh.finalize()
+    end
+end
+
 @testset "Gmsh OCC positional arguments and retained solids" begin
     gmsh.initialize()
     try
