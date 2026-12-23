@@ -194,6 +194,8 @@ end
 
 function _model_plane_frame(
     m::GeoModel,tag::Int,caller::AbstractString)
+    kept=_model_kept(m)
+    kept===nothing || return get!(()->_model_plane_frame_built(m,tag,caller),kept.frames,tag)
     cache=get(task_local_storage(),:_model_plane_frame_cache,nothing)
     cache===nothing && return _model_plane_frame_built(m,tag,caller)
     return get!(()->_model_plane_frame_built(m,tag,caller),
@@ -332,7 +334,8 @@ function _model_plane_parameter_bounds(plane,caller::AbstractString)
 end
 
 # What queries have worked out about a model and what holds as long as nobody
-# changes it: its size, the entities above each entity, and boxes. The API sets
+# changes it: its size, the entities above each entity, boxes and the frames of
+# its planes. The API sets
 # it under the lock of the session and drops it when the session may change.
 # Without it every query works out what it needs.
 mutable struct _ModelKept
@@ -340,6 +343,7 @@ mutable struct _ModelKept
     lc::Float64
     const upward::Dict{Int,Dict{Int,Vector{Int}}}
     const boxes::Dict{Tuple{Int,Int},NTuple{6,Float64}}
+    const frames::Dict{Int,Any}
 end
 const _MODEL_KEPT=Ref{Union{Nothing,_ModelKept}}(nothing)
 function _model_kept(m::GeoModel)
@@ -348,7 +352,7 @@ function _model_kept(m::GeoModel)
 end
 function _model_keep!(m::GeoModel)
     _model_kept(m)===nothing && (_MODEL_KEPT[]=_ModelKept(m,NaN,Dict{Int,Dict{Int,Vector{Int}}}(),
-        Dict{Tuple{Int,Int},NTuple{6,Float64}}()))
+        Dict{Tuple{Int,Int},NTuple{6,Float64}}(),Dict{Int,Any}()))
     return m
 end
 

@@ -249,7 +249,7 @@ function _native_default_optimize_locked!(force,pairs,caller;netgen=false)
         element_max=ELEMENT_TAG_MAX[],diagnostic=_native_diagnostic_emit_locked)
     plan===nothing && return nothing
     _commit_tagged_plan_locked!(plan;preserve_visibility=true,
-        element_tag_map=plan.visibility_tag_map)
+        element_tag_map=plan.visibility_tag_map,reconcile_records=!_dim01_plan_records_reconciled(plan))
     # With renumbering disabled native lookup memo retains misses for births.
     renumber && _native_lookup_invalidate_locked!()
     return nothing
@@ -268,7 +268,8 @@ function _merge_mesh_records_locked!(caller)
         cached,admitted=false,renumber=false,save_all=!iszero(OPTIONS["Mesh.SaveAll"]),
         node_max=NODE_TAG_MAX[],element_max=ELEMENT_TAG_MAX[])
     plan===nothing && return cached
-    _commit_tagged_plan_locked!(plan;preserve_visibility=true,element_tag_map=plan.visibility_tag_map)
+    _commit_tagged_plan_locked!(plan;preserve_visibility=true,element_tag_map=plan.visibility_tag_map,
+        reconcile_records=!_dim01_plan_records_reconciled(plan))
     return LAST_MESH[]
 end
 

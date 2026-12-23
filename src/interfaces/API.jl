@@ -511,7 +511,8 @@ function _replace_mesh_cache_locked!(mesh::Union{Nothing,Mesh,MixedMesh},
                                          nothing;preserve_visibility::Bool=false,
                                          preserve_source_inputs::Bool=false,
                                          reconcile_records::Bool=true,
-                                         node_rows=nothing,node_tag_map=nothing,keep_numbering::Bool=true)
+                                         node_rows=nothing,node_tag_map=nothing,keep_numbering::Bool=true,
+                                         moved::Bool=false)
     class!==nothing && class.mesh!==mesh && throw(ArgumentError(
         "API: internal classification record does not match the cached mesh"))
     edges,faces=keep_numbering ? _mesh_numbering_after(mesh,class,node_rows,node_tag_map) : (nothing,nothing)
@@ -523,7 +524,7 @@ function _replace_mesh_cache_locked!(mesh::Union{Nothing,Mesh,MixedMesh},
             previous_authority.mesh===mesh ? previous_authority :
             preserve_source_inputs && previous_authority.mesh===nothing ? previous_authority :
             previous_authority.mesh!==nothing && mesh isa MixedMesh && mesh.entity_data!==nothing ?
-                Model._model_mesh_rebind_authority(previous_authority,mesh) :
+                (moved ? Model._model_mesh_moved_authority : Model._model_mesh_rebind_authority)(previous_authority,mesh) :
                 Model._ModelMeshAuthority(nothing,
                     Dict{Tuple{Int,Int32},Model._ModelMeshProduct}(),previous_authority.done,UInt64[])
     end
@@ -6546,6 +6547,29 @@ function _clear_mesh_native_lookup_live(dim_tags=();upward_override=nothing)
     end
 end
 
+# A map that keeps the orientation only moves nodes, those of the cached mesh
+# and those that records hold beside it.
+function _affine_move_locked!(model,cached::MixedMesh,class,matrix,translation,pairs,caller)
+    selected=isempty(pairs) ? nothing : _mesh_selected_entities(model,class,pairs,caller)
+    coordinates=copy(cached.coords)
+    move!(coords,column)=(p=(coords[1,column],coords[2,column],coords[3,column]);
+        for axis in 1:3
+            coords[axis,column]=matrix[axis,1]*p[1]+matrix[axis,2]*p[2]+matrix[axis,3]*p[3]+translation[axis]
+        end)
+    for column in axes(coordinates,2)
+        (selected===nothing || class.node_entities[column] in selected) && move!(coordinates,column)
+    end
+    all(isfinite,coordinates) || throw(ArgumentError("$caller: node coordinates must stay finite"))
+    for records in (model.discrete,model.meshing.attached),(key,record) in records
+        isempty(pairs) || any(pair->(Int(pair[1]),Int(pair[2]))==key,pairs) || continue
+        for (column,tag) in enumerate(record.node_tags)
+            haskey(class.public_tags.node_indices,tag) || move!(record.node_coords,column)
+        end
+    end
+    _move_mesh_nodes_locked!(coordinates,class.node_parametric)
+    return LAST_MESH[]
+end
+
 function _affine_transform_mesh(affine,dim_tags=())
     caller="API.mesh.affine_transform"
     return lock(STATE_LOCK) do
@@ -6569,6 +6593,9 @@ function _affine_transform_mesh(affine,dim_tags=())
                 (Int(p[1]),Int(p[2])) for p in pairs)
         end
         orientation=_determinant_sign(coefficients,caller)
+        class=cached===nothing ? nothing : _cached_classification_locked(cached)
+        cached isa MixedMesh && class!==nothing && class.public_tags!==nothing && orientation>0 &&
+            return _affine_move_locked!(model,cached,class,matrix,collect(translation),pairs,caller)
         # Authoritative records include covered entities: caller-owned entries
         # on them transform here while mirrored rows are rebuilt from the cache.
         for (edim,etag,record) in _discrete_mesh_records(model;include_authoritative=true)
@@ -9196,7 +9223,7 @@ _unpartition()=lock(STATE_LOCK) do
             plan.model.next_tag[dim+1]=min(plan.model.next_tag[dim+1],live)
         end
         _commit_tagged_plan_locked!(plan;preserve_visibility=true,
-            element_tag_map=plan.visibility_tag_map)
+            element_tag_map=plan.visibility_tag_map,reconcile_records=!_dim01_plan_records_reconciled(plan))
     end
     model=_model_locked()
     model.meshing.imported_num_partitions=0
@@ -9356,7 +9383,7 @@ function _partition_locked!(count,element_tags,partitions,caller;strict_brep)
         plan=_partition_gmsh_plan(_model_locked(),actual,actual_class,count,assignment,caller;
             topology,ghosts)
         _commit_tagged_plan_locked!(plan;preserve_visibility=true,
-            element_tag_map=plan.visibility_tag_map)
+            element_tag_map=plan.visibility_tag_map,reconcile_records=!_dim01_plan_records_reconciled(plan))
         # The `.geo` plugin transport reads the split back from here.
         LAST_PARTITION_SPLIT[]=_MeshPartition(cached,Int(count),assignment)
         return nothing

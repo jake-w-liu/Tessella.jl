@@ -131,20 +131,62 @@ function _settle_node_moves_locked!()
             coordinates[:,move.row].=move.coord
             runtime[move.row]=move.parametric
         end
-        replacement=if cached.entity_data===nothing
-            _mixed_with_coordinates(cached,coordinates)
-        else
-            parameters=Union{Nothing,NodeParameter}[value!==nothing && length(value)==owner[1] ? value : nothing
-                for (owner,value) in zip(class.node_entities,runtime)]
-            _mixed_rebuild_metadata(cached,cached.blocks;coords=coordinates,node_parametric=parameters)
-        end
-        _replace_mesh_cache_locked!(replacement,_mixed_rebind_class(class,replacement;node_parametric=runtime);
-                                    preserve_visibility=true)
+        _move_mesh_nodes_locked!(coordinates,runtime)
     catch
         append!(empty!(STATE_LOCK.moves),moves);merge!(empty!(STATE_LOCK.moved),moved)
         rethrow()
     end
     return nothing
+end
+
+# Give the cached mesh, which has public tags, these coordinates and parameters
+# of its nodes. Elements, tags and owners stay, so the new mesh shares them.
+function _move_mesh_nodes_locked!(coordinates::Matrix{Float64},runtime::NodeParameterColumn)
+    cached=LAST_MESH[]::MixedMesh
+    class=_cached_classification_locked(cached)::_MeshClassification
+    data=cached.entity_data
+    if data!==nothing
+        parameters=NodeParameterColumn(undef,length(runtime))
+        map!((owner,value)->value!==nothing && length(value)==owner[1] ? value : nothing,
+            parameters,class.node_entities,runtime)
+        data=Elements.MixedEntityData(Elements._OwnedMixedEntityData(),data.entities,data.node_entities,parameters,
+            data.external_node_tags,data.block_entities,data.external_element_tags,data.native_mesh_tags)
+    end
+    mesh=MixedMesh(Elements._TRUSTED_MIXED_STORAGE,coordinates,cached.blocks,cached.physical_names,data,
+        cached.elementary_entities,cached.periodic_links,cached.ancillary_sections,cached.data_sections,
+        cached.partition_data)
+    moved=_moved_classification(class,mesh,runtime)
+    _replace_mesh_cache_locked!(mesh,moved;preserve_visibility=true,reconcile_records=false,moved=true)
+    # Records hold copies of its nodes.
+    model=_model_locked();public=moved.public_tags
+    for records in (model.discrete,model.meshing.attached),record in values(records)
+        for (position,tag) in enumerate(record.node_tags)
+            row=get(public.node_indices,tag,0)
+            row==0 && continue
+            record.node_coords[:,position]=@view coordinates[:,row]
+            runtime[row]===class.node_parametric[row] && continue
+            values=runtime[row]
+            if values===nothing
+                delete!(record.node_native_params,tag)
+            else
+                record.node_native_params[tag]=values
+                size(record.node_params)==(length(values),length(record.node_tags)) &&
+                    (record.node_params[:,position]=values)
+            end
+        end
+    end
+    return nothing
+end
+
+# The classification of a mesh with the same elements and tags in other places.
+function _moved_classification(class::_MeshClassification,mesh::MixedMesh,parametric)
+    public=class.public_tags::_CachePublicTags
+    return _MeshClassification(mesh,class.entity,class.entities,class.node_entities,class.boundaries,
+        class.seg_entities,class.tri_entities,class.tet_entities,class.cell_entities,
+        _CachePublicTags(mesh,public.node_tags,public.element_tags,public.node_indices,
+            public.element_indices,public.authority),
+        class.edge_entities,class.face_entities,class.quad_entities,parametric,
+        class.mid_parametric,class.mid_keys)
 end
 
 # Hold back a node of the cached mesh. Moves that a later one of the same node
@@ -172,13 +214,7 @@ function _query_view_move!(view::_QueryView)
     if !view.own
         mesh=_mixed_with_coordinates(view.mesh::MixedMesh,copy(view.mesh.coords))
         class=view.class::_MeshClassification
-        public=class.public_tags::_CachePublicTags
-        view.class=_MeshClassification(mesh,class.entity,class.entities,class.node_entities,class.boundaries,
-            class.seg_entities,class.tri_entities,class.tet_entities,class.cell_entities,
-            _CachePublicTags(mesh,public.node_tags,public.element_tags,public.node_indices,
-                public.element_indices,public.authority),
-            class.edge_entities,class.face_entities,class.quad_entities,copy(class.node_parametric),
-            class.mid_parametric,class.mid_keys)
+        view.class=_moved_classification(class,mesh,copy(class.node_parametric))
         view.mesh=mesh;view.own=true
     end
     for position in view.moved+1:length(moves)
