@@ -578,25 +578,21 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
         id=>_model_occ_closure(kernel,UInt64[id]) for (_,_,id) in entries)
     walks=Dict{UInt64,Dict{UInt64,Int}}(
         id=>_model_occ_walk_rank(kernel,id) for (_,_,id) in entries)
+    # `getMaxTag` counts every live GModel entity — including lazily-bound
+    # `.geo` records a shared-boundary transform leaves alone — so rebind
+    # tags can never overwrite an unrelated public tag.
+    lazy=zeros(Int,6)
+    for (dd,store) in ((0,m.points),(1,m.curves),(2,m.surfaces),(3,m.volumes),
+                       (-1,m.loops),(-2,m.surface_loops))
+        for t in keys(store)
+            t>lazy[dd+3] && !haskey(kernel.bindings,(dd,t)) && !((dd,t) in kernel.removed) &&
+                (lazy[dd+3]=t)
+        end
+    end
+    freed=UInt64[]
     for (d,tg,id) in entries
-        _model_occ_unbind!(kernel,id,true)
-        # `getMaxTag` counts every live GModel entity — including lazily-bound
-        # `.geo` records a shared-boundary transform leaves alone — so rebind
-        # tags can never overwrite an unrelated public tag.
-        for dd in 0:3
-            store=dd==0 ? m.points : dd==1 ? m.curves : dd==2 ? m.surfaces :
-                m.volumes
-            for t in keys(store)
-                (dd,t) in kernel.removed && continue
-                kernel.maxima[dd+3]=max(kernel.maxima[dd+3],t)
-            end
-        end
-        for t in keys(m.loops)
-            (-1,t) in kernel.removed || (kernel.maxima[2]=max(kernel.maxima[2],t))
-        end
-        for t in keys(m.surface_loops)
-            (-2,t) in kernel.removed || (kernel.maxima[1]=max(kernel.maxima[1],t))
-        end
+        _model_occ_unbind!(kernel,id,true,freed)
+        kernel.maxima.=max.(kernel.maxima,lazy)
         order=Tuple{Int,Int,UInt64}[]
         rank=walks[id]
         for cid in closures[id]
@@ -633,7 +629,8 @@ function _model_occ_transform!(m::GeoModel,dim_tags,t::_AffineTransform,
         tagmap0=ctx.tagmap0)
     kernel.next_shape=max(kernel.next_shape,
                           maximum(collect(values(remap)))+UInt64(1))
-    _model_occ_collect_shapes!(kernel)
+    # Copies of parts that stayed with another owner may be left unused, too.
+    _model_occ_release_shapes!(kernel,Iterators.flatten((union,values(remap),freed)))
     return nothing
 end
 

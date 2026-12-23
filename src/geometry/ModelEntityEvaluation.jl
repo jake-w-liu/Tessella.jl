@@ -331,10 +331,37 @@ function _model_plane_parameter_bounds(plane,caller::AbstractString)
     )
 end
 
+# What queries have worked out about a model and what holds as long as nobody
+# changes it: its size, the entities above each entity, and boxes. The API sets
+# it under the lock of the session and drops it when the session may change.
+# Without it every query works out what it needs.
+mutable struct _ModelKept
+    const model::GeoModel
+    lc::Float64
+    const upward::Dict{Int,Dict{Int,Vector{Int}}}
+    const boxes::Dict{Tuple{Int,Int},NTuple{6,Float64}}
+end
+const _MODEL_KEPT=Ref{Union{Nothing,_ModelKept}}(nothing)
+function _model_kept(m::GeoModel)
+    kept=_MODEL_KEPT[]
+    return kept!==nothing && kept.model===m ? kept : nothing
+end
+function _model_keep!(m::GeoModel)
+    _model_kept(m)===nothing && (_MODEL_KEPT[]=_ModelKept(m,NaN,Dict{Int,Dict{Int,Vector{Int}}}(),
+        Dict{Tuple{Int,Int},NTuple{6,Float64}}()))
+    return m
+end
+
 # `CTX::instance()->lc` — the diagonal of the model's point bounding box after
 # `FinishUpBoundingBox`'s degenerate-axis padding (`tol = max(1e-6,
 # Geometry.Tolerance)`). Feeds the `tol·lc` convergence bound of `XYZToU`.
 function _model_lc(m::GeoModel)
+    kept=_model_kept(m)
+    kept===nothing && return _model_lc_built(m)
+    isnan(kept.lc) && (kept.lc=_model_lc_built(m))
+    return kept.lc
+end
+function _model_lc_built(m::GeoModel)
     isempty(m.points) && return 1.0
     lo=reduce((a,b)->min.(a,b),values(m.points))
     hi=reduce((a,b)->max.(a,b),values(m.points))

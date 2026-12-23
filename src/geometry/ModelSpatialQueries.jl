@@ -61,6 +61,12 @@ end
 # bounding box (endpoints plus axis-aligned extrema) for curved kinds.
 function _model_curve_bounding_box(
     m::GeoModel,curve::Int,caller::AbstractString)
+    kept=_model_kept(m)
+    kept===nothing && return _model_curve_bounding_box_built(m,curve,caller)
+    return get!(()->_model_curve_bounding_box_built(m,curve,caller),kept.boxes,(1,curve))
+end
+function _model_curve_bounding_box_built(
+    m::GeoModel,curve::Int,caller::AbstractString)
     record=get(m.discrete,(1,curve),nothing)
     if record!==nothing
         # Discrete curves bound themselves: their node coordinates are the
@@ -275,9 +281,11 @@ function _model_entity_bounding_box(
     end
     haskey(entities,tag) || throw(ArgumentError(
         "$caller: unknown entity ($dimension,$tag)"))
-    return (Base.inferencebarrier(_model_entity_bounding_box_selected)(m,
+    selected()=(Base.inferencebarrier(_model_entity_bounding_box_selected)(m,
         dimension==0 ? Val(0) : dimension==1 ? Val(1) : dimension==2 ? Val(2) : Val(3),
         tag,caller))::NTuple{6}
+    kept=dimension<2 ? nothing : _model_kept(m)
+    return kept===nothing ? selected() : get!(selected,kept.boxes,(dimension,tag))
 end
 
 function _model_entity_bounding_box_selected(m::GeoModel,::Val{0},tag::Int,caller::AbstractString)

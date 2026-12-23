@@ -400,29 +400,51 @@ function _model_occ_shape_is_owned(kernel,id,bindings=kernel.bindings)
     # A face is protected by a solid using it. A detached shell alone
     # does not own a public face, just as a detached wire owns no edges.
     owner_dimension=dimension==0 ? 1 : dimension in (-1,1) ? 2 : 3
-    for ((d,_),parent) in bindings
-        d==owner_dimension || continue
-        _model_occ_contains_shape(kernel,parent,id) && return true
+    return _model_occ_used_by_bound(kernel,id,owner_dimension,bindings)
+end
+
+# A shape whose tag another shape has taken keeps its entry in `shape_tags`.
+_model_occ_is_bound(kernel,id,bindings=kernel.bindings)=
+    get(bindings,get(kernel.shape_tags,id,(-3,0)),UInt64(0))==id
+
+# Whether a bound entity of this dimension has the shape under it.
+function _model_occ_used_by_bound(kernel,id,dimension,bindings)
+    for user in _model_occ_users(kernel.shapes,id)
+        entry=get(kernel.shape_tags,user,(-3,0))
+        entry[1]==dimension && _model_occ_is_bound(kernel,user,bindings) && return true
+        _model_occ_used_by_bound(kernel,user,dimension,bindings) && return true
     end
     return false
 end
 
-function _model_occ_unbind!(kernel,id,recursive)
+# `freed` gets the shapes that lose their tag.
+function _model_occ_unbind!(kernel,id,recursive,freed=UInt64[])
+    dimensions=Set{Int}()
+    _model_occ_unbind_tree!(kernel,id,recursive,dimensions,freed)
+    for dimension in dimensions
+        # A tag that is still bound and that no bound tag exceeds is the maximum.
+        haskey(kernel.bindings,(dimension,kernel.maxima[dimension+3])) && continue
+        kernel.maxima[dimension+3]=maximum((t for (d,t) in keys(kernel.bindings) if d==dimension);init=0)
+    end
+    return nothing
+end
+
+function _model_occ_unbind_tree!(kernel,id,recursive,dimensions,freed)
     entry=get(kernel.shape_tags,id,nothing)
     entry===nothing && return nothing
     _model_occ_shape_is_owned(kernel,id) && return nothing
     dimension,tag=entry
     _model_occ_entity_map_unbind!(kernel.entity_maps[first(entry)+3],last(entry))
+    # The tag may have gone to a moved copy, which then loses it here as in Gmsh.
+    push!(freed,id,get(kernel.bindings,entry,id))
     delete!(kernel.bindings,entry);delete!(kernel.shape_tags,id)
     first(entry)==0 && delete!(kernel.mirrored_points,last(entry))
     dimension in (0,1) && (kernel.former_tags[id]=tag)
-    push!(kernel.removed,entry)
-    kernel.maxima[dimension+3]=maximum((t for (d,t) in keys(kernel.bindings)
-                                      if d==dimension);init=0)
+    push!(kernel.removed,entry);push!(dimensions,dimension)
     kernel.changed=true
     if recursive
         for child in kernel.shapes[id].children
-            _model_occ_unbind!(kernel,child,true)
+            _model_occ_unbind_tree!(kernel,child,true,dimensions,freed)
         end
     end
     return nothing
@@ -436,11 +458,27 @@ function _model_occ_remove!(m::GeoModel,dim_tags,recursive=false)
         haskey(kernel.bindings,(dimension,tag)) || throw(ArgumentError(
             "OCC.remove: unknown OCC entity ($dimension,$tag)"))
     end
+    freed=UInt64[]
     for entry in entities
         id=get(kernel.bindings,entry,nothing)
-        id===nothing || _model_occ_unbind!(kernel,id,recursive)
+        id===nothing || _model_occ_unbind!(kernel,id,recursive,freed)
     end
-    _model_occ_collect_shapes!(kernel)
+    _model_occ_release_shapes!(kernel,freed)
+    return nothing
+end
+
+# Forget those of the shapes `ids` that are not bound and that nothing uses,
+# and then what only they used.
+function _model_occ_release_shapes!(kernel,ids)
+    stack=collect(UInt64,ids)
+    while !isempty(stack)
+        id=pop!(stack)
+        shape=get(kernel.shapes,id,nothing)
+        (shape===nothing || _model_occ_is_bound(kernel,id) ||
+            !isempty(_model_occ_users(kernel.shapes,id))) && continue
+        delete!(kernel.shapes,id);delete!(kernel.explorer,id);delete!(kernel.former_tags,id)
+        append!(stack,shape.children)
+    end
     return nothing
 end
 

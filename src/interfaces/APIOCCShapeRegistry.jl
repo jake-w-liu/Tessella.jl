@@ -6,10 +6,12 @@ import ...API
 using ...API: OPTIONS, _native_diagnostic_emit_locked,LAST_MESH,LAST_MESH_CLASS,CURRENT
 
 # The tags of a dimension that has no shape yet start at `Geometry.FirstEntityTag`.
-_with_model(f;options...)=API._with_model(;options...) do m
+_with_model(f;options...)=API._with_model(m->f(_based(m));options...)
+_read_model(f)=API._read_model(m->f(_based(m)))
+function _based(m)
     base=Int(OPTIONS["Geometry.FirstEntityTag"])-1
     base>0 && replace!(m.occ_kernel.maxima,0=>base)
-    f(m)
+    return m
 end
 
 # Recoverable OCC `Msg::Error` diagnostics the operation survives — e.g.
@@ -244,8 +246,8 @@ add_bspline_surface(points,num_points_u;kwargs...)=_with_model() do m
     Model._model_occ_add_bspline_surface!(m,points,num_points_u;kwargs...)
 end
 
-get_entities(dim=-1)=_with_model(m->Model._model_occ_entities(m,dim))
-get_max_tag(dim)=_with_model(m->Model._model_occ_max_tag(m,dim))
+get_entities(dim=-1)=_read_model(m->Model._model_occ_entities(m,dim))
+get_max_tag(dim)=_read_model(m->Model._model_occ_max_tag(m,dim))
 set_max_tag(dim,tag)=_with_model(m->Model._model_occ_set_max_tag!(m,dim,tag))
 remove(dim_tags,recursive=false)=_with_model(m->Model._model_occ_remove!(m,dim_tags,recursive))
 
@@ -258,12 +260,12 @@ affine_transform(dim_tags,mat)=API._session_call(()->_with_model(m->
     Model._model_occ_affine_transform!(m,dim_tags,mat)))
 copy(dim_tags)=_with_model(m->Model._model_occ_copy_entities!(m,dim_tags))
 
-get_bounding_box(dim,tag)=_with_model(m->Model._model_occ_get_bounding_box(m,dim,tag))
+get_bounding_box(dim,tag)=_read_model(m->Model._model_occ_get_bounding_box(m,dim,tag))
 get_entities_in_bounding_box(xmin,ymin,zmin,xmax,ymax,zmax;dim=-1)=
-    _with_model(m->Model._model_occ_entities_in_bounding_box(
+    _read_model(m->Model._model_occ_entities_in_bounding_box(
         m,xmin,ymin,zmin,xmax,ymax,zmax,dim))
-get_curve_loops(surface_tag)=_with_model(m->Model._model_occ_get_curve_loops(m,surface_tag))
-get_surface_loops(volume_tag)=_with_model(m->Model._model_occ_get_surface_loops(m,volume_tag))
+get_curve_loops(surface_tag)=_read_model(m->Model._model_occ_get_curve_loops(m,surface_tag))
+get_surface_loops(volume_tag)=_read_model(m->Model._model_occ_get_surface_loops(m,volume_tag))
 # An entity a `.geo` OpenCASCADE statement left in the model only (a `Box`,
 # `Sphere`, ... the script never handed to a kernel operation) is bound the
 # way the script's own `Mass` query binds it: upstream every one of them is
@@ -279,22 +281,22 @@ function _occ_bind_for_query!(m,dim,tag)
     return nothing
 end
 
-get_mass(dim,tag)=_with_model() do m
+get_mass(dim,tag)=_read_model() do m
     _occ_bind_for_query!(m,dim,tag)
     Model._model_occ_get_mass(m,dim,tag)
 end
-get_center_of_mass(dim,tag)=_with_model() do m
+get_center_of_mass(dim,tag)=_read_model() do m
     _occ_bind_for_query!(m,dim,tag)
     Model._model_occ_get_center_of_mass(m,dim,tag)
 end
-get_matrix_of_inertia(dim,tag)=_with_model() do m
+get_matrix_of_inertia(dim,tag)=_read_model() do m
     _occ_bind_for_query!(m,dim,tag)
     Model._model_occ_get_matrix_of_inertia(m,dim,tag)
 end
 get_closest_entities(x,y,z,dim_tags,n=1)=
-    _with_model(m->Model._model_occ_get_closest_entities(m,x,y,z,dim_tags,n))
+    _read_model(m->Model._model_occ_get_closest_entities(m,x,y,z,dim_tags,n))
 get_distance(dim1,tag1,dim2,tag2)=
-    _with_model(m->Model._model_occ_get_distance(m,dim1,tag1,dim2,tag2))
+    _read_model(m->Model._model_occ_get_distance(m,dim1,tag1,dim2,tag2))
 extrude(dim_tags,dx,dy,dz;numElements=Int[],heights=Float64[],
         recombine=false)=_with_model(
     m->Model._model_occ_extrude(m,dim_tags,dx,dy,dz;

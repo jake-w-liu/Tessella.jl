@@ -884,7 +884,8 @@ function _with_model(f::Function;invalidate::Bool=false,preserve_source_inputs::
     end
 end
 
-_read_model(f::Function)=_read_session(()->f(_model_locked()))
+_read_model(f::Function)=_read_session(()->f(_kept_model_locked()))
+_kept_model_locked()=(model=_model_locked();STATE_LOCK.writers==0 ? Model._model_keep!(model) : model)
 
 # A change of the physical groups, which the mesh keeps copies of.
 _with_groups(f::Function)=_with_model() do current
@@ -1243,7 +1244,7 @@ end
 
 function _is_inside(dim,tag,coord,parametric=false)
     return _read_session() do
-        current=_model_locked()
+        current=_kept_model_locked()
         dimension,entity=Model._model_metadata_entity(current,dim,tag,"API.model.is_inside")
         # Without a geometry the elements decide, as in Gmsh.
         parametric===false && dimension>0 && _dim01_fully_discrete(current,(dimension,entity)) &&

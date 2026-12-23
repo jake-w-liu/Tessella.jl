@@ -60,6 +60,7 @@ function _session_changes!(l::_SessionLock)
     l.view=nothing
     isempty(l.rests) || empty!(l.rests)
     l.max_node_tag=l.max_element_tag=nothing
+    Model._MODEL_KEPT[]=nothing
     for entries in (l.nodes,l.elements)
         entries.scanned=0;entries.table=nothing
     end
