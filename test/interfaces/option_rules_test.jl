@@ -383,6 +383,94 @@ end
         Print.GeoLabels = 0""",r"\n *";keepempty=false)
 end
 
+@testset "unit and scale of CAD files" begin
+    fixture = joinpath(pkgdir(Tessella),"test","fixtures","brep_native_analytic.brep")
+    mktempdir() do dir
+        step = joinpath(dir,"box.step");brep = joinpath(dir,"a.brep");cp(fixture,brep)
+        # The bounding box of what `read()` imports with these options.
+        function bounds(read,unit,scale)
+            API.initialize()
+            try
+                API.option("General.Terminal",0)
+                API.option_string("Geometry.OCCTargetUnit",unit);API.option("Geometry.OCCScaling",scale)
+                read()
+                return collect(API.model.get_bounding_box(-1,-1))
+            finally
+                API.finalize()
+            end
+        end
+        session() do
+            API.model.occ.add_box(1,0,0,1,2,3);API.model.occ.synchronize();API.write(step)
+        end
+        box = [1,0,0,2,2,3]
+        merged(path) = ()->API.merge(path)
+        imported(path) = ()->(API.model.occ.import_shapes(path);API.model.occ.synchronize())
+        for (unit,scale,factor) in (("",1,1),("",2,2),("M",1,1e-3),("CM",2,0.2),("INCH",1,1/25.4),("UM",1,1e3)),
+                read in (merged,imported)
+            @test bounds(read(step),unit,scale) ≈ factor*box atol=1e-6*factor
+        end
+        @test bounds(merged(step),"",-1) ≈ [-2,-2,-3,-1,0,0] atol=1e-6
+        plain = bounds(merged(brep),"",1)
+        @test bounds(merged(brep),"M",1) == plain
+        @test bounds(merged(brep),"M",2) ≈ 2plain rtol=1e-6
+        script = joinpath(dir,"brep.geo");write(script,"Merge \"a.brep\";\n")
+        @test bounds(()->API.open(script),"",1) == plain
+        @test_throws "Could not set OpenCASCADE target unit 'mm'" bounds(merged(step),"mm",1)
+        @test_throws "OCCScaling" bounds(merged(step),"",0)
+        for read in ("Merge \"box.step\";","SetFactory(\"OpenCASCADE\");v() = ShapeFromFile(\"box.step\");")
+            path = joinpath(dir,"a.geo");write(path,"Geometry.OCCTargetUnit=\"CM\";Geometry.OCCScaling=5;\n"*read*"\n")
+            @test bounds(()->API.open(path),"",1) ≈ box/2 atol=1e-6
+        end
+    end
+end
+
+# Two files of Gmsh with a cylinder, a disk, a line and a point. As in Gmsh,
+# `open` and `merge` keep the faces, curves and points that belong to no solid,
+# `importShapes` and `ShapeFromFile` do not.
+@testset "free shapes of CAD files" begin
+    occ = gmsh.model.occ
+    # The entities with their boxes and, for solids, their volumes.
+    function entities(read;scale=1)
+        gmsh.initialize()
+        try
+            gmsh.option.setNumber("General.Terminal",0);gmsh.option.setNumber("Geometry.OCCScaling",scale)
+            read()
+            tags = gmsh.model.getEntities()
+            return tags,[collect(gmsh.model.getBoundingBox(d,t)) for (d,t) in tags],
+                [occ.getMass(3,t) for (d,t) in tags if d == 3]
+        finally
+            gmsh.finalize()
+        end
+    end
+    count_dimensions(tags) = [count(x->x[1] == d,tags) for d in 0:3]
+    all_shapes = [6,5,4,1];solids = [2,3,3,1]
+    for extension in ("step","brep")
+        file = replace(joinpath(dirname(@__DIR__),"fixtures","brep_occ_free_shapes.$extension"),'\\'=>'/')
+        plain = entities(()->gmsh.open(file))
+        @test count_dimensions(plain[1]) == all_shapes && plain[3] ≈ [2pi]
+        @test entities(()->gmsh.merge(file)) == plain
+        for (statement,expected) in ("Merge \"$file\";"=>all_shapes,
+                "SetFactory(\"OpenCASCADE\");v() = ShapeFromFile(\"$file\");"=>solids)
+            mktempdir() do dir
+                path = joinpath(dir,"a.geo");write(path,statement*"\n")
+                @test count_dimensions(entities(()->gmsh.open(path))[1]) == expected
+            end
+        end
+        import_file(options...) = ()->(occ.importShapes(file,options...);occ.synchronize())
+        @test count_dimensions(entities(import_file())[1]) == solids
+        @test entities(import_file(false))[1] == plain[1]
+        # The scale changes no tag, and a solid keeps a positive volume.
+        for scale in (3,-2)
+            tags,boxes,volumes = entities(()->gmsh.open(file);scale)
+            @test tags == plain[1] && volumes ≈ abs(scale)^3*plain[3]
+            @test all(1:length(boxes)) do i
+                box = scale*plain[2][i];scale < 0 && (box = box[[4,5,6,1,2,3]])
+                isapprox(boxes[i],box;atol=1e-5)
+            end
+        end
+    end
+end
+
 # Without this check an option that nothing reads could be forgotten: it must
 # have an entry in one of the lists of GmshOptionEffects.jl.
 @testset "src reads every mesh and geometry option that is not listed" begin

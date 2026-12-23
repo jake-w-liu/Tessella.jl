@@ -2401,7 +2401,8 @@ function _geo_exec_shape_from_file(m::GeoModel,raw::AbstractString,
     file=_geo_fix_relative_path(context.file_name,
         _geo_eval_string(mm.captures[1],context,caller))
     out=try
-        Base.inferencebarrier(Model._model_occ_import_shapes)(m,file;caller="OCC.importShapes")
+        Base.inferencebarrier(_import_shapes)(m,file,_geo_import_scale(context,file)...;
+            caller="OCC.importShapes")
     catch err
         err isa InterruptException && rethrow()
         err isa ArgumentError || rethrow()
@@ -13981,19 +13982,64 @@ function _geo_exec_combine!(mode_src::AbstractString,
     return nothing
 end
 
-function _geo_read_cad_file!(m::GeoModel,file::AbstractString,caller)
+# The lengths that OpenCASCADE's names of units stand for, in millimetres.
+const _OCC_LENGTH_UNITS=Dict("MM"=>1.0,"CM"=>10.0,"M"=>1e3,"KM"=>1e6,"UM"=>1e-3,
+    "INCH"=>25.4,"FT"=>304.8,"MI"=>1.609344e6,"MIL"=>0.0254,"UIN"=>2.54e-5)
+
+# Bind the shapes of a CAD file. The coordinates of STEP and IGES files are
+# converted to `unit` (`Geometry.OCCTargetUnit`, millimetres when it is empty);
+# a BREP file has no unit. All are multiplied by `scaling`
+# (`Geometry.OCCScaling`).
+function _import_shapes(m::GeoModel,path,unit,scaling;format="",caller,options...)
+    factor=Float64(scaling)
+    if !(isempty(unit) || format=="brep" ||
+            (isempty(format) && lowercase(splitext(path)[2])==".brep"))
+        haskey(_OCC_LENGTH_UNITS,unit) || throw(ArgumentError(
+            "$caller: Could not set OpenCASCADE target unit '$unit'"))
+        factor/=_OCC_LENGTH_UNITS[unit]
+    end
+    iszero(factor) && throw(ArgumentError("$caller: Geometry.OCCScaling must not be 0"))
+    present=Set(keys(m.occ_kernel.shapes))
+    result=Model._model_occ_import_shapes(m,path;format,caller,options...)
+    factor==1 || _scale_added_shapes!(m,present,factor,caller)
+    return result
+end
+
+# Scale the shapes that are not in `present` about the origin. They keep their
+# tags: Gmsh scales the shape of a file before it numbers the parts.
+function _scale_added_shapes!(m::GeoModel,present,factor,caller)
+    shapes=m.occ_kernel.shapes
+    t=_affine_dilation((0.0,0.0,0.0),(factor,factor,factor),caller)
+    scaled=[begin
+        geometry=Model._model_occ_transform_geometry(m,shape,t,caller,"imported shape")
+        # A reflection turns every face of a shell over.
+        shape.dimension==-2 && factor<0 && (geometry=merge(geometry,
+            (uses=Tuple{UInt64,Bool}[(face,!reversed) for (face,reversed) in geometry.uses],)))
+        id=>Model._ModelOCCShape(shape.dimension,geometry,shape.children)
+    end for (id,shape) in shapes if !(id in present)]
+    for (id,shape) in scaled;shapes[id]=shape;end
+    return nothing
+end
+_geo_import_scale(context,file)=
+    (_geo_option_string(context,"Geometry",0,"OCCTargetUnit",file),
+     _geo_option_number(context,"Geometry",0,"OCCScaling"))
+
+# Bind the shapes of a CAD file that is opened or merged, those of its faces,
+# curves and points included that belong to no solid. `scale` holds the unit and
+# the factor for the coordinates.
+function _geo_read_cad_file!(m::GeoModel,file::AbstractString,scale,caller)
     lowercase(splitext(file)[2])==".xao" ?
         getfield(parentmodule(@__MODULE__),:API)._model_import_xao_geometry!(m,file,caller) :
-        Model._model_occ_import_shapes(m,file;caller)
+        _import_shapes(m,file,scale...;highest_dim_only=false,caller)
     return nothing
 end
 
-# OCC shape merge — STEP/IGES dispatch lives behind `invokelatest` so the
+# OCC shape merge — the CAD dispatch lives behind `invokelatest` so the
 # importer's compile graph never enters `_geo_exec_include!` inference (the
 # executor ↔ include recursion would otherwise carry the whole OCC chain).
 @noinline function _geo_include_occ_shapes!(m::GeoModel,file::AbstractString,
                                             context::_GeoNumericContext)
-    _geo_read_cad_file!(m,file,"OCC.importShapes")
+    _geo_read_cad_file!(m,file,_geo_import_scale(context,file),"OCC.importShapes")
     _geo_occ_finish!(m,context)
     return nothing
 end
@@ -14037,7 +14083,7 @@ function _geo_exec_include!(m::GeoModel,path::AbstractString,
         return _geo_import_mesh_file!(m,context,file,caller)
     end
     if ext in io_mod._CAD_EXTENSIONS
-        # `GModel::readOCCSTEP`/`readOCCIGES` — CAD files always
+        # `GModel::readOCCSTEP`, `readOCCIGES` and `readOCCBREP` always
         # import through the OCC kernel upstream, whatever the active
         # factory. The native importer binds into the OCC kernel;
         # synchronize publishes the merged solids immediately (same

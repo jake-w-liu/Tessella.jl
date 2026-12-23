@@ -118,8 +118,8 @@ add_thick_sections(surface_tag,offsets;tag=-1)=_with_model() do m
 end
 
 import_shapes(file_name;highestDimOnly=true,format="")=_with_model() do m
-    Model._model_occ_import_shapes(m,String(file_name);
-                                   highest_dim_only=highestDimOnly,format=format)
+    GeoExec._import_shapes(m,String(file_name),API._import_scale(OPTIONS)...;
+        highest_dim_only=highestDimOnly,format,caller="OCC.importShapes")
 end
 
 heal_shapes(dim_tags=Tuple{Int,Int}[];tolerance=-1.0,fixDegenerated=true,

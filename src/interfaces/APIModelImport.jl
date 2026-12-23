@@ -176,6 +176,10 @@ function _model_import_views(slot,caller;sections=nothing,options=SESSION_OPTION
     return views
 end
 
+# The unit and the factor for the coordinates of CAD files.
+_import_scale(options)=(get(SESSION_OPTIONS[].strings,("Geometry",0,"OCCTargetUnit"),""),
+    options["Geometry.OCCScaling"])
+
 function _model_import_stage_cad_file(path,options;model=nothing,seed=nothing,
                                       caller="API.open")
     staged=model===nothing ? GeoModel() : model
@@ -189,7 +193,7 @@ function _model_import_stage_cad_file(path,options;model=nothing,seed=nothing,
     # Use the same native CAD import/synchronization as GEO Merge. Keep the
     # CAD kernel outside inference of the ordinary file dispatcher, and load
     # the filename directly without constructing an executable GEO wrapper.
-    Base.invokelatest(GeoExec._geo_read_cad_file!,staged,path,caller)
+    Base.invokelatest(GeoExec._geo_read_cad_file!,staged,path,_import_scale(options),caller)
     Base.invokelatest(Model._model_occ_synchronize!,staged)
     Base.invokelatest(GeoExec._geo_sync_native_context!,staged,context)
     return (model=staged,mesh=context.mesh,params=nothing,transfinite_tri=nothing,
