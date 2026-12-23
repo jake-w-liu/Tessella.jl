@@ -955,6 +955,41 @@ end
     end
 end
 
+# Results are Gmsh 4.15.2's.
+@testset "parser and ONELAB state" begin
+    gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        P = gmsh.parser;L = gmsh.onelab
+        mktempdir() do directory
+            script(name,text) = (path = joinpath(directory,name);write(path,text*"\n");path)
+            gmsh.open(script("a.geo","q=7;s=\"t\";Point(1)={q,0,0};"))
+            @test P.getNames() == ["q","s"] && P.getNumber("q") == [7]
+            # The variables go with the models.
+            gmsh.clear();@test isempty(P.getNames()) && isempty(P.getNumber("q"))
+            @test_throws ArgumentError gmsh.merge(script("b.geo","Point(1)={q,0,0};"))
+            # A file with an error raises, with its first error, and leaves nothing behind.
+            for (text,message) in (("Point(3)={1,1,1};Point(3)={2,2,2};","GEO point with tag 3 already exists"),
+                    ("x=1/0;","Division by zero"),("Point(3)={zz,0,0};","Unknown variable 'zz'"),("Error(\"mine\");","mine"))
+                error = try P.parse(script("c.geo",text));"" catch e;sprint(showerror,e) end
+                @test occursin(message,error) && occursin(message,gmsh.logger.getLastError())
+                gmsh.model.geo.synchronize();@test isempty(gmsh.model.getEntities())
+            end
+            P.parse(script("d.geo","r=3;Point(3)={r,0,0};"))
+            @test P.getNumber("r") == [3]
+        end
+        L.setNumber("A/x",[1,2]);L.setString("A/s",["a\"b\\c"])
+        database = L.get()
+        @test startswith(database,"{ \"onelab\":{") && occursin("\"parameters\":[",database)
+        @test startswith(L.get("A/x"),"{") && occursin("\"values\": [1, 2]",L.get("A/x")) && L.get("nope") == ""
+        L.clear();@test isempty(L.getNames())
+        L.set(database)
+        @test (L.getNames(),L.getNumber("A/x"),L.getString("A/s")) == (["A/x","A/s"],[1,2],["a\"b\\c"])
+    finally
+        gmsh.finalize()
+    end
+end
+
 # What `geo.synchronize`, a script and `removeConstraints` make of the attributes that
 # `geo.mesh` declares and `mesh` sets. Element types are Gmsh 4.15.2's.
 @testset "meshing attributes and synchronization" begin

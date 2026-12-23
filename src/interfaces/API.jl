@@ -766,6 +766,7 @@ function _initialize_session(reuse::Bool)
         _onelab_reset_server_state!()
         _parser_reset_session!()
         empty!(SESSION_INPUT_ERRORS[])
+        NATIVE_LOOKUP_QUERY_ERRORS[]=0;NATIVE_MSG_LAST_ERROR[]=""
         _SESSION_START_TIME[]=time()
     end
     return nothing
@@ -799,7 +800,7 @@ function finalize()
     return nothing
 end
 
-"""Remove all models and views while retaining session and plugin options, native bounding-box context and the ONELAB parameter space (upstream `gmsh.clear` is a model/view-only reset)."""
+"""Remove all models, views and parser variables while retaining session and plugin options, native bounding-box context and the ONELAB parameter space, as `gmsh.clear` does."""
 function clear()
     return lock(STATE_LOCK) do
         _model_locked()
@@ -810,6 +811,7 @@ function clear()
         _slot_load_locked!(MODEL_SLOTS[1])
         empty!(SESSION_VIEWS);VIEW_TAG_MAX[]=-1
         empty!(SESSION_GEOMETRIES)
+        _parser_reset_session!()
         # `ClearProject` ends with `Msg::ResetErrorCounter()`: an error left in
         # the session no longer makes `set_order`, `optimize` or `recombine`
         # return early under General.AbortOnError.

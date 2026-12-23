@@ -810,7 +810,8 @@ module gmsh
         import ..API
         import .._forward
         set(data,format="json") = API._onelab_set(data,format;client="Gmsh")
-        get(args...; kwargs...) = API.onelab.get(args...; kwargs...)
+        "The database as JSON, or the parameter `name`, empty if there is none."
+        get(name="",format="json") = API._onelab_get_database(name,format)
         "Names of the numbers, then strings, that match the regular expression `search`."
         getNames(search="") = API._onelab_search_names(search)
         const get_names = getNames
