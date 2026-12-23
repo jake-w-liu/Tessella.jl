@@ -490,6 +490,7 @@ function _model_export_file(filename,state::_ModelExportState,caller;
         groups_of_elements=_model_export_int(state,"Mesh.SaveGroupsOfElements")
         groups_of_nodes=_model_export_int(state,"Mesh.SaveGroupsOfNodes")
         strict_format=_model_export_flag(state,"Mesh.UnvStrictFormat")
+        group_lists=_model_export_group_lists(model)
         if extension in (".su2",".bdf",".nas",".unv",".mesh",".inp",".vtk") &&
                 _gmsh_writer_supported(target,extension)
             names=model.physical_names;memberships=model.entity_physicals
@@ -511,19 +512,19 @@ function _model_export_file(filename,state::_ModelExportState,caller;
             extension==".meshb" ? IO.write_meshb(filename,target) :
             extension==".su2" ? IO.write_su2(filename,target) :
             extension==".inp" ? IO.write_inp(filename,target) :
-            extension==".neu" ? IO.write_neu(filename,target) :
+            extension==".neu" ? IO.write_neu(filename,target;group_lists) :
             extension==".p3d" ? IO.write_p3d(filename,target) :
             extension==".mail" ? IO.write_mail(filename,target) :
             extension==".ir3" ? IO.write_ir3(filename,target;
-                element_tag_type=tag_type) :
-            extension==".diff" ? IO.write_diff(filename,target) :
+                element_tag_type=tag_type,group_lists) :
+            extension==".diff" ? IO.write_diff(filename,target;group_lists) :
             extension==".vtk" ? IO.write_vtk(filename,target) :
             extension==".off" ? IO.write_off(filename,target) :
             extension==".obj" ? IO.write_obj(filename,target) :
             extension==".ply2" ? IO.write_ply2(filename,target) :
             extension==".dat" ? IO.write_dat(filename,target) :
             extension==".m" ? IO.write_m(filename,target;
-                model_name=model.name) :
+                model_name=model.name,group_lists,save_all) :
             extension in (".wrl",".vrml") ? IO.write_wrl(filename,target) :
             extension==".key" ? IO.write_key(filename,target) :
             extension==".rad" ? IO.write_rad(filename,target) :

@@ -13388,6 +13388,27 @@ end
     return Int64(0)
 end
 
+# The groups of the entity of a cell in the order of their declaration, with a
+# minus where the group holds the entity reversed. `group_lists` has those of
+# the model that the mesh is from. An entity without groups has the tag of the
+# cell, if there is one.
+function _foreign_cell_groups(m::MixedMesh,bi::Int,j::Int,group_lists)
+    block=m.blocks[bi];data=m.entity_data;tag=block.tags[j]
+    if data!==nothing
+        entity=get(data.entities,(msh_dimension(block.msh),Int(data.block_entities[bi][j])),nothing)
+        groups=entity===nothing ? Int32[] : Elements._msh4_write_physicals(entity,group_lists)
+        isempty(groups) || return groups
+    end
+    return tag==0 ? Int32[] : Int32[tag]
+end
+
+# The first of them, 0 without a group. Gmsh writes the nodes of the reversed
+# cell where it is negative.
+function _foreign_cell_group(m::MixedMesh,bi::Int,j::Int,group_lists)
+    groups=_foreign_cell_groups(m,bi,j,group_lists)
+    return isempty(groups) ? Int32(0) : first(groups)
+end
+
 @inline function _foreign_cell_uid(m::MixedMesh,bi::Int,j::Int,counter::UInt64)
     data=m.entity_data
     data===nothing && return counter
@@ -15873,13 +15894,15 @@ set for untagged cells, so foreign readers do not drop them) and one
 `BOUNDARY CONDITIONS` section per dimension-1 physical group whose cells
 resolve to parent-cell faces/edges through the Gambit side tables
 (unresolvable members warn once and are skipped; unphysical boundary cells
-are dropped like upstream). Boundary sections renumber physical tags to
+are dropped like upstream). A cell is in the sections of all groups of its
+entity, and has the nodes of the reversed cell where the first group holds the
+entity reversed. Boundary sections renumber physical tags to
 their ordinal on re-read unless the fallback name `Physical<Dim><tag>` pins
 the tag. Element types Gambit cannot express (second-order cells, special
 records) reject loudly; point cells are skipped and a mesh with no
 dimension-1+ elements is an error.
 """
-function write_neu(path,input_mesh)
+function write_neu(path,input_mesh;group_lists=nothing)
     caller="write_neu"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
@@ -15906,7 +15929,8 @@ function write_neu(path,input_mesh)
     end
     # Emit top-dimension cells; index their boundary faces for BC resolution.
     counter=UInt64(0)
-    emitted=Tuple{Int,Int}[]            # (block, column) of top-dim cells
+    # block, column and node order of the top-dimension cells
+    emitted=Tuple{Int,Int,Union{UnitRange{Int},Vector{Int}}}[]
     emitted_label=Int64[]
     facemap=Dict{Vector{Int32},Vector{Tuple{Int64,Int,Int}}}()
     cellphys=Dict{Int32,Vector{Int64}}()
@@ -15914,17 +15938,23 @@ function write_neu(path,input_mesh)
         msh_dimension(block.msh)==topdim || continue
         gambit,_=_NEU_WRITE_TABLE[block.msh]
         sides=_NEU_SIDES[gambit]
+        order=(1:size(block.nodes,1),Elements._mixed_reverse_permutation(block.msh))
         for j in axes(block.nodes,2)
             counter+=UInt64(1)
             uid=_foreign_cell_uid(m,bi,j,counter)
             uid<=typemax(Int64) || throw(ArgumentError(
                 "$caller: element tag $uid is not representable in .neu"))
             label=Int64(uid)
-            push!(emitted,(bi,j));push!(emitted_label,label)
-            push!(get!(()->Int64[],cellphys,block.tags[j]),label)
+            groups=_foreign_cell_groups(m,bi,j,group_lists)
+            for group in (isempty(groups) ? (Int32(0),) : unique(abs.(groups)))
+                push!(get!(()->Int64[],cellphys,group),label)
+            end
+            # The sides are those of the cell as it is written.
+            positions=order[!isempty(groups) && first(groups)<0 ? 2 : 1]
+            push!(emitted,(bi,j,positions));push!(emitted_label,label)
             for (side,rows) in enumerate(sides)
                 isempty(rows) && continue
-                key=sort!(Int32[block.nodes[r+1,j] for r in rows])
+                key=sort!(Int32[block.nodes[positions[r+1],j] for r in rows])
                 push!(get!(()->Vector{Tuple{Int64,Int,Int}}(),facemap,key),
                       (label,gambit,side))
             end
@@ -15937,8 +15967,8 @@ function write_neu(path,input_mesh)
         block.msh==15 && continue
         msh_dimension(block.msh)==topdim-1 || continue
         for j in axes(block.nodes,2)
-            tag=block.tags[j]
-            tag<=0 && continue
+            groups=filter!(!iszero,unique(abs.(_foreign_cell_groups(m,bi,j,group_lists))))
+            isempty(groups) && continue
             key=sort!(Int32[block.nodes[r,j] for r in 1:size(block.nodes,1)])
             hits=get(facemap,key,nothing)
             if hits===nothing
@@ -15947,8 +15977,8 @@ function write_neu(path,input_mesh)
                 warnface[]=true
                 continue
             end
-            for (label,gtype,side) in hits
-                push!(get!(()->Vector{Tuple{Int64,Int,Int}}(),bcrecs,tag),
+            for (label,gtype,side) in hits, group in groups
+                push!(get!(()->Vector{Tuple{Int64,Int,Int}}(),bcrecs,group),
                       (label,gtype,side))
             end
         end
@@ -15971,14 +16001,14 @@ function write_neu(path,input_mesh)
         end
         println(io,"ENDOFSECTION")
         println(io,"      ELEMENTS/CELLS 2.0.0")
-        for (k,(bi,j)) in enumerate(emitted)
+        for (k,(bi,j,positions)) in enumerate(emitted)
             block=m.blocks[bi]
             gambit,perm=_NEU_WRITE_TABLE[block.msh]
             arity=size(block.nodes,1)
             print(io,@sprintf("%8d %2d %2d ",emitted_label[k],gambit,arity))
             for i in 1:arity
                 i==8 && print(io,"\n               ")
-                row=perm===nothing ? i : perm[i]
+                row=positions[perm===nothing ? i : perm[i]]
                 print(io,@sprintf("%8d",labels[block.nodes[row,j]]))
             end
             println(io)
@@ -16684,13 +16714,13 @@ precision, then `num tag numVert v1 ... vk` element records — dim-2
 cells numbered `1..num2D`, then dim-3 cells renumbered `1..num3D` — in
 block order. `element_tag_type` follows the pinned
 `Mesh.SaveElementTagType` semantics: `1` (default) writes the elementary
-entity tag, `2` writes `abs(physical)` and any negative physical tag
-additionally reverses the connectivity, `3` would write the partition
+entity tag, `2` writes the first physical tag of the entity, `3` would write the partition
 and rejects loudly (the export projection carries no per-cell
 partition); any other value falls back to the elementary tag like
-upstream. Curve and point cells are skipped.
+upstream. Cells of an entity that its first group holds reversed are written
+reversed. Curve and point cells are skipped.
 """
-function write_ir3(path,input_mesh;element_tag_type::Integer=1)
+function write_ir3(path,input_mesh;element_tag_type::Integer=1,group_lists=nothing)
     caller="write_ir3"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
@@ -16729,16 +16759,15 @@ function write_ir3(path,input_mesh;element_tag_type::Integer=1)
             for (bi,block) in enumerate(m.blocks)
                 msh_dimension(block.msh)==dim || continue
                 arity=size(block.nodes,1)
+                reversed=Elements._mixed_reverse_permutation(block.msh)
                 @inbounds for j in axes(block.nodes,2)
-                    phys=Int64(block.tags[j])
-                    tag=element_tag_type==2 ? abs(phys) :
+                    group=_foreign_cell_group(m,bi,j,group_lists)
+                    tag=element_tag_type==2 ? abs(group) :
                         _foreign_cell_entity(m,bi,j)
                     num+=1
                     print(io,num," ",tag," ",arity)
-                    column=view(block.nodes,:,j)
-                    verts=phys<0 ? Iterators.reverse(column) : column
-                    for row in verts
-                        print(io," ",row)
+                    for i in 1:arity
+                        print(io," ",block.nodes[group<0 ? reversed[i] : i,j])
                     end
                     println(io)
                 end
@@ -17052,12 +17081,13 @@ entities emit none — still counted in the header, like upstream); with no
 declared physicals the subdomain is the elementary entity tag. Boundary
 indicators are the sorted physical tags (or entity tags when no physicals
 exist) of the top-dimension-minus-one entities containing each node; the
-header lists their union. Upstream's read/write node permutations are not
+header lists their union. The record for a group that holds the entity of the
+cell reversed has the nodes of the reversed cell. Upstream's read/write node permutations are not
 mutual inverses for the non-involution layouts, so a `.diff` round trip
 permutes quad8/quad9, tet10 and hex8/hex20/hex27 connectivity exactly like
 Gmsh itself.
 """
-function write_diff(path,input_mesh;scaling_factor::Real=1.0)
+function write_diff(path,input_mesh;scaling_factor::Real=1.0,group_lists=nothing)
     caller="write_diff"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
@@ -17214,15 +17244,16 @@ function write_diff(path,input_mesh;scaling_factor::Real=1.0)
             cdim=msh_dimension(block.msh)
             cdim==written_dim || continue
             name,perm=entry
+            reversed=Elements._mixed_reverse_permutation(block.msh)
             for j in axes(block.nodes,2)
                 etag=_foreign_cell_entity(m,bi,j)
-                subdomains=use_physical ? Int64.(physicals_of(cdim,etag)) :
-                    Int64[etag]
+                subdomains=!use_physical ? Int32[etag] : saveable(cdim,etag) ?
+                    _foreign_cell_groups(m,bi,j,group_lists) : Int32[]
                 for subdomain in subdomains
                     num+=1
-                    print(io,num," ",name," ",subdomain," ")
+                    print(io,num," ",name," ",abs(subdomain)," ")
                     for slot in perm
-                        print(io," ",labels[block.nodes[slot,j]])
+                        print(io," ",labels[block.nodes[subdomain<0 ? reversed[slot] : slot,j]])
                     end
                     print(io,"\n")
                 end
@@ -19208,10 +19239,13 @@ end
 Write a `Mesh`/`MixedMesh` as a MATLAB `load_gmsh2` deck: `msh.nbNod`,
 `msh.POS` (`%.16g` rows), `msh.MAX`/`msh.MIN`, then per-MSH-type
 `msh.<NAME>` connectivity matrices whose trailing column carries the cell's
-physical tag (or elementary tag when zero). Element families without an
-upstream MATLAB name are skipped.
+physical tag. Like Gmsh, a cell has one row for each group of its entity, and
+the tag is negative where the group holds the entity reversed. Without groups,
+or with `save_all=true`, the column has the elementary tags. Element families
+without an upstream MATLAB name are skipped.
 """
-function write_m(path,input_mesh;scaling_factor::Real=1.0,model_name::AbstractString="")
+function write_m(path,input_mesh;scaling_factor::Real=1.0,model_name::AbstractString="",
+                 group_lists=nothing,save_all::Bool=false)
     caller="write_m"
     m=input_mesh isa Mesh ? simplex_to_mixed(input_mesh) : input_mesh
     m isa MixedMesh || throw(ArgumentError(
@@ -19243,13 +19277,23 @@ function write_m(path,input_mesh;scaling_factor::Real=1.0,model_name::AbstractSt
             println(io,"msh.",name," =[")
             for (bi,block) in enumerate(m.blocks)
                 (block isa ElementBlock && block.msh==msh) || continue
-                for j in 1:size(block.nodes,2)
-                    tag=Int64(block.tags[j])
-                    trailing=tag!=0 ? abs(tag) : _foreign_cell_entity(m,bi,j)
-                    for k in 1:size(block.nodes,1)
-                        print(io," ",labels[block.nodes[k,j]])
+                # Gmsh lists the cells of an entity once for each of its groups.
+                start=1;count=size(block.nodes,2)
+                while start<=count
+                    entity=_foreign_cell_entity(m,bi,start)
+                    groups=save_all ? Int32[] : _foreign_cell_groups(m,bi,start,group_lists)
+                    stop=start
+                    while stop<count && _foreign_cell_entity(m,bi,stop+1)==entity &&
+                          block.tags[stop+1]==block.tags[start]
+                        stop+=1
                     end
-                    println(io," ",trailing)
+                    for tag in (isempty(groups) ? (entity,) : groups), j in start:stop
+                        for k in 1:size(block.nodes,1)
+                            print(io," ",labels[block.nodes[k,j]])
+                        end
+                        println(io," ",tag)
+                    end
+                    start=stop+1
                 end
             end
             println(io,"];")

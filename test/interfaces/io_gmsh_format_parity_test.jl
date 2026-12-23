@@ -767,6 +767,35 @@ const SIGNED_GROUPS = """
     end
 end
 
+@testset "NEU, IR3, DIFF and MATLAB files of reversed groups" begin
+    # The cells in the files of Gmsh 4.15.2: reversed where the (first) group
+    # holds the entity reversed, or in MATLAB files a negative group.
+    mktempdir() do dir
+        geo = joinpath(dir, "signed.geo")
+        write(geo, SIGNED_GROUPS * "Mesh 3;\n" * join("Save \"signed.$extension\";\n" for extension in ("neu", "ir3", "diff", "m")))
+        @test isempty(Tessella.execute_geo(geo).errors)
+        rows(extension) = split.(readlines(joinpath(dir, "signed.$extension")))
+        after(lines, word) = lines[findfirst(row -> word in row, lines)+1:end]
+        integers(row) = parse.(Int, row)
+        @test sort([integers(row[2:end]) for row in rows("ir3")[17:end]]) == [[1,3,1,3,2],
+            [1,6,2,1,3,9,8,10], [2,4,4,5,6,7], [2,8,4,5,6,7,11,12,13,14]]
+        @test [integers(row[3:end]) for row in rows("diff") if "ElmB8n3D" in row] ==
+            [[2,6,7,14,13,4,5,12,11], [8,4,7,14,11,6,5,12,13]]
+        cells(name) = integers.(Iterators.takewhile(!=(["];"]), after(rows("m"), "msh.$name")))
+        @test cells("LINES") == [[1,2,3], [2,3,-3]] && cells("TRIANGLES") == [[1,2,3,-4], [1,2,3,9]]
+        @test cells("QUADS") == [[4,5,6,7,4]] && cells("PRISMS") == [[1,2,3,8,9,10,-8]]
+        @test cells("HEXAS") == [[4,5,6,7,11,12,13,14,2], [4,5,6,7,11,12,13,14,-8]]
+        # The cells keep their numbers here, Gmsh counts them from 1.
+        neu = rows("neu")
+        @test integers.(after(neu, "ELEMENTS/CELLS")[1:3]) == [[7,4,8,4,5,7,6,11,12,14], [13], [6,5,6,2,1,3,9,8,10]]
+        # Both groups of the hexahedron, and the bottom of each cell in the
+        # groups of the Surfaces. Gmsh leaves out groups with a minus.
+        @test [(row[2], row[4]) for row in neu if "GROUP:" in row] == [("2", "1"), ("8", "2")]
+        @test after(neu, "PhysicalSurface4")[1:2] == [["6","5","4"], ["7","4","5"]]
+        @test after(neu, "in_let")[1] == ["6","5","4"]
+    end
+end
+
 @testset "Foreign writers: concurrent exports of separate models" begin
     # The number formatters hold no shared scratch; more than one thread is
     # needed to see it.
