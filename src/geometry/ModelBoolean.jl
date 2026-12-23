@@ -2348,6 +2348,8 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
     comps=_brep_msq_trace(ts,fld2,refine,us,vs,F,ztol,ftol,caller;
                           uper=uper,vper=vper)
     isT || (comps=_brep_msq_pole_split(ts,sgB,comps,ftol,uper))
+    _model_nurbs_surface(sgB) &&
+        (comps=_brep_msq_clip(ts,sgB,refine,comps,ftol,uper,vper))
     comps=_brep_msq_ring_start(ts,sgB,sgB_is_b,refine,comps,ulo,uper,vlo,vper)
     out=NamedTuple[]
     tolfit=100ftol
@@ -2393,7 +2395,84 @@ function _brep_sec_msq(ts,sgB,sgB_is_b,caller)
     end
     return out
 end
-const _brep_sec_tensor_analytic=_brep_sec_msq
+
+# The parts of the traced chains on the patch `sgB` itself. Beyond an open edge
+# the foot of the projection stays on that edge and the distance is the one to
+# the tangent plane there, so the trace goes on along that plane, where the
+# section has no parameters on `sgB`.
+function _brep_msq_clip(ts,sgB,refine,comps,ftol,uper,vper)
+    (ulo,vlo),(uhi,vhi)=_occ_surface_bounds(sgB)
+    # how far a point of the trace lies beyond each edge of the patch,
+    # negative on the patch: smooth across the edge
+    function beyond(q)
+        P=_brep_surface_eval(ts,q...)
+        u,v,F=_model_nurbs_surface_project(sgB,P)
+        w=_b3(P,F)
+        _,du,dv=_model_nurbs_surface_d1(sgB,u,v)
+        lu,lv=_b3norm(du),_b3norm(dv)
+        eu=lu>0 ? _b3dot(w,du)/lu : 0.0
+        ev=lv>0 ? _b3dot(w,dv)/lv : 0.0
+        return ((ulo-u)*lu-eu,(u-uhi)*lu+eu,(vlo-v)*lv-ev,(v-vhi)*lv+ev)
+    end
+    outside(g)=any(>(ftol),g)
+    # where the offset `k` vanishes between two points of the chain, by the
+    # secant between a point on either side (Illinois)
+    function crossing(at,k,glo,ghi)
+        lo,hi,last=0.0,1.0,0
+        abs(glo)<=ftol && return lo
+        abs(ghi)<=ftol && return hi
+        for _ in 1:60
+            t=lo+(hi-lo)*glo/(glo-ghi)
+            lo<t<hi || break
+            g=beyond(at(t))[k]
+            abs(g)<=ftol && return t
+            if signbit(g)==signbit(glo)
+                lo,glo=t,g;last==1 && (ghi/=2);last=1
+            else
+                hi,ghi=t,g;last==2 && (glo/=2);last=2
+            end
+        end
+        return glo<0 ? lo : hi
+    end
+    out=Tuple{Vector{NTuple{2,Float64}},Bool}[]
+    for (verts,closed) in comps
+        G=map(beyond,verts)
+        k=findfirst(outside,G)
+        k===nothing && (push!(out,(verts,closed));continue)
+        if closed
+            order=[mod1(k+j,length(verts)-1) for j in 0:length(verts)-1]
+            verts,G=verts[order],G[order]
+        end
+        piece=NTuple{2,Float64}[]
+        function finish()
+            length(piece)>1 && push!(out,(piece,false))
+            piece=NTuple{2,Float64}[]
+        end
+        for i in eachindex(verts)
+            outside(G[i]) || push!(piece,verts[i])
+            i==length(verts) && break
+            outside(G[i]) || outside(G[i+1]) || continue
+            a,b=verts[i],verts[i+1]
+            near(s,t,per)=per>0 ? s+per*round((t-s)/per) : s
+            b=(near(b[1],a[1],uper),near(b[2],a[2],vper))
+            at(t)=t==0 ? a : t==1 ? b :
+                refine(a[1]+t*(b[1]-a[1]),a[2]+t*(b[2]-a[2]))[1:2]
+            cuts=[0.0,1.0]
+            for k in 1:4
+                (G[i][k]>ftol)==(G[i+1][k]>ftol) ||
+                    push!(cuts,crossing(at,k,G[i][k],G[i+1][k]))
+            end
+            sort!(unique!(cuts))
+            for (t0,t1) in zip(cuts,cuts[2:end])
+                outside(beyond(at((t0+t1)/2))) && (finish();continue)
+                isempty(piece) && push!(piece,at(t0))
+                t1<1 && (push!(piece,at(t1));finish())
+            end
+        end
+        finish()
+    end
+    return out
+end
 
 # A section through a pole of a partner sphere (a ball centred on a
 # cylinder wall) has no pcurve on the sphere's chart across the pole:
@@ -2469,7 +2548,8 @@ end
 # the seam of it that it crosses. Two such surfaces are walked from any point
 # (`IntPatch_PrmPrmIntersection`): a ring needs no vertex but those on a seam.
 function _brep_msq_ring_start(ts,sgB,first_is_ts,refine,comps,ulo,uper,vlo,vper)
-    W,O=_brep_walk_pair(first_is_ts ? (ts,sgB) : (sgB,ts))
+    T,B=_brep_swept_cylinder(ts),_brep_swept_cylinder(sgB)
+    W,O=_brep_walk_pair(first_is_ts ? (T,B) : (B,T))
     point(q)=_brep_surface_eval(ts,q...)
     angle(S)=q->rem2pi(_brep_surface_uv(S,point(q))[1],RoundNearest)
     # the seams a ring may start on, as fields that vanish there
@@ -2479,9 +2559,9 @@ function _brep_msq_ring_start(ts,sgB,first_is_ts,refine,comps,ulo,uper,vlo,vper)
                         for k in 1:2 if per[k]>0]
     end
     parametric(S)=S.occ===:torus || _model_nurbs_surface(S)
-    mine=parametric(ts) || !parametric(sgB)
+    mine=parametric(T) || !parametric(B)
     tries=mine ? seams(ts,identity) : Function[]
-    parametric(sgB) && append!(tries,
+    parametric(B) && append!(tries,
         seams(sgB,q->_brep_surface_uv(sgB,point(q))))
     return map(comps) do (verts,closed)
         closed && length(verts)>=4 && verts[end]==verts[1] || return (verts,closed)
@@ -2498,6 +2578,19 @@ function _brep_msq_ring_start(ts,sgB,first_is_ts,refine,comps,ulo,uper,vlo,vper)
         end
         return (ring===nothing ? verts : ring,true)
     end
+end
+
+# The wall of a circle swept along its normal is a cylinder to OpenCASCADE
+# (`GeomAdaptor_SurfaceOfLinearExtrusion::GetType`), and its u is the angle.
+function _brep_swept_cylinder(sg)
+    _model_nurbs_surface(sg) && get(sg,:native_type,nothing)=="Cylinder" || return sg
+    u,v=first(_occ_surface_bounds(sg))
+    p,du,_,duu,_,_=_model_nurbs_surface_d2(sg,u,v)
+    r=_b3norm(du);out=_b3mul(duu,-1/r);side=_b3mul(du,1/r)
+    s,c=sincos(u)
+    axis=_b3cross(out,side);X=_b3add(_b3mul(out,c),_b3mul(side,-s))
+    return (occ=:cylinder,center=_b3add(p,duu),radius=r,axis=axis,X=X,
+            Y=_b3cross(axis,X))
 end
 
 # The surface whose angle OpenCASCADE walks, and the other one.
@@ -5845,14 +5938,18 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
         # one edge of the result: a crossing within rounding of its end is
         # that end
         whole=ar.key[1]===:s
-        if uper>0
-            for (ua,ub) in (whole ? ((ar.t0,ar.t1),) :
+        if uper>0 || vper>0
+            for (ua,ub) in (whole || !(uper>0) ? ((ar.t0,ar.t1),) :
                     _brep_pc_split_all_useams(ar.pc,ar.t0,ar.t1,uper,ulo,tol))
-                umid=_brep_pc_eval(ar.pc,(ua+ub)/2)[1]
-                band=floor(Int,(umid-ulo)/uper)
-                band>0 && umid-ulo-band*uper<tol && (band-=1)
-                pcu=band==0 ? ar.pc : _brep_shift_pc(ar.pc,band*uper)
-                # a torus chart is cut along its v seam as well: split and
+                pcu=ar.pc
+                if uper>0
+                    umid=_brep_pc_eval(ar.pc,(ua+ub)/2)[1]
+                    band=floor(Int,(umid-ulo)/uper)
+                    band>0 && umid-ulo-band*uper<tol && (band-=1)
+                    band==0 || (pcu=_brep_shift_pc(ar.pc,band*uper))
+                end
+                # a chart that is periodic in v (a torus, a closed profile
+                # revolved) is cut along its v seam as well: split and
                 # fold each piece into [vlo, vlo+vper] the same way, arcs on
                 # the upper seam staying there
                 vpieces=vper>0 && !whole ?
@@ -5880,13 +5977,15 @@ function _brep_face_regions(solid,f,side,edge_splits,secs,extras,tol,caller)
                     # stays bitwise
                     if fx0!==nothing
                         e0=_brep_pc_eval(pc2,ta)
-                        fx0=(fx0[1]+round(Int,(e0[1]-fx0[1])/uper)*uper,
+                        fx0=(uper>0 ? fx0[1]+round(Int,(e0[1]-fx0[1])/uper)*
+                                      uper : fx0[1],
                              vper>0 ? fx0[2]+round(Int,(e0[2]-fx0[2])/vper)*
                                       vper : fx0[2])
                     end
                     if fx1!==nothing
                         e1=_brep_pc_eval(pc2,tb)
-                        fx1=(fx1[1]+round(Int,(e1[1]-fx1[1])/uper)*uper,
+                        fx1=(uper>0 ? fx1[1]+round(Int,(e1[1]-fx1[1])/uper)*
+                                      uper : fx1[1],
                              vper>0 ? fx1[2]+round(Int,(e1[2]-fx1[2])/vper)*
                                       vper : fx1[2])
                     end
@@ -6036,6 +6135,30 @@ _brep_pc_native_periodic(pc) =
     (hasproperty(pc,:circ2d) || hasproperty(pc,:ellips2d) ||
      hasproperty(pc,:per2d))
 
+# The spans of a section, cut where an edge of either face that lies on the
+# section's curve ends: up to there the section is that edge, and beyond it an
+# edge of its own.
+function _brep_cut_at_edge_ends(spans,curve,Sa,fa,Sb,fb,tol)
+    ends=NTuple{3,Float64}[]
+    for (S,f) in ((Sa,fa),(Sb,fb)), wire in f.wires, (eidx,_,_) in wire
+        e=S.edges[eidx]
+        _brep_same_curve3d(curve,e.curve,tol) || continue
+        p=_brep_curve_eval(e.curve,e.t0);q=_brep_curve_eval(e.curve,e.t1)
+        _b3dist(p,q)<=tol || push!(ends,p,q)
+    end
+    isempty(ends) && return spans
+    out=Tuple{Float64,Float64}[]
+    for (lo,hi) in spans
+        cuts=Float64[]
+        for p in ends
+            t=_brep_curve_param(curve,p,(lo+hi)/2)
+            t===nothing || push!(cuts,t)
+        end
+        append!(out,_brep_split_ranges(lo,hi,cuts,tol))
+    end
+    return out
+end
+
 # A closed section's merged spans come back on the [0,2π) turn, but a chart
 # trace that is not itself a closed curve is valid on one turn only: each
 # half of a great circle through a sphere's poles is the meridian line
@@ -6066,7 +6189,7 @@ function _brep_relift_spans(spans,Sa,fa,pca,Sb,fb,pcb,tol)
     return out
 end
 
-function _brep_intersect_spans(spansA,spansB,closed,tol,caller;pc=nothing)
+function _brep_intersect_spans(spansA,spansB,closed,pc,tol,caller)
     if !closed
         ovl=Tuple{Float64,Float64}[]
         for (a0,a1) in spansA,(b0,b1) in spansB
@@ -6078,16 +6201,13 @@ function _brep_intersect_spans(spansA,spansB,closed,tol,caller;pc=nothing)
         # the closed parameter circle's period: conic traces wrap mod 2π,
         # bounded fitted traces close over their own domain — and since
         # their evaluator does not wrap, spans must stay inside it
-        per=_OCC_TWO_PI;base=0.0;native=true
-        if pc!==nothing
-            per=_brep_pc_param_period(pc)
-            dlo,_=_brep_pc_domain(pc)
-            native=_brep_pc_native_periodic(pc)
-            # a periodic fitted trace spans several turns; its cells start
-            # at the parameter origin like a conic's
-            isfinite(dlo) && !native && (base=dlo)
-        end
+        per=_brep_pc_param_period(pc)
         per>0 || (per=_OCC_TWO_PI)
+        dlo,_=_brep_pc_domain(pc)
+        native=_brep_pc_native_periodic(pc)
+        # a periodic fitted trace spans several turns; its cells start
+        # at the parameter origin like a conic's
+        base=isfinite(dlo) && !native ? dlo : 0.0
         cuts=Float64[base]
         for s in Iterators.flatten((spansA,spansB)), t in s
             isfinite(t) || continue
@@ -7418,7 +7538,7 @@ function _brep_merge_union_faces(kept,comp,tol,caller)
     out=NamedTuple[]
     for c in pos
         in_merged(samples[c]) || continue
-        wires=[ [(key=narcs[i].key,fwd=fwd,pc=narcs[i].pc,
+        wires=Vector{NamedTuple}[ [(key=narcs[i].key,fwd=fwd,pc=narcs[i].pc,
                   t0=narcs[i].t0,t1=narcs[i].t1,crv=narcs[i].crv,
                   vt0=narcs[i].vt0,vt1=narcs[i].vt1,neg=narcs[i].neg)
                 for (i,fwd) in cycles[c]] ]
@@ -7938,13 +8058,14 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
                                       scrv=s.curve)
             spansB=_brep_trim_section(B,fb,s.pcB,s.closed,tol;
                                       scrv=s.curve)
-            merged=_brep_intersect_spans(spansA,spansB,s.closed,tol,
-                                         caller;pc=s.pcA)
+            merged=_brep_intersect_spans(spansA,spansB,s.closed,s.pcA,tol,caller)
             isempty(merged) && continue
             s.closed && (merged=_brep_relift_spans(merged,A,fa,s.pcA,
                                                    B,fb,s.pcB,tol))
-            push!(sections,(curve=s.curve,closed=s.closed,pcA=s.pcA,
-                            pcB=s.pcB,fa=ia,fb=ib,spans=merged))
+            for span in _brep_cut_at_edge_ends(merged,s.curve,A,fa,B,fb,tol)
+                push!(sections,(curve=s.curve,closed=s.closed,pcA=s.pcA,
+                                pcB=s.pcB,fa=ia,fb=ib,spans=[span]))
+            end
         end
     end
     # operand edge splits — 3-D pierce params first; a split is a 3-D vertex
@@ -8006,10 +8127,12 @@ function _brep_collect_faces(m::GeoModel,op::Symbol,ta::Int,tb::Int,caller)
         eA=0;eB=0
         for wire in fa.wires,(eidx,_,_) in wire
             _brep_same_curve3d(sec.curve,A.edges[eidx].curve,tol) &&
+                _brep_span_on_edge(sec,A.edges[eidx],tol) &&
                 (eA=eidx;break)
         end
         for wire in fb.wires,(eidx,_,_) in wire
             _brep_same_curve3d(sec.curve,B.edges[eidx].curve,tol) &&
+                _brep_span_on_edge(sec,B.edges[eidx],tol) &&
                 (eB=eidx;break)
         end
         (eA==0 && eB==0) && continue
@@ -8448,11 +8571,11 @@ function _brep_collect_faces_n_impl(m::GeoModel,op::Symbol,tags::Vector{Int},
                                           scrv=s.curve)
                 spansJ=_brep_trim_section(Sj,fJ,s.pcB,s.closed,tol;
                                           scrv=s.curve)
-                merged=_brep_intersect_spans(spansI,spansJ,s.closed,tol,
-                                             caller;pc=s.pcA)
+                merged=_brep_intersect_spans(spansI,spansJ,s.closed,s.pcA,tol,caller)
                 isempty(merged) && continue
                 s.closed && (merged=_brep_relift_spans(
                     merged,Si,fI,s.pcA,Sj,fJ,s.pcB,tol))
+                merged=_brep_cut_at_edge_ends(merged,s.curve,Si,fI,Sj,fJ,tol)
                 push!(sections,(curve=s.curve,closed=s.closed,pcA=s.pcA,
                                 pcB=s.pcB,oi=i,fa=fi,oj=j,fb=fj,
                                 spans=merged))

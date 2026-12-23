@@ -168,7 +168,6 @@ end
         @test counts(source)==Dict(3=>5) && counts(cap)==Dict(2=>10)
         certificate=F.certify(volume,fixture,source;native_top=false)
         @test certificate.total==1 && certificate.ncell>0
-        @test Tessella.Model._model_mesh_status(execution.model,execution.model.meshing.mesh_authority)==3
     end
 end
 

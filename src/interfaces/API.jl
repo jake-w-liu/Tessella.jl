@@ -95,9 +95,7 @@ using ..IO: read_stl, GeoParams, GeoFieldSpec, _geo_split_list_or_argerr,
             _geo_signed_gmsh_int_value, _geo_option_store_value
 using ..SizeField: AbstractSizeField, build_geo_size_field, _build_geo_field, PostViewField
 using ..MeshEntityTopology: MeshEdgeTopology, MeshFaceTopology,
-                            _mesh_edge_topology, _mesh_face_topology,
                             _mesh_edge_topology_for_cells,
-                            _mesh_face_topology_for_cells,
                             _mesh_add_edges, _mesh_add_faces,
                             _mesh_edges, _mesh_faces, _triangle_key,
                             _mesh_all_edges, _mesh_all_faces,

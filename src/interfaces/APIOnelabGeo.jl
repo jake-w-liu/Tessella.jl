@@ -218,10 +218,7 @@ function _onelab_live_parse_string!(source;filename=nothing)
     GeoExec._geo_seed_mesh_context!(context,seed)
     GeoExec._geo_allocator_resync_model!(allocator,model)
     options=copy(OPTIONS);diagnostics=_model_import_diagnostics(options)
-    for (name,value) in options
-        family,member=split(name,'.';limit=2)
-        context.option_numbers[(family,0,member)]=value
-    end
+    IO._geo_set_options!(context,options)
     context.native_numeric_option_callback=(family,member,value)->_model_import_option!(options,family,member,value)
     context.native_context_lc=NATIVE_CONTEXT_LC[];context.native_context_forced_bbox=NATIVE_CONTEXT_FORCED_BBOX[]
     context.native_mesh_error_callback=diagnostics.input_error

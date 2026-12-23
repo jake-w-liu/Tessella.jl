@@ -58,7 +58,7 @@ end
     nodes=(Int32(1),Int32(2),Int32(3),Int32(4))
     result=0.0
     for _ in 1:repetitions
-        result+=Tessella.Recombine._quad_quality(coords,nodes)
+        result+=first(Tessella.Recombine._quad_quality_result(coords,nodes))
     end
     return result
 end
@@ -70,7 +70,7 @@ end
     for coords in fixtures()
         area,quality=geometry_oracle(coords)
         @test quality>0
-        @test Tessella.Recombine._quad_quality(coords,nodes)==quality
+        @test first(Tessella.Recombine._quad_quality_result(coords,nodes))==quality
         mesh=Mesh(coords;segs=segs,tris=tris,seg_tag=Int32[2,2,3,3],tri_tag=Int32[7,7])
         snapshot=(copy(mesh.coords),copy(mesh.segs),copy(mesh.tris),
             copy(mesh.seg_tag),copy(mesh.tri_tag))
@@ -112,7 +112,7 @@ end
         preserve_segments=false).blocks).msh==2
     h=1e-200
     folded=Float64[0 1 1 0;0 0 h h;0 2h 0 2h]
-    @test Tessella.Recombine._quad_quality(folded,nodes)==0
+    @test first(Tessella.Recombine._quad_quality_result(folded,nodes))==0
 end
 end # module RecombineQualityRangeRegressionTests
 
@@ -139,7 +139,7 @@ end
     for coords in fixtures()
         area,quality=geometry_oracle(coords)
         @test area>0 && quality>=0
-        @test Tessella.Recombine._quad_quality(coords,nodes)==quality
+        @test first(Tessella.Recombine._quad_quality_result(coords,nodes))==quality
         mesh=Mesh(coords;segs,tris,seg_tag=Int32[2,2,3,3],tri_tag=Int32[7,7])
         @test validate(mesh).ok
         snapshot=(copy(mesh.coords),copy(mesh.segs),copy(mesh.tris),
@@ -178,11 +178,11 @@ end
     for width in (1e200,1e300)
         height=1/width
         folded=Float64[0 width width 0;0 0 height height;0 2height 0 2height]
-        @test Tessella.Recombine._quad_quality(folded,nodes)==0
+        @test first(Tessella.Recombine._quad_quality_result(folded,nodes))==0
         @test only(recombine_triangles(Mesh(folded;tris);
             preserve_segments=false).blocks).msh==2
         collinear=Float64[0 width 2width 3width;0 0 0 0;0 0 0 0]
-        @test Tessella.Recombine._quad_quality(collinear,nodes)==0
+        @test first(Tessella.Recombine._quad_quality_result(collinear,nodes))==0
     end
 end
 end # module RecombineZeroRoundedQualityRegressionTests
@@ -333,7 +333,7 @@ end
              (Float64[0 1 1 0;0 0 1e-200 1e-200;0 0 0 0],0.,1e-200),
              (Float64[0 1e-200 1e-200 0;0 0 1e-200 1e-200;1 1 1 1],0.,1.))
         @test Tessella.Recombine._gmsh_recombine_pair_measure(coords,nodes)==eta
-        @test Tessella.Recombine._quad_quality(coords,nodes)≈quality rtol=8eps()
+        @test first(Tessella.Recombine._quad_quality_result(coords,nodes))≈quality rtol=8eps()
         mesh=Mesh(coords;tris=triangles,tri_tag=Int32[7,7])
         snapshot=(copy(mesh.coords),copy(mesh.tris),copy(mesh.tri_tag))
         for angle in (.5,1.,1.01)
@@ -868,15 +868,12 @@ end
     return total
 end
 
-@testset "Scalar zero and positive represented candidate remain distinct" begin
+@testset "A small positive alignment survives rounding" begin
     coords=Float64[0 1 1 0;0 0 1 1;0 .7 0 .5/.7]
     snapshot=copy(coords)
     numerator,expected=perpendicular_alignment(coords[3,2],coords[3,4])
     @test numerator>0 && expected>0
-    # The preceding scalar contract intentionally returns zero after its
-    # rounded dot-product cancellation. Candidate admission recovers the
-    # positive represented alignment and must keep that separate behavior.
-    @test R._quad_quality(coords,NODES)===0.0
+    # The rounded dot product cancels; the exact one is positive.
     @test candidate(coords).quality==expected
     @test candidate(coords).nodes==NODES
     @test coords==snapshot

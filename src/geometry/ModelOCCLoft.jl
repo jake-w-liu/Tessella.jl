@@ -1909,6 +1909,19 @@ function _trim_trace_tangent(face_g,uv,P,dP)
     return tangent
 end
 
+# The size of a trim edge, from 17 of its points, and the distance within which
+# a point of an edge of that size lies on the surface. An absolute 1e-10 let
+# a trim of a body of 1e-6 lie a ten-thousandth of its size off the surface.
+function _trim_edge_size(point,t0,t1)
+    lo=(Inf,Inf,Inf);hi=(-Inf,-Inf,-Inf)
+    for i in 0:16
+        p=point(t0+(t1-t0)*i/16)
+        lo=min.(lo,p);hi=max.(hi,p)
+    end
+    return _b3dist(lo,hi)
+end
+_trim_tolerance(size,p)=max(1e-10*size,64eps(maximum(abs,p)))
+
 # Project edge `eid` onto base record `face_g`; returns a lin2d or spl2d
 # pcurve over the edge's own parameter range. A trace that is not linear in
 # the edge parameter becomes a cubic Hermite spline through projected
@@ -1924,6 +1937,7 @@ function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
     t0,t1=g.t0,g.t1
     period,period_v=_trim_uv_periods(face_g)
     off_surface=false
+    size=_trim_edge_size(u->_pipe_edge_point(m,g,etag,u),t0,t1)
     # One projected sample: the foot's uv, continued across a periodic seam
     # from `near`, the edge point and the foot point.
     function project(u,near)
@@ -1932,7 +1946,7 @@ function _trim_project_pcurve(m,kernel,face_g,eid,caller;displaced=nothing)
         pr===nothing && throw(ArgumentError(
             "$caller: Curve[$etag] does not project onto the surface"))
         uv=(pr[1],pr[2])
-        if _b3dist(pr[3],P)>max(1e-10,64eps(maximum(abs,P)))
+        if _b3dist(pr[3],P)>_trim_tolerance(size,P)
             off_surface=true
             displaced!==nothing && push!(displaced,eid)
         end
@@ -2145,6 +2159,7 @@ function _trim_lift_curve(g,pc,t0,t1,caller)
         p,du,dv=_occ_surface_d1(g,uv...)
         return p,ntuple(i->du[i]*d[1]+dv[i]*d[2],3)
     end
+    size=_trim_edge_size(first∘sample,t0,t1)
     a=sample(t0)
     controls=NTuple{3,Float64}[a[1]]
     knots=fill(t0,4)
@@ -2154,7 +2169,7 @@ function _trim_lift_curve(g,pc,t0,t1,caller)
         h=(hi-lo)/3
         b=ntuple(i->p[i]+h*dp[i],3)
         c=ntuple(i->q[i]-h*dq[i],3)
-        tol=max(1e-10,64eps(max(maximum(abs,p),maximum(abs,q))))
+        tol=max(_trim_tolerance(size,p),_trim_tolerance(size,q))
         for f in (0.5,0.25,0.75)
             r=1-f
             fit=ntuple(i->r^3*p[i]+3r*f*(r*b[i]+f*c[i])+f^3*q[i],3)
@@ -2185,7 +2200,7 @@ function _trim_lift_curve(g,pc,t0,t1,caller)
     span(lo,t1,a,sample(t1),0)
     push!(knots,t1)
     curve=_ModelOCCNURBSCurve(:bspline,NURBS.NURBSCurve(3,knots,controls))
-    return (occ=:copied_curve,curve=curve,t0=t0,t1=t1)
+    return (occ=:copied_curve,curve=curve,t0=t0,t1=t1),size
 end
 
 # Publish the face and any projected boundary together. Other faces and
@@ -2199,12 +2214,12 @@ function _trim_bind_face!(kernel,allocated,face,displaced,caller)
     end
     g=face.geometry.geometry
     sw=_model_occ_sweep_setup((0.0,0.0,0.0),caller,kernel)
-    function vertex(vid)
+    function vertex(vid,size)
         source=kernel.shapes[vid].geometry
         tag=_model_occ_shape_tag(kernel,vid,caller)
         uv=g.vertex_uv[tag]
         p=_occ_surface_point(g,uv...)
-        _b3dist(p,source.point)<=max(1e-10,64eps(maximum(abs,p))) && return vid
+        _b3dist(p,source.point)<=_trim_tolerance(size,p) && return vid
         id=_model_occ_sweep_id!(sw,kernel)
         vt=_model_occ_sweep_tag!(sw,kernel,0)
         _model_occ_sweep_bind!(sw,0,vt,id,
@@ -2217,8 +2232,8 @@ function _trim_bind_face!(kernel,allocated,face,displaced,caller)
         rec=source.geometry.geometry
         tag=_model_occ_shape_tag(kernel,eid,caller)
         entry=g.pcurves[tag]
-        lifted=_trim_lift_curve(g,entry.fwd,rec.t0,rec.t1,caller)
-        kids=UInt64[get!(() -> vertex(v),sw.vmap,v) for v in source.children]
+        lifted,size=_trim_lift_curve(g,entry.fwd,rec.t0,rec.t1,caller)
+        kids=UInt64[get!(() -> vertex(v,size),sw.vmap,v) for v in source.children]
         id=_model_occ_sweep_id!(sw,kernel)
         et=_model_occ_sweep_tag!(sw,kernel,1)
         _model_occ_sweep_bind!(sw,1,et,id,

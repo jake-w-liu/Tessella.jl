@@ -277,11 +277,6 @@ function set_reverse!(m::GeoModel,dim,tag,val=true)
     return nothing
 end
 
-# The native surface generator is a constrained-Delaunay refinement pipeline —
-# Gmsh's algorithm ids 5 (Delaunay) and 6 (Frontal-Delaunay) both select it.
-const _SUPPORTED_SURFACE_ALGORITHMS = (5,6)
-const _SUPPORTED_VOLUME_ALGORITHMS = (1,)
-
 """
     set_algorithm!(model, dim, tag, val)
 

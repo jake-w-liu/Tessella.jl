@@ -146,7 +146,8 @@ function _model_export_parameters(data,save::Bool)
     return parameters
 end
 
-# `geometry`: with the geometry of the discrete entities, for an MSH file.
+# `geometry`: with the geometry of the discrete entities and the attributes of
+# the model, for an MSH file.
 function _model_export_mesh(state::_ModelExportState,version,save_all,caller;geometry=false)
     model=state.model
     source,class=_dim01_actual_cache(state.mesh,state.class;
@@ -236,6 +237,9 @@ function _model_export_mesh(state::_ModelExportState,version,save_all,caller;geo
     parametrizations=geometry && version==4.1 ? Model._model_parametrizations(model) : nothing
     parametrizations===nothing || (ancillary=vcat(ancillary,
         Elements._parametrizations_section(parametrizations,false)))
+    geometry && (ancillary=vcat(ancillary,Elements.MshAncillarySection[
+        Elements._attribute_section(name,model_attribute(model,name),caller)
+        for name in model_attribute_names(model)]))
     # `Mesh.ScalingFactor` — upstream passes it to every mesh writer, which
     # scales the serialized vertex coordinates only (CreateFile.cpp). Doing
     # it here at the shared projection reaches all formats uniformly.

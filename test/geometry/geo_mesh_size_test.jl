@@ -88,24 +88,10 @@ end
         @test Tessella.Model._model_points_of(
             topology.model,entities,"test PointsOf")==expected
     end
-    for (entities,combined,expected) in (
-            ([(1,1)],false,[1,2]), ([(1,-1)],false,[2,1]),
-            ([(2,1)],false,[1,2,3]),
-            ([(2,1),(2,2)],false,[1,2,3,1,5,4]),
-            ([(2,1),(2,2)],true,[2,3,4,5]),
-            ([(2,1),(2,1)],true,Int[]),
-            ([(3,1)],false,collect(1:4)))
-        @test Tessella.Model._model_boundary(
-            topology.model,entities,"test Boundary";combined=combined)==expected
-    end
     topology_stable=copy(topology.model.point_size)
     physical_stable=copy(topology.model.physical)
     @test_throws ArgumentError Tessella.Model._model_points_of(
         topology.model,[(2,99)],"test PointsOf")
-    @test_throws ArgumentError Tessella.Model._model_boundary(
-        topology.model,[(2,99)],"test Boundary")
-    @test_throws ArgumentError Tessella.Model._model_boundary(
-        topology.model,[(1,1),(2,1)],"test Boundary")
     @test topology.model.point_size==topology_stable
     @test topology.model.physical==physical_stable
 

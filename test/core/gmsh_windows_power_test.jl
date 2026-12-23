@@ -107,8 +107,6 @@ end
         @test sum(states)==10_000Threads.nthreads()
 
     else
-        # Inline x87 is deliberately unavailable off Windows x86_64.
-        @test !Tessella.GmshLibm._WIN_X87_NATIVE
         for (x,y) in ((2.0,3.0),(0.5,-4.0),(1.25,0.3))
             @test Tessella.GmshLibm._win_pow(x,y)===Tessella.GmshLibm._gm_pow(x,y)
         end

@@ -152,13 +152,6 @@ function _native_recombine_matching_result(count,pairs,periodic,caller)
     return (edges=edges,selected=result.selected,physical_count=length(pairs))
 end
 
-function _native_recombine_matching(count,pairs,periodic,caller)
-    result=_native_recombine_matching_result(count,pairs,periodic,caller)
-    result===nothing && return nothing
-    return Tuple{Int,Int}[(result.edges[index][1],result.edges[index][2])
-                          for index in result.selected]
-end
-
 @inline _native_recombine_pair_less(a,b)=a.quality<b.quality
 
 function _native_recombine_heap_adjust!(pairs,first,hole,count,value)

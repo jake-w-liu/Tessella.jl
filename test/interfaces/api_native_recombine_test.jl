@@ -298,7 +298,8 @@ end
         @test s.high_water == last(quad_tags) && s.world == world && all(s.alive)
     end
     # Edges added to close the graph (cost 100000) are never pairs.
-    none = Tuple{Int,Int}[]; pair(a, b, cost) = (first=a, second=b, cost=cost); matching(args...) = M._native_recombine_matching(args..., "test")
+    none = Tuple{Int,Int}[]; pair(a, b, cost) = (first=a, second=b, cost=cost); matching(args...) = (r = M._native_recombine_matching_result(args..., "test"); r === nothing ? nothing :
+        [r.edges[i][1:2] for i in r.selected])
     for cost in (100000, 200001)
         r = M._native_recombine_matching_result(2, [pair(1, 2, cost)], [(1, 2)], "test")
         @test r.edges == [(1, 2, cost), (1, 2, 100000)] && r.selected == [2] && r.physical_count == 1
@@ -311,7 +312,7 @@ end
     grown = map((1024, 2048, 4096)) do n
         pairs = [pair(i, i + 1, -i) for i in 1:2:n]
         @test matching(n, pairs, none) == [(i, i + 1) for i in 1:2:n]
-        bytes_of(M._native_recombine_matching, n, pairs, none, "test")
+        bytes_of(M._native_recombine_matching_result, n, pairs, none, "test")
     end
     @test grown[2] <= 2.15grown[1] + 65536 && grown[3] <= 2.15grown[2] + 65536
 end

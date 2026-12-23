@@ -201,7 +201,7 @@ function _higher_index_candidates(index::_HigherAssemblyIndex,assembly,owner,ini
         Float64[assembly.nodes[i].point[selected_axis] for i in ordered],ordered)
 end
 
-# What `Model._model_mesh_status` answers for the authority of this assembly,
+# The highest dimension that is completely meshed, as Gmsh's `getMeshStatus`,
 # counted on the assembly: cells per dimension outside discrete entities, the
 # completed entities and the Point-owned nodes. A plan asks it once, before
 # its first pass; building a whole authority for three numbers copied and

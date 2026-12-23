@@ -51,14 +51,6 @@ end
     mesh,node_owners=Tessella.GeoExec._geo_merge_entity_meshes(parts;node_entities=owners)
     @test size(mesh.coords,2)==1
     @test node_owners[1]==(0,1)
-    cells=Tessella.GeoExec._geo_homology_cells(model,mesh,parts,"test";
-        node_owner=node_owners,part_node_entities=owners)
-    @test length(cells[(0,1)])==1
-    @test only(only(cells[(0,1)])[2])==1
-    Tessella.Model.add_physical_group!(model,0,[1];tag=7)
-    Tessella.Model.add_homology_request!(model;kind="Homology",domain_tags=[7],dims=[0])
-    Tessella.Model.compute_homology!(model,cells)
-    @test Set(values(model.physical_names))==Set(["H_0{7}1"])
     # The first stored vertex is the endpoint reused by incident curves.
     # Additional point vertices are retained when that endpoint is on geometry.
     on_geometry=GeoModel()

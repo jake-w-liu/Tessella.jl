@@ -48,10 +48,6 @@ end
 
 const _LAGRANGE=_FunctionSpace(:lagrange,1,false,0,-1)
 const _GRAD_LAGRANGE=_FunctionSpace(:grad_lagrange,3,false,0,-1)
-const _H1_1=_FunctionSpace(:lagrange,1,true,0,1)
-const _GRAD_H1_1=_FunctionSpace(:grad_lagrange,3,true,0,1)
-const _HCURL_0=_FunctionSpace(:hcurl,3,true,1,0)
-const _CURL_HCURL_0=_FunctionSpace(:curl_hcurl,3,true,1,0)
 const _FIXED_NODAL_FAMILIES=(:pnt,:lin,:tri,:qua,:tet,:hex,:pri,:pyr)
 const _QUADRANGLE_SIGNS=((-1.0,-1.0),(1.0,-1.0),
                          (1.0,1.0),(-1.0,1.0))

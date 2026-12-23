@@ -36,7 +36,6 @@ const _NG_ILLEGAL=0x02
 const _NG_VALID=0x04
 
 const _NG_QUALITY=0
-const _NG_REST=3
 const _NG_LEGAL=4
 
 const _NgPoint=NTuple{3,Float64}

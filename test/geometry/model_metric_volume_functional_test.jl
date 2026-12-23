@@ -5,7 +5,7 @@ const F=Tessella.SizeField
 const A=Tessella.API
 
 # Independent metric-edge audit of a tetrahedral fill. `_volume_metric_edge_field`
-# scales the resolved metric by 1/_GMSH_TET_EDGE_OVER_RADIUS² (=1/4), so the
+# scales the resolved metric by 1/2², so the
 # fill criterion `metric_edge_length ≤ 1` on the wrapped field reads
 # √(dᵀMd) ≤ 2 in raw input-metric units — the anisotropic restatement of the
 # scalar `edge ≤ 2·lc` bound. Samples both endpoints and the midpoint of every

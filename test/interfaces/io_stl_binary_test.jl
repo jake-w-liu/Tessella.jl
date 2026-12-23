@@ -150,8 +150,8 @@ end
     # runs this file (runtests.jl _COMPILED_REGRESSIONS).
     facets=grid(100)
     for tolerance in (1e-9,0.0)
-        F._weld_triangles(facets,tolerance)
-        @test (@allocated F._weld_triangles(facets,tolerance))<400*length(facets)
+        first(F._weld_stl_facets(facets,tolerance))
+        @test (@allocated first(F._weld_stl_facets(facets,tolerance)))<400*length(facets)
     end
 end
 

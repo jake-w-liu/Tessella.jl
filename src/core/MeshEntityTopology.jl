@@ -239,33 +239,6 @@ function _face_topology_copy(
         copy(topology.quadrangle_tags),copy(topology.used_tags))
 end
 
-function _checked_edge_candidate_count(mesh::Mesh)
-    try
-        triangle_count=Base.checked_mul(3,size(mesh.tris,2))
-        tetrahedron_count=Base.checked_mul(6,size(mesh.tets,2))
-        return Base.checked_add(
-            size(mesh.segs,2),Base.checked_add(
-                triangle_count,tetrahedron_count))
-    catch err
-        err isa InterruptException && rethrow()
-        err isa OverflowError || rethrow()
-        throw(ArgumentError(
-            "mesh_edge_topology: candidate count exceeds the platform Int range"))
-    end
-end
-
-function _checked_face_candidate_count(mesh::Mesh)
-    try
-        tetrahedron_count=Base.checked_mul(4,size(mesh.tets,2))
-        return Base.checked_add(size(mesh.tris,2),tetrahedron_count)
-    catch err
-        err isa InterruptException && rethrow()
-        err isa OverflowError || rethrow()
-        throw(ArgumentError(
-            "mesh_face_topology: candidate count exceeds the platform Int range"))
-    end
-end
-
 function _checked_topology_capacity(base::Int,additional::Int,
                                     caller::AbstractString)
     try
@@ -338,53 +311,6 @@ function _mesh_edge_topology_for_cells(
         replacement,cells,patterns,element_type)
 end
 
-# Face-topology counterpart of `_mesh_edge_topology_for_cells`: extend the
-# face catalog with the Solin-ordered triangular faces of the requested
-# cells, preserving every already-registered tag.
-function _mesh_triangle_topology_for_cells(
-    mesh::Union{Mesh,MixedMesh},topology::Union{Nothing,MeshFaceTopology},
-    cells::AbstractMatrix{Int32},element_type::Int)
-    caller="mesh_face_topology_for_cells"
-    patterns=_simplex_face_patterns(element_type,3)
-    isempty(patterns) && throw(ArgumentError(
-        "$caller: element type $element_type has no triangular faces"))
-    size(cells,1)==msh_num_nodes(element_type) || throw(ArgumentError(
-        "$caller: type-$element_type connectivity has $(size(cells,1)) rows"))
-    if topology!==nothing
-        topology.node_count==nnodes(mesh) || error(
-            "mesh_face_topology: internal topology does not match the mesh")
-        missing=false
-        @inbounds for cell in axes(cells,2),pattern in patterns
-            first_node=cells[pattern[1],cell]
-            second_node=cells[pattern[2],cell]
-            third_node=cells[pattern[3],cell]
-            _distinct_triangle(first_node,second_node,third_node) ||
-                throw(ArgumentError(
-                    "mesh_face_topology: type-$element_type cell " *
-                    "$(Int(cell)) has repeated face nodes"))
-            missing |= !haskey(topology.triangle_tags,
-                _triangle_key(first_node,second_node,third_node))
-        end
-        missing || return topology
-    end
-    candidate_count=_checked_edge_candidate_count(cells,patterns,caller)
-    replacement=_face_topology_copy(topology,nnodes(mesh))
-    capacity=_checked_topology_capacity(
-        length(replacement.triangle_nodes),candidate_count,caller)
-    sizehint!(replacement.triangle_nodes,capacity)
-    sizehint!(replacement.triangle_identifiers,capacity)
-    sizehint!(replacement.triangle_tags,capacity)
-    sizehint!(replacement.used_tags,capacity)
-    @inbounds for cell in axes(cells,2),pattern in patterns
-        _add_generated_face!(
-            replacement.triangle_nodes,replacement.triangle_identifiers,
-            replacement.triangle_tags,replacement.used_tags,
-            cells[pattern[1],cell],cells[pattern[2],cell],
-            cells[pattern[3],cell],element_type,Int(cell))
-    end
-    return replacement
-end
-
 function _append_generated_faces!(replacement,cells,patterns,element_type,
                                   columns=axes(cells,2))
     for cell in columns, face in patterns
@@ -401,15 +327,6 @@ function _append_generated_faces!(replacement,cells,patterns,element_type,
         end
     end
     return replacement
-end
-
-function _mesh_face_topology_for_cells(
-    mesh::Union{Mesh,MixedMesh},topology::Union{Nothing,MeshFaceTopology},
-    cells::AbstractMatrix{Int32},element_type::Int)
-    element_type in (2,4,9,11) && return _mesh_triangle_topology_for_cells(
-        mesh,topology,cells,element_type)
-    return _mesh_face_topology_for_patterns(mesh,topology,cells,element_type,
-        _simplex_face_patterns(element_type,3),_simplex_face_patterns(element_type,4))
 end
 
 # Faces the hierarchical key queries register: every face of each cell, in
@@ -453,105 +370,6 @@ function _mesh_face_topology_for_patterns(
     end
     replacement=_face_topology_copy(topology,nnodes(mesh))
     _append_generated_faces!(replacement,cells,(triangles...,quadrangles...),element_type)
-    return replacement
-end
-
-function _mixed_topology_block(block,caller)
-    block isa ElementBlock || throw(ArgumentError(
-        "$caller: special-element connectivity is unsupported"))
-    return block
-end
-
-function _mesh_edge_topology(
-    mesh::MixedMesh,topology::Union{Nothing,MeshEdgeTopology}=nothing)
-    caller="mesh_edge_topology"
-    candidate_count=0
-    for raw in mesh.blocks
-        block=_mixed_topology_block(raw,caller)
-        count=_checked_edge_candidate_count(block.nodes,_simplex_edge_patterns(block.msh),caller)
-        candidate_count=_checked_topology_capacity(candidate_count,count,caller)
-    end
-    replacement=_edge_topology_copy(topology,nnodes(mesh))
-    capacity=_checked_topology_capacity(length(replacement.nodes),candidate_count,caller)
-    sizehint!(replacement.nodes,capacity);sizehint!(replacement.identifiers,capacity)
-    sizehint!(replacement.tags,capacity);sizehint!(replacement.used_tags,capacity)
-    for raw in mesh.blocks
-        block=_mixed_topology_block(raw,caller)
-        _append_generated_edges!(replacement,block.nodes,_simplex_edge_patterns(block.msh),block.msh)
-    end
-    return replacement
-end
-
-function _mesh_face_topology(
-    mesh::MixedMesh,topology::Union{Nothing,MeshFaceTopology}=nothing)
-    caller="mesh_face_topology"
-    ntri=0;nquad=0
-    for raw in mesh.blocks
-        block=_mixed_topology_block(raw,caller)
-        ntri=_checked_topology_capacity(ntri,_checked_edge_candidate_count(
-            block.nodes,_simplex_face_patterns(block.msh,3),caller),caller)
-        nquad=_checked_topology_capacity(nquad,_checked_edge_candidate_count(
-            block.nodes,_simplex_face_patterns(block.msh,4),caller),caller)
-    end
-    replacement=_face_topology_copy(topology,nnodes(mesh))
-    ct=_checked_topology_capacity(length(replacement.triangle_nodes),ntri,caller)
-    cq=_checked_topology_capacity(length(replacement.quadrangle_nodes),nquad,caller)
-    sizehint!(replacement.triangle_nodes,ct);sizehint!(replacement.triangle_identifiers,ct)
-    sizehint!(replacement.triangle_tags,ct)
-    sizehint!(replacement.quadrangle_nodes,cq);sizehint!(replacement.quadrangle_identifiers,cq)
-    sizehint!(replacement.quadrangle_tags,cq)
-    sizehint!(replacement.used_tags,_checked_topology_capacity(ct,cq,caller))
-    for raw in mesh.blocks
-        block=_mixed_topology_block(raw,caller)
-        patterns=(_simplex_face_patterns(block.msh,3)...,
-                  _simplex_face_patterns(block.msh,4)...)
-        _append_generated_faces!(replacement,block.nodes,patterns,block.msh)
-    end
-    return replacement
-end
-
-function _mesh_edge_topology(
-    mesh::Mesh,topology::Union{Nothing,MeshEdgeTopology}=nothing)
-    candidate_count=_checked_edge_candidate_count(mesh)
-    replacement=_edge_topology_copy(topology,nnodes(mesh))
-    capacity=_checked_topology_capacity(
-        length(replacement.nodes),candidate_count,"mesh_edge_topology")
-    sizehint!(replacement.nodes,capacity)
-    sizehint!(replacement.identifiers,capacity)
-    sizehint!(replacement.tags,capacity)
-    sizehint!(replacement.used_tags,capacity)
-    for (element_type,cells) in
-        ((1,mesh.segs),(2,mesh.tris),(4,mesh.tets))
-        patterns=_simplex_edge_patterns(element_type)
-        _append_generated_edges!(replacement,cells,patterns,element_type)
-    end
-    return replacement
-end
-
-function _mesh_face_topology(
-    mesh::Mesh,topology::Union{Nothing,MeshFaceTopology}=nothing)
-    candidate_count=_checked_face_candidate_count(mesh)
-    replacement=_face_topology_copy(topology,nnodes(mesh))
-    capacity=_checked_topology_capacity(
-        length(replacement.triangle_nodes),candidate_count,
-        "mesh_face_topology")
-    sizehint!(replacement.triangle_nodes,capacity)
-    sizehint!(replacement.triangle_identifiers,capacity)
-    sizehint!(replacement.triangle_tags,capacity)
-    total_capacity=_checked_topology_capacity(
-        length(replacement.used_tags),candidate_count,"mesh_face_topology")
-    sizehint!(replacement.used_tags,total_capacity)
-    for (element_type,cells) in ((2,mesh.tris),(4,mesh.tets))
-        patterns=_simplex_face_patterns(element_type,3)
-        @inbounds for cell in axes(cells,2),pattern in patterns
-            _add_generated_face!(
-                replacement.triangle_nodes,
-                replacement.triangle_identifiers,
-                replacement.triangle_tags,replacement.used_tags,
-                cells[pattern[1],cell],cells[pattern[2],cell],
-                cells[pattern[3],cell],element_type,cell)
-        end
-    end
     return replacement
 end
 

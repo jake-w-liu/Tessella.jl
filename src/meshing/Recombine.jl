@@ -174,8 +174,7 @@ function _quad_quality_range_result(coords,nodes::NTuple{4,Int32})
     return (clamp(quality,0.0,1.0),true)
 end
 
-function _quad_quality_result(coords,nodes::NTuple{4,Int32},
-                              ::Val{CandidateRecovery}) where {CandidateRecovery}
+function _quad_quality_result(coords,nodes::NTuple{4,Int32})
     scale=0.0
     @inbounds for node in nodes,d in 1:3
         scale=max(scale,abs(coords[d,Int(node)]))
@@ -214,18 +213,11 @@ function _quad_quality_result(coords,nodes::NTuple{4,Int32},
     denominator=norm1*norm2
     denominator>=floatmin(Float64) || return _quad_quality_range_result(coords,nodes)
     alignment=_dot3(normal1,normal2)/denominator
-    if !(alignment>0)
-        # The scalar interface historically returns zero here. Candidate
-        # admission recovers represented geometry, including a positive
-        # normal alignment cancelled by the healthy floating-point path.
-        return CandidateRecovery ? _quad_quality_range_result(coords,nodes) : (0.0,false)
-    end
+    # Rounding may have cancelled a small positive alignment.
+    alignment>0 || return _quad_quality_range_result(coords,nodes)
     quality=min(minimum_length/maximum_length,minimum_sine,min(alignment,1.0))
     return isfinite(quality) && quality>0 ? (clamp(quality,0.0,1.0),true) : _quad_quality_range_result(coords,nodes)
 end
-
-_quad_quality(coords,nodes::NTuple{4,Int32})=
-    first(_quad_quality_result(coords,nodes,Val(false)))
 
 # Pinned Gmsh qualityMeasures.cpp qmQuadrangle::eta; RecombineTriangle
 # uses this signed corner-angle measure for the strict greedy angle admission.
@@ -367,7 +359,7 @@ function _candidate(coords,triangles,first_triangle::Int32,second_triangle::Int3
     opposite2=_third_vertex(triangle2,first_u,first_v)
     nodes=_rotate_quad_minimum((first_u,opposite2,first_v,opposite1))
     _strict_convex_projection(coords,nodes) || return nothing
-    quality,valid=_quad_quality_result(coords,nodes,Val(true))
+    quality,valid=_quad_quality_result(coords,nodes)
     valid || return nothing
     return _QuadCandidate(first_triangle,second_triangle,nodes,quality,edge)
 end

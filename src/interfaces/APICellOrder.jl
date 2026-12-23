@@ -1,9 +1,5 @@
 # Operation-owned HighOrder.cpp edge/face factories. Identity is the public
 # vertex tag; reference coordinates only describe a slot within that topology.
-struct _NativeOrderFace
-    corners::Vector{Int32}
-    nodes::Dict{Tuple,Int32}
-end
 
 # The inner nodes of a face per (family, order), built once: building them for
 # every face takes a seventh of set_order(3) on t5.

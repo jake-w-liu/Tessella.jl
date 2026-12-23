@@ -220,6 +220,18 @@ end
     @test mass(2, triangle) ≈ π / 4 atol = 1e-6
 end
 
+# The lifted edge was fitted to 1e-10 whatever its size: 1e-4 of a body of 1e-6.
+@testset "the edge of a trimmed torus of any size" begin
+    lengths = map((1.0, 2.0^-20, 2.0^10)) do s
+        fresh()
+        occ.add_torus(0, 0, 0, 2s, s / 2); occ.synchronize()
+        w = occ.add_wire([occ.add_ellipse(2, 0.3, 0, 0.7, 0.4)])
+        f = occ.add_trimmed_surface(w, 1; wire_3d=false); occ.synchronize()
+        occ.get_mass(1, only(curves(f))) / s
+    end
+    @test all(isapprox(lengths[1]; rtol=1e-10), lengths)
+end
+
 # Gmsh takes the box of the face's pcurves for its parametrization bounds and
 # projects onto that box, padded by 1e-8 of its width. The flat cubic patch
 # has x = 3u, y = 3v, so each box is the wire's own box over 3.

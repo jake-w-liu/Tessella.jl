@@ -2312,9 +2312,37 @@ function _assert_ancillary_name(name::AbstractString,context::AbstractString)
     isempty(name) && throw(ArgumentError("$context: empty section name"))
     startswith(name,"End") && throw(ArgumentError(
         "$context: reserved section name $name"))
-    all(c->isletter(c) || isdigit(c) || c=='_',name) || throw(ArgumentError(
+    any(iscntrl,name) && throw(ArgumentError(
         "$context: invalid section name $(repr(name))"))
     return nothing
+end
+
+# The sections that the MSH format defines. Any other one is an attribute of
+# the model: its name and its lines (GModelIO_MSH4.cpp, GModelIO_MSH2.cpp).
+const _MSH_SECTION_NAMES=("MeshFormat","PhysicalNames","Entities","PartitionedEntities",
+    "Nodes","ParametricNodes","Elements","Periodic","GhostElements","Parametrizations",
+    "InterpolationScheme","NodeData","ElementData","ElementNodeData")
+
+# The lines of a section that is an attribute, or `nothing` for any other one.
+# Bytes that are no text stay a section of the mesh.
+function _attribute_lines(section::MshAncillarySection)
+    (section.name in _MSH_SECTION_NAMES || section.uid_context!==nothing) && return nothing
+    text=String(copy(section.payload))
+    isvalid(text) && !occursin('\0',text) || return nothing
+    lines=split(text,'\n')
+    # an ASCII section keeps the end of its last line
+    section.binary || (isempty(last(lines)) && pop!(lines))
+    section.binary && isempty(text) && pop!(lines)
+    return String[chopsuffix(line,"\r") for line in lines]
+end
+
+function _attribute_section(name::String,values::Vector{String},context)
+    _assert_ancillary_name(name,context)
+    name in _MSH_SECTION_NAMES && throw(ArgumentError(
+        "$context: attribute $(repr(name)) has the name of a section of the MSH format"))
+    any(value->any(startswith("\$End"*name),eachsplit(value,'\n')),values) &&
+        throw(ArgumentError("$context: a value of attribute $(repr(name)) ends its section"))
+    return MshAncillarySection(name,false,codeunits(join(string.(values,'\n'))),Int32(5))
 end
 
 function _assert_mixed_structure(m::MixedMesh, context::AbstractString)

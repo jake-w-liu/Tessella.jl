@@ -64,7 +64,6 @@ const _OPTIONS_WITHOUT_EFFECT=Dict{String,String}(
     "Mesh.HighOrderPeriodic"=>"periodic high-order nodes take equal parameters",
     "Mesh.HighOrderPrimSurfMesh"=>"the optimizer has no such setting",
     "Mesh.HighOrderSavePeriodic"=>"files get the corner nodes of periodic entities",
-    "Mesh.IgnoreUnknownSections"=>"unknown sections are always kept",
     "Mesh.MedFileMinorVersion"=>"MED files have version 4.1",
     "Mesh.MedSingleModel"=>"MED files with several meshes are refused",
     "Mesh.MeshSizeFromParametricPoints"=>"control points do not set the mesh size",
